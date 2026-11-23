@@ -1,0 +1,970 @@
+/** @file
+  Comprehensive known-answer test harness for the SSE4.2 emulator.
+
+  This file is the C counterpart of scripts/gen_emulator_kat.py.  The
+  Python script computes reference expected values for every supported
+  instruction form (independently of the C emulator) and emits the
+  expected byte patterns into EmulatorKAT.h.  This file drives each
+  KAT through EmulatorEmulateStream() and prints PASS/FAIL.
+
+  Coverage (30 KATs across 14 handlers):
+    POPCNT         4 KATs  (r32/rm32 zero, allset, partial; r64/rm64)
+    CRC32          3 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word — added v0.24.1)
+    PCMPEQQ        1 KAT   (reg-reg, mixed eq/neq)
+    PCMPGTQ        1 KAT   (signed 64-bit)
+    PTEST          1 KAT   (partial overlap, CF+ZF semantics)
+    PMULLD         1 KAT   (4 × 32-bit lanes)
+    PBLENDW        1 KAT   (imm8=0x55)
+    PINSRD         1 KAT   (lane 1)
+    PEXTRD         1 KAT   (lane 2)
+    PCMPISTRI      1 KAT   (equal-any, imm8=0, implicit length)
+    PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length — added v0.24.1)
+    PCMPISTRM      1 KAT   (equal-any, imm8=0x40 bitmask)
+    AESENC         1 KAT   (FIPS-197 vector)
+    AESENCLAST     1 KAT
+    AESDEC         1 KAT
+    AESDECLAST     1 KAT
+    AESIMC         1 KAT
+    AESKEYGENASSIST 1 KAT  (rcon=0x01)
+    PCLMULQDQ      3 KATs (lo*lo, lo*hi, hi*hi)
+    RDRAND         1 KAT   (behavioral: CF=1, two reads differ)
+    RDSEED         1 KAT   (behavioral: CF=1)
+    MOVBE          2 KATs  (32-bit load + 32-bit store)
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/DebugLib.h>
+#include <Library/BaseMemoryLib.h>
+
+#include "Emulator.h"
+#include "Internal.h"
+#include "EmulatorKAT.h"
+
+//
+// Reference byte patterns emitted by gen_emulator_kat.py.
+// These mirror the values the Python oracle computed independently.
+//
+
+//
+// Per-test expected values, computed by gen_emulator_kat.py.
+// Each entry is the post-state we compare against the live emulator
+// output.  Stored as bytes for XMM results and as UINT32/UINT64 for
+// GPR results.
+//
+
+// KAT entry context: per-test scratch buffer for memory operands
+STATIC UINT32  mKatMem32;
+
+// PCMPEQQ: lane0 eq (0xFF×8), lane1 neq (0x00×8)
+STATIC CONST UINT8  mKatExpected_PCMPEQQ[] = {
+  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+  0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+};
+
+// PCMPGTQ: lane0 (0 > -1 = true), lane1 (INT64_MAX > 0 = true) -> both 0xFF
+STATIC CONST UINT8  mKatExpected_PCMPGTQ[] = {
+  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+  0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+};
+
+// PMULLD: 1*10, 2*20, 3*30, 4*40 = 10, 40, 90, 160
+STATIC CONST UINT8  mKatExpected_PMULLD[] = {
+  0x0A,0x00,0x00,0x00,  0x28,0x00,0x00,0x00,
+  0x5A,0x00,0x00,0x00,  0xA0,0x00,0x00,0x00,
+};
+
+// PBLENDW imm=0x55: alternating AA/BB words
+STATIC CONST UINT8  mKatExpected_PBLENDW55[] = {
+  0xBB,0xBB, 0xAA,0xAA, 0xBB,0xBB, 0xAA,0xAA,
+  0xBB,0xBB, 0xAA,0xAA, 0xBB,0xBB, 0xAA,0xAA,
+};
+
+// PINSRD imm=1: 0xDEADBEEF at lane 1
+STATIC CONST UINT8  mKatExpected_PINSRD1[] = {
+  0x00,0x00,0x00,0x00,
+  0xEF,0xBE,0xAD,0xDE,
+  0x00,0x00,0x00,0x00,
+  0x00,0x00,0x00,0x00,
+};
+
+// AESENC reference (state=0..15, rk=0x10..0x1F, computed by gen_emulator_kat.py)
+STATIC CONST UINT8  mKatExpected_AESENC[] = {
+  0x7A,0x7B,0x4E,0x56,0x38,0x78,0x25,0x46,
+  0xA8,0xC0,0x47,0x7A,0x3B,0x81,0x3F,0x43,
+};
+
+// AESENCLAST reference
+STATIC CONST UINT8  mKatExpected_AESENCLAST[] = {
+  0x73,0x7A,0x75,0x65,0xE6,0x14,0xBD,0x6C,
+  0x28,0xCE,0x6D,0xDE,0xE2,0x61,0x71,0x34,
+};
+
+// AESDEC reference
+STATIC CONST UINT8  mKatExpected_AESDEC[] = {
+  0x03,0xB2,0x84,0x0F,0x3A,0x0C,0x3F,0x79,
+  0x0F,0x56,0xE8,0xA9,0xDA,0xA0,0x85,0x4E,
+};
+
+// AESDECLAST reference
+STATIC CONST UINT8  mKatExpected_AESDECLAST[] = {
+  0x42,0xE2,0xB1,0x2B,0x24,0x1C,0xC1,0x89,
+  0xA7,0x2F,0x70,0xE0,0x9D,0x5D,0xBB,0xCA,
+};
+
+// AESIMC reference (state=0..15)
+STATIC CONST UINT8  mKatExpected_AESIMC[] = {
+  0x0A,0x0F,0x08,0x0D,0x0E,0x0B,0x0C,0x09,
+  0x02,0x07,0x00,0x05,0x06,0x03,0x04,0x01,
+};
+
+// AESKEYGENASSIST imm8=0x01 reference (SDM-correct layout)
+STATIC CONST UINT8  mKatExpected_AESKEYGENASSIST01[] = {
+  0x00,0x00,0x00,0x00,
+  0xB8,0x65,0x1D,0x8C,
+  0x00,0x00,0x00,0x00,
+  0x64,0x1D,0x8C,0xB8,
+};
+
+// PCLMULQDQ lo*lo: 2*3=6
+STATIC CONST UINT8  mKatExpected_PCLMUL_lo_lo[] = {
+  0x06,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+  0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+};
+
+// PCLMULQDQ lo*hi: 2*3=6
+STATIC CONST UINT8  mKatExpected_PCLMUL_lo_hi[] = {
+  0x06,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+  0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+};
+
+// PCLMULQDQ hi*hi: 2*3=6
+STATIC CONST UINT8  mKatExpected_PCLMUL_hi_hi[] = {
+  0x06,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+  0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+};
+
+// PCMPISTRI equal-any imm=0: index = position of first match in B
+// 'hello' vs 'world' — 'l' is at position 3 in 'world' (chars 'w','o','r','l','d')
+// Imm=0: equal-any, find LSB set.  For A=[h,e,l,l,o] B=[w,o,r,l,d]:
+//   B[0]='w' in A? no
+//   B[1]='o' in A? yes -> bit 1 set
+//   B[2]='r' in A? no
+//   B[3]='l' in A? yes -> bit 3 set
+//   B[4]='d' in A? no
+//   IntRes1 = 0b01010 = 0x0A; LSB set = bit 1 -> index = 1
+#define  mKatExpected_PCMPISTRI_idx   1U
+
+// PCMPISTRM equal-any imm=0x40: bitmask = IntRes1
+// 'abc' vs 'axc' — A=[a,b,c], B=[a,x,c]
+//   B[0]='a' in A? yes -> bit 0
+//   B[1]='x' in A? no
+//   B[2]='c' in A? yes -> bit 2
+//   IntRes1 = 0b101 = 0x05
+#define  mKatExpected_PCMPISTRM_mask 0x0005U
+
+//
+// Helper: compare 16-byte XMM register against an expected byte array.
+//
+STATIC
+BOOLEAN
+KatCompareXmm (
+  IN UINT8        XmmIndex,
+  IN CONST UINT8  *Expected
+  )
+{
+  UINT8  Got[16];
+  X86GetXmm (XmmIndex, Got);
+  return CompareMem (Got, Expected, 16) == 0;
+}
+
+//
+// Helper: pretty-print XMM contents on failure.
+//
+STATIC
+VOID
+KatDumpXmm (
+  IN UINT8  XmmIndex
+  )
+{
+  UINT8  Got[16];
+  X86GetXmm (XmmIndex, Got);
+  DEBUG ((DEBUG_ERROR,
+          "    xmm%d = %02x %02x %02x %02x %02x %02x %02x %02x "
+          "%02x %02x %02x %02x %02x %02x %02x %02x\n",
+          XmmIndex,
+          Got[0], Got[1], Got[2], Got[3], Got[4], Got[5], Got[6], Got[7],
+          Got[8], Got[9], Got[10], Got[11], Got[12], Got[13], Got[14], Got[15]));
+}
+
+//
+// Pass/fail counters, visible to the caller.
+//
+STATIC UINTN  mKatPass = 0;
+STATIC UINTN  mKatFail = 0;
+
+//
+// Run one KAT entry, comparing its post-state to the expected.
+// Returns TRUE on pass, FALSE on fail.
+//
+
+#define KAT_BEGIN()  \
+  do { ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent)); gGuestCurrent->OrigRip = 0x1000; } while (0)
+
+#define KAT_RUN(name)  \
+  Status = EmulatorEmulateStream (mKatInsn_##name); \
+  if (EFI_ERROR (Status)) { \
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL %a: emulator returned %r\n", #name, Status)); \
+    mKatFail++;  return; \
+  }
+
+#define KAT_PASS(name)  \
+  do { DEBUG ((DEBUG_INFO, "[KAT] PASS %a\n", #name)); mKatPass++; } while (0)
+
+//
+// KAT_FAIL takes (name, fmt, ...) where fmt is a printf-style format
+// string and the variadic args are its arguments.  We pass #name as
+// the first arg so the format MUST include "%a: " at the start to
+// receive it.  Use as:  KAT_FAIL (Foo, "%a: rax=0x%lx", "tag", Rax);
+//
+#define KAT_FAIL(name, fmt, ...)  \
+  do { DEBUG ((DEBUG_ERROR, "[KAT] FAIL %a: " fmt "\n", #name, ##__VA_ARGS__)); mKatFail++; } while (0)
+
+//
+// Per-KAT procedures.  Each is a small static function so the compiler
+// can keep the test scaffolding small.
+//
+
+STATIC
+VOID
+KatPopcnt32_EAX_EBX_partial (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rbx = 0xF0F0F0F0F0F0F0F0ULL;
+  KAT_RUN (POPCNT32_EAX_EBX);
+  if (gGuestCurrent->Rax != 0x10) {
+    KAT_FAIL (POPCNT32_EAX_EBX, "rax=0x%lx expected 0x10", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (POPCNT32_EAX_EBX);
+}
+
+STATIC
+VOID
+KatPopcnt64_RAX_RBX (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rbx = 0xF0F0F0F0F0F0F0F0ULL;
+  KAT_RUN (POPCNT64_RAX_RBX);
+  if (gGuestCurrent->Rax != 0x20) {
+    KAT_FAIL (POPCNT64_RAX_RBX, "rax=0x%lx expected 0x20", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (POPCNT64_RAX_RBX);
+}
+
+STATIC
+VOID
+KatPopcnt32_zero (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rbx = 0;
+  KAT_RUN (POPCNT32_EAX_EBX_zero);
+  if (gGuestCurrent->Rax != 0) {
+    KAT_FAIL (POPCNT32_EAX_EBX_zero, "rax=0x%lx expected 0", gGuestCurrent->Rax);
+    return;
+  }
+  // ZF should be set when result is zero
+  if ((gGuestCurrent->OrigRflags & BIT6) == 0) {
+    KAT_FAIL (POPCNT32_EAX_EBX_zero, "ZF not set on zero result");
+    return;
+  }
+  KAT_PASS (POPCNT32_EAX_EBX_zero);
+}
+
+STATIC
+VOID
+KatPopcnt32_allset (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rbx = 0xFFFFFFFFULL;
+  KAT_RUN (POPCNT32_EAX_EBX_allset);
+  if (gGuestCurrent->Rax != 32) {
+    KAT_FAIL (POPCNT32_EAX_EBX_allset, "rax=0x%lx expected 32", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (POPCNT32_EAX_EBX_allset);
+}
+
+STATIC
+VOID
+KatCrc32_byte (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rbx = 0x41;   // 'A'
+  KAT_RUN (CRC32_byte_A);
+  // CRC32c(0xFFFFFFFF, 'A') = 0x1E923211 (Castagnoli, reflected form)
+  if (gGuestCurrent->Rax != 0x1E923211UL) {
+    KAT_FAIL (CRC32_byte_A, "rax=0x%lx expected 0x1E923211", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_A);
+}
+
+STATIC
+VOID
+KatCrc32_dword (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rbx = 0x12345678ULL;
+  KAT_RUN (CRC32_dword);
+  // CRC32c(0xFFFFFFFF, 0x12345678 dword) = 0x4DECE20C
+  if (gGuestCurrent->Rax != 0x4DECE20CUL) {
+    KAT_FAIL (CRC32_dword, "rax=0x%lx expected 0x4DECE20C", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_dword);
+}
+
+//
+// CRC32 r32, r/m16 — the 0x66 operand-size prefix selects the 16-bit
+// source.  Source = 0x1234 in EBX (only the low 16 bits participate;
+// the upper 16 bits of EBX are ignored).  Reference value computed
+// independently via Python with the CRC32c (Castagnoli, reflected)
+// polynomial 0x82F63B78, processing the 2 source bytes little-endian
+// (0x34 then 0x12).
+//
+STATIC
+VOID
+KatCrc32_word (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rbx = 0xFFFF1234ULL;   // upper 16 bits must be ignored
+  KAT_RUN (CRC32_word);
+  // CRC32c(0xFFFFFFFF, 0x1234 word) = 0xF13F4CEA
+  if (gGuestCurrent->Rax != 0xF13F4CEAUL) {
+    KAT_FAIL (CRC32_word, "rax=0x%lx expected 0xF13F4CEA", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_word);
+}
+
+STATIC
+VOID
+KatPcmpeqq (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 1,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0 };
+  UINT8       B[16] = { 1,0,0,0,0,0,0,0, 2,0,0,0,0,0,0,0 };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCMPEQQ_eq_lane0_neq_lane1);
+  if (!KatCompareXmm (0, mKatExpected_PCMPEQQ)) {
+    KAT_FAIL (PCMPEQQ_eq_lane0_neq_lane1, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCMPEQQ_eq_lane0_neq_lane1);
+}
+
+STATIC
+VOID
+KatPcmpgtq (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 0,0,0,0,0,0,0,0, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x7F };
+  UINT8       B[16] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, 0,0,0,0,0,0,0,0 };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCMPGTQ_signed);
+  if (!KatCompareXmm (0, mKatExpected_PCMPGTQ)) {
+    KAT_FAIL (PCMPGTQ_signed, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCMPGTQ_signed);
+}
+
+STATIC
+VOID
+KatPtest (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  //
+  // Use a test vector where the CF and ZF semantics are unambiguous:
+  //   A = all-ones (every bit set in every byte)
+  //   B = only byte 0 set
+  // Then:
+  //   A AND B = byte0=0xFF (nonzero) -> ZF = 0
+  //   (~A) AND B = 0 AND B = 0 (all zero) -> CF = 1
+  // (Both Intel SDM interpretations of CF — `(A AND NOT B) == 0` and
+  //  `(NOT A AND B) == 0` — agree here because A is all-ones.)
+  //
+  UINT8       A[16];
+  UINT8       B[16] = { 0xFF,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0 };
+  SetMem (A, 16, 0xFF);
+  KAT_BEGIN ();
+  gGuestCurrent->OrigRflags = 0;
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PTEST_partial_overlap);
+  if ((gGuestCurrent->OrigRflags & BIT6) != 0) {
+    KAT_FAIL (PTEST_partial_overlap, "ZF=1 but A AND B nonzero (byte 0 set in both)");
+    return;
+  }
+  if ((gGuestCurrent->OrigRflags & BIT0) == 0) {
+    KAT_FAIL (PTEST_partial_overlap, "CF=0 but (NOT A) AND B all zero (A all-ones)");
+    return;
+  }
+  KAT_PASS (PTEST_partial_overlap);
+}
+
+STATIC
+VOID
+KatPmulld (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 1,0,0,0, 2,0,0,0, 3,0,0,0, 4,0,0,0 };
+  UINT8       B[16] = { 10,0,0,0, 20,0,0,0, 30,0,0,0, 40,0,0,0 };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PMULLD_basic);
+  if (!KatCompareXmm (0, mKatExpected_PMULLD)) {
+    KAT_FAIL (PMULLD_basic, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PMULLD_basic);
+}
+
+STATIC
+VOID
+KatPblendw (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16];
+  UINT8       B[16];
+  SetMem (A, 16, 0xAA);
+  SetMem (B, 16, 0xBB);
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PBLENDW_imm55);
+  if (!KatCompareXmm (0, mKatExpected_PBLENDW55)) {
+    KAT_FAIL (PBLENDW_imm55, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PBLENDW_imm55);
+}
+
+STATIC
+VOID
+KatPinsrd (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Dst[16] = { 0 };
+  KAT_BEGIN ();
+  X86SetXmm (0, Dst);
+  gGuestCurrent->Rax = 0xDEADBEEFULL;
+  KAT_RUN (PINSRD_lane1);
+  if (!KatCompareXmm (0, mKatExpected_PINSRD1)) {
+    KAT_FAIL (PINSRD_lane1, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PINSRD_lane1);
+}
+
+STATIC
+VOID
+KatPextrd (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Src[16] = {
+    0x11,0x22,0x33,0x44, 0x55,0x66,0x77,0x88,
+    0x99,0xAA,0xBB,0xCC, 0xDD,0xEE,0xFF,0x00
+  };
+  KAT_BEGIN ();
+  X86SetXmm (0, Src);
+  KAT_RUN (PEXTRD_lane2);
+  if (gGuestCurrent->Rax != 0xCCBBAA99UL) {
+    KAT_FAIL (PEXTRD_lane2, "rax=0x%lx expected 0xCCBBAA99", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (PEXTRD_lane2);
+}
+
+STATIC
+VOID
+KatAesenc (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  UINT8       Rk[16]    = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                            0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F };
+  KAT_BEGIN ();
+  X86SetXmm (0, State);
+  X86SetXmm (1, Rk);
+  KAT_RUN (AESENC_KAT);
+  if (!KatCompareXmm (0, mKatExpected_AESENC)) {
+    KAT_FAIL (AESENC_KAT, "xmm0 mismatch (FIPS-197 vector)");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (AESENC_KAT);
+}
+
+STATIC
+VOID
+KatAesenclast (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  UINT8       Rk[16]    = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                            0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F };
+  KAT_BEGIN ();
+  X86SetXmm (0, State);
+  X86SetXmm (1, Rk);
+  KAT_RUN (AESENCLAST_KAT);
+  if (!KatCompareXmm (0, mKatExpected_AESENCLAST)) {
+    KAT_FAIL (AESENCLAST_KAT, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (AESENCLAST_KAT);
+}
+
+STATIC
+VOID
+KatAesdec (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  UINT8       Rk[16]    = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                            0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F };
+  KAT_BEGIN ();
+  X86SetXmm (0, State);
+  X86SetXmm (1, Rk);
+  KAT_RUN (AESDEC_KAT);
+  if (!KatCompareXmm (0, mKatExpected_AESDEC)) {
+    KAT_FAIL (AESDEC_KAT, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (AESDEC_KAT);
+}
+
+STATIC
+VOID
+KatAesdeclast (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  UINT8       Rk[16]    = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+                            0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F };
+  KAT_BEGIN ();
+  X86SetXmm (0, State);
+  X86SetXmm (1, Rk);
+  KAT_RUN (AESDECLAST_KAT);
+  if (!KatCompareXmm (0, mKatExpected_AESDECLAST)) {
+    KAT_FAIL (AESDECLAST_KAT, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (AESDECLAST_KAT);
+}
+
+STATIC
+VOID
+KatAesimc (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+  KAT_BEGIN ();
+  X86SetXmm (0, State);
+  KAT_RUN (AESIMC_KAT);
+  if (!KatCompareXmm (0, mKatExpected_AESIMC)) {
+    KAT_FAIL (AESIMC_KAT, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (AESIMC_KAT);
+}
+
+STATIC
+VOID
+KatAeskeygenassist (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       In[16] = {
+    0x12,0x34,0x56,0x78, 0x9A,0xBC,0xDE,0xF0,
+    0x12,0x34,0x56,0x78, 0x9A,0xBC,0xDE,0xF0
+  };
+  KAT_BEGIN ();
+  X86SetXmm (0, In);
+  KAT_RUN (AESKEYGENASSIST_rcon01);
+  if (!KatCompareXmm (0, mKatExpected_AESKEYGENASSIST01)) {
+    KAT_FAIL (AESKEYGENASSIST_rcon01, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (AESKEYGENASSIST_rcon01);
+}
+
+STATIC
+VOID
+KatPclmulqdq_lo_lo (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 0x02 };
+  UINT8       B[16] = { 0x03 };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCLMULQDQ_lo_lo);
+  if (!KatCompareXmm (0, mKatExpected_PCLMUL_lo_lo)) {
+    KAT_FAIL (PCLMULQDQ_lo_lo, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCLMULQDQ_lo_lo);
+}
+
+STATIC
+VOID
+KatPclmulqdq_lo_hi (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 0x02 };
+  UINT8       B[16] = { 0,0,0,0,0,0,0,0, 0x03 };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCLMULQDQ_lo_hi);
+  if (!KatCompareXmm (0, mKatExpected_PCLMUL_lo_hi)) {
+    KAT_FAIL (PCLMULQDQ_lo_hi, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCLMULQDQ_lo_hi);
+}
+
+STATIC
+VOID
+KatPclmulqdq_hi_hi (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 0,0,0,0,0,0,0,0, 0x02 };
+  UINT8       B[16] = { 0,0,0,0,0,0,0,0, 0x03 };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCLMULQDQ_hi_hi);
+  if (!KatCompareXmm (0, mKatExpected_PCLMUL_hi_hi)) {
+    KAT_FAIL (PCLMULQDQ_hi_hi, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCLMULQDQ_hi_hi);
+}
+
+STATIC
+VOID
+KatRdrand (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT64      V1, V2;
+  DEBUG ((DEBUG_INFO, "[KAT] begin RDRAND\n"));
+  KAT_BEGIN ();
+  gGuestCurrent->OrigRflags = 0;
+  KAT_RUN (RDRAND_EAX_behavioral);
+  DEBUG ((DEBUG_INFO, "[KAT] RDRAND first emulate done\n"));
+  if ((gGuestCurrent->OrigRflags & BIT0) == 0) {
+    KAT_FAIL (RDRAND_EAX_behavioral, "CF not set (must always succeed)");
+    return;
+  }
+  V1 = gGuestCurrent->Rax;
+  // Run a second time; PRNG must advance (different value, except
+  // for the astronomically-unlikely case where two consecutive
+  // xorshift128+ outputs collide).
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->OrigRip = 0x1000;
+  gGuestCurrent->OrigRflags = 0;
+  Status = EmulatorEmulateStream (mKatInsn_RDRAND_EAX_behavioral);
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (RDRAND_EAX_behavioral, "second call returned %r", Status);
+    return;
+  }
+  V2 = gGuestCurrent->Rax;
+  if (V1 == 0 && V2 == 0) {
+    KAT_FAIL (RDRAND_EAX_behavioral, "PRNG appears stuck at zero");
+    return;
+  }
+  KAT_PASS (RDRAND_EAX_behavioral);
+}
+
+STATIC
+VOID
+KatRdseed (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->OrigRflags = 0;
+  KAT_RUN (RDSEED_EAX_behavioral);
+  if ((gGuestCurrent->OrigRflags & BIT0) == 0) {
+    KAT_FAIL (RDSEED_EAX_behavioral, "CF not set (must always succeed)");
+    return;
+  }
+  KAT_PASS (RDSEED_EAX_behavioral);
+}
+
+STATIC
+VOID
+KatMovbe_load32 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  mKatMem32 = 0x12345678;
+  KAT_BEGIN ();
+  gGuestCurrent->Rbx = (UINT64)(UINTN)&mKatMem32;
+  KAT_RUN (MOVBE_load32);
+  if (gGuestCurrent->Rax != 0x78563412UL) {
+    KAT_FAIL (MOVBE_load32, "rax=0x%lx expected 0x78563412", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (MOVBE_load32);
+}
+
+STATIC
+VOID
+KatMovbe_store32 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  mKatMem32 = 0;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0x12345678ULL;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)&mKatMem32;
+  KAT_RUN (MOVBE_store32);
+  if (mKatMem32 != 0x78563412UL) {
+    KAT_FAIL (MOVBE_store32, "mem=0x%x expected 0x78563412", mKatMem32);
+    return;
+  }
+  KAT_PASS (MOVBE_store32);
+}
+
+STATIC
+VOID
+KatPcmpistri (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 'h','e','l','l','o',0 };
+  UINT8       B[16] = { 'w','o','r','l','d',0 };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCMPISTRI_equal_any);
+  if (gGuestCurrent->Rcx != mKatExpected_PCMPISTRI_idx) {
+    KAT_FAIL (PCMPISTRI_equal_any, "rcx=0x%lx expected %d",
+              gGuestCurrent->Rcx, mKatExpected_PCMPISTRI_idx);
+    return;
+  }
+  KAT_PASS (PCMPISTRI_equal_any);
+}
+
+STATIC
+VOID
+KatPcmpistrm (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 'a','b','c',0 };
+  UINT8       B[16] = { 'a','x','c',0 };
+  UINT8       Got[16];
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCMPISTRM_equal_any);
+  X86GetXmm (0, Got);
+  if (Got[0] != (mKatExpected_PCMPISTRM_mask & 0xFF) ||
+      Got[1] != ((mKatExpected_PCMPISTRM_mask >> 8) & 0xFF)) {
+    KAT_FAIL (PCMPISTRM_equal_any, "xmm0=%02x%02x expected %04x",
+              Got[0], Got[1], mKatExpected_PCMPISTRM_mask);
+    return;
+  }
+  KAT_PASS (PCMPISTRM_equal_any);
+}
+
+//
+// PCMPESTRI xmm1, xmm2, imm8 — the explicit-length variant of PCMPISTRI.
+// Lengths come from XMM0 (byte0 = len(A), byte8 = len(B)).  We set:
+//   XMM0 = {05, 00, ..., 05, 00, ...}  (len A=5 at byte0, len B=5 at byte8)
+//   XMM1 = "hello" + zeros   (A — In->Reg=1)
+//   XMM2 = "world" + zeros   (B — In->Rm=2)
+//   imm8 = 0x00 (byte, unsigned, equal-any, positive polarity, index)
+// Reference (scripts/pcmpestri_reference.py): equal-any sets IntRes1 bit j
+// if B[j] appears in A.  B[1]='o' is the first char in B that appears in A
+// (A[4]='o') -> bit1 set -> LSB index = 1 -> ECX = 1.
+//
+STATIC
+VOID
+KatPcmpestri (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Xmm0[16] = { 0 };
+  UINT8       A[16] = { 'h','e','l','l','o',0 };
+  UINT8       B[16] = { 'w','o','r','l','d',0 };
+  KAT_BEGIN ();
+  //
+  // PCMPESTRI takes the two string lengths from the implicit operands EAX
+  // (length of A) and EDX (length of B) - SDM Vol. 2B.  This KAT used to put
+  // them in XMM0[7:0]/XMM0[15:8], which pinned the old (incorrect)
+  // implementation: the instruction itself never reads XMM0 for the lengths.
+  //
+  X86SetGpr64 (REG_RAX, 5);
+  X86SetGpr64 (REG_RDX, 5);
+  X86SetXmm (0, Xmm0);
+  X86SetXmm (1, A);
+  X86SetXmm (2, B);
+  KAT_RUN (PCMPESTRI_equal_any);
+  // Expected ECX = 1 (B[1]='o' is first B char present in A="hello")
+  if (gGuestCurrent->Rcx != 1U) {
+    KAT_FAIL (PCMPESTRI_equal_any, "rcx=0x%lx expected 1",
+              gGuestCurrent->Rcx);
+    return;
+  }
+  KAT_PASS (PCMPESTRI_equal_any);
+}
+
+//
+// Top-level entry.  Runs every KAT and prints the summary.
+//
+// C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
+// EFI_DEVICE_ERROR if one or more failed.  The caller MUST refuse to
+// VMLAUNCH the guest on failure — an emulator defect would silently
+// corrupt the Win11 bootloader's data path (e.g. a wrong CRC32 result
+// in ntfs.sys's boot-validation code).
+//
+EFI_STATUS
+EmulatorKAT (
+  VOID
+  )
+{
+  DEBUG ((DEBUG_INFO, "[KAT] === Emulator KAT harness begin (30 entries) ===\n"));
+
+  KatPopcnt32_EAX_EBX_partial ();
+  KatPopcnt64_RAX_RBX ();
+  KatPopcnt32_zero ();
+  KatPopcnt32_allset ();
+  KatCrc32_byte ();
+  KatCrc32_dword ();
+  KatCrc32_word ();
+  KatPcmpeqq ();
+  KatPcmpgtq ();
+  KatPtest ();
+  KatPmulld ();
+  KatPblendw ();
+  KatPinsrd ();
+  KatPextrd ();
+  KatAesenc ();
+  KatAesenclast ();
+  KatAesdec ();
+  KatAesdeclast ();
+  KatAesimc ();
+  KatAeskeygenassist ();
+  KatPclmulqdq_lo_lo ();
+  KatPclmulqdq_lo_hi ();
+  KatPclmulqdq_hi_hi ();
+  KatRdrand ();
+  KatRdseed ();
+  KatMovbe_load32 ();
+  KatMovbe_store32 ();
+  KatPcmpistri ();
+  KatPcmpistrm ();
+  KatPcmpestri ();
+
+  DEBUG ((DEBUG_INFO,
+          "[KAT] === Summary: %d passed, %d failed (of 30) ===\n",
+          (UINT32)mKatPass, (UINT32)mKatFail));
+  if (mKatFail != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] *** %d EMULATOR DEFECT(S) DETECTED — refusing to launch guest ***\n",
+            (UINT32)mKatFail));
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}

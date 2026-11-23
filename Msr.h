@@ -1,0 +1,55 @@
+/** @file
+  MSR VM-exit handler prototypes and constants for the SSE4.2 hypervisor.
+
+  The MSR bitmap (4 KiB, allocated by Vmx.c) is initialised to all-0xFF
+  by VmxSetupMsrBitmap(); MsrBitmapSetup() then walks a per-CPU
+  whitelist of MSRs that exist on the Wolfdale Core 2 host and clears
+  their bits so they pass through.  Everything else stays 0xFF (traps)
+  and reaches HandleMsrRead / HandleMsrWrite here.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#ifndef __MSR_H__
+#define __MSR_H__
+
+#include <Uefi.h>
+#include "VmxExit.h"
+
+//
+// Initialise the per-CPU MSR bitmap: clear bits for MSRs that exist on
+// the Wolfdale host (so they pass through), keep bits set for MSRs
+// that the kernel will probe but that don't exist (so they reach the
+// emulated handlers below).  Must be called AFTER the bitmap has been
+// SetMem'd to 0xFF.
+//
+//   Bitmap   pointer to the 4 KiB MSR bitmap page for this CPU
+//
+VOID
+MsrBitmapSetup (
+  IN OUT UINT8  *Bitmap
+  );
+
+//
+// VM-exit reason 31 (RDMSR).  Read guest RCX for the MSR address,
+// return the synthesised or pass-through value in guest RDX:RAX,
+// advance guest RIP by 2.
+//
+EXIT_ACTION
+HandleMsrRead (
+  VOID
+  );
+
+//
+// VM-exit reason 32 (WRMSR).  Read guest RCX for the MSR address and
+// RDX:RAX for the value; either discard (emulated), propagate to the
+// host (pass-through), or accept-and-discard (unknown).  Advance
+// guest RIP by 2.
+//
+EXIT_ACTION
+HandleMsrWrite (
+  VOID
+  );
+
+#endif // __MSR_H__

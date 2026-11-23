@@ -1,0 +1,994 @@
+/** @file
+  ACPI sleep-state handling: guarantee the OS never resumes execution
+  without the hypervisor running.
+
+  The hypervisor emulates CPU features the OS depends on (AES-NI,
+  SSE4.2, PCLMULQDQ, RDRAND, ...).  If the OS ever resumes on bare
+  metal, the first emulated instruction in the restored image #UDs and
+  the machine crashes.  Sleep-state resume paths:
+
+    S4 (hibernate) / S5 (soft off) / Windows "Fast Startup" shutdown
+        Full power loss -> next start is a COLD BOOT: the firmware
+        re-runs DXE, Sse42Hv re-loads and re-launches before the OS
+        loader runs.  SAFE by construction.
+
+    Reboot / triple-fault / crash
+        Full POST -> same cold-boot path.  SAFE.
+
+    S1 (power-on suspend)
+        CPU context is architecturally preserved; execution continues
+        exactly where it stopped - inside VMX non-root.  The
+        hypervisor survives in place.  SAFE.
+
+    S3 (suspend to RAM)
+        Power to RAM is kept, but the CPU resets.  The firmware runs
+        ONLY its S3 boot script (a PEI-phase replay of recorded
+        opcodes) and jumps to the OS wake vector.  DXE does NOT
+        re-run: Sse42Hv is NOT re-loaded and the OS wakes on BARE
+        METAL.  CRASH - the one gap.
+
+  This module PARSES the sleep-state objects (\_S3 / \_S5 SLP_TYP
+  values, FADT PM1a_CNT port) at driver entry, and applies the S3
+  POLICY at ReadyToBoot:
+
+    * S3 DISARMED (no boot-script dispatch hook, v0.18.0 fallback): the
+      \_S3 advertisement is removed from the DSDT/SSDTs (a 4-byte AML
+      NameSeg rename plus a table-checksum fix), so no ACPI-compliant OS
+      is ever offered S3 — "Sleep" falls back to the safe S4/S5
+      cold-boot paths — and HandleIoInstruction refuses S3-typed writes.
+
+    * S3 ARMED (S3Resume.c registered the dispatch hook): \_S3 is KEPT —
+      suspend to RAM works, and the hypervisor re-arms itself during the
+      S3 resume before control returns to the OS.
+
+  The policy is applied at ReadyToBoot (the last point where the ACPI
+  tables are still firmware-owned and un-parsed by the OS) because the
+  armed state is only final after the S3 setup completes at driver
+  entry — long after the entry-time parse.
+
+  Timing: the parse runs at driver entry before VmxHostPrepare (so the
+  I/O bitmaps arm for the FADT port), retried at ReadyToBoot if the
+  ACPI tables were not installed yet.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Guid/Acpi.h>
+
+#include "Internal.h"
+
+//
+// ---------------------------------------------------------------------------
+// ACPI structure offsets (byte arithmetic; the codebase does not use the
+// MdePkg ACPI headers and the flat legacy fields below are stable across
+// every FADT revision, unlike the X_* GAS fields that moved at ACPI 5.1).
+// ---------------------------------------------------------------------------
+//
+#define ACPI_HDR_SIG_OFF        0x00    // 4-byte signature
+#define ACPI_HDR_LEN_OFF        0x04    // UINT32 table length
+#define ACPI_HDR_CHECKSUM_OFF   0x09    // UINT8 checksum
+#define ACPI_HDR_SIZE           36
+
+#define RSDP_REVISION_OFF       0x0F
+#define RSDP_RSDT_ADDR_OFF      0x10    // UINT32 (rev 1+)
+#define RSDP_XSDT_ADDR_OFF      0x18    // UINT64 (rev 2+)
+
+#define FADT_DSDT_OFF           0x28    // UINT32, flat (all revisions)
+#define FADT_DSDT_MIN_LEN       0x2C
+#define FADT_PM1A_CNT_OFF       0x40    // UINT32, flat (all revisions)
+#define FADT_PM1A_CNT_MIN_LEN   0x44
+
+//
+// AML opcodes used by the scanner come from the transitive
+// MdePkg/Include/IndustryStandard/AcpiAml.h (via <Guid/Acpi.h>):
+// AML_NAME_OP (0x08), AML_METHOD_OP (0x14), AML_PACKAGE_OP (0x12),
+// AML_BYTE_PREFIX (0x0A), AML_WORD_PREFIX (0x0B), AML_ZERO_OP (0x00),
+// AML_ONE_OP (0x01).
+//
+
+//
+// Cap on the tables we collect (DSDT + SSDTs).  Real firmware carries
+// well under 30 static tables; overflow is counted and logged.
+//
+#define ACPI_MAX_TABLES         32
+
+//
+// Forward declaration.  Sse42HvAcpiGetSleepPort is defined further down
+// in this file (around line 849), but Sse42HvAcpiPublishToContext
+// (line 508) calls it earlier.  Without this prototype the compiler
+// infers an implicit `int()` declaration, which then conflicts with
+// the real `UINT16(void)` signature at definition time.
+//
+UINT16
+Sse42HvAcpiGetSleepPort (
+  VOID
+  );
+
+//
+// Scan results, shared between the table walker and the unit test.
+//
+typedef struct {
+  UINTN    S3Found;          ///< \_S3 definitions seen (NameOp + MethodOp)
+  UINTN    RenamedS3;        ///< \_S3 definitions renamed (all of them)
+  BOOLEAN  S3TypValid;
+  UINT8    S3Typ;
+  BOOLEAN  S5TypValid;
+  UINT8    S5Typ;
+} ACPI_SLEEP_SCAN;
+
+//
+// Learned state.  gSse42HvSleepPort is exported for VmxInitCpuContext
+// (I/O bitmap arming); the SLP_TYP values are published per CPU into
+// gVmxContext[] (the structure VmxHostSyncState copies into the
+// relocated image the VM-exit path runs from).
+//
+UINT16  gSse42HvSleepPort = 0;
+
+STATIC BOOLEAN  mSleepScanDone = FALSE;
+STATIC UINTN    mTablesScanned = 0;
+STATIC UINTN    mS3FoundTotal  = 0;
+STATIC UINTN    mS3RenamedTotal = 0;
+STATIC UINT8    mS3SlpTyp      = 0;
+STATIC BOOLEAN  mS3SlpTypValid = FALSE;
+STATIC UINT8    mS5SlpTyp      = 0;
+STATIC BOOLEAN  mS5SlpTypValid = FALSE;
+
+//
+// The DSDT/SSDT pointers found by the entry scan, re-scanned by the
+// ReadyToBoot policy pass (the rename only happens when S3 is unarmed).
+//
+STATIC UINT8  *mTables[ACPI_MAX_TABLES];
+STATIC UINTN   mTableCount = 0;
+
+//
+// Renames \_S3 definitions during a scan only when TRUE: FALSE at the
+// entry parse (S3 policy not yet decided), set by
+// Sse42HvAcpiApplyS3Policy().
+//
+STATIC BOOLEAN  mRenameS3 = FALSE;
+
+// ---------------------------------------------------------------------------
+// Small helpers: little-endian reads and signature/GUID compares.
+// ---------------------------------------------------------------------------
+
+STATIC
+UINT32
+Rd32 (
+  IN CONST UINT8  *P
+  )
+{
+  return (UINT32)P[0] | ((UINT32)P[1] << 8) |
+         ((UINT32)P[2] << 16) | ((UINT32)P[3] << 24);
+}
+
+STATIC
+UINT64
+Rd64 (
+  IN CONST UINT8  *P
+  )
+{
+  return (UINT64)Rd32 (P) | ((UINT64)Rd32 (P + 4) << 32);
+}
+
+STATIC
+BOOLEAN
+SigIs (
+  IN CONST UINT8        *Table,
+  IN CONST CHAR8        *Sig    // exactly 4 chars
+  )
+{
+  return Table[0] == (UINT8)Sig[0] && Table[1] == (UINT8)Sig[1] &&
+         Table[2] == (UINT8)Sig[2] && Table[3] == (UINT8)Sig[3];
+}
+
+STATIC
+BOOLEAN
+GuidMatches (
+  IN CONST EFI_GUID  *A,
+  IN CONST EFI_GUID  *B
+  )
+{
+  return CompareMem (A, B, sizeof (EFI_GUID)) == 0;
+}
+
+//
+// Basic sanity of an ACPI table pointer: header length in range.  A
+// bogus length would send the scanner off the end of the mapping.
+//
+STATIC
+BOOLEAN
+TableSane (
+  IN CONST UINT8  *Table
+  )
+{
+  UINT32  Len;
+
+  if (Table == NULL) {
+    return FALSE;
+  }
+  Len = Rd32 (Table + ACPI_HDR_LEN_OFF);
+  return Len >= ACPI_HDR_SIZE && Len <= 0x00100000;
+}
+
+// ---------------------------------------------------------------------------
+// AML scanning.
+// ---------------------------------------------------------------------------
+
+//
+// Number of bytes occupied by the AML PkgLength encoding at Aml[Pos]
+// (SDM 20.2.4: lead byte < 0x40 -> 1 byte total, 0x40..0x7F -> 2,
+// 0x80..0xBF -> 3, else 4).
+//
+STATIC
+UINTN
+AmlPkgLengthBytes (
+  IN CONST UINT8  *Aml,
+  IN UINTN         Pos,
+  IN UINTN         Len
+  )
+{
+  if (Pos >= Len) {
+    return 0;
+  }
+  if (Aml[Pos] < 0x40) {
+    return 1;
+  }
+  if (Aml[Pos] < 0x80) {
+    return 2;
+  }
+  if (Aml[Pos] < 0xC0) {
+    return 3;
+  }
+  return 4;
+}
+
+//
+// Consume one plain AML integer at Aml[*Pos] (ZeroOp / OneOp /
+// ByteConst / WordConst).  Returns FALSE at the first element that is
+// not a plain integer.  \_Sx packages hold small SLP_TYP values, so
+// these four encodings cover everything real firmware emits.
+//
+STATIC
+BOOLEAN
+AmlNextInteger (
+  IN CONST UINT8   *Aml,
+  IN UINTN          Len,
+  IN OUT UINTN     *Pos,
+  OUT UINT8        *Value
+  )
+{
+  if (*Pos >= Len) {
+    return FALSE;
+  }
+
+  if (Aml[*Pos] == AML_ZERO_OP) {
+    *Value = 0;
+    *Pos += 1;
+    return TRUE;
+  }
+  if (Aml[*Pos] == AML_ONE_OP) {
+    *Value = 1;
+    *Pos += 1;
+    return TRUE;
+  }
+  if (Aml[*Pos] == AML_BYTE_PREFIX && (*Pos + 1) < Len) {
+    *Value = Aml[*Pos + 1];
+    *Pos += 2;
+    return TRUE;
+  }
+  if (Aml[*Pos] == AML_WORD_PREFIX && (*Pos + 2) < Len) {
+    *Value = Aml[*Pos + 1];          // low byte is the SLP_TYP
+    *Pos += 3;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+//
+// Parse the SLP_TYP out of a Name(\_Sx, Package(...)) definition whose
+// NameSeg ends at NameSegEnd.  Layout: PkgOp, PkgLength, NumElements,
+// then elements; the FIRST element is the PM1a SLP_TYP (SDM 16.4.3.2).
+// Returns FALSE if the object is not a package with a plain leading
+// integer.
+//
+STATIC
+BOOLEAN
+ParseSxPackageTyp (
+  IN CONST UINT8   *Aml,
+  IN UINTN          Len,
+  IN UINTN          NameSegEnd,
+  OUT UINT8        *SlpTyp
+  )
+{
+  UINTN  Pos;
+  UINTN  PkgBytes;
+  UINT8  Value;
+
+  if (NameSegEnd >= Len || Aml[NameSegEnd] != AML_PACKAGE_OP) {
+    return FALSE;
+  }
+  Pos = NameSegEnd + 1;
+  PkgBytes = AmlPkgLengthBytes (Aml, Pos, Len);
+  if (PkgBytes == 0) {
+    return FALSE;
+  }
+  Pos += PkgBytes;                    // skip the PkgLength
+  Pos += 1;                           // skip the NumElements byte
+  if (!AmlNextInteger (Aml, Len, &Pos, &Value)) {
+    return FALSE;
+  }
+  *SlpTyp = Value;
+  return TRUE;
+}
+
+//
+// Scan one DSDT/SSDT body for \_S3 / \_S5 definitions:
+//
+//   Name(_S3, Package(...))    08 5F 53 33 5F <pkg>
+//   Method(_S3, ...) {...}     14 <pkg-len> 5F 53 33 5F <flags> ...
+//
+// \_S3 definitions are RENAMED to the inert user name ZZS3 (4-byte
+// NameSeg rewrite) so \_S3 no longer exists in the namespace the OS
+// builds and S3 is not offered.  \_S5 is left intact (its resume is a
+// cold boot, safe).  Both packages' SLP_TYP values are parsed.
+//
+// The rename is idempotent (renamed bytes no longer match "_S3_") and
+// every rename is logged so field debugging can correlate it.
+//
+STATIC
+VOID
+ScanSleepAml (
+  IN OUT UINT8             *Table,
+  IN UINTN                  TableLen,
+  OUT    ACPI_SLEEP_SCAN   *Out
+  )
+{
+  UINTN  i;
+
+  for (i = ACPI_HDR_SIZE; (i + 4) <= TableLen; i++) {
+    if (Table[i] != '_' || Table[i + 1] != 'S' || Table[i + 3] != '_' ||
+        (Table[i + 2] != '3' && Table[i + 2] != '5')) {
+      continue;
+    }
+
+    //
+    // Classify: is this a \_Sx DEFINITION (NameOp / MethodOp), or a
+    // random occurrence of the 4 bytes inside a data Buffer?  Only
+    // definitions are touched.
+    //
+    {
+      BOOLEAN  IsDef;
+
+      IsDef = FALSE;
+      if (i >= 1 && Table[i - 1] == AML_NAME_OP) {
+        IsDef = TRUE;                          // Name(_Sx, ...)
+      } else if (i >= 2 && Table[i - 2] == AML_METHOD_OP) {
+        IsDef = TRUE;                          // Method, 1-byte PkgLength
+      } else if (i >= 3 && Table[i - 3] == AML_METHOD_OP) {
+        IsDef = TRUE;                          // Method, 2-byte PkgLength
+      } else if (i >= 4 && Table[i - 4] == AML_METHOD_OP) {
+        IsDef = TRUE;                          // Method, 3-byte PkgLength
+      }
+
+      if (IsDef) {
+        BOOLEAN  TypValid;
+        UINT8    Typ;
+
+        TypValid = ParseSxPackageTyp (Table, TableLen, i + 4, &Typ);
+        if (Table[i + 2] == '3') {
+          Out->S3Found++;
+          if (TypValid) {
+            Out->S3Typ      = Typ;
+            Out->S3TypValid = TRUE;
+          }
+          //
+          // The rename: "_S3_" -> "ZZS3".  'ZZS3' is a valid user
+          // NameSeg with no ACPI-defined meaning; nothing evaluates
+          // it, and nothing in firmware references \_S3 by name.
+          // Gated on mRenameS3: the entry scan only PARSES (the S3
+          // policy — keep \_S3 when the dispatch hook is armed,
+          // remove it when not — is decided at ReadyToBoot).
+          //
+          if (mRenameS3) {
+            Table[i]     = 'Z';
+            Table[i + 1] = 'Z';
+            Table[i + 2] = 'S';
+            Table[i + 3] = '3';
+            Out->RenamedS3++;
+          }
+        } else {
+          if (TypValid) {
+            Out->S5Typ      = Typ;
+            Out->S5TypValid = TRUE;
+          }
+        }
+      }
+    }
+  }
+}
+
+//
+// Recompute an ACPI table checksum: the sum of ALL bytes of the table
+// (checksum byte zeroed) must be 0 mod 256.
+//
+STATIC
+VOID
+AcpiFixChecksum (
+  IN OUT UINT8  *Table
+  )
+{
+  UINT32  Len;
+  UINTN   Sum;
+  UINT32  i;
+
+  Len = Rd32 (Table + ACPI_HDR_LEN_OFF);
+  if (Len < ACPI_HDR_SIZE || Len > 0x00100000) {
+    return;
+  }
+
+  Table[ACPI_HDR_CHECKSUM_OFF] = 0;
+  Sum = 0;
+  for (i = 0; i < Len; i++) {
+    Sum += Table[i];
+  }
+  Table[ACPI_HDR_CHECKSUM_OFF] = (UINT8)(0x100 - (Sum & 0xFF));
+}
+
+// ---------------------------------------------------------------------------
+// Table walk.
+// ---------------------------------------------------------------------------
+
+STATIC
+UINT8 *
+FindRsdp (
+  VOID
+  )
+{
+  UINTN  i;
+
+  if (gST == NULL || gST->ConfigurationTable == NULL) {
+    return NULL;
+  }
+
+  //
+  // Prefer the ACPI 2.0 (or later) entry: its RSDP carries XsdtAddress.
+  //
+  for (i = 0; i < gST->NumberOfTableEntries; i++) {
+    if (GuidMatches (&gST->ConfigurationTable[i].VendorGuid,
+                     &gEfiAcpi20TableGuid)) {
+      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+    }
+  }
+  for (i = 0; i < gST->NumberOfTableEntries; i++) {
+    if (GuidMatches (&gST->ConfigurationTable[i].VendorGuid,
+                     &gEfiAcpi10TableGuid)) {
+      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+    }
+  }
+  return NULL;
+}
+
+//
+// Set or clear the I/O-bitmap trap bit for one port.  Semantics (SDM
+// 25.6.4, identical to the MSR bitmaps): a bit SET to 1 makes accesses
+// to that port cause a VM exit; a bit CLEARED to 0 passes through.
+// Ports 0x0000-0x7FFF live in bitmap A, 0x8000-0xFFFF in bitmap B;
+// bit N of a bitmap is byte N>>3, bit N&7, with the in-bitmap index
+// Port&0x7FFF.  (OVMF/QEMU places PM1a_CNT at 0xB004 - inside bitmap
+// B - so both ranges must be handled.)  Exported: VmxInitCpuContext
+// arms the bitmaps at bring-up, the ReadyToBoot re-arm re-points them.
+//
+VOID
+Sse42HvIoBitmapSetTrap (
+  IN UINT8    *BitmapA,
+  IN UINT8    *BitmapB,
+  IN UINT16    Port,
+  IN BOOLEAN   Trap        // TRUE = set bit (trap), FALSE = clear bit (pass)
+  )
+{
+  UINT8  *Bm;
+  UINTN   Byte;
+  UINTN   Bit;
+
+  if (Port >= 0x8000) {
+    Bm = BitmapB;
+  } else {
+    Bm = BitmapA;
+  }
+  Byte = (Port & 0x7FFF) >> 3;
+  Bit  = Port & 7;
+  if (Trap) {
+    Bm[Byte] |= (UINT8)(1u << Bit);
+  } else {
+    Bm[Byte] &= (UINT8)~(1u << Bit);
+  }
+}
+
+//
+// Write the learned sleep-state fields into one per-CPU context.
+// Called from VmxInitCpuContext after its ZeroMem (VmxInitializeForCpuInner
+// wipes the whole context, so the fields must be re-published at arming
+// time) and from PublishSleepState for the whole-array publish.
+//
+VOID
+Sse42HvAcpiPublishToContext (
+  VMX_CPU_CONTEXT  *Ctx
+  )
+{
+  Ctx->Pm1aCntPort   = Sse42HvAcpiGetSleepPort ();
+  Ctx->S3SlpTyp      = mS3SlpTyp;
+  Ctx->S3SlpTypValid = mS3SlpTypValid;
+  Ctx->S5SlpTyp      = mS5SlpTyp;
+  Ctx->S5SlpTypValid = mS5SlpTypValid;
+}
+
+//
+// Publish the learned sleep state into every CPU slot of gVmxContext,
+// in BOTH image instances.  Pre-launch only the original exists (the
+// copy is identity); post-launch the copy is what the VM-exit path
+// reads, and only these five fields are pushed to it - never the SIPI
+// state machine the copy owns.
+//
+STATIC
+VOID
+PublishSleepState (
+  IN UINT16  Port
+  )
+{
+  UINTN             i;
+  VMX_CPU_CONTEXT   *CopyCtx;
+
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    Sse42HvAcpiPublishToContext (&gVmxContext[i]);
+  }
+
+  CopyCtx = (VMX_CPU_CONTEXT *)VmxHostCopyOf ((VOID *)gVmxContext);
+  if (CopyCtx != (VMX_CPU_CONTEXT *)gVmxContext) {
+    for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+      CopyCtx[i].Pm1aCntPort   = Port;
+      CopyCtx[i].S3SlpTyp      = mS3SlpTyp;
+      CopyCtx[i].S3SlpTypValid = mS3SlpTypValid;
+      CopyCtx[i].S5SlpTyp      = mS5SlpTyp;
+      CopyCtx[i].S5SlpTypValid = mS5SlpTypValid;
+    }
+  }
+}
+
+/**
+  Scan the firmware's DSDT/SSDTs, remove the \_S3 advertisement, learn
+  the SLP_TYP values and the PM1a_CNT port.  Idempotent; if the ACPI
+  tables are not installed yet (RSDP absent or zero DSDT/SSDTs found)
+  it leaves the retry flag clear so Sse42HvAcpiLateUpdate can run it
+  again at ReadyToBoot.
+**/
+VOID
+Sse42HvAcpiScanAndPatch (
+  VOID
+  )
+{
+  UINT8             *Rsdp;
+  UINT8             *Sdt;
+  UINTN              EntrySize;
+  UINTN              EntryCount;
+  UINTN              EntryIdx;
+  UINT32             SdtLen;
+  UINT8             **Tables = mTables;   // module-static: reused by the
+                                         // ReadyToBoot policy pass
+  UINTN              NumTables;
+  UINTN              i;
+  UINT16             LearnedPort;
+  ACPI_SLEEP_SCAN    Scan;
+  UINTN              TotalRenamed;
+
+  if (mSleepScanDone) {
+    return;
+  }
+
+  NumTables   = 0;
+  LearnedPort = 0;
+  TotalRenamed = 0;
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] ACPI scan phase: entry\n"));
+  Rsdp = FindRsdp ();
+  if (Rsdp == NULL ||
+      Rsdp[0] != 'R' || Rsdp[1] != 'S' || Rsdp[2] != 'D' || Rsdp[3] != ' ' ||
+      Rsdp[4] != 'P' || Rsdp[5] != 'T' || Rsdp[6] != 'R' || Rsdp[7] != ' ') {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] ACPI sleep scan: RSDP not in the UEFI config table "
+            "yet (deferred)\n"));
+    return;
+  }
+
+  if (Rsdp[RSDP_REVISION_OFF] >= 2 && Rd64 (Rsdp + RSDP_XSDT_ADDR_OFF) != 0) {
+    Sdt       = (UINT8 *)(UINTN)Rd64 (Rsdp + RSDP_XSDT_ADDR_OFF);
+    EntrySize = 8;
+  } else if (Rd32 (Rsdp + RSDP_RSDT_ADDR_OFF) != 0) {
+    Sdt       = (UINT8 *)(UINTN)Rd32 (Rsdp + RSDP_RSDT_ADDR_OFF);
+    EntrySize = 4;
+  } else {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] ACPI sleep scan: RSDP has no SDT pointer\n"));
+    mSleepScanDone = TRUE;
+    return;
+  }
+
+  if (!TableSane (Sdt) ||
+      !SigIs (Sdt, EntrySize == 8 ? "XSDT" : "RSDT")) {
+    DEBUG ((DEBUG_WARN, "[Sse42Hv] ACPI sleep scan: XSDT/RSDT invalid\n"));
+    mSleepScanDone = TRUE;
+    return;
+  }
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] ACPI scan phase: SDT ok, len=0x%x\n", (UINT64)Rd32 (Sdt + ACPI_HDR_LEN_OFF)));
+  SdtLen     = Rd32 (Sdt + ACPI_HDR_LEN_OFF);
+  EntryCount = (SdtLen - ACPI_HDR_SIZE) / EntrySize;
+  if (EntryCount > 128) {
+    EntryCount = 128;
+  }
+
+  for (EntryIdx = 0; EntryIdx < EntryCount; EntryIdx++) {
+    UINT8   *Tbl;
+    UINT32   Len;
+
+    if (EntrySize == 8) {
+      Tbl = (UINT8 *)(UINTN)Rd64 (Sdt + ACPI_HDR_SIZE + EntryIdx * 8);
+    } else {
+      Tbl = (UINT8 *)(UINTN)Rd32 (Sdt + ACPI_HDR_SIZE + EntryIdx * 4);
+    }
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] ACPI scan phase: entry %lu\n", (UINT64)EntryIdx));
+    if (!TableSane (Tbl)) {
+      continue;
+    }
+    Len = Rd32 (Tbl + ACPI_HDR_LEN_OFF);
+
+    if (SigIs (Tbl, "FACP")) {
+      //
+      // FADT: PM1a_CNT port (flat field - stable across every FADT
+      // revision, and populated on OVMF and real firmware alike) and
+      // the DSDT pointer.
+      //
+      if (LearnedPort == 0 && Len >= FADT_PM1A_CNT_MIN_LEN) {
+        UINT32  FlatPort;
+
+        FlatPort = Rd32 (Tbl + FADT_PM1A_CNT_OFF);
+        if (FlatPort != 0 && FlatPort <= 0xFFFF) {
+          LearnedPort = (UINT16)FlatPort;
+        }
+      }
+      if (NumTables < ACPI_MAX_TABLES && Len >= FADT_DSDT_MIN_LEN) {
+        UINT8  *Dsdt;
+
+        Dsdt = (UINT8 *)(UINTN)Rd32 (Tbl + FADT_DSDT_OFF);
+        if (Dsdt != NULL && TableSane (Dsdt) && SigIs (Dsdt, "DSDT")) {
+          Tables[NumTables++] = Dsdt;
+        }
+      }
+    } else if (SigIs (Tbl, "SSDT")) {
+      if (NumTables < ACPI_MAX_TABLES) {
+        Tables[NumTables++] = Tbl;
+      }
+    }
+  }
+
+  for (i = 0; i < NumTables; i++) {
+    ZeroMem (&Scan, sizeof (Scan));
+    ScanSleepAml (Tables[i], Rd32 (Tables[i] + ACPI_HDR_LEN_OFF), &Scan);
+
+    mS3FoundTotal  += Scan.S3Found;
+    TotalRenamed   += Scan.RenamedS3;
+    if (Scan.S3TypValid) {
+      mS3SlpTyp      = Scan.S3Typ;
+      mS3SlpTypValid = TRUE;
+    }
+    if (Scan.S5TypValid) {
+      mS5SlpTyp      = Scan.S5Typ;
+      mS5SlpTypValid = TRUE;
+    }
+
+    if (Scan.RenamedS3 != 0) {
+      AcpiFixChecksum (Tables[i]);
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] ACPI: renamed %lu _S3 definition(s) in the %a at "
+              "0x%lx\n",
+              (UINT64)Scan.RenamedS3,
+              SigIs (Tables[i], "DSDT") ? "DSDT" : "SSDT",
+              (UINT64)(UINTN)Tables[i]));
+    }
+  }
+
+  mTablesScanned  = NumTables;
+  mTableCount     = NumTables;
+  mS3RenamedTotal = TotalRenamed;
+  if (LearnedPort != 0) {
+    gSse42HvSleepPort = LearnedPort;
+  }
+
+  //
+  // Done unless we found nothing to scan - a completely empty XSDT at
+  // driver entry usually means the ACPI driver has not installed its
+  // SSDTs yet, so leave the flag clear for the ReadyToBoot retry.
+  //
+  mSleepScanDone = (NumTables != 0);
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ACPI sleep-state scan: %lu DSDT/SSDT table(s), "
+          "_S3 found=%lu (policy applied at ReadyToBoot), PM1a_CNT "
+          "port=0x%x, S3 SLP_TYP=%u%a S5 SLP_TYP=%u%a\n",
+          (UINT64)NumTables,
+          (UINT64)mS3FoundTotal,
+          (UINT32)Sse42HvAcpiGetSleepPort (),
+          (UINT32)mS3SlpTyp, mS3SlpTypValid ? "" : "?",
+          (UINT32)mS5SlpTyp, mS5SlpTypValid ? "" : "?"));
+
+  PublishSleepState (Sse42HvAcpiGetSleepPort ());
+}
+
+/**
+  Apply the S3 ACPI policy at ReadyToBoot, once the armed state is
+  final.  Armed (S3Resume.c registered the boot-script dispatch hook):
+  \_S3 is KEPT — suspend to RAM is safe, the hypervisor re-arms during
+  the resume.  Unarmed: \_S3 is removed (rename + checksum fix) so no
+  OS is ever offered the one sleep state whose resume path skips the
+  hypervisor, and HandleIoInstruction refuses S3-typed writes.
+**/
+VOID
+Sse42HvAcpiApplyS3Policy (
+  IN BOOLEAN  KeepS3
+  )
+{
+  ACPI_SLEEP_SCAN  Scan;
+  UINTN            TotalRenamed;
+  UINTN            i;
+
+  if (mTableCount == 0) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] ACPI S3 policy: no tables recorded - S3 stays "
+            "as the firmware advertises it\n"));
+    return;
+  }
+
+  if (KeepS3) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ACPI S3 policy: ARMED - \\_S3 KEPT (suspend to RAM "
+            "works; the hypervisor re-arms during the S3 resume before "
+            "control returns to the OS)\n"));
+    return;
+  }
+
+  //
+  // Unarmed: rename every \_S3 definition in the recorded tables.
+  //
+  mRenameS3    = TRUE;
+  TotalRenamed = 0;
+  for (i = 0; i < mTableCount; i++) {
+    ZeroMem (&Scan, sizeof (Scan));
+    ScanSleepAml (mTables[i], Rd32 (mTables[i] + ACPI_HDR_LEN_OFF), &Scan);
+    TotalRenamed += Scan.RenamedS3;
+    if (Scan.RenamedS3 != 0) {
+      AcpiFixChecksum (mTables[i]);
+    }
+  }
+
+  mS3RenamedTotal = TotalRenamed;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ACPI S3 policy: UNARMED - \\_S3 REMOVED (%lu "
+          "definition(s) renamed): S3 resume would wake the OS without "
+          "the hypervisor, so it is not offered; S3-typed writes are "
+          "refused\n", (UINT64)TotalRenamed));
+
+  if (mS3FoundTotal > TotalRenamed) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI: a _S3 definition could not be renamed - S3 "
+            "may still be advertised; disable S3 in BIOS setup\n"));
+  }
+}
+
+/**
+  ReadyToBoot retry.  If the entry-time scan deferred (no ACPI tables
+  yet), run it now - the tables are certainly installed before BDS
+  launches the OS loader - and re-arm the I/O bitmaps if the port
+  learned now differs from the one they were armed with at launch.
+**/
+VOID
+Sse42HvAcpiLateUpdate (
+  VOID
+  )
+{
+  UINT16  ArmedPort;
+  UINT16  NewPort;
+  UINTN   i;
+
+  if (mSleepScanDone) {
+    return;
+  }
+
+  ArmedPort = gVmxContext[0].Pm1aCntPort;   // capture BEFORE the rescan
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ACPI sleep scan deferred to ReadyToBoot - retrying\n"));
+  Sse42HvAcpiScanAndPatch ();
+
+  if (!mSleepScanDone) {
+    mSleepScanDone = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI sleep scan: no DSDT/SSDT even at ReadyToBoot - "
+            "cannot remove _S3 (firmware without ACPI tables?)\n"));
+    return;
+  }
+
+  NewPort = Sse42HvAcpiGetSleepPort ();
+  if (NewPort != 0 && ArmedPort != 0 && NewPort != ArmedPort) {
+    //
+    // The bitmaps were armed at launch with the then-known port (the
+    // PCD default if the FADT was not installed).  Re-arm: restore
+    // pass-through on the old port, trap on the new one.  The bitmap
+    // memory lives in the reserved host block - the same physical
+    // pages every VMCS points at - so this takes effect on the next
+    // VM-entry I/O check without touching the VMCS.
+    //
+    for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+      UINT8  *BitmapA;
+      UINT8  *BitmapB;
+
+      BitmapA = gVmxContext[i].IoBitmapA;
+      BitmapB = gVmxContext[i].IoBitmapB;
+      if (BitmapA == NULL || BitmapB == NULL) {
+        continue;
+      }
+      Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, ArmedPort, FALSE);
+      if (ArmedPort != 0xFFFF) {
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(ArmedPort + 1), FALSE);
+      }
+      Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, NewPort, TRUE);
+      if (NewPort != 0xFFFF) {
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(NewPort + 1), TRUE);
+      }
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ACPI late scan re-armed PM1a_CNT trap port "
+            "0x%x -> 0x%x\n", (UINT32)ArmedPort, (UINT32)NewPort));
+  }
+}
+
+/**
+  Effective PM1a_CNT port: the FADT value when the scan learned one,
+  the PCD default otherwise.  Used by VmxInitCpuContext when arming
+  the I/O bitmaps.
+**/
+UINT16
+Sse42HvAcpiGetSleepPort (
+  VOID
+  )
+{
+  if (gSse42HvSleepPort != 0) {
+    return gSse42HvSleepPort;
+  }
+  return FixedPcdGet16 (PcdSse42HvPm1aCntPort);
+}
+
+// ---------------------------------------------------------------------------
+// Unit test: a synthetic DSDT exercised through the exact scanner the
+// live tables go through.  Verified: both _S3 forms renamed (NameOp +
+// MethodOp), _S5 untouched and parsed, SLP_TYP values extracted from
+// both integer encodings (ByteConst and ZeroOp), checksum repair, and
+// idempotence.
+// ---------------------------------------------------------------------------
+
+#define TEST_DSDT_LEN  72
+
+STATIC CONST UINT8  mTestDsdt[TEST_DSDT_LEN] = {
+  //
+  // Header (36 bytes).
+  //
+  'D','S','D','T',  TEST_DSDT_LEN,0,0,0,  2, 0,
+  'Z','A','I','Z','A','I',
+  'S','S','E','4','2','H','V','0',
+  1,0,0,0,  'Z','A','I','Z',  1,0,0,0,
+  //
+  // Name(_S3, Package(2){1, 1})  - SLP_TYP 1 via ByteConsts.
+  //
+  0x08, '_','S','3','_',  0x12, 0x05, 0x02, 0x0A, 0x01, 0x0A, 0x01,
+  //
+  // Name(_S5, Package(2){Zero, Zero})  - SLP_TYP 0 via ZeroOps.
+  //
+  0x08, '_','S','5','_',  0x12, 0x03, 0x02, 0x00, 0x00,
+  //
+  // Method(_S3, 0, ...) { }  - 1-byte PkgLength; must be renamed too.
+  //
+  0x14, 0x05, '_','S','3','_', 0x00,
+  //
+  // Padding to TEST_DSDT_LEN.
+  //
+  0,0,0,0,0,0,0
+};
+
+BOOLEAN
+Sse42HvAcpiSelfTest (
+  VOID
+  )
+{
+  UINT8             Buf[TEST_DSDT_LEN];
+  ACPI_SLEEP_SCAN   Scan;
+  UINTN             Sum;
+  UINTN             i;
+
+  CopyMem (Buf, mTestDsdt, sizeof (Buf));
+
+  //
+  // The unit test exercises the RENAMING scanner, so enable the rename
+  // gate for the duration of the test (the live-scan policy gate is
+  // decided by Sse42HvAcpiApplyS3Policy).
+  //
+  mRenameS3 = TRUE;
+
+  //
+  // Pass 1: both _S3 definitions found and renamed; SLP_TYP parsed
+  // from both encodings.
+  //
+  ZeroMem (&Scan, sizeof (Scan));
+  ScanSleepAml (Buf, sizeof (Buf), &Scan);
+
+  if (Scan.S3Found != 2 || Scan.RenamedS3 != 2 ||
+      !Scan.S3TypValid || Scan.S3Typ != 1 ||
+      !Scan.S5TypValid || Scan.S5Typ != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI _S3-removal self-test FAIL: found=%lu "
+            "renamed=%lu s3=%u%a s5=%u%a\n",
+            (UINT64)Scan.S3Found, (UINT64)Scan.RenamedS3,
+            (UINT32)Scan.S3Typ, Scan.S3TypValid ? "" : "?",
+            (UINT32)Scan.S5Typ, Scan.S5TypValid ? "" : "?"));
+    return FALSE;
+  }
+
+  //
+  // The two renamed NameSegs read ZZS3; the _S5 NameSeg is untouched.
+  //
+  if (Buf[37] != 'Z' || Buf[38] != 'Z' || Buf[39] != 'S' || Buf[40] != '3' ||
+      Buf[60] != 'Z' || Buf[61] != 'Z' || Buf[62] != 'S' || Buf[63] != '3' ||
+      Buf[49] != '_' || Buf[50] != 'S' || Buf[51] != '5' || Buf[52] != '_') {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI _S3-removal self-test FAIL: rename bytes\n"));
+    return FALSE;
+  }
+
+  //
+  // Checksum repair: the whole table must now sum to 0 mod 256.
+  //
+  AcpiFixChecksum (Buf);
+  Sum = 0;
+  for (i = 0; i < sizeof (Buf); i++) {
+    Sum += Buf[i];
+  }
+  if ((Sum & 0xFF) != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI _S3-removal self-test FAIL: checksum 0x%x\n",
+            (UINT32)(Sum & 0xFF)));
+    return FALSE;
+  }
+
+  //
+  // Pass 2 (idempotence): nothing left to rename; _S5 still parses.
+  //
+  ZeroMem (&Scan, sizeof (Scan));
+  ScanSleepAml (Buf, sizeof (Buf), &Scan);
+  mRenameS3 = FALSE;
+  if (Scan.S3Found != 0 || Scan.RenamedS3 != 0 ||
+      !Scan.S5TypValid || Scan.S5Typ != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI _S3-removal self-test FAIL: not idempotent\n"));
+    return FALSE;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ACPI _S3-removal self-test OK (renamed=2, s3typ=1, "
+          "s5typ=0, checksum ok, idempotent; live scan: tables=%lu "
+          "found=%lu renamed=%lu)\n",
+          (UINT64)mTablesScanned, (UINT64)mS3FoundTotal,
+          (UINT64)mS3RenamedTotal));
+  return TRUE;
+}

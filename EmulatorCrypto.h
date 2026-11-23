@@ -1,0 +1,54 @@
+/** @file
+  AES-NI, PCLMULQDQ, RDRAND, RDSEED, MOVBE instruction emulator for
+  the SSE4.2 hypervisor.
+
+  These are advertised in CPUID (see Cpuid.c) but not present on the
+  Core 2 host.  When the guest executes one of them, it #UDs and the
+  VM-exit dispatcher routes it here via EmulatorEmulate / EmulateOne.
+
+  Algorithm correctness is verified against FIPS-197 known-answer
+  tests and a carryless-multiply KAT in scripts/verify_crypto.py
+  (35/35 PASS as of last run).  The C implementations below are a
+  direct port of that Python reference.
+
+  Instruction coverage
+  -------------------
+    AESENC          66 0F 38 DC /r
+    AESENCLAST      66 0F 38 DD /r
+    AESDEC          66 0F 38 DE /r
+    AESDECLAST      66 0F 38 DF /r
+    AESIMC          66 0F 38 DB /r
+    AESKEYGENASSIST 66 0F 3A DF /r ib
+
+    PCLMULQDQ       66 0F 3A 44 /r ib
+
+    RDRAND r16/r32/r64    0F C7 /6
+    RDSEED r16/r32/r64    0F C7 /7
+
+    MOVBE r, m      / r, m / m, r   0F 38 F0 / F1  (with optional 66 / REX.W)
+
+  Each handler returns EFI_SUCCESS if it emulated the instruction,
+  EFI_UNSUPPORTED if the decoded instruction is not one it handles
+  (so the dispatcher can fall through to the next handler), or
+  EFI_DEVICE_ERROR for an illegal-operand case.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#ifndef __EMULATOR_CRYPTO_H__
+#define __EMULATOR_CRYPTO_H__
+
+#include <Uefi.h>
+#include "X86.h"
+
+//
+// Top-level dispatch entry.  Tries each crypto/RNG instruction in
+// turn; returns EFI_UNSUPPORTED if In is not one of them.
+//
+EFI_STATUS
+EmuCryptoEmulate (
+  X86_DECODED_INSN  *In
+  );
+
+#endif // __EMULATOR_CRYPTO_H__

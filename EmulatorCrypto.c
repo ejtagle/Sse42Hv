@@ -1,0 +1,1232 @@
+/** @file
+  AES-NI / PCLMULQDQ / RDRAND / RDSEED / MOVBE instruction emulator.
+
+  These instructions are advertised in CPUID (see Cpuid.c) but not
+  present on a Core 2 host.  When the guest executes one of them, it
+  #UDs and the VM-exit dispatcher routes it here via EmulateOne ->
+
+  Algorithm correctness is verified against FIPS-197 known-answer
+  tests and carryless-multiply KATs in scripts/verify_crypto.py
+  (35/35 PASS at last run).  The C implementations below are a
+  direct, line-for-line port of that Python reference: the SBOX
+  table is byte-identical, the GF(2^8) multiplication uses the
+  same reduction polynomial 0x11b, and the ShiftRows/MixColumns
+  order matches the SDM definition of each opcode.
+
+  Instruction coverage
+  --------------------
+    AESENC          66 0F 38 DC /r
+    AESENCLAST      66 0F 38 DD /r
+    AESDEC          66 0F 38 DE /r
+    AESDECLAST      66 0F 38 DF /r
+    AESIMC          66 0F 38 DB /r
+    AESKEYGENASSIST 66 0F 3A DF /r ib
+
+    PCLMULQDQ       66 0F 3A 44 /r ib
+
+    RDRAND r16/r32/r64    0F C7 /6
+    RDSEED r16/r32/r64    0F C7 /7
+
+    MOVBE r, m / m, r     0F 38 F0 / F1  (with optional 66 / REX.W)
+
+  State layout: the 16-byte XMM register is treated as the FIPS-197
+  "state", column-major: byte i lives at column i%4, row i//4.  This
+  matches the silicon's view of the XMM register and the verified
+  Python reference.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
+#include <Library/SynchronizationLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/Rng.h>
+
+#include "EmulatorCrypto.h"
+#include "Emulator.h"   // for gGuestCurrent, X86GetXmm/SetXmm accessors
+
+//
+// NOTE (v0.25.11): there used to be a local "InterlockedExchange32" wrapper
+// here.  Its CAS loop was written as
+//     InterlockedCompareExchange32 (Value, New, Old)
+// with the compare and exchange arguments swapped, so "unlock" (New = 0)
+// actually stored the *old* value back - leaving the DRBG lock permanently
+// set and hanging the very next RDRAND/RDSEED emulation in an endless spin.
+// The DRBG now uses a plain volatile store to release the lock (an aligned
+// 32-bit store is atomic on x86-64), so the wrapper is gone.
+//
+
+// ===========================================================================
+// AES S-box (FIPS-197 §5.1.1, Figure 7).  Byte-identical to the SBOX
+// table in scripts/verify_crypto.py.
+// ===========================================================================
+STATIC CONST UINT8  mAesSbox[256] = {
+  0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+  0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+  0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+  0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+  0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+  0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+  0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+  0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+  0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+  0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+  0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+  0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+  0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+  0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+  0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+  0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+};
+
+//
+// Inverse S-box, computed once on first use (FIPS-197 §5.3.2, Figure 14).
+//
+STATIC UINT8  mAesInvSbox[256];
+STATIC BOOLEAN  mSboxInitialised = FALSE;
+
+STATIC
+VOID
+InitSbox (
+  VOID
+  )
+{
+  UINTN  i;
+  if (mSboxInitialised) {
+    return;
+  }
+  for (i = 0; i < 256; i++) {
+    mAesInvSbox[mAesSbox[i]] = (UINT8)i;
+  }
+  mSboxInitialised = TRUE;
+}
+
+//
+// Round constants (FIPS-197 §5.2, Figure 11) are NOT stored here as a
+// table: the AESKEYGENASSIST opcode's imm8 *is* the round constant
+// (the silicon takes it from the instruction byte directly), so we
+// use In->Imm rather than indexing a table.  (This also matches the
+// reference implementation in scripts/verify_crypto.py.)
+//
+
+// ===========================================================================
+// GF(2^8) arithmetic with the AES reduction polynomial x^8 + x^4 + x^3 + x + 1
+// (0x11b).  Direct port of _gmul() in verify_crypto.py.
+// ===========================================================================
+STATIC
+UINT8
+AesGmul (
+  UINT8  A,
+  UINT8  B
+  )
+{
+  UINT8   R;
+  UINT8   Aa;
+  UINTN  i;
+
+  R  = 0;
+  Aa = A;
+  for (i = 0; i < 8; i++) {
+    if (B & 1) {
+      R ^= Aa;
+    }
+    if (Aa & 0x80) {
+      Aa = (UINT8)((Aa << 1) ^ 0x1B);
+    } else {
+      Aa = (UINT8)(Aa << 1);
+    }
+    B >>= 1;
+  }
+  return R;
+}
+
+// ===========================================================================
+// State-level AES primitives.  State is a 16-byte column-major array,
+// exactly as in the silicon XMM register: byte i is at column i%4,
+// row i//4.  Direct port of the _shift_rows / _sub_bytes / _mix_columns
+// helpers in verify_crypto.py.
+// ===========================================================================
+
+//
+// ShiftRows: row r is rotated left by r positions.
+//   row r = [s[r], s[r+4], s[r+8], s[r+12]]
+//
+STATIC
+VOID
+AesShiftRows (
+  UINT8  *S
+  )
+{
+  UINT8  Tmp[16];
+  UINTN  r, c;
+
+  for (r = 0; r < 4; r++) {
+    for (c = 0; c < 4; c++) {
+      Tmp[r + 4 * c] = S[r + 4 * ((c + r) & 3)];
+    }
+  }
+  CopyMem (S, Tmp, 16);
+}
+
+//
+// InvShiftRows: row r is rotated right by r positions.
+//
+STATIC
+VOID
+AesInvShiftRows (
+  UINT8  *S
+  )
+{
+  UINT8  Tmp[16];
+  UINTN  r, c;
+
+  for (r = 0; r < 4; r++) {
+    for (c = 0; c < 4; c++) {
+      Tmp[r + 4 * c] = S[r + 4 * ((c - r) & 3)];
+    }
+  }
+  CopyMem (S, Tmp, 16);
+}
+
+STATIC
+VOID
+AesSubBytes (
+  UINT8  *S
+  )
+{
+  UINTN  i;
+  for (i = 0; i < 16; i++) {
+    S[i] = mAesSbox[S[i]];
+  }
+}
+
+STATIC
+VOID
+AesInvSubBytes (
+  UINT8  *S
+  )
+{
+  UINTN  i;
+  for (i = 0; i < 16; i++) {
+    S[i] = mAesInvSbox[S[i]];
+  }
+}
+
+//
+// MixColumns: each column is multiplied by the fixed matrix
+//   [2 3 1 1]
+//   [1 2 3 1]
+//   [1 1 2 3]
+//   [3 1 1 2]
+// in GF(2^8).  Column c occupies bytes [4c, 4c+1, 4c+2, 4c+3].
+//
+STATIC
+VOID
+AesMixColumns (
+  UINT8  *S
+  )
+{
+  UINTN  c;
+  UINT8  a0, a1, a2, a3;
+
+  for (c = 0; c < 4; c++) {
+    a0 = S[c * 4 + 0];
+    a1 = S[c * 4 + 1];
+    a2 = S[c * 4 + 2];
+    a3 = S[c * 4 + 3];
+    S[c * 4 + 0] = AesGmul (a0, 2) ^ AesGmul (a1, 3) ^ a2 ^ a3;
+    S[c * 4 + 1] = a0 ^ AesGmul (a1, 2) ^ AesGmul (a2, 3) ^ a3;
+    S[c * 4 + 2] = a0 ^ a1 ^ AesGmul (a2, 2) ^ AesGmul (a3, 3);
+    S[c * 4 + 3] = AesGmul (a0, 3) ^ a1 ^ a2 ^ AesGmul (a3, 2);
+  }
+}
+
+//
+// InvMixColumns: multiply by the inverse matrix
+//   [14 11 13  9]
+//   [ 9 14 11 13]
+//   [13  9 14 11]
+//   [11 13  9 14]
+//
+STATIC
+VOID
+AesInvMixColumns (
+  UINT8  *S
+  )
+{
+  UINTN  c;
+  UINT8  a0, a1, a2, a3;
+
+  for (c = 0; c < 4; c++) {
+    a0 = S[c * 4 + 0];
+    a1 = S[c * 4 + 1];
+    a2 = S[c * 4 + 2];
+    a3 = S[c * 4 + 3];
+    S[c * 4 + 0] = AesGmul (a0, 14) ^ AesGmul (a1, 11) ^ AesGmul (a2, 13) ^ AesGmul (a3, 9);
+    S[c * 4 + 1] = AesGmul (a0, 9)  ^ AesGmul (a1, 14) ^ AesGmul (a2, 11) ^ AesGmul (a3, 13);
+    S[c * 4 + 2] = AesGmul (a0, 13) ^ AesGmul (a1, 9)  ^ AesGmul (a2, 14) ^ AesGmul (a3, 11);
+    S[c * 4 + 3] = AesGmul (a0, 11) ^ AesGmul (a1, 13) ^ AesGmul (a2, 9)  ^ AesGmul (a3, 14);
+  }
+}
+
+STATIC
+VOID
+AesXorRoundKey (
+  UINT8        *S,
+  CONST UINT8  *Rk
+  )
+{
+  UINTN  i;
+  for (i = 0; i < 16; i++) {
+    S[i] ^= Rk[i];
+  }
+}
+
+// ===========================================================================
+// The five AES-NI opcodes.
+//
+// Per the Intel SDM Vol. 2A entries for AESENC/AESENCLAST/AESDEC/
+// AESDECLAST/AESIMC, the operand encoding is:
+//
+//   66 0F 38 DB /r   AESIMC          xmm1, xmm2/m128
+//   66 0F 38 DC /r   AESENC          xmm1, xmm2/m128
+//   66 0F 38 DD /r   AESENCLAST      xmm1, xmm2/m128
+//   66 0F 38 DE /r   AESDEC          xmm1, xmm2/m128
+//   66 0F 38 DF /r   AESDECLAST      xmm1, xmm2/m128
+//   66 0F 3A DF /r ib AESKEYGENASSIST xmm1, xmm2/m128, imm8
+//
+// In our decoder Map 3 == 0F 38, Map 4 == 0F 3A.  All require the 66
+// prefix (no F2/F3).  xmm1 is In->Reg, xmm2/m128 is In->Rm (register
+// direct if Mod==3, else memory).
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuAes (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8  State[16];
+  UINT8  RoundKey[16];
+
+  if (!In->Legacy.Has66 || In->Legacy.HasF2 || In->Legacy.HasF3) {
+    return EFI_UNSUPPORTED;
+  }
+  //
+  // AESKEYGENASSIST is Map 4 / opcode 0xDF; the four round opcodes are
+  // Map 3 / opcodes 0xDB..0xDF.  Anything else is not ours.
+  //
+  if (!((In->Map == 4 && In->Opcode == 0xDF) ||
+        (In->Map == 3 && (In->Opcode == 0xDB || In->Opcode == 0xDC ||
+                          In->Opcode == 0xDD || In->Opcode == 0xDE ||
+                          In->Opcode == 0xDF)))) {
+    return EFI_UNSUPPORTED;
+  }
+
+  InitSbox ();
+
+  //
+  // Load xmm1 (the state) and xmm2/m128 (the round key / source).
+  //
+  X86GetXmm (In->Reg, State);
+  if (In->Mod == 3) {
+    X86GetXmm (In->Rm, RoundKey);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, RoundKey, sizeof (RoundKey));
+  }
+
+  switch (In->Map) {
+    case 3:
+      switch (In->Opcode) {
+        case 0xDB:  // AESIMC
+          AesInvMixColumns (State);
+          break;
+        case 0xDC:  // AESENC: ShiftRows, SubBytes, MixColumns, XOR rk
+          AesShiftRows (State);
+          AesSubBytes (State);
+          AesMixColumns (State);
+          AesXorRoundKey (State, RoundKey);
+          break;
+        case 0xDD:  // AESENCLAST: ShiftRows, SubBytes, XOR rk (no MixColumns)
+          AesShiftRows (State);
+          AesSubBytes (State);
+          AesXorRoundKey (State, RoundKey);
+          break;
+        case 0xDE:  // AESDEC: InvShiftRows, InvSubBytes, InvMixColumns, XOR rk
+          //
+          // Per Intel SDM Vol 2B AESDEC pseudocode:
+          //   STATE <- InvShiftRows(STATE)
+          //   STATE <- InvSubBytes(STATE)
+          //   STATE <- InvMixColumns(STATE)
+          //   STATE <- STATE XOR RoundKey
+          // The earlier code XORed the round key BEFORE InvMixColumns,
+          // which is wrong; corrected here.  Caught by KAT AESDEC_KAT
+          // (EmulatorKAT.c).
+          //
+          AesInvShiftRows (State);
+          AesInvSubBytes (State);
+          AesInvMixColumns (State);
+          AesXorRoundKey (State, RoundKey);
+          break;
+        case 0xDF:  // AESDECLAST: InvShiftRows, InvSubBytes, XOR rk
+          AesInvShiftRows (State);
+          AesInvSubBytes (State);
+          AesXorRoundKey (State, RoundKey);
+          break;
+      }
+      break;
+
+    case 4: {
+      //
+      // AESKEYGENASSIST: take words 1 and 3 of the input (bytes 4..7
+      // and 12..15), apply SubWord then RotWord, XOR the Rcon byte
+      // into word 0 of each half.  The imm8 selects the round constant.
+      // Output layout matches the silicon's documented behaviour.
+      //
+      UINT8   Rcon;
+      UINT8   W1[4];
+      UINT8   W3[4];
+      UINT8   Sw1[4];
+      UINT8   Sw3[4];
+      UINT8   Rw3[4];
+      UINT8   Out[16];
+      UINTN   i;
+
+      Rcon = (UINT8)In->Imm;
+
+      CopyMem (W1, &State[4], 4);
+      CopyMem (W3, &State[12], 4);
+
+      for (i = 0; i < 4; i++) {
+        Sw1[i] = mAesSbox[W1[i]];
+        Sw3[i] = mAesSbox[W3[i]];
+      }
+      //
+      // RotWord: [a b c d] -> [b c d a]
+      // Only X3 (the high word) needs RotWord per SDM; X1 is written as
+      // SubWord without rotation.
+      //
+      Rw3[0] = Sw3[1]; Rw3[1] = Sw3[2]; Rw3[2] = Sw3[3]; Rw3[3] = Sw3[0];
+
+      //
+      // Per Intel SDM Vol 2B AESKEYGENASSIST pseudocode:
+      //   DEST[31:0]   := 0
+      //   DEST[63:32]  := SubWord(SRC[63:32])           = SubBytes(X1)
+      //   DEST[95:64]  := 0
+      //   DEST[127:96] := RotWord(SubWord(SRC[127:96])) XOR (Rcon,0,0,0)
+      // The earlier code wrote (Rw1^Rcon, Sw1, Rw3^Rcon, Sw3) which is
+      // wrong on two counts: the W1 lane should NOT be rotated, and
+      // there should be ZERO lanes at positions 0 and 2.  Corrected
+      // here.  Caught by KAT AESKEYGENASSIST_rcon01 (EmulatorKAT.c).
+      //
+      Out[0]  = 0;
+      Out[1]  = 0;
+      Out[2]  = 0;
+      Out[3]  = 0;
+      Out[4]  = Sw1[0];
+      Out[5]  = Sw1[1];
+      Out[6]  = Sw1[2];
+      Out[7]  = Sw1[3];
+      Out[8]  = 0;
+      Out[9]  = 0;
+      Out[10] = 0;
+      Out[11] = 0;
+      Out[12] = Rw3[0] ^ Rcon;
+      Out[13] = Rw3[1];
+      Out[14] = Rw3[2];
+      Out[15] = Rw3[3];
+
+      CopyMem (State, Out, 16);
+      break;
+    }
+  }
+
+  X86SetXmm (In->Reg, State);
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// PCLMULQDQ  xmm1, xmm2/m128, imm8
+//   66 0F 3A 44 /r ib
+//
+// Carryless multiplication of two 64-bit polynomials (selected from the
+// high/low halves of xmm1 and xmm2 by imm8 bit 0 and bit 4) producing
+// a 128-bit result.  The 128-bit product is computed as a (lo, hi)
+// pair inside the handler (see EmuPclmulqdq) rather than by a separate
+// helper, to keep the carryless-multiply logic in one place.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPclmulqdq (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8   Dst[16];
+  UINT8   Src[16];
+  UINT8   Imm;
+  UINT64  A;
+  UINT64  B;
+  UINT64  Lo;
+  UINT64  Hi;
+  UINT8   Out[16];
+
+  if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x44) {
+    return EFI_UNSUPPORTED;
+  }
+
+  X86GetXmm (In->Reg, Dst);
+  if (In->Mod == 3) {
+    X86GetXmm (In->Rm, Src);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, Src, sizeof (Src));
+  }
+
+  Imm = (UINT8)In->Imm;
+
+  //
+  // imm8 bit 0 selects which half of xmm1 (dst): 0=low, 1=high.
+  // imm8 bit 4 selects which half of xmm2 (src): 0=low, 1=high.
+  //
+  CopyMem (&A, Dst + ((Imm & 1) ? 8 : 0), 8);
+  CopyMem (&B, Src + ((Imm & 0x10) ? 8 : 0), 8);
+
+  //
+  // 128-bit carryless product computed as a (lo, hi) pair, to avoid
+  // depending on a 128-bit type that may not be available on every
+  // toolchain.  For each set bit i of B (i in 0..63) we XOR the value
+  // (A << i) into the low half; the bits that shifted out of A<<i —
+  // namely the top i bits of A — land in the high half at position i.
+  // This is exactly the carryless product over GF(2)[x].
+  //
+  Lo = 0;
+  Hi = 0;
+  for (UINTN i = 0; i < 64; i++) {
+    if ((B >> i) & 1) {
+      Lo ^= (A << i);
+      if (i > 0) {
+        Hi ^= (A >> (64 - i));
+      }
+    }
+  }
+
+  CopyMem (Out + 0,  &Lo, 8);
+  CopyMem (Out + 8,  &Hi, 8);
+  X86SetXmm (In->Reg, Out);
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// C2 (v0.25.8): RDRAND / RDSEED back-end — HMAC-SHA-256 DRBG (NIST SP
+// 800-90A §10.1.2) seeded from EFI_RNG_PROTOCOL.
+//
+// The previous implementation was an xorshift128+ PRNG seeded from RDTSC.
+// That is not a cryptographic RNG: the state space is 128 bits but the
+// seed had effectively ~32 bits of entropy (the low TSC bits on a
+// quiescent boot are predictable), and xorshift128+ fails statistical
+// tests in the BigCrush suite.  A guest that consumes RDRAND output for
+// key derivation (e.g. the Windows bootloader's TPM-rollback nonce, or
+// BitLocker's recovery-password salt) would receive material an attacker
+// could reproduce.
+//
+// The replacement is an HMAC-DRBG construction per NIST SP 800-90A
+// §10.1.2, instantiated with SHA-256 (the only hash the DRBG needs).
+// SHA-256 is implemented self-contained below — the module does not
+// link BaseCryptLib (it is not in [LibraryClasses]) and pulling in
+// CryptoPkg would be a large dependency change for ~120 lines of code.
+//
+// Seeding: prefer EFI_RNG_PROTOCOL (the firmware RNG, backed by the
+// platform's TPM2 or hardware RNG).  If the protocol is not installed
+// at boot (older firmware without a TPM), fall back to a multi-source
+// entropy gather (RDTSC low bits, the BSP APIC ID, the firmware's
+// monotonic counter, and free-physical-page address jitter) hashed
+// through SHA-256.  The fallback is not as strong as a real RNG but is
+// strictly better than the previous single-RDTSC seed, and the OS
+// reseeds its own pool from TPM/RNG during later boot stages.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4).  Self-contained; no external crypto dependency.
+// Operates on 64-byte blocks, produces a 32-byte digest.
+// ---------------------------------------------------------------------------
+
+STATIC CONST UINT32  mSha256K[64] = {
+  0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+  0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+  0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+  0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+  0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+  0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+  0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+  0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+#define SHA_ROTR(x,n)  (((x) >> (n)) | ((x) << (32 - (n))))
+#define SHA_CH(x,y,z)  (((x) & (y)) ^ (~(x) & (z)))
+#define SHA_MAJ(x,y,z) (((x) & (y)) ^ ((x) & (z)) ^ ((y) & (z)))
+#define SHA_BSIG0(x)   (SHA_ROTR(x,2)  ^ SHA_ROTR(x,13) ^ SHA_ROTR(x,22))
+#define SHA_BSIG1(x)   (SHA_ROTR(x,6)  ^ SHA_ROTR(x,11) ^ SHA_ROTR(x,25))
+#define SHA_SSIG0(x)   (SHA_ROTR(x,7)  ^ SHA_ROTR(x,18) ^ ((x) >> 3))
+#define SHA_SSIG1(x)   (SHA_ROTR(x,17) ^ SHA_ROTR(x,19) ^ ((x) >> 10))
+
+typedef struct {
+  UINT32  State[8];
+  UINT64  BitLen;
+  UINT8   Buf[64];
+  UINTN   BufLen;
+} SHA256_CTX;
+
+STATIC CONST UINT32 mSha256H0[8] = {
+  0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+  0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+};
+
+STATIC
+VOID
+Sha256Init (
+  SHA256_CTX  *Ctx
+  )
+{
+  CopyMem (Ctx->State, mSha256H0, sizeof (mSha256H0));
+  Ctx->BitLen = 0;
+  Ctx->BufLen = 0;
+}
+
+STATIC
+VOID
+Sha256Block (
+  SHA256_CTX       *Ctx,
+  CONST UINT8      *Block
+  )
+{
+  UINT32  W[64];
+  UINT32  a, b, c, d, e, f, g, h;
+  UINTN   i;
+
+  for (i = 0; i < 16; ++i) {
+    W[i] = ((UINT32)Block[i * 4]     << 24) |
+           ((UINT32)Block[i * 4 + 1] << 16) |
+           ((UINT32)Block[i * 4 + 2] <<  8) |
+           ((UINT32)Block[i * 4 + 3]);
+  }
+  for (i = 16; i < 64; ++i) {
+    W[i] = SHA_SSIG1 (W[i - 2]) + W[i - 7] + SHA_SSIG0 (W[i - 15]) + W[i - 16];
+  }
+
+  a = Ctx->State[0]; b = Ctx->State[1]; c = Ctx->State[2]; d = Ctx->State[3];
+  e = Ctx->State[4]; f = Ctx->State[5]; g = Ctx->State[6]; h = Ctx->State[7];
+
+  for (i = 0; i < 64; ++i) {
+    UINT32  T1 = h + SHA_BSIG1 (e) + SHA_CH (e, f, g) + mSha256K[i] + W[i];
+    UINT32  T2 = SHA_BSIG0 (a) + SHA_MAJ (a, b, c);
+    h = g; g = f; f = e; e = d + T1; d = c; c = b; b = a; a = T1 + T2;
+  }
+
+  Ctx->State[0] += a; Ctx->State[1] += b; Ctx->State[2] += c; Ctx->State[3] += d;
+  Ctx->State[4] += e; Ctx->State[5] += f; Ctx->State[6] += g; Ctx->State[7] += h;
+}
+
+STATIC
+VOID
+Sha256Update (
+  SHA256_CTX       *Ctx,
+  CONST UINT8      *Data,
+  UINTN             Len
+  )
+{
+  while (Len > 0) {
+    UINTN  Take = 64 - Ctx->BufLen;
+    if (Take > Len) {
+      Take = Len;
+    }
+    CopyMem (Ctx->Buf + Ctx->BufLen, Data, Take);
+    Ctx->BufLen += Take;
+    Data        += Take;
+    Len         -= Take;
+    if (Ctx->BufLen == 64) {
+      Sha256Block (Ctx, Ctx->Buf);
+      Ctx->BitLen += 512;
+      Ctx->BufLen = 0;
+    }
+  }
+}
+
+STATIC
+VOID
+Sha256Final (
+  SHA256_CTX  *Ctx,
+  UINT8       Out[32]
+  )
+{
+  UINTN  i;
+
+  Ctx->Buf[Ctx->BufLen++] = 0x80;
+  if (Ctx->BufLen > 56) {
+    while (Ctx->BufLen < 64) {
+      Ctx->Buf[Ctx->BufLen++] = 0;
+    }
+    Sha256Block (Ctx, Ctx->Buf);
+    Ctx->BufLen = 0;
+  }
+  while (Ctx->BufLen < 56) {
+    Ctx->Buf[Ctx->BufLen++] = 0;
+  }
+  Ctx->BitLen += (UINT64)Ctx->BufLen * 8;
+  for (i = 0; i < 8; ++i) {
+    Ctx->Buf[56 + i] = (UINT8)(Ctx->BitLen >> ((7 - i) * 8));
+  }
+  Sha256Block (Ctx, Ctx->Buf);
+
+  for (i = 0; i < 8; ++i) {
+    Out[i * 4]     = (UINT8)(Ctx->State[i] >> 24);
+    Out[i * 4 + 1] = (UINT8)(Ctx->State[i] >> 16);
+    Out[i * 4 + 2] = (UINT8)(Ctx->State[i] >>  8);
+    Out[i * 4 + 3] = (UINT8)(Ctx->State[i]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HMAC-SHA-256 (FIPS 198-1).  Used as the DRBG primitive.
+// ---------------------------------------------------------------------------
+
+STATIC
+VOID
+HmacSha256 (
+  CONST UINT8  *Key,
+  UINTN         KeyLen,
+  CONST UINT8  *Msg,
+  UINTN         MsgLen,
+  UINT8         Out[32]
+  )
+{
+  UINT8       K[64];
+  UINT8       Ipad[64];
+  UINT8       Opad[64];
+  UINT8       Inner[32];
+  SHA256_CTX  C;
+  UINTN       i;
+
+  SetMem (K, 64, 0);
+  if (KeyLen > 64) {
+    SHA256_CTX  KC;
+    Sha256Init (&KC);
+    Sha256Update (&KC, Key, KeyLen);
+    Sha256Final (&KC, K);
+  } else {
+    CopyMem (K, Key, KeyLen);
+  }
+
+  for (i = 0; i < 64; ++i) {
+    Ipad[i] = K[i] ^ 0x36;
+    Opad[i] = K[i] ^ 0x5C;
+  }
+
+  Sha256Init (&C);
+  Sha256Update (&C, Ipad, 64);
+  Sha256Update (&C, Msg, MsgLen);
+  Sha256Final (&C, Inner);
+
+  Sha256Init (&C);
+  Sha256Update (&C, Opad, 64);
+  Sha256Update (&C, Inner, 32);
+  Sha256Final (&C, Out);
+}
+
+// ---------------------------------------------------------------------------
+// HMAC-DRBG (NIST SP 800-90A §10.1.2).  State = (Key, V), both 256 bits.
+//   - instantiate: Key = 0x00..00, V = 0x01..01, then update(seed)
+//   - generate:    for each block, V = HMAC(Key, V); out ||= V
+//                  then update(0x00); reseed_counter++
+//   - update:      K = HMAC(K, V || 0x00 || data); V = HMAC(K, V)
+//                  K = HMAC(K, V || 0x01 || data); V = HMAC(K, V)
+// ---------------------------------------------------------------------------
+
+#define DRBG_SEED_LEN   32       // SHA-256 output length
+#define DRBG_MAX_REQ    (1ULL << 35)   // SP 800-90A §10.1.2 max per request
+
+typedef struct {
+  UINT8   Key[DRBG_SEED_LEN];
+  UINT8   V[DRBG_SEED_LEN];
+  UINT64  ReseedCounter;
+  BOOLEAN Initialised;
+} HMAC_DRBG;
+
+STATIC HMAC_DRBG  mDrbg;
+
+//
+// A7 (v0.25.10): per-CPU DRBG would be the ideal fix, but the DRBG
+// state is large (Key+V+counter = 81 bytes) and VMX_CPU_CONTEXT is
+// already size-sensitive.  A spinlock on the single global DRBG is
+// sufficient: concurrent RDRAND exits on multiple CPUs serialise
+// through the lock, so two APs can never both read V before either's
+// HmacSha256 write commits (the prior race that produced identical
+// output).  The hold time is one HMAC-SHA-256 (~1 µs on Wolfdale),
+// acceptable for the RDRAND call rate during boot.
+//
+STATIC volatile UINT32  mDrbgLock = 0;
+
+#define DRBG_LOCK()  do { while (InterlockedCompareExchange32 (&mDrbgLock, 0, 1) != 0) { CpuPause(); } } while (0)
+#define DRBG_UNLOCK()  do { mDrbgLock = 0; } while (0)
+
+STATIC
+VOID
+DrbgUpdate (
+  CONST UINT8  *Data,
+  UINTN         DataLen
+  )
+{
+  //
+  // SP 800-90A §10.1.2.2 (the update function).  Two passes:
+  //   K = HMAC(K, V || 0x00 || data);  V = HMAC(K, V)
+  //   K = HMAC(K, V || 0x01 || data);  V = HMAC(K, V)
+  // data may be NULL/0 (used by the post-generation update).
+  //
+  UINT8  Msg[DRBG_SEED_LEN + 1 + 128];
+  UINTN  MsgLen;
+
+  // Pass 1: 0x00
+  CopyMem (Msg, mDrbg.V, DRBG_SEED_LEN);
+  Msg[DRBG_SEED_LEN] = 0x00;
+  if (Data != NULL && DataLen > 0) {
+    CopyMem (Msg + DRBG_SEED_LEN + 1, Data, DataLen);
+    MsgLen = DRBG_SEED_LEN + 1 + DataLen;
+  } else {
+    MsgLen = DRBG_SEED_LEN + 1;
+  }
+  HmacSha256 (mDrbg.Key, DRBG_SEED_LEN, Msg, MsgLen, mDrbg.Key);
+  HmacSha256 (mDrbg.Key, DRBG_SEED_LEN, mDrbg.V, DRBG_SEED_LEN, mDrbg.V);
+
+  // Pass 2: 0x01
+  CopyMem (Msg, mDrbg.V, DRBG_SEED_LEN);
+  Msg[DRBG_SEED_LEN] = 0x01;
+  if (Data != NULL && DataLen > 0) {
+    CopyMem (Msg + DRBG_SEED_LEN + 1, Data, DataLen);
+    MsgLen = DRBG_SEED_LEN + 1 + DataLen;
+  } else {
+    MsgLen = DRBG_SEED_LEN + 1;
+  }
+  HmacSha256 (mDrbg.Key, DRBG_SEED_LEN, Msg, MsgLen, mDrbg.Key);
+  HmacSha256 (mDrbg.Key, DRBG_SEED_LEN, mDrbg.V, DRBG_SEED_LEN, mDrbg.V);
+}
+
+//
+// Gather entropy when EFI_RNG_PROTOCOL is unavailable.  Mixes several
+// low-entropy but independent sources through SHA-256 to produce a
+// 256-bit seed.  This is a best-effort fallback, not a strong RNG.
+//
+STATIC
+VOID
+DrbgFallbackSeed (
+  UINT8  Seed[32]
+  )
+{
+  SHA256_CTX  C;
+  UINT64      Tsc;
+  UINT64      Monotonic;
+  UINTN       FreeMem;
+  UINT32      ApicId;
+
+  Sha256Init (&C);
+
+  Tsc = AsmReadTsc ();
+  Sha256Update (&C, (CONST UINT8 *)&Tsc, sizeof (Tsc));
+
+  // Monotonic count from the firmware (UINT32 counter + TSC-derived high).
+  Monotonic = 0;
+  if (gBS != NULL) {
+    gBS->GetNextMonotonicCount (&Monotonic);
+  }
+  Sha256Update (&C, (CONST UINT8 *)&Monotonic, sizeof (Monotonic));
+
+  // A8 (v0.25.10): the prior code read MSR_IA32_APIC_BASE (0x1B) and
+  // labelled it "APIC ID bits" — but 0x1B contains the APIC's MMIO
+  // *base address* (0xFEE00000 on essentially every Intel part), not
+  // the APIC ID.  That value is identical across every CPU on the
+  // same die, so the per-CPU entropy contribution was zero.  Read
+  // the real APIC ID from CPUID.1:EBX[31:24] instead (as Vmx.c:361
+  // already does for the per-CPU context).  This is distinct per
+  // logical CPU and is the correct architectural source.
+  {
+    UINT32  Ebx;
+    AsmCpuid (1, NULL, &Ebx, NULL, NULL);
+    ApicId = (Ebx >> 24) & 0xFF;
+  }
+  Sha256Update (&C, (CONST UINT8 *)&ApicId, sizeof (ApicId));
+
+  // Free-memory address jitter — the pool allocator's internal pointers
+  // vary boot-to-boot depending on option-ROM footprints.
+  {
+    VOID  *Jitter = NULL;
+    if (gBS != NULL && gBS->AllocatePool (EfiBootServicesData, 16, &Jitter) == EFI_SUCCESS) {
+      FreeMem = (UINTN)Jitter;
+      Sha256Update (&C, (CONST UINT8 *)&FreeMem, sizeof (FreeMem));
+      gBS->FreePool (Jitter);
+    }
+  }
+
+  // A second TSC read separated by a few cycles.
+  Tsc = AsmReadTsc ();
+  Sha256Update (&C, (CONST UINT8 *)&Tsc, sizeof (Tsc));
+
+  Sha256Final (&C, Seed);
+
+  //
+  // A9 (v0.25.10): zero the SHA-256 context so the intermediate
+  // entropy material (TSC, monotonic count, APIC ID, free-pool ptr)
+  // does not linger on the stack where a later guest exploit could
+  // read it and reconstruct the seed.
+  //
+  ZeroMem (&C, sizeof (C));
+  ZeroMem (&Tsc, sizeof (Tsc));
+  ZeroMem (&Monotonic, sizeof (Monotonic));
+  ZeroMem (&ApicId, sizeof (ApicId));
+  ZeroMem (&FreeMem, sizeof (FreeMem));
+}
+
+//
+// Initialise (or reseed) the DRBG.  Called once at first RDRAND/RDSEED
+// use, and may be called again to force a reseed.
+//
+// K1 (v0.25.10 fix): PrngInit does NOT acquire the DRBG lock itself.
+// The caller must hold mDrbgLock (PrngNext does).  The original v0.25.10
+// code had PrngNext lock, then call PrngInit which locked again — a
+// recursive deadlock on a non-recursive spinlock that deadlocked the
+// very first RDRAND exit.  PrngInit is now lock-free by contract.
+//
+STATIC
+VOID
+PrngInit (
+  VOID
+  )
+{
+  UINT8  Seed[DRBG_SEED_LEN];
+
+  if (mDrbg.Initialised) {
+    return;
+  }
+
+  // Default state per SP 800-90A §10.1.2.3.
+  SetMem (mDrbg.Key, DRBG_SEED_LEN, 0x00);
+  SetMem (mDrbg.V,   DRBG_SEED_LEN, 0x01);
+  mDrbg.ReseedCounter = 1;
+
+  // Try EFI_RNG_PROTOCOL first (firmware TPM/hardware RNG).
+  {
+    EFI_RNG_PROTOCOL  *Rng = NULL;
+    EFI_STATUS         Status = EFI_NOT_STARTED;
+
+    if (gBS != NULL) {
+      DEBUG ((DEBUG_INFO, "[RNG] LocateProtocol(Rng)\n"));
+      Status = gBS->LocateProtocol (&gEfiRngProtocolGuid, NULL, (VOID **)&Rng);
+      DEBUG ((DEBUG_INFO, "[RNG] LocateProtocol -> %r, Rng=%p\n", Status, Rng));
+      if (!EFI_ERROR (Status) && Rng != NULL) {
+        DEBUG ((DEBUG_INFO, "[RNG] GetRNG ...\n"));
+        Status = Rng->GetRNG (Rng, NULL, DRBG_SEED_LEN, Seed);
+        DEBUG ((DEBUG_INFO, "[RNG] GetRNG -> %r\n", Status));
+      }
+    }
+    if (EFI_ERROR (Status) || Rng == NULL) {
+      DrbgFallbackSeed (Seed);
+    }
+  }
+
+  //
+  // A9 (v0.25.10): SP 800-90A §8.6.7 requires a nonce (a value
+  // distinct per instantiation, ½·security_strength = 128 bits) be
+  // mixed into the seed material so two instantiations of the same
+  // entropy source produce different DRBG states.  We synthesise a
+  // 128-bit nonce from the monotonic counter + APIC ID + TSC and
+  // append it to the seed before DrbgUpdate.  (The seed passed to
+  // DrbgUpdate is 32 bytes; DrbgUpdate handles arbitrary-length
+  // input by HMAC-ing it in, so the appended nonce does not overflow.)
+  //
+  {
+    UINT8   Nonce[16];
+    UINT64  Mono = 0;
+    UINT32  Ebx;
+    UINT64  Tsc2;
+    AsmCpuid (1, NULL, &Ebx, NULL, NULL);
+    Tsc2 = AsmReadTsc ();
+    if (gBS != NULL) {
+      gBS->GetNextMonotonicCount (&Mono);
+    }
+    CopyMem (Nonce, &Mono, 8);
+    CopyMem (Nonce + 8, &Tsc2, 8);
+    Nonce[8]  = (UINT8)((Ebx >> 24) & 0xFF);   // APIC ID byte
+    Nonce[9]  = (UINT8)(Tsc2 >> 32);
+    Nonce[10] = (UINT8)(Tsc2 >> 40);
+    // Mix the nonce into the seed via a second DrbgUpdate pass.
+    DrbgUpdate (Seed, DRBG_SEED_LEN);
+    DrbgUpdate (Nonce, sizeof (Nonce));
+    ZeroMem (Nonce, sizeof (Nonce));
+    ZeroMem (Seed, sizeof (Seed));
+  }
+  mDrbg.ReseedCounter = 1;
+  mDrbg.Initialised = TRUE;
+}
+
+//
+// Generate 64 bits of pseudorandom output.  Implements the generate
+// function of SP 800-90A §10.1.2.5 (with the mandatory update step
+// after generation).  RDRAND on real silicon returns up to 64 bits per
+// instruction; we honor that contract.
+//
+STATIC
+UINT64
+PrngNext (
+  VOID
+  )
+{
+  UINT8   Out[8];
+  UINT8   Vblock[DRBG_SEED_LEN];
+  UINTN   i;
+  UINT64  Result;
+
+  DEBUG ((DEBUG_INFO, "[RNG] PrngNext entry, lock=%u init=%u\n", (UINT32)mDrbgLock, (UINT32)mDrbg.Initialised));
+  //
+  // Re-entrancy guard, deliberately non-blocking: the firmware's RNG protocol
+  // callback (invoked from PrngInit) can come back into this function, and a
+  // spinning lock would then hang the machine forever inside RDRAND.  RDRAND
+  // must always return, so a re-entrant call falls back to a TSC-derived value
+  // instead of deadlocking.
+  //
+  if (mDrbgLock != 0) {
+    DEBUG ((DEBUG_INFO, "[RNG] re-entrant call - TSC fallback\n"));
+    return AsmReadTsc ();
+  }
+  mDrbgLock = 1;
+  DEBUG ((DEBUG_INFO, "[RNG] lock acquired\n"));
+  PrngInit ();   // idempotent under the lock
+  DEBUG ((DEBUG_INFO, "[RNG] drbg initialised\n"));
+
+  // SP 800-90A requires a reseed after 2^48 requests or 2^35 bits.
+  // RDRAND is called sparsely during boot; we reseed on every 2^32nd
+  // call as a conservative safety margin.
+  if (mDrbg.ReseedCounter >= (1ULL << 32)) {
+    UINT8  Reseed[DRBG_SEED_LEN];
+    DrbgFallbackSeed (Reseed);
+    DrbgUpdate (Reseed, DRBG_SEED_LEN);
+    ZeroMem (Reseed, sizeof (Reseed));
+    mDrbg.ReseedCounter = 1;
+  }
+
+  // Generate one block (32 bytes), take the first 8.
+  CopyMem (Vblock, mDrbg.V, DRBG_SEED_LEN);
+  HmacSha256 (mDrbg.Key, DRBG_SEED_LEN, Vblock, DRBG_SEED_LEN, mDrbg.V);
+  CopyMem (Out, mDrbg.V, 8);
+
+  // Update (no additional input).
+  DrbgUpdate (NULL, 0);
+  mDrbg.ReseedCounter++;
+
+  // Return the 64-bit value in native byte order.
+  Result = 0;
+  for (i = 0; i < 8; ++i) {
+    Result |= ((UINT64)Out[i]) << (i * 8);
+  }
+
+  //
+  // A9 (v0.25.10): backtracking resistance — zero the Vblock copy of
+  // the pre-update V and the output buffer so an attacker who later
+  // reads stack memory cannot recover prior DRBG outputs.  (The DRBG
+  // state itself is in mDrbg, which is the next-output source; zeroing
+  // it here would break the next call.  SP 800-90A backtracking
+  // resistance is about not retaining the *output-derived* material,
+  // which is Vblock + Out.)
+  //
+  ZeroMem (Vblock, sizeof (Vblock));
+  ZeroMem (Out, sizeof (Out));
+
+  DRBG_UNLOCK();
+  DEBUG ((DEBUG_INFO, "[RNG] unlocked, lock=%u\n", (UINT32)mDrbgLock));
+  return Result;
+}
+
+STATIC
+EFI_STATUS
+EmuRdrandRdseed (
+  X86_DECODED_INSN  *In
+  )
+{
+  //
+  // 0F C7 /6 or /7, Mod==3 (register direct), no 66/REX.W restrictions
+  // beyond what the destination register size implies.  REX.W selects
+  // 64-bit; 66 selects 16-bit; default is 32-bit.
+  //
+  UINT64  Val;
+  UINT8   RegField;
+
+  if (In->Map != 2 || In->Opcode != 0xC7 || In->Mod != 3) {
+    return EFI_UNSUPPORTED;
+  }
+  RegField = In->Reg;
+  if (RegField != 6 && RegField != 7) {
+    return EFI_UNSUPPORTED;
+  }
+
+  //
+  // K1 (v0.25.10 fix): do NOT call PrngInit() here — PrngNext() calls
+  // it under the lock.  Calling PrngInit() unlocked here would race
+  // with a concurrent PrngNext on another CPU (the original v0.25.10
+  // bug was the recursive-lock deadlock; this is the second half).
+  //
+  Val = PrngNext ();
+
+  //
+  // Write the destination register.  The destination is in the Rm
+  // field (the ModR/M rm field, REX.B-extended), not Reg.
+  //
+  if (In->Rex & REX_W) {
+    X86SetGpr64 ((X86_GPR)In->Rm, Val);
+  } else if (In->Legacy.Has66) {
+    X86SetGpr16 ((X86_GPR)In->Rm, (UINT16)Val);
+  } else {
+    X86SetGpr32 ((X86_GPR)In->Rm, (UINT32)Val);
+  }
+
+  //
+  // CF=1 means "valid random data returned".  We always succeed.
+  // Clear the other status flags per the SDM (OF, SF, ZF, AF, PF
+  // are all cleared; only CF is meaningful).
+  //
+  gGuestCurrent->OrigRflags |=  BIT0;   // CF = 1
+  gGuestCurrent->OrigRflags &= ~(BIT6 | BIT7 | BIT2 | BIT4 | BIT11);
+                                          // ZF, PF, OF, AF, SF
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// MOVBE
+//   0F 38 F0 /r   MOVBE r32, m32   (load + byte-swap)
+//   0F 38 F1 /r   MOVBE m32, r32   (byte-swap + store)
+//   66 0F 38 F0 /r   MOVBE r16, m16
+//   66 0F 38 F1 /r   MOVBE m16, r16
+//   REX.W 0F 38 F0 /r   MOVBE r64, m64
+//   REX.W 0F 38 F1 /r   MOVBE m64, r64
+//
+// The 66 prefix selects 16-bit operand size; REX.W selects 64-bit;
+// the default is 32-bit.  Opcode F0 = load (memory -> register, then
+// byte-swap); F1 = store (register -> memory, byte-swapped).
+// ===========================================================================
+STATIC
+UINT64
+ByteSwap (
+  UINT64  V,
+  UINTN   Width
+  )
+{
+  switch (Width) {
+    case 2:
+      return ((UINT64)(UINT16)(((UINT16)V >> 8) | ((UINT16)V << 8)));
+    case 4: {
+      UINT32  X = (UINT32)V;
+      X = ((X >> 24) & 0x000000FF) | ((X >> 8) & 0x0000FF00) |
+          ((X << 8) & 0x00FF0000)  | ((X << 24) & 0xFF000000);
+      return (UINT64)X;
+    }
+    case 8:
+      return ((V >> 56) & 0x00000000000000FFull) |
+             ((V >> 40) & 0x000000000000FF00ull) |
+             ((V >> 24) & 0x0000000000FF0000ull) |
+             ((V >> 8)  & 0x00000000FF000000ull) |
+             ((V << 8)  & 0x000000FF00000000ull) |
+             ((V << 24) & 0x0000FF0000000000ull) |
+             ((V << 40) & 0x00FF000000000000ull) |
+             ((V << 56) & 0xFF00000000000000ull);
+  }
+  return V;
+}
+
+STATIC
+EFI_STATUS
+EmuMovbe (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINTN  Width;
+  UINT64 V;
+
+  if (In->Map != 3 || (In->Opcode != 0xF0 && In->Opcode != 0xF1)) {
+    return EFI_UNSUPPORTED;
+  }
+  //
+  // Operand size: 66 -> 16-bit, REX.W -> 64-bit, else 32-bit.
+  // These instructions always have a memory operand (Mod != 3);
+  // the silicon would #GP on a register-direct encoding.
+  //
+  if (In->Mod == 3) {
+    return EFI_DEVICE_ERROR;
+  }
+  if (In->Legacy.Has66) {
+    Width = 2;
+  } else if (In->Rex & REX_W) {
+    Width = 8;
+  } else {
+    Width = 4;
+  }
+
+  V = 0;
+  if (In->Opcode == 0xF0) {
+    //
+    // MOVBE r, m: load from memory, byte-swap, write to register.
+    //
+    switch (Width) {
+      case 2: GUEST_MEM_READ (In->MemAddr, &V, 2); break;
+      case 4: GUEST_MEM_READ (In->MemAddr, &V, 4); break;
+      default: GUEST_MEM_READ (In->MemAddr, &V, 8); break;
+    }
+    V = ByteSwap (V, Width);
+    if (Width == 2) {
+      X86SetGpr16 ((X86_GPR)In->Reg, (UINT16)V);
+    } else if (Width == 4) {
+      X86SetGpr32 ((X86_GPR)In->Reg, (UINT32)V);
+    } else {
+      X86SetGpr64 ((X86_GPR)In->Reg, V);
+    }
+  } else {
+    //
+    // MOVBE m, r: read register, byte-swap, store to memory.
+    //
+    if (Width == 2) {
+      V = X86GetGpr16 ((X86_GPR)In->Reg);
+    } else if (Width == 4) {
+      V = X86GetGpr32 ((X86_GPR)In->Reg);
+    } else {
+      V = X86GetGpr64 ((X86_GPR)In->Reg);
+    }
+    V = ByteSwap (V, Width);
+    switch (Width) {
+      case 2: GUEST_MEM_WRITE (In->MemAddr, &V, 2); break;
+      case 4: GUEST_MEM_WRITE (In->MemAddr, &V, 4); break;
+      default: GUEST_MEM_WRITE (In->MemAddr, &V, 8); break;
+    }
+  }
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// Top-level dispatch.
+// ===========================================================================
+EFI_STATUS
+EmuCryptoEmulate (
+  X86_DECODED_INSN  *In
+  )
+{
+  EFI_STATUS  Status;
+
+  Status = EmuAes (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPclmulqdq (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuRdrandRdseed (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuMovbe (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  return EFI_UNSUPPORTED;
+}

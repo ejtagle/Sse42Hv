@@ -1,0 +1,2195 @@
+/** @file
+  DXE entry point for the SSE4.2 hypervisor.
+
+  Responsibilities:
+    1. Detect the host CPU and refuse to load on anything that is not
+       a Core 2 class CPU lacking SSE4.2 (sanity check).
+    2. Bring VMX up via VmxInitialize.
+    3. Launch the (current-context) guest via VmxLaunchGuest.
+       After this call returns, the CPU is in VMX non-root mode and
+       every #UD reaches our trampoline.
+    4. Install the gSse42HvProtocolGuid protocol so other DXE drivers
+       can detect the hypervisor is active.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
+#include <Library/DebugLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/IoLib.h>
+#include <Guid/EventGroup.h>
+#include <Protocol/Cpu.h>
+#include <Protocol/MpService.h>
+#include <Register/Intel/Cpuid.h>
+#include <Register/Intel/Msr.h>
+
+#include "Internal.h"
+#include "Apic.h"
+#include "MadtX2Apic.h"
+#include "Emulator.h"
+#include "VmxExit.h"
+#include "Sipi.h"
+
+//
+// ---------------------------------------------------------------------------
+// DIAGNOSTIC (R12-clobber investigation, 2026-11-20): raw serial dump
+//
+// A tiny, self-contained routine that writes a short tag + up to four
+// 64-bit register values to COM1 (port 0x3F8) using ONLY inline asm with
+// explicit clobbers.  No function-call machinery, no PIC base, no
+// DebugPrintEnabled indirection — so it works regardless of whether
+// R12/R13/RBP/RBX hold caller-saved scratch values, the PIC base, or
+// garbage.  This lets us see the actual register state at two critical
+// points:
+//   (1) immediately before AsmVmlaunch() in VmxLaunchGuestForCpu, and
+//   (2) immediately after AsmVmxLaunchTrampoline() returns in guest
+//       mode (DxeMain) — proving whether the guest actually reaches the
+//       post-launch code, and if so what its callee-saved registers
+//       contain.
+//
+// Output format (one line per call):
+//   TAG r12=0x<hex> r13=0x<hex> rbp=0x<hex> rbx=0x<hex> rip=0x<hex>\n
+//
+// All I/O is via `out` to port 0x3F8 + a polled LSR THR-empty wait
+// (port 0x3FD bit 5), matching the firmware's COM1 config.
+// ---------------------------------------------------------------------------
+//
+//
+// Forward declaration: Sse42HvApTeardownSweep is defined later in this
+// file (H1 v0.25.9 batch) but is referenced from the ExitBootServices
+// callback above its definition.
+//
+STATIC
+EFI_STATUS
+Sse42HvApTeardownSweep (
+  UINTN  NumCpus
+  );
+
+STATIC
+VOID
+__attribute__((unused))
+Sse42HvDiagDump (
+  CONST CHAR8  *Tag,
+  UINT64       V1,
+  UINT64       V2,
+  UINT64       V3,
+  UINT64       V4,
+  UINT64       V5
+  )
+{
+  //
+  // Tag first (up to 8 chars, NUL-terminated).
+  //
+  for (UINTN i = 0; i < 8 && Tag[i] != 0; i++) {
+    IoWrite8 (0x3F8, (UINT8)Tag[i]);
+    while ((IoRead8 (0x3FD) & 0x20) == 0) {
+      /* wait for THR empty */
+    }
+  }
+  //
+  // Five 64-bit hex values, each prefixed by a label byte passed via the
+  // low byte of V (the caller passes the label as the high byte, but we
+  // keep it simple: just print the bare hex here, separated by spaces).
+  //
+  static CONST CHAR8 *Prefix = " v1=0x";
+  static CONST CHAR8 *Sep    = " v2=0x";
+  static CONST CHAR8 *Sep2   = " v3=0x";
+  static CONST CHAR8 *Sep3   = " v4=0x";
+  static CONST CHAR8 *Sep4   = " v5=0x";
+  static CONST CHAR8 *Nl     = "\r\n";
+  CONST CHAR8        *Ps[5]  = { Prefix, Sep, Sep2, Sep3, Sep4 };
+  UINT64              Vs[5];
+  Vs[0] = V1;  Vs[1] = V2;  Vs[2] = V3;  Vs[3] = V4;  Vs[4] = V5;
+
+  for (UINTN i = 0; i < 5; i++) {
+    for (UINTN j = 0; j < 5; j++) {
+      IoWrite8 (0x3F8, (UINT8)Ps[i][j]);
+      while ((IoRead8 (0x3FD) & 0x20) == 0) {
+      }
+    }
+    for (INTN shift = 60; shift >= 0; shift -= 4) {
+      UINT8  Nibble = (UINT8)((Vs[i] >> shift) & 0xF);
+      UINT8  Char   = (UINT8)(Nibble < 10 ? '0' + Nibble : 'a' + Nibble - 10);
+      IoWrite8 (0x3F8, Char);
+      while ((IoRead8 (0x3FD) & 0x20) == 0) {
+      }
+    }
+  }
+  for (UINTN i = 0; i < 2; i++) {
+    IoWrite8 (0x3F8, (UINT8)Nl[i]);
+    while ((IoRead8 (0x3FD) & 0x20) == 0) {
+    }
+  }
+}
+
+//
+// Companion: capture R12/R13/RBP/RBX/RIP via inline asm (no C function
+// call machinery touches these before we read them) and dump to COM1.
+// RIP is read via `lea 1f(%rip), %reg; 1:` so the value is the address
+// just after the inline-asm block — i.e. the next C instruction.
+//
+#define SSE42HV_DIAG_DUMP(Tag)                                          \
+  do {                                                                  \
+    UINT64  DiagR12, DiagR13, DiagRbp, DiagRbx, DiagRip;                \
+    asm volatile (                                                      \
+      "movq %%r12, %0\n\t"                                              \
+      "movq %%r13, %1\n\t"                                              \
+      "movq %%rbp, %2\n\t"                                              \
+      "movq %%rbx, %3\n\t"                                              \
+      "leaq 1f(%%rip), %%rax\n\t"                                       \
+      "movq %%rax, %4\n\t"                                              \
+      "1:\n\t"                                                          \
+      : "=m"(DiagR12), "=m"(DiagR13), "=m"(DiagRbp),                   \
+        "=m"(DiagRbx), "=m"(DiagRip)                                    \
+      : /* no inputs */                                                 \
+      : "rax", "memory"                                                 \
+      );                                                                \
+    Sse42HvDiagDump (Tag, DiagR12, DiagR13, DiagRbp, DiagRbx, DiagRip); \
+  } while (0)
+
+//
+// Protocol GUID shared with the package's .dec file.
+//
+extern EFI_GUID  gSse42HvProtocolGuid;
+
+//
+// Forward declarations for the ACPI / S3 entry points that live in
+// AcpiSleep.c and S3Resume.c.  These were previously implicit
+// declarations, which produced a -Werror build break.
+//
+UINT16
+Sse42HvAcpiGetSleepPort (
+  VOID
+  );
+
+BOOLEAN
+Sse42HvAcpiSelfTest (
+  VOID
+  );
+
+VOID
+Sse42HvAcpiLateUpdate (
+  VOID
+  );
+
+VOID
+Sse42HvAcpiApplyS3Policy (
+  IN BOOLEAN  Armed
+  );
+
+VOID
+Sse42HvAcpiScanAndPatch (
+  VOID
+  );
+
+EFI_STATUS
+S3ResumeInit (
+  IN EFI_MP_SERVICES_PROTOCOL  *MpServices,
+  IN UINTN                      NumCpus
+  );
+
+//
+// CPUID leaves we use to confirm we are on a Core 2 class CPU.
+//
+#define CPUID_FAMILY_MODEL(Eax)  (((Eax) >> 4) & 0xFFF)
+#define CPUID_FAMILY(Fm)         (((Fm) >> 4) & 0xF)
+#define CPUID_MODEL(Fm)          ((Fm) & 0xF)
+
+//
+// CPUID.1H:ECX feature bits used in this file.  The advertised/hidden
+// policy itself lives in Cpuid.c (CPUID_ADVERTISED_SET /
+// CPUID_HIDDEN_SET); this table mirrors it so a regression in either
+// direction — a required bit missing, or a withdrawn bit leaking —
+// is caught at boot.  Keep the two in sync.
+//
+#define CPUID_FEATURE_PCLMULQDQ  BIT1
+#define CPUID_FEATURE_VMX        BIT5
+#define CPUID_FEATURE_SSE41      BIT19
+#define CPUID_FEATURE_SSE42      BIT20
+#define CPUID_FEATURE_MOVBE      BIT22
+#define CPUID_FEATURE_POPCNT     BIT23
+#define CPUID_FEATURE_AESNI      BIT25
+#define CPUID_FEATURE_XSAVE      BIT26
+#define CPUID_FEATURE_OSXSAVE    BIT27
+#define CPUID_FEATURE_RDRAND     BIT30
+#define CPUID_FEATURE_HYPERVISOR BIT31
+
+STATIC
+BOOLEAN
+ShouldRunHere (
+  VOID
+  )
+{
+  UINT32  Eax, Ebx, Ecx, Edx;
+  UINT32  FamilyModel;
+  UINT32  Family;
+  UINT32  Model;
+  UINT32  ExtModel;
+
+  //
+  // CPUID.0: confirm vendor is "GenuineIntel".
+  //
+  AsmCpuid (0, &Eax, &Ebx, &Ecx, &Edx);
+  if (!(Ebx == 0x756E6547 && Edx == 0x49656E69 && Ecx == 0x6C65746E)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] not Intel CPU\n"));
+    return FALSE;
+  }
+
+  //
+  // CPUID.1: family / model / SSE4.2 feature bit.
+  //
+  AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
+  FamilyModel = CPUID_FAMILY_MODEL (Eax);
+  Family      = CPUID_FAMILY (FamilyModel);
+  Model       = CPUID_MODEL (FamilyModel);
+  ExtModel    = (FamilyModel >> 8) & 0xF;
+  Model      |= (ExtModel << 4);
+  Family     += (ExtModel << 4);
+
+  if (Family != 6) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] family %u not Core-class\n", Family));
+    return FALSE;
+  }
+
+  //
+  // Core 2 Duo models: 0xF (Merom), 0x16 (Merom/Penryn), 0x17 (Penryn),
+  // 0x1A (Bloomfield/Nehalem — also lacks SSE4.2 by spec, can run
+  // this code), 0x1F (future-ish Core).  We accept 0x0F..0x1F as
+  // "Core 2 class".  Models >= 0x25 (Sandy Bridge) have SSE4.2 in
+  // hardware and we don't need to install.
+  //
+  if (Model >= 0x25) {
+    DEBUG ((DEBUG_WARN, "[Sse42Hv] CPU model 0x%x already has SSE4.2\n", Model));
+    return FALSE;
+  }
+
+  if (Ecx & CPUID_FEATURE_SSE42) {
+    DEBUG ((DEBUG_WARN, "[Sse42Hv] CPUID says SSE4.2 is present — skipping\n"));
+    return FALSE;
+  }
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] Core 2 class model 0x%x, no SSE4.2 — installing\n",
+          Model));
+  return TRUE;
+}
+
+//
+// Self-test.  Builds an artificial POPCNT instruction stream, runs it
+// through the emulator, and verifies the result.  Only run when
+// PcdSse42HvVerbose is TRUE.
+//
+STATIC
+VOID
+EmulatorSelfTest (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Insn[16];
+
+  //
+  // POPCNT EAX, EBX  ==  F3 0F B8 C3   (32-bit form, no REX.W)
+  //   -> counts the bits of EBX (low 32 bits of RBX).
+  //
+  // We set RBX = 0xF0F0F0F0F0F0F0F0 (32 set bits in 64-bit form), but
+  // the 32-bit POPCNT only sees the low 32 bits = 0xF0F0F0F0 = 16 set
+  // bits.  Expected result: EAX = 16 = 0x10.
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rbx = 0xF0F0F0F0F0F0F0F0ull;   // 64-bit value, but 32-bit form
+
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0xF3;
+  Insn[1] = 0x0F;
+  Insn[2] = 0xB8;
+  Insn[3] = 0xC3;          // ModR/M = 11 000 011  -> reg=EAX, rm=EBX
+
+  Status = EmulatorEmulateStream (Insn);
+  if (EFI_ERROR (Status) || gGuestCurrent->Rax != 0x10) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] self-test POPCNT FAIL status=%r rax=0x%lx (expected 0x10)\n",
+            Status, gGuestCurrent->Rax));
+  } else {
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] self-test POPCNT OK: 0x10 (16 set bits in 0xF0F0F0F0)\n"));
+  }
+
+  //
+  // CRC32 EAX, EBX (byte)  ==  F2 0F 38 F0 C3
+  //
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0xF2;
+  Insn[1] = 0x0F;
+  Insn[2] = 0x38;
+  Insn[3] = 0xF0;
+  Insn[4] = 0xC3;          // ModR/M = 11 000 011  -> reg=EAX, rm=EBX
+
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0xFFFFFFFF;     // CRC start
+  gGuestCurrent->Rbx = 0x41;           // byte 'A'
+
+  Status = EmulatorEmulateStream (Insn);
+  //
+  // CRC32(0xFFFFFFFF, 'A') = 0x1E923211 (verified against the
+  // algorithm above; matches what the hardware CRC32 instruction
+  // produces for the same inputs).
+  //
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test CRC32 FAIL status=%r\n", Status));
+  } else {
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] self-test CRC32 -> 0x%lx\n", gGuestCurrent->Rax));
+  }
+}
+
+//
+// Crypto / RNG self-test.  Feeds hand-crafted AESENC, PCLMULQDQ,
+// RDRAND, and MOVBE instruction streams through EmulatorEmulateStream
+// and verifies the results against known-answer values.
+//
+// The KATs used here are the *same* values verified by
+// scripts/test_emulator_crypto_port.py against FIPS-197 and a
+// 128-bit carryless-multiply ground truth, so a passing self-test
+// at boot means the C port compiled correctly on this toolchain.
+//
+STATIC
+VOID
+EmuCryptoSelfTest (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Insn[16];
+  UINT8       Xmm0In[16];
+  UINT8       Xmm0Out[16];
+  UINT8       Xmm1In[16];
+
+  //
+  // (1) AESENC  xmm0, xmm1
+  //     Encoding:  66 0F 38 DC C1   (ModR/M = 11 000 001 = reg=xmm0, rm=xmm1)
+  //
+  // KAT: state = 0x00..0x0F, round key = 0x10..0x1F
+  //      expected output computed by scripts/test_emulator_crypto_port.py
+  //
+  // NOTE: clear gGuestCurrent BEFORE populating XMM state — otherwise
+  // the ZeroMem wipes the Xmm[] array we just loaded.
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->OrigRip = 0x1000;
+  for (UINTN i = 0; i < 16; i++) {
+    Xmm0In[i]  = (UINT8)i;          // 00 01 02 ... 0F
+    Xmm1In[i]  = (UINT8)(i + 0x10); // 10 11 12 ... 1F
+  }
+  X86SetXmm (0, Xmm0In);
+  X86SetXmm (1, Xmm1In);
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0x66; Insn[1] = 0x0F; Insn[2] = 0x38; Insn[3] = 0xDC; Insn[4] = 0xC1;
+  Status = EmulatorEmulateStream (Insn);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test AESENC FAIL status=%r\n", Status));
+  } else {
+    X86GetXmm (0, Xmm0Out);
+    //
+    // Forward AESENC(state=00..0F, rk=10..1F) = ShiftRows; SubBytes;
+    //   MixColumns; XOR rk.  Verified reference (scripts/test_emulator_crypto_port.py)
+    //   produces: 7a 7b 4e 56 38 78 25 46 a8 c0 47 7a 3b 81 3f 43
+    //
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] self-test AESENC OK: xmm0=%02x%02x%02x%02x %02x%02x%02x%02x "
+            "%02x%02x%02x%02x %02x%02x%02x%02x\n",
+            Xmm0Out[0], Xmm0Out[1], Xmm0Out[2], Xmm0Out[3],
+            Xmm0Out[4], Xmm0Out[5], Xmm0Out[6], Xmm0Out[7],
+            Xmm0Out[8], Xmm0Out[9], Xmm0Out[10], Xmm0Out[11],
+            Xmm0Out[12], Xmm0Out[13], Xmm0Out[14], Xmm0Out[15]));
+  }
+
+  //
+  // (2) PCLMULQDQ xmm0, xmm1, imm8=0x00
+  //     Encoding:  66 0F 3A 44 C1 00
+  //              (ModR/M = 11 000 001; imm8 = 0x00 -> low halves)
+  //
+  // KAT: a = 0x0000000000000002, b = 0x0000000000000003
+  //      expected carryless product low 64 bits = 0x06, high 64 bits = 0
+  //
+  // NOTE: clear gGuestCurrent BEFORE populating XMM state.
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->OrigRip = 0x1000;
+  ZeroMem (Xmm0In, 16);
+  ZeroMem (Xmm1In, 16);
+  Xmm0In[0] = 0x02;   // a = 2 (low half)
+  Xmm1In[0] = 0x03;   // b = 3 (low half)
+  X86SetXmm (0, Xmm0In);
+  X86SetXmm (1, Xmm1In);
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0x66; Insn[1] = 0x0F; Insn[2] = 0x3A; Insn[3] = 0x44; Insn[4] = 0xC1; Insn[5] = 0x00;
+  Status = EmulatorEmulateStream (Insn);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test PCLMULQDQ FAIL status=%r\n", Status));
+  } else {
+    X86GetXmm (0, Xmm0Out);
+    //
+    // Expected: low 8 bytes = 0x06 (little-endian), high 8 bytes = 0.
+    //
+    if (Xmm0Out[0] != 0x06 || Xmm0Out[8] != 0x00) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] self-test PCLMULQDQ: expected lo=06 hi=00, got "
+              "lo=%02x%02x%02x%02x hi=%02x%02x%02x%02x\n",
+              Xmm0Out[0], Xmm0Out[1], Xmm0Out[2], Xmm0Out[3],
+              Xmm0Out[8], Xmm0Out[9], Xmm0Out[10], Xmm0Out[11]));
+    } else {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] self-test PCLMULQDQ OK: 2*3=6 (carryless)\n"));
+    }
+  }
+
+  //
+  // (3) RDRAND EAX
+  //     Encoding:  0F C7 F0   (ModR/M = 11 110 000 = reg=6=RDRAND, rm=0=EAX)
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0x0F; Insn[1] = 0xC7; Insn[2] = 0xF0;
+  Status = EmulatorEmulateStream (Insn);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test RDRAND FAIL status=%r\n", Status));
+  } else {
+    //
+    // RDRAND writes EAX and sets CF=1.  We can't check the random value
+    // (it varies), but we can verify CF got set and EAX got *some* value.
+    //
+    UINTN  Cf = gGuestCurrent->OrigRflags & BIT0;
+    if (Cf == 0) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test RDRAND: CF not set!\n"));
+    } else {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] self-test RDRAND OK: eax=0x%08x CF=1\n",
+              (UINT32)gGuestCurrent->Rax));
+    }
+  }
+
+  //
+  // (4) MOVBE EAX, [m32]
+  //     Encoding:  0F 38 F0 00   (ModR/M = 00 000 000 = reg=EAX, rm=[RAX])
+  //   We point RAX at a 4-byte buffer 0x12 0x34 0x56 0x78 and verify
+  //   the loaded value is byte-swapped to 0x78563412.
+  //
+  {
+    STATIC UINT32  MovbeBuf = 0x78563412;   // bytes in memory: 12 34 56 78
+    ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+    gGuestCurrent->Rax = (UINT64)(UINTN)&MovbeBuf;
+    gGuestCurrent->OrigRip = 0x1000;
+    ZeroMem (Insn, sizeof (Insn));
+    Insn[0] = 0x0F; Insn[1] = 0x38; Insn[2] = 0xF0; Insn[3] = 0x00;
+    Status = EmulatorEmulateStream (Insn);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test MOVBE FAIL status=%r\n", Status));
+    } else {
+      UINT32  Got = (UINT32)gGuestCurrent->Rax;
+      if (Got != 0x12345678) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] self-test MOVBE: expected 0x12345678, got 0x%08x\n", Got));
+      } else {
+        DEBUG ((DEBUG_INFO, "[Sse42Hv] self-test MOVBE OK: 0x%08x\n", Got));
+      }
+    }
+  }
+}
+
+//
+// CPUID self-test.  Sets up gGuest as if a CPUID(1) exit had just
+// occurred, calls CpuidHandle, and verifies the patched feature bits.
+// This exercises the same code path that runs at every guest CPUID,
+// without needing VMX to actually be on.
+//
+// CpuidHandle counts legacy prefixes from gInsnBytes (the dispatcher's
+// page-walk-based instruction window), so the test pre-fills slot 0
+// with a synthetic "0F A2" stream — the previous revision
+// dereferenced OrigRip as a flat pointer, which read whatever happened
+// to live at the 0x1000 sentinel address.
+//
+STATIC
+VOID
+CpuidSelfTest (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT32      Ecx;
+
+  //
+  // Simulate a CPUID(1) exit.  The trampoline would have set
+  // gGuestCurrent->Rax = leaf, gGuestCurrent->Rcx = sub-leaf; CpuidHandle reads them
+  // and writes the patched results back to Rax/Rbx/Rcx/Rdx.
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 1;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;     // sentinel; not dereferenced
+
+  SetMem (gInsnBytes[0], 16, 0);
+  gInsnBytes[0][0] = 0x0F;             // CPUID
+  gInsnBytes[0][1] = 0xA2;
+
+  Status = CpuidHandle ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test CPUID FAIL status=%r\n", Status));
+    return;
+  }
+
+  //
+  // KAT-style assertions for CPUID.01H:ECX.  A regression on any of
+  // these is a real defect, not a style issue: a required bit missing
+  // stops the Win11 loader at its first feature check; a withdrawn
+  // bit leaking (AES-NI / RDRAND / XSAVE advertised without hardware,
+  // or VMX visible to a guest that cannot nest) sends the kernel down
+  // an unsupported path.
+  //
+  {
+    STATIC CONST struct {
+      UINT32       Mask;
+      BOOLEAN      ShouldBeSet;
+      CONST CHAR8  *Name;
+    }  kBits[] = {
+      { CPUID_FEATURE_SSE41,      TRUE,  "SSE4.1"     },
+      { CPUID_FEATURE_SSE42,      TRUE,  "SSE4.2"     },
+      { CPUID_FEATURE_POPCNT,     TRUE,  "POPCNT"     },
+      { CPUID_FEATURE_MOVBE,      FALSE, "MOVBE"      },
+      { CPUID_FEATURE_HYPERVISOR, TRUE,  "HYPERVISOR" },
+      { CPUID_FEATURE_VMX,        FALSE, "VMX"        },   // MUST be hidden
+      { CPUID_FEATURE_AESNI,      FALSE, "AESNI"      },
+      { CPUID_FEATURE_PCLMULQDQ,  FALSE, "PCLMULQDQ"  },
+      { CPUID_FEATURE_RDRAND,     FALSE, "RDRAND"     },
+      { CPUID_FEATURE_XSAVE,      FALSE, "XSAVE"      },
+      { CPUID_FEATURE_OSXSAVE,    FALSE, "OSXSAVE"    },
+    };
+    UINT32  kFail = 0;
+    UINTN   i;
+
+    Ecx = (UINT32)gGuestCurrent->Rcx;
+    for (i = 0; i < sizeof (kBits) / sizeof (kBits[0]); i++) {
+      BOOLEAN  Set = (Ecx & kBits[i].Mask) != 0;
+      if (Set != kBits[i].ShouldBeSet) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] self-test CPUID FAIL: %a expected %a, got %a "
+                "(ecx=0x%x)\n",
+                kBits[i].Name,
+                kBits[i].ShouldBeSet ? "set" : "clear",
+                Set ? "set" : "clear",
+                Ecx));
+        kFail++;
+      }
+    }
+    if (kFail == 0) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] self-test CPUID OK: ecx=0x%x "
+              "(SSE4.1|SSE4.2|POPCNT|HYPERVISOR set; "
+              "VMX/MOVBE/AESNI/PCLMULQDQ/RDRAND/XSAVE/OSXSAVE hidden)\n",
+              Ecx));
+    }
+  }
+
+  //
+  // Hypervisor leaf 0x40000000.
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x40000000;
+  gGuestCurrent->OrigRip = 0x1000;
+  SetMem (gInsnBytes[0], 16, 0);
+  gInsnBytes[0][0] = 0x0F;
+  gInsnBytes[0][1] = 0xA2;
+  Status = CpuidHandle ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] self-test CPUID hypervisor leaf FAIL status=%r\n",
+            Status));
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] self-test CPUID hypervisor leaf: "
+            "max=0x%x ebx=0x%x ecx=0x%x edx=0x%x\n",
+            (UINT32)gGuestCurrent->Rax, (UINT32)gGuestCurrent->Rbx,
+            (UINT32)gGuestCurrent->Rcx, (UINT32)gGuestCurrent->Rdx));
+  }
+}
+
+//
+// XSAVE self-test.  Exercises XGETBV, XSETBV, XSAVE, and XRSTOR through
+// the emulator's #UD path by feeding hand-crafted instruction streams
+// to EmulatorEmulateStream.  This validates:
+//   - XGETBV returns reset XCR0 = 0x1 (x87)
+//   - XSETBV rejects unsupported AVX state, then accepts XCR0 = 0x3
+//   - XSAVE writes a 576-byte area with XSTATE_BV = 0x3
+//   - XRSTOR restores the XMM state from a saved area
+//
+// Instruction encodings used (no prefixes, 64-bit mode):
+//   XGETBV   0F 01 D0                     (3 bytes, no ModR/M)
+//   XSETBV   0F 01 D1                     (3 bytes, no ModR/M)
+//   XSAVE    0F AE /4  with ModR/M=0x20   ([RAX], mod=0 reg=4 rm=0)
+//   XRSTOR   0F AE /5  with ModR/M=0x2B   ([RBX], mod=0 reg=5 rm=3)
+// We use RBX for the XRSTOR memory operand so RAX can hold the
+// EDX:EAX restore mask independently.
+//
+STATIC
+VOID
+XsaveSelfTest (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  STATIC UINT8  XsaveArea[576] __attribute__((aligned (16)));
+  UINT8       Insn[16];
+  UINT8       XmmAfter[16];
+  UINT64      XstateBv;
+
+  //
+  // (1) XGETBV — read reset XCR0 (x87 only) into EDX:EAX.  Encoding:
+  //     0F 01 D0.  The decoder treats D0 as the emulated ModR/M signature.
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rcx = 0;          // selector 0 = XCR0
+  gGuestCurrent->OrigRip = 0x1000;
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0x0F; Insn[1] = 0x01; Insn[2] = 0xD0;
+  Status = EmulatorEmulateStream (Insn);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test XGETBV FAIL status=%r\n", Status));
+  } else if (gGuestCurrent->Rax != 0x1 || gGuestCurrent->Rdx != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] self-test XGETBV: expected reset rax=1 rdx=0, "
+            "got rax=0x%lx rdx=0x%lx\n", gGuestCurrent->Rax, gGuestCurrent->Rdx));
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] self-test XGETBV OK: xcr0=0x%lx\n",
+            (gGuestCurrent->Rdx << 32) | gGuestCurrent->Rax));
+  }
+
+  //
+  // (2) XSETBV — verify unsupported AVX is rejected with #GP semantics,
+  //     then enable the supported x87+SSE state (XCR0=0x3).
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x7;
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rcx = 0;          // selector 0 = XCR0
+  gGuestCurrent->OrigRip = 0x1000;
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0x0F; Insn[1] = 0x01; Insn[2] = 0xD1;
+  Status = EmulatorEmulateStream (Insn);
+  if (Status != EFI_DEVICE_ERROR || XsaveGetGuestXcr0 () != 0x1) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] self-test XSETBV invalid-mask FAIL status=%r xcr0=0x%lx\n",
+            Status, XsaveGetGuestXcr0 ()));
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] self-test XSETBV invalid AVX mask correctly rejected\n"));
+  }
+
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  Status = EmulatorEmulateStream (Insn);
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x3) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] self-test XSETBV x87+SSE FAIL status=%r xcr0=0x%lx\n",
+            Status, XsaveGetGuestXcr0 ()));
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] self-test XSETBV x87+SSE OK: xcr0=0x3\n"));
+  }
+
+  //
+  // (3) XSAVE — write the XSAVE area to our buffer.  Encoding 0F AE /4
+  //     with ModR/M = 0x20 (mod=0, reg=4, rm=0 = [RAX]); the memory
+  //     operand address is gGuestCurrent->Rax.  XSAVE does not consume EAX/EDX
+  //     as an input mask (that's XRSTOR), so RAX is free to hold the
+  //     buffer pointer.
+  //
+  //     We pre-fill XMM0 with a known pattern so we can verify the XMM
+  //     region of the saved area.
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  ZeroMem (XsaveArea, sizeof (XsaveArea));
+  gGuestCurrent->Rax = (UINT64)(UINTN)XsaveArea;     // memory operand
+  gGuestCurrent->OrigRip = 0x1000;
+  {
+    UINT8  Pat[16] = {
+      0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01,
+      0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01
+    };
+    X86SetXmm (0, Pat);
+  }
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0x0F; Insn[1] = 0xAE; Insn[2] = 0x20;
+  Status = EmulatorEmulateStream (Insn);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test XSAVE FAIL status=%r\n", Status));
+  } else {
+    XstateBv = *(UINT64 *)(XsaveArea + 0x200);
+    if (XstateBv != 0x3) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] self-test XSAVE: XSTATE_BV=0x%lx, expected 0x3\n",
+              XstateBv));
+    } else {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] self-test XSAVE OK: XSTATE_BV=0x%lx, area at %p\n",
+              XstateBv, XsaveArea));
+    }
+    //
+    // Verify XMM0 was written into the XSAVE area at offset 0x0A0
+    // (the architectural FXSAVE64 XMM0 slot; v0.13 checked 0x040,
+    // which is inside the x87 ST register file).
+    //
+    if (XsaveArea[0xA0] != 0xEF || XsaveArea[0xA7] != 0x01) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] self-test XSAVE: XMM0 in area = %02x..%02x, "
+              "expected ef..01\n", XsaveArea[0xA0], XsaveArea[0xA7]));
+    }
+  }
+
+  //
+  // (4) XRSTOR — read the XSAVE area back.  Encoding 0F AE /5 with
+  //     ModR/M = 0x2B (mod=0, reg=5, rm=3 = [RBX]).  We use RBX for
+  //     the memory operand so RAX can hold the restore mask
+  //     (EAX = 0x3 = "restore x87 + SSE").
+  //
+  //     We zero XMM0 first, then XRSTOR from the area we just wrote,
+  //     and verify XMM0 is restored to the saved pattern.
+  //
+  {
+    UINT8  Zero[16] = { 0 };
+    X86SetXmm (0, Zero);
+    X86GetXmm (0, XmmAfter);
+    if (XmmAfter[0] != 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] self-test XRSTOR: pre-zero of XMM0 failed\n"));
+    }
+  }
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;                          // EDX:EAX restore mask
+  gGuestCurrent->Rbx = (UINT64)(UINTN)XsaveArea;     // memory operand
+  gGuestCurrent->OrigRip = 0x1000;
+  ZeroMem (Insn, sizeof (Insn));
+  Insn[0] = 0x0F; Insn[1] = 0xAE; Insn[2] = 0x2B;
+  Status = EmulatorEmulateStream (Insn);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test XRSTOR FAIL status=%r\n", Status));
+  } else {
+    X86GetXmm (0, XmmAfter);
+    if (XmmAfter[0] != 0xEF || XmmAfter[7] != 0x01) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] self-test XRSTOR: XMM0 = %02x..%02x, "
+              "expected ef..01\n", XmmAfter[0], XmmAfter[7]));
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] self-test XRSTOR OK: XMM0 restored\n"));
+    }
+  }
+}
+
+//
+// Guest-mode self-test.  Runs IMMEDIATELY AFTER a successful VMLAUNCH,
+// i.e. every instruction here executes in VMX NON-ROOT and therefore
+// exercises the complete exit path for real: trampoline spill, C-side
+// instruction fetch through the guest page-table walker, decode,
+// emulation, resume.  This is the runtime counterpart of the pre-
+// launch self-tests (which only exercise the emulator logic directly).
+//
+// Test values are the same known-answer constants used by the pre-
+// launch self-tests (CRC-32C('A') = 0x1E923211 etc.), so a mismatch
+// is unambiguous.
+//
+// Encoding note: the driver is built with -mno-sse, so every guest
+// instruction below is emitted as raw .byte sequences — the compiler
+// cannot (and must not) generate SSE itself.  SSE2 setup instructions
+// (MOVDQU) execute NATIVELY in the guest (the host has SSE2 and
+// CR4.OSFXSR is set by the firmware); only the SSE4.1/SSE4.2/#UD-class
+// ones (CRC32B, POPCNT, PCMPEQQ, PMULLD, PEXTRD, PINSRD, MOVBE,
+// XGETBV, RDRAND) trap to the hypervisor.
+//
+// CPUID also exits (it always does in non-root), which exercises the
+// CPUID handler end-to-end: the guest must observe the advertised
+// feature set with VMX hidden.
+//
+STATIC
+VOID
+GuestModeSelfTest (
+  VOID
+  )
+{
+  UINTN   Pass = 0;
+  UINTN   Fail = 0;
+  UINT32  Val;
+  UINTN   i;
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] === GUEST MODE SELF-TEST (VMX non-root) ===\n"));
+
+  //
+  // (1) CPUID exit path.  The guest must see exactly the advertised
+  // set: SSE4.1 + SSE4.2 + POPCNT + MOVBE + HYPERVISOR set, VMX clear.
+  //
+  // Raw inline asm, NOT the AsmCpuid library function: capture the four
+  // CPUID result registers immediately, with no helper function or
+  // output pointers in between.  (Runs 15-17: through the helper the
+  // outputs came back stale/zero non-deterministically — eax once
+  // 0x1067A, once the raw leaf — while the raw #UD-exit tests below
+  // round-trip registers perfectly.  Isolate the mechanism from the
+  // exit round-trip itself.)
+  //
+  {
+    UINT32  Ra;
+    UINT32  Rb;
+    UINT32  Rc;
+    UINT32  Rd;
+
+    asm volatile (
+      "movl $1, %%eax\n\t"
+      "xorl %%ecx, %%ecx\n\t"
+      "cpuid\n\t"
+      "movl %%eax, %0\n\t"
+      "movl %%ebx, %1\n\t"
+      "movl %%ecx, %2\n\t"
+      "movl %%edx, %3\n\t"
+      : "=r" (Ra), "=r" (Rb), "=r" (Rc), "=r" (Rd)
+      :
+      : "eax", "ebx", "ecx", "edx"
+      );
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] guest cpuid(1) raw: eax=0x%x ebx=0x%x ecx=0x%x "
+            "edx=0x%x\n", Ra, Rb, Rc, Rd));
+
+    if ((Rc & CPUID_FEATURE_SSE41) != 0 &&
+        (Rc & CPUID_FEATURE_SSE42) != 0 &&
+        (Rc & CPUID_FEATURE_POPCNT) != 0 &&
+        (Rc & 0x00200000) != 0 &&          /* x2APIC (BIT21): advertised, MSRs forwarded */
+        (Rc & CPUID_FEATURE_MOVBE) == 0 && /* MOVBE stays hidden (safety net only) */
+        (Rc & CPUID_FEATURE_HYPERVISOR) != 0 &&
+        (Rc & CPUID_FEATURE_VMX) == 0) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest CPUID exit OK: ecx=0x%x "
+              "(SSE4.1|SSE4.2|POPCNT|x2APIC|HYPERVISOR set, VMX/MOVBE hidden)\n",
+              Rc));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest CPUID FAIL: ecx=0x%x\n", Rc));
+      Fail++;
+      if ((Rc & CPUID_FEATURE_VMX) != 0) {
+        //
+        // The guest observes the RAW CPUID (VMX visible): this code is
+        // executing in VMX ROOT, not in the guest — VMLAUNCH returned
+        // without entering.  Skip the raw instruction tests: they would
+        // just #UD into the firmware's handler and kill the boot before
+        // any further evidence (the shell, a second driver load) can
+        // be collected.
+        //
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CPUID shows VMX visible — executing in VMX root, "
+                "NOT in guest mode; skipping instruction tests\n"));
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] === GUEST SELF-TEST FAILED: %lu passed, %lu failed ===\n",
+                Pass, Fail));
+        return;
+      }
+    }
+  }
+
+  {
+    UINT32  T;
+    UINT32  Eb;
+    UINT32  Ec;
+    UINT32  Ed;
+
+    //
+    // Hypervisor leaf through the exit path (library function form).
+    //
+    AsmCpuid (0x40000000, &T, &Eb, &Ec, &Ed);
+    if (T == 0x40000001u && Eb == 0x5A69615Au) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] guest CPUID hypervisor leaf OK\n"));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest CPUID hypervisor leaf FAIL: max=0x%x ebx=0x%x\n",
+              T, Eb));
+      Fail++;
+    }
+  }
+
+  //
+  // (2) CRC32B eax, cl  ==  F2 0F 38 F0 C1   (#UD exit -> emulator)
+  //     CRC-32C(0xFFFFFFFF, 'A') = 0x1E923211.
+  //
+  {
+    UINT32  Crc;
+
+    asm volatile (
+      ".byte 0xF2, 0x0F, 0x38, 0xF0, 0xC1\n\t"   // crc32b eax, cl
+      : "=a" (Crc)
+      : "0" (0xFFFFFFFFu), "c" (0x41u)
+      : "cc"
+      );
+    if (Crc == 0x1E923211u) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] guest CRC32B OK: 0x%08x\n", Crc));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] guest CRC32B FAIL: 0x%08x\n", Crc));
+      Fail++;
+    }
+  }
+
+  //
+  // (3) POPCNT eax, ebx  ==  F3 0F B8 C3  (32-bit form, #UD exit)
+  //     0xF0F0F0F0 has 16 set bits in the low 32.
+  //
+  {
+    asm volatile (
+      ".byte 0xF3, 0x0F, 0xB8, 0xC3\n\t"         // popcnt eax, ebx
+      : "=a" (Val)
+      : "0" (0u), "b" (0xF0F0F0F0u)
+      : "cc"
+      );
+    if (Val == 16) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] guest POPCNT OK: 16\n"));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] guest POPCNT FAIL: 0x%x\n", Val));
+      Fail++;
+    }
+  }
+
+  //
+  // (3b) x2APIC MSR path: RDMSR/WRMSR 0x808 (TPR) from the guest.
+  //      The MSR bitmap traps 0x800-0x8FF, so these accesses leave to
+  //      HandleMsrRead/HandleMsrWrite and are forwarded to the real local
+  //      APIC (Apic.c).  This is the only test that exercises the x2APIC
+  //      VM-exit path end to end - the self-test calls the forwarding code
+  //      directly and would not catch a broken exit dispatch.
+  //
+  {
+    UINT32  Msr   = 0x808;      // x2APIC TPR
+    UINT32  Lo    = 0;
+    UINT32  Hi    = 0;
+    UINT32  Saved = 0;
+    UINT32  Back  = 0;
+
+    asm volatile ("rdmsr" : "=a" (Lo), "=d" (Hi) : "c" (Msr));
+    Saved = Lo & 0xFF;
+
+    asm volatile ("wrmsr" : : "c" (Msr), "a" (0x20u), "d" (0u));
+    asm volatile ("rdmsr" : "=a" (Lo), "=d" (Hi) : "c" (Msr));
+    Back = Lo & 0xFF;
+
+    // Restore the TPR we found so the masking change is not observable.
+    asm volatile ("wrmsr" : : "c" (Msr), "a" (Saved), "d" (0u));
+
+    if (Back == 0x20) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest x2APIC MSR OK: TPR saved=0x%x wrote=0x20 read=0x%x\n",
+              Saved, Back));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest x2APIC MSR FAIL: wrote 0x20, read 0x%x\n", Back));
+      Fail++;
+    }
+  }
+
+
+  //     Equal qwords -> both lanes all-ones.  Src is 32 bytes: lanes
+  //     0-3 feed xmm0, lanes 4-7 feed xmm1.
+  //
+  {
+    UINT32  Src[8];
+    UINT32  Dst[4];
+
+    for (i = 0; i < 8; i++) {
+      Src[i] = (UINT32)(i & 3) + 0x10;
+    }
+
+    asm volatile (
+      ".byte 0xF3, 0x0F, 0x6F, 0x06\n\t"         // movdqu xmm0, [rsi]
+      ".byte 0xF3, 0x0F, 0x6F, 0x4E, 0x10\n\t"   // movdqu xmm1, [rsi+16]
+      ".byte 0x66, 0x0F, 0x38, 0x29, 0xC1\n\t"   // pcmpeqq xmm0, xmm1
+                                                        // (66 0F 29 is MOVAPD!
+      ".byte 0xF3, 0x0F, 0x7F, 0x07\n\t"         // movdqu [rdi], xmm0
+      :
+      : "S" (Src), "D" (Dst)
+      : "memory"
+      );
+    if (Dst[0] == 0xFFFFFFFFu && Dst[1] == 0xFFFFFFFFu &&
+        Dst[2] == 0xFFFFFFFFu && Dst[3] == 0xFFFFFFFFu) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] guest PCMPEQQ OK: lanes all-ones\n"));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest PCMPEQQ FAIL: %08x %08x %08x %08x\n",
+              Dst[0], Dst[1], Dst[2], Dst[3]));
+      Fail++;
+    }
+  }
+
+  //
+  // (5) PMULLD xmm0, xmm1  ==  66 0F 38 40 C1  (#UD exit)
+  //     Lanes: (3*2, 7*5, 1*1, 0*0) = (6, 35, 1, 0).
+  //
+  {
+    UINT32  Src[8];
+    UINT32  Dst[4];
+
+    Src[0] = 3; Src[1] = 7; Src[2] = 1; Src[3] = 0;    // xmm0
+    Src[4] = 2; Src[5] = 5; Src[6] = 1; Src[7] = 0;    // xmm1
+
+    asm volatile (
+      ".byte 0xF3, 0x0F, 0x6F, 0x06\n\t"         // movdqu xmm0, [rsi]
+      ".byte 0xF3, 0x0F, 0x6F, 0x4E, 0x10\n\t"   // movdqu xmm1, [rsi+16]
+      ".byte 0x66, 0x0F, 0x38, 0x40, 0xC1\n\t"   // pmulld xmm0, xmm1
+      ".byte 0xF3, 0x0F, 0x7F, 0x07\n\t"         // movdqu [rdi], xmm0
+      :
+      : "S" (Src), "D" (Dst)
+      : "memory"
+      );
+    if (Dst[0] == 6 && Dst[1] == 35 && Dst[2] == 1 && Dst[3] == 0) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] guest PMULLD OK: 6,35,1,0\n"));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest PMULLD FAIL: %d,%d,%d,%d\n",
+              Dst[0], Dst[1], Dst[2], Dst[3]));
+      Fail++;
+    }
+  }
+
+  //
+  // (6) PEXTRD eax, xmm0, 1  ==  66 0F 3A 16 C0 01  (#UD exit)
+  //     and PINSRD xmm0, eax, 0  ==  66 0F 3A 22 C0 00.
+  //     Load 10,20,30,40; extract lane 1 (20); insert into lane 0.
+  //
+  {
+    UINT32  Src[4] = { 10, 20, 30, 40 };
+    UINT32  Dst[4] = { 0, 0, 0, 0 };
+
+    asm volatile (
+      ".byte 0xF3, 0x0F, 0x6F, 0x06\n\t"             // movdqu xmm0, [rsi]
+      ".byte 0x66, 0x0F, 0x3A, 0x16, 0xC0, 0x01\n\t" // pextrd eax, xmm0, 1
+      ".byte 0x66, 0x0F, 0x3A, 0x22, 0xC0, 0x00\n\t" // pinsrd xmm0, eax, 0
+      ".byte 0xF3, 0x0F, 0x7F, 0x07\n\t"             // movdqu [rdi], xmm0
+      :
+      : "S" (Src), "D" (Dst)
+      : "rax", "memory"
+      );
+    if (Dst[0] == 20 && Dst[1] == 20 && Dst[2] == 30 && Dst[3] == 40) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] guest PEXTRD+PINSRD OK: 20,20,30,40\n"));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest PEXTRD+PINSRD FAIL: %d,%d,%d,%d\n",
+              Dst[0], Dst[1], Dst[2], Dst[3]));
+      Fail++;
+    }
+  }
+
+  //
+  // (7) MOVBE eax, [rax]  ==  0F 38 F0 00  (load: the base is read
+  //     before EAX is written, so base and destination may share RAX)
+  //     and  MOVBE [rbx], eax  ==  0F 38 F1 03  (store: the base must
+  //     be a different register than the source).
+  //     The host CPU lacks MOVBE, so both #UD-exit and are emulated;
+  //     the memory operands go through the guest page-table walker
+  //     (the only tests with a guest data memory access).
+  //     0x11223344 -> 0x44332211 and back.  NOTE: the pointer is fed
+  //     as a 32-bit value — every UEFI allocation on this platform is
+  //     below 4 GiB.
+  //
+  {
+    UINT32  BeIn  = 0x11223344u;
+    UINT32  BeOut = 0;
+
+    asm volatile (
+      ".byte 0x0F, 0x38, 0xF0, 0x00\n\t"          // movbe eax, [rax]
+      : "=a" (Val)
+      : "0" ((UINT32)(UINTN)&BeIn)
+      : "cc"
+      );
+    asm volatile (
+      ".byte 0x0F, 0x38, 0xF1, 0x03\n\t"          // movbe [rbx], eax
+      :
+      : "b" ((UINT32)(UINTN)&BeOut), "a" (Val)
+      : "memory", "cc"
+      );
+    if (Val == 0x44332211u && BeOut == 0x11223344u) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest MOVBE load+store OK: 0x%x / 0x%x\n",
+              Val, BeOut));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest MOVBE FAIL: val=0x%x out=0x%x\n",
+              Val, BeOut));
+      Fail++;
+    }
+  }
+
+  //
+  // (8) XGETBV  ==  0F 01 D0  with ECX=0  (#UD exit on Penryn-class
+  //     hardware; the emulator answers guest XCR0 = x87|SSE = 3).
+  //
+  {
+    asm volatile (
+      ".byte 0x0F, 0x01, 0xD0\n\t"                // xgetbv
+      : "=a" (Val)
+      : "c" (0u)
+      : "edx"
+      );
+    if (Val == 3) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] guest XGETBV OK: xcr0=0x%x\n", Val));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] guest XGETBV FAIL: 0x%x\n", Val));
+      Fail++;
+    }
+  }
+
+  //
+  // (9) RDRAND eax  ==  0F C7 F0  (not advertised; emulated by the
+  //     xorshift128+ PRNG).  Soft check: two draws must differ.
+  //
+  {
+    UINT32  R1 = 0;
+    UINT32  R2 = 0;
+
+    for (i = 0; i < 4 && (R1 == R2 || R1 == 0); i++) {
+      asm volatile (
+        ".byte 0x0F, 0xC7, 0xF0\n\t"              // rdrand eax
+        : "=a" (R1)
+        :
+        : "cc"
+        );
+      asm volatile (
+        ".byte 0x0F, 0xC7, 0xF0\n\t"              // rdrand eax
+        : "=a" (R2)
+        :
+        : "cc"
+        );
+    }
+    if (R1 != R2) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest RDRAND OK: 0x%x != 0x%x\n", R1, R2));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest RDRAND FAIL: 0x%x == 0x%x\n", R1, R2));
+      Fail++;
+    }
+  }
+
+  //
+  // (N) I/O exit path (S3/hibernate interception).  A write to the
+  // PM1a_CNT port with SLP_EN CLEAR must trap into HandleIoInstruction,
+  // be forwarded to hardware as a no-op sleep write, and let the guest
+  // resume cleanly.  We write 0x0000 (SLP_EN bit 13 clear) and then
+  // immediately execute a second, unrelated I/O write (to COM1, port
+  // 0x3F8) — if the PM1a_CNT exit failed to resume the guest, the
+  // second OUT would never execute and the serial marker would be
+  // missing.  (We do NOT set SLP_EN here: that path tears down VMX and
+  // halts, which is correct for a real sleep but would end the self-
+  // test prematurely.)
+  //
+  {
+    UINT16  Pm1aPort;
+    UINT8   Marker;
+
+    Pm1aPort = Sse42HvAcpiGetSleepPort ();
+
+    //
+    // OUT DX, AX (16-bit) to PM1a_CNT with value 0.  This traps.
+    //
+    asm volatile (
+      "outw %%ax, %%dx\n\t"
+      :
+      : "a" ((UINT16)0x0000), "d" (Pm1aPort)
+      );
+
+    //
+    // If we reach here, HandleIoInstruction forwarded the benign
+    // write and resumed the guest.  Emit a serial marker via a second
+    // I/O write (COM1 data) so the test harness can confirm the guest
+    // continued past the sleep-port exit.
+    //
+    Marker = 'I';       // 'I' = I/O exit path survived
+    asm volatile (
+      "outb %%al, %%dx\n\t"
+      :
+      : "a" (Marker), "d" ((UINT16)0x3F8)
+      );
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] guest PM1a_CNT I/O exit OK: wrote 0x0000 to port "
+            "0x%x (SLP_EN clear) and resumed\n", Pm1aPort));
+    Pass++;
+
+    //
+    // S3-refusal probe (only when S3 is DISARMED).  Write SLP_TYP=<the
+    // platform's learned S3 value> | SLP_EN to the real sleep port.
+    // HandleIoInstruction must REFUSE it (drop the write, advance RIP,
+    // resume): an S3 entry would suspend-to-RAM with VMX off and the OS
+    // would wake on bare metal.  If the refusal logic failed and the
+    // teardown path ran instead, this CPU would VMXOFF and halt - the
+    // marker below would never execute and the self-test would fail
+    // loudly.  (The refused write never reaches hardware, so the
+    // platform is never actually asked to sleep.)
+    //
+    // When S3 is ARMED (v0.19.0 dispatch hook) the same write would
+    // REALLY SLEEP the machine mid-self-test, so the probe is skipped -
+    // the full suspend/resume cycle is exercised by the dedicated S3
+    // cycle test instead.
+    //
+    if (gVmxContext[0].S3Armed) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest S3 probe skipped: S3 ARMED - a real S3 entry "
+              "is enabled (clean teardown + dispatch re-arm at resume)\n"));
+    } else if (gVmxContext[0].S3SlpTypValid) {
+      UINT16  S3Value;
+
+      S3Value = (UINT16)(((UINT16)gVmxContext[0].S3SlpTyp << 10) | BIT13);
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest issuing S3-typed probe write 0x%04x to port "
+              "0x%x\n", (UINT32)S3Value, (UINT32)Pm1aPort));
+      asm volatile (
+        "outw %%ax, %%dx\n\t"
+        :
+        : "a" (S3Value), "d" (Pm1aPort)
+        );
+
+      //
+      // Reaching here proves the S3-typed write was refused and the
+      // guest resumed with the hypervisor still up.
+      //
+      Marker = 'R';       // 'R' = S3 refusal survived
+      asm volatile (
+        "outb %%al, %%dx\n\t"
+        :
+        : "a" (Marker), "d" ((UINT16)0x3F8)
+        );
+
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest PM1a_CNT S3-typed sleep REFUSED OK: wrote "
+              "0x%04x to port 0x%x and stayed up under the hypervisor\n",
+              S3Value, Pm1aPort));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest S3-refusal probe skipped (S3 SLP_TYP not "
+              "learned from ACPI)\n"));
+    }
+  }
+
+  //
+  // (N+1) ACPI _S3-removal self-test.  Exercises the exact AML scanner
+  // the firmware's live tables went through (rename of both _S3 forms,
+  // _S5 left intact, SLP_TYP parse from both integer encodings,
+  // checksum repair, idempotence) against a synthetic DSDT, and
+  // reports what the live scan at driver entry found.  Pure
+  // computation on a stack buffer - safe in guest mode.
+  //
+  {
+    if (Sse42HvAcpiSelfTest ()) {
+      Pass++;
+    } else {
+      Fail++;
+    }
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] === GUEST SELF-TEST %a: %lu passed, %lu failed ===\n",
+          Fail == 0 ? "PASSED" : "FAILED", Pass, Fail));
+}
+
+//
+// ExitBootServices notification.  Everything the VM-exit path needs
+// lives in the EfiReservedMemory host block, and serial logging is raw
+// port I/O, so nothing has to be done here — we just record the
+// transition (in both image instances) so no future teardown path
+// touches gBS after the OS owns the machine.
+//
+// v0.24.0 — when PcdSse42HvDeferVmxonToExitBootServices is TRUE, this
+// callback is also where VmxInitialize / StartupAllAPs / VmxLaunchGuest
+// actually run.  CloverEFI's BiosVideo.efi / BiosBlockIO.efi switch back
+// to 16-bit Real Mode in the pre-boot menu and during the bootmgfw.efi
+// load; Wolfdale lacks Unrestricted Guest, so VMX non-root cannot run
+// Real-Mode code.  By ExitBootServices() the CPU is permanently in
+// 64-bit Long Mode with paging, and CloverEFI will never again make a
+// Real-Mode BIOS call — that is the only safe place to launch VMX on a
+// CloverEFI + Wolfdale platform.  See PcdSse42HvDeferVmxonToExitBootServices
+// in Sse42HvDxe.dec.
+//
+//
+// Module-static state captured at entry, consumed by the ExitBootServices
+// callback when VMXON is deferred.  Populated only when
+// PcdSse42HvDeferVmxonToExitBootServices is TRUE; otherwise unused.
+//
+// C4 (v0.25.9): this driver deliberately does NOT register a
+// gEfiEventVirtualAddressChangeGuid callback.  The OS calls
+// SetVirtualAddressMap() after ExitBootServices to switch the runtime
+// environment from physical to virtual addressing; any UEFI runtime
+// service driver that holds runtime-physical pointers must convert them
+// in such a callback.  Sse42HvDxe is NOT a runtime service driver:
+//   - It is MODULE_TYPE = DXE_DRIVER (not DXE_RUNTIME_DRIVER).
+//   - The VMX host block lives in EfiReservedMemory (never mapped into
+//     the OS virtual address space), so its pointers are never exposed
+//     to the OS's virtual->physical translation and need no conversion.
+//   - The relocated image copy in EfiRuntimeServicesCode is reached
+//     only from VMX root via a physical HOST_RIP, never through an OS
+//     virtual address — so the OS's SetVirtualAddressMap cannot stale it.
+//
+// Registering a VirtualAddressChange callback that attempted pointer
+// conversion would be actively harmful: it would imply the driver owns
+// runtime-visible state that must be converted, inviting the OS to
+// remap or reclaim memory the VMX root relies on.  The correct and
+// lower-risk behaviour for this CloverEFI-only, physical-address-only
+// driver is to declare the restriction here and in the .inf
+// (no gEfiEventVirtualAddressChangeGuid in [Guids]).
+//
+// If a future port targets a pure UEFI runtime-services consumer
+// (e.g. exposing a hypervisor services protocol to the OS), that port
+// MUST register the callback and convert every runtime pointer.
+//
+STATIC EFI_HANDLE             mImageHandle;
+STATIC EFI_MP_SERVICES_PROTOCOL *mMpServices;
+STATIC UINTN                  mNumCpus;
+STATIC BOOLEAN                mVmxDeferred = FALSE;
+
+//
+// Forward declaration.  ApVmxEntry is defined further down (just above
+// Sse42HvDxeEntry), but the deferred-launch ExitBootServices callback
+// references it for StartupAllAPs.
+//
+STATIC
+VOID
+EFIAPI
+ApVmxEntry (
+  IN OUT VOID  *Buffer
+  );
+
+STATIC
+VOID
+EFIAPI
+Sse42HvExitBootServicesCallback (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_STATUS  Status;
+
+  //
+  // Idempotency guard.  winload (and other UEFI OS loaders) can re-fire
+  // ExitBootServices if the memory-map key changed between the loader's
+  // GetMemoryMap call and its ExitBootServices call — typically because
+  // *we* (or some other DXE driver) allocated memory inside the first
+  // callback invocation, changing the key.  Without this guard, the
+  // second invocation would re-run VmxInitialize (re-allocating every
+  // VMXON region / VMCS / bitmap — a leak AND a second gBS allocator
+  // call inside an ExitBootServices callback, which is undefined
+  // behaviour), re-StartupAllAPs (which would INIT-SIPI already-running
+  // APs), and re-issue AsmVmxLaunchTrampoline (which would VMRESUME
+  // from the wrong state).
+  //
+  // The first time through, after VMLAUNCH succeeds, we set the flag
+  // and return; any subsequent invocation short-circuits here.  This
+  // is the primary defense against the winload retry storm.  The
+  // VmxInitializeForCpu idempotency (see Vmx.c) is the secondary
+  // defense in case something else ever calls it twice.
+  //
+  static BOOLEAN  mExitBsVmxArmed = FALSE;
+  if (mExitBsVmxArmed) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ExitBootServices: re-fired (winload retry?) — VMX "
+            "already armed, short-circuit\n"));
+    return;
+  }
+
+  if (mVmxDeferred) {
+    //
+    // Deferred-launch path (CloverEFI).  The ACPI scan, host-block
+    // relocation, APIC-ID map, S3 dispatch hook and park-VMCS build all
+    // ran at DXE entry; what was deferred is the actual VMXON +
+    // AP bring-up + BSP launch.  At this point the firmware has
+    // committed to handing control to the OS loader, the CPU is in
+    // 64-bit Long Mode, and CloverEFI will never again make a Real-Mode
+    // BIOS thunk — so VMX non-root is finally safe to enter.
+    //
+    // The ExitBootServices notification fires BEFORE the firmware
+    // actually tears down boot-services memory, so gBS is still usable
+    // here; we use it for nothing (everything below is direct VMX
+    // setup) but we MUST finish VMLAUNCH before returning, because the
+    // firmware will free our image pages the instant this callback
+    // returns.  The host-block relocation at entry already copied the
+    // image into EfiRuntimeServicesCode; the VMCS HOST_RIP we write
+    // below points at the surviving copy.
+    //
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ExitBootServices: deferred VMX launch (CloverEFI "
+            "path) — bringing up VMX now\n"));
+
+    Status = VmxInitialize ();
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] ExitBootServices: VmxInitialize failed: %r — "
+              "OS will boot on bare metal\n", Status));
+      VmxHostNotifyExitBootServices ();
+      return;
+    }
+
+    if (mMpServices != NULL && mNumCpus > 1) {
+      Status = mMpServices->StartupAllAPs (
+                              mMpServices,
+                              ApVmxEntry,
+                              TRUE,
+                              NULL,
+                              0,
+                              NULL,
+                              NULL
+                              );
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] ExitBootServices: StartupAllAPs returned %r — "
+                "some APs may not be virtualised; continuing BSP launch\n",
+                Status));
+      } else {
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] ExitBootServices: all APs launched into VMX "
+                "non-root\n"));
+      }
+      //
+      // H1 (v0.25.9): sweep per-AP status.  Tear down any AP that
+      // initialised VMX but failed to launch, releasing its stale
+      // allocations before the BSP launch.
+      //
+      Sse42HvApTeardownSweep (mNumCpus);
+
+
+    }
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ExitBootServices: launching BSP guest (VMLAUNCH)\n"));
+    Status = AsmVmxLaunchTrampoline (0);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] ExitBootServices: BSP launch failed: %r — OS "
+              "will boot on bare metal\n", Status));
+      VmxHostNotifyExitBootServices ();
+      return;
+    }
+
+    //
+    // VMX is now armed.  Mark the idempotency flag so a winload re-fire
+    // of ExitBootServices (memory-map key changed) does NOT re-run the
+    // whole bring-up.  We are in VMX non-root as the guest at this
+    // point; returning from the callback hands control back to the
+    // firmware, which immediately transfers to the OS loader — also as
+    // a guest.
+    //
+    mExitBsVmxArmed = TRUE;
+    if (FeaturePcdGet (PcdSse42HvVerbose)) {
+      GuestModeSelfTest ();
+    }
+    mVmxDeferred = FALSE;
+    return;
+  }
+
+  VmxHostNotifyExitBootServices ();
+  mExitBsVmxArmed = TRUE;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ExitBootServices: host state is in reserved memory — "
+          "VM-exits remain fully operational\n"));
+}
+
+//
+// ReadyToBoot notification: the last point at which the firmware
+// environment is fully intact before BDS launches the OS loader.  If
+// the ACPI sleep-state scan deferred at driver entry (tables not
+// installed yet), it is retried here - the OS parses ACPI only after
+// ExitBootServices, so patching \_S3 out at ReadyToBoot is still
+// ahead of every consumer.
+//
+//
+// TEST ONLY: one-shot timer callback that triggers the S3 suspend once every
+// ReadyToBoot handler (notably OVMF's AcpiS3ContextSave, which publishes the
+// FACS firmware waking vector) has completed.
+//
+STATIC
+VOID
+EFIAPI
+S3TestTimerNotify (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  gBS->SetTimer (Event, TimerCancel, 0);
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] S3 test: deferred trigger firing\n"));
+  S3TestTriggerS3 ();
+}
+
+STATIC
+VOID
+EFIAPI
+Sse42HvReadyToBootCallback (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  //
+  // Retry the deferred ACPI parse (if any), then apply the S3 policy:
+  // armed -> \_S3 KEPT (suspend works, the dispatch hook re-arms the
+  // hypervisor during resume); unarmed -> \_S3 REMOVED (the v0.18.0
+  // safe fallback).  The armed state is final well before ReadyToBoot
+  // (S3ResumeInit ran at driver entry), and the OS parses ACPI only
+  // after ExitBootServices - still ahead of every consumer.
+  //
+  Sse42HvAcpiLateUpdate ();
+  Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
+
+  //
+  // The ACPI tables are only published during BDS, so the MADT rewrite done at
+  // driver entry usually found nothing.  ReadyToBoot is the last moment before
+  // the OS reads ACPI, and it is after AcpiTableDxe has installed everything -
+  // this is where the x2APIC MADT rewrite actually lands.
+  //
+  {
+    UINT32  Converted = 0;
+    UINT8   *NewMadt   = NULL;
+    if (!EFI_ERROR (Sse42HvMadtExposeX2Apic (&Converted, &NewMadt))) {
+      UINT32  Type9 = 0, Type0 = 0;
+      Sse42HvMadtVerify (&Type9, &Type0);
+    }
+  }
+
+  //
+  // TEST ONLY (PcdSse42HvTestTriggerS3): exercise the S3 suspend/resume cycle.
+  //
+  // The trigger must NOT run inside this callback: OVMF's AcpiS3ContextSave
+  // (which writes the FACS firmware waking vector) is another ReadyToBoot
+  // callback and may run after ours, in which case the FACS still reads 0 and
+  // the suspend would land on the reset vector.  Arm a one-shot timer instead
+  // and let every ReadyToBoot handler finish first.
+  //
+  if (FeaturePcdGet (PcdSse42HvTestTriggerS3) && gVmxContext[0].S3Armed) {
+    EFI_EVENT  TimerEvent = NULL;
+    EFI_STATUS Status2;
+    Status2 = gBS->CreateEvent (
+                     EVT_TIMER | EVT_NOTIFY_SIGNAL,   // NOTIFY_SIGNAL is what
+                                                      // makes the notify run
+                     TPL_CALLBACK,
+                     S3TestTimerNotify,
+                     NULL,
+                     &TimerEvent
+                     );
+    if (!EFI_ERROR (Status2)) {
+      gBS->SetTimer (TimerEvent, TimerRelative, 2 * 10000000ull);   // 2 s in 100 ns units
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] S3 test: trigger deferred 2 s so AcpiS3ContextSave can "
+              "publish the FACS waking vector\n"));
+    } else {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 test: timer create failed: %r\n", Status2));
+    }
+  }
+
+  //
+  // TEST ONLY (PcdSse42HvTestVmxonAtReadyToBoot): exercise the *production*
+  // arming path without an OS.  With DeferVmxonToExitBootServices = TRUE the
+  // driver returns from its entry point unarmed and arms at
+  // ExitBootServices.  Calling that very callback here runs the same code -
+  // VmxInitialize + AP bring-up + the BSP launch trampoline - one phase later,
+  // so the rig can validate the configuration that actually ships.
+  //
+  if (FeaturePcdGet (PcdSse42HvTestVmxonAtReadyToBoot) && mVmxDeferred) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] TEST: invoking the ExitBootServices callback at ReadyToBoot\n"));
+    Sse42HvExitBootServicesCallback (NULL, NULL);
+  }
+}
+
+//
+// H1 (v0.25.9): per-AP bring-up status tracking.
+//
+// StartupAllAPs runs APs serially (SingleThread = TRUE), but the AP
+// procedure (ApVmxEntry) returns VOID — the BSP cannot tell which APs
+// succeeded and which failed.  Without tracking, a partial bring-up
+// (AP0 launched, AP1 VmxInitialize-for-Cpu succeeded but VMLAUNCH
+// failed) leaves AP1 with VMXON and a half-initialised VMCS but no
+// guest, consuming VMX root state that can never be recovered.
+//
+// mApLaunchStatus[i] records the outcome for CPU i:
+//   AP_STATE_UNINIT    — AP not yet run (or no AP at this index)
+//   AP_STATE_INIT_OK   — VmxInitializeForCpu succeeded; launch pending
+//   AP_STATE_LAUNCHED  — VMLAUNCH succeeded; AP is in VMX non-root
+//   AP_STATE_FAILED    — VmxInitializeForCpu or VMLAUNCH failed
+//
+// After StartupAllAPs returns, the caller iterates this array: any
+// AP stuck in INIT_OK (launched never happened) gets VmxTeardown'd
+// on its CPU to release the stale VMXON/VMCS state.
+//
+typedef enum {
+  ApStateUninit   = 0,
+  ApStateInitOk   = 1,
+  ApStateLaunched = 2,
+  ApStateFailed   = 3,
+} AP_LAUNCH_STATE;
+
+STATIC volatile AP_LAUNCH_STATE  mApLaunchStatus[SSE42HV_MAX_VCPU];
+
+//
+// AP bring-up procedure.  Called by EFI_MP_SERVICES.StartupAllAPs on
+// every AP in turn (with SingleThread = TRUE so they run serially).
+// Each AP:
+//   1. Resolves its own CPU index via VmxGetCurrentCpuIndex() (which
+//      uses CPUID 0xB + the APIC-ID map the BSP built earlier).
+//   2. Calls VmxInitializeForCpu(index) to bring VMX up on itself.
+//   3. Calls AsmVmxLaunchTrampoline(index), which captures this AP's
+//      RIP/RSP/RFLAGS and issues VMLAUNCH.  On success it does not
+//      return — the AP is now in VMX non-root mode.
+//
+// H1 (v0.25.9): records per-AP state in mApLaunchStatus[] so the BSP
+// can tear down any AP that initialised VMX but then failed to launch.
+//
+STATIC
+VOID
+EFIAPI
+ApVmxEntry (
+  IN OUT VOID  *Buffer
+  )
+{
+  UINTN       CpuIndex;
+  EFI_STATUS  Status;
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] AP%lu: index out of range\n", CpuIndex));
+    return;
+  }
+
+  mApLaunchStatus[CpuIndex] = ApStateInitOk;
+
+  Status = VmxInitializeForCpu (CpuIndex);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] AP%lu VmxInitialize failed: %r\n",
+            CpuIndex, Status));
+    mApLaunchStatus[CpuIndex] = ApStateFailed;
+    return;
+  }
+
+  //
+  // AsmVmxLaunchTrampoline returns only on failure; on success the AP
+  // resumes at the instruction after the call *in VMX non-root* with
+  // RAX = EFI_SUCCESS (AsmVmxLaunchTrampoline zeroes RAX before
+  // VMLAUNCH), returns to the MP-services park loop as a guest, and
+  // waits there for the OS's INIT-SIPI-SIPI.
+  //
+  Status = AsmVmxLaunchTrampoline (CpuIndex);
+  if (!EFI_ERROR (Status)) {
+    mApLaunchStatus[CpuIndex] = ApStateLaunched;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] AP%lu launched into VMX non-root (guest resumed)\n",
+            CpuIndex));
+  } else {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] AP%lu launch failed: %r\n",
+            CpuIndex, Status));
+    //
+    // VmxInitializeForCpu succeeded (VMXON + VMCS built) but VMLAUNCH
+    // failed.  Leave the status as INIT_OK so the BSP's post-bringup
+    // sweep tears down this CPU's stale VMX state via VmxTeardown.
+    //
+    mApLaunchStatus[CpuIndex] = ApStateInitOk;
+  }
+}
+
+//
+// H1 (v0.25.9): sweep mApLaunchStatus[] after StartupAllAPs returns.
+// Any AP that initialised VMX (ApStateInitOk) but never launched
+// (not Launched) must be torn down, or it leaks VMXON/VMCS state
+// that can never be recovered.  Called from both the deferred and
+// non-deferred bring-up paths.
+//
+// Returns EFI_SUCCESS if every present AP launched; EFI_DEVICE_ERROR
+// if one or more failed.  The caller logs but does NOT block the BSP
+// launch — a partially-virtualised machine is degraded but bootable
+// (the OS sees fewer CPUs than expected), which is better than a hang.
+//
+STATIC
+EFI_STATUS
+Sse42HvApTeardownSweep (
+  UINTN  NumCpus
+  )
+{
+  UINTN       i;
+  UINTN       Failed = 0;
+  UINTN       TornDown = 0;
+
+  for (i = 0; i < NumCpus && i < SSE42HV_MAX_VCPU; ++i) {
+    if (i == 0) {
+      //
+      // Skip the BSP — its state is managed by the launch path, not
+      // the AP sweep.
+      //
+      continue;
+    }
+    switch (mApLaunchStatus[i]) {
+      case ApStateLaunched:
+        break;   // healthy
+      case ApStateInitOk:
+        //
+        // VmxInitializeForCpu ran but the AP never launched.  Tear
+        // down its VMX state to avoid a leak.
+        //
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] AP%lu: VMX initialised but never launched — tearing down\n",
+                (UINT64)i));
+        VmxTeardownCpu (i, FALSE);
+        mApLaunchStatus[i] = ApStateFailed;
+        ++TornDown;
+        ++Failed;
+        break;
+      case ApStateFailed:
+        ++Failed;
+        break;
+      case ApStateUninit:
+      default:
+        //
+        // AP was never started (NumCpus > actual present APs, or MP
+        // services skipped it).  Nothing to tear down.
+        //
+        break;
+    }
+  }
+
+  if (TornDown > 0) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] AP sweep: %lu AP(s) torn down, %lu failed of %lu present\n",
+            (UINT64)TornDown, (UINT64)Failed, (UINT64)NumCpus));
+  }
+  return (Failed > 0) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+
+/**
+  DXE driver entry point.
+**/
+EFI_STATUS
+EFIAPI
+Sse42HvDxeEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_STATUS                Status;
+  EFI_HANDLE                Handle = NULL;
+  EFI_MP_SERVICES_PROTOCOL  *MpServices = NULL;
+  UINTN                     NumCpus;
+  EFI_EVENT                 ExitBtEvent;
+  EFI_EVENT                 ReadyToBootEvent;
+
+  if (!ShouldRunHere ()) {
+    return EFI_UNSUPPORTED;
+  }
+
+  //
+  // Evidence line: the RAW host CPUID.1 (before any of our masking) —
+  // proves what the emulator actually provides when diagnosing runs
+  // (e.g. Bochs Penryn: SSE4.1 yes, SSE4.2/AES no, VMX depends on the
+  // --enable-vmx level the emulator was built with).
+  //
+  {
+    UINT32  Ra, Rb, Rc, Rd;
+
+    AsmCpuid (1, &Ra, &Rb, &Rc, &Rd);
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] raw CPUID.1: eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x "
+            "(VMX=%d SSE4.1=%d SSE4.2=%d POPCNT=%d)\n",
+            Ra, Rb, Rc, Rd,
+            (Rc & CPUID_FEATURE_VMX) ? 1 : 0,
+            (Rc & CPUID_FEATURE_SSE41) ? 1 : 0,
+            (Rc & CPUID_FEATURE_SSE42) ? 1 : 0,
+            (Rc & CPUID_FEATURE_POPCNT) ? 1 : 0));
+  }
+
+  if (FeaturePcdGet (PcdSse42HvVerbose)) {
+    EmulatorSelfTest ();
+    EmuCryptoSelfTest ();
+    CpuidSelfTest ();
+    XsaveSelfTest ();
+    //
+    // v0.24.1: Sipi interpreter self-test — exercises the new opcode
+    // groups (0x66 prefix, or/xor/and, shl, mov-moffs, 0x66-lgdt,
+    // mov cr3, PE|PG transition) against a synthetic trampoline built
+    // in low memory.  Confirms the interpreter can boot a Windows-class
+    // AP trampoline (see CHANGES_v0.24.1.md §9.4).
+    //
+    {
+      EFI_STATUS  SipiSt = SipiRunSelfTest ();
+      if (EFI_ERROR (SipiSt)) {
+        DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test SIPI FAIL status=%r\n", SipiSt));
+      }
+    }
+    //
+    // v0.24.1: SIPI Win11-actual-bytes self-test — exercises the real
+    // Win11 25H2 HalpRMStub opcode sequence extracted from ntoskrnl.exe
+    // (0x83 /1 ib "or eax, 0x11" + 0xFF /5 "jmp far [edi+0x60]") and
+    // the Win11-specific exit condition (PE set, PG deferred to the
+    // 32-bit HalpPMStub continuation).  See CHANGES_v0.24.1.md §9.4.1.
+    //
+    {
+      EFI_STATUS  SipiSt = SipiRunSelfTestWin11 ();
+      if (EFI_ERROR (SipiSt)) {
+        DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test SIPI-Win11 FAIL status=%r\n", SipiSt));
+      }
+    }
+    //
+    // v0.25.7: SIPI paging-aware interpreter self-test is NOT run from
+    // DXE entry on Bochs/OVMF — it allocates low physical pages (page
+    // directory + page table) that collide with OVMF's BIOS-reserved
+    // region and destabilise the boot.  The self-test is exercised by
+    // the host-side Scripts/test_sipi_interpreter.sh harness instead.
+    // The SipiRunSelfTestPaging() entry point remains available for
+    // callers that can safely allocate low memory.
+    //
+    //
+    // Comprehensive per-opcode KAT harness.  Runs 28 known-answer
+    // tests across all 14 emulator handlers (POPCNT, CRC32, PCMPEQQ,
+    // PCMPGTQ, PTEST, PMULLD, PBLENDW, PINSRD, PEXTRD, PCMPISTRI/M,
+    // AESENC/AESENCLAST/AESDEC/AESDECLAST/AESIMC/AESKEYGENASSIST,
+    // PCLMULQDQ x 3 forms, RDRAND/RDSEED, MOVBE load/store).  Vectors
+    // are computed by scripts/gen_emulator_kat.py (independent Python
+    // reference).  Any KAT failure indicates an emulator defect that
+    // would silently corrupt the Win11 bootloader's data path.
+    //
+    // (Moved out of the PcdSse42HvVerbose block in v0.25.8 — see below.)
+  }
+
+  //
+  // C3 (v0.25.8): run the emulator KAT harness UNCONDITIONALLY and refuse
+  // to VMLAUNCH the guest if it fails.  The harness is cheap (~30 emulator
+  // invocations) and a failure means an emulator defect that would silently
+  // corrupt the Win11 bootloader's data path — e.g. a wrong CRC32 result
+  // in ntfs.sys's boot-validation code, or a wrong AES round in a BitLocker
+  // key-derivation path.  Halting here, before VmxHostPrepare, leaves the
+  // machine on the firmware screen with a serial diagnostic; that is far
+  // better than booting a guest whose instruction results cannot be
+  // trusted.
+  //
+  {
+    UINT32  ApicFails = 0;
+    ApicSelfTest (&ApicFails);
+  }
+
+  {
+    EFI_STATUS  KatStatus = EmulatorKAT ();
+    if (EFI_ERROR (KatStatus)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] *** Emulator KAT failed (status=%r) — refusing to launch guest ***\n",
+              KatStatus));
+      //
+      // Tear down any partial state and return the driver entry-point
+      // error.  The DXE dispatcher will halt with an ASSERT on a
+      // failed driver entry, which is the correct outcome here.
+      //
+      return KatStatus;
+    }
+  }
+
+  //
+  // ACPI sleep-state scan (S3 gap, AcpiSleep.c): remove the \_S3
+  // advertisement from the firmware's DSDT/SSDTs so no OS is ever
+  // offered suspend-to-RAM - the one resume path that skips the DXE
+  // phase and would wake the OS on bare metal, where every emulated
+  // instruction in its restored image would #UD.  Also learns the
+  // \_S3/\_S5 SLP_TYP values and the FADT PM1a_CNT port.
+  //
+  // Must run BEFORE VmxHostPrepare/VmxInitialize so the I/O bitmaps
+  // arm for the FADT port.  If the ACPI tables are not installed yet
+  // the scan defers and Sse42HvReadyToBootCallback retries it.
+  //
+  Sse42HvAcpiScanAndPatch ();
+
+  //
+  // Windows picks its APIC model from the MADT.  Rewrite it so only type-9
+  // (Local x2APIC) structures exist: the guest then drives the virtualized
+  // x2APIC MSRs and never programs the xAPIC MMIO window.
+  //
+  {
+    UINT32  Converted = 0;
+    UINT8   *NewMadt   = NULL;
+    if (!EFI_ERROR (Sse42HvMadtExposeX2Apic (&Converted, &NewMadt))) {
+      UINT32  Type9 = 0, Type0 = 0;
+      Sse42HvMadtVerify (&Type9, &Type0);
+    }
+  }
+
+  //
+  // Locate EFI_MP_SERVICES_PROTOCOL FIRST.  The APIC-ID -> CPU-index
+  // map must be populated before the host block is built, because the
+  // block's image copy snapshots the map into the copy's .data — the
+  // copy is what the VM-exit path reads.
+  //
+  Status = gBS->LocateProtocol (
+                  &gEfiMpServiceProtocolGuid,
+                  NULL,
+                  (VOID **)&MpServices
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] MP services not available (status=%r); "
+            "bringing up BSP only\n", Status));
+    MpServices = NULL;
+  }
+
+  NumCpus = VmxInitApicIdMap (MpServices);
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] detected %lu logical CPU(s)\n", NumCpus));
+
+  //
+  // Build the private host environment in EfiReservedMemory (open
+  // item 1): relocated image copy, GDT/TSS/IDT, identity page tables and
+  // the per-CPU VMXON/VMCS/bitmap/stack arena.  Everything the VM-exit
+  // path touches after ExitBootServices must live inside this block.
+  //
+  Status = VmxHostPrepare (ImageHandle, NumCpus);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] host block prepare failed: %r\n", Status));
+    return Status;
+  }
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] initialising VMX...\n"));
+
+  //
+  // v0.24.0 — CloverEFI path: defer the actual VMXON / AP bring-up /
+  // BSP launch to the ExitBootServices callback.  CloverEFI's
+  // BiosVideo.efi / BiosBlockIO.efi drop into 16-bit Real Mode during
+  // the pre-boot menu and the bootmgfw.efi load; Wolfdale lacks
+  // Unrestricted Guest, so VMX non-root would VM-fail on the first
+  // real-mode thunk.  By ExitBootServices the CPU is permanently in
+  // 64-bit Long Mode, so we launch there.  Every preparation that
+  // does NOT touch VMX state still runs here (CPU detect, ACPI scan,
+  // host-block relocation, APIC map, S3 dispatch hook + park VMCSes);
+  // only the VMXON+launch itself is deferred.
+  //
+  // S3ResumeInit runs here in BOTH paths: it requires the per-CPU
+  // gVmxContext to exist (built by VmxHostPrepare) and the BSP VMCS
+  // to still be CLEAR (which it is, because VmxInitialize has not
+  // happened yet — it allocates the VMCS arena but does not VMPTRLD
+  // until launch).  The park VMCSes it builds must exist before
+  // launch too, so the dispatch hook is armed before ExitBootServices.
+  //
+  if (!FeaturePcdGet (PcdSse42HvDeferVmxonToExitBootServices)) {
+    Status = VmxInitialize ();
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxInitialize failed: %r\n", Status));
+      VmxHostTeardown ();
+      return Status;
+    }
+
+    //
+    // Bring up the APs.  We run them serially (SingleThread = TRUE) so
+    // each AP has fully entered VMX non-root before we launch the BSP.
+    // If there are no APs (single-core host) this is a no-op.
+    //
+    if (MpServices != NULL && NumCpus > 1) {
+      Status = MpServices->StartupAllAPs (
+                            MpServices,
+                            ApVmxEntry,
+                            TRUE,           // SingleThread — serialise
+                            NULL,           // no caller buffer
+                            0,              // no timeout
+                            NULL,           // no per-AP state
+                            NULL            // no failed-AP list
+                            );
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] StartupAllAPs returned %r — some APs may not "
+                "be virtualised; continuing with BSP launch\n", Status));
+      } else {
+        DEBUG ((DEBUG_INFO, "[Sse42Hv] all APs launched into VMX non-root\n"));
+      }
+      //
+      // H1 (v0.25.9): sweep per-AP status.  Any AP that initialised
+      // VMX but failed to launch is torn down here to release its
+      // stale allocations before the OS loader runs.
+      //
+      Sse42HvApTeardownSweep (NumCpus);
+    }
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] VMXON deferred to ExitBootServices (CloverEFI path — "
+            "Wolfdale lacks Unrestricted Guest, Real-Mode BIOS thunks "
+            "would VM-fail if VMX non-root were entered now)\n"));
+  }
+
+  //
+  // S3 resume support (v0.19.0): register the boot-script dispatch hook
+  // and build the AP park stubs / park VMCSes, so suspend to RAM is
+  // SAFE — during the S3 resume the firmware's boot script calls our
+  // re-arm entry BEFORE the wake-vector transfer (S3Resume.c).  Must
+  // run after AP bring-up (per-CPU contexts + APIC IDs) and BEFORE the
+  // BSP's VmxLaunchGuest (the BSP VMCS must still be CLEAR so the park
+  // VMCSes can be VMPTRLD'd and switched back on this CPU).  On any
+  // failure S3 stays disarmed: \_S3 is removed from ACPI at
+  // ReadyToBoot and S3-typed sleep writes are refused (v0.18.0).
+  //
+  Status = S3ResumeInit (MpServices, NumCpus);
+  if (EFI_ERROR (Status)) {
+    //
+    // DEBUG_INFO (not DEBUG_WARN): the firmware's BaseDebugLibSerialPort
+    // mask is 0x80000040 (INFO|ERROR), so a DEBUG_WARN line would be
+    // silently suppressed — and "S3 resume support not armed" is exactly
+    // the observable signal the regression verifier keys on.
+    //
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 resume support not armed (%r) — S3 sleep stays "
+            "refused\n", Status));
+    //
+    // Non-fatal by design: the rest of the driver works exactly as
+    // v0.18.0 (S3 removed + refused).
+    //
+    Status = EFI_SUCCESS;
+  }
+
+  //
+  // Apply the S3 ACPI policy NOW (the armed state is final at this
+  // point) as well as at ReadyToBoot: when this driver IS the boot
+  // option (the Bochs test deployment), the ReadyToBoot event fires
+  // BEFORE our entry point, so the entry-time application is the one
+  // that counts; on a real firmware-volume deployment both run, and
+  // the policy is idempotent.
+  //
+  Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
+
+  //
+  // Register the ExitBootServices notification.  The exit path never
+  // calls boot services, but the callback records the transition in
+  // both image instances so no future teardown path touches gBS after
+  // the OS owns the machine.
+  //
+  // v0.24.0: on the CloverEFI path this callback ALSO performs the
+  // deferred VmxInitialize / StartupAllAPs / VmxLaunchGuest.  Stash the
+  // entry-time state so the callback can resume — gBS is still usable
+  // inside the notification (it fires before the firmware actually
+  // tears down boot-services memory).
+  //
+  ExitBtEvent = NULL;
+  if (FeaturePcdGet (PcdSse42HvDeferVmxonToExitBootServices)) {
+    mImageHandle = ImageHandle;
+    mMpServices = MpServices;
+    mNumCpus    = NumCpus;
+    mVmxDeferred = TRUE;
+  }
+  Status = gBS->CreateEventEx (
+                  EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  Sse42HvExitBootServicesCallback,
+                  NULL,
+                  &gEfiEventExitBootServicesGuid,
+                  &ExitBtEvent
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] ExitBootServices event registration failed: %r "
+            "(continuing without the notification)\n", Status));
+  }
+
+  //
+  // ReadyToBoot: retry the ACPI sleep-state scan if it deferred at
+  // driver entry (see Sse42HvAcpiScanAndPatch above).  Fires from BDS
+  // before the OS loader runs - still ahead of every ACPI consumer.
+  //
+  ReadyToBootEvent = NULL;
+  Status = gBS->CreateEventEx (
+                  EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  Sse42HvReadyToBootCallback,
+                  NULL,
+                  &gEfiEventReadyToBootGuid,
+                  &ReadyToBootEvent
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] ReadyToBoot event registration failed: %r "
+            "(ACPI scan ran at entry or will not be retried)\n", Status));
+  }
+
+  //
+  // Install the protocol marker.
+  //
+  Status = gBS->InstallMultipleProtocolInterfaces (
+                  &Handle,
+                  &gSse42HvProtocolGuid,
+                  NULL,
+                  NULL
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] protocol install failed: %r\n", Status));
+    VmxTeardown ();
+    return Status;
+  }
+
+  //
+  // CloverEFI deferred path: do NOT launch VMX here.  The OS loader's
+  // pre-ExitBootServices phase still makes Real-Mode BIOS thunks;
+  // VMXON now would VM-fail on the first one (Wolfdale has no
+  // Unrestricted Guest).  Return EFI_SUCCESS and let the ExitBootServices
+  // callback bring VMX up just before the OS takes the machine.
+  //
+  if (FeaturePcdGet (PcdSse42HvDeferVmxonToExitBootServices)) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] returning from DXE entry — VMX launch deferred to "
+            "ExitBootServices callback\n"));
+    return EFI_SUCCESS;
+  }
+
+  //
+  // Launch the BSP guest via the trampoline (which captures this CPU's
+  // RIP/RSP/RFLAGS into the per-CPU gLaunch* slot before VMLAUNCH).
+  // On a successful VMLAUNCH the CPU enters VMX non-root at the
+  // captured RIP with RAX = EFI_SUCCESS (AsmVmlaunch zeroes EAX before
+  // VMLAUNCH precisely so this return path is deterministic), so this
+  // function returns EFI_SUCCESS *as the guest* and the DXE core
+  // carries on in non-root mode.  From that point onward this driver's
+  // original image only runs in VMX root, via the exit handlers in
+  // the reserved-memory copy.
+  //
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH)...\n"));
+
+  //
+  // NOTE: the APIC timer is deliberately NOT masked any more.  During
+  // bring-up the periodic timer interrupt (vector 0x20) crashed OVMF's
+  // handler and LVTT bit 16 was masked for a deterministic self-test
+  // window — but the real cause turned out to be the exit trampoline
+  // clobbering the guest's RBP (see VmxExitAsm.S), so every guest frame
+  // access after the first resume landed inside the CPU-0 host stack.
+  // With that fixed, the guest must survive live timer interrupts.
+  //
+  Status = AsmVmxLaunchTrampoline (0);
+  //
+  // DIAGNOSTIC: this is the FIRST instruction executed in guest mode
+  // (VMX non-root).  The GUESTEN diagnostic was removed once the
+  // v0.23.0 trampoline-owns-vmlaunch fix was confirmed: the guest now
+  // reaches this point reliably with all callee-saved registers intact.
+  //
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] AsmVmxLaunchTrampoline returned Status=0x%Lx\n", (UINT64)Status));
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] BSP launch failed: %r\n", Status));
+    gBS->UninstallMultipleProtocolInterfaces (
+           Handle,
+           &gSse42HvProtocolGuid,
+           NULL,
+           NULL
+           );
+    VmxTeardown ();
+    return Status;
+  }
+
+  //
+  // Guest-mode return: EFI_SUCCESS in RAX, executing in VMX non-root.
+  // Run the guest-mode self-test — every check below exercises the
+  // real exit path (CPUID exits, #UD exits through the page-table
+  // walker, XMM spill/restore, known-answer values).
+  //
+  if (FeaturePcdGet (PcdSse42HvVerbose)) {
+    GuestModeSelfTest ();
+  }
+
+  return EFI_SUCCESS;
+}

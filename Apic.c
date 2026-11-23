@@ -1,0 +1,349 @@
+/** @file
+  x2APIC virtualization for first-generation VT-x (Penryn/Wolfdale).
+
+  The hardware has no x2APIC and no APIC-access virtualization, so the MSR
+  range 0x800-0x8FF cannot be executed natively.  The MSR bitmap already traps
+  every MSR by default, so each access arrives at HandleMsrRead/HandleMsrWrite;
+  this module gives those accesses x2APIC semantics by forwarding them to the
+  *real* local APIC, which the platform keeps in xAPIC mode at 0xFEE00000.
+
+  Forwarding (not a software LAPIC) keeps every hardware behaviour that matters
+  - interrupt delivery, ISR/IRR/TMR state, EOI ordering, IPI delivery including
+  shorthand forms, LVT entries and the LAPIC timer - while presenting the
+  register interface Windows expects from an x2APIC.
+
+  IA32_APIC_BASE (0x1B) bit 10 (x2APIC enable) is *shadowed*: the host APIC is
+  never switched to x2APIC mode (Penryn would #GP), so the bit exists only as
+  software state that gates this forwarding path.
+**/
+
+#include "Apic.h"
+#include "Internal.h"
+
+#include <Library/BaseLib.h>
+#include <Library/IoLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
+
+#define APIC_MMIO_BASE_DEFAULT   0xFEE00000u
+
+//
+// xAPIC register offsets (Intel SDM Vol 3A, 10.4.1) used for forwarding.
+//
+#define XAPIC_TPR      0x080
+#define XAPIC_EOI      0x0B0
+#define XAPIC_LDR      0x0D0
+#define XAPIC_SVR      0x0F0
+#define XAPIC_ISR      0x100
+#define XAPIC_TMR      0x180
+#define XAPIC_IRR      0x200
+#define XAPIC_ESR      0x280
+#define XAPIC_LVT_CMCI 0x2F0
+#define XAPIC_ICR_LOW  0x300
+#define XAPIC_ICR_HIGH 0x310
+#define XAPIC_LVT_TIMER 0x320
+#define XAPIC_LVT_THERMAL 0x330
+#define XAPIC_LVT_PERFMON 0x340
+#define XAPIC_LVT_LINT0 0x350
+#define XAPIC_LVT_LINT1 0x360
+#define XAPIC_LVT_ERROR 0x370
+#define XAPIC_TIMER_INIT 0x380
+#define XAPIC_TIMER_CUR  0x390
+#define XAPIC_TIMER_DIV  0x3E0
+
+//
+// ICR low bits.
+//
+#define XAPIC_ICR_SELF_SHORTHAND  0x00040000u   // delivery shorthand: self
+#define XAPIC_ICR_ALLBUTSELF      0x000C0000u   // shorthand: all excluding self
+
+STATIC BOOLEAN  mX2ApicMode = FALSE;
+
+//
+// Software shadow of IA32_APIC_BASE.  Defaults to enabled (bit 11) on the BSP
+// (bit 8) at 0xFEE00000.  The host MSR is NEVER written with the guest's value:
+// bit 10 (x2APIC enable) does not exist on Penryn and would #GP, and the base
+// address must stay where the firmware mapped the real APIC.
+//
+STATIC UINT64  mApicBaseMsr = 0x00000000FEE00800ULL;
+
+UINT64
+ApicGetBaseMsr (
+  VOID
+  )
+{
+  return mApicBaseMsr;
+}
+
+VOID
+ApicSetBaseMsr (
+  IN UINT64  Value
+  )
+{
+  //
+  // Keep the base address (bits 12+) and the three software bits: BSP (8),
+  // x2APIC enable (10), global enable (11).
+  //
+  mApicBaseMsr = (Value & 0x00000000FFFFF000ULL) |
+                 (Value & 0x0000000000000F00ULL);
+  mX2ApicMode  = ((Value & 0x400) != 0);
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] APIC_BASE <- 0x%lx (x2APIC %a)\n",
+          Value, mX2ApicMode ? "enabled" : "disabled"));
+}
+
+UINTN
+ApicMmioBase (
+  VOID
+  )
+{
+  UINT64  Base = mApicBaseMsr & ~((UINT64)0xFFF);
+  if (Base == 0) {
+    return (UINTN)APIC_MMIO_BASE_DEFAULT;
+  }
+  // Reject a nonsensical base (the guest may have written garbage).
+  if ((Base < 0xF0000000ULL) || (Base > 0xFFFFFFFFULL)) {
+    return (UINTN)APIC_MMIO_BASE_DEFAULT;
+  }
+  return (UINTN)Base;
+}
+
+BOOLEAN
+ApicX2ApicMode (
+  VOID
+  )
+{
+  return mX2ApicMode;
+}
+
+VOID
+ApicSetX2ApicMode (
+  IN BOOLEAN  On
+  )
+{
+  mX2ApicMode = On;
+}
+
+/**
+  Map an x2APIC MSR to the xAPIC MMIO offset of the same register.
+  Returns TRUE and the offset when the MSR is one of the forwarded registers.
+**/
+STATIC
+BOOLEAN
+ApicMsrToOffset (
+  IN  UINT32  Msr,
+  OUT UINT32  *Offset
+  )
+{
+  switch (Msr) {
+    case 0x800:                                  // x2APIC ID (read-only)
+    case 0x801:                                  // x2APIC version (read-only)
+    case 0x808: *Offset = XAPIC_TPR;         return TRUE;
+    case 0x80B: *Offset = XAPIC_EOI;         return TRUE;
+    case 0x80D: *Offset = XAPIC_LDR;         return TRUE;
+    case 0x80F: *Offset = XAPIC_SVR;         return TRUE;
+    case 0x828: *Offset = XAPIC_ESR;         return TRUE;
+    case 0x82F: *Offset = XAPIC_LVT_CMCI;    return TRUE;
+    case 0x832: *Offset = XAPIC_LVT_TIMER;   return TRUE;
+    case 0x833: *Offset = XAPIC_LVT_THERMAL; return TRUE;
+    case 0x834: *Offset = XAPIC_LVT_PERFMON; return TRUE;
+    case 0x835: *Offset = XAPIC_LVT_LINT0;   return TRUE;
+    case 0x836: *Offset = XAPIC_LVT_LINT1;   return TRUE;
+    case 0x837: *Offset = XAPIC_LVT_ERROR;   return TRUE;
+    case 0x838: *Offset = XAPIC_TIMER_INIT;  return TRUE;
+    case 0x839: *Offset = XAPIC_TIMER_CUR;   return TRUE;
+    case 0x83E: *Offset = XAPIC_TIMER_DIV;   return TRUE;
+    default:
+      break;
+  }
+  // ISR / TMR / IRR: eight 32-bit registers each.
+  if (Msr >= 0x810 && Msr <= 0x817) {
+    *Offset = XAPIC_ISR + (Msr - 0x810) * 0x10;
+    return TRUE;
+  }
+  if (Msr >= 0x818 && Msr <= 0x81F) {
+    *Offset = XAPIC_TMR + (Msr - 0x818) * 0x10;
+    return TRUE;
+  }
+  if (Msr >= 0x820 && Msr <= 0x827) {
+    *Offset = XAPIC_IRR + (Msr - 0x820) * 0x10;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+BOOLEAN
+ApicIsX2ApicMsr (
+  IN UINT32  Msr
+  )
+{
+  UINT32  Offset;
+  if (Msr == 0x830 || Msr == 0x83F) {       // ICR (64-bit) and Self IPI
+    return TRUE;
+  }
+  return ApicMsrToOffset (Msr, &Offset);
+}
+
+/**
+  Read one x2APIC MSR.  Returns EFI_UNSUPPORTED for MSRs this module does not
+  model, so the caller can fall back to its generic behaviour.
+**/
+EFI_STATUS
+ApicMsrRead (
+  IN  UINT32  Msr,
+  OUT UINT64  *Value
+  )
+{
+  UINTN   Base;
+  UINT32  Offset;
+
+  if (Value == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  Base = ApicMmioBase ();
+
+  //
+  // Registers that have no MMIO twin are synthesised from the real APIC.
+  //
+  if (Msr == 0x800) {                          // x2APIC ID
+    UINT32  ApicId;
+    AsmCpuid (1, NULL, &ApicId, NULL, NULL);
+    *Value = (UINT64)((ApicId >> 24) & 0xFF);
+    return EFI_SUCCESS;
+  }
+  if (Msr == 0x801) {                          // x2APIC version
+    *Value = 0x00050014ULL;                    // version 5, max LVT 6
+    return EFI_SUCCESS;
+  }
+  if (Msr == 0x830) {                          // ICR is 64-bit
+    UINT64  Lo = MmioRead32 (Base + XAPIC_ICR_LOW);
+    UINT64  Hi = MmioRead32 (Base + XAPIC_ICR_HIGH);
+    *Value = (Hi << 32) | Lo;
+    return EFI_SUCCESS;
+  }
+  if (Msr == 0x83F) {                          // Self IPI is write-only
+    *Value = 0;
+    return EFI_SUCCESS;
+  }
+  if (!ApicMsrToOffset (Msr, &Offset)) {
+    return EFI_UNSUPPORTED;
+  }
+  *Value = MmioRead32 (Base + Offset);
+  return EFI_SUCCESS;
+}
+
+/**
+  Write one x2APIC MSR, forwarding it to the real local APIC.
+**/
+EFI_STATUS
+ApicMsrWrite (
+  IN UINT32  Msr,
+  IN UINT64  Value
+  )
+{
+  UINTN   Base;
+  UINT32  Offset;
+
+  Base = ApicMmioBase ();
+
+  if (Msr == 0x830) {                          // ICR: destination then command
+    MmioWrite32 (Base + XAPIC_ICR_HIGH, (UINT32)(Value >> 32));
+    MmioWrite32 (Base + XAPIC_ICR_LOW,  (UINT32)(Value & 0xFFFFFFFFu));
+    return EFI_SUCCESS;
+  }
+  if (Msr == 0x83F) {                          // Self IPI
+    UINT32  IcrLow = (UINT32)(Value & 0xFF) | XAPIC_ICR_SELF_SHORTHAND;
+    MmioWrite32 (Base + XAPIC_ICR_LOW, IcrLow);
+    return EFI_SUCCESS;
+  }
+  if (Msr == 0x800 || Msr == 0x801) {          // read-only
+    return EFI_SUCCESS;
+  }
+  if (!ApicMsrToOffset (Msr, &Offset)) {
+    return EFI_UNSUPPORTED;
+  }
+  if (Msr == 0x80B) {                          // EOI
+    MmioWrite32 (Base + XAPIC_EOI, 0);
+    return EFI_SUCCESS;
+  }
+  if (Msr == 0x839) {                          // timer current count is RO
+    return EFI_SUCCESS;
+  }
+  MmioWrite32 (Base + Offset, (UINT32)(Value & 0xFFFFFFFFu));
+  return EFI_SUCCESS;
+}
+
+/**
+  Self-test: exercises the forwarding path without generating interrupts.
+  Writes TPR and reads it back, reads LDR / SVR / ISR, and checks the x2APIC ID
+  against CPUID.
+**/
+EFI_STATUS
+ApicSelfTest (
+  OUT UINT32  *Failures
+  )
+{
+  UINT64   Tpr = 0, TprBack = 0, Ldr = 0, Svr = 0, Isr = 0, Id = 0;
+  UINT64   SavedTpr = 0;
+  UINT32   Fails = 0;
+  UINT32   ApicId;
+
+  if (Failures == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (EFI_ERROR (ApicMsrRead (0x808, &SavedTpr))) {
+    *Failures = 1;
+    return EFI_DEVICE_ERROR;
+  }
+
+  // TPR write/read-back (value 0x20 is a legal priority level).
+  if (EFI_ERROR (ApicMsrWrite (0x808, 0x20)) ||
+      EFI_ERROR (ApicMsrRead (0x808, &TprBack)) ||
+      ((TprBack & 0xFF) != 0x20)) {
+    Fails++;
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC: TPR read-back failed (got 0x%lx)\n", TprBack));
+  }
+  Tpr = TprBack;
+
+  // Restore the TPR we found.
+  ApicMsrWrite (0x808, SavedTpr);
+
+  EFI_STATUS  St;
+  St = ApicMsrRead (0x80D, &Ldr);
+  if (EFI_ERROR (St)) {
+    Fails++;
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC: LDR read failed\n"));
+  }
+  St = ApicMsrRead (0x80F, &Svr);
+  if (EFI_ERROR (St)) {
+    Fails++;
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC: SVR read failed\n"));
+  }
+  St = ApicMsrRead (0x810, &Isr);
+  if (EFI_ERROR (St)) {
+    Fails++;
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC: ISR read failed\n"));
+  }
+  St = ApicMsrRead (0x800, &Id);
+  if (EFI_ERROR (St)) {
+    Fails++;
+  } else {
+    AsmCpuid (1, NULL, &ApicId, NULL, NULL);
+    if (Id != (UINT64)((ApicId >> 24) & 0xFF)) {
+      Fails++;
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC: ID mismatch MSR=0x%lx CPUID=0x%x\n",
+              Id, (ApicId >> 24) & 0xFF));
+    }
+  }
+
+  if (Fails == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] x2APIC self-test OK: tpr=0x%lx ldr=0x%lx svr=0x%lx isr=0x%lx id=%lu\n",
+            Tpr, Ldr, Svr, Isr, Id));
+  } else {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC self-test FAIL: %u check(s)\n", Fails));
+  }
+  *Failures = Fails;
+  return (Fails == 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}

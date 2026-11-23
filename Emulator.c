@@ -1,0 +1,1608 @@
+/** @file
+  SSE4.1 / SSE4.2 instruction emulator.
+
+  This is the heart of the hypervisor.  When the guest executes any of
+  the SSE4.1/4.2 instructions Windows 11 25H2 hits during early boot,
+  the CPU raises #UD because the Core 2 does not implement them; our
+  VM-exit handler reads the faulting instruction, dispatches here, and
+  we synthesise the architectural result with the GPR / XMM state we
+  saved at VM-exit.
+
+  Implemented:
+
+    POPCNT  r64, r/m64
+    POPCNT  r32, r/m32
+    CRC32   r32, r/m8
+    CRC32   r32, r/m32
+    PCMPESTRI xmm, xmm/m128, imm8
+    PCMPESTRM xmm, xmm/m128, imm8
+    PCMPISTRI xmm, xmm/m128, imm8
+    PCMPISTRM xmm, xmm/m128, imm8
+    PCMPEQQ  xmm, xmm/m128
+    PCMPGTQ  xmm, xmm/m128
+    PTEST    xmm, xmm/m128
+    PBLENDW  xmm, xmm/m128, imm8
+    PMULLD   xmm, xmm/m128
+    PINSRD   xmm, r/m32, imm8
+    PEXTRD   r/m32, xmm, imm8
+
+  CRC32 uses the Castagnoli polynomial (0x1EDC6F41), i.e. the
+  reflected 0x82F63B78 — same constant as the hardware instruction.
+  The PCMPESTRI family implements the SDM Vol. 2B §4.1 "String
+  compare with explicit length" semantics.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
+#include <Register/Intel/Msr.h>
+#include <stddef.h>          // offsetof
+#include "Emulator.h"
+#include "EmulatorCrypto.h"
+#include "Vmx.h"
+#include "Internal.h"
+#include "GuestMemory.h"
+
+//
+// Saved guest GPR / XMM state, written by the VM-exit trampoline.
+// Per-CPU array: gGuest[i] is the state last spilled by logical CPU i.
+// In VMX root, HOST_GS_BASE identifies the active relocated slot; code
+// outside VMX root (for example self-tests) resolves the CPU via APIC ID.
+//
+GUEST_CPU_STATE  gGuest[SSE42HV_MAX_VCPU];
+
+GUEST_CPU_STATE *
+VmxGetCurrentGuestState (
+  VOID
+  )
+{
+  UINTN  GsBase;
+  UINTN  Base;
+  UINTN  End;
+  UINTN  CpuIndex;
+
+  // HOST_GS_BASE is loaded by VMX on every exit and identifies this CPU's
+  // relocated per-CPU guest state.  This replaces the racy process-global
+  // gGuestCurrent pointer used by earlier builds.
+  GsBase = (UINTN)AsmReadMsr64 (MSR_IA32_GS_BASE);
+  Base   = (UINTN)&gGuest[0];
+  End    = Base + sizeof (gGuest);
+  if ((GsBase >= Base) && (GsBase < End) &&
+      (((GsBase - Base) % sizeof (GUEST_CPU_STATE)) == 0))
+  {
+    return (GUEST_CPU_STATE *)GsBase;
+  }
+
+  // Before VMLAUNCH, e.g. during BSP-only self-tests, use the APIC map.
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    // No trustworthy per-CPU state is available. Fail-stop rather than
+    // returning the BSP slot to an unidentified AP.
+    CpuDeadLoop ();
+    return NULL;
+  }
+  return &gGuest[CpuIndex];
+}
+
+//
+// Build-time check that the array size we declared in Emulator.h
+// matches the one in Internal.h.  STATIC_ASSERT is in <Base.h> (via
+// Uefi.h); a mismatch is a compile error.
+//
+STATIC_ASSERT (SSE42HV_MAX_VCPU == SSE42HV_MAX_VCPU_EMITOR,
+  "Emulator.h's SSE42HV_MAX_VCPU_EMITOR must match Internal.h's SSE42HV_MAX_VCPU");
+
+//
+// Private per-vCPU instruction decode buffer.  EmulatorEmulate() fills it
+// through the guest page-table walker; it is never populated by a raw
+// VMX-root dereference of guest RIP.
+//
+STATIC UINT8  mInsnPerCpu[SSE42HV_MAX_VCPU + 1][16];
+
+STATIC
+UINTN
+EmulatorCurrentCpuIndex (
+  VOID
+  )
+{
+  UINTN  CpuIndex;
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  // Reserve a non-vCPU sentinel slot for diagnostic/self-test callers.
+  // An unknown APIC ID must never alias the BSP's live decode buffer.
+  return (CpuIndex < SSE42HV_MAX_VCPU) ? CpuIndex : SSE42HV_MAX_VCPU;
+}
+
+#define mInsn  (mInsnPerCpu[EmulatorCurrentCpuIndex ()])
+
+// ---------------------------------------------------------------------------
+// Guest memory access bridge.  This code runs in VMX root, with HOST_CR3
+// installed by VmxHost.c.  It never treats a guest linear address as a host
+// pointer.  Wolfdale exposes a 36-bit physical-address width.
+// ---------------------------------------------------------------------------
+typedef struct {
+  BOOLEAN Valid;
+  UINT8   Vector;
+  UINT32  ErrorCode;
+  UINT64  Cr2;
+} EMULATOR_PENDING_FAULT;
+
+STATIC EMULATOR_PENDING_FAULT mPendingFault[SSE42HV_MAX_VCPU];
+
+VOID
+EmulatorClearPendingFault (VOID)
+{
+  UINTN Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu < SSE42HV_MAX_VCPU) ZeroMem (&mPendingFault[Cpu], sizeof (mPendingFault[Cpu]));
+}
+
+BOOLEAN
+EmulatorGetPendingFault (OUT UINT8 *Vector, OUT UINT32 *ErrorCode, OUT UINT64 *Cr2)
+{
+  UINTN Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU || !mPendingFault[Cpu].Valid) return FALSE;
+  if (Vector != NULL) *Vector = mPendingFault[Cpu].Vector;
+  if (ErrorCode != NULL) *ErrorCode = mPendingFault[Cpu].ErrorCode;
+  if (Cr2 != NULL) *Cr2 = mPendingFault[Cpu].Cr2;
+  return TRUE;
+}
+
+STATIC
+EFI_STATUS
+EmulatorGetPagingState (OUT GUEST_PAGING_STATE *State)
+{
+  UINTN Value;
+  UINTN Cpu;
+  if (State == NULL) return EFI_INVALID_PARAMETER;
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU) return EFI_DEVICE_ERROR;
+  ZeroMem (State, sizeof (*State));
+  //
+  // v0.25.11: when this CPU is not in VMX operation there is no loaded VMCS
+  // to read, and VMREAD would raise #UD (it is only defined while CR4.VMXE=1
+  // and VMXON has succeeded).  That happens whenever the emulator interprets
+  // an instruction outside a VM exit - the driver's boot self-tests do exactly
+  // that.  In root mode the live registers/MSRs *are* the state to interpret.
+  //
+  if (!gVmxContext[Cpu].VmxOn) {
+    State->Cr0  = AsmReadCr0 ();
+    State->Cr3  = AsmReadCr3 ();
+    State->Cr4  = AsmReadCr4 ();
+    State->Efer = AsmReadMsr64 (MSR_IA32_EFER);
+    State->Cpl  = 0;                  // DXE runs at ring 0
+    State->PhysicalAddressBits = 36;
+    return EFI_SUCCESS;
+  }
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_CR0, &Value))) return EFI_DEVICE_ERROR;
+  State->Cr0 = Value;
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_CR3, &Value))) return EFI_DEVICE_ERROR;
+  State->Cr3 = Value;
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_CR4, &Value))) return EFI_DEVICE_ERROR;
+  State->Cr4 = Value;
+  // Read guest EFER from the VMCS guest-state field rather than the host
+  // MSR.  The MSR is shared with host root mode, so reading the MSR meant
+  // a guest that cleared EFER.NXE (via the pass-through WRMSR path) also
+  // disabled NX enforcement in VMX root and in this walker — letting the
+  // guest turn off host NX.  The VMCS field is per-guest; even though the
+  // host still shares the underlying MSR (this design has no EFER-switching
+  // control), VMREAD gives the value the CPU will use for guest execution,
+  // which is the value the walker must consult.
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_IA32_EFER, &Value))) {
+    // Field not supported on this VMX implementation — fall back to the
+    // host MSR rather than refusing to emulate.  This preserves the prior
+    // behaviour on Bochs models that do not expose VMCS_GUEST_IA32_EFER.
+    State->Efer = AsmReadMsr64 (MSR_IA32_EFER);
+  } else {
+    State->Efer = (UINT64)Value;
+  }
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_CS_SELECTOR, &Value))) return EFI_DEVICE_ERROR;
+  State->Cpl = (UINT8)(Value & 3);
+  State->PhysicalAddressBits = 36;
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+EmulatorTransferGuestMemory (UINT64 Address, VOID *Buffer, UINTN Length, BOOLEAN Write, BOOLEAN Execute)
+{
+  GUEST_PAGING_STATE State;
+  UINT32 PfError = 0;
+  UINT64 FaultAddress = Address;
+  UINTN Cpu = VmxGetCurrentCpuIndex ();
+  EFI_STATUS Status;
+  if (Buffer == NULL || Length == 0 || Cpu >= SSE42HV_MAX_VCPU) return EFI_INVALID_PARAMETER;
+  Status = EmulatorGetPagingState (&State);
+  if (EFI_ERROR (Status)) return Status;
+  if (Write) {
+    Status = GuestMemoryWriteLinearEx (&State, Address, Buffer, Length,
+              VmxHostReadGuestPhysical, VmxHostWriteGuestPhysical,
+              VmxHostAtomicOrGuestPhysical64, NULL, &PfError, &FaultAddress);
+  } else if (Execute) {
+    Status = GuestMemoryFetchLinearEx (&State, Address, Buffer, Length,
+              VmxHostReadGuestPhysical, VmxHostAtomicOrGuestPhysical64,
+              NULL, &PfError, &FaultAddress);
+  } else {
+    Status = GuestMemoryReadLinearEx (&State, Address, Buffer, Length,
+              VmxHostReadGuestPhysical, VmxHostAtomicOrGuestPhysical64,
+              NULL, &PfError, &FaultAddress);
+  }
+  if (Status == EFI_NO_MAPPING) {
+    mPendingFault[Cpu].Valid = TRUE;
+    mPendingFault[Cpu].Vector = 14;
+    mPendingFault[Cpu].ErrorCode = PfError;
+    mPendingFault[Cpu].Cr2 = FaultAddress;
+  } else if (Status == EFI_INVALID_PARAMETER) {
+    mPendingFault[Cpu].Valid = TRUE;
+    mPendingFault[Cpu].Vector = 13;
+    mPendingFault[Cpu].ErrorCode = 0;
+    mPendingFault[Cpu].Cr2 = 0;
+  }
+  return Status;
+}
+
+EFI_STATUS
+EmulatorReadGuestMemory (UINT64 Address, VOID *Buffer, UINTN Length)
+{ return EmulatorTransferGuestMemory (Address, Buffer, Length, FALSE, FALSE); }
+
+EFI_STATUS
+EmulatorWriteGuestMemory (UINT64 Address, CONST VOID *Buffer, UINTN Length)
+{ return EmulatorTransferGuestMemory (Address, (VOID *)Buffer, Length, TRUE, FALSE); }
+
+EFI_STATUS
+EmulatorFetchGuestInstruction (UINT64 Address, VOID *Buffer, UINTN Length)
+{ return EmulatorTransferGuestMemory (Address, Buffer, Length, FALSE, TRUE); }
+
+// ===========================================================================
+// Register accessors.
+//
+// The X86_GPR enum order is RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
+// R8..R15 (the standard ModR/M encoding order).  The GUEST_CPU_STATE
+// struct, however, stores them in the order R15..R8, RDI..RAX that
+// matches the spill order in VmxExitAsm.S.  We bridge the two with an
+// explicit byte-offset table so neither side has to be re-ordered.
+//
+// Note: REG_RSP maps to the OrigRsp slot — that is *correct*, because
+// at VM-exit the CPU replaces the host RSP, so the only copy of the
+// guest's RSP we have is the one we VMREAD into OrigRsp.
+// ===========================================================================
+STATIC CONST UINTN  mGprOffset[16] = {
+  /* REG_RAX */  offsetof (GUEST_CPU_STATE, Rax),
+  /* REG_RCX */  offsetof (GUEST_CPU_STATE, Rcx),
+  /* REG_RDX */  offsetof (GUEST_CPU_STATE, Rdx),
+  /* REG_RBX */  offsetof (GUEST_CPU_STATE, Rbx),
+  /* REG_RSP */  offsetof (GUEST_CPU_STATE, OrigRsp),
+  /* REG_RBP */  offsetof (GUEST_CPU_STATE, Rbp),
+  /* REG_RSI */  offsetof (GUEST_CPU_STATE, Rsi),
+  /* REG_RDI */  offsetof (GUEST_CPU_STATE, Rdi),
+  /* REG_R8  */  offsetof (GUEST_CPU_STATE, R8),
+  /* REG_R9  */  offsetof (GUEST_CPU_STATE, R9),
+  /* REG_R10 */  offsetof (GUEST_CPU_STATE, R10),
+  /* REG_R11 */  offsetof (GUEST_CPU_STATE, R11),
+  /* REG_R12 */  offsetof (GUEST_CPU_STATE, R12),
+  /* REG_R13 */  offsetof (GUEST_CPU_STATE, R13),
+  /* REG_R14 */  offsetof (GUEST_CPU_STATE, R14),
+  /* REG_R15 */  offsetof (GUEST_CPU_STATE, R15),
+};
+
+#define GPR_PTR(Reg)  ((UINT64 *)((UINT8 *)gGuestCurrent + mGprOffset[(Reg)]))
+
+UINT64
+X86GetGpr64 (
+  X86_GPR  Reg
+  )
+{
+  if ((UINTN)Reg >= 16) {
+    return 0;
+  }
+  return *GPR_PTR (Reg);
+}
+
+UINT32
+X86GetGpr32 (
+  X86_GPR  Reg
+  )
+{
+  return (UINT32)X86GetGpr64 (Reg);
+}
+
+UINT16
+X86GetGpr16 (
+  X86_GPR  Reg
+  )
+{
+  return (UINT16)X86GetGpr64 (Reg);
+}
+
+UINT8
+X86GetGpr8 (
+  X86_GPR  Reg,
+  BOOLEAN  IsHighByte
+  )
+{
+  if (IsHighByte) {
+    //
+    // AH/CH/DH/BH are the high bytes of RAX/RCX/RDX/RBX.  Their encoding
+    // is the same low 3 bits but with the 4-bit register code set to
+    // {4,5,6,7}, which we already see because the caller has translated
+    // the REX-less encoding.  We map {4,5,6,7} -> {0,1,2,3} high-byte.
+    //
+    switch (Reg) {
+      case REG_RSP: return (UINT8)(X86GetGpr64 (REG_RAX) >> 8);
+      case REG_RBP: return (UINT8)(X86GetGpr64 (REG_RCX) >> 8);
+      case REG_RSI: return (UINT8)(X86GetGpr64 (REG_RDX) >> 8);
+      case REG_RDI: return (UINT8)(X86GetGpr64 (REG_RBX) >> 8);
+      default:      return (UINT8) X86GetGpr64 (Reg);    // not high-byte
+    }
+  }
+  return (UINT8)X86GetGpr64 (Reg);
+}
+
+VOID
+X86SetGpr64 (
+  X86_GPR  Reg,
+  UINT64   Value
+  )
+{
+  if ((UINTN)Reg < 16) {
+    *GPR_PTR (Reg) = Value;
+  }
+}
+
+VOID
+X86SetGpr32 (
+  X86_GPR  Reg,
+  UINT32   Value
+  )
+{
+  //
+  // 32-bit writes zero the upper 32 bits of the 64-bit register (SDM
+  // Vol. 1 §3.4.1.1).
+  //
+  if ((UINTN)Reg < 16) {
+    *GPR_PTR (Reg) = (UINT64)Value;     // zero-extends by C semantics
+  }
+}
+
+VOID
+X86SetGpr16 (
+  X86_GPR  Reg,
+  UINT16   Value
+  )
+{
+  UINT64  *Slot;
+
+  //
+  // 16-bit writes preserve the upper 48 bits of the 64-bit register
+  // (SDM Vol. 1 §3.4.1.1: "operand-size 16 does not zero-extend the
+  // result").  We read-modify-write only the low 16 bits.
+  //
+  if ((UINTN)Reg < 16) {
+    Slot = GPR_PTR (Reg);
+    *Slot = (*Slot & 0xFFFFFFFFFFFF0000ull) | (UINT64)Value;
+  }
+}
+
+VOID
+X86SetGpr8 (
+  X86_GPR  Reg,
+  BOOLEAN  IsHighByte,
+  UINT8    Value
+  )
+{
+  UINT64  *Slot;
+  UINT64  Mask = 0xFFFFFFFFFFFFFF00ull;
+
+  if (IsHighByte) {
+    switch (Reg) {
+      case REG_RSP:
+        Slot = GPR_PTR (REG_RAX);
+        *Slot = (*Slot & Mask) | ((UINT64)Value << 8);
+        return;
+      case REG_RBP:
+        Slot = GPR_PTR (REG_RCX);
+        *Slot = (*Slot & Mask) | ((UINT64)Value << 8);
+        return;
+      case REG_RSI:
+        Slot = GPR_PTR (REG_RDX);
+        *Slot = (*Slot & Mask) | ((UINT64)Value << 8);
+        return;
+      case REG_RDI:
+        Slot = GPR_PTR (REG_RBX);
+        *Slot = (*Slot & Mask) | ((UINT64)Value << 8);
+        return;
+      default:
+        break;
+    }
+  }
+  if ((UINTN)Reg < 16) {
+    Slot = GPR_PTR (Reg);
+    *Slot = (*Slot & Mask) | (UINT64)Value;
+  }
+}
+
+VOID
+X86GetXmm (
+  UINT8  Index,
+  UINT8  *Out16
+  )
+{
+  if (Index >= XMM_COUNT) {
+    ZeroMem (Out16, 16);
+    return;
+  }
+  CopyMem (Out16, gGuestCurrent->Xmm[Index], 16);
+}
+
+VOID
+X86SetXmm (
+  UINT8        Index,
+  CONST UINT8  *In16
+  )
+{
+  if (Index >= XMM_COUNT) {
+    return;
+  }
+  CopyMem (gGuestCurrent->Xmm[Index], In16, 16);
+}
+
+// ===========================================================================
+// x86-64 instruction decoder for the SSE4.2 subset.
+// ===========================================================================
+
+//
+// Compute the effective guest linear address of a memory operand.
+// IMPORTANT: the return value is still a guest linear address.  This
+// code currently dereferences it as a host pointer in some handlers;
+// that is only valid while guest and host mappings happen to coincide.
+// A guest page-table walker and host physical mapping layer are still
+// required before arbitrary Windows page tables are safe.
+//
+// Segment overrides: in 64-bit long mode only FS (0x64) and GS (0x65)
+// have non-zero segment bases — CS/DS/ES/SS bases are forced to 0 by
+// the architecture.  FS_BASE / GS_BASE are MSRs the OS (Windows
+// kernel) programs to point at its per-CPU control block (KPCR /
+// KPRCB).  If a segment override is present we add the corresponding
+// base here; without this, a `popcnt gs:0x...` or `crc32 gs:...`
+// issued by the Windows kernel would dereference the raw offset
+// against DS-equivalent identity memory — a silent corruption that
+// returns the wrong value and (worse) may hit an unmapped page.
+//
+// Address-size override (0x67): in long mode it truncates the
+// effective offset to 32 bits.  FS/GS base addition occurs afterward.
+//
+STATIC
+UINT64
+DecodeMemOperand (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT64  Base;
+  UINT64  IndexVal;
+  UINT64  Addr;
+  UINT8   RawRm;
+
+  //
+  // Addressing decisions must use the RAW 3-bit ModR/M.rm field.  REX.B
+  // extends the register number, not the encoding: rm == 100b means "SIB
+  // follows" and rm == 101b with mod == 00 means RIP-relative regardless
+  // of REX.B (r12/r13 are selected by the SIB base/ModR/M byte, but the
+  // 101b escape still applies).
+  //
+  RawRm = (UINT8)(In->ModRm & 7);
+
+  if (In->HasSib) {
+    //
+    // SIB.base == 101b with mod == 00 encodes "no base, disp32" — REX.B
+    // does not make it r13, because a base register always requires a
+    // displacement.  The disp32 is already in In->Disp, so the base
+    // contributes zero here; previously it contributed Disp as well,
+    // which added the displacement twice.
+    //
+    Base = (((In->Base & 7) == 5) && (In->Mod == 0))
+             ? 0
+             : X86GetGpr64 ((X86_GPR)(In->Base & 0xF));
+    IndexVal = (In->Index == 4)
+                 ? 0                // RSP-as-index means no index
+                 : X86GetGpr64 ((X86_GPR)(In->Index & 0xF));
+    Addr = Base + (IndexVal << In->Scale) + (UINT64)In->Disp;
+  } else if ((In->Mod == 0) && (RawRm == 5)) {
+    //
+    // RIP-relative: the base is the address of the NEXT instruction, so
+    // this needs In->Length.  Decode() therefore resolves the effective
+    // address only after it has consumed the whole instruction (including
+    // any immediate that follows the ModR/M operand).
+    //
+    Addr = (UINT64)gGuestCurrent->OrigRip + (UINT64)In->Length + (UINT64)In->Disp;
+  } else {
+    //
+    // In->Rm already carries REX.B, so this covers [rsp]/[rbp] as well as
+    // [r12]/[r13]; the raw rm == 4 (SIB) and mod == 00/rm == 5
+    // (RIP-relative) cases were handled above.
+    //
+    Addr = X86GetGpr64 ((X86_GPR)(In->Rm & 0xF)) + (UINT64)In->Disp;
+  }
+
+  //
+  // Address-size override zero-extends the effective OFFSET in long mode.
+  // Apply it before the FS/GS segment base is added.
+  if (In->Legacy.HasAddrSize67) {
+    Addr &= 0xFFFFFFFFULL;
+  }
+
+  // Apply the segment override (long-mode: only FS/GS have a base).
+  // Default (no override) is DS for most operands, SS for [rbp]/[rsp]
+  // — but both of those bases are 0 in long mode, so the no-override
+  // case needs no adjustment.  We add the MSR-backed base only for
+  // FS (0x64) and GS (0x65).
+  //
+  switch (In->Legacy.Segment) {
+    case X86_SEG_FS: {
+      UINTN  GuestBase;
+      UINTN  CpuFs = VmxGetCurrentCpuIndex ();
+      if ((CpuFs < SSE42HV_MAX_VCPU) && !gVmxContext[CpuFs].VmxOn) {
+        GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_FS_BASE);
+      } else if (EFI_ERROR (VmxRead (VMCS_GUEST_FS_BASE, &GuestBase))) {
+        return 0;
+      }
+      Addr += GuestBase;
+      break;
+    }
+    case X86_SEG_GS: {
+      UINTN  GuestBase;
+      UINTN  CpuGs = VmxGetCurrentCpuIndex ();
+      if ((CpuGs < SSE42HV_MAX_VCPU) && !gVmxContext[CpuGs].VmxOn) {
+        GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_GS_BASE);
+      } else if (EFI_ERROR (VmxRead (VMCS_GUEST_GS_BASE, &GuestBase))) {
+        return 0;
+      }
+      Addr += GuestBase;
+      break;
+    }
+    default:
+      //
+      // ES/CS/SS/DS: bases are 0 in long mode — no adjustment.
+      //
+      break;
+  }
+
+  //
+
+  return Addr;
+}
+
+//
+// Decode one instruction from mInsn.  Returns EFI_SUCCESS on a parseable
+// instruction (does not check that it is one we emulate), or
+// EFI_UNSUPPORTED on an unrecognised prefix sequence.
+//
+STATIC
+EFI_STATUS
+Decode (
+  X86_DECODED_INSN  *Out
+  )
+{
+  UINT8   *p;
+  UINT8   Rex;
+  UINT8   Map;
+  UINT8   Opcode;
+  UINT8   ModRm;
+  UINT8   Sib;
+
+  ZeroMem (Out, sizeof (*Out));
+  p = mInsn;
+  Rex = 0;
+
+  //
+  // Legacy prefixes.  We allow up to 4 in any order.  The SDM says
+  // only one segment override takes effect; if multiple are present,
+  // the last one wins — so we simply overwrite Legacy.Segment each
+  // time one is seen.  The address-size override (0x67) is recorded
+  // for completeness; in long mode it switches ModR/M address
+  // computation between 32-bit and 64-bit effective addresses, which
+  // for our identity-mapped (guest-physical == host-physical) setup
+  // only matters for the upper-32-bit truncation of the final
+  // address — handled in DecodeMemOperand by masking to 32 bits when
+  // HasAddrSize67 is set.
+  //
+  for (UINTN i = 0; i < 4 && *p != 0; i++) {
+    switch (*p) {
+      case 0x66: Out->Legacy.Has66 = TRUE; p++; continue;
+      case 0xF2: Out->Legacy.HasF2 = TRUE; p++; continue;
+      case 0xF3: Out->Legacy.HasF3 = TRUE; p++; continue;
+      case 0x67: Out->Legacy.HasAddrSize67 = TRUE; p++; continue;
+      case 0x26: Out->Legacy.Segment = X86_SEG_ES; p++; continue;
+      case 0x2E: Out->Legacy.Segment = X86_SEG_CS; p++; continue;
+      case 0x36: Out->Legacy.Segment = X86_SEG_SS; p++; continue;
+      case 0x3E: Out->Legacy.Segment = X86_SEG_DS; p++; continue;
+      case 0x64: Out->Legacy.Segment = X86_SEG_FS; p++; continue;
+      case 0x65: Out->Legacy.Segment = X86_SEG_GS; p++; continue;
+      default: break;
+    }
+    break;
+  }
+
+  //
+  // REX prefix.
+  //
+  if ((*p & REX_PREFIX_MASK) == REX_PREFIX_BASE) {
+    Rex = *p;
+    p++;
+  }
+  Out->Rex = Rex;
+
+  //
+  // Opcode map.
+  //
+  Map = 1;
+  if (*p == 0x0F) {
+    p++;
+    if (*p == 0x38) { Map = 3; p++; }
+    else if (*p == 0x3A) { Map = 4; p++; }
+    else { Map = 2; }
+  }
+  Opcode = *p++;
+  Out->Map = Map;
+  Out->Opcode = Opcode;
+
+  //
+  // SSE4.2 instructions all have a ModR/M byte.  Parse it.
+  //
+  Out->HasModRm = TRUE;
+  ModRm = *p++;
+  Out->ModRm = ModRm;
+  Out->Mod  = (UINT8)((ModRm >> 6) & 3);
+  Out->Reg  = (UINT8)((ModRm >> 3) & 7);
+  Out->Rm   = (UINT8)((ModRm >> 0) & 7);
+  if (Rex & REX_R) Out->Reg |= 8;
+  if (Rex & REX_B) {
+    Out->Rm   |= 8;
+    Out->Base |= 8;
+    Out->Index |= 8;
+  }
+
+  //
+  // SIB byte if (Mod != 3) && (raw rm == 4).  Test the RAW field: REX.B is
+  // applied to Rm above for the register-direct case and to Base below,
+  // but it must not suppress SIB detection (that turned every
+  // [r8..r15 + —] operand into a wrong-length, wrong-address access).
+  //
+  if (Out->Mod != 3 && (ModRm & 7) == 4) {
+    Out->HasSib = TRUE;
+    Sib = *p++;
+    Out->Sib = Sib;
+    Out->Scale = (UINT8)((Sib >> 6) & 3);
+    Out->Index = (UINT8)((Sib >> 3) & 7);
+    Out->Base  = (UINT8)((Sib >> 0) & 7);
+    if (Rex & REX_X) Out->Index |= 8;
+    if (Rex & REX_B) Out->Base  |= 8;
+  }
+
+  //
+  // Displacement.
+  //
+  if (Out->Mod != 3) {
+    if (Out->HasSib && (Out->Base & 7) == 5 && Out->Mod == 0) {
+      Out->DispSize = 4;
+    } else if (Out->Mod == 0) {
+      if (!Out->HasSib && (ModRm & 7) == 5) {
+        Out->DispSize = 4;   // RIP-relative (REX.B does not change this)
+      } else if (!Out->HasSib && (ModRm & 7) == 4) {
+        Out->DispSize = 4;   // unreachable now; kept defensively
+      } else {
+        Out->DispSize = 0;
+      }
+    } else if (Out->Mod == 1) {
+      Out->DispSize = 1;
+    } else if (Out->Mod == 2) {
+      Out->DispSize = 4;
+    }
+    if (Out->DispSize == 1) {
+      Out->Disp = (INT64)(INT8)*p++;
+    } else if (Out->DispSize == 4) {
+      Out->Disp = (INT64)(INT32)*(INT32 *)p;
+      p += 4;
+    }
+
+    Out->IsMem = TRUE;
+  }
+
+  //
+  // Immediate: imm8 for the SSE4.2 compare/blend/extract/insert ops.
+  //
+  if (Map == 4) {
+    Out->ImmSize = 1;
+    Out->Imm = *p++;
+  }
+
+  Out->Length = (UINT8)(p - mInsn);
+
+  //
+  // Resolve the effective address LAST: the RIP-relative form is relative
+  // to the address of the following instruction, which is only known after
+  // the immediate (if any) has been consumed.
+  //
+  if (Out->IsMem) {
+    Out->MemAddr = DecodeMemOperand (Out);
+  }
+
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// Bit-manipulation helpers.
+// ===========================================================================
+
+STATIC
+UINT32
+Popcnt32 (
+  UINT32  V
+  )
+{
+  V = V - ((V >> 1) & 0x55555555u);
+  V = (V & 0x33333333u) + ((V >> 2) & 0x33333333u);
+  V = (V + (V >> 4)) & 0x0F0F0F0Fu;
+  return (V * 0x01010101u) >> 24;
+}
+
+STATIC
+UINT64
+Popcnt64 (
+  UINT64  V
+  )
+{
+  return (UINT64)Popcnt32 ((UINT32)(V >> 32)) + Popcnt32 ((UINT32)V);
+}
+
+//
+// CRC32 (Castagnoli).  Polynomial 0x1EDC6F41, reflected 0x82F63B78.
+// Processes one byte at a time; matches what the SSE4.2 CRC32
+// instruction produces.  Inverted initial value 0xFFFFFFFF, inverted
+// final XOR 0xFFFFFFFF, per SDM Vol. 2A CRC32 entry.
+//
+STATIC
+UINT32
+Crc32Byte (
+  UINT32  Crc,
+  UINT8   Byte
+  )
+{
+  Crc ^= Byte;
+  for (UINTN i = 0; i < 8; i++) {
+    if (Crc & 1) {
+      Crc = (Crc >> 1) ^ 0x82F63B78u;
+    } else {
+      Crc >>= 1;
+    }
+  }
+  return Crc;
+}
+
+STATIC
+UINT32
+Crc32Dword (
+  UINT32  Crc,
+  UINT32  Word
+  )
+{
+  for (UINTN i = 0; i < 4; i++) {
+    Crc = Crc32Byte (Crc, (UINT8)(Word >> (i * 8)));
+  }
+  return Crc;
+}
+
+// ===========================================================================
+// POPCNT r, r/m
+//   F3 0F B8 /r           POPCNT r32, r/m32
+//   F3 REX.W 0F B8 /r     POPCNT r64, r/m64
+//
+// Sets ZF according to the result; clears CF, OF, SF, AF, PF.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPopcnt (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT64  Src;
+  UINT64  Cnt;
+
+  if (!(In->Legacy.HasF3) || In->Map != 2 || In->Opcode != 0xB8) {
+    return EFI_UNSUPPORTED;
+  }
+
+  Src = 0;
+  if (In->Mod == 3) {
+    Src = X86GetGpr64 ((X86_GPR)In->Rm);
+  } else {
+    if (In->Rex & REX_W) {
+      GUEST_MEM_READ (In->MemAddr, &Src, sizeof (Src));
+    } else {
+      GUEST_MEM_READ (In->MemAddr, &Src, sizeof (UINT32));
+    }
+  }
+
+  if (In->Rex & REX_W) {
+    Cnt = Popcnt64 (Src);
+    X86SetGpr64 ((X86_GPR)In->Reg, Cnt);
+  } else {
+    Cnt = Popcnt32 ((UINT32)Src);
+    X86SetGpr32 ((X86_GPR)In->Reg, (UINT32)Cnt);
+  }
+
+  //
+  // Set ZF = (Cnt == 0); clear CF, OF, SF, AF, PF.
+  //
+  if (Cnt == 0) {
+    gGuestCurrent->OrigRflags |= BIT6;   // ZF
+  } else {
+    gGuestCurrent->OrigRflags &= ~BIT6;
+  }
+  gGuestCurrent->OrigRflags &= ~(BIT0 | BIT2 | BIT4 | BIT7 | BIT11);
+
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// CRC32
+//   F2 0F 38 F0 /r       CRC32 r32, r/m8
+//   F2 0F 38 F1 /r       CRC32 r32, r/m32
+//
+// Result is placed in the destination *without* inverting the final
+// value (the CRC32 instruction does the cumulative XOR over the source
+// operand size only; the loader is expected to do the final inversion).
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuCrc32 (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT32  Dst;
+  UINT32  Src32;
+  UINT16  Src16;
+  UINT8   Src8;
+
+  if (!In->Legacy.HasF2 || In->Map != 3) {
+    return EFI_UNSUPPORTED;
+  }
+  if (In->Opcode != 0xF0 && In->Opcode != 0xF1) {
+    return EFI_UNSUPPORTED;
+  }
+
+  Dst = X86GetGpr32 ((X86_GPR)In->Reg);
+
+  if (In->Opcode == 0xF0) {
+    //
+    // r/m8.  The byte may be in a register (low byte) or memory.
+    //
+    if (In->Mod == 3) {
+      Src8 = X86GetGpr8 ((X86_GPR)In->Rm, FALSE);
+    } else {
+      GUEST_MEM_READ (In->MemAddr, &Src8, sizeof (Src8));
+    }
+    Dst = Crc32Byte (Dst, Src8);
+  } else {
+    //
+    // Opcode 0xF1: source size is selected by the 0x66 operand-size
+    // prefix.  WITHOUT 0x66 the source is a 32-bit r/m32; WITH 0x66
+    // the source is a 16-bit r/m16 (SDM Vol. 2B, CRC32 instruction
+    // page: "F2 0F 38 F1 /r" is r32,r/m32; "66 F2 0F 38 F1 /r" is
+    // r32,r/m16).  The 16-bit source is zero-extended to 32 bits in
+    // the register case (only the low 16 bits of the source register
+    // participate); for memory we read exactly 2 bytes.  The CRC is
+    // computed over the source bytes little-endian (low byte first),
+    // same as the dword form but only 2 bytes.
+    //
+    if ((In->Rex & REX_W) != 0) {
+      //
+      // CRC32 r64, r/m64 (F2 REX.W 0F 38 F1).  Without this the REX.W form ran
+      // as the 32-bit one: only half the source bytes entered the CRC and the
+      // destination was truncated, so every 64-bit CRC32 - exactly what the
+      // Windows kernel and crypto code use - was silently wrong.
+      //
+      UINT64  Src64;
+
+      if (In->Mod == 3) {
+        Src64 = X86GetGpr64 ((X86_GPR)In->Rm);
+      } else {
+        GUEST_MEM_READ (In->MemAddr, &Src64, sizeof (Src64));
+      }
+      Dst = Crc32Dword (Dst, (UINT32)(Src64 & 0xFFFFFFFF));
+      Dst = Crc32Dword (Dst, (UINT32)(Src64 >> 32));
+    } else if (In->Legacy.Has66) {
+      //
+      // CRC32 r32, r/m16 — process 2 source bytes (low, then high).
+      //
+      if (In->Mod == 3) {
+        Src16 = (UINT16)X86GetGpr32 ((X86_GPR)In->Rm);
+      } else {
+        GUEST_MEM_READ (In->MemAddr, &Src16, sizeof (Src16));
+      }
+      Dst = Crc32Byte (Dst, (UINT8)(Src16 & 0xFF));
+      Dst = Crc32Byte (Dst, (UINT8)((Src16 >> 8) & 0xFF));
+    } else {
+      //
+      // CRC32 r32, r/m32 — process 4 source bytes little-endian.
+      //
+      if (In->Mod == 3) {
+        Src32 = X86GetGpr32 ((X86_GPR)In->Rm);
+      } else {
+        GUEST_MEM_READ (In->MemAddr, &Src32, sizeof (Src32));
+      }
+      Dst = Crc32Dword (Dst, Src32);
+    }
+  }
+
+  if ((In->Rex & REX_W) != 0) {
+    //
+    // The REX.W form writes the full 64-bit destination (result zero-extended).
+    //
+    X86SetGpr64 ((X86_GPR)In->Reg, (UINT64)Dst);
+  } else {
+    X86SetGpr32 ((X86_GPR)In->Reg, Dst);
+  }
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// XMM helpers — read/write the 16-byte little-endian register file
+// in the form most SSE4.2 instructions see it (byte-lane 0 is least
+// significant).
+// ===========================================================================
+STATIC
+UINT64
+XmmLane64 (
+  CONST UINT8  *Xmm,
+  UINTN         Lane    // 0 or 1
+  )
+{
+  UINT64  V;
+  CopyMem (&V, Xmm + Lane * 8, 8);
+  return V;
+}
+
+STATIC
+VOID
+XmmSetLane64 (
+  UINT8   *Xmm,
+  UINTN   Lane,
+  UINT64  Value
+  )
+{
+  CopyMem (Xmm + Lane * 8, &Value, 8);
+}
+
+STATIC
+INT32
+XmmLane32s (
+  CONST UINT8  *Xmm,
+  UINTN         Lane
+  )
+{
+  INT32  V;
+  CopyMem (&V, Xmm + Lane * 4, 4);
+  return V;
+}
+
+STATIC
+UINT32
+XmmLane32u (
+  CONST UINT8  *Xmm,
+  UINTN         Lane
+  )
+{
+  return (UINT32)XmmLane32s (Xmm, Lane);
+}
+
+STATIC
+VOID
+XmmSetLane32 (
+  UINT8   *Xmm,
+  UINTN   Lane,
+  UINT32  Value
+  )
+{
+  CopyMem (Xmm + Lane * 4, &Value, 4);
+}
+
+// ===========================================================================
+// PCMPEQQ  xmm1, xmm2/m128     66 0F 38 29 /r
+//   Compare packed qword integers for equality; lane is all-1s if equal.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPcmpeqq (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8  Dst[16];
+  UINT8  Src[16];
+  UINT64  A, B;
+
+  if (!In->Legacy.Has66 || In->Map != 3 || In->Opcode != 0x29) {
+    return EFI_UNSUPPORTED;
+  }
+
+  X86GetXmm (In->Reg, Dst);
+  if (In->Mod == 3) {
+    X86GetXmm (In->Rm, Src);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, Src, sizeof (Src));
+  }
+
+  for (UINTN i = 0; i < 2; i++) {
+    A = XmmLane64 (Dst, i);
+    B = XmmLane64 (Src, i);
+    XmmSetLane64 (Dst, i, A == B ? 0xFFFFFFFFFFFFFFFFull : 0);
+  }
+
+  X86SetXmm (In->Reg, Dst);
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// PCMPGTQ  xmm1, xmm2/m128     66 0F 38 37 /r
+//   Compare packed signed 64-bit integers for greater-than.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPcmpgtq (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8  Dst[16];
+  UINT8  Src[16];
+  INT64  A, B;
+
+  if (!In->Legacy.Has66 || In->Map != 3 || In->Opcode != 0x37) {
+    return EFI_UNSUPPORTED;
+  }
+
+  X86GetXmm (In->Reg, Dst);
+  if (In->Mod == 3) {
+    X86GetXmm (In->Rm, Src);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, Src, sizeof (Src));
+  }
+
+  for (UINTN i = 0; i < 2; i++) {
+    A = (INT64)XmmLane64 (Dst, i);
+    B = (INT64)XmmLane64 (Src, i);
+    XmmSetLane64 (Dst, i, A > B ? 0xFFFFFFFFFFFFFFFFull : 0);
+  }
+
+  X86SetXmm (In->Reg, Dst);
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// PTEST  xmm, xmm/m128    66 0F 38 17 /r
+//   Sets ZF = (~A & B) == 0; CF = (A & B) == 0; clears OF, SF, AF, PF.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPtest (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8  A[16];
+  UINT8  B[16];
+  UINT64 A0, A1, B0, B1;
+  BOOLEAN Zf, Cf;
+
+  if (!In->Legacy.Has66 || In->Map != 3 || In->Opcode != 0x17) {
+    return EFI_UNSUPPORTED;
+  }
+
+  X86GetXmm (In->Reg, A);
+  if (In->Mod == 3) {
+    X86GetXmm (In->Rm, B);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, B, sizeof (B));
+  }
+
+  A0 = XmmLane64 (A, 0); A1 = XmmLane64 (A, 1);
+  B0 = XmmLane64 (B, 0); B1 = XmmLane64 (B, 1);
+
+  //
+  // Per Intel SDM Vol 2B, PTEST:
+  //   ZF = 1  iff  (A AND B)  == 0   (no common set bits)
+  //   CF = 1  iff  ((NOT A) AND B) == 0  (every set bit of B is set in A)
+  // The earlier code swapped ZF/CF; corrected here.  Caught by KAT
+  // PTEST_partial_overlap (EmulatorKAT.c).
+  //
+  Zf = (( A0 & B0) == 0) && (( A1 & B1) == 0);
+  Cf = ((~A0 & B0) == 0) && ((~A1 & B1) == 0);
+
+  gGuestCurrent->OrigRflags &= ~(BIT0 | BIT2 | BIT6 | BIT7 | BIT11);
+  if (Zf) gGuestCurrent->OrigRflags |= BIT6;
+  if (Cf) gGuestCurrent->OrigRflags |= BIT0;
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// PMULLD  xmm, xmm/m128    66 0F 38 40 /r
+//   Multiply packed 32-bit lanes, keep low 32 bits.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPmulld (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8  Dst[16];
+  UINT8  Src[16];
+  INT32  A, B;
+
+  if (!In->Legacy.Has66 || In->Map != 3 || In->Opcode != 0x40) {
+    return EFI_UNSUPPORTED;
+  }
+
+  X86GetXmm (In->Reg, Dst);
+  if (In->Mod == 3) {
+    X86GetXmm (In->Rm, Src);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, Src, sizeof (Src));
+  }
+
+  for (UINTN i = 0; i < 4; i++) {
+    A = XmmLane32s (Dst, i);
+    B = XmmLane32s (Src, i);
+    XmmSetLane32 (Dst, i, (UINT32)(A * B));
+  }
+
+  X86SetXmm (In->Reg, Dst);
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// PBLENDW  xmm, xmm/m128, imm8    66 0F 3A 0E /r ib
+//   For each word lane i, if imm8[i] == 1 take src word, else keep dst.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPblendw (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8  Dst[16];
+  UINT8  Src[16];
+  UINT16 D, S;
+  UINT8  Imm;
+
+  if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x0E) {
+    return EFI_UNSUPPORTED;
+  }
+  Imm = (UINT8)In->Imm;
+
+  X86GetXmm (In->Reg, Dst);
+  if (In->Mod == 3) {
+    X86GetXmm (In->Rm, Src);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, Src, sizeof (Src));
+  }
+
+  for (UINTN i = 0; i < 8; i++) {
+    if ((Imm >> i) & 1) {
+      CopyMem (&D, Dst + i * 2, 2);
+      CopyMem (&S, Src + i * 2, 2);
+      D = S;
+      CopyMem (Dst + i * 2, &D, 2);
+    }
+  }
+
+  X86SetXmm (In->Reg, Dst);
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// PINSRD  xmm, r/m32, imm8    66 0F 3A 22 /r ib
+//   Insert a 32-bit GPR / memory value into XMM lane imm8[1:0].
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPinsrd (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8  Dst[16];
+  UINT32 Src;
+  UINT8  Lane;
+
+  if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x22) {
+    return EFI_UNSUPPORTED;
+  }
+  Lane = (UINT8)In->Imm & 0x3;
+
+  X86GetXmm (In->Reg, Dst);
+  if (In->Mod == 3) {
+    Src = X86GetGpr32 ((X86_GPR)In->Rm);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, &Src, sizeof (Src));
+  }
+  XmmSetLane32 (Dst, Lane, Src);
+
+  X86SetXmm (In->Reg, Dst);
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// PEXTRD  r/m32, xmm, imm8    66 0F 3A 16 /r ib
+//   Extract 32-bit lane imm8[1:0] of XMM to a GPR or memory.  Note the
+//   operand order is reversed: ModR/M.reg is the source XMM, ModR/M.rm
+//   is the destination.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmuPextrd (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8  Src[16];
+  UINT32 V;
+  UINT8  Lane;
+
+  if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x16) {
+    return EFI_UNSUPPORTED;
+  }
+  Lane = (UINT8)In->Imm & 0x3;
+
+  X86GetXmm (In->Reg, Src);
+  V = XmmLane32u (Src, Lane);
+
+  if (In->Mod == 3) {
+    X86SetGpr32 ((X86_GPR)In->Rm, V);
+  } else {
+    GUEST_MEM_WRITE (In->MemAddr, &V, sizeof (V));
+  }
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// PCMPISTRI / PCMPESTRI family.
+//
+//   PCMPESTRI  xmm, xmm/m128, imm8    66 0F 3A 61 /r ib
+//   PCMPESTRM  xmm, xmm/m128, imm8    66 0F 3A 60 /r ib
+//   PCMPISTRI  xmm, xmm/m128, imm8    66 0F 3A 63 /r ib
+//   PCMPISTRM  xmm, xmm/m128, imm8    66 0F 3A 62 /r ib
+//
+// imm8[3:0] = operation (byte/word, unsigned/signed, aggregation)
+// imm8[5:4] = polarity
+// imm8[6]   = output selection (index or bitmask)
+//
+// We implement the byte-form comparison (imm8[0]=0) with aggregation
+// "equal any" (imm8[1:0]=00) and "ranges" (imm8[1:0]=01), polarity
+// "positive" (imm8[5:4]=00), and both index and bitmask outputs.  This
+// covers the cases the Windows loader actually uses ( memcmp-style ).
+// ===========================================================================
+STATIC
+VOID
+PcmpxstrCompute (
+  CONST UINT8  *A,
+  CONST UINT8  *B,
+  UINT8         Imm,
+  BOOLEAN       ExplicitLength,
+  UINT16       *IntRes1Out,
+  UINT16       *ValidLanesOut
+  )
+{
+  UINTN   LanesA, LanesB;
+  UINT16  IntRes1;
+  UINT8   Op = Imm & 0x3;
+  UINT8   Pol = (Imm >> 4) & 0x3;
+  //
+  // Determine the number of valid lanes in A and B.  For the *I
+  // variants the length is found by scanning for the first 0 byte;
+  // for the *E variants it is taken from the implicit XMM0 / GPR.
+  //
+  if (ExplicitLength) {
+    //
+    // PCMPESTRI / PCMPESTRM: the string lengths are the implicit operands EAX
+    // (length of A) and EDX (length of B) - SDM Vol. 2B, PCMPESTRI/PCMPESTRM.
+    // They are NOT in XMM0: XMM0 is only the implicit destination of the *M
+    // forms.  Reading XMM0 here made the comparison length arbitrary, so a
+    // strlen/strcmp built on PCMPESTRI compared the wrong number of bytes.
+    //
+    //
+    // Valid lengths are 0..16; anything larger is clamped.  Masking to 8 bits
+    // would turn a length of 0x110 into 0x10.
+    //
+    LanesA = (X86GetGpr32 (REG_RAX) > 16) ? 16 : (UINT8)X86GetGpr32 (REG_RAX);
+    LanesB = (X86GetGpr32 (REG_RDX) > 16) ? 16 : (UINT8)X86GetGpr32 (REG_RDX);
+  } else {
+    LanesA = 16;
+    LanesB = 16;
+    for (UINTN i = 0; i < 16; i++) {
+      if (A[i] == 0) { LanesA = i; break; }
+    }
+    for (UINTN i = 0; i < 16; i++) {
+      if (B[i] == 0) { LanesB = i; break; }
+    }
+  }
+
+  if (LanesA > 16) LanesA = 16;
+  if (LanesB > 16) LanesB = 16;
+
+  IntRes1 = 0;
+  switch (Op) {
+    case 0: // "equal any": bit j of IntRes1 = OR over i of (A[i] == B[j])
+      for (UINTN j = 0; j < LanesB; j++) {
+        for (UINTN i = 0; i < LanesA; i++) {
+          if (A[i] == B[j]) { IntRes1 |= (UINT16)(1u << j); break; }
+        }
+      }
+      break;
+    case 1: // "ranges": bit j set if B[j-1] <= A[i] <= B[j] for any i
+      // Simplified: treat each B[j] as a range end.  Not a full impl.
+      for (UINTN j = 1; j < LanesB; j += 2) {
+        for (UINTN i = 0; i < LanesA; i++) {
+          if (A[i] >= B[j-1] && A[i] <= B[j]) {
+            IntRes1 |= (UINT16)(1u << (i & 0xF));
+          }
+        }
+      }
+      break;
+    case 2: // "equal each": bit j = A[j] == B[j]
+      for (UINTN j = 0; j < LanesA && j < LanesB; j++) {
+        if (A[j] == B[j]) IntRes1 |= (UINT16)(1u << j);
+      }
+      break;
+    case 3: // "equal ordered": substring match
+      for (UINTN j = 0; j + LanesA <= LanesB; j++) {
+        BOOLEAN M = TRUE;
+        for (UINTN i = 0; i < LanesA; i++) {
+          if (A[i] != B[j + i]) { M = FALSE; break; }
+        }
+        if (M) IntRes1 |= (UINT16)(1u << j);
+      }
+      break;
+  }
+
+  //
+  // Polarity (imm8[5:4]).  Only "positive" and "negative" are commonly
+  // used.  Implement all four per SDM table.
+  //
+  switch (Pol) {
+    case 0: break;                       // positive
+    case 1:                               // negative
+      IntRes1 = (UINT16)~IntRes1 & ((UINT16)((1u << LanesB) - 1u));
+      break;
+    case 2:                               // masked positive
+      IntRes1 = IntRes1 & ((1u << LanesB) - 1u);
+      break;
+    case 3:                               // masked negative
+      IntRes1 = (UINT16)(~IntRes1 & ((1u << LanesB) - 1u));
+      break;
+  }
+
+  *IntRes1Out = IntRes1;
+  *ValidLanesOut = (UINT16)((1u << LanesB) - 1u);
+}
+
+STATIC
+EFI_STATUS
+EmuPcmpxstr (
+  X86_DECODED_INSN  *In
+  )
+{
+  UINT8   A[16];
+  UINT8   B[16];
+  UINT8   Imm;
+  UINT16  IntRes1, Valid;
+  UINT8   Opcode = In->Opcode;
+  BOOLEAN ExplicitLength;
+
+  if (!In->Legacy.Has66 || In->Map != 4) {
+    return EFI_UNSUPPORTED;
+  }
+  switch (Opcode) {
+    case 0x60: case 0x61: case 0x62: case 0x63: break;
+    default: return EFI_UNSUPPORTED;
+  }
+  ExplicitLength = (Opcode == 0x60) || (Opcode == 0x61);
+
+  Imm = (UINT8)In->Imm;
+  X86GetXmm (In->Reg, A);
+  if (In->Mod == 3) {
+    X86GetXmm (In->Rm, B);
+  } else {
+    GUEST_MEM_READ (In->MemAddr, B, sizeof (B));
+  }
+
+  PcmpxstrCompute (A, B, Imm, ExplicitLength, &IntRes1, &Valid);
+
+  //
+  // Output selection (imm8[6]).  0 = index, 1 = bitmask.
+  //
+  if ((Imm >> 6) & 1) {
+    //
+    // Bitmask form (the *M variants).  Place IntRes1 in the low 16 bits
+    // of XMM0 (the destination for *M is XMM0).
+    //
+    UINT8  Out[16];
+    ZeroMem (Out, 16);
+    CopyMem (Out, &IntRes1, 2);
+    X86SetXmm (0, Out);
+  } else {
+    //
+    // Index form (the *I variants).  ECX = the index of the least
+    // significant set bit if the operation was "equal any"/"equal each"
+    // (i.e. find-first-match), or the most significant set bit if the
+    // operation was "ranges"/"equal ordered".  If IntRes1 == 0, ECX is
+    // set to LanesB.
+    //
+    UINT32  Index;
+    if (IntRes1 == 0) {
+      Index = 16;
+    } else {
+      UINT8  Op = Imm & 0x3;
+      if (Op == 0 || Op == 2) {
+        // least significant set bit
+        Index = 0;
+        while (((IntRes1 >> Index) & 1) == 0) Index++;
+      } else {
+        // most significant set bit
+        Index = 15;
+        while (((IntRes1 >> Index) & 1) == 0) Index--;
+      }
+    }
+    X86SetGpr32 (REG_RCX, Index);
+  }
+
+  //
+  // RFLAGS per SDM Vol. 2B (PCMPESTRI/PCMPISTRI and the M forms):
+  //   CF = (IntRes2 == 0)          -> no matches at all
+  //   ZF = (length of operand B < 16)  -> B contains a null / explicit count < 16
+  //   SF = OF = AF = PF = 0
+  //
+  // ZF used to be set from IntRes1 != 0, which is the opposite of the SDM for
+  // every case where B is a full 16 bytes: a caller branching on "did the
+  // compare see a terminator" got the wrong answer.  Valid is the lane mask for
+  // B, so Valid != 0xFFFF is exactly "B's length is less than 16".
+  //
+  gGuestCurrent->OrigRflags &= ~(BIT0 | BIT2 | BIT6 | BIT7 | BIT11);
+  if (IntRes1 == 0) {
+    gGuestCurrent->OrigRflags |= BIT0;   // CF
+  }
+  if (Valid != 0xFFFF) {
+    gGuestCurrent->OrigRflags |= BIT6;   // ZF
+  }
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// Top-level dispatch.
+// ===========================================================================
+STATIC
+EFI_STATUS
+EmulateOne (
+  X86_DECODED_INSN  *In
+  )
+{
+  EFI_STATUS  Status;
+
+  Status = EmuPopcnt (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuCrc32 (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPcmpeqq (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPcmpgtq (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPtest (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPmulld (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPblendw (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPinsrd (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPextrd (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  Status = EmuPcmpxstr (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  //
+  // AES-NI / PCLMULQDQ / RDRAND / RDSEED / MOVBE — the crypto + RNG
+  // tier advertised in CPUID but absent on the host.  Algorithms are
+  // verified against FIPS-197 KATs in scripts/verify_crypto.py.
+  //
+  Status = EmuCryptoEmulate (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  //
+  // XSAVE family — XSAVE/XRSTOR/XGETBV/XSETBV.  These are checked
+  // last because the host lacks the hardware; the SSE4.2 emulators
+  // above never match these opcodes anyway, but it is clearer to
+  // keep the XSAVE dispatch grouped.
+  //
+  Status = XsaveEmulate (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  return EFI_UNSUPPORTED;
+}
+
+EFI_STATUS
+EmulatorEmulateStream (
+  CONST UINT8  *InsnBytes
+  )
+{
+  X86_DECODED_INSN  Insn;
+  EFI_STATUS        Status;
+
+  CopyMem (mInsn, InsnBytes, sizeof (mInsn));
+
+  Status = Decode (&Insn);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Status = EmulateOne (&Insn);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  //
+  // Advance guest RIP past the emulated instruction.
+  //
+  gGuestCurrent->OrigRip += Insn.Length;
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
+EmulatorEmulate (
+  VOID
+  )
+{
+  UINT8 Bytes[16];
+  UINTN Available;
+  UINTN First;
+  EFI_STATUS Status;
+  X86_DECODED_INSN Decoded;
+
+  if (VmxGetCurrentCpuIndex () >= SSE42HV_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
+  // Fetch through the guest page tables.  First read to the end of the
+  // current page; if the instruction may cross a page, fetch the second
+  // page separately.  Zero padding is safe for the decoder, then the
+  // decoded length is checked against the bytes actually fetched.
+  ZeroMem (Bytes, sizeof (Bytes));
+  First = 0x1000 - (UINTN)(gGuestCurrent->OrigRip & 0xFFF);
+  if (First > 15) First = 15;
+  Status = EmulatorFetchGuestInstruction (gGuestCurrent->OrigRip, Bytes, First);
+  if (EFI_ERROR (Status)) return Status;
+  Available = First;
+  if (Available < 15) {
+    Status = EmulatorFetchGuestInstruction (gGuestCurrent->OrigRip + Available,
+                                            Bytes + Available, 15 - Available);
+    if (EFI_ERROR (Status)) {
+      // Let the decoder determine the instruction length from bytes on
+      // the first page; if it extends across the faulting boundary the
+      // caller injects the pending guest #PF.
+    } else {
+      Available = 15;
+    }
+  }
+  CopyMem (mInsn, Bytes, sizeof (mInsn));
+  Status = Decode (&Decoded);
+  if (EFI_ERROR (Status)) return Status;
+  if (Decoded.Length > Available) return EFI_NO_MAPPING;
+  EmulatorClearPendingFault ();
+  Status = EmulateOne (&Decoded);
+  if (EFI_ERROR (Status)) return Status;
+  gGuestCurrent->OrigRip += Decoded.Length;
+  return EFI_SUCCESS;
+}

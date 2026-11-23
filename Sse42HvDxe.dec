@@ -1,0 +1,133 @@
+## @file
+#  SSE4.2 Hypervisor — package-level declarations.
+#  Exposes the public protocol by which other DXE drivers can query
+#  whether the SSE4.2 hypervisor is active.
+##
+#  Copyright (c) 2024, Z.ai. All rights reserved.<BR>
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = Sse42HvPkg
+  PACKAGE_GUID                   = 7F4A2C18-3D6B-4E2A-9C11-5A1B2C3D4E5F
+  PACKAGE_VERSION                = 0.11
+
+[Guids]
+  #
+  # PCD token-space GUID.  Used as the namespace for the boolean PCDs
+  # below (Sse42HvVerbose, Sse42HvHaltOnUnhandledExit).  The protocol
+  # GUID is declared under [Protocols] below, not here, so AutoGen
+  # doesn't emit two definitions of it.
+  #
+  gSse42HvTokenSpaceGuid         = { 0x1A2B3C4D, 0x5E6F, 0x4789, { 0x9A, 0xBC, 0xDE, 0xF0, 0x12, 0x34, 0x56, 0x78 } }
+
+[Protocols]
+  ##
+  # SSE4.2 Hypervisor Protocol.
+  # Install at DXE entry once VMX is running. No methods — purely a
+  # presence marker; future versions may add CPUID emulation hooks.
+  ##
+  gSse42HvProtocolGuid = { 0x4E9F1A2C, 0x7B33, 0x4D08, { 0x9C, 0x55, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF } }
+
+[PcdsFeatureFlag]
+  #
+  # Whether to print one line per emulated instruction to the UEFI
+  # ConOut. Set to FALSE in a real firmware volume; TRUE only while
+  # debugging early bring-up.  Declared as FeatureFlag (not
+  # FixedAtBuild) because the C source uses FeaturePcdGet(), which
+  # requires the PCD to be in [PcdsFeatureFlag].
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvVerbose|TRUE|BOOLEAN|0x00000001
+
+  #
+  # Whether to crash (CpuDeadLoop) on an unhandled VM-exit. FALSE will
+  # instead try to inject #UD back into the guest, which is more useful
+  # in the field but harder to debug.
+  #
+  # Default FALSE: a single unsupported opcode (an app probing AVX, a
+  # ud2) must NOT freeze the whole machine.  The #UD is re-injected so
+  # the guest sees what it would have seen without the hypervisor.
+  # Keep TRUE only for bring-up, where a halt is easier to diagnose.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit|FALSE|BOOLEAN|0x00000002
+
+  #
+  # Suspend-to-RAM support (v0.19.0, S3Resume.c).  TRUE: the driver
+  # registers a boot-script dispatch hook via EFI_S3_SAVE_STATE_PROTOCOL
+  # and lets S3-typed sleep writes through after a clean VMX teardown —
+  # during the S3 resume the firmware's boot script re-arms the
+  # hypervisor before the wake vector, so the OS wakes under VMX, and
+  # APs are re-parked in VMX via real-mode stubs.  FALSE (default): S3
+  # stays DISARMED — \_S3 is removed from the ACPI namespace and
+  # S3-typed writes are refused (the v0.18.0 safe behaviour).
+  #
+  # Default FALSE because the emulated test platform's own S3 resume is
+  # broken: OVMF-from-source (with PcdAcpiS3Enable=TRUE) crashes inside
+  # its PEI S3-resume path before reaching the wake vector — proven
+  # with a bare test app and NO hypervisor involved.  Arming S3 on such
+  # a platform would let the machine sleep into a dead resume.  Flip to
+  # TRUE only on firmware whose S3 resume completes (verify with
+  # S3PathTest.efi first).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE|BOOLEAN|0x00000004
+
+  #
+  # Defer VMXON + the guest launch to the ExitBootServices callback
+  # (v0.24.0 CloverEFI adaptation).  TRUE: the DXE entry point does
+  # every safe preparation (CPU detection, ACPI scan, host-block
+  # relocation, APIC-ID map, AP park-VMCS build, S3 dispatch hook
+  # registration) but defers the actual VmxInitialize / VmxLaunchGuest
+  # / StartupAllAPs to the ExitBootServices notification.  FALSE
+  # (default): the entry point launches VMX non-root before returning,
+  # matching the OVMF-on-Bochs test platform.
+  #
+  # Why this matters: CloverEFI is a software UEFI layer running on
+  # top of Legacy BIOS interrupts (INT 10h video, INT 13h disk).  Its
+  # BiosVideo.efi / BiosBlockIO.efi drivers switch the CPU back to
+  # 16-bit Real Mode in the pre-boot menu and during the bootmgfw.efi
+  # load.  Wolfdale (Penryn-45nm) lacks Unrestricted Guest (UG was
+  # introduced in Westmere), so VMX non-root cannot natively run
+  # 16-bit Real Mode — VM-entry would fail with invalid guest state
+  # on the very first BIOS thunk.  By ExitBootServices() the CPU is
+  # permanently in 64-bit Long Mode with paging, and CloverEFI will
+  # never again make a Real-Mode BIOS call.  Launching VMX there is the
+  # only correct place for a UEFI-over-Legacy-BIOS environment.
+  #
+  # The downside is that no exit path runs between ExitBootServices and
+  # the OS loader's first emulated instruction, so any #UD that fires
+  # before the host-block relocation has been wired into HOST_RIP would
+  # land in freed boot-services memory.  The relocation is therefore
+  # completed in the ExitBootServices callback itself (not deferred)
+  # so the moment VMLAUNCH happens the VMCS HOST_RIP already points at
+  # the surviving copy.
+  #
+  # Default FALSE so the OVMF-on-Bochs smoke test stays unchanged; flip
+  # to TRUE for the production CloverEFI + ASUS P5G41T-M LX + Wolfdale
+  # deployment.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|FALSE|BOOLEAN|0x00000005
+gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
+gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
+
+[PcdsFixedAtBuild]
+  #
+  # ACPI PM1a_CNT (power management control) I/O port whose write
+  # triggers a system sleep / power-off (SLP_TYP + SLP_EN).  The
+  # hypervisor intercepts writes to this port so it can perform a
+  # clean VMX teardown BEFORE the platform loses power — without this,
+  # the hypervisor is killed mid-VMX by the power transition and the
+  # guest's in-flight VMX state (host stack, VMCS) is lost abruptly,
+  # which can corrupt the hibernation image the OS is writing or leave
+  # the platform in a bad state on resume.
+  #
+  # On resume the UEFI firmware re-runs Sse42Hv, which re-initialises
+  # from scratch, so there is no "lost hypervisor" state to reconcile.
+  #
+  # Default 0x0604: the PM1a_CNT port used by OVMF/QEMU and by the
+  # majority of real x86 platforms (the FADT Pm1aCntBlk address is
+  # almost always 0x0604).  The runtime FADT-based detection in
+  # VmxExit.c overrides this when a FADT is found in the UEFI
+  # configuration table.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort|0x0604|UINT16|0x00000003

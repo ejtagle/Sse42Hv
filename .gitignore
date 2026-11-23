@@ -1,0 +1,7 @@
+# Build outputs and transient files
+*.obj
+*.efi
+*.map
+*.pdb
+*.bin
+Build/

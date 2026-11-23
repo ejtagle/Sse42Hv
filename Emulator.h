@@ -1,0 +1,193 @@
+/** @file
+  SSE4.1 / SSE4.2 instruction emulator for the SSE4.2 hypervisor.
+
+  The emulator is invoked from the VM-exit handler when the guest
+  triggers #UD.  It fetches 16 bytes from guest RIP, decodes the
+  instruction, performs the operation on the saved guest GPR/XMM
+  state, and returns the new guest RIP (i.e. RIP + insn length).
+
+  The return value is:
+
+    EFI_SUCCESS            -> instruction emulated; advance RIP and
+                               VMRESUME the guest.
+    EFI_UNSUPPORTED        -> instruction is not one we emulate; the
+                               caller should re-inject #UD so the guest
+                               sees what it would have seen without us.
+    EFI_DEVICE_ERROR       -> the instruction was one we should have
+                               emulated but its operands were illegal
+                               (e.g. a memory operand we could not
+                               translate); crash or inject #GP.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#ifndef __EMULATOR_H__
+#define __EMULATOR_H__
+
+#include <Uefi.h>
+#include "X86.h"
+
+//
+// Saved guest GPR state.  Filled in by the VM-exit trampoline in
+// VmxExit.c before it calls the C dispatcher.  The layout matches the
+// push order in VmxAsmHostEntry.
+//
+typedef struct {
+  UINT64  R15, R14, R13, R12, R11, R10, R9, R8;
+  UINT64  Rdi, Rsi, Rbp, Rbx, Rdx, Rcx, Rax;
+  UINT64  OrigRsp;     // guest RSP at the moment of VM-exit
+  UINT64  OrigRip;     // guest RIP at the moment of VM-exit
+  UINT64  OrigRflags;
+  UINT8   Xmm[XMM_COUNT][16];
+} GUEST_CPU_STATE;
+
+//
+// Per-CPU guest state.  Indexed by logical-CPU number (0 = BSP).
+// VMCS HOST_GS_BASE points at the active CPU's relocated slot while
+// executing in VMX root.  VmxGetCurrentGuestState() uses that CPU-local
+// value, avoiding a process-global pointer race between concurrent exits.
+//
+// SSE42HV_MAX_VCPU is defined in Internal.h; we hardcode 64 here to
+// avoid pulling Internal.h (and its Vmx.h dependency) into every
+// consumer of the emulator API.  The two must match — a static
+// assert in Emulator.c verifies it at build time.
+//
+#define SSE42HV_MAX_VCPU_EMITOR 64
+extern GUEST_CPU_STATE  gGuest[SSE42HV_MAX_VCPU_EMITOR];
+
+GUEST_CPU_STATE *
+VmxGetCurrentGuestState (
+  VOID
+  );
+
+#define gGuestCurrent  (VmxGetCurrentGuestState ())
+
+// Guest-linear memory accessors used by all instruction emulators.  These
+// translate with the active VMCS paging state and access guest physical
+// memory through the private VMX-root identity map.
+EFI_STATUS
+EmulatorReadGuestMemory (
+  IN UINT64 Address, OUT VOID *Buffer, IN UINTN Length
+  );
+EFI_STATUS
+EmulatorFetchGuestInstruction (IN UINT64 Address, OUT VOID *Buffer, IN UINTN Length);
+EFI_STATUS
+EmulatorWriteGuestMemory (
+  IN UINT64 Address, IN CONST VOID *Buffer, IN UINTN Length
+  );
+
+// The most recent emulation-side architectural fault, consumed by the
+// VM-exit dispatcher.  Vector 14 carries a valid CR2 and page-fault code;
+// vector 13 represents a non-canonical/invalid effective address.
+BOOLEAN
+EmulatorGetPendingFault (OUT UINT8 *Vector, OUT UINT32 *ErrorCode, OUT UINT64 *Cr2);
+VOID
+EmulatorClearPendingFault (VOID);
+
+#define GUEST_MEM_READ(Address, Buffer, Length) do { \
+  EFI_STATUS _GuestMemStatus = EmulatorReadGuestMemory ((Address), (Buffer), (Length)); \
+  if (EFI_ERROR (_GuestMemStatus)) return _GuestMemStatus; \
+} while (0)
+#define GUEST_MEM_WRITE(Address, Buffer, Length) do { \
+  EFI_STATUS _GuestMemStatus = EmulatorWriteGuestMemory ((Address), (Buffer), (Length)); \
+  if (EFI_ERROR (_GuestMemStatus)) return _GuestMemStatus; \
+} while (0)
+
+//
+// Public entry point.
+//
+EFI_STATUS
+EmulatorEmulate (
+  VOID
+  );
+
+//
+// Test hook: emulate an explicit instruction stream, given the 16
+// pre-fetched bytes.  Used by the self-test code in DxeMain.c.
+//
+EFI_STATUS
+EmulatorEmulateStream (
+  CONST UINT8  *InsnBytes
+  );
+
+//
+// Comprehensive per-opcode known-answer test (KAT) harness.
+// Drives every supported instruction form through the emulator with
+// Python-reference-computed expected values, and prints a PASS/FAIL
+// line per KAT to the serial console.
+//
+// C3 (v0.25.8): the harness ALWAYS runs at boot (no longer gated on
+// PcdSse42HvVerbose).  It is cheap — 30 emulator invocations — and any
+// failure indicates an emulator defect that would silently corrupt the
+// Win11 bootloader's data path.  The caller MUST refuse to VMLAUNCH
+// the guest if this returns an error.  See EmulatorKAT.c for the full
+// list (28 KATs across 14 handlers).
+//
+EFI_STATUS
+EmulatorKAT (
+  VOID
+  );
+
+//
+// CPUID exit handler.  Patches the feature bits in CPUID.01H:ECX so the
+// guest believes SSE4.2 / SSE4.1 / POPCNT / OSXSAVE are present, and
+// answers the hypervisor leaf 0x40000000 with a vendor signature.
+//
+EFI_STATUS
+CpuidHandle (
+  VOID
+  );
+
+//
+// XSAVE / XRSTOR / XGETBV / XSETBV emulator.  Called from the #UD
+// dispatch path for any instruction whose opcode matches the XSAVE
+// family.  Returns EFI_UNSUPPORTED if the instruction is not one we
+// recognise, EFI_DEVICE_ERROR for illegal operands.
+//
+EFI_STATUS
+XsaveEmulate (
+  X86_DECODED_INSN  *In
+  );
+
+//
+// Read the guest's current XCR0 (extended control register 0) — the
+// software-maintained value the emulator tracks.  Used by Cpuid.c
+// when reporting CPUID.0DH.
+//
+UINT64
+XsaveGetGuestXcr0 (
+  VOID
+  );
+
+//
+// H6 (v0.25.9): host FPU/SSE state isolation.  The guest runs real FP
+// instructions in VMX non-root; without save/restore the host's x87/
+// SSE state is corrupted across every VM-exit/entry cycle.
+//
+// XsaveHostFpuSave() is called at VM-exit entry (VmxExitDispatch);
+// XsaveHostFpuRestore() is called before VMRESUME.  Both are per-CPU.
+//
+VOID
+XsaveHostFpuSave (
+  VOID
+  );
+
+VOID
+XsaveHostFpuRestore (
+  VOID
+  );
+
+//
+// VM-exit reason 55 (XSETBV) handler.  Called when the host has XSAVE
+// hardware and the guest's XSETBV traps directly (rather than #UD-ing
+// on a host that lacks it).  Reads EDX:EAX and ECX from the saved
+// guest GPR state, applies the same logic the #UD path uses, and
+// advances guest RIP past the XSETBV (3 bytes).
+//
+EFI_STATUS
+XsaveHandleXsetbvExit (
+  VOID
+  );
+
+#endif // __EMULATOR_H__

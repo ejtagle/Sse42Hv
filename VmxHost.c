@@ -1,0 +1,1210 @@
+/** @file
+  VmxHost.c — host-block relocation subsystem for the SSE4.2 hypervisor.
+
+  WHY THIS MODULE EXISTS
+  ----------------------
+
+  UEFI loads DXE drivers as PE/COFF images in EfiBootServicesCode /
+  EfiBootServicesData memory.  After the OS loader calls ExitBootServices,
+  every EfiBootServices* page becomes reclaimable: a real OS (Windows,
+  Linux, anything that takes the memory map) overwrites those pages with
+  its own data structures on its first allocation pass.
+
+  Our VM-exit trampoline (VmxAsmHostEntry in VmxExitAsm.S) is a function
+  inside this driver's image.  The VMCS HOST_RIP field points at it.
+  When the OS issues the first SSE4.2/POPCNT instruction after
+  ExitBootServices — and Windows 11 does this within the first few
+  hundred instructions of ntoskrnl init — the CPU VM-exits, loads
+  HOST_RIP, and jumps there.  If HOST_RIP still points at the original
+  EfiBootServicesCode address, the OS has already overwritten that page
+  and the CPU jumps into garbage -> triple fault.
+
+  THE FIX
+  -------
+
+  VmxHostPrepare() does three things at driver entry:
+
+    1. Allocates a runtime-surviving block (EfiRuntimeServicesCode for
+       the relocated image copy + EfiRuntimeServicesData for the per-CPU
+       VMX state arena).  Both types survive ExitBootServices: the OS
+       sees them, marks them as runtime/driver memory, and never
+       reclaims them.
+
+    2. memcpy's the entire loaded PE/COFF image (code + data + BSS)
+       into the EfiRuntimeServicesCode region.
+
+    3. Walks the PE/COFF base-relocation directory and applies
+       delta = (new base - original base) to every absolute address
+       embedded in the image.  After this step every `movabs $sym`
+       in the copied trampoline resolves to the copied image's
+       addresses, not the original's.  PC-relative `call`/`jmp`
+       instructions need no fixup (their offset is preserved by the
+       byte copy).
+
+  VmxHostGetRelocatedSymbol(OriginalAddr) maps any address in the
+  original image to its corresponding address in the relocated copy.
+  VmxSetupVmcsHost() uses it to write the relocated VmxAsmHostEntry
+  address into VMCS HOST_RIP — so VM-exits after ExitBootServices land
+  in the surviving copy, not the freed original.
+
+  HONEST CAVEAT
+  -------------
+
+  PE relocation adjusts addresses embedded in the image, but it does
+  not synchronize data initialized after the image copy.  The public
+  host block and each per-CPU VMX context are therefore explicitly
+  copied into the relocated image after initialization.  This remains
+  a snapshot-based design and every newly added mutable global must be
+  audited; the authoritative runtime-state architecture is not yet a
+  shared EfiRuntimeServicesData block.
+
+  END-TO-END VERIFICATION
+  -----------------------
+
+  This code is correct by construction (PE/COFF relocation is a
+  well-specified, deterministic transform), but it has NOT been
+  end-to-end exercised through a real ExitBootServices transition
+  in this session.  The verification requires a working Bochs+OVMF
+  test platform actually booting an OS (not just the UEFI shell) —
+  the OS must reclaim boot-services memory so the difference
+  between original and relocated HOST_RIP is observable.  That
+  verification is a separate task; this file is the code that
+  would be verified.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/DebugLib.h>
+#include <Protocol/LoadedImage.h>
+#include <IndustryStandard/PeImage.h>
+#include <Register/Intel/Msr.h>
+#include <Library/SynchronizationLib.h>
+#include "Internal.h"
+#include "Vmx.h"
+#include "VmxExit.h"
+
+//
+// BaseSynchronizationLib in this EDK II version exports only the six
+// InterlockedCompareExchange{16,32,64,Pointer} / Increment / Decrement
+// intrinsics.  InterlockedExchange32 and InterlockedOr64 (used below
+// for the host-arena lock and the guest page-table A/D-bit updater)
+// are not in the library; build them as CAS loops on the primitives
+// that do exist.  The CAS loop is the correct race-free expression of
+// "set" and "or" on top of a compare-and-swap, not a workaround that
+// costs correctness.
+//
+STATIC
+__attribute__((always_inline)) inline
+UINT32
+Sse42HvInterlockedExchange32 (
+  volatile UINT32  *Value,
+  UINT32            New
+  )
+{
+  UINT32  Old;
+  do {
+    Old = *Value;
+  } while (InterlockedCompareExchange32 (Value, Old, New) != Old);
+  return Old;
+}
+
+STATIC
+__attribute__((always_inline)) inline
+UINT64
+Sse42HvInterlockedOr64 (
+  volatile UINT64  *Value,
+  UINT64           Bits
+  )
+{
+  UINT64  Old;
+  UINT64  New;
+  do {
+    Old = *Value;
+    New = Old | Bits;
+  } while (InterlockedCompareExchange64 (Value, Old, New) != Old);
+  return Old;
+}
+
+#define InterlockedExchange32  Sse42HvInterlockedExchange32
+#define InterlockedOr64        Sse42HvInterlockedOr64
+
+// -------------------------------------------------------------------
+// Module state.  All zero-initialised; populated by VmxHostPrepare().
+// -------------------------------------------------------------------
+STATIC EFI_PHYSICAL_ADDRESS  mOriginalImageBase    = 0;
+STATIC UINTN                 mOriginalImageSize    = 0;
+STATIC EFI_PHYSICAL_ADDRESS  mRelocatedImageBase   = 0;
+STATIC UINTN                 mRelocatedImageSize   = 0;
+STATIC BOOLEAN               mExitBootServicesSeen  = FALSE;
+
+// Per-CPU VMX-state arena (VMXON regions, VMCSes, MSR/I-O bitmaps, host
+// stacks).  Allocated here in EfiRuntimeServicesData so the OS leaves
+// it alone after ExitBootServices.  Vmx.c's VmxAllocateVmxonRegion /
+// VmxAllocateVmcs / VmxSetupVmcsHost sub-allocate from this arena via
+// VmxHostAllocAlignedRuntimePages().
+STATIC EFI_PHYSICAL_ADDRESS  mHostArenaBase        = 0;
+STATIC UINTN                 mHostArenaSize         = 0;
+STATIC UINTN                 mHostArenaNextOff      = 0;
+STATIC volatile UINT32       mHostArenaLock         = 0;
+
+// Public host-block descriptor.  Populated by VmxHostPrepare; consumed
+// by S3Resume.c's VmxSetupVmcsParkGuest.  All fields point at
+// EfiRuntimeServicesData so they survive S3 suspend + resume.
+VMX_HOST_BLOCK  gVmxHostBlock;
+
+//
+#pragma pack(1)
+typedef struct {
+  UINT16  Limit;
+  UINT64  Base;
+} VMX_DESCRIPTOR_POINTER;
+#pragma pack()
+
+// Loaded by the VM-exit trampoline because VMCS host state supplies the
+// GDTR/IDTR bases but does not restore their limits.
+VMX_DESCRIPTOR_POINTER  gVmxHostGdtr;
+VMX_DESCRIPTOR_POINTER  gVmxHostIdtr;
+
+// Per-CPU arena footprint.  This MUST match what the per-CPU bring-up
+// path actually allocates, or the last allocation (the host stack) fails
+// and the CPU silently never enters VMX.  The budget used to say 13 and
+// omit the three MSR load/store list pages added in v0.25.8, which made
+// every launch — even a single-CPU one — fail with EFI_OUT_OF_RESOURCES.
+//
+//   VMXON region     : 1 page  (4 KiB, 4 KiB-aligned)
+//   VMCS             : 1 page
+//   MSR bitmap       : 1 page
+//   I/O bitmap A+B   : 2 pages
+//   MSR lists x3     : 3 pages  (exit-store, exit-load, entry-load)
+//   Host stack       : 8 pages (32 KiB)
+//   ---------------------------------------------------------------
+//   total            : 16 pages = 64 KiB per CPU
+//
+// One spare page per CPU is kept as alignment slack.  Enabling S3
+// (PcdSse42HvS3Enable) also allocates a park VMCS and a second host
+// stack per AP in S3ResumeInit; that needs 9 more pages per AP on top
+// of this budget.
+//
+#define VMX_HOST_ARENA_PER_CPU_PAGES  17
+#define VMX_HOST_ARENA_INFRA_PAGES    69  // PML4 + PDPT + 64 PDs + GDT + TSS + IDT
+#define VMX_HOST_ARENA_ALIGNMENT      4096
+#define VMX_HOST_PHYSICAL_LIMIT       0x1000000000ULL  // 2^36, Wolfdale MAXPHYADDR
+
+// Page-table helpers for the identity-mapped PML4 we build so the S3
+// path (whose guest is the firmware's boot-script executor) has a CR3
+// that points at memory the OS can never reclaim.
+#define VMX_PAGE_PRESENT  BIT0
+#define VMX_PAGE_RW       BIT1
+#define VMX_PAGE_PS       BIT7   // 2 MiB page (PDE only)
+
+STATIC
+EFI_STATUS
+VmxHostBuildIdentityPageTables (
+  VOID
+  )
+{
+  //
+  // Build a 1:1 identity map of the Wolfdale physical-address space
+  // (2^36 = 64 GiB) using 2-MiB pages.  All host-side mappings are UC
+  // (PWT|PCD) deliberately: this is conservative for MMIO and avoids
+  // accidentally caching device apertures.  It is a correctness-first
+  // bring-up mapping; root-mode accesses will be slower until the EFI
+  // memory map is used to build RAM-WB/MMIO-UC ranges.
+  //
+  // Layout: PML4 (1), PDPT (1), PD[0..63] (64) = 66 pages.
+  // Each PDPT entry covers 1 GiB; each PD has 512 2-MiB PDEs.
+  //
+  UINT64  *Pml4;
+  UINT64  *Pdpt;
+  UINT64  *Pd;
+  UINTN    i;
+  UINTN    j;
+  UINT64   PdeBase;
+
+  Pml4 = (UINT64 *)VmxHostAllocAlignedRuntimePages (1);
+  Pdpt = (UINT64 *)VmxHostAllocAlignedRuntimePages (1);
+  if (Pml4 == NULL || Pdpt == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Pml4[0] = ((UINT64)(UINTN)Pdpt) | VMX_PAGE_PRESENT | VMX_PAGE_RW;
+  for (i = 0; i < 64; ++i) {
+    Pd = (UINT64 *)VmxHostAllocAlignedRuntimePages (1);
+    if (Pd == NULL) {
+      return EFI_OUT_OF_RESOURCES;
+    }
+    PdeBase = (UINT64)i * SIZE_1GB;
+    Pdpt[i] = ((UINT64)(UINTN)Pd) | VMX_PAGE_PRESENT | VMX_PAGE_RW;
+    for (j = 0; j < 512; ++j) {
+      Pd[j] = (PdeBase + (UINT64)j * SIZE_2MB) |
+              VMX_PAGE_PRESENT | VMX_PAGE_RW | VMX_PAGE_PS | BIT3 | BIT4;
+    }
+  }
+
+  gVmxHostBlock.Pml4Phys = (UINT64)(UINTN)Pml4;
+  return EFI_SUCCESS;
+}
+
+//
+// Minimal 64-bit TSS layout (SDM §7.7).  We only need it to satisfy
+// VM-entry's TR consistency check; the S3 path does not task-switch.
+//
+typedef struct {
+  UINT32  Reserved0;
+  UINT64  Rsp0;
+  UINT64  Rsp1;
+  UINT64  Rsp2;
+  UINT64  Reserved1;
+  UINT64  Ist1;
+  UINT64  Ist2;
+  UINT64  Ist3;
+  UINT64  Ist4;
+  UINT64  Ist5;
+  UINT64  Ist6;
+  UINT64  Ist7;
+  UINT64  Reserved2;
+  UINT16  Reserved3;
+  UINT16  IomapBase;
+} VMX_TSS_64;
+
+//
+// A 64-bit GDT entry is 8 bytes for code/data, 16 bytes for the TSS
+// (system 64-bit).  We build a minimal GDT:
+//
+//   selector 0x00: null
+//   selector 0x08: 64-bit code (L=1, P=1, S=1, type=0xB)
+//   selector 0x10: 64-bit data (P=1, S=1, type=0x3)
+//   selector 0x18: 64-bit TSS (system, present, type=0x9)
+//
+#define VMX_GDT_NULL_SEL    0x00
+#define VMX_GDT_CODE_SEL    0x08
+#define VMX_GDT_DATA_SEL    0x10
+#define VMX_GDT_TSS_SEL     0x18
+
+// 16-byte interrupt gate used by the VMX-root IDT.
+typedef struct {
+  UINT16  OffsetLow;
+  UINT16  Selector;
+  UINT8   Ist;
+  UINT8   TypeAttributes;
+  UINT16  OffsetMiddle;
+  UINT32  OffsetHigh;
+  UINT32  Reserved;
+} VMX_IDT_GATE;
+
+extern VOID EFIAPI VmxHostFatalException (VOID);
+
+//
+// H2 (v0.25.8): dedicated #GP handler for VMX root.  Recovers from a
+// #GP raised by a pass-through RDMSR/WRMSR to a non-existent MSR
+// (see VmxExitAsm.S).  Installed at IDT vector 13 only; every other
+// vector still routes to VmxHostFatalException.
+//
+extern VOID EFIAPI VmxHostGpHandler (VOID);
+
+#define VMX_HOST_GP_VECTOR  13
+
+STATIC
+EFI_STATUS
+VmxHostBuildIdt (
+  VOID
+  )
+{
+  VMX_IDT_GATE  *Idt;
+  UINT64         Handler;
+  UINT64         GpHandler;
+  UINTN          Vector;
+
+  Idt = (VMX_IDT_GATE *)VmxHostAllocAlignedRuntimePages (1);
+  if (Idt == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  ZeroMem (Idt, SIZE_4KB);
+  Handler = VmxHostGetRelocatedSymbol ((UINTN)VmxHostFatalException);
+  for (Vector = 0; Vector < 256; ++Vector) {
+    Idt[Vector].OffsetLow = (UINT16)Handler;
+    Idt[Vector].Selector = VMX_GDT_CODE_SEL;
+    Idt[Vector].Ist = 0;
+    Idt[Vector].TypeAttributes = 0x8E; // present, DPL0, interrupt gate
+    Idt[Vector].OffsetMiddle = (UINT16)(Handler >> 16);
+    Idt[Vector].OffsetHigh = (UINT32)(Handler >> 32);
+    Idt[Vector].Reserved = 0;
+  }
+
+  //
+  // H2 (v0.25.8): override vector 13 (#GP) with the recovery handler.
+  // A pass-through RDMSR/WRMSR to a non-existent MSR raises #GP in VMX
+  // root; the dedicated handler advances RIP past the faulting
+  // instruction and zeros RAX/RDX, so HandleMsrRead/HandleMsrWrite can
+  // return a clean 0 instead of halting the machine.
+  //
+  GpHandler = VmxHostGetRelocatedSymbol ((UINTN)VmxHostGpHandler);
+  Idt[VMX_HOST_GP_VECTOR].OffsetLow    = (UINT16)GpHandler;
+  Idt[VMX_HOST_GP_VECTOR].OffsetMiddle = (UINT16)(GpHandler >> 16);
+  Idt[VMX_HOST_GP_VECTOR].OffsetHigh  = (UINT32)(GpHandler >> 32);
+  // Selector / TypeAttributes / Ist stay as set by the loop (DPL0
+  // interrupt gate, host code selector, IST=0).  #GP pushes an error
+  // code, but that is handled by the handler (it discards it before
+  // IRET); the IDT gate type does not change for error-code vectors.
+
+  gVmxHostBlock.Idt = Idt;
+  gVmxHostBlock.IdtLimit = (UINT16)(256 * sizeof (VMX_IDT_GATE) - 1);
+  gVmxHostIdtr.Limit = gVmxHostBlock.IdtLimit;
+  gVmxHostIdtr.Base = (UINT64)(UINTN)Idt;
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+VmxHostBuildGdtAndTss (
+  VOID
+  )
+{
+  UINT8      *Gdt;
+  UINT16      GdtLimit;
+  VMX_TSS_64  *Tss;
+
+  Gdt = (UINT8 *)VmxHostAllocAlignedRuntimePages (1);
+  Tss = (VMX_TSS_64 *)VmxHostAllocAlignedRuntimePages (1);
+  if (Gdt == NULL || Tss == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  ZeroMem (Gdt, SIZE_4KB);
+  ZeroMem (Tss, sizeof (*Tss));
+  Tss->IomapBase = sizeof (*Tss);
+
+  //
+  // Code segment (selector 0x08): L=1, D=0, P=1, S=1, type=0xB (exec/read).
+  //   access byte = 0x9B (P|S|code|accessed)
+  //   flags nibble = 0xA (L|G)
+  //
+  Gdt[0x08 + 0] = 0x00;  // limit 15:00 = 0
+  Gdt[0x08 + 1] = 0x00;
+  Gdt[0x08 + 2] = 0x00;  // base 15:00 = 0
+  Gdt[0x08 + 3] = 0x00;
+  Gdt[0x08 + 4] = 0x00;  // base 23:16 = 0
+  Gdt[0x08 + 5] = 0x9B;  // access
+  Gdt[0x08 + 6] = 0xA0;  // flags | limit 19:16
+  Gdt[0x08 + 7] = 0x00;  // base 31:24 = 0
+
+  //
+  // Data segment (selector 0x10): P=1, S=1, type=0x3 (read/write, accessed).
+  //
+  Gdt[0x10 + 0] = 0xFF;  // limit 15:00 = 0xFFFF
+  Gdt[0x10 + 1] = 0xFF;
+  Gdt[0x10 + 2] = 0x00;  // base 15:00 = 0
+  Gdt[0x10 + 3] = 0x00;
+  Gdt[0x10 + 4] = 0x00;
+  Gdt[0x10 + 5] = 0x93;  // access
+  Gdt[0x10 + 6] = 0xCF;  // flags | limit 19:16 (G=1, limit = 0xFFFFF)
+  Gdt[0x10 + 7] = 0x00;
+
+  //
+  // 64-bit TSS (selector 0x18): system descriptor, 16 bytes.
+  //   access = 0x8B (P|system|busy 64-bit TSS)
+  //   The high 8 bytes hold bits 32:63 of the TSS base.
+  //
+  {
+    UINT64  TssBase = (UINT64)(UINTN)Tss;
+    UINT32  Limit   = (UINT32)(sizeof (VMX_TSS_64) - 1);
+
+    Gdt[0x18 + 0] = (UINT8)(Limit & 0xFF);
+    Gdt[0x18 + 1] = (UINT8)((Limit >> 8) & 0xFF);
+    Gdt[0x18 + 2] = (UINT8)(TssBase & 0xFF);
+    Gdt[0x18 + 3] = (UINT8)((TssBase >> 8) & 0xFF);
+    Gdt[0x18 + 4] = (UINT8)((TssBase >> 16) & 0xFF);
+    Gdt[0x18 + 5] = 0x8B;
+    Gdt[0x18 + 6] = 0x00;
+    Gdt[0x18 + 7] = (UINT8)((TssBase >> 24) & 0xFF);
+    Gdt[0x18 + 8] = 0x00;
+    Gdt[0x18 + 9] = 0x00;
+    Gdt[0x18 +10] = 0x00;
+    Gdt[0x18 +11] = 0x00;
+    Gdt[0x18 +12] = 0x00;
+    Gdt[0x18 +13] = 0x00;
+    Gdt[0x18 +14] = 0x00;
+    Gdt[0x18 +15] = 0x00;
+  }
+
+  GdtLimit = 0x28 - 1;   // covers null + code + data + busy TSS (16 bytes)
+  gVmxHostBlock.GuestGdt       = Gdt;
+  gVmxHostBlock.GuestGdtLimit  = GdtLimit;
+  gVmxHostBlock.Tss            = Tss;
+  gVmxHostBlock.GuestTrSelector = VMX_GDT_TSS_SEL;
+  gVmxHostGdtr.Limit = GdtLimit;
+  gVmxHostGdtr.Base = (UINT64)(UINTN)Gdt;
+
+  return EFI_SUCCESS;
+}
+
+// -------------------------------------------------------------------
+// VmxHostGetRelocatedSymbol
+//
+// Map an address in the original driver image to its corresponding
+// address in the relocated copy.  If the image has not been relocated
+// yet (VmxHostPrepare not yet called) or the input is outside the image
+// range, return the input unchanged — callers (notably VmxSetupVmcsHost
+// before VmxHostPrepare finishes) must tolerate this.
+//
+UINTN
+VmxHostGetRelocatedSymbol (
+  IN UINTN  OriginalAddr
+  )
+{
+  if (mRelocatedImageBase == 0 || mOriginalImageBase == 0) {
+    return OriginalAddr;
+  }
+  if (OriginalAddr < mOriginalImageBase ||
+      OriginalAddr >= mOriginalImageBase + mOriginalImageSize) {
+    return OriginalAddr;
+  }
+  return (UINTN)(mRelocatedImageBase + (OriginalAddr - mOriginalImageBase));
+}
+
+//
+// VmxHostCopyOf — pointer-typed convenience wrapper.  Existing call
+// sites in S3Resume.c pass (VOID *) function pointers (e.g. S3VmxReArm)
+// through this.  Returns the corresponding pointer in the relocated
+// copy, or the input unchanged before relocation has run.
+//
+VOID *
+VmxHostCopyOf (
+  IN VOID  *OriginalAddr
+  )
+{
+  return (VOID *)VmxHostGetRelocatedSymbol ((UINTN)OriginalAddr);
+}
+
+// -------------------------------------------------------------------
+// VmxHostAllocAlignedRuntimePages
+//
+// Sub-allocate 4 KiB-aligned pages from the per-CPU runtime arena.
+// Returns NULL on exhaustion (treated as fatal by callers, same as
+// AllocateAlignedPages).  Memory type is EfiRuntimeServicesData, so
+// the allocation survives ExitBootServices.
+//
+// We keep this allocator deliberately simple — bump-pointer, no free
+// — because every allocation is per-CPU and lives for the lifetime
+// of the hypervisor on this CPU.  VmxHostTeardown frees the whole
+// arena in one shot.
+// -------------------------------------------------------------------
+VOID *
+VmxHostAllocAlignedRuntimePages (
+  IN UINTN  Pages
+  )
+{
+  UINTN  Need;
+  UINTN  AlignedOff;
+  UINTN  Bytes;
+  UINT8  *Ptr;
+
+  if (Pages == 0 || mHostArenaBase == 0 || Pages > (~(UINTN)0 / SIZE_4KB)) {
+    return NULL;
+  }
+  Bytes = Pages * SIZE_4KB;
+
+  // StartupAllAPs may allocate per-CPU VMX resources concurrently. Serialize
+  // the bump allocator so two APs cannot receive overlapping runtime pages.
+  while (InterlockedCompareExchange32 (&mHostArenaLock, 0, 1) != 0) {
+  }
+  AlignedOff = (mHostArenaNextOff + VMX_HOST_ARENA_ALIGNMENT - 1) &
+               ~((UINTN)(VMX_HOST_ARENA_ALIGNMENT - 1));
+  if (AlignedOff > mHostArenaSize || Bytes > mHostArenaSize - AlignedOff) {
+    InterlockedExchange32 (&mHostArenaLock, 0);
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: arena exhausted (need 0x%lx, have 0x%lx)\n",
+            (UINT64)(AlignedOff + Bytes), (UINT64)mHostArenaSize));
+    return NULL;
+  }
+  Need = AlignedOff + Bytes;
+  mHostArenaNextOff = Need;
+  Ptr = (UINT8 *)(UINTN)mHostArenaBase + AlignedOff;
+  InterlockedExchange32 (&mHostArenaLock, 0);
+
+  ZeroMem (Ptr, Bytes);
+  return Ptr;
+}
+
+//
+// VmxHostVaToPa — translate a virtual address to a physical one by walking the
+// *current* page tables.
+//
+// This matters because the driver must not assume identity mapping.  The VMXON
+// region and the VMCS are referenced by physical address (VMXON m64, VMPTRLD
+// m64, VMCS_ADDR_*), and the firmware's page tables are not guaranteed to be a
+// 1:1 map for every allocation: measurements on this rig showed a pool
+// allocation whose virtual address read back the written value while the same
+// physical address still held the pool fill pattern - the write had landed at a
+// different physical page.  VMXON then failed with "VMCS revision id 0" because
+// the CPU read the physical address the hypervisor *thought* it had used.
+//
+UINT64
+VmxHostVaToPa (
+  IN VOID  *Va
+  )
+{
+  UINT64   Cr3;
+  UINT64   *Pml4;
+  UINT64   *Pdpt;
+  UINT64   *Pd;
+  UINT64   *Pt;
+  UINTN    Addr = (UINTN)Va;
+  UINTN    I4  = (Addr >> 39) & 0x1FF;
+  UINTN    I3  = (Addr >> 30) & 0x1FF;
+  UINTN    I2  = (Addr >> 21) & 0x1FF;
+  UINTN    I1  = (Addr >> 12) & 0x1FF;
+  UINT64   Entry;
+
+  Cr3  = AsmReadCr3 () & ~((UINT64)0xFFF);
+  Pml4 = (UINT64 *)(UINTN)Cr3;
+  Entry = Pml4[I4];
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] VaToPa: va=0x%lx cr3=0x%lx pml4e=0x%lx\n",
+          (UINT64)Addr, Cr3, Entry));
+  if ((Entry & VMX_PAGE_PRESENT) == 0) {
+    return (UINT64)(UINTN)Va;
+  }
+  Pdpt = (UINT64 *)(UINTN)(Entry & 0x000FFFFFFFFFF000ULL);
+  Entry = Pdpt[I3];
+  if ((Entry & VMX_PAGE_PRESENT) == 0) {
+    return (UINT64)(UINTN)Va;
+  }
+  if ((Entry & 0x80) != 0) {                    // 1 GiB page
+    return (Entry & 0x000FFFFFC0000000ULL) | (Addr & 0x3FFFFFFF);
+  }
+  Pd = (UINT64 *)(UINTN)(Entry & 0x000FFFFFFFFFF000ULL);
+  Entry = Pd[I2];
+  if ((Entry & VMX_PAGE_PRESENT) == 0) {
+    return (UINT64)(UINTN)Va;
+  }
+  if ((Entry & 0x80) != 0) {                    // 2 MiB page
+    return (Entry & 0x000FFFFFFFE00000ULL) | (Addr & 0x1FFFFF);
+  }
+  Pt = (UINT64 *)(UINTN)(Entry & 0x000FFFFFFFFFF000ULL);
+  Entry = Pt[I1];
+  if ((Entry & VMX_PAGE_PRESENT) == 0) {
+    return (UINT64)(UINTN)Va;
+  }
+  return (Entry & 0x000FFFFFFFFFF000ULL) | (Addr & 0xFFF);
+}
+
+//
+// VmxHostAllocPages — short alias used by S3Resume.c.  Equivalent to
+// VmxHostAllocAlignedRuntimePages (the arena allocator is always
+// 4 KiB-aligned by construction).
+//
+VOID *
+VmxHostAllocPages (
+  IN UINTN  Pages
+  )
+{
+  return VmxHostAllocAlignedRuntimePages (Pages);
+}
+
+//
+// VMX-root guest-physical accessors.  VmxSetupVmcsHost installs the
+// private identity-map CR3 before any guest execution.  These routines
+// must only be called from VMX root after that transition; they are not
+// firmware/DXE general-purpose physical-memory accessors.
+//
+EFI_STATUS
+EFIAPI
+VmxHostReadGuestPhysical (
+  IN  VOID   *Context,
+  IN  UINT64  PhysicalAddress,
+  OUT VOID   *Buffer,
+  IN  UINTN   Length
+  )
+{
+  (VOID)Context;
+  if (Buffer == NULL || Length == 0 ||
+      PhysicalAddress >= VMX_HOST_PHYSICAL_LIMIT ||
+      (UINT64)(Length - 1) >= VMX_HOST_PHYSICAL_LIMIT - PhysicalAddress) {
+    return EFI_INVALID_PARAMETER;
+  }
+  CopyMem (Buffer, (CONST VOID *)(UINTN)PhysicalAddress, Length);
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
+EFIAPI
+VmxHostWriteGuestPhysical (
+  IN  VOID         *Context,
+  IN  UINT64        PhysicalAddress,
+  IN  CONST VOID   *Buffer,
+  IN  UINTN         Length
+  )
+{
+  (VOID)Context;
+  if (Buffer == NULL || Length == 0 ||
+      PhysicalAddress >= VMX_HOST_PHYSICAL_LIMIT ||
+      (UINT64)(Length - 1) >= VMX_HOST_PHYSICAL_LIMIT - PhysicalAddress) {
+    return EFI_INVALID_PARAMETER;
+  }
+  CopyMem ((VOID *)(UINTN)PhysicalAddress, Buffer, Length);
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
+EFIAPI
+VmxHostAtomicOrGuestPhysical64 (
+  IN  VOID   *Context,
+  IN  UINT64  PhysicalAddress,
+  IN  UINT64  Bits
+  )
+{
+  (VOID)Context;
+  if ((PhysicalAddress & 7) != 0 ||
+      PhysicalAddress > VMX_HOST_PHYSICAL_LIMIT - sizeof (UINT64)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  InterlockedOr64 ((volatile UINT64 *)(UINTN)PhysicalAddress, (INT64)Bits);
+  return EFI_SUCCESS;
+}
+
+// -------------------------------------------------------------------
+// PeCoffApplyRelocations
+//
+// Walk the PE/COFF base-relocation directory of the copied image and
+// apply delta = (NewBase - OldBase) to every fixup.  Implements only
+// the relocation types that EDK II emits for X64 PE/COFF images
+// (IMAGE_REL_BASED_DIR64 and IMAGE_REL_BASED_ABSOLUTE); other types
+// are logged and skipped.
+//
+// PE/COFF layout (relevant fields, see the PE/COFF spec §5):
+//
+//   ImageBase + 0x00              DOS header (EFI_IMAGE_DOS_HEADER)
+//   ImageBase + e_lfanew          PE/COFF header (EFI_IMAGE_NT_HEADERS_64)
+//     + sizeof (EFI_IMAGE_NT_HEADERS_64)
+//                                 First section header (EFI_IMAGE_SECTION_HEADER)
+//   ...                           Section headers
+//
+//   The optional header's DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC]
+//   field gives (VirtualAddress, Size) of the base-reloc directory in
+//   the loaded image.  The directory is a sequence of
+//   EFI_IMAGE_BASE_RELOCATION blocks, each:
+//
+//     UINT32  VirtualAddress;   // page RVA this block applies to
+//     UINT32  SizeOfBlock;      // bytes in this block, including header
+//     UINT16  TypeOffset[];     // (Type << 12) | (offset within page)
+//
+//   Type IMAGE_REL_BASED_DIR64 (10): the 8 bytes at
+//   (NewBase + VirtualAddress + Offset) are an absolute address that
+//   must be adjusted by delta.
+// -------------------------------------------------------------------
+STATIC
+EFI_STATUS
+PeCoffApplyRelocations (
+  IN VOID  *OldBase,
+  IN VOID  *NewBase,
+  IN UINTN  ImageSize
+  )
+{
+  EFI_IMAGE_DOS_HEADER          *DosHdr;
+  EFI_IMAGE_NT_HEADERS64        *NtHdr;
+  EFI_IMAGE_DATA_DIRECTORY      *RelocDir;
+  EFI_IMAGE_BASE_RELOCATION     *Block;
+  UINT8                         *RelocStart;
+  UINT8                         *RelocEnd;
+  UINT8                         *ImageEnd;
+  INT64                          Delta;
+
+  ImageEnd = (UINT8 *)NewBase + ImageSize;
+
+  DosHdr = (EFI_IMAGE_DOS_HEADER *)OldBase;
+  if (DosHdr->e_magic != EFI_IMAGE_DOS_SIGNATURE) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxHost: not a PE/COFF image (no MZ)\n"));
+    return EFI_UNSUPPORTED;
+  }
+
+  NtHdr = (EFI_IMAGE_NT_HEADERS64 *)((UINT8 *)OldBase + DosHdr->e_lfanew);
+  if (NtHdr->Signature != EFI_IMAGE_NT_SIGNATURE) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxHost: bad PE/COFF signature\n"));
+    return EFI_UNSUPPORTED;
+  }
+
+  if (NtHdr->OptionalHeader.Magic != EFI_IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxHost: not a 64-bit PE image (magic=0x%x)\n",
+            NtHdr->OptionalHeader.Magic));
+    return EFI_UNSUPPORTED;
+  }
+
+  RelocDir = &NtHdr->OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC];
+  if (RelocDir->Size == 0 || RelocDir->VirtualAddress == 0) {
+    //
+    // No base-reloc directory: image was linked at its preferred base
+    // with no relocations needed.  A byte copy is enough.
+    //
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] VmxHost: no base-reloc directory (image is position-fixed)\n"));
+    return EFI_SUCCESS;
+  }
+
+  //
+  // The relocation directory is addressed by RVA (offset from ImageBase).
+  // We compute the in-image pointer once; the directory survives the
+  // byte copy unchanged because it lives inside the image.
+  //
+  RelocStart = (UINT8 *)NewBase + RelocDir->VirtualAddress;
+  RelocEnd   = RelocStart + RelocDir->Size;
+  if (RelocEnd > ImageEnd) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxHost: reloc dir runs past image end\n"));
+    return EFI_VOLUME_CORRUPTED;
+  }
+
+  Delta = (INT64)((UINTN)NewBase - (UINTN)OldBase);
+
+  Block = (EFI_IMAGE_BASE_RELOCATION *)RelocStart;
+  while ((UINT8 *)Block + sizeof (EFI_IMAGE_BASE_RELOCATION) <= RelocEnd) {
+    UINT16  *Entry;
+    UINT16  *EntryEnd;
+    UINT8   *PageBase;
+
+    if (Block->SizeOfBlock < sizeof (EFI_IMAGE_BASE_RELOCATION)) {
+      break;
+    }
+    if ((UINT8 *)Block + Block->SizeOfBlock > RelocEnd) {
+      break;
+    }
+
+    PageBase = (UINT8 *)NewBase + Block->VirtualAddress;
+    if (PageBase > ImageEnd) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VmxHost: reloc page RVA 0x%x past image end\n",
+              Block->VirtualAddress));
+      Block = (EFI_IMAGE_BASE_RELOCATION *)((UINT8 *)Block + Block->SizeOfBlock);
+      continue;
+    }
+
+    Entry    = (UINT16 *)((UINT8 *)Block + sizeof (EFI_IMAGE_BASE_RELOCATION));
+    EntryEnd = (UINT16 *)((UINT8 *)Block + Block->SizeOfBlock);
+
+    while (Entry < EntryEnd) {
+      UINT16  Type   = (UINT16)(*Entry >> 12);
+      UINT16  Offset = (UINT16)(*Entry & 0x0FFF);
+      UINT8   *Target = PageBase + Offset;
+
+      switch (Type) {
+        case EFI_IMAGE_REL_BASED_ABSOLUTE:
+          //
+          // Padding — no fixup.
+          //
+          break;
+        case EFI_IMAGE_REL_BASED_DIR64:
+          if (Target + 8 <= ImageEnd) {
+            *(UINT64 *)Target += (UINT64)Delta;
+          } else {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] VmxHost: DIR64 fixup at 0x%lx past image end\n",
+                    (UINT64)(UINTN)Target));
+          }
+          break;
+        case EFI_IMAGE_REL_BASED_HIGHLOW:
+          if (Target + 4 <= ImageEnd) {
+            *(UINT32 *)Target += (UINT32)Delta;
+          }
+          break;
+        default:
+          //
+          // Unknown relocation type.  Log once and continue; X64 UEFI
+          // images only emit ABSOLUTE / DIR64 / HIGHLOW, so this is
+          // a "should never happen" path.
+          //
+          DEBUG ((DEBUG_WARN,
+                  "[Sse42Hv] VmxHost: unknown reloc type %u at page 0x%x off 0x%x\n",
+                  Type, Block->VirtualAddress, Offset));
+          break;
+      }
+      Entry++;
+    }
+
+    Block = (EFI_IMAGE_BASE_RELOCATION *)((UINT8 *)Block + Block->SizeOfBlock);
+  }
+
+  return EFI_SUCCESS;
+}
+
+// -------------------------------------------------------------------
+// VmxHostPrepare
+//
+//   ImageHandle   the driver's own image handle (passed to its entry
+//                 point by the DXE core).
+//   NumCpus       number of logical CPUs to size the per-CPU arena for.
+// -------------------------------------------------------------------
+EFI_STATUS
+VmxHostPrepare (
+  IN EFI_HANDLE  ImageHandle,
+  IN UINTN        NumCpus
+  )
+{
+  EFI_STATUS                 Status;
+  EFI_LOADED_IMAGE_PROTOCOL  *LoadedImage;
+  UINTN                      ImagePages;
+  UINTN                      ArenaPages;
+  EFI_PHYSICAL_ADDRESS       ImagePhys;
+  EFI_PHYSICAL_ADDRESS       ArenaPhys;
+
+  if (NumCpus == 0) {
+    NumCpus = 1;
+  }
+  if (NumCpus > SSE42HV_MAX_VCPU) {
+    NumCpus = SSE42HV_MAX_VCPU;
+  }
+
+  //
+  // Locate our own loaded image protocol to get ImageBase / ImageSize.
+  //
+  Status = gBS->HandleProtocol (
+                  ImageHandle,
+                  &gEfiLoadedImageProtocolGuid,
+                  (VOID **)&LoadedImage
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: LoadedImage locate failed: %r\n", Status));
+    return Status;
+  }
+
+  mOriginalImageBase = (EFI_PHYSICAL_ADDRESS)(UINTN)LoadedImage->ImageBase;
+  mOriginalImageSize = (UINTN)LoadedImage->ImageSize;
+  ImagePages = EFI_SIZE_TO_PAGES (mOriginalImageSize);
+
+  //
+  // Allocate EfiRuntimeServicesCode for the relocated image copy.
+  // This memory type survives ExitBootServices and is marked
+  // executable-capable by the OS.
+  //
+  ImagePhys = VMX_HOST_PHYSICAL_LIMIT - 1;
+  Status = gBS->AllocatePages (
+                  AllocateMaxAddress,
+                  EfiRuntimeServicesCode,
+                  ImagePages,
+                  &ImagePhys
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: rt-code alloc %lu pages failed: %r\n",
+            (UINT64)ImagePages, Status));
+    return Status;
+  }
+
+  //
+  // Allocate EfiRuntimeServicesData for the per-CPU VMX-state arena.
+  //
+  // Sizing: VMX_HOST_ARENA_PER_CPU_PAGES per CPU (VMXON region, VMCS,
+  // MSR bitmap, I/O bitmap A+B, host stack) PLUS a fixed infrastructure
+  // allowance for VmxHostBuildIdentityPageTables (1 PML4 + 1 PDPT +
+  // 64 PD = 66 pages), VmxHostBuildGdtAndTss (1 GDT + 1 TSS = 2
+  // pages), and the private 256-entry IDT (1 page) = 69 pages of
+  // per-image infrastructure, regardless of CPU
+  // count, PLUS 1 alignment slack page.
+  //
+  // The infrastructure is reserved separately from the per-CPU budget;
+  // all allocations are bounds-checked by the arena allocator.
+  //
+  ArenaPages = NumCpus * VMX_HOST_ARENA_PER_CPU_PAGES +
+               VMX_HOST_ARENA_INFRA_PAGES + 1;  // +1 for slack/align
+  ArenaPhys = VMX_HOST_PHYSICAL_LIMIT - 1;
+  Status = gBS->AllocatePages (
+                  AllocateMaxAddress,
+                  EfiRuntimeServicesData,
+                  ArenaPages,
+                  &ArenaPhys
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: rt-data arena alloc %lu pages failed: %r\n",
+            (UINT64)ArenaPages, Status));
+    gBS->FreePages (ImagePhys, ImagePages);
+    return Status;
+  }
+
+  //
+  // Record everything so the relocator and the arena allocator can run.
+  //
+  mRelocatedImageBase = ImagePhys;
+  mRelocatedImageSize = mOriginalImageSize;
+  mHostArenaBase      = ArenaPhys;
+  mHostArenaSize      = ArenaPages * SIZE_4KB;
+  mHostArenaNextOff   = 0;
+
+  //
+  // Byte-copy the entire image (header + code + data + BSS) into the
+  // runtime-surviving region.  After this, the copy is byte-identical
+  // to the original; every absolute address still points at the
+  // original image.
+  //
+  CopyMem (
+    (VOID *)(UINTN)ImagePhys,
+    (VOID *)(UINTN)mOriginalImageBase,
+    mOriginalImageSize
+    );
+
+  //
+  // Walk the PE/COFF base-reloc directory and apply delta = new - old
+  // to every absolute fixup.  After this step every static absolute
+  // address inside the copy points at the copy.
+  //
+  Status = PeCoffApplyRelocations (
+             (VOID *)(UINTN)mOriginalImageBase,
+             (VOID *)(UINTN)ImagePhys,
+             mOriginalImageSize
+             );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: PE/COFF relocation failed: %r\n", Status));
+    gBS->FreePages (ImagePhys, ImagePages);
+    gBS->FreePages (ArenaPhys, ArenaPages);
+    mRelocatedImageBase = 0;
+    mHostArenaBase      = 0;
+    return Status;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] VmxHost: image relocated orig=0x%lx new=0x%lx size=0x%lx; "
+          "arena=0x%lx size=0x%lx (%lu CPUs)\n",
+          (UINT64)mOriginalImageBase, (UINT64)mRelocatedImageBase,
+          (UINT64)mRelocatedImageSize,
+          (UINT64)mHostArenaBase, (UINT64)mHostArenaSize, (UINT64)NumCpus));
+
+  //
+  // Build persistent root-mode infrastructure: identity page tables,
+  // private GDT/TSS and a private fatal-exception IDT. All allocations
+  // come from the runtime arena.
+  //
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] VmxHost: building identity page tables\n"));
+  Status = VmxHostBuildIdentityPageTables ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: identity PT build failed: %r\n", Status));
+    gBS->FreePages (ImagePhys, ImagePages);
+    gBS->FreePages (ArenaPhys, ArenaPages);
+    mRelocatedImageBase = 0;
+    mHostArenaBase      = 0;
+    return Status;
+  }
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] VmxHost: identity PT ok"));
+  Status = VmxHostBuildGdtAndTss ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: GDT/TSS build failed: %r\n", Status));
+    gBS->FreePages (ImagePhys, ImagePages);
+    gBS->FreePages (ArenaPhys, ArenaPages);
+    mRelocatedImageBase = 0;
+    mHostArenaBase      = 0;
+    return Status;
+  }
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] VmxHost: GDT/TSS ok"));
+  Status = VmxHostBuildIdt ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxHost: private IDT build failed: %r\n", Status));
+    gBS->FreePages (ImagePhys, ImagePages);
+    gBS->FreePages (ArenaPhys, ArenaPages);
+    mRelocatedImageBase = 0;
+    mHostArenaBase      = 0;
+    return Status;
+  }
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] VmxHost: private IDT ok"));
+
+  //
+  // Cache IA32_VMX_MISC bit 8 (WaitForSipiActivityStateSupported) so
+  // HandleInit can branch on it without re-reading the MSR on every
+  // INIT-SIPI exit.  Penryn / Wolfdale (Core 2 E8x00) advertises bit 8
+  // = 0; on those parts VM-entry with GUEST_ACTIVITY_STATE = 3
+  // (WAIT_FOR_SIPI) fails the guest-state consistency check, so
+  // HandleInit must use the HLT activity state (universally supported
+  // since Pentium 4 — bit 6 of the same MSR) and gate the SIPI wake
+  // off the software WaitForSipi flag instead.  Reading the MSR here
+  // (once, at DXE entry) is the only way to be correct across both
+  // classes of hardware — we cannot assume the bit either way.
+  //
+  // We test bit 8 directly on the raw MSR value rather than via the
+  // typed MSR_IA32_VMX_MISC_REGISTER union, because that union is
+  // only exposed when MdePkg's MSR_ENABLE / __GNUC__ guards line up —
+  // a raw bit test is portable and unambiguous (SDM Vol. 3D §A.6
+  // names bit 8 WaitForSipiActivityStateSupported).
+  //
+  {
+    UINT64  VmxMisc = AsmReadMsr64 (MSR_IA32_VMX_MISC);
+    gVmxHostBlock.VmxMiscWaitForSipiSupported = (BOOLEAN)((VmxMisc & BIT8) != 0);
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] VmxHost: IA32_VMX_MISC=0x%lx bit8 (WAIT_FOR_SIPI) = %d\n",
+          (UINT64)AsmReadMsr64 (MSR_IA32_VMX_MISC),
+          gVmxHostBlock.VmxMiscWaitForSipiSupported ? 1 : 0));
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] VmxHost: identity PML4=0x%lx GDT=0x%lx TSS=0x%lx\n",
+          (UINT64)gVmxHostBlock.Pml4Phys,
+          (UINT64)(UINTN)gVmxHostBlock.GuestGdt,
+          (UINT64)(UINTN)gVmxHostBlock.Tss));
+
+  // The relocated PE image has an independent copy of its data/BSS.
+  // gVmxHostBlock was populated after the byte-copy/relocation above,
+  // so publish it explicitly before any relocated VM-exit can read it.
+  {
+    VMX_HOST_BLOCK  *RelocatedBlock;
+
+    RelocatedBlock = (VMX_HOST_BLOCK *)VmxHostGetRelocatedSymbol (
+                                         (UINTN)&gVmxHostBlock);
+    if (RelocatedBlock != &gVmxHostBlock) {
+      CopyMem (RelocatedBlock, &gVmxHostBlock, sizeof (gVmxHostBlock));
+    }
+  }
+
+  return EFI_SUCCESS;
+}
+
+// -------------------------------------------------------------------
+// VmxHostSyncState
+//
+// The relocated PE image has its own data/BSS copy.  VMX contexts are
+// initialized after VmxHostPrepare(), so the original gVmxContext[] must
+// be copied into the relocated image once allocation has populated its
+// runtime arena pointers.  VM-exit code running from the relocated image
+// references the relocated instance, not the original DXE instance.
+// Keep allocator/image metadata coherent in the relocated runtime image.
+// The allocator is used during DXE from the original image, while the S3
+// path may later execute the same code from the relocated image.
+STATIC
+VOID
+VmxHostSyncRuntimeMetadata (
+  VOID
+  )
+{
+#define SYNC_RELOCATED_SCALAR(Variable) \
+  CopyMem ((VOID *)VmxHostGetRelocatedSymbol ((UINTN)&(Variable)), \
+           &(Variable), sizeof (Variable))
+  if (mRelocatedImageBase == 0) {
+    return;
+  }
+  // Snapshot the bump pointer while no allocator can mutate it.
+  while (InterlockedCompareExchange32 (&mHostArenaLock, 0, 1) != 0) {
+  }
+  SYNC_RELOCATED_SCALAR (mOriginalImageBase);
+  SYNC_RELOCATED_SCALAR (mOriginalImageSize);
+  SYNC_RELOCATED_SCALAR (mRelocatedImageBase);
+  SYNC_RELOCATED_SCALAR (mRelocatedImageSize);
+  SYNC_RELOCATED_SCALAR (mHostArenaBase);
+  SYNC_RELOCATED_SCALAR (mHostArenaSize);
+  SYNC_RELOCATED_SCALAR (mHostArenaNextOff);
+  CopyMem ((VOID *)VmxHostGetRelocatedSymbol ((UINTN)&gVmxHostGdtr),
+           &gVmxHostGdtr, sizeof (gVmxHostGdtr));
+  CopyMem ((VOID *)VmxHostGetRelocatedSymbol ((UINTN)&gVmxHostIdtr),
+           &gVmxHostIdtr, sizeof (gVmxHostIdtr));
+  InterlockedExchange32 (&mHostArenaLock, 0);
+  {
+    UINT32  Unlocked;
+    Unlocked = 0;
+    CopyMem ((VOID *)VmxHostGetRelocatedSymbol ((UINTN)&mHostArenaLock),
+             &Unlocked, sizeof (Unlocked));
+  }
+#undef SYNC_RELOCATED_SCALAR
+}
+
+// -------------------------------------------------------------------
+VOID
+VmxHostSyncCpuState (
+  IN UINTN  CpuIndex
+  )
+{
+  VMX_CPU_CONTEXT  *RelocatedContext;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU || mRelocatedImageBase == 0) {
+    return;
+  }
+
+  VmxHostSyncRuntimeMetadata ();
+  RelocatedContext = (VMX_CPU_CONTEXT *)VmxHostGetRelocatedSymbol (
+                                          (UINTN)&gVmxContext[CpuIndex]);
+  if (RelocatedContext == NULL || RelocatedContext == &gVmxContext[CpuIndex]) {
+    return;
+  }
+
+  // Refresh shared host metadata as well as this CPU's slot.  The
+  // metadata is immutable after VmxHostPrepare(), but copying it here
+  // makes the publication order explicit before the CPU can VMLAUNCH.
+  {
+    VMX_HOST_BLOCK  *RelocatedBlock;
+
+    RelocatedBlock = (VMX_HOST_BLOCK *)VmxHostGetRelocatedSymbol (
+                                         (UINTN)&gVmxHostBlock);
+    if (RelocatedBlock != &gVmxHostBlock) {
+      CopyMem (RelocatedBlock, &gVmxHostBlock, sizeof (gVmxHostBlock));
+    }
+  }
+
+  // Copy only this CPU's slot.  A whole-array copy after another AP has
+  // entered non-root could overwrite state that the relocated VM-exit
+  // handler has since updated for that already-running AP.
+  CopyMem (RelocatedContext, &gVmxContext[CpuIndex], sizeof (*RelocatedContext));
+}
+
+VOID
+VmxHostSyncState (
+  VOID
+  )
+{
+  UINTN  CpuIndex;
+
+  // Reserved for pre-launch/S3 transitions when no vCPU is concurrently
+  // running.  The normal startup path uses VmxHostSyncCpuState() from
+  // VmxInitializeForCpu() immediately before that CPU's VMLAUNCH.
+  for (CpuIndex = 0; CpuIndex < SSE42HV_MAX_VCPU; CpuIndex++) {
+    VmxHostSyncCpuState (CpuIndex);
+  }
+}
+
+// -------------------------------------------------------------------
+// VmxHostNotifyExitBootServices
+//
+// Called from the ExitBootServices notification.  Records the
+// transition so any future teardown path knows it must not touch gBS.
+// The VM-exit path itself is already self-contained in the relocated
+// image and uses only raw port I/O for serial logging, so it needs
+// no boot services.
+// -------------------------------------------------------------------
+VOID
+VmxHostNotifyExitBootServices (
+  VOID
+  )
+{
+  mExitBootServicesSeen = TRUE;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] VmxHost: ExitBootServices seen — exit path runs from "
+          "relocated image at 0x%lx\n", (UINT64)mRelocatedImageBase));
+}
+
+// -------------------------------------------------------------------
+// VmxHostTeardown
+//
+// Release the host block.  Only called from the driver-load failure
+// path in DxeMain.c; never called after ExitBootServices (the OS owns
+// the memory map by then and we cannot call FreePages).
+// -------------------------------------------------------------------
+VOID
+VmxHostTeardown (
+  VOID
+  )
+{
+  if (mRelocatedImageBase != 0) {
+    gBS->FreePages (mRelocatedImageBase, EFI_SIZE_TO_PAGES (mRelocatedImageSize));
+    mRelocatedImageBase = 0;
+    mRelocatedImageSize = 0;
+  }
+  if (mHostArenaBase != 0) {
+    gBS->FreePages (mHostArenaBase, EFI_SIZE_TO_PAGES (mHostArenaSize));
+    mHostArenaBase = 0;
+    mHostArenaSize = 0;
+    mHostArenaNextOff = 0;
+  }
+}

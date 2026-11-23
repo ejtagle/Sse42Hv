@@ -1,0 +1,572 @@
+/** @file
+  Internal shared types used across the SSE4.2 hypervisor.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#ifndef __SSE42HV_INTERNAL_H__
+#define __SSE42HV_INTERNAL_H__
+
+#include <Uefi.h>
+#include <Protocol/MpService.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include "Vmx.h"
+
+///
+/// Per-CPU guest context.  Each logical processor that we virtualize
+/// (BSP + every AP we bring up) gets one of these.  Sized for the
+/// Windows 11 25H2 ceiling of 64 logical processors per group.
+///
+#define SSE42HV_MAX_VCPU  64
+
+///
+/// C5 (v0.25.8): VMCS MSR-load/store list entry (SDM Vol 3 §24.7).
+/// Each entry is a 16-byte {MSR index, value} pair.  The list is
+/// page-aligned and 4 KiB is plenty for the ~10 guest-state MSRs we
+/// need to save/restore (FS_BASE, GS_BASE, KERNEL_GS_BASE, STAR,
+/// LSTAR, CSTAR, SFMASK, SYSENTER_CS/ESP/EIP, TSC_AUX).
+///
+/// EFER is handled by the dedicated control trio, NOT by these lists.
+///
+typedef struct {
+  UINT32  MsrIndex;
+  UINT32  Reserved;
+  UINT64  MsrValue;
+} VMCS_MSR_ENTRY;
+
+typedef struct {
+  ///
+  /// Physical address of the VMXON region.
+  ///
+  UINT64                VmxonRegionPhys;
+  VOID                  *VmxonRegion;
+
+  ///
+  /// Physical address of the VMCS.
+  ///
+  UINT64                VmcsPhys;
+  VOID                  *Vmcs;
+
+  ///
+  /// Saved host RFLAGS / CR state we restore on teardown.
+  ///
+  UINTN                 SavedCr0;
+  UINTN                 SavedCr4;
+  UINTN                 SavedRflags;
+
+  ///
+  /// Bitmaps used by the VMCS (I/O bitmaps, MSR bitmap).  4 KiB each.
+  ///
+  UINT8                 *MsrBitmap;
+  UINT8                 *IoBitmapA;
+  UINT8                 *IoBitmapB;
+
+  ///
+  /// C5 (v0.25.8): VMCS MSR auto-load/store lists.  Each entry is a
+  /// {UINT64 MsrAddr; UINT64 Data;} pair (SDM Vol 3 §24.7 / §26.6).
+  ///
+  ///   MsrExitStore  — on every VM-exit the CPU writes the current
+  ///                   (guest) value of each listed MSR into this list.
+  ///   MsrExitLoad   — on every VM-exit the CPU loads each listed MSR
+  ///                   from this list into the host (restoring host
+  ///                   values the guest may have clobbered).
+  ///   MsrEntryLoad  — on every VM-entry the CPU loads each listed MSR
+  ///                   from this list into the guest (restoring the
+  ///                   guest values saved at the last VM-exit).
+  ///
+  /// Without these lists, a pass-through WRMSR to FS_BASE / GS_BASE /
+  /// KERNEL_GS_BASE / STAR / LSTAR / etc. mutates the HOST MSR directly,
+  /// corrupting host segment state and crashing the host on the next
+  /// VM-exit.  The lists make save/restore automatic.
+  ///
+  /// EFER is deliberately NOT in these lists — it is handled by the
+  /// dedicated VM_ENTRY_LOAD_IA32_EFER / VM_EXIT_SAVE_IA32_EFER /
+  /// VM_EXIT_LOAD_IA32_EFER control trio (see VmxSetupVmcsControls).
+  ///
+  VMCS_MSR_ENTRY       *MsrExitStore;
+  VMCS_MSR_ENTRY       *MsrExitLoad;
+  VMCS_MSR_ENTRY       *MsrEntryLoad;
+  UINT32                MsrListCount;   ///< same count for all three lists
+
+  ///
+  /// Host stack used during VM-exit.  Pre-allocated so the exit handler
+  /// has a known-good stack to spill onto.
+  ///
+  UINT8                 *HostStack;
+  UINTN                 HostStackTop;
+
+  ///
+  /// Active flag.
+  ///
+  BOOLEAN               VmxOn;
+
+  ///
+  /// WAIT-FOR-SIPI state machine for this logical CPU.
+  ///
+  /// The OS wakes an AP by sending INIT, then a SIPI (Startup-IPI),
+  /// then usually a second SIPI.  Each of those exits to our
+  /// dispatcher (reasons 3 and 4).  After the first INIT we put the
+  /// AP into WAIT-FOR-SIPI (GUEST_ACTIVITY_STATE = 3); the first SIPI
+  /// then transitions the AP to active and sets CS:RIP from the SIPI
+  /// vector.  We track the pending state in these two fields so the
+  /// dispatcher does not need per-exit bookkeeping in the VMCS itself.
+  ///
+  BOOLEAN               WaitForSipi;     ///< TRUE between INIT and first SIPI
+  UINT8                 SipiVector;      ///< Vector from the most recent SIPI
+
+  // -------------------------------------------------------------------
+  // ACPI sleep-state fields (AcpiSleep.c publishes; HandleIoInstruction,
+  // DxeMain.c self-test, and S3Resume.c consume).  These were referenced
+  // from 4 files but were missing from the struct — added so the driver
+  // actually links and the S3 entry/refusal logic compiles.
+  // -------------------------------------------------------------------
+  UINT16                Pm1aCntPort;       ///< FADT PM1a_CNT I/O port (0xB004 on Bochs/OVMF, 0x0604 default)
+  UINT8                 S3SlpTyp;           ///< \_S3 SLP_TYP value learned from the DSDT
+  BOOLEAN               S3SlpTypValid;      ///< TRUE once mS3SlpTyp was parsed
+  UINT8                 S5SlpTyp;           ///< \_S5 SLP_TYP value
+  BOOLEAN               S5SlpTypValid;
+  BOOLEAN               S3Armed;            ///< TRUE: dispatch hook armed -> real S3 works.  FALSE: \_S3 removed + S3 writes refused.
+  ///
+  /// S3 resume path (S3Resume.c) bookkeeping.  Each AP gets a park
+  /// slot inside a single <64 KiB reserved page; the S3VmxReArm
+  /// callback INIT-SIPI-SIPIs every AP to its slot so the APs come
+  /// back under VMX before the OS wake vector runs.
+  ///
+  UINT32                ApicId;             ///< xAPIC ID of this logical CPU (from CPUID(1) EBX[31:24])
+  UINT64                ParkVmcsPhys;       ///< Physical address of this CPU's park VMCS (or 0)
+  UINT64                ParkSlotAddr;       ///< Physical address of this CPU's 256-byte park slot (or 0)
+  UINT64                ParkFlagAddr;       ///< Physical address of the byte the park guest writes 1 to
+  UINTN                 S3NumCpus;          ///< Copy of NumCpus at driver entry (S3 path can't query MP services)
+  BOOLEAN               ParkRequested;      ///< BSP asked this AP to park before an S3 suspend
+
+  // -------------------------------------------------------------------
+  // Batch D (v0.25.10): per-CPU guest MSR shadows.
+  //
+  // The syscall / segment / control MSRs (EFER, STAR, LSTAR, CSTAR,
+  // FMASK, SYSENTER_CS/ESP/EIP, FS_BASE, GS_BASE, KERNEL_GS_BASE,
+  // TSC_ADJUST, DEBUGCTL) are NO LONGER pass-through.  A guest WRMSR
+  // to any of these used to mutate the host's syscall entry point /
+  // segment bases directly, corrupting the host on the next VM-exit.
+  //
+  // These MSRs now trap (their MSR-bitmap bits are SET in
+  // MsrBitmapSetup) and HandleMsrRead/Write route them through these
+  // per-CPU shadows.  The VMCS already has guest-state fields for
+  // EFER, FS_BASE, GS_BASE, SYSENTER_*; the shadow is the source of
+  // truth that gets written to the VMCS field at VM-entry.
+  // -------------------------------------------------------------------
+  UINT64                GuestEfer;           ///< shadow of IA32_EFER
+  UINT64                GuestStar;           ///< shadow of IA32_STAR
+  UINT64                GuestLstar;          ///< shadow of IA32_LSTAR
+  UINT64                GuestCstar;          ///< shadow of IA32_CSTAR
+  UINT64                GuestFmask;          ///< shadow of IA32_FMASK
+  UINT64                GuestSysenterCs;    ///< shadow of IA32_SYSENTER_CS
+  UINT64                GuestSysenterEsp;   ///< shadow of IA32_SYSENTER_ESP
+  UINT64                GuestSysenterEip;   ///< shadow of IA32_SYSENTER_EIP
+  UINT64                GuestFsBase;         ///< shadow of IA32_FS_BASE
+  UINT64                GuestGsBase;         ///< shadow of IA32_GS_BASE
+  UINT64                GuestKernelGsBase;  ///< shadow of IA32_KERNEL_GS_BASE
+  UINT64                GuestTscAdjust;     ///< shadow of IA32_TSC_ADJUST
+  UINT64                GuestDebugCtl;      ///< shadow of IA32_DEBUGCTL
+} VMX_CPU_CONTEXT;
+
+extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
+
+//
+// ASM helpers — implemented in VmxAsm.S / VmxAsm.asm.  These return
+// standard VMX instruction error codes (0 = success).
+//
+UINT32
+AsmVmxon (
+  UINT64  RegionPhys
+  );
+
+UINT32
+AsmVmxoff (
+  VOID
+  );
+
+UINT32
+AsmVmptrld (
+  UINT64  VmcsPhys
+  );
+
+UINT32
+AsmVmptrst (
+  UINT64  *VmcsPhysPtr
+  );
+
+UINT32
+AsmVmclear (
+  UINT64  VmcsPhys
+  );
+
+UINT32
+AsmVmlaunch (
+  VOID
+  );
+
+UINT32
+AsmVmresume (
+  VOID
+  );
+
+UINT32
+AsmVmread (
+  UINT64  Field,
+  UINT64  *Value
+  );
+
+UINT32
+AsmVmwrite (
+  UINT64  Field,
+  UINT64  Value
+  );
+
+UINT32
+AsmVmfunc (
+  UINT32  EptpIndex
+  );
+
+//
+// AsmVmxLaunchTrampoline: capture caller's RIP/RSP/RFLAGS and pass
+// them to VmxLaunchGuestForCpu as SysV ABI register arguments
+// (rdi=CpuIndex, rsi=GuestRip, rdx=GuestRsp, rcx=GuestRflags).
+// On a successful VMLAUNCH this does not return.  Implemented in
+// VmxAsm.S.  CpuIndex is passed in RDI per the SysV ABI.
+//
+// NOTE: the captured values used to flow through the gLaunchRip /
+// gLaunchRsp / gLaunchRflags BSS arrays, but the `movabs $sym`
+// accesses (driver built with -mcmodel=large without -fpie) emitted
+// IMAGE_REL_BASED_DIR64 relocations the PE loader did not apply
+// reliably inside Bochs's OVMF — the writes landed at the wrong
+// address and VmxLaunchGuestForCpu saw CpuIndex=garbage.  Passing
+// them as register args removes every absolute reference from the
+// launch path.
+//
+// NOTE: NO EFIAPI on this prototype.  Every other Asm* wrapper in
+// this file (AsmVmxon, AsmVmptrld, AsmVmclear, AsmVmread, AsmVmwrite,
+// AsmVmlaunch) is also declared without EFIAPI — they're implemented
+// in VmxAsm.S using the SysV ABI (rdi/rsi/rdx/rcx/r8/r9 register
+// order, RSP%16 == 8 at entry, RAX return).  EFIAPI on X64 GCC maps
+// to __attribute__((ms_abi)), which uses the Microsoft x64 calling
+// convention (rcx/rdx/r8/r9, RSP%16 == 8 at entry, shadow space);
+// since the asm doesn't follow MS ABI, the prototype must not
+// promise it.  Mismatched ABI here was the v0.22.2 root cause:
+// the caller (built as EFIAPI) put CpuIndex in RCX; the trampoline
+// (built as SysV) read it from RDI — so RDI held garbage and
+// VmxLaunchGuestForCpu returned EFI_INVALID_PARAMETER on every
+// launch, defeating the BSP's entry into VMX non-root mode.
+//
+EFI_STATUS
+AsmVmxLaunchTrampoline (
+  UINTN  CpuIndex
+  );
+
+//
+// Higher-level helpers.
+//
+// VmxInitialize / VmxLaunchGuest operate on the BSP (CPU index 0) and
+// are kept for the existing call sites.  The *ForCpu variants are the
+// parameterized cores: pass the logical-CPU index of the processor
+// being brought up (0 = BSP, 1..N-1 = APs).  The index selects the
+// slot in gVmxContext[] and is also the index the VM-exit trampoline
+// computes via CPUID leaf 0xB to find this CPU's gGuest slot.
+//
+EFI_STATUS
+VmxInitialize (
+  VOID
+  );
+
+EFI_STATUS
+VmxInitializeForCpu (
+  UINTN  CpuIndex
+  );
+
+EFI_STATUS
+VmxTeardown (
+  VOID
+  );
+
+//
+// H1 (v0.25.9): per-CPU teardown core.  Frees the allocations for the
+// given CPU index; when IssueVmxOff is TRUE (called on the CPU itself)
+// also issues VMXOFF + CR4 restore.  Used by the AP bring-up sweep to
+// release stale VMX state on APs that initialised but failed to launch.
+//
+EFI_STATUS
+VmxTeardownCpu (
+  UINTN    CpuIndex,
+  BOOLEAN  IssueVmxOff
+  );
+
+VOID
+VmxSetGuestEfer (
+  IN VMX_CPU_CONTEXT  *Ctx,
+  IN UINT64            Efer
+  );
+
+VOID
+VmxEnableEferMsrLists (
+  IN VMX_CPU_CONTEXT  *Ctx
+  );
+
+EFI_STATUS
+VmxLaunchGuest (
+  VOID
+  );
+
+EFI_STATUS
+VmxLaunchGuestForCpu (
+  UINTN  CpuIndex,
+  UINTN  GuestRip,
+  UINTN  GuestRsp,
+  UINTN  GuestRflags
+  );
+
+//
+// VMCS setup helpers — non-static because S3Resume.c's park-VMCS path
+// calls them.  Defined in Vmx.c.
+//
+EFI_STATUS
+VmxSetupVmcsHost (
+  VMX_CPU_CONTEXT  *Ctx
+  );
+
+EFI_STATUS
+VmxSetupVmcsControls (
+  VMX_CPU_CONTEXT  *Ctx
+  );
+
+//
+// Return the logical-CPU index of the caller (0 = BSP).  Tries CPUID
+// leaf 0xB (x2APIC ID / extended topology, Nehalem+) first; on CPUs
+// that do NOT enumerate leaf 0xB — which includes Wolfdale and every
+// other pre-Nehalem Core 2 — falls back to the 8-bit initial APIC ID
+// in CPUID(1) EBX[31:24].  Both lookups hit the same
+// mApicIdToCpuIndex[] table, so the fallback is transparent to every
+// caller.  Safe in VMX root; does not require a per-CPU GS base.
+//
+// CRITICAL: the previous implementation returned 0 whenever leaf 0xB
+// was missing.  On a Wolfdale (the actual target hardware) every AP
+// exit therefore resolved to BSP index 0 and spilled into gGuest[0],
+// corrupting the BSP's saved state.  The fallback below fixes that
+// for every OS-agnostic guest that brings up APs.
+//
+UINTN
+VmxGetCurrentCpuIndex (
+  VOID
+  );
+
+//
+// Build the APIC-ID -> CPU-index table used by VmxGetCurrentCpuIndex.
+// Call once at driver entry, after EFI_MP_SERVICES has been located.
+// Returns the number of logical processors found.  Safe to call with
+// MpServices == NULL (returns 1, treating the system as BSP-only).
+//
+UINTN
+VmxInitApicIdMap (
+  EFI_MP_SERVICES_PROTOCOL  *MpServices
+  );
+
+//
+// Per-CPU state accessed from the VM-exit trampoline (VmxExitAsm.S).
+// These are arrays indexed by the current CPU number so that each
+// CPU's exits land in its own slot and do not race with another CPU
+// handling its own exit concurrently.
+//
+//   gGuest[]           — saved GPR / XMM / RIP state per CPU
+//   gInsnBytes[][]     — diagnostic/self-test instruction scratch
+//
+// (The gLaunchRip / gLaunchRsp / gLaunchRflags globals that used to be
+// here are gone — the captured launch state now flows from
+// AsmVmxLaunchTrampoline to VmxLaunchGuestForCpu as register args.)
+//
+// The trampoline resolves the current CPU index via CPUID 0xB and
+// indexes these arrays.  See VmxExitAsm.S.
+//
+
+//
+// Wrappers around VMREAD / VMWRITE that translate VMX instruction errors
+// to EFI_STATUS.  Used everywhere else in the driver.
+//
+EFI_STATUS
+EFIAPI
+VmxWrite (
+  UINT32  Field,
+  UINTN   Value
+  );
+
+EFI_STATUS
+EFIAPI
+VmxRead (
+  UINT32  Field,
+  UINTN   *Value
+  );
+
+// -------------------------------------------------------------------
+// VmxHost.c — host-block relocation subsystem.
+//
+// The whole VM-exit path runs from a relocated image copy in
+// EfiReservedMemory so that after the OS loader calls ExitBootServices
+// Windows (or any other OS) cannot reclaim the host stack, the VMCS
+// arena, or the C dispatcher's code.  Without this, the first VM-exit
+// that fires after ExitBootServices jumps into freed boot-services
+// memory and triple-faults.
+//
+//   VmxHostPrepare  — allocate the host block, copy the driver image
+//                     into it, set up the relocated image's GDT/IDT/
+//                     stack/identity page tables, and snapshot the
+//                     APIC-ID map + gVmxContext into the copy.
+//   VmxHostSyncState — refresh the per-CPU gVmxContext snapshot in the
+//                     copy (call after any field is updated post-prepare).
+//   VmxHostNotifyExitBootServices — record the transition so no future
+//                     teardown path touches gBS after the OS owns the
+//                     machine.  No-op today except for the snapshot.
+//   VmxHostTeardown  — release the host block (driver-load failure path
+//                     only; never called after ExitBootServices).
+// -------------------------------------------------------------------
+EFI_STATUS
+VmxHostPrepare (
+  IN EFI_HANDLE  ImageHandle,
+  IN UINTN        NumCpus
+  );
+
+VOID
+VmxHostSyncState (
+  VOID
+  );
+
+VOID
+VmxHostSyncCpuState (
+  IN UINTN  CpuIndex
+  );
+
+VOID
+VmxHostNotifyExitBootServices (
+  VOID
+  );
+
+VOID
+VmxHostTeardown (
+  VOID
+  );
+
+//
+// Map an address in the original driver image to its corresponding
+// address in the relocated copy.  Returns the input unchanged before
+// VmxHostPrepare() has run or if the input is outside the image range.
+// Used by VmxSetupVmcsHost() to write the relocated VmxAsmHostEntry
+// address into VMCS HOST_RIP so VM-exits after ExitBootServices land
+// in the surviving copy.
+//
+UINTN
+VmxHostGetRelocatedSymbol (
+  IN UINTN  OriginalAddr
+  );
+
+//
+// Pointer-typed convenience wrapper around VmxHostGetRelocatedSymbol.
+// Existing call sites in S3Resume.c pass (VOID *) function pointers
+// (e.g. S3VmxReArm) through this.
+//
+VOID *
+VmxHostCopyOf (
+  IN VOID  *OriginalAddr
+  );
+
+//
+// Runtime-typed (EfiRuntimeServicesData) aligned-page allocator backed
+// by the per-CPU host arena.  Used by Vmx.c's allocation helpers so the
+// VMXON region / VMCS / bitmaps / host stack survive ExitBootServices.
+// Returns NULL on exhaustion (callers treat as fatal, same as
+// AllocateAlignedPages).
+//
+EFI_STATUS EFIAPI VmxHostReadGuestPhysical (IN VOID *Context, IN UINT64 PhysicalAddress, OUT VOID *Buffer, IN UINTN Length);
+EFI_STATUS EFIAPI VmxHostWriteGuestPhysical (IN VOID *Context, IN UINT64 PhysicalAddress, IN CONST VOID *Buffer, IN UINTN Length);
+EFI_STATUS EFIAPI VmxHostAtomicOrGuestPhysical64 (IN VOID *Context, IN UINT64 PhysicalAddress, IN UINT64 Bits);
+
+VOID *
+VmxHostAllocAlignedRuntimePages (
+  IN UINTN  Pages
+  );
+
+//
+// Short alias for VmxHostAllocAlignedRuntimePages used by S3Resume.c.
+//
+VOID *
+VmxHostAllocPages (
+  IN UINTN  Pages
+  );
+
+//
+// Translate a virtual address to its physical address by walking the current
+// page tables.  VMXON/VMCS references are physical; the firmware's mapping must
+// not be assumed to be 1:1 (see the comment on the implementation).
+//
+VOID
+S3TestTriggerS3 (
+  VOID
+  );
+
+UINT64
+VmxHostVaToPa (
+  IN VOID  *Va
+  );
+
+// -------------------------------------------------------------------
+// Host-block descriptor.  VmxHost.c populates this; S3Resume.c's
+// VmxSetupVmcsParkGuest reads it to find the identity PML4, the
+// private GDT, and the TSS that survive S3 (everything lives in
+// EfiRuntimeServicesData).
+// -------------------------------------------------------------------
+typedef struct {
+  UINT64    Pml4Phys;          ///< Identity-mapped 4-level page tables (CR3 value)
+  VOID     *GuestGdt;          ///< Private GDT (>= 0x100 bytes)
+  UINT16    GuestGdtLimit;
+  VOID     *Tss;               ///< 64-bit TSS (>= 0x68 bytes)
+  UINT16    GuestTrSelector;   ///< Selector of the TSS entry in GuestGdt
+  VOID     *Idt;               ///< Private 256-entry IDT (VMX root and S3)
+  UINT16    IdtLimit;
+  ///
+  /// IA32_VMX_MISC (MSR 0x485) bit 8, cached at VmxHostPrepare time.
+  /// Per SDM Vol. 3D §A.6, bit 8 = 1 advertises support for the
+  /// WAIT_FOR_SIPI guest activity state (value 3).  Penryn / Wolfdale
+  /// (Core 2 E8x00) has bit 8 = 0, so VM-entry with
+  /// GUEST_ACTIVITY_STATE = 3 fails the guest-state consistency
+  /// check on those parts.  HandleInit branches on this cached bit:
+  /// if set, it writes WAIT_FOR_SIPI as before; if clear, it writes
+  /// HLT (universally supported) and gates the SIPI wake off the
+  /// software WaitForSipi flag instead.  Reading the MSR once here
+  /// (rather than per-exit) avoids the cost on the INIT/SIPI hot path.
+  ///
+  BOOLEAN   VmxMiscWaitForSipiSupported;
+} VMX_HOST_BLOCK;
+
+extern VMX_HOST_BLOCK  gVmxHostBlock;
+
+//
+// Segment-access-rights encoding for an "unusable" segment.  SDM
+// §24.4.1 "segment unusable": bit 16 = 0 marks the segment unusable,
+// which tells VM-entry to skip the consistency checks on its other
+// fields.  Used for FS / GS / LDTR when the hypervisor does not
+// require them.
+//
+#define VMX_SEG_UNUSABLE  0x10000u
+
+//
+// VMX_WRITE_OR_FAIL: write a VMCS field and bugcheck on failure.  The
+// park-guest setup path in S3Resume.c uses this because every write
+// there is required for VM-entry consistency — a fail is fatal.
+//
+#define VMX_WRITE_OR_FAIL(Field, Value)                                    \
+  do {                                                                     \
+    if (EFI_ERROR (VmxWrite ((Field), (UINTN)(Value)))) {                   \
+      DEBUG ((DEBUG_ERROR,                                                  \
+              "[Sse42Hv] VMWRITE fail field=0x%x at %a:%d\n",               \
+              (UINT32)(Field), __FILE__, __LINE__));                        \
+      CpuDeadLoop ();                                                       \
+    }                                                                       \
+  } while (0)
+
+#endif // __SSE42HV_INTERNAL_H__

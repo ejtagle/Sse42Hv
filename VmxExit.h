@@ -1,0 +1,107 @@
+/** @file
+  VM-exit handler prototypes for the SSE4.2 hypervisor.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#ifndef __VMX_EXIT_H__
+#define __VMX_EXIT_H__
+
+#include <Uefi.h>
+#include "Internal.h"
+#include "Emulator.h"
+
+//
+// The C-level entry the assembly trampoline calls.  Receives a pointer
+// to the saved guest GPR / XMM state on the host stack (which is the
+// same as &gGuest) and returns the next action for the trampoline:
+//
+//   EXIT_ACTION_RESUME  -> VMRESUME the guest.
+//   EXIT_ACTION_HALT     -> CpuDeadLoop (unrecoverable).
+//
+typedef enum {
+  ExitActionResume = 0,
+  ExitActionHalt    = 1,
+} EXIT_ACTION;
+
+EXIT_ACTION
+EFIAPI
+VmxExitDispatch (
+  GUEST_CPU_STATE  *Guest
+  );
+
+EFI_STATUS
+EFIAPI
+VmxPrepareGuestEntryMode (
+  VOID
+  );
+
+//
+// The host-side entry symbol referenced by the VMCS HOST_RIP field.
+// Implemented in VmxExitAsm.S; does the GPR/XMM spill, fetches the
+// 16-byte instruction stream at guest RIP, calls VmxExitDispatch, then
+// VMRESUMEs.
+//
+VOID
+VmxAsmHostEntry (
+  VOID
+  );
+
+//
+// 16-byte instruction stream filled in by the trampoline before
+// calling the C dispatcher.  Per-CPU: one 16-byte buffer per logical
+// CPU, indexed by VmxGetCurrentCpuIndex().  Referenced as extern in
+// Emulator.c.
+//
+extern UINT8  gInsnBytes[SSE42HV_MAX_VCPU][16];
+
+//
+// NOTE: the gLaunchRip / gLaunchRsp / gLaunchRflags globals that used
+// to be declared here have been removed.  The captured launch state
+// now flows from AsmVmxLaunchTrampoline (VmxAsm.S) to VmxLaunchGuestForCpu
+// (Vmx.c) as SysV ABI register arguments (rsi/rdx/rcx), eliminating the
+// IMAGE_REL_BASED_DIR64 relocation that the PE loader was not applying
+// reliably under Bochs's OVMF.  See VmxAsm.S and VmxLaunchGuestForCpu
+// in Vmx.c.
+//
+
+//
+// VM-exit reason 30 (I/O instruction).  Decodes the exit qualification
+// (SDM Vol. 3C §27.2.1, Table 27-5):
+//
+//   bits 31:16  I/O port
+//   bits  4:0   operand size (1/2/4 bytes)
+//   bit   3     direction (0 = OUT, 1 = IN)
+//   bit   5     REP prefix present
+//   bit   6     STR/INS / LODS / STOS form
+//
+// Forwards the access to the real hardware EXCEPT when the port is the
+// FADT PM1a_CNT (power-management control) port and the write carries
+// an SLP_TYP value the ACPI scan learned.  In that case the handler
+// enforces the S3 policy:
+//
+//   * S3 DISARMED (default): refuse the S3-typed write (drop it, do
+//     NOT propagate to hardware, advance RIP, VMRESUME).  This keeps
+//     the OS from suspending into a path that would wake on bare
+//     metal where every emulated instruction would #UD.
+//
+//   * S3 ARMED (v0.19.0 dispatch hook installed): perform the clean
+//     VMX teardown (park APs, VMXOFF the BSP, clear CR4.VMXE) BEFORE
+//     the real OUT — so the machine genuinely suspends — then the
+//     firmware's boot script re-arms the hypervisor before the wake
+//     vector on resume.
+//
+EXIT_ACTION
+HandleIoInstruction (
+  VOID
+  );
+
+// Called by the VM-exit assembly trampoline immediately before VMRESUME.
+EFI_STATUS
+EFIAPI
+VmxPrepareGuestEntryMode (
+  VOID
+  );
+
+#endif // __VMX_EXIT_H__

@@ -1,0 +1,120 @@
+## @file
+#  SSE4.2 Hypervisor DXE Driver --- module description.
+##
+#  Copyright (c) 2024, Z.ai. All rights reserved.<BR>
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = Sse42HvDxe
+  FILE_GUID                      = 2B7D9A3E-5C41-4F08-9A22-1B2C3D4E5F6A
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.25.10
+  ENTRY_POINT                    = Sse42HvDxeEntry
+
+  #
+  # X64 only.  The driver runs inline asm that Microsoft's x64 compiler does
+  # not support (see BUILD.md), and Windows 11 25H2 on this platform is
+  # 64-bit, so the supported toolchain is CLANGPDB/GCC for X64.  Without
+  # this line EDK2 tries IA32 and EBC as well and fails in the assembler.
+  #
+  SUPPORTED_ARCHITECTURES        = X64
+
+  #
+  # UEFI driver model: pure DXE runtime driver, no DriverBinding. We use
+  # DXE_DRIVER (not DXE_RUNTIME_DRIVER) because we must run before the
+  # OS loader and we are not a runtime service provider.
+  #
+
+[Sources]
+  DxeMain.c
+  Vmx.c
+  VmxHost.c
+  VmxExit.c
+  GuestMemory.c
+  Emulator.c
+  EmulatorCrypto.c
+  EmulatorKAT.c
+  Cpuid.c
+  Xsave.c
+  Msr.c
+  Sipi.c
+  AcpiSleep.c
+  Apic.c
+  MadtX2Apic.c
+  S3Resume.c
+# VMX asm comes in two ABI flavours; a preprocessor guard makes exactly one
+# of them emit code (MS x64 -> VmxAsm_ms.S, SysV AMD64 -> VmxAsm_sysv.S).
+
+  VmxAsm_ms.S
+  VmxAsm_sysv.S
+  VmxExitAsm.S
+  VmxAsm.asm
+
+[Sources.IA32]
+  # Not supported --- Core 2 Duo is x86-64 capable and Windows 11 25H2 is
+  # 64-bit only. Keep the file list identical so build -a X64 works.
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  UefiCpuPkg/UefiCpuPkg.dec
+  Sse42Hv/Sse42HvDxe/Sse42HvDxe.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  DebugLib
+  BaseLib
+  BaseMemoryLib
+  PrintLib
+  MemoryAllocationLib
+  UefiLib
+  IoLib
+  TimerLib
+  LocalApicLib
+  CpuLib
+  SynchronizationLib
+  SerialPortLib
+
+[Protocols]
+  gSse42HvProtocolGuid                           ## PRODUCES
+  gEfiMpServiceProtocolGuid                       ## CONSUMES
+  gEfiCpuArchProtocolGuid                         ## CONSUMES
+  gEfiS3SaveStateProtocolGuid                     ## CONSUMES (S3 dispatch)
+  gEfiRngProtocolGuid                             ## CONSUMES (C2: DRBG seeding)
+
+[Guids]
+  gEfiEventExitBootServicesGuid                   ## CONSUMES (event)
+  gEfiEventReadyToBootGuid                        ## CONSUMES (event)
+  gEfiAcpi20TableGuid                             ## CONSUMES (config table)
+  gEfiAcpi10TableGuid                             ## CONSUMES (config table)
+
+[FeaturePcd]
+  gSse42HvTokenSpaceGuid.PcdSse42HvVerbose
+  gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable
+  gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices
+gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3
+gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot
+
+[FixedPcd]
+  gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort
+
+[Depex]
+  #
+  # We need the CPU arch protocol (so CPUID / MSR access works), the MP
+  # services protocol (so we know how many LPs we have to deal with),
+  # and the standard boot services table. We deliberately do NOT depend
+  # on any TimerArch or WatchdogTimerArch: we are below them.
+  #
+gEfiCpuArchProtocolGuid
+
+[BuildOptions]
+  #
+  # Root-mode C code must not consume the guest's SIMD register file.  This is
+  # a property of the driver, so it lives here rather than in a platform DSC.
+  #
+  CLANGPDB:*_*_X64_CC_FLAGS = -mno-sse -mno-mmx

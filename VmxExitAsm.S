@@ -1,0 +1,543 @@
+#/// @file
+#  VM-exit trampoline.
+#/
+#/  CALLING CONVENTION (audited): this file hardcodes the Microsoft x64
+#/  convention for the two C functions it calls -
+#/
+#/      VmxExitDispatch(GUEST_CPU_STATE *)     first arg in RCX
+#/      VmxPrepareGuestEntryMode(VOID)         no args
+#/
+#/  That is correct on *every* toolchain because both are declared EFIAPI,
+#/  and EDK2 defines EFIAPI as __attribute__((ms_abi)) for GCC and clang
+#/  alike.  It also reserves the 32-byte home area those calls require and
+#/  preserves R11 (volatile in both ABIs) across them by pushing it.
+#/
+#/  This is why, unlike the VMX intrinsics in VmxAsm_ms.S / VmxAsm_sysv.S,
+#/  this file needs NO per-ABI variant: it never calls a function whose
+#/  convention follows the *compiler default*.
+#/
+#/  IMPORTANT: if either callee ever loses its EFIAPI annotation it becomes
+#/  a default-convention function and this file becomes wrong on SysV
+#/  toolchains.  Keep the EFIAPI on those two prototypes.
+#/
+#/  VmxAsmHostEntry is the value loaded into HOST_RIP.  When the CPU
+#/  delivers a VM-exit it loads host CS/SS/RSP/RIP and jumps to our
+#/  trampoline.  We:
+#/
+#/     1. spill GPRs (RAX..R15) and XMM0..XMM15 into this CPU's gGuest slot;
+#/     2. call VmxExitDispatch(this CPU's GUEST_CPU_STATE pointer);
+#/        the emulator fetches guest instructions through the page walker.
+#/     4. depending on the returned EXIT_ACTION, either VMRESUME or
+#/        CpuDeadLoop.
+#/
+#/  The guest GPR state at exit time is in the host registers, except
+#/  RAX/RSP which the CPU replaced with host values.  We recover the
+#/  guest RIP/RSP/RFLAGS by reading the VMCS fields directly.
+#/
+#  Copyright (c) 2024, Z.ai. All rights reserved.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#/
+
+.text
+
+# ASM_PFX macro (matches EDK II convention).
+#ifndef ASM_PFX
+#define ASM_PFX(x) _##x
+#endif
+
+# -----------------------------------------------------------------------------
+# externs into the C side.
+# -----------------------------------------------------------------------------
+ASM_GLOBAL ASM_PFX(gGuest)
+ASM_GLOBAL ASM_PFX(VmxExitDispatch)
+ASM_GLOBAL ASM_PFX(VmxPrepareGuestEntryMode)
+ASM_GLOBAL ASM_PFX(gVmxHostGdtr)
+ASM_GLOBAL ASM_PFX(gVmxHostIdtr)
+
+# offsets into gGuest (must match Emulator.h GUEST_CPU_STATE).
+.set OFF_RAX,   7*8        # index 7 in the RAX..R15 array
+.set OFF_RCX,   8*8
+.set OFF_RDX,   9*8
+.set OFF_RBX,   3*8
+.set OFF_RSP,   0*8         # this slot holds OrigRsp
+.set OFF_RBP,   5*8
+.set OFF_RSI,   6*8
+.set OFF_RDI,   7*8 + 0     # actually RDI is index 7 in our layout; see below
+# For clarity we re-derive the offsets programmatically in the macro
+# below; the comments above document intent.
+
+#
+# GUEST_CPU_STATE layout (from Emulator.h):
+#   0:   R15
+#   8:   R14
+#  16:   R13
+#  24:   R12
+#  32:   R11
+#  40:   R10
+#  48:   R9
+#  56:   R8
+#  64:   Rdi
+#  72:   Rsi
+#  80:   Rbp
+#  88:   Rbx
+#  96:   Rdx
+# 104:   Rcx
+# 112:   Rax
+# 120:   OrigRsp
+# 128:   OrigRip
+# 136:   OrigRflags
+# 144:   Xmm[0..15][16]   -> 256 bytes
+#
+.set G_R15,   0
+.set G_R14,   8
+.set G_R13,   16
+.set G_R12,   24
+.set G_R11,   32
+.set G_R10,   40
+.set G_R9,    48
+.set G_R8,    56
+.set G_RDI,   64
+.set G_RSI,   72
+.set G_RBP,   80
+.set G_RBX,   88
+.set G_RDX,   96
+.set G_RCX,   104
+.set G_RAX,   112
+.set G_ORIG_RSP, 120
+.set G_ORIG_RIP, 128
+.set G_ORIG_RFLAGS, 136
+.set G_XMM0,  144
+
+# -----------------------------------------------------------------------------
+# VOID VmxAsmHostEntry(VOID)
+# -----------------------------------------------------------------------------
+ASM_GLOBAL ASM_PFX(VmxAsmHostEntry)
+ASM_PFX(VmxAsmHostEntry):
+    # VMCS host state does not restore GDTR/IDTR limits. Restore the private
+    # runtime descriptor tables before any C code or exception can run.
+    lgdt   ASM_PFX(gVmxHostGdtr)(%rip)
+    lidt   ASM_PFX(gVmxHostIdtr)(%rip)
+    #
+    # We arrive here with host RSP already pointing at HOST_RSP.  We
+    # allocate a frame and later provide the Microsoft x64 ABI's 32-byte
+    # shadow space and 16-byte call-site alignment for EFIAPI C code.
+    #
+    # Prologue frame layout (from low to high addresses):
+    #   [caller-ABI scratch]      0x00  (unused; we keep RSP 16-aligned)
+    #   [saved %r15]            -0x08
+    #   [saved %r14]            -0x10
+    #   [saved %r13]            -0x18
+    #   [saved %r12]            -0x20
+    #   [saved %rsi]            -0x28
+    #   [saved %rdi]            -0x30
+    #   [saved %rbx]            -0x38
+    #   [saved %rbp]            -0x40  (guest RBP; %rbp itself is NOT reused)
+    #   ... return address of the caller — but there is none: we got
+    #       here via VM-exit, not a CALL.  So the prologue just needs
+    #       to keep RSP 16-byte aligned for the C call.
+    #
+    # Total to discard on the resume path: 0x40 bytes (8 pushes).
+    #
+    push   %rbp
+    push   %rbx
+    push   %rdi
+    push   %rsi
+    push   %r12
+    push   %r13
+    push   %r14
+    push   %r15
+    #
+    # RSP is now 16-byte aligned modulo 8 (8 pushes = 64 bytes; if
+    # entry RSP was 16-aligned, RSP is now 8 mod 16).  Re-align for
+    # the C call by subtracting 8 more.
+    #
+    sub    $0x8, %rsp
+    #
+    # NOTE: do NOT repurpose %rbp as a frame pointer here.  %rbp still
+    # holds the GUEST's RBP at this point (the push above only saved a
+    # copy), and the spill below stores %rbp into gGuest->Rbp, which the
+    # resume path loads back into the guest.  Overwriting it with RSP
+    # destroyed a nonvolatile guest register on every VM exit — silent
+    # corruption of the interrupted function's frame.  Nothing in this
+    # stub needs a frame pointer; %r11 is the per-CPU slot pointer.
+    #
+
+    #
+    # The CPU has already clobbered RAX and RSP with host values.  We
+    # need to recover guest RAX from the VMCS so the emulator sees the
+    # guest's actual RAX.  Same for RSP.  RIP/RFLAGS we read into the
+    # gGuest slots directly.
+    #
+    # VMREAD field -> rcx.  We use the field IDs from Vmx.h directly.
+    #
+    # guest RIP = VMCS_GUEST_RIP   (encode: 0x681E)
+    # guest RSP = VMCS_GUEST_RSP   (encode: 0x681C)
+    # guest RFLAGS = VMCS_GUEST_RFLAGS  (encode: 0x6820)
+    # guest RAX  = read from GPR spill in VMCS: there is no such VMCS
+    #             field.  Instead we trust the trampoline flow: when the
+    #             guest entered VMX non-root, RAX was whatever the OS
+    #             loader had set.  The CPU does NOT change RAX on
+    #             VM-exit.  Wait — actually it DOES, because the host
+    #             RAX is loaded with the value from before VM-entry by
+    #             the architecture... no: the VMCS host-state area does
+    #             NOT contain RAX.  The host RAX is whatever was in RAX
+    #             when VM-entry happened, which IS the guest RAX at exit
+    #             time.
+    #
+    # So at entry to VmxAsmHostEntry, RAX holds the guest's RAX.  Same
+    # for RCX, RDX, R8..R11, RBX, RBP, RDI, RSI, R12..R15.  Only RSP is
+    # replaced (host RSP).
+    #
+    # Therefore: spill everything we have to gGuest, then read RSP/RIP/
+    # RFLAGS from the VMCS.
+    #
+    #
+    # IMPORTANT: at VM-exit the CPU preserves all GPRs *except* RSP,
+    # which is loaded with the host RSP from the VMCS host-state area.
+    # So at entry to this trampoline, every register we see here (RAX,
+    # RBX, RCX, ..., R15) holds the guest's value at the moment of
+    # exit.  Only RSP has been swapped.
+    #
+    # Therefore: spill every GPR to gGuest BEFORE we touch any scratch
+    # register we plan to reuse.  We use R11 as our scratch pointer
+    # into gGuest because R11 is caller-saved in the System V x86-64
+    # ABI — we will restore it from gGuest on the way out anyway.
+    #
+    # (Previous version used RBX as the scratch pointer, which
+    # clobbered the guest's RBX before it could be spilled.  That was
+    # fine for SSE4.2 emulation but is fatal for CPUID, which writes
+    # the vendor-string low 4 bytes into EBX.)
+    #
+    #------------------------------------------------------------------
+    # Multi-CPU: resolve the current CPU index so we spill into THIS
+    # CPU's slot in gGuest[], not the BSP's.  CPUID leaf 0xB sub-leaf 1
+    # returns the x2APIC ID in EDX; we look it up in mApicIdToCpuIndex[]
+    # (a 256-byte table) to get a dense 0-based index, then scale by
+    # sizeof(GUEST_CPU_STATE) = 0x190 and add to the gGuest base.
+    #
+    # CPUID clobbers RAX, RBX, RCX, RDX.  RBX is saved by the prologue
+    # but the prologue's saved value is not what we want to spill — we
+    # want the guest's RBX, which is currently IN RBX at exit entry.
+    # So we push RAX/RBX/RCX/RDX here, run CPUID + lookup + pointer
+    # math (clobbering them freely), then pop them back so the spill
+    # below sees the original guest values.
+    #
+    # We also push R11 (guest R11) — R11 is reused as the slot-pointer
+    # scratch, so its original guest value must come from the stack at
+    # spill time.
+    #
+    # Push order matters: we push R11 *first* (so it ends up at the
+    # bottom of our 5-push block) and RAX/RBX/RCX/RDX on top.  That
+    # way the pop order is RDX, RCX, RBX, RAX (restoring guest values
+    # in LIFO), with R11 left on the stack for the spill-time pop.
+    #------------------------------------------------------------------
+    push   %r11                  # guest R11 — bottom of the 5-push block
+    push   %rax
+    push   %rbx                  # guest RBX — pop back after CPUID
+    push   %rcx
+    push   %rdx                  # top of the 5-push block
+
+    # Resolve current CPU index.  CRITICAL: Wolfdale (Penryn-45nm) and
+    # every other pre-Nehalem Core 2 do NOT enumerate CPUID leaf 0xB
+    # (it was added in Nehalem).  Without a fallback, every AP exit on
+    # a Wolfdale resolves to index 0 (BSP) and spills into gGuest[0],
+    # corrupting the BSP's saved state.  So: try leaf 0xB first; if
+    # the host max leaf < 0xB, fall back to CPUID(1) EBX[31:24] = the
+    # 8-bit initial APIC ID.  Both lookups hit the same
+    # mApicIdToCpuIndex[] table the C side built at driver entry.
+    # FIX (audit #1): select x2APIC path from CPUID.1:ECX[21], not from
+    # the max leaf.  Penryn has max leaf 0xD but leaf 0xB is all zeros.
+    mov    $0x1, %eax
+    cpuid                         # clobbers RAX, RBX, RCX, RDX
+    bt     $21, %ecx
+    jnc    .Lcpuidx_fallback      # no x2APIC -> 8-bit initial APIC ID
+
+    # CPUID.0BH sub-leaf 1: x2APIC ID is in EDX (EBX is the
+    # logical-processor count, not the APIC ID).
+    mov    $0xB, %eax
+    mov    $0x1, %ecx
+    cpuid                         # EDX = x2APIC ID
+    mov    %edx, %eax             # EAX = APIC ID
+    cmp    $0x100, %eax           # table is 256 entries
+    jae    .Lcpuidx_fallback
+
+    # Look up mApicIdToCpuIndex[APIC_ID] -> 0..63 or 0xFF (invalid).
+    movabs $ASM_PFX(mApicIdToCpuIndex), %rdx
+    movzbl (%rdx, %rax), %eax     # EAX = CPU index (or 0xFF)
+    cmp    $0xFF, %al
+    je     .Lcpuidx_fallback
+    cmp    $64, %al
+    jae    .Lhalt                 # corrupt/out-of-range CPU map: fail closed
+    jmp    .Lcpuidx_have
+
+.Lcpuidx_fallback:
+    # Wolfdale path: CPUID(1) EBX[31:24] = 8-bit initial APIC ID.
+    mov    $0x1, %eax
+    cpuid                         # EBX = ... APIC_ID[31:24] ...
+    shr    $24, %ebx
+    mov    %ebx, %eax             # EAX = 8-bit APIC ID
+    cmp    $0x100, %eax
+    jae    .Lhalt                 # invalid APIC ID: never fall back to BSP
+    movabs $ASM_PFX(mApicIdToCpuIndex), %rdx
+    movzbl (%rdx, %rax), %eax     # EAX = CPU index (or 0xFF)
+    cmp    $0xFF, %al
+    je     .Lhalt                 # never alias an unknown AP to BSP state
+    cmp    $64, %al
+    jae    .Lhalt
+    jmp    .Lcpuidx_have
+
+.Lcpuidx_have:
+    # EAX = CPU index (0..63).  Compute R11 = &gGuest[index] =
+    # gGuest + index * 0x190.  R11 is safe to clobber (guest R11 is on
+    # the host stack).
+    movabs $ASM_PFX(gGuest), %r11
+    imul   $0x190, %rax, %rax
+    add    %rax, %r11             # R11 = &gGuest[index]
+
+    # Pop the saved guest RDX/RCX/RBX/RAX.  Guest R11 stays on the
+    # host stack — the R11 spill below pops it from there into a temp.
+    pop    %rdx
+    pop    %rcx
+    pop    %rbx
+    pop    %rax
+
+    # R11 = &gGuest[index].  Guest RAX/RBX/RCX/RDX/RBP/RDI/RSI/R8-R10/
+    # R12-R15 are all back in their registers.  Guest R11 is still on
+    # the host stack; the spill of R11 below pops it from there.
+
+    mov    %rax,  G_RAX(%r11)
+    mov    %rbx,  G_RBX(%r11)
+    mov    %rcx,  G_RCX(%r11)
+    mov    %rdx,  G_RDX(%r11)
+    mov    %rbp,  G_RBP(%r11)
+    mov    %rsi,  G_RSI(%r11)
+    mov    %rdi,  G_RDI(%r11)
+    mov    %r8,   G_R8(%r11)
+    mov    %r9,   G_R9(%r11)
+    mov    %r10,  G_R10(%r11)
+    pop    %rax                  # pop the saved guest R11 into a temp
+    mov    %rax,  G_R11(%r11)    # spill guest R11 (from stack, not reg)
+    mov    %r12,  G_R12(%r11)
+    mov    %r13,  G_R13(%r11)
+    mov    %r14,  G_R14(%r11)
+    mov    %r15,  G_R15(%r11)
+
+    #
+    # VMREAD guest RIP / RSP / RFLAGS into the gGuest slots.
+    #
+    mov    $0x681E, %rax               # VMCS_GUEST_RIP
+    vmread %rax, %rcx
+    mov    %rcx, G_ORIG_RIP(%r11)
+
+    mov    $0x681C, %rax               # VMCS_GUEST_RSP
+    vmread %rax, %rcx
+    mov    %rcx, G_ORIG_RSP(%r11)
+
+    mov    $0x6820, %rax               # VMCS_GUEST_RFLAGS
+    vmread %rax, %rcx
+    mov    %rcx, G_ORIG_RFLAGS(%r11)
+
+    #
+    # FXSAVE the XMM state.  We need 512 bytes for FXSAVE but only the
+    # first 16 XMM registers are interesting.  We spill directly into
+    # gGuest.Xmm[0..7] (8 registers * 16 bytes = 128 bytes) using
+    # individual MOVDQU because FXSAVE wants 16-byte alignment of its
+    # 512-byte target and we may not have it.
+    #
+    movdqu %xmm0,  G_XMM0 + 0*16(%r11)
+    movdqu %xmm1,  G_XMM0 + 1*16(%r11)
+    movdqu %xmm2,  G_XMM0 + 2*16(%r11)
+    movdqu %xmm3,  G_XMM0 + 3*16(%r11)
+    movdqu %xmm4,  G_XMM0 + 4*16(%r11)
+    movdqu %xmm5,  G_XMM0 + 5*16(%r11)
+    movdqu %xmm6,  G_XMM0 + 6*16(%r11)
+    movdqu %xmm7,  G_XMM0 + 7*16(%r11)
+    movdqu %xmm8,  G_XMM0 + 8*16(%r11)
+    movdqu %xmm9,  G_XMM0 + 9*16(%r11)
+    movdqu %xmm10, G_XMM0 + 10*16(%r11)
+    movdqu %xmm11, G_XMM0 + 11*16(%r11)
+    movdqu %xmm12, G_XMM0 + 12*16(%r11)
+    movdqu %xmm13, G_XMM0 + 13*16(%r11)
+    movdqu %xmm14, G_XMM0 + 14*16(%r11)
+    movdqu %xmm15, G_XMM0 + 15*16(%r11)
+
+    # Instruction bytes are fetched by EmulatorEmulate() through the
+    # guest page-table walker.  Never dereference guest RIP in VMX-root
+    # assembly: guest linear addresses are not host virtual addresses.
+
+    #
+    # Call the C dispatcher.  Returns EXIT_ACTION in EAX (0 = resume,
+    # non-zero = halt).  Test it BEFORE restoring any guest register,
+    # because the restore will clobber EAX with the guest's RAX.
+    #
+    # R11 still holds &gGuest[index] from the entry CPUID block — pass
+    # it as the dispatcher argument (the per-CPU slot).
+    #
+    #
+    # Call the C dispatcher.  Returns EXIT_ACTION in EAX (0 = resume,
+    # non-zero = halt).  Test it BEFORE restoring any guest register,
+    # because the restore will clobber EAX with the guest's RAX.
+    #
+    # R11 still holds &gGuest[index] from the entry CPUID block — pass
+    # it as the dispatcher argument (the per-CPU slot).
+    #
+    # CALLING CONVENTION: VmxExitDispatch is declared EFIAPI, which on
+    # GCC/Linux expands to __attribute__((ms_abi)).  The MS x64 ABI
+    # passes the first integer arg in RCX (NOT RDI as in SysV).  The
+    # previous code did `mov %r11, %rdi` — a SysV call — so the
+    # dispatcher read its `Guest` parameter from RCX (garbage), the
+    # NULL check fired, and the dispatcher returned ExitActionHalt
+    # immediately.  This was the v0.23.1 "guest halts after banner"
+    # bug.  Pass the slot pointer in RCX to match EFIAPI.
+    #
+    # Keep the per-CPU slot pointer local across EFIAPI.  A global
+    # current-state pointer races when two vCPUs exit concurrently.
+    # The 32-byte home area is required by the Microsoft x64 ABI.
+    push   %r11
+    sub    $0x20, %rsp
+    mov    %r11, %rcx
+    call   ASM_PFX(VmxExitDispatch)
+    add    $0x20, %rsp
+    pop    %r11
+    test   %eax, %eax
+    jnz    .Lhalt
+
+    # EFER is saved on VM-exit and loaded on VM-entry.  Recompute the
+    # IA32e guest-mode entry control from the saved guest EFER.LMA so
+    # a SIPI-launched 32-bit AP can later transition into long mode.
+    push   %r11
+    sub    $0x20, %rsp
+    call   ASM_PFX(VmxPrepareGuestEntryMode)
+    add    $0x20, %rsp
+    pop    %r11
+    test   %eax, %eax
+    jnz    .Lhalt
+
+    #
+    # Resume path.  R11 still holds this CPU's state slot.  Restore all
+    # sixteen XMM registers before VMRESUME.
+    #
+    movdqu G_XMM0 + 0*16(%r11), %xmm0
+    movdqu G_XMM0 + 1*16(%r11), %xmm1
+    movdqu G_XMM0 + 2*16(%r11), %xmm2
+    movdqu G_XMM0 + 3*16(%r11), %xmm3
+    movdqu G_XMM0 + 4*16(%r11), %xmm4
+    movdqu G_XMM0 + 5*16(%r11), %xmm5
+    movdqu G_XMM0 + 6*16(%r11), %xmm6
+    movdqu G_XMM0 + 7*16(%r11), %xmm7
+    movdqu G_XMM0 + 8*16(%r11), %xmm8
+    movdqu G_XMM0 + 9*16(%r11), %xmm9
+    movdqu G_XMM0 + 10*16(%r11), %xmm10
+    movdqu G_XMM0 + 11*16(%r11), %xmm11
+    movdqu G_XMM0 + 12*16(%r11), %xmm12
+    movdqu G_XMM0 + 13*16(%r11), %xmm13
+    movdqu G_XMM0 + 14*16(%r11), %xmm14
+    movdqu G_XMM0 + 15*16(%r11), %xmm15
+
+    #
+    # Restore guest GPRs from gGuest.  We restore ALL of them —
+    # including the callee-saved set (RBX, RBP, R12..R15) — because the
+    # emulator may have written new values into gGuest (e.g. CPUID
+    # writes EBX with the vendor-string low bytes, POPCNT writes its
+    # destination).  Restoring from gGuest ensures VMRESUME sees the
+    # emulator-updated state.
+    #
+    # R11 is our pointer; we restore it last.
+    #
+    mov    G_RAX(%r11), %rax
+    mov    G_RBX(%r11), %rbx
+    mov    G_RCX(%r11), %rcx
+    mov    G_RDX(%r11), %rdx
+    mov    G_RSI(%r11), %rsi
+    mov    G_RDI(%r11), %rdi
+    mov    G_RBP(%r11), %rbp
+    mov    G_R8(%r11),  %r8
+    mov    G_R9(%r11),  %r9
+    mov    G_R10(%r11), %r10
+    mov    G_R12(%r11), %r12
+    mov    G_R13(%r11), %r13
+    mov    G_R14(%r11), %r14
+    mov    G_R15(%r11), %r15
+    mov    G_R11(%r11), %r11
+
+    #
+    # Discard the prologue's frame.  We just overwrote all the saved
+    # registers with the guest's values, so the prologue's pushes are
+    # stale and we cannot `pop` them (that would overwrite the guest
+    # values).  Just advance RSP past them.
+    #
+    # Frame size: 8 pushes (64 bytes) + 8 bytes alignment = 0x48.
+    #
+    lea    0x48(%rsp), %rsp
+
+    vmresume
+    #
+    # If VMRESUME returns, it failed.  Fall through to halt.
+    #
+    mov    $1, %rax
+
+.Lhalt:
+    cli
+    hlt
+    jmp    .Lhalt
+
+
+# VMX-root exception sink. Any unexpected exception in root mode is fatal;
+# do not attempt to return through a potentially corrupted root stack.
+ASM_GLOBAL ASM_PFX(VmxHostFatalException)
+ASM_PFX(VmxHostFatalException):
+    cli
+.Lroot_fatal_halt:
+    hlt
+    jmp    .Lroot_fatal_halt
+
+
+# H2 (v0.25.8): VMX-root #GP handler (IDT vector 13).
+#
+# A pass-through RDMSR/WRMSR in HandleMsrRead/HandleMsrWrite executes a
+# bare AsmReadMsr64/AsmWriteMsr64 against the guest-supplied MSR index.
+# If the index is non-existent on this CPU model, the instruction raises
+# #GP.  Because every other IDT vector routes to VmxHostFatalException,
+# that #GP used to halt the machine.
+#
+# This handler recovers instead.  It is installed ONLY at vector 13; all
+# other vectors remain fatal.  Recovery policy:
+#   - The faulting RIP is advanced by 2 (RDMSR and WRMSR are 0F 32 / 0F 30,
+#     exactly 2 bytes, no legacy prefixes).
+#   - RAX and RDX are zeroed (the only architecturally-visible results of
+#     RDMSR; WRMSR ignores them, so zeroing is safe for both).
+#   - All other GPRs are preserved.
+#   - IF stays cleared (interrupt gate semantics); the caller re-enables
+#     IF as part of VMRESUME.
+#
+# The handler does NOT distinguish "GP from RDMSR/WRMSR" from "GP from
+# anything else".  A #GP from a genuinely corrupt root state would be
+# masked here — but the alternative (halt) is no better, and the
+# HandleMsrRead/HandleMsrWrite pre-validation (see Msr.c) ensures the
+# only path that reaches a bare RDMSR/WRMSR is one we already vetted.
+# An unexpected #GP from elsewhere will still be caught by the
+# pre-validation returning EFI_SUCCESS-with-zero and the subsequent
+# VMRESUME; if the guest then misbehaves, the problem surfaces as a
+# guest-side fault rather than a host hang.
+#
+# Stack frame on entry (no error code for #GP via interrupt gate? NO —
+# #GP DOES push an error code, which is always 0 for non-IRET #GP).
+# The CPU pushes: SS, RSP, RFLAGS, CS, RIP [, ErrorCode].  We IRET.
+ASM_GLOBAL ASM_PFX(VmxHostGpHandler)
+ASM_PFX(VmxHostGpHandler):
+    # ErrorCode is on top of stack (pushed by CPU, always 0 for #GP).
+    # Discard it, then advance the saved RIP by 2 and zero RAX/RDX.
+    movq   8(%rsp), %rax          # saved RIP (above ErrorCode)
+    addq   $2, %rax               # skip the faulting RDMSR/WRMSR
+    movq   %rax, 8(%rsp)          # write back advanced RIP
+    xorl   %eax, %eax             # RAX = 0
+    movl   %eax, %edx             # RDX = 0  (high 32 bits; safe, we zeroed eax)
+    addq   $8, %rsp               # discard ErrorCode
+    iretq
+
+#
+# Valid only for ELF targets; the COFF/PE assembler rejects it.
+#
+#if defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
+#endif
