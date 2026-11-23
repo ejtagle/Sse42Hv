@@ -804,6 +804,19 @@ HandleCpuid (
 {
   EFI_STATUS  Status;
 
+  //
+  // Diagnostics: when a guest dies shortly after a CPUID exit, the leaf it was
+  // reading is the first thing worth knowing - a leaf we emulate incorrectly
+  // (address sizes, feature bits, topology) becomes a bad pointer far from here.
+  // Verbose-gated, so it costs nothing in a normal run.
+  //
+  if (DebugPrintLevelEnabled (DEBUG_VERBOSE)) {
+    DEBUG ((DEBUG_VERBOSE,
+            "[Sse42Hv] CPUID leaf=0x%x sub=0x%x rip=0x%lx\n",
+            (UINT32)gGuestCurrent->Rax, (UINT32)gGuestCurrent->Rcx,
+            (UINT64)gGuestCurrent->OrigRip));
+  }
+
   Status = CpuidHandle ();
   if (Status == EFI_SUCCESS) {
     VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
