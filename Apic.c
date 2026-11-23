@@ -65,14 +65,49 @@ STATIC BOOLEAN  mX2ApicMode = FALSE;
 // bit 10 (x2APIC enable) does not exist on Penryn and would #GP, and the base
 // address must stay where the firmware mapped the real APIC.
 //
-STATIC UINT64  mApicBaseMsr = 0x00000000FEE00800ULL;
+// Per-CPU shadow of IA32_APIC_BASE.
+//
+// This used to be one hardcoded value, 0xFEE00800, which has bit 11 (global
+// enable) set but bit 8 (BSP) CLEAR - and it was returned for every CPU.  Any
+// guest that asks "is this processor the bootstrap processor?" by testing bit 8
+// therefore decides that *no* CPU is the BSP.  OVMF's own firmware code does
+// exactly that, and the symptom is an endless RDMSR 0x1B loop inside firmware
+// services (measured: 469 reads in the last 5000 trace lines, every one
+// returning 0xFEE00800).
+//
+// The real MSR has the right answer per CPU - bit 8 is set only on the BSP - so
+// seed each shadow from the live value and keep it per CPU.
+//
+STATIC UINT64   mApicBaseMsr[SSE42HV_MAX_VCPU];
+STATIC BOOLEAN  mApicBaseValid[SSE42HV_MAX_VCPU];
+
+STATIC
+UINTN
+ApicCurrentCpu (
+  VOID
+  )
+{
+  UINTN  Cpu = VmxGetCurrentCpuIndex ();
+  return (Cpu < SSE42HV_MAX_VCPU) ? Cpu : 0;
+}
 
 UINT64
 ApicGetBaseMsr (
   VOID
   )
 {
-  return mApicBaseMsr;
+  UINTN  Cpu = ApicCurrentCpu ();
+
+  if (!mApicBaseValid[Cpu]) {
+    //
+    // Seed from the live MSR: it carries the correct BSP flag for this CPU and
+    // the real base the firmware chose.  Mask to base + the three software bits
+    // (BSP 8, x2APIC 10, global enable 11).
+    //
+    mApicBaseMsr[Cpu] = AsmReadMsr64 (0x1B) & 0x00000000FFFFF900ULL;
+    mApicBaseValid[Cpu] = TRUE;
+  }
+  return mApicBaseMsr[Cpu];
 }
 
 VOID
@@ -84,8 +119,9 @@ ApicSetBaseMsr (
   // Keep the base address (bits 12+) and the three software bits: BSP (8),
   // x2APIC enable (10), global enable (11).
   //
-  mApicBaseMsr = (Value & 0x00000000FFFFF000ULL) |
-                 (Value & 0x0000000000000F00ULL);
+  mApicBaseMsr[ApicCurrentCpu ()] = (Value & 0x00000000FFFFF000ULL) |
+                                    (Value & 0x0000000000000F00ULL);
+  mApicBaseValid[ApicCurrentCpu ()] = TRUE;
   mX2ApicMode  = ((Value & 0x400) != 0);
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] APIC_BASE <- 0x%lx (x2APIC %a)\n",
@@ -97,7 +133,7 @@ ApicMmioBase (
   VOID
   )
 {
-  UINT64  Base = mApicBaseMsr & ~((UINT64)0xFFF);
+  UINT64  Base = ApicGetBaseMsr () & ~((UINT64)0xFFF);
   if (Base == 0) {
     return (UINTN)APIC_MMIO_BASE_DEFAULT;
   }

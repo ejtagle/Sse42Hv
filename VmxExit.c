@@ -177,8 +177,15 @@ HandleException (
   // Not an instruction we handle.  Re-inject #UD so the guest sees
   // what it would have seen without the hypervisor.
   //
-  DEBUG ((DEBUG_ERROR, "[Sse42Hv] #UD on unhandled insn at RIP=0x%lx\n",
-          gGuestCurrent->OrigRip));
+  // Log the opcode bytes: when a guest dies on a #UD, the instruction it could
+  // not execute is the whole story, and the RIP alone does not identify it.
+  //
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] #UD on unhandled insn at RIP=0x%lx bytes=%02x %02x %02x %02x "
+          "%02x %02x %02x %02x\n",
+          gGuestCurrent->OrigRip,
+          gInsnBytes[0], gInsnBytes[1], gInsnBytes[2], gInsnBytes[3],
+          gInsnBytes[4], gInsnBytes[5], gInsnBytes[6], gInsnBytes[7]));
   if (FeaturePcdGet (PcdSse42HvHaltOnUnhandledExit)) {
     return ExitActionHalt;
   }
