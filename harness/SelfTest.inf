@@ -1,0 +1,32 @@
+## @file
+#  Sse42Hv self-test harness: loads the hypervisor blob and exercises POPCNT/SSE4.2.
+##
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = SelfTest
+  FILE_GUID                      = 2C5D8A31-4444-4E5F-9A66-778899AABBCC
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = SelfTestEntry
+
+[Sources]
+  SelfTest.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+  IoLib
+  MemoryAllocationLib
+  BaseLib
+
+[Depex]
+  gEfiCpuArchProtocolGuid
+
+[Protocols]
+  gEfiLoadFile2ProtocolGuid
+  gEfiLoadedImageProtocolGuid
+  gEfiDevicePathProtocolGuid

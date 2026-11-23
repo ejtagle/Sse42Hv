@@ -1,0 +1,494 @@
+/** @file
+  Sse42Hv test loader: driver + optional Linux kernel, both injected at runtime.
+
+  Nothing here is part of the hypervisor.  The emulator injects one container
+  into a buffer we allocate, and this app:
+
+    1. loads the hypervisor driver image from it (LoadImage/StartImage) - the
+       same call Clover makes on a file;
+    2. if the container also carries a Linux kernel, registers a ReadyToBoot
+       callback that boots that kernel through its EFI stub, with the initrd
+       published on the LINUX_EFI_INITRD_MEDIA_GUID LoadFile2 protocol.
+
+  Container layout (built by tools/tc_iso_container.py):
+      'SSE4' | hv_size | kernel_size | initrd_size | <hv> <kernel> <initrd>
+
+  The kernel is started from a ReadyToBoot callback on purpose: VMX has to be in
+  operation first (PcdSse42HvTestVmxonAtReadyToBoot arms it at ReadyToBoot), so
+  the kernel runs as a VMX guest.  StartImage would never reach
+  ExitBootServices, where production arms VMX.
+**/
+#include <Uefi.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiLib.h>
+#include <Library/IoLib.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Protocol/LoadFile2.h>
+#include <Protocol/LoadedImage.h>
+#include <Protocol/DevicePath.h>
+
+#define LOADER_BUFFER_SIZE   (40U * 1024U * 1024U)
+
+#define CONTAINER_MAGIC      0x34455353U     /* "SSE4" */
+
+/*
+ * LINUX_EFI_INITRD_MEDIA_GUID - the kernel's EFI stub looks for a LoadFile2
+ * instance carrying this vendor device-path node and reads the initrd from it.
+ */
+#define LINUX_EFI_INITRD_MEDIA_GUID \
+  { 0x5568e427, 0x68fc, 0x4f3d, { 0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68 } }
+
+STATIC EFI_GUID  mInitrdMediaGuid = LINUX_EFI_INITRD_MEDIA_GUID;
+
+STATIC UINT8  *mKernel      = NULL;
+STATIC UINTN   mKernelSize  = 0;
+STATIC UINT8  *mInitrd      = NULL;
+STATIC UINTN   mInitrdSize  = 0;
+
+STATIC
+VOID
+SerialInit (
+  VOID
+  )
+{
+  IoWrite8 (0x3F9, 0x00);
+  IoWrite8 (0x3FB, 0x80);
+  IoWrite8 (0x3F8, 0x01);
+  IoWrite8 (0x3F9, 0x00);
+  IoWrite8 (0x3FB, 0x03);
+  IoWrite8 (0x3FA, 0xC7);
+  IoWrite8 (0x3FC, 0x0B);
+}
+
+STATIC
+VOID
+Serial (
+  IN CONST CHAR8  *Text
+  )
+{
+  UINTN  Index;
+  for (Index = 0; Text[Index] != 0; Index++) {
+    UINTN  Guard = 0;
+    while (((IoRead8 (0x3FD) & 0x20) == 0) && (Guard++ < 100000)) {
+    }
+    IoWrite8 (0x3F8, (UINT8)Text[Index]);
+  }
+}
+
+STATIC
+VOID
+SerialHex (
+  IN UINT64  Value
+  )
+{
+  CHAR8  Buffer[19];
+  UINTN  Index;
+  Buffer[0] = '0';
+  Buffer[1] = 'x';
+  for (Index = 0; Index < 16; Index++) {
+    UINTN  Digit = (UINTN)((Value >> ((15 - Index) * 4)) & 0xF);
+    Buffer[2 + Index] = (CHAR8)(Digit < 10 ? '0' + Digit : 'a' + (Digit - 10));
+  }
+  Buffer[18] = 0;
+  Serial (Buffer);
+}
+
+/**
+  LoadFile2 handler for the initrd.  A NULL FilePath means "the whole file".
+**/
+STATIC
+EFI_STATUS
+EFIAPI
+InitrdLoadFile (
+  IN     EFI_LOAD_FILE2_PROTOCOL   *This,
+  IN     EFI_DEVICE_PATH_PROTOCOL  *FilePath,
+  IN     BOOLEAN                   BootPolicy,
+  IN OUT UINTN                     *BufferSize,
+  IN     VOID                      *Buffer OPTIONAL
+  )
+{
+  if (FilePath != NULL) {
+    return EFI_UNSUPPORTED;
+  }
+  if (mInitrdSize == 0) {
+    return EFI_NOT_FOUND;
+  }
+  if ((Buffer == NULL) || (*BufferSize < mInitrdSize)) {
+    *BufferSize = mInitrdSize;
+    return EFI_BUFFER_TOO_SMALL;
+  }
+  CopyMem (Buffer, mInitrd, mInitrdSize);
+  *BufferSize = mInitrdSize;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_LOAD_FILE2_PROTOCOL  mInitrdLoadFile2 = { InitrdLoadFile };
+
+/**
+  Publish the initrd on a dedicated handle with a vendor device path carrying
+  LINUX_EFI_INITRD_MEDIA_GUID.
+**/
+STATIC
+EFI_STATUS
+InstallInitrd (
+  VOID
+  )
+{
+  EFI_STATUS                 Status;
+  EFI_HANDLE                 Handle = NULL;
+  VENDOR_DEVICE_PATH         Vendor;
+  EFI_DEVICE_PATH_PROTOCOL   End;
+  UINT8                      *DevicePath;
+  UINTN                      DevicePathSize;
+
+  DevicePathSize = sizeof (VENDOR_DEVICE_PATH) + sizeof (EFI_DEVICE_PATH_PROTOCOL);
+  DevicePath     = AllocatePool (DevicePathSize);
+  if (DevicePath == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  ZeroMem (&Vendor, sizeof (Vendor));
+  Vendor.Header.Type      = HARDWARE_DEVICE_PATH;
+  Vendor.Header.SubType   = HW_VENDOR_DP;
+  Vendor.Header.Length[0] = (UINT8)(sizeof (VENDOR_DEVICE_PATH) & 0xFF);
+  Vendor.Header.Length[1] = (UINT8)((sizeof (VENDOR_DEVICE_PATH) >> 8) & 0xFF);
+  CopyMem (&Vendor.Guid, &mInitrdMediaGuid, sizeof (EFI_GUID));
+
+  ZeroMem (&End, sizeof (End));
+  End.Type      = END_DEVICE_PATH_TYPE;
+  End.SubType   = END_ENTIRE_DEVICE_PATH_SUBTYPE;
+  End.Length[0] = (UINT8)(sizeof (EFI_DEVICE_PATH_PROTOCOL) & 0xFF);
+  End.Length[1] = (UINT8)((sizeof (EFI_DEVICE_PATH_PROTOCOL) >> 8) & 0xFF);
+
+  //
+  // The two nodes must be contiguous in one buffer: the device-path protocol is
+  // a single walkable chain, not a list of pointers.
+  //
+  CopyMem (DevicePath, &Vendor, sizeof (Vendor));
+  CopyMem (DevicePath + sizeof (Vendor), &End, sizeof (End));
+
+  Status = gBS->InstallProtocolInterface (
+                  &Handle,
+                  &gEfiDevicePathProtocolGuid,
+                  EFI_NATIVE_INTERFACE,
+                  DevicePath
+                  );
+  if (EFI_ERROR (Status)) {
+    Serial ("[SELFTEST] initrd device path install failed\r\n");
+    return Status;
+  }
+  Status = gBS->InstallProtocolInterface (
+                  &Handle,
+                  &gEfiLoadFile2ProtocolGuid,
+                  EFI_NATIVE_INTERFACE,
+                  &mInitrdLoadFile2
+                  );
+  if (EFI_ERROR (Status)) {
+    Serial ("[SELFTEST] initrd protocol install failed\r\n");
+  }
+  return Status;
+}
+
+STATIC
+VOID
+EFIAPI
+BootKernelNow (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  );
+
+/**
+  Timer notify: does the actual kernel boot.
+
+  This is deliberately NOT done inside the ReadyToBoot notification.  Starting
+  an image from a notification routine is what EDK2 warns against, and here it
+  made the firmware assert in its status-code router during
+  SetVirtualAddressMap ("ASSERT_EFI_ERROR (Status = Not Found)") before the
+  kernel printed anything.  Returning from the notification and booting from a
+  timer callback a moment later avoids that.
+**/
+STATIC
+VOID
+EFIAPI
+BootKernelTimerNotify (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  gBS->SetTimer (Event, TimerCancel, 0);
+  BootKernelNow (NULL, NULL);
+}
+
+/**
+  ReadyToBoot: arm the boot timer.  VMX is armed by then (the driver's own
+  ReadyToBoot hook runs first), so the kernel will execute as a guest.
+**/
+STATIC
+VOID
+EFIAPI
+BootKernel (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_STATUS  Status;
+  EFI_EVENT   Timer = NULL;
+
+  Status = gBS->CreateEvent (
+                  EVT_TIMER | EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  BootKernelTimerNotify,
+                  NULL,
+                  &Timer
+                  );
+  if (EFI_ERROR (Status)) {
+    Serial ("[SELFTEST] kernel boot timer create failed\r\n");
+    return;
+  }
+  gBS->SetTimer (Timer, TimerRelative, 1000000);   // 100 ms in 100 ns units
+  Serial ("[SELFTEST] kernel boot deferred to a timer callback\r\n");
+}
+
+/**
+  The real kernel boot, run from the timer callback.
+**/
+STATIC
+VOID
+EFIAPI
+BootKernelNow (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_STATUS                    Status;
+  EFI_HANDLE                    ImageHandle = NULL;
+  UINTN                         ExitSize = 0;
+  CHAR16                        *ExitData = NULL;
+  EFI_LOADED_IMAGE_PROTOCOL     *Loaded;
+  STATIC CHAR8                  CmdLine[] = "console=ttyS0,115200n8 earlyprintk=serial";
+
+  Serial ("[SELFTEST] ReadyToBoot: booting the injected kernel\r\n");
+
+  Status = gBS->LoadImage (
+                  FALSE,
+                  gImageHandle,
+                  NULL,
+                  (VOID *)mKernel,
+                  mKernelSize,
+                  &ImageHandle
+                  );
+  Serial ("[SELFTEST] kernel LoadImage -> ");
+  SerialHex ((UINT64)Status);
+  Serial ("\r\n");
+  if (EFI_ERROR (Status)) {
+    return;
+  }
+
+  //
+  // Hand the kernel its command line.  The EFI stub reads LoadOptions when
+  // LoadOptionsSize is non-zero.
+  //
+  if (!EFI_ERROR (gBS->HandleProtocol (
+                         ImageHandle,
+                         &gEfiLoadedImageProtocolGuid,
+                         (VOID **)&Loaded
+                         )))
+  {
+    Loaded->LoadOptions     = CmdLine;
+    Loaded->LoadOptionsSize = (UINT32)(sizeof (CmdLine) - 1);
+  }
+
+  InstallInitrd ();
+
+  Serial ("[SELFTEST] kernel StartImage (does not return if the kernel boots)\r\n");
+  Status = gBS->StartImage (ImageHandle, &ExitSize, &ExitData);
+  Serial ("[SELFTEST] kernel returned -> ");
+  SerialHex ((UINT64)Status);
+  Serial ("\r\n");
+}
+
+/**
+  Parse the container and load the hypervisor driver from it.
+  Returns the driver image size (0 if there is none).
+**/
+STATIC
+UINT32
+LoadHypervisor (
+  IN  UINT8   *Payload,
+  IN  UINT32   PayloadSize,
+  OUT UINT8  **DriverImage
+  )
+{
+  EFI_STATUS  Status;
+  EFI_HANDLE  Handle = NULL;
+  UINTN       ExitSize = 0;
+  CHAR16      *ExitData = NULL;
+  UINT8       *HvBase = NULL;
+  UINT32      HvSize = 0;
+  UINT32      KernelSize = 0;
+  UINT32      InitrdSize = 0;
+
+  *DriverImage = NULL;
+
+  if (*(UINT32 *)Payload == CONTAINER_MAGIC) {
+    HvSize     = *(UINT32 *)(Payload + 4);
+    KernelSize = *(UINT32 *)(Payload + 8);
+    InitrdSize = *(UINT32 *)(Payload + 12);
+    HvBase     = Payload + 16;
+    Serial ("[SELFTEST] container: hv=");
+    SerialHex (HvSize);
+    Serial (" kernel=");
+    SerialHex (KernelSize);
+    Serial (" initrd=");
+    SerialHex (InitrdSize);
+    Serial ("\r\n");
+
+    if (KernelSize != 0) {
+      mKernel     = HvBase + HvSize;
+      mKernelSize = KernelSize;
+      mInitrd     = mKernel + KernelSize;
+      mInitrdSize = InitrdSize;
+    }
+  } else {
+    //
+    // Legacy single-image payload: the whole thing is the driver.  (This used
+    // to return without loading anything, so a driver-only run silently did
+    // nothing at all.)
+    //
+    HvSize = PayloadSize;
+    HvBase = Payload;
+    Serial ("[SELFTEST] single image: driver=");
+    SerialHex (HvSize);
+    Serial ("\r\n");
+  }
+
+  if (HvSize != 0) {
+    *DriverImage = HvBase;
+    Status = gBS->LoadImage (FALSE, gImageHandle, NULL, HvBase, HvSize, &Handle);
+    Serial ("[SELFTEST] driver LoadImage -> ");
+    SerialHex ((UINT64)Status);
+    Serial ("\r\n");
+    if (!EFI_ERROR (Status)) {
+      Status = gBS->StartImage (Handle, &ExitSize, &ExitData);
+      Serial ("[SELFTEST] driver StartImage -> ");
+      SerialHex ((UINT64)Status);
+      Serial ("\r\n");
+    }
+  }
+
+  //
+  // Scheduling the kernel is independent of whether a driver was present: with
+  // hv_size == 0 this is the baseline run (kernel with no hypervisor), which is
+  // how we tell a guest/rig fault from a hypervisor fault.
+  //
+  if (mKernelSize != 0) {
+    EFI_EVENT  Event = NULL;
+
+    if (!EFI_ERROR (gBS->CreateEventEx (
+                           EVT_NOTIFY_SIGNAL,
+                           TPL_CALLBACK,
+                           BootKernel,
+                           NULL,
+                           &gEfiEventReadyToBootGuid,
+                           &Event
+                           )))
+    {
+      Serial ("[SELFTEST] kernel boot scheduled at ReadyToBoot\r\n");
+    }
+  }
+  return HvSize;
+}
+
+EFI_STATUS
+EFIAPI
+SelfTestEntry (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       *Buffer;
+  UINT64      Physical;
+  UINT8       Status3;
+  UINTN       Wait;
+  UINTN       Index;
+  UINT32      *Header;
+  UINT8       *Payload;
+  UINT32      PayloadSize;
+
+  SerialInit ();
+  Serial ("\r\n[SELFTEST] entry\r\n");
+
+  //
+  // The container is tens of megabytes (kernel + initrd), and the emulator
+  // writes it at the buffer's physical address - so the buffer must sit well
+  // below the top of RAM or the injection would run off the end.  Ask for a
+  // fixed low address first, then fall back.
+  //
+  Buffer = NULL;
+  {
+    EFI_PHYSICAL_ADDRESS  Addr;
+    UINTN                 Pages = EFI_SIZE_TO_PAGES (LOADER_BUFFER_SIZE);
+    UINTN                 Candidates[2] = { 0x20000000ULL, 0x10000000ULL };
+    UINTN                 c;
+
+    for (c = 0; c < 2; c++) {
+      Addr = (EFI_PHYSICAL_ADDRESS)Candidates[c];
+      if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiBootServicesData, Pages, &Addr))) {
+        Buffer = (UINT8 *)(UINTN)Addr;
+        break;
+      }
+    }
+  }
+  if (Buffer == NULL) {
+    Buffer = AllocatePool (LOADER_BUFFER_SIZE);
+  }
+  if (Buffer == NULL) {
+    Serial ("[SELFTEST] out of memory\r\n");
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Physical = (UINT64)(UINTN)Buffer;
+  Serial ("[SELFTEST] buffer -> ");
+  SerialHex (Physical);
+  Serial ("\r\n");
+
+  for (Index = 0; Index < 8; Index++) {
+    IoWrite8 ((UINT16)(0x4F0 + Index), (UINT8)(Physical >> (Index * 8)));
+  }
+  IoWrite8 (0x4F8, 1);
+
+  Status3 = 0;
+  for (Wait = 0; Wait < 3000; Wait++) {
+    Status3 = IoRead8 (0x4F9);
+    if (Status3 != 0) {
+      break;
+    }
+    gBS->Stall (1000);
+  }
+
+  Header      = (UINT32 *)Buffer;
+  Payload     = Buffer + 8;          /* after the emulator's 8-byte header */
+  PayloadSize = Header[1];
+
+  Serial ("[SELFTEST] load status -> ");
+  SerialHex ((UINT64)Status3);
+  Serial ("  magic -> ");
+  SerialHex ((UINT64)Header[0]);
+  Serial ("  size -> ");
+  SerialHex ((UINT64)PayloadSize);
+  Serial ("\r\n");
+
+  if (Status3 != 1) {
+    Serial ("[SELFTEST] emulator did not provide an image (set BX_LOADFILE)\r\n");
+    return EFI_NOT_FOUND;
+  }
+
+  LoadHypervisor (Payload, PayloadSize, (UINT8 **)&Buffer);
+
+  Serial ("[SELFTEST] done\r\n");
+  (VOID)Status;
+  return EFI_SUCCESS;
+}
