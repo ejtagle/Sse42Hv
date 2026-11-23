@@ -38,7 +38,7 @@
 VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
 
 //
-// Forward declarations for the static VMCS setup helpers ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â they are
+// Forward declarations for the static VMCS setup helpers ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â they are
 // defined later in this file but reference each other freely.
 // VmxSetupVmcsHost and VmxSetupVmcsControls are NOT static because
 // S3Resume.c's VmxSetupVmcsParkGuest path calls them to populate the
@@ -88,7 +88,7 @@ typedef union {
     UINT32  Reserved            : 23;   // bits 54:32
     UINT32  VmcsSize            : 9;    // bits 63:55 ... actually
     UINT32  LowerZero           : 1;    // bit 32 region indicator
-    // Above bit layout is approximated ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â full layout is documented in
+    // Above bit layout is approximated ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â full layout is documented in
     // SDM A.1; we only consume RevisionId and the bits we need below.
   } Bits;
   UINT64  Uint64;
@@ -189,7 +189,7 @@ VmxSupported (
   //
   // We use MdePkg's MSR_IA32_FEATURE_CONTROL_REGISTER struct (declared
   // in Register/Intel/ArchitecturalMsr.h) so we don't redefine the
-  // MSR's bit constants ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â that previously caused a -Werror redefinition
+  // MSR's bit constants ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â that previously caused a -Werror redefinition
   // collision against the MdePkg macros.
   //
   {
@@ -249,14 +249,14 @@ VmxEnableCr4 (
 // back into UEFI boot services: a single CPUID + table load.
 //
 // An entry of 0xFF means "no CPU has this APIC ID".  Index 0 is the
-// BSP.  The table is sized for 256 logical CPUs ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â enough for any
+// BSP.  The table is sized for 256 logical CPUs ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â enough for any
 // realistic desktop / small-server SKUs in the Windows 11 25H2
 // supported range.
 // ---------------------------------------------------------------------------
 #define SSE42HV_APIC_ID_INVALID  0xFFu
 //
 // mApicIdToCpuIndex is referenced by VmxExitAsm.S (the VM-exit
-// trampoline), so it MUST NOT be STATIC ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it needs global linkage.
+// trampoline), so it MUST NOT be STATIC ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it needs global linkage.
 // Declared extern in Internal.h.
 //
 UINT8  mApicIdToCpuIndex[256];
@@ -298,7 +298,7 @@ VmxInitApicIdMap (
     }
     ApicId = (UINT32)Info.ProcessorId;
     if (ApicId >= sizeof (mApicIdToCpuIndex)) {
-      continue;     // x2APIC ID > 255 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â table can't hold it; skip.
+      continue;     // x2APIC ID > 255 ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â table can't hold it; skip.
     }
     mApicIdToCpuIndex[ApicId] = (UINT8)Index;
   }
@@ -310,11 +310,11 @@ VmxInitApicIdMap (
 // VmxGetCurrentCpuIndex: return the logical-CPU index of the caller.
 //
 // CRITICAL: tries CPUID leaf 0xB (x2APIC ID / extended topology,
-// Nehalem+) first; on CPUs that do NOT enumerate leaf 0xB ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which
-// includes every Wolfdale / pre-Nehalem Core 2 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â falls back to the
+// Nehalem+) first; on CPUs that do NOT enumerate leaf 0xB ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â which
+// includes every Wolfdale / pre-Nehalem Core 2 ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â falls back to the
 // 8-bit initial APIC ID in CPUID(1) EBX[31:24].  Both lookups hit the
 // same mApicIdToCpuIndex[] table (which VmxInitApicIdMap populates
-// from EFI_MP_SERVICES_INFO.ProcessorId ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â itself the 8-bit initial
+// from EFI_MP_SERVICES_INFO.ProcessorId ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â itself the 8-bit initial
 // APIC ID on pre-x2APIC systems).
 //
 // Without the fallback, every AP exit on a Wolfdale resolved to index
@@ -385,15 +385,15 @@ VmxAllocateVmxonRegion (
   // Allocate from the runtime-typed host arena (EfiRuntimeServicesData)
   // so the VMXON region survives ExitBootServices.  VmxHostAllocAligned
   // RuntimePages returns NULL if the arena is uninitialised (early
-  // bring-up) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â historically we fell back to AllocateAlignedPages here
+  // bring-up) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â historically we fell back to AllocateAlignedPages here
   // so the self-test path worked before VmxHostPrepare had run.  That
   // fallback was REMOVED in the FIX-4 idempotency pass: the EBS
   // callback path (PcdSse42HvDeferVmxonToExitBootServices=TRUE, the
   // CloverEFI production profile) calls VmxInitialize from inside the
   // ExitBootServices notification, where calling the gBS allocator
   // after the OS loader has captured the memory-map key is undefined
-  // behaviour (it changes the key ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ winload retries ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ the callback
-  // re-fires ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ re-allocation ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ leak + retry storm).  In production
+  // behaviour (it changes the key ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ winload retries ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ the callback
+  // re-fires ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ re-allocation ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ leak + retry storm).  In production
   // VmxHostPrepare always runs at DXE entry before the EBS callback,
   // so the arena is always initialised by the time we get here.  If
   // the arena is genuinely exhausted we ASSERT and return OOM rather
@@ -502,7 +502,7 @@ VmxAllocateVmcs (
   // We seed the exit-load (host) list with the current host MSR values;
   // the CPU will keep them current automatically once VM-exit/load is
   // armed.  We seed the exit-store / entry-load (guest) lists with the
-  // same host values as the initial guest state ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the guest will
+  // same host values as the initial guest state ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the guest will
   // overwrite them on its first WRMSR, and the save/restore cycle then
   // maintains the divergence.
   //
@@ -516,7 +516,7 @@ VmxAllocateVmcs (
   // and never refreshed.  The MSR-load area is applied after the
   // guest-state area on every VM entry, so each entry re-installed the
   // firmware's FS_BASE / GS_BASE / KERNEL_GS_BASE / STAR / LSTAR /
-  // SYSENTER_* values over whatever the guest had programmed ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â including
+  // SYSENTER_* values over whatever the guest had programmed ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â including
   // the VMCS guest-state fields written by HandleMsrWrite.  The guest
   // could therefore never set its own SYSCALL entry point or TLS base,
   // and every thread switch reverted FS_BASE to the firmware value.
@@ -525,7 +525,7 @@ VmxAllocateVmcs (
   // IA32_CSTAR (0xC0000083) is AMD-only, and IA32_TSC_AUX (0xC0000103)
   // requires RDTSCP, which Penryn does not implement.  Loading an
   // unsupported MSR fails VM entry (exit reason 34, "MSR loading"), and
-  // the RDMSR used to seed the list raises #GP in root mode ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â before the
+  // the RDMSR used to seed the list raises #GP in root mode ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â before the
   // private root IDT is installed, so it lands in the firmware's handler.
   //
   // None of these MSRs need saving.  FS_BASE, GS_BASE and SYSENTER_* have
@@ -555,32 +555,70 @@ VmxAllocateVmcs (
   SetMem (Ctx->MsrBitmap, VMCS_ALIGNMENT, 0xFF);
   MsrBitmapSetup (Ctx->MsrBitmap);
   //
-  // I/O bitmaps: bit clear -> traps.  Set all bits to 1 (no I/O exits).
+  // I/O bitmaps: bit SET means the access causes a VM exit.
   //
-    //
-    // Bit SET = VM exit.  Trapping every port (the old 0xFF fill) makes a
-    // guest that merely polls a UART status register take a VM exit per poll.
-    // Nothing here virtualises I/O devices - accesses reach the real hardware
-    // either way - so passing them through changes no semantics, it removes an
-    // exit.  Only the ACPI PM1 control block stays trapped: the S3 path has to
-    // see the guest's sleep write.
-    //
-    ZeroMem (Ctx->IoBitmapA, VMCS_ALIGNMENT);
-    ZeroMem (Ctx->IoBitmapB, VMCS_ALIGNMENT);
-    {
-      UINTN  Port;
-      for (Port = 0x400; Port <= 0x4FF; Port++) {
-        Ctx->IoBitmapA[Port / 8] |= (UINT8)(1U << (Port % 8));
-      }
-      for (Port = 0x600; Port <= 0x6FF; Port++) {
-        Ctx->IoBitmapA[Port / 8] |= (UINT8)(1U << (Port % 8));
-      }
+  // Trapping every port (the old 0xFF fill) makes a guest that merely polls a
+  // UART status register take one VM exit per poll.  Nothing here virtualises
+  // I/O devices - accesses reach the real hardware either way - so passing them
+  // through changes no semantics, it only removes an exit.
+  //
+  // The exception is the ACPI PM1a_CNT port, which the S3/S5 policy must
+  // intercept.  That port is firmware-supplied (FADT PM1_CNT_BLK): on an ICH7
+  // board PMBASE can put it at 0x504, so a compile-time range would leave the
+  // sleep policy silently dead on the very boards this driver targets.
+  //
+  ZeroMem (Ctx->IoBitmapA, VMCS_ALIGNMENT);
+  ZeroMem (Ctx->IoBitmapB, VMCS_ALIGNMENT);
+  {
+    UINT16  SleepPort = Sse42HvAcpiGetSleepPort ();
+    UINT16  PcdPort   = FixedPcdGet16 (PcdSse42HvPm1aCntPort);
+
+    if (SleepPort != 0) {
+      VmxTrapIoPort (SleepPort);
+      VmxTrapIoPort ((UINT16)(SleepPort + 1));
+    }
+    if (PcdPort != 0 && PcdPort != SleepPort) {
+      VmxTrapIoPort (PcdPort);
+      VmxTrapIoPort ((UINT16)(PcdPort + 1));
     }
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] VMX: I/O passthrough except ACPI PM 0x400-0x4FF, 0x600-0x6FF\n"));
+            "[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0x%x (PCD 0x%x)\n",
+            (UINT64)SleepPort, (UINT64)PcdPort));
+  }
 
   return EFI_SUCCESS;
 }
+
+//
+// Trap one I/O port in every CPU's bitmaps.
+//
+// The sleep port is whatever the firmware's FADT reports, so it cannot be a
+// compile-time constant.  Safe to call at any time: the bitmaps are plain
+// memory already programmed into the VMCS, so a change takes effect on the
+// next I/O instruction - which is what lets the deferred ReadyToBoot rescan
+// arm it late.
+//
+VOID
+VmxTrapIoPort (
+  IN UINT16  Port
+  )
+{
+  UINTN  Cpu;
+  UINT8  *Bitmap;
+
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    if (Port < 0x8000) {
+      Bitmap = gVmxContext[Cpu].IoBitmapA;
+    } else {
+      Bitmap = gVmxContext[Cpu].IoBitmapB;
+    }
+    if (Bitmap == NULL) {
+      continue;
+    }
+    Bitmap[(Port & 0x7FFF) / 8] |= (UINT8)(1U << (Port & 7));
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // VmxWrite / VmxRead wrappers used by everyone else in the driver.
@@ -715,7 +753,7 @@ VmxSetupVmcsHost (
 // Configure the guest-state area of the VMCS.  Since we are virtualizing
 // the *currently running* environment, we mirror the host state into the
 // guest fields.  The guest will resume at the RIP/RSP saved by the caller
-// (VmxLaunchGuest) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the trick is that VMLAUNCH takes over from the
+// (VmxLaunchGuest) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the trick is that VMLAUNCH takes over from the
 // current execution context, so we capture the caller's RIP via a tiny
 // calling-convention shim.
 // ---------------------------------------------------------------------------
@@ -736,7 +774,7 @@ VmxSetupVmcsGuest (
   IA32_DESCRIPTOR     Idtr;
   UINT64              Efer;
   //
-  // Segment access-rights descriptor encoding (SDM Vol. 3C, Ãƒâ€šÃ‚Â§24.4.1).
+  // Segment access-rights descriptor encoding (SDM Vol. 3C, ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§24.4.1).
   // We construct the descriptor for a flat, present, data/code segment.
   //
   #define SEG_AR(Type, S, Dpl, P, L, D, G) \
@@ -758,13 +796,13 @@ VmxSetupVmcsGuest (
   // If the guest tries to set CR4.OSXSAVE on such a host, the host's
   // `mov cr4` would #GP.  So we mark OSXSAVE host-owned, set the read
   // shadow to report it as "set" (matching the CPUID lie), and
-  // intercept guest writes ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â they update the read shadow's guest-
+  // intercept guest writes ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â they update the read shadow's guest-
   // visible view but never reach the hardware.
   //
   // We do NOT set OSXSAVE in VMCS_GUEST_CR4 itself: on a non-XSAVE
   // host that bit is reserved-0 and VM-entry's CR4_FIXED consistency
   // check would fail.  The guest never sees VMCS_GUEST_CR4 directly
-  // ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it sees the read shadow for host-owned bits, which we set.
+  // ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it sees the read shadow for host-owned bits, which we set.
   //
   {
     UINT64  Cr4Mask   = CR4_OSXSAVE;
@@ -779,7 +817,7 @@ VmxSetupVmcsGuest (
 
     //
     // N1 (v0.25.10): CR0 guest/host mask.  The prior code set this to
-    // 0, so every CR0 bit was guest-owned ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a guest `mov cr0, rax`
+    // 0, so every CR0 bit was guest-owned ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â a guest `mov cr0, rax`
     // that cleared CR0.PG/PE/CD/NW mutated the host's CR0 directly,
     // and on the next VM-exit the host ran unpaged (triple-fault) or
     // with caches desynced.  We now host-own the paging/cache bits so
@@ -835,7 +873,7 @@ VmxSetupVmcsGuest (
   VmxWrite (VMCS_GUEST_GS_BASE, AsmReadMsr64 (MSR_IA32_GS_BASE));
 
   //
-  // TR ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â do NOT derive this from the firmware state.  OVMF never loads a TSS,
+  // TR ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â do NOT derive this from the firmware state.  OVMF never loads a TSS,
   // so AsmReadTr() returns 0 and the descriptor at GDTR+0 is the null
   // descriptor: TR would end up with a null selector while claiming usable
   // access rights (0x8B), which fails the VM-entry guest-state checks with
@@ -864,7 +902,7 @@ VmxSetupVmcsGuest (
   VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, SEG_AR (0x3, 1, 0, 1, 0, 1, 1));
   VmxWrite (VMCS_GUEST_LDTR_ACCESS_RIGHTS, BIT16);  // VMCS unusable bit
   //
-  // Segment limits ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â 0xFFFFFFFF for everything flat.
+  // Segment limits ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â 0xFFFFFFFF for everything flat.
   //
   VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFFFFFF);
   VmxWrite (VMCS_GUEST_SS_LIMIT, 0xFFFFFFFF);
@@ -882,7 +920,7 @@ VmxSetupVmcsGuest (
   // "load IA32_EFER" VM-entry control is set. VmxSetupVmcsControls
   // requests EFER switching when the CPU/VMX implementation supports it.
   // Some Bochs CPU models (e.g.
-  // core2_penryn_t9600 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â exactly the Wolfdale-class target this driver
+  // core2_penryn_t9600 ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â exactly the Wolfdale-class target this driver
   // is designed for) gate GUEST_IA32_EFER access on the BX_VMX_EFER
   // extension and reject the VMWRITE with insnerr=12
   // (VMXERR_UNSUPPORTED_VMCS_COMPONENT_ACCESS).  The control setup
@@ -899,7 +937,7 @@ VmxSetupVmcsGuest (
             Efer, AsmReadMsr64 (MSR_IA32_EFER), EferStatus, EferCheck));
     if (EFI_ERROR (EferStatus)) {
       DEBUG ((DEBUG_WARN,
-              "[Sse42Hv] GUEST_IA32_EFER VMWRITE failed (%r) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â field "
+              "[Sse42Hv] GUEST_IA32_EFER VMWRITE failed (%r) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â field "
               "unsupported on this CPU model; controls will be disabled if needed)\n", EferStatus));
     }
   }
@@ -944,10 +982,10 @@ VmxInitializeForCpu (
   // the VMXON region / VMCS / bitmaps were already allocated and the
   // VMCS was already loaded.  This happens when the ExitBootServices
   // callback fires a second time (winload re-fires EBS after the
-  // memory-map key changed) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the first invocation brought VMX up, the
+  // memory-map key changed) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the first invocation brought VMX up, the
   // second must NOT re-allocate (which would leak the first arena
   // sub-alloc AND, if the arena is exhausted, fall through to the
-  // AllocateAlignedPages gBS path inside the EBS callback ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â undefined
+  // AllocateAlignedPages gBS path inside the EBS callback ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â undefined
   // behaviour).  Instead we re-VMPTRLD the existing VMCS (it is in
   // CLEAR state from the prior VMCLEAR) and re-run the guest-state
   // setup so the launch trampoline sees a consistent VMCS.  The
@@ -956,7 +994,7 @@ VmxInitializeForCpu (
   //
   if (Ctx->VmxOn) {
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] VMX already on for cpu%lu ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â re-VMPTRLD existing "
+            "[Sse42Hv] VMX already on for cpu%lu ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â re-VMPTRLD existing "
             "VMCS (idempotent re-entry)\n", CpuIndex));
     Err = AsmVmptrld (Ctx->VmcsPhys);
     if (Err != 0) {
@@ -981,7 +1019,7 @@ VmxInitializeForCpu (
 
   //
   // CR4.VMXE must be set on this CPU before VMXON.  The BSP sets it
-  // via VmxEnableCr4(); each AP also calls this ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it's idempotent
+  // via VmxEnableCr4(); each AP also calls this ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it's idempotent
   // and safe to call from the AP's startup function.
   //
   Status = VmxEnableCr4 ();
@@ -996,7 +1034,7 @@ VmxInitializeForCpu (
   //
   // Batch D (v0.25.10): initialise the per-CPU guest MSR shadows from
   // the host's current MSR values.  The guest starts with the same
-  // view the host had at VMXON ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â subsequent guest WRMSRs to these
+  // view the host had at VMXON ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â subsequent guest WRMSRs to these
   // intercepted MSRs update only the shadow (and the VMCS guest-state
   // field for EFER/FS_BASE/GS_BASE/SYSENTER_*), never the host MSR.
   //
@@ -1060,7 +1098,7 @@ VmxInitializeForCpu (
   }
 
   //
-  // Guest RIP/RSP/RFLAGS are filled in by VmxLaunchGuestForCpu ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â we
+  // Guest RIP/RSP/RFLAGS are filled in by VmxLaunchGuestForCpu ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â we
   // leave them at 0 here, then re-write them at launch time so the
   // most current register state is used.
   //
@@ -1099,7 +1137,7 @@ VmxInitialize (
 // VmxLaunchGuestForCpu: take the caller's RIP/RSP/RFLAGS (captured by
 // the asm trampoline and passed as register arguments) and write them
 // into this CPU's VMCS guest-state area.  This function does NOT issue
-// VMLAUNCH ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it returns EFI_SUCCESS once the VMCS is loaded, and the
+// VMLAUNCH ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it returns EFI_SUCCESS once the VMCS is loaded, and the
 // caller (AsmVmxLaunchTrampoline in VmxAsm.S) then restores the
 // caller's callee-saved registers and executes `vmlaunch` directly in
 // asm.  See the "v0.23.0 design" comment in the body for why.
@@ -1120,7 +1158,7 @@ VmxInitialize (
 // and `movabs` reads in this C function (compiled with -mcmodel=large
 // without -fpie).  Both forms emit IMAGE_REL_BASED_DIR64 relocations
 // whose PE-loader fixup we could not reliably exercise inside Bochs's
-// OVMF ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the writes landed at the wrong address, so gLaunchRip[0]
+// OVMF ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the writes landed at the wrong address, so gLaunchRip[0]
 // stayed 0 and CpuIndex came through as garbage.  Passing them as
 // register args removes every absolute reference from the launch
 // path; the values live only in registers and on the stack until
@@ -1131,7 +1169,7 @@ VmxInitialize (
 // AsmVmlaunch from C.  That had two compounding defects:
 //   (a) the captured RIP/RSP/RFLAGS were pinned in r8/r9/r10 via
 //       `register asm()` + `asm volatile` clobber.  The pin only
-//       forces GCC to USE those registers for the named variable ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â
+//       forces GCC to USE those registers for the named variable ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â
 //       it does NOT prevent a function CALL (DebugPrintEnabled,
 //       DebugVPrint) from clobbering them, because r8/r9/r10 are
 //       caller-saved in the SysV ABI.  After the ENTER DEBUG print,
@@ -1144,7 +1182,7 @@ VmxInitialize (
 //       the captured state AND for cached DebugPrintEnabled /
 //       DebugVPrint addresses).  On VMLAUNCH-success the function
 //       never returns, so GCC's epilogue never restored the caller's
-//       callee-saved values ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the guest saw VmxLaunchGuestForCpu's
+//       callee-saved values ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the guest saw VmxLaunchGuestForCpu's
 //       scratch values, not DxeMain's.  DxeMain's post-launch code
 //       then `call *r12` (GCC's DEBUG macro expansion) with R12 =
 //       a stale scratch value and crashed.
@@ -1153,7 +1191,7 @@ VmxInitialize (
 //   (a) The captured state is now ordinary stack locals; GCC spills
 //       them to memory across DEBUG calls and reloads them at the
 //       VmxSetupVmcsGuest call site.
-//   (b) VmxLaunchGuestForCpu no longer issues VMLAUNCH ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it just
+//   (b) VmxLaunchGuestForCpu no longer issues VMLAUNCH ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it just
 //       loads the VMCS and returns.  AsmVmxLaunchTrampoline then
 //       restores the caller's callee-saved registers from its own
 //       saved copies and executes `vmlaunch` directly in asm.  The
@@ -1163,7 +1201,7 @@ VmxInitialize (
 //
 // The trampoline resolves the current CPU index via CPUID 0xB at
 // VM-exit entry, so even if the launch path and the exit path
-// disagree on the index, they'll converge ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but they won't, because
+// disagree on the index, they'll converge ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â but they won't, because
 // VmxLaunchGuestForCpu is called on the CPU it targets.
 // ---------------------------------------------------------------------------
 EFI_STATUS
@@ -1183,7 +1221,7 @@ VmxLaunchGuestForCpu (
   //   register UINTN GuestRipReg asm("r8") = GuestRip;
   //   ...
   // and added an `asm volatile("" : "+r"(...))` clobber to force GCC to
-  // keep them in those registers.  GCC honoured the pin ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but the pin
+  // keep them in those registers.  GCC honoured the pin ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â but the pin
   // only forces GCC to USE those registers for the named variable; it
   // does NOT prevent a function CALL (DebugPrintEnabled, DebugVPrint)
   // from clobbering them, because r8/r9/r10 are caller-saved in the
@@ -1193,16 +1231,16 @@ VmxLaunchGuestForCpu (
   // to a call to DebugPrintEnabled() (and, if it returns true, a call to
   // DebugVPrint()).  Both are normal C functions that follow the SysV
   // ABI and DO clobber r8/r9/r10.  After the ENTER print, the pinned
-  // values were gone ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â VmxSetupVmcsGuest was being called with
+  // values were gone ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â VmxSetupVmcsGuest was being called with
   // GuestRsp=0 and GuestRflags=<garbage>.  VMLAUNCH then either failed
   // or entered the guest at a bogus RIP/RSP, so the post-launch code in
   // DxeMain never executed (the "GUESTEN" diagnostic never appeared in
   // the serial log).  Bochs still showed ~1000M ips because the CPU was
-  // executing *something* in non-root mode ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â just not our code.
+  // executing *something* in non-root mode ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â just not our code.
   //
   // The fix is to make the captured state ordinary stack locals.  GCC
   // is then free to load them into any register at the point of use,
-  // and ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â critically ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â to SPILL them to memory across the DEBUG calls
+  // and ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â critically ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â to SPILL them to memory across the DEBUG calls
   // and RELOAD them afterward.  Local variables in memory survive
   // function calls by definition.
   //
@@ -1284,7 +1322,7 @@ VmxLaunchGuestForCpu (
   // own stack and reloaded them with scratch values (the captured
   // state, cached DEBUG helper addresses, etc.).  On VMLAUNCH-success
   // the function never returns, so GCC's epilogue (which would `pop`
-  // the original caller values back into R12-R15) never runs ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the
+  // the original caller values back into R12-R15) never runs ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the
   // guest inherited VmxLaunchGuestForCpu's scratch values, not
   // DxeMain's.  DxeMain's post-launch code expects R12 to hold the
   // PIC base (or the cached DebugPrintEnabled address); a stale value
@@ -1298,7 +1336,7 @@ VmxLaunchGuestForCpu (
   // caller's R12/R13/R14/R15 at entry (before any C code ran) and
   // restores them immediately before `vmlaunch`, the guest sees the
   // exact callee-saved register values DxeMain had when it called
-  // AsmVmxLaunchTrampoline ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â as if the trampoline had been a normal
+  // AsmVmxLaunchTrampoline ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â as if the trampoline had been a normal
   // function that preserved them.  The VMCS guest-state fields for
   // RIP/RSP/RFLAGS are already set from the captured values, so
   // VMLAUNCH transfers control to the captured RIP with the right
@@ -1325,7 +1363,7 @@ VmxLaunchGuest (
   )
 {
   DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] VmxLaunchGuest() called directly ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â use "
+          "[Sse42Hv] VmxLaunchGuest() called directly ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â use "
           "AsmVmxLaunchTrampoline() so the caller's RIP/RSP/RFLAGS are "
           "captured\n"));
   return EFI_UNSUPPORTED;
@@ -1337,7 +1375,7 @@ VmxLaunchGuest (
 // Multi-CPU note: a complete teardown would also have to VMXOFF every
 // AP we brought up.  That requires sending each AP back into a state
 // where it can execute VMXOFF, which in turn requires an IPI /
-// StartupAllAPs round-trip ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â non-trivial and rarely exercised in the
+// StartupAllAPs round-trip ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â non-trivial and rarely exercised in the
 // boot-loader window this module targets (the OS takes over before
 // teardown is ever called).  We VMXOFF the BSP only and leave the
 // APs' VMXON regions in place; they will be reclaimed when the OS
@@ -1367,7 +1405,7 @@ VmxTeardown (
 //
 // When IssueVmxOff is FALSE (the AP sweep path, called from the BSP
 // for an AP that initialised but failed to launch), the allocations
-// are freed but no VMXOFF is issued ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â that would have to run on the
+// are freed but no VMXOFF is issued ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â that would have to run on the
 // AP.  The AP's VMXON state is left in place; the OS will reclaim it
 // on reset or when it reinitialises VMX.  The important thing is that
 // the leaked memory is released so the allocator does not hand it to
@@ -1405,11 +1443,11 @@ VmxTeardownCpu (
   // A2 (v0.25.10): the per-CPU VMX resources (Vmcs, VmxonRegion,
   // MsrBitmap, IoBitmapA/B, MsrExitStore/Load, MsrEntryLoad, HostStack)
   // are sub-allocated from the single bump-pointer runtime arena in
-  // VmxHost.c (VmxHostAllocAlignedRuntimePages ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â "bump-pointer, no free").
+  // VmxHost.c (VmxHostAllocAlignedRuntimePages ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â "bump-pointer, no free").
   //
   // The prior v0.25.9 implementation called gBS->FreePages() on each
   // of these pointers, but gBS->FreePages only releases pages that
-  // were allocated via gBS->AllocatePages ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it cannot release arena
+  // were allocated via gBS->AllocatePages ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â it cannot release arena
   // sub-allocations.  On EDK2 this either ASSERTs (CoreFreePages walks
   // the UEFI memory map and fails to find a matching entry) or
   // silently returns EFI_NOT_FOUND, leaking the pages AND clearing
@@ -1426,7 +1464,7 @@ VmxTeardownCpu (
   Ctx->IoBitmapA     = NULL;
   Ctx->IoBitmapB     = NULL;
   //
-  // C5 (v0.25.8): MSR auto-load/store lists ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â also arena-backed.
+  // C5 (v0.25.8): MSR auto-load/store lists ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â also arena-backed.
   //
   Ctx->MsrExitStore  = NULL;
   Ctx->MsrExitLoad   = NULL;
@@ -1436,12 +1474,12 @@ VmxTeardownCpu (
 
   if (IssueVmxOff) {
     //
-    // Restore CR0, CR4 (clear VMXE) and RFLAGS ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â only valid when called
+    // Restore CR0, CR4 (clear VMXE) and RFLAGS ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â only valid when called
     // on the current CPU.  M11 (v0.25.10 residual): SavedCr0 was
     // captured at VmxInitializeForCpu but never restored; added here.
     //
     // K3 (v0.25.10 fix): the prior code wrote CR0 BEFORE CR4, which is
-    // the wrong order.  Per SDM Vol. 3 Ãƒâ€šÃ‚Â§23.8, CR4.VMXE must be CLEARED
+    // the wrong order.  Per SDM Vol. 3 ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§23.8, CR4.VMXE must be CLEARED
     // (via VMXOFF already done above, then this CR4 write that drops
     // the VMXE bit) BEFORE CR0.PE/PG are touched.  Writing CR0 while
     // VMXE is still set can #GP if the new CR0 clears PE.  Clear CR4
@@ -1571,7 +1609,7 @@ VmxSetupVmcsControls (
   //
   // H13 (v0.25.9): request EXTERNAL_INTERRUPT_EXITING and NMI_EXITING.
   // Without these, a physical interrupt or NMI during VMX root is
-  // delivered directly to the host IDT ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but the host IDT is the
+  // delivered directly to the host IDT ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â but the host IDT is the
   // minimal "fatal sink" we built in VmxHostBuildIdt, so any interrupt
   // would halt the machine.  With exiting armed, the interrupt/NMI
   // causes a VM-exit (reason 0 for NMI/exception, reason 1 for
@@ -1581,7 +1619,7 @@ VmxSetupVmcsControls (
   // We OR in the bits first; VmxReadCtlMsr will clear any that the
   // hardware does not allow (allowed-0 settings), and we read back /
   // log the result.  If the hardware refuses either bit, the VMCS
-  // launch will fail ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but that is better than silently delivering
+  // launch will fail ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â but that is better than silently delivering
   // interrupts to a host IDT that cannot handle them.
   //
   PinCtrls = PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING;
@@ -1595,7 +1633,7 @@ VmxSetupVmcsControls (
       if ((PinReadback & (PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING))
           != (PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING)) {
         DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] VMX: pin-ctrls readback=0x%Lx ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â ext-int/NMI exiting "
+                "[Sse42Hv] VMX: pin-ctrls readback=0x%Lx ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ext-int/NMI exiting "
                 "NOT fully armed (hardware refused a required bit)\n",
                 (UINT64)PinReadback));
       } else {
@@ -1609,7 +1647,7 @@ VmxSetupVmcsControls (
   //
   // Primary processor-based: enable MSR bitmaps (we set the whole
   // bitmap to 0xFF so they still trap), enable TSC offsetting = 0,
-  // and ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â most importantly ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â enable #UD exiting so the SSE4.2 storm
+  // and ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â most importantly ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â enable #UD exiting so the SSE4.2 storm
   // comes through.
   //
   //
@@ -1623,7 +1661,7 @@ VmxSetupVmcsControls (
   // E1/E2 (v0.25.10): arm IO exiting + INVD exiting in the primary
   // processor-based controls.
   //
-  //   * PROC_USE_IO_BITMAPS (bit 24) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â V21 fix.  Without this, guest
+  //   * PROC_USE_IO_BITMAPS (bit 24) ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â V21 fix.  Without this, guest
   //     IN/OUT execute natively and the S3/S5 PM1a_CNT policy in
   //     HandleIoInstruction never runs: a guest `OUT 0x604, SLP_EN`
   //     reaches the hardware directly, suspending the machine with VMX
@@ -1633,7 +1671,7 @@ VmxSetupVmcsControls (
   //
   //   * PROC_INVD_EXITING is not a primary control bit (INVD exits via
   //     a separate mechanism); WBINVD/INVD are handled in the dispatcher
-  //     default path (N2 fix below ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â they fall through to the
+  //     default path (N2 fix below ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â they fall through to the
   //     ExitActionHalt default, which is now safe per V20).
   //
   //   * PROC_USE_TSC_OFFSETTING (bit 3) is NOT armed here; TSC offsetting
@@ -1678,7 +1716,7 @@ VmxSetupVmcsControls (
   // Secondary processor-based controls: enable CPUID exiting so every
   // guest CPUID traps and we can lie about SSE4.2/XSAVE/OSXSAVE/VMX.
   // (v0.23.0 fix: previously the driver set a bogus BIT10 in the PRIMARY
-  // controls and called it "PROC_CPUID_EXITING" ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but bit 10 of primary
+  // controls and called it "PROC_CPUID_EXITING" ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â but bit 10 of primary
   // is MWAIT_EXITING, and the real CPUID_EXITING lives here in secondary
   // bit 0.  Without ACTIVATE_SECONDARY in primary and SEC_CPUID_EXITING
   // here, CPUID ran natively and the guest saw VMX visible.)
@@ -1726,15 +1764,15 @@ VmxSetupVmcsControls (
 
   //
   // C5 (v0.25.8): wire the VMCS MSR auto-load/store lists.  The lists
-  // were allocated and populated in VmcsAllocate ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â here we just point
-  // the VMCS at them.  Per SDM Vol 3 Ãƒâ€šÃ‚Â§24.7 / Ãƒâ€šÃ‚Â§26.6, the CPU performs
+  // were allocated and populated in VmcsAllocate ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â here we just point
+  // the VMCS at them.  Per SDM Vol 3 ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§24.7 / ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§26.6, the CPU performs
   // the save/load automatically when the count field is non-zero; no
   // additional control bit is required (the MSR-list save/load is
   // distinct from the EFER-specific control trio, which is already
   // set above).
   //
   // If the per-CPU context has no lists (older build / allocation
-  // failure), leave the counts at 0 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the VMCS fields default to 0
+  // failure), leave the counts at 0 ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â the VMCS fields default to 0
   // and no save/load happens, preserving the prior (buggy) behaviour
   // rather than failing the launch.
   //
@@ -1759,7 +1797,7 @@ VmxSetupVmcsControls (
             (UINT32)Ctx->MsrListCount));
   } else {
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] VMX: MSR lists not allocated ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â guest MSR state will not be preserved\n"));
+            "[Sse42Hv] VMX: MSR lists not allocated ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â guest MSR state will not be preserved\n"));
   }
 
   //
