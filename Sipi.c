@@ -5207,7 +5207,12 @@ SipiSetupVm86Guest (
   //
   GuestCr0 = (S->Cr0 | CR0_PE | BIT31) & Cr0Fixed1;
   GuestCr0 &= ~((UINT64)(CR0_CD | CR0_NW));
-  GuestCr4 = (S->Cr4 | Cr4Fixed0 | BIT5) & Cr4Fixed1;   // PAE for the identity map
+  //
+  // VME lets the CPU handle VM86 int n through the V86 IVT and virtualise
+  // cli/sti via VIF, so the stub's real-mode interrupt path works without us
+  // emulating it.  Only set it if the CPU allows it.
+  //
+  GuestCr4 = (S->Cr4 | Cr4Fixed0 | BIT5 | BIT0) & Cr4Fixed1;   // PAE + VME
   if ((GuestCr0 & ~Cr0Fixed1) != 0 || (GuestCr4 & ~Cr4Fixed1) != 0) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] CPU%lu: SIPI/VM86 refused: CR0/CR4 fixed-bit violation\n",

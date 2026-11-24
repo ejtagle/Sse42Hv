@@ -126,6 +126,15 @@ HandleVm86Privileged (
   B0  = *(volatile UINT8 *)(UINTN)Lin;
   B1  = *(volatile UINT8 *)(UINTN)(Lin + 1);
   //
+  // CLI / STI: privileged at IOPL 0, so VM86 raises #GP.  The stub only uses
+  // them to mask interrupts around its GDT/CR0 work, so advancing RIP is the
+  // behaviour it expects.  (With CR4.VME the CPU virtualises them for us.)
+  //
+  if (B0 == 0xFA || B0 == 0xFB) {
+    VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+    return TRUE;
+  }
+  //
   // LGDT / LIDT: 0F 01 /2 and /3, memory operand.
   //
   if (B0 == 0x0F && B1 == 0x01) {
@@ -133,6 +142,52 @@ HandleVm86Privileged (
     Mod   = (UINT8)(ModRm >> 6);
     Reg   = (UINT8)((ModRm >> 3) & 7);
     Rm    = (UINT8)(ModRm & 7);
+    //
+    // SGDT / SIDT: 0F 01 /0 and /1.  Some stubs save the firmware GDTR/IDTR
+    // before installing their own; in VM86 this is privileged, so store the
+    // current values through the guest DS base.
+    //
+    if (Reg == 0 || Reg == 1) {
+      UINTN   StoreLen = 3;
+      UINTN   StoreEa;
+      UINT64  StoreDs;
+      UINT64  StoreLimit;
+      UINT64  StoreBase;
+      if (Mod == 0 && Rm == 6) {
+        StoreEa = *(volatile UINT16 *)(UINTN)(Lin + 3);
+        StoreLen += 2;
+      } else {
+        UINTN  Sb;
+        switch (Rm) {
+          case 0: Sb = X86GetGpr64 (REG_RAX) & 0xFFFF; break;
+          case 1: Sb = X86GetGpr64 (REG_RCX) & 0xFFFF; break;
+          case 2: Sb = X86GetGpr64 (REG_RDX) & 0xFFFF; break;
+          case 3: Sb = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
+          case 4: Sb = X86GetGpr64 (REG_RSP) & 0xFFFF; break;
+          case 5: Sb = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
+          case 6: Sb = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
+          default: Sb = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
+        }
+        StoreEa = Sb;
+        if (Mod == 1) { StoreEa += *(volatile UINT8 *)(UINTN)(Lin + 3); StoreLen += 1; }
+        else if (Mod == 2) { StoreEa += *(volatile UINT16 *)(UINTN)(Lin + 3); StoreLen += 2; }
+        StoreEa &= 0xFFFF;
+      }
+      if (VmxRead (VMCS_GUEST_DS_BASE, &StoreDs) != EFI_SUCCESS) {
+        StoreDs = 0;
+      }
+      if (Reg == 0) {
+        (VOID)VmxRead (VMCS_GUEST_GDTR_LIMIT, &StoreLimit);
+        (VOID)VmxRead (VMCS_GUEST_GDTR_BASE, &StoreBase);
+      } else {
+        (VOID)VmxRead (VMCS_GUEST_IDTR_LIMIT, &StoreLimit);
+        (VOID)VmxRead (VMCS_GUEST_IDTR_BASE, &StoreBase);
+      }
+      *(volatile UINT16 *)(UINTN)(StoreDs + StoreEa) = (UINT16)StoreLimit;
+      *(volatile UINT32 *)(UINTN)(StoreDs + StoreEa + 2) = (UINT32)StoreBase;
+      VmxWrite (VMCS_GUEST_RIP, Rip + StoreLen);
+      return TRUE;
+    }
     if (Reg != 2 && Reg != 3) {
       return FALSE;
     }
