@@ -109,6 +109,7 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|FALSE|BOOLEAN|0x00000005
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
+gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
 
 [PcdsFixedAtBuild]
   #

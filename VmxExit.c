@@ -987,6 +987,48 @@ HandleCrAccess (
       }
       CurGuestCr0 = (CurGuestCr0 & HostOwned0) | (NewCr0 & ~HostOwned0);
       VmxWrite (VMCS_GUEST_CR0, CurGuestCr0);
+        //
+        // Shadow paging (PcdSse42HvShadowPaging).
+        //
+        // A legal guest here always has PG=1: CR0_FIXED0 contains PG and this CPU
+        // has no Unrestricted Guest.  A guest that wants paging off (legacy boot
+        // protocols, 16/32-bit loaders) therefore cannot be given it literally.
+        // We keep the real state legal - PG=1, PAE=1, CR3 -> identity tables -
+        // and let the read shadow report PG=0/PAE=0, so the guest believes what
+        // it asked for while its "unpaged" accesses translate 1:1.
+        //
+        // The decision MUST come from NewCr0 (what the guest wrote).  Using the
+        // merged value never fires: PG is not host-owned, so the merge keeps the
+        // real PG=1.
+        //
+        if (SSE42HV_SHADOW_PAGING) {
+          UINTN  SpCpu = VmxGetCurrentCpuIndex ();
+          if (SpCpu < SSE42HV_MAX_VCPU) {
+            if ((NewCr0 & BIT31) == 0 && !gVmxContext[SpCpu].ShadowPaging) {
+              UINTN   SpCr3 = 0;
+              UINT64  SpCr4 = 0;
+              if (VmxRead (VMCS_GUEST_CR3, &SpCr3) == EFI_SUCCESS) {
+                gVmxContext[SpCpu].ShadowCr3 = (UINT64)SpCr3;
+              }
+              gVmxContext[SpCpu].ShadowPaging = TRUE;
+              VmxWrite (VMCS_GUEST_CR3, gVmxHostBlock.Pml4Phys);
+              if (VmxRead (VMCS_GUEST_CR4, &SpCr4) == EFI_SUCCESS) {
+                VmxWrite (VMCS_GUEST_CR4, SpCr4 | BIT5);
+              }
+              DEBUG ((DEBUG_WARN,
+                      "[Sse42Hv] shadow paging ON: guest PG=0, CR3 -> identity, saved CR3=0x%lx\n",
+                      gVmxContext[SpCpu].ShadowCr3));
+            } else if ((NewCr0 & BIT31) != 0 && gVmxContext[SpCpu].ShadowPaging) {
+              gVmxContext[SpCpu].ShadowPaging = FALSE;
+              if (gVmxContext[SpCpu].ShadowCr3 != 0) {
+                VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxContext[SpCpu].ShadowCr3);
+              }
+              DEBUG ((DEBUG_WARN,
+                      "[Sse42Hv] shadow paging OFF: guest CR3=0x%lx restored\n",
+                      gVmxContext[SpCpu].ShadowCr3));
+            }
+          }
+        }
 
       //
       // If the guest is turning paging off, it is leaving long mode - and the
@@ -2057,6 +2099,20 @@ VmxExitDispatch (
       // VM-entry interrupt-information field at 0.  A value left over from
       // an earlier exit is delivered as a bogus exception on this entry.
       //
+      //
+      // Diagnostic: whatever ends up in the entry-interrupt-information field is
+      // what the CPU will deliver on resumption.  Log it when it is non-zero so a
+      // stray vector can be traced to the exit that produced it.
+      //
+      {
+        UINTN  ArmedInfo = 0;
+        if (VmxRead (VMCS_CTRL_ENTRY_INTERRUPT_INFO, &ArmedInfo) == EFI_SUCCESS && ArmedInfo != 0) {
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] resume with entry-info=0x%lx (vector 0x%lx) prev-reason=%lu rip=0x%lx\n",
+                  (UINT64)ArmedInfo, (UINT64)(ArmedInfo & 0xFF), (UINT64)mPrevExitReason,
+                  (UINT64)gGuestCurrent->OrigRip));
+        }
+      }
       if (!mEntryInfoArmed) {
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
       }

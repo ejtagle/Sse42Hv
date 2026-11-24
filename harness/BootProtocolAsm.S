@@ -3,40 +3,64 @@
 #
 #  Helpers for the x86 boot protocol path.
 #
-#    VOID AsmLoadBootGdt (VOID);
-#      Installs a GDT whose selector 0x08 is a flat 32-bit code segment and
-#      0x10 a flat 32-bit data segment.  Those are the selectors the mode
-#      switch (MdePkg's AsmDisablePaging64) far-transfers into.
+#  VOID EFIAPI AsmJumpKernel64 (UINT32 EntryPoint, UINT32 BootParams,
+#                               UINT32 StackTop);
+#      rcx = kernel 64-bit entry point (physical, < 4 GB)
+#      rdx = physical address of boot_params (goes to %rsi)
+#      r8  = stack top (physical)
 #
-#  The actual long-mode -> protected-mode transition is NOT hand-rolled here:
-#  MdePkg's AsmDisablePaging64 already does it correctly (it copies the
-#  transition stub below 4 GB, clears CR0.PG, then EFER.LME, then CR4.PAE, and
-#  transfers control with the caller's context registers).  Using it removes a
-#  whole class of mistakes from this file.
+#  Why the 64-bit entry and not the 32-bit one: without Unrestricted Guest
+#  (which Penryn lacks) a VMX guest must keep CR0.PG set - IA32_VMX_CR0_FIXED0
+#  has PG in it, so a guest that clears paging is an invalid guest state and VM
+#  entry fails.  The 32-bit boot protocol requires exactly that state, so it
+#  cannot be used under this hypervisor.  The 64-bit entry point (xloadflags
+#  XLF_KERNEL_64) runs with paging enabled, which is legal here, and the
+#  firmware's identity map already covers the kernel.
 #------------------------------------------------------------------------------
 
     .text
     .code64
 
-// null, code32 (flat 4 GB, D=1, L=0), data32 (flat 4 GB, D=1)
+// null, 64-bit code (L=1), data
     .align 16
-gBootGdt:
+gKernGdt:
     .quad 0x0000000000000000            // 0x00 null
-    .quad 0x00CF9A000000FFFF            // 0x08 code32
-    .quad 0x00CF92000000FFFF            // 0x10 data32
+    .quad 0x00AF9A000000FFFF            // 0x08 code64: L=1, D=0
+    .quad 0x00CF92000000FFFF            // 0x10 data
 
 //
-// LGDT in 64-bit mode reads a TEN-byte pseudo-descriptor (2-byte limit plus an
-// 8-byte base).  A 6-byte, 32-bit style descriptor here makes the CPU load
-// garbage for the high half of the base.
+// LGDT in 64-bit mode reads a TEN-byte pseudo-descriptor.
 //
     .align 16
-gBootGdtDesc:
+gKernGdtDesc:
     .word 0x17                          // limit: 24 bytes - 1
-    .quad gBootGdt                      // base, 64-bit form
+    .quad gKernGdt
 
-ASM_GLOBAL ASM_PFX(AsmLoadBootGdt)
-ASM_PFX(AsmLoadBootGdt):
+    .align 16
+ASM_GLOBAL ASM_PFX(AsmJumpKernel64)
+ASM_PFX(AsmJumpKernel64):
     cli
-    lgdt    gBootGdtDesc(%rip)
-    ret
+    lgdt    gKernGdtDesc(%rip)
+
+    # Reload the data segments from our own GDT; CS stays as-is (64-bit).
+    movw    $0x10, %ax
+    movw    %ax, %ds
+    movw    %ax, %es
+    movw    %ax, %ss
+    movw    %ax, %fs
+    movw    %ax, %gs
+
+    movl    %ecx, %eax                  # entry point
+    movl    %edx, %esi                  # boot_params -> %rsi
+    movl    %r8d, %esp                  # 32-bit store zero-extends into %rsp
+
+    # Boot protocol: no interrupts, direction flag clear, other GPRs zero.
+    xorl    %ebp, %ebp
+    xorl    %edi, %edi
+    xorl    %ebx, %ebx
+    xorl    %edx, %edx
+    cld
+
+    jmp     *%rax
+
+// GDT and descriptor as defined above.

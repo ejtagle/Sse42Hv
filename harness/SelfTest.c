@@ -46,15 +46,17 @@ STATIC EFI_GUID  mInitrdMediaGuid = LINUX_EFI_INITRD_MEDIA_GUID;
 // Kernel command line, passed through either the EFI stub's LoadOptions or the
 // boot protocol's cmd_line_ptr.
 //
-STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 console=tty0 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200";
+STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 nokaslr acpi=off nolapic nosmp";
 
 //
 // 64-bit -> 32-bit protected mode transition and jump (BootProtocolAsm.S).
 //
 VOID
 EFIAPI
-AsmLoadBootGdt (
-  VOID
+AsmJumpKernel64 (
+  IN UINT32  EntryPoint,
+  IN UINT32  BootParams,
+  IN UINT32  StackTop
   );
 
 STATIC UINT8  *mKernel      = NULL;
@@ -478,9 +480,30 @@ BootBzImage (
   // CR0.PG, EFER.LME and CR4.PAE in the documented order, and transfers with
   // Context1 in ESI - which is where the boot protocol wants boot_params.
   //
-  AsmLoadBootGdt ();
-  AsmDisablePaging64 (0x08, Code32, (UINT32)BootParamsPhys, 0,
-                      (UINT32)(StackPhys + 0x1000 - 16));
+  //
+  // Entry path.  The 32-bit boot protocol requires CR0.PG=0, which is not a
+  // legal guest state under VT-x without Unrestricted Guest:
+  // IA32_VMX_CR0_FIXED0 contains PG, so VM entry rejects a guest with paging
+  // off.  Penryn has no Unrestricted Guest, so we use the kernel's 64-bit
+  // entry point instead (setup header xloadflags bit 1, XLF_KERNEL_64).
+  // That path runs with paging enabled - a legal guest state - and the
+  // firmware's identity map already covers the kernel.
+  //
+  {
+    UINT16  XloadFlags = *(UINT16 *)(UINTN)(Image + 0x236);
+
+    if ((XloadFlags & BIT1) == 0) {
+      Serial ("[SELFTEST] bzImage: no XLF_KERNEL_64 - the 32-bit protocol "
+              "cannot run under VT-x without unrestricted guest\r\n");
+      CpuDeadLoop ();
+    }
+    Serial ("[SELFTEST] bzImage: entering the 64-bit entry point "
+            "(paging stays on)\r\n");
+  }
+
+  AsmJumpKernel64 ((UINT32)(KernelPhys + 0x200), (UINT32)BootParamsPhys,
+                   (UINT32)(StackPhys + 0x1000 - 16));
+
   return TRUE;
 }
 

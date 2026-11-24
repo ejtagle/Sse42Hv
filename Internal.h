@@ -9,6 +9,13 @@
 #define __SSE42HV_INTERNAL_H__
 
 #include <Uefi.h>
+
+//
+// Shadow paging: keep the real guest legal (PG=1, PAE=1, CR3 -> identity)
+// while the read shadow reports what the guest asked for.  Needed by guests
+// that insist on paging off (legacy boot protocols); Windows does not.
+//
+#define SSE42HV_SHADOW_PAGING  1
 #include <Protocol/MpService.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include "Vmx.h"
@@ -168,6 +175,9 @@ typedef struct {
   UINT64                GuestKernelGsBase;  ///< shadow of IA32_KERNEL_GS_BASE
   UINT64                GuestTscAdjust;     ///< shadow of IA32_TSC_ADJUST
   UINT64                GuestDebugCtl;      ///< shadow of IA32_DEBUGCTL
+
+  BOOLEAN               ShadowPaging;      ///< guest believes CR0.PG=0
+  UINT64                ShadowCr3;         ///< CR3 to install when it re-enables PG
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];

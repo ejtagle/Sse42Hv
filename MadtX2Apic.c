@@ -27,6 +27,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
+#define MADT_REWRITE_TEST  1   // 0 = leave the firmware MADT alone (debug)
 #define MADT_SIG            0x43495041u   /* "APIC" little-endian */
 #define RSDP_SIG_0          0x52          /* 'R' */
 #define ACPI_HDR_SIZE       36u
@@ -159,6 +160,11 @@ Sse42HvMadtExposeX2Apic (
   OUT UINT8  **NewMadt
   )
 {
+  // TEST: MADT rewrite disabled to see whether the Linux early boot
+  // stalls in ACPI parsing.  Set MADT_REWRITE_TEST to 1 to restore.
+  #if !MADT_REWRITE_TEST
+  return EFI_UNSUPPORTED;
+  #endif
   UINT8  *Sdt;
   UINTN   SlotOffset;
   UINTN   EntrySize;
