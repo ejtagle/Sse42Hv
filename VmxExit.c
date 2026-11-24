@@ -1190,6 +1190,17 @@ HandleCrAccess (
         return ExitActionHalt;
       }
       CurGuestCr0 = (CurGuestCr0 & HostOwned0) | (NewCr0 & ~HostOwned0);
+#if SSE42HV_SHADOW_PAGING
+        //
+        // The REAL state must stay legal: CR0_FIXED0 requires PG, and there is no
+        // Unrestricted Guest here, so a guest CR0 with PG=0 fails VM entry.  The
+        // read shadow above already carries what the guest asked for, so forcing
+        // PE|PG here only affects what the CPU executes.  CR3 is switched to the
+        // identity tables in the shadow-paging block below, which keeps the
+        // guest's "unpaged" accesses translating 1:1.
+        //
+        CurGuestCr0 |= CR0_PE | BIT31;
+#endif
       VmxWrite (VMCS_GUEST_CR0, CurGuestCr0);
         //
         // Shadow paging (PcdSse42HvShadowPaging).
@@ -1421,6 +1432,16 @@ HandleCrAccess (
     UINT64  CurGuestCr4;
     if (VmxRead (VMCS_GUEST_CR4, &CurGuestCr4) == EFI_SUCCESS) {
       CurGuestCr4 = (CurGuestCr4 & HostOwned) | ((UINT64)NewCr4 & ~HostOwned);
+#if SSE42HV_SHADOW_PAGING
+        //
+        // While shadow paging is active the REAL CR4 must keep PAE set: the
+        // identity tables are 4-level and PG is forced on, so PAE=0 would be an
+        // inconsistent guest state.  The guest's own view is in the read shadow.
+        //
+        if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].ShadowPaging) {
+          CurGuestCr4 |= BIT5;
+        }
+#endif
       VmxWrite (VMCS_GUEST_CR4, CurGuestCr4);
     }
   }

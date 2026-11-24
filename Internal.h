@@ -15,7 +15,7 @@
 // while the read shadow reports what the guest asked for.  Needed by guests
 // that insist on paging off (legacy boot protocols); Windows does not.
 //
-#define SSE42HV_SHADOW_PAGING  0   // off by default: real PG must stay 1 or VM entry fails
+#define SSE42HV_SHADOW_PAGING  1   // real PG/PAE stay set; the read shadows carry the guest view
 
 //
 // Run a SIPI-initialised AP in virtual-8086 mode instead of interpreting its

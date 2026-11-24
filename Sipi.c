@@ -5223,12 +5223,29 @@ SipiSetupVm86Guest (
   //
   // CR3 + paging: identity tables, so VM86's 20-bit addresses are physical.
   //
-  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, gVmxHostBlock.Pml4Phys)) ||
+  {
+    //
+    // IA-32e mode guest must be OFF: RFLAGS.VM and that entry control cannot
+    // coexist, and with IA-32e off the CPU reads CR3 as a 4-entry PDPT - so CR3
+    // must point at the PDPT, not at the PML4 (which also avoids its reserved
+    // bits).
+    //
+    UINTN   EntryCtls = 0;
+    UINT64  PdptPhys = 0;
+    if (VmxRead (VMCS_CTRL_ENTRY, &EntryCtls) == EFI_SUCCESS) {
+      VmxWrite (VMCS_CTRL_ENTRY, (UINT32)EntryCtls & ~VM_ENTRY_LONG_MODE);
+    }
+    if (gVmxHostBlock.Pml4Phys != 0) {
+      PdptPhys = *(volatile UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys & ~(UINT64)0xFFF;
+    }
+
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, PdptPhys)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE))) {
     return EFI_DEVICE_ERROR;
+  }
   }
   //
   // Segments: base = selector << 4, limit 0xFFFF, DPL 3, 16-bit types,
@@ -5236,8 +5253,8 @@ SipiSetupVm86Guest (
   //
   {
     UINTN  CsSel = ((UINTN)Vector << 8) & 0xFFFF;
-    UINT32  CodeAr = 0x00FA;    // P=1 DPL=3 S=1 type=0xA (code, read)
-    UINT32  DataAr = 0x00F2;    // P=1 DPL=3 S=1 type=0x2 (data, write)
+    UINT32  CodeAr = 0x0000F3;  // VM86 requires exactly 0xF3: P=1 DPL=3 S=1 type=3
+    UINT32  DataAr = 0x0000F3;  // VM86 requires exactly 0xF3 for CS/SS/DS/ES/FS/GS
     if (EFI_ERROR (VmxWrite (VMCS_GUEST_CS_SELECTOR, CsSel)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_CS_BASE, SegBase)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF)) ||
