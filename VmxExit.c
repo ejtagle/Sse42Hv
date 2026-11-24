@@ -65,7 +65,7 @@ UINT8  gInsnBytes[SSE42HV_MAX_VCPU][16];
 // exception on the next VM entry (we have seen vector 0x0F, which is not an
 // architectural exception, kill the machine).
 //
-STATIC BOOLEAN  mEntryInfoArmed;
+STATIC BOOLEAN  mEntryInfoArmed[SSE42HV_MAX_VCPU];   // per CPU: one CPU must not clear another's
 
 STATIC UINT64 mGuestCr2PerCpu[SSE42HV_MAX_VCPU];
 
@@ -317,7 +317,7 @@ HandleException (
       // may be copied to the entry field (bits 31 and 10:0).  Passing the raw
       // value through leaked reserved bits into VM entry.
       //
-      mEntryInfoArmed = TRUE;
+      mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
       VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
                 (UINT32)ExitIntrInfo & 0x80000FFF);
     if ((ExitIntrInfo & VM_EXIT_INTR_ERROR_CODE_VALID) != 0) {
@@ -358,7 +358,7 @@ HandleException (
         // #PF handler observes the faulting linear address.
         mGuestCr2PerCpu[VmxGetCurrentCpuIndex ()] = FaultCr2;
         AsmWriteCr2 (FaultCr2);
-        mEntryInfoArmed = TRUE;
+        mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
                   VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                   VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_PF);
@@ -367,7 +367,7 @@ HandleException (
         return ExitActionResume;
       }
       if (FaultVector == VECTOR_GP) {
-        mEntryInfoArmed = TRUE;
+        mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
                   VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                   VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_GP);
@@ -385,7 +385,7 @@ HandleException (
   // XCR0 bit must raise #GP while leaving XCR0 unchanged.
   //
   if (Status == EFI_DEVICE_ERROR) {
-    mEntryInfoArmed = TRUE;
+    mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
     VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
               VM_EXIT_INTR_VALID |
               VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
@@ -422,7 +422,7 @@ HandleException (
   // guest never saw the #UD it should have.  Use type=3 (hardware
   // exception); #UD does not require an instruction length.
   //
-  mEntryInfoArmed = TRUE;
+  mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
             VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
             (VECTOR_UD & 0xFF));
@@ -592,7 +592,7 @@ HandleExternalInterrupt (
     //
     // Deliver now.  Instruction length is irrelevant for external interrupts.
     //
-    mEntryInfoArmed = TRUE;
+    mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
       VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, (UINT32)ExitIntrInfo & 0x80000FFF);
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] injecting vector 0x%lx (raw info 0x%lx, rip=0x%lx)\n",
@@ -609,7 +609,7 @@ HandleExternalInterrupt (
   // anything we lose, and the window exit fires as soon as injection is legal.
   //
   VmxQueueInterrupt (CpuIndex, (UINT32)ExitIntrInfo);
-  mEntryInfoArmed = TRUE;
+  mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
   VmxSetInterruptWindowExiting (TRUE);
   return ExitActionResume;
@@ -635,7 +635,7 @@ HandleInterruptWindow (
 
   if (VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
     if (GuestCanAcceptInterrupt ()) {
-      mEntryInfoArmed = TRUE;
+      mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, PendingInfo & 0x80000FFF);
       VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
       VmxPopInterrupt (CpuIndex);
@@ -852,7 +852,7 @@ HandleVmxInstruction (
   // length 0 leaves RIP at the faulting instruction, so the guest's
   // #UD handler can read it for diagnostics.
   //
-  mEntryInfoArmed = TRUE;
+  mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
             VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
             (VECTOR_UD & 0xFF));
@@ -1279,35 +1279,18 @@ HandleCrAccess (
     }
     if (AccessType == 2) {
       Shadow0 &= ~BIT3;            // CR0.TS = 0 (CLTS)
-    } else {
+      } else {
         //
-        // LMSW qualification bit 10 = 0 means the operand came from memory,
-        // in which case SrcReg is meaningless and the low 4 bits of the
-        // guest's stack/operand are what the CPU uses.  We have the value in
-        // CR0_READ_SHADOW's low nibble only for the register form, so for the
-        // memory form read the operand from GUEST_LINEAR_ADDR.
+        // LMSW: the SDM puts the source operand in exit-qualification bits
+        // 31:16, so the low 4 bits of CR0 come from there - not from a GPR
+        // (the register field is meaningless for the memory form) and not from
+        // GUEST_LINEAR_ADDR, which in this VMM is a host pointer.
         //
-        {
-          UINTN   Qual = 0;
-          UINT64  LmsrSource;
-
-          if (VmxRead (VMCS_EXIT_QUALIFICATION, &Qual) != EFI_SUCCESS) {
-            Qual = 0;
-          }
-          if ((Qual & BIT10) != 0) {
-            LmsrSource = X86GetGpr64 ((X86_GPR)SrcReg);
-          } else {
-            UINTN  Lin = 0;
-            if (VmxRead (VMCS_GUEST_LINEAR_ADDR, &Lin) == EFI_SUCCESS) {
-              LmsrSource = (UINT64)*(volatile UINT16 *)(UINTN)Lin;
-            } else {
-              LmsrSource = 0;
-            }
-          }
-          Shadow0 = (Shadow0 & ~(UINT64)0xF) | (LmsrSource & 0xF);
+        UINTN  LmswQual = 0;
+        if (VmxRead (VMCS_EXIT_QUALIFICATION, &LmswQual) == EFI_SUCCESS) {
+          Shadow0 = (Shadow0 & ~(UINT64)0xF) | ((LmswQual >> 16) & 0xF);
         }
-      Shadow0 = (Shadow0 & ~(UINT64)0xF) | (X86GetGpr64 ((X86_GPR)SrcReg) & 0xF);
-    }
+      }
     VmxWrite (VMCS_CR0_READ_SHADOW, Shadow0);
     //
     // K2 (v0.25.10 fix): CLTS clears CR0.TS, which the CPU reads from
@@ -1485,7 +1468,7 @@ InjectEmulatorFault (
     mGuestCr2PerCpu[VmxGetCurrentCpuIndex ()] = Cr2;
     AsmWriteCr2 (Cr2);
   }
-  mEntryInfoArmed = TRUE;
+  mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
             VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
             VM_ENTRY_INTR_ERROR_CODE_VALID | (UINTN)Vector);
@@ -2231,7 +2214,7 @@ VmxExitDispatch (
       // disabled - the guest sees #UD.
       //
       case VmxExitReasonVmcall:
-        mEntryInfoArmed = TRUE;
+        mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
                   VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                   (VECTOR_UD & 0xFF));
@@ -2336,10 +2319,10 @@ VmxExitDispatch (
                   (UINT64)gGuestCurrent->OrigRip));
         }
       }
-      if (!mEntryInfoArmed) {
+      if (!mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU]) {
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
       }
-      mEntryInfoArmed = FALSE;
+      mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = FALSE;
     if (Action == ExitActionResume) {
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);

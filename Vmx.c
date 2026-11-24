@@ -1662,7 +1662,7 @@ VmxSetupVmcsControls (
   // launch will fail - but that is better than silently delivering
   // interrupts to a host IDT that cannot handle them.
   //
-  PinCtrls = PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING | PIN_PREEMPTION_TIMER;
+  PinCtrls = PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING;
   PinCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS
                                       : MSR_IA32_VMX_PINBASED_CTLS,
                             PinCtrls, TrueCtrls);
@@ -1673,7 +1673,7 @@ VmxSetupVmcsControls (
   // each expiry samples GUEST_RIP, which is how a guest spinning with
   // interrupts disabled becomes visible at all.
   //
-  (VOID)VmxWrite (VMCS_GUEST_PREEMPTION_TIMER, 0x7FFFFFFF);
+  // (VMX-preemption timer not requested: Penryn/Bochs do not advertise it)
   {
     UINTN  PinReadback = 0;
     if (AsmVmread (VMCS_CTRL_PIN, &PinReadback) == 0) {
