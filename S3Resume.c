@@ -669,9 +669,9 @@ S3VmxReArm (
     // mode).
     //
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
-                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 8)) ||
+                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12)) ||
         !LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
-                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 8))) {
+                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12))) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3 resume: SIPI to APIC %u stuck\n",
               gVmxContext[i].ApicId));
@@ -822,9 +822,9 @@ S3PerformArmedSleep (
       continue;
     }
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
-                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 8)) ||
+                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12)) ||
         !LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
-                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 8))) {
+                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12))) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3 entry: SIPI to AP %lu (APIC %u) stuck\n",
               (UINT64)i, gVmxContext[i].ApicId));

@@ -119,8 +119,17 @@ ApicSetBaseMsr (
   // Keep the base address (bits 12+) and the three software bits: BSP (8),
   // x2APIC enable (10), global enable (11).
   //
-  mApicBaseMsr[ApicCurrentCpu ()] = (Value & 0x00000000FFFFF000ULL) |
-                                    (Value & 0x0000000000000F00ULL);
+  //
+  // Pin the BSP flag: it is read-only on real silicon (bit 8 reflects the
+  // hardware strap, not a guest choice).  Letting a guest write it produces a
+  // 'second BSP' on an AP, or - worse - clears it on the BSP and resurrects the
+  // 'no CPU is the BSP' bug by a different path.  Only x2APIC enable (10) and
+  // global enable (11) are guest-writable.
+  //
+  mApicBaseMsr[ApicCurrentCpu ()] =
+    (Value & 0x0000000000000C00ULL) |
+    (Value & 0x00000000FFFFF000ULL) |
+    (mApicBaseMsr[ApicCurrentCpu ()] & 0x0000000000000100ULL);
   mApicBaseValid[ApicCurrentCpu ()] = TRUE;
   mX2ApicMode  = ((Value & 0x400) != 0);
   DEBUG ((DEBUG_INFO,
@@ -172,8 +181,9 @@ ApicMsrToOffset (
   )
 {
   switch (Msr) {
-    case 0x800:                                  // x2APIC ID (read-only)
-    case 0x801:                                  // x2APIC version (read-only)
+    // 0x800/0x801 are reserved in the x2APIC map; the ID and version live at
+    // 0x802/0x803 (MSR = 0x800 + (xAPIC offset >> 4): 0x20 -> 0x802,
+    // 0x30 -> 0x803) and are synthesised in ApicMsrRead below.
     case 0x808: *Offset = XAPIC_TPR;         return TRUE;
     case 0x80B: *Offset = XAPIC_EOI;         return TRUE;
     case 0x80D: *Offset = XAPIC_LDR;         return TRUE;
@@ -241,13 +251,13 @@ ApicMsrRead (
   //
   // Registers that have no MMIO twin are synthesised from the real APIC.
   //
-  if (Msr == 0x800) {                          // x2APIC ID
+  if (Msr == 0x802) {                          // x2APIC ID
     UINT32  ApicId;
     AsmCpuid (1, NULL, &ApicId, NULL, NULL);
     *Value = (UINT64)((ApicId >> 24) & 0xFF);
     return EFI_SUCCESS;
   }
-  if (Msr == 0x801) {                          // x2APIC version
+  if (Msr == 0x803) {                          // x2APIC version
     *Value = 0x00050014ULL;                    // version 5, max LVT 6
     return EFI_SUCCESS;
   }
@@ -292,7 +302,7 @@ ApicMsrWrite (
     MmioWrite32 (Base + XAPIC_ICR_LOW, IcrLow);
     return EFI_SUCCESS;
   }
-  if (Msr == 0x800 || Msr == 0x801) {          // read-only
+  if (Msr == 0x802 || Msr == 0x803 || Msr == 0x800 || Msr == 0x801) {
     return EFI_SUCCESS;
   }
   if (!ApicMsrToOffset (Msr, &Offset)) {
@@ -361,7 +371,7 @@ ApicSelfTest (
     Fails++;
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC: ISR read failed\n"));
   }
-  St = ApicMsrRead (0x800, &Id);
+  St = ApicMsrRead (0x802, &Id);
   if (EFI_ERROR (St)) {
     Fails++;
   } else {

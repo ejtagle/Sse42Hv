@@ -930,7 +930,12 @@ HandleCrAccess (
       UINT64  NewCr0;
       UINT64  OldShadow0;
       UINT64  CurGuestCr0;
-      UINT64  HostOwned0 = CR0_PE | CR0_PG | CR0_CD | CR0_NW;
+      // PE and PG belong to the GUEST: the SIPI path launches an AP in 32-bit
+        // protected mode with paging off, and the guest's own 'mov cr0' that sets
+        // PG is how it enters long mode.  Keeping them host-owned dropped that
+        // write, so the AP far-jumped at a 64-bit descriptor from a non-paged
+        // 32-bit context and #GP'd - every Windows SMP bring-up.
+        UINT64  HostOwned0 = CR0_CD | CR0_NW;
 
       NewCr0 = X86GetGpr64 ((X86_GPR)SrcReg);
       if (VmxRead (VMCS_CR0_READ_SHADOW, &OldShadow0) != EFI_SUCCESS) {

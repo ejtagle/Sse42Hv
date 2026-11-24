@@ -5210,7 +5210,12 @@ SipiEmulateAndLaunch (
   //
   // Point the VM-entry MSR-load list at this AP's EFER before the launch.
   //
-  VmxSetGuestEfer (&gVmxContext[CpuIndex], S.Efer);
+  //
+  // The AP starts in 32-bit protected mode with EFER = 0 (no LME/LMA).  S has
+  // not been initialised yet at this point - it is zeroed a few lines below -
+  // so reading S.Efer here put stack garbage into the VM-entry MSR-load list.
+  //
+  VmxSetGuestEfer (&gVmxContext[CpuIndex], 0);
 
   SetMem (&S, sizeof (S), 0);
 
