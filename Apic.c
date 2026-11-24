@@ -129,7 +129,7 @@ ApicSetBaseMsr (
   mApicBaseMsr[ApicCurrentCpu ()] =
     (Value & 0x0000000000000C00ULL) |
     (Value & 0x00000000FFFFF000ULL) |
-    (mApicBaseMsr[ApicCurrentCpu ()] & 0x0000000000000100ULL);
+    (ApicGetBaseMsr () & 0x0000000000000100ULL);   // seeded read: BSP flag
   mApicBaseValid[ApicCurrentCpu ()] = TRUE;
   mX2ApicMode  = ((Value & 0x400) != 0);
   DEBUG ((DEBUG_INFO,

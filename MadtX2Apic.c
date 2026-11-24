@@ -306,11 +306,12 @@ Sse42HvMadtExposeX2Apic (
       //
       NewTable[Dst + 0] = MADT_TYPE_LX2APIC_NMI;
       NewTable[Dst + 1] = MADT_LX2APIC_NMI_LEN;
-      *(UINT32 *)(NewTable + Dst + 4) = Madt[Src + 2];             // UID
+        *(UINT32 *)(NewTable + Dst + 4) =
+          (Madt[Src + 2] == 0xFF) ? 0xFFFFFFFFU : (UINT32)Madt[Src + 2];   // UID (wildcard widened)
       NewTable[Dst + 8]  = Madt[Src + 3];                          // flags lo
       NewTable[Dst + 9]  = Madt[Src + 4];                          // flags hi
-      NewTable[Dst + 10] = 0;
-      NewTable[Dst + 11] = Madt[Src + 5];                          // LINT#
+        NewTable[Dst + 10] = Madt[Src + 5];                          // LINT#
+        NewTable[Dst + 11] = 0;                                      // padding
       Dst += MADT_LX2APIC_NMI_LEN;
     } else if (Type == MADT_TYPE_LAPIC_OVR) {
       DroppedCount++;

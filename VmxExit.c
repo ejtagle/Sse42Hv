@@ -96,7 +96,7 @@ HandleException (
 
   if (Vector != VECTOR_UD) {
     //
-    // Not #UD Ã¢â‚¬â€ let it propagate.  Re-inject the same exception into
+    // Not #UD ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â let it propagate.  Re-inject the same exception into
     // the guest and resume.
     //
     VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, (UINT32)ExitIntrInfo);
@@ -193,7 +193,7 @@ HandleException (
   // V3 (v0.25.10): inject #UD as a hardware exception (type=3), not
   // type=0 (external interrupt).  The prior code wrote
   // `VM_EXIT_INTR_VALID | (VECTOR_UD & 0xFF)` which left the type
-  // field (bits 10:8) = 0 Ã¢â‚¬â€ "external interrupt".  On real Intel
+  // field (bits 10:8) = 0 ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â "external interrupt".  On real Intel
   // silicon this fails the VM-entry interruption-info consistency
   // check (VM-instruction error 28), which C6 then halts on, so the
   // guest never saw the #UD it should have.  Use type=3 (hardware
@@ -212,13 +212,13 @@ HandleException (
 // On an external-interrupt exit (reason 1) the CPU already ACKed the
 // interrupt on exit (EXIT_CTRL_ACK_INTR is set).  We must RE-INJECT
 // it via VM-entry interruption-info so the guest sees the interrupt
-// and its handler runs Ã¢â‚¬â€ otherwise the OS's APIC timer (vector 0x20
+// and its handler runs ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â otherwise the OS's APIC timer (vector 0x20
 // on Windows / 0xEF on Linux) is silently dropped, and the guest's
 // scheduler stalls.  This was the prior review's M2 finding: dropping
 // the interrupt "works" for early boot but causes CLOCK_WATCHDOG_TIMEOUT
 // once the OS enables the LAPIC timer.
 //
-// VMCS_RO_EXIT_INTERRUPT_INFO field layout (SDM Ã‚Â§27.2.2):
+// VMCS_RO_EXIT_INTERRUPT_INFO field layout (SDM ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§27.2.2):
 //   bit 31     valid
 //   bits 7:0   vector
 //   bits 10:8  type (0=hw ext intr)
@@ -578,10 +578,10 @@ HandleMachineCheck (
 // nested-virt caller will fail to initialise, gracefully and silently.
 //
 // This handler is defence-in-depth.  If a guest somehow executes a VMX
-// instruction anyway Ã¢â‚¬â€ a kernel-mode driver probing directly without
+// instruction anyway ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a kernel-mode driver probing directly without
 // consulting CPUID, a bootloader that cached CPUID before our hook ran,
 // or a future CPU that introduces a new VMX instruction we do not yet
-// know about Ã¢â‚¬â€ the architecturally-correct response is to deliver #UD
+// know about ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the architecturally-correct response is to deliver #UD
 // (Invalid Opcode, vector 6).  That is what the silicon itself would do
 // if CR4.VMXE were 0 or if VMX were disabled by BIOS, and it is what
 // KVM does in its handle_vmx_instruction() path for nested guests that
@@ -589,7 +589,7 @@ HandleMachineCheck (
 //
 // We inject #UD with instruction-length 0 so the guest's #UD handler
 // sees RIP pointing at the faulting VMX instruction (it can then decide
-// how to interpret the situation Ã¢â‚¬â€ typically by terminating the
+// how to interpret the situation ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â typically by terminating the
 // offending process or, for the kernel, bug-checking with
 // INVALID_OPCODE_IN_VMX_ROOT_MODE or similar).
 //
@@ -604,7 +604,7 @@ HandleVmxInstruction (
   VmxRead (VMCS_RO_EXIT_REASON, &ExitReason);
 
   DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] VMX insn exit reason %u at RIP=0x%lx Ã¢â‚¬â€ injecting #UD "
+          "[Sse42Hv] VMX insn exit reason %u at RIP=0x%lx ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â injecting #UD "
           "(guest should not see VT-x; CPUID.01H:ECX[5] is masked)\n",
           (UINT32)VMCS_EXIT_REASON_BASIC (ExitReason),
           gGuestCurrent->OrigRip));
@@ -631,13 +631,13 @@ HandleVmxInstruction (
 //
 // INIT-signal exit (reason 3).  An INIT delivered to a guest in VMX
 // non-root ALWAYS exits (there is no opt-out bit in the pin-based
-// controls Ã¢â‚¬â€ see the comment in Vmx.h).  The OS sends INIT as the
+// controls ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â see the comment in Vmx.h).  The OS sends INIT as the
 // first step of the standard INIT-SIPI-SIPI AP wake-up sequence.
 //
 // We model the architecturally-correct response: place this CPU into
-// the WAIT-FOR-SIPI activity state (SDM Ã‚Â§25.4.2 "Guest Activity
+// the WAIT-FOR-SIPI activity state (SDM ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§25.4.2 "Guest Activity
 // State"), reset the per-CPU SipiVector, and resume.  The AP will
-// remain in WAIT-FOR-SIPI Ã¢â‚¬â€ issuing no further exits Ã¢â‚¬â€ until a SIPI
+// remain in WAIT-FOR-SIPI ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â issuing no further exits ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â until a SIPI
 // arrives and exits via HandleSipi.
 //
 // We do NOT touch guest RIP/RSP/CR state here: the architecture says
@@ -691,13 +691,13 @@ HandleInit (
   // arrives.  The architecturally correct state is WAIT_FOR_SIPI
   // (value 3), but that activity state is only legal if
   // IA32_VMX_MISC (MSR 0x485) bit 8 is set.  Penryn / Wolfdale
-  // (Core 2 E8x00) advertises bit 8 = 0 Ã¢â‚¬â€ on those parts VM-entry
+  // (Core 2 E8x00) advertises bit 8 = 0 ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â on those parts VM-entry
   // with GUEST_ACTIVITY_STATE = 3 fails the guest-state consistency
   // check (VM-entry failure, insn-error), which would hang the AP on
   // the first INIT the OS sends.
   //
   // The cached bit (read once in VmxHostPrepare) is the only source
-  // of truth we have here Ã¢â‚¬â€ we do not assume either way.  When the
+  // of truth we have here ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â we do not assume either way.  When the
   // bit is clear we fall back to HLT (activity state 1), which is
   // universally supported on every VMX-capable CPU since Pentium 4
   // (VMX_MISC bit 6).  The AP halts cleanly; the software
@@ -729,7 +729,7 @@ HandleInit (
 // If the CPU was in WAIT-FOR-SIPI (i.e. we had seen an INIT first),
 // the SIPI transitions it to ACTIVE.  If it was already ACTIVE, the
 // SIPI is treated as a second SIPI in the standard INIT-SIPI-SIPI
-// sequence Ã¢â‚¬â€ the OS sends two as a belt-and-braces measure; the
+// sequence ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the OS sends two as a belt-and-braces measure; the
 // second one is architecturally a no-op for an AP that is already
 // running, so we just resume.
 //
@@ -770,7 +770,7 @@ HandleSipi (
     // at the SIPI vector in REAL MODE (CS.selector = vector << 8,
     // CS.base = vector << 12, IP = 0).  Without Unrestricted Guest
     // (which Wolfdale lacks), VMX cannot VM-entry a real-mode guest
-    // Ã¢â‚¬â€ the VMCS guest-state checks fail on CR0.PE = 0.
+    // ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the VMCS guest-state checks fail on CR0.PE = 0.
     //
     // So instead of setting CR0.PE = 0 in the guest VMCS and trying
     // to VMRESUME (which would fail with "invalid guest state"), we
@@ -791,7 +791,7 @@ HandleSipi (
     return SipiEmulateAndLaunch (Vector, CpuIndex);
   } else {
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] CPU%lu: SIPI vec=0x%02x (already active Ã¢â‚¬â€ no-op)\n",
+            "[Sse42Hv] CPU%lu: SIPI vec=0x%02x (already active ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â no-op)\n",
             CpuIndex, Vector));
   }
 
@@ -871,13 +871,13 @@ HandleXsetbv (
 
 //
 // CR-access exit (reason 28).  We trap only CR4 writes that touch
-// CR4.OSXSAVE Ã¢â‚¬â€ the one bit we marked host-owned in the CR4 guest/host
+// CR4.OSXSAVE ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the one bit we marked host-owned in the CR4 guest/host
 // mask.  The guest-visible CR4 read shadow keeps OSXSAVE set (we lied
 // about it in CPUID.1), and we accept whatever else the guest tries to
 // write to CR4 by reflecting the non-OSXSAVE bits into the shadow.
 //
 // Exit-qualification format for control-register accesses
-// (SDM Vol. 3C Ã‚Â§27.2.1, Table 27-3):
+// (SDM Vol. 3C ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§27.2.1, Table 27-3):
 //   bits 3:0   CR number (0, 1, 4, 8)
 //   bits 5:4   access type: 0 = mov to cr, 1 = mov from cr,
 //                           2 = clts, 3 = lmsw
@@ -915,7 +915,7 @@ HandleCrAccess (
   // PE/PG/CD/NW, guest writes to CR0 (mov cr0, reg / CLTS / LMSW)
   // trap here too.  We update the read shadow's guest-owned bits so
   // guest reads see what it wrote, but the host-owned bits (PE/PG/
-  // CD/NW) are preserved at the host's values Ã¢â‚¬â€ the guest cannot
+  // CD/NW) are preserved at the host's values ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the guest cannot
   // actually clear CR0.PG (which would make the host run unpaged and
   // triple-fault).  This is the standard CR0 shadow-page approach.
   //
@@ -944,7 +944,7 @@ HandleCrAccess (
       //
       // K2 (v0.25.10 fix): the prior code updated ONLY the read shadow.
       // The CPU uses VMCS_GUEST_CR0 (not the shadow) to drive the
-      // guest's actual execution Ã¢â‚¬â€ CR0.TS (FPU trap), CR0.EM (x87
+      // guest's actual execution ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â CR0.TS (FPU trap), CR0.EM (x87
       // emulate), CR0.MP (WAIT alignment), CR0.AM, CR0.WP.  Guest
       // writes to those bits were silently dropped from the live
       // guest CR0, so the guest's CLTS / MOV CR0 had no effect on
@@ -994,7 +994,7 @@ HandleCrAccess (
   //
   // CLTS (access type 2, CR0) and LMSW (access type 3, CR0): both touch
   // only CR0.TS (a guest-owned bit we don't host-own), so they would
-  // not normally trap.  Handle them defensively anyway Ã¢â‚¬â€ mirror the
+  // not normally trap.  Handle them defensively anyway ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â mirror the
   // shadow and advance RIP.
   //
   if (CrNum == 0 && (AccessType == 2 || AccessType == 3)) {
@@ -1014,7 +1014,7 @@ HandleCrAccess (
     // K2 (v0.25.10 fix): CLTS clears CR0.TS, which the CPU reads from
     // VMCS_GUEST_CR0 to decide whether to trap FPU instructions.  The
     // prior code updated only the shadow, so the guest's CLTS had no
-    // effect on FPU trapping Ã¢â‚¬â€ the CPU kept injecting #NM.  Mirror
+    // effect on FPU trapping ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the CPU kept injecting #NM.  Mirror
     // the TS change into VMCS_GUEST_CR0.
     //
     if (VmxRead (VMCS_GUEST_CR0, &CurGuestCr0) == EFI_SUCCESS) {
@@ -1083,7 +1083,7 @@ HandleCrAccess (
 
   if (CrNum != 4 || AccessType != 0) {
     //
-    // Not a `mov cr4, reg` Ã¢â‚¬â€ we don't expect to trap anything else,
+    // Not a `mov cr4, reg` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â we don't expect to trap anything else,
     // since only CR4.OSXSAVE is host-owned.  Fall through to the
     // unhandled-exit policy.
     //
@@ -1106,7 +1106,7 @@ HandleCrAccess (
   //
   // Read the current CR4 read shadow and update its guest-owned bits
   // with the new value.  OSXSAVE stays at whatever value we previously
-  // set (1, because we lied) Ã¢â‚¬â€ the host-owned bits are NOT updated
+  // set (1, because we lied) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the host-owned bits are NOT updated
   // here; only the guest-owned bits change.
   //
   if (VmxRead (VMCS_CR4_READ_SHADOW, &OldShadow) != EFI_SUCCESS) {
@@ -1120,7 +1120,7 @@ HandleCrAccess (
 
   //
   // K2 (v0.25.10 fix): the prior code updated ONLY the CR4 read shadow.
-  // VMCS_GUEST_CR4 drives the guest's actual execution Ã¢â‚¬â€ CR4.PAE (paging
+  // VMCS_GUEST_CR4 drives the guest's actual execution ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â CR4.PAE (paging
   // mode), CR4.PSE (4 MB pages), CR4.PGE (global pages), CR4.SMEP/SMAP,
   // CR4.OSFXSR.  Guest writes to those bits were silently dropped from
   // the live guest CR4, so the guest's CR4 writes had no effect on
@@ -1168,7 +1168,7 @@ InjectEmulatorFault (
 
   if (!EmulatorGetPendingFault (&Vector, &ErrorCode, &Cr2)) {
     //
-    // The memory helper failed without classifying a guest fault Ã¢â‚¬â€ most
+    // The memory helper failed without classifying a guest fault ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â most
     // likely a host-side physical read failure.  Nothing sensible can be
     // injected.
     //
@@ -1308,7 +1308,7 @@ HandleStringIo (
 
 //
 // I/O instruction exit (reason 30).  The exit qualification layout
-// (SDM Vol. 3C Ã‚Â§27.2.1, Table 27-5):
+// (SDM Vol. 3C ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§27.2.1, Table 27-5):
 //
 //   bits 31:16  I/O port number
 //   bits   2:0  access size code: 0 = 1 byte, 1 = 2 bytes, 3 = 4 bytes
@@ -1318,8 +1318,8 @@ HandleStringIo (
 //   bit    5    REP prefix present
 //   bit    6    immediate-encoding form (IN/OUT imm8)
 //
-// For the SSE4.2 hypervisor the only port we care about is PM1a_CNT Ã¢â‚¬â€
-// the FADT power-management control register Ã¢â‚¬â€ because writes there
+// For the SSE4.2 hypervisor the only port we care about is PM1a_CNT ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â
+// the FADT power-management control register ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â because writes there
 // with SLP_EN set are how every OS suspends, hibernates, and shuts
 // down.  The S3 policy is enforced here:
 //
@@ -1331,7 +1331,7 @@ HandleStringIo (
 //   * SLP_EN set and SLP_TYP == learned S5:  clean teardown + real
 //     OUT.  S5 (soft off) is a full power loss: the next boot is a
 //     cold boot, the firmware re-runs DXE, Sse42Hv re-loads.  Safe
-//     to VMXOFF here unconditionally Ã¢â‚¬â€ APs are reset by the power
+//     to VMXOFF here unconditionally ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â APs are reset by the power
 //     loss so their VMX state does not matter.
 //
 //   * SLP_EN set and SLP_TYP == learned S3, S3 DISARMED (default):
@@ -1408,7 +1408,7 @@ HandleIoInstruction (
   }
 
   if (Size == 0) {    //
-    // Reserved encoding Ã¢â‚¬â€ we cannot tell what the guest meant.  Skip the
+    // Reserved encoding ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â we cannot tell what the guest meant.  Skip the
     // access (advance RIP) rather than looping on it, and make the event
     // visible in the log: this should never happen on real silicon.
     //
@@ -1449,7 +1449,7 @@ HandleIoInstruction (
   }
 
   //
-  // Decode the value being written (OUT direction only Ã¢â‚¬â€ INs to
+  // Decode the value being written (OUT direction only ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â INs to
   // PM1a_CNT are not sleep writes; pass them through to hardware).
   //
   if (!IsIn && Port == Pm1aPort) {
@@ -1472,14 +1472,14 @@ HandleIoInstruction (
     if (IsS3 && Ctx->S3Armed) {
       //
       // Armed S3: perform the clean teardown + real sleep.  This
-      // never returns Ã¢â‚¬â€ the machine suspends to RAM.
+      // never returns ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the machine suspends to RAM.
       //
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] IO: armed S3 sleep write 0x%04x -> port 0x%x "
               "(teardown + real OUT)\n", Value16, Port));
       S3PerformArmedSleep (Pm1aPort, Value16);
       //
-      // If S3PerformArmedSleep returned (it should not Ã¢â‚¬â€ the platform
+      // If S3PerformArmedSleep returned (it should not ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the platform
       // should have suspended), halt to avoid running guest code with
       // VMX off.
       //
@@ -1507,7 +1507,7 @@ HandleIoInstruction (
     if (IsS5) {
       //
       // S5 (soft off): full power loss, next boot is cold.  Safe to
-      // VMXOFF the BSP and issue the real OUT Ã¢â‚¬â€ APs' VMX state is
+      // VMXOFF the BSP and issue the real OUT ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â APs' VMX state is
       // irrelevant after the power cycle.  We do NOT call the full
       // S3PerformArmedSleep machinery (no need to park APs; they get
       // reset).
@@ -1575,46 +1575,49 @@ EFIAPI
 VmxPrepareGuestEntryMode (
   VOID
   )
-{
-  UINTN   EntryControls;
-  UINTN   ExitControls;
-  UINTN   GuestEfer;
-  UINT32  NewControls;
-  EFI_STATUS Status;
+  {
+    UINTN   EntryControls;
+    UINTN   CpuIdx;
+    UINT64  GuestEfer;
+    UINT32  NewControls;
+    EFI_STATUS  Status;
 
-  Status = VmxRead (VMCS_CTRL_ENTRY, &EntryControls);
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-  Status = VmxRead (VMCS_CTRL_EX, &ExitControls);
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
+    CpuIdx = VmxGetCurrentCpuIndex ();
+    if (CpuIdx >= SSE42HV_MAX_VCPU) {
+      return EFI_DEVICE_ERROR;
+    }
 
-  if ((((UINT32)EntryControls & VM_ENTRY_LOAD_IA32_EFER) == 0) ||
-      (((UINT32)ExitControls & (VM_EXIT_SAVE_IA32_EFER | VM_EXIT_LOAD_IA32_EFER)) !=
-       (VM_EXIT_SAVE_IA32_EFER | VM_EXIT_LOAD_IA32_EFER))) {
-    // Legacy VMCS configuration: leave the original entry mode alone.
+    Status = VmxRead (VMCS_CTRL_ENTRY, &EntryControls);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    //
+    // IA-32e mode guest must match EFER.LMA exactly, or VM entry fails with
+    // "invalid guest state" (exit 33).
+    //
+    // Take EFER from the software shadow, NOT from the VMCS field: on this
+    // class of CPU the field does not exist (the value travels through the
+    // VM-entry MSR-load list instead), so a VMREAD of it fails and - in the
+    // previous shape of this function - the whole adjustment was skipped.
+    // That is what broke the moment a guest cleared CR0.PG to leave long mode:
+    // we cleared LMA in the MSR list but left the entry control set, and the
+    // next entry was rejected.
+    //
+    GuestEfer = gVmxContext[CpuIdx].GuestEfer;
+
+    NewControls = (UINT32)EntryControls;
+    if ((GuestEfer & BIT10) != 0) {         // EFER.LMA
+      NewControls |= VM_ENTRY_LONG_MODE;
+    } else {
+      NewControls &= ~VM_ENTRY_LONG_MODE;
+    }
+
+    if (NewControls != (UINT32)EntryControls) {
+      return VmxWrite (VMCS_CTRL_ENTRY, NewControls);
+    }
     return EFI_SUCCESS;
   }
-
-  Status = VmxRead (VMCS_GUEST_IA32_EFER, &GuestEfer);
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-
-  NewControls = (UINT32)EntryControls;
-  if ((GuestEfer & BIT10) != 0) { // EFER.LMA
-    NewControls |= VM_ENTRY_LONG_MODE;
-  } else {
-    NewControls &= ~VM_ENTRY_LONG_MODE;
-  }
-
-  if (NewControls != (UINT32)EntryControls) {
-    return VmxWrite (VMCS_CTRL_ENTRY, NewControls);
-  }
-  return EFI_SUCCESS;
-}
 
 //
 // Dump the VMCS guest state when VM entry fails the consistency checks.
@@ -1721,7 +1724,7 @@ VmxExitDispatch (
 
   //
   // Verbose-only per-exit trace (gated on DEBUG_VERBOSE so a RELEASE
-  // build doesn't flood the serial log Ã¢â‚¬â€ the guest's firmware calls
+  // build doesn't flood the serial log ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the guest's firmware calls
   // CPUID frequently during normal boot).  Enable with the verbose
   // debug print error level to confirm VM-exits are firing.
   //
@@ -1818,7 +1821,7 @@ VmxExitDispatch (
 
       //
       // VMX-instruction exits (VMCLEAR/VMLAUNCH/VMPTRLD/VMPTRST/VMREAD/
-      // VMRESUME/VMWRITE/VMXOFF/VMXON).  See HandleVmxInstruction() Ã¢â‚¬â€
+      // VMRESUME/VMWRITE/VMXOFF/VMXON).  See HandleVmxInstruction() ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â
       // these should never fire because CPUID hides VMX, but if they do
       // we inject #UD rather than halting or silently resuming into an
       // infinite VMXON loop.
@@ -1866,7 +1869,7 @@ VmxExitDispatch (
       // host (the cache is coherent), and the guest issuing them (e.g.
       // Windows during shutdown or before an ACPI sleep transition)
       // expects the instruction to complete.  We advance RIP and resume
-      // Ã¢â‚¬â€ we do NOT re-issue the host instruction, because doing so
+      // ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â we do NOT re-issue the host instruction, because doing so
       // would flush the host's caches (including the VMCS MSR-store
       // list and host stack) unnecessarily.  Multi-CPU cache coherency
       // across VM-exits is maintained by the cache-coherent fabric.
@@ -1892,7 +1895,7 @@ VmxExitDispatch (
       // interface, so inject #UD so the guest's #UD handler (or its
       // "no hypervisor present" fallback) runs.  This matches the
       // architectural behaviour of VMCALL on a CPU where VMX is
-      // disabled Ã¢â‚¬â€ the guest sees #UD.
+      // disabled ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the guest sees #UD.
       //
       case VmxExitReasonVmcall:
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
@@ -1904,13 +1907,13 @@ VmxExitDispatch (
 
       //
       // VM-entry failures (reasons 33 / 34).  These fire when VMLAUNCH or
-      // VMRESUME fails the guest-state or MSR-load consistency checks Ã¢â‚¬â€ they
+      // VMRESUME fails the guest-state or MSR-load consistency checks ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â they
       // are NOT exits from a running guest.  If we fall through to the
       // default case and ExitActionResume, the host issues VMRESUME on the
       // same invalid VMCS, which re-fails identically, producing an
       // infinite tight loop on the affected CPU with no diagnostic.
       //
-      // Instead, read the VM-instruction-error field (SDM Vol 3 Ã‚Â§30.4
+      // Instead, read the VM-instruction-error field (SDM Vol 3 ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§30.4
       // encodes the failure cause), log it, and halt the CPU.  Halting is
       // the correct action: the VMCS is in an inconsistent state and we
       // cannot make forward progress without operator/maintainer diagnosis.
@@ -1960,7 +1963,7 @@ VmxExitDispatch (
             Action = ExitActionResume;
           } else {
             DEBUG ((DEBUG_ERROR,
-                    "[Sse42Hv] unhandled exit %u with no instr length Ã¢â‚¬â€ halting\n",
+                    "[Sse42Hv] unhandled exit %u with no instr length ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â halting\n",
                     Basic));
             Action = ExitActionHalt;
           }

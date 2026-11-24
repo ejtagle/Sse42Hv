@@ -126,7 +126,7 @@
 #define MSR_IA32_ARCH_CAPABILITIES        0x0000010A
 #define MSR_IA32_FLUSH_CMD                0x0000010B
 #define MSR_IA32_MCU_OPT_CTRL             0x00000123   // a.k.a. IA32_TSX_CTRL
-#define MSR_IA32_CORE_CAPABILITIES        0x000000CE
+#define MSR_IA32_CORE_CAPABILITIES        0x000000CF   // SDM: 0xCF (0xCE is IA32_PLATFORM_INFO)
 //
 //   WAITPKG (UMONITOR/UMWAIT/TPAUSE) — advertised only if we set the
 //   WAITPKG bit in CPUID; we do NOT advertise it, but Windows 11 still
