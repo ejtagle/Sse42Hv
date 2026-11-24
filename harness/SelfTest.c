@@ -53,10 +53,8 @@ STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 console=tty0 ignore_loglevel 
 //
 VOID
 EFIAPI
-AsmEnterProtModeKernel (
-  IN UINT32  EntryPoint,
-  IN UINT32  BootParams,
-  IN UINT32  StackTop
+AsmLoadBootGdt (
+  VOID
   );
 
 STATIC UINT8  *mKernel      = NULL;
@@ -474,8 +472,15 @@ BootBzImage (
   Serial ("[SELFTEST] bzImage: booting via the 32-bit boot protocol\r\n");
   ExitBootServicesNow ();
 
-  AsmEnterProtModeKernel (Code32, (UINT32)BootParamsPhys,
-                          (UINT32)(StackPhys + 0x1000 - 16));
+  //
+  // Install our 32-bit segments, then let MdePkg's proven transition do the
+  // long-mode -> protected-mode switch: it copies its stub below 4 GB, clears
+  // CR0.PG, EFER.LME and CR4.PAE in the documented order, and transfers with
+  // Context1 in ESI - which is where the boot protocol wants boot_params.
+  //
+  AsmLoadBootGdt ();
+  AsmDisablePaging64 (0x08, Code32, (UINT32)BootParamsPhys, 0,
+                      (UINT32)(StackPhys + 0x1000 - 16));
   return TRUE;
 }
 

@@ -959,6 +959,27 @@ HandleCrAccess (
       }
       CurGuestCr0 = (CurGuestCr0 & HostOwned0) | (NewCr0 & ~HostOwned0);
       VmxWrite (VMCS_GUEST_CR0, CurGuestCr0);
+
+      //
+      // If the guest is turning paging off, it is leaving long mode - and the
+      // guest's EFER must follow, because our VM-entry MSR-load list reloads
+      // EFER on every entry.  Without this, the guest executes `mov cr0` with
+      // PG clear while LMA is still 1, which is an illegal state: the CPU
+      // raises #GP and the machine triple-faults with no message.  That is
+      // exactly what a 32-bit boot-protocol handoff does, and what an AP does
+      // after SIPI.
+      //
+      if ((CurGuestCr0 & BIT31) == 0) {
+        UINTN   CpuIdx = VmxGetCurrentCpuIndex ();
+        UINT64  Efer   = gVmxContext[CpuIdx].GuestEfer;
+
+        if ((Efer & (BIT8 | BIT10)) != 0) {     // LME | LMA
+          VmxSetGuestEfer (&gVmxContext[CpuIdx], Efer & ~(UINT64)(BIT8 | BIT10));
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] CR0.PG cleared: guest EFER 0x%lx -> long mode off\n",
+                  gVmxContext[CpuIdx].GuestEfer));
+        }
+      }
     }
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS) {
       InsnLen = 3;
