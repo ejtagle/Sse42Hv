@@ -446,6 +446,7 @@ typedef enum {
 // Exception bitmap bit for #UD (vector 6).
 //
 #define EXCEPTION_BITMAP_UD                  (1u << 6)
+#define EXCEPTION_BITMAP_GP                  (1u << 13)   // VM86 privilege transitions
 
 //
 // VM-entry interruption-information field format (SDM Vol. 3C -28.2.4).

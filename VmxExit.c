@@ -83,6 +83,148 @@ STATIC UINT64 mGuestCr2PerCpu[SSE42HV_MAX_VCPU];
 #define VECTOR_GP  13
 #define VECTOR_PF  14
 
+//------------------------------------------------------------------------------
+// VM86 privileged-instruction handler.
+//
+// With SSE42HV_SIPI_VM86 an AP runs in virtual-8086 mode.  The stub's 16-bit
+// instructions execute natively, but its privileged ones - LGDT, LIDT, MOV CR0,
+// MOV CR4 - raise #GP because VM86 is privilege level 3.  Emulate exactly those
+// and let everything else be reported.
+//
+// Runs in VMX root with the identity map active, so a guest linear address for
+// these low-memory descriptors is also a valid host address.
+//
+// Returns TRUE if the instruction was emulated (RIP advanced).
+//
+STATIC
+BOOLEAN
+HandleVm86Privileged (
+  VOID
+  )
+{
+  UINTN   Rflags;
+  UINTN   Rip;
+  UINTN   CsBase;
+  UINTN   Lin;
+  UINT8   B0;
+  UINT8   B1;
+  UINT8   ModRm;
+  UINT8   Mod;
+  UINT8   Reg;
+  UINT8   Rm;
+  UINTN   Ea;
+  UINTN   InsnLen;
+  if (VmxRead (VMCS_GUEST_RFLAGS, &Rflags) != EFI_SUCCESS ||
+      (Rflags & BIT17) == 0) {                 // RFLAGS.VM
+    return FALSE;
+  }
+  if (VmxRead (VMCS_GUEST_RIP, &Rip) != EFI_SUCCESS ||
+      VmxRead (VMCS_GUEST_CS_BASE, &CsBase) != EFI_SUCCESS) {
+    return FALSE;
+  }
+  Lin = CsBase + Rip;
+  B0  = *(volatile UINT8 *)(UINTN)Lin;
+  B1  = *(volatile UINT8 *)(UINTN)(Lin + 1);
+  //
+  // LGDT / LIDT: 0F 01 /2 and /3, memory operand.
+  //
+  if (B0 == 0x0F && B1 == 0x01) {
+    ModRm = *(volatile UINT8 *)(UINTN)(Lin + 2);
+    Mod   = (UINT8)(ModRm >> 6);
+    Reg   = (UINT8)((ModRm >> 3) & 7);
+    Rm    = (UINT8)(ModRm & 7);
+    if (Reg != 2 && Reg != 3) {
+      return FALSE;
+    }
+    InsnLen = 3;
+    if (Mod == 0 && Rm == 6) {
+      Ea = *(volatile UINT16 *)(UINTN)(Lin + 3);
+      InsnLen += 2;
+    } else {
+      UINTN  Base;
+      switch (Rm) {
+        case 0: Base = X86GetGpr64 (REG_RAX) & 0xFFFF; break;
+        case 1: Base = X86GetGpr64 (REG_RCX) & 0xFFFF; break;
+        case 2: Base = X86GetGpr64 (REG_RDX) & 0xFFFF; break;
+        case 3: Base = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
+        case 4: Base = X86GetGpr64 (REG_RSP) & 0xFFFF; break;
+        case 5: Base = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
+        case 6: Base = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
+        default: Base = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
+      }
+      Ea = Base;
+      if (Mod == 1) {
+        Ea += *(volatile UINT8 *)(UINTN)(Lin + 3);
+        InsnLen += 1;
+      } else if (Mod == 2) {
+        Ea += *(volatile UINT16 *)(UINTN)(Lin + 3);
+        InsnLen += 2;
+      }
+      Ea &= 0xFFFF;
+    }
+    {
+      UINT64  DsBase;
+      UINTN   Limit;
+      UINTN   Base32;
+      if (VmxRead (VMCS_GUEST_DS_BASE, &DsBase) != EFI_SUCCESS) {
+        DsBase = 0;
+      }
+      Limit  = *(volatile UINT16 *)(UINTN)(DsBase + Ea);
+      Base32 = *(volatile UINT32 *)(UINTN)(DsBase + Ea + 2);
+      if (Reg == 2) {
+        VmxWrite (VMCS_GUEST_GDTR_BASE, Base32);
+        VmxWrite (VMCS_GUEST_GDTR_LIMIT, Limit);
+        DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: LGDT base=0x%lx limit=0x%lx\n",
+                (UINT64)Base32, (UINT64)Limit));
+      } else {
+        VmxWrite (VMCS_GUEST_IDTR_BASE, Base32);
+        VmxWrite (VMCS_GUEST_IDTR_LIMIT, Limit);
+        DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: LIDT base=0x%lx limit=0x%lx\n",
+                (UINT64)Base32, (UINT64)Limit));
+      }
+      VmxWrite (VMCS_GUEST_RIP, Rip + InsnLen);
+      return TRUE;
+    }
+  }
+  //
+  // MOV CRn, r32: 0F 22 /r.  This is how the stub leaves VM86 (CR0.PE).
+  //
+  if (B0 == 0x0F && B1 == 0x22) {
+    UINT8   CrNum = (UINT8)((*(volatile UINT8 *)(UINTN)(Lin + 2) >> 3) & 7);
+    UINT8   Gpr   = (UINT8)(*(volatile UINT8 *)(UINTN)(Lin + 2) & 7);
+    UINT64  Value = X86GetGpr64 ((X86_GPR)Gpr) & 0xFFFFFFFF;
+    UINT64  Fixed1;
+    if (CrNum == 0) {
+      Fixed1 = AsmReadMsr64 (0x487);
+      Value |= AsmReadMsr64 (0x486);
+      Value &= Fixed1;
+      Value |= BIT31;                        // never leave paging off
+      VmxWrite (VMCS_GUEST_CR0, Value);
+      VmxWrite (VMCS_CR0_READ_SHADOW, Value);
+      DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: MOV CR0 -> 0x%lx (leaving VM86)\n", Value));
+      //
+      // Protected mode from here: drop RFLAGS.VM so the next entry is no longer
+      // a VM86 guest.  The stub's following far jump uses the GDT it just loaded.
+      //
+      if (VmxRead (VMCS_GUEST_RFLAGS, &Rflags) == EFI_SUCCESS) {
+        VmxWrite (VMCS_GUEST_RFLAGS, Rflags & ~(UINT64)BIT17);
+      }
+    } else if (CrNum == 4) {
+      Fixed1 = AsmReadMsr64 (0x489);
+      Value |= AsmReadMsr64 (0x488);
+      Value &= Fixed1;
+      Value |= BIT5;                         // PAE for the identity tables
+      VmxWrite (VMCS_GUEST_CR4, Value);
+      VmxWrite (VMCS_CR4_READ_SHADOW, Value | CR4_OSXSAVE);
+      DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: MOV CR4 -> 0x%lx\n", Value));
+    } else {
+      return FALSE;
+    }
+    VmxWrite (VMCS_GUEST_RIP, Rip + 3);
+    return TRUE;
+  }
+  return FALSE;
+}
 STATIC
 EXIT_ACTION
 HandleException (
@@ -102,6 +244,13 @@ HandleException (
   }
 
   Vector = VM_EXIT_INTR_VECTOR (ExitIntrInfo);
+
+    //
+    // A #GP from a VM86 guest means a privileged instruction: emulate it.
+    //
+    if (Vector == 13 && HandleVm86Privileged ()) {
+      return ExitActionResume;
+    }
 
   if (Vector != VECTOR_UD) {
     //
