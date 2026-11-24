@@ -311,6 +311,7 @@ typedef enum {
   VmxExitReasonVmxEptVpidPreempt  = 52,
   VmxExitReasonInvvpid           = 53,
   VmxExitReasonWbinvd            = 54,
+  VmxExitReasonPreemptionTimer = 52,
   VmxExitReasonXsetbv           = 55,
   VmxExitReasonApicWrite         = 56,
 } VMX_EXIT_REASON;

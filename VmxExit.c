@@ -2162,6 +2162,25 @@ VmxExitDispatch (
         Action = HandleMsrWrite ();
         break;
 
+        //
+        // VMX-preemption timer expired.  This is our RIP sampler: it fires for a
+        // guest that is spinning with interrupts disabled, which no other exit
+        // reason can observe.  The timer is not an instruction, so RIP is left
+        // alone; the value is re-armed for the next sample.
+        //
+        case VmxExitReasonPreemptionTimer:
+          {
+            UINTN  SampleRip = 0;
+            if (VmxRead (VMCS_GUEST_RIP, &SampleRip) == EFI_SUCCESS) {
+              DEBUG ((DEBUG_WARN,
+                      "[Sse42Hv] sample: rip=0x%lx rsp=0x%lx rflags=0x%lx\n",
+                      (UINT64)SampleRip, (UINT64)gGuestCurrent->OrigRsp,
+                      (UINT64)gGuestCurrent->OrigRflags));
+            }
+            VmxWrite (VMCS_GUEST_PREEMPTION_TIMER, 0x7FFFFFFF);
+            Action = ExitActionResume;
+          }
+          break;
       case VmxExitReasonXsetbv:
         Action = HandleXsetbv ();
         break;
