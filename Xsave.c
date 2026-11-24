@@ -15,7 +15,7 @@
   So we lie in CPUID (see Cpuid.c: leaf 1 reports XSAVE+OSXSAVE set,
   leaf 0DH reports x87+SSE state) and we *emulate the four instructions
   in software* here.  Because the host lacks the hardware, we cannot
-  delegate — every byte of the XSAVE area is built by hand.
+  delegate - every byte of the XSAVE area is built by hand.
 
   STATE MODEL
   -----------
@@ -26,7 +26,7 @@
   gGuestCurrent->Xmm[0..7]; the x87 state is implied by the host's FPU, which
   we save/restore around the emulation with FXSAVE / FXRSTOR).  We
   therefore report guest XCR0 = 0x3 (x87 + SSE state) and refuse to
-  let the guest set bit 2 (AVX) — the host has no YMM register file,
+  let the guest set bit 2 (AVX) - the host has no YMM register file,
   so any AVX save would be a lie that the OS would later crash on
   when it executed a real VEX-prefixed instruction.
 
@@ -121,7 +121,7 @@ XsaveCurrentXcr0 (
 //
 // Scratch buffer used for the host FXSAVE64 / FXRSTOR64 we issue to
 // produce / consume the legacy region of the XSAVE area.  Aligned to
-// 16 bytes as FXSAVE requires.  Reused across calls — we never read
+// 16 bytes as FXSAVE requires.  Reused across calls - we never read
 // it between calls.  EDK2 has no portable ALIGN macro for stack/global
 // data, so we use the GCC attribute (the same one EDK2's own IA32/X64
 // BaseLib uses internally for the FXSAVE helpers).
@@ -139,7 +139,7 @@ IA32_FX_BUFFER  mFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
 // H6 (v0.25.9): dedicated host FPU save area, per CPU.
 //
 // The guest runs real FP/SSE instructions in VMX non-root.  After a
-// VM-exit the live FPU holds whatever the guest left — the host's
+// VM-exit the live FPU holds whatever the guest left - the host's
 // original x87/SSE state was lost at VMLAUNCH and never restored.
 // This corrupts every host-side AsmFxSave/AsmFxRestore in this file
 // (they capture the guest's polluted state) and any host code that
@@ -150,7 +150,7 @@ IA32_FX_BUFFER  mFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
 // before VMRESUME / return to host context.  The guest's XMM state
 // is handled separately (gGuest XMM spill in VmxExitAsm.S), so this
 // area only needs to carry the x87 environment + x87/MMX register
-// file + MXCSR — but FXSAVE/FXRSTOR are atomic over the whole 512-
+// file + MXCSR - but FXSAVE/FXRSTOR are atomic over the whole 512-
 // byte legacy region, so we save/restore all of it.
 //
 STATIC
@@ -162,8 +162,8 @@ IA32_FX_BUFFER  mHostFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16))
 // any host-side FP code runs, so the host's original state is
 // preserved across the guest's execution.
 //
-// CR0.TS must be clear (it is — VMX root never sets it) and CR0.EM
-// must be clear (it is — long mode requires it).  We do NOT issue
+// CR0.TS must be clear (it is - VMX root never sets it) and CR0.EM
+// must be clear (it is - long mode requires it).  We do NOT issue
 // #EM emulation; the host FXSAVE is unconditional.
 //
 VOID
@@ -184,7 +184,7 @@ XsaveHostFpuSave (
 //
 // This must run BEFORE the guest's XMM registers are restored from
 // gGuest (VmxExitAsm.S VMRESUME path), because FXRSTOR would
-// overwrite XMM0..XMM15 with the host's values — but the guest's
+// overwrite XMM0..XMM15 with the host's values - but the guest's
 // XMM state lives in gGuest and is loaded by the asm path
 // independently.  The host FXRSTOR here restores only the x87/MMX
 // and MXCSR state the host cares about; the XMM fields it writes
@@ -215,11 +215,11 @@ XsaveGetGuestXcr0 (
 
 //
 // Core XSETBV logic, parameterised on the source of EDX:EAX/ECX.
-//   Selector   — ECX value (must be 0 for XCR0)
-//   Value      — EDX:EAX packed 64-bit value the guest wants to write
+//   Selector   - ECX value (must be 0 for XCR0)
+//   Value      - EDX:EAX packed 64-bit value the guest wants to write
 //
 // Returns EFI_SUCCESS or EFI_DEVICE_ERROR (the latter means the guest
-// would have taken #GP — bit 0 cleared, or unsupported selector).
+// would have taken #GP - bit 0 cleared, or unsupported selector).
 //
 STATIC
 EFI_STATUS
@@ -234,7 +234,7 @@ XsaveXsetbvCore (
 
   //
   // SDM rule: XCR0[0] (x87) must always remain 1 once set.  We enforce
-  // it here too — if the guest tries to clear bit 0, #GP.
+  // it here too - if the guest tries to clear bit 0, #GP.
   //
   if ((Value & XCR0_X87) == 0) {
     return EFI_DEVICE_ERROR;
@@ -292,10 +292,10 @@ XsaveHandleXsetbvExit (
 }
 
 //
-// XGETBV (0F 01 D0) — return the value of an extended control
+// XGETBV (0F 01 D0) - return the value of an extended control
 // register into EDX:EAX.  ECX selects the register:
 //   ECX == 0 -> XCR0
-//   ECX == 1 -> XSS (supervisor-state) — we report 0
+//   ECX == 1 -> XSS (supervisor-state) - we report 0
 //   else     -> #GP (we leave the guest's EAX/EDX untouched and
 //               return EFI_DEVICE_ERROR; caller injects #GP).
 //
@@ -331,7 +331,7 @@ XsaveXgetbv (
   }
   if (Selector == 1) {
     //
-    // XSS — supervisor state.  We support no supervisor state, so
+    // XSS - supervisor state.  We support no supervisor state, so
     // report 0.
     //
     X86SetGpr64 (REG_RAX, 0);
@@ -339,13 +339,13 @@ XsaveXgetbv (
     return EFI_SUCCESS;
   }
   //
-  // Unknown selector — guest would get #GP.
+  // Unknown selector - guest would get #GP.
   //
   return EFI_DEVICE_ERROR;
 }
 
 //
-// XSETBV (0F 01 D1) — set XCR0 from EDX:EAX.  ECX must be 0; any
+// XSETBV (0F 01 D1) - set XCR0 from EDX:EAX.  ECX must be 0; any
 // unsupported selector or XCR0 bit causes #GP.  We advertise only
 // x87 and SSE state, so a request to enable AVX is architecturally
 // rejected rather than silently masking an unsupported component.
@@ -394,7 +394,7 @@ XsaveBuildLegacy (
 
   //
   // Issue FXSAVE64 on the host.  We have to ensure CR4.OSFXSR is set
-  // (it should be — UEFI sets it during DXE init).  The destination
+  // (it should be - UEFI sets it during DXE init).  The destination
   // must be 16-byte aligned; mFxArea is ALIGN_64BYTE so that's fine.
   //
   AsmFxSave (&mFxArea);
@@ -402,7 +402,7 @@ XsaveBuildLegacy (
   //
   // Copy the legacy region verbatim.  This includes FCW/FSW/FTW/FOP/
   // FIP/FDP and the host's current ST0..ST7 (which is what the guest
-  // last left there — the guest's x87 state is the host's, since we
+  // last left there - the guest's x87 state is the host's, since we
   // never swap them).
   //
   CopyMem (Dest, &mFxArea, XSAVE_LEGACY_SIZE);
@@ -488,10 +488,10 @@ XsaveApplyLegacy (
 }
 
 //
-// XSAVE family — write an XSAVE area to the guest memory operand.
+// XSAVE family - write an XSAVE area to the guest memory operand.
 //   XSAVE    0F AE /4   mask by guest RFBM = AND(XCR0, CR4.OSXSAVE?0x3:0)
 //   XSAVEOPT 0F AE /6   same, may skip writing unchanged state (we
-//                        always write — simpler and correct)
+//                        always write - simpler and correct)
 //   XSAVES   0F 38 C7 /4  supervisor variant; not emulated
 //
 STATIC
@@ -514,7 +514,7 @@ XsaveSave (
   }
   if (In->Mod == 3) {
     //
-    // XSAVE / XSAVEOPT require a memory operand — register-direct
+    // XSAVE / XSAVEOPT require a memory operand - register-direct
     // form is a #UD on real hardware.
     //
     return EFI_DEVICE_ERROR;
@@ -524,7 +524,7 @@ XsaveSave (
   GUEST_MEM_READ (In->MemAddr, Area, sizeof (Area));
 
   //
-  // Per SDM §13.6: the requested-feature-bit-mask (RFBM) is the set
+  // Per SDM -13.6: the requested-feature-bit-mask (RFBM) is the set
   // of state components the instruction will save.  For XSAVE it is
   // XCR0 & (CR4.OSXSAVE ? XCR0 : 0).  We always have OSXSAVE "set"
   // (we lied about it in CPUID.1), so RFBM == XCR0.
@@ -559,7 +559,7 @@ XsaveSave (
 }
 
 //
-// XRSTOR (0F AE /5) — read an XSAVE area from the guest memory
+// XRSTOR (0F AE /5) - read an XSAVE area from the guest memory
 // operand and restore the x87 + XMM state.
 //
 STATIC
@@ -609,9 +609,9 @@ XsaveRestore (
 
 //
 // Public entry: dispatch any XSAVE-family instruction.  Returns
-//   EFI_SUCCESS     — emulated
-//   EFI_UNSUPPORTED — not an XSAVE-family instruction we recognise
-//   EFI_DEVICE_ERROR — recognised but operands illegal (would #GP/#UD)
+//   EFI_SUCCESS     - emulated
+//   EFI_UNSUPPORTED - not an XSAVE-family instruction we recognise
+//   EFI_DEVICE_ERROR - recognised but operands illegal (would #GP/#UD)
 //
 EFI_STATUS
 XsaveEmulate (
@@ -624,7 +624,7 @@ XsaveEmulate (
   // XGETBV / XSETBV (0F 01 D0 / D1).  These have no ModR/M, but the
   // decoder in Emulator.c unconditionally reads one byte and parses
   // it as ModR/M.  The trailing 0xD0 / 0xD1 byte decodes as
-  // Mod=3, Reg=2, Rm=0/1 — a unique signature we can detect.
+  // Mod=3, Reg=2, Rm=0/1 - a unique signature we can detect.
   //
   Status = XsaveXgetbv (In);
   if (Status != EFI_UNSUPPORTED) {

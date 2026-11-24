@@ -44,10 +44,10 @@ SipiRunSelfTest (
 // v0.24.1 Win11-actual-bytes self-test: runs the interpreter over the
 // real Win11 25H2 HalpRMStub byte sequence (extracted from
 // ntoskrnl.exe via dumpbin /rawdata), exercising the two opcodes the
-// synthetic test does not — 0x83 /1 ib (or r/m, imm8) and 0xFF /5
-// (jmp far [m]) — and the Win11-specific exit condition (PE set, PG
+// synthetic test does not - 0x83 /1 ib (or r/m, imm8) and 0xFF /5
+// (jmp far [m]) - and the Win11-specific exit condition (PE set, PG
 // deferred to the 32-bit HalpPMStub continuation).  See CHANGES
-// v0.24.1.md §9.4.1.
+// v0.24.1.md -9.4.1.
 //
 EFI_STATUS
 SipiRunSelfTestWin11 (

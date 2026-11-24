@@ -1,5 +1,5 @@
 ## @file
-#  SSE4.2 Hypervisor DSC — package build description.
+#  SSE4.2 Hypervisor DSC - package build description.
 #  Builds the single DXE driver module for X64.
 ##
 #  Copyright (c) 2024, Z.ai. All rights reserved.<BR>
@@ -82,10 +82,10 @@
   # present; _S3 found at runtime, EFI_S3_SAVE_STATE_PROTOCOL installed),
   # so the firmware side is no longer the blocker.
   #
-  # v0.24.1 — DISABLED for first boot.  The S3 path has never been
+  # v0.24.1 - DISABLED for first boot.  The S3 path has never been
   # exercised end-to-end (the boot-script DISPATCH_OPCODE Write still
-  # returns EFI_OUT_OF_RESOURCES — see Docs/S3_ROOT_CAUSE_CORRECTION.md
-  # and download/S3_TEST_REPORT_2026-11-20.md §5).  Until the dispatch
+  # returns EFI_OUT_OF_RESOURCES - see Docs/S3_ROOT_CAUSE_CORRECTION.md
+  # and download/S3_TEST_REPORT_2026-11-20.md -5).  Until the dispatch
   # hook is verified to re-arm the hypervisor on a real resume, the
   # safer default is to REFUSE S3 (the v0.18.0 behaviour): \_S3 is
   # removed from the ACPI tables and S3-typed PM1a_CNT writes are
@@ -96,7 +96,7 @@
   # cycle under Bochs has been observed.
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE
 
-  # v0.24.0 — CloverEFI deployment target.  Build with this set to TRUE
+  # v0.24.0 - CloverEFI deployment target.  Build with this set to TRUE
   # for the ASUS P5G41T-M LX + CloverEFI rev boot7 + Wolfdale production
   # deployment (VMXON deferred to ExitBootServices so Real-Mode BIOS
   # thunks don't fail VM-entry on a UG-less CPU).  Default FALSE keeps
@@ -135,7 +135,7 @@
   # Linker flags: suppress the .eh_frame / .eh_frame_hdr sections that
   # GCC's default link emits.  These sections contain R_X86_64_PC64
   # relocations (one per function, recording its PC range for stack
-  # unwinding), and GenFw cannot convert PC64 to PE/COFF — it only
+  # unwinding), and GenFw cannot convert PC64 to PE/COFF - it only
   # supports PC32.  UEFI PE/COFF drivers don't need unwind tables, so
   # we strip them at link time.  --gc-sections also drops the unused
   # .gnu.linkonce sections GCC leaves behind.

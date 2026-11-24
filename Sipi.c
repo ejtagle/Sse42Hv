@@ -7,7 +7,7 @@
   When an OS brings up an application processor (AP) the legacy way, it
   issues INIT-SIPI-SIPI: the AP starts in REAL MODE at physical address
   (SIPI_vector << 12) executing 16-bit code.  VMX without Unrestricted
-  Guest (which Wolfdale lacks — it was added in Westmere, 2010) cannot
+  Guest (which Wolfdale lacks - it was added in Westmere, 2010) cannot
   VM-entry a real-mode guest: the VMCS guest-state checks fail on
   CR0.PE = 0.
 
@@ -16,7 +16,7 @@
 
     (a) emulate the real-mode blob in software until the AP itself
         switches to protected mode (the SIPI vector code always does
-        this — it loads a GDT, sets CR0.PE, and does a far jump), and
+        this - it loads a GDT, sets CR0.PE, and does a far jump), and
         then VMX-launch the AP in protected mode; or
 
     (b) require the AP to already be in protected / long mode when we
@@ -41,7 +41,7 @@
   enables paging, and far-jumps to 64-bit long mode), and only then
   enters the kernel's AP entry.  The UEFI MP Services APs the
   firmware started are explicitly parked / reset by the kernel
-  before this sequence — the kernel does NOT trust the firmware's
+  before this sequence - the kernel does NOT trust the firmware's
   AP state.
 
   This means the real-mode interpreter below is on the CRITICAL PATH
@@ -62,23 +62,23 @@
                                            IdtrBase/Limit into the state;
                                            the launch path writes them
                                            into VMCS_GUEST_GDTR/IDTR)
-    - 0x0F 0x20             mov r, crN  (read CR — returns 0)
+    - 0x0F 0x20             mov r, crN  (read CR - returns 0)
     - 0x0F 0x22             mov crN, r  (CR0 / CR3; paging is rejected
                                           during the software real-mode bridge)
-    - 0x83 /r ib            ALU r/m, imm8 (sign-extended) — the real Win11
+    - 0x83 /r ib            ALU r/m, imm8 (sign-extended) - the real Win11
                                           25H2 stub uses "66 83 C8 11"
                                           (or eax, 0x11) for the PE-only
                                           enable; ReactOS used the longer
                                           "66 0D 11 00 00 00" form.
     - 0xE9 / 0xEA / 0xEB    jmp near / jmp far / jmp short
-    - 0xFF /5               jmp far [m] (indirect) — the real Win11 25H2
+    - 0xFF /5               jmp far [m] (indirect) - the real Win11 25H2
                                           stub uses "66 67 FF 6F 60"
                                           (jmp far [edi+0x60]) as its
                                           protected-mode transition when
                                           CR0.PE is set but PG is not yet.
                                           This far jump is the Win11 exit
                                           boundary (ReactOS used 0xEA direct).
-    - 0xF4                  hlt  (park point — stops the interpreter)
+    - 0xF4                  hlt  (park point - stops the interpreter)
     - 0xF8/0xF9/0xFA/0xFB   clc/stc/cli/sti
     - 0xFC/0xFD             cld/std
 
@@ -108,7 +108,7 @@
 
   Provenance note: the "Z.ai" copyright line is boilerplate from the
   assistant that drafted this file; the user owns the code.  See
-  CHANGES_v0.24.0.md §5 for the full provenance statement.
+  CHANGES_v0.24.0.md -5 for the full provenance statement.
 **/
 
 #include <Uefi.h>
@@ -157,10 +157,10 @@ typedef struct {
   UINT16  Cs, Ds, Es, Ss, Fs, Gs;
   UINT32  Eip;
   UINT16  Flags;
-  UINT64  Cr0;          // shadow — we watch for CR0.PE / CR0.PG being set
-  UINT64  Cr3;          // shadow — set by "mov cr3, reg"; handed to VMCS
-  UINT64  Cr4;          // shadow — CR4.PAE selects the PAE paging mode
-  UINT64  Efer;         // shadow — EFER.LME selects long-mode 4-level paging
+  UINT64  Cr0;          // shadow - we watch for CR0.PE / CR0.PG being set
+  UINT64  Cr3;          // shadow - set by "mov cr3, reg"; handed to VMCS
+  UINT64  Cr4;          // shadow - CR4.PAE selects the PAE paging mode
+  UINT64  Efer;         // shadow - EFER.LME selects long-mode 4-level paging
   UINT64  GdtrBase;     // from LGDT
   UINT16  GdtrLimit;
   UINT64  IdtrBase;     // from LIDT
@@ -229,7 +229,7 @@ SipiTranslate (
   );
 
 //
-// Read / write a byte / word / dword from "physical memory" — i.e. the
+// Read / write a byte / word / dword from "physical memory" - i.e. the
 // real host memory at the given physical address.  In real mode the
 // linear address = (segment << 4) + offset, so this is always a valid
 // host physical address.  When paging is enabled, the caller must
@@ -250,11 +250,11 @@ SipiTranslate (
 // The SIPI interpreter dereferences guest-physical addresses directly
 // as host pointers.  Without a map check, a malformed or malicious
 // trampoline could point the interpreter at:
-//   - VGA MMIO (0xA0000-0xBFFFF) — a write here can lock up the VGA
+//   - VGA MMIO (0xA0000-0xBFFFF) - a write here can lock up the VGA
 //     controller or corrupt the framebuffer.
-//   - ROM expansion area (0xC0000-0xEFFFF) — a write here faults on
+//   - ROM expansion area (0xC0000-0xEFFFF) - a write here faults on
 //     real ROM; a read returns option-ROM code, not RAM.
-//   - Firmware-reserved / MMIO above 0xA0000 — a dereference here can
+//   - Firmware-reserved / MMIO above 0xA0000 - a dereference here can
 //     fault the host (the host IDT is the fatal sink) or corrupt
 //     platform state.
 //
@@ -267,7 +267,7 @@ SipiTranslate (
 //                      read BIOS data tables here but should not write).
 //   - 0x100000-0x9FFFFF  extended low RAM (for trampolines that
 //                      transition to protected mode and set up page
-//                      tables here — the host-side paging-aware self-
+//                      tables here - the host-side paging-aware self-
 //                      test allocates in this range).
 //
 // Anything outside these ranges is rejected.  The check is conservative:
@@ -390,7 +390,7 @@ SipiWriteWord (
 }
 
 //
-// 32-bit memory accessors — used by the 0x66 operand-size variants
+// 32-bit memory accessors - used by the 0x66 operand-size variants
 // of mov/lgdt/lidt and by the ALU group when the destination is
 // memory.  Real-mode segment limits are 64 KiB so a 32-bit access
 // that crosses a segment boundary is technically undefined, but the
@@ -533,7 +533,7 @@ UINT32 *
 SipiRegPtr (
   SIPI_REAL_MODE_STATE  *S,
   UINT8                  Index
-  );   // forward — full definition below
+  );   // forward - full definition below
 
 STATIC
 UINT8
@@ -612,7 +612,7 @@ SipiLinear (
 // applying the real-mode segment-base and bounds-checking the access
 // against the segment limit (0xFFFF for every real-mode segment).  The
 // real-mode segment limit is always 64 KiB, but the SIPI vector and its
-// data live well inside that range — a trampoline that runs IP or a
+// data live well inside that range - a trampoline that runs IP or a
 // data pointer past 0xFFFF is malformed and must not dereference host
 // memory past the SIPI page.  AccessSize is the number of bytes the
 // caller will read/write starting at the returned address; the bounds
@@ -670,12 +670,12 @@ SipiResolveLinear (
 // through:
 //
 //   * 32-bit paging (CR0.PG=1, CR4.PAE=0): 2-level, 4 KiB pages,
-//     32-bit physical addresses.  SDM Vol. 3A §4.3.
+//     32-bit physical addresses.  SDM Vol. 3A -4.3.
 //   * 32-bit PAE paging (CR0.PG=1, CR4.PAE=1, EFER.LME=0): 3-level,
-//     4 KiB / 2 MB pages, up to 36-bit physical.  SDM §4.4.
+//     4 KiB / 2 MB pages, up to 36-bit physical.  SDM -4.4.
 //   * 4-level long-mode paging (CR0.PG=1, CR4.PAE=1, EFER.LME=1):
 //     4-level, 4 KiB / 2 MB / 1 GB pages, up to 52-bit physical.
-//     SDM §4.5.
+//     SDM -4.5.
 //
 // Any fault (not-present PDPTE/PDE/PTE, reserved-bit set, misaligned
 // table base) returns EFI_DEVICE_ERROR so the interpreter halts rather
@@ -710,7 +710,7 @@ SipiTranslate (
 
   if (Lme != 0) {
     //
-    // 4-level long-mode paging (SDM §4.5).  The linear address is
+    // 4-level long-mode paging (SDM -4.5).  The linear address is
     // canonical 64-bit; the SIPI interpreter only ever produces
     // 32-bit linear addresses (the trampoline runs in 32-bit
     // protected mode before EFER.LME enables long mode), so the high
@@ -722,7 +722,7 @@ SipiTranslate (
     //
     // The SIPI interpreter produces 32-bit linear addresses (the
     // trampoline runs in 32-bit protected mode before EFER.LME enables
-    // full 64-bit mode), so bits 47:32 are zero — the PML4 index is
+    // full 64-bit mode), so bits 47:32 are zero - the PML4 index is
     // always 0 and the PDPT index uses only bits 31:30.  Cast to
     // UINT64 before shifting so the shifts are well-defined.
     //
@@ -767,8 +767,8 @@ SipiTranslate (
 
   if (Pae != 0) {
     //
-    // 32-bit PAE paging (SDM §4.4).  CR3 points at a 32-byte PDPT
-    // (4 entries × 8 bytes); Linear[31:30] selects a PDPTE, which
+    // 32-bit PAE paging (SDM -4.4).  CR3 points at a 32-byte PDPT
+    // (4 entries - 8 bytes); Linear[31:30] selects a PDPTE, which
     // points at a page directory; Linear[29:21] selects a PDE, which
     // may be a 2 MB large page or points at a PT; Linear[20:12]
     // selects the PTE for a 4 KB page.
@@ -801,8 +801,8 @@ SipiTranslate (
   }
 
   //
-  // 32-bit paging (SDM §4.3).  CR3 points at a page directory (1024
-  // entries × 4 bytes); Linear[31:22] selects a PDE, which may be a
+  // 32-bit paging (SDM -4.3).  CR3 points at a page directory (1024
+  // entries - 4 bytes); Linear[31:22] selects a PDE, which may be a
   // 4 MB large page or points at a PT; Linear[21:12] selects the PTE
   // for a 4 KB page.
   //
@@ -898,7 +898,7 @@ SipiModRmAddr (
     //
     // 32-bit ModR/M (0x67 prefix).  mod=00 rm=101 is a direct disp32
     // (no base register); mod=01/10 rm=101 is [EBP+disp].  rm=100 would
-    // be a SIB byte, which the interpreter does not model — the caller
+    // be a SIB byte, which the interpreter does not model - the caller
     // sees a 0 from the Base switch and bounds-check fails closed.
     //
     if (Rm == 4) {
@@ -1029,10 +1029,10 @@ SipiMemAddr (
 }
 
 //
-// ALU primitive — applies one of the 8 standard operations (ADD/OR/ADC/
+// ALU primitive - applies one of the 8 standard operations (ADD/OR/ADC/
 // SBB/AND/SUB/XOR/CMP) to the 32-bit operands, sets the simple FLAGS
 // (ZF, SF) the trampoline might read, and returns the result.  CF/OF/
-// AF/PF are NOT modelled precisely — the AP trampoline does not branch
+// AF/PF are NOT modelled precisely - the AP trampoline does not branch
 // on them after these instructions.  CMP discards its result (the
 // caller checks AluOp==7 and skips the writeback).
 //
@@ -1147,7 +1147,7 @@ SipiAlu (
 }
 
 //
-// 16- and 8-bit ALU variants — same operation set, narrower operands.
+// 16- and 8-bit ALU variants - same operation set, narrower operands.
 //
 STATIC
 UINT16
@@ -1463,7 +1463,7 @@ SipiRun (
     //
     switch (Op) {
       //
-      // 0x88 /r  mov r/m8, r8   (no 0x66 effect — always 8-bit)
+      // 0x88 /r  mov r/m8, r8   (no 0x66 effect - always 8-bit)
       // 0x89 /r  mov r/m, r     (16-bit by default, 32-bit with 0x66)
       // 0x8A /r  mov r8, r/m8
       // 0x8B /r  mov r, r/m
@@ -1738,7 +1738,7 @@ SipiRun (
       }
 
       //
-      // 0xD1 /r  shift r/m, 1  — same group as 0xC1 but count is fixed 1.
+      // 0xD1 /r  shift r/m, 1  - same group as 0xC1 but count is fixed 1.
       //  (Count is always 1 here, so the shift-by-0 UB guard is not
       //  needed; the rotate expressions are safe.)
       //
@@ -1811,11 +1811,11 @@ SipiRun (
       }
 
       //
-      // 0xFF /r  — group opcode.  The real Win11 25H2 HalpRMStub uses
+      // 0xFF /r  - group opcode.  The real Win11 25H2 HalpRMStub uses
       // /5 (jmp far [m]) as its protected-mode transition: after
       // "or eax, 0x11; mov cr0, eax" (PE-only, PG still clear) it does
       // "mov ax, 0x20; mov ds, ax" (load readable flat DS) and then "jmp far
-      // [edi+0x60]" — an indirect far jump through a planted dword
+      // [edi+0x60]" - an indirect far jump through a planted dword
       // pair (offset, selector) that targets the HalpPMStub.  This is
       // the real Win11 transition boundary (ReactOS used a direct
       // 66 EA far jmp instead).
@@ -1823,7 +1823,7 @@ SipiRun (
       // We model /5 only (the only /reg the trampoline uses).  The
       // memory operand is a 4- or 6-byte far pointer (16:16 without
       // 0x66, 16:32 with 0x66).  We read the target offset+selector,
-      // set Eip/Cs, and — if CR0.PE is set — return EFI_SUCCESS,
+      // set Eip/Cs, and - if CR0.PE is set - return EFI_SUCCESS,
       // because the CPU has now left real mode and the HalpPMStub
       // continuation runs on the real CPU after VMCS launch.  If PE
       // is not set, we just update Cs/Eip and continue (the rare
@@ -1894,7 +1894,7 @@ SipiRun (
         }
         if (Sub == 5) {
           //
-          // jmp far [m]  — read the far pointer (16:16 or 16:32).
+          // jmp far [m]  - read the far pointer (16:16 or 16:32).
           // The address-size prefix (0x67) selects the explicit 32-bit
           // [base+disp] path below.  Segment base is then applied from
           // real-mode state or the protected-mode GDT descriptor.
@@ -2021,7 +2021,7 @@ SipiRun (
           S->Cs  = NewCs;
           //
           // If PE is set, the CPU has just left real mode via this
-          // far jump — that is the Win11 transition boundary.  The
+          // far jump - that is the Win11 transition boundary.  The
           // 32-bit HalpPMStub continuation (which sets CR3, EFER.LME,
           // CR0.PG, and jmps to the HalpLMIdentityStub) runs on the
           // real CPU after the VMCS is launched, so we stop here.
@@ -2039,7 +2039,7 @@ SipiRun (
       }
 
       //
-      // 0xEB  jmp rel8 (short)   — rel8 is sign-extended to the operand size.
+      // 0xEB  jmp rel8 (short)   - rel8 is sign-extended to the operand size.
       //
       case 0xEB: {
         INT8  Disp = (INT8)OpB[1];
@@ -2242,7 +2242,7 @@ SipiRun (
       }
 
       //
-      // ALU group — the standard 8-opcode pattern.  Each base opcode
+      // ALU group - the standard 8-opcode pattern.  Each base opcode
       // 0x00..0x3D covers one operation (ADD/OR/ADC/SBB/AND/SUB/XOR/
       // CMP) in four forms (r/m8,r8 ; r/m,r ; r8,r/m8 ; r,r/m).  The
       // Windows 25H2 uses "or eax, 0x11" (0x66 0x83 C8 11) to set
@@ -2330,10 +2330,10 @@ SipiRun (
       }
 
       //
-      // 0x83 /r ib  — ALU r/m, imm8 (sign-extended to operand size).
+      // 0x83 /r ib  - ALU r/m, imm8 (sign-extended to operand size).
       //   /0 ADD, /1 OR, /2 ADC, /3 SBB, /4 AND, /5 SUB, /6 XOR, /7 CMP.
       // The real Win11 25H2 HalpRMStub uses this for "or eax, 0x11"
-      // (encoded as 66 83 C8 11) — the PE|NE enable that precedes the
+      // (encoded as 66 83 C8 11) - the PE|NE enable that precedes the
       // far jump to the protected-mode stub.  (ReactOS used the longer
       // 66 0D 11 00 00 00 form instead, which is why the older
       // SipiRunSelfTest did not exercise 0x83.)  The imm8 is sign-
@@ -2422,7 +2422,7 @@ SipiRun (
 
       //
       // 0x0F  two-byte opcode prefix.  We handle only 0F 22 (mov crN,
-      // reg) — the transition-to-protected-mode instruction.  Other
+      // reg) - the transition-to-protected-mode instruction.  Other
       // two-byte opcodes return EFI_DEVICE_ERROR.
       //
       case 0x0F: {
@@ -2464,15 +2464,15 @@ SipiRun (
               // go through SipiTranslate -> guest page-table walk.
               //
               if ((Val & BIT31) != 0 && (S->Cr3 & 0xFFFFF000u) == 0) {
-                // PG enabled but CR3 is zero — the page tables are not
+                // PG enabled but CR3 is zero - the page tables are not
                 // installed yet.  Refuse rather than dereferencing null.
                 DEBUG ((DEBUG_WARN,
-                        "[Sse42Hv] SIPI: CR0.PG set with CR3=0 — no page tables\n"));
+                        "[Sse42Hv] SIPI: CR0.PG set with CR3=0 - no page tables\n"));
                 return EFI_UNSUPPORTED;
               }
             } else if (CrNum == 3) {
               //
-              // mov cr3, reg — the trampoline is loading its page-
+              // mov cr3, reg - the trampoline is loading its page-
               // table pointer.  We store it so SipiTranslate can walk
               // the guest page tables and so the VMCS launch can write
               // it as GUEST_CR3 (see SipiEmulateAndLaunch).
@@ -2480,7 +2480,7 @@ SipiRun (
               S->Cr3 = Val;
             } else if (CrNum == 4) {
               //
-              // mov cr4, reg — CR4.PAE enables 32-bit PAE paging (and
+              // mov cr4, reg - CR4.PAE enables 32-bit PAE paging (and
               // is required for long-mode paging).  Track it so the
               // walker selects the right paging mode.
               //
@@ -2546,14 +2546,14 @@ SipiRun (
           }
         } else if (Next == 0x01) {
           //
-          // 0F 01 /reg  — LGDT / LIDT / SGDT / SIDT / etc.  We model
+          // 0F 01 /reg  - LGDT / LIDT / SGDT / SIDT / etc.  We model
           // LGDT (reg=2) and LIDT (reg=3), the only ones the trampoline
           // uses.
           //
           // The pseudo-descriptor is m16&32 (6 bytes): 16-bit Limit
           // followed by a 32-bit Base.  This is the form BOTH the
           // 0x66-prefixed (80386+) and the unprefixed 16-bit real-mode
-          // instructions use for LGDT/LIDT — the 24-bit-base m16&24
+          // instructions use for LGDT/LIDT - the 24-bit-base m16&24
           // form only existed on the 80286 and the SDM documents that
           // the 386+ LGDT always reads a 32-bit base.  So OpSize32
           // does not change the operand layout here; we always read
@@ -2568,11 +2568,11 @@ SipiRun (
             // SipiModRmAddr returns the segment-offset portion; in real
             // mode the linear address is DS<<4 + offset (DS is the
             // default segment for these ModR/M forms unless BP-based,
-            // in which case SS — but we don't model segments, so DS is
+            // in which case SS - but we don't model segments, so DS is
             // always the default here).
             //
             // With the 0x67 address-size prefix (AddrSize32), the
-            // ModR/M is decoded in 32-bit form — the real Win11 25H2
+            // ModR/M is decoded in 32-bit form - the real Win11 25H2
             // stub uses "66 67 0f 01 15 0c 00 00 00" (lgdt [disp32=0xC])
             // where ModR/M 0x15 = mod=00 rm=5 = [disp32].  We compute
             // the 32-bit address inline so the planted GDT pseudo-
@@ -2620,7 +2620,7 @@ SipiRun (
             }
             if (Reg == 2) {
               //
-              // LGDT m16:32 — 16-bit Limit, 32-bit Base.
+              // LGDT m16:32 - 16-bit Limit, 32-bit Base.
               //
               if (EFI_ERROR (SipiReadLinearWord  (S, Addr, &T16)) ||
                   EFI_ERROR (SipiReadLinearDword (S, Addr + 2, &T32))) {
@@ -2630,7 +2630,7 @@ SipiRun (
               S->GdtrBase  = T32;
             } else if (Reg == 3) {
               //
-              // LIDT m16:32 — same layout.
+              // LIDT m16:32 - same layout.
               //
               if (EFI_ERROR (SipiReadLinearWord  (S, Addr, &T16)) ||
                   EFI_ERROR (SipiReadLinearDword (S, Addr + 2, &T32))) {
@@ -2660,7 +2660,7 @@ SipiRun (
         break;
 
       //
-      // 0xF4  hlt  — the trampoline is parking.  Stop.
+      // 0xF4  hlt  - the trampoline is parking.  Stop.
       //
       case 0xF4:
         return EFI_DEVICE_ERROR;
@@ -2674,15 +2674,15 @@ SipiRun (
       case 0xFD: S->Flags |=  FLG_DF; S->Eip += (UINT32)(1 + PfxLen); break;
 
       //
-      // 0xFA  cli / 0xFB  sti  — the trampoline masks interrupts.
+      // 0xFA  cli / 0xFB  sti  - the trampoline masks interrupts.
       //
       case 0xFA: S->Flags &= ~FLG_IF; S->Eip += (UINT32)(1 + PfxLen); break;
       case 0xFB: S->Flags |=  FLG_IF; S->Eip += (UINT32)(1 + PfxLen); break;
 
       //
-      // 0x8E /r  mov sreg, r/m16  — load a segment register.
+      // 0x8E /r  mov sreg, r/m16  - load a segment register.
       //   reg field selects the segment: 0=ES, 1=CS, 2=SS, 3=DS, 4=FS, 5=GS
-      // (0x66 has no effect on segment-register loads — they're always 16-bit)
+      // (0x66 has no effect on segment-register loads - they're always 16-bit)
       //
       case 0x8E: {
         ModRm = OpB[1];
@@ -2713,7 +2713,7 @@ SipiRun (
       }
 
       //
-      // 0x8C /r  mov r/m16, sreg  — read a segment register.
+      // 0x8C /r  mov r/m16, sreg  - read a segment register.
       //
       case 0x8C: {
         ModRm = OpB[1];
@@ -2798,7 +2798,7 @@ SipiRun (
         break;
       }
 
-      case 0xCF: {   // IRET — pop IP, CS, FLAGS (real-mode 16-bit form)
+      case 0xCF: {   // IRET - pop IP, CS, FLAGS (real-mode 16-bit form)
         UINT16  Sp   = (UINT16)(S->Esp & 0xFFFFu);
         UINT32  L;
         UINT16  NewIp, NewCs, NewFlags;
@@ -2815,7 +2815,7 @@ SipiRun (
         break;
       }
 
-      case 0xCD: {   // INT imm8 — push FLAGS, CS, IP; load from IVT
+      case 0xCD: {   // INT imm8 - push FLAGS, CS, IP; load from IVT
         UINT8   Vec = OpB[1];
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
         UINT32  L;
@@ -2830,7 +2830,7 @@ SipiRun (
         // K4 (v0.25.10 fix): the return IP is the address AFTER the
         // INT instruction (2 bytes: CD nn, plus any prefix bytes).
         // The prior code pushed S->Eip itself, which is the address of
-        // INT — on IRET the trampoline would re-execute INT in an
+        // INT - on IRET the trampoline would re-execute INT in an
         // infinite loop.  Push Eip + 2 + PfxLen.
         RetIp = S->Eip + (UINT32)(2 + PfxLen);
         // Push FLAGS, CS, IP
@@ -2849,7 +2849,7 @@ SipiRun (
         break;
       }
 
-      case 0x8D: {   // LEA r16/r32, m — compute effective address (offset) only
+      case 0x8D: {   // LEA r16/r32, m - compute effective address (offset) only
         BOOLEAN UseSs;
         UINT32  Offset;
         ModRm = OpB[1];
@@ -2876,7 +2876,7 @@ SipiRun (
         break;
       }
 
-      case 0x85: {   // TEST r/m, r — set ZF/SF, discard result
+      case 0x85: {   // TEST r/m, r - set ZF/SF, discard result
         ModRm = OpB[1];
         Mod   = (ModRm >> 6) & 3;
         Reg   = (ModRm >> 3) & 7;
@@ -2982,7 +2982,7 @@ SipiRun (
             SipiStoreRmOrReg (S, Mod, Rm, IsByte, OpSize32, R, Addr);
             break;
           }
-          case 4: { // MUL — AX = AL * r/m8 ; DX:AX = AX * r/m16 ; EDX:EAX = EAX * r/m32
+          case 4: { // MUL - AX = AL * r/m8 ; DX:AX = AX * r/m16 ; EDX:EAX = EAX * r/m32
             // K7 (v0.25.10 fix): set CF/OF per SDM (both set iff the
             // upper half of the result is nonzero).  A trampoline that
             // does `mul reg; jnc fits` depends on this.
@@ -2994,7 +2994,7 @@ SipiRun (
             if (Upper != 0) { S->Flags |= FLG_CF | FLG_OF; }
             break;
           }
-          case 5: { // IMUL (signed) — set CF/OF iff result doesn't fit in low half
+          case 5: { // IMUL (signed) - set CF/OF iff result doesn't fit in low half
             UINT32 Upper = 0;
             if (IsByte) { INT16 P = (INT8)S->Eax * (INT8)Operand; S->Eax = (S->Eax & ~0xFFFFu) | (UINT16)P; Upper = ((INT8)(P >> 8) != (INT8)P) ? 1 : 0; }
             else if (OpSize32) { INT64 P = (INT32)S->Eax * (INT32)Operand; S->Eax = (UINT32)P; S->Edx = (UINT32)((UINT64)P >> 32); Upper = ((INT32)S->Edx != (INT32)P) ? 1 : 0; }
@@ -4149,13 +4149,13 @@ SipiRun (
 
 //
 // ===========================================================================
-//  Self-test — exercises the new v0.24.1 opcode groups against a
+//  Self-test - exercises the new v0.24.1 opcode groups against a
 //  synthetic trampoline built in low memory, without going through
 //  the full VMCS launch.  Called from the DXE entry's self-test list
 //  alongside the POPCNT / CRC32 / AESENC checks.
 //
 //  The trampoline mirrors the opcode sequence the ReactOS/Windows AP
-//  wakeup stub uses (see CHANGES_v0.24.1.md §9.4):
+//  wakeup stub uses (see CHANGES_v0.24.1.md -9.4):
 //
 //    cli                              FA
 //    66 89 CD    mov ebp, cs          (0x66 + mov r/m16, sreg)
@@ -4217,15 +4217,15 @@ SipiRunSelfTest (
   Code[Off++] = 0xFA;                              // cli
 
   //
-  // mov ebp, cs — 0x66 8C /r (mov r/m, Sreg).  ModR/M 0xCD =
-  // mod=11 reg=1(CS) rm=5(BP).  (Note: this is opcode 0x8C, NOT 0x89 —
+  // mov ebp, cs - 0x66 8C /r (mov r/m, Sreg).  ModR/M 0xCD =
+  // mod=11 reg=1(CS) rm=5(BP).  (Note: this is opcode 0x8C, NOT 0x89 -
   // 0x89 is mov r/m, GPR and would read ECX, not CS.  And 0xED would
   // be reg=5(GS); 0xCD is reg=1(CS).)
   //
   Code[Off++] = 0x66; Code[Off++] = 0x8C; Code[Off++] = 0xCD;
-  Code[Off++] = 0x66; Code[Off++] = 0xC1; Code[Off++] = 0xE5; Code[Off++] = 0x04;  // shl ebp, 4 (0x66 C1 /4 ib) → ebp = cs<<4 (linear base)
+  Code[Off++] = 0x66; Code[Off++] = 0xC1; Code[Off++] = 0xE5; Code[Off++] = 0x04;  // shl ebp, 4 (0x66 C1 /4 ib) - ebp = cs<<4 (linear base)
   //
-  // mov eax, cs; mov ds, eax — set DS = CS selector so the moffs/lgdt
+  // mov eax, cs; mov ds, eax - set DS = CS selector so the moffs/lgdt
   // addresses below resolve to the same page as the code.  Two insns:
   //   66 8C C8   mov eax, cs   (8C /r mod=11 reg=1(cs) rm=0(ax))
   //   66 8E D8   mov ds, eax   (8E /r mod=11 reg=3(ds) rm=0(ax))
@@ -4236,7 +4236,7 @@ SipiRunSelfTest (
   Code[Off++] = 0x66; Code[Off++] = 0x8E; Code[Off++] = 0xD8;   // mov ds, eax
 
   //
-  // lgdt m16:32 at [ds:0x100]  — 0x66 0F 01 /2 mod=00 rm=110(disp16)
+  // lgdt m16:32 at [ds:0x100]  - 0x66 0F 01 /2 mod=00 rm=110(disp16)
   // The 0x66 prefix is what real Windows uses; the operand is 6 bytes
   // (2 limit + 4 base) regardless.  moffs16 = 0x0100.
   //
@@ -4245,30 +4245,30 @@ SipiRunSelfTest (
   Code[Off++] = 0x00; Code[Off++] = 0x01;          // disp16 = 0x0100
 
   //
-  // mov eax, [ds:0x108]  — 0x66 A1 moffs32.  Reads the PageTableRoot.
+  // mov eax, [ds:0x108]  - 0x66 A1 moffs32.  Reads the PageTableRoot.
   //
   Code[Off++] = 0x66; Code[Off++] = 0xA1;
   Code[Off++] = 0x08; Code[Off++] = 0x01;          // moffs32 = 0x00000108
   Code[Off++] = 0x00; Code[Off++] = 0x00;
 
   //
-  // mov cr3, eax — MOV CR uses a 32-bit GPR operand in this mode.
+  // mov cr3, eax - MOV CR uses a 32-bit GPR operand in this mode.
   //
   Code[Off++] = 0x66; Code[Off++] = 0x0F; Code[Off++] = 0x22; Code[Off++] = 0xD8;
 
   //
-  // mov eax, cr0; or eax, 1 — preserve reset bits and set PE only.
+  // mov eax, cr0; or eax, 1 - preserve reset bits and set PE only.
   // Paging is deliberately deferred until after this real-mode bridge.
   Code[Off++] = 0x0F; Code[Off++] = 0x20; Code[Off++] = 0xC0;
   Code[Off++] = 0x66; Code[Off++] = 0x0D;
   Code[Off++] = 0x01; Code[Off++] = 0x00; Code[Off++] = 0x00; Code[Off++] = 0x00;
 
   //
-  // mov cr0, eax — MOV CR uses a 32-bit GPR operand in this mode.
+  // mov cr0, eax - MOV CR uses a 32-bit GPR operand in this mode.
   // SipiRun returns only after the far jump, not merely on CR0.PE.
   //
   Code[Off++] = 0x66; Code[Off++] = 0x0F; Code[Off++] = 0x22; Code[Off++] = 0xC0;
-  // 66 EA ptr16:32 — protected-mode far jump is the transition boundary.
+  // 66 EA ptr16:32 - protected-mode far jump is the transition boundary.
   Code[Off++] = 0x66; Code[Off++] = 0xEA;
   Code[Off++] = 0x00; Code[Off++] = 0x00; Code[Off++] = 0x01; Code[Off++] = 0x00;
   Code[Off++] = 0x08; Code[Off++] = 0x00;  // offset=0x10000, selector=0x0008
@@ -4383,16 +4383,16 @@ SipiRunSelfTest (
 }
 
 //
-// SipiRunSelfTestWin11 — a SECOND self-test that uses the actual
+// SipiRunSelfTestWin11 - a SECOND self-test that uses the actual
 // Win11 25H2 HalpRMStub real-mode byte sequence (extracted from the
 // real ntoskrnl.exe via dumpbin /rawdata).  This exercises the two
 // opcodes the ReactOS-form test does not:
 //
-//   - 0x83 /1 ib  (or r/m, imm8)  — "66 83 C8 11" (or eax, 0x11)
-//   - 0xFF /5     (jmp far [m])   — "66 67 FF 6F 60" (jmp far [edi+0x60])
+//   - 0x83 /1 ib  (or r/m, imm8)  - "66 83 C8 11" (or eax, 0x11)
+//   - 0xFF /5     (jmp far [m])   - "66 67 FF 6F 60" (jmp far [edi+0x60])
 //
 // and the Win11-specific exit condition: the interpreter returns
-// SUCCESS on the indirect far jump (CR0.PE set, PG still clear — PG
+// SUCCESS on the indirect far jump (CR0.PE set, PG still clear - PG
 // is set later in the 32-bit HalpPMStub continuation, outside the
 // SIPI emulator's scope).
 //
@@ -4415,11 +4415,11 @@ SipiRunSelfTest (
 //   +066F: 0f 22 c0            mov  cr0, eax       ; enter protected mode
 //   +0672: b8 20 00            mov  ax, 0x20       ; selector 0x20
 //   +0675: 8e d8               mov  ds, ax         ; load readable flat DS descriptor
-//   +0677: 66 67 ff 6f 60      jmp  far [edi+0x60] ; → HalpPMStub (PE set → exit)
+//   +0677: 66 67 ff 6f 60      jmp  far [edi+0x60] ; - HalpPMStub (PE set - exit)
 //
 // (The +0650 byte 0xFA "cli" is the very first instruction of the real
 // stub; the test plants its code at offset 0x650 and starts IP at 0x650
-// — the synthetic witness below does not emit the cli, so the first
+// - the synthetic witness below does not emit the cli, so the first
 // executed instruction is "66 2b c0  sub eax,eax".)
 //
 EFI_STATUS
@@ -4494,7 +4494,7 @@ SipiRunSelfTestWin11 (
   // Emit the real Win11 25H2 HalpRMStub code bytes at offset 0x650.
   // (We start the test IP at 0x650 rather than 0x000 because the real
   // stub's first instruction "jmp 0x650" assumes the data area below
-  // is already populated — which it is, above.)
+  // is already populated - which it is, above.)
   //
   Off = 0x650;
   // 66 2b c0            sub  eax, eax
@@ -4512,7 +4512,7 @@ SipiRunSelfTestWin11 (
   Code[Off++] = 0x15; Code[Off++] = 0x0C; Code[Off++] = 0x00; Code[Off++] = 0x00; Code[Off++] = 0x00;
   // 0f 20 c0            mov  eax, cr0
   Code[Off++] = 0x0F; Code[Off++] = 0x20; Code[Off++] = 0xC0;
-  // 66 83 c8 11         or   eax, 0x11    (0x83 /1 ib — the new opcode)
+  // 66 83 c8 11         or   eax, 0x11    (0x83 /1 ib - the new opcode)
   Code[Off++] = 0x66; Code[Off++] = 0x83; Code[Off++] = 0xC8; Code[Off++] = 0x11;
   // 0f 22 c0            mov  cr0, eax    (PE-only, no PG)
   Code[Off++] = 0x0F; Code[Off++] = 0x22; Code[Off++] = 0xC0;
@@ -4520,7 +4520,7 @@ SipiRunSelfTestWin11 (
   Code[Off++] = 0xB8; Code[Off++] = 0x20; Code[Off++] = 0x00;
   // 8e d8               mov  ds, ax
   Code[Off++] = 0x8E; Code[Off++] = 0xD8;
-  // 66 67 ff 6f 60      jmp  far [edi+0x60]  (0xFF /5 — the new opcode)
+  // 66 67 ff 6f 60      jmp  far [edi+0x60]  (0xFF /5 - the new opcode)
   Code[Off++] = 0x66; Code[Off++] = 0x67; Code[Off++] = 0xFF; Code[Off++] = 0x6F; Code[Off++] = 0x60;
 
   //
@@ -4637,14 +4637,14 @@ SipiRunSelfTestWin11 (
 
 
 //
-// SipiRunSelfTestPaging — v0.25.7: exercises the paging-aware SIPI
+// SipiRunSelfTestPaging - v0.25.7: exercises the paging-aware SIPI
 // interpreter (SipiTranslate) with a trampoline that enables CR0.PG
 // before the far protected-mode jump.  The trampoline:
 //
 //   cli
 //   mov  eax, cr0          ; read reset CR0
 //   or   eax, 0x80000001   ; set PE + PG
-//   mov  cr3, eax          ; (planted page-table root — see below)
+//   mov  cr3, eax          ; (planted page-table root - see below)
 //   mov  cr0, eax          ; enable paging
 //   jmp  far 0x0008:0x00010000   ; protected-mode far jump (transition)
 //
@@ -4744,16 +4744,16 @@ SipiRunSelfTestPaging (
   Off = 0;
   Code[Off++] = 0xFA;                              // cli
   //
-  // mov eax, cr0   (0F 20 C0) — read reset CR0 (0x60000010: PE=0 PG=0 ET=1 NE=1)
+  // mov eax, cr0   (0F 20 C0) - read reset CR0 (0x60000010: PE=0 PG=0 ET=1 NE=1)
   //
   Code[Off++] = 0x0F; Code[Off++] = 0x20; Code[Off++] = 0xC0;
   //
-  // or eax, 0x80000001   (66 0D 01 00 00 80) — set PE + PG
+  // or eax, 0x80000001   (66 0D 01 00 00 80) - set PE + PG
   //
   Code[Off++] = 0x66; Code[Off++] = 0x0D;
   Code[Off++] = 0x01; Code[Off++] = 0x00; Code[Off++] = 0x00; Code[Off++] = 0x80;
   //
-  // mov eax, [ds:0x100]  (66 A1 00 01 00 00) — load planted CR3
+  // mov eax, [ds:0x100]  (66 A1 00 01 00 00) - load planted CR3
   //
   Code[Off++] = 0x66; Code[Off++] = 0xA1;
   Code[Off++] = 0x00; Code[Off++] = 0x01; Code[Off++] = 0x00; Code[Off++] = 0x00;
@@ -4762,18 +4762,18 @@ SipiRunSelfTestPaging (
   //
   Code[Off++] = 0x0F; Code[Off++] = 0x22; Code[Off++] = 0xD8;
   //
-  // mov eax, cr0; or eax, 0x80000001 again — the prior `or` was clobbered
+  // mov eax, cr0; or eax, 0x80000001 again - the prior `or` was clobbered
   // by the `mov eax, [0x100]` for CR3.  Re-read CR0 and re-set PE|PG.
   //
   Code[Off++] = 0x0F; Code[Off++] = 0x20; Code[Off++] = 0xC0;
   Code[Off++] = 0x66; Code[Off++] = 0x0D;
   Code[Off++] = 0x01; Code[Off++] = 0x00; Code[Off++] = 0x00; Code[Off++] = 0x80;
   //
-  // mov cr0, eax   (0F 22 C0) — enable PE + PG
+  // mov cr0, eax   (0F 22 C0) - enable PE + PG
   //
   Code[Off++] = 0x66; Code[Off++] = 0x0F; Code[Off++] = 0x22; Code[Off++] = 0xC0;
   //
-  // 66 EA ptr16:32 — far jump to 0x0008:0x00010000 (the transition).
+  // 66 EA ptr16:32 - far jump to 0x0008:0x00010000 (the transition).
   // This instruction is fetched via the page-table walk (PG is on).
   //
   Code[Off++] = 0x66; Code[Off++] = 0xEA;
@@ -5036,10 +5036,10 @@ SipiValidateRetainedTr (
 // 16-byte 64-bit TSS descriptor at GdtrBase + (TR_selector & 0xFFF8).
 //
 // The 64-bit TSS descriptor is 16 bytes: the lower 8 bytes use the
-// classic segment-descriptor layout (SDM §3.5.2: limit_low in bits
+// classic segment-descriptor layout (SDM -3.5.2: limit_low in bits
 // 0-15, base_low:mid in bits 16-39, type/S/DPL/P in bits 40-47, limit
 // high + flags in bits 48-55, base_high bits 56-63).  The upper 8
-// bytes (SDM §7.2.3) hold base_high bits 32-63 in their low 32 bits
+// bytes (SDM -7.2.3) hold base_high bits 32-63 in their low 32 bits
 // and reserved-zero bits above.  This is the long-mode TSS descriptor
 // form.
 //
@@ -5105,7 +5105,7 @@ SipiReconstructTr (
   Type = Access & 0x0F;
 
   //
-  // SDM §3.5.2 / VMCS §24.4.1: TR must be a present (P=1) busy 64-bit
+  // SDM -3.5.2 / VMCS -24.4.1: TR must be a present (P=1) busy 64-bit
   // TSS (system segment: S=0; type 0xB = busy 64-bit TSS).  The limit
   // must be at least 104 bytes (0x68) for a 64-bit TSS.
   //
@@ -5220,7 +5220,7 @@ SipiEmulateAndLaunch (
   SetMem (&S, sizeof (S), 0);
 
   //
-  // Real-mode startup state per the SDM (§8.4.2 "Multiple-Processor
+  // Real-mode startup state per the SDM (-8.4.2 "Multiple-Processor
   // (MP) Initialisation", Table 8-2):
   //
   //   CS.selector = SIPI_vector << 8

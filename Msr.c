@@ -18,7 +18,7 @@
       IA32_TSX_CTRL, IA32_UMWAIT_CONTROL, IA32_XSS, IA32_XFD, ...) trap
       to VMX root and reach HandleMsrRead / HandleMsrWrite here.  We
       emulate them conservatively so that the guest sees a CPU with no
-      Spectre / TSX / WAITPKG / AMX features — which is the honest truth
+      Spectre / TSX / WAITPKG / AMX features - which is the honest truth
       for a 2008 Core 2.
 
   Without this handler the guest's first RDMSR would hit the dispatcher's
@@ -28,9 +28,9 @@
 
   SDM references
   --------------
-    §27.6.5  MSR access-control bitmap
-    §35.1   MSR ranges 0x00000000..0x00001FFF and 0xC0000000..0xC0001FFF
-    §25.8   VM-exit reason 31 (RDMSR) / 32 (WRMSR)
+    -27.6.5  MSR access-control bitmap
+    -35.1   MSR ranges 0x00000000..0x00001FFF and 0xC0000000..0xC0001FFF
+    -25.8   VM-exit reason 31 (RDMSR) / 32 (WRMSR)
     Vol 4   per-MSR definitions
 
   Copyright (c) 2024, Z.ai. All rights reserved.
@@ -51,12 +51,12 @@
 // Three MSRs that the MdePkg on this EDK II checkout does not define
 // but that the kernel reads on Wolfdale.  Define them numerically.
 //
-//   IA32_CR_PAT (0x277)   — Page Attribute Table.  Exists on every
+//   IA32_CR_PAT (0x277)   - Page Attribute Table.  Exists on every
 //                           Intel 64 CPU since Pentium III; the kernel
 //                           programs it during early paging setup.
-//   IA32_EBC     (0x2E0)   — Event-Based Sampling calibration.  Benign
+//   IA32_EBC     (0x2E0)   - Event-Based Sampling calibration.  Benign
 //                           on Wolfdale.
-//   IA32_MCG_CTRL (0x17B)  — Machine-Check Global Control.  The kernel
+//   IA32_MCG_CTRL (0x17B)  - Machine-Check Global Control.  The kernel
 //                           writes it to disable machine-check
 //                           exceptions during early boot before it
 //                           has set up the MCE handler.
@@ -75,7 +75,7 @@
 // MSRs that Windows 11 25H2 probes during boot but that DO NOT EXIST on
 // a Wolfdale Core 2 (any pre-Nehalem / pre-2018 part).  The host's
 // RDMSR / WRMSR would #GP on each of these, so the host CPU cannot
-// pass them through — we MUST intercept and synthesise the answer.
+// pass them through - we MUST intercept and synthesise the answer.
 //
 // The values chosen below are the conservative "feature not present"
 // answers that Windows accepts and continues booting with mitigations
@@ -96,7 +96,7 @@
 //   0x000001AD  IA32_TURBO_RATIO_LIMIT2   (Skylake+)
 //   0x000001AE  IA32_TURBO_RATIO_LIMIT3   (Skylake+)
 //   0x00000345  IA32_PERF_LIMIT_REASONS   (Sandy Bridge+)
-//   0x00000480  IA32_VMX_BASIC *          — exists on Wolfdale, but
+//   0x00000480  IA32_VMX_BASIC *          - exists on Wolfdale, but
 //                                          the kernel reads it; it
 //                                          passes through via the
 //                                          bitmap and never reaches
@@ -121,25 +121,25 @@
 // write" path, which is the safest single answer.
 //
 //   Spectre / Meltdown / MDS / L1TF
-#define MSR_IA32_SPEC_CTRL                0x00000048   // SDM Vol 4 §35.1; was 0x4E (CORE_CAPABILITIES) — guest IBRS/STIBP writes were silently dropped
+#define MSR_IA32_SPEC_CTRL                0x00000048   // SDM Vol 4 -35.1; was 0x4E (CORE_CAPABILITIES) - guest IBRS/STIBP writes were silently dropped
 #define MSR_IA32_PRED_CMD                 0x00000049
 #define MSR_IA32_ARCH_CAPABILITIES        0x0000010A
 #define MSR_IA32_FLUSH_CMD                0x0000010B
 #define MSR_IA32_MCU_OPT_CTRL             0x00000123   // a.k.a. IA32_TSX_CTRL
 #define MSR_IA32_CORE_CAPABILITIES        0x000000CF   // SDM: 0xCF (0xCE is IA32_PLATFORM_INFO)
 //
-//   WAITPKG (UMONITOR/UMWAIT/TPAUSE) — advertised only if we set the
+//   WAITPKG (UMONITOR/UMWAIT/TPAUSE) - advertised only if we set the
 //   WAITPKG bit in CPUID; we do NOT advertise it, but Windows 11 still
 //   probes the MSR in case the underlying CPU exposes it via firmware.
 #define MSR_IA32_UMWAIT_CONTROL           0x000000E1
 //
-//   AMX (Advanced Matrix Extensions) — XFD (eXtended Feature Disable).
+//   AMX (Advanced Matrix Extensions) - XFD (eXtended Feature Disable).
 //   Same reasoning: not advertised in CPUID, but the kernel reads XFD
 //   during context-switch setup.  Return 0 / accept writes.
 #define MSR_IA32_XFD                      0x00001C4
 #define MSR_IA32_XFD_ERR                  0x00001C5
 //
-//   Architectural LBR — Ice Lake+.  Not on Wolfdale; emulate as absent.
+//   Architectural LBR - Ice Lake+.  Not on Wolfdale; emulate as absent.
 #define MSR_IA32_LBR_DEPTH                0x0000DC0
 #define MSR_IA32_ARCH_LBR_CTL             0x0000150E
 //
@@ -147,7 +147,7 @@
 //   writes are accepted and reads return 0.
 #define MSR_IA32_TSX_CTRL                 MSR_IA32_MCU_OPT_CTRL
 //
-//   Per-core PMU config / LBR stack — Windows 11 reads the last-branch
+//   Per-core PMU config / LBR stack - Windows 11 reads the last-branch
 //   record MSRs unconditionally when it initialises the kernel debugger
 //   support, even if KD is not active.  We allow reads (return 0) and
 //   accept writes (discard).  Address range 0x680..0x6FF is the
@@ -158,10 +158,10 @@
 #define MSR_LASTBRANCH_TOS                0x000001C9
 #define MSR_LASTBRANCH_SELECT             0x00001C8
 //
-//   Kernel-debugger MSR `MSR_GS_SWAP_TARGET` (0xC0000103) —
+//   Kernel-debugger MSR `MSR_GS_SWAP_TARGET` (0xC0000103) -
 //   Windows uses SWAPGS in its syscall path and reads this MSR on
 //   kernel init.  It is documented as KernelsGSBase on Intel
-//   (MSR_IA32_KERNEL_GS_BASE) — pass-through, no handler needed.
+//   (MSR_IA32_KERNEL_GS_BASE) - pass-through, no handler needed.
 //
 //   IA32_TME_ACTIVATE / IA32_TME_EXCLUDE_MASK (Ice Lake+ multi-key
 //   total memory encryption).  Not on Wolfdale.
@@ -183,30 +183,30 @@
 #define MSR_IA32_BNDCFGS_HI               0x00000DC1
 #endif
 //
-//   IA32_PERF_LIMIT_REASONS — Sandy Bridge+.  Kernel reads it on boot
+//   IA32_PERF_LIMIT_REASONS - Sandy Bridge+.  Kernel reads it on boot
 //   to log turbo-throttling state.  Not on Wolfdale.
 #define MSR_IA32_PERF_LIMIT_REASONS       0x0000064F
 //
-//   IA32_PLATFORM_INFO (0xCE) — Sandy Bridge+.  Used by the kernel to
+//   IA32_PLATFORM_INFO (0xCE) - Sandy Bridge+.  Used by the kernel to
 //   determine the maximum non-turbo ratio.  Wolfdale exposes a
 //   different layout at this address; we treat it as emulated = 0 to
 //   avoid leaking a wrong answer.  Wolfdale firmware may also expose
 //   it, in which case the bitmap is pass-through and we never see it.
 #define MSR_IA32_PLATFORM_INFO            0x000000CE
 //
-//   IA32_TURBO_RATIO_LIMIT (0x1AD) — Nehalem+.  Wolfdale has no turbo.
+//   IA32_TURBO_RATIO_LIMIT (0x1AD) - Nehalem+.  Wolfdale has no turbo.
 #define MSR_IA32_TURBO_RATIO_LIMIT        0x000001AD
 //
 //   IA32_UCODE_REV alias for clarity.
 //
-//   IA32_SMBASE — only on legacy / non-Intel-64.  Trapped-but-zero.
+//   IA32_SMBASE - only on legacy / non-Intel-64.  Trapped-but-zero.
 //
-//   IA32_SGXLEPUBKEYHASH0..3 — SGX launch-enclave hashes; Ice Lake+.
+//   IA32_SGXLEPUBKEYHASH0..3 - SGX launch-enclave hashes; Ice Lake+.
 #ifndef MSR_IA32_SGXLEPUBKEYHASH0
 #define MSR_IA32_SGXLEPUBKEYHASH0         0x0000008C
 #endif
 //
-//   IA32_DEBUGCTL — exists on Wolfdale, but the kernel writes a
+//   IA32_DEBUGCTL - exists on Wolfdale, but the kernel writes a
 //   non-zero value to enable LBR / BTF.  Because the kernel's write
 //   request goes through the bitmap and is pass-through, it never
 //   reaches us.  Listed here for documentation.
@@ -221,7 +221,7 @@
 //  Bitmap helpers
 // ===========================================================================
 //
-// The MSR bitmap is a single 4 KiB page, laid out (Intel SDM §27.6.5):
+// The MSR bitmap is a single 4 KiB page, laid out (Intel SDM -27.6.5):
 //
 //   [   0 .. 1023 ]  read bitmap  for low  MSRs (0x00000000..0x00001FFF)
 //   [1024 .. 2047 ]  read bitmap  for high MSRs (0xC0000000..0xC0001FFF)
@@ -323,7 +323,7 @@ MsrBitmapWriteBitWrite (
 
 //
 // ===========================================================================
-//  MSR whitelist — MSRs that EXIST on Wolfdale and should pass through.
+//  MSR whitelist - MSRs that EXIST on Wolfdale and should pass through.
 // ===========================================================================
 //
 // Wolfdale (Penryn-45nm, E8x00) is an Intel Core microarchitecture part
@@ -351,9 +351,9 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   //  VMX_CPU_CONTEXT (GuestEfer, GuestLstar, ...).
   //
   //  Likewise XSS (0xDA0), BIOS_UPDT_TRIG (0x79), FEATURE_CONTROL
-  //  (0x3A), and MCG_STATUS/MCG_CTRL are intercepted — see D5/D6/D7/D9.
+  //  (0x3A), and MCG_STATUS/MCG_CTRL are intercepted - see D5/D6/D7/D9.
   //
-  //  APIC base — the kernel reads this to find the local APIC.  It is NOT
+  //  APIC base - the kernel reads this to find the local APIC.  It is NOT
   //  pass-through any more: bit 10 (x2APIC enable) does not exist on Penryn
   //  and would #GP on write, and the hypervisor needs to see the bit to drive
   //  x2APIC forwarding (see Apic.c).  It is now in mInterceptMsrs with a
@@ -362,18 +362,18 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
 
   //
   //  BIOS_SIGN_ID (microcode revision, read-only) stays pass-through.
-  //  BIOS_UPDT_TRIG (0x79) was REMOVED — see mInterceptMsrs (D8).
+  //  BIOS_UPDT_TRIG (0x79) was REMOVED - see mInterceptMsrs (D8).
   //
   MSR_IA32_BIOS_SIGN_ID,          // 0x0000008B
 
   //
-  //  MISC_ENABLE — the kernel reads / writes the FAST_STRINGS bit
+  //  MISC_ENABLE - the kernel reads / writes the FAST_STRINGS bit
   //  (BIT0) on early boot.  Exists on Wolfdale.
   //
   MSR_IA32_MISC_ENABLE,           // 0x000001A0
 
   //
-  //  MTRR / PAT — the kernel programs memory-type/range registers
+  //  MTRR / PAT - the kernel programs memory-type/range registers
   //  during early paging setup.  With no EPT, guest physical memory is
   //  the machine's physical memory, so expose the host's actual MTRR/PAT
   //  registers rather than trapping them and returning fabricated zeroes.
@@ -395,18 +395,18 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   0x00000268, 0x00000269, 0x0000026A, 0x0000026B,
   0x0000026C, 0x0000026D, 0x0000026E, 0x0000026F,
   MSR_IA32_MTRR_DEF_TYPE,          // 0x000002FF
-  MSR_IA32_CR_PAT,                 // 0x00000277  (PAT — exists on Wolfdale)
+  MSR_IA32_CR_PAT,                 // 0x00000277  (PAT - exists on Wolfdale)
   MSR_IA32_EBC,                   // 0x000002E0  (event-based sampling;
                                   //              benign on Wolfdale)
 
   //
   //  MCG_CAP (read-only, sizes the MCE banks).  MCG_STATUS / MCG_CTRL
-  //  were REMOVED — see mInterceptMsrs (D10).
+  //  were REMOVED - see mInterceptMsrs (D10).
   //
   MSR_IA32_MCG_CAP,               // 0x00000179
 
   //
-  //  PERF_GLOBAL_CTRL / PERF_STATUS — the kernel writes PERF_GLOBAL_CTRL
+  //  PERF_GLOBAL_CTRL / PERF_STATUS - the kernel writes PERF_GLOBAL_CTRL
   //  to enable the architectural PMU on every CPU at boot.
   //
   MSR_IA32_PERF_GLOBAL_CTRL,      // 0x0000038F
@@ -417,7 +417,7 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   //  VMX capability MSRs (0x00000480..0x0000048B).  These exist on
   //  any VT-x host (including Wolfdale) and the kernel reads them to
   //  size the VMXON region / VMCS.  Windows 11 reads them only when
-  //  Hyper-V is being initialised, which we disable via policy —
+  //  Hyper-V is being initialised, which we disable via policy -
   //  but pass-through is harmless if the kernel reads them anyway.
   //
   MSR_IA32_VMX_BASIC,             // 0x00000480
@@ -436,7 +436,7 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   MSR_IA32_VMX_CR4_FIXED0,        // 0x00000488
   MSR_IA32_VMX_CR4_FIXED1,         // 0x00000489
   MSR_IA32_VMX_VMCS_ENUM,         // 0x0000048A
-  MSR_IA32_VMX_EPT_VPID_CAP,      // 0x0000048C  (returns 0 — no EPT —
+  MSR_IA32_VMX_EPT_VPID_CAP,      // 0x0000048C  (returns 0 - no EPT -
                                   //              but the MSR exists)
 };
 
@@ -450,12 +450,12 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
 //  guest's view is independent of the host's MSR state.
 //
 //  For each MSR, the Read handler returns the shadow; the Write handler
-//  updates the shadow AND — for MSRs that have a VMCS guest-state field
-//  (EFER, FS_BASE, GS_BASE, SYSENTER_*) — writes the VMCS field so the
+//  updates the shadow AND - for MSRs that have a VMCS guest-state field
+//  (EFER, FS_BASE, GS_BASE, SYSENTER_*) - writes the VMCS field so the
 //  next VM-entry loads the guest's value.  For MSRs with no VMCS field
 //  (STAR, LSTAR, CSTAR, FMASK, KERNEL_GS_BASE, TSC_ADJUST, DEBUGCTL),
 //  the shadow is the sole source of truth; if the host ever needs the
-//  guest's value (it doesn't — VMX root has its own syscall path), it
+//  guest's value (it doesn't - VMX root has its own syscall path), it
 //  would read the shadow.
 //
 //  Read-only intercepted MSRs (FEATURE_CONTROL, MCG_STATUS) ignore
@@ -493,7 +493,7 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
 };
 
 //
-// MsrFindIntercept — return the INTERCEPT_MSR entry for an MSR address,
+// MsrFindIntercept - return the INTERCEPT_MSR entry for an MSR address,
 // or NULL if it is not in the intercept list.
 //
 STATIC
@@ -512,7 +512,7 @@ MsrFindIntercept (
 }
 
 //
-// MsrReadGuestShadow / MsrWriteGuestShadow — route an intercepted MSR
+// MsrReadGuestShadow / MsrWriteGuestShadow - route an intercepted MSR
 // access through the per-CPU guest shadow in gVmxContext[].  Returns
 // EFI_SUCCESS if the MSR was handled, EFI_NOT_FOUND otherwise.
 //
@@ -558,7 +558,7 @@ MsrReadGuestShadow (
   }
   else if (Msr == MSR_IA32_MCG_CTRL) {
     // K5 (v0.25.10 fix): return the host's real MCG_CTRL (read-only,
-    // HW-owned).  The prior code returned GuestDebugCtl — a bug that
+    // HW-owned).  The prior code returned GuestDebugCtl - a bug that
     // echoed the DEBUGCTL shadow back from MCG_CTRL.
     *Value = AsmReadMsr64 (MSR_IA32_MCG_CTRL);
   }
@@ -598,7 +598,7 @@ MsrWriteGuestShadow (
   }
   //
   // C7: the MSRs below have no VMCS guest-state field, so the shadow is
-  // not enough — the guest's SYSCALL/SYSRET/SWAPGS execute against the
+  // not enough - the guest's SYSCALL/SYSRET/SWAPGS execute against the
   // hardware MSR, which VMX does not virtualise.  Write it through.
   // (With the VMCS MSR load/store lists disarmed in Vmx.c, these values
   // now persist across VM entries instead of being overwritten by the
@@ -641,7 +641,7 @@ MsrWriteGuestShadow (
   }
   else if (Msr == MSR_IA32_KERNEL_GS_BASE){ Ctx->GuestKernelGsBase = Value; AsmWriteMsr64 (Msr, Value); }
   else if (Msr == 0x10)                  {
-    // V9: IA32_TSC — do NOT propagate to the host TSC (that would
+    // V9: IA32_TSC - do NOT propagate to the host TSC (that would
     // desync the host across vCPUs).  Accept into a no-op; the guest's
     // TSC read still sees the host TSC via the live read in
     // MsrReadGuestShadow.  TSC offsetting (PROC_USE_TSC_OFFSETTING)
@@ -650,11 +650,11 @@ MsrWriteGuestShadow (
   }
   else if (Msr == 0x3B)                  { Ctx->GuestTscAdjust = Value; }
   else if (Msr == MSR_IA32_DEBUGCTL)     { Ctx->GuestDebugCtl = Value; }
-  else if (Msr == MSR_IA32_XSS)          { /* V6: no XSAVE — discard */ }
+  else if (Msr == MSR_IA32_XSS)          { /* V6: no XSAVE - discard */ }
   else if (Msr == MSR_IA32_BIOS_UPDT_TRIG){ /* D8: discard guest ucode load */ }
-  else if (Msr == MSR_IA32_FEATURE_CONTROL){ /* D7: read-only — discard */ }
-  else if (Msr == MSR_IA32_MCG_STATUS)   { /* D10: read-only — discard */ }
-  else if (Msr == MSR_IA32_MCG_CTRL)     { /* K5: read-only (host-owned) — discard */ }
+  else if (Msr == MSR_IA32_FEATURE_CONTROL){ /* D7: read-only - discard */ }
+  else if (Msr == MSR_IA32_MCG_STATUS)   { /* D10: read-only - discard */ }
+  else if (Msr == MSR_IA32_MCG_CTRL)     { /* K5: read-only (host-owned) - discard */ }
   else {
     return EFI_NOT_FOUND;
   }
@@ -663,14 +663,14 @@ MsrWriteGuestShadow (
 
 //
 // ===========================================================================
-//  MSR emulation list — MSRs that DO NOT EXIST on Wolfdale and must be
+//  MSR emulation list - MSRs that DO NOT EXIST on Wolfdale and must be
 //  emulated so the guest gets a deterministic, boot-continuing answer.
 // ===========================================================================
 //
 // Each entry:  (MSR address, read-back value, write-accepted-flag).
 //
 //  read-back value:  the value returned to the guest's RDMSR.  We use 0
-//  for almost everything — the kernel interprets "RDMSR returns 0" as
+//  for almost everything - the kernel interprets "RDMSR returns 0" as
 //  "feature present but disabled", which is what we want for the
 //  Spectre / TSX / WAITPKG / AMX mitigation MSRs.
 //
@@ -684,11 +684,11 @@ MsrWriteGuestShadow (
 //
 //    IA32_ARCH_CAPABILITIES (0x10A):  bit 0 (RDCL_NO) cleared  ->  the
 //      kernel enables IBRS / IBPB / STIBP.  Returning 0 means "this CPU
-//      is vulnerable to Meltdown and Spectre V2" — which is the truth
+//      is vulnerable to Meltdown and Spectre V2" - which is the truth
 //      for a Wolfdale.  The kernel will still boot; it just enables
 //      retpoline / IBRS in software.
 //
-//    IA32_CORE_CAPABILITIES (0xCE, when probed as such — same address
+//    IA32_CORE_CAPABILITIES (0xCE, when probed as such - same address
 //    as PLATFORM_INFO):  return 0 ->  no split-lock detection, no
 //      indirect-branch predictor barrier constraints.  Wolfdale does
 //      not expose split-lock detection.
@@ -725,7 +725,7 @@ STATIC CONST EMULATED_MSR  mEmulatedMsrs[] = {
   { MSR_IA32_UMWAIT_CONTROL,      0, TRUE,  "IA32_UMWAIT_CONTROL"      },
 
   //
-  //  AMX (Advanced Matrix Extensions) — XFD.
+  //  AMX (Advanced Matrix Extensions) - XFD.
   //
   { MSR_IA32_XFD,                 0, TRUE,  "IA32_XFD"                 },
   { MSR_IA32_XFD_ERR,             0, TRUE,  "IA32_XFD_ERR"             },
@@ -739,7 +739,7 @@ STATIC CONST EMULATED_MSR  mEmulatedMsrs[] = {
   { MSR_LASTBRANCH_SELECT,        0, TRUE,  "IA32_LASTBRANCH_FROM_IP"  },
 
   //
-  //  TME (Total Memory Encryption — Ice Lake+).  Absent on Wolfdale.
+  //  TME (Total Memory Encryption - Ice Lake+).  Absent on Wolfdale.
   //
   { MSR_IA32_TME_ACTIVATE,        0, TRUE,  "IA32_TME_ACTIVATE"         },
   { MSR_IA32_TME_EXCLUDE_MASK,    0, TRUE,  "IA32_TME_EXCLUDE_MASK"    },
@@ -760,7 +760,7 @@ STATIC CONST EMULATED_MSR  mEmulatedMsrs[] = {
   //  mWolfdalePassthroughMsrs[] list.  Returning 0 from the emulated
   //  table made Windows think the CPU had no P-states and disabled
   //  dynamic frequency control.  They have been REMOVED from this
-  //  emulated list — the pass-through path in MsrBitmapSetup now wins
+  //  emulated list - the pass-through path in MsrBitmapSetup now wins
   //  and the guest sees the real hardware values.
   //
 
@@ -801,7 +801,7 @@ MsrFindEmulated (
 // guest's accesses to those MSRs never trap.  Called from
 // VmxSetupVmcsGuest() AFTER the SetMem (..., 0xFF) initialisation.
 //
-// We do NOT clear the bits for the emulated MSRs — those stay 0xFF so
+// We do NOT clear the bits for the emulated MSRs - those stay 0xFF so
 // they continue to trap and reach HandleMsrRead / HandleMsrWrite below.
 //
 VOID
@@ -833,7 +833,7 @@ MsrBitmapSetup (
   }
 
   //
-  // The LBR stack MSRs 0x680..0x6FF (32 entries * 3 fields) — pass
+  // The LBR stack MSRs 0x680..0x6FF (32 entries * 3 fields) - pass
   // through reads so the guest sees the host's (empty) LBR state;
   // trap writes so we can discard them safely.  Actually we also
   // pass through writes, because on Wolfdale these MSRs exist and
@@ -867,7 +867,7 @@ MsrBitmapSetup (
 // Returns TRUE if the MSR is plausibly present on a Wolfdale-class
 // Core 2 / x86-64 CPU and a bare access is expected to succeed.
 // Returns FALSE for MSRs that are either reserved, model-specific on
-// newer CPUs, or known-absent on the target hardware — the caller
+// newer CPUs, or known-absent on the target hardware - the caller
 // returns 0 (read) or discards (write) instead of accessing hardware.
 //
 // The list is intentionally permissive in the architectural ranges
@@ -922,10 +922,10 @@ MsrIsPlausiblyPresent (
   //     - 0x198/0x199 (PERF_STATUS/CTL), 0x1A0 (MISC_ENABLE)
   //     - 0x1D9 (DEBUGCTL), 0x1DA/0x1DB (LASTBRANCH_*)
   //     - 0x200..0x2FF (MTRR variable/fixed + DEF_TYPE + PAT 0x277)
-  //     - 0x300..0x311 (PERF_FIXED_CTR*/CTRL — present on Wolfdale)
+  //     - 0x300..0x311 (PERF_FIXED_CTR*/CTRL - present on Wolfdale)
   //     - 0x38F (PERF_GLOBAL_CTRL)
-  //     - 0x480..0x490 (VMX capability MSRs — present on any VT-x host)
-  //     - 0x600..0x6FF (LBR / DEBUGCTL-aux — present, benign)
+  //     - 0x480..0x490 (VMX capability MSRs - present on any VT-x host)
+  //     - 0x600..0x6FF (LBR / DEBUGCTL-aux - present, benign)
   //     - 0xC0000080..0xC0000102 (EFER..KERNEL_GS_BASE)
   //
   if (Msr == 0x10 || Msr == 0x1B || Msr == 0x3A ||
@@ -952,7 +952,7 @@ MsrIsPlausiblyPresent (
 //
 // If the MSR is one we emulate explicitly, return the synthesised
 // value.  If it is in the pass-through list, we should never have
-// exited — but if we did (race with a bitmap update), read the real
+// exited - but if we did (race with a bitmap update), read the real
 // MSR from the host and return that.  For anything else, return 0
 // and log the probe (once per MSR) so we can extend the emulated list
 // as Windows reveals what else it wants.
@@ -1006,7 +1006,7 @@ HandleMsrRead (
   //
   // Batch D (v0.25.10): is this an intercepted MSR (EFER, STAR, LSTAR,
   // ... FS_BASE, TSC, DEBUGCTL, ...)?  If so, route through the per-CPU
-  // guest shadow — do NOT touch the host MSR.
+  // guest shadow - do NOT touch the host MSR.
   //
   {
     CONST INTERCEPT_MSR  *I = MsrFindIntercept ((UINT32)Msr);
@@ -1060,7 +1060,7 @@ HandleMsrRead (
     //
     if (Bitmap != NULL && MsrBitmapReadBit (Bitmap, (UINT32)Msr) == 0) {
       //
-      // Bit is CLEAR in the bitmap — this access should have been
+      // Bit is CLEAR in the bitmap - this access should have been
       // pass-through.  Read the real MSR, but only after H2 pre-validation:
       // if the index is not in a known-present range, return 0 rather
       // than risk a #GP in VMX root.  The dedicated #GP handler
@@ -1077,7 +1077,7 @@ HandleMsrRead (
       }
     } else {
       //
-      // Bit is SET in the bitmap — MSR is meant to trap.  We did not
+      // Bit is SET in the bitmap - MSR is meant to trap.  We did not
       // enumerate it in the emulated table; return 0 and log so the
       // maintainer can extend the table.
       //
@@ -1114,7 +1114,7 @@ HandleMsrRead (
 // If the MSR is in our emulated table and AcceptWrite is TRUE, we
 // discard the write.  If it is a passthrough MSR that trapped (race),
 // propagate the write to the host.  Otherwise, discard the write and
-// log — same reasoning as the read path: returning a #GP would crash
+// log - same reasoning as the read path: returning a #GP would crash
 // the kernel.
 //
 EXIT_ACTION
@@ -1194,7 +1194,7 @@ HandleMsrWrite (
               (UINT64)Msr, E->Name, Value));
       //
       // The only effect of refusing is that we don't propagate the
-      // write to the host.  We do NOT inject #GP — the guest would
+      // write to the host.  We do NOT inject #GP - the guest would
       // treat it as a fatal MSR-write error.
       //
     }

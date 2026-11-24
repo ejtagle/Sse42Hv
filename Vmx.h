@@ -2,7 +2,7 @@
   VMX constants, VMCS field IDs, and exit-reason definitions.
 
   These values come straight from Intel SDM Vol. 3C, appendix H
-  (VMCS field encodings) and Vol. 3C §28 (VM-exit reasons).  The numeric
+  (VMCS field encodings) and Vol. 3C -28 (VM-exit reasons).  The numeric
   field IDs encode width (1<<13 | 2<<13 ...), access type (0=full, 1=high),
   index, and type.  We keep them as raw UINT32 so we don't depend on a
   UefiCpuPkg internal header layout that has shifted historically.
@@ -187,7 +187,7 @@
 #define VMCS_GUEST_TR_ACCESS_RIGHTS         VMCS_FIELD(VMX_TYPE_GUEST, 17, VMX_ACCESS_FULL, VMX_WIDTH_32)
 #define VMCS_GUEST_INTERRUPTIBILITY        VMCS_FIELD(VMX_TYPE_GUEST, 18, VMX_ACCESS_FULL, VMX_WIDTH_32)
 //
-// GUEST_ACTIVITY_STATE — 32-bit guest-state field, SDM H.4.1 index 19.
+// GUEST_ACTIVITY_STATE - 32-bit guest-state field, SDM H.4.1 index 19.
 // Values: 0=active, 1=HLT, 2=shutdown, 3=WAIT_FOR_SIPI.  We use this
 // to put a freshly-launched AP into WAIT_FOR_SIPI after the OS issues
 // the first SIPI of its INIT-SIPI-SIPI wake-up sequence.
@@ -256,7 +256,7 @@
 #define VMCS_HOST_RIP                       VMCS_FIELD(VMX_TYPE_HOST, 11, VMX_ACCESS_FULL, VMX_WIDTH_NATURAL)
 
 // ---------------------------------------------------------------------------
-// Exit reasons (SDM Vol. 3C, §28.2).
+// Exit reasons (SDM Vol. 3C, -28.2).
 // ---------------------------------------------------------------------------
 typedef enum {
   VmxExitReasonExceptionNmi        = 0,
@@ -328,7 +328,7 @@ typedef enum {
 //
 // MSR_IA32_FEATURE_CONTROL, _LOCK and _VMXON are provided by MdePkg's
 // Register/Intel/ArchitecturalMsr.h (pulled in via <Uefi.h>).  We do
-// not redefine them — doing so caused a -Werror redefinition error.
+// not redefine them - doing so caused a -Werror redefinition error.
 //
 // The IA32_VMX_* MSR constants are likewise provided by MdePkg.
 //
@@ -342,27 +342,27 @@ typedef enum {
 #define CR4_OSXSAVE                          BIT18      ///< XSAVE enabled by OS
 
 //
-// Pin-based controls  (SDM Vol. 3C §25.6.1)
+// Pin-based controls  (SDM Vol. 3C -25.6.1)
 //
 #define PIN_EXTERNAL_INTERRUPT_EXITING       BIT0
 #define PIN_NMI_EXITING                      BIT3
 //
-// "Virtual NMIs" — required to enable the separate NMI-window exiting
+// "Virtual NMIs" - required to enable the separate NMI-window exiting
 // path.  Not used today but harmless.
 //
 #define PIN_VIRTUAL_NMI                     BIT5
 //
-// Activate VMX-preemption timer — not used.
+// Activate VMX-preemption timer - not used.
 //
 #define PIN_PREEMPTION_TIMER                BIT6
 //
-// Process posted interrupts — not used.
+// Process posted interrupts - not used.
 //
 #define PIN_PROCESS_POSTED_INTERRUPTS       BIT7
 //
-// IMPORTANT — INIT and SIPI exits do NOT have a pin-based enable bit.
+// IMPORTANT - INIT and SIPI exits do NOT have a pin-based enable bit.
 // An INIT or SIPI delivered to a guest in VMX non-root ALWAYS causes
-// a VM-exit (reasons 3 and 4 respectively) per SDM §25.5.2; the guest
+// a VM-exit (reasons 3 and 4 respectively) per SDM -25.5.2; the guest
 // cannot suppress them.  Our dispatcher sees them unconditionally and
 // implements the WAIT-FOR-SIPI state machine in VmxExit.c.
 //
@@ -372,7 +372,7 @@ typedef enum {
 //  - EFER save/load controls preserve guest mode transitions across VMX.
 //
 // Activity-state values for the guest (VMCS_GUEST_ACTIVITY_STATE,
-// SDM Vol. 3C §25.4.2).  We use these when an AP is in WAIT-FOR-SIPI
+// SDM Vol. 3C -25.4.2).  We use these when an AP is in WAIT-FOR-SIPI
 // (the state an AP enters after a power-on or INIT reset, before it
 // has received its first SIPI).
 //
@@ -395,13 +395,13 @@ typedef enum {
 //
 // IMPORTANT (v0.23.0 fix): CPUID exiting is NOT a primary control.  It
 // lives in the SECONDARY processor-based controls (bit 0).  The previous
-// code defined PROC_CPUID_EXITING as BIT10 — but bit 10 of the primary
+// code defined PROC_CPUID_EXITING as BIT10 - but bit 10 of the primary
 // controls is MWAIT_EXITING, not CPUID exiting.  The result: the driver
 // was trapping MWAIT (harmlessly, the guest doesn't mwait) but NEVER
-// trapping CPUID — so every guest CPUID executed natively and returned
+// trapping CPUID - so every guest CPUID executed natively and returned
 // the RAW CPUID with VMX visible, breaking the SSE4.2/VMX-hiding
 // invariant and (in the guest self-test) causing the CPUID check to
-// take the "VMX visible → executing in VMX root" FAIL path.
+// take the "VMX visible - executing in VMX root" FAIL path.
 //
 // To trap CPUID we must:
 //   1. Set PROC_ACTIVATE_SECONDARY (bit 31) in the PRIMARY controls.
@@ -429,7 +429,7 @@ typedef enum {
 #define PROC_ACTIVATE_SECONDARY               BIT31
 //
 // NOTE: there is no PROC_EXCEPTION_EXITING.  The EXCEPTION_BITMAP field
-// is always consulted when the VMCS is active — there is no enable bit
+// is always consulted when the VMCS is active - there is no enable bit
 // for it in the primary controls.  The old `PROC_EXCEPTION_EXITING =
 // BIT6` was a reserved (treated-as-1) bit; setting it was harmless but
 // did not actually gate exception exits.
@@ -448,7 +448,7 @@ typedef enum {
 #define EXCEPTION_BITMAP_UD                  (1u << 6)
 
 //
-// VM-entry interruption-information field format (SDM Vol. 3C §28.2.4).
+// VM-entry interruption-information field format (SDM Vol. 3C -28.2.4).
 //
 #define VM_ENTRY_INTR_VALID                  BIT31
 #define VM_ENTRY_INTR_TYPE_SW                0x6

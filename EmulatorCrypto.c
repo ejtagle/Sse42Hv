@@ -61,7 +61,7 @@
 //
 
 // ===========================================================================
-// AES S-box (FIPS-197 §5.1.1, Figure 7).  Byte-identical to the SBOX
+// AES S-box (FIPS-197 -5.1.1, Figure 7).  Byte-identical to the SBOX
 // table in scripts/verify_crypto.py.
 // ===========================================================================
 STATIC CONST UINT8  mAesSbox[256] = {
@@ -84,7 +84,7 @@ STATIC CONST UINT8  mAesSbox[256] = {
 };
 
 //
-// Inverse S-box, computed once on first use (FIPS-197 §5.3.2, Figure 14).
+// Inverse S-box, computed once on first use (FIPS-197 -5.3.2, Figure 14).
 //
 STATIC UINT8  mAesInvSbox[256];
 STATIC BOOLEAN  mSboxInitialised = FALSE;
@@ -106,7 +106,7 @@ InitSbox (
 }
 
 //
-// Round constants (FIPS-197 §5.2, Figure 11) are NOT stored here as a
+// Round constants (FIPS-197 -5.2, Figure 11) are NOT stored here as a
 // table: the AESKEYGENASSIST opcode's imm8 *is* the round constant
 // (the silicon takes it from the instruction byte directly), so we
 // use In->Imm rather than indexing a table.  (This also matches the
@@ -497,8 +497,8 @@ EmuPclmulqdq (
   // 128-bit carryless product computed as a (lo, hi) pair, to avoid
   // depending on a 128-bit type that may not be available on every
   // toolchain.  For each set bit i of B (i in 0..63) we XOR the value
-  // (A << i) into the low half; the bits that shifted out of A<<i —
-  // namely the top i bits of A — land in the high half at position i.
+  // (A << i) into the low half; the bits that shifted out of A<<i -
+  // namely the top i bits of A - land in the high half at position i.
   // This is exactly the carryless product over GF(2)[x].
   //
   Lo = 0;
@@ -519,8 +519,8 @@ EmuPclmulqdq (
 }
 
 // ===========================================================================
-// C2 (v0.25.8): RDRAND / RDSEED back-end — HMAC-SHA-256 DRBG (NIST SP
-// 800-90A §10.1.2) seeded from EFI_RNG_PROTOCOL.
+// C2 (v0.25.8): RDRAND / RDSEED back-end - HMAC-SHA-256 DRBG (NIST SP
+// 800-90A -10.1.2) seeded from EFI_RNG_PROTOCOL.
 //
 // The previous implementation was an xorshift128+ PRNG seeded from RDTSC.
 // That is not a cryptographic RNG: the state space is 128 bits but the
@@ -532,8 +532,8 @@ EmuPclmulqdq (
 // could reproduce.
 //
 // The replacement is an HMAC-DRBG construction per NIST SP 800-90A
-// §10.1.2, instantiated with SHA-256 (the only hash the DRBG needs).
-// SHA-256 is implemented self-contained below — the module does not
+// -10.1.2, instantiated with SHA-256 (the only hash the DRBG needs).
+// SHA-256 is implemented self-contained below - the module does not
 // link BaseCryptLib (it is not in [LibraryClasses]) and pulling in
 // CryptoPkg would be a large dependency change for ~120 lines of code.
 //
@@ -735,7 +735,7 @@ HmacSha256 (
 }
 
 // ---------------------------------------------------------------------------
-// HMAC-DRBG (NIST SP 800-90A §10.1.2).  State = (Key, V), both 256 bits.
+// HMAC-DRBG (NIST SP 800-90A -10.1.2).  State = (Key, V), both 256 bits.
 //   - instantiate: Key = 0x00..00, V = 0x01..01, then update(seed)
 //   - generate:    for each block, V = HMAC(Key, V); out ||= V
 //                  then update(0x00); reseed_counter++
@@ -744,7 +744,7 @@ HmacSha256 (
 // ---------------------------------------------------------------------------
 
 #define DRBG_SEED_LEN   32       // SHA-256 output length
-#define DRBG_MAX_REQ    (1ULL << 35)   // SP 800-90A §10.1.2 max per request
+#define DRBG_MAX_REQ    (1ULL << 35)   // SP 800-90A -10.1.2 max per request
 
 typedef struct {
   UINT8   Key[DRBG_SEED_LEN];
@@ -762,7 +762,7 @@ STATIC HMAC_DRBG  mDrbg;
 // sufficient: concurrent RDRAND exits on multiple CPUs serialise
 // through the lock, so two APs can never both read V before either's
 // HmacSha256 write commits (the prior race that produced identical
-// output).  The hold time is one HMAC-SHA-256 (~1 µs on Wolfdale),
+// output).  The hold time is one HMAC-SHA-256 (~1 -s on Wolfdale),
 // acceptable for the RDRAND call rate during boot.
 //
 STATIC volatile UINT32  mDrbgLock = 0;
@@ -778,7 +778,7 @@ DrbgUpdate (
   )
 {
   //
-  // SP 800-90A §10.1.2.2 (the update function).  Two passes:
+  // SP 800-90A -10.1.2.2 (the update function).  Two passes:
   //   K = HMAC(K, V || 0x00 || data);  V = HMAC(K, V)
   //   K = HMAC(K, V || 0x01 || data);  V = HMAC(K, V)
   // data may be NULL/0 (used by the post-generation update).
@@ -841,7 +841,7 @@ DrbgFallbackSeed (
   Sha256Update (&C, (CONST UINT8 *)&Monotonic, sizeof (Monotonic));
 
   // A8 (v0.25.10): the prior code read MSR_IA32_APIC_BASE (0x1B) and
-  // labelled it "APIC ID bits" — but 0x1B contains the APIC's MMIO
+  // labelled it "APIC ID bits" - but 0x1B contains the APIC's MMIO
   // *base address* (0xFEE00000 on essentially every Intel part), not
   // the APIC ID.  That value is identical across every CPU on the
   // same die, so the per-CPU entropy contribution was zero.  Read
@@ -855,7 +855,7 @@ DrbgFallbackSeed (
   }
   Sha256Update (&C, (CONST UINT8 *)&ApicId, sizeof (ApicId));
 
-  // Free-memory address jitter — the pool allocator's internal pointers
+  // Free-memory address jitter - the pool allocator's internal pointers
   // vary boot-to-boot depending on option-ROM footprints.
   {
     VOID  *Jitter = NULL;
@@ -891,7 +891,7 @@ DrbgFallbackSeed (
 //
 // K1 (v0.25.10 fix): PrngInit does NOT acquire the DRBG lock itself.
 // The caller must hold mDrbgLock (PrngNext does).  The original v0.25.10
-// code had PrngNext lock, then call PrngInit which locked again — a
+// code had PrngNext lock, then call PrngInit which locked again - a
 // recursive deadlock on a non-recursive spinlock that deadlocked the
 // very first RDRAND exit.  PrngInit is now lock-free by contract.
 //
@@ -907,7 +907,7 @@ PrngInit (
     return;
   }
 
-  // Default state per SP 800-90A §10.1.2.3.
+  // Default state per SP 800-90A -10.1.2.3.
   SetMem (mDrbg.Key, DRBG_SEED_LEN, 0x00);
   SetMem (mDrbg.V,   DRBG_SEED_LEN, 0x01);
   mDrbg.ReseedCounter = 1;
@@ -933,8 +933,8 @@ PrngInit (
   }
 
   //
-  // A9 (v0.25.10): SP 800-90A §8.6.7 requires a nonce (a value
-  // distinct per instantiation, ½·security_strength = 128 bits) be
+  // A9 (v0.25.10): SP 800-90A -8.6.7 requires a nonce (a value
+  // distinct per instantiation, -security_strength = 128 bits) be
   // mixed into the seed material so two instantiations of the same
   // entropy source produce different DRBG states.  We synthesise a
   // 128-bit nonce from the monotonic counter + APIC ID + TSC and
@@ -969,7 +969,7 @@ PrngInit (
 
 //
 // Generate 64 bits of pseudorandom output.  Implements the generate
-// function of SP 800-90A §10.1.2.5 (with the mandatory update step
+// function of SP 800-90A -10.1.2.5 (with the mandatory update step
 // after generation).  RDRAND on real silicon returns up to 64 bits per
 // instruction; we honor that contract.
 //
@@ -1028,7 +1028,7 @@ PrngNext (
   }
 
   //
-  // A9 (v0.25.10): backtracking resistance — zero the Vblock copy of
+  // A9 (v0.25.10): backtracking resistance - zero the Vblock copy of
   // the pre-update V and the output buffer so an attacker who later
   // reads stack memory cannot recover prior DRBG outputs.  (The DRBG
   // state itself is in mDrbg, which is the next-output source; zeroing
@@ -1067,7 +1067,7 @@ EmuRdrandRdseed (
   }
 
   //
-  // K1 (v0.25.10 fix): do NOT call PrngInit() here — PrngNext() calls
+  // K1 (v0.25.10 fix): do NOT call PrngInit() here - PrngNext() calls
   // it under the lock.  Calling PrngInit() unlocked here would race
   // with a concurrent PrngNext on another CPU (the original v0.25.10
   // bug was the recursive-lock deadlock; this is the second half).

@@ -68,7 +68,7 @@ extern UINT8  gInsnBytes[SSE42HV_MAX_VCPU][16];
 
 //
 // VM-exit reason 30 (I/O instruction).  Decodes the exit qualification
-// (SDM Vol. 3C §27.2.1, Table 27-5):
+// (SDM Vol. 3C -27.2.1, Table 27-5):
 //
 //   bits 31:16  I/O port
 //   bits  4:0   operand size (1/2/4 bytes)
@@ -88,7 +88,7 @@ extern UINT8  gInsnBytes[SSE42HV_MAX_VCPU][16];
 //
 //   * S3 ARMED (v0.19.0 dispatch hook installed): perform the clean
 //     VMX teardown (park APs, VMXOFF the BSP, clear CR4.VMXE) BEFORE
-//     the real OUT — so the machine genuinely suspends — then the
+//     the real OUT - so the machine genuinely suspends - then the
 //     firmware's boot script re-arms the hypervisor before the wake
 //     vector on resume.
 //

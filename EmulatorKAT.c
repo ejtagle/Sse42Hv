@@ -9,16 +9,16 @@
 
   Coverage (30 KATs across 14 handlers):
     POPCNT         4 KATs  (r32/rm32 zero, allset, partial; r64/rm64)
-    CRC32          3 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word — added v0.24.1)
+    CRC32          3 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word - added v0.24.1)
     PCMPEQQ        1 KAT   (reg-reg, mixed eq/neq)
     PCMPGTQ        1 KAT   (signed 64-bit)
     PTEST          1 KAT   (partial overlap, CF+ZF semantics)
-    PMULLD         1 KAT   (4 × 32-bit lanes)
+    PMULLD         1 KAT   (4 - 32-bit lanes)
     PBLENDW        1 KAT   (imm8=0x55)
     PINSRD         1 KAT   (lane 1)
     PEXTRD         1 KAT   (lane 2)
     PCMPISTRI      1 KAT   (equal-any, imm8=0, implicit length)
-    PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length — added v0.24.1)
+    PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length - added v0.24.1)
     PCMPISTRM      1 KAT   (equal-any, imm8=0x40 bitmask)
     AESENC         1 KAT   (FIPS-197 vector)
     AESENCLAST     1 KAT
@@ -59,7 +59,7 @@
 // KAT entry context: per-test scratch buffer for memory operands
 STATIC UINT32  mKatMem32;
 
-// PCMPEQQ: lane0 eq (0xFF×8), lane1 neq (0x00×8)
+// PCMPEQQ: lane0 eq (0xFF-8), lane1 neq (0x00-8)
 STATIC CONST UINT8  mKatExpected_PCMPEQQ[] = {
   0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -148,7 +148,7 @@ STATIC CONST UINT8  mKatExpected_PCLMUL_hi_hi[] = {
 };
 
 // PCMPISTRI equal-any imm=0: index = position of first match in B
-// 'hello' vs 'world' — 'l' is at position 3 in 'world' (chars 'w','o','r','l','d')
+// 'hello' vs 'world' - 'l' is at position 3 in 'world' (chars 'w','o','r','l','d')
 // Imm=0: equal-any, find LSB set.  For A=[h,e,l,l,o] B=[w,o,r,l,d]:
 //   B[0]='w' in A? no
 //   B[1]='o' in A? yes -> bit 1 set
@@ -159,7 +159,7 @@ STATIC CONST UINT8  mKatExpected_PCLMUL_hi_hi[] = {
 #define  mKatExpected_PCMPISTRI_idx   1U
 
 // PCMPISTRM equal-any imm=0x40: bitmask = IntRes1
-// 'abc' vs 'axc' — A=[a,b,c], B=[a,x,c]
+// 'abc' vs 'axc' - A=[a,b,c], B=[a,x,c]
 //   B[0]='a' in A? yes -> bit 0
 //   B[1]='x' in A? no
 //   B[2]='c' in A? yes -> bit 2
@@ -350,7 +350,7 @@ KatCrc32_dword (
 }
 
 //
-// CRC32 r32, r/m16 — the 0x66 operand-size prefix selects the 16-bit
+// CRC32 r32, r/m16 - the 0x66 operand-size prefix selects the 16-bit
 // source.  Source = 0x1234 in EBX (only the low 16 bits participate;
 // the upper 16 bits of EBX are ignored).  Reference value computed
 // independently via Python with the CRC32c (Castagnoli, reflected)
@@ -432,8 +432,8 @@ KatPtest (
   // Then:
   //   A AND B = byte0=0xFF (nonzero) -> ZF = 0
   //   (~A) AND B = 0 AND B = 0 (all zero) -> CF = 1
-  // (Both Intel SDM interpretations of CF — `(A AND NOT B) == 0` and
-  //  `(NOT A AND B) == 0` — agree here because A is all-ones.)
+  // (Both Intel SDM interpretations of CF - `(A AND NOT B) == 0` and
+  //  `(NOT A AND B) == 0` - agree here because A is all-ones.)
   //
   UINT8       A[16];
   UINT8       B[16] = { 0xFF,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0 };
@@ -868,11 +868,11 @@ KatPcmpistrm (
 }
 
 //
-// PCMPESTRI xmm1, xmm2, imm8 — the explicit-length variant of PCMPISTRI.
+// PCMPESTRI xmm1, xmm2, imm8 - the explicit-length variant of PCMPISTRI.
 // Lengths come from XMM0 (byte0 = len(A), byte8 = len(B)).  We set:
 //   XMM0 = {05, 00, ..., 05, 00, ...}  (len A=5 at byte0, len B=5 at byte8)
-//   XMM1 = "hello" + zeros   (A — In->Reg=1)
-//   XMM2 = "world" + zeros   (B — In->Rm=2)
+//   XMM1 = "hello" + zeros   (A - In->Reg=1)
+//   XMM2 = "world" + zeros   (B - In->Rm=2)
 //   imm8 = 0x00 (byte, unsigned, equal-any, positive polarity, index)
 // Reference (scripts/pcmpestri_reference.py): equal-any sets IntRes1 bit j
 // if B[j] appears in A.  B[1]='o' is the first char in B that appears in A
@@ -915,7 +915,7 @@ KatPcmpestri (
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
 // EFI_DEVICE_ERROR if one or more failed.  The caller MUST refuse to
-// VMLAUNCH the guest on failure — an emulator defect would silently
+// VMLAUNCH the guest on failure - an emulator defect would silently
 // corrupt the Win11 bootloader's data path (e.g. a wrong CRC32 result
 // in ntfs.sys's boot-validation code).
 //
@@ -962,7 +962,7 @@ EmulatorKAT (
           (UINT32)mKatPass, (UINT32)mKatFail));
   if (mKatFail != 0) {
     DEBUG ((DEBUG_ERROR,
-            "[KAT] *** %d EMULATOR DEFECT(S) DETECTED — refusing to launch guest ***\n",
+            "[KAT] *** %d EMULATOR DEFECT(S) DETECTED - refusing to launch guest ***\n",
             (UINT32)mKatFail));
     return EFI_DEVICE_ERROR;
   }

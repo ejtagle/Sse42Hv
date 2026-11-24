@@ -1,5 +1,5 @@
 /** @file
-  VmxHost.c — host-block relocation subsystem for the SSE4.2 hypervisor.
+  VmxHost.c - host-block relocation subsystem for the SSE4.2 hypervisor.
 
   WHY THIS MODULE EXISTS
   ----------------------
@@ -13,8 +13,8 @@
   Our VM-exit trampoline (VmxAsmHostEntry in VmxExitAsm.S) is a function
   inside this driver's image.  The VMCS HOST_RIP field points at it.
   When the OS issues the first SSE4.2/POPCNT instruction after
-  ExitBootServices — and Windows 11 does this within the first few
-  hundred instructions of ntoskrnl init — the CPU VM-exits, loads
+  ExitBootServices - and Windows 11 does this within the first few
+  hundred instructions of ntoskrnl init - the CPU VM-exits, loads
   HOST_RIP, and jumps there.  If HOST_RIP still points at the original
   EfiBootServicesCode address, the OS has already overwritten that page
   and the CPU jumps into garbage -> triple fault.
@@ -44,7 +44,7 @@
   VmxHostGetRelocatedSymbol(OriginalAddr) maps any address in the
   original image to its corresponding address in the relocated copy.
   VmxSetupVmcsHost() uses it to write the relocated VmxAsmHostEntry
-  address into VMCS HOST_RIP — so VM-exits after ExitBootServices land
+  address into VMCS HOST_RIP - so VM-exits after ExitBootServices land
   in the surviving copy, not the freed original.
 
   HONEST CAVEAT
@@ -65,7 +65,7 @@
   well-specified, deterministic transform), but it has NOT been
   end-to-end exercised through a real ExitBootServices transition
   in this session.  The verification requires a working Bochs+OVMF
-  test platform actually booting an OS (not just the UEFI shell) —
+  test platform actually booting an OS (not just the UEFI shell) -
   the OS must reclaim boot-services memory so the difference
   between original and relocated HOST_RIP is observable.  That
   verification is a separate task; this file is the code that
@@ -175,7 +175,7 @@ VMX_DESCRIPTOR_POINTER  gVmxHostIdtr;
 // path actually allocates, or the last allocation (the host stack) fails
 // and the CPU silently never enters VMX.  The budget used to say 13 and
 // omit the three MSR load/store list pages added in v0.25.8, which made
-// every launch — even a single-CPU one — fail with EFI_OUT_OF_RESOURCES.
+// every launch - even a single-CPU one - fail with EFI_OUT_OF_RESOURCES.
 //
 //   VMXON region     : 1 page  (4 KiB, 4 KiB-aligned)
 //   VMCS             : 1 page
@@ -252,7 +252,7 @@ VmxHostBuildIdentityPageTables (
 }
 
 //
-// Minimal 64-bit TSS layout (SDM §7.7).  We only need it to satisfy
+// Minimal 64-bit TSS layout (SDM -7.7).  We only need it to satisfy
 // VM-entry's TR consistency check; the S3 path does not task-switch.
 //
 typedef struct {
@@ -450,7 +450,7 @@ VmxHostBuildGdtAndTss (
 // Map an address in the original driver image to its corresponding
 // address in the relocated copy.  If the image has not been relocated
 // yet (VmxHostPrepare not yet called) or the input is outside the image
-// range, return the input unchanged — callers (notably VmxSetupVmcsHost
+// range, return the input unchanged - callers (notably VmxSetupVmcsHost
 // before VmxHostPrepare finishes) must tolerate this.
 //
 UINTN
@@ -469,7 +469,7 @@ VmxHostGetRelocatedSymbol (
 }
 
 //
-// VmxHostCopyOf — pointer-typed convenience wrapper.  Existing call
+// VmxHostCopyOf - pointer-typed convenience wrapper.  Existing call
 // sites in S3Resume.c pass (VOID *) function pointers (e.g. S3VmxReArm)
 // through this.  Returns the corresponding pointer in the relocated
 // copy, or the input unchanged before relocation has run.
@@ -490,8 +490,8 @@ VmxHostCopyOf (
 // AllocateAlignedPages).  Memory type is EfiRuntimeServicesData, so
 // the allocation survives ExitBootServices.
 //
-// We keep this allocator deliberately simple — bump-pointer, no free
-// — because every allocation is per-CPU and lives for the lifetime
+// We keep this allocator deliberately simple - bump-pointer, no free
+// - because every allocation is per-CPU and lives for the lifetime
 // of the hypervisor on this CPU.  VmxHostTeardown frees the whole
 // arena in one shot.
 // -------------------------------------------------------------------
@@ -533,7 +533,7 @@ VmxHostAllocAlignedRuntimePages (
 }
 
 //
-// VmxHostVaToPa — translate a virtual address to a physical one by walking the
+// VmxHostVaToPa - translate a virtual address to a physical one by walking the
 // *current* page tables.
 //
 // This matters because the driver must not assume identity mapping.  The VMXON
@@ -595,7 +595,7 @@ VmxHostVaToPa (
 }
 
 //
-// VmxHostAllocPages — short alias used by S3Resume.c.  Equivalent to
+// VmxHostAllocPages - short alias used by S3Resume.c.  Equivalent to
 // VmxHostAllocAlignedRuntimePages (the arena allocator is always
 // 4 KiB-aligned by construction).
 //
@@ -677,7 +677,7 @@ VmxHostAtomicOrGuestPhysical64 (
 // (IMAGE_REL_BASED_DIR64 and IMAGE_REL_BASED_ABSOLUTE); other types
 // are logged and skipped.
 //
-// PE/COFF layout (relevant fields, see the PE/COFF spec §5):
+// PE/COFF layout (relevant fields, see the PE/COFF spec -5):
 //
 //   ImageBase + 0x00              DOS header (EFI_IMAGE_DOS_HEADER)
 //   ImageBase + e_lfanew          PE/COFF header (EFI_IMAGE_NT_HEADERS_64)
@@ -792,7 +792,7 @@ PeCoffApplyRelocations (
       switch (Type) {
         case EFI_IMAGE_REL_BASED_ABSOLUTE:
           //
-          // Padding — no fixup.
+          // Padding - no fixup.
           //
           break;
         case EFI_IMAGE_REL_BASED_DIR64:
@@ -1022,15 +1022,15 @@ VmxHostPrepare (
   // = 0; on those parts VM-entry with GUEST_ACTIVITY_STATE = 3
   // (WAIT_FOR_SIPI) fails the guest-state consistency check, so
   // HandleInit must use the HLT activity state (universally supported
-  // since Pentium 4 — bit 6 of the same MSR) and gate the SIPI wake
+  // since Pentium 4 - bit 6 of the same MSR) and gate the SIPI wake
   // off the software WaitForSipi flag instead.  Reading the MSR here
   // (once, at DXE entry) is the only way to be correct across both
-  // classes of hardware — we cannot assume the bit either way.
+  // classes of hardware - we cannot assume the bit either way.
   //
   // We test bit 8 directly on the raw MSR value rather than via the
   // typed MSR_IA32_VMX_MISC_REGISTER union, because that union is
-  // only exposed when MdePkg's MSR_ENABLE / __GNUC__ guards line up —
-  // a raw bit test is portable and unambiguous (SDM Vol. 3D §A.6
+  // only exposed when MdePkg's MSR_ENABLE / __GNUC__ guards line up -
+  // a raw bit test is portable and unambiguous (SDM Vol. 3D -A.6
   // names bit 8 WaitForSipiActivityStateSupported).
   //
   {
@@ -1180,7 +1180,7 @@ VmxHostNotifyExitBootServices (
 {
   mExitBootServicesSeen = TRUE;
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] VmxHost: ExitBootServices seen — exit path runs from "
+          "[Sse42Hv] VmxHost: ExitBootServices seen - exit path runs from "
           "relocated image at 0x%lx\n", (UINT64)mRelocatedImageBase));
 }
 

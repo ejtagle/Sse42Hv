@@ -27,8 +27,8 @@
     PEXTRD   r/m32, xmm, imm8
 
   CRC32 uses the Castagnoli polynomial (0x1EDC6F41), i.e. the
-  reflected 0x82F63B78 — same constant as the hardware instruction.
-  The PCMPESTRI family implements the SDM Vol. 2B §4.1 "String
+  reflected 0x82F63B78 - same constant as the hardware instruction.
+  The PCMPESTRI family implements the SDM Vol. 2B -4.1 "String
   compare with explicit length" semantics.
 
   Copyright (c) 2024, Z.ai. All rights reserved.
@@ -185,13 +185,13 @@ EmulatorGetPagingState (OUT GUEST_PAGING_STATE *State)
   // Read guest EFER from the VMCS guest-state field rather than the host
   // MSR.  The MSR is shared with host root mode, so reading the MSR meant
   // a guest that cleared EFER.NXE (via the pass-through WRMSR path) also
-  // disabled NX enforcement in VMX root and in this walker — letting the
+  // disabled NX enforcement in VMX root and in this walker - letting the
   // guest turn off host NX.  The VMCS field is per-guest; even though the
   // host still shares the underlying MSR (this design has no EFER-switching
   // control), VMREAD gives the value the CPU will use for guest execution,
   // which is the value the walker must consult.
   if (EFI_ERROR (VmxRead (VMCS_GUEST_IA32_EFER, &Value))) {
-    // Field not supported on this VMX implementation — fall back to the
+    // Field not supported on this VMX implementation - fall back to the
     // host MSR rather than refusing to emulate.  This preserves the prior
     // behaviour on Bochs models that do not expose VMCS_GUEST_IA32_EFER.
     State->Efer = AsmReadMsr64 (MSR_IA32_EFER);
@@ -264,7 +264,7 @@ EmulatorFetchGuestInstruction (UINT64 Address, VOID *Buffer, UINTN Length)
 // matches the spill order in VmxExitAsm.S.  We bridge the two with an
 // explicit byte-offset table so neither side has to be re-ordered.
 //
-// Note: REG_RSP maps to the OrigRsp slot — that is *correct*, because
+// Note: REG_RSP maps to the OrigRsp slot - that is *correct*, because
 // at VM-exit the CPU replaces the host RSP, so the only copy of the
 // guest's RSP we have is the one we VMREAD into OrigRsp.
 // ===========================================================================
@@ -359,7 +359,7 @@ X86SetGpr32 (
 {
   //
   // 32-bit writes zero the upper 32 bits of the 64-bit register (SDM
-  // Vol. 1 §3.4.1.1).
+  // Vol. 1 -3.4.1.1).
   //
   if ((UINTN)Reg < 16) {
     *GPR_PTR (Reg) = (UINT64)Value;     // zero-extends by C semantics
@@ -376,7 +376,7 @@ X86SetGpr16 (
 
   //
   // 16-bit writes preserve the upper 48 bits of the 64-bit register
-  // (SDM Vol. 1 §3.4.1.1: "operand-size 16 does not zero-extend the
+  // (SDM Vol. 1 -3.4.1.1: "operand-size 16 does not zero-extend the
   // result").  We read-modify-write only the low 16 bits.
   //
   if ((UINTN)Reg < 16) {
@@ -461,13 +461,13 @@ X86SetXmm (
 // required before arbitrary Windows page tables are safe.
 //
 // Segment overrides: in 64-bit long mode only FS (0x64) and GS (0x65)
-// have non-zero segment bases — CS/DS/ES/SS bases are forced to 0 by
+// have non-zero segment bases - CS/DS/ES/SS bases are forced to 0 by
 // the architecture.  FS_BASE / GS_BASE are MSRs the OS (Windows
 // kernel) programs to point at its per-CPU control block (KPCR /
 // KPRCB).  If a segment override is present we add the corresponding
 // base here; without this, a `popcnt gs:0x...` or `crc32 gs:...`
 // issued by the Windows kernel would dereference the raw offset
-// against DS-equivalent identity memory — a silent corruption that
+// against DS-equivalent identity memory - a silent corruption that
 // returns the wrong value and (worse) may hit an unmapped page.
 //
 // Address-size override (0x67): in long mode it truncates the
@@ -495,7 +495,7 @@ DecodeMemOperand (
 
   if (In->HasSib) {
     //
-    // SIB.base == 101b with mod == 00 encodes "no base, disp32" — REX.B
+    // SIB.base == 101b with mod == 00 encodes "no base, disp32" - REX.B
     // does not make it r13, because a base register always requires a
     // displacement.  The disp32 is already in In->Disp, so the base
     // contributes zero here; previously it contributed Disp as well,
@@ -534,7 +534,7 @@ DecodeMemOperand (
 
   // Apply the segment override (long-mode: only FS/GS have a base).
   // Default (no override) is DS for most operands, SS for [rbp]/[rsp]
-  // — but both of those bases are 0 in long mode, so the no-override
+  // - but both of those bases are 0 in long mode, so the no-override
   // case needs no adjustment.  We add the MSR-backed base only for
   // FS (0x64) and GS (0x65).
   //
@@ -563,7 +563,7 @@ DecodeMemOperand (
     }
     default:
       //
-      // ES/CS/SS/DS: bases are 0 in long mode — no adjustment.
+      // ES/CS/SS/DS: bases are 0 in long mode - no adjustment.
       //
       break;
   }
@@ -598,13 +598,13 @@ Decode (
   //
   // Legacy prefixes.  We allow up to 4 in any order.  The SDM says
   // only one segment override takes effect; if multiple are present,
-  // the last one wins — so we simply overwrite Legacy.Segment each
+  // the last one wins - so we simply overwrite Legacy.Segment each
   // time one is seen.  The address-size override (0x67) is recorded
   // for completeness; in long mode it switches ModR/M address
   // computation between 32-bit and 64-bit effective addresses, which
   // for our identity-mapped (guest-physical == host-physical) setup
   // only matters for the upper-32-bit truncation of the final
-  // address — handled in DecodeMemOperand by masking to 32 bits when
+  // address - handled in DecodeMemOperand by masking to 32 bits when
   // HasAddrSize67 is set.
   //
   for (UINTN i = 0; i < 4 && *p != 0; i++) {
@@ -667,7 +667,7 @@ Decode (
   // SIB byte if (Mod != 3) && (raw rm == 4).  Test the RAW field: REX.B is
   // applied to Rm above for the register-direct case and to Base below,
   // but it must not suppress SIB detection (that turned every
-  // [r8..r15 + —] operand into a wrong-length, wrong-address access).
+  // [r8..r15 + -] operand into a wrong-length, wrong-address access).
   //
   if (Out->Mod != 3 && (ModRm & 7) == 4) {
     Out->HasSib = TRUE;
@@ -914,7 +914,7 @@ EmuCrc32 (
       Dst = Crc32Dword (Dst, (UINT32)(Src64 >> 32));
     } else if (In->Legacy.Has66) {
       //
-      // CRC32 r32, r/m16 — process 2 source bytes (low, then high).
+      // CRC32 r32, r/m16 - process 2 source bytes (low, then high).
       //
       if (In->Mod == 3) {
         Src16 = (UINT16)X86GetGpr32 ((X86_GPR)In->Rm);
@@ -925,7 +925,7 @@ EmuCrc32 (
       Dst = Crc32Byte (Dst, (UINT8)((Src16 >> 8) & 0xFF));
     } else {
       //
-      // CRC32 r32, r/m32 — process 4 source bytes little-endian.
+      // CRC32 r32, r/m32 - process 4 source bytes little-endian.
       //
       if (In->Mod == 3) {
         Src32 = X86GetGpr32 ((X86_GPR)In->Rm);
@@ -948,7 +948,7 @@ EmuCrc32 (
 }
 
 // ===========================================================================
-// XMM helpers — read/write the 16-byte little-endian register file
+// XMM helpers - read/write the 16-byte little-endian register file
 // in the form most SSE4.2 instructions see it (byte-lane 0 is least
 // significant).
 // ===========================================================================
@@ -1515,7 +1515,7 @@ EmulateOne (
   if (Status != EFI_UNSUPPORTED) return Status;
 
   //
-  // AES-NI / PCLMULQDQ / RDRAND / RDSEED / MOVBE — the crypto + RNG
+  // AES-NI / PCLMULQDQ / RDRAND / RDSEED / MOVBE - the crypto + RNG
   // tier advertised in CPUID but absent on the host.  Algorithms are
   // verified against FIPS-197 KATs in scripts/verify_crypto.py.
   //
@@ -1523,7 +1523,7 @@ EmulateOne (
   if (Status != EFI_UNSUPPORTED) return Status;
 
   //
-  // XSAVE family — XSAVE/XRSTOR/XGETBV/XSETBV.  These are checked
+  // XSAVE family - XSAVE/XRSTOR/XGETBV/XSETBV.  These are checked
   // last because the host lacks the hardware; the SSE4.2 emulators
   // above never match these opcodes anyway, but it is clearer to
   // keep the XSAVE dispatch grouped.
