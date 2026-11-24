@@ -46,7 +46,7 @@ STATIC EFI_GUID  mInitrdMediaGuid = LINUX_EFI_INITRD_MEDIA_GUID;
 // Kernel command line, passed through either the EFI stub's LoadOptions or the
 // boot protocol's cmd_line_ptr.
 //
-STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 nokaslr acpi=off nolapic nosmp";
+STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200";
 
 //
 // 64-bit -> 32-bit protected mode transition and jump (BootProtocolAsm.S).
@@ -444,6 +444,7 @@ BootBzImage (
 {
   EFI_STATUS            Status;
   EFI_PHYSICAL_ADDRESS  BootParamsPhys = 0x10000;
+  EFI_PHYSICAL_ADDRESS  CmdLinePhys    = 0x20000;
   EFI_PHYSICAL_ADDRESS  StackPhys      = 0x30000;
   EFI_PHYSICAL_ADDRESS  KernelPhys     = 0x100000;
   UINT8                 SetupSects;
@@ -452,6 +453,15 @@ BootBzImage (
   UINT32                Code32;
   UINT8                 *BootParams;
   UINTN                 i;
+
+  //
+  // An ELF payload is a vmlinux: boot it directly, with no decompression step
+  // and with its symbols matching the running image.
+  //
+  if (IsElf64 (Image, Size)) {
+    Serial ("[SELFTEST] payload is an ELF64 vmlinux\r\n");
+    return BootVmlinux (Image, Size);
+  }
 
   if (!IsBzImage (Image, Size)) {
     return FALSE;

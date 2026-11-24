@@ -5399,6 +5399,31 @@ SipiEmulateAndLaunch (
   // Run the interpreter.  It returns EFI_SUCCESS only after the far
   // jump with CR0.PE set; S then contains the protected-mode
   // register state at the point of the far jump.
+#if SSE42HV_SIPI_VM86
+  //
+  // VM86 path: hand the AP to the CPU as a virtual-8086 task at the SIPI
+  // vector and let hardware execute the 16-bit stub.  The protected-mode
+  // construction below is skipped entirely - the stub's selectors are real-
+  // mode values and decoding them as protected-mode descriptors is exactly
+  // what used to fail before the launch.
+  //
+  {
+      //
+      // The interpreter has not run yet, so S holds nothing: the VM86 state
+      // is built entirely from the SIPI vector and the CPU capabilities.
+      //
+      SetMem (&S, sizeof (S), 0);
+
+    EFI_STATUS  Vm86Status = SipiSetupVm86Guest (&S, SipiVector, CpuIndex);
+    if (EFI_ERROR (Vm86Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: SIPI/VM86 setup failed: %r\n",
+              CpuIndex, Vm86Status));
+      return ExitActionHalt;
+    }
+    return ExitActionResume;
+  }
+#endif
   //
   Status = SipiRun (&S);
   if (EFI_ERROR (Status)) {
@@ -5415,25 +5440,6 @@ SipiEmulateAndLaunch (
 
   // Rebuild hidden segment caches from the GDT loaded by the trampoline.
   // Merely changing VMCS selectors leaves the old long-mode cache state.
-#if SSE42HV_SIPI_VM86
-  //
-  // VM86 path: hand the AP to the CPU as a virtual-8086 task at the SIPI
-  // vector and let hardware execute the 16-bit stub.  The protected-mode
-  // construction below is skipped entirely - the stub's selectors are real-
-  // mode values and decoding them as protected-mode descriptors is exactly
-  // what used to fail before the launch.
-  //
-  {
-    EFI_STATUS  Vm86Status = SipiSetupVm86Guest (&S, SipiVector, CpuIndex);
-    if (EFI_ERROR (Vm86Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] CPU%lu: SIPI/VM86 setup failed: %r\n",
-              CpuIndex, Vm86Status));
-      return ExitActionHalt;
-    }
-    return ExitActionResume;
-  }
-#endif
   if (EFI_ERROR (SipiDecodeSegment (&S, S.Cs, TRUE, FALSE, FALSE, &CsCache)) ||
       EFI_ERROR (SipiDecodeSegment (&S, S.Ds, FALSE, FALSE, FALSE, &DsCache)) ||
       EFI_ERROR (SipiDecodeSegment (&S, S.Es, FALSE, FALSE, TRUE, &EsCache)) ||
