@@ -290,6 +290,95 @@ BootKernel (
 #define BP_RAMDISK_SIZE     0x21C
 #define BP_CMD_LINE_PTR     0x228
 
+//
+// Boot an ELF vmlinux directly.
+//
+// The bzImage path costs a decompression step and, more importantly, ties the
+// image to the decompressor's memory budget (setup header init_size).  A raw
+// vmlinux has neither problem: load the PT_LOAD segments at their physical
+// addresses, pass boot_params in %rsi, and jump to e_entry in long mode with
+// paging on.  The kernel's own startup_64 builds its page tables from there,
+// and the symbols map exactly because the running image *is* the vmlinux.
+//
+STATIC
+BOOLEAN
+BootVmlinux (
+  IN UINT8   *Image,
+  IN UINT32   Size
+  )
+{
+  UINT64      Entry;
+  UINTN       PhOff;
+  UINTN       PhNum;
+  UINTN       PhEntSize;
+  UINTN       i;
+  UINT8      *BootParams;
+  EFI_PHYSICAL_ADDRESS  BootParamsPhys = 0x10000;
+  EFI_PHYSICAL_ADDRESS  StackPhys      = 0x30000;
+  Entry     = *(UINT64 *)(Image + 0x18);           // e_entry
+  PhOff     = *(UINT64 *)(Image + 0x20);           // e_phoff
+  PhEntSize = *(UINT16 *)(Image + 0x36);           // e_phentsize
+  PhNum     = *(UINT16 *)(Image + 0x38);           // e_phnum
+  Serial ("[SELFTEST] vmlinux: entry=0x");
+  SerialHex (Entry);
+  Serial (" phnum=");
+  SerialHex ((UINT64)PhNum);
+  Serial ("\r\n");
+  for (i = 0; i < PhNum; i++) {
+    UINTN   Ph    = PhOff + i * PhEntSize;
+    UINT32  Type  = *(UINT32 *)(Image + Ph + 0x00);
+    UINT64  Off   = *(UINT64 *)(Image + Ph + 0x08);
+    UINT64  PAddr = *(UINT64 *)(Image + Ph + 0x18);
+    UINT64  VAddr = *(UINT64 *)(Image + Ph + 0x10);
+    UINT64  FileSz = *(UINT64 *)(Image + Ph + 0x20);
+    UINT64  MemSz = *(UINT64 *)(Image + Ph + 0x28);
+    UINT64  Phys;
+    if (Type != 1) {                                // PT_LOAD
+      continue;
+    }
+    Phys = (PAddr != 0) ? PAddr : (VAddr - 0xFFFFFFFF80000000ULL);
+    if (Phys + MemSz > 0xFFFFFFFFULL || Off + FileSz > Size) {
+      Serial ("[SELFTEST] vmlinux: segment out of range\r\n");
+      return FALSE;
+    }
+    CopyMem ((VOID *)(UINTN)Phys, Image + Off, (UINTN)FileSz);
+    if (MemSz > FileSz) {
+      ZeroMem ((VOID *)(UINTN)(Phys + FileSz), (UINTN)(MemSz - FileSz));
+    }
+  }
+  //
+  // boot_params: cmdline and the standard header fields.  No initrd here.
+  //
+  BootParams = (UINT8 *)(UINTN)BootParamsPhys;
+  ZeroMem (BootParams, 4096);
+  {
+    UINTN  CmdLen = AsciiStrLen (mCmdLine) + 1;
+    if (CmdLen > 2048) {
+      CmdLen = 2048;
+    }
+    CopyMem ((VOID *)(UINTN)0x20000, mCmdLine, CmdLen);
+  }
+  *(UINT32 *)(BootParams + BP_CMD_LINE_PTR) = 0x20000;
+  *(UINT32 *)(BootParams + BP_CODE32_START) = (UINT32)(Entry - 0xFFFFFFFF80000000ULL);
+  Serial ("[SELFTEST] vmlinux: jumping to the kernel entry (paging on)\r\n");
+  AsmJumpKernel64 ((UINT32)(Entry - 0xFFFFFFFF80000000ULL),
+                   (UINT32)BootParamsPhys,
+                   (UINT32)(StackPhys + 0x1000 - 16));
+  return TRUE;
+}
+STATIC
+BOOLEAN
+IsElf64 (
+  IN UINT8   *Image,
+  IN UINT32   Size
+  )
+{
+  if (Size < 64) {
+    return FALSE;
+  }
+  return (BOOLEAN)(Image[0] == 0x7F && Image[1] == 'E' && Image[2] == 'L' &&
+                   Image[3] == 'F' && Image[4] == 2 && *(UINT16 *)(Image + 0x3A) == 0x3E);
+}
 STATIC
 BOOLEAN
 IsBzImage (
@@ -355,7 +444,6 @@ BootBzImage (
 {
   EFI_STATUS            Status;
   EFI_PHYSICAL_ADDRESS  BootParamsPhys = 0x10000;
-  EFI_PHYSICAL_ADDRESS  CmdLinePhys    = 0x20000;
   EFI_PHYSICAL_ADDRESS  StackPhys      = 0x30000;
   EFI_PHYSICAL_ADDRESS  KernelPhys     = 0x100000;
   UINT8                 SetupSects;

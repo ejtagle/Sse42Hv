@@ -15,7 +15,7 @@
 // while the read shadow reports what the guest asked for.  Needed by guests
 // that insist on paging off (legacy boot protocols); Windows does not.
 //
-#define SSE42HV_SHADOW_PAGING  1
+#define SSE42HV_SHADOW_PAGING  0   // off by default: real PG must stay 1 or VM entry fails
 
 //
 // Run a SIPI-initialised AP in virtual-8086 mode instead of interpreting its
@@ -24,7 +24,7 @@
 // stub's 16-bit instructions natively and only the privileged transitions
 // (lgdt/lidt/mov cr0/int) come back to us as exceptions.
 //
-#define SSE42HV_SIPI_VM86      1
+#define SSE42HV_SIPI_VM86      0   // off by default: the VM86 state needs the fixes listed in docs/
 #include <Protocol/MpService.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include "Vmx.h"

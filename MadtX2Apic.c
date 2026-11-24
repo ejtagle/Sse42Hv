@@ -296,29 +296,42 @@ Sse42HvMadtExposeX2Apic (
       // Type 9 layout: type, len, reserved(2), ACPI Processor UID(4),
       //                x2APIC ID(4), flags(4).
       //
-      NewTable[Dst + 0] = MADT_TYPE_LX2APIC;
-      NewTable[Dst + 1] = MADT_LX2APIC_LEN;
-      NewTable[Dst + 2] = 0;
-      NewTable[Dst + 3] = 0;
-      *(UINT32 *)(NewTable + Dst + 4)  = Madt[Src + 2];            // UID
-      *(UINT32 *)(NewTable + Dst + 8)  = Madt[Src + 3];            // x2APIC ID
-      *(UINT32 *)(NewTable + Dst + 12) = *(UINT32 *)(Madt + Src + 4); // flags
-      ConvertedCount++;
-      Dst += MADT_LX2APIC_LEN;
+        NewTable[Dst + 0] = MADT_TYPE_LX2APIC;
+        NewTable[Dst + 1] = MADT_LX2APIC_LEN;
+        NewTable[Dst + 2] = 0;
+        NewTable[Dst + 3] = 0;
+        //
+        // ACPICA layout: reserved[2], X2ApicId(4) @4, Flags(4) @8, Uid(4) @12.
+        // The source is a type-0 Local APIC record: ACPI processor ID @2,
+        // APIC ID @3, flags (dword) @4.
+        //
+        *(UINT32 *)(NewTable + Dst + 4)  = Madt[Src + 3];              // X2ApicId
+        *(UINT32 *)(NewTable + Dst + 8)  = *(UINT32 *)(Madt + Src + 4); // Flags
+        *(UINT32 *)(NewTable + Dst + 12) = Madt[Src + 2];              // Uid
+        ConvertedCount++;
+        Dst += MADT_LX2APIC_LEN;
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
       //
       // Type 4: type, len, ACPI Processor ID(1), flags(2), LINT#(1).
       // Type 10: type, len, reserved(2), ACPI Processor UID(4), flags(2), LINT#(1).
       //
-      NewTable[Dst + 0] = MADT_TYPE_LX2APIC_NMI;
-      NewTable[Dst + 1] = MADT_LX2APIC_NMI_LEN;
+        NewTable[Dst + 0] = MADT_TYPE_LX2APIC_NMI;
+        NewTable[Dst + 1] = MADT_LX2APIC_NMI_LEN;
+        //
+        // ACPICA layout: Flags(2) @2, Uid(4) @4, Lint(1) @8, reserved[3].
+        // Source is a type-4 Local APIC NMI: ACPI processor ID @2,
+        // flags(2) @3, LINT# @5.  A type-4 wildcard UID 0xFF becomes the
+        // 32-bit wildcard 0xFFFFFFFF in type 10.
+        //
+        *(UINT16 *)(NewTable + Dst + 2) = *(UINT16 *)(Madt + Src + 3);   // Flags
         *(UINT32 *)(NewTable + Dst + 4) =
-          (Madt[Src + 2] == 0xFF) ? 0xFFFFFFFFU : (UINT32)Madt[Src + 2];   // UID (wildcard widened)
-      NewTable[Dst + 8]  = Madt[Src + 3];                          // flags lo
-      NewTable[Dst + 9]  = Madt[Src + 4];                          // flags hi
-        NewTable[Dst + 10] = Madt[Src + 5];                          // LINT#
-        NewTable[Dst + 11] = 0;                                      // padding
-      Dst += MADT_LX2APIC_NMI_LEN;
+          (Madt[Src + 2] == 0xFF) ? 0xFFFFFFFFU : (UINT32)Madt[Src + 2]; // Uid
+        NewTable[Dst + 8]  = Madt[Src + 5];                              // Lint
+        NewTable[Dst + 9]  = 0;
+        NewTable[Dst + 10] = 0;
+        NewTable[Dst + 11] = 0;
+        ConvertedCount++;
+        Dst += MADT_LX2APIC_NMI_LEN;
     } else if (Type == MADT_TYPE_LAPIC_OVR) {
       DroppedCount++;
     } else {

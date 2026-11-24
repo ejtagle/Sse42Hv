@@ -5185,6 +5185,7 @@ SipiReconstructTr (
 // 20-bit VM86 addresses then translate 1:1 and the stub sees the memory it
 // expects.
 //
+#if SSE42HV_SIPI_VM86
 STATIC
 EFI_STATUS
 SipiSetupVm86Guest (
@@ -5282,6 +5283,7 @@ SipiSetupVm86Guest (
   return EFI_SUCCESS;
 }
 //
+#endif
 EXIT_ACTION
 SipiEmulateAndLaunch (
   IN UINT8   SipiVector,

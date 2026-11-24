@@ -266,7 +266,7 @@ ApicMsrRead (
   if (Msr == 0x830) {                          // ICR is 64-bit
     UINT64  Lo = MmioRead32 (Base + XAPIC_ICR_LOW);
     UINT64  Hi = MmioRead32 (Base + XAPIC_ICR_HIGH);
-    *Value = (Hi << 32) | Lo;
+    *Value = ((UINT64)((Hi >> 24) & 0xFF) << 32) | Lo;
     return EFI_SUCCESS;
   }
   if (Msr == 0x83F) {                          // Self IPI is write-only

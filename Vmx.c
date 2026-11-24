@@ -844,7 +844,7 @@ VmxSetupVmcsGuest (
     VmxWrite (VMCS_CR0_GUEST_HOST_MASK, Cr0Mask);
     VmxWrite (VMCS_CR4_GUEST_HOST_MASK, Cr4Mask);
     VmxWrite (VMCS_CR0_READ_SHADOW, Cr0);
-    VmxWrite (VMCS_CR4_READ_SHADOW, Cr4Shadow);
+    VmxWrite (VMCS_CR4_READ_SHADOW, Cr4Shadow & ~(UINT64)CR4_VMXE);
   }
 
   VmxWrite (VMCS_GUEST_CR0, Cr0);
