@@ -42,6 +42,23 @@
 
 STATIC EFI_GUID  mInitrdMediaGuid = LINUX_EFI_INITRD_MEDIA_GUID;
 
+//
+// Kernel command line, passed through either the EFI stub's LoadOptions or the
+// boot protocol's cmd_line_ptr.
+//
+STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 console=tty0 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200";
+
+//
+// 64-bit -> 32-bit protected mode transition and jump (BootProtocolAsm.S).
+//
+VOID
+EFIAPI
+AsmEnterProtModeKernel (
+  IN UINT32  EntryPoint,
+  IN UINT32  BootParams,
+  IN UINT32  StackTop
+  );
+
 STATIC UINT8  *mKernel      = NULL;
 STATIC UINTN   mKernelSize  = 0;
 STATIC UINT8  *mInitrd      = NULL;
@@ -254,6 +271,214 @@ BootKernel (
 /**
   The real kernel boot, run from the timer callback.
 **/
+//
+// 32-bit boot protocol, for a raw bzImage.
+//
+// The EFI stub lets the firmware choose where the kernel lands, and here that
+// placement ended up inconsistent with the virtual mapping the decompressed
+// kernel builds (the kernel ran at physical 0x224Exxx, jumped to
+// 0xFFFFFFFF8124E5E0 and triple-faulted).  The boot protocol puts that control
+// back in our hands: the compressed image goes exactly where the protocol says,
+// the decompressor then relocates itself per its own header, and no EFI stub,
+// SetVirtualAddressMap or firmware image placement is involved.
+//
+#define BP_BOOT_FLAG        0x1FE
+#define BP_HEADER           0x202
+#define BP_SETUP_SECTS      0x1F1
+#define BP_CODE32_START     0x214
+#define BP_RAMDISK_IMAGE    0x218
+#define BP_RAMDISK_SIZE     0x21C
+#define BP_CMD_LINE_PTR     0x228
+
+STATIC
+BOOLEAN
+IsBzImage (
+  IN UINT8   *Image,
+  IN UINT32   Size
+  )
+{
+  if (Size < 0x220) {
+    return FALSE;
+  }
+  return (*(UINT16 *)(Image + BP_BOOT_FLAG) == 0xAA55) &&
+         (Image[BP_HEADER] == 'H') && (Image[BP_HEADER + 1] == 'd') &&
+         (Image[BP_HEADER + 2] == 'r') && (Image[BP_HEADER + 3] == 'S');
+}
+
+STATIC
+VOID
+ExitBootServicesNow (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       MapSize;
+  UINT8       *Map = NULL;
+  UINTN       MapKey;
+  UINTN       DescSize;
+  UINT32      DescVer;
+  UINTN       Attempt;
+
+  for (Attempt = 0; Attempt < 8; Attempt++) {
+    MapSize = 0;
+    Status = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
+    if (Status == EFI_BUFFER_TOO_SMALL) {
+      MapSize += 4 * DescSize;
+      if (Map != NULL) {
+        FreePool (Map);
+      }
+      Map = AllocatePool (MapSize);
+      if (Map == NULL) {
+        return;
+      }
+      Status = gBS->GetMemoryMap (&MapSize, (EFI_MEMORY_DESCRIPTOR *)Map, &MapKey,
+                                  &DescSize, &DescVer);
+    }
+    if (EFI_ERROR (Status)) {
+      return;
+    }
+    Status = gBS->ExitBootServices (gImageHandle, MapKey);
+    if (!EFI_ERROR (Status)) {
+      Serial ("[SELFTEST] ExitBootServices done\r\n");
+      return;
+    }
+    Serial ("[SELFTEST] ExitBootServices retry\r\n");
+  }
+}
+
+STATIC
+BOOLEAN
+BootBzImage (
+  IN UINT8   *Image,
+  IN UINT32   Size
+  )
+{
+  EFI_STATUS            Status;
+  EFI_PHYSICAL_ADDRESS  BootParamsPhys = 0x10000;
+  EFI_PHYSICAL_ADDRESS  CmdLinePhys    = 0x20000;
+  EFI_PHYSICAL_ADDRESS  StackPhys      = 0x30000;
+  EFI_PHYSICAL_ADDRESS  KernelPhys     = 0x100000;
+  UINT8                 SetupSects;
+  UINT32                SetupBytes;
+  UINT32                KernelBytes;
+  UINT32                Code32;
+  UINT8                 *BootParams;
+  UINTN                 i;
+
+  if (!IsBzImage (Image, Size)) {
+    return FALSE;
+  }
+
+  SetupSects = Image[BP_SETUP_SECTS];
+  if (SetupSects == 0) {
+    SetupSects = 4;
+  }
+  SetupBytes = ((UINT32)SetupSects + 1) * 512;
+  if (SetupBytes >= Size) {
+    Serial ("[SELFTEST] bzImage: bad setup size\r\n");
+    return FALSE;
+  }
+  KernelBytes = Size - SetupBytes;
+  Code32      = *(UINT32 *)(Image + BP_CODE32_START);
+  if (Code32 == 0) {
+    Code32 = 0x100000;
+  }
+
+  Serial ("[SELFTEST] bzImage: setup=");
+  SerialHex (SetupBytes);
+  Serial (" kernel=");
+  SerialHex (KernelBytes);
+  Serial (" entry=");
+  SerialHex (Code32);
+  Serial (" initrd=");
+  SerialHex (mInitrdSize);
+  Serial ("\r\n");
+
+  //
+  // Everything below is reserved memory: none of it may be reclaimed once the
+  // guest takes over.
+  //
+  for (i = 0; i < 3; i++) {
+    EFI_PHYSICAL_ADDRESS  Addr;
+    Addr = (i == 0) ? BootParamsPhys : ((i == 1) ? CmdLinePhys : StackPhys);
+    Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, 1, &Addr);
+    if (EFI_ERROR (Status)) {
+      Serial ("[SELFTEST] bzImage: low page allocation failed\r\n");
+      return FALSE;
+    }
+  }
+  //
+  // The protocol's default load address is 0x100000, but that region is already
+  // owned by firmware here.  Modern bzImages are relocatable (setup header
+  // 0x234 bit 0): any 2 MB-aligned address at or above 0x100000 works provided
+  // boot_params.code32_start is updated to match.
+  //
+  if ((*(UINT16 *)(Image + 0x234) & 0x0001) == 0) {
+    Serial ("[SELFTEST] bzImage: kernel is not relocatable\r\n");
+    return FALSE;
+  }
+  {
+    EFI_PHYSICAL_ADDRESS  Search;
+    UINTN                 InitSize = *(UINT32 *)(Image + 0x260);
+    UINTN                 Pages  = EFI_SIZE_TO_PAGES ((InitSize > KernelBytes) ? InitSize : KernelBytes);
+
+    //
+    // Try the kernel's preferred address first (setup header 0x258).  The
+    // decompressor relocates itself there anyway, so placing it there avoids a
+    // pointless - and collision-prone - copy.  Fall back to any 2 MB-aligned
+    // region below 1 GB.
+    //
+    Search     = (EFI_PHYSICAL_ADDRESS)(*(UINT32 *)(Image + 0x258));
+    KernelPhys = Search;
+    if ((Search < 0x100000) || ((Search & 0x1FFFFF) != 0) ||
+        EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType,
+                                       Pages, &KernelPhys))) {
+      Search = 0x40000000;
+      if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
+                                         Pages + 512, &Search))) {
+        Serial ("[SELFTEST] bzImage: kernel allocation failed\r\n");
+        return FALSE;
+      }
+      KernelPhys = (Search + 0x1FFFFF) & ~((EFI_PHYSICAL_ADDRESS)0x1FFFFF);
+    }
+    Code32     = (UINT32)KernelPhys;
+    Serial ("[SELFTEST] bzImage: pref=");
+    SerialHex ((UINT64)(*(UINT32 *)(Image + 0x258)));
+    Serial (" placed at ");
+    SerialHex ((UINT64)KernelPhys);
+    Serial ("\r\n");
+  }
+
+  BootParams = (UINT8 *)(UINTN)BootParamsPhys;
+  ZeroMem (BootParams, 4096);
+  CopyMem (BootParams, Image, (SetupBytes < 4096) ? SetupBytes : 4096);
+
+  *(UINT32 *)(BootParams + BP_CMD_LINE_PTR)  = (UINT32)CmdLinePhys;
+  *(UINT32 *)(BootParams + BP_RAMDISK_IMAGE) = (UINT32)(UINTN)mInitrd;
+  *(UINT32 *)(BootParams + BP_RAMDISK_SIZE)  = (UINT32)mInitrdSize;
+  *(UINT32 *)(BootParams + BP_CODE32_START)  = Code32;
+
+  //
+  // Tell the decompressor where we actually put it: pref_address (0x258) is the
+  // address it will relocate itself to, and the kernel reports it as its
+  // physical base.  Leaving the image's own value (0x1000000 here) makes it
+  // relocate into memory this firmware already owns.
+  //
+  *(UINT32 *)(BootParams + 0x258) = (UINT32)KernelPhys;
+
+  ZeroMem ((VOID *)(UINTN)CmdLinePhys, 4096);
+  AsciiStrCpyS ((CHAR8 *)(UINTN)CmdLinePhys, 1024, mCmdLine);
+
+  CopyMem ((VOID *)(UINTN)KernelPhys, Image + SetupBytes, KernelBytes);
+
+  Serial ("[SELFTEST] bzImage: booting via the 32-bit boot protocol\r\n");
+  ExitBootServicesNow ();
+
+  AsmEnterProtModeKernel (Code32, (UINT32)BootParamsPhys,
+                          (UINT32)(StackPhys + 0x1000 - 16));
+  return TRUE;
+}
+
 STATIC
 VOID
 EFIAPI
@@ -267,9 +492,20 @@ BootKernelNow (
   UINTN                         ExitSize = 0;
   CHAR16                        *ExitData = NULL;
   EFI_LOADED_IMAGE_PROTOCOL     *Loaded;
-  STATIC CHAR8                  CmdLine[] = "console=ttyS0,115200n8 earlyprintk=serial";
+  // (command line lives at file scope: mCmdLine)
 
   Serial ("[SELFTEST] ReadyToBoot: booting the injected kernel\r\n");
+
+  //
+  // A raw bzImage goes through the 32-bit boot protocol; a PE/UKI image needs
+  // the EFI stub.  The boot protocol path controls the load address, which is
+  // what the EFI stub got wrong here.
+  //
+  if (IsBzImage (mKernel, (UINT32)mKernelSize)) {
+    if (BootBzImage (mKernel, (UINT32)mKernelSize)) {
+      return;
+    }
+  }
 
   Status = gBS->LoadImage (
                   FALSE,
@@ -296,8 +532,8 @@ BootKernelNow (
                          (VOID **)&Loaded
                          )))
   {
-    Loaded->LoadOptions     = CmdLine;
-    Loaded->LoadOptionsSize = (UINT32)(sizeof (CmdLine) - 1);
+    Loaded->LoadOptions     = mCmdLine;
+    Loaded->LoadOptionsSize = (UINT32)(sizeof (mCmdLine) - 1);
   }
 
   InstallInitrd ();
@@ -436,7 +672,15 @@ SelfTestEntry (
 
     for (c = 0; c < 2; c++) {
       Addr = (EFI_PHYSICAL_ADDRESS)Candidates[c];
-      if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiBootServicesData, Pages, &Addr))) {
+      //
+      // EfiReservedMemoryType, not EfiBootServicesData: this buffer holds the
+      // kernel AND the initrd that the kernel is told to use through the
+      // LoadFile2 protocol.  Boot-services pages become free the moment the
+      // guest calls ExitBootServices, so the guest would be free to overwrite
+      // its own initrd while decompressing - exactly the kind of thing that
+      // ends in a triple fault with no message.
+      //
+      if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, Pages, &Addr))) {
         Buffer = (UINT8 *)(UINTN)Addr;
         break;
       }

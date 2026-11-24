@@ -11,6 +11,7 @@
 
 [Sources]
   SelfTest.c
+  BootProtocolAsm.S
 
 [Packages]
   MdePkg/MdePkg.dec
