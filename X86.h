@@ -13,7 +13,7 @@
     - the 0F, 0F 38, 0F 3A opcode maps entries we care about
 
   We deliberately do not implement VEX/EVEX prefixes (SSE4.2 is the
-  target; AVX is out of scope — and Windows 11's loader does not emit
+  target; AVX is out of scope - and Windows 11's loader does not emit
   AVX before checking XCR0).
 
   Copyright (c) 2024, Z.ai. All rights reserved.
@@ -72,7 +72,7 @@ typedef enum {
 // hypervisor they are effectively no-ops on the address.
 //
 typedef enum {
-  X86_SEG_DEFAULT = 0,   // DS for most, SS for [rbp]/[rsp] — handled by caller
+  X86_SEG_DEFAULT = 0,   // DS for most, SS for [rbp]/[rsp] - handled by caller
   X86_SEG_ES      = 1,
   X86_SEG_CS      = 2,
   X86_SEG_SS      = 3,
@@ -104,7 +104,7 @@ typedef struct {
   UINT8                 Opcode;     // primary opcode byte
 
   //
-  // ModR/M and SIB — present if the instruction uses them, which all
+  // ModR/M and SIB - present if the instruction uses them, which all
   // SSE4.2 ones do.
   //
   BOOLEAN               HasModRm;

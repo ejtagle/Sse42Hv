@@ -1,5 +1,5 @@
 ## @file
-#  SSE4.2 Hypervisor — package-level declarations.
+#  SSE4.2 Hypervisor - package-level declarations.
 #  Exposes the public protocol by which other DXE drivers can query
 #  whether the SSE4.2 hypervisor is active.
 ##
@@ -25,7 +25,7 @@
 [Protocols]
   ##
   # SSE4.2 Hypervisor Protocol.
-  # Install at DXE entry once VMX is running. No methods — purely a
+  # Install at DXE entry once VMX is running. No methods - purely a
   # presence marker; future versions may add CPUID emulation hooks.
   ##
   gSse42HvProtocolGuid = { 0x4E9F1A2C, 0x7B33, 0x4D08, { 0x9C, 0x55, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF } }
@@ -55,16 +55,16 @@
   #
   # Suspend-to-RAM support (v0.19.0, S3Resume.c).  TRUE: the driver
   # registers a boot-script dispatch hook via EFI_S3_SAVE_STATE_PROTOCOL
-  # and lets S3-typed sleep writes through after a clean VMX teardown —
+  # and lets S3-typed sleep writes through after a clean VMX teardown -
   # during the S3 resume the firmware's boot script re-arms the
   # hypervisor before the wake vector, so the OS wakes under VMX, and
   # APs are re-parked in VMX via real-mode stubs.  FALSE (default): S3
-  # stays DISARMED — \_S3 is removed from the ACPI namespace and
+  # stays DISARMED - \_S3 is removed from the ACPI namespace and
   # S3-typed writes are refused (the v0.18.0 safe behaviour).
   #
   # Default FALSE because the emulated test platform's own S3 resume is
   # broken: OVMF-from-source (with PcdAcpiS3Enable=TRUE) crashes inside
-  # its PEI S3-resume path before reaching the wake vector — proven
+  # its PEI S3-resume path before reaching the wake vector - proven
   # with a bare test app and NO hypervisor involved.  Arming S3 on such
   # a platform would let the machine sleep into a dead resume.  Flip to
   # TRUE only on firmware whose S3 resume completes (verify with
@@ -88,7 +88,7 @@
   # 16-bit Real Mode in the pre-boot menu and during the bootmgfw.efi
   # load.  Wolfdale (Penryn-45nm) lacks Unrestricted Guest (UG was
   # introduced in Westmere), so VMX non-root cannot natively run
-  # 16-bit Real Mode — VM-entry would fail with invalid guest state
+  # 16-bit Real Mode - VM-entry would fail with invalid guest state
   # on the very first BIOS thunk.  By ExitBootServices() the CPU is
   # permanently in 64-bit Long Mode with paging, and CloverEFI will
   # never again make a Real-Mode BIOS call.  Launching VMX there is the
@@ -115,7 +115,7 @@ gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
   # ACPI PM1a_CNT (power management control) I/O port whose write
   # triggers a system sleep / power-off (SLP_TYP + SLP_EN).  The
   # hypervisor intercepts writes to this port so it can perform a
-  # clean VMX teardown BEFORE the platform loses power — without this,
+  # clean VMX teardown BEFORE the platform loses power - without this,
   # the hypervisor is killed mid-VMX by the power transition and the
   # guest's in-flight VMX state (host stack, VMCS) is lost abruptly,
   # which can corrupt the hibernation image the OS is writing or leave

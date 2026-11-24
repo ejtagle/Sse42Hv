@@ -50,7 +50,7 @@ typedef struct {
 //
 // SSE42HV_MAX_VCPU is defined in Internal.h; we hardcode 64 here to
 // avoid pulling Internal.h (and its Vmx.h dependency) into every
-// consumer of the emulator API.  The two must match — a static
+// consumer of the emulator API.  The two must match - a static
 // assert in Emulator.c verifies it at build time.
 //
 #define SSE42HV_MAX_VCPU_EMITOR 64
@@ -118,7 +118,7 @@ EmulatorEmulateStream (
 // line per KAT to the serial console.
 //
 // C3 (v0.25.8): the harness ALWAYS runs at boot (no longer gated on
-// PcdSse42HvVerbose).  It is cheap — 30 emulator invocations — and any
+// PcdSse42HvVerbose).  It is cheap - 30 emulator invocations - and any
 // failure indicates an emulator defect that would silently corrupt the
 // Win11 bootloader's data path.  The caller MUST refuse to VMLAUNCH
 // the guest if this returns an error.  See EmulatorKAT.c for the full
@@ -151,7 +151,7 @@ XsaveEmulate (
   );
 
 //
-// Read the guest's current XCR0 (extended control register 0) — the
+// Read the guest's current XCR0 (extended control register 0) - the
 // software-maintained value the emulator tracks.  Used by Cpuid.c
 // when reporting CPUID.0DH.
 //

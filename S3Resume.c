@@ -3,8 +3,8 @@
   the OS (v0.19.0).
 
   The OS must never resume execution without the hypervisor running
-  (its saved image depends on emulated instructions), but S3 â€” suspend
-  to RAM â€” is a valuable power feature.  This module makes S3 SAFE
+  (its saved image depends on emulated instructions), but S3 — suspend
+  to RAM — is a valuable power feature.  This module makes S3 SAFE
   instead of refused.
 
   Mechanism (PI S3 boot-script dispatch):
@@ -23,18 +23,18 @@
          preserved VMXON region),
       2. VMCLEARs + VMPTRLDs the BSP's preserved VMCS and re-launches
          the executor's own context as a VMX guest via the standard
-         capture-and-launch trampoline â€” the rest of the boot script
+         capture-and-launch trampoline — the rest of the boot script
          and the wake-vector jump then happen INSIDE non-root, so the
          OS wakes under the hypervisor,
       3. INIT-SIPI-SIPIs every AP to a real-mode park stub in a
          reserved page below 64KB.  The stub VMXONs the AP and
-         VMLAUNCHes its park VMCS â€” a 16-bit compatibility-mode guest
+         VMLAUNCHes its park VMCS — a 16-bit compatibility-mode guest
          whose only code is "set flag; hlt".  The OS's own later
          INIT-SIPI-SIPI therefore exits into the existing
          HandleInit/HandleSipi machinery exactly like a cold boot.
 
   S3 entry path (HandleIoInstruction): when armed, an S3-typed sleep
-  write performs the clean VMX teardown and then the real OUT â€” the
+  write performs the clean VMX teardown and then the real OUT — the
   machine genuinely suspends.  When NOT armed (no save-state protocol,
   low-page allocation failed, ...), the v0.18.0 refusal stands.
 
@@ -118,7 +118,7 @@ STATIC CONST UINT8  mParkGuestCode[] = {
 // VMLAUNCH are legal in real mode at CPL 0.
 //
 // VMX instruction error reporting: success clears CF and ZF; VMfailValid
-// sets ZF, VMfailInvalid sets CF â€” so 'jz'/'jc' branch to the failure
+// sets ZF, VMfailInvalid sets CF — so 'jz'/'jc' branch to the failure
 // halt on any failure.
 // ---------------------------------------------------------------------------
 //
@@ -157,7 +157,7 @@ extern UINT8  S3ParkStubTemplateEnd[];
 // Park VMCS guest state: a 16-bit compatibility-mode guest (EFER.LMA is
 // shared with the BSP and stays 1 through the resume, so CS.L=0/D=0 is
 // compatibility mode) whose CR3 points at the HOST BLOCK's identity page
-// tables â€” reserved memory, valid through S3, unlike the DXE page tables
+// tables — reserved memory, valid through S3, unlike the DXE page tables
 // the OS may have reused.  CR0/CR4 keep PG/PE/PAE set (PG is fixed-1 in
 // IA32_VMX_CR0_FIXED0 on Core 2, which has no unrestricted guest), so
 // the guest runs 16-bit code under identity paging.
@@ -227,7 +227,7 @@ VmxSetupVmcsParkGuest (
 
   //
   // TR + GDTR: the private guest TSS / merged GDT from the host block
-  // (reserved memory â€” valid at S3 resume; same choice the normal
+  // (reserved memory — valid at S3 resume; same choice the normal
   // launch makes when the firmware TR is unusable).
   //
   VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_SELECTOR, gVmxHostBlock.GuestTrSelector);
@@ -335,7 +335,7 @@ S3ResumeInit (
   //
   // Build-time safety gate (PcdSse42HvS3Enable, default FALSE): S3
   // arming is only correct on firmware whose S3 RESUME actually
-  // completes (the dispatch hook runs during that resume â€” if the
+  // completes (the dispatch hook runs during that resume — if the
   // firmware dies in its own PEI resume path first, an armed S3 entry
   // sleeps the machine into a dead resume).  The emulated test platform's
   // OVMF S3 resume currently crashes before the wake vector (proven
@@ -347,7 +347,7 @@ S3ResumeInit (
   if (!FeaturePcdGet (PcdSse42HvS3Enable)) {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3 resume support present but DISABLED by "
-            "PcdSse42HvS3Enable â€” S3 stays refused (v0.18.0 safe "
+            "PcdSse42HvS3Enable — S3 stays refused (v0.18.0 safe "
             "behaviour)\n"));
     return EFI_UNSUPPORTED;
   }
@@ -363,7 +363,7 @@ S3ResumeInit (
                   );
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (%r) â€” S3 stays "
+            "[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (%r) — S3 stays "
             "REFUSED (firmware without the PI S3 stack)\n", Status));
     return Status;
   }
@@ -376,7 +376,7 @@ S3ResumeInit (
   ApCount = NumCpus - 1;
   if (ApCount > 15) {
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: %lu APs exceed the 15 park slots â€” capping, "
+            "[Sse42Hv] S3: %lu APs exceed the 15 park slots — capping, "
             "S3 stays disarmed\n", (UINT64)ApCount));
     return EFI_UNSUPPORTED;
   }
@@ -391,7 +391,7 @@ S3ResumeInit (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_WARN,
             "[Sse42Hv] S3: no free page below 64KB for the park stubs "
-            "(%r) â€” S3 stays REFUSED\n", Status));
+            "(%r) — S3 stays REFUSED\n", Status));
     return Status;
   }
 
@@ -415,7 +415,7 @@ S3ResumeInit (
   // fresh from the arena, hence CLEAR), fill it, VMCLEAR it (back to
   // CLEAR for the stub's VMPTRLD+VMLAUNCH at resume), and VMPTRLD the
   // BSP's own VMCS back (still CLEAR: the BSP launch has not happened
-  // yet â€” S3ResumeInit runs before VmxLaunchGuest).
+  // yet — S3ResumeInit runs before VmxLaunchGuest).
   //
   //
   // Every step below issues VMX instructions (VMPTRLD/VMCLEAR), which are only
@@ -504,7 +504,7 @@ S3ResumeInit (
     gVmxContext[i].ParkSlotAddr  = (UINT32)(UINTN)Slot;
     gVmxContext[i].ParkFlagAddr  = (UINT32)(UINTN)(Slot + PARK_SLOT_FLAG_OFF);
     //
-    // NOTE: S3Armed is deliberately NOT set here â€” see below.  A
+    // NOTE: S3Armed is deliberately NOT set here — see below.  A
     // mid-loop failure would leave a half-armed state where the entry
     // path lets the machine sleep but no dispatch hook exists to
     // re-arm it (the OS would wake on bare metal).
@@ -529,7 +529,7 @@ S3ResumeInit (
   // Our Write then triggers the lib's lazy table-alloc, which also fails
   // (firmware-side bug; our own identical 2-page alloc succeeds).  The
   // driver correctly detects this and refuses S3.  See
-  // Docs/CHANGES_v0.24.1.md Â§10 for the full diagnosis.  The temporary
+  // Docs/CHANGES_v0.24.1.md §10 for the full diagnosis.  The temporary
   // diagnostic probe that confirmed this was removed after the diagnosis.
   //
   Status = S3SaveState->Write (
@@ -539,13 +539,13 @@ S3ResumeInit (
                           );
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3: dispatch registration failed: %r â€” S3 stays "
+            "[Sse42Hv] S3: dispatch registration failed: %r — S3 stays "
             "REFUSED\n", Status));
     return Status;
   }
 
   //
-  // Everything is in place â€” NOW mark every CPU armed.  The S3-entry
+  // Everything is in place — NOW mark every CPU armed.  The S3-entry
   // path in HandleIoInstruction checks this flag to decide between the
   // real sleep (armed, re-armed at resume by the dispatch above) and
   // the v0.18.0 refusal.
@@ -570,7 +570,7 @@ S3ResumeInit (
 
 //
 // ---------------------------------------------------------------------------
-// S3VmxReArm â€” the boot-script dispatch callback.  Runs from the
+// S3VmxReArm — the boot-script dispatch callback.  Runs from the
 // RELOCATED IMAGE COPY during the S3 resume, in the standalone script
 // executor's environment (64-bit long mode, dedicated stack, S3Nvs
 // identity page tables, interrupts disabled).  MUST NOT touch UEFI
@@ -601,13 +601,13 @@ S3VmxReArm (
   //
   SerialPortInitialize ();
   DEBUG ((DEBUG_INFO,
-          "\n[Sse42Hv] S3 RESUME: boot-script dispatch â€” re-arming the "
+          "\n[Sse42Hv] S3 RESUME: boot-script dispatch — re-arming the "
           "hypervisor\n"));
 
   //
   // IA32_FEATURE_CONTROL: an S3 CPU reset clears it on some machines
   // (Bochs/QEMU).  If unlocked, lock it with VMX-outside-SMX enabled;
-  // if locked without VMX we cannot re-arm â€” log and let the resume
+  // if locked without VMX we cannot re-arm — log and let the resume
   // continue bare (the machine boots; the OS will #UD on the first
   // emulated instruction, but halting here would be no better).
   //
@@ -619,7 +619,7 @@ S3VmxReArm (
             "VMX-outside-SMX\n"));
   } else if ((FeatureCtl & 4) == 0) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 resume: FEATURE_CONTROL locked without VMX â€” "
+            "[Sse42Hv] S3 resume: FEATURE_CONTROL locked without VMX — "
             "CANNOT re-arm, resume continues BARE\n"));
     return;
   }
@@ -628,14 +628,14 @@ S3VmxReArm (
   // BSP: VMXON with the preserved VMXON region (reserved memory, its
   // revision id survived self-refresh), then relaunch this very
   // context as a VMX guest.  The BSP VMCS is "launched" from before
-  // the sleep (RAM-preserved) â€” VMCLEAR it first or VMLAUNCH would
+  // the sleep (RAM-preserved) — VMCLEAR it first or VMLAUNCH would
   // VMfailValid.
   //
   AsmWriteCr4 (AsmReadCr4 () | CR4_VMXE);
   Err = AsmVmxon (Ctx->VmxonRegionPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 resume: VMXON err=%u â€” resume continues BARE\n",
+            "[Sse42Hv] S3 resume: VMXON err=%u — resume continues BARE\n",
             Err));
     return;
   }
@@ -710,7 +710,7 @@ S3VmxReArm (
   // Relaunch the BSP: VMCLEAR the launched VMCS, VMPTRLD it, then the
   // standard capture-and-launch trampoline (AsmVmxLaunchTrampoline(0)
   // captures this callback's RIP/RSP/RFLAGS, rewrites the VMCS guest
-  // state from the CURRENT environment â€” the script executor's â€” and
+  // state from the CURRENT environment — the script executor's — and
   // VMLAUNCHes; control returns right after the trampoline call, now
   // in VMX non-root, and the boot script + wake-vector transfer
   // continue as guest code).
@@ -732,24 +732,24 @@ S3VmxReArm (
   Status = AsmVmxLaunchTrampoline (0);
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 resume: BSP re-launch failed (%r) â€” resume "
+            "[Sse42Hv] S3 resume: BSP re-launch failed (%r) — resume "
             "continues BARE\n", Status));
     return;
   }
 
   //
   // We are the guest now.  Everything from here to the OS wake vector
-  // â€” the rest of the boot script, the FACS vector transfer, the OS
-  // resume code â€” executes under the hypervisor.
+  // — the rest of the boot script, the FACS vector transfer, the OS
+  // resume code — executes under the hypervisor.
   //
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 resume: BSP re-launched into VMX non-root â€” "
+          "[Sse42Hv] S3 resume: BSP re-launched into VMX non-root — "
           "wake vector will run as a guest\n"));
 }
 
 //
 // ---------------------------------------------------------------------------
-// S3PerformArmedSleep â€” the entry-side teardown path.  Called from
+// S3PerformArmedSleep — the entry-side teardown path.  Called from
 // HandleIoInstruction when the guest writes a recognised S3-typed
 // SLP_EN value to PM1a_CNT and S3 is ARMED (S3ResumeInit succeeded
 // at driver entry, registering the boot-script dispatch hook that
@@ -762,7 +762,7 @@ S3VmxReArm (
 //
 //   1. Park every AP.  The S3 resume path uses the same park stubs that
 //      S3ResumeInit pre-built below 64 KiB; here we re-purpose them on
-//      the way DOWN â€” INIT-SIPI-SIPI every AP to its park slot, wait
+//      the way DOWN — INIT-SIPI-SIPI every AP to its park slot, wait
 //      for the park flag.  This guarantees no AP takes a VM-exit while
 //      we are tearing down the BSP's VMXON region (the race the prior
 //      review flagged as C5).
@@ -772,16 +772,16 @@ S3VmxReArm (
 //   3. Clear CR4.VMXE.
 //
 //   4. Issue the real PM1a_CNT write (the platform now suspends to RAM).
-//      The function does not return â€” the machine is asleep.
+//      The function does not return — the machine is asleep.
 //
-// If we DO return (the platform did not suspend â€” a misconfigured FADT
+// If we DO return (the platform did not suspend — a misconfigured FADT
 // or a wrong SLP_TYP), halt so the OS does not run on bare metal where
 // every emulated instruction would #UD.
 //
 // Note: this function executes from the relocated image copy (it is
 // called from HandleIoInstruction, which the relocated VMCS HOST_RIP
 // lands in after ExitBootServices).  It uses only raw port I/O, MMIO
-// to the local APIC, and CR/MSR access â€” no UEFI boot services.
+// to the local APIC, and CR/MSR access — no UEFI boot services.
 // ---------------------------------------------------------------------------
 //
 VOID
@@ -875,7 +875,7 @@ S3PerformArmedSleep (
   IoWrite16 (Pm1aPort, SlpValue);
 
   DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] S3 entry: platform did not suspend after OUT â€” "
+          "[Sse42Hv] S3 entry: platform did not suspend after OUT — "
           "halting to avoid bare-metal execution of emulated code\n"));
   //
   // CpuDeadLoop is declared in <Library/CpuLib.h> (already pulled in

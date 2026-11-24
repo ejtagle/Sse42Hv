@@ -11,7 +11,7 @@
   The patches:
 
     CPUID.01H:ECX
-      Clear   VMX (bit 5)  — we are running in VMX root; the guest cannot
+      Clear   VMX (bit 5)  - we are running in VMX root; the guest cannot
              nest on top of us and must not attempt VMXON.  Windows 11
              gates Hyper-V / VBS bring-up on this bit; if it reads set,
              the kernel executes VMXON, which VM-exits with reason 20
@@ -21,19 +21,19 @@
              production hypervisor (KVM, Hyper-V, VMware, Xen) uses, and
              matches what Azure does for Windows guests that have not
              opted into nested virtualization.  The guest sees "no VT-x"
-             and Hyper-V / VBS simply stay disabled — a graceful degraded
+             and Hyper-V / VBS simply stay disabled - a graceful degraded
              mode, not a crash.
       Set    SSE4.1 (bit 19) and SSE4.2 (bit 20)
       Set    OSXSAVE (bit 27) so the guest believes XSAVE is available
       Set    POPCNT (bit 23)
-      Leave XSAVE (bit 26) reflecting hardware — the host firmware must
+      Leave XSAVE (bit 26) reflecting hardware - the host firmware must
              have set CR4.OSXSAVE before launching us, otherwise the
              XSAVE instructions themselves will #UD.  See README.
 
     CPUID.07H:EBX (sub-leaf 0)
       Pass through the host's enumerated structured features, but mask
       RDSEED because the fallback PRNG is not an architectural seed source.
-      Do not invent features the CPU lacks — that path leads to
+      Do not invent features the CPU lacks - that path leads to
       unpredictable guest behaviour once the OS uses them.
 
     CPUID.04000000H / 04000001H
@@ -84,7 +84,7 @@
 //
 // Hypervisor vendor signature reported at leaf 0x40000000.
 // The 12-byte signature is split across EBX/ECX/EDX (4 bytes each,
-// packed little-endian).  We use "ZaiZHyp00000" — 12 ASCII bytes,
+// packed little-endian).  We use "ZaiZHyp00000" - 12 ASCII bytes,
 // no embedded NUL, recognizable in CPUID dumps.
 //
 //   EBX = "ZaiZ" -> 0x5A69615A
@@ -99,8 +99,8 @@
 // TRUE if the host implements CPUID leaf 7 (structured extended features).
 //
 // Leaf 7 was introduced with Sandy Bridge (family 6, model 0x2A).  Older
-// parts — including every Core 2 / Penryn / Nehalem model this driver
-// accepts — answer an out-of-range basic-leaf query with the contents of
+// parts - including every Core 2 / Penryn / Nehalem model this driver
+// accepts - answer an out-of-range basic-leaf query with the contents of
 // their highest implemented leaf (0xA on Penryn), which is a
 // performance-monitoring leaf, not a feature bitmap.  Passing that
 // through would advertise SGX/RTM/BMI/FSGSBASE-style bits to the guest.
@@ -169,7 +169,7 @@ CpuidHandle (
       // First, HIDE VT-x.  We are running in VMX root; the guest cannot
       // nest on top of us.  If Windows 11 sees bit 5 set it will try to
       // bring up Hyper-V / VBS, execute VMXON, and VM-exit with reason
-      // 20 — a path we explicitly do not support (we inject #UD there
+      // 20 - a path we explicitly do not support (we inject #UD there
       // as defence-in-depth, but the right fix is to never let the
       // guest believe VMX exists in the first place).  This matches
       // what every production hypervisor does for non-nested guests.
@@ -180,14 +180,14 @@ CpuidHandle (
       Ecx |= CPUID_FEATURE_POPCNT;
       //
       // POLICY: advertise exactly what Windows 11 25H2 requires, and
-      // nothing else — SSE4.1 (native on 45 nm Core 2 anyway), SSE4.2
+      // nothing else - SSE4.1 (native on 45 nm Core 2 anyway), SSE4.2
       // and POPCNT.
       //
       // XSAVE/OSXSAVE, AES-NI, PCLMULQDQ and MOVBE are NOT advertised.
       // Their emulators deliberately stay in the tree as a *safety net*:
       // software that executes one of those instructions without checking
       // CPUID still #UDs (the hardware lacks it), still traps, and is
-      // still emulated — it just no longer receives a CPUID promise that
+      // still emulated - it just no longer receives a CPUID promise that
       // the instruction exists, so conforming software takes its own
       // fallback path instead (faster, and better tested than our
       // emulation).
@@ -208,7 +208,7 @@ CpuidHandle (
       Ecx &= ~BIT30;
       //
       // MOVBE: trivial to emulate and retained as a safety net, but not
-      // advertised — nothing in the 25H2 boot path needs it.
+      // advertised - nothing in the 25H2 boot path needs it.
       //
       Ecx &= ~CPUID_FEATURE_MOVBE;
       //
@@ -240,7 +240,7 @@ CpuidHandle (
     case 0x7:
       //
       // C8: leaf 7 does not exist on any host this driver accepts, and an
-      // unimplemented leaf is not zero on Intel — it echoes the highest
+      // unimplemented leaf is not zero on Intel - it echoes the highest
       // implemented leaf.  Zero it rather than reinterpret that data as
       // structured feature flags.
       //
@@ -284,7 +284,7 @@ CpuidHandle (
     // scheduler's SMT/core topology.  The prior code returned 0 (the
     // default pass-through for leaves above the host's max), which
     // Windows interpreted as "no topology enumeration" and treated
-    // the guest as single-threaded — breaking SMT-aware scheduling.
+    // the guest as single-threaded - breaking SMT-aware scheduling.
     //
     // We synthesise a single-core/single-thread topology: sub-leaf 0
     // (SMT level) returns 1 logical processor at level type SMT;
@@ -329,7 +329,7 @@ CpuidHandle (
 
       //
       // Standard leaves above the host's real max (Intel CPUs return
-      // EAX = the highest valid leaf's EAX for out-of-range queries —
+      // EAX = the highest valid leaf's EAX for out-of-range queries -
       // the SDM says this is implementation-defined; in practice the
       // guest would see stale data, not 0).  Win11 25H2 probes leaves
       // 0x14 (processor trace), 0x18 (TLB geometry), 0x1F (topology v2)

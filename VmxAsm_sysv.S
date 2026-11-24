@@ -227,7 +227,7 @@ ASM_PFX(AsmVmwrite):
 #
 # CRITICAL: zero RAX before the VMLAUNCH/VMRESUME.  On a successful
 # launch the CPU transfers control to the guest RIP WITHOUT executing
-# any of the failure-path instructions below — so whatever is in RAX
+# any of the failure-path instructions below - so whatever is in RAX
 # at the moment of VMLAUNCH is what the guest sees as its initial RAX.
 # The trampoline's caller (DxeMain.c) treats RAX as the EFI_STATUS
 # returned from AsmVmxLaunchTrampoline: 0 means EFI_SUCCESS, nonzero
@@ -277,16 +277,16 @@ ASM_PFX(AsmVmresume):
 # -----------------------------------------------------------------------------
 # EFI_STATUS AsmVmxLaunchTrampoline(UINTN CpuIndex)
 #
-#   v0.23.0 design — the trampoline owns VMLAUNCH.
+#   v0.23.0 design - the trampoline owns VMLAUNCH.
 #
 #   Capture the caller's RIP / RSP / RFLAGS AND the caller's callee-saved
 #   registers (RBP/RBX/R12/R13/R14/R15), pass the captured state to
 #   VmxLaunchGuestForCpu(CpuIndex, GuestRip, GuestRsp, GuestRflags) which
-#   loads the VMCS guest-state area, then — on success — restore the
+#   loads the VMCS guest-state area, then - on success - restore the
 #   caller's callee-saved registers and execute `vmlaunch` directly.
 #   On a successful VMLAUNCH, control transfers into VMX non-root mode at
-#   the captured RIP — i.e. the instruction after the
-#   `call AsmVmxLaunchTrampoline` in the caller — with all callee-saved
+#   the captured RIP - i.e. the instruction after the
+#   `call AsmVmxLaunchTrampoline` in the caller - with all callee-saved
 #   registers holding the caller's original values.  This function
 #   returns only if the launch fails.
 #
@@ -303,11 +303,11 @@ ASM_PFX(AsmVmresume):
 # WHY THE TRAMPOLINE OWNS VMLAUNCH (v0.23.0 redesign):
 # In v0.22.x, VmxLaunchGuestForCpu issued AsmVmlaunch from C.  GCC's
 # prologue for that function pushed the caller's callee-saved registers
-# (RBP/RBX/R12/R13/R14/R15) and reused them as scratch — both for the
+# (RBP/RBX/R12/R13/R14/R15) and reused them as scratch - both for the
 # captured RIP/RSP/RFLAGS (spilled into callee-saved registers across
 # DEBUG calls) and for cached DebugPrintEnabled / DebugVPrint addresses.
 # On VMLAUNCH-success the function never returns, so GCC's epilogue
-# (which would `pop` the original caller values back) never runs — the
+# (which would `pop` the original caller values back) never runs - the
 # guest inherited VmxLaunchGuestForCpu's scratch values, not DxeMain's.
 # DxeMain's post-launch code then `call *r12` (GCC's DEBUG macro
 # expansion) with R12 = a stale scratch value and crashed.
@@ -319,7 +319,7 @@ ASM_PFX(AsmVmresume):
 # own saved copies and executes `vmlaunch` directly.  Because the
 # restore happens in asm AFTER the C function returns, the guest sees
 # the exact callee-saved register values DxeMain had at the call to
-# AsmVmxLaunchTrampoline — as if the trampoline had been a normal
+# AsmVmxLaunchTrampoline - as if the trampoline had been a normal
 # function that preserved them per SysV ABI.
 #
 # Stack frame after the prologue (low -> high):
@@ -345,7 +345,7 @@ ASM_PFX(AsmVmxLaunchTrampoline):
     # Prologue: save ALL callee-saved registers + the captured values.
     # At entry RSP%16 == 8 (caller's CALL pushed the 8-byte return
     # address).  We push 9 qwords (72 bytes); RSP%16 = (8-72) mod 16
-    # = 0 after these pushes — the correct pre-`call` alignment, since
+    # = 0 after these pushes - the correct pre-`call` alignment, since
     # the `call` pushes 8 more bytes leaving RSP%16 == 8 at the callee
     # entry (SysV ABI requirement; GCC's `movaps`-based prologues
     # fault otherwise).  No alignment-slack slot is needed.
@@ -386,7 +386,7 @@ ASM_PFX(AsmVmxLaunchTrampoline):
     #
     # Call VmxLaunchGuestForCpu(CpuIndex, GuestRip, GuestRsp, GuestRflags).
     # v0.23.0: this function ONLY sets up the VMCS guest-state area and
-    # returns EFI_STATUS — it does NOT issue VMLAUNCH.  We do that
+    # returns EFI_STATUS - it does NOT issue VMLAUNCH.  We do that
     # ourselves below, AFTER restoring the caller's callee-saved
     # registers, so the guest sees the caller's values.
     #
@@ -405,7 +405,7 @@ ASM_PFX(AsmVmxLaunchTrampoline):
     # instruction after `call AsmVmxLaunchTrampoline`.
     #
     # We must zero EAX before VMLAUNCH so the guest sees RAX = 0
-    # (= EFI_SUCCESS) — DxeMain's post-launch code treats RAX as the
+    # (= EFI_SUCCESS) - DxeMain's post-launch code treats RAX as the
     # return value of AsmVmxLaunchTrampoline.
     #
     # We discard the captured RFLAGS/RSP/RIP slots on the stack (they

@@ -132,7 +132,7 @@ ASM_PFX(VmxAsmHostEntry):
     #   [saved %rdi]            -0x30
     #   [saved %rbx]            -0x38
     #   [saved %rbp]            -0x40  (guest RBP; %rbp itself is NOT reused)
-    #   ... return address of the caller — but there is none: we got
+    #   ... return address of the caller - but there is none: we got
     #       here via VM-exit, not a CALL.  So the prologue just needs
     #       to keep RSP 16-byte aligned for the C call.
     #
@@ -157,7 +157,7 @@ ASM_PFX(VmxAsmHostEntry):
     # holds the GUEST's RBP at this point (the push above only saved a
     # copy), and the spill below stores %rbp into gGuest->Rbp, which the
     # resume path loads back into the guest.  Overwriting it with RSP
-    # destroyed a nonvolatile guest register on every VM exit — silent
+    # destroyed a nonvolatile guest register on every VM exit - silent
     # corruption of the interrupted function's frame.  Nothing in this
     # stub needs a frame pointer; %r11 is the per-CPU slot pointer.
     #
@@ -177,7 +177,7 @@ ASM_PFX(VmxAsmHostEntry):
     #             field.  Instead we trust the trampoline flow: when the
     #             guest entered VMX non-root, RAX was whatever the OS
     #             loader had set.  The CPU does NOT change RAX on
-    #             VM-exit.  Wait — actually it DOES, because the host
+    #             VM-exit.  Wait - actually it DOES, because the host
     #             RAX is loaded with the value from before VM-entry by
     #             the architecture... no: the VMCS host-state area does
     #             NOT contain RAX.  The host RAX is whatever was in RAX
@@ -201,7 +201,7 @@ ASM_PFX(VmxAsmHostEntry):
     # Therefore: spill every GPR to gGuest BEFORE we touch any scratch
     # register we plan to reuse.  We use R11 as our scratch pointer
     # into gGuest because R11 is caller-saved in the System V x86-64
-    # ABI — we will restore it from gGuest on the way out anyway.
+    # ABI - we will restore it from gGuest on the way out anyway.
     #
     # (Previous version used RBX as the scratch pointer, which
     # clobbered the guest's RBX before it could be spilled.  That was
@@ -216,13 +216,13 @@ ASM_PFX(VmxAsmHostEntry):
     # sizeof(GUEST_CPU_STATE) = 0x190 and add to the gGuest base.
     #
     # CPUID clobbers RAX, RBX, RCX, RDX.  RBX is saved by the prologue
-    # but the prologue's saved value is not what we want to spill — we
+    # but the prologue's saved value is not what we want to spill - we
     # want the guest's RBX, which is currently IN RBX at exit entry.
     # So we push RAX/RBX/RCX/RDX here, run CPUID + lookup + pointer
     # math (clobbering them freely), then pop them back so the spill
     # below sees the original guest values.
     #
-    # We also push R11 (guest R11) — R11 is reused as the slot-pointer
+    # We also push R11 (guest R11) - R11 is reused as the slot-pointer
     # scratch, so its original guest value must come from the stack at
     # spill time.
     #
@@ -231,9 +231,9 @@ ASM_PFX(VmxAsmHostEntry):
     # way the pop order is RDX, RCX, RBX, RAX (restoring guest values
     # in LIFO), with R11 left on the stack for the spill-time pop.
     #------------------------------------------------------------------
-    push   %r11                  # guest R11 — bottom of the 5-push block
+    push   %r11                  # guest R11 - bottom of the 5-push block
     push   %rax
-    push   %rbx                  # guest RBX — pop back after CPUID
+    push   %rbx                  # guest RBX - pop back after CPUID
     push   %rcx
     push   %rdx                  # top of the 5-push block
 
@@ -295,7 +295,7 @@ ASM_PFX(VmxAsmHostEntry):
     add    %rax, %r11             # R11 = &gGuest[index]
 
     # Pop the saved guest RDX/RCX/RBX/RAX.  Guest R11 stays on the
-    # host stack — the R11 spill below pops it from there into a temp.
+    # host stack - the R11 spill below pops it from there into a temp.
     pop    %rdx
     pop    %rcx
     pop    %rbx
@@ -370,7 +370,7 @@ ASM_PFX(VmxAsmHostEntry):
     # non-zero = halt).  Test it BEFORE restoring any guest register,
     # because the restore will clobber EAX with the guest's RAX.
     #
-    # R11 still holds &gGuest[index] from the entry CPUID block — pass
+    # R11 still holds &gGuest[index] from the entry CPUID block - pass
     # it as the dispatcher argument (the per-CPU slot).
     #
     #
@@ -378,13 +378,13 @@ ASM_PFX(VmxAsmHostEntry):
     # non-zero = halt).  Test it BEFORE restoring any guest register,
     # because the restore will clobber EAX with the guest's RAX.
     #
-    # R11 still holds &gGuest[index] from the entry CPUID block — pass
+    # R11 still holds &gGuest[index] from the entry CPUID block - pass
     # it as the dispatcher argument (the per-CPU slot).
     #
     # CALLING CONVENTION: VmxExitDispatch is declared EFIAPI, which on
     # GCC/Linux expands to __attribute__((ms_abi)).  The MS x64 ABI
     # passes the first integer arg in RCX (NOT RDI as in SysV).  The
-    # previous code did `mov %r11, %rdi` — a SysV call — so the
+    # previous code did `mov %r11, %rdi` - a SysV call - so the
     # dispatcher read its `Guest` parameter from RCX (garbage), the
     # NULL check fired, and the dispatcher returned ExitActionHalt
     # immediately.  This was the v0.23.1 "guest halts after banner"
@@ -435,8 +435,8 @@ ASM_PFX(VmxAsmHostEntry):
     movdqu G_XMM0 + 15*16(%r11), %xmm15
 
     #
-    # Restore guest GPRs from gGuest.  We restore ALL of them —
-    # including the callee-saved set (RBX, RBP, R12..R15) — because the
+    # Restore guest GPRs from gGuest.  We restore ALL of them -
+    # including the callee-saved set (RBX, RBP, R12..R15) - because the
     # emulator may have written new values into gGuest (e.g. CPUID
     # writes EBX with the vendor-string low bytes, POPCNT writes its
     # destination).  Restoring from gGuest ensures VMRESUME sees the
@@ -512,7 +512,7 @@ ASM_PFX(VmxHostFatalException):
 #
 # The handler does NOT distinguish "GP from RDMSR/WRMSR" from "GP from
 # anything else".  A #GP from a genuinely corrupt root state would be
-# masked here — but the alternative (halt) is no better, and the
+# masked here - but the alternative (halt) is no better, and the
 # HandleMsrRead/HandleMsrWrite pre-validation (see Msr.c) ensures the
 # only path that reaches a bare RDMSR/WRMSR is one we already vetted.
 # An unexpected #GP from elsewhere will still be caught by the
@@ -520,7 +520,7 @@ ASM_PFX(VmxHostFatalException):
 # VMRESUME; if the guest then misbehaves, the problem surfaces as a
 # guest-side fault rather than a host hang.
 #
-# Stack frame on entry (no error code for #GP via interrupt gate? NO —
+# Stack frame on entry (no error code for #GP via interrupt gate? NO -
 # #GP DOES push an error code, which is always 0 for non-IRET #GP).
 # The CPU pushes: SS, RSP, RFLAGS, CS, RIP [, ErrorCode].  We IRET.
 ASM_GLOBAL ASM_PFX(VmxHostGpHandler)

@@ -34,17 +34,17 @@
     * S3 DISARMED (no boot-script dispatch hook, v0.18.0 fallback): the
       \_S3 advertisement is removed from the DSDT/SSDTs (a 4-byte AML
       NameSeg rename plus a table-checksum fix), so no ACPI-compliant OS
-      is ever offered S3 — "Sleep" falls back to the safe S4/S5
-      cold-boot paths — and HandleIoInstruction refuses S3-typed writes.
+      is ever offered S3 - "Sleep" falls back to the safe S4/S5
+      cold-boot paths - and HandleIoInstruction refuses S3-typed writes.
 
-    * S3 ARMED (S3Resume.c registered the dispatch hook): \_S3 is KEPT —
+    * S3 ARMED (S3Resume.c registered the dispatch hook): \_S3 is KEPT -
       suspend to RAM works, and the hypervisor re-arms itself during the
       S3 resume before control returns to the OS.
 
   The policy is applied at ReadyToBoot (the last point where the ACPI
   tables are still firmware-owned and un-parsed by the OS) because the
   armed state is only final after the S3 setup completes at driver
-  entry — long after the entry-time parse.
+  entry - long after the entry-time parse.
 
   Timing: the parse runs at driver entry before VmxHostPrepare (so the
   I/O bitmaps arm for the FADT port), retried at ReadyToBoot if the
@@ -392,8 +392,8 @@ ScanSleepAml (
           // NameSeg with no ACPI-defined meaning; nothing evaluates
           // it, and nothing in firmware references \_S3 by name.
           // Gated on mRenameS3: the entry scan only PARSES (the S3
-          // policy — keep \_S3 when the dispatch hook is armed,
-          // remove it when not — is decided at ReadyToBoot).
+          // policy - keep \_S3 when the dispatch hook is armed,
+          // remove it when not - is decided at ReadyToBoot).
           //
           if (mRenameS3) {
             Table[i]     = 'Z';
@@ -731,7 +731,7 @@ Sse42HvAcpiScanAndPatch (
 /**
   Apply the S3 ACPI policy at ReadyToBoot, once the armed state is
   final.  Armed (S3Resume.c registered the boot-script dispatch hook):
-  \_S3 is KEPT — suspend to RAM is safe, the hypervisor re-arms during
+  \_S3 is KEPT - suspend to RAM is safe, the hypervisor re-arms during
   the resume.  Unarmed: \_S3 is removed (rename + checksum fix) so no
   OS is ever offered the one sleep state whose resume path skips the
   hypervisor, and HandleIoInstruction refuses S3-typed writes.
