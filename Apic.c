@@ -58,7 +58,7 @@
 #define XAPIC_ICR_SELF_SHORTHAND  0x00040000u   // delivery shorthand: self
 #define XAPIC_ICR_ALLBUTSELF      0x000C0000u   // shorthand: all excluding self
 
-STATIC BOOLEAN  mX2ApicMode = FALSE;
+STATIC BOOLEAN  mX2ApicMode[SSE42HV_MAX_VCPU];   // per CPU: each APIC has its own mode
 
 //
 // Software shadow of IA32_APIC_BASE.  Defaults to enabled (bit 11) on the BSP
@@ -132,10 +132,10 @@ ApicSetBaseMsr (
     (Value & 0x00000000FFFFF000ULL) |
     (ApicGetBaseMsr () & 0x0000000000000100ULL);   // seeded read: BSP flag
   mApicBaseValid[ApicCurrentCpu ()] = TRUE;
-  mX2ApicMode  = ((Value & 0x400) != 0);
+  mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU]  = ((Value & 0x400) != 0);
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] APIC_BASE <- 0x%lx (x2APIC %a)\n",
-          Value, mX2ApicMode ? "enabled" : "disabled"));
+          Value, mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU] ? "enabled" : "disabled"));
 }
 
 UINTN
@@ -159,7 +159,7 @@ ApicX2ApicMode (
   VOID
   )
 {
-  return mX2ApicMode;
+  return mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU];
 }
 
 VOID
@@ -167,7 +167,7 @@ ApicSetX2ApicMode (
   IN BOOLEAN  On
   )
 {
-  mX2ApicMode = On;
+  mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU] = On;
 }
 
 /**
@@ -261,6 +261,18 @@ ApicMsrRead (
   }
   if (Msr == 0x803) {                          // x2APIC version
     *Value = 0x00050014ULL;                    // version 5, max LVT 6
+    return EFI_SUCCESS;
+  }
+  //
+  // x2APIC LDR (0x80D) must be synthesised from this CPU's APIC ID: the
+  // hardware register holds a logical-destination bitmap, not a copy of any
+  // guest-written value.  Flat logical mode: one bit per logical ID, in the
+  // xAPIC position (bits 31:24) so both views agree.
+  //
+  if (Msr == 0x80D) {
+    UINT32  LdrApicId;
+    AsmCpuid (1, NULL, &LdrApicId, NULL, NULL);
+    *Value = (UINT64)((UINT32)(1u << ((LdrApicId >> 24) & 0x7)) << 24);
     return EFI_SUCCESS;
   }
   if (Msr == 0x830) {                          // ICR is 64-bit

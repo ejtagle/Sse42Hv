@@ -1937,7 +1937,7 @@ VmxPrepareGuestEntryMode (
 // field written once at launch and what the guest has since done (segments,
 // EFER, CR0/CR4).  Printing the fields makes the offending one obvious.
 //
-STATIC UINT32 mPrevExitReason = 0;   // exit reason handled just before this one
+STATIC UINT32 mPrevExitReason[SSE42HV_MAX_VCPU];   // per CPU: exit reason handled just before this one
 
 STATIC
 VOID
@@ -1956,7 +1956,7 @@ DumpGuestStateOnEntryFailure (
 
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] VM-entry failed; previous exit reason %u, this one %u\n",
-          (UINT32)mPrevExitReason, (UINT32)ExitReason));
+          (UINT32)mPrevExitReason[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU], (UINT32)ExitReason));
   DUMP_FIELD ("entry ctls   ", VMCS_CTRL_ENTRY);
   DUMP_FIELD ("guest CR0    ", VMCS_GUEST_CR0);
   DUMP_FIELD ("guest CR3    ", VMCS_GUEST_CR3);
@@ -2336,7 +2336,7 @@ VmxExitDispatch (
         if (VmxRead (VMCS_CTRL_ENTRY_INTERRUPT_INFO, &ArmedInfo) == EFI_SUCCESS && ArmedInfo != 0) {
           DEBUG ((DEBUG_INFO,
                   "[Sse42Hv] resume with entry-info=0x%lx (vector 0x%lx) prev-reason=%lu rip=0x%lx\n",
-                  (UINT64)ArmedInfo, (UINT64)(ArmedInfo & 0xFF), (UINT64)mPrevExitReason,
+                  (UINT64)ArmedInfo, (UINT64)(ArmedInfo & 0xFF), (UINT64)mPrevExitReason[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU],
                   (UINT64)gGuestCurrent->OrigRip));
         }
       }
@@ -2357,7 +2357,7 @@ VmxExitDispatch (
     // the guest's execution).  On the Halt path the machine is halting
     // and the restore is harmless.
     //
-    mPrevExitReason = (UINT32)Basic;
+    mPrevExitReason[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = (UINT32)Basic;
     XsaveHostFpuRestore ();
     return Action;
   }
