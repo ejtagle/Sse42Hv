@@ -390,6 +390,10 @@ HandleExternalInterrupt (
     //
     mEntryInfoArmed = TRUE;
       VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, (UINT32)ExitIntrInfo & 0x80000FFF);
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] injecting vector 0x%lx (raw info 0x%lx, rip=0x%lx)\n",
+              (UINT64)(ExitIntrInfo & 0xFF), (UINT64)ExitIntrInfo,
+              (UINT64)gGuestCurrent->OrigRip));
     VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
     return ExitActionResume;
   }
