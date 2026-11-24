@@ -120,6 +120,38 @@ MadtLocate (
     Size       = 4;
     *EntrySize = 4;
   } else {
+    //
+    // The configuration table is not always populated when we run (AcpiTableDxe
+    // may install later, and some firmware never exposes the 2.0 GUID).  Fall
+    // back to the classic scan: "RSD PTR " on a 16-byte boundary in the BIOS
+    // area, with a valid checksum.
+    //
+    {
+      UINTN    Addr;
+      UINT8   *P;
+      UINT8    Sum;
+      UINTN    k;
+
+      for (Addr = 0xE0000; Addr < 0x100000; Addr += 16) {
+        P = (UINT8 *)Addr;
+        if (P[0] != (UINT8)'R' || P[1] != (UINT8)'S' || P[2] != (UINT8)'D' ||
+            P[3] != (UINT8)' ' || P[4] != (UINT8)'P' || P[5] != (UINT8)'T' ||
+            P[6] != (UINT8)'R' || P[7] != (UINT8)' ') {
+          continue;
+        }
+        Sum = 0;
+        for (k = 0; k < 20; k++) {
+          Sum = (UINT8)(Sum + P[k]);
+        }
+        if (Sum == 0) {
+          DEBUG ((DEBUG_WARN,
+                  "[Sse42Hv] MADT locate: RSDP found by scan at 0x%lx\n",
+                  (UINT64)Addr));
+          return P;
+        }
+      }
+    }
+
     return NULL;
   }
   if (Table == NULL) {
