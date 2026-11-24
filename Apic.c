@@ -31,6 +31,7 @@
 // xAPIC register offsets (Intel SDM Vol 3A, 10.4.1) used for forwarding.
 //
 #define XAPIC_TPR      0x080
+#define XAPIC_PPR      0x0A0
 #define XAPIC_EOI      0x0B0
 #define XAPIC_LDR      0x0D0
 #define XAPIC_SVR      0x0F0
@@ -185,6 +186,7 @@ ApicMsrToOffset (
     // 0x802/0x803 (MSR = 0x800 + (xAPIC offset >> 4): 0x20 -> 0x802,
     // 0x30 -> 0x803) and are synthesised in ApicMsrRead below.
     case 0x808: *Offset = XAPIC_TPR;         return TRUE;
+    case 0x80A: *Offset = XAPIC_PPR;         return TRUE;   // processor priority
     case 0x80B: *Offset = XAPIC_EOI;         return TRUE;
     case 0x80D: *Offset = XAPIC_LDR;         return TRUE;
     case 0x80F: *Offset = XAPIC_SVR;         return TRUE;
@@ -293,7 +295,13 @@ ApicMsrWrite (
   Base = ApicMmioBase ();
 
   if (Msr == 0x830) {                          // ICR: destination then command
-    MmioWrite32 (Base + XAPIC_ICR_HIGH, (UINT32)(Value >> 32));
+      //
+      // x2APIC puts the destination APIC ID in ICR bits 63:32; the xAPIC
+      // ICR_HIGH register wants it in bits 31:24.  Writing it unshifted
+      // sends every IPI to APIC ID 0 - i.e. back to the sender.
+      //
+      MmioWrite32 (Base + XAPIC_ICR_HIGH,
+                  ((UINT32)((Value >> 32) & 0xFF)) << 24);
     MmioWrite32 (Base + XAPIC_ICR_LOW,  (UINT32)(Value & 0xFFFFFFFFu));
     return EFI_SUCCESS;
   }
