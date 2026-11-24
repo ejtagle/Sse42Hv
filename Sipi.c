@@ -5172,6 +5172,110 @@ SipiReconstructTr (
 // On success, the AP is now in VMX non-root running protected-mode
 // code; return ExitActionResume so the trampoline VMRESUMEs.  On
 // failure, halt the AP.
+//------------------------------------------------------------------------------
+// VM86 guest state for a SIPI-launched AP.
+//
+// A SIPI delivers an 8086 environment: CS:IP = vector<<12 : 0, 64 KiB segments,
+// privilege level 3.  That is virtual-8086 mode, and VT-x can enter a guest in
+// it natively - so the CPU runs the stub's 16-bit code itself and we only have
+// to handle the privileged transitions (lgdt/lidt/mov cr0/int) as exceptions.
+//
+// This must run with paging ON (CR0_FIXED0 requires PG, and there is no
+// Unrestricted Guest here), so CR3 points at the host identity tables: the
+// 20-bit VM86 addresses then translate 1:1 and the stub sees the memory it
+// expects.
+//
+STATIC
+EFI_STATUS
+SipiSetupVm86Guest (
+  IN SIPI_REAL_MODE_STATE  *S,
+  IN UINT8                  Vector,
+  IN UINTN                  CpuIndex
+  )
+{
+  UINT64  Cr0Fixed1;
+  UINT64  Cr4Fixed0;
+  UINT64  Cr4Fixed1;
+  UINT64  GuestCr0;
+  UINT64  GuestCr4;
+  UINT64  SegBase = (UINT64)Vector << 12;
+  Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+  //
+  // PE and PG must be set (fixed-0), paging must stay on, caches on.
+  //
+  GuestCr0 = (S->Cr0 | CR0_PE | BIT31) & Cr0Fixed1;
+  GuestCr0 &= ~((UINT64)(CR0_CD | CR0_NW));
+  GuestCr4 = (S->Cr4 | Cr4Fixed0 | BIT5) & Cr4Fixed1;   // PAE for the identity map
+  if ((GuestCr0 & ~Cr0Fixed1) != 0 || (GuestCr4 & ~Cr4Fixed1) != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU%lu: SIPI/VM86 refused: CR0/CR4 fixed-bit violation\n",
+            CpuIndex));
+    return EFI_COMPROMISED_DATA;
+  }
+  //
+  // CR3 + paging: identity tables, so VM86's 20-bit addresses are physical.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, gVmxHostBlock.Pml4Phys)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE))) {
+    return EFI_DEVICE_ERROR;
+  }
+  //
+  // Segments: base = selector << 4, limit 0xFFFF, DPL 3, 16-bit types,
+  // present, G=0, D/B=0, L=0.
+  //
+  {
+    UINTN  CsSel = ((UINTN)Vector << 8) & 0xFFFF;
+    UINT32  CodeAr = 0x00FA;    // P=1 DPL=3 S=1 type=0xA (code, read)
+    UINT32  DataAr = 0x00F2;    // P=1 DPL=3 S=1 type=0x2 (data, write)
+    if (EFI_ERROR (VmxWrite (VMCS_GUEST_CS_SELECTOR, CsSel)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_BASE, SegBase)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, CodeAr)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_SS_SELECTOR, CsSel)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_SS_BASE, SegBase)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_SS_LIMIT, 0xFFFF)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, DataAr)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_DS_SELECTOR, CsSel)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_DS_BASE, SegBase)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_DS_LIMIT, 0xFFFF)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_DS_ACCESS_RIGHTS, DataAr)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_ES_SELECTOR, CsSel)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_ES_BASE, SegBase)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_ES_LIMIT, 0xFFFF)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_ES_ACCESS_RIGHTS, DataAr)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_FS_SELECTOR, 0)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_FS_BASE, 0)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_FS_LIMIT, 0xFFFF)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_FS_ACCESS_RIGHTS, 0x10000)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_GS_SELECTOR, 0)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_GS_BASE, 0)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_GS_LIMIT, 0xFFFF)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, 0x10000))) {
+      return EFI_DEVICE_ERROR;
+    }
+  }
+  //
+  // RFLAGS.VM = 1 and RFLAGS[1] = 1; RIP = 0, RSP at the top of the segment.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_RFLAGS, 0x20002)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RIP, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RSP, 0xFFFE)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_PENDING_DBG_EXCEPTIONS, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0))) {
+    return EFI_DEVICE_ERROR;
+  }
+  DEBUG ((DEBUG_WARN,
+          "[Sse42Hv] CPU%lu: AP launched in VM86 at 0x%lx:0 (identity paging, "
+          "CR0=0x%lx CR4=0x%lx)\n",
+          CpuIndex, (UINT64)((UINTN)Vector << 12), GuestCr0, GuestCr4));
+  return EFI_SUCCESS;
+}
 //
 EXIT_ACTION
 SipiEmulateAndLaunch (
@@ -5287,6 +5391,25 @@ SipiEmulateAndLaunch (
 
   // Rebuild hidden segment caches from the GDT loaded by the trampoline.
   // Merely changing VMCS selectors leaves the old long-mode cache state.
+#if SSE42HV_SIPI_VM86
+  //
+  // VM86 path: hand the AP to the CPU as a virtual-8086 task at the SIPI
+  // vector and let hardware execute the 16-bit stub.  The protected-mode
+  // construction below is skipped entirely - the stub's selectors are real-
+  // mode values and decoding them as protected-mode descriptors is exactly
+  // what used to fail before the launch.
+  //
+  {
+    EFI_STATUS  Vm86Status = SipiSetupVm86Guest (&S, SipiVector, CpuIndex);
+    if (EFI_ERROR (Vm86Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: SIPI/VM86 setup failed: %r\n",
+              CpuIndex, Vm86Status));
+      return ExitActionHalt;
+    }
+    return ExitActionResume;
+  }
+#endif
   if (EFI_ERROR (SipiDecodeSegment (&S, S.Cs, TRUE, FALSE, FALSE, &CsCache)) ||
       EFI_ERROR (SipiDecodeSegment (&S, S.Ds, FALSE, FALSE, FALSE, &DsCache)) ||
       EFI_ERROR (SipiDecodeSegment (&S, S.Es, FALSE, FALSE, TRUE, &EsCache)) ||
