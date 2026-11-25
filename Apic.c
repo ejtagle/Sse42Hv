@@ -109,13 +109,12 @@ ApicGetBaseMsr (
     mApicBaseValid[Cpu] = TRUE;
   }
   //
-  // Report x2APIC as already enabled at hand-off.  Linux's check_x2apic()
-  // takes the "enabled by BIOS, switching to x2apic ops" path when
-  // APIC_BASE[10] is set, which is the only route to x2APIC that does not
-  // require interrupt remapping (see try_to_enable_x2apic() in apic.c).
-  // Our MSR 0x800-0x8FF emulation then serves the guest's x2APIC accesses.
+  // v13: report the real APIC_BASE.  Do NOT force x2APIC on here - that made
+  // GetApicMode() (which reads APIC_BASE[10]) believe x2APIC was active while the
+  // guest was still in xAPIC, and the MP-service AP wakeup loop then never finished
+  // its APIC-ID/mode handshake, so StartupAllAPs blocked and the BSP never launched.
   //
-  return mApicBaseMsr[Cpu] | BIT10;
+  return mApicBaseMsr[Cpu];
 }
 
 VOID

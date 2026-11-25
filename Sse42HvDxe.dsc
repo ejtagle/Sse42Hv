@@ -71,7 +71,7 @@
   # 0 and ALL DEBUG_INFO output is suppressed (only DEBUG_ERROR shows).
   #
   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80400040
-  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040
+  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80400040
 
 [PcdsFeatureFlag]
   # Arm the Sse42Hv S3 (suspend-to-RAM) path: register the boot-script
