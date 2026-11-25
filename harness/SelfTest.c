@@ -234,6 +234,7 @@ BootKernelTimerNotify (
   IN VOID       *Context
   )
 {
+  Serial ("[SELFTEST] timer fired - booting kernel\r\n");
   gBS->SetTimer (Event, TimerCancel, 0);
   BootKernelNow (NULL, NULL);
 }
@@ -264,7 +265,10 @@ BootKernel (
     Serial ("[SELFTEST] kernel boot timer create failed\r\n");
     return;
   }
-  gBS->SetTimer (Timer, TimerRelative, 1000000);   // 100 ms in 100 ns units
+  Status = gBS->SetTimer (Timer, TimerRelative, 1000000);   // 100 ms in 100 ns units
+  Serial ("[SELFTEST] SetTimer -> ");
+  SerialHex ((UINT64)Status);
+  Serial ("\r\n");
   Serial ("[SELFTEST] kernel boot deferred to a timer callback\r\n");
 }
 
