@@ -716,6 +716,32 @@ BootBzImage (
     UINT64  Rsdp = FindRsdp ();
     if (Rsdp != 0) {
       *(UINT64 *)(BootParams + 0x70) = Rsdp;
+      //
+      // boot_params.acpi_rsdp_addr (0x70) is ignored by this kernel, but the
+      // documented acpi_rsdp= parameter works, so hand it over that way too.
+      // Note the kernel reports ACPI enabled and both CPUs coming up only when
+      // this parameter is present.
+      //
+      {
+        CHAR8  NewCmd[512];
+        UINTN  Len;
+        UINTN  d;
+        UINT64 RsdpVal = Rsdp;
+
+        AsciiStrCpyS (NewCmd, sizeof (NewCmd), mCmdLine);
+        Len = AsciiStrLen (NewCmd);
+        AsciiStrCpyS (NewCmd + Len, sizeof (NewCmd) - Len, " acpi_rsdp=0x");
+        Len += 12;
+        for (d = 0; d < 16; d++) {
+          UINTN  Nib = (UINTN)((RsdpVal >> (60 - 4 * d)) & 0xF);
+          NewCmd[Len + d] = (CHAR8)(Nib < 10 ? ('0' + Nib) : ('a' + Nib - 10));
+        }
+        NewCmd[Len + 16] = 0;
+        AsciiStrCpyS ((CHAR8 *)(UINTN)0x20000, 1024, NewCmd);
+        Serial ("[SELFTEST] cmdline -> ");
+        Serial (NewCmd);
+        Serial ("\r\n");
+      }
       Serial ("[SELFTEST] acpi rsdp -> ");
       SerialHex (Rsdp);
       Serial ("\r\n");
