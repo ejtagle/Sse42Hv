@@ -699,6 +699,12 @@ HandleExternalInterrupt (
     //
     mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
       VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, (UINT32)ExitIntrInfo & 0x80000FFF);
+    {
+      UINTN  Rb = 0;
+      (VOID)VmxRead (VMCS_CTRL_ENTRY_INTERRUPT_INFO, &Rb);
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] intr writeback: wrote=0x%lx read=0x%lx\\n",
+              (UINT64)((UINT32)ExitIntrInfo & 0x80000FFF), (UINT64)Rb));
+    }
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] injecting vector 0x%lx (raw info 0x%lx, rip=0x%lx)\n",
               (UINT64)(ExitIntrInfo & 0xFF), (UINT64)ExitIntrInfo,
