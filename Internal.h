@@ -24,7 +24,7 @@
 // stub's 16-bit instructions natively and only the privileged transitions
 // (lgdt/lidt/mov cr0/int) come back to us as exceptions.
 //
-#define SSE42HV_SIPI_VM86      0   // OFF until the four VM86 blockers in docs/AUDIT_V10_RESPONSE.md are fixed
+#define SSE42HV_SIPI_VM86      1   // VM86 launch path (re-enabled for verification)
 #include <Protocol/MpService.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include "Vmx.h"

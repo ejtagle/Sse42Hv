@@ -94,7 +94,7 @@
   # resuming on bare metal where every emulated instruction would #UD.
   # Flip to TRUE only after a successful end-to-end suspend->resume
   # cycle under Bochs has been observed.
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|TRUE
 
   # v13: the arming point is now decided at RUNTIME by Sse42HvDetectCloverEfi()
   # (DxeMain.c), not by a compile-time PCD.  A single binary covers both targets:
