@@ -656,6 +656,16 @@ S3VmxReArm (
       continue;
     }
 
+    //
+    // Request the park and clear the flag before the INIT.  The INIT-exit
+    // handler on the AP then parks it (sets the flag + HLT activity state)
+    // without any SIPI.
+    //
+    gVmxContext[i].ParkRequested = TRUE;
+    if (gVmxContext[i].ParkFlagAddr != 0) {
+      *(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr = 0;
+    }
+
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId, IPI_INIT)) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3 resume: INIT IPI to APIC %u stuck\n",
@@ -664,9 +674,24 @@ S3VmxReArm (
     }
 
     //
-    // Two SIPIs, the standard belt-and-braces sequence.  The vector
-    // is the slot address >> 8 (SIPI targets vector*0x100 in real
-    // mode).
+    // The INIT-exit handler parks the AP when ParkRequested was set: it writes
+    // the flag and puts the guest into the HLT activity state.  Poll briefly
+    // for the flag; if the INIT park succeeded, skip the SIPIs entirely (the
+    // interpreter cannot run the park stub's 0F-prefixed VMXON).
+    //
+    for (Spin = 0; Spin < 1000000; Spin++) {
+      if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
+        break;
+      }
+    }
+    if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
+      Parked++;
+      continue;
+    }
+
+    //
+    // Fallback: the INIT park did not fire (e.g. the AP was in a state that did
+    // not take the INIT exit).  Use the classic two-SIPI sequence.
     //
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
                        IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12)) ||
@@ -682,10 +707,6 @@ S3VmxReArm (
     // Wait for the park flag: the stub sets it from the park guest
     // right before its first HLT.
     //
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] S3: AP %lu flag before wait = %u (slot=0x%lx)\n",
-            (UINT64)i, (UINT64)*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr,
-            (UINT64)gVmxContext[i].ParkSlotAddr));
     for (Spin = 0; Spin < 40000000; Spin++) {
       if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
         Parked++;
@@ -815,12 +836,36 @@ S3PerformArmedSleep (
     if (ApicBase == 0 || gVmxContext[i].ParkSlotAddr == 0) {
       continue;
     }
+    //
+    // Request the park and clear the flag before the INIT (see the resume
+    // path - the INIT-exit handler parks the AP without needing a SIPI).
+    //
+    gVmxContext[i].ParkRequested = TRUE;
+    if (gVmxContext[i].ParkFlagAddr != 0) {
+      *(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr = 0;
+    }
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId, IPI_INIT)) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3 entry: INIT IPI to AP %lu (APIC %u) stuck\n",
               (UINT64)i, gVmxContext[i].ApicId));
       continue;
     }
+
+    //
+    // Poll briefly for the INIT-exit park (sets the flag + HLT).  If it
+    // succeeded, skip the SIPIs (the interpreter cannot run the 0F-prefixed
+    // park stub).
+    //
+    for (Spin = 0; Spin < 1000000; Spin++) {
+      if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
+        break;
+      }
+    }
+    if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
+      Parked++;
+      continue;
+    }
+
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
                        IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12)) ||
         !LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
@@ -830,10 +875,6 @@ S3PerformArmedSleep (
               (UINT64)i, gVmxContext[i].ApicId));
       continue;
     }
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] S3: AP %lu flag before wait = %u (slot=0x%lx)\n",
-            (UINT64)i, (UINT64)*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr,
-            (UINT64)gVmxContext[i].ParkSlotAddr));
     for (Spin = 0; Spin < 40000000; Spin++) {
       if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
         Parked++;

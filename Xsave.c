@@ -602,6 +602,18 @@ XsaveRestore (
   // XRSTOR restores present selected components and initializes
   // selected components whose XSTATE_BV bit is clear.  Components not
   // selected by the request mask remain untouched.
+  //
+  // Validate the MXCSR image before applying the SSE component.  XRSTOR on
+  // real hardware raises #GP for an MXCSR with reserved bits 31:16 set; the
+  // emulator must not FXRSTOR such a value in VMX root, where the #GP would
+  // land in the fatal root handler instead of the guest.
+  if ((Mask & XCR0_SSE) != 0 && (XstateBv & XCR0_SSE) != 0) {
+    UINT32  Mxcsr = *(CONST UINT32 *)(Area + 0x18);
+    if ((Mxcsr & 0xFFFF0000u) != 0) {
+      return EFI_DEVICE_ERROR;
+    }
+  }
+
   XsaveApplyLegacy (Area, Mask, XstateBv);
 
   return EFI_SUCCESS;

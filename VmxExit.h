@@ -70,11 +70,12 @@ extern UINT8  gInsnBytes[SSE42HV_MAX_VCPU][16];
 // VM-exit reason 30 (I/O instruction).  Decodes the exit qualification
 // (SDM Vol. 3C -27.2.1, Table 27-5):
 //
-//   bits 31:16  I/O port
-//   bits  4:0   operand size (1/2/4 bytes)
+//   bits 15:16  I/O port number
+//   bits  2:0   operand size (1 = byte, 2 = word, 4 = dword)
 //   bit   3     direction (0 = OUT, 1 = IN)
+//   bit   4     string form (INS/OUTS)
 //   bit   5     REP prefix present
-//   bit   6     STR/INS / LODS / STOS form
+//   bit   6     opcode encoding (0 = IN/OUT imm8, 1 = IN/OUT DX)
 //
 // Forwards the access to the real hardware EXCEPT when the port is the
 // FADT PM1a_CNT (power-management control) port and the write carries

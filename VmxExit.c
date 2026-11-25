@@ -169,7 +169,7 @@ HandleVm86Privileged (
     // E4-E7 take an imm8 port (2 bytes); EC-EF use DX (1 byte).
     UINTN  IoLen = (B0 <= 0xE7) ? 2 : 1;
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] VM86: IN/OUT opcode 0x%x at rip=0x%lx skipped (no I/O in the stub)\\n",
+            "[Sse42Hv] VM86: IN/OUT opcode 0x%x at rip=0x%lx skipped (no I/O in the stub)\n",
             (UINT64)B0, (UINT64)Rip));
     VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
     return TRUE;
@@ -180,7 +180,7 @@ HandleVm86Privileged (
   // instruction so the halt is visible in the samples, and let the caller halt.
   //
   if (B0 == 0xF4) {
-    DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: HLT at rip=0x%lx\\n", (UINT64)Rip));
+    DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: HLT at rip=0x%lx\n", (UINT64)Rip));
     return FALSE;
   }
   //
@@ -691,7 +691,7 @@ HandleExternalInterrupt (
 
   if (VmxRead (VMCS_RO_EXIT_INTERRUPT_INFO, &ExitIntrInfo) != EFI_SUCCESS ||
       (ExitIntrInfo & VM_EXIT_INTR_VALID) == 0) {
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] ext-intr raw info=0x%lx (valid=%u vector=%u)\\n",
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] ext-intr raw info=0x%lx (valid=%u vector=%u)\n",
           (UINT64)ExitIntrInfo, (UINT64)((ExitIntrInfo >> 31) & 1), (UINT64)(ExitIntrInfo & 0xFF)));
     return ExitActionResume;
   }
@@ -705,7 +705,7 @@ HandleExternalInterrupt (
     {
       UINTN  Rb = 0;
       (VOID)VmxRead (VMCS_CTRL_ENTRY_INTERRUPT_INFO, &Rb);
-      DEBUG ((DEBUG_INFO, "[Sse42Hv] intr writeback: wrote=0x%lx read=0x%lx\\n",
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] intr writeback: wrote=0x%lx read=0x%lx\n",
               (UINT64)((UINT32)ExitIntrInfo & 0x80000FFF), (UINT64)Rb));
     }
       DEBUG ((DEBUG_INFO,
@@ -718,9 +718,12 @@ HandleExternalInterrupt (
 
   //
   // Not deliverable yet: remember it and ask to be woken when the guest becomes
-  // interruptible.  Overwriting an older pending interrupt is safe here: the
-  // LAPIC keeps ISR bits for unserviced vectors, so the hardware will re-raise
-  // anything we lose, and the window exit fires as soon as injection is legal.
+  // interruptible.  The queue is a single slot, so an older pending interrupt is
+  // overwritten.  Note that the overwritten vector was already ACKed by
+  // ACK_INTR_ON_EXIT (it now sits in the LAPIC ISR), so it will NOT be
+  // re-presented until an EOI - which never arrives for a dropped interrupt.
+  // Overflow is rare (the window exit drains the slot promptly), but the loss is
+  // real rather than re-raisable.
   //
   VmxQueueInterrupt (CpuIndex, (UINT32)ExitIntrInfo);
   mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
@@ -748,7 +751,7 @@ HandleInterruptWindow (
   }
 
   if (VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
-    DEBUG ((DEBUG_INFO, "[Sse42Hv] window pending info=0x%lx (valid=%u)\\n",
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] window pending info=0x%lx (valid=%u)\n",
             (UINT64)PendingInfo, (UINT64)((PendingInfo >> 31) & 1)));
     if (GuestCanAcceptInterrupt ()) {
       mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
@@ -1184,6 +1187,18 @@ HandleCpuid (
   if (FeaturePcdGet (PcdSse42HvHaltOnUnhandledExit)) {
     return ExitActionHalt;
   }
+  //
+  // V20 policy: resuming without advancing RIP re-executes the CPUID forever.
+  // Advance by the exit instruction length, or halt if there is none.
+  //
+  {
+    UINTN  InsnLen = 0;
+    if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == 0 && InsnLen != 0) {
+      gGuestCurrent->OrigRip += InsnLen;
+    } else {
+      return ExitActionHalt;
+    }
+  }
   return ExitActionResume;
 }
 
@@ -1213,6 +1228,18 @@ HandleXsetbv (
   DEBUG ((DEBUG_ERROR, "[Sse42Hv] XSETBV handle failed: %r\n", Status));
   if (FeaturePcdGet (PcdSse42HvHaltOnUnhandledExit)) {
     return ExitActionHalt;
+  }
+  //
+  // V20 policy: resuming without advancing RIP re-executes the XSETBV forever.
+  // Advance by the exit instruction length, or halt if there is none.
+  //
+  {
+    UINTN  InsnLen = 0;
+    if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == 0 && InsnLen != 0) {
+      gGuestCurrent->OrigRip += InsnLen;
+    } else {
+      return ExitActionHalt;
+    }
   }
   return ExitActionResume;
 }
@@ -1450,13 +1477,27 @@ HandleCrAccess (
   // CR8 is handled the same way for completeness.
   //
   if (CrNum == 3 && (AccessType == 0 || AccessType == 1)) {
+    UINTN   SpCpu  = VmxGetCurrentCpuIndex ();
+    BOOLEAN Shadow = SSE42HV_SHADOW_PAGING && SpCpu < SSE42HV_MAX_VCPU &&
+                     gVmxContext[SpCpu].ShadowPaging;
     if (AccessType == 0) {
-      if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (UINTN)X86GetGpr64 ((X86_GPR)SrcReg)))) {
+      UINTN  NewCr3 = (UINTN)X86GetGpr64 ((X86_GPR)SrcReg);
+      if (Shadow) {
+        //
+        // Shadow paging is active: the live CR3 is the identity table.  Keep
+        // the guest's real page-table base in the shadow so it is restored
+        // when the guest re-enables PG, instead of clobbering the identity
+        // CR3 the PG=0 illusion depends on.
+        //
+        gVmxContext[SpCpu].ShadowCr3 = (UINT64)NewCr3;
+      } else if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, NewCr3))) {
         return ExitActionHalt;
       }
     } else {
       UINTN  Cur = 0;
-      if (EFI_ERROR (VmxRead (VMCS_GUEST_CR3, &Cur))) {
+      if (Shadow) {
+        Cur = (UINTN)gVmxContext[SpCpu].ShadowCr3;
+      } else if (EFI_ERROR (VmxRead (VMCS_GUEST_CR3, &Cur))) {
         return ExitActionHalt;
       }
       X86SetGpr64 ((X86_GPR)SrcReg, (UINT64)Cur);
@@ -2220,28 +2261,29 @@ VmxExitDispatch (
         break;
 
       case VmxExitReasonHlt:
-      case VmxExitReasonMwait:
         //
-        // HLT and MWAIT both put the logical processor to sleep until an
-        // interrupt arrives, so the HLT activity state is the right model.
+        // HLT suspends the processor until an interrupt arrives, so the HLT
+        // activity state is the right model.
         //
         Action = HandleHlt ();
         break;
 
+      case VmxExitReasonMwait:
       case VmxExitReasonMonitor:
       case VmxExitReasonPause:
         //
-        // MONITOR only arms an address monitor and PAUSE is a spin-wait hint.
-        // Neither suspends the processor, so routing them to HandleHlt (which
-        // sets the HLT activity state) could park a CPU that was merely
-        // spinning - fatal for a spinlock.  Retire them as no-ops.
+        // MWAIT wakes on a monitored-address write OR an interrupt - not just an
+        // interrupt - so the HLT activity state would park a CPU that is merely
+        // waiting on a flag written by the other CPU.  MONITOR only arms an
+        // address monitor and PAUSE is a spin-wait hint.  Retire all three as
+        // no-ops so the guest's poll loop re-evaluates immediately.
         //
         if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == 0 && InsnLen != 0 &&
             InsnLen <= 15) {
           gGuestCurrent->OrigRip += InsnLen;
         } else {
           DEBUG ((DEBUG_WARN,
-                  "[Sse42Hv] MONITOR/PAUSE with no instruction length at rip=0x%lx\n",
+                  "[Sse42Hv] MWAIT/MONITOR/PAUSE with no instruction length at rip=0x%lx\n",
                   (UINT64)gGuestCurrent->OrigRip));
         }
         Action = ExitActionResume;
@@ -2310,32 +2352,19 @@ VmxExitDispatch (
         break;
 
       //
-      // N2 (v0.25.10): WBINVD / INVD.  WBINVD writes back and invalidates
-      // the entire cache hierarchy; INVD invalidates without writeback.
-      // On a single-CPU host these are architecturally harmless to the
-      // host (the cache is coherent), and the guest issuing them (e.g.
-      // Windows during shutdown or before an ACPI sleep transition)
-      // expects the instruction to complete.  We advance RIP and resume
-      // - we do NOT re-issue the host instruction, because doing so
-      // would flush the host's caches (including the VMCS MSR-store
-      // list and host stack) unnecessarily.  Multi-CPU cache coherency
-      // across VM-exits is maintained by the cache-coherent fabric.
+      // N2 (v0.25.10): WBINVD / INVD.  On this class of CPU these do NOT
+      // cause VM exits at all (there is no WBINVD/INVD-exiting control on
+      // Penryn, and exit reasons 54/63 are unused), so this case is
+      // defensive-only.  If it is ever reached, WBINVD is the safe superset
+      // for both (write back then invalidate cannot corrupt anything), and we
+      // advance RIP and resume rather than hitting the default-case
+      // ExitActionResume-without-RIP-advance (V20) path.
       //
-      // Note: PROC_INVD_EXITING is not a primary control bit; WBINVD
-      // and INVD trap unconditionally when the guest executes them in
-      // VMX non-root.  We handle them here so they don't hit the
-      // default-case ExitActionResume-without-RIP-advance (V20) path.
-      //
-          //
-          // INVD must invalidate the caches; ignoring it leaves stale lines
-          // behind.  WBINVD is the safe superset (write back, then
-          // invalidate) and cannot corrupt anything.
-          //
-          AsmWbinvd ();
       case VmxExitReasonWbinvd:
       case VmxExitReasonInvd:
         {
           UINTN  InsnLen = 0;
+          AsmWbinvd ();
           if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == 0 && InsnLen != 0) {
             gGuestCurrent->OrigRip += InsnLen;
           }

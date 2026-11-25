@@ -95,7 +95,7 @@ STATIC CONST UINT8  mKatInsn_RDSEED_EAX_behavioral[] = { 0x0F, 0xC7, 0xF8 };
 STATIC CONST UINT8  mKatInsn_MOVBE_load32[] = { 0x0F, 0x38, 0xF0, 0x03 };
 STATIC CONST UINT8  mKatInsn_MOVBE_store32[] = { 0x0F, 0x38, 0xF1, 0x03 };
 STATIC CONST UINT8  mKatInsn_PCMPISTRI_equal_any[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x00 };
-STATIC CONST UINT8  mKatInsn_PCMPISTRM_equal_any[] = { 0x66, 0x0F, 0x3A, 0x62, 0xC1, 0x40 };
+STATIC CONST UINT8  mKatInsn_PCMPISTRM_equal_any[] = { 0x66, 0x0F, 0x3A, 0x62, 0xC1, 0x20 };
 //
 // CRC32 r32, r/m16 - F2 66 0F 38 F1 /r.  The 0x66 operand-size prefix
 // selects the 16-bit source.  ModR/M 0xC3 = EBX (reg=0=EAX dst, rm=3=EBX src).
@@ -105,12 +105,12 @@ STATIC CONST UINT8  mKatInsn_CRC32_word[] = { 0xF2, 0x66, 0x0F, 0x38, 0xF1, 0xC3
 
 //
 // PCMPESTRI xmm1, xmm2, imm8 - 66 0F 3A 61 /r ib.  The explicit-length
-// variant: lengths come from XMM0 (byte0 = len(A), byte8 = len(B)).
+// variant: lengths come from EAX (len A) and EDX (len B).
 // ModR/M 0xCA = (mod=11, reg=1=xmm1=A, rm=2=xmm2=B).  imm8=0x00 selects
 // byte form, unsigned, equal-any aggregation, positive polarity, index
-// output.  Reference (scripts/pcmpestri_reference.py): A="hello"(len5),
-// B="world"(len5) -> B[1]='o' is first char in B that appears in A -> bit1
-// set in IntRes1 -> LSB = 1 -> ECX = 1.
+// output.  Equal-any sets bit j of IntRes1 when A[j] appears in B:
+// A="hello", B="world" -> A[2]='l' is the first char of A present in B ->
+// bit2 set -> LSB = 2 -> ECX = 2.
 //
 STATIC CONST UINT8  mKatInsn_PCMPESTRI_equal_any[] = { 0x66, 0x0F, 0x3A, 0x61, 0xCA, 0x00 };
 

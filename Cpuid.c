@@ -24,11 +24,10 @@
              and Hyper-V / VBS simply stay disabled - a graceful degraded
              mode, not a crash.
       Set    SSE4.1 (bit 19) and SSE4.2 (bit 20)
-      Set    OSXSAVE (bit 27) so the guest believes XSAVE is available
       Set    POPCNT (bit 23)
-      Leave XSAVE (bit 26) reflecting hardware - the host firmware must
-             have set CR4.OSXSAVE before launching us, otherwise the
-             XSAVE instructions themselves will #UD.  See README.
+      Clear  XSAVE (bit 26) and OSXSAVE (bit 27): XSAVE-family instructions
+             are emulated via the #UD path, so the guest must not believe
+             they are natively available.
 
     CPUID.07H:EBX (sub-leaf 0)
       Pass through the host's enumerated structured features, but mask
@@ -84,12 +83,15 @@
 //
 // Hypervisor vendor signature reported at leaf 0x40000000.
 // The 12-byte signature is split across EBX/ECX/EDX (4 bytes each,
-// packed little-endian).  We use "ZaiZHyp00000" - 12 ASCII bytes,
-// no embedded NUL, recognizable in CPUID dumps.
+// packed little-endian).  We use "KVMKVMKVM" (the KVM vendor string)
+// so software that special-cases known hypervisors recognises us.
 //
-//   EBX = "ZaiZ" -> 0x5A69615A
-//   ECX = "Hyp0" -> 0x30707948
-//   EDX = "0000" -> 0x30303030
+//   EBX = "KVMK" -> 0x4B4D564B
+//   ECX = "VMKV" -> 0x564B4D56
+//   EDX = "M\0\0\0" -> 0x0000004D
+//
+// Note: the guest-mode self-test in DxeMain.c asserts this same EBX value;
+// keep the two in sync if the signature ever changes.
 //
 #define HV_VENDOR_EBX  0x4B4D564Bu    // "KVMK"
 #define HV_VENDOR_ECX  0x564B4D56u    // "VMKV"
@@ -150,27 +152,6 @@ CpuidHandle (
   //
   Leaf     = (UINT32)gGuestCurrent->Rax;
   SubLeaf  = (UINT32)gGuestCurrent->Rcx;
-
-  {
-    static UINTN  StackDiag = 0;
-    if (StackDiag < 12) {
-      StackDiag++;
-      {
-        UINT64  Rsp = gGuestCurrent->OrigRsp;
-        UINT64  S0 = *(volatile UINT64 *)(UINTN)(Rsp + 0);
-        UINT64  S1 = *(volatile UINT64 *)(UINTN)(Rsp + 8);
-        UINT64  S2 = *(volatile UINT64 *)(UINTN)(Rsp + 16);
-        UINT64  S3 = *(volatile UINT64 *)(UINTN)(Rsp + 24);
-        UINT64  S4 = *(volatile UINT64 *)(UINTN)(Rsp + 32);
-        UINT64  S5 = *(volatile UINT64 *)(UINTN)(Rsp + 40);
-        UINT64  S6 = *(volatile UINT64 *)(UINTN)(Rsp + 48);
-        UINT64  S7 = *(volatile UINT64 *)(UINTN)(Rsp + 56);
-        DEBUG ((DEBUG_INFO,
-                "[Sse42Hv] CPUID stack rip=0x%lx rsp=0x%lx [0]=0x%lx [1]=0x%lx [2]=0x%lx [3]=0x%lx [4]=0x%lx [5]=0x%lx [6]=0x%lx [7]=0x%lx\\n",
-                (UINT64)gGuestCurrent->OrigRip, Rsp, S0, S1, S2, S3, S4, S5, S6, S7));
-      }
-    }
-  }
 
   //
   // Issue the real CPUID on the host so we start from the CPU's answer.
@@ -392,7 +373,7 @@ CpuidHandle (
     if (Diag < 16) {
       Diag++;
       DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] CPUID.1 -> eax=0x%x ebx=0x%x (apicid=%u) ecx=0x%x\\n",
+              "[Sse42Hv] CPUID.1 -> eax=0x%x ebx=0x%x (apicid=%u) ecx=0x%x\n",
               (UINT64)Eax, (UINT64)Ebx, (UINT64)((Ebx >> 24) & 0xFF), (UINT64)Ecx));
     }
   }

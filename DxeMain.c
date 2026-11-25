@@ -902,7 +902,7 @@ GuestModeSelfTest (
     // Hypervisor leaf through the exit path (library function form).
     //
     AsmCpuid (0x40000000, &T, &Eb, &Ec, &Ed);
-    if (T == 0x40000001u && Eb == 0x5A69615Au) {
+    if (T == 0x40000001u && Eb == 0x4B4D564Bu) {
       DEBUG ((DEBUG_INFO, "[Sse42Hv] guest CPUID hypervisor leaf OK\n"));
       Pass++;
     } else {
@@ -2127,7 +2127,7 @@ Sse42HvDxeEntry (
   if (EFI_ERROR (Status)) {
     //
     // DEBUG_INFO (not DEBUG_WARN): the firmware's BaseDebugLibSerialPort
-    // mask is 0x80000040 (INFO|ERROR), so a DEBUG_WARN line would be
+    // mask is 0x80400040 (INFO|VERBOSE|ERROR), so a DEBUG_WARN line would be
     // silently suppressed - and "S3 resume support not armed" is exactly
     // the observable signal the regression verifier keys on.
     //

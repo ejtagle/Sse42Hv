@@ -1061,7 +1061,7 @@ VmxInitializeForCpu (
   Ctx->GuestEfer          = AsmReadMsr64 (MSR_IA32_EFER);
   Ctx->GuestStar          = AsmReadMsr64 (MSR_IA32_STAR);
   Ctx->GuestLstar         = AsmReadMsr64 (MSR_IA32_LSTAR);
-  Ctx->GuestCstar         = AsmReadMsr64 (MSR_IA32_CSTAR);
+  Ctx->GuestCstar         = 0;   // IA32_CSTAR is AMD-only; RDMSR would #GP on Intel
   Ctx->GuestFmask         = AsmReadMsr64 (MSR_IA32_FMASK);
   Ctx->GuestSysenterCs    = AsmReadMsr64 (MSR_IA32_SYSENTER_CS);
   Ctx->GuestSysenterEsp   = AsmReadMsr64 (MSR_IA32_SYSENTER_ESP);
@@ -1752,7 +1752,7 @@ VmxSetupVmcsControls (
     UINTN  ReadBack = 0;
     if (AsmVmread (VMCS_CTRL_EXCEPTION_BITMAP, &ReadBack) == 0) {
       DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] VMX: exception bitmap readback=0x%Lx (UD bit should be set: 0x40)\n",
+              "[Sse42Hv] VMX: exception bitmap readback=0x%Lx (armed UD|GP|PF = 0x6040)\n",
               (UINT64)ReadBack));
     } else {
       DEBUG ((DEBUG_ERROR,
@@ -1760,19 +1760,6 @@ VmxSetupVmcsControls (
     }
   }
 
-  //
-  // Secondary processor-based controls: enable CPUID exiting so every
-  // guest CPUID traps and we can lie about SSE4.2/XSAVE/OSXSAVE/VMX.
-  // (v0.23.0 fix: previously the driver set a bogus BIT10 in the PRIMARY
-  // controls and called it "PROC_CPUID_EXITING" - but bit 10 of primary
-  // is MWAIT_EXITING, and the real CPUID_EXITING lives here in secondary
-  // bit 0.  Without ACTIVATE_SECONDARY in primary and SEC_CPUID_EXITING
-  // here, CPUID ran natively and the guest saw VMX visible.)
-  //
-  // We do NOT enable EPT / VPID / unrestricted guest (would require
-  // substantial additional setup and aren't needed for the #UD
-  // interception model this driver uses).
-  //
   //
   // FIX (audit #4): CPUID exits unconditionally on Intel; there is no
   // "CPUID exiting" control.  Secondary bit 0 is "virtualize APIC

@@ -325,43 +325,43 @@ Sse42HvMadtExposeX2Apic (
     if (Type == MADT_TYPE_LAPIC && Len >= MADT_LAPIC_LEN) {
       //
       // Type 0 layout: type, len, ACPI Processor ID(1), APIC ID(1), flags(4).
-      // Type 9 layout: type, len, reserved(2), ACPI Processor UID(4),
-      //                x2APIC ID(4), flags(4).
+      // Type 9 layout (ACPI 6.x): type, len, reserved(2),
+      //                ACPI Processor UID(4) @4, x2APIC ID(4) @8, flags(4) @12.
       //
         NewTable[Dst + 0] = MADT_TYPE_LX2APIC;
         NewTable[Dst + 1] = MADT_LX2APIC_LEN;
         NewTable[Dst + 2] = 0;
         NewTable[Dst + 3] = 0;
         //
-        // ACPICA layout: reserved[2], X2ApicId(4) @4, Flags(4) @8, Uid(4) @12.
         // The source is a type-0 Local APIC record: ACPI processor ID @2,
-        // APIC ID @3, flags (dword) @4.
+        // APIC ID @3, flags (dword) @4.  Zero-extend the two one-byte IDs
+        // into the 32-bit UID and x2APIC ID fields.
         //
-        *(UINT32 *)(NewTable + Dst + 4)  = Madt[Src + 3];              // X2ApicId
-        *(UINT32 *)(NewTable + Dst + 8)  = *(UINT32 *)(Madt + Src + 4); // Flags
-        *(UINT32 *)(NewTable + Dst + 12) = Madt[Src + 2];              // Uid
+        *(UINT32 *)(NewTable + Dst + 4)  = Madt[Src + 2];              // ACPI Processor UID
+        *(UINT32 *)(NewTable + Dst + 8)  = Madt[Src + 3];              // x2APIC ID
+        *(UINT32 *)(NewTable + Dst + 12) = *(UINT32 *)(Madt + Src + 4); // Flags
         ConvertedCount++;
         Dst += MADT_LX2APIC_LEN;
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
       //
       // Type 4: type, len, ACPI Processor ID(1), flags(2), LINT#(1).
-      // Type 10: type, len, reserved(2), ACPI Processor UID(4), flags(2), LINT#(1).
+      // Type 10 layout (ACPI 6.x): type, len, reserved(2), ACPI Processor
+      // UID(4) @4, flags(2) @8, LINT#(1) @10, reserved(1) @11.
       //
         NewTable[Dst + 0] = MADT_TYPE_LX2APIC_NMI;
         NewTable[Dst + 1] = MADT_LX2APIC_NMI_LEN;
+        NewTable[Dst + 2] = 0;   // Reserved
+        NewTable[Dst + 3] = 0;   // Reserved
         //
-        // ACPICA layout: Flags(2) @2, Uid(4) @4, Lint(1) @8, reserved[3].
         // Source is a type-4 Local APIC NMI: ACPI processor ID @2,
         // flags(2) @3, LINT# @5.  A type-4 wildcard UID 0xFF becomes the
         // 32-bit wildcard 0xFFFFFFFF in type 10.
         //
-        *(UINT16 *)(NewTable + Dst + 2) = *(UINT16 *)(Madt + Src + 3);   // Flags
         *(UINT32 *)(NewTable + Dst + 4) =
           (Madt[Src + 2] == 0xFF) ? 0xFFFFFFFFU : (UINT32)Madt[Src + 2]; // Uid
-        NewTable[Dst + 8]  = Madt[Src + 5];                              // Lint
-        NewTable[Dst + 9]  = 0;
-        NewTable[Dst + 10] = 0;
-        NewTable[Dst + 11] = 0;
+        *(UINT16 *)(NewTable + Dst + 8) = *(UINT16 *)(Madt + Src + 3);   // Flags
+        NewTable[Dst + 10] = Madt[Src + 5];                              // Lint
+        NewTable[Dst + 11] = 0;                                          // Reserved
         ConvertedCount++;
         Dst += MADT_LX2APIC_NMI_LEN;
     } else if (Type == MADT_TYPE_LAPIC_OVR) {

@@ -5431,6 +5431,19 @@ SipiEmulateAndLaunch (
               CpuIndex, Vm86Status));
       return ExitActionHalt;
     }
+
+    //
+    // Keep the C-side shadow authoritative (same as the protected-mode path).
+    // SipiSetupVm86Guest programmed RIP=0/RSP=0xFFFE/RFLAGS=0x20002 into the
+    // VMCS; the dispatcher's universal write-back would otherwise overwrite
+    // them with the AP's stale pre-INIT shadow (RFLAGS.VM would be cleared).
+    // Clear WaitForSipi so a second SIPI is the architectural no-op.
+    //
+    gVmxContext[CpuIndex].WaitForSipi = FALSE;
+    gVmxContext[CpuIndex].SipiVector  = SipiVector;
+    gGuestCurrent->OrigRip    = 0;
+    gGuestCurrent->OrigRsp    = 0xFFFE;
+    gGuestCurrent->OrigRflags = 0x20002;
     return ExitActionResume;
   }
 #endif
@@ -5503,13 +5516,14 @@ SipiEmulateAndLaunch (
   Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
   Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
   //
-  // Do NOT OR in CR0_FIXED0.  Its must-be-1 constraint applies to the HOST CR0;
-  // a guest with PE=1 and PG=0 is a legal VM-entry without unrestricted guest,
-  // and that is exactly the state a SIPI delivers (the witness stub sets PE
-  // only).  OR-ing fixed-0 forced PG=1 while S.Cr3 was still 0 - the very first
-  // fetch then page-walked a directory at physical 0, faulted, and the AP
-  // triple-faulted (which, with the platform-reset helper, resets the machine
-  // at the first AP start).
+  // Note on CR0_FIXED0: without unrestricted guest (which Wolfdale lacks), the
+  // guest-state consistency check enforces CR0_FIXED0 on the *guest* CR0 exactly
+  // as on the host, so a guest entering with PE=1 and PG=0 would fail VM entry
+  // with invalid guest state.  In practice this path is safe because the AP
+  // trampoline enables paging (long mode requires PG) before the far jump, so
+  // the captured CR0 carries PG=1.  A 32-bit-only stub (PG=0) would instead need
+  // the shadow-paging path: force PG in the live CR0, report the guest's value
+  // in the read shadow, and install the identity CR3.
   //
   // CR0.CD/NW are seeded from the reset value (0x60000010) and are host-owned in
   // the mov-to-CR0 handler, so the guest can never clear them afterwards.  Clear

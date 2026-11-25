@@ -121,7 +121,7 @@
 // write" path, which is the safest single answer.
 //
 //   Spectre / Meltdown / MDS / L1TF
-#define MSR_IA32_SPEC_CTRL                0x00000048   // SDM Vol 4 -35.1; was 0x4E (CORE_CAPABILITIES) - guest IBRS/STIBP writes were silently dropped
+#define MSR_IA32_SPEC_CTRL                0x0000004A   // SDM Vol 4; was 0x4E (CORE_CAPABILITIES)
 #define MSR_IA32_PRED_CMD                 0x00000049
 #define MSR_IA32_ARCH_CAPABILITIES        0x0000010A
 #define MSR_IA32_FLUSH_CMD                0x0000010B
@@ -489,7 +489,7 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
   { MSR_IA32_FEATURE_CONTROL,   "FEATURE_CONTROL",   TRUE  }, // D7: guest cannot lock VMX
   { MSR_IA32_MCG_STATUS,        "MCG_STATUS",        TRUE  }, // D10: hardware-owned
   { MSR_IA32_MCG_CTRL,          "MCG_CTRL",          TRUE  }, // K5: read-only (host-owned)
-    { MSR_IA32_APIC_BASE,       "APIC_BASE",         TRUE  }, // trap both ways: the x2APIC gate must be virtualised
+    { MSR_IA32_APIC_BASE,       "APIC_BASE",         FALSE }, // route through ApicSetBaseMsr: the x2APIC gate must be virtualised
 };
 
 //
@@ -924,7 +924,9 @@ MsrIsPlausiblyPresent (
   //     - 0x200..0x2FF (MTRR variable/fixed + DEF_TYPE + PAT 0x277)
   //     - 0x300..0x311 (PERF_FIXED_CTR*/CTRL - present on Wolfdale)
   //     - 0x38F (PERF_GLOBAL_CTRL)
-  //     - 0x480..0x490 (VMX capability MSRs - present on any VT-x host)
+  //     - 0x480..0x48A (baseline VMX capability MSRs - present on any VT-x host;
+  //       0x48B secondary / 0x48C EPT-VPID / 0x48D-0x490 TRUE controls are
+  //       Nehalem+ and absent on Wolfdale)
   //     - 0x600..0x6FF (LBR / DEBUGCTL-aux - present, benign)
   //     - 0xC0000080..0xC0000102 (EFER..KERNEL_GS_BASE)
   //
@@ -936,7 +938,7 @@ MsrIsPlausiblyPresent (
       (Msr >= 0x200u && Msr <= 0x2FFu) ||
       (Msr >= 0x300u && Msr <= 0x311u) ||
       Msr == 0x38F ||
-      (Msr >= 0x480u && Msr <= 0x490u) ||
+      (Msr >= 0x480u && Msr <= 0x48Au) ||   // baseline VMX capability MSRs (present on Wolfdale; 0x48B+ secondary/EPT/TRUE are Nehalem+)
       (Msr >= 0x600u && Msr <= 0x6FFu) ||
       (Msr >= 0xC0000080u && Msr <= 0xC0000102u)) {
     return TRUE;
@@ -969,7 +971,7 @@ HandleMsrRead (
   UINTN              CpuIndex;
   UINT8              *Bitmap;
 
-  Msr = gGuestCurrent->Rcx;
+  Msr = (UINT32)gGuestCurrent->Rcx;   // RDMSR consults ECX only
 
   //
   // Resolve this CPU's MSR bitmap.  gGuestCurrent only carries GPR /
@@ -1128,7 +1130,7 @@ HandleMsrWrite (
   UINTN              InsnLen;
   UINTN              CpuIndex;
 
-  Msr   = gGuestCurrent->Rcx;
+  Msr   = (UINT32)gGuestCurrent->Rcx;   // WRMSR consults ECX only
   Value = ((UINT64)gGuestCurrent->Rdx << 32) |
           ((UINT64)gGuestCurrent->Rax & 0xFFFFFFFFul);
 

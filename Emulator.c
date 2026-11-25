@@ -454,11 +454,9 @@ X86SetXmm (
 
 //
 // Compute the effective guest linear address of a memory operand.
-// IMPORTANT: the return value is still a guest linear address.  This
-// code currently dereferences it as a host pointer in some handlers;
-// that is only valid while guest and host mappings happen to coincide.
-// A guest page-table walker and host physical mapping layer are still
-// required before arbitrary Windows page tables are safe.
+// The returned value is a guest linear address; handlers must access guest
+// memory through the walker-based helpers (GUEST_MEM_READ / EmulatorReadGuestMemory),
+// never as a host pointer, so arbitrary guest page tables are safe.
 //
 // Segment overrides: in 64-bit long mode only FS (0x64) and GS (0x65)
 // have non-zero segment bases - CS/DS/ES/SS bases are forced to 0 by
@@ -816,17 +814,27 @@ EmuPopcnt (
   Src = 0;
   if (In->Mod == 3) {
     Src = X86GetGpr64 ((X86_GPR)In->Rm);
+  } else if (In->Rex & REX_W) {
+    GUEST_MEM_READ (In->MemAddr, &Src, sizeof (UINT64));
+  } else if (In->Legacy.Has66) {
+    UINT16  Src16 = 0;
+    GUEST_MEM_READ (In->MemAddr, &Src16, sizeof (Src16));
+    Src = Src16;
   } else {
-    if (In->Rex & REX_W) {
-      GUEST_MEM_READ (In->MemAddr, &Src, sizeof (Src));
-    } else {
-      GUEST_MEM_READ (In->MemAddr, &Src, sizeof (UINT32));
-    }
+    GUEST_MEM_READ (In->MemAddr, &Src, sizeof (UINT32));
   }
 
   if (In->Rex & REX_W) {
     Cnt = Popcnt64 (Src);
     X86SetGpr64 ((X86_GPR)In->Reg, Cnt);
+  } else if (In->Legacy.Has66) {
+    //
+    // POPCNT r16, r/m16 (66 F3 0F B8): count only the 16 source bits and write
+    // the low 16 bits, preserving the destination's upper bits (as other r16
+    // forms do).  Previously this ran as the 32-bit form.
+    //
+    Cnt = Popcnt32 ((UINT32)(Src & 0xFFFF));
+    X86SetGpr16 ((X86_GPR)In->Reg, (UINT16)Cnt);
   } else {
     Cnt = Popcnt32 ((UINT32)Src);
     X86SetGpr32 ((X86_GPR)In->Reg, (UINT32)Cnt);
@@ -879,7 +887,19 @@ EmuCrc32 (
     // r/m8.  The byte may be in a register (low byte) or memory.
     //
     if (In->Mod == 3) {
-      Src8 = X86GetGpr8 ((X86_GPR)In->Rm, FALSE);
+      if ((In->Rex & REX_B) != 0) {
+        //
+        // REX.B: rm 4-7 encode SPL/BPL/SIL/DIL (low bytes of RSP/RBP/RSI/RDI).
+        // The decoder has OR-ed bit 3 into Rm, so mask it back off and read the
+        // low byte of the base register.
+        //
+        Src8 = (UINT8)X86GetGpr64 ((X86_GPR)(In->Rm & 7));
+      } else {
+        //
+        // No REX: rm 4-7 encode AH/CH/DH/BH (high bytes of RAX/RCX/RDX/RBX).
+        //
+        Src8 = X86GetGpr8 ((X86_GPR)In->Rm, (BOOLEAN)((In->Rm & 7) >= 4));
+      }
     } else {
       GUEST_MEM_READ (In->MemAddr, &Src8, sizeof (Src8));
     }
@@ -1292,7 +1312,7 @@ PcmpxstrCompute (
   UINTN   LanesA, LanesB;
   UINT16  IntRes1;
   UINT8   Op = Imm & 0x3;
-  UINT8   Pol = (Imm >> 4) & 0x3;
+  UINT8   Pol = (Imm >> 2) & 0x3;   // imm8[3:2] = polarity
   //
   // Determine the number of valid lanes in A and B.  For the *I
   // variants the length is found by scanning for the first 0 byte;
@@ -1328,10 +1348,10 @@ PcmpxstrCompute (
 
   IntRes1 = 0;
   switch (Op) {
-    case 0: // "equal any": bit j of IntRes1 = OR over i of (A[i] == B[j])
-      for (UINTN j = 0; j < LanesB; j++) {
-        for (UINTN i = 0; i < LanesA; i++) {
-          if (A[i] == B[j]) { IntRes1 |= (UINT16)(1u << j); break; }
+    case 0: // "equal any": bit j of IntRes1 = OR over i of (A[j] == B[i]); j indexes A
+      for (UINTN j = 0; j < LanesA; j++) {
+        for (UINTN i = 0; i < LanesB; i++) {
+          if (A[j] == B[i]) { IntRes1 |= (UINT16)(1u << j); break; }
         }
       }
       break;
@@ -1362,24 +1382,22 @@ PcmpxstrCompute (
   }
 
   //
-  // Polarity (imm8[5:4]).  Only "positive" and "negative" are commonly
-  // used.  Implement all four per SDM table.
+  // Polarity (imm8[3:2]).  The IntRes2 valid-lane mask follows the result-index
+  // operand: A for ops 0-2 (equal-any/ranges/equal-each index A), B for op 3
+  // (equal-ordered indexes B).  This is distinct from the ZF flag, which always
+  // reflects whether B was shorter than the full lane width.
   //
+  UINTN   ResultLanes = (Op == 3) ? LanesB : LanesA;
+  UINT16  ResultMask  = (UINT16)((1u << ResultLanes) - 1u);
   switch (Pol) {
-    case 0: break;                       // positive
-    case 1:                               // negative
-      IntRes1 = (UINT16)~IntRes1 & ((UINT16)((1u << LanesB) - 1u));
-      break;
-    case 2:                               // masked positive
-      IntRes1 = IntRes1 & ((1u << LanesB) - 1u);
-      break;
-    case 3:                               // masked negative
-      IntRes1 = (UINT16)(~IntRes1 & ((1u << LanesB) - 1u));
-      break;
+    case 0: break;                                       // positive
+    case 1: IntRes1 = (UINT16)~IntRes1 & ResultMask; break;   // negative
+    case 2: IntRes1 = IntRes1 & ResultMask; break;            // masked positive
+    case 3: IntRes1 = (UINT16)(~IntRes1 & ResultMask); break; // masked negative
   }
 
   *IntRes1Out = IntRes1;
-  *ValidLanesOut = (UINT16)((1u << LanesB) - 1u);
+  *ValidLanesOut = (UINT16)((1u << LanesB) - 1u);   // B's lanes, for the ZF flag
 }
 
 STATIC
@@ -1405,6 +1423,13 @@ EmuPcmpxstr (
   ExplicitLength = (Opcode == 0x60) || (Opcode == 0x61);
 
   Imm = (UINT8)In->Imm;
+  if ((Imm >> 6) & 1) {
+    //
+    // Word form (imm8[6]=1) is not implemented: reject rather than silently
+    // computing byte semantics on word data.
+    //
+    return EFI_UNSUPPORTED;
+  }
   X86GetXmm (In->Reg, A);
   if (In->Mod == 3) {
     X86GetXmm (In->Rm, B);
@@ -1415,39 +1440,39 @@ EmuPcmpxstr (
   PcmpxstrCompute (A, B, Imm, ExplicitLength, &IntRes1, &Valid);
 
   //
-  // Output selection (imm8[6]).  0 = index, 1 = bitmask.
+  // Output selection (imm8[5:4]): 00 = least index, 01 = most index,
+  // 10 = bit mask, 11 = index + bit mask.  The opcode also decides the
+  // destination: *M (0x60/0x62) writes the mask to XMM0, *I (0x61/0x63)
+  // writes the index to ECX.  imm8[5] set requests the mask output as well
+  // (index+mask), which the *M forms expand to per-lane bytes.
   //
-  if ((Imm >> 6) & 1) {
+  UINT8    OutSel = (Imm >> 4) & 0x3;
+  BOOLEAN  IsIndex = (Opcode == 0x61) || (Opcode == 0x63);
+  BOOLEAN  IsMask  = (Opcode == 0x60) || (Opcode == 0x62);
+
+  if (IsMask || ((OutSel >> 1) & 1)) {
     //
-    // Bitmask form (the *M variants).  Place IntRes1 in the low 16 bits
-    // of XMM0 (the destination for *M is XMM0).
+    // Bitmask form: expand IntRes1 to per-lane bytes (0xFF set / 0x00 clear).
     //
     UINT8  Out[16];
-    ZeroMem (Out, 16);
-    CopyMem (Out, &IntRes1, 2);
+    for (UINTN j = 0; j < 16; j++) {
+      Out[j] = (IntRes1 & (1u << j)) ? 0xFF : 0x00;
+    }
     X86SetXmm (0, Out);
-  } else {
-    //
-    // Index form (the *I variants).  ECX = the index of the least
-    // significant set bit if the operation was "equal any"/"equal each"
-    // (i.e. find-first-match), or the most significant set bit if the
-    // operation was "ranges"/"equal ordered".  If IntRes1 == 0, ECX is
-    // set to LanesB.
-    //
+  }
+
+  if (IsIndex || ((OutSel >> 1) & 1)) {
     UINT32  Index;
     if (IntRes1 == 0) {
       Index = 16;
+    } else if ((OutSel & 1) == 0) {
+      // least significant set bit
+      Index = 0;
+      while (((IntRes1 >> Index) & 1) == 0) Index++;
     } else {
-      UINT8  Op = Imm & 0x3;
-      if (Op == 0 || Op == 2) {
-        // least significant set bit
-        Index = 0;
-        while (((IntRes1 >> Index) & 1) == 0) Index++;
-      } else {
-        // most significant set bit
-        Index = 15;
-        while (((IntRes1 >> Index) & 1) == 0) Index--;
-      }
+      // most significant set bit
+      Index = 15;
+      while (((IntRes1 >> Index) & 1) == 0) Index--;
     }
     X86SetGpr32 (REG_RCX, Index);
   }

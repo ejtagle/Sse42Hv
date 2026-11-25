@@ -147,24 +147,28 @@ STATIC CONST UINT8  mKatExpected_PCLMUL_hi_hi[] = {
   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
 };
 
-// PCMPISTRI equal-any imm=0: index = position of first match in B
-// 'hello' vs 'world' - 'l' is at position 3 in 'world' (chars 'w','o','r','l','d')
-// Imm=0: equal-any, find LSB set.  For A=[h,e,l,l,o] B=[w,o,r,l,d]:
-//   B[0]='w' in A? no
-//   B[1]='o' in A? yes -> bit 1 set
-//   B[2]='r' in A? no
-//   B[3]='l' in A? yes -> bit 3 set
-//   B[4]='d' in A? no
-//   IntRes1 = 0b01010 = 0x0A; LSB set = bit 1 -> index = 1
-#define  mKatExpected_PCMPISTRI_idx   1U
+// PCMPISTRI equal-any imm=0: index = position of first match in A
+// 'hello' vs 'world' - A=[h,e,l,l,o] B=[w,o,r,l,d]
+// Imm=0: equal-any, find LSB set.  Equal-any sets bit j when A[j] is in B:
+//   A[0]='h' in B? no
+//   A[1]='e' in B? no
+//   A[2]='l' in B? yes -> bit 2 set
+//   A[3]='l' in B? yes -> bit 3 set
+//   A[4]='o' in B? yes -> bit 4 set
+//   IntRes1 = 0b11100 = 0x1C; LSB set = bit 2 -> index = 2
+#define  mKatExpected_PCMPISTRI_idx   2U
 
-// PCMPISTRM equal-any imm=0x40: bitmask = IntRes1
+// PCMPISTRM equal-any imm=0x20: bitmask = IntRes1 expanded to per-lane bytes
 // 'abc' vs 'axc' - A=[a,b,c], B=[a,x,c]
-//   B[0]='a' in A? yes -> bit 0
-//   B[1]='x' in A? no
-//   B[2]='c' in A? yes -> bit 2
-//   IntRes1 = 0b101 = 0x05
+//   A[0]='a' in B? yes -> bit 0
+//   A[1]='b' in B? no
+//   A[2]='c' in B? yes -> bit 2
+//   IntRes1 = 0b101 = 0x05 -> XMM0 = {0xFF, 0x00, 0xFF, 0x00, ...}
 #define  mKatExpected_PCMPISTRM_mask 0x0005U
+STATIC CONST UINT8  mKatExpected_PCMPISTRM_xmm[] = {
+  0xFF,0x00,0xFF,0x00,0x00,0x00,0x00,0x00,
+  0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+};
 
 //
 // Helper: compare 16-byte XMM register against an expected byte array.
@@ -858,10 +862,9 @@ KatPcmpistrm (
   X86SetXmm (1, B);
   KAT_RUN (PCMPISTRM_equal_any);
   X86GetXmm (0, Got);
-  if (Got[0] != (mKatExpected_PCMPISTRM_mask & 0xFF) ||
-      Got[1] != ((mKatExpected_PCMPISTRM_mask >> 8) & 0xFF)) {
-    KAT_FAIL (PCMPISTRM_equal_any, "xmm0=%02x%02x expected %04x",
-              Got[0], Got[1], mKatExpected_PCMPISTRM_mask);
+  if (CompareMem (Got, mKatExpected_PCMPISTRM_xmm, 16) != 0) {
+    KAT_FAIL (PCMPISTRM_equal_any, "xmm0=%02x%02x%02x%02x expected expanded mask",
+              Got[0], Got[1], Got[2], Got[3]);
     return;
   }
   KAT_PASS (PCMPISTRM_equal_any);
@@ -869,14 +872,13 @@ KatPcmpistrm (
 
 //
 // PCMPESTRI xmm1, xmm2, imm8 - the explicit-length variant of PCMPISTRI.
-// Lengths come from XMM0 (byte0 = len(A), byte8 = len(B)).  We set:
-//   XMM0 = {05, 00, ..., 05, 00, ...}  (len A=5 at byte0, len B=5 at byte8)
+// Lengths come from EAX (len A) and EDX (len B).  We set:
+//   EAX = 5, EDX = 5
 //   XMM1 = "hello" + zeros   (A - In->Reg=1)
 //   XMM2 = "world" + zeros   (B - In->Rm=2)
 //   imm8 = 0x00 (byte, unsigned, equal-any, positive polarity, index)
-// Reference (scripts/pcmpestri_reference.py): equal-any sets IntRes1 bit j
-// if B[j] appears in A.  B[1]='o' is the first char in B that appears in A
-// (A[4]='o') -> bit1 set -> LSB index = 1 -> ECX = 1.
+// Equal-any sets IntRes1 bit j when A[j] appears in B.  A[2]='l' is the
+// first char of A that appears in B -> bit2 set -> LSB index = 2 -> ECX = 2.
 //
 STATIC
 VOID
@@ -901,9 +903,9 @@ KatPcmpestri (
   X86SetXmm (1, A);
   X86SetXmm (2, B);
   KAT_RUN (PCMPESTRI_equal_any);
-  // Expected ECX = 1 (B[1]='o' is first B char present in A="hello")
-  if (gGuestCurrent->Rcx != 1U) {
-    KAT_FAIL (PCMPESTRI_equal_any, "rcx=0x%lx expected 1",
+  // Expected ECX = 2 (A[2]='l' is the first char of A present in B="world")
+  if (gGuestCurrent->Rcx != 2U) {
+    KAT_FAIL (PCMPESTRI_equal_any, "rcx=0x%lx expected 2",
               gGuestCurrent->Rcx);
     return;
   }

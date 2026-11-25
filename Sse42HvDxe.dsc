@@ -98,8 +98,8 @@
 
   # v13: the arming point is now decided at RUNTIME by Sse42HvDetectCloverEfi()
   # (DxeMain.c), not by a compile-time PCD.  A single binary covers both targets:
-  #   - OVMF / real UEFI        -> arm at ReadyToBoot
-  #   - CloverEFI / unknown     -> defer to ExitBootServices
+  #   - OVMF / real UEFI / unknown (NULL vendor) -> mCloverEfi=FALSE, arm at ReadyToBoot
+  #   - CloverEFI (detected vendor)              -> mCloverEfi=TRUE,  defer to ExitBootServices
   # The two PCDs below are retained only for reference and are no longer read.
   gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|FALSE
   gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE
