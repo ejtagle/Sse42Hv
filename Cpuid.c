@@ -91,9 +91,9 @@
 //   ECX = "Hyp0" -> 0x30707948
 //   EDX = "0000" -> 0x30303030
 //
-#define HV_VENDOR_EBX  0x5A69615Au    // "ZaiZ"
-#define HV_VENDOR_ECX  0x30707948u    // "Hyp0"
-#define HV_VENDOR_EDX  0x30303030u    // "0000"
+#define HV_VENDOR_EBX  0x4B4D564Bu    // "KVMK"
+#define HV_VENDOR_ECX  0x564B4D56u    // "VMKV"
+#define HV_VENDOR_EDX  0x0000004Du    // "M\0\0\0"
 
 //
 // TRUE if the host implements CPUID leaf 7 (structured extended features).
@@ -314,7 +314,7 @@ CpuidHandle (
           Ecx = HV_VENDOR_ECX;
           Edx = HV_VENDOR_EDX;
         } else if (Leaf == CPUID_HYPERVISOR_LEAF_BASE + 1) {
-          Eax = 1;     // hypervisor interface version
+          Eax = 0;     // KVM feature bits: advertise none (no PV clocksource/IPI)
           Ebx = 0;
           Ecx = 0;
           Edx = 0;
