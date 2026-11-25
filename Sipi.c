@@ -5274,11 +5274,11 @@ SipiSetupVm86Guest (
         EFI_ERROR (VmxWrite (VMCS_GUEST_FS_SELECTOR, 0)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_FS_BASE, 0)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_FS_LIMIT, 0xFFFF)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_FS_ACCESS_RIGHTS, 0x10000)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_FS_ACCESS_RIGHTS, 0x0000F3)) ||   // VM86 needs 0xF3
         EFI_ERROR (VmxWrite (VMCS_GUEST_GS_SELECTOR, 0)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_GS_BASE, 0)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_GS_LIMIT, 0xFFFF)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, 0x10000))) {
+        EFI_ERROR (VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, 0x0000F3))) {    // VM86 needs 0xF3
       return EFI_DEVICE_ERROR;
     }
   }

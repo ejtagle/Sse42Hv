@@ -272,7 +272,7 @@ ApicMsrRead (
   if (Msr == 0x80D) {
     UINT32  LdrApicId;
     AsmCpuid (1, NULL, &LdrApicId, NULL, NULL);
-    *Value = (UINT64)((UINT32)(1u << ((LdrApicId >> 24) & 0x7)) << 24);
+    *Value = (UINT64)((((LdrApicId >> 24) >> 4) << 16) | (UINT32)(1u << ((LdrApicId >> 24) & 0xF)));
     return EFI_SUCCESS;
   }
   if (Msr == 0x830) {                          // ICR is 64-bit

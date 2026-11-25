@@ -166,7 +166,8 @@ HandleVm86Privileged (
   // silent halt with no diagnostic.
   //
   if ((B0 >= 0xE4 && B0 <= 0xE7) || (B0 >= 0xEC && B0 <= 0xEF)) {
-    UINTN  IoLen = ((B0 & 0x01) != 0) ? 2 : 1;
+    // E4-E7 take an imm8 port (2 bytes); EC-EF use DX (1 byte).
+    UINTN  IoLen = (B0 <= 0xE7) ? 2 : 1;
     DEBUG ((DEBUG_WARN,
             "[Sse42Hv] VM86: IN/OUT opcode 0x%x at rip=0x%lx skipped (no I/O in the stub)\\n",
             (UINT64)B0, (UINT64)Rip));
@@ -1381,7 +1382,7 @@ HandleCrAccess (
       if (AccessType == 2) {
         CurGuestCr0 &= ~BIT3;
       } else {
-        CurGuestCr0 = (CurGuestCr0 & ~(UINT64)0xF) | (X86GetGpr64 ((X86_GPR)SrcReg) & 0xF);
+        CurGuestCr0 = (CurGuestCr0 & ~(UINT64)0xF) | (Shadow0 & 0xF);   // LMSW: same value as the shadow
       }
       VmxWrite (VMCS_GUEST_CR0, CurGuestCr0);
     }

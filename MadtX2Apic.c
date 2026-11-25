@@ -27,7 +27,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
-#define MADT_REWRITE_TEST  0   // 0 = leave the firmware MADT alone (debug)
+#define MADT_REWRITE_TEST  1   // 0 = leave the firmware MADT alone (debug)
 #define MADT_SIG            0x43495041u   /* "APIC" little-endian */
 #define RSDP_SIG_0          0x52          /* 'R' */
 #define ACPI_HDR_SIZE       36u
