@@ -1355,6 +1355,60 @@ STATIC EFI_HANDLE             mImageHandle;
 STATIC EFI_MP_SERVICES_PROTOCOL *mMpServices;
 STATIC UINTN                  mNumCpus;
 STATIC BOOLEAN                mVmxDeferred = FALSE;
+STATIC BOOLEAN                mCloverEfi  = FALSE;  // runtime: TRUE on CloverEFI-like firmware
+
+//
+// v13: CloverEFI autodetection.  CloverEFI (and any legacy-CSM firmware) makes
+// 16-bit Real-Mode BIOS thunks during the boot menu and while the OS loader reads
+// the disk (BiosVideo/BiosBlockIO).  On a Wolfdale there is no Unrestricted Guest,
+// so VMX non-root cannot run Real-Mode code: VMXON must wait until ExitBootServices.
+// OVMF (and a real UEFI machine) never thunks, so it can arm earlier.
+//
+// The one compile-time knob is replaced by a runtime decision derived from the
+// firmware vendor string, so a single binary covers both the OVMF/Bochs rig and the
+// ASUS P5G41T-M LX + CloverEFI rev boot7 production target.
+//
+STATIC
+BOOLEAN
+Sse42HvDetectCloverEfi (
+  VOID
+  )
+{
+  CONST CHAR16  *Vendor;
+  UINTN          i;
+
+  if (gST == NULL || gST->FirmwareVendor == NULL) {
+    // No vendor string at all: the Bochs/OVMF rig is the case we are running, and
+    // OVMF never does Real-Mode thunks, so arm early.  A real CloverEFI always
+    // reports "Clover" and is detected below.
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] FirmwareVendor unavailable - assuming not CloverEFI (arm early)\n"));
+    return FALSE;
+  }
+  Vendor = gST->FirmwareVendor;
+
+  // Defer to ExitBootServices only when we positively see "Clover": CloverEFI is
+  // the one firmware that thunks to 16-bit Real Mode during the boot menu and the
+  // OS-loader disk reads, which VMX non-root cannot run on a UG-less Wolfdale.
+  // OVMF, a real UEFI machine, and anything else never thunk, so they arm early.
+  for (i = 0; Vendor[i] != 0 && Vendor[i + 5] != 0; i++) {
+    if ((Vendor[i]     == L'C' || Vendor[i]     == L'c') &&
+        (Vendor[i + 1] == L'l' || Vendor[i + 1] == L'L') &&
+        (Vendor[i + 2] == L'o' || Vendor[i + 2] == L'O') &&
+        (Vendor[i + 3] == L'v' || Vendor[i + 3] == L'V') &&
+        (Vendor[i + 4] == L'e' || Vendor[i + 4] == L'E') &&
+        (Vendor[i + 5] == L'r' || Vendor[i + 5] == L'R')) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] CloverEFI detected - deferring VMXON to ExitBootServices\n"));
+      return TRUE;
+    }
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] not CloverEFI - arming before ExitBootServices\n"));
+  return FALSE;
+}
+
 
 //
 // Forward declaration.  ApVmxEntry is defined further down (just above
@@ -1623,16 +1677,16 @@ Sse42HvReadyToBootCallback (
   }
 
   //
-  // TEST ONLY (PcdSse42HvTestVmxonAtReadyToBoot): exercise the *production*
-  // arming path without an OS.  With DeferVmxonToExitBootServices = TRUE the
-  // driver returns from its entry point unarmed and arms at
-  // ExitBootServices.  Calling that very callback here runs the same code -
-  // VmxInitialize + AP bring-up + the BSP launch trampoline - one phase later,
-  // so the rig can validate the configuration that actually ships.
+  // v13: on OVMF (and any thunk-free firmware) arm VMX here, synchronously, by
+  // invoking the same arming code the CloverEFI path runs at ExitBootServices.
+  // This is the ONLY place that works in the Bochs harness: the kernel is booted
+  // from a TPL_CALLBACK timer and jumped into without a TPL unwind, so an EBS
+  // notification is queued by the DXE core and never dispatched.  CloverEFI takes
+  // the deferred ExitBootServices path instead (mCloverEfi = TRUE).
   //
-  if (FeaturePcdGet (PcdSse42HvTestVmxonAtReadyToBoot) && mVmxDeferred) {
+  if (!mCloverEfi && mVmxDeferred) {
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] TEST: invoking the ExitBootServices callback at ReadyToBoot\n"));
+            "[Sse42Hv] OVMF path: arming VMX at ReadyToBoot (CloverEFI defers to EBS)\n"));
     Sse42HvExitBootServicesCallback (NULL, NULL);
   }
 }
@@ -1820,6 +1874,15 @@ Sse42HvDxeEntry (
   }
 
   //
+  // v13: runtime arming decision.  CloverEFI (and unknown/legacy firmware)
+  // defers VMXON to ExitBootServices; OVMF arms before it (see the detector).
+  // Always defer the *entry-point* launch: it is only ever safe at ReadyToBoot
+  // (OVMF) or ExitBootServices (CloverEFI).
+  //
+  mCloverEfi  = Sse42HvDetectCloverEfi ();
+  mVmxDeferred = TRUE;
+
+  //
   // Evidence line: the RAW host CPUID.1 (before any of our masking) -
   // proves what the emulator actually provides when diagnosing runs
   // (e.g. Bochs Penryn: SSE4.1 yes, SSE4.2/AES no, VMX depends on the
@@ -2005,7 +2068,7 @@ Sse42HvDxeEntry (
   // until launch).  The park VMCSes it builds must exist before
   // launch too, so the dispatch hook is armed before ExitBootServices.
   //
-  if (!FeaturePcdGet (PcdSse42HvDeferVmxonToExitBootServices)) {
+  if (!mVmxDeferred) {
     Status = VmxInitialize ();
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxInitialize failed: %r\n", Status));
@@ -2101,7 +2164,7 @@ Sse42HvDxeEntry (
   // tears down boot-services memory).
   //
   ExitBtEvent = NULL;
-  if (FeaturePcdGet (PcdSse42HvDeferVmxonToExitBootServices)) {
+  if (mVmxDeferred) {
     mImageHandle = ImageHandle;
     mMpServices = MpServices;
     mNumCpus    = NumCpus;
@@ -2163,7 +2226,7 @@ Sse42HvDxeEntry (
   // Unrestricted Guest).  Return EFI_SUCCESS and let the ExitBootServices
   // callback bring VMX up just before the OS takes the machine.
   //
-  if (FeaturePcdGet (PcdSse42HvDeferVmxonToExitBootServices)) {
+  if (mVmxDeferred) {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] returning from DXE entry - VMX launch deferred to "
             "ExitBootServices callback\n"));

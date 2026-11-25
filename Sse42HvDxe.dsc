@@ -96,19 +96,13 @@
   # cycle under Bochs has been observed.
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE
 
-  # v0.24.0 - CloverEFI deployment target.  Build with this set to TRUE
-  # for the ASUS P5G41T-M LX + CloverEFI rev boot7 + Wolfdale production
-  # deployment (VMXON deferred to ExitBootServices so Real-Mode BIOS
-  # thunks don't fail VM-entry on a UG-less CPU).  Default FALSE keeps
-  # the OVMF-on-Bochs smoke-test path unchanged.
-  gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|TRUE
-
-  # v13: the Bochs harness boots the kernel from a TPL_CALLBACK timer and jumps
-  # straight into it after ExitBootServices, so EDK2's queued EBS notifications
-  # never dispatch and the deferred-VMXON callback would never run (the guest
-  # booted bare metal).  Arm VMX at ReadyToBoot instead by invoking the very same
-  # callback directly - this exercises the production arming path one phase early.
-  gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|TRUE
+  # v13: the arming point is now decided at RUNTIME by Sse42HvDetectCloverEfi()
+  # (DxeMain.c), not by a compile-time PCD.  A single binary covers both targets:
+  #   - OVMF / real UEFI        -> arm at ReadyToBoot
+  #   - CloverEFI / unknown     -> defer to ExitBootServices
+  # The two PCDs below are retained only for reference and are no longer read.
+  gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|FALSE
+  gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE
 
 [Components]
   Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf
