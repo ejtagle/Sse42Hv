@@ -24,7 +24,7 @@
 // stub's 16-bit instructions natively and only the privileged transitions
 // (lgdt/lidt/mov cr0/int) come back to us as exceptions.
 //
-#define SSE42HV_SIPI_VM86      0   // off by default: the VM86 state needs the fixes listed in docs/
+#define SSE42HV_SIPI_VM86      1   // off by default: the VM86 state needs the fixes listed in docs/
 #include <Protocol/MpService.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include "Vmx.h"
