@@ -688,6 +688,8 @@ HandleExternalInterrupt (
 
   if (VmxRead (VMCS_RO_EXIT_INTERRUPT_INFO, &ExitIntrInfo) != EFI_SUCCESS ||
       (ExitIntrInfo & VM_EXIT_INTR_VALID) == 0) {
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] ext-intr raw info=0x%lx (valid=%u vector=%u)\\n",
+          (UINT64)ExitIntrInfo, (UINT64)((ExitIntrInfo >> 31) & 1), (UINT64)(ExitIntrInfo & 0xFF)));
     return ExitActionResume;
   }
 
@@ -737,6 +739,8 @@ HandleInterruptWindow (
   }
 
   if (VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] window pending info=0x%lx (valid=%u)\\n",
+            (UINT64)PendingInfo, (UINT64)((PendingInfo >> 31) & 1)));
     if (GuestCanAcceptInterrupt ()) {
       mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, PendingInfo & 0x80000FFF);
