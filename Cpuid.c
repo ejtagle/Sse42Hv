@@ -363,6 +363,19 @@ CpuidHandle (
   // Write results back to the guest GPR state.  The trampoline will
   // restore these into the physical registers before VMRESUME.
   //
+  //
+  // v13 diagnostic: log leaf 1 results to see the APIC ID the guest receives.
+  //
+  if (Leaf == 1) {
+    static UINTN  Diag = 0;
+    if (Diag < 16) {
+      Diag++;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] CPUID.1 -> eax=0x%x ebx=0x%x (apicid=%u) ecx=0x%x\\n",
+              (UINT64)Eax, (UINT64)Ebx, (UINT64)((Ebx >> 24) & 0xFF), (UINT64)Ecx));
+    }
+  }
+
   gGuestCurrent->Rax = Eax;
   gGuestCurrent->Rbx = Ebx;
   gGuestCurrent->Rcx = Ecx;
