@@ -1070,6 +1070,16 @@ VmxHostPrepare (
     UINT64  VmxMisc = AsmReadMsr64 (MSR_IA32_VMX_MISC);
     gVmxHostBlock.VmxMiscWaitForSipiSupported = (BOOLEAN)((VmxMisc & BIT8) != 0);
   }
+  //
+  // TEST OVERRIDE: force the Wolfdale behaviour.  The real Penryn/Wolfdale MSR
+  // IA32_VMX_MISC has bit 8 clear (no WaitForSipiActivityStateSupported), so the
+  // AP bring-up MUST go through the software SIPI emulation (SipiEmulateAndLaunch
+  // -> the VM86 path when SSE42HV_SIPI_VM86 is set).  Bochs advertises bit 8 = 1,
+  // which would silently exercise the hardware WAIT_FOR_SIPI activity state and
+  // never touch the VM86 launch we are verifying.  Force it off so this rig
+  // tests the path the real board will actually take.
+  //
+  gVmxHostBlock.VmxMiscWaitForSipiSupported = FALSE;
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] VmxHost: IA32_VMX_MISC=0x%lx bit8 (WAIT_FOR_SIPI) = %d\n",
           (UINT64)AsmReadMsr64 (MSR_IA32_VMX_MISC),

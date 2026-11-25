@@ -70,7 +70,7 @@
   # this, BaseDebugPrintErrorLevelLib's GetDebugPrintErrorLevel returns
   # 0 and ALL DEBUG_INFO output is suppressed (only DEBUG_ERROR shows).
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80400040
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80400042
   gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80400040
 
 [PcdsFeatureFlag]
