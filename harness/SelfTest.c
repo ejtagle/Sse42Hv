@@ -29,7 +29,7 @@
 #include <Protocol/LoadedImage.h>
 #include <Protocol/DevicePath.h>
 
-#define LOADER_BUFFER_SIZE   (40U * 1024U * 1024U)
+#define LOADER_BUFFER_SIZE   (160U * 1024U * 1024U)   // a stripped vmlinux is ~72 MB
 
 #define CONTAINER_MAGIC      0x34455353U     /* "SSE4" */
 
@@ -46,7 +46,7 @@ STATIC EFI_GUID  mInitrdMediaGuid = LINUX_EFI_INITRD_MEDIA_GUID;
 // Kernel command line, passed through either the EFI stub's LoadOptions or the
 // boot protocol's cmd_line_ptr.
 //
-STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200";
+STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 memblock=debug";
 
 //
 // 64-bit -> 32-bit protected mode transition and jump (BootProtocolAsm.S).
@@ -379,6 +379,99 @@ IsElf64 (
   return (BOOLEAN)(Image[0] == 0x7F && Image[1] == 'E' && Image[2] == 'L' &&
                    Image[3] == 'F' && Image[4] == 2 && *(UINT16 *)(Image + 0x3A) == 0x3E);
 }
+//
+// Fill boot_params.e820_table from the EFI memory map.
+//
+// The kernel cannot query the BIOS from long mode, so without this it starts with
+// no usable memory description and its page-table allocator wanders into nonsense
+// physical addresses (we saw init_mem_mapping allocating near 4 TB, which stalls
+// the boot).  e820_table starts at offset 0x2D0 with 20-byte entries and
+// e820_entries at 0x1E8.
+//
+#define BP_E820_ENTRIES   0x1E8
+#define BP_E820_TABLE     0x2D0
+#define BP_E820_MAX       128
+STATIC
+UINT32
+EfiTypeToE820 (
+  IN UINT32  Type
+  )
+{
+  switch (Type) {
+    case EfiConventionalMemory:
+    case EfiLoaderCode:
+    case EfiLoaderData:
+    case EfiBootServicesCode:
+    case EfiBootServicesData:
+    case EfiRuntimeServicesCode:
+    case EfiRuntimeServicesData:
+      return 1;   // usable
+    case EfiACPIReclaimMemory:
+      return 3;   // ACPI reclaimable
+    case EfiACPIMemoryNVS:
+      return 4;   // ACPI NVS
+    default:
+      return 2;   // reserved
+  }
+}
+STATIC
+UINTN
+BuildE820 (
+  IN UINT8  *BootParams
+  )
+{
+  EFI_STATUS             Status;
+  UINTN                  Size = 0;
+  UINTN                  MapKey = 0;
+  UINTN                  DescSize = 0;
+  UINT32                 DescVer = 0;
+  EFI_MEMORY_DESCRIPTOR  *Map = NULL;
+  EFI_MEMORY_DESCRIPTOR  *D;
+  UINTN                  Count;
+  UINTN                  i;
+  UINTN                  Out = 0;
+  Status = gBS->GetMemoryMap (&Size, NULL, &MapKey, &DescSize, &DescVer);
+  if (Status != EFI_BUFFER_TOO_SMALL || DescSize == 0) {
+    return 0;
+  }
+  Size += 8 * DescSize;
+  Status = gBS->AllocatePool (EfiLoaderData, Size, (VOID **)&Map);
+  if (EFI_ERROR (Status)) {
+    return 0;
+  }
+  Status = gBS->GetMemoryMap (&Size, Map, &MapKey, &DescSize, &DescVer);
+  if (EFI_ERROR (Status)) {
+    return 0;
+  }
+  Count = Size / DescSize;
+  for (i = 0; i < Count && Out < BP_E820_MAX; i++) {
+    UINT64  Start;
+    UINT64  Len;
+    UINT8  *E;
+    D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + i * DescSize);
+    if (D->NumberOfPages == 0) {
+      continue;
+    }
+    Start = D->PhysicalStart;
+    Len   = (UINT64)D->NumberOfPages * 4096ULL;
+    if (Start >= 0x100000000ULL) {          // the kernel's e820 is 64-bit, but
+      continue;                             // nothing above 4 GB is usable here
+    }
+    if (Start + Len > 0x100000000ULL) {
+      Len = 0x100000000ULL - Start;
+    }
+    E = BootParams + BP_E820_TABLE + Out * 20;
+    *(UINT64 *)(E + 0)  = Start;
+    *(UINT64 *)(E + 8)  = Len;
+    *(UINT32 *)(E + 16) = EfiTypeToE820 (D->Type);
+    Out++;
+  }
+  *(UINT8 *)(BootParams + BP_E820_ENTRIES) = (UINT8)Out;
+  Serial ("[SELFTEST] e820: ");
+  SerialHex ((UINT64)Out);
+  Serial (" entries from the EFI memory map\r\n");
+  return Out;
+}
 STATIC
 BOOLEAN
 IsBzImage (
@@ -570,6 +663,13 @@ BootBzImage (
   CopyMem ((VOID *)(UINTN)KernelPhys, Image + SetupBytes, KernelBytes);
 
   Serial ("[SELFTEST] bzImage: booting via the 32-bit boot protocol\r\n");
+  //
+  // Fill the kernel's e820 from the firmware map before we leave boot services:
+  // this must happen while GetMemoryMap is still callable, and the map key it
+  // returns is the same one ExitBootServices needs.
+  //
+  BuildE820 (BootParams);
+
   ExitBootServicesNow ();
 
   //
