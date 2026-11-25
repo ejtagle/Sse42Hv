@@ -256,7 +256,7 @@ BootKernel (
 
   Status = gBS->CreateEvent (
                   EVT_TIMER | EVT_NOTIFY_SIGNAL,
-                  TPL_CALLBACK,
+                  TPL_NOTIFY,
                   BootKernelTimerNotify,
                   NULL,
                   &Timer
