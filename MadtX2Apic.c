@@ -397,10 +397,36 @@ Sse42HvMadtExposeX2Apic (
   if (Converted != NULL) {
     *Converted = ConvertedCount;
   }
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] MADT rewritten for x2APIC: %lu type-0 -> type-9, %lu LAPIC-address override dropped, new length 0x%lx\n",
-          (UINT64)ConvertedCount, (UINT64)DroppedCount, (UINT64)Dst));
-  return EFI_SUCCESS;
+    //
+    // Self-check on the table we just built, so a mismatch with the later
+    // Sse42HvMadtVerify (which re-locates through the XSDT) is unambiguous:
+    // any difference points at the repoint, not at the conversion.
+    //
+    {
+      UINTN  Walk   = MADT_ENTRY_START;
+      UINTN  Built9 = 0;
+      UINTN  Built0 = 0;
+
+      while (Walk + 2 <= Dst) {
+        UINTN  E = NewTable[Walk + 1];
+        if (E < 2 || Walk + E > Dst) {
+          break;
+        }
+        if (NewTable[Walk] == MADT_TYPE_LX2APIC) {
+          Built9++;
+        } else if (NewTable[Walk] == MADT_TYPE_LAPIC) {
+          Built0++;
+        }
+        Walk += E;
+      }
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MADT built: %lu type-9, %lu type-0, length 0x%lx\n",
+              (UINT64)Built9, (UINT64)Built0, (UINT64)Dst));
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] MADT rewritten: %lu entries converted (type-0 APIC -> type-9, type-4 NMI -> type-10), %lu LAPIC-address override dropped, new length 0x%lx\n",
+            (UINT64)ConvertedCount, (UINT64)DroppedCount, (UINT64)Dst));
+    return EFI_SUCCESS;
 }
 
 /**
