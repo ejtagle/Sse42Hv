@@ -301,6 +301,29 @@ HandleVm86Privileged (
   //
   // MOV CRn, r32: 0F 22 /r.  This is how the stub leaves VM86 (CR0.PE).
   //
+  //
+  // MOV r32, CRn: 0F 20 /r.  The Windows AP stub reads CR0 (then ORs 0x11)
+  // before it writes it, so this has to work before the write path matters.
+  // Read the architectural value the guest should see: CR0 without the bits we
+  // force internally (VMXE lives in CR4, PG is always 1 here).
+  //
+  if (B0 == 0x0F && B1 == 0x20) {
+    UINT8   RdCr  = (UINT8)((*(volatile UINT8 *)(UINTN)(Lin + 2) >> 3) & 7);
+    UINT8   RdGpr = (UINT8)(*(volatile UINT8 *)(UINTN)(Lin + 2) & 7);
+    UINT64  RdVal = 0;
+
+    if (RdCr == 0) {
+      (VOID)VmxRead (VMCS_CR0_READ_SHADOW, &RdVal);
+    } else if (RdCr == 4) {
+      (VOID)VmxRead (VMCS_CR4_READ_SHADOW, &RdVal);
+    } else {
+      return FALSE;
+    }
+    X86SetGpr64 ((X86_GPR)RdGpr, RdVal);
+    VmxWrite (VMCS_GUEST_RIP, Rip + 3);
+    return TRUE;
+  }
+
   if (B0 == 0x0F && B1 == 0x22) {
     UINT8   CrNum = (UINT8)((*(volatile UINT8 *)(UINTN)(Lin + 2) >> 3) & 7);
     UINT8   Gpr   = (UINT8)(*(volatile UINT8 *)(UINTN)(Lin + 2) & 7);
@@ -322,6 +345,18 @@ HandleVm86Privileged (
         VmxWrite (VMCS_GUEST_RFLAGS, Rflags & ~(UINT64)BIT17);
       }
         //
+        //
+        // The VM86 segments are data types (0xF3) for all six; with RFLAGS.VM
+        // cleared the next entry needs a code type in CS or Bochs rejects it.
+        // The stub far-jumps into the GDT it just loaded, which reloads CS
+        // properly, but this entry has to be legal first.
+        //
+        VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x009B);   // 16-bit code, DPL 0
+        VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x0093);   // data, DPL 0
+        VmxWrite (VMCS_GUEST_DS_ACCESS_RIGHTS, 0x0093);
+        VmxWrite (VMCS_GUEST_ES_ACCESS_RIGHTS, 0x0093);
+        VmxWrite (VMCS_GUEST_FS_ACCESS_RIGHTS, 0x10000);  // unusable
+        VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, 0x10000);
         // Leaving VM86: #GP interception was only needed for the VM86
         // transitions, so drop it on this CPU.  Every other CPU never had it.
         //
@@ -1294,7 +1329,7 @@ HandleCrAccess (
                 gVmxContext[SpCpu].ShadowCr3 = (UINT64)SpCr3;
               }
               gVmxContext[SpCpu].ShadowPaging = TRUE;
-              VmxWrite (VMCS_GUEST_CR3, gVmxHostBlock.Pml4Phys);
+              VmxWrite (VMCS_GUEST_CR3, gVmxHostBlock.Pdpt32Phys != 0 ? gVmxHostBlock.Pdpt32Phys : gVmxHostBlock.Pml4Phys);
               if (VmxRead (VMCS_GUEST_CR4, &SpCr4) == EFI_SUCCESS) {
                 VmxWrite (VMCS_GUEST_CR4, SpCr4 | BIT5);
               }
@@ -2412,6 +2447,12 @@ VmxExitDispatch (
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
       }
       mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = FALSE;
+      //
+      // Keep the IA-32e mode guest entry control in step with the guest EFER.
+      // This function existed but had no callers, so a guest that left long
+      // mode kept a stale control and failed the next entry.
+      //
+      (VOID)VmxPrepareGuestEntryMode ();
     if (Action == ExitActionResume) {
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);

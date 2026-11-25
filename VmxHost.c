@@ -242,13 +242,41 @@ VmxHostBuildIdentityPageTables (
     PdeBase = (UINT64)i * SIZE_1GB;
     Pdpt[i] = ((UINT64)(UINTN)Pd) | VMX_PAGE_PRESENT | VMX_PAGE_RW;
     for (j = 0; j < 512; ++j) {
-      Pd[j] = (PdeBase + (UINT64)j * SIZE_2MB) |
-        //
-        // WB, not UC: the exit path runs from this map, and UC there costs an
-        // order of magnitude.  MMIO stays UC through the MTRRs, which is where
-        // cacheability of device apertures belongs.
-        //
-                VMX_PAGE_PRESENT | VMX_PAGE_RW | VMX_PAGE_PS;
+      UINT64  PdeFlags = VMX_PAGE_PRESENT | VMX_PAGE_RW | VMX_PAGE_PS;
+
+      //
+      // RAM is WB: the exit path runs from this map and UC there costs an order
+      // of magnitude.  The top of the 4 GB space is the device window (local APIC
+      // at 0xFEE00000, LPC/IOAPIC below it), so those pages are marked UC
+      // explicitly instead of trusting the firmware MTRRs.
+      //
+      if (PdeBase >= 0xE0000000ULL) {
+        PdeFlags |= BIT3 | BIT4;    // PWT | PCD
+      }
+      Pd[j] = (PdeBase + (UINT64)j * SIZE_2MB) | PdeFlags;
+    }
+  }
+
+  //
+  // A non-IA-32e PAE guest (a VM86 AP, or a guest that cleared CR0.PG) has its
+  // CR3 read as a 4-entry PDPT, and bit 1 is reserved in a PAE PDPTE.  Give
+  // those paths a dedicated table: four Present-only entries pointing at the
+  // same PDPTs, allocated below 4 GB because a 32-bit CR3 cannot reach higher.
+  //
+  {
+    UINT64                 *Pdpt32;
+    EFI_PHYSICAL_ADDRESS    Pdpt32Phys = 0xFFFFFFFF;
+
+    if (!EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiRuntimeServicesData,
+                                       1, &Pdpt32Phys))) {
+      Pdpt32 = (UINT64 *)(UINTN)Pdpt32Phys;
+      ZeroMem (Pdpt32, 4096);
+      for (i = 0; i < 4; ++i) {
+        Pdpt32[i] = (((UINT64)(UINTN)Pdpt[i]) & ~(UINT64)0xFFF) | VMX_PAGE_PRESENT;
+      }
+      gVmxHostBlock.Pdpt32Phys = (UINT64)Pdpt32Phys;
+    } else {
+      gVmxHostBlock.Pdpt32Phys = 0;
     }
   }
 

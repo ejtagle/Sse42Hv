@@ -551,6 +551,7 @@ VmxHostVaToPa (
 // -------------------------------------------------------------------
 typedef struct {
   UINT64    Pml4Phys;          ///< Identity-mapped 4-level page tables (CR3 value)
+UINT64    Pdpt32Phys;        ///< 4-entry PAE PDPT (Present only) for non-IA-32e guests
   VOID     *GuestGdt;          ///< Private GDT (>= 0x100 bytes)
   UINT16    GuestGdtLimit;
   VOID     *Tss;               ///< 64-bit TSS (>= 0x68 bytes)

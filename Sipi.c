@@ -5239,7 +5239,7 @@ SipiSetupVm86Guest (
       PdptPhys = *(volatile UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys & ~(UINT64)0xFFF;
     }
 
-  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, PdptPhys)) ||
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (gVmxHostBlock.Pdpt32Phys != 0) ? gVmxHostBlock.Pdpt32Phys : PdptPhys)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
