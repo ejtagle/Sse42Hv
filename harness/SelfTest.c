@@ -414,6 +414,50 @@ EfiTypeToE820 (
       return 2;   // reserved
   }
 }
+//
+// Find the ACPI RSDP and hand its physical address to the kernel.
+//
+// A kernel entered from a bootloader cannot scan for it the way a BIOS-booted one
+// does, so it needs boot_params.hdr.acpi_rsdp_addr (offset 0x70) filled in.  Without
+// it the kernel reports "ACPI MADT or MP tables are not detected", disables SMP and
+// falls back to virtual-wire interrupts - which is exactly what we saw.
+//
+STATIC
+UINT64
+FindRsdp (
+  VOID
+  )
+{
+  UINTN  i;
+  UINTN  Addr;
+  UINT8 *P;
+  UINT8  Sum;
+  UINTN  k;
+  if (gST != NULL && gST->ConfigurationTable != NULL) {
+    for (i = 0; i < gST->NumberOfTableEntries; i++) {
+      if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi20TableGuid) ||
+          CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi10TableGuid)) {
+        return (UINT64)(UINTN)gST->ConfigurationTable[i].VendorTable;
+      }
+    }
+  }
+  for (Addr = 0xE0000; Addr < 0x100000; Addr += 16) {
+    P = (UINT8 *)Addr;
+    if (P[0] != (UINT8)'R' || P[1] != (UINT8)'S' || P[2] != (UINT8)'D' ||
+        P[3] != (UINT8)' ' || P[4] != (UINT8)'P' || P[5] != (UINT8)'T' ||
+        P[6] != (UINT8)'R' || P[7] != (UINT8)' ') {
+      continue;
+    }
+    Sum = 0;
+    for (k = 0; k < 20; k++) {
+      Sum = (UINT8)(Sum + P[k]);
+    }
+    if (Sum == 0) {
+      return (UINT64)Addr;
+    }
+  }
+  return 0;
+}
 STATIC
 UINTN
 BuildE820 (
@@ -668,6 +712,18 @@ BootBzImage (
   // this must happen while GetMemoryMap is still callable, and the map key it
   // returns is the same one ExitBootServices needs.
   //
+  {
+    UINT64  Rsdp = FindRsdp ();
+    if (Rsdp != 0) {
+      *(UINT64 *)(BootParams + 0x70) = Rsdp;
+      Serial ("[SELFTEST] acpi rsdp -> ");
+      SerialHex (Rsdp);
+      Serial ("\r\n");
+    } else {
+      Serial ("[SELFTEST] acpi rsdp not found - the kernel will run without ACPI\r\n");
+    }
+  }
+
   BuildE820 (BootParams);
 
   ExitBootServicesNow ();
