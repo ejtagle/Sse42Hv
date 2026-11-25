@@ -108,7 +108,14 @@ ApicGetBaseMsr (
     mApicBaseMsr[Cpu] = AsmReadMsr64 (0x1B) & 0x00000000FFFFF900ULL;
     mApicBaseValid[Cpu] = TRUE;
   }
-  return mApicBaseMsr[Cpu];
+  //
+  // Report x2APIC as already enabled at hand-off.  Linux's check_x2apic()
+  // takes the "enabled by BIOS, switching to x2apic ops" path when
+  // APIC_BASE[10] is set, which is the only route to x2APIC that does not
+  // require interrupt remapping (see try_to_enable_x2apic() in apic.c).
+  // Our MSR 0x800-0x8FF emulation then serves the guest's x2APIC accesses.
+  //
+  return mApicBaseMsr[Cpu] | BIT10;
 }
 
 VOID
