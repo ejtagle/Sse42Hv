@@ -1746,7 +1746,8 @@ VmxSetupVmcsControls (
   //
   // Exception bitmap: bit 6 (#UD) set.
   //
-    VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP, EXCEPTION_BITMAP_UD);
+    VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+              EXCEPTION_BITMAP_UD | EXCEPTION_BITMAP_GP | EXCEPTION_BITMAP_PF);
   {
     UINTN  ReadBack = 0;
     if (AsmVmread (VMCS_CTRL_EXCEPTION_BITMAP, &ReadBack) == 0) {

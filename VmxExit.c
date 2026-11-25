@@ -415,7 +415,10 @@ HandleException (
     // Not #UD - let it propagate.  Re-inject the same exception into
     // the guest and resume.
     //
-      //
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] exception vector=%lu (0x%lx) rip=0x%lx err=0x%lx reinjecting\n",
+            (UINT64)Vector, (UINT64)Vector, (UINT64)gGuestCurrent->OrigRip,
+            (UINT64)(ExitIntrInfo & 0xFFFF)));
       // Only the architectural bits of the exit-interrupt-information field
       // may be copied to the entry field (bits 31 and 10:0).  Passing the raw
       // value through leaked reserved bits into VM entry.
