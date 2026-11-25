@@ -489,7 +489,7 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
   { MSR_IA32_FEATURE_CONTROL,   "FEATURE_CONTROL",   TRUE  }, // D7: guest cannot lock VMX
   { MSR_IA32_MCG_STATUS,        "MCG_STATUS",        TRUE  }, // D10: hardware-owned
   { MSR_IA32_MCG_CTRL,          "MCG_CTRL",          TRUE  }, // K5: read-only (host-owned)
-  { MSR_IA32_APIC_BASE,         "APIC_BASE",         FALSE },  // x2APIC gate (Apic.c)
+    { MSR_IA32_APIC_BASE,       "APIC_BASE",         TRUE  }, // trap both ways: the x2APIC gate must be virtualised
 };
 
 //
