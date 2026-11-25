@@ -123,6 +123,30 @@ HandleVm86Privileged (
     return FALSE;
   }
   Lin = CsBase + Rip;
+  //
+  // Skip legacy prefixes before decoding.  A segment override (2E/36/3E/26/
+  // 64/65) or an operand/address-size prefix (66/67) is realistic in a stub -
+  // "2E: lgdt" is the common one - and none of them change the opcode we match.
+  // 67 decides whether a memory operand uses 16- or 32-bit addressing.
+  //
+  {
+    UINTN  P     = Lin;
+    UINTN  Guard = 0;
+
+    while (Guard++ < 6) {
+      UINT8  Pb = *(volatile UINT8 *)(UINTN)P;
+      if (Pb == 0x26 || Pb == 0x2E || Pb == 0x36 || Pb == 0x3E ||
+          Pb == 0x64 || Pb == 0x65 || Pb == 0x66 || Pb == 0x67) {
+        P++;
+        continue;
+      }
+      break;
+    }
+    if (P != Lin) {
+      Rip = P - CsBase;
+      Lin = P;
+    }
+  }
   B0  = *(volatile UINT8 *)(UINTN)Lin;
   B1  = *(volatile UINT8 *)(UINTN)(Lin + 1);
   //
@@ -133,6 +157,30 @@ HandleVm86Privileged (
   if (B0 == 0xFA || B0 == 0xFB) {
     VmxWrite (VMCS_GUEST_RIP, Rip + 1);
     return TRUE;
+  }
+
+  //
+  // IN / OUT: VM86 checks IOPL before it consults the I/O bitmap, so a stub that
+  // talks to the PIC/CMOS arrives here as #GP.  There is no way to service it
+  // from a 16-bit stub context, so report it and advance: the alternative is a
+  // silent halt with no diagnostic.
+  //
+  if ((B0 >= 0xE4 && B0 <= 0xE7) || (B0 >= 0xEC && B0 <= 0xEF)) {
+    UINTN  IoLen = ((B0 & 0x01) != 0) ? 2 : 1;
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] VM86: IN/OUT opcode 0x%x at rip=0x%lx skipped (no I/O in the stub)\\n",
+            (UINT64)B0, (UINT64)Rip));
+    VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
+    return TRUE;
+  }
+
+  //
+  // HLT in VM86 is privileged.  Treat it as "this AP is done": leave RIP on the
+  // instruction so the halt is visible in the samples, and let the caller halt.
+  //
+  if (B0 == 0xF4) {
+    DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: HLT at rip=0x%lx\\n", (UINT64)Rip));
+    return FALSE;
   }
   //
   // LGDT / LIDT: 0F 01 /2 and /3, memory operand.
@@ -158,15 +206,19 @@ HandleVm86Privileged (
         StoreLen += 2;
       } else {
         UINTN  Sb;
+        //
+        // 16-bit ModRM addressing: 0=[bx+si] 1=[bx+di] 2=[bp+si] 3=[bp+di]
+        // 4=[si] 5=[di] 6=[bp] 7=[bx].
+        //
         switch (Rm) {
-          case 0: Sb = X86GetGpr64 (REG_RAX) & 0xFFFF; break;
-          case 1: Sb = X86GetGpr64 (REG_RCX) & 0xFFFF; break;
-          case 2: Sb = X86GetGpr64 (REG_RDX) & 0xFFFF; break;
-          case 3: Sb = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
-          case 4: Sb = X86GetGpr64 (REG_RSP) & 0xFFFF; break;
-          case 5: Sb = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
-          case 6: Sb = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
-          default: Sb = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
+          case 0: Sb = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
+          case 1: Sb = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
+          case 2: Sb = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
+          case 3: Sb = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
+          case 4: Sb = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
+          case 5: Sb = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
+          case 6: Sb = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
+          default: Sb = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
         }
         StoreEa = Sb;
         if (Mod == 1) { StoreEa += *(volatile UINT8 *)(UINTN)(Lin + 3); StoreLen += 1; }
@@ -197,15 +249,19 @@ HandleVm86Privileged (
       InsnLen += 2;
     } else {
       UINTN  Base;
+      //
+      // 16-bit ModRM addressing: 0=[bx+si] 1=[bx+di] 2=[bp+si] 3=[bp+di]
+      // 4=[si] 5=[di] 6=[bp] 7=[bx].
+      //
       switch (Rm) {
-        case 0: Base = X86GetGpr64 (REG_RAX) & 0xFFFF; break;
-        case 1: Base = X86GetGpr64 (REG_RCX) & 0xFFFF; break;
-        case 2: Base = X86GetGpr64 (REG_RDX) & 0xFFFF; break;
-        case 3: Base = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
-        case 4: Base = X86GetGpr64 (REG_RSP) & 0xFFFF; break;
-        case 5: Base = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
-        case 6: Base = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
-        default: Base = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
+        case 0: Base = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
+        case 1: Base = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
+        case 2: Base = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
+        case 3: Base = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
+        case 4: Base = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
+        case 5: Base = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
+        case 6: Base = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
+        default: Base = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
       }
       Ea = Base;
       if (Mod == 1) {
