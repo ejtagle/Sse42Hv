@@ -320,6 +320,17 @@ HandleVm86Privileged (
       if (VmxRead (VMCS_GUEST_RFLAGS, &Rflags) == EFI_SUCCESS) {
         VmxWrite (VMCS_GUEST_RFLAGS, Rflags & ~(UINT64)BIT17);
       }
+        //
+        // Leaving VM86: #GP interception was only needed for the VM86
+        // transitions, so drop it on this CPU.  Every other CPU never had it.
+        //
+        {
+          UINTN  Bitmap = 0;
+          if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+            (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                            (UINT32)(Bitmap & ~(UINTN)EXCEPTION_BITMAP_GP));
+          }
+        }
     } else if (CrNum == 4) {
       Fixed1 = AsmReadMsr64 (0x489);
       Value |= AsmReadMsr64 (0x488);

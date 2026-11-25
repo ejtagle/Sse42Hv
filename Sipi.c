@@ -5297,9 +5297,19 @@ SipiSetupVm86Guest (
           "[Sse42Hv] CPU%lu: AP launched in VM86 at 0x%lx:0 (identity paging, "
           "CR0=0x%lx CR4=0x%lx)\n",
           CpuIndex, (UINT64)((UINTN)Vector << 12), GuestCr0, GuestCr4));
+//
+  //
+  // #GP interception is per-VMCS, so enable it only on this AP's VMCS while it
+  // runs in VM86.  Every other CPU keeps the #UD-only bitmap.
+  //
+  {
+    UINTN  Bitmap = 0;
+    if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+      (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP, (UINT32)(Bitmap | EXCEPTION_BITMAP_GP));
+    }
+  }
   return EFI_SUCCESS;
 }
-//
 #endif
 EXIT_ACTION
 SipiEmulateAndLaunch (
