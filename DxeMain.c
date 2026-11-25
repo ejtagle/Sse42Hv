@@ -1376,6 +1376,13 @@ Sse42HvExitBootServicesCallback (
   IN VOID       *Context
   )
 {
+  // v13: an unconditional trace so a queued-but-never-dispatched EBS event is
+  // visible.  EDK2 queues ExitBootServices notifications and dispatches them
+  // only on TPL unwind, so this line NOT appearing is itself the diagnosis.
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ExitBootServices callback FIRED (mVmxDeferred=%u)\n",
+          (UINT64)(mVmxDeferred ? 1 : 0)));
+
   EFI_STATUS  Status;
 
   //

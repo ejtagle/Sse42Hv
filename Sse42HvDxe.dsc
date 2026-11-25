@@ -103,6 +103,13 @@
   # the OVMF-on-Bochs smoke-test path unchanged.
   gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|TRUE
 
+  # v13: the Bochs harness boots the kernel from a TPL_CALLBACK timer and jumps
+  # straight into it after ExitBootServices, so EDK2's queued EBS notifications
+  # never dispatch and the deferred-VMXON callback would never run (the guest
+  # booted bare metal).  Arm VMX at ReadyToBoot instead by invoking the very same
+  # callback directly - this exercises the production arming path one phase early.
+  gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|TRUE
+
 [Components]
   Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf
 
