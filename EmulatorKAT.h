@@ -108,9 +108,9 @@ STATIC CONST UINT8  mKatInsn_CRC32_word[] = { 0xF2, 0x66, 0x0F, 0x38, 0xF1, 0xC3
 // variant: lengths come from EAX (len A) and EDX (len B).
 // ModR/M 0xCA = (mod=11, reg=1=xmm1=A, rm=2=xmm2=B).  imm8=0x00 selects
 // byte form, unsigned, equal-any aggregation, positive polarity, index
-// output.  Equal-any sets bit j of IntRes1 when A[j] appears in B:
-// A="hello", B="world" -> A[2]='l' is the first char of A present in B ->
-// bit2 set -> LSB = 2 -> ECX = 2.
+// output.  Equal-any sets bit j of IntRes1 when B[j] (the SOURCE) appears in A:
+// A="hello", B="world" -> B[1]='o' is the first char of B present in A ->
+// bit1 set -> LSB = 1 -> ECX = 1.
 //
 STATIC CONST UINT8  mKatInsn_PCMPESTRI_equal_any[] = { 0x66, 0x0F, 0x3A, 0x61, 0xCA, 0x00 };
 

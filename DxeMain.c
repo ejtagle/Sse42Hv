@@ -1621,6 +1621,27 @@ Sse42HvReadyToBootCallback (
   )
 {
   //
+  // The ACPI tables are only published during BDS, so the MADT rewrite done at
+  // driver entry usually found nothing.  ReadyToBoot is the last moment before
+  // the OS reads ACPI, and it is after AcpiTableDxe has installed everything -
+  // this is where the x2APIC MADT rewrite actually lands.  Do it FIRST: the
+  // ACPI sleep scan below is slow, and the harness's boot timer (100 ms) can
+  // fire mid-callback and tear down boot services before the rewrite runs.
+  //
+  {
+    UINT32  Converted = 0;
+    UINT8   *NewMadt   = NULL;
+    EFI_STATUS MadtStatus = Sse42HvMadtExposeX2Apic (&Converted, &NewMadt);
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] MADT rewrite status=%r converted=%u\n",
+            MadtStatus, Converted));
+    if (!EFI_ERROR (MadtStatus)) {
+      UINT32  Type9 = 0, Type0 = 0;
+      Sse42HvMadtVerify (&Type9, &Type0);
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] MADT verify: type9=%u type0=%u\n", Type9, Type0));
+    }
+  }
+
+  //
   // Retry the deferred ACPI parse (if any), then apply the S3 policy:
   // armed -> \_S3 KEPT (suspend works, the dispatch hook re-arms the
   // hypervisor during resume); unarmed -> \_S3 REMOVED (the v0.18.0
@@ -1630,21 +1651,6 @@ Sse42HvReadyToBootCallback (
   //
   Sse42HvAcpiLateUpdate ();
   Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
-
-  //
-  // The ACPI tables are only published during BDS, so the MADT rewrite done at
-  // driver entry usually found nothing.  ReadyToBoot is the last moment before
-  // the OS reads ACPI, and it is after AcpiTableDxe has installed everything -
-  // this is where the x2APIC MADT rewrite actually lands.
-  //
-  {
-    UINT32  Converted = 0;
-    UINT8   *NewMadt   = NULL;
-    if (!EFI_ERROR (Sse42HvMadtExposeX2Apic (&Converted, &NewMadt))) {
-      UINT32  Type9 = 0, Type0 = 0;
-      Sse42HvMadtVerify (&Type9, &Type0);
-    }
-  }
 
   //
   // TEST ONLY (PcdSse42HvTestTriggerS3): exercise the S3 suspend/resume cycle.

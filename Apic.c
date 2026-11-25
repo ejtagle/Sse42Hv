@@ -123,20 +123,16 @@ ApicSetBaseMsr (
   )
 {
   //
-  // Keep the base address (bits 12+) and the three software bits: BSP (8),
-  // x2APIC enable (10), global enable (11).
-  //
-  //
-  // Pin the BSP flag: it is read-only on real silicon (bit 8 reflects the
-  // hardware strap, not a guest choice).  Letting a guest write it produces a
-  // 'second BSP' on an AP, or - worse - clears it on the BSP and resurrects the
-  // 'no CPU is the BSP' bug by a different path.  Only x2APIC enable (10) and
-  // global enable (11) are guest-writable.
+  // Pin the base address (bits 35:12) and the BSP flag (bit 8) from the seeded
+  // host value.  The guest may only toggle the software bits: x2APIC enable
+  // (10) and global enable (11).  Accepting guest base bits would let the guest
+  // redirect ApicMmioBase() - the physical pointer every x2APIC MSR emulation
+  // (EOI, ICR/IPI, timer, LVT) writes through - at arbitrary device memory.
   //
   mApicBaseMsr[ApicCurrentCpu ()] =
     (Value & 0x0000000000000C00ULL) |
-    (Value & 0x00000000FFFFF000ULL) |
-    (ApicGetBaseMsr () & 0x0000000000000100ULL);   // seeded read: BSP flag
+    (ApicGetBaseMsr () & 0x00000000FFFFF000ULL) |
+    (ApicGetBaseMsr () & 0x0000000000000100ULL);   // seeded read: base + BSP flag
   mApicBaseValid[ApicCurrentCpu ()] = TRUE;
   mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU]  = ((Value & 0x400) != 0);
   DEBUG ((DEBUG_INFO,

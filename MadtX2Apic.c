@@ -68,18 +68,29 @@ MadtFindRsdp (
 {
   UINTN  i;
   if (gST == NULL || gST->ConfigurationTable == NULL) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] MADT: no config table (gST=%p ct=%p)\n",
+            (VOID *)gST, gST != NULL ? (VOID *)gST->ConfigurationTable : NULL));
     return NULL;
+  }
+  //
+  // Prefer the ACPI 1.0 RSDP: OVMF publishes the ACPI 2.0 entry with its
+  // VendorTable offset to RSDP+0x14 (the length field), not the RSDP base, so
+  // reading the RSDT/XSDT from that entry mis-parses the table.  The ACPI 1.0
+  // entry points at the real RSDP base (same pointer the harness's FindRsdp
+  // hands to the kernel).
+  //
+  for (i = 0; i < gST->NumberOfTableEntries; i++) {
+    if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi10TableGuid)) {
+      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+    }
   }
   for (i = 0; i < gST->NumberOfTableEntries; i++) {
     if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi20TableGuid)) {
       return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
     }
   }
-  for (i = 0; i < gST->NumberOfTableEntries; i++) {
-    if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi10TableGuid)) {
-      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
-    }
-  }
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] MADT: RSDP GUID not in config table (%lu entries)\n",
+          (UINT64)gST->NumberOfTableEntries));
   return NULL;
 }
 
@@ -224,6 +235,7 @@ Sse42HvMadtExposeX2Apic (
     return EFI_NOT_FOUND;
   }
   OldLen = *(UINT32 *)(Madt + 4);
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] MADT found=%p len=0x%lx\n", Madt, (UINT64)OldLen));
   if (OldLen <= MADT_ENTRY_START || OldLen > 0x10000) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] MADT length 0x%lx is implausible\n", (UINT64)OldLen));
     return EFI_DEVICE_ERROR;

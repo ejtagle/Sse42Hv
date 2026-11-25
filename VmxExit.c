@@ -718,12 +718,12 @@ HandleExternalInterrupt (
 
   //
   // Not deliverable yet: remember it and ask to be woken when the guest becomes
-  // interruptible.  The queue is a single slot, so an older pending interrupt is
-  // overwritten.  Note that the overwritten vector was already ACKed by
-  // ACK_INTR_ON_EXIT (it now sits in the LAPIC ISR), so it will NOT be
-  // re-presented until an EOI - which never arrives for a dropped interrupt.
-  // Overflow is rare (the window exit drains the slot promptly), but the loss is
-  // real rather than re-raisable.
+  // interruptible.  The queue is a per-CPU depth-8 ring (SSE42HV_INTR_QUEUE_DEPTH);
+  // VmxQueueInterrupt returns FALSE when the ring is full, dropping the INCOMING
+  // (newest) vector.  That newest vector was already ACKed by ACK_INTR_ON_EXIT
+  // (it now sits in the LAPIC ISR), so it will NOT be re-presented until an EOI
+  // - which never arrives for a dropped interrupt.  Overflow is rare (the window
+  // exit drains the ring promptly), but the loss is real rather than re-raisable.
   //
   VmxQueueInterrupt (CpuIndex, (UINT32)ExitIntrInfo);
   mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;

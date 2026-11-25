@@ -1289,14 +1289,13 @@ EmuPextrd (
 //   PCMPISTRI  xmm, xmm/m128, imm8    66 0F 3A 63 /r ib
 //   PCMPISTRM  xmm, xmm/m128, imm8    66 0F 3A 62 /r ib
 //
-// imm8[3:0] = operation (byte/word, unsigned/signed, aggregation)
-// imm8[5:4] = polarity
-// imm8[6]   = output selection (index or bitmask)
+// imm8[1:0] = data format (bit 0 = word, bit 1 = signed)
+// imm8[3:2] = aggregation operation (equal any / ranges / equal each / equal ordered)
+// imm8[5:4] = polarity (positive / negative / masked positive / masked negative)
+// imm8[6]   = output select (LSB/MSB index for *I; raw/expanded mask for *M)
 //
-// We implement the byte-form comparison (imm8[0]=0) with aggregation
-// "equal any" (imm8[1:0]=00) and "ranges" (imm8[1:0]=01), polarity
-// "positive" (imm8[5:4]=00), and both index and bitmask outputs.  This
-// covers the cases the Windows loader actually uses ( memcmp-style ).
+// We implement the unsigned-byte form (imm8[1:0]=00); word forms (imm8[0]=1)
+// are rejected with #UD.  The result bit j indexes the SOURCE operand B.
 // ===========================================================================
 STATIC
 VOID
@@ -1311,8 +1310,8 @@ PcmpxstrCompute (
 {
   UINTN   LanesA, LanesB;
   UINT16  IntRes1;
-  UINT8   Op = Imm & 0x3;
-  UINT8   Pol = (Imm >> 2) & 0x3;   // imm8[3:2] = polarity
+  UINT8   Op = (Imm >> 2) & 0x3;   // imm8[3:2] = aggregation operation
+  UINT8   Pol = (Imm >> 4) & 0x3;  // imm8[5:4] = polarity
   //
   // Determine the number of valid lanes in A and B.  For the *I
   // variants the length is found by scanning for the first 0 byte;
@@ -1348,20 +1347,17 @@ PcmpxstrCompute (
 
   IntRes1 = 0;
   switch (Op) {
-    case 0: // "equal any": bit j of IntRes1 = OR over i of (A[j] == B[i]); j indexes A
-      for (UINTN j = 0; j < LanesA; j++) {
-        for (UINTN i = 0; i < LanesB; i++) {
-          if (A[j] == B[i]) { IntRes1 |= (UINT16)(1u << j); break; }
+    case 0: // "equal any": bit j set when B[j] matches any element of A (j indexes B)
+      for (UINTN j = 0; j < LanesB; j++) {
+        for (UINTN i = 0; i < LanesA; i++) {
+          if (A[i] == B[j]) { IntRes1 |= (UINT16)(1u << j); break; }
         }
       }
       break;
-    case 1: // "ranges": bit j set if B[j-1] <= A[i] <= B[j] for any i
-      // Simplified: treat each B[j] as a range end.  Not a full impl.
-      for (UINTN j = 1; j < LanesB; j += 2) {
-        for (UINTN i = 0; i < LanesA; i++) {
-          if (A[i] >= B[j-1] && A[i] <= B[j]) {
-            IntRes1 |= (UINT16)(1u << (i & 0xF));
-          }
+    case 1: // "ranges": bit j set when B[j] is within any range [A[2k], A[2k+1]]
+      for (UINTN k = 0; k + 1 < LanesA; k += 2) {
+        for (UINTN j = 0; j < LanesB; j++) {
+          if (B[j] >= A[k] && B[j] <= A[k + 1]) { IntRes1 |= (UINT16)(1u << j); }
         }
       }
       break;
@@ -1370,7 +1366,7 @@ PcmpxstrCompute (
         if (A[j] == B[j]) IntRes1 |= (UINT16)(1u << j);
       }
       break;
-    case 3: // "equal ordered": substring match
+    case 3: // "equal ordered": bit j set when B[j..j+LanesA) == A[0..LanesA)
       for (UINTN j = 0; j + LanesA <= LanesB; j++) {
         BOOLEAN M = TRUE;
         for (UINTN i = 0; i < LanesA; i++) {
@@ -1382,18 +1378,17 @@ PcmpxstrCompute (
   }
 
   //
-  // Polarity (imm8[3:2]).  The IntRes2 valid-lane mask follows the result-index
-  // operand: A for ops 0-2 (equal-any/ranges/equal-each index A), B for op 3
-  // (equal-ordered indexes B).  This is distinct from the ZF flag, which always
-  // reflects whether B was shorter than the full lane width.
+  // Polarity (imm8[5:4]) per the SDM / Bochs: positive and masked-positive are
+  // no-ops; negative is a full-width flip (invalid lanes become set); masked
+  // negative flips only the valid B lanes (invalid lanes stay clear).
   //
-  UINTN   ResultLanes = (Op == 3) ? LanesB : LanesA;
-  UINT16  ResultMask  = (UINT16)((1u << ResultLanes) - 1u);
-  switch (Pol) {
-    case 0: break;                                       // positive
-    case 1: IntRes1 = (UINT16)~IntRes1 & ResultMask; break;   // negative
-    case 2: IntRes1 = IntRes1 & ResultMask; break;            // masked positive
-    case 3: IntRes1 = (UINT16)(~IntRes1 & ResultMask); break; // masked negative
+  {
+    UINT16  ValidMask = (UINT16)((1u << LanesB) - 1u);
+    switch (Pol) {
+      case 0: case 2: break;                                       // positive / masked positive
+      case 1: IntRes1 = (UINT16)~IntRes1; break;                   // negative
+      case 3: IntRes1 = (UINT16)((~IntRes1) & ValidMask); break;   // masked negative
+    }
   }
 
   *IntRes1Out = IntRes1;
@@ -1423,9 +1418,9 @@ EmuPcmpxstr (
   ExplicitLength = (Opcode == 0x60) || (Opcode == 0x61);
 
   Imm = (UINT8)In->Imm;
-  if ((Imm >> 6) & 1) {
+  if ((Imm & 0x1) != 0) {
     //
-    // Word form (imm8[6]=1) is not implemented: reject rather than silently
+    // Word form (imm8[0]=1) is not implemented: reject rather than silently
     // computing byte semantics on word data.
     //
     return EFI_UNSUPPORTED;
@@ -1440,60 +1435,73 @@ EmuPcmpxstr (
   PcmpxstrCompute (A, B, Imm, ExplicitLength, &IntRes1, &Valid);
 
   //
-  // Output selection (imm8[5:4]): 00 = least index, 01 = most index,
-  // 10 = bit mask, 11 = index + bit mask.  The opcode also decides the
-  // destination: *M (0x60/0x62) writes the mask to XMM0, *I (0x61/0x63)
-  // writes the index to ECX.  imm8[5] set requests the mask output as well
-  // (index+mask), which the *M forms expand to per-lane bytes.
+  // Output by opcode.  *I (0x61/0x63) always writes ECX (LSB/MSB by imm8[6]);
+  // *M (0x60/0x62) always writes XMM0 (raw IntRes2 zero-extended for imm8[6]=0,
+  // per-lane 0x00/0xFF expansion for imm8[6]=1).  imm8[6] is NOT the word-form
+  // selector - word forms are imm8[0].
   //
-  UINT8    OutSel = (Imm >> 4) & 0x3;
-  BOOLEAN  IsIndex = (Opcode == 0x61) || (Opcode == 0x63);
-  BOOLEAN  IsMask  = (Opcode == 0x60) || (Opcode == 0x62);
-
-  if (IsMask || ((OutSel >> 1) & 1)) {
-    //
-    // Bitmask form: expand IntRes1 to per-lane bytes (0xFF set / 0x00 clear).
-    //
+  if (Opcode == 0x60 || Opcode == 0x62) {
     UINT8  Out[16];
-    for (UINTN j = 0; j < 16; j++) {
-      Out[j] = (IntRes1 & (1u << j)) ? 0xFF : 0x00;
+    if ((Imm >> 6) & 1) {
+      for (UINTN j = 0; j < 16; j++) {
+        Out[j] = (IntRes1 & (1u << j)) ? 0xFF : 0x00;
+      }
+    } else {
+      for (UINTN j = 0; j < 16; j++) {
+        Out[j] = 0;
+      }
+      Out[0] = (UINT8)(IntRes1 & 0xFF);
+      Out[1] = (UINT8)((IntRes1 >> 8) & 0xFF);
     }
     X86SetXmm (0, Out);
-  }
-
-  if (IsIndex || ((OutSel >> 1) & 1)) {
+  } else {
     UINT32  Index;
     if (IntRes1 == 0) {
       Index = 16;
-    } else if ((OutSel & 1) == 0) {
-      // least significant set bit
-      Index = 0;
-      while (((IntRes1 >> Index) & 1) == 0) Index++;
-    } else {
+    } else if ((Imm >> 6) & 1) {
       // most significant set bit
       Index = 15;
       while (((IntRes1 >> Index) & 1) == 0) Index--;
+    } else {
+      // least significant set bit
+      Index = 0;
+      while (((IntRes1 >> Index) & 1) == 0) Index++;
     }
     X86SetGpr32 (REG_RCX, Index);
   }
 
   //
-  // RFLAGS per SDM Vol. 2B (PCMPESTRI/PCMPISTRI and the M forms):
-  //   CF = (IntRes2 == 0)          -> no matches at all
-  //   ZF = (length of operand B < 16)  -> B contains a null / explicit count < 16
-  //   SF = OF = AF = PF = 0
+  // RFLAGS per SDM: CF = (IntRes2 != 0); ZF = B shorter than 16 (null / explicit
+  // count < 16); SF = A shorter than 16; OF = IntRes2[0]; AF/PF = 0.
   //
-  // ZF used to be set from IntRes1 != 0, which is the opposite of the SDM for
-  // every case where B is a full 16 bytes: a caller branching on "did the
-  // compare see a terminator" got the wrong answer.  Valid is the lane mask for
-  // B, so Valid != 0xFFFF is exactly "B's length is less than 16".
-  //
-  gGuestCurrent->OrigRflags &= ~(BIT0 | BIT2 | BIT6 | BIT7 | BIT11);
-  if (IntRes1 == 0) {
-    gGuestCurrent->OrigRflags |= BIT0;   // CF
+  gGuestCurrent->OrigRflags &= ~(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT11);
+  if (IntRes1 != 0) {
+    gGuestCurrent->OrigRflags |= BIT0;   // CF = match found
   }
   if (Valid != 0xFFFF) {
-    gGuestCurrent->OrigRflags |= BIT6;   // ZF
+    gGuestCurrent->OrigRflags |= BIT6;   // ZF = B has a null / short
+  }
+  if ((IntRes1 & 1) != 0) {
+    gGuestCurrent->OrigRflags |= BIT11;  // OF = IntRes2[0]
+  }
+  {
+    //
+    // SF = A is shorter than 16 (explicit EAX for the *E forms, null scan for
+    // the *I forms).
+    //
+    BOOLEAN  Ashort;
+    if (ExplicitLength) {
+      Ashort = (X86GetGpr32 (REG_RAX) < 16);
+    } else {
+      UINTN  i;
+      for (i = 0; i < 16; i++) {
+        if (A[i] == 0) break;
+      }
+      Ashort = (i < 16);
+    }
+    if (Ashort) {
+      gGuestCurrent->OrigRflags |= BIT7; // SF
+    }
   }
   return EFI_SUCCESS;
 }
