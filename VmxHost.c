@@ -243,7 +243,12 @@ VmxHostBuildIdentityPageTables (
     Pdpt[i] = ((UINT64)(UINTN)Pd) | VMX_PAGE_PRESENT | VMX_PAGE_RW;
     for (j = 0; j < 512; ++j) {
       Pd[j] = (PdeBase + (UINT64)j * SIZE_2MB) |
-              VMX_PAGE_PRESENT | VMX_PAGE_RW | VMX_PAGE_PS | BIT3 | BIT4;
+        //
+        // WB, not UC: the exit path runs from this map, and UC there costs an
+        // order of magnitude.  MMIO stays UC through the MTRRs, which is where
+        // cacheability of device apertures belongs.
+        //
+                VMX_PAGE_PRESENT | VMX_PAGE_RW | VMX_PAGE_PS;
     }
   }
 
