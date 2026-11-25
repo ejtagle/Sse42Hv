@@ -156,6 +156,19 @@ CpuidHandle (
   // On the host (root mode) CPUID is not trapped, so this works.
   //
   AsmCpuidEx (Leaf, SubLeaf, &Eax, &Ebx, &Ecx, &Edx);
+  //
+  // Trace the first few CPUID.1 calls: bit 21 of ECX is X2APIC, and Linux
+  // disables x2APIC permanently if it is clear when check_x2apic() runs.
+  //
+  if (Leaf == 1) {
+    static UINTN  TraceCount = 0;
+    if (TraceCount < 4) {
+      TraceCount++;
+      DEBUG ((DEBUG_WARN, "[Sse42Hv] CPUID.1 (guest request) ecx-host=0x%x\n",
+              (UINT64)Ecx));
+    }
+  }
+
 
   switch (Leaf) {
     // FIX (audit #8): leaf 0 max-leaf no longer raised to 0x1F.
@@ -216,7 +229,33 @@ CpuidHandle (
       // 0x40000000 leaf (where we publish our vendor signature).
       //
       Ecx |= CPUID_FEATURE_X2APIC;
+  //
+  // Advertise x2APIC even though this silicon predates it.  The guest must see
+  // CPUID.1:ECX[21], or Linux's check_x2apic() sets x2apic_state = DISABLED and
+  // never enables the mode (see apic.c).  We emulate the x2APIC MSRs ourselves,
+  // so no hardware support is involved - the bit is a promise we keep.
+  //
+  Ecx |= BIT21;
       Ecx |= CPUID_FEATURE_HYPERVISOR;
+    {
+      static UINTN  TraceOut = 0;
+      if (TraceOut < 4) {
+        TraceOut++;
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] CPUID.1 (guest sees) eax=0x%x ecx=0x%x x2apic=%u\n",
+                (UINT64)Eax, (UINT64)Ecx, (UINT64)((Ecx >> 21) & 1)));
+      }
+    }
+    {
+      static UINTN  Logged = 0;
+      if (Logged < 3) {
+        Logged++;
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] CPUID.1 -> eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x (x2apic bit %u)\n",
+                (UINT64)Eax, (UINT64)Ebx, (UINT64)Ecx, (UINT64)Edx,
+                (UINT64)((Ecx >> 21) & 1)));
+      }
+    }
       break;
 
     case 0xD: {
@@ -365,6 +404,19 @@ CpuidHandle (
   //
   gGuestCurrent->Rax = Eax;
   gGuestCurrent->Rbx = Ebx;
+  //
+  // This is the only place the guest's CPUID answer is decided.
+  //
+  if (Leaf == 1) {
+    static UINTN  TraceBack = 0;
+    if (TraceBack < 4) {
+      TraceBack++;
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] CPUID.1 DELIVERED eax=0x%x ecx=0x%x x2apic=%u\n",
+              (UINT64)Eax, (UINT64)Ecx, (UINT64)((Ecx >> 21) & 1)));
+    }
+  }
+
   gGuestCurrent->Rcx = Ecx;
   gGuestCurrent->Rdx = Edx;
 

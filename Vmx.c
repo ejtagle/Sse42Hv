@@ -1773,13 +1773,24 @@ VmxSetupVmcsControls (
   // interception model this driver uses).
   //
   //
-  // FIX (audit #4): CPUID exits unconditionally on Intel; there is no
-  // "CPUID exiting" control.  Secondary bit 0 is "virtualize APIC
-  // accesses", which the old code enabled by mistake with a zero
-  // APIC-access address.  No secondary controls are needed (and reading
-  // IA32_VMX_PROCBASED_CTLS2 on a CPU without them would #GP).
+  // Secondary processor-based controls: CPUID exiting is bit 0 HERE, not in the
+  // primary controls, and it is not unconditional - without it a guest CPUID
+  // executes natively and never reaches CpuidHandle.  That is why the guest saw
+  // the bare Penryn (no x2APIC, VMX visible) instead of the emulated feature set.
   //
-  (VOID)ProcCtrls2;
+  // Reading IA32_VMX_PROCBASED_CTLS2 is safe once secondary controls are
+  // supported; a CPU without it would #GP, so check the primary capability first.
+  //
+  ProcCtrls2 = VmxReadCtlMsr (MSR_IA32_VMX_PROCBASED_CTLS2, SEC_CPUID_EXITING,
+                             TrueCtrls);
+  if ((ProcCtrls2 & SEC_CPUID_EXITING) != 0) {
+    (VOID)VmxWrite (VMCS_CTRL_SECONDARY_PROCESSOR, ProcCtrls2);
+    ProcCtrls |= BIT31;        // activate secondary controls
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] CPUID exiting enabled (secondary bit 0)\n"));
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPUID exiting NOT supported - guest CPUID runs natively\n"));
+  }
 
   ExitCtrls = BIT9  |     // HOST_ADDR_SPACE_SIZE
               BIT15 |     // ACK_INTR_ON_EXIT
