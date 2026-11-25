@@ -151,6 +151,27 @@ CpuidHandle (
   Leaf     = (UINT32)gGuestCurrent->Rax;
   SubLeaf  = (UINT32)gGuestCurrent->Rcx;
 
+  {
+    static UINTN  StackDiag = 0;
+    if (StackDiag < 12) {
+      StackDiag++;
+      {
+        UINT64  Rsp = gGuestCurrent->OrigRsp;
+        UINT64  S0 = *(volatile UINT64 *)(UINTN)(Rsp + 0);
+        UINT64  S1 = *(volatile UINT64 *)(UINTN)(Rsp + 8);
+        UINT64  S2 = *(volatile UINT64 *)(UINTN)(Rsp + 16);
+        UINT64  S3 = *(volatile UINT64 *)(UINTN)(Rsp + 24);
+        UINT64  S4 = *(volatile UINT64 *)(UINTN)(Rsp + 32);
+        UINT64  S5 = *(volatile UINT64 *)(UINTN)(Rsp + 40);
+        UINT64  S6 = *(volatile UINT64 *)(UINTN)(Rsp + 48);
+        UINT64  S7 = *(volatile UINT64 *)(UINTN)(Rsp + 56);
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] CPUID stack rip=0x%lx rsp=0x%lx [0]=0x%lx [1]=0x%lx [2]=0x%lx [3]=0x%lx [4]=0x%lx [5]=0x%lx [6]=0x%lx [7]=0x%lx\\n",
+                (UINT64)gGuestCurrent->OrigRip, Rsp, S0, S1, S2, S3, S4, S5, S6, S7));
+      }
+    }
+  }
+
   //
   // Issue the real CPUID on the host so we start from the CPU's answer.
   // On the host (root mode) CPUID is not trapped, so this works.
