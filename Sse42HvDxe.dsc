@@ -78,8 +78,13 @@
   # per-exit traces are also compile-gated by SSE42HV_TRACE_EXITS in
   # Internal.h (0 = quiet); enable both together to trace exits.
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040
-  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040
+  # EXPERIMENT (driver-quiet): ERROR only.  INFO is what the exit heartbeat
+  # (VmxExit.c VmxExitAccount) and every other [Sse42Hv] diagnostic use, so
+  # silencing INFO removes essentially all driver serial traffic and leaves
+  # only DEBUG_ERROR paths (which should not fire on a healthy boot).
+  #
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
+  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000000
 
 [PcdsFeatureFlag]
   # Arm the Sse42Hv S3 (suspend-to-RAM) path: register the boot-script

@@ -259,9 +259,17 @@ VmxHostBuildIdentityPageTables (
 
   //
   // A non-IA-32e PAE guest (a VM86 AP, or a guest that cleared CR0.PG) has its
-  // CR3 read as a 4-entry PDPT, and bit 1 is reserved in a PAE PDPTE.  Give
-  // those paths a dedicated table: four Present-only entries pointing at the
-  // same PDPTs, allocated below 4 GB because a 32-bit CR3 cannot reach higher.
+  // CR3 read as a 4-entry PDPT.  Give those paths a dedicated table: four
+  // entries pointing at the same PDPTs, allocated below 4 GB because a 32-bit
+  // CR3 cannot reach higher.
+  //
+  // These entries MUST carry VMX_PAGE_RW.  In PAE paging the effective write
+  // permission is the AND of R/W across PDPTE -> PDE -> PTE, so a Present-only
+  // PDPTE makes the whole identity map read-only: every store from a guest that
+  // believes paging is off (the AP SIPI stub, the VM86 real-mode thunk, the
+  // PG=0 shadow-paging window) would take a #PF with present=1, W=1 that the
+  // guest has no handler for.  Bit 1 of a PAE PDPTE is the R/W bit, not
+  // reserved (SDM Vol.3 Fig. 4-4).
   //
   {
     UINT64                 *Pdpt32;
@@ -272,7 +280,7 @@ VmxHostBuildIdentityPageTables (
       Pdpt32 = (UINT64 *)(UINTN)Pdpt32Phys;
       ZeroMem (Pdpt32, 4096);
       for (i = 0; i < 4; ++i) {
-        Pdpt32[i] = (((UINT64)(UINTN)Pdpt[i]) & ~(UINT64)0xFFF) | VMX_PAGE_PRESENT;
+        Pdpt32[i] = (((UINT64)(UINTN)Pdpt[i]) & ~(UINT64)0xFFF) | VMX_PAGE_PRESENT | VMX_PAGE_RW;
       }
       gVmxHostBlock.Pdpt32Phys = (UINT64)Pdpt32Phys;
     } else {
