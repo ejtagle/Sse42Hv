@@ -1621,12 +1621,26 @@ Sse42HvReadyToBootCallback (
   )
 {
   //
+  // ARM VMX FIRST.  This is the only place the arm works in the Bochs harness:
+  // the kernel is booted from a TPL_CALLBACK/TPL_NOTIFY timer and jumped into
+  // without a TPL unwind, so an ExitBootServices notification is queued by the
+  // DXE core and never dispatched (commit 722dada).  It must precede the MADT
+  // rewrite and the ACPI scan below: those take long enough that the harness's
+  // boot timer fires mid-callback, and when the arm sat at the end of this
+  // function the guest silently ran BARE METAL (no VM exits, raw CPUID, no
+  // x2APIC) - a run in which Windows would crash on the missing POPCNT/SSE4.2.
+  //
+  if (!mCloverEfi && mVmxDeferred) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] OVMF path: arming VMX at ReadyToBoot (CloverEFI defers to EBS)\n"));
+    Sse42HvExitBootServicesCallback (NULL, NULL);
+  }
+
+  //
   // The ACPI tables are only published during BDS, so the MADT rewrite done at
   // driver entry usually found nothing.  ReadyToBoot is the last moment before
   // the OS reads ACPI, and it is after AcpiTableDxe has installed everything -
-  // this is where the x2APIC MADT rewrite actually lands.  Do it FIRST: the
-  // ACPI sleep scan below is slow, and the harness's boot timer (100 ms) can
-  // fire mid-callback and tear down boot services before the rewrite runs.
+  // this is where the x2APIC MADT rewrite actually lands.
   //
   {
     UINT32  Converted = 0;
@@ -1683,18 +1697,9 @@ Sse42HvReadyToBootCallback (
   }
 
   //
-  // v13: on OVMF (and any thunk-free firmware) arm VMX here, synchronously, by
-  // invoking the same arming code the CloverEFI path runs at ExitBootServices.
-  // This is the ONLY place that works in the Bochs harness: the kernel is booted
-  // from a TPL_CALLBACK timer and jumped into without a TPL unwind, so an EBS
-  // notification is queued by the DXE core and never dispatched.  CloverEFI takes
-  // the deferred ExitBootServices path instead (mCloverEfi = TRUE).
+  // (VMX was armed at the top of this callback, before the slow MADT/ACPI work,
+  // so the harness's boot timer can no longer strand the guest on bare metal.)
   //
-  if (!mCloverEfi && mVmxDeferred) {
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] OVMF path: arming VMX at ReadyToBoot (CloverEFI defers to EBS)\n"));
-    Sse42HvExitBootServicesCallback (NULL, NULL);
-  }
 }
 
 //
