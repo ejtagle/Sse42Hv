@@ -1,4 +1,4 @@
-﻿/** @file
+/** @file
   Internal shared types used across the SSE4.2 hypervisor.
 
   Copyright (c) 2024, Z.ai. All rights reserved.
@@ -38,7 +38,18 @@
 // See docs/PLAN_BSP_VM86_REAL_MODE_THUNKS.md and VmxExit.c's
 // VmxEnterVm86RealMode / VmxLeaveVm86RealMode.
 //
-#define SSE42HV_VM86_REALMODE_THUNKS  0
+#define SSE42HV_VM86_REALMODE_THUNKS  1
+
+//
+// Per-VM-exit / per-tick tracing.  Every guest CPUID / RDMSR / external
+// interrupt is a VM exit, and the firmware's timer ISR alone costs 8 exits per
+// 10 ms tick.  At 115200 baud a ~7 ms DEBUG line per exit is several times the
+// tick period, so the ISR can never retire and the guest livelocks with no
+// mainline progress.  Set to 0 for a real boot: the exit counter in
+// VmxExitAccount() still reports totals and per-reason counts.  Set to 1 only
+// to debug a single exit sequence.
+//
+#define SSE42HV_TRACE_EXITS  0
 #include <Protocol/MpService.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include "Vmx.h"

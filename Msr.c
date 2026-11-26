@@ -1017,9 +1017,11 @@ HandleMsrRead (
       if (S == EFI_SUCCESS) {
         gGuestCurrent->Rdx = (UINT64)(Value >> 32);
         gGuestCurrent->Rax = (UINT64)(Value & 0xFFFFFFFFul);
+#if SSE42HV_TRACE_EXITS
         DEBUG ((DEBUG_VERBOSE,
                 "[Sse42Hv] RDMSR 0x%08lx (%a) -> 0x%016lx (intercept shadow)\n",
                 (UINT64)Msr, I->Name, Value));
+#endif
         if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
           InsnLen = 2;
         }
@@ -1044,9 +1046,11 @@ HandleMsrRead (
     gGuestCurrent->Rdx = (UINT64)(Value >> 32);
     gGuestCurrent->Rax = (UINT64)(Value & 0xFFFFFFFFul);
 
+#if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_VERBOSE,
             "[Sse42Hv] RDMSR 0x%08lx (%a) -> 0x%016lx (emulated)\n",
             (UINT64)Msr, E->Name, Value));
+#endif
   } else {
     //
     // Not in our emulated table.  Either (a) it is a passthrough MSR
@@ -1162,15 +1166,19 @@ HandleMsrWrite (
     CONST INTERCEPT_MSR  *I = MsrFindIntercept ((UINT32)Msr);
     if (I != NULL) {
       if (I->ReadOnly) {
+#if SSE42HV_TRACE_EXITS
         DEBUG ((DEBUG_VERBOSE,
                 "[Sse42Hv] WRMSR 0x%08lx (%a) <- 0x%016lx (read-only; discarded)\n",
                 (UINT64)Msr, I->Name, Value));
+#endif
       } else {
         EFI_STATUS  S = MsrWriteGuestShadow ((UINT32)Msr, CpuIndex, Value);
         if (S == EFI_SUCCESS) {
+#if SSE42HV_TRACE_EXITS
           DEBUG ((DEBUG_VERBOSE,
                   "[Sse42Hv] WRMSR 0x%08lx (%a) <- 0x%016lx (intercept shadow)\n",
                   (UINT64)Msr, I->Name, Value));
+#endif
         }
       }
       if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
@@ -1187,9 +1195,11 @@ HandleMsrWrite (
   E = MsrFindEmulated ((UINT32)Msr);
   if (E != NULL) {
     if (E->AcceptWrite) {
+#if SSE42HV_TRACE_EXITS
       DEBUG ((DEBUG_VERBOSE,
               "[Sse42Hv] WRMSR 0x%08lx (%a) <- 0x%016lx (discarded)\n",
               (UINT64)Msr, E->Name, Value));
+#endif
     } else {
       DEBUG ((DEBUG_WARN,
               "[Sse42Hv] WRMSR 0x%08lx (%a) <- 0x%016lx (REFUSED)\n",
@@ -1222,9 +1232,11 @@ HandleMsrWrite (
       //
       if (MsrIsPlausiblyPresent ((UINT32)Msr)) {
         AsmWriteMsr64 ((UINT32)Msr, Value);
+#if SSE42HV_TRACE_EXITS
         DEBUG ((DEBUG_VERBOSE,
                 "[Sse42Hv] WRMSR 0x%08lx <- 0x%016lx (host)\n",
                 (UINT64)Msr, Value));
+#endif
       } else {
         DEBUG ((DEBUG_WARN,
                 "[Sse42Hv] WRMSR 0x%08lx <- 0x%016lx (not in known-present list; discarded)\n",

@@ -70,8 +70,16 @@
   # this, BaseDebugPrintErrorLevelLib's GetDebugPrintErrorLevel returns
   # 0 and ALL DEBUG_INFO output is suppressed (only DEBUG_ERROR shows).
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80400042
-  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80400040
+  # VERBOSE (0x400000) is deliberately OFF: the per-VM-exit trace
+  # ("VM-EXIT: ...", "CPUID leaf=...", the RDMSR/WRMSR shadows) is a VM
+  # exit for every guest CPUID/RDMSR, and the firmware timer ISR alone
+  # takes 8 exits per 10 ms tick.  At 115200 baud each ~7 ms line is most
+  # of a tick, so the ISR never retires and the guest livelocks.  The
+  # per-exit traces are also compile-gated by SSE42HV_TRACE_EXITS in
+  # Internal.h (0 = quiet); enable both together to trace exits.
+  #
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040
+  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040
 
 [PcdsFeatureFlag]
   # Arm the Sse42Hv S3 (suspend-to-RAM) path: register the boot-script

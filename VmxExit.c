@@ -481,10 +481,12 @@ HandleException (
     // Not #UD - let it propagate.  Re-inject the same exception into
     // the guest and resume.
     //
+#if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] exception vector=%lu (0x%lx) rip=0x%lx err=0x%lx reinjecting\n",
             (UINT64)Vector, (UINT64)Vector, (UINT64)gGuestCurrent->OrigRip,
             (UINT64)(ExitIntrInfo & 0xFFFF)));
+#endif
       // Only the architectural bits of the exit-interrupt-information field
       // may be copied to the entry field (bits 31 and 10:0).  Passing the raw
       // value through leaked reserved bits into VM entry.
@@ -757,8 +759,10 @@ HandleExternalInterrupt (
 
   if (VmxRead (VMCS_RO_EXIT_INTERRUPT_INFO, &ExitIntrInfo) != EFI_SUCCESS ||
       (ExitIntrInfo & VM_EXIT_INTR_VALID) == 0) {
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] ext-intr raw info=0x%lx (valid=%u vector=%u)\n",
-          (UINT64)ExitIntrInfo, (UINT64)((ExitIntrInfo >> 31) & 1), (UINT64)(ExitIntrInfo & 0xFF)));
+#if SSE42HV_TRACE_EXITS
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] ext-intr raw info=0x%lx (valid=%u vector=%u)\n",
+            (UINT64)ExitIntrInfo, (UINT64)((ExitIntrInfo >> 31) & 1), (UINT64)(ExitIntrInfo & 0xFF)));
+#endif
     return ExitActionResume;
   }
 
@@ -768,16 +772,18 @@ HandleExternalInterrupt (
     //
     mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
       VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, (UINT32)ExitIntrInfo & 0x80000FFF);
+#if SSE42HV_TRACE_EXITS
     {
       UINTN  Rb = 0;
       (VOID)VmxRead (VMCS_CTRL_ENTRY_INTERRUPT_INFO, &Rb);
       DEBUG ((DEBUG_INFO, "[Sse42Hv] intr writeback: wrote=0x%lx read=0x%lx\n",
               (UINT64)((UINT32)ExitIntrInfo & 0x80000FFF), (UINT64)Rb));
-    }
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] injecting vector 0x%lx (raw info 0x%lx, rip=0x%lx)\n",
               (UINT64)(ExitIntrInfo & 0xFF), (UINT64)ExitIntrInfo,
               (UINT64)gGuestCurrent->OrigRip));
+    }
+#endif
     VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
     return ExitActionResume;
   }
@@ -817,8 +823,10 @@ HandleInterruptWindow (
   }
 
   if (VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
+#if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_INFO, "[Sse42Hv] window pending info=0x%lx (valid=%u)\n",
             (UINT64)PendingInfo, (UINT64)((PendingInfo >> 31) & 1)));
+#endif
     if (GuestCanAcceptInterrupt ()) {
       mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, PendingInfo & 0x80000FFF);
@@ -838,7 +846,9 @@ HandleInterruptWindow (
 // Exit accounting.  A hypervisor that hangs in the field is undiagnosable
 // without numbers: these counters turn "it stopped" into "it stopped after N
 // exits, dominated by reason R".  The heartbeat is cheap (one compare per
-// exit) and is emitted every 200k exits so it does not flood the serial line.
+// exit) and is emitted every 2000 exits: coarse enough not to flood the
+// serial line (one line per 2000 exits), fine enough that a short boot run
+// still reports numbers.
 //
 STATIC UINT32  mExitCounts[64];
 STATIC UINT32  mHltLogged = 0;
@@ -858,7 +868,7 @@ VmxExitAccount (
   if (Basic < 64) {
     mExitCounts[Basic]++;
   }
-  if ((mTotalExits % 200000) != 0) {
+  if ((mTotalExits % 2000) != 0) {
     return;
   }
   DEBUG ((DEBUG_INFO, "[Sse42Hv] exits=%lu top:", mTotalExits));
@@ -1234,12 +1244,14 @@ HandleCpuid (
   // (address sizes, feature bits, topology) becomes a bad pointer far from here.
   // Verbose-gated, so it costs nothing in a normal run.
   //
+#if SSE42HV_TRACE_EXITS
   if (DebugPrintLevelEnabled (DEBUG_VERBOSE)) {
     DEBUG ((DEBUG_VERBOSE,
             "[Sse42Hv] CPUID leaf=0x%x sub=0x%x rip=0x%lx\n",
             (UINT32)gGuestCurrent->Rax, (UINT32)gGuestCurrent->Rcx,
             (UINT64)gGuestCurrent->OrigRip));
   }
+#endif
 
   Status = CpuidHandle ();
   if (Status == EFI_SUCCESS) {
@@ -2585,10 +2597,12 @@ VmxExitDispatch (
   // CPUID frequently during normal boot).  Enable with the verbose
   // debug print error level to confirm VM-exits are firing.
   //
+#if SSE42HV_TRACE_EXITS
   if (DebugPrintLevelEnabled (DEBUG_VERBOSE)) {
     DEBUG ((DEBUG_VERBOSE, "[Sse42Hv] VM-EXIT: cpu%lu reason=%u (basic=%u) RIP=0x%Lx\n",
             (UINT64)VmxGetCurrentCpuIndex (), (UINT32)ExitReason, (UINT32)Basic, (UINT64)Guest->OrigRip));
   }
+#endif
 
   {
     EXIT_ACTION  Action;
@@ -2867,10 +2881,12 @@ VmxExitDispatch (
       {
         UINTN  ArmedInfo = 0;
         if (VmxRead (VMCS_CTRL_ENTRY_INTERRUPT_INFO, &ArmedInfo) == EFI_SUCCESS && ArmedInfo != 0) {
+#if SSE42HV_TRACE_EXITS
           DEBUG ((DEBUG_INFO,
                   "[Sse42Hv] resume with entry-info=0x%lx (vector 0x%lx) prev-reason=%lu rip=0x%lx\n",
                   (UINT64)ArmedInfo, (UINT64)(ArmedInfo & 0xFF), (UINT64)mPrevExitReason[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU],
                   (UINT64)gGuestCurrent->OrigRip));
+#endif
         }
       }
       if (!mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU]) {
