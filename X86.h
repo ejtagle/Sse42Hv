@@ -132,6 +132,19 @@ typedef struct {
   UINT64                MemAddr;
 
   //
+  // Execution-mode size resolution (v0.25.11).  16-bit segments (VM86
+  // stubs, BIOS real-mode thunks, 16-bit protected mode) default to 16-bit
+  // operands and 16-bit addressing, and there the 66/67 prefixes *toggle*
+  // to 32 bits - the opposite of their long-mode meaning.  Without this the
+  // emulator decoded 16-bit code as 64-bit code: wrong instruction length,
+  // wrong operand width and an effective address with no segment base.
+  //
+  BOOLEAN               Mode16;   // decoded in a 16-bit (non-long) context
+  BOOLEAN               Addr16;   // 16-bit effective addressing
+  BOOLEAN               OpSize16; // 16-bit operand size after prefix/Rex.W
+
+
+  //
   // Immediate.  imm8 for SSE4.2 compare/blend/extract ops.
   //
   UINT8                 ImmSize;   // 0, 1, 2, 4

@@ -22,6 +22,7 @@
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/DebugLib.h>
 #include <Library/PrintLib.h>
@@ -783,6 +784,14 @@ VmxSetupVmcsHost (
 // current execution context, so we capture the caller's RIP via a tiny
 // calling-convention shim.
 // ---------------------------------------------------------------------------
+//
+// DIAGNOSTIC: raw progress markers on Bochs's port 0xE9 (its debug console,
+// enabled with "port_e9_hack: enabled=1").  The DEBUG() path needs the
+// emulated UART to be healthy, which is exactly what is in doubt on the
+// CloverEFI/SeaBIOS boot, so init progress is signalled independently.
+//
+#define VMX_MARK(c)  IoWrite8 (0xE9, (UINT8)(c))
+
 STATIC
 EFI_STATUS
 VmxSetupVmcsGuest (
@@ -1023,7 +1032,8 @@ VmxInitializeForCpu (
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] VMX already on for cpu%lu - re-VMPTRLD existing "
             "VMCS (idempotent re-entry)\n", CpuIndex));
-    Err = AsmVmptrld (Ctx->VmcsPhys);
+    VMX_MARK ('B');
+  Err = AsmVmptrld (Ctx->VmcsPhys);
     if (Err != 0) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] VMPTRLD err=%u on re-entry (cpu%lu)\n",
@@ -1131,6 +1141,7 @@ VmxInitializeForCpu (
   //
   // VMCLEAR before VMPTRLD, then load and configure.
   //
+  VMX_MARK ('A');
   Err = AsmVmclear (Ctx->VmcsPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMCLEAR err=%u (cpu%lu)\n", Err, CpuIndex));
@@ -1143,6 +1154,7 @@ VmxInitializeForCpu (
     return EFI_DEVICE_ERROR;
   }
 
+  VMX_MARK ('C');
   Status = VmxSetupVmcsHost (Ctx);
   if (EFI_ERROR (Status)) {
     return Status;
@@ -1153,11 +1165,13 @@ VmxInitializeForCpu (
   // leave them at 0 here, then re-write them at launch time so the
   // most current register state is used.
   //
+  VMX_MARK ('D');
   Status = VmxSetupVmcsGuest (Ctx, 0, 0, 0);
   if (EFI_ERROR (Status)) {
     return Status;
   }
 
+  VMX_MARK ('E');
   Status = VmxSetupVmcsControls (Ctx);
   if (EFI_ERROR (Status)) {
     return Status;
@@ -1167,8 +1181,10 @@ VmxInitializeForCpu (
   // that image's copy of gVmxContext[].  Refresh this CPU's initialized
   // context before VMLAUNCH; syncing only after StartupAllAPs returns is
   // too late because an AP can take a VM-exit immediately after launch.
+  VMX_MARK ('F');
   VmxHostSyncCpuState (CpuIndex);
 
+  VMX_MARK ('G');
   DEBUG ((DEBUG_INFO, "[Sse42Hv] VMX initialised on cpu%lu\n", CpuIndex));
   return EFI_SUCCESS;
 }

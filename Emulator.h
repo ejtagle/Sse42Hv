@@ -112,6 +112,28 @@ EmulatorEmulateStream (
   );
 
 //
+// Select the execution mode used by subsequent Decode() calls.  Mode16 =
+// TRUE means a 16-bit default operand/address size (VM86 or 16-bit protected
+// mode): 66/67 then toggle to 32 bits, ModR/M uses the 16-bit addressing
+// forms and the data-segment base is applied.  FALSE (the default) is long
+// mode, i.e. everything the Windows/Wolfdale path does.
+//
+VOID
+EmulatorSetDecodeMode16 (
+  IN BOOLEAN  Mode16
+  );
+
+//
+// Segment bases for the synthetic (KAT) path, where no VMCS can be read.
+// Index with X86_SEG_* (1..6).  Only consulted while VMX is not on.
+//
+VOID
+EmulatorSetTestSegmentBase (
+  IN UINT32  Seg,
+  IN UINT64  Base
+  );
+
+//
 // Comprehensive per-opcode known-answer test (KAT) harness.
 // Drives every supported instruction form through the emulator with
 // Python-reference-computed expected values, and prints a PASS/FAIL

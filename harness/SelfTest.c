@@ -944,6 +944,31 @@ LoadHypervisor (
                            )))
     {
       Serial ("[SELFTEST] kernel boot scheduled at ReadyToBoot\r\n");
+
+      //
+      // Legacy-BIOS boot managers (CloverEFI boot7) never signal
+      // gEfiEventReadyToBootGuid, so the kernel would never start.  Arm a
+      // one-shot fallback timer as well: a real UEFI BDS always reaches
+      // ReadyToBoot long before this expires (and starting the kernel leaves
+      // boot services, after which no timer can fire), so the fallback only
+      // ever runs on a BIOS-resident loader.
+      //
+      {
+        EFI_EVENT  Fallback = NULL;
+
+        if (!EFI_ERROR (gBS->CreateEvent (
+                               EVT_TIMER | EVT_NOTIFY_SIGNAL,
+                               TPL_CALLBACK,
+                               BootKernel,
+                               NULL,
+                               &Fallback
+                               )))
+        {
+          gBS->SetTimer (Fallback, TimerRelative, 5 * 10000000ull);   // 5 s
+          Serial ("[SELFTEST] kernel boot fallback timer armed (5 s, no "
+                  "ReadyToBoot)\r\n");
+        }
+      }
     }
   }
   return HvSize;
