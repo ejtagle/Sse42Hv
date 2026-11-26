@@ -766,6 +766,23 @@ S3VmxReArm (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 resume: BSP re-launched into VMX non-root - "
           "wake vector will run as a guest\n"));
+
+  //
+  // DIAGNOSTIC: we are the guest now.  Report where the boot-script executor
+  // will resume when this callback returns, plus the bytes at that address, so
+  // a post-resume stall can be attributed to a bad captured RSP/return address
+  // instead of being invisible (the executor's own DEBUG goes to the firmware's
+  // debug channel, which is not captured in this rig).
+  //
+  {
+    UINT64  Rsp;
+    UINT64  Ret;
+
+    __asm__ __volatile__ ("movq %%rsp, %0" : "=r" (Rsp));
+    Ret = (UINT64)(UINTN)__builtin_return_address (0);
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 resume: guest rsp=0x%lx caller=0x%lx\n", Rsp, Ret));
+  }
 }
 
 //
