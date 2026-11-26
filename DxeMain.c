@@ -1309,21 +1309,13 @@ GuestModeSelfTest (
 // transition (in both image instances) so no future teardown path
 // touches gBS after the OS owns the machine.
 //
-// v0.24.0 - when PcdSse42HvDeferVmxonToExitBootServices is TRUE, this
-// callback is also where VmxInitialize / StartupAllAPs / VmxLaunchGuest
-// actually run.  CloverEFI's BiosVideo.efi / BiosBlockIO.efi switch back
-// to 16-bit Real Mode in the pre-boot menu and during the bootmgfw.efi
-// load; Wolfdale lacks Unrestricted Guest, so VMX non-root cannot run
-// Real-Mode code.  By ExitBootServices() the CPU is permanently in
-// 64-bit Long Mode with paging, and CloverEFI will never again make a
-// Real-Mode BIOS call - that is the only safe place to launch VMX on a
-// CloverEFI + Wolfdale platform.  See PcdSse42HvDeferVmxonToExitBootServices
-// in Sse42HvDxe.dec.
-//
-//
-// Module-static state captured at entry, consumed by the ExitBootServices
-// callback when VMXON is deferred.  Populated only when
-// PcdSse42HvDeferVmxonToExitBootServices is TRUE; otherwise unused.
+// There is no deferred-VMXON path any more.  It existed because CloverEFI's
+// BiosVideo.efi / BiosBlockIO.efi drop to 16-bit Real Mode for BIOS calls and
+// Wolfdale has no Unrestricted Guest, so VMX non-root used to be unable to run
+// them - the launch had to wait for ExitBootServices.  With
+// SSE42HV_VM86_REALMODE_THUNKS those thunks run as VM86 guests, so VMX is armed
+// at driver entry on every firmware and this callback only records the
+// transition.
 //
 // C4 (v0.25.9): this driver deliberately does NOT register a
 // gEfiEventVirtualAddressChangeGuid callback.  The OS calls
@@ -1351,68 +1343,7 @@ GuestModeSelfTest (
 // (e.g. exposing a hypervisor services protocol to the OS), that port
 // MUST register the callback and convert every runtime pointer.
 //
-STATIC EFI_HANDLE             mImageHandle;
-STATIC EFI_MP_SERVICES_PROTOCOL *mMpServices;
-STATIC UINTN                  mNumCpus;
-STATIC BOOLEAN                mVmxDeferred = FALSE;
-STATIC BOOLEAN                mCloverEfi  = FALSE;  // runtime: TRUE on CloverEFI-like firmware
 
-//
-// v13: CloverEFI autodetection.  CloverEFI (and any legacy-CSM firmware) makes
-// 16-bit Real-Mode BIOS thunks during the boot menu and while the OS loader reads
-// the disk (BiosVideo/BiosBlockIO).  On a Wolfdale there is no Unrestricted Guest,
-// so VMX non-root cannot run Real-Mode code: VMXON must wait until ExitBootServices.
-// OVMF (and a real UEFI machine) never thunks, so it can arm earlier.
-//
-// The one compile-time knob is replaced by a runtime decision derived from the
-// firmware vendor string, so a single binary covers both the OVMF/Bochs rig and the
-// ASUS P5G41T-M LX + CloverEFI rev boot7 production target.
-//
-STATIC
-BOOLEAN
-Sse42HvDetectCloverEfi (
-  VOID
-  )
-{
-  CONST CHAR16  *Vendor;
-  UINTN          i;
-
-  if (gST == NULL || gST->FirmwareVendor == NULL) {
-    // No vendor string at all: the Bochs/OVMF rig is the case we are running, and
-    // OVMF never does Real-Mode thunks, so arm early.  A real CloverEFI always
-    // reports "Clover" and is detected below.
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] FirmwareVendor unavailable - assuming not CloverEFI (arm early)\n"));
-    return FALSE;
-  }
-  Vendor = gST->FirmwareVendor;
-
-  // Identify CloverEFI: it is the one firmware that thunks to 16-bit Real Mode
-  // during the boot menu and the OS-loader disk reads.  That used to force the
-  // VMXON deferral to ExitBootServices (a UG-less Wolfdale cannot run PE=0 in
-  // VMX non-root).  With SSE42HV_VM86_REALMODE_THUNKS those thunks run as VM86
-  // guests, so this result no longer changes when VMX is armed: the single,
-  // firmware-independent path is arming at driver entry.
-  // OVMF, a real UEFI machine, and anything else never thunk, so they arm early.
-  for (i = 0; Vendor[i] != 0 && Vendor[i + 5] != 0; i++) {
-    if ((Vendor[i]     == L'C' || Vendor[i]     == L'c') &&
-        (Vendor[i + 1] == L'l' || Vendor[i + 1] == L'L') &&
-        (Vendor[i + 2] == L'o' || Vendor[i + 2] == L'O') &&
-        (Vendor[i + 3] == L'v' || Vendor[i + 3] == L'V') &&
-        (Vendor[i + 4] == L'e' || Vendor[i + 4] == L'E') &&
-        (Vendor[i + 5] == L'r' || Vendor[i + 5] == L'R')) {
-      DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] CloverEFI detected - real-mode BIOS thunks are "
-              "virtualised in VM86, so VMX is armed at entry like everywhere "
-              "else (no ExitBootServices deferral)\n"));
-      return TRUE;
-    }
-  }
-
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] not CloverEFI - arming before ExitBootServices\n"));
-  return FALSE;
-}
 
 
 //
@@ -1438,11 +1369,7 @@ Sse42HvExitBootServicesCallback (
   // v13: an unconditional trace so a queued-but-never-dispatched EBS event is
   // visible.  EDK2 queues ExitBootServices notifications and dispatches them
   // only on TPL unwind, so this line NOT appearing is itself the diagnosis.
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] ExitBootServices callback FIRED (mVmxDeferred=%u)\n",
-          (UINT64)(mVmxDeferred ? 1 : 0)));
-
-  EFI_STATUS  Status;
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] ExitBootServices callback FIRED\n"));
 
   //
   // Idempotency guard.  winload (and other UEFI OS loaders) can re-fire
@@ -1471,118 +1398,6 @@ Sse42HvExitBootServicesCallback (
     return;
   }
 
-  if (mVmxDeferred) {
-    //
-    // Deferred-launch path (CloverEFI).  The ACPI scan, host-block
-    // relocation, APIC-ID map, S3 dispatch hook and park-VMCS build all
-    // ran at DXE entry; what was deferred is the actual VMXON +
-    // AP bring-up + BSP launch.  At this point the firmware has
-    // committed to handing control to the OS loader, the CPU is in
-    // 64-bit Long Mode, and CloverEFI will never again make a Real-Mode
-    // BIOS thunk - so VMX non-root is finally safe to enter.
-    //
-    // The ExitBootServices notification fires BEFORE the firmware
-    // actually tears down boot-services memory, so gBS is still usable
-    // here; we use it for nothing (everything below is direct VMX
-    // setup) but we MUST finish VMLAUNCH before returning, because the
-    // firmware will free our image pages the instant this callback
-    // returns.  The host-block relocation at entry already copied the
-    // image into EfiRuntimeServicesCode; the VMCS HOST_RIP we write
-    // below points at the surviving copy.
-    //
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] ExitBootServices: deferred VMX launch (CloverEFI "
-            "path) - bringing up VMX now\n"));
-
-    Status = VmxInitialize ();
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] ExitBootServices: VmxInitialize failed: %r - "
-              "OS will boot on bare metal\n", Status));
-      VmxHostNotifyExitBootServices ();
-      return;
-    }
-
-    if (mMpServices != NULL && mNumCpus > 1) {
-      Status = mMpServices->StartupAllAPs (
-                              mMpServices,
-                              ApVmxEntry,
-                              TRUE,
-                              NULL,
-                              0,
-                              NULL,
-                              NULL
-                              );
-      if (EFI_ERROR (Status)) {
-        DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] ExitBootServices: StartupAllAPs returned %r - "
-                "some APs may not be virtualised; continuing BSP launch\n",
-                Status));
-      } else {
-        DEBUG ((DEBUG_INFO,
-                "[Sse42Hv] ExitBootServices: all APs launched into VMX "
-                "non-root\n"));
-      }
-      //
-      // H1 (v0.25.9): sweep per-AP status.  Tear down any AP that
-      // initialised VMX but failed to launch, releasing its stale
-      // allocations before the BSP launch.
-      //
-      Sse42HvApTeardownSweep (mNumCpus);
-
-
-    }
-
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] ExitBootServices: launching BSP guest (VMLAUNCH)\n"));
-    Status = AsmVmxLaunchTrampoline (0);
-    if (EFI_ERROR (Status)) {
-      //
-      // A failed VMLAUNCH leaves the rejected field in the VMCS instruction-
-      // error field.  "Device Error" alone says nothing; this names the field
-      // (SDM: 7 = invalid guest state, 8 = MSR loading, ...).
-      //
-      UINTN  VmxInsnErr = 0;
-      (VOID)VmxRead (VMCS_RO_INSTR_ERROR, &VmxInsnErr);
-      {
-        UINTN  VmxEntryC = 0, VmxExitC = 0, VmxProcC = 0;
-        UINTN  VmxCr0 = 0, VmxCr4 = 0;
-        (VOID)VmxRead (VMCS_CTRL_ENTRY, &VmxEntryC);
-        (VOID)VmxRead (VMCS_CTRL_EX, &VmxExitC);
-        (VOID)VmxRead (VMCS_CTRL_PROCESSOR, &VmxProcC);
-        (VOID)VmxRead (VMCS_GUEST_CR0, &VmxCr0);
-        (VOID)VmxRead (VMCS_GUEST_CR4, &VmxCr4);
-        DEBUG ((DEBUG_ERROR,
-                "[Sse42Hv]   entry=0x%lx exit=0x%lx proc=0x%lx cr0=0x%lx cr4=0x%lx efer=0x%lx\n",
-                (UINT64)VmxEntryC, (UINT64)VmxExitC, (UINT64)VmxProcC,
-                (UINT64)VmxCr0, (UINT64)VmxCr4,
-                (UINT64)gVmxContext[0].GuestEfer));
-      }
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] ExitBootServices: launch insn_err=0x%lx\n",
-              (UINT64)VmxInsnErr));
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] ExitBootServices: BSP launch failed: %r - OS "
-              "will boot on bare metal\n", Status));
-      VmxHostNotifyExitBootServices ();
-      return;
-    }
-
-    //
-    // VMX is now armed.  Mark the idempotency flag so a winload re-fire
-    // of ExitBootServices (memory-map key changed) does NOT re-run the
-    // whole bring-up.  We are in VMX non-root as the guest at this
-    // point; returning from the callback hands control back to the
-    // firmware, which immediately transfers to the OS loader - also as
-    // a guest.
-    //
-    mExitBsVmxArmed = TRUE;
-    if (FeaturePcdGet (PcdSse42HvVerbose)) {
-      GuestModeSelfTest ();
-    }
-    mVmxDeferred = FALSE;
-    return;
-  }
 
   VmxHostNotifyExitBootServices ();
   mExitBsVmxArmed = TRUE;
@@ -1635,17 +1450,6 @@ Sse42HvReadyToBootCallback (
   // function the guest silently ran BARE METAL (no VM exits, raw CPUID, no
   // x2APIC) - a run in which Windows would crash on the missing POPCNT/SSE4.2.
   //
-  if (!mCloverEfi && mVmxDeferred) {
-    //
-    // Only reachable when SSE42HV_VM86_REALMODE_THUNKS is 0.  With it set,
-    // mVmxDeferred is forced FALSE and VMX is already armed at driver entry -
-    // on CloverEFI too, because the real-mode BIOS thunks run as VM86 guests
-    // instead of being a reason to wait for ExitBootServices.
-    //
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] legacy deferral path: arming VMX at ReadyToBoot\n"));
-    Sse42HvExitBootServicesCallback (NULL, NULL);
-  }
 
   //
   // The ACPI tables are only published during BDS, so the MADT rewrite done at
@@ -1916,12 +1720,6 @@ Sse42HvDxeEntry (
   // Without it, keep the old behaviour: defer to ExitBootServices on anything
   // that might thunk.
   //
-  mCloverEfi  = Sse42HvDetectCloverEfi ();
-#if SSE42HV_VM86_REALMODE_THUNKS
-  mVmxDeferred = FALSE;   // real-mode thunks are virtualised, arm now
-#else
-  mVmxDeferred = TRUE;
-#endif
 
   //
   // Evidence line: the RAW host CPUID.1 (before any of our masking) -
@@ -2109,7 +1907,11 @@ Sse42HvDxeEntry (
   // until launch).  The park VMCSes it builds must exist before
   // launch too, so the dispatch hook is armed before ExitBootServices.
   //
-  if (!mVmxDeferred) {
+  //
+  // VMX is always armed at driver entry: the real-mode BIOS thunks that
+  // used to force an ExitBootServices deferral run as VM86 guests.
+  //
+  {
     Status = VmxInitialize ();
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxInitialize failed: %r\n", Status));
@@ -2146,11 +1948,6 @@ Sse42HvDxeEntry (
       //
       Sse42HvApTeardownSweep (NumCpus);
     }
-  } else {
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] VMXON deferred to ExitBootServices (CloverEFI path - "
-            "Wolfdale lacks Unrestricted Guest, Real-Mode BIOS thunks "
-            "would VM-fail if VMX non-root were entered now)\n"));
   }
 
   //
@@ -2205,12 +2002,6 @@ Sse42HvDxeEntry (
   // tears down boot-services memory).
   //
   ExitBtEvent = NULL;
-  if (mVmxDeferred) {
-    mImageHandle = ImageHandle;
-    mMpServices = MpServices;
-    mNumCpus    = NumCpus;
-    mVmxDeferred = TRUE;
-  }
   Status = gBS->CreateEventEx (
                   EVT_NOTIFY_SIGNAL,
                   TPL_CALLBACK,
@@ -2267,12 +2058,6 @@ Sse42HvDxeEntry (
   // Unrestricted Guest).  Return EFI_SUCCESS and let the ExitBootServices
   // callback bring VMX up just before the OS takes the machine.
   //
-  if (mVmxDeferred) {
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] returning from DXE entry - VMX launch deferred to "
-            "ExitBootServices callback\n"));
-    return EFI_SUCCESS;
-  }
 
   //
   // Launch the BSP guest via the trampoline (which captures this CPU's

@@ -72,41 +72,6 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE|BOOLEAN|0x00000004
 
-  #
-  # Defer VMXON + the guest launch to the ExitBootServices callback
-  # (v0.24.0 CloverEFI adaptation).  TRUE: the DXE entry point does
-  # every safe preparation (CPU detection, ACPI scan, host-block
-  # relocation, APIC-ID map, AP park-VMCS build, S3 dispatch hook
-  # registration) but defers the actual VmxInitialize / VmxLaunchGuest
-  # / StartupAllAPs to the ExitBootServices notification.  FALSE
-  # (default): the entry point launches VMX non-root before returning,
-  # matching the OVMF-on-Bochs test platform.
-  #
-  # Why this matters: CloverEFI is a software UEFI layer running on
-  # top of Legacy BIOS interrupts (INT 10h video, INT 13h disk).  Its
-  # BiosVideo.efi / BiosBlockIO.efi drivers switch the CPU back to
-  # 16-bit Real Mode in the pre-boot menu and during the bootmgfw.efi
-  # load.  Wolfdale (Penryn-45nm) lacks Unrestricted Guest (UG was
-  # introduced in Westmere), so VMX non-root cannot natively run
-  # 16-bit Real Mode - VM-entry would fail with invalid guest state
-  # on the very first BIOS thunk.  By ExitBootServices() the CPU is
-  # permanently in 64-bit Long Mode with paging, and CloverEFI will
-  # never again make a Real-Mode BIOS call.  Launching VMX there is the
-  # only correct place for a UEFI-over-Legacy-BIOS environment.
-  #
-  # The downside is that no exit path runs between ExitBootServices and
-  # the OS loader's first emulated instruction, so any #UD that fires
-  # before the host-block relocation has been wired into HOST_RIP would
-  # land in freed boot-services memory.  The relocation is therefore
-  # completed in the ExitBootServices callback itself (not deferred)
-  # so the moment VMLAUNCH happens the VMCS HOST_RIP already points at
-  # the surviving copy.
-  #
-  # Default FALSE so the OVMF-on-Bochs smoke test stays unchanged; flip
-  # to TRUE for the production CloverEFI + ASUS P5G41T-M LX + Wolfdale
-  # deployment.
-  #
-  gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|FALSE|BOOLEAN|0x00000005
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
 gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008

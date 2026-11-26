@@ -140,13 +140,6 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE
 
-  # v13: the arming point is now decided at RUNTIME by Sse42HvDetectCloverEfi()
-  # (DxeMain.c), not by a compile-time PCD.  A single binary covers both targets:
-  #   - OVMF / real UEFI / unknown (NULL vendor) -> mCloverEfi=FALSE, arm at ReadyToBoot
-  #   - CloverEFI (detected vendor)              -> mCloverEfi=TRUE,  defer to ExitBootServices
-  # The two PCDs below are retained only for reference and are no longer read.
-  gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|FALSE
-  gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE
   # v0.26: disable the guest-mode self-test (GuestModeSelfTest) for the kernel-boot
   # run; it runs right after the BSP VMLAUNCH and its raw-CPUID output gets
   # interrupted by a live timer interrupt, which is the remaining post-launch bug.

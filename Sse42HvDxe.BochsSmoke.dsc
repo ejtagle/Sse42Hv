@@ -98,7 +98,6 @@
   # deployment (VMXON deferred to ExitBootServices so Real-Mode BIOS
   # thunks don't fail VM-entry on a UG-less CPU).  Default FALSE keeps
   # the OVMF-on-Bochs smoke-test path unchanged.
-  gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices|TRUE
 
 [Components]
   Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf

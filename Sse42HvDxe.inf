@@ -96,7 +96,6 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvVerbose
   gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable
-  gSse42HvTokenSpaceGuid.PcdSse42HvDeferVmxonToExitBootServices
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot
 
