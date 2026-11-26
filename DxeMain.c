@@ -1702,23 +1702,18 @@ Sse42HvDxeEntry (
   UINTN                     NumCpus;
   EFI_EVENT                 ExitBtEvent;
   EFI_EVENT                 ReadyToBootEvent;
+  EFI_TPL                   OldTpl;
 
   if (!ShouldRunHere ()) {
     return EFI_UNSUPPORTED;
   }
 
   //
-  // Runtime arming decision.
-  //
-  // With SSE42HV_VM86_REALMODE_THUNKS the firmware's real-mode BIOS/disk thunks
-  // are emulated in VM86, so VMX non-root no longer VM-fails on them and the
-  // arm does NOT have to wait for ExitBootServices.  That removes the whole
-  // class of "the EBS notification was never dispatched -> the OS boots on bare
-  // metal" failures (commit 722dada), which Windows cannot survive: it requires
-  // POPCNT/SSE4.2 which the Wolfdale LAPIC-less host does not have.
-  //
-  // Without it, keep the old behaviour: defer to ExitBootServices on anything
-  // that might thunk.
+  // VMX is always armed at driver entry (4e7f72f removed the
+  // ExitBootServices deferral).  After the BSP's VMLAUNCH the firmware runs
+  // as a VMX guest, so its real-mode BIOS/disk thunks (CloverEFI's
+  // BiosVideo/BiosBlockIO) become VM exits and are turned into VM86 guests
+  // by VmxEnterVm86RealMode (SSE42HV_VM86_REALMODE_THUNKS).
   //
 
   //
@@ -1889,33 +1884,39 @@ Sse42HvDxeEntry (
   DEBUG ((DEBUG_INFO, "[Sse42Hv] initialising VMX...\n"));
 
   //
-  // v0.24.0 - CloverEFI path: defer the actual VMXON / AP bring-up /
-  // BSP launch to the ExitBootServices callback.  CloverEFI's
-  // BiosVideo.efi / BiosBlockIO.efi drop into 16-bit Real Mode during
-  // the pre-boot menu and the bootmgfw.efi load; Wolfdale lacks
-  // Unrestricted Guest, so VMX non-root would VM-fail on the first
-  // real-mode thunk.  By ExitBootServices the CPU is permanently in
-  // 64-bit Long Mode, so we launch there.  Every preparation that
-  // does NOT touch VMX state still runs here (CPU detect, ACPI scan,
-  // host-block relocation, APIC map, S3 dispatch hook + park VMCSes);
-  // only the VMXON+launch itself is deferred.
+  // Root-mode window: from the first CR4.VMXE write (VmxInitialize) until
+  // the BSP's VMLAUNCH this CPU runs in VMX root.  In that state a `mov
+  // cr0` that clears CR0.PE raises #GP (SDM Vol. 3C 25.2: VMX root
+  // operation requires CR0.PE=1) and no VMCS intercept can trap it.
+  // CloverEFI's firmware still runs BIOS/GRUB real-mode thunks from timer
+  // dispatch (`mov cr0, 0x60000030`, CS base 0x98000) while our entry is
+  // executing; with CR4.VMXE set that #GP'd and triple-faulted the machine
+  // mid-init - Bochs reports "check_CR0(0x60000030): attempt to clear
+  // CR0.PE/CR0.PG in vmx mode".  Such a thunk is only safe once it is a
+  // *guest* CR0 write (routed to VmxEnterVm86RealMode), i.e. after
+  // VMLAUNCH.
   //
-  // S3ResumeInit runs here in BOTH paths: it requires the per-CPU
+  // So hold TPL_HIGH_LEVEL across the whole window: the DXE core implements
+  // TPL_HIGH_LEVEL as gCpu->DisableInterrupt() (CLI), which keeps every
+  // firmware handler off this CPU between the CR4.VMXE write and the
+  // launch.  It is restored in guest mode right after the launch returns,
+  // and on every pre-launch error path after VMX teardown has cleared VMXE.
+  //
+  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+
+  // S3ResumeInit runs before the BSP launch: it requires the per-CPU
   // gVmxContext to exist (built by VmxHostPrepare) and the BSP VMCS
   // to still be CLEAR (which it is, because VmxInitialize has not
   // happened yet - it allocates the VMCS arena but does not VMPTRLD
   // until launch).  The park VMCSes it builds must exist before
   // launch too, so the dispatch hook is armed before ExitBootServices.
   //
-  //
-  // VMX is always armed at driver entry: the real-mode BIOS thunks that
-  // used to force an ExitBootServices deferral run as VM86 guests.
-  //
   {
     Status = VmxInitialize ();
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxInitialize failed: %r\n", Status));
       VmxHostTeardown ();
+      gBS->RestoreTPL (OldTpl);
       return Status;
     }
 
@@ -2048,16 +2049,9 @@ Sse42HvDxeEntry (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] protocol install failed: %r\n", Status));
     VmxTeardown ();
+    gBS->RestoreTPL (OldTpl);
     return Status;
   }
-
-  //
-  // CloverEFI deferred path: do NOT launch VMX here.  The OS loader's
-  // pre-ExitBootServices phase still makes Real-Mode BIOS thunks;
-  // VMXON now would VM-fail on the first one (Wolfdale has no
-  // Unrestricted Guest).  Return EFI_SUCCESS and let the ExitBootServices
-  // callback bring VMX up just before the OS takes the machine.
-  //
 
   //
   // Launch the BSP guest via the trampoline (which captures this CPU's
@@ -2069,6 +2063,10 @@ Sse42HvDxeEntry (
   // carries on in non-root mode.  From that point onward this driver's
   // original image only runs in VMX root, via the exit handlers in
   // the reserved-memory copy.
+  //
+  // Interrupts are still off (TPL_HIGH_LEVEL) from here to the launch:
+  // the guest inherits RFLAGS.IF=0 and RestoreTPL, executed in guest mode
+  // below, is what re-enables them.
   //
   DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH)...\n"));
 
@@ -2082,6 +2080,7 @@ Sse42HvDxeEntry (
   // With that fixed, the guest must survive live timer interrupts.
   //
   Status = AsmVmxLaunchTrampoline (0);
+
   //
   // DIAGNOSTIC: this is the FIRST instruction executed in guest mode
   // (VMX non-root).  The GUESTEN diagnostic was removed once the
@@ -2090,6 +2089,12 @@ Sse42HvDxeEntry (
   //
   DEBUG ((DEBUG_INFO, "[Sse42Hv] AsmVmxLaunchTrampoline returned Status=0x%Lx\n", (UINT64)Status));
   if (EFI_ERROR (Status)) {
+    //
+    // VMLAUNCH failed: still in VMX root, interrupts still off.  Tear VMX
+    // down first (VmxTeardown clears CR4.VMXE) and only then let the
+    // firmware have interrupts back - restoring TPL with VMXE set would
+    // re-open the root-mode real-mode-thunk #GP window.
+    //
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] BSP launch failed: %r\n", Status));
     gBS->UninstallMultipleProtocolInterfaces (
            Handle,
@@ -2098,8 +2103,18 @@ Sse42HvDxeEntry (
            NULL
            );
     VmxTeardown ();
+    gBS->RestoreTPL (OldTpl);
     return Status;
   }
+
+  //
+  // Back in VMX non-root: the firmware (and this entry) now run as a guest,
+  // so firmware real-mode thunks are VM exits handled by
+  // VmxEnterVm86RealMode.  Re-enable interrupts, held off across the
+  // root-mode window above.  This must be the first thing the guest does:
+  // the APIC timer has been masked for the whole arm.
+  //
+  gBS->RestoreTPL (OldTpl);
 
   //
   // Guest-mode return: EFI_SUCCESS in RAX, executing in VMX non-root.
