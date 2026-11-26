@@ -1885,13 +1885,24 @@ Sse42HvDxeEntry (
   }
 
   //
-  // v13: runtime arming decision.  CloverEFI (and unknown/legacy firmware)
-  // defers VMXON to ExitBootServices; OVMF arms before it (see the detector).
-  // Always defer the *entry-point* launch: it is only ever safe at ReadyToBoot
-  // (OVMF) or ExitBootServices (CloverEFI).
+  // Runtime arming decision.
+  //
+  // With SSE42HV_VM86_REALMODE_THUNKS the firmware's real-mode BIOS/disk thunks
+  // are emulated in VM86, so VMX non-root no longer VM-fails on them and the
+  // arm does NOT have to wait for ExitBootServices.  That removes the whole
+  // class of "the EBS notification was never dispatched -> the OS boots on bare
+  // metal" failures (commit 722dada), which Windows cannot survive: it requires
+  // POPCNT/SSE4.2 which the Wolfdale LAPIC-less host does not have.
+  //
+  // Without it, keep the old behaviour: defer to ExitBootServices on anything
+  // that might thunk.
   //
   mCloverEfi  = Sse42HvDetectCloverEfi ();
+#if SSE42HV_VM86_REALMODE_THUNKS
+  mVmxDeferred = FALSE;   // real-mode thunks are virtualised, arm now
+#else
   mVmxDeferred = TRUE;
+#endif
 
   //
   // Evidence line: the RAW host CPUID.1 (before any of our masking) -

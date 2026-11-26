@@ -1,4 +1,4 @@
-/** @file
+﻿/** @file
   Internal shared types used across the SSE4.2 hypervisor.
 
   Copyright (c) 2024, Z.ai. All rights reserved.
@@ -25,6 +25,20 @@
 // (lgdt/lidt/mov cr0/int) come back to us as exceptions.
 //
 #define SSE42HV_SIPI_VM86      1   // VM86 launch path (re-enabled for verification)
+
+//
+// BSP real-mode thunk emulation.  CloverEFI's BiosVideo/BiosBlockIO still drop
+// into 16-bit Real Mode while they are UEFI applications.  A UG-less CPU cannot
+// run a guest with CR0.PE=0, so instead of deferring VMXON to ExitBootServices
+// (the deferral whose notification is easily lost - which leaves the OS on bare
+// metal) we run the thunk in VM86: PE=1/PG=1 on the identity tables, LMA=0,
+// RFLAGS.VM=1, flat 16-bit DPL-3 segments.  With this ON the VMX arm no longer
+// has to wait for the loader, so it can happen at driver entry.
+//
+// See docs/PLAN_BSP_VM86_REAL_MODE_THUNKS.md and VmxExit.c's
+// VmxEnterVm86RealMode / VmxLeaveVm86RealMode.
+//
+#define SSE42HV_VM86_REALMODE_THUNKS  0
 #include <Protocol/MpService.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include "Vmx.h"
@@ -187,6 +201,45 @@ typedef struct {
 
   BOOLEAN               ShadowPaging;      ///< guest believes CR0.PG=0
   UINT64                ShadowCr3;         ///< CR3 to install when it re-enables PG
+
+  //
+  // BSP real-mode thunk emulation (PcdSse42HvVm86RealModeThunks).  While a
+  // firmware thunk runs in VM86 we must be able to put the long-mode state back
+  // exactly as it was, so snapshot everything the transition rewrites.
+  //
+  BOOLEAN               GuestVm86Mode;     ///< TRUE while a real-mode thunk runs
+  UINT64                Vm86SavedCr0;      ///< CR0 at the CR0.PE=0 write
+  UINT64                Vm86SavedCr4;
+  UINT64                Vm86SavedCr3;
+  UINT64                Vm86SavedEfer;     ///< EFER before LME was cleared
+  UINT64                Vm86SavedRip;      ///< long-mode resume RIP
+  UINT64                Vm86SavedRsp;
+  UINT64                Vm86SavedRflags;
+  UINT64                Vm86SavedCsBase;
+  UINTN                Vm86SavedCsSel;
+  UINTN                Vm86SavedCsAr;
+  UINTN                Vm86SavedCsLimit;
+  UINTN                Vm86SavedSsSel;
+  UINTN                Vm86SavedSsAr;
+  UINTN                Vm86SavedSsLimit;
+  UINT64                Vm86SavedSsBase;
+  UINTN                Vm86SavedDsSel;
+  UINTN                Vm86SavedDsAr;
+  UINTN                Vm86SavedDsLimit;
+  UINT64                Vm86SavedDsBase;
+  UINTN                Vm86SavedEsSel;
+  UINTN                Vm86SavedEsAr;
+  UINTN                Vm86SavedEsLimit;
+  UINT64                Vm86SavedEsBase;
+  UINTN                Vm86SavedFsSel;
+  UINTN                Vm86SavedFsAr;
+  UINTN                Vm86SavedFsLimit;
+  UINT64                Vm86SavedFsBase;
+  UINTN                Vm86SavedGsSel;
+  UINTN                Vm86SavedGsAr;
+  UINTN                Vm86SavedGsLimit;
+  UINT64                Vm86SavedGsBase;
+  UINTN                Vm86SavedEntryCtls;
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
