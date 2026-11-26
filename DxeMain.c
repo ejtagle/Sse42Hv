@@ -1387,9 +1387,12 @@ Sse42HvDetectCloverEfi (
   }
   Vendor = gST->FirmwareVendor;
 
-  // Defer to ExitBootServices only when we positively see "Clover": CloverEFI is
-  // the one firmware that thunks to 16-bit Real Mode during the boot menu and the
-  // OS-loader disk reads, which VMX non-root cannot run on a UG-less Wolfdale.
+  // Identify CloverEFI: it is the one firmware that thunks to 16-bit Real Mode
+  // during the boot menu and the OS-loader disk reads.  That used to force the
+  // VMXON deferral to ExitBootServices (a UG-less Wolfdale cannot run PE=0 in
+  // VMX non-root).  With SSE42HV_VM86_REALMODE_THUNKS those thunks run as VM86
+  // guests, so this result no longer changes when VMX is armed: the single,
+  // firmware-independent path is arming at driver entry.
   // OVMF, a real UEFI machine, and anything else never thunk, so they arm early.
   for (i = 0; Vendor[i] != 0 && Vendor[i + 5] != 0; i++) {
     if ((Vendor[i]     == L'C' || Vendor[i]     == L'c') &&
@@ -1399,7 +1402,9 @@ Sse42HvDetectCloverEfi (
         (Vendor[i + 4] == L'e' || Vendor[i + 4] == L'E') &&
         (Vendor[i + 5] == L'r' || Vendor[i + 5] == L'R')) {
       DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] CloverEFI detected - deferring VMXON to ExitBootServices\n"));
+              "[Sse42Hv] CloverEFI detected - real-mode BIOS thunks are "
+              "virtualised in VM86, so VMX is armed at entry like everywhere "
+              "else (no ExitBootServices deferral)\n"));
       return TRUE;
     }
   }
@@ -1631,8 +1636,14 @@ Sse42HvReadyToBootCallback (
   // x2APIC) - a run in which Windows would crash on the missing POPCNT/SSE4.2.
   //
   if (!mCloverEfi && mVmxDeferred) {
+    //
+    // Only reachable when SSE42HV_VM86_REALMODE_THUNKS is 0.  With it set,
+    // mVmxDeferred is forced FALSE and VMX is already armed at driver entry -
+    // on CloverEFI too, because the real-mode BIOS thunks run as VM86 guests
+    // instead of being a reason to wait for ExitBootServices.
+    //
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] OVMF path: arming VMX at ReadyToBoot (CloverEFI defers to EBS)\n"));
+            "[Sse42Hv] legacy deferral path: arming VMX at ReadyToBoot\n"));
     Sse42HvExitBootServicesCallback (NULL, NULL);
   }
 
