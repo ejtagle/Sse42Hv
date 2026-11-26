@@ -275,7 +275,7 @@ VmxHostBuildIdentityPageTables (
     UINT64                 *Pdpt32;
     EFI_PHYSICAL_ADDRESS    Pdpt32Phys = 0xFFFFFFFF;
 
-    if (!EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiRuntimeServicesData,
+    if (!EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
                                        1, &Pdpt32Phys))) {
       Pdpt32 = (UINT64 *)(UINTN)Pdpt32Phys;
       ZeroMem (Pdpt32, 4096);
@@ -916,14 +916,22 @@ VmxHostPrepare (
   ImagePages = EFI_SIZE_TO_PAGES (mOriginalImageSize);
 
   //
-  // Allocate EfiRuntimeServicesCode for the relocated image copy.
-  // This memory type survives ExitBootServices and is marked
-  // executable-capable by the OS.
+  // Allocate EfiReservedMemoryType for the relocated image copy.
+  //
+  // This memory must survive ExitBootServices AND must never be handed to
+  // the OS.  EfiRuntimeServicesCode/Data survive ExitBootServices but the
+  // loader's e820 conversion (harness SelfTest.c: EfiTypeToE820) reports
+  // runtime memory as *usable RAM*, so starting with the kernel's page
+  // allocator init the OS hands out these very pages and overwrites the
+  // VMXON region, the VMCS, the MSR load/store areas and the host stacks -
+  // which shows up as "VMX LoadMSRs 1: broken msr index" + VMXABORT a few
+  // seconds into the kernel boot.  EfiReservedMemoryType is reported as
+  // e820 reserved, so nothing in the OS ever touches it.
   //
   ImagePhys = VMX_HOST_PHYSICAL_LIMIT - 1;
   Status = gBS->AllocatePages (
                   AllocateMaxAddress,
-                  EfiRuntimeServicesCode,
+                  EfiReservedMemoryType,
                   ImagePages,
                   &ImagePhys
                   );
@@ -935,7 +943,9 @@ VmxHostPrepare (
   }
 
   //
-  // Allocate EfiRuntimeServicesData for the per-CPU VMX-state arena.
+  // Allocate EfiReservedMemoryType for the per-CPU VMX-state arena (see the
+  // note above the image allocation: runtime memory is reported as usable
+  // RAM by the loader's e820 conversion and would be recycled by the OS).
   //
   // Sizing: VMX_HOST_ARENA_PER_CPU_PAGES per CPU (VMXON region, VMCS,
   // MSR bitmap, I/O bitmap A+B, host stack) PLUS a fixed infrastructure
@@ -953,7 +963,7 @@ VmxHostPrepare (
   ArenaPhys = VMX_HOST_PHYSICAL_LIMIT - 1;
   Status = gBS->AllocatePages (
                   AllocateMaxAddress,
-                  EfiRuntimeServicesData,
+                  EfiReservedMemoryType,
                   ArenaPages,
                   &ArenaPhys
                   );
