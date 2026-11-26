@@ -63,6 +63,18 @@
   #
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8
   #
+  # Byte-paced serial output.  BaseSerialPortLib16550 derives its burst size
+  # from this PCD: 0x07 (the MdeModulePkg default) means "FIFO enabled, 16
+  # bytes", so the library fills a 16-byte FIFO per LSR wait.  The emulated
+  # 16550 only has a FIFO when *software* sets FCR.FIFOE, which nothing does
+  # on COM2 (and which the guest's 8250 driver later turns off on COM1), so
+  # 14 of every 16 bytes were dropped ("write to tx hold register when not
+  # empty") and every long DEBUG line arrived shredded.  0x00 makes the
+  # library wait for THRE per byte, which is exactly the rate the emulated
+  # UART can absorb - no drops, every line intact.
+  #
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialFifoControl|0x00
+  #
   # DebugPropertyMask bits:
   #   BIT0 = DEBUG_PROPERTY_DEBUG_ASSERT_ENABLED
   #   BIT1 = DEBUG_PROPERTY_DEBUG_PRINT_ENABLED
@@ -118,6 +130,15 @@
   # Flip to TRUE only after a successful end-to-end suspend->resume
   # cycle under Bochs has been observed.
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|TRUE
+
+  #
+  # S3 END-TO-END TEST (temporary): 2 s after ReadyToBoot the driver writes
+  # S3 SLP_TYP|SLP_EN to PM1a_CNT itself, so a full suspend -> firmware S3
+  # resume (S3Resume2Pei + preserved boot script) -> hypervisor re-arm cycle
+  # runs without needing a guest that supports suspend.  Set FALSE for
+  # production: a real S3 request then comes from the OS.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE
 
   # v13: the arming point is now decided at RUNTIME by Sse42HvDetectCloverEfi()
   # (DxeMain.c), not by a compile-time PCD.  A single binary covers both targets:

@@ -1687,9 +1687,17 @@ Sse42HvReadyToBootCallback (
                      &TimerEvent
                      );
     if (!EFI_ERROR (Status2)) {
-      gBS->SetTimer (TimerEvent, TimerRelative, 2 * 10000000ull);   // 2 s in 100 ns units
+      //
+      // 40 ms: long enough that every ReadyToBoot callback (in particular
+      // OVMF's AcpiS3ContextSave, which publishes the FACS waking vector) has
+      // returned, short enough that the write happens BEFORE ExitBootServices -
+      // the boot loader tears down boot services 100 ms after ReadyToBoot, and
+      // timer events do not fire after that, so the old 2 s delay never ran at
+      // all on this rig.
+      //
+      gBS->SetTimer (TimerEvent, TimerRelative, 400000ull);   // 40 ms in 100 ns units
       DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] S3 test: trigger deferred 2 s so AcpiS3ContextSave can "
+              "[Sse42Hv] S3 test: trigger deferred 40 ms so AcpiS3ContextSave can "
               "publish the FACS waking vector\n"));
     } else {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 test: timer create failed: %r\n", Status2));
