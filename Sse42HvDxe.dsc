@@ -26,7 +26,18 @@
   UefiRuntimeServicesTableLib|MdePkg/Library/UefiRuntimeServicesTableLib/UefiRuntimeServicesTableLib.inf
   DebugLib|MdePkg/Library/BaseDebugLibSerialPort/BaseDebugLibSerialPort.inf
   DebugPrintErrorLevelLib|MdePkg/Library/BaseDebugPrintErrorLevelLib/BaseDebugPrintErrorLevelLib.inf
-  SerialPortLib|MdeModulePkg/Library/BaseSerialPortLib16550/BaseSerialPortLib16550.inf
+  #
+  # Bounded 16550 library: a debug print must never be able to hang the
+  # hypervisor.  The stock library spins forever on TEMT/THRE and trusts the
+  # firmware's line-control/divisor state.  Ours programs the UART itself
+  # (8N1, divisor, IER=0, FIFOs enabled+cleared, LSR read), bounds the wait
+  # with a TSC deadline plus a spin cap, records the LSR snapshot and timeout
+  # count, emits one diagnostic line on the first timeout, and permanently
+  # disables output after 8 consecutive timeouts.  Bochs port 0xE9 gets 'T'
+  # (first timeout) and 'X' (disabled) so a wedged UART is visible even when
+  # the UART cannot carry the diagnostic itself.
+  #
+  SerialPortLib|Sse42Hv/Sse42HvSerialLib/Sse42HvSerialLib.inf
   PlatformHookLib|MdeModulePkg/Library/BasePlatformHookLibNull/BasePlatformHookLibNull.inf
   PciLib|MdePkg/Library/BasePciLibCf8/BasePciLibCf8.inf
   PciCf8Lib|MdePkg/Library/BasePciCf8Lib/BasePciCf8Lib.inf
@@ -63,15 +74,14 @@
   #
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8
   #
-  # Byte-paced serial output.  BaseSerialPortLib16550 derives its burst size
-  # from this PCD: 0x07 (the MdeModulePkg default) means "FIFO enabled, 16
-  # bytes", so the library fills a 16-byte FIFO per LSR wait.  The emulated
-  # 16550 only has a FIFO when *software* sets FCR.FIFOE, which nothing does
-  # on COM2 (and which the guest's 8250 driver later turns off on COM1), so
-  # 14 of every 16 bytes were dropped ("write to tx hold register when not
-  # empty") and every long DEBUG line arrived shredded.  0x00 makes the
-  # library wait for THRE per byte, which is exactly the rate the emulated
-  # UART can absorb - no drops, every line intact.
+  # FIFO control.  This applied to BaseSerialPortLib16550, which derived its
+  # burst size from it: 0x07 meant "FIFO enabled, 16 bytes" and filled a
+  # whole FIFO per LSR wait, so on the emulated 16550 (whose FIFO exists only
+  # when software sets FCR.FIFOE) most of a burst was dropped.  The bounded
+  # library no longer bursts: it waits for THRE|TEMT and writes exactly one
+  # byte at a time, so the FIFO can never be more than one byte deep and the
+  # PCD value cannot change pacing.  Only BIT5 (FIFO64) is still honoured;
+  # the library always enables and clears the FIFOs itself.
   #
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialFifoControl|0x00
   #
