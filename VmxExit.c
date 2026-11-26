@@ -1345,106 +1345,6 @@ STATIC UINT32  mStringIoLogged = 0;
 STATIC UINT32  IsIoLogged = 0;
 STATIC UINT64  mTotalExits = 0;
 
-//
-// DIAGNOSTIC (temporary, investigation of the decompression livelock):
-// record the last VMXDIAG_RING exits and dump them with a *polled* raw
-// writer.  The DEBUG path assumes a 16-byte 16550 FIFO; the guest disables
-// the FIFO, so every DEBUG byte but the first two of each burst is dropped
-// by the emulated UART.  The polled writer waits for LSR.THRE per character,
-// so the dump always arrives intact.
-//
-#define VMXDIAG_RING  32
-
-STATIC UINT32  mVmxDiagRingReason[VMXDIAG_RING];
-STATIC UINT64  mVmxDiagRingRip[VMXDIAG_RING];
-STATIC UINT32  mVmxDiagRingVec[VMXDIAG_RING];
-STATIC UINT64  mVmxDiagRingCr2[VMXDIAG_RING];
-STATIC UINT64  mVmxDiagRingA[VMXDIAG_RING];
-STATIC UINT64  mVmxDiagRingE[VMXDIAG_RING];
-STATIC UINT32  mVmxDiagRingPos = 0;
-STATIC UINT64  mVmxDiagNextDump = 200000;
-
-STATIC
-VOID
-VmxDiagPutC (
-  IN UINT8  C
-  )
-{
-  UINTN  Spin = 200000;
-
-  while (((IoRead8 (0x3FD) & 0x20) == 0) && (Spin != 0)) {
-    Spin--;
-  }
-  IoWrite8 (0x3F8, C);
-}
-
-STATIC
-VOID
-VmxDiagPutHex (
-  IN UINT64  V
-  )
-{
-  INTN  Shift;
-
-  for (Shift = 60; Shift >= 0; Shift -= 4) {
-    UINT8  N = (UINT8)((V >> Shift) & 0xF);
-    VmxDiagPutC ((UINT8)((N < 10) ? ('0' + N) : ('a' + N - 10)));
-  }
-}
-
-STATIC
-VOID
-VmxDiagPutDec (
-  IN UINT64  V
-  )
-{
-  CHAR8  Buf[20];
-  UINTN  N = 0;
-
-  if (V == 0) {
-    VmxDiagPutC ('0');
-    return;
-  }
-  while ((V != 0) && (N < sizeof (Buf))) {
-    Buf[N++] = (CHAR8)('0' + (V % 10));
-    V /= 10;
-  }
-  while (N != 0) {
-    VmxDiagPutC ((UINT8)Buf[--N]);
-  }
-}
-
-STATIC
-VOID
-VmxDiagDump (
-  IN UINT64  Total
-  )
-{
-  UINTN  i;
-  UINTN  k;
-
-  VmxDiagPutC ('\r'); VmxDiagPutC ('\n');
-  VmxDiagPutC ('#');  VmxDiagPutC ('R');  VmxDiagPutDec (Total);
-  VmxDiagPutC ('\r'); VmxDiagPutC ('\n');
-  for (i = 0; i < 64; i++) {
-    if (mExitCounts[i] != 0) {
-      VmxDiagPutC ('C'); VmxDiagPutDec (i);
-      VmxDiagPutC ('='); VmxDiagPutDec (mExitCounts[i]);
-      VmxDiagPutC ('\r'); VmxDiagPutC ('\n');
-    }
-  }
-  for (k = 0; k < VMXDIAG_RING; k++) {
-    i = (mVmxDiagRingPos + k) % VMXDIAG_RING;
-    VmxDiagPutC ('E'); VmxDiagPutDec (mVmxDiagRingReason[i]);
-    VmxDiagPutC (' '); VmxDiagPutHex (mVmxDiagRingRip[i]);
-    VmxDiagPutC (' '); VmxDiagPutC ('v'); VmxDiagPutDec (mVmxDiagRingVec[i]);
-    VmxDiagPutC (' '); VmxDiagPutC ('c'); VmxDiagPutHex (mVmxDiagRingCr2[i]);
-    VmxDiagPutC (' '); VmxDiagPutC ('a'); VmxDiagPutHex (mVmxDiagRingA[i]);
-    VmxDiagPutC (' '); VmxDiagPutC ('e'); VmxDiagPutHex (mVmxDiagRingE[i]);
-    VmxDiagPutC ('\r'); VmxDiagPutC ('\n');
-  }
-}
-
 STATIC
 VOID
 VmxExitAccount (
@@ -1452,36 +1352,10 @@ VmxExitAccount (
   )
 {
   UINTN  i;
-  UINTN  Rip = 0;
 
   mTotalExits++;
   if (Basic < 64) {
     mExitCounts[Basic]++;
-  }
-
-  if (VmxRead (VMCS_GUEST_RIP, &Rip) != EFI_SUCCESS) {
-    Rip = 0;
-  }
-  {
-    UINTN  IntrInfo = 0;
-    UINT32 Vec      = 0;
-
-    if (Basic == 0) {
-      if (VmxRead (VMCS_RO_EXIT_INTERRUPT_INFO, &IntrInfo) == EFI_SUCCESS) {
-        Vec = (UINT32)(IntrInfo & 0xFF);
-      }
-    }
-    mVmxDiagRingVec[mVmxDiagRingPos] = Vec;
-    mVmxDiagRingCr2[mVmxDiagRingPos] = (UINT64)AsmReadCr2 ();
-    mVmxDiagRingA[mVmxDiagRingPos]   = X86GetGpr64 (REG_RAX);
-    mVmxDiagRingE[mVmxDiagRingPos]   = X86GetGpr64 (REG_R14);
-  }
-  mVmxDiagRingReason[mVmxDiagRingPos] = Basic;
-  mVmxDiagRingRip[mVmxDiagRingPos]    = (UINT64)Rip;
-  mVmxDiagRingPos = (mVmxDiagRingPos + 1) % VMXDIAG_RING;
-  if (mTotalExits == mVmxDiagNextDump) {
-    VmxDiagDump (mTotalExits);
-    mVmxDiagNextDump += 200000;
   }
 
   if ((mTotalExits % 2000) != 0) {
