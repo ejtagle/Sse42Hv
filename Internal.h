@@ -251,6 +251,10 @@ typedef struct {
   UINTN                Vm86SavedGsLimit;
   UINT64                Vm86SavedGsBase;
   UINTN                Vm86SavedEntryCtls;
+  UINT64                Vm86SavedGdtrBase;  ///< long-mode tables restored on leave
+  UINTN                Vm86SavedGdtrLimit;
+  UINT64                Vm86SavedIdtrBase;
+  UINTN                Vm86SavedIdtrLimit;
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];

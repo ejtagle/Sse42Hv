@@ -1898,6 +1898,15 @@ VmxSnapshotLongMode (
   Ctx->Vm86SavedEfer = AsmReadMsr64 (0xC0000080);
 
   Sel = 0; Base = 0; Limit = 0; Ar = 0;
+  (VOID)VmxRead (VMCS_GUEST_GDTR_BASE, &Base);
+  (VOID)VmxRead (VMCS_GUEST_GDTR_LIMIT, &Limit);
+  Ctx->Vm86SavedGdtrBase = Base; Ctx->Vm86SavedGdtrLimit = Limit;
+  Base = 0; Limit = 0;
+  (VOID)VmxRead (VMCS_GUEST_IDTR_BASE, &Base);
+  (VOID)VmxRead (VMCS_GUEST_IDTR_LIMIT, &Limit);
+  Ctx->Vm86SavedIdtrBase = Base; Ctx->Vm86SavedIdtrLimit = Limit;
+
+  Sel = 0; Base = 0; Limit = 0; Ar = 0;
   (VOID)VmxRead (VMCS_GUEST_CS_SELECTOR, &Sel);
   (VOID)VmxRead (VMCS_GUEST_CS_BASE, &Base);
   (VOID)VmxRead (VMCS_GUEST_CS_LIMIT, &Limit);
@@ -2026,9 +2035,29 @@ VmxEnterVm86RealMode (
   // VM86 the 20-bit linear address is segment_base + offset, and our identity
   // tables map it 1:1, so the stub reaches the IVT/BDA/video memory unchanged.
   //
+  // CS needs its real-mode segment value, not 0: in VM86 the linear address is
+  // selector<<4 + IP, and the thunk's code lives at selector 0x9800 (the guest
+  // was running it through a 16-bit compatibility-mode descriptor with base
+  // 0x98000 and IP 0xCE).  The other segments legitimately start at 0 - real
+  // mode code loads DS/ES itself, and SS=0 puts the low-16-bit stack in low
+  // memory where the thunk expects it.
+  //
+  // VM-entry also checks the descriptor-table registers.  In VM86 the GDTR and
+  // IDTR must cover the 1 MiB real-mode address space (base 0, limit 0xFFFF);
+  // inheriting the long-mode tables (this firmware's GDT limit is 0x1F) is an
+  // invalid guest state and the entry fails before executing a single byte.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_GDTR_BASE, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_IDTR_BASE, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_IDTR_LIMIT, 0xFFFF))) {
+    return EFI_DEVICE_ERROR;
+  }
+
   if (EFI_ERROR (VmxWriteSeg16 (VMCS_GUEST_CS_SELECTOR, VMCS_GUEST_CS_BASE,
                                 VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_ACCESS_RIGHTS,
-                                0, 0, Vm86Ar)) ||
+                                (UINT32)((Ctx->Vm86SavedCsBase >> 4) & 0xFFFF),
+                                0, Vm86Ar)) ||
       EFI_ERROR (VmxWriteSeg16 (VMCS_GUEST_SS_SELECTOR, VMCS_GUEST_SS_BASE,
                                 VMCS_GUEST_SS_LIMIT, VMCS_GUEST_SS_ACCESS_RIGHTS,
                                 0, 0, Vm86Ar)) ||
@@ -2128,6 +2157,15 @@ VmxLeaveVm86RealMode (
   (VOID)VmxWrite (VMCS_GUEST_GS_BASE, Ctx->Vm86SavedGsBase);
   (VOID)VmxWrite (VMCS_GUEST_GS_LIMIT, Ctx->Vm86SavedGsLimit);
   (VOID)VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, Ctx->Vm86SavedGsAr);
+  //
+  // The VM86 entry forced GDTR/IDTR to the real-mode 1 MiB window; long mode
+  // needs the firmware's own tables back or the first far transfer / LGDT
+  // after the thunk faults on a truncated limit.
+  //
+  (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, (UINTN)Ctx->Vm86SavedGdtrBase);
+  (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, Ctx->Vm86SavedGdtrLimit);
+  (VOID)VmxWrite (VMCS_GUEST_IDTR_BASE, (UINTN)Ctx->Vm86SavedIdtrBase);
+  (VOID)VmxWrite (VMCS_GUEST_IDTR_LIMIT, Ctx->Vm86SavedIdtrLimit);
   (VOID)VmxWrite (VMCS_GUEST_CR0, Ctx->Vm86SavedCr0);
   (VOID)VmxWrite (VMCS_GUEST_CR4, Ctx->Vm86SavedCr4);
   (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Ctx->Vm86SavedCr3);
