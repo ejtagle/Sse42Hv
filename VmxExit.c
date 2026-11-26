@@ -1895,7 +1895,13 @@ VmxSnapshotLongMode (
   (VOID)VmxRead (VMCS_GUEST_RSP, &Ctx->Vm86SavedRsp);
   (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Ctx->Vm86SavedRflags);
   (VOID)VmxRead (VMCS_CTRL_ENTRY, &Ctx->Vm86SavedEntryCtls);
-  Ctx->Vm86SavedEfer = AsmReadMsr64 (0xC0000080);
+  //
+  // Save the guest's *shadow* EFER, not the live MSR: in VMX root the MSR holds
+  // the host's value, while the shadow is what VmxPrepareGuestEntryMode uses to
+  // program the IA-32e entry control.  A VM86 guest must enter with EFER.LMA=0,
+  // so LME/LMA are cleared here and restored in VmxLeaveVm86RealMode.
+  //
+  Ctx->Vm86SavedEfer = Ctx->GuestEfer;
 
   Sel = 0; Base = 0; Limit = 0; Ar = 0;
   (VOID)VmxRead (VMCS_GUEST_GDTR_BASE, &Base);
@@ -2054,11 +2060,24 @@ VmxEnterVm86RealMode (
     return EFI_DEVICE_ERROR;
   }
 
-  if (EFI_ERROR (VmxWriteSeg16 (VMCS_GUEST_CS_SELECTOR, VMCS_GUEST_CS_BASE,
-                                VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_ACCESS_RIGHTS,
-                                (UINT32)((Ctx->Vm86SavedCsBase >> 4) & 0xFFFF),
-                                0, Vm86Ar)) ||
-      EFI_ERROR (VmxWriteSeg16 (VMCS_GUEST_SS_SELECTOR, VMCS_GUEST_SS_BASE,
+  //
+  // A VM86 guest-state check (SDM Vol. 3C 26.3.1.1, and Bochs's
+  // VMenterLoadCheckGuestState) requires each segment's base to equal
+  // selector << 4 - the CPU does not derive it from the selector the way real
+  // mode does.  CS therefore needs both the real-mode selector and the base it
+  // implies; the other segments sit at selector 0 / base 0, which is
+  // self-consistent (and real-mode code loads them itself).
+  //
+  {
+    UINT32  CsSel = (UINT32)((Ctx->Vm86SavedCsBase >> 4) & 0xFFFF);
+
+    if (EFI_ERROR (VmxWriteSeg16 (VMCS_GUEST_CS_SELECTOR, VMCS_GUEST_CS_BASE,
+                                  VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_ACCESS_RIGHTS,
+                                  CsSel, (UINT64)(CsSel << 4), Vm86Ar))) {
+      return EFI_DEVICE_ERROR;
+    }
+  }
+  if (EFI_ERROR (VmxWriteSeg16 (VMCS_GUEST_SS_SELECTOR, VMCS_GUEST_SS_BASE,
                                 VMCS_GUEST_SS_LIMIT, VMCS_GUEST_SS_ACCESS_RIGHTS,
                                 0, 0, Vm86Ar)) ||
       EFI_ERROR (VmxWriteSeg16 (VMCS_GUEST_DS_SELECTOR, VMCS_GUEST_DS_BASE,
@@ -2110,6 +2129,15 @@ VmxEnterVm86RealMode (
     }
     (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)Vm86Rip);
   }
+
+  //
+  // The thunk runs as a legacy VM86 guest: EFER.LMA must be 0, both for the
+  // VM86 guest-state checks and because VM-entry's "IA-32e mode guest" control
+  // is derived from the shadow by VmxPrepareGuestEntryMode.  Without this the
+  // dispatcher's resume tail re-armed IA-32e and every entry failed with
+  // InvalidGuestState (basic=33) before the stub executed a single instruction.
+  //
+  VmxSetGuestEfer (Ctx, Ctx->GuestEfer & ~(UINT64)(BIT8 | BIT10));   // clear LME|LMA
 
   Ctx->GuestVm86Mode = TRUE;
   DEBUG ((DEBUG_WARN,
@@ -2180,6 +2208,11 @@ VmxLeaveVm86RealMode (
     (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
                     (UINT32)(Bitmap & ~(UINTN)EXCEPTION_BITMAP_GP));
   }
+  //
+  // Restore the long-mode EFER shadow (and therefore the IA-32e entry control,
+  // which VmxPrepareGuestEntryMode derives from it on the next resume).
+  //
+  VmxSetGuestEfer (Ctx, Ctx->Vm86SavedEfer);
   Ctx->GuestVm86Mode = FALSE;
   DEBUG ((DEBUG_WARN, "[Sse42Hv] thunk: left VM86, long-mode state restored\n"));
 }
@@ -3040,7 +3073,15 @@ VmxPrepareGuestEntryMode (
     GuestEfer = gVmxContext[CpuIdx].GuestEfer;
 
     NewControls = (UINT32)EntryControls;
-    if ((GuestEfer & BIT10) != 0) {         // EFER.LMA
+    if (gVmxContext[CpuIdx].GuestVm86Mode) {
+      //
+      // A thunk is running as a legacy VM86 guest: IA-32e mode guest must be
+      // off no matter what the EFER shadow said a moment ago.  The shadow is
+      // cleared on VM86 entry, but this makes the invariant hold even if a
+      // path forgets it.
+      //
+      NewControls &= ~VM_ENTRY_LONG_MODE;
+    } else if ((GuestEfer & BIT10) != 0) {         // EFER.LMA
       NewControls |= VM_ENTRY_LONG_MODE;
     } else {
       NewControls &= ~VM_ENTRY_LONG_MODE;
@@ -3474,7 +3515,16 @@ VmxExitDispatch (
       // mode kept a stale control and failed the next entry.
       //
       (VOID)VmxPrepareGuestEntryMode ();
-    if (Action == ExitActionResume) {
+    if (Action == ExitActionResume &&
+        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
+      //
+      // Not while a thunk is in VM86: gGuestCurrent->Orig* still holds the
+      // *long-mode* state from the exit that triggered the thunk (the MOV CR0
+      // that cleared PE), and writing it back would overwrite the VM86 guest
+      // state that VmxEnterVm86RealMode just programmed - RIP would jump back
+      // to long-mode code and RFLAGS would lose VM=1.  The VM86 handlers write
+      // the fields they change (RIP advance, CR0, ...) themselves.
+      //
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
       VmxWrite (VMCS_GUEST_RSP,    gGuestCurrent->OrigRsp);
