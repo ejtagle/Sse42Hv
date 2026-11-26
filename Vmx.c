@@ -1662,7 +1662,35 @@ VmxSetupVmcsControls (
   // launch will fail - but that is better than silently delivering
   // interrupts to a host IDT that cannot handle them.
   //
-  PinCtrls = PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING;
+  //
+  // Defect A: also request the VMX-preemption timer (pin bit 6).  Its expiry
+  // is the only exit that can sample a guest spinning with interrupts
+  // disabled, and VmxExit.c's reason-52 handler is the RIP sampler.  The bit
+  // is only *requested*, never forced: VmxReadCtlMsr masks the request with
+  // the capability MSR's allowed sets, so hardware/emulators that do not
+  // implement the timer drop the bit instead of failing VM entry (Bochs
+  // VMfails a control bit that is not in allowed-1).
+  //
+  PinCtrls = PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING |
+             PIN_PREEMPTION_TIMER;
+  {
+    UINT32  PinMsrIdx = TrueCtrls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS
+                                  : MSR_IA32_VMX_PINBASED_CTLS;
+    UINT64  PinMsr    = AsmReadMsr64 (PinMsrIdx);
+
+    //
+    // allowed-0 (low half) = must-be-1 bits, allowed-1 (high half) = may-be-1
+    // bits: PIN_PREEMPTION_TIMER is usable only if it is in allowed-1.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VMX: pin MSR 0x%x=0x%Lx allowed0=0x%x allowed1=0x%x "
+            "request=0x%x ptimer-allowed=%a\n",
+            (UINT32)PinMsrIdx, PinMsr,
+            (UINT32)(PinMsr & 0xFFFFFFFF), (UINT32)(PinMsr >> 32),
+            (UINT32)PinCtrls,
+            ((((UINT32)(PinMsr >> 32)) & PIN_PREEMPTION_TIMER) != 0)
+              ? "yes" : "no"));
+  }
   PinCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS
                                       : MSR_IA32_VMX_PINBASED_CTLS,
                             PinCtrls, TrueCtrls);
@@ -1673,7 +1701,6 @@ VmxSetupVmcsControls (
   // each expiry samples GUEST_RIP, which is how a guest spinning with
   // interrupts disabled becomes visible at all.
   //
-  // (VMX-preemption timer not requested: Penryn/Bochs do not advertise it)
   {
     UINTN  PinReadback = 0;
     if (AsmVmread (VMCS_CTRL_PIN, &PinReadback) == 0) {
@@ -1686,6 +1713,18 @@ VmxSetupVmcsControls (
       } else {
         DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] VMX: pin-ctrls=0x%Lx (ext-int + NMI exiting armed)\n",
+                (UINT64)PinReadback));
+      }
+      if ((PinReadback & PIN_PREEMPTION_TIMER) != 0) {
+        VmxWrite (VMCS_GUEST_PREEMPTION_TIMER, 0x7FFFFFFF);
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: pin-ctrls after mask=0x%Lx - preemption timer "
+                "ARMED counter=0x7FFFFFFF\n",
+                (UINT64)PinReadback));
+      } else {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: pin-ctrls after mask=0x%Lx - preemption timer "
+                "REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable\n",
                 (UINT64)PinReadback));
       }
     }

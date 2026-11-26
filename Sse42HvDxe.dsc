@@ -55,6 +55,14 @@
 
 [PcdsFixedAtBuild]
   #
+  # DIAGNOSTIC ONLY (fault-identification run): move the driver's debug UART
+  # from COM1 (0x3F8) to COM2 (0x2F8).  The guest (Linux decompressor) owns
+  # COM1 and writes it continuously, which shreds the hypervisor's own serial
+  # log byte-for-byte.  Nothing in the guest touches 0x2F8 this early.
+  # Delete this line to put the host log back on COM1.
+  #
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8
+  #
   # DebugPropertyMask bits:
   #   BIT0 = DEBUG_PROPERTY_DEBUG_ASSERT_ENABLED
   #   BIT1 = DEBUG_PROPERTY_DEBUG_PRINT_ENABLED
@@ -78,13 +86,15 @@
   # per-exit traces are also compile-gated by SSE42HV_TRACE_EXITS in
   # Internal.h (0 = quiet); enable both together to trace exits.
   #
-  # EXPERIMENT (driver-quiet): ERROR only.  INFO is what the exit heartbeat
-  # (VmxExit.c VmxExitAccount) and every other [Sse42Hv] diagnostic use, so
-  # silencing INFO removes essentially all driver serial traffic and leaves
-  # only DEBUG_ERROR paths (which should not fire on a healthy boot).
+  # ERROR | INFO.  Every per-VM-exit trace in VmxExit.c is compile-gated by
+  # SSE42HV_TRACE_EXITS (0), which leaves exactly one INFO line in the exit
+  # hot path: the VmxExitAccount heartbeat, one line per 2000 exits, listing
+  # the non-zero reason counters.  That is ~tens of bytes per 2000 exits, cheap
+  # enough for 115200 baud, and it is how the livelock is profiled.  ERROR
+  # stays on for the fatal (halting) paths only.
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
-  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000000
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040
+  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040
 
 [PcdsFeatureFlag]
   # Arm the Sse42Hv S3 (suspend-to-RAM) path: register the boot-script

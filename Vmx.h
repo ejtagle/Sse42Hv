@@ -234,6 +234,12 @@
 #define VMCS_GUEST_DR7                      VMCS_FIELD(VMX_TYPE_GUEST, 13, VMX_ACCESS_FULL, VMX_WIDTH_NATURAL)
 #define VMCS_GUEST_RSP                      VMCS_FIELD(VMX_TYPE_GUEST, 14, VMX_ACCESS_FULL, VMX_WIDTH_NATURAL)
 #define VMCS_GUEST_RIP                      VMCS_FIELD(VMX_TYPE_GUEST, 15, VMX_ACCESS_FULL, VMX_WIDTH_NATURAL)
+//
+// Name used by the exception diagnostic: on an exception exit caused by a
+// fault, GUEST_RIP (VMCS encoding 0x681E) holds the address of the instruction
+// that faulted.  There is no separate "exit instruction pointer" VMCS field.
+//
+#define VMCS_RO_EXIT_INSTRUCTION_POINTER    VMCS_GUEST_RIP
 #define VMCS_GUEST_RFLAGS                   VMCS_FIELD(VMX_TYPE_GUEST, 16, VMX_ACCESS_FULL, VMX_WIDTH_NATURAL)
 #define VMCS_GUEST_PENDING_DBG_EXCEPTIONS   VMCS_FIELD(VMX_TYPE_GUEST, 17, VMX_ACCESS_FULL, VMX_WIDTH_NATURAL)
 #define VMCS_GUEST_SYSENTER_ESP             VMCS_FIELD(VMX_TYPE_GUEST, 18, VMX_ACCESS_FULL, VMX_WIDTH_NATURAL)
