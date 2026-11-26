@@ -678,7 +678,18 @@ VmxRead (
   if ((VmxGetCurrentCpuIndex () >= SSE42HV_MAX_VCPU) || !gVmxContext[VmxGetCurrentCpuIndex ()].VmxOn) return EFI_DEVICE_ERROR;
   Err = AsmVmread ((UINT64)Field, &V);
   if (Err != 0) {
-    DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMREAD field=0x%x err=%u\n", Field, Err));
+    //
+    // GUEST_IA32_EFER (0x2806) does not exist on this CPU class (first-gen
+    // VT-x without the IA-32e guest control).  Every caller of the EFER read
+    // already falls back to the shadow copy in the per-CPU context, so the
+    // failure is expected and must not be logged: the call sits on the
+    // per-exit and per-emulation path and produced thousands of ERROR lines
+    // per boot, which drowned the COM2 log (the S3/x2APIC verification
+    // evidence in it) and cost seconds of serial time per run.
+    //
+    if (Field != VMCS_GUEST_IA32_EFER) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMREAD field=0x%x err=%u\n", Field, Err));
+    }
     return EFI_DEVICE_ERROR;
   }
 
