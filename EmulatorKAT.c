@@ -975,6 +975,67 @@ KatPcmpistriWord (
 
 STATIC
 VOID
+KatPcmpistriMore (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       WordA[16] = { 0xF9,0xFF, 0x0A,0x00, 0x00,0x00, 0,0,0,0,0,0,0,0,0,0 };
+  UINT8       WordB[16] = { 0x01,0x00, 0x14,0x00, 0x00,0x00, 0,0,0,0,0,0,0,0,0,0 };
+  UINT8       ByteA[16] = { 0xFE, 0x02, 0x00, 0,0,0,0,0,0,0,0,0,0,0,0,0 };
+  UINT8       ByteB[16] = { 0x01, 0x05, 0x00, 0,0,0,0,0,0,0,0,0,0,0,0,0 };
+  UINT8       OrdA[16]  = { 0x41,0x00, 0x42,0x00, 0x00,0x00, 0,0,0,0,0,0,0,0,0,0 };
+  UINT8       OrdB[16]  = { 0x58,0x00, 0x41,0x00, 0x42,0x00, 0x00,0x00, 0,0,0,0,0,0,0,0 };
+  UINT32      Rcx;
+
+  //
+  // Word, signed, ranges: A = { -7, +10 } (one range), B = { +1, +20 }.
+  // +1 is inside [-7, +10], +20 is not, so ECX = 0.  With the old unsigned
+  // byte view -7 would read as 0xF9 = 249 and the range would be empty.
+  //
+  KAT_BEGIN ();
+  X86SetXmm (0, WordA);
+  X86SetXmm (1, WordB);
+  KAT_RUN (PCMPISTRI_word_ranges_signed);
+  Rcx = X86GetGpr32 (REG_RCX);
+  if (Rcx != 0) {
+    KAT_FAIL (PCMPISTRI_word_ranges_signed, "rcx=0x%x expected 0", Rcx);
+    return;
+  }
+  KAT_PASS (PCMPISTRI_word_ranges_signed);
+
+  //
+  // Byte, signed, ranges: A = { -2, +2 }, B = { +1, +5 }: ECX = 0.
+  //
+  KAT_BEGIN ();
+  X86SetXmm (0, ByteA);
+  X86SetXmm (1, ByteB);
+  KAT_RUN (PCMPISTRI_byte_ranges_signed);
+  Rcx = X86GetGpr32 (REG_RCX);
+  if (Rcx != 0) {
+    KAT_FAIL (PCMPISTRI_byte_ranges_signed, "rcx=0x%x expected 0", Rcx);
+    return;
+  }
+  KAT_PASS (PCMPISTRI_byte_ranges_signed);
+
+  //
+  // Word, unsigned, equal ordered: A = L"AB", B = L"XAB" - the match starts at
+  // B lane 1, so ECX = 1.
+  //
+  KAT_BEGIN ();
+  X86SetXmm (0, OrdA);
+  X86SetXmm (1, OrdB);
+  KAT_RUN (PCMPISTRI_word_eqordered);
+  Rcx = X86GetGpr32 (REG_RCX);
+  if (Rcx != 1) {
+    KAT_FAIL (PCMPISTRI_word_eqordered, "rcx=0x%x expected 1", Rcx);
+    return;
+  }
+  KAT_PASS (PCMPISTRI_word_eqordered);
+}
+
+STATIC
+VOID
 KatPcmpistrm (
   VOID
   )
@@ -1052,7 +1113,7 @@ EmulatorKAT (
   VOID
   )
 {
-  DEBUG ((DEBUG_INFO, "[KAT] === Emulator KAT harness begin (34 entries) ===\n"));
+  DEBUG ((DEBUG_INFO, "[KAT] === Emulator KAT harness begin (37 entries) ===\n"));
 
   KatPopcnt32_EAX_EBX_partial ();
   KatPopcnt64_RAX_RBX ();
@@ -1086,6 +1147,7 @@ EmulatorKAT (
   KatMovbe_store32 ();
   KatPcmpistri ();
   KatPcmpistriWord ();
+  KatPcmpistriMore ();
   KatPcmpistrm ();
   KatPcmpestri ();
 
