@@ -1017,6 +1017,35 @@ HandleException (
       return ExitActionResume;
     }
 
+    //
+    // A VM86 guest cannot receive an injected #GP: exception delivery uses the
+    // IDT, and this guest's IDTR is the real-mode IVT (base 0, limit 0xFFFF),
+    // so the gate is the IVT's bytes, delivery fails and recurses - Bochs logs
+    // ~1.6 million "gate descriptor is not valid" lines in a single run and the
+    // thunk never advances.  So when the VM86 handler does not emulate the
+    // instruction, skip it and keep the thunk moving; the WARN names the
+    // opcode, which is what the next missing emulation has to implement.
+    //
+    if ((Vector == 13) &&
+        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
+      UINTN  SkipLen = 0;
+      UINT8  B0 = 0;
+      UINT8  B1 = 0;
+
+      (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip, &B0, 1, TRUE, NULL);
+      (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip + 1, &B1, 1, TRUE, NULL);
+      if ((VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &SkipLen) != EFI_SUCCESS) ||
+          (SkipLen == 0) || (SkipLen > 15)) {
+        SkipLen = 1;
+      }
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] VM86: unhandled #GP opcode %02x %02x at rip=0x%lx - "
+              "skipping %lu byte(s)\n",
+              (UINTN)B0, (UINTN)B1, (UINT64)gGuestCurrent->OrigRip, (UINT64)SkipLen));
+      gGuestCurrent->OrigRip += SkipLen;
+      return ExitActionResume;
+    }
+
   if (Vector != VECTOR_UD) {
     //
     // Not #UD - let it propagate.  Re-inject the same exception into
