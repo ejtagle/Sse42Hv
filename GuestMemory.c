@@ -193,10 +193,18 @@ GuestMemoryWalkPae (
       Nx       = Nx || ((Entry[Level] & PTE_NX) != 0);
     }
 
-    Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
-                              EntryAddress[Level], &Entry[Level], PTE_A);
-    if (EFI_ERROR (Status)) {
-      return Status;
+    //
+    // Never touch the PDPTE.  In a legacy PAE PDPTE bit 5 (A) is reserved -
+    // Bochs's reserved mask is 0x1E6, covering bits 5-8 as well as 2:1 - so
+    // setting A through the walk poisons Pdpt32Phys and the next VM entry fails
+    // the PDPTR check.  The CPU maintains A on its own.
+    //
+    if (Level != 0) {
+      Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
+                                EntryAddress[Level], &Entry[Level], PTE_A);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
     }
 
     if (Level == 1 && (Entry[Level] & PTE_PS) != 0) {
