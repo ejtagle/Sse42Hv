@@ -1835,24 +1835,14 @@ Sse42HvDxeEntry (
   Sse42HvAcpiScanAndPatch ();
 
   //
-  // Windows picks its APIC model from the MADT.  Rewrite it so only type-9
-  // (Local x2APIC) structures exist: the guest then drives the virtualized
-  // x2APIC MSRs and never programs the xAPIC MMIO window.
-  //
-  {
-    UINT32  Converted = 0;
-    UINT8   *NewMadt   = NULL;
-    if (!EFI_ERROR (Sse42HvMadtExposeX2Apic (&Converted, &NewMadt))) {
-      UINT32  Type9 = 0, Type0 = 0;
-      Sse42HvMadtVerify (&Type9, &Type0);
-    }
-  }
-
-  //
   // Locate EFI_MP_SERVICES_PROTOCOL FIRST.  The APIC-ID -> CPU-index
   // map must be populated before the host block is built, because the
   // block's image copy snapshots the map into the copy's .data - the
-  // copy is what the VM-exit path reads.
+  // copy is what the VM-exit path reads.  It also has to be populated
+  // BEFORE the MADT rewrite: the rewrite advertises only the CPUs in
+  // this map (Clover/SeaBIOS reports one logical CPU on a two-vCPU
+  // machine, and a guest that sees the unvirtualized second CPU sends
+  // it INIT-SIPI on bare metal, which triple-faults and resets).
   //
   Status = gBS->LocateProtocol (
                   &gEfiMpServiceProtocolGuid,
@@ -1868,6 +1858,22 @@ Sse42HvDxeEntry (
 
   NumCpus = VmxInitApicIdMap (MpServices);
   DEBUG ((DEBUG_INFO, "[Sse42Hv] detected %lu logical CPU(s)\n", NumCpus));
+
+  //
+  // Windows picks its APIC model from the MADT.  Rewrite it so only type-9
+  // (Local x2APIC) structures exist: the guest then drives the virtualized
+  // x2APIC MSRs and never programs the xAPIC MMIO window.  The rewrite also
+  // truncates the processor list to the CPUs above, so a guest can never try
+  // to start a CPU this driver did not virtualize.
+  //
+  {
+    UINT32  Converted = 0;
+    UINT8   *NewMadt   = NULL;
+    if (!EFI_ERROR (Sse42HvMadtExposeX2Apic (&Converted, &NewMadt))) {
+      UINT32  Type9 = 0, Type0 = 0;
+      Sse42HvMadtVerify (&Type9, &Type0);
+    }
+  }
 
   //
   // Build the private host environment in EfiReservedMemory (open

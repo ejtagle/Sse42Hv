@@ -322,6 +322,32 @@ VmxInitApicIdMap (
   return NumCpus;
 }
 
+/**
+  Is this APIC ID one of the CPUs the firmware reported through
+  EFI_MP_SERVICES?
+
+  This is the "can this driver virtualize it?" predicate: the ID map is built
+  from MP services, which is also the set StartupAllAPs will bring up.  A
+  processor the firmware does not expose (Clover/SeaBIOS reports one CPU on a
+  two-vCPU machine) is absent from the map and must not be advertised to the
+  guest through the MADT: a guest that sees it sends INIT-SIPI to a CPU that
+  was never VMXON'd, so the real AP runs the guest trampoline on bare metal
+  and triple-faults the machine.
+
+  An APIC ID >= 256 cannot be represented by a type-0 MADT entry anyway, and
+  the map is 256 entries wide, so those are reported as absent.
+**/
+BOOLEAN
+VmxIsApicIdPresent (
+  IN UINT32  ApicId
+  )
+{
+  if (ApicId >= sizeof (mApicIdToCpuIndex)) {
+    return FALSE;
+  }
+  return (BOOLEAN)(mApicIdToCpuIndex[ApicId] != SSE42HV_APIC_ID_INVALID);
+}
+
 // ---------------------------------------------------------------------------
 // VmxGetCurrentCpuIndex: return the logical-CPU index of the caller.
 //

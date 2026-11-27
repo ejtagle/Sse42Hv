@@ -189,6 +189,77 @@ MadtLocate (
 }
 
 /**
+  Should this type-0 Local APIC entry be advertised to the guest?
+
+  Only processors the firmware exposed through EFI_MP_SERVICES are kept: those
+  are exactly the CPUs the driver can virtualize (see VmxIsApicIdPresent).  A
+  processor the firmware does not expose - Clover/SeaBIOS reports one logical
+  CPU on a two-vCPU machine - must not be advertised.  A guest that sees it
+  sends INIT-SIPI to a CPU that was never VMXON'd; the real AP then executes
+  the guest's trampoline on bare metal and triple-faults, which Bochs reports
+  as "exception(): 3rd (13) exception with no resolution" and then resets the
+  machine.
+
+  ForceBsp is the defensive fallback for a firmware table whose APIC IDs do
+  not match the MP CPU map at all: keep the first type-0 entry so the guest
+  still has exactly one (x2)APIC to boot on.  In practice the BSP is always in
+  the map, so this never fires.
+**/
+STATIC
+BOOLEAN
+MadtLapicKept (
+  IN UINT8    ApicId,
+  IN UINTN    Src,
+  IN UINTN    FirstLapic,
+  IN BOOLEAN  ForceBsp
+  )
+{
+  if (VmxIsApicIdPresent (ApicId)) {
+    return TRUE;
+  }
+  return (BOOLEAN)(ForceBsp && (Src == FirstLapic));
+}
+
+/**
+  Is the ACPI processor UID referenced by a type-4 Local APIC NMI entry one of
+  the processors we are still advertising?  0xFF is the wildcard ("all
+  processors").  Dropping a processor but keeping its NMI entry would leave a
+  dangling reference in the rewritten MADT.
+**/
+STATIC
+BOOLEAN
+MadtUidAdvertised (
+  IN UINT8    Uid,
+  IN UINT8    *Madt,
+  IN UINTN    OldLen,
+  IN UINTN    FirstLapic,
+  IN BOOLEAN  ForceBsp
+  )
+{
+  UINTN  Src;
+
+  if (Uid == 0xFF) {
+    return TRUE;
+  }
+  Src = MADT_ENTRY_START;
+  while (Src + 2 <= OldLen) {
+    UINT8  Type = Madt[Src];
+    UINTN  Len  = Madt[Src + 1];
+
+    if (Len < 2 || Src + Len > OldLen) {
+      break;
+    }
+    if (Type == MADT_TYPE_LAPIC && Len >= MADT_LAPIC_LEN &&
+        MadtLapicKept (Madt[Src + 3], Src, FirstLapic, ForceBsp) &&
+        (Madt[Src + 2] == Uid)) {
+      return TRUE;
+    }
+    Src += Len;
+  }
+  return FALSE;
+}
+
+/**
   Rewrite the MADT so that only x2APIC structures are advertised.
 
   @param[out] Converted  Number of type-0 entries converted to type 9.
@@ -218,9 +289,14 @@ Sse42HvMadtExposeX2Apic (
   UINTN   Src;
   UINTN   Dst;
   UINT32  Type9Count = 0;
-  UINT32  Type0Count = 0;
   UINT32  ConvertedCount = 0;
   UINT32  DroppedCount = 0;
+  UINTN   FirstLapic = (UINTN)-1;
+  UINTN   LapicSeen;
+  UINTN   LapicKept;
+  UINTN   LapicDropped;
+  UINTN   NmiDropped = 0;
+  BOOLEAN ForceBsp;
 
   if (Converted != NULL) {
     *Converted = 0;
@@ -245,8 +321,12 @@ Sse42HvMadtExposeX2Apic (
   }
 
   //
-  // First pass: count what has to change.
+  // First pass: count what has to change, and how many of the firmware's
+  // processors this driver can actually virtualize.
   //
+  LapicSeen    = 0;
+  LapicKept    = 0;
+  LapicDropped = 0;
   Src = MADT_ENTRY_START;
   while (Src + 2 <= OldLen) {
     UINT8  Type = Madt[Src];
@@ -255,18 +335,48 @@ Sse42HvMadtExposeX2Apic (
       break;
     }
     if (Type == MADT_TYPE_LAPIC && Len >= MADT_LAPIC_LEN) {
-      Type0Count++;
+      LapicSeen++;
+      if (FirstLapic == (UINTN)-1) {
+        FirstLapic = Src;
+      }
+      if (VmxIsApicIdPresent (Madt[Src + 3])) {
+        LapicKept++;
+      } else {
+        LapicDropped++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] MADT: drop local APIC id 0x%x (uid 0x%x) - not in the MP CPU map\n",
+                (UINT32)Madt[Src + 3], (UINT32)Madt[Src + 2]));
+      }
     } else if (Type == MADT_TYPE_LX2APIC) {
       Type9Count++;
     }
     Src += Len;
   }
 
-  if (Type0Count == 0) {
+  if (LapicSeen == 0) {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] MADT: no type-0 local APIC entries (%lu type-9 already) - nothing to do\n",
             (UINT64)Type9Count));
     return EFI_SUCCESS;
+  }
+
+  //
+  // Fallback: if the MP CPU map matches none of the firmware's APIC IDs the
+  // table is unusable as-is, but advertising no processor at all is worse.
+  // Keep exactly one entry so the guest still has a BSP (and still gets the
+  // x2APIC MSR interface instead of the MMIO APIC).
+  //
+  ForceBsp = (BOOLEAN)(LapicKept == 0);
+  if (ForceBsp) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT: none of %lu local APIC entries is in the MP CPU map - "
+            "advertising the first one only\n", (UINT64)LapicSeen));
+    LapicKept    = 1;
+    LapicDropped = (LapicSeen > 0) ? (LapicSeen - 1) : 0;
+  } else if (LapicDropped != 0) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] MADT: advertising %lu of %lu local APIC entries (%lu not virtualized)\n",
+            (UINT64)LapicKept, (UINT64)LapicSeen, (UINT64)LapicDropped));
   }
 
   //
@@ -281,9 +391,13 @@ Sse42HvMadtExposeX2Apic (
       break;
     }
     if (Type == MADT_TYPE_LAPIC && Len >= MADT_LAPIC_LEN) {
-      NewLen += MADT_LX2APIC_LEN;
+      if (MadtLapicKept (Madt[Src + 3], Src, FirstLapic, ForceBsp)) {
+        NewLen += MADT_LX2APIC_LEN;
+      }
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
-      NewLen += MADT_LX2APIC_NMI_LEN;
+      if (MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
+        NewLen += MADT_LX2APIC_NMI_LEN;
+      }
     } else if (Type == MADT_TYPE_LAPIC_OVR) {
       /* dropped */
     } else {
@@ -335,6 +449,15 @@ Sse42HvMadtExposeX2Apic (
       break;
     }
     if (Type == MADT_TYPE_LAPIC && Len >= MADT_LAPIC_LEN) {
+      if (!MadtLapicKept (Madt[Src + 3], Src, FirstLapic, ForceBsp)) {
+        //
+        // Not a processor this driver virtualized: do not advertise it.  A
+        // guest that tried to start it would INIT-SIPI a CPU that never
+        // entered VMX (see the header comment and MadtLapicKept).
+        //
+        Src += Len;
+        continue;
+      }
       //
       // Type 0 layout: type, len, ACPI Processor ID(1), APIC ID(1), flags(4).
       // Type 9 layout (ACPI 6.x): type, len, reserved(2),
@@ -354,7 +477,18 @@ Sse42HvMadtExposeX2Apic (
         *(UINT32 *)(NewTable + Dst + 12) = *(UINT32 *)(Madt + Src + 4); // Flags
         ConvertedCount++;
         Dst += MADT_LX2APIC_LEN;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] MADT: advertise local APIC id 0x%x (uid 0x%x) as x2APIC\n",
+                (UINT32)Madt[Src + 3], (UINT32)Madt[Src + 2]));
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
+      if (!MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
+        NmiDropped++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] MADT: drop local APIC NMI for uid 0x%x - its processor is not advertised\n",
+                (UINT32)Madt[Src + 2]));
+        Src += Len;
+        continue;
+      }
       //
       // Type 4: type, len, ACPI Processor ID(1), flags(2), LINT#(1).
       // Type 10 layout (ACPI 6.x): type, len, reserved(2), ACPI Processor
@@ -436,8 +570,9 @@ Sse42HvMadtExposeX2Apic (
               (UINT64)Built9, (UINT64)Built0, (UINT64)Dst));
     }
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] MADT rewritten: %lu entries converted (type-0 APIC -> type-9, type-4 NMI -> type-10), %lu LAPIC-address override dropped, new length 0x%lx\n",
-            (UINT64)ConvertedCount, (UINT64)DroppedCount, (UINT64)Dst));
+            "[Sse42Hv] MADT rewritten: %lu entries converted (type-0 APIC -> type-9, type-4 NMI -> type-10), %lu local APIC entries dropped (not virtualized), %lu LAPIC NMIs dropped, %lu LAPIC-address override dropped, new length 0x%lx\n",
+            (UINT64)ConvertedCount, (UINT64)LapicDropped, (UINT64)NmiDropped,
+            (UINT64)DroppedCount, (UINT64)Dst));
     return EFI_SUCCESS;
 }
 

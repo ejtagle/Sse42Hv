@@ -520,6 +520,16 @@ VmxInitApicIdMap (
   );
 
 //
+// TRUE if the APIC ID belongs to a CPU the firmware exposed through
+// EFI_MP_SERVICES, i.e. one this driver can virtualize.  Used by the MADT
+// rewrite to advertise only those processors to the guest.
+//
+BOOLEAN
+VmxIsApicIdPresent (
+  IN UINT32  ApicId
+  );
+
+//
 // Per-CPU state accessed from the VM-exit trampoline (VmxExitAsm.S).
 // These are arrays indexed by the current CPU number so that each
 // CPU's exits land in its own slot and do not race with another CPU
