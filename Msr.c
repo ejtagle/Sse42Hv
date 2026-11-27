@@ -1152,6 +1152,24 @@ HandleMsrWrite (
   // x2APIC virtualization (see HandleMsrRead): forward writes to the real APIC.
   //
   if ((Msr >= 0x800) && (Msr <= 0x8FF) && ApicIsX2ApicMsr ((UINT32)Msr)) {
+    //
+    // Inter-Processor Interrupts are the one x2APIC MSR class the hypervisor
+    // has to see: INIT and SIPI change the target CPU's execution state, and on
+    // this CPU class a SIPI delivered to a CPU in VMX non-root is not modelled
+    // as a VM exit.  Logging them here is the evidence needed to drive the AP
+    // state machine from the sender side (delivery mode in bits 10:8:
+    // 0 fixed, 4 NMI, 5 INIT, 6 SIPI; destination in bits 63:32, shorthand in
+    // bits 19:18).
+    //
+    if (Msr == 0x830) {                      // IA32_X2APIC_ICR
+      UINT32  Delivery = (UINT32)((Value >> 8) & 0x7);
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] IPI: ICR=0x%lx mode=%u (%a) vector=0x%lx dest=0x%lx\n",
+              (UINT64)Value, Delivery,
+              (Delivery == 0) ? "fixed" : (Delivery == 4) ? "NMI" :
+              (Delivery == 5) ? "INIT" : (Delivery == 6) ? "SIPI" : "other",
+              (UINT64)(Value & 0xFF), (UINT64)(Value >> 32)));
+    }
     ApicMsrWrite ((UINT32)Msr, Value);
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
       InsnLen = 2;
