@@ -356,15 +356,35 @@ S3ResumeInit (
   // The firmware's S3 stack: without the save-state protocol there is
   // no boot script to hook, so S3 stays refused (v0.18.0 behaviour).
   //
+  // This is the CloverEFI case, and it is structural, not a driver defect:
+  // the Clover build this driver is loaded by (CloverV2-5176) has the entire
+  // PI S3 stack compiled out - Clover.fdf / Clover.dsc list S3SaveStateDxe,
+  // SmmS3SaveState and S3Resume2Pei only as commented-out INF lines, and the
+  // shipped CLOVERX64.efi does not contain gEfiS3SaveStateProtocolGuid at all.
+  // There is no alternative arming route on that firmware: the only code that
+  // runs between the S3-resume reset and the OS wake vector is the firmware's
+  // own resume path (SeaBIOS jumps to the FACS waking vector), and Clover has
+  // no PEI/boot-script executor to call a registered dispatch opcode from.  A
+  // ReadyToBoot event or a self-installed protocol would only affect the
+  // normal boot, never the resume.  So S3 stays refused and \_S3 is removed
+  // from the ACPI tables: the guest never offers suspend, which is safe.
+  //
+  // DEBUG_INFO, not DEBUG_WARN: the driver's debug mask is ERROR|INFO, so a
+  // WARN line never reaches the log - which is exactly how this reason stayed
+  // invisible for three batches.  Report it once, at the level that survives.
+  //
   Status = gBS->LocateProtocol (
                   &gEfiS3SaveStateProtocolGuid,
                   NULL,
                   (VOID **)&S3SaveState
                   );
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (%r) - S3 stays "
-            "REFUSED (firmware without the PI S3 stack)\n", Status));
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (%r) - this firmware "
+            "has no PI S3 boot-script stack (CloverEFI omits S3SaveStateDxe/"
+            "S3Resume2Pei), and no alternative hook runs before the OS wake "
+            "vector; S3 stays REFUSED, cannot be armed here, and \\_S3 is "
+            "removed so the guest never offers it\n", Status));
     return Status;
   }
 
@@ -401,6 +421,7 @@ S3ResumeInit (
   for (i = 0; i < NumCpus; i++) {
     EFI_PROCESSOR_INFORMATION  Info;
 
+    gVmxContext[i].Present = TRUE;
     gVmxContext[i].ApicId = (UINT32)i;    // fallback: index as APIC ID
     if (MpServices != NULL &&
         !EFI_ERROR (MpServices->GetProcessorInfo (MpServices, i, &Info))) {
