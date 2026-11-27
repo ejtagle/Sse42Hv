@@ -201,6 +201,7 @@ VMX_DESCRIPTOR_POINTER  gVmxHostIdtr;
 // that points at memory the OS can never reclaim.
 #define VMX_PAGE_PRESENT  BIT0
 #define VMX_PAGE_RW       BIT1
+#define VMX_PAGE_USER     BIT2   // required for a CPL3 (VM86) guest
 #define VMX_PAGE_PS       BIT7   // 2 MiB page (PDE only)
 
 STATIC
@@ -253,6 +254,16 @@ VmxHostBuildIdentityPageTables (
       if (PdeBase >= 0xE0000000ULL) {
         PdeFlags |= BIT3 | BIT4;    // PWT | PCD
       }
+      //
+      // EXPERIMENT (vm86-feasibility): a VM86 guest runs at CPL 3, and legacy
+      // PAE PDPTEs cannot carry U/S (bits 2:1 are reserved), so user access
+      // must be granted by the PDE.  Only the first four page directories are
+      // reachable through the 32-bit PDPT (0-4 GB); CPL0 long-mode guests are
+      // unaffected by U/S=1.
+      //
+      if (i < 4) {
+        PdeFlags |= VMX_PAGE_USER;
+      }
       Pd[j] = (PdeBase + (UINT64)j * SIZE_2MB) | PdeFlags;
     }
   }
@@ -263,13 +274,13 @@ VmxHostBuildIdentityPageTables (
   // entries pointing at the same PDPTs, allocated below 4 GB because a 32-bit
   // CR3 cannot reach higher.
   //
-  // These entries MUST carry VMX_PAGE_RW.  In PAE paging the effective write
-  // permission is the AND of R/W across PDPTE -> PDE -> PTE, so a Present-only
-  // PDPTE makes the whole identity map read-only: every store from a guest that
-  // believes paging is off (the AP SIPI stub, the VM86 real-mode thunk, the
-  // PG=0 shadow-paging window) would take a #PF with present=1, W=1 that the
-  // guest has no handler for.  Bit 1 of a PAE PDPTE is the R/W bit, not
-  // reserved (SDM Vol.3 Fig. 4-4).
+  // EXPERIMENT (vm86-feasibility): a legacy PAE PDPTE has NO R/W or U/S bits -
+  // bits 2:1 are reserved and must be 0 (SDM Vol.3 Fig. "PAE PDPTE"), and a
+  // present entry that sets them is an invalid PDPTE.  Bochs's VM-entry
+  // CheckPDPTR rejects it ("Guest State PDPTRs Checks Failed"), and real
+  // Wolfdale checks the same bits, so this was the VM86 entry blocker.  Write
+  // address + P only; write permission comes from the PDE/PTE (the PD entries
+  // already carry VMX_PAGE_RW).
   //
   {
     UINT64                 *Pdpt32;
@@ -280,7 +291,7 @@ VmxHostBuildIdentityPageTables (
       Pdpt32 = (UINT64 *)(UINTN)Pdpt32Phys;
       ZeroMem (Pdpt32, 4096);
       for (i = 0; i < 4; ++i) {
-        Pdpt32[i] = (((UINT64)(UINTN)Pdpt[i]) & ~(UINT64)0xFFF) | VMX_PAGE_PRESENT | VMX_PAGE_RW;
+        Pdpt32[i] = (((UINT64)(UINTN)Pdpt[i]) & ~(UINT64)0xFFF) | VMX_PAGE_PRESENT;
       }
       gVmxHostBlock.Pdpt32Phys = (UINT64)Pdpt32Phys;
     } else {

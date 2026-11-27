@@ -3081,6 +3081,17 @@ VmxPrepareGuestEntryMode (
       // path forgets it.
       //
       NewControls &= ~VM_ENTRY_LONG_MODE;
+      //
+      // ... and the guest must keep running on the 32-bit PAE PDPT while it is
+      // in VM86.  A #GP handled on the thunk's behalf (or any other path that
+      // re-syncs CR3 from the long-mode shadow) would otherwise re-enter with
+      // the firmware's page tables, which are not a valid PAE PDPT and fail
+      // the VM-entry PDPTR check.  Re-assert it on every resume; it is one
+      // VMWRITE and it is idempotent.
+      //
+      if (gVmxHostBlock.Pdpt32Phys != 0) {
+        (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxHostBlock.Pdpt32Phys);
+      }
     } else if ((GuestEfer & BIT10) != 0) {         // EFER.LMA
       NewControls |= VM_ENTRY_LONG_MODE;
     } else {
