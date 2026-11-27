@@ -595,6 +595,14 @@ MsrWriteGuestShadow (
     // the list entry and (best effort) the VMCS field.
     //
     VmxSetGuestEfer (Ctx, Value);
+    //
+    // WRMSR cannot set EFER.LMA (it is read-only): the architectural value is
+    // derived from CR0.PG and EFER.LME.  Re-derive it now so an immediate
+    // RDMSR sees the right bit and the next VM entry gets a consistent
+    // MSR-load value + IA-32e entry control (e.g. a guest that sets LME while
+    // PG is already on must end up with LMA=1, not 0).
+    //
+    VmxSyncGuestLma (Ctx);
   }
   //
   // C7: the MSRs below have no VMCS guest-state field, so the shadow is

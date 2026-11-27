@@ -446,6 +446,27 @@ VmxSetGuestEfer (
   IN UINT64            Efer
   );
 
+//
+// EFER.LMA is read-only architecturally: hardware derives it from CR0.PG and
+// EFER.LME.  This returns the LMA bit those two inputs imply (0 or EFER_LMA).
+//
+UINT64
+VmxDeriveGuestLma (
+  IN UINT64  GuestCr0,
+  IN UINT64  GuestEfer
+  );
+
+//
+// Re-derive Ctx->GuestEfer's LMA bit from the CURRENT CPU's VMCS_GUEST_CR0
+// (the CR0 the CPU will actually load at VM entry, PG included) and EFER.LME,
+// and update the shadow + VM-entry MSR-load list when it changed.  Ctx must be
+// the current CPU's context: the CR0 is read from the current VMCS.
+//
+VOID
+VmxSyncGuestLma (
+  IN VMX_CPU_CONTEXT  *Ctx
+  );
+
 VOID
 VmxEnableEferMsrLists (
   IN VMX_CPU_CONTEXT  *Ctx

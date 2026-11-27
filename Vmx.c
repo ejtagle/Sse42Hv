@@ -1641,6 +1641,64 @@ VmxSetGuestEfer (
 }
 
 /**
+  EFER.LMA as the architecture derives it: 1 only while paging is on and
+  long mode is enabled, 0 otherwise (SDM Vol. 3A 4.1.4 / Vol. 3C 25.2).
+
+  LMA is a read-only bit: WRMSR cannot set it, and hardware updates it as a
+  side effect of changing CR0.PG or EFER.LME.  The shadow has to mirror that
+  derivation because it drives both the VM-entry MSR-load list and the
+  "IA-32e mode guest" VM-entry control.  A guest that sets LME and then
+  PG=1 must therefore end up with LMA=1; leaving LMA=0 makes the next VM
+  entry load LME=1 while CR0.PG=1 (which the processor treats as illegal -
+  "attempt to change LME when CR0.PG=1") and clears the IA-32e entry
+  control, so VM entry fails with invalid guest state.
+
+  GuestCr0 is the CR0 the processor will actually load at VM entry (the
+  VMCS GUEST_CR0 field), not the read shadow: on this platform PG stays
+  forced on while shadow paging lets the guest believe it cleared PG, and the
+  EFER consistency rule is evaluated against the real CR0.
+**/
+UINT64
+VmxDeriveGuestLma (
+  IN UINT64  GuestCr0,
+  IN UINT64  GuestEfer
+  )
+{
+  if (((GuestCr0 & CR0_PG) != 0) && ((GuestEfer & EFER_LME) != 0)) {
+    return EFER_LMA;
+  }
+  return 0;
+}
+
+/**
+  Bring the shadow's LMA bit back in line with CR0.PG & EFER.LME.  Ctx must be
+  the current CPU's context (the CR0 comes from the current VMCS).
+**/
+VOID
+VmxSyncGuestLma (
+  IN VMX_CPU_CONTEXT  *Ctx
+  )
+{
+  UINTN   Cr0;
+  UINT64  Efer;
+  UINT64  NewEfer;
+
+  if (Ctx == NULL || VmxRead (VMCS_GUEST_CR0, &Cr0) != EFI_SUCCESS) {
+    return;
+  }
+  Efer    = Ctx->GuestEfer;
+  NewEfer = (Efer & ~(UINT64)EFER_LMA) | VmxDeriveGuestLma ((UINT64)Cr0, Efer);
+  if (NewEfer != Efer) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] LMA derived from CR0.PG=%u EFER.LME=%u: guest EFER 0x%lx -> 0x%lx\n",
+            (UINT32)((((UINT64)Cr0 & CR0_PG) != 0) ? 1 : 0),
+            (UINT32)(((Efer & EFER_LME) != 0) ? 1 : 0),
+            Efer, NewEfer));
+    VmxSetGuestEfer (Ctx, NewEfer);
+  }
+}
+
+/**
   Arm the VM-entry/VM-exit MSR-load lists with EFER.
 
   Entry list  : guest EFER (whatever Ctx->GuestEfer currently is)

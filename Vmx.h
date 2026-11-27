@@ -344,6 +344,14 @@ typedef enum {
 #define CR0_CD                               BIT30      ///< Cache disable (N1: host-owned)
 #define CR0_NW                               BIT29      ///< Not-write-through (N1: host-owned)
 #define CR0_PG                               BIT31
+
+//
+// IA32_EFER bits this hypervisor models.  LMA is read-only architecturally:
+// hardware sets it from CR0.PG & EFER.LME, so the shadow must derive it the
+// same way instead of accepting whatever the guest's WRMSR supplied.
+//
+#define EFER_LME                             BIT8
+#define EFER_LMA                             BIT10
 #define CR4_VMXE                             BIT13
 #define CR4_OSFXSR                           BIT9       ///< SSE/SSE2 exceptions unmasked
 #define CR4_OSXSAVE                          BIT18      ///< XSAVE enabled by OS

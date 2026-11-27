@@ -1805,6 +1805,40 @@ Sse42HvDxeEntry (
     ApicSelfTest (&ApicFails);
   }
 
+  //
+  // EFER.LMA is derived, not stored: the guest cannot set it with WRMSR, and
+  // the shadow must follow CR0.PG & EFER.LME (see VmxDeriveGuestLma).  Assert
+  // the four input combinations plus a stale LMA bit here - a wrong derivation
+  // either clears the IA-32e VM-entry control for a long-mode guest or leaves
+  // it set for a guest that turned paging off, and both fail VM entry.
+  //
+  {
+    UINT32  LmaFails = 0;
+
+    if (VmxDeriveGuestLma (CR0_PG, EFER_LME) != EFER_LMA) {
+      LmaFails++;
+    }
+    if (VmxDeriveGuestLma (0, EFER_LME) != 0) {
+      LmaFails++;
+    }
+    if (VmxDeriveGuestLma (CR0_PG, 0) != 0) {
+      LmaFails++;
+    }
+    if (VmxDeriveGuestLma (0, 0) != 0) {
+      LmaFails++;
+    }
+    if (VmxDeriveGuestLma (CR0_PG | CR0_PE, EFER_LME | EFER_LMA) != EFER_LMA) {
+      LmaFails++;
+    }
+    if (LmaFails == 0) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] LMA derive self-test OK: PG&LME -> 1, PG=0 -> 0, LME=0 -> 0\n"));
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] LMA derive self-test FAIL: %u case(s)\n", LmaFails));
+    }
+  }
+
   {
     EFI_STATUS  KatStatus = EmulatorKAT ();
     if (EFI_ERROR (KatStatus)) {

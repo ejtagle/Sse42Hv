@@ -3929,27 +3929,19 @@ HandleCrAccess (
         }
 
       //
-      // If the guest is turning paging off, it is leaving long mode - and the
-      // guest's EFER must follow, because our VM-entry MSR-load list reloads
-      // EFER on every entry.  Without this, the guest executes `mov cr0` with
-      // PG clear while LMA is still 1, which is an illegal state: the CPU
-      // raises #GP and the machine triple-faults with no message.  That is
-      // exactly what a 32-bit boot-protocol handoff does, and what an AP does
-      // after SIPI.
+      // Re-derive EFER.LMA from the CR0 the processor will actually load
+      // (VMCS_GUEST_CR0, PG included) and EFER.LME.  LMA is read-only
+      // architecturally: it follows CR0.PG & EFER.LME, and our VM-entry
+      // MSR-load list reloads EFER on every entry, so a stale LMA bit either
+      // clears the IA-32e entry control for a long-mode guest or leaves it set
+      // for a guest that turned paging off - both fail VM entry with invalid
+      // guest state.  This covers the PG=1 case too: a guest that left LME set
+      // while paging was off gets LMA=1 back the moment it sets PG (the old
+      // code only ever CLEARED LMA, so such a guest could never enter long
+      // mode).  Note the "PG cleared" test uses VMCS_GUEST_CR0, not
+      // CurGuestCr0: with shadow paging the real PG stays 1 on purpose.
       //
-      if ((CurGuestCr0 & BIT31) == 0) {
-        UINTN   CpuIdx = VmxGetCurrentCpuIndex ();
-        UINT64  Efer   = gVmxContext[CpuIdx].GuestEfer;
-
-        if ((Efer & (BIT8 | BIT10)) != 0) {     // LME | LMA
-          VmxSetGuestEfer (&gVmxContext[CpuIdx], Efer & ~(UINT64)(BIT8 | BIT10));
-          #if SSE42HV_TRACE_EXITS
-          DEBUG ((DEBUG_INFO,
-                  "[Sse42Hv] CR0.PG cleared: guest EFER 0x%lx -> long mode off\n",
-                  gVmxContext[CpuIdx].GuestEfer));
-          #endif
-        }
-      }
+      VmxSyncGuestLma (&gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU]);
     }
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS) {
       InsnLen = 3;
@@ -4618,6 +4610,16 @@ VmxPrepareGuestEntryMode (
     if (CpuIdx >= SSE42HV_MAX_VCPU) {
       return EFI_DEVICE_ERROR;
     }
+
+    //
+    // Safety net: re-derive EFER.LMA from the CR0 this entry will load and
+    // EFER.LME before deciding the IA-32e mode guest control.  Every path
+    // that changes CR0.PG or EFER.LME already calls VmxSyncGuestLma, but the
+    // VMCS can also be edited directly (VM86 leave, S3 park, SIPI launch),
+    // and a VM entry with the MSR-load EFER and this control disagreeing is
+    // rejected by the processor.
+    //
+    VmxSyncGuestLma (&gVmxContext[CpuIdx]);
 
     Status = VmxRead (VMCS_CTRL_ENTRY, &EntryControls);
     if (EFI_ERROR (Status)) {
