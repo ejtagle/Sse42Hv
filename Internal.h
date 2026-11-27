@@ -273,6 +273,20 @@ typedef struct {
   //
   BOOLEAN               Vm86Vme;
   //
+  // VM86 HLT park.
+  //
+  // A VM86 guest's HLT is privileged (it #GPs), and the halt cannot be modelled
+  // with the HLT activity state directly: VM entry requires SS.DPL == 0 for that
+  // state (SDM Vol. 3C 26.3.1.5) while the VM86 guest-state checks require every
+  // segment's access rights to be exactly 0xF3 (DPL 3).  So a halted thunk is
+  // parked with RFLAGS.VM cleared and CS/SS temporarily promoted to ring-0
+  // code/data segments at the same bases, limits and RIP/RSP - nothing executes
+  // in that state - and these fields hold what the wake-up exit must put back.
+  //
+  BOOLEAN               Vm86HaltParked;   ///< CPU is parked in the HLT state
+  UINT64                Vm86HaltRflags;   ///< RFLAGS at the HLT (VM=1, VIF...)
+  UINT64                Vm86HaltRsp;      ///< 16-bit SP at the HLT
+  //
   // Descriptor tables as the *guest* believes them.  A VM86 guest has no
   // descriptor tables (its vectors are the real-mode IVT at 0), so the
   // hardware GDTR/IDTR stay at 0/0xFFFF while the guest is in VM86.  LGDT and

@@ -127,6 +127,354 @@ Vm86SegBase (
 }
 
 //------------------------------------------------------------------------------
+// VM86 event accounting.
+//
+// The thunk's HLT idle loop and its bulk string I/O can each produce thousands
+// of lines in one boot, so every report below follows the same shape as the
+// #GP-skip diagnostic: the first few in full, then one periodic line with the
+// running total.
+//------------------------------------------------------------------------------
+#define SSE42HV_VM86_HALT_DETAILS  6
+#define SSE42HV_VM86_HALT_SUMMARY  500
+
+STATIC UINT32  mVm86HaltCount;
+STATIC UINT32  mVm86HaltWakeCount;
+STATIC UINT32  mVm86StringIoCount;
+
+//------------------------------------------------------------------------------
+// VM86 port forwarding.
+//
+// A VM86 thunk's IN/OUT instructions arrive here as #GP (VM86 checks IOPL
+// before it consults an I/O bitmap), and the caller forwards the access to the
+// real hardware - otherwise INT 10h/INT 13h silently do nothing and the
+// firmware thunk returns garbage.  These helpers hold the parts shared by the
+// single-access forms (E4-E7 / EC-EF) and the string forms (6C-6F).
+//------------------------------------------------------------------------------
+
+//
+// Bytes of one REP string-I/O transfer emulated per VM exit.  A chunk limit is
+// needed because the whole REP runs in host context with the guest stopped; at
+// the limit the instruction is left un-retired so it continues on the next
+// #GP, which also keeps any single exit's latency bounded.
+//
+#define SSE42HV_VM86_STRING_IO_BYTES  (16 * 1024)
+
+/**
+  Ports the hypervisor must never let a real-mode thunk touch for real.
+
+  A20 must stay enabled while the hypervisor owns the machine: our identity
+  map, the relocated image and every guest/OS buffer above 1 MiB depend on it,
+  so a thunk that disables the gate (port 92 bit 1, or the keyboard
+  controller's 0xD1/0xDD/0xDF commands) would alias physical addresses onto
+  low memory and corrupt all of it.  The firmware thunks only ever *enable*
+  A20, so reporting it as enabled and dropping the disable writes costs
+  nothing and makes that failure impossible.  Port 0x92 reads report A20 on.
+
+  @retval TRUE   the access was satisfied here; *Value holds the IN result.
+  @retval FALSE  forward the access to the real hardware.
+**/
+STATIC
+BOOLEAN
+Vm86SpecialPortAccess (
+  IN     UINT16   Port,
+  IN     BOOLEAN  IsOut,
+  IN     UINTN    Size,
+  IN OUT UINT32   *Value
+  )
+{
+  static UINT8  mKbcCmd = 0;
+
+  (VOID)Size;
+
+  if (Port == 0x92) {
+    if (IsOut) {
+      IoWrite8 (0x92, (UINT8)((*Value & 0xFF) | 0x02));      // A20 forced on
+    } else {
+      *Value = (*Value & ~0xFFu) | 0x02;
+    }
+    return TRUE;
+  }
+  if (Port == 0x64 && IsOut) {
+    mKbcCmd = (UINT8)*Value;
+    if (mKbcCmd == 0xD1 || mKbcCmd == 0xDD || mKbcCmd == 0xDF) {
+      return TRUE;
+    }
+  } else if (Port == 0x60 && IsOut && mKbcCmd == 0xD1) {
+    mKbcCmd = 0;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  Width-correct port read/write for the forwarding paths.
+
+  x86 allows an unaligned OUTW/OUTL or INW/INL (the bus splits it into byte
+  cycles); EDK2's IoLib deliberately asserts that the port is naturally
+  aligned, and the assertion is compiled in here (PcdDebugPropertyMask has
+  ASSERT_ENABLE set even in RELEASE - the batch B log carries one).  Splitting
+  the access into byte transfers keeps the architectural behaviour and stays
+  silent.
+**/
+STATIC
+UINT32
+Vm86PortRead (
+  IN UINT16  Port,
+  IN UINTN   Size
+  )
+{
+  UINT32  Value = 0;
+  UINTN   i;
+
+  if (Size == 1) {
+    return (UINT32)IoRead8 (Port);
+  }
+  if (Size == 2 && (Port & 1) == 0) {
+    return (UINT32)IoRead16 (Port);
+  }
+  if (Size == 4 && (Port & 3) == 0) {
+    return IoRead32 (Port);
+  }
+  for (i = 0; i < Size; i++) {
+    Value |= (UINT32)IoRead8 ((UINT16)(Port + i)) << (8 * i);
+  }
+  return Value;
+}
+
+STATIC
+VOID
+Vm86PortWrite (
+  IN UINT16  Port,
+  IN UINTN   Size,
+  IN UINT32  Value
+  )
+{
+  UINTN  i;
+
+  if (Size == 1) {
+    IoWrite8 (Port, (UINT8)Value);
+    return;
+  }
+  if (Size == 2 && (Port & 1) == 0) {
+    IoWrite16 (Port, (UINT16)Value);
+    return;
+  }
+  if (Size == 4 && (Port & 3) == 0) {
+    IoWrite32 (Port, Value);
+    return;
+  }
+  for (i = 0; i < Size; i++) {
+    IoWrite8 ((UINT16)(Port + i), (UINT8)(Value >> (8 * i)));
+  }
+}
+
+/**
+  Guest-memory side of a string I/O transfer, one element at a time.
+
+  While a thunk runs in VM86 the guest's CR3 is the identity 32-bit PAE PDPT
+  that VmxEnterVm86RealMode installs and VmxPrepareGuestEntryMode re-asserts
+  before every entry (a guest MOV CR3 in VM86 is not emulated, so it cannot
+  change it), so a VM86 linear address is also a host physical address.  Going
+  straight to the identity map is not just an optimisation: a 512-byte
+  `rep insw` is 256 elements, and a four-level page walk per element would
+  multiply the cost of the transfer by an order of magnitude.  If the identity
+  map is ever absent the walker is still used, so the helper is correct either
+  way.
+**/
+STATIC
+BOOLEAN
+Vm86StringIoMemory (
+  IN     BOOLEAN  Write,
+  IN     UINT64   Linear,
+  IN OUT UINT32   *Value,
+  IN     UINTN    Size
+  )
+{
+  UINT8       Buf[4];
+  EFI_STATUS  Status;
+  UINTN       i;
+
+  for (i = 0; i < Size; i++) {
+    Buf[i] = (UINT8)(*Value >> (8 * i));
+  }
+
+  if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode &&
+      gVmxHostBlock.Pdpt32Phys != 0) {
+    Status = Write
+               ? VmxHostWriteGuestPhysical (NULL, Linear, Buf, Size)
+               : VmxHostReadGuestPhysical (NULL, Linear, Buf, Size);
+  } else {
+    Status = Write
+               ? EmulatorWriteGuestMemory (Linear, Buf, Size)
+               : EmulatorReadGuestMemory (Linear, Buf, Size);
+  }
+  if (EFI_ERROR (Status)) {
+    return FALSE;
+  }
+
+  if (!Write) {
+    *Value = 0;
+    for (i = 0; i < Size; i++) {
+      *Value |= (UINT32)Buf[i] << (8 * i);
+    }
+  }
+  return TRUE;
+}
+
+/**
+  String I/O in a VM86 thunk: 6C INSB, 6D INSW/INSD, 6E OUTSB, 6F OUTSW/OUTSD.
+
+  This is on the critical path for the Clover chain: CloverEFI's disk thunk at
+  CS:0x2C52 contains `26 F3 66 6F` (ES: rep outsd) and the previous batches
+  skipped it (#GP, 800 times in 76 s), so every sector the BIOS tried to write
+  to the ATA data port was lost.
+
+  Honoured here:
+    * 66 - dword elements for 6D/6F (6C/6E are always byte);
+    * 67 - 32-bit index registers and ECX as the count (SDM: the count
+      register's size follows the address size);
+    * F2/F3 - REP (REPNE behaves identically for string I/O);
+    * DF - the memory index steps by -size when set;
+    * the OUTS source segment, from the segment-override prefix (INS always
+      uses ES:DI and ignores an override);
+    * DX as the (fixed) port, forwarded through the same helpers as E4-EF.
+
+  A REP is executed in chunks of SSE42HV_VM86_STRING_IO_BYTES so a huge count
+  cannot hold the CPU for an unbounded time: when the chunk limit is reached
+  the count and index registers are published and RIP is deliberately NOT
+  advanced, so the instruction re-faults and continues where it left off -
+  exactly the continuation semantics of an interrupted REP.
+
+  @retval TRUE   the instruction was emulated (registers/RIP written).
+  @retval FALSE  the guest memory access failed; let the caller report it.
+**/
+STATIC
+BOOLEAN
+EmulateVm86StringIo (
+  IN UINT8    Opcode,
+  IN UINTN    Rip,
+  IN UINT8    SegPrefix,
+  IN BOOLEAN  Addr32,
+  IN BOOLEAN  OpSize32,
+  IN BOOLEAN  Rep,
+  IN UINT64   Rflags
+  )
+{
+  UINTN    Cpu       = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+  BOOLEAN  IsOut     = (BOOLEAN)((Opcode & 0x02) != 0);
+  UINTN    Size      = OpSize32 ? 4 : 2;
+  UINT64   IndexMask = Addr32 ? 0xFFFFFFFFull : 0xFFFFull;
+  UINT64   CountMask = Addr32 ? 0xFFFFFFFFull : 0xFFFFull;
+  UINT16   Port;
+  UINT64   Index;
+  UINT64   Count;
+  UINT64   Rcx;
+  UINT64   SegBase;
+  UINT64   Linear;
+  UINT32   Value;
+  UINTN    Terminated;
+  UINTN    MaxTerms;
+  BOOLEAN  Down;
+
+  if (Opcode == 0x6C || Opcode == 0x6E) {
+    Size = 1;
+  }
+
+  if (!gVmxContext[Cpu].GuestVm86Mode) {
+    //
+    // Same rule as the E4-E7/EC-EF forms: an AP SIPI stub running in VM86
+    // never needs I/O, so discard the access instead of forwarding it.
+    //
+    VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+    return TRUE;
+  }
+
+  Count  = X86GetGpr64 (REG_RCX) & CountMask;
+  if (!Rep) {
+    Count = 1;                      // no REP: exactly one element, CX unused
+  }
+  Rcx    = X86GetGpr64 (REG_RCX);
+  Index  = X86GetGpr64 (IsOut ? REG_RSI : REG_RDI) & IndexMask;
+  Port   = (UINT16)(X86GetGpr64 (REG_RDX) & 0xFFFF);
+  Down   = (BOOLEAN)((Rflags & BIT10) != 0);          // DF
+  SegBase = IsOut ? Vm86SegBase (SegPrefix) : 0;
+  if (!IsOut) {
+    UINTN  EsBase = 0;
+
+    (VOID)VmxRead (VMCS_GUEST_ES_BASE, &EsBase);
+    SegBase = (UINT64)EsBase;
+  }
+
+  //
+  // Report the first few forms and then one line every 500, so the log proves
+  // which string-I/O instruction was executed (and how often) without printing
+  // one line per 512-byte ATA sector.
+  //
+  mVm86StringIoCount++;
+  if (mVm86StringIoCount <= 8 || (mVm86StringIoCount % 500) == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: string I/O #%lu %a%a%a port=0x%x count=%lu "
+            "index=0x%lx seg=0x%lx rip=0x%lx\n",
+            (UINT64)mVm86StringIoCount,
+            IsOut ? "OUTS" : "INS",
+            (Size == 1) ? "B" : ((Size == 2) ? "W" : "D"),
+            Rep ? " (rep)" : "",
+            (UINT32)Port, (UINT64)Count, (UINT64)Index, (UINT64)SegBase,
+            (UINT64)Rip));
+  }
+
+  MaxTerms   = SSE42HV_VM86_STRING_IO_BYTES / Size;
+  Terminated = 0;
+  while (Count != 0 && Terminated < MaxTerms) {
+    Linear = SegBase + Index;
+
+    if (IsOut) {
+      if (!Vm86StringIoMemory (FALSE, Linear, &Value, Size)) {
+        return FALSE;
+      }
+      if (!Vm86SpecialPortAccess (Port, TRUE, Size, &Value)) {
+        Vm86PortWrite (Port, Size, Value);
+      }
+    } else {
+      Value = 0;
+      if (!Vm86SpecialPortAccess (Port, FALSE, Size, &Value)) {
+        Value = Vm86PortRead (Port, Size);
+      }
+      if (!Vm86StringIoMemory (TRUE, Linear, &Value, Size)) {
+        return FALSE;
+      }
+    }
+
+    Index = (Index + (Down ? 0 - (UINT64)Size : (UINT64)Size)) & IndexMask;
+    Count--;
+    Terminated++;
+  }
+
+  X86SetGpr64 (REG_RCX, (Rcx & ~CountMask) | (Count & CountMask));
+  X86SetGpr64 (IsOut ? REG_RSI : REG_RDI,
+               (X86GetGpr64 (IsOut ? REG_RSI : REG_RDI) & ~IndexMask) |
+               (Index & IndexMask));
+  #if SSE42HV_TRACE_EXITS
+  DEBUG ((DEBUG_WARN,
+          "[Sse42Hv] VM86: string %a%a%a port=0x%x rip=0x%lx left=%lu\n",
+          IsOut ? "OUT" : "IN", (Size == 1) ? "B" : ((Size == 2) ? "W" : "D"),
+          Rep ? " rep" : "", (UINT32)Port, (UINT64)Rip, (UINT64)Count));
+  #endif
+
+  if (Count != 0) {
+    //
+    // Chunk limit: leave RIP on the instruction so the continuation re-faults
+    // and resumes with the updated count/index.
+    //
+    VmxWrite (VMCS_GUEST_RIP, Rip);
+    return TRUE;
+  }
+
+  VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+  return TRUE;
+}
+
+//------------------------------------------------------------------------------
 // VM86 software-interrupt fallback (CR4.VME absent).
 //
 // With CR4.VME the processor does all of this itself: `INT n` reads the V86
@@ -299,6 +647,14 @@ EmulateVm86SoftwareInterrupt (
 //
 // Returns TRUE if the instruction was emulated (RIP advanced).
 //
+
+//
+// VM86 HLT park accounting.  The firmware's idle loop halts once per timer
+// tick, so both the park and the wake are reported like the #GP skips: the
+// first few in full, then a periodic line carrying the running total.  (The
+// counters themselves live near the top of the file, before the string-I/O
+// handler that also uses them.)
+//
 STATIC
 BOOLEAN
 HandleVm86Privileged (
@@ -314,6 +670,8 @@ HandleVm86Privileged (
   UINT8   RawFirst;
   UINT8   SegPrefix = 0;
   BOOLEAN Addr32    = FALSE;
+  BOOLEAN OpSize32  = FALSE;
+  BOOLEAN RepPrefix = FALSE;
   UINT8   ModRm;
   UINT8   Mod;
   UINT8   Reg;
@@ -338,9 +696,12 @@ HandleVm86Privileged (
   RawFirst = *(volatile UINT8 *)(UINTN)Lin;
   //
   // Skip legacy prefixes before decoding.  A segment override (2E/36/3E/26/
-  // 64/65) or an operand/address-size prefix (66/67) is realistic in a stub -
-  // "2E: lgdt" is the common one - and none of them change the opcode we match.
-  // 67 decides whether a memory operand uses 16- or 32-bit addressing.
+  // 64/65), an operand/address-size prefix (66/67) or a repeat prefix (F2/F3)
+  // is realistic in a stub - "2E: lgdt" and "F3 66 6F" (rep outsd) are the
+  // common ones - and none of them change the opcode we match.
+  // 66/67/F3/F2 decide the operand size, the addressing size and the repeat
+  // behaviour of the string I/O instructions below, so they are recorded here
+  // even though every match below only looks at the opcode byte.
   //
   {
     UINTN  P     = Lin;
@@ -349,7 +710,8 @@ HandleVm86Privileged (
     while (Guard++ < 6) {
       UINT8  Pb = *(volatile UINT8 *)(UINTN)P;
       if (Pb == 0x26 || Pb == 0x2E || Pb == 0x36 || Pb == 0x3E ||
-          Pb == 0x64 || Pb == 0x65 || Pb == 0x66 || Pb == 0x67) {
+          Pb == 0x64 || Pb == 0x65 || Pb == 0x66 || Pb == 0x67 ||
+          Pb == 0xF2 || Pb == 0xF3) {
         //
         // Remember the segment override and the address size: the descriptor
         // table instructions below are the only memory operands this handler
@@ -359,10 +721,14 @@ HandleVm86Privileged (
         // installed a garbage GDTR and made the thunk's final far jump resolve
         // through a null descriptor.
         //
-        if (Pb != 0x66 && Pb != 0x67) {
+        if (Pb != 0x66 && Pb != 0x67 && Pb != 0xF2 && Pb != 0xF3) {
           SegPrefix = Pb;
         } else if (Pb == 0x67) {
           Addr32 = TRUE;
+        } else if (Pb == 0x66) {
+          OpSize32 = TRUE;
+        } else {
+          RepPrefix = TRUE;         // F2/REPNE repeats string I/O like F3/REP
         }
         P++;
         continue;
@@ -602,12 +968,27 @@ HandleVm86Privileged (
   //     touch VGA/disk ports - those MUST be forwarded to the host, otherwise
   //     INT 10h/INT 13h silently do nothing and the caller sees garbage.
   //
+  //
+  // The string forms (6C INS / 6D INSW|INSD / 6E OUTS / 6F OUTSW|OUTSD) are the
+  // ones the firmware uses in bulk: CloverEFI's disk thunk contains
+  // `26 F3 66 6F` (ES: rep outsd) and every sector it wrote to the ATA data
+  // port was lost while this was unemulated.  They have their own handler
+  // because they carry a repeat count and a memory operand.
+  //
+  if (B0 >= 0x6C && B0 <= 0x6F) {
+    if (EmulateVm86StringIo (B0, Rip, SegPrefix, Addr32, OpSize32,
+                             RepPrefix, (UINT64)Rflags)) {
+      return TRUE;
+    }
+    return FALSE;
+  }
+
   if ((B0 >= 0xE4 && B0 <= 0xE7) || (B0 >= 0xEC && B0 <= 0xEF)) {
     // E4-E7 take an imm8 port (2 bytes); EC-EF use DX (1 byte).
-    UINTN    IoLen    = (B0 <= 0xE7) ? 2 : 1;
-    UINTN    IoCpu    = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
-    BOOLEAN  IoIsOut  = (B0 & 0x02) != 0;   // 0=IN, 1=OUT
-    BOOLEAN  IoIsWord = (B0 & 0x01) != 0;   // 0=AL, 1=AX
+    UINTN    IoLen   = (B0 <= 0xE7) ? 2 : 1;
+    UINTN    IoCpu   = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+    BOOLEAN  IoIsOut = (B0 & 0x02) != 0;   // 0=IN, 1=OUT
+    UINTN    IoSize  = ((B0 & 0x01) != 0) ? 2 : 1;   // 0=AL, 1=AX
 
     if (!gVmxContext[IoCpu].GuestVm86Mode) {
       #if SSE42HV_TRACE_EXITS
@@ -620,66 +1001,29 @@ HandleVm86Privileged (
     }
 
     {
-      UINT16  Port = (B0 <= 0xE7)
-                       ? (UINT16)*(volatile UINT8 *)(UINTN)(Lin + 1)
-                       : (UINT16)(X86GetGpr64 (REG_RDX) & 0xFFFF);
-      UINT64  Rax  = X86GetGpr64 (REG_RAX);
+      UINT16  Port  = (B0 <= 0xE7)
+                        ? (UINT16)*(volatile UINT8 *)(UINTN)(Lin + 1)
+                        : (UINT16)(X86GetGpr64 (REG_RDX) & 0xFFFF);
+      UINT64  Rax   = X86GetGpr64 (REG_RAX);
+      UINT64  Mask  = (IoSize == 2) ? 0xFFFFull : 0xFFull;
+      UINT32  Value = (UINT32)Rax;
 
-      //
-      // A20 must stay enabled while the hypervisor owns the machine.  Our
-      // identity map, the relocated image and every guest/OS buffer above
-      // 1 MiB depend on it, so a real-mode thunk that disables the gate (port
-      // 92 bit 1, or the keyboard controller's 0xD1/0xDD/0xDF commands) would
-      // alias physical addresses onto low memory and corrupt all of it.  The
-      // firmware thunks only ever *enable* A20, so reporting it as enabled and
-      // dropping the disable writes costs nothing and makes that failure
-      // impossible.  Port 0x92 reads report A20 on.
-      //
-      {
-        static UINT8  mKbcCmd = 0;
-
-        if (Port == 0x92) {
-          if (IoIsOut) {
-            IoWrite8 (0x92, (UINT8)((Rax & 0xFF) | 0x02));      // A20 forced on
-          } else {
-            Rax = (Rax & ~0xFFULL) | 0x02;
-            X86SetGpr64 (REG_RAX, Rax);
-          }
-          VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
-          return TRUE;
-        }
-        if (Port == 0x64 && IoIsOut) {
-          mKbcCmd = (UINT8)Rax;
-          if (mKbcCmd == 0xD1 || mKbcCmd == 0xDD || mKbcCmd == 0xDF) {
-            VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
-            return TRUE;
-          }
-        } else if (Port == 0x60 && IoIsOut && mKbcCmd == 0xD1) {
-          mKbcCmd = 0;
-          VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
-          return TRUE;
-        }
-      }
-
-      if (IoIsOut) {
-        if (IoIsWord) {
-          IoWrite16 (Port, (UINT16)Rax);
+      if (!Vm86SpecialPortAccess (Port, IoIsOut, IoSize, &Value)) {
+        if (IoIsOut) {
+          Vm86PortWrite (Port, IoSize, Value);
         } else {
-          IoWrite8 (Port, (UINT8)Rax);
+          Rax = (Rax & ~Mask) | ((UINT64)Vm86PortRead (Port, IoSize) & Mask);
+          X86SetGpr64 (REG_RAX, Rax);
         }
-      } else {
-        if (IoIsWord) {
-          Rax = (Rax & ~0xFFFFULL) | (UINT64)IoRead16 (Port);
-        } else {
-          Rax = (Rax & ~0xFFULL) | (UINT64)IoRead8 (Port);
-        }
+      } else if (!IoIsOut) {
+        Rax = (Rax & ~Mask) | ((UINT64)Value & Mask);
         X86SetGpr64 (REG_RAX, Rax);
       }
       #if SSE42HV_TRACE_EXITS
       DEBUG ((DEBUG_WARN,
               "[Sse42Hv] thunk VM86: %a%a port=0x%x %a\n",
               IoIsOut ? "OUT" : "IN",
-              IoIsWord ? "W" : "B",
+              (IoSize == 2) ? "W" : "B",
               (UINT64)Port,
               IoIsOut ? "forwarded" : "read"));
       #endif
@@ -689,14 +1033,65 @@ HandleVm86Privileged (
   }
 
   //
-  // HLT in VM86 is privileged.  Treat it as "this AP is done": leave RIP on the
-  // instruction so the halt is visible in the samples, and let the caller halt.
+  // HLT (0xF4) in VM86 is privileged, so it #GPs - with CR4.VME the CPU
+  // virtualises CLI/STI/INT n/IRET but never HLT.  The firmware's idle loop is
+  // literally `F4 EB FD` (hlt; jmp $), which was producing ~260 000 skips in
+  // 76 s.
+  //
+  // Emulate it as a real halt.  The activity state cannot be HLT while the
+  // guest is a VM86 guest: VM entry requires SS.DPL == 0 for the HLT activity
+  // state (SDM Vol. 3C 26.3.1.5) while a VM86 guest's SS access rights must be
+  // 0xF3, DPL 3.  So the CPU is parked for the duration of the halt in the
+  // closest legal state: the same 16-bit code/stack, addresses and CRs, but
+  // with RFLAGS.VM cleared and CS/SS made ring-0 code/data segments.  Nothing
+  // executes while it is halted, and VmxUnparkVm86Halt() (called by the
+  // dispatcher on the wake-up exit, whatever its reason) puts VM86 back
+  // before any guest instruction or interrupt frame is built.
   //
   if (B0 == 0xF4) {
-    #if SSE42HV_TRACE_EXITS
-    DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: HLT at rip=0x%lx\n", (UINT64)Rip));
-    #endif
-    return FALSE;
+    VMX_CPU_CONTEXT  *HaltCtx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+
+    if (!HaltCtx->GuestVm86Mode) {
+      //
+      // Not a thunk: the AP SIPI stub path.  Leave RIP on the instruction so
+      // the halt stays visible in the samples, as before.
+      //
+      return FALSE;
+    }
+
+    //
+    // RIP is already past the prefixes, so this retires exactly the HLT byte.
+    //
+    (VOID)VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+    HaltCtx->Vm86HaltRflags = (UINT64)Rflags;
+    HaltCtx->Vm86HaltRsp    = (UINT64)(gGuestCurrent->OrigRsp & 0xFFFF);
+    (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x009B);   // 16-bit code, DPL 0
+    (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x0093);   // data RW, DPL 0
+    (VOID)VmxWrite (VMCS_GUEST_RFLAGS,
+                    ((UINT64)Rflags & ~(UINT64)BIT17) | (UINT64)BIT1);
+    if (EFI_ERROR (VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT))) {
+      //
+      // Cannot park the CPU; put the VM86 attributes back and let the caller
+      // skip the HLT, exactly as before this was emulated.
+      //
+      (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x00F3);
+      (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x00F3);
+      (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)Rflags);
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VM86: HLT could not set the HLT activity state - skipping\n"));
+      return FALSE;
+    }
+    HaltCtx->Vm86HaltParked = TRUE;
+    mVm86HaltCount++;
+    if (mVm86HaltCount <= SSE42HV_VM86_HALT_DETAILS ||
+        (mVm86HaltCount % SSE42HV_VM86_HALT_SUMMARY) == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VM86: HLT at rip=0x%lx -> halted (%lu halts), "
+              "rsp=0x%lx\n",
+              (UINT64)Rip, (UINT64)mVm86HaltCount,
+              (UINT64)HaltCtx->Vm86HaltRsp));
+    }
+    return TRUE;
   }
   //
   // LGDT / LIDT: 0F 01 /2 and /3, memory operand.
@@ -3107,6 +3502,54 @@ VmxLeaveVm86RealMode (
 }
 
 //
+// VM86 HLT park accounting: the idle loop halts once per timer tick, so both
+// the park and the wake are reported like the #GP skips - first few in full,
+// then a periodic line with the running total.  (The counters live before
+// HandleVm86Privileged, which is where the park is entered from.)
+//
+
+/**
+  Undo the VM86 HLT park: make the CPU a VM86 guest again and set it active.
+
+  Called from the dispatcher for EVERY exit taken while a halted thunk is
+  parked - the interrupt that wakes the CPU, an INIT, a triple fault - so no
+  exit handler can observe the synthetic ring-0 protected-mode state.
+**/
+STATIC
+VOID
+VmxUnparkVm86Halt (
+  IN UINTN  CpuIndex
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+
+  if (!Ctx->Vm86HaltParked) {
+    return;
+  }
+  Ctx->Vm86HaltParked = FALSE;
+  //
+  // The HLT instruction was already retired (RIP was advanced before the park),
+  // so this resumes exactly after it - what the CPU does when HLT completes.
+  //
+  (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x00F3);
+  (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x00F3);
+  (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)Ctx->Vm86HaltRflags);
+  (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)Ctx->Vm86HaltRsp);
+  (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_ACTIVE);
+  gGuestCurrent->OrigRflags = Ctx->Vm86HaltRflags;
+  gGuestCurrent->OrigRsp    = (gGuestCurrent->OrigRsp & ~0xFFFFull) |
+                              (Ctx->Vm86HaltRsp & 0xFFFF);
+  mVm86HaltWakeCount++;
+  if (mVm86HaltWakeCount <= SSE42HV_VM86_HALT_DETAILS ||
+      (mVm86HaltWakeCount % SSE42HV_VM86_HALT_SUMMARY) == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: halt woken (%lu wakes) rip=0x%lx\n",
+            (UINT64)mVm86HaltWakeCount,
+            (UINT64)(gGuestCurrent->OrigRip & 0xFFFF)));
+  }
+}
+
+//
 // (SDM Vol. 3C -27.2.1, Table 27-3):
 //   bits 3:0   CR number (0, 1, 4, 8)
 //   bits 5:4   access type: 0 = mov to cr, 1 = mov from cr,
@@ -4147,6 +4590,21 @@ VmxExitDispatch (
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
+
+  //
+  // A VM86 thunk halted by HandleVm86Privileged is parked in the HLT activity
+  // state with RFLAGS.VM cleared and CS/SS promoted to ring 0 (the HLT activity
+  // state is only legal with SS.DPL == 0, which a VM86 guest can never have).
+  // Whatever exit this is - the interrupt that woke it, an INIT, a fault - put
+  // VM86 back before any handler reads or builds guest state.
+  //
+  {
+    UINTN  ParkCpu = VmxGetCurrentCpuIndex ();
+
+    if (ParkCpu < SSE42HV_MAX_VCPU) {
+      VmxUnparkVm86Halt (ParkCpu);
+    }
+  }
 
   //
   // Verbose-only per-exit trace (gated on DEBUG_VERBOSE so a RELEASE
