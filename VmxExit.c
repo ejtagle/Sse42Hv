@@ -287,6 +287,42 @@ HandleVm86Privileged (
                        : (UINT16)(X86GetGpr64 (REG_RDX) & 0xFFFF);
       UINT64  Rax  = X86GetGpr64 (REG_RAX);
 
+      //
+      // A20 must stay enabled while the hypervisor owns the machine.  Our
+      // identity map, the relocated image and every guest/OS buffer above
+      // 1 MiB depend on it, so a real-mode thunk that disables the gate (port
+      // 92 bit 1, or the keyboard controller's 0xD1/0xDD/0xDF commands) would
+      // alias physical addresses onto low memory and corrupt all of it.  The
+      // firmware thunks only ever *enable* A20, so reporting it as enabled and
+      // dropping the disable writes costs nothing and makes that failure
+      // impossible.  Port 0x92 reads report A20 on.
+      //
+      {
+        static UINT8  mKbcCmd = 0;
+
+        if (Port == 0x92) {
+          if (IoIsOut) {
+            IoWrite8 (0x92, (UINT8)((Rax & 0xFF) | 0x02));      // A20 forced on
+          } else {
+            Rax = (Rax & ~0xFFULL) | 0x02;
+            X86SetGpr64 (REG_RAX, Rax);
+          }
+          VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
+          return TRUE;
+        }
+        if (Port == 0x64 && IoIsOut) {
+          mKbcCmd = (UINT8)Rax;
+          if (mKbcCmd == 0xD1 || mKbcCmd == 0xDD || mKbcCmd == 0xDF) {
+            VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
+            return TRUE;
+          }
+        } else if (Port == 0x60 && IoIsOut && mKbcCmd == 0xD1) {
+          mKbcCmd = 0;
+          VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
+          return TRUE;
+        }
+      }
+
       if (IoIsOut) {
         if (IoIsWord) {
           IoWrite16 (Port, (UINT16)Rax);
@@ -1082,8 +1118,7 @@ HandleException (
     // instruction, skip it and keep the thunk moving; the WARN names the
     // opcode, which is what the next missing emulation has to implement.
     //
-    if ((Vector == 13) &&
-        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
+    if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
       UINTN  SkipLen = 0;
       UINT8  B0 = 0;
       UINT8  B1 = 0;
