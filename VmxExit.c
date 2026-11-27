@@ -413,6 +413,24 @@ HandleVm86Privileged (
         (VOID)VmxRead (VMCS_GUEST_IDTR_LIMIT, &StoreLimit);
         (VOID)VmxRead (VMCS_GUEST_IDTR_BASE, &StoreBase);
       }
+      //
+      // In VM86 the hardware tables are pinned to 0/0xFFFF (the IVT), so report
+      // back what the guest itself programmed with LGDT/LIDT - the shadow holds
+      // the pre-thunk values until it writes its own.  That keeps SGDT/SIDT
+      // consistent with the guest's model of the world instead of exposing our
+      // internal pinning.
+      //
+      if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
+        VMX_CPU_CONTEXT  *Ctx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+
+        if (Reg == 0) {
+          StoreLimit = Ctx->Vm86ShadowGdtrLimit;
+          StoreBase  = Ctx->Vm86ShadowGdtrBase;
+        } else {
+          StoreLimit = Ctx->Vm86ShadowIdtrLimit;
+          StoreBase  = Ctx->Vm86ShadowIdtrBase;
+        }
+      }
       *(volatile UINT16 *)(UINTN)(StoreDs + StoreEa) = (UINT16)StoreLimit;
       *(volatile UINT32 *)(UINTN)(StoreDs + StoreEa + 2) = (UINT32)StoreBase;
       VmxWrite (VMCS_GUEST_RIP, Rip + StoreLen);
@@ -434,18 +452,55 @@ HandleVm86Privileged (
     // because it re-loads the same tables when it returns to protected mode.
     //
     if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
-      UINTN  SkipLen = 3;
+      VMX_CPU_CONTEXT  *Ctx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+      UINTN            SkipLen = 3;
+      UINTN            ShadowEa;
+      UINT64           DsBase = 0;
 
       if (Mod == 0 && Rm == 6) {
+        ShadowEa = *(volatile UINT16 *)(UINTN)(Lin + 3);
         SkipLen += 2;
-      } else if (Mod == 1) {
-        SkipLen += 1;
-      } else if (Mod == 2) {
-        SkipLen += 2;
+      } else {
+        switch (Rm) {
+          case 0: ShadowEa = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
+          case 1: ShadowEa = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
+          case 2: ShadowEa = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
+          case 3: ShadowEa = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
+          case 4: ShadowEa = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
+          case 5: ShadowEa = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
+          case 6: ShadowEa = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
+          default: ShadowEa = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
+        }
+        if (Mod == 1) {
+          ShadowEa += *(volatile UINT8 *)(UINTN)(Lin + 3);
+          SkipLen += 1;
+        } else if (Mod == 2) {
+          ShadowEa += *(volatile UINT16 *)(UINTN)(Lin + 3);
+          SkipLen += 2;
+        }
+        ShadowEa &= 0xFFFF;
+      }
+      (VOID)VmxRead (VMCS_GUEST_DS_BASE, &DsBase);
+
+      //
+      // A VM86 guest has no descriptor tables of its own (its vectors are the
+      // IVT at 0), so the hardware GDTR/IDTR stay at 0/0xFFFF.  Record what the
+      // guest *wrote* in the shadow fields and report it back on SGDT/SIDT, so
+      // the program sees exactly the value it programmed instead of noticing
+      // that its LGDT/LIDT vanished.
+      //
+      if (Reg == 2) {
+        Ctx->Vm86ShadowGdtrLimit = *(volatile UINT16 *)(UINTN)(DsBase + ShadowEa);
+        Ctx->Vm86ShadowGdtrBase  = *(volatile UINT32 *)(UINTN)(DsBase + ShadowEa + 2);
+      } else {
+        Ctx->Vm86ShadowIdtrLimit = *(volatile UINT16 *)(UINTN)(DsBase + ShadowEa);
+        Ctx->Vm86ShadowIdtrBase  = *(volatile UINT32 *)(UINTN)(DsBase + ShadowEa + 2);
       }
       DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VM86: %a ignored at rip=0x%lx (VM86 keeps the IVT)\n",
-              (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip));
+              "[Sse42Hv] VM86: %a virtualised at rip=0x%lx -> base=0x%lx limit=0x%lx\n",
+              (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip,
+              (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrBase : Ctx->Vm86ShadowIdtrBase),
+              (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrLimit : Ctx->Vm86ShadowIdtrLimit)));
       VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF);

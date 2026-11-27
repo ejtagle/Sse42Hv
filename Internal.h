@@ -255,6 +255,17 @@ typedef struct {
   UINTN                Vm86SavedGdtrLimit;
   UINT64                Vm86SavedIdtrBase;
   UINTN                Vm86SavedIdtrLimit;
+  //
+  // Descriptor tables as the *guest* believes them.  A VM86 guest has no
+  // descriptor tables (its vectors are the real-mode IVT at 0), so the
+  // hardware GDTR/IDTR stay at 0/0xFFFF while the guest is in VM86.  LGDT and
+  // LIDT are still recorded here and SGDT/SIDT report them back, so the guest
+  // sees exactly what it wrote instead of noticing that its writes vanished.
+  //
+  UINT64                Vm86ShadowGdtrBase;
+  UINTN                 Vm86ShadowGdtrLimit;
+  UINT64                Vm86ShadowIdtrBase;
+  UINTN                 Vm86ShadowIdtrLimit;
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
