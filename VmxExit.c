@@ -1872,9 +1872,15 @@ DumpExceptionFault (
   VmxRead (VMCS_GUEST_CR4, &Cr4);
   RipLinear = GuestRipLinear ((UINT64)Rip);
   if (EFI_ERROR (VmxRead (VMCS_GUEST_IA32_EFER, &Efer))) {
-    // Fallback used by the emulator as well: not every VMX implementation
-    // exposes the guest EFER field.
-    Efer = AsmReadMsr64 (MSR_IA32_EFER);
+    //
+    // Same fallback as the emulator's paging state (EmulatorGetPagingState):
+    // not every VMX implementation exposes the guest EFER field.  Do NOT read
+    // the MSR - in VMX root it holds the HOST EFER (LMA=1) while a VM86 thunk
+    // runs with GuestEfer=0, so the dump claimed LMA=1 for a guest that has
+    // been in virtual-8086 mode for the whole thunk.  This is the twin of the
+    // B1 fix and of the emulator's own fallback.
+    //
+    Efer = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestEfer;
   }
 
   DEBUG ((DEBUG_ERROR,
