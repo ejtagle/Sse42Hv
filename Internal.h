@@ -99,6 +99,16 @@
 #define SSE42HV_HV_VENDOR_EBX  0x34657353u    // "Sse4"
 #define SSE42HV_HV_VENDOR_ECX  0x44764832u    // "2HvD"
 #define SSE42HV_HV_VENDOR_EDX  0x00006578u    // "xe\0\0"
+
+//
+// 5a: root-mode NMI accounting.  NMI_EXITING only turns an NMI delivered to
+// the *guest* into a VM exit; an NMI that arrives while the CPU is already in
+// VMX root (i.e. inside any exit handler) is delivered through the root IDT.
+// VmxHostNmiHandler (assembly, vector 2 in the root IDT) bumps the count and
+// records the interrupted RIP; VmxExitDispatch notices the change and logs it.
+//
+extern volatile UINT64  gVmxRootNmiCount;
+extern volatile UINT64  gVmxRootNmiLastRip;
 #include <Protocol/MpService.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include "Vmx.h"

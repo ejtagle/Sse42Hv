@@ -72,6 +72,14 @@ STATIC BOOLEAN  mEntryInfoArmed[SSE42HV_MAX_VCPU];   // per CPU: one CPU must no
 STATIC UINT64 mGuestCr2PerCpu[SSE42HV_MAX_VCPU];
 
 //
+// 5a: last root-NMI count reported per CPU.  The root IDT's vector-2 handler
+// (VmxHostNmiHandler in VmxExitAsm.S) counts NMIs taken while this CPU was in
+// VMX root; the dispatcher logs one line the next time that CPU exits, because
+// a DEBUG() call from inside the NMI handler would not be asynchronously safe.
+//
+STATIC UINT64 mRootNmiReported[SSE42HV_MAX_VCPU];
+
+//
 // VM-exit interruption-information field bit layout.
 //
 #define VM_EXIT_INTR_VALID   BIT31
@@ -4865,6 +4873,22 @@ VmxExitDispatch (
     }
     // CR2 still contains the guest's architectural value at VM-exit.
     mGuestCr2PerCpu[CpuIndex] = AsmReadCr2 ();
+    //
+    // 5a: report a root-mode NMI taken since this CPU's last exit.  The NMI
+    // handler only records; the line is printed here, from ordinary exit
+    // context, where DEBUG() is safe.
+    //
+    {
+      UINT64  NmiCount = gVmxRootNmiCount;
+      if (NmiCount != mRootNmiReported[CpuIndex]) {
+        mRootNmiReported[CpuIndex] = NmiCount;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] root NMI: cpu%lu count=%lu rip=0x%lx - recorded and "
+                "ignored (NMI_EXITING does not apply in VMX root; not forwarded "
+                "to the guest)\n",
+                (UINT64)CpuIndex, NmiCount, gVmxRootNmiLastRip));
+      }
+    }
   }
 
   //

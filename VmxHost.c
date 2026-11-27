@@ -259,11 +259,10 @@ VmxHostBuildIdentityPageTables (
       //
 
       //
-      // EXPERIMENT (vm86-feasibility): a VM86 guest runs at CPL 3, and legacy
-      // PAE PDPTEs cannot carry U/S (bits 2:1 are reserved), so user access
-      // must be granted by the PDE.  Only the first four page directories are
-      // reachable through the 32-bit PDPT (0-4 GB); CPL0 long-mode guests are
-      // unaffected by U/S=1.
+      // A VM86 guest runs at CPL 3, and legacy PAE PDPTEs cannot carry U/S
+      // (bits 2:1 are reserved), so user access must be granted by the PDE.
+      // Only the first four page directories are reachable through the 32-bit
+      // PDPT (0-4 GB); CPL0 long-mode guests are unaffected by U/S=1.
       //
       if (i < 4) {
         PdeFlags |= VMX_PAGE_USER;
@@ -393,6 +392,25 @@ typedef struct {
 extern VOID EFIAPI VmxHostFatalException (VOID);
 
 //
+// 5a: VMX-root NMI handler.  NMI_EXITING covers NMIs delivered to the guest
+// in VMX non-root (they become exit reason 0 / vector 2 and are re-injected).
+// An NMI that arrives while the CPU is already in root - during any exit
+// handler - is delivered through this IDT; without a dedicated entry it lands
+// on VmxHostFatalException's cli/hlt sink and stops the machine.  The handler
+// records the event (count + interrupted RIP) and returns; see VmxExitAsm.S.
+//
+#define VMX_HOST_NMI_VECTOR  2
+
+extern VOID EFIAPI VmxHostNmiHandler (VOID);
+
+//
+// Written by VmxHostNmiHandler (VmxExitAsm.S), read by VmxExitDispatch.
+// volatile: the handler runs asynchronously with respect to that reader.
+//
+volatile UINT64  gVmxRootNmiCount   = 0;
+volatile UINT64  gVmxRootNmiLastRip = 0;
+
+//
 // H2 (v0.25.8): dedicated #GP handler for VMX root.  Recovers from a
 // #GP raised by a pass-through RDMSR/WRMSR to a non-existent MSR
 // (see VmxExitAsm.S).  Installed at IDT vector 13 only; every other
@@ -411,6 +429,7 @@ VmxHostBuildIdt (
   VMX_IDT_GATE  *Idt;
   UINT64         Handler;
   UINT64         GpHandler;
+  UINT64         NmiHandler;
   UINTN          Vector;
 
   Idt = (VMX_IDT_GATE *)VmxHostAllocAlignedRuntimePages (1);
@@ -444,6 +463,20 @@ VmxHostBuildIdt (
   // interrupt gate, host code selector, IST=0).  #GP pushes an error
   // code, but that is handled by the handler (it discards it before
   // IRET); the IDT gate type does not change for error-code vectors.
+
+  //
+  // 5a: override vector 2 (NMI) with the recording handler.  An NMI is the
+  // one event that can arrive while the CPU is in VMX root (NMI_EXITING only
+  // applies to NMIs delivered to the guest), and the fatal cli/hlt sink would
+  // turn it into a dead machine.  The handler counts it, records the
+  // interrupted RIP and IRETs; forwarding it to the guest is deliberately not
+  // attempted (there may be no guest to forward to, and losing one NMI is a
+  // lost watchdog tick, not a fault).
+  //
+  NmiHandler = VmxHostGetRelocatedSymbol ((UINTN)VmxHostNmiHandler);
+  Idt[VMX_HOST_NMI_VECTOR].OffsetLow    = (UINT16)NmiHandler;
+  Idt[VMX_HOST_NMI_VECTOR].OffsetMiddle = (UINT16)(NmiHandler >> 16);
+  Idt[VMX_HOST_NMI_VECTOR].OffsetHigh   = (UINT32)(NmiHandler >> 32);
 
   gVmxHostBlock.Idt = Idt;
   gVmxHostBlock.IdtLimit = (UINT16)(256 * sizeof (VMX_IDT_GATE) - 1);

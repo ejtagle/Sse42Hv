@@ -53,6 +53,8 @@ ASM_GLOBAL ASM_PFX(VmxExitDispatch)
 ASM_GLOBAL ASM_PFX(VmxPrepareGuestEntryMode)
 ASM_GLOBAL ASM_PFX(gVmxHostGdtr)
 ASM_GLOBAL ASM_PFX(gVmxHostIdtr)
+ASM_GLOBAL ASM_PFX(gVmxRootNmiCount)
+ASM_GLOBAL ASM_PFX(gVmxRootNmiLastRip)
 
 # offsets into gGuest (must match Emulator.h GUEST_CPU_STATE).
 .set OFF_RAX,   7*8        # index 7 in the RAX..R15 array
@@ -533,6 +535,43 @@ ASM_PFX(VmxHostGpHandler):
     xorl   %eax, %eax             # RAX = 0
     movl   %eax, %edx             # RDX = 0  (high 32 bits; safe, we zeroed eax)
     addq   $8, %rsp               # discard ErrorCode
+    iretq
+
+# 5a (batch F): VMX-root NMI handler (root IDT vector 2).
+#
+# NMI_EXITING only covers an NMI delivered to the guest in VMX non-root: that
+# becomes exit reason 0 with vector 2 in the exit-interrupt-information field
+# and HandleException() re-injects it.  An NMI that arrives while the CPU is
+# already in VMX root - during any exit handler, or in the root code between
+# VMLAUNCH's return and the next entry - is delivered through this IDT, and
+# used to land on VmxHostFatalException's cli/hlt sink and stop the machine.
+#
+# No NMI source exists on the Bochs rigs (the guest itself logs "NMI not
+# connected to LINT 1!"), but on real hardware a perf/NMI watchdog, a platform
+# hardware-error/watchdog NMI or a guest-injected NMI (ICR delivery mode 4) can
+# land in root.  This handler records the event and returns:
+#
+#   * it modifies only gVmxRootNmiCount / gVmxRootNmiLastRip - no stack switch,
+#     no C call, no DEBUG - so it is safe at any interrupted instruction,
+#     including in the middle of the exit trampoline's spill/restore code;
+#   * it preserves every GPR and RFLAGS (push/pop around the record);
+#   * it deliberately does NOT forward the NMI to the guest.  There may be no
+#     guest to forward to, and a guest-bound NMI lost in a root window is one
+#     lost watchdog tick, whereas halting the hypervisor is a dead machine.
+#
+# Stack on entry (64-bit interrupt gate, no error code, same privilege level):
+#   [RSP+0x00] saved RIP   [RSP+0x08] saved CS   [RSP+0x10] RFLAGS
+#   [RSP+0x18] saved RSP   [RSP+0x20] saved SS
+# We push RAX and RFLAGS, so the saved RIP is then at [RSP+0x10].
+ASM_GLOBAL ASM_PFX(VmxHostNmiHandler)
+ASM_PFX(VmxHostNmiHandler):
+    pushq   %rax
+    pushfq
+    lock incq ASM_PFX(gVmxRootNmiCount)(%rip)
+    movq    0x10(%rsp), %rax
+    movq    %rax, ASM_PFX(gVmxRootNmiLastRip)(%rip)
+    popfq
+    popq    %rax
     iretq
 
 #
