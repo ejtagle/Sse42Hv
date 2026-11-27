@@ -466,14 +466,27 @@ HandleVm86Privileged (
     UINT64  Fixed1;
     if (CrNum == 0) {
       //
-      // BSP real-mode thunk returning: the firmware set PE=1 again.  Restore the
-      // long-mode guest state snapshot taken by VmxEnterVm86RealMode instead of
-      // the stub-oriented 16-bit rewrite below (the UEFI caller resumes in
-      // 64-bit long mode, not in a flat 16-bit segment).
+      // Distinguish the two directions the stub uses MOV CR0 for:
+      //
+      //   PE=0 -> the firmware is *entering* real mode.  We are already in
+      //           VM86 (VmxEnterVm86RealMode ran when the guest cleared PE),
+      //           so the write has already been honoured; ignoring it and
+      //           advancing is correct.  Leaving VM86 here - which this code
+      //           used to do for every CR0 write - put the CPU back in long
+      //           mode in the middle of the 16-bit teardown, after which every
+      //           following real-mode byte #GP'd (the F0 3D 00 C0 9F 53 storm).
+      //
+      //   PE=1 -> the stub is returning to protected mode.  Restore the
+      //           long-mode snapshot and resume at the guest's own RIP (the
+      //           following far jump reloads CS from the GDT it just loaded).
       //
       {
         UINTN  ThunkCpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
         if (gVmxContext[ThunkCpu].GuestVm86Mode) {
+          if ((Value & 1) == 0) {                 // CR0.PE being cleared
+            VmxWrite (VMCS_GUEST_RIP, Rip + 3);
+            return TRUE;
+          }
           VmxLeaveVm86RealMode (ThunkCpu);
           VmxWrite (VMCS_GUEST_RIP, Rip + 3);
           return TRUE;
