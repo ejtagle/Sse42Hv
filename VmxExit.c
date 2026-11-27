@@ -582,14 +582,27 @@ GetGuestBytes (
   }
   State.Cr4 = (UINT64)Value;
   if (EFI_ERROR (VmxRead (VMCS_GUEST_IA32_EFER, &Value))) {
-    // Same fallback as the emulator: some VMX implementations do not expose
-    // the guest EFER field.
-    State.Efer = AsmReadMsr64 (MSR_IA32_EFER);
+    //
+    // No GUEST_IA32_EFER field on first-gen VT-x.  Use the software shadow:
+    // the old fallback read the *host* EFER, which is LMA=1 while a VM86 guest
+    // is running, so the walker treated the 32-bit PAE PDPT as a PML4 and the
+    // faulting instruction stayed invisible.  VmxSetGuestEfer keeps this
+    // shadow in step with the guest (0, LME|LMA clear, while in VM86).
+    //
+    State.Efer = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestEfer;
   } else {
     State.Efer = (UINT64)Value;
   }
   if (!EFI_ERROR (VmxRead (VMCS_GUEST_CS_SELECTOR, &Value))) {
     State.Cpl = (UINT8)(Value & 3);
+  }
+  //
+  // VM86 is CPL 3 even though the CS selector's RPL does not say so: a VM86
+  // selector is a segment value, not a descriptor, and the pagination checks
+  // the CPU actually applies are the CPL-3 (user) ones.
+  //
+  if (!EFI_ERROR (VmxRead (VMCS_GUEST_RFLAGS, &Value)) && (Value & BIT17) != 0) {
+    State.Cpl = 3;
   }
   State.PhysicalAddressBits = 36;
 
@@ -732,6 +745,31 @@ DumpFaultPageWalk (
   }
 }
 
+/**
+  Linear address of a guest RIP.
+
+  A VM86 selector is a segment value, not a descriptor, so EIP is relative to
+  CS.base and the fault dump must add it before asking the page walker (and
+  before the instruction bytes can be fetched).  Every other mode already has
+  the base folded in or uses a 0 base.
+**/
+STATIC
+UINT64
+GuestRipLinear (
+  IN UINT64  Rip
+  )
+{
+  UINTN  Rflags = 0;
+  UINTN  CsBase = 0;
+
+  if (VmxRead (VMCS_GUEST_RFLAGS, &Rflags) == EFI_SUCCESS &&
+      (Rflags & BIT17) != 0 &&
+      VmxRead (VMCS_GUEST_CS_BASE, &CsBase) == EFI_SUCCESS) {
+    return (UINT64)CsBase + Rip;
+  }
+  return Rip;
+}
+
 STATIC
 VOID
 DumpExceptionFault (
@@ -740,6 +778,7 @@ DumpExceptionFault (
   )
 {
   UINTN    Rip;
+  UINT64   RipLinear;
   UINTN    ErrCode;
   UINTN    Cs;
   UINTN    Rflags;
@@ -788,6 +827,7 @@ DumpExceptionFault (
   VmxRead (VMCS_GUEST_CR0, &Cr0);
   VmxRead (VMCS_GUEST_CR3, &Cr3);
   VmxRead (VMCS_GUEST_CR4, &Cr4);
+  RipLinear = GuestRipLinear ((UINT64)Rip);
   if (EFI_ERROR (VmxRead (VMCS_GUEST_IA32_EFER, &Efer))) {
     // Fallback used by the emulator as well: not every VMX implementation
     // exposes the guest EFER field.
@@ -803,7 +843,7 @@ DumpExceptionFault (
            ((Vector == VECTOR_GP) ? "(#GP)" : "")),
           (UINT64)Rip, (UINT64)ErrCode, Cr2, (UINT64)Cs, (UINT64)Rflags));
 
-  HaveBytes = GetGuestBytes ((UINT64)Rip, Bytes, sizeof (Bytes), TRUE, &PfError);
+  HaveBytes = GetGuestBytes (RipLinear, Bytes, sizeof (Bytes), TRUE, &PfError);
   if (HaveBytes) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv]   insn: %02x %02x %02x %02x %02x %02x %02x %02x"
@@ -887,8 +927,8 @@ DumpExceptionFault (
       }
     }
 
-    if ((UINT64)Rip >= 16 &&
-        GetGuestBytes ((UINT64)Rip - 16, Prev, sizeof (Prev), TRUE, &PrevError)) {
+    if (RipLinear >= 16 &&
+        GetGuestBytes (RipLinear - 16, Prev, sizeof (Prev), TRUE, &PrevError)) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv]   prev: %02x %02x %02x %02x %02x %02x %02x %02x"
               " %02x %02x %02x %02x %02x %02x %02x %02x\n",

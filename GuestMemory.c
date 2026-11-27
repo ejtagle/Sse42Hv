@@ -1,5 +1,5 @@
 /** @file
-  IA-32e guest page-table walker (four-level paging).
+  Guest page-table walker: IA-32e four-level paging and legacy PAE paging.
 
   This is the architectural translation layer only. The caller supplies
   physical-memory callbacks; in particular, this code never casts a guest
@@ -99,6 +99,153 @@ PageFault (
   return EFI_NO_MAPPING;
 }
 
+/**
+  Legacy PAE (32-bit) guest page-table walk: CR3 -> 4-entry PDPT -> PD -> PT.
+
+  Used when the guest is not in IA-32e mode but has CR4.PAE set - a VM86 thunk
+  (whose 32-bit CR3 is a PDPT) or a 32-bit PAE loader.  The four-level walk
+  would misread that `CR3` as a PML4, which is why fault diagnostics could not
+  decode a VM86 instruction.
+
+  A legacy PAE PDPTE is 8 bytes, the table is 32-byte aligned, and bits 2:1
+  are reserved (no R/W or U/S bits there), so permissions come from the PDE
+  and PTE.  PS is valid only in a PDE (2-MiB page).
+**/
+STATIC
+EFI_STATUS
+GuestMemoryWalkPae (
+  IN  CONST GUEST_PAGING_STATE *State,
+  IN  UINT64                    LinearAddress,
+  IN  GUEST_MEMORY_ACCESS       Access,
+  IN  GUEST_PHYSICAL_READ       ReadPhysical,
+  IN  GUEST_PHYSICAL_OR64       AtomicOrPhysical64,
+  IN  VOID                     *Context,
+  OUT UINT64                   *GuestPhysicalAddress,
+  OUT UINT32                   *PageFaultError
+  )
+{
+  UINT64 Entry[3];
+  UINT64 EntryAddress[3];
+  UINT64 PhysicalMaskBits;
+  UINT64 Address;
+  UINT64 PageSize;
+  UINT64 LeafAddress;
+  UINTN  Level;
+  BOOLEAN Writable;
+  BOOLEAN User;
+  BOOLEAN Nx;
+  BOOLEAN IsWrite;
+  BOOLEAN IsUser;
+  BOOLEAN IsExecute;
+  UINT32 Pf;
+  EFI_STATUS Status;
+
+  *PageFaultError = 0;
+  *GuestPhysicalAddress = 0;
+
+  IsWrite   = (Access == GuestMemWrite);
+  IsExecute = (Access == GuestMemExecute);
+  IsUser    = (State->Cpl == 3);
+  Pf = (IsWrite ? PFEC_WRITE : 0) |
+       (IsUser ? PFEC_USER : 0) |
+       (IsExecute ? PFEC_INSTR : 0);
+
+  PhysicalMaskBits = PhysicalMask (State->PhysicalAddressBits);
+
+  EntryAddress[0] = (State->Cr3 & PhysicalMaskBits & ~0x1FULL) +
+                    (((LinearAddress >> 30) & 3) * 8);
+  EntryAddress[1] = 0;
+  EntryAddress[2] = 0;
+  Writable = TRUE;
+  User = TRUE;
+  Nx = FALSE;
+
+  for (Level = 0; Level < 3; ++Level) {
+    UINT64 ReservedAddressBits;
+
+    Status = ReadEntry (ReadPhysical, Context, EntryAddress[Level], &Entry[Level]);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+    if ((Entry[Level] & PTE_P) == 0) {
+      return PageFault (Pf, PageFaultError);
+    }
+
+    ReservedAddressBits = ((Entry[Level] & PTE_ADDR_MASK) & ~PhysicalMaskBits) |
+                          (Entry[Level] & PTE_RESERVED_HIGH);
+    if (ReservedAddressBits != 0 ||
+        (((State->Efer & BIT11) == 0) && ((Entry[Level] & PTE_NX) != 0))) {
+      return PageFault (Pf | PFEC_PRESENT | PFEC_RSVD, PageFaultError);
+    }
+
+    if (Level == 0) {
+      //
+      // Legacy PAE PDPTE: PS and bits 2:1 are reserved.  The CPU sets A
+      // (bit 5) by itself, so a VM86 table the CPU has already walked must not
+      // be rejected for it.
+      //
+      if ((Entry[Level] & PTE_PS) != 0 || (Entry[Level] & (BIT1 | BIT2)) != 0) {
+        return PageFault (Pf | PFEC_PRESENT | PFEC_RSVD, PageFaultError);
+      }
+    } else {
+      Writable = Writable && ((Entry[Level] & PTE_RW) != 0);
+      User     = User && ((Entry[Level] & PTE_US) != 0);
+      Nx       = Nx || ((Entry[Level] & PTE_NX) != 0);
+    }
+
+    Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
+                              EntryAddress[Level], &Entry[Level], PTE_A);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    if (Level == 1 && (Entry[Level] & PTE_PS) != 0) {
+      // 2-MiB PDE: bits 20:13 are reserved, bit 12 is PAT.
+      if ((Entry[Level] & 0x001FE000ULL) != 0) {
+        return PageFault (Pf | PFEC_PRESENT | PFEC_RSVD, PageFaultError);
+      }
+      PageSize    = 0x200000ULL;
+      LeafAddress = EntryAddress[1];
+      goto Leaf;
+    }
+    if (Level == 2) {
+      PageSize    = GUEST_PAGE_SIZE;
+      LeafAddress = EntryAddress[2];
+      goto Leaf;
+    }
+
+    Address = Entry[Level] & PhysicalMaskBits;
+    if (Level == 0) {
+      EntryAddress[1] = Address + (((LinearAddress >> 21) & 0x1FF) * 8);
+    } else {
+      EntryAddress[2] = Address + (((LinearAddress >> 12) & 0x1FF) * 8);
+    }
+  }
+
+  return EFI_DEVICE_ERROR;
+
+Leaf:
+  if (IsUser && !User) {
+    return PageFault (Pf | PFEC_PRESENT, PageFaultError);
+  }
+  if (IsWrite && !Writable && (IsUser || (State->Cr0 & CR0_WP) != 0)) {
+    return PageFault (Pf | PFEC_PRESENT, PageFaultError);
+  }
+  if (IsExecute && Nx) {
+    return PageFault (Pf | PFEC_PRESENT, PageFaultError);
+  }
+  if (IsWrite) {
+    Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
+                              LeafAddress, &Entry[Level], PTE_D);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+  *GuestPhysicalAddress = (Entry[Level] & PhysicalMaskBits & ~(PageSize - 1)) |
+                          (LinearAddress & (PageSize - 1));
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS
 GuestMemoryWalk4Level (
   IN  CONST GUEST_PAGING_STATE *State,
@@ -142,13 +289,27 @@ GuestMemoryWalk4Level (
        (IsUser ? PFEC_USER : 0) |
        (IsExecute ? PFEC_INSTR : 0);
 
+  if ((State->Efer & EFER_LMA) == 0) {
+    //
+    // Not IA-32e.  A VM86 thunk (or a 32-bit loader) with PAE has its CR3 read
+    // as a 4-entry PDPT; walking it as a PML4 is exactly the bug that hid the
+    // faulting instruction.  Non-PAE 32-bit paging is still not modelled.
+    //
+    if ((State->Cr4 & CR4_PAE) != 0) {
+      return GuestMemoryWalkPae (State, LinearAddress, Access, ReadPhysical,
+                                 AtomicOrPhysical64, Context,
+                                 GuestPhysicalAddress, PageFaultError);
+    }
+    return EFI_UNSUPPORTED;
+  }
+
   // Long-mode canonicality: bits 63:48 must replicate bit 47.
   if (((LinearAddress >> 48) != 0 && (LinearAddress >> 48) != 0xFFFF) ||
       (((LinearAddress >> 47) & 1) != ((LinearAddress >> 48) & 1))) {
     // Non-canonical linear addresses in 64-bit mode raise #GP(0), not #PF.
     return EFI_INVALID_PARAMETER;
   }
-  if ((State->Efer & EFER_LMA) == 0 || (State->Cr4 & CR4_PAE) == 0) {
+  if ((State->Cr4 & CR4_PAE) == 0) {
     return EFI_UNSUPPORTED;
   }
 
