@@ -40,9 +40,26 @@
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/DebugLib.h>
+#include <Library/SynchronizationLib.h>
 #include <Register/Intel/Msr.h>
 #include "Internal.h"
 #include "Vmx.h"
+
+//
+// E2: ICR/IPI accounting.  The serial log must not become the guest's
+// bottleneck: fixed/NMI IPIs are counted only, INIT/SIPI get a few detailed
+// lines, and one summary line is emitted every SSE42HV_IPI_SUMMARY ICR writes.
+//
+#define SSE42HV_IPI_DETAILS   8
+#define SSE42HV_IPI_SUMMARY   512
+
+STATIC UINT32  mIpiTotal;
+STATIC UINT32  mIpiFixed;
+STATIC UINT32  mIpiNmi;
+STATIC UINT32  mIpiInit;
+STATIC UINT32  mIpiSipi;
+STATIC UINT32  mIpiOther;
+STATIC UINT32  mIpiKicks;
 #include "VmxExit.h"
 #include "Msr.h"
 #include "Apic.h"
@@ -1170,11 +1187,48 @@ HandleMsrWrite (
     // bits 19:18).
     //
     if (Msr == 0x830) {                      // IA32_X2APIC_ICR
-      UINT32  Delivery = (UINT32)((Value >> 8) & 0x7);
-      UINT32  Vector   = (UINT32)(Value & 0xFF);
-      UINT32  Shorthand = (UINT32)((Value >> 18) & 0x3);
-      UINT32  DestId   = (UINT32)(Value >> 32);
-      UINTN   Ap;
+      UINT32      Delivery = (UINT32)((Value >> 8) & 0x7);
+      UINT32      Vector   = (UINT32)(Value & 0xFF);
+      UINT32      Shorthand = (UINT32)((Value >> 18) & 0x3);
+      UINT32      DestId   = (UINT32)(Value >> 32);
+      UINT32      KickMask = 0;
+      UINTN       Ap;
+      EFI_STATUS  IpiStatus;
+      UINT32      OldState;
+      UINT32      IpiNo;
+
+      //
+      // xAPIC MMIO blind spot (documented, and it IS reachable): an xAPIC ICR
+      // write to 0xFEE00300 does not come through here and cannot be trapped on
+      // this CPU class.  There is no APIC-access virtualization and no EPT, and
+      // an MMIO store is not an I/O-port access, so it lands directly in the
+      // physical LAPIC.  The MADT advertises type-9 Local x2APIC entries only,
+      // but a guest still drives ICR through the MMIO window unless it decides
+      // to enable x2APIC, and Linux does not: with an unrecognised hypervisor
+      // and interrupt remapping not in x2APIC mode, try_to_enable_x2apic()
+      // calls x2apic_disable() ("IRQ remapping doesn't support X2APIC mode"),
+      // so the guest programs the xAPIC page and this whole branch is never
+      // entered.  Closing that needs either a guest that enables x2APIC or
+      // shadow page tables / APIC-access virtualization for the MMIO window,
+      // neither of which this target provides.
+      //
+
+      //
+      // E2: bound the IPI logging.  On x2APIC every reschedule / TLB-shootdown
+      // IPI writes this MSR, so an unconditional DEBUG line turns the
+      // 115200-baud host log into the bottleneck.  INIT/SIPI are rare and are
+      // the events that matter for AP bring-up: those keep a detailed line for
+      // the first few and then once per summary window.  Fixed/NMI IPIs are
+      // only counted; the periodic summary reports every class.
+      //
+      IpiNo = ++mIpiTotal;
+      switch (Delivery) {
+        case 0:  mIpiFixed++; break;
+        case 4:  mIpiNmi++;   break;
+        case 5:  mIpiInit++;  break;
+        case 6:  mIpiSipi++;  break;
+        default: mIpiOther++; break;
+      }
 
       //
       // Drive the per-AP state machine from the sender side: INIT puts the
@@ -1182,10 +1236,15 @@ HandleMsrWrite (
       // at.  Shorthand 0 uses the destination field; 1 is self; 2/3 are
       // all-including-self / all-excluding-self.
       //
+      // Presence, not "APIC ID != 0": the BSP's APIC ID may legitimately be 0
+      // (it is on this rig) and skipping it left the BSP untracked, while a CPU
+      // the firmware did not expose must not be touched at all.  Present is
+      // filled from EFI_MP_SERVICES at driver entry (DxeMain.c).
+      //
       for (Ap = 0; Ap < SSE42HV_MAX_VCPU; Ap++) {
         BOOLEAN  Hit;
 
-        if (gVmxContext[Ap].ApicId == 0) {
+        if (!gVmxContext[Ap].Present) {
           continue;
         }
         if (Shorthand == 0x2) {
@@ -1201,24 +1260,120 @@ HandleMsrWrite (
           continue;
         }
         if (Delivery == 5) {                 // INIT
-          gVmxContext[Ap].ApState = 1;
+          //
+          // Every INIT starts a new INIT-SIPI sequence, even for an AP that is
+          // already running (a reboot-style wake-up resets it).  A plain 32-bit
+          // store would be atomic on x86, but the state is also read by the
+          // target CPU: use the interlocked exchange so the read-modify-write is
+          // explicitly MP-safe.
+          //
+          do {
+            OldState = gVmxContext[Ap].ApState;
+          } while (InterlockedCompareExchange32 (&gVmxContext[Ap].ApState,
+                                                OldState, 1) != OldState);
         } else if (Delivery == 6) {          // SIPI
-          gVmxContext[Ap].ApState          = 2;
-          gVmxContext[Ap].ApLastSipiVector = (UINT8)Vector;
+          //
+          // Only the first SIPI of the INIT-SIPI-SIPI sequence owns the launch:
+          // 1 -> 2 is the claim, and state 3 means this AP already launched, so
+          // the second SIPI (and any late duplicate) is the architectural no-op.
+          // The compare-exchange is also the double-launch guard against a SIPI
+          // VM exit: a part that does deliver one advances the state itself, and
+          // whoever loses the 2 -> 3 transition must not launch again.
+          //
+          if (InterlockedCompareExchange32 (&gVmxContext[Ap].ApState, 1, 2) == 1) {
+            gVmxContext[Ap].ApLastSipiVector = Vector;
+            //
+            // Kick only an AP this driver virtualizes: an INIT to a CPU that
+            // never ran VMXON would reset it into bare metal.
+            //
+            // SSE42HV_SIPI_SENDER_LAUNCH stays OFF: the launch path itself runs
+            // (VM86 trampoline -> protected mode) but the AP does not survive
+            // the trampoline's protected-mode CR4/PG transition on this
+            // emulator - it triple-faults and the platform resets - so enabling
+            // the kick regresses the boot.  The batch-E "cpuhp_ap_sync_alive"
+            // hang that was blamed on the guest was in fact caused by the
+            // dropped EOI writes fixed above.  See docs/E1_E2_SMP_STATUS.md.
+            //
+            if (SSE42HV_SIPI_SENDER_LAUNCH &&
+                (Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
+              KickMask |= (UINT32)(1u << Ap);
+            }
+          }
         }
       }
 
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] IPI: ICR=0x%lx mode=%u (%a) vector=0x%lx dest=0x%lx "
-              "sh=%u -> %a\n",
-              (UINT64)Value, Delivery,
-              (Delivery == 0) ? "fixed" : (Delivery == 4) ? "NMI" :
-              (Delivery == 5) ? "INIT" : (Delivery == 6) ? "SIPI" : "other",
-              (UINT64)Vector, (UINT64)DestId, Shorthand,
-              (Delivery == 5) ? "APs wait-sipi" :
-              (Delivery == 6) ? "APs sipi-seen" : "no AP state change"));
+      //
+      // Publish the state transition before the ICR write that can make another
+      // CPU act on it (the INIT kick below, or a SIPI VM exit on other hardware).
+      // The interlocked state update plus this fence also order
+      // ApLastSipiVector, which the target reads only after it wins the 2 -> 3
+      // transition.
+      //
+      MemoryFence ();
+      ApicMsrWrite ((UINT32)Msr, Value);
+
+      //
+      // The SIPI the guest just sent produces no VM exit on this CPU class, so
+      // it can never reach the AP's own HandleSipi.  Turn it into a reliable
+      // event instead: an INIT delivered to the non-root AP always exits, and
+      // its HandleInit sees sipi-seen and runs the trampoline through the same
+      // SipiEmulateAndLaunch path the SIPI-exit handler uses.
+      //
+      for (Ap = 0; Ap < SSE42HV_MAX_VCPU; Ap++) {
+        if ((KickMask & (UINT32)(1u << Ap)) == 0) {
+          continue;
+        }
+        IpiStatus = ApicSendInitIpi (gVmxContext[Ap].ApicId);
+        mIpiKicks++;
+        if (mIpiKicks <= SSE42HV_IPI_DETAILS || (mIpiKicks % 256) == 0) {
+          if (EFI_ERROR (IpiStatus)) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SIPI: INIT kick to CPU%lu (APIC %u) failed: %r - "
+                    "the AP cannot be started on this CPU\n",
+                    (UINT64)Ap, gVmxContext[Ap].ApicId, IpiStatus));
+          } else {
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SIPI: CPU%lu vector=0x%02x recorded -> INIT kick to "
+                    "APIC %u (sender-side launch)\n",
+                    (UINT64)Ap, Vector, gVmxContext[Ap].ApicId));
+          }
+        }
+      }
+
+      if ((Delivery == 5 || Delivery == 6) &&
+          (IpiNo <= SSE42HV_IPI_DETAILS || (IpiNo % SSE42HV_IPI_SUMMARY) == 0)) {
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] IPI: ICR=0x%lx mode=%u (%a) vector=0x%lx dest=0x%lx "
+                "sh=%u -> %a\n",
+                (UINT64)Value, Delivery,
+                (Delivery == 0) ? "fixed" : (Delivery == 4) ? "NMI" :
+                (Delivery == 5) ? "INIT" : (Delivery == 6) ? "SIPI" : "other",
+                (UINT64)Vector, (UINT64)DestId, Shorthand,
+                (Delivery == 5) ? "APs wait-sipi" :
+                (Delivery == 6) ? "APs sipi-seen" : "no AP state change"));
+      }
+      if ((IpiNo % SSE42HV_IPI_SUMMARY) == 0) {
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] IPI summary #%lu: fixed=%lu NMI=%lu INIT=%lu SIPI=%lu "
+                "other=%lu, %lu AP kick(s) sent\n",
+                (UINT64)IpiNo, (UINT64)mIpiFixed, (UINT64)mIpiNmi,
+                (UINT64)mIpiInit, (UINT64)mIpiSipi, (UINT64)mIpiOther,
+                (UINT64)mIpiKicks));
+      }
+    } else {
+      //
+      // Every other x2APIC MSR (TPR, EOI, SVR, LVR, the LVT entries, the
+      // timer and the self-IPI) is a plain forward to the real local APIC.
+      // The first version of this code moved the single ApicMsrWrite() call
+      // into the ICR branch above and thereby dropped these writes: the
+      // guest's EOI never reached the APIC, its in-service bit stayed set,
+      // and it stopped taking interrupts.  Linux then hung at "Booting SMP
+      // configuration:" because the CPU-up timeout - which needs timer
+      // interrupts - could never expire, while the single-CPU baseline
+      // continues after that timeout.  Forward them here, unchanged.
+      //
+      ApicMsrWrite ((UINT32)Msr, Value);
     }
-    ApicMsrWrite ((UINT32)Msr, Value);
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
       InsnLen = 2;
     }
