@@ -5246,6 +5246,42 @@ SipiSetupVm86Guest (
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE))) {
     return EFI_DEVICE_ERROR;
   }
+  //
+  // Read CR4 back: "| BIT0 (VME) then & CR4_FIXED1" hides a lost VME
+  // completely, and with VME gone every VM86 INT n is a #GP instead of being
+  // vectorised through the V86 IVT.  The #GP handler needs to know which of
+  // the two worlds this CPU is in.  (The BSP thunk path does the same in
+  // VmxEnterVm86RealMode.)
+  //
+  {
+    UINTN  Cr4Back = 0;
+
+    if (!EFI_ERROR (VmxRead (VMCS_GUEST_CR4, &Cr4Back)) && (Cr4Back & BIT0) != 0) {
+      gVmxContext[CpuIndex].Vm86Vme = TRUE;
+    } else {
+      gVmxContext[CpuIndex].Vm86Vme = FALSE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: VM86 CR4.VME lost in the CR4_FIXED1 mask "
+              "(requested 0x%lx, CR4 0x%lx, Fixed1 0x%lx) - INT n needs the "
+              "software fallback\n",
+              CpuIndex, GuestCr4, (UINT64)Cr4Back, Cr4Fixed1));
+    }
+  }
+  //
+  // TR for the VM86 guest: program it instead of inheriting whatever the
+  // firmware left.  A busy-TSS image the hypervisor owns, with base 0x... and
+  // limit 0x67, also carries the VME interrupt redirection bitmap (32 zero
+  // bytes at TSS+0x48..0x67 when the I/O map base is 0x68) - all zero means
+  // "redirect every vector through the V86 IVT", which is what the stub wants.
+  // Same selector VmxSetupVmcsGuest installs, so the AP's post-VM86 TR is
+  // already correct and needs no restore on this path.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_TR_SELECTOR, (UINTN)gVmxHostBlock.GuestTrSelector)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_BASE, (UINTN)gVmxHostBlock.Tss)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_LIMIT, 0x67)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8B))) {
+    return EFI_DEVICE_ERROR;
+  }
   }
   //
   // Segments: base = selector << 4, limit 0xFFFF, DPL 3, 16-bit types,
@@ -5293,10 +5329,12 @@ SipiSetupVm86Guest (
       EFI_ERROR (VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0))) {
     return EFI_DEVICE_ERROR;
   }
-  DEBUG ((DEBUG_WARN,
+  DEBUG ((DEBUG_INFO,
           "[Sse42Hv] CPU%lu: AP launched in VM86 at 0x%lx:0 (identity paging, "
-          "CR0=0x%lx CR4=0x%lx)\n",
-          CpuIndex, (UINT64)((UINTN)Vector << 12), GuestCr0, GuestCr4));
+          "CR0=0x%lx CR4=0x%lx VM86Vme=%u TR=0x%lx)\n",
+          CpuIndex, (UINT64)((UINTN)Vector << 12), GuestCr0, GuestCr4,
+          (UINT32)(gVmxContext[CpuIndex].Vm86Vme ? 1 : 0),
+          (UINT64)gVmxHostBlock.GuestTrSelector));
 //
   //
   // #GP interception is per-VMCS, so enable it only on this AP's VMCS while it

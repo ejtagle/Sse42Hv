@@ -319,6 +319,18 @@ VmxHostBuildIdentityPageTables (
 // Minimal 64-bit TSS layout (SDM -7.7).  We only need it to satisfy
 // VM-entry's TR consistency check; the S3 path does not task-switch.
 //
+// The layout must be the ARCHITECTURAL one, byte for byte, so it is packed:
+// UINT32 Reserved0 followed by UINT64 fields would otherwise pad Reserved0 to
+// 8 bytes and shift every subsequent field by 4.  That is not academic - offset
+// 102 holds the I/O map base, and with the natural alignment the word the CPU
+// reads there was part of Reserved2 (zero), so a CR4.VME `INT n` in VM86
+// computed (0 - 32 + n/8) as the interrupt-redirection-bitmap offset, found it
+// beyond the TSS limit and raised #GP instead of vectoring through the V86 IVT
+// (Bochs: "v86_redirect_interrupt(): failed to fetch VME redirection bitmap").
+// RSP0 at offset 4 matters just as much on real hardware: it is the stack a
+// privilege change to ring 0 switches to.
+//
+#pragma pack (push, 1)
 typedef struct {
   UINT32  Reserved0;
   UINT64  Rsp0;
@@ -336,6 +348,22 @@ typedef struct {
   UINT16  Reserved3;
   UINT16  IomapBase;
 } VMX_TSS_64;
+#pragma pack (pop)
+
+//
+// Byte offsets the architecture fixes (SDM -7.7); the static assertions below
+// trip at compile time if the struct ever drifts again.
+//
+#define VMX_TSS64_RSP0_OFFSET      4
+#define VMX_TSS64_IOMAP_BASE_OFFSET 102
+#define VMX_TSS64_SIZE             104
+
+STATIC_ASSERT (OFFSET_OF (VMX_TSS_64, Rsp0) == VMX_TSS64_RSP0_OFFSET,
+               "VMX_TSS_64.Rsp0 must be at architectural offset 4");
+STATIC_ASSERT (OFFSET_OF (VMX_TSS_64, IomapBase) == VMX_TSS64_IOMAP_BASE_OFFSET,
+               "VMX_TSS_64.IomapBase must be at architectural offset 102");
+STATIC_ASSERT (sizeof (VMX_TSS_64) == VMX_TSS64_SIZE,
+               "VMX_TSS_64 must be 104 bytes: limit 0x67 is checked by the CPU");
 
 //
 // A 64-bit GDT entry is 8 bytes for code/data, 16 bytes for the TSS

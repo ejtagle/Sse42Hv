@@ -256,6 +256,23 @@ typedef struct {
   UINT64                Vm86SavedIdtrBase;
   UINTN                Vm86SavedIdtrLimit;
   //
+  // The VM86 entry paths program TR themselves instead of inheriting the
+  // firmware's (VmxSetupVmcsGuest normally installs the hypervisor's own busy
+  // TSS).  VmxLeaveVm86RealMode puts the snapshot back, so the long-mode guest
+  // sees exactly the TR it had.
+  //
+  UINTN                 Vm86SavedTrSel;
+  UINT64                Vm86SavedTrBase;
+  UINTN                 Vm86SavedTrLimit;
+  UINTN                 Vm86SavedTrAr;
+  //
+  // TRUE when CR4.VME survived the CR4_FIXED1 mask on VM86 entry - verified by
+  // reading CR4 back, because the mask is silent.  With VME the CPU vectors
+  // `INT n` through the V86 IVT itself; without it every INT n is a #GP and
+  // HandleVm86Privileged has to emulate the vectoring.
+  //
+  BOOLEAN               Vm86Vme;
+  //
   // Descriptor tables as the *guest* believes them.  A VM86 guest has no
   // descriptor tables (its vectors are the real-mode IVT at 0), so the
   // hardware GDTR/IDTR stay at 0/0xFFFF while the guest is in VM86.  LGDT and

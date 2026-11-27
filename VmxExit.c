@@ -97,6 +97,196 @@ VmxLeaveVm86RealMode (
   );
 
 //------------------------------------------------------------------------------
+// Effective segment base for the emulated descriptor-table memory operands.
+//
+// A VM86 segment's base is selector << 4, and the override prefix selects which
+// segment the operand is relative to.  The firmware's thunk uses "2E:" (CS) for
+// its LGDT/LIDT, so assuming DS silently read the wrong address - which is how
+// a garbage GDTR got installed and the thunk's final far jump died on a null
+// descriptor (triple fault at RIP 0x93).
+//
+STATIC
+UINT64
+Vm86SegBase (
+  IN UINT8  SegPrefix
+  )
+{
+  UINTN   Base = 0;
+  UINT32  Field;
+
+  switch (SegPrefix) {
+    case 0x26: Field = VMCS_GUEST_ES_BASE; break;
+    case 0x2E: Field = VMCS_GUEST_CS_BASE; break;
+    case 0x36: Field = VMCS_GUEST_SS_BASE; break;
+    case 0x64: Field = VMCS_GUEST_FS_BASE; break;
+    case 0x65: Field = VMCS_GUEST_GS_BASE; break;
+    default:   Field = VMCS_GUEST_DS_BASE; break;
+  }
+  (VOID)VmxRead (Field, &Base);
+  return (UINT64)Base;
+}
+
+//------------------------------------------------------------------------------
+// VM86 software-interrupt fallback (CR4.VME absent).
+//
+// With CR4.VME the processor does all of this itself: `INT n` reads the V86
+// IVT entry, pushes FLAGS/CS/IP and clears IF/TF/RF; `PUSHF` pushes an image
+// whose IOPL reads as 3; `IRET` pops the frame back.  When VME did NOT survive
+// the CR4_FIXED1 mask every one of those is a #GP at CPL 3 instead, so the
+// generic "skip the instruction" path silently drops the vector *and* the
+// stack frame - and the caller's subsequent IRET then pops a frame that was
+// never written.  Only the 16-bit IVT path is emulated here; interrupt/task
+// gates and privilege transitions are batch C.
+//
+// Returns TRUE when the instruction was emulated (RIP/RSP/RFLAGS written).
+//
+STATIC
+BOOLEAN
+EmulateVm86SoftwareInterrupt (
+  IN UINT8  Opcode,
+  IN UINTN  Rip,
+  IN UINTN  Lin,
+  IN UINT8  RawFirst
+  )
+{
+  UINTN   SsBase = 0;
+  UINTN   Sp;
+  UINTN   Size;
+  UINT32  Value;
+  UINT64  Linear;
+  UINT64  CsVal;
+  UINT8   Vector;
+  UINT8   Iv[4];
+  UINT16  Ip;
+  UINT32  Flags;
+
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase))) {
+    return FALSE;
+  }
+  Sp = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
+
+  //
+  // PUSHF / PUSHFD (0x9C).  In VM86 the pushed image shows IOPL as 3 (the
+  // guest runs at IOPL 0, so software sees the "virtual" value) and RFLAGS[1]
+  // is always 1.  The 32-bit form also clears VM and RF in the image.
+  //
+  if (Opcode == 0x9C) {
+    Size = (RawFirst == 0x66) ? 4 : 2;
+    if (Sp < Size) {
+      return FALSE;
+    }
+    Value = (UINT32)gGuestCurrent->OrigRflags;
+    Value = (Value & ~(UINT32)(BIT12 | BIT13)) | BIT12 | BIT13 | BIT1;
+    if (Size == 4) {
+      Value &= ~(UINT32)(BIT16 | BIT17);            // RF, VM cleared in the image
+    }
+    if (EFI_ERROR (EmulatorWriteGuestMemory ((UINT64)SsBase + Sp - Size, &Value, Size))) {
+      return FALSE;
+    }
+    gGuestCurrent->OrigRsp =
+      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp - Size) & 0xFFFF);
+    X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
+    (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
+    VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+    return TRUE;
+  }
+
+  //
+  // INT n (0xCD) and IRET (0xCF): the two halves of the V86 BIOS call.  The
+  // vector table is the real-mode IVT at linear 0 (the VM86 entry pins
+  // GDTR/IDTR to base 0, limit 0xFFFF), so the frame and the gate are plain
+  // 16-bit (or 32-bit with a 66 prefix) low-memory words.
+  //
+  if (Opcode == 0xCD) {
+    Vector = *(volatile UINT8 *)(UINTN)(Lin + 1);
+    if (Sp < 6) {
+      return FALSE;
+    }
+    if (EFI_ERROR (EmulatorReadGuestMemory ((UINT64)Vector * 4, Iv, sizeof (Iv)))) {
+      return FALSE;
+    }
+    Ip     = (UINT16)(Iv[0] | (Iv[1] << 8));
+    CsVal  = (UINT64)(Iv[2] | (Iv[3] << 8));
+    Flags  = (UINT32)((gGuestCurrent->OrigRflags & ~(UINT64)(BIT12 | BIT13)) |
+                      (UINT64)(BIT12 | BIT13 | BIT1));
+
+    Linear = (UINT64)SsBase + Sp;
+    if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 2, &Ip, 2))) {
+      return FALSE;
+    }
+    Value = (UINT32)CsVal;
+    if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 4, &Value, 2))) {
+      return FALSE;
+    }
+    if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 6, &Flags, 2))) {
+      return FALSE;
+    }
+    gGuestCurrent->OrigRsp =
+      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp - 6) & 0xFFFF);
+    X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
+    (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
+    //
+    // Interrupt-gate semantics: IF, TF and RF cleared, VM and IOPL untouched.
+    //
+    gGuestCurrent->OrigRflags &= ~(UINT64)(BIT8 | BIT9 | BIT16);
+    gGuestCurrent->OrigRflags |= BIT1;
+    (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)gGuestCurrent->OrigRflags);
+    //
+    // Enter the handler through CS:IP from the IVT.  Base = value << 4 with
+    // the full 16-bit value, exactly as the rest of the VM86 state is built.
+    //
+    if (EFI_ERROR (VmxWrite (VMCS_GUEST_CS_SELECTOR, (UINTN)CsVal)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)(CsVal << 4))) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0xF3))) {
+      return FALSE;
+    }
+    VmxWrite (VMCS_GUEST_RIP, (UINTN)Ip);
+    return TRUE;
+  }
+
+  if (Opcode == 0xCF) {
+    UINT32  Popped;
+    UINT64  Keep    = (UINT64)(BIT12 | BIT13 | BIT17 | BIT19 | BIT20);
+    UINT64  Allowed = (UINT64)(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT8 | BIT9 |
+                               BIT10 | BIT11 | BIT14 | BIT16 | BIT18 | BIT21);
+
+    if ((Sp + 6) > 0x10000) {
+      return FALSE;
+    }
+    Linear = (UINT64)SsBase + Sp;
+    if (EFI_ERROR (EmulatorReadGuestMemory (Linear, &Popped, 2))) {
+      return FALSE;
+    }
+    Ip = (UINT16)Popped;
+    if (EFI_ERROR (EmulatorReadGuestMemory (Linear + 2, &Popped, 2))) {
+      return FALSE;
+    }
+    CsVal = (UINT64)(Popped & 0xFFFF);
+    if (EFI_ERROR (EmulatorReadGuestMemory (Linear + 4, &Popped, 2))) {
+      return FALSE;
+    }
+    gGuestCurrent->OrigRflags =
+      (gGuestCurrent->OrigRflags & Keep) | ((UINT64)Popped & Allowed) | BIT1;
+    gGuestCurrent->OrigRsp =
+      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + 6) & 0xFFFF);
+    X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
+    (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
+    (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)gGuestCurrent->OrigRflags);
+    if (EFI_ERROR (VmxWrite (VMCS_GUEST_CS_SELECTOR, (UINTN)CsVal)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)(CsVal << 4))) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0xF3))) {
+      return FALSE;
+    }
+    VmxWrite (VMCS_GUEST_RIP, (UINTN)Ip);
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
+//------------------------------------------------------------------------------
 // VM86 privileged-instruction handler.
 //
 // With SSE42HV_SIPI_VM86 an AP runs in virtual-8086 mode.  The stub's 16-bit
@@ -122,6 +312,8 @@ HandleVm86Privileged (
   UINT8   B0;
   UINT8   B1;
   UINT8   RawFirst;
+  UINT8   SegPrefix = 0;
+  BOOLEAN Addr32    = FALSE;
   UINT8   ModRm;
   UINT8   Mod;
   UINT8   Reg;
@@ -158,6 +350,20 @@ HandleVm86Privileged (
       UINT8  Pb = *(volatile UINT8 *)(UINTN)P;
       if (Pb == 0x26 || Pb == 0x2E || Pb == 0x36 || Pb == 0x3E ||
           Pb == 0x64 || Pb == 0x65 || Pb == 0x66 || Pb == 0x67) {
+        //
+        // Remember the segment override and the address size: the descriptor
+        // table instructions below are the only memory operands this handler
+        // emulates, and the firmware's thunk writes them as "2E: lgdt"
+        // (CS-relative) and "o32" operand sizes.  Ignoring the override read
+        // the 6-byte pseudo-descriptor from DS+EA instead of CS+EA, which
+        // installed a garbage GDTR and made the thunk's final far jump resolve
+        // through a null descriptor.
+        //
+        if (Pb != 0x66 && Pb != 0x67) {
+          SegPrefix = Pb;
+        } else if (Pb == 0x67) {
+          Addr32 = TRUE;
+        }
         P++;
         continue;
       }
@@ -354,6 +560,28 @@ HandleVm86Privileged (
   }
 
   //
+  // PUSHF / INT n / IRET without CR4.VME.  These are not privileged in VM86
+  // when VME is present (the CPU virtualises them), so reaching here at all
+  // means VME is missing - the entry path records that in Ctx->Vm86Vme after
+  // reading CR4 back.  Emulating them keeps the BIOS call and its stack frame
+  // intact instead of "skipping" them (which is what produced the 28x CD 10 /
+  // 4x CF / 2384x F4 storm at CS=0xF0000).
+  //
+  // PopF/pushF exception: VME virtualises the 16-bit PUSHF but NOT the 32-bit
+  // PUSHFD - "PUSHFD: #GP(0) in v8086 mode" is the architectural behaviour
+  // even with VME on, so a 66-prefixed 9C needs the emulation in either case.
+  //
+  {
+    BOOLEAN  Vm86Vme = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].Vm86Vme;
+
+    if (!Vm86Vme || (B0 == 0x9C && RawFirst == 0x66)) {
+      if (EmulateVm86SoftwareInterrupt (B0, Rip, Lin, RawFirst)) {
+        return TRUE;
+      }
+    }
+  }
+
+  //
   // CLI / STI: privileged at IOPL 0, so VM86 raises #GP.  The stub only uses
   // them to mask interrupts around its GDT/CR0 work, so advancing RIP is the
   // behaviour it expects.  (With CR4.VME the CPU virtualises them for us.)
@@ -509,13 +737,15 @@ HandleVm86Privileged (
           default: Sb = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
         }
         StoreEa = Sb;
-        if (Mod == 1) { StoreEa += *(volatile UINT8 *)(UINTN)(Lin + 3); StoreLen += 1; }
+        if (Mod == 1) { StoreEa += (UINT16)(INT8)*(volatile INT8 *)(UINTN)(Lin + 3); StoreLen += 1; }
         else if (Mod == 2) { StoreEa += *(volatile UINT16 *)(UINTN)(Lin + 3); StoreLen += 2; }
-        StoreEa &= 0xFFFF;
+        StoreEa &= Addr32 ? 0xFFFFFFFFu : 0xFFFFu;
       }
-      if (VmxRead (VMCS_GUEST_DS_BASE, &StoreDs) != EFI_SUCCESS) {
-        StoreDs = 0;
-      }
+      //
+      // The operand is relative to the override segment (the thunk writes
+      // "2E: sgdt"), not always DS.
+      //
+      StoreDs = Vm86SegBase (SegPrefix);
       if (Reg == 0) {
         (VOID)VmxRead (VMCS_GUEST_GDTR_LIMIT, &StoreLimit);
         (VOID)VmxRead (VMCS_GUEST_GDTR_BASE, &StoreBase);
@@ -582,15 +812,20 @@ HandleVm86Privileged (
           default: ShadowEa = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
         }
         if (Mod == 1) {
-          ShadowEa += *(volatile UINT8 *)(UINTN)(Lin + 3);
+          ShadowEa += (UINT16)(INT8)*(volatile INT8 *)(UINTN)(Lin + 3);
           SkipLen += 1;
         } else if (Mod == 2) {
           ShadowEa += *(volatile UINT16 *)(UINTN)(Lin + 3);
           SkipLen += 2;
         }
-        ShadowEa &= 0xFFFF;
+        ShadowEa &= Addr32 ? 0xFFFFFFFFu : 0xFFFFu;
       }
-      (VOID)VmxRead (VMCS_GUEST_DS_BASE, &DsBase);
+      //
+      // The pseudo-descriptor lives at the override segment's base + EA: the
+      // thunk's "2E: lgdt" is CS-relative.  Reading DS+EA instead is what
+      // installed a garbage GDTR (see the comment in the prefix loop).
+      //
+      DsBase = Vm86SegBase (SegPrefix);
 
       //
       // A VM86 guest has no descriptor tables of its own (its vectors are the
@@ -611,6 +846,17 @@ HandleVm86Privileged (
               (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip,
               (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrBase : Ctx->Vm86ShadowIdtrBase),
               (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrLimit : Ctx->Vm86ShadowIdtrLimit)));
+      //
+      // The GDT the stub installs is the one its post-thunk `jmp 0:...` looks
+      // up, so name its first two descriptors when it is installed.
+      //
+      if (Reg == 2 && Ctx->Vm86ShadowGdtrBase != 0 &&
+          Ctx->Vm86ShadowGdtrBase < 0x100000000ull) {
+        UINT64  Gd0 = *(volatile UINT64 *)(UINTN)Ctx->Vm86ShadowGdtrBase;
+        UINT64  Gd1 = *(volatile UINT64 *)(UINTN)(Ctx->Vm86ShadowGdtrBase + 8);
+
+        DEBUG ((DEBUG_ERROR, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
+      }
       VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF);
@@ -640,21 +886,22 @@ HandleVm86Privileged (
       }
       Ea = Base;
       if (Mod == 1) {
-        Ea += *(volatile UINT8 *)(UINTN)(Lin + 3);
+        Ea += (UINT16)(INT8)*(volatile INT8 *)(UINTN)(Lin + 3);
         InsnLen += 1;
       } else if (Mod == 2) {
         Ea += *(volatile UINT16 *)(UINTN)(Lin + 3);
         InsnLen += 2;
       }
-      Ea &= 0xFFFF;
+      Ea &= Addr32 ? 0xFFFFFFFFu : 0xFFFFu;
     }
     {
       UINT64  DsBase;
       UINTN   Limit;
       UINTN   Base32;
-      if (VmxRead (VMCS_GUEST_DS_BASE, &DsBase) != EFI_SUCCESS) {
-        DsBase = 0;
-      }
+      //
+      // CS-relative for the firmware's "2E: lgdt" - see Vm86SegBase.
+      //
+      DsBase = Vm86SegBase (SegPrefix);
       Limit  = *(volatile UINT16 *)(UINTN)(DsBase + Ea);
       Base32 = *(volatile UINT32 *)(UINTN)(DsBase + Ea + 2);
       if (Reg == 2) {
@@ -724,14 +971,58 @@ HandleVm86Privileged (
       //           following far jump reloads CS from the GDT it just loaded).
       //
       {
-        UINTN  ThunkCpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
-        if (gVmxContext[ThunkCpu].GuestVm86Mode) {
+        UINTN            ThunkCpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+        VMX_CPU_CONTEXT  *ThunkCtx = &gVmxContext[ThunkCpu];
+
+        if (ThunkCtx->GuestVm86Mode) {
           if ((Value & 1) == 0) {                 // CR0.PE being cleared
             VmxWrite (VMCS_GUEST_RIP, Rip + 3);
             return TRUE;
           }
           VmxLeaveVm86RealMode (ThunkCpu);
-          VmxWrite (VMCS_GUEST_RIP, Rip + 3);
+          //
+          // GuestVm86Mode is now FALSE, so the dispatcher's resume tail will
+          // copy the C-side Orig* shadow into the VMCS again - and that shadow
+          // still holds the VM86 values (RFLAGS.VM=1, the 16-bit SP, the
+          // pre-leave RIP).  Writing only VMCS_GUEST_RIP here was useless: the
+          // tail overwrote RIP, RFLAGS and RSP with the stale VM86 state, and
+          // the next entry died with "VMENTER FAIL: Enter to x86-64 guest with
+          // RFLAGS.VM" (VM-entry failure basic=33, measured).  Publish the
+          // long-mode values into the shadow as well so both write-back paths
+          // agree.
+          //
+          gGuestCurrent->OrigRip    = Rip + 3;
+          gGuestCurrent->OrigRsp    = ThunkCtx->Vm86SavedRsp;
+          gGuestCurrent->OrigRflags = ThunkCtx->Vm86SavedRflags;
+          VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+          //
+          // The instruction after the `mov cr0` that sets PE is the thunk's
+          // `jmp 0:strict dword 0` (EA xx xx xx xx 00 00), which is a legacy
+          // encoding that does not exist in 64-bit mode - but IS valid in
+          // IA-32e *compatibility* mode, which is exactly where real hardware
+          // is after `mov cr0` sets PE with EFER.LME=1: LMA becomes 1 while CS
+          // is still the 16-bit legacy descriptor the real-mode code used.  The
+          // snapshot's CS (L=1) put the guest straight into 64-bit mode, where
+          // that far jump is #UD - measured as an immediate triple fault at
+          // RIP 0x93 (CS base 0x98000 + 3).  So keep CS 16-bit (D=0, G=0,
+          // limit 0xFFFF) and let the far jump itself load the 64-bit CS from
+          // the GDT the stub installed with LGDT.
+          //
+          (VOID)VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)ThunkCtx->Vm86SavedCsBase);
+          (VOID)VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF);
+          (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x009B);
+          //
+          // The far jump resolves through the GDTR the stub's LGDT set - which
+          // we deferred (VM86 has no descriptor tables).  Publish it now,
+          // otherwise the jump walks the restored long-mode GDT and lands on a
+          // null descriptor.  The IDTR keeps the snapshot value: the 64-bit
+          // epilogue reloads it a few bytes later, and the guest's LIDT image
+          // was a 16-bit IDT that cannot deliver anything in this mode.
+          //
+          if (ThunkCtx->Vm86ShadowGdtrLimit != 0) {
+            (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, (UINTN)ThunkCtx->Vm86ShadowGdtrBase);
+            (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, ThunkCtx->Vm86ShadowGdtrLimit);
+          }
           return TRUE;
         }
       }
@@ -775,10 +1066,21 @@ HandleVm86Privileged (
           }
         }
     } else if (CrNum == 4) {
+      VMX_CPU_CONTEXT  *Cr4Ctx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+
       Fixed1 = AsmReadMsr64 (0x489);
       Value |= AsmReadMsr64 (0x488);
       Value &= Fixed1;
       Value |= BIT5;                         // PAE for the identity tables
+      //
+      // A guest MOV CR4 inside a VM86 thunk must not drop VME: without it
+      // every subsequent INT n is a #GP and the BIOS call is lost.  VME is
+      // only re-asserted when the entry path already proved that CR4_FIXED1
+      // accepts it, so this cannot create an invalid guest state.
+      //
+      if (Cr4Ctx->GuestVm86Mode && Cr4Ctx->Vm86Vme) {
+        Value |= BIT0;
+      }
       VmxWrite (VMCS_GUEST_CR4, Value);
       VmxWrite (VMCS_CR4_READ_SHADOW, Value | CR4_OSXSAVE);
       #if SSE42HV_TRACE_EXITS
@@ -2412,6 +2714,14 @@ VmxSnapshotLongMode (
   Ctx->Vm86SavedIdtrBase = Base; Ctx->Vm86SavedIdtrLimit = Limit;
 
   Sel = 0; Base = 0; Limit = 0; Ar = 0;
+  (VOID)VmxRead (VMCS_GUEST_TR_SELECTOR, &Sel);
+  (VOID)VmxRead (VMCS_GUEST_TR_BASE, &Base);
+  (VOID)VmxRead (VMCS_GUEST_TR_LIMIT, &Limit);
+  (VOID)VmxRead (VMCS_GUEST_TR_ACCESS_RIGHTS, &Ar);
+  Ctx->Vm86SavedTrSel = Sel; Ctx->Vm86SavedTrBase = Base;
+  Ctx->Vm86SavedTrLimit = Limit; Ctx->Vm86SavedTrAr = Ar;
+
+  Sel = 0; Base = 0; Limit = 0; Ar = 0;
   (VOID)VmxRead (VMCS_GUEST_CS_SELECTOR, &Sel);
   (VOID)VmxRead (VMCS_GUEST_CS_BASE, &Base);
   (VOID)VmxRead (VMCS_GUEST_CS_LIMIT, &Limit);
@@ -2458,6 +2768,40 @@ VmxSnapshotLongMode (
   (VOID)VmxRead (VMCS_GUEST_GS_ACCESS_RIGHTS, &Ar);
   Ctx->Vm86SavedGsSel = Sel; Ctx->Vm86SavedGsBase = Base;
   Ctx->Vm86SavedGsLimit = Limit; Ctx->Vm86SavedGsAr = Ar;
+}
+
+STATIC
+EFI_STATUS
+VmxWriteVm86Tr (
+  IN UINTN  Selector
+  )
+{
+  //
+  // TR for a VM86 guest.  VM86 code cannot use a TSS, but two things do look
+  // at it:
+  //   * VM entry validates it (present, busy TSS, sane limit), so inheriting
+  //     whatever the firmware left is a VM-entry failure waiting to happen;
+  //   * with CR4.VME the CPU walks the VME interrupt redirection bitmap, which
+  //     lives in this TSS: 32 bytes at (I/O map base - 32), where the I/O map
+  //     base is the word at TR.base + 102.  Point TR at the hypervisor's own
+  //     zero-filled 64-bit TSS (IomapBase = 0x68, limit 0x67): the bitmap then
+  //     occupies TSS+0x48..0x67 - inside the limit - and is all zeroes, i.e.
+  //     "redirect every vector through the V86 IVT", which is exactly what the
+  //     real-mode stub needs.  Base 0 would make those bytes the IVT's INT 19h
+  //     segment and the byte it happens to select, so the redirection would
+  //     depend on unrelated low memory.
+  //
+  // AR 0x8B = present, DPL 0, system, 32-bit busy TSS (type 0xB); limit 0x67
+  // is sizeof(VMX_TSS_64)-1 and, as it happens, exactly the 103 the VME
+  // redirection fetch requires.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_TR_SELECTOR, Selector & 0xFFF8)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_BASE, (UINTN)gVmxHostBlock.Tss)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_LIMIT, 0x67)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8B))) {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
 }
 
 STATIC
@@ -2533,6 +2877,37 @@ VmxEnterVm86RealMode (
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (UINTN)PdptPhys)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE))) {
+    return EFI_DEVICE_ERROR;
+  }
+  //
+  // Verify that CR4.VME actually survived the CR4_FIXED1 mask - "| BIT0 then
+  // & Fixed1" hides the loss completely.  The consequence is not cosmetic:
+  // with VME the CPU vectors a VM86 `INT n` through the V86 IVT itself, but
+  // without it every INT n is a #GP, which the #GP handler used to "skip",
+  // silently dropping the BIOS call and its stack frame.  Read CR4 back from
+  // the VMCS (that is what the CPU will run with) and record the answer for
+  // the #GP handler, which then emulates the vectoring.
+  //
+  {
+    UINTN  Cr4Back = 0;
+
+    if (!EFI_ERROR (VmxRead (VMCS_GUEST_CR4, &Cr4Back)) && (Cr4Back & BIT0) != 0) {
+      Ctx->Vm86Vme = TRUE;
+    } else {
+      Ctx->Vm86Vme = FALSE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] thunk: CR4.VME lost in the CR4_FIXED1 mask "
+              "(requested 0x%lx, CR4 0x%lx, Fixed0 0x%lx, Fixed1 0x%lx) - "
+              "every VM86 INT n will #GP; using the software INT fallback\n",
+              GuestCr4, (UINT64)Cr4Back, Cr4Fixed0, Cr4Fixed1));
+    }
+  }
+
+  //
+  // TR: program it rather than inheriting whatever the firmware/handler left.
+  // See VmxWriteVm86Tr for the values and why they matter to VME.
+  //
+  if (EFI_ERROR (VmxWriteVm86Tr ((UINTN)gVmxHostBlock.GuestTrSelector))) {
     return EFI_DEVICE_ERROR;
   }
 
@@ -2640,11 +3015,17 @@ VmxEnterVm86RealMode (
   VmxSetGuestEfer (Ctx, Ctx->GuestEfer & ~(UINT64)(BIT8 | BIT10));   // clear LME|LMA
 
   Ctx->GuestVm86Mode = TRUE;
-  DEBUG ((DEBUG_WARN,
+  //
+  // DEBUG_INFO, not WARN: PcdDebugPrintErrorLevel is ERROR|INFO, so a WARN
+  // here never reaches the log - which is how the CR4.VME loss below stayed
+  // invisible for three batches.  Two lines per thunk is affordable.
+  //
+  DEBUG ((DEBUG_INFO,
           "[Sse42Hv] thunk: CR0.PE=0 -> VM86 entry (rip=0x%lx rsp=0x%lx "
-          "CR0=0x%lx CR4=0x%lx CR3=0x%lx)\n",
+          "CR0=0x%lx CR4=0x%lx CR3=0x%lx VM86Vme=%u TR=0x%lx)\n",
           Ctx->Vm86SavedRip, Ctx->Vm86SavedRsp & 0xFFFE,
-          GuestCr0, GuestCr4, (UINT64)PdptPhys));
+          GuestCr0, GuestCr4, (UINT64)PdptPhys,
+          (UINT32)(Ctx->Vm86Vme ? 1 : 0), (UINT64)gVmxHostBlock.GuestTrSelector));
   return EFI_SUCCESS;
 }
 
@@ -2686,6 +3067,14 @@ VmxLeaveVm86RealMode (
   (VOID)VmxWrite (VMCS_GUEST_GS_LIMIT, Ctx->Vm86SavedGsLimit);
   (VOID)VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, Ctx->Vm86SavedGsAr);
   //
+  // TR was reprogrammed for VM86 (see VmxWriteVm86Tr); put the long-mode
+  // values back so the guest's own TR is exactly what it was.
+  //
+  (VOID)VmxWrite (VMCS_GUEST_TR_SELECTOR, Ctx->Vm86SavedTrSel);
+  (VOID)VmxWrite (VMCS_GUEST_TR_BASE, (UINTN)Ctx->Vm86SavedTrBase);
+  (VOID)VmxWrite (VMCS_GUEST_TR_LIMIT, Ctx->Vm86SavedTrLimit);
+  (VOID)VmxWrite (VMCS_GUEST_TR_ACCESS_RIGHTS, Ctx->Vm86SavedTrAr);
+  //
   // The VM86 entry forced GDTR/IDTR to the real-mode 1 MiB window; long mode
   // needs the firmware's own tables back or the first far transfer / LGDT
   // after the thunk faults on a truncated limit.
@@ -2714,7 +3103,7 @@ VmxLeaveVm86RealMode (
   //
   VmxSetGuestEfer (Ctx, Ctx->Vm86SavedEfer);
   Ctx->GuestVm86Mode = FALSE;
-  DEBUG ((DEBUG_WARN, "[Sse42Hv] thunk: left VM86, long-mode state restored\n"));
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] thunk: left VM86, long-mode state restored\n"));
 }
 
 //
