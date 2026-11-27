@@ -421,6 +421,38 @@ HandleVm86Privileged (
     if (Reg != 2 && Reg != 3) {
       return FALSE;
     }
+    //
+    // LGDT / LIDT from a VM86 guest must NOT take effect.  A VM86 guest has no
+    // descriptor tables of its own: its vectors come from the real-mode IVT at
+    // 0 (GDTR/IDTR base 0, limit 0xFFFF, set by VmxEnterVm86RealMode).  The
+    // measured failure was the 16-bit code executing LIDT with a protected-mode
+    // IDT: emulating it installed base 0x501C9000 / limit 0x5018, after which
+    // every exception delivery in VM86 went through a long-mode IDT and failed
+    // ("gate descriptor is not valid", millions of times), and no injected
+    // exception could ever be delivered.  Skip the instruction and keep the IVT;
+    // the stub's own SGDT/SIDT/LGDT/LIDT dance is satisfied by doing nothing,
+    // because it re-loads the same tables when it returns to protected mode.
+    //
+    if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
+      UINTN  SkipLen = 3;
+
+      if (Mod == 0 && Rm == 6) {
+        SkipLen += 2;
+      } else if (Mod == 1) {
+        SkipLen += 1;
+      } else if (Mod == 2) {
+        SkipLen += 2;
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VM86: %a ignored at rip=0x%lx (VM86 keeps the IVT)\n",
+              (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip));
+      VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
+      (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
+      (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF);
+      (VOID)VmxWrite (VMCS_GUEST_IDTR_BASE, 0);
+      (VOID)VmxWrite (VMCS_GUEST_IDTR_LIMIT, 0xFFFF);
+      return TRUE;
+    }
     InsnLen = 3;
     if (Mod == 0 && Rm == 6) {
       Ea = *(volatile UINT16 *)(UINTN)(Lin + 3);
