@@ -1902,21 +1902,25 @@ VmxSetupVmcsControls (
   }
 
   //
-  // Exception bitmap: #UD is the whole reason this driver exists, and #GP is
-  // armed/cleared around VM86 thunks (VmxEnterVm86RealMode /
-  // VmxLeaveVm86RealMode) because a real-mode stub's privileged instructions
-  // arrive that way.  #PF is deliberately NOT intercepted: it was a
-  // diagnostic, and trapping every guest page fault costs a VM exit plus a TLB
-  // flush on each one.
+  // Exception bitmap: #UD is armed for every CPU at launch and is the whole
+  // reason this driver exists.  #GP is NOT armed here: it is needed only
+  // while a CPU runs a VM86 thunk, and that path arms and clears it per CPU
+  // (VmxEnterVm86RealMode / VmxLeaveVm86RealMode, and SipiSetupVm86Guest for
+  // an AP).  Arming it at launch as well, then clearing it on the first VM86
+  // leave, is what made the bitmaps diverge between CPUs: every CPU now
+  // starts from the #UD-only baseline and every CPU that runs a thunk puts it
+  // back, so the bitmap means the same thing on every CPU.  #PF is
+  // deliberately NOT intercepted: it was a diagnostic, and trapping every
+  // guest page fault costs a VM exit plus a TLB flush on each one.
   //
-    VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
-              EXCEPTION_BITMAP_UD | EXCEPTION_BITMAP_GP);
+  VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP, EXCEPTION_BITMAP_UD);
   {
     UINTN  ReadBack = 0;
     if (AsmVmread (VMCS_CTRL_EXCEPTION_BITMAP, &ReadBack) == 0) {
       DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] VMX: exception bitmap readback=0x%Lx (armed UD|GP|PF = 0x6040)\n",
-              (UINT64)ReadBack));
+              "[Sse42Hv] VMX: exception bitmap readback=0x%Lx (armed #UD=0x%x; "
+              "#GP is armed only while this CPU is in VM86, not at launch)\n",
+              (UINT64)ReadBack, (UINT32)EXCEPTION_BITMAP_UD));
     } else {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] VMX: exception bitmap VMREAD failed (field not supported by Bochs?)\n"));

@@ -1452,7 +1452,9 @@ HandleVm86Privileged (
         VmxWrite (VMCS_GUEST_FS_ACCESS_RIGHTS, 0x10000);  // unusable
         VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, 0x10000);
         // Leaving VM86: #GP interception was only needed for the VM86
-        // transitions, so drop it on this CPU.  Every other CPU never had it.
+        // transitions, so drop it on this CPU.  The launch-time bitmap is
+        // #UD-only (VmxSetupVmcsControls), so this restores exactly the
+        // baseline every other CPU still has.
         //
         {
           UINTN  Bitmap = 0;
@@ -1516,11 +1518,20 @@ typedef struct {
   UINT32  Count;
 } SSE42HV_RIP_SAMPLE;
 
-STATIC UINT32             mFaultDumpPerVector[32];
-STATIC UINT32             mFaultDumpTotal;
-STATIC SSE42HV_RIP_SAMPLE mRipSamples[SSE42HV_RIP_SAMPLE_SLOTS];
-STATIC UINT32             mRipSampleCount;
-STATIC UINT32             mRipSamplePrints;
+//
+// Defect 5c: the RIP sampler and the fault dump are PER CPU.  They used to be
+// plain globals updated with an unsynchronised read-modify-write, which two
+// CPUs exiting concurrently could lose, and - worse - the 24-entry dump
+// budget was shared, so one CPU stuck in a fault loop spent the whole budget
+// and the other CPU's first (possibly informative) fault was never dumped.
+// Per-CPU tables give each CPU its own sampler and its own budget; no lock is
+// needed because only the owning CPU touches its entries.
+//
+STATIC UINT32             mFaultDumpPerVector[SSE42HV_MAX_VCPU][32];
+STATIC UINT32             mFaultDumpTotal[SSE42HV_MAX_VCPU];
+STATIC SSE42HV_RIP_SAMPLE mRipSamples[SSE42HV_MAX_VCPU][SSE42HV_RIP_SAMPLE_SLOTS];
+STATIC UINT32             mRipSampleCount[SSE42HV_MAX_VCPU];
+STATIC UINT32             mRipSamplePrints[SSE42HV_MAX_VCPU];
 
 //
 // VM86 unhandled-#GP skip accounting (defect 6c).
@@ -1547,48 +1558,57 @@ VmxSampleRip (
   IN UINT64  Rip
   )
 {
-  UINTN  Index;
-  UINTN  Victim;
+  UINTN               Index;
+  UINTN               Victim;
+  UINTN               CpuIndex;
+  SSE42HV_RIP_SAMPLE  *Samples;
+  UINT32              *Count;
+  UINT32              *Prints;
 
-  if (mRipSampleCount != 0xFFFFFFFF) {
-    mRipSampleCount++;
+  CpuIndex = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+  Samples  = mRipSamples[CpuIndex];
+  Count    = &mRipSampleCount[CpuIndex];
+  Prints   = &mRipSamplePrints[CpuIndex];
+
+  if (*Count != 0xFFFFFFFF) {
+    (*Count)++;
   }
 
   Victim = 0;
   for (Index = 0; Index < SSE42HV_RIP_SAMPLE_SLOTS; Index++) {
-    if (mRipSamples[Index].Count == 0) {
-      mRipSamples[Index].Tag   = Tag;
-      mRipSamples[Index].Rip   = Rip;
-      mRipSamples[Index].Count = 1;
+    if (Samples[Index].Count == 0) {
+      Samples[Index].Tag   = Tag;
+      Samples[Index].Rip   = Rip;
+      Samples[Index].Count = 1;
       break;
     }
-    if (mRipSamples[Index].Tag == Tag && mRipSamples[Index].Rip == Rip) {
-      mRipSamples[Index].Count++;
+    if (Samples[Index].Tag == Tag && Samples[Index].Rip == Rip) {
+      Samples[Index].Count++;
       break;
     }
-    if (mRipSamples[Index].Count < mRipSamples[Victim].Count) {
+    if (Samples[Index].Count < Samples[Victim].Count) {
       Victim = Index;
     }
   }
   if (Index == SSE42HV_RIP_SAMPLE_SLOTS) {
     // Table full, no match: evict the coldest slot.
-    mRipSamples[Victim].Tag   = Tag;
-    mRipSamples[Victim].Rip   = Rip;
-    mRipSamples[Victim].Count = 1;
+    Samples[Victim].Tag   = Tag;
+    Samples[Victim].Rip   = Rip;
+    Samples[Victim].Count = 1;
   }
 
-  if ((mRipSampleCount % SSE42HV_RIP_SAMPLE_PERIOD) != 0 ||
-      mRipSamplePrints >= SSE42HV_RIP_SAMPLE_PRINTS) {
+  if ((*Count % SSE42HV_RIP_SAMPLE_PERIOD) != 0 ||
+      *Prints >= SSE42HV_RIP_SAMPLE_PRINTS) {
     return;
   }
-  mRipSamplePrints++;
+  (*Prints)++;
   for (Index = 0; Index < SSE42HV_RIP_SAMPLE_SLOTS; Index++) {
-    if (mRipSamples[Index].Count != 0) {
+    if (Samples[Index].Count != 0) {
       DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] rip-sample#%lu tag=%u rip=0x%lx hits=%lu\n",
-              (UINT64)mRipSampleCount, (UINT32)mRipSamples[Index].Tag,
-              (UINT64)mRipSamples[Index].Rip,
-              (UINT64)mRipSamples[Index].Count));
+              "[Sse42Hv] rip-sample#%lu cpu%lu tag=%u rip=0x%lx hits=%lu\n",
+              (UINT64)*Count, (UINT64)CpuIndex, (UINT32)Samples[Index].Tag,
+              (UINT64)Samples[Index].Rip,
+              (UINT64)Samples[Index].Count));
     }
   }
 }
@@ -1832,18 +1852,20 @@ DumpExceptionFault (
   UINT64   Cr2;
   UINT8    Bytes[16];
   UINT32   PfError;
+  UINTN    CpuIndex;
   BOOLEAN  HaveBytes;
   BOOLEAN  HaveErrorCode;
 
   if (Vector >= 32) {
     return;
   }
-  if (mFaultDumpPerVector[Vector] >= SSE42HV_FAULT_DUMP_PER_VECTOR ||
-      mFaultDumpTotal >= SSE42HV_FAULT_DUMP_TOTAL) {
+  CpuIndex = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+  if (mFaultDumpPerVector[CpuIndex][Vector] >= SSE42HV_FAULT_DUMP_PER_VECTOR ||
+      mFaultDumpTotal[CpuIndex] >= SSE42HV_FAULT_DUMP_TOTAL) {
     return;
   }
-  mFaultDumpPerVector[Vector]++;
-  mFaultDumpTotal++;
+  mFaultDumpPerVector[CpuIndex][Vector]++;
+  mFaultDumpTotal[CpuIndex]++;
 
   Rip          = 0;
   ErrCode      = 0;
@@ -1884,9 +1906,9 @@ DumpExceptionFault (
   }
 
   DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] EXC#%lu vec=%lu%a rip=0x%lx err=0x%lx cr2=0x%lx "
+          "[Sse42Hv] EXC#%lu cpu%lu vec=%lu%a rip=0x%lx err=0x%lx cr2=0x%lx "
           "cs=0x%lx rflags=0x%lx\n",
-          (UINT64)mFaultDumpTotal, (UINT32)Vector,
+          (UINT64)mFaultDumpTotal[CpuIndex], (UINT64)CpuIndex, (UINT32)Vector,
           (Vector == VECTOR_PF) ? "(#PF)" :
           ((Vector == VECTOR_UD) ? "(#UD)" :
            ((Vector == VECTOR_GP) ? "(#GP)" : "")),
@@ -3716,6 +3738,12 @@ VmxLeaveVm86RealMode (
     (VOID)VmxWrite (VMCS_CTRL_ENTRY, Ctx->Vm86SavedEntryCtls);
   }
   if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+    //
+    // #GP is a VM86-only intercept.  Dropping it here is what keeps every
+    // CPU's bitmap identical to the launch-time baseline (#UD only) once its
+    // thunk has finished - the entry path below is the only place that adds
+    // it, and VmxSetupVmcsControls deliberately no longer arms it at launch.
+    //
     (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
                     (UINT32)(Bitmap & ~(UINTN)EXCEPTION_BITMAP_GP));
   }
