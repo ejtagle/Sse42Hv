@@ -1810,10 +1810,15 @@ VmxSetupVmcsControls (
   }
 
   //
-  // Exception bitmap: bit 6 (#UD) set.
+  // Exception bitmap: #UD is the whole reason this driver exists, and #GP is
+  // armed/cleared around VM86 thunks (VmxEnterVm86RealMode /
+  // VmxLeaveVm86RealMode) because a real-mode stub's privileged instructions
+  // arrive that way.  #PF is deliberately NOT intercepted: it was a
+  // diagnostic, and trapping every guest page fault costs a VM exit plus a TLB
+  // flush on each one.
   //
     VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
-              EXCEPTION_BITMAP_UD | EXCEPTION_BITMAP_GP | EXCEPTION_BITMAP_PF);
+              EXCEPTION_BITMAP_UD | EXCEPTION_BITMAP_GP);
   {
     UINTN  ReadBack = 0;
     if (AsmVmread (VMCS_CTRL_EXCEPTION_BITMAP, &ReadBack) == 0) {
