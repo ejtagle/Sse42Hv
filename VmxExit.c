@@ -3036,6 +3036,13 @@ HandleIoInstruction (
 // long mode.  Since VM-entry controls are sampled on every VM-entry,
 // this bit must be updated after each VM-exit, not just at VMCS setup.
 //
+//
+// Diagnostic: how often the VM86 CR3 re-assert ran on this CPU.  Dumped with
+// the VM-entry failure so a stale CR3 can be told apart from a re-assert that
+// never executed.
+//
+STATIC UINT32 mCr3Reasserts[SSE42HV_MAX_VCPU];
+
 EFI_STATUS
 EFIAPI
 VmxPrepareGuestEntryMode (
@@ -3090,7 +3097,24 @@ VmxPrepareGuestEntryMode (
       // VMWRITE and it is idempotent.
       //
       if (gVmxHostBlock.Pdpt32Phys != 0) {
+        //
+        // Re-project the four PDPTEs before every VM86 entry.  A legacy PAE
+        // PDPTE has no A/PWT/PCD/permission bits: the reserved mask is bits
+        // 1-2 and 5-8 (SDM Vol. 3A 4.4.1).  Walking the table sets A in
+        // memory (Bochs does, and so does hardware), so the *second* entry
+        // would otherwise fail the VM-entry PDPTR check with
+        // 0x...021 = P|A - exactly what the failure dump showed.  Clearing
+        // them here is correct on hardware (they are reserved) and keeps the
+        // table identical to what VmxHost built.
+        //
+        volatile UINT64  *Pdpt32 = (volatile UINT64 *)(UINTN)gVmxHostBlock.Pdpt32Phys;
+        UINTN            i;
+
+        for (i = 0; i < 4; i++) {
+          Pdpt32[i] = (Pdpt32[i] & ~(UINT64)0xFFF) | (UINT64)1;   // address | P
+        }
         (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxHostBlock.Pdpt32Phys);
+        mCr3Reasserts[CpuIdx]++;
       }
     } else if ((GuestEfer & BIT10) != 0) {         // EFER.LMA
       NewControls |= VM_ENTRY_LONG_MODE;
@@ -3133,6 +3157,34 @@ DumpGuestStateOnEntryFailure (
   DUMP_FIELD ("entry ctls   ", VMCS_CTRL_ENTRY);
   DUMP_FIELD ("guest CR0    ", VMCS_GUEST_CR0);
   DUMP_FIELD ("guest CR3    ", VMCS_GUEST_CR3);
+  //
+  // A non-IA-32e guest needs CR3 to be the 32-bit PAE PDPT.  Print what the
+  // VMCS holds against what it should hold, whether the VM86 CR3 re-assert ran
+  // before this entry, and the PDPTE values themselves: the VM-entry PDPTR
+  // check looks only at those, so a stale CR3 and a malformed PDPT look
+  // identical from the exit reason alone.
+  //
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv]   Pdpt32Phys   = 0x%lx   GuestVm86Mode = %u   Cr3Reasserts = %lu\n",
+          (UINT64)gVmxHostBlock.Pdpt32Phys,
+          (UINT32)(gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode ? 1 : 0),
+          (UINT64)mCr3Reasserts[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU]));
+  if (gVmxHostBlock.Pdpt32Phys != 0) {
+    UINTN  i;
+    for (i = 0; i < 4; i++) {
+      UINT64  P;
+      V = 0;
+      if (VmxRead (VMCS_GUEST_CR3, &V) == EFI_SUCCESS && (V & 0xFFF) == 0) {
+        P = *(volatile UINT64 *)(UINTN)((UINTN)V + i * 8);
+      } else {
+        P = 0;
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv]   CR3[%lu]       = 0x%lx   Pdpt32[%lu] = 0x%lx\n",
+              (UINT64)i, P, (UINT64)i,
+              *(volatile UINT64 *)(UINTN)((UINTN)gVmxHostBlock.Pdpt32Phys + i * 8)));
+    }
+  }
   DUMP_FIELD ("guest CR4    ", VMCS_GUEST_CR4);
   DUMP_FIELD ("guest EFER   ", VMCS_GUEST_IA32_EFER);
   DUMP_FIELD ("guest RFLAGS ", VMCS_GUEST_RFLAGS);
