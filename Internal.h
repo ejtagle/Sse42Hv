@@ -70,6 +70,19 @@
 #define SSE42HV_TRACE_EXITS  0
 
 //
+// Raw progress markers on Bochs's port 0xE9 (its debug console, enabled with
+// "port_e9_hack: enabled=1").  A single byte is written at each step of the
+// per-CPU VMX bring-up, so a hang can be localised even when the emulated
+// UART is wedged and DEBUG() output has stopped.
+//
+// OFF for a production build: an unconditional OUT to a diagnostic port has
+// no business in code that ships, and on real hardware 0xE9 is either unused
+// or, worse, a board-specific register.  Set to 1 when diagnosing a bring-up
+// hang on the Bochs rig; the markers survive in the tree for that purpose.
+//
+#define SSE42HV_PORT_E9_MARKERS  0
+
+//
 // Hypervisor vendor signature reported at CPUID.0x40000000: EBX/ECX/EDX hold
 // the 12 little-endian bytes "Sse42HvDxe\0\0".
 //

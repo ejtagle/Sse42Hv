@@ -816,7 +816,15 @@ VmxSetupVmcsHost (
 // emulated UART to be healthy, which is exactly what is in doubt on the
 // CloverEFI/SeaBIOS boot, so init progress is signalled independently.
 //
+// Gated by SSE42HV_PORT_E9_MARKERS (Internal.h) so a RELEASE build performs
+// no unconditional port writes: the macro compiles to nothing when the flag
+// is 0.  Set the flag to 1 in Internal.h to reproduce a bring-up trace.
+//
+#if SSE42HV_PORT_E9_MARKERS
 #define VMX_MARK(c)  IoWrite8 (0xE9, (UINT8)(c))
+#else
+#define VMX_MARK(c)  do { } while (0)
+#endif
 
 STATIC
 EFI_STATUS
