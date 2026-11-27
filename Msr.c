@@ -121,7 +121,7 @@
 // write" path, which is the safest single answer.
 //
 //   Spectre / Meltdown / MDS / L1TF
-#define MSR_IA32_SPEC_CTRL                0x0000004A   // SDM Vol 4; was 0x4E (CORE_CAPABILITIES)
+#define MSR_IA32_SPEC_CTRL                0x00000048   // SDM Vol 4; was 0x4E (CORE_CAPABILITIES)
 #define MSR_IA32_PRED_CMD                 0x00000049
 #define MSR_IA32_ARCH_CAPABILITIES        0x0000010A
 #define MSR_IA32_FLUSH_CMD                0x0000010B

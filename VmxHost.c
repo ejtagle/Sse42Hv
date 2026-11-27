@@ -251,9 +251,13 @@ VmxHostBuildIdentityPageTables (
       // at 0xFEE00000, LPC/IOAPIC below it), so those pages are marked UC
       // explicitly instead of trusting the firmware MTRRs.
       //
-      if (PdeBase >= 0xE0000000ULL) {
-        PdeFlags |= BIT3 | BIT4;    // PWT | PCD
-      }
+      // The 4 GB-1 device window is UC, everything else WB - decided per 2 MiB
+      // PDE, not per 1 GiB PD: PdeBase is the PD's base (i * 1 GiB) and never
+      // advances with j, so testing it marked *every* page of a PD UC as soon
+      // as the PD's base was above 3.5 GiB (all RAM above 4 GiB) and left the
+      // actual device window WB.
+      //
+
       //
       // EXPERIMENT (vm86-feasibility): a VM86 guest runs at CPL 3, and legacy
       // PAE PDPTEs cannot carry U/S (bits 2:1 are reserved), so user access
@@ -264,7 +268,15 @@ VmxHostBuildIdentityPageTables (
       if (i < 4) {
         PdeFlags |= VMX_PAGE_USER;
       }
-      Pd[j] = (PdeBase + (UINT64)j * SIZE_2MB) | PdeFlags;
+      {
+        UINT64  PdeAddr    = PdeBase + (UINT64)j * SIZE_2MB;
+        UINT64  EntryFlags = PdeFlags;
+
+        if (PdeAddr >= 0xE0000000ULL && PdeAddr < 0x100000000ULL) {
+          EntryFlags |= BIT3 | BIT4;   // PWT | PCD: UC for the device window
+        }
+        Pd[j] = PdeAddr | EntryFlags;
+      }
     }
   }
 
