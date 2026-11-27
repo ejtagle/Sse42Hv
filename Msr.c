@@ -1163,12 +1163,52 @@ HandleMsrWrite (
     //
     if (Msr == 0x830) {                      // IA32_X2APIC_ICR
       UINT32  Delivery = (UINT32)((Value >> 8) & 0x7);
+      UINT32  Vector   = (UINT32)(Value & 0xFF);
+      UINT32  Shorthand = (UINT32)((Value >> 18) & 0x3);
+      UINT32  DestId   = (UINT32)(Value >> 32);
+      UINTN   Ap;
+
+      //
+      // Drive the per-AP state machine from the sender side: INIT puts the
+      // target in wait-sipi, SIPI records the vector the trampoline must start
+      // at.  Shorthand 0 uses the destination field; 1 is self; 2/3 are
+      // all-including-self / all-excluding-self.
+      //
+      for (Ap = 0; Ap < SSE42HV_MAX_VCPU; Ap++) {
+        BOOLEAN  Hit;
+
+        if (gVmxContext[Ap].ApicId == 0) {
+          continue;
+        }
+        if (Shorthand == 0x2) {
+          Hit = TRUE;
+        } else if (Shorthand == 0x3) {
+          Hit = (Ap != CpuIndex);
+        } else if (Shorthand == 0x1) {
+          Hit = (Ap == CpuIndex);
+        } else {
+          Hit = (gVmxContext[Ap].ApicId == DestId);
+        }
+        if (!Hit) {
+          continue;
+        }
+        if (Delivery == 5) {                 // INIT
+          gVmxContext[Ap].ApState = 1;
+        } else if (Delivery == 6) {          // SIPI
+          gVmxContext[Ap].ApState          = 2;
+          gVmxContext[Ap].ApLastSipiVector = (UINT8)Vector;
+        }
+      }
+
       DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] IPI: ICR=0x%lx mode=%u (%a) vector=0x%lx dest=0x%lx\n",
+              "[Sse42Hv] IPI: ICR=0x%lx mode=%u (%a) vector=0x%lx dest=0x%lx "
+              "sh=%u -> %a\n",
               (UINT64)Value, Delivery,
               (Delivery == 0) ? "fixed" : (Delivery == 4) ? "NMI" :
               (Delivery == 5) ? "INIT" : (Delivery == 6) ? "SIPI" : "other",
-              (UINT64)(Value & 0xFF), (UINT64)(Value >> 32)));
+              (UINT64)Vector, (UINT64)DestId, Shorthand,
+              (Delivery == 5) ? "APs wait-sipi" :
+              (Delivery == 6) ? "APs sipi-seen" : "no AP state change"));
     }
     ApicMsrWrite ((UINT32)Msr, Value);
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {

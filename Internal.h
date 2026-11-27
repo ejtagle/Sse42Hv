@@ -266,6 +266,17 @@ typedef struct {
   UINTN                 Vm86ShadowGdtrLimit;
   UINT64                Vm86ShadowIdtrBase;
   UINTN                 Vm86ShadowIdtrLimit;
+  //
+  // Inter-processor interrupt state, driven from the *sender* side (ICR writes)
+  // because on this CPU class a SIPI delivered to a CPU already in VMX non-root
+  // is not modelled as a VM exit, so the target's own view is incomplete.
+  // AP_STATE:
+  //   0 idle        - nothing pending
+  //   1 wait-sipi   - INIT received, waiting for the start-up IPI
+  //   2 sipi-seen   - SIPI received; the trampoline at vector<<12 must run
+  //
+  UINT8                 ApState;
+  UINT8                 ApLastSipiVector;
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
