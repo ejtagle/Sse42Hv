@@ -208,8 +208,18 @@ HandleVm86Privileged (
   // VIF/VIP), and fix up SP.
   //
   if ((B0 == 0x9D) || ((B0 == 0x66) && (B1 == 0x9D))) {
-    UINTN   InsnLen = (B0 == 0x66) ? 2 : 1;
-    UINTN   Size    = (B0 == 0x66) ? 4 : 2;
+    //
+    // The prefix-skip loop above consumed any leading 66, so B0 is the opcode
+    // even when the stub wrote "66 9D" (POPFD).  Look at the raw first byte to
+    // pick the operand size: a leading 66 in 16-bit code means 4 bytes popped
+    // and 2 bytes of instruction, otherwise 2 bytes popped and 1 of
+    // instruction.  Getting this wrong drifted RIP into the middle of the
+    // following LEA and sent the stub to garbage.
+    //
+    UINT8   First   = *(volatile UINT8 *)(UINTN)Lin;
+    BOOLEAN IsPopfd = (BOOLEAN)(First == 0x66);
+    UINTN   InsnLen = IsPopfd ? 2 : 1;
+    UINTN   Size    = IsPopfd ? 4 : 2;
     UINTN   SsBase  = 0;
     UINTN   Sp      = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
     UINT32  Popped  = 0;
