@@ -5549,25 +5549,27 @@ SipiEmulateAndLaunch (
   }
 
   Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
-  (VOID)Cr0Fixed0;          // fixed-0 applies to the host CR0, not the guest
   Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
   Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
   Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
   //
-  // Note on CR0_FIXED0: without unrestricted guest (which Wolfdale lacks), the
-  // guest-state consistency check enforces CR0_FIXED0 on the *guest* CR0 exactly
-  // as on the host, so a guest entering with PE=1 and PG=0 would fail VM entry
-  // with invalid guest state.  In practice this path is safe because the AP
-  // trampoline enables paging (long mode requires PG) before the far jump, so
-  // the captured CR0 carries PG=1.  A 32-bit-only stub (PG=0) would instead need
-  // the shadow-paging path: force PG in the live CR0, report the guest's value
-  // in the read shadow, and install the identity CR3.
+  // CR0_FIXED0 applies to the GUEST CR0 too.  Without Unrestricted Guest
+  // (which Wolfdale lacks) the VM-entry guest-state check requires every
+  // FIXED0 bit to be 1 - Bochs enforces it as "~guest.cr0 & CR0_FIXED0" and
+  // SDM Vol. 3C 26.3.1.1 states it for CR0.PE/CR0.PG.  A trampoline that
+  // reaches the far jump with PG still 0 (a 32-bit-only stub) therefore used
+  // to pass the local `& Cr0Fixed1` mask and then fail VM entry with invalid
+  // guest state.  OR the fixed-0 bits in (then re-apply fixed-1), exactly as
+  // SipiSetupVm86Guest does for the VM86 launch.  With PG forced on, CR3 must
+  // be a page directory the trampoline set up; the interpreter only reaches
+  // this point after a far jump, i.e. after the stub's protected-mode setup.
   //
   // CR0.CD/NW are seeded from the reset value (0x60000010) and are host-owned in
   // the mov-to-CR0 handler, so the guest can never clear them afterwards.  Clear
   // them here or the AP runs with caches disabled for the rest of its life.
   //
-  GuestCr0 = (S.Cr0 & ~((UINT64)(CR0_CD | CR0_NW))) & Cr0Fixed1;
+  GuestCr0 = (S.Cr0 | CR0_PE | CR0_PG | Cr0Fixed0) & Cr0Fixed1;
+  GuestCr0 &= ~((UINT64)(CR0_CD | CR0_NW));
   //
   // Preserve the trampoline's CR4 (it may have set PAE for the long-
   // mode transition), constrained by the VMX fixed-bit MSRs.  This
