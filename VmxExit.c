@@ -1288,12 +1288,21 @@ HandleException (
     // opcode, which is what the next missing emulation has to implement.
     //
     if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
-      UINTN  SkipLen = 0;
-      UINT8  B0 = 0;
-      UINT8  B1 = 0;
+      UINTN   SkipLen = 0;
+      UINT8   B0 = 0;
+      UINT8   B1 = 0;
+      //
+      // VM86 EIP is an offset from CS.base, so the instruction bytes live at
+      // the LINEAR address, not at raw RIP.  The thunk runs at CS.base
+      // 0x98000, and reading low memory instead of 0x98xxx both printed
+      // useless bytes and fed the LOCK/REP heuristic below with whatever
+      // happens to sit at physical 0-64K (it saw an 0xF0 and mis-sized the
+      // skip, splitting "66 9D" into two one-byte skips).
+      //
+      UINT64  RipLin = GuestRipLinear ((UINT64)gGuestCurrent->OrigRip);
 
-      (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip, &B0, 1, TRUE, NULL);
-      (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip + 1, &B1, 1, TRUE, NULL);
+      (VOID)GetGuestBytes (RipLin, &B0, 1, TRUE, NULL);
+      (VOID)GetGuestBytes (RipLin + 1, &B1, 1, TRUE, NULL);
       if ((VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &SkipLen) != EFI_SUCCESS) ||
           (SkipLen == 0) || (SkipLen > 15)) {
         SkipLen = 1;
@@ -1322,13 +1331,13 @@ HandleException (
 
         (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
         for (k = 0; k < sizeof (Bytes); k++) {
-          (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip + k, &Bytes[k], 1, TRUE, NULL);
+          (VOID)GetGuestBytes (RipLin + k, &Bytes[k], 1, TRUE, NULL);
         }
         DEBUG ((DEBUG_ERROR,
                 "[Sse42Hv] VM86: unhandled #GP at cs=0x%lx rip=0x%lx lin=0x%lx "
                 "len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x - skipping\n",
                 (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
-                (UINT64)(CsBase + gGuestCurrent->OrigRip), (UINT64)SkipLen,
+                (UINT64)RipLin, (UINT64)SkipLen,
                 (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
                 (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
         {
