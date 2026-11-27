@@ -264,6 +264,21 @@ VmxHostBuildIdentityPageTables (
       // Only the first four page directories are reachable through the 32-bit
       // PDPT (0-4 GB); CPL0 long-mode guests are unaffected by U/S=1.
       //
+      // N9 - ACCEPTED DESIGN CONSTRAINT, DO NOT "FIX" WITHOUT READING THIS.
+      // This makes all of 0-4 GiB user-accessible and writable from CPL 3, so
+      // a VM86 thunk can write the hypervisor's own image, the VMX-root page
+      // tables and the VMCS.  That is accepted because the thunk is the
+      // firmware's own trusted code (CloverEFI's BiosVideo/BiosBlockIO), and
+      // the firmware's real-mode thunks legitimately write low memory (IVT,
+      // BDA, their own scratch/trampoline pages); denying user writes would
+      // break them.  It stops being acceptable the moment a *guest-supplied*
+      // blob can run in VM86 - e.g. an OS-provided 16-bit thunk image, or a
+      // thunk placed in memory the guest can rewrite between calls.  At that
+      // point the VM86 address space must be isolated from hypervisor memory
+      // (separate page tables with U/S=0 on every hypervisor/VMCS page, plus a
+      // policy for which guest pages the thunk may touch) before such a blob
+      // is allowed to execute.
+      //
       if (i < 4) {
         PdeFlags |= VMX_PAGE_USER;
       }
