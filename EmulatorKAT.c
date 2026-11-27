@@ -952,6 +952,29 @@ KatPcmpistri (
 
 STATIC
 VOID
+KatPcmpistriWord (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 0x41,0x00,0x42,0x00,0x00,0x00,0,0,0,0,0,0,0,0,0,0 };
+  UINT8       B[16] = { 0x43,0x00,0x42,0x00,0x00,0x00,0,0,0,0,0,0,0,0,0,0 };
+  UINT32      Rcx;
+
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCMPISTRI_word_eqany);
+  Rcx = X86GetGpr32 (REG_RCX);
+  if (Rcx != 1) {
+    KAT_FAIL (PCMPISTRI_word_eqany, "rcx=0x%x expected 1 (word equal-any)", Rcx);
+    return;
+  }
+  KAT_PASS (PCMPISTRI_word_eqany);
+}
+
+STATIC
+VOID
 KatPcmpistrm (
   VOID
   )
@@ -1029,7 +1052,7 @@ EmulatorKAT (
   VOID
   )
 {
-  DEBUG ((DEBUG_INFO, "[KAT] === Emulator KAT harness begin (33 entries) ===\n"));
+  DEBUG ((DEBUG_INFO, "[KAT] === Emulator KAT harness begin (34 entries) ===\n"));
 
   KatPopcnt32_EAX_EBX_partial ();
   KatPopcnt64_RAX_RBX ();
@@ -1062,6 +1085,7 @@ EmulatorKAT (
   KatMovbe_load32 ();
   KatMovbe_store32 ();
   KatPcmpistri ();
+  KatPcmpistriWord ();
   KatPcmpistrm ();
   KatPcmpestri ();
 

@@ -95,6 +95,7 @@ STATIC CONST UINT8  mKatInsn_RDSEED_EAX_behavioral[] = { 0x0F, 0xC7, 0xF8 };
 STATIC CONST UINT8  mKatInsn_MOVBE_load32[] = { 0x0F, 0x38, 0xF0, 0x03 };
 STATIC CONST UINT8  mKatInsn_MOVBE_store32[] = { 0x0F, 0x38, 0xF1, 0x03 };
 STATIC CONST UINT8  mKatInsn_PCMPISTRI_equal_any[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x00 };
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_word_eqany[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x03 };
 STATIC CONST UINT8  mKatInsn_PCMPISTRM_equal_any[] = { 0x66, 0x0F, 0x3A, 0x62, 0xC1, 0x20 };
 //
 // CRC32 r32, r/m16 - F2 66 0F 38 F1 /r.  The 0x66 operand-size prefix
