@@ -1,12 +1,14 @@
 /** @file
   CPUID exit handler.
 
-  When PROC_CPUID_EXITING is set in the primary processor-based VM-execution
-  control, every CPUID instruction issued by the guest causes a VM-exit
-  with reason VmxExitReasonCpuId.  We read EAX (the leaf) and, where
-  needed, ECX (the sub-leaf), issue the *real* CPUID on the host so we
-  start from the CPU's actual answer, then patch the bits the guest
-  must not see.
+  Every CPUID issued by the guest causes a VM exit with reason
+  VmxExitReasonCpuId: CPUID is an instruction that exits unconditionally in
+  VMX non-root (SDM Vol. 3C, "Instructions That Cause VM Exits
+  Unconditionally"), so there is no control bit to set - not in the primary
+  processor-based controls and not in the secondary ones either.  We read EAX
+  (the leaf) and, where needed, ECX (the sub-leaf), issue the *real* CPUID on
+  the host so we start from the CPU's actual answer, then patch the bits the
+  guest must not see.
 
   The patches:
 

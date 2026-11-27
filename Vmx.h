@@ -408,19 +408,21 @@ typedef enum {
 // Bit positions verified against Intel SDM and Linux KVM's
 // arch/x86/include/asm/vmx.h (CPU_BASED_* constants).
 //
-// IMPORTANT (v0.23.0 fix): CPUID exiting is NOT a primary control.  It
-// lives in the SECONDARY processor-based controls (bit 0).  The previous
-// code defined PROC_CPUID_EXITING as BIT10 - but bit 10 of the primary
-// controls is MWAIT_EXITING, not CPUID exiting.  The result: the driver
-// was trapping MWAIT (harmlessly, the guest doesn't mwait) but NEVER
-// trapping CPUID - so every guest CPUID executed natively and returned
-// the RAW CPUID with VMX visible, breaking the SSE4.2/VMX-hiding
-// invariant and (in the guest self-test) causing the CPUID check to
-// take the "VMX visible - executing in VMX root" FAIL path.
+// CPUID has NO control bit.  CPUID is one of the instructions that cause a
+// VM exit unconditionally in VMX non-root (SDM Vol. 3C, "Instructions That
+// Cause VM Exits Unconditionally"), so the dispatcher already sees every
+// guest CPUID and there is nothing to enable.  Two wrong defines used to
+// live here and must not come back:
 //
-// To trap CPUID we must:
-//   1. Set PROC_ACTIVATE_SECONDARY (bit 31) in the PRIMARY controls.
-//   2. Set SEC_CPUID_EXITING (bit 0) in the SECONDARY controls field.
+//   * PROC_CPUID_EXITING = BIT10 is wrong: primary bit 10 is MWAIT_EXITING.
+//     Setting it trapped MWAIT and never trapped CPUID, so the guest saw the
+//     raw VMX CPUID and the self-test took the "VMX visible" FAIL path.
+//   * SEC_CPUID_EXITING = BIT0 is wrong: secondary bit 0 is
+//     "virtualize APIC accesses"; the secondary controls have no CPUID bit
+//     either.
+//
+// Neither define is referenced by code; they were documentation-grade
+// errors.
 //
 #define PROC_INTR_WINDOW_EXITING             BIT2
 #define PROC_USE_TSC_OFFSETTING              BIT3
@@ -438,8 +440,9 @@ typedef enum {
 #define PROC_MOV_DR_EXITING                   BIT23
 #define PROC_UNCOND_IO_EXITING                BIT24
 #define PROC_USE_IO_BITMAPS                   BIT25
-#define PROC_MONITOR_EXITING                  BIT26
-#define PROC_PAUSE_EXITING                    BIT27
+// Bit 26 is reserved in the primary controls; bit 27 is MONITOR_TRAP_FLAG.
+#define PROC_MONITOR_EXITING                  BIT29
+#define PROC_PAUSE_EXITING                    BIT30
 #define PROC_USE_MSR_BITMAPS                  BIT28
 #define PROC_ACTIVATE_SECONDARY               BIT31
 //
@@ -455,8 +458,12 @@ typedef enum {
 // Table 24-7).  Only consulted when PROC_ACTIVATE_SECONDARY is set in
 // the primary controls.
 //
-#define SEC_CPUID_EXITING                     BIT0       ///< CPUID exiting
-
+// This driver does not enable any secondary control, so there is no
+// SEC_* define.  In particular, secondary bit 0 is "virtualize APIC
+// accesses" - NOT CPUID exiting; CPUID always exits (see the note
+// above).  Add a define here only for a control the code actually
+// programs.
+//
 //
 // Exception bitmap bit for #UD (vector 6).
 //
