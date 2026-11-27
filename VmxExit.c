@@ -1071,11 +1071,36 @@ HandleException (
           (SkipLen == 0) || (SkipLen > 15)) {
         SkipLen = 1;
       }
-      DEBUG ((DEBUG_WARN,
-              "[Sse42Hv] VM86: unhandled #GP opcode %02x %02x at rip=0x%lx - "
-              "skipping %lu byte(s)\n",
-              (UINTN)B0, (UINTN)B1, (UINT64)gGuestCurrent->OrigRip, (UINT64)SkipLen));
+      //
+      // DEBUG_ERROR, not WARN: the driver's PcdDebugPrintErrorLevel is
+      // ERROR|INFO, so a WARN here would never reach the log and the opcode
+      // that needs emulating would stay invisible.
+      //
+      {
+        UINTN   CsBase = 0;
+        UINT8   Bytes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        UINTN   k;
+
+        (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+        for (k = 0; k < sizeof (Bytes); k++) {
+          (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip + k, &Bytes[k], 1, TRUE, NULL);
+        }
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VM86: unhandled #GP at cs=0x%lx rip=0x%lx lin=0x%lx "
+                "len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x - skipping\n",
+                (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
+                (UINT64)(CsBase + gGuestCurrent->OrigRip), (UINT64)SkipLen,
+                (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
+                (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
+      }
       gGuestCurrent->OrigRip += SkipLen;
+      //
+      // Write the VMCS directly: while GuestVm86Mode is set the dispatcher's
+      // resume tail deliberately does NOT copy OrigRip back into the VMCS
+      // (see the ExitActionResume tail), so only this write makes the skip
+      // take effect.  Without it the same instruction re-faults forever.
+      //
+      VmxWrite (VMCS_GUEST_RIP, (UINTN)(gGuestCurrent->OrigRip));
       return ExitActionResume;
     }
 
