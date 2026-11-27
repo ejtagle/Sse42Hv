@@ -139,6 +139,7 @@ Vm86SegBase (
 
 STATIC UINT32  mVm86HaltCount;
 STATIC UINT32  mVm86HaltWakeCount;
+STATIC UINT32  mVm86IntrDeliveries;
 STATIC UINT32  mVm86StringIoCount;
 
 //------------------------------------------------------------------------------
@@ -2331,6 +2332,7 @@ HandleException (
 STATIC UINT32  mIntrQueue[SSE42HV_MAX_VCPU][SSE42HV_INTR_QUEUE_DEPTH];
 STATIC UINT32  mIntrHead[SSE42HV_MAX_VCPU];
 STATIC UINT32  mIntrTail[SSE42HV_MAX_VCPU];
+STATIC UINT32  mIntrDropped[SSE42HV_MAX_VCPU];
 
 STATIC
 BOOLEAN
@@ -2340,16 +2342,42 @@ VmxQueueInterrupt (
   )
 {
   UINT32  Tail;
+  UINT32  i;
 
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
     return FALSE;
   }
   Tail = mIntrTail[CpuIndex];
+  //
+  // Coalesce an identical pending vector.  A level/edge LAPIC source whose
+  // interrupt is still queued (the timer is the common one) does not need a
+  // second slot: the guest will take the vector once and the device is
+  // serviced, so a duplicate only fills the ring and evicts a different
+  // interrupt.
+  //
+  for (i = mIntrHead[CpuIndex]; i != Tail; i = (i + 1) % SSE42HV_INTR_QUEUE_DEPTH) {
+    if ((mIntrQueue[CpuIndex][i] & 0xFF) == (Info & 0xFF)) {
+      return TRUE;
+    }
+  }
   if ((Tail + 1) % SSE42HV_INTR_QUEUE_DEPTH == mIntrHead[CpuIndex]) {
-    #if SSE42HV_TRACE_EXITS
-    DEBUG ((DEBUG_WARN, "[Sse42Hv] interrupt queue full on cpu%lu\n", (UINT64)CpuIndex));
-    #endif
-    return FALSE;
+    //
+    // Full: drop the OLDEST entry and keep the new one.  The previous shape
+    // dropped the INCOMING vector, which is the one that was just ACKed at the
+    // LAPIC (ACK_INTR_ON_EXIT) and can never be re-presented without an EOI -
+    // so a full ring lost the newest interrupt permanently.  Either way
+    // something is lost; count it, and report the first few and then every
+    // 256th so the loss is visible in a log that otherwise looks healthy.
+    //
+    mIntrHead[CpuIndex] = (mIntrHead[CpuIndex] + 1) % SSE42HV_INTR_QUEUE_DEPTH;
+    mIntrDropped[CpuIndex]++;
+    if (mIntrDropped[CpuIndex] <= 4 || (mIntrDropped[CpuIndex] % 256) == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] interrupt queue full on cpu%lu - dropped oldest "
+              "(%lu dropped, new vector 0x%x)\n",
+              (UINT64)CpuIndex, (UINT64)mIntrDropped[CpuIndex],
+              (UINT32)(Info & 0xFF)));
+    }
   }
   mIntrQueue[CpuIndex][Tail] = Info;
   mIntrTail[CpuIndex] = (Tail + 1) % SSE42HV_INTR_QUEUE_DEPTH;
@@ -2402,7 +2430,7 @@ VmxSetInterruptWindowExiting (
 
 /**
   TRUE when the guest is in a state that can accept an injected external
-  interrupt: not blocked by STI/MOV SS/SMI and RFLAGS.IF set.
+  interrupt: not blocked by STI/MOV SS/SMI and its interrupt-enable flag set.
 **/
 STATIC
 BOOLEAN
@@ -2422,7 +2450,155 @@ GuestCanAcceptInterrupt (
   if (VmxRead (VMCS_GUEST_RFLAGS, &Rflags) != EFI_SUCCESS) {
     return FALSE;
   }
-  if ((Rflags & 0x200) == 0) {                  // IF=0: guest masked it
+  if ((Rflags & BIT17) != 0) {                  // RFLAGS.VM: a VM86 guest
+    //
+    // With CR4.VME the guest's CLI/STI/POPF/IRET act on VIF (RFLAGS bit 19),
+    // not IF (bit 9): an STI in the thunk leaves RFLAGS at 0x20002 - IF=0 -
+    // and sets VIF.  Testing IF alone therefore rejected every interrupt for
+    // the whole thunk, which is how the depth-8 ring below filled up and
+    // dropped the newest vectors.  IF=1 implies VIF under VME, so accepting
+    // either is the architectural test.  VIP (bit 20) means a virtual
+    // interrupt is already pending at the V86 monitor, in which case the CPU
+    // would not take another one yet.
+    //
+    if ((Rflags & BIT20) != 0) {
+      return FALSE;
+    }
+    return (BOOLEAN)((Rflags & (BIT9 | BIT19)) != 0);
+  }
+  if ((Rflags & BIT9) == 0) {                   // IF=0: guest masked it
+    return FALSE;
+  }
+  return TRUE;
+}
+
+/**
+  Deliver a hardware interrupt to a VM86 guest the way real-mode vectoring does:
+  push FLAGS/CS/IP on the 16-bit stack and enter the handler through the IVT.
+
+  The VM-entry interruption-information path cannot be used here.  A hardware
+  interrupt delivered to a VM86 guest is taken through the IDT even when
+  CR4.VME redirects the guest's *software* INT n through the IVT, and this
+  guest's IDTR is pinned to base 0 / limit 0xFFFF (the real-mode IVT), so the
+  "gate descriptor" is four bytes of IVT followed by unrelated low memory:
+  delivery fails with "gate descriptor is not valid" and the interrupt is lost.
+  KVM solves the same problem with kvm_inject_realmode_interrupt(); this is
+  that emulation, using the VME flag rules of the CPU's own V86 redirection
+  (Bochs v86_redirect_interrupt, SDM Vol. 3C 20.3):
+
+    * the pushed flags image shows IOPL=3 and IF = the guest's VIF;
+    * the live flags lose VIF, TF and RF, so the handler starts with interrupts
+      masked; IRET maps the stacked IF back into VIF, and the handler's STI
+      sets VIF again.
+
+  @retval TRUE  the frame was pushed and CS:IP now points at the IVT handler.
+**/
+STATIC
+BOOLEAN
+EmulateVm86HardwareInterrupt (
+  IN UINT8  Vector
+  )
+{
+  UINTN    SsBase = 0;
+  UINTN    Sp;
+  UINT64   Rflags = 0;
+  UINT64   Flags;
+  UINT64   NewRflags;
+  UINT64   CsVal;
+  UINT64   Linear;
+  UINT16   Ip;
+  UINT32   Value32;
+  UINT8    Iv[4];
+
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
+      EFI_ERROR (VmxRead (VMCS_GUEST_RFLAGS, &Rflags))) {
+    return FALSE;
+  }
+  Sp = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
+  if (Sp < 6) {
+    return FALSE;
+  }
+  //
+  // The real-mode vector: 4 bytes at vector * 4 (offset, then segment).
+  //
+  if (EFI_ERROR (EmulatorReadGuestMemory ((UINT64)Vector * 4, Iv, sizeof (Iv)))) {
+    return FALSE;
+  }
+  Ip    = (UINT16)(Iv[0] | (Iv[1] << 8));
+  CsVal = (UINT64)(Iv[2] | (Iv[3] << 8));
+
+  Flags = (Rflags & ~(UINT64)(BIT12 | BIT13)) | (UINT64)(BIT12 | BIT13 | BIT1);
+  if ((Rflags & BIT19) != 0) {
+    Flags |= BIT9;                  // VIF becomes the stacked IF
+  } else {
+    Flags &= ~(UINT64)BIT9;
+  }
+
+  Linear = (UINT64)SsBase + Sp;
+  Value32 = (UINT32)Ip;
+  if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 2, &Value32, 2))) {
+    return FALSE;
+  }
+  Value32 = (UINT32)CsVal;
+  if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 4, &Value32, 2))) {
+    return FALSE;
+  }
+  Value32 = (UINT32)Flags;
+  if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 6, &Value32, 2))) {
+    return FALSE;
+  }
+
+  NewRflags = (Rflags & ~(UINT64)(BIT8 | BIT9 | BIT16 | BIT19)) | (UINT64)BIT1;
+  gGuestCurrent->OrigRsp = (gGuestCurrent->OrigRsp & ~0xFFFFull) |
+                           (UINT64)((Sp - 6) & 0xFFFF);
+  gGuestCurrent->OrigRflags = NewRflags;
+  X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
+  (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
+  (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)NewRflags);
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CS_SELECTOR, (UINTN)CsVal)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)(CsVal << 4))) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x00F3))) {
+    return FALSE;
+  }
+  (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)Ip);
+
+  mVm86IntrDeliveries++;
+  if (mVm86IntrDeliveries <= 8 || (mVm86IntrDeliveries % 500) == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: delivering vector 0x%x via the IVT "
+            "(ip=0x%x cs=0x%x rsp=0x%lx, %lu delivered)\n",
+            (UINT32)Vector, (UINT32)Ip, (UINT32)CsVal,
+            (UINT64)((Sp - 6) & 0xFFFF), (UINT64)mVm86IntrDeliveries));
+  }
+  return TRUE;
+}
+
+/**
+  Pop the oldest queued interrupt and deliver it to a VM86 guest by emulation.
+  The vector is removed first: if the delivery cannot be completed (a bad guest
+  stack or vector, which should not happen) retrying it forever would stall the
+  guest, so it is counted as lost instead.
+**/
+STATIC
+BOOLEAN
+Vm86DeliverPendingInterrupt (
+  IN UINT32  CpuIndex
+  )
+{
+  UINT32  PendingInfo;
+
+  if (!VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
+    return FALSE;
+  }
+  VmxPopInterrupt (CpuIndex);
+  if (!EmulateVm86HardwareInterrupt ((UINT8)(PendingInfo & 0xFF))) {
+    mIntrDropped[CpuIndex]++;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: could not deliver vector 0x%x "
+            "(%lu interrupts lost on cpu%lu)\n",
+            (UINT32)(PendingInfo & 0xFF), (UINT64)mIntrDropped[CpuIndex],
+            (UINT64)CpuIndex));
     return FALSE;
   }
   return TRUE;
@@ -2436,6 +2612,7 @@ HandleExternalInterrupt (
 {
   UINTN    ExitIntrInfo;
   UINTN    CpuIndex;
+  UINT32   Remaining;
 
   CpuIndex = VmxGetCurrentCpuIndex ();
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
@@ -2448,6 +2625,31 @@ HandleExternalInterrupt (
     DEBUG ((DEBUG_INFO, "[Sse42Hv] ext-intr raw info=0x%lx (valid=%u vector=%u)\n",
             (UINT64)ExitIntrInfo, (UINT64)((ExitIntrInfo >> 31) & 1), (UINT64)(ExitIntrInfo & 0xFF)));
 #endif
+    return ExitActionResume;
+  }
+
+  //
+  // A VM86 guest cannot be given an injected interrupt: delivery would use the
+  // IDT, which is pinned to the real-mode IVT (see
+  // EmulateVm86HardwareInterrupt).  Queue the vector and deliver the OLDEST
+  // one by emulation once the guest can take an interrupt.  Queueing first also
+  // gives the "woke from HLT but interrupts are still masked" case the right
+  // shape: the vector stays pending while the guest continues after the HLT.
+  //
+  if (gVmxContext[CpuIndex].GuestVm86Mode) {
+    VmxQueueInterrupt (CpuIndex, (UINT32)ExitIntrInfo);
+    if (GuestCanAcceptInterrupt () && Vm86DeliverPendingInterrupt (CpuIndex)) {
+      //
+      // The frame and CS:IP are written straight into the VMCS by the
+      // emulation; nothing is injected, so the entry-interrupt-information
+      // field is left 0 by the dispatcher's tail.
+      //
+      if (!VmxPeekInterrupt (CpuIndex, &Remaining)) {
+        VmxSetInterruptWindowExiting (FALSE);
+      }
+      return ExitActionResume;
+    }
+    VmxSetInterruptWindowExiting (TRUE);
     return ExitActionResume;
   }
 
@@ -2476,11 +2678,8 @@ HandleExternalInterrupt (
   //
   // Not deliverable yet: remember it and ask to be woken when the guest becomes
   // interruptible.  The queue is a per-CPU depth-8 ring (SSE42HV_INTR_QUEUE_DEPTH);
-  // VmxQueueInterrupt returns FALSE when the ring is full, dropping the INCOMING
-  // (newest) vector.  That newest vector was already ACKed by ACK_INTR_ON_EXIT
-  // (it now sits in the LAPIC ISR), so it will NOT be re-presented until an EOI
-  // - which never arrives for a dropped interrupt.  Overflow is rare (the window
-  // exit drains the ring promptly), but the loss is real rather than re-raisable.
+  // VmxQueueInterrupt coalesces a duplicate vector and, when the ring is full,
+  // drops the OLDEST entry (and counts it) instead of the incoming one.
   //
   VmxQueueInterrupt (CpuIndex, (UINT32)ExitIntrInfo);
   mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
@@ -2513,6 +2712,13 @@ HandleInterruptWindow (
             (UINT64)PendingInfo, (UINT64)((PendingInfo >> 31) & 1)));
 #endif
     if (GuestCanAcceptInterrupt ()) {
+      if (gVmxContext[CpuIndex].GuestVm86Mode) {
+        (VOID)Vm86DeliverPendingInterrupt (CpuIndex);
+        if (!VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
+          VmxSetInterruptWindowExiting (FALSE);
+        }
+        return ExitActionResume;
+      }
       mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, PendingInfo & 0x80000FFF);
       VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
@@ -2561,6 +2767,21 @@ VmxExitAccount (
   for (i = 0; i < 64; i++) {
     if (mExitCounts[i] != 0) {
       DEBUG ((DEBUG_INFO, " %u=%lu", (UINT32)i, (UINT64)mExitCounts[i]));
+    }
+  }
+  //
+  // Interrupts the delivery path had to give up on (a full queue, or a frame
+  // that could not be pushed).  Zero is the healthy value; a non-zero one here
+  // means a vector was lost, which is otherwise invisible.
+  //
+  {
+    UINT64  Dropped = 0;
+
+    for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+      Dropped += mIntrDropped[i];
+    }
+    if (Dropped != 0) {
+      DEBUG ((DEBUG_INFO, " intr-drop=%lu", Dropped));
     }
   }
   DEBUG ((DEBUG_INFO, "\n"));
