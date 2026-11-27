@@ -201,6 +201,39 @@ HandleVm86Privileged (
   }
 
   //
+  // POPF / POPFD: with IOPL=0 in VM86 this raises #GP, and the firmware's
+  // real-mode teardown ends with POPFD (Bochs: "POPFD: #GP(0) in v8086 mode").
+  // Emulate the VM86 semantics: pop 2 bytes (POPF) or 4 (POPFD, 66 prefix),
+  // apply the flags a VM86 guest is allowed to change, keep IOPL/VM/IF (and
+  // VIF/VIP), and fix up SP.
+  //
+  if ((B0 == 0x9D) || ((B0 == 0x66) && (B1 == 0x9D))) {
+    UINTN   InsnLen = (B0 == 0x66) ? 2 : 1;
+    UINTN   Size    = (B0 == 0x66) ? 4 : 2;
+    UINTN   SsBase  = 0;
+    UINTN   Sp      = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
+    UINT32  Popped  = 0;
+    UINT64  Keep    = (UINT64)(BIT9 | BIT12 | BIT13 | BIT17 | BIT19 | BIT20);
+    UINT64  Allowed = (UINT64)(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT8 |
+                               BIT10 | BIT11 | BIT14 | BIT16 | BIT18 | BIT21);
+
+    if (Sp + Size > 0x10000) {
+      return FALSE;
+    }
+    if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
+        EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase + Sp, &Popped, Size))) {
+      return FALSE;
+    }
+    gGuestCurrent->OrigRflags =
+      (gGuestCurrent->OrigRflags & Keep) | ((UINT64)Popped & Allowed);
+    X86SetGpr64 (REG_RSP,
+                 (gGuestCurrent->OrigRsp & ~0xFFFFull) |
+                 (UINT64)((Sp + Size) & 0xFFFF));
+    VmxWrite (VMCS_GUEST_RIP, Rip + InsnLen);
+    return TRUE;
+  }
+
+  //
   // CLI / STI: privileged at IOPL 0, so VM86 raises #GP.  The stub only uses
   // them to mask interrupts around its GDT/CR0 work, so advancing RIP is the
   // behaviour it expects.  (With CR4.VME the CPU virtualises them for us.)
