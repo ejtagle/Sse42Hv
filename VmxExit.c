@@ -1104,6 +1104,28 @@ HandleException (
                 (UINT64)(CsBase + gGuestCurrent->OrigRip), (UINT64)SkipLen,
                 (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
                 (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
+        {
+          UINTN  Rfl = 0;
+          UINTN  Cr0 = 0;
+          UINTN  Cr4 = 0;
+          UINTN  CsLim = 0;
+          UINTN  CsAr = 0;
+          UINTN  Cpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+
+          (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Rfl);
+          (VOID)VmxRead (VMCS_GUEST_CR0, &Cr0);
+          (VOID)VmxRead (VMCS_GUEST_CR4, &Cr4);
+          (VOID)VmxRead (VMCS_GUEST_CS_LIMIT, &CsLim);
+          (VOID)VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr);
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv]   err=0x%lx rflags=0x%lx cr0=0x%lx cr4=0x%lx "
+                  "cs.lim=0x%lx cs.ar=0x%lx vm86=%u efer=0x%lx rsp=0x%lx\n",
+                  (UINT64)(ExitIntrInfo & 0xFFFF), (UINT64)Rfl, (UINT64)Cr0,
+                  (UINT64)Cr4, (UINT64)CsLim, (UINT64)CsAr,
+                  (UINT32)(gVmxContext[Cpu].GuestVm86Mode ? 1 : 0),
+                  (UINT64)gVmxContext[Cpu].GuestEfer,
+                  (UINT64)gGuestCurrent->OrigRsp));
+        }
       }
       gGuestCurrent->OrigRip += SkipLen;
       //
