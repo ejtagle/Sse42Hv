@@ -49,6 +49,17 @@ STATIC EFI_GUID  mInitrdMediaGuid = LINUX_EFI_INITRD_MEDIA_GUID;
 STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 memblock=debug intremap=off";
 
 //
+// EFI_LOADED_IMAGE_PROTOCOL.LoadOptions is CHAR16* per the UEFI spec, and the
+// Linux EFI stub decodes it as UCS-2 (efi_convert_cmdline() reads 16-bit
+// characters).  Handing it the CHAR8 command line above makes it consume two
+// ASCII bytes per character, so the kernel receives a garbled command line and
+// never enables the early console/console it was told about - the observed
+// "kernel runs but prints nothing" on the Clover path, where the bzImage has
+// to boot through its EFI stub.  Keep a UCS-2 copy for that handoff.
+//
+STATIC CHAR16  mCmdLineUcs2[sizeof (mCmdLine)];
+
+//
 // 64-bit -> 32-bit protected mode transition and jump (BootProtocolAsm.S).
 //
 VOID
@@ -110,6 +121,29 @@ SerialHex (
   }
   Buffer[18] = 0;
   Serial (Buffer);
+}
+
+/**
+  Copy an ASCII string into a UCS-2 buffer (the encoding UEFI expects for
+  LoadOptions).  Always NUL-terminates when DestChars > 0.
+**/
+STATIC
+VOID
+AsciiToUcs2 (
+  OUT CHAR16       *Dest,
+  IN  CONST CHAR8  *Src,
+  IN  UINTN         DestChars
+  )
+{
+  UINTN  Index;
+
+  if ((Dest == NULL) || (DestChars == 0)) {
+    return;
+  }
+  for (Index = 0; (Index + 1 < DestChars) && (Src[Index] != 0); Index++) {
+    Dest[Index] = (CHAR16)(UINT8)Src[Index];
+  }
+  Dest[Index] = 0;
 }
 
 /**
@@ -642,7 +676,11 @@ BootBzImage (
     Addr = (i == 0) ? BootParamsPhys : ((i == 1) ? CmdLinePhys : StackPhys);
     Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, 1, &Addr);
     if (EFI_ERROR (Status)) {
-      Serial ("[SELFTEST] bzImage: low page allocation failed\r\n");
+      Serial ("[SELFTEST] bzImage: low page allocation failed at ");
+      SerialHex ((UINT64)Addr);
+      Serial (" status=");
+      SerialHex ((UINT64)Status);
+      Serial ("\r\n");
       return FALSE;
     }
   }
@@ -836,7 +874,12 @@ BootKernelNow (
 
   //
   // Hand the kernel its command line.  The EFI stub reads LoadOptions when
-  // LoadOptionsSize is non-zero.
+  // LoadOptionsSize is non-zero; LoadOptions is CHAR16* (UCS-2), NOT the ASCII
+  // string the boot protocol's cmd_line_ptr takes, so convert it here.  Passing
+  // the CHAR8 buffer made the stub decode pairs of ASCII bytes and the kernel
+  // came up without its console/earlyprintk options (the Clover path, where
+  // the low-page allocation below fails and the bzImage boots through the
+  // stub).
   //
   if (!EFI_ERROR (gBS->HandleProtocol (
                          ImageHandle,
@@ -844,8 +887,14 @@ BootKernelNow (
                          (VOID **)&Loaded
                          )))
   {
-    Loaded->LoadOptions     = mCmdLine;
-    Loaded->LoadOptionsSize = (UINT32)(sizeof (mCmdLine) - 1);
+    AsciiToUcs2 (mCmdLineUcs2, mCmdLine, ARRAY_SIZE (mCmdLineUcs2));
+    Loaded->LoadOptions     = mCmdLineUcs2;
+    Loaded->LoadOptionsSize = (UINT32)((AsciiStrLen (mCmdLine) + 1) * sizeof (CHAR16));
+    Serial ("[SELFTEST] kernel LoadOptions (UCS-2, ");
+    SerialHex ((UINT64)Loaded->LoadOptionsSize);
+    Serial (" B) -> ");
+    Serial (mCmdLine);
+    Serial ("\r\n");
   }
 
   InstallInitrd ();
