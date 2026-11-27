@@ -163,6 +163,44 @@ HandleVm86Privileged (
   B0  = *(volatile UINT8 *)(UINTN)Lin;
   B1  = *(volatile UINT8 *)(UINTN)(Lin + 1);
   //
+  // RDMSR / WRMSR: privileged at CPL3, so a VM86 guest raises #GP on them.
+  // The firmware's long-mode -> real-mode teardown does exactly this pair
+  // right after clearing CR0.PE (CloverEFI's thunk at CS:0xD1 is
+  // RDMSR EFER / AND AH,0xFE / WRMSR EFER), which is legal in real mode and
+  // fatal in VM86.  Emulate both for MSR 0xC0000080 (EFER) using the guest's
+  // EFER shadow - which is 0 while the guest is in VM86, i.e. LME|LMA are
+  // already clear, so the firmware's "clear LME" is already satisfied.  Any
+  // other MSR keeps its #GP (return FALSE).
+  //
+  if ((B0 == 0x0F) && (B1 == 0x32)) {              // RDMSR
+    if ((X86GetGpr64 (REG_RCX) & 0xFFFFFFFFull) == (UINT64)MSR_IA32_EFER) {
+      UINT64  Efer = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestEfer;
+
+      X86SetGpr64 (REG_RAX, Efer & 0xFFFFFFFFull);
+      X86SetGpr64 (REG_RDX, (Efer >> 32) & 0xFFFFFFFFull);
+      VmxWrite (VMCS_GUEST_RIP, Rip + 2);
+      return TRUE;
+    }
+    return FALSE;
+  }
+  if ((B0 == 0x0F) && (B1 == 0x30)) {              // WRMSR
+    if ((X86GetGpr64 (REG_RCX) & 0xFFFFFFFFull) == (UINT64)MSR_IA32_EFER) {
+      UINT64  Value = ((X86GetGpr64 (REG_RDX) & 0xFFFFFFFFull) << 32)
+                    | (X86GetGpr64 (REG_RAX) & 0xFFFFFFFFull);
+
+      //
+      // LME/LMA cannot be set from a VM86 guest: the CPU is still in long mode
+      // in VMX root, and the thunk is clearing them anyway.
+      //
+      Value &= ~(UINT64)(BIT8 | BIT10);
+      VmxSetGuestEfer (&gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU], Value);
+      VmxWrite (VMCS_GUEST_RIP, Rip + 2);
+      return TRUE;
+    }
+    return FALSE;
+  }
+
+  //
   // CLI / STI: privileged at IOPL 0, so VM86 raises #GP.  The stub only uses
   // them to mask interrupts around its GDT/CR0 work, so advancing RIP is the
   // behaviour it expects.  (With CR4.VME the CPU virtualises them for us.)
@@ -2052,6 +2090,7 @@ VmxEnterVm86RealMode (
 
   GuestCr0 = (Ctx->Vm86SavedCr0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
   GuestCr0 &= ~((UINT64)(CR0_CD | CR0_NW));
+  //
   GuestCr4 = (Ctx->Vm86SavedCr4 | Cr4Fixed0 | BIT5 | BIT0) & Cr4Fixed1;  // PAE|VME
 
   //
