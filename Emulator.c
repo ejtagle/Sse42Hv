@@ -1444,8 +1444,9 @@ EmuPextrd (
 // imm8[5:4] = polarity (positive / negative / masked positive / masked negative)
 // imm8[6]   = output select (LSB/MSB index for *I; raw/expanded mask for *M)
 //
-// We implement the unsigned-byte form (imm8[1:0]=00); word forms (imm8[0]=1)
-// are rejected with #UD.  The result bit j indexes the SOURCE operand B.
+// All four data formats are implemented (imm8[1:0]): byte/word by imm8[0] and
+// signed/unsigned by imm8[1] (1 = signed, per the SDM).  The result bit j
+// indexes the SOURCE operand B.
 // ===========================================================================
 STATIC
 VOID
@@ -1459,7 +1460,7 @@ PcmpxstrCompute (
   )
 {
   UINTN    Width    = (Imm & 0x1) ? 2 : 1;    // imm8[0] = 1 -> 16-bit lanes
-  BOOLEAN  Signed   = (Imm & 0x2) == 0;       // imm8[1] = 0 -> signed data
+  BOOLEAN  Signed   = (Imm & 0x2) != 0;       // imm8[1] = 1 -> signed data
   UINTN    MaxLanes = 16 / Width;
   UINTN    LanesA;
   UINTN    LanesB;
@@ -1506,7 +1507,7 @@ PcmpxstrCompute (
         }
       }
       break;
-    case 1:   // ranges: B[j] within any [A[2k], A[2k+1]]; signed when imm8[1]=0
+    case 1:   // ranges: B[j] within any [A[2k], A[2k+1]]; signed when imm8[1]=1
       for (UINTN k = 0; k + 1 < LanesA; k += 2) {
         INT16  Lo = LANECMP (LANE (A, k));
         INT16  Hi = LANECMP (LANE (A, k + 1));
@@ -1569,6 +1570,8 @@ EmuPcmpxstr (
   UINT16  IntRes1, Valid;
   UINT8   Opcode = In->Opcode;
   BOOLEAN ExplicitLength;
+  UINTN   Width;
+  UINTN   MaxLanes;
 
   if (!In->Legacy.Has66 || In->Map != 4) {
     return EFI_UNSUPPORTED;
@@ -1580,6 +1583,8 @@ EmuPcmpxstr (
   ExplicitLength = (Opcode == 0x60) || (Opcode == 0x61);
 
   Imm = (UINT8)In->Imm;
+  Width    = (Imm & 0x1) ? 2 : 1;            // imm8[0] = 1 -> 16-bit lanes
+  MaxLanes = 16 / Width;
   //
   // Both the byte and the word forms are implemented (imm8[0]), as are the
   // signed and unsigned comparisons (imm8[1]); PcmpxstrCompute switches on them.
@@ -1602,8 +1607,6 @@ EmuPcmpxstr (
   if (Opcode == 0x60 || Opcode == 0x62) {
     UINT8  Out[16];
     if ((Imm >> 6) & 1) {
-      UINTN  Width = (Imm & 0x1) ? 2 : 1;
-
       for (UINTN j = 0; j < 16; j++) {
         Out[j] = 0x00;
       }
@@ -1611,7 +1614,7 @@ EmuPcmpxstr (
       // Expanded mask: one lane-width field per element, 0xFF/0xFFFF for a set
       // bit and 0 otherwise (imm8[0] selects the element size).
       //
-      for (UINTN j = 0; j < 16 / Width; j++) {
+      for (UINTN j = 0; j < MaxLanes; j++) {
         UINT8  Fill = (IntRes1 & (1u << j)) ? 0xFF : 0x00;
         for (UINTN b = 0; b < Width; b++) {
           Out[j * Width + b] = Fill;
@@ -1628,7 +1631,11 @@ EmuPcmpxstr (
   } else {
     UINT32  Index;
     if (IntRes1 == 0) {
-      Index = 16;
+      //
+      // SDM: "If no bits are set in IntRes2, ECX is set to 16 (8)" - i.e. the
+      // lane count of the selected element size, not always 16.
+      //
+      Index = (UINT32)MaxLanes;
     } else if ((Imm >> 6) & 1) {
       // most significant set bit
       Index = 15;
@@ -1642,14 +1649,15 @@ EmuPcmpxstr (
   }
 
   //
-  // RFLAGS per SDM: CF = (IntRes2 != 0); ZF = B shorter than 16 (null / explicit
-  // count < 16); SF = A shorter than 16; OF = IntRes2[0]; AF/PF = 0.
+  // RFLAGS per SDM: CF = (IntRes2 != 0); ZF = B shorter than the full operand
+  // (16 bytes / 8 words, null for the *I forms or the explicit count for the *E
+  // forms); SF = A shorter than the full operand; OF = IntRes2[0]; AF/PF = 0.
   //
   gGuestCurrent->OrigRflags &= ~(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT11);
   if (IntRes1 != 0) {
     gGuestCurrent->OrigRflags |= BIT0;   // CF = match found
   }
-  if (Valid != 0xFFFF) {
+  if (Valid < MaxLanes) {
     gGuestCurrent->OrigRflags |= BIT6;   // ZF = B has a null / short
   }
   if ((IntRes1 & 1) != 0) {
@@ -1657,18 +1665,23 @@ EmuPcmpxstr (
   }
   {
     //
-    // SF = A is shorter than 16 (explicit EAX for the *E forms, null scan for
-    // the *I forms).
+    // SF = A is shorter than the full operand: 16 byte lanes or 8 word lanes.
+    // The implicit form must scan whole lanes, not bytes - word data such as
+    // L"AB" has a zero high byte in every lane but is not null-terminated.
     //
     BOOLEAN  Ashort;
     if (ExplicitLength) {
-      Ashort = (X86GetGpr32 (REG_RAX) < 16);
+      Ashort = (X86GetGpr32 (REG_RAX) < MaxLanes);
     } else {
       UINTN  i;
-      for (i = 0; i < 16; i++) {
-        if (A[i] == 0) break;
+      for (i = 0; i < MaxLanes; i++) {
+        UINT16  Lane = (UINT16)((Width == 1)
+                                  ? (UINT16)A[i]
+                                  : (UINT16)((UINT16)A[2 * i] |
+                                             ((UINT16)A[2 * i + 1] << 8)));
+        if (Lane == 0) break;
       }
-      Ashort = (i < 16);
+      Ashort = (i < MaxLanes);
     }
     if (Ashort) {
       gGuestCurrent->OrigRflags |= BIT7; // SF

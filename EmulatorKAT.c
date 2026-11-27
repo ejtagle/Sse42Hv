@@ -7,7 +7,7 @@
   expected byte patterns into EmulatorKAT.h.  This file drives each
   KAT through EmulatorEmulateStream() and prints PASS/FAIL.
 
-  Coverage (30 KATs across 14 handlers):
+  Coverage (40 KATs):
     POPCNT         4 KATs  (r32/rm32 zero, allset, partial; r64/rm64)
     CRC32          3 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word - added v0.24.1)
     PCMPEQQ        1 KAT   (reg-reg, mixed eq/neq)
@@ -17,7 +17,7 @@
     PBLENDW        1 KAT   (imm8=0x55)
     PINSRD         1 KAT   (lane 1)
     PEXTRD         1 KAT   (lane 2)
-    PCMPISTRI      1 KAT   (equal-any, imm8=0, implicit length)
+    PCMPISTRI      8 KATs  (byte/word, signed/unsigned, ranges/equal-any/equal-ordered)
     PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length - added v0.24.1)
     PCMPISTRM      1 KAT   (equal-any, imm8=0x40 bitmask)
     AESENC         1 KAT   (FIPS-197 vector)
@@ -986,12 +986,27 @@ KatPcmpistriMore (
   UINT8       ByteB[16] = { 0x01, 0x05, 0x00, 0,0,0,0,0,0,0,0,0,0,0,0,0 };
   UINT8       OrdA[16]  = { 0x41,0x00, 0x42,0x00, 0x00,0x00, 0,0,0,0,0,0,0,0,0,0 };
   UINT8       OrdB[16]  = { 0x58,0x00, 0x41,0x00, 0x42,0x00, 0x00,0x00, 0,0,0,0,0,0,0,0 };
+  UINT8       SignA[16] = { 0xF0, 0x10, 0x00, 0,0,0,0,0,0,0,0,0,0,0,0,0 };
+  UINT8       SignB[16] = { 0xFF, 0x0F, 0x00, 0,0,0,0,0,0,0,0,0,0,0,0,0 };
+  UINT8       FullA[16] = {
+    0x41,0x00, 0x42,0x00, 0x43,0x00, 0x44,0x00,
+    0x45,0x00, 0x46,0x00, 0x47,0x00, 0x48,0x00,
+  };
+  UINT8       FullB[16] = {
+    0x41,0x00, 0x5A,0x00, 0x43,0x00, 0x44,0x00,
+    0x45,0x00, 0x46,0x00, 0x47,0x00, 0x48,0x00,
+  };
+  UINT8       NoA[16]   = { 0x01,0x00, 0x00,0x00, 0,0,0,0,0,0,0,0,0,0,0,0 };
+  UINT8       NoB[16]   = { 0x02,0x00, 0x00,0x00, 0,0,0,0,0,0,0,0,0,0,0,0 };
   UINT32      Rcx;
 
   //
   // Word, signed, ranges: A = { -7, +10 } (one range), B = { +1, +20 }.
   // +1 is inside [-7, +10], +20 is not, so ECX = 0.  With the old unsigned
   // byte view -7 would read as 0xF9 = 249 and the range would be empty.
+  // imm8=0x07 is the SDM signed-word encoding; 0x05 (what this vector used to
+  // carry) is *unsigned* words, which is why the pre-fix suite passed while
+  // testing the opposite convention.
   //
   KAT_BEGIN ();
   X86SetXmm (0, WordA);
@@ -1006,6 +1021,7 @@ KatPcmpistriMore (
 
   //
   // Byte, signed, ranges: A = { -2, +2 }, B = { +1, +5 }: ECX = 0.
+  // imm8=0x06 is signed bytes (0x04 would be unsigned).
   //
   KAT_BEGIN ();
   X86SetXmm (0, ByteA);
@@ -1032,6 +1048,66 @@ KatPcmpistriMore (
     return;
   }
   KAT_PASS (PCMPISTRI_word_eqordered);
+
+  //
+  // Byte, signed, range across the sign boundary: A = { -16, +16 } and
+  // B = { -1, +15 }.  Signed, both source lanes are inside [-16,+16], so
+  // IntRes1 = 0b11 -> ECX = 0 and CF = 1.  Read as unsigned the interval is
+  // [240,16] (empty) and nothing matches -> ECX = 16, CF = 0.  This is the
+  // vector that actively discriminates the two ordering conventions.
+  //
+  KAT_BEGIN ();
+  X86SetXmm (0, SignA);
+  X86SetXmm (1, SignB);
+  KAT_RUN (PCMPISTRI_byte_ranges_signboundary);
+  Rcx = X86GetGpr32 (REG_RCX);
+  if ((Rcx != 0) || ((gGuestCurrent->OrigRflags & BIT0) == 0)) {
+    KAT_FAIL (PCMPISTRI_byte_ranges_signboundary,
+              "rcx=0x%x cf=%u expected 0/1",
+              Rcx, (UINT32)((gGuestCurrent->OrigRflags & BIT0) != 0));
+    return;
+  }
+  KAT_PASS (PCMPISTRI_byte_ranges_signboundary);
+
+  //
+  // Word, full length: both operands hold 8 non-null word lanes.  SDM sets ZF
+  // when B is shorter than 8 *words* (not 16) and SF when A is, so both must be
+  // clear here; B[0]='A' matches A[0], so ECX = 0.  The old code compared the
+  // lane count against 16, so it set ZF on every word-form result, and its SF
+  // scan looked for a zero *byte*, which every ASCII word lane has.
+  //
+  KAT_BEGIN ();
+  X86SetXmm (0, FullA);
+  X86SetXmm (1, FullB);
+  KAT_RUN (PCMPISTRI_word_full_len);
+  Rcx = X86GetGpr32 (REG_RCX);
+  if ((Rcx != 0) ||
+      ((gGuestCurrent->OrigRflags & BIT6) != 0) ||
+      ((gGuestCurrent->OrigRflags & BIT7) != 0)) {
+    KAT_FAIL (PCMPISTRI_word_full_len,
+              "rcx=0x%x zf=%u sf=%u expected 0/0/0",
+              Rcx, (UINT32)((gGuestCurrent->OrigRflags & BIT6) != 0),
+              (UINT32)((gGuestCurrent->OrigRflags & BIT7) != 0));
+    return;
+  }
+  KAT_PASS (PCMPISTRI_word_full_len);
+
+  //
+  // Word, no match: SDM sets ECX to 8 (the word lane count) when IntRes2 is
+  // zero, not to 16.  A = { 1 }, B = { 2 } under word equal-any.
+  //
+  KAT_BEGIN ();
+  X86SetXmm (0, NoA);
+  X86SetXmm (1, NoB);
+  KAT_RUN (PCMPISTRI_word_nomatch_idx);
+  Rcx = X86GetGpr32 (REG_RCX);
+  if ((Rcx != 8) || ((gGuestCurrent->OrigRflags & BIT0) != 0)) {
+    KAT_FAIL (PCMPISTRI_word_nomatch_idx,
+              "rcx=0x%x cf=%u expected 8/0",
+              Rcx, (UINT32)((gGuestCurrent->OrigRflags & BIT0) != 0));
+    return;
+  }
+  KAT_PASS (PCMPISTRI_word_nomatch_idx);
 }
 
 STATIC
@@ -1113,7 +1189,7 @@ EmulatorKAT (
   VOID
   )
 {
-  DEBUG ((DEBUG_INFO, "[KAT] === Emulator KAT harness begin (37 entries) ===\n"));
+  DEBUG ((DEBUG_INFO, "[KAT] === Emulator KAT harness begin ===\n"));
 
   KatPopcnt32_EAX_EBX_partial ();
   KatPopcnt64_RAX_RBX ();
@@ -1152,7 +1228,7 @@ EmulatorKAT (
   KatPcmpestri ();
 
   DEBUG ((DEBUG_INFO,
-          "[KAT] === Summary: %d passed, %d failed (of 30) ===\n",
+          "[KAT] === Summary: %d passed, %d failed ===\n",
           (UINT32)mKatPass, (UINT32)mKatFail));
   if (mKatFail != 0) {
     DEBUG ((DEBUG_ERROR,

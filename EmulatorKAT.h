@@ -97,13 +97,26 @@ STATIC CONST UINT8  mKatInsn_MOVBE_store32[] = { 0x0F, 0x38, 0xF1, 0x03 };
 STATIC CONST UINT8  mKatInsn_PCMPISTRI_equal_any[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x00 };
 STATIC CONST UINT8  mKatInsn_PCMPISTRI_word_eqany[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x03 };
 
-// imm8=0x05: word (bit0), signed (bit1=0), ranges
-STATIC CONST UINT8  mKatInsn_PCMPISTRI_word_ranges_signed[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x05 };
+// imm8=0x07: word (bit0), signed (bit1=1), ranges (bits3:2=01), positive.
+// 0x05 would be *unsigned* words - imm8[1]=0 means unsigned per the SDM.
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_word_ranges_signed[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x07 };
 
-// imm8=0x04: byte, signed, ranges
-STATIC CONST UINT8  mKatInsn_PCMPISTRI_byte_ranges_signed[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x04 };
+// imm8=0x06: byte (bit0=0), signed (bit1=1), ranges
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_byte_ranges_signed[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x06 };
 
-// imm8=0x0C: word, unsigned, equal ordered
+// imm8=0x06: byte, signed, ranges whose interval crosses the sign boundary:
+// A={-16,+16} matches B={-1,+15} when signed, nothing when unsigned.
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_byte_ranges_signboundary[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x06 };
+
+// imm8=0x03: word (bit0), signed (bit1), equal any (bits3:2=00), positive.
+// Both operands hold 8 non-null word lanes, so ZF and SF must be clear.
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_word_full_len[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x03 };
+
+// imm8=0x03: word, signed, equal any, no match: ECX must be 8 (word lanes).
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_word_nomatch_idx[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x03 };
+
+// imm8=0x0D: word, unsigned, equal ordered (bit0=1 word, bit1=0 unsigned,
+// bits3:2=11).  The old comment said 0x0C, which is the byte form.
 STATIC CONST UINT8  mKatInsn_PCMPISTRI_word_eqordered[] = { 0x66, 0x0F, 0x3A, 0x63, 0xC1, 0x0D };
 STATIC CONST UINT8  mKatInsn_PCMPISTRM_equal_any[] = { 0x66, 0x0F, 0x3A, 0x62, 0xC1, 0x20 };
 //
