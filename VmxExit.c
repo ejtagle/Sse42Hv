@@ -824,6 +824,24 @@ STATIC SSE42HV_RIP_SAMPLE mRipSamples[SSE42HV_RIP_SAMPLE_SLOTS];
 STATIC UINT32             mRipSampleCount;
 STATIC UINT32             mRipSamplePrints;
 
+//
+// VM86 unhandled-#GP skip accounting (defect 6c).
+//
+// Skipping an instruction advances RIP without doing what it says, so the
+// architectural effect is lost and the only trace is the diagnostic below.
+// That diagnostic used to be unconditional, which made one skipped BIOS call
+// produce thousands of identical lines (measured: 2402 in a single Clover
+// boot) and bury everything else in the log.  Report the first few sites in
+// full, then one summary line every SSE42HV_VM86_SKIP_SUMMARY skips, so a
+// skip that never stops is still visible - with its total count - after the
+// detail budget is gone.
+//
+#define SSE42HV_VM86_SKIP_DETAILS  8
+#define SSE42HV_VM86_SKIP_SUMMARY  200
+
+STATIC UINT32             mVm86SkipCount;
+STATIC UINT32             mVm86SkipDetails;
+
 STATIC
 VOID
 VmxSampleRip (
@@ -1350,45 +1368,63 @@ HandleException (
       //
       // DEBUG_ERROR, not WARN: the driver's PcdDebugPrintErrorLevel is
       // ERROR|INFO, so a WARN here would never reach the log and the opcode
-      // that needs emulating would stay invisible.
+      // that needs emulating would stay invisible.  DEBUG_ERROR survives in
+      // RELEASE builds (measured: 2402 of these lines in one RELEASE Clover
+      // boot), so the level itself is not the "silent in RELEASE" problem -
+      // the VOLUME is.  Bound it: first few sites in full, then a periodic
+      // summary that still names the site and carries the running total.
       //
       {
-        UINTN   CsBase = 0;
-        UINT8   Bytes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        UINTN   k;
+        UINTN    CsBase = 0;
+        UINT8    Bytes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        UINTN    k;
+        UINT32   SkipNo  = ++mVm86SkipCount;
+        BOOLEAN  Detailed = (BOOLEAN)((mVm86SkipDetails < SSE42HV_VM86_SKIP_DETAILS) ||
+                                      ((SkipNo % SSE42HV_VM86_SKIP_SUMMARY) == 0));
 
-        (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
-        for (k = 0; k < sizeof (Bytes); k++) {
-          (VOID)GetGuestBytes (RipLin + k, &Bytes[k], 1, TRUE, NULL);
-        }
-        DEBUG ((DEBUG_ERROR,
-                "[Sse42Hv] VM86: unhandled #GP at cs=0x%lx rip=0x%lx lin=0x%lx "
-                "len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x - skipping\n",
-                (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
-                (UINT64)RipLin, (UINT64)SkipLen,
-                (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
-                (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
-        {
-          UINTN  Rfl = 0;
-          UINTN  Cr0 = 0;
-          UINTN  Cr4 = 0;
-          UINTN  CsLim = 0;
-          UINTN  CsAr = 0;
-          UINTN  Cpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
-
-          (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Rfl);
-          (VOID)VmxRead (VMCS_GUEST_CR0, &Cr0);
-          (VOID)VmxRead (VMCS_GUEST_CR4, &Cr4);
-          (VOID)VmxRead (VMCS_GUEST_CS_LIMIT, &CsLim);
-          (VOID)VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr);
+        if (Detailed) {
+          (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+          for (k = 0; k < sizeof (Bytes); k++) {
+            (VOID)GetGuestBytes (RipLin + k, &Bytes[k], 1, TRUE, NULL);
+          }
           DEBUG ((DEBUG_ERROR,
-                  "[Sse42Hv]   err=0x%lx rflags=0x%lx cr0=0x%lx cr4=0x%lx "
-                  "cs.lim=0x%lx cs.ar=0x%lx vm86=%u efer=0x%lx rsp=0x%lx\n",
-                  (UINT64)(ExitIntrInfo & 0xFFFF), (UINT64)Rfl, (UINT64)Cr0,
-                  (UINT64)Cr4, (UINT64)CsLim, (UINT64)CsAr,
-                  (UINT32)(gVmxContext[Cpu].GuestVm86Mode ? 1 : 0),
-                  (UINT64)gVmxContext[Cpu].GuestEfer,
-                  (UINT64)gGuestCurrent->OrigRsp));
+                  "[Sse42Hv] VM86: unhandled #GP #%lu at cs=0x%lx rip=0x%lx "
+                  "lin=0x%lx len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x"
+                  " - skipping\n",
+                  (UINT64)SkipNo, (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
+                  (UINT64)RipLin, (UINT64)SkipLen,
+                  (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
+                  (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
+          if (mVm86SkipDetails < SSE42HV_VM86_SKIP_DETAILS) {
+            UINTN  Rfl = 0;
+            UINTN  Cr0 = 0;
+            UINTN  Cr4 = 0;
+            UINTN  CsLim = 0;
+            UINTN  CsAr = 0;
+            UINTN  Cpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+
+            mVm86SkipDetails++;
+            (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Rfl);
+            (VOID)VmxRead (VMCS_GUEST_CR0, &Cr0);
+            (VOID)VmxRead (VMCS_GUEST_CR4, &Cr4);
+            (VOID)VmxRead (VMCS_GUEST_CS_LIMIT, &CsLim);
+            (VOID)VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr);
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv]   err=0x%lx rflags=0x%lx cr0=0x%lx cr4=0x%lx "
+                    "cs.lim=0x%lx cs.ar=0x%lx vm86=%u efer=0x%lx rsp=0x%lx\n",
+                    (UINT64)(ExitIntrInfo & 0xFFFF), (UINT64)Rfl, (UINT64)Cr0,
+                    (UINT64)Cr4, (UINT64)CsLim, (UINT64)CsAr,
+                    (UINT32)(gVmxContext[Cpu].GuestVm86Mode ? 1 : 0),
+                    (UINT64)gVmxContext[Cpu].GuestEfer,
+                    (UINT64)gGuestCurrent->OrigRsp));
+            if (mVm86SkipDetails == SSE42HV_VM86_SKIP_DETAILS) {
+              DEBUG ((DEBUG_ERROR,
+                      "[Sse42Hv] VM86: %lu skip sites reported in full; further "
+                      "skips print one line every %u\n",
+                      (UINT64)mVm86SkipDetails,
+                      (UINT32)SSE42HV_VM86_SKIP_SUMMARY));
+            }
+          }
         }
       }
       gGuestCurrent->OrigRip += SkipLen;
