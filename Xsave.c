@@ -7,24 +7,27 @@
   The host is a Core 2 class CPU (family 6 model 0xF/0x16/0x17/0x1A/
   0x1D/0x1F).  These parts predate the XSAVE architecture entirely:
   they have no XSAVE / XRSTOR / XGETBV / XSETBV instructions, no XCR0,
-  and no CPUID.0DH leaf.  Windows 11 25H2's loader, however, treats
-  XSAVE as a hard prerequisite (it gates the early context-switch
-  setup on CPUID.01H:ECX[XSAVE|OSXSAVE] and then issues XGETBV /
-  XSETBV / XSAVE / XRSTOR for real).
+  and no CPUID.0DH leaf.  Windows 11 25H2's loader treats XSAVE as a
+  hard prerequisite, and earlier revisions of this driver therefore
+  advertised XSAVE+OSXSAVE and emulated the four instructions here.
 
-  So we lie in CPUID (see Cpuid.c: leaf 1 reports XSAVE+OSXSAVE set,
-  leaf 0DH reports x87+SSE state) and we *emulate the four instructions
-  in software* here.  Because the host lacks the hardware, we cannot
-  delegate - every byte of the XSAVE area is built by hand.
+  Current policy: CPUID does NOT advertise XSAVE/OSXSAVE any more
+  (Cpuid.c clears CPUID.01H:ECX[26]/[27] and answers CPUID.0DH with
+  zero), because an advertised-but-partially-emulated instruction set is
+  what crashes guests later.  The emulator stays in the tree as a
+  *safety net*: a guest that executes an XSAVE-family instruction without
+  checking CPUID takes the #UD exit and is emulated here instead of
+  dying.  Because the host lacks the hardware, we cannot delegate -
+  every byte of the XSAVE area is built by hand.
 
   STATE MODEL
   -----------
 
-  The only XSAVE state the host can plausibly track is the x87 FPU /
-  MMX file and the 16 XMM registers.  Both of those are already
-  spilled to gGuest by the VM-exit trampoline (the XMM file in
-  gGuestCurrent->Xmm[0..7]; the x87 state is implied by the host's FPU, which
-  we save/restore around the emulation with FXSAVE / FXRSTOR).  We
+  The only XSAVE state this driver can track is the x87 FPU / MMX file and
+  the 16 XMM registers.  The XMM file is spilled to gGuest by the VM-exit
+  trampoline (gGuestCurrent->Xmm[0..7]); the x87/MMX/MXCSR state stays in
+  the live FPU, which VMX never swaps, so the live FPU is the guest's x87
+  state at all times (see the state-model comment further down).  We
   therefore report guest XCR0 = 0x3 (x87 + SSE state) and refuse to
   let the guest set bit 2 (AVX) - the host has no YMM register file,
   so any AVX save would be a lie that the OS would later crash on
@@ -119,16 +122,11 @@ XsaveCurrentXcr0 (
 #define mGuestXcr0  (*XsaveCurrentXcr0 ())
 
 //
-// Scratch buffer used for the host FXSAVE64 / FXRSTOR64 we issue to
-// produce / consume the legacy region of the XSAVE area.  Aligned to
-// 16 bytes as FXSAVE requires.  Reused across calls - we never read
-// it between calls.  EDK2 has no portable ALIGN macro for stack/global
-// data, so we use the GCC attribute (the same one EDK2's own IA32/X64
-// BaseLib uses internally for the FXSAVE helpers).
-//
-//
-// Scratch FXSAVE area for the host's FP/SSE state.  AsmFxSave/AsmFxRestore
-// take an IA32_FX_BUFFER* (not a raw UINT8*), so we declare it as such.
+// Scratch FXSAVE area used to produce / consume the legacy region of an
+// XSAVE area.  AsmFxSave/AsmFxRestore take an IA32_FX_BUFFER* (not a raw
+// UINT8*), so we declare it as such.  Aligned to 16 bytes as FXSAVE
+// requires.  "mFxArea" is per CPU and reused across calls; nothing reads it
+// between calls.
 //
 STATIC
 IA32_FX_BUFFER  mFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
@@ -136,69 +134,66 @@ IA32_FX_BUFFER  mFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
 #define mFxArea  (mFxAreaPerCpu[XsaveCurrentCpuIndex ()])
 
 //
-// H6 (v0.25.9): dedicated host FPU save area, per CPU.
+// FP/SSE state model - read this before changing any FXSAVE below.
 //
-// The guest runs real FP/SSE instructions in VMX non-root.  After a
-// VM-exit the live FPU holds whatever the guest left - the host's
-// original x87/SSE state was lost at VMLAUNCH and never restored.
-// This corrupts every host-side AsmFxSave/AsmFxRestore in this file
-// (they capture the guest's polluted state) and any host code that
-// uses the FPU between VM-exit and VMRESUME.
+// VMX does not switch x87/SSE state on VM entry/exit: those registers are not
+// in the guest/host state area, so the live FPU always holds the GUEST's
+// state.  That is deliberate here.  The guest is the continuation of the
+// thread that executed VMLAUNCH (the trampoline restores the caller's
+// registers and jumps into it), so the guest's initial FP state is exactly the
+// caller's, and the root-mode exit handler keeps no x87/SSE values of its own.
+// There is therefore no separate "host FPU state" to save before VMLAUNCH for
+// this design.
 //
-// XsaveHostFpuSave() is called at VM-exit entry (VmxExitDispatch,
-// before any host FP code runs); XsaveHostFpuRestore() is called
-// before VMRESUME / return to host context.  The guest's XMM state
-// is handled separately (gGuest XMM spill in VmxExitAsm.S), so this
-// area only needs to carry the x87 environment + x87/MMX register
-// file + MXCSR - but FXSAVE/FXRSTOR are atomic over the whole 512-
-// byte legacy region, so we save/restore all of it.
+// What the area below IS for: root-mode handler code may execute library code
+// that uses SSE (and, on a differently configured build, MMX, which aliases
+// the x87 stack).  The XMM registers are spilled to and restored from
+// gGuest by the VM-exit trampoline, but x87/MXCSR have no such copy.  The
+// dispatcher therefore snapshots the live FPU into this per-CPU area at exit
+// entry and reinstates it before VMRESUME, so the guest resumes with the
+// x87/MXCSR value it had at exit regardless of what the handler executed.
+//
+// The names say "guest", not "host": the area holds the guest's state.  A true
+// host-state save would have to run before VMLAUNCH (inside
+// VmxAsm_sysv.S / VmxAsm_ms.S, which own the VMLAUNCH instruction), pair with
+// a restore when the guest finally returns to host context, and carry a
+// separate guest x87 image through every exit.  That is a redesign rather
+// than a fix, it is not needed for the "guest is the launching thread" model,
+// and it would be required if a guest were ever launched from a context other
+// than the one it returns to.
 //
 STATIC
-IA32_FX_BUFFER  mHostFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
+IA32_FX_BUFFER  mGuestFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
 
 //
-// H6 (v0.25.9): save the host's live FPU/SSE state into the per-CPU
-// host save area.  Called at VM-exit entry (VmxExitDispatch) before
-// any host-side FP code runs, so the host's original state is
-// preserved across the guest's execution.
-//
-// CR0.TS must be clear (it is - VMX root never sets it) and CR0.EM
-// must be clear (it is - long mode requires it).  We do NOT issue
-// #EM emulation; the host FXSAVE is unconditional.
+// Snapshot the guest's live FPU/SSE state at VM-exit entry, before any
+// root-mode code can touch it.  Called first thing in VmxExitDispatch.
 //
 VOID
-XsaveHostFpuSave (
+XsaveGuestFpuSave (
   VOID
   )
 {
   UINTN  CpuIndex;
 
   CpuIndex = XsaveCurrentCpuIndex ();
-  AsmFxSave (&mHostFxAreaPerCpu[CpuIndex]);
+  AsmFxSave (&mGuestFxAreaPerCpu[CpuIndex]);
 }
 
 //
-// H6 (v0.25.9): restore the host's FPU/SSE state from the per-CPU
-// host save area.  Called before VMRESUME (so the guest sees a clean
-// FPU) and before returning to host context after teardown.
-//
-// This must run BEFORE the guest's XMM registers are restored from
-// gGuest (VmxExitAsm.S VMRESUME path), because FXRSTOR would
-// overwrite XMM0..XMM15 with the host's values - but the guest's
-// XMM state lives in gGuest and is loaded by the asm path
-// independently.  The host FXRSTOR here restores only the x87/MMX
-// and MXCSR state the host cares about; the XMM fields it writes
-// are immediately overwritten by the asm restore loop.
+// Reinstate the snapshot taken at VM-exit entry, just before VMRESUME.  This
+// is what makes the guest's x87/MXCSR state survive the handler; the XMM
+// registers are restored separately, from gGuest, by the trampoline.
 //
 VOID
-XsaveHostFpuRestore (
+XsaveGuestFpuRestore (
   VOID
   )
 {
   UINTN  CpuIndex;
 
   CpuIndex = XsaveCurrentCpuIndex ();
-  AsmFxRestore (&mHostFxAreaPerCpu[CpuIndex]);
+  AsmFxRestore (&mGuestFxAreaPerCpu[CpuIndex]);
 }
 
 //
@@ -393,17 +388,17 @@ XsaveBuildLegacy (
   UINT8  Xmm[16];
 
   //
-  // Issue FXSAVE64 on the host.  We have to ensure CR4.OSFXSR is set
-  // (it should be - UEFI sets it during DXE init).  The destination
-  // must be 16-byte aligned; mFxArea is ALIGN_64BYTE so that's fine.
+  // Issue FXSAVE64 against the live FPU.  Per the state model above, the live
+  // FPU holds the guest's x87/MMX state (VMX never swaps it), so this is the
+  // guest's x87 state - not a "host" copy of anything else.  The destination
+  // must be 16-byte aligned (mFxArea is).
   //
   AsmFxSave (&mFxArea);
 
   //
   // Copy the legacy region verbatim.  This includes FCW/FSW/FTW/FOP/
-  // FIP/FDP and the host's current ST0..ST7 (which is what the guest
-  // last left there - the guest's x87 state is the host's, since we
-  // never swap them).
+  // FIP/FDP and the guest's current ST0..ST7, which is exactly what the
+  // guest would have saved itself.
   //
   CopyMem (Dest, &mFxArea, XSAVE_LEGACY_SIZE);
 
@@ -479,6 +474,16 @@ XsaveApplyLegacy (
   }
 
   AsmFxRestore (&mFxArea);
+
+  //
+  // The dispatcher reinstates the exit-entry FPU snapshot before VMRESUME,
+  // and that snapshot predates this XRSTOR.  Publish the restored state into
+  // it as well, otherwise the x87/MXCSR half of the XRSTOR would be silently
+  // reverted at resume (the XMM half survives because the trampoline reloads
+  // XMM0..15 from gGuest).  With this, an emulated XRSTOR updates both the
+  // live FPU and the state the guest actually resumes with.
+  //
+  CopyMem (&mGuestFxAreaPerCpu[XsaveCurrentCpuIndex ()], &mFxArea, sizeof (mFxArea));
 
   // Synchronize the software XMM image with the restored hardware state.
   for (UINTN i = 0; i < XMM_COUNT; i++) {

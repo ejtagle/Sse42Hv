@@ -4868,17 +4868,17 @@ VmxExitDispatch (
   }
 
   //
-  // H6 (v0.25.9): save the host's FPU/SSE state before any host-side
-  // FP code runs.  The guest ran real FP instructions in non-root
-  // mode, so the live FPU now holds the guest's state.  Every host
-  // AsmFxSave in Xsave.c would capture that polluted state; this
-  // save preserves the host's original state for restoration before
-  // VMRESUME.  The restore happens at the VMRESUME return paths below.
+  // Snapshot the guest's live FPU/SSE state (VMX does not swap x87/SSE, so
+  // the live FPU is the guest's) before any root-mode code runs.  XMM is
+  // spilled to/restored from gGuest by the trampoline, but x87/MXCSR is not,
+  // and handler code (and library code it calls) may use SSE/MMX.  The
+  // snapshot is reinstated at the VMRESUME return paths below.  This is not a
+  // host-state save - see the state-model comment in Xsave.c.
   //
-  XsaveHostFpuSave ();
+  XsaveGuestFpuSave ();
 
   if (VmxRead (VMCS_RO_EXIT_REASON, &ExitReason) != EFI_SUCCESS) {
-    XsaveHostFpuRestore ();   // best-effort even on the error path
+    XsaveGuestFpuRestore ();   // best-effort even on the error path
     return ExitActionHalt;
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
@@ -5234,14 +5234,14 @@ VmxExitDispatch (
     }
 
     //
-    // H6 (v0.25.9): restore the host's FPU/SSE state before returning.
-    // On the Resume path the host issues VMRESUME, so the guest re-
-    // enters with a clean FPU (the host's state is preserved across
-    // the guest's execution).  On the Halt path the machine is halting
-    // and the restore is harmless.
+    // Reinstate the guest FPU snapshot taken at exit entry.  On the Resume
+    // path this is what the guest resumes with (the trampoline reloads XMM
+    // from gGuest on top of it); on the Halt path the machine stops, so the
+    // write is harmless.  Per the state model in Xsave.c this is guest state,
+    // not a host save: VMX never switched x87/SSE state in the first place.
     //
     mPrevExitReason[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = (UINT32)Basic;
-    XsaveHostFpuRestore ();
+    XsaveGuestFpuRestore ();
     return Action;
   }
 }

@@ -184,20 +184,26 @@ XsaveGetGuestXcr0 (
   );
 
 //
-// H6 (v0.25.9): host FPU/SSE state isolation.  The guest runs real FP
-// instructions in VMX non-root; without save/restore the host's x87/
-// SSE state is corrupted across every VM-exit/entry cycle.
+// Guest FPU/SSE state across a VM-exit/entry cycle.
 //
-// XsaveHostFpuSave() is called at VM-exit entry (VmxExitDispatch);
-// XsaveHostFpuRestore() is called before VMRESUME.  Both are per-CPU.
+// VMX does not switch x87/SSE state on entry/exit, so the live FPU is the
+// guest's state.  A root-mode exit handler may run library code that uses
+// SSE (or MMX, which aliases the x87 stack); XMM is spilled to/restored from
+// gGuest by the trampoline, but x87/MXCSR is not.  The dispatcher therefore
+// snapshots the live (guest) FPU at exit entry and reinstates it before
+// VMRESUME.  Both calls are per CPU.
+//
+// This is NOT a host-state save: there is no host FPU state distinct from the
+// guest in this design (the guest is the continuation of the thread that
+// executed VMLAUNCH).  See the state-model comment in Xsave.c.
 //
 VOID
-XsaveHostFpuSave (
+XsaveGuestFpuSave (
   VOID
   );
 
 VOID
-XsaveHostFpuRestore (
+XsaveGuestFpuRestore (
   VOID
   );
 
