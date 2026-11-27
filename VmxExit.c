@@ -244,6 +244,16 @@ HandleVm86Privileged (
     }
     gGuestCurrent->OrigRflags =
       (gGuestCurrent->OrigRflags & Keep) | ((UINT64)Popped & Allowed);
+    //
+    // RFLAGS[1] is reserved and always reads as 1 (SDM Vol. 1 -3.4.3): it is
+    // neither in Keep nor in Allowed, so the popped value - whatever the
+    // real-mode stub happened to push - decided it.  If the guest resumes
+    // with bit 1 clear the very next VM entry fails with "VMENTER FAIL:
+    // RFLAGS[1] cleared", which is exactly what happened as soon as the
+    // EFER-shadow fix in the emulator let this handler run.  VM (bit 17) and
+    // IOPL (bits 12:13) are in Keep, so they still cannot be changed here.
+    //
+    gGuestCurrent->OrigRflags |= BIT1;
     gGuestCurrent->OrigRsp =
       (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + Size) & 0xFFFF);
     X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
@@ -313,14 +323,32 @@ HandleVm86Privileged (
     // AR = data/read-write/accessed at DPL 3.  The segment limit must satisfy
     // the VM86 entry checks on the next VM entry.
     //
+    // Base MUST be derived from exactly the selector that is written: VM entry
+    // rejects a VM86 segment whose base is not selector << 4 ("VMENTER FAIL:
+    // VMCS v8086 guest bad DS.BASE").  The old code stored Sel & 0xFFF8 but
+    // computed the base from the full 16-bit Sel, so any popped value with a
+    // low bit set produced an invalid guest state on the next entry.  In VM86
+    // the segment register holds a plain 16-bit value and the CPU uses *all*
+    // of it: base = value << 4 (SDM Vol. 3C -20.1.1), which is also what the
+    // VM-entry check compares against - so neither field is masked here.
+    //
     Sel = (UINTN)(Popped & 0xFFFF);
-    (VOID)VmxWrite (BaseField, (UINTN)(Sel << 4) & 0xFFFF0);
+    (VOID)VmxWrite (SelField, Sel);
+    (VOID)VmxWrite (BaseField, (UINTN)(Sel << 4));
     (VOID)VmxWrite (LimitField, 0xFFFF);
     (VOID)VmxWrite (ArField, 0xF3);
-    (VOID)VmxWrite (SelField, Sel & 0xFFF8);
-    X86SetGpr64 (REG_RSP,
-                 (gGuestCurrent->OrigRsp & ~0xFFFFull) |
-                 (UINT64)((Sp + Size) & 0xFFFF));
+    //
+    // Write RSP straight into the VMCS as well as into the C-side shadow.
+    // While GuestVm86Mode is set the dispatcher's resume tail deliberately
+    // skips the Orig* -> VMCS copy, and VM entry loads RSP from GUEST_RSP, so
+    // a value stored only in gGuestCurrent never reaches the guest - the same
+    // defect POPF had (see the POPF handler above).  Losing the stack pointer
+    // here misaligns the whole far-return frame of the Thunk16 shim.
+    //
+    gGuestCurrent->OrigRsp =
+      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + Size) & 0xFFFF);
+    X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
+    (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
     VmxWrite (VMCS_GUEST_RIP, Rip + InsnLen);
     return TRUE;
   }

@@ -226,15 +226,31 @@ EmulatorGetPagingState (OUT GUEST_PAGING_STATE *State)
   // control), VMREAD gives the value the CPU will use for guest execution,
   // which is the value the walker must consult.
   if (EFI_ERROR (VmxRead (VMCS_GUEST_IA32_EFER, &Value))) {
-    // Field not supported on this VMX implementation - fall back to the
-    // host MSR rather than refusing to emulate.  This preserves the prior
-    // behaviour on Bochs models that do not expose VMCS_GUEST_IA32_EFER.
-    State->Efer = AsmReadMsr64 (MSR_IA32_EFER);
+    //
+    // Field not supported on this VMX implementation (first-gen VT-x has no
+    // GUEST_IA32_EFER): use the software shadow, never the host MSR.  In VMX
+    // root the MSR holds the *host* EFER, which has LMA=1, while a VM86 thunk
+    // runs with GuestEfer=0 and 32-bit PAE - so the walker took the PAE PDPT
+    // for a PML4 and every read failed.  That is what made the POPF and
+    // segment-pop stack reads fail and their #GPs get silently skipped.
+    // VmxSetGuestEfer keeps this shadow in step with the guest, and
+    // GetGuestBytes (VmxExit.c) has carried this same fix all along.
+    //
+    State->Efer = gVmxContext[Cpu].GuestEfer;
   } else {
     State->Efer = (UINT64)Value;
   }
   if (EFI_ERROR (VmxRead (VMCS_GUEST_CS_SELECTOR, &Value))) return EFI_DEVICE_ERROR;
   State->Cpl = (UINT8)(Value & 3);
+  //
+  // VM86 is CPL 3 even though the CS selector's RPL does not say so: a VM86
+  // selector is a segment value, not a descriptor, and the pagination checks
+  // the CPU actually applies are the CPL-3 (user) ones.  Mirror GetGuestBytes
+  // so the two walkers agree on the privilege level of a VM86 access.
+  //
+  if (!EFI_ERROR (VmxRead (VMCS_GUEST_RFLAGS, &Value)) && (Value & BIT17) != 0) {
+    State->Cpl = 3;
+  }
   State->PhysicalAddressBits = 36;
   return EFI_SUCCESS;
 }
