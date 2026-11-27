@@ -236,6 +236,81 @@ HandleVm86Privileged (
     }
     gGuestCurrent->OrigRflags =
       (gGuestCurrent->OrigRflags & Keep) | ((UINT64)Popped & Allowed);
+    gGuestCurrent->OrigRsp =
+      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + Size) & 0xFFFF);
+    X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
+    //
+    // Write RSP/RFLAGS straight into the VMCS: while GuestVm86Mode is set the
+    // dispatcher's resume tail deliberately does NOT copy the Orig* fields back
+    // (that is what keeps the VM86 state alive), so a value stored only in
+    // gGuestCurrent never reaches the guest.  Losing the SP update here is why
+    // the shim's far return read the wrong stack slot and turned the INT 16h
+    // offset 0xE82E into a selector.
+    //
+    (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
+    (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)gGuestCurrent->OrigRflags);
+    VmxWrite (VMCS_GUEST_RIP, Rip + InsnLen);
+    return TRUE;
+  }
+
+  //
+  // Segment-register pops (POP ES/SS/DS, POP FS/GS): privileged at IOPL 0 in
+  // VM86, so they arrive here as #GP.  They MUST still pop, because the stub's
+  // stack frame accounting depends on it - the Thunk16 shim does
+  // "push word [esp+0x3A] / pop gs" and then "popfd / lea esp,[esp+4] / retfd",
+  // so a skipped pop leaves SP two bytes high and the final far return reads
+  // the wrong slot (measured: E82E - the INT 16h *offset* - landed in CS
+  // instead of in IP, sending the guest to 0xE82E:0 instead of 0xF000:0xE82E).
+  //
+  if ((B0 == 0x07) || (B0 == 0x17) || (B0 == 0x1F) ||
+      ((B0 == 0x0F) && (B1 == 0xA1)) || ((B0 == 0x0F) && (B1 == 0xA9))) {
+    UINT8   First   = *(volatile UINT8 *)(UINTN)Lin;
+    BOOLEAN Pop32   = (BOOLEAN)(First == 0x66);
+    UINTN   InsnLen = (B0 == 0x0F) ? 2 : 1;
+    UINTN   Size    = Pop32 ? 4 : 2;
+    UINTN   SsBase  = 0;
+    UINTN   Sp      = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
+    UINT32  Popped  = 0;
+    UINT32  SelField = 0;
+    UINT32  BaseField = 0;
+    UINT32  LimitField = 0;
+    UINT32  ArField = 0;
+    UINTN   Sel;
+
+    if (B0 == 0x07) {
+      SelField = VMCS_GUEST_ES_SELECTOR; BaseField = VMCS_GUEST_ES_BASE;
+      LimitField = VMCS_GUEST_ES_LIMIT;  ArField = VMCS_GUEST_ES_ACCESS_RIGHTS;
+    } else if (B0 == 0x17) {
+      SelField = VMCS_GUEST_SS_SELECTOR; BaseField = VMCS_GUEST_SS_BASE;
+      LimitField = VMCS_GUEST_SS_LIMIT;  ArField = VMCS_GUEST_SS_ACCESS_RIGHTS;
+    } else if (B0 == 0x1F) {
+      SelField = VMCS_GUEST_DS_SELECTOR; BaseField = VMCS_GUEST_DS_BASE;
+      LimitField = VMCS_GUEST_DS_LIMIT;  ArField = VMCS_GUEST_DS_ACCESS_RIGHTS;
+    } else if (B1 == 0xA1) {
+      SelField = VMCS_GUEST_FS_SELECTOR; BaseField = VMCS_GUEST_FS_BASE;
+      LimitField = VMCS_GUEST_FS_LIMIT;  ArField = VMCS_GUEST_FS_ACCESS_RIGHTS;
+    } else {
+      SelField = VMCS_GUEST_GS_SELECTOR; BaseField = VMCS_GUEST_GS_BASE;
+      LimitField = VMCS_GUEST_GS_LIMIT;  ArField = VMCS_GUEST_GS_ACCESS_RIGHTS;
+    }
+
+    if (Sp + Size > 0x10000) {
+      return FALSE;
+    }
+    if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
+        EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase + Sp, &Popped, Size))) {
+      return FALSE;
+    }
+    //
+    // VM86 keeps the real-mode model: base = selector << 4, limit 0xFFFF,
+    // AR = data/read-write/accessed at DPL 3.  The segment limit must satisfy
+    // the VM86 entry checks on the next VM entry.
+    //
+    Sel = (UINTN)(Popped & 0xFFFF);
+    (VOID)VmxWrite (BaseField, (UINTN)(Sel << 4) & 0xFFFF0);
+    (VOID)VmxWrite (LimitField, 0xFFFF);
+    (VOID)VmxWrite (ArField, 0xF3);
+    (VOID)VmxWrite (SelField, Sel & 0xFFF8);
     X86SetGpr64 (REG_RSP,
                  (gGuestCurrent->OrigRsp & ~0xFFFFull) |
                  (UINT64)((Sp + Size) & 0xFFFF));
