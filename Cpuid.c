@@ -39,11 +39,12 @@
 
     CPUID.04000000H / 04000001H
       Hypervisor present leaf.  We report:
-        EAX = 0x40000001  (max leaf)
-        EBX = "ZaiZ"      (vendor signature low)
-        ECX = "aiZa"
-        EDX = " Hyp"
-      40000001EAX = 1 (we exist; protocol version 1)
+        EAX = 0x40000001  (max hypervisor leaf)
+        EBX/ECX/EDX = "Sse42HvDxe\0\0"  (our own vendor signature, NOT
+                      "KVMKVMKVM" - there is no KVM interface behind it)
+      04000001H returns all zeroes: no paravirtual feature is offered.
+      The leaf stays because a guest only needs CPUID.1:ECX[31] plus a
+      well-formed 0x40000000 leaf to know it is virtualised.
 
   Copyright (c) 2024, Z.ai. All rights reserved.
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -84,20 +85,33 @@
 
 //
 // Hypervisor vendor signature reported at leaf 0x40000000.
-// The 12-byte signature is split across EBX/ECX/EDX (4 bytes each,
-// packed little-endian).  We use "KVMKVMKVM" (the KVM vendor string)
-// so software that special-cases known hypervisors recognises us.
+// The 12-byte signature is split across EBX/ECX/EDX (4 bytes each, packed
+// little-endian).  We report our OWN vendor string, not "KVMKVMKVM", for a
+// specific reason: the string is a claim about the interface behind the
+// leaf, and this hypervisor implements no KVM interface at all - no
+// hypercalls, no PV MSRs (the feature word at 0x40000001 is zero: no
+// kvm-clock, steal-time, async-PF, PV-EOI, PV-TLB or PV-IPI), and no
+// paravirtual interrupt controller.  Linux recognises KVM by comparing
+// exactly these 12 bytes and would set up KVM paravirtualisation on the
+// strength of the name, then find nothing behind it.  An unknown vendor
+// makes it take the generic "hypervisor present" path and probe no PV
+// interface, which is the truth.
 //
-//   EBX = "KVMK" -> 0x4B4D564B
-//   ECX = "VMKV" -> 0x564B4D56
-//   EDX = "M\0\0\0" -> 0x0000004D
+// The leaf itself must stay: a guest only needs CPUID.1:ECX[31] (set below)
+// plus a well-formed 0x40000000 leaf to know it is running virtualised, and
+// Windows does not require the vendor to be one it knows.
 //
-// Note: the guest-mode self-test in DxeMain.c asserts this same EBX value;
-// keep the two in sync if the signature ever changes.
+//   EBX = "Sse4"   -> 0x34657353
+//   ECX = "2HvD"   -> 0x44764832
+//   EDX = "xe\0\0" -> 0x00006578
 //
-#define HV_VENDOR_EBX  0x4B4D564Bu    // "KVMK"
-#define HV_VENDOR_ECX  0x564B4D56u    // "VMKV"
-#define HV_VENDOR_EDX  0x0000004Du    // "M\0\0\0"
+// The guest-mode self-test in DxeMain.c checks this same EBX value; both
+// sides use the SSE42HV_HV_VENDOR_* macros from Internal.h so they cannot
+// drift apart.
+//
+#define HV_VENDOR_EBX  SSE42HV_HV_VENDOR_EBX
+#define HV_VENDOR_ECX  SSE42HV_HV_VENDOR_ECX
+#define HV_VENDOR_EDX  SSE42HV_HV_VENDOR_EDX
 
 //
 // TRUE if the host implements CPUID leaf 7 (structured extended features).
@@ -318,7 +332,15 @@ CpuidHandle (
           Ecx = HV_VENDOR_ECX;
           Edx = HV_VENDOR_EDX;
         } else if (Leaf == CPUID_HYPERVISOR_LEAF_BASE + 1) {
-          Eax = 0;     // KVM feature bits: advertise none (no PV clocksource/IPI)
+          //
+          // Feature word: honestly zero.  There is no KVM (or other PV)
+          // interface in this driver - no hypercalls, no PV MSRs, no PV
+          // IPI/TLB/EOI - so claiming any feature here would send a guest
+          // down a paravirtualisation path that does not exist.  The
+          // vendor string above is ours precisely so a guest does not
+          // interpret this silence as a broken KVM.
+          //
+          Eax = 0;
           Ebx = 0;
           Ecx = 0;
           Edx = 0;

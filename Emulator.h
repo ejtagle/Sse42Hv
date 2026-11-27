@@ -153,8 +153,9 @@ EmulatorKAT (
 
 //
 // CPUID exit handler.  Patches the feature bits in CPUID.01H:ECX so the
-// guest believes SSE4.2 / SSE4.1 / POPCNT / OSXSAVE are present, and
-// answers the hypervisor leaf 0x40000000 with a vendor signature.
+// guest believes SSE4.2 / SSE4.1 / POPCNT are present, and answers the
+// hypervisor leaf 0x40000000 with this driver's own vendor signature (not
+// a vendor whose paravirtual interface we do not implement - see Cpuid.c).
 //
 EFI_STATUS
 CpuidHandle (

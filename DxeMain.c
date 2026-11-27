@@ -900,9 +900,12 @@ GuestModeSelfTest (
 
     //
     // Hypervisor leaf through the exit path (library function form).
+    // The vendor is ours, not KVM's: see the SSE42HV_HV_VENDOR_* block in
+    // Internal.h and the decision note in Cpuid.c.
     //
     AsmCpuid (0x40000000, &T, &Eb, &Ec, &Ed);
-    if (T == 0x40000001u && Eb == 0x4B4D564Bu) {
+    if (T == 0x40000001u && Eb == SSE42HV_HV_VENDOR_EBX &&
+        Ec == SSE42HV_HV_VENDOR_ECX && Ed == SSE42HV_HV_VENDOR_EDX) {
       DEBUG ((DEBUG_INFO, "[Sse42Hv] guest CPUID hypervisor leaf OK\n"));
       Pass++;
     } else {

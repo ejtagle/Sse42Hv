@@ -68,6 +68,24 @@
 // to debug a single exit sequence.
 //
 #define SSE42HV_TRACE_EXITS  0
+
+//
+// Hypervisor vendor signature reported at CPUID.0x40000000: EBX/ECX/EDX hold
+// the 12 little-endian bytes "Sse42HvDxe\0\0".
+//
+// This is deliberately NOT "KVMKVMKVM" (or any other vendor whose
+// paravirtual interface this driver does not implement): Linux keys KVM
+// paravirtualisation off those exact 12 bytes, and there are no hypercalls,
+// no PV MSRs and no feature bits behind our leaf.  Reporting our own name
+// makes a guest take its generic "unknown hypervisor" path instead of
+// probing a KVM interface that does not exist.  The leaf itself stays,
+// because a guest only needs CPUID.1:ECX[31] plus a well-formed 0x40000000
+// leaf to know it is virtualised.  Cpuid.c documents the decision; DxeMain.c
+// uses the same macros in its guest-mode self-test.
+//
+#define SSE42HV_HV_VENDOR_EBX  0x34657353u    // "Sse4"
+#define SSE42HV_HV_VENDOR_ECX  0x44764832u    // "2HvD"
+#define SSE42HV_HV_VENDOR_EDX  0x00006578u    // "xe\0\0"
 #include <Protocol/MpService.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include "Vmx.h"
