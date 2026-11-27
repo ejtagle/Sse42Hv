@@ -1072,6 +1072,18 @@ HandleException (
         SkipLen = 1;
       }
       //
+      // A LOCK/REP prefix on an instruction that cannot take it raises #GP
+      // before the opcode is even decoded, and the exit instruction length for
+      // such a #GP is just the prefix plus opcode (2 for "F0 3D ..."), so
+      // skipping that many bytes lands in the middle of the real instruction
+      // and the stream mis-aligns.  Drop only the prefix and let the rest of
+      // the instruction execute normally; if it faults again, we are back here
+      // with the prefix gone.
+      //
+      if ((B0 == 0xF0) || (B0 == 0xF2) || (B0 == 0xF3)) {
+        SkipLen = 1;
+      }
+      //
       // DEBUG_ERROR, not WARN: the driver's PcdDebugPrintErrorLevel is
       // ERROR|INFO, so a WARN here would never reach the log and the opcode
       // that needs emulating would stay invisible.
