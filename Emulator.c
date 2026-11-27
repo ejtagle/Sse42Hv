@@ -1458,80 +1458,89 @@ PcmpxstrCompute (
   UINT16       *ValidLanesOut
   )
 {
-  UINTN   LanesA, LanesB;
-  UINT16  IntRes1;
-  UINT8   Op = (Imm >> 2) & 0x3;   // imm8[3:2] = aggregation operation
-  UINT8   Pol = (Imm >> 4) & 0x3;  // imm8[5:4] = polarity
+  UINTN    Width    = (Imm & 0x1) ? 2 : 1;    // imm8[0] = 1 -> 16-bit lanes
+  BOOLEAN  Signed   = (Imm & 0x2) == 0;       // imm8[1] = 0 -> signed data
+  UINTN    MaxLanes = 16 / Width;
+  UINTN    LanesA;
+  UINTN    LanesB;
+  UINT16   IntRes1 = 0;
+  UINT8    Op = (Imm >> 2) & 0x3;             // imm8[3:2] aggregation
+  UINT8    Pol = (Imm >> 4) & 0x3;            // imm8[5:4] polarity
+
   //
-  // Determine the number of valid lanes in A and B.  For the *I
-  // variants the length is found by scanning for the first 0 byte;
-  // for the *E variants it is taken from the implicit XMM0 / GPR.
+  // A lane is a byte or a word depending on imm8[0]; comparisons are signed or
+  // unsigned depending on imm8[1].  Keeping both in these two macros is what
+  // makes the aggregation below width- and sign-agnostic.
   //
+  #define LANE(P, K) \
+    ((Width == 1) ? (UINT16)(P)[(K)] : \
+     (UINT16)((UINT16)(P)[2 * (K)] | ((UINT16)(P)[2 * (K) + 1] << 8)))
+  #define LANECMP(V) \
+    (Signed ? (INT16)((Width == 1) ? (INT8)(V) : (INT16)(V)) : \
+              (INT16)(UINT16)(V))
+
   if (ExplicitLength) {
-    //
-    // PCMPESTRI / PCMPESTRM: the string lengths are the implicit operands EAX
-    // (length of A) and EDX (length of B) - SDM Vol. 2B, PCMPESTRI/PCMPESTRM.
-    // They are NOT in XMM0: XMM0 is only the implicit destination of the *M
-    // forms.  Reading XMM0 here made the comparison length arbitrary, so a
-    // strlen/strcmp built on PCMPESTRI compared the wrong number of bytes.
-    //
-    //
-    // Valid lengths are 0..16; anything larger is clamped.  Masking to 8 bits
-    // would turn a length of 0x110 into 0x10.
-    //
-    LanesA = (X86GetGpr32 (REG_RAX) > 16) ? 16 : (UINT8)X86GetGpr32 (REG_RAX);
-    LanesB = (X86GetGpr32 (REG_RDX) > 16) ? 16 : (UINT8)X86GetGpr32 (REG_RDX);
+    LanesA = X86GetGpr32 (REG_RAX);
+    LanesB = X86GetGpr32 (REG_RDX);
   } else {
-    LanesA = 16;
-    LanesB = 16;
-    for (UINTN i = 0; i < 16; i++) {
-      if (A[i] == 0) { LanesA = i; break; }
+    LanesA = MaxLanes;
+    LanesB = MaxLanes;
+    for (UINTN i = 0; i < MaxLanes; i++) {
+      if (LANE (A, i) == 0) { LanesA = i; break; }
     }
-    for (UINTN i = 0; i < 16; i++) {
-      if (B[i] == 0) { LanesB = i; break; }
+    for (UINTN i = 0; i < MaxLanes; i++) {
+      if (LANE (B, i) == 0) { LanesB = i; break; }
     }
   }
+  if (LanesA > MaxLanes) LanesA = MaxLanes;
+  if (LanesB > MaxLanes) LanesB = MaxLanes;
 
-  if (LanesA > 16) LanesA = 16;
-  if (LanesB > 16) LanesB = 16;
-
-  IntRes1 = 0;
   switch (Op) {
-    case 0: // "equal any": bit j set when B[j] matches any element of A (j indexes B)
+    case 0:   // equal any
       for (UINTN j = 0; j < LanesB; j++) {
         for (UINTN i = 0; i < LanesA; i++) {
-          if (A[i] == B[j]) { IntRes1 |= (UINT16)(1u << j); break; }
+          if (LANECMP (LANE (A, i)) == LANECMP (LANE (B, j))) {
+            IntRes1 |= (UINT16)(1u << j);
+            break;
+          }
         }
       }
       break;
-    case 1: // "ranges": bit j set when B[j] is within any range [A[2k], A[2k+1]]
+    case 1:   // ranges: B[j] within any [A[2k], A[2k+1]]; signed when imm8[1]=0
       for (UINTN k = 0; k + 1 < LanesA; k += 2) {
+        INT16  Lo = LANECMP (LANE (A, k));
+        INT16  Hi = LANECMP (LANE (A, k + 1));
         for (UINTN j = 0; j < LanesB; j++) {
-          if (B[j] >= A[k] && B[j] <= A[k + 1]) { IntRes1 |= (UINT16)(1u << j); }
+          INT16  Bj = LANECMP (LANE (B, j));
+          if (Bj >= Lo && Bj <= Hi) {
+            IntRes1 |= (UINT16)(1u << j);
+          }
         }
       }
       break;
-    case 2: // "equal each": bit j = A[j] == B[j]
+    case 2:   // equal each
       for (UINTN j = 0; j < LanesA && j < LanesB; j++) {
-        if (A[j] == B[j]) IntRes1 |= (UINT16)(1u << j);
+        if (LANECMP (LANE (A, j)) == LANECMP (LANE (B, j))) {
+          IntRes1 |= (UINT16)(1u << j);
+        }
       }
       break;
-    case 3: // "equal ordered": bit j set when B[j..j+LanesA) == A[0..LanesA)
+    case 3:   // equal ordered
       for (UINTN j = 0; j + LanesA <= LanesB; j++) {
-        BOOLEAN M = TRUE;
+        BOOLEAN  M = TRUE;
         for (UINTN i = 0; i < LanesA; i++) {
-          if (A[i] != B[j + i]) { M = FALSE; break; }
+          if (LANECMP (LANE (A, i)) != LANECMP (LANE (B, j + i))) {
+            M = FALSE;
+            break;
+          }
         }
-        if (M) IntRes1 |= (UINT16)(1u << j);
+        if (M) {
+          IntRes1 |= (UINT16)(1u << j);
+        }
       }
       break;
   }
 
-  //
-  // Polarity (imm8[5:4]) per the SDM / Bochs: positive and masked-positive are
-  // no-ops; negative is a full-width flip (invalid lanes become set); masked
-  // negative flips only the valid B lanes (invalid lanes stay clear).
-  //
   {
     UINT16  ValidMask = (UINT16)((1u << LanesB) - 1u);
     switch (Pol) {
@@ -1541,8 +1550,11 @@ PcmpxstrCompute (
     }
   }
 
-  *IntRes1Out = IntRes1;
-  *ValidLanesOut = (UINT16)((1u << LanesB) - 1u);   // B's lanes, for the ZF flag
+  #undef LANE
+  #undef LANECMP
+
+  *IntRes1Out    = IntRes1;
+  *ValidLanesOut = (UINT16)LanesB;
 }
 
 STATIC
@@ -1568,13 +1580,10 @@ EmuPcmpxstr (
   ExplicitLength = (Opcode == 0x60) || (Opcode == 0x61);
 
   Imm = (UINT8)In->Imm;
-  if ((Imm & 0x1) != 0) {
-    //
-    // Word form (imm8[0]=1) is not implemented: reject rather than silently
-    // computing byte semantics on word data.
-    //
-    return EFI_UNSUPPORTED;
-  }
+  //
+  // Both the byte and the word forms are implemented (imm8[0]), as are the
+  // signed and unsigned comparisons (imm8[1]); PcmpxstrCompute switches on them.
+  //
   X86GetXmm (In->Reg, A);
   if (In->Mod == 3) {
     X86GetXmm (In->Rm, B);
@@ -1593,8 +1602,20 @@ EmuPcmpxstr (
   if (Opcode == 0x60 || Opcode == 0x62) {
     UINT8  Out[16];
     if ((Imm >> 6) & 1) {
+      UINTN  Width = (Imm & 0x1) ? 2 : 1;
+
       for (UINTN j = 0; j < 16; j++) {
-        Out[j] = (IntRes1 & (1u << j)) ? 0xFF : 0x00;
+        Out[j] = 0x00;
+      }
+      //
+      // Expanded mask: one lane-width field per element, 0xFF/0xFFFF for a set
+      // bit and 0 otherwise (imm8[0] selects the element size).
+      //
+      for (UINTN j = 0; j < 16 / Width; j++) {
+        UINT8  Fill = (IntRes1 & (1u << j)) ? 0xFF : 0x00;
+        for (UINTN b = 0; b < Width; b++) {
+          Out[j * Width + b] = Fill;
+        }
       }
     } else {
       for (UINTN j = 0; j < 16; j++) {
