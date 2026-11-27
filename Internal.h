@@ -27,6 +27,24 @@
 #define SSE42HV_SIPI_VM86      1   // VM86 launch path (re-enabled for verification)
 
 //
+// Drive an AP's SIPI from the sender side: on a SIPI ICR write the hypervisor
+// records the vector and kicks the target AP with an INIT, because a SIPI
+// delivered to a CPU in VMX non-root produces no VM exit on this CPU class.
+// The AP's HandleInit then runs SipiEmulateAndLaunch on the guaranteed INIT
+// exit, instead of waiting for a SIPI exit that never comes.
+//
+// OFF in batch E.  The whole launch path works and is proven end to end -
+// VM86 trampoline, PE transition, deferred CR3/PML4 commit at LMA, entry into
+// the guest's secondary_startup_64 and start_secondary - but the AP then
+// deadlocks in the guest's cpuhp_ap_sync_alive(): the AP spins waiting for the
+// BSP to release it, while the BSP waits for the AP with interrupts disabled.
+// With the kick enabled Linux hangs at "Booting SMP configuration" instead of
+// bringing up one CPU and continuing, so it stays disabled until that guest
+// synchronisation is understood.  Turn it on to reproduce the AP trace.
+//
+#define SSE42HV_SIPI_SENDER_LAUNCH  0
+
+//
 // BSP real-mode thunk emulation.  CloverEFI's BiosVideo/BiosBlockIO still drop
 // into 16-bit Real Mode while they are UEFI applications.  A UG-less CPU cannot
 // run a guest with CR0.PE=0, so instead of deferring VMXON to ExitBootServices
@@ -175,6 +193,7 @@ typedef struct {
   /// back under VMX before the OS wake vector runs.
   ///
   UINT32                ApicId;             ///< xAPIC ID of this logical CPU (from CPUID(1) EBX[31:24])
+  BOOLEAN               Present;            ///< TRUE if firmware MP services reported this CPU
   UINT64                ParkVmcsPhys;       ///< Physical address of this CPU's park VMCS (or 0)
   UINT64                ParkSlotAddr;       ///< Physical address of this CPU's 256-byte park slot (or 0)
   UINT64                ParkFlagAddr;       ///< Physical address of the byte the park guest writes 1 to
@@ -219,6 +238,16 @@ typedef struct {
   // exactly as it was, so snapshot everything the transition rewrites.
   //
   BOOLEAN               GuestVm86Mode;     ///< TRUE while a real-mode thunk runs
+  //
+  // TRUE while a SIPI trampoline runs as a VM86 guest programmed by
+  // SipiSetupVm86Guest (the sender-side AP launch).  This is intentionally NOT
+  // GuestVm86Mode: the firmware-thunk semantics (skip LGDT/LIDT, forward I/O,
+  // park HLT) must stay off for the SIPI stub, while the dispatcher's generic
+  // "shadow -> VMCS" write-back must be suppressed because every handler on
+  // this path writes the VMCS directly (a VM86 guest's RIP is an EIP offset,
+  // and the `mov cr0` that leaves VM86 also clears RFLAGS.VM).
+  //
+  BOOLEAN               SipiVm86Guest;
   UINT64                Vm86SavedCr0;      ///< CR0 at the CR0.PE=0 write
   UINT64                Vm86SavedCr4;
   UINT64                Vm86SavedCr3;
@@ -301,16 +330,39 @@ typedef struct {
   // Inter-processor interrupt state, driven from the *sender* side (ICR writes)
   // because on this CPU class a SIPI delivered to a CPU already in VMX non-root
   // is not modelled as a VM exit, so the target's own view is incomplete.
-  // AP_STATE:
-  //   0 idle        - nothing pending
-  //   1 wait-sipi   - INIT received, waiting for the start-up IPI
-  //   2 sipi-seen   - SIPI received; the trampoline at vector<<12 must run
   //
-  UINT8                 ApState;
-  UINT8                 ApLastSipiVector;
+  // An INIT *does* produce a VM exit on the target, so the sender uses it as the
+  // reliable wake-up: after recording a SIPI it kicks the target AP with an INIT
+  // (see the ICR path in Msr.c), and the target's HandleInit runs the SIPI
+  // trampoline through Sipi.c on that guaranteed exit.
+  //
+  // AP_STATE:
+  //   0 idle        - no INIT/SIPI seen
+  //   1 wait-sipi   - INIT recorded by the sender; the target is halted
+  //   2 sipi-seen   - SIPI recorded and the INIT kick is on its way; the
+  //                   trampoline at vector<<12 must run
+  //   3 launched    - the target has already run SipiEmulateAndLaunch
+  //
+  // The sender CPU writes 1/2 and the target CPU advances 2 -> 3, so the fields
+  // are 32-bit and only touched with the Interlocked* helpers: the transition
+  // that decides who launches (2 -> 3) must not be observed half-way, and a
+  // SIPI VM exit racing the sender's INIT kick must not launch the AP twice.
+  //
+  volatile UINT32       ApState;
+  volatile UINT32       ApLastSipiVector;
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
+
+/**
+  Called from VmxExitAsm.S when VMRESUME returns (i.e. the VM entry was
+  rejected).  Logs the VM-instruction-error and the guest state, then returns to
+  the halt loop.  A silent root-mode halt is impossible to diagnose otherwise.
+**/
+VOID
+VmxResumeFailure (
+  VOID
+  );
 
 //
 // ASM helpers - implemented in VmxAsm.S / VmxAsm.asm.  These return

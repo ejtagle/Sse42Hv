@@ -1894,6 +1894,28 @@ Sse42HvDxeEntry (
   DEBUG ((DEBUG_INFO, "[Sse42Hv] detected %lu logical CPU(s)\n", NumCpus));
 
   //
+  // Publish every CPU's initial APIC ID into its VMX context here, before the
+  // host image is relocated.  The sender-side SIPI launch needs the target's
+  // APIC ID to kick it with an INIT (Msr.c), and S3ResumeInit - which used to
+  // be the only place that filled these in - is skipped entirely on firmware
+  // without the PI S3 stack (Clover), and can return early for other reasons.
+  //
+  {
+    UINTN  Cpu;
+
+    for (Cpu = 0; Cpu < NumCpus; Cpu++) {
+      EFI_PROCESSOR_INFORMATION  Info;
+
+      gVmxContext[Cpu].Present = TRUE;
+      gVmxContext[Cpu].ApicId  = (UINT32)Cpu;    // fallback: index as APIC ID
+      if (MpServices != NULL &&
+          !EFI_ERROR (MpServices->GetProcessorInfo (MpServices, Cpu, &Info))) {
+        gVmxContext[Cpu].ApicId = (UINT32)Info.ProcessorId;
+      }
+    }
+  }
+
+  //
   // Windows picks its APIC model from the MADT.  Rewrite it so only type-9
   // (Local x2APIC) structures exist: the guest then drives the virtualized
   // x2APIC MSRs and never programs the xAPIC MMIO window.  The rewrite also

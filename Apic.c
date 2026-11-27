@@ -58,6 +58,14 @@
 #define XAPIC_ICR_SELF_SHORTHAND  0x00040000u   // delivery shorthand: self
 #define XAPIC_ICR_ALLBUTSELF      0x000C0000u   // shorthand: all excluding self
 
+//
+// ICR low bits used to send an INIT.  Bit 12 is the read-only delivery-status
+// bit; the low half must not be written while it reads 1 (the write is lost).
+// Delivery mode 5 (INIT) is bits 10:8, level assert is bit 14, edge is bit 15.
+//
+#define XAPIC_ICR_DELIVERY_BUSY   BIT12
+#define XAPIC_ICR_INIT_ASSERT     0x00004500u
+
 STATIC BOOLEAN  mX2ApicMode[SSE42HV_MAX_VCPU];   // per CPU: each APIC has its own mode
 
 //
@@ -339,6 +347,63 @@ ApicMsrWrite (
   }
   MmioWrite32 (Base + Offset, (UINT32)(Value & 0xFFFFFFFFu));
   return EFI_SUCCESS;
+}
+
+/**
+  Send an INIT IPI to one APIC ID through the real local APIC.
+
+  This is the hypervisor's own wake-up (not a forwarding of a guest IPI): on
+  this CPU class the INIT signal is the only inter-processor event that reliably
+  produces a VM exit in a guest that is halted in VMX non-root.  The sender-side
+  SIPI launch in Msr.c uses it to make the target AP take an exit and run
+  SipiEmulateAndLaunch, because a SIPI delivered to a non-root guest does not
+  exit on this model.
+
+  The physical local APIC is kept in xAPIC mode (see the file header), so the
+  ICR is written through the MMIO window the platform mapped.  The guest's ICR
+  write that triggered this call may still be in flight, so wait for the
+  delivery-status bit to clear before writing, and again after.
+
+  @param  DestApicId  Destination initial APIC ID (ICR high byte).
+  @retval EFI_SUCCESS The INIT was accepted by the local APIC.
+  @retval EFI_TIMEOUT The ICR stayed busy for a bounded number of polls.
+**/
+EFI_STATUS
+ApicSendInitIpi (
+  IN UINT32  DestApicId
+  )
+{
+  UINTN             Base;
+  volatile UINT32  *IcrLowReg;
+  volatile UINT32  *IcrHighReg;
+  UINTN             Spin;
+
+  Base       = ApicMmioBase ();
+  IcrLowReg  = (volatile UINT32 *)(Base + XAPIC_ICR_LOW);
+  IcrHighReg = (volatile UINT32 *)(Base + XAPIC_ICR_HIGH);
+
+  //
+  // Bounded, but generous: the ICR clears as soon as the IPI is accepted, which
+  // is microseconds in this emulator.
+  //
+  for (Spin = 0; Spin < 1000000; Spin++) {
+    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
+      break;
+    }
+  }
+  if (Spin >= 1000000) {
+    return EFI_TIMEOUT;
+  }
+
+  *IcrHighReg = ((DestApicId & 0xFF) << 24);
+  *IcrLowReg  = XAPIC_ICR_INIT_ASSERT;
+
+  for (Spin = 0; Spin < 1000000; Spin++) {
+    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
+      return EFI_SUCCESS;
+    }
+  }
+  return EFI_TIMEOUT;
 }
 
 /**
