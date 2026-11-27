@@ -1152,9 +1152,10 @@ HandleVm86Privileged (
       //
       // In VM86 the hardware tables are pinned to 0/0xFFFF (the IVT), so report
       // back what the guest itself programmed with LGDT/LIDT - the shadow holds
-      // the pre-thunk values until it writes its own.  That keeps SGDT/SIDT
-      // consistent with the guest's model of the world instead of exposing our
-      // internal pinning.
+      // the pre-thunk values (seeded from the live GDTR/IDTR by
+      // VmxSnapshotLongMode) until the thunk writes its own.  That keeps
+      // SGDT/SIDT consistent with the guest's model of the world instead of
+      // exposing our internal pinning.
       //
       if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
         VMX_CPU_CONTEXT  *Ctx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
@@ -1419,6 +1420,16 @@ HandleVm86Privileged (
             (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, (UINTN)ThunkCtx->Vm86ShadowGdtrBase);
             (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, ThunkCtx->Vm86ShadowGdtrLimit);
           }
+          //
+          // N8: the deferred values have now been published into the VMCS, so
+          // the shadow must not outlive the thunk - a later SGDT/SIDT must
+          // never report a table from a previous thunk.  The next entry
+          // re-seeds it from the live GDTR/IDTR in VmxSnapshotLongMode.
+          //
+          ThunkCtx->Vm86ShadowGdtrBase  = 0;
+          ThunkCtx->Vm86ShadowGdtrLimit = 0;
+          ThunkCtx->Vm86ShadowIdtrBase  = 0;
+          ThunkCtx->Vm86ShadowIdtrLimit = 0;
           return TRUE;
         }
       }
@@ -1462,6 +1473,20 @@ HandleVm86Privileged (
             (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
                             (UINT32)(Bitmap & ~(UINTN)EXCEPTION_BITMAP_GP));
           }
+        }
+        //
+        // N8: same hygiene on the non-snapshot leave path (an AP's SIPI
+        // trampoline programs VM86 without VmxSnapshotLongMode): no
+        // descriptor shadow survives the leave.
+        //
+        {
+          VMX_CPU_CONTEXT  *LeaveCtx =
+            &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+
+          LeaveCtx->Vm86ShadowGdtrBase  = 0;
+          LeaveCtx->Vm86ShadowGdtrLimit = 0;
+          LeaveCtx->Vm86ShadowIdtrBase  = 0;
+          LeaveCtx->Vm86ShadowIdtrLimit = 0;
         }
     } else if (CrNum == 4) {
       VMX_CPU_CONTEXT  *Cr4Ctx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
@@ -3356,6 +3381,17 @@ VmxSnapshotLongMode (
   (VOID)VmxRead (VMCS_GUEST_IDTR_BASE, &Base);
   (VOID)VmxRead (VMCS_GUEST_IDTR_LIMIT, &Limit);
   Ctx->Vm86SavedIdtrBase = Base; Ctx->Vm86SavedIdtrLimit = Limit;
+  //
+  // N8: seed the deferred descriptor-table shadow from the real, pre-thunk
+  // GDTR/IDTR.  SGDT/SIDT executed in VM86 report this shadow (the hardware
+  // tables are pinned to the IVT there), so without seeding a thunk that
+  // queries the tables *before* its own LGDT/LIDT was answered with the
+  // previous thunk's values - the shadow was only ever written by LGDT/LIDT.
+  //
+  Ctx->Vm86ShadowGdtrBase  = Ctx->Vm86SavedGdtrBase;
+  Ctx->Vm86ShadowGdtrLimit = Ctx->Vm86SavedGdtrLimit;
+  Ctx->Vm86ShadowIdtrBase  = Ctx->Vm86SavedIdtrBase;
+  Ctx->Vm86ShadowIdtrLimit = Ctx->Vm86SavedIdtrLimit;
 
   Sel = 0; Base = 0; Limit = 0; Ar = 0;
   (VOID)VmxRead (VMCS_GUEST_TR_SELECTOR, &Sel);
