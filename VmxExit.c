@@ -153,6 +153,19 @@ STATIC UINT32  mVm86StringIoCount;
 STATIC UINT32  mVm86MsrUnhandled;
 STATIC UINT32  mApCrAccessLogged;
 
+//
+// A20-clear diagnostic (bounded: first occurrence per mechanism only).
+//
+// Vm86SpecialPortAccess below MASKS the guest's attempts to clear A20 because
+// the hypervisor's identity map, the relocated image and every guest/OS buffer
+// above 1 MiB depend on it.  That masking is deliberate, but it silently
+// discards a guest action that faithful gating would have to emulate (by
+// aliasing the 0x100000-0x1FFFFF window in the page tables).  Log the first
+// real attempt so we can tell whether that work is ever justified.
+//
+STATIC BOOLEAN  mA20ClearPort92Logged;
+STATIC BOOLEAN  mA20ClearKbcLogged;
+
 //------------------------------------------------------------------------------
 // VM86 port forwarding.
 //
@@ -200,6 +213,15 @@ Vm86SpecialPortAccess (
 
   if (Port == 0x92) {
     if (IsOut) {
+      if ((*Value & 0x02) == 0) {
+        if (!mA20ClearPort92Logged) {
+          mA20ClearPort92Logged = TRUE;
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] VM86: guest tried to CLEAR A20 via port 0x92 "
+                  "(value 0x%02x) - write masked, A20 stays on (first occurrence)\n",
+                  (UINT8)*Value));
+        }
+      }
       IoWrite8 (0x92, (UINT8)((*Value & 0xFF) | 0x02));      // A20 forced on
     } else {
       *Value = (*Value & ~0xFFu) | 0x02;
@@ -208,10 +230,29 @@ Vm86SpecialPortAccess (
   }
   if (Port == 0x64 && IsOut) {
     mKbcCmd = (UINT8)*Value;
-    if (mKbcCmd == 0xD1 || mKbcCmd == 0xDD || mKbcCmd == 0xDF) {
+    if (mKbcCmd == 0xDD || mKbcCmd == 0xDF) {
+      if (!mA20ClearKbcLogged) {
+        mA20ClearKbcLogged = TRUE;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VM86: guest tried to CLEAR A20 with KBC command "
+                "0x%02x - write masked, A20 stays on (first occurrence)\n",
+                mKbcCmd));
+      }
+      return TRUE;
+    }
+    if (mKbcCmd == 0xD1) {
       return TRUE;
     }
   } else if (Port == 0x60 && IsOut && mKbcCmd == 0xD1) {
+    if ((*Value & 0x02) == 0) {
+      if (!mA20ClearKbcLogged) {
+        mA20ClearKbcLogged = TRUE;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VM86: guest tried to CLEAR A20 with KBC 0xD1 "
+                "output-port data 0x%02x - write masked, A20 stays on "
+                "(first occurrence)\n", (UINT8)*Value));
+      }
+    }
     mKbcCmd = 0;
     return TRUE;
   }

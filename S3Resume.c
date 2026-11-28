@@ -131,6 +131,15 @@ __asm__ (
   "  cli\n"
   "  movw %cs, %ax\n"
   "  movw %ax, %ds\n"
+  //
+  // Fast A20 first.  The VMXON region and the park VMCS are arena pages above
+  // 1 MiB; ACPI requires the platform to hand us A20 on, but we do not assume
+  // it (a masked A20 would alias every one of those accesses into the first
+  // MiB).  Same fast-A20 sequence as the AP self-start stub.
+  //
+  "  inb  $0x92, %al\n"
+  "  orb  $0x02, %al\n"
+  "  outb %al, $0x92\n"
   "  movl %cr4, %eax\n"
   "  orl  $0x2000, %eax\n"
   "  movl %eax, %cr4\n"
@@ -208,6 +217,15 @@ __asm__ (
   "  cli\n"
   "  movw %cs, %ax\n"
   "  movw %ax, %ds\n"
+  //
+  // Fast A20 first: the BSP CR3 we are about to load points at page tables
+  // above 1 MiB, and the long-mode stack this stub hands to ApVmxEntry is a
+  // reserved allocation that may be above 1 MiB too.  ACPI requires the
+  // platform to leave A20 on; we verify it ourselves instead of trusting it.
+  //
+  "  inb  $0x92, %al\n"
+  "  orb  $0x02, %al\n"
+  "  outb %al, $0x92\n"
   "  lgdtl 0x140\n"
   "  lidtl 0x148\n"
   "  movl %cr4, %eax\n"
