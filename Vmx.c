@@ -1084,6 +1084,18 @@ VmxInitializeForCpu (
   //
   ZeroMem (Ctx, sizeof (*Ctx));
 
+  //
+  // The entry-time ACPI scan runs BEFORE this per-CPU bring-up, and ZeroMem just
+  // discarded what it published: re-apply the learned sleep state (PM1a_CNT port,
+  // \_S3/\_S5 SLP_TYP) so the SLP_EN trap compares the guest's write against the
+  // firmware's real port.  Without this the context field is 0 for the whole
+  // boot and Sse42HvAcpiResolveSleepPort() falls back to the PCD port - on
+  // Clover/SeaBIOS that made the OS's 0xB004 suspend write pass through to the
+  // hardware unvirtualised (measured: "S3 IO" never logged, "ACPI control:
+  // suspend to ram" in the emulator log, no wake vector published).
+  //
+  Sse42HvAcpiPublishToContext (Ctx);
+
   if (!VmxSupported ()) {
     return EFI_UNSUPPORTED;
   }

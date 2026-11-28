@@ -243,6 +243,38 @@ typedef struct {
   /// callback INIT-SIPI-SIPIs every AP to its slot so the APs come
   /// back under VMX before the OS wake vector runs.
   ///
+  //
+  // S3 wake chain (legacy firmware with no PI S3 stack - see
+  // docs/S3_WAKE_CHAIN_DESIGN.md, milestones M2/M3/M4).
+  //
+  // Armed when the firmware has NO EFI_S3_SAVE_STATE_PROTOCOL, i.e. when
+  // nothing of the PI S3 resume path exists to re-launch the hypervisor.  In
+  // that mode the driver owns the platform's wake vector: at the SLP_EN trap it
+  // records the OS's FACS waking vector in a reserved wake block, publishes its
+  // own stub there instead, and the stub (running after the platform reset)
+  // VMXONs and VMLAUNCHes into the OS vector as a VM86 guest.
+  //
+  // S3WakeChain and S3Armed are independent: the PI path arms S3 through the
+  // boot script, this path arms it through the wake block.  Exactly one of them
+  // can be active per boot.
+  //
+  BOOLEAN               S3WakeChain;        ///< TRUE: armed for the FACS-vector wake chain (no PI S3 stack)
+  UINT64                S3WakePagePhys;     ///< Physical address of the < 1 MiB wake page (stub + block), 0 = none
+  UINT64                S3WakePml4Phys;     ///< Identity PML4 the stub switches to (== gVmxHostBlock.Pml4Phys)
+  UINT64                S3WakePdpt32Phys;   ///< 32-bit PAE PDPT the wake VM86 guest runs on (U/S=0 above 1 MiB)
+  UINT64                S3FacsPhys;         ///< FACS physical address cached at ReadyToBoot, 0 = not found
+  UINT32                S3FacsLength;       ///< FACS length (offset 0x04)
+  UINT8                 S3FacsVersion;      ///< FACS version (offset 0x20)
+  //
+  // Wake-guest bookkeeping (VmxExit.c).  WakeGuestMode marks the OS wake vector
+  // as this CPU's guest: the VM86 -> protected-mode transition must CONTINUE
+  // FORWARD (the OS builds its own world) instead of restoring a long-mode
+  // snapshot, and I/O from the guest must be forwarded (real mode runs at
+  // CPL 0).  It stays TRUE for the life of the guest - the OS never returns.
+  //
+  BOOLEAN               WakeGuestMode;      ///< TRUE while the OS wake vector runs as our guest
+  BOOLEAN               WakeVm86Phase;      ///< TRUE while the wake guest is still in VM86
+
   UINT32                ApicId;             ///< xAPIC ID of this logical CPU (from CPUID(1) EBX[31:24])
   BOOLEAN               Present;            ///< TRUE if firmware MP services reported this CPU
   UINT64                ParkVmcsPhys;       ///< Physical address of this CPU's park VMCS (or 0)
@@ -598,6 +630,22 @@ Sse42HvAcpiResolveSleepPort (
   IN UINT16  ContextPort
   );
 
+/**
+  Write the learned ACPI sleep state (PM1a_CNT port, \_S3/\_S5 SLP_TYP) into one
+  per-CPU context.
+
+  Must be called for every CPU *after* VmxInitializeForCpu has zeroed its
+  context: the entry-time ACPI scan runs BEFORE the per-CPU VMX bring-up, so
+  without this the context's Pm1aCntPort stays 0 for the whole boot and the
+  SLP_EN trap compares the guest's write against the PCD fallback port instead
+  of the firmware's real one (measured on Clover/SeaBIOS: the OS's PM1a_CNT
+  write to 0xB004 was not recognised and reached the hardware unvirtualised).
+**/
+VOID
+Sse42HvAcpiPublishToContext (
+  IN VMX_CPU_CONTEXT  *Ctx
+  );
+
 EFI_STATUS
 VmxLaunchGuest (
   VOID
@@ -844,6 +892,19 @@ S3TestTriggerS3 (
   VOID
   );
 
+/**
+  ReadyToBoot hook of the S3 wake chain (legacy firmware with no PI S3 stack).
+
+  Caches the FACS physical address / length / version (the SLP_EN trap runs
+  after ExitBootServices and cannot walk gST) and disarms the chain - and with
+  it S3 itself - when the FACS cannot be found or has no 32-bit waking vector
+  field.  A no-op unless S3ResumeInit armed the wake-chain mode.
+**/
+VOID
+S3WakeChainPrepare (
+  VOID
+  );
+
 UINT64
 VmxHostVaToPa (
   IN VOID  *Va
@@ -889,6 +950,15 @@ extern VMX_HOST_BLOCK  gVmxHostBlock;
 // require them.
 //
 #define VMX_SEG_UNUSABLE  0x10000u
+
+//
+// S3 wake chain: CR0 the OS wake guest is told it has while it runs in VM86 /
+// real mode.  Architectural reset value (ET|CD|NW, PE=0, PG=0) - what the OS's
+// wake code reads back with `mov %cr0,%eax`, and therefore what makes its PE=1
+// write look like a real-mode -> protected-mode transition.  Shared between
+// S3Resume.c (the initial guest state) and VmxExit.c (the VM86 re-entry).
+//
+#define SSE42HV_S3_WAKE_REAL_CR0  0x60000010ull
 
 //
 // VMX_WRITE_OR_FAIL: write a VMCS field and bugcheck on failure.  The
