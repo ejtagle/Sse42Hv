@@ -350,6 +350,19 @@ ApicIsX2ApicMsr (
   )
 {
   UINT32  Offset;
+
+  //
+  // 0x802 (ID) and 0x803 (version) have no MMIO twin - ApicMsrRead
+  // synthesises them - so they are not in ApicMsrToOffset.  They must still
+  // be recognised here or they fall through to the generic MSR path and read
+  // as 0.  Measured: the Linux AP's secondary_startup_64 looks its CPU number
+  // up with RDMSR 0x802, so a 0 answer makes CPU1 take the "APIC ID not found"
+  // bail-out (or, worse, adopt CPU0's per-CPU data and stack) instead of
+  // becoming CPU1.
+  //
+  if (Msr == 0x802 || Msr == 0x803) {
+    return TRUE;
+  }
   if (Msr == 0x830 || Msr == 0x83F) {       // ICR (64-bit) and Self IPI
     return TRUE;
   }
