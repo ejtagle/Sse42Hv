@@ -4800,16 +4800,14 @@ HandleIoInstruction (
   }
   Ctx = &gVmxContext[CpuIndex];
 
-  Pm1aPort = Ctx->Pm1aCntPort;
-  if (Pm1aPort == 0) {
-    //
-    // ACPI scan did not populate the field yet (the FADT scan defers
-    // to ReadyToBoot if the config table was not installed at driver
-    // entry).  Fall back to the build-time PCD default (0x0604 on
-    // most x86 firmware, 0xB004 on Bochs/OVMF).
-    //
-    Pm1aPort = (UINT16)PcdGet16 (PcdSse42HvPm1aCntPort);
-  }
+  //
+  // A 0 field means "the ACPI scan did not learn the port yet" (it defers
+  // to ReadyToBoot if the config table was not installed at driver entry),
+  // NOT "nothing is trapped": the bitmaps are armed with the PCD fallback in
+  // that case.  Resolve it exactly as the arming did - the build-time PCD
+  // default (0x0604 on most x86 firmware, 0xB004 on Bochs/OVMF).
+  //
+  Pm1aPort = Sse42HvAcpiResolveSleepPort (Ctx->Pm1aCntPort);
 
   //
   // Decode the value being written (OUT direction only - INs to

@@ -1049,7 +1049,13 @@ S3TestTriggerS3 (
     }
   }
 
-  Pm1a = gVmxContext[0].Pm1aCntPort;
+  //
+  // Write the port the hypervisor actually traps: 0 in the context means
+  // "not learned yet" (deferred scan), so resolve it through the same PCD
+  // fallback the launch arming used.  Only if that is 0 too (nothing was
+  // armed) fall back to the FADT so the test still has a target.
+  //
+  Pm1a = Sse42HvAcpiResolveSleepPort (gVmxContext[0].Pm1aCntPort);
   if (Pm1a == 0) {
     Pm1a = (UINT16)*(UINT32 *)(UINTN)(Fadt + 0x40); // PM1a_CNT_BLK
   }

@@ -223,7 +223,15 @@ typedef struct {
   // from 4 files but were missing from the struct - added so the driver
   // actually links and the S3 entry/refusal logic compiles.
   // -------------------------------------------------------------------
-  UINT16                Pm1aCntPort;       ///< FADT PM1a_CNT I/O port (0xB004 on Bochs/OVMF, 0x0604 default)
+  //
+  // Pm1aCntPort: the FADT PM1a_CNT I/O port (0xB004 on Bochs/OVMF, 0x0604
+  // PCD default).  0 means "NOT KNOWN YET" - the context was zeroed and the
+  // entry-time ACPI scan deferred before publishing - and NEVER "not armed":
+  // the I/O bitmaps are always armed through Sse42HvAcpiGetSleepPort(), whose
+  // fallback is the PCD port.  Consumers must resolve the field with
+  // Sse42HvAcpiResolveSleepPort() before comparing/trapping it.
+  //
+  UINT16                Pm1aCntPort;       ///< FADT PM1a_CNT I/O port; 0 = unknown (deferred scan), not "unarmed"
   UINT8                 S3SlpTyp;           ///< \_S3 SLP_TYP value learned from the DSDT
   BOOLEAN               S3SlpTypValid;      ///< TRUE once mS3SlpTyp was parsed
   UINT8                 S5SlpTyp;           ///< \_S5 SLP_TYP value
@@ -575,6 +583,11 @@ VmxTrapIoPort (
 UINT16
 Sse42HvAcpiGetSleepPort (
   VOID
+  );
+
+UINT16
+Sse42HvAcpiResolveSleepPort (
+  IN UINT16  ContextPort
   );
 
 EFI_STATUS

@@ -512,9 +512,11 @@ Sse42HvIoBitmapSetTrap (
 
 //
 // Write the learned sleep-state fields into one per-CPU context.
-// Called from VmxInitCpuContext after its ZeroMem (VmxInitializeForCpuInner
-// wipes the whole context, so the fields must be re-published at arming
-// time) and from PublishSleepState for the whole-array publish.
+// Called only from PublishSleepState (below), i.e. only after a scan that
+// actually learned something.  When the entry-time scan defers, the
+// contexts stay as VmxInitializeForCpuInner zeroed them, so Pm1aCntPort is
+// still 0 ("unknown/deferred" - see Sse42HvAcpiResolveSleepPort) even
+// though VmxInitCpuContext armed the I/O bitmaps with the PCD fallback.
 //
 VOID
 Sse42HvAcpiPublishToContext (
@@ -550,6 +552,13 @@ PublishSleepState (
 
   CopyCtx = (VMX_CPU_CONTEXT *)VmxHostCopyOf ((VOID *)gVmxContext);
   if (CopyCtx != (VMX_CPU_CONTEXT *)gVmxContext) {
+    //
+    // Port is Sse42HvAcpiGetSleepPort(), i.e. the port the bitmaps are
+    // armed with (the PCD fallback included), so the copy sees the same
+    // value as the original array above.  It can be 0 only when the PCD
+    // default is 0 too - still "unknown / nothing armed", never a fake
+    // "unarmed" sentinel (see Sse42HvAcpiResolveSleepPort).
+    //
     for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
       CopyCtx[i].Pm1aCntPort   = Port;
       CopyCtx[i].S3SlpTyp      = mS3SlpTyp;
@@ -789,6 +798,32 @@ Sse42HvAcpiApplyS3Policy (
 }
 
 /**
+  Resolve a per-CPU Pm1aCntPort capture into the port the I/O bitmaps
+  really trap.  A field value of 0 means "not known yet", NOT "not
+  armed": VmxInitCpuContext arms the bitmaps through
+  Sse42HvAcpiGetSleepPort(), which falls back to the PCD port while the
+  FADT has not been parsed, and a context that was zeroed by
+  VmxInitializeForCpuInner is never published when the entry-time ACPI
+  scan defers to ReadyToBoot.  A 0 field therefore resolves to exactly
+  the PCD fallback the arming used; only a 0 PCD means nothing was
+  armed, and the 0 stays 0 then.
+
+  @param[in]  ContextPort  The CPU's Pm1aCntPort field (0 = unknown).
+  @return The I/O port PM1a_CNT is trapped on, or 0 if none was armed.
+**/
+UINT16
+Sse42HvAcpiResolveSleepPort (
+  IN UINT16  ContextPort
+  )
+{
+  if (ContextPort != 0) {
+    return ContextPort;
+  }
+
+  return FixedPcdGet16 (PcdSse42HvPm1aCntPort);
+}
+
+/**
   ReadyToBoot retry.  If the entry-time scan deferred (no ACPI tables
   yet), run it now - the tables are certainly installed before BDS
   launches the OS loader - and re-arm the I/O bitmaps if the port
@@ -807,7 +842,18 @@ Sse42HvAcpiLateUpdate (
     return;
   }
 
-  ArmedPort = gVmxContext[0].Pm1aCntPort;   // capture BEFORE the rescan
+  //
+  // Capture BEFORE the rescan.  Resolve it because 0 in the context
+  // means "not known yet", not "not armed": when the entry-time scan
+  // deferred, the scan never published the (still zeroed) field even
+  // though VmxInitCpuContext had armed the I/O bitmaps with the PCD
+  // fallback port.  Using the raw 0 here made the "port changed" test
+  // below false, so the bitmap kept trapping the PCD default and the
+  // firmware's real PM1a_CNT port stayed UNTRAPPED - an S3 write then
+  // reached the chipset without S3PerformArmedSleep, bypassing the
+  // whole S3 policy (no AP park, no VMXOFF, no refusal path).
+  //
+  ArmedPort = Sse42HvAcpiResolveSleepPort (gVmxContext[0].Pm1aCntPort);
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ACPI sleep scan deferred to ReadyToBoot - retrying\n"));
@@ -822,7 +868,13 @@ Sse42HvAcpiLateUpdate (
   }
 
   NewPort = Sse42HvAcpiGetSleepPort ();
-  if (NewPort != 0 && ArmedPort != 0 && NewPort != ArmedPort) {
+  //
+  // ArmedPort was resolved above, so it is 0 only when the PCD default is
+  // 0 too - i.e. the launch arming trapped nothing at all.  The newly
+  // learned port must still be trapped in that case, hence the "changed"
+  // test does not require ArmedPort != 0 (it only skips the un-trap half).
+  //
+  if (NewPort != 0 && NewPort != ArmedPort) {
     //
     // The bitmaps were armed at launch with the then-known port (the
     // PCD default if the FADT was not installed).  Re-arm: restore
@@ -840,9 +892,17 @@ Sse42HvAcpiLateUpdate (
       if (BitmapA == NULL || BitmapB == NULL) {
         continue;
       }
-      Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, ArmedPort, FALSE);
-      if (ArmedPort != 0xFFFF) {
-        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(ArmedPort + 1), FALSE);
+      //
+      // 0 means "nothing was armed" (a 0 PCD) and 0xFFFF is the "not
+      // armed" sentinel: neither has a PM1a_CNT+1 counterpart, and
+      // clearing bit (port + 1) for them would touch an unrelated port
+      // (0x0000) through the 16-bit wrap.
+      //
+      if (ArmedPort != 0) {
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, ArmedPort, FALSE);
+        if (ArmedPort != 0xFFFF) {
+          Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(ArmedPort + 1), FALSE);
+        }
       }
       Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, NewPort, TRUE);
       if (NewPort != 0xFFFF) {
