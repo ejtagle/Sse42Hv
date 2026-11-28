@@ -98,6 +98,8 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot
+gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChain
+gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts
 
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort

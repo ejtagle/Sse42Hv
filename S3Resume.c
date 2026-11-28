@@ -75,6 +75,31 @@ S3VmxReArm (
   );
 
 //
+// S3 wake chain (legacy firmware, no PI S3 stack).  Defined below with the
+// stub/block machinery; S3WakeChainPublish() and S3WakeChainPrepare() are
+// referenced before that point (and from DxeMain.c).
+//
+VOID
+S3WakeChainEntry (
+  IN UINTN  WakePage
+  );
+
+VOID
+S3WakeChainPrepare (
+  VOID
+  );
+
+//
+// The FADT walker lives with the S3 test trigger at the bottom of this file; the
+// wake-chain arming path (ReadyToBoot) needs it earlier.
+//
+STATIC
+UINT8 *
+S3FindFadt (
+  VOID
+  );
+
+//
 // ---------------------------------------------------------------------------
 // Park-slot layout (256 bytes per AP, inside one reserved page <64KB).
 // The stub code is position-independent: it addresses its parameters at
@@ -689,6 +714,1169 @@ Sse42HvApSelfStart (
 }
 
 //
+//
+// ===========================================================================
+// S3 wake chain - LEGACY firmware, i.e. firmware with no PI S3 stack
+// (no EFI_S3_SAVE_STATE_PROTOCOL, so nothing of S3Resume2Pei / the boot-script
+// executor exists to call S3VmxReArm).  Design: docs/S3_WAKE_CHAIN_DESIGN.md
+// sections 4.5, 5.3-5.7; milestones M2 (stub reaches C), M3 (VMXON +
+// VMLAUNCH into a VM86 guest) and M4 (the guest is the OS's own wake vector).
+//
+//   pre-sleep (SLP_EN trap)             post-reset (the platform jumps to us)
+//   -----------------------             -------------------------------------
+//   read the OS's FACS vector     --->  wake block (reserved RAM, finding F1)
+//   publish OUR < 1 MiB stub            stage 1: 16-bit real mode -> long mode
+//   WBINVD, VMXOFF, real OUT            stage 2: 64-bit C
+//                                       stage 3: VMXON, VMCLEAR/VMPTRLD, then
+//                                                VMLAUNCH into a VM86 guest
+//                                                whose entry is the OS vector
+//
+// Finding F1 is the reason the block exists: the FACS is a handoff to the
+// platform, and the OS saves/restores ACPI NVS across S3, so the stub must
+// NEVER re-read the FACS to find the OS vector.  The block is the only channel
+// between the two halves of the mechanism.
+//
+// Everything here runs from the RELOCATED IMAGE COPY (reserved memory) on the
+// wake side; the trap side runs from the copy too (it is the post-EBS VM-exit
+// context).  No UEFI boot services are used after the trap.
+// ===========================================================================
+//
+
+//
+// The wake block: a fixed-offset structure inside the < 1 MiB wake page, so the
+// 16-bit stub can reach it with DS = CS (base = page, 16-bit offsets).
+//
+//   0x000  stage 1 + stage 2 code (the FACS vector points at page + 0)
+//   0x100  WAKE_BLOCK (fields below, offsets are relative to this page)
+//   0x180  GDT (4 descriptors: null, 64-bit code 0x08, data 0x10, 16-bit code)
+//   0x1C0  GDTR (6 bytes)      0x1C8 IDTR (6 bytes)     0x1D0 far pointer
+//   0x1E0  stack top          0x1E8 C entry              0x1F0 ctx (= page)
+//
+// The assembler constants are EMITTED FROM THESE MACROS (see S3WakeStubAsm
+// below), so the C writer and the 16-bit code can never drift apart.
+//
+#define S3_WAKE_PAGE_SIZE       0x1000
+#define S3_WAKE_BLOCK_OFF       0x0200
+#define S3_WB_MAGIC_LO          0x00    ///< 'S','3','W','K'
+#define S3_WB_MAGIC_HI          0x04    ///< 'B','L','K','1'
+#define S3_WB_OSVECTOR          0x08    ///< UINT32: the OS's 32-bit FACS vector
+#define S3_WB_OSVEC64           0x0C    ///< UINT32: low half of the OS's 64-bit vector (0 if none)
+#define S3_WB_PAGE              0x10    ///< UINT64: this page (physical == virtual)
+#define S3_WB_PML4              0x18    ///< UINT64: identity PML4 the stub loads
+#define S3_WB_PDPT32            0x20    ///< UINT64: 32-bit PAE PDPT for the VM86 guest
+#define S3_WB_VMXON             0x28    ///< UINT64: BSP VMXON region
+#define S3_WB_VMCS              0x30    ///< UINT64: BSP VMCS
+#define S3_WB_FACS              0x38    ///< UINT64: FACS physical address (diagnostics)
+#define S3_WB_CENTRY            0x40    ///< UINT64: relocated S3WakeChainEntry
+#define S3_WB_CR0               0x48    ///< UINT64: CR0 for the real-mode trampoline
+#define S3_WB_CR4               0x50    ///< UINT64: CR4 for the real-mode trampoline
+#define S3_WB_CPUCOUNT          0x58    ///< UINT32
+#define S3_WB_MAGIC_LO_VAL      0x4B573353u   ///< 'S','3','W','K' little-endian
+#define S3_WB_MAGIC_HI_VAL      0x314B4C42u   ///< 'B','L','K','1' little-endian
+
+#define S3_WAKE_GDT_OFF         0x0280
+#define S3_WAKE_GDTR_OFF        0x02C0
+#define S3_WAKE_IDTR_OFF        0x02C8
+#define S3_WAKE_FARPTR_OFF      0x02D0
+#define S3_WAKE_STACK_OFF       0x02E0
+#define S3_WAKE_ENTRY_OFF       0x02E8
+#define S3_WAKE_CTX_OFF         0x02F0
+#define S3_WAKE_STACK_TOP       0x0F00  ///< 16-bit SP the stub starts with
+
+//
+// CR0 the guest is told it has while it runs in VM86 / real mode.  This is the
+// architectural reset value (ET|CD|NW, PE=0, PG=0) - what the OS's wake code
+// reads back with `mov %cr0,%eax`, and therefore what makes its PE=1 write look
+// like a real-mode -> protected-mode transition.
+//
+#define S3_WAKE_REAL_CR0        SSE42HV_S3_WAKE_REAL_CR0
+
+//
+// Emit the block/GDT offsets used by the 16-bit code as assembler symbols.
+// XSTR() stringifies the macro VALUE, so the assembler always sees the numbers
+// above.
+//
+#define S3_STR_(x)  #x
+#define S3_XSTR_(x) S3_STR_(x)
+
+__asm__ (
+  ".set S3W_WB_LO, "     S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO) "\n"
+  ".set S3W_WB_HI, "     S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) "\n"
+  ".set S3W_GDTR, "      S3_XSTR_ (S3_WAKE_GDTR_OFF) "\n"
+  ".set S3W_IDTR, "      S3_XSTR_ (S3_WAKE_IDTR_OFF) "\n"
+  ".set S3W_FARPTR, "    S3_XSTR_ (S3_WAKE_FARPTR_OFF) "\n"
+  ".set S3W_CR0, "       S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_CR0) "\n"
+  ".set S3W_CR4, "       S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_CR4) "\n"
+  ".set S3W_PML4, "      S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_PML4) "\n"
+  ".set S3W_STACK_TOP, " S3_XSTR_ (S3_WAKE_STACK_TOP) "\n"
+  );
+
+//
+// Entry breadcrumbs.  Every stage writes one byte to COM1 (0x3F8) through this
+// tiny real-mode subroutine, so a stub that dies between two of them is
+// localised exactly - there is no other channel before the hypervisor is back.
+// Letters: A = entered, M = block magic ok, G = descriptor tables loaded,
+// 4 = CR4 (PAE), P = CR3 (identity PML4), E = EFER.LME, C = CR0 (paging on),
+// L = 64-bit stage entered, K = calling the C stage; F = failure (halt).
+//
+__asm__ (
+  ".code16\n"
+  ".align 4\n"
+  ".globl S3WakeStubTemplate\n"
+  "S3WakeStubTemplate:\n"
+  "  cli\n"
+  "  cld\n"
+  "  movw %cs, %ax\n"
+  "  movw %ax, %ds\n"
+  "  movw %ax, %es\n"
+  "  movw %ax, %ss\n"
+  "  movw $S3W_STACK_TOP, %sp\n"
+  "  movb $0x41, %al\n"          // 'A' - we are running
+  "  call 3f\n"
+  //
+  // The block must be there before anything else is touched: a magic mismatch
+  // means the page was clobbered (or the FACS vector was not ours).
+  //
+  "  movl S3W_WB_LO, %eax\n"
+  "  cmpl $0x4B573353, %eax\n"
+  "  jne 2f\n"
+  "  movl S3W_WB_HI, %eax\n"
+  "  cmpl $0x314B4C42, %eax\n"
+  "  jne 2f\n"
+  "  movb $0x4D, %al\n"          // 'M' - magic ok
+  "  call 3f\n"
+  //
+  // Fast A20 before any > 1 MiB access (the page tables, the arena and the
+  // relocated image are all above it).  ACPI says the platform hands us A20 on;
+  // we do not assume it, exactly like the park and AP-start stubs.
+  //
+  "  inb  $0x92, %al\n"
+  "  orb  $0x02, %al\n"
+  "  outb %al, $0x92\n"
+  "  lgdtl S3W_GDTR\n"
+  "  lidtl S3W_IDTR\n"
+  "  movb $0x47, %al\n"          // 'G' - descriptor tables loaded
+  "  call 3f\n"
+  "  movl S3W_CR4, %eax\n"       // PAE (+ whatever CR4_FIXED0 requires)
+  "  movl %eax, %cr4\n"
+  "  movb $0x34, %al\n"          // '4'
+  "  call 3f\n"
+  "  movl S3W_PML4, %eax\n"      // identity PML4 (paging is still off)
+  "  movl %eax, %cr3\n"
+  "  movb $0x50, %al\n"          // 'P'
+  "  call 3f\n"
+  "  movl $0xC0000080, %ecx\n"
+  "  rdmsr\n"
+  "  orl  $0x100, %eax\n"        // EFER.LME
+  "  wrmsr\n"
+  "  movb $0x45, %al\n"          // 'E'
+  "  call 3f\n"
+  "  movl S3W_CR0, %eax\n"       // PE|PG|NE|... (from the block)
+  "  movl %eax, %cr0\n"
+  "  movb $0x43, %al\n"          // 'C'
+  "  call 3f\n"
+  //
+  // Enter the 64-bit stage with an IMMEDIATE far jump, the form the AP SIPI
+  // trampoline proves on this platform (`ljmpl $__KERNEL_CS,$pa_startup_64`).
+  // The indirect form (`jmp far [mem]`) was measured to fault here: the stub
+  // printed M,G,4,P,E,C and then triple-faulted at the jump, so the transition
+  // is re-encoded with the offset patched into the instruction by C.
+  //
+  //  66 EA <off32> <sel16>
+  //
+  "  .byte 0x66, 0xEA\n"
+  ".globl S3WakeStubFarOff\n"
+  "S3WakeStubFarOff:\n"
+  "  .long 0\n"
+  "  .word 0x0018\n"          // 32-bit code: the 16->32->64 path the SIPI trampoline proves
+  // Everything below up to the .code64 switch is 16-bit code.  It MUST stay
+  // before that switch: GAS would otherwise encode `movw $imm,%dx` and
+  // `decw %si` with 66 operand-size prefixes, which desynchronises the
+  // instruction stream in real mode (measured: the stub spun with no output).
+  //
+  // Failure path: print 'F' and halt.  Never fall through to the OS image on
+  // bare metal - running the OS's wake code without the hypervisor is worse
+  // than a hung machine.
+  //
+  "2:\n"
+  "  movw $0x3F8, %dx\n"
+  "  movb $0x46, %al\n"          // 'F'
+  "  outb %al, %dx\n"
+  "1:\n"
+  "  hlt\n"
+  "  jmp 1b\n"
+  //
+  // Breadcrumb writer: AL -> COM1.  Clobbers DX, BX, SI (nothing in stage 1
+  // uses them).  Polls LSR.THRE before every byte: the platform reset leaves
+  // the 16550 with its FIFO off, so a byte written while the THR is still busy
+  // is simply lost.
+  //
+  "3:\n"
+  "  movb %al, %bl\n"
+  "  movw $0x3FD, %dx\n"          // LSR (port 0x3FD does not fit in an imm8)
+  "  movw $0xFFFF, %si\n"
+  "4:\n"
+  "  inb  %dx, %al\n"
+  "  testb $0x20, %al\n"
+  "  jnz  5f\n"
+  "  decw %si\n"
+  "  jnz  4b\n"
+  "5:\n"
+  "  movw $0x3F8, %dx\n"
+  "  movb %bl, %al\n"
+  "  outb %al, %dx\n"
+  "  ret\n"
+  //
+  // 32-bit compatibility stage.  The 16-bit stage jumps HERE (selector 0x18,
+  // a D=1/L=0 code segment) and this stub performs the final 64-bit jump -
+  // the same two-step transition the AP SIPI trampoline proves on this
+  // platform (`ljmpl $__KERNEL32_CS, ...` then `ljmpl $__KERNEL_CS, ...`).
+  // A single 16-bit -> 64-bit far jump triple-faulted here (measured: the
+  // stub printed M,G,4,P,E,C and reset).
+  //
+  ".globl S3WakeStubEntry32\n"
+  "S3WakeStubEntry32:\n"
+  ".code32\n"
+  "  movw $0x10, %ax\n"
+  "  movw %ax, %ds\n"
+  "  movw %ax, %es\n"
+  "  movw %ax, %ss\n"
+  // NO stack load here.  This stage runs with CS.base = 0 (selector 0x18) at an
+  // ABSOLUTE offset the C writer patched into the far jump, so a stack field can
+  // only be addressed through a value that is not known at assembly time.  The
+  // RIP-relative form does not exist in 32-bit mode (it was a compile error:
+  // "register %rip is only available in 64-bit mode"), and an absolute
+  // relocation would point at the TEMPLATE's link-time address, not at the copy
+  // in the wake page.  The 64-bit stage that follows loads RSP from the block,
+  // which is where the stack is actually needed, so this stage stays
+  // memory-free and therefore position-independent.
+  //
+  // Poll LSR.THRE before the byte: the platform reset leaves the 16550 without a
+  // FIFO, so a byte written while the THR is still shifting out is DISCARDED.
+  // Measured: the unpolled '3'/'L' bytes never appeared, which made a working
+  // stub look like it had died two stages earlier.
+  //
+  "  movw $0x3FD, %dx\n"          // LSR (0x3FD does not fit in an imm8 port)
+  "1:\n"
+  "  inb  %dx, %al\n"
+  "  testb $0x20, %al\n"
+  "  jz   1b\n"
+  "  movw $0x3F8, %dx\n"
+  "  movb $0x33, %al\n"          // '3' - 32-bit compatibility mode
+  "  outb %al, %dx\n"
+  "  .byte 0xEA\n"                // jmp far ptr16:32 (immediate), offset patched by C
+  ".globl S3WakeStubFar64\n"
+  "S3WakeStubFar64:\n"
+  "  .long 0\n"
+  "  .word 0x0008\n"
+  //
+  // 64-bit stage.
+  //
+  // 64-bit stage: entered through the 16:32 far pointer above.
+  //
+  ".globl S3WakeStubEntry64\n"
+  "S3WakeStubEntry64:\n"
+  ".code64\n"
+  "  movw $0x10, %ax\n"
+  "  movw %ax, %ds\n"
+  "  movw %ax, %es\n"
+  "  movw %ax, %ss\n"
+  "  movq S3WakeStubStack(%rip), %rsp\n"
+  "  movw $0x3FD, %dx\n"          // LSR: see the '3' note above
+  "1:\n"
+  "  inb  %dx, %al\n"
+  "  testb $0x20, %al\n"
+  "  jz   1b\n"
+  "  movw $0x3F8, %dx\n"
+  "  movb $0x4C, %al\n"          // 'L' - long mode
+  "  outb %al, %dx\n"
+  "  movq S3WakeStubCtx(%rip), %rcx\n"
+  //
+  // The first-argument register depends on the toolchain ABI (rcx for the
+  // Microsoft x64 ABI this driver is built with - CLANGPDB - and rdi for
+  // SysV).  Put the context in BOTH: whichever the callee reads is correct,
+  // and the other is a caller-saved scratch register it will never touch.
+  //
+  "  movq %rcx, %rdi\n"
+  //
+  // ORDER MATTERS: the 'K' breadcrumb goes out BEFORE the C entry is loaded into
+  // RAX.  AL is the low byte of RAX, so loading the entry first and then writing
+  // 'K' (0x4B) into AL calls entry|0x4B instead of entry - measured on the rig:
+  // entry 0x3F07D6A2 became 0x3F07D64B, the call landed inside
+  // S3WakeChainSyncCopy (the function laid out just before S3WakeChainEntry) and
+  // the machine triple-faulted with a #GP there, never reaching the C stage.
+  //
+  "  movw $0x3FD, %dx\n"          // LSR: see the '3' note above
+  "1:\n"
+  "  inb  %dx, %al\n"
+  "  testb $0x20, %al\n"
+  "  jz   1b\n"
+  "  movw $0x3F8, %dx\n"
+  "  movb $0x4B, %al\n"          // 'K' - calling the C stage
+  "  outb %al, %dx\n"
+  "  movq S3WakeStubEntry(%rip), %rax\n"
+  "  call *%rax\n"
+  "9:\n"
+  "  hlt\n"
+  "  jmp 9b\n"
+  ". = S3WakeStubTemplate + " S3_XSTR_ (S3_WAKE_STACK_OFF) "\n"
+  ".globl S3WakeStubStack\n"
+  "S3WakeStubStack: .quad 0\n"
+  ". = S3WakeStubTemplate + " S3_XSTR_ (S3_WAKE_ENTRY_OFF) "\n"
+  ".globl S3WakeStubEntry\n"
+  "S3WakeStubEntry: .quad 0\n"
+  ". = S3WakeStubTemplate + " S3_XSTR_ (S3_WAKE_CTX_OFF) "\n"
+  ".globl S3WakeStubCtx\n"
+  "S3WakeStubCtx: .quad 0\n"
+  ".globl S3WakeStubTemplateEnd\n"
+  "S3WakeStubTemplateEnd:\n"
+  ".code64\n"
+  );
+extern UINT8  S3WakeStubTemplate[];
+extern UINT8  S3WakeStubTemplateEnd[];
+extern UINT8  S3WakeStubEntry64[];
+extern UINT8  S3WakeStubFarOff[];
+extern UINT8  S3WakeStubEntry32[];
+extern UINT8  S3WakeStubFar64[];
+
+STATIC UINTN  mS3WakePage;          ///< physical == virtual (below 1 MiB, identity mapped)
+STATIC UINTN  mS3WakePdpt32;        ///< isolated 32-bit PAE PDPT for the wake guest (F6)
+
+/**
+  Build (or rebuild) the contents of the wake page: stub template, GDT, GDTR,
+  IDTR, far pointer, stack top.  Everything that depends on the block's runtime
+  values is written by S3WakeChainPublish().
+
+  @param[in] Page      Physical (== virtual) address of the wake page.
+  @param[in] Pml4Phys  Identity PML4 the stub switches to.
+**/
+STATIC
+VOID
+S3WakeBuildPage (
+  IN UINTN   Page,
+  IN UINT64  Pml4Phys
+  )
+{
+  UINT8   *P = (UINT8 *)Page;
+  UINT64  *Gdt;
+  UINTN    TemplateSize;
+  UINTN    Entry64Off;
+
+  TemplateSize = (UINTN)S3WakeStubTemplateEnd - (UINTN)S3WakeStubTemplate;
+  //
+  // NOTE: the template is copied WHOLE, so its size legitimately exceeds
+  // S3_WAKE_BLOCK_OFF - it carries the three 64-bit data fields the 64-bit
+  // stage reads RIP-relative (stack top, C entry, context pointer) at
+  // 0x2E0..0x2F8, and those must survive the copy.  The only real constraints
+  // are that it fits in the page and that its *code* does not run into the
+  // block; Entry64Off is far below S3_WAKE_BLOCK_OFF.
+  //
+  // An earlier version rejected any template larger than the block offset and
+  // returned early - the page was then never built at all, the FACS woke into
+  // uninitialised RAM and Bochs logged "write beyond limit" forever.
+  //
+  if (TemplateSize > S3_WAKE_PAGE_SIZE) {
+    return;
+  }
+
+  ZeroMem (P, S3_WAKE_PAGE_SIZE);
+  CopyMem (P, S3WakeStubTemplate, TemplateSize);
+
+  Gdt = (UINT64 *)(P + S3_WAKE_GDT_OFF);
+  Gdt[0] = 0;
+  Gdt[1] = 0x00AF9B000000FFFFull;              // 0x08: 64-bit code, base 0, 4 GiB
+  Gdt[2] = 0x00CF93000000FFFFull;              // 0x10: data RW, base 0, 4 GiB
+  Gdt[3] = 0x00CF9B000000FFFFull;              // 0x18: 32-bit code (D=1, L=0)
+
+  *(UINT16 *)(P + S3_WAKE_GDTR_OFF + 0) = 0x1F;                  // 4 descriptors
+  *(UINT32 *)(P + S3_WAKE_GDTR_OFF + 2) = (UINT32)(Page + S3_WAKE_GDT_OFF);
+  *(UINT16 *)(P + S3_WAKE_IDTR_OFF + 0) = 0xFFFF;                // base 0: any fault
+  *(UINT32 *)(P + S3_WAKE_IDTR_OFF + 2) = 0;                     //   is a clean reset
+
+  //
+  // The 16-bit stage enters the 64-bit one with an IMMEDIATE far jump
+  // (`66 EA <off32> <sel16>`) whose 4-byte offset is patched here - the proven
+  // form the AP SIPI trampoline uses on this platform.  The indirect form
+  // (`jmp far [mem]`) triple-faulted here (measured: the stub printed
+  // M,G,4,P,E,C and reset at the jump).
+  //
+  Entry64Off = (UINTN)S3WakeStubEntry64 - (UINTN)S3WakeStubTemplate;
+  Entry64Off = (UINTN)S3WakeStubEntry64 - (UINTN)S3WakeStubTemplate;
+  *(UINT32 *)(P + ((UINTN)S3WakeStubFarOff - (UINTN)S3WakeStubTemplate)) =
+    (UINT32)(Page + (UINTN)S3WakeStubEntry32 - (UINTN)S3WakeStubTemplate);
+  *(UINT32 *)(P + ((UINTN)S3WakeStubFar64 - (UINTN)S3WakeStubTemplate)) =
+    (UINT32)(Page + Entry64Off);
+  //
+  // The far-pointer block field is kept filled too: it documents the intended
+  // transition and the publish diagnostic prints it.
+
+  *(UINT64 *)(P + S3_WAKE_STACK_OFF) = (UINT64)(Page + S3_WAKE_STACK_TOP - 0x10);
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PML4) = Pml4Phys;
+}
+
+/**
+  Build the isolated page tables the OS wake vector runs on while it is a
+  virtual-8086 guest (design finding F6 / risk R4).
+
+  N9 grants U/S=1 across 0-4 GiB so the firmware's own real-mode thunks can
+  write their low-memory scratch from CPL 3 (see the note in
+  VmxHostBuildIdentityPageTables).  The OS wake vector is NOT the firmware: it is
+  a guest-supplied blob, and it has no business writing hypervisor memory.  This
+  builds a private 32-bit PAE PDPT whose first 2 MiB stays user-accessible (the
+  real-mode IVT/BDA/EBDA and the OS's own real-mode blob/stack all live there)
+  and whose every other 2 MiB page is supervisor-only.
+
+  It only narrows the guest's access while the guest runs on our tables: once the
+  OS installs its own CR3 and runs at CPL 0 it can map anything, which no
+  page-table trick can prevent on a platform without EPT.
+
+  @retval TRUE  the wake guest has isolated page tables.
+**/
+STATIC
+BOOLEAN
+S3WakeBuildGuestPageTables (
+  VOID
+  )
+{
+  UINT64                 *Pml4;
+  UINT64                 *Pdpt;
+  UINT64                 *WakePdpt;
+  UINT64                 *WakePd[4];
+  EFI_PHYSICAL_ADDRESS    Pages;
+  UINTN                   i;
+  UINTN                   j;
+
+  if (gVmxHostBlock.Pml4Phys == 0) {
+    return FALSE;
+  }
+  Pml4 = (UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys;
+  Pdpt = (UINT64 *)(UINTN)(Pml4[0] & ~(UINT64)0xFFF);
+  if (Pdpt == NULL) {
+    return FALSE;
+  }
+
+  //
+  // One page for the PDPT and four for the page directories (0-4 GiB, 2 MiB
+  // pages), reserved so the OS can never reclaim them.
+  //
+  Pages = 0;
+  if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiReservedMemoryType,
+                                     5, &Pages))) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: isolated wake-guest page tables not allocated - "
+            "the OS wake vector will run on the N9 identity map\n"));
+    return FALSE;
+  }
+  WakePdpt = (UINT64 *)(UINTN)Pages;
+  for (i = 0; i < 4; i++) {
+    WakePd[i] = (UINT64 *)(UINTN)(Pages + (i + 1) * SIZE_4KB);
+  }
+  ZeroMem (WakePdpt, SIZE_4KB);
+  for (i = 0; i < 4; i++) {
+    UINT64  *SrcPd = (UINT64 *)(UINTN)(Pdpt[i] & ~(UINT64)0xFFF);
+
+    CopyMem (WakePd[i], SrcPd, SIZE_4KB);
+    for (j = 0; j < 512; j++) {
+      //
+      // Supervisor-only, except the first 2 MiB: the VM86 guest must be able to
+      // write the IVT/BDA/EBDA and its own real-mode code and stack there.
+      //
+      if ((i != 0) || (j != 0)) {
+        WakePd[i][j] &= ~(UINT64)BIT2;
+      }
+    }
+    WakePdpt[i] = ((UINT64)(UINTN)WakePd[i]) | BIT0;    // present only: PAE PDPTEs
+  }
+
+  mS3WakePdpt32 = (UINTN)Pages;
+  return TRUE;
+}
+
+/**
+  Allocate and build the < 1 MiB wake page.  Called at driver entry, only when
+  the firmware has NO PI S3 stack (the wake chain is the only resume route).
+
+  @retval EFI_SUCCESS  the page exists; the block is filled at the trap.
+**/
+STATIC
+EFI_STATUS
+S3WakeChainAllocate (
+  VOID
+  )
+{
+  EFI_PHYSICAL_ADDRESS  LowPage;
+  EFI_STATUS            Status;
+  UINTN                 Page;
+
+  if (gVmxHostBlock.Pml4Phys == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: no identity page tables yet - wake chain NOT armed\n"));
+    return EFI_NOT_READY;
+  }
+
+  LowPage = 0xFFFFF;
+  Status  = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, 1, &LowPage);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: no free page below 1 MiB (%r) - wake chain NOT "
+            "armed, S3 stays refused\n", Status));
+    return Status;
+  }
+  Page = (UINTN)LowPage;
+  if ((Page + S3_WAKE_PAGE_SIZE) > 0x100000 ||
+      (Page & 0xFFF) != 0 ||
+      (VmxHostVaToPa ((VOID *)Page) != (UINT64)Page)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: page 0x%lx unusable (must be < 1 MiB, 4 KiB "
+            "aligned and identity mapped, phys 0x%lx)\n",
+            (UINT64)Page, VmxHostVaToPa ((VOID *)Page)));
+    return EFI_DEVICE_ERROR;
+  }
+
+  S3WakeBuildPage (Page, gVmxHostBlock.Pml4Phys);
+  mS3WakePage = Page;
+
+  if (!S3WakeBuildGuestPageTables ()) {
+    mS3WakePdpt32 = 0;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: page 0x%lx (stub 0x%lx, block 0x%lx, gdt 0x%lx), "
+          "identity PML4 0x%lx, wake-guest PDPT 0x%lx\n",
+          (UINT64)Page, (UINT64)Page,
+          (UINT64)(Page + S3_WAKE_BLOCK_OFF), (UINT64)(Page + S3_WAKE_GDT_OFF),
+          gVmxHostBlock.Pml4Phys, (UINT64)mS3WakePdpt32));
+  return EFI_SUCCESS;
+}
+
+/**
+  Push the wake-chain fields into the RELOCATED IMAGE COPY's context array.
+
+  VmxHostSyncState() copies the whole per-CPU context and is only safe before a
+  vCPU is running (it would overwrite the copy's own SIPI/VM86 state machine -
+  see the note in AcpiSleep.c's PublishSleepState).  The wake chain adds its
+  fields after the BSP is already a guest, so it publishes exactly those fields.
+**/
+STATIC
+VOID
+S3WakeChainSyncCopy (
+  VOID
+  )
+{
+  VMX_CPU_CONTEXT  *Copy;
+  UINTN             i;
+
+  Copy = (VMX_CPU_CONTEXT *)VmxHostCopyOf ((VOID *)gVmxContext);
+  if (Copy == (VMX_CPU_CONTEXT *)gVmxContext) {
+    return;                                     // pre-relocation: one instance
+  }
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    Copy[i].S3WakeChain      = gVmxContext[i].S3WakeChain;
+    Copy[i].S3WakePagePhys   = gVmxContext[i].S3WakePagePhys;
+    Copy[i].S3WakePml4Phys   = gVmxContext[i].S3WakePml4Phys;
+    Copy[i].S3WakePdpt32Phys = gVmxContext[i].S3WakePdpt32Phys;
+    Copy[i].S3FacsPhys       = gVmxContext[i].S3FacsPhys;
+    Copy[i].S3FacsLength     = gVmxContext[i].S3FacsLength;
+    Copy[i].S3FacsVersion    = gVmxContext[i].S3FacsVersion;
+    Copy[i].S3Armed          = gVmxContext[i].S3Armed;
+  }
+}
+
+/**
+  ReadyToBoot: cache the FACS address/length/version (no gST at the trap) and
+  decide whether the wake chain can be serviced at all.
+
+  If the FACS cannot be found, or it advertises no 32-bit firmware waking vector
+  field, the chain is DISARMED here: S3Armed goes FALSE, so Sse42HvAcpiApplyS3
+  Policy (called right after this) removes \_S3 again and an S3-typed write is
+  refused exactly as in the unarmed configuration.  That is finding F5 (there is
+  nothing to chain to) and design section 6.3 item 2 (refuse rather than chain to
+  something we cannot service).
+**/
+VOID
+S3WakeChainPrepare (
+  VOID
+  )
+{
+  UINT8   *Fadt;
+  UINT64   Facs = 0;
+  UINT32   Length = 0;
+  UINT8    Version = 0;
+  UINTN    i;
+  STATIC UINTN  Calls;
+
+  if (!gVmxContext[0].S3WakeChain) {
+    return;
+  }
+  if (gVmxContext[0].S3FacsPhys != 0) {
+    return;                                     // already cached (idempotent)
+  }
+  Calls++;
+
+  Fadt = S3FindFadt ();
+  if (Fadt == NULL) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: FADT not found (call %lu)\n", (UINT64)Calls));
+    goto NotFound;
+  }
+  Facs = *(UINT64 *)(UINTN)(Fadt + 0x84);            // X_FIRMWARE_CTRL
+  if (Facs == 0) {
+    Facs = *(UINT32 *)(UINTN)(Fadt + 0x24);          // FIRMWARE_CTRL
+  }
+  if (Facs == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: FADT 0x%lx has no FACS pointer (call %lu)\n",
+            (UINT64)(UINTN)Fadt, (UINT64)Calls));
+    goto NotFound;
+  }
+  Length  = *(UINT32 *)(UINTN)(Facs + 0x04);
+  Version = *(UINT8 *)(UINTN)(Facs + 0x20);
+  if (Length < 0x0C + 4) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: FACS 0x%lx length 0x%x is too short for the "
+            "32-bit waking vector\n", Facs, Length));
+    goto NotFound;
+  }
+
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    gVmxContext[i].S3FacsPhys    = Facs;
+    gVmxContext[i].S3FacsLength  = Length;
+    gVmxContext[i].S3FacsVersion = Version;
+  }
+  S3WakeChainSyncCopy ();
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: FACS=0x%lx len=0x%x ver=%u (wake vector field %a), "
+          "wake page=0x%lx, stub entry=0x%lx\n",
+          Facs, Length, (UINT32)Version,
+          (Length > 32) ? "present (32+64-bit)" : "32-bit only",
+          gVmxContext[0].S3WakePagePhys, gVmxContext[0].S3WakePagePhys));
+  return;
+
+NotFound:
+  //
+  // First attempt (driver entry) only reports: the FACS may still appear before
+  // the OS is handed the tables.  The ReadyToBoot attempt is final - without a
+  // FACS there is nothing to chain to (finding F5), so S3 itself is disarmed
+  // again and Sse42HvAcpiApplyS3Policy (called right after) removes \_S3.
+  //
+  if (Calls < 2) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 wake: no usable FACS yet - will retry at ReadyToBoot\n"));
+    return;
+  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] S3 wake: no usable FACS at ReadyToBoot - disarming the wake "
+          "chain and S3 itself (nothing to chain to)\n"));
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    gVmxContext[i].S3WakeChain = FALSE;
+    gVmxContext[i].S3Armed     = FALSE;
+  }
+  S3WakeChainSyncCopy ();
+}
+
+/**
+  The trap side: record the OS's published wake vector in the wake block, fill
+  everything the stub needs, publish OUR stub into the FACS (and the rig's
+  private port hook), and flush.
+
+  Runs in the post-ExitBootServices VM-exit context on the BSP: no UEFI boot
+  services, no gST walk - only the cached fields and raw port I/O.
+
+  @retval TRUE   the block is filled and the stub is published - suspend.
+  @retval FALSE  nothing serviceable was published; the caller must NOT sleep.
+**/
+STATIC
+BOOLEAN
+S3WakeChainPublish (
+  VOID
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[0];
+  volatile UINT8   *Facs;
+  UINT8            *P;
+  UINT32            OsVector;
+  UINT64            OsVector64 = 0;
+  UINT64            Cr0Fixed0;
+  UINT64            Cr0Fixed1;
+  UINT64            Cr4Fixed0;
+  UINT64            Cr4Fixed1;
+  UINT64            Cr0;
+  UINT64            Cr4;
+  UINTN             i;
+
+  if (Ctx->S3FacsPhys == 0 || Ctx->S3WakePagePhys == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: no FACS (0x%lx) or no wake page (0x%lx) at the "
+            "SLP_EN trap - refusing the S3 write\n",
+            Ctx->S3FacsPhys, Ctx->S3WakePagePhys));
+    return FALSE;
+  }
+  Facs = (volatile UINT8 *)(UINTN)Ctx->S3FacsPhys;
+  OsVector = *(volatile UINT32 *)(UINTN)(Facs + 0x0C);       // firmware_waking_vector
+  if (Ctx->S3FacsLength > 32 && Ctx->S3FacsVersion >= 1) {
+    OsVector64 = *(volatile UINT64 *)(UINTN)(Facs + 0x18);   // x_firmware_waking_vector
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: FACS=0x%lx len=0x%x ver=%u wake32=0x%x wake64=0x%lx "
+          "page=0x%lx\n",
+          Ctx->S3FacsPhys, Ctx->S3FacsLength, (UINT32)Ctx->S3FacsVersion,
+          OsVector, OsVector64, Ctx->S3WakePagePhys));
+
+  //
+  // Refusal rules (design section 6.3): only a real-mode entry we can actually
+  // virtualise is serviceable.  A 64-bit-only or absent vector gets the write
+  // dropped, which is exactly what the unarmed path does - the platform then
+  // does whatever it would have done without us, and the FACS is left untouched.
+  //
+  if (OsVector == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: the OS published NO 32-bit wake vector (wake64="
+            "0x%lx) - refusing the S3 write (F5: nothing to chain to)\n",
+            OsVector64));
+    return FALSE;
+  }
+  if (OsVector >= 0x100000) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: wake vector 0x%x is not a real-mode entry "
+            "(>= 1 MiB) - refusing the S3 write\n", OsVector));
+    return FALSE;
+  }
+
+  //
+  // Fill the block.  Everything the post-reset stub needs is here: it must not
+  // re-read the FACS (finding F1 - the OS may restore ACPI NVS over it).
+  //
+  P = (UINT8 *)(UINTN)Ctx->S3WakePagePhys;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO) = S3_WB_MAGIC_LO_VAL;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) = S3_WB_MAGIC_HI_VAL;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR) = OsVector;
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVEC64)  = (UINT32)OsVector64;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PAGE)     = Ctx->S3WakePagePhys;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PDPT32)   =
+    (Ctx->S3WakePdpt32Phys != 0) ? Ctx->S3WakePdpt32Phys : gVmxHostBlock.Pdpt32Phys;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMXON)    = Ctx->VmxonRegionPhys;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMCS)     = Ctx->VmcsPhys;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_FACS)     = Ctx->S3FacsPhys;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CENTRY)   =
+    (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3WakeChainEntry);
+  *(UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CPUCOUNT) = Ctx->S3NumCpus;
+  *(UINT64 *)(P + S3_WAKE_STACK_OFF) = (UINT64)(Ctx->S3WakePagePhys +
+                                                 S3_WAKE_STACK_TOP - 0x10);
+  *(UINT64 *)(P + S3_WAKE_ENTRY_OFF) =
+    (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3WakeChainEntry);
+  *(UINT64 *)(P + S3_WAKE_CTX_OFF)   = Ctx->S3WakePagePhys;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PML4) = gVmxHostBlock.Pml4Phys;
+
+  //
+  // The CR0/CR4 the 16-bit stage loads.  The CPU is at its reset state, so both
+  // are built from the VMX capability MSRs (FIXED0 gives the bits that must be
+  // 1 - PE/PG on a part without Unrestricted Guest - and FIXED1 the bits that
+  // may be 1).  CR4 keeps PAE for the 4-level identity map; VMXE is set later,
+  // by the 64-bit stage, right before VMXON.
+  //
+  Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
+  Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+  Cr0 = (Cr0Fixed0 | CR0_PE | CR0_PG | BIT5 /*NE*/ | BIT4 /*ET*/ |
+         BIT30 /*CD*/ | BIT29 /*NW*/) & Cr0Fixed1;
+  //
+  // CR4.VMXE is deliberately EXCLUDED here even though IA32_VMX_CR4_FIXED0
+  // contains it (0x2000 on this CPU model).  The S3 reset also cleared
+  // IA32_FEATURE_CONTROL, and setting CR4.VMXE while VMX is locked off is a
+  // #GP - which in real mode is a triple fault and a reset loop.  The 64-bit
+  // stage locks IA32_FEATURE_CONTROL first and only then sets CR4.VMXE, the
+  // same order S3VmxReArm uses.
+  //
+  Cr4 = ((Cr4Fixed0 & ~(UINT64)CR4_VMXE) | BIT5 /*PAE*/) & Cr4Fixed1;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0) = Cr0;
+  *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4) = Cr4;
+
+  //
+  // Publish.  FACS+0x0C is the architectural handoff; FACS+0x18 is zeroed so the
+  // platform stays on the 32-bit path (mirrors what the OS does, and only when
+  // the field is architecturally present).
+  //
+  *(volatile UINT32 *)(UINTN)(Facs + 0x0C) = (UINT32)Ctx->S3WakePagePhys;
+  if (Ctx->S3FacsLength > 32 && Ctx->S3FacsVersion >= 1) {
+    *(volatile UINT64 *)(UINTN)(Facs + 0x18) = 0;
+  }
+
+  //
+  // Rig scaffolding: this emulator's S3 wake reads the vector from a private
+  // port block (0x4FA..0x4FD, LSB first), NOT from the FACS - see
+  // docs/S3_WAKE_CHAIN_DESIGN.md 3.5 and edkenv/Bochs bochs iodev/keyboard.cc.
+  // Gated by PcdSse42HvS3WakeChainPorts (default TRUE on the rig; a real
+  // platform should build it FALSE and rely on the FACS alone).
+  //
+  if (FeaturePcdGet (PcdSse42HvS3WakeChainPorts)) {
+    for (i = 0; i < 4; i++) {
+      IoWrite8 ((UINT16)(0x4FA + i), (UINT8)(Ctx->S3WakePagePhys >> (i * 8)));
+    }
+  }
+
+  //
+  // The stub and the block must be in RAM before the platform resets.  ACPI
+  // tells OSPM to flush caches before SLP_EN for exactly this reason.
+  //
+  AsmWbinvd ();
+
+  //
+  // DIAGNOSTIC: read the wake page back from root mode.  The next consumer is
+  // real mode after a platform reset, where nothing can be inspected without a
+  // debugger, so every value the stub depends on is logged here instead.
+  //
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: block magic=0x%x 0x%x vec=0x%x entry=0x%lx "
+          "stack=0x%lx\n",
+          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO),
+          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI),
+          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR),
+          *(volatile UINT64 *)(P + S3_WAKE_ENTRY_OFF),
+          *(volatile UINT64 *)(P + S3_WAKE_STACK_OFF)));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: stub far=0x%x:0x%x gdtr=0x%lx/0x%x gdt1=0x%lx "
+          "gdt2=0x%lx cr0=0x%lx cr4=0x%lx\n",
+          (UINT32)*(volatile UINT16 *)(P + S3_WAKE_FARPTR_OFF + 4),
+          *(volatile UINT32 *)(P + S3_WAKE_FARPTR_OFF),
+          (UINT64)*(volatile UINT32 *)(P + S3_WAKE_GDTR_OFF + 2),
+          (UINT32)*(volatile UINT16 *)(P + S3_WAKE_GDTR_OFF),
+          *(volatile UINT64 *)(P + S3_WAKE_GDT_OFF + 8),
+          *(volatile UINT64 *)(P + S3_WAKE_GDT_OFF + 16),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4)));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 wake: published stub 0x%lx (OS vector 0x%x saved in "
+          "block 0x%lx), FACS+0x0C=0x%x%s\n",
+          Ctx->S3WakePagePhys, OsVector,
+          Ctx->S3WakePagePhys + S3_WAKE_BLOCK_OFF,
+          *(volatile UINT32 *)(UINTN)(Facs + 0x0C),
+          FeaturePcdGet (PcdSse42HvS3WakeChainPorts) ? ", ports 0x4FA..0x4FD written" : ""));
+  return TRUE;
+}
+
+/**
+  Build the VM86 guest state for the OS's 32-bit real-mode wake vector.
+
+  This is the "fourth guest mode" of the design (section 5.7): the guest enters
+  in VM86 at CS:IP = vector>>4 : vector&0xF exactly like the SIPI trampoline
+  (SipiSetupVm86Guest) and the firmware thunk entry (VmxEnterVm86RealMode), but
+  it has NO long-mode snapshot to return to.  When its `mov cr0` sets PE=1 the
+  forward-continuation leave path (VmxLeaveWakeGuest) keeps the guest's own
+  CS/RIP/CR0 and lets the OS build its own protected mode, paging and long mode.
+
+  Two hard requirements carried over from the VM86 work:
+    * CR4.VME must survive CR4_FIXED1, otherwise every `INT n` the OS's real-mode
+      code issues is a #GP instead of hardware-walked IVT vectoring;
+    * EFER.LME must be 0 and the IA-32e VM-entry control clear, or VM entry fails
+      with "RFLAGS.VM with IA-32e".
+
+  @param[in] Ctx     BSP context (the preserved, relocated-image instance).
+  @param[in] Vector  The OS's published 32-bit firmware waking vector.
+
+  @retval EFI_SUCCESS  the VMCS holds a legal VM86 guest at Vector.
+**/
+STATIC
+EFI_STATUS
+VmxSetupWakeVm86Guest (
+  IN VMX_CPU_CONTEXT  *Ctx,
+  IN UINT32            Vector
+  )
+{
+  UINT64  Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
+  UINT64  Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+  UINT64  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+  UINT64  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+  UINT64  GuestCr0;
+  UINT64  GuestCr4;
+  UINT64  Pdpt;
+  UINTN   EntryCtls = 0;
+  UINTN   Bitmap = 0;
+  UINT32  CsBase;
+  UINT32  CsSel;
+  UINT32  Vm86Ar = 0x0000F3;            // present, DPL 3, data/code, accessed
+
+  if (Vector == 0 || Vector >= 0x100000) {
+    return EFI_INVALID_PARAMETER;
+  }
+  if (gVmxHostBlock.Tss == NULL || gVmxHostBlock.GuestGdt == NULL) {
+    return EFI_UNSUPPORTED;
+  }
+
+  //
+  // The real CR0/CR4 must be legal for a VM86 guest on a part with no
+  // Unrestricted Guest: PE|PG are FIXED0, PAE is needed for the 4-entry PDPT,
+  // and VME buys hardware INT vectoring.
+  //
+  GuestCr0 = (S3_WAKE_REAL_CR0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
+  GuestCr0 &= ~((UINT64)(BIT30 /*CD*/ | BIT29 /*NW*/));
+  GuestCr4 = (Cr4Fixed0 | BIT5 /*PAE*/ | BIT0 /*VME*/) & Cr4Fixed1;
+
+  Pdpt = (Ctx->S3WakePdpt32Phys != 0) ? Ctx->S3WakePdpt32Phys
+                                      : gVmxHostBlock.Pdpt32Phys;
+  if (Pdpt == 0) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // Guest/host masks: the pre-sleep launch already installed PE|PG|CD|NW for
+  // CR0 and OSXSAVE|VMXE for CR4, but re-assert them - the wake guest depends on
+  // its `mov cr0` writes being trapped (PE=1 leaves VM86 through the #GP handler,
+  // and every later CR0.PG write comes through the CR-access exit).
+  //
+  VMX_WRITE_OR_FAIL (VMCS_CR0_GUEST_HOST_MASK, CR0_PE | CR0_PG | BIT30 | BIT29);
+  VMX_WRITE_OR_FAIL (VMCS_CR4_GUEST_HOST_MASK, CR4_OSXSAVE | CR4_VMXE);
+  //
+  // The guest sees the architectural real-mode CR0 (PE=0, PG=0).  That is what
+  // makes the OS's `mov %cr0,%eax / orb $PE / mov %eax,%cr0` sequence look like
+  // a real-mode -> protected-mode transition instead of "paging is already on".
+  //
+  VMX_WRITE_OR_FAIL (VMCS_CR0_READ_SHADOW, S3_WAKE_REAL_CR0);
+  VMX_WRITE_OR_FAIL (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE);
+
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_CR0, GuestCr0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_CR4, GuestCr4);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_CR3, (UINTN)Pdpt);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_DR7, 0x400);
+
+  CsBase = Vector & 0xFFFF0;
+  CsSel  = CsBase >> 4;
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_RIP, (UINTN)(Vector & 0xF));
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_RSP, 0xFFFE);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_RFLAGS, 0x20002);          // VM=1, IF=0, bit1
+
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_CS_SELECTOR, (UINTN)CsSel);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_CS_BASE, (UINTN)CsBase);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_CS_LIMIT, 0xFFFF);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_CS_ACCESS_RIGHTS, Vm86Ar);
+
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_SS_SELECTOR, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_SS_BASE, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_SS_LIMIT, 0xFFFF);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_SS_ACCESS_RIGHTS, Vm86Ar);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_DS_SELECTOR, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_DS_BASE, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_DS_LIMIT, 0xFFFF);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_DS_ACCESS_RIGHTS, Vm86Ar);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_ES_SELECTOR, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_ES_BASE, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_ES_LIMIT, 0xFFFF);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_ES_ACCESS_RIGHTS, Vm86Ar);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_FS_SELECTOR, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_FS_BASE, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_FS_LIMIT, 0xFFFF);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_FS_ACCESS_RIGHTS, Vm86Ar);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_GS_SELECTOR, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_GS_BASE, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_GS_LIMIT, 0xFFFF);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_GS_ACCESS_RIGHTS, Vm86Ar);
+
+  //
+  // TR: the hypervisor's own zero-filled 64-bit TSS, exactly as
+  // VmxWriteVm86Tr (VmxExit.c) programs it for a VM86 guest.  VM entry validates
+  // it, and with CR4.VME the CPU reads the 32-byte VME interrupt redirection
+  // bitmap out of it at (I/O map base - 32); all zeroes redirects every vector
+  // through the V86 IVT, which is what real-mode code expects.  LDTR unusable.
+  //
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_SELECTOR,
+                     (UINTN)(gVmxHostBlock.GuestTrSelector & 0xFFF8));
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_BASE, (UINTN)gVmxHostBlock.Tss);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_LIMIT, 0x67);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8B);       // busy 64-bit TSS
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_LDTR_SELECTOR, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_LDTR_BASE, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_LDTR_LIMIT, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_LDTR_ACCESS_RIGHTS, VMX_SEG_UNUSABLE);
+
+  //
+  // In VM86 the vectors are the real-mode IVT at linear 0: GDTR/IDTR must be
+  // 0/0xFFFF or VM entry rejects the guest (a long-mode GDT limit is invalid for
+  // a VM86 guest).  LGDT/LIDT executed by the guest are virtualised by the #GP
+  // handler, which is what lets the OS install its own tables before the
+  // protected-mode transition.
+  //
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_GDTR_BASE, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_GDTR_LIMIT, 0xFFFF);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_IDTR_BASE, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_IDTR_LIMIT, 0xFFFF);
+
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_IA32_DEBUGCTL, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_SYSENTER_CS, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_SYSENTER_ESP, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_SYSENTER_EIP, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_LINK_POINTER, 0xFFFFFFFFFFFFFFFFull);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_ACTIVE);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_INTERRUPTIBILITY, 0);
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_PENDING_DBG_EXCEPTIONS, 0);
+  VMX_WRITE_OR_FAIL (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+
+  //
+  // A legacy VM86 guest must not be entered as IA-32e: clear the entry control
+  // here (the preserved VMCS still has it set from the OS's long-mode guest) and
+  // clear LME/LMA in the EFER shadow.
+  //
+  if (VmxRead (VMCS_CTRL_ENTRY, &EntryCtls) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_ENTRY, (UINT32)EntryCtls & ~VM_ENTRY_LONG_MODE);
+  }
+  VmxSetGuestEfer (Ctx, Ctx->GuestEfer & ~(UINT64)(BIT8 | BIT10));
+
+  //
+  // #GP interception is what turns the guest's privileged instructions into
+  // emulated transitions; it is armed only while this CPU is in VM86 and dropped
+  // by the leave path.
+  //
+  if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                    (UINT32)(Bitmap | EXCEPTION_BITMAP_GP));
+  }
+
+  Ctx->WakeGuestMode = TRUE;
+  Ctx->WakeVm86Phase = TRUE;
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 WAKE: VM86 guest: vector 0x%x -> CS=%04x base=0x%x "
+          "rip=0x%x, cr0=0x%lx cr4=0x%lx cr3=0x%lx efer=0x%lx vme=%u\n",
+          Vector, CsSel, CsBase, (UINT32)(Vector & 0xF), GuestCr0, GuestCr4,
+          Pdpt, Ctx->GuestEfer, (UINT32)(((GuestCr4 & BIT0) != 0) ? 1 : 0)));
+  return EFI_SUCCESS;
+}
+
+
+/**
+  Stage 3: the C entry the 64-bit part of the wake stub calls.
+
+  Runs after the platform's S3 reset, in long mode on the identity page tables,
+  from the RELOCATED IMAGE COPY (reserved memory).  Its job is to bring VMX back
+  up and VMLAUNCH into the OS's own wake vector as a VM86 guest.
+
+  There is no UEFI here: no boot services, no original image.  The only inputs
+  are the wake page (argument) and the preserved context/arena.
+
+  @param[in] WakePage  Physical (== virtual) address of the wake page.
+**/
+VOID
+S3WakeChainEntry (
+  IN UINTN  WakePage
+  )
+{
+  UINT8            *P = (UINT8 *)WakePage;
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[0];
+  UINT64            FeatureCtl;
+  UINT32            Vector;
+  UINT32            Err;
+  EFI_STATUS        Status;
+
+  //
+  // The reset killed the UART (Bochs re-inits the 16550); bring it back before
+  // anything is logged.  Same first step as the PI re-arm path.
+  //
+  SerialPortInitialize ();
+  DEBUG ((DEBUG_INFO,
+          "\n[Sse42Hv] S3 WAKE: stage 3 (C) entered, wake page 0x%lx, "
+          "vector 0x%x\n", (UINT64)WakePage,
+          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR)));
+
+  if (*(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO) != S3_WB_MAGIC_LO_VAL ||
+      *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) != S3_WB_MAGIC_HI_VAL) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 WAKE: wake block magic mismatch - halting\n"));
+    CpuDeadLoop ();
+  }
+  Vector = *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR);
+  if (Vector == 0 || Vector >= 0x100000) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: OS vector 0x%x unusable - halting (never fall "
+            "through to the OS image on bare metal)\n", Vector));
+    CpuDeadLoop ();
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 WAKE: block: vmxon=0x%lx vmcs=0x%lx pml4=0x%lx pdpt32=0x%lx "
+          "cr0=0x%lx cr4=0x%lx cpu=%u\n",
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMXON),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_VMCS),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PML4),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PDPT32),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0),
+          *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4),
+          *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CPUCOUNT)));
+
+  //
+  // IA32_FEATURE_CONTROL: the S3 CPU reset clears it on this emulator.  If it is
+  // unlocked, lock it with VMX-outside-SMX; if it is locked without VMX we can
+  // never re-arm.  Same policy as S3VmxReArm.
+  //
+  FeatureCtl = AsmReadMsr64 (MSR_IA32_FEATURE_CONTROL);
+  if ((FeatureCtl & 1) == 0) {
+    AsmWriteMsr64 (MSR_IA32_FEATURE_CONTROL, FeatureCtl | 1 | 4);
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 WAKE: IA32_FEATURE_CONTROL 0x%lx re-locked with "
+            "VMX-outside-SMX\n", FeatureCtl));
+  } else if ((FeatureCtl & 4) == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: FEATURE_CONTROL locked without VMX - cannot "
+            "re-arm, halting\n"));
+    CpuDeadLoop ();
+  }
+
+  AsmWriteCr4 (AsmReadCr4 () | CR4_VMXE);
+  Err = AsmVmxon (Ctx->VmxonRegionPhys);
+  if (Err != 0) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 WAKE: VMXON(0x%lx) err=%u - halting\n",
+            Ctx->VmxonRegionPhys, Err));
+    CpuDeadLoop ();
+  }
+
+  //
+  // VMCLEAR first: the VMCS memory survived the reset, but the CPU's "launched"
+  // state did not.  Same reason the PI path does it.
+  //
+  Err = AsmVmclear (Ctx->VmcsPhys);
+  if (Err != 0) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 WAKE: VMCLEAR err=%u - halting\n", Err));
+    CpuDeadLoop ();
+  }
+  Err = AsmVmptrld (Ctx->VmcsPhys);
+  if (Err != 0) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 WAKE: VMPTRLD err=%u - halting\n", Err));
+    CpuDeadLoop ();
+  }
+
+  //
+  // Build the OS wake guest.  Deliberately NOT AsmVmxLaunchTrampoline(): that
+  // captures THIS function's RIP/RSP/RFLAGS as the guest state, which is the
+  // opposite of what is wanted here - the guest is the OS's vector, in the OS's
+  // mode, with the OS's registers.
+  //
+  Status = VmxSetupWakeVm86Guest (Ctx, Vector);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: wake-guest VMCS build failed (%r) - halting\n",
+            Status));
+    CpuDeadLoop ();
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 WAKE: VMLAUNCH -> VM86 guest at CS:IP = %04x:%04x "
+          "(linear 0x%x), the OS's own wake vector\n",
+          (UINT32)((Vector >> 4) & 0xFFFF), (UINT32)(Vector & 0xF), Vector));
+
+  Err = AsmVmlaunch ();
+  //
+  // Reached only when VM entry failed: the host state is the preserved one, so
+  // the exit trampoline never ran and we are still on this stack.
+  //
+  {
+    UINTN  InstrErr = 0;
+
+    (VOID)AsmVmread (VMCS_RO_INSTR_ERROR, &InstrErr);
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: VMLAUNCH failed err=%u instr_error=0x%lx - "
+            "halting\n", Err, (UINT64)InstrErr));
+  }
+  CpuDeadLoop ();
+}
+
 // ---------------------------------------------------------------------------
 // S3ResumeInit: called from DxeMain AFTER AP bring-up (the per-CPU
 // contexts exist and MP services can report APIC IDs) and BEFORE the
@@ -710,6 +1898,7 @@ S3ResumeInit (
   UINTN                     i;
   UINTN                     ApCount;
   UINT32                    Err;
+  EFI_PROCESSOR_INFORMATION Info2;
 
   if (NumCpus < 1 || NumCpus > SSE42HV_MAX_VCPU) {
     return EFI_INVALID_PARAMETER;
@@ -762,13 +1951,53 @@ S3ResumeInit (
                   (VOID **)&S3SaveState
                   );
   if (EFI_ERROR (Status)) {
+    //
+    // No PI S3 stack: this is the LEGACY firmware case, and it is now the
+    // second arming mode rather than a refusal.  The driver owns the platform's
+    // wake vector instead of the boot script (design section 4.1: "vector
+    // chain"); S3WakeChainPrepare() runs at ReadyToBoot to cache the FACS and
+    // decide whether the chain is serviceable at all.
+    //
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (%r) - this firmware "
-            "has no PI S3 boot-script stack (CloverEFI omits S3SaveStateDxe/"
-            "S3Resume2Pei), and no alternative hook runs before the OS wake "
-            "vector; S3 stays REFUSED, cannot be armed here, and \\_S3 is "
-            "removed so the guest never offers it\n", Status));
-    return Status;
+            "has no PI S3 boot-script stack, so the PI resume path cannot re-arm "
+            "the hypervisor; trying the FACS wake chain instead\n", Status));
+    if (!FeaturePcdGet (PcdSse42HvS3WakeChain)) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] S3: wake chain DISABLED by PcdSse42HvS3WakeChain - "
+              "S3 stays REFUSED and \\_S3 is removed\n"));
+      return Status;
+    }
+    Status = S3WakeChainAllocate ();
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: wake chain could not be prepared (%r) - S3 stays "
+              "REFUSED and \\_S3 is removed\n", Status));
+      return Status;
+    }
+    for (i = 0; i < NumCpus; i++) {
+      gVmxContext[i].S3WakeChain      = TRUE;
+      gVmxContext[i].S3Armed          = TRUE;
+      gVmxContext[i].S3WakePagePhys   = (UINT64)mS3WakePage;
+      gVmxContext[i].S3WakePml4Phys   = gVmxHostBlock.Pml4Phys;
+      gVmxContext[i].S3WakePdpt32Phys = (UINT64)mS3WakePdpt32;
+      gVmxContext[i].Present          = TRUE;
+      gVmxContext[i].ApicId           = (UINT32)i;
+      if (MpServices != NULL &&
+          !EFI_ERROR (MpServices->GetProcessorInfo (MpServices, i, &Info2))) {
+        gVmxContext[i].ApicId = (UINT32)Info2.ProcessorId;
+      }
+    }
+    gVmxContext[0].S3NumCpus = (UINT32)NumCpus;
+    S3WakeChainSyncCopy ();
+    VmxHostSyncState ();
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3 ARMED (wake chain): no PI S3 stack, so the driver owns "
+            "the FACS wake vector; stub page 0x%lx, %lu CPU(s).  S3WakeChain "
+            "engages only on this (legacy) path - a firmware with the PI stack "
+            "keeps the boot-script resume\n",
+            (UINT64)mS3WakePage, (UINT64)NumCpus));
+    return EFI_SUCCESS;
   }
 
   //
@@ -1216,9 +2445,19 @@ S3VmxReArm (
 //   4. Issue the real PM1a_CNT write (the platform now suspends to RAM).
 //      The function does not return - the machine is asleep.
 //
-// If we DO return (the platform did not suspend - a misconfigured FADT
-// or a wrong SLP_TYP), halt so the OS does not run on bare metal where
-// every emulated instruction would #UD.
+// On the WAKE-CHAIN path (legacy firmware, no PI S3 stack) step 0 is:
+//
+//   0. Read the OS's published FACS waking vector, decide whether it can be
+//      serviced at all, and publish OUR stub into the FACS (+ the rig's port
+//      hook).  If nothing serviceable was published the function returns TRUE
+//      WITHOUT sleeping: the caller drops the write and resumes the guest,
+//      which is exactly today's "disarmed S3" behaviour.  Sleeping into a wake
+//      vector we cannot service would turn a refused suspend into a dead
+//      machine.
+//
+// If we DO return after a successful publish (the platform did not suspend -
+// a misconfigured FADT or a wrong SLP_TYP), halt so the OS does not run on bare
+// metal where every emulated instruction would #UD.
 //
 // Note: this function executes from the relocated image copy (it is
 // called from HandleIoInstruction, which the relocated VMCS HOST_RIP
@@ -1226,7 +2465,7 @@ S3VmxReArm (
 // to the local APIC, and CR/MSR access - no UEFI boot services.
 // ---------------------------------------------------------------------------
 //
-VOID
+BOOLEAN
 S3PerformArmedSleep (
   IN UINT16  Pm1aPort,
   IN UINT16  SlpValue
@@ -1240,6 +2479,23 @@ S3PerformArmedSleep (
 
   Ctx = &gVmxContext[0];
   ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
+
+  //
+  // Step 0 (wake-chain mode only): record the OS vector in the wake block and
+  // publish the stub.  This MUST happen before any AP is parked and before the
+  // BSP's VMX teardown: it is the last moment at which the FACS can still be
+  // read from the relocated image, and the park/publish/teardown order is what
+  // the S3 path already relies on.
+  //
+  if (Ctx->S3WakeChain) {
+    if (!S3WakeChainPublish ()) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3 ENTRY: wake chain refused (see above) - dropping the "
+              "SLP_EN write and resuming the guest instead of sleeping into an "
+              "unserviceable wake vector\n"));
+      return TRUE;                 // caller drops the write + resumes
+    }
+  }
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 ENTRY: parking %lu AP(s) before BSP teardown\n",
@@ -1344,6 +2600,7 @@ S3PerformArmedSleep (
   // by the INF) and is the canonical "halt forever" idiom in UEFI.
   //
   CpuDeadLoop ();
+  return FALSE;                     // unreachable
 }
 // ---------------------------------------------------------------------------
 // S3TestTriggerS3 - TEST ONLY (PcdSse42HvTestTriggerS3).

@@ -1515,6 +1515,14 @@ Sse42HvReadyToBootCallback (
   // (S3ResumeInit ran at driver entry), and the OS parses ACPI only
   // after ExitBootServices - still ahead of every consumer.
   //
+  //
+  // S3 wake chain (LEGACY firmware only - a no-op unless S3ResumeInit armed it
+  // because the firmware has no EFI_S3_SAVE_STATE_PROTOCOL).  It caches the FACS
+  // address/length/version while gST is still usable and disarms the chain (and
+  // therefore S3 itself) if the FACS cannot be found: the SLP_EN trap runs after
+  // ExitBootServices and must not walk the configuration table.
+  //
+  S3WakeChainPrepare ();
   Sse42HvAcpiLateUpdate ();
   Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
 
@@ -2348,7 +2356,15 @@ Sse42HvDxeEntry (
   // that counts; on a real firmware-volume deployment both run, and
   // the policy is idempotent.
   //
-  Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
+  //
+  // S3 wake chain: cache the FACS now as well.  On the CloverEFI/legacy
+  // deployment the ReadyToBoot notification never fires (the platform takes the
+  // machine over from BDS's timer path), so an entry-time cache is the only
+  // chance to learn where the FACS is - and the SLP_EN trap runs after
+  // ExitBootServices, where gST is not usable any more.  The ReadyToBoot call
+  // remains the final attempt/verdict for firmware where it does run.
+  //
+  S3WakeChainPrepare ();
 
   //
   // Register the ExitBootServices notification.  The exit path never

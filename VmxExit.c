@@ -36,8 +36,13 @@
 // separate weak linkage so the I/O handler compiles even when the
 // S3 path is disabled at the PCD level.
 //
+// Returns TRUE when the sleep was REFUSED (the wake chain had nothing
+// serviceable to publish): the caller then drops the SLP_EN write and resumes
+// the guest, exactly like the disarmed path.  FALSE means "we slept" and never
+// returns.
+//
 extern
-VOID
+BOOLEAN
 S3PerformArmedSleep (
   IN UINT16  Pm1aPort,
   IN UINT16  SlpValue
@@ -103,6 +108,29 @@ STATIC
 VOID
 VmxLeaveVm86RealMode (
   IN UINTN  CpuIndex
+  );
+
+//
+// Wake-guest mode (S3 wake chain, forward continuation - design finding F4).
+// Declared here because the VM86 #GP handler below and the CR-access handler
+// further down both use them; defined next to VmxLeaveVm86RealMode.
+//
+// These are NOT the firmware-thunk transitions: no long-mode snapshot is
+// restored or taken, the guest's own CS/RIP/CR0 continue forward.
+//
+STATIC
+VOID
+VmxLeaveWakeGuest (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  );
+
+STATIC
+EFI_STATUS
+VmxEnterWakeVm86 (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov
   );
 
 //------------------------------------------------------------------------------
@@ -1110,7 +1138,7 @@ HandleVm86Privileged (
     BOOLEAN  IoIsOut = (B0 & 0x02) != 0;   // 0=IN, 1=OUT
     UINTN    IoSize  = ((B0 & 0x01) != 0) ? 2 : 1;   // 0=AL, 1=AX
 
-    if (!gVmxContext[IoCpu].GuestVm86Mode) {
+    if (!gVmxContext[IoCpu].GuestVm86Mode && !gVmxContext[IoCpu].WakeGuestMode) {
       #if SSE42HV_TRACE_EXITS
       DEBUG ((DEBUG_WARN,
               "[Sse42Hv] VM86: IN/OUT opcode 0x%x at rip=0x%lx skipped (no I/O in the stub)\n",
@@ -1489,6 +1517,30 @@ HandleVm86Privileged (
       {
         UINTN            ThunkCpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
         VMX_CPU_CONTEXT  *ThunkCtx = &gVmxContext[ThunkCpu];
+
+        //
+        // S3 wake chain: the OS's own wake vector is running as this CPU's
+        // guest.  Its CR0.PE=1 write must CONTINUE FORWARD (design finding F4) -
+        // the OS is building its own protected mode and long mode from here, so
+        // restoring a long-mode snapshot would resume it at the hypervisor's
+        // saved CS/RIP/CR3 in the middle of its resume.  Checked before the
+        // GuestVm86Mode branch: the wake guest never sets that flag, so this is
+        // the only place it can be routed to the forward path.
+        //
+        if (ThunkCtx->WakeGuestMode && ((Value & 1) != 0)) {
+          VmxLeaveWakeGuest (ThunkCpu, (UINT64)(Rip + 3), Value);
+          return TRUE;
+        }
+        //
+        // ... and the opposite direction while it is still in VM86: CR0.PE=0 is
+        // already the truth for a VM86 guest (it *is* real mode), so retire the
+        // write instead of falling into the protected-mode branch, which would
+        // leave VM86 in the wrong direction.
+        //
+        if (ThunkCtx->WakeGuestMode && ((Value & 1) == 0)) {
+          VmxWrite (VMCS_GUEST_RIP, Rip + 3);
+          return TRUE;
+        }
 
         if (ThunkCtx->GuestVm86Mode) {
           if ((Value & 1) == 0) {                 // CR0.PE being cleared
@@ -2273,7 +2325,8 @@ HandleException (
     // exactly around the AP's VM86 phase and touches nothing on the BSP.
     //
     if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode ||
-        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest) {
+        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest ||
+        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].WakeVm86Phase) {
       UINTN   SkipLen = 0;
       UINT8   B0 = 0;
       UINT8   B1 = 0;
@@ -4130,6 +4183,289 @@ VmxLeaveVm86RealMode (
 // HandleVm86Privileged, which is where the park is entered from.)
 //
 
+//
+// ---------------------------------------------------------------------------
+// Wake-guest mode: the FORWARD-CONTINUATION leave path (design finding F4).
+//
+// The OS wake vector enters as a VM86 guest (VmxSetupWakeVm86Guest in
+// S3Resume.c).  Within a few hundred instructions it sets CR0.PE - three times,
+// in Linux's case:
+//
+//   1. wakeup_asm.S   : real mode -> 16-bit protected mode (its own GDT)
+//   2. wakeup_asm.S   : back to real mode to repair the segment registers
+//   3. trampoline_64.S: real mode -> protected mode with CR0_STATE & ~PG,
+//                       then its own CR3, EFER.LME and finally CR0_STATE
+//
+// VmxLeaveVm86RealMode (the firmware-thunk path) cannot serve this: it RESTORES
+// the long-mode snapshot, so the guest would continue at the hypervisor's
+// saved CS/RIP/CR3 in the middle of the OS's resume.  The wake guest must
+// continue FORWARD instead: keep its CR0, its CS base and its RIP, and let it
+// build its own protected mode, its own page tables and its own long mode.
+//
+// That is exactly the shape the SIPI trampoline path already uses (the
+// non-GuestVm86Mode branch of the MOV CR0 emulation), and it is deliberately
+// implemented here as a separate function rather than by touching that branch:
+// the SIPI path carries every 2-CPU OVMF boot and must not change.
+//
+// The firmware-thunk path is untouched: it is selected by Ctx->GuestVm86Mode,
+// which the wake guest never sets.
+//
+
+/**
+  Forward-continuation leave: the wake guest set CR0.PE=1 while in VM86.
+
+  No snapshot is restored.  The guest keeps its own CS base/limit and RIP (the
+  instruction after the `mov cr0`), gets a legal 16-bit protected-mode CS, and
+  the GDTR/IDTR it programmed while in VM86 become the live tables (the VM86
+  #GP handler applies LGDT/LIDT to the VMCS directly on this path, which is what
+  makes the OS's own far jump resolve).
+
+  Paging: CR0.PE=1 with PG=0 in the guest's view is the normal case here.  The
+  real CR0 must keep PG (CR0_FIXED0 has it and there is no Unrestricted Guest),
+  so shadow paging takes over: the guest keeps running on the identity 32-bit
+  PAE tables and its CR3 writes are deferred until it sets PG - the same
+  machinery the firmware thunk and SIPI paths use (HandleCrAccess /
+  VmxSyncGuestLma).
+
+  @param[in] CpuIndex     CPU taking the exit.
+  @param[in] RipAfterMov  Guest RIP to resume at (after the `mov cr0`).
+  @param[in] RequestedCr0 Exactly what the guest wrote to CR0.
+**/
+STATIC
+VOID
+VmxLeaveWakeGuest (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+  UINT64            Fixed0;
+  UINT64            Fixed1;
+  UINT64            GuestCr0;
+  UINTN             Bitmap = 0;
+  UINTN             CsBase = 0;
+  UINTN             Rsp = 0;
+
+  (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
+
+  Fixed0 = AsmReadMsr64 (0x486);
+  Fixed1 = AsmReadMsr64 (0x487);
+  GuestCr0 = (RequestedCr0 | Fixed0 | BIT31) & Fixed1;
+
+  (VOID)VmxWrite (VMCS_GUEST_CR0, GuestCr0);
+  (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, RequestedCr0);
+
+  //
+  // 16-bit protected mode, CPL 0, at the same base the guest's CS already had:
+  // its own `ljmpw $8,$2f` (or the far jump the OS writes) then reloads CS from
+  // the GDT it installed, exactly like real hardware.
+  //
+  (VOID)VmxWrite (VMCS_GUEST_CS_BASE, CsBase);
+  (VOID)VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x009B);   // 16-bit code, DPL 0
+  (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x0093);
+  (VOID)VmxWrite (VMCS_GUEST_DS_ACCESS_RIGHTS, 0x0093);
+  (VOID)VmxWrite (VMCS_GUEST_ES_ACCESS_RIGHTS, 0x0093);
+  (VOID)VmxWrite (VMCS_GUEST_FS_ACCESS_RIGHTS, VMX_SEG_UNUSABLE);
+  (VOID)VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, VMX_SEG_UNUSABLE);
+
+  //
+  // RFLAGS.VM must go (that is what "left VM86" means) and bit 1 is reserved-1.
+  // RSP keeps the 16-bit stack the guest was using: it set up its own stack in
+  // real mode, and 16-bit protected mode uses SP exactly the same way.
+  //
+  gGuestCurrent->OrigRflags = (gGuestCurrent->OrigRflags & ~(UINT64)BIT17) | BIT1;
+  gGuestCurrent->OrigRip    = RipAfterMov;
+  gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)gGuestCurrent->OrigRflags);
+  (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)RipAfterMov);
+  (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFF));
+
+  //
+  // Shadow paging while the guest believes paging is off.  PG=1 in the request
+  // (a guest that sets PE and PG in one write, e.g. a 32-bit OS) needs no
+  // illusion; PG=0 is the OS's real-mode -> protected-mode transition.
+  //
+  if ((RequestedCr0 & BIT31) == 0) {
+    if (!Ctx->ShadowPaging) {
+      UINTN  SpCr3 = 0;
+
+      if (VmxRead (VMCS_GUEST_CR3, &SpCr3) == EFI_SUCCESS) {
+        Ctx->ShadowCr3 = (UINT64)SpCr3;
+      }
+      Ctx->ShadowPaging = TRUE;
+      //
+      // Keep the identity 32-bit PAE tables the VM86 phase already ran on: the
+      // guest's "unpaged" accesses must keep translating 1:1 while its own CR3
+      // (a 4-level PML4 the kernel loads with paging off in its own view) waits
+      // in ShadowCr3.
+      //
+      (VOID)VmxWrite (VMCS_GUEST_CR3,
+                      (UINTN)((Ctx->S3WakePdpt32Phys != 0)
+                                ? Ctx->S3WakePdpt32Phys
+                                : gVmxHostBlock.Pdpt32Phys));
+    }
+  } else if (Ctx->ShadowPaging) {
+    Ctx->ShadowPaging = FALSE;
+    if (Ctx->ShadowCr3 != 0) {
+      (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Ctx->ShadowCr3);
+    }
+  }
+
+  //
+  // Not in long mode (LME/LMA clear) - the guest sets EFER itself when its own
+  // long-mode path runs, and VmxSyncGuestLma derives LMA from CR0/EFER at every
+  // CR0 write from here on.
+  //
+  VmxSetGuestEfer (Ctx, Ctx->GuestEfer & ~(UINT64)(BIT8 | BIT10));
+
+  //
+  // #GP interception was only needed for the VM86 phase.  Leave it armed and a
+  // genuine ring-0 #GP would be routed into the VM86 instruction emulator.
+  //
+  if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                    (UINT32)(Bitmap & ~(UINTN)EXCEPTION_BITMAP_GP));
+  }
+
+  Ctx->WakeVm86Phase = FALSE;
+  VmxSyncGuestLma (Ctx);
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 WAKE: forward continuation - CR0.PE=1 at rip=0x%lx "
+          "(cr0 0x%lx -> real 0x%lx, shadow paging %u, cr3=0x%lx, cs.base=0x%lx)\n",
+          RipAfterMov, RequestedCr0, GuestCr0,
+          (UINT32)(Ctx->ShadowPaging ? 1 : 0),
+          (UINT64)(Ctx->ShadowPaging ? Ctx->ShadowCr3 : 0), (UINT64)CsBase));
+}
+
+/**
+  Forward-continuation entry: the wake guest cleared CR0.PE while in 16-bit
+  protected mode, i.e. it wants real mode again (Linux does this to repair the
+  segment registers).
+
+  Re-enters VM86 at the guest's CURRENT CS:IP with no long-mode snapshot.  The
+  firmware-thunk entry (VmxEnterVm86RealMode) cannot be used: it snapshots the
+  long-mode state and rebuilds the guest from it, which would throw away the
+  OS's own CS/RIP.
+
+  @param[in] CpuIndex     CPU taking the exit.
+  @param[in] RipAfterMov  Guest IP to resume at (offset in its own segment).
+**/
+STATIC
+EFI_STATUS
+VmxEnterWakeVm86 (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+  UINT64            Cr0Fixed0 = AsmReadMsr64 (0x486);
+  UINT64            Cr0Fixed1 = AsmReadMsr64 (0x487);
+  UINT64            Cr4Fixed0 = AsmReadMsr64 (0x488);
+  UINT64            Cr4Fixed1 = AsmReadMsr64 (0x489);
+  UINT64            GuestCr0;
+  UINT64            GuestCr4;
+  UINT64            Pdpt;
+  UINTN             CsBase = 0;
+  UINTN             Rsp = 0;
+  UINTN             EntryCtls = 0;
+  UINTN             Bitmap = 0;
+  UINT32            CsSel;
+
+  (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
+
+  CsSel = (UINT32)((CsBase >> 4) & 0xFFFF);
+  if ((UINT64)(CsSel << 4) != (UINT64)CsBase) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: CS base 0x%lx is not a real-mode segment - "
+            "cannot re-enter VM86\n", (UINT64)CsBase));
+    return EFI_DEVICE_ERROR;
+  }
+
+  GuestCr0 = (SSE42HV_S3_WAKE_REAL_CR0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
+  GuestCr0 &= ~((UINT64)(BIT30 | BIT29));
+  GuestCr4 = (Cr4Fixed0 | BIT5 | BIT0) & Cr4Fixed1;      // PAE | VME
+  Pdpt = (Ctx->S3WakePdpt32Phys != 0) ? Ctx->S3WakePdpt32Phys
+                                      : gVmxHostBlock.Pdpt32Phys;
+  if (Pdpt == 0) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  (VOID)VmxWrite (VMCS_GUEST_CR0, GuestCr0);
+  (VOID)VmxWrite (VMCS_GUEST_CR4, GuestCr4);
+  (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Pdpt);
+  (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, SSE42HV_S3_WAKE_REAL_CR0);
+  (VOID)VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE);
+
+  (VOID)VmxWrite (VMCS_GUEST_CS_SELECTOR, (UINTN)CsSel);
+  (VOID)VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)CsBase);
+  (VOID)VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x0000F3);
+  (VOID)VmxWrite (VMCS_GUEST_SS_SELECTOR, 0);
+  (VOID)VmxWrite (VMCS_GUEST_SS_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_SS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x0000F3);
+  (VOID)VmxWrite (VMCS_GUEST_DS_SELECTOR, 0);
+  (VOID)VmxWrite (VMCS_GUEST_DS_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_DS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_DS_ACCESS_RIGHTS, 0x0000F3);
+  (VOID)VmxWrite (VMCS_GUEST_ES_SELECTOR, 0);
+  (VOID)VmxWrite (VMCS_GUEST_ES_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_ES_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_ES_ACCESS_RIGHTS, 0x0000F3);
+  (VOID)VmxWrite (VMCS_GUEST_FS_SELECTOR, 0);
+  (VOID)VmxWrite (VMCS_GUEST_FS_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_FS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_FS_ACCESS_RIGHTS, 0x0000F3);
+  (VOID)VmxWrite (VMCS_GUEST_GS_SELECTOR, 0);
+  (VOID)VmxWrite (VMCS_GUEST_GS_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_GS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, 0x0000F3);
+
+  //
+  // In VM86 the vectors are the real-mode IVT: GDTR/IDTR must be 0/0xFFFF or VM
+  // entry rejects the guest.  The descriptor tables the OS installed for its
+  // protected-mode excursion are re-loaded by its own LGDT in the next phase,
+  // which the #GP handler records.
+  //
+  (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_IDTR_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_IDTR_LIMIT, 0xFFFF);
+
+  (VOID)VmxWrite (VMCS_GUEST_RFLAGS, 0x20002);            // VM=1, IF=0, bit1
+  (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)(RipAfterMov & 0xFFFF));
+  (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFF));
+  (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
+  (VOID)VmxWrite (VMCS_GUEST_PENDING_DBG_EXCEPTIONS, 0);
+  (VOID)VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+
+  if (VmxRead (VMCS_CTRL_ENTRY, &EntryCtls) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_ENTRY, (UINT32)EntryCtls & ~VM_ENTRY_LONG_MODE);
+  }
+  VmxSetGuestEfer (Ctx, Ctx->GuestEfer & ~(UINT64)(BIT8 | BIT10));
+  if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                    (UINT32)(Bitmap | EXCEPTION_BITMAP_GP));
+  }
+
+  gGuestCurrent->OrigRflags = 0x20002;
+  gGuestCurrent->OrigRip    = (UINT64)(RipAfterMov & 0xFFFF);
+  gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFF);
+  Ctx->WakeVm86Phase = TRUE;
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 WAKE: CR0.PE=0 -> back to VM86 at %04x:%04x "
+          "(linear 0x%lx), cr0=0x%lx cr3=0x%lx\n",
+          CsSel, (UINT32)(RipAfterMov & 0xFFFF),
+          (UINT64)(CsBase + (RipAfterMov & 0xFFFF)), GuestCr0, Pdpt));
+  return EFI_SUCCESS;
+}
+
 /**
   Undo the VM86 HLT park: make the CPU a VM86 guest again and set it active.
 
@@ -4289,6 +4625,33 @@ HandleCrAccess (
         // and skip the shadow-paging block - that one is for PE=1/PG=0 loaders.
         //
         if ((NewCr0 & CR0_PE) == 0) {
+          //
+          // S3 wake chain: the OS's wake code goes back to real mode here (Linux
+          // repairs DS/ES/SS this way), so it must re-enter VM86 with the
+          // FORWARD-CONTINUATION entry - the guest's own CS base and RIP, no
+          // long-mode snapshot.  VmxEnterVm86RealMode would snapshot the
+          // hypervisor's long-mode state and rebuild the guest from it.
+          //
+          {
+            UINTN  CrCpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+
+            if (gVmxContext[CrCpu].WakeGuestMode) {
+              UINTN   CrInsnLen = 0;
+              UINT64  CrRip     = gGuestCurrent->OrigRip;
+
+              if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &CrInsnLen) != EFI_SUCCESS ||
+                  CrInsnLen == 0 || CrInsnLen > 15) {
+                CrInsnLen = 3;
+              }
+              CrRip += CrInsnLen;
+              if (EFI_ERROR (VmxEnterWakeVm86 (CrCpu, CrRip))) {
+                DEBUG ((DEBUG_ERROR,
+                        "[Sse42Hv] S3 WAKE: VM86 re-entry failed - halting\n"));
+                return ExitActionHalt;
+              }
+              return ExitActionResume;
+            }
+          }
           if (EFI_ERROR (VmxEnterVm86RealMode (VmxGetCurrentCpuIndex ()))) {
             DEBUG ((DEBUG_ERROR,
                     "[Sse42Hv] thunk: VM86 entry failed - halting\n"));
@@ -4816,6 +5179,34 @@ HandleIoInstruction (
     default: Size = 0; break;
   }
 
+  //
+  // DIAGNOSTIC (S3 wake chain bring-up): the first few I/O exits, with the
+  // resolved sleep port and the bitmap byte that should have trapped it.  An
+  // OS suspend whose PM1a_CNT write does not show up here means the bitmap
+  // does not cover the port the OS used.
+  //
+  {
+    STATIC UINTN  IoDiag;
+    if (IoDiag < 12) {
+      UINTN  BmA = 0;
+      UINTN  SleepPortD = Sse42HvAcpiResolveSleepPort (
+                            gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].Pm1aCntPort);
+      UINT8  BmByte = 0;
+
+      if (VmxRead (VMCS_ADDR_IO_BITMAP_A, &BmA) == EFI_SUCCESS && BmA != 0) {
+        BmByte = *(volatile UINT8 *)(BmA + (SleepPortD & 0x7FFF) / 8);
+      }
+      IoDiag++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] IO exit #%lu: port=0x%x size=%u %a sleepPort=0x%x "
+              "bitmapA=0x%lx byte=0x%02x bit=%u ctxPort=0x%x\n",
+              (UINT64)IoDiag, (UINT32)Port, (UINT32)Size, IsIn ? "IN" : "OUT",
+              (UINT32)SleepPortD, (UINT64)BmA, (UINT32)BmByte,
+              (UINT32)((BmByte >> (SleepPortD & 7)) & 1),
+              (UINT32)gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].Pm1aCntPort));
+    }
+  }
+
   if (IsIoLogged < 8) {
     IsIoLogged++;
     #if SSE42HV_TRACE_EXITS
@@ -4889,6 +5280,21 @@ HandleIoInstruction (
     IsS5 = (Ctx->S5SlpTypValid && SlpTypField == Ctx->S5SlpTyp &&
             (Value16 & BIT13) != 0);
 
+    //
+    // DIAGNOSTIC (S3 wake chain bring-up): one line per write to the sleep port,
+    // with every input of the decision.  A guest suspend that reaches the
+    // hardware without this line means the port never matched - i.e. the I/O
+    // bitmap was armed for a different port than the one the OS uses.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 IO: OUT 0x%x <- 0x%x (size %u) SLP_TYP=%u S3=%u S5=%u "
+            "armed=%u chain=%u slptyp=%u/%u facs=0x%lx page=0x%lx\n",
+            (UINT32)Port, (UINT32)Value16, (UINT32)Size, (UINT32)SlpTypField,
+            (UINT32)(IsS3 ? 1 : 0), (UINT32)(IsS5 ? 1 : 0),
+            (UINT32)(Ctx->S3Armed ? 1 : 0), (UINT32)(Ctx->S3WakeChain ? 1 : 0),
+            (UINT32)Ctx->S3SlpTyp, (UINT32)(Ctx->S3SlpTypValid ? 1 : 0),
+            Ctx->S3FacsPhys, Ctx->S3WakePagePhys));
+
     if (IsS3 && Ctx->S3Armed) {
       //
       // Armed S3: perform the clean teardown + real sleep.  This
@@ -4899,9 +5305,24 @@ HandleIoInstruction (
               "[Sse42Hv] IO: armed S3 sleep write 0x%04x -> port 0x%x "
               "(teardown + real OUT)\n", Value16, Port));
       #endif
-      S3PerformArmedSleep (Pm1aPort, Value16);
+      if (S3PerformArmedSleep (Pm1aPort, Value16)) {
+        //
+        // REFUSED: the armed path had nothing serviceable to chain to (no
+        // 32-bit FACS waking vector, or no wake block).  Drop the write and
+        // resume the guest - the same safe behaviour as the disarmed path
+        // below.  Sleeping would land on a wake vector we cannot service.
+        //
+        if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
+          InsnLen = 2;
+        }
+        gGuestCurrent->OrigRip += InsnLen;
+        VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
+        VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
+        VmxWrite (VMCS_GUEST_RSP,    gGuestCurrent->OrigRsp);
+        return ExitActionResume;
+      }
       //
-      // If S3PerformArmedSleep returned (it should not - the platform
+      // If S3PerformArmedSleep returned FALSE (it should not - the platform
       // should have suspended), halt to avoid running guest code with
       // VMX off.
       //
@@ -5581,7 +6002,8 @@ VmxExitDispatch (
       (VOID)VmxPrepareGuestEntryMode ();
     if (Action == ExitActionResume &&
         !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode &&
-        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest) {
+        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest &&
+        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].WakeVm86Phase) {
       //
       // Not while a thunk is in VM86: gGuestCurrent->Orig* still holds the
       // *long-mode* state from the exit that triggered the thunk (the MOV CR0
@@ -5589,6 +6011,10 @@ VmxExitDispatch (
       // state that VmxEnterVm86RealMode just programmed - RIP would jump back
       // to long-mode code and RFLAGS would lose VM=1.  The VM86 handlers write
       // the fields they change (RIP advance, CR0, ...) themselves.
+      //
+      // The S3 wake guest's VM86 phase (WakeVm86Phase) is the same situation
+      // with a different owner: its RIP/RSP are 16-bit, so the same tail must
+      // stay out of the way until the forward-continuation leave ends the phase.
       //
       // The same applies to a SIPI trampoline running as VM86 (SipiVm86Guest):
       // its handlers also write the VMCS directly, and a `mov cr0` that leaves

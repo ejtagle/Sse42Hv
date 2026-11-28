@@ -76,6 +76,28 @@ gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
 gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
 
+  #
+  # S3 WAKE CHAIN (docs/S3_WAKE_CHAIN_DESIGN.md): when the firmware has no
+  # EFI_S3_SAVE_STATE_PROTOCOL there is no PI S3 resume path to re-arm the
+  # hypervisor, so the driver takes ownership of the platform's FACS wake vector
+  # instead - it records the OS's vector in a reserved wake block, publishes its
+  # own < 1 MiB stub, and the stub VMXONs + VMLAUNCHes into the OS vector as a
+  # VM86 guest after the reset.  TRUE (default): that mode is armed whenever the
+  # PI protocol is absent and the FACS is usable.  FALSE: the pre-wake-chain
+  # behaviour - S3 is refused and \_S3 is removed from the ACPI namespace.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChain|TRUE|BOOLEAN|0x00000009
+
+  #
+  # RIG SCAFFOLDING: publish the wake stub's address to the private port block
+  # 0x4FA..0x4FD (LSB first) as well as to the FACS.  The Bochs "Sse42Hv test
+  # rig" reads the S3 wake vector ONLY from those ports (iodev/keyboard.cc), so
+  # the wake chain cannot be verified without them.  On real hardware these are
+  # unassigned legacy ports and a real chipset takes the vector from the FACS;
+  # set this FALSE for a production build that must not touch them.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|TRUE|BOOLEAN|0x0000000A
+
 [PcdsFixedAtBuild]
   #
   # ACPI PM1a_CNT (power management control) I/O port whose write
