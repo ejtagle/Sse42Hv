@@ -75,8 +75,20 @@
 #define CPUID_FEATURE_HYPERVISOR  BIT31
 
 //
-// CPUID.07H:EBX sub-leaf 0 feature bits we set.
+// CPUID.07H:EDX sub-leaf 0 feature bits we set.
 //
+// ARCH_CAPABILITIES (bit 29) is a virtual-platform claim, not a CPU-model
+// claim: the hypervisor implements IA32_ARCH_CAPABILITIES (0x10A) and
+// IA32_XAPIC_DISABLE_STATUS (0xBD), and reports ARCH_CAP_XAPIC_DISABLE so an
+// OS knows legacy xAPIC is unavailable and x2APIC cannot be turned off.  That
+// is exactly the platform this driver presents to the OS (see Apic.c
+// ApicLockX2ApicPlatform).  Without it Linux's x2apic_disable() would turn
+// x2APIC back off after check_x2apic()'s BIOS-enabled path, because
+// try_to_enable_x2apic() insists on either interrupt remapping in x2APIC mode
+// or a registered hypervisor's x2apic_available() hook - and this driver
+// deliberately reports no vendor whose interface it does not implement.
+//
+#define CPUID_LEAF7_EDX_ARCH_CAPABILITIES  BIT29
 
 //
 // CPUID.0 (vendor) maximum standard leaf.
@@ -267,6 +279,14 @@ CpuidHandle (
         Ebx = 0;
         Ecx = 0;
         Edx = 0;
+        //
+        // ... except ARCH_CAPABILITIES, which is a feature of the virtual
+        // platform (we emulate the MSRs), not of the host CPU model.  Sub-leaf
+        // 0 is the only valid one here.
+        //
+        if (SubLeaf == 0) {
+          Edx |= CPUID_LEAF7_EDX_ARCH_CAPABILITIES;
+        }
         break;
       }
       //
@@ -293,6 +313,7 @@ CpuidHandle (
         Ebx &= ~BIT31;   // AVX512VBMI2
         Ebx &= ~BIT22;   // AMX-BF16
         Ebx &= ~BIT24;   // AMX-TILE
+        Edx |= CPUID_LEAF7_EDX_ARCH_CAPABILITIES;
       }
       break;
 

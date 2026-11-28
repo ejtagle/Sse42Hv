@@ -1375,6 +1375,13 @@ Sse42HvExitBootServicesCallback (
   DEBUG ((DEBUG_INFO, "[Sse42Hv] ExitBootServices callback FIRED\n"));
 
   //
+  // OS handoff: same x2APIC-only platform claim as the ReadyToBoot callback
+  // (idempotent).  Production loaders that dispatch ExitBootServices get it
+  // here; the Bochs harness never dispatches it and relies on ReadyToBoot.
+  //
+  ApicLockX2ApicPlatform ();
+
+  //
   // Idempotency guard.  winload (and other UEFI OS loaders) can re-fire
   // ExitBootServices if the memory-map key changed between the loader's
   // GetMemoryMap call and its ExitBootServices call - typically because
@@ -1443,6 +1450,15 @@ Sse42HvReadyToBootCallback (
   IN VOID       *Context
   )
 {
+  //
+  // OS handoff: from here on the guest sees the x2APIC-only virtual platform
+  // (APIC_BASE[10]=1 + ARCH_CAP_XAPIC_DISABLE).  This is deliberately NOT done
+  // at driver entry: the firmware's own MP bring-up must keep running in
+  // xAPIC mode (see the comment at the entry-time MADT rewrite).  Linux boots
+  // from this callback, so it observes the lock from its very first RDMSR.
+  //
+  ApicLockX2ApicPlatform ();
+
   //
   // ARM VMX FIRST.  This is the only place the arm works in the Bochs harness:
   // the kernel is booted from a TPL_CALLBACK/TPL_NOTIFY timer and jumped into
@@ -1918,6 +1934,16 @@ Sse42HvDxeEntry (
     }
   }
 
+  //
+  // The x2APIC-only platform is published to the OS at the ReadyToBoot /
+  // ExitBootServices handoff (see Sse42HvReadyToBootCallback), NOT here:
+  // the firmware's own MP bring-up below still runs in xAPIC mode, and a
+  // firmware that sees APIC_BASE[10] set switches its MP wake-up to x2APIC
+  // MSRs before this driver's VMX is even launched - measured as a hang in
+  // EDK2's AP handshake ("[MpLib] AP1 post-Procedure ... mode=1" then no
+  // progress).  The handoff lock is mirrored into the relocated image by
+  // ApicLockX2ApicPlatform().
+  //
   //
   // Windows picks its APIC model from the MADT.  Rewrite it so only type-9
   // (Local x2APIC) structures exist: the guest then drives the virtualized

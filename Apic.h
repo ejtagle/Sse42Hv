@@ -10,6 +10,8 @@
 UINTN       ApicMmioBase      (VOID);
 UINT64      ApicGetBaseMsr    (VOID);
 VOID        ApicSetBaseMsr    (IN UINT64 Value);
+VOID        ApicLockX2ApicPlatform (VOID);
+BOOLEAN     ApicX2ApicPlatformLocked (VOID);
 BOOLEAN     ApicX2ApicMode    (VOID);
 VOID        ApicSetX2ApicMode (IN BOOLEAN On);
 BOOLEAN     ApicIsX2ApicMsr   (IN UINT32 Msr);

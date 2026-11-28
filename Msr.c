@@ -145,6 +145,17 @@ STATIC UINT32  mIpiKicks;
 #define MSR_IA32_MCU_OPT_CTRL             0x00000123   // a.k.a. IA32_TSX_CTRL
 #define MSR_IA32_CORE_CAPABILITIES        0x000000CF   // SDM: 0xCF (0xCE is IA32_PLATFORM_INFO)
 //
+// Virtual-platform MSRs for the x2APIC-only mode (see Apic.c
+// ApicLockX2ApicPlatform).  IA32_XAPIC_DISABLE_STATUS reports
+// LEGACY_XAPIC_DISABLED[0] while the platform lock is in force, and
+// IA32_ARCH_CAPABILITIES reports ARCH_CAP_XAPIC_DISABLE[21] - which is the
+// architectural contract Linux's x2apic_hw_locked() looks for before it
+// decides it cannot turn x2APIC back off.
+//
+#define MSR_IA32_XAPIC_DISABLE_STATUS     0x000000BD
+#define ARCH_CAP_XAPIC_DISABLE            BIT21
+#define LEGACY_XAPIC_DISABLED             BIT0
+//
 //   WAITPKG (UMONITOR/UMWAIT/TPAUSE) - advertised only if we set the
 //   WAITPKG bit in CPUID; we do NOT advertise it, but Windows 11 still
 //   probes the MSR in case the underlying CPU exposes it via firmware.
@@ -507,6 +518,8 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
   { MSR_IA32_MCG_STATUS,        "MCG_STATUS",        TRUE  }, // D10: hardware-owned
   { MSR_IA32_MCG_CTRL,          "MCG_CTRL",          TRUE  }, // K5: read-only (host-owned)
     { MSR_IA32_APIC_BASE,       "APIC_BASE",         FALSE }, // route through ApicSetBaseMsr: the x2APIC gate must be virtualised
+  { MSR_IA32_ARCH_CAPABILITIES, "ARCH_CAPABILITIES", FALSE }, // virtual platform: ARCH_CAP_XAPIC_DISABLE after the OS handoff
+  { MSR_IA32_XAPIC_DISABLE_STATUS, "XAPIC_DISABLE_STATUS", FALSE }, // virtual platform: LEGACY_XAPIC_DISABLED
 };
 
 //
@@ -549,6 +562,20 @@ MsrReadGuestShadow (
   Ctx = &gVmxContext[CpuIndex];
 
   if (Msr == MSR_IA32_APIC_BASE)         { *Value = ApicGetBaseMsr (); }
+  else if (Msr == MSR_IA32_ARCH_CAPABILITIES) {
+    //
+    // Virtual-platform MSR.  Before the OS handoff the value is 0 (no
+    // architectural capabilities claimed); after ApicLockX2ApicPlatform() it
+    // reports exactly ARCH_CAP_XAPIC_DISABLE, which is what makes Linux's
+    // x2apic_hw_locked() true and stops x2apic_disable() from taking the
+    // guest back off x2APIC.  Everything else (RDCL_NO, MDS_NO, ...) stays 0:
+    // this is a 2008 Core 2 and the OS should apply its software mitigations.
+    //
+    *Value = ApicX2ApicPlatformLocked () ? ARCH_CAP_XAPIC_DISABLE : 0;
+  }
+  else if (Msr == MSR_IA32_XAPIC_DISABLE_STATUS) {
+    *Value = ApicX2ApicPlatformLocked () ? LEGACY_XAPIC_DISABLED : 0;
+  }
   else if (Msr == MSR_IA32_EFER)              { *Value = Ctx->GuestEfer; }
   else if (Msr == MSR_IA32_STAR)         { *Value = Ctx->GuestStar; }
   else if (Msr == MSR_IA32_LSTAR)        { *Value = Ctx->GuestLstar; }
@@ -602,6 +629,13 @@ MsrWriteGuestShadow (
 
   if (Msr == MSR_IA32_APIC_BASE) {
     ApicSetBaseMsr (Value);
+    return EFI_SUCCESS;
+  }
+  if (Msr == MSR_IA32_ARCH_CAPABILITIES ||
+      Msr == MSR_IA32_XAPIC_DISABLE_STATUS) {
+    //
+    // Read-only architectural MSRs; a guest write is ignored (never #GP).
+    //
     return EFI_SUCCESS;
   }
   if (Msr == MSR_IA32_EFER) {
@@ -1280,22 +1314,18 @@ HandleMsrWrite (
           // VM exit: a part that does deliver one advances the state itself, and
           // whoever loses the 2 -> 3 transition must not launch again.
           //
-          if (InterlockedCompareExchange32 (&gVmxContext[Ap].ApState, 1, 2) == 1) {
+          // The whole sender-side state machine is compiled out when the launch
+          // is disabled: with the switch OFF the SIPI must remain a plain
+          // forwarded ICR write (the old, verified single-CPU behaviour).
+          //
+          if (SSE42HV_SIPI_SENDER_LAUNCH &&
+              InterlockedCompareExchange32 (&gVmxContext[Ap].ApState, 1, 2) == 1) {
             gVmxContext[Ap].ApLastSipiVector = Vector;
             //
             // Kick only an AP this driver virtualizes: an INIT to a CPU that
             // never ran VMXON would reset it into bare metal.
             //
-            // SSE42HV_SIPI_SENDER_LAUNCH stays OFF: the launch path itself runs
-            // (VM86 trampoline -> protected mode) but the AP does not survive
-            // the trampoline's protected-mode CR4/PG transition on this
-            // emulator - it triple-faults and the platform resets - so enabling
-            // the kick regresses the boot.  The batch-E "cpuhp_ap_sync_alive"
-            // hang that was blamed on the guest was in fact caused by the
-            // dropped EOI writes fixed above.  See docs/E1_E2_SMP_STATUS.md.
-            //
-            if (SSE42HV_SIPI_SENDER_LAUNCH &&
-                (Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
+            if ((Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
               KickMask |= (UINT32)(1u << Ap);
             }
           }

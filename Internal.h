@@ -33,14 +33,15 @@
 // The AP's HandleInit then runs SipiEmulateAndLaunch on the guaranteed INIT
 // exit, instead of waiting for a SIPI exit that never comes.
 //
-// OFF in batch E.  The whole launch path works and is proven end to end -
-// VM86 trampoline, PE transition, deferred CR3/PML4 commit at LMA, entry into
-// the guest's secondary_startup_64 and start_secondary - but the AP then
-// deadlocks in the guest's cpuhp_ap_sync_alive(): the AP spins waiting for the
-// BSP to release it, while the BSP waits for the AP with interrupts disabled.
-// With the kick enabled Linux hangs at "Booting SMP configuration" instead of
-// bringing up one CPU and continuing, so it stays disabled until that guest
-// synchronisation is understood.  Turn it on to reproduce the AP trace.
+// OFF in the shipping build.  With it ON the MISSING LINK is real: HandleInit
+// now converts the sender-side INIT kick into SipiEmulateAndLaunch, the AP
+// enters VM86 at the Linux SIPI vector, the CR0_FIXED0 (NE) / activity-state /
+// #GP-skip defects are fixed, and the AP runs the 32-bit trampoline up into
+// verify_cpu.  It still stops there: verify_cpu's 32-bit PUSHFD/POPFD and the
+// subsequent CR4/CR3/EFER/LMA sequence are not yet carried through this VM86
+// path (see docs/E1_E2_SMP_STATUS.md, "E1 - 2026-11-27 evening").  A build with
+// this ON must never be shipped: the AP then faults and the BSP's CPU-up
+// timeout path is left waiting for a CPU that never reports alive.
 //
 #define SSE42HV_SIPI_SENDER_LAUNCH  0
 
@@ -714,6 +715,18 @@ VmxHostSyncState (
 VOID
 VmxHostSyncCpuState (
   IN UINTN  CpuIndex
+  );
+
+//
+// Copy one original-image variable (scalar or small struct) into the
+// relocated image's instance.  Needed for state that is decided after
+// VmxHostPrepare() but read by the VM-exit path (e.g. the x2APIC platform
+// lock taken at the ReadyToBoot/ExitBootServices OS handoff).
+//
+VOID
+VmxHostSyncScalar (
+  IN VOID   *Variable,
+  IN UINTN  Size
   );
 
 VOID

@@ -1325,6 +1325,35 @@ VmxHostSyncState (
 }
 
 // -------------------------------------------------------------------
+// VmxHostSyncScalar
+//
+// Publish one original-image variable into the relocated image's copy.
+// The VM-exit path reads its own .data, so any state that is decided after
+// VmxHostPrepare() and consumed by an exit handler (the x2APIC platform
+// lock taken at ReadyToBoot/ExitBootServices is the first such state) must
+// be mirrored explicitly.  No-op before relocation and if the address is
+// outside the image.
+// -------------------------------------------------------------------
+VOID
+VmxHostSyncScalar (
+  IN VOID   *Variable,
+  IN UINTN  Size
+  )
+{
+  VOID  *Relocated;
+
+  if (Variable == NULL || Size == 0 || mRelocatedImageBase == 0) {
+    return;
+  }
+  Relocated = (VOID *)VmxHostGetRelocatedSymbol ((UINTN)Variable);
+  if (Relocated == NULL || Relocated == Variable) {
+    return;
+  }
+  CopyMem (Relocated, Variable, Size);
+  MemoryFence ();
+}
+
+// -------------------------------------------------------------------
 // VmxHostNotifyExitBootServices
 //
 // Called from the ExitBootServices notification.  Records the

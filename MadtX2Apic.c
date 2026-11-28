@@ -20,6 +20,7 @@
 **/
 
 #include "Internal.h"
+#include "Apic.h"
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -29,12 +30,17 @@
 
 #define MADT_REWRITE_TEST  1   // 0 = leave the firmware MADT alone (debug)
 #define MADT_SIG            0x43495041u   /* "APIC" little-endian */
+#define FADT_SIG            0x50434146u   /* "FACP" little-endian */
+#define FADT_FLAGS_OFF      0x70u         /* FADT flags: flat field, all revisions */
+#define FADT_FLAGS_MIN_LEN  0x74u
+#define FADT_APIC_PHYSICAL  0x00080000u   /* ACPI_FADT_APIC_PHYSICAL = FADT flags bit 19 */
 #define RSDP_SIG_0          0x52          /* 'R' */
 #define ACPI_HDR_SIZE       36u
 #define MADT_HDR_EXTRA      8u            /* local APIC address + flags */
 #define MADT_ENTRY_START    (ACPI_HDR_SIZE + MADT_HDR_EXTRA)
 
 #define MADT_TYPE_LAPIC     0u
+#define MADT_TYPE_IOAPIC    1u
 #define MADT_TYPE_NMI_SRC   4u
 #define MADT_TYPE_LAPIC_OVR 5u
 #define MADT_TYPE_LX2APIC   9u
@@ -103,10 +109,11 @@ MadtFindRsdp (
 **/
 STATIC
 UINT8 *
-MadtLocate (
-  OUT UINT8  **Sdt,
-  OUT UINTN   *SlotOffset,
-  OUT UINTN   *EntrySize
+AcpiLocateTable (
+  IN  UINT32  Signature,
+  OUT UINT8   **Sdt,
+  OUT UINTN    *SlotOffset,
+  OUT UINTN    *EntrySize
   )
 {
   UINT8  *Rsdp;
@@ -179,7 +186,7 @@ MadtLocate (
     UINT8 *T = (Size == 8)
                  ? (UINT8 *)(UINTN)*(UINT64 *)(Table + Offset + i * 8)
                  : (UINT8 *)(UINTN)*(UINT32 *)(Table + Offset + i * 4);
-    if ((T != NULL) && (*(UINT32 *)T == MADT_SIG)) {
+    if ((T != NULL) && (*(UINT32 *)T == Signature)) {
       *Sdt        = Table;
       *SlotOffset = Offset + i * Size;
       return T;
@@ -260,6 +267,64 @@ MadtUidAdvertised (
 }
 
 /**
+  Tell the OS that the local APIC uses physical destination mode.
+
+  Linux picks its x2APIC driver from the FADT flag ACPI_FADT_APIC_PHYSICAL:
+  with it clear it installs the *cluster* x2APIC driver, whose IPIs carry a
+  32-bit logical destination bitmap, not the physical APIC ID this
+  hypervisor forwards to the real xAPIC ICR.  With it set it installs
+  "physical x2apic", which is exactly what the forwarding path implements
+  (ICR bits 63:32 = physical APIC ID -> xAPIC ICR high byte).
+
+  The FADT is found through the same RSDT/XSDT as the MADT and patched in
+  place (one flag bit + header checksum).  No-op when it is already set.
+**/
+STATIC
+VOID
+AcpiClaimPhysicalApic (
+  VOID
+  )
+{
+  UINT8   *Sdt;
+  UINTN    SlotOffset;
+  UINTN    EntrySize;
+  UINT8   *Fadt;
+  UINT32   Len;
+  UINT32   Flags;
+  UINT8    Sum;
+  UINTN    i;
+
+  Fadt = AcpiLocateTable (FADT_SIG, &Sdt, &SlotOffset, &EntrySize);
+  if (Fadt == NULL) {
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] FADT not found - cannot claim physical APIC mode\n"));
+    return;
+  }
+  Len = *(UINT32 *)(Fadt + 4);
+  if (Len < FADT_FLAGS_MIN_LEN) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] FADT length 0x%lx too short for the flags field\n",
+            (UINT64)Len));
+    return;
+  }
+  Flags = *(UINT32 *)(Fadt + FADT_FLAGS_OFF);
+  if ((Flags & FADT_APIC_PHYSICAL) != 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] FADT already claims physical APIC destination mode\n"));
+    return;
+  }
+  *(UINT32 *)(Fadt + FADT_FLAGS_OFF) = Flags | FADT_APIC_PHYSICAL;
+  Fadt[9] = 0;
+  Sum = 0;
+  for (i = 0; i < Len; i++) {
+    Sum = (UINT8)(Sum + Fadt[i]);
+  }
+  Fadt[9] = (UINT8)(0x100 - Sum);
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] FADT: APIC_PHYSICAL claimed (flags 0x%x -> 0x%x, rev %u)\n",
+          Flags, Flags | FADT_APIC_PHYSICAL, (UINT32)Fadt[8]));
+}
+
+/**
   Rewrite the MADT so that only x2APIC structures are advertised.
 
   @param[out] Converted  Number of type-0 entries converted to type 9.
@@ -305,7 +370,16 @@ Sse42HvMadtExposeX2Apic (
     *NewMadt = NULL;
   }
 
-  Madt = MadtLocate (&Sdt, &SlotOffset, &EntrySize);
+  //
+  // The OS must also learn that this APIC is in physical destination mode:
+  // the x2APIC ICR forwarding translates the physical APIC ID in bits 63:32
+  // to the xAPIC ICR high byte.  Cluster x2APIC (the default when the FADT
+  // flag is clear) would send logical-destination IPIs this path cannot
+  // translate.  Do this even when the MADT needs no rewrite.
+  //
+  AcpiClaimPhysicalApic ();
+
+  Madt = AcpiLocateTable (MADT_SIG, &Sdt, &SlotOffset, &EntrySize);
   if (Madt == NULL) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] MADT not found - cannot force x2APIC\n"));
     return EFI_NOT_FOUND;
@@ -397,6 +471,32 @@ Sse42HvMadtExposeX2Apic (
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
       if (MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
         NewLen += MADT_LX2APIC_NMI_LEN;
+      }
+    } else if (Type == MADT_TYPE_IOAPIC) {
+      //
+      // x2APIC-only platform: do not advertise the IO-APIC.
+      //
+      // Linux 6.10 cannot combine a BIOS-enabled x2APIC (IA32_APIC_BASE[10]=1
+      // with no hypervisor x2apic_available() hook) with an IO-APIC: the
+      // vector domain refuses to parent the IO-APIC because apic_id_valid(32768)
+      // is true (apic->max_apic_id stays UINT_MAX when x2apic_set_max_apicid()
+      // is not called) and setup_IO_APIC() BUG_ONs on the failed domain
+      // creation.  The only two ways to keep the IO-APIC are the KVM vendor
+      // signature (rejected: see Cpuid.c) or interrupt remapping (no IOMMU on
+      // this platform).  The x2APIC-only platform therefore presents itself the
+      // way an x2APIC-only chipset without a legacy IO-APIC would: LAPIC timer,
+      // PCI/MSI (none here) and polling serial.  The IOAPIC entry is kept
+      // whenever x2APIC is NOT locked (the firmware run, and loaders such as
+      // Clover that never reach ReadyToBoot), so only the locked OS handoff
+      // sees this mode.
+      //
+      if (ApicX2ApicPlatformLocked ()) {
+        DroppedCount++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] MADT: drop IO-APIC id 0x%x (x2APIC-only platform)\n",
+                (UINT32)Madt[Src + 2]));
+      } else {
+        NewLen += Len;
       }
     } else if (Type == MADT_TYPE_LAPIC_OVR) {
       /* dropped */
@@ -510,6 +610,8 @@ Sse42HvMadtExposeX2Apic (
         NewTable[Dst + 11] = 0;                                          // Reserved
         ConvertedCount++;
         Dst += MADT_LX2APIC_NMI_LEN;
+    } else if (Type == MADT_TYPE_IOAPIC && ApicX2ApicPlatformLocked ()) {
+      /* Dropped (and counted) in the sizing pass - see there for why. */
     } else if (Type == MADT_TYPE_LAPIC_OVR) {
       DroppedCount++;
     } else {
@@ -594,7 +696,7 @@ Sse42HvMadtVerify (
 
   *Type9 = 0;
   *Type0 = 0;
-  Madt = MadtLocate (&Sdt, &SlotOffset, &EntrySize);
+  Madt = AcpiLocateTable (MADT_SIG, &Sdt, &SlotOffset, &EntrySize);
   if (Madt == NULL) {
     return EFI_NOT_FOUND;
   }

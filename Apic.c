@@ -28,6 +28,13 @@
 #define APIC_MMIO_BASE_DEFAULT   0xFEE00000u
 
 //
+// IA32_APIC_BASE software bits (SDM Vol. 3A 10.4.4).
+//
+#define APIC_BASE_BSP              0x0000000000000100ULL
+#define APIC_BASE_X2APIC_ENABLE    0x0000000000000400ULL
+#define APIC_BASE_GLOBAL_ENABLE    0x0000000000000800ULL
+
+//
 // xAPIC register offsets (Intel SDM Vol 3A, 10.4.1) used for forwarding.
 //
 #define XAPIC_TPR      0x080
@@ -90,6 +97,74 @@ STATIC BOOLEAN  mX2ApicMode[SSE42HV_MAX_VCPU];   // per CPU: each APIC has its o
 STATIC UINT64   mApicBaseMsr[SSE42HV_MAX_VCPU];
 STATIC BOOLEAN  mApicBaseValid[SSE42HV_MAX_VCPU];
 
+//
+// Platform x2APIC lock.  Set at the OS handoff (ReadyToBoot, and again at
+// ExitBootServices for firmware that dispatch it).  While set, every CPU's
+// IA32_APIC_BASE reports x2APIC enabled, and writes that would clear the
+// x2APIC or APIC-enable bits are ignored - the same contract Intel's
+// ARCH_CAP_XAPIC_DISABLE / IA32_XAPIC_DISABLE_STATUS "legacy xAPIC disabled"
+// mode provides on hardware whose firmware left x2APIC enabled and locked.
+//
+// Why this exists: Linux's check_x2apic() takes the BIOS-enabled path when
+// IA32_APIC_BASE[10] already reads 1 at boot.  That path needs no hypervisor
+// hook and no interrupt remapping - it is the one honest way to get a guest
+// onto the x2APIC MSR interface without claiming a paravirtual interface
+// this driver does not implement.  The later enable_IR_x2apic() ->
+// try_to_enable_x2apic() runs x2apic_disable(), which gives up with
+// "Cannot disable locked x2apic" only when x2apic_hw_locked() is true; the
+// ARCH_CAPABILITIES MSR (see Msr.c/Cpuid.c) reports exactly that state.
+//
+STATIC BOOLEAN  mX2ApicPlatformLocked = FALSE;
+
+//
+// The firmware (firmware MP services, OVMF, Clover) runs with the real
+// APIC_BASE - xAPIC - exactly as before.  Only the OS handoff opts into the
+// x2APIC-only virtual platform.
+//
+VOID
+ApicLockX2ApicPlatform (
+  VOID
+  )
+{
+  UINTN  Cpu;
+
+  if (mX2ApicPlatformLocked) {
+    return;
+  }
+  mX2ApicPlatformLocked = TRUE;
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    if (mApicBaseValid[Cpu]) {
+      //
+      // Only a CPU whose APIC is globally enabled can be in x2APIC mode.
+      // (Every guest CPU here is: APIC_BASE[11] is set by firmware/INIT.)
+      //
+      if ((mApicBaseMsr[Cpu] & APIC_BASE_GLOBAL_ENABLE) != 0) {
+        mApicBaseMsr[Cpu] |= APIC_BASE_X2APIC_ENABLE;
+      }
+    }
+    mX2ApicMode[Cpu] = TRUE;
+  }
+  MemoryFence ();
+  //
+  // The VM-exit path runs from the relocated image copy, whose .data is a
+  // snapshot taken at VmxHostPrepare().  This lock is taken later (OS
+  // handoff), so the relocated copy must be told explicitly - otherwise the
+  // guest's RDMSR/WRMSR emulation would still see x2APIC off.
+  //
+  VmxHostSyncScalar (&mX2ApicPlatformLocked, sizeof (mX2ApicPlatformLocked));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] x2APIC platform locked for the OS: APIC_BASE[10]=1, "
+          "ARCH_CAP_XAPIC_DISABLE reported (our own vendor, no KVM interface)\n"));
+}
+
+BOOLEAN
+ApicX2ApicPlatformLocked (
+  VOID
+  )
+{
+  return mX2ApicPlatformLocked;
+}
+
 STATIC
 UINTN
 ApicCurrentCpu (
@@ -116,11 +191,23 @@ ApicGetBaseMsr (
     mApicBaseMsr[Cpu] = AsmReadMsr64 (0x1B) & 0x00000000FFFFF900ULL;
     mApicBaseValid[Cpu] = TRUE;
   }
+  if (mX2ApicPlatformLocked) {
+    //
+    // OS handoff: the virtual platform is x2APIC-only, exactly as the
+    // ARCH_CAPABILITIES MSR tells the OS.  Enabling is only meaningful when
+    // the APIC itself is globally enabled (bit 11).
+    //
+    if ((mApicBaseMsr[Cpu] & APIC_BASE_GLOBAL_ENABLE) != 0) {
+      mApicBaseMsr[Cpu] |= APIC_BASE_X2APIC_ENABLE;
+    }
+    mX2ApicMode[Cpu] = TRUE;
+  }
   //
-  // v13: report the real APIC_BASE.  Do NOT force x2APIC on here - that made
-  // GetApicMode() (which reads APIC_BASE[10]) believe x2APIC was active while the
-  // guest was still in xAPIC, and the MP-service AP wakeup loop then never finished
-  // its APIC-ID/mode handshake, so StartupAllAPs blocked and the BSP never launched.
+  // v13: report the real APIC_BASE (no forced x2APIC) until the OS handoff
+  // above.  Forcing it during the firmware run made EDK2's GetApicMode()
+  // believe x2APIC was active while the guest was still in xAPIC, and the
+  // MP-service AP wakeup loop then never finished its APIC-ID/mode handshake,
+  // so StartupAllAPs blocked and the BSP never launched.
   //
   return mApicBaseMsr[Cpu];
 }
@@ -130,6 +217,9 @@ ApicSetBaseMsr (
   IN UINT64  Value
   )
 {
+  UINT64  Merged;
+  UINTN   Cpu = ApicCurrentCpu ();
+
   //
   // Pin the base address (bits 35:12) and the BSP flag (bit 8) from the seeded
   // host value.  The guest may only toggle the software bits: x2APIC enable
@@ -137,15 +227,39 @@ ApicSetBaseMsr (
   // redirect ApicMmioBase() - the physical pointer every x2APIC MSR emulation
   // (EOI, ICR/IPI, timer, LVT) writes through - at arbitrary device memory.
   //
-  mApicBaseMsr[ApicCurrentCpu ()] =
-    (Value & 0x0000000000000C00ULL) |
+  Merged =
+    (Value & (APIC_BASE_X2APIC_ENABLE | APIC_BASE_GLOBAL_ENABLE)) |
     (ApicGetBaseMsr () & 0x00000000FFFFF000ULL) |
-    (ApicGetBaseMsr () & 0x0000000000000100ULL);   // seeded read: base + BSP flag
-  mApicBaseValid[ApicCurrentCpu ()] = TRUE;
-  mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU]  = ((Value & 0x400) != 0);
+    (ApicGetBaseMsr () & APIC_BASE_BSP);
+  if (mX2ApicPlatformLocked) {
+    //
+    // The lock is real, not just a CPUID claim: once the OS handoff has
+    // declared the platform x2APIC-only, a write that tries to clear the
+    // x2APIC-enable or APIC-enable bit is ignored, exactly like hardware
+    // whose IA32_XAPIC_DISABLE_STATUS[LEGACY_XAPIC_DISABLED] is set.
+    //
+    UINT64  Old = ApicGetBaseMsr ();
+
+    if (((Value & APIC_BASE_X2APIC_ENABLE) == 0) &&
+        ((Old & APIC_BASE_X2APIC_ENABLE) != 0)) {
+      STATIC UINTN  LockedLogs = 0;
+      if (LockedLogs++ < 4) {
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] APIC_BASE write 0x%lx ignored: x2APIC is locked "
+                "for this platform\n", Value));
+      }
+      Merged |= APIC_BASE_X2APIC_ENABLE;
+    }
+    if ((Merged & APIC_BASE_X2APIC_ENABLE) != 0) {
+      Merged |= APIC_BASE_GLOBAL_ENABLE;
+    }
+  }
+  mApicBaseMsr[Cpu] = Merged;
+  mApicBaseValid[Cpu] = TRUE;
+  mX2ApicMode[Cpu]  = ((Merged & APIC_BASE_X2APIC_ENABLE) != 0);
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] APIC_BASE <- 0x%lx (x2APIC %a)\n",
-          Value, mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU] ? "enabled" : "disabled"));
+          Value, mX2ApicMode[Cpu] ? "enabled" : "disabled"));
 }
 
 UINTN
