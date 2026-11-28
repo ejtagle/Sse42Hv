@@ -21,6 +21,7 @@
 
 #include "Internal.h"
 #include "Apic.h"
+#include "MadtX2Apic.h"
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -362,6 +363,7 @@ Sse42HvMadtExposeX2Apic (
   UINTN   LapicDropped;
   UINTN   NmiDropped = 0;
   BOOLEAN ForceBsp;
+  BOOLEAN KeepDisabledIoApic;
 
   if (Converted != NULL) {
     *Converted = 0;
@@ -454,6 +456,18 @@ Sse42HvMadtExposeX2Apic (
   }
 
   //
+  // A BIOS that also publishes an INTEL MP TABLE advertises the same
+  // IO-APIC there, and Linux parses that table when acpi_ioapic is clear
+  // (mpparse_get_smp_config: "if (acpi_lapic && acpi_ioapic) return;").
+  // The MP table lives in ROM and cannot be patched, so in that case keep
+  // one ACPI IO-APIC entry with address 0: mp_register_ioapic rejects it
+  // (no IO-APIC registered, so setup_IO_APIC stays a no-op) but the MADT
+  // still sets acpi_ioapic=1, which makes Linux skip the MP-table fallback.
+  //
+  KeepDisabledIoApic = (BOOLEAN)(ApicX2ApicPlatformLocked ()
+                                  && Sse42HvMpTableHasIoApic ());
+
+  //
   // Size the replacement table.
   //
   NewLen = MADT_ENTRY_START;
@@ -491,10 +505,14 @@ Sse42HvMadtExposeX2Apic (
       // sees this mode.
       //
       if (ApicX2ApicPlatformLocked ()) {
-        DroppedCount++;
-        DEBUG ((DEBUG_INFO,
-                "[Sse42Hv] MADT: drop IO-APIC id 0x%x (x2APIC-only platform)\n",
-                (UINT32)Madt[Src + 2]));
+        if (KeepDisabledIoApic) {
+          NewLen += Len;      // emit it again with address 0 (see below)
+        } else {
+          DroppedCount++;
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] MADT: drop IO-APIC id 0x%x (x2APIC-only platform)\n",
+                  (UINT32)Madt[Src + 2]));
+        }
       } else {
         NewLen += Len;
       }
@@ -611,7 +629,24 @@ Sse42HvMadtExposeX2Apic (
         ConvertedCount++;
         Dst += MADT_LX2APIC_NMI_LEN;
     } else if (Type == MADT_TYPE_IOAPIC && ApicX2ApicPlatformLocked ()) {
-      /* Dropped (and counted) in the sizing pass - see there for why. */
+      if (KeepDisabledIoApic) {
+        //
+        // Disabled placeholder: same id, address 0 and GSI base 0.
+        // mp_register_ioapic() rejects a zero address, so no IO-APIC is
+        // registered, but acpi_parse_madt_ioapic_entries() still counts the
+        // entry and sets acpi_ioapic=1 - which is what suppresses the MP
+        // table fallback that would otherwise re-add the ROM's IO-APIC.
+        //
+        CopyMem (NewTable + Dst, Madt + Src, Len);
+        *(UINT32 *)(NewTable + Dst + 4) = 0;    // IO-APIC address
+        *(UINT32 *)(NewTable + Dst + 8) = 0;    // GSI base
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] MADT: keep IO-APIC id 0x%x as a disabled entry "
+                "(address 0) so the ROM MP-table fallback stays suppressed\n",
+                (UINT32)Madt[Src + 2]));
+        Dst += Len;
+      }
+      /* else: dropped (and counted) in the sizing pass - see there for why. */
     } else if (Type == MADT_TYPE_LAPIC_OVR) {
       DroppedCount++;
     } else {
@@ -722,4 +757,198 @@ Sse42HvMadtVerify (
           "[Sse42Hv] MADT verify: %lu local x2APIC entries, %lu local APIC entries\n",
           (UINT64)*Type9, (UINT64)*Type0));
   return (*Type0 == 0 && *Type9 > 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
+/**
+  Enumerate the platform's processors from the firmware's MADT.
+
+  Both processor structure types are accepted: type 0 "Processor Local APIC"
+  (8 bytes, APIC ID at +3, flags at +4) and type 9 "Processor Local x2APIC"
+  (16 bytes, 32-bit x2APIC ID at +4).  A type-0 entry whose Enabled flag
+  (bit 0) is clear is skipped: firmware that explicitly disables a CPU in the
+  MADT does not want it started.
+
+  This must run BEFORE Sse42HvMadtExposeX2Apic rewrites the table, and is
+  independent of EFI_MP_SERVICES: it is how the driver learns that a CPU
+  exists when the firmware's MP protocol only exposes the BSP.
+
+  @param[out] ApicIds  Receives the APIC IDs in MADT order.
+  @param[in]  MaxIds   Capacity of ApicIds.
+
+  @return Number of APIC IDs stored.
+**/
+UINTN
+Sse42HvMadtListProcessors (
+  OUT UINT32  *ApicIds,
+  IN  UINTN    MaxIds
+  )
+{
+  UINT8  *Sdt;
+  UINTN   SlotOffset;
+  UINTN   EntrySize;
+  UINT8  *Madt;
+  UINTN   Len;
+  UINTN   Src;
+  UINTN   Count = 0;
+  UINTN   i;
+
+  if (ApicIds == NULL || MaxIds == 0) {
+    return 0;
+  }
+
+  Madt = AcpiLocateTable (MADT_SIG, &Sdt, &SlotOffset, &EntrySize);
+  if (Madt == NULL) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] MADT: no ACPI table at driver entry - platform CPU list "
+            "unavailable\n"));
+    return 0;
+  }
+  Len = *(UINT32 *)(Madt + 4);
+  if (Len <= MADT_ENTRY_START || Len > 0x10000) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT: implausible length 0x%lx for the CPU list\n",
+            (UINT64)Len));
+    return 0;
+  }
+
+  Src = MADT_ENTRY_START;
+  while (Src + 2 <= Len && Count < MaxIds) {
+    UINT8   Type = Madt[Src];
+    UINTN   E    = Madt[Src + 1];
+    UINT32  ApicId;
+    BOOLEAN Enabled = TRUE;
+
+    if (E < 2 || Src + E > Len) {
+      break;
+    }
+    ApicId = 0xFFFFFFFFu;
+    if (Type == MADT_TYPE_LAPIC && E >= MADT_LAPIC_LEN) {
+      ApicId  = Madt[Src + 3];
+      Enabled = (BOOLEAN)((Madt[Src + 4] & 1) != 0);
+    } else if (Type == MADT_TYPE_LX2APIC && E >= MADT_LX2APIC_LEN) {
+      ApicId = *(UINT32 *)(Madt + Src + 4);
+    }
+    Src += E;
+    if (ApicId == 0xFFFFFFFFu || !Enabled) {
+      continue;
+    }
+    for (i = 0; i < Count; i++) {
+      if (ApicIds[i] == ApicId) {
+        break;
+      }
+    }
+    if (i == Count) {
+      ApicIds[Count++] = ApicId;
+    }
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] MADT: firmware enumerates %lu processor(s)\n",
+          (UINT64)Count));
+  return Count;
+}
+/**
+  Locate the INTEL MP TABLE's floating pointer ("_MP_") by scanning the same
+  BIOS area Linux scans (0xE0000-0xFFFFF).  Returns the PCMP table address
+  (entry-point pointer) or NULL.  Both structures live in low RAM on this
+  firmware (Bochs ROM-BIOS builds them at 0xE0000+).
+**/
+STATIC
+UINT8 *
+MpTableFindConfigurationTable (
+  VOID
+  )
+{
+  UINTN   Addr;
+  UINT32  TablePhys;
+  UINT8  *Mpf;
+  UINT8   Len;
+  UINT8   Sum;
+  UINTN   i;
+
+  for (Addr = 0xE0000; Addr < 0x100000; Addr += 16) {
+    Mpf = (UINT8 *)Addr;
+    if (Mpf[0] != (UINT8)'_' || Mpf[1] != (UINT8)'M' ||
+        Mpf[2] != (UINT8)'P' || Mpf[3] != (UINT8)'_') {
+      continue;
+    }
+    Len = Mpf[8];
+    if (Len < 1 || Len > 16) {
+      continue;
+    }
+    Sum = 0;
+    for (i = 0; i < (UINTN)Len * 16; i++) {
+      Sum = (UINT8)(Sum + Mpf[i]);
+    }
+    if (Sum != 0) {
+      continue;
+    }
+    TablePhys = *(UINT32 *)(Mpf + 4);
+    if (TablePhys == 0 || TablePhys >= 0x100000) {
+      continue;
+    }
+    if (*(UINT32 *)(UINTN)TablePhys != 0x504D4350u) {   // "PCMP"
+      continue;
+    }
+    return (UINT8 *)(UINTN)TablePhys;
+  }
+  return NULL;
+}
+
+BOOLEAN
+Sse42HvMpTableHasIoApic (
+  VOID
+  )
+{
+  UINT8   *T;
+  UINT16   Len;
+  UINT16   Count;
+  UINTN    Pos;
+  UINTN    i;
+
+  T = MpTableFindConfigurationTable ();
+  if (T == NULL) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] MP table: none found (no MPS fallback to suppress)\n"));
+    return FALSE;
+  }
+  Len   = *(UINT16 *)(T + 4);
+  Count = *(UINT16 *)(T + 34);      // MP table header: entry count at 34
+  if (Len < 44 || Len > 0x1000 || Count > 64) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] MP table at 0x%lx: implausible length/count 0x%x/%u - "
+            "ignored\n", (UINT64)(UINTN)T, (UINT32)Len, (UINT32)Count));
+    return FALSE;
+  }
+
+  Pos = 44;
+  for (i = 0; i < Count && Pos + 1 <= Len; i++) {
+    UINT8  Type = T[Pos];
+    UINTN  Size;
+
+    switch (Type) {
+      case 0:  Size = 20; break;                    // processor
+      case 1:  Size = 8;  break;                    // bus
+      case 2:  Size = 8;  break;                    // I/O APIC
+      case 3:  Size = 8;  break;                    // I/O interrupt
+      case 4:  Size = 8;  break;                    // local interrupt
+      default: Size = 0;  break;
+    }
+    if (Size == 0 || Pos + Size > Len) {
+      break;
+    }
+    if (Type == 2 && (T[Pos + 3] & 1) != 0) {        // MP_IOAPIC + usable
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MP table at 0x%lx: usable IO-APIC id 0x%x found - "
+              "the x2APIC MADT must keep a disabled IO-APIC entry so Linux "
+              "does not fall back to this table\n",
+              (UINT64)(UINTN)T, (UINT32)T[Pos + 1]));
+      return TRUE;
+    }
+    Pos += Size;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] MP table at 0x%lx: no usable IO-APIC entry\n",
+          (UINT64)(UINTN)T));
+  return FALSE;
 }

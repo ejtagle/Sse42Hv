@@ -401,6 +401,14 @@ typedef struct {
   //
   volatile UINT32       ApState;
   volatile UINT32       ApLastSipiVector;
+  //
+  // Counts INIT exits this CPU has taken (incremented by HandleInit on the CPU
+  // itself).  The cold-boot self-start path uses it to prove that a
+  // self-started AP actually wakes on an INIT before the driver advertises it:
+  // a parked non-root CPU that cannot be woken would otherwise be advertised
+  // to the OS and then fail its SMP bring-up.
+  //
+  volatile UINT32       InitAckCount;
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
@@ -659,6 +667,13 @@ VmxIsApicIdPresent (
   );
 
 //
+// The APIC-ID -> dense CPU-index table itself (Vmx.c).  0xFF = absent.
+// DxeMain publishes a self-started CPU into it before VmxHostPrepare, and
+// clears the entry again if the CPU could not be started.
+//
+extern UINT8  mApicIdToCpuIndex[256];
+
+//
 // Per-CPU state accessed from the VM-exit trampoline (VmxExitAsm.S).
 // These are arrays indexed by the current CPU number so that each
 // CPU's exits land in its own slot and do not race with another CPU
@@ -746,6 +761,25 @@ VmxHostSyncScalar (
 VOID
 VmxHostNotifyExitBootServices (
   VOID
+  );
+
+//
+// Cold-boot AP self-start (S3Resume.c).  Used when EFI_MP_SERVICES exposes
+// fewer CPUs than the firmware's MADT enumerates (Clover/SeaBIOS: one on a
+// two-vCPU machine).  Starts the missing AP with INIT-SIPI-SIPI into a
+// long-mode stub that calls the normal ApVmxEntry, so the AP is virtualized
+// and recorded exactly like a firmware-started one.
+//
+typedef struct {
+  volatile UINT32  Flag;      ///< 0 = running, 1 = VMX non-root reached, 2 = failed
+  UINT32           CpuIndex;
+} AP_SELF_START_CONTEXT;
+
+EFI_STATUS
+Sse42HvApSelfStart (
+  IN UINTN   CpuIndex,
+  IN UINT32  ApicId,
+  IN UINTN   EntryPoint
   );
 
 VOID

@@ -194,6 +194,13 @@ S3ResumeInit (
   IN UINTN                      NumCpus
   );
 
+EFI_STATUS
+Sse42HvApSelfStart (
+  IN UINTN   CpuIndex,
+  IN UINT32  ApicId,
+  IN UINTN   EntryPoint
+  );
+
 //
 // CPUID leaves we use to confirm we are on a Core 2 class CPU.
 //
@@ -1361,6 +1368,17 @@ ApVmxEntry (
   IN OUT VOID  *Buffer
   );
 
+//
+// Entry point the cold-boot self-start stub calls on a CPU the firmware never
+// brought up.  Runs ApVmxEntry and records the outcome in the low-page context
+// the BSP polls, then parks the AP in HLT.
+//
+VOID
+EFIAPI
+ApSelfStartEntry (
+  IN OUT VOID  *Buffer
+  );
+
 STATIC
 VOID
 EFIAPI
@@ -1639,6 +1657,50 @@ ApVmxEntry (
 }
 
 //
+// Entry point for a CPU the firmware never started (cold-boot AP self-start,
+// S3Resume.c).  The low-page stub calls this in 64-bit mode on the BSP's page
+// tables; it runs the same ApVmxEntry a firmware AP would run, then records
+// the result in the context the BSP polls.
+//
+// On success the code below executes IN VMX NON-ROOT (ApVmxEntry/VMLAUNCH has
+// already virtualized this CPU), writes the flag from guest mode and parks in
+// an active PAUSE spin (see the comment at the loop - a HLT-parked non-root
+// CPU is not woken by a LAPIC INIT on this emulator).  On failure it runs in
+// VMX root and also spins - a failed AP must never disturb the BSP.
+//
+VOID
+EFIAPI
+ApSelfStartEntry (
+  IN OUT VOID  *Buffer
+  )
+{
+  AP_SELF_START_CONTEXT  *Context = (AP_SELF_START_CONTEXT *)Buffer;
+  UINTN                   CpuIndex;
+
+  ApVmxEntry (NULL);
+
+  if (Context != NULL) {
+    CpuIndex = (UINTN)Context->CpuIndex;
+    if (CpuIndex < SSE42HV_MAX_VCPU &&
+        mApLaunchStatus[CpuIndex] == ApStateLaunched) {
+      Context->Flag = 1;
+    } else {
+      Context->Flag = 2;
+    }
+  }
+
+  //
+  // Park in HLT, like EDK2's MpLib does on OVMF with PcdCpuApLoopMode=HltLoop.
+  // A spinning AP would starve Bochs's single-threaded SMP scheduler
+  // (quantum=16), tripling-or-worse the BSP's boot time; the OS's INIT-SIPI
+  // wakes a HLT-parked non-root CPU through the VMX INIT exit.
+  //
+  while (TRUE) {
+    __asm__ __volatile__ ("hlt");
+  }
+}
+
+//
 // H1 (v0.25.9): sweep mApLaunchStatus[] after StartupAllAPs returns.
 // Any AP that initialised VMX (ApStateInitOk) but never launched
 // (not Launched) must be torn down, or it leaks VMXON/VMCS state
@@ -1705,6 +1767,59 @@ Sse42HvApTeardownSweep (
   return (Failed > 0) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
 }
 
+//
+// Prove that a self-started AP can actually be woken by an INIT before the
+// driver advertises it.  On this emulator a CPU parked in the HLT activity
+// state in VMX non-root may never process a pending INIT (measured on Clover:
+// eight INIT kicks, zero INIT exits), and advertising such a CPU makes the OS
+// wait for it and continue single-CPU anyway.  Send a probe INIT and wait for
+// HandleInit on the AP to bump InitAckCount; on failure the caller leaves the
+// CPU out of the MP map and the MADT, and does not switch the guest to x2APIC.
+//
+STATIC
+BOOLEAN
+ApSelfStartProbeInitWake (
+  IN UINTN  CpuIndex
+  )
+{
+  VMX_CPU_CONTEXT  *Relocated;
+  UINTN             ApicBase;
+  UINT32            StartAck;
+  UINTN             Try;
+  UINTN             Spin;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return FALSE;
+  }
+  Relocated = (VMX_CPU_CONTEXT *)VmxHostGetRelocatedSymbol (
+                                   (UINTN)&gVmxContext[CpuIndex]);
+  if (Relocated == NULL) {
+    return FALSE;
+  }
+  ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
+  if (ApicBase == 0) {
+    return FALSE;
+  }
+  StartAck = Relocated->InitAckCount;
+
+  for (Try = 0; Try < 4; Try++) {
+    //
+    // Record wait-sipi (the state a sender-side INIT would leave) and send a
+    // real INIT.  A wakeable AP takes the INIT exit, HandleInit bumps the
+    // counter, and the plain path puts the CPU back into HLT.
+    //
+    Relocated->ApState = 1;
+    (VOID)ApicSendInitIpi (Relocated->ApicId);
+    for (Spin = 0; Spin < 400000; Spin++) {
+      if (Relocated->InitAckCount != StartAck) {
+        return TRUE;
+      }
+      CpuPause ();
+    }
+  }
+  return FALSE;
+}
+
 /**
   DXE driver entry point.
 **/
@@ -1719,6 +1834,11 @@ Sse42HvDxeEntry (
   EFI_HANDLE                Handle = NULL;
   EFI_MP_SERVICES_PROTOCOL  *MpServices = NULL;
   UINTN                     NumCpus;
+  UINTN                     NumFwCpus;
+  UINTN                     SelfStartCpu[8];
+  UINT32                    SelfStartApicId[8];
+  UINTN                     SelfStartCount = 0;
+  UINTN                     SelfStartedCpus = 0;
   EFI_EVENT                 ExitBtEvent;
   EFI_EVENT                 ReadyToBootEvent;
   EFI_TPL                   OldTpl;
@@ -1891,11 +2011,19 @@ Sse42HvDxeEntry (
   // Locate EFI_MP_SERVICES_PROTOCOL FIRST.  The APIC-ID -> CPU-index
   // map must be populated before the host block is built, because the
   // block's image copy snapshots the map into the copy's .data - the
-  // copy is what the VM-exit path reads.  It also has to be populated
-  // BEFORE the MADT rewrite: the rewrite advertises only the CPUs in
-  // this map (Clover/SeaBIOS reports one logical CPU on a two-vCPU
-  // machine, and a guest that sees the unvirtualized second CPU sends
-  // it INIT-SIPI on bare metal, which triple-faults and resets).
+  // copy is what the VM-exit path reads.
+  //
+  //
+  // The firmware's MP services are not necessarily the whole machine:
+  // Clover/SeaBIOS reports one logical CPU on a two-vCPU box, so
+  // StartupAllAPs starts nothing and the second CPU is never VMXON'd.
+  // The platform still enumerates every CPU in its ACPI MADT, so take
+  // the platform's list from there and provision the missing CPUs as
+  // self-start candidates.  They are added to the APIC-ID map and the
+  // per-CPU array BEFORE VmxHostPrepare so the relocated image copy
+  // knows their indices; each one is only advertised to the guest (and
+  // only kept Present for the sender-side SIPI machine) after it has
+  // actually reached VMX non-root, below.
   //
   Status = gBS->LocateProtocol (
                   &gEfiMpServiceProtocolGuid,
@@ -1910,19 +2038,59 @@ Sse42HvDxeEntry (
   }
 
   NumCpus = VmxInitApicIdMap (MpServices);
+  NumFwCpus = NumCpus;
   DEBUG ((DEBUG_INFO, "[Sse42Hv] detected %lu logical CPU(s)\n", NumCpus));
 
+  {
+    UINT32  PlatformIds[SSE42HV_MAX_VCPU];
+    UINTN   PlatformCount;
+    UINTN   i;
+
+    PlatformCount = Sse42HvMadtListProcessors (PlatformIds, SSE42HV_MAX_VCPU);
+    for (i = 0; i < PlatformCount && NumCpus < SSE42HV_MAX_VCPU &&
+                SelfStartCount < ARRAY_SIZE (SelfStartCpu); i++) {
+      UINT32  Id = PlatformIds[i];
+
+      if (VmxIsApicIdPresent (Id)) {
+        continue;
+      }
+      if (Id > 0xFF) {
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] platform CPU APIC ID %u cannot be indexed by the "
+                "8-bit MP map - not self-started\n", Id));
+        continue;
+      }
+      mApicIdToCpuIndex[Id]          = (UINT8)NumCpus;
+      gVmxContext[NumCpus].ApicId   = Id;
+      gVmxContext[NumCpus].Present  = TRUE;    // provisional: cleared on failure
+      SelfStartCpu[SelfStartCount]    = NumCpus;
+      SelfStartApicId[SelfStartCount] = Id;
+      SelfStartCount++;
+      NumCpus++;
+    }
+    if (SelfStartCount != 0) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] platform: firmware MADT enumerates %lu CPU(s), MP "
+              "services exposes %lu - %lu CPU(s) provisioned for AP self-start "
+              "(first: index %lu APIC %u)\n",
+              (UINT64)PlatformCount, (UINT64)NumFwCpus,
+              (UINT64)SelfStartCount, (UINT64)SelfStartCpu[0],
+              SelfStartApicId[0]));
+    }
+  }
+
   //
-  // Publish every CPU's initial APIC ID into its VMX context here, before the
-  // host image is relocated.  The sender-side SIPI launch needs the target's
-  // APIC ID to kick it with an INIT (Msr.c), and S3ResumeInit - which used to
-  // be the only place that filled these in - is skipped entirely on firmware
-  // without the PI S3 stack (Clover), and can return early for other reasons.
+  // Publish every firmware CPU's initial APIC ID into its VMX context here,
+  // before the host image is relocated.  The sender-side SIPI launch needs the
+  // target's APIC ID to kick it with an INIT (Msr.c), and S3ResumeInit - which
+  // used to be the only place that filled these in - is skipped entirely on
+  // firmware without the PI S3 stack (Clover), and can return early for other
+  // reasons.
   //
   {
     UINTN  Cpu;
 
-    for (Cpu = 0; Cpu < NumCpus; Cpu++) {
+    for (Cpu = 0; Cpu < NumFwCpus; Cpu++) {
       EFI_PROCESSOR_INFORMATION  Info;
 
       gVmxContext[Cpu].Present = TRUE;
@@ -1935,30 +2103,15 @@ Sse42HvDxeEntry (
   }
 
   //
-  // The x2APIC-only platform is published to the OS at the ReadyToBoot /
-  // ExitBootServices handoff (see Sse42HvReadyToBootCallback), NOT here:
-  // the firmware's own MP bring-up below still runs in xAPIC mode, and a
-  // firmware that sees APIC_BASE[10] set switches its MP wake-up to x2APIC
-  // MSRs before this driver's VMX is even launched - measured as a hang in
-  // EDK2's AP handshake ("[MpLib] AP1 post-Procedure ... mode=1" then no
-  // progress).  The handoff lock is mirrored into the relocated image by
-  // ApicLockX2ApicPlatform().
+  // The MADT rewrite that advertises only the virtualized CPUs is done AFTER
+  // the AP bring-up below: a self-started CPU must not be advertised until it
+  // has actually reached VMX non-root (a guest INIT-SIPI to a CPU this driver
+  // did not virtualize runs the trampoline on bare metal and triple-faults).
+  // The x2APIC-only handoff stays at ReadyToBoot/ExitBootServices for the
+  // firmware's own MP bring-up reason documented there - except on firmware
+  // that has no AP bring-up at all and never reaches ReadyToBoot, where the
+  // self-start path publishes it at entry instead (see below).
   //
-  //
-  // Windows picks its APIC model from the MADT.  Rewrite it so only type-9
-  // (Local x2APIC) structures exist: the guest then drives the virtualized
-  // x2APIC MSRs and never programs the xAPIC MMIO window.  The rewrite also
-  // truncates the processor list to the CPUs above, so a guest can never try
-  // to start a CPU this driver did not virtualize.
-  //
-  {
-    UINT32  Converted = 0;
-    UINT8   *NewMadt   = NULL;
-    if (!EFI_ERROR (Sse42HvMadtExposeX2Apic (&Converted, &NewMadt))) {
-      UINT32  Type9 = 0, Type0 = 0;
-      Sse42HvMadtVerify (&Type9, &Type0);
-    }
-  }
 
   //
   // Build the private host environment in EfiReservedMemory (open
@@ -2012,11 +2165,104 @@ Sse42HvDxeEntry (
     }
 
     //
+    // Cold-boot AP self-start: CPUs the firmware's MADT enumerates but MP
+    // services never exposes (Clover/SeaBIOS: "detected 1 logical CPU(s)" on
+    // a two-vCPU machine) are started here with INIT-SIPI-SIPI, before the
+    // MADT rewrite decides what the guest sees.  Each one runs the normal
+    // ApVmxEntry path, so it is recorded exactly like a firmware AP.
+    //
+    {
+      UINTN  k;
+
+      for (k = 0; k < SelfStartCount; k++) {
+        UINTN   Cpu = SelfStartCpu[k];
+        UINT32  Id  = SelfStartApicId[k];
+
+        Status = Sse42HvApSelfStart (Cpu, Id, (UINTN)ApSelfStartEntry);
+        if (!EFI_ERROR (Status)) {
+          //
+          // The AP ran VmxInitializeForCpu itself: its VmxOn flag, VMCS, host
+          // stack and bitmaps now live in the ORIGINAL image's context.  Mark
+          // it launched (the teardown sweep must not release it), publish
+          // Present/APIC ID and mirror the whole slot into the relocated image
+          // the VM-exit path reads.
+          //
+          mApLaunchStatus[Cpu]     = ApStateLaunched;
+          gVmxContext[Cpu].Present = TRUE;
+          gVmxContext[Cpu].ApicId  = Id;
+          VmxHostSyncCpuState (Cpu);
+
+          //
+          // Advertising a CPU the firmware never started is only safe if the
+          // OS can bring it online.  Prove that with a probe INIT first.
+          //
+          if (!ApSelfStartProbeInitWake (Cpu)) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] AP self-start: CPU%lu (APIC %u) is virtualized but "
+                    "did not acknowledge an INIT probe - this platform cannot wake "
+                    "a non-root CPU from HLT here.  Keeping it out of the MP map and "
+                    "the MADT: the boot continues single-CPU on the firmware's own "
+                    "CPUs (no x2APIC switch)\n",
+                    (UINT64)Cpu, Id));
+            Status = EFI_DEVICE_ERROR;
+          }
+        }
+        if (EFI_ERROR (Status)) {
+          UINTN  j;
+
+          //
+          // Never advertise or track a CPU this driver could not virtualize:
+          // clear every provisional entry from this one on and shrink the
+          // CPU count so no later loop touches them.  The platform simply
+          // continues with the CPUs it already had.
+          //
+          for (j = k; j < SelfStartCount; j++) {
+            mApicIdToCpuIndex[SelfStartApicId[j]] = 0xFF;
+            gVmxContext[SelfStartCpu[j]].Present = FALSE;
+            gVmxContext[SelfStartCpu[j]].ApicId  = 0;
+            VmxHostSyncScalar (
+              &mApicIdToCpuIndex[SelfStartApicId[j]], sizeof (UINT8));
+          }
+          NumCpus        = Cpu;
+          SelfStartCount = k;
+          break;
+        }
+        SelfStartedCpus++;
+      }
+
+      if (SelfStartedCpus != 0) {
+        if (NumFwCpus <= 1) {
+          //
+          // This firmware never starts an AP and (Clover) never reaches
+          // ReadyToBoot, so the x2APIC-only handoff must happen HERE or the
+          // guest keeps the xAPIC MMIO interface - and its INIT/SIPI would be
+          // untrappable MMIO writes to the real LAPIC instead of ICR MSR exits
+          // the sender-side launch can act on.  With no firmware AP bring-up
+          // left to disturb, this is the one place it is safe at entry.
+          //
+          ApicLockX2ApicPlatform ();
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] AP self-start: %lu AP(s) virtualized - x2APIC "
+                  "platform locked at driver entry (no firmware AP bring-up, "
+                  "no ReadyToBoot on this firmware)\n",
+                  (UINT64)SelfStartedCpus));
+        } else {
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] AP self-start: %lu AP(s) virtualized; x2APIC "
+                  "handoff stays at ReadyToBoot for the firmware's own AP "
+                  "bring-up\n", (UINT64)SelfStartedCpus));
+        }
+      }
+    }
+
+    //
     // Bring up the APs.  We run them serially (SingleThread = TRUE) so
     // each AP has fully entered VMX non-root before we launch the BSP.
-    // If there are no APs (single-core host) this is a no-op.
+    // If there are no APs (single-core host) this is a no-op.  Only the
+    // CPUs EFI_MP_SERVICES actually exposes are started through it; a
+    // self-started CPU must never be INIT-SIPI'd twice.
     //
-    if (MpServices != NULL && NumCpus > 1) {
+    if (MpServices != NULL && NumFwCpus > 1) {
       Status = MpServices->StartupAllAPs (
                             MpServices,
                             ApVmxEntry,
@@ -2039,6 +2285,29 @@ Sse42HvDxeEntry (
       // stale allocations before the OS loader runs.
       //
       Sse42HvApTeardownSweep (NumCpus);
+    }
+  }
+
+  //
+  // Windows picks its APIC model from the MADT.  Rewrite it so only type-9
+  // (Local x2APIC) structures exist: the guest then drives the virtualized
+  // x2APIC MSRs and never programs the xAPIC MMIO window.  The rewrite also
+  // truncates the processor list to the CPUs in the MP map, so a guest can
+  // never try to start a CPU this driver did not virtualize.  It runs AFTER
+  // the AP bring-up now: a self-started CPU only joins the map once it has
+  // actually reached VMX non-root.
+  //
+  {
+    UINT32      Converted = 0;
+    UINT8      *NewMadt   = NULL;
+    EFI_STATUS  MadtStatus;
+
+    MadtStatus = Sse42HvMadtExposeX2Apic (&Converted, &NewMadt);
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] MADT rewrite status=%r converted=%u\n",
+            MadtStatus, Converted));
+    if (!EFI_ERROR (MadtStatus)) {
+      UINT32  Type9 = 0, Type0 = 0;
+      Sse42HvMadtVerify (&Type9, &Type0);
     }
   }
 

@@ -1225,7 +1225,7 @@ HandleMsrWrite (
       UINT32      Vector   = (UINT32)(Value & 0xFF);
       UINT32      Shorthand = (UINT32)((Value >> 18) & 0x3);
       UINT32      DestId   = (UINT32)(Value >> 32);
-      UINT32      KickMask = 0;
+      UINT64      KickMask = 0;
       BOOLEAN     OwnSipi  = FALSE;
       UINTN       Ap;
       EFI_STATUS  IpiStatus;
@@ -1327,7 +1327,7 @@ HandleMsrWrite (
             // never ran VMXON would reset it into bare metal.
             //
             if ((Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
-              KickMask |= (UINT32)(1u << Ap);
+              KickMask |= ((UINT64)1 << Ap);
             }
           }
           //
@@ -1376,7 +1376,7 @@ HandleMsrWrite (
       // SipiEmulateAndLaunch path the SIPI-exit handler uses.
       //
       for (Ap = 0; Ap < SSE42HV_MAX_VCPU; Ap++) {
-        if ((KickMask & (UINT32)(1u << Ap)) == 0) {
+        if ((KickMask & ((UINT64)1 << Ap)) == 0) {
           continue;
         }
         IpiStatus = ApicSendInitIpi (gVmxContext[Ap].ApicId);

@@ -154,6 +154,119 @@ extern UINT8  S3ParkStubTemplateEnd[];
 
 //
 // ---------------------------------------------------------------------------
+// AP self-start stub (cold boot on firmware whose MP services never starts the
+// APs - Clover/SeaBIOS reports one logical CPU on a two-vCPU machine).
+//
+// The AP is started with the same INIT-SIPI-SIPI sequence the S3 park path
+// uses, but the payload is not the park guest: the stub enters long mode on
+// the BSP's current page tables and calls ApVmxEntry, so the AP runs the
+// normal MP bring-up (VmxInitializeForCpu -> VMXON -> VMLAUNCH into VMX
+// non-root at the captured long-mode RIP) instead of a hand-built VMCS.
+//
+// The stub runs in real mode at CS.base = SIPI_vector << 12 with a 16-bit IP
+// of 0, so it must live at the START of a page below 1 MiB: the 8-bit SIPI
+// vector addresses a 4 KiB page, i.e. vectors 0x00-0xFF reach 0x00000-0xFF000.
+// (It is NOT limited to the first 64 KiB - that is only the legacy
+// selector<<4 mental model; CS.base = vector<<12 reaches the whole first MiB.)
+// It is position-independent: the only absolute addresses it uses are the data
+// fields below, patched by Sse42HvApSelfStart at fixed offsets (pinned by the
+// '. = ... + 0xE0' expression so the C side and the assembly never drift).
+//
+//   cli; ds = cs
+//   lgdt [0x140]; lidt [0x148]      ; own GDT, private VMX-root IDT
+//   cr4 |= PAE; cr3 = BSP CR3       ; the BSP's current page tables
+//   efer |= LME
+//   cr0 = BSP CR0                   ; PE|PG|NE|... (paging ON)
+//   ljmp far 0xF0                   ; 16:16 far pointer -> 64-bit entry
+//   -> 64-bit: load SS/DS/ES, rsp = stack top, rcx = context,
+//              call ApEntry; then hlt loop.
+//
+// Using the BSP's CR3 (rather than the host-block identity map) gives the AP
+// exactly the address space the BSP is running in, which is the environment
+// EFI_MP_SERVICES would have handed ApVmxEntry on a firmware that did expose
+// the AP.  If anything faults before VMXON the private IDT's #GP/#UD sink
+// halts this AP; it cannot reset the platform.
+//
+// Data layout inside the 4 KiB stub page (fixed offsets):
+//   0x0E0 qword  CR3
+//   0x0E8 qword  CR0
+//   0x0F0 16:32  far pointer to the 64-bit entry
+//   0x0F8 qword  stack top
+//   0x100 qword  C entry point (ApVmxEntry wrapper)
+//   0x108 qword  context pointer (AP_SELF_START_CONTEXT, at 0x150)
+//   0x110 0x28B  guest GDT copy (selectors 0x08/0x10/0x18)
+//   0x140 6B     GDTR
+//   0x148 6B     IDTR
+//   0x150 8B     AP_SELF_START_CONTEXT { UINT32 Flag; UINT32 CpuIndex; }
+// ---------------------------------------------------------------------------
+//
+__asm__ (
+  ".code16\n"
+  ".align 4\n"
+  ".globl S3ApStartStubTemplate\n"
+  "S3ApStartStubTemplate:\n"
+  "  cli\n"
+  "  movw %cs, %ax\n"
+  "  movw %ax, %ds\n"
+  "  lgdtl 0x140\n"
+  "  lidtl 0x148\n"
+  "  movl %cr4, %eax\n"
+  "  orl  $0x20, %eax\n"       // PAE
+  "  movl %eax, %cr4\n"
+  "  movl 0xE0, %eax\n"        // BSP CR3
+  "  movl %eax, %cr3\n"
+  "  movl $0xC0000080, %ecx\n"
+  "  rdmsr\n"
+  "  orl  $0x100, %eax\n"      // EFER.LME
+  "  wrmsr\n"
+  "  movl 0xE8, %eax\n"        // BSP CR0 (PE|PG|NE|...)
+  "  movl %eax, %cr0\n"
+  "  data32 ljmp *0xF0\n"      // 16:32 far pointer -> 64-bit entry
+  ".globl S3ApStartEntry64\n"
+  "S3ApStartEntry64:\n"
+  ".code64\n"
+  "  movw $0x10, %ax\n"
+  "  movw %ax, %ds\n"
+  "  movw %ax, %es\n"
+  "  movw %ax, %ss\n"
+  "  movq S3ApStartStack(%rip), %rsp\n"
+  "  movq S3ApStartEntry(%rip), %rax\n"
+  "  movq S3ApStartCtx(%rip), %rcx\n"
+  "  call *%rax\n"
+  "9:\n"
+  "  hlt\n"
+  "  jmp 9b\n"
+  ". = S3ApStartStubTemplate + 0xE0\n"
+  ".globl S3ApStartCr3\n"
+  "S3ApStartCr3: .quad 0\n"
+  ".globl S3ApStartCr0\n"
+  "S3ApStartCr0: .quad 0\n"
+  ".globl S3ApStartFarPtr\n"
+  "S3ApStartFarPtr: .space 8\n"
+  ".globl S3ApStartStack\n"
+  "S3ApStartStack: .quad 0\n"
+  ".globl S3ApStartEntry\n"
+  "S3ApStartEntry: .quad 0\n"
+  ".globl S3ApStartCtx\n"
+  "S3ApStartCtx: .quad 0\n"
+  ".globl S3ApStartGdt\n"
+  "S3ApStartGdt: .space 0x28\n"
+  ".globl S3ApStartGdtr\n"
+  "S3ApStartGdtr: .space 6\n"
+  ".globl S3ApStartIdtr\n"
+  "S3ApStartIdtr: .space 6\n"
+  ".globl S3ApStartStubTemplateEnd\n"
+  "S3ApStartStubTemplateEnd:\n"
+  ".code64\n"
+  );
+
+extern UINT8  S3ApStartStubTemplate[];
+extern UINT8  S3ApStartStubTemplateEnd[];
+extern UINT8  S3ApStartEntry64[];
+
+
+//
+// ---------------------------------------------------------------------------
 // Park VMCS guest state: a 16-bit compatibility-mode guest (EFER.LMA is
 // shared with the BSP and stays 1 through the resume, so CS.L=0/D=0 is
 // compatibility mode) whose CR3 points at the HOST BLOCK's identity page
@@ -303,6 +416,258 @@ LapicSendIpi (
   }
 
   return FALSE;
+}
+
+//
+// ---------------------------------------------------------------------------
+// Cold-boot AP self-start (Sse42HvApSelfStart).
+//
+// The firmware's EFI_MP_SERVICES is the only AP bring-up mechanism on a normal
+// boot, and on Clover/SeaBIOS it exposes just the BSP: "detected 1 logical
+// CPU(s)" on a two-vCPU machine, so StartupAllAPs starts nothing and the
+// second CPU is never VMXON'd.  The platform itself still enumerates both CPUs
+// in its ACPI MADT, so the driver can start the missing AP itself with the same
+// INIT-SIPI-SIPI sequence S3 uses to park APs.
+//
+// The AP is not left in a park guest: the SIPI lands in S3ApStartStubTemplate,
+// which enters long mode on the BSP's own page tables and calls the normal
+// ApVmxEntry.  The AP therefore runs the exact MP bring-up path OVMF's
+// StartupAllAPs uses (VmxInitializeForCpu -> VMXON -> VMLAUNCH into VMX
+// non-root), records itself in ApState/Present, and is later woken by the OS
+// through the existing INIT/SIPI machinery.
+//
+// Fixed offsets inside the stub page (see the template's layout comment).
+// ---------------------------------------------------------------------------
+//
+#define AP_SELF_START_OFF_CR3        0x0E0
+#define AP_SELF_START_OFF_CR0        0x0E8
+#define AP_SELF_START_OFF_FARPTR     0x0F0
+#define AP_SELF_START_OFF_STACK      0x0F8
+#define AP_SELF_START_OFF_ENTRY      0x100
+#define AP_SELF_START_OFF_CTX        0x108
+#define AP_SELF_START_OFF_GDT        0x110
+#define AP_SELF_START_OFF_GDTR       0x140
+#define AP_SELF_START_OFF_IDTR       0x148
+#define AP_SELF_START_OFF_CONTEXT    0x150
+#define AP_SELF_START_STACK_PAGES    4
+
+STATIC UINTN  mApSelfStartPage[SSE42HV_MAX_VCPU];   ///< 4 KiB stub page per self-started AP
+
+/**
+  Start one AP the firmware never brought up.
+
+  Sends INIT-SIPI-SIPI to ApicId; the stub runs on the AP and calls
+  EntryPoint (the ApVmxEntry wrapper) in 64-bit mode.  The wrapper sets
+  Context->Flag after VMLAUNCH returns: 1 = the AP is running in VMX
+  non-root, 2 = the launch failed.  This function waits (bounded) for a
+  non-zero flag.
+
+  Every failure is benign: the AP is left parked by the stub, the caller
+  keeps it out of the MP map and the MADT, and the boot continues on the
+  BSP.
+
+  @param[in] CpuIndex    Dense driver CPU index the AP will report.
+  @param[in] ApicId      Its initial APIC ID (from the firmware MADT).
+  @param[in] EntryPoint  C entry point to run on the AP in 64-bit mode.
+
+  @retval EFI_SUCCESS  The AP reached VMX non-root.
+  @retval others       The AP was not started; the platform stays single-CPU.
+**/
+EFI_STATUS
+Sse42HvApSelfStart (
+  IN UINTN   CpuIndex,
+  IN UINT32  ApicId,
+  IN UINTN   EntryPoint
+  )
+{
+  EFI_STATUS              Status;
+  EFI_PHYSICAL_ADDRESS    LowPage;
+  EFI_PHYSICAL_ADDRESS    StackBase;
+  UINT8                  *Slot;
+  UINTN                   Entry64Off;
+  UINTN                   ApicBase;
+  UINTN                   Spin;
+  UINTN                   i;
+  AP_SELF_START_CONTEXT  *Context;
+  UINT64                  Cr3;
+  UINT64                  Cr0;
+
+  if (CpuIndex < 1 || CpuIndex >= SSE42HV_MAX_VCPU || EntryPoint == 0) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  //
+  // One page per AP: a SIPI vector addresses a 4 KiB page, so every AP's stub
+  // must be at the start of its own page.  The 8-bit vector reaches any page
+  // in the first MiB (CS.base = vector << 12), so ask for the highest free
+  // page below 1 MiB - Clover/SeaBIOS has nothing left below 64 KiB.
+  // EfiReservedMemoryType so the OS can never reuse a page a parked AP is
+  // still executing from.
+  //
+  LowPage = 0xFFFFF;
+  Status  = gBS->AllocatePages (
+                   AllocateMaxAddress,
+                   EfiReservedMemoryType,
+                   1,
+                   &LowPage
+                   );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP self-start: no free page below 1 MiB for APIC %u (%r) - "
+            "cannot start it\n", ApicId, Status));
+    return Status;
+  }
+  Slot = (UINT8 *)(UINTN)LowPage;
+  if (((UINTN)Slot + SIZE_4KB) > 0x100000 ||
+      ((UINTN)Slot & 0xFFF) != 0 ||
+      ((UINTN)Slot >> 12) > 0xFF) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP self-start: unusable SIPI page 0x%lx for APIC %u\n",
+            (UINT64)(UINTN)Slot, ApicId));
+    return EFI_DEVICE_ERROR;
+  }
+  //
+  // A SIPI starts the AP at the physical address vector << 12, before paging
+  // exists, so the stub page must be identity-mapped: every write below goes
+  // through the boot-services virtual address.
+  //
+  if (VmxHostVaToPa (Slot) != (UINT64)(UINTN)Slot) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP self-start: SIPI page 0x%lx is not identity-mapped "
+            "(phys 0x%lx) - cannot start APIC %u\n",
+            (UINT64)(UINTN)Slot, VmxHostVaToPa (Slot), ApicId));
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // Stack for the AP's native long-mode C run.  Allocated with boot services
+  // (valid in the BSP's page tables, which the AP inherits) and reserved so it
+  // survives until the OS re-INITs the AP.
+  //
+  StackBase = 0;
+  Status    = gBS->AllocatePages (
+                    AllocateAnyPages,
+                    EfiReservedMemoryType,
+                    AP_SELF_START_STACK_PAGES,
+                    &StackBase
+                    );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP self-start: AP stack allocation failed (%r)\n", Status));
+    return Status;
+  }
+
+  Cr3 = AsmReadCr3 ();
+  Cr0 = AsmReadCr0 ();
+  if ((Cr3 > 0xFFFFFFFFULL) ||
+      ((UINTN)gVmxHostBlock.Idt > 0xFFFFFFFFULL) ||
+      (gVmxHostBlock.IdtLimit > 0xFFFF)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP self-start: BSP CR3/IDT not usable by the 16-bit stub "
+            "(cr3=0x%lx idt=0x%lx)\n", Cr3, (UINT64)(UINTN)gVmxHostBlock.Idt));
+    return EFI_UNSUPPORTED;
+  }
+
+  //
+  // Build the stub page.  The template is position-independent; only these
+  // data fields carry runtime addresses.
+  //
+  SetMem (Slot, SIZE_4KB, 0);
+  CopyMem (Slot, S3ApStartStubTemplate,
+           (UINTN)S3ApStartStubTemplateEnd - (UINTN)S3ApStartStubTemplate);
+  Entry64Off = (UINTN)S3ApStartEntry64 - (UINTN)S3ApStartStubTemplate;
+  *(UINT64 *)(Slot + AP_SELF_START_OFF_CR3)   = Cr3;
+  *(UINT64 *)(Slot + AP_SELF_START_OFF_CR0)   = Cr0;
+  *(UINT32 *)(Slot + AP_SELF_START_OFF_FARPTR + 0) =
+    (UINT32)((UINTN)Slot + Entry64Off);
+  *(UINT16 *)(Slot + AP_SELF_START_OFF_FARPTR + 4) = 0x0008;
+  *(UINT64 *)(Slot + AP_SELF_START_OFF_STACK) =
+    (UINT64)((UINTN)StackBase + AP_SELF_START_STACK_PAGES * SIZE_4KB - 0x10);
+  *(UINT64 *)(Slot + AP_SELF_START_OFF_ENTRY) = (UINT64)EntryPoint;
+  *(UINT64 *)(Slot + AP_SELF_START_OFF_CTX)   =
+    (UINT64)(UINTN)(Slot + AP_SELF_START_OFF_CONTEXT);
+
+  //
+  // Own GDT (same layout as the VMX host block: 0x08 code, 0x10 data,
+  // 0x18 busy TSS) and the private VMX-root IDT, so a fault in the AP's
+  // native bring-up halts only that AP instead of triple-faulting the box.
+  //
+  CopyMem (Slot + AP_SELF_START_OFF_GDT, gVmxHostBlock.GuestGdt, 0x28);
+  *(UINT16 *)(Slot + AP_SELF_START_OFF_GDTR + 0) = 0x27;
+  *(UINT32 *)(Slot + AP_SELF_START_OFF_GDTR + 2) =
+    (UINT32)((UINTN)Slot + AP_SELF_START_OFF_GDT);
+  *(UINT16 *)(Slot + AP_SELF_START_OFF_IDTR + 0) = gVmxHostBlock.IdtLimit;
+  *(UINT32 *)(Slot + AP_SELF_START_OFF_IDTR + 2) = (UINT32)(UINTN)gVmxHostBlock.Idt;
+
+  Context = (AP_SELF_START_CONTEXT *)(Slot + AP_SELF_START_OFF_CONTEXT);
+  Context->Flag     = 0;
+  Context->CpuIndex = (UINT32)CpuIndex;
+
+  //
+  // INIT-SIPI-SIPI through the real xAPIC.  The host LAPIC is always xAPIC
+  // here (Apic.c keeps the guest's x2APIC virtual), including after the OS
+  // handoff, so the MMIO window is the right interface at every point.
+  //
+  ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
+  if (ApicBase == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP self-start: no local APIC - cannot start APIC %u\n",
+            ApicId));
+    return EFI_DEVICE_ERROR;
+  }
+  MmioOr32 (ApicBase + LAPIC_SVR_OFF, 0x100);
+
+  if (!LapicSendIpi (ApicBase, ApicId, IPI_INIT)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP self-start: INIT to APIC %u stuck - AP not started\n",
+            ApicId));
+    return EFI_TIMEOUT;
+  }
+  //
+  // Give the INIT time to reset the AP (architecturally 10 ms).  No
+  // gBS->Stall: the caller holds TPL_HIGH_LEVEL across the whole root-mode
+  // window, so this must be a pure busy wait.
+  //
+  for (Spin = 0; Spin < 2000000; Spin++) {
+    CpuPause ();
+  }
+  if (!LapicSendIpi (ApicBase, ApicId, IPI_SIPI ((UINT32)((UINTN)Slot >> 12))) ||
+      !LapicSendIpi (ApicBase, ApicId, IPI_SIPI ((UINT32)((UINTN)Slot >> 12)))) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP self-start: SIPI to APIC %u stuck - AP not started\n",
+            ApicId));
+    return EFI_TIMEOUT;
+  }
+
+  //
+  // Bounded wait for the AP to report VMX non-root.  The AP prints its whole
+  // VmxInitialize trace on COM2 first, which is the real cost here.
+  //
+  for (Spin = 0; Spin < 200000; Spin++) {
+    if (Context->Flag != 0) {
+      break;
+    }
+    for (i = 0; i < 1000; i++) {
+      CpuPause ();
+    }
+  }
+
+  if (Context->Flag == 1) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] AP self-start: CPU%lu (APIC %u) started from the BSP - "
+            "SIPI page 0x%lx vector=0x%lx, INIT-SIPI-SIPI accepted, AP is in "
+            "VMX non-root\n",
+            (UINT64)CpuIndex, ApicId, (UINT64)(UINTN)Slot,
+            (UINT64)((UINTN)Slot >> 12)));
+    mApSelfStartPage[CpuIndex] = (UINTN)Slot;
+    return EFI_SUCCESS;
+  }
+
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] AP self-start: CPU%lu (APIC %u) did not reach VMX non-root "
+          "(flag=%u) - leaving it out of the MP map and the MADT\n",
+          (UINT64)CpuIndex, ApicId, Context->Flag));
+  return EFI_DEVICE_ERROR;
 }
 
 //

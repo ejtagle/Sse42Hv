@@ -3277,6 +3277,24 @@ HandleInit (
     return ExitActionHalt;
   }
   Ctx = &gVmxContext[CpuIndex];
+  Ctx->InitAckCount++;
+
+  //
+  // Bounded evidence line: which CPUs actually take INIT exits, and in which
+  // state-machine state.  AP bring-up failures are otherwise invisible (the
+  // plain INIT path is silent), and this is the line that distinguishes "the
+  // AP never woke" from "the AP woke and missed the launch".
+  //
+  {
+    STATIC UINTN  mInitExitLogs = 0;
+    if (mInitExitLogs < 8) {
+      mInitExitLogs++;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] INIT exit: CPU%lu state=%u waitSipi=%u\n",
+              (UINT64)CpuIndex, (UINT32)Ctx->ApState,
+              (UINT32)Ctx->WaitForSipi));
+    }
+  }
 
   //
   // S3 park request: the BSP is about to suspend and asked this AP to stop.
