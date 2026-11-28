@@ -149,6 +149,7 @@ STATIC UINT32  mVm86HaltCount;
 STATIC UINT32  mVm86HaltWakeCount;
 STATIC UINT32  mVm86IntrDeliveries;
 STATIC UINT32  mVm86StringIoCount;
+STATIC UINT32  mVm86MsrUnhandled;
 
 //------------------------------------------------------------------------------
 // VM86 port forwarding.
@@ -752,17 +753,40 @@ HandleVm86Privileged (
   B0  = *(volatile UINT8 *)(UINTN)Lin;
   B1  = *(volatile UINT8 *)(UINTN)(Lin + 1);
   //
+  // WBINVD / INVD (0F 09 / 0F 08).  Privileged at CPL3, so a VM86 guest raises
+  // #GP on them.  This is reachable as soon as the sender-side SIPI launch runs
+  // the Linux real-mode trampoline, whose first two instructions are
+  // `cli; wbinvd` (FA 0F 09); with no handler the #GP was re-injected at the
+  // same EIP forever.
+  //
+  // In VMX non-root these instructions do not cause a VM exit at all on this
+  // CPU class (there is no WBINVD/INVD-exiting control), so the only path here
+  // is the VM86 #GP.  Execute WBINVD for both: it is the safe superset of INVD
+  // (writeback + invalidate cannot corrupt memory, while INVD may discard dirty
+  // lines) and then retire the instruction.
+  //
+  if ((B0 == 0x0F) && ((B1 == 0x08) || (B1 == 0x09))) {
+    AsmWbinvd ();
+    VmxWrite (VMCS_GUEST_RIP, Rip + 2);
+    return TRUE;
+  }
+  //
   // RDMSR / WRMSR: privileged at CPL3, so a VM86 guest raises #GP on them.
   // The firmware's long-mode -> real-mode teardown does exactly this pair
   // right after clearing CR0.PE (CloverEFI's thunk at CS:0xD1 is
   // RDMSR EFER / AND AH,0xFE / WRMSR EFER), which is legal in real mode and
-  // fatal in VM86.  Emulate both for MSR 0xC0000080 (EFER) using the guest's
-  // EFER shadow - which is 0 while the guest is in VM86, i.e. LME|LMA are
-  // already clear, so the firmware's "clear LME" is already satisfied.  Any
-  // other MSR keeps its #GP (return FALSE).
+  // fatal in VM86.  Emulate EFER (0xC0000080) using the guest's EFER shadow -
+  // which is 0 while the guest is in VM86, i.e. LME|LMA are already clear, so
+  // the firmware's "clear LME" is already satisfied.  IA32_MISC_ENABLE (0x1A0)
+  // is also here because Linux's real-mode trampoline contains a copy of
+  // verify_cpu(), which reads it before switching to protected mode.  Any other
+  // MSR keeps its #GP (return FALSE) but is named, because a miss shows up as a
+  // silent instruction loop (a VM86 guest cannot receive an injected #GP).
   //
   if ((B0 == 0x0F) && (B1 == 0x32)) {              // RDMSR
-    if ((X86GetGpr64 (REG_RCX) & 0xFFFFFFFFull) == (UINT64)MSR_IA32_EFER) {
+    UINT32  Msr = (UINT32)(X86GetGpr64 (REG_RCX) & 0xFFFFFFFFull);
+
+    if (Msr == (UINT32)MSR_IA32_EFER) {
       UINT64  Efer = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestEfer;
 
       X86SetGpr64 (REG_RAX, Efer & 0xFFFFFFFFull);
@@ -770,13 +794,29 @@ HandleVm86Privileged (
       VmxWrite (VMCS_GUEST_RIP, Rip + 2);
       return TRUE;
     }
+    if (Msr == (UINT32)MSR_IA32_MISC_ENABLE) {
+      UINT64  Value = AsmReadMsr64 (MSR_IA32_MISC_ENABLE);
+
+      X86SetGpr64 (REG_RAX, Value & 0xFFFFFFFFull);
+      X86SetGpr64 (REG_RDX, (Value >> 32) & 0xFFFFFFFFull);
+      VmxWrite (VMCS_GUEST_RIP, Rip + 2);
+      return TRUE;
+    }
+    mVm86MsrUnhandled++;
+    if (mVm86MsrUnhandled <= 8 || (mVm86MsrUnhandled % 256) == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VM86: RDMSR 0x%lx not emulated at rip=0x%lx "
+              "(%lu unhandled MSR accesses)\n",
+              (UINT64)Msr, (UINT64)Rip, (UINT64)mVm86MsrUnhandled));
+    }
     return FALSE;
   }
   if ((B0 == 0x0F) && (B1 == 0x30)) {              // WRMSR
-    if ((X86GetGpr64 (REG_RCX) & 0xFFFFFFFFull) == (UINT64)MSR_IA32_EFER) {
-      UINT64  Value = ((X86GetGpr64 (REG_RDX) & 0xFFFFFFFFull) << 32)
-                    | (X86GetGpr64 (REG_RAX) & 0xFFFFFFFFull);
+    UINT32  Msr = (UINT32)(X86GetGpr64 (REG_RCX) & 0xFFFFFFFFull);
+    UINT64  Value = ((X86GetGpr64 (REG_RDX) & 0xFFFFFFFFull) << 32)
+                  | (X86GetGpr64 (REG_RAX) & 0xFFFFFFFFull);
 
+    if (Msr == (UINT32)MSR_IA32_EFER) {
       //
       // LME/LMA cannot be set from a VM86 guest: the CPU is still in long mode
       // in VMX root, and the thunk is clearing them anyway.
@@ -785,6 +825,22 @@ HandleVm86Privileged (
       VmxSetGuestEfer (&gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU], Value);
       VmxWrite (VMCS_GUEST_RIP, Rip + 2);
       return TRUE;
+    }
+    if (Msr == (UINT32)MSR_IA32_MISC_ENABLE) {
+      //
+      // Same value the long-mode guest would write through the pass-through
+      // MSR bitmap; it only clears the FAST_STRING bit here.
+      //
+      AsmWriteMsr64 (MSR_IA32_MISC_ENABLE, Value);
+      VmxWrite (VMCS_GUEST_RIP, Rip + 2);
+      return TRUE;
+    }
+    mVm86MsrUnhandled++;
+    if (mVm86MsrUnhandled <= 8 || (mVm86MsrUnhandled % 256) == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VM86: WRMSR 0x%lx <- 0x%lx not emulated at rip=0x%lx "
+              "(%lu unhandled MSR accesses)\n",
+              (UINT64)Msr, Value, (UINT64)Rip, (UINT64)mVm86MsrUnhandled));
     }
     return FALSE;
   }
@@ -2091,6 +2147,11 @@ HandleException (
     // thunk never advances.  So when the VM86 handler does not emulate the
     // instruction, skip it and keep the thunk moving; the WARN names the
     // opcode, which is what the next missing emulation has to implement.
+    //
+    // The test is RFLAGS.VM, not just GuestVm86Mode: that flag only marks a BSP
+    // real-mode thunk.  A SIPI AP launched into VM86 (SipiVm86Guest) is a VM86
+    // guest too, and gating on GuestVm86Mode alone re-injected its unhandled
+    // #GP into the IVT until the platform died.
     //
     if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
       UINTN   SkipLen = 0;
