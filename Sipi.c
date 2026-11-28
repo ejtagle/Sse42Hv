@@ -5194,19 +5194,27 @@ SipiSetupVm86Guest (
   IN UINTN                  CpuIndex
   )
 {
+  UINT64  Cr0Fixed0;
   UINT64  Cr0Fixed1;
   UINT64  Cr4Fixed0;
   UINT64  Cr4Fixed1;
   UINT64  GuestCr0;
   UINT64  GuestCr4;
   UINT64  SegBase = (UINT64)Vector << 12;
+  Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
   Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
   Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
   Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
   //
-  // PE and PG must be set (fixed-0), paging must stay on, caches on.
+  // Every CR0_FIXED0 bit must be set in the guest CR0 or VM entry fails the
+  // guest-state check (Bochs: "VMENTER FAIL: VMCS guest invalid CR0"; SDM
+  // Vol. 3C 26.3.1.1).  PE and PG are the obvious ones, but the fixed-0 set
+  // also contains NE - and the SIPI reset value in S is zeroed by the caller,
+  // so OR-ING only PE|PG left NE clear and the first VM86 entry after the
+  // INIT kick was rejected with InvalidGuestState.  OR the whole fixed-0 set
+  // in, then re-apply fixed-1, exactly like the protected-mode launch does.
   //
-  GuestCr0 = (S->Cr0 | CR0_PE | BIT31) & Cr0Fixed1;
+  GuestCr0 = (S->Cr0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
   GuestCr0 &= ~((UINT64)(CR0_CD | CR0_NW));
   //
   // VME lets the CPU handle VM86 int n through the V86 IVT and virtualise
@@ -5321,7 +5329,17 @@ SipiSetupVm86Guest (
   //
   // RFLAGS.VM = 1 and RFLAGS[1] = 1; RIP = 0, RSP at the top of the segment.
   //
-  if (EFI_ERROR (VmxWrite (VMCS_GUEST_RFLAGS, 0x20002)) ||
+  // GUEST_ACTIVITY_STATE must become ACTIVE here: the AP is launched from an
+  // INIT exit, i.e. right after HandleInit put it into the HLT activity state.
+  // Without this write the VM entry is legal but the CPU stops at the HLT
+  // state and the trampoline never executes.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_ACTIVE)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_GDTR_BASE, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_IDTR_BASE, 0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_IDTR_LIMIT, 0xFFFF)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RFLAGS, 0x20002)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_RIP, 0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_RSP, 0xFFFE)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0)) ||
@@ -5346,6 +5364,12 @@ SipiSetupVm86Guest (
       (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP, (UINT32)(Bitmap | EXCEPTION_BITMAP_GP));
     }
   }
+  //
+  // From here until the guest's `mov cr0` sets PE, every #GP handler writes
+  // the VMCS directly; tell the dispatcher not to overwrite RIP/RFLAGS/RSP from
+  // the C-side shadow on resume (see the SipiVm86Guest comment in Internal.h).
+  //
+  gVmxContext[CpuIndex].SipiVm86Guest = TRUE;
   return EFI_SUCCESS;
 }
 #endif
@@ -5461,6 +5485,13 @@ SipiEmulateAndLaunch (
       // is built entirely from the SIPI vector and the CPU capabilities.
       //
       SetMem (&S, sizeof (S), 0);
+      //
+      // Seed the architectural reset CR0 (ET|NE, PE=0, PG=0).  The fixed-0
+      // bits are OR-ed in by SipiSetupVm86Guest; this keeps ET as well, so the
+      // launched guest matches the BSP's VM86 thunk state (CR0=0x80000031)
+      // instead of a hand-built 0x80000001 that VM entry rejected.
+      //
+      S.Cr0 = 0x60000010;
 
     EFI_STATUS  Vm86Status = SipiSetupVm86Guest (&S, SipiVector, CpuIndex);
     if (EFI_ERROR (Vm86Status)) {

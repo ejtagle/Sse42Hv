@@ -20,6 +20,7 @@
 #include <Library/DebugLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/IoLib.h>
+#include <Library/SynchronizationLib.h>
 #include <Register/Intel/Msr.h>
 #include "VmxExit.h"
 #include "Emulator.h"
@@ -150,6 +151,7 @@ STATIC UINT32  mVm86HaltWakeCount;
 STATIC UINT32  mVm86IntrDeliveries;
 STATIC UINT32  mVm86StringIoCount;
 STATIC UINT32  mVm86MsrUnhandled;
+STATIC UINT32  mApCrAccessLogged;
 
 //------------------------------------------------------------------------------
 // VM86 port forwarding.
@@ -754,16 +756,17 @@ HandleVm86Privileged (
   B1  = *(volatile UINT8 *)(UINTN)(Lin + 1);
   //
   // WBINVD / INVD (0F 09 / 0F 08).  Privileged at CPL3, so a VM86 guest raises
-  // #GP on them.  This is reachable as soon as the sender-side SIPI launch runs
-  // the Linux real-mode trampoline, whose first two instructions are
-  // `cli; wbinvd` (FA 0F 09); with no handler the #GP was re-injected at the
-  // same EIP forever.
+  // #GP on them.  This became reachable as soon as the sender-side SIPI launch
+  // ran the Linux real-mode trampoline, whose first two instructions are
+  // `cli; wbinvd` (FA 0F 09) - the WBINVD faulted at EIP=1 and, because no
+  // handler emulated it, the #GP was re-injected at the same EIP forever.
   //
   // In VMX non-root these instructions do not cause a VM exit at all on this
   // CPU class (there is no WBINVD/INVD-exiting control), so the only path here
   // is the VM86 #GP.  Execute WBINVD for both: it is the safe superset of INVD
   // (writeback + invalidate cannot corrupt memory, while INVD may discard dirty
-  // lines) and then retire the instruction.
+  // lines - see the dispatcher's reason 54/63 comment) and then retire the
+  // instruction.
   //
   if ((B0 == 0x0F) && ((B1 == 0x08) || (B1 == 0x09))) {
     AsmWbinvd ();
@@ -775,13 +778,10 @@ HandleVm86Privileged (
   // The firmware's long-mode -> real-mode teardown does exactly this pair
   // right after clearing CR0.PE (CloverEFI's thunk at CS:0xD1 is
   // RDMSR EFER / AND AH,0xFE / WRMSR EFER), which is legal in real mode and
-  // fatal in VM86.  Emulate EFER (0xC0000080) using the guest's EFER shadow -
-  // which is 0 while the guest is in VM86, i.e. LME|LMA are already clear, so
-  // the firmware's "clear LME" is already satisfied.  IA32_MISC_ENABLE (0x1A0)
-  // is also here because Linux's real-mode trampoline contains a copy of
-  // verify_cpu(), which reads it before switching to protected mode.  Any other
-  // MSR keeps its #GP (return FALSE) but is named, because a miss shows up as a
-  // silent instruction loop (a VM86 guest cannot receive an injected #GP).
+  // fatal in VM86.  Emulate both for MSR 0xC0000080 (EFER) using the guest's
+  // EFER shadow - which is 0 while the guest is in VM86, i.e. LME|LMA are
+  // already clear, so the firmware's "clear LME" is already satisfied.  Any
+  // other MSR keeps its #GP (return FALSE).
   //
   if ((B0 == 0x0F) && (B1 == 0x32)) {              // RDMSR
     UINT32  Msr = (UINT32)(X86GetGpr64 (REG_RCX) & 0xFFFFFFFFull);
@@ -794,6 +794,14 @@ HandleVm86Privileged (
       VmxWrite (VMCS_GUEST_RIP, Rip + 2);
       return TRUE;
     }
+    //
+    // IA32_MISC_ENABLE.  Linux's real-mode trampoline contains a copy of
+    // verify_cpu(), which reads MSR 0x1A0 before it switches to protected
+    // mode and historically clears the FAST_STRING bit.  It is a pass-through
+    // MSR in long mode (no exit at all), so report the real value rather than
+    // fabricating one - a stub that then decides to write it back must write
+    // the same value the long-mode guest would.
+    //
     if (Msr == (UINT32)MSR_IA32_MISC_ENABLE) {
       UINT64  Value = AsmReadMsr64 (MSR_IA32_MISC_ENABLE);
 
@@ -802,6 +810,12 @@ HandleVm86Privileged (
       VmxWrite (VMCS_GUEST_RIP, Rip + 2);
       return TRUE;
     }
+    //
+    // Nothing else may execute RDMSR in VM86.  Name the MSR once in a while
+    // instead of only returning FALSE: the #GP this produces cannot be
+    // delivered to a VM86 guest with a real-mode IDTR, so a miss here shows up
+    // as a silent instruction loop.
+    //
     mVm86MsrUnhandled++;
     if (mVm86MsrUnhandled <= 8 || (mVm86MsrUnhandled % 256) == 0) {
       DEBUG ((DEBUG_ERROR,
@@ -1497,12 +1511,54 @@ HandleVm86Privileged (
           return TRUE;
         }
       }
-      Fixed1 = AsmReadMsr64 (0x487);
-      Value |= AsmReadMsr64 (0x486);
-      Value &= Fixed1;
-      Value |= BIT31;                        // never leave paging off
-      VmxWrite (VMCS_GUEST_CR0, Value);
-      VmxWrite (VMCS_CR0_READ_SHADOW, Value);
+      {
+        UINT64  RequestedCr0 = Value;      // exactly what the guest wrote
+        UINTN   SpCpu        = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+
+        Fixed1 = AsmReadMsr64 (0x487);
+        Value |= AsmReadMsr64 (0x486);
+        Value &= Fixed1;
+        Value |= BIT31;                        // never leave paging off
+        VmxWrite (VMCS_GUEST_CR0, Value);
+        //
+        // The trampoline leaves VM86 with `mov cr0, CR0_STATE & ~PG`, i.e. it
+        // believes it just turned paging OFF.  Without Unrestricted Guest the
+        // real PG must stay 1 (CR0_FIXED0), so give the guest the PG=0 view and
+        // keep it on the identity CR3 - the same illusion HandleCrAccess
+        // implements.  This matters immediately: the next trampoline step is
+        // `mov cr3, trampoline_pgd`, and that value is a 4-level PML4 for the
+        // final long-mode switch, not a 32-bit PAE PDPT.  Deferring the CR3
+        // load (shadow paging) until the guest sets PG again is what lets the
+        // PML4 be loaded under LMA=1 instead of failing the VM-entry PDPTR
+        // check as a PAE guest.
+        //
+        if (SSE42HV_SHADOW_PAGING && ((RequestedCr0 & BIT31) == 0)) {
+          if (!gVmxContext[SpCpu].ShadowPaging) {
+            UINTN  SpCr3 = 0;
+
+            if (VmxRead (VMCS_GUEST_CR3, &SpCr3) == EFI_SUCCESS) {
+              gVmxContext[SpCpu].ShadowCr3 = (UINT64)SpCr3;
+            }
+            gVmxContext[SpCpu].ShadowPaging = TRUE;
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SIPI/VM86: shadow paging ON at the PE transition "
+                    "(guest PG=0, real CR3=0x%lx stays identity)\n",
+                    (UINT64)gVmxHostBlock.Pdpt32Phys));
+          }
+          VmxWrite (VMCS_CR0_READ_SHADOW, RequestedCr0);
+        } else {
+          if (gVmxContext[SpCpu].ShadowPaging) {
+            gVmxContext[SpCpu].ShadowPaging = FALSE;
+            if (gVmxContext[SpCpu].ShadowCr3 != 0) {
+              (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxContext[SpCpu].ShadowCr3);
+            }
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SIPI/VM86: shadow paging OFF, guest CR3=0x%lx "
+                    "restored\n", gVmxContext[SpCpu].ShadowCr3));
+          }
+          VmxWrite (VMCS_CR0_READ_SHADOW, Value);
+        }
+      }
       #if SSE42HV_TRACE_EXITS
       DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: MOV CR0 -> 0x%lx (leaving VM86)\n", Value));
       #endif
@@ -1511,7 +1567,25 @@ HandleVm86Privileged (
       // a VM86 guest.  The stub's following far jump uses the GDT it just loaded.
       //
       if (VmxRead (VMCS_GUEST_RFLAGS, &Rflags) == EFI_SUCCESS) {
-        VmxWrite (VMCS_GUEST_RFLAGS, Rflags & ~(UINT64)BIT17);
+        Rflags &= ~(UINT64)BIT17;
+        Rflags |= BIT1;
+        VmxWrite (VMCS_GUEST_RFLAGS, Rflags);
+        //
+        // A SIPI trampoline launched as VM86 (SipiVm86Guest) is not gated by
+        // GuestVm86Mode, so the dispatcher's generic write-back is suppressed
+        // for as long as the VM86 state lasts.  Leaving VM86 ends it: publish
+        // the protected-mode RIP/RFLAGS into the shadow and drop the flag, so
+        // the write-back in this same exit stores the transition state instead
+        // of restoring VM86 at the `mov cr0`.
+        //
+        gGuestCurrent->OrigRip    = Rip + 3;
+        gGuestCurrent->OrigRflags = Rflags;
+        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest = FALSE;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] SIPI/VM86: CPU%lu left VM86 at rip=0x%lx -> "
+                "protected mode (CR0=0x%lx)\n",
+                (UINT64)(VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU),
+                (UINT64)(Rip + 3), (UINT64)Value));
       }
         //
         //
@@ -2148,12 +2222,17 @@ HandleException (
     // instruction, skip it and keep the thunk moving; the WARN names the
     // opcode, which is what the next missing emulation has to implement.
     //
-    // The test is RFLAGS.VM, not just GuestVm86Mode: that flag only marks a BSP
-    // real-mode thunk.  A SIPI AP launched into VM86 (SipiVm86Guest) is a VM86
-    // guest too, and gating on GuestVm86Mode alone re-injected its unhandled
-    // #GP into the IVT until the platform died.
+    // The test is GuestVm86Mode OR SipiVm86Guest, not GuestVm86Mode alone:
+    // that flag only marks a BSP real-mode thunk.  An AP launched into VM86 by
+    // SipiSetupVm86Guest is a VM86 guest too (RFLAGS.VM is set), and gating on
+    // GuestVm86Mode alone re-injected its unhandled #GP into the real-mode IVT
+    // until the platform died.  Reading RFLAGS.VM here instead was measured to
+    // perturb the SMP bring-up timing enough to re-open a latent "Booting SMP
+    // configuration" hang, so the per-CPU flag is used: it is set and cleared
+    // exactly around the AP's VM86 phase and touches nothing on the BSP.
     //
-    if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
+    if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode ||
+        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest) {
       UINTN   SkipLen = 0;
       UINT8   B0 = 0;
       UINT8   B1 = 0;
@@ -2867,7 +2946,44 @@ STATIC UINT32  mExitCounts[64];
 STATIC UINT32  mHltLogged = 0;
 STATIC UINT32  mStringIoLogged = 0;
 STATIC UINT32  IsIoLogged = 0;
-STATIC UINT64  mTotalExits = 0;
+STATIC UINT32  mTotalExits = 0;
+
+//
+// VMRESUME-failure reporter, called from VmxExitAsm.S when the VM entry is
+// rejected.  Without it a failed resume is a silent root-mode halt.
+//
+VOID
+VmxResumeFailure (
+  VOID
+  )
+{
+  UINT64  InsnErr = 0;
+  UINT64  EntryCtl = 0;
+  UINT64  ProcCtl = 0;
+  UINT64  Rip = 0, Rsp = 0, Rflags = 0;
+  UINT64  Cr0 = 0, Cr3 = 0, Cr4 = 0, Activity = 0;
+
+  (VOID)AsmVmread (VMCS_RO_INSTR_ERROR, &InsnErr);
+  (VOID)AsmVmread (VMCS_CTRL_ENTRY, &EntryCtl);
+  (VOID)AsmVmread (VMCS_CTRL_PROCESSOR, &ProcCtl);
+  (VOID)AsmVmread (VMCS_GUEST_RIP, &Rip);
+  (VOID)AsmVmread (VMCS_GUEST_RSP, &Rsp);
+  (VOID)AsmVmread (VMCS_GUEST_RFLAGS, &Rflags);
+  (VOID)AsmVmread (VMCS_GUEST_CR0, &Cr0);
+  (VOID)AsmVmread (VMCS_GUEST_CR3, &Cr3);
+  (VOID)AsmVmread (VMCS_GUEST_CR4, &Cr4);
+  (VOID)AsmVmread (VMCS_GUEST_ACTIVITY_STATE, &Activity);
+
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] *** VMRESUME FAILED on cpu%lu: instr_error=0x%x "
+          "entry=0x%lx proc=0x%lx ***\n",
+          (UINT64)(VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU),
+          (UINT32)InsnErr, EntryCtl, ProcCtl));
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv]   rip=0x%lx rsp=0x%lx rflags=0x%lx cr0=0x%lx cr3=0x%lx "
+          "cr4=0x%lx activity=0x%lx\n",
+          Rip, Rsp, Rflags, Cr0, Cr3, Cr4, Activity));
+}
 
 STATIC
 VOID
@@ -2992,6 +3108,7 @@ HandleTripleFault (
   )
 {
   UINT64  Cr0 = 0, Cr3 = 0, Cr4 = 0;
+  UINTN   CsBase = 0;
 
   VmxRead (VMCS_GUEST_CR0, &Cr0);
   VmxRead (VMCS_GUEST_CR3, &Cr3);
@@ -3002,6 +3119,32 @@ HandleTripleFault (
           "cr0=0x%lx cr3=0x%lx cr4=0x%lx\n",
           (UINT64)gGuestCurrent->OrigRip, (UINT64)gGuestCurrent->OrigRsp,
           Cr0, Cr3, Cr4));
+  //
+  // The faulting instruction is the only clue a triple fault leaves: its #GP
+  // or #PF was never delivered (the guest's IDT may be a null one), so print
+  // the bytes at the faulting RIP.  Use CS.base explicitly - this is protected
+  // mode, where GuestRipLinear() (which only adds the base for RFLAGS.VM) is
+  // not enough.
+  //
+  if (VmxRead (VMCS_GUEST_CS_BASE, &CsBase) == EFI_SUCCESS) {
+    UINT8   Bytes[16];
+    UINT64  Linear = (UINT64)CsBase + (UINT64)gGuestCurrent->OrigRip;
+
+    if (GetGuestBytes (Linear, Bytes, sizeof (Bytes), TRUE, NULL)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv]   faulting insn @0x%lx: %02x %02x %02x %02x %02x "
+              "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+              Linear, (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2],
+              (UINTN)Bytes[3], (UINTN)Bytes[4], (UINTN)Bytes[5],
+              (UINTN)Bytes[6], (UINTN)Bytes[7], (UINTN)Bytes[8],
+              (UINTN)Bytes[9], (UINTN)Bytes[10], (UINTN)Bytes[11],
+              (UINTN)Bytes[12], (UINTN)Bytes[13], (UINTN)Bytes[14],
+              (UINTN)Bytes[15]));
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv]   faulting insn @0x%lx: unreadable\n", Linear));
+    }
+  }
   DumpGuestStateOnEntryFailure (VmxExitReasonTripleFault);
   //
   // Contain the fault on an AP: a secondary CPU going down must not reset the
@@ -3126,35 +3269,24 @@ HandleInit (
   VOID
   )
 {
-  UINTN  CpuIndex;
+  UINTN             CpuIndex;
+  VMX_CPU_CONTEXT  *Ctx;
 
   CpuIndex = VmxGetCurrentCpuIndex ();
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
     return ExitActionHalt;
   }
-
-  gVmxContext[CpuIndex].WaitForSipi = TRUE;
-  gVmxContext[CpuIndex].SipiVector  = 0;
-  #if SSE42HV_TRACE_EXITS
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] AP %lu: INIT exit (park slot=%d)\n",
-          (UINT64)CpuIndex, (UINT64)(gVmxContext[CpuIndex].ParkSlotAddr != 0)));
-  #endif
+  Ctx = &gVmxContext[CpuIndex];
 
   //
   // S3 park request: the BSP is about to suspend and asked this AP to stop.
-  // Do it here, on the AP, from the INIT exit - no SIPI is needed, which
-  // matters because a SIPI delivered to a CPU in VMX non-root must cause a VM
-  // exit and this emulator does not model that exit.  The INIT exit provably
-  // arrives, so the park is driven from it:
+  // Do it here, on the AP, from the INIT exit - no SIPI is needed.  This takes
+  // precedence over a pending SIPI launch: the machine is going to sleep, the
+  // AP must be parked, and the resume path re-INITs every AP anyway.
   //
-  //   * write the park flag the BSP polls (plain memory, we are in VMX root);
-  //   * put the guest into the HLT activity state so the AP executes nothing
-  //     until the sleep transition resets it.
-  //
-  if (gVmxContext[CpuIndex].ParkRequested &&
-      gVmxContext[CpuIndex].ParkFlagAddr != 0) {
-    *(volatile UINT8 *)(UINTN)gVmxContext[CpuIndex].ParkFlagAddr = 1;
-    gVmxContext[CpuIndex].ParkRequested = FALSE;
+  if (Ctx->ParkRequested && Ctx->ParkFlagAddr != 0) {
+    *(volatile UINT8 *)(UINTN)Ctx->ParkFlagAddr = 1;
+    Ctx->ParkRequested = FALSE;
     VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT);
     #if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_INFO,
@@ -3163,6 +3295,47 @@ HandleInit (
     #endif
     return ExitActionResume;
   }
+
+  //
+  // E1: sender-side SIPI launch.  A SIPI delivered to a CPU in VMX non-root
+  // produces no VM exit on this CPU class, so the sender (Msr.c) records the
+  // vector and kicks the AP with an INIT instead - an INIT always exits.  The
+  // 2 -> 3 compare-exchange is the launch claim: if a SIPI VM exit ever does
+  // occur (other VT-x parts), it takes the same transition first and this path
+  // must not launch a second time.
+  //
+  if (InterlockedCompareExchange32 (&Ctx->ApState, 2, 3) == 2) {
+    UINT8  Vector = (UINT8)Ctx->ApLastSipiVector;
+
+    Ctx->WaitForSipi = FALSE;
+    Ctx->SipiVector  = Vector;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] AP %lu: SIPI vector=0x%02x (sender-side) -> launching "
+            "through Sipi.c\n", (UINT64)CpuIndex, (UINT64)Vector));
+    return SipiEmulateAndLaunch (Vector, CpuIndex);
+  }
+
+  //
+  // State 3 on an INIT exit can only be the sender's own kick arriving after a
+  // SIPI VM exit already launched the AP (the guest's INITs set state 1 before
+  // the ICR write is forwarded).  The AP is running: consume the kick and leave
+  // its activity state alone instead of halting it.
+  //
+  if (Ctx->ApState == 3) {
+    #if SSE42HV_TRACE_EXITS
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] AP %lu: INIT kick after launch - ignored\n",
+            (UINT64)CpuIndex));
+    #endif
+    return ExitActionResume;
+  }
+
+  Ctx->WaitForSipi = TRUE;
+  Ctx->SipiVector  = 0;
+  #if SSE42HV_TRACE_EXITS
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] AP %lu: INIT exit (park slot=%d)\n",
+          (UINT64)CpuIndex, (UINT64)(Ctx->ParkSlotAddr != 0)));
+  #endif
 
   //
   // Put the guest into a non-executing activity state until the SIPI
@@ -3224,6 +3397,7 @@ HandleSipi (
   UINTN   CpuIndex;
   UINTN   Qual;
   UINT8   Vector;
+  UINT32  OldState;
 
   if (VmxRead (VMCS_EXIT_QUALIFICATION, &Qual) != EFI_SUCCESS) {
     return ExitActionHalt;
@@ -3236,11 +3410,26 @@ HandleSipi (
   }
 
   //
-  // The classic INIT-SIPI-SIPI sequence sends two SIPIs.  Only the
-  // first one (when the AP is in WAIT_FOR_SIPI) actually starts code
-  // execution; the second is a no-op.  We honour both without error.
+  // The classic INIT-SIPI-SIPI sequence sends two SIPIs.  Only the first one
+  // (when the AP is in WAIT_FOR_SIPI) actually starts code execution; the second
+  // is a no-op.  The sender-side state machine already claims the launch on the
+  // first SIPI (1 -> 2); a state of 3 means the AP has launched (through this
+  // path or through the INIT kick), so nothing may run again.
   //
+  if (gVmxContext[CpuIndex].ApState == 3) {
+    #if SSE42HV_TRACE_EXITS
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU%lu: SIPI vec=0x%02x (already launched - no-op)\n",
+            (UINT64)CpuIndex, (UINT64)Vector));
+    #endif
+    return ExitActionResume;
+  }
+
   if (gVmxContext[CpuIndex].WaitForSipi) {
+    do {
+      OldState = gVmxContext[CpuIndex].ApState;
+    } while (InterlockedCompareExchange32 (&gVmxContext[CpuIndex].ApState,
+                                          OldState, 3) != OldState);
     gVmxContext[CpuIndex].WaitForSipi = FALSE;
     gVmxContext[CpuIndex].SipiVector  = Vector;
     #if SSE42HV_TRACE_EXITS
@@ -3956,6 +4145,22 @@ HandleCrAccess (
   CrNum      = Qual & 0xF;
   AccessType = (Qual >> 4) & 0x3;
   SrcReg     = (Qual >> 8) & 0xF;
+
+  //
+  // AP bring-up diagnostic: the SIPI trampoline performs a short sequence of
+  // CR accesses (CR4.PAE, CR3 page table, CR0.PG).  A bounded trace of them is
+  // the cheapest way to see where a secondary CPU stops, and it cannot flood:
+  // 24 lines per AP at most, and only for non-BSP CPUs.
+  //
+  if (VmxGetCurrentCpuIndex () != 0 && mApCrAccessLogged < 24) {
+    mApCrAccessLogged++;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] AP%lu: CR%lu access=%lu reg=%lu value=0x%lx rip=0x%lx\n",
+            (UINT64)VmxGetCurrentCpuIndex (), (UINT64)CrNum, (UINT64)AccessType,
+            (UINT64)SrcReg,
+            (UINT64)((AccessType == 0) ? X86GetGpr64 ((X86_GPR)SrcReg) : 0),
+            (UINT64)gGuestCurrent->OrigRip));
+  }
 
   //
   // N1 (v0.25.10): with the CR0 guest/host mask now host-owning
@@ -5318,7 +5523,8 @@ VmxExitDispatch (
       //
       (VOID)VmxPrepareGuestEntryMode ();
     if (Action == ExitActionResume &&
-        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
+        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode &&
+        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest) {
       //
       // Not while a thunk is in VM86: gGuestCurrent->Orig* still holds the
       // *long-mode* state from the exit that triggered the thunk (the MOV CR0
@@ -5326,6 +5532,11 @@ VmxExitDispatch (
       // state that VmxEnterVm86RealMode just programmed - RIP would jump back
       // to long-mode code and RFLAGS would lose VM=1.  The VM86 handlers write
       // the fields they change (RIP advance, CR0, ...) themselves.
+      //
+      // The same applies to a SIPI trampoline running as VM86 (SipiVm86Guest):
+      // its handlers also write the VMCS directly, and a `mov cr0` that leaves
+      // VM86 clears RFLAGS.VM in the VMCS - the stale shadow (RIP=0/EIP,
+      // RFLAGS.VM=1) would undo that and re-enter VM86 at the `mov cr0`.
       //
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);

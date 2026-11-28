@@ -1226,6 +1226,7 @@ HandleMsrWrite (
       UINT32      Shorthand = (UINT32)((Value >> 18) & 0x3);
       UINT32      DestId   = (UINT32)(Value >> 32);
       UINT32      KickMask = 0;
+      BOOLEAN     OwnSipi  = FALSE;
       UINTN       Ap;
       EFI_STATUS  IpiStatus;
       UINT32      OldState;
@@ -1329,6 +1330,22 @@ HandleMsrWrite (
               KickMask |= (UINT32)(1u << Ap);
             }
           }
+          //
+          // While the sender-side launch owns this AP's startup, the physical
+          // SIPI must NOT be delivered as well.  Bochs does not model a SIPI
+          // delivered to a VMX non-root CPU as a VM exit, so the AP would
+          // start natively at the trampoline vector in its stale firmware
+          // context, concurrently with (and racing) the VM86 launch.  That
+          // race is what made the "Booting SMP configuration" timeout
+          // layout-sensitive.  Suppress the ICR write for the whole
+          // INIT-SIPI-SIPI sequence, not just the claiming SIPI, so the
+          // duplicate SIPI cannot start the AP either.  A SIPI aimed at a CPU
+          // this driver does not virtualize is still forwarded.
+          //
+          if (SSE42HV_SIPI_SENDER_LAUNCH &&
+              (Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
+            OwnSipi = TRUE;
+          }
         }
       }
 
@@ -1340,7 +1357,16 @@ HandleMsrWrite (
       // transition.
       //
       MemoryFence ();
-      ApicMsrWrite ((UINT32)Msr, Value);
+      if (!OwnSipi) {
+        ApicMsrWrite ((UINT32)Msr, Value);
+      } else {
+        STATIC UINTN  OwnSipiLogs = 0;
+        if (OwnSipiLogs++ < 4) {
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SIPI: physical delivery suppressed for vector=0x%02x "
+                  "(hypervisor-owned AP startup)\n", Vector));
+        }
+      }
 
       //
       // The SIPI the guest just sent produces no VM exit on this CPU class, so

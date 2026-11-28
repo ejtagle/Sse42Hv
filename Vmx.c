@@ -1704,6 +1704,40 @@ VmxSyncGuestLma (
             Efer, NewEfer));
     VmxSetGuestEfer (Ctx, NewEfer);
   }
+
+  //
+  // Commit a CR3 that was deferred while the guest believed paging was OFF.
+  //
+  // With no Unrestricted Guest the real CR0.PG always stays 1, so a guest that
+  // clears PG (the Linux AP trampoline's `mov cr0, CR0_STATE & ~PG`) runs on the
+  // identity tables while believing it is unpaged (ShadowPaging).  Its next step
+  // is `mov cr3, trampoline_pgd`: a 4-level PML4 meant to be loaded while LMA is
+  // 0 and paging is off, and whose PDPTR interpretation fails the VM-entry check.
+  // HandleCrAccess therefore stores it in ShadowCr3 instead of loading it.
+  //
+  // The architectural order is LME (with PG=0) first, then PG=1; at the moment
+  // LMA becomes 1 the CR3 the guest programmed earlier must become live, and the
+  // CPU immediately starts walking it as a 4-level PML4.  Committing here -
+  // rather than waiting for the CR0.PG write, which does NOT trap because the
+  // real PG is already 1 and the guest's new CR0 matches it bit-for-bit - is
+  // what closes the PG=0 -> long-mode transition.  Without it the guest became
+  // IA-32e with the 32-bit identity PDPT still live and the next VM entry was
+  // rejected.
+  //
+  if ((NewEfer & EFER_LMA) != 0 && Ctx->ShadowPaging) {
+    if (Ctx->ShadowCr3 != 0) {
+      (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Ctx->ShadowCr3);
+    }
+    Ctx->ShadowPaging = FALSE;
+    //
+    // The guest's view is now long mode with paging on: make a later MOV-from-
+    // CR0 agree with the real state instead of still reporting PG=0.
+    //
+    (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, Cr0);
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] LMA set while shadow paging was on: deferred CR3=0x%lx "
+            "committed, PG=0 illusion ended\n", Ctx->ShadowCr3));
+  }
 }
 
 /**

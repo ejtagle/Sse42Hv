@@ -474,9 +474,11 @@ ASM_PFX(VmxAsmHostEntry):
 
     vmresume
     #
-    # If VMRESUME returns, it failed.  Fall through to halt.
+    # If VMRESUME returns, it failed.  Report why (the C function reads the
+    # VM-instruction-error and dumps the VMCS guest state) and then halt.
     #
     mov    $1, %rax
+    call   ASM_PFX(VmxResumeFailure)
 
 .Lhalt:
     cli
