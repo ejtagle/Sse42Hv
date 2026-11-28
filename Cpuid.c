@@ -385,18 +385,46 @@ CpuidHandle (
       // garbage.  Without this fix the OS would think it had processor
       // trace / new topology fields the hypervisor does not provide.
       //
-      // The threshold is "the host's real max standard leaf", which
-      // we read here (it was the value of CPUID(0).EAX before we
-      // bumped it above).  We capture it once and compare.
+      // The threshold is "the host's real max leaf", which we read here
+      // (it was the value of CPUID(0).EAX before we bumped it above).  We
+      // capture it once and compare.
+      //
+      // DEFECT (S3 wake chain, M4): the tests must be done in the right
+      // *space*.  Extended leaves 0x80000005..0x80000008 are NOT covered by
+      // the explicit cases above (only 0x80000000..0x80000004 are), so they
+      // used to fall through to here and be compared against the host's max
+      // *standard* leaf - which is ~0x0D on Penryn.  0x80000008 > 0x0D, so
+      // CPUID.80000008H returned ZERO, the guest measured
+      // boot_cpu_data.x86_phys_bits == 0, phys_addr_valid() rejected every
+      // address and *every ioremap in the kernel failed*:
+      //
+      //   ioremap: invalid physical address 3fff0034      (the RSDT page)
+      //   ACPI Error: AE_NO_ACPI_TABLES, While loading namespace ...
+      //   ACPI: PM: (supports S0)                          (no \_S3 at all)
+      //
+      // i.e. the guest had no ACPI namespace on this platform, which is why
+      // no OS ever offered suspend-to-RAM here.  Compare extended leaves
+      // against the host's max extended leaf instead, and keep the zeroing
+      // for leaves the host really does not implement.
       //
       {
-        STATIC UINT32  sHostMaxLeaf = 0xFFFFFFFFu;
+        STATIC UINT32  sHostMaxLeaf    = 0xFFFFFFFFu;
+        STATIC UINT32  sHostMaxExtLeaf = 0xFFFFFFFFu;
+        BOOLEAN        Implemented;
+
         if (sHostMaxLeaf == 0xFFFFFFFFu) {
           UINT32  HmEax, HmEbx, HmEcx, HmEdx;
           AsmCpuid (0, &HmEax, &HmEbx, &HmEcx, &HmEdx);
           sHostMaxLeaf = HmEax;
+          AsmCpuid (0x80000000u, &HmEax, &HmEbx, &HmEcx, &HmEdx);
+          sHostMaxExtLeaf = HmEax;
         }
-        if (Leaf > sHostMaxLeaf) {
+        if (Leaf >= 0x80000000u) {
+          Implemented = (BOOLEAN)(Leaf <= sHostMaxExtLeaf);
+        } else {
+          Implemented = (BOOLEAN)(Leaf <= sHostMaxLeaf);
+        }
+        if (!Implemented) {
           Eax = 0;
           Ebx = 0;
           Ecx = 0;
