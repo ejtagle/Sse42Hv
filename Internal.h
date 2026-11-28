@@ -31,19 +31,20 @@
 // records the vector and kicks the target AP with an INIT, because a SIPI
 // delivered to a CPU in VMX non-root produces no VM exit on this CPU class.
 // The AP's HandleInit then runs SipiEmulateAndLaunch on the guaranteed INIT
-// exit, instead of waiting for a SIPI exit that never comes.
+// exit, instead of waiting for a SIPI exit that never comes.  While the launch
+// owns the AP the ICR write is not forwarded, so the AP cannot also start
+// natively at the trampoline vector.
 //
-// OFF in the shipping build.  With it ON the MISSING LINK is real: HandleInit
-// now converts the sender-side INIT kick into SipiEmulateAndLaunch, the AP
-// enters VM86 at the Linux SIPI vector, the CR0_FIXED0 (NE) / activity-state /
-// #GP-skip defects are fixed, and the AP runs the 32-bit trampoline up into
-// verify_cpu.  It still stops there: verify_cpu's 32-bit PUSHFD/POPFD and the
-// subsequent CR4/CR3/EFER/LMA sequence are not yet carried through this VM86
-// path (see docs/E1_E2_SMP_STATUS.md, "E1 - 2026-11-27 evening").  A build with
-// this ON must never be shipped: the AP then faults and the BSP's CPU-up
-// timeout path is left waiting for a CPU that never reports alive.
+// ON: the AP enters VM86 at the Linux SIPI vector, runs verify_cpu and the
+// 32-bit trampoline, switches to the kernel's page tables under shadow paging,
+// and reaches start_secondary.  Verified on the OVMF rig: 40/40 KAT, x2APIC
+// OK, S3 ARMED, 'smp: Brought up 1 node, 2 CPUs', /init, resets 0, VM-entry
+// failures 0.  Clover keeps its single-CPU xAPIC path (it never reaches
+// ReadyToBoot, so the x2APIC handoff and the MADT rewrite do not happen) and
+// stays green.  A failed AP launch is contained: SipiEmulateAndLaunch halts
+// that AP and HandleTripleFault parks an AP instead of resetting the platform.
 //
-#define SSE42HV_SIPI_SENDER_LAUNCH  0
+#define SSE42HV_SIPI_SENDER_LAUNCH  1
 
 //
 // BSP real-mode thunk emulation.  CloverEFI's BiosVideo/BiosBlockIO still drop
