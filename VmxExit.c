@@ -3003,6 +3003,20 @@ HandleTripleFault (
           (UINT64)gGuestCurrent->OrigRip, (UINT64)gGuestCurrent->OrigRsp,
           Cr0, Cr3, Cr4));
   DumpGuestStateOnEntryFailure (VmxExitReasonTripleFault);
+  //
+  // Contain the fault on an AP: a secondary CPU going down must not reset the
+  // platform.  Reset only for the BSP (the machine cannot continue without it).
+  // A parked AP is a host-thread halt from VMX root; the BSP and the guest keep
+  // running, and the guest's CPU-up path times the AP out.  Without this the
+  // SIPI launch's failure mode was a full reset loop (three boots in one run)
+  // that never reaches /init.
+  //
+  if (VmxGetCurrentCpuIndex () != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU%lu triple fault contained: AP parked, platform NOT "
+            "reset; the BSP keeps running\n", (UINT64)VmxGetCurrentCpuIndex ()));
+    return ExitActionHalt;
+  }
   Sse42HvRequestPlatformReset ();
   return ExitActionHalt;
 }
