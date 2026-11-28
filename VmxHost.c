@@ -1185,7 +1185,10 @@ VmxHostPrepare (
   //
   {
     UINT64  VmxMisc = AsmReadMsr64 (MSR_IA32_VMX_MISC);
-    gVmxHostBlock.VmxMiscWaitForSipiSupported = (BOOLEAN)((VmxMisc & BIT8) != 0);
+    gVmxHostBlock.VmxMiscWaitForSipiHw =
+      (BOOLEAN)((VmxMisc & BIT8) != 0);
+    gVmxHostBlock.VmxMiscWaitForSipiSupported =
+      gVmxHostBlock.VmxMiscWaitForSipiHw;
   }
   //
   // TEST OVERRIDE: force the Wolfdale behaviour.  The real Penryn/Wolfdale MSR
@@ -1198,8 +1201,11 @@ VmxHostPrepare (
   //
   gVmxHostBlock.VmxMiscWaitForSipiSupported = FALSE;
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] VmxHost: IA32_VMX_MISC=0x%lx bit8 (WAIT_FOR_SIPI) = %d\n",
+          "[Sse42Hv] VmxHost: IA32_VMX_MISC=0x%lx bit8 (WAIT_FOR_SIPI) = %d "
+          "(HW bit %d; INIT path forced to %d for the rig)\n",
           (UINT64)AsmReadMsr64 (MSR_IA32_VMX_MISC),
+          gVmxHostBlock.VmxMiscWaitForSipiSupported ? 1 : 0,
+          gVmxHostBlock.VmxMiscWaitForSipiHw ? 1 : 0,
           gVmxHostBlock.VmxMiscWaitForSipiSupported ? 1 : 0));
 
   DEBUG ((DEBUG_INFO,

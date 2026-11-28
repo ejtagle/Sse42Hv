@@ -1636,7 +1636,21 @@ ApVmxEntry (
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] AP%lu VmxInitialize failed: %r\n",
             CpuIndex, Status));
     mApLaunchStatus[CpuIndex] = ApStateFailed;
+    if (gVmxContext[CpuIndex].SelfStarted) {
+      gVmxContext[CpuIndex].SelfStartPhase = 2;
+    }
     return;
+  }
+
+  //
+  // Cold-boot self-start handshake: tell the BSP that VMX is up on this CPU so
+  // it can proceed to the SIPI readiness probe instead of polling blind.  The
+  // launch below either parks this CPU in WAIT_FOR_SIPI (success - the guest
+  // never executes an instruction) or returns here (failure, phase 2).
+  //
+  if (gVmxContext[CpuIndex].SelfStarted) {
+    MemoryFence ();
+    gVmxContext[CpuIndex].SelfStartPhase = 1;
   }
 
   //
@@ -1687,21 +1701,26 @@ ApSelfStartEntry (
 
   ApVmxEntry (NULL);
 
+  //
+  // Reaching this point means the launch did not happen: ApVmxEntry either
+  // failed VmxInitializeForCpu or AsmVmxLaunchTrampoline returned (VMLAUNCH
+  // failed).  Either way this CPU is in VMX root, and it must tell the BSP not
+  // to advertise it.
+  //
   if (Context != NULL) {
     CpuIndex = (UINTN)Context->CpuIndex;
-    if (CpuIndex < SSE42HV_MAX_VCPU &&
-        mApLaunchStatus[CpuIndex] == ApStateLaunched) {
-      Context->Flag = 1;
-    } else {
-      Context->Flag = 2;
+    Context->Flag = 2;
+    if (CpuIndex < SSE42HV_MAX_VCPU) {
+      if (mApLaunchStatus[CpuIndex] != ApStateFailed) {
+        mApLaunchStatus[CpuIndex] = ApStateFailed;
+      }
+      gVmxContext[CpuIndex].SelfStartPhase = 2;
     }
   }
 
   //
-  // Park in HLT, like EDK2's MpLib does on OVMF with PcdCpuApLoopMode=HltLoop.
-  // A spinning AP would starve Bochs's single-threaded SMP scheduler
-  // (quantum=16), tripling-or-worse the BSP's boot time; the OS's INIT-SIPI
-  // wakes a HLT-parked non-root CPU through the VMX INIT exit.
+  // Park in VMX root.  A failed AP must never disturb the BSP, and in root
+  // mode an INIT is masked, so nothing can wake it into the guest by accident.
   //
   while (TRUE) {
     __asm__ __volatile__ ("hlt");
@@ -1776,25 +1795,40 @@ Sse42HvApTeardownSweep (
 }
 
 //
-// Prove that a self-started AP can actually be woken by an INIT before the
-// driver advertises it.  On this emulator a CPU parked in the HLT activity
-// state in VMX non-root may never process a pending INIT (measured on Clover:
-// eight INIT kicks, zero INIT exits), and advertising such a CPU makes the OS
-// wait for it and continue single-CPU anyway.  Send a probe INIT and wait for
-// HandleInit on the AP to bump InitAckCount; on failure the caller leaves the
-// CPU out of the MP map and the MADT, and does not switch the guest to x2APIC.
+// Prove that a self-started AP can actually be started by a SIPI before the
+// driver advertises it.
+//
+// The self-start path parks the AP in the WAIT_FOR_SIPI guest activity state,
+// so the only event that can start it - here and on the real board - is a SIPI
+// at the OS's trampoline vector.  Claiming that a CPU supports that without
+// testing it is exactly what makes an SMP boot hang for ten seconds per CPU, so
+// the gate reproduces the OS's own launch signal and requires the target to take
+// the reason-4 VM exit:
+//
+//   * the BSP raises ProbeSipiPending in the CPU's context and sends a SIPI at
+//     the driver's own stub page (the AP is parked, so nothing executes there);
+//   * the AP's HandleSipi sees the probe, bumps SipiAckCount, re-parks the CPU
+//     in WAIT_FOR_SIPI (the probe must leave the park exactly as it found it)
+//     and clears the flag;
+//   * a CPU that does not ack within the bound is left out of the MP map and the
+//     MADT, and never reaches the OS.
+//
+// The probe is retried: the SIPI can arrive while the AP is still finishing its
+// own VMLAUNCH, in which case the local APIC simply reports that the CPU was not
+// halted and the next attempt finds it parked.  This is a bounded handshake -
+// every attempt waits for the ack, and nothing sleeps.
 //
 STATIC
 BOOLEAN
-ApSelfStartProbeInitWake (
+ApSelfStartProbeSipiWake (
   IN UINTN  CpuIndex
   )
 {
   VMX_CPU_CONTEXT  *Relocated;
-  UINTN             ApicBase;
   UINT32            StartAck;
   UINTN             Try;
   UINTN             Spin;
+  EFI_STATUS        Status;
 
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
     return FALSE;
@@ -1804,27 +1838,42 @@ ApSelfStartProbeInitWake (
   if (Relocated == NULL) {
     return FALSE;
   }
-  ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
-  if (ApicBase == 0) {
-    return FALSE;
-  }
-  StartAck = Relocated->InitAckCount;
+  StartAck = Relocated->SipiAckCount;
 
-  for (Try = 0; Try < 4; Try++) {
+  for (Try = 0; Try < 8; Try++) {
     //
-    // Record wait-sipi (the state a sender-side INIT would leave) and send a
-    // real INIT.  A wakeable AP takes the INIT exit, HandleInit bumps the
-    // counter, and the plain path puts the CPU back into HLT.
+    // Publish the probe in both copies: the AP's handler runs from the
+    // relocated image and clears the relocated flag, the original copy is
+    // kept in step so a later VmxHostSyncCpuState cannot resurrect it.
     //
-    Relocated->ApState = 1;
-    (VOID)ApicSendInitIpi (Relocated->ApicId);
+    Relocated->ProbeSipiPending = 1;
+    gVmxContext[CpuIndex].ProbeSipiPending = 1;
+    MemoryFence ();
+
+    Status = ApicSendSipi (Relocated->ApicId, gVmxContext[CpuIndex].SelfStartVector);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] AP self-start probe: SIPI to APIC %u failed: %r\n",
+              Relocated->ApicId, Status));
+      break;
+    }
+
     for (Spin = 0; Spin < 400000; Spin++) {
-      if (Relocated->InitAckCount != StartAck) {
+      if (Relocated->SipiAckCount != StartAck) {
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] AP self-start probe: CPU%lu (APIC %u) took the "
+                "SIPI exit (reason 4) - it is parked in WAIT_FOR_SIPI and can "
+                "be started by the OS\n",
+                (UINT64)CpuIndex, Relocated->ApicId));
+        gVmxContext[CpuIndex].ProbeSipiPending = 0;
         return TRUE;
       }
       CpuPause ();
     }
   }
+
+  Relocated->ProbeSipiPending = 0;
+  gVmxContext[CpuIndex].ProbeSipiPending = 0;
   return FALSE;
 }
 
@@ -2195,22 +2244,33 @@ Sse42HvDxeEntry (
           // Present/APIC ID and mirror the whole slot into the relocated image
           // the VM-exit path reads.
           //
+          // It is parked in WAIT_FOR_SIPI (or, on hardware without that
+          // activity state, halted): the OS will start it with the standard
+          // INIT-SIPI-SIPI, where the SIPI is the reason-4 exit HandleSipi
+          // turns into SipiEmulateAndLaunch.  WaitForSipi publishes that state
+          // to the handler.
+          //
           mApLaunchStatus[Cpu]     = ApStateLaunched;
           gVmxContext[Cpu].Present = TRUE;
           gVmxContext[Cpu].ApicId  = Id;
+          gVmxContext[Cpu].SipiPark = TRUE;
+          gVmxContext[Cpu].WaitForSipi = TRUE;
+          gVmxContext[Cpu].ApState = 0;
           VmxHostSyncCpuState (Cpu);
 
           //
           // Advertising a CPU the firmware never started is only safe if the
-          // OS can bring it online.  Prove that with a probe INIT first.
+          // OS can bring it online.  Prove that with the OS's own launch
+          // signal - a SIPI - and require the reason-4 exit.
           //
-          if (!ApSelfStartProbeInitWake (Cpu)) {
+          if (!ApSelfStartProbeSipiWake (Cpu)) {
             DEBUG ((DEBUG_ERROR,
                     "[Sse42Hv] AP self-start: CPU%lu (APIC %u) is virtualized but "
-                    "did not acknowledge an INIT probe - this platform cannot wake "
-                    "a non-root CPU from HLT here.  Keeping it out of the MP map and "
-                    "the MADT: the boot continues single-CPU on the firmware's own "
-                    "CPUs (no x2APIC switch)\n",
+                    "did not acknowledge a SIPI probe - a CPU parked in "
+                    "WAIT_FOR_SIPI that cannot take the reason-4 exit would never "
+                    "be started by the OS.  Keeping it out of the MP map and the "
+                    "MADT: the boot continues single-CPU on the firmware's own "
+                    "CPUs\n",
                     (UINT64)Cpu, Id));
             Status = EFI_DEVICE_ERROR;
           }
@@ -2242,17 +2302,25 @@ Sse42HvDxeEntry (
         if (NumFwCpus <= 1) {
           //
           // This firmware never starts an AP and (Clover) never reaches
-          // ReadyToBoot, so the x2APIC-only handoff must happen HERE or the
-          // guest keeps the xAPIC MMIO interface - and its INIT/SIPI would be
-          // untrappable MMIO writes to the real LAPIC instead of ICR MSR exits
-          // the sender-side launch can act on.  With no firmware AP bring-up
-          // left to disturb, this is the one place it is safe at entry.
+          // ReadyToBoot.  The platform deliberately stays xAPIC here.
           //
-          ApicLockX2ApicPlatform ();
+          // The earlier design locked the x2APIC-only platform at entry so the
+          // guest's ICR writes would become MSR exits the sender-side launch
+          // could act on.  The WAIT_FOR_SIPI park changes that: the OS's own
+          // SIPI is exactly the signal that starts a self-started AP, and in
+          // xAPIC mode that SIPI goes straight to the real local APIC and is
+          // delivered archecturally (reason-4 VM exit on the AP).  Locking
+          // x2APIC instead would drop the IO-APIC from the MADT - and this
+          // legacy platform has no other interrupt controller for the timer and
+          // legacy IRQs: measured, the guest then falls back to the LAPIC timer
+          // and hangs at "PM: RTC time" in a timer storm.  Keeping the
+          // firmware's xAPIC + IO-APIC configuration is both the faithful
+          // legacy behaviour and the one that boots.
+          //
           DEBUG ((DEBUG_INFO,
-                  "[Sse42Hv] AP self-start: %lu AP(s) virtualized - x2APIC "
-                  "platform locked at driver entry (no firmware AP bring-up, "
-                  "no ReadyToBoot on this firmware)\n",
+                  "[Sse42Hv] AP self-start: %lu AP(s) virtualized - platform "
+                  "stays xAPIC with its IO-APIC (the OS's SIPI starts the AP "
+                  "natively)\n",
                   (UINT64)SelfStartedCpus));
         } else {
           DEBUG ((DEBUG_INFO,

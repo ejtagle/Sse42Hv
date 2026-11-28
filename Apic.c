@@ -72,6 +72,7 @@
 //
 #define XAPIC_ICR_DELIVERY_BUSY   BIT12
 #define XAPIC_ICR_INIT_ASSERT     0x00004500u
+#define XAPIC_ICR_SIPI_ASSERT     0x00004600u
 
 STATIC BOOLEAN  mX2ApicMode[SSE42HV_MAX_VCPU];   // per CPU: each APIC has its own mode
 
@@ -524,6 +525,60 @@ ApicSendInitIpi (
 
   *IcrHighReg = ((DestApicId & 0xFF) << 24);
   *IcrLowReg  = XAPIC_ICR_INIT_ASSERT;
+
+  for (Spin = 0; Spin < 1000000; Spin++) {
+    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
+      return EFI_SUCCESS;
+    }
+  }
+  return EFI_TIMEOUT;
+}
+
+/**
+  Send a SIPI (Startup IPI) to one APIC ID through the real local APIC.
+
+  This is the launch signal for a CPU this driver parks in the WAIT_FOR_SIPI
+  guest activity state: the SIPI is not "forwarded" to the guest, it makes the
+  target take the architectural reason-4 VM exit, and HandleSipi then runs the
+  OS trampoline through Sipi.c.  The vector is the OS's trampoline vector
+  (vector << 12 is the real-mode start address), NOT the driver's stub page.
+
+  The physical local APIC is kept in xAPIC mode (see the file header), so the
+  ICR is written through the MMIO window.  Wait for the delivery-status bit to
+  clear before writing (the guest's own ICR write may still be in flight) and
+  again after.
+
+  @param  DestApicId  Destination initial APIC ID (ICR high byte).
+  @param  Vector      SIPI vector (bits 7:0, i.e. start address >> 12).
+  @retval EFI_SUCCESS The SIPI was accepted by the local APIC.
+  @retval EFI_TIMEOUT The ICR stayed busy for a bounded number of polls.
+**/
+EFI_STATUS
+ApicSendSipi (
+  IN UINT32  DestApicId,
+  IN UINT8   Vector
+  )
+{
+  UINTN             Base;
+  volatile UINT32  *IcrLowReg;
+  volatile UINT32  *IcrHighReg;
+  UINTN             Spin;
+
+  Base       = ApicMmioBase ();
+  IcrLowReg  = (volatile UINT32 *)(Base + XAPIC_ICR_LOW);
+  IcrHighReg = (volatile UINT32 *)(Base + XAPIC_ICR_HIGH);
+
+  for (Spin = 0; Spin < 1000000; Spin++) {
+    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
+      break;
+    }
+  }
+  if (Spin >= 1000000) {
+    return EFI_TIMEOUT;
+  }
+
+  *IcrHighReg = ((DestApicId & 0xFF) << 24);
+  *IcrLowReg  = XAPIC_ICR_SIPI_ASSERT | ((UINT32)Vector & 0xFF);
 
   for (Spin = 0; Spin < 1000000; Spin++) {
     if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {

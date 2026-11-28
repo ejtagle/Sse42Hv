@@ -3409,6 +3409,27 @@ HandleInit (
   }
 
   //
+  // A self-started CPU parked in WAIT_FOR_SIPI: an INIT is architecturally a
+  // no-op transition here.  The CPU is already waiting for a SIPI - that is
+  // exactly what an INIT would put an AP into - so the guest activity state
+  // must stay WAIT_FOR_SIPI instead of being turned into HLT (which would need
+  // a second, INIT-deliverable wake-up and would break the SIPI launch that
+  // follows).  On real hardware an INIT in wait-for-SIPI is held pending; here
+  // it is masked at delivery, and this branch is what keeps the park intact if
+  // one does arrive.
+  //
+  if (Ctx->SipiPark && Ctx->ApState != 3) {
+    Ctx->WaitForSipi = TRUE;
+    (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+    #if SSE42HV_TRACE_EXITS
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU%lu: INIT while parked in WAIT_FOR_SIPI - park kept "
+            "(the SIPI starts this CPU)\n", (UINT64)CpuIndex));
+    #endif
+    return ExitActionResume;
+  }
+
+  //
   // E1: sender-side SIPI launch.  A SIPI delivered to a CPU in VMX non-root
   // produces no VM exit on this CPU class, so the sender (Msr.c) records the
   // vector and kicks the AP with an INIT instead - an INIT always exits.  The
@@ -3522,6 +3543,26 @@ HandleSipi (
   }
 
   //
+  // Readiness probe for a self-started CPU (DxeMain.c's gate).  The BSP raised
+  // ProbeSipiPending and sent exactly one SIPI; the fact that this CPU is
+  // executing HandleSipi means the SIPI really produced the reason-4 exit -
+  // which is precisely what the OS's own SIPI will do.  Acknowledge it and put
+  // the CPU back into WAIT_FOR_SIPI, leaving its guest state untouched: the
+  // probe must leave the park exactly as it found it.
+  //
+  if (gVmxContext[CpuIndex].ProbeSipiPending != 0) {
+    gVmxContext[CpuIndex].ProbeSipiPending = 0;
+    (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+    MemoryFence ();
+    gVmxContext[CpuIndex].SipiAckCount++;
+    MemoryFence ();
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU%lu: SIPI probe vec=0x%02x acknowledged - re-parked "
+            "in WAIT_FOR_SIPI\n", (UINT64)CpuIndex, (UINT64)Vector));
+    return ExitActionResume;
+  }
+
+  //
   // The classic INIT-SIPI-SIPI sequence sends two SIPIs.  Only the first one
   // (when the AP is in WAIT_FOR_SIPI) actually starts code execution; the second
   // is a no-op.  The sender-side state machine already claims the launch on the
@@ -3544,6 +3585,12 @@ HandleSipi (
                                           OldState, 3) != OldState);
     gVmxContext[CpuIndex].WaitForSipi = FALSE;
     gVmxContext[CpuIndex].SipiVector  = Vector;
+    //
+    // The CPU is leaving the WAIT_FOR_SIPI park: from here on it is an
+    // ordinary running AP whose trampoline has been launched, so the sender
+    // side must stop treating it as "parked, start with a SIPI".
+    //
+    gVmxContext[CpuIndex].SipiPark = FALSE;
     #if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_INFO, "[Sse42Hv] AP %lu: SIPI vector=0x%x parkSlot=0x%lx\n",
             (UINT64)CpuIndex, (UINT64)Vector,

@@ -1012,6 +1012,34 @@ VmxSetupVmcsGuest (
     }
   }
 
+  //
+  // Guest activity state at VM entry.
+  //
+  // The BSP and every firmware-started AP are launched ACTIVE: they have a
+  // long-mode continue point and an interrupt-driven park loop.
+  //
+  // A SELF-STARTED AP is different.  It has no firmware-provided park loop -
+  // the only thing the OS will ever do with it is the standard
+  // INIT-SIPI-SIPI sequence - so it is launched straight into the
+  // WAIT_FOR_SIPI activity state: the VM entry suspends it, it executes not
+  // one guest instruction, and the very first thing that can happen to it is
+  // the SIPI VM exit (reason 4) that HandleSipi turns into the OS trampoline
+  // launch.  That is exactly the state the INIT-SIPI protocol is built around,
+  // and it does not depend on an INIT being delivered to a halted non-root CPU
+  // (the HLT park, which the INIT path requires and which implementations may
+  // mask).
+  //
+  // WAIT_FOR_SIPI is only legal when IA32_VMX_MISC bit 8 says so (Bochs: yes,
+  // Penryn/Wolfdale: no).  When the hardware does not support it the launch
+  // stays ACTIVE and the AP is parked by its guest stub, so the INIT kick
+  // remains the wake-up - the Wolfdale path.
+  //
+  if (Ctx->SelfStarted && gVmxHostBlock.VmxMiscWaitForSipiHw) {
+    VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+  } else {
+    VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_ACTIVE);
+  }
+
   DEBUG ((DEBUG_INFO, "[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS\n"));
   return EFI_SUCCESS;
 }
@@ -1082,7 +1110,20 @@ VmxInitializeForCpu (
   // only ZeroMem when VmxOn is FALSE, so the existing-pointer check
   // above stays meaningful across re-entries.
   //
-  ZeroMem (Ctx, sizeof (*Ctx));
+  // SelfStarted/SelfStartVector are the exception: they are published by the
+  // BSP BEFORE this CPU was started (Sse42HvApSelfStart), because the AP's own
+  // launch has to enter the guest in WAIT_FOR_SIPI instead of ACTIVE, and the
+  // BSP needs the stub's SIPI vector for its readiness probe.  Keep them across
+  // the ZeroMem - VmxSetupVmcsGuest below reads SelfStarted on this CPU.
+  //
+  {
+    BOOLEAN  SelfStarted     = Ctx->SelfStarted;
+    UINT8    SelfStartVector = Ctx->SelfStartVector;
+
+    ZeroMem (Ctx, sizeof (*Ctx));
+    Ctx->SelfStarted     = SelfStarted;
+    Ctx->SelfStartVector = SelfStartVector;
+  }
 
   //
   // The entry-time ACPI scan runs BEFORE this per-CPU bring-up, and ZeroMem just

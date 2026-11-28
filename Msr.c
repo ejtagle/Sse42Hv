@@ -1226,7 +1226,10 @@ HandleMsrWrite (
       UINT32      Shorthand = (UINT32)((Value >> 18) & 0x3);
       UINT32      DestId   = (UINT32)(Value >> 32);
       UINT64      KickMask = 0;
+      UINT64      SipiKickMask = 0;
       BOOLEAN     OwnSipi  = FALSE;
+      BOOLEAN     AllParked = TRUE;
+      UINTN       Targets  = 0;
       UINTN       Ap;
       EFI_STATUS  IpiStatus;
       UINT32      OldState;
@@ -1294,6 +1297,14 @@ HandleMsrWrite (
         if (!Hit) {
           continue;
         }
+        Targets++;
+        //
+        // Is every target a CPU this driver parked in WAIT_FOR_SIPI?  Only then
+        // may the guest's INIT be withheld (see the INIT branch below).
+        //
+        if (!(gVmxContext[Ap].SipiPark && gVmxContext[Ap].VmxOn && Ap != CpuIndex)) {
+          AllParked = FALSE;
+        }
         if (Delivery == 5) {                 // INIT
           //
           // Every INIT starts a new INIT-SIPI sequence, even for an AP that is
@@ -1327,7 +1338,22 @@ HandleMsrWrite (
             // never ran VMXON would reset it into bare metal.
             //
             if ((Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
-              KickMask |= ((UINT64)1 << Ap);
+              //
+              // The wake-up depends on how the AP is parked:
+              //   * WAIT_FOR_SIPI (a CPU the driver self-started): the kick is
+              //     the OS's own signal - a SIPI at the OS trampoline vector -
+              //     because a SIPI is the only event that leaves that state,
+              //     and it arrives as the reason-4 VM exit HandleSipi turns
+              //     into SipiEmulateAndLaunch.
+              //   * HLT (a firmware-started AP): a SIPI is not modelled as a VM
+              //     exit on this CPU class, so the kick stays an INIT, which
+              //     always exits and whose HandleInit runs the same launch.
+              //
+              if (gVmxContext[Ap].SipiPark) {
+                SipiKickMask |= ((UINT64)1 << Ap);
+              } else {
+                KickMask |= ((UINT64)1 << Ap);
+              }
             }
           }
           //
@@ -1350,6 +1376,18 @@ HandleMsrWrite (
       }
 
       //
+      // An INIT aimed ONLY at CPUs parked in WAIT_FOR_SIPI must not be
+      // forwarded either.  The park already IS the post-INIT state (an INIT
+      // resets an AP into wait-for-SIPI), and on hardware that latches an INIT
+      // received in wait-for-SIPI the pending INIT would reset the AP right
+      // after the SIPI that is about to start it.  The state machine above has
+      // already recorded the INIT, and the SIPI kick below performs the launch.
+      //
+      if (Delivery == 5 && Targets != 0 && AllParked) {
+        OwnSipi = TRUE;
+      }
+
+      //
       // Publish the state transition before the ICR write that can make another
       // CPU act on it (the INIT kick below, or a SIPI VM exit on other hardware).
       // The interlocked state update plus this fence also order
@@ -1363,35 +1401,47 @@ HandleMsrWrite (
         STATIC UINTN  OwnSipiLogs = 0;
         if (OwnSipiLogs++ < 4) {
           DEBUG ((DEBUG_INFO,
-                  "[Sse42Hv] SIPI: physical delivery suppressed for vector=0x%02x "
-                  "(hypervisor-owned AP startup)\n", Vector));
+                  "[Sse42Hv] %a: physical delivery suppressed to %u parked "
+                  "WAIT_FOR_SIPI AP(s) - the driver owns this CPU's start\n",
+                  (Delivery == 5) ? "INIT" : "SIPI", (UINT32)Targets));
         }
       }
 
       //
-      // The SIPI the guest just sent produces no VM exit on this CPU class, so
-      // it can never reach the AP's own HandleSipi.  Turn it into a reliable
-      // event instead: an INIT delivered to the non-root AP always exits, and
-      // its HandleInit sees sipi-seen and runs the trampoline through the same
-      // SipiEmulateAndLaunch path the SIPI-exit handler uses.
+      // The wake-up kick.  A SIPI the guest sends is not modelled as a VM exit
+      // on a HLT-parked CPU on this class, so such an AP is kicked with an INIT
+      // (which always exits) and its HandleInit runs the trampoline.  A CPU
+      // parked in WAIT_FOR_SIPI is the opposite: a SIPI is the only event that
+      // leaves that state, so it is kicked with a SIPI at the OS's own vector
+      // and its HandleSipi runs the same SipiEmulateAndLaunch.
       //
       for (Ap = 0; Ap < SSE42HV_MAX_VCPU; Ap++) {
-        if ((KickMask & ((UINT64)1 << Ap)) == 0) {
+        BOOLEAN  IsSipiKick;
+
+        IsSipiKick = (SipiKickMask & ((UINT64)1 << Ap)) != 0;
+        if (!IsSipiKick && (KickMask & ((UINT64)1 << Ap)) == 0) {
           continue;
         }
-        IpiStatus = ApicSendInitIpi (gVmxContext[Ap].ApicId);
+        if (IsSipiKick) {
+          IpiStatus = ApicSendSipi (gVmxContext[Ap].ApicId, (UINT8)Vector);
+        } else {
+          IpiStatus = ApicSendInitIpi (gVmxContext[Ap].ApicId);
+        }
         mIpiKicks++;
         if (mIpiKicks <= SSE42HV_IPI_DETAILS || (mIpiKicks % 256) == 0) {
           if (EFI_ERROR (IpiStatus)) {
             DEBUG ((DEBUG_ERROR,
-                    "[Sse42Hv] SIPI: INIT kick to CPU%lu (APIC %u) failed: %r - "
+                    "[Sse42Hv] SIPI: %a kick to CPU%lu (APIC %u) failed: %r - "
                     "the AP cannot be started on this CPU\n",
+                    IsSipiKick ? "SIPI" : "INIT",
                     (UINT64)Ap, gVmxContext[Ap].ApicId, IpiStatus));
           } else {
             DEBUG ((DEBUG_INFO,
-                    "[Sse42Hv] SIPI: CPU%lu vector=0x%02x recorded -> INIT kick to "
-                    "APIC %u (sender-side launch)\n",
-                    (UINT64)Ap, Vector, gVmxContext[Ap].ApicId));
+                    "[Sse42Hv] SIPI: CPU%lu vector=0x%02x recorded -> %a kick to "
+                    "APIC %u (sender-side launch, %a park)\n",
+                    (UINT64)Ap, Vector, IsSipiKick ? "SIPI" : "INIT",
+                    gVmxContext[Ap].ApicId,
+                    IsSipiKick ? "WAIT_FOR_SIPI" : "HLT"));
           }
         }
       }

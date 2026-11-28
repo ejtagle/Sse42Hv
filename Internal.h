@@ -441,6 +441,38 @@ typedef struct {
   // to the OS and then fail its SMP bring-up.
   //
   volatile UINT32       InitAckCount;
+  //
+  // Cold-boot AP self-start and its WAIT_FOR_SIPI park.
+  //
+  // A CPU the firmware never started is brought up by the BSP's own
+  // INIT-SIPI-SIPI into S3ApStartStubTemplate (S3Resume.c).  The stub enters
+  // long mode in the BSP's environment and runs the normal ApVmxEntry, so the
+  // AP VMXONs and VMLAUNCHes itself.  Because SelfStarted is set, the launch
+  // enters the guest in the WAIT_FOR_SIPI activity state instead of ACTIVE:
+  // that is the state the INIT-SIPI protocol is built around.  The AP executes
+  // nothing until a SIPI arrives, and that SIPI is delivered as a reason-4 VM
+  // exit which HandleSipi turns into the OS trampoline launch.  HLT is the
+  // wrong park for a self-started AP: it depends on INIT being delivered to a
+  // halted non-root CPU, which is a different transition and is masked on
+  // implementations that take the architectural route through WAIT_FOR_SIPI.
+  //
+  // SelfStartPhase is the BSP<->AP handshake for the start itself:
+  //   0 = idle, 1 = VMX is up on the AP and the launch is imminent (written by
+  //   ApVmxEntry on the AP), 2 = the AP's VMX bring-up or launch failed (the
+  //   AP is parked in VMX root and must never be advertised).
+  //
+  // The gate then proves the park end to end before the CPU is advertised:
+  // the BSP raises ProbeSipiPending and sends one SIPI at SelfStartVector; a
+  // CPU really parked in WAIT_FOR_SIPI takes the reason-4 exit, HandleSipi
+  // bumps SipiAckCount, re-parks it and clears the flag.  No ack within the
+  // bound means the CPU is left out of the MP map and the MADT.
+  //
+  BOOLEAN               SelfStarted;      ///< started by Sse42HvApSelfStart, not MP services
+  BOOLEAN               SipiPark;         ///< parked in WAIT_FOR_SIPI; start it with a SIPI
+  UINT8                 SelfStartVector;  ///< SIPI vector of the self-start stub page
+  volatile UINT32       SelfStartPhase;   ///< 0 idle, 1 VMX ready, 2 failed
+  volatile UINT32       ProbeSipiPending; ///< the BSP's SIPI readiness probe is in flight
+  volatile UINT32       SipiAckCount;     ///< reason-4 exits taken while parked (probe ack)
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
@@ -938,6 +970,17 @@ UINT64    Pdpt32Phys;        ///< 4-entry PAE PDPT (Present only) for non-IA-32e
   /// (rather than per-exit) avoids the cost on the INIT/SIPI hot path.
   ///
   BOOLEAN   VmxMiscWaitForSipiSupported;
+  ///
+  /// The RAW hardware value of the same bit, cached beside the field above.
+  ///
+  /// VmxMiscWaitForSipiSupported is deliberately forced to FALSE by a rig
+  /// override (so the OVMF path exercises the Wolfdale INIT/HLT behaviour),
+  /// but the cold-boot self-start park must follow what the HARDWARE actually
+  /// supports: a self-started AP is launched straight into WAIT_FOR_SIPI only
+  /// when bit 8 is really set (Bochs: yes; Penryn/Wolfdale: no, where the
+  /// launch stays ACTIVE and the INIT kick remains the wake-up).
+  ///
+  BOOLEAN   VmxMiscWaitForSipiHw;
 } VMX_HOST_BLOCK;
 
 extern VMX_HOST_BLOCK  gVmxHostBlock;

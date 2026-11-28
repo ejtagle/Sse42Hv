@@ -232,6 +232,9 @@ extern UINT8  S3ParkStubTemplateEnd[];
 //   0x140 6B     GDTR
 //   0x148 6B     IDTR
 //   0x150 8B     AP_SELF_START_CONTEXT { UINT32 Flag; UINT32 CpuIndex; }
+//   0x158 qword  CR4 to run with (the BSP's, so the AP enters VMX in the same
+//                environment - OSFXSR/OSXMMEXCPT included - and the VM-exit
+//                trampoline's XMM spill cannot #UD on it)
 // ---------------------------------------------------------------------------
 //
 __asm__ (
@@ -253,8 +256,19 @@ __asm__ (
   "  outb %al, $0x92\n"
   "  lgdtl 0x140\n"
   "  lidtl 0x148\n"
-  "  movl %cr4, %eax\n"
-  "  orl  $0x20, %eax\n"       // PAE
+  //
+  // CR4 comes from the BSP, not from this CPU's post-reset value.  The AP must
+  // enter long mode in the SAME environment the BSP is running in: the VM-exit
+  // trampoline spills XMM registers with movdqu, which is #UD unless
+  // CR4.OSFXSR/OSXMMEXCPT are set, and the AP's VMCS host-state CR4 is taken
+  // from this value at VmxInitializeForCpu time.  Setting only PAE here left
+  // the self-started AP with CR4 = PAE|VMXE, so the very first VM exit it took
+  // (the INIT probe) #UD'd inside the host trampoline and the AP died in VMX
+  // root - which looked like "the INIT never woke the CPU".  Copy the BSP's CR4
+  // (which includes PAE/OSFXSR/OSXMMEXCPT/PGE) exactly like a firmware AP
+  // inherits the firmware's control-register environment.
+  //
+  "  movl 0x158, %eax\n"      // BSP CR4
   "  movl %eax, %cr4\n"
   "  movl 0xE0, %eax\n"        // BSP CR3
   "  movl %eax, %cr3\n"
@@ -473,11 +487,14 @@ LapicSendIpi (
 // INIT-SIPI-SIPI sequence S3 uses to park APs.
 //
 // The AP is not left in a park guest: the SIPI lands in S3ApStartStubTemplate,
-// which enters long mode on the BSP's own page tables and calls the normal
-// ApVmxEntry.  The AP therefore runs the exact MP bring-up path OVMF's
-// StartupAllAPs uses (VmxInitializeForCpu -> VMXON -> VMLAUNCH into VMX
-// non-root), records itself in ApState/Present, and is later woken by the OS
-// through the existing INIT/SIPI machinery.
+// which enters long mode in the BSP's own environment (CR0/CR3/CR4 copied from
+// the BSP, paging on) and calls the normal ApVmxEntry.  The AP therefore runs
+// the exact MP bring-up path OVMF's StartupAllAPs uses (VmxInitializeForCpu ->
+// VMXON), and because SelfStarted is published before the start, its VMLAUNCH
+// enters the guest in the WAIT_FOR_SIPI activity state - the state the
+// INIT-SIPI protocol is built around - instead of ACTIVE.  The AP then executes
+// nothing until a SIPI arrives; that SIPI is a reason-4 VM exit which
+// HandleSipi turns into the OS trampoline launch.
 //
 // Fixed offsets inside the stub page (see the template's layout comment).
 // ---------------------------------------------------------------------------
@@ -492,6 +509,7 @@ LapicSendIpi (
 #define AP_SELF_START_OFF_GDTR       0x140
 #define AP_SELF_START_OFF_IDTR       0x148
 #define AP_SELF_START_OFF_CONTEXT    0x150
+#define AP_SELF_START_OFF_CR4        0x158
 #define AP_SELF_START_STACK_PAGES    4
 
 STATIC UINTN  mApSelfStartPage[SSE42HV_MAX_VCPU];   ///< 4 KiB stub page per self-started AP
@@ -500,20 +518,22 @@ STATIC UINTN  mApSelfStartPage[SSE42HV_MAX_VCPU];   ///< 4 KiB stub page per sel
   Start one AP the firmware never brought up.
 
   Sends INIT-SIPI-SIPI to ApicId; the stub runs on the AP and calls
-  EntryPoint (the ApVmxEntry wrapper) in 64-bit mode.  The wrapper sets
-  Context->Flag after VMLAUNCH returns: 1 = the AP is running in VMX
-  non-root, 2 = the launch failed.  This function waits (bounded) for a
-  non-zero flag.
+  EntryPoint (the ApVmxEntry wrapper) in 64-bit mode.  The AP VMXONs and
+  launches itself, and this function waits (bounded) for the AP to report
+  that VMX is up on it (gVmxContext[CpuIndex].SelfStartPhase == 1) or that
+  the bring-up failed (== 2).  With WAIT_FOR_SIPI supported the AP is parked
+  in that activity state at VMLAUNCH and executes no guest code at all;
+  without it, the AP falls back to the HLT park the INIT kick can wake.
 
-  Every failure is benign: the AP is left parked by the stub, the caller
-  keeps it out of the MP map and the MADT, and the boot continues on the
-  BSP.
+  Every failure is benign: the AP is left parked or halted by the stub, the
+  caller keeps it out of the MP map and the MADT, and the boot continues on
+  the BSP.
 
   @param[in] CpuIndex    Dense driver CPU index the AP will report.
   @param[in] ApicId      Its initial APIC ID (from the firmware MADT).
   @param[in] EntryPoint  C entry point to run on the AP in 64-bit mode.
 
-  @retval EFI_SUCCESS  The AP reached VMX non-root.
+  @retval EFI_SUCCESS  The AP reached VMX non-root (parked for its SIPI).
   @retval others       The AP was not started; the platform stays single-CPU.
 **/
 EFI_STATUS
@@ -534,6 +554,7 @@ Sse42HvApSelfStart (
   AP_SELF_START_CONTEXT  *Context;
   UINT64                  Cr3;
   UINT64                  Cr0;
+  VMX_CPU_CONTEXT        *Ctx;
 
   if (CpuIndex < 1 || CpuIndex >= SSE42HV_MAX_VCPU || EntryPoint == 0) {
     return EFI_INVALID_PARAMETER;
@@ -626,6 +647,7 @@ Sse42HvApSelfStart (
   *(UINT16 *)(Slot + AP_SELF_START_OFF_FARPTR + 4) = 0x0008;
   *(UINT64 *)(Slot + AP_SELF_START_OFF_STACK) =
     (UINT64)((UINTN)StackBase + AP_SELF_START_STACK_PAGES * SIZE_4KB - 0x10);
+  *(UINT64 *)(Slot + AP_SELF_START_OFF_CR4)   = AsmReadCr4 () | BIT5;  // PAE
   *(UINT64 *)(Slot + AP_SELF_START_OFF_ENTRY) = (UINT64)EntryPoint;
   *(UINT64 *)(Slot + AP_SELF_START_OFF_CTX)   =
     (UINT64)(UINTN)(Slot + AP_SELF_START_OFF_CONTEXT);
@@ -645,6 +667,22 @@ Sse42HvApSelfStart (
   Context = (AP_SELF_START_CONTEXT *)(Slot + AP_SELF_START_OFF_CONTEXT);
   Context->Flag     = 0;
   Context->CpuIndex = (UINT32)CpuIndex;
+
+  //
+  // Publish the park mode BEFORE the AP is started: its VmxInitializeForCpu
+  // reads SelfStarted (across its own ZeroMem) and launches itself into
+  // WAIT_FOR_SIPI instead of ACTIVE when the hardware supports that state.
+  // The AP runs ApVmxEntry from the ORIGINAL image, so the original context is
+  // what it reads; the relocated copy (which the VM-exit handlers read) is
+  // synced by the caller after the start.
+  //
+  Ctx = &gVmxContext[CpuIndex];
+  Ctx->SelfStarted      = TRUE;
+  Ctx->SelfStartVector  = (UINT8)((UINTN)Slot >> 12);
+  Ctx->SelfStartPhase   = 0;
+  Ctx->ProbeSipiPending = 0;
+  Ctx->SipiAckCount     = 0;
+  VmxHostSyncCpuState (CpuIndex);
 
   //
   // INIT-SIPI-SIPI through the real xAPIC.  The host LAPIC is always xAPIC
@@ -674,8 +712,8 @@ Sse42HvApSelfStart (
   for (Spin = 0; Spin < 2000000; Spin++) {
     CpuPause ();
   }
-  if (!LapicSendIpi (ApicBase, ApicId, IPI_SIPI ((UINT32)((UINTN)Slot >> 12))) ||
-      !LapicSendIpi (ApicBase, ApicId, IPI_SIPI ((UINT32)((UINTN)Slot >> 12)))) {
+  if (!LapicSendIpi (ApicBase, ApicId, IPI_SIPI ((UINT32)Ctx->SelfStartVector)) ||
+      !LapicSendIpi (ApicBase, ApicId, IPI_SIPI ((UINT32)Ctx->SelfStartVector))) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] AP self-start: SIPI to APIC %u stuck - AP not started\n",
             ApicId));
@@ -683,33 +721,37 @@ Sse42HvApSelfStart (
   }
 
   //
-  // Bounded wait for the AP to report VMX non-root.  The AP prints its whole
-  // VmxInitialize trace on COM2 first, which is the real cost here.
+  // Bounded handshake for the start itself: the AP runs its whole
+  // VmxInitialize (and prints it on COM2) before it reaches VMLAUNCH, so wait
+  // for SelfStartPhase to be published instead of sleeping.  1 = VMX is up on
+  // the AP and the launch is imminent, 2 = the bring-up failed and the AP is
+  // parked in VMX root.
   //
-  for (Spin = 0; Spin < 200000; Spin++) {
-    if (Context->Flag != 0) {
+  for (Spin = 0; Spin < 400000; Spin++) {
+    if (Ctx->SelfStartPhase != 0) {
       break;
     }
     for (i = 0; i < 1000; i++) {
       CpuPause ();
     }
   }
-
-  if (Context->Flag == 1) {
+  if (Ctx->SelfStartPhase == 1) {
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] AP self-start: CPU%lu (APIC %u) started from the BSP - "
-            "SIPI page 0x%lx vector=0x%lx, INIT-SIPI-SIPI accepted, AP is in "
-            "VMX non-root\n",
+            "[Sse42Hv] AP self-start: CPU%lu (APIC %u) VMX is up - "
+            "SIPI page 0x%lx vector=0x%lx, INIT-SIPI-SIPI accepted, park=%a\n",
             (UINT64)CpuIndex, ApicId, (UINT64)(UINTN)Slot,
-            (UINT64)((UINTN)Slot >> 12)));
+            (UINT64)Ctx->SelfStartVector,
+            (Ctx->SelfStarted && gVmxHostBlock.VmxMiscWaitForSipiHw)
+              ? "WAIT_FOR_SIPI" : "HLT"));
     mApSelfStartPage[CpuIndex] = (UINTN)Slot;
     return EFI_SUCCESS;
   }
 
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] AP self-start: CPU%lu (APIC %u) did not reach VMX non-root "
-          "(flag=%u) - leaving it out of the MP map and the MADT\n",
-          (UINT64)CpuIndex, ApicId, Context->Flag));
+          "(phase=%u flag=%u) - leaving it out of the MP map and the MADT\n",
+          (UINT64)CpuIndex, ApicId, (UINT32)Ctx->SelfStartPhase,
+          Context->Flag));
   return EFI_DEVICE_ERROR;
 }
 
