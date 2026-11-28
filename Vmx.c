@@ -1882,8 +1882,23 @@ VmxSetupVmcsControls (
   //   * PROC_USE_TSC_OFFSETTING (bit 3) is NOT armed here; TSC offsetting
   //     is handled via the MSR bitmap trap path in Batch D (V9).
   //
+  //
+  // CR3-load/store exiting.  The shadow-paging model (and the SIPI AP launch
+  // that now depends on it) intercepts every guest `mov cr3`; on this CPU
+  // class neither exit is mandatory: IA32_VMX_PROCBASED_CTLS allows bits 15
+  // and 16 to be 0, and the readback below shows the hardware accepted exactly
+  // what was requested.  Without the load exiting, a guest `mov cr3` writes the
+  // guest's own page-table base into the live CR3, replacing the identity PDPT
+  // the PG=0 illusion runs on.  Measured on the SIPI AP: `mov cr3,
+  // trampoline_pgd` at 0x9A036 executed natively in 32-bit PAE, the CPU then
+  // walked the long-mode PML4 as a PDPT and triple-faulted.  CR3-store exiting
+  // keeps `mov reg, cr3` reads consistent with the shadow (HandleCrAccess
+  // already implements both directions).
+  //
   ProcCtrls = PROC_USE_MSR_BITMAPS
-            | PROC_USE_IO_BITMAPS;   // use the I/O bitmaps (passthrough except ACPI PM)
+            | PROC_USE_IO_BITMAPS
+            | PROC_CR3_LOAD_EXITING
+            | PROC_CR3_STORE_EXITING;   // use the I/O bitmaps (passthrough except ACPI PM)
   ProcCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS
                                        : MSR_IA32_VMX_PROCBASED_CTLS,
                             ProcCtrls, TrueCtrls);
@@ -1892,9 +1907,13 @@ VmxSetupVmcsControls (
     UINTN  ReadBack = 0;
     if (AsmVmread (VMCS_CTRL_PROCESSOR, &ReadBack) == 0) {
       DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] VMX: procbased ctrls readback=0x%Lx (USE_MSR_BITMAPS bit 28 = %u, ACTIVATE_SECONDARY bit 31 = %u)\n",
+              "[Sse42Hv] VMX: procbased ctrls readback=0x%Lx (USE_MSR_BITMAPS bit 28 = %u, "
+              "CR3-load bit15 = %u, CR3-store bit16 = %u, PAUSE bit27 = %u, ACTIVATE_SECONDARY bit 31 = %u)\n",
               (UINT64)ReadBack,
               (UINT32)((ReadBack >> 28) & 1),
+              (UINT32)((ReadBack >> 15) & 1),
+              (UINT32)((ReadBack >> 16) & 1),
+              (UINT32)((ReadBack >> 27) & 1),
               (UINT32)((ReadBack >> 31) & 1)));
     } else {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMX: procbased ctrls VMREAD failed\n"));
