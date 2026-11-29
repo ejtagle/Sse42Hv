@@ -127,18 +127,18 @@
   # present; _S3 found at runtime, EFI_S3_SAVE_STATE_PROTOCOL installed),
   # so the firmware side is no longer the blocker.
   #
-  # v0.24.1 - DISABLED for first boot.  The S3 path has never been
-  # exercised end-to-end (the boot-script DISPATCH_OPCODE Write still
-  # returns EFI_OUT_OF_RESOURCES - see Docs/S3_ROOT_CAUSE_CORRECTION.md
-  # and download/S3_TEST_REPORT_2026-11-20.md -5).  Until the dispatch
-  # hook is verified to re-arm the hypervisor on a real resume, the
-  # safer default is to REFUSE S3 (the v0.18.0 behaviour): \_S3 is
-  # removed from the ACPI tables and S3-typed PM1a_CNT writes are
-  # dropped by HandleIoInstruction.  The OS simply never offers
-  # suspend-to-RAM, which is strictly better than suspending and
-  # resuming on bare metal where every emulated instruction would #UD.
-  # Flip to TRUE only after a successful end-to-end suspend->resume
-  # cycle under Bochs has been observed.
+  # The flag is TRUE: the PI S3 cycle now passes end to end under
+  # Bochs/OVMF (docs/S3_CYCLE_PASS.md - SLP_EN trap, AP park, BSP VMX off,
+  # suspend, firmware S3 resume, boot-script DISPATCH, S3VmxReArm, the rest
+  # of the script runs as a guest, S3BootScriptDone), and the legacy
+  # wake-chain path covers firmware with no PI S3 stack.  It was FALSE in
+  # v0.24.1 only because the boot-script DISPATCH Write still returned
+  # EFI_OUT_OF_RESOURCES at the time; that defect is fixed.  When neither
+  # mechanism is serviceable at runtime the driver still refuses: the wake
+  # chain disarms itself and Sse42HvAcpiApplyS3Policy removes \_S3, while
+  # HandleIoInstruction drops the SLP_EN write - a refused suspend is
+  # better than resuming on bare metal where every emulated instruction
+  # would #UD.
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|TRUE
 
   #

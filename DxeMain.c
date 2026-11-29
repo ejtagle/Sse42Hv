@@ -37,30 +37,6 @@
 #include "Sipi.h"
 
 //
-// ---------------------------------------------------------------------------
-// DIAGNOSTIC (R12-clobber investigation, 2026-11-20): raw serial dump
-//
-// A tiny, self-contained routine that writes a short tag + up to four
-// 64-bit register values to COM1 (port 0x3F8) using ONLY inline asm with
-// explicit clobbers.  No function-call machinery, no PIC base, no
-// DebugPrintEnabled indirection - so it works regardless of whether
-// R12/R13/RBP/RBX hold caller-saved scratch values, the PIC base, or
-// garbage.  This lets us see the actual register state at two critical
-// points:
-//   (1) immediately before AsmVmlaunch() in VmxLaunchGuestForCpu, and
-//   (2) immediately after AsmVmxLaunchTrampoline() returns in guest
-//       mode (DxeMain) - proving whether the guest actually reaches the
-//       post-launch code, and if so what its callee-saved registers
-//       contain.
-//
-// Output format (one line per call):
-//   TAG r12=0x<hex> r13=0x<hex> rbp=0x<hex> rbx=0x<hex> rip=0x<hex>\n
-//
-// All I/O is via `out` to port 0x3F8 + a polled LSR THR-empty wait
-// (port 0x3FD bit 5), matching the firmware's COM1 config.
-// ---------------------------------------------------------------------------
-//
-//
 // Forward declaration: Sse42HvApTeardownSweep is defined later in this
 // file (H1 v0.25.9 batch) but is referenced from the ExitBootServices
 // callback above its definition.
@@ -70,88 +46,6 @@ EFI_STATUS
 Sse42HvApTeardownSweep (
   UINTN  NumCpus
   );
-
-STATIC
-VOID
-__attribute__((unused))
-Sse42HvDiagDump (
-  CONST CHAR8  *Tag,
-  UINT64       V1,
-  UINT64       V2,
-  UINT64       V3,
-  UINT64       V4,
-  UINT64       V5
-  )
-{
-  //
-  // Tag first (up to 8 chars, NUL-terminated).
-  //
-  for (UINTN i = 0; i < 8 && Tag[i] != 0; i++) {
-    IoWrite8 (0x3F8, (UINT8)Tag[i]);
-    while ((IoRead8 (0x3FD) & 0x20) == 0) {
-      /* wait for THR empty */
-    }
-  }
-  //
-  // Five 64-bit hex values, each prefixed by a label byte passed via the
-  // low byte of V (the caller passes the label as the high byte, but we
-  // keep it simple: just print the bare hex here, separated by spaces).
-  //
-  static CONST CHAR8 *Prefix = " v1=0x";
-  static CONST CHAR8 *Sep    = " v2=0x";
-  static CONST CHAR8 *Sep2   = " v3=0x";
-  static CONST CHAR8 *Sep3   = " v4=0x";
-  static CONST CHAR8 *Sep4   = " v5=0x";
-  static CONST CHAR8 *Nl     = "\r\n";
-  CONST CHAR8        *Ps[5]  = { Prefix, Sep, Sep2, Sep3, Sep4 };
-  UINT64              Vs[5];
-  Vs[0] = V1;  Vs[1] = V2;  Vs[2] = V3;  Vs[3] = V4;  Vs[4] = V5;
-
-  for (UINTN i = 0; i < 5; i++) {
-    for (UINTN j = 0; j < 5; j++) {
-      IoWrite8 (0x3F8, (UINT8)Ps[i][j]);
-      while ((IoRead8 (0x3FD) & 0x20) == 0) {
-      }
-    }
-    for (INTN shift = 60; shift >= 0; shift -= 4) {
-      UINT8  Nibble = (UINT8)((Vs[i] >> shift) & 0xF);
-      UINT8  Char   = (UINT8)(Nibble < 10 ? '0' + Nibble : 'a' + Nibble - 10);
-      IoWrite8 (0x3F8, Char);
-      while ((IoRead8 (0x3FD) & 0x20) == 0) {
-      }
-    }
-  }
-  for (UINTN i = 0; i < 2; i++) {
-    IoWrite8 (0x3F8, (UINT8)Nl[i]);
-    while ((IoRead8 (0x3FD) & 0x20) == 0) {
-    }
-  }
-}
-
-//
-// Companion: capture R12/R13/RBP/RBX/RIP via inline asm (no C function
-// call machinery touches these before we read them) and dump to COM1.
-// RIP is read via `lea 1f(%rip), %reg; 1:` so the value is the address
-// just after the inline-asm block - i.e. the next C instruction.
-//
-#define SSE42HV_DIAG_DUMP(Tag)                                          \
-  do {                                                                  \
-    UINT64  DiagR12, DiagR13, DiagRbp, DiagRbx, DiagRip;                \
-    asm volatile (                                                      \
-      "movq %%r12, %0\n\t"                                              \
-      "movq %%r13, %1\n\t"                                              \
-      "movq %%rbp, %2\n\t"                                              \
-      "movq %%rbx, %3\n\t"                                              \
-      "leaq 1f(%%rip), %%rax\n\t"                                       \
-      "movq %%rax, %4\n\t"                                              \
-      "1:\n\t"                                                          \
-      : "=m"(DiagR12), "=m"(DiagR13), "=m"(DiagRbp),                   \
-        "=m"(DiagRbx), "=m"(DiagRip)                                    \
-      : /* no inputs */                                                 \
-      : "rax", "memory"                                                 \
-      );                                                                \
-    Sse42HvDiagDump (Tag, DiagR12, DiagR13, DiagRbp, DiagRbx, DiagRip); \
-  } while (0)
 
 //
 // Protocol GUID shared with the package's .dec file.
