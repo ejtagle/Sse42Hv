@@ -27,7 +27,7 @@
          and the wake-vector jump then happen INSIDE non-root, so the
          OS wakes under the hypervisor,
       3. INIT-SIPI-SIPIs every AP to a real-mode park stub in a
-         reserved page below 64KB.  The stub VMXONs the AP and
+         reserved page below 1 MiB.  The stub VMXONs the AP and
          VMLAUNCHes its park VMCS - a 16-bit compatibility-mode guest
          whose only code is "set flag; hlt".  The OS's own later
          INIT-SIPI-SIPI therefore exits into the existing
@@ -38,11 +38,13 @@
   machine genuinely suspends.  When NOT armed (no save-state protocol,
   low-page allocation failed, ...), the v0.18.0 refusal stands.
 
-  Why the park stub lives below 64KB: a SIPI vector V starts the AP in
-  real mode at CS.base = V*0x100, so with an 8-bit vector the stub
-  must live below 0x10000.  The page is allocated at driver entry as
-  EfiReservedMemoryType (the OS can never use or move it) and its
-  content survives S3 via self-refresh.
+  Why the park stub lives below 1 MiB: a SIPI vector V starts the AP in
+  real mode at CS.base = V<<12, so an 8-bit vector reaches any 4 KiB page
+  in the first MiB (0x00000-0xFF000) - the first 64 KiB is only the
+  selector<<4 window, not the reach of the vector.  Clover/SeaBIOS also
+  has no free page left below 64 KiB at driver entry (measured).  The
+  page is allocated at driver entry as EfiReservedMemoryType (the OS can
+  never use or move it) and its content survives S3 via self-refresh.
 
   Copyright (c) 2024, Z.ai. All rights reserved.
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -101,7 +103,7 @@ S3FindFadt (
 
 //
 // ---------------------------------------------------------------------------
-// Park-slot layout (256 bytes per AP, inside one reserved page <64KB).
+// Park-slot layout (256 bytes per AP, inside one reserved page <1 MiB).
 // The stub code is position-independent: it addresses its parameters at
 // fixed offsets within its own 256-byte slot (real mode, DS=CS), so the
 // same template is copied into every slot with only the two physical
@@ -113,6 +115,9 @@ S3FindFadt (
 #define PARK_SLOT_VMXON_OFF    0x40    // qword: VMXON region physical address
 #define PARK_SLOT_VMCS_OFF     0x48    // qword: park VMCS physical address
 #define PARK_SLOT_FLAG_OFF     0x50    // byte: set to 1 by the park guest
+#define PARK_SLOT_CR0_OFF      0x54    // dword: CR0 the stub loads (PE|PG|NE|...)
+#define PARK_SLOT_CR3_OFF      0x58    // dword: identity PML4 the stub loads
+#define PARK_SLOT_CR4_OFF      0x5C    // dword: CR4 the stub loads (PAE|VMXE|SSE)
 #define PARK_SLOT_GUEST_OFF    0x60    // 16-bit protected-mode park code
 #define PARK_SLOT_RSP_OFF      0xE0    // guest RSP (park code uses no stack)
 
@@ -138,13 +143,38 @@ STATIC CONST UINT8  mParkGuestCode[] = {
 
 //
 // ---------------------------------------------------------------------------
-// Park stub: real-mode template copied to slot+0x00.  Runs on an AP
-// right after our SIPI (CS.base = slot address, DS = CS).  VMXON and
-// VMLAUNCH are legal in real mode at CPL 0.
+// Park stub: 16-bit template copied to slot+0x00.  Runs on an AP right after
+// our SIPI (CS.base = slot page, DS = CS).
+//
+// It must be self-sufficient from a COLD CPU RESET.  The S3 resume resets every
+// CPU: the AP comes back in WAIT_FOR_SIPI with IA32_FEATURE_CONTROL cleared,
+// CR4 = 0 and CR0.PG = 0.  An earlier version assumed the pre-sleep VMX
+// environment survived (it just set CR4.VMXE and executed VMXON), which only
+// ever worked while the AP had not really been reset.  Measured on the 2-CPU
+// Clover cycle: the AP was reset ("cpu hardware reset" / "Halting until SIPI"),
+// so the stub now rebuilds everything VMXON needs:
+//
+//   1. lock IA32_FEATURE_CONTROL with VMX-outside-SMX (SDM: VMXON #GP when it
+//      is not locked; CR4.VMXE is written only afterwards for the same reason),
+//   2. CR4 = PAE + VMXE (+ OSFXSR/OSXMMEXCPT for the VM-exit trampoline),
+//   3. CR3 = the host block's identity PML4 (reserved memory that survives S3),
+//      EFER.LME = 1, then CR0 = PE|PG|NE|ET|CD|NW.  EFER.LMA is SHARED with the
+//      guest on this CPU (the VMCS IA32_EFER guest field is unsupported: the
+//      "VMWRITE field=0x2806" VMfail is the driver probing exactly that), and
+//      the park VMCS is built with the IA-32e VM-entry control set, so the CPU
+//      must be in IA-32e mode before VMLAUNCH.  With CS.D=0/L=0 that is 16-bit
+//      compatibility mode, and the cached real-mode CS/DS descriptors keep
+//      executing at CS.base = slot page without needing a GDT.
+//
+//   4. VMXON / VMPTRLD / VMLAUNCH the park VMCS - legal at CPL 0, and VMX
+//      instructions do not care about 16-bit vs 64-bit code segments.
 //
 // VMX instruction error reporting: success clears CF and ZF; VMfailValid
 // sets ZF, VMfailInvalid sets CF - so 'jz'/'jc' branch to the failure
 // halt on any failure.
+//
+// The three values in 1-4 are NOT hardcoded: S3BuildParkSlots computes them
+// from IA32_VMX_CR0/CR4_FIXED0/1 and the host PML4, so they follow the CPU.
 // ---------------------------------------------------------------------------
 //
 
@@ -165,9 +195,28 @@ __asm__ (
   "  inb  $0x92, %al\n"
   "  orb  $0x02, %al\n"
   "  outb %al, $0x92\n"
-  "  movl %cr4, %eax\n"
-  "  orl  $0x2000, %eax\n"
+  //
+  // IA32_FEATURE_CONTROL (0x3A): lock (bit 0) + VMX outside SMX (bit 2).
+  //
+  "  movl $0x3A, %ecx\n"
+  "  rdmsr\n"
+  "  orl  $0x5, %eax\n"
+  "  wrmsr\n"
+  //
+  // CR4 (PAE + VMXE + SSE state), CR3 (identity PML4), EFER.LME, CR0
+  // (PE|PG|...).  The order is the proven one from the wake stub: PAE before
+  // paging, LME before PG (that is when IA-32e mode is entered).
+  //
+  "  movl 0x5C, %eax\n"        // CR4
   "  movl %eax, %cr4\n"
+  "  movl 0x58, %eax\n"        // CR3 = identity PML4
+  "  movl %eax, %cr3\n"
+  "  movl $0xC0000080, %ecx\n"
+  "  rdmsr\n"
+  "  orl  $0x100, %eax\n"      // EFER.LME
+  "  wrmsr\n"
+  "  movl 0x54, %eax\n"        // CR0 (PE|PG|NE|ET|CD|NW)
+  "  movl %eax, %cr0\n"
   "  vmxon 0x40\n"             // DS:0x40 = VMXON region phys (64-bit)
   "  jz   1f\n"
   "  jc   1f\n"
@@ -1610,6 +1659,140 @@ S3WakeChainPublish (
 }
 
 /**
+  Bring every AP back under the hypervisor after the S3 reset and leave it in
+  the cold-boot park state.
+
+  The S3 reset resets EVERY CPU (Bochs: "cpu hardware reset ... Halting until
+  SIPI" for each AP).  The AP therefore comes back with VMX off, its
+  IA32_FEATURE_CONTROL cleared and paging off, while the in-RAM launch state
+  still says "launched" (ApState == 3) from before the sleep.  That stale state
+  is what makes the OS's own later SIPI a no-op: HandleSipi() returns early on
+  ApState == 3, so the CPU never comes back and the resume stalls waiting for
+  it.  Rebuilding the cold-boot shape (ApState 0, SipiPark, WaitForSipi) makes
+  the OS's INIT-SIPI-SIPI take exactly the path it takes on a cold boot:
+  HandleInit keeps the park, HandleSipi launches the trampoline.
+
+  The AP is started into its park stub (INIT first; the SIPI fallback is the
+  one that does the work, because an AP in WAIT_FOR_SIPI does not take an INIT
+  exit).  The stub rebuilds the whole VMX environment from the reset state and
+  leaves the AP halted inside VMX non-root.
+
+  Runs in VMX root from the relocated image, after the platform reset: raw LAPIC
+  MMIO only, no boot services.
+
+  @param[in] ApicBase  Local APIC MMIO base (0 if unknown - APs are skipped).
+  @param[in] NumCpus   CPU count (APs are indices 1..NumCpus-1).
+  @param[in] Phase     Log tag: "S3 resume" or "S3 WAKE".
+
+  @return Number of APs that reported the park flag.
+**/
+STATIC
+UINTN
+S3ReArmApsForOs (
+  IN UINTN        ApicBase,
+  IN UINTN        NumCpus,
+  IN CONST CHAR8  *Phase
+  )
+{
+  UINTN  i;
+  UINTN  Parked = 0;
+  UINTN  Spin;
+
+  if (ApicBase == 0) {
+    return 0;
+  }
+
+  //
+  // The reset cleared the LAPIC's software-enable bit; INIT/SIPI delivery via
+  // the ICR still needs it.
+  //
+  MmioOr32 (ApicBase + LAPIC_SVR_OFF, 0x100);
+
+  for (i = 1; i < NumCpus && i < SSE42HV_MAX_VCPU; i++) {
+    volatile UINT8  *Flag;
+
+    if (gVmxContext[i].ParkSlotAddr == 0 || gVmxContext[i].ParkVmcsPhys == 0) {
+      continue;
+    }
+    Flag = (gVmxContext[i].ParkFlagAddr != 0)
+             ? (volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr
+             : NULL;
+
+    //
+    // Cold-boot park shape, BEFORE the INIT: a SIPI starts this CPU, the
+    // OS's INIT only keeps the park, and no stale launch may suppress it.
+    //
+    gVmxContext[i].ApState       = 0;
+    gVmxContext[i].SipiPark      = TRUE;
+    gVmxContext[i].WaitForSipi   = TRUE;
+    gVmxContext[i].ParkRequested = TRUE;
+    if (Flag != NULL) {
+      *Flag = 0;
+    }
+
+    if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId, IPI_INIT)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] %a: INIT IPI to AP%lu (APIC %u) stuck\n",
+              Phase, (UINT64)i, gVmxContext[i].ApicId));
+      continue;
+    }
+
+    //
+    // Poll briefly for the INIT-exit park.  If it succeeded, skip the SIPIs
+    // (the interpreter cannot run the 0F-prefixed park stub).
+    //
+    if (Flag != NULL) {
+      for (Spin = 0; Spin < 1000000; Spin++) {
+        if (*Flag != 0) {
+          break;
+        }
+      }
+      if (*Flag != 0) {
+        Parked++;
+        continue;
+      }
+    }
+
+    //
+    // Fallback (the normal one after a real reset): SIPI the AP into its park
+    // slot; the stub re-creates the VMX environment and the park guest sets
+    // the flag right before its first HLT.
+    //
+    if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
+                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12)) ||
+        !LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
+                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12))) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] %a: SIPI to AP%lu (APIC %u) stuck\n",
+              Phase, (UINT64)i, gVmxContext[i].ApicId));
+      continue;
+    }
+
+    if (Flag == NULL) {
+      continue;
+    }
+    for (Spin = 0; Spin < 40000000; Spin++) {
+      if (*Flag != 0) {
+        Parked++;
+        break;
+      }
+    }
+    if (Spin >= 40000000) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] %a: AP%lu (APIC %u) did not park\n",
+              Phase, (UINT64)i, gVmxContext[i].ApicId));
+    }
+  }
+
+  if (NumCpus > 1) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] %a: %lu/%lu AP(s) parked under the hypervisor\n",
+            Phase, (UINT64)Parked, (UINT64)(NumCpus - 1)));
+  }
+  return Parked;
+}
+
+/**
   Build the VM86 guest state for the OS's 32-bit real-mode wake vector.
 
   This is the "fourth guest mode" of the design (section 5.7): the guest enters
@@ -1818,6 +2001,7 @@ S3WakeChainEntry (
   UINT64            FeatureCtl;
   UINT32            Vector;
   UINT32            Err;
+  UINTN             ApicBase;
   EFI_STATUS        Status;
 
   //
@@ -1852,6 +2036,29 @@ S3WakeChainEntry (
           *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0),
           *(volatile UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4),
           *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CPUCOUNT)));
+
+  //
+  // DIAGNOSTIC: what the AP park machinery looks like after the reset.  The
+  // flag is set by the parked AP itself (INIT-exit park, or the park guest
+  // after the SIPI fallback), and the state it is in is what decides whether
+  // the OS's own INIT-SIPI-SIPI can bring that CPU back under the hypervisor
+  // after the resume.  Read-only: nothing here touches the AP.
+  //
+  {
+    UINTN  Ap;
+
+    for (Ap = 1; Ap < Ctx->S3NumCpus && Ap < SSE42HV_MAX_VCPU; Ap++) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] S3 WAKE: AP%lu park slot=0x%lx flag=0x%lx vmcs=0x%lx "
+              "flag_value=%u\n",
+              (UINT64)Ap, (UINT64)gVmxContext[Ap].ParkSlotAddr,
+              (UINT64)gVmxContext[Ap].ParkFlagAddr,
+              gVmxContext[Ap].ParkVmcsPhys,
+              (UINT32)((gVmxContext[Ap].ParkFlagAddr != 0)
+                         ? *(volatile UINT8 *)(UINTN)gVmxContext[Ap].ParkFlagAddr
+                         : 0xFF)));
+    }
+  }
 
   //
   // IA32_FEATURE_CONTROL: the S3 CPU reset clears it on this emulator.  If it is
@@ -1895,6 +2102,19 @@ S3WakeChainEntry (
   }
 
   //
+  // The S3 reset put every AP back in WAIT_FOR_SIPI with VMX off.  Bring them
+  // under the hypervisor now, BEFORE the OS wake vector runs and before the
+  // OS's own INIT-SIPI-SIPI: S3ReArmApsForOs restarts each AP into its park
+  // stub (which rebuilds VMX from the reset state) and leaves it in the
+  // cold-boot park shape, so the OS's later INIT-SIPI-SIPI goes through
+  // HandleInit/HandleSipi and launches the trampoline exactly like a cold boot.
+  // Without this the guest resumes with only the BSP: the OS's SIPI is a no-op
+  // on a stale ApState == 3 and never starts CPU1.
+  //
+  ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
+  (VOID)S3ReArmApsForOs (ApicBase, Ctx->S3NumCpus, "S3 WAKE");
+
+  //
   // Build the OS wake guest.  Deliberately NOT AsmVmxLaunchTrampoline(): that
   // captures THIS function's RIP/RSP/RFLAGS as the guest state, which is the
   // opposite of what is wanted here - the guest is the OS's vector, in the OS's
@@ -1930,6 +2150,268 @@ S3WakeChainEntry (
 }
 
 // ---------------------------------------------------------------------------
+// S3BuildParkSlots - allocate the below-1 MiB park page and build one park
+// slot + one park VMCS per AP.
+//
+// Shared by BOTH S3 arming paths:
+//   * the PI path (S3ResumeInit, boot-script dispatch re-arm) - unchanged;
+//   * the LEGACY wake-chain path (no EFI_S3_SAVE_STATE_PROTOCOL).  That branch
+//     used to return before this allocation, so S3PerformArmedSleep found every
+//     ParkSlotAddr == 0, skipped every AP ("S3 entry: 0/1 AP(s) parked") and a
+//     2-CPU legacy resume came back with only the BSP alive.  The park
+//     machinery is the same on both paths: an AP parked here (INIT-exit park,
+//     or the SIPI fallback into the park stub) is in exactly the state the
+//     resume side restarts from.
+//
+// Preconditions: the per-CPU gVmxContext exists (VmxHostPrepare), VMX is
+// initialised on the BSP (VmxInitialize ran at driver entry), the BSP VMCS is
+// still CLEAR (the BSP launch has not happened) and every AP's VMXON region is
+// built (firmware APs or self-started CPUs ran VmxInitializeForCpu).
+//
+// @param[in]  MpServices  EFI_MP_SERVICES, for the firmware APIC IDs.
+// @param[in]  NumCpus      CPU count (APs are indices 1..NumCpus-1).
+// @param[out] PageOut     The park page (physical == virtual, < 1 MiB).
+//
+// @retval EFI_SUCCESS  every AP has a park slot and a park VMCS.
+// @retval EFI_*        nothing was armed; the caller decides what to do.
+// ---------------------------------------------------------------------------
+STATIC
+EFI_STATUS
+S3BuildParkSlots (
+  IN  EFI_MP_SERVICES_PROTOCOL  *MpServices,
+  IN  UINTN                      NumCpus,
+  OUT EFI_PHYSICAL_ADDRESS      *PageOut
+  )
+{
+  EFI_STATUS            Status;
+  EFI_PHYSICAL_ADDRESS  LowPage;
+  UINT8                *Slot;
+  UINTN                 i;
+  UINTN                 ApCount;
+  UINT32                Err;
+  UINT64                Cr0Fixed0;
+  UINT64                Cr0Fixed1;
+  UINT64                Cr4Fixed0;
+  UINT64                Cr4Fixed1;
+  UINT32                SlotCr0;
+  UINT32                SlotCr4;
+
+  if (PageOut != NULL) {
+    *PageOut = 0;
+  }
+
+  //
+  // The park page: one page below 1 MiB, reserved so the OS can never reuse it.
+  //
+  // The SIPI vector is an 8-bit (vector << 12) page number, so it reaches the
+  // whole first MiB (vectors 0x00-0xFF -> 0x00000-0xFF000) - it is NOT limited
+  // to the first 64 KiB, which is only the selector<<4 mental model.  Clover /
+  // SeaBIOS has no free page below 64 KiB at driver entry (measured:
+  // AllocateMaxAddress 0xFFFF returns EFI_OUT_OF_RESOURCES, which is how the
+  // 2-CPU legacy cycle got "armed WITHOUT park slots"), while the wake page
+  // below 1 MiB is routinely available (0x83000 in the same run).  Allocate in
+  // the range the SIPI can actually reach and validate identity mapping: the
+  // park stub runs in real mode at physical == linear.
+  //
+  // NOTE: 256-byte slot per AP, up to 15 APs, all inside this one page.  With
+  // more than one AP the SIPI vector (page >> 12) starts every AP at the page
+  // base, i.e. at AP1's slot; that is the pre-existing multi-AP layout.  Only
+  // AP1 has ever been exercised (2-CPU platforms), and every AP slot it does
+  // not own is still allocated so a future SIPI-per-page layout can use them.
+  //
+  ApCount = NumCpus - 1;
+  if (ApCount > 15) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] S3: %lu APs exceed the 15 park slots - capping, "
+            "S3 stays disarmed\n", (UINT64)ApCount));
+    return EFI_UNSUPPORTED;
+  }
+
+  LowPage = 0xFFFFF;                 // AllocateMaxAddress: highest page <= 1MB
+  Status  = gBS->AllocatePages (
+                   AllocateMaxAddress,
+                   EfiReservedMemoryType,
+                   1,
+                   &LowPage
+                   );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] S3: no free page below 1MB for the park stubs "
+            "(%r) - S3 stays REFUSED\n", Status));
+    return Status;
+  }
+  if ((LowPage & 0xFFF) != 0 ||
+      ((UINTN)LowPage + SIZE_4KB) > 0x100000 ||
+      (VmxHostVaToPa ((VOID *)(UINTN)LowPage) != (UINT64)LowPage)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: park page 0x%lx unusable (must be 4 KiB aligned, "
+            "SIPI-reachable and identity mapped; phys 0x%lx)\n",
+            (UINT64)LowPage, VmxHostVaToPa ((VOID *)(UINTN)LowPage)));
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // APIC IDs (initial xAPIC ID, the same key VmxInitApicIdMap uses).  Never
+  // overwrite an ID DxeMain already published (firmware CPUs and self-started
+  // CPUs, the latter from the MADT): GetProcessorInfo() fails for a
+  // self-started CPU, so the old "index as fallback" assignment replaced a
+  // correct MADT ID with a bogus one.  The same rule as the wake-chain loop
+  // in S3ResumeInit, and 0 is the same sentinel.
+  //
+  for (i = 0; i < NumCpus; i++) {
+    EFI_PROCESSOR_INFORMATION  Info;
+
+    gVmxContext[i].Present = TRUE;
+    if (MpServices != NULL &&
+        !EFI_ERROR (MpServices->GetProcessorInfo (MpServices, i, &Info))) {
+      gVmxContext[i].ApicId = (UINT32)Info.ProcessorId;
+    } else if (gVmxContext[i].ApicId == 0) {
+      gVmxContext[i].ApicId = (UINT32)i;    // fallback: index as APIC ID
+    }
+  }
+
+  //
+  // The park stub has to re-create the whole VMX environment from a cold CPU
+  // reset (see the template above), so compute the CR0/CR4 it loads from the
+  // CPU's own VMX capability MSRs and point its CR3 at the host block's
+  // identity PML4 (reserved memory that survives S3).  These are the same
+  // fixed-bit rules the wake stub's 16-bit stage uses.
+  //
+  Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
+  Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+  SlotCr0 = (UINT32)((Cr0Fixed0 | CR0_PE | CR0_PG | BIT5 /*NE*/ | BIT4 /*ET*/ |
+                      BIT30 /*CD*/ | BIT29 /*NW*/) & Cr0Fixed1);
+  SlotCr4 = (UINT32)(((Cr4Fixed0 & ~(UINT64)CR4_VMXE) | BIT5 /*PAE*/ |
+                      CR4_OSFXSR | BIT10 /*OSXMMEXCPT*/) & Cr4Fixed1);
+  if (gVmxHostBlock.Pml4Phys == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: no host identity PML4 - the park stub cannot "
+            "rebuild the post-reset paging environment; APs will not park\n"));
+  }
+
+  //
+  // Build one park slot + one park VMCS per AP.  The park VMCS is a
+  // full clone of the AP's VMCS (host state, controls, shared bitmaps)
+  // with the 16-bit park guest state.  We VMPTRLD it on the BSP (it is
+  // fresh from the arena, hence CLEAR), fill it, VMCLEAR it (back to
+  // CLEAR for the stub's VMPTRLD+VMLAUNCH at resume), and VMPTRLD the
+  // BSP's own VMCS back (still CLEAR: the BSP launch has not happened
+  // yet - S3ResumeInit runs before VmxLaunchGuest).
+  //
+  //
+  // Every step below issues VMX instructions (VMPTRLD/VMCLEAR), which are only
+  // defined inside VMX operation.  If VMXON has not run on this CPU yet the
+  // VMPTRLD would raise #UD and kill the boot: skip the build in that case.
+  // The APs are then not parked, which is acceptable because the S3 transition
+  // resets every CPU, and far better than a crash.
+  //
+  if (!gVmxContext[0].VmxOn) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] S3: park VMCS build skipped - VMX not armed yet "
+            "(deferred VMXON); APs will not be parked at S3 entry\n"));
+  } else
+  for (i = 1; i < NumCpus; i++) {
+    VOID  *ParkVmcs;
+    UINTN  ParkVmcsPhys;
+
+    Slot = (UINT8 *)(UINTN)LowPage + (i - 1) * PARK_SLOT_SIZE;
+
+    //
+    // Slot content: stub template + patched pointers + park guest code.
+    //
+    SetMem (Slot, PARK_SLOT_SIZE, 0);
+    CopyMem (Slot + PARK_SLOT_CODE_OFF, S3ParkStubTemplate,
+             (UINTN)S3ParkStubTemplateEnd - (UINTN)S3ParkStubTemplate);
+    *(UINT64 *)(Slot + PARK_SLOT_VMXON_OFF) = gVmxContext[i].VmxonRegionPhys;
+    *(UINT64 *)(Slot + PARK_SLOT_VMCS_OFF) = 0;        // patched below
+    *(UINT32 *)(Slot + PARK_SLOT_CR0_OFF)  = SlotCr0;
+    *(UINT32 *)(Slot + PARK_SLOT_CR3_OFF)  = (UINT32)gVmxHostBlock.Pml4Phys;
+    *(UINT32 *)(Slot + PARK_SLOT_CR4_OFF)  = SlotCr4;
+    CopyMem (Slot + PARK_SLOT_GUEST_OFF, mParkGuestCode, sizeof (mParkGuestCode));
+
+    ParkVmcs = VmxHostAllocPages (1);
+    if (ParkVmcs == NULL) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: park VMCS arena exhausted (AP %lu)\n",
+              (UINT64)i));
+      return EFI_OUT_OF_RESOURCES;
+    }
+
+    //
+    // VMPTRLD requires the VMCS revision identifier in the first dword of the
+    // region, and the arena hands back zeroed pages.  Without this the park
+    // build fails with "VMPTRLD park VMCS err=2" (VMfailValid).  Also use the
+    // translated physical address: VMX instructions take physical addresses.
+    //
+    *(volatile UINT32 *)ParkVmcs =
+      (UINT32)(AsmReadMsr64 (MSR_IA32_VMX_BASIC) & 0x7FFFFFFF);
+    ParkVmcsPhys = VmxHostVaToPa (ParkVmcs);
+
+    Err = AsmVmptrld ((UINT64)ParkVmcsPhys);
+    if (Err != 0) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMPTRLD park VMCS err=%u\n", Err));
+      return EFI_DEVICE_ERROR;
+    }
+
+    Status = VmxSetupVmcsHost (&gVmxContext[i]);
+    if (EFI_ERROR (Status)) {
+      break;
+    }
+    Status = VmxSetupVmcsControls (&gVmxContext[i]);
+    if (EFI_ERROR (Status)) {
+      break;
+    }
+    Status = VmxSetupVmcsParkGuest (&gVmxContext[i], (UINTN)Slot);
+    if (EFI_ERROR (Status)) {
+      break;
+    }
+
+    Err = AsmVmclear ((UINT64)ParkVmcsPhys);
+    if (Err != 0) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMCLEAR park VMCS err=%u\n", Err));
+      return EFI_DEVICE_ERROR;
+    }
+
+    //
+    // Back to the BSP's own (still-CLEAR) VMCS and record the slot.
+    //
+    Err = AsmVmptrld (gVmxContext[0].VmcsPhys);
+    if (Err != 0) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMPTRLD BSP VMCS back err=%u\n", Err));
+      return EFI_DEVICE_ERROR;
+    }
+
+    *(UINT64 *)(Slot + PARK_SLOT_VMCS_OFF) = (UINT64)ParkVmcsPhys;
+
+    gVmxContext[i].ParkVmcsPhys  = (UINT64)ParkVmcsPhys;
+    gVmxContext[i].ParkSlotAddr  = (UINT32)(UINTN)Slot;
+    gVmxContext[i].ParkFlagAddr  = (UINT32)(UINTN)(Slot + PARK_SLOT_FLAG_OFF);
+    //
+    // NOTE: S3Armed is deliberately NOT set here - the caller sets it only
+    // once the whole arming (dispatch hook or wake-chain publish) exists.
+    // A mid-loop failure must not leave a half-armed state where the entry
+    // path lets the machine sleep but nothing re-arms it on resume.
+    //
+  }
+
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: park VMCS setup failed: %r\n", Status));
+    return Status;
+  }
+
+  if (PageOut != NULL) {
+    *PageOut = LowPage;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 park: page 0x%lx, %lu AP slot(s)%a\n",
+          (UINT64)LowPage, (UINT64)ApCount,
+          (ApCount != 0) ? " - S3PerformArmedSleep can now park every AP" : ""));
+  return EFI_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
 // S3ResumeInit: called from DxeMain AFTER AP bring-up (the per-CPU
 // contexts exist and MP services can report APIC IDs) and BEFORE the
 // BSP's VmxLaunchGuest (the BSP VMCS must still be in the CLEAR state
@@ -1945,11 +2427,9 @@ S3ResumeInit (
 {
   EFI_STATUS                Status;
   EFI_S3_SAVE_STATE_PROTOCOL  *S3SaveState;
-  EFI_PHYSICAL_ADDRESS      LowPage;
-  UINT8                    *Slot;
+  EFI_PHYSICAL_ADDRESS      ParkPage;
   UINTN                     i;
   UINTN                     ApCount;
-  UINT32                    Err;
   EFI_PROCESSOR_INFORMATION Info2;
 
   if (NumCpus < 1 || NumCpus > SSE42HV_MAX_VCPU) {
@@ -2027,6 +2507,24 @@ S3ResumeInit (
               "REFUSED and \\_S3 is removed\n", Status));
       return Status;
     }
+    //
+    // Park slots are needed on THIS path too, not only on the PI path: without
+    // them S3PerformArmedSleep skips every AP (ParkSlotAddr == 0) and a 2-CPU
+    // legacy resume comes back with only the BSP alive.  This was the measured
+    // "S3 ENTRY: parking 1 AP(s)" / "S3 entry: 0/1 AP(s) parked" gap.
+    //
+    // A failure here does NOT disarm S3: the BSP half of the wake chain is
+    // independent and a 1-CPU platform is unaffected, so the right trade is to
+    // log loudly and keep the (proven) BSP path rather than remove \_S3 for
+    // every legacy platform because its park page could not be allocated.
+    //
+    Status = S3BuildParkSlots (MpServices, NumCpus, NULL);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: wake chain armed WITHOUT park slots (%r) - APs "
+              "will not be parked at S3 entry, so a 2-CPU legacy resume will "
+              "come back with only the BSP alive\n", Status));
+    }
     for (i = 0; i < NumCpus; i++) {
       gVmxContext[i].S3WakeChain      = TRUE;
       gVmxContext[i].S3Armed          = TRUE;
@@ -2066,157 +2564,15 @@ S3ResumeInit (
   }
 
   //
-  // The park page: one page below 64KB (SIPI vectors can only reach
-  // 0x00000-0xFF00), reserved so the OS can never reuse it.  256-byte
-  // slot per AP, up to 15 APs.
+  // Park page + one park slot/park VMCS per AP (shared with the legacy
+  // wake-chain path - see S3BuildParkSlots).  On THIS path a failure still
+  // disarms S3 exactly as before: the PI resume is only safe when every AP can
+  // be parked, because the boot-script dispatch cannot run before the OS owns
+  // the machine and a half-armed state would resume on bare metal.
   //
   ApCount = NumCpus - 1;
-  if (ApCount > 15) {
-    DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: %lu APs exceed the 15 park slots - capping, "
-            "S3 stays disarmed\n", (UINT64)ApCount));
-    return EFI_UNSUPPORTED;
-  }
-
-  LowPage = 0xFFFF;                  // AllocateMaxAddress: highest page <= 64KB
-  Status  = gBS->AllocatePages (
-                   AllocateMaxAddress,
-                   EfiReservedMemoryType,
-                   1,
-                   &LowPage
-                   );
+  Status  = S3BuildParkSlots (MpServices, NumCpus, &ParkPage);
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: no free page below 64KB for the park stubs "
-            "(%r) - S3 stays REFUSED\n", Status));
-    return Status;
-  }
-
-  //
-  // APIC IDs (initial xAPIC ID, the same key VmxInitApicIdMap uses).  Never
-  // overwrite an ID DxeMain already published (firmware CPUs and self-started
-  // CPUs, the latter from the MADT): GetProcessorInfo() fails for a
-  // self-started CPU, so the old "index as fallback" assignment replaced a
-  // correct MADT ID with a bogus one.  The same rule as the wake-chain loop
-  // above, and 0 is the same sentinel.
-  //
-  for (i = 0; i < NumCpus; i++) {
-    EFI_PROCESSOR_INFORMATION  Info;
-
-    gVmxContext[i].Present = TRUE;
-    if (MpServices != NULL &&
-        !EFI_ERROR (MpServices->GetProcessorInfo (MpServices, i, &Info))) {
-      gVmxContext[i].ApicId = (UINT32)Info.ProcessorId;
-    } else if (gVmxContext[i].ApicId == 0) {
-      gVmxContext[i].ApicId = (UINT32)i;    // fallback: index as APIC ID
-    }
-  }
-
-  //
-  // Build one park slot + one park VMCS per AP.  The park VMCS is a
-  // full clone of the AP's VMCS (host state, controls, shared bitmaps)
-  // with the 16-bit park guest state.  We VMPTRLD it on the BSP (it is
-  // fresh from the arena, hence CLEAR), fill it, VMCLEAR it (back to
-  // CLEAR for the stub's VMPTRLD+VMLAUNCH at resume), and VMPTRLD the
-  // BSP's own VMCS back (still CLEAR: the BSP launch has not happened
-  // yet - S3ResumeInit runs before VmxLaunchGuest).
-  //
-  //
-  // Every step below issues VMX instructions (VMPTRLD/VMCLEAR), which are only
-  // defined inside VMX operation.  With PcdSse42HvDeferVmxonToExitBootServices =
-  // TRUE (the production configuration) VMXON has not run when this function
-  // executes at driver entry, and VMPTRLD then raises #UD and kills the boot.
-  // Skip the build in that case: the APs are not parked, which is acceptable
-  // because the S3 transition resets every CPU, and far better than a crash.
-  //
-  if (!gVmxContext[0].VmxOn) {
-    DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: park VMCS build skipped - VMX not armed yet "
-            "(deferred VMXON); APs will not be parked at S3 entry\n"));
-  } else
-  for (i = 1; i < NumCpus; i++) {
-    VOID  *ParkVmcs;
-    UINTN  ParkVmcsPhys;
-
-    Slot = (UINT8 *)(UINTN)LowPage + (i - 1) * PARK_SLOT_SIZE;
-
-    //
-    // Slot content: stub template + patched pointers + park guest code.
-    //
-    SetMem (Slot, PARK_SLOT_SIZE, 0);
-    CopyMem (Slot + PARK_SLOT_CODE_OFF, S3ParkStubTemplate,
-             (UINTN)S3ParkStubTemplateEnd - (UINTN)S3ParkStubTemplate);
-    *(UINT64 *)(Slot + PARK_SLOT_VMXON_OFF) = gVmxContext[i].VmxonRegionPhys;
-    *(UINT64 *)(Slot + PARK_SLOT_VMCS_OFF) = 0;        // patched below
-    CopyMem (Slot + PARK_SLOT_GUEST_OFF, mParkGuestCode, sizeof (mParkGuestCode));
-
-    ParkVmcs = VmxHostAllocPages (1);
-    if (ParkVmcs == NULL) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] S3: park VMCS arena exhausted (AP %lu)\n",
-              (UINT64)i));
-      return EFI_OUT_OF_RESOURCES;
-    }
-
-    //
-    // VMPTRLD requires the VMCS revision identifier in the first dword of the
-    // region, and the arena hands back zeroed pages.  Without this the park
-    // build fails with "VMPTRLD park VMCS err=2" (VMfailValid).  Also use the
-    // translated physical address: VMX instructions take physical addresses.
-    //
-    *(volatile UINT32 *)ParkVmcs =
-      (UINT32)(AsmReadMsr64 (MSR_IA32_VMX_BASIC) & 0x7FFFFFFF);
-    ParkVmcsPhys = VmxHostVaToPa (ParkVmcs);
-
-    Err = AsmVmptrld ((UINT64)ParkVmcsPhys);
-    if (Err != 0) {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMPTRLD park VMCS err=%u\n", Err));
-      return EFI_DEVICE_ERROR;
-    }
-
-    Status = VmxSetupVmcsHost (&gVmxContext[i]);
-    if (EFI_ERROR (Status)) {
-      break;
-    }
-    Status = VmxSetupVmcsControls (&gVmxContext[i]);
-    if (EFI_ERROR (Status)) {
-      break;
-    }
-    Status = VmxSetupVmcsParkGuest (&gVmxContext[i], (UINTN)Slot);
-    if (EFI_ERROR (Status)) {
-      break;
-    }
-
-    Err = AsmVmclear ((UINT64)ParkVmcsPhys);
-    if (Err != 0) {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMCLEAR park VMCS err=%u\n", Err));
-      return EFI_DEVICE_ERROR;
-    }
-
-    //
-    // Back to the BSP's own (still-CLEAR) VMCS and record the slot.
-    //
-    Err = AsmVmptrld (gVmxContext[0].VmcsPhys);
-    if (Err != 0) {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMPTRLD BSP VMCS back err=%u\n", Err));
-      return EFI_DEVICE_ERROR;
-    }
-
-    *(UINT64 *)(Slot + PARK_SLOT_VMCS_OFF) = (UINT64)ParkVmcsPhys;
-
-    gVmxContext[i].ParkVmcsPhys  = (UINT64)ParkVmcsPhys;
-    gVmxContext[i].ParkSlotAddr  = (UINT32)(UINTN)Slot;
-    gVmxContext[i].ParkFlagAddr  = (UINT32)(UINTN)(Slot + PARK_SLOT_FLAG_OFF);
-    //
-    // NOTE: S3Armed is deliberately NOT set here - see below.  A
-    // mid-loop failure would leave a half-armed state where the entry
-    // path lets the machine sleep but no dispatch hook exists to
-    // re-arm it (the OS would wake on bare metal).
-    //
-  }
-
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: park VMCS setup failed: %r\n", Status));
     return Status;
   }
 
@@ -2267,7 +2623,7 @@ S3ResumeInit (
           "[Sse42Hv] S3 ARMED: dispatch hook registered at 0x%lx, park "
           "page 0x%lx, %lu AP slot(s), %lu CPU(s)\n",
           (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3VmxReArm),
-          (UINT64)LowPage, (UINT64)ApCount, (UINT64)NumCpus));
+          (UINT64)ParkPage, (UINT64)ApCount, (UINT64)NumCpus));
 
   return EFI_SUCCESS;
 }
@@ -2291,9 +2647,6 @@ S3VmxReArm (
   VMX_CPU_CONTEXT  *Ctx;
   UINT64            FeatureCtl;
   UINTN             ApicBase;
-  UINTN             i;
-  UINTN             Parked;
-  UINTN             Spin;
   UINT32            Err;
   EFI_STATUS        Status;
 
@@ -2345,91 +2698,14 @@ S3VmxReArm (
   }
 
   //
-  // APs: INIT-SIPI-SIPI every AP to its park stub.  The local APIC
-  // must be software-enabled; the resume script usually restored it,
-  // but re-enable defensively (SVR bit 8).
+  // APs: INIT-SIPI-SIPI every AP to its park stub, after rebuilding the
+  // cold-boot launch state.  The S3 reset put each AP back in WAIT_FOR_SIPI
+  // with VMX off, so the park stub itself now re-creates the VMX environment
+  // (see the template at the top of this file); the shared helper also resets
+  // the stale ApState so the OS's later INIT-SIPI-SIPI can launch the CPU.
   //
   ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
-  if (ApicBase != 0) {
-    MmioOr32 (ApicBase + LAPIC_SVR_OFF, 0x100);
-  }
-
-  Parked = 0;
-  for (i = 1; i < Ctx->S3NumCpus && i < SSE42HV_MAX_VCPU; i++) {
-    if (ApicBase == 0 || gVmxContext[i].ParkSlotAddr == 0) {
-      continue;
-    }
-
-    //
-    // Request the park and clear the flag before the INIT.  The INIT-exit
-    // handler on the AP then parks it (sets the flag + HLT activity state)
-    // without any SIPI.
-    //
-    gVmxContext[i].ParkRequested = TRUE;
-    if (gVmxContext[i].ParkFlagAddr != 0) {
-      *(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr = 0;
-    }
-
-    if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId, IPI_INIT)) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] S3 resume: INIT IPI to APIC %u stuck\n",
-              gVmxContext[i].ApicId));
-      continue;
-    }
-
-    //
-    // The INIT-exit handler parks the AP when ParkRequested was set: it writes
-    // the flag and puts the guest into the HLT activity state.  Poll briefly
-    // for the flag; if the INIT park succeeded, skip the SIPIs entirely (the
-    // interpreter cannot run the park stub's 0F-prefixed VMXON).
-    //
-    for (Spin = 0; Spin < 1000000; Spin++) {
-      if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
-        break;
-      }
-    }
-    if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
-      Parked++;
-      continue;
-    }
-
-    //
-    // Fallback: the INIT park did not fire (e.g. the AP was in a state that did
-    // not take the INIT exit).  Use the classic two-SIPI sequence.
-    //
-    if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
-                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12)) ||
-        !LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
-                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12))) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] S3 resume: SIPI to APIC %u stuck\n",
-              gVmxContext[i].ApicId));
-      continue;
-    }
-
-    //
-    // Wait for the park flag: the stub sets it from the park guest
-    // right before its first HLT.
-    //
-    for (Spin = 0; Spin < 40000000; Spin++) {
-      if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
-        Parked++;
-        break;
-      }
-    }
-
-    if (Spin >= 40000000) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] S3 resume: AP %lu (APIC %u) did not park\n",
-              (UINT64)i, gVmxContext[i].ApicId));
-    }
-  }
-
-  if (Ctx->S3NumCpus > 1) {
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] S3 resume: %lu/%lu AP(s) parked under the "
-            "hypervisor\n", (UINT64)Parked, (UINT64)(Ctx->S3NumCpus - 1)));
-  }
+  (VOID)S3ReArmApsForOs (ApicBase, Ctx->S3NumCpus, "S3 resume");
 
   //
   // Relaunch the BSP: VMCLEAR the launched VMCS, VMPTRLD it, then the
@@ -2503,7 +2779,7 @@ S3VmxReArm (
 // Steps (run in VMX root on the BSP, the CPU that took the I/O exit):
 //
 //   1. Park every AP.  The S3 resume path uses the same park stubs that
-//      S3ResumeInit pre-built below 64 KiB; here we re-purpose them on
+//      S3ResumeInit pre-built below 1 MiB; here we re-purpose them on
 //      the way DOWN - INIT-SIPI-SIPI every AP to its park slot, wait
 //      for the park flag.  This guarantees no AP takes a VM-exit while
 //      we are tearing down the BSP's VMXON region (the race the prior
