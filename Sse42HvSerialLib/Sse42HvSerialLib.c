@@ -332,7 +332,11 @@ SerialPortInitialize (
 
   The return value is the number of bytes the caller should consider
   handled; a timed-out byte is dropped, not retried (retrying the same
-  condition is exactly the deadlock this library exists to prevent).
+  condition is exactly the deadlock this library exists to prevent), and
+  is therefore NOT counted - the return value used to be NumberOfBytes
+  unconditionally, which told a caller that every byte had been sent even
+  when the 8-strike disable (which only fires on *consecutive* timeouts)
+  never triggered and the whole transfer had been dropped.
 **/
 UINTN
 EFIAPI
@@ -342,6 +346,7 @@ SerialPortWrite (
   )
 {
   UINTN  Index;
+  UINTN  Written;
   UINT8  Lsr;
 
   if ((Buffer == NULL) || (NumberOfBytes == 0)) {
@@ -356,6 +361,7 @@ SerialPortWrite (
     return 0;
   }
 
+  Written = 0;
   for (Index = 0; Index < NumberOfBytes; Index++) {
     if (!WaitTxReady (&Lsr, 0)) {
       //
@@ -378,7 +384,7 @@ SerialPortWrite (
         //
         mDisabled = TRUE;
         MARK ('X');
-        return Index;
+        return Written;
       }
 
       //
@@ -389,9 +395,10 @@ SerialPortWrite (
 
     mConsecutive = 0;
     WriteReg (UART_THR, Buffer[Index]);
+    Written++;
   }
 
-  return NumberOfBytes;
+  return Written;
 }
 
 /**
