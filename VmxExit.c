@@ -100,6 +100,106 @@ STATIC BOOLEAN  mEntryInfoArmed[SSE42HV_MAX_VCPU];   // per CPU: one CPU must no
 STATIC UINT64 mGuestCr2PerCpu[SSE42HV_MAX_VCPU];
 
 //
+// #K (Windows-critical): events dropped because an AP was parked in the
+// WAIT_FOR_SIPI fallback (HLT + RFLAGS.IF=0).  Bounded logging.
+//
+STATIC UINT32 mParkedEventDrops[SSE42HV_MAX_VCPU];
+
+//
+// #K (Windows-critical): the WAIT_FOR_SIPI fallback park.
+//
+// On parts without the WAIT_FOR_SIPI activity state (IA32_VMX_MISC bit 8
+// clear, i.e. Penryn/Wolfdale) HandleInit parks an AP in HLT with
+// RFLAGS.IF=0 and the software WaitForSipi flag set.  An AP in that state is
+// not executing guest code: an external interrupt or NMI that reaches it must
+// NOT be injected (which would resume it at the stale RIP after HLT) and must
+// not move RIP.  Instead the event is dropped and the AP is put back into the
+// park state.
+//
+// The activity state is read from the VMCS because the processor updates the
+// field on the exit that woke it - the C-side state is not authoritative.
+//
+STATIC
+BOOLEAN
+VmxApParkedInHlt (
+  IN UINTN  CpuIndex
+  )
+{
+  UINTN  Activity = 0;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return FALSE;
+  }
+  if (!gVmxContext[CpuIndex].WaitForSipi) {
+    return FALSE;
+  }
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_ACTIVITY_STATE, &Activity))) {
+    return FALSE;
+  }
+  return (BOOLEAN)(Activity == GUEST_ACTIVITY_HLT);
+}
+
+STATIC
+VOID
+VmxParkApInHlt (
+  IN UINTN  CpuIndex
+  )
+{
+  UINTN  ParkRflags = 0;
+  UINTN  ParkPin    = 0;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  //
+  // Clear RFLAGS.IF in both the VMCS and the C shadow: the dispatcher's
+  // single write-back point republishes gGuestCurrent's RFLAGS on resume, so
+  // clearing only the VMCS field would be undone.
+  //
+  if (!EFI_ERROR (VmxRead (VMCS_GUEST_RFLAGS, &ParkRflags))) {
+    ParkRflags &= ~(UINTN)BIT9;
+    (VOID)VmxWrite (VMCS_GUEST_RFLAGS, ParkRflags);
+    gGuestCurrent->OrigRflags = ParkRflags;
+  }
+  //
+  // NMI exiting must be armed, otherwise an NMI would be delivered to the
+  // parked guest instead of VM-exiting, waking it at the stale RIP.
+  //
+  if (!EFI_ERROR (VmxRead (VMCS_CTRL_PIN, &ParkPin))) {
+    if ((ParkPin & PIN_NMI_EXITING) == 0) {
+      (VOID)VmxWrite (VMCS_CTRL_PIN, ParkPin | PIN_NMI_EXITING);
+      if (!EFI_ERROR (VmxRead (VMCS_CTRL_PIN, &ParkPin)) &&
+          ((ParkPin & PIN_NMI_EXITING) == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CPU%lu: NMI exiting refused by hardware - the "
+                "SIPI park cannot be protected from NMI\n", (UINT64)CpuIndex));
+      }
+    }
+  }
+  (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT);
+}
+
+STATIC
+VOID
+VmxReparkAp (
+  IN UINTN  CpuIndex
+  )
+{
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  VmxParkApInHlt (CpuIndex);
+
+  mParkedEventDrops[CpuIndex]++;
+  if (mParkedEventDrops[CpuIndex] <= 8) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU%lu: event while SIPI-parked in HLT - dropped and "
+            "re-parked (no injection, no RIP advance; %lu dropped)\n",
+            (UINT64)CpuIndex, (UINT64)mParkedEventDrops[CpuIndex]));
+  }
+}
+
+//
 // 5a: last root-NMI count reported per CPU.  The root IDT's vector-2 handler
 // (VmxHostNmiHandler in VmxExitAsm.S) counts NMIs taken while this CPU was in
 // VMX root; the dispatcher logs one line the next time that CPU exits, because
@@ -1864,7 +1964,7 @@ HandleVm86Privileged (
         Value |= BIT0;
       }
       VmxWrite (VMCS_GUEST_CR4, Value);
-      VmxWrite (VMCS_CR4_READ_SHADOW, Value | CR4_OSXSAVE);
+      VmxWrite (VMCS_CR4_READ_SHADOW, Value);
       #if SSE42HV_TRACE_EXITS
       DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: MOV CR4 -> 0x%lx\n", Value));
       #endif
@@ -2417,6 +2517,15 @@ HandleException (
   }
 
   Vector = VM_EXIT_INTR_VECTOR (ExitIntrInfo);
+
+  //
+  // #K: an NMI delivered to a SIPI-parked AP must not resume it at the stale
+  // RIP it stopped on.  Drop it and re-enter the park state.
+  //
+  if ((Vector == 2) && VmxApParkedInHlt (VmxExitCpuIndex ())) {
+    VmxReparkAp (VmxExitCpuIndex ());
+    return ExitActionResume;
+  }
 
   //
   // Defect B: identify the faulting instruction before the handler
@@ -3073,6 +3182,17 @@ HandleExternalInterrupt (
     return ExitActionHalt;
   }
 
+  //
+  // #K: the CPU already ACKed this interrupt on exit, but an AP parked for
+  // INIT-SIPI-SIPI must not be resumed (and must not have an interrupt
+  // injected) on account of it: drop it, keep RFLAGS.IF=0 and stay halted.
+  // The OS's SIPI is the only legitimate wake-up.
+  //
+  if (VmxApParkedInHlt (CpuIndex)) {
+    VmxReparkAp (CpuIndex);
+    return ExitActionResume;
+  }
+
   if (VmxRead (VMCS_RO_EXIT_INTERRUPT_INFO, &ExitIntrInfo) != EFI_SUCCESS ||
       (ExitIntrInfo & VM_EXIT_INTR_VALID) == 0) {
 #if SSE42HV_TRACE_EXITS
@@ -3723,7 +3843,7 @@ HandleInit (
     if (gVmxHostBlock.VmxMiscWaitForSipiHw) {
       (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
     } else {
-      (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT);
+      VmxParkApInHlt (CpuIndex);
     }
     #if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_INFO,
@@ -3800,11 +3920,19 @@ HandleInit (
             CpuIndex));
     #endif
   } else {
-    VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT);
+    //
+    // WIN-CRITICAL (#K): the WAIT_FOR_SIPI fallback park.  HLT alone is not a
+    // park: RFLAGS.IF and NMI exiting determine whether a stray event resumes
+    // the AP at the stale RIP after the HLT.  VmxParkApInHlt clears IF, arms
+    // NMI exiting and halts; VmxApParkedInHlt/VmxReparkAp then drop and
+    // re-park any event that still arrives.
+    //
+    VmxParkApInHlt (CpuIndex);
     #if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] CPU%lu: INIT -> HLT (VMX_MISC bit8=0, WAIT_FOR_SIPI "
-            "unsupported; software WaitForSipi flag still gates SIPI)\n",
+            "unsupported; RFLAGS.IF=0, NMI exiting armed, software WaitForSipi "
+            "flag still gates SIPI)\n",
             CpuIndex));
     #endif
   }
@@ -3865,10 +3993,11 @@ HandleSipi (
     // CPU was launched ACTIVE (VmxSetupVmcsGuest uses the raw hardware bit),
     // so HLT is the legal "not executing guest code" state to re-park it in.
     //
-    (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE,
-                    gVmxHostBlock.VmxMiscWaitForSipiHw
-                      ? GUEST_ACTIVITY_WAIT_FOR_SIPI
-                      : GUEST_ACTIVITY_HLT);
+    if (gVmxHostBlock.VmxMiscWaitForSipiHw) {
+      (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+    } else {
+      VmxParkApInHlt (CpuIndex);
+    }
     MemoryFence ();
     gVmxContext[CpuIndex].SipiAckCount++;
     MemoryFence ();
@@ -4315,7 +4444,7 @@ VmxEnterVm86RealMode (
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (UINTN)PdptPhys)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
-      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE))) {
+      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4))) {
     return EFI_DEVICE_ERROR;
   }
   //
@@ -4526,7 +4655,7 @@ VmxLeaveVm86RealMode (
   (VOID)VmxWrite (VMCS_GUEST_CR4, Ctx->Vm86SavedCr4);
   (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Ctx->Vm86SavedCr3);
   (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, Ctx->Vm86SavedCr0);
-  (VOID)VmxWrite (VMCS_CR4_READ_SHADOW, Ctx->Vm86SavedCr4 | CR4_OSXSAVE);
+  (VOID)VmxWrite (VMCS_CR4_READ_SHADOW, Ctx->Vm86SavedCr4);
   (VOID)VmxWrite (VMCS_GUEST_RFLAGS, Ctx->Vm86SavedRflags);
   (VOID)VmxWrite (VMCS_GUEST_RSP, Ctx->Vm86SavedRsp);
   if (Ctx->Vm86SavedEntryCtls != 0) {
@@ -4774,7 +4903,7 @@ VmxEnterWakeVm86 (
   (VOID)VmxWrite (VMCS_GUEST_CR4, GuestCr4);
   (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Pdpt);
   (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, SSE42HV_S3_WAKE_REAL_CR0);
-  (VOID)VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE);
+  (VOID)VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4);
 
   (VOID)VmxWrite (VMCS_GUEST_CS_SELECTOR, (UINTN)CsSel);
   (VOID)VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)CsBase);

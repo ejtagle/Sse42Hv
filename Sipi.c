@@ -5251,7 +5251,7 @@ SipiSetupVm86Guest (
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
-      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE))) {
+      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4))) {
     return EFI_DEVICE_ERROR;
   }
   //
@@ -5617,7 +5617,7 @@ SipiEmulateAndLaunch (
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, S.Cr3)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
-      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4 | CR4_OSXSAVE)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4)) ||
       //
       // Carry the trampoline's EFER (it may have set LME for the long-
       // mode transition).  v0.25.6 hard-zeroed this, which would have
