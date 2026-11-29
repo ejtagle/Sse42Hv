@@ -2579,10 +2579,18 @@ HandleException (
       if (Vector == VECTOR_PF) {
         UINTN  FaultLinear = 0;
 
-        if ((!EFI_ERROR (VmxRead (VMCS_EXIT_QUALIFICATION, &FaultLinear))) &&
-            (FaultLinear != 0)) {
-          mGuestCr2PerCpu[VmxExitCpuIndex ()] =
-            (UINT64)FaultLinear;
+        //
+        // Exit qualification is authoritative for a reason-0 #PF: it is the
+        // faulting linear address, and 0 is a perfectly ordinary one (the
+        // first page of the address space - a Win32 guest faults there during
+        // normal startup).  The old test also skipped the restore when the
+        // address was 0, which conflated "VMREAD failed" with "the address is
+        // 0" and delivered those faults to the guest with CR2 = 0: the
+        // handler then "faults in" page 0 instead of the page it actually
+        // touched.  Only a failed VMREAD is a reason not to touch CR2.
+        //
+        if (!EFI_ERROR (VmxRead (VMCS_EXIT_QUALIFICATION, &FaultLinear))) {
+          mGuestCr2PerCpu[VmxExitCpuIndex ()] = (UINT64)FaultLinear;
           AsmWriteCr2 (FaultLinear);
         }
       }
@@ -3076,7 +3084,19 @@ HandleExternalInterrupt (
   // gives the "woke from HLT but interrupts are still masked" case the right
   // shape: the vector stays pending while the guest continues after the HLT.
   //
-  if (gVmxContext[CpuIndex].GuestVm86Mode) {
+  // MV1: all three VM86 flags, not just GuestVm86Mode.  That flag marks a BSP
+  // firmware thunk only; SipiSetupVm86Guest() sets SipiVm86Guest and the S3
+  // wake path sets WakeVm86Phase, and both leave the guest with RFLAGS.VM=1,
+  // CS/DS at real-mode segments and IDTR = the IVT.  Injecting the exit's
+  // vector through VMCS entry-interruption information for those guests sends
+  // it to an IVT whose gate types are invalid, delivery fails, and the vector
+  // the CPU already ACKed is lost - a dropped timer tick per wake, not just a
+  // missing interrupt.  Every other VM86 predicate in this file already tests
+  // the three flags together; these two were the exceptions.
+  //
+  if (gVmxContext[CpuIndex].GuestVm86Mode ||
+      gVmxContext[CpuIndex].SipiVm86Guest ||
+      gVmxContext[CpuIndex].WakeVm86Phase) {
     VmxQueueInterrupt (CpuIndex, (UINT32)ExitIntrInfo);
     if (GuestCanAcceptInterrupt () && Vm86DeliverPendingInterrupt (CpuIndex)) {
       //
@@ -3152,7 +3172,15 @@ HandleInterruptWindow (
             (UINT64)PendingInfo, (UINT64)((PendingInfo >> 31) & 1)));
 #endif
     if (GuestCanAcceptInterrupt ()) {
-      if (gVmxContext[CpuIndex].GuestVm86Mode) {
+      //
+      // MV1: the same three-flag VM86 test as HandleExternalInterrupt.  A SIPI
+      // trampoline or an S3 wake guest in its VM86 phase cannot take a
+      // VMCS-injected interrupt either; emulating the delivery keeps the ACKed
+      // vector instead of dropping it on an invalid IVT gate.
+      //
+      if (gVmxContext[CpuIndex].GuestVm86Mode ||
+          gVmxContext[CpuIndex].SipiVm86Guest ||
+          gVmxContext[CpuIndex].WakeVm86Phase) {
         (VOID)Vm86DeliverPendingInterrupt (CpuIndex);
         if (!VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
           VmxSetInterruptWindowExiting (FALSE);
