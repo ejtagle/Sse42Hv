@@ -5287,6 +5287,80 @@ InjectEmulatorFault (
 }
 
 //
+// Width of the count register (CX / ECX / RCX) of a REP string-I/O
+// instruction.  Unlike SVM, a VMX I/O exit does not report the address size in
+// the exit qualification, so it has to be derived: the code segment's L/D bits
+// give the default, and an address-size override (0x67) is the only thing that
+// changes it.  The instruction is still at RIP (the exit happens before it
+// retires), so the legacy prefix bytes are read there; if that read fails the
+// default is used, which is exactly what the caller did unconditionally before
+// (64-bit only).
+//
+STATIC
+UINT64
+StringIoCountMask (
+  VOID
+  )
+{
+  UINTN    CsAr      = 0;
+  BOOLEAN  LongMode  = FALSE;
+  BOOLEAN  Default32 = FALSE;
+  UINT8    Bytes[4];
+  UINTN    i;
+  UINT64   Linear;
+  BOOLEAN  AddrSize67 = FALSE;
+
+  if (!EFI_ERROR (VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr))) {
+    LongMode  = (BOOLEAN)((CsAr & BIT13) != 0);      // L
+    Default32 = (BOOLEAN)((CsAr & BIT14) != 0);      // D/B
+  }
+
+  //
+  // Long mode: CS base is 0 by architecture.  Elsewhere RIP is an offset into
+  // the code segment and the base has to be added to find the instruction.
+  //
+  Linear = gGuestCurrent->OrigRip;
+  if (!LongMode) {
+    UINTN  CsBase = 0;
+
+    if (!EFI_ERROR (VmxRead (VMCS_GUEST_CS_BASE, &CsBase))) {
+      Linear += (UINT64)CsBase;
+    }
+  }
+
+  if (!EFI_ERROR (EmulatorFetchGuestInstruction (Linear, Bytes, sizeof (Bytes)))) {
+    for (i = 0; i < sizeof (Bytes); i++) {
+      if (Bytes[i] == 0x67) {
+        AddrSize67 = TRUE;
+        break;
+      }
+      //
+      // Any byte that is not a legacy prefix ends the prefix run: a REX
+      // prefix or the 0x6C..0x6F opcode itself.
+      //
+      if ((Bytes[i] != 0x66) && (Bytes[i] != 0xF2) && (Bytes[i] != 0xF3) &&
+          (Bytes[i] != 0x26) && (Bytes[i] != 0x2E) && (Bytes[i] != 0x36) &&
+          (Bytes[i] != 0x3E) && (Bytes[i] != 0x64) && (Bytes[i] != 0x65)) {
+        break;
+      }
+    }
+    //
+    // A failed read is not a guest fault here: drop whatever the walker
+    // recorded and use the architectural default.
+    //
+    EmulatorClearPendingFault ();
+  }
+
+  if (LongMode) {
+    return AddrSize67 ? 0xFFFFFFFFull : ~(UINT64)0;
+  }
+  if (Default32) {
+    return AddrSize67 ? 0xFFFFull : 0xFFFFFFFFull;
+  }
+  return AddrSize67 ? 0xFFFFFFFFull : 0xFFFFull;
+}
+
+//
 // INS / OUTS handling.
 //
 // With unconditional I/O exiting the processor exits before *each*
@@ -5315,12 +5389,36 @@ HandleStringIo (
   UINT64  Step;
   UINT64  Index;
   UINT64  Count;
+  UINT64  CountMask;
   UINTN   InsnLen;
   UINT16  Value16;
   UINT32  Value32;
 
   if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
     InsnLen = 2;
+  }
+
+  //
+  // The count register's width is the address size, which this exit does not
+  // report.  Only a REP form has a count at all, so resolve it there.
+  //
+  CountMask = 0;
+  if (HasRep) {
+    CountMask = StringIoCountMask ();
+    if ((X86GetGpr64 (REG_RCX) & CountMask) == 0) {
+      //
+      // REP with a zero count performs no iteration.  Bochs never reports an
+      // I/O exit for it, but real silicon can produce one, and the code below
+      // would then decrement 0 to 2^64-1 and take ~2^64 more exits, one per
+      // element, with the guest unable to make progress.  Retire the
+      // instruction without touching the device or memory.
+      //
+      gGuestCurrent->OrigRip += InsnLen;
+      VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+      VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
+      VmxWrite (VMCS_GUEST_RSP, gGuestCurrent->OrigRsp);
+      return ExitActionResume;
+    }
   }
 
   Step = ((gGuestCurrent->OrigRflags & BIT10) != 0)   // RFLAGS.DF
@@ -5389,8 +5487,9 @@ HandleStringIo (
   }
 
   if (HasRep) {
-    Count = X86GetGpr64 (REG_RCX) - 1;
-    X86SetGpr64 (REG_RCX, Count);
+    Count = (X86GetGpr64 (REG_RCX) & CountMask) - 1;
+    X86SetGpr64 (REG_RCX,
+                 (X86GetGpr64 (REG_RCX) & ~CountMask) | (Count & CountMask));
     if (Count != 0) {
       //
       // More elements to go: leave guest RIP at the instruction so the
