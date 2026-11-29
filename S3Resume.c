@@ -2034,10 +2034,23 @@ S3ResumeInit (
       gVmxContext[i].S3WakePml4Phys   = gVmxHostBlock.Pml4Phys;
       gVmxContext[i].S3WakePdpt32Phys = (UINT64)mS3WakePdpt32;
       gVmxContext[i].Present          = TRUE;
-      gVmxContext[i].ApicId           = (UINT32)i;
+      //
+      // Publish the initial APIC ID, but never clobber one that is already
+      // published: DxeMain filled these in at driver entry for the firmware
+      // CPUs AND for every self-started CPU (from the MADT), and
+      // GetProcessorInfo() cannot return the latter's ID by definition - MP
+      // services does not know those CPUs.  Assigning the loop index first
+      // therefore replaced a self-started CPU's MADT ID with an index that is
+      // not an APIC ID at all, and the INIT/SIPI targeting of the park path
+      // then went to the wrong place.  0 is the sentinel: an APIC ID of 0
+      // beyond the BSP does not exist, and a BSP that really is 0 is what the
+      // fallback produces anyway.
+      //
       if (MpServices != NULL &&
           !EFI_ERROR (MpServices->GetProcessorInfo (MpServices, i, &Info2))) {
         gVmxContext[i].ApicId = (UINT32)Info2.ProcessorId;
+      } else if (gVmxContext[i].ApicId == 0) {
+        gVmxContext[i].ApicId = (UINT32)i;
       }
     }
     gVmxContext[0].S3NumCpus = (UINT32)NumCpus;
@@ -2080,16 +2093,22 @@ S3ResumeInit (
   }
 
   //
-  // APIC IDs (initial xAPIC ID, the same key VmxInitApicIdMap uses).
+  // APIC IDs (initial xAPIC ID, the same key VmxInitApicIdMap uses).  Never
+  // overwrite an ID DxeMain already published (firmware CPUs and self-started
+  // CPUs, the latter from the MADT): GetProcessorInfo() fails for a
+  // self-started CPU, so the old "index as fallback" assignment replaced a
+  // correct MADT ID with a bogus one.  The same rule as the wake-chain loop
+  // above, and 0 is the same sentinel.
   //
   for (i = 0; i < NumCpus; i++) {
     EFI_PROCESSOR_INFORMATION  Info;
 
     gVmxContext[i].Present = TRUE;
-    gVmxContext[i].ApicId = (UINT32)i;    // fallback: index as APIC ID
     if (MpServices != NULL &&
         !EFI_ERROR (MpServices->GetProcessorInfo (MpServices, i, &Info))) {
       gVmxContext[i].ApicId = (UINT32)Info.ProcessorId;
+    } else if (gVmxContext[i].ApicId == 0) {
+      gVmxContext[i].ApicId = (UINT32)i;    // fallback: index as APIC ID
     }
   }
 
