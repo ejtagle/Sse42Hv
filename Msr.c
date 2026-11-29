@@ -525,7 +525,7 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
   { MSR_IA32_MCG_STATUS,        "MCG_STATUS",        TRUE  }, // D10: hardware-owned
   { MSR_IA32_MCG_CTRL,          "MCG_CTRL",          TRUE  }, // K5: read-only (host-owned)
     { MSR_IA32_APIC_BASE,       "APIC_BASE",         FALSE }, // route through ApicSetBaseMsr: the x2APIC gate must be virtualised
-  { MSR_IA32_ARCH_CAPABILITIES, "ARCH_CAPABILITIES", FALSE }, // virtual platform: ARCH_CAP_XAPIC_DISABLE after the OS handoff
+  { MSR_IA32_ARCH_CAPABILITIES, "ARCH_CAPABILITIES", FALSE }, // virtual platform: ARCH_CAP_XAPIC_DISABLE after the OS handoff.  THE ONLY entry for this MSR - do not also list it in mEmulatedMsrs[]: this table is consulted first and would make that one dead.
   { MSR_IA32_XAPIC_DISABLE_STATUS, "XAPIC_DISABLE_STATUS", FALSE }, // virtual platform: LEGACY_XAPIC_DISABLED
 };
 
@@ -748,11 +748,16 @@ MsrWriteGuestShadow (
 //
 //  In a few cases we return a non-zero value:
 //
-//    IA32_ARCH_CAPABILITIES (0x10A):  bit 0 (RDCL_NO) cleared  ->  the
-//      kernel enables IBRS / IBPB / STIBP.  Returning 0 means "this CPU
-//      is vulnerable to Meltdown and Spectre V2" - which is the truth
-//      for a Wolfdale.  The kernel will still boot; it just enables
-//      retpoline / IBRS in software.
+//    IA32_ARCH_CAPABILITIES (0x10A):  NOT listed here.  It is an intercepted
+//      MSR (mInterceptMsrs), and MsrReadGuestShadow returns the dynamic value
+//      the x2APIC lock contract needs: 0 before the OS handoff, then
+//      ARCH_CAP_XAPIC_DISABLE so Linux's x2apic_hw_locked() stays true.  An
+//      entry in this table would be dead code - HandleMsrRead/HandleMsrWrite
+//      consult the intercept table first and both return EFI_SUCCESS for this
+//      MSR - and it used to invite exactly that mistake: a future edit that
+//      moved the MSR out of the intercept table would silently report 0 and
+//      let the guest take the platform off x2APIC while CPUID.7.0:EDX[29]
+//      still advertises it.
 //
 //    IA32_CORE_CAPABILITIES (0xCE, when probed as such - same address
 //    as PLATFORM_INFO):  return 0 ->  no split-lock detection, no
@@ -770,10 +775,11 @@ STATIC CONST EMULATED_MSR  mEmulatedMsrs[] = {
   //
   //  Spectre / Meltdown / MDS / L1TF mitigation MSRs.
   //  All absent on Wolfdale -> return 0 / discard writes.
+  //  IA32_ARCH_CAPABILITIES is deliberately NOT here: it is intercepted, and
+  //  the intercept path is the only definition (see the comment above).
   //
   { MSR_IA32_SPEC_CTRL,           0, TRUE,  "IA32_SPEC_CTRL"           },
   { MSR_IA32_PRED_CMD,            0, TRUE,  "IA32_PRED_CMD"            },
-  { MSR_IA32_ARCH_CAPABILITIES,   0, TRUE,  "IA32_ARCH_CAPABILITIES"   },
   { MSR_IA32_FLUSH_CMD,           0, TRUE,  "IA32_FLUSH_CMD"           },
   { MSR_IA32_CORE_CAPABILITIES,   0, TRUE,  "IA32_CORE_CAPABILITIES"   },
   { MSR_AMD_VIRT_SPEC_CTL,        0, TRUE,  "AMD_VIRT_SPEC_CTL"        },
