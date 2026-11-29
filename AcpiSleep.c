@@ -444,6 +444,29 @@ AcpiFixChecksum (
 // Table walk.
 // ---------------------------------------------------------------------------
 
+/**
+  Is this pointer the base of a real RSDP?  Only the signature is checked here;
+  the caller's own validation (revision, size, checksums) follows.
+
+  The signature test is what tells the two config-table entries apart on OVMF:
+  its ACPI 2.0 entry carries a VendorTable pointer of RSDP+0x14 (the length
+  field), not RSDP - measured - so a reader that trusts the 2.0 entry walks
+  into the middle of the RSDP and every subsequent check fails.
+**/
+STATIC
+BOOLEAN
+RsdpSignatureOk (
+  IN UINT8  *Rsdp
+  )
+{
+  if (Rsdp == NULL) {
+    return FALSE;
+  }
+  return (BOOLEAN)(Rsdp[0] == 'R' && Rsdp[1] == 'S' && Rsdp[2] == 'D' &&
+                   Rsdp[3] == ' ' && Rsdp[4] == 'P' && Rsdp[5] == 'T' &&
+                   Rsdp[6] == 'R' && Rsdp[7] == ' ');
+}
+
 STATIC
 UINT8 *
 FindRsdp (
@@ -451,25 +474,53 @@ FindRsdp (
   )
 {
   UINTN  i;
+  UINT8  *Acpi10 = NULL;
+  UINT8  *Acpi20 = NULL;
 
   if (gST == NULL || gST->ConfigurationTable == NULL) {
     return NULL;
   }
 
-  //
-  // Prefer the ACPI 2.0 (or later) entry: its RSDP carries XsdtAddress.
-  //
   for (i = 0; i < gST->NumberOfTableEntries; i++) {
-    if (GuidMatches (&gST->ConfigurationTable[i].VendorGuid,
-                     &gEfiAcpi20TableGuid)) {
-      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+    if (Acpi10 == NULL &&
+        GuidMatches (&gST->ConfigurationTable[i].VendorGuid,
+                     &gEfiAcpi10TableGuid)) {
+      Acpi10 = (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+    } else if (Acpi20 == NULL &&
+               GuidMatches (&gST->ConfigurationTable[i].VendorGuid,
+                            &gEfiAcpi20TableGuid)) {
+      Acpi20 = (UINT8 *)gST->ConfigurationTable[i].VendorTable;
     }
   }
-  for (i = 0; i < gST->NumberOfTableEntries; i++) {
-    if (GuidMatches (&gST->ConfigurationTable[i].VendorGuid,
-                     &gEfiAcpi10TableGuid)) {
-      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
-    }
+
+  //
+  // Prefer the ACPI 1.0 entry, exactly as MadtFindRsdp() does.  OVMF publishes
+  // the ACPI 2.0 entry with its VendorTable offset to RSDP+0x14, so reading
+  // the RSDT/XSDT from that entry mis-parses the table; the ACPI 1.0 entry
+  // points at the real RSDP base.
+  //
+  // MV4: this used to prefer the 2.0 entry, which on OVMF meant the signature
+  // check below failed at entry *and* at ReadyToBoot - the scan reported
+  // "deferred" twice, set mSleepScanDone with nothing learned, and an armed
+  // wake chain then let the guest's own S3 write reach the chipset without
+  // S3WakeChainPublish(), the one scenario this module exists to prevent.
+  //
+  if (RsdpSignatureOk (Acpi10)) {
+    return Acpi10;
+  }
+  //
+  // Fall back to the 2.0 entry only if it really is an RSDP: firmware that
+  // publishes a valid 2.0 entry but no 1.0 entry (or a dead 1.0 entry) must
+  // still work.
+  //
+  if (RsdpSignatureOk (Acpi20)) {
+    return Acpi20;
+  }
+
+  if (Acpi10 != NULL || Acpi20 != NULL) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] ACPI: config table has no valid RSDP (ACPI1.0=%p ACPI2.0=%p) "
+            "- sleep scan will defer\n", Acpi10, Acpi20));
   }
   return NULL;
 }

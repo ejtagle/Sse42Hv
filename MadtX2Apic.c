@@ -364,6 +364,7 @@ Sse42HvMadtExposeX2Apic (
   UINTN   NmiDropped = 0;
   BOOLEAN ForceBsp;
   BOOLEAN KeepDisabledIoApic;
+  BOOLEAN X2ApicOnly;
 
   if (Converted != NULL) {
     *Converted = 0;
@@ -429,11 +430,54 @@ Sse42HvMadtExposeX2Apic (
     Src += Len;
   }
 
-  if (LapicSeen == 0) {
+  //
+  // MV5: "no type-0 entries" means the table has already been converted (this
+  // function converts them in place on the first call), not that there is
+  // nothing left to do.  DxeMain calls this twice: at entry, when the platform
+  // is not locked yet and the IO-APIC entry is deliberately kept, and again at
+  // ReadyToBoot, after ApicLockX2ApicPlatform().  The second call is the one
+  // that must drop the IO-APIC - and it is exactly the call that used to
+  // return here, leaving a live IO-APIC in the MADT next to a BIOS-enabled
+  // x2APIC.  Linux 6.10 cannot combine the two (see the IO-APIC comment in the
+  // sizing pass below): setup_IO_APIC() BUG_ONs on the failed vector domain.
+  //
+  // So: with the platform locked, fall through and run the locked-mode IO-APIC
+  // pass even though there is nothing to convert.  While it is unlocked there
+  // is genuinely nothing to do, which keeps the firmware pass unchanged.
+  //
+  X2ApicOnly = (BOOLEAN)(LapicSeen == 0);
+  if (X2ApicOnly) {
+    BOOLEAN  HaveIoApic = FALSE;
+
+    if (!ApicX2ApicPlatformLocked ()) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MADT: no type-0 local APIC entries (%lu type-9 already) "
+              "- nothing to do\n", (UINT64)Type9Count));
+      return EFI_SUCCESS;
+    }
+    Src = MADT_ENTRY_START;
+    while (Src + 2 <= OldLen) {
+      UINT8  Type = Madt[Src];
+      UINTN  Len  = Madt[Src + 1];
+      if (Len < 2 || Src + Len > OldLen) {
+        break;
+      }
+      if (Type == MADT_TYPE_IOAPIC) {
+        HaveIoApic = TRUE;
+        break;
+      }
+      Src += Len;
+    }
+    if (!HaveIoApic) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MADT: x2APIC-only table (%lu type-9), no IO-APIC entry "
+              "- nothing to do\n", (UINT64)Type9Count));
+      return EFI_SUCCESS;
+    }
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] MADT: no type-0 local APIC entries (%lu type-9 already) - nothing to do\n",
+            "[Sse42Hv] MADT: x2APIC-only table (%lu type-9) but the platform is "
+            "locked - applying the locked-mode IO-APIC policy\n",
             (UINT64)Type9Count));
-    return EFI_SUCCESS;
   }
 
   //
@@ -442,7 +486,7 @@ Sse42HvMadtExposeX2Apic (
   // Keep exactly one entry so the guest still has a BSP (and still gets the
   // x2APIC MSR interface instead of the MMIO APIC).
   //
-  ForceBsp = (BOOLEAN)(LapicKept == 0);
+  ForceBsp = (BOOLEAN)(!X2ApicOnly && (LapicKept == 0));
   if (ForceBsp) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] MADT: none of %lu local APIC entries is in the MP CPU map - "
@@ -483,7 +527,8 @@ Sse42HvMadtExposeX2Apic (
         NewLen += MADT_LX2APIC_LEN;
       }
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
-      if (MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
+      if (X2ApicOnly ||
+          MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
         NewLen += MADT_LX2APIC_NMI_LEN;
       }
     } else if (Type == MADT_TYPE_IOAPIC) {
@@ -599,7 +644,8 @@ Sse42HvMadtExposeX2Apic (
                 "[Sse42Hv] MADT: advertise local APIC id 0x%x (uid 0x%x) as x2APIC\n",
                 (UINT32)Madt[Src + 3], (UINT32)Madt[Src + 2]));
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
-      if (!MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
+      if (!X2ApicOnly &&
+          !MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
         NmiDropped++;
         DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] MADT: drop local APIC NMI for uid 0x%x - its processor is not advertised\n",
@@ -952,3 +998,4 @@ Sse42HvMpTableHasIoApic (
           (UINT64)(UINTN)T));
   return FALSE;
 }
+
