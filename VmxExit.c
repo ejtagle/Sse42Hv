@@ -3261,6 +3261,48 @@ VmxResumeFailure (
           Rip, Rsp, Rflags, Cr0, Cr3, Cr4, Activity));
 }
 
+//
+// CLOVER runtime-services dependency repair.  See the call site in
+// VmxExitAccount and the full explanation in DxeMain.c: the firmware zeroes
+// the EFI_BOOT_SERVICES table at ExitBootServices while its runtime drivers
+// still call it, so the first exit that observes the zeroed signature puts the
+// saved copy back.  The table's page stays mapped after ExitBootServices only
+// because the compatibility layer reports boot-services memory as runtime.
+//
+VOID
+VmxCompatRepairBootServices (
+  VOID
+  )
+{
+  EFI_BOOT_SERVICES  *Bs;
+
+  if ((gCompatBsState != 1) || (gCompatBsPhys == 0)) {
+    return;
+  }
+
+  Bs = (EFI_BOOT_SERVICES *)(UINTN)gCompatBsPhys;
+  if (Bs->Hdr.Signature != 0) {
+    //
+    // Still intact: ExitBootServices has not run (or has not zeroed it yet).
+    //
+    return;
+  }
+
+  CopyMem (
+    (VOID *)(UINTN)gCompatBsPhys,
+    &gCompatSavedBs,
+    sizeof (gCompatSavedBs)
+    );
+  gCompatBsState = 2;
+  DEBUG ((
+    DEBUG_INFO,
+    "[Sse42Hv] runtime-map compat: boot-services table restored at 0x%lx "
+    "(firmware zeroed it at ExitBootServices; its runtime drivers still call "
+    "it)\n",
+    gCompatBsPhys
+    ));
+}
+
 STATIC
 VOID
 VmxExitAccount (
@@ -3276,6 +3318,19 @@ VmxExitAccount (
   // heartbeat can see a different value and silently skip the periodic dumps.
   //
   Total = ++mTotalExits;
+
+  //
+  // CLOVER runtime-services repair (cheap while disarmed: one load).  DxeCore
+  // zeroes the boot services table at ExitBootServices, but this firmware's
+  // runtime drivers still call gBS->RaiseTPL/RestoreTPL; put the saved copy
+  // back the moment the firmware has zeroed it.  Runs from VMX root, on the
+  // root page tables, so it writes the guest's physical memory directly.  See
+  // DxeMain.c for the full dependency and the runtime-map half of the fix.
+  //
+  if (gCompatBsState == 1) {
+    VmxCompatRepairBootServices ();
+  }
+
   if (Basic < 64) {
     mExitCounts[Basic]++;
   }

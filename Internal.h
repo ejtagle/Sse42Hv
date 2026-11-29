@@ -850,6 +850,26 @@ VmxHostSyncScalar (
   IN UINTN  Size
   );
 
+//
+// CLOVER boot-services table repair (DxeMain.c / VmxExit.c).
+//
+// The firmware zeroes the EFI_BOOT_SERVICES table at ExitBootServices
+// (DxeCore's CoreExitBootServices) yet its own runtime drivers still call
+// gBS->RaiseTPL/RestoreTPL, because the ExitBootServices notification that
+// would set their EfiAtRuntime flag is never delivered.  The table is kept
+// mapped by the runtime map compatibility layer; these globals carry a copy
+// of it into the relocated image so the VM-exit path can put it back once
+// the firmware has zeroed it.
+//
+extern EFI_BOOT_SERVICES  gCompatSavedBs;
+extern UINT64             gCompatBsPhys;
+extern UINT32             gCompatBsState;
+
+VOID
+VmxCompatRepairBootServices (
+  VOID
+  );
+
 VOID
 VmxHostNotifyExitBootServices (
   VOID

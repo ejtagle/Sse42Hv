@@ -1257,6 +1257,185 @@ GuestModeSelfTest (
 
 
 
+// ---------------------------------------------------------------------------
+// Runtime-memory-map compatibility: CLOVER keeps boot services alive at
+// runtime.
+// ---------------------------------------------------------------------------
+//
+// Clover's runtime services are not runtime-safe: its SetVariable calls
+// gBS->RaiseTPL/RestoreTPL (through the UefiLib lock helper, guarded by
+// EfiAtRuntime(), which this firmware never sets) - a boot service invoked
+// after ExitBootServices, which UEFI forbids.  The EFI_BOOT_SERVICES table
+// itself lives in EfiBootServicesCode memory (measured: signature "BOOTSERV"
+// at 0x3FD47860, inside the 0x3FD3C000-0x3FD4BFFF BootCode descriptor), and
+// the boot-service functions it points at live in BootCode/BootData too.
+//
+// Any spec-compliant OS retires boot-services memory at ExitBootServices;
+// Linux additionally *unmaps* it from its EFI page tables (efi_free_boot_services
+// -> efi_unmap_pages), so the first SetVariable after SetVirtualAddressMap
+// faults on the gBS entry read.  Linux's own mitigation for firmware like this
+// is the EFI_MEMORY_RUNTIME attribute: a boot-services region carrying it is
+// kept mapped and is not freed.  Clover does not set it, and it cannot be set
+// through gDS (GetMemoryMap derives the runtime bit from the memory *type*,
+// clearing it for boot-services descriptors).
+//
+// So report it from the only place the OS can learn it: GetMemoryMap.  The
+// table is patched once, for CLOVER firmware only, and the wrapper only ORs
+// EFI_MEMORY_RUNTIME into EfiBootServicesCode/Data descriptors - it never
+// changes a type, an address, the map key or the allocation state, so
+// ExitBootServices' map-key check and every other consumer are unaffected.
+// OVMF publishes no such dependency and is left untouched.
+//
+STATIC EFI_GET_MEMORY_MAP  mCompatOriginalGetMemoryMap = NULL;
+
+STATIC
+BOOLEAN
+Sse42HvIsCloverFirmware (
+  VOID
+  )
+{
+  STATIC CONST CHAR16  Clover[] = L"CLOVER";
+  CHAR16               *Vendor;
+  UINTN                Index;
+
+  if ((gST == NULL) || (gST->FirmwareVendor == NULL)) {
+    return FALSE;
+  }
+
+  Vendor = gST->FirmwareVendor;
+  for (Index = 0; Clover[Index] != 0; Index++) {
+    CHAR16  C = Vendor[Index];
+
+    if ((C >= L'a') && (C <= L'z')) {
+      C = (CHAR16)(C - L'a' + L'A');
+    }
+    if (C != Clover[Index]) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+Sse42HvCompatGetMemoryMap (
+  IN OUT UINTN                  *MemoryMapSize,
+  IN OUT EFI_MEMORY_DESCRIPTOR  *MemoryMap,
+  OUT UINTN                     *MapKey,
+  OUT UINTN                     *DescriptorSize,
+  OUT UINT32                    *DescriptorVersion
+  )
+{
+  EFI_STATUS             Status;
+  EFI_MEMORY_DESCRIPTOR  *D;
+  UINTN                  Count;
+  UINTN                  i;
+
+  Status = mCompatOriginalGetMemoryMap (
+             MemoryMapSize,
+             MemoryMap,
+             MapKey,
+             DescriptorSize,
+             DescriptorVersion
+             );
+  if (EFI_ERROR (Status) || (MemoryMap == NULL) ||
+      (DescriptorSize == NULL) || (*DescriptorSize == 0)) {
+    // Size probe / error / exotic descriptors: pass through unchanged.
+    return Status;
+  }
+
+  Count = *MemoryMapSize / *DescriptorSize;
+  for (i = 0; i < Count; i++) {
+    D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)MemoryMap + i * *DescriptorSize);
+    if ((D->Type == EfiBootServicesCode) ||
+        (D->Type == EfiBootServicesData)) {
+      //
+      // This firmware's runtime services still call into boot services, so
+      // the OS must preserve and keep mapping this memory after it retires
+      // boot services (same contract Linux applies to regions it cannot free).
+      //
+      D->Attribute |= EFI_MEMORY_RUNTIME;
+    }
+  }
+
+  return Status;
+}
+
+STATIC
+VOID
+Sse42HvInstallRuntimeMapCompat (
+  VOID
+  )
+{
+  if ((gST == NULL) || (gBS == NULL) || (gBS->GetMemoryMap == NULL)) {
+    return;
+  }
+  if (mCompatOriginalGetMemoryMap != NULL) {
+    return;
+  }
+  if (!Sse42HvIsCloverFirmware ()) {
+    return;
+  }
+
+  mCompatOriginalGetMemoryMap = gBS->GetMemoryMap;
+  gBS->GetMemoryMap           = Sse42HvCompatGetMemoryMap;
+  DEBUG ((
+    DEBUG_INFO,
+    "[Sse42Hv] runtime-map compat: GetMemoryMap now reports boot-services "
+    "memory as EFI_MEMORY_RUNTIME (CLOVER keeps boot services alive at "
+    "runtime)\n"
+    ));
+}
+
+//
+// The map attribute alone is not enough: DxeCore's ExitBootServices zeroes the
+// EFI_BOOT_SERVICES table (CoreExitBootServices: ZeroMem (gBS); gBS = NULL),
+// while Clover's runtime drivers still call gBS->RaiseTPL/RestoreTPL because
+// their UefiRuntimeLib EfiAtRuntime flag is set by an ExitBootServices
+// notification this firmware never delivers.  Keep a copy of the table (its
+// page is preserved and mapped by the compatibility layer above) and let the
+// VM-exit path put it back once the firmware has zeroed it - announced by the
+// "BOOTSERV" signature disappearing.
+//
+EFI_BOOT_SERVICES  gCompatSavedBs;
+UINT64             gCompatBsPhys = 0;
+UINT32             gCompatBsState = 0;   // 0 = off, 1 = armed, 2 = restored
+
+STATIC
+VOID
+Sse42HvArmBootServicesRepair (
+  VOID
+  )
+{
+  if ((gBS == NULL) || (gCompatBsState != 0)) {
+    return;
+  }
+  if (!Sse42HvIsCloverFirmware ()) {
+    return;
+  }
+
+  CopyMem (&gCompatSavedBs, gBS, sizeof (gCompatSavedBs));
+  gCompatBsPhys = (UINT64)(UINTN)gBS;
+  gCompatBsState = 1;
+
+  //
+  // The VM-exit path executes from the relocated image and reads its own
+  // .data, so publish all three into that copy (VmxHostSyncScalar).
+  //
+  VmxHostSyncScalar (&gCompatSavedBs, sizeof (gCompatSavedBs));
+  VmxHostSyncScalar (&gCompatBsPhys, sizeof (gCompatBsPhys));
+  VmxHostSyncScalar (&gCompatBsState, sizeof (gCompatBsState));
+
+  DEBUG ((
+    DEBUG_INFO,
+    "[Sse42Hv] runtime-map compat: boot-services table at 0x%lx saved "
+    "(%lu bytes), post-ExitBootServices repair armed\n",
+    gCompatBsPhys,
+    (UINT64)sizeof (gCompatSavedBs)
+    ));
+}
+
 //
 // Forward declaration.  ApVmxEntry is defined further down (just above
 // Sse42HvDxeEntry), but the deferred-launch ExitBootServices callback
@@ -2428,6 +2607,18 @@ Sse42HvDxeEntry (
   // the guest inherits RFLAGS.IF=0 and RestoreTPL, executed in guest mode
   // below, is what re-enables them.
   //
+  //
+  // Make the map the OS receives truthfully describe this firmware's runtime
+  // dependency on boot-services memory (see the block above for the defect).
+  //
+  Sse42HvInstallRuntimeMapCompat ();
+
+  //
+  // And arm the post-ExitBootServices repair of the boot-services table the
+  // firmware zeroes while its own runtime drivers still call it.
+  //
+  Sse42HvArmBootServicesRepair ();
+
   DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH)...\n"));
 
   //
