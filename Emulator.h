@@ -18,6 +18,14 @@
                                (e.g. a memory operand we could not
                                translate); crash or inject #GP.
 
+  Two further statuses carry the architectural XMM-instruction guards
+  (CR0.EM / CR4.OSFXSR -> #UD, CR0.TS -> #NM).  The dispatcher turns
+  them into an entry interruption with no error code and does NOT
+  advance guest RIP:
+
+    EMULATOR_STATUS_UD     -> inject #UD (vector 6)
+    EMULATOR_STATUS_NM     -> inject #NM (vector 7, device not available)
+
   Copyright (c) 2024, Z.ai. All rights reserved.
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -62,6 +70,14 @@ VmxGetCurrentGuestState (
   );
 
 #define gGuestCurrent  (VmxGetCurrentGuestState ())
+
+//
+// Emulator-internal statuses for the architectural XMM guards.  They are
+// EFI errors (high bit set) so EFI_ERROR() treats them as failures, and
+// distinct from EFI_DEVICE_ERROR (which the dispatcher maps to #GP).
+//
+#define EMULATOR_STATUS_UD   EFIERR (0x2E01)
+#define EMULATOR_STATUS_NM   EFIERR (0x2E02)
 
 // Guest-linear memory accessors used by all instruction emulators.  These
 // translate with the active VMCS paging state and access guest physical
@@ -131,6 +147,25 @@ VOID
 EmulatorSetTestSegmentBase (
   IN UINT32  Seg,
   IN UINT64  Base
+  );
+
+//
+// Synthetic-path (KAT) override for the architectural control state the
+// XMM guards read: CR0 and CR4.  While unset (the default) the guards read
+// VMCS_GUEST_CR0/CR4, and when no VMCS is available (VMX off - the KAT
+// harness) they allow the instruction, which is the only state the
+// synthetic harness can have.  Set/clear around a negative KAT so the
+// guard itself is testable without a live guest.
+//
+VOID
+EmulatorSetTestControlState (
+  IN UINT64  Cr0,
+  IN UINT64  Cr4
+  );
+
+VOID
+EmulatorClearTestControlState (
+  VOID
   );
 
 //

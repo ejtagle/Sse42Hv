@@ -810,6 +810,180 @@ KatCrc32_byte_BH_norex (
   KAT_PASS (CRC32_byte_BH_norex);
 }
 
+//
+// Architectural XMM guards.  The KAT harness runs with VMX off, so CR0/CR4
+// are supplied through the test override; what is checked is the emulator's
+// status (which the VM-exit dispatcher turns into the guest exception) and
+// that guest RIP was NOT advanced.
+//
+STATIC
+VOID
+KatGuard_NM_CR0_TS (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1);
+  EmulatorClearTestControlState ();
+  if (Status != EMULATOR_STATUS_NM) {
+    KAT_FAIL (GUARD_NM_CR0_TS, "status=%r expected EMULATOR_STATUS_NM (#NM)", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (GUARD_NM_CR0_TS, "rip=0x%lx advanced but #NM must not", gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (GUARD_NM_CR0_TS);
+}
+
+STATIC
+VOID
+KatGuard_UD_CR0_EM (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  EmulatorSetTestControlState (CR0_EM, CR4_OSFXSR);
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1);
+  EmulatorClearTestControlState ();
+  if (Status != EMULATOR_STATUS_UD) {
+    KAT_FAIL (GUARD_UD_CR0_EM, "status=%r expected EMULATOR_STATUS_UD", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (GUARD_UD_CR0_EM, "rip=0x%lx advanced but #UD must not", gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (GUARD_UD_CR0_EM);
+}
+
+STATIC
+VOID
+KatGuard_UD_NO_OSFXSR (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  EmulatorSetTestControlState (0, 0);          // CR4.OSFXSR = 0
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1);
+  EmulatorClearTestControlState ();
+  if (Status != EMULATOR_STATUS_UD) {
+    KAT_FAIL (GUARD_UD_NO_OSFXSR, "status=%r expected EMULATOR_STATUS_UD", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (GUARD_UD_NO_OSFXSR, "rip=0x%lx advanced but #UD must not", gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (GUARD_UD_NO_OSFXSR);
+}
+
+STATIC
+VOID
+KatGuard_POPCNT_TS (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rbx = 0xF0F0F0F0F0F0F0F0ULL;
+  EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
+  Status = EmulatorEmulateStream (mKatInsn_POPCNT32_EAX_EBX);
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || (gGuestCurrent->Rax != 0x10)) {
+    KAT_FAIL (GUARD_POPCNT_TS, "status=%r rax=0x%lx (POPCNT must ignore TS)",
+              Status, gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (GUARD_POPCNT_TS);
+}
+
+STATIC
+VOID
+KatGuard_CRC32_TS (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rbx = 0x41;
+  EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
+  Status = EmulatorEmulateStream (mKatInsn_CRC32_byte_A);
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || (gGuestCurrent->Rax != 0x1E923211UL)) {
+    KAT_FAIL (GUARD_CRC32_TS, "status=%r rax=0x%lx (CRC32 must ignore TS)",
+              Status, gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (GUARD_CRC32_TS);
+}
+
+STATIC
+VOID
+KatGuard_MOVBE_TS (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  mKatMem32 = 0x12345678;
+  KAT_BEGIN ();
+  gGuestCurrent->Rbx = (UINT64)(UINTN)&mKatMem32;
+  EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
+  Status = EmulatorEmulateStream (mKatInsn_MOVBE_load32);
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || (gGuestCurrent->Rax != 0x78563412UL)) {
+    KAT_FAIL (GUARD_MOVBE_TS, "status=%r rax=0x%lx (MOVBE must ignore TS)",
+              Status, gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (GUARD_MOVBE_TS);
+}
+
+STATIC
+VOID
+KatGuard_RDRAND_TS (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->OrigRflags = 0;
+  EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
+  Status = EmulatorEmulateStream (mKatInsn_RDRAND_EAX_behavioral);
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || ((gGuestCurrent->OrigRflags & BIT0) == 0)) {
+    KAT_FAIL (GUARD_RDRAND_TS, "status=%r CF=%lu (RDRAND must ignore TS)",
+              Status, (UINT64)(gGuestCurrent->OrigRflags & BIT0));
+    return;
+  }
+  KAT_PASS (GUARD_RDRAND_TS);
+}
+
+STATIC
+VOID
+KatGuard_RDSEED_TS (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->OrigRflags = 0;
+  EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
+  Status = EmulatorEmulateStream (mKatInsn_RDSEED_EAX_behavioral);
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || ((gGuestCurrent->OrigRflags & BIT0) == 0)) {
+    KAT_FAIL (GUARD_RDSEED_TS, "status=%r CF=%lu (RDSEED must ignore TS)",
+              Status, (UINT64)(gGuestCurrent->OrigRflags & BIT0));
+    return;
+  }
+  KAT_PASS (GUARD_RDSEED_TS);
+}
+
 STATIC
 VOID
 KatPcmpeqq (
@@ -1675,6 +1849,14 @@ EmulatorKAT (
   KatCrc32_byte_CH_norex ();
   KatCrc32_byte_DH_norex ();
   KatCrc32_byte_BH_norex ();
+  KatGuard_NM_CR0_TS ();
+  KatGuard_UD_CR0_EM ();
+  KatGuard_UD_NO_OSFXSR ();
+  KatGuard_POPCNT_TS ();
+  KatGuard_CRC32_TS ();
+  KatGuard_MOVBE_TS ();
+  KatGuard_RDRAND_TS ();
+  KatGuard_RDSEED_TS ();
   KatPcmpeqq ();
   KatPcmpgtq ();
   KatPtest ();

@@ -121,6 +121,7 @@ STATIC UINT64 mRootNmiReported[SSE42HV_MAX_VCPU];
 #define VM_ENTRY_INTR_ERROR_CODE_VALID BIT11
 
 #define VECTOR_UD  6
+#define VECTOR_NM  7
 #define VECTOR_GP  13
 #define VECTOR_PF  14
 
@@ -2631,6 +2632,23 @@ HandleException (
     VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
     VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
     VmxWrite (VMCS_GUEST_RSP, gGuestCurrent->OrigRsp);
+    return ExitActionResume;
+  }
+
+  //
+  // Architectural XMM guards from the emulator (Emulator.h): CR0.EM=1 or
+  // CR4.OSFXSR=0 means #UD, CR0.TS=1 means #NM (vector 7, no error code).
+  // Guest RIP is deliberately NOT advanced: the instruction did not execute.
+  // WIN-CRITICAL: Windows uses CR0.TS for lazy kernel FPU state; injecting
+  // #NM is what lets its handler save the state instead of the emulator
+  // silently clobbering XMM across a context switch.
+  //
+  if ((Status == EMULATOR_STATUS_UD) || (Status == EMULATOR_STATUS_NM)) {
+    UINTN  GuardVector = (Status == EMULATOR_STATUS_NM) ? VECTOR_NM : VECTOR_UD;
+
+    VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                            VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                            (GuardVector & 0xFF));
     return ExitActionResume;
   }
 

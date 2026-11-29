@@ -20,7 +20,7 @@
 #define __EMULATOR_KAT_H__
 
 // Total number of KAT entries.
-#define EMULATOR_KAT_COUNT 43
+#define EMULATOR_KAT_COUNT 51
 
 // Each entry: { name, insn_len, insn_bytes, setup_c, verify_desc }
 typedef struct {
@@ -86,6 +86,18 @@ typedef enum {
   EmuKat_CRC32_byte_CH_norex = 40,
   EmuKat_CRC32_byte_DH_norex = 41,
   EmuKat_CRC32_byte_BH_norex = 42,
+  //
+  // Architectural XMM guards: CR0.EM=1 / CR4.OSFXSR=0 -> #UD, CR0.TS=1 ->
+  // #NM, and the GPR-only instructions must keep working with TS set.
+  //
+  EmuKat_GUARD_NM_CR0_TS = 43,
+  EmuKat_GUARD_UD_CR0_EM = 44,
+  EmuKat_GUARD_UD_NO_OSFXSR = 45,
+  EmuKat_GUARD_POPCNT_TS = 46,
+  EmuKat_GUARD_CRC32_TS = 47,
+  EmuKat_GUARD_MOVBE_TS = 48,
+  EmuKat_GUARD_RDRAND_TS = 49,
+  EmuKat_GUARD_RDSEED_TS = 50,
 } EMULATOR_KAT_ID;
 
 // Instruction byte streams (one per KAT).

@@ -148,6 +148,14 @@ STATIC BOOLEAN  mDecodeMode16 = FALSE;
 //
 STATIC UINT64  mTestSegBase[8];
 
+//
+// Synthetic-path (KAT) override for CR0/CR4, used to exercise the XMM
+// architectural guards without a live VMCS.  Invalid by default.
+//
+STATIC BOOLEAN  mTestCtrlValid = FALSE;
+STATIC UINT64   mTestCr0 = 0;
+STATIC UINT64   mTestCr4 = 0;
+
 VOID
 EmulatorSetDecodeMode16 (
   IN BOOLEAN  Mode16
@@ -165,6 +173,27 @@ EmulatorSetTestSegmentBase (
   if ((Seg & 7) < 8) {
     mTestSegBase[Seg & 7] = Base;
   }
+}
+
+VOID
+EmulatorSetTestControlState (
+  IN UINT64  Cr0,
+  IN UINT64  Cr4
+  )
+{
+  mTestCr0 = Cr0;
+  mTestCr4 = Cr4;
+  mTestCtrlValid = TRUE;
+}
+
+VOID
+EmulatorClearTestControlState (
+  VOID
+  )
+{
+  mTestCtrlValid = FALSE;
+  mTestCr0 = 0;
+  mTestCr4 = 0;
 }
 
 
@@ -1708,6 +1737,95 @@ EmuPcmpxstr (
 }
 
 // ===========================================================================
+// XMM architectural guards (SDM Vol. 2: each SSE/SSE4/AES/PCLMUL instruction
+// raises #UD when CR0.EM=1 or CR4.OSFXSR=0, and #NM when CR0.TS=1).
+//
+// This matters for Windows: it uses CR0.TS for lazy kernel FPU state, so an
+// emulated XMM instruction that ignores TS corrupts XMM state across context
+// switches.  The guard must NOT apply to the GPR-only instructions the same
+// #UD path emulates (POPCNT, CRC32, MOVBE, RDRAND, RDSEED): those are not
+// affected by TS/EM/OSFXSR and must keep working with any control state.
+//
+// The classification is a positive list of exactly the XMM forms EmulateOne
+// can handle; an unknown #UD keeps its #UD (it is not ours to guard).
+// ===========================================================================
+STATIC
+BOOLEAN
+EmulatorInsnUsesXmm (
+  CONST X86_DECODED_INSN  *In
+  )
+{
+  //
+  // Every XMM form this emulator implements carries the 0x66 prefix; the
+  // GPR-only ones (POPCNT F3, CRC32 F2, MOVBE, RDRAND/RDSEED) do not.
+  //
+  if (!In->Legacy.Has66) {
+    return FALSE;
+  }
+
+  switch (In->Map) {
+    case 3:   // 0F 38 - all the 0F 38 forms (PCMPEQQ/PCMPGTQ/PTEST/PMULLD/AES*)
+      return (BOOLEAN)((In->Opcode == 0x17) ||   // PTEST
+                       (In->Opcode == 0x29) ||   // PCMPEQQ
+                       (In->Opcode == 0x37) ||   // PCMPGTQ
+                       (In->Opcode == 0x40) ||   // PMULLD
+                       ((In->Opcode >= 0xDB) && (In->Opcode <= 0xDF))); // AES*
+    case 4:   // 0F 3A
+      return (BOOLEAN)((In->Opcode == 0x0E) ||   // PBLENDW
+                       (In->Opcode == 0x16) ||   // PEXTRD
+                       (In->Opcode == 0x22) ||   // PINSRD
+                       (In->Opcode == 0x44) ||   // PCLMULQDQ
+                       (In->Opcode == 0xDF) ||   // AESKEYGENASSIST
+                       ((In->Opcode >= 0x60) && (In->Opcode <= 0x63))); // PCMPxSTRx
+    default:
+      return FALSE;
+  }
+}
+
+STATIC
+EFI_STATUS
+EmulatorCheckXmmGuards (
+  CONST X86_DECODED_INSN  *In
+  )
+{
+  UINT64  Cr0;
+  UINT64  Cr4;
+
+  if (!EmulatorInsnUsesXmm (In)) {
+    return EFI_SUCCESS;
+  }
+
+  if (mTestCtrlValid) {
+    Cr0 = mTestCr0;
+    Cr4 = mTestCr4;
+  } else {
+    //
+    // Read the architectural state the processor is actually running with,
+    // per exit.  With no VMCS (the synthetic KAT harness runs with VMX off)
+    // there is no guest state to enforce.
+    //
+    if (EFI_ERROR (VmxRead (VMCS_GUEST_CR0, &Cr0)) ||
+        EFI_ERROR (VmxRead (VMCS_GUEST_CR4, &Cr4)))
+    {
+      return EFI_SUCCESS;
+    }
+  }
+
+  //
+  // #UD has priority over #NM (SDM exception priority), and for SSE
+  // instructions CR0.EM - unlike for x87 - is a #UD condition, as is
+  // CR4.OSFXSR=0.
+  //
+  if (((Cr0 & CR0_EM) != 0) || ((Cr4 & CR4_OSFXSR) == 0)) {
+    return EMULATOR_STATUS_UD;
+  }
+  if ((Cr0 & CR0_TS) != 0) {
+    return EMULATOR_STATUS_NM;
+  }
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
 // Top-level dispatch.
 // ===========================================================================
 STATIC
@@ -1717,6 +1835,11 @@ EmulateOne (
   )
 {
   EFI_STATUS  Status;
+
+  Status = EmulatorCheckXmmGuards (In);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
 
   Status = EmuPopcnt (In);
   if (Status != EFI_UNSUPPORTED) return Status;
