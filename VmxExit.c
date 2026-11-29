@@ -115,6 +115,9 @@ STATIC UINT64 mRootNmiReported[SSE42HV_MAX_VCPU];
 #define VM_EXIT_INTR_VECTOR(Info) ((UINT8)((Info) & 0xFF))
 #define VM_EXIT_INTR_ERROR_CODE_VALID BIT11
 #define VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION (3u << 8)
+#define VM_ENTRY_INTR_TYPE_MASK                (7u << 8)
+#define VM_ENTRY_INTR_TYPE_SOFTWARE_EXCEPTION  (6u << 8)
+#define VM_ENTRY_INSTR_LENGTH_MAX              15u
 #define VM_ENTRY_INTR_ERROR_CODE_VALID BIT11
 
 #define VECTOR_UD  6
@@ -200,6 +203,52 @@ VmxExitCpuIndex (
     return 0;   // unreachable; stops the compiler assuming a value
   }
   return CpuIndex;
+}
+
+/**
+  Arm VM-entry interruption information together with the matching VM-entry
+  instruction length, and record that this exit injected something.
+
+  The instruction-length field is architecturally used only when the
+  interruption type is 6 (software exception).  INT3 and INTO arrive as type 6:
+  the exit keeps the type in the exit-interruption-information field, which is
+  why the re-injection path copies its bits 10:0 into the entry field.  On a
+  Penryn-class CPU there is no "software-interrupt injection with instruction
+  length 0" capability, so writing 0 there makes VM entry fail (the CPU reports
+  it as a VM-entry failure, exit reason 33) and the exit path's answer to that
+  is a halt - i.e. the platform dies on the guest's first INT3 or INTO.  A
+  kernel debugger breakpoint is enough to trigger it.
+
+  The length to use is the exit's: the guest RIP still points at the INT3/INTO
+  instruction, and the CPU needs its length to push the correct return address.
+  Type 3 (hardware exception) ignores the field, so #PF/#GP/#UD injections keep
+  writing 0 - but they go through here too, so the two fields can never drift
+  apart again.
+**/
+STATIC
+VOID
+VmxWriteEntryInterrupt (
+  IN UINT32  EntryIntrInfo
+  )
+{
+  UINTN  InsnLen = 0;
+
+  if ((EntryIntrInfo & VM_ENTRY_INTR_TYPE_MASK) ==
+      VM_ENTRY_INTR_TYPE_SOFTWARE_EXCEPTION) {
+    if (EFI_ERROR (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen)) ||
+        (InsnLen == 0) || (InsnLen > VM_ENTRY_INSTR_LENGTH_MAX)) {
+      //
+      // Both instructions that produce type 6 are one byte long, so a missing
+      // or implausible exit length still has an architectural answer.  It is
+      // deliberately not 0: 0 is the value that fails VM entry here.
+      //
+      InsnLen = 1;
+    }
+  }
+
+  VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, InsnLen);
+  VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, EntryIntrInfo);
+  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
 }
 
 //------------------------------------------------------------------------------
@@ -2537,16 +2586,19 @@ HandleException (
           AsmWriteCr2 (FaultLinear);
         }
       }
-      mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
-      VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
-                (UINT32)ExitIntrInfo & 0x80000FFF);
+      //
+      // MV2.  Inject through the shared helper: for a guest INT3/INTO the exit
+      // interruption type is 6, and the entry instruction length must then be
+      // the exit's length.  Writing 0 unconditionally is what makes VM entry
+      // fail (and the exit path halt) on Penryn-class silicon.
+      //
+      VmxWriteEntryInterrupt ((UINT32)ExitIntrInfo & 0x80000FFF);
     if ((ExitIntrInfo & VM_EXIT_INTR_ERROR_CODE_VALID) != 0) {
       if (VmxRead (VMCS_RO_EXIT_INTERRUPT_ERROR, &ExitIntrError) != EFI_SUCCESS) {
         return ExitActionHalt;
       }
       VmxWrite (VMCS_CTRL_ENTRY_EXCEPTION_ERROR, (UINT32)ExitIntrError);
     }
-    VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
     return ExitActionResume;
   }
 
@@ -2590,21 +2642,17 @@ HandleException (
         }
         mGuestCr2PerCpu[PfCpu] = FaultCr2;
         AsmWriteCr2 (FaultCr2);
-        mEntryInfoArmed[PfCpu] = TRUE;
-        VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
-                  VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
-                  VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_PF);
+        VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                                VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                                VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_PF);
         VmxWrite (VMCS_CTRL_ENTRY_EXCEPTION_ERROR, FaultError);
-        VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
         return ExitActionResume;
       }
       if (FaultVector == VECTOR_GP) {
-        mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
-        VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
-                  VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
-                  VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_GP);
+        VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                                VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                                VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_GP);
         VmxWrite (VMCS_CTRL_ENTRY_EXCEPTION_ERROR, 0);
-        VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
         return ExitActionResume;
       }
     }
@@ -2617,14 +2665,11 @@ HandleException (
   // XCR0 bit must raise #GP while leaving XCR0 unchanged.
   //
   if (Status == EFI_DEVICE_ERROR) {
-    mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
-    VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
-              VM_EXIT_INTR_VALID |
-              VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
-              VM_ENTRY_INTR_ERROR_CODE_VALID |
-              (VECTOR_GP & 0xFF));
+    VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                            VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                            VM_ENTRY_INTR_ERROR_CODE_VALID |
+                            (VECTOR_GP & 0xFF));
     VmxWrite (VMCS_CTRL_ENTRY_EXCEPTION_ERROR, 0);
-    VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
     return ExitActionResume;
   }
 
@@ -2656,11 +2701,9 @@ HandleException (
   // guest never saw the #UD it should have.  Use type=3 (hardware
   // exception); #UD does not require an instruction length.
   //
-  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
-  VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
-            VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
-            (VECTOR_UD & 0xFF));
-  VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+  VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                          VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                          (VECTOR_UD & 0xFF));
   return ExitActionResume;
 }
 
@@ -3466,11 +3509,9 @@ HandleVmxInstruction (
   // length 0 leaves RIP at the faulting instruction, so the guest's
   // #UD handler can read it for diagnostics.
   //
-  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
-  VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
-            VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
-            (VECTOR_UD & 0xFF));
-  VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+  VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                          VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                          (VECTOR_UD & 0xFF));
   return ExitActionResume;
 }
 
@@ -5171,12 +5212,10 @@ InjectEmulatorFault (
     mGuestCr2PerCpu[FaultCpu] = Cr2;
     AsmWriteCr2 (Cr2);
   }
-  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
-  VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
-            VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
-            VM_ENTRY_INTR_ERROR_CODE_VALID | (UINTN)Vector);
+  VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                          VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                          VM_ENTRY_INTR_ERROR_CODE_VALID | (UINTN)Vector);
   VmxWrite (VMCS_CTRL_ENTRY_EXCEPTION_ERROR, ErrorCode);
-  VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
   return ExitActionResume;
 }
 
