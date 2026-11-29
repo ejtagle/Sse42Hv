@@ -1246,6 +1246,7 @@ HandleMsrWrite (
       UINT64      SipiKickMask = 0;
       BOOLEAN     OwnSipi  = FALSE;
       BOOLEAN     AllParked = TRUE;
+      BOOLEAN     AllOwned = TRUE;
       UINTN       Targets  = 0;
       UINTN       Ap;
       EFI_STATUS  IpiStatus;
@@ -1323,6 +1324,17 @@ HandleMsrWrite (
         if (!(gVmxContext[Ap].SipiPark && gVmxContext[Ap].VmxOn && Ap != CpuIndex)) {
           AllParked = FALSE;
         }
+        //
+        // Does the sender-side launch own every target's startup?  A target
+        // this driver did not virtualize (or this CPU itself) must still get
+        // the guest's ICR write, so the write may only be withheld when the
+        // whole destination set is owned - the same all-or-nothing rule the
+        // INIT branch applies through AllParked.
+        //
+        if (!(SSE42HV_SIPI_SENDER_LAUNCH && (Ap != CpuIndex) &&
+              gVmxContext[Ap].VmxOn)) {
+          AllOwned = FALSE;
+        }
         if (Delivery == 5) {                 // INIT
           //
           // Every INIT starts a new INIT-SIPI sequence, even for an AP that is
@@ -1374,23 +1386,27 @@ HandleMsrWrite (
               }
             }
           }
-          //
-          // While the sender-side launch owns this AP's startup, the physical
-          // SIPI must NOT be delivered as well.  Bochs does not model a SIPI
-          // delivered to a VMX non-root CPU as a VM exit, so the AP would
-          // start natively at the trampoline vector in its stale firmware
-          // context, concurrently with (and racing) the VM86 launch.  That
-          // race is what made the "Booting SMP configuration" timeout
-          // layout-sensitive.  Suppress the ICR write for the whole
-          // INIT-SIPI-SIPI sequence, not just the claiming SIPI, so the
-          // duplicate SIPI cannot start the AP either.  A SIPI aimed at a CPU
-          // this driver does not virtualize is still forwarded.
-          //
-          if (SSE42HV_SIPI_SENDER_LAUNCH &&
-              (Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
-            OwnSipi = TRUE;
-          }
         }
+      }
+
+      //
+      // A SIPI whose destination set is entirely owned by the sender-side
+      // launch must NOT be delivered physically as well.  Bochs does not model
+      // a SIPI delivered to a VMX non-root CPU as a VM exit, so such an AP
+      // would start natively at the trampoline vector in its stale firmware
+      // context, concurrently with (and racing) the VM86 launch.  That race is
+      // what made the "Booting SMP configuration" timeout layout-sensitive.
+      // Suppressing for the whole INIT-SIPI-SIPI sequence (not just the
+      // claiming SIPI) also keeps the duplicate SIPI from starting the AP.
+      //
+      // The all-or-nothing test is the point (LV12): a destination set that
+      // names a mix of virtualized and non-virtualized CPUs must still be
+      // forwarded, because withholding the write would deny the non-virtualized
+      // target the interrupt the guest explicitly asked for.  The owned APs are
+      // still woken by the kicks above.
+      //
+      if (Delivery == 6 && Targets != 0 && AllOwned) {
+        OwnSipi = TRUE;
       }
 
       //
@@ -1419,8 +1435,8 @@ HandleMsrWrite (
         STATIC UINTN  OwnSipiLogs = 0;
         if (OwnSipiLogs++ < 4) {
           DEBUG ((DEBUG_INFO,
-                  "[Sse42Hv] %a: physical delivery suppressed to %u parked "
-                  "WAIT_FOR_SIPI AP(s) - the driver owns this CPU's start\n",
+                  "[Sse42Hv] %a: physical delivery suppressed to %u AP(s) the "
+                  "driver owns - the sender-side launch starts this CPU\n",
                   (Delivery == 5) ? "INIT" : "SIPI", (UINT32)Targets));
         }
       }
