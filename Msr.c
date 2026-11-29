@@ -1031,6 +1031,7 @@ HandleMsrRead (
   UINT8              *Bitmap;
 
   Msr = (UINT32)gGuestCurrent->Rcx;   // RDMSR consults ECX only
+  MsrTraceHot (Msr, FALSE, gGuestCurrent->OrigRip);
 
   //
   // Resolve this CPU's MSR bitmap.  gGuestCurrent only carries GPR /
@@ -1052,6 +1053,7 @@ HandleMsrRead (
     if (EFI_ERROR (ApicMsrRead ((UINT32)Msr, &ApicValue))) {
       ApicValue = 0;
     }
+    ApicTraceAccess ((UINT32)Msr, FALSE, ApicValue, gGuestCurrent->OrigRip);
     gGuestCurrent->Rdx = (UINT64)(ApicValue >> 32);
     gGuestCurrent->Rax = (UINT64)(ApicValue & 0xFFFFFFFFul);
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
@@ -1196,6 +1198,7 @@ HandleMsrWrite (
   Msr   = (UINT32)gGuestCurrent->Rcx;   // WRMSR consults ECX only
   Value = ((UINT64)gGuestCurrent->Rdx << 32) |
           ((UINT64)gGuestCurrent->Rax & 0xFFFFFFFFul);
+  MsrTraceHot (Msr, TRUE, gGuestCurrent->OrigRip);
 
   //
   // Resolve the per-CPU MSR bitmap pointer (the BSP path may have a
@@ -1211,6 +1214,7 @@ HandleMsrWrite (
   // x2APIC virtualization (see HandleMsrRead): forward writes to the real APIC.
   //
   if ((Msr >= 0x800) && (Msr <= 0x8FF) && ApicIsX2ApicMsr ((UINT32)Msr)) {
+    ApicTraceAccess ((UINT32)Msr, TRUE, Value, gGuestCurrent->OrigRip);
     //
     // Inter-Processor Interrupts are the one x2APIC MSR class the hypervisor
     // has to see: INIT and SIPI change the target CPU's execution state, and on

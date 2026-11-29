@@ -28,6 +28,28 @@
 #include "Internal.h"
 #include "Msr.h"
 #include "Sipi.h"
+#include "Apic.h"
+
+//
+// External-interrupt vector histogram (PcdSse42HvApicTrace).  On this platform
+// an external interrupt is the only way a device or the LAPIC timer reaches the
+// guest, so this histogram is what proves whether the timer interrupt is being
+// delivered at all - and, next to the x2APIC EOI count, whether the guest is
+// acknowledging the vectors it receives.
+//
+STATIC UINT32  mExtIntVector[256];
+STATIC UINT32  mExtIntInvalid;
+
+//
+// Guest RIP that was interrupted by an external interrupt, and how often.  A
+// guest that livelocks is standing still at one address while the timer keeps
+// interrupting it, so the hottest interrupted RIP *is* the stuck loop.
+//
+#define EXT_RIP_SLOTS  8
+
+STATIC UINT64  mExtRip[EXT_RIP_SLOTS];
+STATIC UINT32  mExtRipCount[EXT_RIP_SLOTS];
+STATIC UINT32  mExtRipNext;
 
 //
 // Forward declaration.  S3Resume.c provides the armed-S3 teardown
@@ -2920,7 +2942,28 @@ HandleExternalInterrupt (
     DEBUG ((DEBUG_INFO, "[Sse42Hv] ext-intr raw info=0x%lx (valid=%u vector=%u)\n",
             (UINT64)ExitIntrInfo, (UINT64)((ExitIntrInfo >> 31) & 1), (UINT64)(ExitIntrInfo & 0xFF)));
 #endif
+    if (FeaturePcdGet (PcdSse42HvApicTrace)) {
+      mExtIntInvalid++;
+    }
     return ExitActionResume;
+  }
+
+  if (FeaturePcdGet (PcdSse42HvApicTrace)) {
+    UINT32  Slot;
+
+    mExtIntVector[ExitIntrInfo & 0xFF]++;
+    for (Slot = 0; Slot < EXT_RIP_SLOTS; Slot++) {
+      if (mExtRipCount[Slot] != 0 && mExtRip[Slot] == gGuestCurrent->OrigRip) {
+        mExtRipCount[Slot]++;
+        break;
+      }
+    }
+    if (Slot == EXT_RIP_SLOTS) {
+      Slot = mExtRipNext;
+      mExtRipNext = (mExtRipNext + 1) % EXT_RIP_SLOTS;
+      mExtRip[Slot] = gGuestCurrent->OrigRip;
+      mExtRipCount[Slot] = 1;
+    }
   }
 
   //
@@ -3085,17 +3128,23 @@ VmxExitAccount (
   IN UINT16  Basic
   )
 {
-  UINTN  i;
+  UINTN   i;
+  UINT32  Total;
 
-  mTotalExits++;
+  //
+  // Snapshot the counter: two CPUs run this path concurrently and the plain
+  // increment is not atomic, so re-reading mTotalExits after the (slow) serial
+  // heartbeat can see a different value and silently skip the periodic dumps.
+  //
+  Total = ++mTotalExits;
   if (Basic < 64) {
     mExitCounts[Basic]++;
   }
 
-  if ((mTotalExits % 2000) != 0) {
+  if ((Total % 2000) != 0) {
     return;
   }
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] exits=%lu top:", mTotalExits));
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] exits=%lu top:", (UINT64)Total));
   for (i = 0; i < 64; i++) {
     if (mExitCounts[i] != 0) {
       DEBUG ((DEBUG_INFO, " %u=%lu", (UINT32)i, (UINT64)mExitCounts[i]));
@@ -3115,6 +3164,33 @@ VmxExitAccount (
     if (Dropped != 0) {
       DEBUG ((DEBUG_INFO, " intr-drop=%lu", Dropped));
     }
+  }
+  //
+  // Storm forensics (PcdSse42HvApicTrace): append the x2APIC MSR summary and
+  // the two hottest guest RIPs to the heartbeat line.  Kept to one bounded
+  // DEBUG call so a livelocking guest cannot turn the log into the bottleneck.
+  //
+  if (FeaturePcdGet (PcdSse42HvApicTrace)) {
+    UINT32  Vec;
+    UINT32  BestVec = 0;
+    UINT32  Slot;
+    UINT32  BestRip = 0;
+
+    for (Vec = 0; Vec < 256; Vec++) {
+      if (mExtIntVector[Vec] > mExtIntVector[BestVec]) {
+        BestVec = Vec;
+      }
+    }
+    for (Slot = 0; Slot < EXT_RIP_SLOTS; Slot++) {
+      if (mExtRipCount[Slot] > mExtRipCount[BestRip]) {
+        BestRip = Slot;
+      }
+    }
+    DEBUG ((DEBUG_INFO, " |ext %u=%lu inval=%lu |stuck %lx:%lu",
+            BestVec, (UINT64)mExtIntVector[BestVec], (UINT64)mExtIntInvalid,
+            mExtRip[BestRip], (UINT64)mExtRipCount[BestRip]));
+    ApicTraceLine ();
+    MsrTraceLine ();
   }
   DEBUG ((DEBUG_INFO, "\n"));
 }

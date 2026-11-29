@@ -118,6 +118,307 @@ STATIC BOOLEAN  mApicBaseValid[SSE42HV_MAX_VCPU];
 STATIC BOOLEAN  mX2ApicPlatformLocked = FALSE;
 
 //
+// x2APIC MSR trace (PcdSse42HvApicTrace, default FALSE).
+//
+// Every x2APIC register is an MSR here, so the MSR trap is the only place that
+// sees the guest's APIC programming.  When the trace PCD is on, count reads and
+// writes per register and remember the last value/RIP of each, so the VM-exit
+// heartbeat can say exactly which register a livelock is hammering and from
+// where.  The first few accesses are also logged one by one: that is the boot
+// sequence (SVR, LVT, timer, EOI, ICR) in order.
+//
+#define APIC_TRACE_DETAILS  24
+#define APIC_TRACE_RIPS     16
+
+STATIC UINT32  mApicMsrReads[256];
+STATIC UINT32  mApicMsrWrites[256];
+STATIC UINT64  mApicMsrLastValue[256];
+STATIC UINT64  mApicMsrLastRip[256];
+STATIC UINT32  mApicTraceLogged;
+STATIC UINT64  mApicRip[APIC_TRACE_RIPS];
+STATIC UINT32  mApicRipCount[APIC_TRACE_RIPS];
+STATIC UINT32  mApicRipNext;
+STATIC UINT32  mApicAccessesByCpu[SSE42HV_MAX_VCPU];
+
+VOID
+ApicTraceAccess (
+  IN UINT32   Msr,
+  IN BOOLEAN  Write,
+  IN UINT64   Value,
+  IN UINT64   Rip
+  )
+{
+  UINT32  Index;
+  UINT32  Slot;
+  UINTN   Cpu;
+
+  if (!FeaturePcdGet (PcdSse42HvApicTrace)) {
+    return;
+  }
+  Index = Msr & 0xFF;
+  if (Write) {
+    mApicMsrWrites[Index]++;
+    mApicMsrLastValue[Index] = Value;
+  } else {
+    mApicMsrReads[Index]++;
+  }
+  mApicMsrLastRip[Index] = Rip;
+
+  //
+  // Top-RIP list: a livelock is a handful of MSR accesses from one or two
+  // instructions, so a 16-slot histogram with round-robin replacement is
+  // enough to name the loop.
+  //
+  for (Slot = 0; Slot < APIC_TRACE_RIPS; Slot++) {
+    if (mApicRip[Slot] == Rip) {
+      mApicRipCount[Slot]++;
+      break;
+    }
+  }
+  if (Slot == APIC_TRACE_RIPS) {
+    Slot = mApicRipNext;
+    mApicRipNext = (mApicRipNext + 1) % APIC_TRACE_RIPS;
+    mApicRip[Slot] = Rip;
+    mApicRipCount[Slot] = 1;
+  }
+
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu < SSE42HV_MAX_VCPU) {
+    mApicAccessesByCpu[Cpu]++;
+  }
+
+  if (mApicTraceLogged < APIC_TRACE_DETAILS) {
+    mApicTraceLogged++;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] x2APIC %a 0x%03lx value=0x%lx rip=0x%lx cpu=%lu\n",
+            Write ? "WRMSR" : "RDMSR ", (UINT64)(0x800 + Index), Value, Rip,
+            (UINT64)Cpu));
+  }
+}
+
+VOID
+ApicTraceDump (
+  VOID
+  )
+{
+  UINTN   i;
+  UINT32  Slot;
+
+  if (!FeaturePcdGet (PcdSse42HvApicTrace)) {
+    return;
+  }
+  for (i = 0; i < 256; i++) {
+    if ((mApicMsrReads[i] == 0) && (mApicMsrWrites[i] == 0)) {
+      continue;
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] apic msr 0x%03lx: rd=%lu wr=%lu last_rip=0x%lx "
+            "last_val=0x%lx\n",
+            (UINT64)(0x800 + i), (UINT64)mApicMsrReads[i],
+            (UINT64)mApicMsrWrites[i], mApicMsrLastRip[i],
+            mApicMsrLastValue[i]));
+  }
+  for (Slot = 0; Slot < APIC_TRACE_RIPS; Slot++) {
+    if (mApicRipCount[Slot] != 0) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] apic msr rip 0x%lx: %lu access(es)\n",
+              mApicRip[Slot], (UINT64)mApicRipCount[Slot]));
+    }
+  }
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    if (mApicAccessesByCpu[i] != 0) {
+      DEBUG ((DEBUG_INFO, "[Sse42Hv] apic msr cpu%lu: %lu access(es)\n",
+              (UINT64)i, (UINT64)mApicAccessesByCpu[i]));
+    }
+  }
+}
+
+/**
+  One-line x2APIC summary for the VM-exit heartbeat.
+
+  Deliberately a SINGLE DEBUG call with a bounded number of conversions: the
+  multi-line dump above is a milestone tool, while this has to survive being
+  emitted from the exit path on every heartbeat of a livelocking guest.
+**/
+VOID
+ApicTraceLine (
+  VOID
+  )
+{
+  UINT32  Slot;
+  UINT32  BestA;
+  UINT32  BestB;
+
+  if (!FeaturePcdGet (PcdSse42HvApicTrace)) {
+    return;
+  }
+
+  //
+  // Two hottest guest RIPs in the x2APIC MSR path: that is the storming loop.
+  //
+  BestA = 0;
+  BestB = 0xFFFFFFFFu;
+  for (Slot = 0; Slot < APIC_TRACE_RIPS; Slot++) {
+    if (mApicRipCount[Slot] > mApicRipCount[BestA]) {
+      BestA = Slot;
+    }
+  }
+  for (Slot = 0; Slot < APIC_TRACE_RIPS; Slot++) {
+    if ((Slot != BestA) &&
+        ((BestB == 0xFFFFFFFFu) || (mApicRipCount[Slot] > mApicRipCount[BestB]))) {
+      BestB = Slot;
+    }
+  }
+  if (BestB == 0xFFFFFFFFu) {
+    BestB = BestA;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          " |apic wr eoi=%lu tpr=%lu svr=%lu lvtt=%lu tmic=%lu tdcr=%lu "
+          "icr=%lu | rd tmc=%lu id=%lu irr=%lu isr=%lu | hot %lx:%lu %lx:%lu\n",
+          (UINT64)mApicMsrWrites[0x0B], (UINT64)mApicMsrWrites[0x08],
+          (UINT64)mApicMsrWrites[0x0F], (UINT64)mApicMsrWrites[0x32],
+          (UINT64)mApicMsrWrites[0x38], (UINT64)mApicMsrWrites[0x3E],
+          (UINT64)mApicMsrWrites[0x30],
+          (UINT64)mApicMsrReads[0x39], (UINT64)mApicMsrReads[0x02],
+          (UINT64)mApicMsrReads[0x20], (UINT64)mApicMsrReads[0x10],
+          mApicRip[BestA], (UINT64)mApicRipCount[BestA],
+          mApicRip[BestB], (UINT64)mApicRipCount[BestB]));
+
+  //
+  // The REAL local APIC's timer registers, sampled from root mode, plus the
+  // emulated TSC: the timer's actual frequency (counts per TSC tick) and the
+  // programmed period then fall out of two consecutive heartbeats.
+  //
+  if (ApicX2ApicMode ()) {
+    UINTN  Base = ApicMmioBase ();
+
+    DEBUG ((DEBUG_INFO,
+            " |lapic lvtt=%lx tdcr=%lx tmic=%lx cur=%lx tsc=%lx\n",
+            (UINT64)MmioRead32 (Base + 0x320),
+            (UINT64)MmioRead32 (Base + 0x3E0),
+            (UINT64)MmioRead32 (Base + 0x380),
+            (UINT64)MmioRead32 (Base + 0x390),
+            AsmReadTsc ()));
+  }
+}
+
+//
+// Hot-MSR histogram over EVERY trapped MSR (not just the x2APIC range).  The
+// storm may be an MSR the x2APIC summary does not name, so this keeps the
+// three busiest read and write indices with their counts and last guest RIP.
+//
+#define MSR_TRACE_SLOTS  12
+
+STATIC UINT32  mHotMsrIndex[2][MSR_TRACE_SLOTS];
+STATIC UINT32  mHotMsrCount[2][MSR_TRACE_SLOTS];
+STATIC UINT64  mHotMsrRip[2][MSR_TRACE_SLOTS];
+STATIC UINT32  mHotMsrNext[2];
+
+VOID
+MsrTraceHot (
+  IN UINT32   Msr,
+  IN BOOLEAN  Write,
+  IN UINT64   Rip
+  )
+{
+  UINT32  Dir;
+  UINT32  Slot;
+
+  if (!FeaturePcdGet (PcdSse42HvApicTrace)) {
+    return;
+  }
+  Dir = Write ? 1 : 0;
+  for (Slot = 0; Slot < MSR_TRACE_SLOTS; Slot++) {
+    if (mHotMsrCount[Dir][Slot] != 0 && mHotMsrIndex[Dir][Slot] == Msr) {
+      mHotMsrCount[Dir][Slot]++;
+      mHotMsrRip[Dir][Slot] = Rip;
+      return;
+    }
+  }
+  for (Slot = 0; Slot < MSR_TRACE_SLOTS; Slot++) {
+    if (mHotMsrCount[Dir][Slot] == 0) {
+      mHotMsrIndex[Dir][Slot] = Msr;
+      mHotMsrCount[Dir][Slot] = 1;
+      mHotMsrRip[Dir][Slot]   = Rip;
+      return;
+    }
+  }
+  Slot = mHotMsrNext[Dir];
+  mHotMsrNext[Dir] = (Slot + 1) % MSR_TRACE_SLOTS;
+  mHotMsrIndex[Dir][Slot] = Msr;
+  mHotMsrCount[Dir][Slot] = 1;
+  mHotMsrRip[Dir][Slot]   = Rip;
+}
+
+STATIC
+UINT32
+MsrTraceTop (
+  IN UINT32  Dir,
+  IN UINT32  Rank
+  )
+{
+  UINT32  Slot;
+  UINT32  Best;
+  UINT32  Seen;
+  UINT32  PrevBest;
+
+  PrevBest = 0xFFFFFFFFu;
+  Best     = 0xFFFFFFFFu;
+  for (Seen = 0; Seen <= Rank; Seen++) {
+    Best = 0xFFFFFFFFu;
+    for (Slot = 0; Slot < MSR_TRACE_SLOTS; Slot++) {
+      if ((mHotMsrCount[Dir][Slot] == 0) || (Slot == PrevBest)) {
+        continue;
+      }
+      if ((Best == 0xFFFFFFFFu) ||
+          (mHotMsrCount[Dir][Slot] > mHotMsrCount[Dir][Best])) {
+        Best = Slot;
+      }
+    }
+    if (Best == 0xFFFFFFFFu) {
+      return Slot;
+    }
+    PrevBest = Best;
+  }
+  return Best;
+}
+
+VOID
+MsrTraceLine (
+  VOID
+  )
+{
+  UINT32  A;
+  UINT32  B;
+  UINT32  C;
+
+  if (!FeaturePcdGet (PcdSse42HvApicTrace)) {
+    return;
+  }
+  A = MsrTraceTop (1, 0);
+  B = MsrTraceTop (1, 1);
+  C = MsrTraceTop (1, 2);
+  DEBUG ((DEBUG_INFO,
+          " |msrwr %lx:%lu@%lx %lx:%lu@%lx %lx:%lu@%lx",
+          (UINT64)mHotMsrIndex[1][A], (UINT64)mHotMsrCount[1][A],
+          mHotMsrRip[1][A], (UINT64)mHotMsrIndex[1][B],
+          (UINT64)mHotMsrCount[1][B], mHotMsrRip[1][B],
+          (UINT64)mHotMsrIndex[1][C], (UINT64)mHotMsrCount[1][C],
+          mHotMsrRip[1][C]));
+  A = MsrTraceTop (0, 0);
+  B = MsrTraceTop (0, 1);
+  C = MsrTraceTop (0, 2);
+  DEBUG ((DEBUG_INFO,
+          " |msrrd %lx:%lu@%lx %lx:%lu@%lx %lx:%lu@%lx",
+          (UINT64)mHotMsrIndex[0][A], (UINT64)mHotMsrCount[0][A],
+          mHotMsrRip[0][A], (UINT64)mHotMsrIndex[0][B],
+          (UINT64)mHotMsrCount[0][B], mHotMsrRip[0][B],
+          (UINT64)mHotMsrIndex[0][C], (UINT64)mHotMsrCount[0][C],
+          mHotMsrRip[0][C]));
+}
+
+
+//
 // The firmware (firmware MP services, OVMF, Clover) runs with the real
 // APIC_BASE - xAPIC - exactly as before.  Only the OS handoff opts into the
 // x2APIC-only virtual platform.

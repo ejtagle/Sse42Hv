@@ -155,6 +155,21 @@
   # interrupted by a live timer interrupt, which is the remaining post-launch bug.
   gSse42HvTokenSpaceGuid.PcdSse42HvVerbose|FALSE
 
+  #
+  # KVM compatibility shim: report the KVM vendor signature (and zero KVM
+  # feature bits) so a Linux guest takes the hypervisor x2APIC path while
+  # keeping its IO-APIC.  FALSE (default) keeps this hypervisor's own vendor
+  # and the honest "no x2APIC without IO-APIC replacement" platform.  See
+  # docs/X2APIC_KVM_COMPAT.md.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat|FALSE
+
+  # Diagnostic x2APIC MSR / external-interrupt accounting (storm forensics).
+  gSse42HvTokenSpaceGuid.PcdSse42HvApicTrace|FALSE
+
+  # TEST ONLY: lock the x2APIC-only platform at driver entry (see the DEC).
+  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|FALSE
+
 [Components]
   Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf
 

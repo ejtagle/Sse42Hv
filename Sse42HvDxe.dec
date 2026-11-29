@@ -98,6 +98,50 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|TRUE|BOOLEAN|0x0000000A
 
+  #
+  # KVM COMPATIBILITY SHIM (docs/X2APIC_KVM_COMPAT.md).  FALSE (default): the
+  # hypervisor tells the truth - CPUID.40000000H carries this driver's own
+  # vendor signature and CPUID.40000001H carries a zero feature word, so a
+  # Linux guest sees X86_FEATURE_HYPERVISOR but no registered hypervisor
+  # driver, x86_init.hyper.x2apic_available() stays the no-op default and
+  # Linux refuses to run x2APIC while an IO-APIC is present
+  # ("x2apic: IRQ remapping doesn't support X2APIC mode").
+  #
+  # TRUE: leaf 0x40000000 reports the KVM signature ("KVMKVMKVM") and leaf
+  # 0x40000001 still reports ZERO feature bits.  The bare vendor signature is
+  # enough for Linux's x86_hyper_kvm to register .x2apic_available =
+  # kvm_para_available (which is `kvm_cpuid_base() != 0`, i.e. the signature
+  # alone), so try_to_enable_x2apic() takes the guest path: Linux enables
+  # x2APIC at runtime, calls x2apic_set_max_apicid(255) and keeps the
+  # firmware IO-APIC.  That is the only combination that gives this guest the
+  # trappable (MSR-based) APIC *and* a booting platform.
+  #
+  # Nothing else may be advertised here: kvm_para_has_feature() reads the zero
+  # feature word, so kvmclock, steal time, PV EOI, async page faults, PV IPI /
+  # TLB flush and PV spinlocks all stay disabled - every one of them is a
+  # hypercall interface this driver does not implement.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat|FALSE|BOOLEAN|0x0000000B
+
+  #
+  # DIAGNOSTIC (default FALSE): count every trapped x2APIC MSR read/write with
+  # its last value and guest RIP, plus the external-interrupt vector
+  # histogram, and print the totals in the VM-exit heartbeat.  This is how the
+  # LAPIC-timer storm was diagnosed (docs/X2APIC_ROOT_CAUSE.md); compiled to
+  # nothing when FALSE because FeaturePcdGet() is a constant.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvApicTrace|FALSE|BOOLEAN|0x0000000C
+
+  #
+  # TEST ONLY (default FALSE): take the x2APIC-only platform lock at driver
+  # entry instead of at ReadyToBoot.  Firmware that never reaches ReadyToBoot
+  # (Clover) therefore boots the guest on the x2APIC-only virtual platform -
+  # the configuration used to reproduce and diagnose the LAPIC-timer storm.
+  # Production must keep this FALSE: the firmware's own MP bring-up has to run
+  # in xAPIC mode (see the comment at the entry-time MADT rewrite).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|FALSE|BOOLEAN|0x0000000D
+
 [PcdsFixedAtBuild]
   #
   # ACPI PM1a_CNT (power management control) I/O port whose write

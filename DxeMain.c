@@ -907,12 +907,19 @@ GuestModeSelfTest (
 
     //
     // Hypervisor leaf through the exit path (library function form).
-    // The vendor is ours, not KVM's: see the SSE42HV_HV_VENDOR_* block in
-    // Internal.h and the decision note in Cpuid.c.
+    // The vendor is ours, or KVM's when the compatibility shim is compiled in:
+    // see the SSE42HV_HV_VENDOR_* / SSE42HV_KVM_VENDOR_* block in Internal.h
+    // and the decision note in Cpuid.c.
     //
     AsmCpuid (0x40000000, &T, &Eb, &Ec, &Ed);
-    if (T == 0x40000001u && Eb == SSE42HV_HV_VENDOR_EBX &&
-        Ec == SSE42HV_HV_VENDOR_ECX && Ed == SSE42HV_HV_VENDOR_EDX) {
+    if (T == 0x40000001u &&
+        (((Eb == SSE42HV_HV_VENDOR_EBX) &&
+          (Ec == SSE42HV_HV_VENDOR_ECX) &&
+          (Ed == SSE42HV_HV_VENDOR_EDX)) ||
+         (FeaturePcdGet (PcdSse42HvKvmCompat) &&
+          (Eb == SSE42HV_KVM_VENDOR_EBX) &&
+          (Ec == SSE42HV_KVM_VENDOR_ECX) &&
+          (Ed == SSE42HV_KVM_VENDOR_EDX)))) {
       DEBUG ((DEBUG_INFO, "[Sse42Hv] guest CPUID hypervisor leaf OK\n"));
       Pass++;
     } else {
@@ -2362,6 +2369,21 @@ Sse42HvDxeEntry (
       //
       Sse42HvApTeardownSweep (NumCpus);
     }
+  }
+
+  //
+  // TEST ONLY (PcdSse42HvForceX2ApicPlatform): take the x2APIC-only platform
+  // lock here, at driver entry, so a firmware that never reaches ReadyToBoot
+  // (Clover) still boots the guest on the x2APIC-only virtual platform.  The
+  // MADT rewrite below then omits the IO-APIC, which is exactly the
+  // configuration the LAPIC-timer-storm diagnosis needs.  Production keeps the
+  // PCD FALSE and takes the lock at the OS handoff only.
+  //
+  if (FeaturePcdGet (PcdSse42HvForceX2ApicPlatform)) {
+    ApicLockX2ApicPlatform ();
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] x2APIC-only platform FORCED at driver entry (test PCD) - "
+            "the MADT rewrite drops the IO-APIC\n"));
   }
 
   //

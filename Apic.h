@@ -20,5 +20,10 @@ EFI_STATUS  ApicMsrWrite      (IN UINT32 Msr, IN UINT64 Value);
 EFI_STATUS  ApicSendInitIpi   (IN UINT32 DestApicId);
 EFI_STATUS  ApicSendSipi      (IN UINT32 DestApicId, IN UINT8 Vector);
 EFI_STATUS  ApicSelfTest      (OUT UINT32 *Failures);
+VOID        ApicTraceAccess   (IN UINT32 Msr, IN BOOLEAN Write, IN UINT64 Value, IN UINT64 Rip);
+VOID        ApicTraceDump     (VOID);
+VOID        ApicTraceLine     (VOID);
+VOID        MsrTraceHot       (IN UINT32 Msr, IN BOOLEAN Write, IN UINT64 Rip);
+VOID        MsrTraceLine      (VOID);
 
 #endif // SSE42HV_APIC_H
