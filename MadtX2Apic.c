@@ -37,6 +37,7 @@
 #define FADT_APIC_PHYSICAL  0x00080000u   /* ACPI_FADT_APIC_PHYSICAL = FADT flags bit 19 */
 #define RSDP_SIG_0          0x52          /* 'R' */
 #define ACPI_HDR_SIZE       36u
+#define ACPI_HDR_CHECKSUM   9u            /* checksum byte in every SDT header */
 #define MADT_HDR_EXTRA      8u            /* local APIC address + flags */
 #define MADT_ENTRY_START    (ACPI_HDR_SIZE + MADT_HDR_EXTRA)
 
@@ -52,6 +53,18 @@
 #define MADT_LAPIC_NMI_LEN  6u
 #define MADT_LX2APIC_NMI_LEN 12u
 
+/**
+  Compute the value that belongs in an ACPI table's checksum byte: the byte
+  that makes the 8-bit sum over the table length zero.
+
+  The checksum byte itself (header offset 9) is EXCLUDED from the sum.  Every
+  caller runs this against a table that still carries the previous checksum
+  (the rebuilt MADT copies 36 header bytes, old checksum included; the
+  RSDT/XSDT keeps its own), and including it made the new checksum depend on
+  the old value: new = 0x100 - (rest + old) stored at offset 9 leaves the
+  table summing to -old, not 0.  Measured in the guest as
+  "Incorrect checksum in table [APIC] - 0xE7, should be 0x32".
+**/
 STATIC
 UINT8
 AcpiChecksum (
@@ -61,10 +74,47 @@ AcpiChecksum (
 {
   UINT8  Sum = 0;
   UINTN  i;
+
   for (i = 0; i < Length; i++) {
+    if (i == ACPI_HDR_CHECKSUM) {
+      continue;
+    }
     Sum = (UINT8)(Sum + Table[i]);
   }
   return (UINT8)(0x100 - Sum);
+}
+
+/**
+  Log the checksum proof for one mutated table.
+
+  @param[in] Tag     Table name for the log line.
+  @param[in] Table   Table base.
+  @param[in] Length  Length the checksum covers (the table's own length).
+**/
+STATIC
+VOID
+AcpiLogChecksum (
+  IN CONST CHAR8  *Tag,
+  IN CONST UINT8  *Table,
+  IN UINTN         Length
+  )
+{
+  UINT8  Sum = 0;
+  UINTN  i;
+
+  for (i = 0; i < Length; i++) {
+    Sum = (UINT8)(Sum + Table[i]);
+  }
+  if (Sum == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ACPI checksum: %a len=0x%lx stored=0x%02x sum=0x00\n",
+            Tag, (UINT64)Length, (UINT32)Table[ACPI_HDR_CHECKSUM]));
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI checksum: %a len=0x%lx stored=0x%02x sum=0x%02x "
+            "(NON-ZERO - the OS will warn about this table)\n",
+            Tag, (UINT64)Length, (UINT32)Table[ACPI_HDR_CHECKSUM], (UINT32)Sum));
+  }
 }
 
 STATIC
@@ -292,8 +342,6 @@ AcpiClaimPhysicalApic (
   UINT8   *Fadt;
   UINT32   Len;
   UINT32   Flags;
-  UINT8    Sum;
-  UINTN    i;
 
   Fadt = AcpiLocateTable (FADT_SIG, &Sdt, &SlotOffset, &EntrySize);
   if (Fadt == NULL) {
@@ -314,12 +362,8 @@ AcpiClaimPhysicalApic (
     return;
   }
   *(UINT32 *)(Fadt + FADT_FLAGS_OFF) = Flags | FADT_APIC_PHYSICAL;
-  Fadt[9] = 0;
-  Sum = 0;
-  for (i = 0; i < Len; i++) {
-    Sum = (UINT8)(Sum + Fadt[i]);
-  }
-  Fadt[9] = (UINT8)(0x100 - Sum);
+  Fadt[ACPI_HDR_CHECKSUM] = AcpiChecksum (Fadt, Len);
+  AcpiLogChecksum ("FADT", Fadt, Len);
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] FADT: APIC_PHYSICAL claimed (flags 0x%x -> 0x%x, rev %u)\n",
           Flags, Flags | FADT_APIC_PHYSICAL, (UINT32)Fadt[8]));
@@ -703,7 +747,8 @@ Sse42HvMadtExposeX2Apic (
   }
 
   *(UINT32 *)(NewTable + 4) = (UINT32)Dst;
-  NewTable[9] = AcpiChecksum (NewTable, Dst);
+  NewTable[ACPI_HDR_CHECKSUM] = AcpiChecksum (NewTable, Dst);
+  AcpiLogChecksum ("MADT", NewTable, Dst);
 
   //
   // Repoint the XSDT/RSDT at the replacement and fix that checksum too.
@@ -716,7 +761,8 @@ Sse42HvMadtExposeX2Apic (
   {
     UINT32  SdtLen = *(UINT32 *)(Sdt + 4);
     if (SdtLen >= ACPI_HDR_SIZE && SdtLen <= 0x10000) {
-      Sdt[9] = AcpiChecksum (Sdt, SdtLen);
+      Sdt[ACPI_HDR_CHECKSUM] = AcpiChecksum (Sdt, SdtLen);
+      AcpiLogChecksum ((EntrySize == 8) ? "XSDT" : "RSDT", Sdt, SdtLen);
     }
   }
 
