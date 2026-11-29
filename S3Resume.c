@@ -1361,7 +1361,17 @@ S3WakeChainPrepare (
             "[Sse42Hv] S3 wake: FADT not found (call %lu)\n", (UINT64)Calls));
     goto NotFound;
   }
-  Facs = *(UINT64 *)(UINTN)(Fadt + 0x84);            // X_FIRMWARE_CTRL
+  //
+  // X_FIRMWARE_CTRL (FADT offset 0x84) only exists in an ACPI 2.0+ FADT: the
+  // ACPI 1.0 table ends at 0x74.  An unguarded read past the end of a short
+  // FADT consumes whatever follows it in memory, and a garbage non-zero value
+  // there is taken as a real FACS pointer - which can disarm the wake chain
+  // (or arm it onto random memory) on firmware that is perfectly serviceable
+  // through the legacy FIRMWARE_CTRL field.  Gate on the table's own length.
+  //
+  if (*(UINT32 *)(UINTN)(Fadt + 4) >= 0x88) {
+    Facs = *(UINT64 *)(UINTN)(Fadt + 0x84);          // X_FIRMWARE_CTRL
+  }
   if (Facs == 0) {
     Facs = *(UINT32 *)(UINTN)(Fadt + 0x24);          // FIRMWARE_CTRL
   }
@@ -2720,7 +2730,14 @@ S3TestTriggerS3 (
     return;
   }
 
-  Facs = *(UINT64 *)(UINTN)(Fadt + 0x84);          // X_FIRMWARE_CTRL
+  //
+  // Same length gate as S3WakeChainPrepare: a pre-2.0 FADT has no
+  // X_FIRMWARE_CTRL field, and reading offset 0x84 from it would fabricate a
+  // waking vector out of the following table.
+  //
+  if (*(UINT32 *)(UINTN)(Fadt + 4) >= 0x88) {
+    Facs = *(UINT64 *)(UINTN)(Fadt + 0x84);          // X_FIRMWARE_CTRL
+  }
   if (Facs == 0) {
     Facs = *(UINT32 *)(UINTN)(Fadt + 0x24);        // FIRMWARE_CTRL
   }
