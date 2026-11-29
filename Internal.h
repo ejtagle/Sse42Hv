@@ -495,6 +495,7 @@ extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
   the halt loop.  A silent root-mode halt is impossible to diagnose otherwise.
 **/
 VOID
+EFIAPI
 VmxResumeFailure (
   VOID
   );

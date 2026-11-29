@@ -3367,6 +3367,7 @@ STATIC UINT32  mTotalExits = 0;
 // rejected.  Without it a failed resume is a silent root-mode halt.
 //
 VOID
+EFIAPI
 VmxResumeFailure (
   VOID
   )
@@ -6524,11 +6525,16 @@ VmxExitDispatch (
       // disabled - the guest sees #UD.
       //
       case VmxExitReasonVmcall:
-        mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
-        VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
-                  VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
-                  (VECTOR_UD & 0xFF));
-        VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 3);
+        //
+        // #D: go through the same helper as every other injection site, so the
+        // entry instruction-length field is cleared consistently (it must be 0
+        // for a type-3 hardware exception; leaving the previous exit's length in
+        // it relies on the processor ignoring the field, which is exactly the
+        // kind of drift that produced VM-entry failure 28 before V3).
+        //
+        VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                                VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                                (VECTOR_UD & 0xFF));
         Action = ExitActionResume;
         break;
 
