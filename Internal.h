@@ -103,6 +103,18 @@
 #define SSE42HV_HV_VENDOR_EDX  0x00006578u    // "xe\0\0"
 
 //
+// KVM vendor signature ("KVMKVMKVM\0\0\0"), reported INSTEAD of the above only
+// when PcdSse42HvKvmCompat is on.  The feature word at leaf 0x40000001 stays
+// zero in both cases: the vendor string exists solely to make Linux's
+// x86_hyper_kvm register kvm_para_available() as its x2apic_available() hook
+// (see the long note in Cpuid.c).  DxeMain.c's guest-mode self-test accepts
+// whichever of the two signatures the build actually reports.
+//
+#define SSE42HV_KVM_VENDOR_EBX  0x4B4D564Bu   // "KVMK"
+#define SSE42HV_KVM_VENDOR_ECX  0x564B4D56u   // "VMKV"
+#define SSE42HV_KVM_VENDOR_EDX  0x0000004Du   // "M\0\0\0"
+
+//
 // 5a: root-mode NMI accounting.  NMI_EXITING only turns an NMI delivered to
 // the *guest* into a VM exit; an NMI that arrives while the CPU is already in
 // VMX root (i.e. inside any exit handler) is delivered through the root IDT.

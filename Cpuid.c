@@ -126,6 +126,46 @@
 #define HV_VENDOR_EDX  SSE42HV_HV_VENDOR_EDX
 
 //
+// KVM compatibility shim (PcdSse42HvKvmCompat, default FALSE).
+//
+// WHY THIS EXISTS.  Linux 6.10 has no non-hypervisor x2APIC + IO-APIC
+// configuration.  try_to_enable_x2apic() refuses x2APIC unless interrupt
+// remapping is in x2APIC mode (CONFIG_IRQ_REMAP is not set in this guest) or
+// x86_init.hyper.x2apic_available() returns true, and the ONLY hypervisor
+// driver that installs that hook is KVM:
+//
+//     arch/x86/kernel/kvm.c:  const struct hypervisor_x86 x86_hyper_kvm = {
+//                               .init.x2apic_available = kvm_para_available,
+//
+//     bool kvm_para_available(void)
+//     {
+//             return kvm_cpuid_base() != 0;
+//     }
+//
+// kvm_cpuid_base() is a signature scan for "KVMKVMKVM" over
+// 0x40000000..0x4000FF00, gated only on CPUID.1:ECX[31] (hypervisor
+// present, already set).  **No KVM feature bit is involved**: the hook is
+// true off the bare vendor string.  When it returns true, Linux enables
+// x2APIC at runtime (IA32_APIC_BASE[10]), calls x2apic_set_max_apicid(255)
+// (which is what keeps apic_id_valid(32768) false, so setup_IO_APIC() does
+// not BUG_ON) and keeps the firmware IO-APIC.
+//
+// This driver still advertises a ZERO feature word at 0x40000001, so nothing
+// else can activate: kvmclock (CLOCKSOURCE/CLOCKSOURCE2), steal time, PV EOI,
+// async page faults, PV IPI/TLB flush/sched-yield and PV spinlocks are all
+// kvm_para_has_feature() gates on that word.  The vendor string is a lie only
+// about the name; every interface behind it is honestly absent, and
+// kvm_para_available() is the one thing Linux keys on the name alone.
+//
+//   EBX = "KVMK"   -> 0x4B4D564B
+//   ECX = "VMKV"   -> 0x564B4D56
+//   EDX = "M\0\0\0" -> 0x0000004D
+//
+#define KVM_VENDOR_EBX  SSE42HV_KVM_VENDOR_EBX
+#define KVM_VENDOR_ECX  SSE42HV_KVM_VENDOR_ECX
+#define KVM_VENDOR_EDX  SSE42HV_KVM_VENDOR_EDX
+
+//
 // TRUE if the host implements CPUID leaf 7 (structured extended features).
 //
 // Leaf 7 was introduced with Sandy Bridge (family 6, model 0x2A).  Older
@@ -249,6 +289,28 @@ CpuidHandle (
       Ecx |= CPUID_FEATURE_HYPERVISOR;
       break;
 
+    case 0x6:
+      //
+      // Thermal / power-management leaf.  This one is passed through from the
+      // HOST (Bochs forwards its own CPUID leaf 6), so on a modern host the
+      // guest sees APERF/MPERF support and Linux then reads IA32_APERF (0xE8)
+      // and IA32_MPERF (0xE7) on EVERY scheduler tick
+      // (arch_scale_freq_tick()).  Those MSRs are not implemented by this
+      // driver's MSR emulation and, more importantly, do not exist on the
+      // Wolfdale-class CPU this platform claims to be: every read is
+      // synthesised as 0, and each read is a VM exit.
+      //
+      // Measured consequence on the x2APIC-only Clover platform, where the
+      // LAPIC timer is the guest's only tick source: 4 VM exits per tick
+      // (timer delivery + EOI WRMSR + the two APERF/MPERF RDMSRs) and the
+      // guest's entire throughput went into servicing them - a livelock at
+      // "PM: RTC time".  Half of that cost is a feature this virtual CPU does
+      // not have, so hide it: an unadvertised feature is never read.
+      //
+      Ecx &= ~BIT0;    // APERF/MPERF (hardware coordination feedback)
+      Ecx &= ~BIT1;    // APERF/MPERF "is a linear function" (implies bit 0)
+      break;
+
     case 0xD: {
       //
       // XSAVE state enumeration.  Leaf 0xD is only architecturally valid
@@ -349,17 +411,30 @@ CpuidHandle (
       if (Leaf >= CPUID_HYPERVISOR_LEAF_BASE && Leaf <= 0x4FFFFFFFu) {
         if (Leaf == CPUID_HYPERVISOR_LEAF_BASE) {
           Eax = CPUID_HYPERVISOR_LEAF_BASE + 1;   // max hypervisor leaf
-          Ebx = HV_VENDOR_EBX;
-          Ecx = HV_VENDOR_ECX;
-          Edx = HV_VENDOR_EDX;
+          if (FeaturePcdGet (PcdSse42HvKvmCompat)) {
+            //
+            // KVM compatibility shim: the vendor signature is what makes
+            // Linux's x86_hyper_kvm register kvm_para_available as
+            // x2apic_available.  The feature word below stays zero.
+            //
+            Ebx = KVM_VENDOR_EBX;
+            Ecx = KVM_VENDOR_ECX;
+            Edx = KVM_VENDOR_EDX;
+          } else {
+            Ebx = HV_VENDOR_EBX;
+            Ecx = HV_VENDOR_ECX;
+            Edx = HV_VENDOR_EDX;
+          }
         } else if (Leaf == CPUID_HYPERVISOR_LEAF_BASE + 1) {
           //
           // Feature word: honestly zero.  There is no KVM (or other PV)
           // interface in this driver - no hypercalls, no PV MSRs, no PV
           // IPI/TLB/EOI - so claiming any feature here would send a guest
-          // down a paravirtualisation path that does not exist.  The
-          // vendor string above is ours precisely so a guest does not
-          // interpret this silence as a broken KVM.
+          // down a paravirtualisation path that does not exist.  With
+          // PcdSse42HvKvmCompat on, the vendor string above says "KVM" while
+          // this word still says "no interface": Linux's kvmclock, steal
+          // time, PV EOI, async PF, PV IPI/TLB and PV spinlocks are all
+          // kvm_para_has_feature() gates, so none of them can activate.
           //
           Eax = 0;
           Ebx = 0;
