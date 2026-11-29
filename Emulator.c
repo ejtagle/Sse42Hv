@@ -1480,6 +1480,7 @@ PcmpxstrCompute (
   IN  CONST UINT8  *B,
   IN  UINT8         Imm,
   IN  BOOLEAN       ExplicitLength,
+  IN  BOOLEAN       Length16,
   OUT UINT16       *IntRes2Out,
   OUT UINTN        *LanesAOut,
   OUT UINTN        *LanesBOut
@@ -1494,8 +1495,20 @@ PcmpxstrCompute (
     // length).  A negative count is legal and common - -1 means one element -
     // so it must not be reinterpreted as 0xFFFFFFFF and clamped to 16.
     //
-    LanesA = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RAX), Imm);
-    LanesB = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RDX), Imm);
+    // MV6: the length registers follow the operand-size attribute, which for
+    // these opcodes is 16 only in a 16-bit code segment: the mandatory 66 prefix
+    // is part of the opcode, not an operand-size override, so OpSize16 (which
+    // this file derives from Has66 in a 64-bit context) must NOT be used here.
+    // Reading EAX in 16-bit code picked up the upper half of a register the
+    // guest never set, which silently changed the effective length.
+    //
+    if (Length16) {
+      LanesA = PcmpxstrExplicitLength ((INT32)(INT16)X86GetGpr16 (REG_RAX), Imm);
+      LanesB = PcmpxstrExplicitLength ((INT32)(INT16)X86GetGpr16 (REG_RDX), Imm);
+    } else {
+      LanesA = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RAX), Imm);
+      LanesB = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RDX), Imm);
+    }
   } else {
     LanesA = PcmpxstrImplicitLength (A, Imm);
     LanesB = PcmpxstrImplicitLength (B, Imm);
@@ -1546,7 +1559,7 @@ EmuPcmpxstr (
     GUEST_MEM_READ (In->MemAddr, B, sizeof (B));
   }
 
-  PcmpxstrCompute (A, B, Imm, ExplicitLength, &IntRes2, &LenA, &LenB);
+  PcmpxstrCompute (A, B, Imm, ExplicitLength, In->Mode16, &IntRes2, &LenA, &LenB);
 
   //
   // Output by opcode.  *I (0x61/0x63) always writes ECX (LSB/MSB by imm8[6]);
@@ -1595,7 +1608,17 @@ EmuPcmpxstr (
       Index = 0;
       while (((IntRes2 >> Index) & 1) == 0) Index++;
     }
-    X86SetGpr32 (REG_RCX, Index);
+    //
+    // MV6: in a 16-bit code segment the destination is CX, so only the low half
+    // of ECX changes.  A 32-bit write here also zero-extends into RCX, which no
+    // 16-bit form of this instruction does.  Mode16, not OpSize16: see the
+    // mandatory-prefix note in PcmpxstrCompute.
+    //
+    if (In->Mode16) {
+      X86SetGpr16 (REG_RCX, (UINT16)Index);
+    } else {
+      X86SetGpr32 (REG_RCX, Index);
+    }
   }
 
   //

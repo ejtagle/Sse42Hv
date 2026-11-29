@@ -1078,9 +1078,14 @@ EmuRdrandRdseed (
   // Write the destination register.  The destination is in the Rm
   // field (the ModR/M rm field, REX.B-extended), not Reg.
   //
+  // MV6: the width comes from the effective operand size, not from the 66
+  // prefix.  In a 16-bit context (a VM86 guest) the *default* operand size is
+  // 16 and 66 raises it to 32, so testing Has66 got both halves backwards
+  // there: RDRAND wrote a full 32-bit register and clobbered EDX[31:16].
+  //
   if (In->Rex & REX_W) {
     X86SetGpr64 ((X86_GPR)In->Rm, Val);
-  } else if (In->Legacy.Has66) {
+  } else if (In->OpSize16) {
     X86SetGpr16 ((X86_GPR)In->Rm, (UINT16)Val);
   } else {
     X86SetGpr32 ((X86_GPR)In->Rm, (UINT32)Val);
@@ -1152,17 +1157,19 @@ EmuMovbe (
     return EFI_UNSUPPORTED;
   }
   //
-  // Operand size: 66 -> 16-bit, REX.W -> 64-bit, else 32-bit.
-  // These instructions always have a memory operand (Mod != 3);
-  // the silicon would #GP on a register-direct encoding.
+  // Operand size: REX.W -> 64-bit, else the effective operand size (16 in a
+  // 16-bit context, 16 with a 66 prefix, 32 otherwise).  MV6: this used to test
+  // the 66 prefix directly, so a MOVBE in a VM86 guest moved 4 bytes and wrote
+  // a 32-bit register where the architecture moves 2 and writes 16 bits.
+  // REX.W is tested first on purpose: 66 REX.W is a 64-bit operand.
   //
   if (In->Mod == 3) {
     return EFI_DEVICE_ERROR;
   }
-  if (In->Legacy.Has66) {
-    Width = 2;
-  } else if (In->Rex & REX_W) {
+  if (In->Rex & REX_W) {
     Width = 8;
+  } else if (In->OpSize16) {
+    Width = 2;
   } else {
     Width = 4;
   }
