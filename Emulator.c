@@ -186,6 +186,27 @@ EmulatorGetPendingFault (OUT UINT8 *Vector, OUT UINT32 *ErrorCode, OUT UINT64 *C
   return TRUE;
 }
 
+//
+// Record a #GP for the current CPU.  Used when the emulator cannot resolve an
+// operand for a reason that is not a guest page fault - notably a VMREAD of a
+// segment base that this VMX implementation does not support.  Substituting a
+// base of 0 would silently emulate the instruction against the wrong memory, so
+// the decode is abandoned and the guest gets the architectural fault instead.
+//
+STATIC
+VOID
+EmulatorSetPendingGp (
+  VOID
+  )
+{
+  UINTN Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU) return;
+  mPendingFault[Cpu].Valid = TRUE;
+  mPendingFault[Cpu].Vector = 13;      // #GP
+  mPendingFault[Cpu].ErrorCode = 0;
+  mPendingFault[Cpu].Cr2 = 0;
+}
+
 STATIC
 EFI_STATUS
 EmulatorGetPagingState (OUT GUEST_PAGING_STATE *State)
@@ -531,33 +552,48 @@ X86SetXmm (
 // those two - here the bases are real (VM86: selector << 4).
 //
 STATIC
-UINT64
+BOOLEAN
 SegBaseForMemOperand16 (
-  IN X86_DECODED_INSN  *In,
-  IN BOOLEAN            BaseIsBp
+  IN  X86_DECODED_INSN  *In,
+  IN  BOOLEAN            BaseIsBp,
+  OUT UINT64            *SegBase
   )
 {
   X86_SEGMENT_OVERRIDE  Seg = In->Legacy.Segment;
   UINTN                 Cpu = VmxGetCurrentCpuIndex ();
   UINTN                 Base = 0;
+  EFI_STATUS            Status = EFI_SUCCESS;
 
   if (Seg == X86_SEG_DEFAULT) {
     Seg = BaseIsBp ? X86_SEG_SS : X86_SEG_DS;
   }
   if ((Cpu < SSE42HV_MAX_VCPU) && gVmxContext[Cpu].VmxOn) {
     switch (Seg) {
-      case X86_SEG_ES: (VOID)VmxRead (VMCS_GUEST_ES_BASE, &Base); break;
-      case X86_SEG_CS: (VOID)VmxRead (VMCS_GUEST_CS_BASE, &Base); break;
-      case X86_SEG_SS: (VOID)VmxRead (VMCS_GUEST_SS_BASE, &Base); break;
-      case X86_SEG_DS: (VOID)VmxRead (VMCS_GUEST_DS_BASE, &Base); break;
-      case X86_SEG_FS: (VOID)VmxRead (VMCS_GUEST_FS_BASE, &Base); break;
-      case X86_SEG_GS: (VOID)VmxRead (VMCS_GUEST_GS_BASE, &Base); break;
+      case X86_SEG_ES: Status = VmxRead (VMCS_GUEST_ES_BASE, &Base); break;
+      case X86_SEG_CS: Status = VmxRead (VMCS_GUEST_CS_BASE, &Base); break;
+      case X86_SEG_SS: Status = VmxRead (VMCS_GUEST_SS_BASE, &Base); break;
+      case X86_SEG_DS: Status = VmxRead (VMCS_GUEST_DS_BASE, &Base); break;
+      case X86_SEG_FS: Status = VmxRead (VMCS_GUEST_FS_BASE, &Base); break;
+      case X86_SEG_GS: Status = VmxRead (VMCS_GUEST_GS_BASE, &Base); break;
       default: break;
+    }
+    if (EFI_ERROR (Status)) {
+      //
+      // A base that cannot be read is NOT base 0: silently substituting zero
+      // would emulate the instruction against guest memory it never addressed
+      // (a wrong read is silent corruption, a wrong write is worse).  The
+      // long-mode path below treats the same VMREAD failure as fatal, so do
+      // the same here - abandon the decode and let the dispatcher deliver the
+      // pending #GP.
+      //
+      EmulatorSetPendingGp ();
+      return FALSE;
     }
   } else {
     Base = (UINTN)mTestSegBase[(UINT32)Seg & 7];
   }
-  return (UINT64)Base;
+  *SegBase = (UINT64)Base;
+  return TRUE;
 }
 
 //
@@ -566,12 +602,14 @@ SegBaseForMemOperand16 (
 // wraps at 64 KiB before the segment base is added.
 //
 STATIC
-UINT64
+BOOLEAN
 DecodeMemOperand16 (
-  X86_DECODED_INSN  *In
+  IN  X86_DECODED_INSN  *In,
+  OUT UINT64            *Addr
   )
 {
   UINT32   Off;
+  UINT64   SegBase;
   BOOLEAN  BaseIsBp = FALSE;
   UINT32   Bx = (UINT32)(X86GetGpr64 (REG_RBX) & 0xFFFF);
   UINT32   Bp = (UINT32)(X86GetGpr64 (REG_RBP) & 0xFFFF);
@@ -596,19 +634,24 @@ DecodeMemOperand16 (
     default: Off = Bx; break;
   }
   Off = (UINT32)((Off + (UINT32)In->Disp) & 0xFFFF);
-  return (UINT64)Off + SegBaseForMemOperand16 (In, BaseIsBp);
+  if (!SegBaseForMemOperand16 (In, BaseIsBp, &SegBase)) {
+    return FALSE;
+  }
+  *Addr = (UINT64)Off + SegBase;
+  return TRUE;
 }
 
 STATIC
-UINT64
+BOOLEAN
 DecodeMemOperand (
-  X86_DECODED_INSN  *In
+  IN  X86_DECODED_INSN  *In,
+  OUT UINT64            *AddrOut
   )
 {
   UINT64  Base;
 
   if (In->Addr16) {
-    return DecodeMemOperand16 (In);
+    return DecodeMemOperand16 (In, AddrOut);
   }
 
   UINT64  IndexVal;
@@ -676,7 +719,8 @@ DecodeMemOperand (
       if ((CpuFs < SSE42HV_MAX_VCPU) && !gVmxContext[CpuFs].VmxOn) {
         GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_FS_BASE);
       } else if (EFI_ERROR (VmxRead (VMCS_GUEST_FS_BASE, &GuestBase))) {
-        return 0;
+        EmulatorSetPendingGp ();
+        return FALSE;
       }
       Addr += GuestBase;
       break;
@@ -687,7 +731,8 @@ DecodeMemOperand (
       if ((CpuGs < SSE42HV_MAX_VCPU) && !gVmxContext[CpuGs].VmxOn) {
         GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_GS_BASE);
       } else if (EFI_ERROR (VmxRead (VMCS_GUEST_GS_BASE, &GuestBase))) {
-        return 0;
+        EmulatorSetPendingGp ();
+        return FALSE;
       }
       Addr += GuestBase;
       break;
@@ -700,14 +745,16 @@ DecodeMemOperand (
   }
 
   //
-
-  return Addr;
+  *AddrOut = Addr;
+  return TRUE;
 }
 
 //
 // Decode one instruction from mInsn.  Returns EFI_SUCCESS on a parseable
-// instruction (does not check that it is one we emulate), or
-// EFI_UNSUPPORTED on an unrecognised prefix sequence.
+// instruction (does not check that it is one we emulate), EFI_UNSUPPORTED on
+// an unrecognised prefix sequence, or EFI_DEVICE_ERROR when the effective
+// address cannot be resolved (a segment base VMREAD failed; the pending #GP
+// is already recorded and the caller must not emulate the instruction).
 //
 STATIC
 EFI_STATUS
@@ -889,8 +936,14 @@ Decode (
   // to the address of the following instruction, which is only known after
   // the immediate (if any) has been consumed.
   //
+  // A failure here is a segment base this VMX implementation cannot read; the
+  // helper has already recorded the pending #GP, and the instruction must not
+  // be emulated against a substituted base.
+  //
   if (Out->IsMem) {
-    Out->MemAddr = DecodeMemOperand (Out);
+    if (!DecodeMemOperand (Out, &Out->MemAddr)) {
+      return EFI_DEVICE_ERROR;
+    }
   }
 
   return EFI_SUCCESS;
