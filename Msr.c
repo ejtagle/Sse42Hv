@@ -1361,26 +1361,50 @@ HandleMsrWrite (
           // is disabled: with the switch OFF the SIPI must remain a plain
           // forwarded ICR write (the old, verified single-CPU behaviour).
           //
-          if (SSE42HV_SIPI_SENDER_LAUNCH &&
-              InterlockedCompareExchange32 (&gVmxContext[Ap].ApState, 1, 2) == 1) {
-            gVmxContext[Ap].ApLastSipiVector = Vector;
+          if (SSE42HV_SIPI_SENDER_LAUNCH) {
+            UINT32  PrevState;
+
+            PrevState = InterlockedCompareExchange32 (&gVmxContext[Ap].ApState,
+                                                     1, 2);
+            if (PrevState == 1) {
+              gVmxContext[Ap].ApLastSipiVector = Vector;
+            }
             //
-            // Kick only an AP this driver virtualizes: an INIT to a CPU that
-            // never ran VMXON would reset it into bare metal.
+            // Kick on the claiming SIPI and again on the duplicate one while
+            // the AP has not launched yet.  The duplicate is architecturally a
+            // no-op, but the kick itself is asynchronous with respect to the
+            // target: the guest's INIT is forwarded and the AP's reason-3 exit
+            // may still be in flight when the first SIPI is handled, in which
+            // case a SIPI delivered while the AP is still in HLT is dropped.
+            // Re-kicking on the duplicate (state 2 -> still not launched)
+            // closes that race; once the AP launches, its state is 3 and the
+            // late duplicate kicks nothing.
             //
-            if ((Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
+            if ((PrevState == 1 || PrevState == 2) &&
+                (Ap != CpuIndex) && gVmxContext[Ap].VmxOn) {
               //
               // The wake-up depends on how the AP is parked:
-              //   * WAIT_FOR_SIPI (a CPU the driver self-started): the kick is
-              //     the OS's own signal - a SIPI at the OS trampoline vector -
-              //     because a SIPI is the only event that leaves that state,
-              //     and it arrives as the reason-4 VM exit HandleSipi turns
-              //     into SipiEmulateAndLaunch.
-              //   * HLT (a firmware-started AP): a SIPI is not modelled as a VM
-              //     exit on this CPU class, so the kick stays an INIT, which
+              //   * WAIT_FOR_SIPI: the kick is the OS's own signal - a SIPI at
+              //     the OS trampoline vector - because a SIPI is the only event
+              //     that leaves that state, and it arrives as the reason-4 VM
+              //     exit HandleSipi turns into SipiEmulateAndLaunch.  An INIT
+              //     delivered to a guest in WAIT_FOR_SIPI is architecturally
+              //     held pending and Bochs masks it (measured: the OVMF
+              //     firmware-started AP stayed in WAIT_FOR_SIPI and never took
+              //     a reason-3 exit, so the OS saw "CPU1 failed to report
+              //     alive" with only 1 CPU).
+              //   * HLT (no WAIT_FOR_SIPI activity state on this part): a SIPI
+              //     is not modelled as a VM exit, so the kick is an INIT, which
               //     always exits and whose HandleInit runs the same launch.
               //
-              if (gVmxContext[Ap].SipiPark) {
+              // The per-AP state is the one its park path actually used:
+              // self-started APs follow the raw hardware bit (VmxSetupVmcsGuest
+              // and HandleInit's SipiPark branch), firmware-started APs follow
+              // the policy bit (HandleInit's generic branch).
+              //
+              if (gVmxContext[Ap].SipiPark
+                    ? gVmxHostBlock.VmxMiscWaitForSipiHw
+                    : gVmxHostBlock.VmxMiscWaitForSipiSupported) {
                 SipiKickMask |= ((UINT64)1 << Ap);
               } else {
                 KickMask |= ((UINT64)1 << Ap);
