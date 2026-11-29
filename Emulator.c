@@ -42,6 +42,7 @@
 #include <Register/Intel/Msr.h>
 #include <stddef.h>          // offsetof
 #include "Emulator.h"
+#include "EmulatorPcmpxstr.h"
 #include "EmulatorCrypto.h"
 #include "Vmx.h"
 #include "Internal.h"
@@ -1464,114 +1465,45 @@ EmuPextrd (
 // signed/unsigned by imm8[1] (1 = signed, per the SDM).  The result bit j
 // indexes the SOURCE operand B.
 // ===========================================================================
+/**
+  Resolve the two string lengths and aggregate the comparison into IntRes2.
+
+  The aggregation itself lives in EmulatorPcmpxstr.h so that the differential
+  test in scripts/pcmpxstr_diff.cc compiles the same code; this wrapper only
+  decides how long each operand is - the implicit NUL scan, or the explicit
+  EAX/EDX count of the *E* forms - and hands both to the model.
+**/
 STATIC
 VOID
 PcmpxstrCompute (
-  CONST UINT8  *A,
-  CONST UINT8  *B,
-  UINT8         Imm,
-  BOOLEAN       ExplicitLength,
-  UINT16       *IntRes1Out,
-  UINT16       *ValidLanesOut
+  IN  CONST UINT8  *A,
+  IN  CONST UINT8  *B,
+  IN  UINT8         Imm,
+  IN  BOOLEAN       ExplicitLength,
+  OUT UINT16       *IntRes2Out,
+  OUT UINTN        *LanesAOut,
+  OUT UINTN        *LanesBOut
   )
 {
-  UINTN    Width    = (Imm & 0x1) ? 2 : 1;    // imm8[0] = 1 -> 16-bit lanes
-  BOOLEAN  Signed   = (Imm & 0x2) != 0;       // imm8[1] = 1 -> signed data
-  UINTN    MaxLanes = 16 / Width;
-  UINTN    LanesA;
-  UINTN    LanesB;
-  UINT16   IntRes1 = 0;
-  UINT8    Op = (Imm >> 2) & 0x3;             // imm8[3:2] aggregation
-  UINT8    Pol = (Imm >> 4) & 0x3;            // imm8[5:4] polarity
-
-  //
-  // A lane is a byte or a word depending on imm8[0]; comparisons are signed or
-  // unsigned depending on imm8[1].  Keeping both in these two macros is what
-  // makes the aggregation below width- and sign-agnostic.
-  //
-  #define LANE(P, K) \
-    ((Width == 1) ? (UINT16)(P)[(K)] : \
-     (UINT16)((UINT16)(P)[2 * (K)] | ((UINT16)(P)[2 * (K) + 1] << 8)))
-  #define LANECMP(V) \
-    (Signed ? (INT16)((Width == 1) ? (INT8)(V) : (INT16)(V)) : \
-              (INT16)(UINT16)(V))
+  UINTN  LanesA;
+  UINTN  LanesB;
 
   if (ExplicitLength) {
-    LanesA = X86GetGpr32 (REG_RAX);
-    LanesB = X86GetGpr32 (REG_RDX);
+    //
+    // EAX/EDX hold a *signed* element count (SDM: the absolute value is the
+    // length).  A negative count is legal and common - -1 means one element -
+    // so it must not be reinterpreted as 0xFFFFFFFF and clamped to 16.
+    //
+    LanesA = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RAX), Imm);
+    LanesB = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RDX), Imm);
   } else {
-    LanesA = MaxLanes;
-    LanesB = MaxLanes;
-    for (UINTN i = 0; i < MaxLanes; i++) {
-      if (LANE (A, i) == 0) { LanesA = i; break; }
-    }
-    for (UINTN i = 0; i < MaxLanes; i++) {
-      if (LANE (B, i) == 0) { LanesB = i; break; }
-    }
-  }
-  if (LanesA > MaxLanes) LanesA = MaxLanes;
-  if (LanesB > MaxLanes) LanesB = MaxLanes;
-
-  switch (Op) {
-    case 0:   // equal any
-      for (UINTN j = 0; j < LanesB; j++) {
-        for (UINTN i = 0; i < LanesA; i++) {
-          if (LANECMP (LANE (A, i)) == LANECMP (LANE (B, j))) {
-            IntRes1 |= (UINT16)(1u << j);
-            break;
-          }
-        }
-      }
-      break;
-    case 1:   // ranges: B[j] within any [A[2k], A[2k+1]]; signed when imm8[1]=1
-      for (UINTN k = 0; k + 1 < LanesA; k += 2) {
-        INT16  Lo = LANECMP (LANE (A, k));
-        INT16  Hi = LANECMP (LANE (A, k + 1));
-        for (UINTN j = 0; j < LanesB; j++) {
-          INT16  Bj = LANECMP (LANE (B, j));
-          if (Bj >= Lo && Bj <= Hi) {
-            IntRes1 |= (UINT16)(1u << j);
-          }
-        }
-      }
-      break;
-    case 2:   // equal each
-      for (UINTN j = 0; j < LanesA && j < LanesB; j++) {
-        if (LANECMP (LANE (A, j)) == LANECMP (LANE (B, j))) {
-          IntRes1 |= (UINT16)(1u << j);
-        }
-      }
-      break;
-    case 3:   // equal ordered
-      for (UINTN j = 0; j + LanesA <= LanesB; j++) {
-        BOOLEAN  M = TRUE;
-        for (UINTN i = 0; i < LanesA; i++) {
-          if (LANECMP (LANE (A, i)) != LANECMP (LANE (B, j + i))) {
-            M = FALSE;
-            break;
-          }
-        }
-        if (M) {
-          IntRes1 |= (UINT16)(1u << j);
-        }
-      }
-      break;
+    LanesA = PcmpxstrImplicitLength (A, Imm);
+    LanesB = PcmpxstrImplicitLength (B, Imm);
   }
 
-  {
-    UINT16  ValidMask = (UINT16)((1u << LanesB) - 1u);
-    switch (Pol) {
-      case 0: case 2: break;                                       // positive / masked positive
-      case 1: IntRes1 = (UINT16)~IntRes1; break;                   // negative
-      case 3: IntRes1 = (UINT16)((~IntRes1) & ValidMask); break;   // masked negative
-    }
-  }
-
-  #undef LANE
-  #undef LANECMP
-
-  *IntRes1Out    = IntRes1;
-  *ValidLanesOut = (UINT16)LanesB;
+  *IntRes2Out = PcmpxstrAggregate (A, B, Imm, LanesA, LanesB);
+  *LanesAOut  = LanesA;
+  *LanesBOut  = LanesB;
 }
 
 STATIC
@@ -1583,7 +1515,9 @@ EmuPcmpxstr (
   UINT8   A[16];
   UINT8   B[16];
   UINT8   Imm;
-  UINT16  IntRes1, Valid;
+  UINT16  IntRes2;
+  UINTN   LenA;
+  UINTN   LenB;
   UINT8   Opcode = In->Opcode;
   BOOLEAN ExplicitLength;
   UINTN   Width;
@@ -1612,7 +1546,7 @@ EmuPcmpxstr (
     GUEST_MEM_READ (In->MemAddr, B, sizeof (B));
   }
 
-  PcmpxstrCompute (A, B, Imm, ExplicitLength, &IntRes1, &Valid);
+  PcmpxstrCompute (A, B, Imm, ExplicitLength, &IntRes2, &LenA, &LenB);
 
   //
   // Output by opcode.  *I (0x61/0x63) always writes ECX (LSB/MSB by imm8[6]);
@@ -1631,7 +1565,7 @@ EmuPcmpxstr (
       // bit and 0 otherwise (imm8[0] selects the element size).
       //
       for (UINTN j = 0; j < MaxLanes; j++) {
-        UINT8  Fill = (IntRes1 & (1u << j)) ? 0xFF : 0x00;
+        UINT8  Fill = (IntRes2 & (1u << j)) ? 0xFF : 0x00;
         for (UINTN b = 0; b < Width; b++) {
           Out[j * Width + b] = Fill;
         }
@@ -1640,68 +1574,50 @@ EmuPcmpxstr (
       for (UINTN j = 0; j < 16; j++) {
         Out[j] = 0;
       }
-      Out[0] = (UINT8)(IntRes1 & 0xFF);
-      Out[1] = (UINT8)((IntRes1 >> 8) & 0xFF);
+      Out[0] = (UINT8)(IntRes2 & 0xFF);
+      Out[1] = (UINT8)((IntRes2 >> 8) & 0xFF);
     }
     X86SetXmm (0, Out);
   } else {
     UINT32  Index;
-    if (IntRes1 == 0) {
+    if (IntRes2 == 0) {
       //
       // SDM: "If no bits are set in IntRes2, ECX is set to 16 (8)" - i.e. the
       // lane count of the selected element size, not always 16.
       //
       Index = (UINT32)MaxLanes;
     } else if ((Imm >> 6) & 1) {
-      // most significant set bit
-      Index = 15;
-      while (((IntRes1 >> Index) & 1) == 0) Index--;
+      // most significant set bit, within this element size
+      Index = (UINT32)MaxLanes - 1;
+      while (((IntRes2 >> Index) & 1) == 0) Index--;
     } else {
       // least significant set bit
       Index = 0;
-      while (((IntRes1 >> Index) & 1) == 0) Index++;
+      while (((IntRes2 >> Index) & 1) == 0) Index++;
     }
     X86SetGpr32 (REG_RCX, Index);
   }
 
   //
   // RFLAGS per SDM: CF = (IntRes2 != 0); ZF = B shorter than the full operand
-  // (16 bytes / 8 words, null for the *I forms or the explicit count for the *E
-  // forms); SF = A shorter than the full operand; OF = IntRes2[0]; AF/PF = 0.
+  // (16 bytes / 8 words, null for the *I forms or the absolute explicit count
+  // for the *E* forms); SF = A shorter than the full operand; OF = IntRes2[0];
+  // AF/PF = 0.  Both lengths come from PcmpxstrCompute, so SF/ZF agree with the
+  // lengths the aggregation actually used - the old code compared the raw EAX
+  // here and the clamped count there, and a negative length made them disagree.
   //
   gGuestCurrent->OrigRflags &= ~(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT11);
-  if (IntRes1 != 0) {
+  if (IntRes2 != 0) {
     gGuestCurrent->OrigRflags |= BIT0;   // CF = match found
   }
-  if (Valid < MaxLanes) {
+  if (LenB < MaxLanes) {
     gGuestCurrent->OrigRflags |= BIT6;   // ZF = B has a null / short
   }
-  if ((IntRes1 & 1) != 0) {
+  if ((IntRes2 & 1) != 0) {
     gGuestCurrent->OrigRflags |= BIT11;  // OF = IntRes2[0]
   }
-  {
-    //
-    // SF = A is shorter than the full operand: 16 byte lanes or 8 word lanes.
-    // The implicit form must scan whole lanes, not bytes - word data such as
-    // L"AB" has a zero high byte in every lane but is not null-terminated.
-    //
-    BOOLEAN  Ashort;
-    if (ExplicitLength) {
-      Ashort = (X86GetGpr32 (REG_RAX) < MaxLanes);
-    } else {
-      UINTN  i;
-      for (i = 0; i < MaxLanes; i++) {
-        UINT16  Lane = (UINT16)((Width == 1)
-                                  ? (UINT16)A[i]
-                                  : (UINT16)((UINT16)A[2 * i] |
-                                             ((UINT16)A[2 * i + 1] << 8)));
-        if (Lane == 0) break;
-      }
-      Ashort = (i < MaxLanes);
-    }
-    if (Ashort) {
-      gGuestCurrent->OrigRflags |= BIT7; // SF
-    }
+  if (LenA < MaxLanes) {
+    gGuestCurrent->OrigRflags |= BIT7;   // SF = A has a null / short
   }
   return EFI_SUCCESS;
 }

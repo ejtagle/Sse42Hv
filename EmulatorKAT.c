@@ -7,7 +7,7 @@
   expected byte patterns into EmulatorKAT.h.  This file drives each
   KAT through EmulatorEmulateStream() and prints PASS/FAIL.
 
-  Coverage (40 KATs):
+  Coverage (46 KATs):
     POPCNT         4 KATs  (r32/rm32 zero, allset, partial; r64/rm64)
     CRC32          3 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word - added v0.24.1)
     PCMPEQQ        1 KAT   (reg-reg, mixed eq/neq)
@@ -19,6 +19,8 @@
     PEXTRD         1 KAT   (lane 2)
     PCMPISTRI      8 KATs  (byte/word, signed/unsigned, ranges/equal-any/equal-ordered)
     PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length - added v0.24.1)
+    PCMPxSTRx      6 KATs  (table-driven differential: 1030 oracle vectors,
+                           every imm8 of every form + polarity 1/3 sweeps)
     PCMPISTRM      1 KAT   (equal-any, imm8=0x40 bitmask)
     AESENC         1 KAT   (FIPS-197 vector)
     AESENCLAST     1 KAT
@@ -43,6 +45,7 @@
 #include "Emulator.h"
 #include "Internal.h"
 #include "EmulatorKAT.h"
+#include "EmulatorKATPcmpxstr.h"
 
 //
 // Reference byte patterns emitted by gen_emulator_kat.py.
@@ -1176,6 +1179,143 @@ KatPcmpestri (
 }
 
 //
+// PCMPxSTRx differential KATs.
+//
+// Every row of mPcmpxstrKat[] is one (form, imm8, operands, explicit lengths)
+// vector whose expected state comes from an independent model of these
+// instructions - Bochs's cpu/sse_string.cc, see scripts/pcmpxstr_diff.cc - and
+// the rows are executed through the real emulator.  This is therefore a
+// differential test against a second implementation, not a table of
+// hand-computed answers; the host harness compares the same two models over
+// 16,384 inputs, and this one covers every imm8 value on both rigs.
+//
+// Form: bit0 = *M (XMM0 result), bit1 = explicit-length (*E*) form.
+//
+STATIC
+BOOLEAN
+KatPcmpxstrVectors (
+  IN UINT8  Form,          // 0xFF = every form
+  IN INT8   Polarity       // -1 = every polarity
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       v;
+  UINTN       Checked = 0;
+  UINTN       Failed  = 0;
+
+  for (v = 0; v < PCMPXSTR_KAT_COUNT; v++) {
+    CONST PCM_PXSTR_KAT_VECTOR  *K = &mPcmpxstrKat[v];
+    UINT8                        Insn[6];
+    UINT8                        Got[16];
+    UINT32                       Flags;
+    UINT32                       WantFlags;
+
+    if (((Form != 0xFF) && ((K->Form & 3) != Form)) ||
+        ((Polarity >= 0) && (((K->Imm >> 4) & 3) != (UINT8)Polarity))) {
+      continue;
+    }
+    Checked++;
+
+    KAT_BEGIN ();
+    X86SetXmm (0, (UINT8 *)K->A);
+    X86SetXmm (1, (UINT8 *)K->B);
+    gGuestCurrent->Rax = (UINT64)(INT64)K->LenA;
+    gGuestCurrent->Rdx = (UINT64)(INT64)K->LenB;
+    gGuestCurrent->Rcx = 0xAAAAAAAAAAAAAAAAULL;
+
+    Insn[0] = 0x66;
+    Insn[1] = 0x0F;
+    Insn[2] = 0x3A;
+    Insn[3] = (UINT8)((K->Form & 2) ? ((K->Form & 1) ? 0x60 : 0x61)
+                                    : ((K->Form & 1) ? 0x62 : 0x63));
+    Insn[4] = 0xC1;                    // mod=11, reg=0 (XMM0), rm=1 (XMM1)
+    Insn[5] = K->Imm;
+
+    Status = EmulatorEmulateStream (Insn);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[KAT]   pcmp vector %lu (imm=0x%02x form=%u): %r\n",
+              (UINT64)v, (UINT64)K->Imm, (UINT64)K->Form, Status));
+      return FALSE;
+    }
+
+    Flags = 0;
+    if ((gGuestCurrent->OrigRflags & BIT0)  != 0) Flags |= 0x1;   // CF
+    if ((gGuestCurrent->OrigRflags & BIT6)  != 0) Flags |= 0x2;   // ZF
+    if ((gGuestCurrent->OrigRflags & BIT7)  != 0) Flags |= 0x4;   // SF
+    if ((gGuestCurrent->OrigRflags & BIT11) != 0) Flags |= 0x8;   // OF
+    WantFlags = K->Flags;
+
+    if ((K->Form & 1) != 0) {
+      X86GetXmm (0, Got);
+      if (CompareMem (Got, K->Xmm0, sizeof (Got)) != 0) {
+        Failed++;
+        if (Failed <= 3) {
+          DEBUG ((DEBUG_ERROR,
+                  "[KAT]   vector %lu imm=0x%02x form=%u: xmm0=%02x%02x%02x%02x "
+                  "expected %02x%02x%02x%02x\n",
+                  (UINT64)v, (UINT64)K->Imm, (UINT64)K->Form,
+                  (UINT64)Got[3], (UINT64)Got[2], (UINT64)Got[1], (UINT64)Got[0],
+                  (UINT64)K->Xmm0[3], (UINT64)K->Xmm0[2],
+                  (UINT64)K->Xmm0[1], (UINT64)K->Xmm0[0]));
+        }
+      }
+    } else if ((UINT32)gGuestCurrent->Rcx != (UINT32)K->Index) {
+      Failed++;
+      if (Failed <= 3) {
+        DEBUG ((DEBUG_ERROR,
+                "[KAT]   vector %lu imm=0x%02x form=%u: rcx=%lu expected %u\n",
+                (UINT64)v, (UINT64)K->Imm, (UINT64)K->Form,
+                (UINT64)(UINT32)gGuestCurrent->Rcx, (UINT64)K->Index));
+      }
+    }
+
+    if (Flags != WantFlags) {
+      Failed++;
+      if (Failed <= 3) {
+        DEBUG ((DEBUG_ERROR,
+                "[KAT]   vector %lu imm=0x%02x form=%u: flags=0x%x expected 0x%x\n",
+                (UINT64)v, (UINT64)K->Imm, (UINT64)K->Form,
+                (UINT64)Flags, (UINT64)WantFlags));
+      }
+    }
+  }
+
+  if (Failed != 0) {
+    DEBUG ((DEBUG_ERROR, "[KAT]   %lu of %lu PCMPxSTRx vectors failed\n",
+            (UINT64)Failed, (UINT64)Checked));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO, "[KAT]   %lu PCMPxSTRx vectors match the oracle\n",
+          (UINT64)Checked));
+  return TRUE;
+}
+
+#define KAT_PCMPXSTR_GROUP(name, form, pol)                     \
+  do {                                                          \
+    if (KatPcmpxstrVectors ((form), (pol))) {                   \
+      KAT_PASS (name);                                          \
+    } else {                                                    \
+      KAT_FAIL (name, "%a", "vector mismatch (first three above)"); \
+    }                                                           \
+  } while (0)
+
+STATIC VOID KatPcmpxstrIstri (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ISTRI, 0x00, -1); }
+STATIC VOID KatPcmpxstrIstrm (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ISTRM, 0x01, -1); }
+STATIC VOID KatPcmpxstrEstri (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ESTRI, 0x02, -1); }
+STATIC VOID KatPcmpxstrEstrm (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ESTRM, 0x03, -1); }
+//
+// Polarity 1 (negative) and 3 (masked negative) are applied once to the whole
+// aggregate, and both used to be wrong in ways the aggregation itself could not
+// show: negative flipped 16 result bits in word mode (IntRes2 is 8 bits wide
+// there) and masked negative had to leave the bits past the operand untouched.
+// These two groups sweep every imm8 value of those polarities across all four
+// instruction forms.
+//
+STATIC VOID KatPcmpxstrPolarity1 (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_POLARITY1, 0xFF, 1); }
+STATIC VOID KatPcmpxstrPolarity3 (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_POLARITY3, 0xFF, 3); }
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -1226,6 +1366,12 @@ EmulatorKAT (
   KatPcmpistriMore ();
   KatPcmpistrm ();
   KatPcmpestri ();
+  KatPcmpxstrIstri ();
+  KatPcmpxstrIstrm ();
+  KatPcmpxstrEstri ();
+  KatPcmpxstrEstrm ();
+  KatPcmpxstrPolarity1 ();
+  KatPcmpxstrPolarity3 ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",
