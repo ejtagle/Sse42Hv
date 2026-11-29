@@ -103,6 +103,7 @@ gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts
 gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat
 gSse42HvTokenSpaceGuid.PcdSse42HvApicTrace
 gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform
+gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic
 
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort

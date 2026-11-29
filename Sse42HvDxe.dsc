@@ -164,6 +164,17 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat|FALSE
 
+  #
+  # Linux-only workaround for the MADT IO-APIC entry (see the DEC).
+  # FALSE (default) keeps the IO-APIC once x2APIC is locked: that is the
+  # Windows-correct platform (x2APIC physical + IO-APIC without interrupt
+  # remapping is supported by Windows when all APIC IDs are < 255 and
+  # FADT.APIC_PHYSICAL is set; the IO-APIC carries the ACPI SCI, IRQ0/8 and
+  # legacy SATA).  Linux 6.10 BUG_ONs on that pair, so the Linux verification
+  # rigs are built with -LinuxDropIoApic on instead.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic|FALSE
+
   # Diagnostic x2APIC MSR / external-interrupt accounting (storm forensics).
   gSse42HvTokenSpaceGuid.PcdSse42HvApicTrace|FALSE
 

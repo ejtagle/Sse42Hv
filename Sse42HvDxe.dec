@@ -142,6 +142,27 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|FALSE|BOOLEAN|0x0000000D
 
+  #
+  # LINUX-ONLY WORKAROUND (default FALSE = the Windows-correct behaviour):
+  # drop (or disable) the MADT IO-APIC entry once the x2APIC platform is
+  # locked at OS handoff.
+  #
+  # Windows supports x2APIC physical + IO-APIC without interrupt remapping
+  # when every APIC ID is < 255 (true here: two CPUs) and FADT.APIC_PHYSICAL
+  # is set (this driver sets it).  It needs the IO-APIC for the ACPI SCI,
+  # IRQ0/IRQ8 and legacy SATA: dropping it makes Windows bugcheck
+  # HAL_INITIALIZATION_FAILED / ACPI_BIOS_ERROR.  So the default KEEPS the
+  # IO-APIC and the platform is bootable by Windows.
+  #
+  # Linux 6.10 cannot combine the two: with the BIOS-enabled x2APIC and no
+  # interrupt remapping, setup_IO_APIC() BUG_ONs on the failed vector domain.
+  # That is a Linux-side limitation, not a platform rule, so the workaround
+  # is an explicit opt-in used only by our Linux verification rigs.  When set
+  # TRUE: the real IO-APIC entry is dropped (or kept with address 0 when the
+  # ROM also has an Intel MP table, to suppress Linux's MP-table fallback).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic|FALSE|BOOLEAN|0x0000000E
+
 [PcdsFixedAtBuild]
   #
   # ACPI PM1a_CNT (power management control) I/O port whose write
