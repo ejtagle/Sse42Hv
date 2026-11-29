@@ -10,7 +10,10 @@
   Coverage (51 KATs):
     POPCNT         6 KATs  (r32/rm32 zero, allset, partial; r64/rm64;
                             r64 with a memory operand; r64 with REX.B/r11)
-    CRC32          3 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word - added v0.24.1)
+    CRC32         11 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word - added v0.24.1;
+                             r/m8 byte-register decode: SIL/DIL/BPL/SPL with REX and
+                             AH/CH/DH/BH without REX - added for the Windows-critical
+                             REX_B-vs-Rex bug)
     PCMPEQQ        3 KATs  (reg-reg mixed eq/neq; REX.R/xmm8 form; 16-bit-mode
                             [bx] memory operand)
     PCMPGTQ        1 KAT   (signed 64-bit)
@@ -640,6 +643,171 @@ KatCrc32_word (
     return;
   }
   KAT_PASS (CRC32_word);
+}
+
+//
+// CRC32 r32, r/m8 byte-register decode: any REX prefix means SPL/BPL/SIL/DIL,
+// no REX at all means AH/CH/DH/BH.  Each vector deliberately places a
+// different value in the byte register that the OTHER decode would have read,
+// so a wrong decode yields a different CRC.
+//
+STATIC
+VOID
+KatCrc32_byte_SIL_rex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rsi = 0x41;        // SIL = 'A' - the byte that must be read
+  gGuestCurrent->Rdx = 0x4200;      // DH = 0x42 - what the REX_B bug read
+  KAT_RUN (CRC32_byte_SIL_rex);
+  // CRC32c(0xFFFFFFFF, 'A') = 0x1E923211 (CRC32c of 0x42 would be 0x0DC2C1E5)
+  if (gGuestCurrent->Rax != 0x1E923211UL) {
+    KAT_FAIL (CRC32_byte_SIL_rex, "rax=0x%lx expected 0x1E923211", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_SIL_rex);
+}
+
+STATIC
+VOID
+KatCrc32_byte_DIL_rex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rdi = 0x44;        // DIL = 0x44
+  gGuestCurrent->Rbx = 0x4300;      // BH = 0x43
+  KAT_RUN (CRC32_byte_DIL_rex);
+  // CRC32c(0xFFFFFFFF, 0x44) = 0x2B63260D
+  if (gGuestCurrent->Rax != 0x2B63260DUL) {
+    KAT_FAIL (CRC32_byte_DIL_rex, "rax=0x%lx expected 0x2B63260D", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_DIL_rex);
+}
+
+STATIC
+VOID
+KatCrc32_byte_BPL_rex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rbp = 0x46;        // BPL = 0x46
+  gGuestCurrent->Rcx = 0x4500;      // CH = 0x45
+  KAT_RUN (CRC32_byte_BPL_rex);
+  // CRC32c(0xFFFFFFFF, 0x46) = 0xCA5856FA
+  if (gGuestCurrent->Rax != 0xCA5856FAUL) {
+    KAT_FAIL (CRC32_byte_BPL_rex, "rax=0x%lx expected 0xCA5856FA", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_BPL_rex);
+}
+
+STATIC
+VOID
+KatCrc32_byte_SPL_rex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  //
+  // EAX is both the CRC input and, through AH, the byte a wrong decode would
+  // read; use CRC input 0x47FF so AH = 0x47 and SPL = 0x48 differ.
+  //
+  gGuestCurrent->Rax = 0x000047FFULL;
+  gGuestCurrent->OrigRsp = 0x48;        // SPL = 0x48
+  KAT_RUN (CRC32_byte_SPL_rex);
+  // CRC32c(0x47FF, 0x48) = 0x66DF1665
+  if (gGuestCurrent->Rax != 0x66DF1665UL) {
+    KAT_FAIL (CRC32_byte_SPL_rex, "rax=0x%lx expected 0x66DF1665", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_SPL_rex);
+}
+
+STATIC
+VOID
+KatCrc32_byte_AH_norex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0x000047FFULL;   // AH = 0x47, CRC input 0x47FF
+  gGuestCurrent->OrigRsp = 0x48;            // SPL must NOT be read without REX
+  KAT_RUN (CRC32_byte_AH_norex);
+  // CRC32c(0x47FF, 0x47) = 0x38CC2A41
+  if (gGuestCurrent->Rax != 0x38CC2A41UL) {
+    KAT_FAIL (CRC32_byte_AH_norex, "rax=0x%lx expected 0x38CC2A41", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_AH_norex);
+}
+
+STATIC
+VOID
+KatCrc32_byte_CH_norex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rcx = 0x4100;      // CH = 0x41
+  KAT_RUN (CRC32_byte_CH_norex);
+  // CRC32c(0xFFFFFFFF, 0x41) = 0x1E923211
+  if (gGuestCurrent->Rax != 0x1E923211UL) {
+    KAT_FAIL (CRC32_byte_CH_norex, "rax=0x%lx expected 0x1E923211", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_CH_norex);
+}
+
+STATIC
+VOID
+KatCrc32_byte_DH_norex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rdx = 0x4200;      // DH = 0x42
+  KAT_RUN (CRC32_byte_DH_norex);
+  // CRC32c(0xFFFFFFFF, 0x42) = 0x0DC2C1E5
+  if (gGuestCurrent->Rax != 0x0DC2C1E5UL) {
+    KAT_FAIL (CRC32_byte_DH_norex, "rax=0x%lx expected 0x0DC2C1E5", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_DH_norex);
+}
+
+STATIC
+VOID
+KatCrc32_byte_BH_norex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rbx = 0x4300;      // BH = 0x43
+  KAT_RUN (CRC32_byte_BH_norex);
+  // CRC32c(0xFFFFFFFF, 0x43) = 0xFFA942E6
+  if (gGuestCurrent->Rax != 0xFFA942E6UL) {
+    KAT_FAIL (CRC32_byte_BH_norex, "rax=0x%lx expected 0xFFA942E6", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_BH_norex);
 }
 
 STATIC
@@ -1499,6 +1667,14 @@ EmulatorKAT (
   KatCrc32_byte ();
   KatCrc32_dword ();
   KatCrc32_word ();
+  KatCrc32_byte_SIL_rex ();
+  KatCrc32_byte_DIL_rex ();
+  KatCrc32_byte_BPL_rex ();
+  KatCrc32_byte_SPL_rex ();
+  KatCrc32_byte_AH_norex ();
+  KatCrc32_byte_CH_norex ();
+  KatCrc32_byte_DH_norex ();
+  KatCrc32_byte_BH_norex ();
   KatPcmpeqq ();
   KatPcmpgtq ();
   KatPtest ();

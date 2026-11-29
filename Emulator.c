@@ -1107,11 +1107,20 @@ EmuCrc32 (
     // r/m8.  The byte may be in a register (low byte) or memory.
     //
     if (In->Mod == 3) {
-      if ((In->Rex & REX_B) != 0) {
+      //
+      // ANY REX prefix (0x40 included, even with no R/X/B bits set) makes the
+      // rm 4-7 encodings SPL/BPL/SIL/DIL.  Only a completely REX-less
+      // instruction encodes AH/CH/DH/BH there.  Testing REX_B instead made
+      // `CRC32 r32, SIL`/DIL/BPL/SPL (e.g. the `F2 44 0F 38 F0 /r` form that
+      // ntfs.sys and ci.dll use for checksum buffers) read DH/BH/CH/AH
+      // instead, silently corrupting every such integrity check.
+      //
+      if (In->Rex != 0) {
         //
-        // REX.B: rm 4-7 encode SPL/BPL/SIL/DIL (low bytes of RSP/RBP/RSI/RDI).
-        // The decoder has OR-ed bit 3 into Rm, so mask it back off and read the
-        // low byte of the base register.
+        // REX present: rm 4-7 encode SPL/BPL/SIL/DIL (low bytes of RSP/RBP/
+        // RSI/RDI); REX.B rm 8-15 encode R8B..R15B.  The decoder has OR-ed
+        // bit 3 into Rm, so mask it back off and read the low byte of the
+        // base register.
         //
         Src8 = (UINT8)X86GetGpr64 ((X86_GPR)(In->Rm & 7));
       } else {
