@@ -649,7 +649,16 @@ EmulateVm86StringIo (
     Terminated++;
   }
 
-  X86SetGpr64 (REG_RCX, (Rcx & ~CountMask) | (Count & CountMask));
+  //
+  // Publish the count only for a REP form.  A plain INS/OUTS executes exactly
+  // one element and does not touch the count register (SDM Vol. 2: the string
+  // I/O instructions update only the index register and RFLAGS), so writing
+  // the decremented value back unconditionally cleared CX on every single
+  // `insb`/`outsw` - a register the guest was still using.
+  //
+  if (Rep) {
+    X86SetGpr64 (REG_RCX, (Rcx & ~CountMask) | (Count & CountMask));
+  }
   X86SetGpr64 (IsOut ? REG_RSI : REG_RDI,
                (X86GetGpr64 (IsOut ? REG_RSI : REG_RDI) & ~IndexMask) |
                (Index & IndexMask));
