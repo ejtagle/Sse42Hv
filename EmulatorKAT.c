@@ -7,20 +7,25 @@
   expected byte patterns into EmulatorKAT.h.  This file drives each
   KAT through EmulatorEmulateStream() and prints PASS/FAIL.
 
-  Coverage (46 KATs):
-    POPCNT         4 KATs  (r32/rm32 zero, allset, partial; r64/rm64)
+  Coverage (51 KATs):
+    POPCNT         6 KATs  (r32/rm32 zero, allset, partial; r64/rm64;
+                            r64 with a memory operand; r64 with REX.B/r11)
     CRC32          3 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word - added v0.24.1)
-    PCMPEQQ        1 KAT   (reg-reg, mixed eq/neq)
+    PCMPEQQ        3 KATs  (reg-reg mixed eq/neq; REX.R/xmm8 form; 16-bit-mode
+                            [bx] memory operand)
     PCMPGTQ        1 KAT   (signed 64-bit)
     PTEST          1 KAT   (partial overlap, CF+ZF semantics)
     PMULLD         1 KAT   (4 - 32-bit lanes)
     PBLENDW        1 KAT   (imm8=0x55)
     PINSRD         1 KAT   (lane 1)
     PEXTRD         1 KAT   (lane 2)
-    PCMPISTRI      8 KATs  (byte/word, signed/unsigned, ranges/equal-any/equal-ordered)
+    PCMPISTRI      9 KATs  (byte/word, signed/unsigned, ranges/equal-any/
+                            equal-ordered, plus one m128 memory operand)
     PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length - added v0.24.1)
     PCMPxSTRx      6 KATs  (table-driven differential: 1030 oracle vectors,
-                           every imm8 of every form + polarity 1/3 sweeps)
+                            every imm8 of every form + polarity 1/3 sweeps;
+                            the *M forms - PCMPISTRM and PCMPESTRM - and the
+                            polarity-1/3 aggregation are covered here)
     PCMPISTRM      1 KAT   (equal-any, imm8=0x40 bitmask)
     AESENC         1 KAT   (FIPS-197 vector)
     AESENCLAST     1 KAT
@@ -31,7 +36,14 @@
     PCLMULQDQ      3 KATs (lo*lo, lo*hi, hi*hi)
     RDRAND         1 KAT   (behavioral: CF=1, two reads differ)
     RDSEED         1 KAT   (behavioral: CF=1)
-    MOVBE          2 KATs  (32-bit load + 32-bit store)
+    MOVBE          2 KATs  (32-bit load + 32-bit store, both [rbx])
+
+  Form coverage added for LV15: every vector above except the last three POPCNT
+  entries and the three MOVBE ones used mod=11 register operands in the 0..3
+  range, so the ModR/M memory forms, the REX.B/REX.R high registers and the
+  16-bit vector forms had no KAT at all.  Those corners are now covered
+  explicitly (POPCNT64_MEM_RBX, POPCNT64_REXB_R11, PCMPISTRI_MEM_RAX,
+  PCMPEQQ_REXR_XMM8, PCMPEQQ_MEM16_VM86).
 
   Copyright (c) 2024, Z.ai. All rights reserved.
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -61,6 +73,8 @@
 
 // KAT entry context: per-test scratch buffer for memory operands
 STATIC UINT32  mKatMem32;
+STATIC UINT64  mKatMem64;
+STATIC UINT8   mKatMem16[16];
 
 //
 // VM86 / 16-bit regression vectors (v0.25.11).  In a 16-bit context the
@@ -419,6 +433,148 @@ KatPopcnt32_ssdi_vm86 (
     return;
   }
   KAT_PASS (POPCNT32_SSDI_VM86);
+}
+
+//
+// POPCNT RAX, [RBX] in long mode: the ModR/M addressing path with a memory
+// operand.  Every other POPCNT KAT is register-to-register, so a wrong
+// effective address was invisible to the harness.
+//
+STATIC
+VOID
+KatPopcnt64_mem_rbx (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  mKatMem64 = 0xFFFF0000FFFF0000ULL;             // 32 set bits
+  gGuestCurrent->Rbx = (UINT64)(UINTN)&mKatMem64;
+  KAT_RUN (POPCNT64_MEM_RBX);
+  if (gGuestCurrent->Rax != 32) {
+    KAT_FAIL (POPCNT64_MEM_RBX, "rax=0x%lx expected 32 (r64 memory operand)",
+              gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (POPCNT64_MEM_RBX);
+}
+
+//
+// POPCNT RAX, R11: REX.B selects a GPR above R8.  The decoder extends
+// ModR/M.rm with REX.B; no emulated KAT used a high GPR before this one.
+//
+STATIC
+VOID
+KatPopcnt64_rexb_r11 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  gGuestCurrent->R11 = 0x0000000000000007ULL;    // 3 set bits
+  KAT_RUN (POPCNT64_REXB_R11);
+  if (gGuestCurrent->Rax != 3) {
+    KAT_FAIL (POPCNT64_REXB_R11, "rax=0x%lx expected 3 (REX.B r11 operand)",
+              gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (POPCNT64_REXB_R11);
+}
+
+//
+// PCMPISTRI XMM0, [RAX], 0: the SSE path with a memory operand.  Same operands
+// and expectation as PCMPISTRI_equal_any, which uses XMM1 instead.
+//
+STATIC
+VOID
+KatPcmpistri_mem_rax (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 'h','e','l','l','o',0 };
+
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  ZeroMem (mKatMem16, sizeof (mKatMem16));
+  CopyMem (mKatMem16, "world", 5);
+  gGuestCurrent->Rax = (UINT64)(UINTN)mKatMem16;
+  KAT_RUN (PCMPISTRI_MEM_RAX);
+  if (gGuestCurrent->Rcx != mKatExpected_PCMPISTRI_idx) {
+    KAT_FAIL (PCMPISTRI_MEM_RAX, "rcx=0x%lx expected %d (m128 operand)",
+              gGuestCurrent->Rcx, mKatExpected_PCMPISTRI_idx);
+    return;
+  }
+  KAT_PASS (PCMPISTRI_MEM_RAX);
+}
+
+//
+// PCMPEQQ XMM8, XMM1: REX.R selects an XMM register above XMM7.
+//
+STATIC
+VOID
+KatPcmpeqq_rexr_xmm8 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
+                        0x00,0xFF,0xEE,0xDD,0xCC,0xBB,0xAA,0x99 };
+  UINT8       B[16] = { 0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
+                        0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88 };
+  UINT8       Expect[16] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+                             0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 };
+
+  KAT_BEGIN ();
+  X86SetXmm (8, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCMPEQQ_REXR_XMM8);
+  if (!KatCompareXmm (8, Expect)) {
+    KAT_FAIL (PCMPEQQ_REXR_XMM8, "xmm8 mismatch");
+    KatDumpXmm (8);
+    return;
+  }
+  KAT_PASS (PCMPEQQ_REXR_XMM8);
+}
+
+//
+// PCMPEQQ XMM0, [BX] in a 16-bit context: the only 16-bit vector KAT besides
+// the three POPCNT ones.  The 66 prefix is the opcode's mandatory prefix, the
+// addressing form is the 16-bit one, and DS supplies the segment base.
+//
+STATIC
+VOID
+KatPcmpeqq_mem16_vm86 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Base;
+  UINT8       A[16] = { 0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
+                        0x00,0xFF,0xEE,0xDD,0xCC,0xBB,0xAA,0x99 };
+  UINT8       B[16] = { 0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
+                        0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88 };
+  UINT8       Expect[16] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+                             0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 };
+
+  KAT_BEGIN ();
+  CopyMem (mKatMem16, B, sizeof (B));
+  Base = (UINTN)mKatMem16;
+  X86SetXmm (0, A);
+  EmulatorSetDecodeMode16 (TRUE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, (UINT64)Base - 0x10);
+  gGuestCurrent->Rbx = 0x10;                   // [bx] -> the scratch buffer
+  KAT_RUN (PCMPEQQ_MEM16_VM86);
+  EmulatorSetDecodeMode16 (FALSE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, 0);
+  if (!KatCompareXmm (0, Expect)) {
+    KAT_FAIL (PCMPEQQ_MEM16_VM86, "xmm0 mismatch");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCMPEQQ_MEM16_VM86);
 }
 
 STATIC
@@ -1338,6 +1494,8 @@ EmulatorKAT (
   KatPopcnt16_mem_vm86 ();
   KatPopcnt32_mem_vm86_66 ();
   KatPopcnt32_ssdi_vm86 ();
+  KatPopcnt64_mem_rbx ();
+  KatPopcnt64_rexb_r11 ();
   KatCrc32_byte ();
   KatCrc32_dword ();
   KatCrc32_word ();
@@ -1366,6 +1524,9 @@ EmulatorKAT (
   KatPcmpistriMore ();
   KatPcmpistrm ();
   KatPcmpestri ();
+  KatPcmpistri_mem_rax ();
+  KatPcmpeqq_rexr_xmm8 ();
+  KatPcmpeqq_mem16_vm86 ();
   KatPcmpxstrIstri ();
   KatPcmpxstrIstrm ();
   KatPcmpxstrEstri ();
