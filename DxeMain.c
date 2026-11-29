@@ -1527,6 +1527,10 @@ Sse42HvExitBootServicesCallback (
 // ReadyToBoot handler (notably OVMF's AcpiS3ContextSave, which publishes the
 // FACS firmware waking vector) has completed.
 //
+#define S3_TEST_TSC_MHZ        400ull      // rig TSC, as the guest measures it
+
+STATIC UINT64  mS3TestArmedTsc;
+
 STATIC
 VOID
 EFIAPI
@@ -1535,9 +1539,78 @@ S3TestTimerNotify (
   IN VOID       *Context
   )
 {
+  UINT64  Delta = AsmReadTsc () - mS3TestArmedTsc;
+
   gBS->SetTimer (Event, TimerCancel, 0);
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] S3 test: deferred trigger firing\n"));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 test: deferred trigger firing - %lu TSC ticks after "
+          "arming (~%lu ms at %lu MHz)\n",
+          Delta, Delta / (S3_TEST_TSC_MHZ * 1000), S3_TEST_TSC_MHZ));
   S3TestTriggerS3 ();
+}
+
+//
+// TEST ONLY (PcdSse42HvTestTriggerS3): arm the one-shot S3 trigger.
+//
+// WHEN this runs matters more than the delay, and getting it wrong makes the
+// trigger silently never fire - the exact trap this helper exists to close.
+//
+// EDK2 dispatches ReadyToBoot notifications synchronously at TPL_CALLBACK and
+// queues the TPL_CALLBACK timer notifies per priority level, FIFO
+// (MdeModulePkg/Core/Dxe/Event/Tpl.c CoreRestoreTpl + Event.c
+// CoreSignalEvent).  The harness's SelfTest driver arms ITS 100 ms "boot the
+// injected kernel" timer from its own ReadyToBoot notification and that timer
+// calls ExitBootServices, which ends timer dispatch for good.  Our callback
+// does the heavy MADT rewrite / ACPI scan first; when the arm sat at the END
+// of it, the 100 ms boot timer was already due (and queued ahead of us) by the
+// time the 40 ms trigger was created, so the kernel booted and the trigger
+// never ran.
+//
+// Arming at the START of the same callback keeps the 40 ms trigger ahead of the
+// 100 ms boot timer in every interleaving: at most the (fast) ReadyToBoot
+// handlers that run before ours separate the two arm points, and 40 ms <
+// 100 ms.  S3TestTriggerS3 re-reads the FADT/FACS when it fires, so
+// AcpiS3ContextSave (another ReadyToBoot notification) has still published the
+// waking vector by then.
+//
+// The timer cannot hide a broken hook either: a firmware that never signals
+// ReadyToBoot (Clover boot7 - the harness then boots through its 5 s fallback
+// timer) never enters this callback at all, and the trace line below is what
+// makes that visible instead of leaving a silently armed PCD.  That is why the
+// legacy/Clover S3 cycle is driven by the *OS* (the S3 test initrd writes
+// "mem" to /sys/power/state), not by this PCD.
+//
+STATIC
+VOID
+S3TestTriggerArm (
+  VOID
+  )
+{
+  EFI_EVENT   TimerEvent = NULL;
+  EFI_STATUS  Status;
+
+  if (!FeaturePcdGet (PcdSse42HvTestTriggerS3) || !gVmxContext[0].S3Armed) {
+    return;
+  }
+
+  Status = gBS->CreateEvent (
+                  EVT_TIMER | EVT_NOTIFY_SIGNAL,   // NOTIFY_SIGNAL is what
+                                                   // makes the notify run
+                  TPL_CALLBACK,
+                  S3TestTimerNotify,
+                  NULL,
+                  &TimerEvent
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 test: timer create failed: %r\n", Status));
+    return;
+  }
+  gBS->SetTimer (TimerEvent, TimerRelative, 400000ull);   // 40 ms in 100 ns units
+  mS3TestArmedTsc = AsmReadTsc ();
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 test: trigger armed 40 ms from the START of the "
+          "ReadyToBoot callback (TSC 0x%lx), ahead of the harness's 100 ms "
+          "boot timer\n", mS3TestArmedTsc));
 }
 
 STATIC
@@ -1548,6 +1621,27 @@ Sse42HvReadyToBootCallback (
   IN VOID       *Context
   )
 {
+  UINT64  CallbackStartTsc = 0;
+
+  //
+  // Visibility for the "the callback never ran" case (Clover/legacy firmware
+  // never signals ReadyToBoot): without this line its absence is the only
+  // evidence, and every ReadyToBoot-only feature looks silently broken.
+  //
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ReadyToBoot: callback entered (S3 %a)\n",
+          gVmxContext[0].S3Armed ? "ARMED" : "disarmed"));
+
+  if (FeaturePcdGet (PcdSse42HvTestTriggerS3)) {
+    CallbackStartTsc = AsmReadTsc ();
+  }
+
+  //
+  // TEST ONLY: must be the FIRST thing here, before the MADT rewrite / ACPI
+  // scan / wake-chain prepare below - see S3TestTriggerArm above.
+  //
+  S3TestTriggerArm ();
+
   //
   // OS handoff: from here on the guest sees the x2APIC-only virtual platform
   // (APIC_BASE[10]=1 + ARCH_CAP_XAPIC_DISABLE).  This is deliberately NOT done
@@ -1607,47 +1701,17 @@ Sse42HvReadyToBootCallback (
   Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
 
   //
-  // TEST ONLY (PcdSse42HvTestTriggerS3): exercise the S3 suspend/resume cycle.
-  //
-  // The trigger must NOT run inside this callback: OVMF's AcpiS3ContextSave
-  // (which writes the FACS firmware waking vector) is another ReadyToBoot
-  // callback and may run after ours, in which case the FACS still reads 0 and
-  // the suspend would land on the reset vector.  Arm a one-shot timer instead
-  // and let every ReadyToBoot handler finish first.
-  //
-  if (FeaturePcdGet (PcdSse42HvTestTriggerS3) && gVmxContext[0].S3Armed) {
-    EFI_EVENT  TimerEvent = NULL;
-    EFI_STATUS Status2;
-    Status2 = gBS->CreateEvent (
-                     EVT_TIMER | EVT_NOTIFY_SIGNAL,   // NOTIFY_SIGNAL is what
-                                                      // makes the notify run
-                     TPL_CALLBACK,
-                     S3TestTimerNotify,
-                     NULL,
-                     &TimerEvent
-                     );
-    if (!EFI_ERROR (Status2)) {
-      //
-      // 40 ms: long enough that every ReadyToBoot callback (in particular
-      // OVMF's AcpiS3ContextSave, which publishes the FACS waking vector) has
-      // returned, short enough that the write happens BEFORE ExitBootServices -
-      // the boot loader tears down boot services 100 ms after ReadyToBoot, and
-      // timer events do not fire after that, so the old 2 s delay never ran at
-      // all on this rig.
-      //
-      gBS->SetTimer (TimerEvent, TimerRelative, 400000ull);   // 40 ms in 100 ns units
-      DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] S3 test: trigger deferred 40 ms so AcpiS3ContextSave can "
-              "publish the FACS waking vector\n"));
-    } else {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 test: timer create failed: %r\n", Status2));
-    }
-  }
-
-  //
   // (VMX was armed at the top of this callback, before the slow MADT/ACPI work,
-  // so the harness's boot timer can no longer strand the guest on bare metal.)
+  // so the harness's boot timer can no longer strand the guest on bare metal.
+  // The TEST-ONLY S3 trigger was armed there too - see S3TestTriggerArm.)
   //
+  if (FeaturePcdGet (PcdSse42HvTestTriggerS3)) {
+    UINT64  Took = AsmReadTsc () - CallbackStartTsc;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ReadyToBoot: callback body took %lu TSC ticks (~%lu ms "
+            "at %lu MHz) - the window the 40 ms trigger must fit inside\n",
+            Took, Took / (S3_TEST_TSC_MHZ * 1000), S3_TEST_TSC_MHZ));
+  }
 }
 
 //

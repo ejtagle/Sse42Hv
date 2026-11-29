@@ -1242,6 +1242,7 @@ HandleMsrWrite (
       UINT32      Vector   = (UINT32)(Value & 0xFF);
       UINT32      Shorthand = (UINT32)((Value >> 18) & 0x3);
       UINT32      DestId   = (UINT32)(Value >> 32);
+      UINT64      TargetMask = 0;
       UINT64      KickMask = 0;
       UINT64      SipiKickMask = 0;
       BOOLEAN     OwnSipi  = FALSE;
@@ -1298,21 +1299,21 @@ HandleMsrWrite (
       // the firmware did not expose must not be touched at all.  Present is
       // filled from EFI_MP_SERVICES at driver entry (DxeMain.c).
       //
+      // Decode the destination exactly the way ApicMsrWrite() will: against
+      // the virtual x2APIC (APIC ID + architectural LDR), not against the
+      // guest's destination field interpreted as a physical ID.  In cluster
+      // x2APIC mode the ICR destination is a logical ID ((cluster << 16) |
+      // mask), so the old "ApicId == DestId" test saw no target at all.
+      //
+      ApicIcrTargetMask (Value, CpuIndex, &TargetMask);
+
       for (Ap = 0; Ap < SSE42HV_MAX_VCPU; Ap++) {
         BOOLEAN  Hit;
 
         if (!gVmxContext[Ap].Present) {
           continue;
         }
-        if (Shorthand == 0x2) {
-          Hit = TRUE;
-        } else if (Shorthand == 0x3) {
-          Hit = (Ap != CpuIndex);
-        } else if (Shorthand == 0x1) {
-          Hit = (Ap == CpuIndex);
-        } else {
-          Hit = (gVmxContext[Ap].ApicId == DestId);
-        }
+        Hit = ((TargetMask >> Ap) & 1) != 0;
         if (!Hit) {
           continue;
         }

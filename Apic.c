@@ -24,6 +24,7 @@
 #include <Library/IoLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/SynchronizationLib.h>
 
 #define APIC_MMIO_BASE_DEFAULT   0xFEE00000u
 
@@ -64,6 +65,8 @@
 //
 #define XAPIC_ICR_SELF_SHORTHAND  0x00040000u   // delivery shorthand: self
 #define XAPIC_ICR_ALLBUTSELF      0x000C0000u   // shorthand: all excluding self
+#define XAPIC_ICR_LOGICAL_DEST    0x00000800u   // destination mode: logical
+#define XAPIC_ICR_SHORTHAND_MASK  0x000C0000u   // bits 19:18, all shorthand forms
 
 //
 // ICR low bits used to send an INIT.  Bit 12 is the read-only delivery-status
@@ -139,6 +142,15 @@ STATIC UINT64  mApicRip[APIC_TRACE_RIPS];
 STATIC UINT32  mApicRipCount[APIC_TRACE_RIPS];
 STATIC UINT32  mApicRipNext;
 STATIC UINT32  mApicAccessesByCpu[SSE42HV_MAX_VCPU];
+
+//
+// Destination-decoding and read-only-register counters, reported by
+// ApicTraceLine.
+//
+STATIC UINT32  mIpiDropped;         // logical destination matched no vCPU
+STATIC UINT32  mIpiPhysicalSends;   // ICR writes re-issued as physical IPIs
+STATIC UINT32  mIpiUndeliverable;   // target APIC ID > 8 bits (cannot be sent)
+STATIC UINT32  mApicRoWrites;       // writes to the read-only LDR/DFR
 
 VOID
 ApicTraceAccess (
@@ -274,13 +286,16 @@ ApicTraceLine (
 
   DEBUG ((DEBUG_INFO,
           " |apic wr eoi=%lu tpr=%lu svr=%lu lvtt=%lu tmic=%lu tdcr=%lu "
-          "icr=%lu | rd tmc=%lu id=%lu irr=%lu isr=%lu | hot %lx:%lu %lx:%lu\n",
+          "icr=%lu | rd tmc=%lu id=%lu irr=%lu isr=%lu | ipi phys=%lu drop=%lu "
+          "undeliv=%lu ro=%lu | hot %lx:%lu %lx:%lu\n",
           (UINT64)mApicMsrWrites[0x0B], (UINT64)mApicMsrWrites[0x08],
           (UINT64)mApicMsrWrites[0x0F], (UINT64)mApicMsrWrites[0x32],
           (UINT64)mApicMsrWrites[0x38], (UINT64)mApicMsrWrites[0x3E],
           (UINT64)mApicMsrWrites[0x30],
           (UINT64)mApicMsrReads[0x39], (UINT64)mApicMsrReads[0x02],
           (UINT64)mApicMsrReads[0x20], (UINT64)mApicMsrReads[0x10],
+          (UINT64)mIpiPhysicalSends, (UINT64)mIpiDropped,
+          (UINT64)mIpiUndeliverable, (UINT64)mApicRoWrites,
           mApicRip[BestA], (UINT64)mApicRipCount[BestA],
           mApicRip[BestB], (UINT64)mApicRipCount[BestB]));
 
@@ -293,12 +308,17 @@ ApicTraceLine (
     UINTN  Base = ApicMmioBase ();
 
     DEBUG ((DEBUG_INFO,
-            " |lapic lvtt=%lx tdcr=%lx tmic=%lx cur=%lx tsc=%lx\n",
+            " |lapic lvtt=%lx tdcr=%lx tmic=%lx cur=%lx tsc=%lx "
+            "real-ldr=%lx real-dfr=%lx real-svr=%lx real-tpr=%lx\n",
             (UINT64)MmioRead32 (Base + 0x320),
             (UINT64)MmioRead32 (Base + 0x3E0),
             (UINT64)MmioRead32 (Base + 0x380),
             (UINT64)MmioRead32 (Base + 0x390),
-            AsmReadTsc ()));
+            AsmReadTsc (),
+            (UINT64)MmioRead32 (Base + XAPIC_LDR),
+            (UINT64)MmioRead32 (Base + 0x0E0),
+            (UINT64)MmioRead32 (Base + XAPIC_SVR),
+            (UINT64)MmioRead32 (Base + XAPIC_TPR)));
   }
 }
 
@@ -477,6 +497,197 @@ ApicCurrentCpu (
   return (Cpu < SSE42HV_MAX_VCPU) ? Cpu : 0;
 }
 
+//
+// ---------------------------------------------------------------------------
+// Per-CPU x2APIC identity, LDR/DFR and logical-destination decoding.
+//
+// The guest's x2APIC ID (MSR 0x802) is the APIC ID the platform published for
+// that CPU (the MADT / MP-services value the driver already tracks in
+// gVmxContext[]).  In x2APIC mode both LDR and DFR are READ-ONLY and defined by
+// the architecture rather than by firmware:
+//
+//   LDR = ((APIC ID >> 4) << 16) | (1 << (APIC ID & 0xF))     cluster | mask
+//   DFR = 0xFFFFFFFF                                         always cluster
+//
+// They must be modelled (not forwarded) because the *real* LAPIC is an xAPIC
+// whose LDR/DFR belong to the firmware.  In particular Bochs (and real
+// hardware) reset LDR to 0 in bx_local_apic_c::reset(), so the LDR of a CPU
+// that took an INIT - exactly what the OS's own INIT-SIPI-SIPI does to every
+// AP - reads 0 until software writes it.  An x2APIC guest never writes LDR
+// (the MSR is read-only), so forwarding a logical ICR destination to the real
+// LAPIC silently delivers to nobody: the guest waits forever for an IPI
+// acknowledgement that can never arrive (measured: smp_call_function_many_cond
+// -> csd_lock_wait).
+//
+// The ICR destination is therefore decoded here, against this model, and the
+// IPI is re-issued with a PHYSICAL xAPIC destination to each matching vCPU.
+// That is also what makes cluster mode correct: with APIC IDs < 16 the cluster
+// field is 0 and masks 1/2 address CPU0/CPU1, and with larger IDs
+// (APIC ID >> 4) still selects the right cluster.
+//
+STATIC UINT32
+ApicCpuApicId (
+  IN UINTN  Cpu
+  )
+{
+  UINT32  Ebx;
+
+  if ((Cpu < SSE42HV_MAX_VCPU) && gVmxContext[Cpu].Present) {
+    return gVmxContext[Cpu].ApicId;
+  }
+  //
+  // Before the context is populated (the entry-time self-test), ask the CPU.
+  //
+  AsmCpuid (1, NULL, &Ebx, NULL, NULL);
+  return (Ebx >> 24) & 0xFF;
+}
+
+UINT32
+ApicX2ApicLdr (
+  IN UINT32  ApicId
+  )
+{
+  return ((ApicId >> 4) << 16) | (1u << (ApicId & 0xFu));
+}
+
+/**
+  Decode one x2APIC ICR value into the set of local vCPUs the SDM says it
+  targets.  The returned mask is indexed by CPU (gVmxContext[] slot).
+
+  Physical destinations match the 32-bit APIC ID exactly (0xFFFFFFFF is the
+  architectural broadcast); logical destinations use the x2APIC cluster format
+  above; the three shorthand forms select self / all / all-but-self.
+
+  @param  IcrValue    The value written to IA32_X2APIC_ICR.
+  @param  Sender      CPU index of the writer (for the shorthand forms).
+  @param  TargetMask  Receives the mask of matching CPUs (bit per CPU slot).
+  @retval             Number of matching CPUs; 0 means the IPI is not
+                      deliverable and must be dropped (not mis-delivered).
+**/
+UINTN
+ApicIcrTargetMask (
+  IN  UINT64  IcrValue,
+  IN  UINTN   Sender,
+  OUT UINT64  *TargetMask
+  )
+{
+  UINT32   Shorthand;
+  BOOLEAN  Logical;
+  UINT32   Dest;
+  UINT64   Mask;
+  UINTN    Count;
+  UINTN    Cpu;
+
+  if (TargetMask == NULL) {
+    return 0;
+  }
+  Shorthand = (UINT32)((IcrValue >> 18) & 0x3);
+  Logical   = ((IcrValue >> 11) & 0x1) != 0;
+  Dest      = (UINT32)(IcrValue >> 32);
+  Mask      = 0;
+  Count     = 0;
+
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    UINT32   ApicId;
+    UINT32   Ldr;
+    BOOLEAN  Hit;
+
+    if (!gVmxContext[Cpu].Present) {
+      continue;
+    }
+    ApicId = gVmxContext[Cpu].ApicId;
+    switch (Shorthand) {
+      case 0x1:                              // self
+        Hit = (Cpu == Sender);
+        break;
+      case 0x2:                              // all including self
+        Hit = TRUE;
+        break;
+      case 0x3:                              // all excluding self
+        Hit = (Cpu != Sender);
+        break;
+      default:                               // 0: no shorthand, use Dest
+        if (Dest == 0xFFFFFFFFu) {
+          //
+          // Architectural broadcast destination: all APICs, in both physical
+          // and logical modes (SDM 10.6.2.1 / x2APIC ICR destination field).
+          //
+          Hit = TRUE;
+        } else if (!Logical) {
+          Hit = (Dest == ApicId);
+        } else {
+          Ldr = ApicX2ApicLdr (ApicId);
+          Hit = ((Dest & 0xFFFF0000u) == (Ldr & 0xFFFF0000u)) &&
+                ((Dest & Ldr & 0x0000FFFFu) != 0);
+        }
+        break;
+    }
+    if (Hit) {
+      Mask |= (UINT64)1 << Cpu;
+      Count++;
+    }
+  }
+  *TargetMask = Mask;
+  return Count;
+}
+
+//
+// Counters for the destination decoding, reported by ApicTraceLine.
+//
+/**
+  Issue one ICR write through the real local APIC with a PHYSICAL destination.
+
+  Bits 19:18 (shorthand) and bit 11 (destination mode) are cleared because the
+  destination has already been decoded: this is always a single, physical
+  target.  Delivery mode, level/trigger and vector are preserved so INIT, SIPI,
+  NMI and fixed IPIs keep their semantics.
+**/
+STATIC
+EFI_STATUS
+ApicSendIcrPhysical (
+  IN UINT32  DestApicId,
+  IN UINT32  IcrLow
+  )
+{
+  UINTN             Base;
+  volatile UINT32  *IcrLowReg;
+  volatile UINT32  *IcrHighReg;
+  UINTN             Spin;
+
+  if (DestApicId > 0xFF) {
+    //
+    // The real APIC is an xAPIC with an 8-bit destination field.  Refuse rather
+    // than truncate to a different CPU.
+    //
+    InterlockedIncrement (&mIpiUndeliverable);
+    return EFI_UNSUPPORTED;
+  }
+
+  Base       = ApicMmioBase ();
+  IcrLowReg  = (volatile UINT32 *)(Base + XAPIC_ICR_LOW);
+  IcrHighReg = (volatile UINT32 *)(Base + XAPIC_ICR_HIGH);
+
+  for (Spin = 0; Spin < 1000000; Spin++) {
+    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
+      break;
+    }
+  }
+  if (Spin >= 1000000) {
+    return EFI_TIMEOUT;
+  }
+
+  *IcrHighReg = ((DestApicId & 0xFF) << 24);
+  *IcrLowReg  = IcrLow &
+                ~(XAPIC_ICR_SHORTHAND_MASK | XAPIC_ICR_LOGICAL_DEST);
+
+  for (Spin = 0; Spin < 1000000; Spin++) {
+    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
+      return EFI_SUCCESS;
+    }
+  }
+  return EFI_TIMEOUT;
+}
+
 UINT64
 ApicGetBaseMsr (
   VOID
@@ -611,10 +822,15 @@ ApicMsrToOffset (
     // 0x800/0x801 are reserved in the x2APIC map; the ID and version live at
     // 0x802/0x803 (MSR = 0x800 + (xAPIC offset >> 4): 0x20 -> 0x802,
     // 0x30 -> 0x803) and are synthesised in ApicMsrRead below.
+    //
+    // 0x80D (LDR) and 0x80E (DFR) are deliberately NOT mapped to the real
+    // LAPIC: in x2APIC mode both are read-only architectural values derived
+    // from the APIC ID (see ApicX2ApicLdr), while the real xAPIC's copies
+    // belong to the firmware and are reset by an INIT.  They are synthesised
+    // in ApicMsrRead and their writes are ignored in ApicMsrWrite.
     case 0x808: *Offset = XAPIC_TPR;         return TRUE;
     case 0x80A: *Offset = XAPIC_PPR;         return TRUE;   // processor priority
     case 0x80B: *Offset = XAPIC_EOI;         return TRUE;
-    case 0x80D: *Offset = XAPIC_LDR;         return TRUE;
     case 0x80F: *Offset = XAPIC_SVR;         return TRUE;
     case 0x828: *Offset = XAPIC_ESR;         return TRUE;
     case 0x82F: *Offset = XAPIC_LVT_CMCI;    return TRUE;
@@ -665,6 +881,12 @@ ApicIsX2ApicMsr (
   if (Msr == 0x802 || Msr == 0x803) {
     return TRUE;
   }
+  //
+  // LDR (0x80D) and DFR (0x80E): modelled, read-only (see ApicMsrToOffset).
+  //
+  if (Msr == 0x80D || Msr == 0x80E) {
+    return TRUE;
+  }
   if (Msr == 0x830 || Msr == 0x83F) {       // ICR (64-bit) and Self IPI
     return TRUE;
   }
@@ -693,9 +915,7 @@ ApicMsrRead (
   // Registers that have no MMIO twin are synthesised from the real APIC.
   //
   if (Msr == 0x802) {                          // x2APIC ID
-    UINT32  ApicId;
-    AsmCpuid (1, NULL, &ApicId, NULL, NULL);
-    *Value = (UINT64)((ApicId >> 24) & 0xFF);
+    *Value = (UINT64)ApicCpuApicId (ApicCurrentCpu ());
     return EFI_SUCCESS;
   }
   if (Msr == 0x803) {                          // x2APIC version
@@ -703,15 +923,20 @@ ApicMsrRead (
     return EFI_SUCCESS;
   }
   //
-  // x2APIC LDR (0x80D) must be synthesised from this CPU's APIC ID: the
-  // hardware register holds a logical-destination bitmap, not a copy of any
-  // guest-written value.  Flat logical mode: one bit per logical ID, in the
-  // xAPIC position (bits 31:24) so both views agree.
+  // x2APIC LDR (0x80D): read-only, derived from the APIC ID the guest reads
+  // from 0x802, so the two can never disagree.  Cluster format:
+  //   bits 31:16 = APIC ID >> 4 (cluster), bits 15:0 = 1 << (APIC ID & 0xF).
   //
   if (Msr == 0x80D) {
-    UINT32  LdrApicId;
-    AsmCpuid (1, NULL, &LdrApicId, NULL, NULL);
-    *Value = (UINT64)((((LdrApicId >> 24) >> 4) << 16) | (UINT32)(1u << ((LdrApicId >> 24) & 0xF)));
+    *Value = (UINT64)ApicX2ApicLdr (ApicCpuApicId (ApicCurrentCpu ()));
+    return EFI_SUCCESS;
+  }
+  //
+  // x2APIC DFR (0x80E): read-only and unused in x2APIC mode, where logical
+  // destinations are always cluster-formatted.  Reads return all ones.
+  //
+  if (Msr == 0x80E) {
+    *Value = 0xFFFFFFFFULL;
     return EFI_SUCCESS;
   }
   if (Msr == 0x830) {                          // ICR is 64-bit
@@ -733,6 +958,9 @@ ApicMsrRead (
 
 /**
   Write one x2APIC MSR, forwarding it to the real local APIC.
+
+  LDR/DFR are read-only in x2APIC mode and the ICR destination is decoded in
+  software (see ApicIcrTargetMask); everything else is a plain forward.
 **/
 EFI_STATUS
 ApicMsrWrite (
@@ -745,15 +973,63 @@ ApicMsrWrite (
 
   Base = ApicMmioBase ();
 
-  if (Msr == 0x830) {                          // ICR: destination then command
+  if (Msr == 0x830) {                          // ICR
+    UINT64       Targets;
+    UINTN        Count;
+    UINTN        Cpu;
+    EFI_STATUS   Status;
+    EFI_STATUS   Worst;
+
+    //
+    // Decode the destination against the *virtual* x2APIC (APIC ID, derived
+    // LDR, cluster format) and re-issue the command as one physical IPI per
+    // matching vCPU.  Forwarding the guest's destination byte to the real
+    // xAPIC would depend on that APIC's firmware LDR/DFR, which an INIT
+    // resets to 0 while an x2APIC guest can never restore it (LDR is
+    // read-only) - the measured "IPI accepted by nobody, guest spins in
+    // csd_lock_wait" failure.
+    //
+    Count = ApicIcrTargetMask (Value, ApicCurrentCpu (), &Targets);
+    if (Count == 0) {
       //
-      // x2APIC puts the destination APIC ID in ICR bits 63:32; the xAPIC
-      // ICR_HIGH register wants it in bits 31:24.  Writing it unshifted
-      // sends every IPI to APIC ID 0 - i.e. back to the sender.
+      // SDM: a logical destination that matches no local APIC is simply not
+      // delivered (the sender may record a send-accept error).  Drop it
+      // loudly instead of mis-delivering it to whatever the real LDR happens
+      // to match.
       //
-      MmioWrite32 (Base + XAPIC_ICR_HIGH,
-                  ((UINT32)((Value >> 32) & 0xFF)) << 24);
-    MmioWrite32 (Base + XAPIC_ICR_LOW,  (UINT32)(Value & 0xFFFFFFFFu));
+      UINT32  Dropped = InterlockedIncrement (&mIpiDropped);
+      if (Dropped <= 4 || (Dropped % 256) == 0) {
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] IPI: %a dest=0x%lx (vector 0x%lx, mode %lu) "
+                "matches no vCPU - not delivered (%lu dropped)\n",
+                ((Value >> 11) & 1) ? "logical" : "physical",
+                (UINT64)(UINT32)(Value >> 32), (UINT64)(Value & 0xFF),
+                (UINT64)((Value >> 8) & 0x7), (UINT64)Dropped));
+      }
+      return EFI_SUCCESS;
+    }
+
+    Worst = EFI_SUCCESS;
+    for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+      if ((Targets & ((UINT64)1 << Cpu)) == 0) {
+        continue;
+      }
+      Status = ApicSendIcrPhysical (gVmxContext[Cpu].ApicId, (UINT32)Value);
+      if (EFI_ERROR (Status)) {
+        Worst = Status;
+      } else {
+        InterlockedIncrement (&mIpiPhysicalSends);
+      }
+    }
+    return Worst;
+  }
+  if (Msr == 0x80D || Msr == 0x80E) {          // LDR / DFR: read-only
+    UINT32  Ro = InterlockedIncrement (&mApicRoWrites);
+    if (Ro <= 4) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] x2APIC %a write 0x%lx ignored: read-only in x2APIC "
+              "mode\n", (Msr == 0x80D) ? "LDR" : "DFR", Value));
+    }
     return EFI_SUCCESS;
   }
   if (Msr == 0x83F) {                          // Self IPI
@@ -899,7 +1175,7 @@ ApicSelfTest (
   OUT UINT32  *Failures
   )
 {
-  UINT64   Tpr = 0, TprBack = 0, Ldr = 0, Svr = 0, Isr = 0, Id = 0;
+  UINT64   Tpr = 0, TprBack = 0, Ldr = 0, Svr = 0, Isr = 0, Id = 0, Dfr = 0;
   UINT64   SavedTpr = 0;
   UINT32   Fails = 0;
   UINT32   ApicId;
@@ -950,6 +1226,49 @@ ApicSelfTest (
       Fails++;
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC: ID mismatch MSR=0x%lx CPUID=0x%x\n",
               Id, (ApicId >> 24) & 0xFF));
+    }
+  }
+
+  //
+  // LDR/DFR are architectural, read-only and derived from the APIC ID.  They
+  // must stay consistent with it (and with each other) or a cluster-mode guest
+  // computes destinations that decode to no vCPU.
+  //
+  St = ApicMsrRead (0x80E, &Dfr);
+  if (EFI_ERROR (St) || (Dfr != 0xFFFFFFFFULL)) {
+    Fails++;
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] x2APIC: DFR read 0x%lx (expected 0xffffffff)\n",
+            Dfr));
+  }
+  if (St == EFI_SUCCESS) {
+    St = ApicMsrWrite (0x80E, 0x00000000ULL);
+    if (EFI_ERROR (St)) {
+      Fails++;
+    }
+    St = ApicMsrRead (0x80E, &Dfr);
+    if (EFI_ERROR (St) || (Dfr != 0xFFFFFFFFULL)) {
+      Fails++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] x2APIC: DFR is not read-only (write changed it to 0x%lx)\n",
+              Dfr));
+    }
+  }
+  if (!EFI_ERROR (ApicMsrRead (0x80D, &Ldr))) {
+    UINT64  ExpectedLdr = (UINT64)ApicX2ApicLdr ((UINT32)Id);
+    if (Ldr != ExpectedLdr) {
+      Fails++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] x2APIC: LDR 0x%lx is not the architectural value 0x%lx "
+              "for APIC ID %lu\n", Ldr, ExpectedLdr, Id));
+    }
+    if (!EFI_ERROR (ApicMsrWrite (0x80D, 0x00000042ULL))) {
+      UINT64  LdrBack = 0;
+      if (!EFI_ERROR (ApicMsrRead (0x80D, &LdrBack)) && (LdrBack != ExpectedLdr)) {
+        Fails++;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] x2APIC: LDR is not read-only (write changed it to "
+                "0x%lx)\n", LdrBack));
+      }
     }
   }
 
