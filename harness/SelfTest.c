@@ -75,6 +75,20 @@ STATIC UINTN   mKernelSize  = 0;
 STATIC UINT8  *mInitrd      = NULL;
 STATIC UINTN   mInitrdSize  = 0;
 
+//
+// Kernel-boot re-entrancy guard.
+//
+// Two independent events can start the boot: the ReadyToBoot notification and
+// the 5 s fallback timer that exists because legacy-BIOS boot managers
+// (CloverEFI boot7) never signal ReadyToBoot.  A boot attempt that fails before
+// ExitBootServices returns to the caller, so without a guard the fallback would
+// start a second one - a second timer chain, a second LoadImage, duplicated
+// kernel/initrd allocations and a duplicated log.  The first entrant owns the
+// boot and cancels the fallback so it cannot fire behind the attempt either.
+//
+STATIC BOOLEAN    mKernelBootStarted  = FALSE;
+STATIC EFI_EVENT  mKernelBootFallback = NULL;
+
 STATIC
 VOID
 SerialInit (
@@ -287,6 +301,19 @@ BootKernel (
 {
   EFI_STATUS  Status;
   EFI_EVENT   Timer = NULL;
+
+  if (mKernelBootStarted) {
+    Serial ("[SELFTEST] kernel boot already attempted - ignoring this notify\r\n");
+    return;
+  }
+  mKernelBootStarted = TRUE;
+  if (mKernelBootFallback != NULL) {
+    //
+    // The boot is being started by the other event; the fallback's job is done
+    // (and a failed attempt must not be repeated behind our back).
+    //
+    gBS->SetTimer (mKernelBootFallback, TimerCancel, 0);
+  }
 
   Status = gBS->CreateEvent (
                   EVT_TIMER | EVT_NOTIFY_SIGNAL,
@@ -1013,6 +1040,11 @@ LoadHypervisor (
                                &Fallback
                                )))
         {
+          //
+          // Remember it so BootKernel - whichever event starts the boot - can
+          // cancel it and keep a failed attempt from being repeated.
+          //
+          mKernelBootFallback = Fallback;
           gBS->SetTimer (Fallback, TimerRelative, 5 * 10000000ull);   // 5 s
           Serial ("[SELFTEST] kernel boot fallback timer armed (5 s, no "
                   "ReadyToBoot)\r\n");
