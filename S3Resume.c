@@ -2658,6 +2658,17 @@ S3PerformArmedSleep (
           "0x%04x -> port 0x%x\n", SlpValue, Pm1aPort));
 
   //
+  // ACPI requires the platform to flush caches before SLP_EN is set: the
+  // platform may drop cache contents across S3 and retain only DRAM, so
+  // anything dirty that the wake path depends on (the wake block/stub the
+  // reset vector will read, the park flags the APs just published) has to be
+  // in memory first.  The wake-chain path already does this in
+  // S3WakeChainPublish; this PI path did not, which lost the flush on
+  // production firmware even though the emulator keeps memory across a reset.
+  //
+  AsmWbinvd ();
+
+  //
   // The real sleep write.  The platform suspends to RAM.  This call
   // does not return on a working platform; if it does, halt.
   //
