@@ -155,6 +155,53 @@ VmxEnterWakeVm86 (
   IN UINT64  RipAfterMov
   );
 
+/**
+  Logical-CPU index of the calling processor, for per-CPU arrays.
+
+  VmxGetCurrentCpuIndex() returns SSE42HV_MAX_VCPU - an explicit out-of-range
+  sentinel - when this processor's APIC ID is not in mApicIdToCpuIndex[].  The
+  idiom this replaces, "VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU", "made it
+  safe" by wrapping that sentinel onto the BSP: 64 % 64 == 0.  Every masked
+  access therefore read and rewrote CPU 0's VMX_CPU_CONTEXT, CR2 shadow and
+  entry-interruption bookkeeping from another processor - silent corruption of
+  a VMCS the caller cannot see, which is worse than the out-of-bounds access it
+  was papering over.
+
+  This accessor never wraps and never returns.  An exit taken on a CPU whose
+  APIC ID is not mapped cannot be finished correctly: the per-CPU state, the
+  nesting counters and the guest's own saved image all belong to some other
+  processor.  Stopping that CPU is the only safe answer, and it is a hard stop
+  on purpose - ExitActionHalt is only available to the handlers, while several
+  of the callers below are plain helpers.  VmxExitDispatch has already refused
+  to dispatch such an exit (it checks the same sentinel before anything else),
+  so this is the backstop for a future caller that forgets; it costs one
+  compare on a path that is already thousands of cycles long.
+**/
+STATIC
+UINTN
+VmxExitCpuIndex (
+  VOID
+  )
+{
+  UINTN  CpuIndex = VmxGetCurrentCpuIndex ();
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    UINT32  Eax;
+    UINT32  Ebx;
+    UINT32  Ecx;
+    UINT32  Edx;
+
+    AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM exit on a CPU with no vCPU slot (initial APIC ID 0x%lx "
+            "not in the MP map) - stopping this CPU\n",
+            (UINT64)((Ebx >> 24) & 0xFF)));
+    CpuDeadLoop ();
+    return 0;   // unreachable; stops the compiler assuming a value
+  }
+  return CpuIndex;
+}
+
 //------------------------------------------------------------------------------
 // Effective segment base for the emulated descriptor-table memory operands.
 //
@@ -401,7 +448,7 @@ Vm86StringIoMemory (
     Buf[i] = (UINT8)(*Value >> (8 * i));
   }
 
-  if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode &&
+  if (gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode &&
       gVmxHostBlock.Pdpt32Phys != 0) {
     Status = Write
                ? VmxHostWriteGuestPhysical (NULL, Linear, Buf, Size)
@@ -463,7 +510,7 @@ EmulateVm86StringIo (
   IN UINT64   Rflags
   )
 {
-  UINTN    Cpu       = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+  UINTN    Cpu       = VmxExitCpuIndex ();
   BOOLEAN  IsOut     = (BOOLEAN)((Opcode & 0x02) != 0);
   UINTN    Size      = OpSize32 ? 4 : 2;
   UINT64   IndexMask = Addr32 ? 0xFFFFFFFFull : 0xFFFFull;
@@ -878,7 +925,7 @@ HandleVm86Privileged (
     UINT32  Msr = (UINT32)(X86GetGpr64 (REG_RCX) & 0xFFFFFFFFull);
 
     if (Msr == (UINT32)MSR_IA32_EFER) {
-      UINT64  Efer = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestEfer;
+      UINT64  Efer = gVmxContext[VmxExitCpuIndex ()].GuestEfer;
 
       X86SetGpr64 (REG_RAX, Efer & 0xFFFFFFFFull);
       X86SetGpr64 (REG_RDX, (Efer >> 32) & 0xFFFFFFFFull);
@@ -927,7 +974,7 @@ HandleVm86Privileged (
       // in VMX root, and the thunk is clearing them anyway.
       //
       Value &= ~(UINT64)(BIT8 | BIT10);
-      VmxSetGuestEfer (&gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU], Value);
+      VmxSetGuestEfer (&gVmxContext[VmxExitCpuIndex ()], Value);
       VmxWrite (VMCS_GUEST_RIP, Rip + 2);
       return TRUE;
     }
@@ -1108,7 +1155,7 @@ HandleVm86Privileged (
   // even with VME on, so a 66-prefixed 9C needs the emulation in either case.
   //
   {
-    BOOLEAN  Vm86Vme = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].Vm86Vme;
+    BOOLEAN  Vm86Vme = gVmxContext[VmxExitCpuIndex ()].Vm86Vme;
 
     if (!Vm86Vme || (B0 == 0x9C && RawFirst == 0x66)) {
       if (EmulateVm86SoftwareInterrupt (B0, Rip, Lin, RawFirst)) {
@@ -1156,7 +1203,7 @@ HandleVm86Privileged (
   if ((B0 >= 0xE4 && B0 <= 0xE7) || (B0 >= 0xEC && B0 <= 0xEF)) {
     // E4-E7 take an imm8 port (2 bytes); EC-EF use DX (1 byte).
     UINTN    IoLen   = (B0 <= 0xE7) ? 2 : 1;
-    UINTN    IoCpu   = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+    UINTN    IoCpu   = VmxExitCpuIndex ();
     BOOLEAN  IoIsOut = (B0 & 0x02) != 0;   // 0=IN, 1=OUT
     UINTN    IoSize  = ((B0 & 0x01) != 0) ? 2 : 1;   // 0=AL, 1=AX
 
@@ -1219,7 +1266,7 @@ HandleVm86Privileged (
   // before any guest instruction or interrupt frame is built.
   //
   if (B0 == 0xF4) {
-    VMX_CPU_CONTEXT  *HaltCtx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+    VMX_CPU_CONTEXT  *HaltCtx = &gVmxContext[VmxExitCpuIndex ()];
 
     if (!HaltCtx->GuestVm86Mode) {
       //
@@ -1326,8 +1373,8 @@ HandleVm86Privileged (
       // SGDT/SIDT consistent with the guest's model of the world instead of
       // exposing our internal pinning.
       //
-      if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
-        VMX_CPU_CONTEXT  *Ctx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+      if (gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode) {
+        VMX_CPU_CONTEXT  *Ctx = &gVmxContext[VmxExitCpuIndex ()];
 
         if (Reg == 0) {
           StoreLimit = Ctx->Vm86ShadowGdtrLimit;
@@ -1357,8 +1404,8 @@ HandleVm86Privileged (
     // the stub's own SGDT/SIDT/LGDT/LIDT dance is satisfied by doing nothing,
     // because it re-loads the same tables when it returns to protected mode.
     //
-    if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
-      VMX_CPU_CONTEXT  *Ctx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+    if (gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode) {
+      VMX_CPU_CONTEXT  *Ctx = &gVmxContext[VmxExitCpuIndex ()];
       UINTN            SkipLen = 3;
       UINTN            ShadowEa;
       UINT64           DsBase = 0;
@@ -1537,7 +1584,7 @@ HandleVm86Privileged (
       //           following far jump reloads CS from the GDT it just loaded).
       //
       {
-        UINTN            ThunkCpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+        UINTN            ThunkCpu = VmxExitCpuIndex ();
         VMX_CPU_CONTEXT  *ThunkCtx = &gVmxContext[ThunkCpu];
 
         //
@@ -1628,7 +1675,7 @@ HandleVm86Privileged (
       }
       {
         UINT64  RequestedCr0 = Value;      // exactly what the guest wrote
-        UINTN   SpCpu        = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+        UINTN   SpCpu        = VmxExitCpuIndex ();
 
         Fixed1 = AsmReadMsr64 (0x487);
         Value |= AsmReadMsr64 (0x486);
@@ -1695,11 +1742,11 @@ HandleVm86Privileged (
         //
         gGuestCurrent->OrigRip    = Rip + 3;
         gGuestCurrent->OrigRflags = Rflags;
-        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest = FALSE;
+        gVmxContext[VmxExitCpuIndex ()].SipiVm86Guest = FALSE;
         DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] SIPI/VM86: CPU%lu left VM86 at rip=0x%lx -> "
                 "protected mode (CR0=0x%lx)\n",
-                (UINT64)(VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU),
+                (UINT64)(VmxExitCpuIndex ()),
                 (UINT64)(Rip + 3), (UINT64)Value));
       }
         //
@@ -1734,7 +1781,7 @@ HandleVm86Privileged (
         //
         {
           VMX_CPU_CONTEXT  *LeaveCtx =
-            &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+            &gVmxContext[VmxExitCpuIndex ()];
 
           LeaveCtx->Vm86ShadowGdtrBase  = 0;
           LeaveCtx->Vm86ShadowGdtrLimit = 0;
@@ -1742,7 +1789,7 @@ HandleVm86Privileged (
           LeaveCtx->Vm86ShadowIdtrLimit = 0;
         }
     } else if (CrNum == 4) {
-      VMX_CPU_CONTEXT  *Cr4Ctx = &gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+      VMX_CPU_CONTEXT  *Cr4Ctx = &gVmxContext[VmxExitCpuIndex ()];
 
       Fixed1 = AsmReadMsr64 (0x489);
       Value |= AsmReadMsr64 (0x488);
@@ -1843,7 +1890,7 @@ VmxSampleRip (
   UINT32              *Count;
   UINT32              *Prints;
 
-  CpuIndex = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+  CpuIndex = VmxExitCpuIndex ();
   Samples  = mRipSamples[CpuIndex];
   Count    = &mRipSampleCount[CpuIndex];
   Prints   = &mRipSamplePrints[CpuIndex];
@@ -1930,7 +1977,7 @@ GetGuestBytes (
     // faulting instruction stayed invisible.  VmxSetGuestEfer keeps this
     // shadow in step with the guest (0, LME|LMA clear, while in VM86).
     //
-    State.Efer = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestEfer;
+    State.Efer = gVmxContext[VmxExitCpuIndex ()].GuestEfer;
   } else {
     State.Efer = (UINT64)Value;
   }
@@ -2137,7 +2184,7 @@ DumpExceptionFault (
   if (Vector >= 32) {
     return;
   }
-  CpuIndex = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+  CpuIndex = VmxExitCpuIndex ();
   if (mFaultDumpPerVector[CpuIndex][Vector] >= SSE42HV_FAULT_DUMP_PER_VECTOR ||
       mFaultDumpTotal[CpuIndex] >= SSE42HV_FAULT_DUMP_TOTAL) {
     return;
@@ -2153,7 +2200,7 @@ DumpExceptionFault (
   Cr3          = 0;
   Cr4          = 0;
   Efer         = 0;
-  Cr2          = mGuestCr2PerCpu[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
+  Cr2          = mGuestCr2PerCpu[VmxExitCpuIndex ()];
   HaveErrorCode = (ExitIntrInfo & VM_EXIT_INTR_ERROR_CODE_VALID) != 0;
 
   if (EFI_ERROR (VmxRead (VMCS_GUEST_RIP, &Rip))) {
@@ -2180,7 +2227,7 @@ DumpExceptionFault (
     // been in virtual-8086 mode for the whole thunk.  This is the twin of the
     // B1 fix and of the emulator's own fallback.
     //
-    Efer = gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestEfer;
+    Efer = gVmxContext[VmxExitCpuIndex ()].GuestEfer;
   }
 
   DEBUG ((DEBUG_ERROR,
@@ -2346,9 +2393,9 @@ HandleException (
     // configuration" hang, so the per-CPU flag is used: it is set and cleared
     // exactly around the AP's VM86 phase and touches nothing on the BSP.
     //
-    if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode ||
-        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest ||
-        gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].WakeVm86Phase) {
+    if (gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode ||
+        gVmxContext[VmxExitCpuIndex ()].SipiVm86Guest ||
+        gVmxContext[VmxExitCpuIndex ()].WakeVm86Phase) {
       UINTN   SkipLen = 0;
       UINT8   B0 = 0;
       UINT8   B1 = 0;
@@ -2416,7 +2463,7 @@ HandleException (
             UINTN  Cr4 = 0;
             UINTN  CsLim = 0;
             UINTN  CsAr = 0;
-            UINTN  Cpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+            UINTN  Cpu = VmxExitCpuIndex ();
 
             mVm86SkipDetails++;
             (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Rfl);
@@ -2485,12 +2532,12 @@ HandleException (
 
         if ((!EFI_ERROR (VmxRead (VMCS_EXIT_QUALIFICATION, &FaultLinear))) &&
             (FaultLinear != 0)) {
-          mGuestCr2PerCpu[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] =
+          mGuestCr2PerCpu[VmxExitCpuIndex ()] =
             (UINT64)FaultLinear;
           AsmWriteCr2 (FaultLinear);
         }
       }
-      mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+      mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
       VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
                 (UINT32)ExitIntrInfo & 0x80000FFF);
     if ((ExitIntrInfo & VM_EXIT_INTR_ERROR_CODE_VALID) != 0) {
@@ -2526,12 +2573,24 @@ HandleException (
     UINT64 FaultCr2;
     if (EmulatorGetPendingFault (&FaultVector, &FaultError, &FaultCr2)) {
       if (FaultVector == VECTOR_PF) {
+        //
         // CR2 is a per-logical-CPU architectural register, not a VMCS
         // field.  Restore it immediately before VM-entry so the guest's
         // #PF handler observes the faulting linear address.
-        mGuestCr2PerCpu[VmxGetCurrentCpuIndex ()] = FaultCr2;
+        //
+        // The index is bounds-checked here rather than taken from
+        // VmxExitCpuIndex(): this is an EXIT_ACTION path, so the prescribed
+        // answer for "this CPU has no slot" is to stop the exit, not to park
+        // the CPU inside an accessor.
+        //
+        UINTN  PfCpu = VmxGetCurrentCpuIndex ();
+
+        if (PfCpu >= SSE42HV_MAX_VCPU) {
+          return ExitActionHalt;
+        }
+        mGuestCr2PerCpu[PfCpu] = FaultCr2;
         AsmWriteCr2 (FaultCr2);
-        mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+        mEntryInfoArmed[PfCpu] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
                   VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                   VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_PF);
@@ -2540,7 +2599,7 @@ HandleException (
         return ExitActionResume;
       }
       if (FaultVector == VECTOR_GP) {
-        mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+        mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
                   VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                   VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_GP);
@@ -2558,7 +2617,7 @@ HandleException (
   // XCR0 bit must raise #GP while leaving XCR0 unchanged.
   //
   if (Status == EFI_DEVICE_ERROR) {
-    mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+    mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
     VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
               VM_EXIT_INTR_VALID |
               VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
@@ -2597,7 +2656,7 @@ HandleException (
   // guest never saw the #UD it should have.  Use type=3 (hardware
   // exception); #UD does not require an instruction length.
   //
-  mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
             VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
             (VECTOR_UD & 0xFF));
@@ -2995,7 +3054,7 @@ HandleExternalInterrupt (
     //
     // Deliver now.  Instruction length is irrelevant for external interrupts.
     //
-    mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+    mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
       VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, (UINT32)ExitIntrInfo & 0x80000FFF);
 #if SSE42HV_TRACE_EXITS
     {
@@ -3020,7 +3079,7 @@ HandleExternalInterrupt (
   // drops the OLDEST entry (and counts it) instead of the incoming one.
   //
   VmxQueueInterrupt (CpuIndex, (UINT32)ExitIntrInfo);
-  mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
   VmxSetInterruptWindowExiting (TRUE);
   return ExitActionResume;
@@ -3057,7 +3116,7 @@ HandleInterruptWindow (
         }
         return ExitActionResume;
       }
-      mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+      mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, PendingInfo & 0x80000FFF);
       VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
       VmxPopInterrupt (CpuIndex);
@@ -3114,7 +3173,7 @@ VmxResumeFailure (
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] *** VMRESUME FAILED on cpu%lu: instr_error=0x%x "
           "entry=0x%lx proc=0x%lx ***\n",
-          (UINT64)(VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU),
+          (UINT64)(VmxExitCpuIndex ()),
           (UINT32)InsnErr, EntryCtl, ProcCtl));
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv]   rip=0x%lx rsp=0x%lx rflags=0x%lx cr0=0x%lx cr3=0x%lx "
@@ -3407,7 +3466,7 @@ HandleVmxInstruction (
   // length 0 leaves RIP at the faulting instruction, so the guest's
   // #UD handler can read it for diagnostics.
   //
-  mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
             VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
             (VECTOR_UD & 0xFF));
@@ -4026,7 +4085,7 @@ VmxEnterVm86RealMode (
   IN UINTN  CpuIndex
   )
 {
-  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+  VMX_CPU_CONTEXT  *Ctx;
   UINT64            Cr0Fixed0 = AsmReadMsr64 (0x486);
   UINT64            Cr0Fixed1 = AsmReadMsr64 (0x487);
   UINT64            Cr4Fixed0 = AsmReadMsr64 (0x488);
@@ -4037,6 +4096,18 @@ VmxEnterVm86RealMode (
   UINT64            PdptPhys = 0;
   UINT32            Vm86Ar = 0x0000F3;
   UINTN             Bitmap = 0;
+
+  //
+  // The first thing this function does is take &gVmxContext[CpuIndex] and hand
+  // it to VmxSnapshotLongMode(), which fills ~40 fields through it.  The one
+  // caller checks the index, but the guard lives here too: this is the widest
+  // per-CPU write reachable from a guest-controlled exit, and a sentinel index
+  // would run off the end of gVmxContext[] instead of failing.
+  //
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
+  Ctx = &gVmxContext[CpuIndex];
 
   VmxSnapshotLongMode (CpuIndex);
 
@@ -4756,7 +4827,7 @@ HandleCrAccess (
           // hypervisor's long-mode state and rebuild the guest from it.
           //
           {
-            UINTN  CrCpu = VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU;
+            UINTN  CrCpu = VmxExitCpuIndex ();
 
             if (gVmxContext[CrCpu].WakeGuestMode) {
               UINTN   CrInsnLen = 0;
@@ -4775,7 +4846,19 @@ HandleCrAccess (
               return ExitActionResume;
             }
           }
-          if (EFI_ERROR (VmxEnterVm86RealMode (VmxGetCurrentCpuIndex ()))) {
+          //
+          // Bounds-check the index before it becomes an array subscript: a
+          // processor whose APIC ID is not in the MP map has no vCPU slot, and
+          // VmxEnterVm86RealMode() dereferences (and VmxSnapshotLongMode()
+          // fills) &gVmxContext[CpuIndex], so the sentinel would write ~40
+          // fields past the end of the array.
+          //
+          UINTN  ThunkCpu = VmxGetCurrentCpuIndex ();
+
+          if (ThunkCpu >= SSE42HV_MAX_VCPU) {
+            return ExitActionHalt;
+          }
+          if (EFI_ERROR (VmxEnterVm86RealMode (ThunkCpu))) {
             DEBUG ((DEBUG_ERROR,
                     "[Sse42Hv] thunk: VM86 entry failed - halting\n"));
             return ExitActionHalt;
@@ -4838,7 +4921,7 @@ HandleCrAccess (
       // mode).  Note the "PG cleared" test uses VMCS_GUEST_CR0, not
       // CurGuestCr0: with shadow paging the real PG stays 1 on purpose.
       //
-      VmxSyncGuestLma (&gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU]);
+      VmxSyncGuestLma (&gVmxContext[VmxExitCpuIndex ()]);
     }
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS) {
       InsnLen = 3;
@@ -5028,7 +5111,7 @@ HandleCrAccess (
         // identity tables are 4-level and PG is forced on, so PAE=0 would be an
         // inconsistent guest state.  The guest's own view is in the read shadow.
         //
-        if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].ShadowPaging) {
+        if (gVmxContext[VmxExitCpuIndex ()].ShadowPaging) {
           CurGuestCr4 |= BIT5;
         }
 #endif
@@ -5076,10 +5159,19 @@ InjectEmulatorFault (
     return ExitActionHalt;
   }
   if (Vector == VECTOR_PF) {
-    mGuestCr2PerCpu[VmxGetCurrentCpuIndex ()] = Cr2;
+    //
+    // Same per-CPU CR2 shadow as the generic re-injection path; the index is
+    // checked because the write is a raw array subscript, not a masked one.
+    //
+    UINTN  FaultCpu = VmxGetCurrentCpuIndex ();
+
+    if (FaultCpu >= SSE42HV_MAX_VCPU) {
+      return ExitActionHalt;
+    }
+    mGuestCr2PerCpu[FaultCpu] = Cr2;
     AsmWriteCr2 (Cr2);
   }
-  mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
             VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
             VM_ENTRY_INTR_ERROR_CODE_VALID | (UINTN)Vector);
@@ -5313,7 +5405,7 @@ HandleIoInstruction (
     if (IoDiag < 12) {
       UINTN  BmA = 0;
       UINTN  SleepPortD = Sse42HvAcpiResolveSleepPort (
-                            gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].Pm1aCntPort);
+                            gVmxContext[VmxExitCpuIndex ()].Pm1aCntPort);
       UINT8  BmByte = 0;
 
       if (VmxRead (VMCS_ADDR_IO_BITMAP_A, &BmA) == EFI_SUCCESS && BmA != 0) {
@@ -5326,7 +5418,7 @@ HandleIoInstruction (
               (UINT64)IoDiag, (UINT32)Port, (UINT32)Size, IsIn ? "IN" : "OUT",
               (UINT32)SleepPortD, (UINT64)BmA, (UINT32)BmByte,
               (UINT32)((BmByte >> (SleepPortD & 7)) & 1),
-              (UINT32)gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].Pm1aCntPort));
+              (UINT32)gVmxContext[VmxExitCpuIndex ()].Pm1aCntPort));
     }
   }
 
@@ -5489,7 +5581,18 @@ HandleIoInstruction (
               "(BSP VMXOFF + real OUT)\n", Value16, Port));
       #endif
       AsmVmxoff ();
-      gVmxContext[VmxGetCurrentCpuIndex ()].VmxOn = FALSE;
+      //
+      // Clear this CPU's VmxOn flag through a checked index: with the sentinel
+      // this wrote gVmxContext[64], i.e. past the end of the array.
+      //
+      {
+        UINTN  OffCpu = VmxGetCurrentCpuIndex ();
+
+        if (OffCpu >= SSE42HV_MAX_VCPU) {
+          return ExitActionHalt;
+        }
+        gVmxContext[OffCpu].VmxOn = FALSE;
+      }
       {
         UINTN  Cr4 = AsmReadCr4 ();
         AsmWriteCr4 (Cr4 & ~CR4_VMXE);
@@ -5667,7 +5770,7 @@ DumpGuestStateOnEntryFailure (
 
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] VM-entry failed; previous exit reason %u, this one %u\n",
-          (UINT32)mPrevExitReason[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU], (UINT32)ExitReason));
+          (UINT32)mPrevExitReason[VmxExitCpuIndex ()], (UINT32)ExitReason));
   DUMP_FIELD ("entry ctls   ", VMCS_CTRL_ENTRY);
   DUMP_FIELD ("guest CR0    ", VMCS_GUEST_CR0);
   DUMP_FIELD ("guest CR3    ", VMCS_GUEST_CR3);
@@ -5681,8 +5784,8 @@ DumpGuestStateOnEntryFailure (
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv]   Pdpt32Phys   = 0x%lx   GuestVm86Mode = %u   Cr3Reasserts = %lu\n",
           (UINT64)gVmxHostBlock.Pdpt32Phys,
-          (UINT32)(gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode ? 1 : 0),
-          (UINT64)mCr3Reasserts[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU]));
+          (UINT32)(gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode ? 1 : 0),
+          (UINT64)mCr3Reasserts[VmxExitCpuIndex ()]));
   if (gVmxHostBlock.Pdpt32Phys != 0) {
     UINTN  i;
     for (i = 0; i < 4; i++) {
@@ -6004,7 +6107,7 @@ VmxExitDispatch (
       // disabled - the guest sees #UD.
       //
       case VmxExitReasonVmcall:
-        mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = TRUE;
+        mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO,
                   VM_EXIT_INTR_VALID | VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                   (VECTOR_UD & 0xFF));
@@ -6108,15 +6211,15 @@ VmxExitDispatch (
 #if SSE42HV_TRACE_EXITS
           DEBUG ((DEBUG_INFO,
                   "[Sse42Hv] resume with entry-info=0x%lx (vector 0x%lx) prev-reason=%lu rip=0x%lx\n",
-                  (UINT64)ArmedInfo, (UINT64)(ArmedInfo & 0xFF), (UINT64)mPrevExitReason[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU],
+                  (UINT64)ArmedInfo, (UINT64)(ArmedInfo & 0xFF), (UINT64)mPrevExitReason[VmxExitCpuIndex ()],
                   (UINT64)gGuestCurrent->OrigRip));
 #endif
         }
       }
-      if (!mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU]) {
+      if (!mEntryInfoArmed[VmxExitCpuIndex ()]) {
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
       }
-      mEntryInfoArmed[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = FALSE;
+      mEntryInfoArmed[VmxExitCpuIndex ()] = FALSE;
       //
       // Keep the IA-32e mode guest entry control in step with the guest EFER.
       // This function existed but had no callers, so a guest that left long
@@ -6124,9 +6227,9 @@ VmxExitDispatch (
       //
       (VOID)VmxPrepareGuestEntryMode ();
     if (Action == ExitActionResume &&
-        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode &&
-        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].SipiVm86Guest &&
-        !gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].WakeVm86Phase) {
+        !gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode &&
+        !gVmxContext[VmxExitCpuIndex ()].SipiVm86Guest &&
+        !gVmxContext[VmxExitCpuIndex ()].WakeVm86Phase) {
       //
       // Not while a thunk is in VM86: gGuestCurrent->Orig* still holds the
       // *long-mode* state from the exit that triggered the thunk (the MOV CR0
@@ -6156,7 +6259,7 @@ VmxExitDispatch (
     // write is harmless.  Per the state model in Xsave.c this is guest state,
     // not a host save: VMX never switched x87/SSE state in the first place.
     //
-    mPrevExitReason[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU] = (UINT32)Basic;
+    mPrevExitReason[VmxExitCpuIndex ()] = (UINT32)Basic;
     XsaveGuestFpuRestore ();
     return Action;
   }
