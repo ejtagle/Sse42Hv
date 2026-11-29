@@ -3624,7 +3624,25 @@ HandleInit (
   //
   if (Ctx->SipiPark && Ctx->ApState != 3) {
     Ctx->WaitForSipi = TRUE;
-    (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+    //
+    // Keep the park - in an activity state this hardware can actually enter.
+    // WAIT_FOR_SIPI (state 3) is only legal when IA32_VMX_MISC bit 8 is set;
+    // on Penryn/Wolfdale a state-3 VM entry fails the guest-state consistency
+    // check (VM-entry failure, insn-error), exactly as the generic INIT path
+    // below documents, and that would hang the AP on the first INIT the OS
+    // sends.  The raw hardware capability is the right gate here rather than
+    // the VmxMiscWaitForSipiSupported policy switch that the generic path
+    // uses: this branch only runs for a CPU a self-start parked, and
+    // VmxSetupVmcsGuest only enters that park when the hardware bit is set.
+    // With the bit clear the CPU was launched ACTIVE and is HLT-parked by its
+    // stub, so HLT is the state that preserves the park (and the SIPI is
+    // still the only event that starts it).
+    //
+    if (gVmxHostBlock.VmxMiscWaitForSipiHw) {
+      (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+    } else {
+      (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT);
+    }
     #if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] CPU%lu: INIT while parked in WAIT_FOR_SIPI - park kept "
@@ -3756,7 +3774,19 @@ HandleSipi (
   //
   if (gVmxContext[CpuIndex].ProbeSipiPending != 0) {
     gVmxContext[CpuIndex].ProbeSipiPending = 0;
-    (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+    //
+    // Re-park in the state the CPU was actually launched with.  Writing
+    // activity state 3 unconditionally was the same defect as the SipiPark
+    // branch of HandleInit (LV1): WAIT_FOR_SIPI is only legal when
+    // IA32_VMX_MISC bit 8 is set, and on Penryn/Wolfdale an unconditional
+    // state-3 write makes the resume itself a VM-entry failure.  There the
+    // CPU was launched ACTIVE (VmxSetupVmcsGuest uses the raw hardware bit),
+    // so HLT is the legal "not executing guest code" state to re-park it in.
+    //
+    (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE,
+                    gVmxHostBlock.VmxMiscWaitForSipiHw
+                      ? GUEST_ACTIVITY_WAIT_FOR_SIPI
+                      : GUEST_ACTIVITY_HLT);
     MemoryFence ();
     gVmxContext[CpuIndex].SipiAckCount++;
     MemoryFence ();
