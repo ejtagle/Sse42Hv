@@ -50,6 +50,13 @@
 // bottleneck: fixed/NMI IPIs are counted only, INIT/SIPI get a few detailed
 // lines, and one summary line is emitted every SSE42HV_IPI_SUMMARY ICR writes.
 //
+// The counters are shared by every CPU: each one's WRMSR exit runs this code,
+// so a plain read-modify-write loses increments and skews the periodic summary
+// (the per-AP state machine next to them already uses Interlocked* and is
+// correct).  Every increment below is therefore an InterlockedIncrement - the
+// returned value is the ticket the throttling decisions use, which also means
+// two CPUs cannot both decide they are "the first four".
+//
 #define SSE42HV_IPI_DETAILS   8
 #define SSE42HV_IPI_SUMMARY   512
 
@@ -1238,6 +1245,7 @@ HandleMsrWrite (
       EFI_STATUS  IpiStatus;
       UINT32      OldState;
       UINT32      IpiNo;
+      UINT32      KickNo;
 
       //
       // xAPIC MMIO blind spot (documented, and it IS reachable): an xAPIC ICR
@@ -1263,13 +1271,13 @@ HandleMsrWrite (
       // the first few and then once per summary window.  Fixed/NMI IPIs are
       // only counted; the periodic summary reports every class.
       //
-      IpiNo = ++mIpiTotal;
+      IpiNo = InterlockedIncrement (&mIpiTotal);
       switch (Delivery) {
-        case 0:  mIpiFixed++; break;
-        case 4:  mIpiNmi++;   break;
-        case 5:  mIpiInit++;  break;
-        case 6:  mIpiSipi++;  break;
-        default: mIpiOther++; break;
+        case 0:  InterlockedIncrement (&mIpiFixed); break;
+        case 4:  InterlockedIncrement (&mIpiNmi);   break;
+        case 5:  InterlockedIncrement (&mIpiInit);  break;
+        case 6:  InterlockedIncrement (&mIpiSipi);  break;
+        default: InterlockedIncrement (&mIpiOther); break;
       }
 
       //
@@ -1431,8 +1439,8 @@ HandleMsrWrite (
         } else {
           IpiStatus = ApicSendInitIpi (gVmxContext[Ap].ApicId);
         }
-        mIpiKicks++;
-        if (mIpiKicks <= SSE42HV_IPI_DETAILS || (mIpiKicks % 256) == 0) {
+        KickNo = InterlockedIncrement (&mIpiKicks);
+        if (KickNo <= SSE42HV_IPI_DETAILS || (KickNo % 256) == 0) {
           if (EFI_ERROR (IpiStatus)) {
             DEBUG ((DEBUG_ERROR,
                     "[Sse42Hv] SIPI: %a kick to CPU%lu (APIC %u) failed: %r - "
