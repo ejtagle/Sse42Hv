@@ -110,16 +110,32 @@ S3FindFadt (
 // pointers patched.
 // ---------------------------------------------------------------------------
 //
-#define PARK_SLOT_SIZE         0x100
-#define PARK_SLOT_CODE_OFF     0x00    // real-mode stub (template copy)
-#define PARK_SLOT_VMXON_OFF    0x40    // qword: VMXON region physical address
-#define PARK_SLOT_VMCS_OFF     0x48    // qword: park VMCS physical address
-#define PARK_SLOT_FLAG_OFF     0x50    // byte: set to 1 by the park guest
-#define PARK_SLOT_CR0_OFF      0x54    // dword: CR0 the stub loads (PE|PG|NE|...)
-#define PARK_SLOT_CR3_OFF      0x58    // dword: identity PML4 the stub loads
-#define PARK_SLOT_CR4_OFF      0x5C    // dword: CR4 the stub loads (PAE|VMXE|SSE)
-#define PARK_SLOT_GUEST_OFF    0x60    // 16-bit protected-mode park code
-#define PARK_SLOT_RSP_OFF      0xE0    // guest RSP (park code uses no stack)
+#define PARK_SLOT_SIZE         0x200
+#define PARK_SLOT_CODE_OFF     0x00    // real-mode + 64-bit stub (template copy)
+//
+// Fixed layout of one park slot.  The assembly template emits its data fields
+// at exactly these offsets with '. = S3ParkStubTemplate + N' directives, so the
+// C side and the stub cannot drift apart and a stub that outgrows the code
+// window fails the BUILD instead of silently executing patched-over bytes.
+//
+// NOTE the history: the parameters used to sit at 0x40 while the template was
+// already 87 bytes long, so the pointer patches landed inside the stub's own
+// instruction stream (the VMXON displacement at 0x40, the VMPTRLD/VMLAUNCH
+// tail).  The AP then executed patched-out garbage instead of VMXON/VMLAUNCH.
+//
+#define PARK_SLOT_CODE_MAX     0x100   // code window: 0x00 .. 0xFF
+#define PARK_SLOT_PARAMS_OFF   0x100   // start of the stub's parameter block
+#define PARK_SLOT_VMXON_OFF    0x100   // qword: VMXON region physical address
+#define PARK_SLOT_VMCS_OFF     0x108   // qword: park VMCS physical address
+#define PARK_SLOT_FLAG_OFF     0x110   // byte: park flag (stub writes 1 before VMLAUNCH)
+#define PARK_SLOT_CR0_OFF      0x114   // dword: CR0 the stub loads (PE|PG|NE|...)
+#define PARK_SLOT_CR3_OFF      0x118   // dword: identity PML4 the stub loads
+#define PARK_SLOT_CR4_OFF      0x11C   // dword: CR4 the stub loads (PAE|VMXE|SSE)
+#define PARK_SLOT_GUEST_OFF    0x120   // 16-bit compatibility-mode park code
+#define PARK_SLOT_GDT_OFF      0x140   // 0x28B: GDT copy (0x08 64-bit code, 0x10 data)
+#define PARK_SLOT_GDTR_OFF     0x170   // 6B: GDTR (limit 0x27, base = slot + GDT_OFF)
+#define PARK_SLOT_RSP_OFF      0x180   // qword: guest RSP (park code uses no stack)
+#define PARK_SLOT_FARPTR_OFF   0x188   // 6B: 16:32 far pointer to the 64-bit entry
 
 //
 // The park guest code, hand-assembled (it runs as a 16-bit
@@ -127,54 +143,59 @@ S3FindFadt (
 // in protected mode where the assembler's real-mode assumptions do not
 // apply, so the bytes are explicit):
 //
-//   2E C6 06 50 00 01   mov byte cs:[0x50], 1     ; park flag
+//   2E C6 06 10 01 01   mov byte cs:[0x110], 1    ; park flag
 //   F4                  hlt                        ; IF=0: park until
 //   EB FD               jmp $-2                    ;   INIT/SIPI/NMI
 //
-// The AP is (re)started by the OS's INIT-SIPI-SIPI later; INIT/SIPI to
-// a VMX non-root CPU always VM-exits, so the hypervisor stays in
-// control of the wake exactly like on a cold boot.
+// With the park VMCS entering in the WAIT_FOR_SIPI activity state this code
+// never executes (the stub publishes the flag instead); it is the HLT fallback
+// for parts whose IA32_VMX_MISC bit 8 is clear.
+//
+// The AP is (re)started by the OS's INIT-SIPI-SIPI later; a SIPI to a VMX
+// non-root CPU parked in WAIT_FOR_SIPI VM-exits (reason 4), so the hypervisor
+// stays in control of the wake exactly like on a cold boot.
 //
 STATIC CONST UINT8  mParkGuestCode[] = {
-  0x2E, 0xC6, 0x06, 0x50, 0x00, 0x01,
+  0x2E, 0xC6, 0x06, 0x10, 0x01, 0x01,
   0xF4,
   0xEB, 0xFD,
 };
 
 //
 // ---------------------------------------------------------------------------
-// Park stub: 16-bit template copied to slot+0x00.  Runs on an AP right after
-// our SIPI (CS.base = slot page, DS = CS).
+// Park stub: template copied to slot+0x00.  Runs on an AP right after our SIPI
+// (CS.base = slot page, DS = CS) and must be self-sufficient from a COLD CPU
+// RESET: the S3 resume resets every CPU, so the AP comes back in WAIT_FOR_SIPI
+// with IA32_FEATURE_CONTROL locked (Bochs keeps it locked across the reset),
+// CR4 = 0 and CR0.PG = 0.
 //
-// It must be self-sufficient from a COLD CPU RESET.  The S3 resume resets every
-// CPU: the AP comes back in WAIT_FOR_SIPI with IA32_FEATURE_CONTROL cleared,
-// CR4 = 0 and CR0.PG = 0.  An earlier version assumed the pre-sleep VMX
-// environment survived (it just set CR4.VMXE and executed VMXON), which only
-// ever worked while the AP had not really been reset.  Measured on the 2-CPU
-// Clover cycle: the AP was reset ("cpu hardware reset" / "Halting until SIPI"),
-// so the stub now rebuilds everything VMXON needs:
+//   1. fast A20, then IA32_FEATURE_CONTROL: lock with VMX-outside-SMX ONLY if
+//      the lock bit is still clear.  An unconditional write is a #GP once the
+//      MSR is locked ("WRMSR: MSR_IA32_FEATURE_CONTROL is read only") and the
+//      AP triple-faults the box - measured.
+//   2. CR4 = PAE + VMXE + SSE state, CR3 = the host block's identity PML4
+//      (reserved memory that survives S3), EFER.LME = 1, CR0 = PE|PG|NE|...
+//   3. lgdt + a 32-bit far jump into a 64-bit code segment.  THIS IS REQUIRED:
+//      Bochs (like the SDM's "VMX instructions are not supported in
+//      compatibility/legacy modes for some implementations") rejects every VMX
+//      instruction in 16-bit compatibility mode with #UD.  Measured: the
+//      `vmxon` at RIP 0x43 raised #UD -> #GP -> triple fault and reset the
+//      machine exactly 37 us after the SIPI.
+//   4. in 64-bit mode: publish the park flag, then VMXON / VMPTRLD / VMLAUNCH
+//      the park VMCS (built by S3BuildParkSlots for this AP).  Success enters
+//      the park guest; on any VMX failure (ZF=VMfailValid, CF=VMfailInvalid)
+//      the flag is retracted and the CPU halts in root mode.
 //
-//   1. lock IA32_FEATURE_CONTROL with VMX-outside-SMX (SDM: VMXON #GP when it
-//      is not locked; CR4.VMXE is written only afterwards for the same reason),
-//   2. CR4 = PAE + VMXE (+ OSFXSR/OSXMMEXCPT for the VM-exit trampoline),
-//   3. CR3 = the host block's identity PML4 (reserved memory that survives S3),
-//      EFER.LME = 1, then CR0 = PE|PG|NE|ET|CD|NW.  EFER.LMA is SHARED with the
-//      guest on this CPU (the VMCS IA32_EFER guest field is unsupported: the
-//      "VMWRITE field=0x2806" VMfail is the driver probing exactly that), and
-//      the park VMCS is built with the IA-32e VM-entry control set, so the CPU
-//      must be in IA-32e mode before VMLAUNCH.  With CS.D=0/L=0 that is 16-bit
-//      compatibility mode, and the cached real-mode CS/DS descriptors keep
-//      executing at CS.base = slot page without needing a GDT.
+// The park VMCS enters in the WAIT_FOR_SIPI activity state (see
+// VmxSetupVmcsParkGuest), so on this CPU class the guest never executes and the
+// OS's post-resume SIPI is the reason-4 VM exit HandleSipi turns into the OS
+// trampoline launch - the same shape cold boot uses.  The flag write here is
+// therefore the only park evidence; the 16-bit guest code is the fallback for
+// parts without IA32_VMX_MISC bit 8.
 //
-//   4. VMXON / VMPTRLD / VMLAUNCH the park VMCS - legal at CPL 0, and VMX
-//      instructions do not care about 16-bit vs 64-bit code segments.
-//
-// VMX instruction error reporting: success clears CF and ZF; VMfailValid
-// sets ZF, VMfailInvalid sets CF - so 'jz'/'jc' branch to the failure
-// halt on any failure.
-//
-// The three values in 1-4 are NOT hardcoded: S3BuildParkSlots computes them
-// from IA32_VMX_CR0/CR4_FIXED0/1 and the host PML4, so they follow the CPU.
+// Everything data-like lives at PARK_SLOT_* offsets pinned by
+// '. = S3ParkStubTemplate + N' below; S3BuildParkSlots fills the values and
+// refuses to arm if the code grows past PARK_SLOT_CODE_MAX.
 // ---------------------------------------------------------------------------
 //
 
@@ -189,44 +210,93 @@ __asm__ (
   //
   // Fast A20 first.  The VMXON region and the park VMCS are arena pages above
   // 1 MiB; ACPI requires the platform to hand us A20 on, but we do not assume
-  // it (a masked A20 would alias every one of those accesses into the first
-  // MiB).  Same fast-A20 sequence as the AP self-start stub.
+  // it.  Port 0x92 bit 0 reads back 0 (it is the reset strobe), so the
+  // read-modify-write cannot reset the machine.
   //
   "  inb  $0x92, %al\n"
   "  orb  $0x02, %al\n"
   "  outb %al, $0x92\n"
   //
-  // IA32_FEATURE_CONTROL (0x3A): lock (bit 0) + VMX outside SMX (bit 2).
+  // IA32_FEATURE_CONTROL (0x3A): lock (bit 0) + VMX outside SMX (bit 2), but
+  // only when it is not locked already (a second write is a #GP).
   //
   "  movl $0x3A, %ecx\n"
   "  rdmsr\n"
+  "  testl $0x1, %eax\n"
+  "  jnz  1f\n"
   "  orl  $0x5, %eax\n"
   "  wrmsr\n"
+  "1:\n"
   //
   // CR4 (PAE + VMXE + SSE state), CR3 (identity PML4), EFER.LME, CR0
-  // (PE|PG|...).  The order is the proven one from the wake stub: PAE before
-  // paging, LME before PG (that is when IA-32e mode is entered).
+  // (PE|PG|...).  PAE before paging, LME before PG (that is when IA-32e mode is
+  // entered); the far jump below turns compatibility mode into 64-bit mode.
   //
-  "  movl 0x5C, %eax\n"        // CR4
+  "  movl 0x11C, %eax\n"       // CR4
   "  movl %eax, %cr4\n"
-  "  movl 0x58, %eax\n"        // CR3 = identity PML4
+  "  movl 0x118, %eax\n"       // CR3 = identity PML4
   "  movl %eax, %cr3\n"
   "  movl $0xC0000080, %ecx\n"
   "  rdmsr\n"
   "  orl  $0x100, %eax\n"      // EFER.LME
   "  wrmsr\n"
-  "  movl 0x54, %eax\n"        // CR0 (PE|PG|NE|ET|CD|NW)
+  "  movl 0x114, %eax\n"       // CR0 (PE|PG|NE|ET|CD|NW)
   "  movl %eax, %cr0\n"
-  "  vmxon 0x40\n"             // DS:0x40 = VMXON region phys (64-bit)
-  "  jz   1f\n"
-  "  jc   1f\n"
-  "  vmptrld 0x48\n"           // DS:0x48 = park VMCS phys (64-bit)
-  "  jz   1f\n"
-  "  jc   1f\n"
-  "  vmlaunch\n"               // -> park guest (flag + hlt).  On VM-entry
-  "1:\n"                       //    failure returns here with ZF/CF set.
+  "  lgdtl 0x170\n"            // GDTR: limit 0x27, base = slot + 0x140
+  "  data32 ljmp *0x188\n"     // 16:32 far pointer -> 64-bit entry below
+  ".code64\n"
+  ".globl S3ParkStubEntry64\n"
+  "S3ParkStubEntry64:\n"
+  //
+  // RIP-relative references: long mode ignores the segment bases, so the only
+  // thing that reaches this slot's data fields is an address derived from RIP
+  // (the template is copied contiguously, so the assembled displacements stay
+  // valid).  Absolute 0x110 would be a linear address in low RAM instead.
+  //
+  "  movb $0x01, S3ParkFlag(%rip)\n"    // park flag
+  "  vmxon S3ParkVmxonPtr(%rip)\n"      // VMXON region phys (64-bit)
+  "  jz   2f\n"
+  "  jc   2f\n"
+  "  vmptrld S3ParkVmcsPtr(%rip)\n"     // park VMCS phys (64-bit)
+  "  jz   2f\n"
+  "  jc   2f\n"
+  "  vmlaunch\n"                        // -> park guest (WAIT_FOR_SIPI, or flag + hlt)
+  "2:\n"                                //    VM-entry failure: ZF/CF set
+  "  movb $0x00, S3ParkFlag(%rip)\n"    //    retract the park flag
   "  hlt\n"
-  "  jmp 1b\n"
+  "  jmp 2b\n"
+  //
+  // Data fields, pinned to the PARK_SLOT_* offsets.
+  //
+  ". = S3ParkStubTemplate + 0x100\n"
+  ".globl S3ParkVmxonPtr\n"
+  "S3ParkVmxonPtr: .quad 0\n"
+  ".globl S3ParkVmcsPtr\n"
+  "S3ParkVmcsPtr:  .quad 0\n"
+  ".globl S3ParkFlag\n"
+  "S3ParkFlag:     .byte 0\n"
+  "  .balign 4\n"
+  ".globl S3ParkCr0\n"
+  "S3ParkCr0:      .long 0\n"
+  ".globl S3ParkCr3\n"
+  "S3ParkCr3:      .long 0\n"
+  ".globl S3ParkCr4\n"
+  "S3ParkCr4:      .long 0\n"
+  "  . = S3ParkStubTemplate + 0x120\n"                       // park guest code
+  ".globl S3ParkGuest\n"
+  "S3ParkGuest:    .space 0x10\n"
+  "  . = S3ParkStubTemplate + 0x140\n"                       // GDT copy
+  ".globl S3ParkGdt\n"
+  "S3ParkGdt:      .space 0x28\n"
+  "  . = S3ParkStubTemplate + 0x170\n"                       // GDTR
+  ".globl S3ParkGdtr\n"
+  "S3ParkGdtr:     .word 0\n  .long 0\n"
+  "  . = S3ParkStubTemplate + 0x180\n"                       // guest RSP
+  ".globl S3ParkRsp\n"
+  "S3ParkRsp:      .quad 0\n"
+  "  . = S3ParkStubTemplate + 0x188\n"                       // 16:32 far pointer
+  ".globl S3ParkFarPtr\n"
+  "S3ParkFarPtr:   .long 0\n  .word 0\n"
   ".globl S3ParkStubTemplateEnd\n"
   "S3ParkStubTemplateEnd:\n"
   ".code64\n"
@@ -234,6 +304,8 @@ __asm__ (
 
 extern UINT8  S3ParkStubTemplate[];
 extern UINT8  S3ParkStubTemplateEnd[];
+extern UINT8  S3ParkStubEntry64[];
+extern UINT8  S3ParkVmxonPtr[];
 
 //
 // ---------------------------------------------------------------------------
@@ -393,8 +465,16 @@ VmxSetupVmcsParkGuest (
   UINT64  Cr0;
   UINT64  Cr4;
 
+  //
+  // CR4.VMXE must stay SET in the VMCS guest CR4: it is a fixed-1 bit in
+  // IA32_VMX_CR4_FIXED0, so a guest CR4 with it cleared fails VM entry's
+  // fixed-bit consistency check ("VMENTER FAIL: VMCS guest invalid CR4",
+  // measured on the 2-CPU Clover wake).  The guest must not *see* it - that is
+  // what CR4_READ_SHADOW below is for (VMXE is host-owned through
+  // VMCS_CR4_GUEST_HOST_MASK, exactly like the normal launch path).
+  //
   Cr0 = AsmReadCr0 ();           // PE|PG|NE stay (fixed-1 bits honoured)
-  Cr4 = AsmReadCr4 () & ~(UINT64)CR4_VMXE;
+  Cr4 = AsmReadCr4 ();           // VMXE included (fixed-1 in CR4_FIXED0)
 
   VMX_WRITE_OR_FAIL (VMCS_CR0_GUEST_HOST_MASK, 0);
   VMX_WRITE_OR_FAIL (VMCS_CR4_GUEST_HOST_MASK, CR4_VMXE | CR4_OSXSAVE);
@@ -470,7 +550,37 @@ VmxSetupVmcsParkGuest (
   VMX_WRITE_OR_FAIL (VMCS_GUEST_SYSENTER_EIP, 0);
 
   VMX_WRITE_OR_FAIL (VMCS_GUEST_LINK_POINTER, 0xFFFFFFFFFFFFFFFFull);
-  VMX_WRITE_OR_FAIL (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_ACTIVE);
+  //
+  // Guest activity state: the cold-boot park shape, not ACTIVE.
+  //
+  // The S3 reset restarts every AP in the native WAIT_FOR_SIPI state.  Our
+  // re-arm SIPIs it into this stub, and the state this VM entry leaves it in
+  // decides the whole post-resume CPU bring-up:
+  //
+  //   * WAIT_FOR_SIPI (IA32_VMX_MISC bit 8 set - Bochs, and every VT-x part
+  //     that supports the state): the guest executes NOTHING, the AP stays
+  //     suspended under VMX in exactly the state an INIT leaves an AP in, and
+  //     the OS's own post-resume SIPI arrives as the reason-4 VM exit
+  //     HandleSipi turns into the OS trampoline launch.  This is the shape the
+  //     cold-boot AP self-start uses (VmxSetupVmcsGuest), and it is what makes
+  //     "Enabling non-boot CPUs" work after the wake.
+  //
+  //   * ACTIVE (bit 8 clear): the park guest sets the flag and HLTs; a SIPI
+  //     delivered to a halted guest does not VM-exit on such a part, so the
+  //     post-resume bring-up then relies on the OS's INIT being intercepted
+  //     (HandleInit's SipiPark branch) instead of on the SIPI.
+  //
+  // Measured failure this fixes (2-CPU Clover, b635f38): with the park left in
+  // ACTIVE -> guest HLT, the OS's post-resume INIT reset CPU1 (Bochs logged
+  // "cpu software reset") and the following SIPI started it NATIVELY at the
+  // kernel trampoline; CPU1 executed a real POPCNT, #UD'd in __bitmap_weight
+  // (no hypervisor left to emulate SSE4.2) and the guest panicked with
+  // "Attempted to kill the idle task" - the BSP never got CPU1 back.
+  //
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_ACTIVITY_STATE,
+                     gVmxHostBlock.VmxMiscWaitForSipiHw
+                       ? GUEST_ACTIVITY_WAIT_FOR_SIPI
+                       : GUEST_ACTIVITY_ACTIVE);
   VMX_WRITE_OR_FAIL (VMCS_GUEST_INTERRUPTIBILITY, 0);
   VMX_WRITE_OR_FAIL (VMCS_GUEST_PENDING_DBG_EXCEPTIONS, 0);
 
@@ -1749,18 +1859,21 @@ S3ReArmApsForOs (
       }
       if (*Flag != 0) {
         Parked++;
+        gVmxContext[i].ParkRequested = FALSE;
         continue;
       }
     }
 
     //
     // Fallback (the normal one after a real reset): SIPI the AP into its park
-    // slot; the stub re-creates the VMX environment and the park guest sets
-    // the flag right before its first HLT.
+    // slot; the stub re-creates the VMX environment, publishes the park flag
+    // and VMLAUNCHes into the cold-boot WAIT_FOR_SIPI park.  ONE SIPI only:
+    // the park VMCS now enters in the WAIT_FOR_SIPI activity state, and a
+    // SECOND SIPI delivered to that state is a reason-4 VM exit which
+    // HandleSipi would turn into an OS trampoline launch at the park vector.
     //
+    gVmxContext[i].ProbeSipiPending = 0;
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
-                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12)) ||
-        !LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
                        IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12))) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] %a: SIPI to AP%lu (APIC %u) stuck\n",
@@ -1774,6 +1887,9 @@ S3ReArmApsForOs (
     for (Spin = 0; Spin < 40000000; Spin++) {
       if (*Flag != 0) {
         Parked++;
+        // The park request has been satisfied: the OS's own INIT after the
+        // resume must not be routed into the S3 park branch any more.
+        gVmxContext[i].ParkRequested = FALSE;
         break;
       }
     }
@@ -2220,10 +2336,11 @@ S3BuildParkSlots (
   // not own is still allocated so a future SIPI-per-page layout can use them.
   //
   ApCount = NumCpus - 1;
-  if (ApCount > 15) {
+  if (ApCount > 8) {
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: %lu APs exceed the 15 park slots - capping, "
-            "S3 stays disarmed\n", (UINT64)ApCount));
+            "[Sse42Hv] S3: %lu APs exceed the 8 park slots in the park page "
+            "(0x%x B each) - capping, S3 stays disarmed\n",
+            (UINT64)ApCount, (UINT32)PARK_SLOT_SIZE));
     return EFI_UNSUPPORTED;
   }
 
@@ -2283,7 +2400,14 @@ S3BuildParkSlots (
   Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
   SlotCr0 = (UINT32)((Cr0Fixed0 | CR0_PE | CR0_PG | BIT5 /*NE*/ | BIT4 /*ET*/ |
                       BIT30 /*CD*/ | BIT29 /*NW*/) & Cr0Fixed1);
-  SlotCr4 = (UINT32)(((Cr4Fixed0 & ~(UINT64)CR4_VMXE) | BIT5 /*PAE*/ |
+  //
+  // CR4.VMXE MUST stay set: the whole point of this stub is to reach VMXON, and
+  // VMXON with CR4.VMXE = 0 raises #UD/#GP.  The old expression explicitly
+  // ANDed it out, so even a correctly laid-out stub could never bring the AP
+  // under VMX - measured: the AP took #GP at the `vmxon 0x80` instruction with
+  // CR4 = 0x620 (PAE|OSFXSR|OSXMMEXCPT, no VMXE) and triple-faulted the box.
+  //
+  SlotCr4 = (UINT32)((Cr4Fixed0 | CR4_VMXE | BIT5 /*PAE*/ |
                       CR4_OSFXSR | BIT10 /*OSXMMEXCPT*/) & Cr4Fixed1);
   if (gVmxHostBlock.Pml4Phys == 0) {
     DEBUG ((DEBUG_ERROR,
@@ -2312,6 +2436,22 @@ S3BuildParkSlots (
             "[Sse42Hv] S3: park VMCS build skipped - VMX not armed yet "
             "(deferred VMXON); APs will not be parked at S3 entry\n"));
   } else
+  //
+  // The template carries its own data block (pinned at PARK_SLOT_* offsets by
+  // '. = S3ParkStubTemplate + N'), so it must fit inside one slot; the code
+  // itself must stay below the parameter block, which the assembler enforces
+  // (a '. = ... + 0x100' that moves backwards is a build error).  This is the
+  // runtime belt-and-braces check; refuse to arm rather than park an AP into a
+  // slot the template cannot fit in.
+  //
+  if ((UINTN)(S3ParkStubTemplateEnd - S3ParkStubTemplate) > PARK_SLOT_SIZE) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: park stub template %lu B does not fit in a %u B "
+            "slot - S3 stays REFUSED\n",
+            (UINT64)(UINTN)(S3ParkStubTemplateEnd - S3ParkStubTemplate),
+            (UINT32)PARK_SLOT_SIZE));
+    return EFI_DEVICE_ERROR;
+  } else
   for (i = 1; i < NumCpus; i++) {
     VOID  *ParkVmcs;
     UINTN  ParkVmcsPhys;
@@ -2319,7 +2459,8 @@ S3BuildParkSlots (
     Slot = (UINT8 *)(UINTN)LowPage + (i - 1) * PARK_SLOT_SIZE;
 
     //
-    // Slot content: stub template + patched pointers + park guest code.
+    // Slot content: stub template + patched parameters + park guest code +
+    // the GDT/GDTR/far pointer the 64-bit entry needs.
     //
     SetMem (Slot, PARK_SLOT_SIZE, 0);
     CopyMem (Slot + PARK_SLOT_CODE_OFF, S3ParkStubTemplate,
@@ -2330,6 +2471,20 @@ S3BuildParkSlots (
     *(UINT32 *)(Slot + PARK_SLOT_CR3_OFF)  = (UINT32)gVmxHostBlock.Pml4Phys;
     *(UINT32 *)(Slot + PARK_SLOT_CR4_OFF)  = SlotCr4;
     CopyMem (Slot + PARK_SLOT_GUEST_OFF, mParkGuestCode, sizeof (mParkGuestCode));
+    //
+    // The 64-bit entry is reached through the host block's GDT (0x08 = 64-bit
+    // code, 0x10 = flat data) and a 32-bit far pointer whose offset is this
+    // slot's physical address plus the entry's offset inside the template.
+    // Long mode ignores the descriptor bases, so CS.base becomes 0 and the
+    // offset is the linear address the stub then runs at (identity mapped).
+    //
+    CopyMem (Slot + PARK_SLOT_GDT_OFF, gVmxHostBlock.GuestGdt, 0x28);
+    *(UINT16 *)(Slot + PARK_SLOT_GDTR_OFF + 0) = 0x27;
+    *(UINT32 *)(Slot + PARK_SLOT_GDTR_OFF + 2) = (UINT32)((UINTN)Slot + PARK_SLOT_GDT_OFF);
+    *(UINT32 *)(Slot + PARK_SLOT_FARPTR_OFF + 0) =
+      (UINT32)((UINTN)Slot + (UINTN)(S3ParkStubEntry64 - S3ParkStubTemplate));
+    *(UINT16 *)(Slot + PARK_SLOT_FARPTR_OFF + 4) = 0x08;
+    *(UINT64 *)(Slot + PARK_SLOT_RSP_OFF) = (UINT64)((UINTN)Slot + PARK_SLOT_SIZE);
 
     ParkVmcs = VmxHostAllocPages (1);
     if (ParkVmcs == NULL) {
@@ -2405,8 +2560,15 @@ S3BuildParkSlots (
     *PageOut = LowPage;
   }
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 park: page 0x%lx, %lu AP slot(s)%a\n",
+          "[Sse42Hv] S3 park: page 0x%lx, %lu AP slot(s), stub %lu B "
+          "(slot %u B, code<%x, params 0x%x, flag 0x%x, guest 0x%x), "
+          "park=%a%a\n",
           (UINT64)LowPage, (UINT64)ApCount,
+          (UINT64)(UINTN)(S3ParkStubTemplateEnd - S3ParkStubTemplate),
+          (UINT32)PARK_SLOT_SIZE, (UINT32)PARK_SLOT_CODE_MAX,
+          (UINT32)PARK_SLOT_PARAMS_OFF, (UINT32)PARK_SLOT_FLAG_OFF,
+          (UINT32)PARK_SLOT_GUEST_OFF,
+          gVmxHostBlock.VmxMiscWaitForSipiHw ? "WAIT_FOR_SIPI" : "HLT",
           (ApCount != 0) ? " - S3PerformArmedSleep can now park every AP" : ""));
   return EFI_SUCCESS;
 }
@@ -2891,8 +3053,6 @@ S3PerformArmedSleep (
     }
 
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
-                       IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12)) ||
-        !LapicSendIpi (ApicBase, gVmxContext[i].ApicId,
                        IPI_SIPI (gVmxContext[i].ParkSlotAddr >> 12))) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3 entry: SIPI to AP %lu (APIC %u) stuck\n",
@@ -2902,6 +3062,7 @@ S3PerformArmedSleep (
     for (Spin = 0; Spin < 40000000; Spin++) {
       if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
         Parked++;
+        gVmxContext[i].ParkRequested = FALSE;
         break;
       }
     }
