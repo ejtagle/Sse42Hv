@@ -6403,15 +6403,25 @@ VmxExitDispatch (
         // address monitor and PAUSE is a spin-wait hint.  Retire all three as
         // no-ops so the guest's poll loop re-evaluates immediately.
         //
-        if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == 0 && InsnLen != 0 &&
-            InsnLen <= 15) {
+        // #H (Windows-critical): resuming without advancing RIP when the exit
+        // instruction length is unreadable or zero is an infinite exit loop -
+        // the guest re-executes the same MONITOR/MWAIT/PAUSE and exits again
+        // forever.  Fall back to the architectural encoding lengths: MONITOR
+        // (0F 01 C8) and MWAIT (0F 01 C9) are 3 bytes, PAUSE (F3 90) is 2.
+        //
+        {
+          UINTN  FallbackLen = (Basic == VmxExitReasonPause) ? 2 : 3;
+
+          if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != 0 ||
+              InsnLen == 0 || InsnLen > 15) {
+            DEBUG ((DEBUG_WARN,
+                    "[Sse42Hv] MWAIT/MONITOR/PAUSE: exit insn length unusable "
+                    "(reason %lu) at rip=0x%lx - using architectural length %lu\n",
+                    (UINT64)Basic, (UINT64)gGuestCurrent->OrigRip,
+                    (UINT64)FallbackLen));
+            InsnLen = FallbackLen;
+          }
           gGuestCurrent->OrigRip += InsnLen;
-        } else {
-          #if SSE42HV_TRACE_EXITS
-          DEBUG ((DEBUG_WARN,
-                  "[Sse42Hv] MWAIT/MONITOR/PAUSE with no instruction length at rip=0x%lx\n",
-                  (UINT64)gGuestCurrent->OrigRip));
-          #endif
         }
         Action = ExitActionResume;
         break;
