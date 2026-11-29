@@ -661,6 +661,50 @@ SipiResolveLinear (
 }
 
 //
+// F (Windows-critical): resolve a STACK reference (SS:SP/SS:BP) to a host
+// address that is safe to dereference.
+//
+// SipiResolveLinear applies only the segment base, so its result is a LINEAR
+// address.  Once the trampoline sets CR0.PG=1, dereferencing that as a host
+// pointer writes raw physical memory at the "linear" address instead of the
+// address the guest page tables name.  Every stack push/pop/call/ret must go
+// through SipiTranslate first; the translated physical address is also checked
+// against the interpreter's host-safe map (SipiIsHostAddrSafe) before use.
+//
+// When CR0.PG=0 this reduces to the old behaviour: translate is the identity
+// and the address is the low-memory location the real-mode stack lives in.
+//
+STATIC
+EFI_STATUS
+SipiStackAddr (
+  IN  SIPI_REAL_MODE_STATE  *S,
+  IN  UINT16                 Seg,
+  IN  UINT32                 Offset,
+  IN  UINT32                 AccessSize,
+  OUT UINT64                *Physical
+  )
+{
+  UINT32  Linear;
+
+  if (EFI_ERROR (SipiResolveLinear (Seg, Offset, AccessSize, &Linear))) {
+    return EFI_DEVICE_ERROR;
+  }
+  if (EFI_ERROR (SipiTranslate (S, Linear, Physical))) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] SIPI: stack access page walk failed at linear 0x%08x\n",
+            Linear));
+    return EFI_DEVICE_ERROR;
+  }
+  if (!SipiIsHostAddrSafe (*Physical, AccessSize, FALSE)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] SIPI: stack access to unsafe host address 0x%lx\n",
+            *Physical));
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+//
 // Translate a guest-linear address to a guest-physical address by
 // walking the guest page tables, when CR0.PG is set.  Returns the
 // physical address (which the host-side interpreter dereferences
@@ -1415,12 +1459,21 @@ SipiRun (
                 Pc));
         return EFI_DEVICE_ERROR;
       }
-      // B6 (v0.25.10): PhysPc is now 64-bit; the trampoline's code
-      // lives below 4 GiB (the linear address was 32-bit), so the
-      // truncation to Pc's UINT32 is safe for the fetch pointer.
-      Pc = (UINT32)PhysPc;
+      //
+      // E (Windows-critical): PhysPc is 64-bit and the guest page tables may
+      // map the trampoline above 4 GiB.  The old code truncated it back to
+      // UINT32 before dereferencing, so the fetch read whatever lived at the
+      // truncated address (and could walk off the host-safe map).  Keep the
+      // full address and verify the 16-byte fetch window is host-accessible.
+      //
+      if (!SipiIsHostAddrSafe (PhysPc, 16, FALSE)) {
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] SIPI: CS:IP fetch at unsafe host address 0x%lx\n",
+                PhysPc));
+        return EFI_DEVICE_ERROR;
+      }
+      B = (UINT8 *)(UINTN)PhysPc;
     }
-    B         = (UINT8 *)(UINTN)Pc;
     S->SegOverride = 0;   // H5 (v0.25.9): reset per-instruction
     while (PfxLen < 4) {
       UINT8  Pb = B[PfxLen];
@@ -1865,25 +1918,25 @@ SipiRun (
             }
             case 2: { // CALL near r/m
               UINT16  Sp = (UINT16)(S->Esp & 0xFFFFu);
-              UINT32  L;
+              UINT64  Phys;
               UINT32  Ret = S->Eip + (UINT32)(2 + PfxLen + NearConsumed);
               Sp -= (UINT16)(OpSize32 ? 4 : 2);
               S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-              if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, OpSize32?4u:2u, &L))) return EFI_DEVICE_ERROR;
-              if (OpSize32) *(UINT32 *)(UINTN)L = Ret;
-              else          *(UINT16 *)(UINTN)L = (UINT16)Ret;
+              if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, OpSize32?4u:2u, &Phys))) return EFI_DEVICE_ERROR;
+              if (OpSize32) *(UINT32 *)(UINTN)Phys = Ret;
+              else          *(UINT16 *)(UINTN)Phys = (UINT16)Ret;
               S->Eip = V;
               break;
             }
             case 4: S->Eip = V; break;  // JMP near r/m (no return pushed)
             case 6: { // PUSH r/m
               UINT16  Sp = (UINT16)(S->Esp & 0xFFFFu);
-              UINT32  L;
+              UINT64  Phys;
               Sp -= (UINT16)(OpSize32 ? 4 : 2);
               S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-              if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, OpSize32?4u:2u, &L))) return EFI_DEVICE_ERROR;
-              if (OpSize32) *(UINT32 *)(UINTN)L = V;
-              else          *(UINT16 *)(UINTN)L = (UINT16)V;
+              if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, OpSize32?4u:2u, &Phys))) return EFI_DEVICE_ERROR;
+              if (OpSize32) *(UINT32 *)(UINTN)Phys = V;
+              else          *(UINT16 *)(UINTN)Phys = (UINT16)V;
               break;
             }
           }
@@ -2086,17 +2139,17 @@ SipiRun (
         UINT8   Reg = (UINT8)(OpB[0] - 0x50);
         UINT32  Val = *SipiRegPtr (S, Reg);
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT32  Linear;
+        UINT64  Phys;
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp,
-                                          OpSize32 ? 4u : 2u, &Linear))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
+                                      OpSize32 ? 4u : 2u, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
-          *(UINT32 *)(UINTN)Linear = Val;
+          *(UINT32 *)(UINTN)Phys = Val;
         } else {
-          *(UINT16 *)(UINTN)Linear = (UINT16)Val;
+          *(UINT16 *)(UINTN)Phys = (UINT16)Val;
         }
         S->Eip += (UINT32)(1 + PfxLen);
         break;
@@ -2109,17 +2162,17 @@ SipiRun (
       case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
         UINT8   Reg = (UINT8)(OpB[0] - 0x58);
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT32  Linear;
+        UINT64  Phys;
         UINT32  Val;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp,
-                                          OpSize32 ? 4u : 2u, &Linear))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
+                                      OpSize32 ? 4u : 2u, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
-          Val = *(UINT32 *)(UINTN)Linear;
+          Val = *(UINT32 *)(UINTN)Phys;
           Sp += 4;
         } else {
-          Val = (UINT32)*(UINT16 *)(UINTN)Linear;
+          Val = (UINT32)*(UINT16 *)(UINTN)Phys;
           Sp += 2;
         }
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
@@ -2136,23 +2189,23 @@ SipiRun (
       //
       case 0x9C: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT32  Linear;
+        UINT64  Phys;
         Sp -= 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &Linear))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
-        *(UINT16 *)(UINTN)Linear = S->Flags;
+        *(UINT16 *)(UINTN)Phys = S->Flags;
         S->Eip += (UINT32)(1 + PfxLen);
         break;
       }
       case 0x9D: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT32  Linear;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &Linear))) {
+        UINT64  Phys;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
-        S->Flags = *(UINT16 *)(UINTN)Linear;
+        S->Flags = *(UINT16 *)(UINTN)Phys;
         Sp += 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip += (UINT32)(1 + PfxLen);
@@ -2165,27 +2218,27 @@ SipiRun (
       //
       case 0xC3: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT32  Linear;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &Linear))) {
+        UINT64  Phys;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
-        S->Eip = (UINT32)*(UINT16 *)(UINTN)Linear;
+        S->Eip = (UINT32)*(UINT16 *)(UINTN)Phys;
         Sp += 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         break;   // Eip was set from the stack; do NOT advance
       }
       case 0xCB: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT32  LinearIp, LinearCs;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &LinearIp))) {
+        UINT64  PhysIp, PhysCs;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &PhysIp))) {
           return EFI_DEVICE_ERROR;
         }
-        S->Eip = (UINT32)*(UINT16 *)(UINTN)LinearIp;
+        S->Eip = (UINT32)*(UINT16 *)(UINTN)PhysIp;
         Sp += 2;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &LinearCs))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &PhysCs))) {
           return EFI_DEVICE_ERROR;
         }
-        S->Cs = *(UINT16 *)(UINTN)LinearCs;
+        S->Cs = *(UINT16 *)(UINTN)PhysCs;
         Sp += 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         break;
@@ -2772,7 +2825,7 @@ SipiRun (
         INT32   Rel = (INT32)(INT16)((UINT16)OpB[1] | ((UINT16)OpB[2] << 8));
         UINT32  Ret;
         UINT16  Sp;
-        UINT32  Linear;
+        UINT64  Phys;
         UINTN   InsnLen;
         if (OpSize32) {
           Rel = (INT32)((UINT32)OpB[1] | ((UINT32)OpB[2] << 8) |
@@ -2785,14 +2838,14 @@ SipiRun (
         Sp = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp,
-                                          OpSize32 ? 4u : 2u, &Linear))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
+                                      OpSize32 ? 4u : 2u, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
-          *(UINT32 *)(UINTN)Linear = Ret;
+          *(UINT32 *)(UINTN)Phys = Ret;
         } else {
-          *(UINT16 *)(UINTN)Linear = (UINT16)Ret;
+          *(UINT16 *)(UINTN)Phys = (UINT16)Ret;
         }
         S->Eip = (UINT32)((INT64)S->Eip + (INT64)(InsnLen + PfxLen) + Rel);
         break;
@@ -2800,14 +2853,14 @@ SipiRun (
 
       case 0xCF: {   // IRET - pop IP, CS, FLAGS (real-mode 16-bit form)
         UINT16  Sp   = (UINT16)(S->Esp & 0xFFFFu);
-        UINT32  L;
+        UINT64  Phys;
         UINT16  NewIp, NewCs, NewFlags;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &L)))   return EFI_DEVICE_ERROR;
-        NewIp = *(UINT16 *)(UINTN)L;   Sp += 2;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &L)))   return EFI_DEVICE_ERROR;
-        NewCs = *(UINT16 *)(UINTN)L;   Sp += 2;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &L)))   return EFI_DEVICE_ERROR;
-        NewFlags = *(UINT16 *)(UINTN)L; Sp += 2;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys)))   return EFI_DEVICE_ERROR;
+        NewIp = *(UINT16 *)(UINTN)Phys;   Sp += 2;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys)))   return EFI_DEVICE_ERROR;
+        NewCs = *(UINT16 *)(UINTN)Phys;   Sp += 2;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys)))   return EFI_DEVICE_ERROR;
+        NewFlags = *(UINT16 *)(UINTN)Phys; Sp += 2;
         S->Esp   = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip   = NewIp;
         S->Cs    = NewCs;
@@ -2818,7 +2871,7 @@ SipiRun (
       case 0xCD: {   // INT imm8 - push FLAGS, CS, IP; load from IVT
         UINT8   Vec = OpB[1];
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT32  L;
+        UINT64  Phys;
         UINT32  Iv;
         UINT16  NewIp, NewCs;
         UINT32  RetIp;
@@ -2835,14 +2888,14 @@ SipiRun (
         RetIp = S->Eip + (UINT32)(2 + PfxLen);
         // Push FLAGS, CS, IP
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &L))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)L = S->Flags;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) return EFI_DEVICE_ERROR;
+        *(UINT16 *)(UINTN)Phys = S->Flags;
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &L))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)L = S->Cs;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) return EFI_DEVICE_ERROR;
+        *(UINT16 *)(UINTN)Phys = S->Cs;
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2u, &L))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)L = (UINT16)RetIp;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) return EFI_DEVICE_ERROR;
+        *(UINT16 *)(UINTN)Phys = (UINT16)RetIp;
         S->Flags &= ~FLG_IF;     // INT clears IF (real-mode int gate)
         S->Eip = NewIp;
         S->Cs  = NewCs;
@@ -3200,7 +3253,7 @@ SipiRun (
       case 0x6A: {
         UINT32  Val;
         UINT16  Sp;
-        UINT32  Linear;
+        UINT64  Phys;
         if (Op == 0x6A) {
           Val = (UINT32)(INT32)(INT8)OpB[1];
           S->Eip += (UINT32)(2 + PfxLen);
@@ -3215,14 +3268,14 @@ SipiRun (
         Sp  = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp,
-                                          OpSize32 ? 4u : 2u, &Linear))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
+                                      OpSize32 ? 4u : 2u, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
-          *(UINT32 *)(UINTN)Linear = Val;
+          *(UINT32 *)(UINTN)Phys = Val;
         } else {
-          *(UINT16 *)(UINTN)Linear = (UINT16)Val;
+          *(UINT16 *)(UINTN)Phys = (UINT16)Val;
         }
         break;
       }
@@ -3455,7 +3508,13 @@ SipiRun (
         {
           UINT16 Ip;
           if (EFI_ERROR (SipiReadLinearWord (S, L, &Ip))) return EFI_DEVICE_ERROR;
-          S->Eip = (UINT32)((Ip + Imm) & 0xFFFFu);
+          //
+          // G (Windows-critical): RET imm16 pops IP and then adds imm16 to
+          // SP.  The prior code added Imm to EIP as well, so every return
+          // from a stack frame with arguments landed Imm bytes past the
+          // return address.
+          //
+          S->Eip = (UINT32)Ip;
         }
         Sp = (UINT16)(Sp + 2 + Imm);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
@@ -3479,10 +3538,10 @@ SipiRun (
       case 0xC8: {   /* enter imm16, imm8 (nesting level 0) */
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
         UINT16  Alloc = (UINT16)((UINT16)OpB[1] | ((UINT16)OpB[2] << 8));
-        UINT32  L;
+        UINT64  Phys;
         Sp -= 2;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2, &L))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)L = (UINT16)S->Ebp;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, &Phys))) return EFI_DEVICE_ERROR;
+        *(UINT16 *)(UINTN)Phys = (UINT16)S->Ebp;
         S->Ebp = (S->Ebp & 0xFFFF0000u) | (UINT32)Sp;
         Sp = (UINT16)(Sp - Alloc);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
@@ -3493,7 +3552,7 @@ SipiRun (
         UINT32  NewIp;
         UINT16  NewCs;
         UINT16  Sp;
-        UINT32  L;
+        UINT64  Phys;
         if (OpSize32) {
           NewIp = (UINT32)OpB[1] | ((UINT32)OpB[2] << 8) |
                   ((UINT32)OpB[3] << 16) | ((UINT32)OpB[4] << 24);
@@ -3506,11 +3565,11 @@ SipiRun (
         }
         Sp = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= 2;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2, &L))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)L = S->Cs;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, &Phys))) return EFI_DEVICE_ERROR;
+        *(UINT16 *)(UINTN)Phys = S->Cs;
         Sp -= 2;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2, &L))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)L = (UINT16)S->Eip;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, &Phys))) return EFI_DEVICE_ERROR;
+        *(UINT16 *)(UINTN)Phys = (UINT16)S->Eip;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Cs  = NewCs;
         S->Eip = NewIp;
@@ -3527,14 +3586,14 @@ SipiRun (
         Regs[0] = S->Eax; Regs[1] = S->Ecx; Regs[2] = S->Edx; Regs[3] = S->Ebx;
         Regs[4] = OrigSp; Regs[5] = S->Ebp; Regs[6] = S->Esi; Regs[7] = S->Edi;
         for (i = 0; i < 8; i++) {
-          UINT32 L;
+          UINT64 Phys;
           Sp -= (UINT16)(OpSize32 ? 4 : 2);
-          if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp,
-                                            OpSize32 ? 4u : 2u, &L))) {
+          if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
+                                        OpSize32 ? 4u : 2u, &Phys))) {
             return EFI_DEVICE_ERROR;
           }
-          if (OpSize32) { *(UINT32 *)(UINTN)L = Regs[i]; }
-          else          { *(UINT16 *)(UINTN)L = (UINT16)Regs[i]; }
+          if (OpSize32) { *(UINT32 *)(UINTN)Phys = Regs[i]; }
+          else          { *(UINT16 *)(UINTN)Phys = (UINT16)Regs[i]; }
         }
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip += (UINT32)(1 + PfxLen);
@@ -3795,7 +3854,7 @@ SipiRun (
       case 0x06: case 0x0E: case 0x16: case 0x1E: {
         UINT16  Sel;
         UINT16  Sp;
-        UINT32  L;
+        UINT64  Phys;
         switch (Op) {
           case 0x06: Sel = S->Es; break;
           case 0x0E: Sel = S->Cs; break;
@@ -3804,8 +3863,8 @@ SipiRun (
         }
         Sp = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= 2;
-        if (EFI_ERROR (SipiResolveLinear (S->Ss, (UINT32)Sp, 2, &L))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)L = Sel;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, &Phys))) return EFI_DEVICE_ERROR;
+        *(UINT16 *)(UINTN)Phys = Sel;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip += (UINT32)(1 + PfxLen);
         break;
