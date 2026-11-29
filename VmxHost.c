@@ -563,10 +563,10 @@ VmxHostBuildGdtAndTss (
     Gdt[0x18 + 5] = 0x8B;
     Gdt[0x18 + 6] = 0x00;
     Gdt[0x18 + 7] = (UINT8)((TssBase >> 24) & 0xFF);
-    Gdt[0x18 + 8] = 0x00;
-    Gdt[0x18 + 9] = 0x00;
-    Gdt[0x18 +10] = 0x00;
-    Gdt[0x18 +11] = 0x00;
+    Gdt[0x18 + 8] = (UINT8)((TssBase >> 32) & 0xFF);
+    Gdt[0x18 + 9] = (UINT8)((TssBase >> 40) & 0xFF);
+    Gdt[0x18 +10] = (UINT8)((TssBase >> 48) & 0xFF);
+    Gdt[0x18 +11] = (UINT8)((TssBase >> 56) & 0xFF);
     Gdt[0x18 +12] = 0x00;
     Gdt[0x18 +13] = 0x00;
     Gdt[0x18 +14] = 0x00;
@@ -1059,7 +1059,16 @@ VmxHostPrepare (
   //
   ArenaPages = NumCpus * VMX_HOST_ARENA_PER_CPU_PAGES +
                VMX_HOST_ARENA_INFRA_PAGES + 1;  // +1 for slack/align
-  ArenaPhys = VMX_HOST_PHYSICAL_LIMIT - 1;
+  //
+  // WIN-CRITICAL: the arena must live below 4 GiB.  It holds the host
+  // identity page tables, and the S3 park/wake stubs load the PML4 with a
+  // 32-bit `movl %eax, %cr3` (S3Resume.c S3ParkStubTemplate /
+  // S3ApStartStubTemplate).  Allocating anywhere in the 36-bit physical
+  // space (VMX_HOST_PHYSICAL_LIMIT) put Pml4Phys above 4 GiB whenever the
+  // firmware handed out a high page, and the stub then loaded a truncated
+  // CR3 - a triple fault at resume on a machine with memory above 4 GiB.
+  //
+  ArenaPhys = 0xFFFFFFFFULL;              // strictly below 4 GiB
   Status = gBS->AllocatePages (
                   AllocateMaxAddress,
                   EfiReservedMemoryType,
@@ -1189,24 +1198,19 @@ VmxHostPrepare (
       (BOOLEAN)((VmxMisc & BIT8) != 0);
     gVmxHostBlock.VmxMiscWaitForSipiSupported =
       gVmxHostBlock.VmxMiscWaitForSipiHw;
+    //
+    // WIN-CRITICAL: this used to force VmxMiscWaitForSipiSupported = FALSE so
+    // the rigs always exercised the Wolfdale HLT fallback.  That made every
+    // test hide the path the hardware really supports, and made a genuine
+    // Wolfdale indistinguishable from a rig artefact.  The policy now follows
+    // the real IA32_VMX_MISC bit; the HLT fallback below stays for parts with
+    // bit 8 clear (Penryn/Wolfdale).
+    //
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] VmxHost: IA32_VMX_MISC=0x%lx bit8 (WAIT_FOR_SIPI) = %d "
+            "(real hardware value)\n",
+            VmxMisc, gVmxHostBlock.VmxMiscWaitForSipiSupported ? 1 : 0));
   }
-  //
-  // TEST OVERRIDE: force the Wolfdale behaviour.  The real Penryn/Wolfdale MSR
-  // IA32_VMX_MISC has bit 8 clear (no WaitForSipiActivityStateSupported), so the
-  // AP bring-up MUST go through the software SIPI emulation (SipiEmulateAndLaunch
-  // -> the VM86 path when SSE42HV_SIPI_VM86 is set).  Bochs advertises bit 8 = 1,
-  // which would silently exercise the hardware WAIT_FOR_SIPI activity state and
-  // never touch the VM86 launch we are verifying.  Force it off so this rig
-  // tests the path the real board will actually take.
-  //
-  gVmxHostBlock.VmxMiscWaitForSipiSupported = FALSE;
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] VmxHost: IA32_VMX_MISC=0x%lx bit8 (WAIT_FOR_SIPI) = %d "
-          "(HW bit %d; INIT path forced to %d for the rig)\n",
-          (UINT64)AsmReadMsr64 (MSR_IA32_VMX_MISC),
-          gVmxHostBlock.VmxMiscWaitForSipiSupported ? 1 : 0,
-          gVmxHostBlock.VmxMiscWaitForSipiHw ? 1 : 0,
-          gVmxHostBlock.VmxMiscWaitForSipiSupported ? 1 : 0));
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] VmxHost: identity PML4=0x%lx GDT=0x%lx TSS=0x%lx\n",

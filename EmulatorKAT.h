@@ -20,7 +20,7 @@
 #define __EMULATOR_KAT_H__
 
 // Total number of KAT entries.
-#define EMULATOR_KAT_COUNT 35
+#define EMULATOR_KAT_COUNT 51
 
 // Each entry: { name, insn_len, insn_bytes, setup_c, verify_desc }
 typedef struct {
@@ -72,6 +72,32 @@ typedef enum {
   EmuKat_PCMPISTRI_MEM_RAX = 32,
   EmuKat_PCMPEQQ_REXR_XMM8 = 33,
   EmuKat_PCMPEQQ_MEM16_VM86 = 34,
+  //
+  // CRC32 r32, r/m8 byte-register decoding: any REX prefix selects
+  // SPL/BPL/SIL/DIL; only a REX-less encoding selects AH/CH/DH/BH.  Before
+  // this, the code tested REX.B instead of "REX present", so `CRC32 R8D, SIL`
+  // read DH (and DIL/BPL/SPL read BH/CH/AH).
+  //
+  EmuKat_CRC32_byte_SIL_rex = 35,
+  EmuKat_CRC32_byte_DIL_rex = 36,
+  EmuKat_CRC32_byte_BPL_rex = 37,
+  EmuKat_CRC32_byte_SPL_rex = 38,
+  EmuKat_CRC32_byte_AH_norex = 39,
+  EmuKat_CRC32_byte_CH_norex = 40,
+  EmuKat_CRC32_byte_DH_norex = 41,
+  EmuKat_CRC32_byte_BH_norex = 42,
+  //
+  // Architectural XMM guards: CR0.EM=1 / CR4.OSFXSR=0 -> #UD, CR0.TS=1 ->
+  // #NM, and the GPR-only instructions must keep working with TS set.
+  //
+  EmuKat_GUARD_NM_CR0_TS = 43,
+  EmuKat_GUARD_UD_CR0_EM = 44,
+  EmuKat_GUARD_UD_NO_OSFXSR = 45,
+  EmuKat_GUARD_POPCNT_TS = 46,
+  EmuKat_GUARD_CRC32_TS = 47,
+  EmuKat_GUARD_MOVBE_TS = 48,
+  EmuKat_GUARD_RDRAND_TS = 49,
+  EmuKat_GUARD_RDSEED_TS = 50,
 } EMULATOR_KAT_ID;
 
 // Instruction byte streams (one per KAT).
@@ -132,6 +158,24 @@ STATIC CONST UINT8  mKatInsn_PCMPISTRM_equal_any[] = { 0x66, 0x0F, 0x3A, 0x62, 0
 // Exercises the Has66 branch added to EmuCrc32 in v0.24.1.
 //
 STATIC CONST UINT8  mKatInsn_CRC32_word[] = { 0xF2, 0x66, 0x0F, 0x38, 0xF1, 0xC3 };
+
+//
+// CRC32 r32, r/m8 - the REX-no-bits prefix 0x40 must still select the
+// SPL/BPL/SIL/DIL byte registers (ModR/M mod=11, reg=0=EAX destination).
+// The byte value comes from the low byte of RSP/RBP/RSI/RDI, NOT from the
+// AH/CH/DH/BH byte that the same rm field names without REX.
+//
+STATIC CONST UINT8  mKatInsn_CRC32_byte_SIL_rex[] = { 0xF2, 0x40, 0x0F, 0x38, 0xF0, 0xC6 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_DIL_rex[] = { 0xF2, 0x40, 0x0F, 0x38, 0xF0, 0xC7 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_BPL_rex[] = { 0xF2, 0x40, 0x0F, 0x38, 0xF0, 0xC5 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_SPL_rex[] = { 0xF2, 0x40, 0x0F, 0x38, 0xF0, 0xC4 };
+//
+// The REX-less AH/CH/DH/BH forms: same ModR/M bytes, no REX prefix at all.
+//
+STATIC CONST UINT8  mKatInsn_CRC32_byte_AH_norex[] = { 0xF2, 0x0F, 0x38, 0xF0, 0xC4 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_CH_norex[] = { 0xF2, 0x0F, 0x38, 0xF0, 0xC5 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_DH_norex[] = { 0xF2, 0x0F, 0x38, 0xF0, 0xC6 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_BH_norex[] = { 0xF2, 0x0F, 0x38, 0xF0, 0xC7 };
 
 //
 // PCMPESTRI xmm1, xmm2, imm8 - 66 0F 3A 61 /r ib.  The explicit-length

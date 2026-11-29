@@ -341,6 +341,8 @@ typedef enum {
 //
 
 #define CR0_PE                               BIT0
+#define CR0_EM                               BIT2       ///< XMM instruction -> #UD (SDM)
+#define CR0_TS                               BIT3       ///< XMM instruction -> #NM
 #define CR0_CD                               BIT30      ///< Cache disable (N1: host-owned)
 #define CR0_NW                               BIT29      ///< Not-write-through (N1: host-owned)
 #define CR0_PG                               BIT31

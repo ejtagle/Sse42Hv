@@ -756,33 +756,50 @@ VmxSetupVmcsHost (
 
   // All VMX-root CPUs use the private flat GDT/TSS and private IDT.  This
   // avoids depending on firmware/OS descriptor tables after ExitBootServices.
-  VmxWrite (VMCS_HOST_CS_SELECTOR, VMX_GDT_CODE_SEL);
-  VmxWrite (VMCS_HOST_SS_SELECTOR, VMX_GDT_DATA_SEL);
-  VmxWrite (VMCS_HOST_DS_SELECTOR, VMX_GDT_DATA_SEL);
-  VmxWrite (VMCS_HOST_ES_SELECTOR, VMX_GDT_DATA_SEL);
-  VmxWrite (VMCS_HOST_FS_SELECTOR, VMX_GDT_DATA_SEL);
-  VmxWrite (VMCS_HOST_GS_SELECTOR, VMX_GDT_DATA_SEL);
-  VmxWrite (VMCS_HOST_TR_SELECTOR, gVmxHostBlock.GuestTrSelector);
+  //
+  // #J: every field write is checked.  Ignoring the result meant a refused
+  // host-state field (e.g. a selector the CPU does not accept, or a TR base the
+  // VMCS cannot hold) turned into a non-obvious "VM-entry failure" later, with
+  // the real VMWRITE error lost.
+  //
+#define HOST_WRITE_OR_FAIL(Field, Value)                                      \
+  do {                                                                        \
+    if (EFI_ERROR (VmxWrite ((UINT32)(Field), (UINTN)(Value)))) {              \
+      DEBUG ((DEBUG_ERROR,                                                     \
+              "[Sse42Hv] VmxSetupVmcsHost: VMWRITE field 0x%x failed\n",       \
+              (UINT32)(Field)));                                              \
+      return EFI_DEVICE_ERROR;                                                \
+    }                                                                         \
+  } while (0)
 
-  VmxWrite (VMCS_HOST_CR0, Cr0);
-  VmxWrite (VMCS_HOST_CR3, gVmxHostBlock.Pml4Phys);
-  VmxWrite (VMCS_HOST_CR4, Cr4 | CR4_VMXE);
-  VmxWrite (VMCS_HOST_GDTR_BASE, (UINTN)gVmxHostBlock.GuestGdt);
-  VmxWrite (VMCS_HOST_IDTR_BASE, (UINTN)gVmxHostBlock.Idt);
-  VmxWrite (VMCS_HOST_FS_BASE, AsmReadMsr64 (MSR_IA32_FS_BASE));
+  HOST_WRITE_OR_FAIL (VMCS_HOST_CS_SELECTOR, VMX_GDT_CODE_SEL);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_SS_SELECTOR, VMX_GDT_DATA_SEL);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_DS_SELECTOR, VMX_GDT_DATA_SEL);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_ES_SELECTOR, VMX_GDT_DATA_SEL);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_FS_SELECTOR, VMX_GDT_DATA_SEL);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_GS_SELECTOR, VMX_GDT_DATA_SEL);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_TR_SELECTOR, gVmxHostBlock.GuestTrSelector);
+
+  HOST_WRITE_OR_FAIL (VMCS_HOST_CR0, Cr0);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_CR3, gVmxHostBlock.Pml4Phys);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_CR4, Cr4 | CR4_VMXE);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_GDTR_BASE, (UINTN)gVmxHostBlock.GuestGdt);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_IDTR_BASE, (UINTN)gVmxHostBlock.Idt);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_FS_BASE, AsmReadMsr64 (MSR_IA32_FS_BASE));
   {
     UINTN CpuIndex;
     CpuIndex = (UINTN)(Ctx - gVmxContext);
     if (CpuIndex >= SSE42HV_MAX_VCPU) {
       return EFI_INVALID_PARAMETER;
     }
-    VmxWrite (VMCS_HOST_GS_BASE,
-              VmxHostGetRelocatedSymbol ((UINTN)&gGuest[CpuIndex]));
+    HOST_WRITE_OR_FAIL (VMCS_HOST_GS_BASE,
+                        VmxHostGetRelocatedSymbol ((UINTN)&gGuest[CpuIndex]));
   }
-  VmxWrite (VMCS_HOST_TR_BASE, (UINTN)gVmxHostBlock.Tss);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_TR_BASE, (UINTN)gVmxHostBlock.Tss);
 
   // Host RIP is the relocated VM-exit entry; host RSP is private runtime data.
-  VmxWrite (VMCS_HOST_RIP, VmxHostGetRelocatedSymbol ((UINTN)VmxAsmHostEntry));
+  HOST_WRITE_OR_FAIL (VMCS_HOST_RIP,
+                      VmxHostGetRelocatedSymbol ((UINTN)VmxAsmHostEntry));
   //
   // Allocate the host stack once per CPU.  This helper is called again when the
   // S3 park VMCS is built for an AP (S3ResumeInit), and the park VMCS is a clone
@@ -798,7 +815,8 @@ VmxSetupVmcsHost (
     }
   }
   HostRsp = (UINTN)Ctx->HostStack + 8 * VMCS_ALIGNMENT - 0x100;
-  VmxWrite (VMCS_HOST_RSP, HostRsp);
+  HOST_WRITE_OR_FAIL (VMCS_HOST_RSP, HostRsp);
+#undef HOST_WRITE_OR_FAIL
   return EFI_SUCCESS;
 }
 
@@ -2166,9 +2184,38 @@ VmxSetupVmcsControls (
   //
   // Wire up the I/O and MSR bitmaps.
   //
-  VmxWrite (VMCS_ADDR_IO_BITMAP_A, (UINTN)Ctx->IoBitmapA);
-  VmxWrite (VMCS_ADDR_IO_BITMAP_B, (UINTN)Ctx->IoBitmapB);
-  VmxWrite (VMCS_ADDR_MSR_BITMAP,  (UINTN)Ctx->MsrBitmap);
+  // #J: the bitmap addresses are useless unless PROC_USE_IO_BITMAPS stayed set.
+  // VmxReadCtlMsr masks every requested control bit against the capability
+  // MSR's allowed-1 set, so a host that refuses bit 25 would silently run the
+  // guest's IN/OUT natively - and the whole S3 policy (trapping writes to
+  // PM1a_CNT so the hypervisor can tear VMX down before the platform loses
+  // power) would never run.  Verify the bit in the VMCS after the addresses
+  // are written.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_ADDR_IO_BITMAP_A, (UINTN)Ctx->IoBitmapA)) ||
+      EFI_ERROR (VmxWrite (VMCS_ADDR_IO_BITMAP_B, (UINTN)Ctx->IoBitmapB)) ||
+      EFI_ERROR (VmxWrite (VMCS_ADDR_MSR_BITMAP,  (UINTN)Ctx->MsrBitmap))) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VMX: bitmap-address VMWRITE failed (A=%p B=%p MSR=%p)\n",
+            Ctx->IoBitmapA, Ctx->IoBitmapB, Ctx->MsrBitmap));
+    return EFI_DEVICE_ERROR;
+  }
+  {
+    UINTN  IoBitmapCtrls = 0;
+
+    if (EFI_ERROR (VmxRead (VMCS_CTRL_PROCESSOR, &IoBitmapCtrls)) ||
+        ((IoBitmapCtrls & PROC_USE_IO_BITMAPS) == 0)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VMX: PROC_USE_IO_BITMAPS lost after the IO bitmaps were "
+              "installed (proc=0x%lx) - guest IN/OUT and PM1a_CNT S3 trapping "
+              "would not run\n", (UINT64)IoBitmapCtrls));
+      return EFI_DEVICE_ERROR;
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] VMX: IO bitmaps installed and PROC_USE_IO_BITMAPS (bit 25) "
+            "set (proc=0x%lx, A=%p B=%p)\n",
+            (UINT64)IoBitmapCtrls, Ctx->IoBitmapA, Ctx->IoBitmapB));
+  }
 
   return EFI_SUCCESS;
 }

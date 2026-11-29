@@ -480,10 +480,19 @@ Sse42HvMadtExposeX2Apic (
   // nothing left to do.  DxeMain calls this twice: at entry, when the platform
   // is not locked yet and the IO-APIC entry is deliberately kept, and again at
   // ReadyToBoot, after ApicLockX2ApicPlatform().  The second call is the one
-  // that must drop the IO-APIC - and it is exactly the call that used to
-  // return here, leaving a live IO-APIC in the MADT next to a BIOS-enabled
-  // x2APIC.  Linux 6.10 cannot combine the two (see the IO-APIC comment in the
-  // sizing pass below): setup_IO_APIC() BUG_ONs on the failed vector domain.
+  // that applies the locked-mode IO-APIC policy - and it is exactly the call
+  // that used to return here, leaving the policy unapplied.
+  //
+  // The policy is now OS-dependent:
+  //   * Default (PcdSse42HvLinuxDropIoApic = FALSE): KEEP the IO-APIC.  Windows
+  //     supports x2APIC physical + IO-APIC without interrupt remapping when all
+  //     APIC IDs are < 255 (true here) and FADT.APIC_PHYSICAL is set (we set
+  //     it), and it needs the IO-APIC for the ACPI SCI, IRQ0/8 and legacy SATA.
+  //     Dropping it makes Windows bugcheck HAL_INITIALIZATION_FAILED /
+  //     ACPI_BIOS_ERROR.
+  //   * Opt-in (PcdSse42HvLinuxDropIoApic = TRUE): drop it for Linux 6.10,
+  //     which BUG_ONs in setup_IO_APIC() on the x2APIC+IO-APIC pair without
+  //     interrupt remapping.
   //
   // So: with the platform locked, fall through and run the locked-mode IO-APIC
   // pass even though there is nothing to convert.  While it is unlocked there
@@ -518,9 +527,16 @@ Sse42HvMadtExposeX2Apic (
               "- nothing to do\n", (UINT64)Type9Count));
       return EFI_SUCCESS;
     }
+    if (!FeaturePcdGet (PcdSse42HvLinuxDropIoApic)) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MADT: x2APIC-only table (%lu type-9) keeps the IO-APIC "
+              "(Windows-compatible default; set PcdSse42HvLinuxDropIoApic for "
+              "the Linux workaround)\n", (UINT64)Type9Count));
+      return EFI_SUCCESS;
+    }
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] MADT: x2APIC-only table (%lu type-9) but the platform is "
-            "locked - applying the locked-mode IO-APIC policy\n",
+            "locked - applying the Linux-only IO-APIC drop policy\n",
             (UINT64)Type9Count));
   }
 
@@ -552,7 +568,8 @@ Sse42HvMadtExposeX2Apic (
   // (no IO-APIC registered, so setup_IO_APIC stays a no-op) but the MADT
   // still sets acpi_ioapic=1, which makes Linux skip the MP-table fallback.
   //
-  KeepDisabledIoApic = (BOOLEAN)(ApicX2ApicPlatformLocked ()
+  KeepDisabledIoApic = (BOOLEAN)(FeaturePcdGet (PcdSse42HvLinuxDropIoApic)
+                                  && ApicX2ApicPlatformLocked ()
                                   && Sse42HvMpTableHasIoApic ());
 
   //
@@ -577,29 +594,30 @@ Sse42HvMadtExposeX2Apic (
       }
     } else if (Type == MADT_TYPE_IOAPIC) {
       //
-      // x2APIC-only platform: do not advertise the IO-APIC.
+      // Locked-mode IO-APIC policy (see the block above the sizing pass).
       //
-      // Linux 6.10 cannot combine a BIOS-enabled x2APIC (IA32_APIC_BASE[10]=1
-      // with no hypervisor x2apic_available() hook) with an IO-APIC: the
-      // vector domain refuses to parent the IO-APIC because apic_id_valid(32768)
-      // is true (apic->max_apic_id stays UINT_MAX when x2apic_set_max_apicid()
-      // is not called) and setup_IO_APIC() BUG_ONs on the failed domain
-      // creation.  The only two ways to keep the IO-APIC are the KVM vendor
-      // signature (rejected: see Cpuid.c) or interrupt remapping (no IOMMU on
-      // this platform).  The x2APIC-only platform therefore presents itself the
-      // way an x2APIC-only chipset without a legacy IO-APIC would: LAPIC timer,
-      // PCI/MSI (none here) and polling serial.  The IOAPIC entry is kept
-      // whenever x2APIC is NOT locked (the firmware run, and loaders such as
-      // Clover that never reach ReadyToBoot), so only the locked OS handoff
-      // sees this mode.
+      // Default: keep the real entry - Windows needs the IO-APIC, and x2APIC
+      // physical + IO-APIC without interrupt remapping is a combination it
+      // supports on this platform (all APIC IDs < 255, FADT.APIC_PHYSICAL
+      // claimed).  Linux 6.10 cannot combine the two, so its workaround is an
+      // explicit PCD:
       //
-      if (ApicX2ApicPlatformLocked ()) {
+      // Linux-only mode (PcdSse42HvLinuxDropIoApic): do not advertise the
+      // IO-APIC.  Linux's vector domain refuses to parent it because
+      // apic_id_valid(32768) is true (apic->max_apic_id stays UINT_MAX when
+      // x2apic_set_max_apicid() is not called) and setup_IO_APIC() BUG_ONs on
+      // the failed domain creation.  The IOAPIC entry is kept whenever x2APIC
+      // is NOT locked (the firmware run, and loaders such as Clover that never
+      // reach ReadyToBoot), so only the locked OS handoff sees this mode.
+      //
+      if (ApicX2ApicPlatformLocked () &&
+          FeaturePcdGet (PcdSse42HvLinuxDropIoApic)) {
         if (KeepDisabledIoApic) {
           NewLen += Len;      // emit it again with address 0 (see below)
         } else {
           DroppedCount++;
           DEBUG ((DEBUG_INFO,
-                  "[Sse42Hv] MADT: drop IO-APIC id 0x%x (x2APIC-only platform)\n",
+                  "[Sse42Hv] MADT: drop IO-APIC id 0x%x (Linux-only x2APIC policy)\n",
                   (UINT32)Madt[Src + 2]));
         }
       } else {
@@ -718,7 +736,8 @@ Sse42HvMadtExposeX2Apic (
         NewTable[Dst + 11] = 0;                                          // Reserved
         ConvertedCount++;
         Dst += MADT_LX2APIC_NMI_LEN;
-    } else if (Type == MADT_TYPE_IOAPIC && ApicX2ApicPlatformLocked ()) {
+    } else if (Type == MADT_TYPE_IOAPIC && ApicX2ApicPlatformLocked ()
+               && FeaturePcdGet (PcdSse42HvLinuxDropIoApic)) {
       if (KeepDisabledIoApic) {
         //
         // Disabled placeholder: same id, address 0 and GSI base 0.
@@ -726,6 +745,7 @@ Sse42HvMadtExposeX2Apic (
         // registered, but acpi_parse_madt_ioapic_entries() still counts the
         // entry and sets acpi_ioapic=1 - which is what suppresses the MP
         // table fallback that would otherwise re-add the ROM's IO-APIC.
+        // Linux-only path: the default keeps the real entry (Windows needs it).
         //
         CopyMem (NewTable + Dst, Madt + Src, Len);
         *(UINT32 *)(NewTable + Dst + 4) = 0;    // IO-APIC address

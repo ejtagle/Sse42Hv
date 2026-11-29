@@ -477,6 +477,14 @@ ASM_PFX(VmxAsmHostEntry):
     # If VMRESUME returns, it failed.  Report why (the C function reads the
     # VM-instruction-error and dumps the VMCS guest state) and then halt.
     #
+    # #B: VmxResumeFailure is EFIAPI (MS x64 ABI), so the caller must provide
+    # the 32-byte shadow space and 16-byte stack alignment.  The guest's RSP is
+    # not a usable root stack here, but the CPU is about to halt for good, so
+    # align/allocate on whatever RSP we hold rather than returning to a guest
+    # that cannot be resumed.
+    #
+    and    $-16, %rsp
+    sub    $0x20, %rsp
     mov    $1, %rax
     call   ASM_PFX(VmxResumeFailure)
 

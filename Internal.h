@@ -495,6 +495,7 @@ extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
   the halt loop.  A silent root-mode halt is impossible to diagnose otherwise.
 **/
 VOID
+EFIAPI
 VmxResumeFailure (
   VOID
   );
@@ -1005,12 +1006,11 @@ UINT64    Pdpt32Phys;        ///< 4-entry PAE PDPT (Present only) for non-IA-32e
   ///
   /// The RAW hardware value of the same bit, cached beside the field above.
   ///
-  /// VmxMiscWaitForSipiSupported is deliberately forced to FALSE by a rig
-  /// override (so the OVMF path exercises the Wolfdale INIT/HLT behaviour),
-  /// but the cold-boot self-start park must follow what the HARDWARE actually
-  /// supports: a self-started AP is launched straight into WAIT_FOR_SIPI only
-  /// when bit 8 is really set (Bochs: yes; Penryn/Wolfdale: no, where the
-  /// launch stays ACTIVE and the INIT kick remains the wake-up).
+  /// VmxMiscWaitForSipiSupported follows the REAL hardware bit now (the old
+  /// rig override that forced it FALSE is gone, because it hid the real path
+  /// from every test).  The two fields therefore agree; they are kept
+  /// separate because the cold-boot self-start park (Vmx.c, S3Resume.c) is
+  /// defined in terms of what the HARDWARE supports, not the INIT policy.
   ///
   BOOLEAN   VmxMiscWaitForSipiHw;
 } VMX_HOST_BLOCK;
