@@ -59,6 +59,7 @@
 
 #include "Emulator.h"
 #include "Internal.h"
+#include "CpuGate.h"
 #include "EmulatorKAT.h"
 #include "EmulatorKATPcmpxstr.h"
 #include "VmxExit.h"
@@ -2047,6 +2048,220 @@ KatVm86IntIretRoundTrip (
 }
 
 //
+// CPU-gate KATs (v0.26 CPU compatibility).  These drive the *same*
+// Sse42HvDecodeCpuidSignature() and Sse42HvClassifyCpu() helpers that
+// ShouldRunHere() uses, so a regression in the decode (the old code added
+// the extended model to the family and could not represent family 0xF) or
+// in the family/model boundary policy fails the boot-time KAT instead of
+// silently changing which CPUs the driver accepts.
+//
+STATIC
+VOID
+KatCpuGateCore2 (
+  VOID
+  )
+{
+  UINT32  Family;
+  UINT32  Model;
+  UINT32  Stepping;
+
+  //
+  // Merom T7200: family 6, model 0xF, stepping 6, no extended model.
+  //
+  Sse42HvDecodeCpuidSignature (0x000006F6, &Family, &Model, &Stepping);
+  if ((Family != 6) || (Model != 0xF) || (Stepping != 6)) {
+    KAT_FAIL (CPU_GATE_CORE2,
+              "Merom 0x000006F6 decoded family %u model 0x%x stepping %u, "
+              "expected 6/0xF/6",
+              Family, Model, Stepping);
+    return;
+  }
+
+  //
+  // Penryn T9600: family 6, extended model 1 + base model 7 = 0x17.
+  //
+  Sse42HvDecodeCpuidSignature (0x00010676, &Family, &Model, &Stepping);
+  if ((Family != 6) || (Model != 0x17) || (Stepping != 6)) {
+    KAT_FAIL (CPU_GATE_CORE2,
+              "Penryn 0x00010676 decoded family %u model 0x%x stepping %u, "
+              "expected 6/0x17/6",
+              Family, Model, Stepping);
+    return;
+  }
+
+  //
+  // Nehalem i7-920: family 6, extended model 1 + base model 0xA = 0x1A.
+  //
+  Sse42HvDecodeCpuidSignature (0x000106A5, &Family, &Model, &Stepping);
+  if ((Family != 6) || (Model != 0x1A) || (Stepping != 5)) {
+    KAT_FAIL (CPU_GATE_CORE2,
+              "Nehalem 0x000106A5 decoded family %u model 0x%x stepping %u, "
+              "expected 6/0x1A/5",
+              Family, Model, Stepping);
+    return;
+  }
+
+  if ((Sse42HvClassifyCpu (6, 0x0F, FALSE) != Sse42HvCpuAccept) ||
+      (Sse42HvClassifyCpu (6, 0x17, FALSE) != Sse42HvCpuAccept) ||
+      (Sse42HvClassifyCpu (6, 0x1A, FALSE) != Sse42HvCpuAccept)) {
+    KAT_FAIL (CPU_GATE_CORE2, "%a", "Merom/Penryn/Nehalem not accepted");
+    return;
+  }
+
+  KAT_PASS (CPU_GATE_CORE2);
+}
+
+STATIC
+VOID
+KatCpuGateNetBurst (
+  VOID
+  )
+{
+  UINT32  Family;
+  UINT32  Model;
+  UINT32  Stepping;
+
+  //
+  // Prescott 3.2 GHz: family 0xF, model 4, stepping 3.
+  //
+  Sse42HvDecodeCpuidSignature (0x00000F43, &Family, &Model, &Stepping);
+  if ((Family != 0xF) || (Model != 4) || (Stepping != 3)) {
+    KAT_FAIL (CPU_GATE_NETBURST,
+              "Prescott 0x00000F43 decoded family %u model 0x%x stepping %u, "
+              "expected 15/4/3",
+              Family, Model, Stepping);
+    return;
+  }
+
+  //
+  // Presler / Pentium D 945: family 0xF, model 6, stepping 2.
+  //
+  Sse42HvDecodeCpuidSignature (0x00000F62, &Family, &Model, &Stepping);
+  if ((Family != 0xF) || (Model != 6) || (Stepping != 2)) {
+    KAT_FAIL (CPU_GATE_NETBURST,
+              "Presler 0x00000F62 decoded family %u model 0x%x stepping %u, "
+              "expected 15/6/2",
+              Family, Model, Stepping);
+    return;
+  }
+
+  //
+  // Northwood is a family/model *candidate* too (it has no VT-x; the
+  // CPUID.VMX check, not the model range, rejects it).
+  //
+  Sse42HvDecodeCpuidSignature (0x00000F29, &Family, &Model, &Stepping);
+  if ((Family != 0xF) || (Model != 2)) {
+    KAT_FAIL (CPU_GATE_NETBURST,
+              "Northwood 0x00000F29 decoded family %u model 0x%x, expected 15/2",
+              Family, Model);
+    return;
+  }
+
+  //
+  // Extended-family boundary: base family 0xF + extended family 1 = 0x10,
+  // which is NOT NetBurst and must be rejected.  This is the case the old
+  // decode got wrong (it added the extended *model* nibble instead).
+  //
+  Sse42HvDecodeCpuidSignature (0x00100F00, &Family, &Model, &Stepping);
+  if ((Family != 0x10) || (Model != 0)) {
+    KAT_FAIL (CPU_GATE_NETBURST,
+              "family 0xF/ext-family 1 decoded family %u model 0x%x, "
+              "expected 16/0",
+              Family, Model);
+    return;
+  }
+  if (Sse42HvClassifyCpu (Family, Model, FALSE) != Sse42HvCpuRejectFamily) {
+    KAT_FAIL (CPU_GATE_NETBURST, "%a",
+              "extended family 0x10 was not rejected");
+    return;
+  }
+
+  if ((Sse42HvClassifyCpu (0xF, 0, FALSE) != Sse42HvCpuAccept) ||
+      (Sse42HvClassifyCpu (0xF, 6, FALSE) != Sse42HvCpuAccept) ||
+      (Sse42HvClassifyCpu (0xF, 7, FALSE) != Sse42HvCpuRejectModel)) {
+    KAT_FAIL (CPU_GATE_NETBURST, "%a", "NetBurst model boundary is wrong");
+    return;
+  }
+
+  KAT_PASS (CPU_GATE_NETBURST);
+}
+
+STATIC
+VOID
+KatCpuGateBoundaries (
+  VOID
+  )
+{
+  UINT32  Family;
+  UINT32  Model;
+  UINT32  Stepping;
+
+  //
+  // Family-6 model boundary: 0x24 is still in scope (the driver would
+  // install if the CPUID.VMX/control checks pass), 0x25 and 0x2A are
+  // "already has SSE4.2" skips.
+  //
+  Sse42HvDecodeCpuidSignature (0x00020645, &Family, &Model, &Stepping);
+  if ((Family != 6) || (Model != 0x24)) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES,
+              "0x00020645 decoded family %u model 0x%x, expected 6/0x24",
+              Family, Model);
+    return;
+  }
+  if (Sse42HvClassifyCpu (Family, Model, FALSE) != Sse42HvCpuAccept) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES, "%a", "family 6 model 0x24 not accepted");
+    return;
+  }
+
+  Sse42HvDecodeCpuidSignature (0x00020655, &Family, &Model, &Stepping);
+  if ((Family != 6) || (Model != 0x25)) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES,
+              "0x00020655 decoded family %u model 0x%x, expected 6/0x25",
+              Family, Model);
+    return;
+  }
+  if (Sse42HvClassifyCpu (Family, Model, FALSE) != Sse42HvCpuSkipModel) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES, "%a", "family 6 model 0x25 not skipped");
+    return;
+  }
+  if (Sse42HvClassifyCpu (6, 0x2A, FALSE) != Sse42HvCpuSkipModel) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES, "%a", "Sandy Bridge 0x2A not skipped");
+    return;
+  }
+
+  //
+  // Hardware SSE4.2 always wins over the family/model range.
+  //
+  if (Sse42HvClassifyCpu (6, 0x17, TRUE) != Sse42HvCpuSkipHasSse42) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES, "%a",
+              "family 6 with SSE4.2 was not skipped");
+    return;
+  }
+  if (Sse42HvClassifyCpu (0xF, 6, TRUE) != Sse42HvCpuSkipHasSse42) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES, "%a",
+              "NetBurst with SSE4.2 was not skipped");
+    return;
+  }
+
+  //
+  // Non-Core/non-NetBurst families are refused.
+  //
+  Sse42HvDecodeCpuidSignature (0x00000540, &Family, &Model, &Stepping);
+  if ((Family != 5) || (Model != 4)) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES,
+              "0x00000540 decoded family %u model 0x%x, expected 5/4",
+              Family, Model);
+    return;
+  }
+  if (Sse42HvClassifyCpu (Family, Model, FALSE) != Sse42HvCpuRejectFamily) {
+    KAT_FAIL (CPU_GATE_BOUNDARIES, "%a", "family 5 was not rejected");
+    return;
+  }
+
+  KAT_PASS (CPU_GATE_BOUNDARIES);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -2130,6 +2345,9 @@ EmulatorKAT (
   KatPcmpxstrMode16 ();
   KatPcmpxstrPolarity1 ();
   KatPcmpxstrPolarity3 ();
+  KatCpuGateCore2 ();
+  KatCpuGateNetBurst ();
+  KatCpuGateBoundaries ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",

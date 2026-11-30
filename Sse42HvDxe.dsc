@@ -117,6 +117,12 @@
   #
   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040
   gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040
+  #
+  # TEST-ONLY CPU-gate fault injection: 0 = production.  The build helper
+  # patches this in a private DSC copy to force the family, model, IA-32e
+  # and NMI-degrade branches; see the DEC and docs/CPU_COMPATIBILITY.md.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvCpuGateFault|0
 
 [PcdsFeatureFlag]
   # Arm the Sse42Hv S3 (suspend-to-RAM) path: register the boot-script
