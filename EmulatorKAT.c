@@ -2019,6 +2019,30 @@ KatVm86IntIretRoundTrip (
     KAT_FAIL (VM86_INT_IRET_ROUNDTRIP, "%a", "accepted a stack-wrap frame");
     return;
   }
+  //
+  // Negative control: write the OLD (reversed) layout by hand - [SP]=FLAGS,
+  // [SP+2]=handler CS, [SP+4]=handler IP - and require the pop to see exactly
+  // that mis-decode.  Without this, a push and a pop that were both reversed
+  // would still pass the positive round trip.
+  //
+  ZeroMem (Frame, sizeof (Frame));
+  *(UINT16 *)(UINTN)(SsBase + Sp - 6) = Flags;
+  *(UINT16 *)(UINTN)(SsBase + Sp - 4) = ReturnCs;
+  *(UINT16 *)(UINTN)(SsBase + Sp - 2) = ReturnIp;
+  if (!Vm86PopIretFrame (SsBase, (UINT16)(Sp - 6), &GotIp, &GotCs, &GotFlags,
+                         &PopSp)) {
+    KAT_FAIL (VM86_INT_IRET_ROUNDTRIP, "%a: pop of the reversed control failed",
+              "iret");
+    return;
+  }
+  if ((GotIp != Flags) || (GotCs != ReturnCs) || (GotFlags != ReturnIp)) {
+    KAT_FAIL (VM86_INT_IRET_ROUNDTRIP,
+              "reversed control popped 0x%x:0x%x flags=0x%x, expected the "
+              "mis-decode 0x%x:0x%x/0x%x",
+              (UINT32)GotCs, (UINT32)GotIp, (UINT32)GotFlags,
+              (UINT32)ReturnCs, (UINT32)Flags, (UINT32)ReturnIp);
+    return;
+  }
   KAT_PASS (VM86_INT_IRET_ROUNDTRIP);
 }
 
