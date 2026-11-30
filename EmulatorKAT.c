@@ -63,6 +63,7 @@
 #include "EmulatorKAT.h"
 #include "EmulatorKATPcmpxstr.h"
 #include "VmxExit.h"
+#include "Msr.h"
 
 //
 // Reference byte patterns emitted by gen_emulator_kat.py.
@@ -2048,6 +2049,56 @@ KatVm86IntIretRoundTrip (
 }
 
 //
+// V23-1 regression test: the MSR bitmap must PASS THROUGH the two Core 2
+// platform-identification MSRs, IA32_FSB_FREQ (0xCD) and IA32_PLATFORM_INFO
+// (0xCE).  The v20 audit fix removed them from mEmulatedMsrs[] on the stated
+// (but false) assumption that they were already in mWolfdalePassthroughMsrs[];
+// they were in neither table, so the bitmap kept trapping them and the
+// "not in the emulated table -> 0" fallback answered 0 - Windows then saw no
+// P-states and disabled dynamic frequency control.
+//
+// Express this as a pure bitmap test: it catches the regression even on a
+// host (Bochs) that does not model the MSRs, where the value read back would
+// otherwise be 0 either way.  Absent MSRs must stay TRAPPED: 0x1AD and 0x64F
+// do not exist on Wolfdale, and a bare access in VMX root would #GP.
+//
+STATIC UINT8  mKatMsrBitmap[4096];
+
+STATIC
+VOID
+KatMsrPassthroughCore2Platform (
+  VOID
+  )
+{
+  UINT32  Msr;
+  UINTN   i;
+  STATIC CONST UINT32  MustPass[] = { 0xCD, 0xCE, 0x1A0 };
+  STATIC CONST UINT32  MustTrap[] = { 0x1AD, 0x64F, 0x10A };
+
+  SetMem (mKatMsrBitmap, sizeof (mKatMsrBitmap), 0xFF);
+  MsrBitmapSetup (mKatMsrBitmap);
+  for (i = 0; i < ARRAY_SIZE (MustPass); i++) {
+    Msr = MustPass[i];
+    if (((mKatMsrBitmap[(Msr & 0x1FFF) >> 3] & (1u << (Msr & 7))) != 0) ||
+        ((mKatMsrBitmap[2048 + ((Msr & 0x1FFF) >> 3)] &
+          (1u << (Msr & 7))) != 0)) {
+      KAT_FAIL (MSR_CORE2_PASSTHROUGH, "MSR 0x%x is still trapped", Msr);
+      return;
+    }
+  }
+  for (i = 0; i < ARRAY_SIZE (MustTrap); i++) {
+    Msr = MustTrap[i];
+    if (((mKatMsrBitmap[(Msr & 0x1FFF) >> 3] & (1u << (Msr & 7))) == 0) ||
+        ((mKatMsrBitmap[2048 + ((Msr & 0x1FFF) >> 3)] &
+          (1u << (Msr & 7))) == 0)) {
+      KAT_FAIL (MSR_CORE2_PASSTHROUGH, "MSR 0x%x is not trapped", Msr);
+      return;
+    }
+  }
+  KAT_PASS (MSR_CORE2_PASSTHROUGH);
+}
+
+//
 // CPU-gate KATs (v0.26 CPU compatibility).  These drive the *same*
 // Sse42HvDecodeCpuidSignature() and Sse42HvClassifyCpu() helpers that
 // ShouldRunHere() uses, so a regression in the decode (the old code added
@@ -2348,6 +2399,7 @@ EmulatorKAT (
   KatCpuGateCore2 ();
   KatCpuGateNetBurst ();
   KatCpuGateBoundaries ();
+  KatMsrPassthroughCore2Platform ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",
