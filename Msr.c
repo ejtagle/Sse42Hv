@@ -113,8 +113,10 @@ STATIC UINT32  mIpiKicks;
 // Intel-SDM addresses (Vol. 4, "MSR Table").
 //
 //   0x0000004E  IA32_CORE_CAPABILITIES   (Whiskey Lake / Goldmont Plus+)
-//   0x000000CE  IA32_PLATFORM_INFO        (Sandy Bridge+; used by the
-//                                          kernel to read turbo ratio)
+//   0x000000CD  IA32_FSB_FREQ             (Core 2 - PRESENT, see below)
+//   0x000000CE  IA32_PLATFORM_INFO        (Core 2 / Yonah - PRESENT, see
+//                                          below; also the post-Nehalem
+//                                          max-non-turbo-ratio MSR)
 //   0x00000122  IA32_TURBO_RATIO_LIMIT    (Nehalem+)
 //   0x000001A4  IA32_BNDCFGS              (MPX; Broadwell+)
 //   0x000001AD  IA32_TURBO_RATIO_LIMIT2   (Skylake+)
@@ -222,14 +224,28 @@ STATIC UINT32  mIpiKicks;
 //   to log turbo-throttling state.  Not on Wolfdale.
 #define MSR_IA32_PERF_LIMIT_REASONS       0x0000064F
 //
-//   IA32_PLATFORM_INFO (0xCE) - Sandy Bridge+.  Used by the kernel to
-//   determine the maximum non-turbo ratio.  Wolfdale exposes a
-//   different layout at this address; we treat it as emulated = 0 to
-//   avoid leaking a wrong answer.  Wolfdale firmware may also expose
-//   it, in which case the bitmap is pass-through and we never see it.
+//   IA32_PLATFORM_INFO (0xCE) - an architectural Core 2 MSR, not a
+//   Sandy Bridge invention: Yonah/Core/Core 2 expose the maximum
+//   non-turbo ratio in bits 15:8 (and the processor's own FSB strap
+//   information).  Windows 11 reads it to calibrate the base/bus ratio
+//   it uses for TSC timekeeping, so answering 0 makes it believe the
+//   part has no P-states and it disables dynamic frequency control
+//   (docs/PRODUCTION_AUDIT.md).  It is PASS-THROUGH in
+//   mWolfdalePassthroughMsrs[] below - the hardware answer is the only
+//   correct one.
 #define MSR_IA32_PLATFORM_INFO            0x000000CE
 //
+//   IA32_FSB_FREQ (0xCD) - the Core 2 companion of PLATFORM_INFO: bits
+//   2:0 strap the front-side-bus frequency (0=266 MHz, 1=333 MHz,
+//   2=400 MHz, 3=166 MHz, ... per the SDM's Core 2 table).  Also
+//   PASS-THROUGH: it exists on Wolfdale and the guest's answer must be
+//   the real strap.
+#define MSR_CORE2_FSB_FREQ                0x000000CD
+//
 //   IA32_TURBO_RATIO_LIMIT (0x1AD) - Nehalem+.  Wolfdale has no turbo.
+//   STAYS TRAPPED (not pass-through): a bare RDMSR of it in VMX root
+//   would #GP on this CPU.  HandleMsrRead's "not in the emulated table"
+//   fallback answers 0, which is the correct "no turbo" answer.
 #define MSR_IA32_TURBO_RATIO_LIMIT        0x000001AD
 //
 //   IA32_UCODE_REV alias for clarity.
@@ -406,6 +422,21 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   //  (BIT0) on early boot.  Exists on Wolfdale.
   //
   MSR_IA32_MISC_ENABLE,           // 0x000001A0
+
+  //
+  //  Core 2 platform identification.  BOTH of these exist on Wolfdale and
+  //  are read by Windows during TSC / P-state calibration; answering 0 made
+  //  it disable dynamic frequency control.  V23-1: they are REAL hardware
+  //  MSRs, so they belong in this pass-through list - the v20 audit
+  //  correctly removed them from the emulated table but never added them
+  //  here, so the bitmap kept trapping them and the "not in the emulated
+  //  table -> 0" fallback answered 0.  IA32_TURBO_RATIO_LIMIT (0x1AD) and
+  //  IA32_PERF_LIMIT_REASONS (0x64F) are NOT here: they are Nehalem+ /
+  //  Sandy Bridge+, and a bare RDMSR of either in VMX root #GPs on Wolfdale
+  //  (the H2 handler recovers, but the guest would be told 0 anyway).
+  //
+  MSR_CORE2_FSB_FREQ,             // 0x000000CD  IA32_FSB_FREQ
+  MSR_IA32_PLATFORM_INFO,         // 0x000000CE  IA32_PLATFORM_INFO
 
   //
   //  MTRR / PAT - the kernel programs memory-type/range registers
@@ -776,10 +807,10 @@ MsrWriteGuestShadow (
 //      let the guest take the platform off x2APIC while CPUID.7.0:EDX[29]
 //      still advertises it.
 //
-//    IA32_CORE_CAPABILITIES (0xCE, when probed as such - same address
-//    as PLATFORM_INFO):  return 0 ->  no split-lock detection, no
-//      indirect-branch predictor barrier constraints.  Wolfdale does
-//      not expose split-lock detection.
+//    IA32_CORE_CAPABILITIES (0xCF):  return 0 ->  no split-lock detection,
+//      no indirect-branch predictor barrier constraints.  Wolfdale does
+//      not expose split-lock detection.  (0xCE is IA32_PLATFORM_INFO and
+//      is pass-through - do not confuse the two addresses.)
 //
 typedef struct {
   UINT32    Msr;
@@ -841,16 +872,24 @@ STATIC CONST EMULATED_MSR  mEmulatedMsrs[] = {
   { MSR_IA32_BNDCFGS_HI,          0, TRUE,  "IA32_BNDCFGS_HI"          },
 
   //
-  //  NOTE (prior review M3): IA32_PLATFORM_INFO (0xCE), IA32_TURBO_RATIO_LIMIT
-  //  (0x1AD) and IA32_PERF_LIMIT_REASONS (0x64F) were previously listed
-  //  here as "emulated = 0".  This was a bug: those addresses host REAL
-  //  Wolfdale MSRs (Wolfdale exposes PLATFORM_INFO with the max non-turbo
-  //  ratio in bits 15:8), and they are already in the
-  //  mWolfdalePassthroughMsrs[] list.  Returning 0 from the emulated
-  //  table made Windows think the CPU had no P-states and disabled
-  //  dynamic frequency control.  They have been REMOVED from this
-  //  emulated list - the pass-through path in MsrBitmapSetup now wins
-  //  and the guest sees the real hardware values.
+  //  NOTE (prior review M3, corrected by v23 V23-1): IA32_PLATFORM_INFO
+  //  (0xCE), IA32_TURBO_RATIO_LIMIT (0x1AD) and IA32_PERF_LIMIT_REASONS
+  //  (0x64F) were previously listed here as "emulated = 0".  That was a bug
+  //  and they were rightly removed - but the old comment below claimed
+  //  "they are already in the mWolfdalePassthroughMsrs[] list", and they
+  //  were NOT.  With the entries gone from BOTH tables the bitmap still
+  //  trapped them and the generic fallback answered 0, so Windows still saw
+  //  no P-states.  The correct split is address-specific:
+  //
+  //    0xCD  IA32_FSB_FREQ       - EXISTS on Wolfdale -> pass-through
+  //    0xCE  IA32_PLATFORM_INFO  - EXISTS on Wolfdale -> pass-through
+  //    0x1AD IA32_TURBO_RATIO_LIMIT    - Nehalem+ -> trap, answer 0
+  //    0x64F IA32_PERF_LIMIT_REASONS   - Sandy Bridge+ -> trap, answer 0
+  //
+  //  The first two are now in mWolfdalePassthroughMsrs[]; the last two stay
+  //  out of it on purpose (0x64F does not exist on Wolfdale and a bare
+  //  RDMSR in VMX root would #GP; VmxHostGpHandler would recover, but the
+  //  trap-and-answer-0 path is cleaner and is what the guest should see).
   //
 
   //
@@ -1355,16 +1394,32 @@ HandleMsrWrite (
         }
         if (Delivery == 5) {                 // INIT
           //
-          // Every INIT starts a new INIT-SIPI sequence, even for an AP that is
-          // already running (a reboot-style wake-up resets it).  A plain 32-bit
+          // An INIT ASSERT starts a new INIT-SIPI sequence.  A plain 32-bit
           // store would be atomic on x86, but the state is also read by the
-          // target CPU: use the interlocked exchange so the read-modify-write is
-          // explicitly MP-safe.
+          // target CPU: use the interlocked exchange so the read-modify-write
+          // is explicitly MP-safe.
           //
-          do {
-            OldState = gVmxContext[Ap].ApState;
-          } while (InterlockedCompareExchange32 (&gVmxContext[Ap].ApState,
-                                                OldState, 1) != OldState);
+          // V23-6: ICR bit 14 is the level.  Only an ASSERT (level == 1) is an
+          // INIT event; the deassert write that completes a level-triggered
+          // INIT must not re-arm the state machine.  Cold boot never noticed
+          // because nothing was in flight, but a re-INIT of an already-running
+          // AP (state 3) followed by a SIPI would CAS 3 -> 1, let the SIPI
+          // claim 1 -> 2 and launch the CPU a second time on top of itself.
+          //
+          if ((Value & BIT14) != 0) {
+            do {
+              OldState = gVmxContext[Ap].ApState;
+              if (OldState == 3) {
+                //
+                // Already launched: a live re-INIT does not authorise another
+                // INIT-SIPI launch, and the SIPI below must stay a physical
+                // no-op for this AP (its state remains 3).
+                //
+                break;
+              }
+            } while (InterlockedCompareExchange32 (&gVmxContext[Ap].ApState,
+                                                   OldState, 1) != OldState);
+          }
         } else if (Delivery == 6) {          // SIPI
           //
           // Only the first SIPI of the INIT-SIPI-SIPI sequence owns the launch:

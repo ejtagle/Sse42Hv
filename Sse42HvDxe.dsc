@@ -187,6 +187,15 @@
   # TEST ONLY: lock the x2APIC-only platform at driver entry (see the DEC).
   gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|FALSE
 
+  #
+  # VM86 thunk unhandled-#GP policy (v23 V23-3).  FALSE (default): skip the
+  # unemulated instruction, log it (bounded) and resume - the v20 behaviour,
+  # and the only safe default for Windows, whose CloverEFI boot drives BIOS
+  # display/RTC/disk thunks as VM86 guests.  TRUE: halt with a full dump, for
+  # bring-up/debugging only.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt|FALSE
+
 [Components]
   Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf
 

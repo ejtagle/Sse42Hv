@@ -100,6 +100,55 @@ STATIC BOOLEAN  mEntryInfoArmed[SSE42HV_MAX_VCPU];   // per CPU: one CPU must no
 STATIC UINT64 mGuestCr2PerCpu[SSE42HV_MAX_VCPU];
 
 //
+// V23-2: VM-entry-failure bookkeeping.  One retry per CPU is allowed after
+// clearing a stale armed entry-interruption (a recurring VMfailValid cause),
+// and the failure class/POST code is what the final halt sink reports.
+//
+STATIC BOOLEAN  mEntryRetryUsed[SSE42HV_MAX_VCPU];
+STATIC UINT32   mEntryFailField[SSE42HV_MAX_VCPU];
+STATIC UINT8    mEntryFailPost[SSE42HV_MAX_VCPU];
+
+//
+// POST code the assembly halt sink (.Lhalt in VmxExitAsm.S) writes to port
+// 0x80 before it disables interrupts and halts.  C sets it to the failure
+// class just before returning ExitActionHalt (0xDE VM-entry failure, 0xAD
+// VMRESUME failure, 0xEE generic).  The default is the generic code, so even
+// the trampoline's own early failure paths leave a latchable signal on a POST
+// card / POST port - the headless sink a field machine has when serial logging
+// is off.  This is the only unconditional port write in the driver and it only
+// executes on a path that is about to halt the CPU forever.
+//
+UINT8  gVmxHaltPost = 0xEE;
+
+/**
+  Last-resort observability for a fatal halt (V23-2).
+
+  Writes a class code to the architectural POST port 0x80 (visible on a POST
+  card or a chipset's POST-code latch even when no serial console is attached)
+  and emits one always-on, machine-readable line.  Called from the dispatcher's
+  single halt tail, so every C-level ExitActionHalt produces exactly one of
+  these regardless of which handler returned it.
+
+  @param[in] PostCode  Failure class latched on port 0x80.
+  @param[in] Reason    VM-exit reason (or a synthetic class) for the line.
+  @param[in] Field     Failure-field class from VmxEntryFailureField(), or 0.
+**/
+STATIC
+VOID
+VmxFatalSink (
+  IN UINT8   PostCode,
+  IN UINT32  Reason,
+  IN UINT32  Field
+  )
+{
+  gVmxHaltPost = PostCode;
+  IoWrite8 (0x80, PostCode);
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] FATAL-HALT: code=0x%02x reason=%u field=%u (POST 0x80)\n",
+          (UINT32)PostCode, Reason, Field));
+}
+
+//
 // #K (Windows-critical): events dropped because an AP was parked in the
 // WAIT_FOR_SIPI fallback (HLT + RFLAGS.IF=0).  Bounded logging.
 //
@@ -3461,22 +3510,53 @@ HandleException (
             }
           }
         }
+
+        //
+        // V23-3 (regression vs v20): this branch used to halt unconditionally.
+        // The v20 audit asked for "fail loudly" and that was right for Linux,
+        // whose EFI stub drives no BIOS thunks - but Windows booted through
+        // CloverEFI drives the BIOS display/RTC/disk thunks (INT 10h/13h/RTC)
+        // as VM86 guests during winload/bootmgr, and one instruction the thunk
+        // emulator does not know is enough to wedge the platform permanently
+        // there.  Resolve it per environment, not per OS:
+        //
+        //   PcdSse42HvVm86GpHalt == TRUE  -> the loud halt (debug bring-up);
+        //   default FALSE                 -> skip + resume (the v20 shape).
+        //
+        // A real #GP cannot be injected into these guests: their IDTR is the
+        // real-mode IVT, so exception delivery reads 4-byte "gates", fails and
+        // recurses (measured: ~1.6M Bochs "gate descriptor is not valid" lines
+        // and no forward progress).  The skip is therefore the fallback, and
+        // the detailed dump above records exactly what was skipped - bounded
+        // to SSE42HV_VM86_SKIP_DETAILS sites and a periodic summary.
+        //
+        if (FeaturePcdGet (PcdSse42HvVm86GpHalt)) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] VM86: unhandled #GP - halting instead of skipping the "
+                  "instruction (RIP unchanged at 0x%lx, "
+                  "PcdSse42HvVm86GpHalt=TRUE)\n",
+                  (UINT64)gGuestCurrent->OrigRip));
+          return ExitActionHalt;
+        }
+
+        if (Detailed) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] VM86: unhandled #GP #%lu at rip=0x%lx - skipping "
+                  "%lu byte(s) and resuming (v20 policy; set "
+                  "PcdSse42HvVm86GpHalt=TRUE to halt)\n",
+                  (UINT64)SkipNo, (UINT64)gGuestCurrent->OrigRip,
+                  (UINT64)SkipLen));
+        }
+        //
+        // VM86 EIP is an offset from CS.base: advancing the guest's RIP field
+        // is the architectural "instruction retired" update here.  The
+        // dispatcher's generic RIP/RFLAGS/RSP write-back is skipped while any
+        // of the VM86 flags is set, so write the VMCS explicitly.
+        //
+        gGuestCurrent->OrigRip += SkipLen;
+        (VOID)VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+        return ExitActionResume;
       }
-      //
-      // Do NOT advance RIP.  Skipping an unknown instruction used to keep the
-      // thunk moving, but it is a blind guess: the next bytes are then decoded
-      // as an instruction the guest never wrote, and the failure surfaces
-      // later somewhere unrelated.  The STOP is the diagnostic - before this
-      // change the only evidence was the "skipping" line above, and the guest
-      // then often tripped over the misaligned stream.  Both rigs reach this
-      // point zero times in a clean boot, so a halt here means a genuinely
-      // unemulated instruction, not a known benign case.
-      //
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VM86: unhandled #GP - halting instead of skipping the "
-              "instruction (RIP unchanged at 0x%lx)\n",
-              (UINT64)gGuestCurrent->OrigRip));
-      return ExitActionHalt;
     }
 
   if (Vector != VECTOR_UD) {
@@ -3522,6 +3602,25 @@ HandleException (
         if (!EFI_ERROR (VmxRead (VMCS_EXIT_QUALIFICATION, &FaultLinear))) {
           mGuestCr2PerCpu[VmxExitCpuIndex ()] = (UINT64)FaultLinear;
           AsmWriteCr2 (FaultLinear);
+        }
+      }
+      if (Vector == 2) {
+        UINT64  Interruptibility = 0;
+
+        //
+        // V23-4: an NMI is re-injected through the entry-interruption-info
+        // field, and VM entry rejects that while the guest interruptibility
+        // state still carries the STI/MOV-SS blocking bits.  Those bits
+        // describe the instruction the NMI interrupted - they gate maskable
+        // interrupt recognition, not an asynchronous NMI - so clear bits 0:1
+        // before the injection.  HandleHlt already does exactly this for the
+        // HLT activity state; bit 3 (blocking by NMI) is architectural state
+        // and is deliberately left alone.
+        //
+        if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) == EFI_SUCCESS &&
+            (Interruptibility & 0x3) != 0) {
+          (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                          Interruptibility & ~(UINT64)0x3);
         }
       }
       //
@@ -3805,20 +3904,27 @@ VmxSetInterruptWindowExiting (
 /**
   TRUE when the guest is in a state that can accept an injected external
   interrupt: not blocked by STI/MOV SS/SMI and its interrupt-enable flag set.
+
+  V23-7 splits this into the shadow-aware test below: at an HLT instruction
+  boundary the STI/MOV-SS shadow has just expired (the HLT was the instruction
+  the shadow protected), so the queued-interrupt delivery may ignore those two
+  bits while SMI blocking always applies.
 **/
 STATIC
 BOOLEAN
-GuestCanAcceptInterrupt (
-  VOID
+GuestCanAcceptInterruptEx (
+  IN BOOLEAN  IgnoreStiMovSsShadow
   )
 {
   UINT64  Interruptibility = 0;
   UINT64  Rflags = 0;
+  UINT64  BlockingMask;
 
   if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) != EFI_SUCCESS) {
     return FALSE;
   }
-  if ((Interruptibility & 0x7) != 0) {          // STI, MOV SS, SMI blocking
+  BlockingMask = IgnoreStiMovSsShadow ? 0x4 : 0x7;   // SMI always blocks
+  if ((Interruptibility & BlockingMask) != 0) {
     return FALSE;
   }
   if (VmxRead (VMCS_GUEST_RFLAGS, &Rflags) != EFI_SUCCESS) {
@@ -3844,6 +3950,15 @@ GuestCanAcceptInterrupt (
     return FALSE;
   }
   return TRUE;
+}
+
+STATIC
+BOOLEAN
+GuestCanAcceptInterrupt (
+  VOID
+  )
+{
+  return GuestCanAcceptInterruptEx (FALSE);
 }
 
 //
@@ -3958,7 +4073,25 @@ VmxDeliverQueuedInterruptBeforeHalt (
     return FALSE;
   }
   if (!GuestCanAcceptInterrupt ()) {
-    return FALSE;
+    UINT64  Interruptibility = 0;
+
+    //
+    // V23-7: at the HLT instruction boundary the STI/MOV-SS shadow has just
+    // expired - the HLT was the instruction it protected - so if those are the
+    // only blocking bits, clear them and deliver here.  This preserves the S3
+    // fix's purpose (the ACKed vector must not be stranded behind a halted CPU
+    // that never evaluates interrupt-window exiting) without its side effect:
+    // the v20 fix RETIRED the HLT in this case, so a guest parked on
+    // `cli; hlt` fell through to the next instruction instead of staying
+    // parked.  SMI blocking (bit 2) is real state and is NOT ignored.
+    //
+    if (!GuestCanAcceptInterruptEx (TRUE)) {
+      return FALSE;
+    }
+    if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) == EFI_SUCCESS) {
+      (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                      Interruptibility & ~(UINT64)0x3);
+    }
   }
   VmxSetHaltMwaitExiting (FALSE);
   mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
@@ -4317,6 +4450,8 @@ HandleInterruptWindow (
 //
 STATIC UINT32  mExitCounts[64];
 STATIC UINT32  mHltLogged = 0;
+STATIC UINT32  mHltParkedWithQueue = 0;   // V23-7 diagnostics, bounded
+STATIC UINT32  mHltRetireWithQueue = 0;
 STATIC UINT32  mStringIoLogged = 0;
 STATIC UINT32  IsIoLogged = 0;
 STATIC UINT32  mTotalExits = 0;
@@ -4357,6 +4492,16 @@ VmxResumeFailure (
   (VOID)AsmVmread (VMCS_GUEST_CR4, &Cr4);
   (VOID)AsmVmread (VMCS_GUEST_ACTIVITY_STATE, &Activity);
 
+  //
+  // V23-2: the trampoline halts right after this call; make the halt
+  // observable even with no serial console (POST port 0x80) and record the
+  // failure class in one machine-readable line.  VMRESUME itself failed, so
+  // the VMCS instruction-error field is the authoritative class here.
+  //
+  gVmxHaltPost = 0xAD;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] VMRESUME-FAIL: instr_error=0x%x entry=0x%lx proc=0x%lx\n",
+          (UINT32)InsnErr, EntryCtl, ProcCtl));
   if (CpuIndex < SSE42HV_MAX_VCPU) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** VMRESUME FAILED on cpu%lu: instr_error=0x%x "
@@ -4534,20 +4679,63 @@ HandleHlt (
   CpuIndex = VmxGetCurrentCpuIndex ();
   if (CpuIndex < SSE42HV_MAX_VCPU &&
       VmxPeekInterrupt ((UINT32)CpuIndex, &PendingInfo)) {
-    //
-    // An ACKed interrupt is queued but could not be injected: the guest is in
-    // an STI/MOV-SS shadow or has RFLAGS.IF=0.  Do not park it behind a halted
-    // CPU (the window exit cannot fire from that state).  Retire the HLT and
-    // let the guest run on; the halt exiting bits stay armed, so the guest's
-    // next HLT re-enters here and the window exit delivers the vector as soon
-    // as the shadow clears.
-    //
-    if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == EFI_SUCCESS &&
-        InsnLen != 0 && InsnLen <= 15) {
-      gGuestCurrent->OrigRip += InsnLen;
-      VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+    BOOLEAN  CanPark;
+
+    if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) != EFI_SUCCESS) {
+      Interruptibility = 0x7;                  // conservative: cannot park
     }
-    return ExitActionResume;
+    //
+    // V23-7: the queued vector was not delivered above, so the guest is not
+    // interruptible for a lasting reason - IF=0, VIP, or SMI blocking - not
+    // because of the transient STI/MOV-SS shadow (that case was cleared and
+    // injected).  A real CPU that executed `cli; hlt` stays halted until an
+    // NMI/INIT/SMI, so keep the HLT activity state with the vector queued: a
+    // Windows AP trampoline parked in `cli; hlt` must not fall through to the
+    // instruction after the HLT.  The interrupt-window exit stays armed, so
+    // whichever event later makes this CPU run again delivers the vector from
+    // HandleInterruptWindow/HandleExternalInterrupt.  (The S3 fix needed the
+    // opposite shape only for the STI-shadow case, and that is now handled
+    // without retiring the HLT - see VmxDeliverQueuedInterruptBeforeHalt.)
+    //
+    CanPark = ((Interruptibility & 0x4) == 0) &&
+              !gVmxContext[CpuIndex].GuestVm86Mode &&
+              !gVmxContext[CpuIndex].SipiVm86Guest &&
+              !gVmxContext[CpuIndex].WakeVm86Phase;
+    if (!CanPark) {
+      //
+      // SMI blocking, or a VM86 guest whose SS.DPL makes the HLT activity
+      // state illegal: keep the pre-v23 shape - retire the HLT and let the
+      // guest run on, with the window exit armed and the HLT exiting still
+      // armed so the guest's next HLT re-enters here.
+      //
+      if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == EFI_SUCCESS &&
+          InsnLen != 0 && InsnLen <= 15) {
+        gGuestCurrent->OrigRip += InsnLen;
+        VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+      }
+      if (mHltRetireWithQueue < 4) {
+        mHltRetireWithQueue++;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] HLT: vector 0x%x queued but no legal HLT state "
+                "(interruptib=0x%lx) - retiring the HLT instead (%lu)\n",
+                (UINT32)(PendingInfo & 0xFF),
+                (UINT64)Interruptibility, (UINT64)mHltRetireWithQueue));
+      }
+      return ExitActionResume;
+    }
+    if (mHltParkedWithQueue < 4) {
+      mHltParkedWithQueue++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] HLT: guest parked with vector 0x%x still queued "
+              "(IF=0, interruptib=0x%lx) - staying halted; window exiting "
+              "delivers it when the guest becomes interruptible (%lu)\n",
+              (UINT32)(PendingInfo & 0xFF), (UINT64)Interruptibility,
+              (UINT64)mHltParkedWithQueue));
+    }
+    //
+    // Fall through to the common park path below: the HLT completed
+    // architecturally, so retire its RIP and enter the HLT activity state.
+    //
   }
 
   //
@@ -6218,6 +6406,21 @@ HandleCrAccess (
         //
         CurGuestCr0 |= CR0_PE | BIT31;
 #endif
+      //
+      // V23-5: the value the processor actually loads must satisfy the
+      // IA32_VMX_CR0_FIXED0/FIXED1 contract, whichever path composed it.
+      // Apply the architectural formula - (Value | Fixed0) & Fixed1 - to the
+      // REAL guest CR0 only: the read shadow above deliberately keeps the
+      // guest's own view (the PG=0/PAE=0 illusion).  Without this, a guest
+      // value that is legal in the shadow but not in the live CR0 turns into
+      // a reason-33 VM-entry failure instead of a defined guest state.
+      //
+      {
+        UINT64  Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
+        UINT64  Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+
+        CurGuestCr0 = (CurGuestCr0 | Cr0Fixed0) & Cr0Fixed1;
+      }
       VmxWrite (VMCS_GUEST_CR0, CurGuestCr0);
         //
         // Real-mode thunk: the guest cleared CR0.PE.  A UG-less CPU cannot run
@@ -6575,6 +6778,20 @@ HandleCrAccess (
           CurGuestCr4 |= BIT5;
         }
 #endif
+      //
+      // V23-5: same FIXED0/FIXED1 hardening as CR0.  This is what keeps a
+      // guest bit the processor does not actually support (e.g. an OSXSAVE
+      // the VMM advertises only in the read shadow, or a VMXE the guest tried
+      // to clear) from turning the next entry into a reason-33 failure: the
+      // live CR4 gets the architectural mask, the guest's view stays in the
+      // read shadow.
+      //
+      {
+        UINT64  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+        UINT64  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+
+        CurGuestCr4 = (CurGuestCr4 | Cr4Fixed0) & Cr4Fixed1;
+      }
       VmxWrite (VMCS_GUEST_CR4, CurGuestCr4);
     }
   }
@@ -7470,6 +7687,112 @@ DumpGuestStateOnEntryFailure (
 #undef DUMP_FIELD
 }
 
+/**
+  Classify a VM-entry failure into the one field most likely responsible
+  (V23-2).  The processor does not report a field for a reason-33 guest-state
+  failure, so the driver derives a stable small code from the VMCS state it
+  was about to load.  Codes:
+
+    0  no classification attempted / not a guest-state failure
+    1  armed entry interruption-information the guest cannot accept
+    2  non-active activity state combined with STI/MOV-SS/SMI blocking
+    3  guest CR0 outside IA32_VMX_CR0_FIXED0/FIXED1
+    4  guest CR4 outside IA32_VMX_CR4_FIXED0/FIXED1
+    5  IA-32e entry control disagrees with EFER.LMA
+    6  64-bit-only RIP/RSP content in a non-64-bit entry
+    7  unclassified guest-state failure
+    15 MSR-load failure (reason 34; the exit qualification names the MSR)
+
+  The function only READS state: it is called on a path that is about to halt
+  or retry, never on the hot path.
+
+  @param[in] ArmedInfo  Current VMCS_CTRL_ENTRY_INTERRUPT_INFO value.
+  @return  The field class above.
+**/
+STATIC
+UINT32
+VmxEntryFailureField (
+  IN UINTN  ArmedInfo
+  )
+{
+  UINTN   Activity = 0;
+  UINTN   Interruptibility = 0;
+  UINTN   Rflags = 0;
+  UINTN   Cr0 = 0;
+  UINTN   Cr4 = 0;
+  UINTN   EntryCtl = 0;
+  UINTN   Rip = 0;
+  UINTN   Rsp = 0;
+  UINTN   CpuIndex;
+  UINT64  Efer = 0;
+  UINT64  Fixed0;
+  UINT64  Fixed1;
+  UINT8   IType;
+
+  (VOID)VmxRead (VMCS_GUEST_ACTIVITY_STATE, &Activity);
+  (VOID)VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility);
+  (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Rflags);
+  (VOID)VmxRead (VMCS_GUEST_CR0, &Cr0);
+  (VOID)VmxRead (VMCS_GUEST_CR4, &Cr4);
+  (VOID)VmxRead (VMCS_CTRL_ENTRY, &EntryCtl);
+  (VOID)VmxRead (VMCS_GUEST_RIP, &Rip);
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
+
+  //
+  // 1: an armed entry-interruption-information that VM entry will refuse.
+  // For external interrupts and NMIs the checks are "guest interruptibility
+  // bits 0:1 clear and RFLAGS.IF=1" (NMIs only need the blocking bits).
+  //
+  if (ArmedInfo != 0) {
+    IType = (UINT8)((ArmedInfo >> 8) & 0x7);
+    if ((IType == 0) || (IType == 2)) {
+      if (((Interruptibility & 0x3) != 0) ||
+          ((IType == 0) && ((Rflags & BIT9) == 0))) {
+        return 1;
+      }
+    }
+  }
+  //
+  // 2: only ACTIVE may be entered with STI/MOV-SS/SMI blocking set.
+  //
+  if ((Activity != 0) && ((Interruptibility & 0x7) != 0)) {
+    return 2;
+  }
+  //
+  // 3/4: CR0/CR4 must contain FIXED0 and no bit outside FIXED1.
+  //
+  Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
+  Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+  if ((((UINT64)Cr0 & Fixed0) != Fixed0) || (((UINT64)Cr0 & ~Fixed1) != 0)) {
+    return 3;
+  }
+  Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+  Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+  if ((((UINT64)Cr4 & Fixed0) != Fixed0) || (((UINT64)Cr4 & ~Fixed1) != 0)) {
+    return 4;
+  }
+  //
+  // 5: IA-32e mode guest control must match EFER.LMA.  EFER has no VMCS
+  // field on this CPU class; the VM-entry MSR-load list carries it, so use
+  // the software shadow.
+  //
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  if (CpuIndex < SSE42HV_MAX_VCPU) {
+    Efer = gVmxContext[CpuIndex].GuestEfer;
+  }
+  if (((EntryCtl & VM_ENTRY_LONG_MODE) != 0) != ((Efer & BIT10) != 0)) {
+    return 5;
+  }
+  //
+  // 6: a non-64-bit entry may not load RIP/RSP bits 63:32.
+  //
+  if (((EntryCtl & VM_ENTRY_LONG_MODE) == 0) &&
+      ((((UINT64)Rip >> 32) != 0) || (((UINT64)Rsp >> 32) != 0))) {
+    return 6;
+  }
+  return 7;
+}
+
 //
 // Main entry.  Called from the asm trampoline.
 //
@@ -7484,12 +7807,14 @@ VmxExitDispatch (
   UINTN   InsnLen = 0;
 
   if (Guest == NULL) {
+    VmxFatalSink (0xE1, 0, 0);
     return ExitActionHalt;
   }
 
   {
     UINTN CpuIndex = VmxGetCurrentCpuIndex ();
     if (CpuIndex >= SSE42HV_MAX_VCPU) {
+      VmxFatalSink (0xE2, 1, 0);
       return ExitActionHalt;
     }
     // CR2 still contains the guest's architectural value at VM-exit.
@@ -7524,6 +7849,7 @@ VmxExitDispatch (
 
   if (VmxRead (VMCS_RO_EXIT_REASON, &ExitReason) != EFI_SUCCESS) {
     XsaveGuestFpuRestore ();   // best-effort even on the error path
+    VmxFatalSink (0xE3, 2, 0);
     return ExitActionHalt;
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
@@ -7796,24 +8122,81 @@ VmxExitDispatch (
       // same invalid VMCS, which re-fails identically, producing an
       // infinite tight loop on the affected CPU with no diagnostic.
       //
-      // Instead, read the VM-instruction-error field (SDM Vol 3 -30.4
-      // encodes the failure cause), log it, and halt the CPU.  Halting is
-      // the correct action: the VMCS is in an inconsistent state and we
-      // cannot make forward progress without operator/maintainer diagnosis.
+      // V23-2: read the failure field, log a machine-readable record, and -
+      // when a stale armed entry-interruption-information is present (a
+      // recurring VM-entry-failure cause) - clear it and retry the entry once
+      // per CPU.  A second failure, or one with no armed entry info, halts:
+      // the VMCS is then genuinely inconsistent and cannot make forward
+      // progress without operator/maintainer diagnosis.
       //
       case VmxExitReasonInvalidGuestState:
       case VmxExitReasonMsrLoading: {
-        UINTN  InstrError = 0;
-        VmxRead (VMCS_RO_INSTR_ERROR, &InstrError);
-          DumpGuestStateOnEntryFailure ((UINT32)Basic);   // best-effort; ignore failure
+        UINTN   InstrError = 0;
+        UINTN   ArmedInfo  = 0;
+        UINTN   Qual       = 0;
+        UINTN   FailCpu    = VmxGetCurrentCpuIndex ();
+        UINT32  Field;
+        UINT8   FailPost;
+
+        (VOID)VmxRead (VMCS_RO_INSTR_ERROR, &InstrError);
+        (VOID)VmxRead (VMCS_CTRL_ENTRY_INTERRUPT_INFO, &ArmedInfo);
+        (VOID)VmxRead (VMCS_EXIT_QUALIFICATION, &Qual);
+        Field = VmxEntryFailureField (ArmedInfo);
+        if (Basic == VmxExitReasonMsrLoading) {
+          Field    = 15;                    // the qualification names the MSR
+          FailPost = 0xDF;
+        } else {
+          FailPost = 0xDE;
+        }
+        if (FailCpu < SSE42HV_MAX_VCPU) {
+          mEntryFailField[FailCpu] = Field;
+          mEntryFailPost[FailCpu]  = FailPost;
+        }
+        //
+        // V23-2: machine-readable record BEFORE anything else.  key=value so a
+        // harness can grep it headlessly, and it keeps the "VM-entry failure:"
+        // prefix the existing rig summaries already count.
+        //
         DEBUG ((
           DEBUG_ERROR,
-          "[Sse42Hv] VM-entry failure: basic=%u (%a) instr_error=0x%x RIP=0x%Lx\n",
+          "[Sse42Hv] VM-entry failure: reason=%u (%a) field=%u instr_error=0x%x "
+          "entry_info=0x%lx qual=0x%lx msr=0x%lx rip=0x%Lx\n",
           (UINT32)Basic,
           (Basic == VmxExitReasonInvalidGuestState) ? "InvalidGuestState" : "MsrLoading",
+          Field,
           (UINT32)InstrError,
+          (UINT64)ArmedInfo,
+          (UINT64)Qual,
+          (UINT64)((Basic == VmxExitReasonMsrLoading) ? Qual : 0),
           (UINT64)Guest->OrigRip
           ));
+        //
+        // V23-2(b): a stale armed VM-entry interruption-information field is
+        // itself a recurring VM-entry-failure cause (an exit that injected
+        // nothing must leave it at 0, and a failure path is exactly where one
+        // survives).  Clear it and retry the entry once per CPU before
+        // deciding the VMCS is unrecoverable.  The retry resumes from the
+        // normal trampoline path, so the guest GPRs are restored and the entry
+        // is genuinely re-attempted; a second failure falls through to the
+        // halt below.
+        //
+        if ((FailCpu < SSE42HV_MAX_VCPU) && !mEntryRetryUsed[FailCpu] &&
+            (ArmedInfo != 0)) {
+          mEntryRetryUsed[FailCpu] = TRUE;
+          (VOID)VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
+          (VOID)VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+          mEntryInfoArmed[FailCpu] = FALSE;
+          mEntryFailPost[FailCpu]  = FailPost;
+          DEBUG ((
+            DEBUG_ERROR,
+            "[Sse42Hv] VM-entry failure retry: cleared stale entry_info=0x%lx "
+            "on cpu%lu, retrying the entry once\n",
+            (UINT64)ArmedInfo, (UINT64)FailCpu
+            ));
+          Action = ExitActionResume;
+          break;
+        }
+        DumpGuestStateOnEntryFailure ((UINT32)Basic);   // best-effort; ignore failure
         Action = ExitActionHalt;
         break;
       }
@@ -7937,6 +8320,30 @@ VmxExitDispatch (
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
       VmxWrite (VMCS_GUEST_RSP,    gGuestCurrent->OrigRsp);
+    }
+
+    //
+    // V23-2: single halt sink.  Every C-level ExitActionHalt - whichever
+    // handler produced it - latches a POST code on port 0x80 and prints one
+    // machine-readable line here, so the halt can never again be mistaken for
+    // "no error at all" when no serial console is attached.  The per-CPU
+    // failure class set by the VM-entry branch selects the code.
+    //
+    if (Action == ExitActionHalt) {
+      UINTN   SinkCpu   = VmxGetCurrentCpuIndex ();
+      UINT32  SinkField = 0;
+      UINT8   SinkPost  = 0xEE;
+
+      if (SinkCpu < SSE42HV_MAX_VCPU) {
+        SinkPost  = (mEntryFailPost[SinkCpu] != 0) ? mEntryFailPost[SinkCpu] : 0xEE;
+        SinkField = mEntryFailField[SinkCpu];
+      }
+      VmxFatalSink (SinkPost, (UINT32)Basic, SinkField);
+    } else {
+      UINTN  OkCpu = VmxGetCurrentCpuIndex ();
+      if (OkCpu < SSE42HV_MAX_VCPU) {
+        mEntryFailPost[OkCpu] = 0;
+      }
     }
 
     //

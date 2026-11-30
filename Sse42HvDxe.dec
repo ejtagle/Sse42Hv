@@ -53,6 +53,23 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit|FALSE|BOOLEAN|0x00000002
 
   #
+  # VM86 firmware-thunk unhandled #GP policy.  FALSE (default): skip the
+  # unemulated instruction and resume - the v20 behaviour.  TRUE: stop the CPU
+  # with a full dump (the v20-audit "fail loudly" shape, kept for bring-up).
+  #
+  # Why the default is skip: Windows booted through CloverEFI drives the BIOS
+  # display/RTC/disk thunks (INT 10h/13h/RTC) as VM86 guests from inside
+  # winload/bootmgr, while Linux's EFI stub drives none of them.  One
+  # instruction the thunk emulator does not know therefore must not wedge the
+  # platform for the OS that uses thunks; it is exactly the OS asymmetry that
+  # made a loud halt unacceptable as the shipping default.  A real #GP cannot
+  # be injected into these guests (their IDTR is the real-mode IVT, so delivery
+  # walks 4-byte "gates" and recurses - measured ~1.6M Bochs "gate descriptor
+  # is not valid" lines), so the fallback is a bounded, logged skip.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt|FALSE|BOOLEAN|0x00000010
+
+  #
   # Suspend-to-RAM support (v0.19.0, S3Resume.c).  TRUE: the driver
   # registers a boot-script dispatch hook via EFI_S3_SAVE_STATE_PROTOCOL
   # and lets S3-typed sleep writes through after a clean VMX teardown -
