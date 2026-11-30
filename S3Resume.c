@@ -1008,7 +1008,6 @@ Sse42HvApSelfStart (
 #define S3_WAKE_GDT_OFF         0x0280
 #define S3_WAKE_GDTR_OFF        0x02C0
 #define S3_WAKE_IDTR_OFF        0x02C8
-#define S3_WAKE_FARPTR_OFF      0x02D0
 #define S3_WAKE_STACK_OFF       0x02E0
 #define S3_WAKE_ENTRY_OFF       0x02E8
 #define S3_WAKE_CTX_OFF         0x02F0
@@ -1035,7 +1034,6 @@ __asm__ (
   ".set S3W_WB_HI, "     S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) "\n"
   ".set S3W_GDTR, "      S3_XSTR_ (S3_WAKE_GDTR_OFF) "\n"
   ".set S3W_IDTR, "      S3_XSTR_ (S3_WAKE_IDTR_OFF) "\n"
-  ".set S3W_FARPTR, "    S3_XSTR_ (S3_WAKE_FARPTR_OFF) "\n"
   ".set S3W_CR0, "       S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_CR0) "\n"
   ".set S3W_CR4, "       S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_CR4) "\n"
   ".set S3W_PML4, "      S3_XSTR_ (S3_WAKE_BLOCK_OFF + S3_WB_PML4) "\n"
@@ -1332,14 +1330,10 @@ S3WakeBuildPage (
   // M,G,4,P,E,C and reset at the jump).
   //
   Entry64Off = (UINTN)S3WakeStubEntry64 - (UINTN)S3WakeStubTemplate;
-  Entry64Off = (UINTN)S3WakeStubEntry64 - (UINTN)S3WakeStubTemplate;
   *(UINT32 *)(P + ((UINTN)S3WakeStubFarOff - (UINTN)S3WakeStubTemplate)) =
     (UINT32)(Page + (UINTN)S3WakeStubEntry32 - (UINTN)S3WakeStubTemplate);
   *(UINT32 *)(P + ((UINTN)S3WakeStubFar64 - (UINTN)S3WakeStubTemplate)) =
     (UINT32)(Page + Entry64Off);
-  //
-  // The far-pointer block field is kept filled too: it documents the intended
-  // transition and the publish diagnostic prints it.
 
   *(UINT64 *)(P + S3_WAKE_STACK_OFF) = (UINT64)(Page + S3_WAKE_STACK_TOP - 0x10);
   *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_PML4) = Pml4Phys;
@@ -1645,6 +1639,7 @@ S3WakeChainPublish (
   UINT64            Cr0;
   UINT64            Cr4;
   UINTN             i;
+  UINTN             Far64Off;
 
   if (Ctx->S3FacsPhys == 0 || Ctx->S3WakePagePhys == 0) {
     DEBUG ((DEBUG_ERROR,
@@ -1777,11 +1772,19 @@ S3WakeChainPublish (
           *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR),
           *(volatile UINT64 *)(P + S3_WAKE_ENTRY_OFF),
           *(volatile UINT64 *)(P + S3_WAKE_STACK_OFF)));
+  //
+  // Print the far pointer the stub will actually execute, not the obsolete
+  // indirect far-pointer block field: the transition is an IMMEDIATE
+  // `66 EA <off32> <sel16>` at S3WakeStubFar64, patched by S3WakeBuildPage.
+  // (The block field was never written, so this diagnostic always printed
+  // 0x0:0x0 and documented a transition that no longer exists.)
+  //
+  Far64Off = (UINTN)S3WakeStubFar64 - (UINTN)S3WakeStubTemplate;
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 wake: stub far=0x%x:0x%x gdtr=0x%lx/0x%x gdt1=0x%lx "
           "gdt2=0x%lx cr0=0x%lx cr4=0x%lx\n",
-          (UINT32)*(volatile UINT16 *)(P + S3_WAKE_FARPTR_OFF + 4),
-          *(volatile UINT32 *)(P + S3_WAKE_FARPTR_OFF),
+          (UINT32)*(volatile UINT16 *)(P + Far64Off + 4),
+          *(volatile UINT32 *)(P + Far64Off),
           (UINT64)*(volatile UINT32 *)(P + S3_WAKE_GDTR_OFF + 2),
           (UINT32)*(volatile UINT16 *)(P + S3_WAKE_GDTR_OFF),
           *(volatile UINT64 *)(P + S3_WAKE_GDT_OFF + 8),
