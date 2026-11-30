@@ -25,7 +25,18 @@
 #define PTE_PS       BIT7
 #define PTE_NX       BIT63
 #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ULL
-#define PTE_RESERVED_HIGH 0x7FF0000000000000ULL
+//
+// Bits 62:52 of a paging-structure entry are NOT reserved: they are the
+// "available" bits the processor ignores (protection keys use 62:59 only when
+// CR4.PKE is enabled, and never as a fault condition).  Linux stores its
+// software PTE flags there (_PAGE_SOFT_DIRTY = bit 55, _PAGE_SOFTW4/5 = bits
+// 57/58).  This walker used to reject them as reserved, which turned every
+// emulated memory access to such a page into a spurious #PF(RSVD).  Measured
+// on the Clover 1-CPU S3 rig: `Oops: Bad pagetable: 0009` in
+// copy_fpstate_to_sigframe()'s XSAVE to the user signal frame - an XSAVE the
+// guest only performs because CPUID now advertises it.
+//
+#define PTE_AVAILABLE_MASK 0x7FF0000000000000ULL
 #define PFEC_PRESENT BIT0
 #define PFEC_WRITE   BIT1
 #define PFEC_USER    BIT2
@@ -171,8 +182,12 @@ GuestMemoryWalkPae (
       return PageFault (Pf, PageFaultError);
     }
 
-    ReservedAddressBits = ((Entry[Level] & PTE_ADDR_MASK) & ~PhysicalMaskBits) |
-                          (Entry[Level] & PTE_RESERVED_HIGH);
+    //
+    // Only the physical-address field can be reserved here.  Bits 62:52 are
+    // available (see PTE_AVAILABLE_MASK); NX is reserved only while EFER.NXE
+    // is clear.
+    //
+    ReservedAddressBits = (Entry[Level] & PTE_ADDR_MASK) & ~PhysicalMaskBits;
     if (ReservedAddressBits != 0 ||
         (((State->Efer & BIT11) == 0) && ((Entry[Level] & PTE_NX) != 0))) {
       return PageFault (Pf | PFEC_PRESENT | PFEC_RSVD, PageFaultError);
@@ -343,8 +358,12 @@ GuestMemoryWalk4Level (
 
     // Bits above MAXPHYADDR in an address field are reserved. NX is
     // reserved when EFER.NXE is clear (bit 11 of EFER).
-    ReservedAddressBits = ((Entry[Level] & PTE_ADDR_MASK) & ~PhysicalMaskBits) |
-                          (Entry[Level] & PTE_RESERVED_HIGH);
+    //
+    // Only the physical-address field can be reserved here.  Bits 62:52 are
+    // available (see PTE_AVAILABLE_MASK); NX is reserved only while EFER.NXE
+    // is clear.
+    //
+    ReservedAddressBits = (Entry[Level] & PTE_ADDR_MASK) & ~PhysicalMaskBits;
     if (ReservedAddressBits != 0 ||
         (((State->Efer & BIT11) == 0) && ((Entry[Level] & PTE_NX) != 0))) {
       return PageFault (Pf | PFEC_PRESENT | PFEC_RSVD, PageFaultError);
