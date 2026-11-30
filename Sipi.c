@@ -3017,6 +3017,19 @@ SipiRun (
           if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)Ret))) return EFI_DEVICE_ERROR;
         }
         S->Eip = (UINT32)((INT64)S->Eip + (INT64)(InsnLen + PfxLen) + Rel);
+        //
+        // v21 audit: in real mode IP is 16 bits and wraps inside the 64 KiB
+        // segment.  The INT64 sum above is wide enough to carry a borrow
+        // below bit 15 and the cast to UINT32 keeps those bits, so a backward
+        // `call rel16` from e.g. 0x0010 to 0xFFF0 used to leave 0xFFFFFFF0 in
+        // Eip; the next fetch then failed SipiResolveLinear's 0xFFFF segment-
+        // limit check instead of wrapping.  Mask to the 16-bit IP here (the
+        // return address pushed above is already stored as a word).  Only the
+        // !OpSize32 form wraps: `call rel32` is the 32-bit-offset form.
+        //
+        if (!OpSize32) {
+          S->Eip &= 0xFFFFu;
+        }
         break;
       }
 
