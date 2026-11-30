@@ -676,14 +676,20 @@ VmxHostAllocAlignedRuntimePages (
 // VmxHostVaToPa - translate a virtual address to a physical one by walking the
 // *current* page tables.
 //
-// This matters because the driver must not assume identity mapping.  The VMXON
-// region and the VMCS are referenced by physical address (VMXON m64, VMPTRLD
-// m64, VMCS_ADDR_*), and the firmware's page tables are not guaranteed to be a
-// 1:1 map for every allocation: measurements on this rig showed a pool
-// allocation whose virtual address read back the written value while the same
-// physical address still held the pool fill pattern - the write had landed at a
-// different physical page.  VMXON then failed with "VMCS revision id 0" because
-// the CPU read the physical address the hypervisor *thought* it had used.
+// The driver is a DXE_DRIVER and runs before SetVirtualAddressMap, where the
+// firmware's page tables identity-map all RAM.  The arena and page allocations
+// below are therefore already identity mapped, which is why
+// VmxHostBuildIdentityPageTables may store the raw arena pointer in Pml4[0]
+// and publish Pml4Phys as that same address.  This helper exists for the paths
+// that must hand a physical address to the hardware (VMXON / VMPTRLD /
+// VMCS_ADDR in Vmx.c) and for the S3 low-page sanity checks.  When a level is
+// absent it returns the input unchanged, so callers use it as a check, not as
+// proof that a page is mapped.
+//
+// Do not "fix" the identity-page-table build by translating Pml4[0]: the 1:1
+// mapping above is the platform invariant.  An earlier VMXON failure was
+// misdiagnosed as a non-identity pool mapping; the actual cause was the broken
+// InterlockedExchange32 wrapper documented in docs/VMXON_FINDING.md.
 //
 UINT64
 VmxHostVaToPa (

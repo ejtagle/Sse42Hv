@@ -758,17 +758,29 @@ STATIC HMAC_DRBG  mDrbg;
 //
 // A7 (v0.25.10): per-CPU DRBG would be the ideal fix, but the DRBG
 // state is large (Key+V+counter = 81 bytes) and VMX_CPU_CONTEXT is
-// already size-sensitive.  A spinlock on the single global DRBG is
-// sufficient: concurrent RDRAND exits on multiple CPUs serialise
-// through the lock, so two APs can never both read V before either's
+// already size-sensitive.  A single global DRBG with an atomic try-lock
+// is sufficient: concurrent RDRAND exits on multiple CPUs serialise
+// through the lock, so two CPUs can never both read V before either's
 // HmacSha256 write commits (the prior race that produced identical
-// output).  The hold time is one HMAC-SHA-256 (~1 -s on Wolfdale),
-// acceptable for the RDRAND call rate during boot.
+// output).
+//
+// The acquire is deliberately a TRY-lock, not a spinlock: PrngInit can
+// call back into PrngNext through the firmware's EFI_RNG_PROTOCOL, and a
+// re-entrant call spinning on this non-recursive lock would hang the
+// machine forever inside RDRAND (the K1 deadlock).  A contended or
+// re-entrant call falls back to the TSC instead.  The hold time is one
+// HMAC-SHA-256, acceptable for the RDRAND call rate during boot.
 //
 STATIC volatile UINT32  mDrbgLock = 0;
 
-#define DRBG_LOCK()  do { while (InterlockedCompareExchange32 (&mDrbgLock, 0, 1) != 0) { CpuPause(); } } while (0)
-#define DRBG_UNLOCK()  do { mDrbgLock = 0; } while (0)
+//
+// Single implementation of the acquire: the plain test-then-set this
+// replaced let two CPUs both pass the check and corrupt the shared DRBG
+// state.  DRBG_LOCK (a spin lock) is deliberately NOT provided - see the
+// re-entrancy note above.
+//
+#define DRBG_TRY_LOCK()  (InterlockedCompareExchange32 (&mDrbgLock, 0, 1) == 0)
+#define DRBG_UNLOCK()    do { mDrbgLock = 0; } while (0)
 
 STATIC
 VOID
@@ -984,22 +996,19 @@ PrngNext (
   UINTN   i;
   UINT64  Result;
 
-  DEBUG ((DEBUG_INFO, "[RNG] PrngNext entry, lock=%u init=%u\n", (UINT32)mDrbgLock, (UINT32)mDrbg.Initialised));
   //
   // Re-entrancy guard, deliberately non-blocking: the firmware's RNG protocol
   // callback (invoked from PrngInit) can come back into this function, and a
   // spinning lock would then hang the machine forever inside RDRAND.  RDRAND
   // must always return, so a re-entrant call falls back to a TSC-derived value
-  // instead of deadlocking.
+  // instead of deadlocking.  The acquire is still one atomic compare-exchange:
+  // a plain test-and-set would let two CPUs both enter and corrupt the shared
+  // DRBG state.
   //
-  if (mDrbgLock != 0) {
-    DEBUG ((DEBUG_INFO, "[RNG] re-entrant call - TSC fallback\n"));
+  if (!DRBG_TRY_LOCK ()) {
     return AsmReadTsc ();
   }
-  mDrbgLock = 1;
-  DEBUG ((DEBUG_INFO, "[RNG] lock acquired\n"));
   PrngInit ();   // idempotent under the lock
-  DEBUG ((DEBUG_INFO, "[RNG] drbg initialised\n"));
 
   // SP 800-90A requires a reseed after 2^48 requests or 2^35 bits.
   // RDRAND is called sparsely during boot; we reseed on every 2^32nd
@@ -1040,7 +1049,6 @@ PrngNext (
   ZeroMem (Out, sizeof (Out));
 
   DRBG_UNLOCK();
-  DEBUG ((DEBUG_INFO, "[RNG] unlocked, lock=%u\n", (UINT32)mDrbgLock));
   return Result;
 }
 
