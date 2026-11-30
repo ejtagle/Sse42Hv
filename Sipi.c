@@ -5536,8 +5536,15 @@ SipiSetupVm86Guest (
       // trampoline asked for has to be carried here or the AP would read back
       // a CR4 that contradicts its own write.
       //
+      // CR4.VMXE is the exception in the other direction: CR4_FIXED0 forces it
+      // into the *real* field (VMXON requires it), but it is hypervisor state,
+      // not guest state - the guest must never see that VMX is enabled.  The
+      // BSP's own read shadow strips it in VmxSetupVmcsGuest; the AP launch
+      // paths have to do the same or the AP reports a different CR4 from the
+      // BSP it just booted on.
+      //
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW,
-                           GuestCr4 | (S->Cr4 & CR4_OSXSAVE)))) {
+                           (GuestCr4 & ~CR4_VMXE) | (S->Cr4 & CR4_OSXSAVE)))) {
     return EFI_DEVICE_ERROR;
   }
   //
@@ -5801,6 +5808,14 @@ SipiEmulateAndLaunch (
     gGuestCurrent->OrigRip    = 0;
     gGuestCurrent->OrigRsp    = 0xFFFE;
     gGuestCurrent->OrigRflags = 0x20002;
+    //
+    // V24-2: this CPU was just started by a SIPI that arrived while it was in
+    // the WAIT_FOR_SIPI park.  Arm the "just launched" window so a latched INIT
+    // that was blocked in wait-for-SIPI (and is delivered as the first exit
+    // after this launch) is not mistaken for a live INIT to a running AP by
+    // HandleInit.  The dispatcher clears the flag on any other exit.
+    //
+    gVmxContext[CpuIndex].ApFreshLaunch = TRUE;
     return ExitActionResume;
   }
 #endif
@@ -5914,10 +5929,12 @@ SipiEmulateAndLaunch (
       //
       // Same read-shadow rule as the VM86 AP launch: the trampoline's
       // OSXSAVE request survives only here, because the real CR4 cannot
-      // carry it on this host.
+      // carry it on this host.  And, like the BSP's shadow
+      // (VmxSetupVmcsGuest), CR4.VMXE - forced into the real field by
+      // CR4_FIXED0 - is never visible to the guest.
       //
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW,
-                           GuestCr4 | (S.Cr4 & CR4_OSXSAVE))) ||
+                           (GuestCr4 & ~CR4_VMXE) | (S.Cr4 & CR4_OSXSAVE))) ||
       //
       // Carry the trampoline's EFER (it may have set LME for the long-
       // mode transition).  v0.25.6 hard-zeroed this, which would have
@@ -6017,6 +6034,13 @@ SipiEmulateAndLaunch (
           "[Sse42Hv] CPU%lu: AP launched in protected mode\n",
           CpuIndex));
 
+  //
+  // Same V24-2 window as the VM86 launch above: this CPU left the
+  // WAIT_FOR_SIPI park on this SIPI, so an INIT that was latched while it was
+  // parked is delivered as the first exit after the launch and must not reset
+  // it.
+  //
+  gVmxContext[CpuIndex].ApFreshLaunch = TRUE;
   return ExitActionResume;
 #endif /* !SSE42HV_SIPI_VM86 */
 }

@@ -540,7 +540,13 @@ CpuidHandle (
         // platform (we emulate the MSRs), not of the host CPU model.  Sub-leaf
         // 0 is the only valid one here.
         //
-        if (SubLeaf == 0) {
+        // The bit is gated on the same profile as the MSR value
+        // (Msr.c: ApicX2ApicPlatformLocked() ? ARCH_CAP_XAPIC_DISABLE : 0):
+        // advertising a capability MSR while it reads 0 describes a different
+        // virtual CPU from the one the guest is running on.  In the default
+        // xAPIC profile there is no lock and the MSR is 0, so the bit is clear.
+        //
+        if ((SubLeaf == 0) && ApicX2ApicPlatformLocked ()) {
           Edx |= CPUID_LEAF7_EDX_ARCH_CAPABILITIES;
         }
         break;
@@ -569,7 +575,15 @@ CpuidHandle (
         Ebx &= ~BIT31;   // AVX512VBMI2
         Ebx &= ~BIT22;   // AMX-BF16
         Ebx &= ~BIT24;   // AMX-TILE
-        Edx |= CPUID_LEAF7_EDX_ARCH_CAPABILITIES;
+        //
+        // Same profile gate as the no-leaf-7 path above and as the MSR
+        // (Msr.c): the virtual platform only claims ARCH_CAPABILITIES with
+        // the x2APIC profile locked, where the MSR actually reports
+        // ARCH_CAP_XAPIC_DISABLE.
+        //
+        if (ApicX2ApicPlatformLocked ()) {
+          Edx |= CPUID_LEAF7_EDX_ARCH_CAPABILITIES;
+        }
       }
       break;
 

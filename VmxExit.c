@@ -955,6 +955,66 @@ Vm86PushInterruptFrame (
 }
 
 /**
+  Read a 1-4 byte operand from a 16-bit stack, wrapping at offset 0xFFFF.
+
+  With a 16-bit stack address size the stack pointer wraps modulo 0x10000 (SDM
+  Vol. 1 6.2.2): an operand that starts near the top of the segment continues
+  at offset 0 of the same segment, not in the next one.  The handlers used to
+  bail to the "skip the instruction" path when Sp + Size crossed 0x10000, which
+  retired the instruction without touching the stack and left SP/SS
+  desynchronised from the guest's own frame accounting.  Split the access at
+  the wrap instead and assemble the little-endian value.
+
+  @param[in]  SsBase  Guest linear base of SS.
+  @param[in]  Sp      16-bit stack offset (bits 15:0) of the operand.
+  @param[in]  Size    Operand size in bytes (1..4).
+  @param[out] Value   Zero-extended operand value.
+
+  @retval EFI_SUCCESS            the operand was read.
+  @retval EFI_INVALID_PARAMETER  Size is not 1..4.
+  @retval other                  the underlying guest-memory read failed.
+**/
+STATIC
+EFI_STATUS
+Vm86ReadStackOperand (
+  IN  UINTN   SsBase,
+  IN  UINTN   Sp,
+  IN  UINTN   Size,
+  OUT UINT32  *Value
+  )
+{
+  UINT8  Bytes[4];
+  UINTN  First;
+  UINTN  i;
+
+  if ((Value == NULL) || (Size == 0) || (Size > sizeof (Bytes))) {
+    return EFI_INVALID_PARAMETER;
+  }
+  First = 0x10000 - (Sp & 0xFFFF);
+  if (First >= Size) {
+    return EmulatorReadGuestMemory ((UINT64)SsBase + (Sp & 0xFFFF), Value, Size);
+  }
+  //
+  // The tail bytes continue at offset 0.  They are assembled in memory order
+  // (least-significant byte first), which is also the order the processor
+  // reads a little-endian stack operand.
+  //
+  if (EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase + (Sp & 0xFFFF),
+                                          Bytes, First))) {
+    return EFI_DEVICE_ERROR;
+  }
+  if (EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase, Bytes + First,
+                                          Size - First))) {
+    return EFI_DEVICE_ERROR;
+  }
+  *Value = 0;
+  for (i = 0; i < Size; i++) {
+    *Value |= (UINT32)Bytes[i] << (8 * i);
+  }
+  return EFI_SUCCESS;
+}
+
+/**
   Pop the frame an IRET in VM86 mode consumes: [SP]=IP, [SP+2]=CS,
   [SP+4]=FLAGS.  The caller applies the architectural FLAGS mask; this helper
   only decodes the memory image, which is the half of the round trip the old
@@ -968,7 +1028,7 @@ Vm86PushInterruptFrame (
   @param[out] NewSp     Stack pointer after the pop.
 
   @retval TRUE   the frame was read.
-  @retval FALSE  the frame would cross past offset 0xFFFF, or the read failed.
+  @retval FALSE  the read failed.
 **/
 BOOLEAN
 Vm86PopIretFrame (
@@ -983,18 +1043,25 @@ Vm86PopIretFrame (
   UINT32  Popped;
 
   if ((ReturnIp == NULL) || (ReturnCs == NULL) || (Flags == NULL) ||
-      (NewSp == NULL) || (((UINTN)Sp + 6) > 0x10000)) {
+      (NewSp == NULL)) {
     return FALSE;
   }
-  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp, &Popped, 2))) {
+  //
+  // A frame that reaches the top of the segment wraps to offset 0 on the read
+  // side, exactly like the POPF/segment-pop operands; refusing it here made a
+  // legal IRET at SP 0xFFFC..0xFFFF skip the whole frame.
+  //
+  if (EFI_ERROR (Vm86ReadStackOperand ((UINTN)SsBase, Sp, 2, &Popped))) {
     return FALSE;
   }
   *ReturnIp = (UINT16)Popped;
-  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp + 2, &Popped, 2))) {
+  if (EFI_ERROR (Vm86ReadStackOperand ((UINTN)SsBase, ((UINTN)Sp + 2) & 0xFFFF,
+                                       2, &Popped))) {
     return FALSE;
   }
   *ReturnCs = (UINT16)Popped;
-  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp + 4, &Popped, 2))) {
+  if (EFI_ERROR (Vm86ReadStackOperand ((UINTN)SsBase, ((UINTN)Sp + 4) & 0xFFFF,
+                                       2, &Popped))) {
     return FALSE;
   }
   *Flags = (UINT16)Popped;
@@ -1425,11 +1492,8 @@ HandleVm86Privileged (
     UINT64  Allowed = (UINT64)(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT8 |
                                BIT10 | BIT11 | BIT14 | BIT16 | BIT18 | BIT21);
 
-    if (Sp + Size > 0x10000) {
-      return FALSE;
-    }
     if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
-        EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase + Sp, &Popped, Size))) {
+        EFI_ERROR (Vm86ReadStackOperand (SsBase, Sp, Size, &Popped))) {
       return FALSE;
     }
     gGuestCurrent->OrigRflags =
@@ -1501,11 +1565,8 @@ HandleVm86Privileged (
       LimitField = VMCS_GUEST_GS_LIMIT;  ArField = VMCS_GUEST_GS_ACCESS_RIGHTS;
     }
 
-    if (Sp + Size > 0x10000) {
-      return FALSE;
-    }
     if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
-        EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase + Sp, &Popped, Size))) {
+        EFI_ERROR (Vm86ReadStackOperand (SsBase, Sp, Size, &Popped))) {
       return FALSE;
     }
     //
@@ -1539,6 +1600,27 @@ HandleVm86Privileged (
       (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + Size) & 0xFFFF);
     X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
     (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
+    //
+    // POP SS also establishes the MOV-SS interrupt shadow (SDM Vol. 3C
+    // 26.3.1.5, "interruptibility state" bit 1): interrupts and debug
+    // exceptions are inhibited until after the next instruction.  This exit was
+    // raised by the instruction itself, so the hardware never recorded the
+    // shadow; without it a following `pop ss; hlt` would let the queued
+    // interrupt be delivered on the HLT boundary instead of after it.
+    //
+    // Bit 1 alone is legal with the ACTIVE activity state.  It is exactly the
+    // bit the VM86 HLT park below has to clear before it can write the HLT
+    // activity state (a non-active state rejects bits 0:1 - a reason-33 entry
+    // failure).
+    //
+    if (B0 == 0x17) {
+      UINTN  Interruptibility = 0;
+
+      if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) == EFI_SUCCESS) {
+        (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                        Interruptibility | (UINTN)BIT1);
+      }
+    }
     VmxWrite (VMCS_GUEST_RIP, Rip + InsnLen);
     return TRUE;
   }
@@ -1687,17 +1769,41 @@ HandleVm86Privileged (
     (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x0093);   // data RW, DPL 0
     (VOID)VmxWrite (VMCS_GUEST_RFLAGS,
                     ((UINT64)Rflags & ~(UINT64)BIT17) | (UINT64)BIT1);
-    if (EFI_ERROR (VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT))) {
-      //
-      // Cannot park the CPU; put the VM86 attributes back and let the caller
-      // skip the HLT, exactly as before this was emulated.
-      //
-      (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x00F3);
-      (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x00F3);
-      (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)Rflags);
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VM86: HLT could not set the HLT activity state - skipping\n"));
-      return FALSE;
+    //
+    // SDM Vol. 3C 26.3.1.5: an activity state other than ACTIVE requires the
+    // STI/MOV-SS blocking bits (interruptibility state 0:1) to be clear, or VM
+    // entry fails with InvalidGuestState (reason 33).  HandleHlt does the same
+    // for the long-mode park; the VM86 park used to write the HLT activity
+    // state without it, which was harmless only while no emulated VM86
+    // instruction set those bits.  POP SS now does (V24-3 paired fix), so
+    // `pop ss; hlt` would otherwise die on the next VM entry.  The HLT is the
+    // instruction the shadow protected, so dropping it here is architecturally
+    // right.
+    //
+    {
+      UINTN    HltInterruptibility = 0;
+      BOOLEAN  HltIntrRead = (BOOLEAN)(VmxRead (VMCS_GUEST_INTERRUPTIBILITY,
+                                                &HltInterruptibility) == EFI_SUCCESS);
+
+      if (HltIntrRead && (HltInterruptibility & 0x3) != 0) {
+        (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                        HltInterruptibility & ~(UINTN)0x3);
+      }
+      if (EFI_ERROR (VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT))) {
+        //
+        // Cannot park the CPU; put the VM86 attributes back and let the caller
+        // skip the HLT, exactly as before this was emulated.
+        //
+        (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x00F3);
+        (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x00F3);
+        (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)Rflags);
+        if (HltIntrRead) {
+          (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, HltInterruptibility);
+        }
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VM86: HLT could not set the HLT activity state - skipping\n"));
+        return FALSE;
+      }
     }
     HaltCtx->Vm86HaltParked = TRUE;
     mVm86HaltCount++;
@@ -5186,17 +5292,61 @@ HandleInit (
   }
 
   //
-  // State 3 on an INIT exit can only be the sender's own kick arriving after a
-  // SIPI VM exit already launched the AP (the guest's INITs set state 1 before
-  // the ICR write is forwarded).  The AP is running: consume the kick and leave
-  // its activity state alone instead of halting it.
+  // State 3: the AP has already been launched and is running.  A live INIT is
+  // a reset, not a no-op: on real hardware it puts the processor back into
+  // wait-for-SIPI, and the INIT-SIPI-SIPI sequence that follows starts it
+  // again.  Swallowing the INIT here (the pre-v24 behaviour) left the AP
+  // running its OLD context while the guest's follow-up SIPI found it ACTIVE
+  // and was discarded, so the re-started CPU never came up.  With xAPIC now
+  // the default profile the guest's INIT is an MMIO ICR write that this driver
+  // never sees on the sender side, so THIS exit is the only place the reset
+  // can be modelled.
+  //
+  // Exception (measured): an INIT received while the AP is still in the
+  // WAIT_FOR_SIPI park is architecturally blocked there - it does not leave
+  // the state and does not reset the processor (the SIPI is the only event
+  // that does).  Bochs latches the masked event and delivers it as the first
+  // exit after the SIPI that started the AP, exactly as if it were a live
+  // INIT to a running CPU; replaying that as a reset would tear down a CPU
+  // the OS has just started.  ApFreshLaunch identifies that single exit.
   //
   if (Ctx->ApState == 3) {
-    #if SSE42HV_TRACE_EXITS
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] AP %lu: INIT kick after launch - ignored\n",
-            (UINT64)CpuIndex));
-    #endif
+    if (Ctx->ApFreshLaunch) {
+      STATIC UINTN  mBlockedInitLogs = 0;
+      Ctx->ApFreshLaunch = FALSE;
+      if (mBlockedInitLogs < 4) {
+        mBlockedInitLogs++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] AP %lu: INIT blocked in the wait-for-SIPI park "
+                "(delivered after the SIPI launch) - AP keeps running (%lu)\n",
+                (UINT64)CpuIndex, (UINT64)mBlockedInitLogs));
+      }
+      return ExitActionResume;
+    }
+    //
+    // Tear the AP down to the post-INIT state and re-park it in a state this
+    // hardware can enter, exactly like the generic INIT path below.  ApState
+    // goes back to 1 so the guest's follow-up SIPI can claim 1 -> 2 and start
+    // the CPU again; WaitForSipi makes HandleSipi take the launch branch.
+    //
+    {
+      STATIC UINTN  mInitReparkLogs = 0;
+      Ctx->ApState     = 1;
+      Ctx->WaitForSipi = TRUE;
+      Ctx->SipiVector  = 0;
+      if (gVmxHostBlock.VmxMiscWaitForSipiSupported) {
+        (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+      } else {
+        VmxParkApInHlt (CpuIndex);
+      }
+      if (mInitReparkLogs < 4) {
+        mInitReparkLogs++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] AP %lu: live INIT to a running AP - reset to "
+                "wait-for-SIPI, ApState 3 -> 1 (%lu)\n",
+                (UINT64)CpuIndex, (UINT64)mInitReparkLogs));
+      }
+    }
     return ExitActionResume;
   }
 
@@ -7946,6 +8096,23 @@ VmxExitDispatch (
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
 
+  //
+  // V24-2: the "just launched by a SIPI out of WAIT_FOR_SIPI" window closes on
+  // the first VM exit taken after the launch.  If that exit is the INIT,
+  // HandleInit consumes the flag itself (it is the architecturally blocked
+  // INIT that was latched while the AP was parked); any other exit means the
+  // AP has executed and moved on, so a later INIT is a live one.
+  //
+  {
+    UINTN  FreshCpu = VmxGetCurrentCpuIndex ();
+
+    if (FreshCpu < SSE42HV_MAX_VCPU &&
+        gVmxContext[FreshCpu].ApFreshLaunch &&
+        Basic != VmxExitReasonInitSignal) {
+      gVmxContext[FreshCpu].ApFreshLaunch = FALSE;
+    }
+  }
+
 #if SSE42HV_POST_EBS_TRACE
   //
   // Bounded handoff trace: the first exits after the OS loader left boot
@@ -8271,8 +8438,38 @@ VmxExitDispatch (
         // is genuinely re-attempted; a second failure falls through to the
         // halt below.
         //
+        // V24-5: the field being cleared is a *pending delivery*.  If it was
+        // the injection of an external interrupt or an NMI, simply zeroing it
+        // loses that event for the rest of the boot - the LAPIC already ACKed
+        // an external interrupt (so nothing will re-raise it) and an NMI has no
+        // other queue.  Decode vector/type from the armed info and put it back
+        // on the per-CPU pending-interrupt ring before clearing the field; the
+        // ordinary window/HLT delivery paths then inject it exactly once.  A
+        // hardware/software-exception injection (type 3/6) is not an
+        // asynchronous event and is not re-queued: those re-execute from the
+        // guest RIP.
+        //
         if ((FailCpu < SSE42HV_MAX_VCPU) && !mEntryRetryUsed[FailCpu] &&
             (ArmedInfo != 0)) {
+          UINT32  ArmedVector = (UINT32)(ArmedInfo & 0xFF);
+          UINT32  ArmedType   = (UINT32)((ArmedInfo >> 8) & 0x7);
+          BOOLEAN Requed      = FALSE;
+
+          if (((ArmedInfo & VM_EXIT_INTR_VALID) != 0) &&
+              ((ArmedType == 0) ||        // external interrupt
+               (ArmedType == 2))) {       // NMI
+            Requed = VmxQueueInterrupt (FailCpu, (UINT32)(ArmedInfo & 0x80000FFF));
+          }
+          if (Requed) {
+            //
+            // Ask to be let back in as soon as the guest could take it (and
+            // while it is halted), exactly like the "not deliverable yet" path
+            // of HandleExternalInterrupt: a queued vector with no wake-up
+            // mechanism would sit in the ring until some unrelated exit.
+            //
+            VmxSetInterruptWindowExiting (TRUE);
+            VmxSetHaltMwaitExiting (TRUE);
+          }
           mEntryRetryUsed[FailCpu] = TRUE;
           (VOID)VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
           (VOID)VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
@@ -8281,8 +8478,10 @@ VmxExitDispatch (
           DEBUG ((
             DEBUG_ERROR,
             "[Sse42Hv] VM-entry failure retry: cleared stale entry_info=0x%lx "
-            "on cpu%lu, retrying the entry once\n",
-            (UINT64)ArmedInfo, (UINT64)FailCpu
+            "on cpu%lu (%a vector 0x%x re-queued=%u), retrying the entry once\n",
+            (UINT64)ArmedInfo, (UINT64)FailCpu,
+            (ArmedType == 0) ? "external" : (ArmedType == 2) ? "NMI" : "exception",
+            ArmedVector, (UINT32)(Requed ? 1 : 0)
             ));
           Action = ExitActionResume;
           break;
