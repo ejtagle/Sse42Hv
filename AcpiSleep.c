@@ -453,7 +453,6 @@ AcpiFixChecksum (
   field), not RSDP - measured - so a reader that trusts the 2.0 entry walks
   into the middle of the RSDP and every subsequent check fails.
 **/
-STATIC
 BOOLEAN
 RsdpSignatureOk (
   IN UINT8  *Rsdp

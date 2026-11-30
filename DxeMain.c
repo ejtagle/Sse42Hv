@@ -210,7 +210,7 @@ EmulatorSelfTest (
   Insn[2] = 0xB8;
   Insn[3] = 0xC3;          // ModR/M = 11 000 011  -> reg=EAX, rm=EBX
 
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status) || gGuestCurrent->Rax != 0x10) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] self-test POPCNT FAIL status=%r rax=0x%lx (expected 0x10)\n",
@@ -233,7 +233,7 @@ EmulatorSelfTest (
   gGuestCurrent->Rax = 0xFFFFFFFF;     // CRC start
   gGuestCurrent->Rbx = 0x41;           // byte 'A'
 
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   //
   // CRC32(0xFFFFFFFF, 'A') = 0x1E923211 (verified against the
   // algorithm above; matches what the hardware CRC32 instruction
@@ -287,7 +287,7 @@ EmuCryptoSelfTest (
   X86SetXmm (1, Xmm1In);
   ZeroMem (Insn, sizeof (Insn));
   Insn[0] = 0x66; Insn[1] = 0x0F; Insn[2] = 0x38; Insn[3] = 0xDC; Insn[4] = 0xC1;
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test AESENC FAIL status=%r\n", Status));
   } else {
@@ -325,7 +325,7 @@ EmuCryptoSelfTest (
   X86SetXmm (1, Xmm1In);
   ZeroMem (Insn, sizeof (Insn));
   Insn[0] = 0x66; Insn[1] = 0x0F; Insn[2] = 0x3A; Insn[3] = 0x44; Insn[4] = 0xC1; Insn[5] = 0x00;
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test PCLMULQDQ FAIL status=%r\n", Status));
   } else {
@@ -352,7 +352,7 @@ EmuCryptoSelfTest (
   gGuestCurrent->OrigRip = 0x1000;
   ZeroMem (Insn, sizeof (Insn));
   Insn[0] = 0x0F; Insn[1] = 0xC7; Insn[2] = 0xF0;
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test RDRAND FAIL status=%r\n", Status));
   } else {
@@ -383,7 +383,7 @@ EmuCryptoSelfTest (
     gGuestCurrent->OrigRip = 0x1000;
     ZeroMem (Insn, sizeof (Insn));
     Insn[0] = 0x0F; Insn[1] = 0x38; Insn[2] = 0xF0; Insn[3] = 0x00;
-    Status = EmulatorEmulateStream (Insn);
+    Status = EmulatorEmulateStream (Insn, sizeof (Insn));
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test MOVBE FAIL status=%r\n", Status));
     } else {
@@ -549,7 +549,7 @@ XsaveSelfTest (
   gGuestCurrent->OrigRip = 0x1000;
   ZeroMem (Insn, sizeof (Insn));
   Insn[0] = 0x0F; Insn[1] = 0x01; Insn[2] = 0xD0;
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test XGETBV FAIL status=%r\n", Status));
   } else if (gGuestCurrent->Rax != 0x1 || gGuestCurrent->Rdx != 0) {
@@ -572,7 +572,7 @@ XsaveSelfTest (
   gGuestCurrent->OrigRip = 0x1000;
   ZeroMem (Insn, sizeof (Insn));
   Insn[0] = 0x0F; Insn[1] = 0x01; Insn[2] = 0xD1;
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (Status != EFI_DEVICE_ERROR || XsaveGetGuestXcr0 () != 0x1) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] self-test XSETBV invalid-mask FAIL status=%r xcr0=0x%lx\n",
@@ -587,7 +587,7 @@ XsaveSelfTest (
   gGuestCurrent->Rdx = 0;
   gGuestCurrent->Rcx = 0;
   gGuestCurrent->OrigRip = 0x1000;
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x3) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] self-test XSETBV x87+SSE FAIL status=%r xcr0=0x%lx\n",
@@ -619,7 +619,7 @@ XsaveSelfTest (
   }
   ZeroMem (Insn, sizeof (Insn));
   Insn[0] = 0x0F; Insn[1] = 0xAE; Insn[2] = 0x20;
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test XSAVE FAIL status=%r\n", Status));
   } else {
@@ -669,7 +669,7 @@ XsaveSelfTest (
   gGuestCurrent->OrigRip = 0x1000;
   ZeroMem (Insn, sizeof (Insn));
   Insn[0] = 0x0F; Insn[1] = 0xAE; Insn[2] = 0x2B;
-  Status = EmulatorEmulateStream (Insn);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test XRSTOR FAIL status=%r\n", Status));
   } else {
@@ -2512,15 +2512,18 @@ Sse42HvDxeEntry (
   // TEST ONLY (PcdSse42HvForceX2ApicPlatform): take the x2APIC-only platform
   // lock here, at driver entry, so a firmware that never reaches ReadyToBoot
   // (Clover) still boots the guest on the x2APIC-only virtual platform.  The
-  // MADT rewrite below then omits the IO-APIC, which is exactly the
-  // configuration the LAPIC-timer-storm diagnosis needs.  Production keeps the
-  // PCD FALSE and takes the lock at the OS handoff only.
+  // MADT rewrite below then converts every type-0/4 entry to type 9/10; it
+  // drops the IO-APIC only if PcdSse42HvLinuxDropIoApic is TRUE as well.
+  // Production keeps both PCDs FALSE and takes the lock at the OS handoff only.
   //
   if (FeaturePcdGet (PcdSse42HvForceX2ApicPlatform)) {
     ApicLockX2ApicPlatform ();
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] x2APIC-only platform FORCED at driver entry (test PCD) - "
-            "the MADT rewrite drops the IO-APIC\n"));
+            "[Sse42Hv] x2APIC-only platform FORCED at driver entry (test PCD); "
+            "IO-APIC entry %a\n",
+            FeaturePcdGet (PcdSse42HvLinuxDropIoApic)
+              ? "dropped (PcdSse42HvLinuxDropIoApic=TRUE)"
+              : "kept (PcdSse42HvLinuxDropIoApic=FALSE)"));
   }
 
   //

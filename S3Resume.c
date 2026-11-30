@@ -82,6 +82,7 @@ S3VmxReArm (
 // referenced before that point (and from DxeMain.c).
 //
 VOID
+EFIAPI
 S3WakeChainEntry (
   IN UINTN  WakePage
   );
@@ -2108,6 +2109,7 @@ VmxSetupWakeVm86Guest (
   @param[in] WakePage  Physical (== virtual) address of the wake page.
 **/
 VOID
+EFIAPI
 S3WakeChainEntry (
   IN UINTN  WakePage
   )

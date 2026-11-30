@@ -681,6 +681,7 @@ SipiStackAddr (
   IN  UINT16                 Seg,
   IN  UINT32                 Offset,
   IN  UINT32                 AccessSize,
+  IN  BOOLEAN                IsWrite,
   OUT UINT64                *Physical
   )
 {
@@ -695,10 +696,17 @@ SipiStackAddr (
             Linear));
     return EFI_DEVICE_ERROR;
   }
-  if (!SipiIsHostAddrSafe (*Physical, AccessSize, FALSE)) {
+  //
+  // The direction matters: the safety map allows reads from the BIOS ROM range
+  // but rejects writes there, because a write to ROM is dropped by hardware
+  // and would silently corrupt the guest's stack model.  Every stack push
+  // (CALL/RET frames, PUSH, PUSHA, ENTER, INT) passes IsWrite=TRUE; the pop
+  // paths pass FALSE.
+  //
+  if (!SipiIsHostAddrSafe (*Physical, AccessSize, IsWrite)) {
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] SIPI: stack access to unsafe host address 0x%lx\n",
-            *Physical));
+            "[Sse42Hv] SIPI: stack %a to unsafe host address 0x%lx\n",
+            IsWrite ? "write" : "read", *Physical));
     return EFI_DEVICE_ERROR;
   }
   return EFI_SUCCESS;
@@ -1922,7 +1930,7 @@ SipiRun (
               UINT32  Ret = S->Eip + (UINT32)(2 + PfxLen + NearConsumed);
               Sp -= (UINT16)(OpSize32 ? 4 : 2);
               S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-              if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, OpSize32?4u:2u, &Phys))) return EFI_DEVICE_ERROR;
+              if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, OpSize32?4u:2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
               if (OpSize32) *(UINT32 *)(UINTN)Phys = Ret;
               else          *(UINT16 *)(UINTN)Phys = (UINT16)Ret;
               S->Eip = V;
@@ -1934,7 +1942,7 @@ SipiRun (
               UINT64  Phys;
               Sp -= (UINT16)(OpSize32 ? 4 : 2);
               S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-              if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, OpSize32?4u:2u, &Phys))) return EFI_DEVICE_ERROR;
+              if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, OpSize32?4u:2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
               if (OpSize32) *(UINT32 *)(UINTN)Phys = V;
               else          *(UINT16 *)(UINTN)Phys = (UINT16)V;
               break;
@@ -2143,7 +2151,7 @@ SipiRun (
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                      OpSize32 ? 4u : 2u, &Phys))) {
+                                      OpSize32 ? 4u : 2u, TRUE, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
@@ -2165,7 +2173,7 @@ SipiRun (
         UINT64  Phys;
         UINT32  Val;
         if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                      OpSize32 ? 4u : 2u, &Phys))) {
+                                      OpSize32 ? 4u : 2u, FALSE, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
@@ -2192,7 +2200,7 @@ SipiRun (
         UINT64  Phys;
         Sp -= 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, TRUE, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         *(UINT16 *)(UINTN)Phys = S->Flags;
@@ -2202,7 +2210,7 @@ SipiRun (
       case 0x9D: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
         UINT64  Phys;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         S->Flags = *(UINT16 *)(UINTN)Phys;
@@ -2219,7 +2227,7 @@ SipiRun (
       case 0xC3: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
         UINT64  Phys;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         S->Eip = (UINT32)*(UINT16 *)(UINTN)Phys;
@@ -2230,12 +2238,12 @@ SipiRun (
       case 0xCB: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
         UINT64  PhysIp, PhysCs;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &PhysIp))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &PhysIp))) {
           return EFI_DEVICE_ERROR;
         }
         S->Eip = (UINT32)*(UINT16 *)(UINTN)PhysIp;
         Sp += 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &PhysCs))) {
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &PhysCs))) {
           return EFI_DEVICE_ERROR;
         }
         S->Cs = *(UINT16 *)(UINTN)PhysCs;
@@ -2839,7 +2847,7 @@ SipiRun (
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                      OpSize32 ? 4u : 2u, &Phys))) {
+                                      OpSize32 ? 4u : 2u, TRUE, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
@@ -2855,11 +2863,11 @@ SipiRun (
         UINT16  Sp   = (UINT16)(S->Esp & 0xFFFFu);
         UINT64  Phys;
         UINT16  NewIp, NewCs, NewFlags;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys)))   return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys)))   return EFI_DEVICE_ERROR;
         NewIp = *(UINT16 *)(UINTN)Phys;   Sp += 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys)))   return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys)))   return EFI_DEVICE_ERROR;
         NewCs = *(UINT16 *)(UINTN)Phys;   Sp += 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys)))   return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys)))   return EFI_DEVICE_ERROR;
         NewFlags = *(UINT16 *)(UINTN)Phys; Sp += 2;
         S->Esp   = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip   = NewIp;
@@ -2888,13 +2896,13 @@ SipiRun (
         RetIp = S->Eip + (UINT32)(2 + PfxLen);
         // Push FLAGS, CS, IP
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
         *(UINT16 *)(UINTN)Phys = S->Flags;
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
         *(UINT16 *)(UINTN)Phys = S->Cs;
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, &Phys))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
         *(UINT16 *)(UINTN)Phys = (UINT16)RetIp;
         S->Flags &= ~FLG_IF;     // INT clears IF (real-mode int gate)
         S->Eip = NewIp;
@@ -3269,7 +3277,7 @@ SipiRun (
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                      OpSize32 ? 4u : 2u, &Phys))) {
+                                      OpSize32 ? 4u : 2u, TRUE, &Phys))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
@@ -3540,7 +3548,7 @@ SipiRun (
         UINT16  Alloc = (UINT16)((UINT16)OpB[1] | ((UINT16)OpB[2] << 8));
         UINT64  Phys;
         Sp -= 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, &Phys))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, TRUE, &Phys))) return EFI_DEVICE_ERROR;
         *(UINT16 *)(UINTN)Phys = (UINT16)S->Ebp;
         S->Ebp = (S->Ebp & 0xFFFF0000u) | (UINT32)Sp;
         Sp = (UINT16)(Sp - Alloc);
@@ -3565,10 +3573,10 @@ SipiRun (
         }
         Sp = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, &Phys))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, TRUE, &Phys))) return EFI_DEVICE_ERROR;
         *(UINT16 *)(UINTN)Phys = S->Cs;
         Sp -= 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, &Phys))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, TRUE, &Phys))) return EFI_DEVICE_ERROR;
         *(UINT16 *)(UINTN)Phys = (UINT16)S->Eip;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Cs  = NewCs;
@@ -3589,7 +3597,7 @@ SipiRun (
           UINT64 Phys;
           Sp -= (UINT16)(OpSize32 ? 4 : 2);
           if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                        OpSize32 ? 4u : 2u, &Phys))) {
+                                        OpSize32 ? 4u : 2u, TRUE, &Phys))) {
             return EFI_DEVICE_ERROR;
           }
           if (OpSize32) { *(UINT32 *)(UINTN)Phys = Regs[i]; }
@@ -3863,7 +3871,7 @@ SipiRun (
         }
         Sp = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, &Phys))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, TRUE, &Phys))) return EFI_DEVICE_ERROR;
         *(UINT16 *)(UINTN)Phys = Sel;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip += (UINT32)(1 + PfxLen);

@@ -676,6 +676,19 @@ Sse42HvAcpiResolveSleepPort (
   );
 
 /**
+  Is this pointer the base of a real RSDP?  Only the signature is checked
+  here; the caller's own validation (revision, size, checksums) follows.
+
+  Shared with MadtX2Apic.c: an ACPI 1.0 config-table entry that does not start
+  with "RSD PTR " is not an RSDP (OVMF publishes the 2.0 entry pointing at
+  RSDP+0x14), and consuming it walks into the middle of the table.
+**/
+BOOLEAN
+RsdpSignatureOk (
+  IN UINT8  *Rsdp
+  );
+
+/**
   Write the learned ACPI sleep state (PM1a_CNT port, \_S3/\_S5 SLP_TYP) into one
   per-CPU context.
 

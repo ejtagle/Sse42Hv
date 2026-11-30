@@ -136,14 +136,29 @@ MadtFindRsdp (
   // entry points at the real RSDP base (same pointer the harness's FindRsdp
   // hands to the kernel).
   //
+  // NV3e: validate the signature before trusting either entry.  This loop used
+  // to return the 1.0 entry unconditionally, so a firmware whose 1.0 entry was
+  // garbage (or pointed into the middle of an RSDP, like OVMF's 2.0 entry)
+  // made AcpiLocateTable read a bogus RSDT/XSDT address.  AcpiSleep's FindRsdp
+  // already checks the signature; this now reuses the same predicate.
+  //
   for (i = 0; i < gST->NumberOfTableEntries; i++) {
     if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi10TableGuid)) {
-      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+      if (RsdpSignatureOk ((UINT8 *)gST->ConfigurationTable[i].VendorTable)) {
+        return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+      }
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] MADT: ACPI 1.0 config entry is not an RSDP, "
+              "trying the ACPI 2.0 entry\n"));
     }
   }
   for (i = 0; i < gST->NumberOfTableEntries; i++) {
     if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi20TableGuid)) {
-      return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+      if (RsdpSignatureOk ((UINT8 *)gST->ConfigurationTable[i].VendorTable)) {
+        return (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+      }
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] MADT: ACPI 2.0 config entry is not an RSDP\n"));
     }
   }
   DEBUG ((DEBUG_ERROR, "[Sse42Hv] MADT: RSDP GUID not in config table (%lu entries)\n",
