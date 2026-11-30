@@ -3604,6 +3604,25 @@ HandleException (
           AsmWriteCr2 (FaultLinear);
         }
       }
+      if (Vector == 2) {
+        UINT64  Interruptibility = 0;
+
+        //
+        // V23-4: an NMI is re-injected through the entry-interruption-info
+        // field, and VM entry rejects that while the guest interruptibility
+        // state still carries the STI/MOV-SS blocking bits.  Those bits
+        // describe the instruction the NMI interrupted - they gate maskable
+        // interrupt recognition, not an asynchronous NMI - so clear bits 0:1
+        // before the injection.  HandleHlt already does exactly this for the
+        // HLT activity state; bit 3 (blocking by NMI) is architectural state
+        // and is deliberately left alone.
+        //
+        if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) == EFI_SUCCESS &&
+            (Interruptibility & 0x3) != 0) {
+          (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                          Interruptibility & ~(UINT64)0x3);
+        }
+      }
       //
       // MV2.  Inject through the shared helper: for a guest INT3/INTO the exit
       // interruption type is 6, and the entry instruction length must then be
