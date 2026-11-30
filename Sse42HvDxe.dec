@@ -154,11 +154,18 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   #
   # TRUE: at driver entry (and again at the OS handoff) the platform claims
   # IA32_APIC_BASE[10] = 1 and the MADT is rewritten so every processor entry
-  # is a type-9 Local x2APIC record.  This is the profile the Linux rigs use:
-  # Linux takes the BIOS-enabled x2APIC path, which needs no interrupt
-  # remapping, and the S3 re-arm design runs on the trappable MSR interface.
-  # It is taken at driver entry, so firmware that never delivers ReadyToBoot
-  # or ExitBootServices (Clover) gets the same platform as OVMF.
+  # is a type-9 Local x2APIC record.  It is taken at driver entry, so firmware
+  # that never delivers ReadyToBoot or ExitBootServices (Clover) gets the same
+  # platform as OVMF.
+  #
+  # This is NO LONGER the default for any guest, Windows or Linux.  xAPIC is
+  # the default everywhere: it is the honest platform (the real LAPIC at
+  # 0xFEE00000, the firmware's MADT) and it is the only one Windows can use
+  # here (see below).  Linux SMP and S3 also work on it - Clover has run xAPIC
+  # with 2 CPUs and an S3 `WAKE-OK` cycle - so the profile is kept as an
+  # explicit opt-in for the OVMF Linux verification rig, where the guest's
+  # INIT/SIPI sequence needs the trappable MSR ICR (see the PCD comments in
+  # Sse42HvDxe.dsc and docs/).  It buys observability, not capability.
   #
   # FALSE (default): the guest gets the firmware's own APIC model (type-0
   # Local APIC entries, IA32_APIC_BASE[10] = 0) and drives the real xAPIC MMIO
@@ -192,10 +199,15 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   # In the x2APIC profile Linux 6.10 cannot combine the BIOS-enabled x2APIC
   # with an IO-APIC and no interrupt remapping: setup_IO_APIC() BUG_ONs on the
   # failed vector domain.  That is a Linux-side limitation, not a platform
-  # rule, so the workaround is an explicit opt-in used only by our Linux
-  # verification rigs.  When set TRUE: the real IO-APIC entry is dropped (or
-  # kept with address 0 when the ROM also has an Intel MP table, to suppress
-  # Linux's MP-table fallback).
+  # rule, so the workaround is an explicit opt-in.  When set TRUE: the real
+  # IO-APIC entry is dropped (or kept with address 0 when the ROM also has an
+  # Intel MP table, to suppress Linux's MP-table fallback).
+  #
+  # The PCD is INERT in the default xAPIC profile: every use is gated on
+  # ApicX2ApicPlatformLocked(), which is only set when
+  # PcdSse42HvForceX2ApicPlatform is TRUE.  Linux is perfectly happy with
+  # xAPIC + IO-APIC, so the Linux verification rigs build with the committed
+  # defaults (both FALSE) and only an x2APIC-profile Linux build needs this.
   #
   # Windows cannot use the x2APIC profile at all on this platform: the HAL
   # requires interrupt remapping for native x2APIC and there is no IOMMU to

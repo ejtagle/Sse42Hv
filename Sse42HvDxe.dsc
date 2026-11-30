@@ -171,13 +171,16 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat|FALSE
 
   #
-  # Linux-only workaround for the MADT IO-APIC entry (see the DEC).
-  # FALSE (default) keeps the IO-APIC once x2APIC is locked: that is the
-  # Windows-correct platform (x2APIC physical + IO-APIC without interrupt
-  # remapping is supported by Windows when all APIC IDs are < 255 and
+  # Linux-only workaround for the MADT IO-APIC entry in the x2APIC profile
+  # (see the DEC).  FALSE (default) keeps the IO-APIC once x2APIC is locked:
+  # that is the Windows-correct platform (x2APIC physical + IO-APIC without
+  # interrupt remapping is supported by Windows when all APIC IDs are < 255 and
   # FADT.APIC_PHYSICAL is set; the IO-APIC carries the ACPI SCI, IRQ0/8 and
-  # legacy SATA).  Linux 6.10 BUG_ONs on that pair, so the Linux verification
-  # rigs are built with -LinuxDropIoApic on instead.
+  # legacy SATA).  Linux 6.10 BUG_ONs on that pair, so a build that selects the
+  # x2APIC profile (PcdSse42HvForceX2ApicPlatform=TRUE) for Linux must set this
+  # as well.  The default xAPIC profile needs no Linux workaround at all - the
+  # PCD is inert there - so the Linux verification rigs build with the
+  # committed defaults.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic|FALSE
 
