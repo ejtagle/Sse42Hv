@@ -1600,6 +1600,27 @@ HandleVm86Privileged (
       (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + Size) & 0xFFFF);
     X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
     (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
+    //
+    // POP SS also establishes the MOV-SS interrupt shadow (SDM Vol. 3C
+    // 26.3.1.5, "interruptibility state" bit 1): interrupts and debug
+    // exceptions are inhibited until after the next instruction.  This exit was
+    // raised by the instruction itself, so the hardware never recorded the
+    // shadow; without it a following `pop ss; hlt` would let the queued
+    // interrupt be delivered on the HLT boundary instead of after it.
+    //
+    // Bit 1 alone is legal with the ACTIVE activity state.  It is exactly the
+    // bit the VM86 HLT park below has to clear before it can write the HLT
+    // activity state (a non-active state rejects bits 0:1 - a reason-33 entry
+    // failure).
+    //
+    if (B0 == 0x17) {
+      UINTN  Interruptibility = 0;
+
+      if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) == EFI_SUCCESS) {
+        (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                        Interruptibility | (UINTN)BIT1);
+      }
+    }
     VmxWrite (VMCS_GUEST_RIP, Rip + InsnLen);
     return TRUE;
   }
@@ -1748,17 +1769,41 @@ HandleVm86Privileged (
     (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x0093);   // data RW, DPL 0
     (VOID)VmxWrite (VMCS_GUEST_RFLAGS,
                     ((UINT64)Rflags & ~(UINT64)BIT17) | (UINT64)BIT1);
-    if (EFI_ERROR (VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT))) {
-      //
-      // Cannot park the CPU; put the VM86 attributes back and let the caller
-      // skip the HLT, exactly as before this was emulated.
-      //
-      (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x00F3);
-      (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x00F3);
-      (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)Rflags);
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VM86: HLT could not set the HLT activity state - skipping\n"));
-      return FALSE;
+    //
+    // SDM Vol. 3C 26.3.1.5: an activity state other than ACTIVE requires the
+    // STI/MOV-SS blocking bits (interruptibility state 0:1) to be clear, or VM
+    // entry fails with InvalidGuestState (reason 33).  HandleHlt does the same
+    // for the long-mode park; the VM86 park used to write the HLT activity
+    // state without it, which was harmless only while no emulated VM86
+    // instruction set those bits.  POP SS now does (V24-3 paired fix), so
+    // `pop ss; hlt` would otherwise die on the next VM entry.  The HLT is the
+    // instruction the shadow protected, so dropping it here is architecturally
+    // right.
+    //
+    {
+      UINTN    HltInterruptibility = 0;
+      BOOLEAN  HltIntrRead = (BOOLEAN)(VmxRead (VMCS_GUEST_INTERRUPTIBILITY,
+                                                &HltInterruptibility) == EFI_SUCCESS);
+
+      if (HltIntrRead && (HltInterruptibility & 0x3) != 0) {
+        (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                        HltInterruptibility & ~(UINTN)0x3);
+      }
+      if (EFI_ERROR (VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT))) {
+        //
+        // Cannot park the CPU; put the VM86 attributes back and let the caller
+        // skip the HLT, exactly as before this was emulated.
+        //
+        (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x00F3);
+        (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x00F3);
+        (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)Rflags);
+        if (HltIntrRead) {
+          (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, HltInterruptibility);
+        }
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VM86: HLT could not set the HLT activity state - skipping\n"));
+        return FALSE;
+      }
     }
     HaltCtx->Vm86HaltParked = TRUE;
     mVm86HaltCount++;
