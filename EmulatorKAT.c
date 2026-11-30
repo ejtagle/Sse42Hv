@@ -61,6 +61,7 @@
 #include "Internal.h"
 #include "EmulatorKAT.h"
 #include "EmulatorKATPcmpxstr.h"
+#include "VmxExit.h"
 
 //
 // Reference byte patterns emitted by gen_emulator_kat.py.
@@ -89,6 +90,14 @@ STATIC UINT8   mKatMem16[16];
 STATIC CONST UINT8  mKatInsn_POPCNT16_MEM_VM86[]     = { 0xF3,0x0F,0xB8,0x07 };
 STATIC CONST UINT8  mKatInsn_POPCNT32_MEM_VM86_66[]  = { 0x66,0xF3,0x0F,0xB8,0x07 };
 STATIC CONST UINT8  mKatInsn_POPCNT32_SSDI_VM86[]    = { 0x66,0x36,0xF3,0x0F,0xB8,0x85,0x34,0x12 };
+
+//
+// XSAVE-family encodings for the architectural guards (NV3a).  XSAVE [rax] is
+// 0F AE /4 with a memory operand; XGETBV has no ModR/M and its trailing 0xD0
+// byte decodes as Mod=3, Reg=2, Rm=0.
+//
+STATIC CONST UINT8  mKatInsn_XSAVE_RAX[]             = { 0x0F,0xAE,0x20 };
+STATIC CONST UINT8  mKatInsn_XGETBV[]                = { 0x0F,0x01,0xD0 };
 
 // PCMPEQQ: lane0 eq (0xFF-8), lane1 neq (0x00-8)
 STATIC CONST UINT8  mKatExpected_PCMPEQQ[] = {
@@ -250,7 +259,7 @@ STATIC UINTN  mKatFail = 0;
   do { ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent)); gGuestCurrent->OrigRip = 0x1000; } while (0)
 
 #define KAT_RUN(name)  \
-  Status = EmulatorEmulateStream (mKatInsn_##name); \
+  Status = EmulatorEmulateStream (mKatInsn_##name, sizeof (mKatInsn_##name)); \
   if (EFI_ERROR (Status)) { \
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL %a: emulator returned %r\n", #name, Status)); \
     mKatFail++;  return; \
@@ -825,7 +834,7 @@ KatGuard_NM_CR0_TS (
   EFI_STATUS  Status;
   KAT_BEGIN ();
   EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
-  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1);
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1, sizeof (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1));
   EmulatorClearTestControlState ();
   if (Status != EMULATOR_STATUS_NM) {
     KAT_FAIL (GUARD_NM_CR0_TS, "status=%r expected EMULATOR_STATUS_NM (#NM)", Status);
@@ -847,7 +856,7 @@ KatGuard_UD_CR0_EM (
   EFI_STATUS  Status;
   KAT_BEGIN ();
   EmulatorSetTestControlState (CR0_EM, CR4_OSFXSR);
-  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1);
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1, sizeof (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1));
   EmulatorClearTestControlState ();
   if (Status != EMULATOR_STATUS_UD) {
     KAT_FAIL (GUARD_UD_CR0_EM, "status=%r expected EMULATOR_STATUS_UD", Status);
@@ -869,7 +878,7 @@ KatGuard_UD_NO_OSFXSR (
   EFI_STATUS  Status;
   KAT_BEGIN ();
   EmulatorSetTestControlState (0, 0);          // CR4.OSFXSR = 0
-  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1);
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1, sizeof (mKatInsn_PCMPEQQ_eq_lane0_neq_lane1));
   EmulatorClearTestControlState ();
   if (Status != EMULATOR_STATUS_UD) {
     KAT_FAIL (GUARD_UD_NO_OSFXSR, "status=%r expected EMULATOR_STATUS_UD", Status);
@@ -892,7 +901,7 @@ KatGuard_POPCNT_TS (
   KAT_BEGIN ();
   gGuestCurrent->Rbx = 0xF0F0F0F0F0F0F0F0ULL;
   EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
-  Status = EmulatorEmulateStream (mKatInsn_POPCNT32_EAX_EBX);
+  Status = EmulatorEmulateStream (mKatInsn_POPCNT32_EAX_EBX, sizeof (mKatInsn_POPCNT32_EAX_EBX));
   EmulatorClearTestControlState ();
   if (EFI_ERROR (Status) || (gGuestCurrent->Rax != 0x10)) {
     KAT_FAIL (GUARD_POPCNT_TS, "status=%r rax=0x%lx (POPCNT must ignore TS)",
@@ -913,7 +922,7 @@ KatGuard_CRC32_TS (
   gGuestCurrent->Rax = 0xFFFFFFFFULL;
   gGuestCurrent->Rbx = 0x41;
   EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
-  Status = EmulatorEmulateStream (mKatInsn_CRC32_byte_A);
+  Status = EmulatorEmulateStream (mKatInsn_CRC32_byte_A, sizeof (mKatInsn_CRC32_byte_A));
   EmulatorClearTestControlState ();
   if (EFI_ERROR (Status) || (gGuestCurrent->Rax != 0x1E923211UL)) {
     KAT_FAIL (GUARD_CRC32_TS, "status=%r rax=0x%lx (CRC32 must ignore TS)",
@@ -934,7 +943,7 @@ KatGuard_MOVBE_TS (
   KAT_BEGIN ();
   gGuestCurrent->Rbx = (UINT64)(UINTN)&mKatMem32;
   EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
-  Status = EmulatorEmulateStream (mKatInsn_MOVBE_load32);
+  Status = EmulatorEmulateStream (mKatInsn_MOVBE_load32, sizeof (mKatInsn_MOVBE_load32));
   EmulatorClearTestControlState ();
   if (EFI_ERROR (Status) || (gGuestCurrent->Rax != 0x78563412UL)) {
     KAT_FAIL (GUARD_MOVBE_TS, "status=%r rax=0x%lx (MOVBE must ignore TS)",
@@ -954,7 +963,7 @@ KatGuard_RDRAND_TS (
   KAT_BEGIN ();
   gGuestCurrent->OrigRflags = 0;
   EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
-  Status = EmulatorEmulateStream (mKatInsn_RDRAND_EAX_behavioral);
+  Status = EmulatorEmulateStream (mKatInsn_RDRAND_EAX_behavioral, sizeof (mKatInsn_RDRAND_EAX_behavioral));
   EmulatorClearTestControlState ();
   if (EFI_ERROR (Status) || ((gGuestCurrent->OrigRflags & BIT0) == 0)) {
     KAT_FAIL (GUARD_RDRAND_TS, "status=%r CF=%lu (RDRAND must ignore TS)",
@@ -974,7 +983,7 @@ KatGuard_RDSEED_TS (
   KAT_BEGIN ();
   gGuestCurrent->OrigRflags = 0;
   EmulatorSetTestControlState (CR0_TS, CR4_OSFXSR);
-  Status = EmulatorEmulateStream (mKatInsn_RDSEED_EAX_behavioral);
+  Status = EmulatorEmulateStream (mKatInsn_RDSEED_EAX_behavioral, sizeof (mKatInsn_RDSEED_EAX_behavioral));
   EmulatorClearTestControlState ();
   if (EFI_ERROR (Status) || ((gGuestCurrent->OrigRflags & BIT0) == 0)) {
     KAT_FAIL (GUARD_RDSEED_TS, "status=%r CF=%lu (RDSEED must ignore TS)",
@@ -982,6 +991,89 @@ KatGuard_RDSEED_TS (
     return;
   }
   KAT_PASS (GUARD_RDSEED_TS);
+}
+
+//
+// NV3a: the XSAVE family was not covered by the SSE guard, so an emulated
+// XSAVE ignored CR0.TS and XGETBV ran with CR4.OSXSAVE=0.  These four KATs pin
+// the architectural response and the fact that XGETBV is *not* TS-sensitive.
+//
+STATIC
+VOID
+KatGuard_XSAVE_TS (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  EmulatorSetTestControlState (CR0_TS, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_RAX, sizeof (mKatInsn_XSAVE_RAX));
+  EmulatorClearTestControlState ();
+  if (Status != EMULATOR_STATUS_NM) {
+    KAT_FAIL (GUARD_XSAVE_TS, "status=%r expected EMULATOR_STATUS_NM (#NM)", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (GUARD_XSAVE_TS, "rip=0x%lx advanced but #NM must not", gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (GUARD_XSAVE_TS);
+}
+
+STATIC
+VOID
+KatGuard_XSAVE_NO_OSXSAVE (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  EmulatorSetTestControlState (0, 0);           // CR4.OSXSAVE = 0, TS = 0
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_RAX, sizeof (mKatInsn_XSAVE_RAX));
+  EmulatorClearTestControlState ();
+  if (Status != EMULATOR_STATUS_UD) {
+    KAT_FAIL (GUARD_XSAVE_NO_OSXSAVE, "status=%r expected EMULATOR_STATUS_UD", Status);
+    return;
+  }
+  KAT_PASS (GUARD_XSAVE_NO_OSXSAVE);
+}
+
+STATIC
+VOID
+KatGuard_XGETBV_NO_OSXSAVE (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rcx = 0;
+  EmulatorSetTestControlState (0, 0);           // CR4.OSXSAVE = 0
+  Status = EmulatorEmulateStream (mKatInsn_XGETBV, sizeof (mKatInsn_XGETBV));
+  EmulatorClearTestControlState ();
+  if (Status != EMULATOR_STATUS_UD) {
+    KAT_FAIL (GUARD_XGETBV_NO_OSXSAVE, "status=%r expected EMULATOR_STATUS_UD", Status);
+    return;
+  }
+  KAT_PASS (GUARD_XGETBV_NO_OSXSAVE);
+}
+
+STATIC
+VOID
+KatGuard_XGETBV_TS_OK (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rcx = 0;
+  EmulatorSetTestControlState (CR0_TS, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XGETBV, sizeof (mKatInsn_XGETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (GUARD_XGETBV_TS_OK, "status=%r (XGETBV must ignore CR0.TS)", Status);
+    return;
+  }
+  KAT_PASS (GUARD_XGETBV_TS_OK);
 }
 
 STATIC
@@ -1363,7 +1455,7 @@ KatRdrand (
   ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
   gGuestCurrent->OrigRip = 0x1000;
   gGuestCurrent->OrigRflags = 0;
-  Status = EmulatorEmulateStream (mKatInsn_RDRAND_EAX_behavioral);
+  Status = EmulatorEmulateStream (mKatInsn_RDRAND_EAX_behavioral, sizeof (mKatInsn_RDRAND_EAX_behavioral));
   if (EFI_ERROR (Status)) {
     KAT_FAIL (RDRAND_EAX_behavioral, "second call returned %r", Status);
     return;
@@ -1689,11 +1781,16 @@ KatPcmpestri (
 //
 // Form: bit0 = *M (XMM0 result), bit1 = explicit-length (*E*) form.
 //
+// Mode16 selects the half of the table that must run with the 16-bit decoder
+// (NV1: the explicit lengths come from the full EAX/EDX and the index is a
+// full zero-extended RCX write even in a 16-bit code segment).
+//
 STATIC
 BOOLEAN
-KatPcmpxstrVectors (
-  IN UINT8  Form,          // 0xFF = every form
-  IN INT8   Polarity       // -1 = every polarity
+KatPcmpxstrRun (
+  IN UINT8    Form,          // 0xFF = every form
+  IN INT8     Polarity,      // -1 = every polarity
+  IN BOOLEAN  Mode16
   )
 {
   EFI_STATUS  Status;
@@ -1701,6 +1798,7 @@ KatPcmpxstrVectors (
   UINTN       Checked = 0;
   UINTN       Failed  = 0;
 
+  EmulatorSetDecodeMode16 (Mode16);
   for (v = 0; v < PCMPXSTR_KAT_COUNT; v++) {
     CONST PCM_PXSTR_KAT_VECTOR  *K = &mPcmpxstrKat[v];
     UINT8                        Insn[6];
@@ -1708,7 +1806,8 @@ KatPcmpxstrVectors (
     UINT32                       Flags;
     UINT32                       WantFlags;
 
-    if (((Form != 0xFF) && ((K->Form & 3) != Form)) ||
+    if (((K->Mode16 != 0) != Mode16) ||
+        ((Form != 0xFF) && ((K->Form & 3) != Form)) ||
         ((Polarity >= 0) && (((K->Imm >> 4) & 3) != (UINT8)Polarity))) {
       continue;
     }
@@ -1717,8 +1816,12 @@ KatPcmpxstrVectors (
     KAT_BEGIN ();
     X86SetXmm (0, (UINT8 *)K->A);
     X86SetXmm (1, (UINT8 *)K->B);
-    gGuestCurrent->Rax = (UINT64)(INT64)K->LenA;
-    gGuestCurrent->Rdx = (UINT64)(INT64)K->LenB;
+    //
+    // The stored length is the 32-bit value the instruction reads; the upper
+    // 32 bits of RAX/RDX must not matter (NV1), so place it in EAX exactly.
+    //
+    gGuestCurrent->Rax = (UINT64)(UINT32)K->LenA;
+    gGuestCurrent->Rdx = (UINT64)(UINT32)K->LenB;
     gGuestCurrent->Rcx = 0xAAAAAAAAAAAAAAAAULL;
 
     Insn[0] = 0x66;
@@ -1729,11 +1832,13 @@ KatPcmpxstrVectors (
     Insn[4] = 0xC1;                    // mod=11, reg=0 (XMM0), rm=1 (XMM1)
     Insn[5] = K->Imm;
 
-    Status = EmulatorEmulateStream (Insn);
+    Status = EmulatorEmulateStream (Insn, sizeof (Insn));
     if (EFI_ERROR (Status)) {
+      EmulatorSetDecodeMode16 (FALSE);
       DEBUG ((DEBUG_ERROR,
-              "[KAT]   pcmp vector %lu (imm=0x%02x form=%u): %r\n",
-              (UINT64)v, (UINT64)K->Imm, (UINT64)K->Form, Status));
+              "[KAT]   pcmp vector %lu (imm=0x%02x form=%u mode16=%u): %r\n",
+              (UINT64)v, (UINT64)K->Imm, (UINT64)K->Form,
+              (UINT32)(Mode16 ? 1 : 0), Status));
       return FALSE;
     }
 
@@ -1758,13 +1863,18 @@ KatPcmpxstrVectors (
                   (UINT64)K->Xmm0[1], (UINT64)K->Xmm0[0]));
         }
       }
-    } else if ((UINT32)gGuestCurrent->Rcx != (UINT32)K->Index) {
+    } else if (gGuestCurrent->Rcx != (UINT64)K->Index) {
+      //
+      // Full 64-bit compare: the destination is ECX in every mode, and the
+      // 32-bit write zero-extends.  Comparing only the low half would let the
+      // old CX-only write (which leaves the upper half of RCX stale) pass.
+      //
       Failed++;
       if (Failed <= 3) {
         DEBUG ((DEBUG_ERROR,
-                "[KAT]   vector %lu imm=0x%02x form=%u: rcx=%lu expected %u\n",
+                "[KAT]   vector %lu imm=0x%02x form=%u: rcx=0x%lx expected 0x%x\n",
                 (UINT64)v, (UINT64)K->Imm, (UINT64)K->Form,
-                (UINT64)(UINT32)gGuestCurrent->Rcx, (UINT64)K->Index));
+                (UINT64)gGuestCurrent->Rcx, (UINT64)K->Index));
       }
     }
 
@@ -1778,6 +1888,7 @@ KatPcmpxstrVectors (
       }
     }
   }
+  EmulatorSetDecodeMode16 (FALSE);
 
   if (Failed != 0) {
     DEBUG ((DEBUG_ERROR, "[KAT]   %lu of %lu PCMPxSTRx vectors failed\n",
@@ -1791,7 +1902,7 @@ KatPcmpxstrVectors (
 
 #define KAT_PCMPXSTR_GROUP(name, form, pol)                     \
   do {                                                          \
-    if (KatPcmpxstrVectors ((form), (pol))) {                   \
+    if (KatPcmpxstrRun ((form), (pol), FALSE)) {                \
       KAT_PASS (name);                                          \
     } else {                                                    \
       KAT_FAIL (name, "%a", "vector mismatch (first three above)"); \
@@ -1802,6 +1913,25 @@ STATIC VOID KatPcmpxstrIstri (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ISTRI, 0x00, 
 STATIC VOID KatPcmpxstrIstrm (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ISTRM, 0x01, -1); }
 STATIC VOID KatPcmpxstrEstri (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ESTRI, 0x02, -1); }
 STATIC VOID KatPcmpxstrEstrm (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ESTRM, 0x03, -1); }
+
+//
+// NV1: the 16-bit-mode vectors.  Every other PCMPxSTRx group above runs in long
+// mode; these rows are the ones whose explicit lengths carry a non-zero upper
+// half, so they prove the lengths come from EAX/EDX and the index is written as
+// a full ECX even when the code segment's default operand size is 16.
+//
+STATIC
+VOID
+KatPcmpxstrMode16 (
+  VOID
+  )
+{
+  if (!KatPcmpxstrRun (0xFF, -1, TRUE)) {
+    KAT_FAIL (PCMPXSTR_MODE16, "%a", "16-bit-mode vector mismatch (first three above)");
+    return;
+  }
+  KAT_PASS (PCMPXSTR_MODE16);
+}
 //
 // Polarity 1 (negative) and 3 (masked negative) are applied once to the whole
 // aggregate, and both used to be wrong in ways the aggregation itself could not
@@ -1812,6 +1942,85 @@ STATIC VOID KatPcmpxstrEstrm (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_ESTRM, 0x03, 
 //
 STATIC VOID KatPcmpxstrPolarity1 (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_POLARITY1, 0xFF, 1); }
 STATIC VOID KatPcmpxstrPolarity3 (VOID) { KAT_PCMPXSTR_GROUP (PCMPXSTR_POLARITY3, 0xFF, 3); }
+
+//
+// VM86 interrupt-frame round trip: push a real-mode frame with the exact helper
+// the hardware-interrupt emulation uses, then pop it with the exact helper the
+// IRET emulation uses, and require the originating CS:IP and FLAGS back.
+//
+// A 2026 audit claimed this frame was reversed (FLAGS where IRET pops IP) and
+// that no test covered it.  The frame was indeed reversed in both VM86
+// fallbacks; this KAT is the missing test, run at boot on every platform, so
+// neither the push nor the IRET pop can regress silently again.
+//
+STATIC
+VOID
+KatVm86IntIretRoundTrip (
+  VOID
+  )
+{
+  UINT8   Frame[32];
+  UINT64  SsBase;
+  UINT16  Sp       = 0x10;
+  UINT16  ReturnIp = 0x5678;
+  UINT16  ReturnCs = 0x9ABC;
+  UINT16  Flags    = 0x0202;
+  UINT16  NewSp    = 0;
+  UINT16  PopSp    = 0;
+  UINT16  GotIp    = 0;
+  UINT16  GotCs    = 0;
+  UINT16  GotFlags = 0;
+
+  KAT_BEGIN ();
+  ZeroMem (Frame, sizeof (Frame));
+  SsBase = (UINT64)(UINTN)Frame;
+
+  if (!Vm86PushInterruptFrame (SsBase, Sp, ReturnIp, ReturnCs, Flags, &NewSp)) {
+    KAT_FAIL (VM86_INT_IRET_ROUNDTRIP, "%a: push failed", "frame");
+    return;
+  }
+  if (NewSp != (UINT16)(Sp - 6)) {
+    KAT_FAIL (VM86_INT_IRET_ROUNDTRIP, "sp=0x%x expected 0x%x",
+              (UINT32)NewSp, (UINT32)(UINT16)(Sp - 6));
+    return;
+  }
+  //
+  // The raw memory image first: this is what the audit's claim is about.  IRET
+  // pops IP from [SP], CS from [SP+2] and FLAGS from [SP+4].
+  //
+  if ((*(UINT16 *)(UINTN)(SsBase + NewSp) != ReturnIp) ||
+      (*(UINT16 *)(UINTN)(SsBase + NewSp + 2) != ReturnCs) ||
+      (*(UINT16 *)(UINTN)(SsBase + NewSp + 4) != Flags)) {
+    KAT_FAIL (VM86_INT_IRET_ROUNDTRIP,
+              "frame [sp]=0x%x [sp+2]=0x%x [sp+4]=0x%x expected 0x%x/0x%x/0x%x",
+              (UINT32)*(UINT16 *)(UINTN)(SsBase + NewSp),
+              (UINT32)*(UINT16 *)(UINTN)(SsBase + NewSp + 2),
+              (UINT32)*(UINT16 *)(UINTN)(SsBase + NewSp + 4),
+              (UINT32)ReturnIp, (UINT32)ReturnCs, (UINT32)Flags);
+    return;
+  }
+
+  if (!Vm86PopIretFrame (SsBase, NewSp, &GotIp, &GotCs, &GotFlags, &PopSp)) {
+    KAT_FAIL (VM86_INT_IRET_ROUNDTRIP, "%a: pop failed", "iret");
+    return;
+  }
+  if ((GotIp != ReturnIp) || (GotCs != ReturnCs) || (GotFlags != Flags) ||
+      (PopSp != Sp)) {
+    KAT_FAIL (VM86_INT_IRET_ROUNDTRIP,
+              "iret -> 0x%x:0x%x flags=0x%x sp=0x%x expected 0x%x:0x%x/0x%x/0x%x",
+              (UINT32)GotCs, (UINT32)GotIp, (UINT32)GotFlags, (UINT32)PopSp,
+              (UINT32)ReturnCs, (UINT32)ReturnIp, (UINT32)Flags, (UINT32)Sp);
+    return;
+  }
+  //
+  // A frame that would wrap below offset 0 must be refused, not written.
+  //
+  if (Vm86PushInterruptFrame (SsBase, 4, ReturnIp, ReturnCs, Flags, &NewSp)) {
+    KAT_FAIL (VM86_INT_IRET_ROUNDTRIP, "%a", "accepted a stack-wrap frame");
+    return;
+  }
+  KAT_PASS (VM86_INT_IRET_ROUNDTRIP);
+}
 
 //
 // Top-level entry.  Runs every KAT and prints the summary.
@@ -1857,6 +2066,11 @@ EmulatorKAT (
   KatGuard_MOVBE_TS ();
   KatGuard_RDRAND_TS ();
   KatGuard_RDSEED_TS ();
+  KatGuard_XSAVE_TS ();
+  KatGuard_XSAVE_NO_OSXSAVE ();
+  KatGuard_XGETBV_NO_OSXSAVE ();
+  KatGuard_XGETBV_TS_OK ();
+  KatVm86IntIretRoundTrip ();
   KatPcmpeqq ();
   KatPcmpgtq ();
   KatPtest ();
@@ -1889,6 +2103,7 @@ EmulatorKAT (
   KatPcmpxstrIstrm ();
   KatPcmpxstrEstri ();
   KatPcmpxstrEstrm ();
+  KatPcmpxstrMode16 ();
   KatPcmpxstrPolarity1 ();
   KatPcmpxstrPolarity3 ();
 

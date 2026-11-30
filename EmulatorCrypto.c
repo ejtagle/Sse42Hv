@@ -1051,9 +1051,11 @@ EmuRdrandRdseed (
   )
 {
   //
-  // 0F C7 /6 or /7, Mod==3 (register direct), no 66/REX.W restrictions
-  // beyond what the destination register size implies.  REX.W selects
-  // 64-bit; 66 selects 16-bit; default is 32-bit.
+  // 0F C7 /6 or /7, Mod==3 (register direct).  The destination width is the
+  // effective operand size: REX.W selects 64-bit, a 16-bit operand size
+  // (OpSize16 - the default in 16-bit code, raised to 32 by 66 there) selects
+  // 16-bit, and everything else is 32-bit.  The 66 prefix is NOT a width
+  // selector by itself.
   //
   UINT64  Val;
   UINT8   RegField;

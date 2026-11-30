@@ -1571,7 +1571,6 @@ PcmpxstrCompute (
   IN  CONST UINT8  *B,
   IN  UINT8         Imm,
   IN  BOOLEAN       ExplicitLength,
-  IN  BOOLEAN       Length16,
   OUT UINT16       *IntRes2Out,
   OUT UINTN        *LanesAOut,
   OUT UINTN        *LanesBOut
@@ -1582,24 +1581,20 @@ PcmpxstrCompute (
 
   if (ExplicitLength) {
     //
-    // EAX/EDX hold a *signed* element count (SDM: the absolute value is the
-    // length).  A negative count is legal and common - -1 means one element -
-    // so it must not be reinterpreted as 0xFFFFFFFF and clamped to 16.
+    // EAX/EDX hold a *signed* element count, and only the 32-bit register is
+    // read - in every mode.  A negative count is legal and common (-1 means one
+    // element), so it must not be reinterpreted as 0xFFFFFFFF and clamped to 16.
     //
-    // MV6: the length registers follow the operand-size attribute, which for
-    // these opcodes is 16 only in a 16-bit code segment: the mandatory 66 prefix
-    // is part of the opcode, not an operand-size override, so OpSize16 (which
-    // this file derives from Has66 in a 64-bit context) must NOT be used here.
-    // Reading EAX in 16-bit code picked up the upper half of a register the
-    // guest never set, which silently changed the effective length.
+    // NV1 (v20, third audit): the 16-bit special case that read AX/DX was
+    // wrong.  These are SSE instructions: Intel's pseudocode (and Bochs's
+    // cpu/sse_string.cc) reads RAX/RDX only under os64L() and otherwise
+    // *EAX/*EDX, independent of the code segment's default operand size.  With
+    // AX read here, EAX=0x00010005 became length 5 instead of the 16 that
+    // 0x00010005 clamps to, and the ZF/SF results diverged with it.  The
+    // mandatory 66 prefix is part of the opcode, not an operand-size override.
     //
-    if (Length16) {
-      LanesA = PcmpxstrExplicitLength ((INT32)(INT16)X86GetGpr16 (REG_RAX), Imm);
-      LanesB = PcmpxstrExplicitLength ((INT32)(INT16)X86GetGpr16 (REG_RDX), Imm);
-    } else {
-      LanesA = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RAX), Imm);
-      LanesB = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RDX), Imm);
-    }
+    LanesA = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RAX), Imm);
+    LanesB = PcmpxstrExplicitLength ((INT32)X86GetGpr32 (REG_RDX), Imm);
   } else {
     LanesA = PcmpxstrImplicitLength (A, Imm);
     LanesB = PcmpxstrImplicitLength (B, Imm);
@@ -1650,7 +1645,7 @@ EmuPcmpxstr (
     GUEST_MEM_READ (In->MemAddr, B, sizeof (B));
   }
 
-  PcmpxstrCompute (A, B, Imm, ExplicitLength, In->Mode16, &IntRes2, &LenA, &LenB);
+  PcmpxstrCompute (A, B, Imm, ExplicitLength, &IntRes2, &LenA, &LenB);
 
   //
   // Output by opcode.  *I (0x61/0x63) always writes ECX (LSB/MSB by imm8[6]);
@@ -1700,16 +1695,13 @@ EmuPcmpxstr (
       while (((IntRes2 >> Index) & 1) == 0) Index++;
     }
     //
-    // MV6: in a 16-bit code segment the destination is CX, so only the low half
-    // of ECX changes.  A 32-bit write here also zero-extends into RCX, which no
-    // 16-bit form of this instruction does.  Mode16, not OpSize16: see the
-    // mandatory-prefix note in PcmpxstrCompute.
+    // NV1 (v20): the index destination is ECX in every mode - a 32-bit write,
+    // which zero-extends into RCX.  Intel's pseudocode and Bochs
+    // (sse_string.cc: "RCX = index") both write the full register; the old
+    // 16-bit branch wrote CX and left the upper half of the guest's RCX
+    // untouched.  The in-guest KAT's mode16 vectors check the whole RCX.
     //
-    if (In->Mode16) {
-      X86SetGpr16 (REG_RCX, (UINT16)Index);
-    } else {
-      X86SetGpr32 (REG_RCX, Index);
-    }
+    X86SetGpr32 (REG_RCX, Index);
   }
 
   //
@@ -1783,15 +1775,57 @@ EmulatorInsnUsesXmm (
 }
 
 STATIC
+BOOLEAN
+EmulatorInsnUsesXsave (
+  CONST X86_DECODED_INSN  *In,
+  OUT BOOLEAN             *MemoryForm
+  )
+{
+  *MemoryForm = FALSE;
+  if (In->Map != 2) {
+    return FALSE;
+  }
+  //
+  // XGETBV (0F 01 D0) / XSETBV (0F 01 D1).  These have no ModR/M; the decoder
+  // reads the trailing byte as one, giving Mod=3, Reg=2, Rm=0/1 - the same
+  // unique signature Xsave.c dispatches on.
+  //
+  if ((In->Opcode == 0x01) && (In->Mod == 3) && (In->Reg == 2) &&
+      ((In->Rm == 0) || (In->Rm == 1))) {
+    return TRUE;
+  }
+  //
+  // XSAVE (0F AE /4), XRSTOR (0F AE /5) and XSAVEOPT (0F AE /6): memory forms.
+  //
+  if ((In->Opcode == 0xAE) && (In->Mod != 3) &&
+      ((In->Reg == 4) || (In->Reg == 5) || (In->Reg == 6))) {
+    *MemoryForm = TRUE;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+STATIC
 EFI_STATUS
 EmulatorCheckXmmGuards (
   CONST X86_DECODED_INSN  *In
   )
 {
-  UINT64  Cr0;
-  UINT64  Cr4;
+  UINT64   Cr0;
+  UINT64   Cr4;
+  BOOLEAN  UsesXmm;
+  BOOLEAN  XsaveMemoryForm;
 
-  if (!EmulatorInsnUsesXmm (In)) {
+  //
+  // Two positive lists: the SSE/XMM instructions and the XSAVE family.  The
+  // XSAVE family is guarded by CR4.OSXSAVE (and CR0.TS for the memory forms),
+  // NOT by the CR0.EM/OSFXSR/TS rules of the SSE forms: the audit found it
+  // completely unguarded, so an emulated XSAVE ignored CR0.TS and
+  // XGETBV/XSETBV ran with the guest's CR4.OSXSAVE=0.
+  //
+  UsesXmm = EmulatorInsnUsesXmm (In);
+  XsaveMemoryForm = FALSE;
+  if (!UsesXmm && !EmulatorInsnUsesXsave (In, &XsaveMemoryForm)) {
     return EFI_SUCCESS;
   }
 
@@ -1809,6 +1843,22 @@ EmulatorCheckXmmGuards (
     {
       return EFI_SUCCESS;
     }
+  }
+
+  if (!UsesXmm) {
+    //
+    // XSAVE / XSAVEOPT / XRSTOR / XGETBV / XSETBV: #UD when CR4.OSXSAVE=0
+    // (SDM; the CPUID.1:ECX.XSAVE bit is not advertised, but a guest can still
+    // execute the opcode).  #NM when CR0.TS=1 applies to the memory forms
+    // (XSAVE/XRSTOR manage x87/SSE state); XGETBV/XSETBV do not touch it.
+    //
+    if ((Cr4 & CR4_OSXSAVE) == 0) {
+      return EMULATOR_STATUS_UD;
+    }
+    if (XsaveMemoryForm && ((Cr0 & CR0_TS) != 0)) {
+      return EMULATOR_STATUS_NM;
+    }
+    return EFI_SUCCESS;
   }
 
   //
@@ -1893,18 +1943,28 @@ EmulateOne (
 
 EFI_STATUS
 EmulatorEmulateStream (
-  CONST UINT8  *InsnBytes
+  IN CONST UINT8  *InsnBytes,
+  IN UINTN        InsnBytesLength
   )
 {
   X86_DECODED_INSN  Insn;
   EFI_STATUS        Status;
 
+  if ((InsnBytes == NULL) || (InsnBytesLength == 0)) {
+    return EFI_INVALID_PARAMETER;
+  }
   //
   // The caller owns the decode mode here: the KAT sets 16-bit mode for the
   // VM86 vectors and long mode for everything else, and forcing it back to
   // long mode inside this helper silently defeated those vectors.
   //
-  CopyMem (mInsn, InsnBytes, sizeof (mInsn));
+  // The decoder's fetch buffer is a fixed 16 bytes while KAT callers pass
+  // arrays as short as 3-6 bytes.  Zero-pad and copy only what the caller
+  // owns: a blind 16-byte CopyMem read up to ~12 bytes past the end of those
+  // arrays.
+  //
+  ZeroMem (mInsn, sizeof (mInsn));
+  CopyMem (mInsn, InsnBytes, MIN (InsnBytesLength, sizeof (mInsn)));
 
   Status = Decode (&Insn);
   if (EFI_ERROR (Status)) {

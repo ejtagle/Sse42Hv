@@ -119,12 +119,15 @@ EmulatorEmulate (
   );
 
 //
-// Test hook: emulate an explicit instruction stream, given the 16
-// pre-fetched bytes.  Used by the self-test code in DxeMain.c.
+// Test hook: emulate an explicit instruction stream.  The caller passes the
+// real length of its array; the helper zero-pads the decoder's fixed 16-byte
+// fetch buffer, so a 4-6 byte KAT array never causes an out-of-bounds read.
+// Used by the self-test code in DxeMain.c and the in-guest KAT harness.
 //
 EFI_STATUS
 EmulatorEmulateStream (
-  CONST UINT8  *InsnBytes
+  IN CONST UINT8  *InsnBytes,
+  IN UINTN        InsnBytesLength
   );
 
 //

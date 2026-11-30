@@ -283,15 +283,16 @@ static const INT32 g_lens[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, -1, -
 // ---------------------------------------------------------------------------
 // KAT table emission.
 // ---------------------------------------------------------------------------
-static void emit_vector(FILE *f, unsigned form, UINT8 imm, int lenA, int lenB, const Op &A, const Op &B)
+static void emit_vector(FILE *f, unsigned form, UINT8 imm, int lenA, int lenB, const Op &A, const Op &B,
+                        unsigned mode16 = 0)
 {
   bool isM  = (form & 1) != 0;
   bool expl = (form & 2) != 0;
   Result r  = run_oracle(isM, expl, A, B, imm, lenA, lenB);
   unsigned flags = (r.cf ? 1u : 0u) | (r.zf ? 2u : 0u) | (r.sf ? 4u : 0u) | (r.of ? 8u : 0u);
 
-  fprintf (f, "  { %u, 0x%02x, %d, %d, 0x%04x, %u, 0x%02x,\n    {",
-           form, imm, expl ? lenA : 0, expl ? lenB : 0, r.res2,
+  fprintf (f, "  { %u, %u, 0x%02x, %d, %d, 0x%04x, %u, 0x%02x,\n    {",
+           form, mode16, imm, expl ? lenA : 0, expl ? lenB : 0, r.res2,
            (unsigned)(r.index < 0 ? 0 : r.index), flags);
   for (int i = 0; i < 16; i++) fprintf (f, "%s0x%02x", i ? "," : "", A.b[i]);
   fprintf (f, " },\n    {");
@@ -317,16 +318,18 @@ static int emit_kat(const char *path, bool neg_len)
     "  emulator is compared against a second implementation rather than against\n"
     "  hand-written expectations.\n"
     "\n"
-    "  Rows: form (bit0 *M, bit1 explicit length), imm8, EAX, EDX, IntRes2, ECX\n"
-    "  (*I forms), CF|ZF<<1|SF<<2|OF<<3, A[16], B[16], XMM0 (*M forms).\n"
+    "  Rows: form (bit0 *M, bit1 explicit length), Mode16 (1 = run with the\n"
+    "  16-bit decoder), imm8, EAX, EDX, IntRes2, ECX (*I forms),\n"
+    "  CF|ZF<<1|SF<<2|OF<<3, A[16], B[16], XMM0 (*M forms).\n"
     "**/\n"
     "#ifndef EMULATOR_KAT_PCMPXSTR_H_\n"
     "#define EMULATOR_KAT_PCMPXSTR_H_\n\n"
     "typedef struct {\n"
     "  UINT8   Form;\n"
+    "  UINT8   Mode16;\n"
     "  UINT8   Imm;\n"
-    "  INT16   LenA;\n"
-    "  INT16   LenB;\n"
+    "  INT32   LenA;\n"
+    "  INT32   LenB;\n"
     "  UINT16  Res2;\n"
     "  UINT8   Index;\n"
     "  UINT8   Flags;\n"
@@ -335,7 +338,7 @@ static int emit_kat(const char *path, bool neg_len)
     "  UINT8   Xmm0[16];\n"
     "} PCM_PXSTR_KAT_VECTOR;\n\n");
 
-  unsigned count = 4 * 256 + 6 + (neg_len ? 2 : 0);
+  unsigned count = 4 * 256 + 6 + (neg_len ? 2 : 0) + 8;
   fprintf (f, "#define PCMPXSTR_KAT_COUNT  %u\n\n", count);
   fprintf (f, "STATIC CONST PCM_PXSTR_KAT_VECTOR  mPcmpxstrKat[PCMPXSTR_KAT_COUNT] = {\n");
 
@@ -388,6 +391,50 @@ static int emit_kat(const char *path, bool neg_len)
     emit_vector(f, 2, 0x48, -1, -1, A, B);
     emit_vector(f, 2, 0x48, -16, 17, A, B);
   }
+  //
+  // R6-R12: 16-bit-mode vectors (NV1).  In a 16-bit code segment the lengths
+  // still come from the full EAX/EDX - Intel's pseudocode, and Bochs's
+  // sse_string.cc, read EAX/EDX in every non-64-bit mode - and the index is
+  // written to the full ECX.  The old code read AX/DX, so a length whose upper
+  // half is non-zero (or whose low word looks negative) silently changed the
+  // result.  The KAT runs these rows with EmulatorSetDecodeMode16(TRUE) and
+  // checks the whole RCX, so both halves of the defect have a regression test.
+  //
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  // R6: EAX=0x00010005 clamps to 16; AX would say 5.  A[6]='a' and B[1]='a':
+  // the fixed emulation finds the match at index 1; the old one scans only
+  // A[0..4], finds nothing (index 16, CF=0, SF=1).
+  for (int i = 0; i < 16; i++) A.b[i] = 'x';
+  A.b[6] = 'a';
+  B.b[0] = 'q'; B.b[1] = 'a'; B.b[2] = 0;
+  emit_vector(f, 2, 0x00, 0x00010005, 3, A, B, 1);   // ESTRI: index to ECX
+  emit_vector(f, 3, 0x40, 0x00010005, 3, A, B, 1);   // ESTRM: mask to XMM0
+  // R7: EAX=0x0001FFFF is +131071 -> 16; AX=0xFFFF would be -1 -> length 1.
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  A.b[0] = 'x'; A.b[1] = 'a';
+  B.b[0] = 'a';
+  emit_vector(f, 2, 0x00, 0x0001FFFF, 1, A, B, 1);
+  // R8: the B length carries the high half (EDX=0x00010005 -> 16 vs AX 5).
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  A.b[0] = 'a'; B.b[5] = 'a';
+  emit_vector(f, 2, 0x00, 1, 0x00010005, A, B, 1);
+  // R9: word form (imm8[0]=1): EAX=0x00010005 -> 16 words vs 5.
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  A.b[12] = 'a'; B.b[0] = 'a';
+  emit_vector(f, 2, 0x01, 0x00010005, 2, A, B, 1);
+  // R10: negative full-32 length: -2 means 2 elements; the upper half must not
+  // turn it into a huge positive count, and the stacked flags must match.
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  A.b[0] = 'a'; A.b[1] = 'b'; B.b[0] = 'a';
+  emit_vector(f, 2, 0x40, (int)0xFFFFFFFEu, 1, A, B, 1);
+  // R11: no match at all: the index is still written as a full ECX (the KAT
+  // checks that the upper 32 bits of the guest's RCX are zeroed).
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  emit_vector(f, 2, 0x41, 0, 0, A, B, 1);
+  // R12: expanded word mask with both lengths carrying the high half.
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  A.b[0] = 0x41; A.b[2] = 0x42; B.b[0] = 0x41; B.b[2] = 0x43;
+  emit_vector(f, 3, 0x51, 0x00010005, 0x00010005, A, B, 1);
   fprintf(f, "};\n\n#endif\n");
   fclose(f);
   printf("wrote %s: %u vectors\n", path, count);
@@ -445,10 +492,62 @@ static int run_diff(void)
   return diff == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// The 16-bit-mode differential (NV1).  The driver model is exercised through
+// an explicit 16-bit segment: the old defect read AX/DX, while the hardware
+// (and Bochs) read EAX/EDX in every non-64-bit mode.  Both models are run
+// against the oracle so the report shows the defect and its absence.
+// ---------------------------------------------------------------------------
+static Result run_hv_old_mode16(bool isM, const Op &A, const Op &B, UINT8 imm, INT32 eax, INT32 edx)
+{
+  unsigned num_elements = PcmpxstrNumElements (imm);
+  UINTN    len1 = PcmpxstrExplicitLength ((INT32)(INT16)(eax & 0xFFFF), imm);
+  UINTN    len2 = PcmpxstrExplicitLength ((INT32)(INT16)(edx & 0xFFFF), imm);
+  return finish(isM, PcmpxstrAggregate (A.b, B.b, imm, len1, len2), num_elements, len1, len2, imm);
+}
+
+static const INT32 g_lens16[] = {
+  0, 1, 5, 16, 17, 0x00010005, 0x00010010, 0x0001FFFF,
+  0x00008000, -1, -2, -16, -17, 0x7FFFFFFF
+};
+
+static int run_diff_mode16(void)
+{
+  unsigned total = 0, diff_old = 0, diff_fixed = 0;
+
+  g_state = 0x16B17E5u;
+  for (unsigned form = 2; form < 4; form++) {
+    bool isM = (form & 1) != 0;
+    bool expl = true;                     // forms 2/3 are the explicit-length ones
+    for (unsigned imm = 0; imm < 256; imm++) {
+      for (unsigned pair = 0; pair < 16; pair++) {
+        Op A, B;
+        gen_operand(&A, imm * 16 + pair + 0x3000);
+        gen_operand(&B, imm * 16 + pair + 0x4000);
+        INT32 eax = g_lens16[(pair + imm) % (sizeof(g_lens16) / sizeof(g_lens16[0]))];
+        INT32 edx = g_lens16[(pair * 5 + imm) % (sizeof(g_lens16) / sizeof(g_lens16[0]))];
+        Result o  = run_oracle(isM, expl, A, B, (UINT8)imm, eax, edx);
+        Result hf = run_hv(isM, expl, A, B, (UINT8)imm, eax, edx);
+        Result ho = run_hv_old_mode16(isM, A, B, (UINT8)imm, eax, edx);
+        total++;
+        if (!(o == ho)) diff_old++;
+        if (!(o == hf)) diff_fixed++;
+      }
+    }
+  }
+
+  printf("mode16 vectors: %u (explicit forms, lengths with high-half values)\n", total);
+  printf("mode16 divergent with the old AX/DX read: %u\n", diff_old);
+  printf("mode16 divergent after the NV1 fix (EAX/EDX): %u\n", diff_fixed);
+  return diff_fixed == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
   if (argc > 2 && strcmp(argv[1], "--emit-kat") == 0) {
     return emit_kat(argv[2], argc > 3 && strcmp(argv[3], "--neg") == 0);
   }
-  return run_diff();
+  int rc = run_diff();
+  int rc16 = run_diff_mode16();
+  return (rc == 0 && rc16 == 0) ? 0 : 1;
 }
