@@ -357,6 +357,10 @@ extern UINT8  S3ParkVmxonPtr[];
 //   0x158 qword  CR4 to run with (the BSP's, so the AP enters VMX in the same
 //                environment - OSFXSR/OSXMMEXCPT included - and the VM-exit
 //                trampoline's XMM spill cannot #UD on it)
+//   0x160        S3ApStartStubTemplateEnd - end of the span CopyMem copies;
+//                every offset above is pinned with a '. =' so a field that
+//                grows into the next one fails to assemble instead of
+//                silently overlapping it.
 // ---------------------------------------------------------------------------
 //
 __asm__ (
@@ -430,10 +434,34 @@ __asm__ (
   "S3ApStartCtx: .quad 0\n"
   ".globl S3ApStartGdt\n"
   "S3ApStartGdt: .space 0x28\n"
+  //
+  // v21 audit: the sequential layout above used to put S3ApStartGdtr at 0x138
+  // and S3ApStartIdtr at 0x13E, but the stub's own `lgdtl 0x140` / `lidtl
+  // 0x148` and the C-side AP_SELF_START_OFF_GDTR/IDTR write the runtime
+  // fields at 0x140/0x148.  The two symbols were unused so nothing broke, but
+  // the assembler's view of the layout did not match the bytes the stub
+  // reads.  Pin the runtime-patched fields with '. =' (same technique as
+  // S3ParkStubTemplate), so the assembler layout *is* the runtime layout and
+  // the end marker below really bounds every field: a future field that grows
+  // into the next pinned slot makes the assembler fail ("attempt to move .org
+  // backwards") instead of silently overlapping it.
+  //
+  ". = S3ApStartStubTemplate + 0x140\n"
   ".globl S3ApStartGdtr\n"
   "S3ApStartGdtr: .space 6\n"
+  ". = S3ApStartStubTemplate + 0x148\n"
   ".globl S3ApStartIdtr\n"
   "S3ApStartIdtr: .space 6\n"
+  //
+  // 0x150 = AP_SELF_START_CONTEXT (8 bytes), 0x158 = CR4 (8 bytes).  Both are
+  // written by Sse42HvApSelfStart after CopyMem, so they only need to be part
+  // of the copied span; reserve them explicitly to pin the end at 0x160.
+  //
+  ". = S3ApStartStubTemplate + 0x150\n"
+  "  .space 8\n"
+  ". = S3ApStartStubTemplate + 0x158\n"
+  "  .space 8\n"
+  ". = S3ApStartStubTemplate + 0x160\n"
   ".globl S3ApStartStubTemplateEnd\n"
   "S3ApStartStubTemplateEnd:\n"
   ".code64\n"
