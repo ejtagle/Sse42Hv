@@ -7525,6 +7525,13 @@ STATIC UINT32 mCr3Reasserts[SSE42HV_MAX_VCPU];
 //
 STATIC UINT32 mPdptSanitized[SSE42HV_MAX_VCPU];
 
+//
+// Below-1MiB legacy-PAE CR3s are skipped (see VmxSanitizeLegacyPdpt); report
+// each CPU's first such skip once so a reason-33 entry failure has a clue
+// instead of being silent.
+//
+STATIC BOOLEAN mLowPdptSkipped[SSE42HV_MAX_VCPU];
+
 STATIC
 VOID
 VmxSanitizeLegacyPdpt (
@@ -7536,6 +7543,7 @@ VmxSanitizeLegacyPdpt (
   UINTN             Cr4 = 0;
   volatile UINT64  *Pdpt;
   UINTN             i;
+  UINTN             CpuIdx;
   UINT64            Entry;
   BOOLEAN           Changed = FALSE;
 
@@ -7549,8 +7557,36 @@ VmxSanitizeLegacyPdpt (
   }
 
   Pdpt = (volatile UINT64 *)(UINTN)(Cr3 & ~(UINTN)0x1F);
+  //
+  // A legacy-PAE CR3 has to name RAM.  The 3.5 GiB-4 GiB window on this
+  // platform is the PCI/LAPIC MMIO hole (LAPIC at 0xFEE00000), and anything
+  // above 4 GiB cannot be a 32-bit PAE CR3 at all; writing four qwords at
+  // such an address could reprogram a device instead of clearing PDPTE
+  // reserved bits.  Skip it and let the entry check fail normally.
+  //
+  if ((UINTN)Pdpt >= 0xE0000000ULL) {
+    return;
+  }
   if ((UINTN)Pdpt < 0x100000) {
-    return;         // no table there; let the entry check report it
+    //
+    // A 32-bit PAE PDPT may legally live below 1 MiB, but so do the IVT/BDA/
+    // EBDA, VGA/option-ROM, and this driver's own reserved low pages (the S3
+    // wake stub, the S3 park slots and the AP SIPI slots).  Rewriting four
+    // qwords at a stale guest CR3 would corrupt those, so keep the guard.
+    // If a real guest ever reaches here in legacy PAE, its entry will fail
+    // reason 33 with no other clue - report each CPU's first occurrence once
+    // so the failure is diagnosable instead of silent.  Do not widen this
+    // window without excluding the driver's own low pages first.
+    //
+    CpuIdx = VmxGetCurrentCpuIndex ();
+    if (CpuIdx < SSE42HV_MAX_VCPU && !mLowPdptSkipped[CpuIdx]) {
+      mLowPdptSkipped[CpuIdx] = TRUE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] legacy-PAE guest CR3=0x%lx is below 1 MiB - PDPTE "
+              "sanitization skipped; VM entry may fail reason 33\n",
+              (UINT64)Cr3));
+    }
+    return;
   }
   for (i = 0; i < 4; i++) {
     Entry = Pdpt[i];
@@ -7560,7 +7596,7 @@ VmxSanitizeLegacyPdpt (
     }
   }
   if (Changed) {
-    UINTN CpuIdx = VmxGetCurrentCpuIndex ();
+    CpuIdx = VmxGetCurrentCpuIndex ();
     if (CpuIdx < SSE42HV_MAX_VCPU) {
       mPdptSanitized[CpuIdx]++;
     }
