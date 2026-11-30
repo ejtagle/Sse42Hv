@@ -8438,8 +8438,38 @@ VmxExitDispatch (
         // is genuinely re-attempted; a second failure falls through to the
         // halt below.
         //
+        // V24-5: the field being cleared is a *pending delivery*.  If it was
+        // the injection of an external interrupt or an NMI, simply zeroing it
+        // loses that event for the rest of the boot - the LAPIC already ACKed
+        // an external interrupt (so nothing will re-raise it) and an NMI has no
+        // other queue.  Decode vector/type from the armed info and put it back
+        // on the per-CPU pending-interrupt ring before clearing the field; the
+        // ordinary window/HLT delivery paths then inject it exactly once.  A
+        // hardware/software-exception injection (type 3/6) is not an
+        // asynchronous event and is not re-queued: those re-execute from the
+        // guest RIP.
+        //
         if ((FailCpu < SSE42HV_MAX_VCPU) && !mEntryRetryUsed[FailCpu] &&
             (ArmedInfo != 0)) {
+          UINT32  ArmedVector = (UINT32)(ArmedInfo & 0xFF);
+          UINT32  ArmedType   = (UINT32)((ArmedInfo >> 8) & 0x7);
+          BOOLEAN Requed      = FALSE;
+
+          if (((ArmedInfo & VM_EXIT_INTR_VALID) != 0) &&
+              ((ArmedType == 0) ||        // external interrupt
+               (ArmedType == 2))) {       // NMI
+            Requed = VmxQueueInterrupt (FailCpu, (UINT32)(ArmedInfo & 0x80000FFF));
+          }
+          if (Requed) {
+            //
+            // Ask to be let back in as soon as the guest could take it (and
+            // while it is halted), exactly like the "not deliverable yet" path
+            // of HandleExternalInterrupt: a queued vector with no wake-up
+            // mechanism would sit in the ring until some unrelated exit.
+            //
+            VmxSetInterruptWindowExiting (TRUE);
+            VmxSetHaltMwaitExiting (TRUE);
+          }
           mEntryRetryUsed[FailCpu] = TRUE;
           (VOID)VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
           (VOID)VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
@@ -8448,8 +8478,10 @@ VmxExitDispatch (
           DEBUG ((
             DEBUG_ERROR,
             "[Sse42Hv] VM-entry failure retry: cleared stale entry_info=0x%lx "
-            "on cpu%lu, retrying the entry once\n",
-            (UINT64)ArmedInfo, (UINT64)FailCpu
+            "on cpu%lu (%a vector 0x%x re-queued=%u), retrying the entry once\n",
+            (UINT64)ArmedInfo, (UINT64)FailCpu,
+            (ArmedType == 0) ? "external" : (ArmedType == 2) ? "NMI" : "exception",
+            ArmedVector, (UINT32)(Requed ? 1 : 0)
             ));
           Action = ExitActionResume;
           break;
