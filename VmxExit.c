@@ -6327,6 +6327,21 @@ HandleCrAccess (
         //
         CurGuestCr0 |= CR0_PE | BIT31;
 #endif
+      //
+      // V23-5: the value the processor actually loads must satisfy the
+      // IA32_VMX_CR0_FIXED0/FIXED1 contract, whichever path composed it.
+      // Apply the architectural formula - (Value | Fixed0) & Fixed1 - to the
+      // REAL guest CR0 only: the read shadow above deliberately keeps the
+      // guest's own view (the PG=0/PAE=0 illusion).  Without this, a guest
+      // value that is legal in the shadow but not in the live CR0 turns into
+      // a reason-33 VM-entry failure instead of a defined guest state.
+      //
+      {
+        UINT64  Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
+        UINT64  Cr0Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED1);
+
+        CurGuestCr0 = (CurGuestCr0 | Cr0Fixed0) & Cr0Fixed1;
+      }
       VmxWrite (VMCS_GUEST_CR0, CurGuestCr0);
         //
         // Real-mode thunk: the guest cleared CR0.PE.  A UG-less CPU cannot run
@@ -6684,6 +6699,20 @@ HandleCrAccess (
           CurGuestCr4 |= BIT5;
         }
 #endif
+      //
+      // V23-5: same FIXED0/FIXED1 hardening as CR0.  This is what keeps a
+      // guest bit the processor does not actually support (e.g. an OSXSAVE
+      // the VMM advertises only in the read shadow, or a VMXE the guest tried
+      // to clear) from turning the next entry into a reason-33 failure: the
+      // live CR4 gets the architectural mask, the guest's view stays in the
+      // read shadow.
+      //
+      {
+        UINT64  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+        UINT64  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+
+        CurGuestCr4 = (CurGuestCr4 | Cr4Fixed0) & Cr4Fixed1;
+      }
       VmxWrite (VMCS_GUEST_CR4, CurGuestCr4);
     }
   }
