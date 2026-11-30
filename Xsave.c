@@ -7,18 +7,30 @@
   The host is a Core 2 class CPU (family 6 model 0xF/0x16/0x17/0x1A/
   0x1D/0x1F).  These parts predate the XSAVE architecture entirely:
   they have no XSAVE / XRSTOR / XGETBV / XSETBV instructions, no XCR0,
-  and no CPUID.0DH leaf.  Windows 11 25H2's loader treats XSAVE as a
-  hard prerequisite, and earlier revisions of this driver therefore
-  advertised XSAVE+OSXSAVE and emulated the four instructions here.
+  and no CPUID.0DH leaf.  Windows 11 25H2 requires XSAVE+OSXSAVE and
+  stops before the kernel without them, so this driver advertises both
+  and emulates the four instructions here.  Because the host lacks the
+  hardware we cannot delegate - every byte of the XSAVE area is built by
+  hand.
 
-  Current policy: CPUID does NOT advertise XSAVE/OSXSAVE any more
-  (Cpuid.c clears CPUID.01H:ECX[26]/[27] and answers CPUID.0DH with
-  zero), because an advertised-but-partially-emulated instruction set is
-  what crashes guests later.  The emulator stays in the tree as a
-  *safety net*: a guest that executes an XSAVE-family instruction without
-  checking CPUID takes the #UD exit and is emulated here instead of
-  dying.  Because the host lacks the hardware, we cannot delegate -
-  every byte of the XSAVE area is built by hand.
+  WHAT IS PROMISED, AND ONLY THAT
+  -------------------------------
+
+  CPUID.01H:ECX[26] (XSAVE) is set, and CPUID.0DH enumerates exactly the
+  state this file implements (see Cpuid.c):
+
+    * XCR0 supported mask 0x3 - x87 (bit 0) and SSE (bit 1) state only;
+    * a 576-byte standard-format area (the 512-byte legacy FXSAVE64
+      region plus the 64-byte XSAVE header);
+    * CPUID.0DH sub-leaf 1 EAX bit 0 = XSAVEOPT, which XsaveSave handles.
+
+  AVX and everything above it stay hidden in CPUID, and XSETBV of XCR0
+  bit 2/3 (or any other unsupported bit) raises #GP: the host has no
+  YMM/ZMM register file, and an OS that set a bit we cannot preserve
+  would later restore a lie into registers that do not exist.  OSXSAVE
+  (CPUID.01H:ECX[27]) follows the guest's virtual CR4.OSXSAVE via the CR4
+  read shadow, and every XSAVE-family instruction traps as #UD on this
+  CPU (exception-bitmap intercept), which is what dispatches here.
 
   STATE MODEL
   -----------
@@ -28,10 +40,8 @@
   trampoline (gGuestCurrent->Xmm[0..7]); the x87/MMX/MXCSR state stays in
   the live FPU, which VMX never swaps, so the live FPU is the guest's x87
   state at all times (see the state-model comment further down).  We
-  therefore report guest XCR0 = 0x3 (x87 + SSE state) and refuse to
-  let the guest set bit 2 (AVX) - the host has no YMM register file,
-  so any AVX save would be a lie that the OS would later crash on
-  when it executed a real VEX-prefixed instruction.
+  therefore report guest XCR0 = 0x3 (x87 + SSE state) once the OS has
+  enabled SSE with XSETBV, and refuse to let it set bit 2 (AVX).
 
   XSAVE AREA LAYOUT (the 576-byte standard area we report)
   -------------------------------------------------------
@@ -531,8 +541,9 @@ XsaveSave (
   //
   // Per SDM -13.6: the requested-feature-bit-mask (RFBM) is the set
   // of state components the instruction will save.  For XSAVE it is
-  // XCR0 & (CR4.OSXSAVE ? XCR0 : 0).  We always have OSXSAVE "set"
-  // (we lied about it in CPUID.1), so RFBM == XCR0.
+  // XCR0 & (CR4.OSXSAVE ? XCR0 : 0).  The caller only reaches here when the
+  // guest's CR4.OSXSAVE is set (EmulatorCheckXmmGuards raises #UD otherwise,
+  // reading the CR4 read shadow), so RFBM == XCR0.
   //
   Rfbm = mGuestXcr0 & XCR0_MASK_SUPPORTED;
 

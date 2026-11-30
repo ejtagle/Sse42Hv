@@ -725,6 +725,37 @@ VmxRead (
   return EFI_SUCCESS;
 }
 
+//
+// Guest-visible CR4: the CR4 read shadow minus the host-owned VMXE bit.
+//
+// CPUID.01H:ECX[27] (OSXSAVE) is defined as "the OS has set CR4.OSXSAVE", so
+// it has to follow the guest's own CR4 writes.  Reading VMCS_GUEST_CR4 would
+// not: OSXSAVE is host-owned in VMCS_CR4_GUEST_HOST_MASK (the host hardware
+// has no OSXSAVE, so loading a guest CR4 with it set would #GP in root mode),
+// which means the real field always has the bit clear while the read shadow
+// carries what the guest wrote.  VmxExit.c's CR4-write handler keeps the two
+// in sync: every guest `mov cr4` updates both, guest bits in the shadow and
+// only the legal bits in the real field.
+//
+UINT64
+VmxGetGuestCr4View (
+  VOID
+  )
+{
+  UINTN  Cr4;
+
+  Cr4 = 0;
+  if (EFI_ERROR (VmxRead (VMCS_CR4_READ_SHADOW, &Cr4))) {
+    //
+    // No VMCS is current (root-mode self-tests call the CPUID handler
+    // directly).  Return the architectural reset value: OSXSAVE is clear
+    // until the guest sets it.
+    //
+    return 0;
+  }
+  return (UINT64)Cr4 & ~(UINT64)CR4_VMXE;
+}
+
 // ---------------------------------------------------------------------------
 // Configure the host-state area of the VMCS.  When we VM-EXIT the CPU
 // loads these values, so they must point at memory that is valid for
@@ -878,29 +909,29 @@ VmxSetupVmcsGuest (
   AsmReadIdtr (&Idtr);
 
   //
-  // CR0 / CR4 guest/host masks.  We let the guest own most bits, but
-  // trap CR4.OSXSAVE writes: we lie in CPUID.1 that XSAVE+OSXSAVE are
-  // present, but the host may not actually have XSAVE hardware (Core 2).
-  // If the guest tries to set CR4.OSXSAVE on such a host, the host's
-  // `mov cr4` would #GP.  So we mark OSXSAVE host-owned, set the read
-  // shadow to report it as "set" (matching the CPUID lie), and
-  // intercept guest writes - they update the read shadow's guest-
-  // visible view but never reach the hardware.
+  // CR0 / CR4 guest/host masks.  We let the guest own most bits, but trap
+  // CR4.OSXSAVE writes: CPUID.01H now advertises XSAVE/OSXSAVE (the four
+  // XSAVE-family instructions are emulated in Xsave.c), but the host hardware
+  // is a Core 2 with no XSAVE at all - a root-mode `mov cr4` with OSXSAVE set
+  // would #GP.  So OSXSAVE stays host-owned in the mask: the real
+  // VMCS_GUEST_CR4 never carries the bit, the read shadow carries exactly what
+  // the guest wrote, and HandleCrAccess() reflects every guest CR4 write into
+  // both (guest bits into the shadow, only host-legal bits into the real
+  // field).  CPUID.01H:ECX[27] is derived from the read shadow through
+  // VmxGetGuestCr4View(), so "set OSXSAVE, read it back, CPUID agrees" holds.
   //
-  // We do NOT set OSXSAVE in VMCS_GUEST_CR4 itself: on a non-XSAVE
-  // host that bit is reserved-0 and VM-entry's CR4_FIXED consistency
-  // check would fail.  The guest never sees VMCS_GUEST_CR4 directly
-  // - it sees the read shadow for host-owned bits, which we set.
+  // The bit is NOT set in VMCS_GUEST_CR4 itself: on a non-XSAVE host it is
+  // reserved-0 and VM-entry's CR4_FIXED consistency check would fail.
   //
   {
   // CR4.VMXE is host state: the guest must never see that VMX is enabled.
   UINT64  Cr4Mask   = CR4_OSXSAVE | CR4_VMXE;
     //
-    // The read shadow must agree with CPUID: XSAVE/OSXSAVE are no longer
-    // advertised, so report CR4.OSXSAVE as clear.  The bit stays in the
-    // guest/host mask so that a guest which sets it anyway (software that
-    // assumes XSAVE without checking) is trapped and ignored rather than
-    // reaching the hardware, where the bit does not exist on this part.
+    // The guest starts with CR4.OSXSAVE clear - the architectural reset state
+    // for the virtual CPU, regardless of what the root-mode CR4 contains.  The
+    // CR4-write handler flips it in this shadow as soon as the guest enables
+    // it; keeping it in the guest/host mask is what stops the write from
+    // reaching the hardware.
     //
     UINT64  Cr4Shadow = Cr4 & ~CR4_OSXSAVE;     // guest-visible CR4
 

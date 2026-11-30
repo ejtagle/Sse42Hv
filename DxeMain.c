@@ -877,7 +877,14 @@ CpuidSelfTest (
       { CPUID_FEATURE_AESNI,      FALSE, "AESNI"      },
       { CPUID_FEATURE_PCLMULQDQ,  FALSE, "PCLMULQDQ"  },
       { CPUID_FEATURE_RDRAND,     FALSE, "RDRAND"     },
-      { CPUID_FEATURE_XSAVE,      FALSE, "XSAVE"      },
+      { CPUID_FEATURE_XSAVE,      TRUE,  "XSAVE"      },
+      //
+      // OSXSAVE reports the guest's own CR4.OSXSAVE, so at this point it must
+      // be clear (the firmware never enables XSAVE).  The 0 -> 1 transition
+      // itself is pinned by the CPUID_XSAVE_OSXSAVE KAT, which can drive the
+      // virtual CR4 view; here the assertion is only that the handler reads
+      // it instead of hard-coding either value.
+      //
       { CPUID_FEATURE_OSXSAVE,    FALSE, "OSXSAVE"    },
     };
     UINT32  kFail = 0;
@@ -897,11 +904,25 @@ CpuidSelfTest (
         kFail++;
       }
     }
+    {
+      BOOLEAN  Cr4Osxsave;
+      BOOLEAN  CpuidOsxsave;
+
+      Cr4Osxsave   = (VmxGetGuestCr4View () & CR4_OSXSAVE) != 0;
+      CpuidOsxsave = (Ecx & CPUID_FEATURE_OSXSAVE) != 0;
+      if (Cr4Osxsave != CpuidOsxsave) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] self-test CPUID FAIL: OSXSAVE does not mirror the "
+                "guest CR4 view (ecx=0x%x cr4=0x%Lx)\n",
+                Ecx, VmxGetGuestCr4View ()));
+        kFail++;
+      }
+    }
     if (kFail == 0) {
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] self-test CPUID OK: ecx=0x%x "
-              "(SSE4.1|SSE4.2|POPCNT|HYPERVISOR set; "
-              "VMX/MOVBE/AESNI/PCLMULQDQ/RDRAND/XSAVE/OSXSAVE hidden)\n",
+              "(SSE4.1|SSE4.2|POPCNT|XSAVE|HYPERVISOR set; OSXSAVE mirrors "
+              "CR4; VMX/MOVBE/AESNI/PCLMULQDQ/RDRAND hidden)\n",
               Ecx));
     }
   }
@@ -1176,13 +1197,16 @@ GuestModeSelfTest (
     if ((Rc & CPUID_FEATURE_SSE41) != 0 &&
         (Rc & CPUID_FEATURE_SSE42) != 0 &&
         (Rc & CPUID_FEATURE_POPCNT) != 0 &&
+        (Rc & CPUID_FEATURE_XSAVE) != 0 &&
+        (Rc & CPUID_FEATURE_OSXSAVE) == 0 &&   /* CR4.OSXSAVE is clear here */
         (Rc & 0x00200000) != 0 &&          /* x2APIC (BIT21): advertised, MSRs forwarded */
         (Rc & CPUID_FEATURE_MOVBE) == 0 && /* MOVBE stays hidden (safety net only) */
         (Rc & CPUID_FEATURE_HYPERVISOR) != 0 &&
         (Rc & CPUID_FEATURE_VMX) == 0) {
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] guest CPUID exit OK: ecx=0x%x "
-              "(SSE4.1|SSE4.2|POPCNT|x2APIC|HYPERVISOR set, VMX/MOVBE hidden)\n",
+              "(SSE4.1|SSE4.2|POPCNT|XSAVE|x2APIC|HYPERVISOR set; "
+              "OSXSAVE follows CR4; VMX/MOVBE hidden)\n",
               Rc));
       Pass++;
     } else {
@@ -1206,6 +1230,123 @@ GuestModeSelfTest (
                 Pass, Fail));
         return;
       }
+    }
+  }
+
+  //
+  // (1b) The XSAVE/OSXSAVE contract Windows 11 25H2 verifies, exercised
+  //      through the real exit path: write CR4.OSXSAVE (trapped, host-owned,
+  //      reflected into the read shadow), read it back, and check that
+  //      CPUID.01H:ECX[27] flips 0 -> 1 with it - a constant answer in either
+  //      direction is UNSUPPORTED_PROCESSOR on Windows.  Then the two leaves a
+  //      Penryn host does not implement: 0DH (x87+SSE only, 576-byte area,
+  //      XSAVEOPT) and 0BH (this vCPU's x2APIC ID and the platform's CPU
+  //      count; hal.dll matches these against the type-9 MADT entries).
+  //
+  {
+    UINT64  Cr4Before;
+    UINT64  Cr4Now;
+    UINT32  Xa;
+    UINT32  Xb;
+    UINT32  Xc;
+    UINT32  Xd;
+    UINT32  B0a;
+    UINT32  B0b;
+    UINT32  B0c;
+    UINT32  B0d;
+    UINT32  B1a;
+    UINT32  B1b;
+    UINT32  B1c;
+    UINT32  B1d;
+    UINT32  D0a;
+    UINT32  D0b;
+    UINT32  D0c;
+    UINT32  D0d;
+    UINT32  D1a;
+    UINT32  D1b;
+    UINTN   SubPass;
+
+    SubPass   = 0;
+    Cr4Before = 0;
+    asm volatile ("mov %%cr4, %0" : "=r" (Cr4Before));
+    Cr4Now = Cr4Before | (1ULL << 18);          // CR4.OSXSAVE
+    asm volatile ("mov %0, %%cr4" : : "r" (Cr4Now) : "memory");
+    Cr4Now = 0;
+    asm volatile ("mov %%cr4, %0" : "=r" (Cr4Now));
+
+    asm volatile (
+      "movl $1, %%eax\n\txorl %%ecx, %%ecx\n\tcpuid\n\t"
+      "movl %%eax, %0\n\tmovl %%ebx, %1\n\tmovl %%ecx, %2\n\tmovl %%edx, %3\n\t"
+      : "=r" (Xa), "=r" (Xb), "=r" (Xc), "=r" (Xd)
+      :
+      : "eax", "ebx", "ecx", "edx"
+      );
+    if (((Cr4Now & (1ULL << 18)) != 0) &&
+        ((Xc & CPUID_FEATURE_OSXSAVE) != 0)) {
+      SubPass |= 1;
+    }
+
+    asm volatile (
+      "movl $0xD, %%eax\n\txorl %%ecx, %%ecx\n\tcpuid\n\t"
+      "movl %%eax, %0\n\tmovl %%ebx, %1\n\tmovl %%ecx, %2\n\tmovl %%edx, %3\n\t"
+      : "=r" (D0a), "=r" (D0b), "=r" (D0c), "=r" (D0d)
+      :
+      : "eax", "ebx", "ecx", "edx"
+      );
+    if ((D0a == 3) && (D0b == 576) && (D0c == 576) && (D0d == 0)) {
+      SubPass |= 2;
+    }
+
+    asm volatile (
+      "movl $0xD, %%eax\n\tmovl $1, %%ecx\n\tcpuid\n\t"
+      "movl %%eax, %0\n\tmovl %%ebx, %1\n\t"
+      : "=r" (D1a), "=r" (D1b)
+      :
+      : "eax", "ebx", "ecx", "edx"
+      );
+    if ((D1a == 1) && (D1b == 576)) {
+      SubPass |= 4;
+    }
+
+    asm volatile (
+      "movl $0xB, %%eax\n\txorl %%ecx, %%ecx\n\tcpuid\n\t"
+      "movl %%eax, %0\n\tmovl %%ebx, %1\n\tmovl %%ecx, %2\n\tmovl %%edx, %3\n\t"
+      : "=r" (B0a), "=r" (B0b), "=r" (B0c), "=r" (B0d)
+      :
+      : "eax", "ebx", "ecx", "edx"
+      );
+    asm volatile (
+      "movl $0xB, %%eax\n\tmovl $1, %%ecx\n\tcpuid\n\t"
+      "movl %%eax, %0\n\tmovl %%ebx, %1\n\tmovl %%ecx, %2\n\tmovl %%edx, %3\n\t"
+      : "=r" (B1a), "=r" (B1b), "=r" (B1c), "=r" (B1d)
+      :
+      : "eax", "ebx", "ecx", "edx"
+      );
+    if ((B0a == 0) && (B0b == 1) && (B0c == 0x100) &&
+        (B0d == ((Xb >> 24) & 0xFF)) &&
+        (B1a == 4) && (B1b >= 1) && (B1c == 0x201) &&
+        (B1d == B0d)) {
+      SubPass |= 8;
+    }
+
+    asm volatile ("mov %0, %%cr4" : : "r" (Cr4Before) : "memory");
+
+    if (SubPass == 0xF) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] guest OSXSAVE transition OK: cr4 0x%Lx -> 0x%Lx "
+              "(bit18 reads back, CPUID.1 ECX[27]=1); CPUID.0D = 0x%x/0x%x/"
+              "0x%x/0x%x and 0D.1 = 0x%x/0x%x; CPUID.0B.0 edx=0x%x, "
+              "0B.1 ebx=%u\n",
+              Cr4Before, Cr4Now, D0a, D0b, D0c, D0d, D1a, D1b, B0d, B1b));
+      Pass++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] guest XSAVE/topology contract FAIL: mask=0x%lx "
+              "cr4=0x%Lx cpuid1.ecx=0x%x 0D=%x/%x/%x/%x 0D.1=%x/%x "
+              "0B=%x/%x/%x/%x 0B.1=%x/%x/%x/%x\n",
+              (UINT64)SubPass, Cr4Now, Xc, D0a, D0b, D0c, D0d,
+              D1a, D1b, B0a, B0b, B0c, B0d, B1a, B1b, B1c, B1d));
+      Fail++;
     }
   }
 

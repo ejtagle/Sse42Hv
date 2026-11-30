@@ -5502,7 +5502,14 @@ SipiSetupVm86Guest (
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
-      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4))) {
+      //
+      // Read shadow: the AP's CR4 as the stub wrote it.  OSXSAVE cannot live
+      // in the real field (CR4_FIXED1[18]=0 on this host), so a value the
+      // trampoline asked for has to be carried here or the AP would read back
+      // a CR4 that contradicts its own write.
+      //
+      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW,
+                           GuestCr4 | (S->Cr4 & CR4_OSXSAVE)))) {
     return EFI_DEVICE_ERROR;
   }
   //
@@ -5876,7 +5883,13 @@ SipiEmulateAndLaunch (
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, S.Cr3)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
-      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4)) ||
+      //
+      // Same read-shadow rule as the VM86 AP launch: the trampoline's
+      // OSXSAVE request survives only here, because the real CR4 cannot
+      // carry it on this host.
+      //
+      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW,
+                           GuestCr4 | (S.Cr4 & CR4_OSXSAVE))) ||
       //
       // Carry the trampoline's EFER (it may have set LME for the long-
       // mode transition).  v0.25.6 hard-zeroed this, which would have

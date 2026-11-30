@@ -403,9 +403,19 @@ typedef struct {
   // and the `mov cr0` that leaves VM86 also clears RFLAGS.VM).
   //
   BOOLEAN               SipiVm86Guest;
-  UINT64                Vm86SavedCr0;      ///< CR0 at the CR0.PE=0 write
-  UINT64                Vm86SavedCr4;
-  UINT64                Vm86SavedCr3;
+  UINT64                Vm86SavedCr0;      ///< real CR0 at the CR0.PE=0 write
+  UINT64                Vm86SavedCr4;      ///< real CR4 at the CR0.PE=0 write
+  UINT64                Vm86SavedCr3;      ///< real CR3 at the CR0.PE=0 write
+  //
+  // The guest-VISIBLE (read-shadow) CR0/CR4 at the same instant.  They differ
+  // from Vm86SavedCr0/Cr4 whenever the PG=0 illusion is armed: the real VMCS
+  // fields then carry the forced PE|PG / PAE bits that VM entry requires,
+  // while the read shadows carry what the guest actually wrote.  Restoring the
+  // real fields from the real snapshot is correct; restoring the READ SHADOWS
+  // from it is not, so the leave path uses these instead.
+  //
+  UINT64                Vm86SavedGuestCr0;
+  UINT64                Vm86SavedGuestCr4;
   UINT64                Vm86SavedEfer;     ///< EFER before LME was cleared
   UINT64                Vm86SavedRip;      ///< long-mode resume RIP
   UINT64                Vm86SavedRsp;
@@ -819,6 +829,19 @@ VmxSetupVmcsControls (
 //
 UINTN
 VmxGetCurrentCpuIndex (
+  VOID
+  );
+
+//
+// The guest-visible CR4, i.e. what a `mov r, cr4` in the guest returns: the
+// CR4 read shadow with the host-owned VMXE bit removed.  CPUID.01H:ECX[27]
+// (OSXSAVE) must be derived from this, not from a constant and not from
+// VMCS_GUEST_CR4 (whose OSXSAVE bit is host-owned and therefore always 0 on
+// this XSAVE-less host).  Returns 0 when no VMCS is current (root-mode
+// self-test), which is also the architectural reset value.
+//
+UINT64
+VmxGetGuestCr4View (
   VOID
   );
 

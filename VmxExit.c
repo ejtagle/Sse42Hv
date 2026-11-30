@@ -336,7 +336,8 @@ STATIC UINT64 mRootNmiReported[SSE42HV_MAX_VCPU];
 STATIC
 VOID
 VmxLeaveVm86RealMode (
-  IN UINTN  CpuIndex
+  IN UINTN   CpuIndex,
+  IN UINT64  RequestedCr0
   );
 
 //
@@ -2016,7 +2017,7 @@ HandleVm86Privileged (
             VmxWrite (VMCS_GUEST_RIP, Rip + 3);
             return TRUE;
           }
-          VmxLeaveVm86RealMode (ThunkCpu);
+          VmxLeaveVm86RealMode (ThunkCpu, Value);
           //
           // GuestVm86Mode is now FALSE, so the dispatcher's resume tail will
           // copy the C-side Orig* shadow into the VMCS again - and that shadow
@@ -2207,7 +2208,18 @@ HandleVm86Privileged (
         }
     } else if (CrNum == 4) {
       VMX_CPU_CONTEXT  *Cr4Ctx = &gVmxContext[VmxExitCpuIndex ()];
+      UINT64            RequestedCr4;
 
+      //
+      // Keep what the guest wrote for the read shadow: this is the CR4 view
+      // the guest reads back, and it is the only place OSXSAVE can live (the
+      // real field below is masked by CR4_FIXED1, where bit 18 is 0 on this
+      // host).  The OS's S3 wake trampoline writes CR4 with CR4_STATE, which
+      // includes OSXSAVE on an XSAVE-capable kernel; dropping it here would
+      // make the resumed kernel read back a CR4 that contradicts the CPUID it
+      // was suspended with.
+      //
+      RequestedCr4 = Value & ~(UINT64)CR4_VMXE;
       Fixed1 = AsmReadMsr64 (0x489);
       Value |= AsmReadMsr64 (0x488);
       Value &= Fixed1;
@@ -2222,7 +2234,7 @@ HandleVm86Privileged (
         Value |= BIT0;
       }
       VmxWrite (VMCS_GUEST_CR4, Value);
-      VmxWrite (VMCS_CR4_READ_SHADOW, Value);
+      VmxWrite (VMCS_CR4_READ_SHADOW, RequestedCr4);
       #if SSE42HV_TRACE_EXITS
       DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: MOV CR4 -> 0x%lx\n", Value));
       #endif
@@ -5446,10 +5458,12 @@ HandleXsetbv (
 
 //
 // CR-access exit (reason 28).  We trap only CR4 writes that touch
-// CR4.OSXSAVE - the one bit we marked host-owned in the CR4 guest/host
-// mask.  The guest-visible CR4 read shadow keeps OSXSAVE set (we lied
-// about it in CPUID.1), and we accept whatever else the guest tries to
-// write to CR4 by reflecting the non-OSXSAVE bits into the shadow.
+// CR4.OSXSAVE - the one bit marked host-owned in the CR4 guest/host mask
+// (the host has no XSAVE, so a root-mode CR4 with it set would #GP).  The
+// guest-visible CR4 is the read shadow: a guest `mov cr4` update its
+// guest-owned bits there, and CPUID.01H:ECX[27] (OSXSAVE) is derived from
+// that same shadow, so "set it, read it back, CPUID agrees" holds.  The real
+// VMCS_GUEST_CR4 below never receives the bit.
 //
 // Exit-qualification format for control-register accesses
 //
@@ -5503,6 +5517,20 @@ VmxSnapshotLongMode (
   (VOID)VmxRead (VMCS_GUEST_CR0, &Ctx->Vm86SavedCr0);
   (VOID)VmxRead (VMCS_GUEST_CR4, &Ctx->Vm86SavedCr4);
   (VOID)VmxRead (VMCS_GUEST_CR3, &Ctx->Vm86SavedCr3);
+  //
+  // The guest-visible (read-shadow) CR0/CR4, for the LEAVE path.  With the
+  // PG=0 illusion armed the real fields above carry bits VM entry requires
+  // (PE|PG forced, PAE) and, for CR4, OSXSAVE is host-owned so the real field
+  // can never carry the guest's write.  The real values must be restored to
+  // the VMCS fields - that is what keeps the illusion/VM entry legal - but the
+  // READ SHADOWS must be restored from what the guest itself could see, or a
+  // 64-bit guest that used OSXSAVE would resume with the bit apparently
+  // cleared, and a shadow-paging guest would be told PG=1 after writing PG=0.
+  //
+  Ctx->Vm86SavedGuestCr0 = Ctx->Vm86SavedCr0;
+  Ctx->Vm86SavedGuestCr4 = Ctx->Vm86SavedCr4;
+  (VOID)VmxRead (VMCS_CR0_READ_SHADOW, &Ctx->Vm86SavedGuestCr0);
+  (VOID)VmxRead (VMCS_CR4_READ_SHADOW, &Ctx->Vm86SavedGuestCr4);
   (VOID)VmxRead (VMCS_GUEST_RIP, &Ctx->Vm86SavedRip);
   (VOID)VmxRead (VMCS_GUEST_RSP, &Ctx->Vm86SavedRsp);
   (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Ctx->Vm86SavedRflags);
@@ -5709,8 +5737,15 @@ VmxEnterVm86RealMode (
   if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (UINTN)PdptPhys)) ||
-      EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
-      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4))) {
+      //
+      // Read shadows: what the guest itself can see while it runs in VM86.
+      // It wrote PE=0, so that is what a `mov r, cr0` must return; the forced
+      // PE|PG in GuestCr0 exist only to keep VM entry legal.  CR4 is the
+      // guest's own view, which is where a virtual OSXSAVE lives (the real
+      // CR4 cannot carry it on this host).
+      //
+      EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, Ctx->Vm86SavedGuestCr0)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW, Ctx->Vm86SavedGuestCr4))) {
     return EFI_DEVICE_ERROR;
   }
   //
@@ -5870,11 +5905,27 @@ VmxEnterVm86RealMode (
 STATIC
 VOID
 VmxLeaveVm86RealMode (
-  IN UINTN  CpuIndex
+  IN UINTN   CpuIndex,
+  IN UINT64  RequestedCr0
   )
 {
   VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
   UINTN             Bitmap = 0;
+  UINT64            GuestCr0View;
+  UINT64            GuestCr4View;
+
+  //
+  // The guest wrote CR0 as part of leaving VM86 (PE=1).  That value - not the
+  // pre-thunk snapshot - is what a `mov r, cr0` has to return afterwards; the
+  // snapshot's CR0 is the REAL one, which carries the PE|PG the PG=0 illusion
+  // forces.  CD/NW are guest-owned but host-preserved across the thunk, so
+  // merge them exactly the way HandleCrAccess does.  CR4 comes from the
+  // guest's own view captured at entry, which is the only place a virtual
+  // OSXSAVE can live (the real CR4 never carries it on this host).
+  //
+  GuestCr0View = (Ctx->Vm86SavedGuestCr0 & (UINT64)(CR0_CD | CR0_NW)) |
+                 (RequestedCr0 & ~(UINT64)(CR0_CD | CR0_NW));
+  GuestCr4View = Ctx->Vm86SavedGuestCr4;
 
   (VOID)VmxWrite (VMCS_GUEST_CS_SELECTOR, Ctx->Vm86SavedCsSel);
   (VOID)VmxWrite (VMCS_GUEST_CS_BASE, Ctx->Vm86SavedCsBase);
@@ -5920,8 +5971,8 @@ VmxLeaveVm86RealMode (
   (VOID)VmxWrite (VMCS_GUEST_CR0, Ctx->Vm86SavedCr0);
   (VOID)VmxWrite (VMCS_GUEST_CR4, Ctx->Vm86SavedCr4);
   (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Ctx->Vm86SavedCr3);
-  (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, Ctx->Vm86SavedCr0);
-  (VOID)VmxWrite (VMCS_CR4_READ_SHADOW, Ctx->Vm86SavedCr4);
+  (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0View);
+  (VOID)VmxWrite (VMCS_CR4_READ_SHADOW, GuestCr4View);
   (VOID)VmxWrite (VMCS_GUEST_RFLAGS, Ctx->Vm86SavedRflags);
   (VOID)VmxWrite (VMCS_GUEST_RSP, Ctx->Vm86SavedRsp);
   if (Ctx->Vm86SavedEntryCtls != 0) {
@@ -5943,7 +5994,12 @@ VmxLeaveVm86RealMode (
   //
   VmxSetGuestEfer (Ctx, Ctx->Vm86SavedEfer);
   Ctx->GuestVm86Mode = FALSE;
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] thunk: left VM86, long-mode state restored\n"));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] thunk: left VM86, long-mode state restored "
+          "(cr0.real=0x%lx shadow=0x%lx requested=0x%lx cr4.shadow=0x%lx "
+          "shadowPaging=%u cr3=0x%lx)\n",
+          Ctx->Vm86SavedCr0, GuestCr0View, RequestedCr0, GuestCr4View,
+          (UINT32)(Ctx->ShadowPaging ? 1 : 0), Ctx->Vm86SavedCr3));
 }
 
 //
@@ -6723,10 +6779,12 @@ HandleCrAccess (
   NewCr4 = X86GetGpr32 ((X86_GPR)SrcReg);
 
   //
-  // Read the current CR4 read shadow and update its guest-owned bits
-  // with the new value.  OSXSAVE stays at whatever value we previously
-  // set (1, because we lied) - the host-owned bits are NOT updated
-  // here; only the guest-owned bits change.
+  // Read the current CR4 read shadow and update it with the guest's new
+  // value.  Only VMXE is excluded here (host state the guest must never see);
+  // OSXSAVE is guest-owned IN THE SHADOW and must track the guest's write,
+  // because CPUID.01H:ECX[27] reports it and Windows verifies that 0 -> 1
+  // transition before enabling XSAVE.  The real CR4 below is a different
+  // story: there OSXSAVE stays host-owned because the hardware cannot load it.
   //
   if (VmxRead (VMCS_CR4_READ_SHADOW, &OldShadow) != EFI_SUCCESS) {
     return ExitActionHalt;
@@ -6735,11 +6793,8 @@ HandleCrAccess (
     //
     // CR4.VMXE belongs to the host: if the guest is allowed to clear it, the
     // very next VM entry fails with "invalid guest state" (CR4_FIXED0 has
-    // VMXE) and the machine dies.  OSXSAVE is no longer host-owned in the
-    // read shadow: CPUID no longer advertises it (CpuId.c), so a guest that
-    // writes it must read its own value back instead of a forced 1.  The real
-    // CR4 below still keeps OSXSAVE host-owned, because this driver does not
-    // let a guest manage XCR0 state.
+    // VMXE) and the machine dies.  Every other bit - OSXSAVE included - is
+    // reflected into the shadow so the guest reads back exactly what it wrote.
     //
     HostOwned = CR4_VMXE;
   OldShadow = (OldShadow & HostOwned) | (NewCr4 & ~HostOwned);
@@ -6761,10 +6816,11 @@ HandleCrAccess (
 
     if (VmxRead (VMCS_GUEST_CR4, &CurGuestCr4) == EFI_SUCCESS) {
       //
-      // The live CR4 keeps OSXSAVE and VMXE host-owned: OSXSAVE because this
-      // driver does not let the guest manage XCR0 state, VMXE because entry
-      // fails without it.  The read shadow is where the guest's own OSXSAVE
-      // write is reported (above), so the two intentionally differ now.
+      // The live CR4 keeps OSXSAVE and VMXE host-owned: OSXSAVE because the
+      // host has no XSAVE (CR4_FIXED1[18]=0 on a Core 2) and loading it would
+      // #GP in root mode, VMXE because VM entry fails without it.  The read
+      // shadow is where the guest's own OSXSAVE write is reported (above), so
+      // the two intentionally differ.
       //
       CurGuestCr4 = (CurGuestCr4 & RealHostOwned) |
                     ((UINT64)NewCr4 & ~RealHostOwned);

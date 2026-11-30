@@ -172,6 +172,24 @@ EmulatorClearTestControlState (
   );
 
 //
+// Synthetic-path (KAT) override for the guest-visible CR4, i.e. the value
+// CPUID.01H:ECX[27] (OSXSAVE) is derived from.  In a live guest that is
+// VMCS_CR4_READ_SHADOW (the real CR4 can never carry OSXSAVE on this host);
+// in the root-mode KAT harness there is no VMCS, so the transition - which is
+// exactly what Windows verifies - can only be tested through this override.
+// Always paired with CpuidClearTestCr4View().
+//
+VOID
+CpuidSetTestCr4View (
+  IN UINT64  Cr4
+  );
+
+VOID
+CpuidClearTestCr4View (
+  VOID
+  );
+
+//
 // Comprehensive per-opcode known-answer test (KAT) harness.
 // Drives every supported instruction form through the emulator with
 // Python-reference-computed expected values, and prints a PASS/FAIL

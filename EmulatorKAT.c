@@ -60,6 +60,7 @@
 #include "Emulator.h"
 #include "Internal.h"
 #include "CpuGate.h"
+#include "Apic.h"
 #include "EmulatorKAT.h"
 #include "EmulatorKATPcmpxstr.h"
 #include "VmxExit.h"
@@ -2313,6 +2314,243 @@ KatCpuGateBoundaries (
 }
 
 //
+// CPUID leaves Windows 11 25H2 depends on and a Penryn host does not have.
+// These drive CpuidHandle() directly - the handler only reads
+// gGuestCurrent->Rax/Rcx plus the guest's CR4 view - so the root-mode KAT
+// harness can exercise the whole patching path without a VMCS.
+//
+// The OSXSAVE half is the Windows-critical one: CPUID.01H:ECX[27] must track
+// the guest's virtual CR4.OSXSAVE on every call (Windows sets CR4.OSXSAVE and
+// then verifies the 0 -> 1 transition through CPUID; a constant answer in
+// either direction bugchecks UNSUPPORTED_PROCESSOR).  In a live guest that
+// value comes from VMCS_CR4_READ_SHADOW, but the root-mode harness has no
+// VMCS, so CpuidSetTestCr4View() supplies it for the length of this test.
+//
+STATIC
+VOID
+KatCpuidXsaveOsxsave (
+  VOID
+  )
+{
+  UINT32  EcxOsxsaveOff;
+  UINT32  EcxOsxsaveOn;
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 1;
+  gGuestCurrent->Rcx = 0;
+  CpuidSetTestCr4View (0);                   // guest CR4.OSXSAVE clear
+  if (EFI_ERROR (CpuidHandle ())) {
+    CpuidClearTestCr4View ();
+    KAT_FAIL (CPUID_XSAVE_OSXSAVE, "%a", "CPUID.1 returned an error");
+    return;
+  }
+  EcxOsxsaveOff = (UINT32)gGuestCurrent->Rcx;
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 1;
+  gGuestCurrent->Rcx = 0;
+  CpuidSetTestCr4View (CR4_OSXSAVE);         // guest wrote OSXSAVE=1
+  if (EFI_ERROR (CpuidHandle ())) {
+    CpuidClearTestCr4View ();
+    KAT_FAIL (CPUID_XSAVE_OSXSAVE, "%a", "CPUID.1 returned an error (OSXSAVE)");
+    return;
+  }
+  EcxOsxsaveOn = (UINT32)gGuestCurrent->Rcx;
+  CpuidClearTestCr4View ();
+
+  if ((EcxOsxsaveOff & BIT26) == 0) {
+    KAT_FAIL (CPUID_XSAVE_OSXSAVE,
+              "XSAVE bit clear before OSXSAVE (ecx=0x%x)", EcxOsxsaveOff);
+    return;
+  }
+  if ((EcxOsxsaveOff & BIT27) != 0) {
+    KAT_FAIL (CPUID_XSAVE_OSXSAVE,
+              "OSXSAVE reported set while CR4.OSXSAVE=0 (ecx=0x%x)",
+              EcxOsxsaveOff);
+    return;
+  }
+  if ((EcxOsxsaveOn & BIT27) == 0) {
+    KAT_FAIL (CPUID_XSAVE_OSXSAVE,
+              "OSXSAVE still clear after CR4.OSXSAVE=1 (ecx=0x%x) - "
+              "Windows would bugcheck UNSUPPORTED_PROCESSOR", EcxOsxsaveOn);
+    return;
+  }
+  KAT_PASS (CPUID_XSAVE_OSXSAVE);
+}
+
+//
+// CPUID.0DH: exactly the state the XSAVE emulator implements - x87 + SSE
+// only (XCR0 mask 0x3), a 576-byte standard-format area, XSAVEOPT.  AVX is
+// deliberately absent: XSETBV of bits 2/3 must #GP (covered by the XSAVE
+// self-test in DxeMain.c and by the emulator itself).
+//
+STATIC
+VOID
+KatCpuidLeaf0D (
+  VOID
+  )
+{
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xD;
+  gGuestCurrent->Rcx = 0;
+  if (EFI_ERROR (CpuidHandle ())) {
+    KAT_FAIL (CPUID_LEAF_0D, "%a", "CPUID.0D.0 returned an error");
+    return;
+  }
+  if ((gGuestCurrent->Rax != 0x3) || (gGuestCurrent->Rbx != 0x240) ||
+      (gGuestCurrent->Rcx != 0x240) || (gGuestCurrent->Rdx != 0)) {
+    KAT_FAIL (CPUID_LEAF_0D,
+              "sub-leaf 0 = eax=0x%lx ebx=0x%lx ecx=0x%lx edx=0x%lx, "
+              "expected 0x3/0x240/0x240/0",
+              gGuestCurrent->Rax, gGuestCurrent->Rbx,
+              gGuestCurrent->Rcx, gGuestCurrent->Rdx);
+    return;
+  }
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xD;
+  gGuestCurrent->Rcx = 1;
+  if (EFI_ERROR (CpuidHandle ())) {
+    KAT_FAIL (CPUID_LEAF_0D, "%a", "CPUID.0D.1 returned an error");
+    return;
+  }
+  if ((gGuestCurrent->Rax != 0x1) || (gGuestCurrent->Rbx != 0x240)) {
+    KAT_FAIL (CPUID_LEAF_0D,
+              "sub-leaf 1 = eax=0x%lx ebx=0x%lx, expected 0x1/0x240",
+              gGuestCurrent->Rax, gGuestCurrent->Rbx);
+    return;
+  }
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xD;
+  gGuestCurrent->Rcx = 2;
+  if (EFI_ERROR (CpuidHandle ())) {
+    KAT_FAIL (CPUID_LEAF_0D, "%a", "CPUID.0D.2 returned an error");
+    return;
+  }
+  if ((gGuestCurrent->Rax | gGuestCurrent->Rbx |
+       gGuestCurrent->Rcx | gGuestCurrent->Rdx) != 0) {
+    KAT_FAIL (CPUID_LEAF_0D,
+              "sub-leaf >= 2 must be all zero, got 0x%lx/0x%lx/0x%lx/0x%lx",
+              gGuestCurrent->Rax, gGuestCurrent->Rbx,
+              gGuestCurrent->Rcx, gGuestCurrent->Rdx);
+    return;
+  }
+  KAT_PASS (CPUID_LEAF_0D);
+}
+
+//
+// CPUID.0BH: extended topology enumeration for the calling vCPU.  EDX must
+// be the same x2APIC ID the guest reads from MSR 0x802 (and from CPUID.1's
+// initial APIC ID), and EBX at the Core level must be the number of vCPUs the
+// platform publishes - otherwise Windows' hal.dll cannot match its CPUs to
+// the type-9 MADT entries and dies in HalpSetupAcpiPhase0.
+//
+STATIC
+VOID
+KatCpuidLeaf0B (
+  VOID
+  )
+{
+  UINT32  RawApicId;
+  UINT64  MsrApicId;
+  UINT32  Cpus;
+  UINTN   i;
+
+  AsmCpuid (1, NULL, &RawApicId, NULL, NULL);
+  RawApicId = (RawApicId >> 24) & 0xFF;
+  MsrApicId = 0;
+  //
+  // Same source the x2APIC 0x802 read uses.  Ignore the status: in root mode
+  // it still resolves through ApicCpuApicId()'s CPUID fallback.
+  //
+  (VOID)ApicMsrRead (0x802, &MsrApicId);
+
+  Cpus = 0;
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    if (gVmxContext[i].Present) {
+      Cpus++;
+    }
+  }
+  if (Cpus == 0) {
+    Cpus = 1;
+  }
+
+  //
+  // The reported maximum leaf must include 0BH, or a guest that sizes its
+  // CPUID walk from CPUID.0 never asks for the topology.
+  //
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0;
+  gGuestCurrent->Rcx = 0;
+  if (EFI_ERROR (CpuidHandle ()) || ((UINT32)gGuestCurrent->Rax < 0xB)) {
+    KAT_FAIL (CPUID_LEAF_0B,
+              "CPUID.0 max leaf = 0x%lx, expected >= 0xB",
+              gGuestCurrent->Rax);
+    return;
+  }
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xB;
+  gGuestCurrent->Rcx = 0;
+  if (EFI_ERROR (CpuidHandle ())) {
+    KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.0B.0 returned an error");
+    return;
+  }
+  if ((gGuestCurrent->Rax != 0) || (gGuestCurrent->Rbx != 1) ||
+      (gGuestCurrent->Rcx != 0x100) ||
+      ((UINT32)gGuestCurrent->Rdx != (UINT32)MsrApicId)) {
+    KAT_FAIL (CPUID_LEAF_0B,
+              "sub-leaf 0 = 0x%lx/0x%lx/0x%lx/0x%lx, expected 0/1/0x100/0x%x",
+              gGuestCurrent->Rax, gGuestCurrent->Rbx,
+              gGuestCurrent->Rcx, gGuestCurrent->Rdx, (UINT32)MsrApicId);
+    return;
+  }
+  if (RawApicId != (UINT32)MsrApicId) {
+    KAT_FAIL (CPUID_LEAF_0B,
+              "CPUID.1 APIC ID 0x%x disagrees with MSR 0x802 0x%x",
+              RawApicId, (UINT32)MsrApicId);
+    return;
+  }
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xB;
+  gGuestCurrent->Rcx = 1;
+  if (EFI_ERROR (CpuidHandle ())) {
+    KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.0B.1 returned an error");
+    return;
+  }
+  if ((gGuestCurrent->Rax != 4) || (gGuestCurrent->Rbx != Cpus) ||
+      (gGuestCurrent->Rcx != 0x201) ||
+      ((UINT32)gGuestCurrent->Rdx != (UINT32)MsrApicId)) {
+    KAT_FAIL (CPUID_LEAF_0B,
+              "sub-leaf 1 = 0x%lx/0x%lx/0x%lx/0x%lx, expected 4/%u/0x201/0x%x",
+              gGuestCurrent->Rax, gGuestCurrent->Rbx,
+              gGuestCurrent->Rcx, gGuestCurrent->Rdx,
+              Cpus, (UINT32)MsrApicId);
+    return;
+  }
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xB;
+  gGuestCurrent->Rcx = 2;
+  if (EFI_ERROR (CpuidHandle ())) {
+    KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.0B.2 returned an error");
+    return;
+  }
+  if ((gGuestCurrent->Rax != 0) || (gGuestCurrent->Rbx != 0) ||
+      (gGuestCurrent->Rcx != 2) ||
+      ((UINT32)gGuestCurrent->Rdx != (UINT32)MsrApicId)) {
+    KAT_FAIL (CPUID_LEAF_0B,
+              "sub-leaf 2 = 0x%lx/0x%lx/0x%lx/0x%lx, expected 0/0/2/0x%x",
+              gGuestCurrent->Rax, gGuestCurrent->Rbx,
+              gGuestCurrent->Rcx, gGuestCurrent->Rdx, (UINT32)MsrApicId);
+    return;
+  }
+  KAT_PASS (CPUID_LEAF_0B);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -2396,6 +2634,9 @@ EmulatorKAT (
   KatPcmpxstrMode16 ();
   KatPcmpxstrPolarity1 ();
   KatPcmpxstrPolarity3 ();
+  KatCpuidXsaveOsxsave ();
+  KatCpuidLeaf0D ();
+  KatCpuidLeaf0B ();
   KatCpuGateCore2 ();
   KatCpuGateNetBurst ();
   KatCpuGateBoundaries ();

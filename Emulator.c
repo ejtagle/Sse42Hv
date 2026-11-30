@@ -1838,19 +1838,26 @@ EmulatorCheckXmmGuards (
     // per exit.  With no VMCS (the synthetic KAT harness runs with VMX off)
     // there is no guest state to enforce.
     //
-    if (EFI_ERROR (VmxRead (VMCS_GUEST_CR0, &Cr0)) ||
-        EFI_ERROR (VmxRead (VMCS_GUEST_CR4, &Cr4)))
-    {
+    // CR4 must come from the guest-VISIBLE view (the read shadow), not from
+    // VMCS_GUEST_CR4: OSXSAVE is host-owned in VMCS_CR4_GUEST_HOST_MASK
+    // because this host has no XSAVE, so the real field always reads 0 while
+    // the guest's own `mov cr4` lives in the shadow.  Reading the real field
+    // here made every XGETBV/XSAVE/XRSTOR/XSETBV #UD even after the guest had
+    // correctly enabled OSXSAVE - the exact failure mode that advertising
+    // XSAVE was meant to fix.
+    //
+    Cr4 = 0;
+    if (EFI_ERROR (VmxRead (VMCS_GUEST_CR0, &Cr0))) {
       return EFI_SUCCESS;
     }
+    Cr4 = VmxGetGuestCr4View ();
   }
 
   if (!UsesXmm) {
     //
     // XSAVE / XSAVEOPT / XRSTOR / XGETBV / XSETBV: #UD when CR4.OSXSAVE=0
-    // (SDM; the CPUID.1:ECX.XSAVE bit is not advertised, but a guest can still
-    // execute the opcode).  #NM when CR0.TS=1 applies to the memory forms
-    // (XSAVE/XRSTOR manage x87/SSE state); XGETBV/XSETBV do not touch it.
+    // (SDM).  #NM when CR0.TS=1 applies to the memory forms (XSAVE/XRSTOR
+    // manage x87/SSE state); XGETBV/XSETBV do not touch it.
     //
     if ((Cr4 & CR4_OSXSAVE) == 0) {
       return EMULATOR_STATUS_UD;

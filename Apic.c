@@ -525,7 +525,14 @@ ApicCurrentCpu (
 // field is 0 and masks 1/2 address CPU0/CPU1, and with larger IDs
 // (APIC ID >> 4) still selects the right cluster.
 //
-STATIC UINT32
+//
+// The x2APIC ID of a given vCPU.  Public because CPUID.0BH must report the
+// same identity as MSR 0x802: Windows' hal.dll matches the CPUs it discovers
+// through the x2APIC topology leaf against the type-9 (Local x2APIC) MADT
+// entries this driver publishes, and a mismatch between the two sends it down
+// the "no matching processor" path before any console or debugger exists.
+//
+UINT32
 ApicCpuApicId (
   IN UINTN  Cpu
   )

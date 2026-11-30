@@ -27,9 +27,16 @@
              mode, not a crash.
       Set    SSE4.1 (bit 19) and SSE4.2 (bit 20)
       Set    POPCNT (bit 23)
-      Clear  XSAVE (bit 26) and OSXSAVE (bit 27): XSAVE-family instructions
-             are emulated via the #UD path, so the guest must not believe
-             they are natively available.
+      Set    XSAVE (bit 26): Windows 11 25H2 requires it, and this driver
+             emulates the whole XSAVE family it promises (Xsave.c).  The
+             promise is deliberately narrow: x87 + SSE state only, a 576-byte
+             standard area, XSAVEOPT.  CPUID.0DH enumerates exactly that.
+      Set    OSXSAVE (bit 27) iff the guest's virtual CR4.OSXSAVE is set.
+             CPUID.01H:ECX[27] is defined as "the OS has set CR4.OSXSAVE", so
+             it is derived from the guest's CR4 view, not hard-coded.  The
+             hardware bit itself is host-owned (Core 2 has no OSXSAVE, so a
+             root-mode CR4 write with it set would #GP); the guest writes the
+             read shadow and never the real CR4.
 
     CPUID.07H:EBX (sub-leaf 0)
       Pass through the host's enumerated structured features, but mask
@@ -56,6 +63,7 @@
 #include "Emulator.h"
 #include "Vmx.h"
 #include "Internal.h"
+#include "Apic.h"
 
 //
 // Feature bits we manipulate in CPUID.01H:ECX.  Bit positions are
@@ -73,6 +81,82 @@
 #define CPUID_FEATURE_OSXSAVE     BIT27
 #define CPUID_FEATURE_X2APIC    BIT21         // faked: MSR path forwarded to the xAPIC
 #define CPUID_FEATURE_HYPERVISOR  BIT31
+
+//
+// Standard-format XSAVE area size reported for XCR0 = 0x3 (x87 + SSE):
+// 512-byte legacy FXSAVE64 region + 64-byte XSAVE header.
+//
+#define CPUID_XSAVE_AREA_SIZE_87_SSE  576u
+
+//
+// Test-only override of the guest CR4 view (see Emulator.h).  Never set by
+// production code: the KAT harness sets it, runs the OSXSAVE-transition test,
+// and clears it again.
+//
+STATIC BOOLEAN  mTestCr4ViewValid = FALSE;
+STATIC UINT64   mTestCr4View      = 0;
+
+VOID
+CpuidSetTestCr4View (
+  IN UINT64  Cr4
+  )
+{
+  mTestCr4View      = Cr4 & ~(UINT64)CR4_VMXE;
+  mTestCr4ViewValid = TRUE;
+}
+
+VOID
+CpuidClearTestCr4View (
+  VOID
+  )
+{
+  mTestCr4ViewValid = FALSE;
+}
+
+//
+// The guest's CR4 as CPUID must see it.  OSXSAVE is host-owned in
+// VMCS_CR4_GUEST_HOST_MASK (the host has no XSAVE, so loading it into the real
+// CR4 would #GP), therefore the real VMCS_GUEST_CR4 always reads 0 for it and
+// only the read shadow carries the guest's write.  Deriving CPUID.01H:ECX[27]
+// from anything else would make Windows' "write CR4.OSXSAVE, read it back,
+// then check CPUID" sequence fail with UNSUPPORTED_PROCESSOR.
+//
+STATIC
+UINT64
+CpuidGuestCr4View (
+  VOID
+  )
+{
+  if (mTestCr4ViewValid) {
+    return mTestCr4View;
+  }
+  return VmxGetGuestCr4View ();
+}
+
+//
+// Number of vCPUs the platform published.  Leaf 0BH reports all of them as one
+// package (the MADT this driver builds advertises exactly the same set).
+//
+STATIC
+UINT32
+CpuidPresentCpuCount (
+  VOID
+  )
+{
+  UINT32  Count;
+  UINTN   Index;
+
+  Count = 0;
+  for (Index = 0; Index < SSE42HV_MAX_VCPU; Index++) {
+    if (gVmxContext[Index].Present) {
+      Count++;
+    }
+  }
+  if (Count == 0) {
+    Count = 1;      // the BSP always exists, even before the map is built
+  }
+  return Count;
+}
 
 //
 // CPUID.07H:EDX sub-leaf 0 feature bits we set.
@@ -228,6 +312,24 @@ CpuidHandle (
   AsmCpuidEx (Leaf, SubLeaf, &Eax, &Ebx, &Ecx, &Edx);
 
   switch (Leaf) {
+    case 0:
+      //
+      // Maximum basic input value.  The host (a Penryn-class part) tops out at
+      // 0xAH, which hides both the topology leaf 0BH and the XSAVE state leaf
+      // 0DH this driver now implements - and a guest that sizes its CPUID
+      // walk from CPUID.0 would never query them.  Raise the reported maximum
+      // to exactly the highest leaf synthesized here:
+      //
+      //   0x9/0xA - passed through from the host (both valid on this CPU),
+      //   0xB     - synthesized below (extended topology enumeration),
+      //   0xC     - reserved: reported as zero,
+      //   0xD     - synthesized below (XSAVE state enumeration).
+      //
+      if (Eax < 0xD) {
+        Eax = 0xD;
+      }
+      break;
+
     // FIX (audit #8): leaf 0 max-leaf no longer raised to 0x1F.
 
     case 0x1:
@@ -250,10 +352,19 @@ CpuidHandle (
       Ecx |= CPUID_FEATURE_POPCNT;
       //
       // POLICY: advertise exactly what Windows 11 25H2 requires, and
-      // nothing else - SSE4.1 (native on 45 nm Core 2 anyway), SSE4.2
-      // and POPCNT.
+      // nothing else - SSE4.1 (native on 45 nm Core 2 anyway), SSE4.2,
+      // POPCNT, and XSAVE/OSXSAVE.
       //
-      // XSAVE/OSXSAVE, AES-NI, PCLMULQDQ and MOVBE are NOT advertised.
+      // XSAVE/OSXSAVE are advertised because 25H2 treats them as a hard
+      // prerequisite (its loader spins / #UD-loops without them).  The
+      // promise is limited to what the emulator can honour end to end:
+      // x87 + SSE state, XCR0 = 0x3, a 576-byte standard-format area and
+      // XSAVEOPT.  CPUID.0DH (below) describes exactly that set, the AVX
+      // enumeration bits are cleared, and XSETBV of XCR0 bit 2/3 (YMM/ZMM)
+      // raises #GP - so no guest is told a register file exists that does
+      // not.
+      //
+      // AES-NI, PCLMULQDQ, MOVBE and RDRAND/RDSEED are NOT advertised.
       // Their emulators deliberately stay in the tree as a *safety net*:
       // software that executes one of those instructions without checking
       // CPUID still #UDs (the hardware lacks it), still traps, and is
@@ -262,13 +373,25 @@ CpuidHandle (
       // fallback path instead (faster, and better tested than our
       // emulation).
       //
-      // The reason to withdraw the claims is coverage, not capability:
+      // The reason to withdraw those claims is coverage, not capability:
       // Windows' kernel and ntdll dispatch on these bits, so a promised
       // but incomplete emulation is a bugcheck, whereas an unadvertised
       // instruction is simply never used on the hot path.
       //
-      Ecx &= ~CPUID_FEATURE_XSAVE;
-      Ecx &= ~CPUID_FEATURE_OSXSAVE;
+      Ecx |= CPUID_FEATURE_XSAVE;
+      //
+      // OSXSAVE is not a capability bit: it reports the guest's own
+      // CR4.OSXSAVE (SDM CPUID.01H:ECX[27]).  The guest's writes land in the
+      // CR4 read shadow (the real bit is host-owned and stays 0), so that is
+      // where the answer comes from.  A guest that sees CPUID.XSAVE=1 and
+      // then sets CR4.OSXSAVE must read the bit back here - otherwise it
+      // would conclude the OSXSAVE contract failed and disable XSAVE again.
+      //
+      if ((CpuidGuestCr4View () & CR4_OSXSAVE) != 0) {
+        Ecx |= CPUID_FEATURE_OSXSAVE;
+      } else {
+        Ecx &= ~CPUID_FEATURE_OSXSAVE;
+      }
       Ecx &= ~CPUID_FEATURE_AESNI;
       Ecx &= ~CPUID_FEATURE_PCLMULQDQ;
       //
@@ -311,21 +434,92 @@ CpuidHandle (
       Ecx &= ~BIT1;    // APERF/MPERF "is a linear function" (implies bit 0)
       break;
 
-    case 0xD: {
+    case 0xB: {
       //
-      // XSAVE state enumeration.  Leaf 0xD is only architecturally valid
-      // when CPUID.1:ECX[XSAVE] is set, and we no longer set it (see the
-      // policy note above).  Report "no XSAVE state" so a guest that
-      // queries the leaf anyway sees a consistent picture instead of a
-      // 576-byte area it was never promised.  The XSAVE emulator in
-      // Xsave.c remains available as the safety net for software that
-      // executes the instructions without checking.
+      // Extended topology enumeration (SDM Vol. 2A, CPUID leaf 0BH).  This
+      // does not exist on a Wolfdale, so before this was synthesized the leaf
+      // returned the host's highest-leaf data and, on Windows, hal.dll could
+      // not map the CPUs it found to the type-9 (Local x2APIC) MADT entries
+      // this driver advertises - a failure inside HalpSetupAcpiPhase0, i.e.
+      // after the handoff and before any console or debugger exists.
+      //
+      // Two levels, one package:
+      //   sub-leaf 0 (SMT)  : 1 logical processor, shift 0
+      //   sub-leaf 1 (Core) : all vCPUs of the platform, shift 4
+      //   sub-leaf >= 2     : level type 0, EBX 0 - terminates the walk
+      //
+      // EDX is the x2APIC ID of the CPU executing the CPUID, from the same
+      // per-vCPU source as MSR 0x802 (ApicCpuApicId): hal.dll matches those
+      // IDs against the MADT, so the two must never be able to disagree.
+      //
+      UINT32  ApicId;
+      UINT32  Cpus;
+
+      ApicId = ApicCpuApicId (VmxGetCurrentCpuIndex ());
+      Cpus   = CpuidPresentCpuCount ();
+      Eax    = 0;
+      Ebx    = 0;
+      Ecx    = SubLeaf;
+      Edx    = ApicId;
+      if (SubLeaf == 0) {
+        Eax = 0;                    // SMT: APIC ID bit 0 selects the thread
+        Ebx = 1;                    // one logical processor per core
+        Ecx = (1u << 8) | 0;        // level type 1 (SMT), level number 0
+      } else if (SubLeaf == 1) {
+        Eax = 4;                    // Core: APIC ID bits 4+ select the core
+        Ebx = Cpus;                 // one package holds every vCPU
+        Ecx = (2u << 8) | 1;        // level type 2 (Core), level number 1
+      } else {
+        Eax = 0;
+        Ebx = 0;
+        Ecx = SubLeaf;              // level type 0: invalid, walk ends
+      }
+      break;
+    }
+
+    case 0xC:
+      //
+      // Reserved in Intel's basic CPUID space (AMD uses it for SVM features).
+      // Never echo the host's highest-leaf data here: a guest that walks up to
+      // the raised maximum would otherwise read a PMU leaf as a feature map.
       //
       Eax = 0;
       Ebx = 0;
       Ecx = 0;
       Edx = 0;
-      (VOID)SubLeaf;
+      break;
+
+    case 0xD: {
+      //
+      // XSAVE state enumeration (SDM Vol. 2A, CPUID leaf 0DH).  This leaf is
+      // architecturally valid only when CPUID.01H:ECX[XSAVE] is set, and it
+      // now is: the four instructions are emulated in Xsave.c and this leaf
+      // is the contract that tells a guest which state they cover.
+      //
+      // Sub-leaf 0 - supported state components and area size.  Only x87
+      // (bit 0) and SSE (bit 1) state exist, so EDX:EAX = 0x3 and XSETBV of
+      // any other bit raises #GP (Xsave.c).  EBX and ECX are the 576-byte
+      // standard area (512-byte legacy FXSAVE64 region + 64-byte XSAVE
+      // header); that size is the same for XCR0=0x1 and XCR0=0x3, because the
+      // SSE state lives inside the legacy region.
+      //
+      // Sub-leaf 1 - XSAVE features.  Bit 0 is XSAVEOPT, which XsaveSave
+      // implements (it always writes, which XSAVEOPT permits).  Bits 1/2/3
+      // (XSAVEC, XGETBV with ECX=1, XSAVES) stay clear: those instructions
+      // are not emulated and must keep #UD-ing rather than be promised.
+      //
+      Eax = 0;
+      Ebx = 0;
+      Ecx = 0;
+      Edx = 0;
+      if (SubLeaf == 0) {
+        Eax = 0x3;                              // x87 + SSE
+        Ebx = CPUID_XSAVE_AREA_SIZE_87_SSE;     // area for XCR0 = 0x3
+        Ecx = CPUID_XSAVE_AREA_SIZE_87_SSE;     // area for all supported state
+      } else if (SubLeaf == 1) {
+        Eax = 0x1;                              // XSAVEOPT
+        Ebx = CPUID_XSAVE_AREA_SIZE_87_SSE;     // same area size as sub-leaf 0
+      }
       break;
     }
 
