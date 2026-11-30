@@ -26,15 +26,23 @@
 #define PTE_NX       BIT63
 #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ULL
 //
-// Bits 62:52 of a paging-structure entry are NOT reserved: they are the
-// "available" bits the processor ignores (protection keys use 62:59 only when
-// CR4.PKE is enabled, and never as a fault condition).  Linux stores its
-// software PTE flags there (_PAGE_SOFT_DIRTY = bit 55, _PAGE_SOFTW4/5 = bits
-// 57/58).  This walker used to reject them as reserved, which turned every
-// emulated memory access to such a page into a spurious #PF(RSVD).  Measured
-// on the Clover 1-CPU S3 rig: `Oops: Bad pagetable: 0009` in
-// copy_fpstate_to_sigframe()'s XSAVE to the user signal frame - an XSAVE the
-// guest only performs because CPUID now advertises it.
+// Bits 62:52 of a paging-structure entry are available to software and this
+// walker must not fault on them.  For bits 62:59 specifically the SDM (Vol. 3A
+// 4.5, paging-structure entry format) says they "determine the protection key
+// ... if CR4.PKE = 1" and are IGNORED otherwise: they are not a reserved-bit
+// condition, and hardware raises no #PF(RSVD) for them while PKE is clear
+// (AMD APM: "Ignored if memory protection keys are disabled").  This platform
+// never advertises PKU/OSPKE and CR4_FIXED1 rejects CR4.PKE, so PKE is always
+// 0 here; a protection-key (PKRU) check would only be needed if a guest could
+// set PKE, and the only alternative - treating 62:59 as reserved when PKE=0 -
+// would invent spurious #PF(RSVD)s.  Linux stores its software PTE flags in
+// this range (_PAGE_SOFT_DIRTY = bit 55, _PAGE_SOFTW4/5 = bits 57/58), so
+// 58:52 in particular must stay available.  This walker used to reject the
+// whole range as reserved, which turned every emulated memory access to such a
+// page into a spurious #PF(RSVD).  Measured on the Clover 1-CPU S3 rig:
+// `Oops: Bad pagetable: 0009` in copy_fpstate_to_sigframe()'s XSAVE to the
+// user signal frame - an XSAVE the guest only performs because CPUID now
+// advertises it.
 //
 #define PTE_AVAILABLE_MASK 0x7FF0000000000000ULL
 #define PFEC_PRESENT BIT0
