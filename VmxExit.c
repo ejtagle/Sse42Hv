@@ -3035,6 +3035,141 @@ GuestCanAcceptInterrupt (
   return TRUE;
 }
 
+//
+// HLT/MWAIT interception while an ACKed external interrupt is queued.
+//
+// When an external interrupt causes a VM exit, the CPU has already ACKed it
+// from the local APIC (the LAPIC moved the vector from IRR to ISR).  If the
+// guest cannot take it at that instant (RFLAGS.IF=0 or an STI/MOV-SS shadow),
+// the vector is queued and interrupt-window exiting is armed.  The window exit
+// normally delivers it as soon as the guest becomes interruptible.
+//
+// There is one hole: HLT and MWAIT.  If the guest halts before the window
+// opens, the halted CPU never evaluates the window event, and the ACKed vector
+// is stuck in the LAPIC's ISR with no IRR bit outstanding.  Every later
+// interrupt of the same or lower priority class is then blocked by a PPR that
+// never drops (measured on Bochs: "lapic(0): not delivering int 0xEC because
+// processor priority is 0xE0", after which the BSP takes no timer exit again).
+//
+// KVM closes this by intercepting HLT; this driver does not intercept HLT or
+// MWAIT in steady state (they are the guest's idle instructions and exiting
+// them would burn the host CPU).  Instead the two exiting bits are armed only
+// while the queue is non-empty and disarmed as soon as it drains.  When the
+// halt instruction does produce an exit, the queued vector is injected and the
+// instruction is left for the guest to re-execute after the handler returns -
+// which is exactly the architectural "interrupt woke the CPU from HLT" shape.
+//
+STATIC BOOLEAN  mHaltExitSupportKnown;
+STATIC UINT32   mHaltExitBits;
+STATIC UINT32   mHaltDeliverLogged;
+
+STATIC
+UINT32
+VmxHaltMwaitExitBits (
+  VOID
+  )
+{
+  if (!mHaltExitSupportKnown) {
+    UINT64  Basic;
+    UINT64  Msr;
+    UINT32  Allowed1;
+
+    Basic = AsmReadMsr64 (MSR_IA32_VMX_BASIC);
+    if ((Basic & (UINT64)(1ULL << 55)) != 0) {
+      Msr = AsmReadMsr64 (MSR_IA32_VMX_TRUE_PROCBASED_CTLS);
+    } else {
+      Msr = AsmReadMsr64 (MSR_IA32_VMX_PROCBASED_CTLS);
+    }
+    Allowed1 = (UINT32)(Msr >> 32);
+    mHaltExitBits = Allowed1 & (PROC_HLT_EXITING | PROC_MWAIT_EXITING);
+    mHaltExitSupportKnown = TRUE;
+  }
+  return mHaltExitBits;
+}
+
+STATIC
+VOID
+VmxSetHaltMwaitExiting (
+  IN BOOLEAN  Enable
+  )
+{
+  UINTN   Ctrls;
+  UINT32  Bits;
+
+  Bits = VmxHaltMwaitExitBits ();
+  if (Bits == 0) {
+    return;
+  }
+  if (VmxRead (VMCS_CTRL_PROCESSOR, &Ctrls) != EFI_SUCCESS) {
+    return;
+  }
+  if (Enable) {
+    Ctrls |= (UINTN)Bits;
+  } else {
+    Ctrls &= ~(UINTN)Bits;
+  }
+  (VOID)VmxWrite (VMCS_CTRL_PROCESSOR, Ctrls);
+}
+
+/**
+  Called from the HLT and MWAIT exit handlers.  When an ACKed interrupt is
+  queued and the guest can take it, inject it and tell the caller to leave RIP
+  on the halt instruction so the guest re-executes it after the handler.  The
+  halt exiting bits are disarmed first: the queue owns the delivery now and a
+  re-armed exit would only re-enter this path.
+
+  @retval TRUE   an interrupt was injected (resume without retiring the halt).
+  @retval FALSE  nothing to deliver; the caller keeps its normal behaviour.
+**/
+STATIC
+BOOLEAN
+VmxDeliverQueuedInterruptBeforeHalt (
+  VOID
+  )
+{
+  UINTN   CpuIndex;
+  UINT32  PendingInfo;
+
+  if (VmxHaltMwaitExitBits () == 0) {
+    return FALSE;
+  }
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return FALSE;
+  }
+  if (!VmxPeekInterrupt ((UINT32)CpuIndex, &PendingInfo)) {
+    //
+    // Defensive: nothing queued means the exiting bits should not still be
+    // set.  Leaving them set would turn the guest's idle loop into an exit
+    // storm, so disarm here even when there is nothing to deliver.
+    //
+    VmxSetHaltMwaitExiting (FALSE);
+    return FALSE;
+  }
+  if (!GuestCanAcceptInterrupt ()) {
+    return FALSE;
+  }
+  VmxSetHaltMwaitExiting (FALSE);
+  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
+  VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, PendingInfo & 0x80000FFF);
+  VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+  VmxPopInterrupt ((UINT32)CpuIndex);
+  if (!VmxPeekInterrupt ((UINT32)CpuIndex, &PendingInfo)) {
+    VmxSetInterruptWindowExiting (FALSE);
+  } else {
+    VmxSetHaltMwaitExiting (TRUE);
+  }
+  if (mHaltDeliverLogged < 6) {
+    mHaltDeliverLogged++;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] HLT/MWAIT: delivered queued vector 0x%x to cpu%lu at "
+            "halt rip=0x%lx\n",
+            (UINT32)(PendingInfo & 0xFF), (UINT64)CpuIndex,
+            (UINT64)gGuestCurrent->OrigRip));
+  }
+  return TRUE;
+}
+
 /**
   Deliver a hardware interrupt to a VM86 guest the way real-mode vectoring does:
   push FLAGS/CS/IP on the 16-bit stack and enter the handler through the IVT.
@@ -3253,10 +3388,12 @@ HandleExternalInterrupt (
       //
       if (!VmxPeekInterrupt (CpuIndex, &Remaining)) {
         VmxSetInterruptWindowExiting (FALSE);
+        VmxSetHaltMwaitExiting (FALSE);
       }
       return ExitActionResume;
     }
     VmxSetInterruptWindowExiting (TRUE);
+    VmxSetHaltMwaitExiting (TRUE);
     return ExitActionResume;
   }
 
@@ -3292,6 +3429,12 @@ HandleExternalInterrupt (
   mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
   VmxSetInterruptWindowExiting (TRUE);
+  //
+  // Also intercept HLT/MWAIT until the queue drains: a guest that halts before
+  // the window opens would never see the ACKed vector again (the LAPIC's ISR
+  // bit stays set and blocks every later interrupt of that priority class).
+  //
+  VmxSetHaltMwaitExiting (TRUE);
   return ExitActionResume;
 }
 
@@ -3331,6 +3474,7 @@ HandleInterruptWindow (
         (VOID)Vm86DeliverPendingInterrupt (CpuIndex);
         if (!VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
           VmxSetInterruptWindowExiting (FALSE);
+          VmxSetHaltMwaitExiting (FALSE);
         }
         return ExitActionResume;
       }
@@ -3340,10 +3484,12 @@ HandleInterruptWindow (
       VmxPopInterrupt (CpuIndex);
       if (!VmxPeekInterrupt (CpuIndex, &PendingInfo)) {
         VmxSetInterruptWindowExiting (FALSE);
+        VmxSetHaltMwaitExiting (FALSE);
       }
     }
   } else {
     VmxSetInterruptWindowExiting (FALSE);
+    VmxSetHaltMwaitExiting (FALSE);
   }
   return ExitActionResume;
 }
@@ -3540,7 +3686,41 @@ HandleHlt (
   VOID
   )
 {
-  UINTN  InsnLen = 0;
+  UINTN   InsnLen = 0;
+  UINTN   CpuIndex;
+  UINT32  PendingInfo;
+  UINT64  Interruptibility = 0;
+
+  //
+  // A queued (already LAPIC-ACKed) external interrupt must be delivered before
+  // the CPU actually halts: a halted CPU never evaluates the interrupt-window
+  // exit, so the vector would stay in the LAPIC's ISR forever and block every
+  // later interrupt of that priority class (the PPR never drops).  Inject it
+  // and leave RIP on the HLT so the guest re-executes it after the handler -
+  // the architectural shape of "the interrupt woke the CPU from HLT".
+  //
+  if (VmxDeliverQueuedInterruptBeforeHalt ()) {
+    return ExitActionResume;
+  }
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  if (CpuIndex < SSE42HV_MAX_VCPU &&
+      VmxPeekInterrupt ((UINT32)CpuIndex, &PendingInfo)) {
+    //
+    // An ACKed interrupt is queued but could not be injected: the guest is in
+    // an STI/MOV-SS shadow or has RFLAGS.IF=0.  Do not park it behind a halted
+    // CPU (the window exit cannot fire from that state).  Retire the HLT and
+    // let the guest run on; the halt exiting bits stay armed, so the guest's
+    // next HLT re-enters here and the window exit delivers the vector as soon
+    // as the shadow clears.
+    //
+    if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == EFI_SUCCESS &&
+        InsnLen != 0 && InsnLen <= 15) {
+      gGuestCurrent->OrigRip += InsnLen;
+      VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+    }
+    return ExitActionResume;
+  }
 
   //
   // Do NOT resume immediately.  The guest would re-execute the HLT, exit again,
@@ -3557,6 +3737,18 @@ HandleHlt (
       InsnLen != 0 && InsnLen <= 15) {
     gGuestCurrent->OrigRip += InsnLen;
     VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+  }
+
+  //
+  // A guest that executes `sti; hlt` exits with the STI shadow still recorded
+  // in the interruptibility state.  VM entry rejects a non-active activity
+  // state combined with STI/MOV-SS blocking ("invalid guest state"), so clear
+  // the shadow bits: the HLT instruction is the end of that shadow.
+  //
+  if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) == EFI_SUCCESS &&
+      (Interruptibility & 0x3) != 0) {
+    (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                    Interruptibility & ~(UINT64)0x3);
   }
 
   if (mHltLogged < 3) {
@@ -6412,6 +6604,19 @@ VmxExitDispatch (
         //
         {
           UINTN  FallbackLen = (Basic == VmxExitReasonPause) ? 2 : 3;
+
+          //
+          // MWAIT has the same "halted CPU never evaluates the window exit"
+          // hole as HLT (it enters the MWAIT activity state).  When this exit
+          // exists because the driver armed MWAIT exiting for a queued
+          // LAPIC-ACKed interrupt, deliver that interrupt and leave RIP on the
+          // MWAIT so the guest re-executes it once the handler returns.
+          //
+          if (Basic == VmxExitReasonMwait &&
+              VmxDeliverQueuedInterruptBeforeHalt ()) {
+            Action = ExitActionResume;
+            break;
+          }
 
           if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != 0 ||
               InsnLen == 0 || InsnLen > 15) {
