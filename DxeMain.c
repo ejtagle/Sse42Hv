@@ -2088,6 +2088,11 @@ Sse42HvDxeEntry (
     // in low memory.  Confirms the interpreter can boot a Windows-class
     // AP trampoline (see CHANGES_v0.24.1.md -9.4).
     //
+    // The interpreter is compiled only when SSE42HV_SIPI_VM86 is 0 (its
+    // only remaining callers are these self-tests), so the calls are
+    // inside the same guard.
+    //
+#if !SSE42HV_SIPI_VM86
     {
       EFI_STATUS  SipiSt = SipiRunSelfTest ();
       if (EFI_ERROR (SipiSt)) {
@@ -2107,6 +2112,7 @@ Sse42HvDxeEntry (
         DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test SIPI-Win11 FAIL status=%r\n", SipiSt));
       }
     }
+#endif // !SSE42HV_SIPI_VM86
     //
     // v0.25.7: SIPI paging-aware interpreter self-test is NOT run from
     // DXE entry on Bochs/OVMF - it allocates low physical pages (page

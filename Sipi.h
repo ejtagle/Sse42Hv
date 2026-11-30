@@ -29,6 +29,14 @@ SipiEmulateAndLaunch (
   );
 
 //
+// The SipiRun software interpreter (and these self-tests, its only
+// remaining callers) is compiled only when the VM86 launch path is
+// disabled; see the guard in Sipi.c.  SSE42HV_SIPI_VM86 comes from
+// Internal.h via VmxExit.h.
+//
+#if !SSE42HV_SIPI_VM86
+
+//
 // v0.24.1 self-test: builds a synthetic AP trampoline in low memory,
 // runs the SipiRun interpreter over the new opcode groups (0x66 prefix,
 // or/xor/and, shl, mov-moffs, 0x66-lgdt, mov cr3, PE|PG transition)
@@ -67,5 +75,7 @@ EFI_STATUS
 SipiRunSelfTestPaging (
   VOID
   );
+
+#endif // !SSE42HV_SIPI_VM86
 
 #endif // __SIPI_H__

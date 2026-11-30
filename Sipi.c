@@ -182,25 +182,6 @@ typedef struct {
   UINT64  Base;
 } SIPI_SEGMENT_CACHE;
 
-STATIC
-EFI_STATUS
-SipiDecodeSegment (
-  IN  SIPI_REAL_MODE_STATE  *S,
-  IN  UINT16                Selector,
-  IN  BOOLEAN               IsCode,
-  IN  BOOLEAN               IsStack,
-  IN  BOOLEAN               AllowNull,
-  OUT SIPI_SEGMENT_CACHE    *Cache
-  );
-
-STATIC
-EFI_STATUS
-SipiFindFlatStackSegment (
-  IN  SIPI_REAL_MODE_STATE  *S,
-  OUT UINT16                *Selector,
-  OUT SIPI_SEGMENT_CACHE    *Cache
-  );
-
 //
 // FLAGS bit positions.
 //
@@ -212,21 +193,6 @@ SipiFindFlatStackSegment (
 #define FLG_DF  BIT10
 #define FLG_OF  BIT11
 #define FLG_IF  BIT9
-
-//
-// Translate a guest-linear address to a guest-physical address by
-// walking the guest page tables, when CR0.PG is set.  (Forward
-// declaration: the SipiReadLinear* / SipiWriteLinear* helpers below
-// call SipiTranslate, so it must be declared before them.  The full
-// walker is defined further down.)
-//
-STATIC
-EFI_STATUS
-SipiTranslate (
-  IN  SIPI_REAL_MODE_STATE  *S,
-  IN  UINT32                 Linear,
-  OUT UINT64                *Physical
-  );
 
 //
 // Read / write a byte / word / dword from "physical memory" - i.e. the
@@ -279,6 +245,86 @@ SipiTranslate (
 #define SIPI_HOST_ROM_END        0x00100000u   // exclusive
 #define SIPI_HOST_RAM_HIGH_END   0x00A00000u   // exclusive (10 MB)
 
+//
+// Compute the linear address of (Seg:Off) in real mode.  Off is 32-bit
+// so a 0x66-prefixed instruction's offset can be used directly; in pure
+// 16-bit real mode only the low 16 bits are meaningful (and the high
+// bits stay 0 because IP wraps at 0xFFFF in real mode).
+//
+// This helper is shared with the VM86 launch path (SipiEmulateAndLaunch
+// logs the reset CS:IP), so it stays outside the interpreter guard.
+//
+STATIC
+UINT32
+SipiLinear (
+  UINT16  Seg,
+  UINT32  Off
+  )
+{
+  return ((UINT32)Seg << 4) + Off;
+}
+
+//
+// The SipiRun software interpreter (and every helper reachable only from
+// it or from the protected-mode launch construction that consumes its
+// result) is DEAD CODE in the shipped configuration: SSE42HV_SIPI_VM86
+// is 1 and SipiEmulateAndLaunch() returns right after
+// SipiSetupVm86Guest(), so the only callers of SipiRun are the
+// PcdSse42HvVerbose self-tests (default FALSE) and a hypothetical
+// VM86-off build.
+//
+// Everything from here down to the "#endif /* !SSE42HV_SIPI_VM86 */"
+// before SipiSetupVm86Guest is therefore compiled only when the VM86
+// launch path is disabled - i.e. exactly the configuration that would
+// execute it.  This keeps the alternative-path implementation available
+// without shipping it (or its defects) in the production binary or
+// exposing it to review as live code.  The self-tests live inside the
+// same guard because they are the only remaining callers of SipiRun, and
+// the GDT/TSS descriptor decode helpers are inside it because only the
+// protected-mode launch tail called them.
+//
+#if !SSE42HV_SIPI_VM86
+
+//
+// Forward declarations for the helpers defined later in this guarded
+// region (the interpreter calls them before their definitions).  They
+// live inside the guard so a VM86 launch build has no dangling static
+// declarations.
+//
+STATIC
+EFI_STATUS
+SipiDecodeSegment (
+  IN  SIPI_REAL_MODE_STATE  *S,
+  IN  UINT16                Selector,
+  IN  BOOLEAN               IsCode,
+  IN  BOOLEAN               IsStack,
+  IN  BOOLEAN               AllowNull,
+  OUT SIPI_SEGMENT_CACHE    *Cache
+  );
+
+STATIC
+EFI_STATUS
+SipiFindFlatStackSegment (
+  IN  SIPI_REAL_MODE_STATE  *S,
+  OUT UINT16                *Selector,
+  OUT SIPI_SEGMENT_CACHE    *Cache
+  );
+
+//
+// Translate a guest-linear address to a guest-physical address by
+// walking the guest page tables, when CR0.PG is set.  (Forward
+// declaration: the SipiReadLinear* / SipiWriteLinear* helpers below
+// call SipiTranslate, so it must be declared before them.  The full
+// walker is defined further down.)
+//
+STATIC
+EFI_STATUS
+SipiTranslate (
+  IN  SIPI_REAL_MODE_STATE  *S,
+  IN  UINT32                 Linear,
+  OUT UINT64                *Physical
+  );
+
 STATIC
 BOOLEAN
 SipiIsHostAddrSafe (
@@ -329,15 +375,46 @@ SipiIsHostAddrSafe (
 }
 
 //
-// 8/16/32-bit memory accessors.  These cast a guest-physical address
-// directly to a host pointer and dereference.  H4 (v0.25.9): every
-// dereference is guarded by SipiIsHostAddrSafe so a malformed trampoline
-// cannot direct the interpreter at MMIO or firmware-reserved memory.
+// SipiReadDword is the one physical accessor the launch path keeps:
+// SipiDecodeSegment / SipiReconstructTr read GDT/TSS descriptors with it,
+// and (in a VM86-off build) the page-table walker reads 32-bit page-table
+// entries through it.
+//
+// These are PHYSICAL addresses, so reading four bytes that happen to cross
+// a 4 KiB boundary is correct - physical memory is contiguous by
+// definition.  The page-boundary problem only exists for LINEAR accesses,
+// where the next page has its own translation; see SipiReadLinearBlock /
+// SipiWriteLinearBlock below.  Every caller here reads a naturally aligned
+// 4-byte unit (page-table entry, descriptor halves), so no user relies on
+// a wider contiguous physical read either.
+//
+// H4 (v0.25.9): every dereference is guarded by SipiIsHostAddrSafe so a
+// malformed trampoline cannot direct the interpreter at MMIO or
+// firmware-reserved memory.
 //
 // B1 (v0.25.10): widened to UINT64 physical addresses so a long-mode
-// page-table walk whose PML4/PDPT/PD/PT lives above 4 GiB (the common
-// case for a Windows-class OS) translates correctly instead of
-// truncating the 52-bit frame address to 32 bits.
+// page-table walk whose PML4/PDPT/PD/PT lives above 4 GiB (the common case
+// for a Windows-class OS) translates correctly instead of truncating the
+// 52-bit frame address to 32 bits.
+//
+STATIC
+UINT32
+SipiReadDword (
+  UINT64  Physical
+  )
+{
+  if (!SipiIsHostAddrSafe (Physical, 4, FALSE)) {
+    return 0;
+  }
+  return *(volatile UINT32 *)(UINTN)Physical;
+}
+
+//
+// 8-bit physical accessors.  The linear block helpers below are built
+// from them (one byte at a time), so the page-splitting logic is a thin
+// loop over the same guarded dereference the old code used - and the
+// host-side harness, which redirects this exact dereference, exercises
+// the real implementation rather than a port.
 //
 STATIC
 UINT8
@@ -349,18 +426,6 @@ SipiReadByte (
     return 0;
   }
   return *(volatile UINT8 *)(UINTN)Physical;
-}
-
-STATIC
-UINT16
-SipiReadWord (
-  UINT64  Physical
-  )
-{
-  if (!SipiIsHostAddrSafe (Physical, 2, FALSE)) {
-    return 0;
-  }
-  return *(volatile UINT16 *)(UINTN)Physical;
 }
 
 STATIC
@@ -376,54 +441,6 @@ SipiWriteByte (
   *(volatile UINT8 *)(UINTN)Physical = Value;
 }
 
-STATIC
-VOID
-SipiWriteWord (
-  UINT64  Physical,
-  UINT16  Value
-  )
-{
-  if (!SipiIsHostAddrSafe (Physical, 2, TRUE)) {
-    return;
-  }
-  *(volatile UINT16 *)(UINTN)Physical = Value;
-}
-
-//
-// 32-bit memory accessors - used by the 0x66 operand-size variants
-// of mov/lgdt/lidt and by the ALU group when the destination is
-// memory.  Real-mode segment limits are 64 KiB so a 32-bit access
-// that crosses a segment boundary is technically undefined, but the
-// Windows/ReactOS AP trampoline's 0x66 accesses are all to the
-// low-memory PROCESSOR_START_BLOCK (well below 64 KiB) and to GDT/
-// IDT pseudo-descriptors the firmware placed in low memory, so a
-// flat physical read/write is correct.
-//
-STATIC
-UINT32
-SipiReadDword (
-  UINT64  Physical
-  )
-{
-  if (!SipiIsHostAddrSafe (Physical, 4, FALSE)) {
-    return 0;
-  }
-  return *(volatile UINT32 *)(UINTN)Physical;
-}
-
-STATIC
-VOID
-SipiWriteDword (
-  UINT64  Physical,
-  UINT32  Value
-  )
-{
-  if (!SipiIsHostAddrSafe (Physical, 4, TRUE)) {
-    return;
-  }
-  *(volatile UINT32 *)(UINTN)Physical = Value;
-}
-
 //
 // Linear-address accessors: translate a guest-linear address through
 // the guest page tables (when CR0.PG is set) and then read/write the
@@ -437,6 +454,161 @@ SipiWriteDword (
 // above 4 GiB (a long-mode page table or 1 GB large page) reaches
 // the accessors without truncation.
 //
+// PAGE-SPANNING ACCESSES: translating only the starting linear
+// address and then copying Size bytes from the resulting physical
+// address is wrong when the access crosses a 4 KiB page boundary -
+// the second page is an independent translation and is not required
+// to be physically contiguous with the first.  The block helpers
+// below split every access at page boundaries, translate each page's
+// base separately and copy only the in-page part, so a word, dword
+// or 16-byte instruction fetch that straddles a page reads (or
+// writes) the frames the guest page tables actually name.  This is
+// reachable: nothing in the interpreter enforces SP/BP alignment (a
+// guest may set SP=0x0FFF), so a 2- or 4-byte stack access at the top
+// of a page can span two frames.
+//
+// Reads that translate to an address outside the host-safe memory map
+// fail with EFI_DEVICE_ERROR.  Writes keep the physical accessor's
+// long-standing behaviour of dropping bytes that are not host-safe
+// (a write to ROM is dropped by hardware too), but a page-table walk
+// failure on either side is a hard error.
+//
+STATIC
+EFI_STATUS
+SipiReadLinearBlock (
+  IN  SIPI_REAL_MODE_STATE  *S,
+  IN  UINT32                 Linear,
+  OUT UINT8                 *Buffer,
+  IN  UINT32                 Size
+  )
+{
+  UINT32  Done;
+
+  Done = 0;
+  while (Done < Size) {
+    UINT64  Phys;
+    UINT32  InPage;
+    UINT32  Chunk;
+    UINT32  Index;
+
+    //
+    // Number of bytes left in the 4 KiB page that holds this linear
+    // address; never copy more than that from one translation.
+    //
+    InPage = 0x1000u - (Linear & 0xFFFu);
+    Chunk  = Size - Done;
+    if (Chunk > InPage) {
+      Chunk = InPage;
+    }
+    if (EFI_ERROR (SipiTranslate (S, Linear, &Phys))) {
+      return EFI_DEVICE_ERROR;
+    }
+    //
+    // SipiIsHostAddrSafe is written for a single architectural memory
+    // operand (up to 8 bytes), and returns FALSE for anything wider.
+    // A fetch chunk can be up to 4 KiB, so check it in <= 8-byte pieces.
+    // (This is also why the old 16-byte fetch check always failed.)
+    //
+    for (Index = 0; Index < Chunk; ) {
+      UINT32  Piece = Chunk - Index;
+      if (Piece > 8) {
+        Piece = 8;
+      }
+      if (!SipiIsHostAddrSafe (Phys + Index, Piece, FALSE)) {
+        return EFI_DEVICE_ERROR;
+      }
+      Index += Piece;
+    }
+    for (Index = 0; Index < Chunk; Index++) {
+      Buffer[Done + Index] = SipiReadByte (Phys + Index);
+    }
+    Linear += Chunk;
+    Done   += Chunk;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+SipiWriteLinearBlock (
+  IN SIPI_REAL_MODE_STATE  *S,
+  IN UINT32                 Linear,
+  IN CONST UINT8           *Buffer,
+  IN UINT32                 Size
+  )
+{
+  UINT32  Done;
+  UINT32  Start;
+
+  Start = Linear;
+
+  //
+  // First pass: every page of the access must translate and be
+  // host-write-safe.  Checking before writing means a failure cannot
+  // leave half of a word/dword written into the first page, which is
+  // the failure mode the old start-address-only check had for a
+  // cross-page access.
+  //
+  Done = 0;
+  while (Done < Size) {
+    UINT64  Phys;
+    UINT32  InPage;
+    UINT32  Chunk;
+    UINT32  Index;
+
+    InPage = 0x1000u - (Linear & 0xFFFu);
+    Chunk  = Size - Done;
+    if (Chunk > InPage) {
+      Chunk = InPage;
+    }
+    if (EFI_ERROR (SipiTranslate (S, Linear, &Phys))) {
+      return EFI_DEVICE_ERROR;
+    }
+    for (Index = 0; Index < Chunk; ) {
+      UINT32  Piece = Chunk - Index;
+      if (Piece > 8) {
+        Piece = 8;
+      }
+      if (!SipiIsHostAddrSafe (Phys + Index, Piece, TRUE)) {
+        return EFI_DEVICE_ERROR;
+      }
+      Index += Piece;
+    }
+    Linear += Chunk;
+    Done   += Chunk;
+  }
+
+  //
+  // Second pass: write the bytes.  The addresses were validated above,
+  // so SipiWriteByte cannot silently drop any of them.
+  //
+  Linear = Start;
+  Done   = 0;
+  while (Done < Size) {
+    UINT64  Phys;
+    UINT32  InPage;
+    UINT32  Chunk;
+    UINT32  Index;
+
+    InPage = 0x1000u - (Linear & 0xFFFu);
+    Chunk  = Size - Done;
+    if (Chunk > InPage) {
+      Chunk = InPage;
+    }
+    //
+    // Translate can only fail if the page tables changed underneath us;
+    // the first pass already proved every page present.
+    //
+    (void)SipiTranslate (S, Linear, &Phys);
+    for (Index = 0; Index < Chunk; Index++) {
+      SipiWriteByte (Phys + Index, Buffer[Done + Index]);
+    }
+    Linear += Chunk;
+    Done   += Chunk;
+  }
+  return EFI_SUCCESS;
+}
+
 STATIC
 EFI_STATUS
 SipiReadLinearByte (
@@ -459,9 +631,12 @@ SipiReadLinearWord (
   OUT UINT16                *Value
   )
 {
-  UINT64  Phys;
-  if (EFI_ERROR (SipiTranslate (S, Linear, &Phys))) return EFI_DEVICE_ERROR;
-  *Value = SipiReadWord (Phys);
+  UINT8  Bytes[2];
+
+  if (EFI_ERROR (SipiReadLinearBlock (S, Linear, Bytes, sizeof (Bytes)))) {
+    return EFI_DEVICE_ERROR;
+  }
+  *Value = (UINT16)((UINT16)Bytes[0] | ((UINT16)Bytes[1] << 8));
   return EFI_SUCCESS;
 }
 
@@ -473,9 +648,15 @@ SipiReadLinearDword (
   OUT UINT32                *Value
   )
 {
-  UINT64  Phys;
-  if (EFI_ERROR (SipiTranslate (S, Linear, &Phys))) return EFI_DEVICE_ERROR;
-  *Value = SipiReadDword (Phys);
+  UINT8  Bytes[4];
+
+  if (EFI_ERROR (SipiReadLinearBlock (S, Linear, Bytes, sizeof (Bytes)))) {
+    return EFI_DEVICE_ERROR;
+  }
+  *Value = (UINT32)Bytes[0] |
+           ((UINT32)Bytes[1] << 8) |
+           ((UINT32)Bytes[2] << 16) |
+           ((UINT32)Bytes[3] << 24);
   return EFI_SUCCESS;
 }
 
@@ -501,10 +682,11 @@ SipiWriteLinearWord (
   IN  UINT16                 Value
   )
 {
-  UINT64  Phys;
-  if (EFI_ERROR (SipiTranslate (S, Linear, &Phys))) return EFI_DEVICE_ERROR;
-  SipiWriteWord (Phys, Value);
-  return EFI_SUCCESS;
+  UINT8  Bytes[2];
+
+  Bytes[0] = (UINT8)Value;
+  Bytes[1] = (UINT8)(Value >> 8);
+  return SipiWriteLinearBlock (S, Linear, Bytes, sizeof (Bytes));
 }
 
 STATIC
@@ -515,10 +697,13 @@ SipiWriteLinearDword (
   IN  UINT32                 Value
   )
 {
-  UINT64  Phys;
-  if (EFI_ERROR (SipiTranslate (S, Linear, &Phys))) return EFI_DEVICE_ERROR;
-  SipiWriteDword (Phys, Value);
-  return EFI_SUCCESS;
+  UINT8  Bytes[4];
+
+  Bytes[0] = (UINT8)Value;
+  Bytes[1] = (UINT8)(Value >> 8);
+  Bytes[2] = (UINT8)(Value >> 16);
+  Bytes[3] = (UINT8)(Value >> 24);
+  return SipiWriteLinearBlock (S, Linear, Bytes, sizeof (Bytes));
 }
 
 //
@@ -591,21 +776,8 @@ SipiStoreRmOrReg (
   }
 }
 
-//
-// Compute the linear address of (Seg:Off) in real mode.  Off is 32-bit
-// so a 0x66-prefixed instruction's offset can be used directly; in pure
-// 16-bit real mode only the low 16 bits are meaningful (and the high
-// bits stay 0 because IP wraps at 0xFFFF in real mode).
-//
-STATIC
-UINT32
-SipiLinear (
-  UINT16  Seg,
-  UINT32  Off
-  )
-{
-  return ((UINT32)Seg << 4) + Off;
-}
+// (SipiLinear lives above the interpreter guard because
+// SipiEmulateAndLaunch uses it on the VM86 launch path too.)
 
 //
 // Resolve a (segment, offset, access-size) triple to a linear address,
@@ -661,52 +833,36 @@ SipiResolveLinear (
 }
 
 //
-// F (Windows-critical): resolve a STACK reference (SS:SP/SS:BP) to a host
-// address that is safe to dereference.
+// Resolve a STACK reference (SS:SP/SS:BP) to a LINEAR address.
 //
-// SipiResolveLinear applies only the segment base, so its result is a LINEAR
-// address.  Once the trampoline sets CR0.PG=1, dereferencing that as a host
-// pointer writes raw physical memory at the "linear" address instead of the
-// address the guest page tables name.  Every stack push/pop/call/ret must go
-// through SipiTranslate first; the translated physical address is also checked
-// against the interpreter's host-safe map (SipiIsHostAddrSafe) before use.
+// This used to translate the start address here and return the
+// resulting physical address for the caller to dereference directly.
+// That is only correct while the whole access stays inside one 4 KiB
+// page: the next page has its own translation and is not physically
+// contiguous with the first.  Nothing in the interpreter requires
+// SP/BP to be aligned (a guest may `mov sp, 0x0FFF`), so a 2- or
+// 4-byte stack access at the top of a page can straddle two frames.
 //
-// When CR0.PG=0 this reduces to the old behaviour: translate is the identity
-// and the address is the low-memory location the real-mode stack lives in.
+// Callers therefore take the LINEAR address from here and perform the
+// access through SipiReadLinear* / SipiWriteLinear*, which split at
+// page boundaries and translate each page separately.  This also
+// removes the old start-address-only SipiTranslate + host-map check
+// from this helper; the linear helpers now do that per page.
+//
+// SipiResolveLinear still enforces the real-mode 64 KiB segment limit
+// for the whole access, so an out-of-segment stack reference is
+// rejected before any memory is touched.
 //
 STATIC
 EFI_STATUS
-SipiStackAddr (
-  IN  SIPI_REAL_MODE_STATE  *S,
-  IN  UINT16                 Seg,
-  IN  UINT32                 Offset,
-  IN  UINT32                 AccessSize,
-  IN  BOOLEAN                IsWrite,
-  OUT UINT64                *Physical
+SipiStackLinear (
+  IN  UINT16   Seg,
+  IN  UINT32   Offset,
+  IN  UINT32   AccessSize,
+  OUT UINT32  *Linear
   )
 {
-  UINT32  Linear;
-
-  if (EFI_ERROR (SipiResolveLinear (Seg, Offset, AccessSize, &Linear))) {
-    return EFI_DEVICE_ERROR;
-  }
-  if (EFI_ERROR (SipiTranslate (S, Linear, Physical))) {
-    DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] SIPI: stack access page walk failed at linear 0x%08x\n",
-            Linear));
-    return EFI_DEVICE_ERROR;
-  }
-  //
-  // The direction matters: the safety map allows reads from the BIOS ROM range
-  // but rejects writes there, because a write to ROM is dropped by hardware
-  // and would silently corrupt the guest's stack model.  Every stack push
-  // (CALL/RET frames, PUSH, PUSHA, ENTER, INT) passes IsWrite=TRUE; the pop
-  // paths pass FALSE.
-  //
-  if (!SipiIsHostAddrSafe (*Physical, AccessSize, IsWrite)) {
-    DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] SIPI: stack %a to unsafe host address 0x%lx\n",
-            IsWrite ? "write" : "read", *Physical));
+  if (EFI_ERROR (SipiResolveLinear (Seg, Offset, AccessSize, Linear))) {
     return EFI_DEVICE_ERROR;
   }
   return EFI_SUCCESS;
@@ -1407,6 +1563,7 @@ SipiRun (
 
   for (Count = 0; Count < SIPI_MAX_INSN; Count++) {
     UINT32  Pc;
+    UINT8   Fetch[16];
     UINT8   *B;
     UINT8   *OpB;          // points at the opcode byte (after prefixes)
     UINTN   PfxLen;        // number of prefix bytes consumed
@@ -1446,12 +1603,11 @@ SipiRun (
     // A trampoline that runs IP past 0xFFFF is malformed and must not
     // dereference host memory past the SIPI vector page.
     //
-    // When CR0.PG is set, translate the linear CS:IP through the
-    // guest page tables to get the physical address of the instruction
-    // stream.  The 16-byte fetch window stays within a single 4 KiB
-    // page for every supported opcode (the trampoline's instructions
-    // are aligned within their page), so a single translation of the
-    // start address is sufficient.
+    // The fetch window may cross a 4 KiB page boundary (nothing keeps
+    // CS:IP aligned), so it cannot be translated once and read
+    // contiguously: SipiReadLinearBlock splits it at the boundary and
+    // translates each page separately.  A page-table walk failure or an
+    // unsafe host address in either page aborts the interpreter.
     //
     if (EFI_ERROR (SipiResolveLinear (S->Cs, S->Eip, 16, &Pc))) {
       DEBUG ((DEBUG_WARN,
@@ -1459,29 +1615,13 @@ SipiRun (
               S->Cs, S->Eip));
       return EFI_DEVICE_ERROR;
     }
-    {
-      UINT64  PhysPc;
-      if (EFI_ERROR (SipiTranslate (S, Pc, &PhysPc))) {
-        DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] SIPI: CS:IP page-table walk failed at linear 0x%08x\n",
-                Pc));
-        return EFI_DEVICE_ERROR;
-      }
-      //
-      // E (Windows-critical): PhysPc is 64-bit and the guest page tables may
-      // map the trampoline above 4 GiB.  The old code truncated it back to
-      // UINT32 before dereferencing, so the fetch read whatever lived at the
-      // truncated address (and could walk off the host-safe map).  Keep the
-      // full address and verify the 16-byte fetch window is host-accessible.
-      //
-      if (!SipiIsHostAddrSafe (PhysPc, 16, FALSE)) {
-        DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] SIPI: CS:IP fetch at unsafe host address 0x%lx\n",
-                PhysPc));
-        return EFI_DEVICE_ERROR;
-      }
-      B = (UINT8 *)(UINTN)PhysPc;
+    if (EFI_ERROR (SipiReadLinearBlock (S, Pc, Fetch, sizeof (Fetch)))) {
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] SIPI: CS:IP fetch failed at %04x:%08x (linear 0x%08x)\n",
+              S->Cs, S->Eip, Pc));
+      return EFI_DEVICE_ERROR;
     }
+    B = Fetch;
     S->SegOverride = 0;   // H5 (v0.25.9): reset per-instruction
     while (PfxLen < 4) {
       UINT8  Pb = B[PfxLen];
@@ -1926,25 +2066,31 @@ SipiRun (
             }
             case 2: { // CALL near r/m
               UINT16  Sp = (UINT16)(S->Esp & 0xFFFFu);
-              UINT64  Phys;
+              UINT32  Lin;
               UINT32  Ret = S->Eip + (UINT32)(2 + PfxLen + NearConsumed);
               Sp -= (UINT16)(OpSize32 ? 4 : 2);
               S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-              if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, OpSize32?4u:2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-              if (OpSize32) *(UINT32 *)(UINTN)Phys = Ret;
-              else          *(UINT16 *)(UINTN)Phys = (UINT16)Ret;
+              if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, OpSize32?4u:2u, &Lin))) return EFI_DEVICE_ERROR;
+              if (OpSize32) {
+                if (EFI_ERROR (SipiWriteLinearDword (S, Lin, Ret))) return EFI_DEVICE_ERROR;
+              } else {
+                if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)Ret))) return EFI_DEVICE_ERROR;
+              }
               S->Eip = V;
               break;
             }
             case 4: S->Eip = V; break;  // JMP near r/m (no return pushed)
             case 6: { // PUSH r/m
               UINT16  Sp = (UINT16)(S->Esp & 0xFFFFu);
-              UINT64  Phys;
+              UINT32  Lin;
               Sp -= (UINT16)(OpSize32 ? 4 : 2);
               S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-              if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, OpSize32?4u:2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-              if (OpSize32) *(UINT32 *)(UINTN)Phys = V;
-              else          *(UINT16 *)(UINTN)Phys = (UINT16)V;
+              if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, OpSize32?4u:2u, &Lin))) return EFI_DEVICE_ERROR;
+              if (OpSize32) {
+                if (EFI_ERROR (SipiWriteLinearDword (S, Lin, V))) return EFI_DEVICE_ERROR;
+              } else {
+                if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)V))) return EFI_DEVICE_ERROR;
+              }
               break;
             }
           }
@@ -2147,17 +2293,17 @@ SipiRun (
         UINT8   Reg = (UINT8)(OpB[0] - 0x50);
         UINT32  Val = *SipiRegPtr (S, Reg);
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT64  Phys;
+        UINT32  Lin;
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                      OpSize32 ? 4u : 2u, TRUE, &Phys))) {
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp,
+                                        OpSize32 ? 4u : 2u, &Lin))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
-          *(UINT32 *)(UINTN)Phys = Val;
+          if (EFI_ERROR (SipiWriteLinearDword (S, Lin, Val))) return EFI_DEVICE_ERROR;
         } else {
-          *(UINT16 *)(UINTN)Phys = (UINT16)Val;
+          if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)Val))) return EFI_DEVICE_ERROR;
         }
         S->Eip += (UINT32)(1 + PfxLen);
         break;
@@ -2170,17 +2316,19 @@ SipiRun (
       case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
         UINT8   Reg = (UINT8)(OpB[0] - 0x58);
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT64  Phys;
+        UINT32  Lin;
         UINT32  Val;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                      OpSize32 ? 4u : 2u, FALSE, &Phys))) {
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp,
+                                        OpSize32 ? 4u : 2u, &Lin))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
-          Val = *(UINT32 *)(UINTN)Phys;
+          if (EFI_ERROR (SipiReadLinearDword (S, Lin, &Val))) return EFI_DEVICE_ERROR;
           Sp += 4;
         } else {
-          Val = (UINT32)*(UINT16 *)(UINTN)Phys;
+          UINT16 W16;
+          if (EFI_ERROR (SipiReadLinearWord (S, Lin, &W16))) return EFI_DEVICE_ERROR;
+          Val = (UINT32)W16;
           Sp += 2;
         }
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
@@ -2197,23 +2345,25 @@ SipiRun (
       //
       case 0x9C: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT64  Phys;
+        UINT32  Lin;
         Sp -= 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, TRUE, &Phys))) {
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) {
           return EFI_DEVICE_ERROR;
         }
-        *(UINT16 *)(UINTN)Phys = S->Flags;
+        if (EFI_ERROR (SipiWriteLinearWord (S, Lin, S->Flags))) return EFI_DEVICE_ERROR;
         S->Eip += (UINT32)(1 + PfxLen);
         break;
       }
       case 0x9D: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT64  Phys;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys))) {
+        UINT32  Lin;
+        UINT16  V;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) {
           return EFI_DEVICE_ERROR;
         }
-        S->Flags = *(UINT16 *)(UINTN)Phys;
+        if (EFI_ERROR (SipiReadLinearWord (S, Lin, &V))) return EFI_DEVICE_ERROR;
+        S->Flags = V;
         Sp += 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip += (UINT32)(1 + PfxLen);
@@ -2226,27 +2376,38 @@ SipiRun (
       //
       case 0xC3: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT64  Phys;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys))) {
+        UINT32  Lin;
+        UINT16  Ip;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) {
           return EFI_DEVICE_ERROR;
         }
-        S->Eip = (UINT32)*(UINT16 *)(UINTN)Phys;
+        if (EFI_ERROR (SipiReadLinearWord (S, Lin, &Ip))) {
+          return EFI_DEVICE_ERROR;
+        }
+        S->Eip = (UINT32)Ip;
         Sp += 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         break;   // Eip was set from the stack; do NOT advance
       }
       case 0xCB: {
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT64  PhysIp, PhysCs;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &PhysIp))) {
+        UINT32  LinIp, LinCs;
+        UINT16  Ip, Cs;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &LinIp))) {
           return EFI_DEVICE_ERROR;
         }
-        S->Eip = (UINT32)*(UINT16 *)(UINTN)PhysIp;
+        if (EFI_ERROR (SipiReadLinearWord (S, LinIp, &Ip))) {
+          return EFI_DEVICE_ERROR;
+        }
         Sp += 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &PhysCs))) {
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &LinCs))) {
           return EFI_DEVICE_ERROR;
         }
-        S->Cs = *(UINT16 *)(UINTN)PhysCs;
+        if (EFI_ERROR (SipiReadLinearWord (S, LinCs, &Cs))) {
+          return EFI_DEVICE_ERROR;
+        }
+        S->Eip = (UINT32)Ip;
+        S->Cs  = Cs;
         Sp += 2;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         break;
@@ -2833,7 +2994,7 @@ SipiRun (
         INT32   Rel = (INT32)(INT16)((UINT16)OpB[1] | ((UINT16)OpB[2] << 8));
         UINT32  Ret;
         UINT16  Sp;
-        UINT64  Phys;
+        UINT32  Lin;
         UINTN   InsnLen;
         if (OpSize32) {
           Rel = (INT32)((UINT32)OpB[1] | ((UINT32)OpB[2] << 8) |
@@ -2846,14 +3007,14 @@ SipiRun (
         Sp = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                      OpSize32 ? 4u : 2u, TRUE, &Phys))) {
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp,
+                                        OpSize32 ? 4u : 2u, &Lin))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
-          *(UINT32 *)(UINTN)Phys = Ret;
+          if (EFI_ERROR (SipiWriteLinearDword (S, Lin, Ret))) return EFI_DEVICE_ERROR;
         } else {
-          *(UINT16 *)(UINTN)Phys = (UINT16)Ret;
+          if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)Ret))) return EFI_DEVICE_ERROR;
         }
         S->Eip = (UINT32)((INT64)S->Eip + (INT64)(InsnLen + PfxLen) + Rel);
         break;
@@ -2861,14 +3022,17 @@ SipiRun (
 
       case 0xCF: {   // IRET - pop IP, CS, FLAGS (real-mode 16-bit form)
         UINT16  Sp   = (UINT16)(S->Esp & 0xFFFFu);
-        UINT64  Phys;
+        UINT32  Lin;
         UINT16  NewIp, NewCs, NewFlags;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys)))   return EFI_DEVICE_ERROR;
-        NewIp = *(UINT16 *)(UINTN)Phys;   Sp += 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys)))   return EFI_DEVICE_ERROR;
-        NewCs = *(UINT16 *)(UINTN)Phys;   Sp += 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, FALSE, &Phys)))   return EFI_DEVICE_ERROR;
-        NewFlags = *(UINT16 *)(UINTN)Phys; Sp += 2;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiReadLinearWord (S, Lin, &NewIp))) return EFI_DEVICE_ERROR;
+        Sp += 2;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiReadLinearWord (S, Lin, &NewCs))) return EFI_DEVICE_ERROR;
+        Sp += 2;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiReadLinearWord (S, Lin, &NewFlags))) return EFI_DEVICE_ERROR;
+        Sp += 2;
         S->Esp   = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip   = NewIp;
         S->Cs    = NewCs;
@@ -2879,11 +3043,14 @@ SipiRun (
       case 0xCD: {   // INT imm8 - push FLAGS, CS, IP; load from IVT
         UINT8   Vec = OpB[1];
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
-        UINT64  Phys;
+        UINT32  Lin;
         UINT32  Iv;
         UINT16  NewIp, NewCs;
         UINT32  RetIp;
-        // IVT entry at 0:vec*4 (4 bytes: IP16, CS16)
+        // IVT entry at 0:vec*4 (4 bytes: IP16, CS16).  An IVT entry is
+        // 4-byte aligned and each half is read as a separate word, so a
+        // page-spanning read is impossible here (physical memory is
+        // contiguous anyway).
         Iv = (UINT32)Vec * 4u;
         if (!SipiIsHostAddrSafe (Iv, 4, FALSE)) return EFI_DEVICE_ERROR;
         NewIp = *(UINT16 *)(UINTN)Iv;
@@ -2896,14 +3063,14 @@ SipiRun (
         RetIp = S->Eip + (UINT32)(2 + PfxLen);
         // Push FLAGS, CS, IP
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)Phys = S->Flags;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiWriteLinearWord (S, Lin, S->Flags))) return EFI_DEVICE_ERROR;
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)Phys = S->Cs;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiWriteLinearWord (S, Lin, S->Cs))) return EFI_DEVICE_ERROR;
         Sp -= 2; S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2u, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)Phys = (UINT16)RetIp;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2u, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)RetIp))) return EFI_DEVICE_ERROR;
         S->Flags &= ~FLG_IF;     // INT clears IF (real-mode int gate)
         S->Eip = NewIp;
         S->Cs  = NewCs;
@@ -3261,7 +3428,7 @@ SipiRun (
       case 0x6A: {
         UINT32  Val;
         UINT16  Sp;
-        UINT64  Phys;
+        UINT32  Lin;
         if (Op == 0x6A) {
           Val = (UINT32)(INT32)(INT8)OpB[1];
           S->Eip += (UINT32)(2 + PfxLen);
@@ -3276,14 +3443,14 @@ SipiRun (
         Sp  = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= (UINT16)(OpSize32 ? 4 : 2);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                      OpSize32 ? 4u : 2u, TRUE, &Phys))) {
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp,
+                                        OpSize32 ? 4u : 2u, &Lin))) {
           return EFI_DEVICE_ERROR;
         }
         if (OpSize32) {
-          *(UINT32 *)(UINTN)Phys = Val;
+          if (EFI_ERROR (SipiWriteLinearDword (S, Lin, Val))) return EFI_DEVICE_ERROR;
         } else {
-          *(UINT16 *)(UINTN)Phys = (UINT16)Val;
+          if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)Val))) return EFI_DEVICE_ERROR;
         }
         break;
       }
@@ -3546,10 +3713,10 @@ SipiRun (
       case 0xC8: {   /* enter imm16, imm8 (nesting level 0) */
         UINT16  Sp  = (UINT16)(S->Esp & 0xFFFFu);
         UINT16  Alloc = (UINT16)((UINT16)OpB[1] | ((UINT16)OpB[2] << 8));
-        UINT64  Phys;
+        UINT32  Lin;
         Sp -= 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)Phys = (UINT16)S->Ebp;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)S->Ebp))) return EFI_DEVICE_ERROR;
         S->Ebp = (S->Ebp & 0xFFFF0000u) | (UINT32)Sp;
         Sp = (UINT16)(Sp - Alloc);
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
@@ -3560,7 +3727,7 @@ SipiRun (
         UINT32  NewIp;
         UINT16  NewCs;
         UINT16  Sp;
-        UINT64  Phys;
+        UINT32  Lin;
         if (OpSize32) {
           NewIp = (UINT32)OpB[1] | ((UINT32)OpB[2] << 8) |
                   ((UINT32)OpB[3] << 16) | ((UINT32)OpB[4] << 24);
@@ -3573,11 +3740,11 @@ SipiRun (
         }
         Sp = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)Phys = S->Cs;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiWriteLinearWord (S, Lin, S->Cs))) return EFI_DEVICE_ERROR;
         Sp -= 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)Phys = (UINT16)S->Eip;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)S->Eip))) return EFI_DEVICE_ERROR;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Cs  = NewCs;
         S->Eip = NewIp;
@@ -3594,14 +3761,17 @@ SipiRun (
         Regs[0] = S->Eax; Regs[1] = S->Ecx; Regs[2] = S->Edx; Regs[3] = S->Ebx;
         Regs[4] = OrigSp; Regs[5] = S->Ebp; Regs[6] = S->Esi; Regs[7] = S->Edi;
         for (i = 0; i < 8; i++) {
-          UINT64 Phys;
+          UINT32 Lin;
           Sp -= (UINT16)(OpSize32 ? 4 : 2);
-          if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp,
-                                        OpSize32 ? 4u : 2u, TRUE, &Phys))) {
+          if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp,
+                                          OpSize32 ? 4u : 2u, &Lin))) {
             return EFI_DEVICE_ERROR;
           }
-          if (OpSize32) { *(UINT32 *)(UINTN)Phys = Regs[i]; }
-          else          { *(UINT16 *)(UINTN)Phys = (UINT16)Regs[i]; }
+          if (OpSize32) {
+            if (EFI_ERROR (SipiWriteLinearDword (S, Lin, Regs[i]))) return EFI_DEVICE_ERROR;
+          } else {
+            if (EFI_ERROR (SipiWriteLinearWord (S, Lin, (UINT16)Regs[i]))) return EFI_DEVICE_ERROR;
+          }
         }
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip += (UINT32)(1 + PfxLen);
@@ -3862,7 +4032,7 @@ SipiRun (
       case 0x06: case 0x0E: case 0x16: case 0x1E: {
         UINT16  Sel;
         UINT16  Sp;
-        UINT64  Phys;
+        UINT32  Lin;
         switch (Op) {
           case 0x06: Sel = S->Es; break;
           case 0x0E: Sel = S->Cs; break;
@@ -3871,8 +4041,8 @@ SipiRun (
         }
         Sp = (UINT16)(S->Esp & 0xFFFFu);
         Sp -= 2;
-        if (EFI_ERROR (SipiStackAddr (S, S->Ss, (UINT32)Sp, 2, TRUE, &Phys))) return EFI_DEVICE_ERROR;
-        *(UINT16 *)(UINTN)Phys = Sel;
+        if (EFI_ERROR (SipiStackLinear (S->Ss, (UINT32)Sp, 2, &Lin))) return EFI_DEVICE_ERROR;
+        if (EFI_ERROR (SipiWriteLinearWord (S, Lin, Sel))) return EFI_DEVICE_ERROR;
         S->Esp = (S->Esp & ~0xFFFFu) | (UINT32)Sp;
         S->Eip += (UINT32)(1 + PfxLen);
         break;
@@ -4931,7 +5101,6 @@ SipiRunSelfTestPaging (
   return EFI_SUCCESS;
 }
 
-
 //
 // ===========================================================================
 //  Public API
@@ -5235,6 +5404,8 @@ SipiReconstructTr (
   return EFI_SUCCESS;
 }
 
+#endif /* !SSE42HV_SIPI_VM86 - end of the software interpreter path */
+
 //
 // On success, the AP is now in VMX non-root running protected-mode
 // code; return ExitActionResume so the trampoline VMRESUMEs.  On
@@ -5447,12 +5618,14 @@ SipiEmulateAndLaunch (
   )
 {
   SIPI_REAL_MODE_STATE  S;
-  EFI_STATUS            Status;
   UINT32                StartPc;
-  SIPI_SEGMENT_CACHE    CsCache, DsCache, EsCache, SsCache, FsCache, GsCache;
   UINTN                 EntryControls, ExitControls;
+#if !SSE42HV_SIPI_VM86
+  EFI_STATUS            Status;
+  SIPI_SEGMENT_CACHE    CsCache, DsCache, EsCache, SsCache, FsCache, GsCache;
   UINT64                GuestCr0, GuestCr4;
   UINT64                Cr0Fixed0, Cr0Fixed1, Cr4Fixed0, Cr4Fixed1;
+#endif
 
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
     return ExitActionHalt;
@@ -5583,6 +5756,12 @@ SipiEmulateAndLaunch (
     return ExitActionResume;
   }
 #endif
+#if !SSE42HV_SIPI_VM86
+  //
+  // Software-interpreter path: only this configuration calls SipiRun.
+  // With SSE42HV_SIPI_VM86 == 1 the block above always returns, so none
+  // of the protected-mode construction below is reachable (and SipiRun
+  // is not even compiled).
   //
   Status = SipiRun (&S);
   if (EFI_ERROR (Status)) {
@@ -5785,4 +5964,5 @@ SipiEmulateAndLaunch (
           CpuIndex));
 
   return ExitActionResume;
+#endif /* !SSE42HV_SIPI_VM86 */
 }
