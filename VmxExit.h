@@ -106,6 +106,24 @@ VmxPrepareGuestEntryMode (
   );
 
 //
+// Bounded, always-printed trace of a guest execution-mode transition: the
+// deferred-CR3 / "PG=0 illusion" state machine, CR0/CR3/EFER writes.  A stale
+// or wrongly engaged mode is a three-way RIP/CS/CR3 inconsistency, so every
+// event records the whole triplet.  See the ring dump in HandleTripleFault.
+//
+//   Tag     what happened ("CR0w", "CR3s", "SPon", "SPof", "LMA", "LMAc",
+//           "EFER"; numeric in the ring dump)
+//   A/B/C   event-specific values (documented at each call site)
+//
+VOID
+VmxTraceModeEvent (
+  IN CONST CHAR8  *Tag,
+  IN UINT64        A,
+  IN UINT64        B,
+  IN UINT64        C
+  );
+
+//
 // Real-mode (VM86) interrupt frame.  The push and the IRET pop are exported so
 // the in-guest KAT can round-trip a frame through the exact code the VM86
 // emulation uses (SDM: [SP]=IP, [SP+2]=CS, [SP+4]=FLAGS).  See VmxExit.c.

@@ -18,6 +18,32 @@
 #define SSE42HV_SHADOW_PAGING  1   // real PG/PAE stay set; the read shadows carry the guest view
 
 //
+// DIAGNOSTIC (bounded): while the PG=0 illusion is armed, intercept #GP as well
+// as #UD.  A guest that runs a 32-bit unpaged stub from inside the illusion
+// still has its long-mode IDT loaded, so a #GP delivered there finds an invalid
+// gate and Bochs loops forever in interrupt() with no VM exit and no trace.
+// With this on, the first #GP leaves a full DumpExceptionFault record (bytes,
+// GPRs, segment/CR state) in the COM2 log.  It only changes behaviour inside
+// the illusion window.  It is what identified the Windows 11 25H2 boot
+// manager's 64->32-bit thunk fault; OFF in production because the guest's own
+// #GP delivery must not be intercepted.
+//
+#define SSE42HV_ILLUSION_GP_TRACE  0
+
+//
+// DIAGNOSTIC (bounded): single-step the guest for a few instructions when the
+// PG=0 illusion arms, using RFLAGS.TF + #DB interception.  Each traced
+// instruction is one VM exit that logs RIP + the instruction bytes, so a mode
+// switch that ends in a wild branch can be followed instruction by instruction
+// without the (30x slower) Bochs debugger.  Bounded per CPU, cleared
+// automatically when the budget is spent.  OFF in production: it costs a VM
+// exit per guest instruction while armed.
+//
+#define SSE42HV_STEP_TRACE  0
+#define SSE42HV_STEP_TRACE_COUNT  96
+
+
+//
 // Run a SIPI-initialised AP in virtual-8086 mode instead of interpreting its
 // 16-bit code.  A SIPI hands the AP an 8086 environment (CS:IP = vector<<12:0,
 // 64 KiB segments, DPL 3), which is exactly VM86; the CPU then executes the
@@ -632,6 +658,17 @@ VOID
 VmxSetGuestEfer (
   IN VMX_CPU_CONTEXT  *Ctx,
   IN UINT64            Efer
+  );
+
+//
+// Recompute the VM-entry MSR-load value for IA32_EFER from the shadow.  Must be
+// called whenever Ctx->ShadowPaging flips: while the PG=0 illusion is armed the
+// real CR0.PG is forced to 1, so the loadable EFER must not carry LME/LMA (the
+// processor fails the entry with reason 34 otherwise).
+//
+VOID
+VmxRefreshEferMsrList (
+  IN VMX_CPU_CONTEXT  *Ctx
   );
 
 //

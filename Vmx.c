@@ -35,6 +35,7 @@
 #define VMX_GDT_DATA_SEL  0x10
 #include "Emulator.h"   // gGuest / gGuestCurrent declarations
 #include "Msr.h"         // MsrBitmapSetup()
+#include "VmxExit.h"     // VmxTraceModeEvent()
 
 VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
 
@@ -1688,6 +1689,56 @@ VmxTeardownCpu (
 // ---------------------------------------------------------------------------
 
 /**
+  The EFER value the processor may actually load at VM entry.
+
+  The guest's architectural EFER (Ctx->GuestEfer) is not always loadable: while
+  the PG=0 illusion is armed the REAL CR0.PG is forced to 1, and loading
+  IA32_EFER with LME=1 (or LMA=1) while CR0.PG=1 is illegal - the processor
+  reports VM-entry failure reason 34 ("loading IA32_EFER with LME=1 while
+  paging is enabled").  The guest, meanwhile, believes paging is off and is
+  allowed to have LME=1 with LMA=0.
+
+  Measured on the Windows 11 25H2 boot manager's 64->32-bit thunk: it clears
+  CR0.PG with LME=1 still set (rip 0x6D0F93).  Loading the shadow verbatim made
+  the very next VM entry die with basic=34 (MsrLoading) at rip 0x6D0F96.
+
+  While the illusion is armed the hardware therefore loads LME=LMA=0 and the
+  guest keeps its own LME bit in the shadow (its RDMSR sees it).  The moment the
+  guest writes CR0.PG=1 the illusion ends, VmxSyncGuestLma derives LMA=1 from
+  the real CR0 and the loadable value becomes the guest's full EFER again.
+**/
+STATIC
+UINT64
+VmxEferForMsrLoad (
+  IN VMX_CPU_CONTEXT  *Ctx
+  )
+{
+  if (Ctx->ShadowPaging) {
+    return Ctx->GuestEfer & ~(UINT64)(EFER_LME | EFER_LMA);
+  }
+  return Ctx->GuestEfer;
+}
+
+/**
+  Refresh the VM-entry MSR-load list entry for EFER from the current shadow.
+
+  Needed whenever Ctx->ShadowPaging flips: the value to load changes even when
+  the guest's EFER does not.
+**/
+VOID
+VmxRefreshEferMsrList (
+  IN VMX_CPU_CONTEXT  *Ctx
+  )
+{
+  if ((Ctx == NULL) || (Ctx->MsrEntryLoad == NULL)) {
+    return;
+  }
+  Ctx->MsrEntryLoad[0].MsrIndex = (UINT32)MSR_IA32_EFER;
+  Ctx->MsrEntryLoad[0].Reserved = 0;
+  Ctx->MsrEntryLoad[0].MsrValue  = VmxEferForMsrLoad (Ctx);
+}
+
+/**
   Set the guest's EFER shadow and keep the VM-entry MSR-load list in step.
 
   Called by WRMSR emulation and by the SIPI path, i.e. every time the guest's
@@ -1705,11 +1756,7 @@ VmxSetGuestEfer (
 
   Ctx->GuestEfer = Efer;
 
-  if (Ctx->MsrEntryLoad != NULL) {
-    Ctx->MsrEntryLoad[0].MsrIndex = (UINT32)MSR_IA32_EFER;
-    Ctx->MsrEntryLoad[0].Reserved = 0;
-    Ctx->MsrEntryLoad[0].MsrValue = Efer;
-  }
+  VmxRefreshEferMsrList (Ctx);
 
   //
   // Best effort: on Penryn-class VMX this field does not exist and the write
@@ -1752,6 +1799,11 @@ VmxDeriveGuestLma (
 /**
   Bring the shadow's LMA bit back in line with CR0.PG & EFER.LME.  Ctx must be
   the current CPU's context (the CR0 comes from the current VMCS).
+
+  CR0.PG here is the paging the GUEST believes in, not the value the processor
+  loads: while the PG=0 illusion is armed the real CR0.PG is forced to 1 so the
+  VM entry stays legal, but architecturally the guest has turned paging OFF and
+  LMA must be 0.  See the derivation below.
 **/
 VOID
 VmxSyncGuestLma (
@@ -1759,56 +1811,71 @@ VmxSyncGuestLma (
   )
 {
   UINTN   Cr0;
+  UINTN   Cr0View;
   UINT64  Efer;
   UINT64  NewEfer;
 
   if (Ctx == NULL || VmxRead (VMCS_GUEST_CR0, &Cr0) != EFI_SUCCESS) {
     return;
   }
-  Efer    = Ctx->GuestEfer;
-  NewEfer = (Efer & ~(UINT64)EFER_LMA) | VmxDeriveGuestLma ((UINT64)Cr0, Efer);
+  Efer = Ctx->GuestEfer;
+  //
+  // LMA follows the paging mode the guest is in, not the forced real CR0.PG.
+  //
+  // Measured (Windows 11 25H2 boot manager, 2026-11-30): after bootmgfw loads
+  // its own page tables it switches to 32-bit working code with
+  //
+  //   rip=0x6D0F93  mov eax,0x10033 ; mov cr0,eax   (PE=1, PG=0)
+  //   rip=0x6D0FA3  wrmsr EFER = LME=0, NXE=1
+  //
+  // i.e. exactly the architectural "leave long mode" sequence (clear PG, then
+  // clear LME, then run unpaged).  The CR0 write arms the PG=0 illusion
+  // (ShadowPaging, real CR0.PG forced to 1, CR3 -> identity PAE tables,
+  // read-shadow PG=0).  Deriving LMA from the REAL CR0 then kept LMA=1 and the
+  // very same VmxPrepareGuestEntryMode/HandleCrAccess call committed the
+  // deferred CR3 (0x1AB000) and rewrote the read shadow to PG=1, ending the
+  // illusion before the guest ever ran an instruction of its unpaged code.  The
+  // guest then resumed in 32-bit *PAE* with its long-mode PML4 in CR3: RIP
+  // 0x6D0FA5 is not mapped by that table interpreted as a PAE PDPT, the #PF
+  // could not be delivered (bootmgr's IDT is for its own context) and the
+  // machine triple-faulted.
+  //
+  // With the guest-visible CR0 the sequence is coherent: clearing PG clears
+  // LMA, the deferred CR3 stays deferred, and the "unpaged" 32-bit code really
+  // runs on the identity tables (which map RAM 1:1) until the guest turns
+  // paging back on.
+  //
+  Cr0View = Cr0;
+  if (Ctx->ShadowPaging) {
+    Cr0View &= ~(UINTN)CR0_PG;
+  }
+  NewEfer = (Efer & ~(UINT64)EFER_LMA) | VmxDeriveGuestLma ((UINT64)Cr0View, Efer);
   if (NewEfer != Efer) {
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] LMA derived from CR0.PG=%u EFER.LME=%u: guest EFER 0x%lx -> 0x%lx\n",
-            (UINT32)((((UINT64)Cr0 & CR0_PG) != 0) ? 1 : 0),
+            "[Sse42Hv] LMA derived from CR0.PG=%u EFER.LME=%u (real PG=%u): "
+            "guest EFER 0x%lx -> 0x%lx\n",
+            (UINT32)((((UINT64)Cr0View & CR0_PG) != 0) ? 1 : 0),
             (UINT32)(((Efer & EFER_LME) != 0) ? 1 : 0),
+            (UINT32)((((UINT64)Cr0 & CR0_PG) != 0) ? 1 : 0),
             Efer, NewEfer));
     VmxSetGuestEfer (Ctx, NewEfer);
+    VmxTraceModeEvent ("LMA", Efer, NewEfer, (UINT64)Cr0View);
   }
 
   //
-  // Commit a CR3 that was deferred while the guest believed paging was OFF.
+  // NOTE: the deferred-CR3 commit that used to live here ("LMA set while shadow
+  // paging was on: deferred CR3 committed") is gone.  With the guest-visible
+  // paging derivation above it can no longer be the right place: the guest's
+  // CR0.PG=1 write IS the architectural commit point and it always traps -
+  // the processor compares the value being written with the CR0 READ SHADOW,
+  // not with the real CR0 (SDM Vol. 3C 25.6.2; Bochs implements exactly that in
+  // cpu/vmexit.cc VMexit_CR0_Write: `(mask & read_shadow) != (mask & val)`),
+  // and the shadow reports PG=0 while the illusion is armed.  HandleCrAccess'
+  // shadow-paging-OFF branch therefore installs ShadowCr3, and the
+  // VmxSyncGuestLma call that follows derives LMA=1 from the real CR0.  The
+  // old commit was a workaround for the wrong PG source and it is what broke
+  // the Windows 64->32-bit thunk.
   //
-  // With no Unrestricted Guest the real CR0.PG always stays 1, so a guest that
-  // clears PG (the Linux AP trampoline's `mov cr0, CR0_STATE & ~PG`) runs on the
-  // identity tables while believing it is unpaged (ShadowPaging).  Its next step
-  // is `mov cr3, trampoline_pgd`: a 4-level PML4 meant to be loaded while LMA is
-  // 0 and paging is off, and whose PDPTR interpretation fails the VM-entry check.
-  // HandleCrAccess therefore stores it in ShadowCr3 instead of loading it.
-  //
-  // The architectural order is LME (with PG=0) first, then PG=1; at the moment
-  // LMA becomes 1 the CR3 the guest programmed earlier must become live, and the
-  // CPU immediately starts walking it as a 4-level PML4.  Committing here -
-  // rather than waiting for the CR0.PG write, which does NOT trap because the
-  // real PG is already 1 and the guest's new CR0 matches it bit-for-bit - is
-  // what closes the PG=0 -> long-mode transition.  Without it the guest became
-  // IA-32e with the 32-bit identity PDPT still live and the next VM entry was
-  // rejected.
-  //
-  if ((NewEfer & EFER_LMA) != 0 && Ctx->ShadowPaging) {
-    if (Ctx->ShadowCr3 != 0) {
-      (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Ctx->ShadowCr3);
-    }
-    Ctx->ShadowPaging = FALSE;
-    //
-    // The guest's view is now long mode with paging on: make a later MOV-from-
-    // CR0 agree with the real state instead of still reporting PG=0.
-    //
-    (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, Cr0);
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] LMA set while shadow paging was on: deferred CR3=0x%lx "
-            "committed, PG=0 illusion ended\n", Ctx->ShadowCr3));
-  }
 }
 
 /**
@@ -1832,9 +1899,7 @@ VmxEnableEferMsrLists (
 
   HostEfer = AsmReadMsr64 (MSR_IA32_EFER);
 
-  Ctx->MsrEntryLoad[0].MsrIndex = (UINT32)MSR_IA32_EFER;
-  Ctx->MsrEntryLoad[0].Reserved = 0;
-  Ctx->MsrEntryLoad[0].MsrValue = Ctx->GuestEfer;
+  VmxRefreshEferMsrList (Ctx);
 
   Ctx->MsrExitLoad[0].MsrIndex = (UINT32)MSR_IA32_EFER;
   Ctx->MsrExitLoad[0].Reserved = 0;

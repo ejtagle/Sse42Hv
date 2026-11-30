@@ -2063,6 +2063,12 @@ HandleVm86Privileged (
               gVmxContext[SpCpu].ShadowCr3 = (UINT64)SpCr3;
             }
             gVmxContext[SpCpu].ShadowPaging = TRUE;
+            //
+            // The loadable EFER must lose LME/LMA now: the real CR0.PG is
+            // forced to 1 below, and the processor refuses to load LME=1 while
+            // paging is on (VM-entry failure reason 34).
+            //
+            VmxRefreshEferMsrList (&gVmxContext[SpCpu]);
             DEBUG ((DEBUG_INFO,
                     "[Sse42Hv] SIPI/VM86: shadow paging ON at the PE transition "
                     "(guest PG=0, real CR3=0x%lx stays identity)\n",
@@ -2075,6 +2081,7 @@ HandleVm86Privileged (
             if (gVmxContext[SpCpu].ShadowCr3 != 0) {
               (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxContext[SpCpu].ShadowCr3);
             }
+            VmxRefreshEferMsrList (&gVmxContext[SpCpu]);
             DEBUG ((DEBUG_INFO,
                     "[Sse42Hv] SIPI/VM86: shadow paging OFF, guest CR3=0x%lx "
                     "restored\n", gVmxContext[SpCpu].ShadowCr3));
@@ -2299,6 +2306,289 @@ VmxSampleRip (
   }
 }
 
+//
+// Execution-mode transition trace (deferred-CR3 / PG=0 illusion).
+//
+// Why this exists: the illusion's arming and disarming messages were
+// DEBUG_WARN, and this firmware's debug mask is 0x80400040
+// (INFO|VERBOSE|ERROR) - WARN is filtered out.  Measured consequence on the
+// Windows 11 25H2 boot: the log showed
+//   "LMA set while shadow paging was on: deferred CR3=0x1AB000 committed"
+// without ever showing the illusion being ARMED, so the condition that armed
+// it was invisible.  Every line below is DEBUG_ERROR (always printed) and
+// bounded; the per-CPU ring is dumped by HandleTripleFault so the sequence
+// that led to a fault survives the print budget.
+//
+// Tags, numeric in the ring dump:
+//   1 CR0w  guest `mov cr0`: A=requested CR0, B=previous CR0 read shadow, C=0
+//   2 CR3s  guest `mov cr3` while the illusion is on: A=new CR3, B=old saved
+//   3 CR3w  guest `mov cr3` with the illusion off: A=new, B=old live CR3
+//   4 SPon  illusion ARMED: A=requested CR0, B=saved CR3, C=identity CR3
+//   5 SPof  illusion DISARMED by a CR0.PG=1 write: A=CR3 restored
+//   6 LMA   EFER.LMA re-derived: A=old EFER, B=new EFER, C=real CR0
+//   7 LMAc  deferred CR3 COMMITTED at LMA set: A=new EFER, B=CR3, C=real CR0
+//   8 EFER  guest WRMSR IA32_EFER: A=value written, B=shadow before, C=after
+//
+#define SSE42HV_MODE_EVT_SLOTS   16
+#define SSE42HV_MODE_EVT_PRINTS  96
+
+typedef struct {
+  UINT32  Tag;
+  UINT32  Cpu;
+  UINT64  Rip;
+  UINT64  A;
+  UINT64  B;
+  UINT64  C;
+} SSE42HV_MODE_EVENT;
+
+STATIC SSE42HV_MODE_EVENT  mModeEvents[SSE42HV_MAX_VCPU][SSE42HV_MODE_EVT_SLOTS];
+STATIC UINT32              mModeEventNext[SSE42HV_MAX_VCPU];
+STATIC UINT32              mModeEventPrints;
+
+STATIC CONST CHAR8 *CONST mModeEventNames[] = {
+  "?", "CR0w", "CR3s", "CR3w", "SPon", "SPof", "LMA", "LMAc", "EFER"
+};
+
+VOID
+VmxTraceModeEvent (
+  IN CONST CHAR8  *Tag,
+  IN UINT64        A,
+  IN UINT64        B,
+  IN UINT64        C
+  )
+{
+  UINTN  Cpu;
+  UINTN  Slot;
+  UINT32 TagId;
+  UINTN  Cr0 = 0, Cr3 = 0, Rip = 0, CsBase = 0, Sh0 = 0, Sh4 = 0;
+
+  if (Tag == NULL) {
+    return;
+  }
+  TagId = 0;
+  for (Slot = 1; Slot <= 8; Slot++) {
+    if (AsciiStrCmp (Tag, mModeEventNames[Slot]) == 0) {
+      TagId = (UINT32)Slot;
+      break;
+    }
+  }
+  Cpu = VmxExitCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  Slot = mModeEventNext[Cpu];
+  mModeEventNext[Cpu] = (UINT32)((Slot + 1) % SSE42HV_MODE_EVT_SLOTS);
+  mModeEvents[Cpu][Slot].Tag = TagId;
+  mModeEvents[Cpu][Slot].Cpu = (UINT32)Cpu;
+  mModeEvents[Cpu][Slot].Rip = (UINT64)gGuestCurrent->OrigRip;
+  mModeEvents[Cpu][Slot].A   = A;
+  mModeEvents[Cpu][Slot].B   = B;
+  mModeEvents[Cpu][Slot].C   = C;
+
+  if (mModeEventPrints >= SSE42HV_MODE_EVT_PRINTS) {
+    return;
+  }
+  mModeEventPrints++;
+
+  (VOID)VmxRead (VMCS_GUEST_RIP, &Rip);
+  (VOID)VmxRead (VMCS_GUEST_CR0, &Cr0);
+  (VOID)VmxRead (VMCS_GUEST_CR3, &Cr3);
+  (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+  (VOID)VmxRead (VMCS_CR0_READ_SHADOW, &Sh0);
+  (VOID)VmxRead (VMCS_CR4_READ_SHADOW, &Sh4);
+  //
+  // While the illusion is armed the guest is a 32-bit unpaged stub that still
+  // has a long-mode IDT loaded: an undeliverable #GP there parks Bochs in a
+  // silent interrupt() loop.  Intercept it so DumpExceptionFault leaves a
+  // record.  Bounded: only inside the illusion, and never cleared here (the
+  // VM86 paths own their own arming/disarming).
+  //
+#if SSE42HV_ILLUSION_GP_TRACE
+  if (gVmxContext[Cpu].ShadowPaging) {
+    UINTN  SpBitmap = 0;
+    if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &SpBitmap) == EFI_SUCCESS &&
+        (SpBitmap & (UINTN)EXCEPTION_BITMAP_GP) == 0) {
+      (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                      (UINT32)(SpBitmap | (UINTN)EXCEPTION_BITMAP_GP));
+    }
+  }
+#endif
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] MODE %a cpu%lu rip=0x%lx csb=0x%lx cr0=0x%lx sh0=0x%lx "
+          "cr3=0x%lx sh3=0x%lx sp=%u efer=0x%lx a=0x%lx b=0x%lx c=0x%lx\n",
+          Tag, (UINT64)Cpu, (UINT64)Rip, (UINT64)CsBase, (UINT64)Cr0,
+          (UINT64)Sh0, (UINT64)Cr3, gVmxContext[Cpu].ShadowCr3,
+          (UINT32)(gVmxContext[Cpu].ShadowPaging ? 1 : 0),
+          gVmxContext[Cpu].GuestEfer, A, B, C));
+  (VOID)Sh4;
+}
+
+//
+// Dump the mode-event ring of every CPU (oldest first) plus the guest state the
+// processor will load.  Called from the triple-fault handler: this is the only
+// record of the sequence that produced an inconsistent RIP/CS/CR3.
+//
+STATIC
+VOID
+VmxDumpModeEvents (
+  VOID
+  )
+{
+  UINTN  Cpu;
+  UINTN  i;
+
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    for (i = 0; i < SSE42HV_MODE_EVT_SLOTS; i++) {
+      UINTN  Slot = (mModeEventNext[Cpu] + i) % SSE42HV_MODE_EVT_SLOTS;
+      SSE42HV_MODE_EVENT  *E = &mModeEvents[Cpu][Slot];
+
+      if (E->Tag == 0) {
+        continue;
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv]   ev%lu cpu%lu %a rip=0x%lx a=0x%lx b=0x%lx c=0x%lx\n",
+              (UINT64)i, (UINT64)Cpu, mModeEventNames[E->Tag], E->Rip,
+              E->A, E->B, E->C));
+    }
+  }
+}
+
+//
+// Instruction single-step tracer for the PG=0 illusion (diagnostic).
+//
+// RFLAGS.TF + #DB interception turns every guest instruction into a VM exit for
+// a bounded number of instructions, which is the only practical way to follow a
+// mode switch that ends in a wild branch: the Bochs debugger is ~30x slower and
+// a 4-minute boot would take hours.  Armed when the illusion arms, disarmed
+// automatically when the budget is spent.
+//
+#if SSE42HV_STEP_TRACE
+STATIC UINT32 mStepLeft[SSE42HV_MAX_VCPU];
+STATIC UINT32 mStepPrints;
+
+//
+// Physical-memory hex dump from VMX root.  Diagnostic only: the host runs on
+// its own identity page tables, so any RAM address below 4 GiB is valid here.
+//
+STATIC
+VOID
+VmxDiagDumpPhys (
+  IN UINT64  Addr,
+  IN UINTN   Length
+  )
+{
+  UINTN  i;
+  UINTN  j;
+
+  if (Addr + Length > 0x100000000ULL) {
+    return;
+  }
+  for (i = 0; i < Length; i += 16) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv]   mem 0x%lx:", Addr + i));
+    for (j = 0; j < 16 && i + j < Length; j++) {
+      DEBUG ((DEBUG_ERROR, " %02x",
+              (UINTN)*(volatile UINT8 *)(UINTN)(Addr + i + j)));
+    }
+    DEBUG ((DEBUG_ERROR, "\n"));
+  }
+}
+
+STATIC
+VOID
+VmxStepTraceArm (
+  IN UINT32  Count
+  )
+{
+  UINTN  Cpu = VmxExitCpuIndex ();
+  UINTN  Rfl = 0;
+  UINTN  Bitmap = 0;
+  UINTN  Cr0 = 0;
+  UINTN  Cr3 = 0;
+
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  mStepLeft[Cpu] = Count;
+  (VOID)VmxRead (VMCS_GUEST_CR0, &Cr0);
+  (VOID)VmxRead (VMCS_GUEST_CR3, &Cr3);
+  if (VmxRead (VMCS_GUEST_RFLAGS, &Rfl) == EFI_SUCCESS) {
+    Rfl |= BIT8;
+    (VOID)VmxWrite (VMCS_GUEST_RFLAGS, Rfl);
+    gGuestCurrent->OrigRflags |= BIT8;
+  }
+  if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP, (UINT32)(Bitmap | 2));   // #DB
+  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] STEP: %u instructions from rip=0x%lx cr0=0x%lx cr3=0x%lx "
+          "efer=0x%lx sp=%u\n", Count, (UINT64)gGuestCurrent->OrigRip,
+          (UINT64)Cr0, (UINT64)Cr3, gVmxContext[Cpu].GuestEfer,
+          (UINT32)(gVmxContext[Cpu].ShadowPaging ? 1 : 0)));
+  //
+  // Diagnostic context for the Windows boot manager's 64->32-bit thunk: the
+  // code around the PG=0 write, the stack it is about to pop a call target
+  // from, and the page the S3 park stub reserved (0x9F000).
+  //
+  VmxDiagDumpPhys (0x6D0F80, 96);
+  VmxDiagDumpPhys (0x6B3700, 96);
+  VmxDiagDumpPhys ((UINT64)gGuestCurrent->OrigRsp - 16, 64);
+  VmxDiagDumpPhys (0x9F000, 48);
+}
+
+//
+// Log one traced instruction and keep (or stop) single-stepping.  Returns TRUE
+// when the exit was consumed by the tracer.
+//
+STATIC
+BOOLEAN
+VmxStepTraceDb (
+  VOID
+  )
+{
+  UINTN  Cpu = VmxExitCpuIndex ();
+  UINTN  Rip = 0, Rfl = 0, Rsp = 0, CsBase = 0, Bitmap = 0;
+
+  if (Cpu >= SSE42HV_MAX_VCPU || mStepLeft[Cpu] == 0) {
+    return FALSE;
+  }
+  mStepLeft[Cpu]--;
+  (VOID)VmxRead (VMCS_GUEST_RIP, &Rip);
+  (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Rfl);
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
+  (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+  if (mStepPrints < 200) {
+    mStepPrints++;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] STEP%03lu rip=0x%lx csb=0x%lx rsp=0x%lx rfl=0x%lx "
+            "insn=%02x %02x %02x %02x %02x %02x %02x %02x "
+            "stk=%08x %08x %08x %08x\n",
+            (UINT64)(SSE42HV_STEP_TRACE_COUNT - mStepLeft[Cpu]),
+            (UINT64)Rip, (UINT64)CsBase, (UINT64)Rsp, (UINT64)Rfl,
+            (UINTN)gInsnBytes[Cpu][0], (UINTN)gInsnBytes[Cpu][1],
+            (UINTN)gInsnBytes[Cpu][2], (UINTN)gInsnBytes[Cpu][3],
+            (UINTN)gInsnBytes[Cpu][4], (UINTN)gInsnBytes[Cpu][5],
+            (UINTN)gInsnBytes[Cpu][6], (UINTN)gInsnBytes[Cpu][7],
+            (UINT32)*(volatile UINT32 *)(UINTN)Rsp,
+            (UINT32)*(volatile UINT32 *)(UINTN)(Rsp + 4),
+            (UINT32)*(volatile UINT32 *)(UINTN)(Rsp + 8),
+            (UINT32)*(volatile UINT32 *)(UINTN)(Rsp + 12)));
+  }
+  gGuestCurrent->OrigRip = (UINT64)Rip;
+  gGuestCurrent->OrigRsp = (UINT64)Rsp;
+  gGuestCurrent->OrigRflags = (UINT64)Rfl;
+  if (mStepLeft[Cpu] == 0) {
+    Rfl &= ~(UINTN)BIT8;
+    (VOID)VmxWrite (VMCS_GUEST_RFLAGS, Rfl);
+    gGuestCurrent->OrigRflags = (UINT64)Rfl;
+    if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+      (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP, (UINT32)(Bitmap & ~2));
+    }
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] STEP: budget spent, tracing off\n"));
+  }
+  return TRUE;
+}
+#endif   // SSE42HV_STEP_TRACE
+
 STATIC
 BOOLEAN
 GetGuestBytes (
@@ -2314,8 +2604,7 @@ GetGuestBytes (
   UINTN               Value;
   UINT32              LocalError;
 
-  *PfError = 0;
-  SetMem (Buffer, Length, 0);
+  *PfError = 0;  SetMem (Buffer, Length, 0);
   ZeroMem (&State, sizeof (State));
 
   if (EFI_ERROR (VmxRead (VMCS_GUEST_CR0, &Value))) {
@@ -2719,6 +3008,16 @@ HandleException (
   }
 
   Vector = VM_EXIT_INTR_VECTOR (ExitIntrInfo);
+
+#if SSE42HV_STEP_TRACE
+  //
+  // Single-step tracer: consume the #DB of a traced instruction without
+  // delivering it to the guest (the guest never asked for this one).
+  //
+  if (Vector == 1 && VmxStepTraceDb ()) {
+    return ExitActionResume;
+  }
+#endif
 
   //
   // #K: an NMI delivered to a SIPI-parked AP must not resume it at the stale
@@ -4031,6 +4330,8 @@ HandleTripleFault (
 {
   UINT64  Cr0 = 0, Cr3 = 0, Cr4 = 0;
   UINTN   CsBase = 0;
+  UINTN   CsSel = 0, CsAr = 0, VmcsRip = 0, Sh0 = 0;
+  UINTN   Fcpu = VmxExitCpuIndex ();
 
   VmxRead (VMCS_GUEST_CR0, &Cr0);
   VmxRead (VMCS_GUEST_CR3, &Cr3);
@@ -4041,6 +4342,36 @@ HandleTripleFault (
           "cr0=0x%lx cr3=0x%lx cr4=0x%lx\n",
           (UINT64)gGuestCurrent->OrigRip, (UINT64)gGuestCurrent->OrigRsp,
           Cr0, Cr3, Cr4));
+  //
+  // The VMCS RIP is the architectural one (the instruction the processor was
+  // executing when the last exception could not be delivered); the software
+  // shadow in gGuestCurrent is what every handler wrote back.  If the two
+  // disagree, a handler advanced RIP for an instruction the guest never
+  // retired - print both, always, and the CS the CPU really used.
+  //
+  (VOID)VmxRead (VMCS_GUEST_RIP, &VmcsRip);
+  (VOID)VmxRead (VMCS_GUEST_CS_SELECTOR, &CsSel);
+  (VOID)VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr);
+  (VOID)VmxRead (VMCS_CR0_READ_SHADOW, &Sh0);
+  (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv]   VMCS rip=0x%lx cs=%lx ar=%lx base=0x%lx sh0=0x%lx "
+          "sp=%u scr3=0x%lx cs.l/d=%u/%u\n",
+          (UINT64)VmcsRip, (UINT64)CsSel, (UINT64)CsAr, (UINT64)CsBase,
+          (UINT64)Sh0, (UINT32)(gVmxContext[Fcpu].ShadowPaging ? 1 : 0),
+          gVmxContext[Fcpu].ShadowCr3,
+          (UINT32)((CsAr >> 13) & 1), (UINT32)((CsAr >> 14) & 1)));
+  if (Fcpu < SSE42HV_MAX_VCPU) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv]   trampoline insn bytes @rip: %02x %02x %02x %02x "
+            "%02x %02x %02x %02x %02x %02x %02x %02x\n",
+            (UINTN)gInsnBytes[Fcpu][0], (UINTN)gInsnBytes[Fcpu][1],
+            (UINTN)gInsnBytes[Fcpu][2], (UINTN)gInsnBytes[Fcpu][3],
+            (UINTN)gInsnBytes[Fcpu][4], (UINTN)gInsnBytes[Fcpu][5],
+            (UINTN)gInsnBytes[Fcpu][6], (UINTN)gInsnBytes[Fcpu][7],
+            (UINTN)gInsnBytes[Fcpu][8], (UINTN)gInsnBytes[Fcpu][9],
+            (UINTN)gInsnBytes[Fcpu][10], (UINTN)gInsnBytes[Fcpu][11]));
+  }
   //
   // The faulting instruction is the only clue a triple fault leaves: its #GP
   // or #PF was never delivered (the guest's IDT may be a null one), so print
@@ -4066,7 +4397,32 @@ HandleTripleFault (
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv]   faulting insn @0x%lx: unreadable\n", Linear));
     }
+    //
+    // Same bytes straight out of physical memory: the guest's own page tables
+    // are exactly what is under suspicion here, so a paging-independent read
+    // of the identity-mapped low RAM says whether the code is there at all.
+    // The host runs on its own identity page tables in VMX root, so a physical
+    // address below 4 GiB is a valid host pointer in this rig.
+    //
+    if ((UINT64)CsBase + (UINT64)VmcsRip < 0x100000000ULL) {
+      volatile UINT8  *Phys = (volatile UINT8 *)(UINTN)((UINT64)CsBase + (UINT64)VmcsRip);
+      UINT8   Raw[16];
+      UINTN   i;
+
+      for (i = 0; i < sizeof (Raw); i++) {
+        Raw[i] = Phys[i];
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv]   phys @0x%lx: %02x %02x %02x %02x %02x %02x %02x "
+              "%02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+              (UINT64)CsBase + (UINT64)VmcsRip,
+              (UINTN)Raw[0], (UINTN)Raw[1], (UINTN)Raw[2], (UINTN)Raw[3],
+              (UINTN)Raw[4], (UINTN)Raw[5], (UINTN)Raw[6], (UINTN)Raw[7],
+              (UINTN)Raw[8], (UINTN)Raw[9], (UINTN)Raw[10], (UINTN)Raw[11],
+              (UINTN)Raw[12], (UINTN)Raw[13], (UINTN)Raw[14], (UINTN)Raw[15]));
+    }
   }
+  VmxDumpModeEvents ();
   DumpGuestStateOnEntryFailure (VmxExitReasonTripleFault);
   //
   // Contain the fault on an AP: a secondary CPU going down must not reset the
@@ -5237,12 +5593,14 @@ VmxLeaveWakeGuest (
                       (UINTN)((Ctx->S3WakePdpt32Phys != 0)
                                 ? Ctx->S3WakePdpt32Phys
                                 : gVmxHostBlock.Pdpt32Phys));
+      VmxRefreshEferMsrList (Ctx);
     }
   } else if (Ctx->ShadowPaging) {
     Ctx->ShadowPaging = FALSE;
     if (Ctx->ShadowCr3 != 0) {
       (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)Ctx->ShadowCr3);
     }
+    VmxRefreshEferMsrList (Ctx);
   }
 
   //
@@ -5507,6 +5865,7 @@ HandleCrAccess (
     if (AccessType == 0) {
       UINT64  NewCr0;
       UINT64  OldShadow0;
+      UINT64  PrevShadow0;
       UINT64  CurGuestCr0;
       // PE and PG belong to the GUEST: the SIPI path launches an AP in 32-bit
         // protected mode with paging off, and the guest's own 'mov cr0' that sets
@@ -5518,6 +5877,16 @@ HandleCrAccess (
       NewCr0 = X86GetGpr64 ((X86_GPR)SrcReg);
       if (VmxRead (VMCS_CR0_READ_SHADOW, &OldShadow0) != EFI_SUCCESS) {
         return ExitActionHalt;
+      }
+      PrevShadow0 = OldShadow0;
+      //
+      // A guest `mov cr0` that changes the PE or PG bit it can see is a mode
+      // transition: log the whole triplet (this is where the Windows boot's
+      // PG=0 / PG=1 writes show up).  Everything else about the CR0 path is
+      // routine and stays silent.
+      //
+      if (((PrevShadow0 ^ NewCr0) & (CR0_PE | BIT31)) != 0) {
+        VmxTraceModeEvent ("CR0w", NewCr0, PrevShadow0, 0);
       }
       //
       // K2 (v0.25.10 fix): the prior code updated ONLY the read shadow.
@@ -5622,25 +5991,42 @@ HandleCrAccess (
             if ((NewCr0 & BIT31) == 0 && !gVmxContext[SpCpu].ShadowPaging) {
               UINTN   SpCr3 = 0;
               UINT64  SpCr4 = 0;
+              UINTN   SpIdent = 0;
               if (VmxRead (VMCS_GUEST_CR3, &SpCr3) == EFI_SUCCESS) {
                 gVmxContext[SpCpu].ShadowCr3 = (UINT64)SpCr3;
               }
               gVmxContext[SpCpu].ShadowPaging = TRUE;
-              VmxWrite (VMCS_GUEST_CR3, gVmxHostBlock.Pdpt32Phys != 0 ? gVmxHostBlock.Pdpt32Phys : gVmxHostBlock.Pml4Phys);
+              SpIdent = (gVmxHostBlock.Pdpt32Phys != 0) ? gVmxHostBlock.Pdpt32Phys
+                                                        : gVmxHostBlock.Pml4Phys;
+              VmxWrite (VMCS_GUEST_CR3, SpIdent);
               if (VmxRead (VMCS_GUEST_CR4, &SpCr4) == EFI_SUCCESS) {
                 VmxWrite (VMCS_GUEST_CR4, SpCr4 | BIT5);
               }
-              DEBUG ((DEBUG_WARN,
-                      "[Sse42Hv] shadow paging ON: guest PG=0, CR3 -> identity, saved CR3=0x%lx\n",
-                      gVmxContext[SpCpu].ShadowCr3));
+              VmxRefreshEferMsrList (&gVmxContext[SpCpu]);
+              //
+              // The moment the "PG=0 illusion" arms.  It used to be a
+              // DEBUG_WARN line, which this firmware's debug mask filters
+              // out, so the WinPE log showed the deferred CR3 being
+              // committed with no record of the illusion ever being armed.
+              //
+              VmxTraceModeEvent ("SPon", NewCr0,
+                                 gVmxContext[SpCpu].ShadowCr3, (UINT64)SpIdent);
+#if SSE42HV_STEP_TRACE
+              //
+              // Diagnostic: follow the guest's first instructions in the
+              // illusion - this is exactly the mode switch that ends in a wild
+              // branch on the Windows boot path.
+              //
+              VmxStepTraceArm (SSE42HV_STEP_TRACE_COUNT);
+#endif
             } else if ((NewCr0 & BIT31) != 0 && gVmxContext[SpCpu].ShadowPaging) {
               gVmxContext[SpCpu].ShadowPaging = FALSE;
               if (gVmxContext[SpCpu].ShadowCr3 != 0) {
                 VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxContext[SpCpu].ShadowCr3);
               }
-              DEBUG ((DEBUG_WARN,
-                      "[Sse42Hv] shadow paging OFF: guest CR3=0x%lx restored\n",
-                      gVmxContext[SpCpu].ShadowCr3));
+              VmxRefreshEferMsrList (&gVmxContext[SpCpu]);
+              VmxTraceModeEvent ("SPof", NewCr0,
+                                 gVmxContext[SpCpu].ShadowCr3, 0);
             }
           }
         }
@@ -5740,9 +6126,21 @@ HandleCrAccess (
         // when the guest re-enables PG, instead of clobbering the identity
         // CR3 the PG=0 illusion depends on.
         //
-        gVmxContext[SpCpu].ShadowCr3 = (UINT64)NewCr3;
-      } else if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, NewCr3))) {
-        return ExitActionHalt;
+        {
+          UINT64  PrevSaved = gVmxContext[SpCpu].ShadowCr3;
+          gVmxContext[SpCpu].ShadowCr3 = (UINT64)NewCr3;
+          VmxTraceModeEvent ("CR3s", (UINT64)NewCr3, PrevSaved, 0);
+        }
+      } else {
+        UINTN  OldLive = 0;
+        BOOLEAN HaveOld = (VmxRead (VMCS_GUEST_CR3, &OldLive) == EFI_SUCCESS);
+        if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, NewCr3))) {
+          return ExitActionHalt;
+        }
+        if (!HaveOld || (UINTN)OldLive != NewCr3) {
+          VmxTraceModeEvent ("CR3w", (UINT64)NewCr3,
+                             HaveOld ? (UINT64)OldLive : 0xFFFFFFFFFFFFFFFFULL, 0);
+        }
       }
     } else {
       UINTN  Cur = 0;
@@ -6572,6 +6970,15 @@ VmxPrepareGuestEntryMode (
     // rejected by the processor.
     //
     VmxSyncGuestLma (&gVmxContext[CpuIdx]);
+
+    //
+    // Cheap invariant: the VM-entry MSR-load value for IA32_EFER must be the
+    // loadable form of the shadow (no LME/LMA while the PG=0 illusion forces
+    // CR0.PG=1), or the processor fails this entry with reason 34.  Every path
+    // that flips ShadowPaging refreshes it; doing it here as well makes a
+    // missed path a no-op instead of a dead machine.
+    //
+    VmxRefreshEferMsrList (&gVmxContext[CpuIdx]);
 
     Status = VmxRead (VMCS_CTRL_ENTRY, &EntryControls);
     if (EFI_ERROR (Status)) {

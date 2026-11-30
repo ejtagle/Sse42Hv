@@ -652,6 +652,8 @@ MsrWriteGuestShadow (
     // does nothing on the real target.  VmxSetGuestEfer updates the shadow,
     // the list entry and (best effort) the VMCS field.
     //
+    UINT64  OldEfer = Ctx->GuestEfer;
+
     VmxSetGuestEfer (Ctx, Value);
     //
     // WRMSR cannot set EFER.LMA (it is read-only): the architectural value is
@@ -661,6 +663,12 @@ MsrWriteGuestShadow (
     // PG is already on must end up with LMA=1, not 0).
     //
     VmxSyncGuestLma (Ctx);
+    //
+    // EFER writes are rare (they only happen at a mode transition), and this
+    // is where the Windows boot's LME=1 / LME=0 pair was observed, so trace
+    // the value and the shadow's reaction with the full triplet.
+    //
+    VmxTraceModeEvent ("EFER", Value, OldEfer, Ctx->GuestEfer);
   }
   //
   // C7: the MSRs below have no VMCS guest-state field, so the shadow is
