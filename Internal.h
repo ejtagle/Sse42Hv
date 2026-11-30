@@ -627,11 +627,28 @@ AsmVmfunc (
   );
 
 //
-// AsmVmxLaunchTrampoline: capture caller's RIP/RSP/RFLAGS and pass
-// them to VmxLaunchGuestForCpu as SysV ABI register arguments
-// (rdi=CpuIndex, rsi=GuestRip, rdx=GuestRsp, rcx=GuestRflags).
-// On a successful VMLAUNCH this does not return.  Implemented in
-// VmxAsm.S.  CpuIndex is passed in RDI per the SysV ABI.
+// AsmVmxLaunchTrampoline: capture caller's RIP/RSP/RFLAGS and pass them to
+// VmxLaunchGuestForCpu(CpuIndex, GuestRip, GuestRsp, GuestRflags).  On a
+// successful VMLAUNCH this does not return.
+//
+// C ABI: this prototype deliberately has NO EFIAPI, so each caller uses the
+// compiler's *default* integer calling convention and the build selects the
+// matching assembly variant:
+//   * MS x64 (rcx, rdx, r8, r9) - VmxAsm_ms.S.  Its guard is true when the
+//     toolchain targets Windows/COFF (_WIN32 / _MSC_VER / __MINGW32__ /
+//     _M_X64 / _M_AMD64); this is the driver's CLANGPDB build, and CpuIndex
+//     therefore arrives in RCX.
+//   * SysV AMD64 (rdi, rsi, rdx, rcx) - VmxAsm_sysv.S, compiled otherwise,
+//     with CpuIndex in RDI.
+// Both .S files are listed in the INF and each carries the complementary
+// guard, so exactly one emits symbols.  See docs/ASM_ABI.md.
+//
+// Do NOT add EFIAPI here.  On a SysV build EFIAPI forces ms_abi (CpuIndex in
+// rcx) while VmxAsm_sysv.S reads rdi - exactly the v0.22.2 mismatch that made
+// every launch fail.  (On the CLANGPDB/MS build EFIAPI happens to be ms_abi
+// too, so it would be a no-op there and conceal the problem.)  EFIAPI is only
+// correct for helpers whose callee is EFIAPI on every ABI, e.g. the ones
+// called from VmxExitAsm.S.
 //
 // NOTE: the captured values used to flow through the gLaunchRip /
 // gLaunchRsp / gLaunchRflags BSS arrays, but the `movabs $sym`
@@ -641,20 +658,6 @@ AsmVmfunc (
 // address and VmxLaunchGuestForCpu saw CpuIndex=garbage.  Passing
 // them as register args removes every absolute reference from the
 // launch path.
-//
-// NOTE: NO EFIAPI on this prototype.  Every other Asm* wrapper in
-// this file (AsmVmxon, AsmVmptrld, AsmVmclear, AsmVmread, AsmVmwrite,
-// AsmVmlaunch) is also declared without EFIAPI - they're implemented
-// in VmxAsm.S using the SysV ABI (rdi/rsi/rdx/rcx/r8/r9 register
-// order, RSP%16 == 8 at entry, RAX return).  EFIAPI on X64 GCC maps
-// to __attribute__((ms_abi)), which uses the Microsoft x64 calling
-// convention (rcx/rdx/r8/r9, RSP%16 == 8 at entry, shadow space);
-// since the asm doesn't follow MS ABI, the prototype must not
-// promise it.  Mismatched ABI here was the v0.22.2 root cause:
-// the caller (built as EFIAPI) put CpuIndex in RCX; the trampoline
-// (built as SysV) read it from RDI - so RDI held garbage and
-// VmxLaunchGuestForCpu returned EFI_INVALID_PARAMETER on every
-// launch, defeating the BSP's entry into VMX non-root mode.
 //
 EFI_STATUS
 AsmVmxLaunchTrampoline (
