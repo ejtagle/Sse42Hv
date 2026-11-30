@@ -2454,22 +2454,12 @@ VmxDumpModeEvents (
 }
 
 //
-// Instruction single-step tracer for the PG=0 illusion (diagnostic).
-//
-// RFLAGS.TF + #DB interception turns every guest instruction into a VM exit for
-// a bounded number of instructions, which is the only practical way to follow a
-// mode switch that ends in a wild branch: the Bochs debugger is ~30x slower and
-// a 4-minute boot would take hours.  Armed when the illusion arms, disarmed
-// automatically when the budget is spent.
-//
-#if SSE42HV_STEP_TRACE
-STATIC UINT32 mStepLeft[SSE42HV_MAX_VCPU];
-STATIC UINT32 mStepPrints;
-
-//
 // Physical-memory hex dump from VMX root.  Diagnostic only: the host runs on
 // its own identity page tables, so any RAM address below 4 GiB is valid here.
+// Only compiled when a diagnostic that uses it is enabled (an unused STATIC
+// function is a build warning).
 //
+#if SSE42HV_STEP_TRACE || SSE42HV_WINPE_THUNK_SRC
 STATIC
 VOID
 VmxDiagDumpPhys (
@@ -2492,6 +2482,153 @@ VmxDiagDumpPhys (
     DEBUG ((DEBUG_ERROR, "\n"));
   }
 }
+#endif
+
+//
+// Bounded stack trace for the 64<->32-bit mode-switch window (the deferred-CR3 /
+// PG=0 illusion).  Always compiled (DEBUG_ERROR, so the firmware's 0x80400040
+// mask does not filter it) but bounded: a handful of lines per CPU.
+//
+// Why: the Windows 11 25H2 boot manager's thunk does
+//     push rax / push rdx / push rcx ... pop rax / call rax
+// so the call target is the guest's RCX *as pushed*, and a null target there
+// was misread for a round as a lost stack slot.  Printing RSP plus the four
+// dwords at RSP at the CR0 write (the instruction after the pushes) and again
+// at the EFER write (the instruction before the pop) makes the two hypotheses
+// distinguishable at a glance:
+//   * same RSP and same contents, and the saved RAX/RDX match the values the
+//     caller just materialised -> the guest itself pushed that RCX;
+//   * RSP or contents differ -> our exit handling moved/lost the frame.
+// The physical read is only taken while the illusion is ARMED, because that is
+// exactly when the guest runs on our 1:1 identity tables (so RSP is a valid
+// physical address).  Outside that window this prints the registers only.
+//
+#define SSE42HV_SPSTK_PRINTS  8
+
+STATIC UINT32 mSpStkPrints;
+
+VOID
+VmxTraceIllusionStack (
+  IN CONST CHAR8  *Tag
+  )
+{
+  UINTN   Cpu;
+  UINTN   Rip = 0;
+  UINTN   Rsp = 0;
+  UINTN   CsAr = 0;
+  UINT32  Stk[4];
+  UINTN   i;
+
+  if (Tag == NULL) {
+    return;
+  }
+  Cpu = VmxExitCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU || mSpStkPrints >= SSE42HV_SPSTK_PRINTS) {
+    return;
+  }
+  if (VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr) != EFI_SUCCESS) {
+    return;
+  }
+  //
+  // Only 16/32-bit compatibility contexts are interesting here: a long-mode
+  // guest (CS.L=1) is not a mode-switch thunk.
+  //
+  if (((CsAr >> 13) & 1) != 0) {
+    return;
+  }
+  (VOID)VmxRead (VMCS_GUEST_RIP, &Rip);
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
+  ZeroMem (Stk, sizeof (Stk));
+  if (gVmxContext[Cpu].ShadowPaging && Rsp < 0x80000000ULL) {
+    for (i = 0; i < 4; i++) {
+      Stk[i] = *(volatile UINT32 *)(UINTN)(Rsp + i * 4);
+    }
+  }
+  mSpStkPrints++;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] SPSTK %a cpu%lu rip=0x%lx rsp=0x%lx rax=0x%lx rcx=0x%lx "
+          "rdx=0x%lx sp=%u stk=%08x %08x %08x %08x\n",
+          Tag, (UINT64)Cpu, (UINT64)Rip, (UINT64)Rsp,
+          gGuestCurrent->Rax, gGuestCurrent->Rcx, gGuestCurrent->Rdx,
+          (UINT32)(gVmxContext[Cpu].ShadowPaging ? 1 : 0),
+          Stk[0], Stk[1], Stk[2], Stk[3]));
+}
+
+#if SSE42HV_WINPE_THUNK_SRC
+//
+// RIG-SPECIFIC DIAGNOSTIC (Windows 11 25H2 WinPE): where the thunk's null call
+// target comes from.  When this boot manager calls its 64->32-bit BIOS thunk it
+// loads the 32-bit function pointer from a global (winload.exe+0x15C71E:
+// `mov rbx,[rip+0x7ff43]` = the thunk entry) and passes the BIOS-call gate in
+// RCX, which it read as `mov ecx,[rax]` with rax = *(winload.exe+0x1DC670).
+// The three globals and both code sites are dumped once, so the null is visible
+// at its source instead of only at the pop.
+//
+// The image is winload.exe loaded at 0x557000 (four independent RVA matches:
+// thunk 0x179F88, helper 0x15C704, its continuation 0x15C72F, caller 0x2FD98).
+// Re-derive the base for another image/run from those offsets.
+//
+#define SSE42HV_WINPE_THUNK_BASE  0x557000ULL
+#define SSE42HV_WINPE_RVA_GLOBALS 0x1DC668ULL   // thunk / gate ptr / block ptr
+#define SSE42HV_WINPE_RVA_HELPER  0x15C700ULL
+#define SSE42HV_WINPE_RVA_CALLER  0x2FC80ULL
+
+STATIC UINT32 mWinpeSrcPrints;
+
+STATIC
+VOID
+VmxTraceWinpeThunkSource (
+  VOID
+  )
+{
+  UINT64  Base;
+  UINT64  Gate;
+
+  if (mWinpeSrcPrints != 0) {
+    return;
+  }
+  mWinpeSrcPrints++;
+  Base = SSE42HV_WINPE_THUNK_BASE;
+  Gate = 0;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] WPSRC winload.exe base=0x%lx globals=0x%lx helper=0x%lx "
+          "caller=0x%lx\n",
+          Base, Base + SSE42HV_WINPE_RVA_GLOBALS,
+          Base + SSE42HV_WINPE_RVA_HELPER, Base + SSE42HV_WINPE_RVA_CALLER));
+  //
+  // 0x1DC668 = &thunk entry, 0x1DC670 = BIOS-call gate pointer (the value the
+  // caller loads into RCX indirectly), 0x1DC678 = the boot-manager block it was
+  // taken from.
+  //
+  VmxDiagDumpPhys (Base + SSE42HV_WINPE_RVA_GLOBALS, 32);
+  Gate = *(volatile UINT64 *)(UINTN)(Base + SSE42HV_WINPE_RVA_GLOBALS + 8);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] WPSRC gate=0x%lx", Gate));
+  if (Gate != 0 && Gate + 16 < 0x100000000ULL) {
+    DEBUG ((DEBUG_ERROR, " *(u32)gate=0x%08x\n",
+            (UINT32)*(volatile UINT32 *)(UINTN)Gate));
+    VmxDiagDumpPhys (Gate, 16);
+  } else {
+    DEBUG ((DEBUG_ERROR, " (null: linear 0 is mapped and zeroed in this guest, "
+            "so the dereference reads 0 instead of faulting)\n"));
+    VmxDiagDumpPhys (0, 16);
+  }
+  VmxDiagDumpPhys (Base + SSE42HV_WINPE_RVA_HELPER, 48);
+  VmxDiagDumpPhys (Base + SSE42HV_WINPE_RVA_CALLER, 32);
+}
+#endif   // SSE42HV_WINPE_THUNK_SRC
+
+//
+// Instruction single-step tracer for the PG=0 illusion (diagnostic).
+//
+// RFLAGS.TF + #DB interception turns every guest instruction into a VM exit for
+// a bounded number of instructions, which is the only practical way to follow
+// a mode switch that ends in a wild branch: the Bochs debugger is ~30x slower
+// and a 4-minute boot would take hours.  Armed when the illusion arms, disarmed
+// automatically when the budget is spent.
+//
+#if SSE42HV_STEP_TRACE
+STATIC UINT32 mStepLeft[SSE42HV_MAX_VCPU];
+STATIC UINT32 mStepPrints;
 
 STATIC
 VOID
@@ -6011,6 +6148,19 @@ HandleCrAccess (
               //
               VmxTraceModeEvent ("SPon", NewCr0,
                                  gVmxContext[SpCpu].ShadowCr3, (UINT64)SpIdent);
+              //
+              // The guest has already executed the thunk's pushes (they precede
+              // the CR0 write), so this prints RSP and the slot the matching
+              // pop will consume.  Bounded; see VmxTraceIllusionStack().
+              //
+              VmxTraceIllusionStack ("PUSH");
+#if SSE42HV_WINPE_THUNK_SRC
+              //
+              // Rig-specific: where the value the thunk is about to call comes
+              // from (null BIOS-call gate in the Windows OS loader).  One-shot.
+              //
+              VmxTraceWinpeThunkSource ();
+#endif
 #if SSE42HV_STEP_TRACE
               //
               // Diagnostic: follow the guest's first instructions in the

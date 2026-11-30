@@ -42,6 +42,18 @@
 #define SSE42HV_STEP_TRACE  0
 #define SSE42HV_STEP_TRACE_COUNT  96
 
+//
+// RIG-SPECIFIC DIAGNOSTIC (bounded, one shot): dump the source of the Windows
+// OS loader's BIOS-call gate - the three winload.exe globals that feed the
+// 64->32-bit thunk's RCX, plus the helper and its caller.  It exists because
+// WinPE's boot manager was observed calling the thunk with RCX=0; with this on,
+// the null is visible at the global that produced it and not only at the pop.
+// Addresses are relative to the image's load base (0x557000 on the WinPE rig;
+// see SSE42HV_WINPE_THUNK_BASE in VmxExit.c).  OFF in production: the constants
+// are meaningless for any other guest.
+//
+#define SSE42HV_WINPE_THUNK_SRC  0
+
 
 //
 // Run a SIPI-initialised AP in virtual-8086 mode instead of interpreting its

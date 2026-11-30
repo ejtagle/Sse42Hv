@@ -124,6 +124,19 @@ VmxTraceModeEvent (
   );
 
 //
+// Bounded stack trace for a 16/32-bit context inside the PG=0 illusion: RSP
+// plus the four dwords at RSP, taken at the CR0 write (after a thunk's pushes)
+// and at the EFER write (before its `pop rax / call rax`).  Answers "did the
+// guest push this value, or did our exit handling move the frame?" without a
+// 237 MB trace.  DEBUG_ERROR (this firmware's mask filters DEBUG_WARN) and
+// capped at SSE42HV_SPSTK_PRINTS lines.  Tag is a short literal ("PUSH"/"POP").
+//
+VOID
+VmxTraceIllusionStack (
+  IN CONST CHAR8  *Tag
+  );
+
+//
 // Real-mode (VM86) interrupt frame.  The push and the IRET pop are exported so
 // the in-guest KAT can round-trip a frame through the exact code the VM86
 // emulation uses (SDM: [SP]=IP, [SP+2]=CS, [SP+4]=FLAGS).  See VmxExit.c.

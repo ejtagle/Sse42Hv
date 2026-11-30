@@ -669,6 +669,15 @@ MsrWriteGuestShadow (
     // the value and the shadow's reaction with the full triplet.
     //
     VmxTraceModeEvent ("EFER", Value, OldEfer, Ctx->GuestEfer);
+    //
+    // While the PG=0 illusion is armed this WRMSR is the instruction pair just
+    // before the 64->32-bit thunk's `pop rax / call rax`.  Print the stack again
+    // so the push and the pop can be compared directly (bounded; see
+    // VmxTraceIllusionStack).
+    //
+    if (Ctx->ShadowPaging) {
+      VmxTraceIllusionStack ("POP");
+    }
   }
   //
   // C7: the MSRs below have no VMCS guest-state field, so the shadow is
