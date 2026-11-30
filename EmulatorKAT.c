@@ -1306,6 +1306,119 @@ KatXsavePartialBoth (
   KAT_PASS (XSAVE_PARTIAL_BOTH);
 }
 
+//
+// x2APIC self-IPI (IA32_X2APIC_SELF_IPI, MSR 0x83F).  The old handler wrote
+// the physical ICR low word directly, bypassing both the destination decode
+// and the delivery-status poll; hardware silently drops an ICR write made
+// while the previous delivery is still busy, which deadlocks Windows' frequent
+// DISPATCH_LEVEL/APC_LEVEL self-IPIs.  These two KATs pin the two halves of
+// the single-source fix: the self shorthand decodes to exactly the sender, and
+// the 0x83F write really goes through that decoder instead of straight to the
+// ICR.
+//
+#define KAT_X2APIC_SELF_IPI_MSR      0x83Fu
+#define KAT_XAPIC_ICR_SELF_SHORTHAND 0x00040000u
+
+STATIC
+VOID
+KatApicSelfIpiDecode (
+  VOID
+  )
+{
+  UINT64   Mask = 0;
+  UINT64   OtherMask = 0;
+  UINTN    Count;
+  UINTN    OtherCount;
+  UINT32   SavedApicId;
+  BOOLEAN  SavedPresent;
+  UINT64   SelfIpi;
+  CONST UINTN Tester = 1;
+
+  KAT_BEGIN ();
+  SelfIpi = KAT_XAPIC_ICR_SELF_SHORTHAND | 0x2Fu;   // fixed, vector 0x2F
+
+  //
+  // The decoder is the single destination authority for both the ICR MSR and
+  // the self-IPI MSR.  Give an unused slot an identity and make it present so
+  // the self shorthand can be evaluated without the running CPU being involved.
+  //
+  SavedApicId = gVmxContext[Tester].ApicId;
+  SavedPresent = gVmxContext[Tester].Present;
+  gVmxContext[Tester].ApicId = 0x11;
+  gVmxContext[Tester].Present = TRUE;
+  Count = ApicIcrTargetMask (SelfIpi, Tester, &Mask);
+  OtherCount = ApicIcrTargetMask (SelfIpi, 0, &OtherMask);
+  gVmxContext[Tester].ApicId = SavedApicId;
+  gVmxContext[Tester].Present = SavedPresent;
+
+  if (Count != 1 || Mask != ((UINT64)1 << Tester) ||
+      OtherCount != 0 || OtherMask != 0) {
+    KAT_FAIL (APIC_SELF_IPI_DECODE,
+              "self shorthand count=%lu mask=0x%lx other=%lu/0x%lx",
+              (UINT64)Count, Mask, (UINT64)OtherCount, OtherMask);
+    return;
+  }
+  KAT_PASS (APIC_SELF_IPI_DECODE);
+}
+
+STATIC
+VOID
+KatApicSelfIpiRoutes (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT64      Before = 0;
+  UINT64      After = 0;
+  UINT64      DropBefore;
+  UINT64      DropAfter;
+  BOOLEAN     Saved[SSE42HV_MAX_VCPU];
+  UINTN       i;
+
+  KAT_BEGIN ();
+
+  //
+  // With no vCPU mapped, the shared decoder must drop the IPI.  The old
+  // direct-MMIO path would instead write the self shorthand into the real
+  // ICR low word.  Vector 0 keeps the probe interrupt-free even if the bug
+  // is present (an illegal vector is reported in the APIC error status, it
+  // is never delivered as an interrupt).
+  //
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    Saved[i] = gVmxContext[i].Present;
+    gVmxContext[i].Present = FALSE;
+  }
+  ApicMsrRead (0x830, &Before);
+  DropBefore = ApicGetIpiDropped ();
+  Status = ApicMsrWrite (KAT_X2APIC_SELF_IPI_MSR, 0);
+  DropAfter = ApicGetIpiDropped ();
+  ApicMsrRead (0x830, &After);
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    gVmxContext[i].Present = Saved[i];
+  }
+
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (APIC_SELF_IPI_ROUTES, "status=%r", Status);
+    return;
+  }
+  if (After != Before) {
+    KAT_FAIL (APIC_SELF_IPI_ROUTES,
+              "ICR changed 0x%lx -> 0x%lx: 0x83F bypassed the shared decoder",
+              Before, After);
+    return;
+  }
+  if (DropAfter != DropBefore + 1) {
+    KAT_FAIL (APIC_SELF_IPI_ROUTES,
+              "drop counter %lu -> %lu: 0x83F did not use ApicIcrTargetMask",
+              DropBefore, DropAfter);
+    return;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[KAT] self-IPI 0x83F: ICR 0x%lx -> 0x%lx, decoder drops %lu -> %lu\n",
+          Before, After, DropBefore, DropAfter));
+  KAT_PASS (APIC_SELF_IPI_ROUTES);
+}
+
 STATIC
 VOID
 KatPcmpeqq (
@@ -2828,6 +2941,8 @@ EmulatorKAT (
   KatXsavePartialX87 ();
   KatXsavePartialSse ();
   KatXsavePartialBoth ();
+  KatApicSelfIpiDecode ();
+  KatApicSelfIpiRoutes ();
   KatVm86IntIretRoundTrip ();
   KatPcmpeqq ();
   KatPcmpgtq ();
