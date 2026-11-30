@@ -5536,8 +5536,15 @@ SipiSetupVm86Guest (
       // trampoline asked for has to be carried here or the AP would read back
       // a CR4 that contradicts its own write.
       //
+      // CR4.VMXE is the exception in the other direction: CR4_FIXED0 forces it
+      // into the *real* field (VMXON requires it), but it is hypervisor state,
+      // not guest state - the guest must never see that VMX is enabled.  The
+      // BSP's own read shadow strips it in VmxSetupVmcsGuest; the AP launch
+      // paths have to do the same or the AP reports a different CR4 from the
+      // BSP it just booted on.
+      //
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW,
-                           GuestCr4 | (S->Cr4 & CR4_OSXSAVE)))) {
+                           (GuestCr4 & ~CR4_VMXE) | (S->Cr4 & CR4_OSXSAVE)))) {
     return EFI_DEVICE_ERROR;
   }
   //
@@ -5922,10 +5929,12 @@ SipiEmulateAndLaunch (
       //
       // Same read-shadow rule as the VM86 AP launch: the trampoline's
       // OSXSAVE request survives only here, because the real CR4 cannot
-      // carry it on this host.
+      // carry it on this host.  And, like the BSP's shadow
+      // (VmxSetupVmcsGuest), CR4.VMXE - forced into the real field by
+      // CR4_FIXED0 - is never visible to the guest.
       //
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW,
-                           GuestCr4 | (S.Cr4 & CR4_OSXSAVE))) ||
+                           (GuestCr4 & ~CR4_VMXE) | (S.Cr4 & CR4_OSXSAVE))) ||
       //
       // Carry the trampoline's EFER (it may have set LME for the long-
       // mode transition).  v0.25.6 hard-zeroed this, which would have
