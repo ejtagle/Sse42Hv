@@ -545,6 +545,7 @@ Sse42HvMadtExposeX2Apic (
   UINT32  Type9Count = 0;
   UINT32  ConvertedCount = 0;
   UINT32  KeptCount = 0;
+  UINT32  KeptOtherCount = 0;
   UINT32  DroppedCount = 0;
   UINTN   FirstLapic = (UINTN)-1;
   UINTN   LapicSeen;
@@ -943,6 +944,7 @@ Sse42HvMadtExposeX2Apic (
         CopyMem (NewTable + Dst, Madt + Src, Len);
         *(UINT32 *)(NewTable + Dst + 4) = 0;    // IO-APIC address
         *(UINT32 *)(NewTable + Dst + 8) = 0;    // GSI base
+        KeptOtherCount++;
         DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] MADT: keep IO-APIC id 0x%x as a disabled entry "
                 "(address 0) so the ROM MP-table fallback stays suppressed\n",
@@ -955,10 +957,12 @@ Sse42HvMadtExposeX2Apic (
         DroppedCount++;
       } else {
         CopyMem (NewTable + Dst, Madt + Src, Len);
+        KeptOtherCount++;
         Dst += Len;
       }
     } else {
       CopyMem (NewTable + Dst, Madt + Src, Len);
+      KeptOtherCount++;
       Dst += Len;
     }
     Src += Len;
@@ -1019,18 +1023,22 @@ Sse42HvMadtExposeX2Apic (
     if (X2Apic) {
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] MADT rewritten (x2APIC profile): %lu entries converted "
-              "(type-0 APIC -> type-9, type-4 NMI -> type-10), %lu local APIC "
+              "(type-0 APIC -> type-9, type-4 NMI -> type-10), %lu entries kept "
+              "unchanged (IO-APIC/legacy), %lu local APIC "
               "entries dropped (not virtualized), %lu LAPIC NMIs dropped, %lu "
               "LAPIC-address override dropped, new length 0x%lx\n",
-              (UINT64)ConvertedCount, (UINT64)LapicDropped, (UINT64)NmiDropped,
+              (UINT64)ConvertedCount, (UINT64)KeptOtherCount,
+              (UINT64)LapicDropped, (UINT64)NmiDropped,
               (UINT64)DroppedCount, (UINT64)Dst));
     } else {
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] MADT rewritten (xAPIC profile): %lu processor/NMI "
-              "entries kept (type-0 APIC + type-4 NMI), %lu local APIC "
+              "entries kept (type-0 APIC + type-4 NMI), %lu other entries kept "
+              "(IO-APIC/override/legacy), %lu local APIC "
               "entries dropped (not virtualized), %lu LAPIC NMIs dropped, "
               "new length 0x%lx\n",
-              (UINT64)KeptCount, (UINT64)LapicDropped, (UINT64)NmiDropped,
+              (UINT64)KeptCount, (UINT64)KeptOtherCount,
+              (UINT64)LapicDropped, (UINT64)NmiDropped,
               (UINT64)Dst));
     }
     return EFI_SUCCESS;
