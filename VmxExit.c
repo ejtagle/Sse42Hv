@@ -955,6 +955,66 @@ Vm86PushInterruptFrame (
 }
 
 /**
+  Read a 1-4 byte operand from a 16-bit stack, wrapping at offset 0xFFFF.
+
+  With a 16-bit stack address size the stack pointer wraps modulo 0x10000 (SDM
+  Vol. 1 6.2.2): an operand that starts near the top of the segment continues
+  at offset 0 of the same segment, not in the next one.  The handlers used to
+  bail to the "skip the instruction" path when Sp + Size crossed 0x10000, which
+  retired the instruction without touching the stack and left SP/SS
+  desynchronised from the guest's own frame accounting.  Split the access at
+  the wrap instead and assemble the little-endian value.
+
+  @param[in]  SsBase  Guest linear base of SS.
+  @param[in]  Sp      16-bit stack offset (bits 15:0) of the operand.
+  @param[in]  Size    Operand size in bytes (1..4).
+  @param[out] Value   Zero-extended operand value.
+
+  @retval EFI_SUCCESS            the operand was read.
+  @retval EFI_INVALID_PARAMETER  Size is not 1..4.
+  @retval other                  the underlying guest-memory read failed.
+**/
+STATIC
+EFI_STATUS
+Vm86ReadStackOperand (
+  IN  UINTN   SsBase,
+  IN  UINTN   Sp,
+  IN  UINTN   Size,
+  OUT UINT32  *Value
+  )
+{
+  UINT8  Bytes[4];
+  UINTN  First;
+  UINTN  i;
+
+  if ((Value == NULL) || (Size == 0) || (Size > sizeof (Bytes))) {
+    return EFI_INVALID_PARAMETER;
+  }
+  First = 0x10000 - (Sp & 0xFFFF);
+  if (First >= Size) {
+    return EmulatorReadGuestMemory ((UINT64)SsBase + (Sp & 0xFFFF), Value, Size);
+  }
+  //
+  // The tail bytes continue at offset 0.  They are assembled in memory order
+  // (least-significant byte first), which is also the order the processor
+  // reads a little-endian stack operand.
+  //
+  if (EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase + (Sp & 0xFFFF),
+                                          Bytes, First))) {
+    return EFI_DEVICE_ERROR;
+  }
+  if (EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase, Bytes + First,
+                                          Size - First))) {
+    return EFI_DEVICE_ERROR;
+  }
+  *Value = 0;
+  for (i = 0; i < Size; i++) {
+    *Value |= (UINT32)Bytes[i] << (8 * i);
+  }
+  return EFI_SUCCESS;
+}
+
+/**
   Pop the frame an IRET in VM86 mode consumes: [SP]=IP, [SP+2]=CS,
   [SP+4]=FLAGS.  The caller applies the architectural FLAGS mask; this helper
   only decodes the memory image, which is the half of the round trip the old
@@ -968,7 +1028,7 @@ Vm86PushInterruptFrame (
   @param[out] NewSp     Stack pointer after the pop.
 
   @retval TRUE   the frame was read.
-  @retval FALSE  the frame would cross past offset 0xFFFF, or the read failed.
+  @retval FALSE  the read failed.
 **/
 BOOLEAN
 Vm86PopIretFrame (
@@ -983,18 +1043,25 @@ Vm86PopIretFrame (
   UINT32  Popped;
 
   if ((ReturnIp == NULL) || (ReturnCs == NULL) || (Flags == NULL) ||
-      (NewSp == NULL) || (((UINTN)Sp + 6) > 0x10000)) {
+      (NewSp == NULL)) {
     return FALSE;
   }
-  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp, &Popped, 2))) {
+  //
+  // A frame that reaches the top of the segment wraps to offset 0 on the read
+  // side, exactly like the POPF/segment-pop operands; refusing it here made a
+  // legal IRET at SP 0xFFFC..0xFFFF skip the whole frame.
+  //
+  if (EFI_ERROR (Vm86ReadStackOperand ((UINTN)SsBase, Sp, 2, &Popped))) {
     return FALSE;
   }
   *ReturnIp = (UINT16)Popped;
-  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp + 2, &Popped, 2))) {
+  if (EFI_ERROR (Vm86ReadStackOperand ((UINTN)SsBase, ((UINTN)Sp + 2) & 0xFFFF,
+                                       2, &Popped))) {
     return FALSE;
   }
   *ReturnCs = (UINT16)Popped;
-  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp + 4, &Popped, 2))) {
+  if (EFI_ERROR (Vm86ReadStackOperand ((UINTN)SsBase, ((UINTN)Sp + 4) & 0xFFFF,
+                                       2, &Popped))) {
     return FALSE;
   }
   *Flags = (UINT16)Popped;
@@ -1425,11 +1492,8 @@ HandleVm86Privileged (
     UINT64  Allowed = (UINT64)(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT8 |
                                BIT10 | BIT11 | BIT14 | BIT16 | BIT18 | BIT21);
 
-    if (Sp + Size > 0x10000) {
-      return FALSE;
-    }
     if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
-        EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase + Sp, &Popped, Size))) {
+        EFI_ERROR (Vm86ReadStackOperand (SsBase, Sp, Size, &Popped))) {
       return FALSE;
     }
     gGuestCurrent->OrigRflags =
@@ -1501,11 +1565,8 @@ HandleVm86Privileged (
       LimitField = VMCS_GUEST_GS_LIMIT;  ArField = VMCS_GUEST_GS_ACCESS_RIGHTS;
     }
 
-    if (Sp + Size > 0x10000) {
-      return FALSE;
-    }
     if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
-        EFI_ERROR (EmulatorReadGuestMemory ((UINT64)SsBase + Sp, &Popped, Size))) {
+        EFI_ERROR (Vm86ReadStackOperand (SsBase, Sp, Size, &Popped))) {
       return FALSE;
     }
     //
