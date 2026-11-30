@@ -6740,7 +6740,6 @@ DumpGuestStateOnEntryFailure (
   DUMP_FIELD ("TR sel       ", VMCS_GUEST_TR_SELECTOR);
   DUMP_FIELD ("TR base      ", VMCS_GUEST_TR_BASE);
   DUMP_FIELD ("TR limit     ", VMCS_GUEST_TR_LIMIT);
-  DUMP_FIELD ("TR limit     ", VMCS_GUEST_TR_LIMIT);
   DUMP_FIELD ("TR access    ", VMCS_GUEST_TR_ACCESS_RIGHTS);
   DUMP_FIELD ("GDTR base    ", VMCS_GUEST_GDTR_BASE);
   DUMP_FIELD ("GDTR limit   ", VMCS_GUEST_GDTR_LIMIT);
@@ -7190,6 +7189,20 @@ VmxExitDispatch (
       // its handlers also write the VMCS directly, and a `mov cr0` that leaves
       // VM86 clears RFLAGS.VM in the VMCS - the stale shadow (RIP=0/EIP,
       // RFLAGS.VM=1) would undo that and re-enter VM86 at the `mov cr0`.
+      //
+      // v21 audit (EmulateVm86StringIo): this guard is precisely what lets the
+      // VM86 string-I/O handler's `VmxWrite (VMCS_GUEST_RIP, Rip + 1)` survive
+      // to VMRESUME.  The write-back below is NOT skipped because OrigRip was
+      // refreshed by that handler (it was not - OrigRip still holds the
+      // long-mode state), but because GuestVm86Mode is still TRUE: it is set by
+      // VmxEnterVm86RealMode and cleared only in VmxLeaveVm86RealMode, which is
+      // reached from the MOV CR0 PE=1 branch above; that branch publishes
+      // OrigRip = Rip + 3 (and the saved RSP/RFLAGS) *before* the flag drops,
+      // so the one write-back that does run after a thunk stores the post-thunk
+      // continuation, not the VM86 IP.  A SIPI VM86 stub (SipiVm86Guest) is
+      // covered by the same rule from the other direction.  Any change that
+      // clears these flags before this point must move the handler's values
+      // into the Orig* shadow first, exactly as that MOV CR0 branch does.
       //
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
