@@ -132,6 +132,31 @@ XsaveCurrentXcr0 (
 #define mGuestXcr0  (*XsaveCurrentXcr0 ())
 
 //
+// Reset one CPU's XCR0 to its architectural reset value (x87 only).
+//
+// XCR0 is reset by INIT and by the platform reset that precedes an S3 resume,
+// but this per-CPU shadow is plain memory and does not reset itself.  Without
+// this a CPU that had enabled SSE (XCR0 = 0x3) reads 0x3 back from XGETBV after
+// an INIT or an S3 wake, while the architecture says 0x1.  Windows checks XCR0
+// during processor/AP bring-up before it re-establishes the OSXSAVE contract,
+// so a stale 0x3 lets it assume state that no longer exists.
+//
+// Called from the INIT exit handler (VmxExit.c) and from both S3 re-arm entries
+// (S3Resume.c).  The caller passes the logical CPU index; out-of-range is a
+// no-op so a stale/unknown CPU can never index the array.
+//
+VOID
+XsaveResetCpu (
+  IN UINTN  CpuIndex
+  )
+{
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  mGuestXcr0PerCpu[CpuIndex] = XCR0_X87;
+}
+
+//
 // Scratch FXSAVE area used to produce / consume the legacy region of an
 // XSAVE area.  AsmFxSave/AsmFxRestore take an IA32_FX_BUFFER* (not a raw
 // UINT8*), so we declare it as such.  Aligned to 16 bytes as FXSAVE
@@ -504,7 +529,7 @@ XsaveApplyLegacy (
 
 //
 // XSAVE family - write an XSAVE area to the guest memory operand.
-//   XSAVE    0F AE /4   mask by guest RFBM = AND(XCR0, CR4.OSXSAVE?0x3:0)
+//   XSAVE    0F AE /4   RFBM = XCR0 AND EDX:EAX (the guest's request mask)
 //   XSAVEOPT 0F AE /6   same, may skip writing unchanged state (we
 //                        always write - simpler and correct)
 //   XSAVES   0F 38 C7 /4  supervisor variant; not emulated
@@ -517,6 +542,7 @@ XsaveSave (
   )
 {
   __attribute__((aligned (64))) UINT8 Area[XSAVE_TOTAL_SIZE];
+  UINT64  ReqMask;
   UINT64  Rfbm;
   UINT64  XstateBv;
   UINT64  OldXstateBv;
@@ -539,13 +565,20 @@ XsaveSave (
   GUEST_MEM_READ (In->MemAddr, Area, sizeof (Area));
 
   //
-  // Per SDM -13.6: the requested-feature-bit-mask (RFBM) is the set
-  // of state components the instruction will save.  For XSAVE it is
-  // XCR0 & (CR4.OSXSAVE ? XCR0 : 0).  The caller only reaches here when the
-  // guest's CR4.OSXSAVE is set (EmulatorCheckXmmGuards raises #UD otherwise,
-  // reading the CR4 read shadow), so RFBM == XCR0.
+  // SDM Vol. 1, 13.7 (XSAVE): RFBM := XCR0 AND EDX:EAX.  EDX:EAX is the
+  // instruction's own request mask, and partial saves are architectural - the
+  // OS context-switch code uses them (EAX=1 for x87 state, EAX=2 for SSE
+  // state, EAX=3 for both).  The caller only reaches here when the guest's
+  // CR4.OSXSAVE is set (EmulatorCheckXmmGuards raises #UD otherwise, reading
+  // the CR4 read shadow), so no further OSXSAVE gating is needed.
   //
-  Rfbm = mGuestXcr0 & XCR0_MASK_SUPPORTED;
+  // Read the request mask from the GUEST's decoded registers, never from the
+  // host's: the host RAX/RDX at this point are the hypervisor's own (in the
+  // DXE self-test RAX even holds the XSAVE-area pointer), so using them would
+  // silently reintroduce the ignore-the-mask bug.
+  //
+  ReqMask = ((UINT64)X86GetGpr32 (REG_RDX) << 32) | X86GetGpr32 (REG_RAX);
+  Rfbm    = mGuestXcr0 & ReqMask & XCR0_MASK_SUPPORTED;
 
   //
   // Save only components selected by RFBM; preserve unrequested state
@@ -604,10 +637,12 @@ XsaveRestore (
   //
   // The EDX:EAX operand of XRSTOR is the *restore mask* (which bits
   // of the saved state to actually load).  If EDX:EAX bit i is 0,
-  // component i is left untouched.
+  // component i is left untouched.  Match XSAVE's RFBM exactly: the
+  // architectural mask is XCR0 AND EDX:EAX, further limited to the state
+  // this emulator actually implements (bits 0 and 1).
   //
   Mask = (X86GetGpr64 (REG_RDX) << 32) | (X86GetGpr32 (REG_RAX) & 0xFFFFFFFFu);
-  Mask &= mGuestXcr0;
+  Mask &= mGuestXcr0 & XCR0_MASK_SUPPORTED;
 
   //
   // Read XSTATE_BV from the area to know which components are

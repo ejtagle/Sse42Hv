@@ -240,6 +240,17 @@ XsaveGetGuestXcr0 (
   );
 
 //
+// Reset one CPU's emulated XCR0 to the architectural reset value (x87 only).
+// Called when the architecture resets the CPU: an INIT delivery (VmxExit.c
+// HandleInit) and both S3 re-arm entries (S3Resume.c), because the platform
+// reset also resets XCR0 on every core.
+//
+VOID
+XsaveResetCpu (
+  IN UINTN  CpuIndex
+  );
+
+//
 // Guest FPU/SSE state across a VM-exit/entry cycle.
 //
 // VMX does not switch x87/SSE state on entry/exit, so the live FPU is the

@@ -5199,6 +5199,15 @@ HandleInit (
   Ctx->InitAckCount++;
 
   //
+  // INIT resets the processor, and XCR0 is part of that reset: the guest must
+  // read 0x1 (x87 only) from XGETBV until it re-establishes the OSXSAVE
+  // contract.  Reset the shadow here, before any branch below can consume the
+  // event as a launch kick: an INIT that the hypervisor turns into an AP wake
+  // still resets the AP architecturally.
+  //
+  XsaveResetCpu (CpuIndex);
+
+  //
   // Bounded evidence line: which CPUs actually take INIT exits, and in which
   // state-machine state.  AP bring-up failures are otherwise invisible (the
   // plain INIT path is silent), and this is the line that distinguishes "the

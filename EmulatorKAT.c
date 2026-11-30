@@ -95,11 +95,15 @@ STATIC CONST UINT8  mKatInsn_POPCNT32_MEM_VM86_66[]  = { 0x66,0xF3,0x0F,0xB8,0x0
 STATIC CONST UINT8  mKatInsn_POPCNT32_SSDI_VM86[]    = { 0x66,0x36,0xF3,0x0F,0xB8,0x85,0x34,0x12 };
 
 //
-// XSAVE-family encodings for the architectural guards (NV3a).  XSAVE [rax] is
-// 0F AE /4 with a memory operand; XGETBV has no ModR/M and its trailing 0xD0
-// byte decodes as Mod=3, Reg=2, Rm=0.
+// XSAVE-family encodings for the architectural guards (NV3a) and for the
+// request-mask (RFBM) KATs.  XSAVE [rax] is 0F AE /4 with a memory operand;
+// XSAVE [rbx] (ModR/M 0x23) exists because EDX:EAX is the instruction's
+// request mask and RAX therefore cannot also hold the area pointer.  XGETBV
+// has no ModR/M and its trailing 0xD0 byte decodes as Mod=3, Reg=2, Rm=0.
 //
 STATIC CONST UINT8  mKatInsn_XSAVE_RAX[]             = { 0x0F,0xAE,0x20 };
+STATIC CONST UINT8  mKatInsn_XSAVE_RBX[]             = { 0x0F,0xAE,0x23 };
+STATIC CONST UINT8  mKatInsn_XSETBV[]                = { 0x0F,0x01,0xD1 };
 STATIC CONST UINT8  mKatInsn_XGETBV[]                = { 0x0F,0x01,0xD0 };
 
 // PCMPEQQ: lane0 eq (0xFF-8), lane1 neq (0x00-8)
@@ -1077,6 +1081,435 @@ KatGuard_XGETBV_TS_OK (
     return;
   }
   KAT_PASS (GUARD_XGETBV_TS_OK);
+}
+
+//
+// XSAVE request-mask (RFBM) KATs.  SDM Vol. 1, 13.7: RFBM := XCR0 AND EDX:EAX,
+// and only the components selected by RFBM are written to the area.  The rest
+// of the legacy region is left untouched and its XSTATE_BV bits are preserved.
+//
+// Windows' context switcher issues exactly these partial saves (EAX=1 for x87
+// state, EAX=2 for SSE state), so an XSAVE that ignores EDX:EAX corrupts
+// thread state across context switches.  The old DXE self-test passed with the
+// bug because it parked the XSAVE-area pointer in RAX; these KATs pin the
+// architectural contract for masks 1, 2 and 3 instead.
+//
+#define KAT_XSAVE_AREA_SIZE   576u
+#define KAT_XSAVE_BV_OFF      0x200u
+#define KAT_XSAVE_XMM_OFF     0x0A0u
+#define KAT_XSAVE_SENTINEL    0xA5u
+
+STATIC UINT8  mKatXsaveArea[KAT_XSAVE_AREA_SIZE] __attribute__((aligned (64)));
+
+//
+// Run one partial XSAVE and compare the produced area against the exact image
+// the instruction is required to produce.  Returns TRUE when every check
+// passes; FailMask names the failed check(s) for the caller's message:
+//   bit 0 XSTATE_BV, bit 1 legacy image, bit 2 header tail, bit 3 setup.
+//
+STATIC
+BOOLEAN
+KatXsavePartialRun (
+  IN  UINT64  Mask,
+  OUT UINT64  *GotBv,
+  OUT UINT32  *FailMask
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Ref[512] __attribute__((aligned (16)));
+  UINT8       Expect[512];
+  UINT8       Xmm[16];
+  UINT8       Pat[16] = { 0xEF,0xCD,0xAB,0x89,0x67,0x45,0x23,0x01,
+                          0xEF,0xCD,0xAB,0x89,0x67,0x45,0x23,0x01 };
+  UINTN       i;
+
+  *GotBv    = 0;
+  *FailMask = 0;
+
+  //
+  // XCR0 = 0x3 through the real XSETBV path (the XSAVE guard requires the
+  // guest's CR4.OSXSAVE, which the synthetic CR4 view supplies).
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    *FailMask |= 0x8;
+    return FALSE;
+  }
+
+  //
+  // Set up the guest state the XSAVE will see, THEN take the reference image.
+  // The XMM bank of the saved area comes from gGuestCurrent (the emulator's
+  // software image, XsaveBuildLegacy patches it over the FXSAVE output), so
+  // gGuestCurrent must be final before the reference is built - zeroing it
+  // afterwards (as a previous version did) made the reference contain the
+  // pattern while the instruction saved zeros, and only the SSE half failed.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = (UINT32)Mask;                  // EDX:EAX request mask
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;  // memory operand [RBX]
+  gGuestCurrent->OrigRip = 0x1000;
+  X86SetXmm (0, Pat);
+
+  //
+  // Reference legacy image: the guest's live x87/MXCSR state from FXSAVE, with
+  // XMM0..15 taken from the emulator's software image exactly as
+  // XsaveBuildLegacy does.
+  //
+  AsmFxSave ((IA32_FX_BUFFER *)Ref);
+  for (i = 0; i < XMM_COUNT; i++) {
+    X86GetXmm ((UINT8)i, Xmm);
+    CopyMem (Ref + KAT_XSAVE_XMM_OFF + i * 16, Xmm, 16);
+  }
+
+  //
+  // Expected area: every byte is the sentinel unless the component is selected,
+  // in which case it is the reference byte.  The FXSAVE-reserved tail
+  // 0x1A0..0x1FF is never written by the implementation and must stay 0xA5.
+  //
+  SetMem (Expect, sizeof (Expect), KAT_XSAVE_SENTINEL);
+  CopyMem (Expect + 0x00, Ref + 0x00, 0x18);   // x87 environment
+  CopyMem (Expect + 0x18, Ref + 0x18, 0x08);   // MXCSR / MXCSR_MASK
+  CopyMem (Expect + 0x20, Ref + 0x20, 0x80);   // ST0..ST7 / MMX
+  CopyMem (Expect + 0xA0, Ref + 0xA0, 0x100);  // XMM0..XMM15
+  if ((Mask & BIT0) == 0) {
+    SetMem (Expect + 0x00, 0x18, KAT_XSAVE_SENTINEL);
+    SetMem (Expect + 0x20, 0x80, KAT_XSAVE_SENTINEL);
+  }
+  if ((Mask & BIT1) == 0) {
+    SetMem (Expect + 0x18, 0x08, KAT_XSAVE_SENTINEL);
+    SetMem (Expect + 0xA0, 0x100, KAT_XSAVE_SENTINEL);
+  }
+
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 64);     // XSTATE_BV starts 0
+
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_RBX, sizeof (mKatInsn_XSAVE_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    *FailMask |= 0x8;
+    return FALSE;
+  }
+
+  *GotBv = *(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF);
+  if (*GotBv != Mask) {
+    *FailMask |= 0x1;
+  }
+  if (CompareMem (mKatXsaveArea, Expect, sizeof (Expect)) != 0) {
+    *FailMask |= 0x2;
+  }
+  //
+  // The rest of the header (COMP_BV and the reserved bytes) must be zero.
+  //
+  for (i = 8; i < 64; i++) {
+    if (mKatXsaveArea[KAT_XSAVE_BV_OFF + i] != 0) {
+      *FailMask |= 0x4;
+      break;
+    }
+  }
+  return *FailMask == 0;
+}
+
+//
+// Print the state the partial XSAVE actually produced: XSTATE_BV and whether
+// each component's bytes in the area still hold the 0xA5 sentinel (= untouched)
+// or were written.  This is the evidence line the report cites; the comparison
+// above already asserted the bytes match the reference exactly.
+//
+STATIC
+VOID
+KatXsaveEvidence (
+  IN UINT32  Mask,
+  IN UINT64  Bv
+  )
+{
+  UINTN    i;
+  BOOLEAN  X87Written = FALSE;
+  BOOLEAN  SseWritten = FALSE;
+
+  for (i = 0; i < 0x18; i++) {
+    if (mKatXsaveArea[i] != KAT_XSAVE_SENTINEL) { X87Written = TRUE; }
+  }
+  for (i = 0; i < 0x80; i++) {
+    if (mKatXsaveArea[0x20 + i] != KAT_XSAVE_SENTINEL) { X87Written = TRUE; }
+  }
+  for (i = 0; i < 0x08; i++) {
+    if (mKatXsaveArea[0x18 + i] != KAT_XSAVE_SENTINEL) { SseWritten = TRUE; }
+  }
+  for (i = 0; i < 0x100; i++) {
+    if (mKatXsaveArea[0xA0 + i] != KAT_XSAVE_SENTINEL) { SseWritten = TRUE; }
+  }
+  DEBUG ((DEBUG_INFO,
+          "[KAT] XSAVE RFBM=0x%x: XSTATE_BV=0x%lx x87_written=%u sse_written=%u "
+          "(expected x87=%u sse=%u)\n",
+          Mask, Bv, X87Written ? 1 : 0, SseWritten ? 1 : 0,
+          (Mask & 1) ? 1 : 0, (Mask & 2) ? 1 : 0));
+}
+
+STATIC
+VOID
+KatXsavePartialX87 (
+  VOID
+  )
+{
+  UINT64  Bv = 0;
+  UINT32  Fail = 0;
+
+  KAT_BEGIN ();
+  if (!KatXsavePartialRun (1, &Bv, &Fail)) {
+    KAT_FAIL (XSAVE_PARTIAL_X87, "mask=1 xstate_bv=0x%lx fail=0x%x", Bv, Fail);
+    return;
+  }
+  KatXsaveEvidence (1, Bv);
+  KAT_PASS (XSAVE_PARTIAL_X87);
+}
+
+STATIC
+VOID
+KatXsavePartialSse (
+  VOID
+  )
+{
+  UINT64  Bv = 0;
+  UINT32  Fail = 0;
+
+  KAT_BEGIN ();
+  if (!KatXsavePartialRun (2, &Bv, &Fail)) {
+    KAT_FAIL (XSAVE_PARTIAL_SSE, "mask=2 xstate_bv=0x%lx fail=0x%x", Bv, Fail);
+    return;
+  }
+  KatXsaveEvidence (2, Bv);
+  KAT_PASS (XSAVE_PARTIAL_SSE);
+}
+
+STATIC
+VOID
+KatXsavePartialBoth (
+  VOID
+  )
+{
+  UINT64  Bv = 0;
+  UINT32  Fail = 0;
+
+  KAT_BEGIN ();
+  if (!KatXsavePartialRun (3, &Bv, &Fail)) {
+    KAT_FAIL (XSAVE_PARTIAL_BOTH, "mask=3 xstate_bv=0x%lx fail=0x%x", Bv, Fail);
+    return;
+  }
+  KatXsaveEvidence (3, Bv);
+  KAT_PASS (XSAVE_PARTIAL_BOTH);
+}
+
+//
+// Architectural XCR0 contract (item C).  SDM Vol. 1, 13.3: "XCR0[0] is always
+// 1. The other bits in XCR0 are all 0 coming out of RESET."  So the value a
+// guest must read before it establishes the OSXSAVE contract is 0x1, NOT 0x3;
+// XSETBV(0x1) is legal (clearing SSE state while AVX is clear is allowed),
+// XSETBV(0x0) is a #GP (x87 state cannot be disabled), and XSETBV(0x3)
+// enables SSE state.  Pins XsaveResetCpu's target and the exact XCR0 XGETBV
+// reports, so a fabricated "at least 0x3" default cannot creep back in.
+//
+STATIC
+VOID
+KatXsaveXcr0Contract (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Cpu;
+
+  KAT_BEGIN ();
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    Cpu = 0;
+  }
+
+  //
+  // (1) Reset value: XGETBV(0) must read 0x1 (the architectural RESET state).
+  //
+  XsaveResetCpu (Cpu);
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XGETBV, sizeof (mKatInsn_XGETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || gGuestCurrent->Rax != 0x1 || gGuestCurrent->Rdx != 0) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "reset XGETBV rax=0x%lx rdx=0x%lx status=%r (expected 1/0)",
+              gGuestCurrent->Rax, gGuestCurrent->Rdx, Status);
+    return;
+  }
+
+  //
+  // (2) XSETBV(0x1) is legal: a guest may leave SSE state disabled.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x1;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x1) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(1) status=%r xcr0=0x%lx (legal: SSE state may be off)",
+              Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+
+  //
+  // (3) XSETBV(0x0) must #GP: x87 state is mandatory.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x0;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (Status != EFI_DEVICE_ERROR || XsaveGetGuestXcr0 () != 0x1) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(0) status=%r xcr0=0x%lx (must #GP and keep XCR0=1)",
+              Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+
+  //
+  // (4) XSETBV(0x3) enables SSE state and reads back unchanged.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x3) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(3) status=%r xcr0=0x%lx", Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+  KAT_PASS (XSAVE_XCR0_CONTRACT);
+}
+
+//
+// x2APIC self-IPI (IA32_X2APIC_SELF_IPI, MSR 0x83F).  The old handler wrote
+// the physical ICR low word directly, bypassing both the destination decode
+// and the delivery-status poll; hardware silently drops an ICR write made
+// while the previous delivery is still busy, which deadlocks Windows' frequent
+// DISPATCH_LEVEL/APC_LEVEL self-IPIs.  These two KATs pin the two halves of
+// the single-source fix: the self shorthand decodes to exactly the sender, and
+// the 0x83F write really goes through that decoder instead of straight to the
+// ICR.
+//
+#define KAT_X2APIC_SELF_IPI_MSR      0x83Fu
+#define KAT_XAPIC_ICR_SELF_SHORTHAND 0x00040000u
+
+STATIC
+VOID
+KatApicSelfIpiDecode (
+  VOID
+  )
+{
+  UINT64   Mask = 0;
+  UINT64   OtherMask = 0;
+  UINTN    Count;
+  UINTN    OtherCount;
+  UINT32   SavedApicId;
+  BOOLEAN  SavedPresent;
+  UINT64   SelfIpi;
+  CONST UINTN Tester = 1;
+
+  KAT_BEGIN ();
+  SelfIpi = KAT_XAPIC_ICR_SELF_SHORTHAND | 0x2Fu;   // fixed, vector 0x2F
+
+  //
+  // The decoder is the single destination authority for both the ICR MSR and
+  // the self-IPI MSR.  Give an unused slot an identity and make it present so
+  // the self shorthand can be evaluated without the running CPU being involved.
+  //
+  SavedApicId = gVmxContext[Tester].ApicId;
+  SavedPresent = gVmxContext[Tester].Present;
+  gVmxContext[Tester].ApicId = 0x11;
+  gVmxContext[Tester].Present = TRUE;
+  Count = ApicIcrTargetMask (SelfIpi, Tester, &Mask);
+  OtherCount = ApicIcrTargetMask (SelfIpi, 0, &OtherMask);
+  gVmxContext[Tester].ApicId = SavedApicId;
+  gVmxContext[Tester].Present = SavedPresent;
+
+  if (Count != 1 || Mask != ((UINT64)1 << Tester) ||
+      OtherCount != 0 || OtherMask != 0) {
+    KAT_FAIL (APIC_SELF_IPI_DECODE,
+              "self shorthand count=%lu mask=0x%lx other=%lu/0x%lx",
+              (UINT64)Count, Mask, (UINT64)OtherCount, OtherMask);
+    return;
+  }
+  KAT_PASS (APIC_SELF_IPI_DECODE);
+}
+
+STATIC
+VOID
+KatApicSelfIpiRoutes (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT64      Before = 0;
+  UINT64      After = 0;
+  UINT64      DropBefore;
+  UINT64      DropAfter;
+  BOOLEAN     Saved[SSE42HV_MAX_VCPU];
+  UINTN       i;
+
+  KAT_BEGIN ();
+
+  //
+  // With no vCPU mapped, the shared decoder must drop the IPI.  The old
+  // direct-MMIO path would instead write the self shorthand into the real
+  // ICR low word.  Vector 0 keeps the probe interrupt-free even if the bug
+  // is present (an illegal vector is reported in the APIC error status, it
+  // is never delivered as an interrupt).
+  //
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    Saved[i] = gVmxContext[i].Present;
+    gVmxContext[i].Present = FALSE;
+  }
+  ApicMsrRead (0x830, &Before);
+  DropBefore = ApicGetIpiDropped ();
+  Status = ApicMsrWrite (KAT_X2APIC_SELF_IPI_MSR, 0);
+  DropAfter = ApicGetIpiDropped ();
+  ApicMsrRead (0x830, &After);
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    gVmxContext[i].Present = Saved[i];
+  }
+
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (APIC_SELF_IPI_ROUTES, "status=%r", Status);
+    return;
+  }
+  if (After != Before) {
+    KAT_FAIL (APIC_SELF_IPI_ROUTES,
+              "ICR changed 0x%lx -> 0x%lx: 0x83F bypassed the shared decoder",
+              Before, After);
+    return;
+  }
+  if (DropAfter != DropBefore + 1) {
+    KAT_FAIL (APIC_SELF_IPI_ROUTES,
+              "drop counter %lu -> %lu: 0x83F did not use ApicIcrTargetMask",
+              DropBefore, DropAfter);
+    return;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[KAT] self-IPI 0x83F: ICR 0x%lx -> 0x%lx, decoder drops %lu -> %lu\n",
+          Before, After, DropBefore, DropAfter));
+  KAT_PASS (APIC_SELF_IPI_ROUTES);
 }
 
 STATIC
@@ -2598,6 +3031,12 @@ EmulatorKAT (
   KatGuard_XSAVE_NO_OSXSAVE ();
   KatGuard_XGETBV_NO_OSXSAVE ();
   KatGuard_XGETBV_TS_OK ();
+  KatXsavePartialX87 ();
+  KatXsavePartialSse ();
+  KatXsavePartialBoth ();
+  KatXsaveXcr0Contract ();
+  KatApicSelfIpiDecode ();
+  KatApicSelfIpiRoutes ();
   KatVm86IntIretRoundTrip ();
   KatPcmpeqq ();
   KatPcmpgtq ();

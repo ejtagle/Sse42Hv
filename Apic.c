@@ -661,6 +661,19 @@ ApicIcrTargetMask (
   return Count;
 }
 
+/**
+  Number of IPIs the destination decoder has dropped because the decoded
+  target set was empty.  Exposed for the KAT that proves IA32_X2APIC_SELF_IPI
+  goes through the shared decode/delivery path instead of the physical ICR.
+**/
+UINT64
+ApicGetIpiDropped (
+  VOID
+  )
+{
+  return (UINT64)mIpiDropped;
+}
+
 //
 // Counters for the destination decoding, reported by ApicTraceLine.
 //
@@ -987,6 +1000,76 @@ ApicMsrRead (
 }
 
 /**
+  Deliver one ICR value to every vCPU the architecture says it targets.
+
+  This is the SINGLE implementation of an IPI send.  Both IA32_X2APIC_ICR
+  (MSR 0x830) and IA32_X2APIC_SELF_IPI (MSR 0x83F) funnel through here, so
+  there is exactly one destination decode and exactly one delivery path.  The
+  delivery itself goes through ApicSendIcrPhysical(), which polls the ICR
+  read-only delivery-status bit before and after the write: a low half written
+  while the previous delivery is still busy is silently dropped by hardware.
+
+  Decoding matters because the real LAPIC is an xAPIC whose firmware LDR/DFR
+  an INIT resets to 0, while an x2APIC guest never writes those (they are
+  read-only in x2APIC mode).  Forwarding the guest's logical destination byte
+  to that LAPIC would deliver to nobody; decoding against the virtual x2APIC
+  identity and re-issuing one physical IPI per matching vCPU is what makes it
+  work (see ApicIcrTargetMask).
+
+  @param  Value  The full 64-bit ICR value (destination in 63:32, vector in
+                 7:0, delivery mode in 10:8, shorthand in 19:18).
+  @retval EFI_SUCCESS  every matching target accepted the IPI (or none
+                       matched and the IPI was architecturally dropped).
+  @retval EFI_TIMEOUT  a target's ICR stayed busy for the bounded poll.
+**/
+STATIC
+EFI_STATUS
+ApicDeliverIcr (
+  IN UINT64  Value
+  )
+{
+  UINT64      Targets;
+  UINTN       Count;
+  UINTN       Cpu;
+  EFI_STATUS  Status;
+  EFI_STATUS  Worst;
+
+  Count = ApicIcrTargetMask (Value, ApicCurrentCpu (), &Targets);
+  if (Count == 0) {
+    //
+    // SDM: a logical destination that matches no local APIC is simply not
+    // delivered (the sender may record a send-accept error).  Drop it
+    // loudly instead of mis-delivering it to whatever the real LDR happens
+    // to match.
+    //
+    UINT32  Dropped = InterlockedIncrement (&mIpiDropped);
+    if (Dropped <= 4 || (Dropped % 256) == 0) {
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] IPI: %a dest=0x%lx (vector 0x%lx, mode %lu) "
+              "matches no vCPU - not delivered (%lu dropped)\n",
+              ((Value >> 11) & 1) ? "logical" : "physical",
+              (UINT64)(UINT32)(Value >> 32), (UINT64)(Value & 0xFF),
+              (UINT64)((Value >> 8) & 0x7), (UINT64)Dropped));
+    }
+    return EFI_SUCCESS;
+  }
+
+  Worst = EFI_SUCCESS;
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    if ((Targets & ((UINT64)1 << Cpu)) == 0) {
+      continue;
+    }
+    Status = ApicSendIcrPhysical (gVmxContext[Cpu].ApicId, (UINT32)Value);
+    if (EFI_ERROR (Status)) {
+      Worst = Status;
+    } else {
+      InterlockedIncrement (&mIpiPhysicalSends);
+    }
+  }
+  return Worst;
+}
+
+/**
   Write one x2APIC MSR, forwarding it to the real local APIC.
 
   LDR/DFR are read-only in x2APIC mode and the ICR destination is decoded in
@@ -1004,12 +1087,6 @@ ApicMsrWrite (
   Base = ApicMmioBase ();
 
   if (Msr == 0x830) {                          // ICR
-    UINT64       Targets;
-    UINTN        Count;
-    UINTN        Cpu;
-    EFI_STATUS   Status;
-    EFI_STATUS   Worst;
-
     //
     // Decode the destination against the *virtual* x2APIC (APIC ID, derived
     // LDR, cluster format) and re-issue the command as one physical IPI per
@@ -1019,39 +1096,7 @@ ApicMsrWrite (
     // read-only) - the measured "IPI accepted by nobody, guest spins in
     // csd_lock_wait" failure.
     //
-    Count = ApicIcrTargetMask (Value, ApicCurrentCpu (), &Targets);
-    if (Count == 0) {
-      //
-      // SDM: a logical destination that matches no local APIC is simply not
-      // delivered (the sender may record a send-accept error).  Drop it
-      // loudly instead of mis-delivering it to whatever the real LDR happens
-      // to match.
-      //
-      UINT32  Dropped = InterlockedIncrement (&mIpiDropped);
-      if (Dropped <= 4 || (Dropped % 256) == 0) {
-        DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] IPI: %a dest=0x%lx (vector 0x%lx, mode %lu) "
-                "matches no vCPU - not delivered (%lu dropped)\n",
-                ((Value >> 11) & 1) ? "logical" : "physical",
-                (UINT64)(UINT32)(Value >> 32), (UINT64)(Value & 0xFF),
-                (UINT64)((Value >> 8) & 0x7), (UINT64)Dropped));
-      }
-      return EFI_SUCCESS;
-    }
-
-    Worst = EFI_SUCCESS;
-    for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
-      if ((Targets & ((UINT64)1 << Cpu)) == 0) {
-        continue;
-      }
-      Status = ApicSendIcrPhysical (gVmxContext[Cpu].ApicId, (UINT32)Value);
-      if (EFI_ERROR (Status)) {
-        Worst = Status;
-      } else {
-        InterlockedIncrement (&mIpiPhysicalSends);
-      }
-    }
-    return Worst;
+    return ApicDeliverIcr (Value);
   }
   if (Msr == 0x80D || Msr == 0x80E) {          // LDR / DFR: read-only
     UINT32  Ro = InterlockedIncrement (&mApicRoWrites);
@@ -1063,9 +1108,17 @@ ApicMsrWrite (
     return EFI_SUCCESS;
   }
   if (Msr == 0x83F) {                          // Self IPI
-    UINT32  IcrLow = (UINT32)(Value & 0xFF) | XAPIC_ICR_SELF_SHORTHAND;
-    MmioWrite32 (Base + XAPIC_ICR_LOW, IcrLow);
-    return EFI_SUCCESS;
+    //
+    // IA32_X2APIC_SELF_IPI is a fixed-delivery, self-shorthand ICR write with
+    // only the vector in bits 7:0.  Route it through the SAME decode/delivery
+    // path as the ICR MSR instead of writing the physical ICR low word
+    // directly: the direct write skipped ApicSendIcrPhysical's
+    // delivery-status poll, so a self-IPI issued while the previous delivery
+    // was still busy was silently dropped by hardware.  Windows uses
+    // DISPATCH_LEVEL (0x2F) and APC_LEVEL (0x1F) self-IPIs constantly; one
+    // dropped self-IPI deadlocks KiIdleLoop / KeFlushQueueApc.
+    //
+    return ApicDeliverIcr ((Value & 0xFF) | XAPIC_ICR_SELF_SHORTHAND);
   }
   if (Msr == 0x802 || Msr == 0x803 || Msr == 0x800 || Msr == 0x801) {
     return EFI_SUCCESS;

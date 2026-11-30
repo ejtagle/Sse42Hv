@@ -961,10 +961,14 @@ CpuidSelfTest (
 // Instruction encodings used (no prefixes, 64-bit mode):
 //   XGETBV   0F 01 D0                     (3 bytes, no ModR/M)
 //   XSETBV   0F 01 D1                     (3 bytes, no ModR/M)
-//   XSAVE    0F AE /4  with ModR/M=0x20   ([RAX], mod=0 reg=4 rm=0)
+//   XSAVE    0F AE /4  with ModR/M=0x23   ([RBX], mod=0 reg=4 rm=3)
 //   XRSTOR   0F AE /5  with ModR/M=0x2B   ([RBX], mod=0 reg=5 rm=3)
-// We use RBX for the XRSTOR memory operand so RAX can hold the
-// EDX:EAX restore mask independently.
+//
+// The XSAVE memory operand is RBX, NOT RAX: the instruction's EDX:EAX input
+// is the request mask, and RAX must hold 0x3 ("save x87 + SSE") for the test
+// to request anything at all.  The previous test put the area pointer in RAX
+// and passed only because XsaveSave ignored EDX:EAX - a test written around
+// the bug.  The partial-mask KATs (EmulatorKAT.c) pin the real contract.
 //
 STATIC
 VOID
@@ -973,7 +977,7 @@ XsaveSelfTest (
   )
 {
   EFI_STATUS  Status;
-  STATIC UINT8  XsaveArea[576] __attribute__((aligned (16)));
+  STATIC UINT8  XsaveArea[576] __attribute__((aligned (64)));
   UINT8       Insn[16];
   UINT8       XmmAfter[16];
   UINT64      XstateBv;
@@ -1036,16 +1040,18 @@ XsaveSelfTest (
 
   //
   // (3) XSAVE - write the XSAVE area to our buffer.  Encoding 0F AE /4
-  //     with ModR/M = 0x20 (mod=0, reg=4, rm=0 = [RAX]); the memory
-  //     operand address is gGuestCurrent->Rax.  XSAVE does not consume EAX/EDX
-  //     as an input mask (that's XRSTOR), so RAX is free to hold the
-  //     buffer pointer.
+  //     with ModR/M = 0x23 (mod=0, reg=4, rm=3 = [RBX]); the memory
+  //     operand address is gGuestCurrent->Rbx.  RAX/RDX hold the
+  //     instruction's EDX:EAX request mask (0x3 = x87 + SSE), which is an
+  //     input to XSAVE, so RAX can no longer double as the area pointer.
   //
   //     We pre-fill XMM0 with a known pattern so we can verify the XMM
   //     region of the saved area.
   ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
   ZeroMem (XsaveArea, sizeof (XsaveArea));
-  gGuestCurrent->Rax = (UINT64)(UINTN)XsaveArea;     // memory operand
+  gGuestCurrent->Rax = 0x3;                          // EDX:EAX request mask
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)XsaveArea;     // memory operand
   gGuestCurrent->OrigRip = 0x1000;
   {
     UINT8  Pat[16] = {
@@ -1055,7 +1061,7 @@ XsaveSelfTest (
     X86SetXmm (0, Pat);
   }
   ZeroMem (Insn, sizeof (Insn));
-  Insn[0] = 0x0F; Insn[1] = 0xAE; Insn[2] = 0x20;
+  Insn[0] = 0x0F; Insn[1] = 0xAE; Insn[2] = 0x23;
   Status = EmulatorEmulateStream (Insn, sizeof (Insn));
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] self-test XSAVE FAIL status=%r\n", Status));
