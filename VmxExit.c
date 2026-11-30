@@ -3904,20 +3904,27 @@ VmxSetInterruptWindowExiting (
 /**
   TRUE when the guest is in a state that can accept an injected external
   interrupt: not blocked by STI/MOV SS/SMI and its interrupt-enable flag set.
+
+  V23-7 splits this into the shadow-aware test below: at an HLT instruction
+  boundary the STI/MOV-SS shadow has just expired (the HLT was the instruction
+  the shadow protected), so the queued-interrupt delivery may ignore those two
+  bits while SMI blocking always applies.
 **/
 STATIC
 BOOLEAN
-GuestCanAcceptInterrupt (
-  VOID
+GuestCanAcceptInterruptEx (
+  IN BOOLEAN  IgnoreStiMovSsShadow
   )
 {
   UINT64  Interruptibility = 0;
   UINT64  Rflags = 0;
+  UINT64  BlockingMask;
 
   if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) != EFI_SUCCESS) {
     return FALSE;
   }
-  if ((Interruptibility & 0x7) != 0) {          // STI, MOV SS, SMI blocking
+  BlockingMask = IgnoreStiMovSsShadow ? 0x4 : 0x7;   // SMI always blocks
+  if ((Interruptibility & BlockingMask) != 0) {
     return FALSE;
   }
   if (VmxRead (VMCS_GUEST_RFLAGS, &Rflags) != EFI_SUCCESS) {
@@ -3943,6 +3950,15 @@ GuestCanAcceptInterrupt (
     return FALSE;
   }
   return TRUE;
+}
+
+STATIC
+BOOLEAN
+GuestCanAcceptInterrupt (
+  VOID
+  )
+{
+  return GuestCanAcceptInterruptEx (FALSE);
 }
 
 //
@@ -4057,7 +4073,25 @@ VmxDeliverQueuedInterruptBeforeHalt (
     return FALSE;
   }
   if (!GuestCanAcceptInterrupt ()) {
-    return FALSE;
+    UINT64  Interruptibility = 0;
+
+    //
+    // V23-7: at the HLT instruction boundary the STI/MOV-SS shadow has just
+    // expired - the HLT was the instruction it protected - so if those are the
+    // only blocking bits, clear them and deliver here.  This preserves the S3
+    // fix's purpose (the ACKed vector must not be stranded behind a halted CPU
+    // that never evaluates interrupt-window exiting) without its side effect:
+    // the v20 fix RETIRED the HLT in this case, so a guest parked on
+    // `cli; hlt` fell through to the next instruction instead of staying
+    // parked.  SMI blocking (bit 2) is real state and is NOT ignored.
+    //
+    if (!GuestCanAcceptInterruptEx (TRUE)) {
+      return FALSE;
+    }
+    if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) == EFI_SUCCESS) {
+      (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                      Interruptibility & ~(UINT64)0x3);
+    }
   }
   VmxSetHaltMwaitExiting (FALSE);
   mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
@@ -4416,6 +4450,8 @@ HandleInterruptWindow (
 //
 STATIC UINT32  mExitCounts[64];
 STATIC UINT32  mHltLogged = 0;
+STATIC UINT32  mHltParkedWithQueue = 0;   // V23-7 diagnostics, bounded
+STATIC UINT32  mHltRetireWithQueue = 0;
 STATIC UINT32  mStringIoLogged = 0;
 STATIC UINT32  IsIoLogged = 0;
 STATIC UINT32  mTotalExits = 0;
@@ -4643,20 +4679,63 @@ HandleHlt (
   CpuIndex = VmxGetCurrentCpuIndex ();
   if (CpuIndex < SSE42HV_MAX_VCPU &&
       VmxPeekInterrupt ((UINT32)CpuIndex, &PendingInfo)) {
-    //
-    // An ACKed interrupt is queued but could not be injected: the guest is in
-    // an STI/MOV-SS shadow or has RFLAGS.IF=0.  Do not park it behind a halted
-    // CPU (the window exit cannot fire from that state).  Retire the HLT and
-    // let the guest run on; the halt exiting bits stay armed, so the guest's
-    // next HLT re-enters here and the window exit delivers the vector as soon
-    // as the shadow clears.
-    //
-    if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == EFI_SUCCESS &&
-        InsnLen != 0 && InsnLen <= 15) {
-      gGuestCurrent->OrigRip += InsnLen;
-      VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+    BOOLEAN  CanPark;
+
+    if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) != EFI_SUCCESS) {
+      Interruptibility = 0x7;                  // conservative: cannot park
     }
-    return ExitActionResume;
+    //
+    // V23-7: the queued vector was not delivered above, so the guest is not
+    // interruptible for a lasting reason - IF=0, VIP, or SMI blocking - not
+    // because of the transient STI/MOV-SS shadow (that case was cleared and
+    // injected).  A real CPU that executed `cli; hlt` stays halted until an
+    // NMI/INIT/SMI, so keep the HLT activity state with the vector queued: a
+    // Windows AP trampoline parked in `cli; hlt` must not fall through to the
+    // instruction after the HLT.  The interrupt-window exit stays armed, so
+    // whichever event later makes this CPU run again delivers the vector from
+    // HandleInterruptWindow/HandleExternalInterrupt.  (The S3 fix needed the
+    // opposite shape only for the STI-shadow case, and that is now handled
+    // without retiring the HLT - see VmxDeliverQueuedInterruptBeforeHalt.)
+    //
+    CanPark = ((Interruptibility & 0x4) == 0) &&
+              !gVmxContext[CpuIndex].GuestVm86Mode &&
+              !gVmxContext[CpuIndex].SipiVm86Guest &&
+              !gVmxContext[CpuIndex].WakeVm86Phase;
+    if (!CanPark) {
+      //
+      // SMI blocking, or a VM86 guest whose SS.DPL makes the HLT activity
+      // state illegal: keep the pre-v23 shape - retire the HLT and let the
+      // guest run on, with the window exit armed and the HLT exiting still
+      // armed so the guest's next HLT re-enters here.
+      //
+      if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == EFI_SUCCESS &&
+          InsnLen != 0 && InsnLen <= 15) {
+        gGuestCurrent->OrigRip += InsnLen;
+        VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+      }
+      if (mHltRetireWithQueue < 4) {
+        mHltRetireWithQueue++;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] HLT: vector 0x%x queued but no legal HLT state "
+                "(interruptib=0x%lx) - retiring the HLT instead (%lu)\n",
+                (UINT32)(PendingInfo & 0xFF),
+                (UINT64)Interruptibility, (UINT64)mHltRetireWithQueue));
+      }
+      return ExitActionResume;
+    }
+    if (mHltParkedWithQueue < 4) {
+      mHltParkedWithQueue++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] HLT: guest parked with vector 0x%x still queued "
+              "(IF=0, interruptib=0x%lx) - staying halted; window exiting "
+              "delivers it when the guest becomes interruptible (%lu)\n",
+              (UINT32)(PendingInfo & 0xFF), (UINT64)Interruptibility,
+              (UINT64)mHltParkedWithQueue));
+    }
+    //
+    // Fall through to the common park path below: the HLT completed
+    // architecturally, so retire its RIP and enter the HLT activity state.
+    //
   }
 
   //
