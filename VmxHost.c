@@ -1381,6 +1381,16 @@ VmxHostNotifyExitBootServices (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] VmxHost: ExitBootServices seen - exit path runs from "
           "relocated image at 0x%lx\n", (UINT64)mRelocatedImageBase));
+  //
+  // Arm the bounded post-EBS handoff trace (no-op unless the diagnostic is
+  // compiled in).  The OS loader's jump to the kernel, and the kernel's first
+  // exits, are the only record of the handoff if the OS prints nothing.
+  // Guarded so a production build (SSE42HV_POST_EBS_TRACE = 0) emits exactly
+  // the code it emitted before the diagnostic existed.
+  //
+#if SSE42HV_POST_EBS_TRACE
+  VmxExitArmPostBootTrace ();
+#endif
 }
 
 // -------------------------------------------------------------------

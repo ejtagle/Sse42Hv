@@ -137,6 +137,17 @@ VmxTraceIllusionStack (
   );
 
 //
+// Bounded post-ExitBootServices handoff trace (SSE42HV_POST_EBS_TRACE): arm it
+// when the OS loader leaves boot services, and the first few VM exits after
+// that print the guest's RIP/CS/CR0/CR3/EFER (plus a page walk).  A no-op when
+// the diagnostic is compiled out.  See the block comment in VmxExit.c.
+//
+VOID
+VmxExitArmPostBootTrace (
+  VOID
+  );
+
+//
 // Real-mode (VM86) interrupt frame.  The push and the IRET pop are exported so
 // the in-guest KAT can round-trip a frame through the exact code the VM86
 // emulation uses (SDM: [SP]=IP, [SP+2]=CS, [SP+4]=FLAGS).  See VmxExit.c.

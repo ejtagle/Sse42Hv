@@ -2454,6 +2454,171 @@ VmxDumpModeEvents (
 }
 
 //
+// POST-EXITBOOTSERVICES HANDOFF TRACE (SSE42HV_POST_EBS_TRACE, default 0).
+//
+// Armed from the ExitBootServices notification, which runs as guest firmware
+// code; printed from the VM-exit path, which runs from the relocated image.
+// The arming value therefore travels through VmxHostSyncScalar, the same
+// mechanism gCompatBsState uses (a plain global would leave the relocated
+// copy - the one the exit path reads - untouched).
+//
+// Why one line per exit: after ExitBootServices the OS loader hands the CPU to
+// the kernel, and the kernel's first phase prints nothing on any channel we
+// can read.  "The machine went quiet" then admits three very different
+// explanations - a bad handoff target, a kernel that dies before its debugger
+// exists, a kernel that legitimately stops polling - and the guest state at
+// each exit distinguishes them.  A RIP that the CR3 in force does not map is
+// the signature of the three mode bugs this driver has already had, so the
+// first exits and the first faults also get a page-table walk.
+//
+#if SSE42HV_POST_EBS_TRACE
+
+STATIC UINT32  mPostBootLinesLeft;   // the relocated copy drives the exit path
+STATIC UINT32  mPostBootWalks;
+STATIC UINT32  mPostBootFaults;
+
+//
+// One compact line: does the guest's current CR3 map this linear address?
+//
+STATIC
+VOID
+VmxPostBootWalk (
+  IN UINT64  Va
+  )
+{
+  UINTN   Cr3;
+  UINTN   Table;
+  UINTN   Index;
+  UINT64  Pml4e;
+  UINT64  Pdpte;
+  UINT64  Pde;
+  UINT64  Pte;
+
+  Pml4e = 0;
+  Pdpte = 0;
+  Pde   = 0;
+  Pte   = 0;
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_CR3, &Cr3))) {
+    return;
+  }
+  Table = (UINTN)Cr3 & ~(UINTN)0xFFF;
+  Index = (UINTN)((Va >> 39) & 0x1FF);
+  if (!EFI_ERROR (VmxHostReadGuestPhysical (
+                    NULL, (UINT64)Table + Index * 8, &Pml4e, 8)) &&
+      ((Pml4e & 1) != 0)) {
+    Table = (UINTN)(Pml4e & 0x000FFFFFFFFFF000ULL);
+    Index = (UINTN)((Va >> 30) & 0x1FF);
+    if (!EFI_ERROR (VmxHostReadGuestPhysical (
+                      NULL, (UINT64)Table + Index * 8, &Pdpte, 8)) &&
+        ((Pdpte & 1) != 0) && ((Pdpte & BIT7) == 0)) {
+      Table = (UINTN)(Pdpte & 0x000FFFFFFFFFF000ULL);
+      Index = (UINTN)((Va >> 21) & 0x1FF);
+      if (!EFI_ERROR (VmxHostReadGuestPhysical (
+                        NULL, (UINT64)Table + Index * 8, &Pde, 8)) &&
+          ((Pde & 1) != 0) && ((Pde & BIT7) == 0)) {
+        Table = (UINTN)(Pde & 0x000FFFFFFFFFF000ULL);
+        Index = (UINTN)((Va >> 12) & 0x1FF);
+        (VOID)VmxHostReadGuestPhysical (
+                NULL, (UINT64)Table + Index * 8, &Pte, 8);
+      }
+    }
+  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] POSTWALK va=0x%lx cr3=0x%lx pml4=0x%lx pdpt=0x%lx "
+          "pd=0x%lx pt=0x%lx\n",
+          Va, (UINT64)Cr3, Pml4e, Pdpte, Pde, Pte));
+}
+
+STATIC
+VOID
+VmxTracePostBootExit (
+  IN UINT16  Basic,
+  IN UINTN   Rip
+  )
+{
+  UINTN   Cpu;
+  UINTN   Cs;
+  UINTN   Cr0;
+  UINTN   Cr3;
+  UINTN   Rflags;
+  UINTN   IntInfo;
+  UINTN   ErrCode;
+  UINT64  Efer;
+  UINT32  Seq;
+
+  if (mPostBootLinesLeft == 0) {
+    return;
+  }
+  mPostBootLinesLeft--;
+  Seq = SSE42HV_POST_EBS_TRACE_LINES - mPostBootLinesLeft;
+  Cpu = VmxExitCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  Cs      = 0;
+  Cr0     = 0;
+  Cr3     = 0;
+  Rflags  = 0;
+  IntInfo = 0;
+  ErrCode = 0;
+  (VOID)VmxRead (VMCS_GUEST_CS_SELECTOR, &Cs);
+  (VOID)VmxRead (VMCS_GUEST_CR0, &Cr0);
+  (VOID)VmxRead (VMCS_GUEST_CR3, &Cr3);
+  (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Rflags);
+  Efer = gVmxContext[Cpu].GuestEfer;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] POSTEBS n=%lu cpu%lu basic=%u rip=0x%lx cs=0x%lx "
+          "cr0=0x%lx cr3=0x%lx efer=0x%lx\n",
+          (UINT64)Seq, (UINT64)Cpu, (UINT32)Basic, (UINT64)Rip, (UINT64)Cs,
+          (UINT64)Cr0, (UINT64)Cr3, Efer));
+  if (Basic == VmxExitReasonExceptionNmi) {
+    mPostBootFaults++;
+    if (!EFI_ERROR (VmxRead (VMCS_RO_EXIT_INTERRUPT_INFO, &IntInfo))) {
+      if ((IntInfo & VM_EXIT_INTR_ERROR_CODE_VALID) != 0) {
+        (VOID)VmxRead (VMCS_RO_EXIT_INTERRUPT_ERROR, &ErrCode);
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] POSTEBS exc cpu%lu vec=0x%lx int=0x%lx err=0x%lx "
+              "cr2=0x%lx rflags=0x%lx\n",
+              (UINT64)Cpu, (UINT64)VM_EXIT_INTR_VECTOR (IntInfo),
+              (UINT64)IntInfo, (UINT64)ErrCode,
+              (UINT64)mGuestCr2PerCpu[Cpu], (UINT64)Rflags));
+    }
+  }
+  //
+  // First few exits: is the instruction pointer mapped by the CR3 in force?
+  // First few faults: the same for the faulting linear address.  Bounded.
+  //
+  if (mPostBootWalks < 4 ||
+      (Basic == VmxExitReasonExceptionNmi && mPostBootWalks < 12)) {
+    mPostBootWalks++;
+    VmxPostBootWalk ((UINT64)Rip);
+    if (Basic == VmxExitReasonExceptionNmi &&
+        (mGuestCr2PerCpu[Cpu] >> 32) == 0) {
+      VmxPostBootWalk ((UINT64)mGuestCr2PerCpu[Cpu]);
+    }
+  }
+}
+
+#endif // SSE42HV_POST_EBS_TRACE
+
+//
+// Arm the handoff trace.  Called from the ExitBootServices notification; the
+// counter has to reach the relocated image's copy because the exit path runs
+// from there.
+//
+VOID
+VmxExitArmPostBootTrace (
+  VOID
+  )
+{
+#if SSE42HV_POST_EBS_TRACE
+  mPostBootLinesLeft = SSE42HV_POST_EBS_TRACE_LINES;
+  VmxHostSyncScalar (&mPostBootLinesLeft, sizeof (mPostBootLinesLeft));
+#endif
+}
+
+//
 // Physical-memory hex dump from VMX root.  Diagnostic only: the host runs on
 // its own identity page tables, so any RAM address below 4 GiB is valid here.
 // Only compiled when a diagnostic that uses it is enabled (an unused STATIC
@@ -7363,6 +7528,14 @@ VmxExitDispatch (
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
+
+#if SSE42HV_POST_EBS_TRACE
+  //
+  // Bounded handoff trace: the first exits after the OS loader left boot
+  // services.  Prints nothing until ExitBootServices arms it.
+  //
+  VmxTracePostBootExit (Basic, (UINTN)Guest->OrigRip);
+#endif
 
   //
   // A VM86 thunk halted by HandleVm86Privileged is parked in the HLT activity

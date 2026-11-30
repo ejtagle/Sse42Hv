@@ -54,6 +54,28 @@
 //
 #define SSE42HV_WINPE_THUNK_SRC  0
 
+//
+// POST-EXITBOOTSERVICES HANDOFF TRACE (bounded).
+//
+// After the OS loader calls ExitBootServices the guest runs a long stretch of
+// kernel code before anything of the OS's own reaches a channel we can read.
+// On the Windows path the machine simply went quiet there, and "quiet" is
+// ambiguous: a wrong handoff target, a kernel that dies before its debugger
+// exists, and a kernel that legitimately stops polling all look the same from
+// outside.  With this on, the first few VM exits after ExitBootServices are
+// printed one line each (exit reason, guest RIP/CS/CR0/CR3/EFER, and for
+// exceptions the interruption info/error code/CR2), plus a page-table walk for
+// the guest RIP on the first exits and on the first faults.  That is exactly
+// the RIP/CR3 consistency check the three mode bugs needed.
+//
+// Bounded to SSE42HV_POST_EBS_TRACE_LINES lines per boot; DEBUG_ERROR (this
+// firmware's mask filters DEBUG_WARN) and only after ExitBootServices, so a
+// normal boot is unaffected.  OFF by default: the Linux rigs also call
+// ExitBootServices and their logs are compared line by line.
+//
+#define SSE42HV_POST_EBS_TRACE        0
+#define SSE42HV_POST_EBS_TRACE_LINES  160
+
 
 //
 // Run a SIPI-initialised AP in virtual-8086 mode instead of interpreting its
