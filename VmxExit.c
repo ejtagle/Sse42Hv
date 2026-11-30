@@ -6449,12 +6449,64 @@ HandleIoInstruction (
 //
 STATIC UINT32 mCr3Reasserts[SSE42HV_MAX_VCPU];
 
+//
+// Legacy-PAE PDPTE hygiene, required before entering a non-IA-32e guest with
+// CR4.PAE and CR0.PG.  See the call site for the measurement.
+//
+// The four PDPTEs live in a 32-byte aligned table inside the page CR3 points
+// at.  Only the reserved bits are touched, and only when the entry is present,
+// so the guest's own view of its page tables does not change.
+//
+STATIC UINT32 mPdptSanitized[SSE42HV_MAX_VCPU];
+
+STATIC
+VOID
+VmxSanitizeLegacyPdpt (
+  VOID
+  )
+{
+  UINTN             Cr0 = 0;
+  UINTN             Cr3 = 0;
+  UINTN             Cr4 = 0;
+  volatile UINT64  *Pdpt;
+  UINTN             i;
+  UINT64            Entry;
+  BOOLEAN           Changed = FALSE;
+
+  if (VmxRead (VMCS_GUEST_CR0, &Cr0) != EFI_SUCCESS ||
+      VmxRead (VMCS_GUEST_CR4, &Cr4) != EFI_SUCCESS ||
+      VmxRead (VMCS_GUEST_CR3, &Cr3) != EFI_SUCCESS) {
+    return;
+  }
+  if (((Cr0 & CR0_PG) == 0) || ((Cr4 & BIT5) == 0)) {
+    return;         // legacy PAE paging is not in use
+  }
+
+  Pdpt = (volatile UINT64 *)(UINTN)(Cr3 & ~(UINTN)0x1F);
+  if ((UINTN)Pdpt < 0x100000) {
+    return;         // no table there; let the entry check report it
+  }
+  for (i = 0; i < 4; i++) {
+    Entry = Pdpt[i];
+    if (((Entry & BIT0) != 0) && ((Entry & 0x1E6) != 0)) {
+      Pdpt[i] = Entry & ~(UINT64)0x1E6;
+      Changed = TRUE;
+    }
+  }
+  if (Changed) {
+    UINTN CpuIdx = VmxGetCurrentCpuIndex ();
+    if (CpuIdx < SSE42HV_MAX_VCPU) {
+      mPdptSanitized[CpuIdx]++;
+    }
+  }
+}
+
 EFI_STATUS
 EFIAPI
 VmxPrepareGuestEntryMode (
   VOID
   )
-  {
+{
     UINTN   EntryControls;
     UINTN   CpuIdx;
     UINT64  GuestEfer;
@@ -6536,6 +6588,23 @@ VmxPrepareGuestEntryMode (
       NewControls |= VM_ENTRY_LONG_MODE;
     } else {
       NewControls &= ~VM_ENTRY_LONG_MODE;
+      //
+      // Legacy (non-IA-32e) PAE guest: the processor re-loads the four PDPTEs
+      // from CR3 on every VM entry and rejects the entry with invalid guest
+      // state when a *present* PDPTE has bits 1-2 or 5-8 set (SDM Vol. 3C
+      // 26.3.1, "VM-entry checks on guest state").  A CPU that has walked
+      // those tables sets A (bit 5) in memory, so the second entry with the
+      // same CR3 is rejected even though the guest changed nothing.
+      //
+      // Measured on the Windows 11 25H2 boot path: bootmgfw drops the CPU to
+      // 32-bit PAE paging (EFER=0, CR0=0x80010033, CR4.PAE=1) at RIP
+      // 0x6D0FA5 with CR3=0x1AB000 whose PDPTE0 reads 0x1AE023 (P|A), and
+      // Bochs then reports "VMENTER: Guest State PDPTRs Checks Failed" and
+      // the machine stops.  Clearing the reserved bits in place is invisible
+      // to the guest - the paging walk ignores bits 1-2 and 5-8 - and makes
+      // the state re-enterable.
+      //
+      VmxSanitizeLegacyPdpt ();
     }
 
     if (NewControls != (UINT32)EntryControls) {
@@ -6585,6 +6654,9 @@ DumpGuestStateOnEntryFailure (
           (UINT64)gVmxHostBlock.Pdpt32Phys,
           (UINT32)(gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode ? 1 : 0),
           (UINT64)mCr3Reasserts[VmxExitCpuIndex ()]));
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv]   legacy-PAE PDPTE sanitizations on this CPU = %lu\n",
+          (UINT64)mPdptSanitized[VmxExitCpuIndex ()]));
   if (gVmxHostBlock.Pdpt32Phys != 0) {
     UINTN  i;
     for (i = 0; i < 4; i++) {
