@@ -184,3 +184,18 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   # configuration table.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort|0x0604|UINT16|0x00000003
+
+  #
+  # TEST-ONLY CPU-gate fault injection (default 0 = production).  The gate
+  # refusal branches exist for hardware that cannot be debugged, so they
+  # must be exercised: a refusal path that never runs is the bug that ships.
+  # Values:
+  #   0 = normal
+  #   1 = force the unsupported-family refusal
+  #   2 = force the missing IA-32e-mode-guest refusal
+  #   3 = force NMI-exiting absence (must WARN and degrade, not refuse)
+  #   4 = force the unsupported-NetBurst-model refusal
+  # The build helper patches this value in a private DSC copy; it is never
+  # enabled in a shipped image.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvCpuGateFault|0|UINT32|0x0000000F

@@ -107,6 +107,7 @@ gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic
 
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort
+  gSse42HvTokenSpaceGuid.PcdSse42HvCpuGateFault
 
 [Depex]
   #

@@ -23,6 +23,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/IoLib.h>
+#include <Library/PcdLib.h>
 #include <Guid/EventGroup.h>
 #include <Protocol/Cpu.h>
 #include <Protocol/MpService.h>
@@ -30,6 +31,7 @@
 #include <Register/Intel/Msr.h>
 
 #include "Internal.h"
+#include "CpuGate.h"
 #include "Apic.h"
 #include "MadtX2Apic.h"
 #include "Emulator.h"
@@ -96,13 +98,6 @@ Sse42HvApSelfStart (
   );
 
 //
-// CPUID leaves we use to confirm we are on a Core 2 class CPU.
-//
-#define CPUID_FAMILY_MODEL(Eax)  (((Eax) >> 4) & 0xFFF)
-#define CPUID_FAMILY(Fm)         (((Fm) >> 4) & 0xF)
-#define CPUID_MODEL(Fm)          ((Fm) & 0xF)
-
-//
 // CPUID.1H:ECX feature bits used in this file.  The advertised/hidden
 // policy itself lives in Cpuid.c (CPUID_ADVERTISED_SET /
 // CPUID_HIDDEN_SET); this table mirrors it so a regression in either
@@ -121,62 +116,483 @@ Sse42HvApSelfStart (
 #define CPUID_FEATURE_RDRAND     BIT30
 #define CPUID_FEATURE_HYPERVISOR BIT31
 
+//
+// VMX capability bits the gate verifies before it lets the driver install.
+// The control-field definitions themselves live in Vmx.h; only the two
+// architectural bits that are not in that header's control tables are
+// named here.
+//
+#define CPU_GATE_VMX_BASIC_TRUE_CTLS  BIT55   ///< IA32_VMX_BASIC: TRUE_* MSRs exist
+#define CPU_GATE_EXIT_HOST_64BIT      BIT9    ///< VM-exit control: host address-space size
+
+//
+// Test-only fault injection (PcdSse42HvCpuGateFault; zero in production).
+// A refusal path that never runs is a bug, so the gate's two refusal
+// branches and the NMI-exiting degrade path can each be forced at boot and
+// observed on the serial log.  See docs/CPU_COMPATIBILITY.md.
+//
+#define CPU_GATE_FAULT_NONE          0u
+#define CPU_GATE_FAULT_FAMILY        1u   ///< force the unsupported-family refusal
+#define CPU_GATE_FAULT_IA32E_GUEST   2u   ///< force the missing IA-32e-guest refusal
+#define CPU_GATE_FAULT_NMI           3u   ///< force NMI-exiting absence (must WARN, not refuse)
+#define CPU_GATE_FAULT_MODEL         4u   ///< force the unsupported-model refusal
+
+/**
+  VMX capability data the gate reads before VMXON.  Reading these MSRs is
+  legal on any CPU with CPUID.1H:ECX.VMX set, and is the only way to know
+  what this particular silicon offers: family/model is a hint, capability
+  MSRs are the evidence.
+**/
+typedef struct {
+  UINT64   VmxBasic;       ///< IA32_VMX_BASIC
+  BOOLEAN  TrueControls;   ///< IA32_VMX_BASIC[55]: IA32_VMX_TRUE_* exist
+  UINT32   PinAllowed1;    ///< pin-based controls: allowed-1 bits
+  UINT32   ProcAllowed1;   ///< primary processor-based controls: allowed-1 bits
+  UINT32   ExitAllowed1;   ///< VM-exit controls: allowed-1 bits
+  UINT32   EntryAllowed1;  ///< VM-entry controls: allowed-1 bits
+  UINT64   Cr4Fixed0;      ///< IA32_VMX_CR4_FIXED0
+  UINT64   Cr4Fixed1;      ///< IA32_VMX_CR4_FIXED1
+  UINT64   VmxMisc;        ///< IA32_VMX_MISC
+} SSE42HV_VMX_CAPABILITIES;
+
+/**
+  Read the VMX capability MSRs into @p Caps.
+
+  The TRUE_* variants are authoritative when IA32_VMX_BASIC[55] is set; on
+  older silicon those MSRs do not exist (reading them would #GP), so the
+  legacy capability MSRs are used instead.  The gate never reads a TRUE_*
+  MSR unless VMX_BASIC says it exists.
+**/
+STATIC
+VOID
+Sse42HvReadVmxCapabilities (
+  OUT SSE42HV_VMX_CAPABILITIES  *Caps
+  )
+{
+  UINT64  PinMsr;
+  UINT64  ProcMsr;
+  UINT64  ExitMsr;
+  UINT64  EntryMsr;
+
+  ZeroMem (Caps, sizeof (*Caps));
+
+  Caps->VmxBasic     = AsmReadMsr64 (MSR_IA32_VMX_BASIC);
+  Caps->TrueControls = (Caps->VmxBasic & CPU_GATE_VMX_BASIC_TRUE_CTLS) != 0;
+
+  if (Caps->TrueControls) {
+    PinMsr   = AsmReadMsr64 (MSR_IA32_VMX_TRUE_PINBASED_CTLS);
+    ProcMsr  = AsmReadMsr64 (MSR_IA32_VMX_TRUE_PROCBASED_CTLS);
+    ExitMsr  = AsmReadMsr64 (MSR_IA32_VMX_TRUE_EXIT_CTLS);
+    EntryMsr = AsmReadMsr64 (MSR_IA32_VMX_TRUE_ENTRY_CTLS);
+  } else {
+    PinMsr   = AsmReadMsr64 (MSR_IA32_VMX_PINBASED_CTLS);
+    ProcMsr  = AsmReadMsr64 (MSR_IA32_VMX_PROCBASED_CTLS);
+    ExitMsr  = AsmReadMsr64 (MSR_IA32_VMX_EXIT_CTLS);
+    EntryMsr = AsmReadMsr64 (MSR_IA32_VMX_ENTRY_CTLS);
+  }
+
+  Caps->PinAllowed1   = (UINT32)(PinMsr   >> 32);
+  Caps->ProcAllowed1  = (UINT32)(ProcMsr  >> 32);
+  Caps->ExitAllowed1  = (UINT32)(ExitMsr  >> 32);
+  Caps->EntryAllowed1 = (UINT32)(EntryMsr >> 32);
+
+  Caps->Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
+  Caps->Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
+  Caps->VmxMisc   = AsmReadMsr64 (MSR_IA32_VMX_MISC);
+}
+
+/**
+  Log the one-line consequence shared by every refusal: nothing was allowed
+  to start.  Kept separate because the platform's DEBUG line buffer is 256
+  bytes - a single 400-byte refusal would be truncated mid-sentence on the
+  only console a refused machine has.
+**/
+STATIC
+VOID
+Sse42HvLogGateNotInstalled (
+  VOID
+  )
+{
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] CPU gate: NOT installed - no VMXON, no VMCS, no guest "
+          "launch\n"));
+}
+
+/**
+  Refuse (return FALSE) unless @p Present, logging the missing capability
+  and what it means in terms of the driver's behaviour.
+
+  The message is deliberately split into short lines: BaseDebugLibSerialPort
+  truncates one DEBUG() at 256 bytes, so a single self-contained paragraph
+  would lose exactly the part that explains the refusal.
+**/
+STATIC
+BOOLEAN
+Sse42HvRequireVmxCapability (
+  IN BOOLEAN      Present,
+  IN CONST CHAR8  *Capability,
+  IN CONST CHAR8  *Consequence
+  )
+{
+  if (Present) {
+    return TRUE;
+  }
+
+  DEBUG ((
+    DEBUG_ERROR,
+    "[Sse42Hv] CPU gate: REFUSE - VMX capability missing: %a\n",
+    Capability));
+  DEBUG ((
+    DEBUG_ERROR,
+    "[Sse42Hv] CPU gate: why it is fatal: %a\n",
+    Consequence));
+  Sse42HvLogGateNotInstalled ();
+  return FALSE;
+}
+
+/**
+  Decide whether this driver can install on the current host CPU.
+
+  The family/model policy only says which CPUs are *candidates*.  Whether
+  this particular part actually has the VT-x features the driver relies on
+  is then verified from CPUID and the VMX capability MSRs, because a
+  family/model test cannot see fusing, BIOS settings, or early steppings.
+
+  Refusals happen here - before any allocation, CR4.VMXE write, VMXON or
+  guest launch - so a refused machine is left exactly as the firmware left
+  it, with a serial log naming the reason.
+
+  @retval TRUE   Install the hypervisor.
+  @retval FALSE  Do not install (unsupported CPU, no VT-x, or missing VMX
+                 capability).
+**/
 STATIC
 BOOLEAN
 ShouldRunHere (
   VOID
   )
 {
-  UINT32  Eax, Ebx, Ecx, Edx;
-  UINT32  FamilyModel;
-  UINT32  Family;
-  UINT32  Model;
-  UINT32  ExtModel;
+  UINT32                     MaxLeaf;
+  UINT32                     Eax;
+  UINT32                     Ebx;
+  UINT32                     Ecx;
+  UINT32                     Edx;
+  UINT32                     Family;
+  UINT32                     Model;
+  UINT32                     Stepping;
+  BOOLEAN                    HasSse42;
+  UINT32                     Fault;
+  UINT64                     FeatureControl;
+  SSE42HV_VMX_CAPABILITIES   Caps;
+  SSE42HV_CPU_GATE_VERDICT   Verdict;
 
   //
-  // CPUID.0: confirm vendor is "GenuineIntel".
+  // CPUID.0: confirm vendor is "GenuineIntel".  Also require CPUID.1 to
+  // exist - every VMX-capable part has it, but do not read a leaf that the
+  // CPU says is out of range.
   //
-  AsmCpuid (0, &Eax, &Ebx, &Ecx, &Edx);
+  AsmCpuid (0, &MaxLeaf, &Ebx, &Ecx, &Edx);
   if (!(Ebx == 0x756E6547 && Edx == 0x49656E69 && Ecx == 0x6C65746E)) {
-    DEBUG ((DEBUG_ERROR, "[Sse42Hv] not Intel CPU\n"));
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: REFUSE - not a GenuineIntel CPU "
+            "(vendor 0x%x 0x%x 0x%x); this driver only runs on Intel "
+            "VT-x parts. The driver was NOT installed.\n",
+            Ebx, Edx, Ecx));
+    return FALSE;
+  }
+  if (MaxLeaf < 1) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: REFUSE - CPUID max basic leaf is %u, so "
+            "CPUID.1H (VT-x feature bit) does not exist. The driver was NOT "
+            "installed.\n", MaxLeaf));
     return FALSE;
   }
 
   //
-  // CPUID.1: family / model / SSE4.2 feature bit.
+  // CPUID.1: family / model / stepping and the two feature bits that decide
+  // whether this driver is relevant at all.
   //
   AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
-  FamilyModel = CPUID_FAMILY_MODEL (Eax);
-  Family      = CPUID_FAMILY (FamilyModel);
-  Model       = CPUID_MODEL (FamilyModel);
-  ExtModel    = (FamilyModel >> 8) & 0xF;
-  Model      |= (ExtModel << 4);
-  Family     += (ExtModel << 4);
+  Sse42HvDecodeCpuidSignature (Eax, &Family, &Model, &Stepping);
+  HasSse42 = (Ecx & CPUID_FEATURE_SSE42) != 0;
 
-  if (Family != 6) {
-    DEBUG ((DEBUG_ERROR, "[Sse42Hv] family %u not Core-class\n", Family));
+  //
+  // Test-only fault injection.  Applied after the real CPUID decode so the
+  // log shows both the real CPU and the forced verdict.
+  //
+  Fault = FixedPcdGet32 (PcdSse42HvCpuGateFault);
+  if (Fault != CPU_GATE_FAULT_NONE) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: TEST HOOK active - "
+            "PcdSse42HvCpuGateFault=%u; the verdict below is FORCED and "
+            "must not be read as a real CPU capability result\n", Fault));
+    if (Fault == CPU_GATE_FAULT_FAMILY) {
+      Family = 7;
+      Model  = 0;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] CPU gate: TEST HOOK forcing unsupported family 7 "
+              "model 0x0\n"));
+    } else if (Fault == CPU_GATE_FAULT_MODEL) {
+      Family = 0xF;
+      Model  = 7;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] CPU gate: TEST HOOK forcing unsupported NetBurst "
+              "model 0x7\n"));
+    }
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU: GenuineIntel family %u (0x%x) model 0x%x stepping "
+          "0x%x (%a), hardware SSE4.2=%u\n",
+          Family, Family, Model, Stepping,
+          Sse42HvCpuClassName (Family, Model), HasSse42 ? 1 : 0));
+
+  //
+  // Family/model policy.  This is a candidate filter only: a NetBurst
+  // family/model match does not imply VT-x (Willamette/Northwood have
+  // none), and CPUID.VMX is checked immediately below.
+  //
+  Verdict = Sse42HvClassifyCpu (Family, Model, HasSse42);
+  switch (Verdict) {
+    case Sse42HvCpuAccept:
+      break;
+
+    case Sse42HvCpuSkipHasSse42:
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] CPU gate: SKIP - this CPU already advertises SSE4.2 "
+              "(CPUID.1H:ECX bit 20); the driver exists to emulate it and is "
+              "not needed. Not installed.\n"));
+      return FALSE;
+
+    case Sse42HvCpuSkipModel:
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] CPU gate: SKIP - family 6 model 0x%x is at/after "
+              "Sandy Bridge (>= 0x25) and has SSE4.2 by definition; the "
+              "driver is not needed. Not installed.\n", Model));
+      return FALSE;
+
+    case Sse42HvCpuRejectModel:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - unsupported NetBurst model 0x%x "
+              "(family 15)\n", Model));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: supported NetBurst models are 0x0-0x6 "
+              "(Presler/Cedar Mill/Dempsey are the newest)\n"));
+      Sse42HvLogGateNotInstalled ();
+      return FALSE;
+
+    case Sse42HvCpuRejectFamily:
+    default:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - unsupported CPU family/model: "
+              "family %u model 0x%x stepping 0x%x (%a)\n",
+              Family, Model, Stepping, Sse42HvCpuClassName (Family, Model)));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: supported: Intel family 6 model < 0x25 "
+              "or family 15 (NetBurst) model <= 0x6, without SSE4.2\n"));
+      Sse42HvLogGateNotInstalled ();
+      return FALSE;
+  }
+
+  //
+  // VT-x must actually be exposed.  A family/model match with this bit
+  // clear is the common case for T5500/P7350/Celeron/E5xxx parts whose
+  // VT-x is fused off or disabled by firmware - the precise reason the
+  // driver cannot install, and the reason the family gate alone would
+  // have been a false negative.
+  //
+  if ((Ecx & CPUID_FEATURE_VMX) == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: REFUSE - CPUID.1H:ECX.VMX=0: this CPU/"
+            "firmware exposes no Intel VT-x\n"));
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: on mobile parts check the BIOS VT-x "
+            "toggle; T5500, non-Apple P7350 and some E5xxx/Celeron S-Specs "
+            "are fused off\n"));
+    Sse42HvLogGateNotInstalled ();
     return FALSE;
   }
 
   //
-  // Core 2 Duo models: 0xF (Merom), 0x16 (Merom/Penryn), 0x17 (Penryn),
-  // 0x1A (Bloomfield/Nehalem - also lacks SSE4.2 by spec, can run
-  // this code), 0x1F (future-ish Core).  We accept 0x0F..0x1F as
-  // "Core 2 class".  Models >= 0x25 (Sandy Bridge) have SSE4.2 in
-  // hardware and we don't need to install.
+  // IA32_FEATURE_CONTROL: a locked MSR with VMXON-outside-SMX clear means
+  // the firmware has disabled VT-x for this boot and we cannot re-enable
+  // it.  The existing VmxSupported() check still runs per CPU for the
+  // unlocked case and locks the MSR itself; this early check turns the
+  // later, less specific failure into an actionable one.
   //
-  if (Model >= 0x25) {
-    DEBUG ((DEBUG_WARN, "[Sse42Hv] CPU model 0x%x already has SSE4.2\n", Model));
+  FeatureControl = AsmReadMsr64 (MSR_IA32_FEATURE_CONTROL);
+  if (((FeatureControl & BIT0) != 0) && ((FeatureControl & BIT2) == 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: REFUSE - IA32_FEATURE_CONTROL=0x%Lx is "
+            "locked with VMXON-outside-SMX clear\n", FeatureControl));
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: firmware disabled VT-x and the MSR cannot "
+            "be changed; enable 'Virtualization Technology' in firmware "
+            "setup\n"));
+    Sse42HvLogGateNotInstalled ();
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: IA32_FEATURE_CONTROL=0x%Lx (lock=%u "
+          "vmxon-outside-smx=%u)\n",
+          FeatureControl, (UINT32)(FeatureControl & BIT0),
+          (UINT32)((FeatureControl & BIT2) >> 2)));
+
+  //
+  // Read and log the complete capability set before deciding.  Everything
+  // below is evidence from silicon, not an assumption from family/model.
+  //
+  Sse42HvReadVmxCapabilities (&Caps);
+
+  if (Fault == CPU_GATE_FAULT_IA32E_GUEST) {
+    Caps.EntryAllowed1 &= ~(UINT32)VM_ENTRY_LONG_MODE;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: TEST HOOK clearing the IA-32e-mode-guest "
+            "allowed-1 bit\n"));
+  }
+  if (Fault == CPU_GATE_FAULT_NMI) {
+    Caps.PinAllowed1 &= ~(UINT32)PIN_NMI_EXITING;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: TEST HOOK clearing the NMI-exiting allowed-1 "
+            "bit\n"));
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] VMX caps: basic=0x%Lx true-ctrls=%u "
+          "pin.allowed1=0x%x proc.allowed1=0x%x exit.allowed1=0x%x "
+          "entry.allowed1=0x%x cr4.fixed0=0x%Lx cr4.fixed1=0x%Lx "
+          "misc=0x%Lx\n",
+          Caps.VmxBasic, Caps.TrueControls ? 1 : 0,
+          Caps.PinAllowed1, Caps.ProcAllowed1, Caps.ExitAllowed1,
+          Caps.EntryAllowed1, Caps.Cr4Fixed0, Caps.Cr4Fixed1, Caps.VmxMisc));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] VMX caps found: ia32e-guest=%u extint-exit=%u "
+          "msr-bitmaps=%u io-bitmaps=%u cr3-exit=%u nmi-exit=%u "
+          "hlt/mwait-exit=%u/%u pause-exit=%u ptimer=%u wait-for-sipi=%u\n",
+          (Caps.EntryAllowed1 & VM_ENTRY_LONG_MODE) ? 1 : 0,
+          (Caps.PinAllowed1 & PIN_EXTERNAL_INTERRUPT_EXITING) ? 1 : 0,
+          (Caps.ProcAllowed1 & PROC_USE_MSR_BITMAPS) ? 1 : 0,
+          (Caps.ProcAllowed1 & PROC_USE_IO_BITMAPS) ? 1 : 0,
+          ((Caps.ProcAllowed1 & (PROC_CR3_LOAD_EXITING | PROC_CR3_STORE_EXITING)) ==
+           (PROC_CR3_LOAD_EXITING | PROC_CR3_STORE_EXITING)) ? 1 : 0,
+          (Caps.PinAllowed1 & PIN_NMI_EXITING) ? 1 : 0,
+          (Caps.ProcAllowed1 & PROC_HLT_EXITING) ? 1 : 0,
+          (Caps.ProcAllowed1 & PROC_MWAIT_EXITING) ? 1 : 0,
+          (Caps.ProcAllowed1 & PROC_PAUSE_EXITING) ? 1 : 0,
+          (Caps.PinAllowed1 & PIN_PREEMPTION_TIMER) ? 1 : 0,
+          (Caps.VmxMisc & BIT8) ? 1 : 0));
+
+  //
+  // Required controls.  These are not "nice to have": the driver's guest
+  // entry, exit-to-64-bit-host, MSR/IO/CR3 intercepts and root-mode
+  // interrupt handling are built on them, and a part that lacks one would
+  // fail later inside VMLAUNCH or silently stop virtualizing the guest.
+  //
+  // IA-32e mode guest is first because it is the one the CPU audit did not
+  // check: without it VMLAUNCH of a 64-bit guest fails with "invalid guest
+  // state" (instruction error 7), long after the driver has claimed the
+  // machine.
+  //
+  if (!Sse42HvRequireVmxCapability (
+         (Caps.EntryAllowed1 & VM_ENTRY_LONG_MODE) != 0,
+         "IA-32e mode guest (VM-entry control bit 9; IA32_VMX_ENTRY_CTLS/"
+         "IA32_VMX_TRUE_ENTRY_CTLS bit 9)",
+         "a 64-bit guest cannot be entered, so VMLAUNCH would fail with "
+         "'invalid guest state' (VM-instruction error 7) instead of running "
+         "the OS")) {
+    return FALSE;
+  }
+  if (!Sse42HvRequireVmxCapability (
+         (Caps.ExitAllowed1 & CPU_GATE_EXIT_HOST_64BIT) != 0,
+         "host address-space size on VM exit (VM-exit control bit 9)",
+         "the 64-bit host could not be resumed after a VM exit")) {
+    return FALSE;
+  }
+  if (!Sse42HvRequireVmxCapability (
+         (Caps.PinAllowed1 & PIN_EXTERNAL_INTERRUPT_EXITING) != 0,
+         "external-interrupt exiting (pin-based control bit 0)",
+         "interrupts arriving in VMX root would be delivered to the fatal "
+         "host IDT instead of becoming VM exits")) {
+    return FALSE;
+  }
+  if (!Sse42HvRequireVmxCapability (
+         (Caps.ProcAllowed1 & PROC_USE_MSR_BITMAPS) != 0,
+         "MSR bitmaps (processor-based control bit 28)",
+         "guest RDMSR/WRMSR could not be trapped, so the CPUID/MSR "
+         "isolation layer would not run")) {
+    return FALSE;
+  }
+  if (!Sse42HvRequireVmxCapability (
+         (Caps.ProcAllowed1 & PROC_USE_IO_BITMAPS) != 0,
+         "I/O bitmaps (processor-based control bit 25)",
+         "guest IN/OUT - including the PM1a_CNT S3 trap - would execute "
+         "natively")) {
+    return FALSE;
+  }
+  if (!Sse42HvRequireVmxCapability (
+         ((Caps.ProcAllowed1 &
+           (PROC_CR3_LOAD_EXITING | PROC_CR3_STORE_EXITING)) ==
+          (PROC_CR3_LOAD_EXITING | PROC_CR3_STORE_EXITING)),
+         "CR3 load/store exiting (processor-based control bits 15/16)",
+         "guest page-table changes could not be virtualized (the shadow-"
+         "paging and SIPI paths depend on intercepting MOV CR3)")) {
+    return FALSE;
+  }
+  if (!Sse42HvRequireVmxCapability (
+         ((Caps.Cr4Fixed0 & CR4_VMXE) != 0) &&
+         ((Caps.Cr4Fixed1 & CR4_VMXE) != 0),
+         "CR4.VMXE (satisfiable per IA32_VMX_CR4_FIXED0/1 bit 13)",
+         "the VMXON instruction cannot be executed on this CPU")) {
     return FALSE;
   }
 
-  if (Ecx & CPUID_FEATURE_SSE42) {
-    DEBUG ((DEBUG_WARN, "[Sse42Hv] CPUID says SSE4.2 is present - skipping\n"));
-    return FALSE;
+  //
+  // Optional capabilities: each must degrade, never refuse.  Log what was
+  // found and how the driver copes, because these are exactly the
+  // part-to-part differences the compatibility table documents.
+  //
+  if ((Caps.PinAllowed1 & PIN_NMI_EXITING) == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: WARN - NMI exiting unavailable (pin bit 3). "
+            "DEGRADED, not refused\n"));
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: root NMIs are recorded by the root handler; "
+            "the HLT SIPI park runs without NMI protection\n"));
+  }
+  if ((Caps.PinAllowed1 & PIN_PREEMPTION_TIMER) == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: INFO - VMX preemption timer unavailable "
+            "(pin bit 6); reason-52 RIP sampling disabled (diagnostic only)\n"));
+  }
+  if ((Caps.VmxMisc & BIT8) == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: INFO - WAIT_FOR_SIPI activity state "
+            "unavailable (IA32_VMX_MISC bit 8); AP park uses HLT+flag "
+            "fallback\n"));
+  }
+  if ((Caps.ProcAllowed1 & PROC_HLT_EXITING) == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: WARN - HLT exiting unavailable (proc bit 7). "
+            "DEGRADED\n"));
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: a queued ACKed interrupt cannot force a "
+            "halted guest out; delivery waits for the next external event\n"));
+  }
+  if ((Caps.ProcAllowed1 & PROC_MWAIT_EXITING) == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: INFO - MWAIT exiting unavailable (proc bit "
+            "10); only matters if the guest executes MWAIT\n"));
+  }
+  if ((Caps.ProcAllowed1 & PROC_PAUSE_EXITING) == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: INFO - PAUSE exiting unavailable (proc bit "
+            "30); not requested, guest PAUSE runs natively\n"));
   }
 
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] Core 2 class model 0x%x, no SSE4.2 - installing\n",
-          Model));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: ACCEPT - family %u model 0x%x (%a), no SSE4.2, "
+          "all required VMX controls present\n",
+          Family, Model, Sse42HvCpuClassName (Family, Model)));
   return TRUE;
 }
 

@@ -139,6 +139,38 @@ VmxApParkedInHlt (
   return (BOOLEAN)(Activity == GUEST_ACTIVITY_HLT);
 }
 
+//
+// Is NMI exiting offered by this CPU's VMX?  The HLT SIPI park wants it, but
+// some 65 nm / NetBurst parts do not implement it.  Writing a pin-based
+// control bit that is not in the allowed-1 set makes the *next* VM entry fail
+// with "invalid control field" - so this is checked from the capability MSR,
+// never assumed, and the park degrades to "no NMI protection" instead of
+// killing VM entry.
+//
+STATIC BOOLEAN  mNmiExitingSupportKnown;
+STATIC BOOLEAN  mNmiExitingSupported;
+STATIC BOOLEAN  mNmiExitingUnavailableLogged;
+
+STATIC
+BOOLEAN
+VmxNmiExitingSupported (
+  VOID
+  )
+{
+  UINT64  Basic;
+  UINT64  Msr;
+
+  if (!mNmiExitingSupportKnown) {
+    Basic = AsmReadMsr64 (MSR_IA32_VMX_BASIC);
+    Msr = ((Basic & (UINT64)(1ULL << 55)) != 0)
+            ? AsmReadMsr64 (MSR_IA32_VMX_TRUE_PINBASED_CTLS)
+            : AsmReadMsr64 (MSR_IA32_VMX_PINBASED_CTLS);
+    mNmiExitingSupported = ((UINT32)(Msr >> 32) & PIN_NMI_EXITING) != 0;
+    mNmiExitingSupportKnown = TRUE;
+  }
+  return mNmiExitingSupported;
+}
+
 STATIC
 VOID
 VmxParkApInHlt (
@@ -162,17 +194,30 @@ VmxParkApInHlt (
     gGuestCurrent->OrigRflags = ParkRflags;
   }
   //
-  // NMI exiting must be armed, otherwise an NMI would be delivered to the
-  // parked guest instead of VM-exiting, waking it at the stale RIP.
+  // NMI exiting protects the park: without it an NMI would be delivered to
+  // the parked guest and wake it at the stale RIP.  If the hardware does not
+  // offer the control, do NOT set the bit (that would make the next VM entry
+  // fail); park unprotected and say so once.
   //
-  if (!EFI_ERROR (VmxRead (VMCS_CTRL_PIN, &ParkPin))) {
+  if (!VmxNmiExitingSupported ()) {
+    if (!mNmiExitingUnavailableLogged) {
+      mNmiExitingUnavailableLogged = TRUE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: NMI exiting unsupported (IA32_VMX_"
+              "PINBASED_CTLS allowed-1 bit 3 = 0)\n", (UINT64)CpuIndex));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: SIPI park runs WITHOUT NMI protection "
+              "(degraded, VM entry stays valid)\n", (UINT64)CpuIndex));
+    }
+  } else if (!EFI_ERROR (VmxRead (VMCS_CTRL_PIN, &ParkPin))) {
     if ((ParkPin & PIN_NMI_EXITING) == 0) {
       (VOID)VmxWrite (VMCS_CTRL_PIN, ParkPin | PIN_NMI_EXITING);
       if (!EFI_ERROR (VmxRead (VMCS_CTRL_PIN, &ParkPin)) &&
           ((ParkPin & PIN_NMI_EXITING) == 0)) {
         DEBUG ((DEBUG_ERROR,
-                "[Sse42Hv] CPU%lu: NMI exiting refused by hardware - the "
-                "SIPI park cannot be protected from NMI\n", (UINT64)CpuIndex));
+                "[Sse42Hv] CPU%lu: NMI exiting advertised but refused by "
+                "hardware - the SIPI park cannot be protected from NMI\n",
+                (UINT64)CpuIndex));
       }
     }
   }
