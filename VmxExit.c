@@ -2094,18 +2094,28 @@ HandleVm86Privileged (
         Value |= BIT31;                        // never leave paging off
         VmxWrite (VMCS_GUEST_CR0, Value);
         //
-        // The trampoline leaves VM86 with `mov cr0, CR0_STATE & ~PG`, i.e. it
-        // believes it just turned paging OFF.  Without Unrestricted Guest the
-        // real PG must stay 1 (CR0_FIXED0), so give the guest the PG=0 view and
-        // keep it on the identity CR3 - the same illusion HandleCrAccess
-        // implements.  This matters immediately: the next trampoline step is
-        // `mov cr3, trampoline_pgd`, and that value is a 4-level PML4 for the
-        // final long-mode switch, not a 32-bit PAE PDPT.  Deferring the CR3
-        // load (shadow paging) until the guest sets PG again is what lets the
-        // PML4 be loaded under LMA=1 instead of failing the VM-entry PDPTR
-        // check as a PAE guest.
+        // A SIPI-launched AP leaves VM86 here, through the guest's OWN
+        // `mov cr0` - so this is the trigger point that must not depend on any
+        // firmware event.  CloverEFI delivers neither ReadyToBoot nor
+        // ExitBootServices dependably, which is exactly why the AP launch is
+        // done through the VM86/VM-exit path in the first place; the same code
+        // must serve OVMF (whose 2-CPU ExitBootServices hang came from the
+        // firmware's own MpFuncs stub being resumed unpaged) and Clover.
         //
-        if (SSE42HV_SHADOW_PAGING && ((RequestedCr0 & BIT31) == 0)) {
+        // So from the first CR0 write out of VM86 until the guest itself writes
+        // CR0 with PG=1, every CR3 write is deferred into ShadowCr3 and the CPU
+        // keeps running on the identity tables.  The guest's own `CR0.PG=1`
+        // write is the architectural commit point (HandleCrAccess installs
+        // ShadowCr3 with LMA already correct), which is exactly the ordering
+        // the firmware's Flat32Start expects: paging off -> `mov cr3` -> EFER
+        // LME -> `bts eax,31 / mov cr0`.
+        //
+        // The arm is unconditional on the requested PG bit.  A freshly-SIPI'd
+        // AP is architecturally unpaged (INIT/SIPI reset CR3 and CR0.PG), so
+        // its first CR3 load is the initial page-table load - it can never
+        // legitimately be a live switch, whatever the stub believes CR0 says.
+        //
+        if (SSE42HV_SHADOW_PAGING) {
           if (!gVmxContext[SpCpu].ShadowPaging) {
             UINTN  SpCr3 = 0;
 
@@ -2121,12 +2131,15 @@ HandleVm86Privileged (
             VmxRefreshEferMsrList (&gVmxContext[SpCpu]);
             DEBUG ((DEBUG_INFO,
                     "[Sse42Hv] SIPI/VM86: shadow paging ON at the PE transition "
-                    "(guest PG=0, real CR3=0x%lx stays identity)\n",
+                    "(guest PG=%u, real CR3=0x%lx stays identity)\n",
+                    (UINT32)((RequestedCr0 & BIT31) != 0),
                     (UINT64)gVmxHostBlock.Pdpt32Phys));
-          }
-          VmxWrite (VMCS_CR0_READ_SHADOW, RequestedCr0);
-        } else {
-          if (gVmxContext[SpCpu].ShadowPaging) {
+          } else if ((RequestedCr0 & BIT31) != 0) {
+            //
+            // Already armed and the guest re-asserted PG: same commit point as
+            // HandleCrAccess, kept here so this path stays self-consistent if a
+            // guest ever re-enters VM86 and leaves again.
+            //
             gVmxContext[SpCpu].ShadowPaging = FALSE;
             if (gVmxContext[SpCpu].ShadowCr3 != 0) {
               (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxContext[SpCpu].ShadowCr3);
@@ -2136,6 +2149,14 @@ HandleVm86Privileged (
                     "[Sse42Hv] SIPI/VM86: shadow paging OFF, guest CR3=0x%lx "
                     "restored\n", gVmxContext[SpCpu].ShadowCr3));
           }
+          //
+          // Publish the guest's own view: PG=0 (the architectural real-mode ->
+          // protected-mode transition) is exactly what it wrote; a PG=1 request
+          // keeps its bit set and only has its CR3 load deferred.
+          //
+          VmxWrite (VMCS_CR0_READ_SHADOW,
+                    ((RequestedCr0 & BIT31) == 0) ? RequestedCr0 : Value);
+        } else {
           VmxWrite (VMCS_CR0_READ_SHADOW, Value);
         }
       }
@@ -2161,11 +2182,25 @@ HandleVm86Privileged (
         gGuestCurrent->OrigRip    = Rip + 3;
         gGuestCurrent->OrigRflags = Rflags;
         gVmxContext[VmxExitCpuIndex ()].SipiVm86Guest = FALSE;
-        DEBUG ((DEBUG_INFO,
-                "[Sse42Hv] SIPI/VM86: CPU%lu left VM86 at rip=0x%lx -> "
-                "protected mode (CR0=0x%lx)\n",
-                (UINT64)(VmxExitCpuIndex ()),
-                (UINT64)(Rip + 3), (UINT64)Value));
+        {
+          //
+          // The read shadow is the CR0 the guest asked for at this transition
+          // (both branches above publish RequestedCr0 there).  Printing it next
+          // to the real value distinguishes the two cases that used to look
+          // identical in the log: PG=0 -> shadow paging armed (deferred CR3,
+          // the architectural sequence), PG=1 -> the stub thinks paging was
+          // already on, which is exactly the lie that killed the firmware AP.
+          //
+          UINTN  Cr0View = 0;
+
+          (VOID)VmxRead (VMCS_CR0_READ_SHADOW, &Cr0View);
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SIPI/VM86: CPU%lu left VM86 at rip=0x%lx -> "
+                  "protected mode (cr0.real=0x%lx view=0x%lx shadowPaging=%u)\n",
+                  (UINT64)(VmxExitCpuIndex ()),
+                  (UINT64)(Rip + 3), (UINT64)Value, (UINT64)Cr0View,
+                  (UINT32)(gVmxContext[VmxExitCpuIndex ()].ShadowPaging ? 1 : 0)));
+        }
       }
         //
         //

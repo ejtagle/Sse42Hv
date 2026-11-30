@@ -5450,6 +5450,7 @@ SipiSetupVm86Guest (
   UINT64  Cr4Fixed0;
   UINT64  Cr4Fixed1;
   UINT64  GuestCr0;
+  UINT64  GuestCr0View;
   UINT64  GuestCr4;
   UINT64  SegBase = (UINT64)Vector << 12;
   Cr0Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR0_FIXED0);
@@ -5467,6 +5468,33 @@ SipiSetupVm86Guest (
   //
   GuestCr0 = (S->Cr0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
   GuestCr0 &= ~((UINT64)(CR0_CD | CR0_NW));
+  //
+  // The guest's own view of CR0 while it runs in VM86 must be the REAL-MODE
+  // value: PE=0 and PG=0.  The real CR0 above carries PE|PG only because a
+  // UG-less CPU cannot enter a PE=0/PG=0 guest (CR0_FIXED0); publishing that
+  // value into the read shadow is a lie the guest can act on, and it is the
+  // root cause of the 2-CPU `ExitBootServices` hang:
+  //
+  //   the firmware's MpFuncs 16-bit stub does `mov eax, cr0 / or eax, 3 /
+  //   mov cr0, eax` to enter protected mode.  With PG=1 in the shadow the
+  //   value it writes has PG=1, so the VM86 leave took the "no paging
+  //   illusion" branch, the stub's `mov cr3, <PML4>` below 4 GiB was
+  //   installed LIVE while the CPU was still in 32-bit PAE with LME=0, the
+  //   next fetch (0xBF5E4046) had no translation and the resulting #PF
+  //   (IDTR=0) triple-faulted the AP - so the firmware's park handshake
+  //   never completed and `MpInitChangeApLoopCallback` spun in
+  //   `while (mNumberToFinish > 0)` inside ExitBootServices for ever.
+  //
+  // With PE|PG cleared the stub reads 0x30-ish (ET|NE|MP), ORs in PE and
+  // writes PG=0, which arms shadow paging exactly as the architectural
+  // sequence requires: the CR3 load is deferred into ShadowCr3 and the
+  // stub's own later `bts eax,31 / mov cr0` commits it atomically with
+  // LME/LMA.  This is also what the OS trampolines need - they read CR0 and
+  // OR in PE the same way (see HandleVm86Privileged's `or eax, 0x11` note).
+  // The S3 wake VM86 entry already publishes the architectural real-mode
+  // value (SSE42HV_S3_WAKE_REAL_CR0); this makes the SIPI path consistent.
+  //
+  GuestCr0View = GuestCr0 & ~((UINT64)(CR0_PE | BIT31));
   //
   // VME lets the CPU handle VM86 int n through the V86 IVT and virtualise
   // cli/sti via VIF, so the stub's real-mode interrupt path works without us
@@ -5501,7 +5529,7 @@ SipiSetupVm86Guest (
   if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (gVmxHostBlock.Pdpt32Phys != 0) ? gVmxHostBlock.Pdpt32Phys : PdptPhys)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
-      EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0View)) ||
       //
       // Read shadow: the AP's CR4 as the stub wrote it.  OSXSAVE cannot live
       // in the real field (CR4_FIXED1[18]=0 on this host), so a value the
@@ -5607,9 +5635,9 @@ SipiSetupVm86Guest (
   }
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] CPU%lu: AP launched in VM86 at 0x%lx:0 (identity paging, "
-          "CR0=0x%lx CR4=0x%lx VM86Vme=%u TR=0x%lx)\n",
-          CpuIndex, (UINT64)((UINTN)Vector << 12), GuestCr0, GuestCr4,
-          (UINT32)(gVmxContext[CpuIndex].Vm86Vme ? 1 : 0),
+          "CR0.real=0x%lx view=0x%lx CR4=0x%lx VM86Vme=%u TR=0x%lx)\n",
+          CpuIndex, (UINT64)((UINTN)Vector << 12), GuestCr0, GuestCr0View,
+          GuestCr4, (UINT32)(gVmxContext[CpuIndex].Vm86Vme ? 1 : 0),
           (UINT64)gVmxHostBlock.GuestTrSelector));
 //
   //
