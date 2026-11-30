@@ -5292,17 +5292,61 @@ HandleInit (
   }
 
   //
-  // State 3 on an INIT exit can only be the sender's own kick arriving after a
-  // SIPI VM exit already launched the AP (the guest's INITs set state 1 before
-  // the ICR write is forwarded).  The AP is running: consume the kick and leave
-  // its activity state alone instead of halting it.
+  // State 3: the AP has already been launched and is running.  A live INIT is
+  // a reset, not a no-op: on real hardware it puts the processor back into
+  // wait-for-SIPI, and the INIT-SIPI-SIPI sequence that follows starts it
+  // again.  Swallowing the INIT here (the pre-v24 behaviour) left the AP
+  // running its OLD context while the guest's follow-up SIPI found it ACTIVE
+  // and was discarded, so the re-started CPU never came up.  With xAPIC now
+  // the default profile the guest's INIT is an MMIO ICR write that this driver
+  // never sees on the sender side, so THIS exit is the only place the reset
+  // can be modelled.
+  //
+  // Exception (measured): an INIT received while the AP is still in the
+  // WAIT_FOR_SIPI park is architecturally blocked there - it does not leave
+  // the state and does not reset the processor (the SIPI is the only event
+  // that does).  Bochs latches the masked event and delivers it as the first
+  // exit after the SIPI that started the AP, exactly as if it were a live
+  // INIT to a running CPU; replaying that as a reset would tear down a CPU
+  // the OS has just started.  ApFreshLaunch identifies that single exit.
   //
   if (Ctx->ApState == 3) {
-    #if SSE42HV_TRACE_EXITS
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] AP %lu: INIT kick after launch - ignored\n",
-            (UINT64)CpuIndex));
-    #endif
+    if (Ctx->ApFreshLaunch) {
+      STATIC UINTN  mBlockedInitLogs = 0;
+      Ctx->ApFreshLaunch = FALSE;
+      if (mBlockedInitLogs < 4) {
+        mBlockedInitLogs++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] AP %lu: INIT blocked in the wait-for-SIPI park "
+                "(delivered after the SIPI launch) - AP keeps running (%lu)\n",
+                (UINT64)CpuIndex, (UINT64)mBlockedInitLogs));
+      }
+      return ExitActionResume;
+    }
+    //
+    // Tear the AP down to the post-INIT state and re-park it in a state this
+    // hardware can enter, exactly like the generic INIT path below.  ApState
+    // goes back to 1 so the guest's follow-up SIPI can claim 1 -> 2 and start
+    // the CPU again; WaitForSipi makes HandleSipi take the launch branch.
+    //
+    {
+      STATIC UINTN  mInitReparkLogs = 0;
+      Ctx->ApState     = 1;
+      Ctx->WaitForSipi = TRUE;
+      Ctx->SipiVector  = 0;
+      if (gVmxHostBlock.VmxMiscWaitForSipiSupported) {
+        (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
+      } else {
+        VmxParkApInHlt (CpuIndex);
+      }
+      if (mInitReparkLogs < 4) {
+        mInitReparkLogs++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] AP %lu: live INIT to a running AP - reset to "
+                "wait-for-SIPI, ApState 3 -> 1 (%lu)\n",
+                (UINT64)CpuIndex, (UINT64)mInitReparkLogs));
+      }
+    }
     return ExitActionResume;
   }
 
@@ -8051,6 +8095,23 @@ VmxExitDispatch (
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
+
+  //
+  // V24-2: the "just launched by a SIPI out of WAIT_FOR_SIPI" window closes on
+  // the first VM exit taken after the launch.  If that exit is the INIT,
+  // HandleInit consumes the flag itself (it is the architecturally blocked
+  // INIT that was latched while the AP was parked); any other exit means the
+  // AP has executed and moved on, so a later INIT is a live one.
+  //
+  {
+    UINTN  FreshCpu = VmxGetCurrentCpuIndex ();
+
+    if (FreshCpu < SSE42HV_MAX_VCPU &&
+        gVmxContext[FreshCpu].ApFreshLaunch &&
+        Basic != VmxExitReasonInitSignal) {
+      gVmxContext[FreshCpu].ApFreshLaunch = FALSE;
+    }
+  }
 
 #if SSE42HV_POST_EBS_TRACE
   //

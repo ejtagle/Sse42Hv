@@ -555,6 +555,20 @@ typedef struct {
   volatile UINT32       SelfStartPhase;   ///< 0 idle, 1 VMX ready, 2 failed
   volatile UINT32       ProbeSipiPending; ///< the BSP's SIPI readiness probe is in flight
   volatile UINT32       SipiAckCount;     ///< reason-4 exits taken while parked (probe ack)
+  //
+  // TRUE from a SIPI launch out of the WAIT_FOR_SIPI park until the first VM
+  // exit taken afterwards.  An INIT received while a processor is in the
+  // wait-for-SIPI state is blocked there: it neither resets the processor nor
+  // leaves the state (the SIPI is the only event that does), so it must not be
+  // replayed as a reset once the SIPI has started the CPU.  An implementation
+  // that latches the masked INIT event anyway (Bochs does: signal_event() sets
+  // pending_event even while the event is masked) delivers it as the first exit
+  // after the launch.  HandleInit uses this flag to distinguish that blocked
+  // INIT from a live INIT aimed at a running AP (V24-2); the dispatcher clears
+  // it on any other exit, so only the immediate post-launch one is treated as
+  // stale.
+  //
+  BOOLEAN               ApFreshLaunch;
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];

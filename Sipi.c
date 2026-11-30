@@ -5801,6 +5801,14 @@ SipiEmulateAndLaunch (
     gGuestCurrent->OrigRip    = 0;
     gGuestCurrent->OrigRsp    = 0xFFFE;
     gGuestCurrent->OrigRflags = 0x20002;
+    //
+    // V24-2: this CPU was just started by a SIPI that arrived while it was in
+    // the WAIT_FOR_SIPI park.  Arm the "just launched" window so a latched INIT
+    // that was blocked in wait-for-SIPI (and is delivered as the first exit
+    // after this launch) is not mistaken for a live INIT to a running AP by
+    // HandleInit.  The dispatcher clears the flag on any other exit.
+    //
+    gVmxContext[CpuIndex].ApFreshLaunch = TRUE;
     return ExitActionResume;
   }
 #endif
@@ -6017,6 +6025,13 @@ SipiEmulateAndLaunch (
           "[Sse42Hv] CPU%lu: AP launched in protected mode\n",
           CpuIndex));
 
+  //
+  // Same V24-2 window as the VM86 launch above: this CPU left the
+  // WAIT_FOR_SIPI park on this SIPI, so an INIT that was latched while it was
+  // parked is delivered as the first exit after the launch and must not reset
+  // it.
+  //
+  gVmxContext[CpuIndex].ApFreshLaunch = TRUE;
   return ExitActionResume;
 #endif /* !SSE42HV_SIPI_VM86 */
 }
