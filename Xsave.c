@@ -132,6 +132,31 @@ XsaveCurrentXcr0 (
 #define mGuestXcr0  (*XsaveCurrentXcr0 ())
 
 //
+// Reset one CPU's XCR0 to its architectural reset value (x87 only).
+//
+// XCR0 is reset by INIT and by the platform reset that precedes an S3 resume,
+// but this per-CPU shadow is plain memory and does not reset itself.  Without
+// this a CPU that had enabled SSE (XCR0 = 0x3) reads 0x3 back from XGETBV after
+// an INIT or an S3 wake, while the architecture says 0x1.  Windows checks XCR0
+// during processor/AP bring-up before it re-establishes the OSXSAVE contract,
+// so a stale 0x3 lets it assume state that no longer exists.
+//
+// Called from the INIT exit handler (VmxExit.c) and from both S3 re-arm entries
+// (S3Resume.c).  The caller passes the logical CPU index; out-of-range is a
+// no-op so a stale/unknown CPU can never index the array.
+//
+VOID
+XsaveResetCpu (
+  IN UINTN  CpuIndex
+  )
+{
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  mGuestXcr0PerCpu[CpuIndex] = XCR0_X87;
+}
+
+//
 // Scratch FXSAVE area used to produce / consume the legacy region of an
 // XSAVE area.  AsmFxSave/AsmFxRestore take an IA32_FX_BUFFER* (not a raw
 // UINT8*), so we declare it as such.  Aligned to 16 bytes as FXSAVE

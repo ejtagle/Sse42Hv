@@ -1307,6 +1307,99 @@ KatXsavePartialBoth (
 }
 
 //
+// Architectural XCR0 contract (item C).  SDM Vol. 1, 13.3: "XCR0[0] is always
+// 1. The other bits in XCR0 are all 0 coming out of RESET."  So the value a
+// guest must read before it establishes the OSXSAVE contract is 0x1, NOT 0x3;
+// XSETBV(0x1) is legal (clearing SSE state while AVX is clear is allowed),
+// XSETBV(0x0) is a #GP (x87 state cannot be disabled), and XSETBV(0x3)
+// enables SSE state.  Pins XsaveResetCpu's target and the exact XCR0 XGETBV
+// reports, so a fabricated "at least 0x3" default cannot creep back in.
+//
+STATIC
+VOID
+KatXsaveXcr0Contract (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Cpu;
+
+  KAT_BEGIN ();
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    Cpu = 0;
+  }
+
+  //
+  // (1) Reset value: XGETBV(0) must read 0x1 (the architectural RESET state).
+  //
+  XsaveResetCpu (Cpu);
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XGETBV, sizeof (mKatInsn_XGETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || gGuestCurrent->Rax != 0x1 || gGuestCurrent->Rdx != 0) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "reset XGETBV rax=0x%lx rdx=0x%lx status=%r (expected 1/0)",
+              gGuestCurrent->Rax, gGuestCurrent->Rdx, Status);
+    return;
+  }
+
+  //
+  // (2) XSETBV(0x1) is legal: a guest may leave SSE state disabled.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x1;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x1) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(1) status=%r xcr0=0x%lx (legal: SSE state may be off)",
+              Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+
+  //
+  // (3) XSETBV(0x0) must #GP: x87 state is mandatory.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x0;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (Status != EFI_DEVICE_ERROR || XsaveGetGuestXcr0 () != 0x1) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(0) status=%r xcr0=0x%lx (must #GP and keep XCR0=1)",
+              Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+
+  //
+  // (4) XSETBV(0x3) enables SSE state and reads back unchanged.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x3) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(3) status=%r xcr0=0x%lx", Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+  KAT_PASS (XSAVE_XCR0_CONTRACT);
+}
+
+//
 // x2APIC self-IPI (IA32_X2APIC_SELF_IPI, MSR 0x83F).  The old handler wrote
 // the physical ICR low word directly, bypassing both the destination decode
 // and the delivery-status poll; hardware silently drops an ICR write made
@@ -2941,6 +3034,7 @@ EmulatorKAT (
   KatXsavePartialX87 ();
   KatXsavePartialSse ();
   KatXsavePartialBoth ();
+  KatXsaveXcr0Contract ();
   KatApicSelfIpiDecode ();
   KatApicSelfIpiRoutes ();
   KatVm86IntIretRoundTrip ();

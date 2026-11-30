@@ -64,6 +64,7 @@
 #include <Register/Intel/Msr.h>
 
 #include "Internal.h"
+#include "Emulator.h"
 
 //
 // Forward declaration.  S3VmxReArm is defined further down in this
@@ -2207,6 +2208,24 @@ S3WakeChainEntry (
   }
 
   //
+  // XCR0 is architecturally reset on EVERY core by the S3 platform reset, but
+  // the per-CPU shadow in this (relocated) image is plain RAM and still holds
+  // the value the guest had before the sleep (usually 0x3, SSE enabled).  The
+  // reset happens here, before the wake guest runs, so an OS wake path that
+  // reads XGETBV sees the architectural 0x1 and has to re-establish the
+  // OSXSAVE contract instead of inheriting a stale one.  The AP entries are
+  // reset too: the platform reset applies to them as well.
+  //
+  {
+    UINTN  Cpu;
+
+    XsaveResetCpu (0);                    // the BSP always comes back here
+    for (Cpu = 1; Cpu < Ctx->S3NumCpus && Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+      XsaveResetCpu (Cpu);
+    }
+  }
+
+  //
   // IA32_FEATURE_CONTROL: the S3 CPU reset clears it on this emulator.  If it is
   // unlocked, lock it with VMX-outside-SMX; if it is locked without VMX we can
   // never re-arm.  Same policy as S3VmxReArm.
@@ -2852,6 +2871,21 @@ S3VmxReArm (
   DEBUG ((DEBUG_INFO,
           "\n[Sse42Hv] S3 RESUME: boot-script dispatch - re-arming the "
           "hypervisor\n"));
+
+  //
+  // The S3 reset reset XCR0 on every core, but the per-CPU shadow is RAM and
+  // survived the sleep with the guest's pre-sleep value.  Reset it before the
+  // BSP is relaunched (and before the APs are INITed), so the resumed guest
+  // reads the architectural 0x1 from XGETBV until it re-enables SSE state.
+  //
+  {
+    UINTN  Cpu;
+
+    XsaveResetCpu (0);                    // the BSP always comes back here
+    for (Cpu = 1; Cpu < Ctx->S3NumCpus && Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+      XsaveResetCpu (Cpu);
+    }
+  }
 
   //
   // IA32_FEATURE_CONTROL: an S3 CPU reset clears it on some machines
