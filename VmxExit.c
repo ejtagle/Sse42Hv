@@ -3461,22 +3461,53 @@ HandleException (
             }
           }
         }
+
+        //
+        // V23-3 (regression vs v20): this branch used to halt unconditionally.
+        // The v20 audit asked for "fail loudly" and that was right for Linux,
+        // whose EFI stub drives no BIOS thunks - but Windows booted through
+        // CloverEFI drives the BIOS display/RTC/disk thunks (INT 10h/13h/RTC)
+        // as VM86 guests during winload/bootmgr, and one instruction the thunk
+        // emulator does not know is enough to wedge the platform permanently
+        // there.  Resolve it per environment, not per OS:
+        //
+        //   PcdSse42HvVm86GpHalt == TRUE  -> the loud halt (debug bring-up);
+        //   default FALSE                 -> skip + resume (the v20 shape).
+        //
+        // A real #GP cannot be injected into these guests: their IDTR is the
+        // real-mode IVT, so exception delivery reads 4-byte "gates", fails and
+        // recurses (measured: ~1.6M Bochs "gate descriptor is not valid" lines
+        // and no forward progress).  The skip is therefore the fallback, and
+        // the detailed dump above records exactly what was skipped - bounded
+        // to SSE42HV_VM86_SKIP_DETAILS sites and a periodic summary.
+        //
+        if (FeaturePcdGet (PcdSse42HvVm86GpHalt)) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] VM86: unhandled #GP - halting instead of skipping the "
+                  "instruction (RIP unchanged at 0x%lx, "
+                  "PcdSse42HvVm86GpHalt=TRUE)\n",
+                  (UINT64)gGuestCurrent->OrigRip));
+          return ExitActionHalt;
+        }
+
+        if (Detailed) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] VM86: unhandled #GP #%lu at rip=0x%lx - skipping "
+                  "%lu byte(s) and resuming (v20 policy; set "
+                  "PcdSse42HvVm86GpHalt=TRUE to halt)\n",
+                  (UINT64)SkipNo, (UINT64)gGuestCurrent->OrigRip,
+                  (UINT64)SkipLen));
+        }
+        //
+        // VM86 EIP is an offset from CS.base: advancing the guest's RIP field
+        // is the architectural "instruction retired" update here.  The
+        // dispatcher's generic RIP/RFLAGS/RSP write-back is skipped while any
+        // of the VM86 flags is set, so write the VMCS explicitly.
+        //
+        gGuestCurrent->OrigRip += SkipLen;
+        (VOID)VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+        return ExitActionResume;
       }
-      //
-      // Do NOT advance RIP.  Skipping an unknown instruction used to keep the
-      // thunk moving, but it is a blind guess: the next bytes are then decoded
-      // as an instruction the guest never wrote, and the failure surfaces
-      // later somewhere unrelated.  The STOP is the diagnostic - before this
-      // change the only evidence was the "skipping" line above, and the guest
-      // then often tripped over the misaligned stream.  Both rigs reach this
-      // point zero times in a clean boot, so a halt here means a genuinely
-      // unemulated instruction, not a known benign case.
-      //
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VM86: unhandled #GP - halting instead of skipping the "
-              "instruction (RIP unchanged at 0x%lx)\n",
-              (UINT64)gGuestCurrent->OrigRip));
-      return ExitActionHalt;
     }
 
   if (Vector != VECTOR_UD) {

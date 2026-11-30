@@ -104,6 +104,7 @@ gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat
 gSse42HvTokenSpaceGuid.PcdSse42HvApicTrace
 gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform
 gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic
+gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt
 
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort
