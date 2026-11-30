@@ -1394,16 +1394,32 @@ HandleMsrWrite (
         }
         if (Delivery == 5) {                 // INIT
           //
-          // Every INIT starts a new INIT-SIPI sequence, even for an AP that is
-          // already running (a reboot-style wake-up resets it).  A plain 32-bit
+          // An INIT ASSERT starts a new INIT-SIPI sequence.  A plain 32-bit
           // store would be atomic on x86, but the state is also read by the
-          // target CPU: use the interlocked exchange so the read-modify-write is
-          // explicitly MP-safe.
+          // target CPU: use the interlocked exchange so the read-modify-write
+          // is explicitly MP-safe.
           //
-          do {
-            OldState = gVmxContext[Ap].ApState;
-          } while (InterlockedCompareExchange32 (&gVmxContext[Ap].ApState,
-                                                OldState, 1) != OldState);
+          // V23-6: ICR bit 14 is the level.  Only an ASSERT (level == 1) is an
+          // INIT event; the deassert write that completes a level-triggered
+          // INIT must not re-arm the state machine.  Cold boot never noticed
+          // because nothing was in flight, but a re-INIT of an already-running
+          // AP (state 3) followed by a SIPI would CAS 3 -> 1, let the SIPI
+          // claim 1 -> 2 and launch the CPU a second time on top of itself.
+          //
+          if ((Value & BIT14) != 0) {
+            do {
+              OldState = gVmxContext[Ap].ApState;
+              if (OldState == 3) {
+                //
+                // Already launched: a live re-INIT does not authorise another
+                // INIT-SIPI launch, and the SIPI below must stay a physical
+                // no-op for this AP (its state remains 3).
+                //
+                break;
+              }
+            } while (InterlockedCompareExchange32 (&gVmxContext[Ap].ApState,
+                                                   OldState, 1) != OldState);
+          }
         } else if (Delivery == 6) {          // SIPI
           //
           // Only the first SIPI of the INIT-SIPI-SIPI sequence owns the launch:
