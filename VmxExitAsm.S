@@ -55,6 +55,7 @@ ASM_GLOBAL ASM_PFX(gVmxHostGdtr)
 ASM_GLOBAL ASM_PFX(gVmxHostIdtr)
 ASM_GLOBAL ASM_PFX(gVmxRootNmiCount)
 ASM_GLOBAL ASM_PFX(gVmxRootNmiLastRip)
+ASM_GLOBAL ASM_PFX(gVmxHaltPost)          # V23-2: POST code for the halt sink
 
 # offsets into gGuest (must match Emulator.h GUEST_CPU_STATE).
 .set OFF_RAX,   7*8        # index 7 in the RAX..R15 array
@@ -489,6 +490,16 @@ ASM_PFX(VmxAsmHostEntry):
     call   ASM_PFX(VmxResumeFailure)
 
 .Lhalt:
+    #
+    # V23-2: the halt must be observable with no serial console.  Latch the
+    # failure class (set by C, default 0xEE) on the architectural POST port
+    # 0x80 before the CPU stops; a POST card / chipset POST latch is the one
+    # sink a headless field machine always has.  Every halt path in this file
+    # funnels through this label, including the VMRESUME-failure path above
+    # and the APIC-map failure paths in the prologue.
+    #
+    movb   ASM_PFX(gVmxHaltPost)(%rip), %al
+    outb   %al, $0x80
     cli
     hlt
     jmp    .Lhalt
@@ -499,6 +510,9 @@ ASM_PFX(VmxAsmHostEntry):
 ASM_GLOBAL ASM_PFX(VmxHostFatalException)
 ASM_PFX(VmxHostFatalException):
     cli
+    # V23-2: same POST-port halting signal for an unexpected root-mode fault.
+    movb   $0xEF, %al
+    outb   %al, $0x80
 .Lroot_fatal_halt:
     hlt
     jmp    .Lroot_fatal_halt
