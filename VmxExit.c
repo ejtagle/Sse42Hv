@@ -176,6 +176,15 @@ VmxParkApInHlt (
       }
     }
   }
+  //
+  // The parked AP is entered with activity state HLT and RFLAGS.IF=0.  Its
+  // VMCS interruptibility field must be zero: an AP woken by an NMI can carry
+  // "blocking by NMI" (bit 3) out of the event, and the SDM forbids entering a
+  // guest that is not in the active state with any blocking bit set.  Bochs
+  // only validates bits 0:1, so the rigs would not catch this; real silicon
+  // rejects the entry (VM-entry failure, invalid guest state).
+  //
+  (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
   (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_HLT);
 }
 
@@ -784,6 +793,121 @@ EmulateVm86StringIo (
 }
 
 //------------------------------------------------------------------------------
+// Real-mode interrupt frame (VM86).
+//
+// The architectural push order is FLAGS, CS, then IP, so the memory image the
+// handler's IRET consumes is [SP]=IP, [SP+2]=CS, [SP+4]=FLAGS.  Bochs's VME
+// redirect implements exactly that (cpu/vm8086.cc: push_16(flags);
+// push_16(old_CS); push_16(old_IP)), and so does this pair of helpers.  The
+// values pushed are the INTERRUPTED CS:IP - the handler's IVT target is only
+// loaded into CS:IP, never written to the stack.
+//
+// A 2026 audit read an older version of the code, which wrote the three words
+// in the reverse order and pushed the IVT target as the return address, and
+// concluded that "every interrupt and INT n in a BIOS thunk" could never
+// return.  The frame was indeed wrong, but the two fallbacks were not on the
+// working path: with CR4.VME the processor virtualises the thunk's own
+// `INT n` (Bochs only redirects BX_SOFTWARE_INTERRUPT), and no external
+// interrupt had ever been delivered to a VM86 guest by emulation on either rig
+// (zero "delivering vector" lines in every recorded log).  Both are still
+// reachable - a platform whose CR4_FIXED1 drops VME, or a timer interrupt that
+// arrives while a thunk has VIF=1 - so the frame is fixed and the in-guest KAT
+// now round-trips it (VM86_INT_IRET_ROUNDTRIP) instead of trusting the code.
+//------------------------------------------------------------------------------
+
+/**
+  Push a real-mode interrupt frame onto a VM86 guest's 16-bit stack.
+
+  @param[in]  SsBase    Guest linear base of SS.
+  @param[in]  Sp        Stack pointer before the push (16-bit).
+  @param[in]  ReturnIp  IP of the interrupted instruction's successor.
+  @param[in]  ReturnCs  CS selector of the interrupted code.
+  @param[in]  Flags     FLAGS image to push.
+  @param[out] NewSp     Stack pointer after the push.
+
+  @retval TRUE   the frame was written.
+  @retval FALSE  the frame would wrap below offset 0, or the write failed.
+**/
+BOOLEAN
+Vm86PushInterruptFrame (
+  IN  UINT64  SsBase,
+  IN  UINT16  Sp,
+  IN  UINT16  ReturnIp,
+  IN  UINT16  ReturnCs,
+  IN  UINT16  Flags,
+  OUT UINT16  *NewSp
+  )
+{
+  UINT32  Value;
+
+  if ((NewSp == NULL) || (Sp < 6)) {
+    return FALSE;
+  }
+  Value = ReturnIp;
+  if (EFI_ERROR (EmulatorWriteGuestMemory (SsBase + Sp - 6, &Value, 2))) {
+    return FALSE;
+  }
+  Value = ReturnCs;
+  if (EFI_ERROR (EmulatorWriteGuestMemory (SsBase + Sp - 4, &Value, 2))) {
+    return FALSE;
+  }
+  Value = Flags;
+  if (EFI_ERROR (EmulatorWriteGuestMemory (SsBase + Sp - 2, &Value, 2))) {
+    return FALSE;
+  }
+  *NewSp = (UINT16)(Sp - 6);
+  return TRUE;
+}
+
+/**
+  Pop the frame an IRET in VM86 mode consumes: [SP]=IP, [SP+2]=CS,
+  [SP+4]=FLAGS.  The caller applies the architectural FLAGS mask; this helper
+  only decodes the memory image, which is the half of the round trip the old
+  code got backwards.
+
+  @param[in]  SsBase    Guest linear base of SS.
+  @param[in]  Sp        Stack pointer before the pop (16-bit).
+  @param[out] ReturnIp  Popped IP.
+  @param[out] ReturnCs  Popped CS.
+  @param[out] Flags     Popped FLAGS image.
+  @param[out] NewSp     Stack pointer after the pop.
+
+  @retval TRUE   the frame was read.
+  @retval FALSE  the frame would cross past offset 0xFFFF, or the read failed.
+**/
+BOOLEAN
+Vm86PopIretFrame (
+  IN  UINT64  SsBase,
+  IN  UINT16  Sp,
+  OUT UINT16  *ReturnIp,
+  OUT UINT16  *ReturnCs,
+  OUT UINT16  *Flags,
+  OUT UINT16  *NewSp
+  )
+{
+  UINT32  Popped;
+
+  if ((ReturnIp == NULL) || (ReturnCs == NULL) || (Flags == NULL) ||
+      (NewSp == NULL) || (((UINTN)Sp + 6) > 0x10000)) {
+    return FALSE;
+  }
+  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp, &Popped, 2))) {
+    return FALSE;
+  }
+  *ReturnIp = (UINT16)Popped;
+  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp + 2, &Popped, 2))) {
+    return FALSE;
+  }
+  *ReturnCs = (UINT16)Popped;
+  if (EFI_ERROR (EmulatorReadGuestMemory (SsBase + Sp + 4, &Popped, 2))) {
+    return FALSE;
+  }
+  *Flags = (UINT16)Popped;
+  *NewSp = (UINT16)(Sp + 6);
+  return TRUE;
+}
+
+//------------------------------------------------------------------------------
 // VM86 software-interrupt fallback (CR4.VME absent).
 //
 // With CR4.VME the processor does all of this itself: `INT n` reads the V86
@@ -810,7 +934,6 @@ EmulateVm86SoftwareInterrupt (
   UINTN   Sp;
   UINTN   Size;
   UINT32  Value;
-  UINT64  Linear;
   UINT64  CsVal;
   UINT8   Vector;
   UINT8   Iv[4];
@@ -849,13 +972,43 @@ EmulateVm86SoftwareInterrupt (
   }
 
   //
-  // INT n (0xCD) and IRET (0xCF): the two halves of the V86 BIOS call.  The
-  // vector table is the real-mode IVT at linear 0 (the VM86 entry pins
-  // GDTR/IDTR to base 0, limit 0xFFFF), so the frame and the gate are plain
-  // 16-bit (or 32-bit with a 66 prefix) low-memory words.
+  // INT n (0xCD), INT3 (0xCC), INTO (0xCE) and IRET (0xCF): the software half
+  // of the V86 BIOS call.  The vector table is the real-mode IVT at linear 0
+  // (the VM86 entry pins GDTR/IDTR to base 0, limit 0xFFFF), so the frame and
+  // the gate are plain low-memory words.
   //
-  if (Opcode == 0xCD) {
-    Vector = *(volatile UINT8 *)(UINTN)(Lin + 1);
+  // With CR4.VME the processor virtualises INT n/INT3/INTO itself (Bochs
+  // redirects BX_SOFTWARE_INTERRUPT through v86_redirect_interrupt()), so this
+  // fallback is not reached for them; it exists for a platform whose
+  // CR4_FIXED1 drops VME.  In that case the frame must be the real-mode one
+  // the handler's IRET pops: [SP]=IP of the instruction AFTER the interrupt,
+  // [SP+2]=the interrupted CS, [SP+4]=FLAGS.  The old code wrote the three
+  // words in the opposite order and pushed the IVT target as the return
+  // address, so a handler that returned popped FLAGS as IP and never reached
+  // the caller.
+  //
+  if ((Opcode == 0xCC) || (Opcode == 0xCD) || (Opcode == 0xCE)) {
+    UINT16  InsnLen  = 1;
+    UINT16  ReturnIp;
+    UINT16  ReturnCs;
+    UINT16  NewSp;
+    UINTN   CsSel = 0;
+
+    if (Opcode == 0xCD) {
+      Vector  = *(volatile UINT8 *)(UINTN)(Lin + 1);
+      InsnLen = 2;
+    } else if (Opcode == 0xCC) {
+      Vector = 3;
+    } else {
+      //
+      // INTO: vector 4 only when OF is set, otherwise a no-op.
+      //
+      if ((gGuestCurrent->OrigRflags & BIT11) == 0) {
+        VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+        return TRUE;
+      }
+      Vector = 4;
+    }
     if (Sp < 6) {
       return FALSE;
     }
@@ -866,20 +1019,22 @@ EmulateVm86SoftwareInterrupt (
     CsVal  = (UINT64)(Iv[2] | (Iv[3] << 8));
     Flags  = (UINT32)((gGuestCurrent->OrigRflags & ~(UINT64)(BIT12 | BIT13)) |
                       (UINT64)(BIT12 | BIT13 | BIT1));
-
-    Linear = (UINT64)SsBase + Sp;
-    if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 2, &Ip, 2))) {
+    //
+    // The interrupted CS:IP is the return address.  Rip already points past
+    // any legacy prefixes (the #GP handler advanced it to the opcode), so the
+    // successor is Rip + InsnLen.
+    //
+    if (EFI_ERROR (VmxRead (VMCS_GUEST_CS_SELECTOR, &CsSel))) {
       return FALSE;
     }
-    Value = (UINT32)CsVal;
-    if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 4, &Value, 2))) {
-      return FALSE;
-    }
-    if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 6, &Flags, 2))) {
+    ReturnCs = (UINT16)CsSel;
+    ReturnIp = (UINT16)(Rip + InsnLen);
+    if (!Vm86PushInterruptFrame ((UINT64)SsBase, (UINT16)Sp, ReturnIp, ReturnCs,
+                                 (UINT16)Flags, &NewSp)) {
       return FALSE;
     }
     gGuestCurrent->OrigRsp =
-      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp - 6) & 0xFFFF);
+      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)NewSp;
     X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
     (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
     //
@@ -903,40 +1058,32 @@ EmulateVm86SoftwareInterrupt (
   }
 
   if (Opcode == 0xCF) {
-    UINT32  Popped;
+    UINT16  PoppedIp;
+    UINT16  PoppedCs;
+    UINT16  PoppedFlags;
+    UINT16  NewSp;
     UINT64  Keep    = (UINT64)(BIT12 | BIT13 | BIT17 | BIT19 | BIT20);
     UINT64  Allowed = (UINT64)(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT8 | BIT9 |
                                BIT10 | BIT11 | BIT14 | BIT16 | BIT18 | BIT21);
 
-    if ((Sp + 6) > 0x10000) {
-      return FALSE;
-    }
-    Linear = (UINT64)SsBase + Sp;
-    if (EFI_ERROR (EmulatorReadGuestMemory (Linear, &Popped, 2))) {
-      return FALSE;
-    }
-    Ip = (UINT16)Popped;
-    if (EFI_ERROR (EmulatorReadGuestMemory (Linear + 2, &Popped, 2))) {
-      return FALSE;
-    }
-    CsVal = (UINT64)(Popped & 0xFFFF);
-    if (EFI_ERROR (EmulatorReadGuestMemory (Linear + 4, &Popped, 2))) {
+    if (!Vm86PopIretFrame ((UINT64)SsBase, (UINT16)Sp, &PoppedIp, &PoppedCs,
+                           &PoppedFlags, &NewSp)) {
       return FALSE;
     }
     gGuestCurrent->OrigRflags =
-      (gGuestCurrent->OrigRflags & Keep) | ((UINT64)Popped & Allowed) | BIT1;
+      (gGuestCurrent->OrigRflags & Keep) | ((UINT64)PoppedFlags & Allowed) | BIT1;
     gGuestCurrent->OrigRsp =
-      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)((Sp + 6) & 0xFFFF);
+      (gGuestCurrent->OrigRsp & ~0xFFFFull) | (UINT64)NewSp;
     X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
     (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
     (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)gGuestCurrent->OrigRflags);
-    if (EFI_ERROR (VmxWrite (VMCS_GUEST_CS_SELECTOR, (UINTN)CsVal)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)(CsVal << 4))) ||
+    if (EFI_ERROR (VmxWrite (VMCS_GUEST_CS_SELECTOR, (UINTN)PoppedCs)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)PoppedCs << 4)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0xF3))) {
       return FALSE;
     }
-    VmxWrite (VMCS_GUEST_RIP, (UINTN)Ip);
+    VmxWrite (VMCS_GUEST_RIP, (UINTN)PoppedIp);
     return TRUE;
   }
 
@@ -1839,6 +1986,16 @@ HandleVm86Privileged (
         Fixed1 = AsmReadMsr64 (0x487);
         Value |= AsmReadMsr64 (0x486);
         Value &= Fixed1;
+        //
+        // The value came from the guest's own CR0 read (the read shadow carries
+        // CD|NW from reset), so a round trip through `mov cr0` would put CD/NW
+        // into the REAL guest CR0: the AP then runs with caches disabled
+        // (~100x slowdown, Windows DPC_WATCHDOG_VIOLATION).  CD/NW are
+        // guest-owned but must not be forced on; drop them like
+        // VmxEnterVm86RealMode does.  Bochs accepts the entry either way, so
+        // only the timing shows it.
+        //
+        Value &= ~((UINT64)(CR0_CD | CR0_NW));
         Value |= BIT31;                        // never leave paging off
         VmxWrite (VMCS_GUEST_CR0, Value);
         //
@@ -2548,9 +2705,11 @@ HandleException (
     // IDT, and this guest's IDTR is the real-mode IVT (base 0, limit 0xFFFF),
     // so the gate is the IVT's bytes, delivery fails and recurses - Bochs logs
     // ~1.6 million "gate descriptor is not valid" lines in a single run and the
-    // thunk never advances.  So when the VM86 handler does not emulate the
-    // instruction, skip it and keep the thunk moving; the WARN names the
-    // opcode, which is what the next missing emulation has to implement.
+    // thunk never advances.  So an instruction the VM86 handler does not
+    // emulate stops the CPU with a full dump: advancing RIP by the exit
+    // instruction length was a blind guess that turned the following bytes into
+    // an instruction the guest never wrote, and the real failure then showed up
+    // somewhere unrelated.  A clean boot reaches this point zero times.
     //
     // The test is GuestVm86Mode OR SipiVm86Guest, not GuestVm86Mode alone:
     // that flag only marks a BSP real-mode thunk.  An AP launched into VM86 by
@@ -2620,7 +2779,7 @@ HandleException (
           DEBUG ((DEBUG_ERROR,
                   "[Sse42Hv] VM86: unhandled #GP #%lu at cs=0x%lx rip=0x%lx "
                   "lin=0x%lx len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x"
-                  " - skipping\n",
+                  " - unhandled\n",
                   (UINT64)SkipNo, (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
                   (UINT64)RipLin, (UINT64)SkipLen,
                   (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
@@ -2657,15 +2816,21 @@ HandleException (
           }
         }
       }
-      gGuestCurrent->OrigRip += SkipLen;
       //
-      // Write the VMCS directly: while GuestVm86Mode is set the dispatcher's
-      // resume tail deliberately does NOT copy OrigRip back into the VMCS
-      // (see the ExitActionResume tail), so only this write makes the skip
-      // take effect.  Without it the same instruction re-faults forever.
+      // Do NOT advance RIP.  Skipping an unknown instruction used to keep the
+      // thunk moving, but it is a blind guess: the next bytes are then decoded
+      // as an instruction the guest never wrote, and the failure surfaces
+      // later somewhere unrelated.  The STOP is the diagnostic - before this
+      // change the only evidence was the "skipping" line above, and the guest
+      // then often tripped over the misaligned stream.  Both rigs reach this
+      // point zero times in a clean boot, so a halt here means a genuinely
+      // unemulated instruction, not a known benign case.
       //
-      VmxWrite (VMCS_GUEST_RIP, (UINTN)(gGuestCurrent->OrigRip));
-      return ExitActionResume;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VM86: unhandled #GP - halting instead of skipping the "
+              "instruction (RIP unchanged at 0x%lx)\n",
+              (UINT64)gGuestCurrent->OrigRip));
+      return ExitActionHalt;
     }
 
   if (Vector != VECTOR_UD) {
@@ -3203,13 +3368,16 @@ EmulateVm86HardwareInterrupt (
   UINT64   Flags;
   UINT64   NewRflags;
   UINT64   CsVal;
-  UINT64   Linear;
+  UINTN    RetRip = 0;
+  UINTN    RetCs = 0;
   UINT16   Ip;
-  UINT32   Value32;
+  UINT16   NewSp;
   UINT8    Iv[4];
 
   if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
-      EFI_ERROR (VmxRead (VMCS_GUEST_RFLAGS, &Rflags))) {
+      EFI_ERROR (VmxRead (VMCS_GUEST_RFLAGS, &Rflags)) ||
+      EFI_ERROR (VmxRead (VMCS_GUEST_RIP, &RetRip)) ||
+      EFI_ERROR (VmxRead (VMCS_GUEST_CS_SELECTOR, &RetCs))) {
     return FALSE;
   }
   Sp = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
@@ -3232,23 +3400,21 @@ EmulateVm86HardwareInterrupt (
     Flags &= ~(UINT64)BIT9;
   }
 
-  Linear = (UINT64)SsBase + Sp;
-  Value32 = (UINT32)Ip;
-  if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 2, &Value32, 2))) {
-    return FALSE;
-  }
-  Value32 = (UINT32)CsVal;
-  if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 4, &Value32, 2))) {
-    return FALSE;
-  }
-  Value32 = (UINT32)Flags;
-  if (EFI_ERROR (EmulatorWriteGuestMemory (Linear - 6, &Value32, 2))) {
+  //
+  // Push the INTERRUPTED CS:IP, not the IVT target: the handler's IRET returns
+  // to the instruction the interrupt interrupted.  (The old code pushed the
+  // handler's own Ip/CsVal and put FLAGS where IRET pops IP, so any handler
+  // that returned popped FLAGS as the next IP.)
+  //
+  if (!Vm86PushInterruptFrame ((UINT64)SsBase, (UINT16)Sp,
+                               (UINT16)RetRip, (UINT16)RetCs,
+                               (UINT16)Flags, &NewSp)) {
     return FALSE;
   }
 
   NewRflags = (Rflags & ~(UINT64)(BIT8 | BIT9 | BIT16 | BIT19)) | (UINT64)BIT1;
   gGuestCurrent->OrigRsp = (gGuestCurrent->OrigRsp & ~0xFFFFull) |
-                           (UINT64)((Sp - 6) & 0xFFFF);
+                           (UINT64)NewSp;
   gGuestCurrent->OrigRflags = NewRflags;
   X86SetGpr64 (REG_RSP, gGuestCurrent->OrigRsp);
   (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
@@ -3265,9 +3431,10 @@ EmulateVm86HardwareInterrupt (
   if (mVm86IntrDeliveries <= 8 || (mVm86IntrDeliveries % 500) == 0) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VM86: delivering vector 0x%x via the IVT "
-            "(ip=0x%x cs=0x%x rsp=0x%lx, %lu delivered)\n",
+            "(ip=0x%x cs=0x%x return=0x%x:0x%x rsp=0x%lx, %lu delivered)\n",
             (UINT32)Vector, (UINT32)Ip, (UINT32)CsVal,
-            (UINT64)((Sp - 6) & 0xFFFF), (UINT64)mVm86IntrDeliveries));
+            (UINT32)(RetCs & 0xFFFF), (UINT32)(RetRip & 0xFFFF),
+            (UINT64)NewSp, (UINT64)mVm86IntrDeliveries));
   }
   return TRUE;
 }
@@ -3523,6 +3690,15 @@ VmxResumeFailure (
   UINT64  ProcCtl = 0;
   UINT64  Rip = 0, Rsp = 0, Rflags = 0;
   UINT64  Cr0 = 0, Cr3 = 0, Cr4 = 0, Activity = 0;
+  UINTN   CpuIndex;
+
+  //
+  // Do NOT route this through VmxExitCpuIndex(): when the APIC ID is not in
+  // the MP map that accessor CpuDeadLoops, which would dead-loop inside the
+  // failure handler before it dumps the very state it exists to dump.  The
+  // raw index is safe here because it is only printed.
+  //
+  CpuIndex = VmxGetCurrentCpuIndex ();
 
   (VOID)AsmVmread (VMCS_RO_INSTR_ERROR, &InsnErr);
   (VOID)AsmVmread (VMCS_CTRL_ENTRY, &EntryCtl);
@@ -3535,11 +3711,17 @@ VmxResumeFailure (
   (VOID)AsmVmread (VMCS_GUEST_CR4, &Cr4);
   (VOID)AsmVmread (VMCS_GUEST_ACTIVITY_STATE, &Activity);
 
-  DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] *** VMRESUME FAILED on cpu%lu: instr_error=0x%x "
-          "entry=0x%lx proc=0x%lx ***\n",
-          (UINT64)(VmxExitCpuIndex ()),
-          (UINT32)InsnErr, EntryCtl, ProcCtl));
+  if (CpuIndex < SSE42HV_MAX_VCPU) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** VMRESUME FAILED on cpu%lu: instr_error=0x%x "
+            "entry=0x%lx proc=0x%lx ***\n",
+            (UINT64)CpuIndex, (UINT32)InsnErr, EntryCtl, ProcCtl));
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** VMRESUME FAILED on cpu=? (APIC ID not in the MP map): "
+            "instr_error=0x%x entry=0x%lx proc=0x%lx ***\n",
+            (UINT32)InsnErr, EntryCtl, ProcCtl));
+  }
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv]   rip=0x%lx rsp=0x%lx rflags=0x%lx cr0=0x%lx cr3=0x%lx "
           "cr4=0x%lx activity=0x%lx\n",
@@ -4950,6 +5132,13 @@ VmxLeaveWakeGuest (
   Fixed0 = AsmReadMsr64 (0x486);
   Fixed1 = AsmReadMsr64 (0x487);
   GuestCr0 = (RequestedCr0 | Fixed0 | BIT31) & Fixed1;
+  //
+  // Same AP-cache rule as the VM86/CR0 path above: RequestedCr0 is what the
+  // guest read back through the shadow, which carries CD|NW from reset.
+  // Publishing it unchanged into the real guest CR0 leaves the wake guest
+  // running with caches disabled.
+  //
+  GuestCr0 &= ~((UINT64)(CR0_CD | CR0_NW));
 
   (VOID)VmxWrite (VMCS_GUEST_CR0, GuestCr0);
   (VOID)VmxWrite (VMCS_CR0_READ_SHADOW, RequestedCr0);
@@ -5585,12 +5774,13 @@ HandleCrAccess (
     //
     // CR4.VMXE belongs to the host: if the guest is allowed to clear it, the
     // very next VM entry fails with "invalid guest state" (CR4_FIXED0 has
-    // VMXE) and the machine dies.  OSXSAVE is host-owned because we advertise
-    // it in CPUID without letting the guest manage XCR0 state.  Both are
-    // preserved here and mirrored in the read shadow, so the guest reads back
-    // exactly what it wrote.
+    // VMXE) and the machine dies.  OSXSAVE is no longer host-owned in the
+    // read shadow: CPUID no longer advertises it (CpuId.c), so a guest that
+    // writes it must read its own value back instead of a forced 1.  The real
+    // CR4 below still keeps OSXSAVE host-owned, because this driver does not
+    // let a guest manage XCR0 state.
     //
-    HostOwned = CR4_OSXSAVE | CR4_VMXE;
+    HostOwned = CR4_VMXE;
   OldShadow = (OldShadow & HostOwned) | (NewCr4 & ~HostOwned);
 
   VmxWrite (VMCS_CR4_READ_SHADOW, OldShadow);
@@ -5606,8 +5796,17 @@ HandleCrAccess (
   //
   {
     UINT64  CurGuestCr4;
+    UINT64  RealHostOwned = CR4_OSXSAVE | CR4_VMXE;
+
     if (VmxRead (VMCS_GUEST_CR4, &CurGuestCr4) == EFI_SUCCESS) {
-      CurGuestCr4 = (CurGuestCr4 & HostOwned) | ((UINT64)NewCr4 & ~HostOwned);
+      //
+      // The live CR4 keeps OSXSAVE and VMXE host-owned: OSXSAVE because this
+      // driver does not let the guest manage XCR0 state, VMXE because entry
+      // fails without it.  The read shadow is where the guest's own OSXSAVE
+      // write is reported (above), so the two intentionally differ now.
+      //
+      CurGuestCr4 = (CurGuestCr4 & RealHostOwned) |
+                    ((UINT64)NewCr4 & ~RealHostOwned);
 #if SSE42HV_SHADOW_PAGING
         //
         // While shadow paging is active the REAL CR4 must keep PAE set: the

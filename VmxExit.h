@@ -105,4 +105,29 @@ VmxPrepareGuestEntryMode (
   VOID
   );
 
+//
+// Real-mode (VM86) interrupt frame.  The push and the IRET pop are exported so
+// the in-guest KAT can round-trip a frame through the exact code the VM86
+// emulation uses (SDM: [SP]=IP, [SP+2]=CS, [SP+4]=FLAGS).  See VmxExit.c.
+//
+BOOLEAN
+Vm86PushInterruptFrame (
+  IN  UINT64  SsBase,
+  IN  UINT16  Sp,
+  IN  UINT16  ReturnIp,
+  IN  UINT16  ReturnCs,
+  IN  UINT16  Flags,
+  OUT UINT16  *NewSp
+  );
+
+BOOLEAN
+Vm86PopIretFrame (
+  IN  UINT64  SsBase,
+  IN  UINT16  Sp,
+  OUT UINT16  *ReturnIp,
+  OUT UINT16  *ReturnCs,
+  OUT UINT16  *Flags,
+  OUT UINT16  *NewSp
+  );
+
 #endif // __VMX_EXIT_H__
