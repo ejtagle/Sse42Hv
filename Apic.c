@@ -450,6 +450,29 @@ ApicLockX2ApicPlatform (
 {
   UINTN  Cpu;
 
+  //
+  // The x2APIC-only virtual platform is an OPT-IN profile
+  // (PcdSse42HvForceX2ApicPlatform).  It must stay opt-in: this platform has
+  // no IOMMU (Wolfdale has no VT-d and the firmware publishes no DMAR/IVRS),
+  // and a Windows HAL that sees "firmware already enabled x2APIC"
+  // (IA32_APIC_BASE[10]=1) on such a platform makes interrupt remapping
+  // mandatory.  Measured from the running ntoskrnl (25H2, prod PDB):
+  //   * HalpApicRegisterIoUnit() sets bit 8 ("remapping required") of the
+  //     IO-APIC controller flags when HalpApicX2Mode && !HalpApicGuestX2Mode;
+  //   * HalpInterruptIsRemappingRequired() returns that bit;
+  //   * HalpIommuInitSystem(phase 0xA) -> HalpIommuInitializeAll() finds no
+  //     DMAR/IVRS unit in HalpIommuList and returns STATUS_NOT_SUPPORTED;
+  //   * HalpInitSystemHelper() bugchecks 0x5C (HAL_INITIALIZATION_FAILED)
+  //     with (0x8200, 0xC00000BB, 0xA, "Iommu").
+  // Windows never needs an IOMMU for xAPIC, and Linux's BIOS-enabled x2APIC
+  // path does not need one either, so the profile is safe where it is used.
+  // The default platform is the real hardware's xAPIC (firmware MADT type-0
+  // entries kept, real 0xFEE00000 page driven by the guest), which is the
+  // platform every Clover rig already boots.
+  //
+  if (!FeaturePcdGet (PcdSse42HvForceX2ApicPlatform)) {
+    return;
+  }
   if (mX2ApicPlatformLocked) {
     return;
   }

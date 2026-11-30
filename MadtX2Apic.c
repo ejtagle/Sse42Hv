@@ -262,6 +262,135 @@ AcpiLocateTable (
 }
 
 /**
+  One bounded dump of the ACPI surface the OS will inherit.
+
+  This is the evidence line for the platform/no-IOMMU contract: list every
+  table the RSDP's RSDT/XSDT points at, then summarise the two tables that
+  decide the APIC model (MADT) and the destination-mode claim (FADT), and
+  state explicitly whether a DMA remapping table (DMAR, VT-d) or an AMD IOMMU
+  table (IVRS) is published.  If no such table is present, a Windows HAL that
+  still requires interrupt remapping can only be reacting to the APIC model
+  (MADT type-9 + IA32_APIC_BASE[10]), not to an advertised IOMMU.
+**/
+STATIC
+VOID
+AcpiDumpSurface (
+  VOID
+  )
+{
+  UINT8    *Rsdp;
+  UINT8    *Sdt;
+  UINTN     Offset;
+  UINTN     Size;
+  UINTN     Count;
+  UINTN     i;
+  UINT32    Sig;
+  UINT32    Len;
+  UINT8    *T;
+  BOOLEAN   HaveDmar = FALSE;
+  BOOLEAN   HaveIvrs = FALSE;
+  CHAR8     SigName[5];
+  UINTN     Type0 = 0;
+  UINTN     Type9 = 0;
+  UINTN     TypeIoApic = 0;
+  UINTN     TypeNmi = 0;
+
+  Rsdp = MadtFindRsdp ();
+  if (Rsdp == NULL) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] ACPI surface: no RSDP in the config table\n"));
+    return;
+  }
+  if (Rsdp[15] >= 2 && *(UINT64 *)(Rsdp + 24) != 0) {
+    Sdt    = (UINT8 *)(UINTN)*(UINT64 *)(Rsdp + 24);
+    Offset = 36;
+    Size   = 8;
+  } else if (*(UINT32 *)(Rsdp + 16) != 0) {
+    Sdt    = (UINT8 *)(UINTN)*(UINT32 *)(Rsdp + 16);
+    Offset = 36;
+    Size   = 4;
+  } else {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] ACPI surface: RSDP has no SDT pointer\n"));
+    return;
+  }
+  if (*(UINT32 *)(Sdt + 4) < ACPI_HDR_SIZE) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] ACPI surface: SDT length 0x%lx is implausible\n",
+            (UINT64)*(UINT32 *)(Sdt + 4)));
+    return;
+  }
+  Count = (*(UINT32 *)(Sdt + 4) - ACPI_HDR_SIZE) / Size;
+  if (Count > 32) {
+    Count = 32;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ACPI surface: rsdp=%p %a=%p entries=%lu\n",
+          Rsdp, (Size == 8) ? "XSDT" : "RSDT", Sdt, (UINT64)Count));
+  for (i = 0; i < Count; i++) {
+    T = (Size == 8)
+          ? (UINT8 *)(UINTN)*(UINT64 *)(Sdt + Offset + i * 8)
+          : (UINT8 *)(UINTN)*(UINT32 *)(Sdt + Offset + i * 4);
+    if (T == NULL) {
+      continue;
+    }
+    Sig   = *(UINT32 *)T;
+    Len   = *(UINT32 *)(T + 4);
+    SigName[0] = (CHAR8)( Sig        & 0xFF);
+    SigName[1] = (CHAR8)((Sig >>  8) & 0xFF);
+    SigName[2] = (CHAR8)((Sig >> 16) & 0xFF);
+    SigName[3] = (CHAR8)((Sig >> 24) & 0xFF);
+    SigName[4] = 0;
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] ACPI surface: [%lu] %a @ %p len=0x%lx\n",
+            (UINT64)i, SigName, T, (UINT64)Len));
+    if (Sig == 0x52414D44u) {   // "DMAR" (VT-d)
+      HaveDmar = TRUE;
+    }
+    if (Sig == 0x53525649u) {   // "IVRS" (AMD IOMMU)
+      HaveIvrs = TRUE;
+    }
+    if (Sig == MADT_SIG && Len > MADT_ENTRY_START && Len <= 0x10000) {
+      UINTN  Src = MADT_ENTRY_START;
+
+      while (Src + 2 <= Len) {
+        UINT8  Type = T[Src];
+        UINTN  E    = T[Src + 1];
+
+        if (E < 2 || Src + E > Len) {
+          break;
+        }
+        if (Type == MADT_TYPE_LAPIC) {
+          Type0++;
+        } else if (Type == MADT_TYPE_LX2APIC) {
+          Type9++;
+        } else if (Type == MADT_TYPE_IOAPIC) {
+          TypeIoApic++;
+        } else if (Type == MADT_TYPE_NMI_SRC || Type == MADT_TYPE_LX2APIC_NMI) {
+          TypeNmi++;
+        }
+        Src += E;
+      }
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] ACPI surface: MADT type0=%lu type9=%lu ioapic=%lu nmi=%lu "
+              "lapic_base=0x%x flags=0x%x\n",
+              (UINT64)Type0, (UINT64)Type9, (UINT64)TypeIoApic, (UINT64)TypeNmi,
+              (UINT32)*(UINT32 *)(T + ACPI_HDR_SIZE),
+              (UINT32)*(UINT32 *)(T + ACPI_HDR_SIZE + 4)));
+    }
+    if (Sig == FADT_SIG && Len >= FADT_FLAGS_MIN_LEN) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] ACPI surface: FADT rev=%u flags=0x%x apic_physical=%u "
+              "apic_cluster=%u\n",
+              (UINT32)T[8], (UINT32)*(UINT32 *)(T + FADT_FLAGS_OFF),
+              (UINT32)((*(UINT32 *)(T + FADT_FLAGS_OFF) & FADT_APIC_PHYSICAL) != 0),
+              (UINT32)((*(UINT32 *)(T + FADT_FLAGS_OFF) & 0x00040000u) != 0)));
+    }
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ACPI surface: DMA remapping tables: DMAR=%a IVRS=%a "
+          "(this platform has no IOMMU)\n",
+          HaveDmar ? "PRESENT" : "absent",
+          HaveIvrs ? "PRESENT" : "absent"));
+}
+
+/**
   Should this type-0 Local APIC entry be advertised to the guest?
 
   Only processors the firmware exposed through EFI_MP_SERVICES are kept: those
@@ -415,6 +544,7 @@ Sse42HvMadtExposeX2Apic (
   UINTN   Dst;
   UINT32  Type9Count = 0;
   UINT32  ConvertedCount = 0;
+  UINT32  KeptCount = 0;
   UINT32  DroppedCount = 0;
   UINTN   FirstLapic = (UINTN)-1;
   UINTN   LapicSeen;
@@ -424,6 +554,7 @@ Sse42HvMadtExposeX2Apic (
   BOOLEAN ForceBsp;
   BOOLEAN KeepDisabledIoApic;
   BOOLEAN X2ApicOnly;
+  BOOLEAN X2Apic;
 
   if (Converted != NULL) {
     *Converted = 0;
@@ -433,11 +564,29 @@ Sse42HvMadtExposeX2Apic (
   }
 
   //
-  // The OS must also learn that this APIC is in physical destination mode:
-  // the x2APIC ICR forwarding translates the physical APIC ID in bits 63:32
-  // to the xAPIC ICR high byte.  Cluster x2APIC (the default when the FADT
-  // flag is clear) would send logical-destination IPIs this path cannot
-  // translate.  Do this even when the MADT needs no rewrite.
+  // Evidence: what the OS will actually see.  Bounded (<=32 tables) and
+  // called at most twice (driver entry + ReadyToBoot).
+  //
+  AcpiDumpSurface ();
+
+  X2Apic = ApicX2ApicPlatformLocked ();
+  if (!X2Apic) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ACPI: xAPIC platform profile (PcdSse42HvForceX2ApicPlatform=FALSE) "
+            "- the MADT keeps the firmware's APIC model\n"));
+  }
+
+  //
+  // The OS must also learn that this APIC is in physical destination mode.
+  // In the x2APIC profile the x2APIC ICR forwarding translates the physical
+  // APIC ID in bits 63:32 to the xAPIC ICR high byte, so cluster-mode logical
+  // IPIs (the default when the flag is clear) would not be translated.  In
+  // the xAPIC profile the flag selects Linux's physical-destination IO-APIC
+  // routing instead of the cluster/logical model, which is what this
+  // hypervisor's real-LAPIC passthrough actually implements; leaving it clear
+  // was measured to lose the ATA IRQ14 on the Clover rig ("ata1: lost
+  // interrupt").  It is the platform's destination-mode claim for BOTH
+  // profiles, so it is applied even when the MADT needs no rewrite.
   //
   AcpiClaimPhysicalApic ();
 
@@ -600,12 +749,12 @@ Sse42HvMadtExposeX2Apic (
     }
     if (Type == MADT_TYPE_LAPIC && Len >= MADT_LAPIC_LEN) {
       if (MadtLapicKept (Madt[Src + 3], Src, FirstLapic, ForceBsp)) {
-        NewLen += MADT_LX2APIC_LEN;
+        NewLen += X2Apic ? MADT_LX2APIC_LEN : MADT_LAPIC_LEN;
       }
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
       if (X2ApicOnly ||
           MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
-        NewLen += MADT_LX2APIC_NMI_LEN;
+        NewLen += X2Apic ? MADT_LX2APIC_NMI_LEN : Len;
       }
     } else if (Type == MADT_TYPE_IOAPIC) {
       //
@@ -625,7 +774,7 @@ Sse42HvMadtExposeX2Apic (
       // is NOT locked (the firmware run, and loaders such as Clover that never
       // reach ReadyToBoot), so only the locked OS handoff sees this mode.
       //
-      if (ApicX2ApicPlatformLocked () &&
+      if (X2Apic &&
           FeaturePcdGet (PcdSse42HvLinuxDropIoApic)) {
         if (KeepDisabledIoApic) {
           NewLen += Len;      // emit it again with address 0 (see below)
@@ -639,7 +788,17 @@ Sse42HvMadtExposeX2Apic (
         NewLen += Len;
       }
     } else if (Type == MADT_TYPE_LAPIC_OVR) {
-      /* dropped */
+      //
+      // The override describes the MMIO local-APIC address.  It is only
+      // redundant once every local APIC entry is a type-9 x2APIC entry (the
+      // x2APIC interface is MSR-based); in xAPIC mode the guest still needs
+      // the firmware's real local-APIC address.
+      //
+      if (X2Apic) {
+        /* dropped */
+      } else {
+        NewLen += Len;
+      }
     } else {
       NewLen += Len;
     }
@@ -703,6 +862,7 @@ Sse42HvMadtExposeX2Apic (
       // Type 9 layout (ACPI 6.x): type, len, reserved(2),
       //                ACPI Processor UID(4) @4, x2APIC ID(4) @8, flags(4) @12.
       //
+      if (X2Apic) {
         NewTable[Dst + 0] = MADT_TYPE_LX2APIC;
         NewTable[Dst + 1] = MADT_LX2APIC_LEN;
         NewTable[Dst + 2] = 0;
@@ -720,6 +880,18 @@ Sse42HvMadtExposeX2Apic (
         DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] MADT: advertise local APIC id 0x%x (uid 0x%x) as x2APIC\n",
                 (UINT32)Madt[Src + 3], (UINT32)Madt[Src + 2]));
+      } else {
+        //
+        // xAPIC profile: keep the firmware's type-0 entry verbatim, only
+        // truncating the processor list to the CPUs this driver virtualized.
+        //
+        CopyMem (NewTable + Dst, Madt + Src, MADT_LAPIC_LEN);
+        KeptCount++;
+        Dst += MADT_LAPIC_LEN;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] MADT: advertise local APIC id 0x%x (uid 0x%x) in xAPIC mode\n",
+                (UINT32)Madt[Src + 3], (UINT32)Madt[Src + 2]));
+      }
     } else if (Type == MADT_TYPE_NMI_SRC && Len >= MADT_LAPIC_NMI_LEN) {
       if (!X2ApicOnly &&
           !MadtUidAdvertised (Madt[Src + 2], Madt, OldLen, FirstLapic, ForceBsp)) {
@@ -730,11 +902,12 @@ Sse42HvMadtExposeX2Apic (
         Src += Len;
         continue;
       }
-      //
-      // Type 4: type, len, ACPI Processor ID(1), flags(2), LINT#(1).
-      // Type 10 layout (ACPI 6.x): type, len, reserved(2), ACPI Processor
-      // UID(4) @4, flags(2) @8, LINT#(1) @10, reserved(1) @11.
-      //
+      if (X2Apic) {
+        //
+        // Type 4: type, len, ACPI Processor ID(1), flags(2), LINT#(1).
+        // Type 10 layout (ACPI 6.x): type, len, reserved(2), ACPI Processor
+        // UID(4) @4, flags(2) @8, LINT#(1) @10, reserved(1) @11.
+        //
         NewTable[Dst + 0] = MADT_TYPE_LX2APIC_NMI;
         NewTable[Dst + 1] = MADT_LX2APIC_NMI_LEN;
         NewTable[Dst + 2] = 0;   // Reserved
@@ -751,7 +924,12 @@ Sse42HvMadtExposeX2Apic (
         NewTable[Dst + 11] = 0;                                          // Reserved
         ConvertedCount++;
         Dst += MADT_LX2APIC_NMI_LEN;
-    } else if (Type == MADT_TYPE_IOAPIC && ApicX2ApicPlatformLocked ()
+      } else {
+        CopyMem (NewTable + Dst, Madt + Src, Len);
+        KeptCount++;
+        Dst += Len;
+      }
+    } else if (Type == MADT_TYPE_IOAPIC && X2Apic
                && FeaturePcdGet (PcdSse42HvLinuxDropIoApic)) {
       if (KeepDisabledIoApic) {
         //
@@ -773,7 +951,12 @@ Sse42HvMadtExposeX2Apic (
       }
       /* else: dropped (and counted) in the sizing pass - see there for why. */
     } else if (Type == MADT_TYPE_LAPIC_OVR) {
-      DroppedCount++;
+      if (X2Apic) {
+        DroppedCount++;
+      } else {
+        CopyMem (NewTable + Dst, Madt + Src, Len);
+        Dst += Len;
+      }
     } else {
       CopyMem (NewTable + Dst, Madt + Src, Len);
       Dst += Len;
@@ -833,15 +1016,30 @@ Sse42HvMadtExposeX2Apic (
               "[Sse42Hv] MADT built: %lu type-9, %lu type-0, length 0x%lx\n",
               (UINT64)Built9, (UINT64)Built0, (UINT64)Dst));
     }
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] MADT rewritten: %lu entries converted (type-0 APIC -> type-9, type-4 NMI -> type-10), %lu local APIC entries dropped (not virtualized), %lu LAPIC NMIs dropped, %lu LAPIC-address override dropped, new length 0x%lx\n",
-            (UINT64)ConvertedCount, (UINT64)LapicDropped, (UINT64)NmiDropped,
-            (UINT64)DroppedCount, (UINT64)Dst));
+    if (X2Apic) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MADT rewritten (x2APIC profile): %lu entries converted "
+              "(type-0 APIC -> type-9, type-4 NMI -> type-10), %lu local APIC "
+              "entries dropped (not virtualized), %lu LAPIC NMIs dropped, %lu "
+              "LAPIC-address override dropped, new length 0x%lx\n",
+              (UINT64)ConvertedCount, (UINT64)LapicDropped, (UINT64)NmiDropped,
+              (UINT64)DroppedCount, (UINT64)Dst));
+    } else {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MADT rewritten (xAPIC profile): %lu processor/NMI "
+              "entries kept (type-0 APIC + type-4 NMI), %lu local APIC "
+              "entries dropped (not virtualized), %lu LAPIC NMIs dropped, "
+              "new length 0x%lx\n",
+              (UINT64)KeptCount, (UINT64)LapicDropped, (UINT64)NmiDropped,
+              (UINT64)Dst));
+    }
     return EFI_SUCCESS;
 }
 
 /**
-  Verify the rewrite: every processor entry must now be a type 9 x2APIC entry.
+  Verify the rewrite: the table must advertise at least one processor.  In the
+  x2APIC profile every processor entry must additionally be a type-9 x2APIC
+  entry; in the default xAPIC profile the firmware's type-0 entries are kept.
 **/
 EFI_STATUS
 Sse42HvMadtVerify (
@@ -883,7 +1081,10 @@ Sse42HvMadtVerify (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] MADT verify: %lu local x2APIC entries, %lu local APIC entries\n",
           (UINT64)*Type9, (UINT64)*Type0));
-  return (*Type0 == 0 && *Type9 > 0) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+  return (ApicX2ApicPlatformLocked ()
+            ? (*Type0 == 0 && *Type9 > 0)
+            : ((*Type0 + *Type9) > 0))
+           ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }
 
 /**

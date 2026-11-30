@@ -150,33 +150,58 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   gSse42HvTokenSpaceGuid.PcdSse42HvApicTrace|FALSE|BOOLEAN|0x0000000C
 
   #
-  # TEST ONLY (default FALSE): take the x2APIC-only platform lock at driver
-  # entry instead of at ReadyToBoot.  Firmware that never reaches ReadyToBoot
-  # (Clover) therefore boots the guest on the x2APIC-only virtual platform -
-  # the configuration used to reproduce and diagnose the LAPIC-timer storm.
-  # Production must keep this FALSE: the firmware's own MP bring-up has to run
-  # in xAPIC mode (see the comment at the entry-time MADT rewrite).
+  # x2APIC-ONLY PLATFORM PROFILE (default FALSE = the real hardware's xAPIC).
+  #
+  # TRUE: at driver entry (and again at the OS handoff) the platform claims
+  # IA32_APIC_BASE[10] = 1 and the MADT is rewritten so every processor entry
+  # is a type-9 Local x2APIC record.  This is the profile the Linux rigs use:
+  # Linux takes the BIOS-enabled x2APIC path, which needs no interrupt
+  # remapping, and the S3 re-arm design runs on the trappable MSR interface.
+  # It is taken at driver entry, so firmware that never delivers ReadyToBoot
+  # or ExitBootServices (Clover) gets the same platform as OVMF.
+  #
+  # FALSE (default): the guest gets the firmware's own APIC model (type-0
+  # Local APIC entries, IA32_APIC_BASE[10] = 0) and drives the real xAPIC MMIO
+  # page.  This is the production platform, and it is REQUIRED for Windows:
+  # this machine has no IOMMU (Wolfdale has no VT-d; the firmware publishes
+  # no DMAR or IVRS), and a Windows HAL that sees "firmware already enabled
+  # x2APIC" makes interrupt remapping mandatory.  Measured in ntoskrnl 25H2
+  # with the production PDB: HalpApicRegisterIoUnit() marks the IO-APIC
+  # controller "remapping required" for native x2APIC,
+  # HalpInterruptIsRemappingRequired() propagates that,
+  # HalpIommuInitializeAll() finds an empty IOMMU list and returns
+  # STATUS_NOT_SUPPORTED, and HalpInitSystemHelper bugchecks 0x5C
+  # (HAL_INITIALIZATION_FAILED) with the component name "Iommu".  With the
+  # xAPIC profile the same HAL uses the real LAPIC and never asks for
+  # remapping.
+  #
+  # The MADT rewrite still runs in xAPIC mode: it only truncates the processor
+  # list to the CPUs this driver virtualized (the safety property), keeping
+  # the firmware's type-0/type-4/type-5 records and the IO-APIC.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|FALSE|BOOLEAN|0x0000000D
 
   #
-  # LINUX-ONLY WORKAROUND (default FALSE = the Windows-correct behaviour):
-  # drop (or disable) the MADT IO-APIC entry once the x2APIC platform is
-  # locked at OS handoff.
+  # x2APIC-PROFILE LINUX WORKAROUND (default FALSE).
   #
-  # Windows supports x2APIC physical + IO-APIC without interrupt remapping
-  # when every APIC ID is < 255 (true here: two CPUs) and FADT.APIC_PHYSICAL
-  # is set (this driver sets it).  It needs the IO-APIC for the ACPI SCI,
-  # IRQ0/IRQ8 and legacy SATA: dropping it makes Windows bugcheck
-  # HAL_INITIALIZATION_FAILED / ACPI_BIOS_ERROR.  So the default KEEPS the
-  # IO-APIC and the platform is bootable by Windows.
+  # Only consulted while the x2APIC-only platform profile is active
+  # (PcdSse42HvForceX2ApicPlatform = TRUE).  The default xAPIC profile always
+  # keeps the firmware's IO-APIC: it is the firmware's own platform and the
+  # guest drives the real local APIC.
   #
-  # Linux 6.10 cannot combine the two: with the BIOS-enabled x2APIC and no
-  # interrupt remapping, setup_IO_APIC() BUG_ONs on the failed vector domain.
-  # That is a Linux-side limitation, not a platform rule, so the workaround
-  # is an explicit opt-in used only by our Linux verification rigs.  When set
-  # TRUE: the real IO-APIC entry is dropped (or kept with address 0 when the
-  # ROM also has an Intel MP table, to suppress Linux's MP-table fallback).
+  # In the x2APIC profile Linux 6.10 cannot combine the BIOS-enabled x2APIC
+  # with an IO-APIC and no interrupt remapping: setup_IO_APIC() BUG_ONs on the
+  # failed vector domain.  That is a Linux-side limitation, not a platform
+  # rule, so the workaround is an explicit opt-in used only by our Linux
+  # verification rigs.  When set TRUE: the real IO-APIC entry is dropped (or
+  # kept with address 0 when the ROM also has an Intel MP table, to suppress
+  # Linux's MP-table fallback).
+  #
+  # Windows cannot use the x2APIC profile at all on this platform: the HAL
+  # requires interrupt remapping for native x2APIC and there is no IOMMU to
+  # provide it (measured 0x5C HAL_INITIALIZATION_FAILED, component "Iommu").
+  # That is why the x2APIC profile is opt-in and Windows runs the default
+  # xAPIC platform.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic|FALSE|BOOLEAN|0x0000000E
 

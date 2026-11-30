@@ -2200,11 +2200,12 @@ Sse42HvReadyToBootCallback (
   S3TestTriggerArm ();
 
   //
-  // OS handoff: from here on the guest sees the x2APIC-only virtual platform
-  // (APIC_BASE[10]=1 + ARCH_CAP_XAPIC_DISABLE).  This is deliberately NOT done
-  // at driver entry: the firmware's own MP bring-up must keep running in
-  // xAPIC mode (see the comment at the entry-time MADT rewrite).  Linux boots
-  // from this callback, so it observes the lock from its very first RDMSR.
+  // OS handoff: with the x2APIC-only platform profile selected
+  // (PcdSse42HvForceX2ApicPlatform) the guest sees APIC_BASE[10]=1 +
+  // ARCH_CAP_XAPIC_DISABLE from here on.  The default profile is the real
+  // hardware's xAPIC and this call is a no-op: the firmware's APIC model is
+  // left untouched (see ApicLockX2ApicPlatform for the measured Windows 0x5C
+  // that makes the x2APIC claim unsafe on a platform without an IOMMU).
   //
   ApicLockX2ApicPlatform ();
 
@@ -3072,31 +3073,37 @@ Sse42HvDxeEntry (
   }
 
   //
-  // TEST ONLY (PcdSse42HvForceX2ApicPlatform): take the x2APIC-only platform
-  // lock here, at driver entry, so a firmware that never reaches ReadyToBoot
-  // (Clover) still boots the guest on the x2APIC-only virtual platform.  The
-  // MADT rewrite below then converts every type-0/4 entry to type 9/10; it
-  // drops the IO-APIC only if PcdSse42HvLinuxDropIoApic is TRUE as well.
-  // Production keeps both PCDs FALSE and takes the lock at the OS handoff only.
+  // x2APIC-ONLY PLATFORM PROFILE (PcdSse42HvForceX2ApicPlatform).  When the
+  // profile is selected, take the lock here, at driver entry, so a firmware
+  // that never reaches ReadyToBoot (Clover) still boots the guest on the
+  // x2APIC-only virtual platform.  The MADT rewrite below then converts every
+  // type-0/4 entry to type 9/10; it drops the IO-APIC only if
+  // PcdSse42HvLinuxDropIoApic is TRUE as well.
+  //
+  // The DEFAULT (both PCDs FALSE) is the firmware's xAPIC platform: no lock
+  // and no type conversion, because Windows requires interrupt remapping for
+  // native x2APIC and this platform has no IOMMU (measured 0x5C
+  // HAL_INITIALIZATION_FAILED/"Iommu").  See ApicLockX2ApicPlatform.
   //
   if (FeaturePcdGet (PcdSse42HvForceX2ApicPlatform)) {
     ApicLockX2ApicPlatform ();
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] x2APIC-only platform FORCED at driver entry (test PCD); "
-            "IO-APIC entry %a\n",
+            "[Sse42Hv] x2APIC-only platform profile selected at driver entry "
+            "(PcdSse42HvForceX2ApicPlatform=TRUE); IO-APIC entry %a\n",
             FeaturePcdGet (PcdSse42HvLinuxDropIoApic)
               ? "dropped (PcdSse42HvLinuxDropIoApic=TRUE)"
               : "kept (PcdSse42HvLinuxDropIoApic=FALSE)"));
   }
 
   //
-  // Windows picks its APIC model from the MADT.  Rewrite it so only type-9
-  // (Local x2APIC) structures exist: the guest then drives the virtualized
-  // x2APIC MSRs and never programs the xAPIC MMIO window.  The rewrite also
-  // truncates the processor list to the CPUs in the MP map, so a guest can
-  // never try to start a CPU this driver did not virtualize.  It runs AFTER
-  // the AP bring-up now: a self-started CPU only joins the map once it has
-  // actually reached VMX non-root.
+  // The OS picks its APIC model from the MADT.  The rewrite enforces the
+  // platform profile: in the x2APIC profile it makes every processor entry a
+  // type-9 (Local x2APIC) record so the guest drives the virtualized x2APIC
+  // MSRs; in the default xAPIC profile it keeps the firmware's type-0 entries
+  // and only truncates the processor list to the CPUs in the MP map, so a
+  // guest can never try to start a CPU this driver did not virtualize.  It
+  // runs AFTER the AP bring-up: a self-started CPU only joins the map once it
+  // has actually reached VMX non-root.
   //
   {
     UINT32      Converted = 0;
