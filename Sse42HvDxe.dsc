@@ -145,6 +145,14 @@
   # HandleIoInstruction drops the SLP_EN write - a refused suspend is
   # better than resuming on bare metal where every emulated instruction
   # would #UD.
+  # 2026-12-01 - READ docs/S3_REAL_HARDWARE_UNVALIDATED.md BEFORE CHANGING.
+  # TRUE is kept deliberately: the 1-CPU cycle is verified on both rigs and is
+  # the regression guard we actively use, but REAL-HARDWARE S3 IS UNPROVEN.  On
+  # a part with IA32_VMX_MISC bit 8 = 0 (real Penryn/Wolfdale) a 2-vCPU resume
+  # is UNVALIDATED: the APs park in the HLT fallback and may never be
+  # re-launched, so the OS waits forever.  Do not turn this into "S3 works";
+  # decide on hardware, not by flipping the shipped default.
+  #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|TRUE
 
   #

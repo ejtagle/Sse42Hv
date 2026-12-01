@@ -2809,6 +2809,20 @@ S3ResumeInit (
             "engages only on this (legacy) path - a firmware with the PI stack "
             "keeps the boot-script resume\n",
             (UINT64)mS3WakePage, (UINT64)NumCpus));
+    //
+    // H-2: make the real-hardware caveat visible in every log that arms S3 on
+    // a part that lacks the WAIT_FOR_SIPI activity state.  DEBUG_ERROR because
+    // the firmware mask (0x80400040) filters DEBUG_WARN.  See
+    // docs/S3_REAL_HARDWARE_UNVALIDATED.md - this is not a claim that the
+    // cycle works there.
+    //
+    if (!gVmxHostBlock.VmxMiscWaitForSipiHw) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3 WARNING: IA32_VMX_MISC bit 8 = 0 (no WAIT_FOR_SIPI "
+              "activity state) - multi-vCPU S3 resume is UNVALIDATED on this "
+              "hardware; APs park in the HLT fallback and the wake path may not "
+              "re-launch them.  See docs/S3_REAL_HARDWARE_UNVALIDATED.md\n"));
+    }
     return EFI_SUCCESS;
   }
 
