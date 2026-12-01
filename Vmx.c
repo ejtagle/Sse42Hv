@@ -1078,10 +1078,17 @@ VmxSetupVmcsGuest (
   // (the HLT park, which the INIT path requires and which implementations may
   // mask).
   //
-  // WAIT_FOR_SIPI is only legal when IA32_VMX_MISC bit 8 says so (Bochs: yes,
-  // Penryn/Wolfdale: no).  When the hardware does not support it the launch
-  // stays ACTIVE and the AP is parked by its guest stub, so the INIT kick
-  // remains the wake-up - the Wolfdale path.
+  // WAIT_FOR_SIPI is only legal when IA32_VMX_MISC bit 8 says so.  This is a
+  // CAPABILITY test, not a per-part assumption: the bit is read from the CPU
+  // and both branches are implemented.  (This comment used to assert "Bochs:
+  // yes, Penryn/Wolfdale: no".  The audit's reading of a real Wolfdale
+  // IA32_VMX_MISC = 0x403C0 has bits 6/7/8 SET, i.e. WAIT_FOR_SIPI supported -
+  // so the per-part claim was at best unverified and the "Bochs-only" label
+  // was wrong.  See docs/S3_REAL_HARDWARE_UNVALIDATED.md.  Never re-introduce
+  // a hard-coded per-part answer here.)
+  //
+  // When the hardware does not support it the launch stays ACTIVE and the AP
+  // is parked by its guest stub, so the INIT kick remains the wake-up.
   //
   if (Ctx->SelfStarted && gVmxHostBlock.VmxMiscWaitForSipiHw) {
     VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
@@ -1958,8 +1965,16 @@ VmxEnableEferMsrLists (
   Ctx->MsrExitLoad[0].Reserved = 0;
   Ctx->MsrExitLoad[0].MsrValue = HostEfer;
 
-  VmxWrite (VMCS_ADDR_ENTRY_MSR_LOAD, (UINTN)(UINT64)(UINTN)Ctx->MsrEntryLoad);
-  VmxWrite (VMCS_ADDR_EXIT_MSR_LOAD,  (UINTN)(UINT64)(UINTN)Ctx->MsrExitLoad);
+  //
+  // V32/C2.4: VMCS address fields hold PHYSICAL addresses.  DXE identity-maps
+  // RAM today, so the raw pointers happen to work - but that is a platform
+  // accident, not a VMX contract.  Translate explicitly so a future
+  // non-identity host map cannot hand the hardware a virtual address.
+  //
+  VmxWrite (VMCS_ADDR_ENTRY_MSR_LOAD,
+            (UINTN)VmxHostVaToPa (Ctx->MsrEntryLoad));
+  VmxWrite (VMCS_ADDR_EXIT_MSR_LOAD,
+            (UINTN)VmxHostVaToPa (Ctx->MsrExitLoad));
   VmxWrite (VMCS_CTRL_ENTRY_MSR_LOAD_COUNT, 1);
   VmxWrite (VMCS_CTRL_EXIT_MSR_LOAD_COUNT,  1);
   VmxWrite (VMCS_CTRL_EXIT_MSR_STORE_COUNT, 0);
@@ -1989,32 +2004,41 @@ VmxSetupVmcsControls (
   //
   // Pin-based controls.
   //
-  // H13 (v0.25.9): request EXTERNAL_INTERRUPT_EXITING and NMI_EXITING.
-  // Without these, a physical interrupt or NMI during VMX root is
-  // delivered directly to the host IDT - but the host IDT is the
-  // minimal "fatal sink" we built in VmxHostBuildIdt, so any interrupt
-  // would halt the machine.  With exiting armed, the interrupt/NMI
-  // causes a VM-exit (reason 0 for NMI/exception, reason 1 for
-  // external interrupt), and VmxExit.c re-injects it into the guest
-  // via the VM-entry interruption-information field.
+  // V32: EXTERNAL_INTERRUPT_EXITING IS NOT ARMED HERE.
   //
-  // We OR in the bits first; VmxReadCtlMsr will clear any that the
-  // hardware does not allow (allowed-0 settings), and we read back /
-  // log the result.  If the hardware refuses either bit, the VMCS
-  // launch will fail - but that is better than silently delivering
-  // interrupts to a host IDT that cannot handle them.
+  // The old H13 rationale ("without these, a physical interrupt or NMI during
+  // VMX root is delivered directly to the host IDT, whose fatal sink halts the
+  // machine") conflates the two controls and is wrong for external interrupts:
+  // a VM exit loads RFLAGS with 0x2 (IF=0), and no root-mode code path executes
+  // STI (the only POPF/IRET in the root image are the #GP/NMI handlers
+  // restoring the flags the CPU pushed while IF was already 0).  A maskable
+  // interrupt that arrives while root runs therefore stays pending in the local
+  // APIC's IRR and the next VM entry lets the guest take it with its own
+  // IF/TPR/EOI semantics, exactly as if the guest had been running.
   //
+  // The one mode that genuinely needs the exit is VM86: a VM86 guest's hardware
+  // interrupt must be pushed as a real-mode frame through the IVT
+  // (EmulateVm86HardwareInterrupt in VmxExit.c), because the VM-entry
+  // interruption-information path would deliver it through the IDT - which for
+  // a VM86 guest is the 4-byte IVT and therefore not a valid gate.  That is
+  // what VmxSetVm86InterruptArming() arms per CPU, only for as long as a VM86
+  // phase lasts.  In every other mode, intercepting the interrupt bought two
+  // VM exits per interrupt plus the ACK/queue/re-inject machinery, and a vector
+  // the guest could not take at the instant of the exit had its LAPIC ISR bit
+  // owned by the hypervisor until the reinjection happened.
   //
-  // Defect A: also request the VMX-preemption timer (pin bit 6).  Its expiry
-  // is the only exit that can sample a guest spinning with interrupts
-  // disabled, and VmxExit.c's reason-52 handler is the RIP sampler.  The bit
-  // is only *requested*, never forced: VmxReadCtlMsr masks the request with
-  // the capability MSR's allowed sets, so hardware/emulators that do not
-  // implement the timer drop the bit instead of failing VM entry (Bochs
-  // VMfails a control bit that is not in allowed-1).
+  // NMI exiting stays unconditionally armed: an NMI is NOT maskable by IF, so
+  // without the exit a guest NMI would run the host's fatal sink and the
+  // guest's own NMI handler would never run.  The exit path reinjects it.
   //
-  PinCtrls = PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING |
-             PIN_PREEMPTION_TIMER;
+  // The preemption timer (pin bit 6) is only *requested*, never forced:
+  // VmxReadCtlMsr masks the request with the capability MSR's allowed sets, so
+  // hardware/emulators that do not implement the timer drop the bit instead of
+  // failing VM entry (Bochs VMfails a control bit that is not in allowed-1).
+  // Its expiry is the only exit that can sample a guest spinning with
+  // interrupts disabled (VmxExit.c's reason-52 RIP sampler).
+  //
+  PinCtrls = PIN_NMI_EXITING | PIN_PREEMPTION_TIMER;
   {
     UINT32  PinMsrIdx = TrueCtrls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS
                                   : MSR_IA32_VMX_PINBASED_CTLS;
@@ -2022,14 +2046,22 @@ VmxSetupVmcsControls (
 
     //
     // allowed-0 (low half) = must-be-1 bits, allowed-1 (high half) = may-be-1
-    // bits: PIN_PREEMPTION_TIMER is usable only if it is in allowed-1.
+    // bits.  External-interrupt exiting must be BOTH clearable (not must-be-1)
+    // and settable (in allowed-1) for the VM86-only strategy; report a part
+    // that forces it on, because there the long-mode path keeps the old
+    // intercept-everything behaviour.
     //
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VMX: pin MSR 0x%x=0x%Lx allowed0=0x%x allowed1=0x%x "
-            "request=0x%x ptimer-allowed=%a\n",
+            "request=0x%x extint=%a ptimer-allowed=%a\n",
             (UINT32)PinMsrIdx, PinMsr,
             (UINT32)(PinMsr & 0xFFFFFFFF), (UINT32)(PinMsr >> 32),
             (UINT32)PinCtrls,
+            (((UINT32)(PinMsr & 0xFFFFFFFF) & PIN_EXTERNAL_INTERRUPT_EXITING) != 0)
+              ? "MUST-BE-1 (VM86-only arming impossible)"
+              : ((((UINT32)(PinMsr >> 32)) & PIN_EXTERNAL_INTERRUPT_EXITING) != 0)
+                ? "optional (VM86-only arming)"
+                : "UNSUPPORTED",
             ((((UINT32)(PinMsr >> 32)) & PIN_PREEMPTION_TIMER) != 0)
               ? "yes" : "no"));
   }
@@ -2046,16 +2078,22 @@ VmxSetupVmcsControls (
   {
     UINTN  PinReadback = 0;
     if (AsmVmread (VMCS_CTRL_PIN, &PinReadback) == 0) {
-      if ((PinReadback & (PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING))
-          != (PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING)) {
-        DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] VMX: pin-ctrls readback=0x%Lx - ext-int/NMI exiting "
-                "NOT fully armed (hardware refused a required bit)\n",
+      if ((PinReadback & PIN_NMI_EXITING) == 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: pin-ctrls readback=0x%Lx - NMI exiting NOT "
+                "armed; a guest NMI would reach the host fatal sink\n",
                 (UINT64)PinReadback));
       } else {
         DEBUG ((DEBUG_INFO,
-                "[Sse42Hv] VMX: pin-ctrls=0x%Lx (ext-int + NMI exiting armed)\n",
+                "[Sse42Hv] VMX: pin-ctrls=0x%Lx (NMI exiting armed; external-"
+                "interrupt exiting disarmed until a VM86 phase arms it)\n",
                 (UINT64)PinReadback));
+      }
+      if ((PinReadback & PIN_EXTERNAL_INTERRUPT_EXITING) != 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: pin-ctrls readback=0x%Lx - external-interrupt "
+                "exiting is FORCED on by this CPU; long mode keeps the "
+                "interrupt-intercept path\n", (UINT64)PinReadback));
       }
       if ((PinReadback & PIN_PREEMPTION_TIMER) != 0) {
         VmxWrite (VMCS_GUEST_PREEMPTION_TIMER, 0x7FFFFFFF);
@@ -2189,8 +2227,14 @@ VmxSetupVmcsControls (
   //
   (VOID)ProcCtrls2;
 
-  ExitCtrls = BIT9  |     // HOST_ADDR_SPACE_SIZE
-              BIT15;      // ACK_INTR_ON_EXIT
+  //
+  // Exit controls.  ACK_INTR_ON_EXIT (bit 15) is armed together with
+  // external-interrupt exiting for a VM86 phase and never otherwise: with the
+  // exit disabled the ACK bit has no effect, and keeping it clear in steady
+  // state documents that the hypervisor never owns an ACKed vector outside
+  // VM86.  See VmxSetVm86InterruptArming().
+  //
+  ExitCtrls = BIT9;       // HOST_ADDR_SPACE_SIZE
   ExitCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_EXIT_CTLS
                                        : MSR_IA32_VMX_EXIT_CTLS,
                             ExitCtrls, TrueCtrls);
@@ -2245,12 +2289,15 @@ VmxSetupVmcsControls (
 
   if (Ctx->MsrListCount > 0 && Ctx->MsrExitStore != NULL &&
       Ctx->MsrExitLoad != NULL && Ctx->MsrEntryLoad != NULL) {
+    //
+    // Physical addresses: see the note in VmxEnableEferMsrLists (V32/C2.4).
+    //
     VmxWrite (VMCS_ADDR_EXIT_MSR_STORE,
-              (UINTN)(UINT64)(UINTN)Ctx->MsrExitStore);
+              (UINTN)VmxHostVaToPa (Ctx->MsrExitStore));
     VmxWrite (VMCS_ADDR_EXIT_MSR_LOAD,
-              (UINTN)(UINT64)(UINTN)Ctx->MsrExitLoad);
+              (UINTN)VmxHostVaToPa (Ctx->MsrExitLoad));
     VmxWrite (VMCS_ADDR_ENTRY_MSR_LOAD,
-              (UINTN)(UINT64)(UINTN)Ctx->MsrEntryLoad);
+              (UINTN)VmxHostVaToPa (Ctx->MsrEntryLoad));
     VmxWrite (VMCS_CTRL_EXIT_MSR_STORE_COUNT, 0);
     VmxWrite (VMCS_CTRL_EXIT_MSR_LOAD_COUNT,  Ctx->MsrListCount);
     VmxWrite (VMCS_CTRL_ENTRY_MSR_LOAD_COUNT, Ctx->MsrListCount);
@@ -2273,9 +2320,12 @@ VmxSetupVmcsControls (
   // power) would never run.  Verify the bit in the VMCS after the addresses
   // are written.
   //
-  if (EFI_ERROR (VmxWrite (VMCS_ADDR_IO_BITMAP_A, (UINTN)Ctx->IoBitmapA)) ||
-      EFI_ERROR (VmxWrite (VMCS_ADDR_IO_BITMAP_B, (UINTN)Ctx->IoBitmapB)) ||
-      EFI_ERROR (VmxWrite (VMCS_ADDR_MSR_BITMAP,  (UINTN)Ctx->MsrBitmap))) {
+  if (EFI_ERROR (VmxWrite (VMCS_ADDR_IO_BITMAP_A,
+                           (UINTN)VmxHostVaToPa (Ctx->IoBitmapA))) ||
+      EFI_ERROR (VmxWrite (VMCS_ADDR_IO_BITMAP_B,
+                           (UINTN)VmxHostVaToPa (Ctx->IoBitmapB))) ||
+      EFI_ERROR (VmxWrite (VMCS_ADDR_MSR_BITMAP,
+                           (UINTN)VmxHostVaToPa (Ctx->MsrBitmap)))) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VMX: bitmap-address VMWRITE failed (A=%p B=%p MSR=%p)\n",
             Ctx->IoBitmapA, Ctx->IoBitmapB, Ctx->MsrBitmap));
@@ -2298,5 +2348,201 @@ VmxSetupVmcsControls (
             (UINT64)IoBitmapCtrls, Ctx->IoBitmapA, Ctx->IoBitmapB));
   }
 
+  return EFI_SUCCESS;
+}
+
+//
+// V32: one-time diagnostic flags for the VM86-only interrupt arming.  Each
+// condition is a property of the CPU, so one line per boot is enough.
+//
+STATIC BOOLEAN  mExtIntUnavailableLogged;
+STATIC BOOLEAN  mExtIntForcedLogged;
+STATIC BOOLEAN  mExtIntNoAckLogged;
+
+/**
+  Arm or disarm the external-interrupt VM-exit path for the CURRENT CPU's
+  loaded VMCS.
+
+  This is the whole of V32's "external-interrupt exiting is a VM86 feature"
+  change.  The long argument for why disarming it everywhere else is safe is
+  in VmxSetupVmcsControls() above; in one line: VM exits run with IF=0 and root
+  never STI, so a pending maskable interrupt waits in the LAPIC IRR and the
+  guest takes it natively on the next entry.
+
+  The two controls MUST move together:
+    * PIN_EXTERNAL_INTERRUPT_EXITING makes the interrupt a VM exit;
+    * EXIT_CTRL_ACK_INTR_ON_EXIT (bit 15) makes the CPU acknowledge it at the
+      LAPIC on exit and record the vector in VM-exit interruption information.
+  With the exit armed but ACK clear, the vector would stay pending in the IRR
+  and the CPU would then deliver it to the VM86 guest through the IVT itself -
+  exactly the invalid-gate failure this path exists to prevent.  So the arming
+  is all-or-nothing and the readback verifies both bits.
+
+  @param[in] CpuIndex  Logical CPU whose loaded VMCS to update.
+  @param[in] Enable    TRUE for a VM86 phase, FALSE for every other mode.
+
+  @retval EFI_SUCCESS       wanted state achieved (or the CPU forces the
+                            intercept on, in which case the old behaviour is
+                            kept and reported once).
+  @retval EFI_UNSUPPORTED   the CPU does not offer the controls this path
+                            needs; logged once, VM86 interrupt delivery falls
+                            back to whatever the hardware does natively.
+  @retval EFI_DEVICE_ERROR  VMREAD/VMWRITE failed.
+**/
+EFI_STATUS
+VmxSetVm86InterruptArming (
+  IN UINTN    CpuIndex,
+  IN BOOLEAN  Enable
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINT64            Basic;
+  BOOLEAN           TrueCtrls;
+  UINT64            PinMsr;
+  UINT64            ExitMsr;
+  UINT32            PinMustBe1;
+  UINT32            PinAllowed1;
+  UINT32            ExitAllowed1;
+  UINTN             Pin = 0;
+  UINTN             ExitCtl = 0;
+  UINTN             NewPin;
+  UINTN             NewExitCtl;
+  UINTN             ReadPin = 0;
+  UINTN             ReadExit = 0;
+  EFI_STATUS        Status;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_INVALID_PARAMETER;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+
+  if (EFI_ERROR (VmxRead (VMCS_CTRL_PIN, &Pin)) ||
+      EFI_ERROR (VmxRead (VMCS_CTRL_EX, &ExitCtl))) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  Basic     = AsmReadMsr64 (MSR_IA32_VMX_BASIC);
+  TrueCtrls = (Basic & VMX_BASIC_TRUE_CTLS_AVAILABLE) != 0;
+  PinMsr    = AsmReadMsr64 (TrueCtrls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS
+                                      : MSR_IA32_VMX_PINBASED_CTLS);
+  ExitMsr   = AsmReadMsr64 (TrueCtrls ? MSR_IA32_VMX_TRUE_EXIT_CTLS
+                                      : MSR_IA32_VMX_EXIT_CTLS);
+  //
+  // allowed-0 (low half) = must-be-1 bits, allowed-1 (high half) = may-be-1.
+  //
+  PinMustBe1   = (UINT32)(PinMsr & 0xFFFFFFFF);
+  PinAllowed1  = (UINT32)(PinMsr >> 32);
+  ExitAllowed1 = (UINT32)(ExitMsr >> 32);
+
+  NewPin     = Pin;
+  NewExitCtl = ExitCtl;
+  if (Enable) {
+    if ((PinAllowed1 & PIN_EXTERNAL_INTERRUPT_EXITING) == 0) {
+      if (!mExtIntUnavailableLogged) {
+        mExtIntUnavailableLogged = TRUE;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: external-interrupt exiting not offered by this "
+                "CPU (allowed1=0x%x) - a VM86 phase cannot ACK/queue its "
+                "interrupts; relying on native delivery\n",
+                (UINT32)PinAllowed1));
+      }
+      Ctx->IntrExitArmed = FALSE;
+      return EFI_UNSUPPORTED;
+    }
+    if ((ExitAllowed1 & BIT15) == 0) {
+      if (!mExtIntNoAckLogged) {
+        mExtIntNoAckLogged = TRUE;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: ACK_INTR_ON_EXIT not allowed by this CPU "
+                "(exit allowed1=0x%x) - leaving external-interrupt exiting OFF "
+                "rather than ACK-less (the vector would be delivered through "
+                "the IVT by the CPU itself)\n", (UINT32)ExitAllowed1));
+      }
+      Ctx->IntrExitArmed = FALSE;
+      return EFI_UNSUPPORTED;
+    }
+    NewPin     |= (UINTN)PIN_EXTERNAL_INTERRUPT_EXITING;
+    NewExitCtl |= (UINTN)BIT15;
+  } else {
+    if ((PinMustBe1 & PIN_EXTERNAL_INTERRUPT_EXITING) != 0) {
+      //
+      // This CPU cannot run without the intercept (the control is a
+      // must-be-1 bit).  Keep the current state - the long-mode path then
+      // behaves exactly like the pre-V32 build - and do not retry per exit.
+      //
+      if (!mExtIntForcedLogged) {
+        mExtIntForcedLogged = TRUE;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: external-interrupt exiting is a must-be-1 bit "
+                "on this CPU (allowed0=0x%x) - it stays armed in every mode; "
+                "the interrupt-intercept path is still exercised\n",
+                (UINT32)PinMustBe1));
+      }
+      Ctx->IntrExitArmed = TRUE;
+      return EFI_SUCCESS;
+    }
+    NewPin     &= ~(UINTN)PIN_EXTERNAL_INTERRUPT_EXITING;
+    NewExitCtl &= ~(UINTN)BIT15;
+  }
+
+  if (NewPin != Pin) {
+    Status = VmxWrite (VMCS_CTRL_PIN, NewPin);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: VM86 interrupt arming: PIN ctrls 0x%lx -> "
+              "0x%lx failed (%r)\n",
+              (UINT64)CpuIndex, (UINT64)Pin, (UINT64)NewPin, Status));
+      return Status;
+    }
+  }
+  if (NewExitCtl != ExitCtl) {
+    Status = VmxWrite (VMCS_CTRL_EX, NewExitCtl);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: VM86 interrupt arming: EXIT ctrls 0x%lx -> "
+              "0x%lx failed (%r)\n",
+              (UINT64)CpuIndex, (UINT64)ExitCtl, (UINT64)NewExitCtl, Status));
+      return Status;
+    }
+  }
+
+  //
+  // Verify both bits: a control the CPU refused would otherwise be discovered
+  // only as a wedged VM86 interrupt class much later.
+  //
+  if (EFI_ERROR (VmxRead (VMCS_CTRL_PIN, &ReadPin)) ||
+      EFI_ERROR (VmxRead (VMCS_CTRL_EX, &ReadExit))) {
+    return EFI_DEVICE_ERROR;
+  }
+  if ((ReadPin & PIN_EXTERNAL_INTERRUPT_EXITING) != 0 &&
+      (ReadExit & BIT15) != 0) {
+    Ctx->IntrExitArmed = TRUE;
+    return EFI_SUCCESS;
+  }
+  Ctx->IntrExitArmed = FALSE;
+  if (Enable) {
+    if (!mExtIntUnavailableLogged) {
+      mExtIntUnavailableLogged = TRUE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: VM86 interrupt arming did not stick "
+              "(pin=0x%lx exit=0x%lx) - VM86 hardware interrupts will not be "
+              "delivered by the IVT emulation\n",
+              (UINT64)CpuIndex, (UINT64)ReadPin, (UINT64)ReadExit));
+    }
+    return EFI_UNSUPPORTED;
+  }
+  //
+  // Disarm desired but the CPU kept the intercept: forced-on part.  Keep the
+  // cache in step with what the VMCS actually holds so the dispatcher does not
+  // retry on every exit.
+  //
+  Ctx->IntrExitArmed = (BOOLEAN)((ReadPin & PIN_EXTERNAL_INTERRUPT_EXITING) != 0);
+  if (Ctx->IntrExitArmed && !mExtIntForcedLogged) {
+    mExtIntForcedLogged = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VMX: external-interrupt exiting stayed armed after "
+            "disarm (pin=0x%lx exit=0x%lx) - this CPU forces the intercept\n",
+            (UINT64)ReadPin, (UINT64)ReadExit));
+  }
   return EFI_SUCCESS;
 }

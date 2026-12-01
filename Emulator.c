@@ -166,18 +166,17 @@ typedef struct {
 STATIC EMULATOR_PENDING_FAULT mPendingFault[SSE42HV_MAX_VCPU];
 
 //
-// Decoder execution mode (v0.25.11).  FALSE = long mode (the Windows/Wolfdale
-// case).  TRUE = 16-bit default operand/address size: VM86 stubs, BIOS
-// real-mode thunks, 16-bit protected mode.  There the 66/67 prefixes TOGGLE
-// the default size, ModR/M uses the 16-bit addressing forms and the
-// data-segment base must be added - none of which the long-mode decoder does.
+// Decoder execution mode, per CPU (V32/B1).  One of X86_DECODE_MODE_64/16/32.
 //
-// The mode is PER CPU (M-1): EmulatorEmulate derives it from THIS CPU's
-// CS/EFER at every exit, but it used to live in one process-global, so a CPU
-// decoding a 16-bit VM86 thunk changed the width decisions of a sibling
-// decoding x64.  The value is already derived per exit; only its storage was
-// shared.  The +1 sentinel slot matches EmulatorCurrentCpuIndex().
-STATIC BOOLEAN  mDecodeMode16PerCpu[SSE42HV_MAX_VCPU + 1];
+// The mode is derived from THIS CPU's CS.L/CS.D at every exit that needs a
+// decode.  The original code had a single boolean (16-bit vs long-mode), so
+// `CS.L=0, D=1` - 32-bit *compatibility* mode, WOW64 and the firmware's
+// 32-bit SIPI/S3 phases - fell into the long-mode decoder: its
+// `mod=00 rm=101` absolute [disp32] was decoded as RIP-relative and 32-bit
+// CRT code using absolute globals computed the wrong address (audit 1.6).
+// The +1 sentinel slot matches EmulatorCurrentCpuIndex().
+//
+STATIC UINT8  mDecodeModePerCpu[SSE42HV_MAX_VCPU + 1];
 
 //
 // Segment bases for the synthetic (KAT) path; only used while VMX is off,
@@ -194,11 +193,22 @@ STATIC UINT64   mTestCr0 = 0;
 STATIC UINT64   mTestCr4 = 0;
 
 VOID
+EmulatorSetDecodeMode (
+  IN UINT8  Mode
+  )
+{
+  if ((Mode != X86_DECODE_MODE_16) && (Mode != X86_DECODE_MODE_32)) {
+    Mode = X86_DECODE_MODE_64;
+  }
+  mDecodeModePerCpu[EmulatorCurrentCpuIndex ()] = Mode;
+}
+
+VOID
 EmulatorSetDecodeMode16 (
   IN BOOLEAN  Mode16
   )
 {
-  mDecodeMode16PerCpu[EmulatorCurrentCpuIndex ()] = Mode16;
+  EmulatorSetDecodeMode (Mode16 ? X86_DECODE_MODE_16 : X86_DECODE_MODE_64);
 }
 
 VOID
@@ -774,6 +784,83 @@ DecodeMemOperand16 (
   return TRUE;
 }
 
+/**
+  Effective guest linear address of a memory operand decoded in 32-bit mode
+  (IA-32e compatibility mode or 32-bit protected mode) - V32/B1.
+
+  This is the mode the old two-way decoder got wrong: it routed CS.L=0, D=1
+  into the long-mode path, where mod=00 rm=101 is RIP-relative, so a 32-bit
+  `popcnt eax, [0x12345678]` (or any emulated SSE4.x form with an absolute
+  global) read from the wrong address.  In 32-bit mode that form is a plain
+  [disp32], every base/index register contributes only its low 32 bits, the
+  sum wraps at 2^32, and the DS/SS base is real (non-zero in legacy flat or
+  segmented 32-bit code), so it is read from the VMCS like the 16-bit path.
+
+  @param[in]  In       decoded instruction (Mod != 3, Addr16 == FALSE)
+  @param[out] AddrOut  guest linear address, segment base included
+
+  @retval TRUE   address resolved; FALSE means a segment base could not be
+                 read and a pending #GP has been recorded.
+**/
+STATIC
+BOOLEAN
+DecodeMemOperand32 (
+  IN  X86_DECODED_INSN  *In,
+  OUT UINT64            *AddrOut
+  )
+{
+  UINT64   Addr;
+  UINT64   SegBase = 0;
+  UINT8    RawRm = (UINT8)(In->ModRm & 7);
+  BOOLEAN  BaseIsBp = FALSE;
+
+  if (In->HasSib) {
+    UINT64  Base;
+    UINT64  IndexVal;
+
+    //
+    // SIB.base == 101b with mod == 00 is "no base, disp32" (there is no
+    // 32-bit-mode special case that turns it into EBP: EBP requires a
+    // displacement).
+    //
+    if (((In->Base & 7) == 5) && (In->Mod == 0)) {
+      Base     = 0;
+      BaseIsBp = FALSE;
+    } else {
+      Base     = X86GetGpr64 ((X86_GPR)(In->Base & 0xF)) & 0xFFFFFFFFULL;
+      BaseIsBp = (BOOLEAN)(((In->Base & 7) == 5) || ((In->Base & 7) == 4));
+    }
+    //
+    // Index 100b is "no index" in 32-bit mode; there is no REX.X.
+    //
+    IndexVal = ((In->Index & 7) == 4)
+                 ? 0
+                 : (X86GetGpr64 ((X86_GPR)(In->Index & 0xF)) & 0xFFFFFFFFULL);
+    Addr = (Base + (IndexVal << In->Scale) + (UINT64)In->Disp) & 0xFFFFFFFFULL;
+  } else if ((In->Mod == 0) && (RawRm == 5)) {
+    //
+    // [disp32] - absolute in 32-bit mode.  NOT RIP-relative.
+    //
+    Addr     = (UINT64)In->Disp & 0xFFFFFFFFULL;
+    BaseIsBp = FALSE;
+  } else {
+    Addr = ((X86GetGpr64 ((X86_GPR)(In->Rm & 0xF)) & 0xFFFFFFFFULL) +
+            (UINT64)In->Disp) & 0xFFFFFFFFULL;
+    BaseIsBp = (BOOLEAN)(((In->Rm & 7) == 5) || ((In->Rm & 7) == 4));
+  }
+
+  //
+  // Default segment: SS for an ESP/EBP-based operand, DS otherwise; an
+  // explicit override wins.  Unlike long mode these bases are real, so the
+  // same VMCS-reading helper the 16-bit path uses is correct here.
+  //
+  if (!SegBaseForMemOperand16 (In, BaseIsBp, &SegBase)) {
+    return FALSE;
+  }
+  *AddrOut = Addr + SegBase;
+  return TRUE;
+}
+
 STATIC
 BOOLEAN
 DecodeMemOperand (
@@ -785,6 +872,9 @@ DecodeMemOperand (
 
   if (In->Addr16) {
     return DecodeMemOperand16 (In, AddrOut);
+  }
+  if (In->Mode32) {
+    return DecodeMemOperand32 (In, AddrOut);
   }
 
   UINT64  IndexVal;
@@ -901,10 +991,12 @@ Decode (
   UINT8   Opcode;
   UINT8   ModRm;
   UINT8   Sib;
+  UINT8   Mode;
 
   ZeroMem (Out, sizeof (*Out));
   p = mInsn;
   Rex = 0;
+  Mode = mDecodeModePerCpu[EmulatorCurrentCpuIndex ()];
 
   //
   // Legacy prefixes.  x86-64 permits any number of legacy prefixes as long as
@@ -947,9 +1039,13 @@ Decode (
   }
 
   //
-  // REX prefix.
+  // REX prefix - long mode only (V32/B1).  In 32-bit and 16-bit mode the bytes
+  // 0x40..0x4F are the INC/DEC r16/r32 opcodes, not prefixes; consuming them
+  // as REX would mis-decode (and REX.W is impossible there, so a handler that
+  // tests it must never see one).
   //
-  if ((*p & REX_PREFIX_MASK) == REX_PREFIX_BASE) {
+  if ((Mode == X86_DECODE_MODE_64) &&
+      ((*p & REX_PREFIX_MASK) == REX_PREFIX_BASE)) {
     Rex = *p;
     p++;
   }
@@ -970,18 +1066,23 @@ Decode (
   Out->Opcode = Opcode;
 
   //
-  // Resolve operand/address size for this execution mode.  In long mode the
-  // defaults are 64-bit with 66/67 dropping to 32 and 16 bits; in a 16-bit
-  // segment the default is 16 bits and 66/67 *raise* it to 32.  REX.W is
-  // long-mode only and always means a 64-bit operand.
+  // Resolve operand/address size for this execution mode (V32/B1).  Long mode:
+  // defaults are 32-bit operands and 64-bit addresses, 66/67 drop to 16/32.
+  // 16-bit: defaults are 16 and 66/67 *raise* them to 32.  32-bit
+  // (compatibility) mode: defaults are 32/32, 66 -> 16-bit operand, 67 ->
+  // 16-bit addressing; mod=00 rm=101 is absolute, not RIP-relative (handled in
+  // DecodeMemOperand).  REX.W is long-mode only and always means 64-bit.
   //
-  Out->Mode16   = mDecodeMode16PerCpu[EmulatorCurrentCpuIndex ()];
-  Out->Addr16   = (BOOLEAN)(Out->Mode16 ? (Out->Legacy.HasAddrSize67 == 0)
-                                        : FALSE);
-  Out->OpSize16 = (BOOLEAN)(Out->Mode16 ? (Out->Legacy.Has66 == 0)
-                                        : (Out->Legacy.Has66 != 0));
-  if ((Rex & REX_W) != 0) {
-    Out->OpSize16 = FALSE;
+  {
+    Out->Mode16 = (BOOLEAN)(Mode == X86_DECODE_MODE_16);
+    Out->Mode32 = (BOOLEAN)(Mode == X86_DECODE_MODE_32);
+    Out->Addr16 = (BOOLEAN)((Out->Mode16 && (Out->Legacy.HasAddrSize67 == 0)) ||
+                            (Out->Mode32 && (Out->Legacy.HasAddrSize67 != 0)));
+    Out->OpSize16 = (BOOLEAN)(Out->Mode16 ? (Out->Legacy.Has66 == 0)
+                                          : (Out->Legacy.Has66 != 0));
+    if ((Rex & REX_W) != 0) {
+      Out->OpSize16 = FALSE;
+    }
   }
 
   //
@@ -2841,20 +2942,29 @@ EmulatorEmulate (
   CopyMem (mInsn, Bytes, sizeof (Bytes));
 
   //
-  // Pick the decoder mode from the guest's CS.  L=1 is long mode; otherwise
-  // D selects 32-bit (D=1) or 16-bit (D=0) default sizes.  A guest running
-  // VM86 stubs (CloverEFI BIOS thunks, our SIPI park stubs) is in a 16-bit
-  // context and must be decoded as such, or the operand width and the
-  // effective address (segment base!) are wrong.
+  // Pick the decoder mode from the guest's CS (V32/B1).  Access-rights bit 13
+  // is L and bit 14 is D/B (SDM Vol. 3C 24.4.1):
+  //   L=1            -> long mode (the Windows/Wolfdale 64-bit guest);
+  //   L=0, D=1       -> 32-bit protected / IA-32e *compatibility* mode (WOW64,
+  //                     the firmware's 32-bit SIPI and S3 phases);
+  //   L=0, D=0       -> 16-bit protected mode or VM86 (BIOS thunks).
+  // The middle case used to be decoded as long mode, which turned its
+  // absolute [disp32] operands into RIP-relative ones.
   //
   {
-    UINTN    CsAr   = 0;
-    BOOLEAN  Mode16 = FALSE;
+    UINTN  CsAr = 0;
+    UINT8  Mode = X86_DECODE_MODE_64;
 
     if (!EFI_ERROR (VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr))) {
-      Mode16 = (BOOLEAN)(((CsAr & BIT13) == 0) && ((CsAr & BIT14) == 0));
+      if ((CsAr & BIT13) != 0) {
+        Mode = X86_DECODE_MODE_64;
+      } else if ((CsAr & BIT14) != 0) {
+        Mode = X86_DECODE_MODE_32;
+      } else {
+        Mode = X86_DECODE_MODE_16;
+      }
     }
-    EmulatorSetDecodeMode16 (Mode16);
+    EmulatorSetDecodeMode (Mode);
   }
 
   Status = Decode (&Decoded);

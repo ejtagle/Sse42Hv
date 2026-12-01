@@ -204,6 +204,45 @@ IA32_FX_BUFFER  mFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
 STATIC
 IA32_FX_BUFFER  mGuestFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
 
+/**
+  TRUE when the current guest is running in 64-bit mode (CS.L=1) - V32/B4.
+
+  The FXSAVE area has two layouts.  FXSAVE64 (64-bit mode) stores a 64-bit
+  FIP/FDP and all sixteen XMM registers (XMM8..XMM15 live at 0xA0+8*16 =
+  0x120..0x19F).  The legacy 32-bit layout stores a 32-bit FIP/FDP and only
+  XMM0..XMM7 (0x120..0x19F is reserved).  XSAVE/XRSTOR executed by a 32-bit
+  compatibility-mode guest use the 32-bit layout, and an XSAVE64 (64-bit) area
+  must not be produced for it, nor may the reserved XMM8..XMM15 bytes be read
+  back.
+
+  Outside VMX (the KAT harness, pre-launch) the driver itself is 64-bit, so
+  the 64-bit layout is the right answer.
+**/
+STATIC
+BOOLEAN
+XsaveGuestIs64BitMode (
+  VOID
+  )
+{
+  UINTN   CpuIndex;
+  UINTN   CsAr = 0;
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  if ((CpuIndex >= SSE42HV_MAX_VCPU) || !gVmxContext[CpuIndex].VmxOn) {
+    return TRUE;
+  }
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr))) {
+    //
+    // Unknown is not a reason to pick the narrow layout: the 64-bit layout is
+    // a superset (its extra bytes are the guest's own XMM8..XMM15), whereas
+    // choosing 32-bit for a 64-bit guest would drop that state.
+    //
+    return TRUE;
+  }
+  return (BOOLEAN)((CsAr & BIT13) != 0);
+}
+
+
 //
 // Snapshot the guest's live FPU/SSE state at VM-exit entry, before any
 // root-mode code can touch it.  Called first thing in VmxExitDispatch.
@@ -216,7 +255,13 @@ XsaveGuestFpuSave (
   UINTN  CpuIndex;
 
   CpuIndex = XsaveCurrentCpuIndex ();
-  AsmFxSave (&mGuestFxAreaPerCpu[CpuIndex]);
+  //
+  // V32/B4: FXSAVE64, not EDK II's AsmFxSave (the 32-bit legacy form).  VMX
+  // does not switch x87 state, so this is the guest's live state; the 32-bit
+  // form would silently truncate FIP/FDP to 32 bits and the next VM entry
+  // would resume with the truncated values.
+  //
+  VmxFxSave64 (&mGuestFxAreaPerCpu[CpuIndex]);
 }
 
 //
@@ -232,7 +277,7 @@ XsaveGuestFpuRestore (
   UINTN  CpuIndex;
 
   CpuIndex = XsaveCurrentCpuIndex ();
-  AsmFxRestore (&mGuestFxAreaPerCpu[CpuIndex]);
+  VmxFxRestore64 (&mGuestFxAreaPerCpu[CpuIndex]);
 }
 
 //
@@ -469,10 +514,15 @@ XsaveXsetbv (
 // Build the legacy region (bytes 0..511) of an XSAVE area from the
 // current x87 + XMM state.  We do this by issuing FXSAVE64 on the
 // host into a scratch buffer, then copying the XMM0..XMM15 fields
-// over the FXSAVE result (FXSAVE64 saves all 16 XMM registers in
-// 64-bit mode; in 32-bit mode it only saves XMM0..XMM7).  Because
-// we're running in long mode by the time the loader issues XSAVE,
-// FXSAVE64 is what the loader would have used too.
+// over the FXSAVE result.
+//
+// V32/B4: FXSAVE64 (not EDK II's legacy 32-bit AsmFxSave) is required for the
+// 64-bit layout the loader uses: with `fxsave` the 64-bit FIP/FDP were
+// truncated and the XMM8..XMM15 window (0x120..0x19F) held stale bytes.  For
+// a guest actually running in 32-bit compatibility mode the architectural
+// layout is the 32-bit one, so the image is converted back: FIP/FDP become
+// 32-bit at 0x08/0x0C, 0x10..0x17 are reserved zero, and XMM8..XMM15 are
+// zeroed instead of filled.
 //
 STATIC
 VOID
@@ -480,7 +530,10 @@ XsaveBuildLegacy (
   UINT8  *Dest     // 512 bytes
   )
 {
-  UINT8  Xmm[16];
+  UINT8    Xmm[16];
+  UINT32   Fip;
+  UINT32   Fdp;
+  BOOLEAN  Guest64 = XsaveGuestIs64BitMode ();
 
   //
   // Issue FXSAVE64 against the live FPU.  Per the state model above, the live
@@ -488,7 +541,7 @@ XsaveBuildLegacy (
   // guest's x87 state - not a "host" copy of anything else.  The destination
   // must be 16-byte aligned (mFxArea is).
   //
-  AsmFxSave (&mFxArea);
+  VmxFxSave64 (&mFxArea);
 
   //
   // Copy the legacy region verbatim.  This includes FCW/FSW/FTW/FOP/
@@ -497,25 +550,40 @@ XsaveBuildLegacy (
   //
   CopyMem (Dest, &mFxArea, XSAVE_LEGACY_SIZE);
 
-  //
-  // Overwrite XMM0..XMM15 from the guest's view.  FXSAVE64 already
-  // wrote the host's XMM values, but the
-  // authoritative copy is gGuestCurrent->Xmm[] (the emulator may have
-  // modified XMM0 via PCMPESTRI etc. before this XSAVE).
-  //
-  // FXSAVE64 legacy layout: the XMM register bank begins at byte
-  // offset 0x0A0.  XMM0..XMM15 occupy 0x0A0..0x19F.  The 0x040
-  // region contains x87/MMX register state, so writing XMM values there
-  // corrupts the x87 save image.
-  for (UINTN i = 0; i < XMM_COUNT; i++) {
-    X86GetXmm ((UINT8)i, Xmm);
-    CopyMem (Dest + 0x0A0 + i * 16, Xmm, 16);
+  if (!Guest64) {
+    //
+    // FXSAVE64 lays FIP out as 8 bytes at 0x08 and FDP as 8 bytes at 0x10; the
+    // 32-bit layout wants FIP at 0x08 and FDP at 0x0C, both 32-bit, with
+    // 0x10..0x17 reserved.  Copying the 64-bit halves through would put the
+    // upper FDP dword where a 32-bit guest expects reserved bytes.
+    //
+    CopyMem (&Fip, Dest + 0x08, sizeof (Fip));
+    CopyMem (&Fdp, Dest + 0x10, sizeof (Fdp));
+    ZeroMem (Dest + 0x08, 0x10);
+    CopyMem (Dest + 0x08, &Fip, sizeof (Fip));
+    CopyMem (Dest + 0x0C, &Fdp, sizeof (Fdp));
   }
 
   //
-  // Mark the MXCSR field valid (FXSAVE already wrote it).  No
-  // additional patching needed.
+  // Overwrite the XMM bank from the guest's view.  FXSAVE64 already wrote the
+  // live XMM values, but the authoritative copy is gGuestCurrent->Xmm[] (the
+  // emulator may have modified XMM0 via PCMPESTRI etc. before this XSAVE).
   //
+  // FXSAVE64 legacy layout: the XMM register bank begins at byte offset 0x0A0
+  // (ST0..ST7 occupy 0x020..0x09F) and XMM0..XMM15 occupy 0x0A0..0x19F.  In
+  // the 32-bit layout only XMM0..XMM7 (0x0A0..0x11F) exist and 0x120..0x19F
+  // is reserved, so that window is zeroed rather than filled.
+  //
+  for (UINTN i = 0; i < XMM_COUNT; i++) {
+    if (!Guest64 && (i >= 8)) {
+      continue;
+    }
+    X86GetXmm ((UINT8)i, Xmm);
+    CopyMem (Dest + 0x0A0 + i * 16, Xmm, 16);
+  }
+  if (!Guest64) {
+    ZeroMem (Dest + 0x0A0 + 8 * 16, 8 * 16);      // reserved XMM8..XMM15
+  }
 }
 
 //
@@ -525,6 +593,13 @@ XsaveBuildLegacy (
 // guest's buffer may not be 16-byte aligned), then re-read XMM0..15
 // from it into gGuestCurrent->Xmm[].
 //
+// V32/B4: the image layout follows the GUEST's mode.  A 32-bit
+// compatibility-mode guest's area holds a 32-bit FIP/FDP and only XMM0..XMM7;
+// its reserved XMM8..XMM15 window must not be read back into the live 64-bit
+// registers (that was the "XSAVE64 areas written in the wrong format" half of
+// the audit finding: the emulator was consuming/producing 64-bit images for a
+// 32-bit guest).
+//
 STATIC
 VOID
 XsaveApplyLegacy (
@@ -533,14 +608,17 @@ XsaveApplyLegacy (
   UINT64        XstateBv
   )
 {
-  UINT8  *Current;
-  UINT8   Xmm[16];
-  UINT16  Fcw;
-  UINTN   i;
+  UINT8    *Current;
+  UINT8     Xmm[16];
+  UINT16    Fcw;
+  UINTN     i;
+  UINT32    Fip;
+  UINT32    Fdp;
+  BOOLEAN   Guest64 = XsaveGuestIs64BitMode ();
 
   // Begin with the current live hardware state so unrequested XSAVE
   // components remain untouched, as required by XRSTOR semantics.
-  AsmFxSave (&mFxArea);
+  VmxFxSave64 (&mFxArea);
   Current = (UINT8 *)&mFxArea;
 
   //
@@ -563,13 +641,30 @@ XsaveApplyLegacy (
   // which is why save and restore now agree on the source of truth.
   //
   for (i = 0; i < XMM_COUNT; i++) {
+    if (!Guest64 && (i >= 8)) {
+      continue;                       // live XMM8..15 stay untouched
+    }
     X86GetXmm ((UINT8)i, Xmm);
     CopyMem (Current + 0x0A0 + i * 16, Xmm, 16);
   }
 
   if ((RestoreMask & XCR0_X87) != 0) {
     if ((XstateBv & XCR0_X87) != 0) {
-      CopyMem (Current + 0x00, Src + 0x00, 0x18); // x87 environment
+      if (Guest64) {
+        CopyMem (Current + 0x00, Src + 0x00, 0x18); // x87 environment
+      } else {
+        //
+        // 32-bit FXSAVE layout: FIP at 0x08, FDP at 0x0C, 0x10..0x17
+        // reserved.  Widen them into the 64-bit live layout (FIP at 0x08,
+        // FDP at 0x10) so FXRSTOR64 installs the right values.
+        //
+        CopyMem (Current + 0x00, Src + 0x00, 0x08); // FCW/FSW/FTW/FOP
+        CopyMem (&Fip, Src + 0x08, sizeof (Fip));
+        CopyMem (&Fdp, Src + 0x0C, sizeof (Fdp));
+        ZeroMem (Current + 0x08, 0x10);
+        CopyMem (Current + 0x08, &Fip, sizeof (Fip));
+        CopyMem (Current + 0x10, &Fdp, sizeof (Fdp));
+      }
       CopyMem (Current + 0x20, Src + 0x20, 0x80); // ST0..ST7/MMX
     } else {
       // Architectural initial x87 state: FCW=037Fh and all other
@@ -584,7 +679,7 @@ XsaveApplyLegacy (
   if ((RestoreMask & XCR0_SSE) != 0) {
     if ((XstateBv & XCR0_SSE) != 0) {
       CopyMem (Current + 0x18, Src + 0x18, 0x08); // MXCSR and mask
-      CopyMem (Current + 0xA0, Src + 0xA0, 0x100); // XMM0..XMM15
+      CopyMem (Current + 0xA0, Src + 0xA0, Guest64 ? 0x100 : 0x80);
     } else {
       //
       // XSTATE_BV[1] = 0 initializes the XMM registers only.  MXCSR is still
@@ -594,11 +689,11 @@ XsaveApplyLegacy (
       // bits 31:16 clear) before reaching here.
       //
       CopyMem (Current + 0x18, Src + 0x18, sizeof (UINT32));
-      ZeroMem (Current + 0xA0, 0x100);
+      ZeroMem (Current + 0xA0, Guest64 ? 0x100 : 0x80);
     }
   }
 
-  AsmFxRestore (&mFxArea);
+  VmxFxRestore64 (&mFxArea);
 
   //
   // The dispatcher reinstates the exit-entry FPU snapshot before VMRESUME,
@@ -612,6 +707,9 @@ XsaveApplyLegacy (
 
   // Synchronize the software XMM image with the restored hardware state.
   for (i = 0; i < XMM_COUNT; i++) {
+    if (!Guest64 && (i >= 8)) {
+      continue;
+    }
     CopyMem (Xmm, Current + 0x0A0 + i * 16, 16);
     X86SetXmm ((UINT8)i, Xmm);
   }

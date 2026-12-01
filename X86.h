@@ -26,6 +26,14 @@
 #include <Uefi.h>
 
 //
+// Decoder execution mode (V32/B1).  Derived from CS.L/CS.D at every exit that
+// needs a decode; stored per CPU.  See X86_DECODED_INSN.Mode16/Mode32.
+//
+#define X86_DECODE_MODE_64   0
+#define X86_DECODE_MODE_16   1
+#define X86_DECODE_MODE_32   2
+
+//
 // GPR index -> 64-bit register access.  Indexed by the 4-bit code that
 // appears in ModR/M.reg, REX.R-extended ModR/M.reg, and REX.B-extended
 // ModR/M.rm (in the "register direct" case).  We need both the 32-bit
@@ -132,14 +140,22 @@ typedef struct {
   UINT64                MemAddr;
 
   //
-  // Execution-mode size resolution (v0.25.11).  16-bit segments (VM86
-  // stubs, BIOS real-mode thunks, 16-bit protected mode) default to 16-bit
-  // operands and 16-bit addressing, and there the 66/67 prefixes *toggle*
-  // to 32 bits - the opposite of their long-mode meaning.  Without this the
-  // emulator decoded 16-bit code as 64-bit code: wrong instruction length,
-  // wrong operand width and an effective address with no segment base.
+  // Execution-mode size resolution (v0.25.11, three modes in V32/B1).  The
+  // decoder must distinguish LONG mode (CS.L=1), 32-bit protected/compat mode
+  // (CS.L=0, CS.D=1) and 16-bit mode (CS.L=0, CS.D=0):
+  //   * long mode: default operand 32 / address 64; 66 -> 16, 67 -> 32;
+  //     mod=00 rm=101 is RIP-relative; REX exists;
+  //   * 32-bit mode: default operand 32 / address 32; 66 -> 16, 67 -> 16-bit
+  //     addressing; mod=00 rm=101 is an ABSOLUTE [disp32] (NOT RIP-relative);
+  //     no REX (0x40..0x4F are INC/DEC opcodes); addresses/registers truncate
+  //     to 32 bits;
+  //   * 16-bit mode: default operand/address 16; 66/67 raise them to 32.
+  // Without the middle mode, 32-bit compatibility code was decoded as long
+  // mode: its absolute [disp32] global references became RIP-relative and the
+  // effective address was wrong (the audit's 1.6).
   //
   BOOLEAN               Mode16;   // decoded in a 16-bit (non-long) context
+  BOOLEAN               Mode32;   // decoded in a 32-bit (compat) context
   BOOLEAN               Addr16;   // 16-bit effective addressing
   BOOLEAN               OpSize16; // 16-bit operand size after prefix/Rex.W
 
