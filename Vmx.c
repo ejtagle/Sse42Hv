@@ -1165,13 +1165,22 @@ VmxInitializeForCpu (
   // BSP needs the stub's SIPI vector for its readiness probe.  Keep them across
   // the ZeroMem - VmxSetupVmcsGuest below reads SelfStarted on this CPU.
   //
+  // SipiPark/WaitForSipi are published in the same pre-launch window (the AP
+  // can take the latched self-start INIT as its very first VM exit), so they
+  // must survive the ZeroMem too: dropping them would make HandleInit take the
+  // generic INIT path instead of the park-preserving one on that first exit.
+  //
   {
     BOOLEAN  SelfStarted     = Ctx->SelfStarted;
     UINT8    SelfStartVector = Ctx->SelfStartVector;
+    BOOLEAN  SipiPark        = Ctx->SipiPark;
+    BOOLEAN  WaitForSipi     = Ctx->WaitForSipi;
 
     ZeroMem (Ctx, sizeof (*Ctx));
     Ctx->SelfStarted     = SelfStarted;
     Ctx->SelfStartVector = SelfStartVector;
+    Ctx->SipiPark        = SipiPark;
+    Ctx->WaitForSipi     = WaitForSipi;
   }
 
   //
@@ -2170,9 +2179,7 @@ VmxSetupVmcsControls (
   (VOID)ProcCtrls2;
 
   ExitCtrls = BIT9  |     // HOST_ADDR_SPACE_SIZE
-              BIT15 |     // ACK_INTR_ON_EXIT
-              VM_EXIT_SAVE_IA32_EFER |
-              VM_EXIT_LOAD_IA32_EFER;
+              BIT15;      // ACK_INTR_ON_EXIT
   ExitCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_EXIT_CTLS
                                        : MSR_IA32_VMX_EXIT_CTLS,
                             ExitCtrls, TrueCtrls);
@@ -2180,39 +2187,48 @@ VmxSetupVmcsControls (
   //
   // VM-entry controls: IA-32e mode guest.
   //
-  EntryCtrls = VM_ENTRY_LONG_MODE | VM_ENTRY_LOAD_IA32_EFER;
+  EntryCtrls = VM_ENTRY_LONG_MODE;
   EntryCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_ENTRY_CTLS
                                        : MSR_IA32_VMX_ENTRY_CTLS,
                             EntryCtrls, TrueCtrls);
 
-  // EFER switching is a three-control contract.  Never leave only the
-  // entry-load or one of the exit controls enabled on its own.
-  if ((EntryCtrls & VM_ENTRY_LOAD_IA32_EFER) == 0 ||
-      (ExitCtrls & (VM_EXIT_SAVE_IA32_EFER | VM_EXIT_LOAD_IA32_EFER)) !=
-       (VM_EXIT_SAVE_IA32_EFER | VM_EXIT_LOAD_IA32_EFER)) {
-    EntryCtrls &= ~VM_ENTRY_LOAD_IA32_EFER;
-    ExitCtrls &= ~(VM_EXIT_SAVE_IA32_EFER | VM_EXIT_LOAD_IA32_EFER);
-  }
+  //
+  // EFER switching is deliberately NOT done through the dedicated
+  // VM_ENTRY_LOAD_IA32_EFER / VM_EXIT_SAVE+LOAD_IA32_EFER control trio.
+  // On the target CPU class (Penryn/Wolfdale, and Bochs's core2 model) those
+  // controls are not even in the allowed-1 set and the guest/host IA32_EFER
+  // VMCS fields may be unsupported; the guest's EFER travels through the
+  // VM-entry/VM-exit MSR-load lists armed by VmxEnableEferMsrLists() below,
+  // which the SIPI launch, the S3 re-arm and the LMA maintenance all rely on.
+  //
+  // The two mechanisms must NEVER be active together: SDM Vol. 3C 26.4
+  // ("Loading MSRs") makes an IA32_EFER entry in the VM-entry MSR-load list
+  // invalid while the "load IA32_EFER" VM-entry control is 1, and the
+  // processor then fails the entry (reason 34, MSR loading).  An earlier shape
+  // of this function requested the trio AND armed the list, and relied on a
+  // VMCS-field probe to disable the trio afterwards; on any CPU where the EFER
+  // VMCS fields exist the probe succeeds and leaves the illegal combination
+  // armed, so the first VMLAUNCH would die with reason 34.  The probe is gone:
+  // the list is the one and only EFER path, exactly as every rig and KAT
+  // exercises it.
+  //
 
   VmxWrite (VMCS_CTRL_EX, ExitCtrls);
   VmxWrite (VMCS_CTRL_ENTRY, EntryCtrls);
 
   //
-  // C5 (v0.25.8): wire the VMCS MSR auto-load/store lists.  The lists
-  // were allocated and populated in VmcsAllocate - here we just point
-  // the VMCS at them.  Per SDM Vol 3 -24.7 / -26.6, the CPU performs
-  // the save/load automatically when the count field is non-zero; no
-  // additional control bit is required (the MSR-list save/load is
-  // distinct from the EFER-specific control trio, which is already
-  // set above).
+  // C5 (v0.25.8): wire the VMCS MSR auto-load/store lists.  The lists were
+  // allocated and populated in VmcsAllocate - here we just point the VMCS at
+  // them.  Per SDM Vol. 3C 26.4 / 26.6 the CPU performs the save/load
+  // automatically when the count field is non-zero; no additional control bit
+  // is required.  EFER is carried HERE and not by the dedicated trio (see the
+  // entry/exit controls above), so the illegal "both at once" combination
+  // cannot be reached.
   //
-  // If the per-CPU context has no lists (older build / allocation
-  // failure), leave the counts at 0 - the VMCS fields default to 0
-  // and no save/load happens, preserving the prior (buggy) behaviour
-  // rather than failing the launch.
-  //
-  //
-  // EFER has to travel through the MSR load lists on this class of CPU.
+  // If the per-CPU context has no lists (older build / allocation failure),
+  // leave the counts at 0 - the VMCS fields default to 0 and no save/load
+  // happens, preserving the prior (buggy) behaviour rather than failing the
+  // launch.
   //
   VmxEnableEferMsrLists (Ctx);
 
@@ -2233,61 +2249,6 @@ VmxSetupVmcsControls (
   } else {
     DEBUG ((DEBUG_WARN,
             "[Sse42Hv] VMX: MSR lists not allocated - guest MSR state will not be preserved\n"));
-  }
-
-  //
-  // EFER must be switched at every VM-entry/VM-exit for a correct
-  // real/protected/long-mode guest transition.  In particular, the
-  // Windows AP SIPI trampoline is software-emulated up to 32-bit
-  // protected mode on Wolfdale (no unrestricted guest).  The AP must
-  // enter with EFER.LME/LMA clear, while VMX-root must always return
-  // with the firmware's 64-bit EFER.  Do not assume the controls were
-  // accepted: SIPI launch checks the read-back and fails closed if any
-  // required control is unavailable.
-  //
-  {
-    UINTN  EntryReadback = 0;
-    UINTN  ExitReadback  = 0;
-    UINT32 EferEntryMask = VM_ENTRY_LOAD_IA32_EFER;
-    UINT32 EferExitMask  = VM_EXIT_SAVE_IA32_EFER | VM_EXIT_LOAD_IA32_EFER;
-
-    if (AsmVmread (VMCS_CTRL_ENTRY, &EntryReadback) == 0 &&
-        AsmVmread (VMCS_CTRL_EX, &ExitReadback) == 0 &&
-        (((UINT32)EntryReadback & EferEntryMask) != 0) &&
-        (((UINT32)ExitReadback & EferExitMask) == EferExitMask)) {
-      EFI_STATUS HostEferStatus;
-      EFI_STATUS GuestEferStatus;
-      UINT64     HostEfer;
-
-      HostEfer = AsmReadMsr64 (MSR_IA32_EFER);
-      HostEferStatus = VmxWrite (VMCS_HOST_IA32_EFER, HostEfer);
-      GuestEferStatus = VmxWrite (VMCS_GUEST_IA32_EFER, HostEfer);
-      if (EFI_ERROR (HostEferStatus) || EFI_ERROR (GuestEferStatus)) {
-        DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] VMX: EFER VMCS fields unavailable; disabling EFER switching (AP SIPI will fail closed)\n"));
-        if (EFI_ERROR (VmxWrite (VMCS_CTRL_ENTRY,
-                                 (UINT32)EntryReadback & ~VM_ENTRY_LOAD_IA32_EFER)) ||
-            EFI_ERROR (VmxWrite (VMCS_CTRL_EX,
-                                 (UINT32)ExitReadback &
-                                 ~(VM_EXIT_SAVE_IA32_EFER | VM_EXIT_LOAD_IA32_EFER)))) {
-          return EFI_DEVICE_ERROR;
-        }
-      } else {
-        DEBUG ((DEBUG_INFO,
-                "[Sse42Hv] VMX: guest/host IA32_EFER switching enabled (entry=0x%08x exit=0x%08x)\n",
-                (UINT32)EntryReadback, (UINT32)ExitReadback));
-      }
-    } else {
-      DEBUG ((DEBUG_WARN,
-              "[Sse42Hv] VMX: IA32_EFER save/load controls unavailable; AP SIPI transition will fail closed\n"));
-      if (EFI_ERROR (VmxWrite (VMCS_CTRL_ENTRY,
-                               EntryCtrls & ~VM_ENTRY_LOAD_IA32_EFER)) ||
-          EFI_ERROR (VmxWrite (VMCS_CTRL_EX,
-                               ExitCtrls &
-                               ~(VM_EXIT_SAVE_IA32_EFER | VM_EXIT_LOAD_IA32_EFER)))) {
-        return EFI_DEVICE_ERROR;
-      }
-    }
   }
 
   //
