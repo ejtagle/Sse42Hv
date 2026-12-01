@@ -639,22 +639,6 @@ static Out run_dut(InsnId id, const Case &c)
   return r;
 }
 
-//
-// The oracle's PINSR handlers take the inserted value from a GPR.  For a row
-// whose operand is MEMORY, the architectural source is the memory bytes, so the
-// oracle must be handed those bytes instead (the model has the same contract:
-// the handler reads memory and passes the value in).
-//
-static UINT64 row_effective_gpr(InsnId id, const Case &c)
-{
-  if (g_meta[id].shape == S_PINSR && c.MemoryForm) {
-    UINT64 v = 0;
-    unsigned n = g_meta[id].src_bytes ? g_meta[id].src_bytes : 16;
-    for (unsigned b = 0; b < n; b++) v |= (UINT64)c.B.u.bytes[b] << (8 * b);
-    return v;
-  }
-  return c.Gpr;
-}
 
 static Out run_oracle(InsnId id, const Case &c)
 {
@@ -698,7 +682,7 @@ static Out run_oracle(InsnId id, const Case &c)
     }
     case I_PINSRB: {
       Xmm op1 = a;
-      op1.xmmubyte(c.Imm & 0xF) = (UINT8)(row_effective_gpr(id, c) & 0xFF);
+      op1.xmmubyte(c.Imm & 0xF) = (UINT8)(c.Gpr & 0xFF);
       a = op1;
       break;
     }
@@ -757,7 +741,7 @@ static Out run_oracle(InsnId id, const Case &c)
     case I_PMULDQ: { Xmm o1 = a, o2 = b; xmm_pmuldq(&o1, &o2); a = o1; break; }
     case I_PINSRW: {
       Xmm op1 = a;
-      op1.xmm16u(c.Imm & 7) = (UINT16)(row_effective_gpr(id, c) & 0xFFFF);
+      op1.xmm16u(c.Imm & 7) = (UINT16)(c.Gpr & 0xFFFF);
       a = op1;
       break;
     }
@@ -1567,6 +1551,11 @@ static int emit_kat(const char *path)
       c.A = r->A; c.B = r->B; c.Mask = r->Mask;
       c.Imm = r->Imm; c.Mxcsr = r->Mxcsr; c.Gpr = r->Gpr;
       c.MemoryForm = (r->Form == 1) || (r->Form == 2);
+      if (m.shape == S_PINSR && r->Form == 1) {
+        c.Gpr = 0;
+        for (unsigned b = 0; b < m.src_bytes; b++)
+          c.Gpr |= (UINT64)r->B.u.bytes[b] << (8 * b);
+      }
       Out ora = run_oracle(r->id, c);
       Xmm expect = ora.Dst;
       if (r->MemBytes != 0) {
