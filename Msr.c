@@ -207,10 +207,13 @@ STATIC UINT32  mIpiKicks;
 #define MSR_LASTBRANCH_TOS                0x000001C9
 #define MSR_LASTBRANCH_SELECT             0x00001C8
 //
-//   Kernel-debugger MSR `MSR_GS_SWAP_TARGET` (0xC0000103) -
-//   Windows uses SWAPGS in its syscall path and reads this MSR on
-//   kernel init.  It is documented as KernelsGSBase on Intel
-//   (MSR_IA32_KERNEL_GS_BASE) - pass-through, no handler needed.
+//   SWAPGS / kernel-GS MSRs.  0xC0000102 is IA32_KERNEL_GS_BASE: the guest's
+//   SWAPGS executes against the real MSR (VMX does not virtualise it), so this
+//   MSR is INTERCEPTED and handled, not passed through.  Writes update the real
+//   MSR (plus the shadow) and reads return the live value, because a cached
+//   copy cannot see a SWAPGS.  0xC0000103 is IA32_TSC_AUX, a different MSR; it
+//   is not enabled/advertised here (RDTSCP is hidden), so it stays trapped and
+//   answers 0.
 //
 //   IA32_TME_ACTIVATE / IA32_TME_EXCLUDE_MASK (Ice Lake+ multi-key
 //   total memory encryption).  Not on Wolfdale.
@@ -320,6 +323,34 @@ MsrBitmapReadBit (
     ByteOffset = 0;
   } else {
     ByteOffset = 1024;
+  }
+  ByteIndex = BitIndex >> 3;
+  return (Bitmap[ByteOffset + ByteIndex] & (1u << (BitIndex & 7))) != 0;
+}
+
+//
+// The write-path counterpart of MsrBitmapReadBit: returns TRUE when a WRMSR
+// to Msr traps (the WRITE half, byte offset 2048/3072).  HandleMsrWrite must
+// use this and not MsrBitmapReadBit: the two halves are programmed
+// identically today, but they are independent architectural tables, and a
+// future MSR that passes reads through while trapping writes would otherwise
+// be propagated to the host MSR by the write handler.
+//
+BOOLEAN
+MsrBitmapTrapsOnWrite (
+  IN CONST UINT8  *Bitmap,
+  IN UINT32        Msr
+  )
+{
+  UINTN  BitIndex;
+  UINTN  ByteIndex;
+  UINTN  ByteOffset;
+
+  BitIndex = Msr & 0x1FFF;
+  if (Msr < 0xC0000000u) {
+    ByteOffset = 2048;
+  } else {
+    ByteOffset = 3072;
   }
   ByteIndex = BitIndex >> 3;
   return (Bitmap[ByteOffset + ByteIndex] & (1u << (BitIndex & 7))) != 0;
@@ -527,14 +558,24 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
 //  them through per-CPU guest shadows in VMX_CPU_CONTEXT, so the
 //  guest's view is independent of the host's MSR state.
 //
-//  For each MSR, the Read handler returns the shadow; the Write handler
-//  updates the shadow AND - for MSRs that have a VMCS guest-state field
-//  (EFER, FS_BASE, GS_BASE, SYSENTER_*) - writes the VMCS field so the
-//  next VM-entry loads the guest's value.  For MSRs with no VMCS field
-//  (STAR, LSTAR, CSTAR, FMASK, KERNEL_GS_BASE, TSC_ADJUST, DEBUGCTL),
-//  the shadow is the sole source of truth; if the host ever needs the
-//  guest's value (it doesn't - VMX root has its own syscall path), it
-//  would read the shadow.
+//  For each MSR, the Read handler returns the guest's architectural value and
+//  the Write handler updates the shadow.  MSRs with a VMCS guest-state field
+//  (EFER, FS_BASE, GS_BASE, SYSENTER_*) also write that field so the next
+//  VM-entry loads the guest's value.  The MSRs with no VMCS field are handled
+//  differently depending on whether the hardware keeps architectural state:
+//
+//    * STAR / LSTAR / FMASK are written through to the real MSR (SYSCALL /
+//      SYSRET execute against it) and also kept in the shadow; no
+//      architectural event changes them behind the driver's back, so the
+//      shadow is the read source.
+//    * KERNEL_GS_BASE is written through to the real MSR AND read back live:
+//      SWAPGS exchanges it with the GS base without any VM exit, so a cached
+//      copy is stale the moment the guest executes its first SWAPGS.
+//    * CSTAR / TSC_ADJUST / DEBUGCTL / XSS exist only in the shadow: nothing
+//      architectural can change them behind the driver's back.
+//
+//  The VMCS MSR-load lists carry IA32_EFER only (see VmxSetupVmcsControls);
+//  they do NOT restore these MSRs, which is why the write-through is required.
 //
 //  Read-only intercepted MSRs (FEATURE_CONTROL, MCG_STATUS) ignore
 //  writes; TSC/TSC_ADJUST writes are accepted into the shadow but never
@@ -809,10 +850,9 @@ MsrWriteGuestShadow (
   // C7: the MSRs below have no VMCS guest-state field, so the shadow is
   // not enough - the guest's SYSCALL/SYSRET/SWAPGS execute against the
   // hardware MSR, which VMX does not virtualise.  Write it through.
-  // (With the VMCS MSR load/store lists disarmed in Vmx.c, these values
-  // now persist across VM entries instead of being overwritten by the
-  // seed values at every entry.  Nothing that runs in VMX root uses
-  // STAR/LSTAR/FMASK/KERNEL_GS_BASE.)
+  // (The VMCS MSR-load lists carry IA32_EFER only, so these values are not
+  // overwritten at VM entry and persist in the hardware MSR.  Nothing that
+  // runs in VMX root uses STAR/LSTAR/FMASK/KERNEL_GS_BASE.)
   //
   else if (Msr == MSR_IA32_STAR)         { Ctx->GuestStar = Value; AsmWriteMsr64 (Msr, Value); }
   else if (Msr == MSR_IA32_LSTAR)        { Ctx->GuestLstar = Value; AsmWriteMsr64 (Msr, Value); }
@@ -1806,8 +1846,15 @@ HandleMsrWrite (
     }
   } else {
     //
-    // Not in our emulated table.  If the bit is CLEAR (pass-through),
+    // Not in our emulated table.  If the WRITE bit is CLEAR (pass-through),
     // propagate to the host.  Else discard with a warning.
+    //
+    // The WRITE half of the bitmap is the only correct source here: this
+    // function was reached through a WRMSR exit, so the write bit is what
+    // decided to trap.  Reading the READ half instead (the old bug) happens to
+    // agree today only because MsrBitmapSetup programs both halves
+    // identically; it would silently pass a write-trapped, read-passthrough
+    // MSR through to the host MSR.
     //
     UINT8  *Bitmap = NULL;
 
@@ -1816,7 +1863,7 @@ HandleMsrWrite (
     }
 
     if (Bitmap != NULL &&
-        MsrBitmapReadBit (Bitmap, (UINT32)Msr) == 0) {
+        !MsrBitmapTrapsOnWrite (Bitmap, (UINT32)Msr)) {
       //
       // H2 (v0.25.8): pre-validate before the bare AsmWriteMsr64.
       // A #GP on WRMSR is recovered by VmxHostGpHandler (it skips

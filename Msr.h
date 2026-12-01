@@ -32,6 +32,18 @@ MsrBitmapSetup (
   );
 
 //
+// TRUE when a WRMSR to Msr traps: consults the WRITE half of the 4 KiB MSR
+// bitmap (SDM Vol. 3C 25.6.4), never the read half.  HandleMsrWrite uses it
+// to decide between host pass-through and discard; exported so the KAT can
+// pin the table selection, including the case where the halves differ.
+//
+BOOLEAN
+MsrBitmapTrapsOnWrite (
+  IN CONST UINT8  *Bitmap,
+  IN UINT32        Msr
+  );
+
+//
 // VM-exit reason 31 (RDMSR).  Read guest RCX for the MSR address,
 // return the synthesised or pass-through value in guest RDX:RAX,
 // advance guest RIP by 2.
