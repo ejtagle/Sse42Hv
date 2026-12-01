@@ -2155,7 +2155,12 @@ VmxSetupVmcsControls (
   // deliberately NOT intercepted: it was a diagnostic, and trapping every
   // guest page fault costs a VM exit plus a TLB flush on each one.
   //
-  VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP, EXCEPTION_BITMAP_UD);
+  VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+            EXCEPTION_BITMAP_UD
+#if SSE42HV_TRAP_GUEST_PF
+            | EXCEPTION_BITMAP_PF
+#endif
+            );
   {
     UINTN  ReadBack = 0;
     if (AsmVmread (VMCS_CTRL_EXCEPTION_BITMAP, &ReadBack) == 0) {
@@ -2168,6 +2173,12 @@ VmxSetupVmcsControls (
               "[Sse42Hv] VMX: exception bitmap VMREAD failed (field not supported by Bochs?)\n"));
     }
   }
+#if SSE42HV_TRAP_GUEST_PF
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] DIAG: #PF interception ARMED (exception bitmap bit 14) - "
+          "every guest page fault is now a reason-0 exit through "
+          "HandleException() re-injection\n"));
+#endif
 
   //
   // FIX (audit #4): CPUID exits unconditionally on Intel; there is no

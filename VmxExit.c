@@ -3571,6 +3571,27 @@ DumpExceptionFault (
 }
 
 
+//
+// GPR bracket across exception exits.  Defined with the other diagnostics
+// below, but HandleException (above it in the file) must be able to mark the
+// paths that legitimately emulate an instruction and therefore may write guest
+// registers.  Everything else - in particular every re-injection - must leave
+// all sixteen GPRs, RIP, RSP and RFLAGS bit-identical.
+//
+typedef enum {
+  GprBracketPathReinject = 0,   // generic exception re-injection: NO writes allowed
+  GprBracketPathUdEmulated,     // #UD emulated by the software emulator: writes allowed
+  GprBracketPathVm86,           // VM86 privileged-instruction emulation / skip: allowed
+  GprBracketPathDbTrace,        // #DB single-step tracer consumed: allowed
+  GprBracketPathApPark          // NMI to a parked AP, re-park: allowed
+} GPR_BRACKET_PATH;
+
+STATIC
+VOID
+VmxGprBracketExpectWrites (
+  IN GPR_BRACKET_PATH  Path
+  );
+
 STATIC
 EXIT_ACTION
 HandleException (
@@ -3597,6 +3618,7 @@ HandleException (
   // delivering it to the guest (the guest never asked for this one).
   //
   if (Vector == 1 && VmxStepTraceDb ()) {
+    VmxGprBracketExpectWrites (GprBracketPathDbTrace);
     return ExitActionResume;
   }
 #endif
@@ -3607,6 +3629,7 @@ HandleException (
   //
   if ((Vector == 2) && VmxApParkedInHlt (VmxExitCpuIndex ())) {
     VmxReparkAp (VmxExitCpuIndex ());
+    VmxGprBracketExpectWrites (GprBracketPathApPark);
     return ExitActionResume;
   }
 
@@ -3623,6 +3646,7 @@ HandleException (
     // A #GP from a VM86 guest means a privileged instruction: emulate it.
     //
     if (Vector == 13 && HandleVm86Privileged ()) {
+      VmxGprBracketExpectWrites (GprBracketPathVm86);
       return ExitActionResume;
     }
 
@@ -3786,6 +3810,7 @@ HandleException (
         //
         gGuestCurrent->OrigRip += SkipLen;
         (VOID)VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+        VmxGprBracketExpectWrites (GprBracketPathVm86);
         return ExitActionResume;
       }
     }
@@ -3873,6 +3898,15 @@ HandleException (
   //
   // It's #UD.  Try to emulate.
   //
+  // The emulator is the one component on this path that is *allowed* to write
+  // guest registers (CPUID, POPCNT, CRC32, XGETBV ...), so the bracket stops
+  // treating a change as corruption from here on.  A #UD that reaches the
+  // re-injection tail below also says emulated, which is the conservative
+  // choice: the emulator may have decoded and partially updated state before
+  // it reported failure, and that is a different investigation than "our
+  // exception path scrambled a register".
+  //
+  VmxGprBracketExpectWrites (GprBracketPathUdEmulated);
   EmulatorClearPendingFault ();
   Status = EmulatorEmulate ();
   if (Status == EFI_SUCCESS) {
@@ -8702,6 +8736,19 @@ VmxEntryFailureField (
 //------------------------------------------------------------------------------
 #define SSE42HV_FLIGHT_DEPTH   32
 #define SSE42HV_FLIGHT_DUMPS   6
+//
+// Self-trigger budget: exactly one bounded dump per CPU (the ring itself caps
+// the dump at 32 entries + header, i.e. 33 lines).  A second and later
+// candidate is counted, not dumped, so a guest that holds 0xFF in R8 cannot
+// flood COM2.
+//
+#define SSE42HV_FLIGHT_TRIGGERS  1
+//
+// The 0x1E record's p1: ExceptionCode 0xC00000FF sign-extended.  No Windows
+// kernel path puts that in a GPR at a VM exit; seeing it is the same class of
+// impossible value as R8 == 0xFF.
+//
+#define SSE42HV_FLIGHT_1E_P1  0xFFFFFFFFC00000FFULL
 
 typedef struct {
   UINT32  Reason;
@@ -8718,6 +8765,8 @@ typedef struct {
 STATIC SSE42HV_FLIGHT_REC  mFlight[SSE42HV_MAX_VCPU][SSE42HV_FLIGHT_DEPTH];
 STATIC UINT32              mFlightNext[SSE42HV_MAX_VCPU];
 STATIC UINT32              mFlightDumps[SSE42HV_MAX_VCPU];
+STATIC UINT32              mFlightTrigger[SSE42HV_MAX_VCPU];
+STATIC UINT32              mFlightTriggerSuppressed;
 STATIC UINT32              mFlightMismatch;
 STATIC UINT32              mCr8AccessSeen;
 
@@ -8732,29 +8781,26 @@ STATIC GUEST_CPU_STATE     *mInFlightGuest[SSE42HV_MAX_VCPU];
 
 STATIC
 VOID
-VmxFlightDump (
+VmxFlightDumpRaw (
   IN UINTN   CpuIndex,
   IN UINT16  Basic,
-  IN CONST CHAR8  *Why
+  IN CONST CHAR8  *Why,
+  IN UINT32  DumpNumber
   )
 {
   UINT32  Count;
   UINT32  Start;
   UINT32  i;
 
-  if (CpuIndex >= SSE42HV_MAX_VCPU || mFlightDumps[CpuIndex] >= SSE42HV_FLIGHT_DUMPS) {
-    return;
-  }
-  mFlightDumps[CpuIndex]++;
   Count = mFlightNext[CpuIndex];
   if (Count > SSE42HV_FLIGHT_DEPTH) {
     Count = SSE42HV_FLIGHT_DEPTH;
   }
   Start = (mFlightNext[CpuIndex] + SSE42HV_FLIGHT_DEPTH - Count) % SSE42HV_FLIGHT_DEPTH;
   DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] FLIGHT dump cpu%lu why=%a exit#%u reason=%u "
+          "[Sse42Hv] FLIGHT dump cpu%lu why=%a #%u reason=%u "
           "(oldest first; r8/r9 are the guest's values at that exit)\n",
-          (UINT64)CpuIndex, Why, (UINT32)mFlightDumps[CpuIndex], (UINT32)Basic));
+          (UINT64)CpuIndex, Why, (UINT32)DumpNumber, (UINT32)Basic));
   for (i = 0; i < Count; i++) {
     SSE42HV_FLIGHT_REC  *R = &mFlight[CpuIndex][(Start + i) % SSE42HV_FLIGHT_DEPTH];
     DEBUG ((DEBUG_ERROR,
@@ -8763,6 +8809,21 @@ VmxFlightDump (
             (UINT64)i, (UINT32)R->Reason, R->Rip, R->Rax, R->Rcx, R->Rdx,
             R->Rdi, R->R8, R->R9));
   }
+}
+
+STATIC
+VOID
+VmxFlightDump (
+  IN UINTN   CpuIndex,
+  IN UINT16  Basic,
+  IN CONST CHAR8  *Why
+  )
+{
+  if (CpuIndex >= SSE42HV_MAX_VCPU || mFlightDumps[CpuIndex] >= SSE42HV_FLIGHT_DUMPS) {
+    return;
+  }
+  mFlightDumps[CpuIndex]++;
+  VmxFlightDumpRaw (CpuIndex, Basic, Why, mFlightDumps[CpuIndex]);
 }
 
 STATIC
@@ -8789,6 +8850,47 @@ VmxFlightRecord (
   R->R8      = Guest->R8;
   R->R9      = Guest->R9;
   mFlightNext[CpuIndex]++;
+}
+
+//
+// Candidate-corruption predicate.  Deliberately pure (no log, no budget
+// consumption) so the DEBUG-build KAT can force-test it.
+//
+STATIC
+BOOLEAN
+VmxFlightHas1EShape (
+  IN CONST GUEST_CPU_STATE  *Guest
+  )
+{
+  return (BOOLEAN)(Guest->R8  == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->R9  == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->Rcx == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->Rax == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->Rdx == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->Rdi == SSE42HV_FLIGHT_1E_P1);
+}
+
+STATIC
+BOOLEAN
+VmxFlightIsCandidate (
+  IN CONST GUEST_CPU_STATE  *Guest
+  )
+{
+  if (Guest == NULL) {
+    return FALSE;
+  }
+  //
+  // The 0xD1 signature: p2 is R8 at KeBugCheckEx entry and the only producer
+  // at the MiLogBadMapper site is `movzx r8d, al` of CR8 (architectural range
+  // 0..15).  0xFF therefore cannot come from any guest instruction there.
+  //
+  if (Guest->R8 == 0xFF) {
+    return TRUE;
+  }
+  //
+  // The 0x1E signature in a GPR: ExceptionCode 0xC00000FF sign-extended.
+  //
+  return VmxFlightHas1EShape (Guest);
 }
 
 //
@@ -8842,6 +8944,52 @@ VmxFlightProbe (
   }
 
   //
+  // SELF-TRIGGER (CR_STATE_VERDICT section 9).  The 0xD1/0x1E crash path makes
+  // no I/O exit (KeBugCheckEx writes the banner only after the record is
+  // already corrupt), so the old "dump on the bugcheck banner's I/O exit" hook
+  // stayed silent.  Instead, dump the instant a candidate value appears in a
+  // guest GPR at an exit: the just-recorded ring entry carries it, and the
+  // entry before it names the exit whose resume path produced it.
+  //
+  // Bounded twice: the ring caps a dump at 33 lines, and this fires at most
+  // SSE42HV_FLIGHT_TRIGGERS (1) time per CPU.  Later candidates are counted
+  // only.  The plain R8 == 0xFF test waits for 20,000 exits because firmware
+  // legitimately uses 0xFF as a byte constant; the exact 0x1E shape is never
+  // legitimate and is not gated.
+  //
+  if (VmxFlightIsCandidate (Guest)) {
+    BOOLEAN  Exact1E = VmxFlightHas1EShape (Guest);
+
+    if (!Exact1E && mFlightNext[CpuIndex] <= 20000) {
+      //
+      // Early boot: not the Windows-kernel signature yet.  Stay silent; the
+      // ring keeps filling and the post-boot candidate will still be caught.
+      //
+    } else if (mFlightTrigger[CpuIndex] < SSE42HV_FLIGHT_TRIGGERS) {
+      mFlightTrigger[CpuIndex]++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] FLIGHT SELF-TRIGGER cpu%lu exit#%u reason=%u "
+              "rip=0x%lx r8=0x%lx r9=0x%lx rcx=0x%lx rax=0x%lx rdx=0x%lx "
+              "rdi=0x%lx exact1e=%u - candidate guest-state corruption, "
+              "bounded history follows\n",
+              (UINT64)CpuIndex, (UINT32)mFlightNext[CpuIndex], (UINT32)Basic,
+              Guest->OrigRip, Guest->R8, Guest->R9, Guest->Rcx, Guest->Rax,
+              Guest->Rdx, Guest->Rdi, (UINT32)Exact1E));
+      VmxFlightDumpRaw (CpuIndex, Basic, "self-trigger", mFlightTrigger[CpuIndex]);
+    } else {
+      mFlightTriggerSuppressed++;
+      if (mFlightTriggerSuppressed <= 4 || (mFlightTriggerSuppressed % 1024) == 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] FLIGHT self-trigger suppressed #%u cpu%lu exit#%u "
+                "reason=%u rip=0x%lx r8=0x%lx (dump budget spent)\n",
+                (UINT32)mFlightTriggerSuppressed, (UINT64)CpuIndex,
+                (UINT32)mFlightNext[CpuIndex], (UINT32)Basic,
+                Guest->OrigRip, Guest->R8));
+      }
+    }
+  }
+
+  //
   // I/O exits are the blue-screen banner's serial output (and near-zero
   // otherwise once Windows is up): dump the history that leads into it.  A
   // CR8 access is likewise a bugcheck-path marker and must never be silent.
@@ -8868,6 +9016,375 @@ VmxFlightProbe (
               Guest->Rax, Guest->R8, Guest->R9));
       VmxFlightDump (CpuIndex, Basic, "cr8-access");
     }
+  }
+}
+
+//
+// DEBUG-build force test for the self-trigger (called from the KAT harness).
+// Pure aside from one real bounded dump with the ring as it stands (< 33 lines).
+// Returns FALSE if the predicate misses either corruption shape or accepts a
+// benign register set.
+//
+BOOLEAN
+EFIAPI
+VmxFlightSelfTest (
+  VOID
+  )
+{
+  GUEST_CPU_STATE  Guest;
+
+  ZeroMem (&Guest, sizeof (Guest));
+  Guest.R8 = 0xFF;
+  if (!VmxFlightIsCandidate (&Guest)) {
+    return FALSE;
+  }
+  ZeroMem (&Guest, sizeof (Guest));
+  Guest.Rcx = SSE42HV_FLIGHT_1E_P1;
+  if (!VmxFlightIsCandidate (&Guest)) {
+    return FALSE;
+  }
+  ZeroMem (&Guest, sizeof (Guest));
+  Guest.R8 = 0xFE;
+  Guest.R9 = 1;
+  if (VmxFlightIsCandidate (&Guest)) {
+    return FALSE;
+  }
+  VmxFlightDumpRaw (0, 0, "self-test(r8=0xff)", 1000);
+  return TRUE;
+}
+
+//
+// ---- GPR bracket across exception exits ------------------------------------
+//
+// Why: the 0xD1/0x1E/0xA "impossible 0xFF" corruption window
+// (movzx r8d,al ... call KeBugCheckEx) contains no VM exit, so exit-boundary
+// triggers cannot see it.  But the window is entered from the #PF that produced
+// the pageable-prototype fault, and that fault *is* a VM exit we handle by
+// re-injecting it.  If our exception path changes a guest GPR, or the VMCS
+// guest RIP/RSP/RFLAGS it will resume with, the guest continues with the
+// corrupted value and the bugcheck parameters later carry it.
+//
+// The invariant is simple: on every exception path except the software
+// emulator (and the VM86/single-step/park paths, which emulate instructions by
+// definition), the guest's sixteen GPRs and RIP/RSP/RFLAGS must be bit-identical
+// from handler entry to the last C point before VMRESUME.  Anything else is our
+// bug and the before/after pair names the register and the handler path.
+//
+// Snapshot source: the GUEST_CPU_STATE slot the trampoline spilled into and
+// will restore from (the dispatcher's `Guest` argument), plus the three VMCS
+// fields it will reload.  The asm between the last C point and VMRESUME only
+// copies those slots back to the registers, so this is the complete guest
+// state at the boundary.
+//
+// Bounded: the first SSE42HV_GPR_BRACKET_REPORTS *unexpected* events are dumped
+// in full (one line per changed register), expected (emulator) changes only
+// count, and each CPU prints one summary line every
+// SSE42HV_GPR_BRACKET_PERIOD bracketed exceptions.  ~1 line per 4096 faults
+// worst case, and the changed-register dump cannot exceed ~2 KB per event.
+//
+#define SSE42HV_GPR_BRACKET_REPORTS           24
+#define SSE42HV_GPR_BRACKET_EXPECTED_REPORTS  8
+#define SSE42HV_GPR_BRACKET_PERIOD            4096
+
+typedef struct {
+  BOOLEAN  Active;
+  BOOLEAN  AllowWrites;
+  UINT8    Vector;
+  UINT16   Basic;
+  UINT32   Reserved;
+  UINT64   Cr2;
+  UINT64   Qual;
+  UINT64   Gpr[16];     // X86_GPR order; [REG_RSP] holds the VMCS guest RSP
+  UINT64   Rip;
+  UINT64   Rsp;
+  UINT64   Rflags;
+} SSE42HV_GPR_SNAP;
+
+typedef struct {
+  SSE42HV_GPR_SNAP  Snap;
+  GPR_BRACKET_PATH  Path;
+  UINT32            Checks;       // exception exits bracketed on this CPU
+  UINT32            PfChecks;     // of those, #PF
+  UINT32            Resumed;      // bracketed exits that reached VMRESUME
+  UINT32            Expected;     // changes on a path allowed to write guest state
+  UINT32            Unexpected;   // changes on a path that must NOT write guest state
+  UINT32            Reports;      // full change reports printed
+  UINT32            Suppressed;   // unexpected changes past the report budget
+  UINT32            Armed;        // first-#PF "bracket is live" line printed
+} SSE42HV_GPR_BRACKET;
+
+STATIC SSE42HV_GPR_BRACKET  mGprBracket[SSE42HV_MAX_VCPU];
+
+STATIC CONST CHAR8 *CONST  mGprNames[16] = {
+  "RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI",
+  "R8",  "R9",  "R10", "R11", "R12", "R13", "R14", "R15"
+};
+
+//
+// Guest GPR accessor in architectural (ModR/M) order.  RSP is the one register
+// the trampoline does not keep in the GPR array (the CPU swaps it on exit), so
+// its authoritative value is the VMCS guest RSP read by the caller.
+//
+STATIC
+UINT64
+VmxGprBracketGetGpr (
+  IN CONST GUEST_CPU_STATE  *Guest,
+  IN UINTN                   Index
+  )
+{
+  switch (Index) {
+    case REG_RAX: return Guest->Rax;
+    case REG_RCX: return Guest->Rcx;
+    case REG_RDX: return Guest->Rdx;
+    case REG_RBX: return Guest->Rbx;
+    case REG_RSP: return 0;             // caller substitutes the VMCS value
+    case REG_RBP: return Guest->Rbp;
+    case REG_RSI: return Guest->Rsi;
+    case REG_RDI: return Guest->Rdi;
+    case REG_R8:  return Guest->R8;
+    case REG_R9:  return Guest->R9;
+    case REG_R10: return Guest->R10;
+    case REG_R11: return Guest->R11;
+    case REG_R12: return Guest->R12;
+    case REG_R13: return Guest->R13;
+    case REG_R14: return Guest->R14;
+    case REG_R15: return Guest->R15;
+    default:      return 0;
+  }
+}
+
+//
+// Handler entry.  Called from VmxExitDispatch for every reason-0 (exception/NMI)
+// exit, before the handler runs.  A snapshot that cannot be read is recorded as
+// inactive: the bracket never guesses.
+//
+STATIC
+VOID
+VmxGprBracketBegin (
+  IN UINTN             Cpu,
+  IN UINT16            Basic,
+  IN GUEST_CPU_STATE  *Guest
+  )
+{
+  SSE42HV_GPR_BRACKET  *B;
+  UINTN                 Info;
+  UINTN                 Rip;
+  UINTN                 Rsp;
+  UINTN                 Rfl;
+  UINTN                 Qual;
+  UINTN                 i;
+
+  if (Cpu >= SSE42HV_MAX_VCPU || Guest == NULL) {
+    return;
+  }
+  B = &mGprBracket[Cpu];
+  B->Snap.Active    = FALSE;
+  B->Snap.AllowWrites = FALSE;
+  B->Path           = GprBracketPathReinject;
+  B->Snap.Basic     = Basic;
+
+  if (VmxRead (VMCS_RO_EXIT_INTERRUPT_INFO, &Info) != EFI_SUCCESS ||
+      (Info & VM_EXIT_INTR_VALID) == 0) {
+    return;
+  }
+  if (VmxRead (VMCS_GUEST_RIP, &Rip) != EFI_SUCCESS ||
+      VmxRead (VMCS_GUEST_RSP, &Rsp) != EFI_SUCCESS ||
+      VmxRead (VMCS_GUEST_RFLAGS, &Rfl) != EFI_SUCCESS) {
+    return;
+  }
+  Qual = 0;
+  (VOID)VmxRead (VMCS_EXIT_QUALIFICATION, &Qual);
+
+  B->Snap.Vector = (UINT8)(Info & 0xFF);
+  B->Snap.Cr2    = mGuestCr2PerCpu[Cpu];
+  B->Snap.Qual   = (UINT64)Qual;
+  B->Snap.Rip    = (UINT64)Rip;
+  B->Snap.Rsp    = (UINT64)Rsp;
+  B->Snap.Rflags = (UINT64)Rfl;
+  for (i = 0; i < 16; i++) {
+    B->Snap.Gpr[i] = VmxGprBracketGetGpr (Guest, i);
+  }
+  B->Snap.Gpr[REG_RSP] = (UINT64)Rsp;
+  B->Snap.Active = TRUE;
+
+  B->Checks++;
+  if (B->Snap.Vector == 14) {
+    B->PfChecks++;
+    //
+    // One line per CPU proves the bracket is actually being exercised: a
+    // #PF reinjection with no change is exactly the control datum the task
+    // needs ("our #PF handling does not touch guest state").
+    //
+    if (B->Armed == 0) {
+      B->Armed++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] GPR-BRACKET armed cpu%lu: #PF reinjection at rip=0x%lx "
+              "cr2=0x%lx qual=0x%lx - all 16 GPRs + RIP/RSP/RFLAGS will be "
+              "compared before VMRESUME\n",
+              (UINT64)Cpu, (UINT64)Rip, B->Snap.Cr2, (UINT64)Qual));
+    }
+  }
+}
+
+//
+// A handler path is about to write guest registers on purpose (instruction
+// emulation, VM86 thunk, single-step tracer, AP re-park).  Changes are still
+// counted and the first few are printed, but they are not corruption.
+//
+STATIC
+VOID
+VmxGprBracketExpectWrites (
+  IN GPR_BRACKET_PATH  Path
+  )
+{
+  UINTN  Cpu = VmxExitCpuIndex ();
+
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  if (mGprBracket[Cpu].Snap.Active) {
+    mGprBracket[Cpu].Snap.AllowWrites = TRUE;
+    mGprBracket[Cpu].Path            = Path;
+  }
+}
+
+STATIC
+CONST CHAR8 *
+VmxGprBracketPathName (
+  IN GPR_BRACKET_PATH  Path
+  )
+{
+  switch (Path) {
+    case GprBracketPathUdEmulated: return "ud-emulated";
+    case GprBracketPathVm86:       return "vm86-emulated";
+    case GprBracketPathDbTrace:    return "db-trace";
+    case GprBracketPathApPark:     return "ap-repark";
+    case GprBracketPathReinject:
+    default:                       return "reinjection";
+  }
+}
+
+//
+// Last C point before VMRESUME.  Re-read the same state and report exactly the
+// slots that differ.  Only a resume can reach VMRESUME, so a halt path just
+// disarms the bracket.
+//
+STATIC
+VOID
+VmxGprBracketEnd (
+  IN UINTN             Cpu,
+  IN GUEST_CPU_STATE  *Guest,
+  IN EXIT_ACTION       Action
+  )
+{
+  SSE42HV_GPR_BRACKET  *B;
+  UINT64                After[16];
+  UINTN                 Rip;
+  UINTN                 Rsp;
+  UINTN                 Rfl;
+  BOOLEAN               Changed[16];
+  BOOLEAN               RipChanged;
+  BOOLEAN               RflagsChanged;
+  UINTN                 Count;
+  UINTN                 i;
+
+  if (Cpu >= SSE42HV_MAX_VCPU || Guest == NULL) {
+    return;
+  }
+  B = &mGprBracket[Cpu];
+  if (!B->Snap.Active) {
+    return;
+  }
+  B->Snap.Active = FALSE;
+  if (Action != ExitActionResume) {
+    return;
+  }
+
+  if (VmxRead (VMCS_GUEST_RIP, &Rip) != EFI_SUCCESS ||
+      VmxRead (VMCS_GUEST_RSP, &Rsp) != EFI_SUCCESS ||
+      VmxRead (VMCS_GUEST_RFLAGS, &Rfl) != EFI_SUCCESS) {
+    return;
+  }
+  B->Resumed++;
+
+  for (i = 0; i < 16; i++) {
+    After[i] = VmxGprBracketGetGpr (Guest, i);
+  }
+  After[REG_RSP] = (UINT64)Rsp;
+
+  Count = 0;
+  for (i = 0; i < 16; i++) {
+    Changed[i] = (BOOLEAN)(After[i] != B->Snap.Gpr[i]);
+    if (Changed[i]) {
+      Count++;
+    }
+  }
+  RipChanged    = (BOOLEAN)((UINT64)Rip != B->Snap.Rip);
+  RflagsChanged = (BOOLEAN)((UINT64)Rfl != B->Snap.Rflags);
+  if (RipChanged) {
+    Count++;
+  }
+  if (RflagsChanged) {
+    Count++;
+  }
+
+  if (Count == 0) {
+    if ((B->Checks == 64) || ((B->Checks % SSE42HV_GPR_BRACKET_PERIOD) == 0)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] GPR-BRACKET cpu%lu: %u exception exits bracketed "
+              "(%u #PF), %u resumed, %u unexpected change(s), %u expected "
+              "(emulation) - no guest GPR/RIP/RSP/RFLAGS changed across our "
+              "exception handling\n",
+              (UINT64)Cpu, (UINT32)B->Checks, (UINT32)B->PfChecks,
+              (UINT32)B->Resumed, (UINT32)B->Unexpected, (UINT32)B->Expected));
+    }
+    return;
+  }
+
+  if (B->Snap.AllowWrites) {
+    B->Expected++;
+    if (B->Expected <= SSE42HV_GPR_BRACKET_EXPECTED_REPORTS) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] GPR-BRACKET cpu%lu: %u expected change(s) on path=%a "
+              "reason=%u vec=%u rip=0x%lx cr2=0x%lx qual=0x%lx (emulation is "
+              "allowed to write guest state; counted, not treated as corruption)\n",
+              (UINT64)Cpu, (UINT32)Count,
+              VmxGprBracketPathName (B->Path), (UINT32)B->Snap.Basic,
+              (UINT32)B->Snap.Vector, B->Snap.Rip, B->Snap.Cr2, B->Snap.Qual));
+    }
+    return;
+  }
+
+  B->Unexpected++;
+  if (B->Reports < SSE42HV_GPR_BRACKET_REPORTS ||
+      (B->Unexpected % 4096) == 0) {
+    B->Reports++;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] GPR-BRACKET CHANGE #%u cpu%lu reason=%u vec=%u "
+            "path=%a rip=0x%lx cr2=0x%lx qual=0x%lx: %u guest state slot(s) "
+            "differ across OUR exception handling\n",
+            (UINT32)B->Unexpected, (UINT64)Cpu, (UINT32)B->Snap.Basic,
+            (UINT32)B->Snap.Vector, VmxGprBracketPathName (B->Path),
+            B->Snap.Rip, B->Snap.Cr2, B->Snap.Qual, (UINT32)Count));
+    for (i = 0; i < 16; i++) {
+      if (Changed[i]) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv]   %a: 0x%lx -> 0x%lx\n",
+                mGprNames[i], B->Snap.Gpr[i], After[i]));
+      }
+    }
+    if (RipChanged) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv]   RIP(VMCS): 0x%lx -> 0x%lx\n",
+              B->Snap.Rip, (UINT64)Rip));
+    }
+    if (RflagsChanged) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv]   RFLAGS(VMCS): 0x%lx -> 0x%lx\n",
+              B->Snap.Rflags, (UINT64)Rfl));
+    }
+  } else {
+    B->Suppressed++;
   }
 }
 
@@ -9016,6 +9533,16 @@ VmxExitDispatch (
 
   {
     EXIT_ACTION  Action;
+
+    //
+    // GPR bracket (campaign "impossible 0xFF"): snapshot all guest GPRs and the
+    // VMCS RIP/RSP/RFLAGS at handler entry for every exception/NMI exit, then
+    // compare again at the last C point before VMRESUME.  The re-injection path
+    // must not change any of them.
+    //
+    if (Basic == VmxExitReasonExceptionNmi) {
+      VmxGprBracketBegin (VmxExitCpuIndex (), Basic, Guest);
+    }
 
     switch (Basic) {
       case VmxExitReasonExceptionNmi:
@@ -9572,6 +10099,17 @@ VmxExitDispatch (
       }
     }
 
+    //
+    // GPR bracket (campaign "impossible 0xFF"): compare the state every handler
+    // has produced with the handler-entry snapshot.  This runs BEFORE the FPU
+    // snapshot is reinstated and before the CR8 write, because both are guest
+    // state that must be the last thing written before VMRESUME - and DEBUG()
+    // may use SSE/x87, which would otherwise corrupt the guest FPU state this
+    // late in the exit.  Neither the FPU restore nor VmxWriteCr8 touches the
+    // bracketed GPRs or the VMCS RIP/RSP/RFLAGS, so this is still the complete
+    // guest state at the VMRESUME boundary.
+    //
+    VmxGprBracketEnd (VmxExitCpuIndex (), Guest, Action);
     //
     // Reinstate the guest FPU snapshot taken at exit entry.  On the Resume
     // path this is what the guest resumes with (the trampoline reloads XMM

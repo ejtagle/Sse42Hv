@@ -43,6 +43,26 @@
 #define SSE42HV_STEP_TRACE_COUNT  96
 
 //
+// DIAGNOSTIC (campaign "impossible 0xFF"): intercept guest #PF so the
+// exception-exit GPR bracket can see the page fault that precedes the
+// corruption window.
+//
+// In the production configuration #PF is deliberately NOT intercepted (see the
+// exception-bitmap block in Vmx.c): the CPU delivers a page fault straight to
+// the guest's IDT and NO VM exit exists for it.  The hypothesis "our #PF
+// re-injection path corrupts a guest GPR" can therefore only be tested with
+// this on, because without it HandleException() never sees vector 14 - the
+// generic #PF re-injection branch is unreachable in production.  With it on,
+// every page fault becomes a reason-0/vector-14 exit and takes exactly that
+// branch (CR2 restored from the exit qualification, exception re-injected),
+// and the GPR bracket in VmxExit.c compares all sixteen GPRs plus
+// RIP/RSP/RFLAGS across the handling.
+//
+// OFF in production: one VM exit plus a TLB flush per guest page fault.
+//
+#define SSE42HV_TRAP_GUEST_PF  0
+
+//
 // RIG-SPECIFIC DIAGNOSTIC (bounded, one shot): dump the source of the Windows
 // OS loader's BIOS-call gate - the three winload.exe globals that feed the
 // 64->32-bit thunk's RCX, plus the helper and its caller.  It exists because
