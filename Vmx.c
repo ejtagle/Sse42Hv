@@ -40,6 +40,15 @@
 VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
 
 //
+// V32/A2: GUEST_IA32_EFER VMCS field support on this CPU model:
+//   0 = not probed yet, 1 = present, 2 = absent (use the MSR lists only).
+// The field does not exist on Penryn-class VT-x, where the write fails with
+// instruction error 12 - a benign condition that VmxSetGuestEfer used to log at
+// DEBUG_ERROR on every EFER transition.
+//
+STATIC UINT8  mGuestEferFieldState;
+
+//
 // Forward declarations for the static VMCS setup helpers - they are
 // defined later in this file but reference each other freely.
 // VmxSetupVmcsHost and VmxSetupVmcsControls are NOT static because
@@ -1820,10 +1829,28 @@ VmxSetGuestEfer (
 
   //
   // Best effort: on Penryn-class VMX this field does not exist and the write
-  // fails with an unsupported-component error.  Harmless, and it keeps models
-  // that do support the field consistent.
+  // fails with "VMWRITE to a field that is not supported" (instruction error
+  // 12).  The guest's EFER actually travels through the VM-entry/VM-exit MSR
+  // load lists (see VmxEnableEferMsrLists), so the failed write is expected
+  // and harmless - but VmxWrite logs every failure at DEBUG_ERROR, and this
+  // function runs on every EFER/LMA transition.  On a Linux or S3 cycle that
+  // was thousands of ~80-character ERROR lines inside VMX root with IF=0
+  // (~25-30 s of serial time in the rig runs!) reporting a benign condition.
   //
-  (VOID)VmxWrite (VMCS_GUEST_IA32_EFER, Efer);
+  // Probe once: if the field is absent, stop trying (and stop logging).  A
+  // model that supports the field keeps it in sync on every change.
+  //
+  if (mGuestEferFieldState != 2) {
+    if (EFI_ERROR (VmxWrite (VMCS_GUEST_IA32_EFER, Efer))) {
+      mGuestEferFieldState = 2;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VMX: GUEST_IA32_EFER VMCS field unsupported on this "
+              "CPU model - guest EFER is carried by the MSR-load lists only; "
+              "further VMWRITEs to it are suppressed (not an error)\n"));
+    } else {
+      mGuestEferFieldState = 1;
+    }
+  }
 }
 
 /**

@@ -605,6 +605,7 @@ Vm86SegBase (
 STATIC UINT32  mVm86HaltCount;
 STATIC UINT32  mVm86HaltWakeCount;
 STATIC UINT32  mVm86IntrDeliveries;
+STATIC UINT32  mGdtrLogged;
 STATIC UINT32  mVm86StringIoCount;
 STATIC UINT32  mVm86MsrUnhandled;
 STATIC UINT32  mApCrAccessLogged;
@@ -2067,23 +2068,33 @@ HandleVm86Privileged (
         Ctx->Vm86ShadowIdtrLimit = *(volatile UINT16 *)(UINTN)(DsBase + ShadowEa);
         Ctx->Vm86ShadowIdtrBase  = *(volatile UINT32 *)(UINTN)(DsBase + ShadowEa + 2);
       }
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VM86: %a virtualised at rip=0x%lx -> base=0x%lx limit=0x%lx\n",
-              (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip,
-              (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrBase : Ctx->Vm86ShadowIdtrBase),
-              (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrLimit : Ctx->Vm86ShadowIdtrLimit)));
       //
-      // The GDT the stub installs is the one its post-thunk `jmp 0:...` looks
-      // up, so name its first two descriptors when it is installed.
+      // V32/A2: LGDT/LIDT from a VM86 thunk is not rare - the S3/Clover paths
+      // execute thousands of them (measured: 775-1300 lines per boot), and each
+      // line is ~80 characters inside VMX root with IF=0 (~7 ms at 115200).
+      // Keep the first few and every 1024th as a liveness/sanity sample; the
+      // thunk's own shadow fields are what the guest reads back, and a real
+      // regression (wrong base/limit) shows up in the first samples.
       //
-      if (Reg == 2 && Ctx->Vm86ShadowGdtrBase != 0 &&
-          Ctx->Vm86ShadowGdtrBase < 0x100000000ull) {
-        UINT64  Gd0 = *(volatile UINT64 *)(UINTN)Ctx->Vm86ShadowGdtrBase;
-        UINT64  Gd1 = *(volatile UINT64 *)(UINTN)(Ctx->Vm86ShadowGdtrBase + 8);
+      mGdtrLogged++;
+      if ((mGdtrLogged <= 8) || ((mGdtrLogged % 1024) == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VM86: %a virtualised at rip=0x%lx -> base=0x%lx limit=0x%lx\n",
+                (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip,
+                (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrBase : Ctx->Vm86ShadowIdtrBase),
+                (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrLimit : Ctx->Vm86ShadowIdtrLimit)));
+        //
+        // The GDT the stub installs is the one its post-thunk `jmp 0:...` looks
+        // up, so name its first two descriptors when it is installed.
+        //
+        if (Reg == 2 && Ctx->Vm86ShadowGdtrBase != 0 &&
+            Ctx->Vm86ShadowGdtrBase < 0x100000000ull) {
+          UINT64  Gd0 = *(volatile UINT64 *)(UINTN)Ctx->Vm86ShadowGdtrBase;
+          UINT64  Gd1 = *(volatile UINT64 *)(UINTN)(Ctx->Vm86ShadowGdtrBase + 8);
 
-        DEBUG ((DEBUG_ERROR, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
-      }
-      VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
+          DEBUG ((DEBUG_ERROR, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
+        }
+      }      VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF);
       (VOID)VmxWrite (VMCS_GUEST_IDTR_BASE, 0);
