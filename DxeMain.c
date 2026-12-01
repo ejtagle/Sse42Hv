@@ -3046,6 +3046,16 @@ Sse42HvDxeEntry (
             gVmxContext[SelfStartCpu[j]].ApicId  = 0;
             VmxHostSyncScalar (
               &mApicIdToCpuIndex[SelfStartApicId[j]], sizeof (UINT8));
+            //
+            // H-6: the two clears above are in the ORIGINAL image, but every
+            // VM-exit handler reads the RELOCATED copy.  Syncing only the 1-byte
+            // map entry left that copy with Present = TRUE / ApicId = Id for a
+            // CPU this driver has just withdrawn from the MP map and the MADT,
+            // so CpuidPresentCpuCount could over-report against the MADT.  The
+            // whole per-CPU slot is published, exactly as the success path above
+            // does it.
+            //
+            VmxHostSyncCpuState (SelfStartCpu[j]);
           }
           NumCpus        = Cpu;
           SelfStartCount = k;
