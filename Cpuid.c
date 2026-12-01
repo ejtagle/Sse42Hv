@@ -372,7 +372,21 @@ CpuidHandle (
       // what every production hypervisor does for non-nested guests.
       //
       Ecx &= ~CPUID_FEATURE_VMX;
-      Ecx |= CPUID_FEATURE_SSE41;
+      //
+      // V31 (C-4): SSE4.1 is a separate promise from SSE4.2, and the emulator
+      // implements only a few SSE4.1 opcodes - any other raises #UD into code
+      // CPUID told the guest was legal.  Normally we still advertise it (the
+      // 45 nm Core 2 target has it natively, and the Windows boot path is
+      // measured to need the surrounding feature set); the hide knob exists so
+      // the question "does 25H2's boot gate tolerate SSE4.2 = 1 with
+      // SSE4.1 = 0, a combination real silicon never offers?" can be answered
+      // by a boot rather than by argument.  See the PCD's comment in the DEC.
+      //
+      if (FeaturePcdGet (PcdSse42HvHideSse41)) {
+        Ecx &= ~CPUID_FEATURE_SSE41;
+      } else {
+        Ecx |= CPUID_FEATURE_SSE41;
+      }
       Ecx |= CPUID_FEATURE_SSE42;
       Ecx |= CPUID_FEATURE_POPCNT;
       //
@@ -468,10 +482,19 @@ CpuidHandle (
       // this driver advertises - a failure inside HalpSetupAcpiPhase0, i.e.
       // after the handoff and before any console or debugger exists.
       //
-      // Two levels, one package:
+      // Two levels, one package, LINEAR APIC IDs:
       //   sub-leaf 0 (SMT)  : 1 logical processor, shift 0
-      //   sub-leaf 1 (Core) : all vCPUs of the platform, shift 4
+      //   sub-leaf 1 (Core) : all vCPUs of the platform, shift 0
       //   sub-leaf >= 2     : level type 0, EBX 0 - terminates the walk
+      //
+      // V31 (H-5): sub-leaf 1 used to report EAX=4, i.e. "APIC ID bits 4+
+      // select the core", while the IDs this platform publishes are linear
+      // 0/1/...  With EAX=4 an ID of 1 resolves to *thread 1 of core 0*, which
+      // contradicts EBX=1 at the SMT level and the "one thread per core"
+      // MADT/APIC-ID model - hal.dll's HalpQueryProcessorTopology then sees a
+      // topology that cannot exist on this platform.  The shift must be 0 at
+      // BOTH levels, because the core ID *is* the APIC ID here (one thread per
+      // core, no SMT): x2APIC_ID = (thread << 0) | (core << 0).
       //
       // EDX is the x2APIC ID of the CPU executing the CPUID, from the same
       // per-vCPU source as MSR 0x802 (ApicCpuApicId): hal.dll matches those
@@ -487,11 +510,11 @@ CpuidHandle (
       Ecx    = SubLeaf;
       Edx    = ApicId;
       if (SubLeaf == 0) {
-        Eax = 0;                    // SMT: APIC ID bit 0 selects the thread
+        Eax = 0;                    // SMT: linear IDs, no thread bits
         Ebx = 1;                    // one logical processor per core
         Ecx = (1u << 8) | 0;        // level type 1 (SMT), level number 0
       } else if (SubLeaf == 1) {
-        Eax = 4;                    // Core: APIC ID bits 4+ select the core
+        Eax = 0;                    // Core: core ID == APIC ID (shift 0)
         Ebx = Cpus;                 // one package holds every vCPU
         Ecx = (2u << 8) | 1;        // level type 2 (Core), level number 1
       } else {

@@ -20,7 +20,7 @@
 #define __EMULATOR_KAT_H__
 
 // Total number of KAT entries.
-#define EMULATOR_KAT_COUNT 51
+#define EMULATOR_KAT_COUNT 53
 
 // Each entry: { name, insn_len, insn_bytes, setup_c, verify_desc }
 typedef struct {
@@ -114,6 +114,16 @@ STATIC CONST UINT8  mKatInsn_PMULLD_basic[] = { 0x66, 0x0F, 0x38, 0x40, 0xC1 };
 STATIC CONST UINT8  mKatInsn_PBLENDW_imm55[] = { 0x66, 0x0F, 0x3A, 0x0E, 0xC1, 0x55 };
 STATIC CONST UINT8  mKatInsn_PINSRD_lane1[] = { 0x66, 0x0F, 0x3A, 0x22, 0xC0, 0x01 };
 STATIC CONST UINT8  mKatInsn_PEXTRD_lane2[] = { 0x66, 0x0F, 0x3A, 0x16, 0xC0, 0x02 };
+//
+// V31 (C-4): the 64-bit REX.W forms.  These used to decode as the 32-bit forms,
+// so the upper half of the inserted value was dropped and pextrq zero-extended
+// a 32-bit destination - silently wrong results in a CI-era hash path, with no
+// #UD and no #GP.
+//
+// pinsrq xmm0, rax, 1  ==  66 REX.W 0F 3A 22 /r ib, ModRM C0 (xmm0 <- rax)
+//
+STATIC CONST UINT8  mKatInsn_PINSRQ_lane1[] = { 0x66, 0x48, 0x0F, 0x3A, 0x22, 0xC0, 0x01 };
+STATIC CONST UINT8  mKatInsn_PEXTRQ_lane1[] = { 0x66, 0x48, 0x0F, 0x3A, 0x16, 0xC0, 0x01 };
 STATIC CONST UINT8  mKatInsn_AESENC_KAT[] = { 0x66, 0x0F, 0x38, 0xDC, 0xC1 };
 STATIC CONST UINT8  mKatInsn_AESENCLAST_KAT[] = { 0x66, 0x0F, 0x38, 0xDD, 0xC1 };
 STATIC CONST UINT8  mKatInsn_AESDEC_KAT[] = { 0x66, 0x0F, 0x38, 0xDE, 0xC1 };

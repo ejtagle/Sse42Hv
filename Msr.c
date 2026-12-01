@@ -55,7 +55,14 @@
 // the BaseLib intrinsics.
 //
 extern UINT64  EFIAPI VmxMsrPassThroughRead (UINT32 Msr);
-extern VOID    EFIAPI VmxMsrPassThroughWrite (UINT32 Msr, UINT64 Value);
+extern VOID    EFIAPI VmxMsrPassThroughWrite (UINT32 Msr, UINT64 Value, UINT32 CpuIndex);
+
+//
+// V31 (C-3): set by VmxHostGpHandler (VmxExitAsm.S) when the pass-through WRMSR
+// itself faulted, i.e. when this CPU rejected an MSR the pre-validation list
+// believed present.  Per CPU, consumed immediately by HandleMsrWrite.
+//
+UINT8  mMsrWriteGpFault[SSE42HV_MAX_VCPU];
 
 //
 // E2: ICR/IPI accounting.  The serial log must not become the guest's
@@ -1877,7 +1884,38 @@ HandleMsrWrite (
         // VmxHostGpHandler).  AsmWriteMsr64 here would fault inside BaseLib and
         // the root handler would (correctly) refuse to recover.
         //
-        VmxMsrPassThroughWrite ((UINT32)Msr, Value);
+        // V31 (C-3): the wrapper's #GP recovery used to skip the instruction and
+        // return as if the write had happened.  Silicon rejected it, so the
+        // guest must see what a rejection means: a #GP(0) on the WRMSR itself.
+        // Reporting success here made a per-AP MTRR/PAT/perf write diverge
+        // silently between cores, which is delayed coherency corruption with
+        // parameters that make no sense.  Clear the per-CPU flag, execute the
+        // write, and if the flag came back set deliver the fault.
+        //
+        if (CpuIndex < SSE42HV_MAX_VCPU) {
+          mMsrWriteGpFault[CpuIndex] = 0;
+        }
+        //
+        // The wrapper stores the flag through the index it is given, so never
+        // hand it an out-of-range one (an unresolved APIC ID has no slot).  A
+        // clamp to 0 is safe: the caller below only *reads* the flag when its
+        // own index is valid.
+        //
+        VmxMsrPassThroughWrite ((UINT32)Msr, Value,
+                                (CpuIndex < SSE42HV_MAX_VCPU) ? (UINT32)CpuIndex : 0);
+        if ((CpuIndex < SSE42HV_MAX_VCPU) && (mMsrWriteGpFault[CpuIndex] != 0)) {
+          mMsrWriteGpFault[CpuIndex] = 0;
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] WRMSR 0x%08lx <- 0x%016lx: the CPU rejected the "
+                  "write (#GP) - delivering #GP(0) to the guest, RIP not "
+                  "advanced\n",
+                  (UINT64)Msr, Value));
+          //
+          // Guest RIP is not advanced: VmxInjectGuestGp0 reports the fault
+          // against the WRMSR itself, exactly as the architecture does.
+          //
+          return VmxInjectGuestGp0 ();
+        }
 #if SSE42HV_TRACE_EXITS
         DEBUG ((DEBUG_VERBOSE,
                 "[Sse42Hv] WRMSR 0x%08lx <- 0x%016lx (host)\n",

@@ -57,6 +57,7 @@ ASM_GLOBAL ASM_PFX(gVmxHostIdtr)
 ASM_GLOBAL ASM_PFX(gVmxRootNmiCount)
 ASM_GLOBAL ASM_PFX(gVmxRootNmiLastRip)
 ASM_GLOBAL ASM_PFX(gVmxHaltPost)          # V23-2: POST code for the halt sink
+ASM_GLOBAL ASM_PFX(mMsrWriteGpFault)      # V31/C-3: per-CPU pass-through WRMSR #GP flag
 
 # offsets into gGuest (must match Emulator.h GUEST_CPU_STATE).
 .set OFF_RAX,   7*8        # index 7 in the RAX..R15 array
@@ -538,6 +539,10 @@ ASM_PFX(VmxMsrPassThroughRead):
 
 ASM_GLOBAL ASM_PFX(VmxMsrPassThroughWrite)
 ASM_PFX(VmxMsrPassThroughWrite):
+    # V31 (C-3): third EFIAPI argument = this vCPU's index, in R8D.  It is
+    # callee-saved-by-construction here (the wrapper never touches R8), so the
+    # #GP recovery below can attribute the fault to the right CPU without any
+    # shared state or CPUID/APIC lookup on the fault path.
     movq   %rdx, %rax              # EDX:EAX = 64-bit value
     shrq   $32, %rdx
 .LVmxMsrWriteInsn:
@@ -557,9 +562,13 @@ ASM_PFX(VmxMsrPassThroughWrite):
 # other vectors remain fatal.  Recovery policy:
 #   - The faulting RIP is advanced by 2 (RDMSR and WRMSR are 0F 32 / 0F 30,
 #     exactly 2 bytes, no legacy prefixes).
-#   - RAX and RDX are zeroed (the only architecturally-visible results of
-#     RDMSR; WRMSR ignores them, so zeroing is safe for both).
-#   - All other GPRs are preserved.
+#   - RDMSR: RAX and RDX are zeroed, i.e. a rejected read returns 0.
+#   - WRMSR: RAX and RDX are zeroed and this CPU's mMsrWriteGpFault[] byte is
+#     set.  The write did NOT happen, so C must not report success: it turns
+#     the flag into a guest #GP(0) with RIP unadvanced, which is what real
+#     silicon raises for a non-existent MSR (V31/C-3).
+#   - All other GPRs are preserved (R8D carries the caller's vCPU index for the
+#     write path; the wrapper never modifies it, so it is intact at the fault).
 #   - IF stays cleared (interrupt gate semantics); the caller re-enables
 #     IF as part of VMRESUME.
 #
@@ -593,14 +602,14 @@ ASM_PFX(VmxHostGpHandler):
     jb     .Lgp_try_write
     leaq   .LVmxMsrReadEnd(%rip), %rcx
     cmpq   %rcx, %rax
-    jb     .Lgp_recover
+    jb     .Lgp_recover_read
 .Lgp_try_write:
     leaq   .LVmxMsrWriteInsn(%rip), %rcx
     cmpq   %rcx, %rax
     jb     .Lgp_unexpected
     leaq   .LVmxMsrWriteEnd(%rip), %rcx
     cmpq   %rcx, %rax
-    jb     .Lgp_recover
+    jb     .Lgp_recover_write
 
 .Lgp_unexpected:
     #
@@ -616,14 +625,38 @@ ASM_PFX(VmxHostGpHandler):
     hlt
     jmp    .Lgp_halt
 
-.Lgp_recover:
-    # Known pass-through RDMSR/WRMSR: skip its two bytes, zero RAX/RDX (the
-    # RDMSR result; for a failed WRMSR they are dead), discard the error code
-    # and return to the instruction after the faulting one.
+.Lgp_recover_read:
+    # Known pass-through RDMSR: skip its two bytes and return zero.
+    #
+    # V31 (C-3): a rejected RDMSR returning 0 is defensible - the MSR is absent
+    # on this silicon, the guest booted on a CPU model that does not enumerate
+    # it, and every consumer of an absent MSR has to handle 0 anyway.  A
+    # rejected WRMSR is NOT defensible as success: Windows programs MTRRs, PAT
+    # and performance MSRs per-AP via IPI, so if one core's write is silently
+    # skipped while its sibling's succeeds the cores disagree about memory
+    # types / performance state, and the resulting divergence shows up much
+    # later as corruption with parameters that make no architectural sense.
     addq   $2, %rax
     movq   %rax, 8(%rsp)          # write back advanced RIP
     xorl   %eax, %eax             # RAX = 0
     movl   %eax, %edx             # RDX = 0  (high 32 bits; safe, we zeroed eax)
+    addq   $8, %rsp               # discard ErrorCode
+    iretq
+
+.Lgp_recover_write:
+    # Known pass-through WRMSR: the write did NOT happen.  Record that on this
+    # CPU (R8D = the vCPU index the caller passed as the third EFIAPI argument)
+    # so HandleMsrWrite can deliver a real guest #GP(0) with RIP unadvanced
+    # instead of reporting success.  RAX/RDX are dead for WRMSR; zero them.
+    #
+    # The byte store is to this CPU's own slot of a per-CPU array, so no lock
+    # and no shared flag is needed: two CPUs faulting at the same instant write
+    # different bytes.
+    movb   $1, ASM_PFX(mMsrWriteGpFault)(%r8)
+    addq   $2, %rax
+    movq   %rax, 8(%rsp)          # write back advanced RIP
+    xorl   %eax, %eax             # RAX = 0
+    movl   %eax, %edx             # RDX = 0
     addq   $8, %rsp               # discard ErrorCode
     iretq
 

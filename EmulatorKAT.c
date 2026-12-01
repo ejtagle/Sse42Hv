@@ -21,7 +21,9 @@
     PMULLD         1 KAT   (4 - 32-bit lanes)
     PBLENDW        1 KAT   (imm8=0x55)
     PINSRD         1 KAT   (lane 1)
+    PINSRQ         1 KAT   (lane 1, REX.W 64-bit insert - V31 C-4)
     PEXTRD         1 KAT   (lane 2)
+    PEXTRQ         1 KAT   (lane 1, REX.W 64-bit extract - V31 C-4)
     PCMPISTRI      9 KATs  (byte/word, signed/unsigned, ranges/equal-any/
                             equal-ordered, plus one m128 memory operand)
     PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length - added v0.24.1)
@@ -165,6 +167,13 @@ STATIC CONST UINT8  mKatExpected_PINSRD1[] = {
   0xEF,0xBE,0xAD,0xDE,
   0x00,0x00,0x00,0x00,
   0x00,0x00,0x00,0x00,
+};
+
+// PINSRQ imm=1 (REX.W): the whole 64-bit 0x1122334455667788 in quadword lane 1.
+// The 32-bit form would have written 0x55667788 into dword lane 1 instead.
+STATIC CONST UINT8  mKatExpected_PINSRQ1[] = {
+  0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+  0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
 };
 
 // AESENC reference (state=0..15, rk=0x10..0x1F, computed by gen_emulator_kat.py)
@@ -2837,6 +2846,56 @@ KatPextrd (
 
 STATIC
 VOID
+KatPinsrq (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Dst[16] = { 0 };
+
+  KAT_BEGIN ();
+  X86SetXmm (0, Dst);
+  gGuestCurrent->Rax = 0x1122334455667788ULL;
+  KAT_RUN (PINSRQ_lane1);
+  if (!KatCompareXmm (0, mKatExpected_PINSRQ1)) {
+    KAT_FAIL (PINSRQ_lane1, "xmm0 mismatch (REX.W pinsrq: 64-bit value in quadword lane 1)");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PINSRQ_lane1);
+}
+
+STATIC
+VOID
+KatPextrq (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Src[16] = {
+    0x11,0x22,0x33,0x44, 0x55,0x66,0x77,0x88,
+    0x99,0xAA,0xBB,0xCC, 0xDD,0xEE,0xFF,0x00
+  };
+
+  KAT_BEGIN ();
+  X86SetXmm (0, Src);
+  //
+  // Poison the destination: a 32-bit-form extract would leave the upper half
+  // untouched and write 0xCCBBAA99, which must NOT pass.
+  //
+  gGuestCurrent->Rax = 0xA5A5A5A5A5A5A5A5ULL;
+  KAT_RUN (PEXTRQ_lane1);
+  if (gGuestCurrent->Rax != 0x00FFEEDDCCBBAA99ULL) {
+    KAT_FAIL (PEXTRQ_lane1,
+              "rax=0x%lx expected 0x00FFEEDDCCBBAA99 (REX.W pextrq, quadword lane 1)",
+              gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (PEXTRQ_lane1);
+}
+
+STATIC
+VOID
 KatAesenc (
   VOID
   )
@@ -4134,6 +4193,13 @@ KatCpuidLeaf0B (
     return;
   }
 
+  //
+  // V31 (H-5): sub-leaf 1's EAX (the APIC-ID shift) must be 0, not 4.  With
+  // EAX=4 the linear IDs this platform publishes (0/1/...) decode as
+  // "thread 1 of core 0" for CPU 1, contradicting the SMT level (EBX=1,
+  // shift 0) and the one-thread-per-core model the MADT describes.  The KAT
+  // is the gate that keeps the promise and the ID space consistent.
+  //
   KAT_BEGIN ();
   gGuestCurrent->Rax = 0xB;
   gGuestCurrent->Rcx = 1;
@@ -4141,11 +4207,12 @@ KatCpuidLeaf0B (
     KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.0B.1 returned an error");
     return;
   }
-  if ((gGuestCurrent->Rax != 4) || (gGuestCurrent->Rbx != Cpus) ||
+  if ((gGuestCurrent->Rax != 0) || (gGuestCurrent->Rbx != Cpus) ||
       (gGuestCurrent->Rcx != 0x201) ||
       ((UINT32)gGuestCurrent->Rdx != (UINT32)MsrApicId)) {
     KAT_FAIL (CPUID_LEAF_0B,
-              "sub-leaf 1 = 0x%lx/0x%lx/0x%lx/0x%lx, expected 4/%u/0x201/0x%x",
+              "sub-leaf 1 = 0x%lx/0x%lx/0x%lx/0x%lx, expected 0/%u/0x201/0x%x "
+              "(linear APIC IDs mean shift 0, not 4)",
               gGuestCurrent->Rax, gGuestCurrent->Rbx,
               gGuestCurrent->Rcx, gGuestCurrent->Rdx,
               Cpus, (UINT32)MsrApicId);
@@ -4377,7 +4444,9 @@ EmulatorKAT (
   KatPmulld ();
   KatPblendw ();
   KatPinsrd ();
+  KatPinsrq ();
   KatPextrd ();
+  KatPextrq ();
   KatAesenc ();
   KatAesenclast ();
   KatAesdec ();
