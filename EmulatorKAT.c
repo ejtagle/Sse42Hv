@@ -58,6 +58,7 @@
 #include <Library/BaseMemoryLib.h>
 
 #include "Emulator.h"
+#include "VmxExit.h"
 #include "Internal.h"
 #include "CpuGate.h"
 #include "Apic.h"
@@ -4160,6 +4161,28 @@ KatCpuidLeaf0B (
 }
 
 //
+// Force test for the 0xD1/0x1E self-trigger.  The predicate must accept both
+// corruption shapes (R8 == 0xFF and the sign-extended 0x1E ExceptionCode
+// 0xC00000FF) and reject a benign register set; the test then drives the real
+// bounded flight dump once, so the output path is exercised too.  See the
+// flight-recorder block in VmxExit.c and CR_STATE_VERDICT.txt section 9.
+//
+STATIC
+VOID
+KatFlightSelfTrigger (
+  VOID
+  )
+{
+  if (!VmxFlightSelfTest ()) {
+    KAT_FAIL (FLIGHT_SELF_TRIGGER,
+              "%a: predicate missed a corruption shape or accepted 0xFE/0x1",
+              "selftest");
+    return;
+  }
+  KAT_PASS (FLIGHT_SELF_TRIGGER);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -4281,6 +4304,7 @@ EmulatorKAT (
   KatCpuGateNetBurst ();
   KatCpuGateBoundaries ();
   KatMsrPassthroughCore2Platform ();
+  KatFlightSelfTrigger ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",

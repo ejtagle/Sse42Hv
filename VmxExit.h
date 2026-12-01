@@ -198,4 +198,15 @@ Vm86PopIretFrame (
   OUT UINT16  *NewSp
   );
 
+//
+// DEBUG-build force test for the 0xD1/0x1E self-trigger.  Checks the candidate
+// predicate against both corruption shapes and a benign register set, then runs
+// one real bounded flight dump.  Called from the KAT harness only.
+//
+BOOLEAN
+EFIAPI
+VmxFlightSelfTest (
+  VOID
+  );
+
 #endif // __VMX_EXIT_H__

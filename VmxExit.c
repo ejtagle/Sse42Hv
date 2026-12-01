@@ -8560,6 +8560,19 @@ VmxEntryFailureField (
 //------------------------------------------------------------------------------
 #define SSE42HV_FLIGHT_DEPTH   32
 #define SSE42HV_FLIGHT_DUMPS   6
+//
+// Self-trigger budget: exactly one bounded dump per CPU (the ring itself caps
+// the dump at 32 entries + header, i.e. 33 lines).  A second and later
+// candidate is counted, not dumped, so a guest that holds 0xFF in R8 cannot
+// flood COM2.
+//
+#define SSE42HV_FLIGHT_TRIGGERS  1
+//
+// The 0x1E record's p1: ExceptionCode 0xC00000FF sign-extended.  No Windows
+// kernel path puts that in a GPR at a VM exit; seeing it is the same class of
+// impossible value as R8 == 0xFF.
+//
+#define SSE42HV_FLIGHT_1E_P1  0xFFFFFFFFC00000FFULL
 
 typedef struct {
   UINT32  Reason;
@@ -8576,6 +8589,8 @@ typedef struct {
 STATIC SSE42HV_FLIGHT_REC  mFlight[SSE42HV_MAX_VCPU][SSE42HV_FLIGHT_DEPTH];
 STATIC UINT32              mFlightNext[SSE42HV_MAX_VCPU];
 STATIC UINT32              mFlightDumps[SSE42HV_MAX_VCPU];
+STATIC UINT32              mFlightTrigger[SSE42HV_MAX_VCPU];
+STATIC UINT32              mFlightTriggerSuppressed;
 STATIC UINT32              mFlightMismatch;
 STATIC UINT32              mCr8AccessSeen;
 
@@ -8590,29 +8605,26 @@ STATIC GUEST_CPU_STATE     *mInFlightGuest[SSE42HV_MAX_VCPU];
 
 STATIC
 VOID
-VmxFlightDump (
+VmxFlightDumpRaw (
   IN UINTN   CpuIndex,
   IN UINT16  Basic,
-  IN CONST CHAR8  *Why
+  IN CONST CHAR8  *Why,
+  IN UINT32  DumpNumber
   )
 {
   UINT32  Count;
   UINT32  Start;
   UINT32  i;
 
-  if (CpuIndex >= SSE42HV_MAX_VCPU || mFlightDumps[CpuIndex] >= SSE42HV_FLIGHT_DUMPS) {
-    return;
-  }
-  mFlightDumps[CpuIndex]++;
   Count = mFlightNext[CpuIndex];
   if (Count > SSE42HV_FLIGHT_DEPTH) {
     Count = SSE42HV_FLIGHT_DEPTH;
   }
   Start = (mFlightNext[CpuIndex] + SSE42HV_FLIGHT_DEPTH - Count) % SSE42HV_FLIGHT_DEPTH;
   DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] FLIGHT dump cpu%lu why=%a exit#%u reason=%u "
+          "[Sse42Hv] FLIGHT dump cpu%lu why=%a #%u reason=%u "
           "(oldest first; r8/r9 are the guest's values at that exit)\n",
-          (UINT64)CpuIndex, Why, (UINT32)mFlightDumps[CpuIndex], (UINT32)Basic));
+          (UINT64)CpuIndex, Why, (UINT32)DumpNumber, (UINT32)Basic));
   for (i = 0; i < Count; i++) {
     SSE42HV_FLIGHT_REC  *R = &mFlight[CpuIndex][(Start + i) % SSE42HV_FLIGHT_DEPTH];
     DEBUG ((DEBUG_ERROR,
@@ -8621,6 +8633,21 @@ VmxFlightDump (
             (UINT64)i, (UINT32)R->Reason, R->Rip, R->Rax, R->Rcx, R->Rdx,
             R->Rdi, R->R8, R->R9));
   }
+}
+
+STATIC
+VOID
+VmxFlightDump (
+  IN UINTN   CpuIndex,
+  IN UINT16  Basic,
+  IN CONST CHAR8  *Why
+  )
+{
+  if (CpuIndex >= SSE42HV_MAX_VCPU || mFlightDumps[CpuIndex] >= SSE42HV_FLIGHT_DUMPS) {
+    return;
+  }
+  mFlightDumps[CpuIndex]++;
+  VmxFlightDumpRaw (CpuIndex, Basic, Why, mFlightDumps[CpuIndex]);
 }
 
 STATIC
@@ -8647,6 +8674,47 @@ VmxFlightRecord (
   R->R8      = Guest->R8;
   R->R9      = Guest->R9;
   mFlightNext[CpuIndex]++;
+}
+
+//
+// Candidate-corruption predicate.  Deliberately pure (no log, no budget
+// consumption) so the DEBUG-build KAT can force-test it.
+//
+STATIC
+BOOLEAN
+VmxFlightHas1EShape (
+  IN CONST GUEST_CPU_STATE  *Guest
+  )
+{
+  return (BOOLEAN)(Guest->R8  == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->R9  == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->Rcx == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->Rax == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->Rdx == SSE42HV_FLIGHT_1E_P1 ||
+                   Guest->Rdi == SSE42HV_FLIGHT_1E_P1);
+}
+
+STATIC
+BOOLEAN
+VmxFlightIsCandidate (
+  IN CONST GUEST_CPU_STATE  *Guest
+  )
+{
+  if (Guest == NULL) {
+    return FALSE;
+  }
+  //
+  // The 0xD1 signature: p2 is R8 at KeBugCheckEx entry and the only producer
+  // at the MiLogBadMapper site is `movzx r8d, al` of CR8 (architectural range
+  // 0..15).  0xFF therefore cannot come from any guest instruction there.
+  //
+  if (Guest->R8 == 0xFF) {
+    return TRUE;
+  }
+  //
+  // The 0x1E signature in a GPR: ExceptionCode 0xC00000FF sign-extended.
+  //
+  return VmxFlightHas1EShape (Guest);
 }
 
 //
@@ -8692,6 +8760,52 @@ VmxFlightProbe (
   }
 
   //
+  // SELF-TRIGGER (CR_STATE_VERDICT section 9).  The 0xD1/0x1E crash path makes
+  // no I/O exit (KeBugCheckEx writes the banner only after the record is
+  // already corrupt), so the old "dump on the bugcheck banner's I/O exit" hook
+  // stayed silent.  Instead, dump the instant a candidate value appears in a
+  // guest GPR at an exit: the just-recorded ring entry carries it, and the
+  // entry before it names the exit whose resume path produced it.
+  //
+  // Bounded twice: the ring caps a dump at 33 lines, and this fires at most
+  // SSE42HV_FLIGHT_TRIGGERS (1) time per CPU.  Later candidates are counted
+  // only.  The plain R8 == 0xFF test waits for 20,000 exits because firmware
+  // legitimately uses 0xFF as a byte constant; the exact 0x1E shape is never
+  // legitimate and is not gated.
+  //
+  if (VmxFlightIsCandidate (Guest)) {
+    BOOLEAN  Exact1E = VmxFlightHas1EShape (Guest);
+
+    if (!Exact1E && mFlightNext[CpuIndex] <= 20000) {
+      //
+      // Early boot: not the Windows-kernel signature yet.  Stay silent; the
+      // ring keeps filling and the post-boot candidate will still be caught.
+      //
+    } else if (mFlightTrigger[CpuIndex] < SSE42HV_FLIGHT_TRIGGERS) {
+      mFlightTrigger[CpuIndex]++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] FLIGHT SELF-TRIGGER cpu%lu exit#%u reason=%u "
+              "rip=0x%lx r8=0x%lx r9=0x%lx rcx=0x%lx rax=0x%lx rdx=0x%lx "
+              "rdi=0x%lx exact1e=%u - candidate guest-state corruption, "
+              "bounded history follows\n",
+              (UINT64)CpuIndex, (UINT32)mFlightNext[CpuIndex], (UINT32)Basic,
+              Guest->OrigRip, Guest->R8, Guest->R9, Guest->Rcx, Guest->Rax,
+              Guest->Rdx, Guest->Rdi, (UINT32)Exact1E));
+      VmxFlightDumpRaw (CpuIndex, Basic, "self-trigger", mFlightTrigger[CpuIndex]);
+    } else {
+      mFlightTriggerSuppressed++;
+      if (mFlightTriggerSuppressed <= 4 || (mFlightTriggerSuppressed % 1024) == 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] FLIGHT self-trigger suppressed #%u cpu%lu exit#%u "
+                "reason=%u rip=0x%lx r8=0x%lx (dump budget spent)\n",
+                (UINT32)mFlightTriggerSuppressed, (UINT64)CpuIndex,
+                (UINT32)mFlightNext[CpuIndex], (UINT32)Basic,
+                Guest->OrigRip, Guest->R8));
+      }
+    }
+  }
+
+  //
   // I/O exits are the blue-screen banner's serial output (and near-zero
   // otherwise once Windows is up): dump the history that leads into it.  A
   // CR8 access is likewise a bugcheck-path marker and must never be silent.
@@ -8719,6 +8833,40 @@ VmxFlightProbe (
       VmxFlightDump (CpuIndex, Basic, "cr8-access");
     }
   }
+}
+
+//
+// DEBUG-build force test for the self-trigger (called from the KAT harness).
+// Pure aside from one real bounded dump with the ring as it stands (< 33 lines).
+// Returns FALSE if the predicate misses either corruption shape or accepts a
+// benign register set.
+//
+BOOLEAN
+EFIAPI
+VmxFlightSelfTest (
+  VOID
+  )
+{
+  GUEST_CPU_STATE  Guest;
+
+  ZeroMem (&Guest, sizeof (Guest));
+  Guest.R8 = 0xFF;
+  if (!VmxFlightIsCandidate (&Guest)) {
+    return FALSE;
+  }
+  ZeroMem (&Guest, sizeof (Guest));
+  Guest.Rcx = SSE42HV_FLIGHT_1E_P1;
+  if (!VmxFlightIsCandidate (&Guest)) {
+    return FALSE;
+  }
+  ZeroMem (&Guest, sizeof (Guest));
+  Guest.R8 = 0xFE;
+  Guest.R9 = 1;
+  if (VmxFlightIsCandidate (&Guest)) {
+    return FALSE;
+  }
+  VmxFlightDumpRaw (0, 0, "self-test(r8=0xff)", 1000);
+  return TRUE;
 }
 
 //
