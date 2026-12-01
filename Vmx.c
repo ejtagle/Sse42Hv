@@ -2358,6 +2358,7 @@ VmxSetupVmcsControls (
 STATIC BOOLEAN  mExtIntUnavailableLogged;
 STATIC BOOLEAN  mExtIntForcedLogged;
 STATIC BOOLEAN  mExtIntNoAckLogged;
+STATIC UINT32   mExtIntArmLogged;
 
 /**
   Arm or disarm the external-interrupt VM-exit path for the CURRENT CPU's
@@ -2517,6 +2518,14 @@ VmxSetVm86InterruptArming (
   if ((ReadPin & PIN_EXTERNAL_INTERRUPT_EXITING) != 0 &&
       (ReadExit & BIT15) != 0) {
     Ctx->IntrExitArmed = TRUE;
+    if (mExtIntArmLogged < 12) {
+      mExtIntArmLogged++;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] CPU%lu: VM86 interrupt arming ON (pin=0x%lx exit=0x%lx)"
+              " - external interrupts for this VM86 phase come through the IVT "
+              "emulation\n",
+              (UINT64)CpuIndex, (UINT64)ReadPin, (UINT64)ReadExit));
+    }
     return EFI_SUCCESS;
   }
   Ctx->IntrExitArmed = FALSE;
@@ -2537,6 +2546,13 @@ VmxSetVm86InterruptArming (
   // retry on every exit.
   //
   Ctx->IntrExitArmed = (BOOLEAN)((ReadPin & PIN_EXTERNAL_INTERRUPT_EXITING) != 0);
+  if (!Ctx->IntrExitArmed && (mExtIntArmLogged < 12)) {
+    mExtIntArmLogged++;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU%lu: VM86 interrupt arming OFF (pin=0x%lx exit=0x%lx)"
+            " - external interrupts back to native guest delivery\n",
+            (UINT64)CpuIndex, (UINT64)ReadPin, (UINT64)ReadExit));
+  }
   if (Ctx->IntrExitArmed && !mExtIntForcedLogged) {
     mExtIntForcedLogged = TRUE;
     DEBUG ((DEBUG_ERROR,
