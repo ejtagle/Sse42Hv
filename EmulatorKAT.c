@@ -2176,7 +2176,10 @@ KatDecodeRedundantPrefixes (
 //
 // V30-E (second half): an encoding longer than 15 bytes is not an instruction.
 // The decoder must reject it instead of reading past the decode buffer (which
-// is why the scratch buffer is larger than the architectural maximum).
+// is why the scratch buffer is larger than the architectural maximum), and the
+// architectural fault for an over-long encoding is #GP(0) (SDM Vol. 2A
+// 2.3.11), not #UD: the decoder records a pending #GP which the dispatcher
+// injects with RIP still at the instruction.
 //
 STATIC
 VOID
@@ -2187,18 +2190,27 @@ KatDecodeOverlongRejected (
   EFI_STATUS  Status;
   UINT8       A[16] = { 1,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0 };
   UINT8       B[16] = { 1,0,0,0,0,0,0,0, 2,0,0,0,0,0,0,0 };
+  UINT8       FaultVector = 0;
 
   KAT_BEGIN ();
   X86SetXmm (0, A);
   X86SetXmm (1, B);
   Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_OVERLONG,
                                   sizeof (mKatInsn_PCMPEQQ_OVERLONG));
-  if (Status != EFI_UNSUPPORTED) {
+  if (Status != EFI_DEVICE_ERROR) {
     KAT_FAIL (DECODE_OVERLONG_REJECTED,
-              "status=%r expected EFI_UNSUPPORTED for an 18-byte encoding",
-              Status);
+              "status=%r expected EFI_DEVICE_ERROR (over-long -> #GP)", Status);
     return;
   }
+  if (!EmulatorGetPendingFault (&FaultVector, NULL, NULL) ||
+      (FaultVector != 13)) {          // 13 = #GP
+    EmulatorClearPendingFault ();
+    KAT_FAIL (DECODE_OVERLONG_REJECTED,
+              "pending fault vector=%u expected #GP(13) for an 18-byte encoding",
+              (UINT32)FaultVector);
+    return;
+  }
+  EmulatorClearPendingFault ();       // do not leak the test's pending fault
   if (gGuestCurrent->OrigRip != 0x1000) {
     KAT_FAIL (DECODE_OVERLONG_REJECTED,
               "RIP advanced to 0x%lx but the overlong encoding must not retire",
@@ -4160,6 +4172,126 @@ KatCpuidLeaf0B (
 }
 
 //
+// V28-5: CPUID.80000008H EAX[7:0] (MAXPHYADDR) is a platform claim.  This
+// hypervisor has no EPT and enforces 36-bit physical addressing end to end
+// (VmxHost.c's identity-map limit, GuestMemory.c's PhysicalMask), so the guest
+// must never be told it has more.  The clamp is pinned directly (a narrower
+// host value passes through, a wider one becomes 36) and through the live
+// CPUID path, where whatever the host/emulator reports must land at <= 36.
+//
+STATIC
+VOID
+KatCpuidMaxPhyaddr (
+  VOID
+  )
+{
+  UINT32  HostVal;
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0x80000008u;
+  gGuestCurrent->Rcx = 0;
+  if (EFI_ERROR (CpuidHandle ())) {
+    KAT_FAIL (CPUID_MAXPHYADDR, "%a", "CPUID.80000008 returned an error");
+    return;
+  }
+  HostVal = (UINT32)gGuestCurrent->Rax;
+  if ((HostVal & 0xFFu) > 36u) {
+    KAT_FAIL (CPUID_MAXPHYADDR,
+              "guest MAXPHYADDR=%u exceeds the 36-bit identity-map/walker "
+              "limit (eax=0x%x)", HostVal & 0xFFu, HostVal);
+    return;
+  }
+
+  if (CpuidClampMaxPhyaddr (32u) != 32u) {
+    KAT_FAIL (CPUID_MAXPHYADDR,
+              "%a", "a 32-bit host MAXPHYADDR must pass through unchanged");
+    return;
+  }
+  if (CpuidClampMaxPhyaddr ((UINT32)(40u | (48u << 8))) !=
+      (UINT32)(36u | (48u << 8))) {
+    KAT_FAIL (CPUID_MAXPHYADDR,
+              "40-bit MAXPHYADDR was not clamped to 36 (got 0x%x)",
+              CpuidClampMaxPhyaddr ((UINT32)(40u | (48u << 8))));
+    return;
+  }
+  if (CpuidClampMaxPhyaddr ((UINT32)(52u | (57u << 8))) !=
+      (UINT32)(36u | (57u << 8))) {
+    KAT_FAIL (CPUID_MAXPHYADDR,
+              "52-bit MAXPHYADDR was not clamped to 36 with the linear-width "
+              "byte preserved (got 0x%x)",
+              CpuidClampMaxPhyaddr ((UINT32)(52u | (57u << 8))));
+    return;
+  }
+  KAT_PASS (CPUID_MAXPHYADDR);
+}
+
+//
+// V28-6: the write handler must consult the WRITE half of the MSR bitmap.
+// The two halves are programmed identically by MsrBitmapSetup today, so the
+// old read-half lookup was invisible in normal operation; this KAT builds a
+// bitmap whose halves DIFFER (the case that makes the bug real: read
+// pass-through, write trap) and pins both the low and the high write table.
+//
+STATIC UINT8  mKatMsrBitmap[4096] __attribute__((aligned (4096)));
+
+STATIC
+VOID
+KatMsrWriteBitmap (
+  VOID
+  )
+{
+  UINTN  BitIndex;
+  UINTN  ByteIndex;
+
+  KAT_BEGIN ();
+  SetMem (mKatMsrBitmap, sizeof (mKatMsrBitmap), 0);
+
+  //
+  // Low MSR 0x1AD: READ half clear (offset 0), WRITE half set (offset 2048).
+  //
+  BitIndex  = 0x1AD;
+  ByteIndex = BitIndex >> 3;
+  mKatMsrBitmap[2048 + ByteIndex] |= (UINT8)(1u << (BitIndex & 7));
+  if (!MsrBitmapTrapsOnWrite (mKatMsrBitmap, 0x1AD)) {
+    KAT_FAIL (MSR_WRITE_BITMAP,
+              "%a", "write half set but MsrBitmapTrapsOnWrite says pass-through "
+              "- the handler would write the host MSR");
+    return;
+  }
+
+  //
+  // High MSR 0xC0000080 (EFER): WRITE half lives at offset 3072.
+  //
+  BitIndex  = 0xC0000080u & 0x1FFF;
+  ByteIndex = BitIndex >> 3;
+  mKatMsrBitmap[3072 + ByteIndex] |= (UINT8)(1u << (BitIndex & 7));
+  if (!MsrBitmapTrapsOnWrite (mKatMsrBitmap, 0xC0000080u)) {
+    KAT_FAIL (MSR_WRITE_BITMAP,
+              "%a", "high-MSR write bit not read from the 3072-byte table");
+    return;
+  }
+
+  //
+  // And through the real setup: platform info (0xCE) is pass-through, the
+  // turbo-ratio MSR (0x1AD) must stay trapped.
+  //
+  SetMem (mKatMsrBitmap, sizeof (mKatMsrBitmap), 0xFF);
+  MsrBitmapSetup (mKatMsrBitmap);
+  if (MsrBitmapTrapsOnWrite (mKatMsrBitmap, 0x000000CEu)) {
+    KAT_FAIL (MSR_WRITE_BITMAP,
+              "%a", "IA32_PLATFORM_INFO write must pass through after "
+              "MsrBitmapSetup");
+    return;
+  }
+  if (!MsrBitmapTrapsOnWrite (mKatMsrBitmap, 0x000001ADu)) {
+    KAT_FAIL (MSR_WRITE_BITMAP,
+              "%a", "IA32_TURBO_RATIO_LIMIT write must stay trapped");
+    return;
+  }
+  KAT_PASS (MSR_WRITE_BITMAP);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -4277,10 +4409,12 @@ EmulatorKAT (
   KatCpuidXsaveOsxsave ();
   KatCpuidLeaf0D ();
   KatCpuidLeaf0B ();
+  KatCpuidMaxPhyaddr ();
   KatCpuGateCore2 ();
   KatCpuGateNetBurst ();
   KatCpuGateBoundaries ();
   KatMsrPassthroughCore2Platform ();
+  KatMsrWriteBitmap ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",
