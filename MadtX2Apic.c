@@ -166,6 +166,44 @@ MadtFindRsdp (
   return NULL;
 }
 
+//
+// Classic RSDP scan: "RSD PTR " on a 16-byte boundary inside the BIOS area,
+// with a valid ACPI 1.0 checksum over its first 20 bytes.  Returns the RSDP
+// BASE (never a matched ACPI table) so the caller can parse its XSDT/RSDT
+// pointer; the old fallback returned the RSDP itself as if it were the table.
+//
+STATIC
+UINT8 *
+MadtScanBiosRsdp (
+  VOID
+  )
+{
+  UINTN   Addr;
+  UINT8  *P;
+  UINT8   Sum;
+  UINTN   k;
+
+  for (Addr = 0xE0000; Addr < 0x100000; Addr += 16) {
+    P = (UINT8 *)Addr;
+    if (P[0] != (UINT8)'R' || P[1] != (UINT8)'S' || P[2] != (UINT8)'D' ||
+        P[3] != (UINT8)' ' || P[4] != (UINT8)'P' || P[5] != (UINT8)'T' ||
+        P[6] != (UINT8)'R' || P[7] != (UINT8)' ') {
+      continue;
+    }
+    Sum = 0;
+    for (k = 0; k < 20; k++) {
+      Sum = (UINT8)(Sum + P[k]);
+    }
+    if (Sum == 0) {
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] MADT locate: RSDP found by scan at 0x%lx\n",
+              (UINT64)Addr));
+      return P;
+    }
+  }
+  return NULL;
+}
+
 /**
   Locate the MADT and the XSDT/RSDT slot that points at it.
 
@@ -193,50 +231,38 @@ AcpiLocateTable (
   if (Rsdp == NULL) {
     return NULL;
   }
-  if (Rsdp[15] >= 2 && *(UINT64 *)(Rsdp + 24) != 0) {
-    Table      = (UINT8 *)(UINTN)*(UINT64 *)(Rsdp + 24);
-    Offset     = 36;
-    Size       = 8;
-    *EntrySize = 8;
-  } else if (*(UINT32 *)(Rsdp + 16) != 0) {
-    Table      = (UINT8 *)(UINTN)*(UINT32 *)(Rsdp + 16);
-    Offset     = 36;
-    Size       = 4;
-    *EntrySize = 4;
-  } else {
-    //
-    // The configuration table is not always populated when we run (AcpiTableDxe
-    // may install later, and some firmware never exposes the 2.0 GUID).  Fall
-    // back to the classic scan: "RSD PTR " on a 16-byte boundary in the BIOS
-    // area, with a valid checksum.
-    //
-    {
-      UINTN    Addr;
-      UINT8   *P;
-      UINT8    Sum;
-      UINTN    k;
 
-      for (Addr = 0xE0000; Addr < 0x100000; Addr += 16) {
-        P = (UINT8 *)Addr;
-        if (P[0] != (UINT8)'R' || P[1] != (UINT8)'S' || P[2] != (UINT8)'D' ||
-            P[3] != (UINT8)' ' || P[4] != (UINT8)'P' || P[5] != (UINT8)'T' ||
-            P[6] != (UINT8)'R' || P[7] != (UINT8)' ') {
-          continue;
-        }
-        Sum = 0;
-        for (k = 0; k < 20; k++) {
-          Sum = (UINT8)(Sum + P[k]);
-        }
-        if (Sum == 0) {
-          DEBUG ((DEBUG_WARN,
-                  "[Sse42Hv] MADT locate: RSDP found by scan at 0x%lx\n",
-                  (UINT64)Addr));
-          return P;
-        }
-      }
+  //
+  // Two passes at most: the first parses the config-table RSDP.  If that RSDP
+  // carries neither an XSDT nor an RSDT pointer, pass 1 scans the BIOS area for
+  // another checksum-valid RSDP and pass 2 parses THAT one.  The previous code
+  // returned the scanned RSDP as if it were the target table, which left
+  // *Sdt/*SlotOffset uninitialized and made every caller treat the RSDP as a
+  // FADT/MADT.
+  //
+  Table = NULL;
+  for (UINTN Pass = 0; Pass < 2; Pass++) {
+    if (Rsdp[15] >= 2 && *(UINT64 *)(Rsdp + 24) != 0) {
+      Table      = (UINT8 *)(UINTN)*(UINT64 *)(Rsdp + 24);
+      Offset     = 36;
+      Size       = 8;
+      *EntrySize = 8;
+      break;
     }
-
-    return NULL;
+    if (*(UINT32 *)(Rsdp + 16) != 0) {
+      Table      = (UINT8 *)(UINTN)*(UINT32 *)(Rsdp + 16);
+      Offset     = 36;
+      Size       = 4;
+      *EntrySize = 4;
+      break;
+    }
+    if (Pass != 0) {
+      return NULL;
+    }
+    Rsdp = MadtScanBiosRsdp ();
+    if (Rsdp == NULL) {
+      return NULL;
+    }
   }
   if (Table == NULL) {
     return NULL;

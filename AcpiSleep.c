@@ -330,8 +330,10 @@ ParseSxPackageTyp (
 //
 // Scan one DSDT/SSDT body for \_S3 / \_S5 definitions:
 //
-//   Name(_S3, Package(...))    08 5F 53 33 5F <pkg>
-//   Method(_S3, ...) {...}     14 <pkg-len> 5F 53 33 5F <flags> ...
+//   Name(_S3, Package(...))      08 5F 53 33 5F <pkg>
+//   Name(\_S3, Package(...))     08 5C 5F 53 33 5F <pkg>   <- real DSDTs
+//   Method(_S3, ...) {...}       14 <pkg-len> 5F 53 33 5F <flags> ...
+//   Method(\_S3, ...) {...}      14 <pkg-len> 5C 5F 53 33 5F <flags> ...
 //
 // \_S3 definitions are RENAMED to the inert user name ZZS3 (4-byte
 // NameSeg rewrite) so \_S3 no longer exists in the namespace the OS
@@ -341,6 +343,55 @@ ParseSxPackageTyp (
 // The rename is idempotent (renamed bytes no longer match "_S3_") and
 // every rename is logged so field debugging can correlate it.
 //
+//
+// Is the "_Sx_" NameSeg starting at SegOffset the NAME of a Name()/Method()
+// definition?  Both the plain and the ROOT-PREFIXED NameString forms count:
+//
+//   Name(_S3, ...)      08 5F 53 33 5F ...
+//   Name(\_S3, ...)     08 5C 5F 53 33 5F ...   <- how every real DSDT does it
+//   Method(_S3, ...)    14 <PkgLength> 5F 53 33 5F ...
+//   Method(\_S3, ...)   14 <PkgLength> 5C 5F 53 33 5F ...
+//
+// The previous test looked for 0x08/0x14 *immediately* before the NameSeg and
+// so missed every root-scoped definition - the 0x5C root character sat in
+// between.  \_S3 was therefore reported "not found", the disarmed policy never
+// renamed it, and the OS kept being offered a suspend the hypervisor was not
+// armed for.  PkgLength is 1..3 bytes for any realistic (_S3) method body; the
+// 4-byte encoding needs a body >= 16 MiB and is left alone, exactly as before.
+//
+STATIC
+BOOLEAN
+SleepAmlNameSegIsDefinition (
+  IN CONST UINT8  *Table,
+  IN UINTN         SegOffset
+  )
+{
+  UINTN    Before;
+  BOOLEAN  RootPrefix;
+  UINTN    k;
+
+  if (SegOffset == 0) {
+    return FALSE;
+  }
+  RootPrefix = (BOOLEAN)(Table[SegOffset - 1] == AML_ROOT_CHAR);
+  if (SegOffset < (RootPrefix ? 2u : 1u)) {
+    return FALSE;
+  }
+  Before = SegOffset - (RootPrefix ? 2u : 1u);
+  if (Table[Before] == AML_NAME_OP) {
+    return TRUE;                             // Name(_Sx) / Name(\_Sx)
+  }
+  for (k = 1; k <= 3; k++) {
+    if (Before < k) {
+      break;
+    }
+    if (Table[Before - k] == AML_METHOD_OP) {
+      return TRUE;                           // Method, 1..3-byte PkgLength
+    }
+  }
+  return FALSE;
+}
+
 STATIC
 VOID
 ScanSleepAml (
@@ -365,16 +416,7 @@ ScanSleepAml (
     {
       BOOLEAN  IsDef;
 
-      IsDef = FALSE;
-      if (i >= 1 && Table[i - 1] == AML_NAME_OP) {
-        IsDef = TRUE;                          // Name(_Sx, ...)
-      } else if (i >= 2 && Table[i - 2] == AML_METHOD_OP) {
-        IsDef = TRUE;                          // Method, 1-byte PkgLength
-      } else if (i >= 3 && Table[i - 3] == AML_METHOD_OP) {
-        IsDef = TRUE;                          // Method, 2-byte PkgLength
-      } else if (i >= 4 && Table[i - 4] == AML_METHOD_OP) {
-        IsDef = TRUE;                          // Method, 3-byte PkgLength
-      }
+      IsDef = SleepAmlNameSegIsDefinition (Table, i);
 
       if (IsDef) {
         BOOLEAN  TypValid;
@@ -989,7 +1031,7 @@ Sse42HvAcpiGetSleepPort (
 // idempotence.
 // ---------------------------------------------------------------------------
 
-#define TEST_DSDT_LEN  72
+#define TEST_DSDT_LEN  92
 
 STATIC CONST UINT8  mTestDsdt[TEST_DSDT_LEN] = {
   //
@@ -1000,7 +1042,7 @@ STATIC CONST UINT8  mTestDsdt[TEST_DSDT_LEN] = {
   'S','S','E','4','2','H','V','0',
   1,0,0,0,  'Z','A','I','Z',  1,0,0,0,
   //
-  // Name(_S3, Package(2){1, 1})  - SLP_TYP 1 via ByteConsts.
+  // Name(_S3, Package(2){1, 1})  - plain NameString, SLP_TYP 1 via ByteConsts.
   //
   0x08, '_','S','3','_',  0x12, 0x05, 0x02, 0x0A, 0x01, 0x0A, 0x01,
   //
@@ -1008,13 +1050,23 @@ STATIC CONST UINT8  mTestDsdt[TEST_DSDT_LEN] = {
   //
   0x08, '_','S','5','_',  0x12, 0x03, 0x02, 0x00, 0x00,
   //
-  // Method(_S3, 0, ...) { }  - 1-byte PkgLength; must be renamed too.
+  // Method(_S3, 0, ...) { }  - plain NameString, 1-byte PkgLength.
   //
   0x14, 0x05, '_','S','3','_', 0x00,
   //
+  // Name(\_S3, Package(2){1, 1})  - ROOT-PREFIXED NameString
+  // (08 5C 5F 53 33 5F).  This is the encoding a real DSDT uses; it must be
+  // found, parsed and renamed exactly like the plain form.
+  //
+  0x08, 0x5C, '_','S','3','_',  0x12, 0x05, 0x02, 0x0A, 0x01, 0x0A, 0x01,
+  //
+  // Method(\_S3, 0, ...) { }  - ROOT-PREFIXED NameString, 1-byte PkgLength.
+  //
+  0x14, 0x05, 0x5C, '_','S','3','_', 0x00,
+  //
   // Padding to TEST_DSDT_LEN.
   //
-  0,0,0,0,0,0,0
+  0,0,0,0,0,0
 };
 
 BOOLEAN
@@ -1037,13 +1089,14 @@ Sse42HvAcpiSelfTest (
   mRenameS3 = TRUE;
 
   //
-  // Pass 1: both _S3 definitions found and renamed; SLP_TYP parsed
-  // from both encodings.
+  // Pass 1: all FOUR _S3 definitions found and renamed - the two plain
+  // Name()/Method() forms and the two root-prefixed forms every real DSDT
+  // uses.  SLP_TYP parsed from both integer encodings.
   //
   ZeroMem (&Scan, sizeof (Scan));
   ScanSleepAml (Buf, sizeof (Buf), &Scan);
 
-  if (Scan.S3Found != 2 || Scan.RenamedS3 != 2 ||
+  if (Scan.S3Found != 4 || Scan.RenamedS3 != 4 ||
       !Scan.S3TypValid || Scan.S3Typ != 1 ||
       !Scan.S5TypValid || Scan.S5Typ != 0) {
     DEBUG ((DEBUG_ERROR,
@@ -1056,14 +1109,29 @@ Sse42HvAcpiSelfTest (
   }
 
   //
-  // The two renamed NameSegs read ZZS3; the _S5 NameSeg is untouched.
+  // No _S3 NameSeg may survive anywhere in the table; the _S5 NameSeg must be
+  // untouched (exactly one).  A byte-offset check was used when the test had
+  // two hard-coded definitions; this form also covers the root-prefixed ones.
   //
-  if (Buf[37] != 'Z' || Buf[38] != 'Z' || Buf[39] != 'S' || Buf[40] != '3' ||
-      Buf[60] != 'Z' || Buf[61] != 'Z' || Buf[62] != 'S' || Buf[63] != '3' ||
-      Buf[49] != '_' || Buf[50] != 'S' || Buf[51] != '5' || Buf[52] != '_') {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] ACPI _S3-removal self-test FAIL: rename bytes\n"));
-    return FALSE;
+  {
+    UINTN  S3Left = 0;
+    UINTN  S5Left = 0;
+
+    for (i = ACPI_HDR_SIZE; (i + 4) <= sizeof (Buf); i++) {
+      if (CompareMem (Buf + i, "_S3_", 4) == 0) {
+        S3Left++;
+      }
+      if (CompareMem (Buf + i, "_S5_", 4) == 0) {
+        S5Left++;
+      }
+    }
+    if (S3Left != 0 || S5Left != 1) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] ACPI _S3-removal self-test FAIL: rename bytes "
+              "(s3 name segs left=%lu, s5 name segs=%lu)\n",
+              (UINT64)S3Left, (UINT64)S5Left));
+      return FALSE;
+    }
   }
 
   //
@@ -1095,8 +1163,8 @@ Sse42HvAcpiSelfTest (
   }
 
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] ACPI _S3-removal self-test OK (renamed=2, s3typ=1, "
-          "s5typ=0, checksum ok, idempotent; live scan: tables=%lu "
+          "[Sse42Hv] ACPI _S3-removal self-test OK (renamed=4 [plain+root], "
+          "s3typ=1, s5typ=0, checksum ok, idempotent; live scan: tables=%lu "
           "found=%lu renamed=%lu)\n",
           (UINT64)mTablesScanned, (UINT64)mS3FoundTotal,
           (UINT64)mS3RenamedTotal));

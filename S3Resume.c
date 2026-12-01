@@ -3208,17 +3208,38 @@ S3FindFadt (
   UINT8  *Sdt;
   UINTN  Count;
   UINTN  Size;
+  UINT32 SdtLength;
 
   if (gST == NULL || gST->ConfigurationTable == NULL) {
     return NULL;
   }
+  //
+  // V29: validate the RSDP signature instead of trusting the GUID alone, and
+  // prefer the ACPI 1.0 entry - the same rule MadtFindRsdp and AcpiSleep's
+  // FindRsdp use.  OVMF publishes the ACPI 2.0 entry with its VendorTable
+  // pointing at RSDP+0x14 (the length field), not at the RSDP base (measured;
+  // see the comment in MadtFindRsdp), so reading offset 15/24 from that
+  // pointer walks into the middle of the RSDP.  The signature check rejects it
+  // and the ACPI 1.0 entry (the real RSDP base) is used instead.
+  //
   for (i = 0; i < gST->NumberOfTableEntries; i++) {
-    if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi20TableGuid)) {
+    if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi10TableGuid) &&
+        RsdpSignatureOk ((UINT8 *)gST->ConfigurationTable[i].VendorTable)) {
       Rsdp = (UINT8 *)gST->ConfigurationTable[i].VendorTable;
       break;
     }
   }
   if (Rsdp == NULL) {
+    for (i = 0; i < gST->NumberOfTableEntries; i++) {
+      if (CompareGuid (&gST->ConfigurationTable[i].VendorGuid, &gEfiAcpi20TableGuid) &&
+          RsdpSignatureOk ((UINT8 *)gST->ConfigurationTable[i].VendorTable)) {
+        Rsdp = (UINT8 *)gST->ConfigurationTable[i].VendorTable;
+        break;
+      }
+    }
+  }
+  if (Rsdp == NULL) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: no valid RSDP in the config table\n"));
     return NULL;
   }
   if (*(UINT8 *)(Rsdp + 15) >= 2 && *(UINT64 *)(Rsdp + 24) != 0) {
@@ -3230,7 +3251,15 @@ S3FindFadt (
   } else {
     return NULL;
   }
-  Count = (*(UINT32 *)(Sdt + 4) - 36) / Size;
+  //
+  // A table shorter than its own header (or absurdly long) cannot be walked;
+  // the subtraction below would underflow into a huge Count.
+  //
+  SdtLength = *(UINT32 *)(Sdt + 4);
+  if ((SdtLength < 36) || (SdtLength > 0x00100000)) {
+    return NULL;
+  }
+  Count = (SdtLength - 36) / Size;
   if (Count > 128) {
     Count = 128;
   }
