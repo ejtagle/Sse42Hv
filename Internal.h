@@ -194,25 +194,37 @@
 #define SSE42HV_KVM_VENDOR_ECX  0x564B4D56u   // "VMKV"
 #define SSE42HV_KVM_VENDOR_EDX  0x0000004Du   // "M\0\0\0"
 
-//
-// 5a: root-mode NMI accounting.  NMI_EXITING only turns an NMI delivered to
-// the *guest* into a VM exit; an NMI that arrives while the CPU is already in
-// VMX root (i.e. inside any exit handler) is delivered through the root IDT.
-// VmxHostNmiHandler (assembly, vector 2 in the root IDT) bumps the count and
-// records the interrupted RIP; VmxExitDispatch notices the change and logs it.
-//
-extern volatile UINT64  gVmxRootNmiCount;
-extern volatile UINT64  gVmxRootNmiLastRip;
-#include <Protocol/MpService.h>
-#include <Library/UefiBootServicesTableLib.h>
-#include "Vmx.h"
-
 ///
 /// Per-CPU guest context.  Each logical processor that we virtualize
 /// (BSP + every AP we bring up) gets one of these.  Sized for the
 /// Windows 11 25H2 ceiling of 64 logical processors per group.
 ///
 #define SSE42HV_MAX_VCPU  64
+
+//
+// 5a: root-mode NMI accounting.  NMI_EXITING only turns an NMI delivered to
+// the *guest* into a VM exit; an NMI that arrives while the CPU is already in
+// VMX root (i.e. inside any exit handler) is delivered through the root IDT.
+// VmxHostNmiHandler (assembly, vector 2 in the root IDT) bumps the count,
+// records the interrupted RIP and sets this CPU's pending byte; VmxExitDispatch
+// injects the pending NMI into the guest on the next entry where it is legal
+// (VmxDeliverPendingRootNmi).  v33: the NMI is no longer dropped - a lost
+// WHEA/NMI event is a lost hardware-error report (WHEA_UNCORRECTABLE_ERROR or a
+// hung NMI handler), and the firmware routes SMM/ME/IOCHK to LINT1-NMI on this
+// CPU class.
+//
+extern volatile UINT64  gVmxRootNmiCount;
+extern volatile UINT64  gVmxRootNmiLastRip;
+//
+// Per logical CPU: an NMI arrived while this CPU was in VMX root and has not
+// yet been delivered to its guest.  Written by VmxHostNmiHandler (assembly),
+// cleared by VmxDeliverPendingRootNmi in VmxExit.c.  One byte per CPU so an NMI
+// handler that interrupts another CPU's exit cannot touch the wrong slot.
+//
+extern volatile UINT8   gVmxRootNmiPending[SSE42HV_MAX_VCPU];
+#include <Protocol/MpService.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include "Vmx.h"
 
 ///
 /// C5 (v0.25.8): VMCS MSR-load/store list entry (SDM Vol 3C 26.4).
@@ -407,8 +419,25 @@ typedef struct {
   UINT64                GuestFsBase;         ///< shadow of IA32_FS_BASE
   UINT64                GuestGsBase;         ///< shadow of IA32_GS_BASE
   UINT64                GuestKernelGsBase;  ///< shadow of IA32_KERNEL_GS_BASE
-  UINT64                GuestTscAdjust;     ///< shadow of IA32_TSC_ADJUST
+  UINT64                GuestTscAdjust;     ///< shadow of IA32_TSC_ADJUST  //
+  // v33: IA32_TSC writes are honoured through VMX TSC offsetting instead of
+  // being dropped.  The guest's TSC is (host TSC + GuestTscOffset), which is
+  // exactly what the processor computes in non-root when
+  // PROC_USE_TSC_OFFSETTING is armed.  A WRMSR 0x10 to V sets
+  // GuestTscOffset = V - host TSC (the host TSC itself is never written); a
+  // WRMSR 0x3B to A adds (A - GuestTscAdjust) to it.  TscOffsettingArmed is
+  // FALSE on a CPU whose VMX refuses the control - then the writes are
+  // dropped and logged loudly instead of silently.
+  //
+  INT64                 GuestTscOffset;     ///< VMCS TSC_OFFSET for this vCPU
+  BOOLEAN               TscOffsettingArmed; ///< PROC_USE_TSC_OFFSETTING is on
   UINT64                GuestDebugCtl;      ///< shadow of IA32_DEBUGCTL
+  //
+  // v33 (P2.4): machine-check globals, shadowed consistently with MCG_CAP
+  // (which reads 0 banks).  See mInterceptMsrs in Msr.c.
+  //
+  UINT64                GuestMcgStatus;     ///< shadow of IA32_MCG_STATUS
+  UINT64                GuestMcgCtrl;       ///< shadow of IA32_MCG_CTRL
 
   BOOLEAN               ShadowPaging;      ///< guest believes CR0.PG=0
   UINT64                ShadowCr3;         ///< CR3 to install when it re-enables PG

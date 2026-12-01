@@ -516,10 +516,10 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
                                   //              benign on Wolfdale)
 
   //
-  //  MCG_CAP (read-only, sizes the MCE banks).  MCG_STATUS / MCG_CTRL
-  //  were REMOVED - see mInterceptMsrs (D10).
+  //  MCG_CAP / MCG_STATUS / MCG_CTRL are intercepted (v33/P2.4) so the three
+  //  machine-check globals are consistent: all shadowed, MCG_CAP reads 0 banks.
+  //  See mInterceptMsrs.
   //
-  MSR_IA32_MCG_CAP,               // 0x00000179
 
   //
   //  PERF_GLOBAL_CTRL / PERF_STATUS - the kernel writes PERF_GLOBAL_CTRL
@@ -584,9 +584,9 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
 //  The VMCS MSR-load lists carry IA32_EFER only (see VmxSetupVmcsControls);
 //  they do NOT restore these MSRs, which is why the write-through is required.
 //
-//  Read-only intercepted MSRs (FEATURE_CONTROL, MCG_STATUS) ignore
-//  writes; TSC/TSC_ADJUST writes are accepted into the shadow but never
-//  propagated to the host TSC (V9 fix).
+//  Read-only intercepted MSRs (FEATURE_CONTROL, MCG_CAP) ignore writes; the
+//  TSC/TSC_ADJUST writes are honoured through the VMX TSC offset (v33), not
+//  propagated to the host TSC.
 // ===========================================================================
 //
 typedef struct {
@@ -613,8 +613,20 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
   { MSR_IA32_XSS,               "XSS",               FALSE },  // V6: returns shadow (0)
   { MSR_IA32_BIOS_UPDT_TRIG,    "BIOS_UPDT_TRIG",    TRUE  }, // D8: discard guest ucode loads
   { MSR_IA32_FEATURE_CONTROL,   "FEATURE_CONTROL",   TRUE  }, // D7: guest cannot lock VMX
-  { MSR_IA32_MCG_STATUS,        "MCG_STATUS",        TRUE  }, // D10: hardware-owned
-  { MSR_IA32_MCG_CTRL,          "MCG_CTRL",          TRUE  }, // K5: read-only (host-owned)
+  //
+  // v33 (P2.4): the machine-check globals are now consistently SHADOWED.  The
+  // trio used to be split: MCG_CAP passed through to the host while
+  // MCG_STATUS/MCG_CTRL returned the host's values and discarded writes, so a
+  // guest that saw real MCA banks (MCG_CAP != 0) would write MCG_CTRL and read
+  // the old value back - an inconsistency real silicon cannot produce.  A
+  // virtual CPU that does not deliver #MC into the guest has no business
+  // advertising MCA banks anyway, so all three are shadowed and MCG_CAP reads 0
+  // ("present, zero banks"), which is what the Bochs rigs already reported (the
+  // MSR does not exist there and the pass-through #GP wrapper returned 0).
+  //
+  { MSR_IA32_MCG_CAP,           "MCG_CAP",           TRUE  }, // read-only: 0 banks
+  { MSR_IA32_MCG_STATUS,        "MCG_STATUS",        FALSE }, // software-writable shadow
+  { MSR_IA32_MCG_CTRL,          "MCG_CTRL",          FALSE }, // writable shadow
     { MSR_IA32_APIC_BASE,       "APIC_BASE",         FALSE }, // route through ApicSetBaseMsr: the x2APIC gate must be virtualised
   { MSR_IA32_ARCH_CAPABILITIES, "ARCH_CAPABILITIES", FALSE }, // virtual platform: ARCH_CAP_XAPIC_DISABLE after the OS handoff.  THE ONLY entry for this MSR - do not also list it in mEmulatedMsrs[]: this table is consulted first and would make that one dead.
   { MSR_IA32_XAPIC_DISABLE_STATUS, "XAPIC_DISABLE_STATUS", FALSE }, // virtual platform: LEGACY_XAPIC_DISABLED
@@ -726,7 +738,15 @@ MsrReadGuestShadow (
     *Value = AsmReadMsr64 (MSR_IA32_KERNEL_GS_BASE);
     Ctx->GuestKernelGsBase = *Value;
   }
-  else if (Msr == 0x10)                  { *Value = AsmReadTsc (); }   // TSC: read live
+  else if (Msr == 0x10)                  {
+    //
+    // v33 (P1.2): the guest's TSC is (host TSC + this vCPU's VMX TSC offset).
+    // The intercepted RDMSR must report exactly what RDTSC reports, so add the
+    // offset here too; before TSC offsetting was armed this was the live host
+    // TSC and the two agreed only because the offset was always 0.
+    //
+    *Value = AsmReadTsc () + (UINT64)Ctx->GuestTscOffset;
+  }
   else if (Msr == 0x3B)                  { *Value = Ctx->GuestTscAdjust; }
   else if (Msr == MSR_IA32_DEBUGCTL)     { *Value = Ctx->GuestDebugCtl; }
   else if (Msr == MSR_IA32_XSS)          { *Value = 0; }   // V6: no XSAVE state
@@ -735,15 +755,23 @@ MsrReadGuestShadow (
     // D7: return the host's real value (read-only for the guest).
     *Value = AsmReadMsr64 (MSR_IA32_FEATURE_CONTROL);
   }
+  else if (Msr == MSR_IA32_MCG_CAP) {
+    //
+    // v33 (P2.4): shadowed with the other machine-check globals.  A virtual
+    // CPU that never injects #MC into the guest reports zero MCA banks, so
+    // MCG_STATUS/MCG_CTRL (shadowed below) are the only machine-check state
+    // the guest ever sees, and the three cannot disagree.
+    //
+    *Value = 0;
+  }
   else if (Msr == MSR_IA32_MCG_STATUS) {
-    // D10: return the host's real MCG_STATUS (read-only, HW-owned).
-    *Value = AsmReadMsr64 (MSR_IA32_MCG_STATUS);
+    // v33 (P2.4): software-writable shadow (the #MC handler clears its bits).
+    *Value = Ctx->GuestMcgStatus;
   }
   else if (Msr == MSR_IA32_MCG_CTRL) {
-    // K5 (v0.25.10 fix): return the host's real MCG_CTRL (read-only,
-    // HW-owned).  The prior code returned GuestDebugCtl - a bug that
-    // echoed the DEBUGCTL shadow back from MCG_CTRL.
-    *Value = AsmReadMsr64 (MSR_IA32_MCG_CTRL);
+    // v33 (P2.4): writable shadow; the guest's MCE enable policy stays in the
+    // guest and never touches the host's machine-check control.
+    *Value = Ctx->GuestMcgCtrl;
   }
   else {
     return EFI_NOT_FOUND;
@@ -765,6 +793,16 @@ MsrIsCanonicalAddress (
 
   return (BOOLEAN)((Top == 0) || (Top == 0x1FFFFULL));
 }
+
+//
+// v33 (P1.2): bounded evidence for the TSC/TSC_ADJUST write paths.  These are
+// the counters the audit asks for: a serial capture must prove whether Windows
+// (HalpRestoreTsc) actually issues the WRMSR, and whether it was honoured.
+//
+STATIC UINT32  mTscWritesArmed;
+STATIC UINT32  mTscWritesDropped;
+STATIC UINT32  mTscAdjustWrites;
+STATIC UINT32  mTscAdjustWritesDropped;
 
 STATIC
 EFI_STATUS
@@ -897,20 +935,87 @@ MsrWriteGuestShadow (
   }
   else if (Msr == MSR_IA32_KERNEL_GS_BASE){ Ctx->GuestKernelGsBase = Value; AsmWriteMsr64 (Msr, Value); }
   else if (Msr == 0x10)                  {
-    // V9: IA32_TSC - do NOT propagate to the host TSC (that would
-    // desync the host across vCPUs).  Accept into a no-op; the guest's
-    // TSC read still sees the host TSC via the live read in
-    // MsrReadGuestShadow.  TSC offsetting (PROC_USE_TSC_OFFSETTING)
-    // would be the proper fix; for now the guest cannot actually move
-    // the TSC.
+    //
+    // v33 (P1.2): honour the guest's TSC write through the VMX TSC offset.
+    //
+    // The physical TSC belongs to the host and to every other vCPU, so it must
+    // never be written on a guest's behalf.  With PROC_USE_TSC_OFFSETTING armed
+    // the processor computes the guest's RDTSC as (physical TSC + TSC_OFFSET),
+    // so setting
+    //     TSC_OFFSET = Value - host TSC
+    // makes the guest observe exactly the value it wrote, with the host TSC
+    // untouched.  Before v33 this WRMSR was silently discarded, which left the
+    // per-CPU skew Windows' HalpRestoreTsc exists to remove: a TSC that goes
+    // backwards across a resume is CLOCK_WATCHDOG_TIMEOUT or a timing assert.
+    //
+    // Hardware also folds the change into IA32_TSC_ADJUST (Bochs
+    // set_TSC(): tsc_adjust += newval - get_TSC()), so the guest's later
+    // RDMSR 0x3B sees the accumulated adjustment; model that in the shadow.
+    //
+    UINT64  Now        = AsmReadTsc ();
+    UINT64  OldGuestTsc = Now + (UINT64)Ctx->GuestTscOffset;
+
+    Ctx->GuestTscAdjust += Value - OldGuestTsc;
+    if (Ctx->TscOffsettingArmed) {
+      Ctx->GuestTscOffset = (INT64)(Value - Now);
+      (VOID)VmxWrite (VMCS_CTRL_TSC_OFFSET, (UINTN)Ctx->GuestTscOffset);
+      mTscWritesArmed++;
+      if ((mTscWritesArmed <= 8) || ((mTscWritesArmed & 0xFFF) == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] WRMSR TSC <- 0x%lx on cpu%lu: TSC_OFFSET=0x%lx "
+                "(adjust=0x%lx, %lu write(s) honoured)\n",
+                Value, (UINT64)CpuIndex, (UINT64)Ctx->GuestTscOffset,
+                Ctx->GuestTscAdjust, (UINT64)mTscWritesArmed));
+      }
+    } else {
+      mTscWritesDropped++;
+      if ((mTscWritesDropped <= 8) || ((mTscWritesDropped & 0xFFF) == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] WRMSR TSC <- 0x%lx on cpu%lu DROPPED (TSC offsetting "
+                "not armed; the guest's clock will diverge - %lu dropped)\n",
+                Value, (UINT64)CpuIndex, (UINT64)mTscWritesDropped));
+      }
+    }
   }
-  else if (Msr == 0x3B)                  { Ctx->GuestTscAdjust = Value; }
+  else if (Msr == 0x3B)                  {
+    //
+    // v33 (P1.2): TSC_ADJUST changes the guest's view of the TSC by the delta,
+    // so it composes with the offset exactly as it composes with the physical
+    // TSC on real hardware: the new adjustment contributes to the same
+    // (host TSC + offset) sum RDTSC returns.
+    //
+    UINT64  Delta = Value - Ctx->GuestTscAdjust;
+
+    Ctx->GuestTscAdjust = Value;
+    if (Ctx->TscOffsettingArmed) {
+      Ctx->GuestTscOffset = (INT64)((UINT64)Ctx->GuestTscOffset + Delta);
+      (VOID)VmxWrite (VMCS_CTRL_TSC_OFFSET, (UINTN)Ctx->GuestTscOffset);
+      mTscAdjustWrites++;
+      if ((mTscAdjustWrites <= 8) || ((mTscAdjustWrites & 0xFFF) == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] WRMSR TSC_ADJUST <- 0x%lx on cpu%lu: delta=0x%lx "
+                "TSC_OFFSET=0x%lx (%lu write(s) honoured)\n",
+                Value, (UINT64)CpuIndex, Delta,
+                (UINT64)Ctx->GuestTscOffset, (UINT64)mTscAdjustWrites));
+      }
+    } else {
+      mTscAdjustWritesDropped++;
+      if ((mTscAdjustWritesDropped <= 8) ||
+          ((mTscAdjustWritesDropped & 0xFFF) == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] WRMSR TSC_ADJUST <- 0x%lx on cpu%lu accepted into the "
+                "shadow but NOT applied (TSC offsetting not armed; %lu write(s))\n",
+                Value, (UINT64)CpuIndex, (UINT64)mTscAdjustWritesDropped));
+      }
+    }
+  }
   else if (Msr == MSR_IA32_DEBUGCTL)     { Ctx->GuestDebugCtl = Value; }
   else if (Msr == MSR_IA32_XSS)          { /* V6: no XSAVE - discard */ }
   else if (Msr == MSR_IA32_BIOS_UPDT_TRIG){ /* D8: discard guest ucode load */ }
   else if (Msr == MSR_IA32_FEATURE_CONTROL){ /* D7: read-only - discard */ }
-  else if (Msr == MSR_IA32_MCG_STATUS)   { /* D10: read-only - discard */ }
-  else if (Msr == MSR_IA32_MCG_CTRL)     { /* K5: read-only (host-owned) - discard */ }
+  else if (Msr == MSR_IA32_MCG_CAP)      { /* v33: read-only - discard */ }
+  else if (Msr == MSR_IA32_MCG_STATUS)   { Ctx->GuestMcgStatus = Value; }
+  else if (Msr == MSR_IA32_MCG_CTRL)     { Ctx->GuestMcgCtrl = Value; }
   else {
     return EFI_NOT_FOUND;
   }

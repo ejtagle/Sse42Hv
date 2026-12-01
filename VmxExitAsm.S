@@ -56,6 +56,7 @@ ASM_GLOBAL ASM_PFX(gVmxHostGdtr)
 ASM_GLOBAL ASM_PFX(gVmxHostIdtr)
 ASM_GLOBAL ASM_PFX(gVmxRootNmiCount)
 ASM_GLOBAL ASM_PFX(gVmxRootNmiLastRip)
+ASM_GLOBAL ASM_PFX(gVmxRootNmiPending)
 ASM_GLOBAL ASM_PFX(gVmxHaltPost)          # V23-2: POST code for the halt sink
 ASM_GLOBAL ASM_PFX(mMsrWriteGpFault)      # V31/C-3: per-CPU pass-through WRMSR #GP flag
 
@@ -671,29 +672,79 @@ ASM_PFX(VmxHostGpHandler):
 #
 # No NMI source exists on the Bochs rigs (the guest itself logs "NMI not
 # connected to LINT 1!"), but on real hardware a perf/NMI watchdog, a platform
-# hardware-error/watchdog NMI or a guest-injected NMI (ICR delivery mode 4) can
-# land in root.  This handler records the event and returns:
+# hardware-error/watchdog NMI, a guest-injected NMI (ICR delivery mode 4) or the
+# firmware's LINT1-NMI routing of SMM/ME/IOCHK can land in root.  Dropping such
+# an event loses a WHEA hardware-error report (NMI-class bugcheck / hung NMI
+# handler), so v33 FORWARDS it:
 #
-#   * it modifies only gVmxRootNmiCount / gVmxRootNmiLastRip - no stack switch,
-#     no C call, no DEBUG - so it is safe at any interrupted instruction,
-#     including in the middle of the exit trampoline's spill/restore code;
-#   * it preserves every GPR and RFLAGS (push/pop around the record);
-#   * it deliberately does NOT forward the NMI to the guest.  There may be no
-#     guest to forward to, and a guest-bound NMI lost in a root window is one
-#     lost watchdog tick, whereas halting the hypervisor is a dead machine.
+#   * the handler only records the event - gVmxRootNmiCount,
+#     gVmxRootNmiLastRip and this CPU's gVmxRootNmiPending[] byte.  No stack
+#     switch, no C call, no DEBUG, so it is safe at any interrupted
+#     instruction, including in the middle of the exit trampoline's
+#     spill/restore code;
+#   * every GPR it touches (RAX/RBX/RCX/RDX, because CPUID resolves the CPU
+#     index) and RFLAGS are saved/restored, so the interrupted code - including
+#     the trampoline between its spill and VMRESUME - sees no change;
+#   * VmxExitDispatch calls VmxDeliverPendingRootNmi() before the next VM
+#     entry: if the guest is not NMI-blocked the NMI is injected through
+#     VM-entry interruption information (type 2).  If it is blocked (or the
+#     exit already injected a different event, or the guest is in VM86) the
+#     flag stays set and the next exit retries - the event is never dropped.
 #
 # Stack on entry (64-bit interrupt gate, no error code, same privilege level):
 #   [RSP+0x00] saved RIP   [RSP+0x08] saved CS   [RSP+0x10] RFLAGS
 #   [RSP+0x18] saved RSP   [RSP+0x20] saved SS
-# We push RAX and RFLAGS, so the saved RIP is then at [RSP+0x10].
+# We push RAX, RBX, RCX, RDX and RFLAGS (40 bytes), so the saved RIP is then at
+# [RSP+0x28].
 ASM_GLOBAL ASM_PFX(VmxHostNmiHandler)
 ASM_PFX(VmxHostNmiHandler):
     pushq   %rax
+    pushq   %rbx
+    pushq   %rcx
+    pushq   %rdx
     pushfq
     lock incq ASM_PFX(gVmxRootNmiCount)(%rip)
-    movq    0x10(%rsp), %rax
+    movq    0x28(%rsp), %rax
     movq    %rax, ASM_PFX(gVmxRootNmiLastRip)(%rip)
+    #
+    # Resolve this CPU's logical index with the same CPUID + table scheme the
+    # exit trampoline uses (CPUID leaf 0xB when CPUID.1:ECX[21] says x2APIC is
+    # enumerated, else CPUID(1).EBX[31:24]).  Unknown/out-of-range CPU: leave
+    # the event counted but unflagged - there is no guest slot to deliver it
+    # to, and the count keeps it visible.
+    #
+    movl    $0x1, %eax
+    cpuid
+    bt      $21, %ecx
+    jnc     .Lnmi_fallback
+    movl    $0xB, %eax
+    movl    $0x1, %ecx
+    cpuid
+    movl    %edx, %eax
+    cmpl    $0x100, %eax
+    jae     .Lnmi_done
+    jmp     .Lnmi_lookup
+.Lnmi_fallback:
+    movl    $0x1, %eax
+    cpuid
+    movl    %ebx, %eax
+    shrl    $24, %eax
+    cmpl    $0x100, %eax
+    jae     .Lnmi_done
+.Lnmi_lookup:
+    movabs  $ASM_PFX(mApicIdToCpuIndex), %rdx
+    movzbl  (%rdx,%rax), %eax
+    cmpb    $0xFF, %al
+    je      .Lnmi_done
+    cmpb    $64, %al
+    jae     .Lnmi_done
+    movabs  $ASM_PFX(gVmxRootNmiPending), %rdx
+    movb    $1, (%rdx,%rax)
+.Lnmi_done:
     popfq
+    popq    %rdx
+    popq    %rcx
+    popq    %rbx
     popq    %rax
     iretq
 

@@ -105,8 +105,21 @@
 #define VMCS_ADDR_EXIT_MSR_LOAD             VMCS_FIELD(VMX_TYPE_CONTROL, 4, VMX_ACCESS_FULL, VMX_WIDTH_64)
 #define VMCS_ADDR_ENTRY_MSR_LOAD            VMCS_FIELD(VMX_TYPE_CONTROL, 5, VMX_ACCESS_FULL, VMX_WIDTH_64)
 #define VMCS_EXEC_VMCS_PTR                  VMCS_FIELD(VMX_TYPE_CONTROL, 6, VMX_ACCESS_FULL, VMX_WIDTH_64)
+//
+// v33 (P1.2): the TSC offset.  A 64-bit control field, index 8 (SDM App. H:
+// 0x2010).  When PROC_USE_TSC_OFFSETTING is armed, RDTSC/RDTSCP in non-root
+// return (physical TSC + TSC_OFFSET), which is how a guest WRMSR to IA32_TSC
+// is honoured without ever writing the host TSC.
+//
+#define VMCS_CTRL_TSC_OFFSET                0x00002010
 #define VMCS_EXEC_EPT_POINTER               0x0000201A   // SDM: 64-bit control, index 13
-#define VMCS_GUEST_BNDCFGS                  VMCS_FIELD(VMX_TYPE_CONTROL, 8, VMX_ACCESS_FULL, VMX_WIDTH_64)
+//
+// 64-bit guest-state, index 8 (SDM App. H: 0x2812).  The old
+// VMCS_FIELD(control, 8, ...) form encoded 0x2810, i.e. GUEST_PDPTR3 - a
+// different field entirely.  Nothing referenced it, so this is a latent trap
+// for the next user, not a live defect.
+//
+#define VMCS_GUEST_BNDCFGS                  0x00002812
 
 //
 // 64-bit read-only  (SDM H.3)
@@ -138,6 +151,13 @@
 // ---------------------------------------------------------------------------
 #define VMCS_CTRL_PIN                       VMCS_FIELD(VMX_TYPE_CONTROL, 0, VMX_ACCESS_FULL, VMX_WIDTH_32)
 #define VMCS_CTRL_PROCESSOR                 VMCS_FIELD(VMX_TYPE_CONTROL, 1, VMX_ACCESS_FULL, VMX_WIDTH_32)
+//
+// VM-exit controls.  Encoding verified (v33): 32-bit control field, index 6 ->
+// (2 << 13) | (6 << 1) = 0x400C, which is the SDM's VM-exit control field.
+// The short name "EX" is historical; it is NOT the secondary processor-based
+// controls (those are VMCS_CTRL_SECONDARY_PROCESSOR = index 15 = 0x401E, and
+// are never activated by this driver).
+//
 #define VMCS_CTRL_EX                        VMCS_FIELD(VMX_TYPE_CONTROL, 6, VMX_ACCESS_FULL, VMX_WIDTH_32)
 #define VMCS_CTRL_ENTRY                     VMCS_FIELD(VMX_TYPE_CONTROL, 9, VMX_ACCESS_FULL, VMX_WIDTH_32)
 #define VMCS_CTRL_EXCEPTION_BITMAP          VMCS_FIELD(VMX_TYPE_CONTROL, 2, VMX_ACCESS_FULL, VMX_WIDTH_32)
@@ -314,10 +334,15 @@ typedef enum {
   VmxExitReasonEptMisconfig       = 49,
   VmxExitReasonInvept             = 50,
   VmxExitReasonRdtscp            = 51,
-  VmxExitReasonVmxEptVpidPreempt  = 52,
+  //
+  // v33 (P2.6): exit reason 52 is the VMX-preemption timer.  The enum used to
+  // carry a second name (VmxExitReasonVmxEptVpidPreempt) for the same value;
+  // there is no such architectural exit reason, and a duplicate enumerator
+  // invites a switch that "handles 52" in two ways.  One value, one name.
+  //
+  VmxExitReasonPreemptionTimer   = 52,
   VmxExitReasonInvvpid           = 53,
   VmxExitReasonWbinvd            = 54,
-  VmxExitReasonPreemptionTimer = 52,
   VmxExitReasonXsetbv           = 55,
   VmxExitReasonApicWrite         = 56,
 } VMX_EXIT_REASON;
