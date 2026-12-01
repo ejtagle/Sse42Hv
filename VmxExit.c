@@ -525,6 +525,7 @@ STATIC UINT32  mVm86IntrDeliveries;
 STATIC UINT32  mVm86StringIoCount;
 STATIC UINT32  mVm86MsrUnhandled;
 STATIC UINT32  mApCrAccessLogged;
+STATIC UINT32  mCrAccessLogged;
 
 //
 // A20-clear diagnostic (bounded: first occurrence per mechanism only).
@@ -7226,6 +7227,38 @@ HandleCrAccess (
     UINTN   SpCpu  = VmxGetCurrentCpuIndex ();
     BOOLEAN Shadow = SSE42HV_SHADOW_PAGING && SpCpu < SSE42HV_MAX_VCPU &&
                      gVmxContext[SpCpu].ShadowPaging;
+    //
+    // CR3 read/write trace (bounded).  The audit question this answers is
+    // whether a guest `mov reg, cr3` ever returns something other than what the
+    // VMCS holds (a stale shadow) - the "KSPECIAL.Cr3 reads 0x1AD000" lead.
+    // First 8 of each direction in full, then every 4096th, so it stays
+    // bounded on a 700 s boot that switches CR3 tens of thousands of times.
+    //
+    mCrAccessLogged++;
+    if (mCrAccessLogged <= 8 || (mCrAccessLogged % 4096) == 0) {
+      UINTN  LiveNow = 0;
+      (VOID)VmxRead (VMCS_GUEST_CR3, &LiveNow);
+      if (AccessType == 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CR3w #%u cpu%lu rip=0x%lx reg=%lu new=0x%lx "
+                "liveBefore=0x%lx shadowPaging=%u shadowCr3=0x%lx\n",
+                (UINT32)mCrAccessLogged, (UINT64)SpCpu,
+                (UINT64)gGuestCurrent->OrigRip, (UINT64)SrcReg,
+                (UINT64)X86GetGpr64 ((X86_GPR)SrcReg), (UINT64)LiveNow,
+                (UINT32)(Shadow ? 1 : 0),
+                (UINT64)((SpCpu < SSE42HV_MAX_VCPU) ? gVmxContext[SpCpu].ShadowCr3 : 0)));
+      } else {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CR3r #%u cpu%lu rip=0x%lx reg=%lu live=0x%lx "
+                "shadowPaging=%u shadowCr3=0x%lx -> returned=0x%lx\n",
+                (UINT32)mCrAccessLogged, (UINT64)SpCpu,
+                (UINT64)gGuestCurrent->OrigRip, (UINT64)SrcReg,
+                (UINT64)LiveNow, (UINT32)(Shadow ? 1 : 0),
+                (UINT64)((SpCpu < SSE42HV_MAX_VCPU) ? gVmxContext[SpCpu].ShadowCr3 : 0),
+                (UINT64)((Shadow && SpCpu < SSE42HV_MAX_VCPU)
+                           ? gVmxContext[SpCpu].ShadowCr3 : LiveNow)));
+      }
+    }
     if (AccessType == 0) {
       UINTN  NewCr3 = (UINTN)X86GetGpr64 ((X86_GPR)SrcReg);
       if (Shadow) {
@@ -8431,6 +8464,194 @@ VmxEntryFailureField (
   return 7;
 }
 
+//------------------------------------------------------------------------------
+// 0xD1 flight recorder.
+//
+// WHY THIS EXISTS (evidence chain, see symbols\kd\D1_VERDICT.txt):
+//   * The 0xD1 record's p2/p3 are the guest's R8/R9 as seen at KeBugCheckEx
+//     entry: nt+0x487CCA/0x487CCF spill r8/r9 into the home space and
+//     nt+0x487DB3..0x487DBD reload them for KeBugCheck2, which fills
+//     KiBugCheckData[2]/[3].
+//   * MiLogBadMapper sets exactly those two registers four instructions
+//     earlier (nt+0x294520 `movzx r8d, al`, nt+0x29452E `mov r9d, 1`) and
+//     neither instruction can cause a VM exit, so on a correct hypervisor the
+//     record MUST read p2 = (CR8 & 0xF) <= 15 and p3 = 1.
+//   * It reads p2 = 0xFF instead, which is not a value any CR8 read can
+//     produce: the rig's CPU model returns `(APIC.TPR >> 4) & 0xF`
+//     (edkenv\Bochs\bochs\cpu\crregs.cc, BX_CPU_C::get_cr8).
+// So a guest GPR (R8, and R9 too) was changed by the hypervisor itself.
+//
+// The recorder keeps the last SSE42HV_FLIGHT_DEPTH exits per CPU - reason,
+// RIP and the guest GPRs the trampoline spilled - and dumps that history when
+// something points at the bugcheck: an I/O exit (the blue-screen banner is
+// printed to COM1 with port I/O and the boot itself performs almost none), a
+// CR8 access, or a mismatch between the slot the trampoline spilled into and
+// the slot the C side resolves for register writes.  Every dump is bounded, so
+// the log cannot run away.
+//------------------------------------------------------------------------------
+#define SSE42HV_FLIGHT_DEPTH   32
+#define SSE42HV_FLIGHT_DUMPS   6
+
+typedef struct {
+  UINT32  Reason;
+  UINT32  Reserved;
+  UINT64  Rip;
+  UINT64  Rax;
+  UINT64  Rcx;
+  UINT64  Rdx;
+  UINT64  Rdi;
+  UINT64  R8;
+  UINT64  R9;
+} SSE42HV_FLIGHT_REC;
+
+STATIC SSE42HV_FLIGHT_REC  mFlight[SSE42HV_MAX_VCPU][SSE42HV_FLIGHT_DEPTH];
+STATIC UINT32              mFlightNext[SSE42HV_MAX_VCPU];
+STATIC UINT32              mFlightDumps[SSE42HV_MAX_VCPU];
+STATIC UINT32              mFlightMismatch;
+STATIC UINT32              mCr8AccessSeen;
+
+//
+// Slot the asm trampoline spilled this exit into.  Set at dispatch entry from
+// the pointer the trampoline passed (that is exactly the structure it will
+// restore from), so a divergence from VmxGetCurrentGuestState() is a real
+// gGuest/gGuestCurrent mix-up: the C handlers would edit a different slot than
+// the one that becomes the guest's registers.
+//
+STATIC GUEST_CPU_STATE     *mInFlightGuest[SSE42HV_MAX_VCPU];
+
+STATIC
+VOID
+VmxFlightDump (
+  IN UINTN   CpuIndex,
+  IN UINT16  Basic,
+  IN CONST CHAR8  *Why
+  )
+{
+  UINT32  Count;
+  UINT32  Start;
+  UINT32  i;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU || mFlightDumps[CpuIndex] >= SSE42HV_FLIGHT_DUMPS) {
+    return;
+  }
+  mFlightDumps[CpuIndex]++;
+  Count = mFlightNext[CpuIndex];
+  if (Count > SSE42HV_FLIGHT_DEPTH) {
+    Count = SSE42HV_FLIGHT_DEPTH;
+  }
+  Start = (mFlightNext[CpuIndex] + SSE42HV_FLIGHT_DEPTH - Count) % SSE42HV_FLIGHT_DEPTH;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] FLIGHT dump cpu%lu why=%a exit#%u reason=%u "
+          "(oldest first; r8/r9 are the guest's values at that exit)\n",
+          (UINT64)CpuIndex, Why, (UINT32)mFlightDumps[CpuIndex], (UINT32)Basic));
+  for (i = 0; i < Count; i++) {
+    SSE42HV_FLIGHT_REC  *R = &mFlight[CpuIndex][(Start + i) % SSE42HV_FLIGHT_DEPTH];
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv]   F%02u r=%u rip=0x%lx rax=0x%lx rcx=0x%lx rdx=0x%lx "
+            "rdi=0x%lx r8=0x%lx r9=0x%lx\n",
+            (UINT64)i, (UINT32)R->Reason, R->Rip, R->Rax, R->Rcx, R->Rdx,
+            R->Rdi, R->R8, R->R9));
+  }
+}
+
+STATIC
+VOID
+VmxFlightRecord (
+  IN UINTN   CpuIndex,
+  IN UINT16  Basic,
+  IN GUEST_CPU_STATE  *Guest
+  )
+{
+  SSE42HV_FLIGHT_REC  *R;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  R = &mFlight[CpuIndex][mFlightNext[CpuIndex] % SSE42HV_FLIGHT_DEPTH];
+  R->Reason  = (UINT32)Basic;
+  R->Reserved = 0;
+  R->Rip     = Guest->OrigRip;
+  R->Rax     = Guest->Rax;
+  R->Rcx     = Guest->Rcx;
+  R->Rdx     = Guest->Rdx;
+  R->Rdi     = Guest->Rdi;
+  R->R8      = Guest->R8;
+  R->R9      = Guest->R9;
+  mFlightNext[CpuIndex]++;
+}
+
+//
+// Called once per exit, after the reason is known.  Bounded diagnostics only.
+//
+STATIC
+VOID
+VmxFlightProbe (
+  IN UINTN   CpuIndex,
+  IN UINT16  Basic,
+  IN GUEST_CPU_STATE  *Guest
+  )
+{
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+
+  //
+  // The C-side resolution of "this CPU's guest state" must be the same slot the
+  // trampoline just spilled into and will restore from.  If it is not, every
+  // handler that writes a guest register (X86SetGpr64 - CPUID, POPCNT, CRC32,
+  // CR reads ...) edits one structure while the guest resumes from another.
+  // Report the first few and every 4096th after that, so a per-exit divergence
+  // cannot flood the log.
+  //
+  if (mInFlightGuest[CpuIndex] == Guest) {
+    GUEST_CPU_STATE  *Resolved = gGuestCurrent;
+
+    if (Resolved != Guest) {
+      mFlightMismatch++;
+      if (mFlightMismatch <= 8 || (mFlightMismatch % 4096) == 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] GPR SLOT MISMATCH #%u cpu%lu: trampoline slot=0x%lx "
+                "resolved=0x%lx (delta=0x%lx) rip=0x%lx reason=%u - handler "
+                "register writes go to the WRONG slot\n",
+                (UINT32)mFlightMismatch, (UINT64)CpuIndex,
+                (UINT64)(UINTN)Guest, (UINT64)(UINTN)Resolved,
+                (UINT64)((UINTN)Resolved - (UINTN)Guest),
+                Guest->OrigRip, (UINT32)Basic));
+        VmxFlightDump (CpuIndex, Basic, "slot-mismatch");
+      }
+    }
+  }
+
+  //
+  // I/O exits are the blue-screen banner's serial output (and near-zero
+  // otherwise once Windows is up): dump the history that leads into it.  A
+  // CR8 access is likewise a bugcheck-path marker and must never be silent.
+  //
+  if (Basic == VmxExitReasonIoInstruction && mFlightNext[CpuIndex] > 20000) {
+    //
+    // The 20000-exit gate keeps the firmware's early port I/O from spending the
+    // dump budget: the dumps are reserved for post-boot console traffic, which
+    // is where the blue-screen banner appears.  On the instrumented 0xD1 boot
+    // the whole firmware + guest bring-up produced three I/O exits in 292000
+    // VM exits, so this gate does not lose the event it is aimed at.
+    //
+    VmxFlightDump (CpuIndex, Basic, "io-exit(bugcheck-banner)");
+  } else if (Basic == VmxExitReasonControlRegister) {
+    UINTN  Qual = 0;
+    if (VmxRead (VMCS_EXIT_QUALIFICATION, &Qual) == EFI_SUCCESS &&
+        (Qual & 0xF) == 8) {
+      mCr8AccessSeen++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CR8 EXIT #%u cpu%lu qual=0x%lx rip=0x%lx rax=0x%lx "
+              "r8=0x%lx r9=0x%lx (CR8 exiting is not armed - this line means "
+              "something changed)\n",
+              (UINT32)mCr8AccessSeen, (UINT64)CpuIndex, Qual, Guest->OrigRip,
+              Guest->Rax, Guest->R8, Guest->R9));
+      VmxFlightDump (CpuIndex, Basic, "cr8-access");
+    }
+  }
+}
+
 //
 // Main entry.  Called from the asm trampoline.
 //
@@ -8450,10 +8671,20 @@ VmxExitDispatch (
   }
 
   {
-    UINTN CpuIndex = VmxGetCurrentCpuIndex ();
+    UINTN  SlotIdx;
+    UINTN  CpuIndex = VmxGetCurrentCpuIndex ();
     if (CpuIndex >= SSE42HV_MAX_VCPU) {
       VmxFatalSink (0xE2, 1, 0);
       return ExitActionHalt;
+    }
+    //
+    // Publish the trampoline's slot for this CPU.  Derived from the pointer
+    // itself (never from CPUID), so it is exact even if the APIC map and the
+    // VMCS CPU index have drifted apart.
+    //
+    SlotIdx = ((UINTN)Guest - (UINTN)&gGuest[0]) / sizeof (GUEST_CPU_STATE);
+    if (SlotIdx < SSE42HV_MAX_VCPU) {
+      mInFlightGuest[SlotIdx] = Guest;
     }
     // CR2 still contains the guest's architectural value at VM-exit.
     mGuestCr2PerCpu[CpuIndex] = AsmReadCr2 ();
@@ -8492,6 +8723,8 @@ VmxExitDispatch (
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
+  VmxFlightRecord (VmxExitCpuIndex (), Basic, Guest);
+  VmxFlightProbe (VmxExitCpuIndex (), Basic, Guest);
 
   //
   // V24-2: the "just launched by a SIPI out of WAIT_FOR_SIPI" window closes on
@@ -9042,6 +9275,12 @@ VmxExitDispatch (
     //
     mPrevExitReason[VmxExitCpuIndex ()] = (UINT32)Basic;
     XsaveGuestFpuRestore ();
+    {
+      UINTN  ClearIdx = ((UINTN)Guest - (UINTN)&gGuest[0]) / sizeof (GUEST_CPU_STATE);
+      if (ClearIdx < SSE42HV_MAX_VCPU && mInFlightGuest[ClearIdx] == Guest) {
+        mInFlightGuest[ClearIdx] = NULL;
+      }
+    }
     return Action;
   }
 }

@@ -634,9 +634,50 @@ MsrReadGuestShadow (
   else if (Msr == MSR_IA32_SYSENTER_CS)  { *Value = Ctx->GuestSysenterCs; }
   else if (Msr == MSR_IA32_SYSENTER_ESP) { *Value = Ctx->GuestSysenterEsp; }
   else if (Msr == MSR_IA32_SYSENTER_EIP) { *Value = Ctx->GuestSysenterEip; }
-  else if (Msr == MSR_IA32_FS_BASE)      { *Value = Ctx->GuestFsBase; }
-  else if (Msr == MSR_IA32_GS_BASE)      { *Value = Ctx->GuestGsBase; }
-  else if (Msr == MSR_IA32_KERNEL_GS_BASE){ *Value = Ctx->GuestKernelGsBase; }
+  //
+  // FS_BASE / GS_BASE / KERNEL_GS_BASE must report the guest's LIVE base, not
+  // the software shadow.  The shadow is only refreshed by our WRMSR handler,
+  // while the architectural base also moves without any VM exit:
+  //
+  //   * SWAPGS exchanges the guest's GS base with IA32_KERNEL_GS_BASE.  That
+  //     MSR is not part of the VMCS guest-state area, so the swap writes
+  //     straight through to the real MSR - the shadow is stale the moment
+  //     Windows executes its first SWAPGS (syscall/interrupt/exception entry).
+  //   * `mov %fs/%gs, r/m` reloads the base from the descriptor and `wrfsbase`/
+  //     `wrgsbase` change it directly; both update the VMCS guest state and
+  //     neither reaches the shadow.
+  //
+  // So read the architectural state: VMCS_GUEST_FS_BASE / VMCS_GUEST_GS_BASE
+  // for the two segment bases (VMX keeps those current), and the real
+  // IA32_KERNEL_GS_BASE MSR for the kernel GS base (where SWAPGS leaves it -
+  // the guest and the host share that one MSR, and root mode never touches it;
+  // root-mode per-CPU addressing uses HOST_GS_BASE, i.e. IA32_GS_BASE).
+  //
+  // The shadows stay as the fallback: a VMREAD of a base field can fail on a
+  // CPU that does not implement the field, and returning a stale value is still
+  // better than failing an RDMSR the guest is entitled to.
+  //
+  else if (Msr == MSR_IA32_FS_BASE) {
+    *Value = Ctx->GuestFsBase;
+    if (VmxRead (VMCS_GUEST_FS_BASE, Value) == EFI_SUCCESS) {
+      Ctx->GuestFsBase = *Value;
+    }
+  }
+  else if (Msr == MSR_IA32_GS_BASE) {
+    *Value = Ctx->GuestGsBase;
+    if (VmxRead (VMCS_GUEST_GS_BASE, Value) == EFI_SUCCESS) {
+      Ctx->GuestGsBase = *Value;
+    }
+  }
+  else if (Msr == MSR_IA32_KERNEL_GS_BASE) {
+    //
+    // The real MSR holds the guest's kernel GS base: SWAPGS moved it there and
+    // an intercepted WRMSR wrote it there too.  Do not cache it - a cached copy
+    // cannot see a SWAPGS.
+    //
+    *Value = AsmReadMsr64 (MSR_IA32_KERNEL_GS_BASE);
+    Ctx->GuestKernelGsBase = *Value;
+  }
   else if (Msr == 0x10)                  { *Value = AsmReadTsc (); }   // TSC: read live
   else if (Msr == 0x3B)                  { *Value = Ctx->GuestTscAdjust; }
   else if (Msr == MSR_IA32_DEBUGCTL)     { *Value = Ctx->GuestDebugCtl; }
