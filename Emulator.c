@@ -98,11 +98,27 @@ STATIC_ASSERT (SSE42HV_MAX_VCPU == SSE42HV_MAX_VCPU_EMITOR,
   "Emulator.h's SSE42HV_MAX_VCPU_EMITOR must match Internal.h's SSE42HV_MAX_VCPU");
 
 //
+// Architectural maximum instruction length (SDM Vol. 2A, 2.3.11: "the
+// processor limits the instruction length to 15 bytes").  A 16th byte is
+// fetched as zero padding so the decoder can always read one byte past the
+// longest legal instruction; Decode() rejects anything longer.
+//
+#define X86_MAX_INSN_LEN     15
+#define X86_INSN_FETCH_LEN   (X86_MAX_INSN_LEN + 1)
+
+//
 // Private per-vCPU instruction decode buffer.  EmulatorEmulate() fills it
 // through the guest page-table walker; it is never populated by a raw
 // VMX-root dereference of guest RIP.
 //
-STATIC UINT8  mInsnPerCpu[SSE42HV_MAX_VCPU + 1][16];
+// The buffer is larger than the architectural maximum so that the decoder can
+// consume a legal-but-pathological encoding (up to 14 redundant legacy
+// prefixes followed by a three-byte opcode map, ModR/M, SIB, displacement and
+// immediate) without reading past the base of the scratch area.  Decode()
+// enforces the 15-byte architectural limit on the result.  Only the first
+// X86_INSN_FETCH_LEN bytes are ever imported from the guest/page walker.
+//
+STATIC UINT8  mInsnPerCpu[SSE42HV_MAX_VCPU + 1][32];
 
 STATIC
 UINTN
@@ -870,18 +886,29 @@ Decode (
   Rex = 0;
 
   //
-  // Legacy prefixes.  We allow up to 4 in any order.  The SDM says
-  // only one segment override takes effect; if multiple are present,
-  // the last one wins - so we simply overwrite Legacy.Segment each
-  // time one is seen.  The address-size override (0x67) is recorded
-  // for completeness; in long mode it switches ModR/M address
-  // computation between 32-bit and 64-bit effective addresses, which
-  // for our identity-mapped (guest-physical == host-physical) setup
-  // only matters for the upper-32-bit truncation of the final
-  // address - handled in DecodeMemOperand by masking to 32 bits when
-  // HasAddrSize67 is set.
+  // Legacy prefixes.  x86-64 permits any number of legacy prefixes as long as
+  // the whole instruction fits in 15 bytes, and redundant/repeated prefixes
+  // are legal (they simply re-assert the same attribute).  The bound below is
+  // therefore the architectural one, not an arbitrary 4: up to 14 prefix bytes,
+  // which leaves at least one byte for the opcode.  The previous 4-prefix cap
+  // mis-parsed a legal 5-prefix encoding of an emulated instruction (the fifth
+  // prefix was consumed as the opcode), so it fell through to the #UD
+  // reinjection and the guest saw #UD on an instruction real hardware executes
+  // (V30-E).
   //
-  for (UINTN i = 0; i < 4 && *p != 0; i++) {
+  // A 0x00 byte is not a prefix; it stops the loop like any other non-prefix
+  // byte (the old `*p != 0` test was redundant with the default branch).
+  //
+  // The SDM says only one segment override takes effect; if multiple are
+  // present, the last one wins - so we simply overwrite Legacy.Segment each
+  // time one is seen.  The address-size override (0x67) is recorded for
+  // completeness; in long mode it switches ModR/M address computation between
+  // 32-bit and 64-bit effective addresses, which for our identity-mapped
+  // (guest-physical == host-physical) setup only matters for the upper-32-bit
+  // truncation of the final address - handled in DecodeMemOperand by masking
+  // to 32 bits when HasAddrSize67 is set.
+  //
+  for (UINTN i = 0; i < X86_MAX_INSN_LEN - 1; i++) {
     switch (*p) {
       case 0x66: Out->Legacy.Has66 = TRUE; p++; continue;
       case 0xF2: Out->Legacy.HasF2 = TRUE; p++; continue;
@@ -1026,6 +1053,20 @@ Decode (
   }
 
   Out->Length = (UINT8)(p - mInsn);
+
+  //
+  // Architectural instruction-length limit (V30-E).  The prefix loop and the
+  // fixed-size scratch buffer make an overlong decode memory-safe, but an
+  // encoding longer than 15 bytes is not an instruction: real hardware raises
+  // #GP(0) once the length passes 15, and returning EFI_UNSUPPORTED here makes
+  // the #UD path reinject a fault instead of emulating a phantom instruction.
+  // (That fault vector is #UD in this driver; the architectural #GP for an
+  // overlong encoding is a separate, pre-existing imprecision of the #UD
+  // dispatcher and is not made worse by this check.)
+  //
+  if (Out->Length > X86_MAX_INSN_LEN) {
+    return EFI_UNSUPPORTED;
+  }
 
   //
   // Resolve the effective address LAST: the RIP-relative form is relative
@@ -2072,13 +2113,13 @@ EmulatorEmulateStream (
   // VM86 vectors and long mode for everything else, and forcing it back to
   // long mode inside this helper silently defeated those vectors.
   //
-  // The decoder's fetch buffer is a fixed 16 bytes while KAT callers pass
-  // arrays as short as 3-6 bytes.  Zero-pad and copy only what the caller
-  // owns: a blind 16-byte CopyMem read up to ~12 bytes past the end of those
-  // arrays.
+  // The decoder's fetch buffer is larger than the architectural maximum while
+  // KAT callers pass arrays as short as 3-6 bytes.  Zero-pad and copy only what
+  // the caller owns, limited to the bytes the decoder may legally consume: a
+  // blind CopyMem of the whole scratch area read past the end of those arrays.
   //
   ZeroMem (mInsn, sizeof (mInsn));
-  CopyMem (mInsn, InsnBytes, MIN (InsnBytesLength, sizeof (mInsn)));
+  CopyMem (mInsn, InsnBytes, MIN (InsnBytesLength, (UINTN)X86_INSN_FETCH_LEN));
 
   Status = Decode (&Insn);
   if (EFI_ERROR (Status)) {
@@ -2102,7 +2143,7 @@ EmulatorEmulate (
   VOID
   )
 {
-  UINT8 Bytes[16];
+  UINT8 Bytes[X86_INSN_FETCH_LEN];
   UINTN Available;
   UINTN First;
   EFI_STATUS Status;
@@ -2132,7 +2173,7 @@ EmulatorEmulate (
       Available = 15;
     }
   }
-  CopyMem (mInsn, Bytes, sizeof (mInsn));
+  CopyMem (mInsn, Bytes, sizeof (Bytes));
 
   //
   // Pick the decoder mode from the guest's CS.  L=1 is long mode; otherwise

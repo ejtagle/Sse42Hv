@@ -100,6 +100,61 @@ STATIC BOOLEAN  mEntryInfoArmed[SSE42HV_MAX_VCPU];   // per CPU: one CPU must no
 STATIC UINT64 mGuestCr2PerCpu[SSE42HV_MAX_VCPU];
 
 //
+// V30-C: the guest's CR8, i.e. its TPR.
+//
+// CR8 is NOT part of the VMCS guest-state area, and this platform has no TPR
+// shadow / virtual APIC (Wolfdale, and Bochs matches it), so VM entry and exit
+// do not switch it: root and non-root share one physical CR8.  The guest's own
+// `mov cr8` executes natively here (CR8-load/store exiting is not armed), so
+// the value read at VM-exit entry IS the guest's TPR.
+//
+// Any root-mode change to CR8 therefore leaks into the guest on VMRESUME.  CR8
+// is an alias of the xAPIC TPR (LAPIC offset 0x80), so anything in root that
+// touches either view - board firmware, a runtime driver invoked from an exit,
+// a future debug path - silently changes the guest's interrupt-priority level
+// for every interrupt until the guest writes CR8 again.  On a CPU without the
+// TPR-shadow control there is no hardware to hide the sharing, so the exit path
+// saves the guest's value at entry and restores it just before returning to the
+// trampoline.
+//
+// HandleCrAccess keeps this shadow in step for the emulated CR8 write/read
+// case, so arming CR8 exiting later cannot fight the restore.
+//
+STATIC UINT64 mGuestCr8[SSE42HV_MAX_VCPU];
+
+STATIC
+UINT64
+VmxReadCr8 (
+  VOID
+  )
+{
+  UINT64  Value;
+
+  __asm__ __volatile__ ("mov %%cr8, %0" : "=r" (Value));
+  return Value;
+}
+
+STATIC
+VOID
+VmxWriteCr8 (
+  IN UINT64  Value
+  )
+{
+  __asm__ __volatile__ ("mov %0, %%cr8" : : "r" (Value) : "memory");
+}
+
+//
+// V30-F: the guest RIP/RFLAGS/RSP the trampoline read from the VMCS at exit
+// entry, and a bounded counter for the write-back consistency check documented
+// at the single write-back point in VmxExitDispatch.
+//
+STATIC UINT64 mWriteBackEntryRip[SSE42HV_MAX_VCPU];
+STATIC UINT64 mWriteBackEntryRflags[SSE42HV_MAX_VCPU];
+STATIC UINT64 mWriteBackEntryRsp[SSE42HV_MAX_VCPU];
+STATIC UINT32 mWriteBackChecked[SSE42HV_MAX_VCPU];
+STATIC UINT32 mWriteBackDirectWrites;
+
+//
 // V23-2: VM-entry-failure bookkeeping.  One retry per CPU is allowed after
 // clearing a stale armed entry-interruption (a recurring VMfailValid cause),
 // and the failure class/POST code is what the final halt sink reports.
@@ -7272,6 +7327,7 @@ HandleCrAccess (
 
   if (CrNum == 8 && (AccessType == 0 || AccessType == 1)) {
     UINT64  V;
+    UINTN   Cr8Cpu = VmxGetCurrentCpuIndex ();
     if (AccessType == 0) {
       V = X86GetGpr64 ((X86_GPR)SrcReg);
       //
@@ -7285,9 +7341,22 @@ HandleCrAccess (
       if ((V & ~(UINT64)0xF) != 0) {
         return VmxInjectGuestGp0 ();
       }
-      __asm__ __volatile__ ("mov %0, %%cr8" : : "r" (V) : "memory");
+      //
+      // V30-C: this path only runs if CR8-load exiting is ever armed.  Publish
+      // the guest's new TPR into the exit-path shadow as well, or the restore
+      // at the end of VmxExitDispatch would undo the write the guest just made.
+      //
+      if (Cr8Cpu < SSE42HV_MAX_VCPU) {
+        mGuestCr8[Cr8Cpu] = V;
+      }
+      VmxWriteCr8 (V);
     } else {
-      __asm__ __volatile__ ("mov %%cr8, %0" : "=r" (V));
+      //
+      // The architectural value is the shadow taken at exit entry: physical CR8
+      // is shared with root and may already have been changed by a root-mode
+      // call in this exit.
+      //
+      V = (Cr8Cpu < SSE42HV_MAX_VCPU) ? mGuestCr8[Cr8Cpu] : VmxReadCr8 ();
       X86SetGpr64 ((X86_GPR)SrcReg, V);
     }
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
@@ -8458,6 +8527,22 @@ VmxExitDispatch (
     // CR2 still contains the guest's architectural value at VM-exit.
     mGuestCr2PerCpu[CpuIndex] = AsmReadCr2 ();
     //
+    // V30-C: CR8 is shared between root and non-root (no TPR shadow on this
+    // CPU class), so take the guest's TPR now, before any root-mode code runs,
+    // and put it back before VMRESUME.  See the state comment at mGuestCr8.
+    //
+    mGuestCr8[CpuIndex] = VmxReadCr8 ();
+    //
+    // V30-F: the values the trampoline just read out of the VMCS.  The
+    // write-back at the end of this function is the only place these three
+    // fields are written, so any change to the VMCS after this point is a
+    // handler writing it directly - which the check there reports when the
+    // write-back is about to discard it.
+    //
+    mWriteBackEntryRip[CpuIndex]    = gGuestCurrent->OrigRip;
+    mWriteBackEntryRflags[CpuIndex] = gGuestCurrent->OrigRflags;
+    mWriteBackEntryRsp[CpuIndex]    = gGuestCurrent->OrigRsp;
+    //
     // 5a: report a root-mode NMI taken since this CPU's last exit.  The NMI
     // handler only records; the line is printed here, from ordinary exit
     // context, where DEBUG() is safe.
@@ -8927,16 +9012,28 @@ VmxExitDispatch (
     }
 
     //
-    // Single write-back point for guest RIP/RFLAGS/RSP.
+    // Single write-back point for guest RIP/RFLAGS/RSP (V30-F invariant).
     //
-    // Handlers update the C-side shadow (gGuestCurrent->OrigRip etc.) and most
-    // of them also write the VMCS themselves.  That duplication was the
-    // problem: every path that forgot the VMWRITE - the default case, the
-    // WBINVD/INVD case, the CPUID and XSETBV failure returns - re-executed the
-    // same instruction forever, because VmxPrepareGuestEntryMode only fixes the
-    // long-mode entry bit and never writes these fields.  Writing them here,
-    // once, for every resume, makes that whole family impossible to get wrong:
-    // a handler that wants to advance RIP only has to move OrigRip.
+    // INVARIANT: gGuestCurrent->OrigRip / OrigRflags / OrigRsp are the single
+    // source of truth for the guest state this exit resumes with.  A handler
+    // that wants to advance RIP (or push/pop an interrupt frame, or rewrite
+    // RFLAGS) updates those shadow fields and nothing else; this block is the
+    // only writer of the three VMCS fields on the resume path.  A VMWRITE of
+    // one of them from a handler is therefore redundant at best: if it is not
+    // mirrored into the shadow *and* this block runs, this block overwrites it
+    // with the stale shadow value, and the handler's intent is silently lost.
+    // That is exactly why the original code re-executed instructions forever
+    // on every path that forgot the VMWRITE (the default case, the WBINVD/INVD
+    // case, the CPUID and XSETBV failure returns): before this block existed,
+    // the shadow was not written back at all.
+    //
+    // Two families of exits are deliberately exempt and keep the VMCS
+    // authoritative (they VMWRITE RIP/RSP/RFLAGS themselves and are listed in
+    // the condition below): the VM86 thunk / SIPI-VM86 guest and the S3 wake
+    // guest's VM86 phase.  Their shadow still holds the pre-thunk long-mode
+    // state, so writing it back would undo the transition.  Any new handler
+    // that writes the VMCS directly must either target one of those modes or
+    // mirror the value into Orig* - otherwise the write is discarded here.
     //
       //
       // Invariant: an exit that did NOT inject anything must leave the
@@ -8968,7 +9065,20 @@ VmxExitDispatch (
       // This function existed but had no callers, so a guest that left long
       // mode kept a stale control and failed the next entry.
       //
-      (VOID)VmxPrepareGuestEntryMode ();
+      // V30-D: this is the ONLY call.  The trampoline used to call it a second
+      // time after VmxExitDispatch returned, i.e. a second full
+      // VMREAD/VMWRITE/VmxSyncGuestLma/VmxRefreshEferMsrList pass on every
+      // single exit.  Nothing between the two calls changes any input to it:
+      // the only code in between is the write-back below, the entry-info clear
+      // above and the FPU restore at the end, none of which touches CR0, CR4,
+      // EFER, the VM-entry controls or the VM-entry MSR-load list.  The
+      // trampoline's `test %eax,%eax; jnz .Lhalt` also selected the halt path
+      // on a failed write; that behaviour is preserved here by turning the
+      // failure into ExitActionHalt instead of resuming with a stale control.
+      //
+      if (EFI_ERROR (VmxPrepareGuestEntryMode ())) {
+        Action = ExitActionHalt;
+      }
     if (Action == ExitActionResume &&
         !gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode &&
         !gVmxContext[VmxExitCpuIndex ()].SipiVm86Guest &&
@@ -9004,6 +9114,52 @@ VmxExitDispatch (
       // clears these flags before this point must move the handler's values
       // into the Orig* shadow first, exactly as that MOV CR0 branch does.
       //
+      //
+      // V30-F diagnostic: "did a handler write one of these VMCS fields
+      // directly to a value that this write-back is about to discard?"  A
+      // plain "VMCS == Orig*" assertion would be WRONG: updating only the
+      // shadow is the documented contract (the default case and the XSETBV
+      // failure path rely on it), so VMCS != Orig* is the normal state for
+      // exactly those handlers.  What is a defect is the opposite: the VMCS
+      // field changed since exit entry AND still differs from the shadow, so
+      // a direct write is lost.  Sampled (first 512 exits per CPU, then one
+      // in 4096) so the VMREADs stay off the hot path; bounded output.
+      //
+      {
+        UINTN   ChkCpu = VmxExitCpuIndex ();
+        UINT32  Seen   = ++mWriteBackChecked[ChkCpu];
+
+        if (Seen <= 512 || (Seen & 0xFFF) == 0) {
+          UINTN  VmcsRip = 0;
+          UINTN  VmcsRflags = 0;
+          UINTN  VmcsRsp = 0;
+
+          if (VmxRead (VMCS_GUEST_RIP, &VmcsRip) == EFI_SUCCESS &&
+              VmxRead (VMCS_GUEST_RFLAGS, &VmcsRflags) == EFI_SUCCESS &&
+              VmxRead (VMCS_GUEST_RSP, &VmcsRsp) == EFI_SUCCESS) {
+            BOOLEAN  RipLost = (VmcsRip != mWriteBackEntryRip[ChkCpu]) &&
+                               (VmcsRip != gGuestCurrent->OrigRip);
+            BOOLEAN  RflLost = (VmcsRflags != mWriteBackEntryRflags[ChkCpu]) &&
+                               (VmcsRflags != gGuestCurrent->OrigRflags);
+            BOOLEAN  RspLost = (VmcsRsp != mWriteBackEntryRsp[ChkCpu]) &&
+                               (VmcsRsp != gGuestCurrent->OrigRsp);
+
+            if (RipLost || RflLost || RspLost) {
+              if (mWriteBackDirectWrites < 8) {
+                DEBUG ((DEBUG_ERROR,
+                        "[Sse42Hv] V30-F: exit reason %u on cpu%lu wrote the VMCS "
+                        "guest RIP/RFLAGS/RSP directly without the Orig* shadow; "
+                        "this write-back discards it (ripLost=%u rflagsLost=%u "
+                        "rspLost=%u vmcsRip=0x%lx origRip=0x%lx)\n",
+                        (UINT32)Basic, (UINT64)ChkCpu,
+                        RipLost ? 1 : 0, RflLost ? 1 : 0, RspLost ? 1 : 0,
+                        (UINT64)VmcsRip, (UINT64)gGuestCurrent->OrigRip));
+              }
+              mWriteBackDirectWrites++;
+            }
+          }
+        }
+      }
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
       VmxWrite (VMCS_GUEST_RSP,    gGuestCurrent->OrigRsp);
@@ -9042,6 +9198,16 @@ VmxExitDispatch (
     //
     mPrevExitReason[VmxExitCpuIndex ()] = (UINT32)Basic;
     XsaveGuestFpuRestore ();
+    //
+    // V30-C: put the guest's TPR back.  This must be the last architectural
+    // state written before the trampoline reloads the GPRs/XMM and executes
+    // VMRESUME: nothing after this point (including the trampoline's remaining
+    // work) changes CR8.  Without it any root-mode code in this exit that
+    // touched the shared TPR (CR8 itself or the xAPIC TPR MMIO alias) would
+    // leave the guest resuming at that root value - potentially TPL_HIGH_LEVEL
+    // with every maskable interrupt blocked at the local APIC.
+    //
+    VmxWriteCr8 (mGuestCr8[VmxExitCpuIndex ()]);
     return Action;
   }
 }

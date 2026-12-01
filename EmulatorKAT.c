@@ -65,6 +65,7 @@
 #include "EmulatorKATPcmpxstr.h"
 #include "VmxExit.h"
 #include "Msr.h"
+#include "GuestMemory.h"
 
 //
 // Reference byte patterns emitted by gen_emulator_kat.py.
@@ -112,6 +113,22 @@ STATIC CONST UINT8  mKatInsn_XGETBV[]                = { 0x0F,0x01,0xD0 };
 // XRSTOR [rbx]: 0F AE /5 with mod=00, reg=101, rm=011 -> ModR/M 0x2B.
 //
 STATIC CONST UINT8  mKatInsn_XRSTOR_RBX[]            = { 0x0F,0xAE,0x2B };
+//
+// V30-E prefix vectors.  Redundant legacy prefixes are legal on x86-64 as long
+// as the whole instruction fits in 15 bytes.  PCMPEQQ with five 66 prefixes is
+// still one PCMPEQQ; the decoder used to stop after four and treat the fifth
+// prefix as the opcode, so the guest received a #UD for a legal instruction.
+//
+STATIC CONST UINT8  mKatInsn_PCMPEQQ_5PFX[]          =
+  { 0x66,0x66,0x66,0x66,0x66, 0x0F,0x38,0x29,0xC1 };   // pcmpeqq xmm0, xmm1
+//
+// The same opcode with fourteen prefixes is 18 bytes - longer than the 15-byte
+// architectural limit - so it must be rejected (and must not read past the
+// decode buffer; the buffer is deliberately larger than 15 bytes).
+//
+STATIC CONST UINT8  mKatInsn_PCMPEQQ_OVERLONG[]      =
+  { 0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,
+    0x66,0x66,0x66,0x66,0x66,0x66, 0x0F,0x38,0x29,0xC1 };
 //
 // Alignment vectors: m128 memory operand addressed as [rbx] (mod=00, rm=011).
 //
@@ -2005,6 +2022,471 @@ KatXsaveXrstorMxcsr (
 }
 
 //
+// V30-B: a partial XRSTOR must not touch state its restore mask does not
+// select.  With RFBM = x87 only (EDX:EAX = 1) all sixteen XMM registers must
+// be left exactly as the guest had them.
+//
+// The emulated XMM image lives in gGuestCurrent->Xmm[]: X86SetXmm writes only
+// that array (an emulated SSE4.2 instruction never executes a real SSE
+// instruction), and the exit trampoline reloads the hardware registers from it
+// at VMRESUME.  XsaveApplyLegacy used to FXSAVE the LIVE hardware registers and
+// copy them back into gGuest, so a partial XRSTOR that selected only x87
+// silently overwrote every XMM register with whatever root-mode code (or a
+// stale pre-emulation value) happened to be in the hardware.
+//
+// The KAT makes the two sources deliberately different - FXRSTOR installs a
+// "hardware" pattern, X86SetXmm installs the guest pattern - so the old
+// behaviour fails the check deterministically.
+//
+STATIC UINT8  mKatFxSaved[512] __attribute__((aligned (16)));
+STATIC UINT8  mKatFxHard[512]  __attribute__((aligned (16)));
+
+STATIC
+VOID
+KatXsaveXrstorPartialXmm (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Soft[16];
+  UINT8       Got[16];
+  UINTN       i;
+
+  KAT_BEGIN ();
+  //
+  // (1) XCR0 = 0x3 through the real XSETBV path (the XSAVE guard needs the
+  // test CR4.OSXSAVE view).
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVE_XRSTOR_PARTIAL_XMM, "setup XSETBV(3) status=%r", Status);
+    return;
+  }
+
+  //
+  // (2) Make the LIVE hardware XMM state different from the emulated image.
+  // Save the old state first so the KAT leaves root exactly as it found it.
+  //
+  AsmFxSave ((IA32_FX_BUFFER *)mKatFxSaved);
+  ZeroMem (mKatFxHard, sizeof (mKatFxHard));
+  *(UINT16 *)(mKatFxHard + 0x00) = 0x037F;   // FCW: architectural init value
+  *(UINT32 *)(mKatFxHard + 0x18) = 0x1F80;   // MXCSR: architectural init value
+  *(UINT32 *)(mKatFxHard + 0x1C) = 0xFFFF;   // MXCSR_MASK
+  for (i = 0; i < XMM_COUNT; i++) {
+    SetMem (Soft, 16, (UINT8)(0x11 + i));
+    CopyMem (mKatFxHard + KAT_XSAVE_XMM_OFF + i * 16, Soft, 16);
+  }
+  AsmFxRestore ((IA32_FX_BUFFER *)mKatFxHard);
+
+  //
+  // (3) The guest's authoritative XMM image, a distinct per-register pattern.
+  //
+  for (i = 0; i < XMM_COUNT; i++) {
+    SetMem (Soft, 16, (UINT8)(0x80 + i));
+    X86SetXmm ((UINT8)i, Soft);
+  }
+
+  //
+  // (4) A well-formed area, XSTATE_BV = 0, RFBM = 1: only the x87 component is
+  // selected, so the SSE bytes of the area must be ignored entirely.
+  //
+  ZeroMem (mKatXrstorArea, sizeof (mKatXrstorArea));
+  *(UINT32 *)(mKatXrstorArea + 0x18) = 0x1F80;
+  gGuestCurrent->Rax = 0x1;                  // RFBM = x87 only
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXrstorArea;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XRSTOR_RBX, sizeof (mKatInsn_XRSTOR_RBX));
+  EmulatorClearTestControlState ();
+  //
+  // Reinstate the root FPU state before any assertion, whatever the result.
+  //
+  AsmFxRestore ((IA32_FX_BUFFER *)mKatFxSaved);
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVE_XRSTOR_PARTIAL_XMM,
+              "status=%r for a well-formed XRSTOR with RFBM=1", Status);
+    return;
+  }
+
+  //
+  // (5) Every XMM register must still hold the emulated pattern.
+  //
+  for (i = 0; i < XMM_COUNT; i++) {
+    SetMem (Soft, 16, (UINT8)(0x80 + i));
+    X86GetXmm ((UINT8)i, Got);
+    if (CompareMem (Got, Soft, 16) != 0) {
+      KAT_FAIL (XSAVE_XRSTOR_PARTIAL_XMM,
+                "xmm%lu changed by an XRSTOR that did not select the SSE "
+                "component (first byte 0x%02x, expected 0x%02x)",
+                (UINT64)i, Got[0], Soft[0]);
+      return;
+    }
+  }
+  KAT_PASS (XSAVE_XRSTOR_PARTIAL_XMM);
+}
+
+//
+// V30-E: the legacy-prefix cap.  x86-64 permits any number of legacy prefixes
+// while the instruction stays within 15 bytes, and repeats are legal; the
+// decoder's old four-prefix cap mis-parsed a five-prefix encoding of an
+// emulated instruction (fifth prefix consumed as the opcode), so the #UD path
+// re-injected #UD for an instruction real hardware executes.
+//
+STATIC
+VOID
+KatDecodeRedundantPrefixes (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 1,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0 };
+  UINT8       B[16] = { 1,0,0,0,0,0,0,0, 2,0,0,0,0,0,0,0 };
+
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_5PFX,
+                                  sizeof (mKatInsn_PCMPEQQ_5PFX));
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (DECODE_REDUNDANT_PREFIXES,
+              "status=%r for a legal five-prefix PCMPEQQ (prefixes must be "
+              "accepted, not treated as an opcode)", Status);
+    return;
+  }
+  if (!KatCompareXmm (0, mKatExpected_PCMPEQQ)) {
+    KAT_FAIL (DECODE_REDUNDANT_PREFIXES,
+              "xmm0 mismatch: the five-prefix encoding decoded as the wrong "
+              "instruction");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (DECODE_REDUNDANT_PREFIXES);
+}
+
+//
+// V30-E (second half): an encoding longer than 15 bytes is not an instruction.
+// The decoder must reject it instead of reading past the decode buffer (which
+// is why the scratch buffer is larger than the architectural maximum).
+//
+STATIC
+VOID
+KatDecodeOverlongRejected (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       A[16] = { 1,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0 };
+  UINT8       B[16] = { 1,0,0,0,0,0,0,0, 2,0,0,0,0,0,0,0 };
+
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_OVERLONG,
+                                  sizeof (mKatInsn_PCMPEQQ_OVERLONG));
+  if (Status != EFI_UNSUPPORTED) {
+    KAT_FAIL (DECODE_OVERLONG_REJECTED,
+              "status=%r expected EFI_UNSUPPORTED for an 18-byte encoding",
+              Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (DECODE_OVERLONG_REJECTED,
+              "RIP advanced to 0x%lx but the overlong encoding must not retire",
+              gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (DECODE_OVERLONG_REJECTED);
+}
+
+//
+// V30-A: A/D-bit semantics of the guest page-table walker (SDM Vol. 3A 4.8).
+//
+// The walker used to set the leaf's accessed bit BEFORE the permission checks,
+// so a translation that then faulted still claimed the access; the multi-page
+// write preflight had the same effect on pages the transfer never wrote.  These
+// KATs drive the real walker against a synthetic page-table image with fake
+// physical-memory callbacks - no guest, no VMCS, no VMX - so both halves are
+// pinned deterministically.
+//
+#define KAT_PTE_P    0x001ULL
+#define KAT_PTE_RW   0x002ULL
+#define KAT_PTE_US   0x004ULL
+#define KAT_PTE_A    0x020ULL
+#define KAT_PTE_D    0x040ULL
+
+typedef struct {
+  UINT8   *Base;
+  UINT64   PhysBase;
+  UINTN    Size;
+} KAT_FAKE_RAM;
+
+//
+// 4 page-table pages at +0x0000/+0x1000/+0x2000/+0x3000 and two data pages at
+// +0x5000/+0x6000.  The physical base is 0x100000 rather than the host address
+// of the array: the walker masks CR3/entries to the guest's 36-bit physical
+// width, so the KAT must present addresses that survive that mask.
+//
+#define KAT_FAKE_PHYS_BASE  0x100000ULL
+STATIC UINT8 mKatPageRam[0x7000] __attribute__((aligned (4096)));
+
+STATIC
+EFI_STATUS
+EFIAPI
+KatFakeRead (
+  IN  VOID    *Context,
+  IN  UINT64   PhysicalAddress,
+  OUT VOID    *Buffer,
+  IN  UINTN    Length
+  )
+{
+  KAT_FAKE_RAM  *Mem = (KAT_FAKE_RAM *)Context;
+
+  if (PhysicalAddress < Mem->PhysBase ||
+      (PhysicalAddress - Mem->PhysBase) + Length > Mem->Size) {
+    return EFI_DEVICE_ERROR;
+  }
+  CopyMem (Buffer, Mem->Base + (UINTN)(PhysicalAddress - Mem->PhysBase), Length);
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+KatFakeWrite (
+  IN  VOID       *Context,
+  IN  UINT64      PhysicalAddress,
+  IN  CONST VOID *Buffer,
+  IN  UINTN       Length
+  )
+{
+  KAT_FAKE_RAM  *Mem = (KAT_FAKE_RAM *)Context;
+
+  if (PhysicalAddress < Mem->PhysBase ||
+      (PhysicalAddress - Mem->PhysBase) + Length > Mem->Size) {
+    return EFI_DEVICE_ERROR;
+  }
+  CopyMem (Mem->Base + (UINTN)(PhysicalAddress - Mem->PhysBase), Buffer, Length);
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+KatFakeOr64 (
+  IN VOID    *Context,
+  IN UINT64   PhysicalAddress,
+  IN UINT64   Bits
+  )
+{
+  KAT_FAKE_RAM  *Mem = (KAT_FAKE_RAM *)Context;
+  UINT64        *Slot;
+
+  if (PhysicalAddress < Mem->PhysBase ||
+      (PhysicalAddress - Mem->PhysBase) + sizeof (*Slot) > Mem->Size) {
+    return EFI_DEVICE_ERROR;
+  }
+  Slot = (UINT64 *)(Mem->Base + (UINTN)(PhysicalAddress - Mem->PhysBase));
+  *Slot |= Bits;
+  return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+KatGuestMemSetup (
+  OUT KAT_FAKE_RAM         *Mem,
+  OUT GUEST_PAGING_STATE   *State
+  )
+{
+  UINT64  *Pml4;
+  UINT64  *Pdpt;
+  UINT64  *Pd;
+  UINT64  *Pt;
+
+  ZeroMem (mKatPageRam, sizeof (mKatPageRam));
+  Pml4 = (UINT64 *)(mKatPageRam + 0x0000);
+  Pdpt = (UINT64 *)(mKatPageRam + 0x1000);
+  Pd   = (UINT64 *)(mKatPageRam + 0x2000);
+  Pt   = (UINT64 *)(mKatPageRam + 0x3000);
+
+  Pml4[0] = (KAT_FAKE_PHYS_BASE + 0x1000) | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US;
+  Pdpt[0] = (KAT_FAKE_PHYS_BASE + 0x2000) | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US;
+  Pd[0]   = (KAT_FAKE_PHYS_BASE + 0x3000) | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US;
+  //
+  // LA 0x1000 -> PA PhysBase+0x5000, present, writable, user.
+  //
+  Pt[1]   = (KAT_FAKE_PHYS_BASE + 0x5000) | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US;
+
+  Mem->Base     = mKatPageRam;
+  Mem->PhysBase = KAT_FAKE_PHYS_BASE;
+  Mem->Size     = sizeof (mKatPageRam);
+
+  ZeroMem (State, sizeof (*State));
+  State->Cr0 = BIT31 | BIT16;          // PG | WP
+  State->Cr3 = KAT_FAKE_PHYS_BASE;
+  State->Cr4 = BIT5;                   // PAE
+  State->Efer = BIT10;                 // LMA
+  State->Cpl = 0;
+  State->PhysicalAddressBits = 36;
+}
+
+//
+// A successful read sets A (on the directories and the leaf) but never D; a
+// successful write sets A and D on the leaf.
+//
+STATIC
+VOID
+KatGuestMemAdOnSuccess (
+  VOID
+  )
+{
+  KAT_FAKE_RAM         Mem;
+  GUEST_PAGING_STATE   State;
+  UINT64               Pa = 0;
+  UINT32               Pf = 0;
+  UINT64               *Pt;
+  EFI_STATUS           Status;
+
+  KAT_BEGIN ();
+  KatGuestMemSetup (&Mem, &State);
+  Pt = (UINT64 *)(mKatPageRam + 0x3000);
+
+  Status = GuestMemoryWalk4Level (&State, 0x1000, GuestMemRead,
+                                  KatFakeRead, KatFakeOr64, &Mem, &Pa, &Pf);
+  if (EFI_ERROR (Status) || Pa != KAT_FAKE_PHYS_BASE + 0x5000) {
+    KAT_FAIL (GUESTMEM_AD_READ,
+              "status=%r pa=0x%lx (expected success and 0x%lx)",
+              Status, Pa, KAT_FAKE_PHYS_BASE + 0x5000);
+    return;
+  }
+  if ((Pt[1] & KAT_PTE_A) == 0) {
+    KAT_FAIL (GUESTMEM_AD_READ, "%a", "a successful read must set the leaf A bit");
+    return;
+  }
+  if ((Pt[1] & KAT_PTE_D) != 0) {
+    KAT_FAIL (GUESTMEM_AD_READ, "%a", "a read must not set the leaf D bit");
+    return;
+  }
+
+  Status = GuestMemoryWalk4Level (&State, 0x1000, GuestMemWrite,
+                                  KatFakeRead, KatFakeOr64, &Mem, &Pa, &Pf);
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (GUESTMEM_AD_READ, "write status=%r (must succeed)", Status);
+    return;
+  }
+  if ((Pt[1] & (KAT_PTE_A | KAT_PTE_D)) != (KAT_PTE_A | KAT_PTE_D)) {
+    KAT_FAIL (GUESTMEM_AD_READ,
+              "leaf=0x%lx after a successful write (expected A|D set)",
+              Pt[1]);
+    return;
+  }
+  KAT_PASS (GUESTMEM_AD_READ);
+}
+
+//
+// A translation that faults on the leaf's permissions must not set A (or D) on
+// that leaf: the access did not happen.
+//
+STATIC
+VOID
+KatGuestMemNoAOnFault (
+  VOID
+  )
+{
+  KAT_FAKE_RAM         Mem;
+  GUEST_PAGING_STATE   State;
+  UINT64               Pa = 0;
+  UINT32               Pf = 0;
+  UINT64               *Pt;
+  EFI_STATUS           Status;
+
+  KAT_BEGIN ();
+  KatGuestMemSetup (&Mem, &State);
+  Pt = (UINT64 *)(mKatPageRam + 0x3000);
+  //
+  // Present + user, but read-only; CPL 0 with CR0.WP=1 -> #PF on a write.
+  //
+  Pt[1] = (KAT_FAKE_PHYS_BASE + 0x5000) | KAT_PTE_P | KAT_PTE_US;
+
+  Status = GuestMemoryWalk4Level (&State, 0x1000, GuestMemWrite,
+                                  KatFakeRead, KatFakeOr64, &Mem, &Pa, &Pf);
+  if (Status != EFI_NO_MAPPING) {
+    KAT_FAIL (GUESTMEM_NO_A_ON_FAULT,
+              "status=%r expected EFI_NO_MAPPING (write to a read-only leaf)",
+              Status);
+    return;
+  }
+  if (Pf != 0x3) {          // P=1 (present) | W=1 (write)
+    KAT_FAIL (GUESTMEM_NO_A_ON_FAULT,
+              "pf=0x%x expected 0x3 (present|write)", Pf);
+    return;
+  }
+  if ((Pt[1] & (KAT_PTE_A | KAT_PTE_D)) != 0) {
+    KAT_FAIL (GUESTMEM_NO_A_ON_FAULT,
+              "leaf=0x%lx: a faulting translation must not set A or D",
+              Pt[1]);
+    return;
+  }
+  KAT_PASS (GUESTMEM_NO_A_ON_FAULT);
+}
+
+//
+// The multi-page write preflight only proves that every page WOULD translate.
+// When a later page is not present, nothing was written, so the earlier page
+// must not be left with A or D set (the preflight used to run the normal walk
+// and set both).
+//
+STATIC
+VOID
+KatGuestMemPreflightNoAd (
+  VOID
+  )
+{
+  KAT_FAKE_RAM         Mem;
+  GUEST_PAGING_STATE   State;
+  UINT8                Data[16];
+  UINT32               Pf = 0;
+  UINT64               FaultLa = 0;
+  UINT64               *Pt;
+  EFI_STATUS           Status;
+
+  KAT_BEGIN ();
+  KatGuestMemSetup (&Mem, &State);
+  Pt = (UINT64 *)(mKatPageRam + 0x3000);
+  //
+  // Page 0x1000 maps and is writable; page 0x2000 is not present, so the
+  // 16-byte store at 0x1FF8 faults on it during the preflight.
+  //
+  SetMem (Data, sizeof (Data), 0x5A);
+
+  Status = GuestMemoryWriteLinearEx (&State, 0x1FF8, Data, sizeof (Data),
+                                     KatFakeRead, KatFakeWrite, KatFakeOr64,
+                                     &Mem, &Pf, &FaultLa);
+  if (Status != EFI_NO_MAPPING) {
+    KAT_FAIL (GUESTMEM_PREFLIGHT_NO_AD,
+              "status=%r expected EFI_NO_MAPPING (second page not present)",
+              Status);
+    return;
+  }
+  if (FaultLa != 0x2000) {
+    KAT_FAIL (GUESTMEM_PREFLIGHT_NO_AD,
+              "fault address 0x%lx expected 0x2000", FaultLa);
+    return;
+  }
+  if ((Pt[1] & (KAT_PTE_A | KAT_PTE_D)) != 0) {
+    KAT_FAIL (GUESTMEM_PREFLIGHT_NO_AD,
+              "leaf=0x%lx: the preflight left A/D set on a page the transfer "
+              "never wrote", Pt[1]);
+    return;
+  }
+  KAT_PASS (GUESTMEM_PREFLIGHT_NO_AD);
+}
+
+//
 // 128-bit SSE memory-operand alignment (SDM Vol. 2A, Table 2-21 "Type 4").
 //
 // PCMPEQQ/PCMPGTQ/PTEST/PMULLD/PBLENDW/AES*/PCLMULQDQ are Type 4: an m128
@@ -3743,6 +4225,12 @@ EmulatorKAT (
   KatXsaveXrstorReserved ();
   KatXsaveXrstorXstateBv ();
   KatXsaveXrstorMxcsr ();
+  KatXsaveXrstorPartialXmm ();
+  KatDecodeRedundantPrefixes ();
+  KatDecodeOverlongRejected ();
+  KatGuestMemAdOnSuccess ();
+  KatGuestMemNoAOnFault ();
+  KatGuestMemPreflightNoAd ();
   KatApicSelfIpiDecode ();
   KatApicSelfIpiRoutes ();
   KatVm86IntIretRoundTrip ();

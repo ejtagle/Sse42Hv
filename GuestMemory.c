@@ -129,6 +129,11 @@ PageFault (
   A legacy PAE PDPTE is 8 bytes, the table is 32-byte aligned, and bits 2:1
   are reserved (no R/W or U/S bits there), so permissions come from the PDE
   and PTE.  PS is valid only in a PDE (2-MiB page).
+
+  UpdateAd selects whether the walk maintains the hardware A/D bits: TRUE for
+  a real translation (the CPU would have set them), FALSE for the write
+  preflight in GuestMemoryTransferLinear, which must not leave accessed/dirty
+  bits behind when a later page of the same transfer faults.
 **/
 STATIC
 EFI_STATUS
@@ -136,6 +141,7 @@ GuestMemoryWalkPae (
   IN  CONST GUEST_PAGING_STATE *State,
   IN  UINT64                    LinearAddress,
   IN  GUEST_MEMORY_ACCESS       Access,
+  IN  BOOLEAN                   UpdateAd,
   IN  GUEST_PHYSICAL_READ       ReadPhysical,
   IN  GUEST_PHYSICAL_OR64       AtomicOrPhysical64,
   IN  VOID                     *Context,
@@ -216,20 +222,6 @@ GuestMemoryWalkPae (
       Nx       = Nx || ((Entry[Level] & PTE_NX) != 0);
     }
 
-    //
-    // Never touch the PDPTE.  In a legacy PAE PDPTE bit 5 (A) is reserved -
-    // Bochs's reserved mask is 0x1E6, covering bits 5-8 as well as 2:1 - so
-    // setting A through the walk poisons Pdpt32Phys and the next VM entry fails
-    // the PDPTR check.  The CPU maintains A on its own.
-    //
-    if (Level != 0) {
-      Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
-                                EntryAddress[Level], &Entry[Level], PTE_A);
-      if (EFI_ERROR (Status)) {
-        return Status;
-      }
-    }
-
     if (Level == 1 && (Entry[Level] & PTE_PS) != 0) {
       // 2-MiB PDE: bits 20:13 are reserved, bit 12 is PAT.
       if ((Entry[Level] & 0x001FE000ULL) != 0) {
@@ -243,6 +235,26 @@ GuestMemoryWalkPae (
       PageSize    = GUEST_PAGE_SIZE;
       LeafAddress = EntryAddress[2];
       goto Leaf;
+    }
+
+    //
+    // Not a leaf: a directory entry that this translation really walked, so
+    // A may be set on it.  Never touch the PDPTE.  In a legacy PAE PDPTE bit
+    // 5 (A) is reserved - Bochs's reserved mask is 0x1E6, covering bits 5-8
+    // as well as 2:1 - so setting A through the walk poisons Pdpt32Phys and
+    // the next VM entry fails the PDPTR check.  The CPU maintains A on its
+    // own.
+    //
+    // The LEAF's A (and, for a write, D) is deliberately not set here: it is
+    // written only after every permission check below has passed.  Setting it
+    // first claimed an access that then faulted (V30-A).
+    //
+    if (Level != 0 && UpdateAd) {
+      Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
+                                EntryAddress[Level], &Entry[Level], PTE_A);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
     }
 
     Address = Entry[Level] & PhysicalMaskBits;
@@ -265,9 +277,15 @@ Leaf:
   if (IsExecute && Nx) {
     return PageFault (Pf | PFEC_PRESENT, PageFaultError);
   }
-  if (IsWrite) {
+  //
+  // The leaf is reached only when the translation succeeds, so this is where
+  // hardware would set A - and D too for a write (SDM Vol. 3A 4.8).  A
+  // faulting translation must not claim the access (V30-A).
+  //
+  if (UpdateAd) {
     Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
-                              LeafAddress, &Entry[Level], PTE_D);
+                              LeafAddress, &Entry[Level],
+                              PTE_A | (IsWrite ? PTE_D : 0));
     if (EFI_ERROR (Status)) {
       return Status;
     }
@@ -277,11 +295,13 @@ Leaf:
   return EFI_SUCCESS;
 }
 
+STATIC
 EFI_STATUS
-GuestMemoryWalk4Level (
+GuestMemoryWalk4LevelEx (
   IN  CONST GUEST_PAGING_STATE *State,
   IN  UINT64                    LinearAddress,
   IN  GUEST_MEMORY_ACCESS       Access,
+  IN  BOOLEAN                   UpdateAd,
   IN  GUEST_PHYSICAL_READ       ReadPhysical,
   IN  GUEST_PHYSICAL_OR64       AtomicOrPhysical64,
   IN  VOID                     *Context,
@@ -327,8 +347,8 @@ GuestMemoryWalk4Level (
     // faulting instruction.  Non-PAE 32-bit paging is still not modelled.
     //
     if ((State->Cr4 & CR4_PAE) != 0) {
-      return GuestMemoryWalkPae (State, LinearAddress, Access, ReadPhysical,
-                                 AtomicOrPhysical64, Context,
+      return GuestMemoryWalkPae (State, LinearAddress, Access, UpdateAd,
+                                 ReadPhysical, AtomicOrPhysical64, Context,
                                  GuestPhysicalAddress, PageFaultError);
     }
     return EFI_UNSUPPORTED;
@@ -381,12 +401,6 @@ GuestMemoryWalk4Level (
     User = User && ((Entry[Level] & PTE_US) != 0);
     Nx = Nx || ((Entry[Level] & PTE_NX) != 0);
 
-    Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
-                              EntryAddress[Level], &Entry[Level], PTE_A);
-    if (EFI_ERROR (Status)) {
-      return Status;
-    }
-
     if ((Level == 0 || Level == 1) && (Entry[Level] & PTE_PS) != 0) {
       // PML4E.PS is reserved. Wolfdale does not advertise 1-GiB pages,
       // so PDPTE.PS is reserved as well.
@@ -410,6 +424,19 @@ GuestMemoryWalk4Level (
       goto Leaf;
     }
 
+    //
+    // A directory entry of a translation that is still succeeding: A may be
+    // set on it.  The LEAF is handled at the Leaf label, after the permission
+    // checks, so a faulting translation never claims an access (V30-A).
+    //
+    if (UpdateAd) {
+      Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
+                                EntryAddress[Level], &Entry[Level], PTE_A);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+    }
+
     Address = Entry[Level] & PhysicalMaskBits;
     switch (Level) {
       case 0: EntryAddress[1] = Address + (((LinearAddress >> 30) & 0x1FF) * 8); break;
@@ -431,9 +458,15 @@ Leaf:
   if (IsExecute && Nx) {
     return PageFault (Pf | PFEC_PRESENT, PageFaultError);
   }
-  if (IsWrite) {
+  //
+  // The leaf is reached only when the translation succeeds, so this is where
+  // hardware would set A - and D too for a write (SDM Vol. 3A 4.8).  A
+  // faulting translation must not claim the access (V30-A).
+  //
+  if (UpdateAd) {
     Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
-                              LeafAddress, &Entry[Level], PTE_D);
+                              LeafAddress, &Entry[Level],
+                              PTE_A | (IsWrite ? PTE_D : 0));
     if (EFI_ERROR (Status)) {
       return Status;
     }
@@ -441,6 +474,29 @@ Leaf:
   *GuestPhysicalAddress = (Entry[Level] & PhysicalMaskBits & ~(PageSize - 1)) |
                           (LinearAddress & (PageSize - 1));
   return EFI_SUCCESS;
+}
+
+/**
+  Architectural translation entry point (4-level or legacy PAE, chosen from
+  CR4.PAE/EFER.LMA).  A/D bits are maintained exactly as the CPU would set
+  them: A on the directory entries the walk really used, and A (plus D for a
+  write) on the leaf only once every permission check has passed.
+**/
+EFI_STATUS
+GuestMemoryWalk4Level (
+  IN  CONST GUEST_PAGING_STATE *State,
+  IN  UINT64                    LinearAddress,
+  IN  GUEST_MEMORY_ACCESS       Access,
+  IN  GUEST_PHYSICAL_READ       ReadPhysical,
+  IN  GUEST_PHYSICAL_OR64       AtomicOrPhysical64,
+  IN  VOID                     *Context,
+  OUT UINT64                   *GuestPhysicalAddress,
+  OUT UINT32                   *PageFaultError
+  )
+{
+  return GuestMemoryWalk4LevelEx (State, LinearAddress, Access, TRUE,
+                                  ReadPhysical, AtomicOrPhysical64, Context,
+                                  GuestPhysicalAddress, PageFaultError);
 }
 
 
@@ -493,11 +549,19 @@ GuestMemoryTransferLinear (
   // page N+1 because its translation/permissions are invalid. The guest is
   // stopped on this vCPU during the emulation; concurrent page-table edits
   // by another guest CPU remain an inherent race, as with hardware walks.
+  //
+  // The preflight walks with UpdateAd = FALSE: it proves only that every page
+  // WOULD translate.  If a later page faults, nothing was accessed, so no
+  // leaf A/D bit may be left behind on the pages the preflight walked
+  // (V30-A; directory bits on a probe are equally meaningless).  The commit
+  // loop below performs the real walk and sets A/D on the pages it actually
+  // transfers.
+  //
   if (Access == GuestMemWrite) {
     Remaining = Length;
     CurrentLinear = LinearAddress;
     while (Remaining != 0) {
-      Status = GuestMemoryWalk4Level (State, CurrentLinear, Access,
+      Status = GuestMemoryWalk4LevelEx (State, CurrentLinear, Access, FALSE,
                  ReadPhysical, AtomicOrPhysical64, Context, &Physical, &PfError);
       if (EFI_ERROR (Status)) {
         if (Status == EFI_NO_MAPPING) {

@@ -492,11 +492,36 @@ XsaveApplyLegacy (
   UINT8  *Current;
   UINT8   Xmm[16];
   UINT16  Fcw;
+  UINTN   i;
 
   // Begin with the current live hardware state so unrequested XSAVE
   // components remain untouched, as required by XRSTOR semantics.
   AsmFxSave (&mFxArea);
   Current = (UINT8 *)&mFxArea;
+
+  //
+  // V30-B: the XMM bank of the FXSAVE image is NOT authoritative.  FXSAVE
+  // reads the live hardware XMM registers, but the guest's XMM state lives in
+  // gGuestCurrent->Xmm[]: the emulator changes it with X86SetXmm (a pure
+  // software write: e.g. an emulated PCMPESTRI never executes an SSE
+  // instruction), and the trampoline only reloads the live registers from
+  // gGuest at VMRESUME.  So at this point the live XMM registers may be a
+  // root-mode value or a stale pre-emulation value.
+  //
+  // Overlay the software image before the restore mask is applied, so:
+  //   * RFBM[1] = 0 leaves the guest's XMM untouched (the old code copied the
+  //     live hardware registers back into gGuest - a partial XRSTOR that
+  //     selected only x87 silently clobbered all sixteen XMM registers), and
+  //   * RFBM[1] = 1 still loads or initializes them from the guest's area,
+  //     because the code below overwrites the overlay in both XSTATE_BV cases.
+  //
+  // XsaveBuildLegacy (the XSAVE direction) already does exactly this overlay,
+  // which is why save and restore now agree on the source of truth.
+  //
+  for (i = 0; i < XMM_COUNT; i++) {
+    X86GetXmm ((UINT8)i, Xmm);
+    CopyMem (Current + 0x0A0 + i * 16, Xmm, 16);
+  }
 
   if ((RestoreMask & XCR0_X87) != 0) {
     if ((XstateBv & XCR0_X87) != 0) {
@@ -542,7 +567,7 @@ XsaveApplyLegacy (
   CopyMem (&mGuestFxAreaPerCpu[XsaveCurrentCpuIndex ()], &mFxArea, sizeof (mFxArea));
 
   // Synchronize the software XMM image with the restored hardware state.
-  for (UINTN i = 0; i < XMM_COUNT; i++) {
+  for (i = 0; i < XMM_COUNT; i++) {
     CopyMem (Xmm, Current + 0x0A0 + i * 16, 16);
     X86SetXmm ((UINT8)i, Xmm);
   }

@@ -1371,19 +1371,46 @@ HandleMsrWrite (
       UINT32      KickNo;
 
       //
-      // xAPIC MMIO blind spot (documented, and it IS reachable): an xAPIC ICR
-      // write to 0xFEE00300 does not come through here and cannot be trapped on
-      // this CPU class.  There is no APIC-access virtualization and no EPT, and
-      // an MMIO store is not an I/O-port access, so it lands directly in the
-      // physical LAPIC.  The MADT advertises type-9 Local x2APIC entries only,
-      // but a guest still drives ICR through the MMIO window unless it decides
-      // to enable x2APIC, and Linux does not: with an unrecognised hypervisor
-      // and interrupt remapping not in x2APIC mode, try_to_enable_x2apic()
-      // calls x2apic_disable() ("IRQ remapping doesn't support X2APIC mode"),
-      // so the guest programs the xAPIC page and this whole branch is never
-      // entered.  Closing that needs either a guest that enables x2APIC or
-      // shadow page tables / APIC-access virtualization for the MMIO window,
-      // neither of which this target provides.
+      // xAPIC MMIO blind spot - KNOWN, ACCEPTED LIMITATION of the default
+      // platform profile (PcdSse42HvForceX2ApicPlatform = FALSE, V30-H).
+      //
+      // With that PCD clear the guest's APIC is the physical xAPIC: the MADT
+      // keeps the firmware's type-0 entries and the guest programs the real
+      // LAPIC page at 0xFEE00000.  An xAPIC ICR store (0xFEE00300) is then an
+      // ordinary memory write: this CPU class has no APIC-access
+      // virtualization and no EPT, an MMIO store is not an I/O-port access,
+      // and no VMCS control intercepts it.  It reaches the physical LAPIC
+      // directly, so the hypervisor never sees the INIT/SIPI and this
+      // sender-side branch (MSR 0x830) is never entered.
+      //
+      // What AP bring-up relies on in that profile is therefore the hardware
+      // and the firmware, not HandleSipi()'s sender-side model:
+      //
+      //   * the INIT is delivered by the physical LAPIC (the target takes the
+      //     architectural INIT-signal VM exit, reason 3 - HandleInit still
+      //     runs, because that exit is mandatory), and
+      //   * a SIPI is only delivered by the hardware to a logical processor in
+      //     the WAIT_FOR_SIPI activity state; that delivery is exit reason 4,
+      //     so HandleSipi() does still run for every CPU this driver parked
+      //     there.  A CPU in any other state is not started by a SIPI at all,
+      //     firmware or not.
+      //
+      // What is genuinely lost is the ability to *withhold* or redirect the
+      // ICR write: in the x2APIC profile the trapped 0x830 write lets the
+      // driver keep a parked AP parked instead of letting a hardware INIT
+      // reset its VMX state.  The default profile cannot do that, and it does
+      // not need to: the firmware/OS itself only sends INIT-SIPI-SIPI to CPUs
+      // it owns, and the driver's own AP park is entered from the INIT/HLT
+      // exit that the hardware does raise.  Linux additionally disables
+      // x2APIC when interrupt remapping is not available
+      // (try_to_enable_x2apic() -> x2apic_disable(): "IRQ remapping doesn't
+      // support X2APIC mode"), so it always drives this MMIO window and never
+      // reaches the branch below.
+      //
+      // Closing the blind spot would need shadow page tables for the LAPIC
+      // page or APIC-access virtualization, neither of which this target CPU
+      // provides.  It is a documented property of the default profile, not a
+      // bug to fix here.
       //
 
       //

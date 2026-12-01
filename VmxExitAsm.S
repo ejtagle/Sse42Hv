@@ -2,10 +2,12 @@
 #  VM-exit trampoline.
 #/
 #/  CALLING CONVENTION (audited): this file hardcodes the Microsoft x64
-#/  convention for the two C functions it calls -
+#/  convention for the one C function it calls -
 #/
 #/      VmxExitDispatch(GUEST_CPU_STATE *)     first arg in RCX
-#/      VmxPrepareGuestEntryMode(VOID)         no args
+#/
+#/  (VmxPrepareGuestEntryMode used to be called here as well; V30-D moved that
+#/  to the C dispatcher so every exit does one entry-mode pass, not two.)
 #/
 #/  That is correct on *every* toolchain because both are declared EFIAPI,
 #/  and EDK2 defines EFIAPI as __attribute__((ms_abi)) for GCC and clang
@@ -50,7 +52,6 @@
 # -----------------------------------------------------------------------------
 ASM_GLOBAL ASM_PFX(gGuest)
 ASM_GLOBAL ASM_PFX(VmxExitDispatch)
-ASM_GLOBAL ASM_PFX(VmxPrepareGuestEntryMode)
 ASM_GLOBAL ASM_PFX(gVmxHostGdtr)
 ASM_GLOBAL ASM_PFX(gVmxHostIdtr)
 ASM_GLOBAL ASM_PFX(gVmxRootNmiCount)
@@ -405,16 +406,11 @@ ASM_PFX(VmxAsmHostEntry):
     test   %eax, %eax
     jnz    .Lhalt
 
-    # EFER is saved on VM-exit and loaded on VM-entry.  Recompute the
-    # IA32e guest-mode entry control from the saved guest EFER.LMA so
-    # a SIPI-launched 32-bit AP can later transition into long mode.
-    push   %r11
-    sub    $0x20, %rsp
-    call   ASM_PFX(VmxPrepareGuestEntryMode)
-    add    $0x20, %rsp
-    pop    %r11
-    test   %eax, %eax
-    jnz    .Lhalt
+    # EFER / IA-32e-mode entry control preparation is done by
+    # VmxExitDispatch (V30-D): it used to be repeated here after the C
+    # dispatcher returned, which was a second full VMREAD/VMWRITE pass on
+    # every exit with no change in between.  Only the dispatcher's return
+    # value matters: EAX == 0 means resume.
 
     #
     # Resume path.  R11 still holds this CPU's state slot.  Restore all

@@ -48,6 +48,8 @@
 
 #include "EmulatorCrypto.h"
 #include "Emulator.h"   // for gGuestCurrent, X86GetXmm/SetXmm accessors
+#include "Vmx.h"
+#include "Internal.h"   // VmxGetCurrentCpuIndex
 
 //
 // NOTE (v0.25.11): there used to be a local "InterlockedExchange32" wrapper
@@ -1009,6 +1011,30 @@ PrngInit (
 // after generation).  RDRAND on real silicon returns up to 64 bits per
 // instruction; we honor that contract.
 //
+// V30-G: per-CPU sequence counter for the lock-contention fallback below.
+// Only the owning CPU writes its slot, so no atomic is needed; the extra
+// sentinel slot absorbs a caller whose APIC ID is not in the CPU map.
+//
+STATIC UINT32 mPrngFallbackSeq[SSE42HV_MAX_VCPU + 1];
+
+//
+// SplitMix64 finalizer (Steele/Lea): a bijective 64-bit mixer with full
+// avalanche, used to turn the fallback's low-entropy inputs (the TSC, whose
+// upper bits barely move within a boot, and a small counter) into a
+// well-distributed value.
+//
+STATIC
+UINT64
+PrngMix64 (
+  IN UINT64  X
+  )
+{
+  X += 0x9E3779B97F4A7C15ULL;
+  X  = (X ^ (X >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  X  = (X ^ (X >> 27)) * 0x94D049BB133111EBULL;
+  return X ^ (X >> 31);
+}
+
 STATIC
 UINT64
 PrngNext (
@@ -1030,7 +1056,21 @@ PrngNext (
   // DRBG state.
   //
   if (!DRBG_TRY_LOCK ()) {
-    return AsmReadTsc ();
+    //
+    // V30-G: the old fallback returned AsmReadTsc () raw, whose upper bits are
+    // close to constant within a boot.  Mix the TSC with a per-CPU sequence
+    // number (and the CPU index itself) through SplitMix64 so a racy caller
+    // still gets a well-distributed value on every call.  This stays a pure
+    // computation: no lock, no firmware call, no possibility of recursing back
+    // into PrngNext.
+    //
+    UINTN  Cpu = VmxGetCurrentCpuIndex ();
+    if (Cpu >= SSE42HV_MAX_VCPU) {
+      Cpu = SSE42HV_MAX_VCPU;
+    }
+    return PrngMix64 (AsmReadTsc () ^
+                      ((UINT64)(++mPrngFallbackSeq[Cpu]) << 32) ^
+                      (UINT64)Cpu);
   }
   PrngInit ();   // idempotent under the lock
 
