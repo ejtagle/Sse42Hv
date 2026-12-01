@@ -2765,6 +2765,22 @@ Sse42HvDxeEntry (
   }
 
   //
+  // V29: the ACPI sleep-state scanner fails SILENTLY - a missed \_S3
+  // definition means the disarm policy renames nothing and SLP_TYP is never
+  // learned - so its synthetic-DSDT self-test must not depend on the Verbose
+  // guest-mode harness (PcdSse42HvVerbose is FALSE in the shipped DSC, which
+  // is why the root-prefixed-NameString miss survived).  It is pure
+  // computation on a stack buffer (AcpiSleep.c), so run it unconditionally:
+  // the OK line names how many definitions were found/renamed and both
+  // SLP_TYP values, and a regression is loud on every boot.
+  //
+  if (!Sse42HvAcpiSelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** ACPI scanner self-test FAILED - \\_S3 removal / "
+            "SLP_TYP parsing is not trustworthy ***\n"));
+  }
+
+  //
   // ACPI sleep-state scan (S3 gap, AcpiSleep.c): remove the \_S3
   // advertisement from the firmware's DSDT/SSDTs so no OS is ever
   // offered suspend-to-RAM - the one resume path that skips the DXE
