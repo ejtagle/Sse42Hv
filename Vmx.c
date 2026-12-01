@@ -40,15 +40,6 @@
 VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
 
 //
-// V32/A2: GUEST_IA32_EFER VMCS field support on this CPU model:
-//   0 = not probed yet, 1 = present, 2 = absent (use the MSR lists only).
-// The field does not exist on Penryn-class VT-x, where the write fails with
-// instruction error 12 - a benign condition that VmxSetGuestEfer used to log at
-// DEBUG_ERROR on every EFER transition.
-//
-STATIC UINT8  mGuestEferFieldState;
-
-//
 // Forward declarations for the static VMCS setup helpers - they are
 // defined later in this file but reference each other freely.
 // VmxSetupVmcsHost and VmxSetupVmcsControls are NOT static because
@@ -671,6 +662,17 @@ VmxTrapIoPort (
 }
 
 
+//
+// V32/A2: GUEST_IA32_EFER write-failure logging.  On Penryn-class VT-x (and on
+// the Bochs core2 model before its VMCS has been configured) the VMWRITE fails
+// with instruction error 12; the guest's EFER really travels through the
+// MSR-load lists, so the failure is benign but used to be logged on every EFER
+// transition (thousands of lines per Linux/S3 boot).  The WRITE is still
+// attempted every time - support can differ per VMCS, so a global "unsupported"
+// cache must never skip it - only the repeated LOG is suppressed.
+//
+STATIC BOOLEAN  mEferWriteLogSuppressed;
+
 // ---------------------------------------------------------------------------
 // VmxWrite / VmxRead wrappers used by everyone else in the driver.
 // ---------------------------------------------------------------------------
@@ -688,8 +690,10 @@ VmxWrite (
   if (Err != 0) {
     UINT64  InsnErr = 0;
     AsmVmread (VMCS_RO_INSTR_ERROR, &InsnErr);
-    DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMWRITE field=0x%x err=%u insnerr=%u\n",
-            Field, Err, (UINT32)InsnErr));
+    if (!((Field == VMCS_GUEST_IA32_EFER) && mEferWriteLogSuppressed)) {
+      DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMWRITE field=0x%x err=%u insnerr=%u\n",
+              Field, Err, (UINT32)InsnErr));
+    }
     return EFI_DEVICE_ERROR;
   }
 
@@ -1828,28 +1832,24 @@ VmxSetGuestEfer (
   VmxRefreshEferMsrList (Ctx);
 
   //
-  // Best effort: on Penryn-class VMX this field does not exist and the write
-  // fails with "VMWRITE to a field that is not supported" (instruction error
-  // 12).  The guest's EFER actually travels through the VM-entry/VM-exit MSR
-  // load lists (see VmxEnableEferMsrLists), so the failed write is expected
-  // and harmless - but VmxWrite logs every failure at DEBUG_ERROR, and this
-  // function runs on every EFER/LMA transition.  On a Linux or S3 cycle that
-  // was thousands of ~80-character ERROR lines inside VMX root with IF=0
-  // (~25-30 s of serial time in the rig runs!) reporting a benign condition.
+  // Best effort: on some VMCS instances / CPU models this field does not exist
+  // and the write fails with "VMWRITE to a field that is not supported"
+  // (instruction error 12).  The guest's EFER actually travels through the
+  // VM-entry/VM-exit MSR-load lists (see VmxEnableEferMsrLists), so the failed
+  // write is harmless.  The write is STILL ATTEMPTED every time: on the Bochs
+  // core2 model the first BSP write fails while CPU1's writes succeed, so a
+  // global "field unsupported" cache that skipped the write left CPU1's VMCS
+  // EFER field at 0 and broke AP bring-up (measured: 2-CPU Clover cold boot,
+  // CPU1 failed to report alive state).  Only the repeated log is suppressed
+  // after the first failure.
   //
-  // Probe once: if the field is absent, stop trying (and stop logging).  A
-  // model that supports the field keeps it in sync on every change.
-  //
-  if (mGuestEferFieldState != 2) {
-    if (EFI_ERROR (VmxWrite (VMCS_GUEST_IA32_EFER, Efer))) {
-      mGuestEferFieldState = 2;
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VMX: GUEST_IA32_EFER VMCS field unsupported on this "
-              "CPU model - guest EFER is carried by the MSR-load lists only; "
-              "further VMWRITEs to it are suppressed (not an error)\n"));
-    } else {
-      mGuestEferFieldState = 1;
-    }
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_IA32_EFER, Efer)) &&
+      !mEferWriteLogSuppressed) {
+    mEferWriteLogSuppressed = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VMX: GUEST_IA32_EFER VMCS field rejected on this VMCS "
+            "(penryn-class VMX / Bochs core2) - guest EFER is carried by the "
+            "MSR-load lists; further failures of this write are not logged\n"));
   }
 }
 
