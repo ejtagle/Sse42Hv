@@ -1574,6 +1574,243 @@ KatXsaveXcr0Contract (
 }
 
 //
+// V26-1 invariant: XCR0 must survive INIT.  INIT is not RESET - only a
+// power-on RESET clears XCR0 to 0x1 (SDM Vol. 1, 13.3; Bochs init.cc) - so the
+// INIT exit handler must not touch the guest's virtual XCR0.  The exit handler
+// itself cannot be driven from here: it is a STATIC VMX exit path in
+// VmxExit.c and needs a loaded VMCS.  The KAT therefore pins the two
+// expressible halves of the invariant:
+//
+//   (1) the guest-visible XCR0 after the per-exit FPU snapshot round trip that
+//       every VM exit - INIT included - traverses in VmxExitDispatch, and
+//   (2) the XSAVE result a demoted shadow used to corrupt: with XCR0 = 0x3 and
+//       request mask 0x3, XSTATE_BV[1] must be set and the XMM bytes really
+//       written.  A reset to 0x1 makes RFBM = XCR0 & EDX:EAX = 1, so
+//       XSTATE_BV[1] = 0 and the XMM state is neither saved nor restored - the
+//       cross-thread SSE corruption behind the intermittent 0xD1.
+//
+STATIC
+VOID
+KatXsaveXcr0InitSurvival (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT64      Bv;
+  UINT8       Pat[16];
+  UINTN       i;
+
+  KAT_BEGIN ();
+  //
+  // XCR0 = 0x3 through the real XSETBV path, at CPL 0.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  EmulatorSetTestCpl (0);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  EmulatorClearTestCpl ();
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x3) {
+    KAT_FAIL (XSAVE_XCR0_INIT_SURVIVAL,
+              "setup XSETBV(3) status=%r xcr0=0x%lx", Status,
+              XsaveGetGuestXcr0 ());
+    return;
+  }
+
+  //
+  // (1) The exit-entry snapshot / resume-time reinstatement pair.  XCR0 is not
+  // part of the FPU image and must read back unchanged afterwards.
+  //
+  XsaveGuestFpuSave ();
+  XsaveGuestFpuRestore ();
+
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XGETBV, sizeof (mKatInsn_XGETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status) || gGuestCurrent->Rax != 0x3 || gGuestCurrent->Rdx != 0) {
+    KAT_FAIL (XSAVE_XCR0_INIT_SURVIVAL,
+              "XGETBV after the exit snapshot round trip rax=0x%lx rdx=0x%lx "
+              "status=%r (XCR0 must stay 0x3: INIT is not RESET)",
+              gGuestCurrent->Rax, gGuestCurrent->Rdx, Status);
+    return;
+  }
+
+  //
+  // (2) The save must still cover the XMM component.  Write a recognisable
+  // pattern into XMM0 first: the saved area's XMM bank comes from the
+  // emulator's software image (XsaveBuildLegacy patches it over FXSAVE).
+  //
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 64);
+  for (i = 0; i < 16; i++) {
+    Pat[i] = (UINT8)(0xC0 + i);
+  }
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  X86SetXmm (0, Pat);
+  gGuestCurrent->Rax = 0x3;                    // request mask = x87|SSE
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_RBX, sizeof (mKatInsn_XSAVE_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVE_XCR0_INIT_SURVIVAL, "XSAVE status=%r", Status);
+    return;
+  }
+  Bv = *(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF);
+  if (Bv != 0x3) {
+    KAT_FAIL (XSAVE_XCR0_INIT_SURVIVAL,
+              "XSTATE_BV=0x%lx after XSAVE(mask=3) (bit 1 clear means the XMM "
+              "state was not saved - XCR0 may have been demoted)", Bv);
+    return;
+  }
+  if (CompareMem (mKatXsaveArea + KAT_XSAVE_XMM_OFF, Pat, 16) != 0) {
+    KAT_FAIL (XSAVE_XCR0_INIT_SURVIVAL,
+              "%a", "XMM0 bytes not written to the XSAVE area");
+    return;
+  }
+  KAT_PASS (XSAVE_XCR0_INIT_SURVIVAL);
+}
+
+//
+// XGETBV selects an XCR with ECX.  ECX = 1 would be XSS, but XGETBV with
+// ECX = 1 is architecturally valid only when CPUID.(EAX=0DH,ECX=1):EAX[2]
+// (XG1) = 1 - this driver reports it as 0 (no XSAVES / IA32_XSS) - and the
+// SDM's XGETBV #GP list says so explicitly.  ECX = 1 must therefore #GP, as
+// must any other selector, without modifying EDX:EAX or advancing RIP.
+//
+STATIC
+VOID
+KatXsaveXgetbvXss (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Selector;
+
+  for (Selector = 1; Selector <= 2; Selector++) {
+    KAT_BEGIN ();
+    gGuestCurrent->Rax = 0xAAAA;
+    gGuestCurrent->Rdx = 0xBBBB;
+    gGuestCurrent->Rcx = Selector;
+    gGuestCurrent->OrigRip = 0x1000;
+    EmulatorSetTestControlState (0, CR4_OSXSAVE);
+    Status = EmulatorEmulateStream (mKatInsn_XGETBV, sizeof (mKatInsn_XGETBV));
+    EmulatorClearTestControlState ();
+    if (Status != EFI_DEVICE_ERROR) {
+      KAT_FAIL (XSAVE_XGETBV_XSS,
+                "ecx=%lu status=%r expected EFI_DEVICE_ERROR (#GP: XG1=0)",
+                (UINT64)Selector, Status);
+      return;
+    }
+    if (gGuestCurrent->Rax != 0xAAAA || gGuestCurrent->Rdx != 0xBBBB) {
+      KAT_FAIL (XSAVE_XGETBV_XSS,
+                "ecx=%lu EDX:EAX was modified on #GP (0x%lx:0x%lx)",
+                (UINT64)Selector, gGuestCurrent->Rdx, gGuestCurrent->Rax);
+      return;
+    }
+    if (gGuestCurrent->OrigRip != 0x1000) {
+      KAT_FAIL (XSAVE_XGETBV_XSS,
+                "ecx=%lu RIP advanced to 0x%lx but #GP must not retire",
+                (UINT64)Selector, gGuestCurrent->OrigRip);
+      return;
+    }
+  }
+  KAT_PASS (XSAVE_XGETBV_XSS);
+}
+
+//
+// XSETBV is a ring-0 instruction: the SDM's first #GP(0) condition is "the
+// current privilege level is not 0".  The #UD intercept that dispatches XSAVE
+// instructions fires at every CPL, so the emulator has to enforce the rule
+// itself - otherwise a ring-3 guest could rewrite XCR0.  A CPL-3 attempt must
+// #GP and leave XCR0 unchanged; the same write at CPL 0 must still succeed
+// (positive control, so the check cannot silently break the OS path).
+//
+STATIC
+VOID
+KatXsaveXsetbvCpl3 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  //
+  // Establish XCR0 = 0x3 at CPL 0.
+  //
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  EmulatorSetTestCpl (0);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  EmulatorClearTestCpl ();
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x3) {
+    KAT_FAIL (XSAVE_XSETBV_CPL3, "setup XSETBV(3) status=%r xcr0=0x%lx",
+              Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+
+  //
+  // Same instruction at CPL 3: #GP, XCR0 stays 0x3, RIP not retired.
+  //
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0x1;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  EmulatorSetTestCpl (3);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  EmulatorClearTestCpl ();
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (XSAVE_XSETBV_CPL3,
+              "status=%r expected EFI_DEVICE_ERROR (XSETBV at CPL 3)", Status);
+    return;
+  }
+  if (XsaveGetGuestXcr0 () != 0x3) {
+    KAT_FAIL (XSAVE_XSETBV_CPL3,
+              "xcr0=0x%lx after the rejected CPL-3 write (must stay 0x3)",
+              XsaveGetGuestXcr0 ());
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XSAVE_XSETBV_CPL3, "RIP advanced to 0x%lx but #GP must not retire",
+              gGuestCurrent->OrigRip);
+    return;
+  }
+
+  //
+  // CPL 0 positive control: the write executes and XCR0 changes.
+  //
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0x1;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  EmulatorSetTestCpl (0);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  EmulatorClearTestCpl ();
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x1) {
+    KAT_FAIL (XSAVE_XSETBV_CPL3,
+              "CPL-0 control XSETBV(1) status=%r xcr0=0x%lx", Status,
+              XsaveGetGuestXcr0 ());
+    return;
+  }
+  KAT_PASS (XSAVE_XSETBV_CPL3);
+}
+
+//
 // XRSTOR XSAVE-header validation (SDM Vol. 1, 13.8 / the instruction's #GP
 // list).  These KATs pin the four architectural rejections that the emulator
 // used to miss: a compacted-format flag (XCOMP_BV[63]=1, but CPUID reports
@@ -1589,7 +1826,8 @@ EFI_STATUS
 KatXrstorAreaRun (
   IN UINT64  XstateBv,
   IN UINT64  CompBv,
-  IN UINT8   Reserved16
+  IN UINT8   Reserved16,
+  IN UINT32  Mxcsr
   )
 {
   EFI_STATUS  Status;
@@ -1613,10 +1851,11 @@ KatXrstorAreaRun (
   *(UINT64 *)(mKatXrstorArea + KAT_XSAVE_BV_OFF + 8) = CompBv;
   mKatXrstorArea[KAT_XSAVE_BV_OFF + 16]              = Reserved16;
   //
-  // Give the SSE part a legal MXCSR (0x1F80) so the header checks are the only
-  // thing a "well-formed" control can trip over.
+  // The MXCSR the header-only controls hand the instruction: 0x1F80 (the
+  // architectural init value) unless a KAT is deliberately testing the
+  // reserved-bit rule.
   //
-  *(UINT32 *)(mKatXrstorArea + 0x18) = 0x1F80;
+  *(UINT32 *)(mKatXrstorArea + 0x18) = Mxcsr;
 
   ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
   gGuestCurrent->Rax = 0x3;                    // restore mask = x87|SSE
@@ -1638,7 +1877,7 @@ KatXsaveXrstorHeaderOk (
   EFI_STATUS  Status;
 
   KAT_BEGIN ();
-  Status = KatXrstorAreaRun (0, 0, 0);
+  Status = KatXrstorAreaRun (0, 0, 0, 0x1F80);
   if (EFI_ERROR (Status)) {
     KAT_FAIL (XSAVE_XRSTOR_HEADER_OK, "status=%r (well-formed area must succeed)", Status);
     return;
@@ -1655,7 +1894,7 @@ KatXsaveXrstorCompacted (
   EFI_STATUS  Status;
 
   KAT_BEGIN ();
-  Status = KatXrstorAreaRun (0, BIT63, 0);
+  Status = KatXrstorAreaRun (0, BIT63, 0, 0x1F80);
   if (Status != EFI_DEVICE_ERROR) {
     KAT_FAIL (XSAVE_XRSTOR_COMPACTED,
               "status=%r expected EFI_DEVICE_ERROR (compacted form, XSAVEC=0)", Status);
@@ -1673,7 +1912,7 @@ KatXsaveXrstorCompBv (
   EFI_STATUS  Status;
 
   KAT_BEGIN ();
-  Status = KatXrstorAreaRun (0, 0x1, 0);
+  Status = KatXrstorAreaRun (0, 0x1, 0, 0x1F80);
   if (Status != EFI_DEVICE_ERROR) {
     KAT_FAIL (XSAVE_XRSTOR_COMP_BV,
               "status=%r expected EFI_DEVICE_ERROR (XCOMP_BV != 0 in standard form)",
@@ -1692,7 +1931,7 @@ KatXsaveXrstorReserved (
   EFI_STATUS  Status;
 
   KAT_BEGIN ();
-  Status = KatXrstorAreaRun (0, 0, 0x01);
+  Status = KatXrstorAreaRun (0, 0, 0x01, 0x1F80);
   if (Status != EFI_DEVICE_ERROR) {
     KAT_FAIL (XSAVE_XRSTOR_RESERVED,
               "status=%r expected EFI_DEVICE_ERROR (reserved header byte set)", Status);
@@ -1714,13 +1953,55 @@ KatXsaveXrstorXstateBv (
   // Bit 3 (unused/AVX-adjacent component) is not in XCR0=3: the standard form
   // must reject an image that claims it is present.
   //
-  Status = KatXrstorAreaRun (BIT3, 0, 0);
+  Status = KatXrstorAreaRun (BIT3, 0, 0, 0x1F80);
   if (Status != EFI_DEVICE_ERROR) {
     KAT_FAIL (XSAVE_XRSTOR_XSTATE_BV,
               "status=%r expected EFI_DEVICE_ERROR (XSTATE_BV bit not in XCR0)", Status);
     return;
   }
   KAT_PASS (XSAVE_XRSTOR_XSTATE_BV);
+}
+
+//
+// MXCSR validity is checked on RFBM[1] alone, not on XSTATE_BV[1].  SDM Vol. 1,
+// 13.8 (XRSTOR, standard form): MXCSR is loaded from the legacy region whenever
+// RFBM[1] = 1 OR RFBM[2] = 1, and that load precedes the XSTATE_BV decision -
+// when XSTATE_BV[1] = 0 only the XMM registers are initialized ("this step does
+// not initialize MXCSR").  An illegal MXCSR (reserved bits 31:16 set) must
+// therefore #GP in both cases.  RFBM[2] is unreachable here because XCR0[2]
+// cannot be set.
+//
+STATIC
+VOID
+KatXsaveXrstorMxcsr (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  //
+  // (1) SSE component present: the old condition already caught this one.
+  //
+  Status = KatXrstorAreaRun (0x3, 0, 0, 0x00010000u);
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (XSAVE_XRSTOR_MXCSR,
+              "status=%r expected EFI_DEVICE_ERROR (illegal MXCSR, "
+              "XSTATE_BV[1]=1)", Status);
+    return;
+  }
+  //
+  // (2) SSE component absent but selected: the old condition missed this one
+  // even though the architecture still loads (and validates) MXCSR.
+  //
+  Status = KatXrstorAreaRun (0x1, 0, 0, 0x00010000u);
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (XSAVE_XRSTOR_MXCSR,
+              "status=%r expected EFI_DEVICE_ERROR (illegal MXCSR, "
+              "XSTATE_BV[1]=0 but RFBM[1]=1)", Status);
+    return;
+  }
+  KAT_PASS (XSAVE_XRSTOR_MXCSR);
 }
 
 //
@@ -3249,6 +3530,34 @@ KatCpuidLeaf0D (
               gGuestCurrent->Rcx, gGuestCurrent->Rdx);
     return;
   }
+  //
+  // The audit's claim that 0DH.2 / 0DH.3 are wrong to be zero is refuted by
+  // the same rule at every other unsupported component index: XCR0 is 0x3, so
+  // bits 2 and 3 of sub-leaf 0 are clear and the component sub-leaves are all
+  // zero.  Check 3 (the audit's other named leaf) and the top of the space as
+  // well, so a later "fix" that invents AVX/MPX sizes has to delete this.
+  //
+  {
+    UINT32  SubLeaf;
+
+    for (SubLeaf = 3; SubLeaf != 64; SubLeaf = (SubLeaf == 3) ? 63 : 64) {
+      KAT_BEGIN ();
+      gGuestCurrent->Rax = 0xD;
+      gGuestCurrent->Rcx = SubLeaf;
+      if (EFI_ERROR (CpuidHandle ())) {
+        KAT_FAIL (CPUID_LEAF_0D, "CPUID.0D.%u returned an error", SubLeaf);
+        return;
+      }
+      if ((gGuestCurrent->Rax | gGuestCurrent->Rbx |
+           gGuestCurrent->Rcx | gGuestCurrent->Rdx) != 0) {
+        KAT_FAIL (CPUID_LEAF_0D,
+                  "sub-leaf %u must be all zero, got 0x%lx/0x%lx/0x%lx/0x%lx",
+                  SubLeaf, gGuestCurrent->Rax, gGuestCurrent->Rbx,
+                  gGuestCurrent->Rcx, gGuestCurrent->Rdx);
+        return;
+      }
+    }
+  }
   KAT_PASS (CPUID_LEAF_0D);
 }
 
@@ -3425,11 +3734,15 @@ EmulatorKAT (
   KatXsavePartialSse ();
   KatXsavePartialBoth ();
   KatXsaveXcr0Contract ();
+  KatXsaveXcr0InitSurvival ();
+  KatXsaveXgetbvXss ();
+  KatXsaveXsetbvCpl3 ();
   KatXsaveXrstorHeaderOk ();
   KatXsaveXrstorCompacted ();
   KatXsaveXrstorCompBv ();
   KatXsaveXrstorReserved ();
   KatXsaveXrstorXstateBv ();
+  KatXsaveXrstorMxcsr ();
   KatApicSelfIpiDecode ();
   KatApicSelfIpiRoutes ();
   KatVm86IntIretRoundTrip ();

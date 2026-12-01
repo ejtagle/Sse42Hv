@@ -196,6 +196,73 @@ EmulatorClearTestControlState (
   mTestCr4 = 0;
 }
 
+//
+// Synthetic-path (KAT) override for the privilege level, used to exercise the
+// ring-0 check of instructions such as XSETBV without a live VMCS (the KAT
+// harness runs with VMX off, where there is no guest CS selector to read).
+//
+STATIC BOOLEAN  mTestCplValid = FALSE;
+STATIC UINT8    mTestCpl = 0;
+
+VOID
+EmulatorSetTestCpl (
+  IN UINT8  Cpl
+  )
+{
+  mTestCpl = (UINT8)(Cpl & 3);
+  mTestCplValid = TRUE;
+}
+
+VOID
+EmulatorClearTestCpl (
+  VOID
+  )
+{
+  mTestCplValid = FALSE;
+  mTestCpl = 0;
+}
+
+/**
+  Current privilege level of the guest, for the instruction-privilege checks the
+  emulator must apply itself (the #UD intercept that dispatches here fires at
+  every CPL).
+
+  In a live guest this is CS.RPL, the value the processor uses as CPL; a VM86
+  task is CPL 3 even though its segment value is not a descriptor, exactly as
+  EmulatorGetPagingState treats it for paging checks.  With no VMX operation
+  (DXE self-tests, the KAT harness) the calling context *is* ring 0.
+
+  @return 0, 1, 2 or 3.
+**/
+UINT8
+EmulatorGuestCpl (
+  VOID
+  )
+{
+  UINTN  Cpu;
+  UINTN  Value;
+
+  if (mTestCplValid) {
+    return mTestCpl;
+  }
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU || !gVmxContext[Cpu].VmxOn) {
+    return 0;
+  }
+  if (!EFI_ERROR (VmxRead (VMCS_GUEST_RFLAGS, &Value)) && (Value & BIT17) != 0) {
+    return 3;                   // VM86: CPL is 3 (RFLAGS.VM)
+  }
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_CS_SELECTOR, &Value))) {
+    //
+    // This VMCS implementation always supports the CS selector (the paging
+    // walker reads it); if a future one does not, treat the instruction as
+    // ring-0 rather than injecting a spurious #GP into a privileged guest.
+    //
+    return 0;
+  }
+  return (UINT8)(Value & 3);
+}
+
 
 VOID
 EmulatorClearPendingFault (VOID)

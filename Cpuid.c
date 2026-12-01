@@ -508,6 +508,18 @@ CpuidHandle (
       // (XSAVEC, XGETBV with ECX=1, XSAVES) stay clear: those instructions
       // are not emulated and must keep #UD-ing rather than be promised.
       //
+      // Sub-leaves 2..63 (state components 2..63) are all zero, and that is
+      // architectural rather than a gap.  A sub-leaf describes state component
+      // i, and CPUID leaf 0DH reports zeros for a component whose bit is clear
+      // in sub-leaf 0's EDX:EAX.  Bits 2 and 3 (AVX/YMM, MPX) are clear here -
+      // XCR0 is 0x3 - so 0DH.2 = 0DH.3 = 0 is exactly right.  Component 1
+      // (SSE) is not enumerated by a sub-leaf at all (sub-leaf 1 is the
+      // features leaf): its size/offset (256 bytes at offset 160) live in the
+      // legacy FXSAVE region.  Reporting those numbers in 0DH.3 would describe
+      // MPX BNDREGS - which this CPU does not have - and advertising AVX-sized
+      // components while hiding AVX would be worse than the zeros.  Pinned by
+      // KatCpuidLeaf0D.
+      //
       Eax = 0;
       Ebx = 0;
       Ecx = 0;

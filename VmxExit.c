@@ -5491,13 +5491,24 @@ HandleInit (
   Ctx->InitAckCount++;
 
   //
-  // INIT resets the processor, and XCR0 is part of that reset: the guest must
-  // read 0x1 (x87 only) from XGETBV until it re-establishes the OSXSAVE
-  // contract.  Reset the shadow here, before any branch below can consume the
-  // event as a launch kick: an INIT that the hypervisor turns into an AP wake
-  // still resets the AP architecturally.
+  // Do NOT touch the guest's virtual XCR0 here.  INIT is not RESET: the SDM's
+  // INIT description resets the processor's internal state (which this handler
+  // models by entering the wait-for-SIPI park) but says nothing about XCR0, and
+  // IA32_XSS is likewise untouched.  Only a power-on RESET resets XCR0 - Bochs
+  // says so explicitly in init.cc, and its INIT path does not touch XCR0.
   //
-  XsaveResetCpu (CpuIndex);
+  // V26-1: an earlier audit claimed "after an INIT/S3 XCR0 should be
+  // architecturally XCR0_X87 (1)" and this handler demoted the shadow on that
+  // claim.  That is wrong, and demoting it corrupts the guest: an AP that had
+  // established XCR0 = 0x3 goes back to a shadow of 0x1 while the guest still
+  // believes 0x3, so the next XSAVE computes RFBM = XCR0 & EDX:EAX = 1,
+  // writes XSTATE_BV[1] = 0, and never saves or restores the XMM state on that
+  // AP.  The resulting cross-thread SSE corruption faults in whichever driver
+  // next uses XMM registers (observed as 0xD1s moving between WimFsf.sys and
+  // CI.dll!SymCryptSha1AppendBlocks).  A wrong audit claim became shipped code
+  // once; the XCR0 reset value is only correct where the platform really did
+  // reset, i.e. the S3 resume paths in S3Resume.c.
+  //
 
   //
   // Bounded evidence line: which CPUs actually take INIT exits, and in which

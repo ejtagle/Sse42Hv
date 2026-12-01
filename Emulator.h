@@ -172,6 +172,33 @@ EmulatorClearTestControlState (
   );
 
 //
+// Synthetic-path (KAT) override for the guest's current privilege level.  The
+// KAT harness runs with VMX off, so there is no guest CS selector to read;
+// some instructions carry a ring-0 requirement the emulator must enforce
+// itself (XSETBV: #GP(0) at CPL != 0) and that rule has to be testable.
+// Always paired with EmulatorClearTestCpl().
+//
+VOID
+EmulatorSetTestCpl (
+  IN UINT8  Cpl
+  );
+
+VOID
+EmulatorClearTestCpl (
+  VOID
+  );
+
+//
+// Guest CPL (0..3) for instruction-privilege checks: CS.RPL in a live guest,
+// CPL 3 for VM86, 0 when no VMX operation is in effect.  Honours the KAT
+// override above.
+//
+UINT8
+EmulatorGuestCpl (
+  VOID
+  );
+
+//
 // Synthetic-path (KAT) override for the guest-visible CR4, i.e. the value
 // CPUID.01H:ECX[27] (OSXSAVE) is derived from.  In a live guest that is
 // VMCS_CR4_READ_SHADOW (the real CR4 can never carry OSXSAVE on this host);

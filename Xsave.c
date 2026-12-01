@@ -134,16 +134,20 @@ XsaveCurrentXcr0 (
 //
 // Reset one CPU's XCR0 to its architectural reset value (x87 only).
 //
-// XCR0 is reset by INIT and by the platform reset that precedes an S3 resume,
-// but this per-CPU shadow is plain memory and does not reset itself.  Without
-// this a CPU that had enabled SSE (XCR0 = 0x3) reads 0x3 back from XGETBV after
-// an INIT or an S3 wake, while the architecture says 0x1.  Windows checks XCR0
-// during processor/AP bring-up before it re-establishes the OSXSAVE contract,
-// so a stale 0x3 lets it assume state that no longer exists.
+// XCR0 is reset by a power-on RESET - and only by a RESET.  INIT does NOT touch
+// XCR0 (or IA32_XSS); the SDM's INIT description lists the internal state it
+// resets and XCR0 is not part of it, and Bochs' init.cc resets XCR0 only on
+// RESET.  This per-CPU shadow is plain memory and does not reset itself, so the
+// one place the driver must mirror the architecture is the platform reset that
+// precedes an S3 resume: after it the CPU really does read XCR0 = 0x1, and a
+// stale 0x3 in the shadow would let the guest assume state that no longer
+// exists.
 //
-// Called from the INIT exit handler (VmxExit.c) and from both S3 re-arm entries
-// (S3Resume.c).  The caller passes the logical CPU index; out-of-range is a
-// no-op so a stale/unknown CPU can never index the array.
+// Called from both S3 re-arm entries (S3Resume.c) and MUST NOT be called from
+// the INIT exit handler: doing that demoted a guest that had established
+// XCR0 = 0x3 behind its back, and every later XSAVE then computed RFBM = 1 and
+// skipped the XMM state (V26-1).  The caller passes the logical CPU index;
+// out-of-range is a no-op so a stale/unknown CPU can never index the array.
 //
 VOID
 XsaveResetCpu (
@@ -249,7 +253,7 @@ XsaveGetGuestXcr0 (
 //   Value      - EDX:EAX packed 64-bit value the guest wants to write
 //
 // Returns EFI_SUCCESS or EFI_DEVICE_ERROR (the latter means the guest
-// would have taken #GP - bit 0 cleared, or unsupported selector).
+// would have taken #GP - CPL != 0, bit 0 cleared, or unsupported selector).
 //
 STATIC
 EFI_STATUS
@@ -258,6 +262,19 @@ XsaveXsetbvCore (
   UINT64  Value
   )
 {
+  //
+  // V26-2: XSETBV is a ring-0 instruction.  The SDM's #GP(0) list starts with
+  // "if the current privilege level is not 0" (real-address mode is CPL 0, so
+  // it is allowed).  The #UD intercept that dispatches here fires at every
+  // CPL, so without this check a ring-3 guest executing 0F 01 D1 would rewrite
+  // XCR0 - a privileged write the architecture never lets it make.  A VM86
+  // task counts as CPL 3 (same rule as EmulatorGetPagingState), so it faults
+  // here too; the SDM lists XSETBV as #UD in VM86, a distinction no guest this
+  // driver supports can observe.
+  //
+  if (EmulatorGuestCpl () != 0) {
+    return EFI_DEVICE_ERROR;     // would #GP(0)
+  }
   if (Selector != 0) {
     return EFI_DEVICE_ERROR;     // would #GP
   }
@@ -325,9 +342,16 @@ XsaveHandleXsetbvExit (
 // XGETBV (0F 01 D0) - return the value of an extended control
 // register into EDX:EAX.  ECX selects the register:
 //   ECX == 0 -> XCR0
-//   ECX == 1 -> XSS (supervisor-state) - we report 0
 //   else     -> #GP (we leave the guest's EAX/EDX untouched and
 //               return EFI_DEVICE_ERROR; caller injects #GP).
+//
+// V26-2: ECX == 1 is NOT valid here.  It would select XSS, but XGETBV with
+// ECX = 1 is architecturally available only when CPUID.(EAX=0DH,ECX=1):EAX[2]
+// (XG1) is 1 - and this driver reports that bit as 0 because it implements no
+// supervisor state (no XSAVES, no IA32_XSS).  The SDM's XGETBV #GP list spells
+// this out: "If an invalid XCR is specified in ECX (includes ECX = 1 if
+// CPUID.(EAX=0DH,ECX=1):EAX.XG1[bit 2] = 0)".  Returning 0 instead let a guest
+// read a non-existent XCR silently.
 //
 // Returns EFI_SUCCESS or EFI_DEVICE_ERROR.
 //
@@ -359,17 +383,9 @@ XsaveXgetbv (
     X86SetGpr64 (REG_RDX, mGuestXcr0 >> 32);
     return EFI_SUCCESS;
   }
-  if (Selector == 1) {
-    //
-    // XSS - supervisor state.  We support no supervisor state, so
-    // report 0.
-    //
-    X86SetGpr64 (REG_RAX, 0);
-    X86SetGpr64 (REG_RDX, 0);
-    return EFI_SUCCESS;
-  }
   //
-  // Unknown selector - guest would get #GP.
+  // ECX = 1 (XSS) is not advertised by CPUID.(0DH,1):EAX[2] = 0, and every
+  // other selector names no XCR at all: #GP, with EAX/EDX left untouched.
   //
   return EFI_DEVICE_ERROR;
 }
@@ -476,7 +492,6 @@ XsaveApplyLegacy (
   UINT8  *Current;
   UINT8   Xmm[16];
   UINT16  Fcw;
-  UINT32  Mxcsr;
 
   // Begin with the current live hardware state so unrequested XSAVE
   // components remain untouched, as required by XRSTOR semantics.
@@ -502,8 +517,14 @@ XsaveApplyLegacy (
       CopyMem (Current + 0x18, Src + 0x18, 0x08); // MXCSR and mask
       CopyMem (Current + 0xA0, Src + 0xA0, 0x100); // XMM0..XMM15
     } else {
-      Mxcsr = 0x1F80;
-      CopyMem (Current + 0x18, &Mxcsr, sizeof (Mxcsr));
+      //
+      // XSTATE_BV[1] = 0 initializes the XMM registers only.  MXCSR is still
+      // loaded from the area because RFBM[1] is set - the SDM's XRSTOR
+      // pseudocode loads it before the XSTATE_BV decision and notes "this step
+      // does not initialize MXCSR".  The caller validated the value (reserved
+      // bits 31:16 clear) before reaching here.
+      //
+      CopyMem (Current + 0x18, Src + 0x18, sizeof (UINT32));
       ZeroMem (Current + 0xA0, 0x100);
     }
   }
@@ -694,21 +715,35 @@ XsaveRestore (
     }
   }
 
-  // XRSTOR restores present selected components and initializes
-  // selected components whose XSTATE_BV bit is clear.  Components not
-  // selected by the request mask remain untouched.
   //
-  // Validate the MXCSR image before applying the SSE component.  XRSTOR on
-  // real hardware raises #GP for an MXCSR with reserved bits 31:16 set; the
+  // Validate the MXCSR image before applying anything.  XRSTOR on real
+  // hardware raises #GP for an MXCSR with reserved bits 31:16 set; the
   // emulator must not FXRSTOR such a value in VMX root, where the #GP would
   // land in the fatal root handler instead of the guest.
-  if ((Mask & XCR0_SSE) != 0 && (XstateBv & XCR0_SSE) != 0) {
+  //
+  // V26-2: the condition is RFBM[1] alone, not "RFBM[1] AND XSTATE_BV[1]".
+  // The SDM's XRSTOR operation (Vol. 1, 13.8, standard form) loads MXCSR from
+  // the legacy region whenever RFBM[1] = 1 OR RFBM[2] = 1 - even when
+  // XSTATE_BV[1] = 0, in which case only the XMM registers are initialized
+  // ("this step does not initialize MXCSR").  RFBM[2] cannot be set here
+  // because XCR0[2] can never be set (XSETBV rejects it), so RFBM[1] is the
+  // whole condition.  XSAVE already saves MXCSR on RFBM[1] alone (its
+  // RFBM[1] OR RFBM[2] rule), so conditioning the check on XSTATE_BV also
+  // made a save/restore pair asymmetric: a save with mask 3 writes a legal
+  // MXCSR that a restore with XSTATE_BV[1]=0 then refused to validate.
+  //
+  if ((Mask & XCR0_SSE) != 0) {
     UINT32  Mxcsr = *(CONST UINT32 *)(Area + 0x18);
     if ((Mxcsr & 0xFFFF0000u) != 0) {
       return EFI_DEVICE_ERROR;
     }
   }
 
+  //
+  // XRSTOR restores the selected components whose XSTATE_BV bit is set and
+  // initializes the selected components whose bit is clear; components not
+  // selected by the request mask are left untouched.
+  //
   XsaveApplyLegacy (Area, Mask, XstateBv);
 
   return EFI_SUCCESS;
