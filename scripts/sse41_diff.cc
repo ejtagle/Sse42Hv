@@ -639,6 +639,23 @@ static Out run_dut(InsnId id, const Case &c)
   return r;
 }
 
+//
+// The oracle's PINSR handlers take the inserted value from a GPR.  For a row
+// whose operand is MEMORY, the architectural source is the memory bytes, so the
+// oracle must be handed those bytes instead (the model has the same contract:
+// the handler reads memory and passes the value in).
+//
+static UINT64 row_effective_gpr(InsnId id, const Case &c)
+{
+  if (g_meta[id].shape == S_PINSR && c.MemoryForm) {
+    UINT64 v = 0;
+    unsigned n = g_meta[id].src_bytes ? g_meta[id].src_bytes : 16;
+    for (unsigned b = 0; b < n; b++) v |= (UINT64)c.B.u.bytes[b] << (8 * b);
+    return v;
+  }
+  return c.Gpr;
+}
+
 static Out run_oracle(InsnId id, const Case &c)
 {
   Out r;
@@ -681,7 +698,7 @@ static Out run_oracle(InsnId id, const Case &c)
     }
     case I_PINSRB: {
       Xmm op1 = a;
-      op1.xmmubyte(c.Imm & 0xF) = (UINT8)(c.Gpr & 0xFF);
+      op1.xmmubyte(c.Imm & 0xF) = (UINT8)(row_effective_gpr(id, c) & 0xFF);
       a = op1;
       break;
     }
@@ -740,7 +757,7 @@ static Out run_oracle(InsnId id, const Case &c)
     case I_PMULDQ: { Xmm o1 = a, o2 = b; xmm_pmuldq(&o1, &o2); a = o1; break; }
     case I_PINSRW: {
       Xmm op1 = a;
-      op1.xmm16u(c.Imm & 7) = (UINT16)(c.Gpr & 0xFFFF);
+      op1.xmm16u(c.Imm & 7) = (UINT16)(row_effective_gpr(id, c) & 0xFFFF);
       a = op1;
       break;
     }
@@ -1359,6 +1376,13 @@ static int emit_kat(const char *path)
         //
         if (formsel == 1 && (m.map == 2 && m.opcode == 0xC5))
           continue;
+        //
+        // MOVNTDQA has no register form: a ModRM.mod == 11 encoding is #UD,
+        // which the handler and the SSE41_ALIGN_MOVNTDQA KAT both pin.  Do not
+        // emit a register-form row for it.
+        //
+        if (formsel == 0 && insn == I_MOVNTDQA)
+          continue;
 
         KatRow *r = &rows[row_count++];
         memset(r, 0, sizeof(*r));
@@ -1431,7 +1455,11 @@ static int emit_kat(const char *path)
         c.A = r->A;
         c.B = r->B;
         c.Mask = r->Mask;
-        c.Gpr = r->Gpr;
+        c.Gpr = (m.shape == S_PINSR && formsel == 1) ? 0 : r->Gpr;
+        if (m.shape == S_PINSR && formsel == 1) {
+          for (unsigned b = 0; b < m.src_bytes; b++)
+            c.Gpr |= (UINT64)r->B.u.bytes[b] << (8 * b);
+        }
         c.Imm = imm;
         c.Mxcsr = r->Mxcsr;
         c.MemoryForm = (formsel == 1);
@@ -1441,6 +1469,14 @@ static int emit_kat(const char *path)
         r->OutGpr = ora.Gpr;
         r->Flags = ora.Flags;
         r->MemBytes = (m.shape == S_EXTRACT && formsel == 1) ? m.dst_bytes : 0;
+        if (m.shape == S_EXTRACT) {
+          //
+          // The extract encodings name the XMM source in ModR/M.reg (= xmm1),
+          // so the in-guest replay must find the source in XMM1.  The row's
+          // B field carries that source; mirror it into A.
+          //
+          r->A = r->B;
+        }
         if (r->MemBytes != 0) {
           //
           // The memory-destination form stores the extracted value, so the
@@ -1540,7 +1576,12 @@ static int emit_kat(const char *path)
       } else if (r->Form == 4) {
         if (ora.Gpr != r->OutGpr) ok = false;
       }
-      if (memcmp(&expect, &r->OutXmm, 16) != 0) ok = false;
+      //
+      // Extract rows do not write the XMM destination, and their A field was
+      // deliberately overwritten with the source (the instruction reads XMM1);
+      // only the GPR / memory expectation is meaningful for them.
+      //
+      if (m.shape != S_EXTRACT && memcmp(&expect, &r->OutXmm, 16) != 0) ok = false;
       if (ora.Flags != r->Flags) ok = false;
       checked++;
       if (!ok) {

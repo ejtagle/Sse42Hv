@@ -133,13 +133,38 @@ Results on this branch:
   the 8 (rounding mode, suppress) configurations**, plus 2^26 random doubles
   each: 34,359,738,368 + 536,870,912 cases, **0 divergences**.
 
-The in-guest KAT (`EmulatorKATSse41.h`, 1061 rows generated from the oracle)
+The in-guest KAT (`EmulatorKATSse41.h`, 1048 rows generated from the oracle)
 replays every opcode in register form, memory form, and the `REX.W` forms,
 through the real emulator at boot; `SSE41_KAT` fails the boot if any row
 diverges.  `SSE41_COVERAGE`, `SSE41_ALIGN_*`, `SSE41_PEXTRW_C5_MEM`,
 `SSE41_FP_XM` and `SSE41_PINSRQ_PEXTRQ` pin the table size, the Type-4/Type-5
 alignment split (including `MXCSR.MM`), the 0F C5 register-only rule, the #XM
 path, and the `pinsrq`/`pextrq` fix.
+
+## Hardware cross-check
+
+Bochs and SoftFloat are an oracle, not silicon, so the model was also compared
+against the real SSE4.1 instructions this host executes (`tmp/hwcross.cc`,
+throw-away harness): DPPS, DPPD and ROUNDPS over random operands and every
+rounding-mode / suppress / DAZ / FZ combination, comparing both the result and
+the MXCSR flag bits.  **433,664 cases, 0 divergences from Intel hardware.**
+(That check needs a host with SSE4.1; it is a development aid, not part of the
+shipped test.)
+
+## Rig results (no-regression proof only)
+
+Driver `Sse42HvDxe_sse41lin.efi` sha256 `D7E03A49...A117DC`, containers
+`lb_sse41-lin.bin` (`9065D3EA...21B4E`) and `lb_sse41-s3.bin`
+(`CA6CB167...F5450`):
+
+| Rig | Result | Wall | Exit |
+|---|---|---|---|
+| OVMF, 2 CPUs, /init | `Run /init`, 2 CPUs, KAT **119 passed / 0 failed**, `S3 ARMED` | 88.3 s | -1 (killed after marker) |
+| Clover, 2 CPUs, /init | `Run /init`, 2 CPUs, KAT **119 / 0**, `S3 ARMED` | 119.8 s | -1 |
+| Clover, 1 CPU, S3 | `S3INIT: WAKE-OK`, KAT **119 / 0**, `check_CR0` 0 / gate 0 / resets 0 | 173.7 s | -1 |
+
+(`exit -1` is the runner terminating Bochs once the stop marker is seen; the
+marker and the guest's own log lines are the pass condition.)
 
 ## The testing limit, stated plainly
 

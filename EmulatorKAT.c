@@ -4352,7 +4352,7 @@ KatSse41AlignMovntdqa (
 
   KAT_BEGIN ();
   SetMem (mSse41KatBuf, sizeof (mSse41KatBuf), 0x5A);
-  gGuestCurrent->Rbx = (UINT64)(UINTN)mSse41KatBuf + 1;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mSse41KatBuf;   // [rbx+1] via the disp8
   EmulatorSetTestMxcsr (0x1F80);
   EmulatorSetTestControlState (0, CR4_OSFXSR | BIT10);
   Status = EmulatorEmulateStream (mKatInsn_MOVNTDQA_RBX1,
@@ -4393,7 +4393,7 @@ KatSse41AlignBlendps (
 
   KAT_BEGIN ();
   SetMem (mSse41KatBuf, sizeof (mSse41KatBuf), 0x11);
-  gGuestCurrent->Rbx = (UINT64)(UINTN)mSse41KatBuf + 1;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mSse41KatBuf;   // [rbx+1] via the disp8
   EmulatorSetTestMxcsr (0x1F80);
   EmulatorSetTestControlState (0, CR4_OSFXSR | BIT10);
   Status = EmulatorEmulateStream (mKatInsn_BLENDPS_RBX1,
@@ -4444,7 +4444,7 @@ KatSse41AlignPmovsxbw (
     Expect[2 * i]     = (UINT8)(0x80 + i);
     Expect[2 * i + 1] = 0xFF;                 // sign extension
   }
-  gGuestCurrent->Rbx = (UINT64)(UINTN)mSse41KatBuf + 1;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mSse41KatBuf;   // [rbx+1] via the disp8
   EmulatorSetTestMxcsr (0x1F80);
   EmulatorSetTestControlState (0, CR4_OSFXSR | BIT10);
   Status = EmulatorEmulateStream (mKatInsn_PMOVSXBW_RBX1,
@@ -4459,7 +4459,11 @@ KatSse41AlignPmovsxbw (
   }
   X86GetXmm (1, Got);
   if (CompareMem (Got, Expect, sizeof (Got)) != 0) {
-    KAT_FAIL (SSE41_ALIGN_PMOVSXBW, "%a", "sign extension mismatch");
+    KAT_FAIL (SSE41_ALIGN_PMOVSXBW,
+              "sign extension mismatch: got %02x%02x%02x%02x %02x%02x%02x%02x exp %02x%02x%02x%02x %02x%02x%02x%02x",
+              Got[0], Got[1], Got[2], Got[3], Got[4], Got[5], Got[6], Got[7],
+              Expect[0], Expect[1], Expect[2], Expect[3],
+              Expect[4], Expect[5], Expect[6], Expect[7]);
     return;
   }
   KAT_PASS (SSE41_ALIGN_PMOVSXBW);
