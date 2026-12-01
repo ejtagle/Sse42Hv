@@ -169,6 +169,7 @@
   # docs/X2APIC_KVM_COMPAT.md.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat|FALSE
+  gSse42HvTokenSpaceGuid.PcdSse42HvHideSse41|FALSE
 
   #
   # Linux-only workaround for the MADT IO-APIC entry in the x2APIC profile

@@ -1971,10 +1971,35 @@ Sse42HvArmBootServicesRepair (
   VOID
   )
 {
+  CHAR8  Vendor[9];
+  UINTN  i;
+
   if ((gBS == NULL) || (gCompatBsState != 0)) {
     return;
   }
+
+  //
+  // V31 (C-1): make the firmware gate PROVABLE from a serial log.  The arm
+  // decision is the only thing that can ever let the post-ExitBootServices
+  // repair write into memory the OS now owns, so both outcomes are logged with
+  // the vendor string the decision was made from.  On the OVMF rig the Windows
+  // guest runs on, this must read "NOT armed ... not CLOVER".
+  //
+  SetMem (Vendor, sizeof (Vendor), 0);
+  if ((gST != NULL) && (gST->FirmwareVendor != NULL)) {
+    for (i = 0; (i < (sizeof (Vendor) - 1)) && (gST->FirmwareVendor[i] != 0); i++) {
+      Vendor[i] = (CHAR8)(gST->FirmwareVendor[i] & 0x7F);
+    }
+  }
+
   if (!Sse42HvIsCloverFirmware ()) {
+    DEBUG ((
+      DEBUG_INFO,
+      "[Sse42Hv] runtime-map compat: NOT armed - firmware vendor \"%a\" is not "
+      "CLOVER, so no firmware runtime driver calls gBS after ExitBootServices; "
+      "the post-EBS repair (and its write over OS-owned memory) cannot happen\n",
+      Vendor
+      ));
     return;
   }
 
@@ -1993,9 +2018,10 @@ Sse42HvArmBootServicesRepair (
   DEBUG ((
     DEBUG_INFO,
     "[Sse42Hv] runtime-map compat: boot-services table at 0x%lx saved "
-    "(%lu bytes), post-ExitBootServices repair armed\n",
+    "(%lu bytes), post-ExitBootServices repair armed (firmware vendor \"%a\")\n",
     gCompatBsPhys,
-    (UINT64)sizeof (gCompatSavedBs)
+    (UINT64)sizeof (gCompatSavedBs),
+    Vendor
     ));
 }
 

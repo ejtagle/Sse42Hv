@@ -1626,7 +1626,15 @@ EmuPblendw (
 
 // ===========================================================================
 // PINSRD  xmm, r/m32, imm8    66 0F 3A 22 /r ib
-//   Insert a 32-bit GPR / memory value into XMM lane imm8[1:0].
+// PINSRQ  xmm, r/m64, imm8    66 REX.W 0F 3A 22 /r ib
+//   Insert a 32/64-bit GPR / memory value into XMM lane imm8[1:0]
+//   (imm8[0] only for the 64-bit form, which has two quadword lanes).
+//
+// V31 (C-4): REX.W was ignored, so `pinsrq` decoded as the 32-bit form: the
+// value was truncated to 32 bits and written to the *dword* lane numbered by
+// imm8[1:0] instead of the selected quadword.  Nothing faulted - the guest got
+// a silently wrong XMM register, exactly the class of bug that corrupts a
+// hash/compare path without a visible error.
 // ===========================================================================
 STATIC
 EFI_STATUS
@@ -1634,22 +1642,36 @@ EmuPinsrd (
   X86_DECODED_INSN  *In
   )
 {
-  UINT8  Dst[16];
-  UINT32 Src;
-  UINT8  Lane;
+  UINT8    Dst[16];
+  UINT64   Src;
+  UINT8    Lane;
+  BOOLEAN  Wide;
 
   if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x22) {
     return EFI_UNSUPPORTED;
   }
-  Lane = (UINT8)In->Imm & 0x3;
+  Wide = (BOOLEAN)((In->Rex & REX_W) != 0);
+  Lane = (UINT8)In->Imm & (Wide ? 0x1 : 0x3);
 
   X86GetXmm (In->Reg, Dst);
   if (In->Mod == 3) {
-    Src = X86GetGpr32 ((X86_GPR)In->Rm);
+    Src = Wide ? X86GetGpr64 ((X86_GPR)In->Rm)
+               : (UINT64)X86GetGpr32 ((X86_GPR)In->Rm);
   } else {
-    GUEST_MEM_READ (In->MemAddr, &Src, sizeof (Src));
+    Src = 0;
+    if (Wide) {
+      GUEST_MEM_READ (In->MemAddr, &Src, sizeof (UINT64));
+    } else {
+      UINT32  Src32 = 0;
+      GUEST_MEM_READ (In->MemAddr, &Src32, sizeof (Src32));
+      Src = Src32;
+    }
   }
-  XmmSetLane32 (Dst, Lane, Src);
+  if (Wide) {
+    CopyMem (Dst + (UINTN)Lane * 8, &Src, sizeof (UINT64));
+  } else {
+    XmmSetLane32 (Dst, Lane, (UINT32)Src);
+  }
 
   X86SetXmm (In->Reg, Dst);
   return EFI_SUCCESS;
@@ -1657,9 +1679,15 @@ EmuPinsrd (
 
 // ===========================================================================
 // PEXTRD  r/m32, xmm, imm8    66 0F 3A 16 /r ib
-//   Extract 32-bit lane imm8[1:0] of XMM to a GPR or memory.  Note the
+// PEXTRQ  r/m64, xmm, imm8    66 REX.W 0F 3A 16 /r ib
+//   Extract 32/64-bit lane imm8[1:0] of XMM to a GPR or memory.  Note the
 //   operand order is reversed: ModR/M.reg is the source XMM, ModR/M.rm
-//   is the destination.
+//   is the destination.  Only imm8[0] selects a lane for the 64-bit form.
+//
+// V31 (C-4): same REX.W defect as PINSRD (see above) - `pextrq` returned the
+// low dword of the *dword* lane and wrote a 32-bit destination, so the upper
+// half of the value was lost and a zero-extended 32-bit destination clobbered
+// the upper half of the guest's 64-bit register.  No fault, no #GP.
 // ===========================================================================
 STATIC
 EFI_STATUS
@@ -1667,22 +1695,38 @@ EmuPextrd (
   X86_DECODED_INSN  *In
   )
 {
-  UINT8  Src[16];
-  UINT32 V;
-  UINT8  Lane;
+  UINT8    Src[16];
+  UINT64   V;
+  UINT8    Lane;
+  BOOLEAN  Wide;
 
   if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x16) {
     return EFI_UNSUPPORTED;
   }
-  Lane = (UINT8)In->Imm & 0x3;
+  Wide = (BOOLEAN)((In->Rex & REX_W) != 0);
+  Lane = (UINT8)In->Imm & (Wide ? 0x1 : 0x3);
 
   X86GetXmm (In->Reg, Src);
-  V = XmmLane32u (Src, Lane);
+  V = 0;
+  if (Wide) {
+    CopyMem (&V, Src + (UINTN)Lane * 8, sizeof (UINT64));
+  } else {
+    V = XmmLane32u (Src, Lane);
+  }
 
   if (In->Mod == 3) {
-    X86SetGpr32 ((X86_GPR)In->Rm, V);
+    if (Wide) {
+      X86SetGpr64 ((X86_GPR)In->Rm, V);
+    } else {
+      X86SetGpr32 ((X86_GPR)In->Rm, (UINT32)V);
+    }
   } else {
-    GUEST_MEM_WRITE (In->MemAddr, &V, sizeof (V));
+    if (Wide) {
+      GUEST_MEM_WRITE (In->MemAddr, &V, sizeof (UINT64));
+    } else {
+      UINT32  V32 = (UINT32)V;
+      GUEST_MEM_WRITE (In->MemAddr, &V32, sizeof (V32));
+    }
   }
   return EFI_SUCCESS;
 }

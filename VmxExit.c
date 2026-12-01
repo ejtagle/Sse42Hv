@@ -4042,15 +4042,71 @@ HandleException (
 // interrupts: an edge-triggered vector that the LAPIC has already ACKed is gone
 // from the ISR the moment the guest takes it, so overwriting it cannot be
 // repaired by the hardware re-raising - the classic recipe for a missed clock
-// tick and a CLOCK_WATCHDOG_TIMEOUT.  A small ring keeps up to
-// SSE42HV_INTR_QUEUE_DEPTH deliveries in flight per CPU.
+// tick and a CLOCK_WATCHDOG_TIMEOUT.  A ring keeps deliveries in flight per CPU.
 //
-#define SSE42HV_INTR_QUEUE_DEPTH  8
+// V31 (C-2): depth 8 -> 64.  Every entry in this ring has ALREADY been
+// acknowledged at the LAPIC (EXIT_CTRL_ACK_INTR is set), i.e. its In-Service
+// bit is set and only an EOI can clear it.  An overflow therefore used to be
+// unrecoverable: the evicted vector was never injected, no EOI ever arrived for
+// it, and that priority class stayed blocked on that CPU forever (all vectors
+// of equal or lower priority, including the OS's timer if it is the victim,
+// simply stop).  Depth 64 makes an overflow need 64 *distinct* vectors pending
+// while the guest cannot accept a single one, which the interrupt-window and
+// HLT/MWAIT exits below already work to prevent.  The overflow path is kept as
+// a last-resort backstop, and it now unblocks the class instead of wedging it.
+//
+#define SSE42HV_INTR_QUEUE_DEPTH  64
 
 STATIC UINT32  mIntrQueue[SSE42HV_MAX_VCPU][SSE42HV_INTR_QUEUE_DEPTH];
 STATIC UINT32  mIntrHead[SSE42HV_MAX_VCPU];
 STATIC UINT32  mIntrTail[SSE42HV_MAX_VCPU];
 STATIC UINT32  mIntrDropped[SSE42HV_MAX_VCPU];
+
+/**
+  End-of-interrupt to the real local APIC, from VMX root.
+
+  Used only by the overflow backstop: an ACKed vector that is abandoned must
+  receive exactly one EOI, or its ISR bit blocks the whole priority class on
+  this processor permanently.  The APIC base is read from the architectural MSR
+  (not from a cached copy) because the exit path runs from the relocated image.
+
+  Why not the "clear ACK_INTR_ON_EXIT while the ring is near full" design: with
+  that control clear the processor does not acknowledge the interrupt, so the
+  vector stays pending in the LAPIC IRR *and* still causes external-interrupt
+  exits; a resume therefore either exits again immediately or, if the vector is
+  injected to make progress, the guest receives it twice (once from the VM
+  entry, once when the LAPIC finally delivers the still-pending IRR bit).  Doing
+  that correctly means reworking delivery around interrupt-window exits on every
+  path, which is a far larger guest-visible change than the failure it prevents.
+**/
+STATIC
+VOID
+VmxRootLapicEoi (
+  VOID
+  )
+{
+  UINT64  ApicBase;
+
+  ApicBase = AsmReadMsr64 (0x1B);          // IA32_APIC_BASE
+  if ((ApicBase & 0x800) == 0) {           // bit 11: APIC global enable
+    return;
+  }
+  ApicBase &= 0x00000FFFFFF000ULL;         // physical base, 4 KiB aligned
+  if (ApicBase == 0) {
+    return;
+  }
+  MmioWrite32 ((UINTN)ApicBase + 0xB0, 0); // xAPIC EOI register
+}
+
+/** Interrupt priority class of a vector: the high nibble (SDM PPR rules). **/
+STATIC
+UINT32
+VmxIntrPriority (
+  IN UINT32  Info
+  )
+{
+  return (Info & 0xFF) >> 4;
+}
 
 STATIC
 BOOLEAN
@@ -4080,21 +4136,44 @@ VmxQueueInterrupt (
   }
   if ((Tail + 1) % SSE42HV_INTR_QUEUE_DEPTH == mIntrHead[CpuIndex]) {
     //
-    // Full: drop the OLDEST entry and keep the new one.  The previous shape
-    // dropped the INCOMING vector, which is the one that was just ACKed at the
-    // LAPIC (ACK_INTR_ON_EXIT) and can never be re-presented without an EOI -
-    // so a full ring lost the newest interrupt permanently.  Either way
-    // something is lost; count it, and report the first few and then every
-    // 256th so the loss is visible in a log that otherwise looks healthy.
+    // Full (C-2 backstop; unreachable with depth 64 in any configuration this
+    // platform can produce).  Every queued vector was ACKed at the LAPIC, so
+    // one of them has to be abandoned - but abandoning it silently is what
+    // wedged the priority class forever.  Evict the vector whose priority class
+    // the EOI below will actually clear (the highest-priority in-service one),
+    // unlink it, and raise exactly one EOI for it.  The class is unstuck; at
+    // worst one edge-triggered event is lost and, for a level-triggered source,
+    // the device re-asserts.
     //
-    mIntrHead[CpuIndex] = (mIntrHead[CpuIndex] + 1) % SSE42HV_INTR_QUEUE_DEPTH;
+    UINT32  Victim = mIntrHead[CpuIndex];
+    UINT32  VictimPri = VmxIntrPriority (mIntrQueue[CpuIndex][Victim]);
+    UINT32  VictimVector = mIntrQueue[CpuIndex][Victim] & 0xFF;
+    UINT32  Last = (Tail + SSE42HV_INTR_QUEUE_DEPTH - 1) % SSE42HV_INTR_QUEUE_DEPTH;
+
+    for (i = (Victim + 1) % SSE42HV_INTR_QUEUE_DEPTH; i != Tail;
+         i = (i + 1) % SSE42HV_INTR_QUEUE_DEPTH) {
+      UINT32  Pri = VmxIntrPriority (mIntrQueue[CpuIndex][i]);
+      if (Pri > VictimPri) {
+        VictimPri    = Pri;
+        Victim       = i;
+        VictimVector = mIntrQueue[CpuIndex][i] & 0xFF;
+      }
+    }
+    for (i = Victim; i != Last; i = (i + 1) % SSE42HV_INTR_QUEUE_DEPTH) {
+      mIntrQueue[CpuIndex][i] =
+        mIntrQueue[CpuIndex][(i + 1) % SSE42HV_INTR_QUEUE_DEPTH];
+    }
+    Tail = Last;
+    mIntrTail[CpuIndex] = Tail;
+    VmxRootLapicEoi ();
     mIntrDropped[CpuIndex]++;
     if (mIntrDropped[CpuIndex] <= 4 || (mIntrDropped[CpuIndex] % 256) == 0) {
       DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] interrupt queue full on cpu%lu - dropped oldest "
-              "(%lu dropped, new vector 0x%x)\n",
-              (UINT64)CpuIndex, (UINT64)mIntrDropped[CpuIndex],
-              (UINT32)(Info & 0xFF)));
+              "[Sse42Hv] interrupt queue full on cpu%lu - evicted vector 0x%x, "
+              "raised one EOI to unblock its priority class (%lu lost, new "
+              "vector 0x%x)\n",
+              (UINT64)CpuIndex, (UINT32)VictimVector,
+              (UINT64)mIntrDropped[CpuIndex], (UINT32)(Info & 0xFF)));
     }
   }
   mIntrQueue[CpuIndex][Tail] = Info;
@@ -4565,10 +4644,16 @@ Vm86DeliverPendingInterrupt (
   }
   VmxPopInterrupt (CpuIndex);
   if (!EmulateVm86HardwareInterrupt ((UINT8)(PendingInfo & 0xFF))) {
+    //
+    // C-2: the vector was ACKed at the LAPIC before it was queued, so it must
+    // be EOIed here even though it is being abandoned - otherwise its ISR bit
+    // blocks every interrupt of that priority class on this CPU forever.
+    //
+    VmxRootLapicEoi ();
     mIntrDropped[CpuIndex]++;
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] VM86: could not deliver vector 0x%x "
-            "(%lu interrupts lost on cpu%lu)\n",
+            "(%lu interrupts lost on cpu%lu, EOI raised to unblock the class)\n",
             (UINT32)(PendingInfo & 0xFF), (UINT64)mIntrDropped[CpuIndex],
             (UINT64)CpuIndex));
     return FALSE;
@@ -4855,13 +4940,33 @@ VmxResumeFailure (
 // saved copy back.  The table's page stays mapped after ExitBootServices only
 // because the compatibility layer reports boot-services memory as runtime.
 //
+// V31 (C-1): this write only ever happens on firmware that needs it.  The arm
+// path (Sse42HvArmBootServicesRepair) is gated on gST->FirmwareVendor being
+// CLOVER and publishes state 1 only in that case; on OVMF - the Windows rig -
+// the state stays 0 and neither this function nor its caller's state test can
+// reach the restore below, so the hypervisor never stamps firmware function
+// pointers over memory that firmware never told the OS to preserve.
+//
+// H-4: the check-then-act used to be unguarded.  Two CPUs can take a VM exit in
+// the instruction after ExitBootServices; both would pass the signature test
+// and both would copy, and one could be writing while the other was inside a
+// firmware runtime call reading the pointers being overwritten.  The interlock
+// below makes exactly one CPU the writer, and the field-by-field 8-byte stores
+// make any pointer a concurrent reader could observe whole.
+//
 VOID
 VmxCompatRepairBootServices (
   VOID
   )
 {
   EFI_BOOT_SERVICES  *Bs;
+  UINT64             *Src;
+  UINTN              Words;
+  UINTN              i;
 
+  //
+  // Cheap while disarmed: one load.  Only the CLOVER arm path ever writes 1.
+  //
   if ((gCompatBsState != 1) || (gCompatBsPhys == 0)) {
     return;
   }
@@ -4874,18 +4979,40 @@ VmxCompatRepairBootServices (
     return;
   }
 
-  CopyMem (
-    (VOID *)(UINTN)gCompatBsPhys,
-    &gCompatSavedBs,
-    sizeof (gCompatSavedBs)
+  //
+  // H-4 single-writer claim.  1 (armed) -> 3 (claimed) is taken by exactly one
+  // CPU; every other CPU returns and lets the winner finish.  State 3 is never
+  // written anywhere else, and 2 (restored) ends the repair for good.
+  //
+  if (InterlockedCompareExchange32 (&gCompatBsState, 1, 3) != 1) {
+    return;
+  }
+
+  //
+  // Restore whole pointer slots, not a byte stream: the saved table is 8-byte
+  // aligned, and an aligned 8-byte store is indivisible, so a CPU executing a
+  // firmware runtime routine either sees the old (zero) slot or the restored
+  // pointer - never a half-written address.  CopyMem makes no such promise.
+  //
+  Words = sizeof (gCompatSavedBs) / sizeof (UINT64);
+  STATIC_ASSERT (
+    (sizeof (EFI_BOOT_SERVICES) % sizeof (UINT64)) == 0,
+    "boot-services table must be a whole number of 8-byte slots"
     );
+  Src = (UINT64 *)(UINTN)&gCompatSavedBs;
+  for (i = 0; i < Words; i++) {
+    ((volatile UINT64 *)(UINTN)gCompatBsPhys)[i] = Src[i];
+  }
+  MemoryFence ();
+
   gCompatBsState = 2;
   DEBUG ((
     DEBUG_INFO,
     "[Sse42Hv] runtime-map compat: boot-services table restored at 0x%lx "
     "(firmware zeroed it at ExitBootServices; its runtime drivers still call "
-    "it)\n",
-    gCompatBsPhys
+    "it) - %lu pointer slots, single writer, EOI-free\n",
+    gCompatBsPhys,
+    (UINT64)Words
     ));
 }
 
@@ -5611,7 +5738,21 @@ HandleInit (
   // it is masked at delivery, and this branch is what keeps the park intact if
   // one does arrive.
   //
-  if (Ctx->SipiPark && Ctx->ApState != 3) {
+  // V31 (H-1): this "INIT is a no-op" branch is only true for a CPU that is
+  // really in WAIT_FOR_SIPI, and that park is only legal when IA32_VMX_MISC
+  // bit 8 is set.  On a CPU without the bit (Wolfdale/Penryn, i.e.
+  // VmxMiscWaitForSipiHw == 0) VmxSetupVmcsGuest launches the self-started AP
+  // ACTIVE and its stub HLT-parks it, so an INIT is NOT a no-op there: it is
+  // the only thing that produces a VM exit for the sender-side SIPI launch
+  // (the SIPI itself is masked in non-root and produces no exit on this CPU
+  // class).  The old code swallowed that INIT and re-parked the AP in HLT,
+  // which is exactly what the 2 -> 3 launch claim below must see: after an S3
+  // resume the wake path INITs every AP and waits for each one to come back,
+  // so every AP stayed parked and the OS waited forever.  Gate the branch on
+  // the hardware capability and let the HLT-parked case fall through to the
+  // claim CAS / SipiEmulateAndLaunch path.
+  //
+  if (Ctx->SipiPark && Ctx->ApState != 3 && gVmxHostBlock.VmxMiscWaitForSipiHw) {
     Ctx->WaitForSipi = TRUE;
     //
     // Keep the park - in an activity state this hardware can actually enter.
@@ -5623,15 +5764,8 @@ HandleInit (
     // the VmxMiscWaitForSipiSupported policy switch that the generic path
     // uses: this branch only runs for a CPU a self-start parked, and
     // VmxSetupVmcsGuest only enters that park when the hardware bit is set.
-    // With the bit clear the CPU was launched ACTIVE and is HLT-parked by its
-    // stub, so HLT is the state that preserves the park (and the SIPI is
-    // still the only event that starts it).
     //
-    if (gVmxHostBlock.VmxMiscWaitForSipiHw) {
-      (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
-    } else {
-      VmxParkApInHlt (CpuIndex);
-    }
+    (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
     #if SSE42HV_TRACE_EXITS
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] CPU%lu: INIT while parked in WAIT_FOR_SIPI - park kept "

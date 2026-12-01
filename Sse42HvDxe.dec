@@ -139,7 +139,16 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   # hypercall interface this driver does not implement.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvKvmCompat|FALSE|BOOLEAN|0x0000000B
-
+  #
+  # DIAGNOSTIC/AB (default FALSE): do not advertise CPUID.01H:ECX[19] (SSE4.1)
+  # while still advertising SSE4.2/POPCNT.  This exists ONLY to answer one
+  # question with a measurement: does the Windows 25H2 boot gate tolerate
+  # "SSE4.2 = 1, SSE4.1 = 0", a combination real silicon never offers?  If it
+  # does, withdrawing the SSE4.1 promise removes the "#UD into code CPUID said
+  # was legal" hazard for the SSE4.1 opcodes this emulator does not implement.
+  # Never enable it for anything but that test.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvHideSse41|FALSE|BOOLEAN|0x00000011
   #
   # DIAGNOSTIC (default FALSE): count every trapped x2APIC MSR read/write with
   # its last value and guest RIP, plus the external-interrupt vector

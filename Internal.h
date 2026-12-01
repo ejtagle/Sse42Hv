@@ -1023,6 +1023,16 @@ VmxCompatRepairBootServices (
   VOID
   );
 
+//
+// V31 (C-3): per-CPU "the last pass-through WRMSR raised #GP" flag.  The VMX
+// root #GP handler (VmxExitAsm.S) sets this CPU's byte when the bare WRMSR in
+// VmxMsrPassThroughWrite faults; HandleMsrWrite consumes it and delivers a
+// guest #GP(0) with RIP unadvanced instead of reporting a success that never
+// happened.  Referenced by name from VmxExitAsm.S, so it must stay a plain
+// array with external linkage.
+//
+extern UINT8  mMsrWriteGpFault[SSE42HV_MAX_VCPU];
+
 VOID
 VmxHostNotifyExitBootServices (
   VOID
