@@ -1727,6 +1727,35 @@ HandleMsrWrite (
         if (!IsSipiKick && (KickMask & ((UINT64)1 << Ap)) == 0) {
           continue;
         }
+        //
+        // H-3: the launch claim is a CAS on ApState (2 -> 3) won by the AP in
+        // HandleInit, and the masks above were computed from the state as it
+        // was when this ICR write was decoded.  A kick is only needed while
+        // the AP is still parked.  If it has already claimed the launch, an
+        // INIT sent now reaches a CPU that is executing in non-root and
+        // HandleInit's state-3 branch resets it to 1 - a tear-down of a CPU
+        // the guest never asked to reset (ApFreshLaunch only protects the one
+        // latched INIT delivered as the first exit).  Re-read the CAS result
+        // under the fence above and skip such a kick.
+        //
+        // Residual window: the AP can claim the launch between this load and
+        // the ICR write reaching it.  Closing that needs a per-AP "kick in
+        // flight" epoch that HandleInit consumes, i.e. a state-machine change
+        // on the 2-CPU bring-up path; see docs/V31_AUDIT_FIXES.md (H-3).  The
+        // check below removes the observed duplicate-kick teardown (the kick
+        // is sent seconds after the claim on this rig).
+        //
+        if (gVmxContext[Ap].ApState == 3) {
+          STATIC UINTN  mKickSkips = 0;
+          mKickSkips++;
+          if (mKickSkips <= 4 || (mKickSkips % 256) == 0) {
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SIPI: kick to CPU%lu skipped - the AP already "
+                    "claimed the launch (state 3, %lu skipped)\n",
+                    (UINT64)Ap, (UINT64)mKickSkips));
+          }
+          continue;
+        }
         if (IsSipiKick) {
           IpiStatus = ApicSendSipi (gVmxContext[Ap].ApicId, (UINT8)Vector);
         } else {
