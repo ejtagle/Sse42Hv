@@ -496,6 +496,18 @@ ApicLockX2ApicPlatform (
   // handoff), so the relocated copy must be told explicitly - otherwise the
   // guest's RDMSR/WRMSR emulation would still see x2APIC off.
   //
+  // M-2: the lock is not the only state mutated here.  The loop above also
+  // sets APIC_BASE[10] in mApicBaseMsr[] and flips mX2ApicMode[] for every
+  // CPU, and the exit path reads BOTH of those arrays from the relocated
+  // copy.  Syncing only the flag left the guest's APIC_BASE and mode looking
+  // pre-lock in the copy that actually runs the exits - invisible in the
+  // production profile (this function returns early unless the opt-in
+  // PcdSse42HvForceX2ApicPlatform is set), live in the x2APIC profile.
+  // Publish the whole arrays: every entry is written above, and an untouched
+  // entry copies an identical value.
+  //
+  VmxHostSyncScalar (mApicBaseMsr, sizeof (mApicBaseMsr));
+  VmxHostSyncScalar (mX2ApicMode,  sizeof (mX2ApicMode));
   VmxHostSyncScalar (&mX2ApicPlatformLocked, sizeof (mX2ApicPlatformLocked));
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] x2APIC platform locked for the OS: APIC_BASE[10]=1, "
