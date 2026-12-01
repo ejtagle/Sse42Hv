@@ -2449,7 +2449,7 @@ S3BuildParkSlots (
   }
 
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 park: %lu SIPI page(s) below 1 MiB%s\n",
+          "[Sse42Hv] S3 park: %lu SIPI page(s) below 1 MiB%a\n",
           (UINT64)ApCount,
           (ApCount != 0) ? "" : " (no APs to park)"));
 
