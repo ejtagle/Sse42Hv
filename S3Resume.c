@@ -2888,6 +2888,19 @@ S3ResumeInit (
           (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3VmxReArm),
           (UINT64)ParkPage, (UINT64)ApCount, (UINT64)NumCpus));
 
+  //
+  // H-2: same caveat as the wake-chain arm path above - DEBUG_ERROR because
+  // the firmware mask (0x80400040) filters DEBUG_WARN.  See
+  // docs/S3_REAL_HARDWARE_UNVALIDATED.md.
+  //
+  if (!gVmxHostBlock.VmxMiscWaitForSipiHw) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WARNING: IA32_VMX_MISC bit 8 = 0 (no WAIT_FOR_SIPI "
+            "activity state) - multi-vCPU S3 resume is UNVALIDATED on this "
+            "hardware; APs park in the HLT fallback and the wake path may not "
+            "re-launch them.  See docs/S3_REAL_HARDWARE_UNVALIDATED.md\n"));
+  }
+
   return EFI_SUCCESS;
 }
 
