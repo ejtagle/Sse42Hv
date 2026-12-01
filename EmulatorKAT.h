@@ -178,6 +178,23 @@ STATIC CONST UINT8  mKatInsn_CRC32_byte_DH_norex[] = { 0xF2, 0x0F, 0x38, 0xF0, 0
 STATIC CONST UINT8  mKatInsn_CRC32_byte_BH_norex[] = { 0xF2, 0x0F, 0x38, 0xF0, 0xC7 };
 
 //
+// CRC32 r32, R8B..R15B: REX.B extends the rm field to registers 8..15, and the
+// decoder stores that extension in In->Rm bit 3.  The pre-V29 emulator masked
+// it back off (`In->Rm & 7`) and therefore read AL/CL/DL/BL instead of the
+// low byte of R8..R15 - a silent wrong CRC for the byte-register forms of the
+// high registers.  REX = 0x41 (B only); ModR/M C0..C7 = mod=11, reg=0 (EAX),
+// rm=0..7 (R8..R15).
+//
+STATIC CONST UINT8  mKatInsn_CRC32_byte_R8B[]  = { 0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xC0 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_R9B[]  = { 0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xC1 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_R10B[] = { 0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xC2 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_R11B[] = { 0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xC3 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_R12B[] = { 0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xC4 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_R13B[] = { 0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xC5 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_R14B[] = { 0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xC6 };
+STATIC CONST UINT8  mKatInsn_CRC32_byte_R15B[] = { 0xF2, 0x41, 0x0F, 0x38, 0xF0, 0xC7 };
+
+//
 // PCMPESTRI xmm1, xmm2, imm8 - 66 0F 3A 61 /r ib.  The explicit-length
 // variant: lengths come from EAX (len A) and EDX (len B).
 // ModR/M 0xCA = (mod=11, reg=1=xmm1=A, rm=2=xmm2=B).  imm8=0x00 selects

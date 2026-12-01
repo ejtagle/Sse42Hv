@@ -650,6 +650,50 @@ XsaveRestore (
   //
   XstateBv = *(CONST UINT64 *)(Area + XSAVE_XSTATE_BV_OFF);
 
+  //
+  // XSAVE-header validation (SDM Vol. 1, 13.8 "Operation of XRSTOR", and the
+  // #GP list on the XRSTOR instruction page).  The real CPU never performed
+  // these checks for the guest because XRSTOR is #UD on this host (the
+  // instruction is emulated), so a malformed area would otherwise be accepted
+  // silently instead of faulting.  Every rejection below returns
+  // EFI_DEVICE_ERROR, which VmxExit.c converts into #GP(0) with guest RIP
+  // left at the XRSTOR.
+  //
+  //   * compacted form (XCOMP_BV[63] = 1) requires CPUID.(EAX=0DH,ECX=1):EAX
+  //     bit 1 (XSAVEC); this driver reports that bit as 0, so #GP(0).
+  //   * standard form: XCOMP_BV (bits 62:0) must be zero, and SDM also
+  //     requires header bytes 23:8 to be zero ("bytes 23:8 of the XSAVE
+  //     header are not all zero" -> #GP(0)).
+  //   * standard form: no XSTATE_BV bit may be set for a component whose
+  //     XCR0 bit is 0.
+  //
+  {
+    UINT64  CompBv;
+    UINTN   i;
+
+    CompBv = *(CONST UINT64 *)(Area + XSAVE_COMP_BV_OFF);
+    if ((CompBv & BIT63) != 0) {
+      return EFI_DEVICE_ERROR;           // compacted form, XSAVEC not supported
+    }
+    if (CompBv != 0) {
+      return EFI_DEVICE_ERROR;           // standard form: XCOMP_BV must be 0
+    }
+    for (i = 16; i < 24; i++) {
+      //
+      // Header bytes 8..23 are XCOMP_BV (already checked) plus reserved bytes
+      // 16..23.  Bytes 24..63 are architecturally ignored in the standard form
+      // (SDM checks 23:8 for standard and 63:16 for compacted), so they are
+      // deliberately not rejected here.
+      //
+      if (Area[XSAVE_HEADER_OFFSET + i] != 0) {
+        return EFI_DEVICE_ERROR;
+      }
+    }
+    if ((XstateBv & ~mGuestXcr0) != 0) {
+      return EFI_DEVICE_ERROR;           // component not enabled by XCR0
+    }
+  }
+
   // XRSTOR restores present selected components and initializes
   // selected components whose XSTATE_BV bit is clear.  Components not
   // selected by the request mask remain untouched.

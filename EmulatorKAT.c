@@ -78,10 +78,13 @@
 // GPR results.
 //
 
-// KAT entry context: per-test scratch buffer for memory operands
+// KAT entry context: per-test scratch buffer for memory operands.
+// mKatMem16 is the operand of the 16-bit-mode PCMPEQQ KAT, so it MUST be
+// 16-byte aligned: PCMPEQQ is a Type-4 SSE instruction and an unaligned m128
+// operand is #GP(0) (V29 alignment check).
 STATIC UINT32  mKatMem32;
 STATIC UINT64  mKatMem64;
-STATIC UINT8   mKatMem16[16];
+STATIC UINT8   mKatMem16[16] __attribute__((aligned (16)));
 
 //
 // VM86 / 16-bit regression vectors (v0.25.11).  In a 16-bit context the
@@ -105,6 +108,15 @@ STATIC CONST UINT8  mKatInsn_XSAVE_RAX[]             = { 0x0F,0xAE,0x20 };
 STATIC CONST UINT8  mKatInsn_XSAVE_RBX[]             = { 0x0F,0xAE,0x23 };
 STATIC CONST UINT8  mKatInsn_XSETBV[]                = { 0x0F,0x01,0xD1 };
 STATIC CONST UINT8  mKatInsn_XGETBV[]                = { 0x0F,0x01,0xD0 };
+//
+// XRSTOR [rbx]: 0F AE /5 with mod=00, reg=101, rm=011 -> ModR/M 0x2B.
+//
+STATIC CONST UINT8  mKatInsn_XRSTOR_RBX[]            = { 0x0F,0xAE,0x2B };
+//
+// Alignment vectors: m128 memory operand addressed as [rbx] (mod=00, rm=011).
+//
+STATIC CONST UINT8  mKatInsn_PCMPEQQ_MEM_RBX[]       = { 0x66,0x0F,0x38,0x29,0x03 };
+STATIC CONST UINT8  mKatInsn_PCMPISTRI_MEM_RBX[]     = { 0x66,0x0F,0x3A,0x63,0x03,0x00 };
 
 // PCMPEQQ: lane0 eq (0xFF-8), lane1 neq (0x00-8)
 STATIC CONST UINT8  mKatExpected_PCMPEQQ[] = {
@@ -827,6 +839,168 @@ KatCrc32_byte_BH_norex (
 }
 
 //
+// CRC32 r32, R8B..R15B (REX.B byte-register forms).
+//
+// Each vector puts a DIFFERENT byte in the source register (0x41..0x48) and
+// also leaves 0xFF/0xAA in RAX/RCX, so the pre-V29 bug - masking In->Rm with 7
+// and reading AL..BL instead of the R8B..R15B low bytes - produces a different
+// CRC and fails.  The expected values are CRCs of those single bytes over an
+// initial 0xFFFFFFFF (computed independently of the emulator).
+//
+STATIC
+VOID
+KatCrc32_byte_R8B (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->Rcx = 0xAA;        // the wrong decode would read this
+  gGuestCurrent->R8  = 0x41;        // 'A'
+  KAT_RUN (CRC32_byte_R8B);
+  // CRC32c(0xFFFFFFFF, 0x41) = 0x1E923211
+  if (gGuestCurrent->Rax != 0x1E923211UL) {
+    KAT_FAIL (CRC32_byte_R8B, "rax=0x%lx expected 0x1E923211", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_R8B);
+}
+
+STATIC
+VOID
+KatCrc32_byte_R9B (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->R9  = 0x42;
+  KAT_RUN (CRC32_byte_R9B);
+  // CRC32c(0xFFFFFFFF, 0x42) = 0x0DC2C1E5
+  if (gGuestCurrent->Rax != 0x0DC2C1E5UL) {
+    KAT_FAIL (CRC32_byte_R9B, "rax=0x%lx expected 0x0DC2C1E5", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_R9B);
+}
+
+STATIC
+VOID
+KatCrc32_byte_R10B (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->R10 = 0x43;
+  KAT_RUN (CRC32_byte_R10B);
+  // CRC32c(0xFFFFFFFF, 0x43) = 0xFFA942E6
+  if (gGuestCurrent->Rax != 0xFFA942E6UL) {
+    KAT_FAIL (CRC32_byte_R10B, "rax=0x%lx expected 0xFFA942E6", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_R10B);
+}
+
+STATIC
+VOID
+KatCrc32_byte_R11B (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->R11 = 0x44;
+  KAT_RUN (CRC32_byte_R11B);
+  // CRC32c(0xFFFFFFFF, 0x44) = 0x2B63260D
+  if (gGuestCurrent->Rax != 0x2B63260DUL) {
+    KAT_FAIL (CRC32_byte_R11B, "rax=0x%lx expected 0x2B63260D", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_R11B);
+}
+
+STATIC
+VOID
+KatCrc32_byte_R12B (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->R12 = 0x45;
+  KAT_RUN (CRC32_byte_R12B);
+  // CRC32c(0xFFFFFFFF, 0x45) = 0xD908A50E
+  if (gGuestCurrent->Rax != 0xD908A50EUL) {
+    KAT_FAIL (CRC32_byte_R12B, "rax=0x%lx expected 0xD908A50E", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_R12B);
+}
+
+STATIC
+VOID
+KatCrc32_byte_R13B (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->R13 = 0x46;
+  KAT_RUN (CRC32_byte_R13B);
+  // CRC32c(0xFFFFFFFF, 0x46) = 0xCA5856FA
+  if (gGuestCurrent->Rax != 0xCA5856FAUL) {
+    KAT_FAIL (CRC32_byte_R13B, "rax=0x%lx expected 0xCA5856FA", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_R13B);
+}
+
+STATIC
+VOID
+KatCrc32_byte_R14B (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->R14 = 0x47;
+  KAT_RUN (CRC32_byte_R14B);
+  // CRC32c(0xFFFFFFFF, 0x47) = 0x3833D5F9
+  if (gGuestCurrent->Rax != 0x3833D5F9UL) {
+    KAT_FAIL (CRC32_byte_R14B, "rax=0x%lx expected 0x3833D5F9", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_R14B);
+}
+
+STATIC
+VOID
+KatCrc32_byte_R15B (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0xFFFFFFFFULL;
+  gGuestCurrent->R15 = 0x48;
+  KAT_RUN (CRC32_byte_R15B);
+  // CRC32c(0xFFFFFFFF, 0x48) = 0x6620E9DD
+  if (gGuestCurrent->Rax != 0x6620E9DDUL) {
+    KAT_FAIL (CRC32_byte_R15B, "rax=0x%lx expected 0x6620E9DD", gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (CRC32_byte_R15B);
+}
+
+//
 // Architectural XMM guards.  The KAT harness runs with VMX off, so CR0/CR4
 // are supplied through the test override; what is checked is the emulator's
 // status (which the VM-exit dispatcher turns into the guest exception) and
@@ -1397,6 +1571,212 @@ KatXsaveXcr0Contract (
     return;
   }
   KAT_PASS (XSAVE_XCR0_CONTRACT);
+}
+
+//
+// XRSTOR XSAVE-header validation (SDM Vol. 1, 13.8 / the instruction's #GP
+// list).  These KATs pin the four architectural rejections that the emulator
+// used to miss: a compacted-format flag (XCOMP_BV[63]=1, but CPUID reports
+// XSAVEC=0), any other XCOMP_BV bit set in the standard form, a non-zero
+// reserved header byte, and an XSTATE_BV bit for a component XCR0 has disabled.
+// A malformed area must return EFI_DEVICE_ERROR, which the exit handler turns
+// into #GP(0); a well-formed one must still succeed (positive control).
+//
+STATIC UINT8  mKatXrstorArea[KAT_XSAVE_AREA_SIZE] __attribute__((aligned (64)));
+
+STATIC
+EFI_STATUS
+KatXrstorAreaRun (
+  IN UINT64  XstateBv,
+  IN UINT64  CompBv,
+  IN UINT8   Reserved16
+  )
+{
+  EFI_STATUS  Status;
+
+  //
+  // XCR0 = 0x3 through the real XSETBV path (the XSAVE guard needs the test
+  // CR4.OSXSAVE view).
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  ZeroMem (mKatXrstorArea, sizeof (mKatXrstorArea));
+  *(UINT64 *)(mKatXrstorArea + KAT_XSAVE_BV_OFF)     = XstateBv;
+  *(UINT64 *)(mKatXrstorArea + KAT_XSAVE_BV_OFF + 8) = CompBv;
+  mKatXrstorArea[KAT_XSAVE_BV_OFF + 16]              = Reserved16;
+  //
+  // Give the SSE part a legal MXCSR (0x1F80) so the header checks are the only
+  // thing a "well-formed" control can trip over.
+  //
+  *(UINT32 *)(mKatXrstorArea + 0x18) = 0x1F80;
+
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x3;                    // restore mask = x87|SSE
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXrstorArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XRSTOR_RBX, sizeof (mKatInsn_XRSTOR_RBX));
+  EmulatorClearTestControlState ();
+  return Status;
+}
+
+STATIC
+VOID
+KatXsaveXrstorHeaderOk (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  Status = KatXrstorAreaRun (0, 0, 0);
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVE_XRSTOR_HEADER_OK, "status=%r (well-formed area must succeed)", Status);
+    return;
+  }
+  KAT_PASS (XSAVE_XRSTOR_HEADER_OK);
+}
+
+STATIC
+VOID
+KatXsaveXrstorCompacted (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  Status = KatXrstorAreaRun (0, BIT63, 0);
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (XSAVE_XRSTOR_COMPACTED,
+              "status=%r expected EFI_DEVICE_ERROR (compacted form, XSAVEC=0)", Status);
+    return;
+  }
+  KAT_PASS (XSAVE_XRSTOR_COMPACTED);
+}
+
+STATIC
+VOID
+KatXsaveXrstorCompBv (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  Status = KatXrstorAreaRun (0, 0x1, 0);
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (XSAVE_XRSTOR_COMP_BV,
+              "status=%r expected EFI_DEVICE_ERROR (XCOMP_BV != 0 in standard form)",
+              Status);
+    return;
+  }
+  KAT_PASS (XSAVE_XRSTOR_COMP_BV);
+}
+
+STATIC
+VOID
+KatXsaveXrstorReserved (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  Status = KatXrstorAreaRun (0, 0, 0x01);
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (XSAVE_XRSTOR_RESERVED,
+              "status=%r expected EFI_DEVICE_ERROR (reserved header byte set)", Status);
+    return;
+  }
+  KAT_PASS (XSAVE_XRSTOR_RESERVED);
+}
+
+STATIC
+VOID
+KatXsaveXrstorXstateBv (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  //
+  // Bit 3 (unused/AVX-adjacent component) is not in XCR0=3: the standard form
+  // must reject an image that claims it is present.
+  //
+  Status = KatXrstorAreaRun (BIT3, 0, 0);
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (XSAVE_XRSTOR_XSTATE_BV,
+              "status=%r expected EFI_DEVICE_ERROR (XSTATE_BV bit not in XCR0)", Status);
+    return;
+  }
+  KAT_PASS (XSAVE_XRSTOR_XSTATE_BV);
+}
+
+//
+// 128-bit SSE memory-operand alignment (SDM Vol. 2A, Table 2-21 "Type 4").
+//
+// PCMPEQQ/PCMPGTQ/PTEST/PMULLD/PBLENDW/AES*/PCLMULQDQ are Type 4: an m128
+// memory operand must be 16-byte aligned or the instruction raises #GP(0).  The
+// PCMPxSTRx family is the documented exception - its SDM entry says it "does
+// not cause #GP if the memory operand is not aligned" - so the emulator must
+// reject the first kind and accept the second.  Both vectors address one byte
+// into a 16-byte-aligned scratch buffer, so only the alignment differs.
+//
+STATIC UINT8  mKatAlignBuf[32] __attribute__((aligned (16)));
+
+STATIC
+VOID
+KatAlignPcmpeqqUnaligned (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  SetMem (mKatAlignBuf, sizeof (mKatAlignBuf), 0x5A);
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatAlignBuf + 1;
+  Status = EmulatorEmulateStream (mKatInsn_PCMPEQQ_MEM_RBX, sizeof (mKatInsn_PCMPEQQ_MEM_RBX));
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (ALIGN_PCMPEQQ_UNALIGNED,
+              "status=%r expected EFI_DEVICE_ERROR (#GP for unaligned m128)", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (ALIGN_PCMPEQQ_UNALIGNED, "rip=0x%lx advanced but #GP must not", gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (ALIGN_PCMPEQQ_UNALIGNED);
+}
+
+STATIC
+VOID
+KatAlignPcmpistriUnaligned (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  SetMem (mKatAlignBuf, sizeof (mKatAlignBuf), 0x00);
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatAlignBuf + 1;
+  Status = EmulatorEmulateStream (mKatInsn_PCMPISTRI_MEM_RBX, sizeof (mKatInsn_PCMPISTRI_MEM_RBX));
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (ALIGN_PCMPISTRI_UNALIGNED,
+              "status=%r (PCMPISTRI must accept an unaligned m128 operand)", Status);
+    return;
+  }
+  KAT_PASS (ALIGN_PCMPISTRI_UNALIGNED);
 }
 
 //
@@ -3019,6 +3399,16 @@ EmulatorKAT (
   KatCrc32_byte_CH_norex ();
   KatCrc32_byte_DH_norex ();
   KatCrc32_byte_BH_norex ();
+  KatCrc32_byte_R8B ();
+  KatCrc32_byte_R9B ();
+  KatCrc32_byte_R10B ();
+  KatCrc32_byte_R11B ();
+  KatCrc32_byte_R12B ();
+  KatCrc32_byte_R13B ();
+  KatCrc32_byte_R14B ();
+  KatCrc32_byte_R15B ();
+  KatAlignPcmpeqqUnaligned ();
+  KatAlignPcmpistriUnaligned ();
   KatGuard_NM_CR0_TS ();
   KatGuard_UD_CR0_EM ();
   KatGuard_UD_NO_OSFXSR ();
@@ -3035,6 +3425,11 @@ EmulatorKAT (
   KatXsavePartialSse ();
   KatXsavePartialBoth ();
   KatXsaveXcr0Contract ();
+  KatXsaveXrstorHeaderOk ();
+  KatXsaveXrstorCompacted ();
+  KatXsaveXrstorCompBv ();
+  KatXsaveXrstorReserved ();
+  KatXsaveXrstorXstateBv ();
   KatApicSelfIpiDecode ();
   KatApicSelfIpiRoutes ();
   KatVm86IntIretRoundTrip ();

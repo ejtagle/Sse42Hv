@@ -287,6 +287,24 @@ AesXorRoundKey (
 }
 
 // ===========================================================================
+// Legacy (non-VEX) SSE forms with an m128 memory operand.
+//
+// These are "Type 4" SSE instructions: an m128 operand must be 16-byte
+// aligned or the instruction raises #GP(0) (SDM Vol. 2A, Table 2-21).  The
+// real CPU never faults here because the opcode is #UD on this host (AES-NI
+// and PCLMULQDQ are hidden in CPUID), so the emulator must raise it.  The
+// caller converts EFI_DEVICE_ERROR into #GP(0) without advancing RIP.
+// ===========================================================================
+STATIC
+BOOLEAN
+EmuMem128Aligned (
+  CONST X86_DECODED_INSN  *In
+  )
+{
+  return (BOOLEAN)((In->Mod == 3) || ((In->MemAddr & 0x0F) == 0));
+}
+
+// ===========================================================================
 // The five AES-NI opcodes.
 //
 // Per the Intel SDM Vol. 2A entries for AESENC/AESENCLAST/AESDEC/
@@ -324,6 +342,9 @@ EmuAes (
                           In->Opcode == 0xDD || In->Opcode == 0xDE ||
                           In->Opcode == 0xDF)))) {
     return EFI_UNSUPPORTED;
+  }
+  if (!EmuMem128Aligned (In)) {
+    return EFI_DEVICE_ERROR;             // #GP(0)
   }
 
   InitSbox ();
@@ -475,6 +496,9 @@ EmuPclmulqdq (
 
   if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x44) {
     return EFI_UNSUPPORTED;
+  }
+  if (!EmuMem128Aligned (In)) {
+    return EFI_DEVICE_ERROR;             // #GP(0)
   }
 
   X86GetXmm (In->Reg, Dst);

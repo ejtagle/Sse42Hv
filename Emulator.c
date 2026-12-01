@@ -1147,11 +1147,13 @@ EmuCrc32 (
       if (In->Rex != 0) {
         //
         // REX present: rm 4-7 encode SPL/BPL/SIL/DIL (low bytes of RSP/RBP/
-        // RSI/RDI); REX.B rm 8-15 encode R8B..R15B.  The decoder has OR-ed
-        // bit 3 into Rm, so mask it back off and read the low byte of the
-        // base register.
+        // RSI/RDI), and with REX.B rm 8-15 encode R8B..R15B.  In->Rm already
+        // carries the REX.B extension (bit 3) from Decode(), so the register
+        // index is used as-is: masking it with 7 read AL/CL/DL/BL for every
+        // R8B..R15B source, silently corrupting any checksum that used the
+        // high byte registers (V29: CRC32 r32, R8B..R15B).
         //
-        Src8 = (UINT8)X86GetGpr64 ((X86_GPR)(In->Rm & 7));
+        Src8 = (UINT8)X86GetGpr64 ((X86_GPR)In->Rm);
       } else {
         //
         // No REX: rm 4-7 encode AH/CH/DH/BH (high bytes of RAX/RCX/RDX/RBX).
@@ -1286,6 +1288,29 @@ XmmSetLane32 (
   CopyMem (Xmm + Lane * 4, &Value, 4);
 }
 
+//
+// Alignment requirement of a legacy (non-VEX) SSE m128 memory operand.
+//
+// Type-4 SSE instructions raise #GP(0) when an m128 operand is not 16-byte
+// aligned (SDM Vol. 2A, Table 2-21, "Type 4 Class Exception Conditions").
+// The guest never sees that fault from the real CPU - the instruction is #UD
+// on this host (SSE4.1/4.2 are hidden in CPUID) and we emulate it - so the
+// emulator has to raise it.  EFI_DEVICE_ERROR is converted by VmxExit.c into
+// #GP(0) with guest RIP left at the instruction.
+//
+// The PCMPxSTRx family is deliberately NOT checked: its SDM entry says the
+// instruction "does not cause #GP if the memory operand is not aligned to 16
+// Byte boundary", so an unaligned m128 there is architecturally legal.
+//
+STATIC
+BOOLEAN
+EmuMem128Aligned (
+  CONST X86_DECODED_INSN  *In
+  )
+{
+  return (BOOLEAN)((In->Mod == 3) || ((In->MemAddr & 0x0F) == 0));
+}
+
 // ===========================================================================
 // PCMPEQQ  xmm1, xmm2/m128     66 0F 38 29 /r
 //   Compare packed qword integers for equality; lane is all-1s if equal.
@@ -1302,6 +1327,9 @@ EmuPcmpeqq (
 
   if (!In->Legacy.Has66 || In->Map != 3 || In->Opcode != 0x29) {
     return EFI_UNSUPPORTED;
+  }
+  if (!EmuMem128Aligned (In)) {
+    return EFI_DEVICE_ERROR;             // #GP(0)
   }
 
   X86GetXmm (In->Reg, Dst);
@@ -1338,6 +1366,9 @@ EmuPcmpgtq (
   if (!In->Legacy.Has66 || In->Map != 3 || In->Opcode != 0x37) {
     return EFI_UNSUPPORTED;
   }
+  if (!EmuMem128Aligned (In)) {
+    return EFI_DEVICE_ERROR;             // #GP(0)
+  }
 
   X86GetXmm (In->Reg, Dst);
   if (In->Mod == 3) {
@@ -1373,6 +1404,9 @@ EmuPtest (
 
   if (!In->Legacy.Has66 || In->Map != 3 || In->Opcode != 0x17) {
     return EFI_UNSUPPORTED;
+  }
+  if (!EmuMem128Aligned (In)) {
+    return EFI_DEVICE_ERROR;             // #GP(0)
   }
 
   X86GetXmm (In->Reg, A);
@@ -1418,6 +1452,9 @@ EmuPmulld (
   if (!In->Legacy.Has66 || In->Map != 3 || In->Opcode != 0x40) {
     return EFI_UNSUPPORTED;
   }
+  if (!EmuMem128Aligned (In)) {
+    return EFI_DEVICE_ERROR;             // #GP(0)
+  }
 
   X86GetXmm (In->Reg, Dst);
   if (In->Mod == 3) {
@@ -1453,6 +1490,9 @@ EmuPblendw (
 
   if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x0E) {
     return EFI_UNSUPPORTED;
+  }
+  if (!EmuMem128Aligned (In)) {
+    return EFI_DEVICE_ERROR;             // #GP(0)
   }
   Imm = (UINT8)In->Imm;
 
