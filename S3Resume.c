@@ -2706,6 +2706,46 @@ S3ResumeInit (
   }
 
   //
+  // Multi-vCPU test-arm gate (PcdSse42HvS3TestArm, shipped default FALSE).
+  // Separate from PcdSse42HvS3Enable on purpose: that PCD stays the "S3 may be
+  // armed at all" switch, this one only decides whether the arm may happen on a
+  // platform with more than one vCPU.
+  //
+  // Why the split: a 2-vCPU resume has been measured to LOSE the APs.  The BSP
+  // comes back, the wake chain runs and the guest prints "S3INIT: WAKE-OK",
+  // but CPU1 is re-launched into a context that triple faults, so the guest
+  // reports "CPU1 failed to report alive state" and continues on one CPU - a
+  // multi-core machine that silently comes back as a single-core one.  A
+  // shipped build must not arm that by accident, so with the PCD FALSE the arm
+  // is refused HERE: S3Armed stays FALSE, Sse42HvAcpiApplyS3Policy removes
+  // \_S3 and HandleIoInstruction drops an S3-typed SLP_EN write.  Refusing is
+  // the fail-closed answer: the machine keeps running on every CPU.
+  //
+  // Rig builds set the PCD TRUE, which is what lets the Clover 2-CPU S3 rig
+  // still exercise the cycle - the regression test runs where we can run it.
+  // Real-hardware multi-vCPU resume remains UNVALIDATED either way (H-2, see
+  // docs/S3_REAL_HARDWARE_UNVALIDATED.md; that document also owns the
+  // IA32_VMX_MISC bit-8 caveat logged below, which is a different failure
+  // mode on top of this one).
+  //
+  if ((NumCpus > 1) && !FeaturePcdGet (PcdSse42HvS3TestArm)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 REFUSED: %lu vCPUs and PcdSse42HvS3TestArm = FALSE - "
+            "a multi-vCPU S3 resume is unvalidated and can lose every AP, so "
+            "S3 stays disarmed, \\_S3 is removed and S3-typed SLP_EN writes are "
+            "dropped.  Set PcdSse42HvS3TestArm only on a test build; see "
+            "docs/S3_REAL_HARDWARE_UNVALIDATED.md\n",
+            (UINT64)NumCpus));
+    return EFI_UNSUPPORTED;
+  }
+  if ((NumCpus > 1) && FeaturePcdGet (PcdSse42HvS3TestArm)) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] S3: TEST ARM - %lu vCPUs with PcdSse42HvS3TestArm = "
+            "TRUE; a multi-vCPU resume is test-only and unvalidated (H-2)\n",
+            (UINT64)NumCpus));
+  }
+
+  //
   // The firmware's S3 stack: without the save-state protocol there is
   // no boot script to hook, so S3 stays refused (v0.18.0 behaviour).
   //

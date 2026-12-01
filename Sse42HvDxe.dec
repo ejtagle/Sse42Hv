@@ -89,6 +89,29 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE|BOOLEAN|0x00000004
 
+  #
+  # S3 MULTI-vCPU TEST-ARM GATE (2026-12-01).  PcdSse42HvS3Enable above is the
+  # build-time "S3 may be armed at all" switch; this PCD is the separate
+  # "and may the arm happen on a platform with more than one vCPU" gate.  It
+  # exists because a 2-vCPU S3 resume is NOT something a shipped build may do
+  # by accident: the cycle has been measured to lose the APs (the BSP resumes
+  # and prints "S3INIT: WAKE-OK" while CPU1 is re-launched into a context that
+  # triple faults, so the guest then reports "CPU1 failed to report alive
+  # state").  Real-hardware multi-vCPU resume is UNVALIDATED in any case - see
+  # docs/S3_REAL_HARDWARE_UNVALIDATED.md, H-2.
+  #
+  # FALSE (shipped default): S3ResumeInit refuses to arm on a multi-vCPU
+  # platform.  S3Armed stays FALSE, so Sse42HvAcpiApplyS3Policy removes \_S3
+  # and HandleIoInstruction drops an S3-typed SLP_EN write: the machine keeps
+  # running on every CPU instead of sleeping into a resume that can come back
+  # with one.
+  #
+  # TRUE (rig builds only): the multi-vCPU arm is allowed, which is what lets
+  # the Clover 2-CPU S3 rig exercise suspend/resume at all - the regression
+  # test still runs where we can run it.  TEST-ONLY: never ship it TRUE.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|FALSE|BOOLEAN|0x00000012
+
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
 gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
