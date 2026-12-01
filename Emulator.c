@@ -156,7 +156,12 @@ STATIC EMULATOR_PENDING_FAULT mPendingFault[SSE42HV_MAX_VCPU];
 // the default size, ModR/M uses the 16-bit addressing forms and the
 // data-segment base must be added - none of which the long-mode decoder does.
 //
-STATIC BOOLEAN  mDecodeMode16 = FALSE;
+// The mode is PER CPU (M-1): EmulatorEmulate derives it from THIS CPU's
+// CS/EFER at every exit, but it used to live in one process-global, so a CPU
+// decoding a 16-bit VM86 thunk changed the width decisions of a sibling
+// decoding x64.  The value is already derived per exit; only its storage was
+// shared.  The +1 sentinel slot matches EmulatorCurrentCpuIndex().
+STATIC BOOLEAN  mDecodeMode16PerCpu[SSE42HV_MAX_VCPU + 1];
 
 //
 // Segment bases for the synthetic (KAT) path; only used while VMX is off,
@@ -177,7 +182,7 @@ EmulatorSetDecodeMode16 (
   IN BOOLEAN  Mode16
   )
 {
-  mDecodeMode16 = Mode16;
+  mDecodeMode16PerCpu[EmulatorCurrentCpuIndex ()] = Mode16;
 }
 
 VOID
@@ -954,11 +959,11 @@ Decode (
   // segment the default is 16 bits and 66/67 *raise* it to 32.  REX.W is
   // long-mode only and always means a 64-bit operand.
   //
-  Out->Mode16   = mDecodeMode16;
-  Out->Addr16   = (BOOLEAN)(mDecodeMode16 ? (Out->Legacy.HasAddrSize67 == 0)
-                                          : FALSE);
-  Out->OpSize16 = (BOOLEAN)(mDecodeMode16 ? (Out->Legacy.Has66 == 0)
-                                          : (Out->Legacy.Has66 != 0));
+  Out->Mode16   = mDecodeMode16PerCpu[EmulatorCurrentCpuIndex ()];
+  Out->Addr16   = (BOOLEAN)(Out->Mode16 ? (Out->Legacy.HasAddrSize67 == 0)
+                                        : FALSE);
+  Out->OpSize16 = (BOOLEAN)(Out->Mode16 ? (Out->Legacy.Has66 == 0)
+                                        : (Out->Legacy.Has66 != 0));
   if ((Rex & REX_W) != 0) {
     Out->OpSize16 = FALSE;
   }
