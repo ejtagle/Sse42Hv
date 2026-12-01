@@ -3757,7 +3757,8 @@ HandleException (
         UINT8    Bytes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         UINTN    k;
         UINT32   SkipNo  = ++mVm86SkipCount;
-        BOOLEAN  Detailed = (BOOLEAN)((mVm86SkipDetails < SSE42HV_VM86_SKIP_DETAILS) ||
+        BOOLEAN  FirstFew = (BOOLEAN)(mVm86SkipDetails < SSE42HV_VM86_SKIP_DETAILS);
+        BOOLEAN  Detailed = (BOOLEAN)(FirstFew ||
                                       ((SkipNo % SSE42HV_VM86_SKIP_SUMMARY) == 0));
 
         if (Detailed) {
@@ -3765,15 +3766,32 @@ HandleException (
           for (k = 0; k < sizeof (Bytes); k++) {
             (VOID)GetGuestBytes (RipLin + k, &Bytes[k], 1, TRUE, NULL);
           }
-          DEBUG ((DEBUG_ERROR,
-                  "[Sse42Hv] VM86: unhandled #GP #%lu at cs=0x%lx rip=0x%lx "
-                  "lin=0x%lx len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x"
-                  " - unhandled\n",
-                  (UINT64)SkipNo, (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
-                  (UINT64)RipLin, (UINT64)SkipLen,
-                  (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
-                  (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
-          if (mVm86SkipDetails < SSE42HV_VM86_SKIP_DETAILS) {
+          //
+          // V32/A2: the FIRST sites print at ERROR (a new unemulated instruction
+          // is a real finding and must survive a shipped build's ERROR-only
+          // level).  The periodic repeat prints at INFO: a thunk loop can reach
+          // this line hundreds of thousands of times in one boot (measured:
+          // ~900 ERROR lines per Clover boot before this split), and repeating
+          // "still skipping" in VMX root with IF=0 costs more than it tells us.
+          //
+          if (FirstFew) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] VM86: unhandled #GP #%lu at cs=0x%lx rip=0x%lx "
+                    "lin=0x%lx len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x"
+                    " - unhandled\n",
+                    (UINT64)SkipNo, (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
+                    (UINT64)RipLin, (UINT64)SkipLen,
+                    (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
+                    (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
+          } else {
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] VM86: still skipping #GP #%lu at rip=0x%lx "
+                    "bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                    (UINT64)SkipNo, (UINT64)gGuestCurrent->OrigRip,
+                    (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
+                    (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
+          }
+          if (FirstFew) {
             UINTN  Rfl = 0;
             UINTN  Cr0 = 0;
             UINTN  Cr4 = 0;
@@ -3834,7 +3852,12 @@ HandleException (
         }
 
         if (Detailed) {
-          DEBUG ((DEBUG_ERROR,
+          //
+          // V32/A2: first sites at ERROR (new finding survives a shipped
+          // build), periodic repeats at INFO (diagnostic builds only) - a thunk
+          // skip loop reaches this line hundreds of times per boot.
+          //
+          DEBUG ((FirstFew ? DEBUG_ERROR : DEBUG_INFO,
                   "[Sse42Hv] VM86: unhandled #GP #%lu at rip=0x%lx - skipping "
                   "%lu byte(s) and resuming (v20 policy; set "
                   "PcdSse42HvVm86GpHalt=TRUE to halt)\n",
