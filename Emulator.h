@@ -78,6 +78,7 @@ VmxGetCurrentGuestState (
 //
 #define EMULATOR_STATUS_UD   EFIERR (0x2E01)
 #define EMULATOR_STATUS_NM   EFIERR (0x2E02)
+#define EMULATOR_STATUS_XM   EFIERR (0x2E03)
 
 // Guest-linear memory accessors used by all instruction emulators.  These
 // translate with the active VMCS paging state and access guest physical
@@ -189,6 +190,34 @@ EmulatorClearTestCpl (
   );
 
 //
+// Synthetic-path (KAT) override for MXCSR.  The SSE4.1 floating-point
+// instructions (ROUNDPS/PD/SS/SD, DPPS, DPPD) read the rounding mode and the
+// DAZ/FZ bits and update the six exception-flag bits.  In a live guest that is
+// the MXCSR from the FXSAVE snapshot taken at VM-exit entry; the KAT harness
+// runs with VMX off, so it supplies the value here and reads back the flags
+// the emulator produced.
+//
+UINTN
+EmulatorSse41OpcodeCount (
+  VOID
+  );
+
+VOID
+EmulatorSetTestMxcsr (
+  IN UINT32  Mxcsr
+  );
+
+VOID
+EmulatorClearTestMxcsr (
+  VOID
+  );
+
+UINT32
+EmulatorGetTestMxcsr (
+  VOID
+  );
+
+//
 // Guest CPL (0..3) for instruction-privilege checks: CS.RPL in a live guest,
 // CPL 3 for VM86, 0 when no VMX operation is in effect.  Honours the KAT
 // override above.
@@ -223,11 +252,13 @@ CpuidClearTestCr4View (
 // line per KAT to the serial console.
 //
 // C3 (v0.25.8): the harness ALWAYS runs at boot (no longer gated on
-// PcdSse42HvVerbose).  It is cheap - 30 emulator invocations - and any
-// failure indicates an emulator defect that would silently corrupt the
-// Win11 bootloader's data path.  The caller MUST refuse to VMLAUNCH
-// the guest if this returns an error.  See EmulatorKAT.c for the full
-// list (28 KATs across 14 handlers).
+// PcdSse42HvVerbose).  It is cheap - a few thousand emulator invocations -
+// and any failure indicates an emulator defect that would silently corrupt
+// the Win11 bootloader's data path.  The caller MUST refuse to VMLAUNCH
+// the guest if this returns an error.  See EmulatorKAT.c for the full list;
+// the hand-written KATs cover the guards, the memory walker and every
+// instruction form, and the generated tables (PCMPxSTRx and SSE4.1) replay
+// oracle-computed vectors for every opcode.
 //
 EFI_STATUS
 EmulatorKAT (
@@ -264,6 +295,25 @@ XsaveEmulate (
 UINT64
 XsaveGetGuestXcr0 (
   VOID
+  );
+
+//
+// The guest's MXCSR, as snapshotted by XsaveGuestFpuSave() at VM-exit entry
+// and reinstated by XsaveGuestFpuRestore() before VMRESUME.  The SSE4.1
+// floating-point emulators read the rounding mode / DAZ / FZ from it and OR
+// their exception flags into it, so the guest observes architecturally correct
+// MXCSR state across an emulated instruction.  Outside VMX operation (the KAT
+// harness) there is no snapshot: the getter reports the architectural reset
+// value and the setter is a no-op - the KAT overrides MXCSR itself.
+//
+UINT32
+XsaveGetGuestMxcsr (
+  VOID
+  );
+
+VOID
+XsaveSetGuestMxcsr (
+  IN UINT32  Mxcsr
   );
 
 //

@@ -352,8 +352,17 @@ CpuidHandle (
       Ecx |= CPUID_FEATURE_POPCNT;
       //
       // POLICY: advertise exactly what Windows 11 25H2 requires, and
-      // nothing else - SSE4.1 (native on 45 nm Core 2 anyway), SSE4.2,
-      // POPCNT, and XSAVE/OSXSAVE.
+      // nothing else - SSE4.1, SSE4.2, POPCNT, and XSAVE/OSXSAVE.
+      //
+      // SSE4.1 is native on 45 nm Core 2 (Wolfdale/Penryn) but *not* on the
+      // 65 nm parts (Conroe/Kentsfield) this driver also installs on, where
+      // every SSE4.1 instruction raises #UD.  Advertising the bit is only
+      // honest because the emulator implements the whole set: the 41 opcodes
+      // in Emulator.c's SSE4.1 table plus PCMPEQQ, PBLENDW, PINSRD/Q,
+      // PEXTRD/Q, PTEST and PMULLD (PCMPGTQ is SSE4.2).  The boot-time KAT
+      // replays oracle-generated vectors for every one of them and pins the
+      // table size, so a missing handler fails the KAT instead of #UD-ing in
+      // a guest that CPUID told the instruction exists.
       //
       // XSAVE/OSXSAVE are advertised because 25H2 treats them as a hard
       // prerequisite (its loader spins / #UD-loops without them).  The

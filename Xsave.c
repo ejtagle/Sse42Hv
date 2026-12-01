@@ -236,6 +236,50 @@ XsaveGuestFpuRestore (
 }
 
 //
+// MXCSR accessors for the SSE4.1 floating-point emulators (ROUNDPS/PD/SS/SD,
+// DPPS, DPPD).  The value lives in the FXSAVE snapshot, so an emulated
+// instruction sees the guest's rounding mode and its flag updates reach the
+// guest through the restore above.  Outside VMX operation there is no guest
+// snapshot (and no guest): report the architectural reset value, ignore
+// writes, and let the KAT harness supply its own MXCSR through
+// EmulatorSetTestMxcsr().
+//
+UINT32
+XsaveGetGuestMxcsr (
+  VOID
+  )
+{
+  UINTN  CpuIndex;
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return 0x1F80;
+  }
+  if (!gVmxContext[CpuIndex].VmxOn) {
+    return 0x1F80;
+  }
+  // MXCSR lives at offset 0x18 of the FXSAVE image (SDM Vol. 1, 10.5.1).
+  return *(UINT32 *)(mGuestFxAreaPerCpu[CpuIndex].Buffer + 0x18);
+}
+
+VOID
+XsaveSetGuestMxcsr (
+  IN UINT32  Mxcsr
+  )
+{
+  UINTN  CpuIndex;
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  if (!gVmxContext[CpuIndex].VmxOn) {
+    return;
+  }
+  *(UINT32 *)(mGuestFxAreaPerCpu[CpuIndex].Buffer + 0x18) = Mxcsr;
+}
+
+//
 // Public accessors used by Cpuid.c to report the guest's view of the
 // XSAVE state.
 //

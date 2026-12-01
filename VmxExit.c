@@ -380,6 +380,7 @@ STATIC UINT64 mRootNmiReported[SSE42HV_MAX_VCPU];
 
 #define VECTOR_UD  6
 #define VECTOR_NM  7
+#define VECTOR_XM  19
 #define VECTOR_GP  13
 #define VECTOR_PF  14
 
@@ -3893,8 +3894,21 @@ HandleException (
   // #NM is what lets its handler save the state instead of the emulator
   // silently clobbering XMM across a context switch.
   //
-  if ((Status == EMULATOR_STATUS_UD) || (Status == EMULATOR_STATUS_NM)) {
-    UINTN  GuardVector = (Status == EMULATOR_STATUS_NM) ? VECTOR_NM : VECTOR_UD;
+  //
+  // Architectural XMM guards from the emulator (Emulator.h): CR0.EM=1 or
+  // CR4.OSFXSR=0 means #UD, CR0.TS=1 means #NM (vector 7, no error code).
+  // EMULATOR_STATUS_XM is an unmasked SIMD floating-point exception raised by
+  // an emulated SSE4.1 instruction (vector 19, #XM, no error code).
+  // Guest RIP is deliberately NOT advanced: the instruction did not execute.
+  // WIN-CRITICAL: Windows uses CR0.TS for lazy kernel FPU state; injecting
+  // #NM is what lets its handler save the state instead of the emulator
+  // silently clobbering XMM across a context switch.
+  //
+  if ((Status == EMULATOR_STATUS_UD) || (Status == EMULATOR_STATUS_NM) ||
+      (Status == EMULATOR_STATUS_XM)) {
+    UINTN  GuardVector = (Status == EMULATOR_STATUS_NM) ? VECTOR_NM
+                       : (Status == EMULATOR_STATUS_XM) ? VECTOR_XM
+                       : VECTOR_UD;
 
     VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
                             VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
