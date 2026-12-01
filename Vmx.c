@@ -146,7 +146,6 @@ VmxAdjustControl (
   //
   Ctl = (Ctl & (Allowed1 | Allowed0)) | Allowed0;
   return Ctl;
-  return Ctl;
 }
 
 STATIC

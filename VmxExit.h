@@ -32,6 +32,19 @@ VmxExitDispatch (
   );
 
 //
+// Deliver #GP(0) to the guest for an instruction the hypervisor refused to
+// execute: reserved bits in a CR8 write (SDM Vol. 2B: MOV to CR8) or a
+// non-canonical value written to a canonical MSR (SDM Vol. 2B: WRMSR).  The
+// guest's RIP is deliberately NOT advanced - the instruction must not retire -
+// and the entry-interruption-info field is armed for the next VM entry, exactly
+// like the emulator's EFI_DEVICE_ERROR path.
+//
+EXIT_ACTION
+VmxInjectGuestGp0 (
+  VOID
+  );
+
+//
 // V28: arm HLT exiting on a firmware-started AP's VMCS so its firmware park
 // HLT is seen and can be turned into the WAIT_FOR_SIPI park (see the long
 // comment on ApHltWatch in Internal.h and VmxApHltParkToWaitForSipi in

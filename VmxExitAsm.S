@@ -518,13 +518,44 @@ ASM_PFX(VmxHostFatalException):
     jmp    .Lroot_fatal_halt
 
 
+# -----------------------------------------------------------------------------
+# Guest-indexed MSR pass-through instructions (H2, v0.25.8; hardened in v29).
+#
+# HandleMsrRead/HandleMsrWrite pre-validate the guest's MSR index
+# (MsrIsPlausiblyPresent) and then execute the real instruction in VMX root.
+# If the CPU disagrees with that list, the instruction raises #GP - and these
+# are the ONLY two instructions from which VmxHostGpHandler recovers.  The
+# handler below compares the faulting RIP against the EXACT range of the
+# rdmsr/wrmsr here; any other root #GP is a genuine hypervisor defect and halts
+# with POST 0xEF instead of skipping two bytes into whatever follows.
+#
+# The ranges are exact on purpose: VmxMsrPassThroughRead starts at the rdmsr
+# and .LVmxMsrReadEnd is the byte after it, likewise for the wrmsr.
+# -----------------------------------------------------------------------------
+ASM_GLOBAL ASM_PFX(VmxMsrPassThroughRead)
+ASM_PFX(VmxMsrPassThroughRead):
+    rdmsr                          # ECX = MSR -> EDX:EAX
+.LVmxMsrReadEnd:
+    shlq   $32, %rdx
+    orq    %rdx, %rax              # on the recovery path the rdmsr was skipped:
+    ret                            #  RAX/RDX were zeroed, so this returns 0
+
+ASM_GLOBAL ASM_PFX(VmxMsrPassThroughWrite)
+ASM_PFX(VmxMsrPassThroughWrite):
+    movq   %rdx, %rax              # EDX:EAX = 64-bit value
+    shrq   $32, %rdx
+.LVmxMsrWriteInsn:
+    wrmsr                          # ECX = MSR, EDX:EAX = value
+.LVmxMsrWriteEnd:
+    ret
+
 # H2 (v0.25.8): VMX-root #GP handler (IDT vector 13).
 #
 # A pass-through RDMSR/WRMSR in HandleMsrRead/HandleMsrWrite executes a
-# bare AsmReadMsr64/AsmWriteMsr64 against the guest-supplied MSR index.
-# If the index is non-existent on this CPU model, the instruction raises
-# #GP.  Because every other IDT vector routes to VmxHostFatalException,
-# that #GP used to halt the machine.
+# dedicated wrapper (VmxMsrPassThroughRead/Write, above) with the
+# guest-supplied MSR index.  If the index is non-existent on this CPU model,
+# the instruction raises #GP.  Because every other IDT vector routes to
+# VmxHostFatalException, that #GP used to halt the machine.
 #
 # This handler recovers instead.  It is installed ONLY at vector 13; all
 # other vectors remain fatal.  Recovery policy:
@@ -536,15 +567,13 @@ ASM_PFX(VmxHostFatalException):
 #   - IF stays cleared (interrupt gate semantics); the caller re-enables
 #     IF as part of VMRESUME.
 #
-# The handler does NOT distinguish "GP from RDMSR/WRMSR" from "GP from
-# anything else".  A #GP from a genuinely corrupt root state would be
-# masked here - but the alternative (halt) is no better, and the
-# HandleMsrRead/HandleMsrWrite pre-validation (see Msr.c) ensures the
-# only path that reaches a bare RDMSR/WRMSR is one we already vetted.
-# An unexpected #GP from elsewhere will still be caught by the
-# pre-validation returning EFI_SUCCESS-with-zero and the subsequent
-# VMRESUME; if the guest then misbehaves, the problem surfaces as a
-# guest-side fault rather than a host hang.
+# V29: the handler DOES distinguish a #GP from the pass-through wrapper from a
+# #GP from anything else.  It compares the faulting RIP against the exact
+# ranges of VmxMsrPassThroughRead/VmxMsrPassThroughWrite (above) and recovers
+# only there; every other root #GP latches POST 0xEF and halts.  Skipping two
+# bytes on an arbitrary root fault resumed execution in the middle of an
+# unknown instruction with corrupted state, which is silent corruption: a
+# genuine hypervisor bug must stop the machine instead.
 #
 # Stack frame on entry (no error code for #GP via interrupt gate? NO -
 # #GP DOES push an error code, which is always 0 for non-IRET #GP).
@@ -552,9 +581,50 @@ ASM_PFX(VmxHostFatalException):
 ASM_GLOBAL ASM_PFX(VmxHostGpHandler)
 ASM_PFX(VmxHostGpHandler):
     # ErrorCode is on top of stack (pushed by CPU, always 0 for #GP).
-    # Discard it, then advance the saved RIP by 2 and zero RAX/RDX.
+    # The saved RIP is at [RSP+8].
     movq   8(%rsp), %rax          # saved RIP (above ErrorCode)
-    addq   $2, %rax               # skip the faulting RDMSR/WRMSR
+
+    #
+    # Recover ONLY if the faulting instruction is the known pass-through
+    # wrapper above.  The old handler skipped two bytes for ANY root #GP, which
+    # turned a genuine root defect into "resume in the middle of an arbitrary
+    # instruction" - silent corruption by construction.  Validate the exact
+    # ranges instead: [VmxMsrPassThroughRead, .LVmxMsrReadEnd) and
+    # [.LVmxMsrWriteInsn, .LVmxMsrWriteEnd).
+    #
+    leaq   ASM_PFX(VmxMsrPassThroughRead)(%rip), %rcx
+    cmpq   %rcx, %rax
+    jb     .Lgp_try_write
+    leaq   .LVmxMsrReadEnd(%rip), %rcx
+    cmpq   %rcx, %rax
+    jb     .Lgp_recover
+.Lgp_try_write:
+    leaq   .LVmxMsrWriteInsn(%rip), %rcx
+    cmpq   %rcx, %rax
+    jb     .Lgp_unexpected
+    leaq   .LVmxMsrWriteEnd(%rip), %rcx
+    cmpq   %rcx, %rax
+    jb     .Lgp_recover
+
+.Lgp_unexpected:
+    #
+    # V29: an unrecognised root #GP is FATAL.  Use the POST code the driver's
+    # other root-mode fatal sinks use (0xEF) so a POST card records it, and
+    # stop.  No DEBUG() and no unwinding here: the interrupted root state is
+    # unknown (this may not even be a VM-exit context).
+    #
+    movb   $0xEF, %al
+    outb   %al, $0x80
+    cli
+.Lgp_halt:
+    hlt
+    jmp    .Lgp_halt
+
+.Lgp_recover:
+    # Known pass-through RDMSR/WRMSR: skip its two bytes, zero RAX/RDX (the
+    # RDMSR result; for a failed WRMSR they are dead), discard the error code
+    # and return to the instruction after the faulting one.
+    addq   $2, %rax
     movq   %rax, 8(%rsp)          # write back advanced RIP
     xorl   %eax, %eax             # RAX = 0
     movl   %eax, %edx             # RDX = 0  (high 32 bits; safe, we zeroed eax)

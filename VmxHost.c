@@ -470,6 +470,10 @@ VmxHostBuildIdt (
   // instruction and zeros RAX/RDX, so HandleMsrRead/HandleMsrWrite can
   // return a clean 0 instead of halting the machine.
   //
+  // V29: that recovery is now restricted to the two dedicated pass-through
+  // instructions in VmxExitAsm.S (the handler validates the faulting RIP);
+  // every other root #GP halts with POST 0xEF instead of being skipped.
+  //
   GpHandler = VmxHostGetRelocatedSymbol ((UINTN)VmxHostGpHandler);
   Idt[VMX_HOST_GP_VECTOR].OffsetLow    = (UINT16)GpHandler;
   Idt[VMX_HOST_GP_VECTOR].OffsetMiddle = (UINT16)(GpHandler >> 16);

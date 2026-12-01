@@ -456,6 +456,28 @@ VmxWriteEntryInterrupt (
   mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
 }
 
+//
+// Deliver #GP(0) to the guest.  Used when the hypervisor refuses to execute an
+// instruction it intercepted (reserved CR8 bits, non-canonical value for a
+// canonical MSR).  #GP pushes an error code, and for an instruction that did
+// not execute the error code is 0 (SDM Vol. 3A, "Exception 13").  Guest RIP is
+// not advanced by the caller, so the fault is reported against the instruction
+// itself; the dispatcher's single write-back point copies the unchanged
+// OrigRip back into the VMCS.
+//
+EXIT_ACTION
+VmxInjectGuestGp0 (
+  VOID
+  )
+{
+  VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                          VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                          VM_ENTRY_INTR_ERROR_CODE_VALID |
+                          (VECTOR_GP & 0xFF));
+  VmxWrite (VMCS_CTRL_ENTRY_EXCEPTION_ERROR, 0);
+  return ExitActionResume;
+}
+
 //------------------------------------------------------------------------------
 // Effective segment base for the emulated descriptor-table memory operands.
 //
@@ -3888,12 +3910,26 @@ HandleException (
   // not execute is the whole story, and the RIP alone does not identify it.
   //
   #if SSE42HV_TRACE_EXITS
-  DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] #UD on unhandled insn at RIP=0x%lx bytes=%02x %02x %02x %02x "
-          "%02x %02x %02x %02x\n",
-          gGuestCurrent->OrigRip,
-          gInsnBytes[0], gInsnBytes[1], gInsnBytes[2], gInsnBytes[3],
-          gInsnBytes[4], gInsnBytes[5], gInsnBytes[6], gInsnBytes[7]));
+  {
+    //
+    // gInsnBytes is per-CPU (UINT8[SSE42HV_MAX_VCPU][16]); an un-indexed
+    // `gInsnBytes[0]` is the CPU-0 ROW, not byte 0, so the eight %02x
+    // arguments below printed row pointers instead of the opcode bytes.
+    //
+    UINTN  TraceCpu = VmxGetCurrentCpuIndex ();
+
+    if (TraceCpu >= SSE42HV_MAX_VCPU) {
+      TraceCpu = 0;
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] #UD on unhandled insn at RIP=0x%lx bytes=%02x %02x %02x %02x "
+            "%02x %02x %02x %02x\n",
+            gGuestCurrent->OrigRip,
+            gInsnBytes[TraceCpu][0], gInsnBytes[TraceCpu][1],
+            gInsnBytes[TraceCpu][2], gInsnBytes[TraceCpu][3],
+            gInsnBytes[TraceCpu][4], gInsnBytes[TraceCpu][5],
+            gInsnBytes[TraceCpu][6], gInsnBytes[TraceCpu][7]));
+  }
   #endif
   if (FeaturePcdGet (PcdSse42HvHaltOnUnhandledExit)) {
     return ExitActionHalt;
@@ -7226,7 +7262,18 @@ HandleCrAccess (
   if (CrNum == 8 && (AccessType == 0 || AccessType == 1)) {
     UINT64  V;
     if (AccessType == 0) {
-      V = X86GetGpr64 ((X86_GPR)SrcReg) & 0xF;
+      V = X86GetGpr64 ((X86_GPR)SrcReg);
+      //
+      // CR8 contains only the 4-bit TPR: bits 63:4 are reserved and a write
+      // with any of them set raises #GP(0) in 64-bit mode (SDM Vol. 2B, MOV to
+      // CR8, "If an attempt is made to write a 1 to any reserved bit in CR8").
+      // The previous code masked the value with 0xF, silently accepting an
+      // illegal write instead of faulting; a guest probing the TPR width would
+      // see the wrong architecture and a real mode-setting bug would be hidden.
+      //
+      if ((V & ~(UINT64)0xF) != 0) {
+        return VmxInjectGuestGp0 ();
+      }
       __asm__ __volatile__ ("mov %0, %%cr8" : : "r" (V) : "memory");
     } else {
       __asm__ __volatile__ ("mov %%cr8, %0" : "=r" (V));

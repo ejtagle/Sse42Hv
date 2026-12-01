@@ -46,6 +46,18 @@
 #include "Vmx.h"
 
 //
+// H2/V29: the guest-indexed MSR pass-through instructions.  These live in
+// VmxExitAsm.S, not in BaseLib, because VmxHostGpHandler (root IDT vector 13)
+// recovers a #GP ONLY when the faulting RIP is inside one of these two exact
+// instruction ranges.  A bare AsmReadMsr64/AsmWriteMsr64 here would fault at a
+// call-site-dependent address the handler cannot recognise, and any other root
+// #GP now halts instead of skipping two bytes.  Do not "simplify" these back to
+// the BaseLib intrinsics.
+//
+extern UINT64  EFIAPI VmxMsrPassThroughRead (UINT32 Msr);
+extern VOID    EFIAPI VmxMsrPassThroughWrite (UINT32 Msr, UINT64 Value);
+
+//
 // E2: ICR/IPI accounting.  The serial log must not become the guest's
 // bottleneck: fixed/NMI IPIs are counted only, INIT/SIPI get a few detailed
 // lines, and one summary line is emitted every SSE42HV_IPI_SUMMARY ICR writes.
@@ -650,6 +662,21 @@ MsrReadGuestShadow (
   return EFI_SUCCESS;
 }
 
+//
+// Is Value a canonical linear address?  Bits 63:48 must all equal bit 47, i.e.
+// bits 63:47 are all zero or all one.
+//
+STATIC
+BOOLEAN
+MsrIsCanonicalAddress (
+  IN UINT64  Value
+  )
+{
+  UINT64  Top = Value >> 47;
+
+  return (BOOLEAN)((Top == 0) || (Top == 0x1FFFFULL));
+}
+
 STATIC
 EFI_STATUS
 MsrWriteGuestShadow (
@@ -664,6 +691,33 @@ MsrWriteGuestShadow (
     return EFI_NOT_FOUND;
   }
   Ctx = &gVmxContext[CpuIndex];
+
+  //
+  // WRMSR canonicality (#GP(0), SDM Vol. 2B "WRMSR", exceptions for Protected,
+  // Real-Address and 64-Bit modes): a non-canonical value written to
+  // IA32_LSTAR, IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, IA32_FS_BASE,
+  // IA32_GS_BASE or IA32_KERNEL_GS_BASE faults and leaves the MSR unchanged on
+  // real hardware.  The guest never saw that fault because these accesses are
+  // intercepted, so without this check a non-canonical value would land in the
+  // host MSR (LSTAR, KERNEL_GS_BASE) or in the VMCS guest state (the other
+  // four), and a non-canonical VMCS guest field makes the NEXT VM entry fail
+  // with "invalid guest state" - a guest-triggerable dead machine.  STAR,
+  // FMASK and CSTAR are deliberately not checked: they are not in the SDM's
+  // canonicality list, and CSTAR is kept in the shadow only.
+  //
+  // EFI_INVALID_PARAMETER is this function's "raise #GP(0)" result; the caller
+  // (HandleMsrWrite) converts it with VmxInjectGuestGp0().
+  //
+  if ((Msr == MSR_IA32_LSTAR) ||
+      (Msr == MSR_IA32_SYSENTER_ESP) ||
+      (Msr == MSR_IA32_SYSENTER_EIP) ||
+      (Msr == MSR_IA32_FS_BASE) ||
+      (Msr == MSR_IA32_GS_BASE) ||
+      (Msr == MSR_IA32_KERNEL_GS_BASE)) {
+    if (!MsrIsCanonicalAddress (Value)) {
+      return EFI_INVALID_PARAMETER;
+    }
+  }
 
   if (Msr == MSR_IA32_APIC_BASE) {
     ApicSetBaseMsr (Value);
@@ -1204,7 +1258,12 @@ HandleMsrRead (
       // pre-validation misjudges.
       //
       if (MsrIsPlausiblyPresent ((UINT32)Msr)) {
-        Value = AsmReadMsr64 ((UINT32)Msr);
+        //
+        // V29: dedicated wrapper whose RDMSR is the recoverable #GP range (see
+        // VmxHostGpHandler).  AsmReadMsr64 here would fault inside BaseLib and
+        // the root handler would (correctly) refuse to recover.
+        //
+        Value = VmxMsrPassThroughRead ((UINT32)Msr);
       } else {
         Value = 0;
         DEBUG ((DEBUG_WARN,
@@ -1631,6 +1690,15 @@ HandleMsrWrite (
 #endif
       } else {
         EFI_STATUS  S = MsrWriteGuestShadow ((UINT32)Msr, CpuIndex, Value);
+        if (S == EFI_INVALID_PARAMETER) {
+          //
+          // The value is not canonical for a canonical-address MSR.  Real
+          // hardware raises #GP(0) and leaves the MSR unchanged; the shadow
+          // check above already ran before any state was touched.  Deliver the
+          // fault with guest RIP still at the WRMSR (no advance!).
+          //
+          return VmxInjectGuestGp0 ();
+        }
         if (S == EFI_SUCCESS) {
 #if SSE42HV_TRACE_EXITS
           DEBUG ((DEBUG_VERBOSE,
@@ -1689,7 +1757,12 @@ HandleMsrWrite (
       // discarded write for diagnosis.
       //
       if (MsrIsPlausiblyPresent ((UINT32)Msr)) {
-        AsmWriteMsr64 ((UINT32)Msr, Value);
+        //
+        // V29: dedicated wrapper whose WRMSR is the recoverable #GP range (see
+        // VmxHostGpHandler).  AsmWriteMsr64 here would fault inside BaseLib and
+        // the root handler would (correctly) refuse to recover.
+        //
+        VmxMsrPassThroughWrite ((UINT32)Msr, Value);
 #if SSE42HV_TRACE_EXITS
         DEBUG ((DEBUG_VERBOSE,
                 "[Sse42Hv] WRMSR 0x%08lx <- 0x%016lx (host)\n",
