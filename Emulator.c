@@ -23,8 +23,23 @@
     PTEST    xmm, xmm/m128
     PBLENDW  xmm, xmm/m128, imm8
     PMULLD   xmm, xmm/m128
-    PINSRD   xmm, r/m32, imm8
-    PEXTRD   r/m32, xmm, imm8
+    PINSRD/Q xmm, r/m32|64, imm8      (REX.W selects pinsrq)
+    PEXTRD/Q r/m32|64, xmm, imm8      (REX.W selects pextrq)
+
+  and the complete remainder of the SSE4.1 instruction set (see the table in
+  the "SSE4.1 instruction set" section below):
+
+    BLENDPS/BLENDPD/BLENDVPS/BLENDVPD/PBLENDVB, DPPS/DPPD, EXTRACTPS,
+    INSERTPS, MPSADBW, MOVNTDQA, PACKUSDW, PEXTRB/PEXTRW, PHMINPOSUW,
+    PINSRB/PINSRW, PMAXSB/SD/UD/UW, PMINSB/SD/UD/UW, PMOVSX{BD,BQ,BW,DQ,WD,WQ},
+    PMOVZX{BD,BQ,BW,DQ,WD,WQ}, PMULDQ, ROUNDPS/ROUNDPD/ROUNDSS/ROUNDSD.
+
+  With those, CPUID.01H:ECX.SSE4_1 (advertised in Cpuid.c) is honest: the
+  SDM's SSE4.1 set is 49 mnemonics, this driver implements all 49 (6 of them
+  elsewhere in this file, the other 43 in the SSE4.1 table - 41 distinct
+  0F 38 / 0F 3A opcodes plus the REX.W pinsrq/pextrq forms of PINSRD/PEXTRD),
+  and the in-guest KAT walks the table at boot and refuses to launch the guest
+  if any entry stops being recognised.
 
   CRC32 uses the Castagnoli polynomial (0x1EDC6F41), i.e. the
   reflected 0x82F63B78 - same constant as the hardware instruction.
@@ -43,6 +58,7 @@
 #include <stddef.h>          // offsetof
 #include "Emulator.h"
 #include "EmulatorPcmpxstr.h"
+#include "EmulatorSse41.h"
 #include "EmulatorCrypto.h"
 #include "Vmx.h"
 #include "Internal.h"
@@ -1050,9 +1066,12 @@ Decode (
   }
 
   //
-  // Immediate: imm8 for the SSE4.2 compare/blend/extract/insert ops.
+  // Immediate: imm8 for the 0F 3A compare/blend/extract/insert ops and for
+  // the two SSE2 insert/extract forms 66 0F C4 / C5 that the SSE4.1 table
+  // also implements (PINSRW / PEXTRW).
   //
-  if (Map == 4) {
+  if ((Map == 4) ||
+      ((Map == 2) && ((Opcode == 0xC4) || (Opcode == 0xC5)))) {
     Out->ImmSize = 1;
     Out->Imm = *p++;
   }
@@ -1380,15 +1399,6 @@ XmmLane32s (
   return V;
 }
 
-STATIC
-UINT32
-XmmLane32u (
-  CONST UINT8  *Xmm,
-  UINTN         Lane
-  )
-{
-  return (UINT32)XmmLane32s (Xmm, Lane);
-}
 
 STATIC
 VOID
@@ -1416,12 +1426,31 @@ XmmSetLane32 (
 // Byte boundary", so an unaligned m128 there is architecturally legal.
 //
 STATIC
+UINT32
+EmuGetMxcsr (
+  VOID
+  );
+
+STATIC
 BOOLEAN
 EmuMem128Aligned (
   CONST X86_DECODED_INSN  *In
   )
 {
-  return (BOOLEAN)((In->Mod == 3) || ((In->MemAddr & 0x0F) == 0));
+  //
+  // MXCSR.MM (bit 17) masks the alignment check for legacy SSE m128 memory
+  // operands ("Masked Misaligned SIMD exception mask"), which is how Bochs
+  // models Type-4 alignment (cpu/load.cc LOAD_Wdq picks the aligned or the
+  // unaligned read from MXCSR.MM).  Guests normally run with MM = 0, so the
+  // check applies; honouring the bit keeps an OS that sets it working.
+  //
+  if (In->Mod == 3) {
+    return TRUE;
+  }
+  if ((EmuGetMxcsr () & BIT17) != 0) {
+    return TRUE;
+  }
+  return (BOOLEAN)((In->MemAddr & 0x0F) == 0);
 }
 
 // ===========================================================================
@@ -1647,35 +1676,37 @@ EmuPinsrd (
   X86_DECODED_INSN  *In
   )
 {
-  UINT8    Dst[16];
-  UINT64   Src;
-  UINT8    Lane;
-  BOOLEAN  Wide;
+  UINT8  Dst[16];
 
   if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x22) {
     return EFI_UNSUPPORTED;
   }
-  Wide = (BOOLEAN)((In->Rex & REX_W) != 0);
-  Lane = (UINT8)In->Imm & (Wide ? 0x1 : 0x3);
-
   X86GetXmm (In->Reg, Dst);
-  if (In->Mod == 3) {
-    Src = Wide ? X86GetGpr64 ((X86_GPR)In->Rm)
-               : (UINT64)X86GetGpr32 ((X86_GPR)In->Rm);
-  } else {
-    Src = 0;
-    if (Wide) {
-      GUEST_MEM_READ (In->MemAddr, &Src, sizeof (UINT64));
+
+  if ((In->Rex & REX_W) != 0) {
+    //
+    // PINSRQ xmm, r/m64, imm8 (66 REX.W 0F 3A 22 /r ib).  The lane is
+    // imm8[0] and the source is the full 64-bit GPR or m64.  Decoding this
+    // as the 32-bit form silently truncated every 64-bit insert and put it
+    // in lane imm8[1:0] instead of lane imm8[0].
+    //
+    UINT64  Src64;
+
+    if (In->Mod == 3) {
+      Src64 = X86GetGpr64 ((X86_GPR)In->Rm);
     } else {
-      UINT32  Src32 = 0;
-      GUEST_MEM_READ (In->MemAddr, &Src32, sizeof (Src32));
-      Src = Src32;
+      GUEST_MEM_READ (In->MemAddr, &Src64, sizeof (Src64));
     }
-  }
-  if (Wide) {
-    CopyMem (Dst + (UINTN)Lane * 8, &Src, sizeof (UINT64));
+    Sse41Pinsrq (Dst, Src64, (UINT8)In->Imm);
   } else {
-    XmmSetLane32 (Dst, Lane, (UINT32)Src);
+    UINT32  Src32;
+
+    if (In->Mod == 3) {
+      Src32 = X86GetGpr32 ((X86_GPR)In->Rm);
+    } else {
+      GUEST_MEM_READ (In->MemAddr, &Src32, sizeof (Src32));
+    }
+    Sse41Pinsrd (Dst, Src32, (UINT8)In->Imm);
   }
 
   X86SetXmm (In->Reg, Dst);
@@ -1700,36 +1731,35 @@ EmuPextrd (
   X86_DECODED_INSN  *In
   )
 {
-  UINT8    Src[16];
-  UINT64   V;
-  UINT8    Lane;
-  BOOLEAN  Wide;
+  UINT8  Src[16];
 
   if (!In->Legacy.Has66 || In->Map != 4 || In->Opcode != 0x16) {
     return EFI_UNSUPPORTED;
   }
-  Wide = (BOOLEAN)((In->Rex & REX_W) != 0);
-  Lane = (UINT8)In->Imm & (Wide ? 0x1 : 0x3);
-
   X86GetXmm (In->Reg, Src);
-  V = 0;
-  if (Wide) {
-    CopyMem (&V, Src + (UINTN)Lane * 8, sizeof (UINT64));
-  } else {
-    V = XmmLane32u (Src, Lane);
-  }
 
-  if (In->Mod == 3) {
-    if (Wide) {
-      X86SetGpr64 ((X86_GPR)In->Rm, V);
+  if ((In->Rex & REX_W) != 0) {
+    //
+    // PEXTRQ r/m64, xmm, imm8 (66 REX.W 0F 3A 16 /r ib): lane imm8[0], a
+    // 64-bit GPR destination or an 8-byte memory store.  The old code
+    // decoded it as PEXTRD (lane imm8[1:0], 4-byte store), which zeroed the
+    // upper half of the guest's register and wrote only half the memory.
+    //
+    UINT64  V64;
+
+    V64 = Sse41Pextrq (Src, (UINT8)In->Imm);
+    if (In->Mod == 3) {
+      X86SetGpr64 ((X86_GPR)In->Rm, V64);
     } else {
-      X86SetGpr32 ((X86_GPR)In->Rm, (UINT32)V);
+      GUEST_MEM_WRITE (In->MemAddr, &V64, sizeof (V64));
     }
   } else {
-    if (Wide) {
-      GUEST_MEM_WRITE (In->MemAddr, &V, sizeof (UINT64));
+    UINT32  V32;
+
+    V32 = Sse41Pextrd (Src, (UINT8)In->Imm);
+    if (In->Mod == 3) {
+      X86SetGpr32 ((X86_GPR)In->Rm, V32);
     } else {
-      UINT32  V32 = (UINT32)V;
       GUEST_MEM_WRITE (In->MemAddr, &V32, sizeof (V32));
     }
   }
@@ -1926,6 +1956,572 @@ EmuPcmpxstr (
 }
 
 // ===========================================================================
+// SSE4.1 instruction set.
+//
+// CPUID.01H:ECX.SSE4_1 is advertised unconditionally (Cpuid.c), so every
+// instruction in the Intel SSE4.1 set has to be emulated: on a 65 nm Core 2
+// (Conroe/Kentsfield) the real CPU raises #UD for all of them and this code is
+// what the guest sees instead.  The arithmetic and lane-selection rules live in
+// EmulatorSse41.h / EmulatorSse41Fp.h, which the host differential harness
+// (scripts/sse41_diff.cc) compiles against a transcription of Bochs's handlers
+// and Bochs's SoftFloat; this file is only the decoder/operand plumbing.
+//
+// The table below is also the definition of "what we implement": the in-guest
+// KAT walks it and asserts that every entry is recognised, and
+// EmulatorInsnUsesXmm() uses it to apply the CR0.EM / CR4.OSFXSR / CR0.TS
+// guards to exactly the instructions this emulator handles.
+//
+// Opcode bytes are from the SDM's opcode maps (and match Bochs's decoder
+// tables in cpu/decoder/fetchdecode_opmap_0f38.cc / _0f3a.cc):
+//
+//   66 0F 38 10/14/15      PBLENDVB / BLENDVPS / BLENDVPD
+//   66 0F 38 20-25         PMOVSXBW/BD/BQ/WD/WQ/DQ
+//   66 0F 38 28/29/2A/2B   PMULDQ / PCMPEQQ / MOVNTDQA / PACKUSDW
+//   66 0F 38 30-35         PMOVZXBW/BD/BQ/WD/WQ/DQ
+//   66 0F 38 38-3F         PMINSB/SD/UW/UD, PMAXSB/SD/UW/UD
+//   66 0F 38 41            PHMINPOSUW
+//   66 0F 3A 08-0B         ROUNDPS/PD/SS/SD
+//   66 0F 3A 0C/0D         BLENDPS / BLENDPD
+//   66 0F 3A 14-17         PEXTRB / PEXTRW / PEXTRD(Q) / EXTRACTPS
+//   66 0F 3A 20-22         PINSRB / INSERTPS / PINSRD(Q)
+//   66 0F 3A 40-42         DPPS / DPPD / MPSADBW
+//   66 0F C4 / C5          PINSRW / PEXTRW            (SSE2)
+//
+// PCMPEQQ is implemented above (EmuPcmpeqq) and PINSRD/PEXTRD below
+// (EmuPinsrd/EmuPextrd, which also carry the REX.W pinsrq/pextrq forms), so
+// they are deliberately not duplicated in this table.
+// ===========================================================================
+
+typedef enum {
+  Sse41IdBlendPs = 0,
+  Sse41IdBlendPd,
+  Sse41IdDpps,
+  Sse41IdDppd,
+  Sse41IdPextrb,
+  Sse41IdPextrw3A,
+  Sse41IdExtractps,
+  Sse41IdPinsrb,
+  Sse41IdInsertps,
+  Sse41IdMpsadbw,
+  Sse41IdRoundPs,
+  Sse41IdRoundPd,
+  Sse41IdRoundSs,
+  Sse41IdRoundSd,
+  Sse41IdBlendVpd,
+  Sse41IdBlendVps,
+  Sse41IdPblendVb,
+  Sse41IdPhminposuw,
+  Sse41IdPackusdw,
+  Sse41IdMovntdqa,
+  Sse41IdPmaxsb,
+  Sse41IdPmaxsd,
+  Sse41IdPmaxud,
+  Sse41IdPmaxuw,
+  Sse41IdPminsb,
+  Sse41IdPminsd,
+  Sse41IdPminud,
+  Sse41IdPminuw,
+  Sse41IdPmovsxbw,
+  Sse41IdPmovsxbd,
+  Sse41IdPmovsxbq,
+  Sse41IdPmovsxwd,
+  Sse41IdPmovsxwq,
+  Sse41IdPmovsxdq,
+  Sse41IdPmovzxbw,
+  Sse41IdPmovzxbd,
+  Sse41IdPmovzxbq,
+  Sse41IdPmovzxwd,
+  Sse41IdPmovzxwq,
+  Sse41IdPmovzxdq,
+  Sse41IdPmuldq,
+  Sse41IdPinsrw,
+  Sse41IdPextrwC5
+} SSE41_ID;
+
+//
+// Operand shapes:
+//
+//   TwoXmm      xmm1, xmm2/m128
+//   TwoXmmImm   xmm1, xmm2/m128, imm8
+//   ScalarImm   xmm1, xmm2/m32|m64, imm8   (ROUNDSS/ROUNDSD: only lane 0)
+//   BlendV      xmm1, xmm2/m128, <XMM0>
+//   Extract     r/m, xmm1, imm8            (ModR/M.reg is the XMM source)
+//   Pinsr       xmm1, r/m, imm8
+//   InsertPs    xmm1, xmm2/m32, imm8
+//
+typedef enum {
+  Sse41ShapeTwoXmm = 0,
+  Sse41ShapeTwoXmmImm,
+  Sse41ShapeScalarImm,
+  Sse41ShapeBlendV,
+  Sse41ShapeExtract,
+  Sse41ShapePinsr,
+  Sse41ShapeInsertPs
+} SSE41_SHAPE;
+
+//
+// Alignment classes for a memory operand:
+//   0 - no alignment requirement (operand narrower than 128 bits, or exempt)
+//   1 - m128: #GP(0) unless 16-byte aligned, but MXCSR.MM masks the check
+//       (SDM Vol. 2A Table 2-21, Type 4)
+//   2 - m128 with an unconditional check (MOVNTDQA: the SDM requires 16-byte
+//       alignment with no MXCSR.MM qualification)
+//
+#define SSE41_ALIGN_NONE    0
+#define SSE41_ALIGN_TYPE4   1
+#define SSE41_ALIGN_STRICT  2
+
+typedef struct {
+  UINT8    Map;
+  UINT8    Opcode;
+  UINT8    Id;
+  UINT8    Shape;
+  UINT8    SrcBytes;   // bytes read from a memory source (0 = 16)
+  UINT8    DstBytes;   // bytes written by an Extract to memory
+  UINT8    Align;
+  BOOLEAN  Fp;         // updates MXCSR exception flags / may raise #XM
+} SSE41_ENTRY;
+
+STATIC CONST SSE41_ENTRY  mSse41Table[] = {
+  { 4, 0x0C, Sse41IdBlendPs,    Sse41ShapeTwoXmmImm, 16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 4, 0x0D, Sse41IdBlendPd,    Sse41ShapeTwoXmmImm, 16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 4, 0x40, Sse41IdDpps,       Sse41ShapeTwoXmmImm, 16, 0, SSE41_ALIGN_TYPE4,  TRUE  },
+  { 4, 0x41, Sse41IdDppd,       Sse41ShapeTwoXmmImm, 16, 0, SSE41_ALIGN_TYPE4,  TRUE  },
+  { 4, 0x14, Sse41IdPextrb,     Sse41ShapeExtract,   16, 1, SSE41_ALIGN_NONE,   FALSE },
+  { 4, 0x15, Sse41IdPextrw3A,   Sse41ShapeExtract,   16, 2, SSE41_ALIGN_NONE,   FALSE },
+  { 4, 0x17, Sse41IdExtractps,  Sse41ShapeExtract,   16, 4, SSE41_ALIGN_NONE,   FALSE },
+  { 4, 0x20, Sse41IdPinsrb,     Sse41ShapePinsr,      1, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 4, 0x21, Sse41IdInsertps,   Sse41ShapeInsertPs,   4, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 4, 0x42, Sse41IdMpsadbw,    Sse41ShapeTwoXmmImm, 16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 4, 0x08, Sse41IdRoundPs,    Sse41ShapeTwoXmmImm, 16, 0, SSE41_ALIGN_TYPE4,  TRUE  },
+  { 4, 0x09, Sse41IdRoundPd,    Sse41ShapeTwoXmmImm, 16, 0, SSE41_ALIGN_TYPE4,  TRUE  },
+  { 4, 0x0A, Sse41IdRoundSs,    Sse41ShapeScalarImm,  4, 0, SSE41_ALIGN_NONE,   TRUE  },
+  { 4, 0x0B, Sse41IdRoundSd,    Sse41ShapeScalarImm,  8, 0, SSE41_ALIGN_NONE,   TRUE  },
+  { 3, 0x15, Sse41IdBlendVpd,   Sse41ShapeBlendV,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x14, Sse41IdBlendVps,   Sse41ShapeBlendV,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x10, Sse41IdPblendVb,   Sse41ShapeBlendV,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x41, Sse41IdPhminposuw, Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x2B, Sse41IdPackusdw,   Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x2A, Sse41IdMovntdqa,   Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_STRICT, FALSE },
+  { 3, 0x3C, Sse41IdPmaxsb,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x3D, Sse41IdPmaxsd,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x3F, Sse41IdPmaxud,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x3E, Sse41IdPmaxuw,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x38, Sse41IdPminsb,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x39, Sse41IdPminsd,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x3B, Sse41IdPminud,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x3A, Sse41IdPminuw,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 3, 0x20, Sse41IdPmovsxbw,   Sse41ShapeTwoXmm,     8, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x21, Sse41IdPmovsxbd,   Sse41ShapeTwoXmm,     4, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x22, Sse41IdPmovsxbq,   Sse41ShapeTwoXmm,     2, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x23, Sse41IdPmovsxwd,   Sse41ShapeTwoXmm,     8, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x24, Sse41IdPmovsxwq,   Sse41ShapeTwoXmm,     4, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x25, Sse41IdPmovsxdq,   Sse41ShapeTwoXmm,     8, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x30, Sse41IdPmovzxbw,   Sse41ShapeTwoXmm,     8, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x31, Sse41IdPmovzxbd,   Sse41ShapeTwoXmm,     4, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x32, Sse41IdPmovzxbq,   Sse41ShapeTwoXmm,     2, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x33, Sse41IdPmovzxwd,   Sse41ShapeTwoXmm,     8, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x34, Sse41IdPmovzxwq,   Sse41ShapeTwoXmm,     4, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x35, Sse41IdPmovzxdq,   Sse41ShapeTwoXmm,     8, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 3, 0x28, Sse41IdPmuldq,     Sse41ShapeTwoXmm,    16, 0, SSE41_ALIGN_TYPE4,  FALSE },
+  { 2, 0xC4, Sse41IdPinsrw,     Sse41ShapePinsr,      2, 0, SSE41_ALIGN_NONE,   FALSE },
+  { 2, 0xC5, Sse41IdPextrwC5,   Sse41ShapeExtract,    0, 2, SSE41_ALIGN_NONE,   FALSE },
+};
+
+#define SSE41_TABLE_COUNT  (sizeof (mSse41Table) / sizeof (mSse41Table[0]))
+
+//
+// Number of SSE4.1 opcodes the table implements (43: the 41 SSE4.1 opcodes
+// that are not implemented elsewhere, plus the SSE2 PINSRW/PEXTRW pair).
+// Exposed for the boot-time coverage KAT so the "CPUID advertises SSE4.1" /
+// "the emulator implements SSE4.1" pair cannot drift apart silently.
+//
+UINTN
+EmulatorSse41OpcodeCount (
+  VOID
+  )
+{
+  return SSE41_TABLE_COUNT;
+}
+
+//
+// Synthetic-path (KAT) overrides for MXCSR.  The KAT harness runs with VMX off,
+// where there is no guest FPU snapshot to read, so the MXCSR the FP handlers
+// see and update is supplied by the test.  In a live guest both accessors go to
+// the FXSAVE image XsaveGuestFpuSave() took at VM-exit entry, which is what
+// XsaveGuestFpuRestore() puts back before VMRESUME - so the guest observes the
+// flag updates and the handler observes the rounding mode the guest set.
+//
+STATIC BOOLEAN  mTestMxcsrValid = FALSE;
+STATIC UINT32   mTestMxcsr = 0x1F80;
+
+VOID
+EmulatorSetTestMxcsr (
+  IN UINT32  Mxcsr
+  )
+{
+  mTestMxcsr = Mxcsr;
+  mTestMxcsrValid = TRUE;
+}
+
+VOID
+EmulatorClearTestMxcsr (
+  VOID
+  )
+{
+  mTestMxcsrValid = FALSE;
+  mTestMxcsr = 0x1F80;
+}
+
+UINT32
+EmulatorGetTestMxcsr (
+  VOID
+  )
+{
+  return mTestMxcsr;
+}
+
+STATIC
+UINT32
+EmuGetMxcsr (
+  VOID
+  )
+{
+  if (mTestMxcsrValid) {
+    return mTestMxcsr;
+  }
+  return XsaveGetGuestMxcsr ();
+}
+
+STATIC
+VOID
+EmuSetMxcsr (
+  IN UINT32  Mxcsr
+  )
+{
+  if (mTestMxcsrValid) {
+    mTestMxcsr = Mxcsr;
+    return;
+  }
+  XsaveSetGuestMxcsr (Mxcsr);
+}
+
+//
+// The control-word subset the FP primitives need: MXCSR.RC, DAZ and FZ.
+//
+STATIC
+UINT32
+EmuSse41Ctl (
+  IN UINT32  Mxcsr
+  )
+{
+  UINT32  Ctl;
+
+  Ctl = (Mxcsr >> 13) & 0x3;
+  if ((Mxcsr & BIT6) != 0) {
+    Ctl |= SSE41_FP_DAZ;
+  }
+  if ((Mxcsr & BIT15) != 0) {
+    Ctl |= SSE41_FP_FZ;
+  }
+  return Ctl;
+}
+
+STATIC
+UINT64
+EmuGetGuestCr4ForFaults (
+  VOID
+  )
+{
+  if (mTestCtrlValid) {
+    return mTestCr4;
+  }
+  return VmxGetGuestCr4View ();
+}
+
+/**
+  Fold an SSE floating-point instruction's exception flags into MXCSR and
+  decide whether the instruction faults instead of completing.
+
+  The SIMD floating-point exceptions are reported through CR4.OSXMMEXCPT:
+  #XM (vector 19) when it is set, #UD when it is clear.  When an unmasked
+  exception is raised the architectural destination is left unmodified, so
+  the caller must not commit its result - all callers test the status before
+  writing back.
+**/
+STATIC
+EFI_STATUS
+EmuSse41ApplyFpFlags (
+  IN UINT32  Flags
+  )
+{
+  UINT32  Mxcsr;
+  UINT32  Masks;
+  UINT32  Unmasked;
+
+  if (Flags == 0) {
+    return EFI_SUCCESS;
+  }
+  Mxcsr = EmuGetMxcsr ();
+  //
+  // The MXCSR exception masks are bits 7..12; the flags are bits 0..5, the
+  // same positions SoftFloat and Bochs use.
+  //
+  Masks = (Mxcsr >> 7) & 0x3F;
+  Unmasked = Flags & ~Masks;
+  EmuSetMxcsr (Mxcsr | Flags);
+
+  if (Unmasked != 0) {
+    if ((EmuGetGuestCr4ForFaults () & BIT10) != 0) {   // CR4.OSXMMEXCPT
+      return EMULATOR_STATUS_XM;
+    }
+    return EMULATOR_STATUS_UD;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC
+CONST SSE41_ENTRY *
+EmuSse41Find (
+  IN CONST X86_DECODED_INSN  *In
+  )
+{
+  UINTN  i;
+
+  for (i = 0; i < SSE41_TABLE_COUNT; i++) {
+    if ((mSse41Table[i].Map == In->Map) &&
+        (mSse41Table[i].Opcode == In->Opcode)) {
+      return &mSse41Table[i];
+    }
+  }
+  return NULL;
+}
+
+/**
+  Is this decoded instruction one the SSE4.1 table implements?  Used by the
+  architectural-guard classifier so exactly the instructions that touch XMM
+  state are gated on CR0.EM / CR4.OSFXSR / CR0.TS.
+**/
+STATIC
+BOOLEAN
+EmuSse41Matches (
+  IN CONST X86_DECODED_INSN  *In
+  )
+{
+  if (!In->Legacy.Has66 || In->Legacy.HasF2 || In->Legacy.HasF3) {
+    return FALSE;
+  }
+  return (BOOLEAN)(EmuSse41Find (In) != NULL);
+}
+
+/**
+  Emulate one SSE4.1 (or PINSRW/PEXTRW) instruction.
+
+  @param[in] In  Decoded instruction.
+
+  @retval EFI_UNSUPPORTED  Not an instruction in the table.
+  @retval EFI_DEVICE_ERROR #GP(0): an unaligned m128 operand (Type 4), or a
+                           VMREAD the walker could not resolve.
+  @retval other            The status from EmuSse41ApplyFpFlags() or a guest
+                           memory fault.
+**/
+STATIC
+EFI_STATUS
+EmuSse41 (
+  X86_DECODED_INSN  *In
+  )
+{
+  CONST SSE41_ENTRY  *E;
+  UINT8               A[16];
+  UINT8               B[16];
+  UINT8               Mask[16];
+  UINT8               Bytes[16];
+  UINT32              Flags;
+  UINT32              Ctl;
+  UINT64              GprValue;
+  UINT64              GprIn;
+  EFI_STATUS          Status;
+  UINTN               i;
+  UINTN               ReadBytes;
+
+  if (In->Legacy.HasF2 || In->Legacy.HasF3) {
+    //
+    // SSE4.1 is a 66-prefixed (mandatory prefix) encoding: an extra F2/F3
+    // selects a different or undefined instruction, never these.
+    //
+    return EFI_UNSUPPORTED;
+  }
+  E = EmuSse41Find (In);
+  if (E == NULL) {
+    return EFI_UNSUPPORTED;
+  }
+  //
+  // PEXTRW 66 0F C5 is the register-only SSE2 form; ModRM.mod != 11 is #UD
+  // (the m16 destination exists only in the 66 0F 3A 15 form).
+  //
+  if ((E->Map == 2) && (E->Opcode == 0xC5) && (In->Mod != 3)) {
+    return EFI_UNSUPPORTED;
+  }
+  //
+  // MOVNTDQA has no register form: ModRM.mod == 11 is #UD (Bochs's decoder
+  // encodes it with ATTR_MOD_MEM for the same reason).
+  //
+  if ((E->Id == Sse41IdMovntdqa) && (In->Mod == 3)) {
+    return EFI_UNSUPPORTED;
+  }
+  //
+  // Type-4 m128 alignment.  MOVNTDQA is unconditional; the others honour
+  // MXCSR.MM (SDM Vol. 2A Table 2-21: with MM set the alignment check is
+  // masked).  The Type-5 forms (PMOVSX*/PMOVZX*, scalar and narrow memory
+  // operands) are never checked.
+  //
+  if ((In->Mod != 3) && (E->Align != SSE41_ALIGN_NONE)) {
+    if ((E->Align == SSE41_ALIGN_STRICT) ||
+        ((EmuGetMxcsr () & BIT17) == 0)) {
+      if ((In->MemAddr & 0x0F) != 0) {
+        return EFI_DEVICE_ERROR;             // #GP(0)
+      }
+    }
+  }
+
+  Flags    = 0;
+  GprValue = 0;
+  GprIn    = 0;
+  Ctl      = EmuSse41Ctl (EmuGetMxcsr ());
+  ZeroMem (A, sizeof (A));
+  ZeroMem (B, sizeof (B));
+  ZeroMem (Mask, sizeof (Mask));
+
+  ReadBytes = (E->SrcBytes == 0) ? 16 : E->SrcBytes;
+
+  //
+  // Fetch the operands.  For the Extract shape ModR/M.reg is the XMM source
+  // and ModR/M.rm the destination, so the destination's current value is
+  // irrelevant; every other shape reads the destination XMM.
+  //
+  if (E->Shape == Sse41ShapeExtract) {
+    X86GetXmm (In->Reg, B);
+  } else {
+    X86GetXmm (In->Reg, A);
+    if (In->Mod == 3) {
+      X86GetXmm (In->Rm, B);
+    } else {
+      Status = EmulatorReadGuestMemory (In->MemAddr, B, ReadBytes);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+    }
+    if (E->Shape == Sse41ShapeBlendV) {
+      X86GetXmm (0, Mask);
+    }
+  }
+  if (E->Shape == Sse41ShapePinsr) {
+    if (In->Mod == 3) {
+      //
+      // PINSRB/PINSRW take their source from a 32-bit GPR (the low byte /
+      // word is used) and PINSRD/PINSRQ from a 32/64-bit GPR.  There is no
+      // 8-bit register encoding here, so the SPL/BPL/SIL/DIL-versus-
+      // AH/CH/DH/BH rule does not apply - Decode()'s REX.B extension of Rm
+      // is exactly the GPR index the instruction names.
+      //
+      GprIn = X86GetGpr64 ((X86_GPR)In->Rm);
+    } else {
+      ZeroMem (Bytes, sizeof (Bytes));
+      Status = EmulatorReadGuestMemory (In->MemAddr, Bytes, E->SrcBytes);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      for (i = 0; i < E->SrcBytes; i++) {
+        GprIn |= (UINT64)Bytes[i] << (8 * i);
+      }
+    }
+  }
+
+  switch (E->Id) {
+    case Sse41IdBlendPs:    Sse41BlendPs (A, B, (UINT8)In->Imm); break;
+    case Sse41IdBlendPd:    Sse41BlendPd (A, B, (UINT8)In->Imm); break;
+    case Sse41IdDpps:       Sse41Dpps (A, B, (UINT8)In->Imm, Ctl, &Flags); break;
+    case Sse41IdDppd:       Sse41Dppd (A, B, (UINT8)In->Imm, Ctl, &Flags); break;
+    case Sse41IdPextrb:     GprValue = Sse41Pextrb (B, (UINT8)In->Imm); break;
+    case Sse41IdPextrw3A:   GprValue = Sse41Pextrw (B, (UINT8)In->Imm); break;
+    case Sse41IdExtractps:  GprValue = Sse41Extractps (B, (UINT8)In->Imm); break;
+    case Sse41IdPinsrb:     Sse41Pinsrb (A, (UINT32)GprIn, (UINT8)In->Imm); break;
+    case Sse41IdInsertps:
+      Sse41Insertps (A, B, (UINT8)In->Imm, (BOOLEAN)(In->Mod != 3));
+      break;
+    case Sse41IdMpsadbw:    Sse41Mpsadbw (A, B, (UINT8)In->Imm); break;
+    case Sse41IdRoundPs:    Sse41RoundPs (A, B, (UINT8)In->Imm, Ctl, &Flags); break;
+    case Sse41IdRoundPd:    Sse41RoundPd (A, B, (UINT8)In->Imm, Ctl, &Flags); break;
+    case Sse41IdRoundSs:    Sse41RoundSs (A, B, (UINT8)In->Imm, Ctl, &Flags); break;
+    case Sse41IdRoundSd:    Sse41RoundSd (A, B, (UINT8)In->Imm, Ctl, &Flags); break;
+    case Sse41IdBlendVpd:   Sse41BlendVpd (A, B, Mask); break;
+    case Sse41IdBlendVps:   Sse41BlendVps (A, B, Mask); break;
+    case Sse41IdPblendVb:   Sse41PblendVb (A, B, Mask); break;
+    case Sse41IdPhminposuw: Sse41Phminposuw (A, B); break;
+    case Sse41IdPackusdw:   Sse41Packusdw (A, B); break;
+    case Sse41IdMovntdqa:   CopyMem (A, B, sizeof (A)); break;
+    case Sse41IdPmaxsb:     Sse41Pmaxsb (A, B); break;
+    case Sse41IdPmaxsd:     Sse41Pmaxsd (A, B); break;
+    case Sse41IdPmaxud:     Sse41Pmaxud (A, B); break;
+    case Sse41IdPmaxuw:     Sse41Pmaxuw (A, B); break;
+    case Sse41IdPminsb:     Sse41Pminsb (A, B); break;
+    case Sse41IdPminsd:     Sse41Pminsd (A, B); break;
+    case Sse41IdPminud:     Sse41Pminud (A, B); break;
+    case Sse41IdPminuw:     Sse41Pminuw (A, B); break;
+    case Sse41IdPmovsxbw:   Sse41Pmovsxbw (A, B); break;
+    case Sse41IdPmovsxbd:   Sse41Pmovsxbd (A, B); break;
+    case Sse41IdPmovsxbq:   Sse41Pmovsxbq (A, B); break;
+    case Sse41IdPmovsxwd:   Sse41Pmovsxwd (A, B); break;
+    case Sse41IdPmovsxwq:   Sse41Pmovsxwq (A, B); break;
+    case Sse41IdPmovsxdq:   Sse41Pmovsxdq (A, B); break;
+    case Sse41IdPmovzxbw:   Sse41Pmovzxbw (A, B); break;
+    case Sse41IdPmovzxbd:   Sse41Pmovzxbd (A, B); break;
+    case Sse41IdPmovzxbq:   Sse41Pmovzxbq (A, B); break;
+    case Sse41IdPmovzxwd:   Sse41Pmovzxwd (A, B); break;
+    case Sse41IdPmovzxwq:   Sse41Pmovzxwq (A, B); break;
+    case Sse41IdPmovzxdq:   Sse41Pmovzxdq (A, B); break;
+    case Sse41IdPmuldq:     Sse41Pmuldq (A, B); break;
+    case Sse41IdPinsrw:     Sse41Pinsrw (A, (UINT32)GprIn, (UINT8)In->Imm); break;
+    case Sse41IdPextrwC5:   GprValue = Sse41Pextrw (B, (UINT8)In->Imm); break;
+    default:
+      return EFI_UNSUPPORTED;
+  }
+
+  if (E->Fp) {
+    Status = EmuSse41ApplyFpFlags (Flags);
+    if (EFI_ERROR (Status)) {
+      //
+      // Unmasked SIMD FP exception: the instruction faults and leaves its
+      // destination unmodified.
+      //
+      return Status;
+    }
+  }
+
+  //
+  // Commit.
+  //
+  if (E->Shape == Sse41ShapeExtract) {
+    if (In->Mod == 3) {
+      X86SetGpr32 ((X86_GPR)In->Rm, (UINT32)GprValue);
+    } else {
+      ZeroMem (Bytes, sizeof (Bytes));
+      for (i = 0; i < E->DstBytes; i++) {
+        Bytes[i] = (UINT8)(GprValue >> (8 * i));
+      }
+      Status = EmulatorWriteGuestMemory (In->MemAddr, Bytes, E->DstBytes);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+    }
+  } else {
+    X86SetXmm (In->Reg, A);
+  }
+
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
 // XMM architectural guards (SDM Vol. 2: each SSE/SSE4/AES/PCLMUL instruction
 // raises #UD when CR0.EM=1 or CR4.OSFXSR=0, and #NM when CR0.TS=1).
 //
@@ -1945,8 +2541,20 @@ EmulatorInsnUsesXmm (
   )
 {
   //
-  // Every XMM form this emulator implements carries the 0x66 prefix; the
-  // GPR-only ones (POPCNT F3, CRC32 F2, MOVBE, RDRAND/RDSEED) do not.
+  //
+  // The SSE4.1 table is the authoritative list for those 41 opcodes: whatever
+  // EmuSse41() will execute must also be gated on CR0.EM / CR4.OSFXSR /
+  // CR0.TS, and nothing else may be.  (This keeps the two lists from drifting:
+  // the in-guest KAT checks that every table entry is recognised, and this
+  // check makes sure every recognised entry is guarded.)
+  //
+  if (EmuSse41Matches (In)) {
+    return TRUE;
+  }
+
+  //
+  // The remaining XMM forms this emulator implements carry the 0x66 prefix;
+  // the GPR-only ones (POPCNT F3, CRC32 F2, MOVBE, RDRAND/RDSEED) do not.
   //
   if (!In->Legacy.Has66) {
     return FALSE;
@@ -2114,6 +2722,14 @@ EmulateOne (
   if (Status != EFI_UNSUPPORTED) return Status;
 
   Status = EmuPblendw (In);
+  if (Status != EFI_UNSUPPORTED) return Status;
+
+  //
+  // SSE4.1 (41 opcodes) plus the SSE2 PINSRW/PEXTRW forms.  Placed before
+  // PINSRD/PEXTRD so the shared 0F 3A 16/22 bytes keep going to those two
+  // handlers (they also implement the REX.W pinsrq/pextrq forms).
+  //
+  Status = EmuSse41 (In);
   if (Status != EFI_UNSUPPORTED) return Status;
 
   Status = EmuPinsrd (In);
