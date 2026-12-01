@@ -1314,6 +1314,20 @@ VmxInitializeForCpu (
     return Status;
   }
 
+  //
+  // V28: a firmware-started AP is left by its firmware in a `cli; hlt` park,
+  // and a SIPI delivered to a CPU in the HLT activity state is dropped by the
+  // SIPI model this driver runs on (Bochs deliver_SIPI acts only in
+  // WAIT_FOR_SIPI).  Arm HLT exiting on this CPU's VMCS so HandleHlt can turn
+  // that park into WAIT_FOR_SIPI.  The BSP is excluded on purpose: its idle is
+  // `sti; hlt` and arming HLT exiting there turns the idle into an exit storm
+  // (measured: the machine went silent).  Self-started APs are already launched
+  // into WAIT_FOR_SIPI, so they need no trap either.
+  //
+  if (CpuIndex != 0) {
+    VmxArmApHltExiting (CpuIndex);
+  }
+
   // The VM-exit C handler executes from the relocated image and reads
   // that image's copy of gVmxContext[].  Refresh this CPU's initialized
   // context before VMLAUNCH; syncing only after StartupAllAPs returns is

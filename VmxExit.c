@@ -4173,6 +4173,7 @@ VmxSetHaltMwaitExiting (
   )
 {
   UINTN   Ctrls;
+  UINTN   CpuIndex;
   UINT32  Bits;
 
   Bits = VmxHaltMwaitExitBits ();
@@ -4185,9 +4186,91 @@ VmxSetHaltMwaitExiting (
   if (Enable) {
     Ctrls |= (UINTN)Bits;
   } else {
+    //
+    // V28: the interrupt-window machinery arms both halt bits while an ACKed
+    // interrupt is queued and clears them when the queue drains.  On a
+    // firmware-started AP whose HLT trap is what makes the WAIT_FOR_SIPI park
+    // possible, clearing HLT exiting here would silently disarm that trap and
+    // a later firmware HLT would leave the AP in the HLT state again.  Keep
+    // only the HLT bit when the AP watch owns it; MWAIT exiting (never armed
+    // by the watch) is still cleared, as on every other CPU.
+    //
+    CpuIndex = VmxGetCurrentCpuIndex ();
+    if (CpuIndex < SSE42HV_MAX_VCPU && gVmxContext[CpuIndex].ApHltWatch) {
+      Bits &= ~(UINT32)PROC_HLT_EXITING;
+    }
     Ctrls &= ~(UINTN)Bits;
   }
   (VOID)VmxWrite (VMCS_CTRL_PROCESSOR, Ctrls);
+}
+
+/**
+  V28: arm HLT exiting on a firmware-started AP's VMCS.
+
+  See the long comment on ApHltWatch in Internal.h.  The ap's firmware park is
+  a `cli; hlt` loop, and Bochs delivers a SIPI only to a CPU whose activity
+  state is WAIT_FOR_SIPI; trapping the HLT is what lets HandleHlt convert that
+  park into the state the SIPI model honours.  The BSP, self-started APs (which
+  are already launched into WAIT_FOR_SIPI) and CPUs without the WAIT_FOR_SIPI
+  activity state are left untouched.
+
+  @param[in] CpuIndex  Logical CPU whose loaded VMCS to arm.
+**/
+VOID
+VmxArmApHltExiting (
+  IN UINTN  CpuIndex
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINTN             Ctrls = 0;
+  UINTN             ReadBack = 0;
+
+  if (CpuIndex == 0 || CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+  if (Ctx->SelfStarted || Ctx->ApHltWatch) {
+    return;
+  }
+  //
+  // WAIT_FOR_SIPI is only a legal VM-entry activity state when IA32_VMX_MISC
+  // bit 8 is set.  Where it is not (Penryn/Wolfdale), HLT is the correct park
+  // and the INIT kick is the wake-up, so there is nothing to convert and the
+  // trap would only add exits.
+  //
+  if (!gVmxHostBlock.VmxMiscWaitForSipiHw) {
+    return;
+  }
+  if ((VmxHaltMwaitExitBits () & PROC_HLT_EXITING) == 0) {
+    STATIC BOOLEAN  HltExitUnavailableLogged;
+    if (!HltExitUnavailableLogged) {
+      HltExitUnavailableLogged = TRUE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] AP HLT park: HLT exiting not offered by this CPU "
+              "(allowed-1 bit 7 = 0) - firmware APs stay in the HLT park and a "
+              "rapid INIT-SIPI can lose the SIPI\n"));
+    }
+    return;
+  }
+  if (EFI_ERROR (VmxRead (VMCS_CTRL_PROCESSOR, &Ctrls))) {
+    return;
+  }
+  if ((Ctrls & PROC_HLT_EXITING) == 0) {
+    (VOID)VmxWrite (VMCS_CTRL_PROCESSOR, Ctrls | PROC_HLT_EXITING);
+  }
+  if (EFI_ERROR (VmxRead (VMCS_CTRL_PROCESSOR, &ReadBack)) ||
+      ((ReadBack & PROC_HLT_EXITING) == 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU%lu: AP HLT park: HLT exiting refused by hardware "
+            "(ctrls=0x%lx) - firmware APs stay in the HLT park\n",
+            (UINT64)CpuIndex, (UINT64)ReadBack));
+    return;
+  }
+  Ctx->ApHltWatch = TRUE;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU%lu: AP HLT park armed (HLT exiting set on this AP's "
+          "VMCS; an IF=0 HLT becomes the WAIT_FOR_SIPI park)\n",
+          (UINT64)CpuIndex));
 }
 
 /**
@@ -4745,6 +4828,20 @@ VmxExitAccount (
   if (Basic < 64) {
     mExitCounts[Basic]++;
   }
+  //
+  // V28: per-CPU HLT-exit accounting, taken here (not in HandleHlt) so every
+  // HLT exit is counted whichever handler path consumes it.  This is the
+  // BSP-idle evidence: HLT exiting is armed only on firmware-started APs, so
+  // CPU0 should stay at 0 - the BSP's only possible HLT exits are the
+  // pre-existing queued-interrupt deliveries (the HLT/MWAIT delivery lines),
+  // never the AP park.  The heartbeat below prints the counters.
+  //
+  if (Basic == VmxExitReasonHlt) {
+    UINTN  HltCpu = VmxGetCurrentCpuIndex ();
+    if (HltCpu < SSE42HV_MAX_VCPU) {
+      gVmxContext[HltCpu].HltExitCount++;
+    }
+  }
 
   if ((Total % 2000) != 0) {
     return;
@@ -4768,6 +4865,32 @@ VmxExitAccount (
     }
     if (Dropped != 0) {
       DEBUG ((DEBUG_INFO, " intr-drop=%lu", Dropped));
+    }
+  }
+  //
+  // V28: HLT exits per CPU.  This is the BSP-idle evidence: HLT exiting is
+  // armed only on firmware-started APs, so CPU0 must stay at 0 while its
+  // `sti; hlt` idle runs natively.  A non-zero CPU0 count is exactly the
+  // regression the earlier global-HLT-exit attempt produced (the whole machine
+  // went silent).  The parenthesised park count is how many of those exits
+  // became the WAIT_FOR_SIPI park.
+  //
+  {
+    BOOLEAN  HltPrinted = FALSE;
+
+    for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+      if (gVmxContext[i].HltExitCount != 0) {
+        if (!HltPrinted) {
+          DEBUG ((DEBUG_INFO, " |hlt"));
+          HltPrinted = TRUE;
+        }
+        DEBUG ((DEBUG_INFO, " cpu%lu=%lu", (UINT64)i,
+                (UINT64)gVmxContext[i].HltExitCount));
+        if (gVmxContext[i].ApHltParkCount != 0) {
+          DEBUG ((DEBUG_INFO, "(park=%lu)",
+                  (UINT64)gVmxContext[i].ApHltParkCount));
+        }
+      }
     }
   }
   //
@@ -4806,6 +4929,128 @@ DumpGuestStateOnEntryFailure (
   IN UINT32  ExitReason
   );
 
+/**
+  V28: turn a firmware AP's interrupt-disabled HLT into the WAIT_FOR_SIPI park.
+
+  Called from HandleHlt for a firmware-started AP whose VMCS has HLT exiting
+  armed (VmxArmApHltExiting).  Only an HLT with RFLAGS.IF=0 is a park that can
+  be woken only by INIT/NMI/SMI - exactly the shape the firmware's AP idle loop
+  uses (`cli; hlt` in MpInitLib's PlaceAPInHltLoop, and `cli; hlt` in the
+  relocated AsmRelocateApLoop).  Such a park is modelled faithfully by the
+  WAIT_FOR_SIPI activity state: nothing executes, and the SIPI/INIT that would
+  have woken it are exactly the events that leave that state.  This is also the
+  park shape our own self-started APs already use, so HandleInit/HandleSipi
+  need no new branch.
+
+  An HLT with RFLAGS.IF=1 is an OS idle wait: it must stay in the HLT activity
+  state so a maskable interrupt wakes it.  The trap is disarmed for that CPU the
+  first time one is seen (`ApHltIdleSeen`); a firmware-started AP only reaches
+  that state after the OS has started it, so no firmware park is lost.
+
+  @param[in] CpuIndex  Logical CPU that took the HLT exit.
+
+  @retval TRUE   converted (or already parked); the caller returns Resume.
+  @retval FALSE  not an AP park HLT; the caller keeps its ordinary HLT path.
+**/
+STATIC
+BOOLEAN
+VmxApHltParkToWaitForSipi (
+  IN UINTN  CpuIndex
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINTN             Rflags = 0;
+  UINTN             InsnLen = 0;
+
+  if (CpuIndex == 0 || CpuIndex >= SSE42HV_MAX_VCPU) {
+    return FALSE;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+  if (!Ctx->ApHltWatch) {
+    return FALSE;
+  }
+  if (Ctx->GuestVm86Mode || Ctx->SipiVm86Guest || Ctx->WakeVm86Phase) {
+    return FALSE;
+  }
+  if (EFI_ERROR (VmxRead (VMCS_GUEST_RFLAGS, &Rflags))) {
+    return FALSE;
+  }
+  if ((Rflags & BIT9) != 0) {
+    //
+    // Interrupt-enabled HLT: an OS idle wait, not a firmware park.  Leave it
+    // in the HLT state for good and stop intercepting this CPU's HLTs, or an
+    // interrupt-driven idle would pay a VM exit on every idle entry.  Clear
+    // ApHltWatch first: VmxSetHaltMwaitExiting keeps the HLT bit while the
+    // watch owns it.
+    //
+    Ctx->ApHltWatch = FALSE;
+    if (!Ctx->ApHltIdleSeen) {
+      Ctx->ApHltIdleSeen = TRUE;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] CPU%lu: IF=1 HLT (interrupt wait, not a firmware "
+              "park) - staying in the HLT state and disarming the AP HLT trap "
+              "for this CPU\n", (UINT64)CpuIndex));
+    }
+    VmxSetHaltMwaitExiting (FALSE);
+    return FALSE;
+  }
+  if (!gVmxHostBlock.VmxMiscWaitForSipiHw) {
+    return FALSE;
+  }
+
+  //
+  // The park VM entry cannot carry STI/MOV-SS blocking (SDM: a non-active
+  // activity state requires those bits clear).  HandleHlt's ordinary park
+  // path clears them too.
+  //
+  (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_ACTIVITY_STATE,
+                           GUEST_ACTIVITY_WAIT_FOR_SIPI))) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU%lu: could not enter the WAIT_FOR_SIPI park - "
+            "halting in the HLT state instead\n", (UINT64)CpuIndex));
+    return FALSE;
+  }
+
+  //
+  // Cold-boot park shape (S3ReArmApsForOs / Sse42HvApSelfStart): the SIPI is
+  // the launch signal, an INIT that still produces an exit (real hardware;
+  // Bochs masks it) keeps the park, and the next SIPI is claimed by HandleSipi.
+  //
+  Ctx->ApState       = 0;
+  Ctx->WaitForSipi   = TRUE;
+  Ctx->SipiPark      = TRUE;
+  Ctx->SipiVector    = 0;
+  Ctx->ApFreshLaunch = FALSE;
+
+  //
+  // Retire the HLT as HandleHlt's ordinary park does.  The SIPI launch rewrites
+  // the guest state anyway, but keeping RIP past the HLT means a stray resume
+  // can never re-execute it.
+  //
+  if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == EFI_SUCCESS &&
+      InsnLen != 0 && InsnLen <= 15) {
+    gGuestCurrent->OrigRip += InsnLen;
+    (VOID)VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
+  }
+
+  Ctx->ApHltParkCount++;
+  if (Ctx->ApHltParkCount <= 4 || (Ctx->ApHltParkCount % 64) == 0) {
+    //
+    // DEBUG_ERROR on purpose: this transition is the whole point of the park
+    // and it must be visible in a RELEASE log at the shipped print level
+    // (WARN is filtered on this platform).  Bounded to the first four and then
+    // every 64th, so a park loop cannot flood the serial line.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU%lu: IF=0 HLT -> WAIT_FOR_SIPI park #%lu "
+            "(firmware AP park; the next SIPI starts this CPU through "
+            "Sipi.c)\n",
+            (UINT64)CpuIndex, (UINT64)Ctx->ApHltParkCount));
+  }
+  return TRUE;
+}
+
 STATIC
 EXIT_ACTION
 HandleHlt (
@@ -4816,6 +5061,8 @@ HandleHlt (
   UINTN   CpuIndex;
   UINT32  PendingInfo;
   UINT64  Interruptibility = 0;
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
 
   //
   // A queued (already LAPIC-ACKed) external interrupt must be delivered before
@@ -4829,7 +5076,6 @@ HandleHlt (
     return ExitActionResume;
   }
 
-  CpuIndex = VmxGetCurrentCpuIndex ();
   if (CpuIndex < SSE42HV_MAX_VCPU &&
       VmxPeekInterrupt ((UINT32)CpuIndex, &PendingInfo)) {
     BOOLEAN  CanPark;
@@ -4889,6 +5135,16 @@ HandleHlt (
     // Fall through to the common park path below: the HLT completed
     // architecturally, so retire its RIP and enter the HLT activity state.
     //
+  }
+
+  //
+  // V28: a firmware-started AP parked by its firmware's `cli; hlt` loop is
+  // parked the way the SIPI model honours, not in the HLT state (see
+  // VmxApHltParkToWaitForSipi).  Checked here, after the queued-interrupt
+  // machinery has had its chance to deliver an ACKed vector.
+  //
+  if (VmxApHltParkToWaitForSipi (CpuIndex)) {
+    return ExitActionResume;
   }
 
   //
@@ -5433,8 +5689,10 @@ HandleSipi (
 {
   UINTN   CpuIndex;
   UINTN   Qual;
+  UINTN   Activity = 0;
   UINT8   Vector;
   UINT32  OldState;
+  BOOLEAN ParkedInWaitForSipi;
 
   if (VmxRead (VMCS_EXIT_QUALIFICATION, &Qual) != EFI_SUCCESS) {
     return ExitActionHalt;
@@ -5495,7 +5753,43 @@ HandleSipi (
     return ExitActionResume;
   }
 
-  if (gVmxContext[CpuIndex].WaitForSipi) {
+  //
+  // V28: the VMCS activity state is the authoritative record of "is this CPU in
+  // wait-for-SIPI".  The software WaitForSipi flag only mirrors the path that
+  // parked the CPU, and a CPU that reached the park through a firmware HLT
+  // converted by HandleHlt can be seen here (e.g. after its state was inherited
+  // across a re-launch) with the flag clear.  Architecturally a SIPI delivered
+  // to a processor in wait-for-SIPI starts it, so launch on either signal -
+  // otherwise the SIPI is dropped on the floor and the OS's CPU never reports
+  // alive (measured: OVMF xAPIC Linux reported "CPU1 failed to report alive
+  // state" with the AP sitting in WAIT_FOR_SIPI, reason-4 exits taken, and
+  // WaitForSipi clear).
+  //
+  ParkedInWaitForSipi = FALSE;
+  if (VmxRead (VMCS_GUEST_ACTIVITY_STATE, &Activity) == EFI_SUCCESS) {
+    ParkedInWaitForSipi = (BOOLEAN)(Activity == GUEST_ACTIVITY_WAIT_FOR_SIPI);
+  }
+
+  if (gVmxContext[CpuIndex].WaitForSipi || ParkedInWaitForSipi) {
+    {
+      //
+      // Bounded, always-visible record of *why* this SIPI started the CPU: the
+      // activity state and the software flags are independent evidence, and
+      // the launch must be reproducible from the log alone.  DEBUG_ERROR so it
+      // survives the shipped print level (WARN is filtered here).
+      //
+      STATIC UINTN  mSipiLaunchLogs = 0;
+      if (mSipiLaunchLogs < 4) {
+        mSipiLaunchLogs++;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CPU%lu: SIPI vec=0x%02x -> launch (activity=%lu "
+                "waitSipi=%u apState=%lu sipiPark=%u)\n",
+                (UINT64)CpuIndex, (UINT64)Vector, (UINT64)Activity,
+                (UINT32)(gVmxContext[CpuIndex].WaitForSipi ? 1 : 0),
+                (UINT64)gVmxContext[CpuIndex].ApState,
+                (UINT32)(gVmxContext[CpuIndex].SipiPark ? 1 : 0)));
+      }
+    }
     do {
       OldState = gVmxContext[CpuIndex].ApState;
     } while (InterlockedCompareExchange32 (&gVmxContext[CpuIndex].ApState,

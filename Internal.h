@@ -569,6 +569,34 @@ typedef struct {
   // stale.
   //
   BOOLEAN               ApFreshLaunch;
+  //
+  // V28: firmware-started AP HLT park.
+  //
+  // A CPU the firmware started (EFI_MP_SERVICES, not our self-start) is left by
+  // the firmware's AP idle loop in the HLT activity state: MpInitLib's
+  // PlaceAPInHltLoop is `cli; hlt`, and after ExitBootServices the relocated
+  // AsmRelocateApLoop HLT loop is the same shape.  That park is fatal to a
+  // rapid INIT-then-SIPI on an implementation whose SIPI delivery only acts on
+  // a CPU in WAIT_FOR_SIPI (Bochs deliver_SIPI): the AP takes the INIT VM exit
+  // and is still in VMX root inside HandleInit when the SIPI arrives, so the
+  // SIPI is dropped.  Measured: OVMF + xAPIC + Linux lost CPU1 deterministically
+  // (7/7 runs, "reason 4 = 0", "CPU1 failed to report alive state") while the
+  // same guest's INIT-SIPI starts a self-started AP parked in WAIT_FOR_SIPI.
+  //
+  // Fix: arm HLT exiting on the firmware AP's VMCS (ApHltWatch) and let
+  // HandleHlt turn an interrupt-disabled HLT into the cold-boot park shape
+  // (WAIT_FOR_SIPI + SipiPark + WaitForSipi).  The BSP is never armed: its idle
+  // is `sti; hlt`, and arming HLT exiting there turns every idle into an exit
+  // (the earlier global-HLT-exit attempt made the machine go silent).
+  //
+  // An interrupt-enabled HLT is an OS idle wait, not a firmware park: it must
+  // stay in the HLT activity state so a maskable interrupt can wake it.  The
+  // first such HLT disarms the trap for that CPU (ApHltIdleSeen).
+  //
+  BOOLEAN               ApHltWatch;       ///< HLT exiting armed to park this AP
+  BOOLEAN               ApHltIdleSeen;    ///< first IF=1 HLT seen; trap disarmed
+  volatile UINT32       HltExitCount;     ///< HLT VM exits taken on this CPU
+  volatile UINT32       ApHltParkCount;   ///< HLT exits converted to WAIT_FOR_SIPI
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];

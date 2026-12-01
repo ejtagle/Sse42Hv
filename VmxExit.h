@@ -31,6 +31,19 @@ VmxExitDispatch (
   GUEST_CPU_STATE  *Guest
   );
 
+//
+// V28: arm HLT exiting on a firmware-started AP's VMCS so its firmware park
+// HLT is seen and can be turned into the WAIT_FOR_SIPI park (see the long
+// comment on ApHltWatch in Internal.h and VmxApHltParkToWaitForSipi in
+// VmxExit.c).  Called on the AP itself, with its VMCS loaded, right after the
+// controls are set up.  A no-op for the BSP, for self-started APs and on CPUs
+// where WAIT_FOR_SIPI is not a legal activity state.
+//
+VOID
+VmxArmApHltExiting (
+  IN UINTN  CpuIndex
+  );
+
 EFI_STATUS
 EFIAPI
 VmxPrepareGuestEntryMode (
