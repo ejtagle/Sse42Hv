@@ -283,6 +283,31 @@ HostImplementsLeaf7 (
 }
 
 //
+// CPUID.80000008H EAX[7:0] is the guest's MAXPHYADDR - a *platform* claim, not
+// a host CPU-model detail.  This hypervisor has no EPT and enforces 36-bit
+// physical addressing end to end: VmxHost.c builds the private identity map
+// inside VMX_HOST_PHYSICAL_LIMIT (1 << 36) and GuestMemory.c masks every
+// page-table address with PhysicalMask(), whose default is 36 bits.  Passing
+// the host's value through unchanged lets a guest on a 40+-bit host form
+// physical addresses this hypervisor truncates - a silent wrong-address class
+// of bug.  Clamp the reported width to 36; a narrower host value is left
+// alone (it is still a truthful, more restrictive answer).
+//
+// EAX[15:8] (linear-address bits) is deliberately untouched: the guest really
+// does run with the host's virtual-address width.
+//
+UINT32
+CpuidClampMaxPhyaddr (
+  IN UINT32  Eax
+  )
+{
+  if ((Eax & 0xFFu) > 36u) {
+    return (Eax & ~0xFFu) | 36u;
+  }
+  return Eax;
+}
+
+//
 // PUBLIC API.
 //
 EFI_STATUS
@@ -727,6 +752,15 @@ CpuidHandle (
         }
       }
       break;
+  }
+
+  //
+  // Gate the MAXPHYADDR clamp on the leaf *after* the switch: an
+  // unimplemented extended leaf has already been zeroed by the default arm,
+  // and 0 stays 0 (clamping must not resurrect data).
+  //
+  if (Leaf == 0x80000008u) {
+    Eax = CpuidClampMaxPhyaddr (Eax);
   }
 
   //

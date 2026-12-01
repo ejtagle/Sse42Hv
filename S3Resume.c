@@ -865,12 +865,22 @@ Sse42HvApSelfStart (
   // what it reads; the relocated copy (which the VM-exit handlers read) is
   // synced by the caller after the start.
   //
+  // SipiPark/WaitForSipi are part of the same pre-launch publication: the AP
+  // can take a VM exit (the INIT that started it is latched and delivered as
+  // the first exit after VMLAUNCH) before this function returns, and
+  // HandleInit/HandleSipi classify that exit from these flags.  Publishing
+  // them afterwards left a window in which the state machine saw a cold AP
+  // with no park record.  VmxInitializeForCpu preserves them across its
+  // ZeroMem for exactly this reason.
+  //
   Ctx = &gVmxContext[CpuIndex];
   Ctx->SelfStarted      = TRUE;
   Ctx->SelfStartVector  = (UINT8)((UINTN)Slot >> 12);
   Ctx->SelfStartPhase   = 0;
   Ctx->ProbeSipiPending = 0;
   Ctx->SipiAckCount     = 0;
+  Ctx->SipiPark         = TRUE;
+  Ctx->WaitForSipi      = TRUE;
   VmxHostSyncCpuState (CpuIndex);
 
   //
@@ -1726,7 +1736,16 @@ S3WakeChainPublish (
   // stage locks IA32_FEATURE_CONTROL first and only then sets CR4.VMXE, the
   // same order S3VmxReArm uses.
   //
-  Cr4 = ((Cr4Fixed0 & ~(UINT64)CR4_VMXE) | BIT5 /*PAE*/) & Cr4Fixed1;
+  // CR4.OSFXSR / OSXMMEXCPT are included: the 64-bit stage is compiled C and
+  // the VM-exit trampoline spills XMM0..XMM15 with MOVDQU, both of which are
+  // #UD without OSFXSR.  This is the same defect class that killed AP
+  // bring-up (the AP stub had to inherit the BSP's CR4 for the trampoline's
+  // MOVDQU); the S3 wake path had the same hole and only escaped it because
+  // no compiler had (yet) emitted an SSE instruction in the root-mode C stage
+  // before the first VM exit loaded HOST_CR4 from the preserved VMCS.
+  //
+  Cr4 = ((Cr4Fixed0 & ~(UINT64)CR4_VMXE) | BIT5 /*PAE*/ |
+         CR4_OSFXSR | BIT10 /*OSXMMEXCPT*/) & Cr4Fixed1;
   *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR0) = Cr0;
   *(UINT64 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_CR4) = Cr4;
 
@@ -2318,8 +2337,8 @@ S3WakeChainEntry (
 }
 
 // ---------------------------------------------------------------------------
-// S3BuildParkSlots - allocate the below-1 MiB park page and build one park
-// slot + one park VMCS per AP.
+// S3BuildParkSlots - allocate one below-1 MiB park page per AP and build one
+// park slot + one park VMCS per AP.
 //
 // Shared by BOTH S3 arming paths:
 //   * the PI path (S3ResumeInit, boot-script dispatch re-arm) - unchanged;
@@ -2338,9 +2357,10 @@ S3WakeChainEntry (
 //
 // @param[in]  MpServices  EFI_MP_SERVICES, for the firmware APIC IDs.
 // @param[in]  NumCpus      CPU count (APs are indices 1..NumCpus-1).
-// @param[out] PageOut     The park page (physical == virtual, < 1 MiB).
+// @param[out] PageOut     The first park page (physical == virtual, < 1 MiB);
+//                         0 when there are no APs to park.
 //
-// @retval EFI_SUCCESS  every AP has a park slot and a park VMCS.
+// @retval EFI_SUCCESS  every AP has its own park page, slot and park VMCS.
 // @retval EFI_*        nothing was armed; the caller decides what to do.
 // ---------------------------------------------------------------------------
 STATIC
@@ -2352,7 +2372,7 @@ S3BuildParkSlots (
   )
 {
   EFI_STATUS            Status;
-  EFI_PHYSICAL_ADDRESS  LowPage;
+  EFI_PHYSICAL_ADDRESS  ApPage[8];
   UINT8                *Slot;
   UINTN                 i;
   UINTN                 ApCount;
@@ -2369,55 +2389,69 @@ S3BuildParkSlots (
   }
 
   //
-  // The park page: one page below 1 MiB, reserved so the OS can never reuse it.
+  // One 4 KiB page below 1 MiB PER AP, reserved so the OS can never reuse it.
   //
   // The SIPI vector is an 8-bit (vector << 12) page number, so it reaches the
   // whole first MiB (vectors 0x00-0xFF -> 0x00000-0xFF000) - it is NOT limited
   // to the first 64 KiB, which is only the selector<<4 mental model.  Clover /
   // SeaBIOS has no free page below 64 KiB at driver entry (measured:
   // AllocateMaxAddress 0xFFFF returns EFI_OUT_OF_RESOURCES, which is how the
-  // 2-CPU legacy cycle got "armed WITHOUT park slots"), while the wake page
-  // below 1 MiB is routinely available (0x83000 in the same run).  Allocate in
-  // the range the SIPI can actually reach and validate identity mapping: the
-  // park stub runs in real mode at physical == linear.
+  // 2-CPU legacy cycle got "armed WITHOUT park slots"), while a page below
+  // 1 MiB is routinely available (0x83000 in the same run).
   //
-  // NOTE: 256-byte slot per AP, up to 15 APs, all inside this one page.  With
-  // more than one AP the SIPI vector (page >> 12) starts every AP at the page
-  // base, i.e. at AP1's slot; that is the pre-existing multi-AP layout.  Only
-  // AP1 has ever been exercised (2-CPU platforms), and every AP slot it does
-  // not own is still allocated so a future SIPI-per-page layout can use them.
+  // The page base IS the SIPI vector (vector = page >> 12) and the AP always
+  // starts at offset 0 of that page, so every AP needs its own page.  The old
+  // layout packed 256-byte slots into ONE page; with two or more APs every
+  // vector resolved to the same page and AP2..APn executed AP1's slot code
+  // (AP1's VMXON region, AP1's park VMCS).  A 2-CPU platform cannot show it
+  // because it has exactly one AP, which is why the packing survived: on a
+  // 3+ CPU platform the second parked AP would VMPTRLD and VMLAUNCH another
+  // CPU's park VMCS.
+  //
+  // The slot's own layout (PARK_SLOT_*) is still 256 bytes inside its page.
   //
   ApCount = NumCpus - 1;
   if (ApCount > 8) {
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: %lu APs exceed the 8 park slots in the park page "
-            "(0x%x B each) - capping, S3 stays disarmed\n",
-            (UINT64)ApCount, (UINT32)PARK_SLOT_SIZE));
+            "[Sse42Hv] S3: %lu APs exceed the 8 park pages this driver supports "
+            "(one SIPI page per AP) - capping, S3 stays disarmed\n",
+            (UINT64)ApCount));
     return EFI_UNSUPPORTED;
   }
 
-  LowPage = 0xFFFFF;                 // AllocateMaxAddress: highest page <= 1MB
-  Status  = gBS->AllocatePages (
-                   AllocateMaxAddress,
-                   EfiReservedMemoryType,
-                   1,
-                   &LowPage
-                   );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] S3: no free page below 1MB for the park stubs "
-            "(%r) - S3 stays REFUSED\n", Status));
-    return Status;
+  Status = EFI_SUCCESS;
+  for (i = 0; i < ApCount; i++) {
+    EFI_PHYSICAL_ADDRESS  Page;
+
+    Page = 0xFFFFF;                 // AllocateMaxAddress: highest page <= 1MB
+    Status = gBS->AllocatePages (
+                     AllocateMaxAddress,
+                     EfiReservedMemoryType,
+                     1,
+                     &Page
+                     );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] S3: no free page below 1MB for park slot %lu (%r) - "
+              "S3 stays REFUSED\n", (UINT64)i, Status));
+      return Status;
+    }
+    if ((Page & 0xFFF) != 0 ||
+        ((UINTN)Page + SIZE_4KB) > 0x100000 ||
+        (VmxHostVaToPa ((VOID *)(UINTN)Page) != (UINT64)Page)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: park page 0x%lx unusable (must be 4 KiB aligned, "
+              "SIPI-reachable and identity mapped; phys 0x%lx)\n",
+              (UINT64)Page, VmxHostVaToPa ((VOID *)(UINTN)Page)));
+      return EFI_DEVICE_ERROR;
+    }
+    ApPage[i] = Page;
   }
-  if ((LowPage & 0xFFF) != 0 ||
-      ((UINTN)LowPage + SIZE_4KB) > 0x100000 ||
-      (VmxHostVaToPa ((VOID *)(UINTN)LowPage) != (UINT64)LowPage)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3: park page 0x%lx unusable (must be 4 KiB aligned, "
-            "SIPI-reachable and identity mapped; phys 0x%lx)\n",
-            (UINT64)LowPage, VmxHostVaToPa ((VOID *)(UINTN)LowPage)));
-    return EFI_DEVICE_ERROR;
-  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 park: %lu SIPI page(s) below 1 MiB%a\n",
+          (UINT64)ApCount,
+          (ApCount != 0) ? "" : " (no APs to park)"));
 
   //
   // APIC IDs (initial xAPIC ID, the same key VmxInitApicIdMap uses).  Never
@@ -2508,13 +2542,13 @@ S3BuildParkSlots (
     VOID  *ParkVmcs;
     UINTN  ParkVmcsPhys;
 
-    Slot = (UINT8 *)(UINTN)LowPage + (i - 1) * PARK_SLOT_SIZE;
+    Slot = (UINT8 *)(UINTN)ApPage[i - 1];      // each AP owns a SIPI page
 
     //
     // Slot content: stub template + patched parameters + park guest code +
     // the GDT/GDTR/far pointer the 64-bit entry needs.
     //
-    SetMem (Slot, PARK_SLOT_SIZE, 0);
+    SetMem (Slot, SIZE_4KB, 0);
     CopyMem (Slot + PARK_SLOT_CODE_OFF, S3ParkStubTemplate,
              (UINTN)S3ParkStubTemplateEnd - (UINTN)S3ParkStubTemplate);
     *(UINT64 *)(Slot + PARK_SLOT_VMXON_OFF) = gVmxContext[i].VmxonRegionPhys;
@@ -2609,13 +2643,14 @@ S3BuildParkSlots (
   }
 
   if (PageOut != NULL) {
-    *PageOut = LowPage;
+    *PageOut = (ApCount != 0) ? ApPage[0] : 0;
   }
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 park: page 0x%lx, %lu AP slot(s), stub %lu B "
+          "[Sse42Hv] S3 park: %lu AP page(s), first=0x%lx, stub %lu B "
           "(slot %u B, code<%x, params 0x%x, flag 0x%x, guest 0x%x), "
           "park=%a%a\n",
-          (UINT64)LowPage, (UINT64)ApCount,
+          (UINT64)ApCount,
+          (UINT64)((ApCount != 0) ? ApPage[0] : 0),
           (UINT64)(UINTN)(S3ParkStubTemplateEnd - S3ParkStubTemplate),
           (UINT32)PARK_SLOT_SIZE, (UINT32)PARK_SLOT_CODE_MAX,
           (UINT32)PARK_SLOT_PARAMS_OFF, (UINT32)PARK_SLOT_FLAG_OFF,

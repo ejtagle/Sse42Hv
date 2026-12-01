@@ -267,6 +267,18 @@ AcpiLocateTable (
   if (Table == NULL) {
     return NULL;
   }
+  //
+  // A table shorter than its own header cannot be walked: the subtraction
+  // below would underflow into a huge entry count and walk unrelated memory.
+  // Same bound (and the same 1 MiB sanity cap) as S3Resume.c's FADT walk.
+  //
+  if ((*(UINT32 *)(Table + 4) < ACPI_HDR_SIZE) ||
+      (*(UINT32 *)(Table + 4) > 0x00100000u)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT locate: SDT length 0x%lx is implausible - refusing "
+            "to walk the RSDT/XSDT\n", (UINT64)*(UINT32 *)(Table + 4)));
+    return NULL;
+  }
   Count = (*(UINT32 *)(Table + 4) - ACPI_HDR_SIZE) / Size;
   if (Count > 128) {
     Count = 128;

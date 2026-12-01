@@ -217,6 +217,17 @@ CpuidClearTestCr4View (
   );
 
 //
+// Clamp CPUID.80000008H EAX[7:0] (MAXPHYADDR) to the 36-bit physical-address
+// width this hypervisor's identity map and guest page-table walker enforce.
+// Exposed so the KAT can pin the clamp directly (a host narrower than 36 bits
+// must pass through unchanged, e.g. Bochs's 32-bit configuration).
+//
+UINT32
+CpuidClampMaxPhyaddr (
+  IN UINT32  Eax
+  );
+
+//
 // Comprehensive per-opcode known-answer test (KAT) harness.
 // Drives every supported instruction form through the emulator with
 // Python-reference-computed expected values, and prints a PASS/FAIL

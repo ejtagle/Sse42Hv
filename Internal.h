@@ -195,13 +195,16 @@ extern volatile UINT64  gVmxRootNmiLastRip;
 #define SSE42HV_MAX_VCPU  64
 
 ///
-/// C5 (v0.25.8): VMCS MSR-load/store list entry (SDM Vol 3 -24.7).
-/// Each entry is a 16-byte {MSR index, value} pair.  The list is
-/// page-aligned and 4 KiB is plenty for the ~10 guest-state MSRs we
-/// need to save/restore (FS_BASE, GS_BASE, KERNEL_GS_BASE, STAR,
-/// LSTAR, CSTAR, SFMASK, SYSENTER_CS/ESP/EIP, TSC_AUX).
+/// C5 (v0.25.8): VMCS MSR-load/store list entry (SDM Vol 3C 26.4).
+/// Each entry is a 16-byte {MSR index, value} pair.  The lists are
+/// page-aligned and 4 KiB is plenty; this driver currently arms exactly ONE
+/// entry, IA32_EFER (guest EFER on entry, host EFER on exit).  The other
+/// guest MSRs are handled by intercept-and-shadow or by their VMCS
+/// guest-state fields, not by these lists.
 ///
-/// EFER is handled by the dedicated control trio, NOT by these lists.
+/// EFER travels through the lists and NOT through the dedicated VM-entry /
+/// VM-exit "load/save IA32_EFER" control trio: the SDM forbids having both at
+/// once (VM entry fails with reason 34), so the trio is never requested.
 ///
 typedef struct {
   UINT32  MsrIndex;
@@ -238,25 +241,28 @@ typedef struct {
 
   ///
   /// C5 (v0.25.8): VMCS MSR auto-load/store lists.  Each entry is a
-  /// {UINT64 MsrAddr; UINT64 Data;} pair (SDM Vol 3 -24.7 / -26.6).
+  /// {UINT32 MsrIndex; UINT32 Reserved; UINT64 MsrValue;} pair
+  /// (SDM Vol. 3C 26.4 / 26.6).
   ///
   ///   MsrExitStore  - on every VM-exit the CPU writes the current
   ///                   (guest) value of each listed MSR into this list.
   ///   MsrExitLoad   - on every VM-exit the CPU loads each listed MSR
-  ///                   from this list into the host (restoring host
-  ///                   values the guest may have clobbered).
+  ///                   from this list into the host.
   ///   MsrEntryLoad  - on every VM-entry the CPU loads each listed MSR
-  ///                   from this list into the guest (restoring the
-  ///                   guest values saved at the last VM-exit).
+  ///                   from this list into the guest.
   ///
-  /// Without these lists, a pass-through WRMSR to FS_BASE / GS_BASE /
-  /// KERNEL_GS_BASE / STAR / LSTAR / etc. mutates the HOST MSR directly,
-  /// corrupting host segment state and crashing the host on the next
-  /// VM-exit.  The lists make save/restore automatic.
+  /// This driver arms exactly one entry, IA32_EFER: the guest EFER is loaded
+  /// on entry, the host EFER is restored on exit, and the store list count is
+  /// left at 0 (EFER writes are intercepted, so the real value never changes
+  /// behind the driver's back).  FS_BASE/GS_BASE/SYSENTER_* use their VMCS
+  /// guest-state fields; STAR/LSTAR/FMASK/KERNEL_GS_BASE are written through
+  /// to the live MSR by the intercept handler and read back from it.
   ///
-  /// EFER is deliberately NOT in these lists - it is handled by the
-  /// dedicated VM_ENTRY_LOAD_IA32_EFER / VM_EXIT_SAVE_IA32_EFER /
-  /// VM_EXIT_LOAD_IA32_EFER control trio (see VmxSetupVmcsControls).
+  /// EFER is carried ONLY by these lists.  The dedicated
+  /// VM_ENTRY_LOAD_IA32_EFER / VM_EXIT_SAVE_IA32_EFER /
+  /// VM_EXIT_LOAD_IA32_EFER control trio is never requested: SDM Vol. 3C
+  /// 26.4 makes an IA32_EFER list entry invalid while the VM-entry control is
+  /// 1, and VM entry fails with reason 34 if both are armed.
   ///
   VMCS_MSR_ENTRY       *MsrExitStore;
   VMCS_MSR_ENTRY       *MsrExitLoad;

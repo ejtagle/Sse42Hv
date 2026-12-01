@@ -1057,15 +1057,15 @@ Decode (
   //
   // Architectural instruction-length limit (V30-E).  The prefix loop and the
   // fixed-size scratch buffer make an overlong decode memory-safe, but an
-  // encoding longer than 15 bytes is not an instruction: real hardware raises
-  // #GP(0) once the length passes 15, and returning EFI_UNSUPPORTED here makes
-  // the #UD path reinject a fault instead of emulating a phantom instruction.
-  // (That fault vector is #UD in this driver; the architectural #GP for an
-  // overlong encoding is a separate, pre-existing imprecision of the #UD
-  // dispatcher and is not made worse by this check.)
+  // encoding longer than 15 bytes is not an instruction: SDM Vol. 2A 2.3.11
+  // says the processor raises #GP(0) once the length passes 15.  Return a
+  // pending #GP, which the #UD dispatcher consumes and injects with guest RIP
+  // still at the instruction (it did not retire), instead of EFI_UNSUPPORTED
+  // (that would re-inject the original #UD - the wrong vector).
   //
   if (Out->Length > X86_MAX_INSN_LEN) {
-    return EFI_UNSUPPORTED;
+    EmulatorSetPendingGp ();
+    return EFI_DEVICE_ERROR;
   }
 
   //
