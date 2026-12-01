@@ -2073,7 +2073,12 @@ KatXsaveXrstorPartialXmm (
   // Save the old state first so the KAT leaves root exactly as it found it.
   //
   AsmFxSave ((IA32_FX_BUFFER *)mKatFxSaved);
-  ZeroMem (mKatFxHard, sizeof (mKatFxHard));
+  //
+  // Start the synthetic image from the saved one: AsmFxRestore asserts the
+  // 0xAA5555AA marker that AsmFxSave places in the last four bytes, so a
+  // hand-built zeroed buffer would (correctly) trip that assertion.
+  //
+  CopyMem (mKatFxHard, mKatFxSaved, sizeof (mKatFxHard));
   *(UINT16 *)(mKatFxHard + 0x00) = 0x037F;   // FCW: architectural init value
   *(UINT32 *)(mKatFxHard + 0x18) = 0x1F80;   // MXCSR: architectural init value
   *(UINT32 *)(mKatFxHard + 0x1C) = 0xFFFF;   // MXCSR_MASK
