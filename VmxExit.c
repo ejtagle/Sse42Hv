@@ -8156,6 +8156,39 @@ HandleIoInstruction (
             (UINT32)Ctx->S3SlpTyp, (UINT32)(Ctx->S3SlpTypValid ? 1 : 0),
             Ctx->S3FacsPhys, Ctx->S3WakePagePhys));
 
+    //
+    // M-7: an armed platform whose \_S3 SLP_TYP never parsed must refuse the
+    // write rather than let it fall through.  With S3SlpTypValid clear, IsS3
+    // is FALSE for every value, so a real S3 write would reach the generic
+    // pass-through below and suspend the real chipset: VMX armed, APs
+    // unparked, and the machine wakes on bare metal where every emulated
+    // instruction #UDs.  Drop it (the same shape as the disarmed-S3 path) and
+    // let the guest observe a suspend that did not take.  A recognised S5 is
+    // unaffected: it has its own handler and its own validity bit.
+    //
+    if (Ctx->S3Armed && !Ctx->S3SlpTypValid && !IsS5 &&
+        (Value16 & BIT13) != 0) {
+      STATIC UINTN  mUnknownSlpTypWrites = 0;
+      mUnknownSlpTypWrites++;
+      if (mUnknownSlpTypWrites <= 8 || (mUnknownSlpTypWrites % 256) == 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] S3 IO: REFUSED SLP_EN write 0x%04x to port 0x%x - "
+                "the platform is S3-armed but the ACPI scan learned no \\_S3 "
+                "SLP_TYP, and passing it through would suspend with VMX armed "
+                "and resume on bare metal (%lu refused)\n",
+                (UINT32)Value16, (UINT32)Port,
+                (UINT64)mUnknownSlpTypWrites));
+      }
+      if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
+        InsnLen = 2;
+      }
+      gGuestCurrent->OrigRip += InsnLen;
+      VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
+      VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
+      VmxWrite (VMCS_GUEST_RSP,    gGuestCurrent->OrigRsp);
+      return ExitActionResume;
+    }
+
     if (IsS3 && Ctx->S3Armed) {
       //
       // Armed S3: perform the clean teardown + real sleep.  This
