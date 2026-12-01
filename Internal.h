@@ -1029,6 +1029,15 @@ VmxHostSyncScalar (
   IN UINTN  Size
   );
 
+///
+/// M-3: TRUE once the ExitBootServices notification has fired.  The original
+/// image's copy is set there and mirrored into the relocated copy by
+/// VmxHostSyncScalar, so code running from the exit path (EmulatorCrypto.c's
+/// DRBG seed fallback) can fail closed instead of calling through a
+/// boot-services table the OS has already retired/zeroed.
+///
+extern BOOLEAN  mExitBootServicesSeen;
+
 //
 // CLOVER boot-services table repair (DxeMain.c / VmxExit.c).
 //

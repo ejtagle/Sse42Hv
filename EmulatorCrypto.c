@@ -854,6 +854,15 @@ DrbgUpdate (
 // low-entropy but independent sources through SHA-256 to produce a
 // 256-bit seed.  This is a best-effort fallback, not a strong RNG.
 //
+// M-3: this runs from the VM-exit path, i.e. in the RELOCATED image, and can
+// be reached after ExitBootServices (first RDRAND/RDSEED use after the OS
+// owns the machine, or the 2^32 generate reseed counter).  Post-EBS every
+// gBS->* call below would dereference a boot-services table the OS has
+// retired (RDRAND/RDSEED are not advertised, so this was dormant, not safe:
+// a guest that ignores CPUID reaches it).  The TSC/APIC-only mix is the
+// fail-closed seed; the boot-service sources are used only while the table
+// is still owned by firmware.
+//
 STATIC
 VOID
 DrbgFallbackSeed (
@@ -865,6 +874,13 @@ DrbgFallbackSeed (
   UINT64      Monotonic;
   UINTN       FreeMem;
   UINT32      ApicId;
+  //
+  // Snapshot once: the flag is set by the original image and synced to this
+  // (relocated) copy, so it cannot flip under us mid-function on one CPU.
+  //
+  BOOLEAN     BootServicesLive;
+
+  BootServicesLive = (BOOLEAN)(!mExitBootServicesSeen && (gBS != NULL));
 
   Sha256Init (&C);
 
@@ -873,7 +889,7 @@ DrbgFallbackSeed (
 
   // Monotonic count from the firmware (UINT32 counter + TSC-derived high).
   Monotonic = 0;
-  if (gBS != NULL) {
+  if (BootServicesLive) {
     gBS->GetNextMonotonicCount (&Monotonic);
   }
   Sha256Update (&C, (CONST UINT8 *)&Monotonic, sizeof (Monotonic));
@@ -894,10 +910,12 @@ DrbgFallbackSeed (
   Sha256Update (&C, (CONST UINT8 *)&ApicId, sizeof (ApicId));
 
   // Free-memory address jitter - the pool allocator's internal pointers
-  // vary boot-to-boot depending on option-ROM footprints.
+  // vary boot-to-boot depending on option-ROM footprints.  M-3: never from
+  // the exit path after ExitBootServices (the pool has been retired).
   {
     VOID  *Jitter = NULL;
-    if (gBS != NULL && gBS->AllocatePool (EfiBootServicesData, 16, &Jitter) == EFI_SUCCESS) {
+    if (BootServicesLive &&
+        gBS->AllocatePool (EfiBootServicesData, 16, &Jitter) == EFI_SUCCESS) {
       FreeMem = (UINTN)Jitter;
       Sha256Update (&C, (CONST UINT8 *)&FreeMem, sizeof (FreeMem));
       gBS->FreePool (Jitter);
@@ -951,11 +969,17 @@ PrngInit (
   mDrbg.ReseedCounter = 1;
 
   // Try EFI_RNG_PROTOCOL first (firmware TPM/hardware RNG).
+  //
+  // M-3: only while boot services are still ours.  Post-EBS LocateProtocol /
+  // GetRNG would call through the retired table from VMX root; fail closed
+  // to the TSC-mixed fallback instead (the DRBG remains safe by construction
+  // - it can no longer reach a boot service after ExitBootServices).
+  //
   {
     EFI_RNG_PROTOCOL  *Rng = NULL;
     EFI_STATUS         Status = EFI_NOT_STARTED;
 
-    if (gBS != NULL) {
+    if (!mExitBootServicesSeen && gBS != NULL) {
       DEBUG ((DEBUG_INFO, "[RNG] LocateProtocol(Rng)\n"));
       Status = gBS->LocateProtocol (&gEfiRngProtocolGuid, NULL, (VOID **)&Rng);
       DEBUG ((DEBUG_INFO, "[RNG] LocateProtocol -> %r, Rng=%p\n", Status, Rng));
@@ -987,7 +1011,11 @@ PrngInit (
     UINT64  Tsc2;
     AsmCpuid (1, NULL, &Ebx, NULL, NULL);
     Tsc2 = AsmReadTsc ();
-    if (gBS != NULL) {
+    //
+    // M-3: a post-EBS reseed has no boot services to ask; the TSC already
+    // mixed above and Nonce[8..15] (TSC bits + APIC ID) supply the nonce.
+    //
+    if (!mExitBootServicesSeen && gBS != NULL) {
       gBS->GetNextMonotonicCount (&Mono);
     }
     CopyMem (Nonce, &Mono, 8);

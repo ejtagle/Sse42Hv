@@ -141,7 +141,13 @@ STATIC EFI_PHYSICAL_ADDRESS  mOriginalImageBase    = 0;
 STATIC UINTN                 mOriginalImageSize    = 0;
 STATIC EFI_PHYSICAL_ADDRESS  mRelocatedImageBase   = 0;
 STATIC UINTN                 mRelocatedImageSize   = 0;
-STATIC BOOLEAN               mExitBootServicesSeen  = FALSE;
+//
+// M-3: exported so code that runs from the RELOCATED copy (the VM-exit
+// emulator, e.g. the DRBG seed fallback) can tell that boot services are no
+// longer callable.  The original image sets it in the ExitBootServices
+// notification; VmxHostSyncScalar publishes the same value into the copy.
+//
+BOOLEAN                      mExitBootServicesSeen = FALSE;
 
 // Per-CPU VMX-state arena (VMXON regions, VMCSes, MSR/I-O bitmaps, host
 // stacks).  Allocated here in EfiRuntimeServicesData so the OS leaves
@@ -1388,6 +1394,12 @@ VmxHostNotifyExitBootServices (
   )
 {
   mExitBootServicesSeen = TRUE;
+  //
+  // M-3: the copy runs the exit path.  Publish the transition before any
+  // post-EBS exit can reach a boot-service call in the emulator (the DRBG
+  // seed fallback is the only such caller left).
+  //
+  VmxHostSyncScalar (&mExitBootServicesSeen, sizeof (mExitBootServicesSeen));
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] VmxHost: ExitBootServices seen - exit path runs from "
           "relocated image at 0x%lx\n", (UINT64)mRelocatedImageBase));
