@@ -8169,7 +8169,15 @@ VmxSanitizeLegacyPdpt (
     return;         // legacy PAE paging is not in use
   }
 
-  Pdpt = (volatile UINT64 *)(UINTN)(Cr3 & ~(UINTN)0x1F);
+  //
+  // A legacy-PAE CR3 is 32 bits wide: bits 63:32 are not part of the address.
+  // Mask them off before forming the PDPT pointer and before the MMIO/low-RAM
+  // range checks below.  A stale high half would otherwise produce a huge
+  // address that silently takes the "not RAM" early return (so the real PDPT
+  // is never sanitized and VM entry fails reason 33), or worse, alias into a
+  // device window.
+  //
+  Pdpt = (volatile UINT64 *)(UINTN)((UINT32)Cr3 & ~(UINT32)0x1F);
   //
   // A legacy-PAE CR3 has to name RAM.  The 3.5 GiB-4 GiB window on this
   // platform is the PCI/LAPIC MMIO hole (LAPIC at 0xFEE00000), and anything
@@ -8657,7 +8665,8 @@ VOID
 VmxFlightProbe (
   IN UINTN   CpuIndex,
   IN UINT16  Basic,
-  IN GUEST_CPU_STATE  *Guest
+  IN GUEST_CPU_STATE  *Guest,
+  IN UINTN   SlotIdx
   )
 {
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
@@ -8672,17 +8681,24 @@ VmxFlightProbe (
   // Report the first few and every 4096th after that, so a per-exit divergence
   // cannot flood the log.
   //
-  if (mInFlightGuest[CpuIndex] == Guest) {
+  // V28-2: index mInFlightGuest[] with the POINTER-derived SlotIdx that the
+  // dispatcher just published, not with the CPUID-derived CpuIndex.  Those two
+  // are exactly the pair that can disagree, and gating the check on
+  // mInFlightGuest[CpuIndex] disabled it in precisely that case (the array
+  // entry at CpuIndex was never written by this exit).  That is the failure the
+  // probe exists to catch.
+  //
+  if (SlotIdx < SSE42HV_MAX_VCPU && mInFlightGuest[SlotIdx] == Guest) {
     GUEST_CPU_STATE  *Resolved = gGuestCurrent;
 
     if (Resolved != Guest) {
       mFlightMismatch++;
       if (mFlightMismatch <= 8 || (mFlightMismatch % 4096) == 0) {
         DEBUG ((DEBUG_ERROR,
-                "[Sse42Hv] GPR SLOT MISMATCH #%u cpu%lu: trampoline slot=0x%lx "
-                "resolved=0x%lx (delta=0x%lx) rip=0x%lx reason=%u - handler "
-                "register writes go to the WRONG slot\n",
-                (UINT32)mFlightMismatch, (UINT64)CpuIndex,
+                "[Sse42Hv] GPR SLOT MISMATCH #%u cpu%lu slot%lu: trampoline "
+                "slot=0x%lx resolved=0x%lx (delta=0x%lx) rip=0x%lx reason=%u - "
+                "handler register writes go to the WRONG slot\n",
+                (UINT32)mFlightMismatch, (UINT64)CpuIndex, (UINT64)SlotIdx,
                 (UINT64)(UINTN)Guest, (UINT64)(UINTN)Resolved,
                 (UINT64)((UINTN)Resolved - (UINTN)Guest),
                 Guest->OrigRip, (UINT32)Basic));
@@ -8733,6 +8749,7 @@ VmxExitDispatch (
   UINTN  ExitReason;
   UINT16  Basic;
   UINTN   InsnLen = 0;
+  UINTN   SlotIdx = SSE42HV_MAX_VCPU;   // pointer-derived slot of this exit
 
   if (Guest == NULL) {
     VmxFatalSink (0xE1, 0, 0);
@@ -8740,7 +8757,6 @@ VmxExitDispatch (
   }
 
   {
-    UINTN  SlotIdx;
     UINTN  CpuIndex = VmxGetCurrentCpuIndex ();
     if (CpuIndex >= SSE42HV_MAX_VCPU) {
       VmxFatalSink (0xE2, 1, 0);
@@ -8809,7 +8825,7 @@ VmxExitDispatch (
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
   VmxFlightRecord (VmxExitCpuIndex (), Basic, Guest);
-  VmxFlightProbe (VmxExitCpuIndex (), Basic, Guest);
+  VmxFlightProbe (VmxExitCpuIndex (), Basic, Guest, SlotIdx);
 
   //
   // V24-2: the "just launched by a SIPI out of WAIT_FOR_SIPI" window closes on
