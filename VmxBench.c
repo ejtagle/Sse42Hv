@@ -376,6 +376,11 @@ STATIC CONST STORM_PHASE  mStormPhases[] = {
   { 0,                                              "mem",    1 },
   { VMX_BENCH_FORCE_SLOW_INDEX,                     "slowix", -1 },
   //
+  // v37: bypass the instruction-fetch translation cache.  Adjacent to base2 so
+  // the pair prices the cache exactly (both hot, same image, same guest state).
+  //
+  { VMX_BENCH_SKIP_FETCH,                           "nocache", -1 },
+  //
   // Last, and identical to "base": the first phase pays the cold cost (Bochs
   // trace cache, first-touch A/D bits in the page tables) - measured 367 us
   // against 264 us for every later phase.  The before/after comparison is

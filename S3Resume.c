@@ -2210,6 +2210,15 @@ S3WakeChainEntry (
   // anything is logged.  Same first step as the PI re-arm path.
   //
   SerialPortInitialize ();
+
+  //
+  // v37: the S3 wake path reprograms guest CR0/CR3/CR4 directly (the wake guest
+  // runs its own page tables) and the reset has invalidated every translation
+  // as far as the guest is concerned.  Re-initialise the instruction-fetch
+  // translation cache here: empty, and DISABLED until this CPU's VMCS controls
+  // are re-established (VmxSetupVmcsControls re-decides from the readback).
+  //
+  VmxFetchCacheInit ();
   DEBUG ((DEBUG_INFO,
           "\n[Sse42Hv] S3 WAKE: stage 3 (C) entered, wake page 0x%lx, "
           "vector 0x%x\n", (UINT64)WakePage,
@@ -2716,6 +2725,13 @@ S3ResumeInit (
   if (NumCpus < 1 || NumCpus > SSE42HV_MAX_VCPU) {
     return EFI_INVALID_PARAMETER;
   }
+
+  //
+  // v37: arming S3 programs guest CR3/CR0 for the park and wake contexts
+  // directly, and the S3 resume starts from a CPU reset.  Drop the fetch
+  // translations now; the wake entry re-initialises the cache itself.
+  //
+  VmxFetchCacheFlushAll ();
 
   //
   // Build-time safety gate (PcdSse42HvS3Enable, default FALSE): S3

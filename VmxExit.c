@@ -2962,6 +2962,16 @@ VmxSampleRip (
   UINT32              *Count;
   UINT32              *Prints;
 
+  //
+  // v37: the rip sampler is a diagnostic (16-slot scan + counters on every
+  // intercepted exception) and measured at 3.6 us/exit, 1.8% of the emulated
+  // PCMPISTRI exit.  PcdSse42HvExitDiag is FALSE in a shipped image, so the
+  // compiler removes this body; diagnostic builds keep it.
+  //
+  if (!FeaturePcdGet (PcdSse42HvExitDiag)) {
+    return;
+  }
+
   CpuIndex = VmxExitCpuIndex ();
   Samples  = mRipSamples[CpuIndex];
   Count    = &mRipSampleCount[CpuIndex];
@@ -6203,6 +6213,23 @@ VmxExitSummary (
               (UINT64)i, (UINT64)Samples[i]));
     }
   }
+  //
+  // v37: the instruction-fetch translation cache's behaviour, once per phase
+  // boundary.  hit/miss is the ratio that decides whether the cache is doing
+  // anything, flush is the number of TLB invalidations the guest asked for, and
+  // "on"/"off" is the hardware verdict on INVLPG exiting (FetchCache.h).  This
+  // is the evidence that the invalidation set was complete and exercised.
+  //
+  {
+    UINT64  Hits    = 0;
+    UINT64  Misses  = 0;
+    UINT64  Flushes = 0;
+    BOOLEAN Usable  = FALSE;
+
+    VmxFetchCacheStats (&Hits, &Misses, &Flushes, &Usable);
+    DEBUG ((DEBUG_ERROR, " fetchcache=%a hit=%lu miss=%lu flush=%lu",
+            Usable ? "on" : "off", Hits, Misses, Flushes));
+  }
   DEBUG ((DEBUG_ERROR, "\n"));
 }
 
@@ -6763,6 +6790,13 @@ HandleInit (
   Ctx->InitAckCount++;
 
   //
+  // v37: INIT resets the processor's paging state (CR0/CR3/CR4), which the
+  // park path reprograms directly in the VMCS.  That is a TLB invalidation no
+  // guest instruction announces, so drop the fetch translations of every CPU.
+  //
+  VmxFetchCacheFlushAll ();
+
+  //
   // Do NOT touch the guest's virtual XCR0 here.  INIT is not RESET: the SDM's
   // INIT description resets the processor's internal state (which this handler
   // models by entering the wait-for-SIPI park) but says nothing about XCR0, and
@@ -7062,6 +7096,13 @@ HandleSipi (
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
     return ExitActionHalt;
   }
+
+  //
+  // v37: the SIPI launch reprograms the AP's CR0/CR3/CR4 directly in the VMCS,
+  // so it changes translations without a guest CR write for the fetch cache to
+  // see.  Flush every CPU (rare, and correctness first).
+  //
+  VmxFetchCacheFlushAll ();
 
   //
   // Readiness probe for a self-started CPU (DxeMain.c's gate).  The BSP raised
@@ -7578,6 +7619,13 @@ VmxEnterVm86RealMode (
   }
   Ctx = &gVmxContext[CpuIndex];
 
+  //
+  // v37: entering VM86 reprograms CR0/CR3/CR4 directly and changes the paging
+  // mode, which is a TLB invalidation the guest never announced as a CR write.
+  // Drop every CPU's fetch translations (mode transitions are rare).
+  //
+  VmxFetchCacheFlushAll ();
+
   VmxSnapshotLongMode (CpuIndex);
 
   GuestCr0 = (Ctx->Vm86SavedCr0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
@@ -7778,6 +7826,13 @@ VmxLeaveVm86RealMode (
   UINTN             Bitmap = 0;
   UINT64            GuestCr0View;
   UINT64            GuestCr4View;
+
+  //
+  // v37: leaving VM86 restores the long-mode CR0/CR3/CR4 directly in the VMCS,
+  // a paging-mode change the fetch cache cannot see as a guest CR write.  Drop
+  // every CPU's translations before the restore (rare mode transition).
+  //
+  VmxFetchCacheFlushAll ();
 
   //
   // The guest wrote CR0 as part of leaving VM86 (PE=1).  That value - not the
@@ -8276,6 +8331,19 @@ HandleCrAccess (
   CrNum      = Qual & 0xF;
   AccessType = (Qual >> 4) & 0x3;
   SrcReg     = (Qual >> 8) & 0xF;
+
+  //
+  // v37: a guest write to CR0, CR3 or CR4 is one of the architectural TLB
+  // invalidation events.  The instruction-fetch translation cache keys on CR3
+  // and CR4 (so an un-intercepted CR4 change could not produce a stale hit
+  // either) and is flushed here; CR8/TPR changes no translation, reads do not
+  // invalidate, and CLTS only changes CR0.TS.  AccessType 0 = MOV to CRn,
+  // 3 = LMSW.
+  //
+  if (((CrNum == 0) || (CrNum == 3) || (CrNum == 4)) &&
+      ((AccessType == 0) || (AccessType == 3))) {
+    VmxFetchCacheFlushCpu (VmxGetCurrentCpuIndex ());
+  }
 
   //
   // AP bring-up diagnostic: the SIPI trampoline performs a short sequence of
@@ -10417,6 +10485,15 @@ VmxFlightRecord (
 {
   SSE42HV_FLIGHT_REC  *R;
 
+  //
+  // v37: flight recorder, diagnostic only (4.2 us/exit measured).  Compiled out
+  // of a shipped image; diagnostic builds keep the ring for forensics.  See
+  // PcdSse42HvExitDiag in Sse42HvDxe.dec.
+  //
+  if (!FeaturePcdGet (PcdSse42HvExitDiag)) {
+    return;
+  }
+
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
     return;
   }
@@ -10487,6 +10564,15 @@ VmxFlightProbe (
   )
 {
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+
+  //
+  // v37: the flight probe (slot-mismatch check plus the self-trigger scan) is
+  // diagnostic-only work on every exit, counted in the flight-recorder item.
+  // Compiled out in a shipped image; see PcdSse42HvExitDiag.
+  //
+  if (!FeaturePcdGet (PcdSse42HvExitDiag)) {
     return;
   }
 
@@ -10755,6 +10841,17 @@ VmxGprBracketBegin (
   UINTN                 Qual;
   UINTN                 i;
 
+  //
+  // v37: the exception/VM86 GPR bracket is the single most expensive
+  // diagnostic in the handler - 8 VMREADs and 16 GPR copies per exception exit,
+  // measured at 25.5 us/exit (12.5% of the emulated PCMPISTRI exit).  It only
+  // *checks* guest state and never changes it, so a shipped image compiles it
+  // out (PcdSse42HvGprBracket = FALSE); diagnostic builds keep it TRUE.
+  //
+  if (!FeaturePcdGet (PcdSse42HvGprBracket)) {
+    return;
+  }
+
   if (Cpu >= SSE42HV_MAX_VCPU || Guest == NULL) {
     return;
   }
@@ -10820,6 +10917,9 @@ VmxGprBracketExpectWrites (
 {
   UINTN  Cpu = VmxExitCpuIndex ();
 
+  if (!FeaturePcdGet (PcdSse42HvGprBracket)) {
+    return;
+  }
   if (Cpu >= SSE42HV_MAX_VCPU) {
     return;
   }
@@ -10868,6 +10968,14 @@ VmxGprBracketEnd (
   BOOLEAN               RflagsChanged;
   UINTN                 Count;
   UINTN                 i;
+
+  //
+  // v37: paired with VmxGprBracketBegin - diagnostic only, compiled out of a
+  // shipped image (PcdSse42HvGprBracket = FALSE).
+  //
+  if (!FeaturePcdGet (PcdSse42HvGprBracket)) {
+    return;
+  }
 
   if (Cpu >= SSE42HV_MAX_VCPU || Guest == NULL) {
     return;
@@ -11235,6 +11343,13 @@ VmxExitDispatch (
         // only thing left to do is retire the instruction.  The generic
         // write-back at the end of the dispatcher publishes the new RIP.
         //
+        //
+        // v37: the v37 instruction-fetch translation cache is a software TLB,
+        // so an INVLPG is exactly one of its invalidation events - and the
+        // control is now requested (Vmx.c), which is what makes the cache's
+        // invalidation set complete.  Flush this CPU before retiring.
+        //
+        VmxFetchCacheFlushCpu (VmxExitCpuIndex ());
         if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == 0 && InsnLen != 0 &&
             InsnLen <= 15) {
           gGuestCurrent->OrigRip += InsnLen;
@@ -11785,7 +11900,8 @@ VmxExitDispatch (
       // in 4096) so the VMREADs stay off the hot path; bounded output.
       //
       VMX_BENCH_START (VmxBenchSlotWriteBack);
-      if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_WBCHECK)) {
+      if (FeaturePcdGet (PcdSse42HvExitDiag) &&
+          !VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_WBCHECK)) {
       {
         UINTN   ChkCpu = VmxExitCpuIndex ();
         UINT32  Seen   = ++mWriteBackChecked[ChkCpu];
@@ -12012,3 +12128,4 @@ VmxExitDispatch (
     return Action;
   }
 }
+

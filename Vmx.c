@@ -2511,7 +2511,23 @@ VmxSetupVmcsControls (
             | PROC_USE_IO_BITMAPS
             | PROC_USE_TSC_OFFSETTING
             | PROC_CR3_LOAD_EXITING
-            | PROC_CR3_STORE_EXITING;   // use the I/O bitmaps (passthrough except ACPI PM)
+            | PROC_CR3_STORE_EXITING
+  //
+  // v37: INVLPG exiting, for the instruction-fetch translation cache.
+  //
+  // The cache is a software TLB (FetchCache.h): it may only keep a translation
+  // while every architectural invalidation is visible, and INVLPG is the one
+  // event that is invisible without this control.  CR0 (PE/PG) and CR3 writes
+  // already exit, CR4 is part of the cache key, EFER WRMSR is trapped by the
+  // MSR bitmap - INVLPG is the missing one.
+  //
+  // It is REQUESTED unconditionally and the readback below decides: if the
+  // processor refuses the bit (it is not in allowed-1), VmxFetchCacheSetUsable
+  // (FALSE) keeps the cache off and every fetch takes the walk.  A part that
+  // cannot report INVLPG therefore cannot get a stale translation - the
+  // invalidation set is verified on the hardware, not assumed from a datasheet.
+  //
+            | PROC_INVLPG_EXITING;
   ProcCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS
                                        : MSR_IA32_VMX_PROCBASED_CTLS,
                             ProcCtrls, TrueCtrls);
@@ -2521,15 +2537,32 @@ VmxSetupVmcsControls (
     if (AsmVmread (VMCS_CTRL_PROCESSOR, &ReadBack) == 0) {
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] VMX: procbased ctrls readback=0x%Lx (USE_MSR_BITMAPS bit 28 = %u, "
-              "CR3-load bit15 = %u, CR3-store bit16 = %u, PAUSE bit27 = %u, ACTIVATE_SECONDARY bit 31 = %u)\n",
+              "CR3-load bit15 = %u, CR3-store bit16 = %u, INVLPG bit9 = %u, "
+              "PAUSE bit27 = %u, ACTIVATE_SECONDARY bit 31 = %u)\n",
               (UINT64)ReadBack,
               (UINT32)((ReadBack >> 28) & 1),
               (UINT32)((ReadBack >> 15) & 1),
               (UINT32)((ReadBack >> 16) & 1),
+              (UINT32)((ReadBack >> 9) & 1),
               (UINT32)((ReadBack >> 27) & 1),
               (UINT32)((ReadBack >> 31) & 1)));
+      //
+      // v37: the instruction-fetch cache is usable only with a complete
+      // invalidation set, and INVLPG exiting is the part the hardware can
+      // refuse.  Nothing is assumed: the readback decides.
+      //
+      VmxFetchCacheSetUsable ((ReadBack & PROC_INVLPG_EXITING) != 0);
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] fetch cache: %a (INVLPG exiting %a; CR3 load/store and "
+              "CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)\n",
+              VmxFetchCacheUsable () ? "ENABLED - CR0/CR3/CR4 writes, INVLPG and "
+                                       "EFER invalidate"
+                                     : "DISABLED - this part refuses INVLPG "
+                                       "exiting, so every fetch walks",
+              ((ReadBack & PROC_INVLPG_EXITING) != 0) ? "accepted" : "REFUSED"));
     } else {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMX: procbased ctrls VMREAD failed\n"));
+      VmxFetchCacheSetUsable (FALSE);
     }
   }
 

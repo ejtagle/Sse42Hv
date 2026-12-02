@@ -88,6 +88,28 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace|FALSE|BOOLEAN|0x00000014
 
   #
+  # V37: PER-EXIT DIAGNOSTICS, compiled out of a production image.
+  #
+  # Both are FixedAtBuild BOOLEANs, FALSE in the shipped tree, TRUE only in the
+  # diagnostic profiles (tools\build_v37.ps1 -Profile diag|lindiag|s3test).  Each
+  # guards work that only *observes* guest state, so a production image gains
+  # nothing from it - and on this CPU class the observation is expensive:
+  # measured on the exit storm (docs/V35_EXIT_PROFILE.md), per emulated
+  # PCMPISTRI exit of 204.1 us:
+  #
+  #   PcdSse42HvGprBracket : the exception/VM86 GPR bracket (Begin/End/
+  #     ExpectWrites: 8 VMREADs + 16 GPR copies)     -> 25.5 us/exit  (12.5%)
+  #   PcdSse42HvExitDiag   : flight recorder (4.2 us), rip sampler (3.6 us) and
+  #     the write-back consistency check (2.0 us)    ->  9.8 us/exit  ( 4.8%)
+  #
+  # The counters/statistics those checks feed are not needed for the guest's
+  # semantics; when the PCD is FALSE their bodies are gone from the image.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvGprBracket|FALSE|BOOLEAN|0x00000017
+
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitDiag|FALSE|BOOLEAN|0x00000018
+
+  #
   # EXIT-PATH BENCHMARK (measurement instrument, docs/V35_EXIT_PROFILE.md).
   #
   # The two sizing PCDs (PcdSse42HvExitBenchCount / ...Mode) are FixedAtBuild

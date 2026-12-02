@@ -45,6 +45,7 @@
   MadtX2Apic.c
   S3Resume.c
   VmxBench.c
+  FetchCache.c
 # VMX asm comes in two ABI flavours; a preprocessor guard makes exactly one
 # of them emit code (MS x64 -> VmxAsm_ms.S, SysV AMD64 -> VmxAsm_sysv.S).
 
@@ -112,6 +113,12 @@ gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt
   # the DEC).  Diagnostic builds set them TRUE in the DSC.
   gSse42HvTokenSpaceGuid.PcdSse42HvExitStats
   gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace
+  #
+  # V37: per-exit diagnostics, FALSE in the shipped image (see the DEC).  The
+  # diagnostic profiles set them TRUE in the DSC.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvGprBracket
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitDiag
 
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort

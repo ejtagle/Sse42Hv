@@ -890,6 +890,14 @@ MsrWriteGuestShadow (
     if (Ctx->ShadowPaging) {
       VmxTraceIllusionStack ("POP");
     }
+    //
+    // v37: an EFER write is an architectural TLB invalidation event - it can
+    // change the paging mode (LME/LMA) and the meaning of PTE.NX, while the
+    // instruction-fetch translation cache is keyed on CR3/CR4/CPL.  Without this
+    // flush a translation validated under the old EFER could be reused, for
+    // example right after the guest enables NX.  Flush this CPU.
+    //
+    VmxFetchCacheFlushCpu (CpuIndex);
   }
   //
   // C7: the MSRs below have no VMCS guest-state field, so the shadow is

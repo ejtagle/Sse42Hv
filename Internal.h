@@ -19,6 +19,13 @@
 #include "VmxBench.h"
 
 //
+// Instruction-fetch translation cache (FetchCache.c): the emulator's TLB.  The
+// invalidation contract that makes it safe is documented in FetchCache.h; the
+// cache is enabled only when the processor accepted INVLPG exiting.
+//
+#include "FetchCache.h"
+
+//
 // Shadow paging: keep the real guest legal (PG=1, PAE=1, CR3 -> identity)
 // while the read shadow reports what the guest asked for.  Needed by guests
 // that insist on paging off (legacy boot protocols); Windows does not.
