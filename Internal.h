@@ -714,6 +714,26 @@ typedef struct {
   //
   volatile UINT32       InitAckCount;
   //
+  // V40: INIT-exit evidence is DEFERRED, because the INIT exit is the one path
+  // where a blocking debug write is a correctness bug.  The OS sends the
+  // matching SIPI tens of microseconds after the INIT, and while HandleInit
+  // runs this CPU is in VMX root with activity state ACTIVE, so a SIPI that
+  // arrives before the re-park VM entry is dropped by the processor and the AP
+  // never comes back.  The serial debug transport costs ~87 us per character at
+  // 115200 baud; the two bounded INFO lines plus the periodic heartbeat cover
+  // >100 ms in a diagnostic build and deterministically lost both SIPIs
+  // (measured, v39w1: CPU1 parked, never relaunched; prod, where INFO is
+  // filtered, relaunched on the first SIPI).  HandleInit therefore records what
+  // it saw here and the next heartbeat of a NON-INIT exit drains it.
+  //
+  // InitLogKind: 0 none, 1 blocked-in-park (ApFreshLaunch), 2 live 3 -> 1
+  // re-park, 3 generic INIT park, 4 INIT while already parked (no-op).
+  // InitLogFlags: bit0 WaitForSipi, bit1 SipiPark, bit2 ApFreshLaunch.
+  //
+  volatile UINT32       InitLogKind;
+  volatile UINT32       InitLogState;
+  volatile UINT32       InitLogFlags;
+  //
   // Cold-boot AP self-start and its WAIT_FOR_SIPI park.
   //
   // A CPU the firmware never started is brought up by the BSP's own

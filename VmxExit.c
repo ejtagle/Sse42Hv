@@ -6117,12 +6117,31 @@ HandleInterruptWindow (
 // still reports numbers.
 //
 STATIC UINT32  mExitCounts[64];
+//
+// V40: per-CPU exit counts.  This is the per-CPU activity sampler that answers
+// "did the AP execute anything after the shell?" from the hypervisor side: a
+// CPU parked in the WAIT_FOR_SIPI park takes no exits, so its counter freezes;
+// a running AP keeps taking the guest's SSE4.2 #UD / MSR / CR exits.  Printed
+// in the diag heartbeat and in the phase-boundary summary (relocated copy, see
+// VmxExitSummary).
+//
+STATIC UINT64  mCpuExitCounts[SSE42HV_MAX_VCPU];
 STATIC UINT32  mHltLogged = 0;
 STATIC UINT32  mHltParkedWithQueue = 0;   // V23-7 diagnostics, bounded
 STATIC UINT32  mHltRetireWithQueue = 0;
 STATIC UINT32  mStringIoLogged = 0;
 STATIC UINT32  IsIoLogged = 0;
 STATIC UINT32  mTotalExits = 0;
+
+//
+// V40: the deferred INIT-evidence drain (defined next to HandleInit) is called
+// from the heartbeat below, so it needs a forward declaration.
+//
+STATIC
+VOID
+VmxInitLogDrain (
+  VOID
+  );
 
 //
 // V32 premise check (diagnostic build only, PcdSse42HvExitStats): how many VM
@@ -6288,6 +6307,7 @@ VmxExitAccount (
   ){
   UINTN   i;
   UINT32  Total;
+  UINTN   ExitCpu;
 
   //
   // Snapshot the counter: two CPUs run this path concurrently and the plain
@@ -6295,6 +6315,7 @@ VmxExitAccount (
   // heartbeat can see a different value and silently skip the periodic dumps.
   //
   Total = ++mTotalExits;
+  ExitCpu = VmxGetCurrentCpuIndex ();
 
   //
   // CLOVER runtime-services repair (cheap while disarmed: one load).  DxeCore
@@ -6311,6 +6332,9 @@ VmxExitAccount (
   if (Basic < 64) {
     mExitCounts[Basic]++;
   }
+  if (ExitCpu < SSE42HV_MAX_VCPU) {
+    mCpuExitCounts[ExitCpu]++;
+  }
   //
   // V28: per-CPU HLT-exit accounting, taken here (not in HandleHlt) so every
   // HLT exit is counted whichever handler path consumes it.  This is the
@@ -6319,11 +6343,8 @@ VmxExitAccount (
   // pre-existing queued-interrupt deliveries (the HLT/MWAIT delivery lines),
   // never the AP park.  The heartbeat below prints the counters.
   //
-  if (Basic == VmxExitReasonHlt) {
-    UINTN  HltCpu = VmxGetCurrentCpuIndex ();
-    if (HltCpu < SSE42HV_MAX_VCPU) {
-      gVmxContext[HltCpu].HltExitCount++;
-    }
+  if (Basic == VmxExitReasonHlt && ExitCpu < SSE42HV_MAX_VCPU) {
+    gVmxContext[ExitCpu].HltExitCount++;
   }
 
   //
@@ -6342,10 +6363,33 @@ VmxExitAccount (
   if ((Total % 2000) != 0) {
     return;
   }
+  //
+  // V40: this heartbeat is the only place the deferred INIT evidence is
+  // printed.  It MUST NOT run on an INIT exit: the post-INIT SIPI is ~100 us
+  // behind, and ~9 ms of serial output here is exactly what lost CPU1 in the
+  // v39 diag arm (see VmxInitLogDefer).  Skipping means this heartbeat is
+  // simply not printed; the counters it would have shown are still there for
+  // the next one.
+  //
+  if (Basic == VmxExitReasonInitSignal) {
+    return;
+  }
+  VmxInitLogDrain ();
   DEBUG ((DEBUG_INFO, "[Sse42Hv] exits=%lu top:", (UINT64)Total));
   for (i = 0; i < 64; i++) {
     if (mExitCounts[i] != 0) {
       DEBUG ((DEBUG_INFO, " %u=%lu", (UINT32)i, (UINT64)mExitCounts[i]));
+    }
+  }
+  //
+  // V40: per-CPU exit sampler (see mCpuExitCounts).  It is what lets the log
+  // answer "did CPU1 execute after the OS launched it" without a guest tool:
+  // a parked AP's number freezes, a running AP's keeps climbing.
+  //
+  DEBUG ((DEBUG_INFO, " |cpu-exits"));
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    if (mCpuExitCounts[i] != 0 || gVmxContext[i].Present) {
+      DEBUG ((DEBUG_INFO, " %lu=%lu", (UINT64)i, (UINT64)mCpuExitCounts[i]));
     }
   }
   //
@@ -6481,6 +6525,25 @@ VmxExitSummary (
   for (i = 0; i < 64; i++) {
     if (Counts[i] != 0) {
       DEBUG ((DEBUG_ERROR, " r%u=%lu", (UINT32)i, (UINT64)Counts[i]));
+    }
+  }
+  //
+  // V40: per-CPU exit sampler, from the relocated copy for the same reason as
+  // the reason counters above.  A CPU parked in the WAIT_FOR_SIPI park takes no
+  // exits, so its number freezes: this is the hypervisor-side proof that an AP
+  // is (or is not) executing between phase boundaries.
+  //
+  {
+    UINT64  *CpuExits = (UINT64 *)VmxHostGetRelocatedSymbol ((UINTN)mCpuExitCounts);
+
+    if (CpuExits == NULL) {
+      CpuExits = mCpuExitCounts;
+    }
+    DEBUG ((DEBUG_ERROR, " cpu-exits"));
+    for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+      if (CpuExits[i] != 0 || gVmxContext[i].Present) {
+        DEBUG ((DEBUG_ERROR, " %lu=%lu", (UINT64)i, (UINT64)CpuExits[i]));
+      }
     }
   }
   for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
@@ -7181,6 +7244,103 @@ HandleVmxInstruction (
 }
 
 //
+// V40: deferred INIT-exit evidence.
+//
+// The INIT exit is the ONE exit path where a blocking debug write is a
+// correctness bug, not just a slowdown.  While HandleInit runs, this CPU is in
+// VMX root with the guest activity state still ACTIVE, so a SIPI that arrives
+// before the re-park VM entry is dropped by the processor (Bochs:
+// "started up by APIC, but was not halted at that time").  The OS sends the
+// matching SIPI ~100 us after the INIT, i.e. within one or two serial debug
+// lines.  Measured on v39w1 (diag build, INFO enabled): the 2000-exit heartbeat
+// that landed on the INIT exit plus the two INFO lines held the CPU in root for
+// >10 ms, both SIPIs were dropped, and CPU1 stayed parked for the rest of the
+// run.  The prod image (INFO filtered) relaunched CPU1 on the first SIPI.
+//
+// So the handler records the event here (a few stores, no I/O) and the next
+// periodic heartbeat on a NON-INIT exit prints it.  The heartbeat path is
+// already a deliberate, bounded diagnostic print, and deferring to it cannot
+// race a SIPI: it runs after the park VM entry has been issued.
+//
+STATIC VOID
+VmxInitLogDefer (
+  IN UINTN    CpuIndex,
+  IN UINT32   Kind,
+  IN UINT32   State,
+  IN BOOLEAN  WaitForSipi,
+  IN BOOLEAN  SipiPark,
+  IN BOOLEAN  FreshLaunch
+  )
+{
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  gVmxContext[CpuIndex].InitLogFlags =
+    (UINT32)((WaitForSipi ? 1u : 0u) |
+             (SipiPark    ? 2u : 0u) |
+             (FreshLaunch ? 4u : 0u));
+  gVmxContext[CpuIndex].InitLogState = State;
+  MemoryFence ();
+  gVmxContext[CpuIndex].InitLogKind  = Kind;
+  MemoryFence ();
+}
+
+STATIC VOID
+VmxInitLogDrain (
+  VOID
+  )
+{
+  UINTN         Cpu;
+  STATIC UINTN  mDrained;
+
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    UINT32  Kind = gVmxContext[Cpu].InitLogKind;
+    UINT32  State;
+    UINT32  Flags;
+
+    if (Kind == 0) {
+      continue;
+    }
+    State = gVmxContext[Cpu].InitLogState;
+    Flags = gVmxContext[Cpu].InitLogFlags;
+    gVmxContext[Cpu].InitLogKind = 0;
+    if (mDrained >= 16) {
+      continue;                     // bounded: the evidence is the first 16
+    }
+    mDrained++;
+    switch (Kind) {
+      case 1:
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] AP %lu: INIT blocked in the wait-for-SIPI park "
+                "(delivered after the SIPI launch) - AP keeps running (%lu) "
+                "[deferred, state=%u flags=0x%x]\n",
+                (UINT64)Cpu, (UINT64)mDrained, (UINT32)State, (UINT32)Flags));
+        break;
+      case 2:
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] AP %lu: live INIT to a running AP - reset to "
+                "wait-for-SIPI, ApState 3 -> 1 (%lu) [deferred, state=%u "
+                "flags=0x%x]\n",
+                (UINT64)Cpu, (UINT64)mDrained, (UINT32)State, (UINT32)Flags));
+        break;
+      case 3:
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] INIT exit: CPU%lu state=%u waitSipi=%u -> park "
+                "(%lu) [deferred]\n",
+                (UINT64)Cpu, (UINT32)State,
+                (UINT32)((Flags & 1) != 0), (UINT64)mDrained));
+        break;
+      default:
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] CPU%lu: INIT while parked in WAIT_FOR_SIPI - park "
+                "kept (%lu) [deferred, state=%u]\n",
+                (UINT64)Cpu, (UINT64)mDrained, (UINT32)State));
+        break;
+    }
+  }
+}
+
+//
 // INIT-signal exit (reason 3).  An INIT delivered to a guest in VMX
 // non-root ALWAYS exits (there is no opt-out bit in the pin-based
 // controls - see the comment in Vmx.h).  The OS sends INIT as the
@@ -7206,6 +7366,10 @@ HandleInit (
 {
   UINTN             CpuIndex;
   VMX_CPU_CONTEXT  *Ctx;
+  UINT32            State0;
+  BOOLEAN           Wait0;
+  BOOLEAN           Park0;
+  BOOLEAN           Fresh0;
 
   CpuIndex = VmxGetCurrentCpuIndex ();
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
@@ -7213,6 +7377,18 @@ HandleInit (
   }
   Ctx = &gVmxContext[CpuIndex];
   Ctx->InitAckCount++;
+
+  //
+  // V40: snapshot the state this exit found BEFORE any state transition, and
+  // do not print it here.  See VmxInitLogDefer: any blocking debug write before
+  // the re-park VM entry widens the window in which the OS's follow-up SIPI is
+  // dropped (the CPU is in VMX root with activity state ACTIVE).  The line is
+  // emitted from the next heartbeat on a non-INIT exit.
+  //
+  State0 = Ctx->ApState;
+  Wait0  = Ctx->WaitForSipi;
+  Park0  = Ctx->SipiPark;
+  Fresh0 = Ctx->ApFreshLaunch;
 
   //
   // v37: INIT resets the processor's paging state (CR0/CR3/CR4), which the
@@ -7240,23 +7416,6 @@ HandleInit (
   // once; the XCR0 reset value is only correct where the platform really did
   // reset, i.e. the S3 resume paths in S3Resume.c.
   //
-
-  //
-  // Bounded evidence line: which CPUs actually take INIT exits, and in which
-  // state-machine state.  AP bring-up failures are otherwise invisible (the
-  // plain INIT path is silent), and this is the line that distinguishes "the
-  // AP never woke" from "the AP woke and missed the launch".
-  //
-  {
-    STATIC UINTN  mInitExitLogs = 0;
-    if (mInitExitLogs < 8) {
-      mInitExitLogs++;
-      DEBUG ((DEBUG_INFO,
-              "[Sse42Hv] INIT exit: CPU%lu state=%u waitSipi=%u\n",
-              (UINT64)CpuIndex, (UINT32)Ctx->ApState,
-              (UINT32)Ctx->WaitForSipi));
-    }
-  }
 
   //
   // S3 park request: the BSP is about to suspend and asked this AP to stop.
@@ -7316,11 +7475,7 @@ HandleInit (
     //
     (VOID)VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
     VmxClearEntryInterruptInfo (CpuIndex);
-    #if SSE42HV_TRACE_EXITS
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] CPU%lu: INIT while parked in WAIT_FOR_SIPI - park kept "
-            "(the SIPI starts this CPU)\n", (UINT64)CpuIndex));
-    #endif
+    VmxInitLogDefer (CpuIndex, 4, State0, TRUE, Park0, FALSE);
     return ExitActionResume;
   }
 
@@ -7364,15 +7519,8 @@ HandleInit (
   //
   if (Ctx->ApState == 3) {
     if (Ctx->ApFreshLaunch) {
-      STATIC UINTN  mBlockedInitLogs = 0;
       Ctx->ApFreshLaunch = FALSE;
-      if (mBlockedInitLogs < 4) {
-        mBlockedInitLogs++;
-        DEBUG ((DEBUG_INFO,
-                "[Sse42Hv] AP %lu: INIT blocked in the wait-for-SIPI park "
-                "(delivered after the SIPI launch) - AP keeps running (%lu)\n",
-                (UINT64)CpuIndex, (UINT64)mBlockedInitLogs));
-      }
+      VmxInitLogDefer (CpuIndex, 1, State0, Wait0, Park0, TRUE);
       return ExitActionResume;
     }
     //
@@ -7382,7 +7530,6 @@ HandleInit (
     // the CPU again; WaitForSipi makes HandleSipi take the launch branch.
     //
     {
-      STATIC UINTN  mInitReparkLogs = 0;
       UINT32        PrevState;
       //
       // V34 (audit 2.5): publish the pre-launch state BEFORE the state-machine
@@ -7417,23 +7564,17 @@ HandleInit (
                 "(state is %u now) - leaving the state machine to its owner\n",
                 (UINT64)CpuIndex, (UINT32)PrevState));
       }
-      if (mInitReparkLogs < 4) {
-        mInitReparkLogs++;
-        DEBUG ((DEBUG_INFO,
-                "[Sse42Hv] AP %lu: live INIT to a running AP - reset to "
-                "wait-for-SIPI, ApState 3 -> 1 (%lu)\n",
-                (UINT64)CpuIndex, (UINT64)mInitReparkLogs));
-      }
+      //
+      // V40: the evidence line is deferred (see VmxInitLogDefer).  Nothing on
+      // this path may block: the OS's SIPI is ~100 us behind this INIT.
+      //
+      VmxInitLogDefer (CpuIndex, 2, State0, Wait0, Park0, Fresh0);
     }
     return ExitActionResume;
   }
 
   Ctx->WaitForSipi = TRUE;
   Ctx->SipiVector  = 0;
-  #if SSE42HV_TRACE_EXITS
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] AP %lu: INIT exit (park slot=%d)\n",
-          (UINT64)CpuIndex, (UINT64)(Ctx->ParkSlotAddr != 0)));
-  #endif
 
   //
   // Put the guest into a non-executing activity state until the SIPI
@@ -7460,11 +7601,6 @@ HandleInit (
   if (gVmxHostBlock.VmxMiscWaitForSipiSupported) {
     VmxWrite (VMCS_GUEST_ACTIVITY_STATE, GUEST_ACTIVITY_WAIT_FOR_SIPI);
     VmxClearEntryInterruptInfo (CpuIndex);
-    #if SSE42HV_TRACE_EXITS
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] CPU%lu: INIT -> WAIT_FOR_SIPI (VMX_MISC bit8=1)\n",
-            CpuIndex));
-    #endif
   } else {
     //
     // WIN-CRITICAL (#K): the WAIT_FOR_SIPI fallback park.  HLT alone is not a
@@ -7474,14 +7610,8 @@ HandleInit (
     // re-park any event that still arrives.
     //
     VmxParkApInHlt (CpuIndex);
-    #if SSE42HV_TRACE_EXITS
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] CPU%lu: INIT -> HLT (VMX_MISC bit8=0, WAIT_FOR_SIPI "
-            "unsupported; RFLAGS.IF=0, NMI exiting armed, software WaitForSipi "
-            "flag still gates SIPI)\n",
-            CpuIndex));
-    #endif
   }
+  VmxInitLogDefer (CpuIndex, 3, State0, Wait0, Park0, Fresh0);
   return ExitActionResume;
 }
 
