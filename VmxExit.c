@@ -802,6 +802,137 @@ Vm86SegBase (
 }
 
 //------------------------------------------------------------------------------
+// Descriptor-table operand decode for a VM86 guest (LGDT/LIDT/SGDT/SIDT).
+//
+// Op points at the ModR/M byte; Regs holds the eight architectural 32-bit GPRs
+// in ModR/M register order (EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI).  Returns
+// the number of operand bytes that follow the ModR/M byte, or
+// VM86_DT_OPERAND_REGISTER for a register operand (mod == 3), which none of
+// these instructions encodes.
+//
+// The 16-bit-only table this replaces was wrong for every 32-bit address-size
+// (0x67) form, in particular the ones that share a ModR/M value with a 16-bit
+// form and therefore decode silently instead of failing loudly:
+//
+//   mod=00 rm=101  ->  [disp32]        (the 16-bit table reads [di])
+//   mod=00 rm=100  ->  [SIB+disp]      (reads [si])
+//   mod=00 rm=110  ->  [esi]           (reads [disp16])
+//
+// Measured, Windows WinPE 2 vCPU (`v35wL1`): the OS SIPI trampoline executes
+// `66 67 0F 01 15 0C 00 00 00` at 0x1000:0x65F - "lgdt fword ptr [0x0000000C]"
+// - with DS = 0x100 (base 0x1000), so the pseudo-descriptor the guest wrote is
+// at linear 0x100C.  Reading rm=101 through the 16-bit table made it [di], and
+// the trampoline had just computed EDI = CS << 4 = 0x1000, so the handler read
+// linear 0x2000 - zeros - and installed GDTR base 0x0 / limit 0x0.
+//
+// The sequence two instructions later is `mov ax, 0x20 / mov ds, ax`
+// (0x1000:0x672): 0x20 is the trampoline's protected-mode data selector (GDT
+// index 4), so that load is a SELECTOR load, not a real-mode segment load - the
+// guest is performing the architectural real-mode -> protected-mode transition
+// and it needs the GDT its own LGDT just installed.  With GDTR limit 0 the load
+// #GP'd; IDTR was still the real-mode IVT (base 0, limit 0xFFFF), so the fault
+// escalated and CPU1 was gone: triple fault at linear 0x1675, reported as
+// `rip=0x675`.
+//
+#define VM86_DT_OPERAND_REGISTER  0xFFFFFFFFu
+
+STATIC
+UINTN
+Vm86DecodeDtOperand (
+  IN  CONST UINT8  *Op,
+  IN  BOOLEAN      Addr32,
+  IN  CONST UINT32 *Regs,
+  OUT UINTN        *Ea
+  )
+{
+  UINT8  ModRm = Op[0];
+  UINT8  Mod   = (UINT8)(ModRm >> 6);
+  UINT8  Rm    = (UINT8)(ModRm & 7);
+
+  *Ea = 0;
+  if (Mod == 3) {
+    return VM86_DT_OPERAND_REGISTER;
+  }
+
+  if (!Addr32) {
+    //
+    // 16-bit addressing: 0=[bx+si] 1=[bx+di] 2=[bp+si] 3=[bp+di]
+    //                    4=[si] 5=[di] 6=[bp] 7=[bx], with an optional 8- or
+    //                    16-bit displacement; mod=00 rm=110 is [disp16].
+    //
+    UINT32  EaVal;
+    UINTN   Len = 0;
+
+    if (Mod == 0 && Rm == 6) {
+      *Ea = (UINTN)Op[1] | ((UINTN)Op[2] << 8);
+      return 2;
+    }
+    switch (Rm) {
+      case 0:  EaVal = (Regs[3] & 0xFFFF) + (Regs[6] & 0xFFFF); break;
+      case 1:  EaVal = (Regs[3] & 0xFFFF) + (Regs[7] & 0xFFFF); break;
+      case 2:  EaVal = (Regs[5] & 0xFFFF) + (Regs[6] & 0xFFFF); break;
+      case 3:  EaVal = (Regs[5] & 0xFFFF) + (Regs[7] & 0xFFFF); break;
+      case 4:  EaVal = Regs[6] & 0xFFFF; break;
+      case 5:  EaVal = Regs[7] & 0xFFFF; break;
+      case 6:  EaVal = Regs[5] & 0xFFFF; break;
+      default: EaVal = Regs[3] & 0xFFFF; break;
+    }
+    if (Mod == 1) {
+      EaVal += (UINT32)(INT8)Op[1];
+      Len    = 1;
+    } else if (Mod == 2) {
+      EaVal += (UINT32)Op[1] | ((UINT32)Op[2] << 8);
+      Len    = 2;
+    }
+    *Ea = (UINTN)(EaVal & 0xFFFF);
+    return Len;
+  }
+
+  //
+  // 32-bit addressing.  Full ModR/M + SIB: a real-mode stub rarely writes SIB,
+  // but decoding it costs a few lines and a wrong EA here is a silent
+  // GDTR/IDTR corruption - exactly the class of defect this function exists
+  // for.
+  //
+  {
+    UINT32  EaVal;
+    UINTN   Ix = 1;
+
+    if (Rm == 4) {
+      UINT8  Sib  = Op[Ix++];
+      UINT8  Ss   = (UINT8)(Sib >> 6);
+      UINT8  Idx  = (UINT8)((Sib >> 3) & 7);
+      UINT8  Base = (UINT8)(Sib & 7);
+
+      EaVal = (Idx == 4) ? 0 : (Regs[Idx] << Ss);
+      if (Mod == 0 && Base == 5) {
+        EaVal += (UINT32)Op[Ix] | ((UINT32)Op[Ix + 1] << 8) |
+                 ((UINT32)Op[Ix + 2] << 16) | ((UINT32)Op[Ix + 3] << 24);
+        Ix    += 4;
+      } else {
+        EaVal += Regs[Base];
+      }
+    } else if (Mod == 0 && Rm == 5) {
+      EaVal = (UINT32)Op[Ix] | ((UINT32)Op[Ix + 1] << 8) |
+              ((UINT32)Op[Ix + 2] << 16) | ((UINT32)Op[Ix + 3] << 24);
+      Ix   += 4;
+    } else {
+      EaVal = Regs[Rm];
+    }
+    if (Mod == 1) {
+      EaVal += (UINT32)(INT8)Op[Ix];
+      Ix    += 1;
+    } else if (Mod == 2) {
+      EaVal += (UINT32)Op[Ix] | ((UINT32)Op[Ix + 1] << 8) |
+               ((UINT32)Op[Ix + 2] << 16) | ((UINT32)Op[Ix + 3] << 24);
+      Ix    += 4;
+    }
+    *Ea = (UINTN)EaVal;
+    return Ix - 1;
+  }
+}
+
+//------------------------------------------------------------------------------
 // VM86 event accounting.
 //
 // The thunk's HLT idle loop and its bulk string I/O can each produce thousands
@@ -816,6 +947,7 @@ STATIC UINT32  mVm86HaltCount;
 STATIC UINT32  mVm86HaltWakeCount;
 STATIC UINT32  mVm86IntrDeliveries;
 STATIC UINT32  mGdtrLogged;
+STATIC UINT32  mDtOperandLogged;
 STATIC UINT32  mVm86StringIoCount;
 STATIC UINT32  mVm86MsrUnhandled;
 STATIC UINT32  mApCrAccessLogged;
@@ -2174,45 +2306,42 @@ HandleVm86Privileged (
   // LGDT / LIDT: 0F 01 /2 and /3, memory operand.
   //
   if (B0 == 0x0F && B1 == 0x01) {
+    UINT32  DtRegs[8];
+    UINTN   DtIdx;
+
     ModRm = *(volatile UINT8 *)(UINTN)(Lin + 2);
     Mod   = (UINT8)(ModRm >> 6);
     Reg   = (UINT8)((ModRm >> 3) & 7);
     Rm    = (UINT8)(ModRm & 7);
+    //
+    // Materialise the guest's GPRs once: the operand-address decoder below is
+    // a pure function of the ModR/M bytes and this array, which is what lets
+    // the boot KAT (VmxVm86DtOperandSelfTest) pin every addressing form
+    // without a VMCS.  Eight VMREADs, and only a descriptor-table instruction
+    // reaches them.
+    //
+    for (DtIdx = 0; DtIdx < 8; DtIdx++) {
+      DtRegs[DtIdx] = (UINT32)X86GetGpr64 ((X86_GPR)DtIdx);
+    }
     //
     // SGDT / SIDT: 0F 01 /0 and /1.  Some stubs save the firmware GDTR/IDTR
     // before installing their own; in VM86 this is privileged, so store the
     // current values through the guest DS base.
     //
     if (Reg == 0 || Reg == 1) {
-      UINTN   StoreLen = 3;
-      UINTN   StoreEa;
+      UINTN   StoreEa  = 0;
+      UINTN   StoreLen;
+      UINTN   StoreOp;
       UINT64  StoreDs;
       UINT64  StoreLimit;
       UINT64  StoreBase;
-      if (Mod == 0 && Rm == 6) {
-        StoreEa = *(volatile UINT16 *)(UINTN)(Lin + 3);
-        StoreLen += 2;
-      } else {
-        UINTN  Sb;
-        //
-        // 16-bit ModRM addressing: 0=[bx+si] 1=[bx+di] 2=[bp+si] 3=[bp+di]
-        // 4=[si] 5=[di] 6=[bp] 7=[bx].
-        //
-        switch (Rm) {
-          case 0: Sb = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
-          case 1: Sb = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
-          case 2: Sb = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
-          case 3: Sb = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
-          case 4: Sb = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
-          case 5: Sb = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
-          case 6: Sb = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
-          default: Sb = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
-        }
-        StoreEa = Sb;
-        if (Mod == 1) { StoreEa += (UINT16)(INT8)*(volatile INT8 *)(UINTN)(Lin + 3); StoreLen += 1; }
-        else if (Mod == 2) { StoreEa += *(volatile UINT16 *)(UINTN)(Lin + 3); StoreLen += 2; }
-        StoreEa &= Addr32 ? 0xFFFFFFFFu : 0xFFFFu;
+
+      StoreOp = Vm86DecodeDtOperand ((CONST UINT8 *)(UINTN)(Lin + 2), Addr32,
+                                     DtRegs, &StoreEa);
+      if (StoreOp == VM86_DT_OPERAND_REGISTER) {
+        return FALSE;                 // SGDT/SIDT have no register form
       }
+      StoreLen = 3 + StoreOp;
       //
       // The operand is relative to the override segment (the thunk writes
       // "2E: sgdt"), not always DS.
@@ -2266,33 +2395,17 @@ HandleVm86Privileged (
     //
     if (gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode) {
       VMX_CPU_CONTEXT  *Ctx = &gVmxContext[VmxExitCpuIndex ()];
-      UINTN            SkipLen = 3;
-      UINTN            ShadowEa;
+      UINTN            SkipLen;
+      UINTN            ShadowEa = 0;
+      UINTN            ShadowOp;
       UINT64           DsBase = 0;
 
-      if (Mod == 0 && Rm == 6) {
-        ShadowEa = *(volatile UINT16 *)(UINTN)(Lin + 3);
-        SkipLen += 2;
-      } else {
-        switch (Rm) {
-          case 0: ShadowEa = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
-          case 1: ShadowEa = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
-          case 2: ShadowEa = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
-          case 3: ShadowEa = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
-          case 4: ShadowEa = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
-          case 5: ShadowEa = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
-          case 6: ShadowEa = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
-          default: ShadowEa = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
-        }
-        if (Mod == 1) {
-          ShadowEa += (UINT16)(INT8)*(volatile INT8 *)(UINTN)(Lin + 3);
-          SkipLen += 1;
-        } else if (Mod == 2) {
-          ShadowEa += *(volatile UINT16 *)(UINTN)(Lin + 3);
-          SkipLen += 2;
-        }
-        ShadowEa &= Addr32 ? 0xFFFFFFFFu : 0xFFFFu;
+      ShadowOp = Vm86DecodeDtOperand ((CONST UINT8 *)(UINTN)(Lin + 2), Addr32,
+                                      DtRegs, &ShadowEa);
+      if (ShadowOp == VM86_DT_OPERAND_REGISTER) {
+        return FALSE;
       }
+      SkipLen = 3 + ShadowOp;
       //
       // The pseudo-descriptor lives at the override segment's base + EA: the
       // thunk's "2E: lgdt" is CS-relative.  Reading DS+EA instead is what
@@ -2347,35 +2460,14 @@ HandleVm86Privileged (
       (VOID)VmxWrite (VMCS_GUEST_IDTR_LIMIT, 0xFFFF);
       return TRUE;
     }
-    InsnLen = 3;
-    if (Mod == 0 && Rm == 6) {
-      Ea = *(volatile UINT16 *)(UINTN)(Lin + 3);
-      InsnLen += 2;
-    } else {
-      UINTN  Base;
-      //
-      // 16-bit ModRM addressing: 0=[bx+si] 1=[bx+di] 2=[bp+si] 3=[bp+di]
-      // 4=[si] 5=[di] 6=[bp] 7=[bx].
-      //
-      switch (Rm) {
-        case 0: Base = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
-        case 1: Base = ((X86GetGpr64 (REG_RBX) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
-        case 2: Base = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RSI) & 0xFFFF)) & 0xFFFF; break;
-        case 3: Base = ((X86GetGpr64 (REG_RBP) & 0xFFFF) + (X86GetGpr64 (REG_RDI) & 0xFFFF)) & 0xFFFF; break;
-        case 4: Base = X86GetGpr64 (REG_RSI) & 0xFFFF; break;
-        case 5: Base = X86GetGpr64 (REG_RDI) & 0xFFFF; break;
-        case 6: Base = X86GetGpr64 (REG_RBP) & 0xFFFF; break;
-        default: Base = X86GetGpr64 (REG_RBX) & 0xFFFF; break;
+    {
+      UINTN  DtOp = Vm86DecodeDtOperand ((CONST UINT8 *)(UINTN)(Lin + 2),
+                                         Addr32, DtRegs, &Ea);
+
+      if (DtOp == VM86_DT_OPERAND_REGISTER) {
+        return FALSE;                 // LGDT/LIDT have no register form
       }
-      Ea = Base;
-      if (Mod == 1) {
-        Ea += (UINT16)(INT8)*(volatile INT8 *)(UINTN)(Lin + 3);
-        InsnLen += 1;
-      } else if (Mod == 2) {
-        Ea += *(volatile UINT16 *)(UINTN)(Lin + 3);
-        InsnLen += 2;
-      }
-      Ea &= Addr32 ? 0xFFFFFFFFu : 0xFFFFu;
+      InsnLen = 3 + DtOp;
     }
     {
       UINT64  DsBase;
@@ -2401,6 +2493,53 @@ HandleVm86Privileged (
         DEBUG ((DEBUG_WARN, "[Sse42Hv] VM86: LIDT base=0x%lx limit=0x%lx\n",
                 (UINT64)Base32, (UINT64)Limit));
         #endif
+      }
+      //
+      // V36: evidence for the descriptor-table operand decode.  A SIPI-launched
+      // VM86 guest is the OS's own AP trampoline: that is the one caller whose
+      // pseudo-descriptor address was silently mis-computed (see
+      // Vm86DecodeDtOperand), and the failure mode is a triple fault with no
+      // other trace, so print the address the instruction really addresses and
+      // the six bytes it reads there.  Bounded to the first few per boot: after
+      // the trampoline has run this is silent for the rest of the boot, and a
+      // healthy Linux/Clover boot prints nothing at all.
+      //
+      if (gVmxContext[VmxExitCpuIndex ()].SipiVm86Guest &&
+          (mDtOperandLogged < 6)) {
+        UINTN   OldEa   = 0;
+        BOOLEAN HadOld  = FALSE;
+
+        mDtOperandLogged++;
+        //
+        // The 16-bit-only reading of the same ModR/M: rm=101 is [di] and
+        // rm=110 is [disp16].  Printed next to the correct answer so one log
+        // line proves which address the pre-v36 handler used.
+        //
+        if (Addr32 && Mod == 0 && Rm == 5) {
+          OldEa  = DtRegs[7] & 0xFFFF;
+          HadOld = TRUE;
+        } else if (Addr32 && Mod == 0 && Rm == 6) {
+          OldEa  = (UINTN) * (volatile UINT16 *)(UINTN)(Lin + 3);
+          HadOld = TRUE;
+        }
+        if (HadOld) {
+          UINT16  OldLim = *(volatile UINT16 *)(UINTN)(DsBase + OldEa);
+          UINT32  OldBase = *(volatile UINT32 *)(UINTN)(DsBase + OldEa + 2);
+
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] VM86 dt: SIPI guest %a at rip=0x%lx addr32=%u "
+                  "ea=0x%lx -> dsbase+ea=0x%lx limit=0x%lx base=0x%lx "
+                  "(16-bit decode would read 0x%lx: limit=0x%x base=0x%x)\n",
+                  (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip, (UINT32)(Addr32 ? 1 : 0),
+                  (UINT64)Ea, (UINT64)(DsBase + Ea), (UINT64)Limit, (UINT64)Base32,
+                  (UINT64)(DsBase + OldEa), (UINT32)OldLim, (UINT32)OldBase));
+        } else {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] VM86 dt: SIPI guest %a at rip=0x%lx addr32=%u "
+                  "ea=0x%lx -> dsbase+ea=0x%lx limit=0x%lx base=0x%lx\n",
+                  (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip, (UINT32)(Addr32 ? 1 : 0),
+                  (UINT64)Ea, (UINT64)(DsBase + Ea), (UINT64)Limit, (UINT64)Base32));
+        }
       }
       VmxWrite (VMCS_GUEST_RIP, Rip + InsnLen);
       return TRUE;
@@ -4945,6 +5084,228 @@ VmxApHltParkIsOsOwned (
   )
 {
   return (BOOLEAN)(Retired || (ApState == 3));
+}
+
+//------------------------------------------------------------------------------
+// V36: boot KAT for the VM86 descriptor-table operand decoder.
+//
+// Vm86DecodeDtOperand decides which linear address LGDT/LIDT/SGDT/SIDT read or
+// write for a real-mode guest.  Getting it wrong is silent - the instruction
+// still "succeeds" and the corruption only shows up later as a #GP when the
+// guest loads its first protected-mode selector - so every addressing form the
+// SIPI trampolines use is pinned here, with the measured Windows vector as the
+// first case.
+//
+// Registers are the ones the Windows trampoline had at the fault: EDI = CS<<4 =
+// 0x1000 and DS.base = 0x1000, which is what turned a dropped disp32 into a
+// read of linear 0x2000 instead of 0x100C.
+//
+STATIC UINTN
+Vm86DtOperandCase (
+  IN  UINTN   CaseNo,
+  IN  CONST UINT8  *Op,
+  IN  BOOLEAN Addr32,
+  IN  CONST UINT32 *Regs,
+  IN  UINTN   ExpectEa,
+  IN  UINTN   ExpectLen
+  )
+{
+  UINTN   Ea  = 0;
+  UINTN   Len = Vm86DecodeDtOperand (Op, Addr32, Regs, &Ea);
+
+  if ((Len != ExpectLen) || (Ea != ExpectEa)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv]   KAT dt-case %lu FAIL: addr32=%u ea=0x%lx (want 0x%lx) "
+            "len=%lu (want %lu)\n",
+            (UINT64)CaseNo, (UINT32)(Addr32 ? 1 : 0), (UINT64)Ea,
+            (UINT64)ExpectEa, (UINT64)Len, (UINT64)ExpectLen));
+    return 1;
+  }
+  return 0;
+}
+
+/**
+  V36: boot KAT for the VM86 descriptor-table operand decoder.
+
+  Twelve cases: the five 16-bit real-mode forms, the four 32-bit (0x67) forms
+  whose encodings collide with 16-bit ones, both SIB shapes, and the register
+  operand that must be rejected.  The decoder is pure (bytes + a register
+  array), so this runs at boot without a VMCS or a guest.  A regression here
+  is a triple-faulted AP during the OS's SIPI trampoline, so the caller
+  refuses to launch the guest on failure.
+
+  @retval TRUE   every case matched.
+**/
+BOOLEAN
+EFIAPI
+VmxVm86DtOperandSelfTest (
+  VOID
+  )
+{
+  UINT32  R[8];
+  UINTN   Fails = 0;
+  UINTN   Cases = 0;
+  UINTN   i;
+
+  for (i = 0; i < 8; i++) {
+    R[i] = 0;
+  }
+
+  //
+  // Case 1-2: the measured Windows SIPI trampoline instruction
+  //   `66 67 0F 01 15 0C 00 00 00` = lgdt fword ptr [0x0000000C], DS = 0x100.
+  // With addr32 it is [disp32] = 0x0C, so linear = 0x1000 + 0x0C = 0x100C
+  // (where the guest wrote the pseudo-descriptor).  Without addr32 the same
+  // ModR/M is 16-bit [di], and EDI = 0x1000 is what the pre-v36 handler read -
+  // linear 0x2000, zeros, GDTR base 0 limit 0.
+  //
+  {
+    static CONST UINT8  WindowsLgdt[5] = { 0x15, 0x0C, 0x00, 0x00, 0x00 };
+
+    R[7] = 0x1000;                                  // EDI = CS << 4
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, WindowsLgdt, TRUE, R, 0x0C, 4);
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, WindowsLgdt, FALSE, R, 0x1000, 0);
+  }
+
+  //
+  // Case 3: 16-bit [disp16] - `lgdt fword ptr [0x1234]` (mod=00 rm=110).  This
+  // is the Linux/Clover real-mode form; it must keep working.
+  //
+  {
+    static CONST UINT8  Disp16[3] = { 0x16, 0x34, 0x12 };
+
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, Disp16, FALSE, R, 0x1234, 2);
+  }
+
+  //
+  // Case 4: 16-bit [bx+si] - mod=00 rm=000.
+  //
+  {
+    static CONST UINT8  BxSi[1] = { 0x10 };
+
+    R[3] = 0x0100;                                  // EBX
+    R[6] = 0x0020;                                  // ESI
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, BxSi, FALSE, R, 0x0120, 0);
+  }
+
+  //
+  // Case 5: 16-bit [bp+di+disp8] - mod=01 rm=011, disp8 = 0xF0 (-16).
+  //
+  {
+    static CONST UINT8  BpDiDisp8[2] = { 0x5B, 0xF0 };
+
+    R[5] = 0x0100;                                  // EBP
+    R[7] = 0x0020;                                  // EDI
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, BpDiDisp8, FALSE, R, 0x0110, 1);
+  }
+
+  //
+  // Case 6: 16-bit [bp+disp16] - mod=10 rm=110, disp16 = 0x0100.
+  //
+  {
+    static CONST UINT8  BpDisp16[3] = { 0x96, 0x00, 0x01 };
+
+    R[5] = 0x0200;                                  // EBP
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, BpDisp16, FALSE, R, 0x0300, 2);
+  }
+
+  //
+  // Case 7: addr32 [esi] - mod=00 rm=110.  The 16-bit table would read this as
+  // [disp16], i.e. the first two bytes of the following instruction.
+  //
+  {
+    static CONST UINT8  Esi[1] = { 0x16 };
+
+    R[6] = 0x4000;                                  // ESI
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, Esi, TRUE, R, 0x4000, 0);
+  }
+
+  //
+  // Case 8: addr32 [ebx+esi*4+disp8] - mod=01 rm=100, SIB=0xB3, disp8=0x10.
+  //
+  {
+    static CONST UINT8  SibDisp8[3] = { 0x54, 0xB3, 0x10 };
+
+    R[3] = 0x1000;                                  // EBX
+    R[6] = 0x0100;                                  // ESI
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, SibDisp8, TRUE, R, 0x1410, 2);
+  }
+
+  //
+  // Case 9: addr32 [ebp+disp32] - mod=10 rm=101, disp32 = 0x2000.
+  //
+  {
+    static CONST UINT8  EbpDisp32[5] = { 0x95, 0x00, 0x20, 0x00, 0x00 };
+
+    R[5] = 0x1000;                                  // EBP
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, EbpDisp32, TRUE, R, 0x3000, 4);
+  }
+
+  //
+  // Case 10: addr32 [esi*8+disp32] - mod=00 rm=100, SIB=0xF5 (index ESI,
+  // scale 8, no base), disp32 = 0x1000.
+  //
+  {
+    static CONST UINT8  SibNoBase[6] = { 0x14, 0xF5, 0x00, 0x10, 0x00, 0x00 };
+
+    R[6] = 0x0010;                                  // ESI
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, SibNoBase, TRUE, R, 0x1080, 5);
+  }
+
+  //
+  // Case 11: addr32 [eax] with SIB index = ESP (no index) - SIB=0x04.
+  //
+  {
+    static CONST UINT8  SibNoIndex[2] = { 0x14, 0x04 };
+
+    for (i = 0; i < 8; i++) {
+      R[i] = 0;
+    }
+    R[0] = 0x2000;                                  // EAX
+    Cases++;
+    Fails += Vm86DtOperandCase (Cases, SibNoIndex, TRUE, R, 0x2000, 1);
+  }
+
+  //
+  // Case 12: a register operand (mod=11) is not a legal LGDT/LIDT/SGDT/SIDT
+  // operand and must be reported as such instead of being read as an address.
+  //
+  {
+    static CONST UINT8  RegOperand[1] = { 0xD0 };
+
+    Cases++;
+    if (Vm86DecodeDtOperand (RegOperand, FALSE, R, &i) != VM86_DT_OPERAND_REGISTER) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv]   KAT dt-case %lu FAIL: mod=3 accepted as a memory "
+              "operand\n", (UINT64)Cases));
+      Fails++;
+    }
+  }
+
+  if (Fails != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] KAT VM86 descriptor-table operand decode: FAIL (%lu/%lu "
+            "cases wrong) - LGDT/LIDT would read the wrong address and a "
+            "real-mode AP would triple-fault on its first protected-mode "
+            "selector load\n", (UINT64)Fails, (UINT64)Cases));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] KAT VM86 descriptor-table operand decode: PASS (%lu/%lu: "
+          "16-bit [disp16]/[bx+si]/[bp+di+d8]/[bp+d16], 32-bit [disp32]/[esi]/"
+          "[SIB+d8]/[SIB+d32]/[ebp+d32], mod=3 rejected)\n",
+          (UINT64)Cases, (UINT64)Cases));
+  return TRUE;
 }
 
 /**

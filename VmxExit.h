@@ -96,6 +96,18 @@ VmxApLifecycleSelfTest (
   VOID
   );
 
+//
+// V36: boot KAT for the VM86 descriptor-table operand decoder (LGDT/LIDT/
+// SGDT/SIDT addressing in 16- and 32-bit forms).  Returns TRUE when all twelve
+// cases match; prints one PASS/FAIL line.  Called from DxeMain with the other
+// self-tests (VMX is not required).
+//
+BOOLEAN
+EFIAPI
+VmxVm86DtOperandSelfTest (
+  VOID
+  );
+
 EFI_STATUS
 EFIAPI
 VmxPrepareGuestEntryMode (
