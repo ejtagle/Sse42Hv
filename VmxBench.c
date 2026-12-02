@@ -1,4 +1,4 @@
-/** @file
+﻿/** @file
   VM-exit path microbenchmark and per-primitive instrumentation.
 
   See VmxBench.h for what this is and why it exists.  Everything here is
@@ -382,21 +382,45 @@ STATIC CONST CHAR8  *mSlotNames[VmxBenchSlots] = {
   "emupaging", "xfetch", "xdata"
 };
 
+//
+// The exit handler runs from the driver's RELOCATED image copy in reserved
+// memory (VMCS HOST_RIP points into it), so the globals it reads - mVmxBenchOn,
+// mVmxBenchSkip, the counters, the host-stack pool base - are the COPY's.  This
+// bench runs in guest mode, i.e. from the ORIGINAL image, so every control or
+// counter it touches must be addressed through the relocation map.  Getting
+// this wrong is silent: the first storm run set mVmxBenchOn in the original and
+// measured every phase identically, because the handler never saw it.
+//
+STATIC
+VOID *
+VmxBenchCopyOf (
+  IN CONST VOID  *Original
+  )
+{
+  return (VOID *)VmxHostGetRelocatedSymbol ((UINTN)Original);
+}
+
 VOID
 VmxBenchStorm (
   VOID
   )
 {
-  UINTN   Count;
-  UINTN   Mode;
-  UINTN   Phase;
-  UINTN   Op;
-  UINTN   Slot;
-  UINT64  T0;
-  UINT64  T1;
-  UINT64  TotalTsc;
-  UINT64  Exits;
-  BOOLEAN BaseReported;
+  UINTN              Count;
+  UINTN              Mode;
+  UINTN              Phase;
+  UINTN              Op;
+  UINTN              Slot;
+  UINT64             T0;
+  UINT64             T1;
+  UINT64             TotalTsc;
+  UINT64             Exits;
+  BOOLEAN            BaseReported;
+  volatile BOOLEAN   *On;
+  volatile UINT32    *Skip;
+  volatile UINTN     *PoolBase;
+  UINT64             *Tsc;
+  UINT64             *SlotCnt;
+  UINT64             *Ops;
 
   Count = FixedPcdGet32 (PcdSse42HvExitBenchCount);
   Mode  = FixedPcdGet32 (PcdSse42HvExitBenchMode);
@@ -407,13 +431,21 @@ VmxBenchStorm (
     Mode = 0;
   }
 
+  On       = VmxBenchCopyOf (&mVmxBenchOn);
+  Skip     = VmxBenchCopyOf (&mVmxBenchSkip);
+  PoolBase = VmxBenchCopyOf (&mVmxHostStackPoolBase);
+  Tsc      = VmxBenchCopyOf (mVmxBenchTsc);
+  SlotCnt  = VmxBenchCopyOf (mVmxBenchSlotCount);
+  Ops      = VmxBenchCopyOf (mVmxBenchOps);
+
   DEBUG ((
     DEBUG_ERROR,
-    "[THRU] STORMSTART count=%lu mode=%a phases=%lu\n",
-    (UINT64)Count, (Mode == 0) ? "reg" : "mem", (UINT64)ARRAY_SIZE (mStormPhases)
+    "[THRU] STORMSTART count=%lu mode=%a phases=%lu pool=0x%lx copy=0x%lx\n",
+    (UINT64)Count, (Mode == 0) ? "reg" : "mem", (UINT64)ARRAY_SIZE (mStormPhases),
+    (UINT64)*PoolBase, (UINT64)(UINTN)On
     ));
 
-  TotalTsc    = 0;
+  TotalTsc     = 0;
   BaseReported = FALSE;
 
   for (Phase = 0; Phase < ARRAY_SIZE (mStormPhases); Phase++) {
@@ -423,11 +455,11 @@ VmxBenchStorm (
       break;
     }
 
-    ZeroMem (mVmxBenchTsc, sizeof (mVmxBenchTsc));
-    ZeroMem (mVmxBenchSlotCount, sizeof (mVmxBenchSlotCount));
-    ZeroMem (mVmxBenchOps, sizeof (mVmxBenchOps));
+    ZeroMem (Tsc, sizeof (mVmxBenchTsc));
+    ZeroMem (SlotCnt, sizeof (mVmxBenchSlotCount));
+    ZeroMem (Ops, sizeof (mVmxBenchOps));
 
-    mVmxBenchSkip = mStormPhases[Phase].Skip;
+    *Skip = mStormPhases[Phase].Skip;
 
     //
     // Marker BEFORE the storm: the host interval marker(N) -> marker(N+1) is
@@ -436,7 +468,7 @@ VmxBenchStorm (
     DEBUG ((DEBUG_ERROR, "[THRU] P%lu %a\n",
             (UINT64)Phase, mStormPhases[Phase].Name));
 
-    mVmxBenchOn = TRUE;
+    *On = TRUE;
     T0 = AsmReadTsc ();
     {
       //
@@ -445,18 +477,18 @@ VmxBenchStorm (
       // back to their CPUID/RDMSR paths.  The pool itself is untouched (the
       // host stacks stay where they are), so this only changes the resolution.
       //
-      UINTN  SavedPoolBase = mVmxHostStackPoolBase;
+      UINTN  SavedPoolBase = *PoolBase;
 
       if ((mStormPhases[Phase].Skip & VMX_BENCH_FORCE_SLOW_INDEX) != 0) {
-        mVmxHostStackPoolBase = 0;
+        *PoolBase = 0;
       }
       if (mStormPhases[Phase].Skip != 0xFFFFFFFFu) {
         (VOID)VmxAsmPcmpistriStorm (Count, Mode);
       }
-      mVmxHostStackPoolBase = SavedPoolBase;
+      *PoolBase = SavedPoolBase;
     }
     T1 = AsmReadTsc ();
-    mVmxBenchOn = FALSE;
+    *On = FALSE;
 
     TotalTsc += T1 - T0;
 
@@ -471,7 +503,7 @@ VmxBenchStorm (
 
     if (!BaseReported && (mStormPhases[Phase].Skip == 0)) {
       BaseReported = TRUE;
-      Exits = mVmxBenchOps[VmxBenchOpVmExit];
+      Exits = Ops[VmxBenchOpVmExit];
       DEBUG ((
         DEBUG_ERROR,
         "[THRU] BASE exits=%lu tsc=%lu ticksperexit=%lu\n",
@@ -480,19 +512,19 @@ VmxBenchStorm (
         ));
       DEBUG ((DEBUG_ERROR, "[THRU] OPS"));
       for (Op = 0; Op < VmxBenchOps; Op++) {
-        DEBUG ((DEBUG_ERROR, " %a=%lu", mOpNames[Op], mVmxBenchOps[Op]));
+        DEBUG ((DEBUG_ERROR, " %a=%lu", mOpNames[Op], Ops[Op]));
       }
       DEBUG ((DEBUG_ERROR, "\n"));
       DEBUG ((DEBUG_ERROR, "[THRU] SECT"));
       for (Slot = 0; Slot < VmxBenchSlots; Slot++) {
-        DEBUG ((DEBUG_ERROR, " %a=%lu", mSlotNames[Slot], mVmxBenchTsc[Slot]));
+        DEBUG ((DEBUG_ERROR, " %a=%lu", mSlotNames[Slot], Tsc[Slot]));
       }
       DEBUG ((DEBUG_ERROR, "\n"));
     }
   }
 
-  mVmxBenchSkip = 0;
-  mVmxBenchOn   = FALSE;
+  *Skip = 0;
+  *On   = FALSE;
   DEBUG ((DEBUG_ERROR, "[THRU] STORMDONE tsc=%lu\n", TotalTsc));
 }
 

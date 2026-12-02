@@ -962,8 +962,21 @@ VmxSetupVmcsHost (
     Pool = VmxHostAllocAlignedRuntimePages (
              EFI_SIZE_TO_PAGES (Slots * VMX_HOST_STACK_SIZE));
     if (Pool != NULL) {
-      mVmxHostStackPoolBase = (UINTN)Pool;
+      UINTN  PoolBase = (UINTN)Pool;
+
+      mVmxHostStackPoolBase  = PoolBase;
       mVmxHostStackPoolSlots = Slots;
+      //
+      // PUBLISH IN BOTH COPIES.  The exit handler runs from the *relocated*
+      // image copy in reserved memory (HOST_RIP points into it), so the plain
+      // globals it reads are the copy's - and the copy was taken by
+      // VmxHostPrepare BEFORE this function ran.  Without this write the fast
+      // index path would read 0 in root mode and silently never engage (which
+      // is exactly what the first bench run measured: every storm phase cost
+      // the same, i.e. the slow path).  Same pattern as ApSelfStartProbeSipiWake.
+      //
+      *(volatile UINTN *)VmxHostGetRelocatedSymbol ((UINTN)&mVmxHostStackPoolBase)  = PoolBase;
+      *(volatile UINTN *)VmxHostGetRelocatedSymbol ((UINTN)&mVmxHostStackPoolSlots) = Slots;
       DEBUG ((DEBUG_INFO,
               "[Sse42Hv] host stacks: one %lu-byte-stride pool at 0x%lx, %lu slot(s) "
               "- the VM-exit CPU index is pointer arithmetic from HOST_RSP\n",
