@@ -372,6 +372,17 @@ typedef struct {
   //
   BOOLEAN               WakeGuestMode;      ///< TRUE while the OS wake vector runs as our guest
   BOOLEAN               WakeVm86Phase;      ///< TRUE while the wake guest is still in VM86
+  //
+  // V32: TRUE while this CPU's VMCS has PIN_EXTERNAL_INTERRUPT_EXITING and
+  // EXIT_CTRL_ACK_INTR_ON_EXIT armed.  Those two are armed ONLY while a VM86
+  // phase runs (GuestVm86Mode / SipiVm86Guest / WakeVm86Phase); every other
+  // guest mode gets maskable interrupts delivered natively.  The dispatcher
+  // tail compares this cached bit with the three phase flags once per exit
+  // (a load and an OR - no VMCS access) and calls VmxSetVm86InterruptArming()
+  // only when the wanted state changes.  See VmxSetVm86InterruptArming in
+  // Vmx.c for why this is safe in long mode.
+  //
+  BOOLEAN               IntrExitArmed;
 
   UINT32                ApicId;             ///< xAPIC ID of this logical CPU (from CPUID(1) EBX[31:24])
   BOOLEAN               Present;            ///< TRUE if firmware MP services reported this CPU
@@ -812,6 +823,76 @@ VmxEnableEferMsrLists (
   IN VMX_CPU_CONTEXT  *Ctx
   );
 
+/**
+  Arm or disarm the external-interrupt VM-exit path for the CURRENT CPU's
+  loaded VMCS (V32).
+
+  External-interrupt exiting (PIN_EXTERNAL_INTERRUPT_EXITING) and
+  ACK_INTR_ON_EXIT together exist for exactly one guest mode: VM86, where the
+  vector must be delivered through the real-mode IVT by software.  In long
+  mode and in 16/32-bit protected (compatibility) mode the processor delivers
+  maskable interrupts natively, so the path stays disarmed and the guest sees
+  the interrupt directly with its own IF/TPR/EOI semantics.
+
+  This is safe because a VM exit loads RFLAGS with 0x2 (IF=0) and no root-mode
+  code path executes STI: the only POPF/IRET instructions in the root image are
+  the #GP/NMI handlers restoring flags the CPU pushed while IF was already 0.
+  An interrupt that arrives while root runs therefore stays pending in the
+  local APIC's IRR and is delivered on the next VM entry, exactly as if the
+  guest had been executing.
+
+  Idempotent; compares the live VMCS fields and skips the VMWRITEs when they
+  already match.  Callable from the VM-exit path and from the S3 wake path
+  (which VMLAUNCHes directly, without going through the dispatcher tail).
+
+  @param[in] CpuIndex  Logical CPU whose loaded VMCS to update.
+  @param[in] Enable    TRUE: arm ext-int exiting + ACK on exit (VM86 phase).
+                       FALSE: disarm both (all other modes).
+
+  @retval EFI_SUCCESS       the wanted state is in the VMCS (and cached).
+  @retval EFI_UNSUPPORTED   the hardware does not offer the required controls
+                            (logged; the caller keeps running with whatever
+                            state was achievable).
+  @retval EFI_DEVICE_ERROR  VMREAD/VMWRITE failed.
+**/
+EFI_STATUS
+VmxSetVm86InterruptArming (
+  IN UINTN    CpuIndex,
+  IN BOOLEAN  Enable
+  );
+
+/**
+  Return the current ROOT-mode RFLAGS (VmxExitAsm.S).
+
+  Diagnostic use only (V32): the external-interrupt-exiting design assumes the
+  root CPL0 context always runs with IF=0.  The exit path samples this to prove
+  it instead of trusting the SDM argument alone.
+**/
+UINT64
+VmxRootRflags (
+  VOID
+  );
+
+/**
+  FXSAVE64 / FXRSTOR64 (V32/B4).
+
+  Replaces EDK II's AsmFxSave/AsmFxRestore, which are the legacy 32-bit forms
+  even on x64 and therefore truncate the guest's x87 FIP/FDP to 32 bits across
+  every VM exit.  The buffer must be 16-byte aligned and is the full 512-byte
+  legacy area in FXSAVE64 format (which also carries XMM8..XMM15).
+**/
+VOID
+EFIAPI
+VmxFxSave64 (
+  IN OUT VOID  *Buffer
+  );
+
+VOID
+EFIAPI
+VmxFxRestore64 (
+  IN CONST VOID  *Buffer
+  );
+
 VOID
 VmxTrapIoPort (
   IN UINT16  Port
@@ -1190,14 +1271,18 @@ UINT64    Pdpt32Phys;        ///< 4-entry PAE PDPT (Present only) for non-IA-32e
   ///
   /// IA32_VMX_MISC (MSR 0x485) bit 8, cached at VmxHostPrepare time.
   /// Per SDM Vol. 3D -A.6, bit 8 = 1 advertises support for the
-  /// WAIT_FOR_SIPI guest activity state (value 3).  Penryn / Wolfdale
-  /// (Core 2 E8x00) has bit 8 = 0, so VM-entry with
-  /// GUEST_ACTIVITY_STATE = 3 fails the guest-state consistency
-  /// check on those parts.  HandleInit branches on this cached bit:
-  /// if set, it writes WAIT_FOR_SIPI as before; if clear, it writes
-  /// HLT (universally supported) and gates the SIPI wake off the
-  /// software WaitForSipi flag instead.  Reading the MSR once here
-  /// (rather than per-exit) avoids the cost on the INIT/SIPI hot path.
+  /// WAIT_FOR_SIPI guest activity state (value 3).  This is a
+  /// CAPABILITY, not a per-part fact: an earlier version of this
+  /// comment asserted "Penryn / Wolfdale (Core 2 E8x00) has bit 8 = 0",
+  /// but the audit's reading of a real Wolfdale IA32_VMX_MISC =
+  /// 0x403C0 has bits 6/7/8 SET - i.e. WAIT_FOR_SIPI IS supported on
+  /// that part.  See docs/S3_REAL_HARDWARE_UNVALIDATED.md.  Never
+  /// encode a per-part answer here; always read the bit.
+  /// HandleInit branches on this cached bit: if set, it writes
+  /// WAIT_FOR_SIPI as before; if clear, it writes HLT (bit 6 of the
+  /// same MSR) and gates the SIPI wake off the software WaitForSipi
+  /// flag instead.  Reading the MSR once here (rather than per-exit)
+  /// avoids the cost on the INIT/SIPI hot path.
   ///
   BOOLEAN   VmxMiscWaitForSipiSupported;
   ///

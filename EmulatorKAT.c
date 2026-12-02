@@ -89,6 +89,7 @@
 // operand is #GP(0) (V29 alignment check).
 STATIC UINT32  mKatMem32;
 STATIC UINT64  mKatMem64;
+STATIC UINT32  mKatMem32;
 STATIC UINT8   mKatMem16[16] __attribute__((aligned (16)));
 
 //
@@ -517,6 +518,102 @@ KatPopcnt64_mem_rbx (
     return;
   }
   KAT_PASS (POPCNT64_MEM_RBX);
+}
+
+//
+// V32/B1: 32-bit compatibility mode, absolute [disp32] memory operand.
+//
+//   F3 0F B8 05 <disp32>   popcnt eax, dword ptr [disp32]
+//
+// In long mode mod=00 rm=101 is RIP-relative; in 32-bit mode it is an
+// absolute address.  The old two-mode decoder classified CS.L=0,D=1 as long
+// mode, so this instruction read from (RIP + 8 + disp32) instead of disp32 -
+// exactly the WOW64/32-bit-CRT "absolute global" failure (audit 1.6).  The
+// test also pins the operand size: in 32-bit mode the default operand is
+// 32-bit, so the 32-bit result must zero-extend into RAX.
+//
+STATIC
+VOID
+KatPopcnt32_mem_abs_mode32 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Insn[8] = { 0xF3, 0x0F, 0xB8, 0x05, 0x00, 0x00, 0x00, 0x00 };
+
+  KAT_BEGIN ();
+  if ((UINTN)&mKatMem32 > 0xFFFFFFFFULL) {
+    KAT_FAIL (POPCNT32_MEM_ABS_MODE32,
+              "test scratch 0x%lx is above 4 GiB - a 32-bit absolute operand "
+              "cannot address it", (UINT64)(UINTN)&mKatMem32);
+    return;
+  }
+  mKatMem32 = 0xF0F0F0F0u;                       // 16 set bits
+  *(UINT32 *)(Insn + 4) = (UINT32)(UINTN)&mKatMem32;
+  gGuestCurrent->Rax = 0xDEADBEEFDEADBEEFULL;    // must become 16 (zero-extended)
+  EmulatorSetDecodeMode (X86_DECODE_MODE_32);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
+  EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (POPCNT32_MEM_ABS_MODE32,
+              "emulator returned %r (32-bit absolute [disp32] not decoded)",
+              Status);
+    return;
+  }
+  if (gGuestCurrent->Rax != 16) {
+    KAT_FAIL (POPCNT32_MEM_ABS_MODE32,
+              "rax=0x%lx expected 16 (abs [0x%lx], 32-bit operand)",
+              gGuestCurrent->Rax, (UINT64)(UINTN)&mKatMem32);
+    return;
+  }
+  KAT_PASS (POPCNT32_MEM_ABS_MODE32);
+}
+
+//
+// V32/B1: 32-bit mode applies the REAL data-segment base.  Same POPCNT
+// absolute form, but DS.base = 0x1000 and the displacement points 0x1000
+// below the scratch, so only "disp32 + DS.base" reaches the data.  This is
+// the legacy-protected-mode case (the SIPI/S3 32-bit phases run with
+// EFER.LMA=0, where CS/DS bases are descriptor bases, not the long-mode
+// forced zero).
+//
+STATIC
+VOID
+KatPopcnt32_mem_abs_dsbase_mode32 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Insn[8] = { 0xF3, 0x0F, 0xB8, 0x05, 0x00, 0x00, 0x00, 0x00 };
+  UINT32      Addr = (UINT32)(UINTN)&mKatMem32;
+
+  KAT_BEGIN ();
+  if (((UINTN)&mKatMem32 > 0xFFFFFFFFULL) || (Addr < 0x1000)) {
+    KAT_FAIL (POPCNT32_MEM_ABS_DSBASE_MODE32,
+              "test scratch 0x%lx cannot be addressed through DS.base=0x1000",
+              (UINT64)(UINTN)&mKatMem32);
+    return;
+  }
+  mKatMem32 = 0x0000FFFFu;                       // 16 set bits
+  *(UINT32 *)(Insn + 4) = Addr - 0x1000;
+  EmulatorSetTestSegmentBase (X86_SEG_DS, 0x1000);
+  gGuestCurrent->Rax = 0;
+  EmulatorSetDecodeMode (X86_DECODE_MODE_32);
+  Status = EmulatorEmulateStream (Insn, sizeof (Insn));
+  EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, 0);
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (POPCNT32_MEM_ABS_DSBASE_MODE32,
+              "emulator returned %r (32-bit DS base not applied)", Status);
+    return;
+  }
+  if (gGuestCurrent->Rax != 16) {
+    KAT_FAIL (POPCNT32_MEM_ABS_DSBASE_MODE32,
+              "rax=0x%lx expected 16 (disp32 0x%x + DS.base 0x1000)",
+              gGuestCurrent->Rax, Addr - 0x1000);
+    return;
+  }
+  KAT_PASS (POPCNT32_MEM_ABS_DSBASE_MODE32);
 }
 
 //
@@ -1359,11 +1456,14 @@ KatXsavePartialRun (
   X86SetXmm (0, Pat);
 
   //
-  // Reference legacy image: the guest's live x87/MXCSR state from FXSAVE, with
-  // XMM0..15 taken from the emulator's software image exactly as
-  // XsaveBuildLegacy does.
+  // Reference legacy image: the guest's live x87/MXCSR state from FXSAVE64,
+  // with XMM0..15 taken from the emulator's software image exactly as
+  // XsaveBuildLegacy does.  V32/B4: FXSAVE64, not AsmFxSave - the 64-bit
+  // layout (64-bit FIP/FDP, XMM8..XMM15 at 0x120..0x19F) is what the
+  // implementation now produces, and for this 64-bit (VMX-off) test guest
+  // that is the architectural layout.
   //
-  AsmFxSave ((IA32_FX_BUFFER *)Ref);
+  VmxFxSave64 (Ref);
   for (i = 0; i < XMM_COUNT; i++) {
     X86GetXmm ((UINT8)i, Xmm);
     CopyMem (Ref + KAT_XSAVE_XMM_OFF + i * 16, Xmm, 16);
@@ -2082,12 +2182,14 @@ KatXsaveXrstorPartialXmm (
   //
   // (2) Make the LIVE hardware XMM state different from the emulated image.
   // Save the old state first so the KAT leaves root exactly as it found it.
+  // V32/B4: FXSAVE64/FXRSTOR64 (the driver's own wrappers), so the saved image
+  // is the 64-bit layout with all sixteen XMM registers.
   //
-  AsmFxSave ((IA32_FX_BUFFER *)mKatFxSaved);
+  VmxFxSave64 (mKatFxSaved);
   //
-  // Start the synthetic image from the saved one: AsmFxRestore asserts the
-  // 0xAA5555AA marker that AsmFxSave places in the last four bytes, so a
-  // hand-built zeroed buffer would (correctly) trip that assertion.
+  // Start the synthetic image from the saved one: the live image is a complete,
+  // valid FXSAVE64 area (a hand-built zeroed buffer would be fine for the CPU,
+  // but copying keeps every field the test does not deliberately change).
   //
   CopyMem (mKatFxHard, mKatFxSaved, sizeof (mKatFxHard));
   *(UINT16 *)(mKatFxHard + 0x00) = 0x037F;   // FCW: architectural init value
@@ -2097,7 +2199,7 @@ KatXsaveXrstorPartialXmm (
     SetMem (Soft, 16, (UINT8)(0x11 + i));
     CopyMem (mKatFxHard + KAT_XSAVE_XMM_OFF + i * 16, Soft, 16);
   }
-  AsmFxRestore ((IA32_FX_BUFFER *)mKatFxHard);
+  VmxFxRestore64 (mKatFxHard);
 
   //
   // (3) The guest's authoritative XMM image, a distinct per-register pattern.
@@ -2122,7 +2224,7 @@ KatXsaveXrstorPartialXmm (
   //
   // Reinstate the root FPU state before any assertion, whatever the result.
   //
-  AsmFxRestore ((IA32_FX_BUFFER *)mKatFxSaved);
+  VmxFxRestore64 (mKatFxSaved);
   if (EFI_ERROR (Status)) {
     KAT_FAIL (XSAVE_XRSTOR_PARTIAL_XMM,
               "status=%r for a well-formed XRSTOR with RFBM=1", Status);
@@ -4892,6 +4994,8 @@ EmulatorKAT (
   KatPopcnt32_mem_vm86_66 ();
   KatPopcnt32_ssdi_vm86 ();
   KatPopcnt64_mem_rbx ();
+  KatPopcnt32_mem_abs_mode32 ();
+  KatPopcnt32_mem_abs_dsbase_mode32 ();
   KatPopcnt64_rexb_r11 ();
   KatCrc32_byte ();
   KatCrc32_dword ();

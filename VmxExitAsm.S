@@ -660,7 +660,43 @@ ASM_PFX(VmxHostGpHandler):
     addq   $8, %rsp               # discard ErrorCode
     iretq
 
-# 5a (batch F): VMX-root NMI handler (root IDT vector 2).
+# 5b (V32): UINT64 VmxRootRflags (VOID)
+#
+# Return the ROOT-mode RFLAGS.  V32's external-interrupt strategy assumes the
+# root context always runs with IF=0: a VM exit loads RFLAGS with 0x2 and no
+# root path executes STI.  The dispatcher samples this once per exit in
+# diagnostic builds to prove the assumption (PcdSse42HvExitStats) instead of
+# trusting the SDM argument alone.  Trivial and ABI-neutral: no stack frame, no
+# GPR clobber other than RAX.
+ASM_GLOBAL ASM_PFX(VmxRootRflags)
+ASM_PFX(VmxRootRflags):
+    pushfq
+    popq    %rax
+    ret
+
+# 5b2 (V32/B4): FXSAVE64 / FXRSTOR64.
+#
+# EDK II's AsmFxSave/AsmFxRestore are the legacy 32-bit forms even on x64:
+# they save/restore only the 32-bit FIP/FDP image (MdePkg/Library/BaseLib/X64/
+# FxSave.nasm is `fxsave [rcx]`).  VMX does not switch x87 state, so the live
+# x87 registers are the guest's: saving them with the 32-bit form and restoring
+# that image at VMRESUME silently truncates FIP/FDP to 32 bits on *every* VM
+# exit.  These wrappers use the 64-bit form, which also carries XMM8..XMM15.
+#
+# EFIAPI on x64 is the Microsoft ABI throughout EDK II (the same reason the
+# trampoline passes the dispatcher's argument in RCX), so the buffer is in RCX.
+# The buffer must be 16-byte aligned, as FXSAVE requires.
+ASM_GLOBAL ASM_PFX(VmxFxSave64)
+ASM_PFX(VmxFxSave64):
+    fxsave64 (%rcx)
+    ret
+
+ASM_GLOBAL ASM_PFX(VmxFxRestore64)
+ASM_PFX(VmxFxRestore64):
+    fxrstor64 (%rcx)
+    ret
+
+# 5c (batch F): VMX-root NMI handler (root IDT vector 2).
 #
 # NMI_EXITING only covers an NMI delivered to the guest in VMX non-root: that
 # becomes exit reason 0 with vector 2 in the exit-interrupt-information field

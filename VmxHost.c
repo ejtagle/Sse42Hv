@@ -1193,14 +1193,16 @@ VmxHostPrepare (
   //
   // Cache IA32_VMX_MISC bit 8 (WaitForSipiActivityStateSupported) so
   // HandleInit can branch on it without re-reading the MSR on every
-  // INIT-SIPI exit.  Penryn / Wolfdale (Core 2 E8x00) advertises bit 8
-  // = 0; on those parts VM-entry with GUEST_ACTIVITY_STATE = 3
-  // (WAIT_FOR_SIPI) fails the guest-state consistency check, so
-  // HandleInit must use the HLT activity state (universally supported
-  // since Pentium 4 - bit 6 of the same MSR) and gate the SIPI wake
-  // off the software WaitForSipi flag instead.  Reading the MSR here
-  // (once, at DXE entry) is the only way to be correct across both
-  // classes of hardware - we cannot assume the bit either way.
+  // INIT-SIPI exit.  This is a CAPABILITY test, not a per-part fact: VM-entry
+  // with GUEST_ACTIVITY_STATE = 3 (WAIT_FOR_SIPI) fails the guest-state
+  // consistency check when the bit is clear, and neither answer may be assumed
+  // for a CPU model.  (An earlier version of this comment asserted that
+  // Penryn / Wolfdale (Core 2 E8x00) advertises bit 8 = 0.  The audit's
+  // reading of a real Wolfdale IA32_VMX_MISC = 0x403C0 has bits 6/7/8 set,
+  // i.e. WAIT_FOR_SIPI IS supported there - see
+  // docs/S3_REAL_HARDWARE_UNVALIDATED.md.  Do not encode a per-part answer.)
+  // Reading the MSR here (once, at DXE entry) is the only way to be correct
+  // across both classes of hardware.
   //
   // We test bit 8 directly on the raw MSR value rather than via the
   // typed MSR_IA32_VMX_MISC_REGISTER union, because that union is
@@ -1216,11 +1218,13 @@ VmxHostPrepare (
       gVmxHostBlock.VmxMiscWaitForSipiHw;
     //
     // WIN-CRITICAL: this used to force VmxMiscWaitForSipiSupported = FALSE so
-    // the rigs always exercised the Wolfdale HLT fallback.  That made every
-    // test hide the path the hardware really supports, and made a genuine
-    // Wolfdale indistinguishable from a rig artefact.  The policy now follows
-    // the real IA32_VMX_MISC bit; the HLT fallback below stays for parts with
-    // bit 8 clear (Penryn/Wolfdale).
+    // the rigs always exercised the HLT fallback.  That made every test hide
+    // the path the hardware may really support, and made a genuine Core 2
+    // indistinguishable from a rig artefact.  The policy now follows the real
+    // IA32_VMX_MISC bit; the HLT fallback below stays for parts with bit 8
+    // clear.  Whether a given part (including Wolfdale) clears it is a
+    // hardware property this code must never re-assume - the audit's reading
+    // of a real Wolfdale value (0x403C0) says bit 8 is SET there.
     //
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] VmxHost: IA32_VMX_MISC=0x%lx bit8 (WAIT_FOR_SIPI) = %d "

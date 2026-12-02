@@ -108,15 +108,25 @@
   # per-exit traces are also compile-gated by SSE42HV_TRACE_EXITS in
   # Internal.h (0 = quiet); enable both together to trace exits.
   #
-  # ERROR | INFO.  Every per-VM-exit trace in VmxExit.c is compile-gated by
-  # SSE42HV_TRACE_EXITS (0), which leaves exactly one INFO line in the exit
-  # hot path: the VmxExitAccount heartbeat, one line per 2000 exits, listing
-  # the non-zero reason counters.  That is ~tens of bytes per 2000 exits, cheap
-  # enough for 115200 baud, and it is how the livelock is profiled.  ERROR
-  # stays on for the fatal (halting) paths only.
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040
-  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040
+  # V32/A2: ERROR only.  Verified bit semantics (MdePkg/Include/Library/
+  # DebugLib.h): DEBUG_INFO = 0x00000040, DEBUG_WARN = 0x00000002,
+  # DEBUG_ERROR = 0x80000000.  The old value 0x80000040 therefore enabled
+  # ERROR **and INFO** (not WARN) - which is why DEBUG_WARN lines never
+  # appeared and every DEBUG_INFO line in the exit path did.
+  #
+  # A shipped build must not print from the VM-exit hot path: one ~100
+  # character line at 115200 baud with IF=0 costs ~8.7 ms inside VMX root,
+  # during which every pending interrupt waits.  The periodic exit heartbeat
+  # and the CR3 trace are now behind PcdSse42HvExitStats /
+  # PcdSse42HvHotPathTrace (both FALSE), and ERROR-only removes the remaining
+  # INFO chatter.  KAT failures are DEBUG_ERROR, so a bad emulator still
+  # refuses to launch and says why; the PASS counts are visible in a
+  # diagnostic build (PcdDebugPrintErrorLevel 0x80000040 + the two trace
+  # PCDs TRUE).
+  #
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
+  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000000
   #
   # TEST-ONLY CPU-gate fault injection: 0 = production.  The build helper
   # patches this in a private DSC copy to force the family, model, IA-32e
@@ -209,6 +219,14 @@
 
   # Diagnostic x2APIC MSR / external-interrupt accounting (storm forensics).
   gSse42HvTokenSpaceGuid.PcdSse42HvApicTrace|FALSE
+
+  #
+  # V32/A2: VM-exit path statistics and hot-path trace.  FALSE (default): no
+  # periodic serial output from the exit path in a shipped build.  TRUE only
+  # for a diagnostic image (pair with PcdDebugPrintErrorLevel 0x80000040).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitStats|FALSE
+  gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace|FALSE
 
   # TEST ONLY: lock the x2APIC-only platform at driver entry (see the DEC).
   gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|FALSE

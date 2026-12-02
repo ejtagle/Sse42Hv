@@ -383,6 +383,7 @@ STATIC UINT64 mRootNmiReported[SSE42HV_MAX_VCPU];
 #define VECTOR_XM  19
 #define VECTOR_GP  13
 #define VECTOR_PF  14
+#define VECTOR_DB  1
 
 //
 // Defined next to the CR-access handler; declared here because the VM86 #GP
@@ -512,6 +513,32 @@ VmxWriteEntryInterrupt (
   mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
 }
 
+/**
+  Mark the guest RFLAGS image that an exception is being re-injected for an
+  emulated instruction that did NOT complete (V32/B3).
+
+  When the processor raises a fault, the RFLAGS image it pushes has RF
+  (resume flag, bit 16) set, so the guest's #PF/#UD/#GP handler can IRET and
+  re-execute the instruction without immediately re-faulting on a debug
+  breakpoint or instruction-fetch watchpoint.  VM-entry interruption
+  injection does not do that: it pushes the guest's RFLAGS exactly as the
+  VMCS holds it, so a VMM that injects a fault must set RF itself.
+
+  The value is written through both the shadow and the VMCS: the dispatcher's
+  single write-back point copies the shadow for every non-VM86 guest, but the
+  VM86 phases are deliberately exempt from that write-back and would otherwise
+  deliver the fault with the stale flags.
+**/
+STATIC
+VOID
+VmxSetReinjectRf (
+  VOID
+  )
+{
+  gGuestCurrent->OrigRflags |= (UINT64)BIT16;
+  (VOID)VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
+}
+
 //
 // Deliver #GP(0) to the guest.  Used when the hypervisor refuses to execute an
 // instruction it intercepted (reserved CR8 bits, non-canonical value for a
@@ -578,6 +605,7 @@ Vm86SegBase (
 STATIC UINT32  mVm86HaltCount;
 STATIC UINT32  mVm86HaltWakeCount;
 STATIC UINT32  mVm86IntrDeliveries;
+STATIC UINT32  mGdtrLogged;
 STATIC UINT32  mVm86StringIoCount;
 STATIC UINT32  mVm86MsrUnhandled;
 STATIC UINT32  mApCrAccessLogged;
@@ -2040,23 +2068,33 @@ HandleVm86Privileged (
         Ctx->Vm86ShadowIdtrLimit = *(volatile UINT16 *)(UINTN)(DsBase + ShadowEa);
         Ctx->Vm86ShadowIdtrBase  = *(volatile UINT32 *)(UINTN)(DsBase + ShadowEa + 2);
       }
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] VM86: %a virtualised at rip=0x%lx -> base=0x%lx limit=0x%lx\n",
-              (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip,
-              (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrBase : Ctx->Vm86ShadowIdtrBase),
-              (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrLimit : Ctx->Vm86ShadowIdtrLimit)));
       //
-      // The GDT the stub installs is the one its post-thunk `jmp 0:...` looks
-      // up, so name its first two descriptors when it is installed.
+      // V32/A2: LGDT/LIDT from a VM86 thunk is not rare - the S3/Clover paths
+      // execute thousands of them (measured: 775-1300 lines per boot), and each
+      // line is ~80 characters inside VMX root with IF=0 (~7 ms at 115200).
+      // Keep the first few and every 1024th as a liveness/sanity sample; the
+      // thunk's own shadow fields are what the guest reads back, and a real
+      // regression (wrong base/limit) shows up in the first samples.
       //
-      if (Reg == 2 && Ctx->Vm86ShadowGdtrBase != 0 &&
-          Ctx->Vm86ShadowGdtrBase < 0x100000000ull) {
-        UINT64  Gd0 = *(volatile UINT64 *)(UINTN)Ctx->Vm86ShadowGdtrBase;
-        UINT64  Gd1 = *(volatile UINT64 *)(UINTN)(Ctx->Vm86ShadowGdtrBase + 8);
+      mGdtrLogged++;
+      if ((mGdtrLogged <= 8) || ((mGdtrLogged % 1024) == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VM86: %a virtualised at rip=0x%lx -> base=0x%lx limit=0x%lx\n",
+                (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip,
+                (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrBase : Ctx->Vm86ShadowIdtrBase),
+                (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrLimit : Ctx->Vm86ShadowIdtrLimit)));
+        //
+        // The GDT the stub installs is the one its post-thunk `jmp 0:...` looks
+        // up, so name its first two descriptors when it is installed.
+        //
+        if (Reg == 2 && Ctx->Vm86ShadowGdtrBase != 0 &&
+            Ctx->Vm86ShadowGdtrBase < 0x100000000ull) {
+          UINT64  Gd0 = *(volatile UINT64 *)(UINTN)Ctx->Vm86ShadowGdtrBase;
+          UINT64  Gd1 = *(volatile UINT64 *)(UINTN)(Ctx->Vm86ShadowGdtrBase + 8);
 
-        DEBUG ((DEBUG_ERROR, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
-      }
-      VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
+          DEBUG ((DEBUG_ERROR, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
+        }
+      }      VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF);
       (VOID)VmxWrite (VMCS_GUEST_IDTR_BASE, 0);
@@ -3719,7 +3757,8 @@ HandleException (
         UINT8    Bytes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         UINTN    k;
         UINT32   SkipNo  = ++mVm86SkipCount;
-        BOOLEAN  Detailed = (BOOLEAN)((mVm86SkipDetails < SSE42HV_VM86_SKIP_DETAILS) ||
+        BOOLEAN  FirstFew = (BOOLEAN)(mVm86SkipDetails < SSE42HV_VM86_SKIP_DETAILS);
+        BOOLEAN  Detailed = (BOOLEAN)(FirstFew ||
                                       ((SkipNo % SSE42HV_VM86_SKIP_SUMMARY) == 0));
 
         if (Detailed) {
@@ -3727,15 +3766,32 @@ HandleException (
           for (k = 0; k < sizeof (Bytes); k++) {
             (VOID)GetGuestBytes (RipLin + k, &Bytes[k], 1, TRUE, NULL);
           }
-          DEBUG ((DEBUG_ERROR,
-                  "[Sse42Hv] VM86: unhandled #GP #%lu at cs=0x%lx rip=0x%lx "
-                  "lin=0x%lx len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x"
-                  " - unhandled\n",
-                  (UINT64)SkipNo, (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
-                  (UINT64)RipLin, (UINT64)SkipLen,
-                  (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
-                  (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
-          if (mVm86SkipDetails < SSE42HV_VM86_SKIP_DETAILS) {
+          //
+          // V32/A2: the FIRST sites print at ERROR (a new unemulated instruction
+          // is a real finding and must survive a shipped build's ERROR-only
+          // level).  The periodic repeat prints at INFO: a thunk loop can reach
+          // this line hundreds of thousands of times in one boot (measured:
+          // ~900 ERROR lines per Clover boot before this split), and repeating
+          // "still skipping" in VMX root with IF=0 costs more than it tells us.
+          //
+          if (FirstFew) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] VM86: unhandled #GP #%lu at cs=0x%lx rip=0x%lx "
+                    "lin=0x%lx len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x"
+                    " - unhandled\n",
+                    (UINT64)SkipNo, (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
+                    (UINT64)RipLin, (UINT64)SkipLen,
+                    (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
+                    (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
+          } else {
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] VM86: still skipping #GP #%lu at rip=0x%lx "
+                    "bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                    (UINT64)SkipNo, (UINT64)gGuestCurrent->OrigRip,
+                    (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
+                    (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
+          }
+          if (FirstFew) {
             UINTN  Rfl = 0;
             UINTN  Cr0 = 0;
             UINTN  Cr4 = 0;
@@ -3796,7 +3852,12 @@ HandleException (
         }
 
         if (Detailed) {
-          DEBUG ((DEBUG_ERROR,
+          //
+          // V32/A2: first sites at ERROR (new finding survives a shipped
+          // build), periodic repeats at INFO (diagnostic builds only) - a thunk
+          // skip loop reaches this line hundreds of times per boot.
+          //
+          DEBUG ((FirstFew ? DEBUG_ERROR : DEBUG_INFO,
                   "[Sse42Hv] VM86: unhandled #GP #%lu at rip=0x%lx - skipping "
                   "%lu byte(s) and resuming (v20 policy; set "
                   "PcdSse42HvVm86GpHalt=TRUE to halt)\n",
@@ -3912,11 +3973,47 @@ HandleException (
   Status = EmulatorEmulate ();
   if (Status == EFI_SUCCESS) {
     //
+    // V32/B3: the emulated instruction retired, so apply the architectural
+    // instruction-boundary effects the processor would have applied itself.
+    //
+    //   * GUEST_INTERRUPTIBILITY bits 0:1 (the STI / MOV-SS shadow).  The VMCS
+    //     records "interrupts inhibited for the next instruction"; when that
+    //     next instruction is the one emulated here, the CPU never executed it,
+    //     so the hardware never cleared the shadow.  Leaving it set makes the
+    //     guest non-interruptible for one extra instruction with no
+    //     architectural reason, and VM entry rejects some injections while it
+    //     is set (the same InvalidGuestState the interrupt-delivery path works
+    //     around).
+    //
+    //   * RFLAGS.TF: a debug trap (#DB) is raised at the instruction boundary
+    //     after the instruction.  This IS that boundary.  The processor clears
+    //     TF before vectoring the trap, so clear it here too - otherwise the
+    //     injected #DB's handler would trap again on its own first instruction.
+    //     RF is not set: #DB from TF is a trap, not a fault, and the instruction
+    //     has completed.
+    //
+    {
+      UINT64  Interruptibility = 0;
+
+      if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &Interruptibility) == EFI_SUCCESS &&
+          (Interruptibility & 0x3) != 0) {
+        (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY,
+                        Interruptibility & ~(UINT64)0x3);
+      }
+    }
+    //
     // Write back RIP and RFLAGS the emulator has updated.
     //
     VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
     VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
     VmxWrite (VMCS_GUEST_RSP, gGuestCurrent->OrigRsp);
+    if ((gGuestCurrent->OrigRflags & BIT8) != 0) {
+      gGuestCurrent->OrigRflags &= ~(UINT64)BIT8;
+      (VOID)VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
+      VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                              VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                              (VECTOR_DB & 0xFF));
+    }
     return ExitActionResume;
   }
 
@@ -3936,6 +4033,7 @@ HandleException (
                        : (Status == EMULATOR_STATUS_XM) ? VECTOR_XM
                        : VECTOR_UD;
 
+    VmxSetReinjectRf ();
     VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
                             VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                             (GuardVector & 0xFF));
@@ -3967,6 +4065,7 @@ HandleException (
         }
         mGuestCr2PerCpu[PfCpu] = FaultCr2;
         AsmWriteCr2 (FaultCr2);
+        VmxSetReinjectRf ();
         VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
                                 VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                                 VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_PF);
@@ -3974,6 +4073,7 @@ HandleException (
         return ExitActionResume;
       }
       if (FaultVector == VECTOR_GP) {
+        VmxSetReinjectRf ();
         VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
                                 VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                                 VM_ENTRY_INTR_ERROR_CODE_VALID | VECTOR_GP);
@@ -3990,6 +4090,7 @@ HandleException (
   // XCR0 bit must raise #GP while leaving XCR0 unchanged.
   //
   if (Status == EFI_DEVICE_ERROR) {
+    VmxSetReinjectRf ();
     VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
                             VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                             VM_ENTRY_INTR_ERROR_CODE_VALID |
@@ -4040,6 +4141,7 @@ HandleException (
   // guest never saw the #UD it should have.  Use type=3 (hardware
   // exception); #UD does not require an instruction length.
   //
+  VmxSetReinjectRf ();
   VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
                           VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                           (VECTOR_UD & 0xFF));
@@ -4049,14 +4151,18 @@ HandleException (
 //
 // Other exits we tolerate silently.
 //
-// On an external-interrupt exit (reason 1) the CPU already ACKed the
-// interrupt on exit (EXIT_CTRL_ACK_INTR is set).  We must RE-INJECT
-// it via VM-entry interruption-info so the guest sees the interrupt
-// and its handler runs - otherwise the OS's APIC timer (vector 0x20
-// on Windows / 0xEF on Linux) is silently dropped, and the guest's
-// scheduler stalls.  This was the prior review's M2 finding: dropping
-// the interrupt "works" for early boot but causes CLOCK_WATCHDOG_TIMEOUT
-// once the OS enables the LAPIC timer.
+// V32: reason-1 (external interrupt) exits only exist while a VM86 phase runs
+// (or on a CPU that forces PIN_EXTERNAL_INTERRUPT_EXITING; see
+// VmxSetVm86InterruptArming in Vmx.c).  In long mode and in 16/32-bit
+// protected mode the guest receives maskable interrupts natively - the VMCS
+// does not intercept them - so this handler is not on the steady-state path.
+// Keeping it correct for VM86 still matters: there the CPU has already ACKed
+// the interrupt on exit (EXIT_CTRL_ACK_INTR is armed together with the exit),
+// and the vector must be pushed through the real-mode IVT by emulation.  If
+// the guest cannot take it at the instant of the exit, the hypervisor owns it
+// (its LAPIC ISR bit is set) and must deliver it later: inject it through
+// VM-entry interruption information for a protected/long-mode guest, or push
+// the real-mode frame for a VM86 guest.
 //
 // VMCS_RO_EXIT_INTERRUPT_INFO field layout (SDM -27.2.2):
 //   bit 31     valid
@@ -4067,13 +4173,14 @@ HandleException (
 //
 // Pending external-interrupt state, per CPU.
 //
-// An external interrupt exits with reason 1 and the CPU has already ACKed it,
-// so the hypervisor owns it and must deliver it later if the guest is not ready
-// right now.  Injecting it while the guest is STI/MOV-SS blocked or has IF=0
-// does not merely delay it - VM entry FAILS with InvalidGuestState (observed:
-// "VM-entry failed; previous exit reason 1, this one 33").  So: inject only when
-// the guest can take it, otherwise park it and enable interrupt-window exiting
-// to be woken when it becomes interruptible.
+// A VM86 external interrupt exits with reason 1 and the CPU has already ACKed
+// it, so the hypervisor owns it and must deliver it later if the VM86 guest is
+// not ready right now.  Injecting it while the guest is STI/MOV-SS blocked or
+// has IF=0 does not merely delay it - VM entry FAILS with InvalidGuestState
+// (observed: "VM-entry failed; previous exit reason 1, this one 33").  So:
+// deliver the real-mode frame only when the guest can take it, otherwise park
+// the vector and enable interrupt-window exiting to be woken when it becomes
+// interruptible.
 //
 //
 // Pending external interrupts, per vCPU.
@@ -4910,6 +5017,16 @@ STATIC UINT32  IsIoLogged = 0;
 STATIC UINT32  mTotalExits = 0;
 
 //
+// V32 premise check (diagnostic build only, PcdSse42HvExitStats): how many VM
+// exits were taken with the ROOT RFLAGS.IF set.  A VM exit loads RFLAGS with
+// 0x2, so this must stay 0; a non-zero value would mean some root-mode code
+// path enabled interrupts and the "a pending maskable interrupt waits in the
+// LAPIC IRR until the next VM entry" argument behind the VM86-only
+// external-interrupt arming no longer holds.
+//
+STATIC UINT32  mRootIfSeen;
+
+//
 // VMRESUME-failure reporter, called from VmxExitAsm.S when the VM entry is
 // rejected.  Without it a failed resume is a silent root-mode halt.
 //
@@ -5102,6 +5219,19 @@ VmxExitAccount (
     }
   }
 
+  //
+  // The periodic heartbeat is a hot-path print: one ~100 character INFO line
+  // per 2000 exits costs ~8.7 ms in VMX root at 115200 baud with IF=0, and it
+  // is not needed by a shipped build.  It (and the PcdSse42HvApicTrace storm
+  // dump inside it) is now behind PcdSse42HvExitStats.  The counters below are
+  // still accumulated unconditionally - they are what the fatal-dump paths
+  // read - only the printing is gated.
+  //
+  if (!FeaturePcdGet (PcdSse42HvExitStats) &&
+      !FeaturePcdGet (PcdSse42HvApicTrace)) {
+    return;
+  }
+
   if ((Total % 2000) != 0) {
     return;
   }
@@ -5178,6 +5308,14 @@ VmxExitAccount (
             mExtRip[BestRip], (UINT64)mExtRipCount[BestRip]));
     ApicTraceLine ();
     MsrTraceLine ();
+  }
+  //
+  // V32 premise evidence: exits taken with root RFLAGS.IF set.  Zero is the
+  // expected (and architecturally required) value; printed only when non-zero
+  // so a healthy log stays short.
+  //
+  if (mRootIfSeen != 0) {
+    DEBUG ((DEBUG_ERROR, " |ROOT-IF-SET=%lu(!)", (UINT64)mRootIfSeen));
   }
   DEBUG ((DEBUG_INFO, "\n"));
 }
@@ -5903,11 +6041,15 @@ HandleInit (
   // Put the guest into a non-executing activity state until the SIPI
   // arrives.  The architecturally correct state is WAIT_FOR_SIPI
   // (value 3), but that activity state is only legal if
-  // IA32_VMX_MISC (MSR 0x485) bit 8 is set.  Penryn / Wolfdale
-  // (Core 2 E8x00) advertises bit 8 = 0 - on those parts VM-entry
-  // with GUEST_ACTIVITY_STATE = 3 fails the guest-state consistency
-  // check (VM-entry failure, insn-error), which would hang the AP on
-  // the first INIT the OS sends.
+  // IA32_VMX_MISC (MSR 0x485) bit 8 is set.  This is a CAPABILITY:
+  // on a part that clears bit 8, VM-entry with
+  // GUEST_ACTIVITY_STATE = 3 fails the guest-state consistency check
+  // (VM-entry failure, insn-error), which would hang the AP on the
+  // first INIT the OS sends.  The comment here used to assert that
+  // "Penryn / Wolfdale (Core 2 E8x00) advertises bit 8 = 0"; the
+  // audit's reading of a real Wolfdale IA32_VMX_MISC = 0x403C0 has
+  // bits 6/7/8 SET, so that per-part claim was wrong (or at least
+  // unproven).  See docs/S3_REAL_HARDWARE_UNVALIDATED.md.
   //
   // The cached bit (read once in VmxHostPrepare) is the only source
   // of truth we have here - we do not assume either way.  When the
@@ -7210,7 +7352,17 @@ HandleCrAccess (
       // both the shadow AND VMCS_GUEST_CR0 (preserving the host-
       // owned bits in GUEST_CR0).
       //
-      OldShadow0 = (OldShadow0 & HostOwned0) | (NewCr0 & ~HostOwned0);
+      //
+      // V32/C2.3: the READ SHADOW is the guest's own view and must be exactly
+      // what the guest wrote - CD/NW included.  Those two bits are host-owned
+      // in the REAL CR0 (caching must stay on for the hypervisor's identity
+      // map, so GUEST_CR0 keeps the host value), but dropping them from the
+      // shadow as well makes a guest read back a CR0 that differs from the one
+      // it just wrote.  Windows' MTRR/PAT sequence writes CR0.CD, reads CR0
+      // back and branches on the value; the old merge below silently reverted
+      // CD/NW in the shadow.
+      //
+      OldShadow0 = NewCr0;
       VmxWrite (VMCS_CR0_READ_SHADOW, OldShadow0);
       if (VmxRead (VMCS_GUEST_CR0, &CurGuestCr0) != EFI_SUCCESS) {
         return ExitActionHalt;
@@ -7463,29 +7615,36 @@ HandleCrAccess (
     // First 8 of each direction in full, then every 4096th, so it stays
     // bounded on a 700 s boot that switches CR3 tens of thousands of times.
     //
-    mCrAccessLogged++;
-    if (mCrAccessLogged <= 8 || (mCrAccessLogged % 4096) == 0) {
-      UINTN  LiveNow = 0;
-      (VOID)VmxRead (VMCS_GUEST_CR3, &LiveNow);
-      if (AccessType == 0) {
-        DEBUG ((DEBUG_ERROR,
-                "[Sse42Hv] CR3w #%u cpu%lu rip=0x%lx reg=%lu new=0x%lx "
-                "liveBefore=0x%lx shadowPaging=%u shadowCr3=0x%lx\n",
-                (UINT32)mCrAccessLogged, (UINT64)SpCpu,
-                (UINT64)gGuestCurrent->OrigRip, (UINT64)SrcReg,
-                (UINT64)X86GetGpr64 ((X86_GPR)SrcReg), (UINT64)LiveNow,
-                (UINT32)(Shadow ? 1 : 0),
-                (UINT64)((SpCpu < SSE42HV_MAX_VCPU) ? gVmxContext[SpCpu].ShadowCr3 : 0)));
-      } else {
-        DEBUG ((DEBUG_ERROR,
-                "[Sse42Hv] CR3r #%u cpu%lu rip=0x%lx reg=%lu live=0x%lx "
-                "shadowPaging=%u shadowCr3=0x%lx -> returned=0x%lx\n",
-                (UINT32)mCrAccessLogged, (UINT64)SpCpu,
-                (UINT64)gGuestCurrent->OrigRip, (UINT64)SrcReg,
-                (UINT64)LiveNow, (UINT32)(Shadow ? 1 : 0),
-                (UINT64)((SpCpu < SSE42HV_MAX_VCPU) ? gVmxContext[SpCpu].ShadowCr3 : 0),
-                (UINT64)((Shadow && SpCpu < SSE42HV_MAX_VCPU)
-                           ? gVmxContext[SpCpu].ShadowCr3 : LiveNow)));
+    // V32/A2: this is DEBUG_ERROR, i.e. it printed in every shipped build.  A
+    // ~100 character line at 115200 baud is ~8.7 ms inside VMX root with IF=0,
+    // so it is now behind PcdSse42HvHotPathTrace (default FALSE) and a
+    // production build contains no trace code at all.
+    //
+    if (FeaturePcdGet (PcdSse42HvHotPathTrace)) {
+      mCrAccessLogged++;
+      if (mCrAccessLogged <= 8 || (mCrAccessLogged % 4096) == 0) {
+        UINTN  LiveNow = 0;
+        (VOID)VmxRead (VMCS_GUEST_CR3, &LiveNow);
+        if (AccessType == 0) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] CR3w #%u cpu%lu rip=0x%lx reg=%lu new=0x%lx "
+                  "liveBefore=0x%lx shadowPaging=%u shadowCr3=0x%lx\n",
+                  (UINT32)mCrAccessLogged, (UINT64)SpCpu,
+                  (UINT64)gGuestCurrent->OrigRip, (UINT64)SrcReg,
+                  (UINT64)X86GetGpr64 ((X86_GPR)SrcReg), (UINT64)LiveNow,
+                  (UINT32)(Shadow ? 1 : 0),
+                  (UINT64)((SpCpu < SSE42HV_MAX_VCPU) ? gVmxContext[SpCpu].ShadowCr3 : 0)));
+        } else {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] CR3r #%u cpu%lu rip=0x%lx reg=%lu live=0x%lx "
+                  "shadowPaging=%u shadowCr3=0x%lx -> returned=0x%lx\n",
+                  (UINT32)mCrAccessLogged, (UINT64)SpCpu,
+                  (UINT64)gGuestCurrent->OrigRip, (UINT64)SrcReg,
+                  (UINT64)LiveNow, (UINT32)(Shadow ? 1 : 0),
+                  (UINT64)((SpCpu < SSE42HV_MAX_VCPU) ? gVmxContext[SpCpu].ShadowCr3 : 0),
+                  (UINT64)((Shadow && SpCpu < SSE42HV_MAX_VCPU)
+                             ? gVmxContext[SpCpu].ShadowCr3 : LiveNow)));
+        }
       }
     }
     if (AccessType == 0) {
@@ -9461,6 +9620,19 @@ VmxExitDispatch (
     if (SlotIdx < SSE42HV_MAX_VCPU) {
       mInFlightGuest[SlotIdx] = Guest;
     }
+    //
+    // V32 premise evidence (diagnostic build only): a VM exit loads RFLAGS
+    // with 0x2, and nothing in the root image executes STI, so root always runs
+    // with IF=0 - which is why a maskable interrupt that arrives in root stays
+    // pending in the LAPIC IRR and needs no exit.  Sample it instead of
+    // trusting the argument.  Compile-time constant, so a shipped build has no
+    // code here at all.
+    //
+    if (FeaturePcdGet (PcdSse42HvExitStats)) {
+      if ((VmxRootRflags () & BIT9) != 0) {
+        mRootIfSeen++;
+      }
+    }
     // CR2 still contains the guest's architectural value at VM-exit.
     mGuestCr2PerCpu[CpuIndex] = AsmReadCr2 ();
     //
@@ -10112,6 +10284,45 @@ VmxExitDispatch (
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
       VmxWrite (VMCS_GUEST_RSP,    gGuestCurrent->OrigRsp);
+    }
+
+    //
+    // V32: external-interrupt exiting is a VM86-only feature.
+    //
+    // The three flags below are the complete set of "this CPU is running a
+    // VM86 guest" states.  The control pair (PIN_EXTERNAL_INTERRUPT_EXITING +
+    // EXIT_CTRL_ACK_INTR_ON_EXIT) is armed when any of them becomes true and
+    // disarmed when the last one goes false.  IntrExitArmed is the cached
+    // state, so the steady-state cost is one load-compare branch per resume;
+    // the VMREAD/VMWRITE pair only runs on a mode transition (a VM86 thunk
+    // entry/leave or a SIPI/S3 wake phase).
+    //
+    // A queued vector is NOT abandoned on the way out of VM86: every entry in
+    // the ring was already ACKed at the LAPIC, so its ISR bit is ours until it
+    // is delivered.  Leaving interrupt-window exiting armed lets
+    // HandleInterruptWindow() inject it through the normal VM-entry path as
+    // soon as the protected/long-mode guest can take it.  If the ring is empty
+    // the window and HLT/MWAIT exit bits are cleared too, so the guest goes
+    // back to native interrupt delivery.
+    //
+    if (Action == ExitActionResume) {
+      UINTN             ArmCpu  = VmxExitCpuIndex ();
+      VMX_CPU_CONTEXT  *ArmCtx  = &gVmxContext[ArmCpu];
+      BOOLEAN           WantArm = (BOOLEAN)(ArmCtx->GuestVm86Mode ||
+                                            ArmCtx->SipiVm86Guest ||
+                                            ArmCtx->WakeVm86Phase);
+
+      if (ArmCtx->IntrExitArmed != WantArm) {
+        (VOID)VmxSetVm86InterruptArming (ArmCpu, WantArm);
+        if (!WantArm) {
+          UINT32  QueuedInfo;
+
+          if (!VmxPeekInterrupt ((UINT32)ArmCpu, &QueuedInfo)) {
+            VmxSetInterruptWindowExiting (FALSE);
+            VmxSetHaltMwaitExiting (FALSE);
+          }
+        }
+      }
     }
 
     //

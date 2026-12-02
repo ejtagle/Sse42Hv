@@ -70,6 +70,24 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt|FALSE|BOOLEAN|0x00000010
 
   #
+  # V32/A2: exit-path statistics and hot-path tracing.  Both default FALSE, so
+  # a shipped build contains no periodic serial output from the VM-exit path.
+  #
+  # PcdSse42HvExitStats: the per-2000-exits reason heartbeat in VmxExitAccount,
+  # plus the root-RFLAGS.IF sampling (which proves the premise that a maskable
+  # interrupt arriving in VMX root stays pending in the LAPIC IRR).  One ~100
+  # character line at 115200 baud is ~8.7 ms spent in VMX root with IF=0, so it
+  # is diagnostic-only.  Counters are still accumulated unconditionally.
+  #
+  # PcdSse42HvHotPathTrace: the CR3 read/write trace that used to print
+  # unconditionally every 4096th CR3 access (DEBUG_ERROR = on in every build).
+  # Set both TRUE only for a diagnostic image.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitStats|FALSE|BOOLEAN|0x00000013
+
+  gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace|FALSE|BOOLEAN|0x00000014
+
+  #
   # Suspend-to-RAM support (v0.19.0, S3Resume.c).  TRUE: the driver
   # registers a boot-script dispatch hook via EFI_S3_SAVE_STATE_PROTOCOL
   # and lets S3-typed sleep writes through after a clean VMX teardown -

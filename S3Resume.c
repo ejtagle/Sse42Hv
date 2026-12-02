@@ -1242,7 +1242,7 @@ __asm__ (
   // RAX.  AL is the low byte of RAX, so loading the entry first and then writing
   // 'K' (0x4B) into AL calls entry|0x4B instead of entry - measured on the rig:
   // entry 0x3F07D6A2 became 0x3F07D64B, the call landed inside
-  // S3WakeChainSyncCopy (the function laid out just before S3WakeChainEntry) and
+  // S3PublishArmState (the function laid out just before S3WakeChainEntry) and
   // the machine triple-faulted with a #GP there, never reaching the C stage.
   //
   "  movw $0x3FD, %dx\n"          // LSR: see the '3' note above
@@ -1485,16 +1485,28 @@ S3WakeChainAllocate (
 }
 
 /**
-  Push the wake-chain fields into the RELOCATED IMAGE COPY's context array.
+  Push the S3-arming fields into the RELOCATED IMAGE COPY's context array.
 
-  VmxHostSyncState() copies the whole per-CPU context and is only safe before a
-  vCPU is running (it would overwrite the copy's own SIPI/VM86 state machine -
-  see the note in AcpiSleep.c's PublishSleepState).  The wake chain adds its
-  fields after the BSP is already a guest, so it publishes exactly those fields.
+  VmxHostSyncState() copies the WHOLE per-CPU context and is only safe before a
+  vCPU is running: after an AP has VMLAUNCHed, its live state (WaitForSipi,
+  SipiPark, ApState, SelfStartPhase, the VM86/shadow fields, the HLT park
+  watcher ...) is owned by the copy, because every VM exit after the launch runs
+  from the relocated image.  Copying the original image's snapshot over it
+  silently rewinds that state machine - the class of bug the HandleSipi
+  activity-state fallback was papering over.
+
+  So S3ResumeInit publishes exactly the fields it owns, on every CPU:
+    * the S3 arming flags and wake-chain addresses the S3-entry path reads;
+    * the APIC ids (the S3-entry park loop targets INIT/SIPI with them);
+    * the park slot/VMCS addresses S3BuildParkSlots produced (the AP's own
+      HandleInit reads ParkRequested/ParkFlagAddr from the copy).
+  Nothing else is touched.
+
+  Idempotent and safe pre-relocation (the copy is the same array then).
 **/
 STATIC
 VOID
-S3WakeChainSyncCopy (
+S3PublishArmState (
   VOID
   )
 {
@@ -1514,6 +1526,12 @@ S3WakeChainSyncCopy (
     Copy[i].S3FacsLength     = gVmxContext[i].S3FacsLength;
     Copy[i].S3FacsVersion    = gVmxContext[i].S3FacsVersion;
     Copy[i].S3Armed          = gVmxContext[i].S3Armed;
+    Copy[i].S3NumCpus        = gVmxContext[i].S3NumCpus;
+    Copy[i].Present          = gVmxContext[i].Present;
+    Copy[i].ApicId           = gVmxContext[i].ApicId;
+    Copy[i].ParkVmcsPhys     = gVmxContext[i].ParkVmcsPhys;
+    Copy[i].ParkSlotAddr     = gVmxContext[i].ParkSlotAddr;
+    Copy[i].ParkFlagAddr     = gVmxContext[i].ParkFlagAddr;
   }
 }
 
@@ -1588,7 +1606,7 @@ S3WakeChainPrepare (
     gVmxContext[i].S3FacsLength  = Length;
     gVmxContext[i].S3FacsVersion = Version;
   }
-  S3WakeChainSyncCopy ();
+  S3PublishArmState ();
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 wake: FACS=0x%lx len=0x%x ver=%u (wake vector field %a), "
@@ -1617,7 +1635,7 @@ NotFound:
     gVmxContext[i].S3WakeChain = FALSE;
     gVmxContext[i].S3Armed     = FALSE;
   }
-  S3WakeChainSyncCopy ();
+  S3PublishArmState ();
 }
 
 /**
@@ -2137,6 +2155,20 @@ VmxSetupWakeVm86Guest (
 
   Ctx->WakeGuestMode = TRUE;
   Ctx->WakeVm86Phase = TRUE;
+
+  //
+  // V32: the wake guest starts in VM86, and a VM86 guest's hardware interrupt
+  // must be delivered through the real-mode IVT by software - so
+  // external-interrupt exiting and ACK-on-exit must be armed BEFORE the
+  // VMLAUNCH.  This path calls AsmVmlaunch directly and never runs the
+  // dispatcher tail that keeps the arming in step on every other VM86
+  // transition, hence the explicit call.
+  //
+  if (EFI_ERROR (VmxSetVm86InterruptArming (0, TRUE))) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WAKE: could not arm VM86 interrupt exiting - the wake "
+            "guest's maskable interrupts will not be IVT-delivered\n"));
+  }
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 WAKE: VM86 guest: vector 0x%x -> CS=%04x base=0x%x "
@@ -2841,8 +2873,7 @@ S3ResumeInit (
       }
     }
     gVmxContext[0].S3NumCpus = (UINT32)NumCpus;
-    S3WakeChainSyncCopy ();
-    VmxHostSyncState ();
+    S3PublishArmState ();
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3 ARMED (wake chain): no PI S3 stack, so the driver owns "
             "the FACS wake vector; stub page 0x%lx, %lu CPU(s).  S3WakeChain "
@@ -2920,7 +2951,13 @@ S3ResumeInit (
   //
   // Make sure the copy's gVmxContext sees the S3 fields before launch.
   //
-  VmxHostSyncState ();
+  // V32/B2: field-wise, NOT VmxHostSyncState().  S3ResumeInit runs AFTER AP
+  // bring-up, so the APs are already live: their exits update the RELOCATED
+  // copies of WaitForSipi/SipiPark/ApState/SelfStartPhase, and a whole-context
+  // copy from the original image would rewind that state machine under them.
+  // This publishes exactly the S3/park/APIC fields this function owns.
+  //
+  S3PublishArmState ();
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 ARMED: dispatch hook registered at 0x%lx, park "

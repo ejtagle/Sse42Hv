@@ -107,6 +107,10 @@ gSse42HvTokenSpaceGuid.PcdSse42HvApicTrace
 gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform
 gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic
 gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt
+  # V32/A2: exit-path statistics and hot-path trace (both default FALSE; see
+  # the DEC).  Diagnostic builds set them TRUE in the DSC.
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitStats
+  gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace
 
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort

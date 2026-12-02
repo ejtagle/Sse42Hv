@@ -132,12 +132,30 @@ EmulatorEmulateStream (
   );
 
 //
-// Select the execution mode used by subsequent Decode() calls.  Mode16 =
-// TRUE means a 16-bit default operand/address size (VM86 or 16-bit protected
-// mode): 66/67 then toggle to 32 bits, ModR/M uses the 16-bit addressing
-// forms and the data-segment base is applied.  FALSE (the default) is long
-// mode, i.e. everything the Windows/Wolfdale path does.
+// Select the execution mode used by subsequent Decode() calls (V32/B1):
 //
+//   X86_DECODE_MODE_64 : long mode (CS.L=1).  Default operand 32, address 64,
+//                        66 -> 16-bit operand, 67 -> 32-bit address,
+//                        mod=00 rm=101 is RIP-relative, REX exists.
+//   X86_DECODE_MODE_16 : 16-bit default operand/address (VM86, 16-bit
+//                        protected mode).  66/67 toggle to 32 bits, ModR/M
+//                        uses the 16-bit addressing forms and segment bases
+//                        apply.
+//   X86_DECODE_MODE_32 : 32-bit default operand/address (IA-32e
+//                        *compatibility* mode and 32-bit protected mode).
+//                        66 -> 16-bit operand, 67 -> 16-bit address,
+//                        mod=00 rm=101 is an ABSOLUTE [disp32] (NOT
+//                        RIP-relative), no REX, everything truncates to 32
+//                        bits, and the DS/SS bases are real.
+//
+// Any other value is treated as long mode.  `EmulatorSetDecodeMode16` is
+// kept as a thin wrapper (TRUE = 16, FALSE = 64) for older callers.
+//
+VOID
+EmulatorSetDecodeMode (
+  IN UINT8  Mode
+  );
+
 VOID
 EmulatorSetDecodeMode16 (
   IN BOOLEAN  Mode16
