@@ -275,7 +275,18 @@ ASM_PFX(VmxAsmHostEntry):
     mov    %rsp, %rax
     sub    %rdx, %rax
     shr    $HOST_STACK_SHIFT, %rax
-    cmp    $0x100, %rax              # implausible index -> use CPUID
+    #
+    # L-01: bound the derived index by the PUBLISHED slot count, not by 0x100.
+    # The pool has mVmxHostStackPoolSlots slots (2 on a 2-vCPU platform), and
+    # gGuest[] has only SSE42HV_MAX_VCPU (64) entries: the old 0x100 bound let a
+    # stack that was not in the pool produce an index up to 255 and spill the
+    # guest state into gGuest[255], far past the array.  Slots is published in
+    # both image copies exactly like the base, and the trampoline runs from the
+    # relocated copy.
+    #
+    movabs $ASM_PFX(mVmxHostStackPoolSlots), %rcx
+    mov    (%rcx), %ecx              # ECX = slot count (zero-extends RCX)
+    cmp    %rcx, %rax                # index >= slots -> use CPUID
     jae    .Lcpuidx_cpuid
     movabs $ASM_PFX(gGuest), %r11
     imul   $0x190, %rax, %rax
@@ -692,10 +703,23 @@ ASM_PFX(VmxHostGpHandler):
     # so HandleMsrWrite can deliver a real guest #GP(0) with RIP unadvanced
     # instead of reporting success.  RAX/RDX are dead for WRMSR; zero them.
     #
+    # L-02: the parameter is a UINT32.  The x86-64 ABI leaves the upper 32 bits
+    # of an argument register unspecified, and the C caller does not promise to
+    # clear them, so R8 must be zero-extended before it is used as an array
+    # index (the old code stored to mMsrWriteGpFault[R8] with whatever garbage
+    # the caller left above bit 31 - a wild write on the fault path).  The
+    # bounds check is defence in depth: Msr.c clamps the index to a valid CPU
+    # before calling, so a value outside gVmxContext[] means memory corruption.
+    #
     # The byte store is to this CPU's own slot of a per-CPU array, so no lock
     # and no shared flag is needed: two CPUs faulting at the same instant write
     # different bytes.
+    #
+    movl   %r8d, %r8d              # zero-extend the UINT32 CPU index
+    cmpq   $64, %r8                 # SSE42HV_MAX_VCPU
+    jae    .Lgp_recover_write_nostore
     movb   $1, ASM_PFX(mMsrWriteGpFault)(%r8)
+.Lgp_recover_write_nostore:
     addq   $2, %rax
     movq   %rax, 8(%rsp)          # write back advanced RIP
     xorl   %eax, %eax             # RAX = 0

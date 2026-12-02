@@ -340,7 +340,12 @@ XsaveGetGuestMxcsr (
   VOID
   );
 
-VOID
+//
+// V38A: MXCSR bits 31:16 are reserved; this is the single write point for the
+// shadow and rejects them (EFI_INVALID_PARAMETER) instead of storing a value
+// that would make the resume path load an illegal MXCSR.
+//
+EFI_STATUS
 XsaveSetGuestMxcsr (
   IN UINT32  Mxcsr
   );

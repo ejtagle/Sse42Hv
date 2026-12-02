@@ -194,27 +194,17 @@
   # present; _S3 found at runtime, EFI_S3_SAVE_STATE_PROTOCOL installed),
   # so the firmware side is no longer the blocker.
   #
-  # The flag is TRUE: the PI S3 cycle now passes end to end under
-  # Bochs/OVMF (docs/S3_CYCLE_PASS.md - SLP_EN trap, AP park, BSP VMX off,
-  # suspend, firmware S3 resume, boot-script DISPATCH, S3VmxReArm, the rest
-  # of the script runs as a guest, S3BootScriptDone), and the legacy
-  # wake-chain path covers firmware with no PI S3 stack.  It was FALSE in
-  # v0.24.1 only because the boot-script DISPATCH Write still returned
-  # EFI_OUT_OF_RESOURCES at the time; that defect is fixed.  When neither
-  # mechanism is serviceable at runtime the driver still refuses: the wake
-  # chain disarms itself and Sse42HvAcpiApplyS3Policy removes \_S3, while
-  # HandleIoInstruction drops the SLP_EN write - a refused suspend is
-  # better than resuming on bare metal where every emulated instruction
-  # would #UD.
+  # V38A (audit P2-4): the SHIPPED default is FALSE, matching
+  # Sse42HvDxe.dec.  This line previously said TRUE, i.e. the shipped image
+  # contradicted both the DEC and this file's own "real-hardware S3 is
+  # unproven" reasoning: a real Penryn/Wolfdale with IA32_VMX_MISC bit 8 = 0
+  # cannot re-launch a parked AP, so a 2-vCPU sleep would resume with the BSP
+  # only and the OS would wait forever.  The 1-CPU end-to-end cycle remains
+  # available to the rigs through PcdSse42HvS3TestArm (below) and to a
+  # dedicated test build through tools\build_v38a.ps1 -Profile s3test.
   # 2026-12-01 - READ docs/S3_REAL_HARDWARE_UNVALIDATED.md BEFORE CHANGING.
-  # TRUE is kept deliberately: the 1-CPU cycle is verified on both rigs and is
-  # the regression guard we actively use, but REAL-HARDWARE S3 IS UNPROVEN.  On
-  # a part with IA32_VMX_MISC bit 8 = 0 (real Penryn/Wolfdale) a 2-vCPU resume
-  # is UNVALIDATED: the APs park in the HLT fallback and may never be
-  # re-launched, so the OS waits forever.  Do not turn this into "S3 works";
-  # decide on hardware, not by flipping the shipped default.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|TRUE
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|FALSE
 
   #
   # Multi-vCPU S3 TEST ARM (separate from PcdSse42HvS3Enable above, which is

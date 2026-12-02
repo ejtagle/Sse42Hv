@@ -1736,8 +1736,16 @@ XmmSetLane32 (
 // aligned (SDM Vol. 2A, Table 2-21, "Type 4 Class Exception Conditions").
 // The guest never sees that fault from the real CPU - the instruction is #UD
 // on this host (SSE4.1/4.2 are hidden in CPUID) and we emulate it - so the
-// emulator has to raise it.  EFI_DEVICE_ERROR is converted by VmxExit.c into
-// #GP(0) with guest RIP left at the instruction.
+// emulator has to raise it.
+//
+// V38A: MXCSR bits 16-31 are reserved and there is NO "mask misaligned" bit.
+// An earlier version honoured MXCSR bit 17 ("MM") here, copying a Bochs
+// extension that real hardware does not implement (Bochs cpu/load.cc picks the
+// aligned/unaligned read from that bit).  On real silicon a legacy-SSE
+// instruction with a misaligned m128 operand ALWAYS raises #GP(0), whatever
+// the MXCSR value is (LDMXCSR/FXRSTOR/XRSTOR reject reserved MXCSR bits
+// themselves), so honouring bit 17 silently dropped an architectural fault.
+// The check is now unconditional for Type-4 forms.
 //
 // The PCMPxSTRx family is deliberately NOT checked: its SDM entry says the
 // instruction "does not cause #GP if the memory operand is not aligned to 16
@@ -1755,17 +1763,7 @@ EmuMem128Aligned (
   CONST X86_DECODED_INSN  *In
   )
 {
-  //
-  // MXCSR.MM (bit 17) masks the alignment check for legacy SSE m128 memory
-  // operands ("Masked Misaligned SIMD exception mask"), which is how Bochs
-  // models Type-4 alignment (cpu/load.cc LOAD_Wdq picks the aligned or the
-  // unaligned read from MXCSR.MM).  Guests normally run with MM = 0, so the
-  // check applies; honouring the bit keeps an OS that sets it working.
-  //
   if (In->Mod == 3) {
-    return TRUE;
-  }
-  if ((EmuGetMxcsr () & BIT17) != 0) {
     return TRUE;
   }
   return (BOOLEAN)((In->MemAddr & 0x0F) == 0);
@@ -2513,16 +2511,16 @@ EmuGetMxcsr (
 }
 
 STATIC
-VOID
+EFI_STATUS
 EmuSetMxcsr (
   IN UINT32  Mxcsr
   )
 {
   if (mTestMxcsrValid) {
     mTestMxcsr = Mxcsr;
-    return;
+    return EFI_SUCCESS;
   }
-  XsaveSetGuestMxcsr (Mxcsr);
+  return XsaveSetGuestMxcsr (Mxcsr);
 }
 
 //
@@ -2588,7 +2586,7 @@ EmuSse41ApplyFpFlags (
   //
   Masks = (Mxcsr >> 7) & 0x3F;
   Unmasked = Flags & ~Masks;
-  EmuSetMxcsr (Mxcsr | Flags);
+  (VOID)EmuSetMxcsr (Mxcsr | Flags);
 
   if (Unmasked != 0) {
     if ((EmuGetGuestCr4ForFaults () & BIT10) != 0) {   // CR4.OSXMMEXCPT
@@ -2689,17 +2687,14 @@ EmuSse41 (
     return EFI_UNSUPPORTED;
   }
   //
-  // Type-4 m128 alignment.  MOVNTDQA is unconditional; the others honour
-  // MXCSR.MM (SDM Vol. 2A Table 2-21: with MM set the alignment check is
-  // masked).  The Type-5 forms (PMOVSX*/PMOVZX*, scalar and narrow memory
-  // operands) are never checked.
+  // Type-4 m128 alignment.  MOVNTDQA is unconditional; the others are also
+  // unconditional (V38A: MXCSR bits 16-31 are reserved, there is no
+  // "mask misaligned" bit - see EmuMem128Aligned).  The Type-5 forms
+  // (PMOVSX*/PMOVZX*, scalar and narrow memory operands) are never checked.
   //
   if ((In->Mod != 3) && (E->Align != SSE41_ALIGN_NONE)) {
-    if ((E->Align == SSE41_ALIGN_STRICT) ||
-        ((EmuGetMxcsr () & BIT17) == 0)) {
-      if ((In->MemAddr & 0x0F) != 0) {
-        return EFI_DEVICE_ERROR;             // #GP(0)
-      }
+    if ((In->MemAddr & 0x0F) != 0) {
+      return EFI_DEVICE_ERROR;             // #GP(0)
     }
   }
 

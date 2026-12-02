@@ -11,6 +11,15 @@
 #include <Uefi.h>
 
 //
+// IA32_CR_PAT (0x277) - the page-attribute table MSR.  Missing from this
+// checkout's MdePkg Register/Intel/Msr.h; shared by Vmx.c (shadow init) and
+// Msr.c (intercept list / shadow I/O).
+//
+#ifndef MSR_IA32_CR_PAT
+#define MSR_IA32_CR_PAT       0x00000277
+#endif
+
+//
 // Exit-path benchmark hooks (VmxBench.h).  SSE42HV_EXIT_BENCH is 0 in the
 // shipped tree, so VMX_BENCH_* expand to nothing; a bench build compiles the
 // probes in (tools\build_v35.ps1 -Profile bench).  Included here because every
@@ -487,6 +496,30 @@ typedef struct {
   //
   UINT64                GuestMcgStatus;     ///< shadow of IA32_MCG_STATUS
   UINT64                GuestMcgCtrl;       ///< shadow of IA32_MCG_CTRL
+  //
+  // V38A: host-integrity MSRs that used to pass through to the real hardware.
+  //
+  // A guest WRMSR to any of these changed the *host's* MSR while the host kept
+  // executing on its own page tables / PMU:
+  //
+  //   PAT              - the host's page tables resolve PTE PAT indices through
+  //                      the live IA32_PAT, so a guest write changed the host's
+  //                      memory types (write-combining on host data while the
+  //                      guest still had it mapped WB, or the reverse).
+  //   MISC_ENABLE      - FAST_STRING and the monitor-FSM bit are host-global;
+  //                      there is no VMCS host-state field for it, so the guest
+  //                      value survived every VM exit.
+  //   PERF_GLOBAL_CTRL - enables the architectural PMU counters the host may be
+  //                      using; no host-state field is loaded on this CPU class.
+  //
+  // All three are now intercepted (Msr.c / mInterceptMsrs) and routed through
+  // these per-CPU shadows.  The host's own MSR is NEVER written, so the host
+  // value is intact at every VM exit by construction.  See the long comment on
+  // the intercept list for the residual MTRR pass-through threat.
+  //
+  UINT64                GuestPat;           ///< shadow of IA32_CR_PAT (0x277)
+  UINT64                GuestMiscEnable;    ///< shadow of IA32_MISC_ENABLE (0x1A0)
+  UINT64                GuestPerfGlobalCtrl;///< shadow of IA32_PERF_GLOBAL_CTRL (0x38F)
 
   BOOLEAN               ShadowPaging;      ///< guest believes CR0.PG=0
   UINT64                ShadowCr3;         ///< CR3 to install when it re-enables PG
@@ -1145,6 +1178,15 @@ VmxCpuIndexFromHostStack (
 extern UINTN  mVmxHostStackPoolBase;
 
 //
+// Number of host-stack slots in that pool.  The trampoline's HOST_RSP fast
+// path bounds the derived index by this value: a fixed bound (it used to be
+// 0x100) admitted offsets that then indexed gGuest[] - which has only
+// SSE42HV_MAX_VCPU entries - so a corrupted/late RSP could read and write
+// arbitrary per-CPU state.  Anything outside the pool falls back to CPUID.
+//
+extern UINTN  mVmxHostStackPoolSlots;
+
+//
 // TRUE when this platform has CPUs that EFI_MP_SERVICES does not expose, so the
 // driver provisions and self-starts them (Clover/SeaBIOS: MADT 2, MP services
 // 1).  The HOST_RSP fast CPU index is disabled on such a platform - the
@@ -1204,6 +1246,12 @@ VmxIsApicIdPresent (
 // clears the entry again if the CPU could not be started.
 //
 extern UINT8  mApicIdToCpuIndex[256];
+
+//
+// Value of an mApicIdToCpuIndex[] entry that names no virtualized CPU.  Shared
+// with DxeMain.c, which clears the entry of a CPU that failed bring-up (H-03).
+//
+#define SSE42HV_APIC_ID_INVALID  0xFFu
 
 //
 // Per-CPU state accessed from the VM-exit trampoline (VmxExitAsm.S).

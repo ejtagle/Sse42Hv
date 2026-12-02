@@ -29,7 +29,24 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
-#define MADT_REWRITE_TEST  1   // 0 = leave the firmware MADT alone (debug)
+//
+// V38A (audit P2-5): the rewrite MUTATES the firmware's ACPI tables in place -
+// an in-place XSDT/RSDT entry repoint, recomputed checksums, a new
+// EfiACPIReclaimMemory allocation and an in-place FADT flags change.  A defect
+// on a board this was never validated on yields an unbootable machine with no
+// firmware fallback, so it is no longer the default: it arms ONLY in the
+// x2APIC-only platform profile (PcdSse42HvForceX2ApicPlatform), which is the
+// one profile that actually needs it to remove the IO-APIC / advertise type-9
+// entries.  The default xAPIC profile leaves the firmware tables untouched.
+//
+// MADT_REWRITE_TEST is a compile-time debug override: 1 forces the rewrite on
+// even without the profile.  Keep it 0 in the tree; a test build can pass
+// -DMADT_REWRITE_TEST=1.  (The old value was 1, i.e. the dangerous path was
+// compiled in and taken on every boot.)
+//
+#ifndef MADT_REWRITE_TEST
+#define MADT_REWRITE_TEST  0   // 0 = x2APIC profile only (shipped), 1 = force on
+#endif
 #define MADT_SIG            0x43495041u   /* "APIC" little-endian */
 #define FADT_SIG            0x50434146u   /* "FACP" little-endian */
 #define FADT_FLAGS_OFF      0x70u         /* FADT flags: flat field, all revisions */
@@ -566,11 +583,25 @@ Sse42HvMadtExposeX2Apic (
   OUT UINT8  **NewMadt
   )
 {
-  // TEST: MADT rewrite disabled to see whether the Linux early boot
-  // stalls in ACPI parsing.  Set MADT_REWRITE_TEST to 1 to restore.
-  #if !MADT_REWRITE_TEST
-  return EFI_UNSUPPORTED;
-  #endif
+  // V38A (P2-5): the firmware-table rewrite is OFF in the shipped xAPIC
+  // profile and ON only where it is required (the x2APIC-only platform).
+  // MADT_REWRITE_TEST=1 is the explicit debug override for a bring-up build.
+  //
+  if (!FeaturePcdGet (PcdSse42HvForceX2ApicPlatform)) {
+#if MADT_REWRITE_TEST
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT-REWRITE: ARMED profile=xapic force=MADT_REWRITE_TEST\n"));
+#else
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT-REWRITE: OFF profile=xapic (firmware ACPI tables "
+            "left in place)\n"));
+    return EFI_UNSUPPORTED;
+#endif
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT-REWRITE: ARMED profile=x2apic linux_drop_ioapic=%u\n",
+            (UINT32)(FeaturePcdGet (PcdSse42HvLinuxDropIoApic) ? 1 : 0)));
+  }
   UINT8  *Sdt;
   UINTN   SlotOffset;
   UINTN   EntrySize;

@@ -3829,8 +3829,15 @@ KatMsrPassthroughCore2Platform (
 {
   UINT32  Msr;
   UINTN   i;
-  STATIC CONST UINT32  MustPass[] = { 0xCD, 0xCE, 0x1A0 };
-  STATIC CONST UINT32  MustTrap[] = { 0x1AD, 0x64F, 0x10A };
+  STATIC CONST UINT32  MustPass[] = { 0xCD, 0xCE };
+  //
+  // V38A: 0x1A0 (MISC_ENABLE), 0x277 (PAT) and 0x38F (PERF_GLOBAL_CTRL) moved
+  // from the pass-through list to the intercept list - a guest WRMSR to any of
+  // them used to change the HOST's MSR.  They must now trap and reach the
+  // per-CPU shadows.
+  //
+  STATIC CONST UINT32  MustTrap[] = { 0x1AD, 0x64F, 0x10A,
+                                      0x1A0, 0x277, 0x38F };
 
   SetMem (mKatMsrBitmap, sizeof (mKatMsrBitmap), 0xFF);
   MsrBitmapSetup (mKatMsrBitmap);
@@ -4654,10 +4661,11 @@ KatSse41Coverage (
 }
 
 //
-// Type-4 versus Type-5 alignment, and MXCSR.MM.
+// Type-4 versus Type-5 alignment (V38A: MXCSR bits 16-31 are reserved; there
+// is no "MM" bit, so nothing can mask the Type-4 check).
 //
 //   MOVNTDQA xmm, m128   16-byte alignment required, unconditionally
-//   BLENDPS  xmm, m128   16-byte alignment required unless MXCSR.MM=1
+//   BLENDPS  xmm, m128   16-byte alignment required, unconditionally
 //   PMOVSXBW xmm, m64    no alignment requirement (Type 5)
 //
 // All three are encoded against [rbx+1], i.e. one byte into an aligned buffer.
@@ -4690,7 +4698,8 @@ KatSse41AlignMovntdqa (
     return;
   }
   //
-  // MXCSR.MM must NOT mask MOVNTDQA's alignment check.
+  // MXCSR bit 17 is reserved (V38A), so it must not mask MOVNTDQA's
+  // alignment check either - the instruction still faults.
   //
   EmulatorSetTestMxcsr (0x1F80 | BIT17);
   EmulatorSetTestControlState (0, CR4_OSFXSR | BIT10);
@@ -4730,17 +4739,21 @@ KatSse41AlignBlendps (
     return;
   }
   //
-  // With MXCSR.MM=1 the Type-4 alignment check is masked and the instruction
-  // must execute.
+  // V38A: MXCSR bit 17 is NOT a "mask misaligned" control - bits 16-31 are
+  // reserved and real hardware has no such bit.  Setting it (the KAT can, the
+  // guest cannot: LDMXCSR/FXRSTOR/XRSTOR reject it) must NOT suppress the
+  // Type-4 alignment fault.  Before this fix the emulator silently lost the
+  // architectural #GP here.
   //
   EmulatorSetTestMxcsr (0x1F80 | BIT17);
   Status = EmulatorEmulateStream (mKatInsn_BLENDPS_RBX1,
                                   sizeof (mKatInsn_BLENDPS_RBX1));
   EmulatorClearTestControlState ();
   EmulatorClearTestMxcsr ();
-  if (EFI_ERROR (Status)) {
+  if (Status != EFI_DEVICE_ERROR) {
     KAT_FAIL (SSE41_ALIGN_BLENDPS,
-              "status=%r with MXCSR.MM=1 (Type-4 check must be masked)", Status);
+              "status=%r with reserved MXCSR bit 17 set (Type-4 alignment "
+              "fault must still be raised)", Status);
     return;
   }
   KAT_PASS (SSE41_ALIGN_BLENDPS);
@@ -4971,6 +4984,200 @@ KatSse41PinsrqPextrq (
 }
 
 //
+// V38A: MXCSR reserved bits.  MXCSR bits 31:16 are reserved (SDM Vol. 1
+// 10.2.3); LDMXCSR / FXRSTOR / XRSTOR raise #GP(0) for them, and the internal
+// shadow setter is the single write point that must reject them.  A reserved
+// bit - in particular bit 17, which the emulator used to treat as a
+// non-architectural "mask misaligned" control - must never reach the shadow:
+// the resume path loads the shadow into the live MXCSR, where a bad value
+// would fault in VMX root instead of in the guest.
+//
+STATIC
+VOID
+KatXsaveMxcsrReserved (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+
+  Status = XsaveSetGuestMxcsr (0x1F80 | BIT17);
+  if (Status != EFI_INVALID_PARAMETER) {
+    KAT_FAIL (XSAVE_MXCSR_RESERVED,
+              "%a: bit 17 accepted (status=%r, expected EFI_INVALID_PARAMETER)",
+              "bit17", Status);
+    return;
+  }
+  Status = XsaveSetGuestMxcsr (0x1F80 | BIT31);
+  if (Status != EFI_INVALID_PARAMETER) {
+    KAT_FAIL (XSAVE_MXCSR_RESERVED,
+              "%a: bit 31 accepted (status=%r)", "bit31", Status);
+    return;
+  }
+  Status = XsaveSetGuestMxcsr (0x00010000u);          // bit 16 only
+  if (Status != EFI_INVALID_PARAMETER) {
+    KAT_FAIL (XSAVE_MXCSR_RESERVED,
+              "%a: bit 16 accepted (status=%r)", "bit16", Status);
+    return;
+  }
+  //
+  // The architectural reset value must still be accepted (in the KAT harness
+  // there is no VMXON, so a no-op EFI_UNSUPPORTED is the expected success).
+  //
+  Status = XsaveSetGuestMxcsr (0x1F80);
+  if (Status == EFI_INVALID_PARAMETER) {
+    KAT_FAIL (XSAVE_MXCSR_RESERVED,
+              "%a: valid 0x1F80 rejected", "valid");
+    return;
+  }
+
+  KAT_PASS (XSAVE_MXCSR_RESERVED);
+}
+
+//
+// V38A: the legacy-PAE PDPT gating predicate (VmxSanitizeLegacyPdptBuffer).
+//
+// The exit path used to clear PDPTE reserved bits at any 32-bit CR3 below
+// 3.5 GiB, i.e. it rewrote four qwords of whatever page CR3 named - guest
+// memory corruption whenever that page was not the current PDPT.  The fix only
+// writes after the page has been decoded as a PDPT.  These cases pin the
+// accept/reject table:
+//
+//   * the measured Windows 11 25H2 table (PDPTE0 = P|RW|A, entries 1..3
+//     absent) must be accepted and its A bit cleared;
+//   * an all-zero page is a legal empty PDPT but must produce no write;
+//   * a data page (four small integers) must be rejected untouched;
+//   * a nonzero non-present qword, PS set, reserved 62:52 set, XD without
+//     EFER.NXE, and a page-directory pointer in the MMIO hole must all be
+//     rejected untouched.
+//
+STATIC
+VOID
+KatVmxPdptPredicate (
+  VOID
+  )
+{
+  UINT64  T[4];
+  UINT64  Before[4];
+  UINT32  Cleared;
+  UINTN   i;
+
+  KAT_BEGIN ();
+
+  //
+  // (1) A real PDPT.  0x1AE023 is P|RW|A: the CPU set A when it walked this
+  // table, which is exactly why VM entry then rejected the entry, and clearing
+  // bits 1-2/5-8 is what makes the state re-enterable.  Result: 0x1AE001.
+  //
+  T[0] = 0x00000000001AE023ULL;
+  T[1] = 0;
+  T[2] = 0;
+  T[3] = 0;
+  Cleared = 0;
+  if (!VmxSanitizeLegacyPdptBuffer (T, FALSE, &Cleared) || (Cleared != 1) ||
+      (T[0] != 0x00000000001AE001ULL) ||
+      (T[1] != 0) || (T[2] != 0) || (T[3] != 0)) {
+    KAT_FAIL (VMX_PDPT_PREDICATE,
+              "%a: real PDPT rejected or mis-sanitized (ok=%u cleared=%u "
+              "e0=0x%lx)", "real",
+              (UINT32)((Cleared != 1) ? 0 : 1), (UINT32)Cleared, T[0]);
+    return;
+  }
+
+  //
+  // (2) An all-zero page: legal (all entries not present) and must produce no
+  // write.  Accepting it is harmless precisely because Cleared == 0.
+  //
+  for (i = 0; i < 4; i++) {
+    T[i] = 0;
+  }
+  Cleared = 0xFFFFFFFFu;
+  if (!VmxSanitizeLegacyPdptBuffer (T, FALSE, &Cleared) || (Cleared != 0)) {
+    KAT_FAIL (VMX_PDPT_PREDICATE, "%a: zero page accepted=%u cleared=%u",
+              "zero", 1, (UINT32)Cleared);
+    return;
+  }
+
+  //
+  // (3) A data page whose qwords happen to have bit 0 set: every base is 0 or
+  // out of RAM, so it must be rejected and left byte-for-byte intact.
+  //
+  T[0] = 0x0000000000000021ULL;
+  T[1] = 0x0000000000000002ULL;
+  T[2] = 0x0000000000000003ULL;
+  T[3] = 0x0000000000000004ULL;
+  for (i = 0; i < 4; i++) {
+    Before[i] = T[i];
+  }
+  if (VmxSanitizeLegacyPdptBuffer (T, FALSE, &Cleared)) {
+    KAT_FAIL (VMX_PDPT_PREDICATE, "%a: data page was accepted", "data");
+    return;
+  }
+  for (i = 0; i < 4; i++) {
+    if (T[i] != Before[i]) {
+      KAT_FAIL (VMX_PDPT_PREDICATE,
+                "%a: rejected page was modified (entry %lu 0x%lx -> 0x%lx)",
+                "data", (UINT64)i, Before[i], T[i]);
+      return;
+    }
+  }
+
+  //
+  // (4) PS (bit 7) is reserved in a PDPTE: a set PS means this is a PDE-shaped
+  // qword in a data page, not a PDPT entry.  Must be rejected, not "fixed".
+  //
+  T[0] = 0x00000000001AE083ULL;           // P|PS
+  T[1] = 0;
+  T[2] = 0;
+  T[3] = 0;
+  if (VmxSanitizeLegacyPdptBuffer (T, FALSE, &Cleared)) {
+    KAT_FAIL (VMX_PDPT_PREDICATE, "%a: PS-set entry was accepted", "ps");
+    return;
+  }
+
+  //
+  // (5) Reserved bits 62:52 set: not a PDPTE on any MAXPHYADDR.
+  //
+  T[0] = 0x00100000001AE001ULL;           // bit 52
+  if (VmxSanitizeLegacyPdptBuffer (T, FALSE, &Cleared)) {
+    KAT_FAIL (VMX_PDPT_PREDICATE, "%a: reserved-bits entry was accepted", "rsvd");
+    return;
+  }
+  T[0] = 0x00000000001AE001ULL;
+
+  //
+  // (6) XD (bit 63) is reserved unless EFER.NXE is enabled.  With NXE=0 the
+  // predicate must reject; with NXE=1 it must accept and preserve bit 63.
+  //
+  T[0] = 0x80000000001AE001ULL;
+  if (VmxSanitizeLegacyPdptBuffer (T, FALSE, &Cleared)) {
+    KAT_FAIL (VMX_PDPT_PREDICATE, "%a: XD entry accepted with NXE=0", "xd0");
+    return;
+  }
+  Cleared = 0;
+  if (!VmxSanitizeLegacyPdptBuffer (T, TRUE, &Cleared) ||
+      (T[0] != 0x80000000001AE001ULL)) {
+    KAT_FAIL (VMX_PDPT_PREDICATE,
+              "%a: XD entry rejected with NXE=1 or XD lost (e0=0x%lx)",
+              "xd1", T[0]);
+    return;
+  }
+
+  //
+  // (7) A page-directory pointer in the PCI/LAPIC MMIO hole is not RAM and
+  // cannot be a page table: reject.
+  //
+  T[0] = 0x00000000FEE00001ULL;           // LAPIC base
+  if (VmxSanitizeLegacyPdptBuffer (T, TRUE, &Cleared)) {
+    KAT_FAIL (VMX_PDPT_PREDICATE, "%a: MMIO pointer was accepted", "mmio");
+    return;
+  }
+
+  KAT_PASS (VMX_PDPT_PREDICATE);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -5043,6 +5250,7 @@ EmulatorKAT (
   KatXsaveXrstorReserved ();
   KatXsaveXrstorXstateBv ();
   KatXsaveXrstorMxcsr ();
+  KatXsaveMxcsrReserved ();
   KatXsaveXrstorPartialXmm ();
   KatDecodeRedundantPrefixes ();
   KatDecodeOverlongRejected ();
@@ -5107,6 +5315,7 @@ EmulatorKAT (
   KatSse41PextrwC5Mem ();
   KatSse41FpXm ();
   KatSse41PinsrqPextrq ();
+  KatVmxPdptPredicate ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",
