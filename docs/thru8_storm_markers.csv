@@ -1,0 +1,68 @@
+# host_ms	marker
+20084.95	[Sse42Hv] S3 REFUSED: 2 vCPUs and PcdSse42HvS3TestArm = FALSE - a multi-vCPU S3 resume is unvalidated and can lose every AP, so S3 stays disarmed, \_S3 is removed and S3-typed SLP_EN writes are dropped.  Set PcdSse42HvS3TestArm only on a test build; see d[THRU] CALSTART bench=1 count=20000 fetch=Success data=Success emu=Success
+20091.31	[THRU] C0 null0
+20091.32	[THRU] c0
+20091.33	[THRU] C1 null1
+20091.34	[THRU] c1
+20100.41	[THRU] C2 tsc
+20320.55	[THRU] c2
+20320.6	[THRU] C3 cpuid1
+20415.27	[THRU] c3
+20415.33	[THRU] C4 cpuid0b
+20510	[THRU] c4
+20510.02	[THRU] C5 rdmsr_gs
+20619.74	[THRU] c5
+20619.77	[THRU] C6 vmread
+20666.12	[THRU] c6
+20682.27	[THRU] C7 vmwrite
+20728.98	[THRU] c7
+20729.01	[THRU] C8 vmxread
+21166.13	[THRU] c8
+21166.16	[THRU] C9 vmxwrite
+21573.91	[THRU] c9
+21573.96	[THRU] C10 cpuindex
+21889.3	[THRU] c10
+21889.33	[THRU] C11 gueststate
+22122.06	[THRU] c11
+22122.08	[THRU] C12 fxsave
+22200.09	[THRU] c12
+22216.15	[THRU] C13 fxrestore
+22293.9	[THRU] c13
+22293.93	[THRU] C14 emustream
+24528.45	[THRU] c14
+24528.49	[THRU] C15 fetch
+26055.7	[THRU] c15
+26055.72	[THRU] C16 dataread
+27536.43	[THRU] c16
+27552.04	[THRU] CALEND sink=0xB5DC0E105C419
+27583.56	[THRU] STORMSTART count=20000 mode=reg phases=13 pool=0x3FB4B000 copy=0x3ED1D280
+27583.6	[THRU] P0 null
+27583.62	[THRU] D0 t=44
+27583.63	[THRU] P1 base
+33102.87	[THRU] D1 t=808686573
+33118.86	[THRU] BASE exits=20660 tsc=808686573 ticksperexit=39142
+33166.13	[THRU] OPS cpuindex=1405380 gueststate=411249 cpuid=2 rdmsr=0 vmread=465616 vmwrite=144686 exits=20660 fetch=20000 data=0 paging=20000 decode=20000 exec=20000 pcmp=20000 fxsave=20660 fxrestore=20660
+33274.38	[THRU] SECT dispatch=702471601 dentry=8181566 fsave=4627840 frest=4627840 reason=127430343 miscpre=3398785 handler=329046923 brkbeg=40069792 brkend=91356816 entryinfo=16331525 prepare=14379360 writeback=20502938 tail=12230720 udpre=11040000 emulator=204889792 udpost=23029792 emufetch=93360000 emudecode=20289792 emu exec=75010208 emupaging=0 xfetch=66110208 xdata=0
+33274.4	[THRU] P2 nobrk
+36846.86	[THRU] D2 t=478968012
+36862.29	[THRU] P3 noflt
+40860.84	[THRU] D3 t=553593539
+40876.08	[THRU] P4 nofpu
+44856.46	[THRU] D4 t=553034767
+44856.49	[THRU] P5 noeif
+48884.8	[THRU] D5 t=551531072
+48884.83	[THRU] P6 nopre
+52839.87	[THRU] D6 t=547237375
+52839.9	[THRU] P7 nowbc
+56881.24	[THRU] D7 t=559358619
+56897.48	[THRU] P8 nosmp
+60906.79	[THRU] D8 t=556541102
+60906.83	[THRU] P9 nbflt
+64377.73	[THRU] D9 t=466882103
+64377.75	[THRU] P10 mem
+69631.9	[THRU] D10 t=762727045
+69631.93	[THRU] P11 slowix
+75935.08	[THRU] D11 t=909301185
+75950.81	[THRU] P12 base2
+80032.32	[THRU] D12 t=563486403
+80048.51	[THRU] STORMDONE tsc=7311347839
