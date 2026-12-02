@@ -58,7 +58,9 @@
     0x34 UINT32 Sequence    committed message counter
     0x38 UINT64 Committed   committed message counter (wider copy)
     0x40 UINT32 LastDropLen payload size of the last dropped message
-    0x44 UINT32 Reserved
+    0x44 UINT32 Generation  incremented on every Arm (guest re-arm/reboot);
+                            the host uses it to restart its cursor without
+                            mistaking the reset for a corrupt record
 
   Record at data + (cursor & (DataSize - 1)):
     0x00 UINT32 TotalLen   16-byte header + payload, rounded up to 4
@@ -68,6 +70,13 @@
                            for a wrap/pad record.  A reader that does not see
                            the magic must not consume the record.
     payload bytes, zero padding to the 4-byte alignment
+
+  Before a reservation is published (Head advanced), the producer CLEARS the
+  record's Commit word.  Without that, a reader at the reservation offset can
+  see a stale "CMMT" left by the previous lap around the ring - the bytes are
+  new space but the old record was committed - and consume garbage, advancing
+  its cursor past the producer.  Clearing the commit first makes the
+  reservation visible as "uncommitted" from the instant its space is claimed.
 
   Overflow policy: the producer never spins on a full ring and never waits on
   the host.  If a message does not fit it is DROPPED and counted in Dropped /

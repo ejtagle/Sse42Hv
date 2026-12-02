@@ -320,15 +320,22 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   # product.  The driver also falls back to serial (and says so) when the
   # fixed block cannot be reserved.
   #
-  # PcdSse42HvDebugRingBase is the fixed guest-physical address of the block
-  # (page aligned, reserved EfiReservedMemoryType at driver entry so the OS
-  # keeps out of it); PcdSse42HvDebugRingSize is 0x1000 header page plus a
+  # PcdSse42HvDebugRingBase is the PREFERRED guest-physical address of the
+  # block (page aligned); 0 means "anywhere".  It is only a hint: the driver
+  # reserves the block itself (this address, then a short list of likely-free
+  # addresses, then AllocateAnyPages) because a fixed address is not reliably
+  # free on every firmware - on the Clover rig 0x3FF00000 is outside the
+  # usable memory map.  The driver publishes the real {base,size} to the host
+  # once on Bochs-only ports 0x4E0..0x4EC, which is how the hook learns where
+  # to drain.  PcdSse42HvDebugRingSize is 0x1000 header page plus a
   # power-of-two data area, so 0x11000 = 4 KiB header + 64 KiB ring.
   #
-  # The matching host side is BX_LOG_RING=<hex base>,<hex size>,<output> on a
-  # Bochs built from edkenv/Bochs/bochs with the iodev/keyboard.cc hook;
+  # The matching host side is BX_LOG_RING=<output-file> on a Bochs built from
+  # edkenv/Bochs/bochs with the iodev/keyboard.cc hook;
   # tools/build_bochs_ring.ps1 builds it and bochstest/par/run_par.ps1 derives
-  # the output path from -Tag.
+  # the output path from -Tag.  The legacy fixed form
+  # BX_LOG_RING=<hex base>,<hex size>,<file> is still accepted by the hook but
+  # the driver's announcement overrides it.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugTransport|0|UINT8|0x00000020
 

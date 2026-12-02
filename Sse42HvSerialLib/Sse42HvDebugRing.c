@@ -52,7 +52,7 @@ typedef struct {
   UINT32  Sequence;
   UINT64  Committed;
   UINT32  LastDropLen;
-  UINT32  Reserved1;
+  UINT32  Generation;
 } SSE42HV_DEBUG_RING;
 
 typedef struct {
@@ -179,6 +179,7 @@ Sse42HvDebugRingArm (
 {
   volatile SSE42HV_DEBUG_RING  *Ring;
   UINTN                         DataSize;
+  UINT32                        Generation;
 
   Sse42HvDebugRingDisarm ();
 
@@ -187,6 +188,23 @@ Sse42HvDebugRingArm (
   }
 
   Ring = (volatile SSE42HV_DEBUG_RING *)(UINTN)Base;
+
+  //
+  // Preserve the generation counter across a re-arm: RAM survives a warm
+  // reset, so after a guest reboot the header still holds the previous value.
+  // The host uses the jump to restart its consumer cursor instead of
+  // misreading a freshly-zeroed ring as a corrupt record.
+  //
+  Generation = 0;
+  if ((Ring->Magic == SSE42HV_DEBUG_RING_MAGIC) &&
+      (Ring->Version == SSE42HV_DEBUG_RING_VERSION))
+  {
+    Generation = Ring->Generation;
+  }
+  if (Generation == 0xFFFFFFFFu) {
+    Generation = 0;
+  }
+
   ZeroMem ((VOID *)(UINTN)Base, Size);
 
   Ring->Version      = SSE42HV_DEBUG_RING_VERSION;
@@ -201,7 +219,7 @@ Sse42HvDebugRingArm (
   Ring->Sequence     = 0;
   Ring->Committed    = 0;
   Ring->LastDropLen  = 0;
-  Ring->Reserved1    = 0;
+  Ring->Generation   = Generation + 1;
 
   //
   // Magic and READY are published last: the host hook must never look at the
@@ -387,6 +405,22 @@ Sse42HvDebugRingWrite (
     CountDrop (Length);
     return Length;
   }
+
+  //
+  // Invalidate the commit words of the records we are about to reserve BEFORE
+  // publishing the new Head.  Without this, a reader that reaches this offset
+  // between the Head store and the payload write sees the *previous lap's*
+  // committed record (the bytes are old, not yet overwritten) and consumes it:
+  // it then advances its cursor past our Head, and the producer's free-space
+  // check (Head - Tail, unsigned) underflows and stops logging for good.
+  // Measured on the WinPE rig as "[bx ring: unresynchronisable record ...
+  // 2396 bytes lost" followed by a wedged ring.
+  //
+  if (Pad != 0) {
+    ((volatile SSE42HV_DEBUG_RECORD *)(mRingData + Offset))->Commit = 0;
+  }
+  ((volatile SSE42HV_DEBUG_RECORD *)(mRingData + (Offset + Pad)))->Commit = 0;
+  MemoryFence ();
 
   Ring->Head = Head + Total;
 

@@ -84,10 +84,12 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugTransport|0
 
   #
-  # Fixed physical block for the ring: 0x1000 header page + 0x10000 data
-  # (power of two).  Placed below the top of low RAM on the 1 GiB rigs and
-  # reserved EfiReservedMemoryType at driver entry.  Only meaningful when
-  # PcdSse42HvDebugTransport == 1.
+  # Preferred physical block for the ring: 0x1000 header page + 0x10000 data
+  # (power of two).  This is a HINT, not a requirement: the driver reserves the
+  # block itself (this address, then a short candidate list, then anywhere) as
+  # EfiReservedMemoryType and announces the real address to the Bochs hook on
+  # ports 0x4E0..0x4EC.  0 = let the driver choose immediately.  Only
+  # meaningful when PcdSse42HvDebugTransport == 1.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingBase|0
 
