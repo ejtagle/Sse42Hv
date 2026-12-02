@@ -68,15 +68,15 @@ Ablations inside `benchdiag`: GPR bracket 27.0 us (`nobrk`), flight recorder
 retained), entry-info 2.4 (`noeif`, retained), write-back check <1 (`nowbc`),
 data-operand walk +72.2 (`mem`), pre-optimisation CPU index +124.2 (`slowix`).
 
-## 4. Levers: rigs - pool `pool_20261202_150705`, 3 workers
+## 4. Levers: rigs - final images (pcmpxstr hoist), pool `pool_20261202_160044`, 3 workers
 
 | tag | rig | result |
 |---|---|---|
-| `v37r2_kat` | OVMF 2-CPU, diag | **GREEN**: KAT **126/0**, v36 decoder KAT **12/12**, AP-HLT-park 6/6, EFER 6/6, `/init`; ctrls readback `0x1601E37A` -> **INVLPG bit9=1**, `fetch cache: ENABLED` |
-| `v37r2_ovmf` | OVMF 2-CPU, lin | **GREEN**: 2 CPUs, `/init` 13.5 s guest |
-| `v37r2_x2` | OVMF 2-CPU, x2APIC | **GREEN**: x2APIC profile, `/init` |
-| `v37r2_clov` | Clover 2-CPU, s3test | **GREEN**: **2 CPUs** (`smp: Brought up 1 node, 2 CPUs`), KAT 126/0, 0 VM-entry failures; `the HOST_RSP fast CPU index is DISABLED on this platform` (self-start gate), cache ENABLED |
-| `v37r2_s3c1` | Clover 1-CPU S3 | **GREEN**: `S3INIT: WAKE-OK`, KAT 126/0, 164,000 exits |
+| `v37r3_kat` | OVMF 2-CPU, diag | **GREEN**: KAT **126/0**, v36 decoder KAT **12/12**, AP-HLT-park 6/6, EFER 6/6, `/init`; ctrls readback `0x1601E37A` -> **INVLPG bit9=1**, `fetch cache: ENABLED` |
+| `v37r3_ovmf` | OVMF 2-CPU, lin | **GREEN**: 2 CPUs, `/init` 12.8 s guest |
+| `v37r3_x2` | OVMF 2-CPU, x2APIC | **GREEN**: x2APIC profile, `/init` |
+| `v37r3_clov` | Clover 2-CPU, s3test | **GREEN**: **2 CPUs** (`smp: Brought up 1 node, 2 CPUs`), KAT 126/0, 0 VM-entry failures; `the HOST_RSP fast CPU index is DISABLED on this platform` (self-start gate), cache ENABLED |
+| `v37r3_s3c1` | Clover 1-CPU S3 | **GREEN**: `S3INIT: WAKE-OK`, KAT 126/0, 164,000 exits |
 
 KAT 126/0 and the v36 decoder KAT 12/12 unchanged; the differential suites were
 not touched (the emulator's decode/execute model is unchanged - the cache only
@@ -129,3 +129,20 @@ the keys were dropped; the isolated `v37F1` arm (1 worker, keys only after the
 shell) is the run that re-captures it on the final image.
 
 
+
+## 6. The final image: isolated Windows arm (`v37F1`, 1 worker)
+
+Deliberately uncontended, because the screenshot needs the shell before the
+budget: **shell at ~1027 s**, cmd prompt from 1114 s, keys injected only after
+the prompt (the pre-prompt flood is what the emulated i8042 drops).
+
+| quantity | value |
+|---|---|
+| wall / exit | 1500 s budget, bochs killed at budget (`exit=-1`), run_par exit 0 |
+| shell | **yes**, `X:\windows\system32\cmd.exe` |
+| NUMBER_OF_PROCESSORS | **2**, ten times in the final screenshot |
+| CPU1 triple fault | **0** |
+| VM-entry failures / resets | 0 / 0 |
+| media | `55FD134B...84AD`, unchanged before/after |
+| image | `Sse42HvDxe_v37prod.efi` `B226C499...` / `lb_v37_win.bin` `FED27A53...` |
+| EBS accounting | `total=84521 r0=14694 r10=28847 r14=7577 r28=14235 r31=19165 fetchcache=on hit=14490 miss=204 flush=13310` |
