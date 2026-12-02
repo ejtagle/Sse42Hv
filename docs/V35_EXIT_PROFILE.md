@@ -98,12 +98,12 @@ of the same storm on the same image, except the last row which is the remainder.
 | CPU-index + guest-state resolution (88 calls/exit) | **~4** (was 130.6) | 2% | ablation `slowix` vs `base2`: 111.1 us |
 | GPR-bracket diagnostic (8 VMREAD + 16 GPR copies) | **25.5** | 12.5% | ablation `nobrk` |
 | `VmxPrepareGuestEntryMode` (EFI/VMREAD/VMWRITE pass) | **6.3** | 3.1% | ablation `nopre` |
-| flight recorder | **5.1** | 2.5% | ablation `noflt` |
+| flight recorder | **4.2** | 2.0% | ablation `noflt` |
 | FPU snapshot save + restore | **5.1** | 2.5% | ablation `nofpu` |
 | rip sampler (16-slot scan) | **3.6** | 1.8% | ablation `nosmp` |
 | entry-interrupt-info read/clear | **2.7** | 1.3% | ablation `noeif` |
 | write-back sampled VMCS reads | **2.0** | 1.0% | ablation `nowbc` |
-| remainder: instruction-fetch walk (~30.5 isolated), decode+execute (~44.7 isolated), trampoline + VMX transition, ordinary handler code (~28,000 emulated instructions at ~7 ns) | **149.7** | 73.4% | total minus the above |
+| remainder: instruction-fetch walk (~30.5 isolated), decode+execute (~44.7 isolated), trampoline + VMX transition, ordinary handler code (~28,000 emulated instructions at ~7 ns) | **150.8** | 73.9% | total minus the above |
 | **total** | **204.1** | 100% | storm `base2` |
 
 The memory-form storm prices the data path directly: the same instruction with
@@ -187,8 +187,8 @@ silently:
    and never changes it, so it can be compiled out of a shipped image (a PCD,
    default FALSE, kept TRUE for diagnostic builds).  Not done this round to
    avoid a late change before the Windows arms.
-4. **`VmxPrepareGuestEntryMode` 6.3 us + flight recorder 5.1 + FPU 5.1 +
-   sampler 3.6 + entry-info 2.7 + write-back check 2.0 = 24.8 us/exit (12%)** of
+4. **`VmxPrepareGuestEntryMode` 6.3 us + flight recorder 4.2 + FPU 5.1 +
+   sampler 3.6 + entry-info 2.7 + write-back check 2.0 = 23.9 us/exit (11.7%)** of
    small, individually-justified per-exit work; each is a candidate for
    "only when the state it guards can change".
 5. **INVLPG exiting** (audit item): **measured, and the audit claim is wrong on
