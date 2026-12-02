@@ -2919,6 +2919,15 @@ Sse42HvDxeEntry (
   }
 
   //
+  // v37: the instruction-fetch translation cache starts empty and DISABLED.
+  // VmxSetupVmcsControls enables it only if the processor accepts INVLPG
+  // exiting (so the invalidation set is complete); see FetchCache.h.  Clearing
+  // it here also clears the statistics, so the exit-summary numbers describe
+  // this boot.
+  //
+  VmxFetchCacheInit ();
+
+  //
   // V34 (audit 2.1): AP lifecycle KAT.  Pins the "an OS-owned AP is never
   // parked" decision table that keeps a `cli; hlt` on a launched AP from making
   // the CPU disappear (see VmxApHltParkToWaitForSipi / VmxDisarmApHltWatch).

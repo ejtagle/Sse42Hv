@@ -192,11 +192,21 @@ PcmpxstrAggregate (
         // either side clears the pair, so a B element past the end of its
         // string can never match.
         //
-        for (i = 0; (i < Num) && (i < LenA) && (j < LenB); i++) {
-          if (PcmpxstrElement (A, i, Width, Signed) ==
-              PcmpxstrElement (B, j, Width, Signed)) {
-            Match = TRUE;
-            break;
+        // v37: B[j] is loop-invariant, so it is widened ONCE per j instead of
+        // once per candidate A element.  This is the aggregate the SSE4.2
+        // string routines actually run (equal-any/equal-each for strcmp-like
+        // scans), and the inner scan already breaks on the first match - the
+        // remaining redundancy was re-reading the same B element for every A
+        // element.  Same comparison, same result, fewer emulated instructions.
+        //
+        if (j < LenB) {
+          INT32  BValue = PcmpxstrElement (B, j, Width, Signed);
+
+          for (i = 0; (i < Num) && (i < LenA); i++) {
+            if (PcmpxstrElement (A, i, Width, Signed) == BValue) {
+              Match = TRUE;
+              break;
+            }
           }
         }
         break;
@@ -206,19 +216,21 @@ PcmpxstrAggregate (
         // A holds [low, high] pairs; bit j is set if B[j] falls inside any of
         // them.  Both bounds must be valid, which is what the i+1 test adds.
         //
+        // v37: B[j] is widened once per j (it does not depend on the pair).
+        //
         if (j < LenB) {
+          INT32  BValue = PcmpxstrElement (B, j, Width, Signed);
+
           for (i = 0; i + 1 < Num; i += 2) {
             INT32  Low;
             INT32  High;
-            INT32  Value;
 
             if (i + 1 >= LenA) {
               break;
             }
             Low   = PcmpxstrElement (A, i, Width, Signed);
             High  = PcmpxstrElement (A, i + 1, Width, Signed);
-            Value = PcmpxstrElement (B, j, Width, Signed);
-            if ((Value >= Low) && (Value <= High)) {
+            if ((BValue >= Low) && (BValue <= High)) {
               Match = TRUE;
               break;
             }

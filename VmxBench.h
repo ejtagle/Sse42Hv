@@ -58,6 +58,13 @@
 // only difference is the resolver.
 //
 #define VMX_BENCH_FORCE_SLOW_INDEX 0x0080u
+//
+// Bypass the instruction-fetch translation cache for one storm phase.  The
+// phase is adjacent to the base phase, so (nocache - base) is exactly the
+// cache's saving in the same run, on the same image, at the same guest state.
+// It is a *bypass*, not a flush: the entries stay valid, the fetch just walks.
+//
+#define VMX_BENCH_SKIP_FETCH       0x0100u
 
 //
 // Primitive counters.  One increment per occurrence on the hot path.

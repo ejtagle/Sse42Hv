@@ -19,6 +19,13 @@
 #include "VmxBench.h"
 
 //
+// Instruction-fetch translation cache (FetchCache.c): the emulator's TLB.  The
+// invalidation contract that makes it safe is documented in FetchCache.h; the
+// cache is enabled only when the processor accepted INVLPG exiting.
+//
+#include "FetchCache.h"
+
+//
 // #UD exit batching (V38).  After a #UD instruction has been emulated, the
 // exit handler may emulate the instruction at the updated RIP in place when
 // that instruction would also #UD, instead of returning to the guest and

@@ -279,6 +279,15 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvExitStats|FALSE
   gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace|FALSE
 
+  #
+  # V37: per-exit diagnostics, FALSE in the shipped image (see the DEC).  The
+  # diagnostic profiles set these TRUE; the GPR bracket is 25.5 us/exit and the
+  # flight recorder + rip sampler + write-back check 9.8 us/exit on the measured
+  # emulated-PCMPISTRI exit, and none of it changes guest state.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvGprBracket|FALSE
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitDiag|FALSE
+
   # TEST ONLY: lock the x2APIC-only platform at driver entry (see the DEC).
   gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|FALSE
 
