@@ -164,3 +164,55 @@ The two `base2` numbers also show the cache is not free when it is measured
 next to its own ablation: 217.6 (bypassed) vs 201.6 (on) is a 7.4% step, and the
 same 185.5 vs 172.3 in the shipped image.
 
+## 5. Two further asks: A/D bits and PCMPxSTRx
+
+### 5.1 A/D updates were already conditional
+
+The requested "read-then-conditional-write" is already the implementation:
+`GuestMemory.c:95` returns success without an atomic when the entry already has
+the bits (`if ((*Entry & Bits) == Bits) return EFI_SUCCESS;`), and it is the only
+call site of the atomic OR (the walker's `UpdateEntryBits`; the preflight walk
+for writes runs with `UpdateAd = FALSE` and does no update at all).  So the
+common case - a page whose A bit is already set - takes no locked RMW, and the
+same holds for D on a second write.  Nothing was changed; measuring the data
+walk (`mem` phase, +72.2 us for one extra walk) puts the cost in the four
+page-table reads and the permission checks, not in the A/D update.
+
+### 5.2 PCMPxSTRx: the early exit was already there; the redundant B read was not
+
+`PcmpxstrAggregate` already breaks its inner scan on the first match
+(`EQUAL_ANY`, `RANGES`) and on the first mismatch (`EQUAL_ORDERED`), so the
+"first match in 1-3 positions" case was already cheap.  The remaining
+redundancy was that the *B* element was widened again for every candidate A
+element (`PcmpxstrElement (B, j, ...)` inside the i-loop): loop-invariant work
+repeated up to LenA times per position.  It is now widened once per position in
+`EQUAL_ANY` and `RANGES` - same comparison, same result, fewer emulated
+instructions.
+
+Validated with the differential harness against the Bochs oracle, before and
+after, on the same vector set:
+
+| build | vectors | divergent | RESULT |
+|---|---|---|---|
+| `7fc0bf2` (before, `tmp\pcmpxstr_base.exe`) | 16,384 + 8,192 mode16 | 0 | PASS |
+| with the hoist (`tmp\pcmpxstr_diff_new.exe`) | 16,384 + 8,192 mode16 | 0 | PASS |
+
+The boot KAT (whose PCMPxSTRx rows are generated from the same model) is re-run
+on the rebuilt image, together with the five rigs.
+
+### 5.3 What this means on hardware, separately from Bochs
+
+The microseconds above are Bochs's cost profile (one emulated instruction ~7 ns),
+so they are *not* a hardware prediction.  What carries over is the real work
+removed:
+
+* the fetch cache removes a 3-4 level software page walk (and its 6 VMREADs) per
+  emulated instruction - on hardware that walk is tens of cycles, not 30 us;
+* the PCD-gated diagnostics remove 8 VMREADs + 16 GPR copies per exception exit;
+* the PCMPxSTRx hoist removes up to 15 element widenings per position per
+  emulated instruction.
+
+None of them changes emulated results (differential PASS, KAT 126/0), which is
+why they are free wins rather than trade-offs.
+
+
