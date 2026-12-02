@@ -112,19 +112,28 @@
   #   BIT2 = DEBUG_PROPERTY_DEBUG_CODE_ENABLED
   #   BIT3 = DEBUG_PROPERTY_CLEAR_MEMORY_ENABLED
   #
-  # V34 (second audit): BIT0 is DISABLED for the shipped image (0x7 -> 0x4).
-  # Library ASSERT()s are compiled into a RELEASE CLANGPDB build on this tree
+  # V34 (second audit): BIT0 is DISABLED for the shipped image.  Library
+  # ASSERT()s are compiled into a RELEASE CLANGPDB build on this tree
   # (measured: "ASSERT [" is present in Sse42HvDxe_v33prod.efi), and
   # BaseDebugLibSerialPort's DebugAssert ends in CpuDeadLoop().  An ASSERT
   # reached from VmxExitDispatch therefore stops a vCPU - or the BSP - inside
   # VMX root with interrupts disabled and no output the guest can ever report:
   # "a CPU silently disappeared", the exact symptom class this release is
-  # chasing.  With BIT0 clear DebugAssert returns immediately; DEBUG prints
-  # (BIT1) and DEBUG_CODE blocks (BIT2) are unchanged.  Diagnostic builds that
-  # WANT assert-and-stop set 0x7 explicitly (tools\build_v34.ps1 -Profile diag
-  # does), so the debug value is not lost - it is just not shipping.
+  # chasing.  With BIT0 clear DebugAssert returns immediately.
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x4
+  # V35 CORRECTION: the v34 value was 0x4, which also clears BIT1
+  # (DEBUG_PRINT_ENABLED) - MdePkg's DebugLib.h defines ASSERT=0x01,
+  # PRINT=0x02, CODE=0x04 and compiles DEBUG() as
+  # "if (DebugPrintEnabled ()) _DEBUGLIB_DEBUG (...)".  0x4 therefore silenced
+  # EVERY DEBUG() line in the prod/lin/x2 images: measured on the same rig, the
+  # 0x4 build prints nothing on COM2 while the 0x7 build prints 126 KAT lines,
+  # so v34's "no AP parked / no triple fault in the Windows arms" was taken on
+  # a build that could not print them.  0x6 keeps print + code with ASSERT off;
+  # diagnostic builds that WANT assert-and-stop set 0x7 explicitly
+  # (tools\build_v34.ps1 -Profile diag does), so the debug value is not lost -
+  # it is just not shipping.
+  #
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x6
   #
   # DebugPrintErrorLevel: include INFO (0x40) so the KAT PASS messages
   # appear on serial; DEBUG_ERROR (0x80000000) is always on.  Without
