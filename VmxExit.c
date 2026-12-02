@@ -6501,7 +6501,8 @@ HandleInit (
       //
       // V34 (audit 2.5): publish the pre-launch state BEFORE the state-machine
       // transition, and make the transition a compare-exchange.  The SIPI
-      // sender does CAS(ApState 1 -> 2) and then reads ApLastSipiVector; if the
+      // sender does CAS(ApState 1 -> 2) and the target then reads
+      // ApLastSipiVector (which the sender publishes before its CAS); if the
       // 3 -> 1 re-park were a plain store that became visible first, the sender
       // could claim the launch while WaitForSipi/SipiVector still held the old
       // values, and the kick would launch the CPU with a stale (zero) vector -
