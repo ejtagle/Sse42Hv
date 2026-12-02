@@ -25,6 +25,24 @@
     offset 0x1000 data area, DataSize bytes, DataSize is a power of two.
                   Total reservation = 0x1000 + DataSize.
 
+  Announcing the ring to the host.  The guest reserves the block itself (fixed
+  PCD hint first, a short list of likely-free addresses next, then any page),
+  so it - not the runner - knows the physical address.  It publishes
+  {base, size} once over Bochs-only I/O ports and the host hook starts
+  draining there:
+
+    0x4E0..0x4E7  base, LSB first
+    0x4E8..0x4EB  size, LSB first
+    0x4EC         commit, 0x52 ('R'); the host validates base/size on this write
+
+  This is a one-time announcement, not a per-message channel: on real
+  hardware the ports are simply unassigned (and ring mode is not selected
+  there anyway).  It exists because a fixed physical address is not reliably
+  free on every firmware: on the Clover rig 0x3FF00000 is outside the usable
+  memory map, which is exactly how a "fixed address" design turns into a
+  silent no-op.  PcdSse42HvDebugRingBase is therefore a PREFERENCE: 0 means
+  "anywhere", and the host learns the real address from the announcement.
+
   Header:
     0x00 UINT32 Magic       0x53524C47 ("SRLG" in memory)
     0x04 UINT32 Version     1
@@ -138,6 +156,35 @@ Sse42HvDebugRingAttach (
 BOOLEAN
 EFIAPI
 Sse42HvDebugRingActive (
+  VOID
+  );
+
+/**
+  Physical address and size of the armed ring (0 when not armed).  The driver
+  entry point uses these to probe for a ring left behind by an earlier entry
+  (S3 resume) before allocating a new block.
+**/
+EFI_PHYSICAL_ADDRESS
+EFIAPI
+Sse42HvDebugRingBase (
+  VOID
+  );
+
+UINTN
+EFIAPI
+Sse42HvDebugRingSize (
+  VOID
+  );
+
+/**
+  Publish the armed ring's {base, size} to the host on the announce ports
+  (0x4E0..0x4EC).  One-time, no per-message cost; a no-op unless the ring is
+  armed.  On real hardware the writes land on unassigned ports and are
+  ignored - ring mode is a rig-only configuration anyway.
+**/
+VOID
+EFIAPI
+Sse42HvDebugRingAnnounce (
   VOID
   );
 

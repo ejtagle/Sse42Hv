@@ -21,9 +21,20 @@
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/IoLib.h>
 #include <Library/SynchronizationLib.h>
 
 #include "Sse42HvDebugTransport.h"
+
+//
+// One-time host announcement ports (Bochs BX_LOG_RING hook, see keyboard.cc).
+// 0x4FA..0x4FD are already used for the S3 wake vector and 0x4F0..0x4F9 for
+// the loader, so this range is free.
+//
+#define RING_ANNOUNCE_BASE_PORT  0x4E0u
+#define RING_ANNOUNCE_SIZE_PORT  0x4E8u
+#define RING_ANNOUNCE_ACK_PORT   0x4ECu
+#define RING_ANNOUNCE_ACK        0x52u   // 'R'
 
 #pragma pack(1)
 typedef struct {
@@ -63,6 +74,8 @@ STATIC volatile SSE42HV_DEBUG_RING  *mRing = NULL;
 STATIC UINT8                        *mRingData = NULL;
 STATIC UINT32                        mRingDataMask = 0;
 STATIC volatile BOOLEAN               mRingReady = FALSE;
+STATIC EFI_PHYSICAL_ADDRESS          mRingBase = 0;
+STATIC UINTN                         mRingSize = 0;
 
 STATIC
 BOOLEAN
@@ -152,6 +165,8 @@ RingBind (
   mRingData     = (UINT8 *)(UINTN)Ring + SSE42HV_DEBUG_RING_HEADER_SIZE;
   mRingDataMask = (UINT32)(DataSize - 1);
   mRing         = Ring;
+  mRingBase     = (EFI_PHYSICAL_ADDRESS)(UINTN)Ring;
+  mRingSize     = DataSize + SSE42HV_DEBUG_RING_HEADER_SIZE;
   mRingReady    = TRUE;
 }
 
@@ -250,6 +265,8 @@ Sse42HvDebugRingDisarm (
   mRing         = NULL;
   mRingData     = NULL;
   mRingDataMask = 0;
+  mRingBase     = 0;
+  mRingSize     = 0;
 }
 
 BOOLEAN
@@ -259,6 +276,51 @@ Sse42HvDebugRingActive (
   )
 {
   return mRingReady;
+}
+
+EFI_PHYSICAL_ADDRESS
+EFIAPI
+Sse42HvDebugRingBase (
+  VOID
+  )
+{
+  return mRingBase;
+}
+
+UINTN
+EFIAPI
+Sse42HvDebugRingSize (
+  VOID
+  )
+{
+  return mRingSize;
+}
+
+VOID
+EFIAPI
+Sse42HvDebugRingAnnounce (
+  VOID
+  )
+{
+  UINTN  Index;
+
+  if (!mRingReady || (mRingBase == 0)) {
+    return;
+  }
+
+  //
+  // base first, then size, then the commit byte: the host only adopts the
+  // geometry when it sees a valid base/size on the commit write.
+  //
+  for (Index = 0; Index < 8; Index++) {
+    IoWrite8 ((UINT16)(RING_ANNOUNCE_BASE_PORT + Index), (UINT8)(mRingBase >> (Index * 8)));
+  }
+
+  for (Index = 0; Index < 4; Index++) {
+    IoWrite8 ((UINT16)(RING_ANNOUNCE_SIZE_PORT + Index), (UINT8)(mRingSize >> (Index * 8)));
+  }
+
+  IoWrite8 ((UINT16)RING_ANNOUNCE_ACK_PORT, RING_ANNOUNCE_ACK);
 }
 
 UINTN

@@ -2652,53 +2652,111 @@ Sse42HvDxeEntry (
   // a build whose ring nobody can drain must not swallow its own log.
   //
   if (PcdGet8 (PcdSse42HvDebugTransport) == SSE42HV_DEBUG_TRANSPORT_RING) {
+    //
+    // Candidate addresses tried in order.  A fixed PCD address alone is not
+    // enough: on the Clover rig 0x3FF00000 is outside the usable memory map,
+    // so the reservation fails there.  The ring may therefore land at any of
+    // these; the host learns the real address from the announce ports, and
+    // the driver re-attaches whatever it finds (S3 resume) before allocating.
+    //
+    STATIC CONST EFI_PHYSICAL_ADDRESS  Hints[] = {
+      0x3FF00000, 0x3FE00000, 0x3FC00000, 0x3F800000,
+      0x3F400000, 0x3F000000, 0x3E800000, 0x3E000000
+    };
     EFI_PHYSICAL_ADDRESS  RingAddress;
-    EFI_PHYSICAL_ADDRESS  RingRequested;
+    EFI_PHYSICAL_ADDRESS  RingHint;
     UINTN                 RingSize;
+    UINTN                 Hint;
     EFI_STATUS            RingStatus;
-    BOOLEAN               RingReused;
+    BOOLEAN               RingReady;
 
-    RingRequested = (EFI_PHYSICAL_ADDRESS)PcdGet64 (PcdSse42HvDebugRingBase);
-    RingAddress   = RingRequested;
-    RingSize      = (UINTN)PcdGet32 (PcdSse42HvDebugRingSize);
-    RingStatus    = EFI_INVALID_PARAMETER;
-    RingReused    = FALSE;
+    RingSize   = (UINTN)PcdGet32 (PcdSse42HvDebugRingSize);
+    RingHint   = (EFI_PHYSICAL_ADDRESS)PcdGet64 (PcdSse42HvDebugRingBase);
+    RingStatus = EFI_INVALID_PARAMETER;
+    RingReady  = FALSE;
+    RingAddress = 0;
 
-    if ((RingRequested != 0) && (RingSize >= (2 * SIZE_4KB))) {
-      if (*(volatile UINT32 *)(UINTN)RingRequested == SSE42HV_DEBUG_RING_MAGIC) {
-        //
-        // The driver entry point ran before (S3 resume): the block is already
-        // reserved and carries a live ring.  Re-attach without resetting it,
-        // so the host sees one continuous stream across the suspend.
-        //
-        if (Sse42HvDebugRingAttach (RingRequested, RingSize)) {
-          RingStatus = EFI_SUCCESS;
-          RingReused = TRUE;
-        }
+    if ((RingSize < (2 * SIZE_4KB)) ||
+        (((RingSize - SIZE_4KB) & (RingSize - SIZE_4KB - 1)) != 0)) {
+      RingStatus = EFI_INVALID_PARAMETER;
+    } else {
+      //
+      // 1) S3 resume: the entry point can run again while the reserved block
+      //    still holds the pre-suspend log.  The PCD hint is the only address
+      //    this boot's reservation could have used when a hint was given;
+      //    re-attach it WITHOUT resetting the cursors, so the host sees one
+      //    continuous stream across the suspend.  (Do NOT probe every
+      //    candidate: an arbitrary physical read can hit unmapped memory.)
+      //
+      if ((RingHint != 0) &&
+          (*(volatile UINT32 *)(UINTN)RingHint == SSE42HV_DEBUG_RING_MAGIC) &&
+          Sse42HvDebugRingAttach (RingHint, RingSize)) {
+        RingReady   = TRUE;
+        RingAddress = RingHint;
+        RingStatus  = EFI_SUCCESS;
       }
 
-      if (!RingReused) {
-        RingStatus = gBS->AllocatePages (
-                            AllocateAddress,
-                            EfiReservedMemoryType,
-                            EFI_SIZE_TO_PAGES (RingSize),
-                            &RingAddress
-                            );
-        if (EFI_ERROR (RingStatus) || (RingAddress != RingRequested)) {
-          RingStatus = EFI_OUT_OF_RESOURCES;
-        } else if (!Sse42HvDebugRingArm (RingAddress, RingSize)) {
-          RingStatus = EFI_UNSUPPORTED;
+      //
+      // 2) Fresh reservation: the PCD hint first, then the candidate list,
+      //    then anywhere in usable memory.  EfiReservedMemoryType so the OS
+      //    cannot hand the pages to a guest after ExitBootServices.
+      //
+      if (!RingReady) {
+        for (Hint = 0; Hint < (ARRAY_SIZE (Hints) + 1); Hint++) {
+          if (Hint == 0) {
+            RingAddress = RingHint;
+            if (RingAddress == 0) {
+              continue;
+            }
+          } else {
+            RingAddress = Hints[Hint - 1];
+          }
+          RingStatus = gBS->AllocatePages (
+                              AllocateAddress,
+                              EfiReservedMemoryType,
+                              EFI_SIZE_TO_PAGES (RingSize),
+                              &RingAddress
+                              );
+          if (!EFI_ERROR (RingStatus) &&
+              (RingAddress != ((Hint == 0) ? RingHint : Hints[Hint - 1]))) {
+            RingStatus = EFI_NOT_FOUND;
+          }
+          if (!EFI_ERROR (RingStatus)) {
+            RingReady = Sse42HvDebugRingArm (RingAddress, RingSize);
+            if (!RingReady) {
+              RingStatus = EFI_UNSUPPORTED;
+            }
+            break;
+          }
+        }
+      }
+      if (!RingReady) {
+        RingAddress = 0;
+        RingStatus  = gBS->AllocatePages (
+                             AllocateAnyPages,
+                             EfiReservedMemoryType,
+                             EFI_SIZE_TO_PAGES (RingSize),
+                             &RingAddress
+                             );
+        if (!EFI_ERROR (RingStatus)) {
+          RingReady = Sse42HvDebugRingArm (RingAddress, RingSize);
+          if (!RingReady) {
+            RingStatus = EFI_UNSUPPORTED;
+          }
         }
       }
     }
 
+    if (RingReady) {
+      Sse42HvDebugRingAnnounce ();
+    }
+
     DEBUG ((
       DEBUG_ERROR,
-      "[Sse42Hv] debug transport: %a base=0x%lx size=0x%lx%s status=%r\n",
+      "[Sse42Hv] debug transport: %a base=0x%lx size=0x%lx status=%r\n",
       Sse42HvDebugRingActive () ? "ring" : "serial",
-      (UINT64)RingRequested,
-      (UINT64)RingSize,
-      RingReused ? " (reused after resume)" : "",
+      (UINT64)Sse42HvDebugRingBase (),
+      (UINT64)Sse42HvDebugRingSize (),
       RingStatus
       ));
   } else {
