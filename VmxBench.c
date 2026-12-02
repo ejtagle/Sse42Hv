@@ -1,4 +1,4 @@
-﻿/** @file
+/** @file
   VM-exit path microbenchmark and per-primitive instrumentation.
 
   See VmxBench.h for what this is and why it exists.  Everything here is
@@ -367,6 +367,14 @@ STATIC CONST STORM_PHASE  mStormPhases[] = {
   { VMX_BENCH_SKIP_SAMPLE,                          "nosmp" },
   { VMX_BENCH_SKIP_BRACKET | VMX_BENCH_SKIP_FLIGHT, "nbflt" },
   { VMX_BENCH_FORCE_SLOW_INDEX,                     "slowix" },
+  //
+  // Last, and identical to "base": the first phase pays the cold cost (Bochs
+  // trace cache, first-touch A/D bits in the page tables) - measured 367 us
+  // against 264 us for every later phase.  The before/after comparison is
+  // therefore slowix (hot, old resolver) against base2 (hot, new resolver),
+  // two ADJACENT phases, not against the cold first one.
+  //
+  { 0,                                              "base2" },
 };
 
 STATIC CONST CHAR8  *mOpNames[VmxBenchOps] = {
