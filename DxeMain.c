@@ -2907,6 +2907,20 @@ Sse42HvDxeEntry (
   }
 
   //
+  // V36: the VM86 descriptor-table operand decoder decides where LGDT/LIDT
+  // read their pseudo-descriptor for a real-mode guest.  A wrong answer is
+  // silent until the guest loads its first protected-mode selector, and then
+  // the AP is gone (Windows CPU1: GDTR base 0/limit 0 -> `mov ds, ax` #GP ->
+  // triple fault).  Pure computation on a byte array, so pin it on every boot.
+  //
+  if (!VmxVm86DtOperandSelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** VM86 descriptor-table operand KAT failed - refusing "
+            "to launch the guest ***\n"));
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
   // EFER.LMA is derived, not stored: the guest cannot set it with WRMSR, and
   // the shadow must follow CR0.PG & EFER.LME (see VmxDeriveGuestLma).  Assert
   // the four input combinations plus a stale LMA bit here - a wrong derivation
