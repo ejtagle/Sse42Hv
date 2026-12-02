@@ -26,6 +26,14 @@
   disabled, so a wedged UART is visible in the run's stdout even if the
   UART itself cannot carry the diagnostic.
 
+  Transport selection (PcdSse42HvDebugTransport): the same SerialPortWrite
+  entry point either drives the UART (default, works on real hardware) or
+  appends the message to the guest-physical memory ring described in
+  Sse42HvDebugTransport.h (rig builds only).  The ring is armed by the driver
+  entry point after it reserves the fixed block; until then - and if the
+  reservation fails - writes fall back to the UART, so a misconfigured rig
+  build still produces a log instead of silently discarding it.
+
   Copyright (c) 2024, Z.ai. All rights reserved.
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -35,6 +43,8 @@
 #include <Library/IoLib.h>
 #include <Library/PcdLib.h>
 #include <Library/SerialPortLib.h>
+
+#include "Sse42HvDebugTransport.h"
 
 //
 // 16550 register offsets for a legacy COM port (stride 1, port I/O).
@@ -95,6 +105,23 @@ ReadReg (
   )
 {
   return IoRead8 ((UINT16)(mBase + Offset));
+}
+
+/**
+  TRUE when DEBUG output must go to the memory ring: the image was built for
+  ring mode AND the driver entry point successfully reserved the fixed block.
+  Before the arming call, and after a failed reservation, this is FALSE and
+  the UART carries the log - a build that cannot be drained must not swallow
+  its own diagnostics.
+**/
+STATIC
+BOOLEAN
+UseRing (
+  VOID
+  )
+{
+  return (BOOLEAN)((PcdGet8 (PcdSse42HvDebugTransport) == SSE42HV_DEBUG_TRANSPORT_RING) &&
+                   Sse42HvDebugRingActive ());
 }
 
 STATIC
@@ -353,6 +380,10 @@ SerialPortWrite (
     return 0;
   }
 
+  if (UseRing ()) {
+    return Sse42HvDebugRingWrite (Buffer, NumberOfBytes);
+  }
+
   if (!mInitialised) {
     SerialPortInitialize ();
   }
@@ -417,6 +448,10 @@ SerialPortRead (
     return 0;
   }
 
+  if (UseRing ()) {
+    return 0;
+  }
+
   while ((Index < NumberOfBytes) && ((ReadReg (UART_LSR) & LSR_DR) != 0)) {
     Buffer[Index++] = ReadReg (UART_THR);
   }
@@ -433,7 +468,7 @@ SerialPortPoll (
   VOID
   )
 {
-  if (!mInitialised) {
+  if (!mInitialised || UseRing ()) {
     return FALSE;
   }
 
