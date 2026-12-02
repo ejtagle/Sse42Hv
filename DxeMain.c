@@ -37,6 +37,7 @@
 #include "Emulator.h"
 #include "VmxExit.h"
 #include "Sipi.h"
+#include "../Sse42HvSerialLib/Sse42HvDebugTransport.h"
 
 //
 // Forward declaration: Sse42HvApTeardownSweep is defined later in this
@@ -2636,6 +2637,75 @@ Sse42HvDxeEntry (
 
   if (!ShouldRunHere ()) {
     return EFI_UNSUPPORTED;
+  }
+
+  //
+  // DEBUG TRANSPORT.  Before the first DEBUG() of this driver: in ring mode
+  // reserve the fixed guest-physical block (EfiReservedMemoryType, so the OS
+  // cannot reuse it after ExitBootServices) and arm the producer.  Every
+  // later DEBUG() then costs one small memcpy instead of ~8.7 ms of 16550
+  // THRE|TEMT waiting with IF=0 in VMX root.
+  //
+  // A real board has no Bochs hook, so this path is selected only by
+  // PcdSse42HvDebugTransport and is never the shipped default.  If the block
+  // cannot be reserved the driver falls back to the UART and prints that -
+  // a build whose ring nobody can drain must not swallow its own log.
+  //
+  if (PcdGet8 (PcdSse42HvDebugTransport) == SSE42HV_DEBUG_TRANSPORT_RING) {
+    EFI_PHYSICAL_ADDRESS  RingAddress;
+    EFI_PHYSICAL_ADDRESS  RingRequested;
+    UINTN                 RingSize;
+    EFI_STATUS            RingStatus;
+    BOOLEAN               RingReused;
+
+    RingRequested = (EFI_PHYSICAL_ADDRESS)PcdGet64 (PcdSse42HvDebugRingBase);
+    RingAddress   = RingRequested;
+    RingSize      = (UINTN)PcdGet32 (PcdSse42HvDebugRingSize);
+    RingStatus    = EFI_INVALID_PARAMETER;
+    RingReused    = FALSE;
+
+    if ((RingRequested != 0) && (RingSize >= (2 * SIZE_4KB))) {
+      if (*(volatile UINT32 *)(UINTN)RingRequested == SSE42HV_DEBUG_RING_MAGIC) {
+        //
+        // The driver entry point ran before (S3 resume): the block is already
+        // reserved and carries a live ring.  Re-attach without resetting it,
+        // so the host sees one continuous stream across the suspend.
+        //
+        if (Sse42HvDebugRingAttach (RingRequested, RingSize)) {
+          RingStatus = EFI_SUCCESS;
+          RingReused = TRUE;
+        }
+      }
+
+      if (!RingReused) {
+        RingStatus = gBS->AllocatePages (
+                            AllocateAddress,
+                            EfiReservedMemoryType,
+                            EFI_SIZE_TO_PAGES (RingSize),
+                            &RingAddress
+                            );
+        if (EFI_ERROR (RingStatus) || (RingAddress != RingRequested)) {
+          RingStatus = EFI_OUT_OF_RESOURCES;
+        } else if (!Sse42HvDebugRingArm (RingAddress, RingSize)) {
+          RingStatus = EFI_UNSUPPORTED;
+        }
+      }
+    }
+
+    DEBUG ((
+      DEBUG_ERROR,
+      "[Sse42Hv] debug transport: %a base=0x%lx size=0x%lx%s status=%r\n",
+      Sse42HvDebugRingActive () ? "ring" : "serial",
+      (UINT64)RingRequested,
+      (UINT64)RingSize,
+      RingReused ? " (reused after resume)" : "",
+      RingStatus
+      ));
+  } else {
+    DEBUG ((
+      DEBUG_ERROR,
+      "[Sse42Hv] debug transport: serial (PcdSse42HvDebugTransport=0)\n"
+      ));
   }
 
   //

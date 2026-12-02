@@ -115,6 +115,13 @@ gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort
   gSse42HvTokenSpaceGuid.PcdSse42HvCpuGateFault
+  #
+  # Debug transport selection (ring mode is a rig-only measurement
+  # instrument; the default is the 16550).  See Sse42HvDebugTransport.h.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugTransport
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingBase
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingSize
 
 [Depex]
   #

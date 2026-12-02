@@ -1,5 +1,7 @@
 ## @file
-#  Bounded, self-initialising 16550 serial port library (see the .c header).
+#  Bounded, self-initialising 16550 serial port library, plus the optional
+#  guest-physical memory log ring used by rig builds.  See the .c header and
+#  Sse42HvDebugTransport.h.
 #
 #  Copyright (c) 2024, Z.ai. All rights reserved.
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -16,18 +18,30 @@
 
 [Sources]
   Sse42HvSerialLib.c
+  Sse42HvDebugRing.c
+  Sse42HvDebugTransport.h
 
 [Packages]
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
+  Sse42Hv/Sse42HvDxe/Sse42HvDxe.dec
 
 [LibraryClasses]
   BaseLib
+  BaseMemoryLib
   IoLib
   PcdLib
+  SynchronizationLib
 
 [FixedPcd]
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase     ## CONSUMES
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialBaudRate         ## CONSUMES
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialClockRate        ## CONSUMES
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialFifoControl      ## CONSUMES
+  #
+  # Debug transport selection.  0 = 16550 (default, works on real hardware),
+  # 1 = memory ring (rig builds only; requires a host-side Bochs hook).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugTransport           ## CONSUMES
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingBase            ## CONSUMES
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingSize            ## CONSUMES

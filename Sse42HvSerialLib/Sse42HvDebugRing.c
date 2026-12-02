@@ -1,0 +1,370 @@
+/** @file
+  Guest side of the memory debug-log ring (see Sse42HvDebugTransport.h for the
+  layout and the overflow policy).
+
+  This file deliberately contains no DEBUG()/ASSERT() - it sits underneath the
+  debug library, and a diagnostic emitted from here would recurse back into
+  SerialPortWrite and corrupt the record it is trying to report.
+
+  Concurrency: the ring is a single-producer-at-a-time structure with a
+  bounded spin lock.  DEBUG() can be reached from the BSP and from APs
+  (VM-exit paths on every CPU), and two CPUs writing interleaved records would
+  tear messages.  The lock hold time is one small memcpy (sub-microsecond),
+  and the wait is bounded: after RING_LOCK_SPIN attempts the message is
+  dropped and counted instead of spinning forever, so a CPU that died while
+  holding the lock cannot wedge every other CPU's debug output.
+
+  Copyright (c) 2024, Z.ai. All rights reserved.
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/SynchronizationLib.h>
+
+#include "Sse42HvDebugTransport.h"
+
+#pragma pack(1)
+typedef struct {
+  UINT32  Magic;
+  UINT32  Version;
+  UINT32  HeaderSize;
+  UINT32  DataSize;
+  UINT32  Flags;
+  UINT32  MaxRecord;
+  UINT64  Head;          // producer cursor, byte count (monotonic)
+  UINT64  Tail;          // host consumer cursor, byte count (host-owned)
+  UINT32  Dropped;       // messages dropped
+  UINT32  DroppedBytes;
+  UINT32  Lock;          // 0 free, 1 held
+  UINT32  Sequence;
+  UINT64  Committed;
+  UINT32  LastDropLen;
+  UINT32  Reserved1;
+} SSE42HV_DEBUG_RING;
+
+typedef struct {
+  UINT32  TotalLen;
+  UINT32  PayloadLen;
+  UINT32  Sequence;
+  UINT32  Commit;
+} SSE42HV_DEBUG_RECORD;
+#pragma pack()
+
+//
+// Bounded spin on the producer lock.  At tens of ns per memcpy a legitimately
+// held lock is released in a handful of iterations; the cap exists so a CPU
+// halted inside SerialPortWrite can only cost this many CpuPause()s.
+//
+#define RING_LOCK_SPIN  200000u
+
+STATIC volatile SSE42HV_DEBUG_RING  *mRing = NULL;
+STATIC UINT8                        *mRingData = NULL;
+STATIC UINT32                        mRingDataMask = 0;
+STATIC volatile BOOLEAN               mRingReady = FALSE;
+
+STATIC
+BOOLEAN
+AcquireLock (
+  IN volatile UINT32  *Lock
+  )
+{
+  UINT32  Spin;
+
+  for (Spin = 0; Spin < RING_LOCK_SPIN; Spin++) {
+    if (InterlockedCompareExchange32 (Lock, 0, 1) == 0) {
+      return TRUE;
+    }
+
+    CpuPause ();
+  }
+
+  return FALSE;
+}
+
+STATIC
+VOID
+ReleaseLock (
+  IN volatile UINT32  *Lock
+  )
+{
+  MemoryFence ();
+  *Lock = 0;
+}
+
+STATIC
+VOID
+CountDrop (
+  IN UINTN  Length
+  )
+{
+  volatile SSE42HV_DEBUG_RING  *Ring;
+
+  Ring = mRing;
+  if (Ring == NULL) {
+    return;
+  }
+
+  InterlockedIncrement (&Ring->Dropped);
+  InterlockedIncrement (&Ring->DroppedBytes);
+  Ring->LastDropLen = (UINT32)Length;
+}
+
+STATIC
+BOOLEAN
+RingGeometry (
+  IN  EFI_PHYSICAL_ADDRESS  Base,
+  IN  UINTN                 Size,
+  OUT UINTN                 *DataSize
+  )
+{
+  UINTN  Data;
+
+  if ((Base == 0) || ((Base & (SIZE_4KB - 1)) != 0)) {
+    return FALSE;
+  }
+
+  if (Size < SSE42HV_DEBUG_RING_HEADER_SIZE + SIZE_4KB) {
+    return FALSE;
+  }
+
+  Data = Size - SSE42HV_DEBUG_RING_HEADER_SIZE;
+  if ((Data & (Data - 1)) != 0) {
+    //
+    // The producer indexes with a mask; reject anything else rather than
+    // silently corrupt the ring with a modulus that does not match.
+    //
+    return FALSE;
+  }
+
+  *DataSize = Data;
+  return TRUE;
+}
+
+STATIC
+VOID
+RingBind (
+  IN volatile SSE42HV_DEBUG_RING  *Ring,
+  IN UINTN                         DataSize
+  )
+{
+  mRingData     = (UINT8 *)(UINTN)Ring + SSE42HV_DEBUG_RING_HEADER_SIZE;
+  mRingDataMask = (UINT32)(DataSize - 1);
+  mRing         = Ring;
+  mRingReady    = TRUE;
+}
+
+BOOLEAN
+EFIAPI
+Sse42HvDebugRingArm (
+  IN EFI_PHYSICAL_ADDRESS  Base,
+  IN UINTN                 Size
+  )
+{
+  volatile SSE42HV_DEBUG_RING  *Ring;
+  UINTN                         DataSize;
+
+  Sse42HvDebugRingDisarm ();
+
+  if (!RingGeometry (Base, Size, &DataSize)) {
+    return FALSE;
+  }
+
+  Ring = (volatile SSE42HV_DEBUG_RING *)(UINTN)Base;
+  ZeroMem ((VOID *)(UINTN)Base, Size);
+
+  Ring->Version      = SSE42HV_DEBUG_RING_VERSION;
+  Ring->HeaderSize   = SSE42HV_DEBUG_RING_HEADER_SIZE;
+  Ring->DataSize     = (UINT32)DataSize;
+  Ring->MaxRecord    = (DataSize >= 4096) ? 4096 : (UINT32)DataSize;
+  Ring->Head         = 0;
+  Ring->Tail         = 0;
+  Ring->Dropped      = 0;
+  Ring->DroppedBytes = 0;
+  Ring->Lock         = 0;
+  Ring->Sequence     = 0;
+  Ring->Committed    = 0;
+  Ring->LastDropLen  = 0;
+  Ring->Reserved1    = 0;
+
+  //
+  // Magic and READY are published last: the host hook must never look at the
+  // data area of a half-initialised header.
+  //
+  MemoryFence ();
+  Ring->Magic = SSE42HV_DEBUG_RING_MAGIC;
+  MemoryFence ();
+  Ring->Flags = SSE42HV_DEBUG_RING_FLAG_READY;
+  MemoryFence ();
+
+  RingBind (Ring, DataSize);
+  return TRUE;
+}
+
+BOOLEAN
+EFIAPI
+Sse42HvDebugRingAttach (
+  IN EFI_PHYSICAL_ADDRESS  Base,
+  IN UINTN                 Size
+  )
+{
+  volatile SSE42HV_DEBUG_RING  *Ring;
+  UINTN                         DataSize;
+
+  if (!RingGeometry (Base, Size, &DataSize)) {
+    return FALSE;
+  }
+
+  Ring = (volatile SSE42HV_DEBUG_RING *)(UINTN)Base;
+  if ((Ring->Magic != SSE42HV_DEBUG_RING_MAGIC) ||
+      (Ring->Version != SSE42HV_DEBUG_RING_VERSION) ||
+      (Ring->HeaderSize != SSE42HV_DEBUG_RING_HEADER_SIZE) ||
+      (Ring->DataSize != (UINT32)DataSize) ||
+      ((Ring->Flags & SSE42HV_DEBUG_RING_FLAG_READY) == 0))
+  {
+    return FALSE;
+  }
+
+  //
+  // Cursors came from the previous arming of this same boot.  Refuse a header
+  // whose accounting is inconsistent rather than emit garbage at the host.
+  //
+  if ((Ring->Tail > Ring->Head) ||
+      ((Ring->Head - Ring->Tail) > (UINT64)DataSize))
+  {
+    return FALSE;
+  }
+
+  RingBind (Ring, DataSize);
+  return TRUE;
+}
+
+VOID
+EFIAPI
+Sse42HvDebugRingDisarm (
+  VOID
+  )
+{
+  mRingReady    = FALSE;
+  mRing         = NULL;
+  mRingData     = NULL;
+  mRingDataMask = 0;
+}
+
+BOOLEAN
+EFIAPI
+Sse42HvDebugRingActive (
+  VOID
+  )
+{
+  return mRingReady;
+}
+
+UINTN
+EFIAPI
+Sse42HvDebugRingWrite (
+  IN CONST UINT8  *Buffer,
+  IN UINTN         Length
+  )
+{
+  volatile SSE42HV_DEBUG_RING  *Ring;
+  SSE42HV_DEBUG_RECORD         *Record;
+  UINT64                        Head;
+  UINT64                        Tail;
+  UINT32                        Offset;
+  UINT32                        Need;
+  UINT32                        Pad;
+  UINT32                        Total;
+
+  if (!mRingReady || (Buffer == NULL) || (Length == 0)) {
+    return Length;
+  }
+
+  Ring = mRing;
+  if (Ring == NULL) {
+    return Length;
+  }
+
+  if ((Length + SSE42HV_DEBUG_RING_RECORD_HDR) > (UINTN)Ring->MaxRecord) {
+    CountDrop (Length);
+    return Length;
+  }
+
+  Need = (UINT32)((Length + SSE42HV_DEBUG_RING_RECORD_HDR + 3) & ~((UINTN)3));
+  if (Need > Ring->DataSize) {
+    CountDrop (Length);
+    return Length;
+  }
+
+  if (!AcquireLock (&Ring->Lock)) {
+    CountDrop (Length);
+    return Length;
+  }
+
+  //
+  // Re-read the cursors under the lock: only this CPU advances Head, but the
+  // host advances Tail, and a stale Tail can only make the check stricter.
+  //
+  Head   = Ring->Head;
+  Tail   = Ring->Tail;
+  Offset = (UINT32)(Head & mRingDataMask);
+
+  Pad   = 0;
+  Total = Need;
+  if ((UINT64)Offset + Need > Ring->DataSize) {
+    Pad   = Ring->DataSize - Offset;
+    Total = Need + Pad;
+  }
+
+  //
+  // Full: Head - Tail is the number of bytes the host has not consumed.
+  //
+  if ((Head - Tail) + Total > Ring->DataSize) {
+    ReleaseLock (&Ring->Lock);
+    CountDrop (Length);
+    return Length;
+  }
+
+  Ring->Head = Head + Total;
+
+  //
+  // If the record does not fit before the end of the data area, commit a
+  // WRAP record first, then write the real record at offset 0.  Commit order
+  // matters: a host stopped at Offset must see the WRAP marker before it can
+  // step to 0, otherwise it would wait on the (not yet written) record at 0.
+  //
+  if (Pad != 0) {
+    Record = (SSE42HV_DEBUG_RECORD *)(mRingData + Offset);
+    Record->TotalLen   = Pad;
+    Record->PayloadLen = SSE42HV_DEBUG_RING_PAYLOAD_WRAP;
+    Record->Sequence   = 0;
+    MemoryFence ();
+    Record->Commit = SSE42HV_DEBUG_RING_COMMIT_WRAP;
+    MemoryFence ();
+  }
+
+  Record = (SSE42HV_DEBUG_RECORD *)(mRingData + (Offset + Pad));
+  Record->TotalLen   = Need;
+  Record->PayloadLen = (UINT32)Length;
+  Record->Sequence   = Ring->Sequence;
+  CopyMem (Record + 1, Buffer, Length);
+  if ((Length & 3) != 0) {
+    ZeroMem ((UINT8 *)(Record + 1) + Length, 4 - (Length & 3));
+  }
+
+  //
+  // The commit store is the linearisation point: on x86 the earlier stores are
+  // visible to a reader that observes it, and the fence keeps the compiler
+  // from moving the payload copy after it.
+  //
+  MemoryFence ();
+  Record->Commit = SSE42HV_DEBUG_RING_COMMIT_MSG;
+  MemoryFence ();
+
+  Ring->Sequence  = Ring->Sequence + 1;
+  Ring->Committed = Ring->Committed + 1;
+
+  ReleaseLock (&Ring->Lock);
+  return Length;
+}

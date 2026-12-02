@@ -73,6 +73,25 @@
   # Delete this line to put the host log back on COM1.
   #
   gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8
+
+  #
+  # DEBUG TRANSPORT (2026-12-02): 0 = the 16550 above (default, works on real
+  # hardware), 1 = the guest-physical memory ring drained by a host-side Bochs
+  # hook.  Ring mode needs BOTH this and a non-zero PcdSse42HvDebugRingBase;
+  # with a zero base the driver keeps using the UART.  Rig builds select the
+  # ring; a product image must leave this at 0 - see the DEC for why.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugTransport|0
+
+  #
+  # Fixed physical block for the ring: 0x1000 header page + 0x10000 data
+  # (power of two).  Placed below the top of low RAM on the 1 GiB rigs and
+  # reserved EfiReservedMemoryType at driver entry.  Only meaningful when
+  # PcdSse42HvDebugTransport == 1.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingBase|0
+
+  gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingSize|0x11000
   #
   # FIFO control.  This applied to BaseSerialPortLib16550, which derived its
   # burst size from it: 0x07 meant "FIFO enabled, 16 bytes" and filled a
