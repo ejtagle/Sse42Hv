@@ -785,6 +785,35 @@ ASM_PFX(VmxHostNmiHandler):
     iretq
 
 #
+# V34 (audit 2.8): VMX-root #PF handler (root IDT vector 14).
+#
+# Every vector except #GP (13) and NMI (2) routes to VmxHostFatalException,
+# which is `cli; outb 0xEF; hlt` - a dead vCPU that says nothing.  A page fault
+# in root mode is entirely possible (the exit path touches guest memory, the
+# VM86 emulator reads the IVT and descriptor tables, the host identity map
+# deliberately leaves device windows alone), and "which address, from where"
+# is the whole diagnosis.  This handler records CR2 and the interrupted RIP
+# through VmxHostPageFaultFatal() and does not return: the interrupted root
+# stack cannot be trusted after a fault in arbitrary code.
+#
+# Stack on entry (#PF pushes an error code):
+#   [RSP+0x00] error code   [RSP+0x08] saved RIP   [RSP+0x10] CS
+#   [RSP+0x18] RFLAGS       [RSP+0x20] saved RSP  [RSP+0x28] SS
+# The two values are read BEFORE the stack is realigned; RDI/RSI are free to
+# clobber because this path never returns.
+#
+ASM_GLOBAL ASM_PFX(VmxHostPfHandler)
+ASM_PFX(VmxHostPfHandler):
+    movq    %cr2, %rdi
+    movq    8(%rsp), %rsi
+    andq    $-16, %rsp
+    call    ASM_PFX(VmxHostPageFaultFatal)
+.LPf_halt:
+    cli
+    hlt
+    jmp     .LPf_halt
+
+#
 # Valid only for ELF targets; the COFF/PE assembler rejects it.
 #
 #if defined(__ELF__)

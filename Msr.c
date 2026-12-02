@@ -1172,6 +1172,42 @@ MsrFindEmulated (
 //
 
 //
+// V34 (audit 2.10): unknown/unemulated-MSR logging is rate-limited.
+//
+// The four sites below were plain DEBUG_WARN: a debug build with WARN enabled
+// prints one line per trapped access, and a guest that polls an unimplemented
+// MSR turns the serial line into a hang from VMX root with interrupts disabled.
+// The first few sites print in full (a NEW unknown MSR is a finding), later
+// ones are summarised with the running total, which is the number a maintainer
+// needs to decide what to add to the table.
+//
+STATIC UINT32  mMsrUnknownLogs;
+
+STATIC
+VOID
+MsrLogUnknown (
+  IN BOOLEAN      Write,
+  IN UINT32       Msr,
+  IN UINT64       Value,
+  IN CONST CHAR8  *Why
+  )
+{
+  UINT32  N = ++mMsrUnknownLogs;
+
+  if ((N <= 8) || ((N & 0x3FF) == 0)) {
+    if (Write) {
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] WRMSR 0x%08x <- 0x%016lx %a (site #%lu)\n",
+              Msr, Value, Why, (UINT64)N));
+    } else {
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] RDMSR 0x%08x -> 0 %a (site #%lu)\n",
+              Msr, Why, (UINT64)N));
+    }
+  }
+}
+
+//
 // Walk the Wolfdale pass-through list and clear every bit so the
 // guest's accesses to those MSRs never trap.  Called from
 // VmxSetupVmcsGuest() AFTER the SetMem (..., 0xFF) initialisation.
@@ -1459,9 +1495,7 @@ HandleMsrRead (
         Value = VmxMsrPassThroughRead ((UINT32)Msr);
       } else {
         Value = 0;
-        DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] RDMSR 0x%08lx not in known-present list -> 0 (pre-validated)\n",
-                (UINT64)Msr));
+        MsrLogUnknown (FALSE, (UINT32)Msr, 0, "not in known-present list (pre-validated)");
       }
     } else {
       //
@@ -1470,9 +1504,7 @@ HandleMsrRead (
       // maintainer can extend the table.
       //
       Value = 0;
-      DEBUG ((DEBUG_WARN,
-              "[Sse42Hv] RDMSR 0x%08lx not in emulated table -> 0\n",
-              (UINT64)Msr));
+      MsrLogUnknown (FALSE, (UINT32)Msr, 0, "not in emulated table");
     }
     gGuestCurrent->Rdx = (UINT64)(Value >> 32);
     gGuestCurrent->Rax = (UINT64)(Value & 0xFFFFFFFFul);
@@ -1715,10 +1747,24 @@ HandleMsrWrite (
           if (SSE42HV_SIPI_SENDER_LAUNCH) {
             UINT32  PrevState;
 
+            //
+            // V34 (audit 2.5): publish the vector BEFORE the 1 -> 2 claim.
+            // The target's HandleInit sees state 2 and reads ApLastSipiVector;
+            // with the old order (claim, then store) the two CPUs could
+            // interleave so that the target read the PREVIOUS vector (0 on the
+            // first launch) and started the trampoline at address 0.  A store
+            // is ordered before a locked CAS on x86, so this is sufficient
+            // publication; the CAS's own result still decides who claims.
+            //
+            gVmxContext[Ap].ApLastSipiVector = Vector;
+            MemoryFence ();
             PrevState = InterlockedCompareExchange32 (&gVmxContext[Ap].ApState,
                                                      1, 2);
             if (PrevState == 1) {
-              gVmxContext[Ap].ApLastSipiVector = Vector;
+              DEBUG ((DEBUG_INFO,
+                      "[Sse42Hv] AP %lu: SIPI 0x%02x claimed 1 -> 2 (vector "
+                      "published before the claim)\n",
+                      (UINT64)Ap, (UINT32)Vector));
             }
             //
             // Kick on the claiming SIPI and again on the duplicate one while
@@ -2056,14 +2102,10 @@ HandleMsrWrite (
                 (UINT64)Msr, Value));
 #endif
       } else {
-        DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] WRMSR 0x%08lx <- 0x%016lx (not in known-present list; discarded)\n",
-                (UINT64)Msr, Value));
+                        MsrLogUnknown (TRUE, (UINT32)Msr, Value, "not in known-present list; discarded");
       }
     } else {
-      DEBUG ((DEBUG_WARN,
-              "[Sse42Hv] WRMSR 0x%08lx <- 0x%016lx (not in table; discarded)\n",
-              (UINT64)Msr, Value));
+                    MsrLogUnknown (TRUE, (UINT32)Msr, Value, "not in table; discarded");
     }
   }
 
