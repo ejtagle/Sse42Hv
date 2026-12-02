@@ -2210,6 +2210,13 @@ S3TestTriggerArm (
           "boot timer\n", mS3TestArmedTsc));
 }
 
+//
+// V38A (H-03): set when a CPU the guest can see in the final MADT was never
+// virtualized.  The ReadyToBoot callback can only record it (it is VOID); the
+// entry point's launch gate consumes it.
+//
+STATIC BOOLEAN  mRefuseGuestLaunch = FALSE;
+
 STATIC
 VOID
 EFIAPI
@@ -2296,6 +2303,65 @@ Sse42HvReadyToBootCallback (
       UINT32  Type9 = 0, Type0 = 0;
       Sse42HvMadtVerify (&Type9, &Type0);
       DEBUG ((DEBUG_INFO, "[Sse42Hv] MADT verify: type9=%u type0=%u\n", Type9, Type0));
+    }
+  }
+
+  //
+  // V38A (audit H-03): every CPU the guest can SEE in the FINAL MADT must be
+  // one this driver virtualized, or the OS will start it with a normal
+  // INIT-SIPI and run its trampoline on bare metal (where SSE4.2 #UDs into the
+  // kernel).  Sse42HvApTeardownSweep marks failed firmware APs absent and the
+  // self-start block marks failed self-started APs absent; in the x2APIC
+  // profile the rewrite above removes them from the table.  In the shipped
+  // xAPIC profile the firmware table is left untouched, so the only safe
+  // response is to refuse the launch: with no guest there is no hypervisor
+  // CPUID, the OS boots on the real CPU and the mismatch is harmless.
+  //
+  {
+    UINT32  FinalIds[SSE42HV_MAX_VCPU];
+    UINTN   FinalCount;
+    UINTN   i;
+    UINTN   Missing = 0;
+
+    //
+    // Only meaningful once this CPU has VMX up (the APIC map is populated and
+    // the APs have been brought up).  On the Bochs harness this callback fires
+    // BEFORE the driver entry point, while the map is still empty: without this
+    // guard every MADT CPU would look unvirtualized and the entry would refuse
+    // a perfectly good launch.  The entry-time check is the authoritative one
+    // in that ordering.
+    //
+    if (!gVmxContext[0].VmxOn) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] MADT gate: ReadyToBoot before VMX init - deferring "
+              "the final-MADT check to the entry point\n"));
+      Missing = 0;
+    } else {
+      FinalCount = Sse42HvMadtListProcessors (FinalIds, SSE42HV_MAX_VCPU);
+      for (i = 0; i < FinalCount; i++) {
+        if (!VmxIsApicIdPresent (FinalIds[i])) {
+          Missing++;
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] MADT: APIC ID %u is advertised but was not "
+                  "virtualized - refusing to launch the guest, because the OS "
+                  "would start that CPU natively\n",
+                  FinalIds[i]));
+        }
+      }
+    }
+    if (Missing != 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] REFUSING BSP LAUNCH: %lu MADT CPU(s) are not "
+              "virtualized; the machine continues natively\n",
+              (UINT64)Missing));
+      //
+      // This callback is VOID.  On the Bochs harness it fires BEFORE the driver
+      // entry point, so recording the refusal here is enough: the entry's
+      // launch gate sees it.  On firmware where the entry already launched the
+      // guest this callback runs as the guest and cannot undo the launch; the
+      // entry-time check below is the one that applies there.
+      //
+      mRefuseGuestLaunch = TRUE;
     }
   }
 
@@ -2558,7 +2624,34 @@ Sse42HvApTeardownSweep (
         ++Failed;
         break;
       case ApStateFailed:
-        ++Failed;
+        //
+        // V38A (audit H-03): a firmware-started AP that failed VMXON or
+        // VMLAUNCH is still running natively in the firmware's world.  Its
+        // APIC ID was provisionally Present=TRUE (set before bring-up), which
+        // makes the MADT keep advertising it - and then the OS sends it an
+        // INIT-SIPI, the real CPU executes the OS's trampoline on bare metal,
+        // and every emulated SSE4.2 instruction #UDs into the kernel.  Mark it
+        // absent here (both image copies: the handlers run from the relocated
+        // one) so the final-MADT check below refuses the launch instead of
+        // advertising a CPU this driver does not own.
+        //
+        {
+          UINT32  BadId = gVmxContext[i].ApicId;
+
+          if (gVmxContext[i].Present) {
+            gVmxContext[i].Present = FALSE;
+            if (BadId < ARRAY_SIZE (mApicIdToCpuIndex)) {
+              mApicIdToCpuIndex[BadId] = SSE42HV_APIC_ID_INVALID;
+              VmxHostSyncScalar (&mApicIdToCpuIndex[BadId], sizeof (UINT8));
+            }
+            VmxHostSyncCpuState (i);
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] MADT: CPU%lu (APIC %u) failed VMX bring-up - "
+                    "marked absent; it must not be advertised\n",
+                    (UINT64)i, BadId));
+          }
+          ++Failed;
+        }
         break;
       case ApStateUninit:
       default:
@@ -3367,6 +3460,49 @@ Sse42HvDxeEntry (
   }
 
   //
+  // V38A (audit H-03): a firmware CPU that failed VMXON/VMLAUNCH is still
+  // running natively, and the firmware's own MADT necessarily advertises it.
+  // The sweep marked it absent; in the shipped xAPIC profile the MADT rewrite
+  // is off, so the table cannot be pruned and the OS would start that CPU with
+  // a normal INIT-SIPI - on bare metal, where every emulated SSE4.2
+  // instruction #UDs into the kernel.  The only safe response is to refuse the
+  // BSP launch.  Also check every CPU the (already published) MADT lists: that
+  // is the ordering the Bochs harness uses, and it also covers a self-started
+  // AP whose SIPI probe failed.
+  //
+  {
+    UINTN   FwCpu;
+    UINT32  Ids[SSE42HV_MAX_VCPU];
+    UINTN   Count;
+    UINTN   i;
+
+    for (FwCpu = 1; FwCpu < NumFwCpus; FwCpu++) {
+      if (!gVmxContext[FwCpu].Present) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] launch gate: firmware CPU%lu (APIC %u) is not "
+                "virtualized\n", (UINT64)FwCpu, gVmxContext[FwCpu].ApicId));
+        mRefuseGuestLaunch = TRUE;
+      }
+    }
+    Count = Sse42HvMadtListProcessors (Ids, SSE42HV_MAX_VCPU);
+    for (i = 0; i < Count; i++) {
+      if (!VmxIsApicIdPresent (Ids[i])) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] launch gate: MADT advertises APIC ID %u but this "
+                "driver did not virtualize it\n", Ids[i]));
+        mRefuseGuestLaunch = TRUE;
+      }
+    }
+    if (mRefuseGuestLaunch) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] launch gate: REFUSING the guest launch - the machine "
+              "continues natively (real CPUID, no emulation), which is safe; "
+              "advertising a CPU that runs bare metal under a hypervisor is "
+              "not\n"));
+    }
+  }
+
+  //
   // x2APIC-ONLY PLATFORM PROFILE (PcdSse42HvForceX2ApicPlatform).  When the
   // profile is selected, take the lock here, at driver entry, so a firmware
   // that never reaches ReadyToBoot (Clover) still boots the guest on the
@@ -3561,6 +3697,28 @@ Sse42HvDxeEntry (
   // host cost.  See VmxBench.c.
   //
   VmxBenchCalibrate ();
+
+  //
+  // V38A (H-03): final launch gate.  The AP bring-up sections above set this
+  // when any CPU the guest can see in the final MADT was not virtualized.
+  // Uninstall the marker and tear VMX down exactly like a failed VMLAUNCH, so
+  // the firmware/OS continues on the real CPU with the real CPUID - the honest
+  // single-machine mode.
+  //
+  if (mRefuseGuestLaunch) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] launch gate: refusing VMLAUNCH - continuing natively "
+            "(see the MADT/AP messages above)\n"));
+    gBS->UninstallMultipleProtocolInterfaces (
+           Handle,
+           &gSse42HvProtocolGuid,
+           NULL,
+           NULL
+           );
+    VmxTeardown ();
+    gBS->RestoreTPL (OldTpl);
+    return EFI_DEVICE_ERROR;
+  }
 
   //
   // NOTE: the APIC timer is deliberately NOT masked any more.  During

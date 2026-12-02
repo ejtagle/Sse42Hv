@@ -760,8 +760,17 @@ VmxHostVaToPa (
   Cr3  = AsmReadCr3 () & ~((UINT64)0xFFF);
   Pml4 = (UINT64 *)(UINTN)Cr3;
   Entry = Pml4[I4];
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] VaToPa: va=0x%lx cr3=0x%lx pml4e=0x%lx\n",
+  //
+  // L-9: this used to be an unconditional DEBUG_INFO.  It runs for every VMCS
+  // address field (VMXON/VMPTRLD/VMCS_ADDR, S3 low-page checks), and on the
+  // UART transport a line in a setup path that can run per CPU is pure noise;
+  // on the ring transport it still costs a ring record per call.  Keep it as
+  // VERBOSE (compiled in only with SSE42HV_TRACE_EXITS builds that enable it).
+  //
+  #if SSE42HV_TRACE_EXITS
+  DEBUG ((DEBUG_VERBOSE, "[Sse42Hv] VaToPa: va=0x%lx cr3=0x%lx pml4e=0x%lx\n",
           (UINT64)Addr, Cr3, Entry));
+  #endif
   if ((Entry & VMX_PAGE_PRESENT) == 0) {
     return (UINT64)(UINTN)Va;
   }

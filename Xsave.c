@@ -309,21 +309,48 @@ XsaveGetGuestMxcsr (
   return *(UINT32 *)(mGuestFxAreaPerCpu[CpuIndex].Buffer + 0x18);
 }
 
-VOID
+/**
+  Update the guest's MXCSR shadow.
+
+  V38A: MXCSR bits 31:16 are reserved (SDM Vol. 1 10.2.3, MXCSR).  LDMXCSR,
+  FXRSTOR and XRSTOR raise #GP(0) when a reserved bit is set, and the
+  architecture never produces such a value.  The internal setter still has to
+  reject it: it is the single write point for the shadow, and a garbage value
+  here would be loaded into the live MXCSR by the resume path (where a #GP
+  would land in the fatal root handler) and would also defeat the legacy-SSE
+  m128 alignment check that bit 17 used to suppress (V38A removed that
+  non-architectural "MM" behaviour).
+
+  @param[in] Mxcsr  Candidate MXCSR value; bits 31:16 must be clear.
+
+  @retval EFI_SUCCESS            Value accepted (stored, or ignored outside
+                                 VMX operation where there is no guest shadow).
+  @retval EFI_INVALID_PARAMETER  Reserved bit set: the guest-visible write that
+                                 produced it must be a #GP.
+**/
+EFI_STATUS
 XsaveSetGuestMxcsr (
   IN UINT32  Mxcsr
   )
 {
   UINTN  CpuIndex;
 
+  //
+  // Checked BEFORE the "no guest here" early return so the KAT harness can
+  // exercise the architectural rejection without VMX.
+  //
+  if ((Mxcsr & 0xFFFF0000u) != 0) {
+    return EFI_INVALID_PARAMETER;
+  }
   CpuIndex = VmxGetCurrentCpuIndex ();
   if (CpuIndex >= SSE42HV_MAX_VCPU) {
-    return;
+    return EFI_UNSUPPORTED;
   }
   if (!gVmxContext[CpuIndex].VmxOn) {
-    return;
+    return EFI_UNSUPPORTED;
   }
   *(UINT32 *)(mGuestFxAreaPerCpu[CpuIndex].Buffer + 0x18) = Mxcsr;
+  return EFI_SUCCESS;
 }
 
 //

@@ -108,6 +108,20 @@ VmxVm86DtOperandSelfTest (
   VOID
   );
 
+//
+// V38A: the legacy-PAE PDPT gating predicate.  A 32-bit PAE CR3 may name any
+// RAM page, so the exit path may only clear PDPTE reserved bits after the page
+// has been decoded as a PDPT (see VmxSanitizeLegacyPdptBuffer in VmxExit.c).
+// Exported so the boot KAT can pin the accept/reject table; returns FALSE and
+// leaves the buffer untouched when the four qwords are not a plausible PDPT.
+//
+BOOLEAN
+VmxSanitizeLegacyPdptBuffer (
+  IN OUT UINT64   *Entries,
+  IN     BOOLEAN   Nxe,
+  OUT    UINT32   *Cleared
+  );
+
 EFI_STATUS
 EFIAPI
 VmxPrepareGuestEntryMode (

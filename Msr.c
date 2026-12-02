@@ -468,10 +468,13 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   MSR_IA32_BIOS_SIGN_ID,          // 0x0000008B
 
   //
-  //  MISC_ENABLE - the kernel reads / writes the FAST_STRINGS bit
-  //  (BIT0) on early boot.  Exists on Wolfdale.
+  //  V38A: IA32_MISC_ENABLE (0x1A0) is NO LONGER pass-through.
   //
-  MSR_IA32_MISC_ENABLE,           // 0x000001A0
+  //  A guest WRMSR to it changes a host-global MSR (FAST_STRING, the monitor
+  //  FSM enable, ...) that has no VMCS host-state field, so the guest's value
+  //  survived every VM exit and applied to the host's own string instructions.
+  //  It is now intercepted with a per-CPU shadow (see mInterceptMsrs).
+  //
 
   //
   //  Core 2 platform identification.  BOTH of these exist on Wolfdale and
@@ -489,10 +492,26 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   MSR_IA32_PLATFORM_INFO,         // 0x000000CE  IA32_PLATFORM_INFO
 
   //
-  //  MTRR / PAT - the kernel programs memory-type/range registers
-  //  during early paging setup.  With no EPT, guest physical memory is
-  //  the machine's physical memory, so expose the host's actual MTRR/PAT
-  //  registers rather than trapping them and returning fabricated zeroes.
+  //  MTRR - the kernel programs memory-type/range registers during early
+  //  paging setup.  With no EPT, guest physical memory is the machine's
+  //  physical memory, so the ACTUAL MTRRs must be the guest's: virtualizing
+  //  them would tell the guest its pages have memory types the hardware does
+  //  not use, and a trap-and-shadow MTRR has to intercept every WRMSR plus the
+  //  MTTR-capability/MSR reads Windows uses to size the ranges.
+  //
+  //  THREAT MODEL, STATED HONESTLY: these writes reach the host's MTRRs.
+  //  A guest WRMSR to an MTRR therefore changes the memory type the HOST's
+  //  page tables get for that physical range.  That is a host-integrity
+  //  exposure, not a performance hint: a range the host maps WB can be made UC
+  //  (slow, coherent) or a WC/UC- range can be made WB (wrong for device
+  //  memory).  It is ACCEPTED for now because trapping MTRRs on this CPU class
+  //  requires emulating the whole MTRR surface (and the guest's MTRR values are
+  //  what the hardware must use anyway - there is no EPT to give the guest its
+  //  own memory types).  The guest DOES NOT "cannot affect" the host here: it
+  //  can, within the MTRR register set.  What the hypervisor does guarantee is
+  //  that it never writes MTRRs itself and that every other MSR below that has
+  //  a host-state field or a host use is intercepted.
+  //
   //  Wolfdale has eight variable MTRRs (0x200..0x20F), MTRRCAP (0xFE),
   //  three fixed-range MSRs (0x250/0x258/0x259), and eight 4-KiB-range
   //  fixed MSRs (0x268..0x26F), plus MTRR_DEF_TYPE (0x2FF).
@@ -511,9 +530,16 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   0x00000268, 0x00000269, 0x0000026A, 0x0000026B,
   0x0000026C, 0x0000026D, 0x0000026E, 0x0000026F,
   MSR_IA32_MTRR_DEF_TYPE,          // 0x000002FF
-  MSR_IA32_CR_PAT,                 // 0x00000277  (PAT - exists on Wolfdale)
   MSR_IA32_EBC,                   // 0x000002E0  (event-based sampling;
                                   //              benign on Wolfdale)
+
+  //
+  //  V38A: IA32_CR_PAT (0x277) is NO LONGER pass-through.  A guest WRMSR to
+  //  PAT changed the host's page-attribute table; the host's own page tables
+  //  resolve PTE PAT indices through the live MSR, and this CPU class has no
+  //  "load IA32_PAT on VM exit" control, so nothing restored it.  It is now
+  //  intercepted with a per-CPU shadow (mInterceptMsrs).
+  //
 
   //
   //  MCG_CAP / MCG_STATUS / MCG_CTRL are intercepted (v33/P2.4) so the three
@@ -522,19 +548,31 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   //
 
   //
-  //  PERF_GLOBAL_CTRL / PERF_STATUS - the kernel writes PERF_GLOBAL_CTRL
-  //  to enable the architectural PMU on every CPU at boot.
+  //  PERF_STATUS / PERF_CTL are the Core 2 P-state status/control pair; the
+  //  guest's writes are the platform's real requests and there is no VMCS
+  //  host-state field for them.  V38A leaves them pass-through so Windows'
+  //  P-state calibration keeps seeing real hardware (answering 0 made it
+  //  disable dynamic frequency control, see the v23 note above); the
+  //  host-integrity consequence is the same class as MTRR and is documented
+  //  there.  PERF_GLOBAL_CTRL (0x38F) IS intercepted - see below - because it
+  //  gates the architectural PMU counters the host can be using.
   //
-  MSR_IA32_PERF_GLOBAL_CTRL,      // 0x0000038F
   MSR_IA32_PERF_STATUS,            // 0x00000198
   MSR_IA32_PERF_CTL,               // 0x00000199   (perf control / status pair)
 
   //
-  //  VMX capability MSRs (0x00000480..0x0000048B).  These exist on
+  //  VMX capability MSRs (0x00000480..0x0000048A).  These exist on
   //  any VT-x host (including Wolfdale) and the kernel reads them to
   //  size the VMXON region / VMCS.  Windows 11 reads them only when
   //  Hyper-V is being initialised, which we disable via policy -
   //  but pass-through is harmless if the kernel reads them anyway.
+  //
+  //  V38A/M-6: the TRUE_* capability MSRs (0x48D..0x490) are NOT listed here.
+  //  They exist only when IA32_VMX_BASIC[55] is set, and this list is walked
+  //  BEFORE that fact is known.  MsrBitmapSetup clears their bitmap bits only
+  //  when the fact is true, and MsrIsPlausiblyPresent consults the same cached
+  //  bit, so pass-through, the #GP-recovery pre-validation and the diagnostics
+  //  all agree instead of contradicting each other.
   //
   MSR_IA32_VMX_BASIC,             // 0x00000480
   MSR_IA32_VMX_PINBASED_CTLS,     // 0x00000481
@@ -542,10 +580,6 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
   MSR_IA32_VMX_EXIT_CTLS,         // 0x00000483
   MSR_IA32_VMX_ENTRY_CTLS,        // 0x00000484
   MSR_IA32_VMX_PROCBASED_CTLS2,   // 0x0000048B
-  MSR_IA32_VMX_TRUE_PINBASED_CTLS,// 0x0000048D
-  MSR_IA32_VMX_TRUE_PROCBASED_CTLS,//0x0000048E
-  MSR_IA32_VMX_TRUE_EXIT_CTLS,    // 0x0000048F
-  MSR_IA32_VMX_TRUE_ENTRY_CTLS,   // 0x00000490
   MSR_IA32_VMX_MISC,              // 0x00000485
   MSR_IA32_VMX_CR0_FIXED0,        // 0x00000486
   MSR_IA32_VMX_CR0_FIXED1,         // 0x00000487
@@ -630,6 +664,34 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
     { MSR_IA32_APIC_BASE,       "APIC_BASE",         FALSE }, // route through ApicSetBaseMsr: the x2APIC gate must be virtualised
   { MSR_IA32_ARCH_CAPABILITIES, "ARCH_CAPABILITIES", FALSE }, // virtual platform: ARCH_CAP_XAPIC_DISABLE after the OS handoff.  THE ONLY entry for this MSR - do not also list it in mEmulatedMsrs[]: this table is consulted first and would make that one dead.
   { MSR_IA32_XAPIC_DISABLE_STATUS, "XAPIC_DISABLE_STATUS", FALSE }, // virtual platform: LEGACY_XAPIC_DISABLED
+  //
+  // V38A: host-integrity MSRs.  These used to be pass-through, so a guest
+  // WRMSR changed the HOST's MSR while the host kept running on its own page
+  // tables / PMU:
+  //
+  //   PAT - the host's page tables resolve PTE PAT indices through the live
+  //   IA32_PAT.  This CPU class has no "load IA32_PAT on VM exit" control, so
+  //   a guest write stayed in the MSR and silently changed the host's memory
+  //   types.  The guest now owns a shadow; the host value is never touched.
+  //   Residual fidelity note: because there is no EPT, guest PTEs ARE host
+  //   PTEs and the effective memory type is resolved with the HOST PAT.  The
+  //   guest's PAT entries 4..7 therefore stop taking effect (defaults still
+  //   give WB/WT/UC-/UC for the architectural indices), which is a performance
+  //   difference for WC guest mappings, not a correctness one (MTRR UC
+  //   dominates for device memory).  Applying the guest PAT at VM entry and
+  //   restoring the host PAT at exit was rejected: on the Bochs rig every PAT
+  //   write flushes the TLB, i.e. two flushes per VM exit, and this CPU class
+  //   cannot do it in hardware.
+  //
+  //   MISC_ENABLE - FAST_STRING / monitor-FSM are host-global and have no VMCS
+  //   host-state field.  Shadowed; the host keeps its own value.
+  //
+  //   PERF_GLOBAL_CTRL - gates the architectural PMU counters the host may be
+  //   using.  Shadowed; the host PMU stays as the firmware left it.
+  //
+  { MSR_IA32_CR_PAT,            "PAT",                FALSE },
+  { MSR_IA32_MISC_ENABLE,       "MISC_ENABLE",        FALSE },
+  { MSR_IA32_PERF_GLOBAL_CTRL,  "PERF_GLOBAL_CTRL",   FALSE },
 };
 
 //
@@ -772,6 +834,19 @@ MsrReadGuestShadow (
     // v33 (P2.4): writable shadow; the guest's MCE enable policy stays in the
     // guest and never touches the host's machine-check control.
     *Value = Ctx->GuestMcgCtrl;
+  }
+  else if (Msr == MSR_IA32_CR_PAT) {
+    // V38A: shadowed; the live IA32_PAT stays the host's firmware value.
+    *Value = Ctx->GuestPat;
+  }
+  else if (Msr == MSR_IA32_MISC_ENABLE) {
+    // V38A: shadowed; FAST_STRING / monitor-FSM are host-global otherwise.
+    *Value = Ctx->GuestMiscEnable;
+  }
+  else if (Msr == MSR_IA32_PERF_GLOBAL_CTRL) {
+    // V38A: shadowed; the host PMU counters stay disabled/enabled as the
+    // firmware left them.
+    *Value = Ctx->GuestPerfGlobalCtrl;
   }
   else {
     return EFI_NOT_FOUND;
@@ -1024,6 +1099,14 @@ MsrWriteGuestShadow (
   else if (Msr == MSR_IA32_MCG_CAP)      { /* v33: read-only - discard */ }
   else if (Msr == MSR_IA32_MCG_STATUS)   { Ctx->GuestMcgStatus = Value; }
   else if (Msr == MSR_IA32_MCG_CTRL)     { Ctx->GuestMcgCtrl = Value; }
+  //
+  // V38A: host-integrity MSRs.  Store the guest's value and NOTHING else: the
+  // live MSR must keep the host's value.  See the threat-model comment on
+  // mInterceptMsrs.
+  //
+  else if (Msr == MSR_IA32_CR_PAT)          { Ctx->GuestPat = Value; }
+  else if (Msr == MSR_IA32_MISC_ENABLE)     { Ctx->GuestMiscEnable = Value; }
+  else if (Msr == MSR_IA32_PERF_GLOBAL_CTRL){ Ctx->GuestPerfGlobalCtrl = Value; }
   else {
     return EFI_NOT_FOUND;
   }
@@ -1216,6 +1299,31 @@ MsrLogUnknown (
 }
 
 //
+// V38A/M-6: do the IA32_VMX_TRUE_* capability MSRs (0x48D..0x490) exist?
+//
+// IA32_VMX_BASIC[55] says whether the processor implements them.  The
+// pass-through list, the MSR bitmap and MsrIsPlausiblyPresent all have to
+// answer the same question: the list used to contain 0x48D..0x490
+// unconditionally while the pre-validation range stopped at 0x48A, so on a
+// Wolfdale (no TRUE_* MSRs) a guest read of 0x48D took the pass-through path,
+// #GPat in VMX root and produced a "not in known-present list" diagnostic that
+// contradicted the bitmap.  Cache the bit once - it is a property of the CPU.
+//
+STATIC
+BOOLEAN
+MsrVmxTrueCtrlsPresent (
+  VOID
+  )
+{
+  STATIC INTN  Cached = -1;
+
+  if (Cached < 0) {
+    Cached = ((AsmReadMsr64 (MSR_IA32_VMX_BASIC) & BIT55) != 0) ? 1 : 0;
+  }
+  return (BOOLEAN)(Cached == 1);
+}
+
+//
 // Walk the Wolfdale pass-through list and clear every bit so the
 // guest's accesses to those MSRs never trap.  Called from
 // VmxSetupVmcsGuest() AFTER the SetMem (..., 0xFF) initialisation.
@@ -1238,6 +1346,20 @@ MsrBitmapSetup (
     UINT32  M = mWolfdalePassthroughMsrs[i];
     MsrBitmapWriteBit      (Bitmap, M, FALSE);   // read  pass-through
     MsrBitmapWriteBitWrite (Bitmap, M, FALSE);   // write pass-through
+  }
+
+  //
+  // V38A/M-6: the TRUE_* capability MSRs are pass-through only on a CPU that
+  // reports them (IA32_VMX_BASIC[55]).  On a part without them they stay
+  // trapped, which is what the pre-validation list has always assumed.
+  //
+  if (MsrVmxTrueCtrlsPresent ()) {
+    for (i = 0; i < 4; i++) {
+      UINT32  M = (UINT32)(MSR_IA32_VMX_TRUE_PINBASED_CTLS + i);
+
+      MsrBitmapWriteBit      (Bitmap, M, FALSE);
+      MsrBitmapWriteBitWrite (Bitmap, M, FALSE);
+    }
   }
 
   //
@@ -1343,9 +1465,10 @@ MsrIsPlausiblyPresent (
   //     - 0x200..0x2FF (MTRR variable/fixed + DEF_TYPE + PAT 0x277)
   //     - 0x300..0x311 (PERF_FIXED_CTR*/CTRL - present on Wolfdale)
   //     - 0x38F (PERF_GLOBAL_CTRL)
-  //     - 0x480..0x48A (baseline VMX capability MSRs - present on any VT-x host;
-  //       0x48B secondary / 0x48C EPT-VPID / 0x48D-0x490 TRUE controls are
-  //       Nehalem+ and absent on Wolfdale)
+  //     - 0x480..0x48C (VMX capability MSRs present on any VT-x host; 0x48B
+  //       secondary and 0x48C EPT/VPID exist even though neither feature is
+  //       usable here) plus 0x48D..0x490 (TRUE_* controls) only when
+  //       IA32_VMX_BASIC[55] says they exist - V38A/M-6
   //     - 0x600..0x6FF (LBR / DEBUGCTL-aux - present, benign)
   //     - 0xC0000080..0xC0000102 (EFER..KERNEL_GS_BASE)
   //
@@ -1357,7 +1480,8 @@ MsrIsPlausiblyPresent (
       (Msr >= 0x200u && Msr <= 0x2FFu) ||
       (Msr >= 0x300u && Msr <= 0x311u) ||
       Msr == 0x38F ||
-      (Msr >= 0x480u && Msr <= 0x48Au) ||   // baseline VMX capability MSRs (present on Wolfdale; 0x48B+ secondary/EPT/TRUE are Nehalem+)
+      (Msr >= 0x480u && Msr <= 0x48Cu) ||   // baseline VMX capability MSRs; 0x48B/0x48C were already pass-through, and a part that does not implement one simply #GPs (recovered to 0)
+      ((Msr >= 0x48Du && Msr <= 0x490u) && MsrVmxTrueCtrlsPresent ()) || // TRUE_* controls only if IA32_VMX_BASIC[55]
       (Msr >= 0x600u && Msr <= 0x6FFu) ||
       (Msr >= 0xC0000080u && Msr <= 0xC0000102u)) {
     return TRUE;

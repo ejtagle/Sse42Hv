@@ -269,7 +269,8 @@ VmxEnableCr4 (
 // realistic desktop / small-server SKUs in the Windows 11 25H2
 // supported range.
 // ---------------------------------------------------------------------------
-#define SSE42HV_APIC_ID_INVALID  0xFFu
+// SSE42HV_APIC_ID_INVALID is defined in Internal.h (DxeMain.c also clears
+// entries when a CPU fails bring-up; see the H-03 fix there).
 //
 // mApicIdToCpuIndex is referenced by VmxExitAsm.S (the VM-exit
 // trampoline), so it MUST NOT be STATIC - it needs global linkage.
@@ -301,6 +302,13 @@ STATIC UINTN  mVmxDetectedCpus;
 UINTN  mVmxHostStackPoolBase = 0;
 
 //
+// Number of stack slots actually published in the pool.  Non-static because
+// VmxExitAsm.S bounds the HOST_RSP fast index by it (a fixed limit admitted
+// offsets that index past the end of gGuest[]; see the trampoline comment).
+//
+UINTN  mVmxHostStackPoolSlots = 0;
+
+//
 // TRUE when this platform has CPUs the firmware's MP services does not expose, so
 // the driver provisions and self-starts them.  On such a platform the HOST_RSP
 // fast index is DISABLED (VmxSetupVmcsHost allocates no pool): the self-started
@@ -308,7 +316,6 @@ UINTN  mVmxHostStackPoolBase = 0;
 // broke the AP's VM entry on the Clover 2-CPU rig (measured).
 //
 BOOLEAN  mVmxPlatformHasSelfStartAps = FALSE;
-STATIC UINTN   mVmxHostStackPoolSlots;
 STATIC BOOLEAN mVmxHostStackPoolTried;
 
 /**
@@ -1438,17 +1445,29 @@ VmxInitializeForCpu (
   // must survive the ZeroMem too: dropping them would make HandleInit take the
   // generic INIT path instead of the park-preserving one on that first exit.
   //
+  // V38A: Present and ApicId are published by DxeMain BEFORE the CPU's own
+  // bring-up (the firmware-CPU loop fills them for every MP-services CPU, and
+  // the self-start/post-launch paths fill them for a provisioned AP).  ZeroMem
+  // used to discard them on every CPU, which was invisible while nothing read
+  // the fields afterwards - but the H-03 launch gate and the sender-side
+  // SIPI/INIT kick do read them, and an APIC ID of 0 aliases the BSP.  Keep
+  // them across the zeroing, exactly like SelfStarted.
+  //
   {
     BOOLEAN  SelfStarted     = Ctx->SelfStarted;
     UINT8    SelfStartVector = Ctx->SelfStartVector;
     BOOLEAN  SipiPark        = Ctx->SipiPark;
     BOOLEAN  WaitForSipi     = Ctx->WaitForSipi;
+    BOOLEAN  Present         = Ctx->Present;
+    UINT32   ApicId          = Ctx->ApicId;
 
     ZeroMem (Ctx, sizeof (*Ctx));
     Ctx->SelfStarted     = SelfStarted;
     Ctx->SelfStartVector = SelfStartVector;
     Ctx->SipiPark        = SipiPark;
     Ctx->WaitForSipi     = WaitForSipi;
+    Ctx->Present         = Present;
+    Ctx->ApicId          = ApicId;
   }
 
   //
@@ -1512,6 +1531,18 @@ VmxInitializeForCpu (
   Ctx->GuestTscOffset     = 0;
   Ctx->TscOffsettingArmed = FALSE;
   Ctx->GuestDebugCtl       = 0;     // force LBR/BTF off in the guest
+  //
+  // V38A: the host-integrity MSRs that used to pass through.  PAT exists on
+  // every Intel 64 part (and on the Bochs core2 model), so read the real value
+  // the guest would have seen.  IA32_MISC_ENABLE and IA32_PERF_GLOBAL_CTRL do
+  // not exist on the Bochs model (a bare RDMSR would #GP in VMX root before the
+  // #GP recovery is installed on an AP), and a virtual CPU with no PMU has no
+  // PERF_GLOBAL_CTRL state to preserve: both shadows start at 0, the value a
+  // guest sees on a part that does not implement them.
+  //
+  Ctx->GuestPat             = AsmReadMsr64 (MSR_IA32_CR_PAT);
+  Ctx->GuestMiscEnable      = 0;
+  Ctx->GuestPerfGlobalCtrl  = 0;
 
   Status = VmxAllocateVmxonRegion (Ctx);
   if (EFI_ERROR (Status)) {

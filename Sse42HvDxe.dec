@@ -41,16 +41,24 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvVerbose|TRUE|BOOLEAN|0x00000001
 
   #
-  # Whether to crash (CpuDeadLoop) on an unhandled VM-exit. FALSE will
-  # instead try to inject #UD back into the guest, which is more useful
-  # in the field but harder to debug.
+  # Whether to crash (CpuDeadLoop) on an unhandled VM-exit.
   #
-  # Default FALSE: a single unsupported opcode (an app probing AVX, a
-  # ud2) must NOT freeze the whole machine.  The #UD is re-injected so
-  # the guest sees what it would have seen without the hypervisor.
-  # Keep TRUE only for bring-up, where a halt is easier to diagnose.
+  # V38A (audit P3): the default is now TRUE.  An exit reason with no handler
+  # means the hypervisor does not know what the instruction did; the old FALSE
+  # default advanced the guest RIP by the exit instruction length and resumed,
+  # i.e. it silently skipped an instruction whose side effects it never
+  # performed.  That is silent divergence from architectural behaviour, and it
+  # is exactly how a task-switch or GETSEC exit used to disappear.  A halt is
+  # loud and diagnosable (POST/ring evidence), which is the correct failure mode
+  # for a hypervisor.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit|FALSE|BOOLEAN|0x00000002
+  # FALSE is kept for bring-up builds that must limp through an unknown exit:
+  # the dispatcher then advances RIP by VMCS_RO_EXIT_INSTR_LENGTH (or halts
+  # when the length is unusable).  It does NOT inject #UD - that would change
+  # the instruction's meaning.  (The comment here used to claim #UD; it never
+  # did.)
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit|TRUE|BOOLEAN|0x00000002
 
   #
   # VM86 firmware-thunk unhandled #GP policy.  FALSE (default): skip the

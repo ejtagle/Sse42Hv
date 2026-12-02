@@ -1858,7 +1858,15 @@ HandleVm86Privileged (
     // the same value the long-mode guest would.
     //
     if (Msr == (UINT32)MSR_IA32_MISC_ENABLE) {
-      UINT64  Value = AsmReadMsr64 (MSR_IA32_MISC_ENABLE);
+      //
+      // V38A: MISC_ENABLE is intercepted with a per-CPU shadow (it used to be
+      // pass-through, which let the guest change the HOST's FAST_STRING bit).
+      // The long-mode path traps the WRMSR; the VM86 path must report and store
+      // the same shadow, not touch the live MSR.
+      //
+      UINTN  Vm86Cpu = VmxExitCpuIndex ();
+      UINT64  Value = (Vm86Cpu < SSE42HV_MAX_VCPU)
+                      ? gVmxContext[Vm86Cpu].GuestMiscEnable : 0;
 
       X86SetGpr64 (REG_RAX, Value & 0xFFFFFFFFull);
       X86SetGpr64 (REG_RDX, (Value >> 32) & 0xFFFFFFFFull);
@@ -1897,10 +1905,15 @@ HandleVm86Privileged (
     }
     if (Msr == (UINT32)MSR_IA32_MISC_ENABLE) {
       //
-      // Same value the long-mode guest would write through the pass-through
-      // MSR bitmap; it only clears the FAST_STRING bit here.
+      // V38A: same shadow the long-mode WRMSR path updates; the live MSR is
+      // the host's and must not be written.  This is the value the firmware's
+      // real-mode teardown expects to write back (it only clears FAST_STRING).
       //
-      AsmWriteMsr64 (MSR_IA32_MISC_ENABLE, Value);
+      UINTN  Vm86Cpu = VmxExitCpuIndex ();
+
+      if (Vm86Cpu < SSE42HV_MAX_VCPU) {
+        gVmxContext[Vm86Cpu].GuestMiscEnable = Value;
+      }
       VmxWrite (VMCS_GUEST_RIP, Rip + 2);
       return TRUE;
     }
@@ -9596,18 +9609,155 @@ STATIC UINT32 mCr3Reasserts[SSE42HV_MAX_VCPU];
 // Legacy-PAE PDPTE hygiene, required before entering a non-IA-32e guest with
 // CR4.PAE and CR0.PG.  See the call site for the measurement.
 //
-// The four PDPTEs live in a 32-byte aligned table inside the page CR3 points
-// at.  Only the reserved bits are touched, and only when the entry is present,
-// so the guest's own view of its page tables does not change.
+// A legacy-PAE PDPTE is a qword in a 32-byte aligned table (SDM Vol. 3A 4.4.1).
+// VM entry re-loads the four PDPTEs from the table CR3 names and rejects the
+// entry when a *present* entry has any of bits 1-2 / 5-8 set.  The guest's own
+// page walk sets A (bit 5) in memory, so without this hygiene the *second*
+// entry with the same CR3 is rejected even though the guest changed nothing.
 //
+// Clearing those bits is invisible to the paging walk (which ignores them), so
+// it is safe ONCE the page is known to be the guest's current PDPT.  It is NOT
+// safe merely because CR3 points at it: a 32-bit PAE CR3 can name any page in
+// RAM, so an unrelated data page whose qwords happen to have bit 0 set would be
+// silently rewritten - guest memory corruption by the hypervisor, at an
+// arbitrary point in the exit path.
+//
+// The sanitizer therefore has to *decode* the page as a PDPT first:
+//
+//   * every qword is either exactly 0 (a not-present entry) or a well-formed
+//     present PDPTE: bit 0 set, PS (bit 7) clear (PS is reserved in a PDPTE
+//     and a set PS means the page is not a PDPT), bits 62:52 clear (reserved
+//     on every MAXPHYADDR), bits 51:MAXPHYADDR clear (base below the 4 GiB
+//     MMIO hole), a non-zero page-aligned base, and bit 63 clear unless
+//     EFER.NXE is enabled;
+//   * all four entries must pass.  A 32-byte window of arbitrary guest data
+//     that satisfies this four times in a row is a PDPT for every practical
+//     purpose: each qword has to be zero or a page-aligned RAM pointer with
+//     only the flag bits set.
+//
+// With that proof the reserved-bit clear is performed (and only then).  If the
+// proof fails the write is NOT performed and VM entry fails with invalid guest
+// state, which the entry-failure ladder reports and converts into a forced #GP
+// for the guest - a loud failure instead of silent corruption.
+//
+// The decoder itself is exported to the boot KAT (VmxSanitizeLegacyPdptBuffer).
+//
+#define PDPT_RESERVED_MASK   0x1E6ULL                       // bits 1,2,5,6,7,8
+#define PDPT_ADDR_MASK       0x000FFFFFFFFFF000ULL          // bits 51:12
+#define PDPT_MAX_RAM         0xE0000000ULL                  // below the PCI/LAPIC MMIO hole
+
 STATIC UINT32 mPdptSanitized[SSE42HV_MAX_VCPU];
 
 //
-// Below-1MiB legacy-PAE CR3s are skipped (see VmxSanitizeLegacyPdpt); report
-// each CPU's first such skip once so a reason-33 entry failure has a clue
-// instead of being silent.
+// Below-1MiB legacy-PAE CR3s and pages that do not decode as a PDPT are
+// skipped; report each CPU's first such skip once so a reason-33 entry failure
+// has a clue instead of being silent.
 //
 STATIC BOOLEAN mLowPdptSkipped[SSE42HV_MAX_VCPU];
+STATIC BOOLEAN mPdptNotDecoded[SSE42HV_MAX_VCPU];
+
+/**
+  Decide whether one qword is a well-formed PDPTE (or an absent entry).
+
+  Pure predicate: no VMCS access, no writes.  Exported through
+  VmxSanitizeLegacyPdptBuffer so the KAT can pin the decision table.
+
+  @param[in] Entry  The qword read from the candidate PDPT.
+  @param[in] Nxe    TRUE when the guest's EFER.NXE is set (XD bit legal).
+
+  @retval TRUE   Entry is 0 or a present PDPTE the CPU could accept.
+  @retval FALSE  Entry cannot be a PDPTE; the page must not be rewritten.
+**/
+STATIC
+BOOLEAN
+VmxLegacyPdpteIsDecoded (
+  IN UINT64   Entry,
+  IN BOOLEAN  Nxe
+  )
+{
+  UINT64  Base;
+
+  if (Entry == 0) {
+    return TRUE;                  // not present: nothing to validate
+  }
+  if ((Entry & BIT0) == 0) {
+    return FALSE;                 // a nonzero non-present qword is not a PDPTE
+  }
+  if ((Entry & BIT7) != 0) {
+    return FALSE;                 // PS is reserved in a PDPTE (SDM Vol. 3A 4.4.1)
+  }
+  if ((Entry & 0x7FF0000000000000ULL) != 0) {
+    return FALSE;                 // bits 62:52 are reserved
+  }
+  if (!Nxe && ((Entry & BIT63) != 0)) {
+    return FALSE;                 // XD is reserved unless EFER.NXE is enabled
+  }
+  Base = Entry & PDPT_ADDR_MASK;
+  //
+  // The page directory must be a real RAM page.  Do NOT require it to be above
+  // 1 MiB: a legacy guest may legitimately keep a page directory in low
+  // memory, and excluding it would only turn a valid PDPT into a refused
+  // sanitization (and a reason-33 entry failure).  The PDPT page itself keeps
+  // the below-1MiB exclusion because that is where the driver's own reserved
+  // pages live; a page directory is only inspected, never written, by this
+  // function.
+  //
+  if (Base == 0 || (Base >= PDPT_MAX_RAM)) {
+    return FALSE;                 // a page directory must be in guest RAM
+  }
+  return TRUE;
+}
+
+/**
+  Validate and, only if the whole page decodes as a legacy-PAE PDPT, clear the
+  reserved bits in its four entries.
+
+  In/out: Entries[0..3] is the 32-byte PDPT image.  On an accepted page it is
+  updated in place and *Cleared receives the number of entries whose reserved
+  bits were cleared.  On a rejected page it is left untouched and the return
+  value is FALSE.
+
+  @param[in,out] Entries  Four PDPTE qwords.
+  @param[in]     Nxe      Guest EFER.NXE.
+  @param[out]    Cleared  Number of entries sanitized (may be NULL).
+
+  @retval TRUE   The page decodes as a PDPT; Entries holds the sanitized image.
+  @retval FALSE  Not a PDPT: do not write it.
+**/
+BOOLEAN
+VmxSanitizeLegacyPdptBuffer (
+  IN OUT UINT64   *Entries,
+  IN     BOOLEAN   Nxe,
+  OUT    UINT32   *Cleared
+  )
+{
+  UINTN   i;
+  UINT64  Entry;
+  UINT32  Count = 0;
+
+  if (Cleared != NULL) {
+    *Cleared = 0;
+  }
+  if (Entries == NULL) {
+    return FALSE;
+  }
+  for (i = 0; i < 4; i++) {
+    if (!VmxLegacyPdpteIsDecoded (Entries[i], Nxe)) {
+      return FALSE;
+    }
+  }
+  for (i = 0; i < 4; i++) {
+    Entry = Entries[i];
+    if ((Entry != 0) && ((Entry & PDPT_RESERVED_MASK) != 0)) {
+      Entries[i] = Entry & ~(UINT64)PDPT_RESERVED_MASK;
+      Count++;
+    }
+  }
+  if (Cleared != NULL) {
+    *Cleared = Count;
+  }
+  return TRUE;
+}
 
 STATIC
 VOID
@@ -9619,10 +9769,11 @@ VmxSanitizeLegacyPdpt (
   UINTN             Cr3 = 0;
   UINTN             Cr4 = 0;
   volatile UINT64  *Pdpt;
+  UINT64            Entries[4];
   UINTN             i;
   UINTN             CpuIdx;
-  UINT64            Entry;
-  BOOLEAN           Changed = FALSE;
+  UINT32            Cleared = 0;
+  BOOLEAN           Nxe;
 
   if (VmxRead (VMCS_GUEST_CR0, &Cr0) != EFI_SUCCESS ||
       VmxRead (VMCS_GUEST_CR4, &Cr4) != EFI_SUCCESS ||
@@ -9632,6 +9783,8 @@ VmxSanitizeLegacyPdpt (
   if (((Cr0 & CR0_PG) == 0) || ((Cr4 & BIT5) == 0)) {
     return;         // legacy PAE paging is not in use
   }
+
+  CpuIdx = VmxGetCurrentCpuIndex ();
 
   //
   // A legacy-PAE CR3 is 32 bits wide: bits 63:32 are not part of the address.
@@ -9649,7 +9802,7 @@ VmxSanitizeLegacyPdpt (
   // such an address could reprogram a device instead of clearing PDPTE
   // reserved bits.  Skip it and let the entry check fail normally.
   //
-  if ((UINTN)Pdpt >= 0xE0000000ULL) {
+  if ((UINTN)Pdpt >= PDPT_MAX_RAM) {
     return;
   }
   if ((UINTN)Pdpt < 0x100000) {
@@ -9663,7 +9816,6 @@ VmxSanitizeLegacyPdpt (
     // so the failure is diagnosable instead of silent.  Do not widen this
     // window without excluding the driver's own low pages first.
     //
-    CpuIdx = VmxGetCurrentCpuIndex ();
     if (CpuIdx < SSE42HV_MAX_VCPU && !mLowPdptSkipped[CpuIdx]) {
       mLowPdptSkipped[CpuIdx] = TRUE;
       DEBUG ((DEBUG_ERROR,
@@ -9673,17 +9825,44 @@ VmxSanitizeLegacyPdpt (
     }
     return;
   }
+
   for (i = 0; i < 4; i++) {
-    Entry = Pdpt[i];
-    if (((Entry & BIT0) != 0) && ((Entry & 0x1E6) != 0)) {
-      Pdpt[i] = Entry & ~(UINT64)0x1E6;
-      Changed = TRUE;
-    }
+    Entries[i] = Pdpt[i];
   }
-  if (Changed) {
-    CpuIdx = VmxGetCurrentCpuIndex ();
+  Nxe = (CpuIdx < SSE42HV_MAX_VCPU) &&
+        ((gVmxContext[CpuIdx].GuestEfer & BIT11) != 0);   // EFER.NXE
+  if (!VmxSanitizeLegacyPdptBuffer (Entries, Nxe, &Cleared)) {
+    if (CpuIdx < SSE42HV_MAX_VCPU && !mPdptNotDecoded[CpuIdx]) {
+      mPdptNotDecoded[CpuIdx] = TRUE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] legacy-PAE CR3=0x%lx does not decode as a PDPT "
+              "(entries %016lx %016lx %016lx %016lx) - NOT rewriting guest "
+              "memory; VM entry will fail loudly if the guest really is in "
+              "legacy PAE\n",
+              (UINT64)Cr3, Entries[0], Entries[1], Entries[2], Entries[3]));
+    }
+    return;
+  }
+  if (Cleared != 0) {
+    //
+    // Write back ONLY the entries this function changed.  The values came from
+    // the page itself a few instructions ago and the predicate proved the whole
+    // page is a PDPT, so this is the guest's own page-table image.
+    //
+    for (i = 0; i < 4; i++) {
+      if (Entries[i] != Pdpt[i]) {
+        Pdpt[i] = Entries[i];
+      }
+    }
     if (CpuIdx < SSE42HV_MAX_VCPU) {
       mPdptSanitized[CpuIdx]++;
+      if (mPdptSanitized[CpuIdx] == 1) {
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] legacy-PAE PDPT at CR3=0x%lx decoded (%lu entr%s "
+                "sanitized this time) - reserved bits cleared in the guest's "
+                "own table\n",
+                (UINT64)Cr3, (UINT64)Cleared, (Cleared == 1) ? "y" : "ies"));
+      }
     }
   }
 }
@@ -11529,6 +11708,30 @@ VmxExitDispatch (
                                 VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                                 (VECTOR_UD & 0xFF));
         Action = ExitActionResume;
+        break;
+
+      //
+      // V38A (audit P3): task switch (9) and GETSEC (11) had no case and fell
+      // through to the default "advance RIP and resume".  For a task switch
+      // that silently skips an entire control transfer - the guest continues
+      // after the JMP/CALL/IRET with the OLD task's state while the CPU had
+      // already committed to the new one - and for GETSEC it pretends a
+      // privileged instruction retired.  Both are unrecoverable state
+      // divergences, so name them and halt instead of limping.
+      //
+      // (Neither is reachable on the supported guests: Windows/Linux never do
+      // a hardware task switch, and GETSEC is #UD on this CPU class.  The halt
+      // is for a future guest that surprises us - a loud stop, not corruption.)
+      //
+      case VmxExitReasonTaskSwitch:
+      case VmxExitReasonGetSec:
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] UNHANDLED EXIT reason %u (%a) at rip=0x%lx - "
+                "halting cpu%lu instead of skipping the instruction\n",
+                (UINT32)Basic,
+                (Basic == VmxExitReasonTaskSwitch) ? "task-switch" : "GETSEC",
+                (UINT64)Guest->OrigRip, (UINT64)VmxExitCpuIndex ()));
+        Action = ExitActionHalt;
         break;
 
       //
