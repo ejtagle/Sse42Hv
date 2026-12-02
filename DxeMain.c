@@ -2940,6 +2940,19 @@ Sse42HvDxeEntry (
     }
   }
 
+  //
+  // V35/JOB2: GUEST_IA32_EFER (0x2806) is not implemented on this CPU class,
+  // and VmxRead no longer issues the VMREAD once the setup probe says so.
+  // That makes the shadow path (Ctx->GuestEfer + the PG=0 illusion mask)
+  // load-bearing, so pin it here: a wrong mask is a reason-34 VM-entry failure
+  // and the rigs cannot catch it on a part where the field IS supported.
+  //
+  if (!VmxEferFallbackSelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** EFER fallback KAT failed - refusing to launch the guest ***\n"));
+    return EFI_DEVICE_ERROR;
+  }
+
   {
     EFI_STATUS  KatStatus = EmulatorKAT ();
     if (EFI_ERROR (KatStatus)) {

@@ -244,6 +244,29 @@ typedef struct {
   UINT64  MsrValue;
 } VMCS_MSR_ENTRY;
 
+//
+// V35/JOB2: GUEST_IA32_EFER (VMCS field 0x2806) capability state.
+//
+// First-gen VT-x (Penryn/Wolfdale - this driver's target) and Bochs's core2
+// model do not implement the field at all: a VMREAD is rejected by the
+// implementation.  Bochs additionally prints one
+//   "VMREAD: not supported field 0x00002806"
+// line per rejected access on its own log, and the per-VM86-thunk callers
+// (GetGuestBytes / EmulatorGetPagingState) issue it hundreds of thousands of
+// times per Windows boot (538,492 of 546,381 lines in a 900 s run), which
+// truncated the runs at the log cap.
+//
+// Every caller already falls back to the software shadow (Ctx->GuestEfer) when
+// the read fails, so the access has no value on a part that rejects it.  The
+// verdict is taken from the probe VmxSetupVmcsGuest ALREADY performs at every
+// VMCS setup (VMWRITE + readback of the field); VmxRead consults it and does
+// not issue a read the part is known to reject.  Per CPU, because support can
+// differ per VMCS.
+//
+#define SSE42HV_EFER_FIELD_UNPROBED  0   ///< no verdict yet: issue the access
+#define SSE42HV_EFER_FIELD_PRESENT   1   ///< setup probe accepted the field
+#define SSE42HV_EFER_FIELD_ABSENT    2   ///< setup probe rejected it: never VMREAD it
+
 typedef struct {
   ///
   /// Physical address of the VMXON region.
@@ -680,6 +703,13 @@ typedef struct {
   BOOLEAN               ApHltWatchRetired; ///< OS owns this CPU; never HLT-park it again
   volatile UINT32       HltExitCount;     ///< HLT VM exits taken on this CPU
   volatile UINT32       ApHltParkCount;   ///< HLT exits converted to WAIT_FOR_SIPI
+  //
+  // V35/JOB2: GUEST_IA32_EFER field capability, set by the setup probe in
+  // VmxSetupVmcsGuest and honoured by VmxRead.  See the SSE42HV_EFER_FIELD_*
+  // comment above this struct: 0 = not probed (issue the access), 1 = present,
+  // 2 = rejected (skip it; every caller uses the GuestEfer shadow).
+  //
+  UINT8                 EferFieldState;   ///< SSE42HV_EFER_FIELD_* verdict
 } VMX_CPU_CONTEXT;
 
 extern VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
@@ -863,6 +893,17 @@ UINT64
 VmxDeriveGuestLma (
   IN UINT64  GuestCr0,
   IN UINT64  GuestEfer
+  );
+
+//
+// V35/JOB2: pure self-test of the EFER shadow fallback that replaces the
+// GUEST_IA32_EFER VMREAD on parts that reject the field: the PG=0 illusion
+// mask (LME/LMA must not be loaded while CR0.PG is forced on) and the promise
+// that the shadow itself keeps the guest's bits.  TRUE = pass.
+//
+BOOLEAN
+VmxEferFallbackSelfTest (
+  VOID
   );
 
 //

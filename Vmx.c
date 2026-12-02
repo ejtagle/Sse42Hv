@@ -709,13 +709,33 @@ VmxRead (
 {
   UINT32  Err;
   UINT64  V;
+  UINTN   Cpu;
 
   if (Value == NULL) {
     return EFI_INVALID_PARAMETER;
   }
 
   V = 0;
-  if ((VmxGetCurrentCpuIndex () >= SSE42HV_MAX_VCPU) || !gVmxContext[VmxGetCurrentCpuIndex ()].VmxOn) return EFI_DEVICE_ERROR;
+  Cpu = VmxGetCurrentCpuIndex ();
+  if ((Cpu >= SSE42HV_MAX_VCPU) || !gVmxContext[Cpu].VmxOn) return EFI_DEVICE_ERROR;
+  //
+  // V35/JOB2: do not issue a VMREAD the part is known to reject.
+  //
+  // GUEST_IA32_EFER (0x2806) does not exist on this CPU class (first-gen
+  // VT-x without the IA-32e guest-EFER control, and Bochs's core2 model).
+  // VmxSetupVmcsGuest already probes the field at every VMCS setup (VMWRITE
+  // + readback) and records the verdict in Ctx->EferFieldState; when the
+  // field was rejected there, the access below would fail anyway and every
+  // caller already falls back to the software shadow (Ctx->GuestEfer).  The
+  // attempt itself is not free: Bochs logs one "VMREAD: not supported field
+  // 0x00002806" line per attempt, and the per-VM86-thunk callers
+  // (GetGuestBytes / EmulatorGetPagingState) made that 538,492 of 546,381
+  // log lines in a 900 s Windows run, truncating it at the log cap.
+  //
+  if ((Field == VMCS_GUEST_IA32_EFER) &&
+      (gVmxContext[Cpu].EferFieldState == SSE42HV_EFER_FIELD_ABSENT)) {
+    return EFI_DEVICE_ERROR;
+  }
   Err = AsmVmread ((UINT64)Field, &V);
   if (Err != 0) {
     //
@@ -1061,12 +1081,37 @@ VmxSetupVmcsGuest (
   // This preserves BSP-only boot while making the AP SIPI path fail closed.
   //
   {
-    EFI_STATUS  EferStatus = VmxWrite (VMCS_GUEST_IA32_EFER, Efer);
+    EFI_STATUS  EferStatus;
+    EFI_STATUS  EferReadStatus;
     UINT64      EferCheck = 0;
-    VmxRead (VMCS_GUEST_IA32_EFER, &EferCheck);
+
+    //
+    // V35/JOB2: this write + readback IS the field-capability probe.  Its
+    // verdict is recorded in the per-CPU context and honoured by VmxRead, so
+    // a VMCS that rejects GUEST_IA32_EFER (0x2806) is never VMREAD for it
+    // again - the 538k Bochs "VMREAD: not supported field" lines per Windows
+    // boot came from the per-VM86-thunk readers, all of which fall back to
+    // Ctx->GuestEfer.  The verdict is re-probed at every VMCS setup because
+    // support can differ per VMCS (the known Bochs core2 quirk: the BSP's
+    // write fails while a fresh AP VMCS accepts it).  The readback is only
+    // issued when the write succeeded, so a rejected field costs the probe
+    // nothing.
+    //
+    Ctx->EferFieldState = SSE42HV_EFER_FIELD_UNPROBED;
+    EferStatus = VmxWrite (VMCS_GUEST_IA32_EFER, Efer);
+    if (!EFI_ERROR (EferStatus)) {
+      EferReadStatus = VmxRead (VMCS_GUEST_IA32_EFER, &EferCheck);
+    } else {
+      EferReadStatus = EFI_DEVICE_ERROR;
+    }
+    Ctx->EferFieldState = !EFI_ERROR (EferReadStatus)
+                            ? SSE42HV_EFER_FIELD_PRESENT
+                            : SSE42HV_EFER_FIELD_ABSENT;
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] EFER: local=0x%lx live_msr=0x%lx write_status=%r readback=0x%lx\n",
-            Efer, AsmReadMsr64 (MSR_IA32_EFER), EferStatus, EferCheck));
+            "[Sse42Hv] EFER: local=0x%lx live_msr=0x%lx write_status=%r readback=0x%lx VMCS field %a\n",
+            Efer, AsmReadMsr64 (MSR_IA32_EFER), EferStatus, EferCheck,
+            (Ctx->EferFieldState == SSE42HV_EFER_FIELD_PRESENT)
+              ? "usable" : "absent - shadow used, no further VMREAD"));
     if (EFI_ERROR (EferStatus)) {
       DEBUG ((DEBUG_WARN,
               "[Sse42Hv] GUEST_IA32_EFER VMWRITE failed (%r) - field "
@@ -1797,6 +1842,71 @@ VmxEferForMsrLoad (
     return Ctx->GuestEfer & ~(UINT64)(EFER_LME | EFER_LMA);
   }
   return Ctx->GuestEfer;
+}
+
+/**
+  V35/JOB2 KAT: pin the EFER shadow fallback.
+
+  GUEST_IA32_EFER (VMCS field 0x2806) is not implemented on this CPU class, so
+  every reader falls back to Ctx->GuestEfer and the VM-entry MSR-load value
+  computed by VmxEferForMsrLoad().  VmxRead now skips the rejected access
+  entirely, which makes that fallback load-bearing.  Its one non-obvious rule
+  is the PG=0 illusion: while ShadowPaging is armed the real CR0.PG is forced
+  to 1, so the value loaded at VM entry must not carry LME/LMA (VM entry would
+  fail with reason 34) while the shadow keeps them (the guest's RDMSR must see
+  its own bit).  A regression here is a boot-stopping VM-entry failure, and the
+  rigs cannot catch it on a part where the field IS supported - hence this pure
+  self-test, run before the guest is launched.
+
+  @retval TRUE   the fallback obeys the table.
+  @retval FALSE  a case failed (the caller refuses to launch the guest).
+**/
+BOOLEAN
+VmxEferFallbackSelfTest (
+  VOID
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINT64           SavedEfer;
+  BOOLEAN          SavedShadow;
+  UINT32           Checks;
+  UINT32           Fails;
+
+  Ctx         = &gVmxContext[0];
+  SavedEfer   = Ctx->GuestEfer;
+  SavedShadow = Ctx->ShadowPaging;
+  Checks      = 0;
+  Fails       = 0;
+
+  //
+  // Table: (ShadowPaging, guest EFER) -> the value the MSR-load list may load.
+  //
+  Ctx->ShadowPaging = TRUE;
+  Ctx->GuestEfer    = EFER_LME | EFER_LMA | BIT0;
+  Checks++; if (VmxEferForMsrLoad (Ctx) != BIT0) Fails++;
+  Checks++; if (Ctx->GuestEfer != (EFER_LME | EFER_LMA | BIT0)) Fails++;
+  Ctx->GuestEfer    = EFER_LME;
+  Checks++; if (VmxEferForMsrLoad (Ctx) != 0) Fails++;
+  Ctx->ShadowPaging = FALSE;
+  Checks++; if (VmxEferForMsrLoad (Ctx) != EFER_LME) Fails++;
+  Ctx->GuestEfer    = EFER_LME | EFER_LMA;
+  Checks++; if (VmxEferForMsrLoad (Ctx) != (EFER_LME | EFER_LMA)) Fails++;
+  Ctx->GuestEfer    = 0;
+  Checks++; if (VmxEferForMsrLoad (Ctx) != 0) Fails++;
+
+  Ctx->GuestEfer    = SavedEfer;
+  Ctx->ShadowPaging = SavedShadow;
+
+  if (Fails == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] KAT EFER fallback (PG=0 mask, shadow retained): PASS (%u/%u)\n",
+            Checks, Checks));
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] KAT EFER fallback FAILED: %u of %u case(s)\n",
+            Fails, Checks));
+  }
+  return (BOOLEAN)(Fails == 0);
 }
 
 /**
