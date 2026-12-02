@@ -765,6 +765,41 @@ ASM_PFX(VmxAsmPcmpistriStorm):
 .Lstorm_ret:
     ret
 
+# -----------------------------------------------------------------------------
+# UINT64 VmxAsmPcmpistriStorm4(UINTN Count)
+#
+# V38 measurement instrument: the batching counterpart of the storm above.
+# Each iteration executes FOUR back-to-back PCMPISTRI instructions (register
+# form, the exact bytes ntoskrnl executes) and then the native loop control.
+# With exit batching disabled that is four #UD exits per iteration; with it
+# enabled the exit handler should fold all four into ONE exit, because nothing
+# native sits between them.  That makes the measured exits/instruction the
+# direct proof that the mechanism works, on a synthetic run length the real
+# Windows code does not contain (see docs/V38_EXIT_BATCH.md).
+#
+# Count is the number of ITERATIONS, so Count*4 instructions are issued.
+# ECX (PCMPISTRI's index result) and the flags are written by every
+# instruction; R8 carries the counter because PCMPISTRI owns ECX.
+# -----------------------------------------------------------------------------
+ASM_GLOBAL ASM_PFX(VmxAsmPcmpistriStorm4)
+ASM_PFX(VmxAsmPcmpistriStorm4):
+    xor    %eax, %eax
+    test   %rcx, %rcx
+    jz     .Lstorm4_ret
+    mov    %rcx, %r8
+    mov    %rcx, %rax
+    pxor   %xmm0, %xmm0
+    pcmpeqb %xmm1, %xmm1
+.Lstorm4_loop:
+    .byte  0x66,0x0F,0x3A,0x63,0xC8,0x41
+    .byte  0x66,0x0F,0x3A,0x63,0xC8,0x41
+    .byte  0x66,0x0F,0x3A,0x63,0xC8,0x41
+    .byte  0x66,0x0F,0x3A,0x63,0xC8,0x41
+    dec    %r8
+    jnz    .Lstorm4_loop
+.Lstorm4_ret:
+    ret
+
 # 5b2 (V32/B4): FXSAVE64 / FXRSTOR64.
 #
 # EDK II's AsmFxSave/AsmFxRestore are the legacy 32-bit forms even on x64:

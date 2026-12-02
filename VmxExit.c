@@ -2930,6 +2930,36 @@ STATIC SSE42HV_RIP_SAMPLE mRipSamples[SSE42HV_MAX_VCPU][SSE42HV_RIP_SAMPLE_SLOTS
 STATIC UINT32             mRipSampleCount[SSE42HV_MAX_VCPU];
 STATIC UINT32             mRipSamplePrints[SSE42HV_MAX_VCPU];
 
+#if SSE42HV_EXIT_BATCH
+//
+// #UD exit batching instrument (V38).
+//
+// One #UD exit is one sample for the RIP sampler, no matter how many
+// instructions the batch folded into it, so the sampler alone cannot say
+// whether batching is possible.  These counters record the *batch length* of
+// every exit that emulated at least one instruction:
+//
+//   Hist[n]  number of #UD exits whose batch emulated exactly n instructions
+//            (n = 1 means the instruction after the #UD one was not
+//            emulatable - i.e. a native instruction followed, or TF stopped
+//            the batch - and is the count a batching scheme wants to minimise)
+//   Exits    sum of Hist[]  (#UD exits that emulated something)
+//   Emulated sum of n * Hist[n] (emulated instructions, batched or not)
+//
+// Printed next to the every-50000-samples RIP sample block, so a Windows boot
+// leaves the histogram of the whole run in the COM2 log without a new print
+// cadence.  Per CPU, like everything else on this path.
+//
+typedef struct {
+  UINT32  Hist[SSE42HV_EXIT_BATCH_MAX + 1];
+  UINT64  Exits;
+  UINT64  Emulated;
+} SSE42HV_EXIT_BATCH_STATS;
+
+STATIC SSE42HV_EXIT_BATCH_STATS mBatchStats[SSE42HV_MAX_VCPU];
+#endif
+
+
 //
 // VM86 unhandled-#GP skip accounting (defect 6c).
 //
@@ -3008,6 +3038,29 @@ VmxSampleRip (
               (UINT64)Samples[Index].Count));
     }
   }
+
+#if SSE42HV_EXIT_BATCH
+  //
+  // Batch-length histogram of this CPU, next to the sampler (same cadence).
+  // Only non-zero bins are printed, so a workload with no batching
+  // opportunities - the expected Windows shape - prints a single "h1=" term.
+  //
+  {
+    UINTN  Bin;
+
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] batch cpu%lu exits=%lu instr=%lu",
+            (UINT64)CpuIndex, (UINT64)mBatchStats[CpuIndex].Exits,
+            (UINT64)mBatchStats[CpuIndex].Emulated));
+    for (Bin = 1; Bin <= SSE42HV_EXIT_BATCH_MAX; Bin++) {
+      if (mBatchStats[CpuIndex].Hist[Bin] != 0) {
+        DEBUG ((DEBUG_ERROR, " h%lu=%lu", (UINT64)Bin,
+                (UINT64)mBatchStats[CpuIndex].Hist[Bin]));
+      }
+    }
+    DEBUG ((DEBUG_ERROR, "\n"));
+  }
+#endif
 }
 
 //
@@ -4012,6 +4065,148 @@ DumpExceptionFault (
 
 
 //
+// ---- #UD exit batching (V38) ---------------------------------------------
+//
+// After a #UD instruction has been emulated, the emulator would return to the
+// guest (VMRESUME) and the instruction after it would execute natively.  If
+// that instruction is *also* one this hypervisor must emulate (the guest would
+// #UD on it), the same exit can emulate it in place and repeat, turning N
+// exits into one.
+//
+// The "must emulate" predicate is exactly the one the #UD interception uses:
+// EmulatorEmulate() returning EFI_SUCCESS at that RIP.  There is no second
+// opcode table to keep in step with the emulator.  The speculative call is
+// rolled back unless it succeeded, so the batch commits only whole,
+// successfully emulated instructions:
+//
+//   * A fault raised by an instruction inside the batch (#PF/#GP from its
+//     memory operand, #UD from a malformed form, #NM/#XM from the XMM guards,
+//     a non-canonical address) is NOT injected from here: the batch stops
+//     before that instruction, the guest's RIP is left at it, and the guest
+//     executes it itself, so the fault is delivered by the hardware at the
+//     same RIP with the same architectural state.  EmulatorEmulate() advances
+//     RIP only on success, and every handler reads its memory operands before
+//     writing its result, so the rollback only has to cover the register
+//     state an aborted handler may have touched on its way to the fault.  The
+//     guest register file (GPRs, RIP, RFLAGS, RSP, XMM) and the emulated
+//     MXCSR are snapshotted per attempt and restored on a failed attempt.
+//     XCR0 needs no rollback: XSETBV either commits (success, part of the
+//     batch) or raises #GP without modifying XCR0.
+//
+//   * RIP/RFLAGS/RSP are written back once, after the last instruction of the
+//     batch; the VMCS sees exactly the state the last emulated instruction
+//     left.
+//
+//   * The STI/MOV-SS interruptibility shadow is consumed by the FIRST
+//     instruction of the batch and cleared once afterwards (the same
+//     architecturally correct boundary the single-shot path uses).
+//
+//   * RFLAGS.TF=1 disables batching entirely: every instruction must produce
+//     its own #DB at its own boundary.  RFLAGS.RF=1 also stops the batch: RF
+//     is a one-instruction qualifier that the processor clears when that
+//     instruction completes, and carrying it across emulated instructions
+//     would suppress an instruction breakpoint the guest may be entitled to.
+//     (RF is only ever set right after a fault re-injection, so this costs
+//     nothing on the steady-state path.)
+//
+//   * The loop is bounded (SSE42HV_EXIT_BATCH_MAX) so a pathological guest
+//     cannot keep the exit path for an unbounded time or delay an interrupt
+//     indefinitely.
+//
+// Interrupts, checked against the current code (V32/A1): external-interrupt
+// exiting is armed only for a VM86 phase (VmxSetVm86InterruptArming), so in
+// long mode and in 32-bit protected mode a maskable interrupt is never a VM
+// exit - the LAPIC delivers it to the guest.  While this loop runs we are in
+// VMX root, and a VM exit enters root mode with IF=0 (VmxRootRflags in
+// VmxExitAsm.S proves the assumption: "a VM exit loads RFLAGS with 0x2 and no
+// root path executes STI").  An interrupt that arrives during the batch is
+// therefore not taken in root mode and not lost: its IRR bit stays set in the
+// LAPIC and the processor takes it at the first instruction boundary after
+// the batch - which is the VMRESUME that ends it.  To the interrupt controller
+// the batch is one longer instruction, not a hidden interrupt; the bound keeps
+// that delay small.  SSE42HV_EXIT_BATCH_IF1_STOP=1 is available for the
+// strictest policy (never batch while IF=1), at the cost of disabling the
+// feature wherever the guest is interruptible.
+//
+// Tuning note (measured, see docs/V38_EXIT_BATCH.md): every hot #UD site in a
+// Windows boot (POPCNT in page-frame loops, PCMPISTRI in wcsrchr/memcmp loops)
+// is followed by a native instruction, so a batch almost always has length 1.
+// With SSE42HV_EXIT_BATCH=0 the loop and its snapshot are compiled out.
+//
+#if SSE42HV_EXIT_BATCH
+STATIC
+UINT32
+VmxExitBatchEmulate (
+  IN UINT32  FirstEmulated
+  )
+{
+  GUEST_CPU_STATE  Snapshot;
+  UINT32           SavedMxcsr;
+  UINT32           Length;
+  EFI_STATUS       Status;
+  UINTN            BatchCpu;
+
+  //
+  // VM86 has its own interrupt model (V32/A1 still arms external-interrupt
+  // exiting there, and the CPU ACKs the vector on the exit): do not fold
+  // instructions behind that boundary.  The same per-CPU flags the #GP skip
+  // path uses identify the VM86 phases (BSP thunk, SIPI trampoline, wake).
+  //
+  BatchCpu = VmxExitCpuIndex ();
+  if (gVmxContext[BatchCpu].GuestVm86Mode ||
+      gVmxContext[BatchCpu].SipiVm86Guest ||
+      gVmxContext[BatchCpu].WakeVm86Phase) {
+    return FirstEmulated;
+  }
+
+  Length = FirstEmulated;
+  while (Length < SSE42HV_EXIT_BATCH_MAX) {
+    //
+    // Single-step: the instruction after an emulated one must raise #DB at
+    // this boundary, so nothing may be folded in behind it.
+    //
+    if ((gGuestCurrent->OrigRflags & BIT8) != 0) {
+      break;
+    }
+    //
+    // RF (resume flag) is a one-instruction qualifier: the processor clears it
+    // when the instruction it applies to completes.  The single-shot path lets
+    // the next *native* instruction do that; a batch would carry RF across
+    // several emulated instructions, suppressing a hardware instruction
+    // breakpoint that the guest is entitled to see.  RF is only set right
+    // after a fault re-injection, so stopping costs nothing here.
+    //
+    if ((gGuestCurrent->OrigRflags & BIT16) != 0) {
+      break;
+    }
+#if SSE42HV_EXIT_BATCH_IF1_STOP
+    if ((gGuestCurrent->OrigRflags & BIT9) != 0) {
+      break;
+    }
+#endif
+    CopyMem (&Snapshot, gGuestCurrent, sizeof (Snapshot));
+    SavedMxcsr = XsaveGetGuestMxcsr ();
+    Status     = EmulatorEmulate ();
+    if (Status == EFI_SUCCESS) {
+      Length++;
+      continue;
+    }
+    //
+    // Not an instruction this hypervisor emulates, or an instruction whose
+    // emulation raised an architectural fault.  Either way the guest must see
+    // it natively at this RIP: undo whatever the aborted attempt touched and
+    // hand the instruction back to the guest.
+    //
+    CopyMem (gGuestCurrent, &Snapshot, sizeof (Snapshot));
+    XsaveSetGuestMxcsr (SavedMxcsr);
+    EmulatorClearPendingFault ();
+    break;
+  }
+  return Length;
+}
+#endif
+
+//
 // GPR bracket across exception exits.  Defined with the other diagnostics
 // below, but HandleException (above it in the file) must be able to mark the
 // paths that legitimately emulate an instruction and therefore may write guest
@@ -4381,6 +4576,34 @@ HandleException (
   if (Status == EFI_SUCCESS) {
     VMX_BENCH_START (VmxBenchSlotUdPost);
     //
+    // V38: one exit may emulate more than one instruction.  The first one is
+    // the #UD instruction above; while the instruction at the updated RIP is
+    // also one this hypervisor emulates, emulate it here too.  The helper
+    // returns the number of instructions committed and leaves gGuestCurrent at
+    // the boundary after the last of them (a failed speculative instruction is
+    // rolled back).  With SSE42HV_EXIT_BATCH=0 the helper does not exist and
+    // the block below sees exactly the single instruction it always did.
+    //
+#if SSE42HV_EXIT_BATCH
+    {
+      UINTN   BatchCpu = VmxExitCpuIndex ();
+      UINT32  BatchLen;
+
+      BatchLen = VmxExitBatchEmulate (1);
+      if (BatchCpu >= SSE42HV_MAX_VCPU) {
+        BatchCpu = 0;
+      }
+      mBatchStats[BatchCpu].Exits++;
+      mBatchStats[BatchCpu].Emulated += BatchLen;
+      //
+      // BatchLen is >= 1 and <= SSE42HV_EXIT_BATCH_MAX by construction; the
+      // guard is belt-and-braces for the array index.
+      //
+      mBatchStats[BatchCpu].Hist[MIN (BatchLen,
+                                      (UINT32)SSE42HV_EXIT_BATCH_MAX)]++;
+    }
+#endif
+    //
     // V32/B3: the emulated instruction retired, so apply the architectural
     // instruction-boundary effects the processor would have applied itself.
     //
@@ -4391,14 +4614,16 @@ HandleException (
     //     guest non-interruptible for one extra instruction with no
     //     architectural reason, and VM entry rejects some injections while it
     //     is set (the same InvalidGuestState the interrupt-delivery path works
-    //     around).
+    //     around).  The shadow belongs to the first instruction of a batch and
+    //     is consumed by it, so the clear happens once, after the batch.
     //
     //   * RFLAGS.TF: a debug trap (#DB) is raised at the instruction boundary
     //     after the instruction.  This IS that boundary.  The processor clears
     //     TF before vectoring the trap, so clear it here too - otherwise the
     //     injected #DB's handler would trap again on its own first instruction.
     //     RF is not set: #DB from TF is a trap, not a fault, and the instruction
-    //     has completed.
+    //     has completed.  (A batch never runs with TF=1: the helper stops after
+    //     the first instruction, so this is that instruction's boundary.)
     //
     {
       UINT64  Interruptibility = 0;
@@ -6204,7 +6429,156 @@ VmxExitSummary (
     }
   }
   DEBUG ((DEBUG_ERROR, "\n"));
+
+#if SSE42HV_EXIT_BATCH
+  //
+  // Final batch-length histogram, from the relocated copy (this runs in guest
+  // mode; the exit handler incremented that copy).
+  //
+  {
+    SSE42HV_EXIT_BATCH_STATS  *Stats;
+    UINT64                    BatchExits = 0;
+    UINT64                    BatchInstr = 0;
+    UINTN                     Cpu;
+    UINTN                     Bin;
+
+    Stats = (SSE42HV_EXIT_BATCH_STATS *)
+            VmxHostGetRelocatedSymbol ((UINTN)mBatchStats);
+    if (Stats == NULL) {
+      Stats = mBatchStats;
+    }
+    for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+      BatchExits += Stats[Cpu].Exits;
+      BatchInstr += Stats[Cpu].Emulated;
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] batch-summary why=%a exits=%lu instr=%lu",
+            Why, BatchExits, BatchInstr));
+    for (Bin = 1; Bin <= SSE42HV_EXIT_BATCH_MAX; Bin++) {
+      UINT64  BinCount = 0;
+
+      for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+        BinCount += Stats[Cpu].Hist[Bin];
+      }
+      if (BinCount != 0) {
+        DEBUG ((DEBUG_ERROR, " h%lu=%lu", (UINT64)Bin, BinCount));
+      }
+    }
+    DEBUG ((DEBUG_ERROR, "\n"));
+  }
+#endif
 }
+
+#if SSE42HV_EXIT_BENCH
+#if SSE42HV_EXIT_BATCH
+/**
+  Sum the per-CPU batch counters of the relocated image copy.
+
+  Called from guest-mode code (the storm), where the literal addresses of the
+  counters name the ORIGINAL image's BSS; the exit handler increments the
+  RELOCATED copy.  Same two-copy rule as VmxExitSummary.
+**/
+STATIC
+VOID
+VmxBatchReadTotals (
+  OUT UINT64  *Exits,
+  OUT UINT64  *Instr
+  )
+{
+  SSE42HV_EXIT_BATCH_STATS  *Stats;
+  UINTN                     Cpu;
+
+  *Exits = 0;
+  *Instr = 0;
+  Stats  = (SSE42HV_EXIT_BATCH_STATS *)
+           VmxHostGetRelocatedSymbol ((UINTN)mBatchStats);
+  if (Stats == NULL) {
+    Stats = mBatchStats;
+  }
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    *Exits += Stats[Cpu].Exits;
+    *Instr += Stats[Cpu].Emulated;
+  }
+}
+#endif  // SSE42HV_EXIT_BATCH
+
+/**
+  V38 measurement: exits/instruction of a synthetic run length of 4.
+
+  The measured Windows workload has no run of consecutive emulated instructions
+  (each hot #UD instruction is followed by a native one), so it cannot show
+  whether the batching loop works or what it would save.  This storm can: it
+  executes Count iterations of four back-to-back PCMPISTRI instructions - bytes
+  the guest really #UDs on - so with batching off it costs 4*Count exits and
+  with batching on it must cost Count exits (one per iteration).  Runs in guest
+  mode, like VmxBenchStorm (DxeMain calls it right after that one, before
+  interrupts are re-enabled), so every instruction is a genuine #UD exit.
+
+  Markers are DEBUG_ERROR so the external marker-timestamp tool can turn
+  BATCHSTART -> BATCHDONE into a host wall time, exactly like [THRU] Pn/Dn.
+**/
+VOID
+VmxBatchStorm (
+  VOID
+  )
+{
+  UINTN   Count;
+  UINT64  T0;
+  UINT64  T1;
+  UINT64  ExitsBefore;
+  UINT64  ExitsAfter;
+#if SSE42HV_EXIT_BATCH
+  UINT64  BatchExitsBefore;
+  UINT64  BatchInstrBefore;
+  UINT64  BatchExitsAfter;
+  UINT64  BatchInstrAfter;
+#endif
+  UINT32  *Total;
+
+  Count = FixedPcdGet32 (PcdSse42HvExitBenchCount);
+  if (Count == 0) {
+    return;
+  }
+
+  Total = (UINT32 *)VmxHostGetRelocatedSymbol ((UINTN)&mTotalExits);
+  if (Total == NULL) {
+    Total = &mTotalExits;
+  }
+
+#if SSE42HV_EXIT_BATCH
+  VmxBatchReadTotals (&BatchExitsBefore, &BatchInstrBefore);
+#endif
+  ExitsBefore = *Total;
+  DEBUG ((DEBUG_ERROR, "[THRU] BATCHSTART count=%lu insn=%lu\n",
+          (UINT64)Count, (UINT64)Count * 4));
+  T0 = AsmReadTsc ();
+  (VOID)VmxAsmPcmpistriStorm4 (Count);
+  T1 = AsmReadTsc ();
+  ExitsAfter = *Total;
+#if SSE42HV_EXIT_BATCH
+  VmxBatchReadTotals (&BatchExitsAfter, &BatchInstrAfter);
+  DEBUG ((DEBUG_ERROR,
+          "[THRU] BATCHDONE t=%lu instr=%lu exits=%lu batch-exits=%lu "
+          "batch-instr=%lu\n",
+          T1 - T0, (UINT64)Count * 4, (UINT64)(ExitsAfter - ExitsBefore),
+          BatchExitsAfter - BatchExitsBefore,
+          BatchInstrAfter - BatchInstrBefore));
+#else
+  DEBUG ((DEBUG_ERROR,
+          "[THRU] BATCHDONE t=%lu instr=%lu exits=%lu\n",
+          T1 - T0, (UINT64)Count * 4, (UINT64)(ExitsAfter - ExitsBefore)));
+#endif
+}
+#else
+VOID
+VmxBatchStorm (
+  VOID
+  )
+{
+}
+#endif
+
+
 
 /**
   V28: turn a firmware AP's interrupt-disabled HLT into the WAIT_FOR_SIPI park.

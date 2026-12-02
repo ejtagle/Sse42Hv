@@ -19,6 +19,49 @@
 #include "VmxBench.h"
 
 //
+// #UD exit batching (V38).  After a #UD instruction has been emulated, the
+// exit handler may emulate the instruction at the updated RIP in place when
+// that instruction would also #UD, instead of returning to the guest and
+// taking a second exit.  See the long rationale at VmxExitBatchEmulate() in
+// VmxExit.c for the exact contract (rollback, faults, TF, interrupt latency).
+//
+// 0 = off (the shipping default: the V38 measurement in
+// docs/V38_EXIT_BATCH.md found the Windows workload has no runs of
+// consecutive emulated instructions to batch - every hot emulated instruction
+// is followed by a native one - so the feature only adds work).
+// 1 = on (measurement builds; tools\build_v38b.ps1 -Batch 1).
+//
+#ifndef SSE42HV_EXIT_BATCH
+#define SSE42HV_EXIT_BATCH  0
+#endif
+
+//
+// Upper bound on the instructions one exit may emulate.  Bounds both the VMX
+// root time an exit can spend and the interrupt delay a batch can introduce
+// (an interrupt that arrives while the batch runs stays pending in the LAPIC
+// and is delivered at the instruction boundary the batch's VMRESUME creates).
+//
+#ifndef SSE42HV_EXIT_BATCH_MAX
+#define SSE42HV_EXIT_BATCH_MAX  64
+#endif
+
+//
+// Strict interrupt policy: stop the batch whenever the guest's RFLAGS.IF is 1,
+// i.e. allow batching only in interrupt-disabled contexts.  This is
+// "architecturally exact" in the strongest reading (no interrupt is delayed at
+// all) but it disables the feature in every interruptible OS context, which is
+// where the emulated instructions are.  The default keeps batching under IF=1:
+// the VM-exit entry runs in VMX root with IF=0 (VmxRootRflags: "a VM exit loads
+// RFLAGS with 0x2"), so no interrupt can be delivered anywhere but at the VM
+// entry that ends the batch, and the IRR bit stays set until then - the batch
+// is one longer instruction to the interrupt controller, not a hidden
+// interrupt.
+//
+#ifndef SSE42HV_EXIT_BATCH_IF1_STOP
+#define SSE42HV_EXIT_BATCH_IF1_STOP  0
+#endif
+
+//
 // Shadow paging: keep the real guest legal (PG=1, PAE=1, CR3 -> identity)
 // while the read shadow reports what the guest asked for.  Needed by guests
 // that insist on paging off (legacy boot protocols); Windows does not.

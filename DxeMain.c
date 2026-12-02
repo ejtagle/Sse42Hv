@@ -3608,6 +3608,15 @@ Sse42HvDxeEntry (
   //
   VmxBenchStorm ();
 
+  //
+  // V38: the batching counterpart of the storm above.  Same window (guest mode,
+  // before interrupts are enabled), same PCD gating, so a bench build measures
+  // both the per-exit cost (VmxBenchStorm) and the exits/instruction a batch of
+  // four consecutive emulated instructions costs (VmxBatchStorm).  A no-op in
+  // every non-bench build and when batching is compiled out.
+  //
+  VmxBatchStorm ();
+
   gBS->RestoreTPL (OldTpl);
 
   //
