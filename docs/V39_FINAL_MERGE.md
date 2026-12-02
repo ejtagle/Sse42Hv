@@ -126,7 +126,7 @@ interactive prompt inside a sane budget:
 | arm | image | wall | stop | KAT | shell | result |
 |---|---|---|---|---|---|---|
 | `v39w1` | `Sse42HvDxe_v39_diag.efi` (`FD1E2622...`) | 2100 s | budget | 128/0 | startnet console at ~1456 s, `wpeinit` still running at 2099 s | no prompt -> keys queued in the startnet console never executed |
-| `v39w2` | `Sse42HvDxe_v39_prod.efi` (`42F87846...`) | 2100.2 s | budget | - (prod PCDs) | **Administrator `cmd.exe` prompt at ~1000 s** | **`NUMBER_OF_PROCESSORS=2` captured** |
+| `v39w2` | `Sse42HvDxe_v39_prod.efi` (`42F87846...`) | 2100.2 s | budget | - (prod PCDs) | **startnet console ~648 s, Administrator `cmd.exe` prompt by ~743 s** | **`NUMBER_OF_PROCESSORS=2` captured** |
 
 Both arms: `exit=0` (the harness kills Bochs at budget), `disk_unchanged=true`,
 container unchanged.  `v39w2` stop is `budget`; the screen was still changing
@@ -154,8 +154,9 @@ after the interactive prompt: the pre-prompt flood is what the v37 arms lost.
 
 ### 7.2 Diag log from `v39w1` (same source tree, diag image)
 
-`wpeinit` never returned in diag (it had returned by ~1000 s in prod), but the
-diag arm is the one that carries the per-CPU and PDPT evidence:
+`wpeinit` never returned in diag (in prod the interactive prompt was already up
+at 743 s), but the diag arm is the one that carries the per-CPU and PDPT
+evidence:
 
 ```
 [KAT] === Summary: 128 passed, 0 failed ===
