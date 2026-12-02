@@ -418,18 +418,22 @@ extern VOID EFIAPI VmxHostFatalException (VOID);
 // An NMI that arrives while the CPU is already in root - during any exit
 // handler - is delivered through this IDT; without a dedicated entry it lands
 // on VmxHostFatalException's cli/hlt sink and stops the machine.  The handler
-// records the event (count + interrupted RIP) and returns; see VmxExitAsm.S.
+// records the event (count + interrupted RIP + this CPU's pending byte) and
+// returns; see VmxExitAsm.S.  VmxExitDispatch then injects the pending NMI into
+// the guest, or keeps it pending until the guest can take it (v33: never drop).
 //
 #define VMX_HOST_NMI_VECTOR  2
 
 extern VOID EFIAPI VmxHostNmiHandler (VOID);
 
 //
-// Written by VmxHostNmiHandler (VmxExitAsm.S), read by VmxExitDispatch.
-// volatile: the handler runs asynchronously with respect to that reader.
+// Written by VmxHostNmiHandler (VmxExitAsm.S), read/cleared by
+// VmxDeliverPendingRootNmi (VmxExit.c).  volatile: the handler runs
+// asynchronously with respect to those readers.
 //
 volatile UINT64  gVmxRootNmiCount   = 0;
 volatile UINT64  gVmxRootNmiLastRip = 0;
+volatile UINT8   gVmxRootNmiPending[SSE42HV_MAX_VCPU] = { 0 };
 
 //
 // H2 (v0.25.8): dedicated #GP handler for VMX root.  Recovers from a

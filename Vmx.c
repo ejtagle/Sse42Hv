@@ -1256,6 +1256,13 @@ VmxInitializeForCpu (
   Ctx->GuestGsBase        = AsmReadMsr64 (MSR_IA32_GS_BASE);
   Ctx->GuestKernelGsBase  = AsmReadMsr64 (MSR_IA32_KERNEL_GS_BASE);
   Ctx->GuestTscAdjust     = 0;
+  //
+  // v33 (P1.2): the VMX TSC offset starts at 0, i.e. the guest sees the host
+  // TSC exactly as before TSC offsetting was armed.  TscOffsettingArmed is set
+  // by VmxSetupVmcsControls after the control readback.
+  //
+  Ctx->GuestTscOffset     = 0;
+  Ctx->TscOffsettingArmed = FALSE;
   Ctx->GuestDebugCtl       = 0;     // force LBR/BTF off in the guest
 
   Status = VmxAllocateVmxonRegion (Ctx);
@@ -2167,9 +2174,13 @@ VmxSetupVmcsControls (
   //     default path (N2 fix below - they fall through to the
   //     ExitActionHalt default, which is now safe per V20).
   //
-  //   * PROC_USE_TSC_OFFSETTING (bit 3) is NOT armed here; TSC offsetting
-  //     is handled via the MSR bitmap trap path in Batch D (V9).
-  //
+  //   * PROC_USE_TSC_OFFSETTING (bit 3): armed here as of v33.  A guest WRMSR
+  //     to IA32_TSC cannot be allowed to write the physical TSC (the host uses
+  //     it too), so the guest's write is turned into a TSC offset.  Windows'
+  //     HalpRestoreTsc writes the TSC on resume to synchronise CPUs; dropping
+  //     it left per-CPU skew and made QueryUnbiasedInterruptTime go backwards
+  //     (CLOCK_WATCHDOG_TIMEOUT).  See Msr.c (MsrApplyTscWrite) and
+  //     VmxSetupVmcsControls (TSC_OFFSET write + readback).
   //
   // CR3-load/store exiting.  The shadow-paging model (and the SIPI AP launch
   // that now depends on it) intercepts every guest `mov cr3`; on this CPU
@@ -2185,6 +2196,7 @@ VmxSetupVmcsControls (
   //
   ProcCtrls = PROC_USE_MSR_BITMAPS
             | PROC_USE_IO_BITMAPS
+            | PROC_USE_TSC_OFFSETTING
             | PROC_CR3_LOAD_EXITING
             | PROC_CR3_STORE_EXITING;   // use the I/O bitmaps (passthrough except ACPI PM)
   ProcCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS
@@ -2205,6 +2217,36 @@ VmxSetupVmcsControls (
               (UINT32)((ReadBack >> 31) & 1)));
     } else {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMX: procbased ctrls VMREAD failed\n"));
+    }
+  }
+
+  //
+  // v33 (P1.2): TSC offsetting.  The control was *requested* above and masked
+  // against the capability MSRs by VmxReadCtlMsr; only the readback proves the
+  // hardware accepted it.  With the bit set, RDTSC/RDTSCP in non-root add
+  // VMCS_CTRL_TSC_OFFSET, so a guest WRMSR to IA32_TSC becomes "change the
+  // offset" and the physical TSC (which the host and the other vCPUs use) is
+  // never written.  If the bit was refused, keep the old behaviour but say so
+  // loudly: Msr.c then logs every dropped TSC/TSC_ADJUST write, which is the
+  // minimum the audit asks for to prove whether Windows issues the write.
+  //
+  {
+    UINTN  TscReadBack = 0;
+
+    if ((AsmVmread (VMCS_CTRL_PROCESSOR, &TscReadBack) == 0) &&
+        ((TscReadBack & PROC_USE_TSC_OFFSETTING) != 0)) {
+      Ctx->TscOffsettingArmed = TRUE;
+      (VOID)VmxWrite (VMCS_CTRL_TSC_OFFSET, (UINTN)Ctx->GuestTscOffset);
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VMX: TSC offsetting ARMED (proc=0x%lx, TSC_OFFSET=0x%lx) "
+              "- guest WRMSR IA32_TSC is honoured through the offset\n",
+              (UINT64)TscReadBack, (UINT64)Ctx->GuestTscOffset));
+    } else {
+      Ctx->TscOffsettingArmed = FALSE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VMX: TSC offsetting REFUSED by hardware (proc=0x%lx, "
+              "bit 3=0) - guest WRMSR IA32_TSC/TSC_ADJUST will be DROPPED and "
+              "logged\n", (UINT64)TscReadBack));
     }
   }
 

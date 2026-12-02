@@ -443,6 +443,14 @@ MsrTraceLine (
 // APIC_BASE - xAPIC - exactly as before.  Only the OS handoff opts into the
 // x2APIC-only virtual platform.
 //
+//
+// v33 (P3): one ERROR-level line at the OS handoff recording the guest-visible
+// x2APIC capability.  CPUID.1:ECX[21] is gated on ApicX2ApicPlatformLocked(),
+// so this line and the CPUID answer are the same decision - a serial capture
+// can prove which profile the guest got without an INFO-level build.
+//
+STATIC BOOLEAN  mX2ApicCapabilityLogged;
+
 VOID
 ApicLockX2ApicPlatform (
   VOID
@@ -471,6 +479,12 @@ ApicLockX2ApicPlatform (
   // platform every Clover rig already boots.
   //
   if (!FeaturePcdGet (PcdSse42HvForceX2ApicPlatform)) {
+    if (!mX2ApicCapabilityLogged) {
+      mX2ApicCapabilityLogged = TRUE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] x2APIC capability: CPUID.1:ECX[21]=0, APIC_BASE[10]=0, "
+              "MADT type-0 (xAPIC platform profile)\n"));
+    }
     return;
   }
   if (mX2ApicPlatformLocked) {
@@ -512,6 +526,12 @@ ApicLockX2ApicPlatform (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] x2APIC platform locked for the OS: APIC_BASE[10]=1, "
           "ARCH_CAP_XAPIC_DISABLE reported (our own vendor, no KVM interface)\n"));
+  if (!mX2ApicCapabilityLogged) {
+    mX2ApicCapabilityLogged = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] x2APIC capability: CPUID.1:ECX[21]=1, APIC_BASE[10]=1, "
+            "MADT type-9 (x2APIC platform profile)\n"));
+  }
 }
 
 BOOLEAN
@@ -689,6 +709,43 @@ ApicGetIpiDropped (
 //
 // Counters for the destination decoding, reported by ApicTraceLine.
 //
+//
+// v33 (P2.2): the ICR delivery-status wait used to poll the MMIO register up to
+// 1,000,000 times, twice per IPI, in VMX root with interrupts off. Measured on
+// this rig family a stuck ICR then costs tens of milliseconds of root time per
+// IPI - enough to trip a guest watchdog. 10,000 polls with PAUSE between them
+// bounds the whole wait to roughly a millisecond, and a timeout is reported so
+// a lost IPI is never silent.
+//
+#define APIC_ICR_SPIN_LIMIT  10000
+
+STATIC UINT32  mApicIcrTimeouts;
+
+STATIC
+BOOLEAN
+ApicIcrWaitIdle (
+  IN volatile UINT32  *IcrLowReg,
+  IN CONST CHAR8      *What
+  )
+{
+  UINTN  Spin;
+
+  for (Spin = 0; Spin < APIC_ICR_SPIN_LIMIT; Spin++) {
+    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
+      return TRUE;
+    }
+    CpuPause ();
+  }
+  InterlockedIncrement (&mApicIcrTimeouts);
+  if ((mApicIcrTimeouts <= 8) || ((mApicIcrTimeouts % 256) == 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] APIC: ICR delivery-status stayed busy for %u polls (%a) - "
+            "giving up; that IPI may be lost (%lu timeout(s))\n",
+            (UINT32)APIC_ICR_SPIN_LIMIT, What, (UINT64)mApicIcrTimeouts));
+  }
+  return FALSE;
+}
+
 /**
   Issue one ICR write through the real local APIC with a PHYSICAL destination.
 
@@ -707,7 +764,6 @@ ApicSendIcrPhysical (
   UINTN             Base;
   volatile UINT32  *IcrLowReg;
   volatile UINT32  *IcrHighReg;
-  UINTN             Spin;
 
   if (DestApicId > 0xFF) {
     //
@@ -722,12 +778,7 @@ ApicSendIcrPhysical (
   IcrLowReg  = (volatile UINT32 *)(Base + XAPIC_ICR_LOW);
   IcrHighReg = (volatile UINT32 *)(Base + XAPIC_ICR_HIGH);
 
-  for (Spin = 0; Spin < 1000000; Spin++) {
-    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
-      break;
-    }
-  }
-  if (Spin >= 1000000) {
+  if (!ApicIcrWaitIdle (IcrLowReg, "physical IPI pre-write")) {
     return EFI_TIMEOUT;
   }
 
@@ -735,12 +786,8 @@ ApicSendIcrPhysical (
   *IcrLowReg  = IcrLow &
                 ~(XAPIC_ICR_SHORTHAND_MASK | XAPIC_ICR_LOGICAL_DEST);
 
-  for (Spin = 0; Spin < 1000000; Spin++) {
-    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
-      return EFI_SUCCESS;
-    }
-  }
-  return EFI_TIMEOUT;
+  return ApicIcrWaitIdle (IcrLowReg, "physical IPI post-write") ?
+         EFI_SUCCESS : EFI_TIMEOUT;
 }
 
 UINT64
@@ -1176,7 +1223,6 @@ ApicSendInitIpi (
   UINTN             Base;
   volatile UINT32  *IcrLowReg;
   volatile UINT32  *IcrHighReg;
-  UINTN             Spin;
 
   Base       = ApicMmioBase ();
   IcrLowReg  = (volatile UINT32 *)(Base + XAPIC_ICR_LOW);
@@ -1184,26 +1230,18 @@ ApicSendInitIpi (
 
   //
   // Bounded, but generous: the ICR clears as soon as the IPI is accepted, which
-  // is microseconds in this emulator.
+  // is microseconds in this emulator.  v33: the spin is bounded to ~1 ms and a
+  // timeout is logged (see ApicIcrWaitIdle).
   //
-  for (Spin = 0; Spin < 1000000; Spin++) {
-    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
-      break;
-    }
-  }
-  if (Spin >= 1000000) {
+  if (!ApicIcrWaitIdle (IcrLowReg, "INIT IPI pre-write")) {
     return EFI_TIMEOUT;
   }
 
   *IcrHighReg = ((DestApicId & 0xFF) << 24);
   *IcrLowReg  = XAPIC_ICR_INIT_ASSERT;
 
-  for (Spin = 0; Spin < 1000000; Spin++) {
-    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
-      return EFI_SUCCESS;
-    }
-  }
-  return EFI_TIMEOUT;
+  return ApicIcrWaitIdle (IcrLowReg, "INIT IPI post-write") ?
+         EFI_SUCCESS : EFI_TIMEOUT;
 }
 
 /**
@@ -1234,30 +1272,20 @@ ApicSendSipi (
   UINTN             Base;
   volatile UINT32  *IcrLowReg;
   volatile UINT32  *IcrHighReg;
-  UINTN             Spin;
 
   Base       = ApicMmioBase ();
   IcrLowReg  = (volatile UINT32 *)(Base + XAPIC_ICR_LOW);
   IcrHighReg = (volatile UINT32 *)(Base + XAPIC_ICR_HIGH);
 
-  for (Spin = 0; Spin < 1000000; Spin++) {
-    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
-      break;
-    }
-  }
-  if (Spin >= 1000000) {
+  if (!ApicIcrWaitIdle (IcrLowReg, "SIPI pre-write")) {
     return EFI_TIMEOUT;
   }
 
   *IcrHighReg = ((DestApicId & 0xFF) << 24);
   *IcrLowReg  = XAPIC_ICR_SIPI_ASSERT | ((UINT32)Vector & 0xFF);
 
-  for (Spin = 0; Spin < 1000000; Spin++) {
-    if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
-      return EFI_SUCCESS;
-    }
-  }
-  return EFI_TIMEOUT;
+  return ApicIcrWaitIdle (IcrLowReg, "SIPI post-write") ?
+         EFI_SUCCESS : EFI_TIMEOUT;
 }
 
 /**

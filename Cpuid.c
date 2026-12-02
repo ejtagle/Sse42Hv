@@ -463,7 +463,34 @@ CpuidHandle (
       // Hypervisor present.  Lets the guest know to query the
       // 0x40000000 leaf (where we publish our vendor signature).
       //
-      Ecx |= CPUID_FEATURE_X2APIC;
+      //
+      // x2APIC (audit A/I, adjudicated in v33): advertise the capability only
+      // when the virtual platform really IS x2APIC
+      // (ApicX2ApicPlatformLocked(), i.e. PcdSse42HvForceX2ApicPlatform).
+      //
+      // In the default profile the MADT keeps the firmware's type-0 (xAPIC)
+      // entries and the guest drives the real 0xFEE00000 LAPIC page, so an
+      // x2APIC capability bit describes a platform that does not exist.  This
+      // is safe for Windows: every Windows run in the v31/ab_* evidence sets
+      // (with the bit set) contains no "APIC_BASE <- ... (x2APIC enabled)"
+      // line and no guest x2APIC MSR access - the HAL already ignored the bit
+      // because the MADT has no type-9 entries.  The Linux x2APIC profile
+      // locks the platform at the OS handoff, so it keeps the bit and its
+      // try_to_enable_x2apic() path is unchanged.
+      //
+      // NOTE for the record: the audit's premise that "x2APIC=1 with
+      // CPUID.7:EDX[29] ARCH_CAPABILITIES=0 is impossible on real silicon" is
+      // false - Haswell/Zen report exactly that (measured on the lab's
+      // i7-4790: CPUID.1:ECX[21]=1, CPUID.7.0:EDX[29]=0).  What is incoherent
+      // is the capability bit disagreeing with the MADT, which this gate
+      // fixes; the ARCH_CAP bit stays tied to the same lock for a different
+      // reason (the MSR only reports ARCH_CAP_XAPIC_DISABLE in that profile).
+      //
+      if (ApicX2ApicPlatformLocked ()) {
+        Ecx |= CPUID_FEATURE_X2APIC;
+      } else {
+        Ecx &= ~CPUID_FEATURE_X2APIC;
+      }
       Ecx |= CPUID_FEATURE_HYPERVISOR;
       break;
 

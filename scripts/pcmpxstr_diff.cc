@@ -338,7 +338,7 @@ static int emit_kat(const char *path, bool neg_len)
     "  UINT8   Xmm0[16];\n"
     "} PCM_PXSTR_KAT_VECTOR;\n\n");
 
-  unsigned count = 4 * 256 + 6 + (neg_len ? 2 : 0) + 8;
+  unsigned count = 4 * 256 + 6 + (neg_len ? 2 : 0) + 8 + 9;
   fprintf (f, "#define PCMPXSTR_KAT_COUNT  %u\n\n", count);
   fprintf (f, "STATIC CONST PCM_PXSTR_KAT_VECTOR  mPcmpxstrKat[PCMPXSTR_KAT_COUNT] = {\n");
 
@@ -377,6 +377,34 @@ static int emit_kat(const char *path, bool neg_len)
   memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
   B.b[0] = 'x'; B.b[1] = 'y'; B.b[2] = 'a'; B.b[3] = 'b';
   emit_vector(f, 1, 0x0C, 0, 0, A, B);
+  //
+  // R3b (v33 audit adjudication): explicit-length EQUAL_ORDERED with LenA = 0.
+  // The audit claimed "returns all-ones; hardware returns 0 for all j".  The
+  // all-ones result is what real hardware does: measured on an Intel Core
+  // i7-4790 (Haswell, SSE4.2 present) with `_mm_cmpestri/`_mm_cmpestrm`,
+  // LenA=0 / LenB=8 / imm8=0x0C gives index 0 and IntRes2 = 0xFFFF; polarity
+  // 0x1C gives 0x0000, 0x2C gives 0xFFFF, 0x3C gives 0xFF00; word form
+  // imm8=0x0D gives 0x00FF and 0x1D gives 0x0000.  These rows pin all four
+  // polarities in both element sizes against the oracle so the claim cannot be
+  // "fixed" into a regression later.
+  //
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  for (int i = 0; i < 8; i++) B.b[i] = (UINT8)('A' + i);
+  emit_vector(f, 2, 0x0C, 0, 8, A, B);    // ESTRI positive
+  emit_vector(f, 3, 0x0C, 0, 8, A, B);    // ESTRM positive
+  emit_vector(f, 2, 0x1C, 0, 8, A, B);    // negative
+  emit_vector(f, 2, 0x2C, 0, 8, A, B);    // masked positive
+  emit_vector(f, 2, 0x3C, 0, 8, A, B);    // masked negative
+  // Word form: B = { 0x100, 0x101, ... }, LenA = 0.
+  memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
+  for (int i = 0; i < 8; i++) {
+    B.b[2 * i]     = (UINT8)(0x00 + i);
+    B.b[2 * i + 1] = 0x01;
+  }
+  emit_vector(f, 2, 0x0D, 0, 8, A, B);
+  emit_vector(f, 2, 0x1D, 0, 8, A, B);
+  emit_vector(f, 2, 0x2D, 0, 8, A, B);
+  emit_vector(f, 2, 0x3D, 0, 8, A, B);
   // R4: equal ordered where the pattern runs off the end of B.
   memset(&A, 0, sizeof(A)); memset(&B, 0, sizeof(B));
   A.b[0] = 'a'; A.b[1] = 'b'; A.b[2] = 'z'; A.b[3] = 'z';
