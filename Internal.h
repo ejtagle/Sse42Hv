@@ -1129,6 +1129,15 @@ VmxCpuIndexFromHostStack (
 extern UINTN  mVmxHostStackPoolBase;
 
 //
+// One-line exit accounting at a phase boundary (audit gap R4).  DEBUG_ERROR,
+// called once at ReadyToBoot and once at ExitBootServices - never per exit.
+//
+VOID
+VmxExitSummary (
+  IN CONST CHAR8  *Why
+  );
+
+//
 // The guest-visible CR4, i.e. what a `mov r, cr4` in the guest returns: the
 // CR4 read shadow with the host-owned VMXE bit removed.  CPUID.01H:ECX[27]
 // (OSXSAVE) must be derived from this, not from a constant and not from

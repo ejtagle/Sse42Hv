@@ -2063,6 +2063,13 @@ Sse42HvExitBootServicesCallback (
   DEBUG ((DEBUG_INFO, "[Sse42Hv] ExitBootServices callback FIRED\n"));
 
   //
+  // Exit accounting at the handoff: the guest has just told us it is done with
+  // boot services, so this is the whole firmware+loader phase.  One line, and
+  // DEBUG_ERROR so a production image records it.
+  //
+  VmxExitSummary ("ebs");
+
+  //
   // OS handoff: same x2APIC-only platform claim as the ReadyToBoot callback
   // (idempotent).  Production loaders that dispatch ExitBootServices get it
   // here; the Bochs harness never dispatches it and relies on ReadyToBoot.
@@ -2221,6 +2228,13 @@ Sse42HvReadyToBootCallback (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ReadyToBoot: callback entered (S3 %a)\n",
           gVmxContext[0].S3Armed ? "ARMED" : "disarmed"));
+
+  //
+  // Exit accounting at the ReadyToBoot boundary: the firmware phase (DXE, BDS,
+  // AP bring-up, the loader's own work) is over, the OS boot is ahead.  Two
+  // lines per boot, DEBUG_ERROR, never per exit.
+  //
+  VmxExitSummary ("ready-to-boot");
 
   //
   // Exit-path benchmark (measurement builds only; a no-op unless

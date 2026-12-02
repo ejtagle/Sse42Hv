@@ -5638,8 +5638,7 @@ STATIC
 VOID
 VmxExitAccount (
   IN UINT16  Basic
-  )
-{
+  ){
   UINTN   i;
   UINT32  Total;
 
@@ -5786,6 +5785,47 @@ VOID
 DumpGuestStateOnEntryFailure (
   IN UINT32  ExitReason
   );
+
+/**
+  One-line exit accounting summary at a phase boundary (ReadyToBoot,
+  ExitBootServices).
+
+  Exit accounting is audit gap R4: in the field a hang is indistinguishable from
+  a slow boot, and there was no way to ask how many VM exits a boot took.  The
+  counters themselves are already maintained on every exit (VmxExitAccount);
+  this prints them once per boundary - never per exit - and is DEBUG_ERROR so a
+  production image (error-level logging) still records it.
+
+  Format is machine-readable: one `key=value` per reason, plus the exception
+  sampler's count (the `rip-sample#N` number), which is how the emulated-SSE4.2
+  workload is counted.
+
+  @param[in] Why  Boundary label, e.g. "ebs".
+**/
+VOID
+VmxExitSummary (
+  IN CONST CHAR8  *Why
+  )
+{
+  UINTN    i;
+  UINT32   Total;
+
+  Total = mTotalExits;
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] exit-summary why=%a total=%lu", Why,
+          (UINT64)Total));
+  for (i = 0; i < 64; i++) {
+    if (mExitCounts[i] != 0) {
+      DEBUG ((DEBUG_ERROR, " r%u=%lu", (UINT32)i, (UINT64)mExitCounts[i]));
+    }
+  }
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    if (mRipSampleCount[i] != 0) {
+      DEBUG ((DEBUG_ERROR, " sampled%lu=%lu",
+              (UINT64)i, (UINT64)mRipSampleCount[i]));
+    }
+  }
+  DEBUG ((DEBUG_ERROR, "\n"));
+}
 
 /**
   V28: turn a firmware AP's interrupt-disabled HLT into the WAIT_FOR_SIPI park.
