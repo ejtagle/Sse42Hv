@@ -5809,19 +5809,37 @@ VmxExitSummary (
 {
   UINTN    i;
   UINT32   Total;
+  UINT32   *Counts;
+  UINT32   *Samples;
 
-  Total = mTotalExits;
+  //
+  // Read the counters of the RELOCATED image copy: the exit handler increments
+  // those (it runs from reserved memory), while this function is called from
+  // guest-mode firmware context in the original image.  Reading the local
+  // copies reported total=0 on the first run - the same two-copy trap that hid
+  // the benchmark's own flags.
+  //
+  Counts  = (UINT32 *)VmxHostGetRelocatedSymbol ((UINTN)mExitCounts);
+  Samples = (UINT32 *)VmxHostGetRelocatedSymbol ((UINTN)mRipSampleCount);
+  Total   = *(volatile UINT32 *)VmxHostGetRelocatedSymbol ((UINTN)&mTotalExits);
+  if (Counts == NULL) {
+    Counts = mExitCounts;
+  }
+  if (Samples == NULL) {
+    Samples = mRipSampleCount;
+  }
+
   DEBUG ((DEBUG_ERROR, "[Sse42Hv] exit-summary why=%a total=%lu", Why,
           (UINT64)Total));
   for (i = 0; i < 64; i++) {
-    if (mExitCounts[i] != 0) {
-      DEBUG ((DEBUG_ERROR, " r%u=%lu", (UINT32)i, (UINT64)mExitCounts[i]));
+    if (Counts[i] != 0) {
+      DEBUG ((DEBUG_ERROR, " r%u=%lu", (UINT32)i, (UINT64)Counts[i]));
     }
   }
   for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
-    if (mRipSampleCount[i] != 0) {
+    if (Samples[i] != 0) {
       DEBUG ((DEBUG_ERROR, " sampled%lu=%lu",
-              (UINT64)i, (UINT64)mRipSampleCount[i]));
+              (UINT64)i, (UINT64)Samples[i]));
     }
   }
   DEBUG ((DEBUG_ERROR, "\n"));

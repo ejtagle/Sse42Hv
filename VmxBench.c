@@ -348,6 +348,7 @@ VmxBenchCalibrate (
 typedef struct {
   UINT32       Skip;
   CONST CHAR8  *Name;
+  INT32        Mode;      // -1 = the PCD's storm form, 0 = reg, 1 = memory
 } STORM_PHASE;
 
 //
@@ -356,17 +357,24 @@ typedef struct {
 // no storm at all and measures the marker itself; it must be first.
 //
 STATIC CONST STORM_PHASE  mStormPhases[] = {
-  { 0xFFFFFFFFu,                                    "null"  },
-  { 0,                                              "base"  },
-  { VMX_BENCH_SKIP_BRACKET,                         "nobrk" },
-  { VMX_BENCH_SKIP_FLIGHT,                          "noflt" },
-  { VMX_BENCH_SKIP_FPU,                             "nofpu" },
-  { VMX_BENCH_SKIP_ENTRYINFO,                       "noeif" },
-  { VMX_BENCH_SKIP_PREPARE,                         "nopre" },
-  { VMX_BENCH_SKIP_WBCHECK,                         "nowbc" },
-  { VMX_BENCH_SKIP_SAMPLE,                          "nosmp" },
-  { VMX_BENCH_SKIP_BRACKET | VMX_BENCH_SKIP_FLIGHT, "nbflt" },
-  { VMX_BENCH_FORCE_SLOW_INDEX,                     "slowix" },
+  { 0xFFFFFFFFu,                                    "null",  -1 },
+  { 0,                                              "base",  -1 },
+  { VMX_BENCH_SKIP_BRACKET,                         "nobrk", -1 },
+  { VMX_BENCH_SKIP_FLIGHT,                          "noflt", -1 },
+  { VMX_BENCH_SKIP_FPU,                             "nofpu", -1 },
+  { VMX_BENCH_SKIP_ENTRYINFO,                       "noeif", -1 },
+  { VMX_BENCH_SKIP_PREPARE,                         "nopre", -1 },
+  { VMX_BENCH_SKIP_WBCHECK,                         "nowbc", -1 },
+  { VMX_BENCH_SKIP_SAMPLE,                          "nosmp", -1 },
+  { VMX_BENCH_SKIP_BRACKET | VMX_BENCH_SKIP_FLIGHT, "nbflt", -1 },
+  //
+  // MEMORY-FORM storm: the same instruction with [rdx] as the second operand
+  // instead of xmm0, so this phase adds exactly one data-operand page walk per
+  // exit.  (reg - mem) is that walk's host cost, measured next to its own
+  // reg-form neighbour.
+  //
+  { 0,                                              "mem",    1 },
+  { VMX_BENCH_FORCE_SLOW_INDEX,                     "slowix", -1 },
   //
   // Last, and identical to "base": the first phase pays the cold cost (Bochs
   // trace cache, first-touch A/D bits in the page tables) - measured 367 us
@@ -374,7 +382,7 @@ STATIC CONST STORM_PHASE  mStormPhases[] = {
   // therefore slowix (hot, old resolver) against base2 (hot, new resolver),
   // two ADJACENT phases, not against the cold first one.
   //
-  { 0,                                              "base2" },
+  { 0,                                              "base2", -1 },
 };
 
 STATIC CONST CHAR8  *mOpNames[VmxBenchOps] = {
@@ -491,7 +499,10 @@ VmxBenchStorm (
         *PoolBase = 0;
       }
       if (mStormPhases[Phase].Skip != 0xFFFFFFFFu) {
-        (VOID)VmxAsmPcmpistriStorm (Count, Mode);
+        (VOID)VmxAsmPcmpistriStorm (
+                Count,
+                (mStormPhases[Phase].Mode < 0) ? Mode
+                                               : (UINTN)mStormPhases[Phase].Mode);
       }
       *PoolBase = SavedPoolBase;
     }
