@@ -278,6 +278,92 @@ VmxEnableCr4 (
 UINT8  mApicIdToCpuIndex[256];
 
 //
+// Number of logical CPUs EFI_MP_SERVICES reported.  VmxInitApicIdMap records
+// it so the host-stack pool below can be sized once, before the first VMCS is
+// set up, without another firmware call.
+//
+STATIC UINTN  mVmxDetectedCpus;
+
+//
+// Contiguous host-stack pool (see VmxCpuIndexFromHostStack in Internal.h).
+//
+// One runtime-arena allocation, one VMX_HOST_STACK_SIZE slot per logical CPU,
+// slots in CPU-index order.  The exit handler derives this CPU's index from
+// HOST_RSP: ((UINTN)&local - base) >> VMX_HOST_STACK_SHIFT.  That is the whole
+// point of allocating the stacks contiguously - per-CPU page allocations would
+// give no relationship between the pointer and the index.
+//
+// Base 0 means "no pool": every resolver then falls back to CPUID/RDMSR, which
+// is correct everywhere and is what a pre-launch or allocation-failure context
+// needs.  mVmxHostStackPoolBase is read directly by VmxExitAsm.S, so it needs
+// global linkage.
+//
+UINTN  mVmxHostStackPoolBase = 0;
+STATIC UINTN   mVmxHostStackPoolSlots;
+STATIC BOOLEAN mVmxHostStackPoolTried;
+
+/**
+  Derive the calling CPU's logical index from its stack pointer (VMX root only).
+
+  VMX loads HOST_RSP on every exit, and VmxSetupVmcsHost places every CPU's
+  host stack in one contiguous pool at a fixed slot stride.  Therefore, while
+  this CPU is handling an exit (and only then), the index is
+  ((UINTN)&LocalVariable - PoolBase) >> VMX_HOST_STACK_SHIFT - six instructions
+  and no serialising instruction, instead of two CPUID instructions (measured
+  1.09 us of host time on the Bochs rig) for the same answer.
+
+  Anywhere else - driver entry, a root-mode self-test before the first launch,
+  or guest-mode code - the local's address is on the firmware's stack, outside
+  the pool, and the function returns FALSE so the caller takes its existing
+  slow path.  That is the discriminator: no global "am I in root" flag (which
+  would be wrong across CPUs), and no state to keep in step.
+
+  @param[out] CpuIndex  Logical CPU index when the function returns TRUE.
+
+  @retval TRUE   the stack pointer proves VMX-root context.
+  @retval FALSE  fall back to CPUID / RDMSR.
+**/
+BOOLEAN
+VmxCpuIndexFromHostStack (
+  OUT UINTN  *CpuIndex
+  )
+{
+  UINTN  Sp;
+  UINTN  Base;
+  UINTN  Offset;
+
+  if (mVmxHostStackPoolBase == 0) {
+    return FALSE;
+  }
+
+  //
+  // The address of a local pins it to this function's stack frame.  (The
+  // compiler must materialise it; taking its address is the portable way to
+  // say "I want the stack pointer" without inline assembly, which this build
+  // cannot use in C.)
+  //
+  Sp   = (UINTN)&Sp;
+  Base = mVmxHostStackPoolBase;
+  if ((Sp < Base) ||
+      (Sp >= Base + (mVmxHostStackPoolSlots << VMX_HOST_STACK_SHIFT))) {
+    return FALSE;
+  }
+
+  Offset = (Sp - Base) & (VMX_HOST_STACK_SIZE - 1);
+  if (Offset < 0x200) {
+    //
+    // Suspiciously deep: a frame chain this long would already have run off
+    // the bottom of the slot, and an index derived from a wrapped pointer is
+    // worse than a CPUID.  Let the caller take the slow, always-correct path.
+    //
+    return FALSE;
+  }
+
+  *CpuIndex = (Sp - Base) >> VMX_HOST_STACK_SHIFT;
+  return TRUE;
+}
+
+//
 // Build the APIC-ID -> CPU-index table.  Called once at driver entry
 // after EFI_MP_SERVICES has been located.  Returns the number of
 // logical processors found.
@@ -302,11 +388,13 @@ VmxInitApicIdMap (
     AsmCpuid (1, NULL, &ApicId, NULL, NULL);
     ApicId = (ApicId >> 24) & 0xFF;
     mApicIdToCpuIndex[ApicId] = 0;
+    mVmxDetectedCpus = 1;
     return 1;
   }
   if (NumCpus > SSE42HV_MAX_VCPU) {
     NumCpus = SSE42HV_MAX_VCPU;
   }
+  mVmxDetectedCpus = NumCpus;
 
   for (Index = 0; Index < NumCpus; Index++) {
     if (EFI_ERROR (MpServices->GetProcessorInfo (MpServices, Index, &Info))) {
@@ -373,14 +461,28 @@ VmxGetCurrentCpuIndex (
   UINT32  Ecx;
   UINT32  Edx;
   UINT32  ApicId;
+  UINTN   FastIndex;
+
+  VMX_BENCH_OP (VmxBenchOpCpuIndex);
+
+  //
+  // FAST PATH (exit handler): the host stack pointer proves which CPU this is.
+  // See VmxCpuIndexFromHostStack.  Everything else - driver entry, pre-launch
+  // self-tests, guest-mode callers - falls through to the CPUID path below.
+  //
+  if (VmxCpuIndexFromHostStack (&FastIndex)) {
+    return FastIndex;
+  }
 
   //
   // FIX (audit #1): choose the x2APIC path from CPUID.1:ECX[21], NOT from
   // the max leaf.  Penryn/Wolfdale report max leaf 0xD (>= 0xB) but leaf
   // 0xB returns all zeros, so a max-leaf test maps every CPU to APIC ID 0.
   //
+  VMX_BENCH_OP (VmxBenchOpCpuid);
   AsmCpuid (0x1, &Eax, &Ebx, &Ecx, &Edx);
   if ((Ecx & BIT21) != 0) {
+    VMX_BENCH_OP (VmxBenchOpCpuid);
     AsmCpuidEx (0xB, 1, &Eax, &Ebx, &Ecx, &Edx);
     ApicId = Edx;
     if (ApicId < sizeof (mApicIdToCpuIndex) &&
@@ -396,6 +498,7 @@ VmxGetCurrentCpuIndex (
   // mApicIdToCpuIndex[] table with these IDs (via. MP services), so
   // the lookup succeeds.
   //
+  VMX_BENCH_OP (VmxBenchOpCpuid);
   AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
   ApicId = (Ebx >> 24) & 0xFF;
   if (ApicId < sizeof (mApicIdToCpuIndex) &&
@@ -685,7 +788,19 @@ VmxWrite (
 {
   UINT32  Err;
 
-  if ((VmxGetCurrentCpuIndex () >= SSE42HV_MAX_VCPU) || !gVmxContext[VmxGetCurrentCpuIndex ()].VmxOn) return EFI_DEVICE_ERROR;
+  VMX_BENCH_OP (VmxBenchOpVmWrite);
+  //
+  // ONE resolver call, not two: this is the second-hottest VMCS accessor on the
+  // exit path and the old shape called VmxGetCurrentCpuIndex() twice in the
+  // same condition (measured 1.09 us per call on the rigs).
+  //
+  {
+    UINTN  Cpu = VmxGetCurrentCpuIndex ();
+
+    if ((Cpu >= SSE42HV_MAX_VCPU) || !gVmxContext[Cpu].VmxOn) {
+      return EFI_DEVICE_ERROR;
+    }
+  }
   Err = AsmVmwrite ((UINT64)Field, (UINT64)Value);
   if (Err != 0) {
     UINT64  InsnErr = 0;
@@ -716,6 +831,7 @@ VmxRead (
   }
 
   V = 0;
+  VMX_BENCH_OP (VmxBenchOpVmRead);
   Cpu = VmxGetCurrentCpuIndex ();
   if ((Cpu >= SSE42HV_MAX_VCPU) || !gVmxContext[Cpu].VmxOn) return EFI_DEVICE_ERROR;
   //
@@ -807,6 +923,49 @@ VmxSetupVmcsHost (
   UINTN   Cr0;
   UINTN   Cr4;
   UINTN   HostRsp;
+  UINTN   CpuIndex;
+
+  CpuIndex = (UINTN)(Ctx - gVmxContext);
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  //
+  // Host stacks are ONE contiguous runtime-arena pool, one slot per logical
+  // CPU, so the exit handler can derive this CPU's index from HOST_RSP with
+  // pointer arithmetic instead of two CPUID instructions (see
+  // VmxCpuIndexFromHostStack in Internal.h).  The pool is allocated once,
+  // here, from the runtime arena: it must survive ExitBootServices, so it
+  // cannot be a static array in the driver image.
+  //
+  if (!mVmxHostStackPoolTried) {
+    UINTN  Slots;
+    VOID   *Pool;
+
+    mVmxHostStackPoolTried = TRUE;
+    Slots = mVmxDetectedCpus;
+    if (Slots == 0) {
+      Slots = 1;
+    }
+    if (Slots > SSE42HV_MAX_VCPU) {
+      Slots = SSE42HV_MAX_VCPU;
+    }
+    Pool = VmxHostAllocAlignedRuntimePages (
+             EFI_SIZE_TO_PAGES (Slots * VMX_HOST_STACK_SIZE));
+    if (Pool != NULL) {
+      mVmxHostStackPoolBase = (UINTN)Pool;
+      mVmxHostStackPoolSlots = Slots;
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] host stacks: one %lu-byte-stride pool at 0x%lx, %lu slot(s) "
+              "- the VM-exit CPU index is pointer arithmetic from HOST_RSP\n",
+              (UINT64)VMX_HOST_STACK_SIZE, (UINT64)mVmxHostStackPoolBase,
+              (UINT64)Slots));
+    } else {
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] host stack pool allocation failed - falling back to "
+              "per-CPU stacks and the CPUID index path\n"));
+    }
+  }
 
   Cr0 = AsmReadCr0 ();
   Cr4 = AsmReadCr4 ();
@@ -850,28 +1009,27 @@ VmxSetupVmcsHost (
   HOST_WRITE_OR_FAIL (VMCS_HOST_GDTR_BASE, (UINTN)gVmxHostBlock.GuestGdt);
   HOST_WRITE_OR_FAIL (VMCS_HOST_IDTR_BASE, (UINTN)gVmxHostBlock.Idt);
   HOST_WRITE_OR_FAIL (VMCS_HOST_FS_BASE, AsmReadMsr64 (MSR_IA32_FS_BASE));
-  {
-    UINTN CpuIndex;
-    CpuIndex = (UINTN)(Ctx - gVmxContext);
-    if (CpuIndex >= SSE42HV_MAX_VCPU) {
-      return EFI_INVALID_PARAMETER;
-    }
-    HOST_WRITE_OR_FAIL (VMCS_HOST_GS_BASE,
-                        VmxHostGetRelocatedSymbol ((UINTN)&gGuest[CpuIndex]));
-  }
+  HOST_WRITE_OR_FAIL (VMCS_HOST_GS_BASE,
+                      VmxHostGetRelocatedSymbol ((UINTN)&gGuest[CpuIndex]));
   HOST_WRITE_OR_FAIL (VMCS_HOST_TR_BASE, (UINTN)gVmxHostBlock.Tss);
 
   // Host RIP is the relocated VM-exit entry; host RSP is private runtime data.
   HOST_WRITE_OR_FAIL (VMCS_HOST_RIP,
                       VmxHostGetRelocatedSymbol ((UINTN)VmxAsmHostEntry));
   //
-  // Allocate the host stack once per CPU.  This helper is called again when the
-  // S3 park VMCS is built for an AP (S3ResumeInit), and the park VMCS is a clone
-  // that must share the AP's host stack: re-allocating 32 KiB per call exhausted
-  // the per-CPU arena and made S3 arming fail with "park VMCS setup failed:
-  // Out of Resources" on a multi-CPU system.
+  // The host stack: this CPU's slot of the contiguous pool when the pool exists
+  // (the fast index path depends on exactly this placement), otherwise the old
+  // per-CPU allocation.  This helper is called again when the S3 park VMCS is
+  // built for an AP (S3ResumeInit), and the park VMCS is a clone that must share
+  // the AP's host stack: re-allocating 32 KiB per call exhausted the per-CPU
+  // arena and made S3 arming fail with "park VMCS setup failed: Out of
+  // Resources" on a multi-CPU system.  Computing the slot address is idempotent,
+  // so the clone gets the same stack.
   //
-  if (Ctx->HostStack == NULL) {
+  if ((mVmxHostStackPoolBase != 0) && (CpuIndex < mVmxHostStackPoolSlots)) {
+    Ctx->HostStack = (VOID *)(mVmxHostStackPoolBase +
+                              (CpuIndex << VMX_HOST_STACK_SHIFT));
+  } else if (Ctx->HostStack == NULL) {
     Ctx->HostStack = VmxHostAllocAlignedRuntimePages (
                        EFI_SIZE_TO_PAGES (8 * VMCS_ALIGNMENT));
     if (Ctx->HostStack == NULL) {

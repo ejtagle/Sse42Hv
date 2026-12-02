@@ -261,6 +261,7 @@ XsaveGuestFpuSave (
   // form would silently truncate FIP/FDP to 32 bits and the next VM entry
   // would resume with the truncated values.
   //
+  VMX_BENCH_OP (VmxBenchOpFxSave);
   VmxFxSave64 (&mGuestFxAreaPerCpu[CpuIndex]);
 }
 
@@ -277,6 +278,7 @@ XsaveGuestFpuRestore (
   UINTN  CpuIndex;
 
   CpuIndex = XsaveCurrentCpuIndex ();
+  VMX_BENCH_OP (VmxBenchOpFxRestore);
   VmxFxRestore64 (&mGuestFxAreaPerCpu[CpuIndex]);
 }
 

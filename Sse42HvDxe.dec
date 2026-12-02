@@ -88,6 +88,16 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace|FALSE|BOOLEAN|0x00000014
 
   #
+  # EXIT-PATH BENCHMARK (measurement instrument, docs/V35_EXIT_PROFILE.md).
+  #
+  # The two sizing PCDs (PcdSse42HvExitBenchCount / ...Mode) are FixedAtBuild
+  # and therefore declared in [PcdsFixedAtBuild] at the bottom of this file.
+  # The whole instrument is additionally compiled out unless the platform DSC
+  # passes -DSSE42HV_EXIT_BENCH=1 (tools\build_v35.ps1 -Profile bench), so a
+  # shipped image contains no probe code and no extra exit-path work at all.
+  #
+
+  #
   # Suspend-to-RAM support (v0.19.0, S3Resume.c).  TRUE: the driver
   # registers a boot-script dispatch hook via EFI_S3_SAVE_STATE_PROTOCOL
   # and lets S3-typed sleep writes through after a clean VMX teardown -
@@ -342,3 +352,20 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingBase|0|UINT64|0x00000021
 
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingSize|0x11000|UINT32|0x00000022
+
+  #
+  # EXIT-PATH BENCHMARK SIZING (measurement instrument; VmxBench.c).
+  #
+  # PcdSse42HvExitBenchCount: how many PCMPISTRI exits each storm phase runs.
+  # Zero disables the storm, and it is zero in the shipped tree.  The probe
+  # code is additionally compiled out unless the platform DSC passes
+  # -DSSE42HV_EXIT_BENCH=1 (tools\build_v35.ps1 -Profile bench).
+  #
+  # PcdSse42HvExitBenchMode: 0 = register-form PCMPISTRI 66 0F 3A 63 C8 41
+  # (the exact bytes ntoskrnl runs, measured at rip=0xFFFFF806DD47DE49);
+  # 1 = memory form 66 0F 3A 63 0A 41, which adds the data-operand page walk
+  # so (mode 1 - mode 0) isolates the walker's data path.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchCount|0|UINT32|0x00000015
+
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchMode|0|UINT32|0x00000016

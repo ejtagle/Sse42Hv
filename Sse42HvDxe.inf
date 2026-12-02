@@ -44,6 +44,7 @@
   Apic.c
   MadtX2Apic.c
   S3Resume.c
+  VmxBench.c
 # VMX asm comes in two ABI flavours; a preprocessor guard makes exactly one
 # of them emit code (MS x64 -> VmxAsm_ms.S, SysV AMD64 -> VmxAsm_sysv.S).
 
@@ -115,6 +116,13 @@ gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort
   gSse42HvTokenSpaceGuid.PcdSse42HvCpuGateFault
+  #
+  # Exit-path benchmark sizing (0 = disabled).  Only read by VmxBench.c, and
+  # that file's contents are compiled out unless the DSC passes
+  # -DSSE42HV_EXIT_BENCH=1.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchCount
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchMode
   #
   # Debug transport selection (ring mode is a rig-only measurement
   # instrument; the default is the 16550).  See Sse42HvDebugTransport.h.

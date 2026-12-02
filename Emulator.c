@@ -82,9 +82,27 @@ VmxGetCurrentGuestState (
   UINTN  End;
   UINTN  CpuIndex;
 
+  VMX_BENCH_OP (VmxBenchOpGuestState);
+
+  //
+  // FAST PATH (exit handler): in VMX root the host stack pointer proves this
+  // CPU's index, and the slot is simply &gGuest[index] - no MSR read, no
+  // bounds/modulo arithmetic.  This is called dozens of times per emulated
+  // instruction (every gGuestCurrent dereference), and the RDMSR below cost
+  // 0.86 us of host time per call on the rigs.
+  //
+  // Outside an exit (driver entry, pre-launch self-tests, guest mode) the
+  // pointer is not in the host-stack pool and the original path below runs
+  // unchanged.
+  //
+  if (VmxCpuIndexFromHostStack (&CpuIndex)) {
+    return &gGuest[CpuIndex];
+  }
+
   // HOST_GS_BASE is loaded by VMX on every exit and identifies this CPU's
   // relocated per-CPU guest state.  This replaces the racy process-global
   // gGuestCurrent pointer used by earlier builds.
+  VMX_BENCH_OP (VmxBenchOpRdmsr);
   GsBase = (UINTN)AsmReadMsr64 (MSR_IA32_GS_BASE);
   Base   = (UINTN)&gGuest[0];
   End    = Base + sizeof (gGuest);
@@ -357,6 +375,7 @@ EmulatorGetPagingState (OUT GUEST_PAGING_STATE *State)
   UINTN Value;
   UINTN Cpu;
   if (State == NULL) return EFI_INVALID_PARAMETER;
+  VMX_BENCH_OP (VmxBenchOpPagingState);
   Cpu = VmxGetCurrentCpuIndex ();
   if (Cpu >= SSE42HV_MAX_VCPU) return EFI_DEVICE_ERROR;
   ZeroMem (State, sizeof (*State));
@@ -430,8 +449,13 @@ EmulatorTransferGuestMemory (UINT64 Address, VOID *Buffer, UINTN Length, BOOLEAN
   UINTN Cpu = VmxGetCurrentCpuIndex ();
   EFI_STATUS Status;
   if (Buffer == NULL || Length == 0 || Cpu >= SSE42HV_MAX_VCPU) return EFI_INVALID_PARAMETER;
+  VMX_BENCH_OP (Execute ? VmxBenchOpFetch : VmxBenchOpData);
+  VMX_BENCH_START (Execute ? VmxBenchSlotEmuXferFetch : VmxBenchSlotEmuXferData);
   Status = EmulatorGetPagingState (&State);
-  if (EFI_ERROR (Status)) return Status;
+  if (EFI_ERROR (Status)) {
+    VMX_BENCH_STOP (Execute ? VmxBenchSlotEmuXferFetch : VmxBenchSlotEmuXferData);
+    return Status;
+  }
   if (Write) {
     Status = GuestMemoryWriteLinearEx (&State, Address, Buffer, Length,
               VmxHostReadGuestPhysical, VmxHostWriteGuestPhysical,
@@ -456,6 +480,7 @@ EmulatorTransferGuestMemory (UINT64 Address, VOID *Buffer, UINTN Length, BOOLEAN
     mPendingFault[Cpu].ErrorCode = 0;
     mPendingFault[Cpu].Cr2 = 0;
   }
+  VMX_BENCH_STOP (Execute ? VmxBenchSlotEmuXferFetch : VmxBenchSlotEmuXferData);
   return Status;
 }
 
@@ -993,6 +1018,7 @@ Decode (
   UINT8   Sib;
   UINT8   Mode;
 
+  VMX_BENCH_OP (VmxBenchOpDecode);
   ZeroMem (Out, sizeof (*Out));
   p = mInsn;
   Rex = 0;
@@ -1957,6 +1983,7 @@ EmuPcmpxstr (
     case 0x60: case 0x61: case 0x62: case 0x63: break;
     default: return EFI_UNSUPPORTED;
   }
+  VMX_BENCH_OP (VmxBenchOpPcmpxstr);
   ExplicitLength = (Opcode == 0x60) || (Opcode == 0x61);
 
   Imm = (UINT8)In->Imm;
@@ -2799,6 +2826,7 @@ EmulateOne (
 {
   EFI_STATUS  Status;
 
+  VMX_BENCH_OP (VmxBenchOpEmulateOne);
   Status = EmulatorCheckXmmGuards (In);
   if (EFI_ERROR (Status)) {
     return Status;
@@ -2918,6 +2946,7 @@ EmulatorEmulate (
   if (VmxGetCurrentCpuIndex () >= SSE42HV_MAX_VCPU) {
     return EFI_DEVICE_ERROR;
   }
+  VMX_BENCH_START (VmxBenchSlotEmuFetch);
   // Fetch through the guest page tables.  First read to the end of the
   // current page; if the instruction may cross a page, fetch the second
   // page separately.  Zero padding is safe for the decoder, then the
@@ -2926,7 +2955,10 @@ EmulatorEmulate (
   First = 0x1000 - (UINTN)(gGuestCurrent->OrigRip & 0xFFF);
   if (First > 15) First = 15;
   Status = EmulatorFetchGuestInstruction (gGuestCurrent->OrigRip, Bytes, First);
-  if (EFI_ERROR (Status)) return Status;
+  if (EFI_ERROR (Status)) {
+    VMX_BENCH_STOP (VmxBenchSlotEmuFetch);
+    return Status;
+  }
   Available = First;
   if (Available < 15) {
     Status = EmulatorFetchGuestInstruction (gGuestCurrent->OrigRip + Available,
@@ -2966,12 +2998,17 @@ EmulatorEmulate (
     }
     EmulatorSetDecodeMode (Mode);
   }
+  VMX_BENCH_STOP (VmxBenchSlotEmuFetch);
 
+  VMX_BENCH_START (VmxBenchSlotEmuDecode);
   Status = Decode (&Decoded);
+  VMX_BENCH_STOP (VmxBenchSlotEmuDecode);
   if (EFI_ERROR (Status)) return Status;
   if (Decoded.Length > Available) return EFI_NO_MAPPING;
   EmulatorClearPendingFault ();
+  VMX_BENCH_START (VmxBenchSlotEmuExec);
   Status = EmulateOne (&Decoded);
+  VMX_BENCH_STOP (VmxBenchSlotEmuExec);
   if (EFI_ERROR (Status)) return Status;
   gGuestCurrent->OrigRip += Decoded.Length;
   return EFI_SUCCESS;

@@ -2222,6 +2222,19 @@ Sse42HvReadyToBootCallback (
           "[Sse42Hv] ReadyToBoot: callback entered (S3 %a)\n",
           gVmxContext[0].S3Armed ? "ARMED" : "disarmed"));
 
+  //
+  // Exit-path benchmark (measurement builds only; a no-op unless
+  // SSE42HV_EXIT_BENCH is 1 and the PCD count is non-zero).  This callback
+  // runs in GUEST mode - the BSP was launched at driver entry - so the
+  // PCMPISTRI storm below takes the real #UD -> VM exit -> emulate ->
+  // VMRESUME path once per instruction, exactly like ntoskrnl's string code.
+  //
+  // NOTE: the storm is NOT run here.  It is run at the first guest-mode
+  // instruction of driver entry (DxeMain.c, after VMLAUNCH), because at
+  // ReadyToBoot the firmware's own AP bring-up, console output and timers
+  // interleave with the sample and make it unrepresentative (measured).
+  //
+
   if (FeaturePcdGet (PcdSse42HvTestTriggerS3)) {
     CallbackStartTsc = AsmReadTsc ();
   }
@@ -3495,6 +3508,16 @@ Sse42HvDxeEntry (
   DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH)...\n"));
 
   //
+  // Exit-path benchmark calibration (measurement builds only; a no-op unless
+  // SSE42HV_EXIT_BENCH is 1 and the PCD count is non-zero).  It has to run
+  // HERE: the BSP VMCS is current, so VMREAD/VMWRITE/page-walk primitives are
+  // legal, and we are still in VMX root, so none of the loops takes a VM exit
+  // in between iterations - each marker interval is exactly one primitive's
+  // host cost.  See VmxBench.c.
+  //
+  VmxBenchCalibrate ();
+
+  //
   // NOTE: the APIC timer is deliberately NOT masked any more.  During
   // bring-up the periodic timer interrupt (vector 0x20) crashed OVMF's
   // handler and LVTT bit 16 was masked for a deterministic self-test
@@ -3538,6 +3561,17 @@ Sse42HvDxeEntry (
   // root-mode window above.  This must be the first thing the guest does:
   // the APIC timer has been masked for the whole arm.
   //
+  //
+  // EXIT-PATH BENCHMARK (measurement builds only; a no-op otherwise).  It runs
+  // HERE, as the first guest-mode code after VMLAUNCH and before interrupts are
+  // re-enabled: the guest is a normal non-root guest (so every PCMPISTRI below
+  // is a real #UD -> VM exit -> emulate -> VMRESUME), yet no firmware timer,
+  // no AP bring-up and no OS activity can interleave with the measurement.
+  // Running it from ReadyToBoot instead was tried first and is unusable: the
+  // firmware's own AP/console activity contaminates the sample.
+  //
+  VmxBenchStorm ();
+
   gBS->RestoreTPL (OldTpl);
 
   //

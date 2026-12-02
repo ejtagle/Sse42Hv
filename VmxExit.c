@@ -3940,7 +3940,9 @@ HandleException (
   // same RIP and faults again, so this dump is the only place the loop
   // is observable.
   //
-  VmxSampleRip ((UINT32)Vector, (UINT64)gGuestCurrent->OrigRip);
+  if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_SAMPLE)) {
+    VmxSampleRip ((UINT32)Vector, (UINT64)gGuestCurrent->OrigRip);
+  }
   DumpExceptionFault ((UINT32)Vector, ExitIntrInfo);
 
     //
@@ -4230,10 +4232,15 @@ HandleException (
   // it reported failure, and that is a different investigation than "our
   // exception path scrambled a register".
   //
+  VMX_BENCH_START (VmxBenchSlotUdPre);
   VmxGprBracketExpectWrites (GprBracketPathUdEmulated);
   EmulatorClearPendingFault ();
+  VMX_BENCH_STOP (VmxBenchSlotUdPre);
+  VMX_BENCH_START (VmxBenchSlotEmulator);
   Status = EmulatorEmulate ();
+  VMX_BENCH_STOP (VmxBenchSlotEmulator);
   if (Status == EFI_SUCCESS) {
+    VMX_BENCH_START (VmxBenchSlotUdPost);
     //
     // V32/B3: the emulated instruction retired, so apply the architectural
     // instruction-boundary effects the processor would have applied itself.
@@ -4276,6 +4283,7 @@ HandleException (
                               VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                               (VECTOR_DB & 0xFF));
     }
+    VMX_BENCH_STOP (VmxBenchSlotUdPost);
     return ExitActionResume;
   }
 
@@ -10549,6 +10557,8 @@ VmxExitDispatch (
   UINTN   InsnLen = 0;
   UINTN   SlotIdx = SSE42HV_MAX_VCPU;   // pointer-derived slot of this exit
 
+  VMX_BENCH_OP (VmxBenchOpVmExit);
+  VMX_BENCH_START (VmxBenchSlotDispatch);
   if (Guest == NULL) {
     VmxFatalSink (0xE1, 0, 0);
     return ExitActionHalt;
@@ -10556,6 +10566,7 @@ VmxExitDispatch (
 
   {
     UINTN  CpuIndex = VmxGetCurrentCpuIndex ();
+    VMX_BENCH_START (VmxBenchSlotDispEntry);
     if (CpuIndex >= SSE42HV_MAX_VCPU) {
       VmxFatalSink (0xE2, 1, 0);
       return ExitActionHalt;
@@ -10617,6 +10628,7 @@ VmxExitDispatch (
                 (UINT64)CpuIndex, NmiCount, gVmxRootNmiLastRip));
       }
     }
+    VMX_BENCH_STOP (VmxBenchSlotDispEntry);
   }
 
   //
@@ -10627,17 +10639,27 @@ VmxExitDispatch (
   // snapshot is reinstated at the VMRESUME return paths below.  This is not a
   // host-state save - see the state-model comment in Xsave.c.
   //
-  XsaveGuestFpuSave ();
+  if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_FPU)) {
+    VMX_BENCH_START (VmxBenchSlotFpuSave);
+    XsaveGuestFpuSave ();
+    VMX_BENCH_STOP (VmxBenchSlotFpuSave);
+  }
 
+  VMX_BENCH_START (VmxBenchSlotExitReason);
   if (VmxRead (VMCS_RO_EXIT_REASON, &ExitReason) != EFI_SUCCESS) {
-    XsaveGuestFpuRestore ();   // best-effort even on the error path
+    if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_FPU)) {
+      XsaveGuestFpuRestore ();   // best-effort even on the error path
+    }
     VmxFatalSink (0xE3, 2, 0);
     return ExitActionHalt;
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
-  VmxFlightRecord (VmxExitCpuIndex (), Basic, Guest);
-  VmxFlightProbe (VmxExitCpuIndex (), Basic, Guest, SlotIdx);
+  if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_FLIGHT)) {
+    VmxFlightRecord (VmxExitCpuIndex (), Basic, Guest);
+    VmxFlightProbe (VmxExitCpuIndex (), Basic, Guest, SlotIdx);
+  }
+  VMX_BENCH_STOP (VmxBenchSlotExitReason);
 
   //
   // V24-2: the "just launched by a SIPI out of WAIT_FOR_SIPI" window closes on
@@ -10649,6 +10671,7 @@ VmxExitDispatch (
   {
     UINTN  FreshCpu = VmxGetCurrentCpuIndex ();
 
+    VMX_BENCH_START (VmxBenchSlotMiscPre);
     if (FreshCpu < SSE42HV_MAX_VCPU &&
         gVmxContext[FreshCpu].ApFreshLaunch &&
         Basic != VmxExitReasonInitSignal) {
@@ -10678,6 +10701,7 @@ VmxExitDispatch (
       VmxUnparkVm86Halt (ParkCpu);
     }
   }
+  VMX_BENCH_STOP (VmxBenchSlotMiscPre);
 
   //
   // Verbose-only per-exit trace (gated on DEBUG_VERBOSE so a RELEASE
@@ -10703,9 +10727,14 @@ VmxExitDispatch (
     // must not change any of them.
     //
     if (Basic == VmxExitReasonExceptionNmi) {
-      VmxGprBracketBegin (VmxExitCpuIndex (), Basic, Guest);
+      VMX_BENCH_START (VmxBenchSlotBracketBegin);
+      if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_BRACKET)) {
+        VmxGprBracketBegin (VmxExitCpuIndex (), Basic, Guest);
+      }
+      VMX_BENCH_STOP (VmxBenchSlotBracketBegin);
     }
 
+    VMX_BENCH_START (VmxBenchSlotHandler);
     switch (Basic) {
       case VmxExitReasonExceptionNmi:
         Action = HandleException ();
@@ -11116,6 +11145,7 @@ VmxExitDispatch (
         }
         break;
     }
+    VMX_BENCH_STOP (VmxBenchSlotHandler);
 
     //
     // Single write-back point for guest RIP/RFLAGS/RSP (V30-F invariant).
@@ -11151,6 +11181,8 @@ VmxExitDispatch (
       // what the CPU will deliver on resumption.  Log it when it is non-zero so a
       // stray vector can be traced to the exit that produced it.
       //
+      VMX_BENCH_START (VmxBenchSlotEntryInfo);
+      if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_ENTRYINFO)) {
       {
         UINTN  ArmedInfo = 0;
         if (VmxRead (VMCS_CTRL_ENTRY_INTERRUPT_INFO, &ArmedInfo) == EFI_SUCCESS && ArmedInfo != 0) {
@@ -11220,6 +11252,8 @@ VmxExitDispatch (
         VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
       }
       mEntryInfoArmed[VmxExitCpuIndex ()] = FALSE;
+      }
+      VMX_BENCH_STOP (VmxBenchSlotEntryInfo);
       //
       // Keep the IA-32e mode guest entry control in step with the guest EFER.
       // This function existed but had no callers, so a guest that left long
@@ -11236,9 +11270,13 @@ VmxExitDispatch (
       // on a failed write; that behaviour is preserved here by turning the
       // failure into ExitActionHalt instead of resuming with a stale control.
       //
-      if (EFI_ERROR (VmxPrepareGuestEntryMode ())) {
-        Action = ExitActionHalt;
+      VMX_BENCH_START (VmxBenchSlotPrepareEntry);
+      if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_PREPARE)) {
+        if (EFI_ERROR (VmxPrepareGuestEntryMode ())) {
+          Action = ExitActionHalt;
+        }
       }
+      VMX_BENCH_STOP (VmxBenchSlotPrepareEntry);
     if (Action == ExitActionResume &&
         !gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode &&
         !gVmxContext[VmxExitCpuIndex ()].SipiVm86Guest &&
@@ -11285,6 +11323,8 @@ VmxExitDispatch (
       // a direct write is lost.  Sampled (first 512 exits per CPU, then one
       // in 4096) so the VMREADs stay off the hot path; bounded output.
       //
+      VMX_BENCH_START (VmxBenchSlotWriteBack);
+      if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_WBCHECK)) {
       {
         UINTN   ChkCpu = VmxExitCpuIndex ();
         UINT32  Seen   = ++mWriteBackChecked[ChkCpu];
@@ -11320,9 +11360,11 @@ VmxExitDispatch (
           }
         }
       }
+      }
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
       VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
       VmxWrite (VMCS_GUEST_RSP,    gGuestCurrent->OrigRsp);
+      VMX_BENCH_STOP (VmxBenchSlotWriteBack);
     }
 
     //
@@ -11464,7 +11506,12 @@ VmxExitDispatch (
     // bracketed GPRs or the VMCS RIP/RSP/RFLAGS, so this is still the complete
     // guest state at the VMRESUME boundary.
     //
-    VmxGprBracketEnd (VmxExitCpuIndex (), Guest, Action);
+    VMX_BENCH_START (VmxBenchSlotBracketEnd);
+    if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_BRACKET)) {
+      VmxGprBracketEnd (VmxExitCpuIndex (), Guest, Action);
+    }
+    VMX_BENCH_STOP (VmxBenchSlotBracketEnd);
+    VMX_BENCH_START (VmxBenchSlotTailFinal);
     //
     // Reinstate the guest FPU snapshot taken at exit entry.  On the Resume
     // path this is what the guest resumes with (the trampoline reloads XMM
@@ -11473,7 +11520,11 @@ VmxExitDispatch (
     // not a host save: VMX never switched x87/SSE state in the first place.
     //
     mPrevExitReason[VmxExitCpuIndex ()] = (UINT32)Basic;
-    XsaveGuestFpuRestore ();
+    if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_FPU)) {
+      VMX_BENCH_START (VmxBenchSlotFpuRestore);
+      XsaveGuestFpuRestore ();
+      VMX_BENCH_STOP (VmxBenchSlotFpuRestore);
+    }
     //
     // V30-C: put the guest's TPR back.  This must be the last architectural
     // state written before the trampoline reloads the GPRs/XMM and executes
@@ -11495,6 +11546,8 @@ VmxExitDispatch (
         mInFlightGuest[ClearIdx] = NULL;
       }
     }
+    VMX_BENCH_STOP (VmxBenchSlotTailFinal);
+    VMX_BENCH_STOP (VmxBenchSlotDispatch);
     return Action;
   }
 }
