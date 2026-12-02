@@ -9974,6 +9974,13 @@ STATIC UINT32              mCr8AccessSeen;
 //
 STATIC GUEST_CPU_STATE     *mInFlightGuest[SSE42HV_MAX_VCPU];
 
+//
+// One-time-per-CPU self-check of the HOST_RSP fast index (see VmxExitDispatch).
+// FALSE until that CPU's first exit has compared the pointer-derived index with
+// the CPUID-derived one.
+//
+STATIC BOOLEAN             mIndexFastChecked[SSE42HV_MAX_VCPU];
+
 STATIC
 VOID
 VmxFlightDumpRaw (
@@ -10619,6 +10626,31 @@ VmxExitDispatch (
     SlotIdx = ((UINTN)Guest - (UINTN)&gGuest[0]) / sizeof (GUEST_CPU_STATE);
     if (SlotIdx < SSE42HV_MAX_VCPU) {
       mInFlightGuest[SlotIdx] = Guest;
+    }
+    //
+    // ONE-TIME self-check of the HOST_RSP fast index (VmxCpuIndexFromHostStack).
+    //
+    // The fast path answers "which CPU am I" from the address of a local, which
+    // is sound only while the host stack really is this CPU's pool slot.  It
+    // must agree with CPUID - if a future platform numbered the CPUs
+    // differently (or a launch path placed the stacks elsewhere), resolving the
+    // wrong per-CPU slot would corrupt another CPU's guest state silently, and
+    // that is the one failure mode this design must not have.  Compare once per
+    // CPU; on a mismatch, disable the fast path for good and keep the slow path
+    // that has always been correct.
+    //
+    if (!mIndexFastChecked[CpuIndex]) {
+      UINTN  CpuidIndex = mVmxHostStackPoolBase != 0
+                          ? VmxGetCurrentCpuIndexByCpuid () : CpuIndex;
+
+      mIndexFastChecked[CpuIndex] = TRUE;
+      if (CpuidIndex != CpuIndex) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] host-stack CPU index %lu disagrees with the CPUID index "
+                "%lu - disabling the fast exit-path index on this platform\n",
+                (UINT64)CpuIndex, (UINT64)CpuidIndex));
+        mVmxHostStackPoolBase = 0;
+      }
     }
     //
     // V32 premise evidence (diagnostic build only): a VM exit loads RFLAGS

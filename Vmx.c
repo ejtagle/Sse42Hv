@@ -452,7 +452,7 @@ VmxIsApicIdPresent (
 // state and breaking any OS-agnostic guest that brings up APs.
 // ---------------------------------------------------------------------------
 UINTN
-VmxGetCurrentCpuIndex (
+VmxGetCurrentCpuIndexByCpuid (
   VOID
   )
 {
@@ -461,18 +461,6 @@ VmxGetCurrentCpuIndex (
   UINT32  Ecx;
   UINT32  Edx;
   UINT32  ApicId;
-  UINTN   FastIndex;
-
-  VMX_BENCH_OP (VmxBenchOpCpuIndex);
-
-  //
-  // FAST PATH (exit handler): the host stack pointer proves which CPU this is.
-  // See VmxCpuIndexFromHostStack.  Everything else - driver entry, pre-launch
-  // self-tests, guest-mode callers - falls through to the CPUID path below.
-  //
-  if (VmxCpuIndexFromHostStack (&FastIndex)) {
-    return FastIndex;
-  }
 
   //
   // FIX (audit #1): choose the x2APIC path from CPUID.1:ECX[21], NOT from
@@ -511,6 +499,27 @@ VmxGetCurrentCpuIndex (
   // sentinel forces every caller to stop; aliasing an unknown AP to
   // BSP state can corrupt another processor's VMCS and guest registers.
   return SSE42HV_MAX_VCPU;
+}
+
+UINTN
+VmxGetCurrentCpuIndex (
+  VOID
+  )
+{
+  UINTN   FastIndex;
+
+  VMX_BENCH_OP (VmxBenchOpCpuIndex);
+
+  //
+  // FAST PATH (exit handler): the host stack pointer proves which CPU this is.
+  // See VmxCpuIndexFromHostStack.  Everything else - driver entry, pre-launch
+  // self-tests, guest-mode callers - falls through to the CPUID path.
+  //
+  if (VmxCpuIndexFromHostStack (&FastIndex)) {
+    return FastIndex;
+  }
+
+  return VmxGetCurrentCpuIndexByCpuid ();
 }
 
 // ---------------------------------------------------------------------------

@@ -1092,6 +1092,15 @@ VmxGetCurrentCpuIndex (
   );
 
 //
+// The CPUID-only resolver (the exit handler's fallback).  Exported so the
+// first exit on each CPU can validate the HOST_RSP fast index against it.
+//
+UINTN
+VmxGetCurrentCpuIndexByCpuid (
+  VOID
+  );
+
+//
 // FAST PATH for the exit handler: derive this CPU's logical index from the
 // host stack pointer.
 //
