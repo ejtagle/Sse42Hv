@@ -94,6 +94,17 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingBase|0
 
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingSize|0x11000
+
+  #
+  # EXIT-PATH BENCHMARK (measurement builds only).  Count = 0 disables the
+  # storm, and the code is compiled out unless the BuildOptions line at the
+  # bottom of this file passes -DSSE42HV_EXIT_BENCH=1, so the shipped image is
+  # unaffected.  Mode 0 = register-form PCMPISTRI (ntoskrnl's bytes),
+  # mode 1 = memory form (adds the data-operand page walk).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchCount|0
+
+  gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchMode|0
   #
   # FIFO control.  This applied to BaseSerialPortLib16550, which derived its
   # burst size from it: 0x07 meant "FIFO enabled, 16 bytes" and filled a
@@ -328,3 +339,12 @@
   #
   CLANGPDB:*_*_X64_CC_FLAGS = -mno-red-zone -mno-sse -mno-mmx -mcmodel=small -fno-stack-protector -fno-lto -fno-asynchronous-unwind-tables -fno-unwind-tables
   CLANGPDB:*_*_X64_ASM_FLAGS = -m64
+  #
+  # EXIT-PATH BENCHMARK GATE (2026-12-02).  0 in the shipped tree: every
+  # VmxBench hook (VmxBench.h) compiles to nothing, so the measurement does
+  # not exist in a product image.  tools\build_v35.ps1 -Profile bench rewrites
+  # this line to 1, which compiles in the PCMPISTRI storm, the per-primitive
+  # counters and the CAL marker loops.  Keep this the ONLY place the gate is
+  # set, so "is this image instrumented?" is answerable from the build script.
+  #
+  CLANGPDB:*_*_X64_CC_FLAGS = -DSSE42HV_EXIT_BENCH=0

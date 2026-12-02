@@ -197,7 +197,19 @@ VMX_DESCRIPTOR_POINTER  gVmxHostIdtr;
 // stack per AP in S3ResumeInit; that needs 9 more pages per AP on top
 // of this budget.
 //
-#define VMX_HOST_ARENA_PER_CPU_PAGES  17
+// 2026-12-02 (throughput): + 8 pages per CPU for the CONTIGUOUS host-stack
+// pool (Vmx.c), from which the VM-exit CPU index is derived by pointer
+// arithmetic.  The pool cannot be carved out of the per-CPU allocations - it
+// has to be one block with a fixed stride - so it needs its own pages, and an
+// arena sized without them presents as a *later* allocation failing rather
+// than the pool one: on the Clover 2-CPU rig the AP's park VMCS was the
+// allocation that failed, and the AP then livelocked on "VM-entry failure:
+// reason=33 field=7" (guest RFLAGS 0) with no other symptom.  16 spare pages
+// per CPU (rather than the exact 8) also absorb the alignment slack the pool
+// adds, so the arena stays sufficient on a firmware that uses every page.
+//
+#define VMX_HOST_ARENA_STACK_POOL_PAGES  8
+#define VMX_HOST_ARENA_PER_CPU_PAGES  (17 + VMX_HOST_ARENA_STACK_POOL_PAGES)
 #define VMX_HOST_ARENA_INFRA_PAGES    69  // PML4 + PDPT + 64 PDs + GDT + TSS + IDT
 #define VMX_HOST_ARENA_ALIGNMENT      4096
 #define VMX_HOST_PHYSICAL_LIMIT       0x1000000000ULL  // 2^36, Wolfdale MAXPHYADDR

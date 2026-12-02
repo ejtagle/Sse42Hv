@@ -2063,6 +2063,13 @@ Sse42HvExitBootServicesCallback (
   DEBUG ((DEBUG_INFO, "[Sse42Hv] ExitBootServices callback FIRED\n"));
 
   //
+  // Exit accounting at the handoff: the guest has just told us it is done with
+  // boot services, so this is the whole firmware+loader phase.  One line, and
+  // DEBUG_ERROR so a production image records it.
+  //
+  VmxExitSummary ("ebs");
+
+  //
   // OS handoff: same x2APIC-only platform claim as the ReadyToBoot callback
   // (idempotent).  Production loaders that dispatch ExitBootServices get it
   // here; the Bochs harness never dispatches it and relies on ReadyToBoot.
@@ -2221,6 +2228,26 @@ Sse42HvReadyToBootCallback (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ReadyToBoot: callback entered (S3 %a)\n",
           gVmxContext[0].S3Armed ? "ARMED" : "disarmed"));
+
+  //
+  // Exit accounting at the ReadyToBoot boundary: the firmware phase (DXE, BDS,
+  // AP bring-up, the loader's own work) is over, the OS boot is ahead.  Two
+  // lines per boot, DEBUG_ERROR, never per exit.
+  //
+  VmxExitSummary ("ready-to-boot");
+
+  //
+  // Exit-path benchmark (measurement builds only; a no-op unless
+  // SSE42HV_EXIT_BENCH is 1 and the PCD count is non-zero).  This callback
+  // runs in GUEST mode - the BSP was launched at driver entry - so the
+  // PCMPISTRI storm below takes the real #UD -> VM exit -> emulate ->
+  // VMRESUME path once per instruction, exactly like ntoskrnl's string code.
+  //
+  // NOTE: the storm is NOT run here.  It is run at the first guest-mode
+  // instruction of driver entry (DxeMain.c, after VMLAUNCH), because at
+  // ReadyToBoot the firmware's own AP bring-up, console output and timers
+  // interleave with the sample and make it unrepresentative (measured).
+  //
 
   if (FeaturePcdGet (PcdSse42HvTestTriggerS3)) {
     CallbackStartTsc = AsmReadTsc ();
@@ -3074,10 +3101,18 @@ Sse42HvDxeEntry (
       NumCpus++;
     }
     if (SelfStartCount != 0) {
-      DEBUG ((DEBUG_INFO,
+      //
+      // Publish the platform shape BEFORE VmxHostPrepare/VmxInitialize (both
+      // happen below): the HOST_RSP fast CPU index is not sound for a CPU this
+      // driver starts itself, so it must be off before any VMCS is built.
+      // See Internal.h.
+      //
+      mVmxPlatformHasSelfStartAps = TRUE;
+      DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] platform: firmware MADT enumerates %lu CPU(s), MP "
               "services exposes %lu - %lu CPU(s) provisioned for AP self-start "
-              "(first: index %lu APIC %u)\n",
+              "(first: index %lu APIC %u); the HOST_RSP fast CPU index is "
+              "DISABLED on this platform\n",
               (UINT64)PlatformCount, (UINT64)NumFwCpus,
               (UINT64)SelfStartCount, (UINT64)SelfStartCpu[0],
               SelfStartApicId[0]));
@@ -3509,6 +3544,16 @@ Sse42HvDxeEntry (
   DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH)...\n"));
 
   //
+  // Exit-path benchmark calibration (measurement builds only; a no-op unless
+  // SSE42HV_EXIT_BENCH is 1 and the PCD count is non-zero).  It has to run
+  // HERE: the BSP VMCS is current, so VMREAD/VMWRITE/page-walk primitives are
+  // legal, and we are still in VMX root, so none of the loops takes a VM exit
+  // in between iterations - each marker interval is exactly one primitive's
+  // host cost.  See VmxBench.c.
+  //
+  VmxBenchCalibrate ();
+
+  //
   // NOTE: the APIC timer is deliberately NOT masked any more.  During
   // bring-up the periodic timer interrupt (vector 0x20) crashed OVMF's
   // handler and LVTT bit 16 was masked for a deterministic self-test
@@ -3552,6 +3597,17 @@ Sse42HvDxeEntry (
   // root-mode window above.  This must be the first thing the guest does:
   // the APIC timer has been masked for the whole arm.
   //
+  //
+  // EXIT-PATH BENCHMARK (measurement builds only; a no-op otherwise).  It runs
+  // HERE, as the first guest-mode code after VMLAUNCH and before interrupts are
+  // re-enabled: the guest is a normal non-root guest (so every PCMPISTRI below
+  // is a real #UD -> VM exit -> emulate -> VMRESUME), yet no firmware timer,
+  // no AP bring-up and no OS activity can interleave with the measurement.
+  // Running it from ReadyToBoot instead was tried first and is unusable: the
+  // firmware's own AP/console activity contaminates the sample.
+  //
+  VmxBenchStorm ();
+
   gBS->RestoreTPL (OldTpl);
 
   //

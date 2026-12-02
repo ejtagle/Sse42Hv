@@ -243,6 +243,46 @@ ASM_PFX(VmxAsmHostEntry):
     push   %rcx
     push   %rdx                  # top of the 5-push block
 
+    #------------------------------------------------------------------
+    # Resolve this CPU's gGuest slot.
+    #
+    # FAST PATH: HOST_RSP.  VMX loads HOST_RSP from the VMCS on every exit, and
+    # VmxSetupVmcsHost places every CPU's host stack in ONE contiguous pool
+    # with a fixed VMX_HOST_STACK_SIZE stride, so the index is
+    # ((RSP - pool base) >> shift) - six instructions, no serialising
+    # instruction, no memory dependency beyond one load of the pool base.
+    #
+    # This used to be two CPUID instructions per exit (leaf 1 to test x2APIC,
+    # then either leaf 0xB or leaf 1 again): on the Bochs rigs CPUID(1) alone
+    # measures 0.55 us of host time, so the pair cost ~1.1 us on every single
+    # VM exit, and this trampoline is on all of them.
+    #
+    # The CPUID path is kept as the fallback for the case the pool does not
+    # exist (allocation failure, or a future launch that does not use
+    # VmxSetupVmcsHost).  It is dead code on a healthy boot; the pool base is
+    # written before the first VMLAUNCH.
+    #
+    # The shift must equal VMX_HOST_STACK_SHIFT and the stride
+    # VMX_HOST_STACK_SIZE in Internal.h, and the pool layout is asserted at
+    # run time by VmxSetupVmcsHost's callers (see Vmx.c).
+    #------------------------------------------------------------------
+    .set HOST_STACK_SHIFT, 15
+
+    movabs $ASM_PFX(mVmxHostStackPoolBase), %rdx
+    mov    (%rdx), %rdx              # RDX = pool base (0 = no pool)
+    test   %rdx, %rdx
+    jz     .Lcpuidx_cpuid
+    mov    %rsp, %rax
+    sub    %rdx, %rax
+    shr    $HOST_STACK_SHIFT, %rax
+    cmp    $0x100, %rax              # implausible index -> use CPUID
+    jae    .Lcpuidx_cpuid
+    movabs $ASM_PFX(gGuest), %r11
+    imul   $0x190, %rax, %rax
+    add    %rax, %r11                # R11 = &gGuest[index]
+    jmp    .Lcpuidx_have
+
+.Lcpuidx_cpuid:
     # Resolve current CPU index.  CRITICAL: Wolfdale (Penryn-45nm) and
     # every other pre-Nehalem Core 2 do NOT enumerate CPUID leaf 0xB
     # (it was added in Nehalem).  Without a fallback, every AP exit on
@@ -274,7 +314,7 @@ ASM_PFX(VmxAsmHostEntry):
     je     .Lcpuidx_fallback
     cmp    $64, %al
     jae    .Lhalt                 # corrupt/out-of-range CPU map: fail closed
-    jmp    .Lcpuidx_have
+    jmp    .Lcpuidx_mkptr
 
 .Lcpuidx_fallback:
     # Wolfdale path: CPUID(1) EBX[31:24] = 8-bit initial APIC ID.
@@ -290,17 +330,19 @@ ASM_PFX(VmxAsmHostEntry):
     je     .Lhalt                 # never alias an unknown AP to BSP state
     cmp    $64, %al
     jae    .Lhalt
-    jmp    .Lcpuidx_have
+    jmp    .Lcpuidx_mkptr
 
-.Lcpuidx_have:
-    # EAX = CPU index (0..63).  Compute R11 = &gGuest[index] =
+.Lcpuidx_mkptr:
+    # CPUID path: EAX = CPU index (0..63), compute R11 = &gGuest[index] =
     # gGuest + index * 0x190.  R11 is safe to clobber (guest R11 is on
     # the host stack).
     movabs $ASM_PFX(gGuest), %r11
     imul   $0x190, %rax, %rax
     add    %rax, %r11             # R11 = &gGuest[index]
 
-    # Pop the saved guest RDX/RCX/RBX/RAX.  Guest R11 stays on the
+.Lcpuidx_have:
+    # R11 = &gGuest[index] (from either the HOST_RSP fast path or the CPUID
+    # path above).  Pop the saved guest RDX/RCX/RBX/RAX.  Guest R11 stays on the
     # host stack - the R11 spill below pops it from there into a temp.
     pop    %rdx
     pop    %rcx
@@ -673,6 +715,54 @@ ASM_GLOBAL ASM_PFX(VmxRootRflags)
 ASM_PFX(VmxRootRflags):
     pushfq
     popq    %rax
+    ret
+
+# -----------------------------------------------------------------------------
+# UINT64 VmxAsmPcmpistriStorm(UINTN Count, UINTN Mode)
+#
+# Measurement instrument (VmxBench.c).  Executes `Count` PCMPISTRI instructions
+# in the GUEST, i.e. the exact architectural storm the Windows boot runs:
+# every one of them is a #UD, a VM exit, an EmulatorEmulate() of the same bytes
+# and a VMRESUME.  It is deliberately not a C loop: the instruction has to be
+# the compiler's bytes on the wire, and the loop must not itself dominate.
+#
+#   Mode 0: 66 0F 3A 63 C8 41   pcmpistri xmm1, xmm0, 0x41
+#           -- the exact bytes ntoskrnl executes (measured at
+#              rip=0xFFFFF806DD47DE49); register operand, so the only guest
+#              memory access is the instruction fetch through the page walker.
+#   Mode 1: 66 0F 3A 63 0A 41   pcmpistri xmm1, [rdx], 0x41
+#           -- adds the data-operand page walk, so (mode 1 - mode 0) isolates
+#              the walker's data path from its instruction-fetch path.
+#
+# Returns the number of iterations issued.  XMM0/XMM1 are set here (a guest
+# may not assume they survive a call, and the trampoline restores them from
+# gGuest on every resume, so the pattern survives the exits).
+#
+# PCMPISTRI writes ECX and the flags, so the counter is R8, not ECX.
+# -----------------------------------------------------------------------------
+ASM_GLOBAL ASM_PFX(VmxAsmPcmpistriStorm)
+ASM_PFX(VmxAsmPcmpistriStorm):
+    xor    %eax, %eax
+    test   %rcx, %rcx
+    jz     .Lstorm_ret
+    mov    %rcx, %r8
+    mov    %rcx, %rax
+    pxor   %xmm0, %xmm0
+    pcmpeqb %xmm1, %xmm1
+    cmp    $1, %rdx
+    je     .Lstorm_mem
+.Lstorm_reg:
+    .byte  0x66,0x0F,0x3A,0x63,0xC8,0x41
+    dec    %r8
+    jnz    .Lstorm_reg
+    jmp    .Lstorm_ret
+.Lstorm_mem:
+    movabs $ASM_PFX(mVmxBenchStormBuf), %rdx
+.Lstorm_mem_loop:
+    .byte  0x66,0x0F,0x3A,0x63,0x0A,0x41
+    dec    %r8
+    jnz    .Lstorm_mem_loop
+.Lstorm_ret:
     ret
 
 # 5b2 (V32/B4): FXSAVE64 / FXRSTOR64.

@@ -11,6 +11,14 @@
 #include <Uefi.h>
 
 //
+// Exit-path benchmark hooks (VmxBench.h).  SSE42HV_EXIT_BENCH is 0 in the
+// shipped tree, so VMX_BENCH_* expand to nothing; a bench build compiles the
+// probes in (tools\build_v35.ps1 -Profile bench).  Included here because every
+// instrumented translation unit already includes Internal.h.
+//
+#include "VmxBench.h"
+
+//
 // Shadow paging: keep the real guest legal (PG=1, PAE=1, CR3 -> identity)
 // while the read shadow reports what the guest asked for.  Needed by guests
 // that insist on paging off (legacy boot protocols); Windows does not.
@@ -1081,6 +1089,72 @@ VmxSetupVmcsControls (
 UINTN
 VmxGetCurrentCpuIndex (
   VOID
+  );
+
+//
+// The CPUID-only resolver (the exit handler's fallback).  Exported so the
+// first exit on each CPU can validate the HOST_RSP fast index against it.
+//
+UINTN
+VmxGetCurrentCpuIndexByCpuid (
+  VOID
+  );
+
+//
+// FAST PATH for the exit handler: derive this CPU's logical index from the
+// host stack pointer.
+//
+// Every VM exit loads HOST_RSP, and the host stacks are allocated as one
+// contiguous runtime-arena pool with a fixed slot size, so in VMX root (and
+// only there) this CPU's index is ((UINTN)&Local - PoolBase) / SlotSize.
+// ``VmxGetCurrentCpuIndex'' and ``VmxGetCurrentGuestState'' try this first and
+// fall back to CPUID / RDMSR when the pointer is not in the pool (driver entry,
+// pre-launch self-tests, guest-mode callers).
+//
+// Why: on the Bochs rigs this CPU class does not enumerate CPUID leaf 0xB, so
+// the CPUID fallback costs TWO CPUID instructions (measured 1.09 us of host
+// time per call), and a PCMPISTRI exit calls the resolver 20+ times.  The
+// pointer arithmetic is ~6 instructions with no serialising instruction.
+//
+// Returns TRUE (and the index) only when the pointer proves VMX-root context.
+//
+BOOLEAN
+VmxCpuIndexFromHostStack (
+  OUT UINTN  *CpuIndex
+  );
+
+//
+// Host stack slot geometry.  VmxExitAsm.S hardcodes the shift (see .set
+// HOST_STACK_SHIFT there); keep the two in step.
+//
+#define VMX_HOST_STACK_SHIFT  15
+#define VMX_HOST_STACK_SIZE   (1u << VMX_HOST_STACK_SHIFT)
+
+//
+// Base of the contiguous host-stack pool (0 = pool unavailable: the fast path
+// is off and every resolver takes its slow path).  Read directly by
+// VmxExitAsm.S, so it must have global linkage.
+//
+extern UINTN  mVmxHostStackPoolBase;
+
+//
+// TRUE when this platform has CPUs that EFI_MP_SERVICES does not expose, so the
+// driver provisions and self-starts them (Clover/SeaBIOS: MADT 2, MP services
+// 1).  The HOST_RSP fast CPU index is disabled on such a platform - the
+// self-started AP's root context does not correspond to a host-stack-pool slot,
+// and enabling it there broke that AP's VM entry (measured on the Clover 2-CPU
+// rig before the gate existed).  Set from the driver entry once the platform's
+// CPU counts are known, before VmxHostPrepare/VmxInitialize.
+//
+extern BOOLEAN  mVmxPlatformHasSelfStartAps;
+
+//
+// One-line exit accounting at a phase boundary (audit gap R4).  DEBUG_ERROR,
+// called once at ReadyToBoot and once at ExitBootServices - never per exit.
+//
+VOID
+VmxExitSummary (
+  IN CONST CHAR8  *Why
   );
 
 //
