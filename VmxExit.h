@@ -274,4 +274,28 @@ VmxFlightSelfTest (
   VOID
   );
 
+//
+// V38: #UD exit batching measurement storm.  A no-op unless the image is a
+// bench build (SSE42HV_EXIT_BENCH=1) with a non-zero PcdSse42HvExitBenchCount
+// and batching compiled in (SSE42HV_EXIT_BATCH=1).  Executes Count iterations
+// of four back-to-back PCMPISTRI instructions in GUEST mode and prints the
+// exit/instruction deltas, so the batching loop can be proven (and its
+// per-instruction cost measured) on a run length the real Windows code does
+// not contain.  Called from DxeMain right after VmxBenchStorm().
+//
+VOID
+VmxBatchStorm (
+  VOID
+  );
+
+//
+// Assembly helper (VmxExitAsm.S): Count iterations of four consecutive
+// PCMPISTRI instructions (66 0F 3A 63 C8 41), the batching storm body.
+//
+UINT64
+EFIAPI
+VmxAsmPcmpistriStorm4 (
+  IN UINTN  Count
+  );
+
 #endif // __VMX_EXIT_H__
