@@ -4102,12 +4102,13 @@ DumpExceptionFault (
 //     architecturally correct boundary the single-shot path uses).
 //
 //   * RFLAGS.TF=1 disables batching entirely: every instruction must produce
-//     its own #DB at its own boundary.  RFLAGS.RF=1 also stops the batch: RF
-//     is a one-instruction qualifier that the processor clears when that
-//     instruction completes, and carrying it across emulated instructions
-//     would suppress an instruction breakpoint the guest may be entitled to.
-//     (RF is only ever set right after a fault re-injection, so this costs
-//     nothing on the steady-state path.)
+//     its own #DB at its own boundary.  RFLAGS.RF is a one-instruction
+//     qualifier: the instruction that has just been emulated is the one it
+//     applied to, so it is cleared at that instruction boundary (once per
+//     emulated instruction, and before the batch continues).  This is also
+//     what stops RF from becoming sticky on Bochs, which does not model the
+//     processor's clear-on-completion and otherwise leaves RF=1 set forever
+//     after the first reinjected fault.
 //
 //   * The loop is bounded (SSE42HV_EXIT_BATCH_MAX) so a pathological guest
 //     cannot keep the exit path for an unbounded time or delay an interrupt
@@ -4134,6 +4135,11 @@ DumpExceptionFault (
 // With SSE42HV_EXIT_BATCH=0 the loop and its snapshot are compiled out.
 //
 #if SSE42HV_EXIT_BATCH
+#if SSE42HV_EXIT_BATCH_PROBE
+STATIC UINT8  mBatchProbeEntry[SSE42HV_MAX_VCPU];
+STATIC UINT8  mBatchProbeReject[SSE42HV_MAX_VCPU];
+#endif
+
 STATIC
 UINT32
 VmxExitBatchEmulate (
@@ -4153,6 +4159,20 @@ VmxExitBatchEmulate (
   // path uses identify the VM86 phases (BSP thunk, SIPI trampoline, wake).
   //
   BatchCpu = VmxExitCpuIndex ();
+#if SSE42HV_EXIT_BATCH_PROBE
+  if (mBatchProbeEntry[BatchCpu] == 0) {
+    mBatchProbeEntry[BatchCpu] = 1;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] batch-probe cpu%lu rip=0x%lx rflags=0x%lx "
+            "vm86=%u/%u/%u max=%u\n",
+            (UINT64)BatchCpu, gGuestCurrent->OrigRip,
+            gGuestCurrent->OrigRflags,
+            (UINT32)(gVmxContext[BatchCpu].GuestVm86Mode ? 1 : 0),
+            (UINT32)(gVmxContext[BatchCpu].SipiVm86Guest ? 1 : 0),
+            (UINT32)(gVmxContext[BatchCpu].WakeVm86Phase ? 1 : 0),
+            (UINT32)SSE42HV_EXIT_BATCH_MAX));
+  }
+#endif
   if (gVmxContext[BatchCpu].GuestVm86Mode ||
       gVmxContext[BatchCpu].SipiVm86Guest ||
       gVmxContext[BatchCpu].WakeVm86Phase) {
@@ -4170,15 +4190,15 @@ VmxExitBatchEmulate (
     }
     //
     // RF (resume flag) is a one-instruction qualifier: the processor clears it
-    // when the instruction it applies to completes.  The single-shot path lets
-    // the next *native* instruction do that; a batch would carry RF across
-    // several emulated instructions, suppressing a hardware instruction
-    // breakpoint that the guest is entitled to see.  RF is only set right
-    // after a fault re-injection, so stopping costs nothing here.
+    // when the instruction it applies to completes.  The instruction that just
+    // completed is exactly the one RF applied to (RF is only ever set right
+    // after a fault re-injection, or by the guest's own IRET/POPF for the next
+    // instruction), so clear it here and the next instruction of the batch
+    // runs with the architecturally correct RFLAGS.  Not clearing it is also
+    // what made RF sticky on Bochs, which does not model the clear on native
+    // retirement: every subsequent exit saw RF=1.
     //
-    if ((gGuestCurrent->OrigRflags & BIT16) != 0) {
-      break;
-    }
+    gGuestCurrent->OrigRflags &= ~(UINT64)BIT16;
 #if SSE42HV_EXIT_BATCH_IF1_STOP
     if ((gGuestCurrent->OrigRflags & BIT9) != 0) {
       break;
@@ -4191,6 +4211,16 @@ VmxExitBatchEmulate (
       Length++;
       continue;
     }
+#if SSE42HV_EXIT_BATCH_PROBE
+    if (mBatchProbeReject[BatchCpu] == 0) {
+      mBatchProbeReject[BatchCpu] = 1;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] batch-reject cpu%lu st=%r rip=0x%lx rflags=0x%lx "
+              "len=%lu\n",
+              (UINT64)BatchCpu, Status, gGuestCurrent->OrigRip,
+              gGuestCurrent->OrigRflags, (UINT64)Length));
+    }
+#endif
     //
     // Not an instruction this hypervisor emulates, or an instruction whose
     // emulation raised an architectural fault.  Either way the guest must see
@@ -4637,6 +4667,14 @@ HandleException (
     //
     // Write back RIP and RFLAGS the emulator has updated.
     //
+    // V38: RF is a one-instruction qualifier and the instruction it applied to
+    // has just completed (either as the batch's first instruction or as the
+    // only one), so clear it here - the processor clears it on completion, and
+    // not doing so made it sticky on Bochs (which does not model that clear)
+    // and left every later exit with RF=1.  The batch helper relies on this
+    // same boundary between the instructions it folds.
+    //
+    gGuestCurrent->OrigRflags &= ~(UINT64)BIT16;
     VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
     VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
     VmxWrite (VMCS_GUEST_RSP, gGuestCurrent->OrigRsp);

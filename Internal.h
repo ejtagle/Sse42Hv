@@ -62,6 +62,16 @@
 #endif
 
 //
+// One-shot diagnostic for the batching loop: prints, on the first #UD exit of
+// each CPU, the state the decision is made from, and on the first rejected
+// speculative emulation the status/RIP it was rejected with.  Measurement
+// builds only (tools\build_v38b.ps1 -Probe 1); the shipping default is 0.
+//
+#ifndef SSE42HV_EXIT_BATCH_PROBE
+#define SSE42HV_EXIT_BATCH_PROBE  0
+#endif
+
+//
 // Shadow paging: keep the real guest legal (PG=1, PAE=1, CR3 -> identity)
 // while the read shadow reports what the guest asked for.  Needed by guests
 // that insist on paging off (legacy boot protocols); Windows does not.
