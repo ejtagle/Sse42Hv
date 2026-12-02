@@ -5815,6 +5815,15 @@ SipiEmulateAndLaunch (
     // after this launch) is not mistaken for a live INIT to a running AP by
     // HandleInit.  The dispatcher clears the flag on any other exit.
     //
+    //
+    // V34 (audit 2.1): the launch is complete - this CPU now executes guest
+    // code, so the OS owns it.  Retire the firmware AP HLT-park watch before
+    // the first guest instruction: otherwise HLT exiting stays armed for the
+    // process lifetime and the OS's first `cli; hlt` on this AP is converted
+    // into a WAIT_FOR_SIPI park, i.e. the CPU silently disappears.  Runs on
+    // this CPU, whose VMCS is loaded.
+    //
+    VmxDisarmApHltWatch (CpuIndex, TRUE);
     gVmxContext[CpuIndex].ApFreshLaunch = TRUE;
     return ExitActionResume;
   }
@@ -6040,6 +6049,11 @@ SipiEmulateAndLaunch (
   // parked is delivered as the first exit after the launch and must not reset
   // it.
   //
+  //
+  // V34 (audit 2.1): see the VM86 launch above - the CPU is now executing
+  // guest code, so retire the firmware HLT-park watch on this CPU's VMCS.
+  //
+  VmxDisarmApHltWatch (CpuIndex, TRUE);
   gVmxContext[CpuIndex].ApFreshLaunch = TRUE;
   return ExitActionResume;
 #endif /* !SSE42HV_SIPI_VM86 */

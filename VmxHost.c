@@ -445,6 +445,18 @@ extern VOID EFIAPI VmxHostGpHandler (VOID);
 
 #define VMX_HOST_GP_VECTOR  13
 
+//
+// V34 (audit 2.8): dedicated #PF handler for VMX root.  It logs CR2 and the
+// interrupted RIP through VmxHostPageFaultFatal (VmxExit.c) and stops, instead
+// of the silent `cli; hlt` sink.  It does NOT recover: a root page fault means
+// the hypervisor touched an address the identity map does not have, and
+// resuming an unknown instruction with unknown state is how silent corruption
+// happens (the same reasoning as V29's #GP restriction).
+//
+extern VOID EFIAPI VmxHostPfHandler (VOID);
+
+#define VMX_HOST_PF_VECTOR  14
+
 STATIC
 EFI_STATUS
 VmxHostBuildIdt (
@@ -455,6 +467,7 @@ VmxHostBuildIdt (
   UINT64         Handler;
   UINT64         GpHandler;
   UINT64         NmiHandler;
+  UINT64         PfHandler;
   UINTN          Vector;
 
   Idt = (VMX_IDT_GATE *)VmxHostAllocAlignedRuntimePages (1);
@@ -506,6 +519,16 @@ VmxHostBuildIdt (
   Idt[VMX_HOST_NMI_VECTOR].OffsetLow    = (UINT16)NmiHandler;
   Idt[VMX_HOST_NMI_VECTOR].OffsetMiddle = (UINT16)(NmiHandler >> 16);
   Idt[VMX_HOST_NMI_VECTOR].OffsetHigh   = (UINT32)(NmiHandler >> 32);
+
+  //
+  // V34 (audit 2.8): override vector 14 (#PF) with the recording handler.  The
+  // gate type does not change (an interrupt gate with an error code is legal);
+  // the handler discards the error code by never returning.
+  //
+  PfHandler = VmxHostGetRelocatedSymbol ((UINTN)VmxHostPfHandler);
+  Idt[VMX_HOST_PF_VECTOR].OffsetLow    = (UINT16)PfHandler;
+  Idt[VMX_HOST_PF_VECTOR].OffsetMiddle = (UINT16)(PfHandler >> 16);
+  Idt[VMX_HOST_PF_VECTOR].OffsetHigh   = (UINT32)(PfHandler >> 32);
 
   gVmxHostBlock.Idt = Idt;
   gVmxHostBlock.IdtLimit = (UINT16)(256 * sizeof (VMX_IDT_GATE) - 1);

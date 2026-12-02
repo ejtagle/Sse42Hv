@@ -57,6 +57,45 @@ VmxArmApHltExiting (
   IN UINTN  CpuIndex
   );
 
+//
+// V34 (audit 2.1): retract the firmware HLT-park watch.  Called on the CPU
+// itself (its VMCS is loaded) when it is launched into guest code, i.e. when
+// the OS takes ownership: clears ApHltWatch, clears the HLT/MWAIT exiting
+// bits (unless an ACKed interrupt is still queued - that path owns them) and,
+// when Retire is TRUE, sets ApHltWatchRetired so neither VmxArmApHltExiting
+// nor VmxApHltParkToWaitForSipi can ever put this CPU back into the firmware
+// park.  Retire is FALSE for the readiness-probe re-park, which leaves the
+// park exactly as it found it.
+//
+VOID
+VmxDisarmApHltWatch (
+  IN UINTN    CpuIndex,
+  IN BOOLEAN  Retire
+  );
+
+//
+// V34: pure predicate behind the HLT-park guard - TRUE when the CPU is owned by
+// the OS (launched: ApState == 3, or the watch was retired) and therefore must
+// never be turned into the firmware WAIT_FOR_SIPI park.  Exported so the boot
+// KAT can pin the decision table (VmxApLifecycleSelfTest).
+//
+BOOLEAN
+VmxApHltParkIsOsOwned (
+  IN BOOLEAN  Retired,
+  IN UINT32   ApState
+  );
+
+//
+// V34: boot KAT for the AP HLT-park ownership table.  Returns TRUE when all
+// six cases match; prints one PASS/FAIL line.  Called from DxeMain with the
+// other self-tests (VMX is not required).
+//
+BOOLEAN
+EFIAPI
+VmxApLifecycleSelfTest (
+  VOID
+  );
+
 EFI_STATUS
 EFIAPI
 VmxPrepareGuestEntryMode (

@@ -2289,6 +2289,28 @@ Sse42HvReadyToBootCallback (
   S3WakeChainPrepare ();
   Sse42HvAcpiLateUpdate ();
   Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
+  //
+  // V34 (audit 2.6): say LOUDLY, at the last moment before the OS reads ACPI,
+  // which S3 contract the guest is getting.  "S3 was refused" is only safe if
+  // the guest is not offered S3 at all: Sse42HvAcpiApplyS3Policy(FALSE) renamed
+  // every \_S3 definition in the recorded DSDT/SSDTs (and re-checksummed them),
+  // so a Windows sleep request cannot reach PM1a_CNT.  The residual risk is a
+  // table that cannot be rewritten (firmware ROM), which AcpiSleep.c already
+  // reports at DEBUG_ERROR when a definition could not be renamed - so the two
+  // lines together are the complete evidence, and a silent disarmed boot is no
+  // longer possible.
+  //
+  if (!gVmxContext[0].S3Armed) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ReadyToBoot: S3 DISARMED - the guest is offered no "
+            "suspend state (\\_S3 renamed out of the ACPI tables); a sleep "
+            "request therefore cannot resume on bare metal.  Multi-vCPU S3 is "
+            "refused while PcdSse42HvS3TestArm = FALSE (see S3ResumeInit)\n"));
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ReadyToBoot: S3 ARMED - suspend is offered and the "
+            "hypervisor re-arms during the firmware's resume\n"));
+  }
 
   //
   // (VMX was armed at the top of this callback, before the slow MADT/ACPI work,
@@ -2739,6 +2761,21 @@ Sse42HvDxeEntry (
   {
     UINT32  ApicFails = 0;
     ApicSelfTest (&ApicFails);
+  }
+
+  //
+  // V34 (audit 2.1): AP lifecycle KAT.  Pins the "an OS-owned AP is never
+  // parked" decision table that keeps a `cli; hlt` on a launched AP from making
+  // the CPU disappear (see VmxApHltParkToWaitForSipi / VmxDisarmApHltWatch).
+  // A failure is a silent-vCPU-loss regression, so it is reported at ERROR and
+  // the machine refuses to launch: a guest running on a hypervisor that parks
+  // live CPUs is worse than a boot that stops with a diagnostic.
+  //
+  if (!VmxApLifecycleSelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** AP lifecycle KAT failed - refusing to launch the "
+            "guest ***\n"));
+    return EFI_DEVICE_ERROR;
   }
 
   //

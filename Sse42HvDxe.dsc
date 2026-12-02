@@ -90,10 +90,20 @@
   #   BIT1 = DEBUG_PROPERTY_DEBUG_PRINT_ENABLED
   #   BIT2 = DEBUG_PROPERTY_DEBUG_CODE_ENABLED
   #   BIT3 = DEBUG_PROPERTY_CLEAR_MEMORY_ENABLED
-  # We enable Assert+Print+Code so DEBUG_INFO messages also reach the
-  # serial console (otherwise only DEBUG_ERROR prints).
   #
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x7
+  # V34 (second audit): BIT0 is DISABLED for the shipped image (0x7 -> 0x4).
+  # Library ASSERT()s are compiled into a RELEASE CLANGPDB build on this tree
+  # (measured: "ASSERT [" is present in Sse42HvDxe_v33prod.efi), and
+  # BaseDebugLibSerialPort's DebugAssert ends in CpuDeadLoop().  An ASSERT
+  # reached from VmxExitDispatch therefore stops a vCPU - or the BSP - inside
+  # VMX root with interrupts disabled and no output the guest can ever report:
+  # "a CPU silently disappeared", the exact symptom class this release is
+  # chasing.  With BIT0 clear DebugAssert returns immediately; DEBUG prints
+  # (BIT1) and DEBUG_CODE blocks (BIT2) are unchanged.  Diagnostic builds that
+  # WANT assert-and-stop set 0x7 explicitly (tools\build_v34.ps1 -Profile diag
+  # does), so the debug value is not lost - it is just not shipping.
+  #
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x4
   #
   # DebugPrintErrorLevel: include INFO (0x40) so the KAT PASS messages
   # appear on serial; DEBUG_ERROR (0x80000000) is always on.  Without

@@ -661,6 +661,23 @@ typedef struct {
   //
   BOOLEAN               ApHltWatch;       ///< HLT exiting armed to park this AP
   BOOLEAN               ApHltIdleSeen;    ///< first IF=1 HLT seen; trap disarmed
+  //
+  // V34 (audit 2.1): the HLT-park watch is a FIRMWARE-lifetime tool and it is
+  // retired for good the moment this CPU is launched into guest code by the
+  // OS (or by the firmware acting for the OS).  Before v34 nothing ever
+  // disarmed it: HandleSipi / SipiEmulateAndLaunch launched the AP with
+  // ApHltWatch still TRUE and HLT exiting still set, so the first `cli; hlt`
+  // the OS itself executed on that AP (KeBugCheckEx's HalStopOtherProcessors,
+  // processor parking/sleep, some idle/DPC paths) was still converted into the
+  // firmware WAIT_FOR_SIPI park: GUEST_ACTIVITY_STATE=WAIT_FOR_SIPI, ApState=0,
+  // SipiPark=TRUE - the CPU silently disappears and only an INIT+SIPI can
+  // bring it back.  A vanished AP is exactly an IPI timeout
+  // (CLOCK_WATCHDOG_TIMEOUT) or a scheduler deadlock later, with no defect in
+  // any single exit path.  Once retired, VmxArmApHltExiting refuses to re-arm
+  // it, VmxApHltParkToWaitForSipi refuses to park, and the OS's HLT behaves
+  // architecturally (HLT activity state, woken by any delivered interrupt).
+  //
+  BOOLEAN               ApHltWatchRetired; ///< OS owns this CPU; never HLT-park it again
   volatile UINT32       HltExitCount;     ///< HLT VM exits taken on this CPU
   volatile UINT32       ApHltParkCount;   ///< HLT exits converted to WAIT_FOR_SIPI
 } VMX_CPU_CONTEXT;
@@ -676,6 +693,18 @@ VOID
 EFIAPI
 VmxResumeFailure (
   VOID
+  );
+
+/**
+  V34 (audit 2.8): VMX-root #PF sink.  Implemented in VmxExit.c and reached
+  from VmxHostPfHandler (root IDT vector 14, VmxExitAsm.S).  Records CR2 and
+  the interrupted RIP, then stops: a root page fault must never be a silent
+  dead vCPU.
+**/
+VOID
+VmxHostPageFaultFatal (
+  IN UINT64  Cr2,
+  IN UINT64  Rip
   );
 
 //
