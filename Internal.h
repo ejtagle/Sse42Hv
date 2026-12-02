@@ -1138,6 +1138,17 @@ VmxCpuIndexFromHostStack (
 extern UINTN  mVmxHostStackPoolBase;
 
 //
+// TRUE when this platform has CPUs that EFI_MP_SERVICES does not expose, so the
+// driver provisions and self-starts them (Clover/SeaBIOS: MADT 2, MP services
+// 1).  The HOST_RSP fast CPU index is disabled on such a platform - the
+// self-started AP's root context does not correspond to a host-stack-pool slot,
+// and enabling it there broke that AP's VM entry (measured on the Clover 2-CPU
+// rig before the gate existed).  Set from the driver entry once the platform's
+// CPU counts are known, before VmxHostPrepare/VmxInitialize.
+//
+extern BOOLEAN  mVmxPlatformHasSelfStartAps;
+
+//
 // One-line exit accounting at a phase boundary (audit gap R4).  DEBUG_ERROR,
 // called once at ReadyToBoot and once at ExitBootServices - never per exit.
 //

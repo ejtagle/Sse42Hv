@@ -3087,10 +3087,18 @@ Sse42HvDxeEntry (
       NumCpus++;
     }
     if (SelfStartCount != 0) {
-      DEBUG ((DEBUG_INFO,
+      //
+      // Publish the platform shape BEFORE VmxHostPrepare/VmxInitialize (both
+      // happen below): the HOST_RSP fast CPU index is not sound for a CPU this
+      // driver starts itself, so it must be off before any VMCS is built.
+      // See Internal.h.
+      //
+      mVmxPlatformHasSelfStartAps = TRUE;
+      DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] platform: firmware MADT enumerates %lu CPU(s), MP "
               "services exposes %lu - %lu CPU(s) provisioned for AP self-start "
-              "(first: index %lu APIC %u)\n",
+              "(first: index %lu APIC %u); the HOST_RSP fast CPU index is "
+              "DISABLED on this platform\n",
               (UINT64)PlatformCount, (UINT64)NumFwCpus,
               (UINT64)SelfStartCount, (UINT64)SelfStartCpu[0],
               SelfStartApicId[0]));

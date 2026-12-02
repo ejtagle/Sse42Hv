@@ -299,6 +299,15 @@ STATIC UINTN  mVmxDetectedCpus;
 // global linkage.
 //
 UINTN  mVmxHostStackPoolBase = 0;
+
+//
+// TRUE when this platform has CPUs the firmware's MP services does not expose, so
+// the driver provisions and self-starts them.  On such a platform the HOST_RSP
+// fast index is DISABLED (VmxSetupVmcsHost allocates no pool): the self-started
+// AP's root context does not line up with a pool slot, and enabling it there
+// broke the AP's VM entry on the Clover 2-CPU rig (measured).
+//
+BOOLEAN  mVmxPlatformHasSelfStartAps = FALSE;
 STATIC UINTN   mVmxHostStackPoolSlots;
 STATIC BOOLEAN mVmxHostStackPoolTried;
 
@@ -947,7 +956,21 @@ VmxSetupVmcsHost (
   // here, from the runtime arena: it must survive ExitBootServices, so it
   // cannot be a static array in the driver image.
   //
-  if (!mVmxHostStackPoolTried) {
+  //
+  // GATE: the fast index is only sound when every CPU's host stack is its own
+  // pool slot, and that is only guaranteed when every CPU is launched by the
+  // firmware's MP services into its own context.  On a platform where this
+  // driver PROVISIONS extra CPUs and starts them itself (Clover/SeaBIOS
+  // exposes 1 CPU while the MADT enumerates 2, so the driver self-starts the
+  // AP via a SIPI into its park VMCS), the AP's root context does not line up
+  // with the pool slot it was given: measured on the Clover 2-CPU rig, enabling
+  // the fast path there made the self-started AP's VM entry fail with
+  // reason=33 field=7 (and, because the entry-repair path resumes, an endless
+  // "repair, retry, fail" loop: 1,674 failures, guest never got its second CPU).
+  // With the gate closed the same rig is green (2 CPUs, /init at 15.6 s,
+  // 0 VM-entry failures).
+  //
+  if (!mVmxPlatformHasSelfStartAps && !mVmxHostStackPoolTried) {
     UINTN  Slots;
     VOID   *Pool;
 
@@ -977,10 +1000,10 @@ VmxSetupVmcsHost (
       //
       *(volatile UINTN *)VmxHostGetRelocatedSymbol ((UINTN)&mVmxHostStackPoolBase)  = PoolBase;
       *(volatile UINTN *)VmxHostGetRelocatedSymbol ((UINTN)&mVmxHostStackPoolSlots) = Slots;
-      DEBUG ((DEBUG_INFO,
+      DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] host stacks: one %lu-byte-stride pool at 0x%lx, %lu slot(s) "
               "- the VM-exit CPU index is pointer arithmetic from HOST_RSP\n",
-              (UINT64)VMX_HOST_STACK_SIZE, (UINT64)mVmxHostStackPoolBase,
+              (UINT64)VMX_HOST_STACK_SIZE, (UINT64)PoolBase,
               (UINT64)Slots));
     } else {
       DEBUG ((DEBUG_WARN,

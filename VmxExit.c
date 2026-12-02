@@ -10658,10 +10658,20 @@ VmxExitDispatch (
     // that has always been correct.
     //
     if (!mIndexFastChecked[CpuIndex]) {
-      UINTN  CpuidIndex = mVmxHostStackPoolBase != 0
-                          ? VmxGetCurrentCpuIndexByCpuid () : CpuIndex;
+      UINTN  Sp   = (UINTN)&CpuIndex;
+      UINTN  CpuidIndex = VmxGetCurrentCpuIndexByCpuid ();
+      UINTN  GuestCur   = (UINTN)gGuestCurrent;
 
       mIndexFastChecked[CpuIndex] = TRUE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] index-check cpu=%lu cpuid=%lu rsp=0x%lx pool=0x%lx "
+              "slots=%lu gGuestCur=0x%lx slotOff=%lu\n",
+              (UINT64)CpuIndex, (UINT64)CpuidIndex, (UINT64)Sp,
+              (UINT64)mVmxHostStackPoolBase,
+              (UINT64)(mVmxHostStackPoolBase != 0
+                       ? (UINTN)gVmxContext[CpuIndex].HostStack : 0),
+              (UINT64)GuestCur,
+              (UINT64)((GuestCur - (UINTN)&gGuest[0]) / sizeof (GUEST_CPU_STATE))));
       if (CpuidIndex != CpuIndex) {
         DEBUG ((DEBUG_ERROR,
                 "[Sse42Hv] host-stack CPU index %lu disagrees with the CPUID index "
