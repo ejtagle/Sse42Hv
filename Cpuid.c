@@ -342,6 +342,32 @@ CpuidTopologyCoreShift (
   return CpuidCoreShift (Cpus);
 }
 
+/**
+  v46 (audit): the number of logical processors the Core level of CPUID leaf 0BH
+  claims for the package.
+
+  This must be consistent with the Core-level shift: EAX = ceil(log2(Cpus))
+  means the level addresses 1 << EAX IDs, so EBX has to be 1 << EAX, not the
+  raw CPU count.  With a non-power-of-two count (e.g. 3) the old EBX = Cpus and
+  EAX = 2 disagreed: the shift said four IDs are addressable while EBX said
+  three.  Unreachable on a single-package Wolfdale (1/2/4 cores), but the
+  invariant is cheap to hold and the KAT pins it for 1..4 and 8.
+
+  @param[in] Cpus  Number of threads in the package (>= 1).
+
+  @return 1 << CpuidTopologyCoreShift (Cpus).
+**/
+UINT32
+CpuidTopologyCoreCount (
+  IN UINT32  Cpus
+  )
+{
+  if (Cpus == 0) {
+    return 1;
+  }
+  return (UINT32)1 << CpuidCoreShift (Cpus);
+}
+
 //
 // PUBLIC API.
 //
@@ -622,7 +648,14 @@ CpuidHandle (
         Ecx = (1u << 8) | 0;        // level type 1 (SMT), level number 0
       } else if (SubLeaf == 1) {
         Eax = CoreShift;            // bits that select a core in the package
-        Ebx = Cpus;                 // one package holds every vCPU
+        //
+        // EBX is the number of logical processors at this level.  It MUST be
+        // 1 << EAX (the level's addressable IDs), not the raw CPU count: with
+        // a non-power-of-two count the two disagree and the topology is
+        // self-contradictory.  Identical to Cpus for 1/2/4, which is what a
+        // single-package Wolfdale has.
+        //
+        Ebx = CpuidTopologyCoreCount (Cpus);
         Ecx = (2u << 8) | 1;        // level type 2 (Core), level number 1
       } else {
         Eax = 0;

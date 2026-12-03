@@ -296,6 +296,16 @@ PcmpxstrAggregate (
   // Masked negative flips only the bits of *valid* B elements, leaving the
   // bits beyond LenB exactly as the aggregation left them.
   //
+  // v46 (audit) CONSUMER WARNING: the value returned here is this emulator's
+  // INTERNAL aggregate for the instructions it implements (PCMPISTRI/PCMPESTRI,
+  // and the mask register for PCMPISTRM/PCMPESTRM).  In word mode the upper 8
+  // bits of the returned UINT16 are always zero.  It is NOT the SDM's 16-bit
+  // IntRes2 register: a future PCMPxSTRM-style consumer that needs the
+  // architectural register must apply the SDM's own width/zeroing and
+  // polarity rules rather than reuse this 8-bit word result as if it were the
+  // full 16-bit value.  The current mask-store consumers are silicon-verified
+  // with this width; do not widen the flip above without re-running them.
+  //
   switch (Pol) {
     case PCMPXSTR_POL_NEGATIVE:
       Result ^= (UINT16)((Num == 8) ? 0x00FF : 0xFFFF);

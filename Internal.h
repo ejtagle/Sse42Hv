@@ -173,6 +173,28 @@
 #define SSE42HV_POST_EBS_TRACE        0
 #define SSE42HV_POST_EBS_TRACE_LINES  160
 
+//
+// DEBUG-BUILD CROSS-CHECKS (bounded, release builds compile them out).
+//
+// Two startup invariants that are otherwise left to discipline:
+//   * COPY SYNC: every field the two-image design requires the relocated copy
+//     to see is compared between the original and the copy at ReadyToBoot, so a
+//     forgotten VmxHostSyncScalar/publish shows up as a startup line instead of
+//     a stale read in the exit path much later.
+//   * RIP PROGRESS: every instruction-retiring emulated exit (CPUID, MSR, CR,
+//     XSETBV, INVLPG) must advance guest RIP.  A handler that forgets turns
+//     into an infinite VM-exit loop that is indistinguishable from a hang; the
+//     detector records (RIP, exit reason, qualification) and halts loudly on the
+//     Nth identical no-advance repeat.
+//
+// OFF in the shipped image (the private diagnostic build passes
+// -DSSE42HV_DEBUG_CHECKS=1).  Not a behaviour change in a release build.
+//
+#ifndef SSE42HV_DEBUG_CHECKS
+#define SSE42HV_DEBUG_CHECKS  0
+#endif
+#define SSE42HV_RIP_REPEAT_LIMIT  64
+
 
 //
 // Run a SIPI-initialised AP in virtual-8086 mode instead of interpreting its
@@ -444,6 +466,7 @@ typedef struct {
   UINT16                Pm1aCntPort;       ///< FADT PM1a_CNT I/O port; 0 = unknown (deferred scan), not "unarmed"
   UINT8                 S3SlpTyp;           ///< \_S3 SLP_TYP value learned from the DSDT
   BOOLEAN               S3SlpTypValid;      ///< TRUE once mS3SlpTyp was parsed
+  BOOLEAN               S3Found;            ///< TRUE if ANY \_S3 definition was seen (even one whose SLP_TYP could not be learned, e.g. Method(\_S3))
   UINT8                 S5SlpTyp;           ///< \_S5 SLP_TYP value
   BOOLEAN               S5SlpTypValid;
   BOOLEAN               S3Armed;            ///< TRUE: dispatch hook armed -> real S3 works.  FALSE: \_S3 removed + S3 writes refused.
@@ -1151,15 +1174,24 @@ Sse42HvAcpiResolveSleepPort (
 // the learned \_S3 nor the learned \_S5 value while S3 is armed: the chipset
 // would suspend with the hypervisor armed and the OS would wake on bare metal.
 //
+// v46: an UNARMED platform that nevertheless advertised \_S3 (S3Found) must not
+// pass such a write through either.  The rename removes every \_S3 definition
+// it can see, but a Method(\_S3) computes its SLP_TYP at runtime (so it can
+// never be learned statically), and a definition in a table the scan could not
+// patch survives.  On such a platform an unknown SLP_EN write is a real suspend
+// request racing an unarmed hypervisor: REFUSE it.  Pass-through remains only
+// when no \_S3 exists at all.
+//
 #define SSE42HV_SLEEP_NONE    0u   ///< ordinary PM1 write: forward
 #define SSE42HV_SLEEP_S3      1u   ///< learned S3 with SLP_EN: S3 path
 #define SSE42HV_SLEEP_S5      2u   ///< learned S5 with SLP_EN: power off
-#define SSE42HV_SLEEP_REFUSE  3u   ///< S3-armed, SLP_EN, unknown SLP_TYP: drop
+#define SSE42HV_SLEEP_REFUSE  3u   ///< unknown SLP_EN with \_S3 present / S3 armed: drop
 
 UINT32
 Sse42HvAcpiClassifySleepWrite (
   IN UINT16   Value16,
   IN BOOLEAN  S3Armed,
+  IN BOOLEAN  S3Found,
   IN BOOLEAN  S3SlpTypValid,
   IN UINT8    S3SlpTyp,
   IN BOOLEAN  S5SlpTypValid,
@@ -1228,6 +1260,50 @@ VmxSetupVmcsHost (
 EFI_STATUS
 VmxSetupVmcsControls (
   VMX_CPU_CONTEXT  *Ctx
+  );
+
+//
+// v46: is a guest value for CR3 architecturally loadable?
+//
+// Native MOV CR3 faults with #GP(0) only for reserved bits: in IA-32e mode the
+// bits above MAXPHYADDR (CPUID.80000008H:EAX[7:0]); outside IA-32e mode the
+// operand is 32 bits and the caller must have truncated it, so every value is
+// loadable.  CR3[4:0] are IGNORED in PAE paging (SDM Vol. 3A Table 4-7), not
+// reserved, so a misaligned value is NOT a fault and must not invent one.
+//
+// The VMM previously wrote the guest's value through unmasked: a 64-bit value
+// with reserved bits set made the next VM entry fail (reason 33, "invalid guest
+// state"), and the repair ladder then injected a #GP at the RIP AFTER the
+// instruction - the handler had already advanced it - whereas native silicon
+// faults with the instruction unretired.
+//
+BOOLEAN
+VmxCr3ValueIsLegal (
+  IN UINT64   Value,
+  IN BOOLEAN  LongMode,
+  IN UINT32   MaxPhyAddr
+  );
+
+//
+// v46: the DR6 value a single-step #DB leaves behind (DR6.BS set, every other
+// software-visible bit preserved).  Hardware sets DR6.BS when it raises the trap;
+// a synthetic #DB injected through VM-entry interruption information does not,
+// so the exit path applies this before injecting the event.
+//
+#define X86_DR6_BS  BIT14
+
+UINT64
+VmxDr6AfterSingleStep (
+  IN UINT64  Dr6
+  );
+
+//
+// v46: ReadyToBoot evidence line for the debug-build RIP-progress detector.
+// No-op when SSE42HV_DEBUG_CHECKS is 0.
+//
+VOID
+VmxRipProgressSummary (
+  VOID
   );
 
 //
@@ -1455,6 +1531,18 @@ VOID
 VmxHostSyncScalar (
   IN VOID   *Variable,
   IN UINTN  Size
+  );
+
+//
+// v46: debug-build two-image drift check (SSE42HV_DEBUG_CHECKS).  Compares the
+// fields of the original gVmxContext[] slots with the relocated copy at
+// ReadyToBoot, after every publish point has run.  Returns the number of fields
+// that differ (0 = in sync); the caller logs the result so a forgotten publish
+// becomes a startup line instead of a stale read in the exit path.
+//
+UINTN
+VmxHostCheckCopySync (
+  VOID
   );
 
 ///

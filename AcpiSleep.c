@@ -115,6 +115,7 @@ Sse42HvAcpiGetSleepPort (
 //
 typedef struct {
   UINTN    S3Found;          ///< \_S3 definitions seen (NameOp + MethodOp)
+  UINTN    S3Method;         ///< \_S3 Method definitions whose SLP_TYP is not a literal Package
   UINTN    RenamedS3;        ///< \_S3 definitions renamed (all of them)
   BOOLEAN  S3TypValid;
   UINT8    S3Typ;
@@ -371,6 +372,17 @@ ParseSxPackageTyp (
 // builds and S3 is not offered.  \_S5 is left intact (its resume is a
 // cold boot, safe).  Both packages' SLP_TYP values are parsed.
 //
+// v46 (audit C clarification): the rename covers BOTH forms - Name(_S3,...)
+// and Method(_S3,...) - because SleepAmlNameSegIsDefinition matches the
+// MethodOp (plus its 1..3-byte PkgLength) as well; the entry-time self-test
+// below pins all four forms and asserts no "_S3_" NameSeg survives.  What the
+// rename does NOT rewrite is a *reference* to \_S3 elsewhere in the table (an
+// occurrence without a preceding NameOp/MethodOp).  That is deliberate: only
+// definitions are advertisement, and rewriting code references would corrupt
+// control methods.  A Method(_S3) whose SLP_TYP is computed at runtime is
+// renamed as well, but its VALUE can never be learned statically - see
+// Out->S3Method and the classifier's S3Found input.
+//
 // The rename is idempotent (renamed bytes no longer match "_S3_") and
 // every rename is logged so field debugging can correlate it.
 //
@@ -423,6 +435,46 @@ SleepAmlNameSegIsDefinition (
   return FALSE;
 }
 
+//
+// Is the definition whose NameSeg starts at SegOffset a Method(_Sx) rather than
+// a Name(_Sx)?  A Method body is evaluated at runtime, so its SLP_TYP cannot be
+// learned by this parser; the scanner counts and the caller logs those so the
+// "we saw \_S3 but never learned its SLP_TYP" case is explicit rather than a
+// silent S3TypValid=FALSE.  (v46 audit C.)
+//
+STATIC
+BOOLEAN
+SleepAmlDefinitionIsMethod (
+  IN CONST UINT8  *Table,
+  IN UINTN         SegOffset
+  )
+{
+  UINTN    Before;
+  BOOLEAN  RootPrefix;
+  UINTN    k;
+
+  if (SegOffset == 0) {
+    return FALSE;
+  }
+  RootPrefix = (BOOLEAN)(Table[SegOffset - 1] == AML_ROOT_CHAR);
+  if (SegOffset < (RootPrefix ? 2u : 1u)) {
+    return FALSE;
+  }
+  Before = SegOffset - (RootPrefix ? 2u : 1u);
+  if (Table[Before] == AML_NAME_OP) {
+    return FALSE;
+  }
+  for (k = 1; k <= 3; k++) {
+    if (Before < k) {
+      break;
+    }
+    if (Table[Before - k] == AML_METHOD_OP) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 STATIC
 VOID
 ScanSleepAml (
@@ -459,6 +511,16 @@ ScanSleepAml (
           if (TypValid) {
             Out->S3Typ      = Typ;
             Out->S3TypValid = TRUE;
+          } else if (SleepAmlDefinitionIsMethod (Table, i)) {
+            //
+            // A Method(_S3) is renamed (the definition path above handles
+            // MethodOp too), but its body is evaluated at runtime, so no
+            // static parser can learn the SLP_TYP it computes.  Count it so
+            // the caller can say so explicitly instead of leaving S3TypValid
+            // FALSE with no explanation - and so an ARMED platform knows why
+            // every SLP_EN write now classifies as REFUSE.
+            //
+            Out->S3Method++;
           }
           //
           // The rename: "_S3_" -> "ZZS3".  'ZZS3' is a valid user
@@ -649,6 +711,7 @@ Sse42HvAcpiPublishToContext (
   Ctx->Pm1aCntPort   = Sse42HvAcpiGetSleepPort ();
   Ctx->S3SlpTyp      = mS3SlpTyp;
   Ctx->S3SlpTypValid = mS3SlpTypValid;
+  Ctx->S3Found       = (BOOLEAN)(mS3FoundTotal != 0);
   Ctx->S5SlpTyp      = mS5SlpTyp;
   Ctx->S5SlpTypValid = mS5SlpTypValid;
 }
@@ -686,6 +749,7 @@ PublishSleepState (
       CopyCtx[i].Pm1aCntPort   = Port;
       CopyCtx[i].S3SlpTyp      = mS3SlpTyp;
       CopyCtx[i].S3SlpTypValid = mS3SlpTypValid;
+      CopyCtx[i].S3Found       = (BOOLEAN)(mS3FoundTotal != 0);
       CopyCtx[i].S5SlpTyp      = mS5SlpTyp;
       CopyCtx[i].S5SlpTypValid = mS5SlpTypValid;
     }
@@ -830,6 +894,24 @@ Sse42HvAcpiScanAndPatch (
     }
     ZeroMem (&Scan, sizeof (Scan));
     ScanSleepAml (Tables[i], Rd32 (Tables[i] + ACPI_HDR_LEN_OFF), &Scan);
+
+    if (Scan.S3Method != 0) {
+      //
+      // We can rename the definition (removing S3 from an unarmed platform)
+      // but we cannot learn the SLP_TYP: the Method body computes it at
+      // runtime.  Say so - otherwise S3TypValid=FALSE with \_S3 found=1 is
+      // indistinguishable from a parser failure, and on an armed platform
+      // every SLP_EN write will (correctly) classify as REFUSE.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] ACPI: %lu Method(_S3) definition(s) in the %a - the "
+              "SLP_TYP is computed at runtime and cannot be learned statically; "
+              "the definition is renamed when S3 is unarmed, and an armed "
+              "platform refuses every SLP_EN write whose type matches neither "
+              "learned value\n",
+              (UINT64)Scan.S3Method,
+              SigIs (Tables[i], "DSDT") ? "DSDT" : "SSDT"));
+    }
 
     mS3FoundTotal  += Scan.S3Found;
     TotalRenamed   += Scan.RenamedS3;
@@ -979,13 +1061,17 @@ Sse42HvAcpiResolveSleepPort (
   learned S5 (power off, forward) - anything else is dropped.
 
   S5 stays the only forwarded power-loss case.  On an unarmed platform the
-  legacy pass-through is preserved (S3 is removed from ACPI there, and a
-  mis-typed write cannot reach the armed-hypervisor resume path this guard
-  protects).
+  legacy pass-through is preserved ONLY when no \_S3 exists at all: if the scan
+  saw a \_S3 definition (even a Method(_S3) whose SLP_TYP it could not learn,
+  or one it could not rename), an SLP_EN write whose type matches neither
+  learned value could suspend a machine the hypervisor is not armed for, so it
+  is refused too.  v46 (audit C): this closes the "found \_S3, S3TypValid =
+  FALSE, every write falls through" gap.
 
   @param[in] Value16        The value written to PM1a_CNT.
   @param[in] S3Armed        TRUE if the S3 wake chain / boot script is armed.
-  @param[in] S3SlpTypValid  TRUE if \_S3 was parsed.
+  @param[in] S3Found        TRUE if ANY \_S3 definition was seen by the scan.
+  @param[in] S3SlpTypValid  TRUE if \_S3's SLP_TYP was parsed.
   @param[in] S3SlpTyp       The learned \_S3 SLP_TYP.
   @param[in] S5SlpTypValid  TRUE if \_S5 was parsed.
   @param[in] S5SlpTyp       The learned \_S5 SLP_TYP.
@@ -996,6 +1082,7 @@ UINT32
 Sse42HvAcpiClassifySleepWrite (
   IN UINT16   Value16,
   IN BOOLEAN  S3Armed,
+  IN BOOLEAN  S3Found,
   IN BOOLEAN  S3SlpTypValid,
   IN UINT8    S3SlpTyp,
   IN BOOLEAN  S5SlpTypValid,
@@ -1021,7 +1108,14 @@ Sse42HvAcpiClassifySleepWrite (
   if (S5SlpTypValid && (SlpTypField == S5SlpTyp)) {
     return SSE42HV_SLEEP_S5;
   }
-  if (S3Armed) {
+  if (S3Armed || S3Found) {
+    //
+    // Armed: any unknown SLP_EN would suspend with VMX armed and resume on
+    // bare metal.  Unarmed but \_S3 was seen: the platform still advertises
+    // (or could still be asked for) the one sleep state whose resume skips the
+    // hypervisor - a Method(_S3) whose value we could not learn, or a
+    // definition the rename could not reach.  Both are fail-closed.
+    //
     return SSE42HV_SLEEP_REFUSE;
   }
   return SSE42HV_SLEEP_NONE;
@@ -1047,12 +1141,12 @@ Sse42HvAcpiSleepClassifySelfTest (
   UINT16  BadWrite = (UINT16)((3u << 10) | BIT13);   // neither learned type
   UINT16  NoEn     = (UINT16)((5u << 10));           // SLP_EN clear
 
-  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, TRUE, 5, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, TRUE, TRUE, 5, TRUE, 7) !=
       SSE42HV_SLEEP_S3) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S3_ARMED\n"));
     return FALSE;
   }
-  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, TRUE, 5, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, TRUE, TRUE, 5, TRUE, 7) !=
       SSE42HV_SLEEP_S5) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S5_ARMED\n"));
     return FALSE;
@@ -1060,7 +1154,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // The audit-I defect: this used to fall through to the chipset.
   //
-  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, 5, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, TRUE, 5, TRUE, 7) !=
       SSE42HV_SLEEP_REFUSE) {
     DEBUG ((DEBUG_ERROR,
             "[KAT] FAIL SLP_TYP_UNKNOWN_ARMED (would suspend with VMX armed)\n"));
@@ -1069,7 +1163,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // The original M-7 case: armed, \_S3 never parsed.
   //
-  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, FALSE, 0, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, TRUE, FALSE, 0, TRUE, 7) !=
       SSE42HV_SLEEP_REFUSE) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNPARSED_ARMED\n"));
     return FALSE;
@@ -1077,7 +1171,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // S5 is still recognised when \_S3 was never parsed...
   //
-  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, FALSE, 0, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, TRUE, FALSE, 0, TRUE, 7) !=
       SSE42HV_SLEEP_S5) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S5_WITHOUT_S3\n"));
     return FALSE;
@@ -1085,27 +1179,44 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // ...but an unparseable \_S5 cannot be forwarded on an armed platform.
   //
-  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, 5, FALSE, 0) !=
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, TRUE, 5, FALSE, 0) !=
       SSE42HV_SLEEP_REFUSE) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNKNOWN_WITHOUT_S5\n"));
     return FALSE;
   }
   //
-  // No SLP_EN is never a sleep request, and an unarmed platform preserves the
-  // legacy pass-through.
+  // No SLP_EN is never a sleep request.
   //
-  if (Sse42HvAcpiClassifySleepWrite (NoEn, TRUE, TRUE, 5, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (NoEn, TRUE, TRUE, TRUE, 5, TRUE, 7) !=
       SSE42HV_SLEEP_NONE) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_NO_SLP_EN\n"));
     return FALSE;
   }
-  if (Sse42HvAcpiClassifySleepWrite (BadWrite, FALSE, TRUE, 5, TRUE, 7) !=
+  //
+  // v46 (audit C): an UNARMED platform that saw \_S3 (S3Found) but could not
+  // learn its SLP_TYP - the Method(_S3) case, or a definition the rename could
+  // not reach - must REFUSE an unknown SLP_EN write.  The old classifier
+  // returned NONE here and the write reached the chipset: a real suspend on a
+  // platform whose hypervisor is not armed for it.
+  //
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, FALSE, TRUE, FALSE, 0, TRUE, 7) !=
+      SSE42HV_SLEEP_REFUSE) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] FAIL SLP_TYP_UNARMED_FOUND (\\_S3 seen but unknown SLP_TYP "
+            "forwarded to the chipset)\n"));
+    return FALSE;
+  }
+  //
+  // Pass-through remains only when NO \_S3 exists at all: a platform that never
+  // offered the sleep state has nothing this guard protects.
+  //
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, FALSE, FALSE, FALSE, 0, TRUE, 7) !=
       SSE42HV_SLEEP_NONE) {
-    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNARMED\n"));
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNARMED_NO_S3\n"));
     return FALSE;
   }
   DEBUG ((DEBUG_INFO,
-          "[KAT] PASS SLP_TYP classification (S3/S5/refuse/forward)\n"));
+          "[KAT] PASS SLP_TYP classification (S3/S5/refuse/forward/found-unarmed)\n"));
   return TRUE;
 }
 

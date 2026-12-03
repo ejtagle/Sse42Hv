@@ -212,12 +212,29 @@ __asm__ (
   //
   // Fast A20 first.  The VMXON region and the park VMCS are arena pages above
   // 1 MiB; ACPI requires the platform to hand us A20 on, but we do not assume
-  // it.  Port 0x92 bit 0 reads back 0 (it is the reset strobe), so the
-  // read-modify-write cannot reset the machine.
+  // it.
+  //
+  // Port 0x92 (System Control Port A): bit 1 = A20 enable, bit 0 = FAST RESET.
+  // Bit 0 is WRITE-ONLY on many chipsets and reads back 1 (or 0xFF), so the
+  // old `orb $0x02` + `outb` wrote the reset bit back and reset the machine
+  // instead of parking - inside the 16-bit stub, before any log line.  Linux
+  // (arch/x86/boot/a20.c, enable_a20_fast) does
+  //     port_a |= 0x02; port_a &= ~0x01;   /* Do not reset machine */
+  // and the OSDev A20 page requires the same `and $0xFE` before the `out`.
+  // Clear bits 0 AND 1 (0xFC), then set A20.
+  //
+  // Also test bit 1 first and skip the write entirely when A20 is already on:
+  // the OSDev recommendation, and the only safe behaviour on boards where
+  // 0x92 has some other function.  A write-only bit 0 that reads back 1 makes
+  // the `testb` see "A20 already enabled" (0xFF) and take the no-write path.
   //
   "  inb  $0x92, %al\n"
-  "  orb  $0x02, %al\n"
+  "  testb $0x02, %al\n"
+  "  jnz  3f\n"
+  "  andb $0xFC, %al\n"        // clear the fast-reset bit (and A20)
+  "  orb  $0x02, %al\n"        // enable A20
   "  outb %al, $0x92\n"
+  "3:\n"
   //
   // IA32_FEATURE_CONTROL (0x3A): lock (bit 0) + VMX outside SMX (bit 2), but
   // only when it is not locked already (a second write is a #GP).
@@ -2906,21 +2923,41 @@ S3ResumePrepare (
     // legacy resume comes back with only the BSP alive.  This was the measured
     // "S3 ENTRY: parking 1 AP(s)" / "S3 entry: 0/1 AP(s) parked" gap.
     //
-    // A failure here does NOT disarm S3: the BSP half of the wake chain is
-    // independent and a 1-CPU platform is unaffected, so the right trade is to
-    // log loudly and keep the (proven) BSP path rather than remove \_S3 for
-    // every legacy platform because its park page could not be allocated.
+    // v46 (audit B): a failure here REFUSES the arm.  The old code logged
+    // "armed WITHOUT park slots" and kept going with S3NumCpus = N: the trap
+    // then slept with N CPUs claimed and fewer parked, i.e. an un-parked AP was
+    // still executing guest code when the chipset cut power, and the OS resumed
+    // believing every CPU had returned.  Exactly the half-armed state the PI
+    // path already refuses.  S3 stays disarmed, so \_S3 is removed and an
+    // S3-typed SLP_EN write is dropped - the machine keeps running on every
+    // CPU.
     //
     mS3Plan.PiPath = FALSE;
     Status = S3AllocateParkSlots (MpServices, NumCpus, mS3Plan.ParkPages,
                                   &mS3Plan.ApCount);
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] S3: wake chain armed WITHOUT park slots (%r) - APs "
-              "will not be parked at S3 entry, so a 2-CPU legacy resume will "
-              "come back with only the BSP alive\n", Status));
-      mS3Plan.ApCount = 0;
-      Status          = EFI_SUCCESS;
+              "[Sse42Hv] S3: legacy wake chain park slots unavailable (%r) - "
+              "S3 stays REFUSED: refusing to arm a suspend with %lu CPU(s) "
+              "claimed and fewer APs parked (an un-parked AP would keep running "
+              "guest code through the power cut).  \\_S3 is removed\n",
+              Status, (UINT64)NumCpus));
+      mS3Plan.ApCount  = 0;
+      mS3Plan.Enabled  = FALSE;
+      return Status;
+    }
+    if (mS3Plan.ApCount + 1 != NumCpus) {
+      //
+      // Belt-and-braces: never publish a CPU count the park loop cannot honour.
+      // S3AllocateParkSlots returns exactly NumCpus-1 on success today; a future
+      // partial-allocation change must be refused here, not slept through.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: legacy wake chain has %lu/%lu AP park slot(s) - "
+              "S3 stays REFUSED (a partial park cannot be slept through)\n",
+              (UINT64)mS3Plan.ApCount, (UINT64)(NumCpus - 1)));
+      mS3Plan.Enabled = FALSE;
+      return EFI_DEVICE_ERROR;
     }
     for (i = 0; i < NumCpus; i++) {
       gVmxContext[i].S3WakeChain      = TRUE;
@@ -2981,9 +3018,30 @@ S3ResumeArm (
               "(%r) - S3 stays REFUSED (boot continues)\n", Status));
       return;
     }
+    //
+    // v46 (audit B): the legacy path must be fail-closed too.  It used to log
+    // "armed WITHOUT park slots", clear ApCount and FALL THROUGH to the arming
+    // loop below, which set S3Armed and published S3NumCpus = every CPU.  The
+    // park loop in S3PerformArmedSleep then skips the APs with no slot and
+    // sleeps anyway - an un-parked AP is still running guest code through the
+    // power cut.  Refuse the arm instead.
+    //
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3: wake chain armed WITHOUT park slots (%r)\n", Status));
+            "[Sse42Hv] S3: park VMCS build failed inside the launch window (%r) "
+            "- S3 stays REFUSED: refusing to arm a wake chain with fewer parked "
+            "APs than the published CPU count (boot continues)\n", Status));
     mS3Plan.ApCount = 0;
+    mS3Plan.Enabled = FALSE;
+    return;
+  }
+
+  if (!mS3Plan.PiPath && (mS3Plan.ApCount + 1 != mS3Plan.NumCpus)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: %lu/%lu AP park slot(s) before arming - S3 stays "
+            "REFUSED (never arm a count the park loop cannot honour)\n",
+            (UINT64)mS3Plan.ApCount, (UINT64)(mS3Plan.NumCpus - 1)));
+    mS3Plan.Enabled = FALSE;
+    return;
   }
 
   if (mS3Plan.PiPath) {

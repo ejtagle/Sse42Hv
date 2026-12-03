@@ -548,8 +548,39 @@ ApicCurrentCpu (
   VOID
   )
 {
-  UINTN  Cpu = VmxGetCurrentCpuIndex ();
-  return (Cpu < SSE42HV_MAX_VCPU) ? Cpu : 0;
+  //
+  // v46 (audit): FAIL CLOSED, like every other resolver in the tree.  The old
+  // code clamped an unresolvable index to 0, so an AP whose APIC ID was not in
+  // the map silently adopted the BSP's x2APIC state (APIC_BASE, x2APIC mode,
+  // LDR/ICR destination).  Return the sentinel instead: callers either pass it
+  // to ApicCpuApicId (which falls back to the executing CPU's real CPUID ID)
+  // or fail closed explicitly.  Never index a per-CPU array with it.
+  //
+  return VmxGetCurrentCpuIndex ();
+}
+
+STATIC
+BOOLEAN
+ApicTryCurrentCpu (
+  OUT UINTN  *Cpu
+  )
+{
+  UINTN  Index;
+
+  Index = ApicCurrentCpu ();
+  if (Index >= SSE42HV_MAX_VCPU) {
+    STATIC UINTN  Logs;
+
+    if (Logs++ < 4) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] APIC: current CPU index %lu is not in the vCPU map - "
+              "failing closed rather than aliasing the BSP's state (%lu)\n",
+              (UINT64)Index, (UINT64)Logs));
+    }
+    return FALSE;
+  }
+  *Cpu = Index;
+  return TRUE;
 }
 
 //
@@ -648,6 +679,26 @@ ApicIcrTargetMask (
   Dest      = (UINT32)(IcrValue >> 32);
   Mask      = 0;
   Count     = 0;
+
+  //
+  // v46: the self / all-but-self shorthands need a resolvable sender.  With the
+  // old clamp-to-0 an unknown CPU sent "self" IPIs to the BSP; all-but-self is
+  // worse (it would hit every CPU including the real self).  Fail closed: an
+  // unknown sender cannot address either shorthand, so the IPI is not
+  // deliverable.
+  //
+  if ((Sender >= SSE42HV_MAX_VCPU) && ((Shorthand == 0x1) || (Shorthand == 0x3))) {
+    STATIC UINTN  Logs;
+
+    if (Logs++ < 4) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] IPI: unresolvable sender (index %lu) for shorthand %u "
+              "- dropping instead of aliasing the BSP (%lu)\n",
+              (UINT64)Sender, (UINT32)Shorthand, (UINT64)Logs));
+    }
+    *TargetMask = 0;
+    return 0;
+  }
 
   for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
     UINT32   ApicId;
@@ -795,7 +846,16 @@ ApicGetBaseMsr (
   VOID
   )
 {
-  UINTN  Cpu = ApicCurrentCpu ();
+  UINTN  Cpu;
+
+  if (!ApicTryCurrentCpu (&Cpu)) {
+    //
+    // No per-CPU slot: report the live MSR (masked to the architectural
+    // software bits) without seeding or mutating ANY slot - the BSP's state
+    // must not be adopted by an unknown CPU.
+    //
+    return AsmReadMsr64 (0x1B) & 0x00000000FFFFF900ULL;
+  }
 
   if (!mApicBaseValid[Cpu]) {
     //
@@ -833,7 +893,15 @@ ApicSetBaseMsr (
   )
 {
   UINT64  Merged;
-  UINTN   Cpu = ApicCurrentCpu ();
+  UINTN   Cpu;
+
+  if (!ApicTryCurrentCpu (&Cpu)) {
+    //
+    // Unknown CPU: drop the write instead of redirecting the BSP's APIC base
+    // (which every x2APIC MSR emulation uses as its physical pointer).
+    //
+    return;
+  }
 
   //
   // Pin the base address (bits 35:12) and the BSP flag (bit 8) from the seeded
@@ -898,7 +966,12 @@ ApicX2ApicMode (
   VOID
   )
 {
-  return mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU];
+  UINTN  Cpu;
+
+  if (!ApicTryCurrentCpu (&Cpu)) {
+    return FALSE;
+  }
+  return mX2ApicMode[Cpu];
 }
 
 VOID
@@ -906,7 +979,12 @@ ApicSetX2ApicMode (
   IN BOOLEAN  On
   )
 {
-  mX2ApicMode[ApicCurrentCpu () % SSE42HV_MAX_VCPU] = On;
+  UINTN  Cpu;
+
+  if (!ApicTryCurrentCpu (&Cpu)) {
+    return;
+  }
+  mX2ApicMode[Cpu] = On;
 }
 
 /**

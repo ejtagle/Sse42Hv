@@ -771,6 +771,66 @@ VmxInjectGuestGp0 (
   return ExitActionResume;
 }
 
+/**
+  v46: is a guest value for CR3 architecturally loadable?
+
+  Native MOV CR3 raises #GP(0) only for bits reserved in CR3.  In IA-32e mode
+  those are the bits above MAXPHYADDR (CPUID.80000008H:EAX[7:0]); outside
+  IA-32e mode the operand is 32 bits, so a caller that truncated correctly
+  cannot produce a reserved bit.  CR3[4:0] are IGNORED with PAE (SDM Vol. 3A
+  Table 4-7, "Use of CR3 with PAE Paging": bits 4:0 = Ignored), NOT reserved:
+  a misaligned value is not a fault and this function must not invent one.
+
+  This exists so the CR3 write path validates the value before it reaches the
+  VMCS (where it would become a reason-33 VM-entry failure and be reported at
+  the RIP after the instruction) and so the boot KAT can pin the rules without
+  needing ring-0.
+
+  @param[in] Value       The CR3 value the guest instruction would load.
+  @param[in] LongMode    TRUE if the instruction executes with CS.L = 1.
+  @param[in] MaxPhyAddr  CPUID.80000008H:EAX[7:0], already clamped to a sane
+                         range (32..52) by the caller.
+
+  @retval TRUE   the value is loadable (no reserved bit set).
+  @retval FALSE  MOV CR3 would raise #GP(0).
+**/
+BOOLEAN
+VmxCr3ValueIsLegal (
+  IN UINT64   Value,
+  IN BOOLEAN  LongMode,
+  IN UINT32   MaxPhyAddr
+  )
+{
+  if (!LongMode) {
+    return TRUE;
+  }
+  if ((MaxPhyAddr < 32u) || (MaxPhyAddr > 52u)) {
+    MaxPhyAddr = 36;
+  }
+  return (BOOLEAN)((Value >> MaxPhyAddr) == 0);
+}
+
+/**
+  v46: the DR6 value a single-step #DB leaves behind.
+
+  Hardware sets DR6.BS when it raises the trap.  A #DB injected through the
+  VM-entry interruption-information field is synthetic: the processor does not
+  update DR6 for it, so the guest's debug handler would see BS=0 and could not
+  tell a single-step trap from a fault.  Set BS and preserve every other
+  software-visible bit (B0-B3, BD, BT) exactly as the architecture does.
+
+  @param[in] Dr6  The current DR6 value.
+
+  @return DR6 with BS set.
+**/
+UINT64
+VmxDr6AfterSingleStep (
+  IN UINT64  Dr6
+  )
+{
+  return Dr6 | (UINT64)X86_DR6_BS;
+}
+
 //------------------------------------------------------------------------------
 // Effective segment base for the emulated descriptor-table memory operands.
 //
@@ -4483,12 +4543,24 @@ HandleException (
         // emulator does not know is enough to wedge the platform permanently
         // there.  Resolve it per environment, not per OS:
         //
-        //   PcdSse42HvVm86GpHalt == TRUE  -> the loud halt (V41 shipping
-        //                                    default: the measure-first
-        //                                    evidence is zero unhandled VM86
-        //                                    #GP, so a path that has never
-        //                                    fired must fail closed);
-        //   FALSE                         -> skip + resume (bring-up knob).
+        //   PcdSse42HvVm86GpHalt == TRUE  -> the loud halt (the fail-closed
+        //                                    choice: a path that has never
+        //                                    been measured must stop rather
+        //                                    than skip silently);
+        //   FALSE                         -> skip + resume (the PRAGMATIC
+        //                                    choice, and what both the DEC and
+        //                                    the DSC have always shipped: the
+        //                                    measured evidence is zero
+        //                                    unhandled VM86 #GP, but Windows
+        //                                    booted through CloverEFI drives
+        //                                    BIOS thunks, so a skip is the
+        //                                    only safe default there).
+        //
+        // Reconciliation (v46 audit): an older comment called TRUE the "V41
+        // shipping default"; that was wrong - DEC and DSC have always shipped
+        // FALSE, and the private builds force FALSE.  The shipped profile is
+        // answered at boot by a KAT line that prints the effective value
+        // (DxeMain.c, ReadyToBoot), so this can no longer be archaeology.
         //
         // A real #GP cannot be injected into these guests: their IDTR is the
         // real-mode IVT, so exception delivery reads 4-byte "gates", fails and
@@ -4675,12 +4747,18 @@ HandleException (
     //     is consumed by it, so the clear happens once, after the batch.
     //
     //   * RFLAGS.TF: a debug trap (#DB) is raised at the instruction boundary
-    //     after the instruction.  This IS that boundary.  The processor clears
-    //     TF before vectoring the trap, so clear it here too - otherwise the
-    //     injected #DB's handler would trap again on its own first instruction.
-    //     RF is not set: #DB from TF is a trap, not a fault, and the instruction
-    //     has completed.  (A batch never runs with TF=1: the helper stops after
-    //     the first instruction, so this is that instruction's boundary.)
+    //     after the instruction.  This IS that boundary.  #DB from TF is a
+    //     TRAP: the processor pushes the EFLAGS image with TF SET (the
+    //     instruction completed; the handler must iret with TF set to keep
+    //     single-stepping) and clears TF only for the handler's own execution.
+    //     v46 (audit): the old code cleared TF in the VMCS before injecting the
+    //     #DB, so the pushed image lacked TF and the guest's single-step
+    //     session silently ended after one instruction.  Leave TF in the VMCS;
+    //     VM-entry event delivery performs the architectural clear for the
+    //     handler.  RF is not set: a TF trap is not a fault and the
+    //     instruction has completed.  (A batch never runs with TF=1: the helper
+    //     stops after the first instruction, so this is that instruction's
+    //     boundary.)
     //
     {
       UINT64  Interruptibility = 0;
@@ -4706,8 +4784,18 @@ HandleException (
     VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
     VmxWrite (VMCS_GUEST_RSP, gGuestCurrent->OrigRsp);
     if ((gGuestCurrent->OrigRflags & BIT8) != 0) {
-      gGuestCurrent->OrigRflags &= ~(UINT64)BIT8;
-      (VOID)VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
+      //
+      // TF stays set in the pushed EFLAGS image (see the comment above): only
+      // RF was cleared.  The VMCS already carries the TF-set RFLAGS written a
+      // few lines above, and VM-entry event delivery clears TF for the handler
+      // after pushing the architectural image.
+      //
+      // DR6.BS: hardware sets it for a native #DB; a synthetic injected #DB
+      // does not update DR6.  DR6 is not part of the VMCS guest-state area, so
+      // a direct write here is what the guest reads in its handler.  The root
+      // does not use the debug registers.
+      //
+      AsmWriteDr6 (VmxDr6AfterSingleStep (AsmReadDr6 ()));
       VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
                               VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
                               (VECTOR_DB & 0xFF));
@@ -9285,7 +9373,58 @@ HandleCrAccess (
       }
     }
     if (AccessType == 0) {
-      UINTN  NewCr3 = (UINTN)X86GetGpr64 ((X86_GPR)SrcReg);
+      UINT64   NewCr3 = X86GetGpr64 ((X86_GPR)SrcReg);
+      UINTN    Cr3CsAr = 0;
+      BOOLEAN  Cr3LongMode = FALSE;
+
+      //
+      // v46: the guest value must be valid BEFORE it is written to the VMCS.
+      // MOV CR3 faults with #GP(0) at the instruction when a reserved bit is
+      // set; writing it through instead makes the NEXT VM entry fail with
+      // reason 33 (invalid guest state), and the repair ladder then injects a
+      // #GP at the RIP AFTER the instruction (the handler had already advanced
+      // it).  Native silicon leaves the instruction unretired, so validate and
+      // raise #GP(0) from here with RIP untouched.
+      //
+      // Operand width: MOV to CR3 is 64-bit only when CS.L = 1.  In
+      // compatibility mode and legacy protected mode it is a 32-bit operand,
+      // so the upper half of the GPR must be discarded - writing a dirty RAX
+      // upper half into the 64-bit GUEST_CR3 field is itself a reason-33
+      // source on a 32-bit AP trampoline.
+      //
+      if (VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &Cr3CsAr) == EFI_SUCCESS) {
+        Cr3LongMode = (BOOLEAN)((Cr3CsAr & BIT13) != 0);
+      }
+      if (!Cr3LongMode) {
+        NewCr3 &= (UINT64)0xFFFFFFFFu;
+      } else {
+        UINT32  Cr3MaxPhy = 0;
+        UINT32  Cr3MaxPhyAddr;
+
+        AsmCpuid (0x80000008, &Cr3MaxPhy, NULL, NULL, NULL);
+        Cr3MaxPhyAddr = Cr3MaxPhy & 0xFFu;
+        //
+        // 0 means the leaf is unimplemented; the driver's CPUID contract
+        // (CpuidClampMaxPhyaddr) is 36 bits, and every supported part is at
+        // least 32, so clamp into [36,52] rather than trusting a garbage 0.
+        //
+        if ((Cr3MaxPhyAddr < 32u) || (Cr3MaxPhyAddr > 52u)) {
+          Cr3MaxPhyAddr = 36;
+        }
+        if (!VmxCr3ValueIsLegal (NewCr3, TRUE, Cr3MaxPhyAddr)) {
+          STATIC UINTN  mCr3ReservedLogs;
+          mCr3ReservedLogs++;
+          if (mCr3ReservedLogs <= 4 || (mCr3ReservedLogs % 256) == 0) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] MOV CR3: value 0x%lx has reserved bits set above "
+                    "MAXPHYADDR=%u at rip=0x%lx - injecting #GP(0) with RIP "
+                    "unadvanced (native semantic; %lu)\n",
+                    NewCr3, Cr3MaxPhyAddr,
+                    (UINT64)gGuestCurrent->OrigRip, (UINT64)mCr3ReservedLogs));
+          }
+          return VmxInjectGuestGp0 ();
+        }
+      }
       if (Shadow) {
         //
         // Shadow paging is active: the live CR3 is the identity table.  Keep
@@ -9969,6 +10108,7 @@ HandleIoInstruction (
     SleepClass = Sse42HvAcpiClassifySleepWrite (
                    Value16,
                    Ctx->S3Armed,
+                   Ctx->S3Found,
                    Ctx->S3SlpTypValid,
                    Ctx->S3SlpTyp,
                    Ctx->S5SlpTypValid,
@@ -11854,6 +11994,134 @@ VmxGprBracketEnd (
 }
 
 //
+// v46 (audit): RIP-PROGRESS DETECTOR (SSE42HV_DEBUG_CHECKS only).
+//
+// Every exit whose handler is supposed to retire an instruction must leave the
+// guest's next RIP ahead of the exit-entry RIP.  A handler that forgets turns
+// into an infinite VM-exit loop - one instruction re-executed forever - which on
+// this platform is indistinguishable from a hang (no output, no fault).  Track
+// (entry RIP, exit reason, qualification) and halt loudly on the Nth identical
+// no-advance repeat.  The check reads the VMCS RIP after the handler, not the
+// Orig* shadow, because the VM86 handlers write the VMCS directly.
+//
+// Deliberately excluded: I/O (REP OUTS repeats at one RIP by design), HLT/MWAIT
+// (the MWAIT path can legitimately leave RIP on the instruction), exception/NMI
+// and all non-instruction exits.
+//
+#if SSE42HV_DEBUG_CHECKS
+typedef struct {
+  UINT64  EntryRip;
+  UINT64  Qual;
+  UINT32  Basic;
+  UINT32  Repeat;
+} RIP_PROGRESS_REC;
+
+STATIC RIP_PROGRESS_REC  mRipProgress[SSE42HV_MAX_VCPU];
+STATIC UINTN             mRipProgressChecks;
+STATIC UINTN             mRipProgressStalls;
+
+STATIC
+BOOLEAN
+VmxRipMustAdvance (
+  IN UINT16  Basic
+  )
+{
+  switch (Basic) {
+    case VmxExitReasonCpuId:            // 10
+    case VmxExitReasonInvlpg:           // 14
+    case VmxExitReasonControlRegister:  // 28
+    case VmxExitReasonRdmsr:            // 31
+    case VmxExitReasonWrmsr:            // 32
+    case VmxExitReasonXsetbv:           // 55
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+//
+// Returns TRUE when the Nth identical no-advance repeat has been reached; the
+// caller halts.  Also counts the checks so ReadyToBoot can prove the detector
+// ran (a silent detector is indistinguishable from a disabled one).
+//
+STATIC
+BOOLEAN
+VmxRipProgressCheck (
+  IN UINTN   Cpu,
+  IN UINT16  Basic,
+  IN UINT64  EntryRip
+  )
+{
+  RIP_PROGRESS_REC  *R;
+  UINTN              Qual = 0;
+  UINTN              NowRip = 0;
+
+  if ((Cpu >= SSE42HV_MAX_VCPU) || !VmxRipMustAdvance (Basic)) {
+    return FALSE;
+  }
+  if (VmxRead (VMCS_EXIT_QUALIFICATION, &Qual) != EFI_SUCCESS) {
+    Qual = 0;
+  }
+  if (VmxRead (VMCS_GUEST_RIP, &NowRip) != EFI_SUCCESS) {
+    return FALSE;
+  }
+  mRipProgressChecks++;
+  R = &mRipProgress[Cpu];
+  if ((UINT64)NowRip != EntryRip) {
+    R->Repeat   = 0;
+    R->EntryRip = EntryRip;
+    R->Basic    = Basic;
+    R->Qual     = (UINT64)Qual;
+    return FALSE;
+  }
+  if ((R->Repeat != 0) &&
+      (R->EntryRip == EntryRip) && (R->Basic == Basic) &&
+      (R->Qual == (UINT64)Qual)) {
+    R->Repeat++;
+  } else {
+    R->Repeat   = 1;
+    R->EntryRip = EntryRip;
+    R->Basic    = Basic;
+    R->Qual     = (UINT64)Qual;
+  }
+  if (R->Repeat < SSE42HV_RIP_REPEAT_LIMIT) {
+    return FALSE;
+  }
+  mRipProgressStalls++;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] RIP-PROGRESS: cpu%lu exit reason %u at rip=0x%lx qual=0x%lx "
+          "did not advance RIP on %u consecutive identical exits - the vCPU is "
+          "in an infinite VM-exit loop that looks like a hang; halting "
+          "(SSE42HV_DEBUG_CHECKS build)\n",
+          (UINT64)Cpu, (UINT32)Basic, EntryRip, (UINT64)Qual, R->Repeat));
+  return TRUE;
+}
+#endif   // SSE42HV_DEBUG_CHECKS
+
+/**
+  v46: ReadyToBoot evidence line for the RIP-progress detector.  Prints a KAT
+  line when the debug check ran (so its absence is distinguishable from "it ran
+  and found nothing"), and an error if a stall was detected.
+**/
+VOID
+VmxRipProgressSummary (
+  VOID
+  )
+{
+#if SSE42HV_DEBUG_CHECKS
+  if (mRipProgressStalls == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[KAT] PASS RIP_PROGRESS (%lu tracked instruction-retiring exits, "
+            "0 no-advance stalls)\n", (UINT64)mRipProgressChecks));
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] FAIL RIP_PROGRESS (%lu stall(s) in %lu tracked exits)\n",
+            (UINT64)mRipProgressStalls, (UINT64)mRipProgressChecks));
+  }
+#endif
+}
+
+//
 // Main entry.  Called from the asm trampoline.
 //
 EXIT_ACTION
@@ -12842,6 +13110,23 @@ VmxExitDispatch (
       VmxDeliverPendingRootNmi (VmxExitCpuIndex (),
                                 (BOOLEAN)(EntryInfoArmedThisExit ? FALSE : TRUE));
     }
+
+    //
+    // v46 (audit): RIP-progress check, debug builds only.  Runs after every
+    // handler and after the Orig* write-back, immediately before the halt sink
+    // so a detected stall is reported through the normal single sink.
+    //
+#if SSE42HV_DEBUG_CHECKS
+    if (Action == ExitActionResume) {
+      UINTN  RpCpu = VmxExitCpuIndex ();
+
+      if ((RpCpu < SSE42HV_MAX_VCPU) &&
+          VmxRipProgressCheck (RpCpu, Basic,
+                               (UINT64)mWriteBackEntryRip[RpCpu])) {
+        Action = ExitActionHalt;
+      }
+    }
+#endif
 
     //
     // V23-2: single halt sink.  Every C-level ExitActionHalt - whichever

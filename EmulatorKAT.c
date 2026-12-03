@@ -4361,7 +4361,7 @@ KatCpuidLeaf0B (
       KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.0B.1 returned an error");
       return;
     }
-    if ((gGuestCurrent->Rax != Want) || (gGuestCurrent->Rbx != Cpus) ||
+    if ((gGuestCurrent->Rax != Want) || (gGuestCurrent->Rbx != CpuidTopologyCoreCount (Cpus)) ||
         (gGuestCurrent->Rcx != 0x201) ||
         ((UINT32)gGuestCurrent->Rdx != (UINT32)MsrApicId)) {
       KAT_FAIL (CPUID_LEAF_0B,
@@ -4369,7 +4369,7 @@ KatCpuidLeaf0B (
                 "(the core-level shift must yield the package ID)",
                 gGuestCurrent->Rax, gGuestCurrent->Rbx,
                 gGuestCurrent->Rcx, gGuestCurrent->Rdx,
-                Want, Cpus, (UINT32)MsrApicId);
+                Want, CpuidTopologyCoreCount (Cpus), (UINT32)MsrApicId);
       return;
     }
   }
@@ -6417,6 +6417,217 @@ KatDecodeRepeatedRex (
 }
 
 //
+// v46 (audit A): the S3 park stub's port-0x92 fast-A20 bytes.  The stub runs on
+// a cold AP inside the 16-bit template and cannot be single-stepped on the
+// 1-CPU rig, so its correctness is pinned at the byte level here (and by a
+// disassembly of the built image, see docs/V46_S3_HARDENING.md):
+//
+//     inb  $0x92,%al        E4 92
+//     testb $0x02,%al       A8 02
+//     jnz  after            75 xx      (skip the write when A20 is already on)
+//     andb $0xFC,%al        24 FC      (clear FAST RESET and A20)
+//     orb  $0x02,%al        0C 02      (enable A20)
+//     outb %al,$0x92        E6 92
+//
+// The defect this pins: the old sequence was E4 92 / 0C 02 / E6 92.  On a
+// chipset whose port-0x92 bit 0 is write-only and reads back 1, `orb $0x02`
+// sets FAST RESET and the next I/O write resets the machine inside the stub.
+//
+STATIC
+VOID
+KatS3ParkA20Stub (
+  VOID
+  )
+{
+  extern UINT8  S3ParkStubTemplate[];
+  extern UINT8  S3ParkStubTemplateEnd[];
+
+  CONST UINT8  *S   = S3ParkStubTemplate;
+  UINTN         Len = (UINTN)(S3ParkStubTemplateEnd - S3ParkStubTemplate);
+  UINTN         Inb = MAX_UINTN;
+  UINTN         Test = MAX_UINTN;
+  UINTN         And = MAX_UINTN;
+  UINTN         Or = MAX_UINTN;
+  UINTN         Out = MAX_UINTN;
+  UINTN         i;
+
+  if (Len == 0 || Len > 0x100) {
+    KAT_FAIL (S3_PARK_A20_STUB, "stub length %lu is outside the 0x100 code window",
+              (UINT64)Len);
+    return;
+  }
+  for (i = 0; (i + 1) < Len; i++) {
+    if ((S[i] == 0xE4) && (S[i + 1] == 0x92)) {
+      Inb = i;
+      break;
+    }
+  }
+  if (Inb == MAX_UINTN) {
+    KAT_FAIL (S3_PARK_A20_STUB, "%a", "no `inb $0x92,%al` in the park stub");
+    return;
+  }
+  for (i = Inb; i < Len; i++) {
+    if ((Test == MAX_UINTN) && (i + 1 < Len) && (S[i] == 0xA8) && (S[i + 1] == 0x02)) {
+      Test = i;
+    }
+    if ((And == MAX_UINTN) && (i + 1 < Len) && (S[i] == 0x24) && (S[i + 1] == 0xFC)) {
+      And = i;
+    }
+    if ((Or == MAX_UINTN) && (i + 1 < Len) && (S[i] == 0x0C) && (S[i + 1] == 0x02)) {
+      Or = i;
+    }
+    if ((Out == MAX_UINTN) && (i + 1 < Len) && (S[i] == 0xE6) && (S[i + 1] == 0x92)) {
+      Out = i;
+    }
+  }
+  if ((Test == MAX_UINTN) || (And == MAX_UINTN) || (Or == MAX_UINTN) ||
+      (Out == MAX_UINTN)) {
+    KAT_FAIL (S3_PARK_A20_STUB,
+              "port-0x92 sequence incomplete: test=%lu and=0xfc=%lu or=2=%lu "
+              "out=%lu (inb at %lu)", (UINT64)Test, (UINT64)And, (UINT64)Or,
+              (UINT64)Out, (UINT64)Inb);
+    return;
+  }
+  if (!(Inb < Test) || !(Test < And) || !(And < Or) || !(Or < Out)) {
+    KAT_FAIL (S3_PARK_A20_STUB,
+              "port-0x92 sequence out of order: inb=%lu test=%lu and=0xfc=%lu "
+              "or=2=%lu out=%lu (mask MUST precede the A20 set)",
+              (UINT64)Inb, (UINT64)Test, (UINT64)And, (UINT64)Or, (UINT64)Out);
+    return;
+  }
+  //
+  // The `jnz` must follow the test (skip the write when A20 is already set).
+  //
+  if ((Test + 3 >= Len) || (S[Test + 2] != 0x75)) {
+    KAT_FAIL (S3_PARK_A20_STUB,
+              "%a", "no conditional jump after the A20-already-set test");
+    return;
+  }
+  //
+  // No early `orb $0x02` between the inb and the mask: that is the reset bug.
+  //
+  for (i = Inb + 2; i < And; i++) {
+    if ((i + 1 < Len) && (S[i] == 0x0C) && (S[i + 1] == 0x02)) {
+      KAT_FAIL (S3_PARK_A20_STUB,
+                "`orb $0x02` at offset %lu precedes the 0xFC mask - the "
+                "fast-reset bit would be written back", (UINT64)i);
+      return;
+    }
+  }
+  KAT_PASS (S3_PARK_A20_STUB);
+}
+
+//
+// v46 (audit): MOV CR3 reserved-bit policy.  Native silicon faults with #GP(0)
+// only for bits above MAXPHYADDR in IA-32e mode; CR3[4:0] are IGNORED with PAE
+// (SDM Vol. 3A Table 4-7), so alignment is NOT a fault.  Pins both directions
+// so a future "validate CR3" change cannot invent a fault or miss the real one.
+//
+STATIC
+VOID
+KatCr3ValuePolicy (
+  VOID
+  )
+{
+  if (!VmxCr3ValueIsLegal (0x0000000123456000ULL, TRUE, 36)) {
+    KAT_FAIL (CR3_VALUE_POLICY, "%a",
+              "a 64-bit CR3 below 2^36 was rejected (false #GP)");
+    return;
+  }
+  if (VmxCr3ValueIsLegal (0x0000001000000000ULL, TRUE, 36)) {
+    KAT_FAIL (CR3_VALUE_POLICY, "%a",
+              "bit 36 set with MAXPHYADDR=36 was accepted (missed #GP)");
+    return;
+  }
+  if (VmxCr3ValueIsLegal (0xFFFFFFFFFFFFF000ULL, TRUE, 36)) {
+    KAT_FAIL (CR3_VALUE_POLICY, "%a",
+              "all reserved bits set was accepted (missed #GP)");
+    return;
+  }
+  //
+  // SDM Table 4-7: CR3[4:0] are Ignored in PAE paging.  A misaligned value must
+  // NOT be treated as a fault - that would be a new architectural deviation.
+  //
+  if (!VmxCr3ValueIsLegal (0x0000000123450003ULL, TRUE, 36)) {
+    KAT_FAIL (CR3_VALUE_POLICY, "%a",
+              "CR3[4:0] are Ignored in PAE paging (SDM Table 4-7) - not a #GP");
+    return;
+  }
+  if (!VmxCr3ValueIsLegal (0x00000000FFF00003ULL, FALSE, 36)) {
+    KAT_FAIL (CR3_VALUE_POLICY, "%a",
+              "a 32-bit-mode CR3 operand was rejected (only 64-bit reserved "
+              "bits can fault)");
+    return;
+  }
+  KAT_PASS (CR3_VALUE_POLICY);
+}
+
+//
+// v46 (audit): single-step DR6.BS.  Hardware sets BS on a #DB; a synthetic
+// injected #DB does not, so the exit path sets it.  Pins the preserve-others
+// rule (B0-B3/BD/BT must survive).
+//
+STATIC
+VOID
+KatDr6SingleStepBs (
+  VOID
+  )
+{
+  if (VmxDr6AfterSingleStep (0) != 0x4000ULL) {
+    KAT_FAIL (DR6_SINGLE_STEP_BS, "dr6=0 -> 0x%lx expected 0x4000",
+              VmxDr6AfterSingleStep (0));
+    return;
+  }
+  if (VmxDr6AfterSingleStep (0x000000000000000FULL) != 0x000000000000400FULL) {
+    KAT_FAIL (DR6_SINGLE_STEP_BS,
+              "B0-B3 lost: 0x%lx expected 0x400f",
+              VmxDr6AfterSingleStep (0x000000000000000FULL));
+    return;
+  }
+  if (VmxDr6AfterSingleStep (0xFFFF2FF0ULL) != 0xFFFF6FF0ULL) {
+    KAT_FAIL (DR6_SINGLE_STEP_BS,
+              "BD/BT/other bits lost: 0x%lx expected 0xffff6ff0",
+              VmxDr6AfterSingleStep (0xFFFF2FF0ULL));
+    return;
+  }
+  KAT_PASS (DR6_SINGLE_STEP_BS);
+}
+
+//
+// v46 (audit): CPUID leaf 0BH Core-level count is 1 << shift.  With a
+// non-power-of-two package size the old EBX = Cpus contradicted EAX; the count
+// helper must keep them consistent.  (1/2/4 are the only sizes reachable on a
+// single-package Wolfdale, but the invariant is held for every size.)
+//
+STATIC
+VOID
+KatCpuidLeaf0BCoreCount (
+  VOID
+  )
+{
+  UINT32  Cpu;
+  UINT32  Expect[5] = { 1, 2, 4, 4, 8 };   // for 1, 2, 3, 4, 8
+  UINT32  Sizes[5]  = { 1, 2, 3, 4, 8 };
+  UINT32  i;
+
+  for (i = 0; i < 5; i++) {
+    Cpu = CpuidTopologyCoreCount (Sizes[i]);
+    if (Cpu != Expect[i]) {
+      KAT_FAIL (CPUID_LEAF_0B_CORE_COUNT,
+                "CoreCount(%u)=%u expected %u (1 << shift)",
+                Sizes[i], Cpu, Expect[i]);
+      return;
+    }
+    if (Cpu != ((UINT32)1 << CpuidTopologyCoreShift (Sizes[i]))) {
+      KAT_FAIL (CPUID_LEAF_0B_CORE_COUNT,
+                "CoreCount(%u) is not 1 << CoreShift(%u)", Sizes[i], Sizes[i]);
+      return;
+    }
+  }
+  KAT_PASS (CPUID_LEAF_0B_CORE_COUNT);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -6569,6 +6780,10 @@ EmulatorKAT (
   KatXsaveHeaderPreserve ();
   KatDecode16Addr67 ();
   KatDecodeRepeatedRex ();
+  KatS3ParkA20Stub ();
+  KatCr3ValuePolicy ();
+  KatDr6SingleStepBs ();
+  KatCpuidLeaf0BCoreCount ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",
