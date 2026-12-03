@@ -2046,8 +2046,8 @@ Sse42HvArmBootServicesRepair (
 
 //
 // Forward declaration.  ApVmxEntry is defined further down (just above
-// Sse42HvDxeEntry), but the deferred-launch ExitBootServices callback
-// references it for StartupAllAPs.
+// Sse42HvDxeEntry), but the entry-time AP bring-up (StartupAllAPs) and the
+// cold-boot self-start stub reference it.
 //
 STATIC
 VOID
@@ -3993,11 +3993,12 @@ Sse42HvDxeEntry (
   // both image instances so no future teardown path touches gBS after
   // the OS owns the machine.
   //
-  // v0.24.0: on the CloverEFI path this callback ALSO performs the
-  // deferred VmxInitialize / StartupAllAPs / VmxLaunchGuest.  Stash the
-  // entry-time state so the callback can resume - gBS is still usable
-  // inside the notification (it fires before the firmware actually
-  // tears down boot-services memory).
+  // v49 (audit 3.17b): there is no deferred launch here any more.  Since the
+  // VM86 real-mode thunks made entry-time VMXON universal, the callback only
+  // does EBS bookkeeping (exit summary, x2APIC lock publication, the "boot
+  // services are gone" flag, CLOVER boot-services repair arming).  Launching
+  // from an ExitBootServices notification would also be wrong on the Clover
+  // path for the reason documented at the callback body.
   //
   ExitBtEvent = NULL;
   Status = gBS->CreateEventEx (

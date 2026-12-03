@@ -244,7 +244,17 @@ typedef struct {
 #define SIPI_HOST_ROM_START      0x000F0000u
 #define SIPI_HOST_ROM_END        0x00100000u   // exclusive
 #define SIPI_HOST_RAM_HIGH_END   0x00A00000u   // exclusive (10 MB)
-
+//
+// v49 (audit 3.13): this 10 MiB cap is a deliberately conservative safety
+// margin for the SOFTWARE interpreter, which is compiled out in the shipped
+// configuration (SSE42HV_SIPI_VM86 = 1 below; the VM86 launch path does not
+// interpret the trampoline in root).  It is not a claim about the platform's
+// RAM: a future configuration that re-enables the interpreter and has to run a
+// trampoline whose page tables live above 10 MiB must re-derive this predicate
+// from the UEFI memory map (EfiConventionalMemory / EfiLoaderData ranges)
+// instead of raising the constant, or it will either refuse valid frames or
+// write into firmware/MMIO.
+//
 //
 // Compute the linear address of (Seg:Off) in real mode.  Off is 32-bit
 // so a 0x66-prefixed instruction's offset can be used directly; in pure
@@ -2140,6 +2150,17 @@ SipiRun (
             //
             UINT32  Base;
             if (Rm == 4) {
+              //
+              // v49 (audit 3.12): SIB addressing on the far-indirect jump is
+              // not decoded.  This is fail-closed (EFI_UNSUPPORTED, the
+              // launch refuses rather than executing from a guessed address)
+              // and it is unreachable in the shipped configuration, where the
+              // whole software interpreter is compiled out
+              // (SSE42HV_SIPI_VM86 = 1).  No known trampoline uses SIB for
+              // `jmp far [m]` (the Windows stub uses [edi+disp8]); a future
+              // configuration that re-enables this path and meets a SIB-using
+              // trampoline must decode the SIB byte here, not fall through.
+              //
               return EFI_UNSUPPORTED; // SIB addressing is not implemented
             }
             switch (Rm) {

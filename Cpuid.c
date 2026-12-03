@@ -96,6 +96,25 @@
 STATIC BOOLEAN  mTestCr4ViewValid = FALSE;
 STATIC UINT64   mTestCr4View      = 0;
 
+//
+// v49 (audit 3.1): test-only failure injection.  CpuidHandle has no natural
+// error return (the host CPUID it starts from cannot fail), so the boot KAT
+// needs a way to drive the VM-exit handler's failure path and prove that it
+// faults with guest RIP unadvanced instead of skipping the instruction.  This
+// is the same "synthetic boot harness may drive the real code" pattern as
+// EmulatorSetTestControlState / CpuidSetTestCr4View; compiled in every build
+// but only ever set by EmulatorKAT.c.
+//
+STATIC BOOLEAN  mTestForceFailure  = FALSE;
+
+VOID
+CpuidSetTestForceFailure (
+  IN BOOLEAN  Force
+  )
+{
+  mTestForceFailure = Force;
+}
+
 VOID
 CpuidSetTestCr4View (
   IN UINT64  Cr4
@@ -384,6 +403,10 @@ CpuidHandle (
   UINT32  Edx;
   UINT32  InsnLen;
 
+  if (mTestForceFailure) {
+    return EFI_DEVICE_ERROR;
+  }
+
   //
   // The guest's EAX holds the leaf, ECX the sub-leaf (where meaningful).
   // The trampoline has already spilled them into gGuestCurrent->
@@ -527,6 +550,16 @@ CpuidHandle (
       }
       Ecx &= ~CPUID_FEATURE_AESNI;
       Ecx &= ~CPUID_FEATURE_PCLMULQDQ;
+      //
+      // v49 (audit 3.17a): the AVX / AVX-512 feature bits are cleared even
+      // though the supported parts lack them.  XCR0[2] (YMM) is rejected by
+      // XSETBV, so a host that DID report AVX (a future port) must not hand
+      // the guest a promise the XSAVE model cannot keep.  This is the same
+      // defence-in-depth rule as the leaf-7 masks below; on Wolfdale both
+      // bits are already 0 from the host, so the target guest sees no change.
+      //
+      Ecx &= ~BIT28;   // AVX
+      Ecx &= ~BIT16;   // AVX512F
       //
       // RDRAND/RDSEED: the fallback is a software DRBG, which is not an
       // entropy source with the architectural guarantees; never advertise.
@@ -775,6 +808,15 @@ CpuidHandle (
         Ebx &= ~BIT31;   // AVX512VBMI2
         Ebx &= ~BIT22;   // AMX-BF16
         Ebx &= ~BIT24;   // AMX-TILE
+        //
+        // v49 (audit 3.17a): GFNI / VAES / VPCLMULQDQ / VNNI / BITALG are
+        // leaf-7 ECX bits 8..12 and are deliberately NOT masked.  VAES,
+        // VPCLMULQDQ, VNNI and BITALG are AVX/AVX-512 encodings, and the AVX
+        // capability bits are cleared above, so a guest cannot reach them;
+        // GFNI also has legacy-SSE encodings that run natively on a host that
+        // reports it, so hiding it would remove a working instruction.  All
+        // of them are zero on the target CPU anyway.
+        //
         //
         // Same profile gate as the no-leaf-7 path above and as the MSR
         // (Msr.c): the virtual platform only claims ARCH_CAPABILITIES with

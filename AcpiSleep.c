@@ -114,9 +114,9 @@ Sse42HvAcpiGetSleepPort (
 // Scan results, shared between the table walker and the unit test.
 //
 typedef struct {
-  UINTN    S3Found;          ///< \_S3 definitions seen (NameOp + MethodOp)
+  UINTN    S3Found;          ///< \_S3 definitions seen by THIS pass (NameOp + MethodOp)
   UINTN    S3Method;         ///< \_S3 Method definitions whose SLP_TYP is not a literal Package
-  UINTN    RenamedS3;        ///< \_S3 definitions renamed (all of them)
+  UINTN    RenamedS3;        ///< \_S3 definitions renamed by THIS pass (0 when Rename=FALSE)
   BOOLEAN  S3TypValid;
   UINT8    S3Typ;
   BOOLEAN  S5TypValid;
@@ -148,11 +148,14 @@ STATIC UINT8  *mTables[ACPI_MAX_TABLES];
 STATIC UINTN   mTableCount = 0;
 
 //
-// Renames \_S3 definitions during a scan only when TRUE: FALSE at the
-// entry parse (S3 policy not yet decided), set by
-// Sse42HvAcpiApplyS3Policy().
+// v49 (audit 3.6/3.7): the rename gate is a PARAMETER of ScanSleepAml, not a
+// module global.  The old mRenameS3 global was set TRUE by the self-test and
+// restored only on its success path, so a failed self-test silently turned
+// the entry-time parse into an immediate rename; and the policy pass compared
+// its per-pass renamed count against a boot-wide found count.  A caller now
+// says exactly what the pass is for (parse-only FALSE, rename TRUE), which
+// also makes every pass's S3Found/RenamedS3 counters self-consistent.
 //
-STATIC BOOLEAN  mRenameS3 = FALSE;
 
 // ---------------------------------------------------------------------------
 // Small helpers: little-endian reads and signature/GUID compares.
@@ -480,6 +483,7 @@ VOID
 ScanSleepAml (
   IN OUT UINT8             *Table,
   IN UINTN                  TableLen,
+  IN BOOLEAN                Rename,
   OUT    ACPI_SLEEP_SCAN   *Out
   )
 {
@@ -526,11 +530,11 @@ ScanSleepAml (
           // The rename: "_S3_" -> "ZZS3".  'ZZS3' is a valid user
           // NameSeg with no ACPI-defined meaning; nothing evaluates
           // it, and nothing in firmware references \_S3 by name.
-          // Gated on mRenameS3: the entry scan only PARSES (the S3
-          // policy - keep \_S3 when the dispatch hook is armed,
-          // remove it when not - is decided at ReadyToBoot).
+          // Gated on the caller's Rename flag: the entry scan only
+          // PARSES (the S3 policy - keep \_S3 when the dispatch hook
+          // is armed, remove it when not - is decided at ReadyToBoot).
           //
-          if (mRenameS3) {
+          if (Rename) {
             Table[i]     = 'Z';
             Table[i + 1] = 'Z';
             Table[i + 2] = 'S';
@@ -893,7 +897,7 @@ Sse42HvAcpiScanAndPatch (
       }
     }
     ZeroMem (&Scan, sizeof (Scan));
-    ScanSleepAml (Tables[i], Rd32 (Tables[i] + ACPI_HDR_LEN_OFF), &Scan);
+    ScanSleepAml (Tables[i], Rd32 (Tables[i] + ACPI_HDR_LEN_OFF), FALSE, &Scan);
 
     if (Scan.S3Method != 0) {
       //
@@ -977,6 +981,7 @@ Sse42HvAcpiApplyS3Policy (
 {
   ACPI_SLEEP_SCAN  Scan;
   UINTN            TotalRenamed;
+  UINTN            TotalFoundThisPass;
   UINTN            i;
 
   if (mTableCount == 0) {
@@ -997,12 +1002,13 @@ Sse42HvAcpiApplyS3Policy (
   //
   // Unarmed: rename every \_S3 definition in the recorded tables.
   //
-  mRenameS3    = TRUE;
-  TotalRenamed = 0;
+  TotalRenamed       = 0;
+  TotalFoundThisPass = 0;
   for (i = 0; i < mTableCount; i++) {
     ZeroMem (&Scan, sizeof (Scan));
-    ScanSleepAml (mTables[i], Rd32 (mTables[i] + ACPI_HDR_LEN_OFF), &Scan);
-    TotalRenamed += Scan.RenamedS3;
+    ScanSleepAml (mTables[i], Rd32 (mTables[i] + ACPI_HDR_LEN_OFF), TRUE, &Scan);
+    TotalFoundThisPass += Scan.S3Found;
+    TotalRenamed       += Scan.RenamedS3;
     if (Scan.RenamedS3 != 0) {
       AcpiFixChecksum (mTables[i]);
     }
@@ -1015,10 +1021,23 @@ Sse42HvAcpiApplyS3Policy (
           "the hypervisor, so it is not offered; S3-typed writes are "
           "refused\n", (UINT64)TotalRenamed));
 
-  if (mS3FoundTotal > TotalRenamed) {
+  //
+  // v49 (audit 3.7): compare like with like.  mS3FoundTotal accumulates the
+  // whole boot (the entry-time parse-only scan plus any deferred retry), while
+  // TotalRenamed counts this policy pass only; the old comparison therefore
+  // fired spuriously as soon as the entry scan had renamed anything (the
+  // self-test leak) or the policy was applied after an earlier rename, and
+  // never proved what it claimed.  Within a renaming pass every definition
+  // the scanner sees is renamed, so this is a real invariant: a future path
+  // that finds an _S3 definition and deliberately does not rename it fails
+  // the boot diagnostic instead of silently advertising S3.
+  //
+  if (TotalFoundThisPass > TotalRenamed) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] ACPI: a _S3 definition could not be renamed - S3 "
-            "may still be advertised; disable S3 in BIOS setup\n"));
+            "[Sse42Hv] ACPI: %lu _S3 definition(s) found but only %lu "
+            "renamed in this policy pass - S3 may still be advertised; "
+            "disable S3 in BIOS setup\n",
+            (UINT64)TotalFoundThisPass, (UINT64)TotalRenamed));
   }
 }
 
@@ -1387,11 +1406,12 @@ Sse42HvAcpiSelfTest (
   CopyMem (Buf, mTestDsdt, sizeof (Buf));
 
   //
-  // The unit test exercises the RENAMING scanner, so enable the rename
-  // gate for the duration of the test (the live-scan policy gate is
-  // decided by Sse42HvAcpiApplyS3Policy).
+  // v49 (audit 3.6): the scan's behaviour is selected per call, so the test
+  // needs no module-level gate and cannot leak state on an early return.  Pass
+  // 1 renames (the product's unarmed policy); pass 2 parses the already
+  // renamed buffer and proves idempotence with the same call shape the entry
+  // scan uses.
   //
-  mRenameS3 = TRUE;
 
   //
   // Pass 1: all FOUR _S3 definitions found and renamed - the two plain
@@ -1399,7 +1419,7 @@ Sse42HvAcpiSelfTest (
   // uses.  SLP_TYP parsed from both integer encodings.
   //
   ZeroMem (&Scan, sizeof (Scan));
-  ScanSleepAml (Buf, sizeof (Buf), &Scan);
+  ScanSleepAml (Buf, sizeof (Buf), TRUE, &Scan);
 
   if (Scan.S3Found != 4 || Scan.RenamedS3 != 4 ||
       !Scan.S3TypValid || Scan.S3Typ != 1 ||
@@ -1455,11 +1475,12 @@ Sse42HvAcpiSelfTest (
   }
 
   //
-  // Pass 2 (idempotence): nothing left to rename; _S5 still parses.
+  // Pass 2 (idempotence): nothing left to rename; _S5 still parses.  This is a
+  // parse-only pass on the same buffer, exactly like the entry-time scan after
+  // a policy rename.
   //
   ZeroMem (&Scan, sizeof (Scan));
-  ScanSleepAml (Buf, sizeof (Buf), &Scan);
-  mRenameS3 = FALSE;
+  ScanSleepAml (Buf, sizeof (Buf), FALSE, &Scan);
   if (Scan.S3Found != 0 || Scan.RenamedS3 != 0 ||
       !Scan.S5TypValid || Scan.S5Typ != 0) {
     DEBUG ((DEBUG_ERROR,
@@ -1473,5 +1494,60 @@ Sse42HvAcpiSelfTest (
           "found=%lu renamed=%lu)\n",
           (UINT64)mTablesScanned, (UINT64)mS3FoundTotal,
           (UINT64)mS3RenamedTotal));
+  return TRUE;
+}
+
+/**
+  v49 (audit 3.7): boot KAT for the scanner's per-pass accounting.
+
+  The policy pass compares its own S3Found with its own RenamedS3.  That is
+  only meaningful if S3Found counts definitions seen in THIS call, not a
+  boot-wide accumulator: the old code compared mS3FoundTotal (whole boot,
+  including the parse-only entry scan) with the policy pass's renamed count,
+  which both fired spuriously after any earlier rename and could never detect
+  the case it named.
+
+  Uses the same synthetic DSDT as the scanner self-test, so it exercises the
+  real parser and the real rename branch: pass 1 must see and rename all four
+  definitions; pass 2 must see none (the renamed NameSegs no longer match).
+  A regression to a global found counter would make pass 2 report 4.
+
+  @retval TRUE  every per-pass counter is self-consistent.
+  @retval FALSE at least one pass reported the wrong counts.
+**/
+BOOLEAN
+Sse42HvAcpiScanAccountingSelfTest (
+  VOID
+  )
+{
+  UINT8            Buf[TEST_DSDT_LEN];
+  ACPI_SLEEP_SCAN  Scan1;
+  ACPI_SLEEP_SCAN  Scan2;
+
+  CopyMem (Buf, mTestDsdt, sizeof (Buf));
+
+  ZeroMem (&Scan1, sizeof (Scan1));
+  ScanSleepAml (Buf, sizeof (Buf), TRUE, &Scan1);
+  if (Scan1.S3Found != 4 || Scan1.RenamedS3 != 4) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI per-pass accounting KAT FAIL: rename pass "
+            "found=%lu renamed=%lu (expected 4/4)\n",
+            (UINT64)Scan1.S3Found, (UINT64)Scan1.RenamedS3));
+    return FALSE;
+  }
+
+  ZeroMem (&Scan2, sizeof (Scan2));
+  ScanSleepAml (Buf, sizeof (Buf), TRUE, &Scan2);
+  if (Scan2.S3Found != 0 || Scan2.RenamedS3 != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI per-pass accounting KAT FAIL: second rename pass "
+            "found=%lu renamed=%lu (expected 0/0 - counters must be per pass; "
+            "_S3 advertising may survive)\n",
+            (UINT64)Scan2.S3Found, (UINT64)Scan2.RenamedS3));
+    return FALSE;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ACPI per-pass accounting KAT PASS (pass1 4/4, pass2 0/0)\n"));
   return TRUE;
 }

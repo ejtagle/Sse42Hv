@@ -89,7 +89,6 @@
 // operand is #GP(0) (V29 alignment check).
 STATIC UINT32  mKatMem32;
 STATIC UINT64  mKatMem64;
-STATIC UINT32  mKatMem32;
 STATIC UINT8   mKatMem16[16] __attribute__((aligned (16)));
 
 //
@@ -1667,7 +1666,8 @@ KatXsaveXcr0Contract (
   }
 
   //
-  // (3) XSETBV(0x0) must #GP: x87 state is mandatory.
+  // (3) XSETBV(0x0) must #GP: x87 state is mandatory.  v49 (audit 3.3): the
+  // faulted instruction must not retire, so RIP stays on it.
   //
   ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
   gGuestCurrent->Rax = 0x0;
@@ -1680,6 +1680,12 @@ KatXsaveXcr0Contract (
     KAT_FAIL (XSAVE_XCR0_CONTRACT,
               "XSETBV(0) status=%r xcr0=0x%lx (must #GP and keep XCR0=1)",
               Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(0) advanced RIP to 0x%lx but #GP must not retire",
+              gGuestCurrent->OrigRip);
     return;
   }
 
@@ -1696,6 +1702,31 @@ KatXsaveXcr0Contract (
   if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x3) {
     KAT_FAIL (XSAVE_XCR0_CONTRACT,
               "XSETBV(3) status=%r xcr0=0x%lx", Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+
+  //
+  // (5) v49 (audit 3.3): an XCR0 bit CPUID does not advertise (bit 2, AVX)
+  // must #GP with XCR0 and RIP unchanged.  This is the bad-bit case the audit
+  // found unpinned; it is the one a state-component probe actually tries.
+  //
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0x7;                 // x87 | SSE | AVX
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  if (Status != EFI_DEVICE_ERROR || XsaveGetGuestXcr0 () != 0x3) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(0x7) status=%r xcr0=0x%lx (unsupported bit must #GP, "
+              "XCR0 must stay 0x3)", Status, XsaveGetGuestXcr0 ());
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XSAVE_XCR0_CONTRACT,
+              "XSETBV(0x7) advanced RIP to 0x%lx but #GP must not retire",
+              gGuestCurrent->OrigRip);
     return;
   }
   KAT_PASS (XSAVE_XCR0_CONTRACT);
@@ -1939,6 +1970,168 @@ KatXsaveXsetbvCpl3 (
 }
 
 //
+// v49 (audit 3.2): the VM-exit (reason 55) XSETBV handler must #GP(0) with
+// guest RIP unadvanced when the write is rejected, and XCR0 must not change.
+// The old code advanced RIP by the exit instruction length after the same
+// rejection, so the guest believed a state component it never enabled was on.
+//
+// The handler is static in VmxExit.c; VmxTestHandleXsetbv() calls the real
+// handler with VMX off and VmxTestLastEntryInterruptInfo() returns the event
+// the handler armed (VmxWriteEntryInterrupt records it even when the VMCS write
+// itself fails).  XsaveResetCpu() establishes the architectural XCR0 = 0x1.
+//
+STATIC
+EFI_STATUS
+KatXsetbvExitReject (
+  IN UINT64   Xcr0,
+  IN UINT32   Selector
+  )
+{
+  EXIT_ACTION  Action;
+  UINT32       Info;
+  UINTN        Cpu;
+  UINT64       Xcr0Before;
+
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    Cpu = 0;
+  }
+  XsaveResetCpu (Cpu);
+  Xcr0Before = XsaveGetGuestXcr0 ();
+
+  KAT_BEGIN ();
+  gGuestCurrent->Rcx = Selector;
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rax = Xcr0;
+  EmulatorSetTestCpl (0);
+  Action = VmxTestHandleXsetbv ();
+  EmulatorClearTestCpl ();
+  Info = VmxTestLastEntryInterruptInfo ();
+
+  if (Action != ExitActionResume) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] XSETBV reject (xcr0=0x%lx ecx=%u): action=%u expected Resume\n",
+            Xcr0, Selector, (UINT32)Action));
+    return EFI_DEVICE_ERROR;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] XSETBV reject (xcr0=0x%lx ecx=%u): RIP advanced to 0x%lx - "
+            "the instruction must not retire\n",
+            Xcr0, Selector, gGuestCurrent->OrigRip));
+    return EFI_DEVICE_ERROR;
+  }
+  if (XsaveGetGuestXcr0 () != Xcr0Before) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] XSETBV reject (xcr0=0x%lx ecx=%u): XCR0 changed 0x%lx -> "
+            "0x%lx\n", Xcr0, Selector, Xcr0Before, XsaveGetGuestXcr0 ()));
+    return EFI_DEVICE_ERROR;
+  }
+  if (!VmxTestEntryInfoMatches (0x0D, TRUE)) {   // #GP with an error code
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] XSETBV reject (xcr0=0x%lx ecx=%u): armed info=0x%x, "
+            "expected valid hardware-exception #GP(0)\n",
+            Xcr0, Selector, Info));
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+KatXsetbvExitNoRipAdvance (
+  VOID
+  )
+{
+  //
+  // Unsupported AVX bit (2) with x87 still set, x87 bit cleared, and a
+  // non-zero selector: the three #GP conditions XsaveXsetbvCore enforces.  All
+  // three must take the exit handler's failure path, not its RIP+=3 success
+  // path.
+  //
+  if (EFI_ERROR (KatXsetbvExitReject (0x5, 0))) {
+    KAT_FAIL (XSETBV_EXIT_NO_RIP_ADVANCE, "%a", "unsupported XCR0 bit");
+    return;
+  }
+  if (EFI_ERROR (KatXsetbvExitReject (0x2, 0))) {
+    KAT_FAIL (XSETBV_EXIT_NO_RIP_ADVANCE, "%a", "XCR0 bit 0 clear");
+    return;
+  }
+  if (EFI_ERROR (KatXsetbvExitReject (0x1, 1))) {
+    KAT_FAIL (XSETBV_EXIT_NO_RIP_ADVANCE, "%a", "non-zero selector");
+    return;
+  }
+  KAT_PASS (XSETBV_EXIT_NO_RIP_ADVANCE);
+}
+
+//
+// v49 (audit 3.1): CPUID emulation failure must not advance RIP.  CpuidHandle
+// cannot fail naturally (the host CPUID it starts from always succeeds), so the
+// failure is injected through CpuidSetTestForceFailure and the *real*
+// HandleCpuid is called through VmxTestHandleCpuid.  The handler must resume
+// with the guest still on the CPUID and have armed #UD; the old code added the
+// exit instruction length and resumed as if the leaf had been answered.
+//
+STATIC
+VOID
+KatCpuidFailureNoRipAdvance (
+  VOID
+  )
+{
+  EXIT_ACTION  Action;
+  UINT32       Info;
+
+  KAT_BEGIN ();
+  CpuidSetTestForceFailure (TRUE);
+  Action = VmxTestHandleCpuid ();
+  CpuidSetTestForceFailure (FALSE);
+  Info = VmxTestLastEntryInterruptInfo ();
+
+  if (Action != ExitActionResume) {
+    KAT_FAIL (CPUID_FAILURE_NO_RIP_ADVANCE,
+              "action=%u expected Resume (the guest's #UD handler must run)",
+              (UINT32)Action);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (CPUID_FAILURE_NO_RIP_ADVANCE,
+              "RIP advanced to 0x%lx - a failed CPUID must not retire",
+              gGuestCurrent->OrigRip);
+    return;
+  }
+  if (!VmxTestEntryInfoMatches (0x06, FALSE)) {  // #UD, no error code
+    KAT_FAIL (CPUID_FAILURE_NO_RIP_ADVANCE,
+              "armed info=0x%x expected a valid hardware-exception #UD "
+              "without an error code", Info);
+    return;
+  }
+  KAT_PASS (CPUID_FAILURE_NO_RIP_ADVANCE);
+}
+
+//
+// v49 (audit 3.7): per-pass accounting in the ACPI \_S3 scanner.  The policy
+// pass's "found vs renamed" diagnostic is only meaningful if both counters
+// describe that pass; the old code compared the policy pass's renamed count
+// with mS3FoundTotal (a whole-boot accumulator), so the line was either dead or
+// spuriously fired.  Sse42HvAcpiScanAccountingSelfTest drives the real scanner
+// over the synthetic DSDT: rename pass must report 4/4, the following rename
+// pass 0/0.
+//
+STATIC
+VOID
+KatAcpiScanPerPass (
+  VOID
+  )
+{
+  if (!Sse42HvAcpiScanAccountingSelfTest ()) {
+    KAT_FAIL (ACPI_SCAN_PER_PASS,
+              "%a", "per-pass counters are not per pass (see the ACPI line)");
+    return;
+  }
+  KAT_PASS (ACPI_SCAN_PER_PASS);
+}
+
+//
 // XRSTOR XSAVE-header validation (SDM Vol. 1, 13.8 / the instruction's #GP
 // list).  These KATs pin the four architectural rejections that the emulator
 // used to miss: a compacted-format flag (XCOMP_BV[63]=1, but CPUID reports
@@ -2118,6 +2311,12 @@ KatXsaveXrstorMxcsr (
               "XSTATE_BV[1]=1)", Status);
     return;
   }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XSAVE_XRSTOR_MXCSR,
+              "RIP advanced to 0x%lx but the #GP must not retire the XRSTOR",
+              gGuestCurrent->OrigRip);
+    return;
+  }
   //
   // (2) SSE component absent but selected: the old condition missed this one
   // even though the architecture still loads (and validates) MXCSR.
@@ -2127,6 +2326,12 @@ KatXsaveXrstorMxcsr (
     KAT_FAIL (XSAVE_XRSTOR_MXCSR,
               "status=%r expected EFI_DEVICE_ERROR (illegal MXCSR, "
               "XSTATE_BV[1]=0 but RFBM[1]=1)", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XSAVE_XRSTOR_MXCSR,
+              "RIP advanced to 0x%lx but the #GP must not retire the XRSTOR",
+              gGuestCurrent->OrigRip);
     return;
   }
   KAT_PASS (XSAVE_XRSTOR_MXCSR);
@@ -6952,6 +7157,14 @@ EmulatorKAT (
   KatCpuidLeaf0BCoreCount ();
   KatVm86StringIoPredicate ();
   KatNmiEntryInfoOneShot ();
+  //
+  // v49 (audit 3.1, 3.2, 3.7): the silent-skip class.  These three fail the
+  // launch if a failed CPUID/XSETBV ever retires, or if the ACPI scanner's
+  // per-pass counters regress.
+  //
+  KatCpuidFailureNoRipAdvance ();
+  KatXsetbvExitNoRipAdvance ();
+  KatAcpiScanPerPass ();
   KatArenaBudget ();
 
   DEBUG ((DEBUG_INFO,

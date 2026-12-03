@@ -312,6 +312,43 @@ VmxBatchStorm (
   );
 
 //
+// v49 (audit 3.1/3.2): boot-KAT entry points for the CPUID and XSETBV handler
+// failure paths.  With VMX off, VmxWrite() cannot store the VMCS entry-event
+// field, so VmxWriteEntryInterrupt also records the armed value; the KAT
+// asserts guest RIP is unchanged and the correct fault (#UD / #GP(0)) was
+// armed.  Called only from EmulatorKAT.c.
+//
+EXIT_ACTION
+EFIAPI
+VmxTestHandleCpuid (
+  VOID
+  );
+
+EXIT_ACTION
+EFIAPI
+VmxTestHandleXsetbv (
+  VOID
+  );
+
+UINT32
+EFIAPI
+VmxTestLastEntryInterruptInfo (
+  VOID
+  );
+
+//
+// TRUE when the last event armed by the exit handlers was a valid hardware
+// exception with this vector, with/without an error code.  Used by the boot
+// KAT to assert "#UD, no error code" / "#GP(0), error code".
+//
+BOOLEAN
+EFIAPI
+VmxTestEntryInfoMatches (
+  IN  UINT8    Vector,
+  IN  BOOLEAN  HasErrorCode
+  );
+
+//
 // Assembly helper (VmxExitAsm.S): Count iterations of four consecutive
 // PCMPISTRI instructions (66 0F 3A 63 C8 41), the batching storm body.
 //

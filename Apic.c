@@ -102,6 +102,24 @@ STATIC UINT64   mApicBaseMsr[SSE42HV_MAX_VCPU];
 STATIC BOOLEAN  mApicBaseValid[SSE42HV_MAX_VCPU];
 
 //
+// v49 (audit 3.5): software copy of the guest-written IA32_X2APIC_ICR, per
+// CPU.  The real LAPIC is an xAPIC whose ICR destination field is one byte, so
+// reading 0x830 back from the MMIO register truncated a 32-bit x2APIC
+// destination to 8 bits - a guest that wrote destination 0x123 read back 0x23,
+// silently aliasing a different APIC ID.  Delivery never aliased: the target
+// decode compares the full 32-bit value against the (8-bit) virtual APIC IDs,
+// so a destination above 0xFF simply matches no vCPU and is dropped
+// (ApicDeliverIcr's "matches no vCPU" line), and ApicSendIcrPhysical refuses
+// > 0xFF as a last line of defence.  The readback is the only half that lied.
+//
+// Architecturally ICR read returns the value the guest wrote (delivery status
+// is read-only and clears when the command is accepted); delivery here is
+// synchronous (ApicSendIcrPhysical polls the status before returning), so the
+// shadow reports bit 12 clear, which is what the guest's idle-wait expects.
+//
+STATIC UINT64   mGuestIcr[SSE42HV_MAX_VCPU];
+
+//
 // Platform x2APIC lock.  Set at the OS handoff (ReadyToBoot, and again at
 // ExitBootServices for firmware that dispatch it).  While set, every CPU's
 // IA32_APIC_BASE reports x2APIC enabled, and writes that would clear the
@@ -1131,9 +1149,24 @@ ApicMsrRead (
     return EFI_SUCCESS;
   }
   if (Msr == 0x830) {                          // ICR is 64-bit
-    UINT64  Lo = MmioRead32 (Base + XAPIC_ICR_LOW);
-    UINT64  Hi = MmioRead32 (Base + XAPIC_ICR_HIGH);
-    *Value = ((UINT64)((Hi >> 24) & 0xFF) << 32) | Lo;
+    UINTN  IcrCpu;
+
+    //
+    // v49 (audit 3.5): return the full 64-bit value the guest wrote.  The
+    // real xAPIC's ICR high register holds only the low 8 bits of the
+    // destination, so reading it back truncated any destination above 0xFF.
+    // If the CPU index is unresolvable (should not happen in an exit), fall
+    // back to the old hardware read rather than aliasing the BSP's shadow.
+    //
+    if (ApicTryCurrentCpu (&IcrCpu)) {
+      *Value = mGuestIcr[IcrCpu];
+      return EFI_SUCCESS;
+    }
+    {
+      UINT64  Lo = MmioRead32 (Base + XAPIC_ICR_LOW);
+      UINT64  Hi = MmioRead32 (Base + XAPIC_ICR_HIGH);
+      *Value = ((UINT64)((Hi >> 24) & 0xFF) << 32) | Lo;
+    }
     return EFI_SUCCESS;
   }
   if (Msr == 0x83F) {                          // Self IPI is write-only
@@ -1244,6 +1277,18 @@ ApicMsrWrite (
     // read-only) - the measured "IPI accepted by nobody, guest spins in
     // csd_lock_wait" failure.
     //
+    // v49 (audit 3.5): record the guest's 64-bit value for the readback
+    // (mGuestIcr).  Bit 12 is the read-only delivery-status field: the guest
+    // must not be able to store it, and it reads back 0 once delivery is
+    // accepted (delivery below is synchronous).
+    //
+    {
+      UINTN  IcrCpu;
+
+      if (ApicTryCurrentCpu (&IcrCpu)) {
+        mGuestIcr[IcrCpu] = Value & ~(UINT64)XAPIC_ICR_DELIVERY_BUSY;
+      }
+    }
     return ApicDeliverIcr (Value);
   }
   if (Msr == 0x80D || Msr == 0x80E) {          // LDR / DFR: read-only
@@ -1432,8 +1477,18 @@ ApicSelfTest (
   }
   Tpr = TprBack;
 
-  // Restore the TPR we found.
-  ApicMsrWrite (0x808, SavedTpr);
+  // Restore the TPR we found.  v49 (audit 3.17d): check the write and read it
+  // back; an unchecked restore failure leaves the BSP's TPR at 0x20, so every
+  // later self-test line is emitted at the wrong priority and the failure is
+  // invisible.
+  if (EFI_ERROR (ApicMsrWrite (0x808, SavedTpr)) ||
+      EFI_ERROR (ApicMsrRead (0x808, &TprBack)) ||
+      ((TprBack & 0xFF) != (SavedTpr & 0xFF))) {
+    Fails++;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] x2APIC: TPR restore to 0x%lx failed (read back 0x%lx)\n",
+            SavedTpr, TprBack));
+  }
 
   EFI_STATUS  St;
   St = ApicMsrRead (0x80D, &Ldr);

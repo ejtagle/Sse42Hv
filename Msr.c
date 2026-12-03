@@ -1503,6 +1503,55 @@ MsrVmxTrueCtrlsPresent (
 }
 
 //
+// v49 (audit 3.9): IA32_VMX_BASIC[55] is the wrong capability bit for
+// IA32_VMX_PROCBASED_CTLS2 (0x48B) and IA32_VMX_EPT_VPID_CAP (0x48C).  The
+// SDM's existence rules are:
+//
+//   0x48B exists iff IA32_VMX_PROCBASED_CTLS[31] ("activate secondary
+//         processor-based VM-execution controls") is 1;
+//   0x48C exists iff EPT is supported, i.e. 0x48B exists and its bit 1
+//         ("enable EPT") is 1.
+//
+// Reading 0x48B is only safe once the first fact is known, and those two
+// reads are the only ones this cache performs.  On a Wolfdale-class part
+// without secondary controls both MSRs are absent; the bitmap leaves them
+// pass-through (the guest then receives the hardware's own #GP, exactly as on
+// bare metal), and this predicate only governs the stale-trap pre-validation
+// path, which must not issue a root RDMSR that is known to fault.
+//
+STATIC
+BOOLEAN
+MsrVmxSecondaryCtrlsPresent (
+  VOID
+  )
+{
+  STATIC INTN  Cached = -1;
+
+  if (Cached < 0) {
+    Cached = ((AsmReadMsr64 (MSR_IA32_VMX_PROCBASED_CTLS) & BIT31) != 0) ? 1 : 0;
+  }
+  return (BOOLEAN)(Cached == 1);
+}
+
+STATIC
+BOOLEAN
+MsrVmxEptVpidCapPresent (
+  VOID
+  )
+{
+  STATIC INTN  Cached = -1;
+
+  if (Cached < 0) {
+    Cached = 0;
+    if (MsrVmxSecondaryCtrlsPresent () &&
+        ((AsmReadMsr64 (MSR_IA32_VMX_PROCBASED_CTLS2) & BIT1) != 0)) {
+      Cached = 1;
+    }
+  }
+  return (BOOLEAN)(Cached == 1);
+}
+
+//
 // Walk the Wolfdale pass-through list and clear every bit so the
 // guest's accesses to those MSRs never trap.  Called from
 // VmxSetupVmcsGuest() AFTER the SetMem (..., 0xFF) initialisation.
@@ -1644,10 +1693,10 @@ MsrIsPlausiblyPresent (
   //     - 0x200..0x2FF (MTRR variable/fixed + DEF_TYPE + PAT 0x277)
   //     - 0x300..0x311 (PERF_FIXED_CTR*/CTRL - present on Wolfdale)
   //     - 0x38F (PERF_GLOBAL_CTRL)
-  //     - 0x480..0x48C (VMX capability MSRs present on any VT-x host; 0x48B
-  //       secondary and 0x48C EPT/VPID exist even though neither feature is
-  //       usable here) plus 0x48D..0x490 (TRUE_* controls) only when
-  //       IA32_VMX_BASIC[55] says they exist - V38A/M-6
+  //     - 0x480..0x48A (VMX capability MSRs present on any VT-x host), 0x48B
+  //       only when IA32_VMX_PROCBASED_CTLS[31] says secondary controls exist,
+  //       0x48C only when EPT is supported; then 0x48D..0x490 (TRUE_* controls)
+  //       only when IA32_VMX_BASIC[55] says they exist - V38A/M-6, v49/3.9
   //     - 0x600..0x6FF (LBR / DEBUGCTL-aux - present, benign)
   //     - 0xC0000080..0xC0000102 (EFER..KERNEL_GS_BASE)
   //
@@ -1659,7 +1708,9 @@ MsrIsPlausiblyPresent (
       (Msr >= 0x200u && Msr <= 0x2FFu) ||
       (Msr >= 0x300u && Msr <= 0x311u) ||
       Msr == 0x38F ||
-      (Msr >= 0x480u && Msr <= 0x48Cu) ||   // baseline VMX capability MSRs; 0x48B/0x48C were already pass-through, and a part that does not implement one simply #GPs (recovered to 0)
+      (Msr >= 0x480u && Msr <= 0x48Au) ||  // VMX capability MSRs present on any VT-x host
+      (Msr == 0x48Bu && MsrVmxSecondaryCtrlsPresent ()) ||  // secondary controls exist
+      (Msr == 0x48Cu && MsrVmxEptVpidCapPresent ()) ||      // EPT/VPID capability exists
       ((Msr >= 0x48Du && Msr <= 0x490u) && MsrVmxTrueCtrlsPresent ()) || // TRUE_* controls only if IA32_VMX_BASIC[55]
       (Msr >= 0x600u && Msr <= 0x6FFu) ||
       (Msr >= 0xC0000080u && Msr <= 0xC0000102u)) {
@@ -1712,8 +1763,38 @@ HandleMsrRead (
   // x2APIC mode (CPUID.1:ECX[21] advertised, IA32_APIC_BASE[10] shadowed).
   //
   if ((Msr >= 0x800) && (Msr <= 0x8FF) && ApicIsX2ApicMsr ((UINT32)Msr)) {
-    UINT64  ApicValue = 0;
-    if (EFI_ERROR (ApicMsrRead ((UINT32)Msr, &ApicValue))) {
+    UINT64      ApicValue  = 0;
+    EFI_STATUS  ApicStatus;
+
+    ApicStatus = ApicMsrRead ((UINT32)Msr, &ApicValue);
+    if (ApicStatus == EFI_UNSUPPORTED) {
+      //
+      // v49 (audit 3.4): ApicIsX2ApicMsr() has already accepted this MSR as an
+      // architectural x2APIC register, so "the model does not implement it"
+      // must be answered the way absent silicon answers: #GP(0), with guest
+      // RIP still at the RDMSR.  The old code returned 0, which told a feature
+      // probe the register exists and reads as zero - the same silent-lie
+      // pattern as a skipped instruction.  (With the current register table
+      // this branch is unreachable: ApicIsX2ApicMsr and ApicMsrRead share
+      // ApicMsrToOffset.  It is kept as the contract, not as dead weight: a
+      // future x2APIC register added to the filter but not to the reader must
+      // fault, never alias zero.)
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] RDMSR 0x%08lx: x2APIC MSR is in the architectural map "
+              "but not modelled - delivering #GP(0), RIP not advanced\n",
+              (UINT64)Msr));
+      return VmxInjectGuestGp0 ();
+    }
+    if (EFI_ERROR (ApicStatus)) {
+      //
+      // Present but broken (a real device error from the forwarded MMIO
+      // access): keep the historical coherent value, but say so.  This is not
+      // "unsupported", so a fault would be wrong.
+      //
+      DEBUG ((DEBUG_WARN,
+              "[Sse42Hv] RDMSR 0x%08lx: x2APIC read failed (%r) - answering 0\n",
+              (UINT64)Msr, ApicStatus));
       ApicValue = 0;
     }
     ApicTraceAccess ((UINT32)Msr, FALSE, ApicValue, gGuestCurrent->OrigRip);

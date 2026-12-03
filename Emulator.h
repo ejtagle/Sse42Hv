@@ -286,6 +286,17 @@ CpuidClearTestCr4View (
   );
 
 //
+// v49 (audit 3.1): KAT-only force-failure injection for CpuidHandle.  The
+// handler has no natural error return (the host CPUID it starts from cannot
+// fail), so the VM-exit failure path can only be exercised through this hook.
+// Always paired with CpuidSetTestForceFailure(FALSE).
+//
+VOID
+CpuidSetTestForceFailure (
+  IN BOOLEAN  Force
+  );
+
+//
 // Clamp CPUID.80000008H EAX[7:0] (MAXPHYADDR) to the 36-bit physical-address
 // width this hypervisor's identity map and guest page-table walker enforce.
 // Exposed so the KAT can pin the clamp directly (a host narrower than 36 bits

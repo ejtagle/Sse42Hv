@@ -102,6 +102,15 @@ UINT8  gInsnBytes[SSE42HV_MAX_VCPU][16];
 // architectural exception, kill the machine).
 //
 STATIC BOOLEAN  mEntryInfoArmed[SSE42HV_MAX_VCPU];   // per CPU: one CPU must not clear another's
+//
+// v49 (audit 3.1/3.2): the value last armed by VmxWriteEntryInterrupt, per CPU.
+// The boot KAT runs with VMX off, so VmxWrite() cannot store the VMCS field;
+// this shadow is what lets the KAT prove that a failed CPUID/XSETBV emulation
+// arms the *correct* fault (#UD / #GP(0)) and not a silent resume.  It is also
+// the only way to observe the entry event from C, so keep it exact: the helper
+// records the same value it writes to VMCS_CTRL_ENTRY_INTERRUPT_INFO.
+//
+STATIC UINT32   mLastEntryIntrInfo[SSE42HV_MAX_VCPU];
 
 STATIC UINT64 mGuestCr2PerCpu[SSE42HV_MAX_VCPU];
 
@@ -682,7 +691,12 @@ VmxWriteEntryInterrupt (
 
   VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, InsnLen);
   VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, EntryIntrInfo);
-  mEntryInfoArmed[VmxExitCpuIndex ()] = TRUE;
+  {
+    UINTN  Cpu = VmxExitCpuIndex ();
+
+    mEntryInfoArmed[Cpu]    = TRUE;
+    mLastEntryIntrInfo[Cpu] = EntryIntrInfo;
+  }
 }
 
 /**
@@ -6789,6 +6803,16 @@ VmxCompatRepairBootServices (
   // CPU; every other CPU returns and lets the winner finish.  State 3 is never
   // written anywhere else, and 2 (restored) ends the repair for good.
   //
+  // v49 (audit 3.15): a fault in the copy cannot strand the election at 3
+  // while the machine keeps running.  This runs in VMX root on the identity
+  // map, which maps every frame below VMX_HOST_PHYSICAL_LIMIT (64 GiB) with
+  // present 2 MiB pages; the destination is a firmware table pointer below
+  // 4 GiB and the source is the driver's own BSS.  A fault here would reach
+  // the root #PF sink, which halts (POST 0xE2) - there is no "retry by another
+  // CPU" outcome to implement a rollback for.  If a future change makes this
+  // copy capable of faulting recoverably, it must reset the state to 1 before
+  // returning, not leave 3.
+  //
   if (InterlockedCompareExchange32 (&gCompatBsState, 1, 3) != 1) {
     return;
   }
@@ -7942,7 +7966,13 @@ HandleInit (
     return ExitActionHalt;
   }
   Ctx = &gVmxContext[CpuIndex];
-  Ctx->InitAckCount++;
+  //
+  // v49 (audit 3.8): a plain ++ on a field the exit path and the BSP's
+  // diagnostics share can lose an increment.  It is a statistic (nothing
+  // branches on it), but the fix is one locked operation and makes the count
+  // trustworthy when it is used as evidence.
+  //
+  InterlockedIncrement (&Ctx->InitAckCount);
 
   //
   // V40: snapshot the state this exit found BEFORE any state transition, and
@@ -8418,24 +8448,30 @@ HandleCpuid (
     return ExitActionResume;
   }
 
-  #if SSE42HV_TRACE_EXITS
-  DEBUG ((DEBUG_ERROR, "[Sse42Hv] CPUID handle failed: %r\n", Status));
-  #endif
-  if (FeaturePcdGet (PcdSse42HvHaltOnUnhandledExit)) {
-    return ExitActionHalt;
-  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] CPUID emulation failed (%r) at rip=0x%lx - injecting #UD "
+          "with RIP unadvanced (the instruction did not retire)\n",
+          Status, (UINT64)gGuestCurrent->OrigRip));
+
   //
-  // V20 policy: resuming without advancing RIP re-executes the CPUID forever.
-  // Advance by the exit instruction length, or halt if there is none.
+  // v49 (audit 3.1): do NOT advance RIP here.  CPUID's only architectural
+  // effect is EAX/EBX/ECX/EDX; resuming after adding the exit instruction
+  // length makes an emulation failure indistinguishable from success, so the
+  // guest consumes a partially-written register set and resumes at a
+  // mid-instruction address when the exit length was wrong.  A fault that
+  // leaves RIP on the CPUID is recoverable and honest; skipping the
+  // instruction is not.  #UD is the conventional "this hypervisor cannot
+  // execute the instruction" answer (CPUID itself never #UDs), and the guest's
+  // #UD handler is the only entity that can decide to continue.
   //
-  {
-    UINTN  InsnLen = 0;
-    if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == 0 && InsnLen != 0) {
-      gGuestCurrent->OrigRip += InsnLen;
-    } else {
-      return ExitActionHalt;
-    }
-  }
+  // PcdSse42HvHaltOnUnhandledExit is deliberately NOT consulted: it exists
+  // for unmodelled exits, and CPUID *is* modelled - the emulation merely
+  // failed, which must never be converted into a silent skip.
+  //
+  VmxSetReinjectRf ();
+  VmxWriteEntryInterrupt (VM_EXIT_INTR_VALID |
+                          VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION |
+                          (VECTOR_UD & 0xFF));
   return ExitActionResume;
 }
 
@@ -8462,25 +8498,83 @@ HandleXsetbv (
     return ExitActionResume;
   }
 
-  #if SSE42HV_TRACE_EXITS
-  DEBUG ((DEBUG_ERROR, "[Sse42Hv] XSETBV handle failed: %r\n", Status));
-  #endif
-  if (FeaturePcdGet (PcdSse42HvHaltOnUnhandledExit)) {
-    return ExitActionHalt;
-  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] XSETBV rejected (%r) at rip=0x%lx - injecting #GP(0) with "
+          "RIP unadvanced, XCR0 unchanged\n",
+          Status, (UINT64)gGuestCurrent->OrigRip));
+
   //
-  // V20 policy: resuming without advancing RIP re-executes the XSETBV forever.
-  // Advance by the exit instruction length, or halt if there is none.
+  // v49 (audit 3.2): the SDM requires XSETBV with an unsupported XCR0 value
+  // (or selector, or at CPL != 0) to raise #GP(0) with the instruction
+  // UNRETIRED and XCR0 unchanged.  XsaveXsetbvCore validates the whole value
+  // before it stores mGuestXcr0, so there is nothing to roll back.  This is
+  // the same shape as the WRMSR canonicality path (VmxInjectGuestGp0); the old
+  // code advanced RIP by the exit instruction length, which told the guest
+  // the state component had been enabled when it never was.  XSETBV is a
+  // modelled instruction, so the halt-on-unhandled PCD must not turn a
+  // guest-visible #GP into a machine halt.
   //
-  {
-    UINTN  InsnLen = 0;
-    if (AsmVmread (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == 0 && InsnLen != 0) {
-      gGuestCurrent->OrigRip += InsnLen;
-    } else {
-      return ExitActionHalt;
-    }
+  return VmxInjectGuestGp0 ();
+}
+
+//
+// v49 (audit 3.1/3.2): boot-KAT entry points for the two failure paths.  They
+// call the real handlers (not a copy of their logic) with VMX off; VMCS writes
+// fail harmlessly and VmxWriteEntryInterrupt still records the armed event, so
+// the KAT can pin both invariants that matter: guest RIP is unchanged and the
+// correct exception is armed.  Called only from EmulatorKAT.c.
+//
+EXIT_ACTION
+EFIAPI
+VmxTestHandleCpuid (
+  VOID
+  )
+{
+  return HandleCpuid ();
+}
+
+EXIT_ACTION
+EFIAPI
+VmxTestHandleXsetbv (
+  VOID
+  )
+{
+  return HandleXsetbv ();
+}
+
+UINT32
+EFIAPI
+VmxTestLastEntryInterruptInfo (
+  VOID
+  )
+{
+  UINTN  Cpu = VmxGetCurrentCpuIndex ();
+
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    Cpu = 0;
   }
-  return ExitActionResume;
+  return mLastEntryIntrInfo[Cpu];
+}
+
+//
+// Decode the recorded event for the boot KAT.  Keeps the VM-entry field layout
+// (valid bit, type at 10:8, vector at 7:0, error-code-valid at 11) in the file
+// that owns it, so the KAT asserts semantics rather than raw bit positions.
+//
+BOOLEAN
+EFIAPI
+VmxTestEntryInfoMatches (
+  IN  UINT8    Vector,
+  IN  BOOLEAN  HasErrorCode
+  )
+{
+  UINT32  Info = VmxTestLastEntryInterruptInfo ();
+
+  return (BOOLEAN)(((Info & VM_EXIT_INTR_VALID) != 0) &&
+                   ((Info & VM_ENTRY_INTR_TYPE_MASK) ==
+                    VM_ENTRY_INTR_TYPE_HARDWARE_EXCEPTION) &&
+                   ((Info & 0xFF) == (UINT32)Vector) &&
+                   (((Info & VM_ENTRY_INTR_ERROR_CODE_VALID) != 0) == HasErrorCode));
 }
 
 //
@@ -10093,6 +10187,19 @@ HandleCrAccess (
       // live CR4 gets the architectural mask, the guest's view stays in the
       // read shadow.
       //
+      // v49 (audit 3.10): the architecture raises #GP(0) when a write clears a
+      // FIXED0 bit or sets a FIXED1-clear bit; this code MASKS instead.  That
+      // is deliberate and load-bearing for exactly one bit: CR4.OSXSAVE.  The
+      // driver advertises CPUID.1:ECX.XSAVE/OSXSAVE (Windows 11 requires
+      // them) while the real Wolfdale CR4_FIXED1[18] is 0, so the guest's
+      // legal OSXSAVE=1 must be accepted into the read shadow and dropped from
+      // the live field - a #GP there would break the OSXSAVE contract.  VMXE
+      // is host-owned for the same entry-validity reason.  Every other CR4 bit
+      // the guest can write is already inside the fixed set, so a conforming
+      // guest never observes the difference; a guest inventing a
+      // non-advertised bit gets it silently merged rather than #GP, which is
+      // the accepted "be liberal" deviation documented in the audit.
+      //
       {
         UINT64  Cr4Fixed0 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED0);
         UINT64  Cr4Fixed1 = AsmReadMsr64 (MSR_IA32_VMX_CR4_FIXED1);
@@ -11289,11 +11396,25 @@ DumpGuestStateOnEntryFailure (
     UINTN  i;
     for (i = 0; i < 4; i++) {
       UINT64  P;
+      UINT64  Cr3Now = 0;
       V = 0;
-      if (VmxRead (VMCS_GUEST_CR3, &V) == EFI_SUCCESS && (V & 0xFFF) == 0) {
-        P = *(volatile UINT64 *)(UINTN)((UINTN)V + i * 8);
-      } else {
-        P = 0;
+      P = 0;
+      if (VmxRead (VMCS_GUEST_CR3, &Cr3Now) == EFI_SUCCESS &&
+          (Cr3Now & 0xFFF) == 0) {
+        //
+        // v49 (audit 3.11): go through the root guest-physical accessor, not a
+        // raw dereference.  The accessor enforces the identity map's physical
+        // bound, so a guest CR3 that is not a mapped frame prints 0 instead of
+        // turning a diagnostic into a second fault while the first is being
+        // reported.  (The identity map covers all of MAXPHYADDR and CR3 is
+        // range-checked on write, so this is defence in depth; the read of a
+        // device-window page has no #PF but can have side effects, and this
+        // helper makes the access explicit.)
+        //
+        if (EFI_ERROR (VmxHostReadGuestPhysical (NULL, Cr3Now + i * 8, &P,
+                                                 sizeof (P)))) {
+          P = 0;
+        }
       }
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv]   CR3[%lu]       = 0x%lx   Pdpt32[%lu] = 0x%lx\n",

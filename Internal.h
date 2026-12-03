@@ -1269,6 +1269,19 @@ Sse42HvAcpiSleepClassifySelfTest (
   );
 
 /**
+  v49 (audit 3.7): boot KAT for the \_S3 scanner's per-pass accounting.
+  Exercises the real scanner on a synthetic DSDT: one rename pass must see and
+  rename all four definitions, and an immediately following rename pass must
+  see none.  Shared with EmulatorKAT.c so the policy pass's
+  "found in this pass vs renamed in this pass" comparison cannot silently
+  regress to a boot-wide counter.
+**/
+BOOLEAN
+Sse42HvAcpiScanAccountingSelfTest (
+  VOID
+  );
+
+/**
   Is this pointer the base of a real RSDP?  Only the signature is checked
   here; the caller's own validation (revision, size, checksums) follows.
 
