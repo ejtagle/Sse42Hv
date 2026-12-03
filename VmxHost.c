@@ -968,8 +968,10 @@ VmxHostAtomicOrGuestPhysical64 (
   OUT BOOLEAN  *Applied
   )
 {
+#define VMX_HOST_CAS_ATTEMPTS  64
   volatile UINT64  *Slot;
   UINT64            Old;
+  UINTN             Attempt;
 
   (VOID)Context;
   if ((PhysicalAddress & 7) != 0 ||
@@ -978,7 +980,15 @@ VmxHostAtomicOrGuestPhysical64 (
     return EFI_INVALID_PARAMETER;
   }
   Slot = (volatile UINT64 *)(UINTN)PhysicalAddress;
-  for (;;) {
+  //
+  // v46 (audit): BOUND the CAS retry.  A guest that rewrites this PTE from
+  // another vCPU can keep the compare-and-exchange failing forever, and this
+  // runs in VMX root with IF=0: an unbounded loop here is a machine hang, not a
+  // contended update.  The page walker above has an 8-attempt budget and turns
+  // EFI_DEVICE_ERROR into its own escalation; give it the same answer after a
+  // fixed number of tries instead of spinning.
+  //
+  for (Attempt = 0; Attempt < VMX_HOST_CAS_ATTEMPTS; Attempt++) {
     Old = *Slot;
     if (Old != Expected) {
       //
@@ -996,6 +1006,11 @@ VmxHostAtomicOrGuestPhysical64 (
       return EFI_SUCCESS;
     }
   }
+  //
+  // The slot kept changing between the read and the CAS.  Do NOT report a
+  // value we did not observe atomically: fail and let the caller escalate.
+  //
+  return EFI_DEVICE_ERROR;
 }
 
 // -------------------------------------------------------------------
@@ -1567,6 +1582,135 @@ VmxHostSyncScalar (
   }
   CopyMem (Relocated, Variable, Size);
   MemoryFence ();
+}
+
+#if SSE42HV_DEBUG_CHECKS
+//
+// v46 (audit): the two-image design is correct only by discipline.  Every field
+// below is decided in the original image AFTER VmxHostPrepare() and consumed by
+// code running from the relocated copy; each has an explicit publish point.  A
+// forgotten publish shows up as a stale read deep inside the exit path, where it
+// looks like a guest bug.  This manifest turns that into a ReadyToBoot line.
+//
+// Keep this list in step with the publish sites (S3PublishArmState /
+// Sse42HvAcpiPublishToContext / S3ResumePrepare).  A field that the copy is
+// supposed to own (the SIPI state machine, GuestEfer, ...) must NOT be listed.
+//
+typedef struct {
+  const char  *Name;
+  UINTN        Offset;
+  UINTN        Size;
+} COPY_SYNC_FIELD;
+
+#define COPY_SYNC_FIELD_ENTRY(Name) \
+  { #Name, OFFSET_OF (VMX_CPU_CONTEXT, Name), \
+    sizeof (((VMX_CPU_CONTEXT *)0)->Name) }
+
+STATIC CONST COPY_SYNC_FIELD  mCopySyncFields[] = {
+  COPY_SYNC_FIELD_ENTRY (Present),
+  COPY_SYNC_FIELD_ENTRY (ApicId),
+  COPY_SYNC_FIELD_ENTRY (Pm1aCntPort),
+  COPY_SYNC_FIELD_ENTRY (S3SlpTyp),
+  COPY_SYNC_FIELD_ENTRY (S3SlpTypValid),
+  COPY_SYNC_FIELD_ENTRY (S3Found),
+  COPY_SYNC_FIELD_ENTRY (S5SlpTyp),
+  COPY_SYNC_FIELD_ENTRY (S5SlpTypValid),
+  COPY_SYNC_FIELD_ENTRY (S3Armed),
+  COPY_SYNC_FIELD_ENTRY (S3WakeChain),
+  COPY_SYNC_FIELD_ENTRY (S3NumCpus),
+  COPY_SYNC_FIELD_ENTRY (S3WakePagePhys),
+  COPY_SYNC_FIELD_ENTRY (S3WakePml4Phys),
+  COPY_SYNC_FIELD_ENTRY (S3WakePdpt32Phys),
+  COPY_SYNC_FIELD_ENTRY (S3FacsPhys),
+  COPY_SYNC_FIELD_ENTRY (S3FacsLength),
+  COPY_SYNC_FIELD_ENTRY (S3FacsVersion),
+  COPY_SYNC_FIELD_ENTRY (ParkVmcsPhys),
+  COPY_SYNC_FIELD_ENTRY (ParkSlotAddr),
+  COPY_SYNC_FIELD_ENTRY (ParkFlagAddr),
+};
+#endif   // SSE42HV_DEBUG_CHECKS
+
+/**
+  v46 (audit): debug-build copy-sync check.  Compares every manifest field of
+  the original gVmxContext[] with the relocated copy, for every present CPU.
+
+  Call at ReadyToBoot, after every publish point has run.  Returns the number of
+  (CPU, field) mismatches; 0 also means "not applicable" in a release build,
+  where this compiles to a no-op.
+
+  @return number of fields that differ between original and copy.
+**/
+UINTN
+VmxHostCheckCopySync (
+  VOID
+  )
+{
+#if SSE42HV_DEBUG_CHECKS
+  VMX_CPU_CONTEXT  *Copy;
+  UINTN             Cpu;
+  UINTN             i;
+  UINTN             Drift = 0;
+  UINTN             Checked = 0;
+  UINTN             Cpus = 0;
+
+  Copy = (VMX_CPU_CONTEXT *)VmxHostCopyOf ((VOID *)gVmxContext);
+  if (Copy == (VMX_CPU_CONTEXT *)gVmxContext) {
+    DEBUG ((DEBUG_INFO,
+            "[KAT] PASS COPY_SYNC (pre-relocation: original == copy, nothing "
+            "to compare)\n"));
+    return 0;
+  }
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    if (!gVmxContext[Cpu].Present && !Copy[Cpu].Present) {
+      continue;
+    }
+    Cpus++;
+    for (i = 0; i < ARRAY_SIZE (mCopySyncFields); i++) {
+      CONST UINT8  *OrigField;
+      CONST UINT8  *CopyField;
+
+      OrigField = (CONST UINT8 *)&gVmxContext[Cpu] + mCopySyncFields[i].Offset;
+      CopyField = (CONST UINT8 *)&Copy[Cpu] + mCopySyncFields[i].Offset;
+      Checked++;
+      if (CompareMem (OrigField, CopyField, mCopySyncFields[i].Size) != 0) {
+        UINT64  OrigValue = 0;
+        UINT64  CopyValue = 0;
+        UINTN   b;
+
+        //
+        // Bounded field read: never read past the field (a UINT8 field at the
+        // end of the struct must not be widened to a UINT64 load).
+        //
+        for (b = 0; (b < mCopySyncFields[i].Size) && (b < sizeof (UINT64)); b++) {
+          OrigValue |= (UINT64)OrigField[b] << (b * 8);
+          CopyValue |= (UINT64)CopyField[b] << (b * 8);
+        }
+        Drift++;
+        if (Drift <= 16) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] COPY-SYNC DRIFT: cpu%lu %a differs (original 0x%lx "
+                  "copy 0x%lx) - a publish was forgotten; the exit path reads "
+                  "the copy\n",
+                  (UINT64)Cpu, mCopySyncFields[i].Name,
+                  OrigValue, CopyValue));
+        }
+      }
+    }
+  }
+  if (Drift == 0) {
+    DEBUG ((DEBUG_INFO,
+            "[KAT] PASS COPY_SYNC (%lu field(s) in sync across %lu CPU(s))\n",
+            (UINT64)Checked, (UINT64)Cpus));
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] FAIL COPY_SYNC (%lu/%lu field(s) drifted between the "
+            "original image and the exit-path copy)\n",
+            (UINT64)Drift, (UINT64)Checked));
+  }
+  return Drift;
+#else
+  return 0;
+#endif
 }
 
 // -------------------------------------------------------------------

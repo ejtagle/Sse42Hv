@@ -338,6 +338,16 @@ CpuidTopologyCoreShift (
   IN UINT32  Cpus
   );
 
+/**
+  v46: the matching Core-level processor count for CPUID leaf 0BH sub-leaf 1
+  (1 << shift).  Kept next to the shift so the two cannot drift; the KAT pins
+  both for 1..4 and 8.
+**/
+UINT32
+CpuidTopologyCoreCount (
+  IN UINT32  Cpus
+  );
+
 //
 // XSAVE / XRSTOR / XGETBV / XSETBV emulator.  Called from the #UD
 // dispatch path for any instruction whose opcode matches the XSAVE

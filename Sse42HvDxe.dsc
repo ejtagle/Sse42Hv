@@ -221,6 +221,14 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|FALSE
 
   #
+  # S3 wake-vector announce ports (0x4FA..0x4FD).  FALSE in the shipped image
+  # (v46): those legacy ports are unassigned on real hardware and only the Bochs
+  # rig reads the wake vector from them.  The private s3test build flips this
+  # TRUE in its own DSC copy; production never touches the ports.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|FALSE
+
+  #
   # S3 END-TO-END TEST (temporary): 2 s after ReadyToBoot the driver writes
   # S3 SLP_TYP|SLP_EN to PM1a_CNT itself, so a full suspend -> firmware S3
   # resume (S3Resume2Pei + preserved boot script) -> hypervisor re-arm cycle

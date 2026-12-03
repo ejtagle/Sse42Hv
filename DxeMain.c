@@ -2235,6 +2235,14 @@ S3TestTriggerArm (
 //
 STATIC BOOLEAN  mRefuseGuestLaunch = FALSE;
 
+#if SSE42HV_DEBUG_CHECKS
+//
+// Set once the debug copy-sync/RIP-progress checks have run against the live
+// relocated image (either at ReadyToBoot or at the post-launch entry site).
+//
+STATIC BOOLEAN  mDebugChecksRan = FALSE;
+#endif
+
 STATIC
 VOID
 EFIAPI
@@ -2436,6 +2444,20 @@ Sse42HvReadyToBootCallback (
             "at %lu MHz) - the window the 40 ms trigger must fit inside\n",
             Took, Took / (S3_TEST_TSC_MHZ * 1000), S3_TEST_TSC_MHZ));
   }
+
+#if SSE42HV_DEBUG_CHECKS
+  //
+  // v46 (audit): two-image copy-sync check, at the last moment before the OS
+  // reads ACPI and after every publish point has run.  On firmware where this
+  // callback precedes the driver entry (the Bochs boot-option harness) the copy
+  // does not exist yet; the post-launch site in the entry point then runs it.
+  //
+  if (VmxHostCopyOf ((VOID *)gVmxContext) != (VOID *)gVmxContext) {
+    (VOID)VmxHostCheckCopySync ();
+    VmxRipProgressSummary ();
+    mDebugChecksRan = TRUE;
+  }
+#endif
 }
 
 //
@@ -4007,6 +4029,32 @@ Sse42HvDxeEntry (
   // S3ResumeArm and this is a no-op there.
   //
   S3ResumeFinish ();
+
+  //
+  // v46 (audit): answer the VM86 unhandled-#GP policy from the log instead of
+  // from comments that had drifted (an old comment called TRUE the "V41
+  // shipping default"; DEC, DSC and every private build ship FALSE).  One line
+  // per boot, INFO so it is visible in a diagnostic image and silent in prod.
+  //
+  DEBUG ((DEBUG_INFO,
+          "[KAT] PASS VM86GP_HALT_POLICY (PcdSse42HvVm86GpHalt=%u: unhandled "
+          "VM86 #GP -> %a)\n",
+          (UINT32)(FeaturePcdGet (PcdSse42HvVm86GpHalt) ? 1 : 0),
+          FeaturePcdGet (PcdSse42HvVm86GpHalt)
+            ? "HALT (fail-closed)" : "skip instruction + resume (shipped)"));
+
+#if SSE42HV_DEBUG_CHECKS
+  //
+  // v46 (audit): if the ReadyToBoot callback ran before this image was relocated
+  // (Bochs boot-option ordering) it could not compare the two images; do it here,
+  // now that the relocated copy is live and every entry-time publish is done.
+  //
+  if (!mDebugChecksRan) {
+    (VOID)VmxHostCheckCopySync ();
+    VmxRipProgressSummary ();
+    mDebugChecksRan = TRUE;
+  }
+#endif
 
   //
   // Guest-mode return: EFI_SUCCESS in RAX, executing in VMX non-root.

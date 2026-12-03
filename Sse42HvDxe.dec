@@ -191,10 +191,14 @@ gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
   # 0x4FA..0x4FD (LSB first) as well as to the FACS.  The Bochs "Sse42Hv test
   # rig" reads the S3 wake vector ONLY from those ports (iodev/keyboard.cc), so
   # the wake chain cannot be verified without them.  On real hardware these are
-  # unassigned legacy ports and a real chipset takes the vector from the FACS;
-  # set this FALSE for a production build that must not touch them.
+  # unassigned legacy ports; a production build must not touch them.
   #
-  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|TRUE|BOOLEAN|0x0000000A
+  # FALSE (shipped default; v46 audit): this used to default TRUE, i.e. every
+  # shipped image wrote a wake-vector banner to four ports the platform does not
+  # assign.  Only test builds set it TRUE - tools\build_v46.ps1 -Profile s3test
+  # does that in its private DSC copy.  See docs/S3_REAL_HARDWARE_UNVALIDATED.md.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|FALSE|BOOLEAN|0x0000000A
 
   #
   # KVM COMPATIBILITY SHIM (docs/X2APIC_KVM_COMPAT.md).  FALSE (default): the
