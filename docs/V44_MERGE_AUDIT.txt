@@ -1,0 +1,91 @@
+﻿auditing 29 file(s) touched by either side: AcpiSleep.c, Cpuid.c, DxeMain.c, Emulator.c, Emulator.h, EmulatorCrypto.c, EmulatorCrypto.h, EmulatorKAT.c, GuestMemory.c, GuestMemory.h, Internal.h, MadtX2Apic.c, MadtX2Apic.h, Msr.c, S3Resume.c, Sipi.c, Sse42HvDxe.dsc, Sse42HvDxe.inf, Sse42HvSerialLib/Sse42HvDebugRing.c, Sse42HvSerialLib/Sse42HvDebugTransport.h, Vmx.c, VmxAsm.asm, VmxExit.c, VmxHost.c, X86.h, Xsave.c, docs/V41_REPRODUCED_FIXES.md, docs/V42_BOOT_PATH_FIXES.md, docs/V43_WINDOWS_AP_FIX.md
+
+== AcpiSleep.c ==
+  [OK]  base->A  vs B->merged  (AcpiSleep.c): added/removed line sets identical (197 +, 3 -)
+  [OK]  base->B  vs A->merged  (AcpiSleep.c): added/removed line sets identical (0 +, 0 -)
+== Cpuid.c ==
+  [OK]  base->A  vs B->merged  (Cpuid.c): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (Cpuid.c): added/removed line sets identical (77 +, 13 -)
+== DxeMain.c ==
+  [OK]  base->A  vs B->merged  (DxeMain.c): added/removed line sets identical (287 +, 65 -)
+  [OK]  base->B  vs A->merged  (DxeMain.c): added/removed line sets identical (0 +, 0 -)
+== Emulator.c ==
+  [OK]  base->A  vs B->merged  (Emulator.c): added/removed line sets identical (8 +, 2 -)
+  [OK]  base->B  vs A->merged  (Emulator.c): added/removed line sets identical (142 +, 67 -)
+== Emulator.h ==
+  [OK]  base->A  vs B->merged  (Emulator.h): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (Emulator.h): added/removed line sets identical (60 +, 0 -)
+== EmulatorCrypto.c ==
+  [OK]  base->A  vs B->merged  (EmulatorCrypto.c): added/removed line sets identical (376 +, 2 -)
+  [OK]  base->B  vs A->merged  (EmulatorCrypto.c): added/removed line sets identical (0 +, 0 -)
+== EmulatorCrypto.h ==
+  [OK]  base->A  vs B->merged  (EmulatorCrypto.h): added/removed line sets identical (22 +, 0 -)
+  [OK]  base->B  vs A->merged  (EmulatorCrypto.h): added/removed line sets identical (0 +, 0 -)
+== EmulatorKAT.c ==
+  [OK]  base->A  vs B->merged  (EmulatorKAT.c): added/removed line sets identical (46 +, 0 -)
+  [OK]  base->B  vs A->merged  (EmulatorKAT.c): added/removed line sets identical (1154 +, 28 -)
+== GuestMemory.c ==
+  [OK]  base->A  vs B->merged  (GuestMemory.c): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (GuestMemory.c): added/removed line sets identical (156 +, 29 -)
+== GuestMemory.h ==
+  [OK]  base->A  vs B->merged  (GuestMemory.h): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (GuestMemory.h): added/removed line sets identical (27 +, 3 -)
+== Internal.h ==
+  [OK]  base->A  vs B->merged  (Internal.h): added/removed line sets identical (29 +, 0 -)
+  [OK]  base->B  vs A->merged  (Internal.h): added/removed line sets identical (18 +, 1 -)
+== MadtX2Apic.c ==
+  [OK]  base->A  vs B->merged  (MadtX2Apic.c): added/removed line sets identical (232 +, 12 -)
+  [OK]  base->B  vs A->merged  (MadtX2Apic.c): added/removed line sets identical (0 +, 0 -)
+== MadtX2Apic.h ==
+  [OK]  base->A  vs B->merged  (MadtX2Apic.h): added/removed line sets identical (23 +, 0 -)
+  [OK]  base->B  vs A->merged  (MadtX2Apic.h): added/removed line sets identical (0 +, 0 -)
+== Msr.c ==
+  [OK]  base->A  vs B->merged  (Msr.c): added/removed line sets identical (21 +, 1 -)
+  [OK]  base->B  vs A->merged  (Msr.c): added/removed line sets identical (172 +, 24 -)
+== S3Resume.c ==
+  [OK]  base->A  vs B->merged  (S3Resume.c): added/removed line sets identical (306 +, 145 -)
+  [OK]  base->B  vs A->merged  (S3Resume.c): added/removed line sets identical (55 +, 22 -)
+== Sipi.c ==
+  [OK]  base->A  vs B->merged  (Sipi.c): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (Sipi.c): added/removed line sets identical (9 +, 2 -)
+== Sse42HvDxe.dsc ==
+  [OK]  base->A  vs B->merged  (Sse42HvDxe.dsc): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (Sse42HvDxe.dsc): added/removed line sets identical (7 +, 2 -)
+== Sse42HvDxe.inf ==
+  [OK]  base->A  vs B->merged  (Sse42HvDxe.inf): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (Sse42HvDxe.inf): added/removed line sets identical (7 +, 3 -)
+== Sse42HvSerialLib/Sse42HvDebugRing.c ==
+  [OK]  base->A  vs B->merged  (Sse42HvSerialLib/Sse42HvDebugRing.c): added/removed line sets identical (152 +, 2 -)
+  [OK]  base->B  vs A->merged  (Sse42HvSerialLib/Sse42HvDebugRing.c): added/removed line sets identical (0 +, 0 -)
+== Sse42HvSerialLib/Sse42HvDebugTransport.h ==
+  [OK]  base->A  vs B->merged  (Sse42HvSerialLib/Sse42HvDebugTransport.h): added/removed line sets identical (24 +, 0 -)
+  [OK]  base->B  vs A->merged  (Sse42HvSerialLib/Sse42HvDebugTransport.h): added/removed line sets identical (0 +, 0 -)
+== Vmx.c ==
+  [OK]  base->A  vs B->merged  (Vmx.c): added/removed line sets identical (28 +, 0 -)
+  [OK]  base->B  vs A->merged  (Vmx.c): added/removed line sets identical (58 +, 11 -)
+== VmxAsm.asm ==
+  [OK]  base->A  vs B->merged  (VmxAsm.asm): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (VmxAsm.asm): added/removed line sets identical (0 +, 103 -)
+== VmxExit.c ==
+  [OK]  base->A  vs B->merged  (VmxExit.c): added/removed line sets identical (36 +, 20 -)
+  [OK]  base->B  vs A->merged  (VmxExit.c): added/removed line sets identical (49 +, 10 -)
+== VmxHost.c ==
+  [OK]  base->A  vs B->merged  (VmxHost.c): added/removed line sets identical (134 +, 0 -)
+  [OK]  base->B  vs A->merged  (VmxHost.c): added/removed line sets identical (34 +, 30 -)
+== X86.h ==
+  [OK]  base->A  vs B->merged  (X86.h): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (X86.h): added/removed line sets identical (1 +, 0 -)
+== Xsave.c ==
+  [OK]  base->A  vs B->merged  (Xsave.c): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (Xsave.c): added/removed line sets identical (258 +, 106 -)
+== docs/V41_REPRODUCED_FIXES.md ==
+  [OK]  base->A  vs B->merged  (docs/V41_REPRODUCED_FIXES.md): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (docs/V41_REPRODUCED_FIXES.md): added/removed line sets identical (395 +, 0 -)
+== docs/V42_BOOT_PATH_FIXES.md ==
+  [OK]  base->A  vs B->merged  (docs/V42_BOOT_PATH_FIXES.md): added/removed line sets identical (137 +, 0 -)
+  [OK]  base->B  vs A->merged  (docs/V42_BOOT_PATH_FIXES.md): added/removed line sets identical (0 +, 0 -)
+== docs/V43_WINDOWS_AP_FIX.md ==
+  [OK]  base->A  vs B->merged  (docs/V43_WINDOWS_AP_FIX.md): added/removed line sets identical (0 +, 0 -)
+  [OK]  base->B  vs A->merged  (docs/V43_WINDOWS_AP_FIX.md): added/removed line sets identical (175 +, 0 -)
+
+AUDIT RESULT: clean
