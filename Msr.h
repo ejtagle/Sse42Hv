@@ -44,6 +44,25 @@ MsrBitmapTrapsOnWrite (
   );
 
 //
+// TRUE when this MSR is an intentional deviation from "absent means #GP":
+// the read is answered 0 and/or a write is accepted and discarded.  Reads the
+// production allowlist.  Exported so the boot KAT can pin it: the list must
+// keep exactly the two measured deviations (IA32_PLATFORM_ID for the UEFI boot
+// path, 0x19A..0x19D for the KD-enabled HAL) and must NOT grow silently - an
+// absent MSR answered with 0 makes kernel feature probes believe it exists.
+//
+// @param[in]  Msr    MSR index.
+// @param[in]  Write  TRUE for WRMSR, FALSE for RDMSR.
+// @param[out] Why    Optional; the documented reason when allowed.
+//
+BOOLEAN
+MsrDeviationAllows (
+  IN  UINT32        Msr,
+  IN  BOOLEAN       Write,
+  OUT CONST CHAR8   **Why
+  );
+
+//
 // VM-exit reason 31 (RDMSR).  Read guest RCX for the MSR address,
 // return the synthesised or pass-through value in guest RDX:RAX,
 // advance guest RIP by 2.

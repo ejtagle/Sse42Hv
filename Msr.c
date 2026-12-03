@@ -1305,10 +1305,11 @@ STATIC UINT32  mMsrUnknownLogs;
 // shadow.  Anything else is architecturally absent and now faults.
 //
 // Intentional deviations from "absent means #GP" MUST be listed here, with the
-// reason and the measurement that requires them.  The list is empty today.
-// A new unknown MSR is a qualification failure: every such access is counted
-// and the first eight print an "MSR-UNKNOWN-GP" ERROR line, which the rig
-// harness greps for.
+// reason and the measurement that requires them.  There are two today (the
+// IA32_PLATFORM_ID read the UEFI boot path needs, and the thermal /
+// clock-modulation block a KD-enabled kernel reads).  A new unknown MSR is a
+// qualification failure: every such access is counted and the first eight
+// print an "MSR-UNKNOWN-GP" ERROR line, which the rig harness greps for.
 //
 typedef struct {
   UINT32       Msr;
@@ -1329,11 +1330,41 @@ STATIC CONST MSR_DEVIATION  mMsrDeviations[] = {
   // for.  Reads only; a WRMSR to it still faults.
   //
   { 0x00000017, TRUE, FALSE, "IA32_PLATFORM_ID: read by the UEFI boot path without a #GP handler" },
+  //
+  // IA32_CLOCK_MODULATION (0x19A), IA32_THERM_INTERRUPT (0x19B),
+  // IA32_THERM_STATUS (0x19C) and IA32_THERM2_CTL (0x19D): the thermal /
+  // clock-modulation block a kernel reads to learn whether the package reports
+  // thermal events, and (0x19B) writes to arm the thermal LVT.  This virtual
+  // CPU has no thermal hardware and does not emulate these registers, so the
+  // architectural answer is #GP - which is what v41 shipped, and it broke the
+  // debugger path.
+  //
+  // Measurement (2026-12-03): Windows 11 25H2's HAL reads all four (twice each,
+  // eight accesses) during every boot - the normal-media arms v43w1b/v43w2b
+  // show the eight "MSR-UNKNOWN-GP" lines and recover, but with
+  // KernelDebuggerEnabled=TRUE the same fault on the debugger-init path leaves
+  // the KD pipe dead (v43kd2: 0 packets, the 0x62 break-in was never latched
+  // across 80 s of retries), so the kernel-online probe could not run.
+  //
+  // Answering 0 is the coherent virtual-platform value: "below threshold, no
+  // thermal interrupt armed, no throttling".  A write is accepted and
+  // discarded because there is no duty cycle or thermal LVT here to program
+  // (Linux's therm_throt writes 0x19B=3 on the rigs).  Reads and writes both;
+  // this is the only deviation that weakens the write direction.
+  //
+  { 0x0000019A, TRUE, TRUE, "IA32_CLOCK_MODULATION: no thermal/clock hardware; read by the KD-enabled HAL" },
+  { 0x0000019B, TRUE, TRUE, "IA32_THERM_INTERRUPT: no thermal LVT to arm; read/written by the HAL and Linux therm_throt" },
+  { 0x0000019C, TRUE, TRUE, "IA32_THERM_STATUS: no DTS; answers 'below threshold'" },
+  { 0x0000019D, TRUE, TRUE, "IA32_THERM2_CTL: no thermal hardware to control" },
 };
 
 STATIC UINT32  mMsrUnknownGpCount;
 
-STATIC
+//
+// Exported (Msr.h) so the boot KAT can pin the allowlist: an over-broad list
+// silently turns "absent means #GP" back into "absent reads 0", which is the
+// v41 bug for kernel feature probes.  A NULL Why is accepted.
+//
 BOOLEAN
 MsrDeviationAllows (
   IN  UINT32   Msr,

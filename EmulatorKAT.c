@@ -4547,6 +4547,86 @@ KatMsrWriteBitmap (
 }
 
 //
+// v44: the unknown-MSR deviation allowlist.  v41 made every absent MSR #GP;
+// the two intentional exceptions are IA32_PLATFORM_ID (the UEFI boot path reads
+// it with no #GP handler) and the thermal/clock-modulation block 0x19A..0x19D
+// (the KD-enabled HAL reads all four every boot; the #GP left the KD pipe dead
+// and blocked the kernel-online measurement).
+//
+// The dangerous failure is the opposite direction: an over-broad allowlist
+// silently turns "absent means #GP" back into "absent reads 0" - the exact v41
+// bug for kernel feature probes.  So this KAT pins both sides: the two
+// deviations are allowed, and two MSRs that the Linux rigs are measured to
+// probe (0x140 and 0x345 IA32_PERF_CAPABILITIES) are still refused.  A future
+// change that emulates or allowlists one of those must update this test - which
+// is the point.
+//
+STATIC
+VOID
+KatMsrDeviationAllowlist (
+  VOID
+  )
+{
+  UINT32  Msr;
+
+  KAT_BEGIN ();
+
+  //
+  // 1. IA32_PLATFORM_ID: read answered, write still a fault.
+  //
+  if (!MsrDeviationAllows (0x00000017, FALSE, NULL)) {
+    KAT_FAIL (MSR_DEVIATION_ALLOWLIST,
+              "%a: RDMSR 0x17 must be answered - the UEFI boot path has no "
+              "#GP handler", "allowlist");
+    return;
+  }
+  if (MsrDeviationAllows (0x00000017, TRUE, NULL)) {
+    KAT_FAIL (MSR_DEVIATION_ALLOWLIST,
+              "%a: WRMSR 0x17 must still #GP", "allowlist");
+    return;
+  }
+
+  //
+  // 2. The thermal block the KD-enabled HAL reads: read AND write allowed.
+  //
+  for (Msr = 0x19A; Msr <= 0x19D; Msr++) {
+    if (!MsrDeviationAllows (Msr, FALSE, NULL)) {
+      KAT_FAIL (MSR_DEVIATION_ALLOWLIST,
+                "%a: RDMSR 0x%x must be answered - the KD-enabled HAL reads it "
+                "and a #GP kills the debugger", "allowlist", Msr);
+      return;
+    }
+    if (!MsrDeviationAllows (Msr, TRUE, NULL)) {
+      KAT_FAIL (MSR_DEVIATION_ALLOWLIST,
+                "%a: WRMSR 0x%x must be accepted and discarded", "allowlist",
+                Msr);
+      return;
+    }
+  }
+
+  //
+  // 3. Genuinely absent MSRs are still absent.  0x140 and 0x345 are the two
+  //    the v41 Linux rigs are measured to probe (RDMSR 0x140 / RDMSR 0x345 in
+  //    every Linux arm); both must stay #GP on read and on write.
+  //
+  if (MsrDeviationAllows (0x00000140, FALSE, NULL) ||
+      MsrDeviationAllows (0x00000140, TRUE, NULL)) {
+    KAT_FAIL (MSR_DEVIATION_ALLOWLIST,
+              "%a: 0x140 must not be allowlisted (genuinely absent)", "allowlist");
+    return;
+  }
+  if (MsrDeviationAllows (0x00000345, FALSE, NULL) ||
+      MsrDeviationAllows (0x00000345, TRUE, NULL)) {
+    KAT_FAIL (MSR_DEVIATION_ALLOWLIST,
+              "%a: 0x345 (IA32_PERF_CAPABILITIES) must not be allowlisted",
+              "allowlist");
+    return;
+  }
+
+  KAT_PASS (MSR_DEVIATION_ALLOWLIST);
+}
+
+//
 // Force test for the 0xD1/0x1E self-trigger.  The predicate must accept both
 // corruption shapes (R8 == 0xFF and the sign-extended 0x1E ExceptionCode
 // 0xC00000FF) and reject a benign register set; the test then drives the real
@@ -6465,6 +6545,7 @@ EmulatorKAT (
   KatCpuGateBoundaries ();
   KatMsrPassthroughCore2Platform ();
   KatMsrWriteBitmap ();
+  KatMsrDeviationAllowlist ();
   KatFlightSelfTrigger ();
   KatSse41RowsEntry ();
   KatSse41Coverage ();
