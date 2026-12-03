@@ -198,9 +198,30 @@ GuidMatches (
 }
 
 //
-// Basic sanity of an ACPI table pointer: header length in range.  A
-// bogus length would send the scanner off the end of the mapping.
+// v42 (audit H): validate the table checksum as well as the length.  A table
+// pointer taken from the RSDT/XSDT/FADT is firmware-supplied data; without the
+// checksum a stale or half-built table is scanned and, worse, the \_S3 rename
+// below is applied to memory that is not a valid table (then "repaired" with a
+// checksum over the corrupted bytes).  The checksum byte makes all bytes of the
+// table sum to zero (ACPI 6.x 5.2.6).  Tables are validated again immediately
+// before the rename write.
 //
+STATIC
+BOOLEAN
+TableChecksumOk (
+  IN CONST UINT8  *Table,
+  IN UINT32        Len
+  )
+{
+  UINT8   Sum = 0;
+  UINT32  i;
+
+  for (i = 0; i < Len; i++) {
+    Sum = (UINT8)(Sum + Table[i]);
+  }
+  return (BOOLEAN)(Sum == 0);
+}
+
 STATIC
 BOOLEAN
 TableSane (
@@ -213,7 +234,17 @@ TableSane (
     return FALSE;
   }
   Len = Rd32 (Table + ACPI_HDR_LEN_OFF);
-  return Len >= ACPI_HDR_SIZE && Len <= 0x00100000;
+  if (Len < ACPI_HDR_SIZE || Len > 0x00100000) {
+    return FALSE;
+  }
+  if (!TableChecksumOk (Table, Len)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] ACPI scan: table %c%c%c%c len=0x%x has a bad checksum - "
+            "ignored\n",
+            Table[0], Table[1], Table[2], Table[3], Len));
+    return FALSE;
+  }
+  return TRUE;
 }
 
 // ---------------------------------------------------------------------------
@@ -777,6 +808,26 @@ Sse42HvAcpiScanAndPatch (
   }
 
   for (i = 0; i < NumTables; i++) {
+    //
+    // v42 (audit H): re-validate immediately before the rename write.  The
+    // table was checksum-valid when collected, but the write below is the one
+    // operation that could corrupt firmware memory, so the proof must be
+    // re-established at the point of use (the length is re-read here, not
+    // trusted from the earlier pass).
+    //
+    {
+      UINT32  Relen = Rd32 (Tables[i] + ACPI_HDR_LEN_OFF);
+
+      if (Relen < ACPI_HDR_SIZE || Relen > 0x00100000 ||
+          !TableChecksumOk (Tables[i], Relen)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] ACPI: refusing to patch %a at 0x%lx - length/checksum "
+                "no longer valid\n",
+                SigIs (Tables[i], "DSDT") ? "DSDT" : "SSDT",
+                (UINT64)(UINTN)Tables[i]));
+        continue;
+      }
+    }
     ZeroMem (&Scan, sizeof (Scan));
     ScanSleepAml (Tables[i], Rd32 (Tables[i] + ACPI_HDR_LEN_OFF), &Scan);
 
@@ -913,6 +964,149 @@ Sse42HvAcpiResolveSleepPort (
   }
 
   return FixedPcdGet16 (PcdSse42HvPm1aCntPort);
+}
+
+/**
+  Classify one OUT to the trapped PM1a_CNT port.
+
+  v42 (audit I): the SLP_EN refusal net used to cover only "S3-armed platform
+  whose \_S3 SLP_TYP never parsed".  A platform that DID parse \_S3 but received
+  a write whose SLP_TYP matches neither the learned S3 nor the learned S5 value
+  fell through to the generic pass-through with SLP_EN still set - a genuine
+  suspend forwarded to the chipset with the hypervisor armed, i.e. the exact
+  bare-metal-resume crash this module exists to prevent.  On an S3-armed
+  platform every SLP_EN write must be either the learned S3 (handled) or the
+  learned S5 (power off, forward) - anything else is dropped.
+
+  S5 stays the only forwarded power-loss case.  On an unarmed platform the
+  legacy pass-through is preserved (S3 is removed from ACPI there, and a
+  mis-typed write cannot reach the armed-hypervisor resume path this guard
+  protects).
+
+  @param[in] Value16        The value written to PM1a_CNT.
+  @param[in] S3Armed        TRUE if the S3 wake chain / boot script is armed.
+  @param[in] S3SlpTypValid  TRUE if \_S3 was parsed.
+  @param[in] S3SlpTyp       The learned \_S3 SLP_TYP.
+  @param[in] S5SlpTypValid  TRUE if \_S5 was parsed.
+  @param[in] S5SlpTyp       The learned \_S5 SLP_TYP.
+
+  @return SSE42HV_SLEEP_NONE (forward), _SLEEP_S3, _SLEEP_S5 or _SLEEP_REFUSE.
+**/
+UINT32
+Sse42HvAcpiClassifySleepWrite (
+  IN UINT16   Value16,
+  IN BOOLEAN  S3Armed,
+  IN BOOLEAN  S3SlpTypValid,
+  IN UINT8    S3SlpTyp,
+  IN BOOLEAN  S5SlpTypValid,
+  IN UINT8    S5SlpTyp
+  )
+{
+  UINT16   SlpTypField;
+  BOOLEAN  SlpEn;
+
+  SlpTypField = (UINT16)((Value16 >> 10) & 0x7);
+  SlpEn       = (BOOLEAN)((Value16 & BIT13) != 0);
+
+  if (!SlpEn) {
+    //
+    // An ordinary PM1 write (or a sleep-type write without SLP_EN): never a
+    // sleep request, always forwarded.
+    //
+    return SSE42HV_SLEEP_NONE;
+  }
+  if (S3SlpTypValid && (SlpTypField == S3SlpTyp)) {
+    return SSE42HV_SLEEP_S3;
+  }
+  if (S5SlpTypValid && (SlpTypField == S5SlpTyp)) {
+    return SSE42HV_SLEEP_S5;
+  }
+  if (S3Armed) {
+    return SSE42HV_SLEEP_REFUSE;
+  }
+  return SSE42HV_SLEEP_NONE;
+}
+
+/**
+  v42 (audit I) KAT for Sse42HvAcpiClassifySleepWrite.
+
+  The dangerous case is the one the old inline logic missed: S3 armed, \_S3
+  parsed, and a write whose SLP_TYP matches neither learned value.  It must be
+  REFUSE (drop), not NONE (forward with SLP_EN set).  S5 stays the only
+  forwarded power-loss case.
+
+  @retval TRUE  every decision matches the policy table.
+**/
+BOOLEAN
+Sse42HvAcpiSleepClassifySelfTest (
+  VOID
+  )
+{
+  UINT16  S3Write  = (UINT16)((5u << 10) | BIT13);   // learned S3 type + SLP_EN
+  UINT16  S5Write  = (UINT16)((7u << 10) | BIT13);   // learned S5 type + SLP_EN
+  UINT16  BadWrite = (UINT16)((3u << 10) | BIT13);   // neither learned type
+  UINT16  NoEn     = (UINT16)((5u << 10));           // SLP_EN clear
+
+  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, TRUE, 5, TRUE, 7) !=
+      SSE42HV_SLEEP_S3) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S3_ARMED\n"));
+    return FALSE;
+  }
+  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, TRUE, 5, TRUE, 7) !=
+      SSE42HV_SLEEP_S5) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S5_ARMED\n"));
+    return FALSE;
+  }
+  //
+  // The audit-I defect: this used to fall through to the chipset.
+  //
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, 5, TRUE, 7) !=
+      SSE42HV_SLEEP_REFUSE) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] FAIL SLP_TYP_UNKNOWN_ARMED (would suspend with VMX armed)\n"));
+    return FALSE;
+  }
+  //
+  // The original M-7 case: armed, \_S3 never parsed.
+  //
+  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, FALSE, 0, TRUE, 7) !=
+      SSE42HV_SLEEP_REFUSE) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNPARSED_ARMED\n"));
+    return FALSE;
+  }
+  //
+  // S5 is still recognised when \_S3 was never parsed...
+  //
+  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, FALSE, 0, TRUE, 7) !=
+      SSE42HV_SLEEP_S5) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S5_WITHOUT_S3\n"));
+    return FALSE;
+  }
+  //
+  // ...but an unparseable \_S5 cannot be forwarded on an armed platform.
+  //
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, 5, FALSE, 0) !=
+      SSE42HV_SLEEP_REFUSE) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNKNOWN_WITHOUT_S5\n"));
+    return FALSE;
+  }
+  //
+  // No SLP_EN is never a sleep request, and an unarmed platform preserves the
+  // legacy pass-through.
+  //
+  if (Sse42HvAcpiClassifySleepWrite (NoEn, TRUE, TRUE, 5, TRUE, 7) !=
+      SSE42HV_SLEEP_NONE) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_NO_SLP_EN\n"));
+    return FALSE;
+  }
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, FALSE, TRUE, 5, TRUE, 7) !=
+      SSE42HV_SLEEP_NONE) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNARMED\n"));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[KAT] PASS SLP_TYP classification (S3/S5/refuse/forward)\n"));
+  return TRUE;
 }
 
 /**

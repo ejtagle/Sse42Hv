@@ -1460,6 +1460,25 @@ VmxInitializeForCpu (
     BOOLEAN  WaitForSipi     = Ctx->WaitForSipi;
     BOOLEAN  Present         = Ctx->Present;
     UINT32   ApicId          = Ctx->ApicId;
+    //
+    // v42 (S3 split): S3ResumePrepare/S3WakeChainPrepare now run BEFORE this
+    // first-time bring-up (they must not call boot services inside the root-mode
+    // window), so the FACS cache and the wake-chain addresses they publish must
+    // survive this ZeroMem.  Without this the BSP context came out with
+    // S3FacsPhys = 0 and the SLP_EN trap refused the wake chain ("no FACS
+    // (0x0) ... refusing the S3 write"), which is exactly the Clover 1-CPU S3
+    // regression the v42 rig caught.  S3Armed is still set later by
+    // S3ResumeArm/S3ResumeFinish, so preserving FALSE here is correct.
+    //
+    BOOLEAN  S3WakeChain      = Ctx->S3WakeChain;
+    BOOLEAN  S3Armed          = Ctx->S3Armed;
+    UINT64   S3WakePagePhys   = Ctx->S3WakePagePhys;
+    UINT64   S3WakePml4Phys   = Ctx->S3WakePml4Phys;
+    UINT64   S3WakePdpt32Phys = Ctx->S3WakePdpt32Phys;
+    UINT64   S3FacsPhys       = Ctx->S3FacsPhys;
+    UINT32   S3FacsLength     = Ctx->S3FacsLength;
+    UINT32   S3FacsVersion    = Ctx->S3FacsVersion;
+    UINT32   S3NumCpus        = Ctx->S3NumCpus;
 
     ZeroMem (Ctx, sizeof (*Ctx));
     Ctx->SelfStarted     = SelfStarted;
@@ -1468,6 +1487,15 @@ VmxInitializeForCpu (
     Ctx->WaitForSipi     = WaitForSipi;
     Ctx->Present         = Present;
     Ctx->ApicId          = ApicId;
+    Ctx->S3WakeChain      = S3WakeChain;
+    Ctx->S3Armed          = S3Armed;
+    Ctx->S3WakePagePhys   = S3WakePagePhys;
+    Ctx->S3WakePml4Phys   = S3WakePml4Phys;
+    Ctx->S3WakePdpt32Phys = S3WakePdpt32Phys;
+    Ctx->S3FacsPhys       = S3FacsPhys;
+    Ctx->S3FacsLength     = S3FacsLength;
+    Ctx->S3FacsVersion    = S3FacsVersion;
+    Ctx->S3NumCpus        = S3NumCpus;
   }
 
   //

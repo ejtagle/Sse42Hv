@@ -419,7 +419,16 @@ Sse42HvDebugRingWrite (
   if (Pad != 0) {
     ((volatile SSE42HV_DEBUG_RECORD *)(mRingData + Offset))->Commit = 0;
   }
-  ((volatile SSE42HV_DEBUG_RECORD *)(mRingData + (Offset + Pad)))->Commit = 0;
+  //
+  // v42 (audit C): Offset + Pad is exactly DataSize when the record wraps, i.e.
+  // mRingData + DataSize - one byte past the data area.  The clear and the
+  // record write below must index through the mask like every other address in
+  // this file; otherwise the WRAP marker is written correctly at Offset but the
+  // real record (header + payload) lands past the allocation, and the previous
+  // lap's committed record at offset 0 is never invalidated (the host then
+  // consumes stale data and the ring can wedge).
+  //
+  ((volatile SSE42HV_DEBUG_RECORD *)(mRingData + ((Offset + Pad) & mRingDataMask)))->Commit = 0;
   MemoryFence ();
 
   Ring->Head = Head + Total;
@@ -440,7 +449,7 @@ Sse42HvDebugRingWrite (
     MemoryFence ();
   }
 
-  Record = (SSE42HV_DEBUG_RECORD *)(mRingData + (Offset + Pad));
+  Record = (SSE42HV_DEBUG_RECORD *)(mRingData + ((Offset + Pad) & mRingDataMask));
   Record->TotalLen   = Need;
   Record->PayloadLen = (UINT32)Length;
   Record->Sequence   = Ring->Sequence;
@@ -463,4 +472,145 @@ Sse42HvDebugRingWrite (
 
   ReleaseLock (&Ring->Lock);
   return Length;
+}
+
+// ---------------------------------------------------------------------------
+// v42 (audit C): lap-crossing unit test.  See the declaration in
+// Sse42HvDebugTransport.h for what it pins and why.
+// ---------------------------------------------------------------------------
+
+#define RING_TEST_DATA_SIZE   0x4000u
+#define RING_TEST_GUARD_SIZE  0x1000u
+
+STATIC UINT8  mRingTestArea[SSE42HV_DEBUG_RING_HEADER_SIZE + RING_TEST_DATA_SIZE +
+                             RING_TEST_GUARD_SIZE] __attribute__((aligned (4096)));
+STATIC UINT8  mRingTestBig[4000];
+STATIC UINT8  mRingTestSmall[400];
+
+BOOLEAN
+EFIAPI
+Sse42HvDebugRingSelfTest (
+  VOID
+  )
+{
+  volatile SSE42HV_DEBUG_RING     *SavedRing;
+  UINT8                           *SavedData;
+  UINT32                           SavedMask;
+  BOOLEAN                          SavedReady;
+  EFI_PHYSICAL_ADDRESS             SavedBase;
+  UINTN                            SavedSize;
+  volatile SSE42HV_DEBUG_RING     *Ring;
+  UINT8                           *Data;
+  volatile SSE42HV_DEBUG_RECORD   *Rec;
+  UINTN                            i;
+  BOOLEAN                          Ok = TRUE;
+  UINT64                           ExpectedHead;
+
+  //
+  // Never disturb a live production ring: the caller must run this before the
+  // transport is armed (DxeMain does).
+  //
+  if (mRingReady) {
+    return TRUE;
+  }
+
+  SavedRing  = mRing;
+  SavedData  = mRingData;
+  SavedMask  = mRingDataMask;
+  SavedReady = mRingReady;
+  SavedBase  = mRingBase;
+  SavedSize  = mRingSize;
+
+  SetMem (mRingTestArea, sizeof (mRingTestArea), 0xA5);
+  for (i = 0; i < sizeof (mRingTestBig); i++) {
+    mRingTestBig[i] = (UINT8)(i * 7 + 3);
+  }
+  for (i = 0; i < sizeof (mRingTestSmall); i++) {
+    mRingTestSmall[i] = (UINT8)(i * 11 + 5);
+  }
+
+  if (!Sse42HvDebugRingArm ((EFI_PHYSICAL_ADDRESS)(UINTN)mRingTestArea,
+                            SSE42HV_DEBUG_RING_HEADER_SIZE + RING_TEST_DATA_SIZE)) {
+    return FALSE;
+  }
+  Ring = mRing;
+  Data = mRingData;
+
+  //
+  // Fill the data area to 16096 of 16384 bytes: a 16-byte record at 0, then four
+  // 4000-byte records (Need = align4(len+16) = 4016 each).  The next 400-byte
+  // record needs 416 bytes but only 288 remain, so it takes the wrap path
+  // (Pad = 288) and its real record belongs at offset 0.
+  //
+  Sse42HvDebugRingWrite (mRingTestSmall, 16);
+  for (i = 0; i < 4; i++) {
+    Sse42HvDebugRingWrite (mRingTestBig, sizeof (mRingTestBig));
+  }
+  //
+  // The ring is single-producer with a HOST-owned Tail: the free-space check is
+  // (Head - Tail) + Total <= DataSize.  At Head=16096 the wrapping record needs
+  // 704 bytes, which would be a legitimate DROP (the ring is full) unless the
+  // host has consumed.  Simulate that consumption exactly as the host would:
+  // publish Tail = Head.  (Without this the test exercised the drop path and
+  // failed its own head expectation - the v42 KAT's first run caught that.)
+  //
+  Ring->Tail = Ring->Head;
+  Sse42HvDebugRingWrite (mRingTestSmall, sizeof (mRingTestSmall));
+
+  if (Ring->Dropped != 0) {
+    Ok = FALSE;
+  }
+
+  ExpectedHead = 16u + 16u;                 // first record: Need = 16 + 16
+  ExpectedHead += 4ull * 4016ull;           // four big records
+  ExpectedHead += 416ull + 288ull;          // wrapped record: Need + Pad
+
+  if (Ring->Head != ExpectedHead) {
+    Ok = FALSE;
+  }
+
+  //
+  // The wrap marker at the tail offset must be committed...
+  //
+  Rec = (volatile SSE42HV_DEBUG_RECORD *)(Data + 16096);
+  if ((Rec->PayloadLen != SSE42HV_DEBUG_RING_PAYLOAD_WRAP) ||
+      (Rec->Commit != SSE42HV_DEBUG_RING_COMMIT_WRAP) ||
+      (Rec->TotalLen != 288)) {
+    Ok = FALSE;
+  }
+
+  //
+  // ...and the real record must be at offset 0, not at Data + DataSize.  Before
+  // the audit-C fix this read the previous lap's 16-byte record (or the zeroed
+  // arm state) and the record itself was copied into the canary.
+  //
+  Rec = (volatile SSE42HV_DEBUG_RECORD *)(Data + 0);
+  if ((Rec->TotalLen != 416) || (Rec->PayloadLen != sizeof (mRingTestSmall)) ||
+      (Rec->Commit != SSE42HV_DEBUG_RING_COMMIT_MSG) ||
+      (CompareMem ((UINT8 *)(Rec + 1), mRingTestSmall, sizeof (mRingTestSmall)) != 0)) {
+    Ok = FALSE;
+  }
+
+  //
+  // The canary immediately after the data area must be untouched.  Offset
+  // DataSize is exactly where the unfixed code wrote the record header and
+  // payload, so this alone fails the pre-fix implementation.
+  //
+  for (i = 0; i < RING_TEST_GUARD_SIZE; i++) {
+    if (mRingTestArea[SSE42HV_DEBUG_RING_HEADER_SIZE + RING_TEST_DATA_SIZE + i] != 0xA5) {
+      Ok = FALSE;
+      break;
+    }
+  }
+
+  Sse42HvDebugRingDisarm ();
+  mRing         = SavedRing;
+  mRingData     = SavedData;
+  mRingDataMask = SavedMask;
+  mRingReady    = SavedReady;
+  mRingBase     = SavedBase;
+  mRingSize     = SavedSize;
+
+  return Ok;
+
 }

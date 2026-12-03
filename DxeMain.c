@@ -35,6 +35,7 @@
 #include "Apic.h"
 #include "MadtX2Apic.h"
 #include "Emulator.h"
+#include "EmulatorCrypto.h"
 #include "VmxExit.h"
 #include "Sipi.h"
 #include "../Sse42HvSerialLib/Sse42HvDebugTransport.h"
@@ -85,10 +86,27 @@ Sse42HvAcpiScanAndPatch (
   VOID
   );
 
+//
+// v42 (audit A): S3 arming is split into three phases so that no boot service
+// runs inside the root-mode window (RaiseTPL(TPL_HIGH_LEVEL) .. VMLAUNCH):
+//   S3ResumePrepare - before the window: PCD gates, LocateProtocol, allocs.
+//   S3ResumeArm     - inside the window: VMX instructions only (park VMCS).
+//   S3ResumeFinish  - after VMLAUNCH, guest mode: boot-script dispatch write.
+//
 EFI_STATUS
-S3ResumeInit (
+S3ResumePrepare (
   IN EFI_MP_SERVICES_PROTOCOL  *MpServices,
   IN UINTN                      NumCpus
+  );
+
+VOID
+S3ResumeArm (
+  VOID
+  );
+
+VOID
+S3ResumeFinish (
+  VOID
   );
 
 EFI_STATUS
@@ -2782,6 +2800,24 @@ Sse42HvDxeEntry (
   }
 
   //
+  // v42 (audit C): lap-crossing unit test of the debug-ring producer, run on
+  // EVERY boot (serial transport included - it uses a private static buffer and
+  // restores the binding).  The old producer wrote the real record at
+  // mRingData + DataSize when a record wrapped: one record past the allocation,
+  // leaving the previous lap's committed record at offset 0 for the host to
+  // consume.  Ring mode is rig-only, but every ring-mode run would corrupt
+  // memory; this is the regression pin.  A failure only disables the ring
+  // transport below (the UART path is unaffected), so it is not a launch gate.
+  //
+  if (!Sse42HvDebugRingSelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** debug ring lap-crossing KAT FAILED - the producer "
+            "writes past its data area (ring transport refused below) ***\n"));
+  } else {
+    DEBUG ((DEBUG_INFO, "[Sse42Hv] debug ring lap-crossing KAT PASS\n"));
+  }
+
+  //
   // DEBUG TRANSPORT.  Before the first DEBUG() of this driver: in ring mode
   // reserve the fixed guest-physical block (EfiReservedMemoryType, so the OS
   // cannot reuse it after ExitBootServices) and arm the producer.  Every
@@ -2811,6 +2847,7 @@ Sse42HvDxeEntry (
     UINTN                 Hint;
     EFI_STATUS            RingStatus;
     BOOLEAN               RingReady;
+    BOOLEAN               RingKatOk;
 
     RingSize   = (UINTN)PcdGet32 (PcdSse42HvDebugRingSize);
     RingHint   = (EFI_PHYSICAL_ADDRESS)PcdGet64 (PcdSse42HvDebugRingBase);
@@ -2818,7 +2855,26 @@ Sse42HvDxeEntry (
     RingReady  = FALSE;
     RingAddress = 0;
 
-    if ((RingSize < (2 * SIZE_4KB)) ||
+    //
+    // v42 (audit C): lap-crossing unit test of the producer BEFORE the
+    // production ring is armed.  It detects the old off-by-one that wrote the
+    // real record at mRingData + DataSize (one record past the allocation,
+    // leaving the previous lap's record at offset 0).  Ring mode is a rig-only
+    // transport, but every ring-mode run would corrupt memory; the test runs on
+    // every ring build and is independent of the host hook.
+    //
+    RingKatOk = Sse42HvDebugRingSelfTest ();
+    if (!RingKatOk) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] *** debug ring lap-crossing KAT failed - the ring "
+              "producer writes past its data area; refusing the ring transport "
+              "(falling back to the UART) ***\n"));
+      RingStatus = EFI_DEVICE_ERROR;
+    }
+
+    if (!RingKatOk) {
+      /* RingStatus already set. */
+    } else if ((RingSize < (2 * SIZE_4KB)) ||
         (((RingSize - SIZE_4KB) & (RingSize - SIZE_4KB - 1)) != 0)) {
       RingStatus = EFI_INVALID_PARAMETER;
     } else {
@@ -3006,9 +3062,27 @@ Sse42HvDxeEntry (
   // better than booting a guest whose instruction results cannot be
   // trusted.
   //
+  // v42 (audit G): the x2APIC forwarding self-test's result used to be
+  // discarded - the comment above promised refusal but the call was
+  // `ApicSelfTest (&ApicFails);` with ApicFails never read.  A broken
+  // forwarding layer (wrong APIC ID, LDR/DFR not read-only, TPR write lost)
+  // then proceeded to VMLAUNCH and every guest IPI/EOI went through it.  Check
+  // both the status and the failure count and refuse the launch.
+  //
   {
-    UINT32  ApicFails = 0;
-    ApicSelfTest (&ApicFails);
+    UINT32      ApicFails = 0;
+    EFI_STATUS  ApicStatus = ApicSelfTest (&ApicFails);
+
+    if (EFI_ERROR (ApicStatus) || (ApicFails != 0)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] *** x2APIC forwarding self-test failed (status=%r, "
+              "%lu check(s)) - refusing to launch the guest ***\n",
+              ApicStatus, (UINT64)ApicFails));
+      return EFI_DEVICE_ERROR;
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] x2APIC forwarding self-test PASS (status=%r)\n",
+            ApicStatus));
   }
 
   //
@@ -3109,6 +3183,51 @@ Sse42HvDxeEntry (
       //
       return KatStatus;
     }
+  }
+
+  //
+  // v42 (audit D): SHA-256 (FIPS 180-4 / NIST CAVP short-message lengths) and
+  // AES (FIPS-197 Appendix A.1/C.1) known-answer tests with an independent
+  // oracle.  The old SHA-256 encoded the padding length instead of the message
+  // length (SHA256("abc") was not BA7816BF...), and the DRBG that feeds the
+  // emulated RDRAND/RDSEED is built from it, so a failure here is a silent
+  // cryptographic-defect path - refuse the launch.
+  //
+  {
+    EFI_STATUS  CryptoStatus = EmuCryptoKnownAnswerTest ();
+    if (EFI_ERROR (CryptoStatus)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] *** crypto KAT failed (status=%r) - refusing to launch "
+              "guest ***\n", CryptoStatus));
+      return CryptoStatus;
+    }
+  }
+
+  //
+  // v42 (audit F): the MADT type-9 processor entry carries the ACPI Processor
+  // UID at +4 and the x2APIC ID at +8 (ACPI 6.x Table 5.28).  The enumerator
+  // used to read the UID as the APIC ID, so a firmware that natively ships
+  // type-9 records would have been INIT-SIPI'd at the wrong CPUs.  Pin the
+  // layout with a synthetic record: UID and x2APIC ID deliberately differ.
+  //
+  if (!Sse42HvMadtEntrySelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** MADT processor-entry KAT failed (type-9 +4/+8) - "
+            "refusing to launch guest ***\n"));
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // v42 (audit I): the SLP_TYP classifier decides whether an OUT to PM1a_CNT
+  // is forwarded, performs the armed S3 path, powers off (S5), or is refused
+  // because S3 is armed and the written type matches neither learned value.
+  // The last case used to fall through to the chipset with SLP_EN set.
+  //
+  if (!Sse42HvAcpiSleepClassifySelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** SLP_TYP classifier KAT failed - refusing to launch "
+            "guest ***\n"));
+    return EFI_DEVICE_ERROR;
   }
 
   //
@@ -3267,6 +3386,14 @@ Sse42HvDxeEntry (
     return Status;
   }
 
+  //
+  // v42: the relocated image copy now exists - publish the seeded DRBG state
+  // into it before the launch.  The emulated RDRAND/RDSEED exits run from the
+  // copy, and without this they would re-seed from the weak post-EBS fallback
+  // (see EmulatorCryptoPublishDrbg).
+  //
+  EmulatorCryptoPublishDrbg ();
+
   DEBUG ((DEBUG_INFO, "[Sse42Hv] initialising VMX...\n"));
 
   //
@@ -3288,24 +3415,24 @@ Sse42HvDxeEntry (
   // launch.  It is restored in guest mode right after the launch returns,
   // and on every pre-launch error path after VMX teardown has cleared VMXE.
   //
-  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
-
-  // S3ResumeInit runs before the BSP launch: it requires the per-CPU
-  // gVmxContext to exist (built by VmxHostPrepare) and the BSP VMCS
-  // to still be CLEAR (which it is, because VmxInitialize has not
-  // happened yet - it allocates the VMCS arena but does not VMPTRLD
-  // until launch).  The park VMCSes it builds must exist before
-  // launch too, so the dispatch hook is armed before ExitBootServices.
+  // v42 (audit A): the root-mode window is opened later, just before
+  // VmxInitialize (the first CR4.VMXE write) and closed by VMLAUNCH.  AP
+  // bring-up, ACPI/MADT work, S3 preparation and the event/protocol
+  // registrations all run here as ordinary boot services at normal TPL.  The
+  // old code raised TPL to HIGH first and then called gBS->AllocatePages,
+  // StartupAllAPs, LocateProtocol, CreateEventEx and
+  // InstallMultipleProtocolInterfaces from inside it: every EDK2 lock is a
+  // CoreRaiseTpl(CoreRestoreTpl) pair, so those calls drove the TPL machinery
+  // through an invalid transition (CoreRaiseTpl asserts "OldTpl > NewTpl"; with
+  // PcdDebugPropertyMask=0x6 the ASSERT is compiled out) and a restore that
+  // landed below TPL_HIGH re-enabled interrupts while this CPU was in VMX root.
+  // Measured in the pre-v42 v32 logs:
+  //   "FATAL ERROR - RaiseTpl with OldTpl(0x1F) > NewTpl(0x10)" and
+  //   "ERROR: Interrupts enabled at TPL_HIGH_LEVEL!" (OVMF NestedInterruptTplLib)
+  // - the latter is the exact hazard: a firmware interrupt handler could then
+  // run a real-mode thunk (`mov cr0`) in VMX root and #GP the machine.
   //
   {
-    Status = VmxInitialize ();
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxInitialize failed: %r\n", Status));
-      VmxHostTeardown ();
-      gBS->RestoreTPL (OldTpl);
-      return Status;
-    }
-
     //
     // Cold-boot AP self-start: CPUs the firmware's MADT enumerates but MP
     // services never exposes (Clover/SeaBIOS: "detected 1 logical CPU(s)" on
@@ -3550,17 +3677,17 @@ Sse42HvDxeEntry (
   }
 
   //
-  // S3 resume support (v0.19.0): register the boot-script dispatch hook
-  // and build the AP park stubs / park VMCSes, so suspend to RAM is
-  // SAFE - during the S3 resume the firmware's boot script calls our
-  // re-arm entry BEFORE the wake-vector transfer (S3Resume.c).  Must
-  // run after AP bring-up (per-CPU contexts + APIC IDs) and BEFORE the
-  // BSP's VmxLaunchGuest (the BSP VMCS must still be CLEAR so the park
-  // VMCSes can be VMPTRLD'd and switched back on this CPU).  On any
-  // failure S3 stays disarmed: \_S3 is removed from ACPI at
-  // ReadyToBoot and S3-typed sleep writes are refused (v0.18.0).
+  // S3 resume support (v0.19.0), v42 split: S3ResumePrepare does every
+  // allocation / protocol lookup HERE, before the root-mode window; the park
+  // VMCS build (VMX instructions only) is S3ResumeArm inside the window, and
+  // the PI boot-script dispatch write is S3ResumeFinish after VMLAUNCH.  The
+  // arm is only correct when it runs after AP bring-up (per-CPU contexts +
+  // APIC IDs) and before the BSP's VMLAUNCH (the BSP VMCS must still be CLEAR
+  // so the park VMCSes can be VMPTRLD'd and switched back on this CPU).  On any
+  // failure S3 stays disarmed: \_S3 is removed from ACPI at ReadyToBoot and
+  // S3-typed sleep writes are refused (v0.18.0).
   //
-  Status = S3ResumeInit (MpServices, NumCpus);
+  Status = S3ResumePrepare (MpServices, NumCpus);
   if (EFI_ERROR (Status)) {
     //
     // DEBUG_INFO (not DEBUG_WARN): the firmware's BaseDebugLibSerialPort
@@ -3654,9 +3781,22 @@ Sse42HvDxeEntry (
                   );
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] protocol install failed: %r\n", Status));
+    //
+    // v42/B: this runs BEFORE RaiseTPL (the install is a boot service), so
+    // there is no TPL to restore.  Close the events created above and return
+    // SUCCESS so the image stays resident and nothing points into a page EDK2
+    // may unload.
+    //
+    if (ExitBtEvent != NULL) {
+      gBS->CloseEvent (ExitBtEvent);
+      ExitBtEvent = NULL;
+    }
+    if (ReadyToBootEvent != NULL) {
+      gBS->CloseEvent (ReadyToBootEvent);
+      ReadyToBootEvent = NULL;
+    }
     VmxTeardown ();
-    gBS->RestoreTPL (OldTpl);
-    return Status;
+    return EFI_SUCCESS;
   }
 
   //
@@ -3675,16 +3815,81 @@ Sse42HvDxeEntry (
   // below, is what re-enables them.
   //
   //
-  // Make the map the OS receives truthfully describe this firmware's runtime
-  // dependency on boot-services memory (see the block above for the defect).
+  // V38A (H-03) / v42: final launch gate, evaluated BEFORE the root-mode
+  // window.  Refusing a launch must not call boot services inside the window,
+  // and the image must stay resident: returning an error from the entry point
+  // makes EDK2 unload this image (CoreStartImage -> CoreUnloadAndCloseImage
+  // frees the pages) and EDK2 does NOT close the events an image created, so
+  // their notify functions (and any GetMemoryMap hook) would point into freed
+  // memory - a use-after-free at the next BDS attempt / loader call.  The
+  // honest native fallback therefore logs, unregisters, and returns SUCCESS.
   //
-  Sse42HvInstallRuntimeMapCompat ();
+  if (mRefuseGuestLaunch) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] launch gate: refusing VMLAUNCH - continuing natively "
+            "(see the MADT/AP messages above)\n"));
+    gBS->UninstallMultipleProtocolInterfaces (
+           Handle,
+           &gSse42HvProtocolGuid,
+           NULL,
+           NULL
+           );
+    if (ExitBtEvent != NULL) {
+      gBS->CloseEvent (ExitBtEvent);
+      ExitBtEvent = NULL;
+    }
+    if (ReadyToBootEvent != NULL) {
+      gBS->CloseEvent (ReadyToBootEvent);
+      ReadyToBootEvent = NULL;
+    }
+    VmxTeardown ();
+    return EFI_SUCCESS;
+  }
 
   //
-  // And arm the post-ExitBootServices repair of the boot-services table the
-  // firmware zeroes while its own runtime drivers still call it.
+  // v42 (audit A): ROOT-MODE WINDOW.  TPL_HIGH_LEVEL from the CR4.VMXE write
+  // inside VmxInitialize until VMLAUNCH.  Everything that needs a boot service
+  // has already run above; from here to the launch there is only VMX-root code
+  // that issues VMX instructions (S3ResumeArm: VMPTRLD/VMCLEAR) or reads the
+  // VMCS (VmxBenchCalibrate, measurement builds only).  See the block above the
+  // AP bring-up for the measured failure this ordering fixes.
   //
-  Sse42HvArmBootServicesRepair ();
+  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+
+  Status = VmxInitialize ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxInitialize failed: %r\n", Status));
+    //
+    // Clear CR4.VMXE first, then restore the TPL (which re-enables interrupts).
+    // Only then undo the boot-service registrations.  Do NOT free the host
+    // block here: v42 moved AP bring-up before this point, so an AP may already
+    // be running its VM-exit code from that block.
+    //
+    VmxTeardown ();
+    gBS->RestoreTPL (OldTpl);
+    gBS->UninstallMultipleProtocolInterfaces (
+           Handle,
+           &gSse42HvProtocolGuid,
+           NULL,
+           NULL
+           );
+    if (ExitBtEvent != NULL) {
+      gBS->CloseEvent (ExitBtEvent);
+      ExitBtEvent = NULL;
+    }
+    if (ReadyToBootEvent != NULL) {
+      gBS->CloseEvent (ReadyToBootEvent);
+      ReadyToBootEvent = NULL;
+    }
+    return EFI_SUCCESS;
+  }
+
+  //
+  // S3 park VMCS build (VMX instructions only).  On the PI path the
+  // boot-script dispatch write is deferred to S3ResumeFinish after VMLAUNCH;
+  // on the legacy wake-chain path S3ResumeArm publishes the armed state here.
+  //
+  S3ResumeArm ();
 
   DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH)...\n"));
 
@@ -3697,28 +3902,6 @@ Sse42HvDxeEntry (
   // host cost.  See VmxBench.c.
   //
   VmxBenchCalibrate ();
-
-  //
-  // V38A (H-03): final launch gate.  The AP bring-up sections above set this
-  // when any CPU the guest can see in the final MADT was not virtualized.
-  // Uninstall the marker and tear VMX down exactly like a failed VMLAUNCH, so
-  // the firmware/OS continues on the real CPU with the real CPUID - the honest
-  // single-machine mode.
-  //
-  if (mRefuseGuestLaunch) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] launch gate: refusing VMLAUNCH - continuing natively "
-            "(see the MADT/AP messages above)\n"));
-    gBS->UninstallMultipleProtocolInterfaces (
-           Handle,
-           &gSse42HvProtocolGuid,
-           NULL,
-           NULL
-           );
-    VmxTeardown ();
-    gBS->RestoreTPL (OldTpl);
-    return EFI_DEVICE_ERROR;
-  }
 
   //
   // NOTE: the APIC timer is deliberately NOT masked any more.  During
@@ -3743,18 +3926,31 @@ Sse42HvDxeEntry (
     // VMLAUNCH failed: still in VMX root, interrupts still off.  Tear VMX
     // down first (VmxTeardown clears CR4.VMXE) and only then let the
     // firmware have interrupts back - restoring TPL with VMXE set would
-    // re-open the root-mode real-mode-thunk #GP window.
+    // re-open the root-mode real-mode-thunk #GP window.  Then undo the
+    // registrations and return EFI_SUCCESS: this is the honest native
+    // fallback and the image must stay resident so nothing that points into it
+    // is left dangling (v42/B - EDK2 unloads an image whose entry returns an
+    // error, and does not close the events it created).
     //
-    DEBUG ((DEBUG_ERROR, "[Sse42Hv] BSP launch failed: %r\n", Status));
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] BSP launch failed: %r - continuing natively\n", Status));
+    VmxTeardown ();
+    gBS->RestoreTPL (OldTpl);
     gBS->UninstallMultipleProtocolInterfaces (
            Handle,
            &gSse42HvProtocolGuid,
            NULL,
            NULL
            );
-    VmxTeardown ();
-    gBS->RestoreTPL (OldTpl);
-    return Status;
+    if (ExitBtEvent != NULL) {
+      gBS->CloseEvent (ExitBtEvent);
+      ExitBtEvent = NULL;
+    }
+    if (ReadyToBootEvent != NULL) {
+      gBS->CloseEvent (ReadyToBootEvent);
+      ReadyToBootEvent = NULL;
+    }
+    return EFI_SUCCESS;
   }
 
   //
@@ -3785,6 +3981,32 @@ Sse42HvDxeEntry (
   VmxBatchStorm ();
 
   gBS->RestoreTPL (OldTpl);
+
+  //
+  // v42/B: arm the GetMemoryMap compatibility hook and the boot-services-table
+  // repair only AFTER a successful VMLAUNCH.  Both are pointers into this
+  // image; the pre-launch refusal/failure paths above return from the entry
+  // point, so arming them earlier would leave the firmware's BDS/loader calling
+  // into an image EDK2 is allowed to unload.
+  //
+  // Make the map the OS receives truthfully describe this firmware's runtime
+  // dependency on boot-services memory (see the block above for the defect).
+  //
+  Sse42HvInstallRuntimeMapCompat ();
+
+  //
+  // And arm the post-ExitBootServices repair of the boot-services table the
+  // firmware zeroes while its own runtime drivers still call it.
+  //
+  Sse42HvArmBootServicesRepair ();
+
+  //
+  // v42/A: the PI S3 boot-script dispatch write is a firmware protocol call
+  // (the script library allocates), so it runs here - guest mode, TPL restored -
+  // not inside the root-mode window.  The legacy path already armed in
+  // S3ResumeArm and this is a no-op there.
+  //
+  S3ResumeFinish ();
 
   //
   // Guest-mode return: EFI_SUCCESS in RAX, executing in VMX non-root.

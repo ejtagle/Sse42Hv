@@ -2378,11 +2378,20 @@ S3WakeChainEntry (
 }
 
 // ---------------------------------------------------------------------------
-// S3BuildParkSlots - allocate one below-1 MiB park page per AP and build one
-// park slot + one park VMCS per AP.
+// S3 park-slot allocation (v42: split out of S3BuildParkSlots).
+//
+// The root-mode window must not contain boot services: from the first CR4.VMXE
+// write (VmxInitialize) until VMLAUNCH the CPU is in VMX root, so an EDK2 boot
+// service that raises/lowers a TPL_NOTIFY lock there drives the TPL machinery
+// through an invalid transition (ASSERTed; with PcdDebugPropertyMask=0x6 the
+// ASSERT is compiled out, and a restore that lands below TPL_HIGH re-enables
+// interrupts - OVMF's NestedInterruptTplLib logged "Interrupts enabled at
+// TPL_HIGH_LEVEL" on exactly that path).  So everything that calls gBS or a
+// firmware protocol is done in S3ResumePrepare BEFORE the window; only the VMX
+// instruction part (S3BuildParkVmcs: VMPTRLD/VMCLEAR, no gBS) runs inside it.
 //
 // Shared by BOTH S3 arming paths:
-//   * the PI path (S3ResumeInit, boot-script dispatch re-arm) - unchanged;
+//   * the PI path (S3ResumePrepare, boot-script dispatch re-arm);
 //   * the LEGACY wake-chain path (no EFI_S3_SAVE_STATE_PROTOCOL).  That branch
 //     used to return before this allocation, so S3PerformArmedSleep found every
 //     ParkSlotAddr == 0, skipped every AP ("S3 entry: 0/1 AP(s) parked") and a
@@ -2391,43 +2400,27 @@ S3WakeChainEntry (
 //     or the SIPI fallback into the park stub) is in exactly the state the
 //     resume side restarts from.
 //
-// Preconditions: the per-CPU gVmxContext exists (VmxHostPrepare), VMX is
-// initialised on the BSP (VmxInitialize ran at driver entry), the BSP VMCS is
-// still CLEAR (the BSP launch has not happened) and every AP's VMXON region is
-// built (firmware APs or self-started CPUs ran VmxInitializeForCpu).
-//
-// @param[in]  MpServices  EFI_MP_SERVICES, for the firmware APIC IDs.
-// @param[in]  NumCpus      CPU count (APs are indices 1..NumCpus-1).
-// @param[out] PageOut     The first park page (physical == virtual, < 1 MiB);
-//                         0 when there are no APs to park.
-//
-// @retval EFI_SUCCESS  every AP has its own park page, slot and park VMCS.
-// @retval EFI_*        nothing was armed; the caller decides what to do.
+// Preconditions: the per-CPU gVmxContext exists (VmxHostPrepare) and every AP's
+// initial APIC ID has been published (DxeMain does that before VmxHostPrepare;
+// the MpServices fallback below is a safety net for the firmware CPUs).
 // ---------------------------------------------------------------------------
 STATIC
 EFI_STATUS
-S3BuildParkSlots (
+S3AllocateParkSlots (
   IN  EFI_MP_SERVICES_PROTOCOL  *MpServices,
   IN  UINTN                      NumCpus,
-  OUT EFI_PHYSICAL_ADDRESS      *PageOut
+  OUT EFI_PHYSICAL_ADDRESS      *Pages,       ///< [8] park pages
+  OUT UINTN                     *ApCountOut
   )
 {
   EFI_STATUS            Status;
-  EFI_PHYSICAL_ADDRESS  ApPage[8];
-  UINT8                *Slot;
   UINTN                 i;
   UINTN                 ApCount;
-  UINT32                Err;
-  UINT64                Cr0Fixed0;
-  UINT64                Cr0Fixed1;
-  UINT64                Cr4Fixed0;
-  UINT64                Cr4Fixed1;
-  UINT32                SlotCr0;
-  UINT32                SlotCr4;
 
-  if (PageOut != NULL) {
-    *PageOut = 0;
+  if ((Pages == NULL) || (ApCountOut == NULL) || (NumCpus == 0)) {
+    return EFI_INVALID_PARAMETER;
   }
+  *ApCountOut = 0;
 
   //
   // One 4 KiB page below 1 MiB PER AP, reserved so the OS can never reuse it.
@@ -2460,7 +2453,6 @@ S3BuildParkSlots (
     return EFI_UNSUPPORTED;
   }
 
-  Status = EFI_SUCCESS;
   for (i = 0; i < ApCount; i++) {
     EFI_PHYSICAL_ADDRESS  Page;
 
@@ -2486,7 +2478,7 @@ S3BuildParkSlots (
               (UINT64)Page, VmxHostVaToPa ((VOID *)(UINTN)Page)));
       return EFI_DEVICE_ERROR;
     }
-    ApPage[i] = Page;
+    Pages[i] = Page;
   }
 
   DEBUG ((DEBUG_INFO,
@@ -2499,8 +2491,7 @@ S3BuildParkSlots (
   // overwrite an ID DxeMain already published (firmware CPUs and self-started
   // CPUs, the latter from the MADT): GetProcessorInfo() fails for a
   // self-started CPU, so the old "index as fallback" assignment replaced a
-  // correct MADT ID with a bogus one.  The same rule as the wake-chain loop
-  // in S3ResumeInit, and 0 is the same sentinel.
+  // correct MADT ID with a bogus one.  0 is the sentinel.
   //
   for (i = 0; i < NumCpus; i++) {
     EFI_PROCESSOR_INFORMATION  Info;
@@ -2513,6 +2504,43 @@ S3BuildParkSlots (
       gVmxContext[i].ApicId = (UINT32)i;    // fallback: index as APIC ID
     }
   }
+
+  *ApCountOut = ApCount;
+  return EFI_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// S3BuildParkVmcs - VMX-only half of the old S3BuildParkSlots.
+//
+// Preconditions: VMX is initialised on the BSP, the BSP VMCS is still CLEAR
+// (the BSP launch has not happened) and every AP's VMXON region is built
+// (firmware APs or self-started CPUs ran VmxInitializeForCpu).  Issues
+// VMPTRLD/VMCLEAR only - no boot services, so it is safe inside the root-mode
+// window.
+// ---------------------------------------------------------------------------
+STATIC
+EFI_STATUS
+S3BuildParkVmcs (
+  IN UINTN                        NumCpus,
+  IN CONST EFI_PHYSICAL_ADDRESS  *Pages,
+  IN UINTN                        ApCount
+  )
+{
+  EFI_STATUS  Status;
+  UINT8      *Slot;
+  UINTN       i;
+  UINT64      Cr0Fixed0;
+  UINT64      Cr0Fixed1;
+  UINT64      Cr4Fixed0;
+  UINT64      Cr4Fixed1;
+  UINT32      SlotCr0;
+  UINT32      SlotCr4;
+
+  if ((Pages == NULL) || (ApCount == 0)) {
+    return EFI_SUCCESS;
+  }
+
+  Status = EFI_SUCCESS;
 
   //
   // The park stub has to re-create the whole VMX environment from a cold CPU
@@ -2543,26 +2571,20 @@ S3BuildParkSlots (
   }
 
   //
-  // Build one park slot + one park VMCS per AP.  The park VMCS is a
-  // full clone of the AP's VMCS (host state, controls, shared bitmaps)
-  // with the 16-bit park guest state.  We VMPTRLD it on the BSP (it is
-  // fresh from the arena, hence CLEAR), fill it, VMCLEAR it (back to
-  // CLEAR for the stub's VMPTRLD+VMLAUNCH at resume), and VMPTRLD the
-  // BSP's own VMCS back (still CLEAR: the BSP launch has not happened
-  // yet - S3ResumeInit runs before VmxLaunchGuest).
-  //
-  //
   // Every step below issues VMX instructions (VMPTRLD/VMCLEAR), which are only
-  // defined inside VMX operation.  If VMXON has not run on this CPU yet the
-  // VMPTRLD would raise #UD and kill the boot: skip the build in that case.
-  // The APs are then not parked, which is acceptable because the S3 transition
-  // resets every CPU, and far better than a crash.
+  // defined inside VMX operation.  If VMXON has not RUN on this CPU yet the
+  // VMPTRLD would raise #UD and kill the boot: return EFI_UNSUPPORTED and let
+  // the caller keep S3 disarmed (the caller logs it).  Note this is now checked
+  // at the right time: v42 moved S3ResumeInit after VmxInitialize, so VmxOn is
+  // TRUE whenever this function is reached on the normal path.
   //
   if (!gVmxContext[0].VmxOn) {
     DEBUG ((DEBUG_WARN,
             "[Sse42Hv] S3: park VMCS build skipped - VMX not armed yet "
             "(deferred VMXON); APs will not be parked at S3 entry\n"));
-  } else
+    return EFI_UNSUPPORTED;
+  }
+
   //
   // The template carries its own data block (pinned at PARK_SLOT_* offsets by
   // '. = S3ParkStubTemplate + N'), so it must fit inside one slot; the code
@@ -2578,12 +2600,14 @@ S3BuildParkSlots (
             (UINT64)(UINTN)(S3ParkStubTemplateEnd - S3ParkStubTemplate),
             (UINT32)PARK_SLOT_SIZE));
     return EFI_DEVICE_ERROR;
-  } else
+  }
+
   for (i = 1; i < NumCpus; i++) {
     VOID  *ParkVmcs;
     UINTN  ParkVmcsPhys;
+    UINT32 Err;
 
-    Slot = (UINT8 *)(UINTN)ApPage[i - 1];      // each AP owns a SIPI page
+    Slot = (UINT8 *)(UINTN)Pages[i - 1];      // each AP owns a SIPI page
 
     //
     // Slot content: stub template + patched parameters + park guest code +
@@ -2683,44 +2707,66 @@ S3BuildParkSlots (
     return Status;
   }
 
-  if (PageOut != NULL) {
-    *PageOut = (ApCount != 0) ? ApPage[0] : 0;
-  }
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 park: %lu AP page(s), first=0x%lx, stub %lu B "
           "(slot %u B, code<%x, params 0x%x, flag 0x%x, guest 0x%x), "
-          "park=%a%a\n",
+          "park=%a\n",
           (UINT64)ApCount,
-          (UINT64)((ApCount != 0) ? ApPage[0] : 0),
+          (UINT64)((ApCount != 0) ? Pages[0] : 0),
           (UINT64)(UINTN)(S3ParkStubTemplateEnd - S3ParkStubTemplate),
           (UINT32)PARK_SLOT_SIZE, (UINT32)PARK_SLOT_CODE_MAX,
           (UINT32)PARK_SLOT_PARAMS_OFF, (UINT32)PARK_SLOT_FLAG_OFF,
           (UINT32)PARK_SLOT_GUEST_OFF,
-          gVmxHostBlock.VmxMiscWaitForSipiHw ? "WAIT_FOR_SIPI" : "HLT",
-          (ApCount != 0) ? " - S3PerformArmedSleep can now park every AP" : ""));
+          gVmxHostBlock.VmxMiscWaitForSipiHw ? "WAIT_FOR_SIPI" : "HLT"));
   return EFI_SUCCESS;
 }
 
 // ---------------------------------------------------------------------------
-// S3ResumeInit: called from DxeMain AFTER AP bring-up (the per-CPU
-// contexts exist and MP services can report APIC IDs) and BEFORE the
-// BSP's VmxLaunchGuest (the BSP VMCS must still be in the CLEAR state
-// so we can VMPTRLD the park VMCSes and VMPTRLD back).
-// ---------------------------------------------------------------------------
+// S3 arming plan.  v42 split the old S3ResumeInit into three phases so the
+// root-mode window cannot contain a boot service:
 //
+//   S3ResumePrepare : BEFORE RaiseTPL - PCD gates, LocateProtocol, every
+//                     AllocatePages (wake page, park pages), APIC IDs.
+//   S3ResumeArm     : INSIDE the window, after VmxInitialize - VMX instruction
+//                     part only (park VMCS build + legacy field publication).
+//   S3ResumeFinish  : AFTER VMLAUNCH and RestoreTPL (guest mode) - the PI
+//                     boot-script dispatch entry (a firmware protocol call that
+//                     allocates), then S3Armed becomes visible.
+// ---------------------------------------------------------------------------
+typedef struct {
+  BOOLEAN                      Enabled;      ///< Prepare succeeded
+  BOOLEAN                      PiPath;       ///< EFI_S3_SAVE_STATE_PROTOCOL found
+  BOOLEAN                      ArmOk;        ///< Arm completed; Finish may arm
+  EFI_S3_SAVE_STATE_PROTOCOL  *SaveState;
+  UINTN                        NumCpus;
+  UINTN                        ApCount;
+  EFI_PHYSICAL_ADDRESS         ParkPages[8];
+} S3_ARM_PLAN;
 
+STATIC S3_ARM_PLAN  mS3Plan;
+
+/**
+  Phase 1 (boot services allowed): decide whether S3 can be armed at all and
+  perform every allocation/protocol lookup the arming needs.
+
+  Must run after VmxHostPrepare (per-CPU contexts) and after AP bring-up (APIC
+  IDs, AP VMXON regions) and BEFORE VmxInitialize (the CR4.VMXE write opens the
+  root-mode window).
+
+  @retval EFI_SUCCESS      armed pending S3ResumeArm/S3ResumeFinish.
+  @retval EFI_UNSUPPORTED  S3 stays disarmed (PCD gates / no usable path).
+  @retval others           allocation/allocation-adjacent failure.
+**/
 EFI_STATUS
-S3ResumeInit (
+S3ResumePrepare (
   IN EFI_MP_SERVICES_PROTOCOL  *MpServices,
   IN UINTN                      NumCpus
   )
 {
-  EFI_STATUS                Status;
-  EFI_S3_SAVE_STATE_PROTOCOL  *S3SaveState;
-  EFI_PHYSICAL_ADDRESS      ParkPage;
-  UINTN                     i;
-  UINTN                     ApCount;
-  EFI_PROCESSOR_INFORMATION Info2;
+  EFI_STATUS  Status;
+  UINTN       i;
+
+  ZeroMem (&mS3Plan, sizeof (mS3Plan));
 
   if (NumCpus < 1 || NumCpus > SSE42HV_MAX_VCPU) {
     return EFI_INVALID_PARAMETER;
@@ -2730,6 +2776,7 @@ S3ResumeInit (
   // v37: arming S3 programs guest CR3/CR0 for the park and wake contexts
   // directly, and the S3 resume starts from a CPU reset.  Drop the fetch
   // translations now; the wake entry re-initialises the cache itself.
+  // (Pure software state: safe before the window.)
   //
   VmxFetchCacheFlushAll ();
 
@@ -2743,7 +2790,7 @@ S3ResumeInit (
   // bare, no hypervisor), so the safe default keeps S3 refused.
   //
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3ResumeInit: PcdSse42HvS3Enable runtime value = %d (expect 1 for armed)\n",
+          "[Sse42Hv] S3ResumePrepare: PcdSse42HvS3Enable runtime value = %d (expect 1 for armed)\n",
           (UINTN)FeaturePcdGet (PcdSse42HvS3Enable)));
   if (!FeaturePcdGet (PcdSse42HvS3Enable)) {
     DEBUG ((DEBUG_INFO,
@@ -2772,9 +2819,7 @@ S3ResumeInit (
   // Rig builds set the PCD TRUE, which is what lets the Clover 2-CPU S3 rig
   // still exercise the cycle - the regression test runs where we can run it.
   // Real-hardware multi-vCPU resume remains UNVALIDATED either way (H-2, see
-  // docs/S3_REAL_HARDWARE_UNVALIDATED.md; that document also owns the
-  // IA32_VMX_MISC bit-8 caveat logged below, which is a different failure
-  // mode on top of this one).
+  // docs/S3_REAL_HARDWARE_UNVALIDATED.md).
   //
   if ((NumCpus > 1) && !FeaturePcdGet (PcdSse42HvS3TestArm)) {
     DEBUG ((DEBUG_ERROR,
@@ -2793,9 +2838,11 @@ S3ResumeInit (
             (UINT64)NumCpus));
   }
 
+  mS3Plan.NumCpus = NumCpus;
+
   //
   // The firmware's S3 stack: without the save-state protocol there is
-  // no boot script to hook, so S3 stays refused (v0.18.0 behaviour).
+  // no boot script to hook, so the PI path is unavailable.
   //
   // This is the CloverEFI case, and it is structural, not a driver defect:
   // the Clover build this driver is loaded by (CloverV2-5176) has the entire
@@ -2817,15 +2864,15 @@ S3ResumeInit (
   Status = gBS->LocateProtocol (
                   &gEfiS3SaveStateProtocolGuid,
                   NULL,
-                  (VOID **)&S3SaveState
+                  (VOID **)&mS3Plan.SaveState
                   );
   if (EFI_ERROR (Status)) {
     //
-    // No PI S3 stack: this is the LEGACY firmware case, and it is now the
-    // second arming mode rather than a refusal.  The driver owns the platform's
-    // wake vector instead of the boot script (design section 4.1: "vector
-    // chain"); S3WakeChainPrepare() runs at ReadyToBoot to cache the FACS and
-    // decide whether the chain is serviceable at all.
+    // No PI S3 stack: this is the LEGACY firmware case, and it is the second
+    // arming mode rather than a refusal.  The driver owns the platform's wake
+    // vector instead of the boot script (design section 4.1: "vector chain");
+    // S3WakeChainPrepare() (called by DxeMain right after this) caches the FACS
+    // and decides whether the chain is serviceable at all.
     //
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3: no EFI_S3_SAVE_STATE_PROTOCOL (%r) - this firmware "
@@ -2855,78 +2902,147 @@ S3ResumeInit (
     // log loudly and keep the (proven) BSP path rather than remove \_S3 for
     // every legacy platform because its park page could not be allocated.
     //
-    Status = S3BuildParkSlots (MpServices, NumCpus, NULL);
+    mS3Plan.PiPath = FALSE;
+    Status = S3AllocateParkSlots (MpServices, NumCpus, mS3Plan.ParkPages,
+                                  &mS3Plan.ApCount);
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3: wake chain armed WITHOUT park slots (%r) - APs "
               "will not be parked at S3 entry, so a 2-CPU legacy resume will "
               "come back with only the BSP alive\n", Status));
+      mS3Plan.ApCount = 0;
+      Status          = EFI_SUCCESS;
     }
     for (i = 0; i < NumCpus; i++) {
       gVmxContext[i].S3WakeChain      = TRUE;
-      gVmxContext[i].S3Armed          = TRUE;
       gVmxContext[i].S3WakePagePhys   = (UINT64)mS3WakePage;
       gVmxContext[i].S3WakePml4Phys   = gVmxHostBlock.Pml4Phys;
       gVmxContext[i].S3WakePdpt32Phys = (UINT64)mS3WakePdpt32;
       gVmxContext[i].Present          = TRUE;
-      //
-      // Publish the initial APIC ID, but never clobber one that is already
-      // published: DxeMain filled these in at driver entry for the firmware
-      // CPUs AND for every self-started CPU (from the MADT), and
-      // GetProcessorInfo() cannot return the latter's ID by definition - MP
-      // services does not know those CPUs.  Assigning the loop index first
-      // therefore replaced a self-started CPU's MADT ID with an index that is
-      // not an APIC ID at all, and the INIT/SIPI targeting of the park path
-      // then went to the wrong place.  0 is the sentinel: an APIC ID of 0
-      // beyond the BSP does not exist, and a BSP that really is 0 is what the
-      // fallback produces anyway.
-      //
-      if (MpServices != NULL &&
-          !EFI_ERROR (MpServices->GetProcessorInfo (MpServices, i, &Info2))) {
-        gVmxContext[i].ApicId = (UINT32)Info2.ProcessorId;
-      } else if (gVmxContext[i].ApicId == 0) {
-        gVmxContext[i].ApicId = (UINT32)i;
-      }
     }
     gVmxContext[0].S3NumCpus = (UINT32)NumCpus;
     S3PublishArmState ();
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] S3 ARMED (wake chain): no PI S3 stack, so the driver owns "
-            "the FACS wake vector; stub page 0x%lx, %lu CPU(s).  S3WakeChain "
-            "engages only on this (legacy) path - a firmware with the PI stack "
-            "keeps the boot-script resume\n",
-            (UINT64)mS3WakePage, (UINT64)NumCpus));
-    //
-    // H-2: make the real-hardware caveat visible in every log that arms S3 on
-    // a part that lacks the WAIT_FOR_SIPI activity state.  DEBUG_ERROR because
-    // the firmware mask (0x80400040) filters DEBUG_WARN.  See
-    // docs/S3_REAL_HARDWARE_UNVALIDATED.md - this is not a claim that the
-    // cycle works there.
-    //
-    if (!gVmxHostBlock.VmxMiscWaitForSipiHw) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] S3 WARNING: IA32_VMX_MISC bit 8 = 0 (no WAIT_FOR_SIPI "
-              "activity state) - multi-vCPU S3 resume is UNVALIDATED on this "
-              "hardware; APs park in the HLT fallback and the wake path may not "
-              "re-launch them.  See docs/S3_REAL_HARDWARE_UNVALIDATED.md\n"));
-    }
+    mS3Plan.Enabled = TRUE;
     return EFI_SUCCESS;
   }
 
   //
-  // Park page + one park slot/park VMCS per AP (shared with the legacy
-  // wake-chain path - see S3BuildParkSlots).  On THIS path a failure still
+  // PI path: park page + one park slot/park VMCS per AP (shared with the
+  // legacy wake-chain path - see S3AllocateParkSlots).  A failure here still
   // disarms S3 exactly as before: the PI resume is only safe when every AP can
   // be parked, because the boot-script dispatch cannot run before the OS owns
   // the machine and a half-armed state would resume on bare metal.
   //
-  ApCount = NumCpus - 1;
-  Status  = S3BuildParkSlots (MpServices, NumCpus, &ParkPage);
+  mS3Plan.PiPath = TRUE;
+  Status = S3AllocateParkSlots (MpServices, NumCpus, mS3Plan.ParkPages,
+                                &mS3Plan.ApCount);
   if (EFI_ERROR (Status)) {
     return Status;
   }
 
   gVmxContext[0].S3NumCpus = (UINT32)NumCpus;
+  mS3Plan.Enabled = TRUE;
+  return EFI_SUCCESS;
+}
+
+/**
+  Phase 2 (inside the root-mode window, after VmxInitialize; VMX instructions
+  only, no boot services): build the park VMCSes and publish the legacy
+  wake-chain fields.  The PI path arms only in S3ResumeFinish, after the
+  boot-script dispatch entry has actually been written.
+**/
+VOID
+S3ResumeArm (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       i;
+
+  if (!mS3Plan.Enabled) {
+    return;
+  }
+
+  Status = S3BuildParkVmcs (mS3Plan.NumCpus, mS3Plan.ParkPages,
+                            mS3Plan.ApCount);
+  if (EFI_ERROR (Status)) {
+    if (mS3Plan.PiPath) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: park VMCS build failed inside the launch window "
+              "(%r) - S3 stays REFUSED (boot continues)\n", Status));
+      return;
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: wake chain armed WITHOUT park slots (%r)\n", Status));
+    mS3Plan.ApCount = 0;
+  }
+
+  if (mS3Plan.PiPath) {
+    //
+    // The dispatch registration is a firmware protocol call (boot script
+    // library: allocates) and must not run at TPL_HIGH; S3ResumeFinish does it
+    // after VMLAUNCH, as the first guest-mode work with TPL restored.
+    //
+    mS3Plan.ArmOk = TRUE;
+    return;
+  }
+
+  //
+  // LEGACY wake-chain path: everything the SLP_EN trap needs is now published
+  // (wake page, identity PML4/PDPT, park slots).  S3Armed becomes visible
+  // exactly here - after the last failure point - so a half-armed machine is
+  // never offered S3.
+  //
+  for (i = 0; i < mS3Plan.NumCpus; i++) {
+    gVmxContext[i].S3WakeChain      = TRUE;
+    gVmxContext[i].S3Armed          = TRUE;
+    gVmxContext[i].S3WakePagePhys   = (UINT64)mS3WakePage;
+    gVmxContext[i].S3WakePml4Phys   = gVmxHostBlock.Pml4Phys;
+    gVmxContext[i].S3WakePdpt32Phys = (UINT64)mS3WakePdpt32;
+    gVmxContext[i].Present          = TRUE;
+  }
+  gVmxContext[0].S3NumCpus = (UINT32)mS3Plan.NumCpus;
+  S3PublishArmState ();
+  mS3Plan.ArmOk = TRUE;
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3 ARMED (wake chain): no PI S3 stack, so the driver owns "
+          "the FACS wake vector; stub page 0x%lx, %lu CPU(s).  S3WakeChain "
+          "engages only on this (legacy) path - a firmware with the PI stack "
+          "keeps the boot-script resume\n",
+          (UINT64)mS3WakePage, (UINT64)mS3Plan.NumCpus));
+  //
+  // H-2: make the real-hardware caveat visible in every log that arms S3 on
+  // a part that lacks the WAIT_FOR_SIPI activity state.  DEBUG_ERROR because
+  // the firmware mask (0x80400040) filters DEBUG_WARN.  See
+  // docs/S3_REAL_HARDWARE_UNVALIDATED.md - this is not a claim that the
+  // cycle works there.
+  //
+  if (!gVmxHostBlock.VmxMiscWaitForSipiHw) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 WARNING: IA32_VMX_MISC bit 8 = 0 (no WAIT_FOR_SIPI "
+            "activity state) - multi-vCPU S3 resume is UNVALIDATED on this "
+            "hardware; APs park in the HLT fallback and the wake path may not "
+            "re-launch them.  See docs/S3_REAL_HARDWARE_UNVALIDATED.md\n"));
+  }
+}
+
+/**
+  Phase 3 (guest mode, after VMLAUNCH and RestoreTPL; boot services allowed
+  again): register the PI boot-script dispatch entry and only then make the
+  armed state visible.  On the legacy path this is a no-op (Arm already did it).
+**/
+VOID
+S3ResumeFinish (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       i;
+
+  if (!mS3Plan.Enabled || !mS3Plan.ArmOk || !mS3Plan.PiPath) {
+    return;
+  }
 
   //
   // Register the dispatch entry: the RELOCATED COPY's S3VmxReArm (the
@@ -2939,19 +3055,18 @@ S3ResumeInit (
   // Our Write then triggers the lib's lazy table-alloc, which also fails
   // (firmware-side bug; our own identical 2-page alloc succeeds).  The
   // driver correctly detects this and refuses S3.  See
-  // Docs/CHANGES_v0.24.1.md -10 for the full diagnosis.  The temporary
-  // diagnostic probe that confirmed this was removed after the diagnosis.
+  // Docs/CHANGES_v0.24.1.md -10 for the full diagnosis.
   //
-  Status = S3SaveState->Write (
-                          S3SaveState,
-                          EFI_BOOT_SCRIPT_DISPATCH_OPCODE,
-                          (EFI_PHYSICAL_ADDRESS)(UINTN)VmxHostCopyOf ((VOID *)S3VmxReArm)
-                          );
+  Status = mS3Plan.SaveState->Write (
+                                 mS3Plan.SaveState,
+                                 EFI_BOOT_SCRIPT_DISPATCH_OPCODE,
+                                 (EFI_PHYSICAL_ADDRESS)(UINTN)VmxHostCopyOf ((VOID *)S3VmxReArm)
+                                 );
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] S3: dispatch registration failed: %r - S3 stays "
             "REFUSED\n", Status));
-    return Status;
+    return;
   }
 
   //
@@ -2960,18 +3075,18 @@ S3ResumeInit (
   // real sleep (armed, re-armed at resume by the dispatch above) and
   // the v0.18.0 refusal.
   //
-  for (i = 0; i < NumCpus; i++) {
+  for (i = 0; i < mS3Plan.NumCpus; i++) {
     gVmxContext[i].S3Armed = TRUE;
   }
 
   //
   // Make sure the copy's gVmxContext sees the S3 fields before launch.
   //
-  // V32/B2: field-wise, NOT VmxHostSyncState().  S3ResumeInit runs AFTER AP
-  // bring-up, so the APs are already live: their exits update the RELOCATED
-  // copies of WaitForSipi/SipiPark/ApState/SelfStartPhase, and a whole-context
-  // copy from the original image would rewind that state machine under them.
-  // This publishes exactly the S3/park/APIC fields this function owns.
+  // V32/B2: field-wise, NOT VmxHostSyncState().  The APs are already live, so
+  // their exits update the RELOCATED copies of WaitForSipi/SipiPark/ApState/
+  // SelfStartPhase, and a whole-context copy from the original image would
+  // rewind that state machine under them.  This publishes exactly the
+  // S3/armed fields this function owns.
   //
   S3PublishArmState ();
 
@@ -2979,7 +3094,8 @@ S3ResumeInit (
           "[Sse42Hv] S3 ARMED: dispatch hook registered at 0x%lx, park "
           "page 0x%lx, %lu AP slot(s), %lu CPU(s)\n",
           (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3VmxReArm),
-          (UINT64)ParkPage, (UINT64)ApCount, (UINT64)NumCpus));
+          (UINT64)((mS3Plan.ApCount != 0) ? mS3Plan.ParkPages[0] : 0),
+          (UINT64)mS3Plan.ApCount, (UINT64)mS3Plan.NumCpus));
 
   //
   // H-2: same caveat as the wake-chain arm path above - DEBUG_ERROR because
@@ -2993,8 +3109,6 @@ S3ResumeInit (
             "hardware; APs park in the HLT fallback and the wake path may not "
             "re-launch them.  See docs/S3_REAL_HARDWARE_UNVALIDATED.md\n"));
   }
-
-  return EFI_SUCCESS;
 }
 
 //
@@ -3352,6 +3466,30 @@ S3PerformArmedSleep (
 // the CPU there, like a real chipset), then write SLP_TYP | SLP_EN to PM1a_CNT.
 // Nothing after that write runs.
 // ---------------------------------------------------------------------------
+//
+// v42 (audit H): S3FindFadt walks firmware-supplied RSDT/XSDT entries and
+// previously dereferenced each entry's signature before any bound was known and
+// never validated a checksum.  A stale slot could point at a short object and
+// the 4-byte signature read then consumed whatever followed it; a corrupted
+// FADT was accepted as the wake-chain root.  Length first, then checksum, then
+// signature - the same order MadtX2Apic.c now uses.
+//
+STATIC
+BOOLEAN
+S3TableChecksumOk (
+  IN CONST UINT8  *Table,
+  IN UINTN         Len
+  )
+{
+  UINT8  Sum = 0;
+  UINTN  i;
+
+  for (i = 0; i < Len; i++) {
+    Sum = (UINT8)(Sum + Table[i]);
+  }
+  return (BOOLEAN)(Sum == 0);
+}
+
 STATIC
 UINT8 *
 S3FindFadt (
@@ -3408,10 +3546,19 @@ S3FindFadt (
   }
   //
   // A table shorter than its own header (or absurdly long) cannot be walked;
-  // the subtraction below would underflow into a huge Count.
+  // the subtraction below would underflow into a huge Count.  The walker must
+  // be the RSDT/XSDT this RSDP selected, and its checksum must cover the length
+  // we are about to trust.
   //
   SdtLength = *(UINT32 *)(Sdt + 4);
   if ((SdtLength < 36) || (SdtLength > 0x00100000)) {
+    return NULL;
+  }
+  if (!(((*(UINT32 *)Sdt == 0x54445352u) && (Size == 4)) ||   /* RSDT */
+        ((*(UINT32 *)Sdt == 0x54445358u) && (Size == 8))) ||  /* XSDT */
+      !S3TableChecksumOk (Sdt, SdtLength)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: SDT at %p is not a checksum-valid RSDT/XSDT\n", Sdt));
     return NULL;
   }
   Count = (SdtLength - 36) / Size;
@@ -3419,10 +3566,24 @@ S3FindFadt (
     Count = 128;
   }
   for (i = 0; i < Count; i++) {
-    UINT8 *T = (Size == 8)
-                 ? (UINT8 *)(UINTN)*(UINT64 *)(Sdt + 36 + i * 8)
-                 : (UINT8 *)(UINTN)*(UINT32 *)(Sdt + 36 + i * 4);
-    if ((T != NULL) && (*(UINT32 *)T == 0x50434146)) {   /* "FACP" */
+    UINT8   *T = (Size == 8)
+                   ? (UINT8 *)(UINTN)*(UINT64 *)(Sdt + 36 + i * 8)
+                   : (UINT8 *)(UINTN)*(UINT32 *)(Sdt + 36 + i * 4);
+    UINT32   Len;
+
+    if (T == NULL) {
+      continue;
+    }
+    Len = *(UINT32 *)(T + 4);
+    if ((Len < 36) || (Len > 0x00100000)) {
+      continue;
+    }
+    if (!S3TableChecksumOk (T, Len)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: table at %p has a bad checksum - skipped\n", T));
+      continue;
+    }
+    if (*(UINT32 *)T == 0x50434146) {   /* "FACP" */
       return T;
     }
   }

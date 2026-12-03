@@ -134,6 +134,33 @@ AcpiLogChecksum (
   }
 }
 
+/**
+  Sanity + checksum of an ACPI table pointer taken from the RSDT/XSDT.
+
+  v42 (audit H): the locate loop used to dereference every entry's signature
+  before any bound was known, and never checked the table's checksum.  A stale
+  XSDT slot pointing at a shorter object, or a table the firmware left
+  half-built, was then read past its end.  Length first, then the checksum, then
+  the signature.
+**/
+STATIC
+BOOLEAN
+AcpiTableSane (
+  IN CONST UINT8  *Table
+  )
+{
+  UINT32  Len;
+
+  if (Table == NULL) {
+    return FALSE;
+  }
+  Len = *(UINT32 *)(Table + 4);
+  if ((Len < ACPI_HDR_SIZE) || (Len > 0x00100000u)) {
+    return FALSE;
+  }
+  return (BOOLEAN)(AcpiChecksum (Table, Len) == Table[ACPI_HDR_CHECKSUM]);
+}
+
 STATIC
 UINT8 *
 MadtFindRsdp (
@@ -296,6 +323,19 @@ AcpiLocateTable (
             "to walk the RSDT/XSDT\n", (UINT64)*(UINT32 *)(Table + 4)));
     return NULL;
   }
+  //
+  // v42 (audit H): the walker itself must be a valid RSDT/XSDT: right
+  // signature, and a checksum that covers the length we just bounded.  The
+  // old code only bounded the length.
+  //
+  if (!AcpiTableSane (Table) ||
+      !(((*(UINT32 *)Table == 0x54445352u) && (Size == 4)) ||   /* RSDT */
+        ((*(UINT32 *)Table == 0x54445358u) && (Size == 8)))) {  /* XSDT */
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT locate: SDT at %p is not a checksum-valid "
+            "RSDT/XSDT - refusing to walk it\n", Table));
+    return NULL;
+  }
   Count = (*(UINT32 *)(Table + 4) - ACPI_HDR_SIZE) / Size;
   if (Count > 128) {
     Count = 128;
@@ -307,7 +347,10 @@ AcpiLocateTable (
     UINT8 *T = (Size == 8)
                  ? (UINT8 *)(UINTN)*(UINT64 *)(Table + Offset + i * 8)
                  : (UINT8 *)(UINTN)*(UINT32 *)(Table + Offset + i * 4);
-    if ((T != NULL) && (*(UINT32 *)T == Signature)) {
+    if (!AcpiTableSane (T)) {
+      continue;
+    }
+    if (*(UINT32 *)T == Signature) {
       *Sdt        = Table;
       *SlotOffset = Offset + i * Size;
       return T;
@@ -554,6 +597,18 @@ AcpiClaimPhysicalApic (
             (UINT64)Len));
     return;
   }
+  //
+  // v42 (audit H): never mutate a table whose own checksum does not validate.
+  // The write fixes the checksum afterwards, so a bad input checksum would be
+  // silently blessed and the OS would trust a table we could not read
+  // correctly in the first place.
+  //
+  if (AcpiChecksum (Fadt, Len) != Fadt[ACPI_HDR_CHECKSUM]) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] FADT checksum invalid (0x%02x) - refusing to patch the "
+            "APIC destination-mode flag\n", (UINT32)Fadt[ACPI_HDR_CHECKSUM]));
+    return;
+  }
   Flags = *(UINT32 *)(Fadt + FADT_FLAGS_OFF);
   if ((Flags & FADT_APIC_PHYSICAL) != 0) {
     DEBUG ((DEBUG_INFO,
@@ -669,6 +724,19 @@ Sse42HvMadtExposeX2Apic (
   DEBUG ((DEBUG_INFO, "[Sse42Hv] MADT found=%p len=0x%lx\n", Madt, (UINT64)OldLen));
   if (OldLen <= MADT_ENTRY_START || OldLen > 0x10000) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] MADT length 0x%lx is implausible\n", (UINT64)OldLen));
+    return EFI_DEVICE_ERROR;
+  }
+  //
+  // v42 (audit H): the rewrite copies this table entry-by-entry and republishes
+  // it with a freshly computed checksum.  If the source checksum is already
+  // wrong, the entry walk may be following a stale length; refuse to rewrite
+  // and leave the firmware table in place (the profile then stays xAPIC, which
+  // is safe) instead of laundering a broken table into a valid-looking one.
+  //
+  if (AcpiChecksum (Madt, OldLen) != Madt[ACPI_HDR_CHECKSUM]) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT checksum invalid (0x%02x) - refusing to rewrite "
+            "the table\n", (UINT32)Madt[ACPI_HDR_CHECKSUM]));
     return EFI_DEVICE_ERROR;
   }
   if (NewMadt != NULL) {
@@ -1165,13 +1233,169 @@ Sse42HvMadtVerify (
 }
 
 /**
+  Decode one MADT processor structure.
+
+  Both processor structure types are accepted:
+    type 0 "Processor Local APIC"  (8 bytes): APIC ID @3, flags @4 (bit 0
+                                              = Enabled);
+    type 9 "Processor Local x2APIC" (16 bytes): ACPI Processor UID @4,
+                                              x2APIC ID @8, flags @12 (bit 0
+                                              = Enabled).
+  The type-9 layout is fixed by ACPI 6.x Table 5.28.  Reading the UID (+4) as
+  the x2APIC ID targets the wrong CPU: the UID is a logical processor number
+  and has no architectural relation to the local APIC ID.  v42 (audit F) fixes
+  exactly that (the driver's own emitter writes UID @4 and x2APIC ID @8, so a
+  firmware that natively ships type-9 entries would have been INIT-SIPI'd at
+  the UID).
+
+  @param[in]  Entry      Pointer to the structure.
+  @param[in]  Remaining  Bytes available from Entry to the end of the MADT.
+  @param[out] ApicId     Receives the local APIC ID / x2APIC ID.
+  @param[out] Enabled    Receives the Enabled flag (bit 0 of the flags dword).
+
+  @retval TRUE   Entry is a well-formed type-0/type-9 processor structure.
+  @retval FALSE  Not a processor structure, or truncated.
+**/
+BOOLEAN
+Sse42HvMadtProcessorEntry (
+  IN  CONST UINT8  *Entry,
+  IN  UINTN         Remaining,
+  OUT UINT32       *ApicId,
+  OUT BOOLEAN      *Enabled
+  )
+{
+  UINT8  Type;
+  UINT8  Len;
+
+  if ((Entry == NULL) || (Remaining < 2) || (ApicId == NULL) || (Enabled == NULL)) {
+    return FALSE;
+  }
+  Type = Entry[0];
+  Len  = Entry[1];
+  if ((Len < 2) || ((UINTN)Len > Remaining)) {
+    return FALSE;
+  }
+
+  if (Type == MADT_TYPE_LAPIC) {
+    if (Len < MADT_LAPIC_LEN) {
+      return FALSE;
+    }
+    *ApicId  = Entry[3];
+    *Enabled = (BOOLEAN)((Entry[4] & 0x01) != 0);
+    return TRUE;
+  }
+  if (Type == MADT_TYPE_LX2APIC) {
+    if (Len < MADT_LX2APIC_LEN) {
+      return FALSE;
+    }
+    *ApicId  = *(UINT32 *)(Entry + 8);       // x2APIC ID
+    *Enabled = (BOOLEAN)((*(UINT32 *)(Entry + 12) & 0x01) != 0);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  v42 (audit F) KAT: synthetic type-0 and type-9 processor records.
+
+  The type-9 UID and x2APIC ID are deliberately different (7 vs 0x22) so the
+  pre-fix "+4" read returns 7 and fails the expected 0x22.  A second record
+  swaps them so a future "fix" that simply adds 8 to the *other* field is
+  caught too.  Also checks the flags dword at +12 (disabled) and a truncated
+  record.
+
+  @retval TRUE  every synthetic record decoded per ACPI 6.x.
+**/
+BOOLEAN
+Sse42HvMadtEntrySelfTest (
+  VOID
+  )
+{
+  //
+  // type 0: type,len,ACPI id @2, APIC id @3, flags @4.
+  //
+  STATIC CONST UINT8  Type0[8]  = { 0, 8, 0x11, 0x03, 0x01, 0x00, 0x00, 0x00 };
+  STATIC CONST UINT8  Type0d[8] = { 0, 8, 0x11, 0x03, 0x00, 0x00, 0x00, 0x00 };
+  //
+  // type 9: type,len,reserved(2), UID @4, x2APIC id @8, flags @12.
+  //
+  STATIC CONST UINT8  Type9[16] = {
+    9, 16, 0, 0,   7, 0, 0, 0,   0x22, 0, 0, 0,   1, 0, 0, 0
+  };
+  STATIC CONST UINT8  Type9s[16] = {
+    9, 16, 0, 0,   0x22, 0, 0, 0,   7, 0, 0, 0,   1, 0, 0, 0
+  };
+  STATIC CONST UINT8  Type9d[16] = {
+    9, 16, 0, 0,   7, 0, 0, 0,   0x22, 0, 0, 0,   0, 0, 0, 0
+  };
+  UINT32   ApicId;
+  BOOLEAN  Enabled;
+
+  ApicId  = 0;
+  Enabled = FALSE;
+  if (!Sse42HvMadtProcessorEntry (Type0, sizeof (Type0), &ApicId, &Enabled) ||
+      (ApicId != 3) || !Enabled) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL MADT_TYPE0 id=%u en=%u\n",
+            ApicId, (UINT32)Enabled));
+    return FALSE;
+  }
+  ApicId  = 0;
+  Enabled = TRUE;
+  if (!Sse42HvMadtProcessorEntry (Type0d, sizeof (Type0d), &ApicId, &Enabled) ||
+      Enabled) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL MADT_TYPE0_DISABLED en=%u\n",
+            (UINT32)Enabled));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO, "[KAT] PASS MADT_TYPE0\n"));
+
+  ApicId  = 0;
+  Enabled = FALSE;
+  if (!Sse42HvMadtProcessorEntry (Type9, sizeof (Type9), &ApicId, &Enabled) ||
+      (ApicId != 0x22) || !Enabled) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] FAIL MADT_TYPE9_X2APIC_ID id=0x%x en=%u (expected 0x22; 7 "
+            "means the UID at +4 was used)\n", ApicId, (UINT32)Enabled));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO, "[KAT] PASS MADT_TYPE9_X2APIC_ID (+8)\n"));
+
+  ApicId  = 0;
+  Enabled = FALSE;
+  if (!Sse42HvMadtProcessorEntry (Type9s, sizeof (Type9s), &ApicId, &Enabled) ||
+      (ApicId != 7) || !Enabled) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] FAIL MADT_TYPE9_SWAPPED id=0x%x\n", ApicId));
+    return FALSE;
+  }
+  ApicId  = 0;
+  Enabled = TRUE;
+  if (!Sse42HvMadtProcessorEntry (Type9d, sizeof (Type9d), &ApicId, &Enabled) ||
+      Enabled) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] FAIL MADT_TYPE9_DISABLED en=%u\n", (UINT32)Enabled));
+    return FALSE;
+  }
+  ApicId  = 0;
+  Enabled = FALSE;
+  if (Sse42HvMadtProcessorEntry (Type9, 8, &ApicId, &Enabled)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL MADT_TYPE9_TRUNCATED accepted\n"));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[KAT] PASS MADT_TYPE9_FLAGS_TRUNCATION (flags@+12, truncation)\n"));
+  return TRUE;
+}
+
+/**
   Enumerate the platform's processors from the firmware's MADT.
 
   Both processor structure types are accepted: type 0 "Processor Local APIC"
   (8 bytes, APIC ID at +3, flags at +4) and type 9 "Processor Local x2APIC"
-  (16 bytes, 32-bit x2APIC ID at +4).  A type-0 entry whose Enabled flag
-  (bit 0) is clear is skipped: firmware that explicitly disables a CPU in the
-  MADT does not want it started.
+  (16 bytes, UID at +4, x2APIC ID at +8, flags at +12).  A type-0 entry whose
+  Enabled flag (bit 0) is clear is skipped: firmware that explicitly disables a
+  CPU in the MADT does not want it started.  A disabled type-9 entry is skipped
+  on the same rule.
 
   This must run BEFORE Sse42HvMadtExposeX2Apic rewrites the table, and is
   independent of EFI_MP_SERVICES: it is how the driver learns that a CPU
@@ -1218,7 +1442,6 @@ Sse42HvMadtListProcessors (
 
   Src = MADT_ENTRY_START;
   while (Src + 2 <= Len && Count < MaxIds) {
-    UINT8   Type = Madt[Src];
     UINTN   E    = Madt[Src + 1];
     UINT32  ApicId;
     BOOLEAN Enabled = TRUE;
@@ -1226,15 +1449,12 @@ Sse42HvMadtListProcessors (
     if (E < 2 || Src + E > Len) {
       break;
     }
-    ApicId = 0xFFFFFFFFu;
-    if (Type == MADT_TYPE_LAPIC && E >= MADT_LAPIC_LEN) {
-      ApicId  = Madt[Src + 3];
-      Enabled = (BOOLEAN)((Madt[Src + 4] & 1) != 0);
-    } else if (Type == MADT_TYPE_LX2APIC && E >= MADT_LX2APIC_LEN) {
-      ApicId = *(UINT32 *)(Madt + Src + 4);
+    if (!Sse42HvMadtProcessorEntry (Madt + Src, Len - Src, &ApicId, &Enabled)) {
+      Src += E;
+      continue;
     }
     Src += E;
-    if (ApicId == 0xFFFFFFFFu || !Enabled) {
+    if (!Enabled) {
       continue;
     }
     for (i = 0; i < Count; i++) {

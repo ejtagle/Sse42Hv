@@ -1720,6 +1720,7 @@ HandleMsrWrite (
       BOOLEAN     OwnSipi  = FALSE;
       BOOLEAN     AllParked = TRUE;
       BOOLEAN     AllOwned = TRUE;
+      BOOLEAN     AllSipiClaimed = TRUE;
       UINTN       Targets  = 0;
       UINTN       Ap;
       EFI_STATUS  IpiStatus;
@@ -1898,6 +1899,25 @@ HandleMsrWrite (
                       "published before the claim)\n",
                       (UINT64)Ap, (UINT32)Vector));
             }
+            if (PrevState == 0) {
+              //
+              // v42 (SIPI sender race, audit P3): state 0 means no INIT was
+              // recorded for this target.  That is exactly a single-SIPI OS (or
+              // a SIPI to a CPU this driver parked in WAIT_FOR_SIPI without
+              // seeing an INIT first).  There is no sender-side kick in this
+              // case - the CAS above only claims 1 -> 2 - so the physical ICR
+              // write MUST go through: a SIPI delivered to a guest in the
+              // WAIT_FOR_SIPI activity state is architectural exit reason 4 and
+              // HandleSipi starts it.  Suppressing the write here (the old
+              // behaviour, because the target was "owned") lost the CPU: the
+              // guest's only wake-up signal was dropped and no kick replaced it.
+              //
+              AllSipiClaimed = FALSE;
+              DEBUG ((DEBUG_INFO,
+                      "[Sse42Hv] AP %lu: SIPI 0x%02x with no recorded INIT "
+                      "(state 0) - the physical ICR write is forwarded instead "
+                      "of suppressed\n", (UINT64)Ap, (UINT32)Vector));
+            }
             //
             // Kick on the claiming SIPI and again on the duplicate one while
             // the AP has not launched yet.  The duplicate is architecturally a
@@ -1959,7 +1979,7 @@ HandleMsrWrite (
       // target the interrupt the guest explicitly asked for.  The owned APs are
       // still woken by the kicks above.
       //
-      if (Delivery == 6 && Targets != 0 && AllOwned) {
+      if (Delivery == 6 && Targets != 0 && AllOwned && AllSipiClaimed) {
         OwnSipi = TRUE;
       }
 

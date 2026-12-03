@@ -4839,6 +4839,51 @@ KatSse41PextrwC5Mem (
 }
 
 //
+// v42 (audit E): every SSE4.1 table encoding is 66-prefixed (mandatory
+// prefix).  The bare 0F 38 / 0F 3A form is UNASSIGNED and must #UD; the old
+// execution path matched map+opcode only, so `0F 38 29 C1` (PCMPEQQ without
+// 66) was silently executed as if prefixed.  EmuSse41Matches already rejected
+// it, but that classifier is only the CR0/CR4 gate - EmuSse41 is the executor.
+// An unassigned encoding surfaces as EFI_UNSUPPORTED from the dispatcher (the
+// #UD exit path converts that to the guest's #UD); EMULATOR_STATUS_UD is the
+// separate architectural-guard fault.
+//
+STATIC CONST UINT8  mKatInsn_NO66_PCMPEQQ[] = { 0x0F, 0x38, 0x29, 0xC1 };
+
+STATIC
+VOID
+KatSse41No66Ud (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  //
+  // Set the XMM control state so a *different* #UD reason (CR0.EM /
+  // CR4.OSFXSR) cannot mask the mandatory-prefix decision.
+  //
+  EmulatorSetTestMxcsr (0x1F80);
+  EmulatorSetTestControlState (0, CR4_OSFXSR | BIT10);
+  Status = EmulatorEmulateStream (mKatInsn_NO66_PCMPEQQ,
+                                  sizeof (mKatInsn_NO66_PCMPEQQ));
+  EmulatorClearTestControlState ();
+  EmulatorClearTestMxcsr ();
+  if (Status != EFI_UNSUPPORTED) {
+    KAT_FAIL (SSE41_NO_66_UD,
+              "status=%r expected EFI_UNSUPPORTED (bare 0F 38 is unassigned; "
+              "the dispatcher turns UNSUPPORTED into #UD)", Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (SSE41_NO_66_UD,
+              "rip=0x%lx advanced but #UD must not", gGuestCurrent->OrigRip);
+    return;
+  }
+  KAT_PASS (SSE41_NO_66_UD);
+}
+
+//
 // An unmasked SIMD floating-point exception must fault with #XM, leave the
 // destination unmodified, and still set the MXCSR flag bit.
 //
@@ -5313,6 +5358,7 @@ EmulatorKAT (
   KatSse41AlignBlendps ();
   KatSse41AlignPmovsxbw ();
   KatSse41PextrwC5Mem ();
+  KatSse41No66Ud ();
   KatSse41FpXm ();
   KatSse41PinsrqPextrq ();
   KatVmxPdptPredicate ();

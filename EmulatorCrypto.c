@@ -669,11 +669,19 @@ Sha256Update (
     }
     CopyMem (Ctx->Buf + Ctx->BufLen, Data, Take);
     Ctx->BufLen += Take;
+    //
+    // v42 (audit D): count the *message* bits consumed, including the bytes
+    // still sitting in Buf.  The old code only added 512 per compressed block
+    // and then Final added a fixed 448 bits for the padding bytes, so every
+    // digest except the accidental len%64==56 case encoded the padding length
+    // instead of the message length and was not SHA-256 (SHA256("abc") did not
+    // match the NIST value).  Final now uses this counter unchanged.
+    //
+    Ctx->BitLen += (UINT64)Take * 8;
     Data        += Take;
     Len         -= Take;
     if (Ctx->BufLen == 64) {
       Sha256Block (Ctx, Ctx->Buf);
-      Ctx->BitLen += 512;
       Ctx->BufLen = 0;
     }
   }
@@ -699,7 +707,13 @@ Sha256Final (
   while (Ctx->BufLen < 56) {
     Ctx->Buf[Ctx->BufLen++] = 0;
   }
-  Ctx->BitLen += (UINT64)Ctx->BufLen * 8;
+  //
+  // v42 (audit D): the length field is the message length accumulated by
+  // Sha256Update.  It must NOT be recomputed from BufLen: BufLen is 56 here in
+  // every case (or 0 after the extra padding block), so the old expression
+  // always encoded 448 bits.  The BufLen > 56 branch correctly compresses the
+  // extra block; it no longer needs a compensating 512-bit add either.
+  //
   for (i = 0; i < 8; ++i) {
     Ctx->Buf[56 + i] = (UINT8)(Ctx->BitLen >> ((7 - i) * 8));
   }
@@ -1031,6 +1045,17 @@ PrngInit (
   }
   mDrbg.ReseedCounter = 1;
   mDrbg.Initialised = TRUE;
+  //
+  // v42 (audit N9-adjacent DRBG copy): every global the VM-exit path reads has
+  // to exist in the relocated image copy, and mDrbg did not.  The copy's
+  // Initialised flag therefore stayed FALSE, so the first post-ExitBootServices
+  // RDRAND taken in VMX root re-instantiated the DRBG from the weak
+  // TSC/monotonic fallback (LocateProtocol/GetRNG are unreachable after EBS by
+  // design).  Publish the seeded state once, before the launch, so the exit
+  // path continues this stream instead of re-seeding.  The copies then advance
+  // independently, which is harmless: only the exit copy is used after EBS.
+  //
+  VmxHostSyncScalar (&mDrbg, sizeof (mDrbg));
 }
 
 //
@@ -1313,6 +1338,355 @@ EmuMovbe (
     }
   }
   return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// v42 (audit D): known-answer tests for the two algorithms whose correctness
+// cannot be observed from a normal boot - SHA-256 (only visible through the
+// DRBG's output distribution) and the AES round sequence (only visible through
+// a corrupt BitLocker/boot-manager data path).
+//
+// The oracle for these vectors is independent of this file:  the SHA-256
+// digests were produced by Python hashlib (OpenSSL) for the FIPS 180-4 /
+// NIST CAVP short-message lengths plus the two published FIPS 180-4 examples
+// and the 10^6-byte vector; the AES round keys and ciphertext are the ones
+// published in FIPS-197 Appendix A.1/B/C.1 and were re-derived with a
+// from-the-standard Python model (S-box generated from the GF(2^8) inverse and
+// affine transform, not copied from this code).  The old SHA-256 failed every
+// non-len%64==56 vector; the AES single-op KATs in EmulatorKAT.c were already
+// independently reproduced (see the v42 report).
+// ===========================================================================
+
+STATIC CONST UINT8  mShaKatEmpty[32] = {
+  0xE3,0xB0,0xC4,0x42,0x98,0xFC,0x1C,0x14,
+  0x9A,0xFB,0xF4,0xC8,0x99,0x6F,0xB9,0x24,
+  0x27,0xAE,0x41,0xE4,0x64,0x9B,0x93,0x4C,
+  0xA4,0x95,0x99,0x1B,0x78,0x52,0xB8,0x55,
+};
+STATIC CONST UINT8  mShaKatBd[32] = {
+  0x68,0x32,0x57,0x20,0xAA,0xBD,0x7C,0x82,
+  0xF3,0x0F,0x55,0x4B,0x31,0x3D,0x05,0x70,
+  0xC9,0x5A,0xCC,0xBB,0x7D,0xC4,0xB5,0xAA,
+  0xE1,0x12,0x04,0xC0,0x8F,0xFE,0x73,0x2B,
+};
+STATIC CONST UINT8  mShaKatAbc[32] = {
+  0xBA,0x78,0x16,0xBF,0x8F,0x01,0xCF,0xEA,
+  0x41,0x41,0x40,0xDE,0x5D,0xAE,0x22,0x23,
+  0xB0,0x03,0x61,0xA3,0x96,0x17,0x7A,0x9C,
+  0xB4,0x10,0xFF,0x61,0xF2,0x00,0x15,0xAD,
+};
+STATIC CONST UINT8  mShaKatFips448[32] = {
+  0x24,0x8D,0x6A,0x61,0xD2,0x06,0x38,0xB8,
+  0xE5,0xC0,0x26,0x93,0x0C,0x3E,0x60,0x39,
+  0xA3,0x3C,0xE4,0x59,0x64,0xFF,0x21,0x67,
+  0xF6,0xEC,0xED,0xD4,0x19,0xDB,0x06,0xC1,
+};
+STATIC CONST UINT8  mShaKatFips896[32] = {
+  0xCF,0x5B,0x16,0xA7,0x78,0xAF,0x83,0x80,
+  0x03,0x6C,0xE5,0x9E,0x7B,0x04,0x92,0x37,
+  0x0B,0x24,0x9B,0x11,0xE8,0xF0,0x7A,0x51,
+  0xAF,0xAC,0x45,0x03,0x7A,0xFE,0xE9,0xD1,
+};
+STATIC CONST UINT8  mShaKatBall55[32] = {
+  0x9F,0x43,0x90,0xF8,0xD3,0x0C,0x2D,0xD9,
+  0x2E,0xC9,0xF0,0x95,0xB6,0x5E,0x2B,0x9A,
+  0xE9,0xB0,0xA9,0x25,0xA5,0x25,0x8E,0x24,
+  0x1C,0x9F,0x1E,0x91,0x0F,0x73,0x43,0x18,
+};
+STATIC CONST UINT8  mShaKatBall56[32] = {
+  0xB3,0x54,0x39,0xA4,0xAC,0x6F,0x09,0x48,
+  0xB6,0xD6,0xF9,0xE3,0xC6,0xAF,0x0F,0x5F,
+  0x59,0x0C,0xE2,0x0F,0x1B,0xDE,0x70,0x90,
+  0xEF,0x79,0x70,0x68,0x6E,0xC6,0x73,0x8A,
+};
+STATIC CONST UINT8  mShaKatBall57[32] = {
+  0xF1,0x3B,0x2D,0x72,0x46,0x59,0xEB,0x3B,
+  0xF4,0x7F,0x2D,0xD6,0xAF,0x1A,0xCC,0xC8,
+  0x7B,0x81,0xF0,0x9F,0x59,0xF2,0xB7,0x5E,
+  0x5C,0x0B,0xED,0x65,0x89,0xDF,0xE8,0xC6,
+};
+STATIC CONST UINT8  mShaKatBall63[32] = {
+  0x7D,0x3E,0x74,0xA0,0x5D,0x7D,0xB1,0x5B,
+  0xCE,0x4A,0xD9,0xEC,0x06,0x58,0xEA,0x98,
+  0xE3,0xF0,0x6E,0xEE,0xCF,0x16,0xB4,0xC6,
+  0xFF,0xF2,0xDA,0x45,0x7D,0xDC,0x2F,0x34,
+};
+STATIC CONST UINT8  mShaKatBall64[32] = {
+  0xFF,0xE0,0x54,0xFE,0x7A,0xE0,0xCB,0x6D,
+  0xC6,0x5C,0x3A,0xF9,0xB6,0x1D,0x52,0x09,
+  0xF4,0x39,0x85,0x1D,0xB4,0x3D,0x0B,0xA5,
+  0x99,0x73,0x37,0xDF,0x15,0x46,0x68,0xEB,
+};
+STATIC CONST UINT8  mShaKatBall65[32] = {
+  0x63,0x53,0x61,0xC4,0x8B,0xB9,0xEA,0xB1,
+  0x41,0x98,0xE7,0x6E,0xA8,0xAB,0x7F,0x1A,
+  0x41,0x68,0x5D,0x6A,0xD6,0x2A,0xA9,0x14,
+  0x6D,0x30,0x1D,0x4F,0x17,0xEB,0x0A,0xE0,
+};
+STATIC CONST UINT8  mShaKatBall128[32] = {
+  0x68,0x36,0xCF,0x13,0xBA,0xC4,0x00,0xE9,
+  0x10,0x50,0x71,0xCD,0x6A,0xF4,0x70,0x84,
+  0xDF,0xAC,0xAD,0x4E,0x5E,0x30,0x2C,0x94,
+  0xBF,0xED,0x24,0xE0,0x13,0xAF,0xB7,0x3E,
+};
+STATIC CONST UINT8  mShaKatMillion[32] = {
+  0xCD,0xC7,0x6E,0x5C,0x99,0x14,0xFB,0x92,
+  0x81,0xA1,0xC7,0xE2,0x84,0xD7,0x3E,0x67,
+  0xF1,0x80,0x9A,0x48,0xA4,0x97,0x20,0x0E,
+  0x04,0x6D,0x39,0xCC,0xC7,0x11,0x2C,0xD0,
+};
+
+//
+// FIPS-197 Appendix A.1 round keys for key 000102...0f.
+//
+STATIC CONST UINT8  mFips197Rk[11][16] = {
+  { 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F },
+  { 0xD6,0xAA,0x74,0xFD,0xD2,0xAF,0x72,0xFA,0xDA,0xA6,0x78,0xF1,0xD6,0xAB,0x76,0xFE },
+  { 0xB6,0x92,0xCF,0x0B,0x64,0x3D,0xBD,0xF1,0xBE,0x9B,0xC5,0x00,0x68,0x30,0xB3,0xFE },
+  { 0xB6,0xFF,0x74,0x4E,0xD2,0xC2,0xC9,0xBF,0x6C,0x59,0x0C,0xBF,0x04,0x69,0xBF,0x41 },
+  { 0x47,0xF7,0xF7,0xBC,0x95,0x35,0x3E,0x03,0xF9,0x6C,0x32,0xBC,0xFD,0x05,0x8D,0xFD },
+  { 0x3C,0xAA,0xA3,0xE8,0xA9,0x9F,0x9D,0xEB,0x50,0xF3,0xAF,0x57,0xAD,0xF6,0x22,0xAA },
+  { 0x5E,0x39,0x0F,0x7D,0xF7,0xA6,0x92,0x96,0xA7,0x55,0x3D,0xC1,0x0A,0xA3,0x1F,0x6B },
+  { 0x14,0xF9,0x70,0x1A,0xE3,0x5F,0xE2,0x8C,0x44,0x0A,0xDF,0x4D,0x4E,0xA9,0xC0,0x26 },
+  { 0x47,0x43,0x87,0x35,0xA4,0x1C,0x65,0xB9,0xE0,0x16,0xBA,0xF4,0xAE,0xBF,0x7A,0xD2 },
+  { 0x54,0x99,0x32,0xD1,0xF0,0x85,0x57,0x68,0x10,0x93,0xED,0x9C,0xBE,0x2C,0x97,0x4E },
+  { 0x13,0x11,0x1D,0x7F,0xE3,0x94,0x4A,0x17,0xF3,0x07,0xA7,0x8B,0x4D,0x2B,0x30,0xC5 },
+};
+
+STATIC CONST UINT8  mFips197Plain[16] = {
+  0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+  0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,
+};
+
+STATIC CONST UINT8  mFips197Cipher[16] = {
+  0x69,0xC4,0xE0,0xD8,0x6A,0x7B,0x04,0x30,
+  0xD8,0xCD,0xB7,0x80,0x70,0xB4,0xC5,0x5A,
+};
+
+//
+// AESKEYGENASSIST(2b7e1516...09cf4f3c, imm8=1), derived from the FIPS-197
+// Appendix A.1 key: SubWord(w1) in lane 1 and RotWord(SubWord(w3))^rcon in
+// lane 3, with the two zero lanes the SDM pseudocode specifies.
+//
+STATIC CONST UINT8  mAesKeygenFips[16] = {
+  0x00,0x00,0x00,0x00,0x34,0xE4,0xB5,0x24,
+  0x00,0x00,0x00,0x00,0x8B,0x84,0xEB,0x01,
+};
+
+STATIC CONST UINT8  mAesKeygenInput[16] = {
+  0x2B,0x7E,0x15,0x16,0x28,0xAE,0xD2,0xA6,
+  0xAB,0xF7,0x15,0x88,0x09,0xCF,0x4F,0x3C,
+};
+
+STATIC
+EFI_STATUS
+AesKatOp (
+  IN UINT8  Map,
+  IN UINT8  Opcode,
+  IN UINT8  Imm
+  )
+{
+  X86_DECODED_INSN  In;
+
+  ZeroMem (&In, sizeof (In));
+  In.Legacy.Has66 = TRUE;
+  In.HasModRm     = TRUE;
+  In.Map          = Map;
+  In.Opcode       = Opcode;
+  In.Mod          = 3;
+  In.Reg          = 0;          // xmm0 = destination / state
+  In.Rm           = 1;          // xmm1 = round key / source
+  In.Imm          = Imm;
+  In.ImmSize      = 1;
+  return EmuAes (&In);
+}
+
+STATIC
+BOOLEAN
+ShaKatRun (
+  IN CONST UINT8  *Msg,
+  IN UINTN         Len,
+  IN CONST UINT8  *Expected
+  )
+{
+  SHA256_CTX  C;
+  UINT8       Digest[32];
+
+  Sha256Init (&C);
+  if (Len != 0) {
+    Sha256Update (&C, Msg, Len);
+  }
+  Sha256Final (&C, Digest);
+  return (BOOLEAN)(CompareMem (Digest, Expected, 32) == 0);
+}
+
+/**
+  Run the SHA-256 and AES FIPS-197 known-answer tests.
+
+  @retval EFI_SUCCESS      every vector matched.
+  @retval EFI_DEVICE_ERROR at least one vector did not.
+**/
+EFI_STATUS
+EmuCryptoKnownAnswerTest (
+  VOID
+  )
+{
+  UINTN   Fails = 0;
+  UINTN   i;
+  UINT8   Buf[1000];
+  UINT8   State[16];
+  UINT8   Got[16];
+  UINT8   Bd;
+  EFI_STATUS  Status;
+
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->OrigRip = 0x1000;
+
+  //
+  // FIPS 180-4 examples and the NIST CAVP short-message lengths that exercise
+  // every padding branch: 55 (0x80 lands at 55), 56 (the >56 extra-block
+  // branch), 57, 63, 64 (exact block) and 65.
+  //
+  SetMem (Buf, sizeof (Buf), 'a');
+  Bd = 0xBD;
+  if (!ShaKatRun (NULL, 0, mShaKatEmpty)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_empty\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_empty\n")); }
+  if (!ShaKatRun (&Bd, 1, mShaKatBd)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_bd\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_bd\n")); }
+  if (!ShaKatRun ((CONST UINT8 *)"abc", 3, mShaKatAbc)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_abc\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_abc\n")); }
+  if (!ShaKatRun ((CONST UINT8 *)"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                  56, mShaKatFips448)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_fips448\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_fips448\n")); }
+  if (!ShaKatRun ((CONST UINT8 *)
+                  "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn"
+                  "hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                  112, mShaKatFips896)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_fips896\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_fips896\n")); }
+  if (!ShaKatRun (Buf, 55, mShaKatBall55)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_len55\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_len55\n")); }
+  if (!ShaKatRun (Buf, 56, mShaKatBall56)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_len56\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_len56\n")); }
+  if (!ShaKatRun (Buf, 57, mShaKatBall57)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_len57\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_len57\n")); }
+  if (!ShaKatRun (Buf, 63, mShaKatBall63)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_len63\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_len63\n")); }
+  if (!ShaKatRun (Buf, 64, mShaKatBall64)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_len64\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_len64\n")); }
+  if (!ShaKatRun (Buf, 65, mShaKatBall65)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_len65\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_len65\n")); }
+  if (!ShaKatRun (Buf, 128, mShaKatBall128)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_len128\n")); Fails++;
+  } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_len128\n")); }
+  {
+    SHA256_CTX  C;
+    UINT8       Digest[32];
+
+    Sha256Init (&C);
+    for (i = 0; i < 1000; i++) {
+      Sha256Update (&C, Buf, sizeof (Buf));
+    }
+    Sha256Final (&C, Digest);
+    if (CompareMem (Digest, mShaKatMillion, 32) != 0) {
+      DEBUG ((DEBUG_ERROR, "[KAT] FAIL SHA256_million_a\n")); Fails++;
+    } else { DEBUG ((DEBUG_INFO, "[KAT] PASS SHA256_million_a\n")); }
+  }
+
+  //
+  // FIPS-197 C.1: AES-128 encrypt of 00112233..ff under key 000102..0f.
+  // The 11 round keys are the published Appendix A.1 values, so this pins the
+  // data path (9 AESENC + 1 AESENCLAST) against the standard, not against this
+  // file's own model.
+  //
+  CopyMem (State, mFips197Plain, 16);
+  for (i = 0; i < 16; i++) {
+    State[i] ^= mFips197Rk[0][i];
+  }
+  for (i = 1; i <= 9; i++) {
+    X86SetXmm (0, State);
+    X86SetXmm (1, mFips197Rk[i]);
+    Status = AesKatOp (3, 0xDC, 0);           // AESENC
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "[KAT] FAIL AES128_FIPS197 round %lu status=%r\n",
+              (UINT64)i, Status));
+      Fails++;
+      break;
+    }
+    X86GetXmm (0, State);
+  }
+  if (i > 9) {
+    X86SetXmm (0, State);
+    X86SetXmm (1, mFips197Rk[10]);
+    Status = AesKatOp (3, 0xDD, 0);           // AESENCLAST
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "[KAT] FAIL AES128_FIPS197 last round status=%r\n", Status));
+      Fails++;
+    } else {
+      X86GetXmm (0, Got);
+      if (CompareMem (Got, mFips197Cipher, 16) != 0) {
+        DEBUG ((DEBUG_ERROR, "[KAT] FAIL AES128_FIPS197 ciphertext\n")); Fails++;
+      } else { DEBUG ((DEBUG_INFO, "[KAT] PASS AES128_FIPS197\n")); }
+    }
+  }
+
+  //
+  // AESKEYGENASSIST against the same published key schedule (Appendix A.1):
+  // the instruction's lane-1/lane-3 output for rcon=1.
+  //
+  X86SetXmm (0, mAesKeygenInput);
+  Status = AesKatOp (4, 0xDF, 1);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "[KAT] FAIL AESKEYGENASSIST_FIPS197 status=%r\n", Status));
+    Fails++;
+  } else {
+    X86GetXmm (0, Got);
+    if (CompareMem (Got, mAesKeygenFips, 16) != 0) {
+      DEBUG ((DEBUG_ERROR, "[KAT] FAIL AESKEYGENASSIST_FIPS197 lanes\n")); Fails++;
+    } else { DEBUG ((DEBUG_INFO, "[KAT] PASS AESKEYGENASSIST_FIPS197\n")); }
+  }
+
+  if (Fails != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] crypto known-answer tests: %lu FAILURE(S)\n", (UINT64)Fails));
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+// ===========================================================================
+// v42 (DRBG image-copy publish).  The DRBG is the only global the exit path
+// reads that was not published into the relocated image: the copy started with
+// Initialised=FALSE and re-seeded itself from the weak TSC/monotonic fallback,
+// because LocateProtocol/GetRNG are unreachable after ExitBootServices by
+// design.  Seeding has to happen after VmxHostPrepare (the copy must exist), so
+// DxeMain calls this right after that preparation and before the root-mode
+// window; the firmware RNG protocol is still available there.
+// ===========================================================================
+VOID
+EmulatorCryptoPublishDrbg (
+  VOID
+  )
+{
+  if (!mDrbg.Initialised) {
+    PrngInit ();
+  }
+  VmxHostSyncScalar (&mDrbg, sizeof (mDrbg));
+  DEBUG ((DEBUG_INFO,
+          "[RNG] DRBG state published to the relocated image (initialised=%u, "
+          "reseed=%lu)\n",
+          (UINT32)(mDrbg.Initialised ? 1 : 0),
+          (UINT64)mDrbg.ReseedCounter));
 }
 
 // ===========================================================================

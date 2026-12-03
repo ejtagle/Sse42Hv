@@ -313,6 +313,128 @@ VmxHostBuildIdentityPageTables (
   }
 
   //
+  // v42 (audit P3-1): classify the identity map from the firmware memory map
+  // instead of assuming "WB everywhere below 0xE0000000".  On real G41-class
+  // firmware the top of low RAM (TOLUD) is typically 0xC0000000-0xE0000000 and
+  // PCI BARs sit in the hole just below it; a WB mapping of a device aperture is
+  // undefined on real silicon (bus errors / machine check).  Bochs does not
+  // model that, which is why the rigs stayed green.  Every EfiMemoryMappedIO /
+  // EfiMemoryMappedIOPortSpace range from the DXE map is now marked UC
+  // (PWT|PCD on its 2 MiB PDEs).  The [0xE0000000, 4 GiB) window below keeps
+  // its unconditional UC marking (local APIC, LPC, IO-APIC).
+  //
+  {
+    UINTN                  MapSize   = 0;
+    UINTN                  MapKey    = 0;
+    UINTN                  DescSize  = 0;
+    UINT32                 DescVer   = 0;
+    EFI_MEMORY_DESCRIPTOR *Map       = NULL;
+    EFI_MEMORY_DESCRIPTOR *Desc;
+    EFI_STATUS             MapStatus;
+    UINTN                  DescCount;
+    UINTN                  RangeCount = 0;
+
+    MapStatus = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
+    if ((MapStatus == EFI_BUFFER_TOO_SMALL) && (MapSize != 0) && (DescSize != 0)) {
+      MapSize += 2 * DescSize;
+      Map = AllocatePool (MapSize);
+      if (Map != NULL) {
+        MapStatus = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSize, &DescVer);
+        if (!EFI_ERROR (MapStatus)) {
+          DescCount = MapSize / DescSize;
+          for (Desc = Map; DescCount-- > 0;
+               Desc = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Desc + DescSize)) {
+            UINT64  Base;
+            UINT64  End;
+            UINT64  Pde;
+
+            if ((Desc->Type != EfiMemoryMappedIO) &&
+                (Desc->Type != EfiMemoryMappedIOPortSpace)) {
+              continue;
+            }
+            Base = Desc->PhysicalStart;
+            End  = Base + Desc->NumberOfPages * SIZE_4KB;
+            if (Base >= 0x100000000ULL) {
+              continue;                       // not mapped by the PDPT32 path
+            }
+            if (End > 0x100000000ULL) {
+              End = 0x100000000ULL;
+            }
+            for (Pde = Base & ~(UINT64)(SIZE_2MB - 1); Pde < End; Pde += SIZE_2MB) {
+              UINTN    PdIndex  = (UINTN)(Pde >> 30);
+              UINTN    PdeIndex = (UINTN)((Pde >> 21) & 0x1FF);
+              UINT64  *Pd;
+
+              if (PdIndex >= 4) {
+                break;
+              }
+              Pd = (UINT64 *)(UINTN)(Pdpt[PdIndex] & ~(UINT64)0xFFF);
+              Pd[PdeIndex] |= BIT3 | BIT4;    // PWT|PCD -> PAT index 3 = UC
+            }
+            RangeCount++;
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] VmxHost: MMIO range 0x%lx..0x%lx type=%u -> UC\n",
+                    Base, End, (UINT32)Desc->Type));
+          }
+        }
+        FreePool (Map);
+      }
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] VmxHost: %lu MMIO range(s) marked UC from the firmware "
+            "memory map\n", (UINT64)RangeCount));
+  }
+
+  //
+  // v42 (audit N9): the identity map grants U/S=1 below 4 GiB because a VM86
+  // guest runs at CPL3 and legacy PAE PDPTEs cannot carry U/S (the permission
+  // must come from the PDE).  That also made the hypervisor's own image and
+  // VMX arena user-writable from any CPL3 VM86 guest.  The in-tree acceptance
+  // argument said the only VM86 code is firmware thunks, but the S3 wake path
+  // runs the OS-supplied FACS vector in the same environment, so the argument
+  // did not cover it.  Clear U/S on exactly the two host ranges; the exit path
+  // and every other CPL0 consumer still reach them, CPL3 does not.
+  //
+  {
+    UINT64  Ranges[2][2];
+    UINTN   r;
+    UINT64  Base;
+    UINT64  End;
+
+    Ranges[0][0] = (UINT64)mRelocatedImageBase;
+    Ranges[0][1] = (UINT64)mRelocatedImageBase + mRelocatedImageSize;
+    Ranges[1][0] = (UINT64)mHostArenaBase;
+    Ranges[1][1] = (UINT64)mHostArenaBase + mHostArenaSize;
+
+    for (r = 0; r < 2; r++) {
+      Base = Ranges[r][0];
+      End  = Ranges[r][1];
+      if ((Base == 0) || (Base >= 0x100000000ULL)) {
+        continue;                             // above 4 GiB: no U/S bit set
+      }
+      if (End > 0x100000000ULL) {
+        End = 0x100000000ULL;
+      }
+      for (; Base < End; Base += SIZE_2MB) {
+        UINTN    PdIndex  = (UINTN)(Base >> 30);
+        UINTN    PdeIndex = (UINTN)((Base >> 21) & 0x1FF);
+        UINT64  *Pd;
+
+        if (PdIndex >= 4) {
+          break;
+        }
+        Pd = (UINT64 *)(UINTN)(Pdpt[PdIndex] & ~(UINT64)0xFFF);
+        Pd[PdeIndex] &= ~(UINT64)VMX_PAGE_USER;
+      }
+    }
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] VmxHost: host image/arena marked supervisor-only "
+            "(U/S=0) in the identity map: image 0x%lx+0x%lx arena 0x%lx+0x%lx\n",
+            (UINT64)mRelocatedImageBase, (UINT64)mRelocatedImageSize,
+            (UINT64)mHostArenaBase, (UINT64)mHostArenaSize));
+  }
+
+  //
   // A non-IA-32e PAE guest (a VM86 AP, or a guest that cleared CR0.PG) has its
   // CR3 read as a 4-entry PDPT.  Give those paths a dedicated table: four
   // entries pointing at the same PDPTs, allocated below 4 GB because a 32-bit
@@ -1421,6 +1543,18 @@ VmxHostSyncScalar (
   VOID  *Relocated;
 
   if (Variable == NULL || Size == 0 || mRelocatedImageBase == 0) {
+    return;
+  }
+  //
+  // Only a variable of the ORIGINAL image maps into the copy by delta.  The
+  // same function is reachable from code running in the COPY (post-EBS exits,
+  // e.g. the DRBG seeding in EmulatorCrypto.c): passing a copy address would
+  // compute copy + (copyaddr - originalbase), i.e. write outside the image.
+  // A copy address is not in [OriginalBase, OriginalBase+Size), so this guard
+  // makes the publish direction explicit.
+  //
+  if ((UINTN)Variable < (UINTN)mOriginalImageBase ||
+      (UINTN)Variable >= (UINTN)mOriginalImageBase + mOriginalImageSize) {
     return;
   }
   Relocated = (VOID *)VmxHostGetRelocatedSymbol ((UINTN)Variable);

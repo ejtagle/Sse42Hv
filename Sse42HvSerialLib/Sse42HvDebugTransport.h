@@ -215,4 +215,28 @@ Sse42HvDebugRingWrite (
   IN UINTN         Length
   );
 
+/**
+  v42 (audit C): lap-crossing self-test for the ring producer.
+
+  Drives a synthetic ring in a static buffer exactly to the point where the next
+  record wraps, so it pins:
+    * the real record is written at offset 0 (indexed through the data mask),
+      not at mRingData + DataSize (one record past the allocation);
+    * the WRAP marker at the tail offset is committed;
+    * a canary region immediately after the data area is untouched.
+  Before the fix the record write landed in the canary and offset 0 kept the
+  previous lap's bytes.
+
+  Must be called BEFORE the production ring is armed (it saves and restores the
+  binding, but a live ring would be disturbed mid-boot).
+
+  @retval TRUE   the lap-crossing record landed correctly.
+  @retval FALSE  the ring indexed past its data area.
+**/
+BOOLEAN
+EFIAPI
+Sse42HvDebugRingSelfTest (
+  VOID
+  );
+
 #endif

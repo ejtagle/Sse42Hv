@@ -9826,6 +9826,7 @@ HandleIoInstruction (
   UINT32  Value32;
   UINT8   Value8;
   UINT16  SlpTypField;
+  UINT32  SleepClass;
   UINTN   InsnLen;
   UINT16  Pm1aPort;
   BOOLEAN IsS3;
@@ -9954,10 +9955,23 @@ HandleIoInstruction (
     }
 
     SlpTypField = (UINT16)((Value16 >> 10) & 0x7);
-    IsS3 = (Ctx->S3SlpTypValid && SlpTypField == Ctx->S3SlpTyp &&
-            (Value16 & BIT13) != 0);
-    IsS5 = (Ctx->S5SlpTypValid && SlpTypField == Ctx->S5SlpTyp &&
-            (Value16 & BIT13) != 0);
+    //
+    // v42 (audit I): one classifier decides S3 / S5 / drop.  The previous
+    // inline logic dropped only an SLP_EN write on an armed platform whose
+    // \_S3 type had NEVER parsed; a write whose type matched neither learned
+    // value (with \_S3 parsed) fell through to the generic pass-through with
+    // SLP_EN set - a real suspend forwarded to the chipset with VMX armed.
+    //
+    SleepClass = Sse42HvAcpiClassifySleepWrite (
+                   Value16,
+                   Ctx->S3Armed,
+                   Ctx->S3SlpTypValid,
+                   Ctx->S3SlpTyp,
+                   Ctx->S5SlpTypValid,
+                   Ctx->S5SlpTyp
+                   );
+    IsS3 = (BOOLEAN)(SleepClass == SSE42HV_SLEEP_S3);
+    IsS5 = (BOOLEAN)(SleepClass == SSE42HV_SLEEP_S5);
 
     //
     // DIAGNOSTIC (S3 wake chain bring-up): one line per write to the sleep port,
@@ -9967,34 +9981,36 @@ HandleIoInstruction (
     //
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] S3 IO: OUT 0x%x <- 0x%x (size %u) SLP_TYP=%u S3=%u S5=%u "
-            "armed=%u chain=%u slptyp=%u/%u facs=0x%lx page=0x%lx\n",
+            "armed=%u chain=%u slptyp=%u/%u class=%lu facs=0x%lx page=0x%lx\n",
             (UINT32)Port, (UINT32)Value16, (UINT32)Size, (UINT32)SlpTypField,
             (UINT32)(IsS3 ? 1 : 0), (UINT32)(IsS5 ? 1 : 0),
             (UINT32)(Ctx->S3Armed ? 1 : 0), (UINT32)(Ctx->S3WakeChain ? 1 : 0),
             (UINT32)Ctx->S3SlpTyp, (UINT32)(Ctx->S3SlpTypValid ? 1 : 0),
-            Ctx->S3FacsPhys, Ctx->S3WakePagePhys));
+            (UINT64)SleepClass, Ctx->S3FacsPhys, Ctx->S3WakePagePhys));
 
     //
-    // M-7: an armed platform whose \_S3 SLP_TYP never parsed must refuse the
-    // write rather than let it fall through.  With S3SlpTypValid clear, IsS3
-    // is FALSE for every value, so a real S3 write would reach the generic
-    // pass-through below and suspend the real chipset: VMX armed, APs
-    // unparked, and the machine wakes on bare metal where every emulated
-    // instruction #UDs.  Drop it (the same shape as the disarmed-S3 path) and
-    // let the guest observe a suspend that did not take.  A recognised S5 is
-    // unaffected: it has its own handler and its own validity bit.
+    // M-7 / v42-I: on an S3-armed platform, an SLP_EN write whose SLP_TYP is
+    // neither the learned \_S3 nor the learned \_S5 value is refused.  Passing
+    // it through would suspend the real chipset with VMX armed and the APs
+    // unparked; the resume then runs the OS on bare metal where every emulated
+    // instruction #UDs.  S5 remains the only forwarded power-loss case (below).
+    // The same drop covers "armed but \_S3 never parsed", which is the
+    // original M-7 case: its class is also REFUSE because no learned type can
+    // match.
     //
-    if (Ctx->S3Armed && !Ctx->S3SlpTypValid && !IsS5 &&
-        (Value16 & BIT13) != 0) {
+    if (SleepClass == SSE42HV_SLEEP_REFUSE) {
       STATIC UINTN  mUnknownSlpTypWrites = 0;
       mUnknownSlpTypWrites++;
       if (mUnknownSlpTypWrites <= 8 || (mUnknownSlpTypWrites % 256) == 0) {
         DEBUG ((DEBUG_ERROR,
                 "[Sse42Hv] S3 IO: REFUSED SLP_EN write 0x%04x to port 0x%x - "
-                "the platform is S3-armed but the ACPI scan learned no \\_S3 "
-                "SLP_TYP, and passing it through would suspend with VMX armed "
-                "and resume on bare metal (%lu refused)\n",
-                (UINT32)Value16, (UINT32)Port,
+                "the platform is S3-armed but the written SLP_TYP (%u) matches "
+                "neither the learned \\_S3 (%u/%u) nor \\_S5 (%u/%u) value; "
+                "passing it through would suspend with VMX armed and resume on "
+                "bare metal (%lu refused)\n",
+                (UINT32)Value16, (UINT32)Port, (UINT32)SlpTypField,
+                (UINT32)Ctx->S3SlpTyp, (UINT32)(Ctx->S3SlpTypValid ? 1 : 0),
+                (UINT32)Ctx->S5SlpTyp, (UINT32)(Ctx->S5SlpTypValid ? 1 : 0),
                 (UINT64)mUnknownSlpTypWrites));
       }
       if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {

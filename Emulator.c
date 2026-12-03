@@ -2661,10 +2661,16 @@ EmuSse41 (
   UINTN               i;
   UINTN               ReadBytes;
 
-  if (In->Legacy.HasF2 || In->Legacy.HasF3) {
+  if (In->Legacy.HasF2 || In->Legacy.HasF3 || !In->Legacy.Has66) {
     //
     // SSE4.1 is a 66-prefixed (mandatory prefix) encoding: an extra F2/F3
-    // selects a different or undefined instruction, never these.
+    // selects a different or undefined instruction, and the bare 0F 38 / 0F 3A
+    // form is UNASSIGNED and must #UD (SDM Vol. 2A: every SSE4.1 table entry
+    // carries the 66 mandatory prefix; the AES forms do the same check in
+    // EmuAes).  Matching only map+opcode made a bare encoding execute as if
+    // prefixed, masking guest bugs.  v42 (audit E): the Has66 test was present
+    // in EmuSse41Matches (the CR0/CR4 gating classifier) but not here, so the
+    // execution path still accepted the unassigned form.
     //
     return EFI_UNSUPPORTED;
   }

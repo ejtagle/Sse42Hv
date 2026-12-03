@@ -22,6 +22,29 @@ Sse42HvMadtListProcessors (
   );
 
 /**
+  Decode one MADT processor structure (type 0 Local APIC or type 9 Local
+  x2APIC).  For type 9 the APIC ID is the x2APIC ID at +8 and Enabled is bit 0
+  of the flags dword at +12; the ACPI Processor UID at +4 is NOT the APIC ID.
+  Exported so the KAT can pin the layout with a synthetic type-9 record.
+**/
+BOOLEAN
+Sse42HvMadtProcessorEntry (
+  IN  CONST UINT8  *Entry,
+  IN  UINTN         Remaining,
+  OUT UINT32       *ApicId,
+  OUT BOOLEAN      *Enabled
+  );
+
+/**
+  v42 (audit F): known-answer test for the type-0/type-9 processor decoder with
+  synthetic MADT records (type-9 UID and x2APIC ID deliberately differ).
+**/
+BOOLEAN
+Sse42HvMadtEntrySelfTest (
+  VOID
+  );
+
+/**
   TRUE if the firmware publishes an INTEL MP TABLE (Bochs ROM-BIOS and
   SeaBIOS do) with a *usable* IO-APIC entry.
 

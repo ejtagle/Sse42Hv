@@ -51,4 +51,26 @@ EmuCryptoEmulate (
   X86_DECODED_INSN  *In
   );
 
+//
+// v42 (audit D): SHA-256 (FIPS 180-4 / NIST CAVP short-message lengths) and
+// AES (FIPS-197 Appendix A.1/C.1) known-answer tests.  Returns EFI_DEVICE_ERROR
+// if any vector fails; the caller refuses to launch the guest.
+//
+EFI_STATUS
+EmuCryptoKnownAnswerTest (
+  VOID
+  );
+
+/**
+  v42: seed the HMAC-DRBG (if not already initialised) and publish its state
+  into the relocated image copy, so the post-ExitBootServices emulated
+  RDRAND/RDSEED stream continues a properly seeded DRBG instead of
+  re-instantiating from the weak fallback.  Must be called after
+  VmxHostPrepare (the copy has to exist) and before the root-mode window.
+**/
+VOID
+EmulatorCryptoPublishDrbg (
+  VOID
+  );
+
 #endif // __EMULATOR_CRYPTO_H__

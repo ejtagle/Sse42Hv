@@ -1128,6 +1128,35 @@ Sse42HvAcpiResolveSleepPort (
   IN UINT16  ContextPort
   );
 
+//
+// v42 (audit I): classification of an OUT to the trapped PM1a_CNT port.  The
+// VM-exit path must never forward an SLP_EN write whose SLP_TYP matches neither
+// the learned \_S3 nor the learned \_S5 value while S3 is armed: the chipset
+// would suspend with the hypervisor armed and the OS would wake on bare metal.
+//
+#define SSE42HV_SLEEP_NONE    0u   ///< ordinary PM1 write: forward
+#define SSE42HV_SLEEP_S3      1u   ///< learned S3 with SLP_EN: S3 path
+#define SSE42HV_SLEEP_S5      2u   ///< learned S5 with SLP_EN: power off
+#define SSE42HV_SLEEP_REFUSE  3u   ///< S3-armed, SLP_EN, unknown SLP_TYP: drop
+
+UINT32
+Sse42HvAcpiClassifySleepWrite (
+  IN UINT16   Value16,
+  IN BOOLEAN  S3Armed,
+  IN BOOLEAN  S3SlpTypValid,
+  IN UINT8    S3SlpTyp,
+  IN BOOLEAN  S5SlpTypValid,
+  IN UINT8    S5SlpTyp
+  );
+
+/**
+  v42 (audit I): KAT for the SLP_TYP classifier.
+**/
+BOOLEAN
+Sse42HvAcpiSleepClassifySelfTest (
+  VOID
+  );
+
 /**
   Is this pointer the base of a real RSDP?  Only the signature is checked
   here; the caller's own validation (revision, size, checksums) follows.
