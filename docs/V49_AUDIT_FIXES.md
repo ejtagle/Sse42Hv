@@ -108,7 +108,33 @@ code 0, contended by design; evidence `symbols\kd\v49p_b` and per-tag dirs):
 | v49b_s3c2 | Clover 2-CPU S3 | 0 | 169.1 s | KAT 153/0, `S3 entry: 1/1 AP(s) parked (0 failures)`, `cpu1/online = [1`, `CPU1 is up`, `S3INIT: WAKE-OK` |
 | v49b_s3c1 | Clover 1-CPU S3 | 0 | 162.2 s | KAT 153/0, `S3INIT: WAKE-OK` |
 
-Windows pair `v49w_b` (shell + KD cpuprobe): **[TO BE FILLED]**
+Windows pair `v49w_c` (shell + KD cpuprobe, MaxWorkers 2; pristine and KD
+media opened volatile, both unchanged):
+
+| tag | result |
+|---|---|
+| v49c_shell | exit 0, **1500.1 s**, crash_verdict **CLEAN**, 128 distinct frames, final frame is the WinPE prompt after `wpeinit`; pristine media sha256 before/after `55FD134B05B36B58EFBD92AEE5C46884C8DD545551E5238DB83AAE0AAB7884AD` (unchanged); container unchanged; **0 `MSR-UNKNOWN-GP`, 0 NMI** in com2. The driver's own com2 shows the guest under VMX: `exit-summary why=ebs total=84494 ... cpu-exits 0=84443 1=51 fetchcache=on`, `host stacks ... 2 slot(s)`, and `CPU1: SIPI ... -> launch` + `AP HLT watch RETIRED`. |
+| v49c_kd | KD media `DDC70CE8…5F13`; late attach (`kdLate=1200`) replied at t=1344.2 s — **budget must exceed ~1450 s**; sample: `KeNumberProcessors=2 Group0=2 KeMaximumProcessors=2`, `KeActiveProcessors Count=1 Size=32 bitmap0=0x3`, cpu0/cpu1 PRCBs number 0/1, idleHalt=1, clock interrupts 12809/12809, `KiBugCheckData code=0x0`; `VERDICT: installed=2 online_bitmap0=0x3`; com2 `exit-summary why=ebs total=84469 ... cpu-exits 0=84418 1=51 fetchcache=on`. The instance reports exit=3 because the Bochs process was stopped deliberately right after the sample was written (the wrapper's post-run bookkeeping for that instance is therefore absent; `symbols\kd\v49c_kd\kdclient\cpu_probe.{txt,csv,json}` and `com2_v49c_kd.out` are the evidence). |
+
+Notes for the Windows evidence:
+
+* The shipped `prod` profile prints only `DEBUG_ERROR`, so the KAT PASS lines
+  are suppressed; the guest launching through ExitBootServices is the proof the
+  KAT gate passed (a failed KAT returns `EFI_DEVICE_ERROR` and the driver
+  refuses to launch).
+* The four `DEBUG_ERROR` lines at boot (`CPUID emulation failed … injecting
+  #UD`, three `XSETBV rejected … #GP`) are the new boot KATs deliberately
+  exercising the two fixed failure paths.  They are expected, bounded (one
+  each), and are not guest faults.  They are worth knowing about when grepping
+  a production log.
+* The shell-side `set N` / `NUMBER_OF_PROCESSORS` capture did **not** work: the
+  instrumented `bochs.exe` opens `key_<tag>.txt` once at startup ("remote
+  control active … keys=…") and never consumes later appends, so the injected
+  keys sat in the file (276 B in the evidence) and never reached the guest
+  console.  The kernel-authoritative KD probe (`KeNumberProcessors=2`,
+  `KeActiveProcessors bitmap0=0x3`) is the processor evidence; the env var is
+  the same kernel count and was not separately captured.  Named as a rig
+  limitation, not a driver result.
 
 A pre-fix pool (`v49p_a`) is retained under `symbols\kd\v49p_a` and the
 per-tag dirs: it caught a bug in the *new KAT predicate*
