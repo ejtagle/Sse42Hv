@@ -4627,6 +4627,92 @@ KatMsrDeviationAllowlist (
 }
 
 //
+// v45: the VM86/SIPI launch's CR0 guest/host mask.
+//
+// The PG=0 illusion is a state machine whose ONLY exit is the guest's own
+// CR0.PG=1 write: that CR-access exit installs the deferred CR3 and re-derives
+// EFER.LMA.  A launch that does not host-own PE|PG therefore cannot leave the
+// illusion at all - and that is exactly what the 2-CPU S3 wake hit: the S3 park
+// guest's VMCS is built with CR0 guest/host mask 0 (VmxSetupVmcsParkGuest), the
+// wake SIPI reused it without restoring the mask, and the woken AP's
+// `mov cr0,0x80050033` produced no exit.  Its deferred CR3 (0x92000) was never
+// installed, EFER.LMA stayed 0, the 64-bit far jump at rip=0x90065 ran with
+// CS.L=1/LMA=0 and the AP ended up executing BIOS-shadow data at rip=0xFF65:
+// triple fault, CPU1 lost ("CPU1 failed to report alive state", 30.6 s).
+//
+// So the invariant is pinned mechanically: the shared mask macro must own PE
+// and PG (and the cache bits and CR4's OSXSAVE/VMXE must stay host-owned), and
+// the predicate production uses for the readback must reject the masks that
+// produced the bug.  A future launch that forgets the mask now fails this KAT
+// instead of losing an AP.
+//
+STATIC
+VOID
+KatVm86LaunchMasks (
+  VOID
+  )
+{
+  UINT64  Cr0Mask = SSE42HV_GUEST_CR0_HOST_MASK;
+  UINT64  Cr4Mask = SSE42HV_GUEST_CR4_HOST_MASK;
+
+  KAT_BEGIN ();
+
+  //
+  // 1. The shared mask owns PE and PG - the two bits whose write must exit.
+  //
+  if (!VmxCr0MaskOwnsPaging (Cr0Mask)) {
+    KAT_FAIL (VM86_LAUNCH_MASKS,
+              "%a: CR0 guest/host mask 0x%lx does not own PE|PG - the guest's "
+              "PG=1 write would not exit the PG=0 illusion and the deferred "
+              "CR3/LMA commit could never happen", "launch", Cr0Mask);
+    return;
+  }
+  //
+  // 2. The cache bits stay host-owned too (guest CR0.CD/NW must not reach the
+  //    hardware), and the CR4 mask must hide VMX and carry OSXSAVE in the
+  //    shadow.
+  //
+  if ((Cr0Mask & (UINT64)(CR0_CD | CR0_NW)) != (UINT64)(CR0_CD | CR0_NW)) {
+    KAT_FAIL (VM86_LAUNCH_MASKS,
+              "%a: CR0 guest/host mask 0x%lx lost CD|NW (cache control is host "
+              "state)", "launch", Cr0Mask);
+    return;
+  }
+  if ((Cr4Mask & (UINT64)(CR4_OSXSAVE | CR4_VMXE)) !=
+      (UINT64)(CR4_OSXSAVE | CR4_VMXE)) {
+    KAT_FAIL (VM86_LAUNCH_MASKS,
+              "%a: CR4 guest/host mask 0x%lx must own OSXSAVE and VMXE",
+              "launch", Cr4Mask);
+    return;
+  }
+
+  //
+  // 3. The predicate must reject the two masks that actually broke an AP:
+  //    the S3 park guest's 0 (nothing trapped) and a PE-only mask (the write
+  //    that sets PG would not exit).  It must also reject a CD-only mask.
+  //
+  if (VmxCr0MaskOwnsPaging (0)) {
+    KAT_FAIL (VM86_LAUNCH_MASKS,
+              "%a: mask 0 (the S3 park guest's) must NOT be accepted for a "
+              "VM86 launch", "predicate");
+    return;
+  }
+  if (VmxCr0MaskOwnsPaging ((UINT64)CR0_PE)) {
+    KAT_FAIL (VM86_LAUNCH_MASKS,
+              "%a: a mask with PE but without PG must NOT be accepted - the "
+              "PG=1 write would not exit", "predicate");
+    return;
+  }
+  if (VmxCr0MaskOwnsPaging ((UINT64)(CR0_CD | CR0_NW))) {
+    KAT_FAIL (VM86_LAUNCH_MASKS,
+              "%a: a cache-only mask must NOT be accepted", "predicate");
+    return;
+  }
+
+  KAT_PASS (VM86_LAUNCH_MASKS);
+}
+
+//
 // Force test for the 0xD1/0x1E self-trigger.  The predicate must accept both
 // corruption shapes (R8 == 0xFF and the sign-extended 0x1E ExceptionCode
 // 0xC00000FF) and reject a benign register set; the test then drives the real
@@ -6546,6 +6632,7 @@ EmulatorKAT (
   KatMsrPassthroughCore2Platform ();
   KatMsrWriteBitmap ();
   KatMsrDeviationAllowlist ();
+  KatVm86LaunchMasks ();
   KatFlightSelfTrigger ();
   KatSse41RowsEntry ();
   KatSse41Coverage ();

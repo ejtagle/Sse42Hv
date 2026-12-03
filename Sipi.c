@@ -5533,6 +5533,51 @@ SipiSetupVm86Guest (
       PdptPhys = *(volatile UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys & ~(UINT64)0xFFF;
     }
 
+  //
+  // Guest/host masks: the SIPI/VM86 launch depends on the guest's own
+  // `mov cr0` being TRAPPED - that write is the architectural exit from the
+  // PG=0 illusion (it installs the deferred CR3 and lets VmxSyncGuestLma derive
+  // LMA=1).  A VMCS that arrives here from VmxSetupVmcsParkGuest() has CR0
+  // guest/host mask = 0 (the park guest must not take CR0 exits), so without
+  // this the AP that S3 woke runs the whole trampoline with PE/PG unowned:
+  // measured on the 2-CPU Clover S3 rig (docs), the `mov cr0,0x80050033` at
+  // rip=0x90062 produced NO exit, the deferred CR3 (0x92000) was never
+  // installed and EFER.LMA stayed 0, so the guest's 64-bit far jump
+  // (ljmp 0x10:0x900F0) ran the 64-bit entry stub in a CS.L=1/LMA=0 state and
+  // the CPU ended up executing BIOS-shadow data at 0xFF65 (triple fault, CPU1
+  // lost: "CPU1 failed to report alive state").
+  //
+  // The boot-time launch already installs exactly this pair through
+  // VmxSetupVmcsControls(); every path that re-launches an existing VMCS (the
+  // S3 park -> SIPI wake in particular) has to restore it.  Defined once in
+  // Internal.h so the three sites cannot drift apart, and pinned by the
+  // VM86_LAUNCH_MASKS KAT.
+  //
+  if (EFI_ERROR (VmxWrite (VMCS_CR0_GUEST_HOST_MASK,
+                           (UINTN)SSE42HV_GUEST_CR0_HOST_MASK)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR4_GUEST_HOST_MASK,
+                           (UINTN)SSE42HV_GUEST_CR4_HOST_MASK))) {
+    return EFI_DEVICE_ERROR;
+  }
+  //
+  // Read them back: a silently-dropped VMWRITE here is the difference between
+  // an AP that commits its page tables at `mov cr0` and one that triple-faults
+  // inside BIOS-shadow data, so the failure must be loud at the launch.
+  //
+  {
+    UINTN  Cr0MaskBack = 0;
+
+    if (VmxRead (VMCS_CR0_GUEST_HOST_MASK, &Cr0MaskBack) != EFI_SUCCESS ||
+        !VmxCr0MaskOwnsPaging ((UINT64)Cr0MaskBack)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: SIPI/VM86 refused: CR0 guest/host mask 0x%lx "
+              "does not own PE|PG - the guest's PG=1 write would not exit and "
+              "the deferred CR3/LMA commit could never happen\n",
+              (UINT64)CpuIndex, (UINT64)Cr0MaskBack));
+      return EFI_DEVICE_ERROR;
+    }
+  }
+
   if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (gVmxHostBlock.Pdpt32Phys != 0) ? gVmxHostBlock.Pdpt32Phys : PdptPhys)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||

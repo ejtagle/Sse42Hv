@@ -559,6 +559,55 @@ VmxEnterWakeVm86 (
   so this is the backstop for a future caller that forgets; it costs one
   compare on a path that is already thousands of cycles long.
 **/
+/**
+  Does a CR0 guest/host mask make the guest's own `mov cr0` paging writes trap?
+
+  The PG=0 illusion ("shadow paging") is a state machine whose ONLY exit is the
+  guest's CR0.PG=1 write: that CR-access exit installs the deferred CR3 and
+  re-derives EFER.LMA.  If the VMCS guest/host mask does not own PE and PG the
+  write is applied by the processor directly, no exit happens, and the guest
+  continues in a state where its 32-bit code has already loaded a 64-bit CS
+  while EFER.LMA is still 0 - the 2-CPU S3 wake failure (AP RIP ran off into
+  BIOS-shadow data at 0xFF65; measured).
+
+  Every launch/re-launch path must therefore install a mask for which this
+  returns TRUE.  Defined as a function so the SIPI launch readback and the
+  VM86_LAUNCH_MASKS KAT test exactly the rule the VMCS is judged by.
+
+  @param[in] Mask  CR0 guest/host mask.
+  @retval TRUE     PE and PG are host-owned, so a PG write produces an exit.
+**/
+BOOLEAN
+VmxCr0MaskOwnsPaging (
+  IN UINT64  Mask
+  )
+{
+  return (BOOLEAN)((Mask & (UINT64)(CR0_PE | CR0_PG)) ==
+                   (UINT64)(CR0_PE | CR0_PG));
+}
+
+/**
+  Logical-CPU index of the calling processor, for per-CPU arrays.
+
+  VmxGetCurrentCpuIndex() returns SSE42HV_MAX_VCPU - an explicit out-of-range
+  sentinel - when this processor's APIC ID is not in mApicIdToCpuIndex[].  The
+  idiom this replaces, "VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU", "made it
+  safe" by wrapping that sentinel onto the BSP: 64 % 64 == 0.  Every masked
+  access therefore read and rewrote CPU 0's VMX_CPU_CONTEXT, CR2 shadow and
+  entry-interruption bookkeeping from another processor - silent corruption of
+  a VMCS the caller cannot see, which is worse than the out-of-bounds access it
+  was papering over.
+
+  This accessor never wraps and never returns.  An exit taken on a CPU whose
+  APIC ID is not mapped cannot be finished correctly: the per-CPU state, the
+  nesting counters and the guest's own saved image all belong to some other
+  processor.  Stopping that CPU is the only safe answer, and it is a hard stop
+  on purpose - ExitActionHalt is only available to the handlers, while several
+  of the callers below are plain helpers.  VmxExitDispatch has already refused
+  to dispatch such an exit (it checks the same sentinel before anything else),
+  so this is the backstop for a future caller that forgets; it costs one
+  compare on a path that is already thousands of cycles long.
+**/
 STATIC
 UINTN
 VmxExitCpuIndex (
@@ -3234,6 +3283,139 @@ VmxDumpModeEvents (
 }
 
 //
+// AP LAUNCH TRACE (SSE42HV_AP_TRACE, default 0) - see Internal.h.
+//
+// Records, for every VM exit, exactly the state the CR0/CR3/EFER transition
+// logic is about to read, and dumps the ring (plus the low-memory pages an AP
+// or OS wake trampoline runs from) when the guest triple-faults.  The dump is
+// the only record of the instruction sequence between "left VM86" and a wild
+// branch: those instructions execute natively, so nothing else prints.
+//
+#if SSE42HV_AP_TRACE
+
+typedef struct {
+  UINT32  Reason;
+  UINT32  MsrIndex;     ///< for MSR exits: the MSR number (ECX on WRMSR)
+  UINT64  Rip;          ///< guest RIP at the exit
+  UINT64  Cr0;          ///< real guest CR0 (what the processor loads)
+  UINT64  Sh0;          ///< CR0 read shadow (the guest's view)
+  UINT64  Cr3;          ///< real guest CR3
+  UINT64  Efer;         ///< guest EFER shadow
+  UINT64  EferLoad;     ///< EFER the VM-entry MSR-load list will load
+  UINT64  Qual;         ///< exit qualification
+  UINT64  ShadowCr3;
+  UINT32  ShadowPaging;
+  UINT32  Pad;
+} SSE42HV_AP_TRACE_REC;
+
+STATIC SSE42HV_AP_TRACE_REC  mApTrace[SSE42HV_MAX_VCPU][SSE42HV_AP_TRACE_DEPTH];
+STATIC UINT32                mApTraceNext[SSE42HV_MAX_VCPU];
+
+STATIC
+VOID
+VmxApTraceRecord (
+  IN UINT16              Basic,
+  IN GUEST_CPU_STATE     *Guest
+  )
+{
+  UINTN                Cpu = VmxExitCpuIndex ();
+  SSE42HV_AP_TRACE_REC *R;
+  UINTN                V = 0;
+
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  R = &mApTrace[Cpu][mApTraceNext[Cpu] % SSE42HV_AP_TRACE_DEPTH];
+  R->Reason = (UINT32)Basic;
+  R->MsrIndex = 0;
+  if ((Basic == 31) || (Basic == 32)) {          // RDMSR / WRMSR
+    V = 0;
+    if (VmxRead (VMCS_EXIT_QUALIFICATION, &V) == EFI_SUCCESS) {
+      R->MsrIndex = (UINT32)(V & 0xFFFFFFFFull);
+    }
+    if (Basic == 32) {
+      R->MsrIndex = (UINT32)Guest->Rcx;
+    }
+  }
+  R->Rip = Guest->OrigRip;
+  V = 0; (VOID)VmxRead (VMCS_GUEST_CR0, &V); R->Cr0 = (UINT64)V;
+  V = 0; (VOID)VmxRead (VMCS_CR0_READ_SHADOW, &V); R->Sh0 = (UINT64)V;
+  V = 0; (VOID)VmxRead (VMCS_GUEST_CR3, &V); R->Cr3 = (UINT64)V;
+  (VOID)VmxRead (VMCS_EXIT_QUALIFICATION, &V); R->Qual = (UINT64)V;
+  R->Efer = gVmxContext[Cpu].GuestEfer;
+  R->EferLoad = (gVmxContext[Cpu].MsrEntryLoad != NULL)
+                  ? gVmxContext[Cpu].MsrEntryLoad[SSE42HV_VMX_MSR_LIST_EFER].MsrValue
+                  : 0;
+  R->ShadowCr3 = gVmxContext[Cpu].ShadowCr3;
+  R->ShadowPaging = (UINT32)(gVmxContext[Cpu].ShadowPaging ? 1 : 0);
+  R->Pad = 0;
+  mApTraceNext[Cpu]++;
+}
+
+//
+// Physical-memory hex dump from VMX root (diagnostic only; the host runs on its
+// own identity page tables, so any RAM address below 4 GiB is a valid host
+// pointer in this rig).
+//
+STATIC
+VOID
+VmxApTraceMem (
+  IN UINT64  Addr,
+  IN UINTN   Length
+  )
+{
+  UINTN  i;
+  UINTN  j;
+
+  if (Addr + Length > 0x100000000ULL) {
+    return;
+  }
+  for (i = 0; i < Length; i += 16) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv]   mem 0x%lx:", Addr + i));
+    for (j = 0; j < 16 && i + j < Length; j++) {
+      DEBUG ((DEBUG_ERROR, " %02x",
+              (UINTN)*(volatile UINT8 *)(UINTN)(Addr + i + j)));
+    }
+    DEBUG ((DEBUG_ERROR, "\n"));
+  }
+}
+
+STATIC
+VOID
+VmxApTraceDump (
+  IN UINTN  Cpu
+  )
+{
+  UINT32  Count;
+  UINT32  Start;
+  UINT32  i;
+
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  Count = mApTraceNext[Cpu];
+  if (Count > SSE42HV_AP_TRACE_DEPTH) {
+    Count = SSE42HV_AP_TRACE_DEPTH;
+  }
+  Start = (mApTraceNext[Cpu] + SSE42HV_AP_TRACE_DEPTH - Count) % SSE42HV_AP_TRACE_DEPTH;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] APTRACE cpu%lu: last %u exits (oldest first; "
+          "r=exit reason, msr=ECX on RDMSR/WRMSR)\n",
+          (UINT64)Cpu, (UINT32)Count));
+  for (i = 0; i < Count; i++) {
+    SSE42HV_AP_TRACE_REC  *R = &mApTrace[Cpu][(Start + i) % SSE42HV_AP_TRACE_DEPTH];
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv]   A%02u r=%u msr=0x%x rip=0x%lx cr0=0x%lx sh0=0x%lx "
+            "cr3=0x%lx efer=0x%lx ld=0x%lx qual=0x%lx sp=%u scr3=0x%lx\n",
+            (UINT64)i, (UINT32)R->Reason, (UINT32)R->MsrIndex, R->Rip,
+            R->Cr0, R->Sh0, R->Cr3, R->Efer, R->EferLoad, R->Qual,
+            (UINT32)R->ShadowPaging, R->ShadowCr3));
+  }
+}
+
+#endif   // SSE42HV_AP_TRACE
+
+//
 // POST-EXITBOOTSERVICES HANDOFF TRACE (SSE42HV_POST_EBS_TRACE, default 0).
 //
 // Armed from the ExitBootServices notification, which runs as guest firmware
@@ -3574,6 +3756,48 @@ VmxTraceWinpeThunkSource (
 #if SSE42HV_STEP_TRACE
 STATIC UINT32 mStepLeft[SSE42HV_MAX_VCPU];
 STATIC UINT32 mStepPrints;
+STATIC UINT32 mStepOneShot[SSE42HV_MAX_VCPU];
+
+STATIC VOID VmxStepTraceArm (IN UINT32 Count);
+
+/**
+  One-shot arm for an S3 wake AP (diagnostic): single-step the instructions that
+  follow the guest's WRMSR IA32_EFER while the PG=0 illusion is armed.  Only the
+  non-BSP CPU of a tree that has reached S3ResumePrepare is traced, so a cold
+  boot's AP bring-up does not consume the budget.
+**/
+VOID
+VmxStepTraceArmWakeAp (
+  IN UINT32  Count
+  )
+{
+  UINTN  Cpu = VmxExitCpuIndex ();
+  UINTN  Cr0Mask = 0;
+
+  if (Cpu == 0 || Cpu >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  if (!gVmxContext[Cpu].S3WakeChain) {
+    return;
+  }
+  if (mStepOneShot[Cpu] != 0) {
+    return;
+  }
+  //
+  // Only trace the CPU whose CR0 guest/host mask has lost PE|PG: that is the
+  // state a parked AP is left in, and the state in which its own `mov cr0`
+  // that sets PG produces no exit.  A healthy (cold-boot) AP is not traced, so
+  // the one-shot budget is never spent before the S3 cycle.
+  //
+  if (VmxRead (VMCS_CR0_GUEST_HOST_MASK, &Cr0Mask) != EFI_SUCCESS) {
+    return;
+  }
+  if ((Cr0Mask & (UINTN)(CR0_PE | CR0_PG)) == (UINTN)(CR0_PE | CR0_PG)) {
+    return;
+  }
+  mStepOneShot[Cpu] = 1;
+  VmxStepTraceArm (Count);
+}
 
 STATIC
 VOID
@@ -7149,6 +7373,51 @@ HandleTripleFault (
     }
   }
   VmxDumpModeEvents ();
+#if SSE42HV_AP_TRACE
+  //
+  // The AP/wake trampoline runs natively between its mode transitions, so the
+  // exit ring plus the low-memory image is the only record of what it executed:
+  // the 16-bit stub and its GDT (0x8E000), the SIPI page and the OS wake vector
+  // (0x8F000 / 0x8F1D0), the 32-bit trampoline (0x90000), the stack it uses and
+  // the bytes at the faulting RIP (0xFF65 on the 2-CPU S3 wake failure is data,
+  // not code - this dump says which structure it is).
+  //
+  VmxApTraceDump (Fcpu);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: 16-bit stub 0x8E000\n"));
+  VmxApTraceMem (0x8E000, 0x60);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: SIPI page 0x8F000\n"));
+  VmxApTraceMem (0x8F000, 0x40);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: OS wake vector 0x8F1C0\n"));
+  VmxApTraceMem (0x8F1C0, 0x40);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: 32-bit trampoline 0x90000\n"));
+  VmxApTraceMem (0x90000, 0x160);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: trampoline data 0x93000\n"));
+  VmxApTraceMem (0x93000, 0x20);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: trampoline stack 0x94000\n"));
+  VmxApTraceMem (0x94000, 0x40);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: fault area 0xFF40\n"));
+  VmxApTraceMem (0xFF40, 0x40);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: 0x2F00 (32-bit jmp target)\n"));
+  VmxApTraceMem (0x2F00, 0x20);
+  DEBUG ((DEBUG_ERROR, "[Sse42Hv] APTRACE mem: GDT 0x8E030\n"));
+  VmxApTraceMem (0x8E030, 0x20);
+  //
+  // The control fields the illusion's exit depends on.  A CR0 guest/host mask
+  // without PE|PG means the guest's `mov cr0` that sets PG produces NO exit, so
+  // the deferred-CR3 commit and the LMA derivation never run - the exact shape
+  // of a lost S3 wake AP.
+  //
+  {
+    UINTN  M0 = 0, M4 = 0, Ec = 0;
+
+    (VOID)VmxRead (VMCS_CR0_GUEST_HOST_MASK, &M0);
+    (VOID)VmxRead (VMCS_CR4_GUEST_HOST_MASK, &M4);
+    (VOID)VmxRead (VMCS_CTRL_ENTRY, &Ec);
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] APTRACE ctl: cr0mask=0x%lx cr4mask=0x%lx entry=0x%lx\n",
+            (UINT64)M0, (UINT64)M4, (UINT64)Ec));
+  }
+#endif
   DumpGuestStateOnEntryFailure (VmxExitReasonTripleFault);
   //
   // Contain the fault on an AP: a secondary CPU going down must not reset the
@@ -12000,6 +12269,9 @@ VmxExitDispatch (
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
+#if SSE42HV_AP_TRACE
+  VmxApTraceRecord (Basic, Guest);
+#endif
   if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_FLIGHT)) {
     VmxFlightRecord (VmxExitCpuIndex (), Basic, Guest);
     VmxFlightProbe (VmxExitCpuIndex (), Basic, Guest, SlotIdx);

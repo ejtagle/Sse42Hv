@@ -116,7 +116,9 @@
 // automatically when the budget is spent.  OFF in production: it costs a VM
 // exit per guest instruction while armed.
 //
+#ifndef SSE42HV_STEP_TRACE
 #define SSE42HV_STEP_TRACE  0
+#endif
 #define SSE42HV_STEP_TRACE_COUNT  96
 
 //
@@ -172,6 +174,47 @@
 //
 #define SSE42HV_POST_EBS_TRACE        0
 #define SSE42HV_POST_EBS_TRACE_LINES  160
+
+//
+// AP LAUNCH TRACE (bounded, measurement builds only).
+//
+// The per-CPU ring keeps the last SSE42HV_AP_TRACE_DEPTH VM exits with the
+// state the CR0/CR3/EFER transition logic actually reads: exit reason, guest
+// RIP, real CR0, CR0 read shadow, real CR3, guest EFER shadow, ShadowPaging and
+// ShadowCr3 (plus the MSR index for MSR accesses and the exit qualification).
+// HandleTripleFault dumps it, together with the low-memory pages an AP/OS wake
+// trampoline runs from, so a lost SIPI or wake AP can be followed instruction
+// by instruction without the (30x slower) Bochs debugger.
+//
+// OFF in production: 8 VMCS reads per exit plus ~1.5 KiB of ring per CPU.
+//
+#ifndef SSE42HV_AP_TRACE
+#define SSE42HV_AP_TRACE  0
+#endif
+#define SSE42HV_AP_TRACE_DEPTH  40
+
+//
+// The CR0/CR4 guest/host masks every VMX guest launch installs.
+//
+// PE and PG are HOST-owned: a guest `mov cr0` that changes either bit must
+// produce a CR-access exit, because that write is the exit from the PG=0
+// illusion (HandleCrAccess installs the deferred CR3, VmxSyncGuestLma derives
+// LMA).  With PG unowned the guests' long-mode transition silently does
+// nothing: measured on the 2-CPU S3 rig, the wake AP's `mov cr0,0x80050033`
+// produced no exit and the CPU ran a 64-bit far jump in a CS.L=1/EFER.LMA=0
+// state until it executed data at 0xFF65 (triple fault).
+//
+// CD/NW stay host-owned for the cache-maintenance reasons VmxSetupVmcsControls
+// documents; CR4.OSXSAVE and CR4.VMXE must never reach the hardware.
+//
+// Defined once and used by VmxSetupVmcsControls (boot), the S3 wake-guest setup
+// and the SIPI/VM86 launch, so no launch can drift from the others; pinned by
+// the VM86_LAUNCH_MASKS KAT.
+//
+#define SSE42HV_GUEST_CR0_HOST_MASK \
+  ((UINT64)(CR0_PE | CR0_PG | CR0_CD | CR0_NW))
+#define SSE42HV_GUEST_CR4_HOST_MASK \
+  ((UINT64)(CR4_OSXSAVE | CR4_VMXE))
 
 
 //

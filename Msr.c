@@ -954,6 +954,16 @@ MsrWriteGuestShadow (
     // the value and the shadow's reaction with the full triplet.
     //
     VmxTraceModeEvent ("EFER", Value, OldEfer, Ctx->GuestEfer);
+#if SSE42HV_STEP_TRACE
+    //
+    // Diagnostic (STEP_TRACE builds only): one-shot single-step of the
+    // instructions that follow this EFER write on an S3 wake AP.  Those
+    // instructions run natively; the tracer is the only way to see the mode
+    // switch they drive.  No-op unless this CPU is an S3-armed non-BSP that has
+    // not been traced yet.
+    //
+    VmxStepTraceArmWakeAp (48);
+#endif
     //
     // While the PG=0 illusion is armed this WRMSR is the instruction pair just
     // before the 64->32-bit thunk's `pop rax / call rax`.  Print the stack again

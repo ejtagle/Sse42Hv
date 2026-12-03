@@ -1,0 +1,139 @@
+V45 EVIDENCE - verbatim lines from the rig evidence directories
+(symbols\kd\<tag>\...).  Prepared 2026-12-03; every line below is
+copied from the named file, no editing.
+
+==============================================================================
+DEFECT 1 - pre-fix, Clover 2-CPU S3 (v45b_s3c2, RED)
+==============================================================================
+  --- symbols/kd/v45b_s3c2/com1_v45b_s3c2.out ---
+  [   10.913073] smp: Brought up 1 node, 2 CPUs
+  [   30.644230] CPU1 failed to report alive state
+  S3INIT: WAKE-OK (suspend returned 0x0000000000000003)
+  --- symbols/kd/v45b_s3c2/com2_v45b_s3c2.out ---
+  [Sse42Hv] CPU1: SIPI vec=0x8F -> launch (activity=3 waitSipi=1 apState=0 sipiPark=1)
+  [Sse42Hv] SIPI/VM86: CPU1 left VM86 at rip=0x1044 -> protected mode (cr0.real=0x80050033 view=0x50033 shadowPaging=1)
+  [Sse42Hv] *** GUEST TRIPLE FAULT *** rip=0xFF65 rsp=0x94020 cr0=0x80050033 cr3=0x3FB61000 cr4=0x20B0
+  [Sse42Hv]   VMCS rip=0xFF65 cs=10 ar=A09B base=0x0 sh0=0x50033 sp=1 scr3=0x92000 cs.l/d=1/0
+  [Sse42Hv] CPU1 triple fault contained: AP parked, platform NOT reset; the BSP keeps running
+
+==============================================================================
+DEFECT 1 - the AP exit ring and control fields (v45at3_s3c2)
+==============================================================================
+  --- symbols/kd/v45at3_s3c2/com2_v45at3_s3c2.out ---
+  [Sse42Hv] *** GUEST TRIPLE FAULT *** rip=0xFF65 rsp=0x94020 cr0=0x80050033 cr3=0x3FB61000 cr4=0x20B0
+  [Sse42Hv] APTRACE cpu1: last 40 exits (oldest first; r=exit reason, msr=ECX on RDMSR/WRMSR)
+  [Sse42Hv]   A35 r=0 msr=0x0 rip=0x1041 cr0=0xE0000031 sh0=0x30 cr3=0x3FB61000 efer=0x0 ld=0x0 qual=0x0 sp=0 scr3=0x92000
+  [Sse42Hv]   A36 r=28 msr=0x0 rip=0x90036 cr0=0xE0050033 sh0=0x50033 cr3=0x3FB61000 efer=0x0 ld=0x0 qual=0x3 sp=1 scr3=0x3FB61000
+  [Sse42Hv]   A37 r=31 msr=0x0 rip=0x9003E cr0=0xE0050033 sh0=0x50033 cr3=0x3FB61000 efer=0x0 ld=0x0 qual=0x0 sp=1 scr3=0x92000
+  [Sse42Hv]   A38 r=32 msr=0xC0000080 rip=0x9005B cr0=0xE0050033 sh0=0x50033 cr3=0x3FB61000 efer=0x0 ld=0x0 qual=0x0 sp=1 scr3=0x92000
+  [Sse42Hv]   A39 r=2 msr=0x0 rip=0xFF65 cr0=0x80050033 sh0=0x50033 cr3=0x3FB61000 efer=0x901 ld=0x801 qual=0x0 sp=1 scr3=0x92000
+  [Sse42Hv]   mem 0x93000: 40 D8 E2 8F FF FF FF FF 01 09 00 00 00 00 00 00
+  [Sse42Hv]   mem 0xFF60: 00 02 00 00 00 07 00 00 00 07 00 00 00 00 00 00
+  [Sse42Hv] APTRACE ctl: cr0mask=0x0 cr4mask=0x42000 entry=0x11FB
+
+==============================================================================
+DEFECT 1 - single-step path of the wake AP (v45st2_s3c2)
+==============================================================================
+  --- symbols/kd/v45st2_s3c2/com2_v45st2_s3c2.out ---
+  [Sse42Hv] STEP: 48 instructions from rip=0x9005B cr0=0xE0050033 cr3=0x3FB61000 efer=0x901 sp=1
+  [Sse42Hv] STEP049 rip=0x90062 csb=0x0 rsp=0x94020 rfl=0x200197 insn=00 00 00 00 00 00 00 00 stk=00001263 00001260 00001269 00000000
+  [Sse42Hv] STEP050 rip=0x90065 csb=0x0 rsp=0x94020 rfl=0x200197 insn=00 00 00 00 00 00 00 00 stk=00001263 00001260 00001269 00000000
+  [Sse42Hv] STEP051 rip=0x900F0 csb=0x0 rsp=0x94020 rfl=0x200197 insn=00 00 00 00 00 00 00 00 stk=00001263 00001260 00001269 00000000
+  [Sse42Hv] STEP052 rip=0xFF53 csb=0x0 rsp=0x94020 rfl=0x200197 insn=00 00 00 00 00 00 00 00 stk=00001263 00001260 00001269 00000000
+  [Sse42Hv] STEP059 rip=0xFF65 csb=0x0 rsp=0x94020 rfl=0x200913 insn=00 00 00 00 00 00 00 00 stk=00001263 00001260 00001269 00000000
+  [Sse42Hv] *** GUEST TRIPLE FAULT *** rip=0xFF65 rsp=0x94020 cr0=0x80050033 cr3=0x3FB61000 cr4=0x20B0
+  [Sse42Hv]   mem 0x93000: 40 D8 42 A7 FF FF FF FF 01 09 00 00 00 00 00 00
+  [Sse42Hv]   mem 0xFF60: 00 02 00 00 00 07 00 00 00 07 00 00 00 00 00 00
+  [Sse42Hv]   mem 0x2F00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+
+==============================================================================
+DEFECT 1 - fixed, Clover 2-CPU S3 run 1 (v45f1_s3c2b, GREEN)
+==============================================================================
+  --- symbols/kd/v45f1_s3c2b/com1_v45f1_s3c2b.out ---
+  [   10.982883] smp: Brought up 1 node, 2 CPUs
+    /sys/devices/system/cpu/online = [0-1
+    /sys/devices/system/cpu/cpu1/online = [1
+  [   20.241102] CPU1 is up
+  S3INIT: WAKE-OK (suspend returned 0x0000000000000003)
+  --- symbols/kd/v45f1_s3c2b/com2_v45f1_s3c2b.out ---
+  [KAT] === Summary: 143 passed, 0 failed ===
+  [Sse42Hv] CPU1: SIPI vec=0x8F -> launch (activity=3 waitSipi=1 apState=0 sipiPark=1)
+
+==============================================================================
+DEFECT 1 - fixed, Clover 2-CPU S3 run 2 (v45r_s3c2, GREEN)
+==============================================================================
+  --- symbols/kd/v45r_s3c2/com1_v45r_s3c2.out ---
+  [   10.982883] smp: Brought up 1 node, 2 CPUs
+    /sys/devices/system/cpu/online = [0-1
+    /sys/devices/system/cpu/cpu1/online = [1
+  [   20.241177] CPU1 is up
+  S3INIT: WAKE-OK (suspend returned 0x0000000000000003)
+  --- symbols/kd/v45r_s3c2/com2_v45r_s3c2.out ---
+  [KAT] === Summary: 143 passed, 0 failed ===
+  [Sse42Hv] CPU1: SIPI vec=0x8F -> launch (activity=3 waitSipi=1 apState=0 sipiPark=1)
+
+==============================================================================
+DEFECT 2 - x2APIC profile on this tree (v45r_x2, GREEN)
+==============================================================================
+  --- symbols/kd/v45r_x2/com1_v45r_x2.out ---
+      0.078778] x2apic: enabled by BIOS, switching to x2apic ops
+  [    0.078778] x2apic: enabled by BIOS, switching to x2apic ops
+  [    9.188012] smp: Brought up 1 node, 2 CPUs
+  [   13.484810] Run /init as init process
+  --- symbols/kd/v45r_x2/com2_v45r_x2.out ---
+  [Sse42Hv] MADT-REWRITE: ARMED profile=x2apic linux_drop_ioapic=1
+  [Sse42Hv] CPU1: SIPI vec=0x99 -> launch (activity=3 waitSipi=1 apState=2 sipiPark=1)
+
+==============================================================================
+DEFECT 2 - the historical RED era (v37r3_x2)
+==============================================================================
+  --- symbols/kd/v37r3_x2/com1_v37r3_x2.out ---
+  [   18.731126] CPU1 failed to report alive state
+  [   18.733364] smp: Brought up 1 node, 1 CPU
+
+==============================================================================
+Rigs - OVMF diag KAT (v45r_kat)
+==============================================================================
+  --- symbols/kd/v45r_kat/com2_v45r_kat.out ---
+  [KAT] PASS VM86_LAUNCH_MASKS
+  [KAT] === Summary: 143 passed, 0 failed ===
+  [Sse42Hv] MODE CR0w cpu1 rip=0x9A062 csb=0x0 cr0=0x80050033 sh0=0x50033 cr3=0x3FAED000 sh3=0x9C000 sp=1 efer=0x901 a=0x80050033 b=0x50033 c=0x0
+
+==============================================================================
+Rigs - OVMF lin (v45r_lin)
+==============================================================================
+  --- symbols/kd/v45r_lin/com1_v45r_lin.out ---
+  [    9.162593] smp: Brought up 1 node, 2 CPUs
+  [   12.823310] Run /init as init process
+
+==============================================================================
+Rigs - Clover 1-CPU S3 (v45r_s3c1)
+==============================================================================
+  --- symbols/kd/v45r_s3c1/com1_v45r_s3c1.out ---
+  [    8.358136] smp: Brought up 1 node, 1 CPU
+    /sys/devices/system/cpu/online = [0
+    /sys/devices/system/cpu/cpu1/online = <missing>
+  S3INIT: WAKE-OK (suspend returned 0x0000000000000003)
+    /sys/devices/system/cpu/cpu1/online = <
+  --- symbols/kd/v45r_s3c1/com2_v45r_s3c1.out ---
+  [KAT] === Summary: 143 passed, 0 failed ===
+
+==============================================================================
+WINDOWS - shell arm driver log (v45w1)
+==============================================================================
+  --- symbols/kd/v45w1/com2_v45w1.out ---
+  [Sse42Hv] CPU1: SIPI vec=0x87 -> launch (activity=3 waitSipi=1 apState=0 sipiPark=1)
+  [Sse42Hv] CPU1: SIPI vec=0x01 -> launch (activity=3 waitSipi=1 apState=1 sipiPark=0)
+
+==============================================================================
+WINDOWS - KD arm samples (v45kd1)
+==============================================================================
+  --- symbols/kd/v45kd1/kdclient/cpu_probe.txt ---
+  --- sample at t=1311.3s ---
+    KeNumberProcessors=2  Group0=2  KeMaximumProcessors=2
+    KeActiveProcessors (KAFFINITY_EX) Count=1 Size=32 bitmap0=0x3  <-- KERNEL ONLINE SET
+    KiBugCheckData code=0x0 p1=0x0 p2=0x0 p3=0x0 p4=0x0 (no bugcheck)
+    VERDICT: installed=2  KeActiveProcessors.Count=1  online_bitmap0=0x3
+  --- sample at t=1646.1s ---
+  --- sample at t=1965.3s ---
+

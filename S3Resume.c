@@ -507,7 +507,7 @@ VmxSetupVmcsParkGuest (
   Cr4 = AsmReadCr4 ();           // VMXE included (fixed-1 in CR4_FIXED0)
 
   VMX_WRITE_OR_FAIL (VMCS_CR0_GUEST_HOST_MASK, 0);
-  VMX_WRITE_OR_FAIL (VMCS_CR4_GUEST_HOST_MASK, CR4_VMXE | CR4_OSXSAVE);
+  VMX_WRITE_OR_FAIL (VMCS_CR4_GUEST_HOST_MASK, (UINTN)SSE42HV_GUEST_CR4_HOST_MASK);
   VMX_WRITE_OR_FAIL (VMCS_CR0_READ_SHADOW, Cr0);
   VMX_WRITE_OR_FAIL (VMCS_CR4_READ_SHADOW, (Cr4 & ~(UINT64)CR4_VMXE));
 
@@ -2056,8 +2056,8 @@ VmxSetupWakeVm86Guest (
   // its `mov cr0` writes being trapped (PE=1 leaves VM86 through the #GP handler,
   // and every later CR0.PG write comes through the CR-access exit).
   //
-  VMX_WRITE_OR_FAIL (VMCS_CR0_GUEST_HOST_MASK, CR0_PE | CR0_PG | BIT30 | BIT29);
-  VMX_WRITE_OR_FAIL (VMCS_CR4_GUEST_HOST_MASK, CR4_OSXSAVE | CR4_VMXE);
+  VMX_WRITE_OR_FAIL (VMCS_CR0_GUEST_HOST_MASK, (UINTN)SSE42HV_GUEST_CR0_HOST_MASK);
+  VMX_WRITE_OR_FAIL (VMCS_CR4_GUEST_HOST_MASK, (UINTN)SSE42HV_GUEST_CR4_HOST_MASK);
   //
   // The guest sees the architectural real-mode CR0 (PE=0, PG=0).  That is what
   // makes the OS's `mov %cr0,%eax / orb $PE / mov %eax,%cr0` sequence look like

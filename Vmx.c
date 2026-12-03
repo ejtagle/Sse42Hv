@@ -1167,7 +1167,7 @@ VmxSetupVmcsGuest (
   //
   {
   // CR4.VMXE is host state: the guest must never see that VMX is enabled.
-  UINT64  Cr4Mask   = CR4_OSXSAVE | CR4_VMXE;
+  UINT64  Cr4Mask   = SSE42HV_GUEST_CR4_HOST_MASK;
     //
     // The guest starts with CR4.OSXSAVE clear - the architectural reset state
     // for the virtual CPU, regardless of what the root-mode CR4 contains.  The
@@ -1186,7 +1186,7 @@ VmxSetupVmcsGuest (
     // guest CR0 writes to them are trapped and emulated (or refused)
     // by HandleCrAccess, and guest reads see the read shadow.
     //
-    UINT64  Cr0Mask   = CR0_PE | CR0_PG | CR0_CD | CR0_NW;
+    UINT64  Cr0Mask   = SSE42HV_GUEST_CR0_HOST_MASK;
     VmxWrite (VMCS_CR0_GUEST_HOST_MASK, Cr0Mask);
     VmxWrite (VMCS_CR4_GUEST_HOST_MASK, Cr4Mask);
     VmxWrite (VMCS_CR0_READ_SHADOW, Cr0);

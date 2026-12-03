@@ -228,6 +228,29 @@ VmxTraceIllusionStack (
   );
 
 //
+// One-shot arm of the instruction single-step tracer for an S3 wake AP
+// (SSE42HV_STEP_TRACE builds only): traces the instructions that follow the
+// guest's WRMSR IA32_EFER on the non-BSP CPU of an S3-armed tree.  A no-op in
+// every shipped build.
+//
+VOID
+VmxStepTraceArmWakeAp (
+  IN UINT32  Count
+  );
+
+//
+// Does this CR0 guest/host mask make the guest's own `mov cr0` paging write
+// trap?  The PG=0 illusion can only exit on that write (it installs the
+// deferred CR3 and re-derives EFER.LMA), so every launch/re-launch path must
+// install a mask for which this returns TRUE.  Pinned by the
+// VM86_LAUNCH_MASKS KAT; used by the SIPI launch's readback.
+//
+BOOLEAN
+VmxCr0MaskOwnsPaging (
+  IN UINT64  Mask
+  );
+
+//
 // Bounded post-ExitBootServices handoff trace (SSE42HV_POST_EBS_TRACE): arm it
 // when the OS loader leaves boot services, and the first few VM exits after
 // that print the guest's RIP/CS/CR0/CR3/EFER (plus a page walk).  A no-op when
