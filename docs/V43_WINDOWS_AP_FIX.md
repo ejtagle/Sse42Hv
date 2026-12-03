@@ -91,5 +91,85 @@ the leaf-0B shift table and sub-leaf checks stay.  KAT count is unchanged.
 
 ## 5. Evidence
 
-(to be filled: shell frames, NUMBER_OF_PROCESSORS=2, KeActiveProcessors mask,
-KAT 140/0, five rigs, sha256)
+### 5.1 Windows, two arms (`v43w1b`, `v43w2b`)
+
+Pristine media `55FD134B...84AD` (unchanged before/after both arms), 2 vCPUs,
+prod build `1BC83AD6...`, container `lb_v43fix_win.bin` (unchanged).  Both
+arms: `crash_verdict = CLEAN`, no blue field (49.8% is the WinPE desktop
+background), 110/106 distinct frames, and the final frame is the WinPE
+`startnet.cmd` console with the prompt `X:\Windows\System32>` (after
+`wpeinit`).  Both logs show the OS AP bring-up:
+
+```
+[Sse42Hv] CPU1: SIPI vec=0x01 -> launch (activity=3 waitSipi=1 apState=1 sipiPark=0)
+```
+
+and CPU1 keeps executing guest code through 80 s emulated (its last logged
+`XGETBV` #UD is at 80.27 s / 80.92 s; the guest itself runs to 222.8 s
+emulated) — the same per-CPU activity evidence the V40 document used.
+Frames: `symbols\kd\v43w1b\last_frame.png`, `symbols\kd\v43w2b\last_frame.png`.
+
+The `NUMBER_OF_PROCESSORS=2` text and the `KeActiveProcessors` mask were not
+re-captured on this tree: the keyboard-injection path that types `set N` into
+the WinPE console did not reach the two arms (the same key file worked on the
+`v43base` baseline arm), and the KD-enabled private media used for the mask
+probe is blocked by a **separate V41 unknown-MSR defect** (section 6).
+
+### 5.2 KAT
+
+`v43k1` (OVMF 2-CPU, diag): **KAT 140 passed, 0 failed**, 2 CPUs, `/init`.
+The count is unchanged; only the withdrawn CPUID leaf-1/leaf-4 cross-checks
+were removed from `CPUID_LEAF_0B` (the leaf-0B shift table and the APIC-ID
+checks against MSR 0x802 stay).
+
+### 5.3 Rigs (pool `v43p17`, final binaries)
+
+| tag | rig | result |
+|---|---|---|
+| `v43r_ovmf` | OVMF 2-CPU, lin | **GREEN** `smp: Brought up 1 node, 2 CPUs`, `/init` |
+| `v43r_kat` | OVMF 2-CPU, diag | **GREEN** KAT **140/0**, 2 CPUs, `/init` |
+| `v43r_x2` | OVMF 2-CPU, x2APIC | **GREEN** 2 CPUs, `/init` |
+| `v43r_clov` | Clover 2-CPU, s3test | **GREEN** KAT **140/0**, 2 CPUs, `/init` |
+| `v43r_s3c1` | Clover 1-CPU S3 | **GREEN** `S3INIT: WAKE-OK (0x3)`, KAT **140/0**, `/init` |
+
+All five: exit 0, no VM-entry failure, no triple fault.
+
+### 5.4 v42 branch, Windows
+
+The independent `v42-boot-path-fixes` tree (`9f6209e`, prod `543195F5...`,
+container `lb_v42f_win.bin`) was run on the same rig: it reaches the WinPE
+shell (`symbols\kd\v43v42\last_frame.png`) and never takes the v41 AP crash
+(`Deliver NMI` count 0, `crash_verdict` CLEAN).  v42 is clean on Windows.
+
+### 5.5 Artifacts (final tree, single sequential build)
+
+| profile | bytes | sha256 |
+|---|---|---|
+| prod | 499,104 | `1BC83AD6EA4197F14952F8C4D5D92EB87C0FBF0FB092C504C8F74466485CA15F` |
+| diag | 499,104 | `B27E3835F025796B12C8CE319D0F51A23D0A04E52F79E4506A5932ABCE684EAC` |
+| lin | 499,104 | `E4A92FD2820B2FFAFF4B1F9D79E72F8ADDA113F90D232BA392C0F768A447B9CD` |
+| x2 | 499,104 | `AAB621A819CD9E498DA2EC138CE97AEA236B4C9E100A94C3DD7499BB309A55A7` |
+| s3test | 499,104 | `A1F626602536B37F6283A50409B74FD26B5ADC1F2DA03E437F9F4D5D8B2F1FA1` |
+
+Containers `bochstest\par\lb_v43fix_{win,kat,lin,x2,s3}.bin`; the rig
+containers were repacked with `tools/repack_container.py` from the verified
+v41 kernel payload (34,698,240 bytes, unchanged).
+
+## 6. Residual risk
+
+1. **KD-enabled media blocked by the V41 unknown-MSR policy.**  With
+   `KernelDebuggerEnabled=TRUE` (the private `winpe_m2_kd.img` byte copy used
+   for the kernel-online probe), the kernel reads MSRs `0x19A..0x19D` on the
+   debugger path; the V41 unknown-MSR default delivers #GP(0) and prints
+   eight `MSR-UNKNOWN-GP` lines, after which the late KD break-in is never
+   latched.  This is a *diagnostic-configuration* defect, not a shipping one
+   (the pristine media has the kernel debugger disabled and boots cleanly).
+   A one-line `mMsrDeviations[]` entry per MSR (read zero, as pre-V41 did)
+   would unblock the `KeActiveProcessors` re-measurement; it was not shipped
+   in this commit because it needs its own Windows arm and the mask probe.
+2. The withdrawn leaf-1/leaf-4 overlays were the V41/F "one topology model"
+   statement.  Leaf 0B's core shift (the field Windows consumes first) is
+   kept and KAT-pinned; the leaf-1 package size and leaf-4 cache descriptors
+   are the host's.  A future CPUID topology change must be validated on a
+   Windows AP arm, not only with Linux/Clover.
+3. Real-hardware S3 remains unproven (unchanged).
