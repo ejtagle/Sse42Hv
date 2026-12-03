@@ -1,0 +1,76 @@
+V46 EVIDENCE INDEX (2026-12-03)
+
+Branch : v46-audit, base 48abf61, HEAD a226015 (docs) / 748381d (code)
+Worktree: work\Sse42HvDxe-v46
+Package : edkenv\edk2\Sse42HvV46 (private), build scripts tools\build_v46.ps1
+Rig host: bochstest\par\launch_par.ps1 + launch_par_probe.ps1
+
+BUILDS (all CLANGPDB RELEASE, rc=0, 0 compiler warnings)
+  prod    518,176 B  32B1DC55A3D424E7D2B6C0857D4D342B96B38AB6F2E8006077814AC8A755FE2B
+  lin     518,176 B  D724D1C4A92448932FCDFF245975CF5FDA0A6294F5EB1A6011DA6DB5C7B2487B
+  x2      518,176 B  CA479195577949C3767DCA2BFCD6238430182378B91217DDD4C4AF274D9920E8
+  diag    520,416 B  EF3A184B3B43C0ECF4449883BA1D51343276B73D5EB5B72E1EE1FCBA92AC81A9
+  s3test  520,416 B  CCCA62CBBF7DF8EEB48578ECB41CAA52D1C5357EA193E991FAA845314AD2F0E3
+  build wall time per profile: 55-63 s
+
+CONTAINERS (bochstest\par\lb_v46_*.bin)
+  kat 4243D4B4E107E4AFC4CA3D321ECBAC21D0A7403A35303D9C5935312DC9737A3D
+  lin 442BFDBBCF9CB0D0850D0AF30CD857ACA3F28BA0ED1AF491AC54D26A962383A3
+  x2  74571F115D5DB20281E9F9A2F3E7F87B6F45585693D79EEE09AFADA5249233A6
+  s3  00EBA87DC95C75142676E6672E47958D2254283DE60FDFE1AA839CF438B2CB31
+  win F75167CA9BFFDADA27E197E4AD335E343435966B7BB3BC98E2FFDEBDCA988EF5
+  wind 9C7F482BA0809338B1629E67BE21B3B8F38F0B807B43BCAE0FB4212EE1677601
+
+FINDING A PROOF (bytes, not runtime)
+  symbols\kd\v46c_stub\stub_proof.txt   -> RESULT: PASS
+  raw bytes at entry: FA 8C C8 8E D8 E4 92 A8 02 75 06 24 FC 0C 02 E6 92
+  ndisasm -b16:
+    E492 in al,0x92 / A802 test al,0x2 / 7506 jnz / 24FC and al,0xfc /
+    0C02 or al,0x2 / E692 out 0x92,al
+
+FIVE-RIG POOL v46p_rigs_c (final binaries; pool wall 233.2 s, 3 workers,
+every arm exit 0, 0 VM-entry failures, 0 triple faults)
+  v46c_kat   OVMF 2-CPU diag   KAT 146/0, 2 CPUs, /init, 72k exits
+  v46c_ovmf  OVMF 2-CPU lin    smp: Brought up 1 node, 2 CPUs; /init
+  v46c_x2    OVMF 2-CPU x2     MADT-REWRITE ARMED; CPU1 SIPI vec=0x99 -> launch;
+                               2 CPUs; /init
+  v46c_clov  Clover 2-CPU s3   KAT 146/0, 2 CPUs, /init
+  v46c_s3c1  Clover 1-CPU S3   S3INIT: WAKE-OK (0x3); KAT 146/0; /init
+  evidence: symbols\kd\v46c_* and symbols\kd\v46p_rigs_c
+
+DEBUG-BUILD CHECK LINES (v46c_kat com2)
+  [KAT] PASS S3_PARK_A20_STUB
+  [KAT] PASS CR3_VALUE_POLICY
+  [KAT] PASS DR6_SINGLE_STEP_BS
+  [KAT] PASS CPUID_LEAF_0B_CORE_COUNT
+  [KAT] === Summary: 146 passed, 0 failed ===
+  [KAT] PASS VM86GP_HALT_POLICY (PcdSse42HvVm86GpHalt=0: ... skip/resume)
+  [KAT] PASS COPY_SYNC (40 field(s) in sync across 2 CPU(s))
+  [KAT] PASS RIP_PROGRESS (110 exits post-launch, 0 stalls)
+  [KAT] PASS COPY_SYNC (40 field(s) in sync across 2 CPU(s))
+  [KAT] PASS RIP_PROGRESS (2276 exits at ReadyToBoot, 0 stalls)
+
+WINDOWS (2 vCPU, prod binary 32B1DC55...)
+  media winpe_m2_pristine.img 55FD134B05B36B58EFBD92AEE5C46884C8DD545551E5238DB83AAE0AAB7884AD
+        hashed before and after: UNCHANGED
+  media winpe_m2_kd.img       DDC70CE814CA84FE45870A86CD14377C518BF740E21FE254BA0F8E0C12DF5F13
+        hashed before and after: UNCHANGED
+  v46cw1  shell arm, 1811.4 s, exit 0, stop=budget, frames CLEAN (174 distinct),
+          final frame symbols\kd\v46cw1\last_frame.png = WinPE prompt
+          X:\Windows\System32>; com2: 0 MSR-UNKNOWN-GP, 0 VM-entry failure,
+          0 triple fault, 0 CR3-reserved faults; CPU1 launched (vec 0x87 firmware,
+          vec 0x01 OS)
+  v46ckd1 KD arm, wall 2658.8 s, exit 3 (pool deadline; bochs exited at 2200 s,
+          runner then hit the known ConvertTo-Json pathology and no RESULT.json -
+          same as v44). Raw evidence copied:
+          symbols\kd\v46ckd1\kdclient\{cpu_probe.txt,cpu_probe.csv,cpu_probe.json,
+          kd_events.txt,serial.log}
+          3 samples t=1331/1578/1914 s:
+            KeNumberProcessors=2  Group0=2  KeMaximumProcessors=2
+            KeActiveProcessors Count=1 Size=32 bitmap0=0x3
+            cpu0/cpu1 PRCBs distinct, number 0/1, idleHalt=1
+            KiBugCheckData=0  VERDICT installed=2 online_bitmap0=0x3
+
+KAT COUNT: 146/0 (base 142 + S3_PARK_A20_STUB + CR3_VALUE_POLICY +
+DR6_SINGLE_STEP_BS + CPUID_LEAF_0B_CORE_COUNT); v45's VM86_LAUNCH_MASKS on the
+sibling branch makes the merged expectation 147.

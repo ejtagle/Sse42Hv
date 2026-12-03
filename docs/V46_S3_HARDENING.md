@@ -345,6 +345,13 @@ KiBugCheckData code=0x0 p1=0x0 p2=0x0 p3=0x0 p4=0x0 (no bugcheck)
 VERDICT: installed=2  KeActiveProcessors.Count=1  online_bitmap0=0x3
 ```
 
+The arm's pool result is **exit=3 (pool deadline, wall 2658.8 s)**: bochs itself
+exited at the 2200 s budget, then the runner spent the remaining time in the
+known `ConvertTo-Json` pathology and never wrote `RESULT.json` (the same failure
+v44 recorded for its KD arm).  All raw evidence was copied before that point and
+the KD media's sha256 was re-verified unchanged after the arm
+(`DDC70CE8…5F13`).
+
 `NUMBER_OF_PROCESSORS` is derived by WinPE from `KeNumberProcessors`, so the
 kernel probe is the authoritative value (2).  The shell frame in this arm shows
 the prompt but the injected `set N` keystrokes did not echo - Bochs reported
