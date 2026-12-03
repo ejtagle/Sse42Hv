@@ -3025,7 +3025,24 @@ EmulatorCheckXmmGuards (
     //
     Cr4 = 0;
     if (EFI_ERROR (VmxRead (VMCS_GUEST_CR0, &Cr0))) {
-      return EFI_SUCCESS;
+      //
+      // v48 (audit L-01): fail CLOSED when VMX is actually running: a failed
+      // VMREAD used to skip the CR0.EM / CR4.OSFXSR #UD checks and the
+      // CR0.TS #NM check, letting the emulator clobber XMM state the guest's
+      // #NM handler was supposed to save.  The dispatcher turns
+      // EFI_DEVICE_ERROR into a guest #GP.
+      //
+      // EXCEPTION: the synthetic boot KAT harness runs with VMX OFF (there is
+      // no VMCS to read) and drives the emulator directly.  That is not a
+      // fail-open case; there is no guest state to enforce.  Distinguish it by
+      // this CPU's VmxOn flag instead of by "the VMREAD failed".
+      //
+      UINTN  GuardCpu = VmxGetCurrentCpuIndex ();
+
+      if ((GuardCpu >= SSE42HV_MAX_VCPU) || !gVmxContext[GuardCpu].VmxOn) {
+        return EFI_SUCCESS;
+      }
+      return EFI_DEVICE_ERROR;
     }
     Cr4 = VmxGetGuestCr4View ();
   }
@@ -3270,7 +3287,19 @@ EmulatorEmulate (
   VMX_BENCH_START (VmxBenchSlotEmuDecode);
   Status = Decode (&Decoded);
   VMX_BENCH_STOP (VmxBenchSlotEmuDecode);
-  if (EFI_ERROR (Status)) return Status;
+  if (EFI_ERROR (Status)) {
+    //
+    // v48 (audit L-02): the second-page fetch above is speculative.  If it
+    // faulted, the walker recorded a pending #PF; but the decoder rejected the
+    // instruction entirely, so the instruction never touched that page.  Drop
+    // the speculative fault - otherwise the dispatcher delivers a spurious
+    // guest #PF for a page the instruction never accessed.  The real
+    // page-crossing case is the length check below: Decode succeeds and
+    // Length > Available keeps the pending fault.
+    //
+    EmulatorClearPendingFault ();
+    return Status;
+  }
   if (Decoded.Length > Available) return EFI_NO_MAPPING;
   EmulatorClearPendingFault ();
   VMX_BENCH_START (VmxBenchSlotEmuExec);

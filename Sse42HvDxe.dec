@@ -43,22 +43,17 @@
   #
   # Whether to crash (CpuDeadLoop) on an unhandled VM-exit.
   #
-  # V38A (audit P3): the default is now TRUE.  An exit reason with no handler
-  # means the hypervisor does not know what the instruction did; the old FALSE
-  # default advanced the guest RIP by the exit instruction length and resumed,
-  # i.e. it silently skipped an instruction whose side effects it never
-  # performed.  That is silent divergence from architectural behaviour, and it
-  # is exactly how a task-switch or GETSEC exit used to disappear.  A halt is
-  # loud and diagnosable (POST/ring evidence), which is the correct failure mode
-  # for a hypervisor.
+  # v48 (audit M-09): the SHIPPED default is FALSE.  An exit reason with no
+  # handler means the hypervisor does not know what the instruction did; the
+  # V38A audit made TRUE the default because skip-and-resume silently loses the
+  # instruction's side effects.  That is the right default for a bring-up rig,
+  # but a single unimplemented exit form (or an emulator defect) would then
+  # brick a field machine instead of letting the guest's own handler run.
+  # FALSE advances the guest RIP by the exit instruction length (or halts when
+  # the length is unusable) and counts the event; it does NOT inject #UD - that
+  # would change the instruction's meaning.  Bring-up builds can set it TRUE.
   #
-  # FALSE is kept for bring-up builds that must limp through an unknown exit:
-  # the dispatcher then advances RIP by VMCS_RO_EXIT_INSTR_LENGTH (or halts
-  # when the length is unusable).  It does NOT inject #UD - that would change
-  # the instruction's meaning.  (The comment here used to claim #UD; it never
-  # did.)
-  #
-  gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit|TRUE|BOOLEAN|0x00000002
+  gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit|FALSE|BOOLEAN|0x00000002
 
   #
   # VM86 firmware-thunk unhandled #GP policy.  FALSE (default): skip the
@@ -172,7 +167,12 @@
 
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
-gSse42HvTokenSpaceGuid.PcdSse42HvShadowPaging|FALSE|BOOLEAN|0x00000008
+  #
+  # v48 (audit H-01) TEST-ONLY: force the post-AP launch-refusal path so the
+  # AP VMXOFF teardown + POST-halt behaviour can be exercised deliberately.
+  # FALSE in every shipped image.
+  #
+gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse|FALSE|BOOLEAN|0x00000023
 
   #
   # S3 WAKE CHAIN (docs/S3_WAKE_CHAIN_DESIGN.md): when the firmware has no

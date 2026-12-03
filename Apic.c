@@ -779,20 +779,31 @@ ApicIcrWaitIdle (
   IN CONST CHAR8      *What
   )
 {
-  UINTN  Spin;
+  UINTN   Spin;
+  UINT64  Start;
 
+  //
+  // v48 (audit F-11): bound by TSC time (~1 ms at the conservative 3.2 GHz
+  // tick rate), not by an iteration count.  The old 10,000-iteration loop was
+  // only approximately a millisecond and scaled with the host's clock; a
+  // wedged LAPIC must not hold VMX root (IF=0) longer than the policy limit.
+  //
+  Start = AsmReadTsc ();
   for (Spin = 0; Spin < APIC_ICR_SPIN_LIMIT; Spin++) {
     if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
       return TRUE;
+    }
+    if ((AsmReadTsc () - Start) >= (UINT64)SSE42HV_TSC_TICKS_PER_MS) {
+      break;
     }
     CpuPause ();
   }
   InterlockedIncrement (&mApicIcrTimeouts);
   if ((mApicIcrTimeouts <= 8) || ((mApicIcrTimeouts % 256) == 0)) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] APIC: ICR delivery-status stayed busy for %u polls (%a) - "
-            "giving up; that IPI may be lost (%lu timeout(s))\n",
-            (UINT32)APIC_ICR_SPIN_LIMIT, What, (UINT64)mApicIcrTimeouts));
+            "[Sse42Hv] APIC: ICR delivery-status stayed busy for %u polls / "
+            "~1 ms (%a) - giving up; that IPI may be lost (%lu timeout(s))\n",
+            (UINT32)Spin, What, (UINT64)mApicIcrTimeouts));
   }
   return FALSE;
 }
@@ -1315,6 +1326,20 @@ ApicSendInitIpi (
     return EFI_TIMEOUT;
   }
 
+  //
+  // v48 (audit L-06): an xAPIC destination field is 8 bits.  The callers only
+  // pass IDs from the 256-entry map today, but a future caller with a
+  // truncated ID would silently target a DIFFERENT CPU; ApicSendIcrPhysical
+  // already refuses this, so the two helpers must agree.
+  //
+  if (DestApicId > 0xFF) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] APIC: INIT destination APIC ID 0x%x does not fit the "
+            "xAPIC 8-bit field - refusing (would target 0x%x)\n",
+            DestApicId, DestApicId & 0xFF));
+    return EFI_INVALID_PARAMETER;
+  }
+
   *IcrHighReg = ((DestApicId & 0xFF) << 24);
   *IcrLowReg  = XAPIC_ICR_INIT_ASSERT;
 
@@ -1357,6 +1382,14 @@ ApicSendSipi (
 
   if (!ApicIcrWaitIdle (IcrLowReg, "SIPI pre-write")) {
     return EFI_TIMEOUT;
+  }
+
+  if (DestApicId > 0xFF) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] APIC: SIPI destination APIC ID 0x%x does not fit the "
+            "xAPIC 8-bit field - refusing (would target 0x%x)\n",
+            DestApicId, DestApicId & 0xFF));
+    return EFI_INVALID_PARAMETER;
   }
 
   *IcrHighReg = ((DestApicId & 0xFF) << 24);

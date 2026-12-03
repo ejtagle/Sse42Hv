@@ -2235,6 +2235,15 @@ S3TestTriggerArm (
 //
 STATIC BOOLEAN  mRefuseGuestLaunch = FALSE;
 
+//
+// v48 (audit M-03 / F-06): the copy-sync check now runs in every build (the
+// manifest is production code in VmxHost.c).  This flag makes it one-shot even
+// when the ReadyToBoot callback runs before relocation and the entry point then
+// runs it again after the launch; the debug-only RIP-progress check keeps its
+// own flag.
+//
+STATIC BOOLEAN  mCopySyncRan = FALSE;
+
 #if SSE42HV_DEBUG_CHECKS
 //
 // Set once the debug copy-sync/RIP-progress checks have run against the live
@@ -2445,15 +2454,32 @@ Sse42HvReadyToBootCallback (
             Took, Took / (S3_TEST_TSC_MHZ * 1000), S3_TEST_TSC_MHZ));
   }
 
+  //
+  // v48 (audit M-03 / F-06): production copy-sync check.  It is one bounded
+  // CompareMem pass over ~20 fields per present CPU and it runs in every build.
+  // When this callback precedes relocation it is a no-op; the post-launch site
+  // in the entry point runs it for the Bochs boot-option ordering.
+  //
+  if (!mCopySyncRan &&
+      (VmxHostCopyOf ((VOID *)gVmxContext) != (VOID *)gVmxContext)) {
+    UINTN  Drift = VmxHostCheckCopySync ();
+
+    mCopySyncRan = TRUE;
+    if (Drift != 0) {
+      //
+      // A publish was forgotten: the exit path is reading the copy's stale
+      // value.  Before the launch this is a hard reason to refuse; after it
+      // (the callback can run as the guest) the ERROR line is the only option.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] COPY-SYNC: %lu field(s) drifted - refusing the guest "
+              "launch so the mismatch is not consumed silently\n",
+              (UINT64)Drift));
+      mRefuseGuestLaunch = TRUE;
+    }
+  }
 #if SSE42HV_DEBUG_CHECKS
-  //
-  // v46 (audit): two-image copy-sync check, at the last moment before the OS
-  // reads ACPI and after every publish point has run.  On firmware where this
-  // callback precedes the driver entry (the Bochs boot-option harness) the copy
-  // does not exist yet; the post-launch site in the entry point then runs it.
-  //
-  if (VmxHostCopyOf ((VOID *)gVmxContext) != (VOID *)gVmxContext) {
-    (VOID)VmxHostCheckCopySync ();
+  if (!mDebugChecksRan) {
     VmxRipProgressSummary ();
     mDebugChecksRan = TRUE;
   }
@@ -2709,6 +2735,209 @@ Sse42HvApTeardownSweep (
             (UINT64)TornDown, (UINT64)Failed, (UINT64)NumCpus));
   }
   return (Failed > 0) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+
+//
+// v48 (audit H-01): did any AP actually enter VMX non-root?
+//
+STATIC
+BOOLEAN
+Sse42HvAnyApLaunched (
+  IN UINTN  NumCpus
+  )
+{
+  UINTN  i;
+
+  for (i = 1; i < NumCpus && i < SSE42HV_MAX_VCPU; i++) {
+    if (mApLaunchStatus[i] == ApStateLaunched) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+//
+// v48 (audit H-01): bring every launched AP out of VMX operation before the
+// BSP decides anything.
+//
+// The APs are in VMX non-root; the BSP cannot execute VMXOFF on their behalf.
+// The shared arena mailbox tells each AP's exit handler to do it on its own
+// CPU (VmxApTeardownSelf in VmxExit.c).  Waking an AP depends on its park
+// shape:
+//   * self-started AP parked in WAIT_FOR_SIPI: a SIPI is the architectural
+//     wake-up (reason 4); any vector reaches the handler, which tears down
+//     before it would launch anything;
+//   * firmware AP parked in HLT / running the MP idle loop: an INIT is the
+//     exit that HandleInit consumes (INIT exiting is armed on AP VMCSes).
+//
+// Returns TRUE only when every launched AP acknowledged its own VMXOFF.  A
+// FALSE does NOT mean "continue": the caller POST-halts the machine.
+//
+STATIC
+BOOLEAN
+Sse42HvApTeardownAll (
+  IN UINTN  NumCpus
+  )
+{
+  UINT64  Phys   = gVmxHostBlock.ApTeardownPhys;
+  UINTN   i;
+  UINTN   Expected = 0;
+  UINTN   Acked    = 0;
+  UINTN   Phase;
+  UINT64  Deadline;
+  UINT8   Sent[SSE42HV_MAX_VCPU];
+
+  if (Phys == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] AP teardown: no shared mailbox (arena allocation "
+            "failed) - cannot reach the launched APs\n"));
+    return FALSE;
+  }
+
+  ZeroMem (Sent, sizeof (Sent));
+  //
+  // Clear the old acks, then publish the request.  MemoryFence before the
+  // IPIs so no AP can observe the request byte before the acks are zero.
+  //
+  SetMem ((VOID *)(UINTN)Phys, 1 + 1 + SSE42HV_MAX_VCPU, 0);
+  MemoryFence ();
+  *(volatile UINT8 *)(UINTN)Phys = SSE42HV_AP_TEARDOWN_MAGIC;
+  MemoryFence ();
+
+  //
+  // Wake strategy, in this order:
+  //   1. SIPI (vector 0).  A CPU parked in WAIT_FOR_SIPI takes this as the
+  //      architectural reason-4 exit; a CPU in the HLT park wakes into the
+  //      guest and its next exit sees the request; an active guest takes it as
+  //      an interrupt and its next exit sees the request.  A SIPI never resets
+  //      a launched CPU, so it is safe to try FIRST.
+  //   2. INIT.  Some park shapes only produce the reason-3 INIT exit.  It is
+  //      second because an INIT resets the AP: if it were first and the AP did
+  //      not take the exit, the following SIPI would start it natively at
+  //      vector 0.
+  //
+  for (i = 1; i < NumCpus && i < SSE42HV_MAX_VCPU; i++) {
+    if (mApLaunchStatus[i] == ApStateLaunched) {
+      Expected++;
+      Sent[i] = TRUE;
+    }
+  }
+  if (Expected == 0) {
+    return TRUE;
+  }
+
+  for (Phase = 0; Phase < 2; Phase++) {
+    UINTN  Seen = 0;
+
+    for (i = 1; i < NumCpus && i < SSE42HV_MAX_VCPU; i++) {
+      EFI_STATUS  Status;
+
+      if (!Sent[i]) {
+        continue;
+      }
+      if (Phase == 0) {
+        Status = ApicSendSipi (gVmxContext[i].ApicId, 0);
+      } else {
+        Status = ApicSendInitIpi (gVmxContext[i].ApicId);
+      }
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] AP teardown: %a to CPU%lu (APIC %u) failed: %r\n",
+                (Phase == 0) ? "SIPI" : "INIT",
+                (UINT64)i, gVmxContext[i].ApicId, Status));
+      }
+    }
+
+    //
+    // 10 ms per phase is ~10x the architectural INIT latency; the AP's VMXOFF
+    // path is bounded and does not print until it has already acknowledged.
+    // TSC-bound, never iteration-bound (audit F-11).
+    //
+    Deadline = AsmReadTsc () + 10 * SSE42HV_TSC_TICKS_PER_MS;
+    while ((INT64)(AsmReadTsc () - Deadline) < 0) {
+      Seen = 0;
+      for (i = 1; i < NumCpus && i < SSE42HV_MAX_VCPU; i++) {
+        if (Sent[i] && (*(volatile UINT8 *)(UINTN)(Phys + 1 + i) != 0)) {
+          Seen++;
+        }
+      }
+      if (Seen >= Expected) {
+        break;
+      }
+      CpuPause ();
+    }
+    if (Seen >= Expected) {
+      break;
+    }
+  }
+
+  for (i = 1; i < NumCpus && i < SSE42HV_MAX_VCPU; i++) {
+    if (!Sent[i]) {
+      continue;
+    }
+    if (*(volatile UINT8 *)(UINTN)(Phys + 1 + i) != 0) {
+      Acked++;
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] AP teardown: CPU%lu (APIC %u) did NOT acknowledge "
+              "VMXOFF after SIPI+INIT within 20 ms\n",
+              (UINT64)i, gVmxContext[i].ApicId));
+    }
+  }
+  return (BOOLEAN)(Acked == Expected);
+}
+
+//
+// v48 (audit H-01/H-02): the single decision point for every refusal/failure
+// path that runs after AP bring-up.
+//
+// If no AP entered VMX non-root, the honest native fallback is still available:
+// the caller tears the BSP down, frees the host image/arena (VmxHostTeardown)
+// and returns EFI_SUCCESS with the image resident.
+//
+// If ANY AP was launched, "continue natively" is a lie: the APs are in VMX
+// non-root and the BSP is not.  Returning to firmware would give the OS a BSP
+// with no hypervisor and APs still virtualized by a half of the driver that no
+// longer manages them.  Attempt a complete AP VMXOFF teardown, then POST-halt
+// whether or not it succeeded.  This is deliberately a hard stop: the machine
+// cannot boot the target OS in this state anyway, and the alternative is silent
+// guest-physical corruption.  (Restating every AP's guest state natively is the
+// only way to keep the native fallback; it is not attempted - see the report.)
+//
+// Returns only when no AP was launched.
+//
+STATIC
+VOID
+Sse42HvRefuseOrFailStop (
+  IN UINTN        NumCpus,
+  IN CONST CHAR8  *Why
+  )
+{
+  BOOLEAN  AllDown;
+
+  if (!Sse42HvAnyApLaunched (NumCpus)) {
+    return;
+  }
+
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] FAIL-CLOSED (%a): APs are already in VMX non-root and the "
+          "BSP is not.  Refusing the native fallback: tearing every AP down "
+          "and halting instead of continuing with a split-brain machine\n",
+          Why));
+
+  AllDown = Sse42HvApTeardownAll (NumCpus);
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] AP teardown: %a.  The reserved image/arena are NOT freed: "
+          "each AP halts inside the relocated image and an NMI would vector "
+          "through it; the machine stops here (POST 0xE3) until reset\n",
+          AllDown ? "every launched AP left VMX" : "one or more APs did not answer"));
+
+  //
+  // Do not free the relocated image/arena here even when every AP acked: the
+  // acked APs halt inside that image with IF=0 and cannot be unwound safely.
+  //
+  IoWrite8 (0x80, 0xE3);
+  CpuDeadLoop ();
 }
 
 //
@@ -3609,6 +3838,19 @@ Sse42HvDxeEntry (
   }
 
   //
+  // v48 (audit H-01) TEST-ONLY: force the refusal path after AP bring-up so the
+  // AP-teardown/POST-halt behaviour can be exercised deliberately on the rig
+  // instead of waiting for a firmware that fails to virtualize a CPU.  Shipped
+  // PCD value is FALSE; the failtest build sets it TRUE.
+  //
+  if (FeaturePcdGet (PcdSse42HvTestForceRefuse)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] TEST: PcdSse42HvTestForceRefuse=TRUE - forcing the "
+            "post-AP refusal path (expect AP teardown + POST 0xE3)\n"));
+    mRefuseGuestLaunch = TRUE;
+  }
+
+  //
   // V38A (audit H-03): a firmware CPU that failed VMXON/VMLAUNCH is still
   // running natively, and the firmware's own MADT necessarily advertises it.
   // The sweep marked it absent; in the shipped xAPIC profile the MADT rewrite
@@ -3817,7 +4059,18 @@ Sse42HvDxeEntry (
       gBS->CloseEvent (ReadyToBootEvent);
       ReadyToBootEvent = NULL;
     }
+    //
+    // v48 (audit H-01): if APs are already in VMX non-root this POST-halts
+    // (after trying to VMXOFF every AP); with no AP launched it returns and
+    // the native fallback below is honest.
+    //
+    Sse42HvRefuseOrFailStop (NumCpus, "protocol install failed");
     VmxTeardown ();
+    //
+    // v48 (audit H-02): no AP is executing the relocated image on this path,
+    // so the image and the arena can be released.
+    //
+    VmxHostTeardown ();
     return EFI_SUCCESS;
   }
 
@@ -3864,7 +4117,15 @@ Sse42HvDxeEntry (
       gBS->CloseEvent (ReadyToBootEvent);
       ReadyToBootEvent = NULL;
     }
+    //
+    // v48 (audit H-01/H-02): same decision as the protocol-install path.  A
+    // 1-CPU/refused-before-APs machine still gets the native fallback with the
+    // host image/arena released; a machine whose APs are already virtualized
+    // halts here (POST 0xE3) rather than handing the firmware a split brain.
+    //
+    Sse42HvRefuseOrFailStop (NumCpus, "launch gate refused");
     VmxTeardown ();
+    VmxHostTeardown ();
     return EFI_SUCCESS;
   }
 
@@ -3887,6 +4148,12 @@ Sse42HvDxeEntry (
     // block here: v42 moved AP bring-up before this point, so an AP may already
     // be running its VM-exit code from that block.
     //
+    // v48 (audit H-01): if any AP is launched, this call tears it down and
+    // POST-halts; it never returns.  With no AP launched, the native fallback
+    // below is safe and VmxHostTeardown runs after the TPL is restored (it is a
+    // boot service).
+    //
+    Sse42HvRefuseOrFailStop (NumCpus, "BSP VmxInitialize failed");
     VmxTeardown ();
     gBS->RestoreTPL (OldTpl);
     gBS->UninstallMultipleProtocolInterfaces (
@@ -3903,6 +4170,11 @@ Sse42HvDxeEntry (
       gBS->CloseEvent (ReadyToBootEvent);
       ReadyToBootEvent = NULL;
     }
+    //
+    // v48 (audit H-02): the TPL is restored and no AP ever entered the
+    // relocated image, so this is now safe.
+    //
+    VmxHostTeardown ();
     return EFI_SUCCESS;
   }
 
@@ -3956,6 +4228,12 @@ Sse42HvDxeEntry (
     //
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] BSP launch failed: %r - continuing natively\n", Status));
+    //
+    // v48 (audit H-01): with APs already in VMX non-root this call tears them
+    // down and POST-halts; it returns only when no AP was launched, in which
+    // case the rest of this block is the honest native fallback.
+    //
+    Sse42HvRefuseOrFailStop (NumCpus, "BSP VMLAUNCH failed");
     VmxTeardown ();
     gBS->RestoreTPL (OldTpl);
     gBS->UninstallMultipleProtocolInterfaces (
@@ -3972,6 +4250,10 @@ Sse42HvDxeEntry (
       gBS->CloseEvent (ReadyToBootEvent);
       ReadyToBootEvent = NULL;
     }
+    //
+    // v48 (audit H-02): no AP is executing the relocated image on this path.
+    //
+    VmxHostTeardown ();
     return EFI_SUCCESS;
   }
 
@@ -4043,14 +4325,19 @@ Sse42HvDxeEntry (
           FeaturePcdGet (PcdSse42HvVm86GpHalt)
             ? "HALT (fail-closed)" : "skip instruction + resume (shipped)"));
 
+//
+// v48 (audit M-03 / F-06): if the ReadyToBoot callback ran before this image
+// was relocated (Bochs boot-option ordering) it could not compare the two
+// images; do it here, now that the relocated copy is live and every entry-time
+// publish is done.  This is production code; the RIP-progress summary stays
+// debug-only.
+//
+if (!mCopySyncRan) {
+  (VOID)VmxHostCheckCopySync ();
+  mCopySyncRan = TRUE;
+}
 #if SSE42HV_DEBUG_CHECKS
-  //
-  // v46 (audit): if the ReadyToBoot callback ran before this image was relocated
-  // (Bochs boot-option ordering) it could not compare the two images; do it here,
-  // now that the relocated copy is live and every entry-time publish is done.
-  //
   if (!mDebugChecksRan) {
-    (VOID)VmxHostCheckCopySync ();
     VmxRipProgressSummary ();
     mDebugChecksRan = TRUE;
   }

@@ -665,6 +665,7 @@ LapicSendIpi (
   volatile UINT32  *IcrHiReg;
   volatile UINT32  *IcrLoReg;
   UINTN             Spin;
+  UINT64            Start;
 
   IcrHiReg = (volatile UINT32 *)(ApicBase + LAPIC_ICR_HIGH_OFF);
   IcrLoReg = (volatile UINT32 *)(ApicBase + LAPIC_ICR_LOW_OFF);
@@ -672,12 +673,27 @@ LapicSendIpi (
   *IcrHiReg = DestApicId << 24;
   *IcrLoReg = IcrLow;
 
+  //
+  // v48 (audit F-11): the bound is TIME, not a loop count.  The old
+  // 20,000,000-iteration loop was ~70-100 ms of VMX root with IF=0 on a
+  // wedged LAPIC, and scaled with the host clock.  ~1 ms at the conservative
+  // 3.2 GHz tick rate is enough for an architectural ICR handshake and never
+  // holds root for a SIPI window.
+  //
+  Start = AsmReadTsc ();
   for (Spin = 0; Spin < 20000000; Spin++) {
     if ((*IcrLoReg & LAPIC_DELIVERY_BUSY) == 0) {
       return TRUE;
     }
+    if ((AsmReadTsc () - Start) >= (UINT64)SSE42HV_TSC_TICKS_PER_MS) {
+      break;
+    }
+    CpuPause ();
   }
 
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] S3: ICR delivery stuck for ~1 ms (dest APIC %u, ICR 0x%x)\n",
+          DestApicId, IcrLow));
   return FALSE;
 }
 
@@ -757,6 +773,7 @@ Sse42HvApSelfStart (
   UINTN                   ApicBase;
   UINTN                   Spin;
   UINTN                   i;
+  UINT64                  Deadline;
   AP_SELF_START_CONTEXT  *Context;
   UINT64                  Cr3;
   UINT64                  Cr0;
@@ -923,9 +940,15 @@ Sse42HvApSelfStart (
   //
   // Give the INIT time to reset the AP (architecturally 10 ms).  No
   // gBS->Stall: the caller holds TPL_HIGH_LEVEL across the whole root-mode
-  // window, so this must be a pure busy wait.
+  // window, so this must be a pure busy wait.  v48 (audit F-11): the wait is
+  // explicitly time-bounded (10 ms), with the iteration cap kept only as a
+  // backstop for a broken TSC.
   //
+  Deadline = AsmReadTsc () + 10 * SSE42HV_TSC_TICKS_PER_MS;
   for (Spin = 0; Spin < 2000000; Spin++) {
+    if ((INT64)(AsmReadTsc () - Deadline) >= 0) {
+      break;
+    }
     CpuPause ();
   }
   if (!LapicSendIpi (ApicBase, ApicId, IPI_SIPI ((UINT32)Ctx->SelfStartVector)) ||
@@ -3411,7 +3434,10 @@ S3PerformArmedSleep (
   UINTN             ApicBase;
   UINTN             i;
   UINTN             Parked;
+  UINTN             Expected;
+  UINTN             Failed;
   UINTN             Spin;
+  UINT64            Deadline;
 
   Ctx = &gVmxContext[0];
   ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
@@ -3445,37 +3471,62 @@ S3PerformArmedSleep (
   // spinning in the park-guest HLT loop.
   //
   Parked = 0;
+  Expected = 0;
+  Failed = 0;
   for (i = 1; i < Ctx->S3NumCpus && i < SSE42HV_MAX_VCPU; i++) {
-    if (ApicBase == 0 || gVmxContext[i].ParkSlotAddr == 0) {
+    //
+    // v48 (audit M-02): the park set is decided up front.  An AP that has no
+    // park slot/flag (or no local APIC) cannot be parked, and sleeping anyway
+    // would leave it running guest code while the BSP powers the platform
+    // down - the exact race the function's header promises to prevent.  Count
+    // it, and do not touch any AP if the configuration is already incomplete.
+    //
+    if (ApicBase == 0 ||
+        gVmxContext[i].ParkSlotAddr == 0 ||
+        gVmxContext[i].ParkFlagAddr == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3 entry: AP %lu (APIC %u) has no usable park slot "
+              "(apic=0x%lx slot=0x%lx flag=0x%lx) - S3 must not proceed\n",
+              (UINT64)i, gVmxContext[i].ApicId, (UINT64)ApicBase,
+              (UINT64)gVmxContext[i].ParkSlotAddr,
+              (UINT64)gVmxContext[i].ParkFlagAddr));
+      Failed++;
       continue;
     }
+    Expected++;
+
     //
     // Request the park and clear the flag before the INIT (see the resume
     // path - the INIT-exit handler parks the AP without needing a SIPI).
     //
     gVmxContext[i].ParkRequested = TRUE;
-    if (gVmxContext[i].ParkFlagAddr != 0) {
-      *(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr = 0;
-    }
+    *(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr = 0;
     if (!LapicSendIpi (ApicBase, gVmxContext[i].ApicId, IPI_INIT)) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3 entry: INIT IPI to AP %lu (APIC %u) stuck\n",
               (UINT64)i, gVmxContext[i].ApicId));
+      Failed++;
       continue;
     }
 
     //
     // Poll briefly for the INIT-exit park (sets the flag + HLT).  If it
     // succeeded, skip the SIPIs (the interpreter cannot run the 0F-prefixed
-    // park stub).
+    // park stub).  v48 (audit F-11): time-bounded, not iteration-bounded.
     //
+    Deadline = AsmReadTsc () + 5 * SSE42HV_TSC_TICKS_PER_MS;
     for (Spin = 0; Spin < 1000000; Spin++) {
       if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
         break;
       }
+      if ((INT64)(AsmReadTsc () - Deadline) >= 0) {
+        break;
+      }
+      CpuPause ();
     }
     if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
       Parked++;
+      gVmxContext[i].ParkRequested = FALSE;
       continue;
     }
 
@@ -3484,26 +3535,54 @@ S3PerformArmedSleep (
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3 entry: SIPI to AP %lu (APIC %u) stuck\n",
               (UINT64)i, gVmxContext[i].ApicId));
+      Failed++;
       continue;
     }
+    Deadline = AsmReadTsc () + 20 * SSE42HV_TSC_TICKS_PER_MS;
     for (Spin = 0; Spin < 40000000; Spin++) {
       if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
-        Parked++;
-        gVmxContext[i].ParkRequested = FALSE;
         break;
       }
+      if ((INT64)(AsmReadTsc () - Deadline) >= 0) {
+        break;
+      }
+      CpuPause ();
     }
-    if (Spin >= 40000000) {
+    if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
+      Parked++;
+      gVmxContext[i].ParkRequested = FALSE;
+    } else {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] S3 entry: AP %lu (APIC %u) did not park\n",
               (UINT64)i, gVmxContext[i].ApicId));
+      Failed++;
     }
   }
 
   if (Ctx->S3NumCpus > 1) {
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] S3 entry: %lu/%lu AP(s) parked\n",
-            (UINT64)Parked, (UINT64)(Ctx->S3NumCpus - 1)));
+            "[Sse42Hv] S3 entry: %lu/%lu AP(s) parked (%lu configuration "
+            "or IPI failure(s))\n",
+            (UINT64)Parked, (UINT64)(Ctx->S3NumCpus - 1), (UINT64)Failed));
+  }
+
+  //
+  // v48 (audit M-02): fail closed if ANY expected AP did not park.  The old
+  // code logged and continued to VMXOFF + the real SLP_EN write, leaving an
+  // AP in VMX non-root while the platform powered down.  There is no safe way
+  // to resume the guest either (some APs may already be in the park stub, and
+  // their OS trampoline vector is not known for firmware-started APs), so the
+  // only honest outcome is to stop with a POST code: do not sleep, do not
+  // continue on a half-parked machine.
+  //
+  if ((Failed != 0) || (Parked != Expected)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 entry: REFUSING to sleep - %lu expected AP(s), %lu "
+            "parked, %lu failure(s).  A running/virtualized AP must never race "
+            "the platform power-down; halting (POST 0xE4) instead.\n",
+            (UINT64)Expected, (UINT64)Parked, (UINT64)Failed));
+    IoWrite8 (0x80, 0xE4);
+    CpuDeadLoop ();
   }
 
   //

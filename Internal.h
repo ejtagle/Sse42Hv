@@ -917,10 +917,31 @@ VmxResumeFailure (
   dead vCPU.
 **/
 VOID
+EFIAPI
 VmxHostPageFaultFatal (
   IN UINT64  Cr2,
   IN UINT64  Rip
   );
+
+//
+// v48 (audit M-08 / F-09): the handler is reached from hand-written assembly
+// (VmxHostPfHandler in VmxExitAsm.S), so its calling convention is part of the
+// asm/C contract, not an implementation detail.  It MUST be EFIAPI: on the
+// CLANGPDB x64 build (MS ABI) arguments arrive in RCX/RDX; a plain SysV
+// declaration makes the diagnostic print whatever RDI/RSI happened to hold.
+// The assembly was changed to pass RCX/RDX and reserve the 32-byte shadow
+// space, and this assertion makes a future edit that drops EFIAPI a build
+// error instead of a garbled fatal line.
+//
+#if defined (__GNUC__) || defined (__clang__)
+typedef VOID (EFIAPI *VMX_PF_FATAL_ABI) (UINT64, UINT64);
+STATIC_ASSERT (
+  __builtin_types_compatible_p (__typeof__ (&VmxHostPageFaultFatal),
+                                VMX_PF_FATAL_ABI),
+  "VmxHostPageFaultFatal must be EFIAPI (MS x64 ABI): VmxExitAsm.S passes "
+  "CR2/RIP in RCX/RDX"
+  );
+#endif
 
 //
 // ASM helpers - implemented in VmxAsm.S / VmxAsm.asm.  These return
@@ -1407,6 +1428,33 @@ VmxCpuIndexFromHostStack (
 #define VMX_HOST_STACK_SIZE   (1u << VMX_HOST_STACK_SHIFT)
 
 //
+// v48 (audit M-07): a valid VMX-root frame cannot sit in the top 0x100 bytes of
+// its own slot: HOST_RSP is loaded as slot_base + VMX_HOST_STACK_SIZE - 0x100
+// and only decreases from there.  A frame observed at offset
+// [VMX_HOST_STACK_SIZE - 0x100, VMX_HOST_STACK_SIZE) is therefore an overflow
+// from the NEXT slot, and the fast index would name the wrong vCPU.  Both the
+// C resolver and the trampoline reject that range and fall back to CPUID
+// (fail closed onto the always-correct slow path).
+//
+#define VMX_HOST_STACK_TOP_GUARD  (VMX_HOST_STACK_SIZE - 0x100)
+
+//
+// v48 (audit F-11): root-mode busy-wait budgets are expressed in TSC ticks,
+// never loop iterations.  This is the conservative tick-per-millisecond figure
+// used to convert the ~1 ms policy limit into ticks on every supported part
+// (3.2 GHz); a slower part simply gets a shorter real-time wait and a faster
+// one a proportionally longer one.
+//
+#define SSE42HV_TSC_TICKS_PER_MS  3200000ULL
+
+//
+// v48 (audit H-01): byte 0 of gVmxHostBlock.ApTeardownPhys.  The BSP writes it
+// when it refuses/fails the guest launch after APs are already in VMX non-root;
+// every AP's next VM exit sees it and executes VMXOFF before halting.
+//
+#define SSE42HV_AP_TEARDOWN_MAGIC  0xA5
+
+//
 // Base of the contiguous host-stack pool (0 = pool unavailable: the fast path
 // is off and every resolver takes its slow path).  Read directly by
 // VmxExitAsm.S, so it must have global linkage.
@@ -1543,8 +1591,12 @@ VmxRead (
 //   VmxHostNotifyExitBootServices - record the transition so no future
 //                     teardown path touches gBS after the OS owns the
 //                     machine.  No-op today except for the snapshot.
-//   VmxHostTeardown  - release the host block (driver-load failure path
-//                     only; never called after ExitBootServices).
+//   VmxHostTeardown  - release the relocated image and the runtime arena.
+//                     v48 (audit H-02): called only from the native-fallback
+//                     path that runs when NO AP was ever launched.  After an
+//                     AP launch it is deliberately not called: the APs halt
+//                     inside the relocated image, so freeing it would be a
+//                     use-after-free (the refusal path POST-halts instead).
 // -------------------------------------------------------------------
 EFI_STATUS
 VmxHostPrepare (
@@ -1584,6 +1636,38 @@ VmxHostSyncScalar (
 UINTN
 VmxHostCheckCopySync (
   VOID
+  );
+
+//
+// v48 (audit F-10): compile-time/runtime arena-budget accounting check.  Pure
+// arithmetic over the constants in VmxHost.c; the boot KAT calls it so an
+// under-sized arena is a named startup failure instead of a mysterious
+// "park VMCS arena exhausted" later in S3 arming (the v46 live-lock class).
+//
+BOOLEAN
+VmxHostArenaBudgetSelfTest (
+  VOID
+  );
+
+//
+// v48 (audit F-01): one-shot root-NMI injection bookkeeping test.  Exercises
+// the consume-at-next-exit rule without touching a VMCS (see VmxExit.c).
+//
+BOOLEAN
+VmxNmiOneShotSelfTest (
+  VOID
+  );
+
+//
+// v48 (audit F-03): the predicate shared by the single-shot and REP string-I/O
+// paths.  TRUE means the access must be forwarded to real hardware (a firmware
+// BSP thunk or the S3 wake guest); FALSE means it is an AP SIPI stub and the
+// access is discarded.
+//
+BOOLEAN
+Vm86StringIoForwards (
+  IN BOOLEAN  GuestVm86Mode,
+  IN BOOLEAN  WakeGuestMode
   );
 
 ///
@@ -1737,7 +1821,16 @@ VmxHostVaToPa (
 // -------------------------------------------------------------------
 typedef struct {
   UINT64    Pml4Phys;          ///< Identity-mapped 4-level page tables (CR3 value)
-UINT64    Pdpt32Phys;        ///< 4-entry PAE PDPT (Present only) for non-IA-32e guests
+  UINT64    Pdpt32Phys;        ///< 4-entry PAE PDPT (Present only) for non-IA-32e guests
+  ///
+  /// v48 (audit H-03): the legacy-PAE PDPT above is now allocated from the
+  /// runtime arena, so the N9 U/S=0 hardening covers it.  This page is the
+  /// shared AP-teardown mailbox used by the refusal/failure paths: byte 0 is
+  /// the request magic, bytes 1..64 are the per-CPU "VMX is off" acks.  It is
+  /// arena-backed so every image copy and every CPU sees the same memory
+  /// (the relocated image's gVmxHostBlock is a *copy* of this struct).
+  ///
+  UINT64    ApTeardownPhys;
   VOID     *GuestGdt;          ///< Private GDT (>= 0x100 bytes)
   UINT16    GuestGdtLimit;
   VOID     *Tss;               ///< 64-bit TSS (>= 0x68 bytes)

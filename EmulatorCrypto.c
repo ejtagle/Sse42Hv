@@ -1188,6 +1188,15 @@ EmuRdrandRdseed (
   if (In->Map != 2 || In->Opcode != 0xC7 || In->Mod != 3) {
     return EFI_UNSUPPORTED;
   }
+  //
+  // v48 (audit L-07): RDRAND/RDSEED (0F C7 /6, /7) do not accept a F2 or F3
+  // prefix; hardware raises #UD.  The decoder keeps the prefix flags, so
+  // reject them here instead of executing the unprefixed instruction and
+  // reporting success.
+  //
+  if (In->Legacy.HasF2 || In->Legacy.HasF3) {
+    return EFI_UNSUPPORTED;
+  }
   RegField = In->Reg;
   if (RegField != 6 && RegField != 7) {
     return EFI_UNSUPPORTED;

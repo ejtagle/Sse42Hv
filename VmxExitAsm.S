@@ -274,6 +274,19 @@ ASM_PFX(VmxAsmHostEntry):
     jz     .Lcpuidx_cpuid
     mov    %rsp, %rax
     sub    %rdx, %rax
+    #
+    # v48 (audit M-07): HOST_RSP starts at slot_base + 0x7F00 and only
+    # decreases, so an offset at or above 0x7F00 inside the computed slot is
+    # impossible for that slot's own frame: it is the NEXT slot's stack that
+    # overflowed into this one.  Reject it and let CPUID name the real vCPU
+    # (fail closed onto the always-correct path); the old >= 0x200 check only
+    # caught a frame that had already wrapped below its own slot base, which is
+    # exactly the aliasing case it could not distinguish from a deep frame.
+    #
+    mov    %rax, %rcx
+    and    $0x7FFF, %ecx
+    cmp    $0x7F00, %ecx
+    jae    .Lcpuidx_cpuid
     shr    $HOST_STACK_SHIFT, %rax
     #
     # L-01: bound the derived index by the PUBLISHED slot count, not by 0x100.
@@ -585,6 +598,14 @@ ASM_PFX(VmxHostFatalException):
 # -----------------------------------------------------------------------------
 ASM_GLOBAL ASM_PFX(VmxMsrPassThroughRead)
 ASM_PFX(VmxMsrPassThroughRead):
+    #
+    # v48 (audit M-05): second EFIAPI argument = this vCPU's index, in EDX.
+    # RDMSR clobbers EDX:EAX even on the faulting path, so save the index in
+    # R10 before the instruction.  Nothing between here and the #GP recovery
+    # touches R10 (the exception handler only uses RAX/RCX/RDX), so the
+    # recovery can attribute the fault to the right CPU.
+    #
+    movl   %edx, %r10d
     rdmsr                          # ECX = MSR -> EDX:EAX
 .LVmxMsrReadEnd:
     shlq   $32, %rdx
@@ -680,16 +701,21 @@ ASM_PFX(VmxHostGpHandler):
     jmp    .Lgp_halt
 
 .Lgp_recover_read:
-    # Known pass-through RDMSR: skip its two bytes and return zero.
+    # Known pass-through RDMSR: skip its two bytes, return zero, and record
+    # that the CPU rejected the read (v48 audit M-05) so HandleMsrRead can
+    # deliver a real guest #GP(0) with RIP unadvanced instead of reporting a
+    # successful read of 0.
     #
-    # V31 (C-3): a rejected RDMSR returning 0 is defensible - the MSR is absent
-    # on this silicon, the guest booted on a CPU model that does not enumerate
-    # it, and every consumer of an absent MSR has to handle 0 anyway.  A
-    # rejected WRMSR is NOT defensible as success: Windows programs MTRRs, PAT
-    # and performance MSRs per-AP via IPI, so if one core's write is silently
-    # skipped while its sibling's succeeds the cores disagree about memory
-    # types / performance state, and the resulting divergence shows up much
-    # later as corruption with parameters that make no architectural sense.
+    # R10D = the vCPU index the caller passed as the second EFIAPI argument
+    # (the wrapper saved it before RDMSR clobbered EDX).  Zero-extend it and
+    # bounds-check before using it as an array index; the C caller clamps the
+    # index to a valid CPU, so an out-of-range value means corruption.
+    #
+    movl   %r10d, %r10d
+    cmpq   $64, %r10                 # SSE42HV_MAX_VCPU
+    jae    .Lgp_recover_read_nostore
+    movb   $1, ASM_PFX(mMsrReadGpFault)(%r10)
+.Lgp_recover_read_nostore:
     addq   $2, %rax
     movq   %rax, 8(%rsp)          # write back advanced RIP
     xorl   %eax, %eax             # RAX = 0
@@ -948,14 +974,22 @@ ASM_PFX(VmxHostNmiHandler):
 # Stack on entry (#PF pushes an error code):
 #   [RSP+0x00] error code   [RSP+0x08] saved RIP   [RSP+0x10] CS
 #   [RSP+0x18] RFLAGS       [RSP+0x20] saved RSP  [RSP+0x28] SS
-# The two values are read BEFORE the stack is realigned; RDI/RSI are free to
+# The two values are read BEFORE the stack is realigned; RCX/RDX are free to
 # clobber because this path never returns.
+#
+# v48 (audit M-08 / F-09): VmxHostPageFaultFatal is EFIAPI (MS x64 ABI), like
+# every other C function this file calls.  Arguments therefore go in RCX/RDX,
+# NOT RDI/RSI: the old code passed SysV registers while the CLANGPDB build read
+# MS registers, so the last-gasp diagnostic printed garbage.  The callee is
+# also entitled to the 32-byte shadow space, so reserve it (and keep RSP
+# 16-byte aligned at the CALL, as the ABI requires).
 #
 ASM_GLOBAL ASM_PFX(VmxHostPfHandler)
 ASM_PFX(VmxHostPfHandler):
-    movq    %cr2, %rdi
-    movq    8(%rsp), %rsi
+    movq    %cr2, %rcx
+    movq    8(%rsp), %rdx
     andq    $-16, %rsp
+    subq    $32, %rsp
     call    ASM_PFX(VmxHostPageFaultFatal)
 .LPf_halt:
     cli

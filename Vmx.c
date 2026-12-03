@@ -374,6 +374,18 @@ VmxCpuIndexFromHostStack (
     //
     return FALSE;
   }
+  if (Offset >= VMX_HOST_STACK_TOP_GUARD) {
+    //
+    // v48 (audit M-07): HOST_RSP starts at slot_base + 0x7F00 and only
+    // decreases, so a frame in [0x7F00, 0x8000) of the computed slot cannot
+    // belong to that slot - it is the NEXT slot's stack that overflowed into
+    // this one.  The index would name the wrong vCPU and the trampoline would
+    // spill the guest state into its slot.  Fail closed onto CPUID, which
+    // names the real CPU even after an overflow.  (The trampoline has the
+    // same check; keep the two in step.)
+    //
+    return FALSE;
+  }
 
   *CpuIndex = (Sp - Base) >> VMX_HOST_STACK_SHIFT;
   return TRUE;
@@ -1408,10 +1420,12 @@ VmxInitializeForCpu (
   // second must NOT re-allocate (which would leak the first arena
   // sub-alloc AND, if the arena is exhausted, fall through to the
   // AllocateAlignedPages gBS path inside the EBS callback - undefined
-  // behaviour).  Instead we re-VMPTRLD the existing VMCS (it is in
-  // CLEAR state from the prior VMCLEAR) and re-run the guest-state
-  // setup so the launch trampoline sees a consistent VMCS.  The
-  // primary defense against the re-fire is the mExitBsVmxArmed flag
+  // behaviour).  This path re-VMPTRLDs the existing VMCS; the guest-state
+  // setup is NOT repeated here because VmxLaunchGuestForCpu() calls
+  // VmxSetupVmcsGuest() with the caller's captured RIP/RSP/RFLAGS
+  // immediately before every VMLAUNCH, including the re-fire.  (v48 audit
+  // L-05: the old comment promised a re-setup this function never did.)
+  // The primary defense against the re-fire is the mExitBsVmxArmed flag
   // in Sse42HvExitBootServicesCallback; this is the secondary defense.
   //
   if (Ctx->VmxOn) {
@@ -2286,6 +2300,8 @@ VmxDeriveGuestLma (
   return 0;
 }
 
+STATIC UINT32  mVmxSyncGuestLmaFailures;
+
 /**
   Bring the shadow's LMA bit back in line with CR0.PG & EFER.LME.  Ctx must be
   the current CPU's context (the CR0 comes from the current VMCS).
@@ -2306,6 +2322,22 @@ VmxSyncGuestLma (
   UINT64  NewEfer;
 
   if (Ctx == NULL || VmxRead (VMCS_GUEST_CR0, &Cr0) != EFI_SUCCESS) {
+    //
+    // v48 (audit L-03): do not return silently.  A failed VMREAD here leaves
+    // EFER.LMA stale and the next VM entry dies with reason 33 (invalid guest
+    // state) - the classic "mysterious livelock".  Counting and naming the
+    // failure once per CPU turns it into a diagnosable fault; the caller
+    // cannot recover (there is no valid CR0 to derive from), so the count is
+    // the honest answer.  This field is architecturally present on every CPU
+    // this driver supports, so a failure is a hypervisor/VMCS defect.
+    //
+    mVmxSyncGuestLmaFailures++;
+    if (mVmxSyncGuestLmaFailures <= 8) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VmxSyncGuestLma: VMREAD GUEST_CR0 failed - EFER.LMA "
+              "cannot be re-derived (failure #%lu; the next VM entry may fail "
+              "reason 33)\n", (UINT64)mVmxSyncGuestLmaFailures));
+    }
     return;
   }
   Efer = Ctx->GuestEfer;
@@ -2822,8 +2854,35 @@ VmxSetupVmcsControls (
     VmxWrite (VMCS_CTRL_EXIT_MSR_STORE_COUNT, 0);
     VmxWrite (VMCS_CTRL_EXIT_MSR_LOAD_COUNT,  Ctx->MsrListCount);
     VmxWrite (VMCS_CTRL_ENTRY_MSR_LOAD_COUNT, Ctx->MsrListCount);
+    //
+    // v48 (audit L-04): the counts are load-critical (a wrong count either
+    // skips the EFER load and dies reason-34/33, or loads stale stack data).
+    // The old code ignored every VMWRITE result and the comment above claimed
+    // the counts were "left at 0"; read them back and fail the setup instead
+    // of launching with a VMCS the CPU will reject later.
+    //
+    {
+      UINTN  RbStore = 0;
+      UINTN  RbLoad  = 0;
+      UINTN  RbEntry = 0;
+
+      if (EFI_ERROR (VmxRead (VMCS_CTRL_EXIT_MSR_STORE_COUNT, &RbStore)) ||
+          EFI_ERROR (VmxRead (VMCS_CTRL_EXIT_MSR_LOAD_COUNT, &RbLoad)) ||
+          EFI_ERROR (VmxRead (VMCS_CTRL_ENTRY_MSR_LOAD_COUNT, &RbEntry)) ||
+          (RbStore != 0) ||
+          (RbLoad != Ctx->MsrListCount) ||
+          (RbEntry != Ctx->MsrListCount)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: MSR-list count readback mismatch (want 0/%u/%u, "
+                "got %lu/%lu/%lu) - refusing the VMCS\n",
+                (UINT32)Ctx->MsrListCount, (UINT32)Ctx->MsrListCount,
+                (UINT64)RbStore, (UINT64)RbLoad, (UINT64)RbEntry));
+        return EFI_DEVICE_ERROR;
+      }
+    }
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] VMX: MSR auto-load/store lists armed (%u entries)\n",
+            "[Sse42Hv] VMX: MSR auto-load/store lists armed and read back "
+            "(%u entries)\n",
             (UINT32)Ctx->MsrListCount));
   } else {
     DEBUG ((DEBUG_WARN,

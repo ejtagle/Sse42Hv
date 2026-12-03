@@ -143,6 +143,16 @@ RingGeometry (
   }
 
   Data = Size - SSE42HV_DEBUG_RING_HEADER_SIZE;
+  //
+  // v48 (audit L-12): the mask and the record offsets are UINT32.  A ring
+  // whose data area is >= 4 GiB would silently truncate
+  // (UINT32)(DataSize - 1) and wrap Offset + Need, so cap it well below that.
+  // 1 GiB is far larger than any transport this driver uses (the rig ring is
+  // 64 KiB - 16 MiB) and keeps every UINT32 offset arithmetic exact.
+  //
+  if (Data > 0x40000000ULL) {
+    return FALSE;
+  }
   if ((Data & (Data - 1)) != 0) {
     //
     // The producer indexes with a mask; reject anything else rather than

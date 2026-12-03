@@ -6722,6 +6722,77 @@ KatCpuidLeaf0BCoreCount (
 }
 
 //
+// v48 (audit F-03): the REP string-I/O predicate must forward for BOTH the
+// firmware BSP thunk (GuestVm86Mode) and the S3 wake guest (WakeGuestMode).
+// The old string handler tested GuestVm86Mode alone, so `rep insw` in the wake
+// guest was discarded.  Pin all four combinations.
+//
+STATIC
+VOID
+KatVm86StringIoPredicate (
+  VOID
+  )
+{
+  if (!Vm86StringIoForwards (TRUE, FALSE)) {
+    KAT_FAIL (VM86_STRING_IO_PREDICATE,
+              "%a", "GuestVm86Mode must forward");
+    return;
+  }
+  if (!Vm86StringIoForwards (FALSE, TRUE)) {
+    KAT_FAIL (VM86_STRING_IO_PREDICATE,
+              "%a", "WakeGuestMode must forward (S3 wake guest reads the disk)");
+    return;
+  }
+  if (!Vm86StringIoForwards (TRUE, TRUE)) {
+    KAT_FAIL (VM86_STRING_IO_PREDICATE,
+              "%a", "both flags set must forward");
+    return;
+  }
+  if (Vm86StringIoForwards (FALSE, FALSE)) {
+    KAT_FAIL (VM86_STRING_IO_PREDICATE,
+              "%a", "AP SIPI stub (neither flag) must discard, not forward");
+    return;
+  }
+  KAT_PASS (VM86_STRING_IO_PREDICATE);
+}
+
+//
+// v48 (audit F-01): root-NMI entry-info is consumed once.  Pure flag test.
+//
+STATIC
+VOID
+KatNmiEntryInfoOneShot (
+  VOID
+  )
+{
+  if (!VmxNmiOneShotSelfTest ()) {
+    KAT_FAIL (NMI_ENTRY_INFO_ONE_SHOT,
+              "%a", "the NMI arming was not consumed one-shot, or a handler-armed "
+              "event was cleared");
+    return;
+  }
+  KAT_PASS (NMI_ENTRY_INFO_ONE_SHOT);
+}
+
+//
+// v48 (audit F-10): the arena budget must cover every per-CPU allocation plus
+// the S3 park VMCS with real headroom.
+//
+STATIC
+VOID
+KatArenaBudget (
+  VOID
+  )
+{
+  if (!VmxHostArenaBudgetSelfTest ()) {
+    KAT_FAIL (ARENA_BUDGET_ACCOUNTING,
+              "%a", "per-CPU/infrastructure arena constants lost their headroom");
+    return;
+  }
+  KAT_PASS (ARENA_BUDGET_ACCOUNTING);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -6879,6 +6950,9 @@ EmulatorKAT (
   KatCr3ValuePolicy ();
   KatDr6SingleStepBs ();
   KatCpuidLeaf0BCoreCount ();
+  KatVm86StringIoPredicate ();
+  KatNmiEntryInfoOneShot ();
+  KatArenaBudget ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",

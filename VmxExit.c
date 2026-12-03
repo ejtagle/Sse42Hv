@@ -31,6 +31,12 @@
 #include "Apic.h"
 
 //
+// v48 (audit H-01): the AP teardown path restores the pre-VMX RFLAGS; the
+// helper is emitted by VmxAsm_ms.S / VmxAsm_sysv.S and declared in Vmx.c only.
+//
+extern VOID  AsmSetRflags (UINTN  Rflags);
+
+//
 // External-interrupt vector histogram (PcdSse42HvApicTrace).  On this platform
 // an external interrupt is the only way a device or the LAPIC timer reaches the
 // guest, so this histogram is what proves whether the timer interrupt is being
@@ -737,8 +743,152 @@ VmxSetReinjectRf (
 //   * this exit already armed a different entry event (the field holds one
 //     event only) - entry_info_free is FALSE.
 //
+//
+// v48 (audit H-01): AP teardown on the refusal/failure paths.
+//
+// AP bring-up runs before the BSP launch, so by the time any refusal or
+// failure path runs, healthy APs are already in VMX non-root.  The BSP writes
+// the request magic into the shared arena mailbox and wakes each launched AP
+// with an INIT (or a SIPI for a WAIT_FOR_SIPI self-started AP).  The AP takes a
+// VM exit into THIS code, leaves VMX operation on its own CPU, restores the
+// CR0/CR4/RFLAGS it had before VmxInitializeForCpu, acknowledges in the
+// mailbox and stops.  It never returns to the guest: the machine is halting,
+// so the only requirement is that no AP is left running virtualized with a
+// native BSP.
+//
+STATIC BOOLEAN
+VmxApTeardownRequested (
+  VOID
+  )
+{
+  UINT64  Phys = gVmxHostBlock.ApTeardownPhys;
+
+  return (BOOLEAN)(Phys != 0 &&
+                   *(volatile UINT8 *)(UINTN)Phys == SSE42HV_AP_TEARDOWN_MAGIC);
+}
+
+STATIC
+VOID
+VmxApTeardownSelf (
+  IN UINTN  CpuIndex
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+  UINT64            Phys = gVmxHostBlock.ApTeardownPhys;
+
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] AP%lu: launch refused/failed - leaving VMX operation "
+          "(VMXOFF) and stopping; the BSP will not continue natively\n",
+          (UINT64)CpuIndex));
+
+  (VOID)AsmVmxoff ();
+  //
+  // Same order as VmxTeardownCpu: clear CR4.VMXE before touching CR0, then
+  // restore the pre-VMX flags/stack discipline for this CPU.
+  //
+  AsmWriteCr4 (Ctx->SavedCr4);
+  AsmWriteCr0 (Ctx->SavedCr0);
+  AsmSetRflags (Ctx->SavedRflags);
+  Ctx->VmxOn = FALSE;
+
+  if (Phys != 0 && CpuIndex < SSE42HV_MAX_VCPU) {
+    *(volatile UINT8 *)(UINTN)(Phys + 1 + CpuIndex) = 1;
+    MemoryFence ();
+  }
+
+  //
+  // Stop in VMX root with IF=0 (the VMX-root invariant).  A later INIT-SIPI
+  // from firmware or the OS resets this CPU natively; nothing here resumes
+  // guest code.
+  //
+  Ctx->VmxOn = FALSE;
+  VmxFatalSink (0xE5, 3, (UINT32)CpuIndex);
+  CpuDeadLoop ();
+}
+
+//
+// v48 (audit H-01): consume the one-shot NMI arming and execute an AP teardown
+// before any handler runs.  Both live at the dispatcher entry so the tail's
+// VMRESUME path is never reached with a stale entry-information field, and a
+// teardown never has to unwind through VMX operations after VMXOFF.
+//
 STATIC UINT32 mRootNmiDelivered;
 STATIC UINT32 mRootNmiDeferred;
+
+//
+// v48 (audit F-01): the NMI is the ONE injection whose arming outlives its own
+// exit - VmxDeliverPendingRootNmi() runs after the dispatcher tail and arms
+// VMCS_CTRL_ENTRY_INTERRUPT_INFO for the *next* VMRESUME, while the processor
+// does not clear that field after delivery.  mEntryInfoArmed alone cannot tell
+// the next exit "this value is a consumed NMI, clear it" apart from "a handler
+// armed an event during this exit".  Track the NMI case separately and consume
+// it at the top of the next dispatch, before any handler can arm its own event.
+//
+STATIC BOOLEAN  mNmiEntryInfoArmed[SSE42HV_MAX_VCPU];
+
+STATIC
+BOOLEAN
+VmxConsumeConsumedNmiEntryInfo (
+  IN UINTN  CpuIndex
+  )
+{
+  if ((CpuIndex >= SSE42HV_MAX_VCPU) || !mNmiEntryInfoArmed[CpuIndex]) {
+    return FALSE;
+  }
+  mNmiEntryInfoArmed[CpuIndex] = FALSE;
+  mEntryInfoArmed[CpuIndex]    = FALSE;
+  return TRUE;
+}
+
+/**
+  v48 (audit F-01): pure state-machine KAT for the one-shot NMI rule.
+
+  No VMCS access: the test drives the two bookkeeping flags and the consume
+  helper exactly the way the dispatcher does, then restores the flags it
+  touched.  A regression here re-injects every root NMI once (a spurious WHEA
+  event, or a reason-33 entry failure while the guest is NMI-blocked).
+
+  @retval TRUE   the consume rule matches "NMI armed by the previous exit is
+                 cleared at the next dispatch; a handler-armed event is not".
+**/
+BOOLEAN
+VmxNmiOneShotSelfTest (
+  VOID
+  )
+{
+  UINTN    Cpu = 0;
+  BOOLEAN  SavedArmed;
+  BOOLEAN  SavedNmi;
+  BOOLEAN  Ok = TRUE;
+
+  SavedArmed = mEntryInfoArmed[Cpu];
+  SavedNmi   = mNmiEntryInfoArmed[Cpu];
+
+  // Case 1: NMI armed by the previous exit -> consumed (and the tail must
+  // write the VMCS field to 0 for this exit).
+  mEntryInfoArmed[Cpu]    = TRUE;
+  mNmiEntryInfoArmed[Cpu] = TRUE;
+  if (!VmxConsumeConsumedNmiEntryInfo (Cpu)) {
+    Ok = FALSE;
+  }
+  if (mEntryInfoArmed[Cpu] || mNmiEntryInfoArmed[Cpu]) {
+    Ok = FALSE;
+  }
+  // Case 2: a handler armed an event during THIS exit -> must survive.
+  mEntryInfoArmed[Cpu]    = TRUE;
+  mNmiEntryInfoArmed[Cpu] = FALSE;
+  if (VmxConsumeConsumedNmiEntryInfo (Cpu)) {
+    Ok = FALSE;
+  }
+  if (!mEntryInfoArmed[Cpu]) {
+    Ok = FALSE;
+  }
+
+  mEntryInfoArmed[Cpu]    = SavedArmed;
+  mNmiEntryInfoArmed[Cpu] = SavedNmi;
+  return Ok;
+}
+
 
 STATIC
 VOID
@@ -790,7 +940,13 @@ VmxDeliverPendingRootNmi (
   Info = VM_EXIT_INTR_VALID | ((UINT32)2 << 8) | (UINT32)2;
   (VOID)VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
   (VOID)VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, Info);
-  mEntryInfoArmed[CpuIndex] = TRUE;
+  mEntryInfoArmed[CpuIndex]    = TRUE;
+  //
+  // v48 (audit F-01): mark this arming as the one-shot NMI so the NEXT exit's
+  // dispatcher tail clears the stale field before any handler arms its own
+  // event.  Without this the next VMRESUME injected the same NMI a second time.
+  //
+  mNmiEntryInfoArmed[CpuIndex] = TRUE;
   gVmxRootNmiPending[CpuIndex] = 0;
   mRootNmiDelivered++;
   DEBUG ((DEBUG_ERROR,
@@ -1310,6 +1466,28 @@ Vm86StringIoMemory (
   @retval TRUE   the instruction was emulated (registers/RIP written).
   @retval FALSE  the guest memory access failed; let the caller report it.
 **/
+/**
+  v48 (audit F-03): the single predicate both I/O paths must use.
+
+  The REP string forms used to test GuestVm86Mode alone while the single-shot
+  IN/OUT path tested GuestVm86Mode || WakeGuestMode.  The S3 wake guest runs in
+  VM86 with WakeGuestMode (not GuestVm86Mode) set and legitimately touches
+  hardware, so `rep insw` in that guest was discarded and RIP advanced: silent
+  data loss on the resume path.  Keep the rule in one place and pin all four
+  flag combinations in the boot KAT.
+
+  @retval TRUE   forward the access to real hardware.
+  @retval FALSE  AP SIPI stub: discard the access (no I/O is ever needed).
+**/
+BOOLEAN
+Vm86StringIoForwards (
+  IN BOOLEAN  GuestVm86Mode,
+  IN BOOLEAN  WakeGuestMode
+  )
+{
+  return (BOOLEAN)(GuestVm86Mode || WakeGuestMode);
+}
+
 STATIC
 BOOLEAN
 EmulateVm86StringIo (
@@ -1342,10 +1520,14 @@ EmulateVm86StringIo (
     Size = 1;
   }
 
-  if (!gVmxContext[Cpu].GuestVm86Mode) {
+  if (!Vm86StringIoForwards (gVmxContext[Cpu].GuestVm86Mode,
+                             gVmxContext[Cpu].WakeGuestMode)) {
     //
     // Same rule as the E4-E7/EC-EF forms: an AP SIPI stub running in VM86
-    // never needs I/O, so discard the access instead of forwarding it.
+    // never needs I/O, so discard the access instead of forwarding it.  The
+    // S3 wake guest (WakeGuestMode) MUST forward - it is the OS's resume code
+    // reading the disk.  v48 (audit F-03): the old code tested
+    // GuestVm86Mode alone and dropped the wake guest's REP INS/OUTS.
     //
     VmxWrite (VMCS_GUEST_RIP, Rip + 1);
     return TRUE;
@@ -1372,9 +1554,13 @@ EmulateVm86StringIo (
   // which string-I/O instruction was executed (and how often) without printing
   // one line per 512-byte ATA sector.
   //
+  // v48 (audit M-09): INFO, not ERROR.  This fires from VMX root with IF=0 and
+  // a 100-character 16550 line costs ~8.7 ms; the shipped image prints only
+  // DEBUG_ERROR, so a firmware disk thunk could otherwise steal a SIPI window.
+  //
   mVm86StringIoCount++;
   if (mVm86StringIoCount <= 8 || (mVm86StringIoCount % 500) == 0) {
-    DEBUG ((DEBUG_ERROR,
+    DEBUG ((DEBUG_INFO,
             "[Sse42Hv] VM86: string I/O #%lu %a%a%a port=0x%x count=%lu "
             "index=0x%lx seg=0x%lx rip=0x%lx\n",
             (UINT64)mVm86StringIoCount,
@@ -2559,7 +2745,7 @@ HandleVm86Privileged (
       //
       mGdtrLogged++;
       if ((mGdtrLogged <= 8) || ((mGdtrLogged % 1024) == 0)) {
-        DEBUG ((DEBUG_ERROR,
+        DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] VM86: %a virtualised at rip=0x%lx -> base=0x%lx limit=0x%lx\n",
                 (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip,
                 (UINT64)((Reg == 2) ? Ctx->Vm86ShadowGdtrBase : Ctx->Vm86ShadowIdtrBase),
@@ -2573,7 +2759,7 @@ HandleVm86Privileged (
           UINT64  Gd0 = *(volatile UINT64 *)(UINTN)Ctx->Vm86ShadowGdtrBase;
           UINT64  Gd1 = *(volatile UINT64 *)(UINTN)(Ctx->Vm86ShadowGdtrBase + 8);
 
-          DEBUG ((DEBUG_ERROR, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
+          DEBUG ((DEBUG_INFO, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
         }
       }      VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
@@ -2648,7 +2834,7 @@ HandleVm86Privileged (
           UINT16  OldLim = *(volatile UINT16 *)(UINTN)(DsBase + OldEa);
           UINT32  OldBase = *(volatile UINT32 *)(UINTN)(DsBase + OldEa + 2);
 
-          DEBUG ((DEBUG_ERROR,
+          DEBUG ((DEBUG_INFO,
                   "[Sse42Hv] VM86 dt: SIPI guest %a at rip=0x%lx addr32=%u "
                   "ea=0x%lx -> dsbase+ea=0x%lx limit=0x%lx base=0x%lx "
                   "(16-bit decode would read 0x%lx: limit=0x%x base=0x%x)\n",
@@ -2656,7 +2842,7 @@ HandleVm86Privileged (
                   (UINT64)Ea, (UINT64)(DsBase + Ea), (UINT64)Limit, (UINT64)Base32,
                   (UINT64)(DsBase + OldEa), (UINT32)OldLim, (UINT32)OldBase));
         } else {
-          DEBUG ((DEBUG_ERROR,
+          DEBUG ((DEBUG_INFO,
                   "[Sse42Hv] VM86 dt: SIPI guest %a at rip=0x%lx addr32=%u "
                   "ea=0x%lx -> dsbase+ea=0x%lx limit=0x%lx base=0x%lx\n",
                   (Reg == 2) ? "LGDT" : "LIDT", (UINT64)Rip, (UINT32)(Addr32 ? 1 : 0),
@@ -3706,6 +3892,14 @@ VmxTraceIllusionStack (
   UINT32  Stk[4];
   UINTN   i;
 
+  //
+  // v48 (audit M-09): ~8.7 ms per 16550 line from VMX root with IF=0.  This
+  // trace is diagnostic-only; keep it out of shipped images.
+  //
+  if (!FeaturePcdGet (PcdSse42HvExitDiag)) {
+    return;
+  }
+
   if (Tag == NULL) {
     return;
   }
@@ -4212,6 +4406,17 @@ DumpExceptionFault (
   UINTN    CpuIndex;
   BOOLEAN  HaveBytes;
   BOOLEAN  HaveErrorCode;
+
+  //
+  // v48 (audit M-09): a fault dump is up to eight 100-character 16550 lines
+  // emitted from VMX root with IF=0 - roughly 70 ms of blocked root time per
+  // exception, 24 times per CPU.  That is exactly the v40 SIPI-loss class.
+  // Shipped images keep the bounded counters but emit nothing; diagnostic
+  // builds (PcdSse42HvExitDiag=TRUE) keep the full dump.
+  //
+  if (!FeaturePcdGet (PcdSse42HvExitDiag)) {
+    return;
+  }
 
   if (Vector >= 32) {
     return;
@@ -10618,6 +10823,12 @@ STATIC UINT32 mCr3Reasserts[SSE42HV_MAX_VCPU];
 #define PDPT_MAX_RAM         0xE0000000ULL                  // below the PCI/LAPIC MMIO hole
 
 STATIC UINT32 mPdptSanitized[SSE42HV_MAX_VCPU];
+//
+// v48 (audit L-03): a VMREAD failure here used to return silently and leave
+// the PDPTEs unsanitized, which presents later as a reason-33 entry failure
+// with no clue.  Count and name it once, like the other fail-closed counters.
+//
+STATIC UINT32 mVmxSanitizePdptFailures;
 
 //
 // Below-1MiB legacy-PAE CR3s and pages that do not decode as a PDPT are
@@ -10765,6 +10976,20 @@ VmxSanitizeLegacyPdpt (
   if (VmxRead (VMCS_GUEST_CR0, &Cr0) != EFI_SUCCESS ||
       VmxRead (VMCS_GUEST_CR4, &Cr4) != EFI_SUCCESS ||
       VmxRead (VMCS_GUEST_CR3, &Cr3) != EFI_SUCCESS) {
+    //
+    // v48 (audit L-03): fail loudly instead of silently leaving a PDPT with
+    // reserved bits set.  This is the legacy-PAE equivalent of the
+    // VmxSyncGuestLma failure above; there is no valid state to fall back on,
+    // so count it and let the entry-failure dump (diagnostic builds) or the
+    // reason-33 sink carry the rest.
+    //
+    mVmxSanitizePdptFailures++;
+    if (mVmxSanitizePdptFailures <= 8) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VmxSanitizeLegacyPdpt: CR0/CR4/CR3 VMREAD failed - "
+              "legacy-PAE PDPTE reserved bits left in place (failure #%lu)\n",
+              (UINT64)mVmxSanitizePdptFailures));
+    }
     return;
   }
   if (((Cr0 & CR0_PG) == 0) || ((Cr4 & BIT5) == 0)) {
@@ -10947,20 +11172,42 @@ VmxPrepareGuestEntryMode (
       //
       if (gVmxHostBlock.Pdpt32Phys != 0) {
         //
-        // Re-project the four PDPTEs before every VM86 entry.  A legacy PAE
-        // PDPTE has no A/PWT/PCD/permission bits: the reserved mask is bits
-        // 1-2 and 5-8 (SDM Vol. 3A 4.4.1).  Walking the table sets A in
-        // memory (Bochs does, and so does hardware), so the *second* entry
-        // would otherwise fail the VM-entry PDPTR check with
-        // 0x...021 = P|A - exactly what the failure dump showed.  Clearing
-        // them here is correct on hardware (they are reserved) and keeps the
-        // table identical to what VmxHost built.
+        // v48 (audit H-03): REBUILD the four PDPTEs from the host identity
+        // PDPT on every VM86 entry.  The old code preserved the address bits
+        // already in the table ((entry & ~0xFFF) | P), which trusted a page
+        // the CPL3 guest could write: the page used to be allocated outside
+        // the arena (so the N9 U/S=0 hardening missed it), and a guest that
+        // pointed PDPTE[0] at its own page directory obtained CPL3 access to
+        // every physical page below 4 GiB, including the relocated image, the
+        // VMCS and the host stacks.  The page is arena-backed now, and this
+        // rewrite discards any guest-written address before the entry.
+        //
+        // The host PDPT itself lives in the arena (U/S=0), and its PDEs point
+        // at page directories in the arena, so a CPL3 guest can neither read
+        // nor modify the source of this projection.
         //
         volatile UINT64  *Pdpt32 = (volatile UINT64 *)(UINTN)gVmxHostBlock.Pdpt32Phys;
-        UINTN            i;
+        UINTN             i;
+        UINT64            HostPdptPhys = 0;
 
+        if (gVmxHostBlock.Pml4Phys != 0) {
+          HostPdptPhys = *(volatile UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys;
+          HostPdptPhys &= ~(UINT64)0xFFF;
+        }
         for (i = 0; i < 4; i++) {
-          Pdpt32[i] = (Pdpt32[i] & ~(UINT64)0xFFF) | (UINT64)1;   // address | P
+          UINT64  Source;
+
+          if (HostPdptPhys != 0) {
+            Source = *(volatile UINT64 *)(UINTN)(HostPdptPhys + i * 8);
+          } else {
+            //
+            // No identity map published?  This cannot happen after
+            // VmxHostPrepare, but never trust the guest-supplied table:
+            // build an absent entry rather than preserving its address.
+            //
+            Source = 0;
+          }
+          Pdpt32[i] = (Source & ~(UINT64)0xFFF) | (UINT64)1;   // address | P
         }
         (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxHostBlock.Pdpt32Phys);
         mCr3Reasserts[CpuIdx]++;
@@ -12443,6 +12690,25 @@ VmxExitDispatch (
       return ExitActionHalt;
     }
     //
+    // v48 (audit H-01): an AP whose launch was refused after it had already
+    // entered VMX non-root leaves VMX operation here, on its own CPU, and
+    // stops.  The BSP is waiting for the mailbox ack.
+    //
+    if (CpuIndex != 0 && VmxApTeardownRequested ()) {
+      VmxApTeardownSelf (CpuIndex);
+    }
+    //
+    // v48 (audit F-01): VM-entry interruption information is consumed once.
+    // An NMI armed by the previous exit's tail must be cleared before any
+    // handler arms this exit's own event; otherwise VMRESUME injects it again.
+    // Only the NMI path sets mNmiEntryInfoArmed, so a handler-armed vector is
+    // untouched here.
+    //
+    if (VmxConsumeConsumedNmiEntryInfo (CpuIndex)) {
+      (VOID)VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
+      (VOID)VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+    }
+    //
     // Publish the trampoline's slot for this CPU.  Derived from the pointer
     // itself (never from CPUID), so it is exact even if the APIC map and the
     // VMCS CPU index have drifted apart.
@@ -12469,7 +12735,7 @@ VmxExitDispatch (
       UINTN  GuestCur   = (UINTN)gGuestCurrent;
 
       mIndexFastChecked[CpuIndex] = TRUE;
-      DEBUG ((DEBUG_ERROR,
+      DEBUG ((DEBUG_INFO,
               "[Sse42Hv] index-check cpu=%lu cpuid=%lu rsp=0x%lx pool=0x%lx "
               "slots=%lu gGuestCur=0x%lx slotOff=%lu\n",
               (UINT64)CpuIndex, (UINT64)CpuidIndex, (UINT64)Sp,

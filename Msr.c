@@ -54,7 +54,7 @@
 // #GP now halts instead of skipping two bytes.  Do not "simplify" these back to
 // the BaseLib intrinsics.
 //
-extern UINT64  EFIAPI VmxMsrPassThroughRead (UINT32 Msr);
+extern UINT64  EFIAPI VmxMsrPassThroughRead (UINT32 Msr, UINT32 CpuIndex);
 extern VOID    EFIAPI VmxMsrPassThroughWrite (UINT32 Msr, UINT64 Value, UINT32 CpuIndex);
 
 //
@@ -63,6 +63,16 @@ extern VOID    EFIAPI VmxMsrPassThroughWrite (UINT32 Msr, UINT64 Value, UINT32 C
 // believed present.  Per CPU, consumed immediately by HandleMsrWrite.
 //
 UINT8  mMsrWriteGpFault[SSE42HV_MAX_VCPU];
+
+//
+// v48 (audit M-05): same idea for a pass-through RDMSR that #GPs in root.  The
+// old recovery zeroed EDX:EAX and resumed, so a guest feature probe concluded
+// that an absent MSR existed and read 0.  Silicon raises #GP; record the fault
+// per CPU and let HandleMsrRead deliver #GP(0) with RIP unadvanced instead.
+// The handler gets the CPU index in R10 (the wrapper saves the second EFIAPI
+// argument there before RDMSR clobbers EDX).
+//
+UINT8  mMsrReadGpFault[SSE42HV_MAX_VCPU];
 
 //
 // E2: ICR/IPI accounting.  The serial log must not become the guest's
@@ -618,15 +628,27 @@ STATIC CONST UINT32  mWolfdalePassthroughMsrs[] = {
 //  The VMCS MSR-load lists carry IA32_EFER only (see VmxSetupVmcsControls);
 //  they do NOT restore these MSRs, which is why the write-through is required.
 //
-//  Read-only intercepted MSRs (FEATURE_CONTROL, MCG_CAP) ignore writes; the
-//  TSC/TSC_ADJUST writes are honoured through the VMX TSC offset (v33), not
-//  propagated to the host TSC.
+//  Read-only intercepted MSRs are modelled (v48 audit M-05) instead of
+//  silently swallowing every write: MCG_CAP raises #GP(0) always,
+//  FEATURE_CONTROL raises #GP(0) once its real lock bit is set (which is what
+//  the guest reads), and BIOS_UPDT_TRIG is deliberately swallowed so a guest
+//  can never trigger a microcode update.  The TSC/TSC_ADJUST writes are
+//  honoured through the VMX TSC offset (v33), not propagated to the host TSC.
 // ===========================================================================
 //
 typedef struct {
   UINT32       Msr;
   CONST CHAR8  *Name;
-  BOOLEAN      ReadOnly;          ///< TRUE: writes are silently discarded
+  BOOLEAN      ReadOnly;          ///< TRUE: guest writes are intercepted here
+  //
+  // v48 (audit M-05): "read-only" is not one behaviour.  Real silicon #GPs a
+  // write to MCG_CAP unconditionally, #GPs FEATURE_CONTROL only once its lock
+  // bit is set, and BIOS_UPDT_TRIG is write-only (a guest write must be
+  // swallowed rather than forwarded to microcode).  Model all three instead of
+  // silently discarding every write.
+  //
+  BOOLEAN      FaultOnWrite;      ///< #GP(0) always
+  BOOLEAN      FaultIfLocked;     ///< #GP(0) when IA32_FEATURE_CONTROL.LOCK=1
 } INTERCEPT_MSR;
 
 STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
@@ -645,8 +667,8 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
   { 0x0000003B,                 "TSC_ADJUST",        FALSE },
   { MSR_IA32_DEBUGCTL,          "DEBUGCTL",          FALSE },
   { MSR_IA32_XSS,               "XSS",               FALSE },  // V6: returns shadow (0)
-  { MSR_IA32_BIOS_UPDT_TRIG,    "BIOS_UPDT_TRIG",    TRUE  }, // D8: discard guest ucode loads
-  { MSR_IA32_FEATURE_CONTROL,   "FEATURE_CONTROL",   TRUE  }, // D7: guest cannot lock VMX
+  { MSR_IA32_BIOS_UPDT_TRIG,    "BIOS_UPDT_TRIG",    TRUE,  FALSE, FALSE }, // D8: swallow guest ucode loads
+  { MSR_IA32_FEATURE_CONTROL,   "FEATURE_CONTROL",   TRUE,  FALSE, TRUE  }, // D7: locked -> #GP(0)
   //
   // v33 (P2.4): the machine-check globals are now consistently SHADOWED.  The
   // trio used to be split: MCG_CAP passed through to the host while
@@ -658,7 +680,7 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
   // ("present, zero banks"), which is what the Bochs rigs already reported (the
   // MSR does not exist there and the pass-through #GP wrapper returned 0).
   //
-  { MSR_IA32_MCG_CAP,           "MCG_CAP",           TRUE  }, // read-only: 0 banks
+  { MSR_IA32_MCG_CAP,           "MCG_CAP",           TRUE,  TRUE,  FALSE }, // read-only: 0 banks
   { MSR_IA32_MCG_STATUS,        "MCG_STATUS",        FALSE }, // software-writable shadow
   { MSR_IA32_MCG_CTRL,          "MCG_CTRL",          FALSE }, // writable shadow
     { MSR_IA32_APIC_BASE,       "APIC_BASE",         FALSE }, // route through ApicSetBaseMsr: the x2APIC gate must be virtualised
@@ -1052,7 +1074,7 @@ MsrWriteGuestShadow (
       (VOID)VmxWrite (VMCS_CTRL_TSC_OFFSET, (UINTN)Ctx->GuestTscOffset);
       mTscWritesArmed++;
       if ((mTscWritesArmed <= 8) || ((mTscWritesArmed & 0xFFF) == 0)) {
-        DEBUG ((DEBUG_ERROR,
+        DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] WRMSR TSC <- 0x%lx on cpu%lu: TSC_OFFSET=0x%lx "
                 "(adjust=0x%lx, %lu write(s) honoured)\n",
                 Value, (UINT64)CpuIndex, (UINT64)Ctx->GuestTscOffset,
@@ -1083,7 +1105,7 @@ MsrWriteGuestShadow (
       (VOID)VmxWrite (VMCS_CTRL_TSC_OFFSET, (UINTN)Ctx->GuestTscOffset);
       mTscAdjustWrites++;
       if ((mTscAdjustWrites <= 8) || ((mTscAdjustWrites & 0xFFF) == 0)) {
-        DEBUG ((DEBUG_ERROR,
+        DEBUG ((DEBUG_INFO,
                 "[Sse42Hv] WRMSR TSC_ADJUST <- 0x%lx on cpu%lu: delta=0x%lx "
                 "TSC_OFFSET=0x%lx (%lu write(s) honoured)\n",
                 Value, (UINT64)CpuIndex, Delta,
@@ -1781,7 +1803,24 @@ HandleMsrRead (
         // VmxHostGpHandler).  AsmReadMsr64 here would fault inside BaseLib and
         // the root handler would (correctly) refuse to recover.
         //
-        Value = VmxMsrPassThroughRead ((UINT32)Msr);
+        // v48 (audit M-05): if the CPU rejects it anyway, deliver a real
+        // guest #GP(0) with RIP unadvanced instead of pretending the MSR read
+        // as 0.  The wrapper records the fault per CPU (second argument).
+        //
+        if (CpuIndex < SSE42HV_MAX_VCPU) {
+          mMsrReadGpFault[CpuIndex] = 0;
+        }
+        Value = VmxMsrPassThroughRead ((UINT32)Msr,
+                                       (CpuIndex < SSE42HV_MAX_VCPU)
+                                         ? (UINT32)CpuIndex : 0);
+        if ((CpuIndex < SSE42HV_MAX_VCPU) && (mMsrReadGpFault[CpuIndex] != 0)) {
+          mMsrReadGpFault[CpuIndex] = 0;
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] RDMSR 0x%08lx: the CPU rejected the read (#GP) - "
+                  "delivering #GP(0) to the guest, RIP not advanced\n",
+                  (UINT64)Msr));
+          return VmxInjectGuestGp0 ();
+        }
       } else {
         //
         // V41/P2: not a plausible host MSR and not in our tables.  Real
@@ -2303,9 +2342,39 @@ HandleMsrWrite (
     CONST INTERCEPT_MSR  *I = MsrFindIntercept ((UINT32)Msr);
     if (I != NULL) {
       if (I->ReadOnly) {
+        //
+        // v48 (audit M-05): architecturally faithful write policy instead of
+        // "silently accept everything":
+        //   * MCG_CAP is read-only on every part -> #GP(0).
+        //   * FEATURE_CONTROL is writable until its LOCK bit is set; the guest
+        //     reads the real (firmware-locked) value, so a write must #GP.
+        //     If a platform leaves it unlocked, keep discarding the write (the
+        //     guest cannot be allowed to enable/lock real VMX behind the
+        //     hypervisor's back) and say so once.
+        //   * BIOS_UPDT_TRIG is write-only and must never reach microcode ->
+        //     swallow it deliberately.
+        // RIP is not advanced for a #GP; the helper leaves it at the WRMSR.
+        //
+        if (I->FaultOnWrite) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] WRMSR 0x%08lx (%a) is architecturally read-only - "
+                  "delivering #GP(0)\n", (UINT64)Msr, I->Name));
+          return VmxInjectGuestGp0 ();
+        }
+        if (I->FaultIfLocked) {
+          UINT64  Fc = AsmReadMsr64 (MSR_IA32_FEATURE_CONTROL);
+          if ((Fc & BIT0) != 0) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] WRMSR FEATURE_CONTROL 0x%016lx rejected: the "
+                    "register is locked (0x%lx) - delivering #GP(0)\n",
+                    Value, Fc));
+            return VmxInjectGuestGp0 ();
+          }
+        }
 #if SSE42HV_TRACE_EXITS
         DEBUG ((DEBUG_VERBOSE,
-                "[Sse42Hv] WRMSR 0x%08lx (%a) <- 0x%016lx (read-only; discarded)\n",
+                "[Sse42Hv] WRMSR 0x%08lx (%a) <- 0x%016lx (write-only/read-only; "
+                "discarded)\n",
                 (UINT64)Msr, I->Name, Value));
 #endif
       } else {

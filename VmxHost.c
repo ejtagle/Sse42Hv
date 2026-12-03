@@ -172,10 +172,13 @@ VMX_DESCRIPTOR_POINTER  gVmxHostIdtr;
 //   ---------------------------------------------------------------
 //   total            : 16 pages = 64 KiB per CPU
 //
-// One spare page per CPU is kept as alignment slack.  Enabling S3
-// (PcdSse42HvS3Enable) also allocates a park VMCS and a second host
-// stack per AP in S3ResumeInit; that needs 9 more pages per AP on top
-// of this budget.
+// 2026-12-03 (v48 audit F-10): the budget must account for the S3 park VMCS as
+// well (S3BuildParkVmcs takes one extra arena page per AP), and it must keep
+// real headroom.  Before this change it was 17 + 8 = 25 pages/CPU against
+// 16 + 8 pool + 1 park = 25: ZERO headroom, so any new per-CPU allocation
+// flipped S3 arming into "arena exhausted" - a fail-closed path that looked
+// like a random regression (the same class as the v46 reason-33 livelock).
+// Keep four spare pages per CPU; the cost is 16 KiB per CPU.
 //
 // 2026-12-02 (throughput): + 8 pages per CPU for the CONTIGUOUS host-stack
 // pool (Vmx.c), from which the VM-exit CPU index is derived by pointer
@@ -184,13 +187,16 @@ VMX_DESCRIPTOR_POINTER  gVmxHostIdtr;
 // arena sized without them presents as a *later* allocation failing rather
 // than the pool one: on the Clover 2-CPU rig the AP's park VMCS was the
 // allocation that failed, and the AP then livelocked on "VM-entry failure:
-// reason=33 field=7" (guest RFLAGS 0) with no other symptom.  16 spare pages
-// per CPU (rather than the exact 8) also absorb the alignment slack the pool
-// adds, so the arena stays sufficient on a firmware that uses every page.
+// reason=33 field=7" (guest RFLAGS 0) with no other symptom.
 //
 #define VMX_HOST_ARENA_STACK_POOL_PAGES  8
-#define VMX_HOST_ARENA_PER_CPU_PAGES  (17 + VMX_HOST_ARENA_STACK_POOL_PAGES)
-#define VMX_HOST_ARENA_INFRA_PAGES    69  // PML4 + PDPT + 64 PDs + GDT + TSS + IDT
+#define VMX_HOST_ARENA_CPU_BASE_PAGES    16   // VMXON+VMCS+bitmaps+lists+stack
+#define VMX_HOST_ARENA_S3_PARK_PAGES     1    // one park VMCS per AP
+#define VMX_HOST_ARENA_CPU_HEADROOM      4    // fail-safe slack per CPU
+#define VMX_HOST_ARENA_PER_CPU_PAGES \
+  (VMX_HOST_ARENA_CPU_BASE_PAGES + VMX_HOST_ARENA_S3_PARK_PAGES + \
+   VMX_HOST_ARENA_CPU_HEADROOM + VMX_HOST_ARENA_STACK_POOL_PAGES)
+#define VMX_HOST_ARENA_INFRA_PAGES    70  // PML4 + PDPT + 64 PDs + GDT + TSS + IDT + teardown mailbox
 #define VMX_HOST_ARENA_ALIGNMENT      4096
 #define VMX_HOST_PHYSICAL_LIMIT       0x1000000000ULL  // 2^36, Wolfdale MAXPHYADDR
 
@@ -428,21 +434,45 @@ VmxHostBuildIdentityPageTables (
   // address + P only; write permission comes from the PDE/PTE (the PD entries
   // already carry VMX_PAGE_RW).
   //
+  // v48 (audit H-03): this page USED to be a standalone
+  // gBS->AllocatePages(EfiReservedMemoryType) allocation, i.e. outside the
+  // arena.  The identity map grants U/S=1 below 4 GiB for the CPL3 VM86 guest,
+  // and the N9 hardening clears U/S only on the image and the arena - so that
+  // page stayed CPL3-writable, and a VM86 guest could point a PDPTE at a page
+  // directory it controls and map every physical byte below 4 GiB.  Allocate
+  // it from the arena instead: the N9 range then covers it, and VmxHostTeardown
+  // frees it with the arena.  VmxPrepareGuestEntryMode also rebuilds the four
+  // entries from the host PDPT on every VM86 entry (defence in depth).
+  //
   {
-    UINT64                 *Pdpt32;
-    EFI_PHYSICAL_ADDRESS    Pdpt32Phys = 0xFFFFFFFF;
+    UINT64  *Pdpt32;
 
-    if (!EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
-                                       1, &Pdpt32Phys))) {
-      Pdpt32 = (UINT64 *)(UINTN)Pdpt32Phys;
+    Pdpt32 = (UINT64 *)VmxHostAllocAlignedRuntimePages (1);
+    if (Pdpt32 != NULL) {
+      UINTN  k;
+
       ZeroMem (Pdpt32, 4096);
-      for (i = 0; i < 4; ++i) {
-        Pdpt32[i] = (((UINT64)(UINTN)Pdpt[i]) & ~(UINT64)0xFFF) | VMX_PAGE_PRESENT;
+      for (k = 0; k < 4; ++k) {
+        Pdpt32[k] = (((UINT64)(UINTN)Pdpt[k]) & ~(UINT64)0xFFF) | VMX_PAGE_PRESENT;
       }
-      gVmxHostBlock.Pdpt32Phys = (UINT64)Pdpt32Phys;
+      gVmxHostBlock.Pdpt32Phys = (UINT64)(UINTN)Pdpt32;
     } else {
       gVmxHostBlock.Pdpt32Phys = 0;
     }
+  }
+
+  //
+  // v48 (audit H-01): shared AP-teardown mailbox.  The refusal/failure paths
+  // must be able to ask every already-launched AP to leave VMX, and the ack has
+  // to cross the two-image boundary (the BSP reads the original image, the AP
+  // runs the relocated copy), so it lives in the arena and its physical
+  // address is published in gVmxHostBlock (which is copied wholesale into the
+  // relocated image).
+  //
+  {
+    VOID  *Mailbox = VmxHostAllocAlignedRuntimePages (1);
+
+    gVmxHostBlock.ApTeardownPhys = (Mailbox != NULL) ? (UINT64)(UINTN)Mailbox : 0;
   }
 
   gVmxHostBlock.Pml4Phys = (UINT64)(UINTN)Pml4;
@@ -1584,13 +1614,12 @@ VmxHostSyncScalar (
   MemoryFence ();
 }
 
-#if SSE42HV_DEBUG_CHECKS
-//
-// v46 (audit): the two-image design is correct only by discipline.  Every field
-// below is decided in the original image AFTER VmxHostPrepare() and consumed by
-// code running from the relocated copy; each has an explicit publish point.  A
-// forgotten publish shows up as a stale read deep inside the exit path, where it
-// looks like a guest bug.  This manifest turns that into a ReadyToBoot line.
+// v48 (audit M-03 / F-06): the two-image design is correct only by discipline.
+// Every field below is decided in the original image AFTER VmxHostPrepare() and
+// consumed by code running from the relocated copy; each has an explicit publish
+// point.  A forgotten publish shows up as a stale read deep inside the exit path,
+// where it looks like a guest bug.  This manifest turns that into a ReadyToBoot
+// line - and it is compiled into EVERY build, not just SSE42HV_DEBUG_CHECKS.
 //
 // Keep this list in step with the publish sites (S3PublishArmState /
 // Sse42HvAcpiPublishToContext / S3ResumePrepare).  A field that the copy is
@@ -1628,15 +1657,20 @@ STATIC CONST COPY_SYNC_FIELD  mCopySyncFields[] = {
   COPY_SYNC_FIELD_ENTRY (ParkSlotAddr),
   COPY_SYNC_FIELD_ENTRY (ParkFlagAddr),
 };
-#endif   // SSE42HV_DEBUG_CHECKS
+// v48 (audit M-03 / F-06): this manifest and the check below are PRODUCTION
+// code, not debug-only.  The two-image design is correct only by discipline,
+// and a forgotten publish is a silent stale read deep in the exit path; one
+// CompareMem pass per present CPU at ReadyToBoot costs microseconds.  The
+// debug build additionally runs the RIP-progress check and the pre-launch
+// refusal (see DxeMain.c), but drift detection itself is always compiled.
 
 /**
-  v46 (audit): debug-build copy-sync check.  Compares every manifest field of
-  the original gVmxContext[] with the relocated copy, for every present CPU.
+  v48 (audit M-03 / F-06): copy-sync check, run in every build.  Compares every
+  manifest field of the original gVmxContext[] with the relocated copy, for
+  every present CPU.
 
   Call at ReadyToBoot, after every publish point has run.  Returns the number of
-  (CPU, field) mismatches; 0 also means "not applicable" in a release build,
-  where this compiles to a no-op.
+  (CPU, field) mismatches; 0 also means "not applicable" before relocation.
 
   @return number of fields that differ between original and copy.
 **/
@@ -1645,7 +1679,6 @@ VmxHostCheckCopySync (
   VOID
   )
 {
-#if SSE42HV_DEBUG_CHECKS
   VMX_CPU_CONTEXT  *Copy;
   UINTN             Cpu;
   UINTN             i;
@@ -1708,9 +1741,6 @@ VmxHostCheckCopySync (
             (UINT64)Drift, (UINT64)Checked));
   }
   return Drift;
-#else
-  return 0;
-#endif
 }
 
 // -------------------------------------------------------------------
@@ -1752,9 +1782,19 @@ VmxHostNotifyExitBootServices (
 // -------------------------------------------------------------------
 // VmxHostTeardown
 //
-// Release the host block.  Only called from the driver-load failure
-// path in DxeMain.c; never called after ExitBootServices (the OS owns
-// the memory map by then and we cannot call FreePages).
+// Release the relocated image and the runtime arena (the legacy-PAE PDPT and
+// the AP-teardown mailbox are arena sub-allocations, so they go with it).
+//
+// WHO CALLS THIS (v48 audit H-02): the driver normally never unloads, so this
+// is not a normal-path function.  It is called from exactly one place: the
+// driver-entry native-fallback path taken when NO AP was ever launched (see
+// Sse42HvFinishRefusal in DxeMain.c).  It is deliberately NOT called on a
+// refusal after APs were launched: those APs execute (or halt inside) the
+// relocated image with NMIs unmasked-by-hardware, and freeing it under them
+// would be a use-after-free.  On that path the machine POST-halts instead of
+// claiming a native fallback, so the reserved pages are dead until reset.  The
+// alternative - restating every AP's guest state natively - is deliberately
+// not attempted (see the H-01 comment in DxeMain.c).
 // -------------------------------------------------------------------
 VOID
 VmxHostTeardown (
@@ -1772,4 +1812,60 @@ VmxHostTeardown (
     mHostArenaSize = 0;
     mHostArenaNextOff = 0;
   }
+  gVmxHostBlock.Pml4Phys       = 0;
+  gVmxHostBlock.Pdpt32Phys     = 0;
+  gVmxHostBlock.ApTeardownPhys = 0;
+}
+
+/**
+  v48 (audit F-10): arena budget accounting.
+
+  Pure arithmetic over the constants above and the allocation sites in Vmx.c /
+  S3Resume.c.  The boot KAT refuses to launch on FALSE, so an arena that lost
+  its headroom is a named failure at startup instead of a late "park VMCS arena
+  exhausted" during S3 arming.
+
+  @retval TRUE   the per-CPU budget covers every allocation with >= 4 spare
+                 pages, and the fixed infrastructure covers the page tables,
+                 the GDT/TSS/IDT and the AP-teardown mailbox.
+  @retval FALSE  a constant was edited below its requirement.
+**/
+BOOLEAN
+VmxHostArenaBudgetSelfTest (
+  VOID
+  )
+{
+  UINTN  RequiredPerCpu;
+  UINTN  RequiredInfra;
+
+  //
+  // Worst case of the two stack shapes: without the contiguous pool Vmx.c
+  // allocates the 8-page host stack from the arena and no pool exists; with
+  // the pool the stack comes from those 8 pool pages.  Either way it is
+  // 16 pages of per-CPU structures, plus the S3 park VMCS, plus headroom,
+  // plus the pool's own 8 pages.
+  //
+  RequiredPerCpu = VMX_HOST_ARENA_CPU_BASE_PAGES +
+                   VMX_HOST_ARENA_S3_PARK_PAGES +
+                   VMX_HOST_ARENA_CPU_HEADROOM +
+                   VMX_HOST_ARENA_STACK_POOL_PAGES;
+  // 1 PML4 + 1 PDPT + 64 PDs + 1 GDT + 1 TSS + 1 IDT + 1 teardown mailbox.
+  RequiredInfra  = 1 + 1 + 64 + 1 + 1 + 1 + 1;
+
+  if (VMX_HOST_ARENA_PER_CPU_PAGES < RequiredPerCpu) {
+    return FALSE;
+  }
+  if (VMX_HOST_ARENA_INFRA_PAGES < RequiredInfra) {
+    return FALSE;
+  }
+  //
+  // And the two derived constants must still fit the 36-bit physical limit
+  // with the maximum CPU count (the arena is allocated below 4 GiB anyway).
+  //
+  if ((SSE42HV_MAX_VCPU * (UINT64)VMX_HOST_ARENA_PER_CPU_PAGES +
+       VMX_HOST_ARENA_INFRA_PAGES + 1) * SIZE_4KB >
+      VMX_HOST_PHYSICAL_LIMIT) {
+    return FALSE;
+  }
+  return TRUE;
 }
