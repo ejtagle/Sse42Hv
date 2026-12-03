@@ -33,7 +33,12 @@ read-modify-write cannot reset the machine."
   (<https://raw.githubusercontent.com/torvalds/linux/v6.10/arch/x86/boot/a20.c>).
 * OSDev "A20 Line", Fast A20 Gate example:
   `in al,0x92 / test al,2 / jnz after / or al,2 / and al,0xFE / out 0x92,al`,
-  i.e. test bit 1 first **and** mask bit 0 before the write.
+  i.e. test bit 1 first **and** mask bit 0 before the write (the live wiki is
+  Cloudflare-gated; the quoted sequence is from the wiki's own revision-diff
+  pages, e.g. `wiki.osdev.org/index.php?title=A20_Line&diff=30499&oldid=15604`).
+* H. Peter Anvin's obsolete `a20-test12-pre5.diff`
+  (<https://cdn.kernel.org/pub/linux/kernel/people/hpa/obsolete/a20-test12-pre5.diff>):
+  `orb $0x02,%al` followed by `andb $0xfe,%al # Don't reset CPU!`.
 * Andries Brouwer, "A20 - a pain from the past": "Since bit 0 sometimes is
   write-only, and writing a one there causes a reset, it must be a good idea
   to add the line `andb $0xfe, %al`".
@@ -234,7 +239,86 @@ the BSP/all CPUs.
 
 ## 4. Verification
 
-(filled in after the rig pool and the Windows arm; see the final report)
+### 4.1 Five Linux rigs (`v46p_rigs_c`, final binaries)
+
+`bochstest\par\launch_par.ps1`, spec `v46_rigs_c.json`, 3 workers, pool wall
+**233.2 s**.  Every arm exit 0; 0 VM-entry failures; 0 triple faults.
+
+| tag | rig | result |
+|---|---|---|
+| `v46c_kat` | OVMF 2-CPU, diag | **KAT 146/0**, 2 CPUs, `Run /init`, 72,000 exits |
+| `v46c_ovmf` | OVMF 2-CPU, lin | `smp: Brought up 1 node, 2 CPUs`, `Run /init` |
+| `v46c_x2` | OVMF 2-CPU, x2APIC | `MADT-REWRITE: ARMED profile=x2apic`, `CPU1: SIPI vec=0x99 -> launch`, 2 CPUs, `Run /init` |
+| `v46c_clov` | Clover 2-CPU, s3test | KAT 146/0, `smp: ... 2 CPUs`, `Run /init` |
+| `v46c_s3c1` | Clover 1-CPU S3, s3test | **`S3INIT: WAKE-OK (0x3)`**, KAT 146/0, `Run /init` |
+
+KAT arithmetic: 142 (base) + `S3_PARK_A20_STUB`, `CR3_VALUE_POLICY`,
+`DR6_SINGLE_STEP_BS`, `CPUID_LEAF_0B_CORE_COUNT` = **146**.
+
+Debug-build startup lines on the KAT arm (all PASS):
+
+```
+[KAT] PASS S3_PARK_A20_STUB
+[KAT] PASS CR3_VALUE_POLICY
+[KAT] PASS DR6_SINGLE_STEP_BS
+[KAT] PASS CPUID_LEAF_0B_CORE_COUNT
+[KAT] === Summary: 146 passed, 0 failed ===
+[KAT] PASS VM86GP_HALT_POLICY (PcdSse42HvVm86GpHalt=0: unhandled VM86 #GP -> skip instruction + resume (shipped))
+[KAT] PASS COPY_SYNC (40 field(s) in sync across 2 CPU(s))
+[KAT] PASS RIP_PROGRESS (110 tracked instruction-retiring exits, 0 no-advance stalls)
+[KAT] PASS COPY_SYNC (40 field(s) in sync across 2 CPU(s))
+[KAT] PASS RIP_PROGRESS (2276 tracked instruction-retiring exits, 0 no-advance stalls)
+```
+
+(The second pair is the ReadyToBoot re-check, after every ACPI/S3 publish; the
+first is the post-launch check.  2,276 CPUID/MSR/CR/INVLPG exits across BDS were
+verified to advance RIP.)
+
+### 4.2 The 1-CPU S3 cycle (finding A/B regression)
+
+`v46c_s3c1` (Clover 1-CPU, s3test):
+
+```
+[Sse42Hv] S3 park: 0 SIPI page(s) below 1 MiB (no APs to park)
+[Sse42Hv] S3 ARMED (wake chain): ... stub page 0x84000, 1 CPU(s).
+[Sse42Hv] S3 wake: published stub 0x84000 (OS vector 0x8F1D0 saved in block 0x84200)
+[Sse42Hv] S3 ENTRY: parking 0 AP(s) before BSP teardown
+[Sse42Hv] S3 entry: BSP VMX off, issuing real sleep OUT 0x2401 -> port 0xB004
+...
+S3INIT: WAKE-OK (suspend returned 0x0000000000000003)
+S3INIT: ALIVE after resume - this process is executing again
+```
+
+The refusal path (B) does not fire on this rig: 0 APs is the correct count for
+1 CPU and the arm proceeds.  The 2-CPU park-stub byte path is covered by the
+disassembly proof in §1.A; the AP-parking runtime path needs the v45 Sipi fix
+(not in this branch) and was not run here.
+
+### 4.3 Binary/container hashes (final)
+
+| profile | sha256 | bytes |
+|---|---|---|
+| prod | `32B1DC55A3D424E7D2B6C0857D4D342B96B38AB6F2E8006077814AC8A755FE2B` | 518,176 |
+| lin | `D724D1C4A92448932FCDFF245975CF5FDA0A6294F5EB1A6011DA6DB5C7B2487B` | 518,176 |
+| x2 | `CA479195577949C3767DCA2BFCD6238430182378B91217DDD4C4AF274D9920E8` | 518,176 |
+| diag (`SSE42HV_DEBUG_CHECKS=1`) | `EF3A184B3B43C0ECF4449883BA1D51343276B73D5EB5B72E1EE1FCBA92AC81A9` | 520,416 |
+| s3test (`SSE42HV_DEBUG_CHECKS=1`, S3 armed, wake ports) | `CCCA62CBBF7DF8EEB48578ECB41CAA52D1C5357EA193E991FAA845314AD2F0E3` | 520,416 |
+
+Containers: `lb_v46_kat.bin` `4243D4B4…C9737A3D`, `lb_v46_lin.bin`
+`442BFDBB…628383A3`, `lb_v46_x2.bin` `74571F11…249233A6`, `lb_v46_s3.bin`
+`00EBA87D…38B2CB31`, `lb_v46_win.bin` `F75167CA…CA988EF5`,
+`lb_v46_wind.bin` `9C7F482B…E1677601`; each repacked from the matching v44
+container with the v46 EFI (kernel/initrd payload unchanged).
+
+The S3 park-stub byte proof is `symbols\kd\v46c_stub\stub_proof.txt` (final
+`s3test` image, located by its entry signature because the linker map is
+overwritten by the next profile's build; `RESULT: PASS`, raw bytes
+`FA 8C C8 8E D8 E4 92 A8 02 75 06 24 FC 0C 02 E6 92`).  The KAT rig reports
+the same rule at runtime as `KAT PASS S3_PARK_A20_STUB`.
+
+### 4.4 Windows 2-CPU regression
+
+(filled in from the KD/shell arms)
 
 ---
 

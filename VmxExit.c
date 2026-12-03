@@ -12109,14 +12109,38 @@ VmxRipProgressSummary (
   )
 {
 #if SSE42HV_DEBUG_CHECKS
-  if (mRipProgressStalls == 0) {
+  UINTN   Checks;
+  UINTN   Stalls;
+  VOID   *RelocChecks;
+  VOID   *RelocStalls;
+
+  //
+  // The counters live in the image that RUNS THE EXIT PATH (the relocated
+  // copy after VmxHostPrepare).  This function is called from guest-mode
+  // firmware code in the original image, whose copies of the statics are
+  // never touched by the exit handler - reading them directly would always
+  // report zero.  Resolve the copy's instances through the same symbol map
+  // VmxHostSyncScalar uses.
+  //
+  Checks      = mRipProgressChecks;
+  Stalls      = mRipProgressStalls;
+  RelocChecks = (VOID *)VmxHostGetRelocatedSymbol ((UINTN)&mRipProgressChecks);
+  RelocStalls = (VOID *)VmxHostGetRelocatedSymbol ((UINTN)&mRipProgressStalls);
+  if ((RelocChecks != NULL) && (RelocChecks != (VOID *)&mRipProgressChecks)) {
+    Checks = *(volatile UINTN *)RelocChecks;
+  }
+  if ((RelocStalls != NULL) && (RelocStalls != (VOID *)&mRipProgressStalls)) {
+    Stalls = *(volatile UINTN *)RelocStalls;
+  }
+
+  if (Stalls == 0) {
     DEBUG ((DEBUG_INFO,
             "[KAT] PASS RIP_PROGRESS (%lu tracked instruction-retiring exits, "
-            "0 no-advance stalls)\n", (UINT64)mRipProgressChecks));
+            "0 no-advance stalls)\n", (UINT64)Checks));
   } else {
     DEBUG ((DEBUG_ERROR,
             "[KAT] FAIL RIP_PROGRESS (%lu stall(s) in %lu tracked exits)\n",
-            (UINT64)mRipProgressStalls, (UINT64)mRipProgressChecks));
+            (UINT64)Stalls, (UINT64)Checks));
   }
 #endif
 }

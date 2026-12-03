@@ -1651,6 +1651,7 @@ VmxHostCheckCopySync (
   UINTN             i;
   UINTN             Drift = 0;
   UINTN             Checked = 0;
+  UINTN             Cpus = 0;
 
   Copy = (VMX_CPU_CONTEXT *)VmxHostCopyOf ((VOID *)gVmxContext);
   if (Copy == (VMX_CPU_CONTEXT *)gVmxContext) {
@@ -1663,6 +1664,7 @@ VmxHostCheckCopySync (
     if (!gVmxContext[Cpu].Present && !Copy[Cpu].Present) {
       continue;
     }
+    Cpus++;
     for (i = 0; i < ARRAY_SIZE (mCopySyncFields); i++) {
       CONST UINT8  *OrigField;
       CONST UINT8  *CopyField;
@@ -1698,7 +1700,7 @@ VmxHostCheckCopySync (
   if (Drift == 0) {
     DEBUG ((DEBUG_INFO,
             "[KAT] PASS COPY_SYNC (%lu field(s) in sync across %lu CPU(s))\n",
-            (UINT64)Checked, (UINT64)Cpu));
+            (UINT64)Checked, (UINT64)Cpus));
   } else {
     DEBUG ((DEBUG_ERROR,
             "[KAT] FAIL COPY_SYNC (%lu/%lu field(s) drifted between the "
