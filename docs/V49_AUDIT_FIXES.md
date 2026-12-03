@@ -85,10 +85,30 @@ Builds (CLANGPDB RELEASE, rc=0, 0 compiler warnings):
 | s3test | `96E412D4AA5CFE46406A89B239C386F89FCCEEAE130996093516FA2E6366D865` |
 | x2 | `0B5F5A0ECACEB8586F2EC3DBB9743E0B6C333B56F4535C2BEC5CD3BB76A4F2DD` |
 
-Containers: `lb_v49_{kat,lin,x2,s3,win}.bin`, repacked with the final EFIs.
+Containers (repacked with the final EFIs; the Linux kernel payload is the
+known-good one from the v48 lin container — see the asset-drift note below):
 
-Rigs: **[TO BE FILLED]** — pool `v49p_b` (6 jobs, MaxWorkers 2), Windows pair
-`v49w_b` (shell + KD cpuprobe, MaxWorkers 2).
+| container | sha256 |
+|---|---|
+| `lb_v49_kat.bin` (diag) | `9C9AD90B10CE31D78508F53DB7625F2B9C3BFB13DBE8310D335D38956CA9DB48` |
+| `lb_v49_lin.bin` | `BB763A9520A9855087AC10097022D915B7139A106482DFB09B67C2E295D46738` |
+| `lb_v49_x2.bin` | `775590F11A33C8BFFB3AEB8E81925883FC6EA0AB34496AC44698FADD58F9AC74` |
+| `lb_v49_s3.bin` (s3test) | `4B4D81F4AC003C927F2E7613B8EEC78B5A317D3EA3A1902E734F916C4D704E12` |
+| `lb_v49_win.bin` (prod) | `215B801329832D4F43EEB590B89E45F36CEE880D68AD34302D831861865DFAF3` |
+
+Linux rig pool `v49p_b` (6 jobs, MaxWorkers 2, pool wall **453.9 s**, all exit
+code 0, contended by design; evidence `symbols\kd\v49p_b` and per-tag dirs):
+
+| tag | mode | exit | wall | guest markers |
+|---|---|---|---|---|
+| v49b_kat | OVMF 2-CPU diag | 0 | 125.0 s | KAT **153/0** (incl. the three new KATs), 2 logical CPUs, `/init`, 72k exits, COPY_SYNC 40 fields/2 CPUs |
+| v49b_lin | OVMF 2-CPU lin | 0 | 110.6 s | `smp: Brought up 1 node, 2 CPUs`, `/init` |
+| v49b_x2 | OVMF 2-CPU x2 | 0 | 104.9 s | `MADT-REWRITE: ARMED profile=x2apic`, 2 CPUs, `/init` |
+| v49b_clov | Clover 2-CPU /init | 0 | 164.1 s | KAT 153/0, 2 CPUs, `/init` |
+| v49b_s3c2 | Clover 2-CPU S3 | 0 | 169.1 s | KAT 153/0, `S3 entry: 1/1 AP(s) parked (0 failures)`, `cpu1/online = [1`, `CPU1 is up`, `S3INIT: WAKE-OK` |
+| v49b_s3c1 | Clover 1-CPU S3 | 0 | 162.2 s | KAT 153/0, `S3INIT: WAKE-OK` |
+
+Windows pair `v49w_b` (shell + KD cpuprobe): **[TO BE FILLED]**
 
 A pre-fix pool (`v49p_a`) is retained under `symbols\kd\v49p_a` and the
 per-tag dirs: it caught a bug in the *new KAT predicate*
@@ -96,3 +116,17 @@ per-tag dirs: it caught a bug in the *new KAT predicate*
 constant), KAT summary 151/2, and the driver correctly refused to launch
 (`BdsDxe: No bootable option`).  That run is proof that the KAT gates the
 launch, not verification evidence for this round.
+
+## Shared-asset drift (found while preparing this round)
+
+`bochstest\par\lb_v48_kat.bin` no longer matches its own v48 evidence:
+`symbols\kd\v48d_kat\RESULT.json` records
+`container_sha256=DB99260C…2387D6`, the file on disk is `129599D4…6199`, and a
+re-run of the v48 diag EFI against it fails with "ZSTD-compressed data is
+corrupt" after KAT 150/0.  The other four v48 containers match their recorded
+hashes exactly (`lb_v48_lin` F2605BAC…, `lb_v48_x2` 623BC588…, `lb_v48_s3`
+94755E21…, `lb_v48_win` 135E5689…).  `lb_v49_kat.bin` was therefore built from
+the known-good `lb_v48_lin.bin` kernel + the v49 diag EFI, not from the drifted
+kat asset.  This is an evidence-asset problem, not a driver regression; it is
+worth recording because v48's kat evidence no longer reproduces bit-for-bit.
+
