@@ -1319,8 +1319,16 @@ typedef struct {
 
 STATIC CONST MSR_DEVIATION  mMsrDeviations[] = {
   //
-  // (no entries yet)
+  // IA32_PLATFORM_ID (0x17).  Absent on this CPU class (a bare RDMSR #GPs on
+  // Wolfdale/Penryn), but the UEFI boot path (OVMF's Bds/bootmgfw as the VMX
+  // guest) reads it WITHOUT an exception handler: with the default #GP the
+  // boot manager retried the read five times and never left the firmware
+  // splash (measured on v41w2/v41w3, 2026-12-03).  Returning 0 is the
+  // virtual-platform answer ("no platform ID"), it is what the pre-V41 code
+  // did, and it is exactly the kind of intentional deviation this list exists
+  // for.  Reads only; a WRMSR to it still faults.
   //
+  { 0x00000017, TRUE, FALSE, "IA32_PLATFORM_ID: read by the UEFI boot path without a #GP handler" },
 };
 
 STATIC UINT32  mMsrUnknownGpCount;

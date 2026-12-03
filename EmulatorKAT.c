@@ -5816,6 +5816,12 @@ KatXsaveLegacyFdp (
   UINTN           i;
 
   KAT_BEGIN ();
+  //
+  // The pointer-format checks must not depend on the execution mode a previous
+  // KAT (or the firmware) left in the per-CPU decode slot: pin long mode for
+  // the whole vector, and pin it again after the 32-bit sub-check.  V41/C.
+  //
+  EmulatorSetDecodeMode (X86_DECODE_MODE_64);
   KatXsaveSetXcr0_3 ();
   VmxFxSave64 (&Saved);
 
@@ -6013,6 +6019,7 @@ KatXsaveLegacyFdp (
   gGuestCurrent->Rax = 1;
   gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
   gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetDecodeMode (X86_DECODE_MODE_64);
   EmulatorSetTestControlState (0, CR4_OSXSAVE);
   Status = EmulatorEmulateStream (mKatInsn_XRSTOR64_RBX,
                                   sizeof (mKatInsn_XRSTOR64_RBX));
@@ -6025,11 +6032,16 @@ KatXsaveLegacyFdp (
   VmxFxSave64 (&Fx);
   if ((*(UINT64 *)(Fx.Buffer + 0x08) != 0x1122334455667788ULL) ||
       (*(UINT64 *)(Fx.Buffer + 0x10) != 0x99AABBCCDDEEFF00ULL)) {
+    UINT8  Rex = 0;
+    UINT8  Mode = 0xFF;
+
+    EmulatorGetLastDecodeInfo (&Rex, &Mode);
     VmxFxRestore64 (&Saved);
     KAT_FAIL (XSAVE_LEGACY_FDP,
               "XRSTOR64: live fip=0x%lx fdp=0x%lx (64-bit pointers above "
-              "4 GiB must round-trip)",
-              *(UINT64 *)(Fx.Buffer + 0x08), *(UINT64 *)(Fx.Buffer + 0x10));
+              "4 GiB must round-trip; last decode rex=0x%02x mode=%u)",
+              *(UINT64 *)(Fx.Buffer + 0x08), *(UINT64 *)(Fx.Buffer + 0x10),
+              (UINT32)Rex, (UINT32)Mode);
     return;
   }
   VmxFxRestore64 (&Saved);

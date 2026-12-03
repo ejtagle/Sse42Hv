@@ -172,6 +172,17 @@ EmulatorGetDecodeMode (
   VOID
   );
 
+/**
+  The REX byte and execution mode of the last instruction decoded by
+  EmulatorEmulateStream.  Used by the XSAVE KATs to prove that the 64-bit
+  forms really decoded with REX.W=1 in 64-bit mode.
+**/
+VOID
+EmulatorGetLastDecodeInfo (
+  OUT UINT8  *Rex,
+  OUT UINT8  *Mode
+  );
+
 //
 // Segment bases for the synthetic (KAT) path, where no VMCS can be read.
 // Index with X86_SEG_* (1..6).  Only consulted while VMX is not on.

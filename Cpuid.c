@@ -408,6 +408,13 @@ CpuidHandle (
       //
       Ecx &= ~CPUID_FEATURE_VMX;
       //
+      // V41/P2: PDCM (bit 15) promises IA32_PERF_CAPABILITIES (MSR 0x345),
+      // which this virtual CPU does not implement (Linux's probe #GPs, Windows
+      // would read it only if PDCM is set).  Leaf 0AH is hidden for the same
+      // reason - there is no PMU here.
+      //
+      Ecx &= ~BIT15;
+      //
       // Topology must be one model across every leaf (V41/F).  Leaf 1 EBX
       // reports the initial APIC ID in bits 31:24 and the maximum number of
       // addressable logical processors in one package in bits 23:16; both used
@@ -571,6 +578,24 @@ CpuidHandle (
       }
       break;
     }
+
+    case 0xA:
+      //
+      // Architectural performance monitoring (SDM Vol. 3B, leaf 0AH).  This
+      // virtual CPU has no PMU: the architectural MSRs a version > 0 promises
+      // (IA32_PERF_GLOBAL_STATUS 0x186, PERF_GLOBAL_CTRL 0x38F, ...) do not
+      // exist, and a guest that believed the leaf wrote 0x186 during boot and
+      // took a #GP it could not handle (measured: Windows 11 25H2 stopped at
+      // the firmware splash right after `WRMSR 0x186 <- 0`, v41w4).  Leaf 6's
+      // APERF/MPERF bits are already masked for the same reason (the MSRs do
+      // not exist on a Wolfdale-class part); the version leaf has to agree.
+      // Report version 0 and zero counters: no PMU, nothing to enumerate.
+      //
+      Eax = 0;
+      Ebx = 0;
+      Ecx = 0;
+      Edx = 0;
+      break;
 
     case 0x6:
       //

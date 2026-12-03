@@ -247,6 +247,29 @@ EmulatorGetDecodeMode (
   return mDecodeModePerCpu[EmulatorCurrentCpuIndex ()];
 }
 
+//
+// V41/C diagnostics: the last instruction EmulatorEmulateStream decoded.  The
+// XSAVE KATs assert that an XSAVE64/XRSTOR64 encoding really decoded with
+// REX.W=1 in 64-bit mode; without that, a "layout" failure would be
+// indistinguishable from a decode-form failure in the failure text.
+//
+STATIC UINT8  mLastDecodeRex;
+STATIC UINT8  mLastDecodeMode;
+
+VOID
+EmulatorGetLastDecodeInfo (
+  OUT UINT8  *Rex,
+  OUT UINT8  *Mode
+  )
+{
+  if (Rex != NULL) {
+    *Rex = mLastDecodeRex;
+  }
+  if (Mode != NULL) {
+    *Mode = mLastDecodeMode;
+  }
+}
+
 VOID
 EmulatorSetTestSegmentBase (
   IN UINT32  Seg,
@@ -3134,6 +3157,8 @@ EmulatorEmulateStream (
   if (EFI_ERROR (Status)) {
     return Status;
   }
+  mLastDecodeRex  = Insn.Rex;
+  mLastDecodeMode = EmulatorGetDecodeMode ();
 
   Status = EmulateOne (&Insn);
   if (EFI_ERROR (Status)) {

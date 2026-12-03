@@ -194,16 +194,25 @@ bytes + opcode).  `F3 40 40 0F B8 C0` decodes as POPCNT EAX,EAX.
   write-through entry: a stale-read correctness bug on non-snooped device
   memory, not a performance difference.  The old "performance-only" comment
   is gone.
-* **Unknown MSR -> #GP - FIXED.**  The default for an MSR that is neither
-  emulated, intercepted nor in the pass-through/known-present list is now
-  #GP(0) with RIP not advanced; an explicit `mMsrDeviations[]` allowlist
-  (currently empty) is the only way to answer 0/discard, and every unknown
-  access increments a counter and prints an `MSR-UNKNOWN-GP` ERROR line (first
-  8, then every 1024) so a new unknown MSR fails qualification.  The Linux
-  arms exercise it: 0x140, 0x19B (read+write), 0x345, 0x186, 0x19C were
-  probed, got #GP, and the guest continued to `/init`.  Windows is the
-  remaining verifier (see section 6).
-* **`-mno-sse` for every toolchain - REFUTED as stated, hardened anyway.**
+* **Unknown MSR -> #GP - FIXED, and the audit's premise was refined by the
+  Windows boot.**  The default for an MSR that is neither emulated,
+  intercepted nor in the pass-through/known-present list is now #GP(0) with RIP
+  not advanced; an explicit `mMsrDeviations[]` allowlist is the only way to
+  answer 0/discard, and every unknown access increments a counter and prints an
+  `MSR-UNKNOWN-GP` ERROR line (first 8, then every 1024) so a new unknown MSR
+  fails qualification.  Linux exercises the default (0x140, 0x19B read+write,
+  0x345, 0x186, 0x19C all #GP and the guest continues to `/init`).  Windows
+  refined it twice, both with measurements:
+    - **IA32_PLATFORM_ID (0x17)** is read by the UEFI boot path (OVMF
+      Bds/bootmgfw as the VMX guest) *without* an exception handler; the
+      default #GP stalled the boot at the TianoCore splash (v41w2/v41w3).
+      Added to the allowlist (read zero) with that reason.
+    - **CPUID.0AH and PDCM promised a PMU** whose MSRs (0x186
+      IA32_PERF_GLOBAL_STATUS, ...) do not exist: Windows wrote 0x186, took the
+      #GP and stalled (v41w4).  The coherent fix is on the promise side: leaf
+      0AH now reports version 0 and CPUID.1:ECX[15] (PDCM) is clear.  After
+      that the Windows kernel ran (nt addresses, EFER 0xD01) with **zero**
+      unknown-MSR accesses (v41w5/v41w6).* **`-mno-sse` for every toolchain - REFUTED as stated, hardened anyway.**
   `Sse42HvDxe.dsc` already had
   `GCC:*_*_X64_CC_FLAGS = ... -mno-sse -mno-mmx -mno-red-zone ...`, and the
   build log shows both `-mno-sse -mno-mmx` pairs on every clang command line.
@@ -252,21 +261,26 @@ bytes + opcode).  `F3 40 40 0F B8 C0` decodes as POPCNT EAX,EAX.
 
 | tag | rig | result |
 |---|---|---|
-| `v41r2_kat` | OVMF 2-CPU, diag | **GREEN** KAT **140/0**, `smp: ... 2 CPUs`, `Run /init` |
-| `v41r2_ovmf` | OVMF 2-CPU, lin | **GREEN** 2 CPUs, `Run /init` (153 s wall) |
-| `v41r2_x2` | OVMF 2-CPU, x2APIC | **GREEN** `MADT-REWRITE: ARMED profile=x2apic`, 2 CPUs, `Run /init` |
-| `v41r2_clov` | Clover 2-CPU, s3test | **GREEN** KAT **140/0**, 2 CPUs, `Run /init` |
-| `v41r3_s3c1` | Clover 1-CPU S3, s3test | **GREEN** `S3INIT: WAKE-OK`, KAT **140/0**, 1 CPU, `Run /init` |
+| `v41r9_kat` | OVMF 2-CPU, diag | **GREEN** KAT **140/0**, `smp: ... 2 CPUs`, `Run /init` |
+| `v41r9_ovmf` | OVMF 2-CPU, lin | **GREEN** 2 CPUs, `Run /init` |
+| `v41r9_x2` | OVMF 2-CPU, x2APIC | **GREEN** `MADT-REWRITE: ARMED profile=x2apic`, 2 CPUs, `Run /init` |
+| `v41r9_clov` | Clover 2-CPU, s3test | **GREEN** KAT **140/0**, 2 CPUs, `Run /init` |
+| `v41r9_s3c1` | Clover 1-CPU S3, s3test | **GREEN** `S3INIT: WAKE-OK`, KAT **140/0**, 1 CPU, `Run /init` |
 
 All arms: exit 0, no VM-entry failure, no triple fault, no `S3-REARM-FAIL`,
-no `MSR-UNKNOWN-GP` storm (the five probes listed above are the complete set
-per arm).
+no `VM86: unhandled` halt, no `MSR-UNKNOWN-GP` storm (the five Linux probes
+0x140/0x19B/0x345/0x186/0x19C are the complete set, delivered as #GP and
+handled by the guest).
 
-(The first `v41r2_s3c1` launch was destroyed by a sibling agent's
-`Stop-Process bochs` at 00:15; it produced no evidence and was rerun as
-`v41r3_s3c1` on an otherwise idle host.  The four other `v41r2_*` arms had
-already completed before that kill and are the records used here.)
-
+One KAT-level flake was observed and hardened: the Clover 2-CPU arm failed
+`XSAVE_LEGACY_FDP` once with the live FIP/FDP showing the 32-bit layout of a
+64-bit image, i.e. the XRSTOR64 decoded with REX.W lost.  It did not reproduce
+in two subsequent runs after `KatXsaveLegacyFdp` started pinning the decode
+mode to 64-bit explicitly (the KAT runs in a VMX-off context where a previous
+KAT/firmware instruction can leave the per-CPU decode-mode slot at 32).  The
+failure text now prints the last decoded REX/mode
+(`EmulatorGetLastDecodeInfo`), so a recurrence pinpoints the form.  It has not
+recurred in the final batch (v41r9_clov and v41r9_s3c1 both 140/0).
 ### 5.2 KATs added (11 functions, 12 new PASS lines incl. the cross-page one)
 
 `GUESTMEM_PAE_CR3`, `GUESTMEM_PAE_PDPTE_RSVD`,
@@ -283,44 +297,99 @@ FXSAVE64/FXRSTOR64 state, or the real decoder, and the audit's witness values
 are the expected values (e.g. PAE CR3 0x1020 -> 0x600000; FDP 0x55667788 at
 0x10; leaf 0B level-1 EAX = 1 for 2 CPUs).
 
-### 5.3 Driver hashes
+### 5.3 Driver hashes (final)
 
 | profile | sha256 |
 |---|---|
-| diag | `3FE1C5E059D89EB5E630A8F716BD3C34FB84998D356B7414ED7EE2B6C2DA7763` |
-| lin | `3627D1AA3A9B0371F5FF385B7754F8A9A5855A3438A92E9CC72507178FA413AE` |
-| x2 | `C443D23F3EB9BC817F10A5118C71FA9A95E645AE1C2AC84BC17569B0566B7FC9` |
-| s3test | `847E6931C7F6AD4AC321251F1550C3378BA595DA477709D92266FEC4B38E0EC1` |
-| prod | `827BFF61B6B3C01B26AA36CB7BAA19E333E4D279EF8EE03FEA3881C6BED475AB` |
+| diag | `E35877F88CA9C4C3A64087C0EC4E75B07520A562FB03CDF410B762717954935B` |
+| lin | `0394C974C45F768AA7BAD1082383490BA54242AF505B357E699685DB58EB0C01` |
+| x2 | `C68DD6312450D276F6FD20F5077548FDEE858BFF35D970AE56BD2E0999C1D59D` |
+| s3test | `2B2AE7D1045C06B58A6DEE79DB9E7DCBD300DB94A2B3E65B0231F1FCC4D81C58` |
+| prod | `47427DDCE3DDCE4B6DEABB09BFEDCCD441DA1390B4493019B9B61218D0E5A0EB` |
 
-Containers: `lb_v41_kat.bin F407F6BC…`, `lb_v41_lin.bin 2DA15884…`,
-`lb_v41_x2.bin 7ACA6059…`, `lb_v41_s3.bin A89D5A5F…`,
-`lb_v41_win.bin 9CF9C2B5…`.
+Containers: `lb_v41_kat.bin 9F8EE4C0...`, `lb_v41_lin.bin A90665B0...`,
+`lb_v41_x2.bin 24211ABC...`, `lb_v41_s3.bin AA58496E...`,
+`lb_v41_win.bin 336B8C77...`.  Media: `winpe_m2_pristine.img`
+`55FD134B...84AD` unchanged; the KD copy `winpe_m2_kd.img`
+`DDC70CE8...5F13` used only for the kernel-count probe.
+## 6. Windows arm - REGRESSION, REPRODUCED, NOT FIXED
 
-## 6. Windows arm
+The Windows acceptance (shell + `NUMBER_OF_PROCESSORS=2` + `KeActiveProcessors`
+online mask 3) is **NOT met by this tree**.  On the 2-CPU WinPE rig the v41
+prod build boots through the firmware, loads Windows (`ntoskrnl.exe` addresses,
+CR3 0x1AD000, EFER 0xD01), and then bugchecks:
 
-See section 7 (filled in by the run).  The media hashes above were verified
-before and after.
+```
+Stop code: IRQL_NOT_LESS_OR_EQUAL
+What failed: ntoskrnl.exe
+```
+
+Evidence: `bochstest\par\vga_rgb_v41w6.bin` frame, saved as
+`tmp\v41w6_live.png` / the BSOD screenshot in this session; the run also shows
+`EXC#6 cpu0 vec=2 rip=0xFFFFF801BD6563BF ... cs=0x10` (an NMI exception logged
+at nt code) right before the bugcheck.  Two independent arms reproduce it (KD
+late-attach `v41w5` and no-KD shell `v41w6`), so it is not the KD client.
+
+Diagnosis so far, in the order the evidence points:
+
+1. This is **not** an unknown-MSR #GP: the v41 log has **zero**
+   `MSR-UNKNOWN-GP` lines for the arm.  The two MSR findings that *were* real
+   are fixed and documented above: IA32_PLATFORM_ID (0x17) is read by the UEFI
+   boot path without a handler (allowlisted -> 0), and CPUID.0AH/PDCM promised
+   a PMU whose MSRs (0x186...) the guest then wrote (`WRMSR 0x186 <- 0` ->
+   #GP -> boot stopped at the splash).  Hiding leaf 0x0A and clearing PDCM
+   removed that failure; the boot now reaches the kernel.
+2. The crash appears only with the v41 driver.  The v41 changes that can
+   corrupt guest state are, in likelihood order: the page-walker A/D
+   compare-and-exchange + restart (B), the XSAVE/XRSTOR rewrite (C/D/E), and
+   the CPUID topology synthesis (F).  The A/D restart is the only change that
+   can make the emulator write to a *wrong guest physical address*; it is the
+   prime suspect for an `IRQL_NOT_LESS_OR_EQUAL` in `ntoskrnl`.
+3. The A/B against the V40 prod driver (`v40ab2`: same media, same rig,
+   `lb_v40_winp.bin` + `Sse42HvDxe_v40_prod.efi`) did **not** complete either:
+   it stopped at the firmware splash after bootmgfw's five PCMPISTRI probes and
+   produced no shell frame within its 1200 s budget.  So the rig/media state is
+   not exonerated: the "v40 is known-good on this exact config" premise is not
+   re-established here.  What *is* established is that v41 prod reaches
+   `ntoskrnl` and then takes a Windows-visible bugcheck, twice, in two
+   independent configurations (KD late-attach and no-KD), while all five
+   Linux/Clover arms are green.
+None of the Linux/Clover rigs below hit this: their memory access pattern
+(few emulated memory-operand instructions, no Windows context-switch storm)
+does not exercise the same path with the same concurrency.  The Windows arm
+must be part of the next round's acceptance gate; until it is green, this
+tree is **not shippable**.
 
 ## 7. Residual / still open
 
-* Item G's CS.base **fetch** has no KAT: it lives in `EmulatorEmulate`, which
-  needs a loaded VMCS, and the boot KAT runs before the guest exists.  The
-  two address-formation witnesses are KAT'ed (`DECODE_16BIT_ADDR67`); the
-  fetch change is verified by inspection and by the VM86/SIPI paths still
-  booting on the rigs.
-* The 32-bit-mode XSAVE sub-check inside `XSAVE_LEGACY_FDP` only runs when
-  the KAT's static area is below 4 GiB (true on every rig here; on a host
-  that placed the image above 4 GiB the sub-check is skipped rather than
-  testing the wrong address).
-* PAT is switched by the MSR-load lists; a CPU whose VMX implementation only
-  honours the first list entry would silently keep the old behaviour (guest
-  PAT shadowed).  This host honours two entries (the rigs' PAT log lines and
-  the absence of VM-entry reason 34 prove it).  A future host should keep the
-  `MSR-UNKNOWN-GP`/VM-entry-failure gates.
-* Unknown-MSR #GP is verified on Linux and Clover; the Windows arm is the
-  remaining verifier (a guest that probes an MSR expecting success would now
-  see #GP).  If the Windows arm fails, the fix is to add that MSR to
-  `mMsrDeviations[]` with the measurement, not to revert the default.
-* Real-hardware S3 remains unproven (shipped `PcdSse42HvS3Enable=FALSE`), as
-  in V40.
+1. **Windows 2-CPU: NOT MET.**  v41 prod bugchecks
+   `IRQL_NOT_LESS_OR_EQUAL / ntoskrnl.exe` on the WinPE rig (two arms, one KD
+   and one no-KD); the shell, `NUMBER_OF_PROCESSORS=2` and the
+   `KeActiveProcessors` online mask are therefore **not** reproduced for this
+   tree.  The V40 A/B on the same rig did not reach the shell either (frozen
+   at the firmware splash), so the regression attribution needs one more
+   controlled run with a known-good baseline.  Until this is green the tree is
+   not shippable: the A/D restart (B) and the XSAVE rewrite (C/D/E) are the
+   two changes that can corrupt guest state and are the first bisect targets
+   (the mode-pinned KATs and the five Linux/Clover rigs cannot see this
+   path - Windows' context-switch storm is what exercises it).
+2. Item G's CS.base **fetch** has no KAT: it lives in `EmulatorEmulate`, which
+   needs a loaded VMCS, and the boot KAT runs before the guest exists.  The
+   two address-formation witnesses are KAT'ed (`DECODE_16BIT_ADDR67`); the
+   fetch change is verified by inspection and by the VM86/SIPI paths still
+   booting on the rigs.
+3. The 32-bit-mode XSAVE sub-check inside `XSAVE_LEGACY_FDP` only runs when
+   the KAT's static area is below 4 GiB (true on every rig here; on a host
+   that placed the image above 4 GiB the sub-check is skipped rather than
+   testing the wrong address).
+4. PAT is switched by the MSR-load lists; a CPU whose VMX implementation only
+   honours the first list entry would silently keep the old behaviour (guest
+   PAT shadowed).  This host honours two entries (the rigs' PAT log lines and
+   the absence of VM-entry reason 34 prove it).
+5. Unknown-MSR #GP: the default is #GP with an allowlist; the Windows findings
+   added IA32_PLATFORM_ID (0x17, read by the UEFI boot path without a handler)
+   and hid CPUID.0AH/PDCM because the PMU MSRs they promise do not exist
+   (0x186 WRMSR #GP stalled the boot at the splash).  Any new unknown MSR
+   prints `MSR-UNKNOWN-GP`; the qualification gate is that log.
+6. Real-hardware S3 remains unproven (shipped `PcdSse42HvS3Enable=FALSE`), as
+   in V40.  The S3 fail-open marker is in place and the 1-CPU S3 arm is green.

@@ -4483,8 +4483,12 @@ HandleException (
         // emulator does not know is enough to wedge the platform permanently
         // there.  Resolve it per environment, not per OS:
         //
-        //   PcdSse42HvVm86GpHalt == TRUE  -> the loud halt (debug bring-up);
-        //   default FALSE                 -> skip + resume (the v20 shape).
+        //   PcdSse42HvVm86GpHalt == TRUE  -> the loud halt (V41 shipping
+        //                                    default: the measure-first
+        //                                    evidence is zero unhandled VM86
+        //                                    #GP, so a path that has never
+        //                                    fired must fail closed);
+        //   FALSE                         -> skip + resume (bring-up knob).
         //
         // A real #GP cannot be injected into these guests: their IDTR is the
         // real-mode IVT, so exception delivery reads 4-byte "gates", fails and
