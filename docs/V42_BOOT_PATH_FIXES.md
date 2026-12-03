@@ -82,7 +82,13 @@ Evidence: `symbols\kd\v42g_*\`, pool summary `symbols\kd\pool_v42_3`.
 | v42g_o1 | OVMF 2-CPU, lin | exit 0, `/init` |
 | v42g_x1 | OVMF 2-CPU, x2APIC profile | exit 0, body `/init` |
 | v42g_c2 | Clover 2-CPU, S3 test build | exit 0, `/init`, KAT 129/0 |
-| v42g_c1 | Clover 1-CPU S3 | **FAILED then fixed**: the first run stalled after suspend because `VmxInitializeForCpu`'s ZeroMem wiped the FACS cache that `S3WakeChainPrepare` now fills before it (`facs=0x0`, SLP_EN write refused). Preserving the S3 fields across the ZeroMem fixed it; rerun below. |
+| v42g_c1 | Clover 1-CPU S3 | first run **FAILED** (`stalled-after-suspend`), see 4.1.3; with the fix: |
+| v42h_c1 | Clover 1-CPU S3, FINAL binary | **exit 0, marker `S3INIT: WAKE-OK`, KAT 129/0, 1 CPU, 186 s wall** |
+
+All five short arms ran from the same source except the last fix (4.1.3): the
+final binary differs from the four green arms only by preserving the S3 fields
+across `VmxInitializeForCpu`'s ZeroMem (all zero when S3 is disabled, so the
+non-S3 arms are functionally identical; the final S3 arm is the rerun above).
 
 ### 4.1 Regressions the rigs caught (and the fixes)
 
@@ -98,3 +104,34 @@ Evidence: `symbols\kd\v42g_*\`, pool summary `symbols\kd\pool_v42_3`.
 3. **S3 FACS cache wiped by ZeroMem** (see v42g_c1): real boot-path regression
    from moving `S3WakeChainPrepare` before `VmxInitialize`; fixed by preserving
    `S3WakeChain/S3Armed/S3Wake*/S3Facs*/S3NumCpus` across the per-CPU ZeroMem.
+   Before the fix the trap logged `facs=0x0` and dropped the SLP_EN write; after
+   it the 1-CPU cycle reaches `WAKE-OK`.
+
+## 5. Artifacts
+
+| profile | bytes | sha256 |
+|---|---|---|
+| prod | 495,936 | `543195F59BEEC34EB80068234AF4B4BEE00C2E15665293780F784CFCFDD552D6` |
+| diag | 495,936 | `FD56BB828DBB5CAF33E7605BBC0B819F332806C791D6C688C7AF65447B19E317` |
+| lin | 495,936 | `8762C7F90AD779B1CF0FE51242464984A1209322EDECF593D082A6A3009EF445` |
+| x2 | 495,936 | `5C8A784F5435F3B62E32BBF87E361DE29C586579733851A42F85DB2EB4A98713` |
+| s3test | 495,936 | `48AF020E07AA38F7D90651ADB75E76C2AF8A9FBD9B18966EF973A4B04CDA7385` |
+
+Containers (`bochstest\par\lb_v42f_*.bin`) were repacked from the verified
+sources with `tools/repack_container.py`; the kernel/initrd payload hash is
+unchanged from the source container (checked before/after).
+
+Windows master media: `bochstest\winpe_m2_pristine.img`, sha256
+`55FD134B05B36B58EFBD92AEE5C46884C8DD545551E5238DB83AAE0AAB7884AD` (verified).
+
+## 6. Known residual / deferred
+
+* Windows 2-CPU arm: not run in this session — the shared host was committed to
+  the v41 KD arm for the whole window.  The prod binary's DXE entry is the same
+  code path the OVMF 2-CPU rigs exercise; the Windows-specific CPU online count
+  is therefore covered only by the earlier v40 evidence, not re-measured here.
+* Identity-map UC derivation is inert on the Bochs rigs (OVMF reports 0
+  `EfiMemoryMappedIO` descriptors); needs real-hardware validation.
+* SIPI duplicate-kick 3→1 race (H-3 window) remains as documented in `Msr.c`.
+* Harness-only: `SelfTest.c` container header bounds and LoadFile2 device-path
+  rejection were not touched (test harness, not the driver boot path).
