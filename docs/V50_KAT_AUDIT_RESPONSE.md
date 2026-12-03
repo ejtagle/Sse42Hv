@@ -13,7 +13,7 @@ recomputation of every KAT vector)
 | **P2** 7 DPPS/DPPD rows are 1 ulp off the "IEEE-exact" result | **False positive** | No table change. The audit's reference is wrong twice over: it ignores the row's `MXCSR.RC` and it rounds the dot product once instead of per operation. Hardware reproduces the table byte for byte. |
 | **P3a** `EMULATOR_KAT_COUNT` 53 vs 51 enum ids | Real (cosmetic) | Enum completed to 53 ids by the two new PCLMULQDQ KATs, plus a `STATIC_ASSERT` that prevents the drift recurring. |
 | **P3b** No DRBG seed KAT | Decision documented | Seed is behavioural by design; the deterministic DRBG *update* is now pinned by a KAT (see below). |
-| **P3c** AES/PCLMULQDQQ coverage "trivial" | Real (thin in-tree) | 2 new PCLMULQDQ KATs + a full FIPS-197 inverse-cipher chain; the in-tree independent oracle `scripts/verify_crypto.py` now verifies every crypto KAT constant. The new chain immediately caught a **real emulator bug**: AESIMC ignored its source operand (see below). |
+| **P3c** AES/PCLMULQDQ coverage "trivial" | Real (thin in-tree) | 2 new PCLMULQDQ KATs + a full FIPS-197 inverse-cipher chain; the in-tree independent oracle `scripts/verify_crypto.py` now verifies every crypto KAT constant. The new chain immediately caught a **real emulator bug**: AESIMC ignored its source operand (see below). |
 | Stale comments (1030 vectors; `scripts/verify_crypto.py` missing) | Real (cosmetic) | Fixed: comment says 1049; the referenced script now exists and passes. |
 
 Everything below is evidence, not opinion. Two independent oracles were used:
@@ -114,8 +114,10 @@ points at the four DPPS/DPPD *value* rows, whose MXCSR has `DAZ=0`. The rows
 that really have a denormal source with `DAZ=1` are initializer rows 219, 251
 and 294 (all ROUND*); they correctly report no DE, and the `--hw-rows` replay
 above confirms that too. A scan of all 1048 rows finds 17 ROUND* rows with a
-denormal source (14 with `DAZ=0`, 3 with `DAZ=1`), not 18; the extra row in the
-audit's count is one of the seven DPPS/DPPD rows it counted twice.
+denormal source (14 with `DAZ=0`, 3 with `DAZ=1`). The audit's 14 flagged rows
+are exactly the right set; its summary sentence says 18, which does not match
+the table - the likely extra rows are DPPS/DPPD rows that it also lists as
+value mismatches.
 
 ---
 
@@ -315,7 +317,7 @@ Containers (repacked from the v48 containers, same kernel/initrd):
 
 | container | sha256 |
 |---|---|
-| `lb_v50_kat.bin` | `C6C764C976BB9EAF64DFBB7B59F3C568E38FDDA649A4E9D4327F52D19F3FDCDF` |
+| `lb_v50_kat.bin` | `0E9E41A550ACEA532CB18717264B37B8E240917A72D97C1C78DA08C1CEE0BADB` (rebuilt from the `lb_v48_lin.bin` kernel after the kat asset drift; the diag EFI still comes from the v50 build) |
 | `lb_v50_lin.bin` | `910DADBFBB63527CEC4FFEF81376201FB055386D0AEA1F6C4C816F6A1FB6E2F9` |
 | `lb_v50_x2.bin` | `71698CF331CE28AAC8A551E9356E98418996C7DDFF74D3B4AF3158A432A10F24` |
 | `lb_v50_s3.bin` | `905501A993E4502B280CFE01F234790F27997886BAC89CAEB0434F925A158CED` |
@@ -331,6 +333,13 @@ RESULT: PASS - the driver model matches the Bochs oracle
 FP primitive fuzz: 12000000 cases, 0 divergences
 ```
 
+Windows (2 vCPU, shipping `prod` image, media hashes recorded before and after):
+
+| tag | media | result |
+|---|---|---|
+| `v50b_shell` | `winpe_m2_pristine.img` `55FD134B...84AD` | 2014 s, exit 0, `crash_verdict=CLEAN`, 188 distinct frames, final frame is the WinPE prompt (`X:\Windows\System32>` after `wpeinit`), media hash unchanged |
+| `v50b_kd3` | `winpe_m2_kd.img` `DDC70CE8...5F13` | **valid post-SMP KD sample** at t=1202.5 s: `KeNumberProcessors=2  Group0=2  KeMaximumProcessors=2`, `KeActiveProcessors (KAFFINITY_EX) Count=1 Size=32 bitmap0=0x3`, cpu0/cpu1 PRCBs number 0/1 `idleHalt=1` clkInt 12042/12041, `KiBugCheckData code=0x0` (no bugcheck), `VERDICT: installed=2 online_bitmap0=0x3`; media hash unchanged.  **Recipe note**: the break-in byte is retried every 10 s and the target answers only at a KD-poll point - 1200.5 s in this run, 1344 s in the sibling v49 run, 1306.7 s in v48.  Killing the client at the 1200-1320 s mark silently loses the only valid sample.  `kdLate=0` is *not* an alternative: attaching at the first KD stop stalls the guest in the load-symbols/CONTINUE handshake and every sample then reads `KeNumberProcessors=1, KeMaximumProcessors=0` (pre-SMP variables), which looks like a 1-CPU machine but is not.  Check `KeMaximumProcessors` in `cpu_probe.txt` as the sanity gate. |
+
 Rigs (six-job pool `v50r2`, final build; wall is contended, so only the guest
 markers are comparable):
 
@@ -342,6 +351,11 @@ markers are comparable):
 | `v50b_clov` | Clover 2-CPU, s3test | KAT **152/0**, 2 CPUs, `/init`, 144,000 exits, 156.3 s |
 | `v50b_s3c2` | Clover 2-CPU S3 | KAT **152/0**, `S3 entry: 1/1 AP(s) parked (0 failures)`, `S3INIT: WAKE-OK`, `cpu1/online = [1`, `CPU1 is up`, 165.3 s |
 | `v50b_s3c1` | Clover 1-CPU S3 | KAT **152/0**, `S3INIT: WAKE-OK`, 149.9 s |
+
+Pool walls / exit codes: `v50r2` 503.3 s exit 0; `v50k` (single kat job) 116.7 s
+exit 0; `v50w` (Windows shell+KD pair) 2017.4 s exit 1 because the superseded
+`v50b_kd` instance was killed after its late attach failed; `v50kl` (KD3) was
+stopped after the one valid sample, which is the intended stop for a KD probe.
 
 **Shared-asset drift found while validating the rigs**: the OVMF `kat` container
 (`lb_v48_kat.bin`) on disk no longer matches the v48 evidence. `v48d_kat`'s
