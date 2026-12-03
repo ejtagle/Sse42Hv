@@ -72,3 +72,47 @@ may still be kept as defence in depth.
 * No VPID: every VM entry/exit flushes guest translations (F-02).
 * S3 is disabled in the shipped configuration (F-08), multi-vCPU S3 remains
   explicitly unvalidated on real hardware (F-12).
+
+## Evidence (this round)
+
+Builds (CLANGPDB RELEASE, rc=0, 0 compiler warnings, ~60 s each):
+
+| profile | sha256 |
+|---|---|
+| prod | `F9961F3C180CD81213A75BFA9DD69C7081596D96193965600D44AEFF926FE56A` |
+| diag | `786772C1304E1055A0FBC64D4BB87CA6F2601F0BC7609F2085F8AD2EBD919812` |
+| lin | `44F6448D0594972728D715E6EEDB408709C82A1B1DC8F74C0C4F99DDF9CB8279` |
+| x2 | `2F0F8BAC5C42BDA1043B3B4B5698BCBC345459E7C73597495EFC131C72946144` |
+| s3test | `7C1A37616373890FA52EAC0F435DFE8BE56878022AAB0F6E2571431BA984A41D` |
+| failtest | `83F9C04E55F91FD91F0A0DFED6C7D1B4FF0C8AE595A5E4C5C3F77E1311FDE341` |
+
+A fresh rebuild of `prod` from the committed tree reproduces exactly
+`F9961F3C…FE56A`, the binary inside the Windows container
+`lb_v48_win.bin` (`135E5689…EBCA`).
+
+Rig pool `pool_20261203_144118` (3 workers, 7 jobs, 380 s wall, exit 0):
+
+| tag | mode | result |
+|---|---|---|
+| v48d_kat | OVMF 2-CPU diag | KAT **150/0**, 2 CPUs, `/init`, 72k exits, COPY_SYNC 40 fields/2 CPUs |
+| v48d_lin | OVMF 2-CPU lin | `smp: Brought up 1 node, 2 CPUs`; `/init` |
+| v48d_x2 | OVMF 2-CPU x2 | MADT-REWRITE ARMED; 2 CPUs; `/init` |
+| v48d_clov | Clover 2-CPU s3test | KAT 150/0; 2 CPUs; `/init` |
+| v48d_s3c2 | Clover 2-CPU S3 | KAT 150/0; `S3 entry: 1/1 AP(s) parked (0 failures)`; `S3INIT: WAKE-OK` |
+| v48d_s3c1 | Clover 1-CPU S3 | KAT 150/0; `WAKE-OK` |
+| v48d_fail | OVMF 2-CPU failtest | KAT 150/0; `FAIL-CLOSED`; AP1 `leaving VMX operation (VMXOFF)`; BSP `FATAL-HALT code=0xE5` + `POST 0xE3`; no `/init` |
+
+Windows `v48x_shell` (pristine media, 2 vCPU, 1912.9 s, exit 0):
+`crash_verdict=CLEAN`, 156 distinct frames; final frame is the WinPE prompt
+(`X:\Windows\System32>`, `wpeinit` completed).  Media sha256 before/after:
+`55FD134B…84AD` unchanged.
+
+Windows `v48y_kd` (KD media, 2 vCPU, `kd_cpuprobe` late sample at
+t=1306.8 s):
+`KeNumberProcessors=2  Group0=2  KeMaximumProcessors=2`;
+`KeActiveProcessors (KAFFINITY_EX) Count=1 Size=32 bitmap0=0x3`;
+cpu0/cpu1 PRCBs distinct, number 0/1, idleHalt=1;
+`KiBugCheckData code=0x0` (no bugcheck); `VERDICT: installed=2 online_bitmap0=0x3`.
+Media sha256 before/after: `DDC70CE8…5F13` unchanged.
+Raw: `symbols\kd\v48y_kd\kdclient\cpu_probe.{txt,csv}`.
+
