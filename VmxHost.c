@@ -92,12 +92,10 @@
 //
 // BaseSynchronizationLib in this EDK II version exports only the six
 // InterlockedCompareExchange{16,32,64,Pointer} / Increment / Decrement
-// intrinsics.  InterlockedExchange32 and InterlockedOr64 (used below
-// for the host-arena lock and the guest page-table A/D-bit updater)
-// are not in the library; build them as CAS loops on the primitives
-// that do exist.  The CAS loop is the correct race-free expression of
-// "set" and "or" on top of a compare-and-swap, not a workaround that
-// costs correctness.
+// intrinsics.  InterlockedExchange32 (used below for the host-arena lock)
+// is not in the library; build it as a CAS loop on the primitive that does
+// exist.  The CAS loop is the correct race-free expression of "set", not a
+// workaround that costs correctness.
 //
 STATIC
 __attribute__((always_inline)) inline
@@ -114,25 +112,7 @@ Sse42HvInterlockedExchange32 (
   return Old;
 }
 
-STATIC
-__attribute__((always_inline)) inline
-UINT64
-Sse42HvInterlockedOr64 (
-  volatile UINT64  *Value,
-  UINT64           Bits
-  )
-{
-  UINT64  Old;
-  UINT64  New;
-  do {
-    Old = *Value;
-    New = Old | Bits;
-  } while (InterlockedCompareExchange64 (Value, Old, New) != Old);
-  return Old;
-}
-
 #define InterlockedExchange32  Sse42HvInterlockedExchange32
-#define InterlockedOr64        Sse42HvInterlockedOr64
 
 // -------------------------------------------------------------------
 // Module state.  All zero-initialised; populated by VmxHostPrepare().
@@ -980,18 +960,42 @@ VmxHostWriteGuestPhysical (
 EFI_STATUS
 EFIAPI
 VmxHostAtomicOrGuestPhysical64 (
-  IN  VOID   *Context,
-  IN  UINT64  PhysicalAddress,
-  IN  UINT64  Bits
+  IN  VOID     *Context,
+  IN  UINT64    PhysicalAddress,
+  IN  UINT64    Expected,
+  IN  UINT64    Bits,
+  OUT UINT64   *Observed,
+  OUT BOOLEAN  *Applied
   )
 {
+  volatile UINT64  *Slot;
+  UINT64            Old;
+
   (VOID)Context;
   if ((PhysicalAddress & 7) != 0 ||
-      PhysicalAddress > VMX_HOST_PHYSICAL_LIMIT - sizeof (UINT64)) {
+      PhysicalAddress > VMX_HOST_PHYSICAL_LIMIT - sizeof (UINT64) ||
+      Observed == NULL || Applied == NULL) {
     return EFI_INVALID_PARAMETER;
   }
-  InterlockedOr64 ((volatile UINT64 *)(UINTN)PhysicalAddress, (INT64)Bits);
-  return EFI_SUCCESS;
+  Slot = (volatile UINT64 *)(UINTN)PhysicalAddress;
+  for (;;) {
+    Old = *Slot;
+    if (Old != Expected) {
+      //
+      // A concurrent vCPU replaced (or cleared) the entry after the walker
+      // validated it.  Report the value it now holds; the walker restarts
+      // instead of mixing this replacement's frame with the old permissions.
+      //
+      *Observed = Old;
+      *Applied  = FALSE;
+      return EFI_SUCCESS;
+    }
+    if (InterlockedCompareExchange64 (Slot, Old, Old | Bits) == Old) {
+      *Observed = Old | Bits;
+      *Applied  = TRUE;
+      return EFI_SUCCESS;
+    }
+  }
 }
 
 // -------------------------------------------------------------------

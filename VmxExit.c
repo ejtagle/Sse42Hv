@@ -4483,8 +4483,12 @@ HandleException (
         // emulator does not know is enough to wedge the platform permanently
         // there.  Resolve it per environment, not per OS:
         //
-        //   PcdSse42HvVm86GpHalt == TRUE  -> the loud halt (debug bring-up);
-        //   default FALSE                 -> skip + resume (the v20 shape).
+        //   PcdSse42HvVm86GpHalt == TRUE  -> the loud halt (V41 shipping
+        //                                    default: the measure-first
+        //                                    evidence is zero unhandled VM86
+        //                                    #GP, so a path that has never
+        //                                    fired must fail closed);
+        //   FALSE                         -> skip + resume (bring-up knob).
         //
         // A real #GP cannot be injected into these guests: their IDTR is the
         // real-mode IVT, so exception delivery reads 4-byte "gates", fails and
@@ -10213,6 +10217,12 @@ STATIC UINT32 mPdptSanitized[SSE42HV_MAX_VCPU];
 //
 STATIC BOOLEAN mLowPdptSkipped[SSE42HV_MAX_VCPU];
 STATIC BOOLEAN mPdptNotDecoded[SSE42HV_MAX_VCPU];
+//
+// V41/H: the sanitizer's write-back lost a compare-and-exchange because the
+// guest replaced an entry between the snapshot and the repair.  Reported once
+// per CPU; the guest's newer entry is left in place.
+//
+STATIC BOOLEAN mPdptRaceLost[SSE42HV_MAX_VCPU];
 
 /**
   Decide whether one qword is a well-formed PDPTE (or an absent entry).
@@ -10247,8 +10257,15 @@ VmxLegacyPdpteIsDecoded (
   if ((Entry & 0x7FF0000000000000ULL) != 0) {
     return FALSE;                 // bits 62:52 are reserved
   }
-  if (!Nxe && ((Entry & BIT63) != 0)) {
-    return FALSE;                 // XD is reserved unless EFER.NXE is enabled
+  //
+  // V41/H: a legacy-PAE PDPTE has no NX function.  SDM Vol. 3A Table 4-8:
+  // "bits 2:1, 8:5, and 63:MAXPHYADDR are reserved in the PDPTEs" - bit 63 is
+  // reserved even when EFER.NXE is enabled (NX applies to PDEs and PTEs, not
+  // to the PDPTE).  The old predicate accepted it with NXE=1.
+  //
+  (VOID)Nxe;
+  if ((Entry & BIT63) != 0) {
+    return FALSE;
   }
   Base = Entry & PDPT_ADDR_MASK;
   //
@@ -10328,10 +10345,13 @@ VmxSanitizeLegacyPdpt (
   UINTN             Cr4 = 0;
   volatile UINT64  *Pdpt;
   UINT64            Entries[4];
+  UINT64            Original[4];
+  UINT64            Current;
   UINTN             i;
   UINTN             CpuIdx;
   UINT32            Cleared = 0;
   BOOLEAN           Nxe;
+  BOOLEAN           LostRace = FALSE;
 
   if (VmxRead (VMCS_GUEST_CR0, &Cr0) != EFI_SUCCESS ||
       VmxRead (VMCS_GUEST_CR4, &Cr4) != EFI_SUCCESS ||
@@ -10385,7 +10405,8 @@ VmxSanitizeLegacyPdpt (
   }
 
   for (i = 0; i < 4; i++) {
-    Entries[i] = Pdpt[i];
+    Original[i] = Pdpt[i];
+    Entries[i]  = Original[i];
   }
   Nxe = (CpuIdx < SSE42HV_MAX_VCPU) &&
         ((gVmxContext[CpuIdx].GuestEfer & BIT11) != 0);   // EFER.NXE
@@ -10403,14 +10424,32 @@ VmxSanitizeLegacyPdpt (
   }
   if (Cleared != 0) {
     //
-    // Write back ONLY the entries this function changed.  The values came from
-    // the page itself a few instructions ago and the predicate proved the whole
-    // page is a PDPT, so this is the guest's own page-table image.
+    // Write back ONLY the entries this function changed, and only if the guest
+    // has not replaced them since the snapshot (V41/H).  The previous loop
+    // compared the sanitized image against a FRESH read and wrote on any
+    // difference, so a concurrent guest update - which is exactly what a
+    // running AP's page walk does - was silently overwritten with the stale
+    // sanitized value.  A compare-and-exchange against the snapshot either
+    // installs our repair on the value we validated or leaves the guest's
+    // newer entry alone; it never clobbers one with the other.
     //
     for (i = 0; i < 4; i++) {
-      if (Entries[i] != Pdpt[i]) {
-        Pdpt[i] = Entries[i];
+      if (Entries[i] == Original[i]) {
+        continue;                   // the sanitizer did not change this entry
       }
+      Current = InterlockedCompareExchange64 (
+                  (volatile UINT64 *)&Pdpt[i],
+                  Original[i], Entries[i]);
+      if (Current != Original[i]) {
+        LostRace = TRUE;
+      }
+    }
+    if (LostRace && CpuIdx < SSE42HV_MAX_VCPU && !mPdptRaceLost[CpuIdx]) {
+      mPdptRaceLost[CpuIdx] = TRUE;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] legacy-PAE PDPT at CR3=0x%lx was modified by the "
+              "guest concurrently - kept the guest's newer entry\n",
+              (UINT64)Cr3));
     }
     if (CpuIdx < SSE42HV_MAX_VCPU) {
       mPdptSanitized[CpuIdx]++;

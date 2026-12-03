@@ -1012,6 +1012,15 @@ Sse42HvApSelfStart (
 #define S3_WB_CR0               0x48    ///< UINT64: CR0 for the real-mode trampoline
 #define S3_WB_CR4               0x50    ///< UINT64: CR4 for the real-mode trampoline
 #define S3_WB_CPUCOUNT          0x58    ///< UINT32
+//
+// V41/P2 (audit-1 F14): permanent fail-open marker.  When any step of the S3
+// re-arm fails the resume continues BARE (the OS runs with the hypervisor's
+// CPUID promises but no hypervisor).  That is a loud, diagnosable state now:
+// the wake block - which lives in reserved RAM and survives the resume - gets
+// "S3RF" | step | detail, and an ERROR line is printed (prod prints ERROR).
+//
+#define S3_WB_REARM_FAIL        0x60    ///< UINT64: 'S3RF'|step|detail
+#define S3_REARM_FAIL_MAGIC     0x5333524600000000ULL   // 'S','3','R','F'
 #define S3_WB_MAGIC_LO_VAL      0x4B573353u   ///< 'S','3','W','K' little-endian
 #define S3_WB_MAGIC_HI_VAL      0x314B4C42u   ///< 'B','L','K','1' little-endian
 
@@ -3112,15 +3121,47 @@ S3ResumeFinish (
 }
 
 //
-// ---------------------------------------------------------------------------
-// S3VmxReArm - the boot-script dispatch callback.  Runs from the
-// RELOCATED IMAGE COPY during the S3 resume, in the standalone script
-// executor's environment (64-bit long mode, dedicated stack, S3Nvs
-// identity page tables, interrupts disabled).  MUST NOT touch UEFI
-// boot services or the original image: everything it needs lives in
-// the synced gVmxContext (the copy's own instance) and the host block.
-// ---------------------------------------------------------------------------
-//
+/**
+  V41/P2: record a permanent, loud marker when the S3 re-arm fails and the
+  resume is about to continue bare.
+
+  Audit-1 F14: every failure path here returned silently (or with a diag-only
+  line), leaving the OS running with the hypervisor's CPUID promises but no
+  hypervisor - a fail-open state.  There is no way to recover the VMX context
+  from inside this callback, so the policy is: keep resuming (halting would
+  turn a refused suspend into a dead machine) but make the state impossible to
+  miss -
+    * an ERROR line (the shipped PcdDebugPropertyMask=0x6 prints ERROR), and
+    * a magic + step + detail in the S3 wake block, which lives in reserved
+      RAM and survives the resume, so a later dump or the next boot can see
+      exactly where the re-arm stopped.
+
+  @param[in] Ctx     BSP context (its S3WakePagePhys names the wake block).
+  @param[in] Step    1=FEATURE_CONTROL, 2=VMXON, 3=VMCLEAR, 4=VMPTRLD,
+                     5=BSP launch.
+  @param[in] Detail  The error/status value the failing step returned.
+**/
+STATIC
+VOID
+S3MarkRearmFailure (
+  IN VMX_CPU_CONTEXT  *Ctx,
+  IN UINT32            Step,
+  IN UINT64            Detail
+  )
+{
+  if ((Ctx != NULL) && (Ctx->S3WakePagePhys != 0)) {
+    *(volatile UINT64 *)(UINTN)(Ctx->S3WakePagePhys + S3_WAKE_BLOCK_OFF +
+                                S3_WB_REARM_FAIL) =
+      S3_REARM_FAIL_MAGIC | ((UINT64)(Step & 0xFFFF) << 16) |
+      (Detail & 0xFFFF);
+  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] S3-REARM-FAIL step=%u detail=0x%lx - the resume "
+          "continues BARE (marker in the S3 wake block at +0x%x)\n",
+          Step, Detail, S3_WAKE_BLOCK_OFF + S3_WB_REARM_FAIL));
+}
+
+
 
 VOID
 S3VmxReArm (
@@ -3173,9 +3214,7 @@ S3VmxReArm (
             "[Sse42Hv] S3 resume: IA32_FEATURE_CONTROL re-locked with "
             "VMX-outside-SMX\n"));
   } else if ((FeatureCtl & 4) == 0) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 resume: FEATURE_CONTROL locked without VMX - "
-            "CANNOT re-arm, resume continues BARE\n"));
+    S3MarkRearmFailure (Ctx, 1, FeatureCtl);
     return;
   }
 
@@ -3189,9 +3228,7 @@ S3VmxReArm (
   AsmWriteCr4 (AsmReadCr4 () | CR4_VMXE);
   Err = AsmVmxon (Ctx->VmxonRegionPhys);
   if (Err != 0) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 resume: VMXON err=%u - resume continues BARE\n",
-            Err));
+    S3MarkRearmFailure (Ctx, 2, Err);
     return;
   }
 
@@ -3216,23 +3253,19 @@ S3VmxReArm (
   //
   Err = AsmVmclear (Ctx->VmcsPhys);
   if (Err != 0) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 resume: VMCLEAR BSP VMCS err=%u\n", Err));
+    S3MarkRearmFailure (Ctx, 3, Err);
     return;
   }
 
   Err = AsmVmptrld (Ctx->VmcsPhys);
   if (Err != 0) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 resume: VMPTRLD BSP VMCS err=%u\n", Err));
+    S3MarkRearmFailure (Ctx, 4, Err);
     return;
   }
 
   Status = AsmVmxLaunchTrampoline (0);
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 resume: BSP re-launch failed (%r) - resume "
-            "continues BARE\n", Status));
+    S3MarkRearmFailure (Ctx, 5, (UINT64)Status);
     return;
   }
 

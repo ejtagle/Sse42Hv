@@ -161,6 +161,28 @@ EmulatorSetDecodeMode16 (
   IN BOOLEAN  Mode16
   );
 
+/**
+  Current decode/execution mode (X86_DECODE_MODE_16 / _32 / _64).  This is the
+  architecture's "is the instruction running in 64-bit mode" answer, derived
+  from CS.L by EmulatorEmulate; XSAVE/XRSTOR use it for the XMM8..XMM15
+  availability decision.  V41/C.
+**/
+UINT8
+EmulatorGetDecodeMode (
+  VOID
+  );
+
+/**
+  The REX byte and execution mode of the last instruction decoded by
+  EmulatorEmulateStream.  Used by the XSAVE KATs to prove that the 64-bit
+  forms really decoded with REX.W=1 in 64-bit mode.
+**/
+VOID
+EmulatorGetLastDecodeInfo (
+  OUT UINT8  *Rex,
+  OUT UINT8  *Mode
+  );
+
 //
 // Segment bases for the synthetic (KAT) path, where no VMCS can be read.
 // Index with X86_SEG_* (1..6).  Only consulted while VMX is not on.
@@ -305,6 +327,17 @@ CpuidHandle (
   VOID
   );
 
+/**
+  V41/F: the CPUID topology model's core-level shift for a package holding
+  Cpus threads (one thread per core): ceil(log2(Cpus)), 0 for one CPU.
+  Exposed so the boot KAT can pin the table (1->0, 2->1, 3->2, 4->2, ...)
+  independently of how many vCPUs happen to be present at KAT time.
+**/
+UINT32
+CpuidTopologyCoreShift (
+  IN UINT32  Cpus
+  );
+
 //
 // XSAVE / XRSTOR / XGETBV / XSETBV emulator.  Called from the #UD
 // dispatch path for any instruction whose opcode matches the XSAVE
@@ -314,6 +347,33 @@ CpuidHandle (
 EFI_STATUS
 XsaveEmulate (
   X86_DECODED_INSN  *In
+  );
+
+//
+// V41/D test hooks: record which XSAVE-area offsets the emulation actually
+// reads/writes.  Used by the boot KAT to pin "RFBM = 0 touches only the
+// XSTATE_BV field of the header" - the architectural access set that native
+// XSAVE64/XRSTOR64 exercise when the legacy 512 bytes are unmapped.
+//
+VOID
+XsaveTestAccessLogReset (
+  VOID
+  );
+
+//
+// Access-log flag bits returned by XsaveTestAccessLogGet().
+//
+#define XSAVE_ACCESS_READ   0x01u
+#define XSAVE_ACCESS_WRITE  0x02u
+
+VOID
+XsaveTestAccessLogStop (
+  VOID
+  );
+
+UINT8
+XsaveTestAccessLogGet (
+  IN UINTN  Offset
   );
 
 //

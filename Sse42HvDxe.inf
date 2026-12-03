@@ -52,7 +52,6 @@
   VmxAsm_ms.S
   VmxAsm_sysv.S
   VmxExitAsm.S
-  VmxAsm.asm
 
 [Sources.IA32]
   # Not supported --- Core 2 Duo is x86-64 capable and Windows 11 25H2 is
@@ -150,6 +149,11 @@ gEfiCpuArchProtocolGuid
 [BuildOptions]
   #
   # Root-mode C code must not consume the guest's SIMD register file.  This is
-  # a property of the driver, so it lives here rather than in a platform DSC.
+  # a property of the driver, so it lives here as well as in the platform DSC.
+  # V41/P2 (audit-2 #5): both toolchains are listed, not just CLANGPDB - the
+  # GCC path in the DSC already carried the flags, but a module-level list that
+  # names only one toolchain is exactly how a future GCC build silently loses
+  # them.  -mno-red-zone belongs with them: UEFI does not use the red zone.
   #
-  CLANGPDB:*_*_X64_CC_FLAGS = -mno-sse -mno-mmx
+  CLANGPDB:*_*_X64_CC_FLAGS = -mno-sse -mno-mmx -mno-red-zone
+  GCC:*_*_X64_CC_FLAGS      = -mno-sse -mno-mmx -mno-red-zone

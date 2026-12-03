@@ -899,6 +899,7 @@ SipiTranslate (
   )
 {
   UINT64  Cr3;
+  UINT64  Cr3Pae;
   UINT64  Pae;
   UINT64  Lme;
 
@@ -912,7 +913,13 @@ SipiTranslate (
     return EFI_SUCCESS;
   }
 
-  Cr3 = (UINT64)S->Cr3 & 0x000FFFFFFFFFF000ull;   // B2: full 51:12 mask
+  Cr3    = (UINT64)S->Cr3 & 0x000FFFFFFFFFF000ull;   // B2: full 51:12 mask
+  //
+  // V41/A: a legacy-PAE CR3 is 32 bits and names a 32-byte-aligned PDPT with
+  // bits 31:5.  It is NOT page aligned (0x1020/0x17E0/0x1FE0 are legal), so
+  // the page-frame mask above must not be used for this path.
+  //
+  Cr3Pae = (UINT64)((UINT32)S->Cr3 & 0xFFFFFFE0u);
   Pae = (UINT64)S->Cr4 & BIT5;                    // CR4.PAE
   Lme = (UINT64)S->Efer & BIT8;                   // EFER.LME
 
@@ -981,7 +988,7 @@ SipiTranslate (
     // may be a 2 MB large page or points at a PT; Linear[20:12]
     // selects the PTE for a 4 KB page.
     //
-    UINT64  PdptAddr  = Cr3 & 0xFFFFFFFFFFFFFFE0ull;   // 32-byte aligned
+    UINT64  PdptAddr  = Cr3Pae;
     UINT64  PdpteAddr = PdptAddr + ((UINT64)(Linear >> 30) & 0x3u) * 8;
     UINT64  Pdpte     = ((UINT64)SipiReadDword (PdpteAddr + 4) << 32) |
                         (UINT64)SipiReadDword (PdpteAddr);

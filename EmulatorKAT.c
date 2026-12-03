@@ -2348,6 +2348,16 @@ KatDecodeOverlongRejected (
 #define KAT_PTE_US   0x004ULL
 #define KAT_PTE_A    0x020ULL
 #define KAT_PTE_D    0x040ULL
+#define KAT_PTE_PS   0x080ULL
+//
+// The walker's #PF error-code bits (GuestMemory.c).  Spelled out here because
+// the walker's internal defines are private to that translation unit.
+//
+#define PFEC_PRESENT 0x01u
+#define PFEC_WRITE   0x02u
+#define PFEC_USER    0x04u
+#define PFEC_RSVD    0x08u
+#define PFEC_INSTR   0x10u
 
 typedef struct {
   UINT8   *Base;
@@ -2362,7 +2372,7 @@ typedef struct {
 // width, so the KAT must present addresses that survive that mask.
 //
 #define KAT_FAKE_PHYS_BASE  0x100000ULL
-STATIC UINT8 mKatPageRam[0x7000] __attribute__((aligned (4096)));
+STATIC UINT8 mKatPageRam[0x8000] __attribute__((aligned (4096)));
 
 STATIC
 EFI_STATUS
@@ -2408,9 +2418,12 @@ STATIC
 EFI_STATUS
 EFIAPI
 KatFakeOr64 (
-  IN VOID    *Context,
-  IN UINT64   PhysicalAddress,
-  IN UINT64   Bits
+  IN  VOID     *Context,
+  IN  UINT64    PhysicalAddress,
+  IN  UINT64    Expected,
+  IN  UINT64    Bits,
+  OUT UINT64   *Observed,
+  OUT BOOLEAN  *Applied
   )
 {
   KAT_FAKE_RAM  *Mem = (KAT_FAKE_RAM *)Context;
@@ -2421,7 +2434,14 @@ KatFakeOr64 (
     return EFI_DEVICE_ERROR;
   }
   Slot = (UINT64 *)(Mem->Base + (UINTN)(PhysicalAddress - Mem->PhysBase));
-  *Slot |= Bits;
+  if (*Slot != Expected) {
+    *Observed = *Slot;
+    *Applied  = FALSE;
+    return EFI_SUCCESS;
+  }
+  *Slot    |= Bits;
+  *Observed = *Slot;
+  *Applied  = TRUE;
   return EFI_SUCCESS;
 }
 
@@ -4305,30 +4325,87 @@ KatCpuidLeaf0B (
   }
 
   //
-  // V31 (H-5): sub-leaf 1's EAX (the APIC-ID shift) must be 0, not 4.  With
-  // EAX=4 the linear IDs this platform publishes (0/1/...) decode as
-  // "thread 1 of core 0" for CPU 1, contradicting the SMT level (EBX=1,
-  // shift 0) and the one-thread-per-core model the MADT describes.  The KAT
-  // is the gate that keeps the promise and the ID space consistent.
+  // V41/F: sub-leaf 1's EAX is the number of APIC-ID bits that select a core
+  // in the package, i.e. the shift that yields the package ID: ceil(log2(Cpus))
+  // for one thread per core.  The old expectation of 0 (which V31 introduced
+  // to replace a hard-coded 4) claims every core is its own package; the
+  // table below pins the model independently of how many vCPUs happen to be
+  // present at KAT time.
+  //
+  {
+    UINT32  Want = CpuidTopologyCoreShift (Cpus);
+
+    if ((Want != (Cpus <= 1 ? 0u
+                 : (Cpus == 2 ? 1u
+                 : (Cpus <= 4 ? 2u
+                 : (Cpus <= 8 ? 3u : 4u)))))) {
+      KAT_FAIL (CPUID_LEAF_0B,
+                "CpuidTopologyCoreShift(%u)=%u is not ceil(log2) for a dense "
+                "single package", Cpus, Want);
+      return;
+    }
+    if ((Cpus == 1 && CpuidTopologyCoreShift (1) != 0) ||
+        (Cpus == 2 && CpuidTopologyCoreShift (2) != 1) ||
+        (CpuidTopologyCoreShift (3) != 2) ||
+        (CpuidTopologyCoreShift (4) != 2) ||
+        (CpuidTopologyCoreShift (8) != 3)) {
+      KAT_FAIL (CPUID_LEAF_0B,
+                "%a", "topology shift table is wrong for a dense package");
+      return;
+    }
+
+    KAT_BEGIN ();
+    gGuestCurrent->Rax = 0xB;
+    gGuestCurrent->Rcx = 1;
+    if (EFI_ERROR (CpuidHandle ())) {
+      KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.0B.1 returned an error");
+      return;
+    }
+    if ((gGuestCurrent->Rax != Want) || (gGuestCurrent->Rbx != Cpus) ||
+        (gGuestCurrent->Rcx != 0x201) ||
+        ((UINT32)gGuestCurrent->Rdx != (UINT32)MsrApicId)) {
+      KAT_FAIL (CPUID_LEAF_0B,
+                "sub-leaf 1 = 0x%lx/0x%lx/0x%lx/0x%lx, expected %u/%u/0x201/0x%x "
+                "(the core-level shift must yield the package ID)",
+                gGuestCurrent->Rax, gGuestCurrent->Rbx,
+                gGuestCurrent->Rcx, gGuestCurrent->Rdx,
+                Want, Cpus, (UINT32)MsrApicId);
+      return;
+    }
+  }
+
+  //
+  // Cross-check the other topology sources against the same model: leaf 1's
+  // logical-processor count and initial APIC ID, and leaf 4's cores-per-
+  // package / APIC ID.  A guest that reads them must see one platform.
   //
   KAT_BEGIN ();
-  gGuestCurrent->Rax = 0xB;
-  gGuestCurrent->Rcx = 1;
+  gGuestCurrent->Rax = 1;
+  gGuestCurrent->Rcx = 0;
   if (EFI_ERROR (CpuidHandle ())) {
-    KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.0B.1 returned an error");
+    KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.1 returned an error");
     return;
   }
-  if ((gGuestCurrent->Rax != 0) || (gGuestCurrent->Rbx != Cpus) ||
-      (gGuestCurrent->Rcx != 0x201) ||
-      ((UINT32)gGuestCurrent->Rdx != (UINT32)MsrApicId)) {
+  //
+  // V43: EBX[23:16] (logical processors per package) is the HOST's value;
+  // the V41 overlay was withdrawn together with the leaf-4 synthesis (the
+  // pair broke Windows' AP bring-up).  The per-CPU APIC ID is still pinned
+  // above and against MSR 0x802 below.
+  //
+  if (((gGuestCurrent->Rbx >> 24) & 0xFF) != (UINT32)MsrApicId) {
     KAT_FAIL (CPUID_LEAF_0B,
-              "sub-leaf 1 = 0x%lx/0x%lx/0x%lx/0x%lx, expected 0/%u/0x201/0x%x "
-              "(linear APIC IDs mean shift 0, not 4)",
-              gGuestCurrent->Rax, gGuestCurrent->Rbx,
-              gGuestCurrent->Rcx, gGuestCurrent->Rdx,
-              Cpus, (UINT32)MsrApicId);
+              "CPUID.1 EBX[31:24]=%lu expected MSR 0x802 APIC ID 0x%x",
+              (gGuestCurrent->Rbx >> 24) & 0xFF, (UINT32)MsrApicId);
     return;
   }
+
+  //
+  // V43: CPUID.4 is passed through from the host again (coherent cache
+  // geometry).  The V41 synthesis forced cores-per-package and a per-core
+  // cache-sharing count onto the host's cache descriptors; together with the
+  // withdrawn leaf-1 overlay that topology made Windows 11 25H2 bugcheck 0xA
+  // in ntoskrnl on the AP.  Nothing here is ours to pin now.
+  //
 
   KAT_BEGIN ();
   gGuestCurrent->Rax = 0xB;
@@ -5192,20 +5269,20 @@ KatVmxPdptPredicate (
   T[0] = 0x00000000001AE001ULL;
 
   //
-  // (6) XD (bit 63) is reserved unless EFER.NXE is enabled.  With NXE=0 the
-  // predicate must reject; with NXE=1 it must accept and preserve bit 63.
+  // (6) XD (bit 63) is reserved in a legacy-PAE PDPTE even when EFER.NXE is
+  // enabled: the NX function exists in PDEs/PTEs, not in the PDPTE (SDM Vol. 3A
+  // Table 4-8, "bits 2:1, 8:5, and 63:MAXPHYADDR are reserved").  The old
+  // predicate accepted it with NXE=1, which is the audit's second witness.
   //
   T[0] = 0x80000000001AE001ULL;
   if (VmxSanitizeLegacyPdptBuffer (T, FALSE, &Cleared)) {
     KAT_FAIL (VMX_PDPT_PREDICATE, "%a: XD entry accepted with NXE=0", "xd0");
     return;
   }
-  Cleared = 0;
-  if (!VmxSanitizeLegacyPdptBuffer (T, TRUE, &Cleared) ||
-      (T[0] != 0x80000000001AE001ULL)) {
+  if (VmxSanitizeLegacyPdptBuffer (T, TRUE, &Cleared)) {
     KAT_FAIL (VMX_PDPT_PREDICATE,
-              "%a: XD entry rejected with NXE=1 or XD lost (e0=0x%lx)",
-              "xd1", T[0]);
+              "%a: XD entry accepted with NXE=1 (a PDPTE has no NX function)",
+              "xd1");
     return;
   }
 
@@ -5220,6 +5297,1043 @@ KatVmxPdptPredicate (
   }
 
   KAT_PASS (VMX_PDPT_PREDICATE);
+}
+
+//
+// V41/A: legacy-PAE CR3 is a 32-BYTE aligned PDPT base in bits 31:5, not a
+// page frame.  The audit's witness: a valid PDPT at 0x1020 maps linear 0 to
+// frame 0x5000, but the walker masked CR3 with the page-frame mask, looked at
+// 0x1000 and returned EFI_NO_MAPPING.  These vectors put *different* PDPTs at
+// 0x1000, 0x1020, 0x17E0 and 0x1FE0 in one 4 KiB page and check that each CR3
+// names its own mapping - including the transition between two PDPTs that live
+// in the same page (which is also the fetch cache's CR3-key question).
+//
+// Tables (all inside mKatPaeRam, guest-physical base 0):
+//   0x0000..0x0FFF  unused
+//   0x1000 PDPT_A[0] -> PD_A        (CR3 = 0x1000)
+//   0x1020 PDPT_B[0] -> PD_B        (CR3 = 0x1020)   <- the audit's table
+//   0x1040 PDPT_C[0] -> PD_C        (CR3 = 0x1040)   <- same page as 0x1020
+//   0x17E0 PDPT_D[0] -> PD_A
+//   0x1FE0 PDPT_E[0] -> PD_C
+//   0x2000 PD_A: 2-MiB page @ 0x600000
+//   0x3000 PD_B: 2-MiB page @ 0x800000
+//   0x4000 PD_C: 2-MiB page @ 0xA00000
+//
+#define KAT_PAE_PDPT_A   0x1000ULL
+#define KAT_PAE_PDPT_B   0x1020ULL
+#define KAT_PAE_PDPT_C   0x1040ULL
+#define KAT_PAE_PDPT_D   0x17E0ULL
+#define KAT_PAE_PDPT_E   0x1FE0ULL
+#define KAT_PAE_FRAME_A  0x600000ULL
+#define KAT_PAE_FRAME_B  0x800000ULL
+#define KAT_PAE_FRAME_C  0xA00000ULL
+
+STATIC UINT8  mKatPaeRam[0x8000] __attribute__((aligned (4096)));
+
+STATIC
+VOID
+KatPaeBuild (
+  OUT KAT_FAKE_RAM        *Mem,
+  OUT GUEST_PAGING_STATE  *State,
+  IN  UINT64               Cr3
+  )
+{
+  UINT64  *P;
+
+  ZeroMem (mKatPaeRam, sizeof (mKatPaeRam));
+  //
+  // A legacy-PAE PDPTE keeps bits 2:1 and 8:5 reserved: it carries only P,
+  // PWT/PCD and the table base.  Adding R/W or U/S here would make the walk
+  // (correctly) fault with #PF(RSVD) - that is the point of V41/H.
+  //
+  *(UINT64 *)(mKatPaeRam + KAT_PAE_PDPT_A) = 0x2000 | KAT_PTE_P;
+  *(UINT64 *)(mKatPaeRam + KAT_PAE_PDPT_B) = 0x3000 | KAT_PTE_P;
+  *(UINT64 *)(mKatPaeRam + KAT_PAE_PDPT_C) = 0x4000 | KAT_PTE_P;
+  *(UINT64 *)(mKatPaeRam + KAT_PAE_PDPT_D) = 0x2000 | KAT_PTE_P;
+  *(UINT64 *)(mKatPaeRam + KAT_PAE_PDPT_E) = 0x4000 | KAT_PTE_P;
+  P = (UINT64 *)(mKatPaeRam + 0x2000);
+  P[0] = KAT_PAE_FRAME_A | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US | KAT_PTE_PS;
+  P = (UINT64 *)(mKatPaeRam + 0x3000);
+  P[0] = KAT_PAE_FRAME_B | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US | KAT_PTE_PS;
+  P = (UINT64 *)(mKatPaeRam + 0x4000);
+  P[0] = KAT_PAE_FRAME_C | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US | KAT_PTE_PS;
+
+  Mem->Base     = mKatPaeRam;
+  Mem->PhysBase = 0;
+  Mem->Size     = sizeof (mKatPaeRam);
+
+  ZeroMem (State, sizeof (*State));
+  State->Cr0 = BIT31 | BIT16;          // PG | WP
+  State->Cr3 = Cr3;
+  State->Cr4 = BIT5;                   // PAE
+  State->Efer = 0;                     // legacy PAE, NOT IA-32e
+  State->Cpl = 0;
+  State->PhysicalAddressBits = 36;
+}
+
+STATIC
+VOID
+KatGuestMemPaeCr3 (
+  VOID
+  )
+{
+  KAT_FAKE_RAM         Mem;
+  GUEST_PAGING_STATE   State;
+  UINT64               Pa;
+  UINT32               Pf;
+  EFI_STATUS           Status;
+  UINTN                i;
+  struct {
+    UINT64  Cr3;
+    UINT64  Frame;
+  } Cases[] = {
+    { KAT_PAE_PDPT_A, KAT_PAE_FRAME_A },   // PDPT at the page base
+    { KAT_PAE_PDPT_B, KAT_PAE_FRAME_B },   // the audit's 0x1020 witness
+    { KAT_PAE_PDPT_C, KAT_PAE_FRAME_C },   // 0x1040: same page as 0x1020
+    { KAT_PAE_PDPT_D, KAT_PAE_FRAME_A },   // 0x17E0
+    { KAT_PAE_PDPT_E, KAT_PAE_FRAME_C },   // 0x1FE0
+  };
+
+  KAT_BEGIN ();
+  for (i = 0; i < ARRAY_SIZE (Cases); i++) {
+    KatPaeBuild (&Mem, &State, Cases[i].Cr3);
+    Pa = 0;
+    Pf = 0;
+    Status = GuestMemoryWalk4Level (&State, 0, GuestMemRead,
+                                      KatFakeRead, KatFakeOr64, &Mem, &Pa, &Pf);
+    if (EFI_ERROR (Status) || (Pa != Cases[i].Frame)) {
+      KAT_FAIL (GUESTMEM_PAE_CR3,
+                "cr3=0x%lx status=%r pa=0x%lx expected 0x%lx (legacy PAE CR3 "
+                "must use bits 31:5, not the page-frame mask)",
+                Cases[i].Cr3, Status, Pa, Cases[i].Frame);
+      return;
+    }
+  }
+
+  //
+  // The transition: two 32-byte-aligned PDPTs inside one 4 KiB page must
+  // produce two DIFFERENT translations.  (The fetch cache keys CR3 with the
+  // low 12 bits preserved - VMX_FETCH_PHYS_MASK is 36 bits - so it does not
+  // alias them; this pins the walker half and the KAT below pins the key.)
+  //
+  KatPaeBuild (&Mem, &State, KAT_PAE_PDPT_B);
+  Status = GuestMemoryWalk4Level (&State, 0, GuestMemRead,
+                                  KatFakeRead, KatFakeOr64, &Mem, &Pa, &Pf);
+  if (EFI_ERROR (Status) || (Pa != KAT_PAE_FRAME_B)) {
+    KAT_FAIL (GUESTMEM_PAE_CR3, "transition 0x1020 status=%r pa=0x%lx", Status, Pa);
+    return;
+  }
+  State.Cr3 = KAT_PAE_PDPT_C;
+  Status = GuestMemoryWalk4Level (&State, 0, GuestMemRead,
+                                  KatFakeRead, KatFakeOr64, &Mem, &Pa, &Pf);
+  if (EFI_ERROR (Status) || (Pa != KAT_PAE_FRAME_C)) {
+    KAT_FAIL (GUESTMEM_PAE_CR3,
+              "transition 0x1040 status=%r pa=0x%lx (a second PDPT in the "
+              "same page must translate differently)", Status, Pa);
+    return;
+  }
+
+  //
+  // Fetch-cache CR3 key: a fill for 0x1020 must not hit for 0x1040 even
+  // though both PDPTs live in the same 4 KiB page.
+  //
+  {
+    UINTN   Cpu = VmxGetCurrentCpuIndex ();
+    UINT64  Phys = 0;
+
+    if (Cpu >= SSE42HV_MAX_VCPU) {
+      Cpu = 0;
+    }
+    VmxFetchCacheInit ();
+    VmxFetchCacheSetUsable (TRUE);
+    VmxFetchCacheFill (Cpu, KAT_PAE_PDPT_B, BIT5, 0, 0, KAT_PAE_FRAME_B);
+    if (VmxFetchCacheLookup (Cpu, KAT_PAE_PDPT_B, BIT5, 0, 0, &Phys) != TRUE) {
+      VmxFetchCacheSetUsable (FALSE);
+      KAT_FAIL (GUESTMEM_PAE_CR3, "%a", "fetch cache did not hit its own entry");
+      return;
+    }
+    if (VmxFetchCacheLookup (Cpu, KAT_PAE_PDPT_C, BIT5, 0, 0, &Phys) != FALSE) {
+      VmxFetchCacheSetUsable (FALSE);
+      KAT_FAIL (GUESTMEM_PAE_CR3,
+                "fetch cache aliased CR3 0x1020 and 0x1040 (pa=0x%lx): the "
+                "CR3 key must keep bits 11:5", Phys);
+      return;
+    }
+    VmxFetchCacheSetUsable (FALSE);
+  }
+
+  KAT_PASS (GUESTMEM_PAE_CR3);
+}
+
+//
+// V41/H: a legacy-PAE PDPTE has no NX function and keeps bits 8:5 reserved.
+// The audit's witnesses: a present PDPTE with bit 5 (A) set was accepted, and
+// bit 63 was accepted when EFER.NXE=1.  Both must fault #PF(RSVD).
+//
+STATIC
+VOID
+KatGuestMemPaePdpteRsvd (
+  VOID
+  )
+{
+  KAT_FAKE_RAM         Mem;
+  GUEST_PAGING_STATE   State;
+  UINT64               Pa;
+  UINT32               Pf;
+  EFI_STATUS           Status;
+  UINTN                i;
+  struct {
+    UINT64  Entry;
+    UINT64  Efer;
+    const char *Why;
+  } Cases[] = {
+    { (0x3000 | KAT_PTE_P | 0x020ULL), 0,     "bit 5 (A) set" },
+    { (0x3000 | KAT_PTE_P | 0x040ULL), 0,     "bit 6 (D) set" },
+    { (0x3000 | KAT_PTE_P | 0x100ULL), 0,     "bit 8 (G) set" },
+    { (0x8000000000300001ULL),         BIT11, "bit 63 with EFER.NXE=1" },
+    { (0x8000000000300001ULL),         0,     "bit 63 with NXE=0" },
+  };
+
+  KAT_BEGIN ();
+  for (i = 0; i < ARRAY_SIZE (Cases); i++) {
+    KatPaeBuild (&Mem, &State, KAT_PAE_PDPT_B);
+    State.Efer = Cases[i].Efer;
+    *(UINT64 *)(mKatPaeRam + KAT_PAE_PDPT_B) = Cases[i].Entry;
+    Pa = 0;
+    Pf = 0;
+    Status = GuestMemoryWalk4Level (&State, 0, GuestMemRead,
+                                    KatFakeRead, KatFakeOr64, &Mem, &Pa, &Pf);
+    if ((Status != EFI_NO_MAPPING) || ((Pf & PFEC_RSVD) == 0)) {
+      KAT_FAIL (GUESTMEM_PAE_PDPTE_RSVD,
+                "%a: status=%r pf=0x%x (a reserved PDPTE bit must #PF(RSVD))",
+                Cases[i].Why, Status, Pf);
+      return;
+    }
+  }
+  KAT_PASS (GUESTMEM_PAE_PDPTE_RSVD);
+}
+
+//
+// V41/B: A/D update race.  The audit's witness: a user-readable leaf mapping
+// frame 0x5000 is replaced during the A-bit callback by a supervisor-only
+// mapping of 0x6000; the walker returned success and physical 0x6000 to a
+// CPL-3 access.  The compare-and-exchange must notice the replacement and
+// restart, so the re-validated (supervisor-only) entry faults instead.
+//
+typedef struct {
+  KAT_FAKE_RAM  Mem;
+  UINT64        RaceAddr;        // physical address of the entry to replace
+  UINT64        ReplaceWith;     // value installed by the "other vCPU"
+  BOOLEAN       ReplaceEnabled;
+  BOOLEAN       Replaced;
+  UINT32        Updates;         // A/D update attempts, for the evidence line
+} KAT_RACE_RAM;
+
+STATIC
+EFI_STATUS
+EFIAPI
+KatRaceRead (
+  IN  VOID    *Context,
+  IN  UINT64   PhysicalAddress,
+  OUT VOID    *Buffer,
+  IN  UINTN    Length
+  )
+{
+  KAT_RACE_RAM  *R = (KAT_RACE_RAM *)Context;
+  return KatFakeRead (&R->Mem, PhysicalAddress, Buffer, Length);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+KatRaceOr64 (
+  IN  VOID     *Context,
+  IN  UINT64    PhysicalAddress,
+  IN  UINT64    Expected,
+  IN  UINT64    Bits,
+  OUT UINT64   *Observed,
+  OUT BOOLEAN  *Applied
+  )
+{
+  KAT_RACE_RAM  *R = (KAT_RACE_RAM *)Context;
+  UINT64        *Slot;
+
+  if (PhysicalAddress < R->Mem.PhysBase ||
+      (PhysicalAddress - R->Mem.PhysBase) + sizeof (*Slot) > R->Mem.Size) {
+    return EFI_DEVICE_ERROR;
+  }
+  Slot = (UINT64 *)(R->Mem.Base + (UINTN)(PhysicalAddress - R->Mem.PhysBase));
+  R->Updates++;
+
+  if (R->ReplaceEnabled && !R->Replaced &&
+      (PhysicalAddress == R->RaceAddr) && (*Slot == Expected)) {
+    *Slot = R->ReplaceWith;
+    R->Replaced = TRUE;
+    *Observed   = *Slot;
+    *Applied    = FALSE;
+    return EFI_SUCCESS;
+  }
+  if (*Slot != Expected) {
+    *Observed = *Slot;
+    *Applied  = FALSE;
+    return EFI_SUCCESS;
+  }
+  *Slot     |= Bits;
+  *Observed  = *Slot;
+  *Applied   = TRUE;
+  return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+KatGuestMemAdReplacePerms (
+  VOID
+  )
+{
+  KAT_RACE_RAM         R;
+  GUEST_PAGING_STATE   State;
+  UINT64               Pa = 0;
+  UINT32               Pf = 0;
+  EFI_STATUS           Status;
+
+  KAT_BEGIN ();
+  ZeroMem (&R, sizeof (R));
+  KatGuestMemSetup (&R.Mem, &State);
+  State.Cpl = 3;                                  // the audit's CPL-3 access
+  R.RaceAddr      = KAT_FAKE_PHYS_BASE + 0x3008;  // PT[1]
+  R.ReplaceWith   = (KAT_FAKE_PHYS_BASE + 0x6000) | KAT_PTE_P | KAT_PTE_RW;
+  R.ReplaceEnabled = TRUE;
+
+  Status = GuestMemoryWalk4Level (&State, 0x1000, GuestMemRead,
+                                    KatRaceRead, KatRaceOr64, &R, &Pa, &Pf);
+  if (Status != EFI_NO_MAPPING) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_PERMS,
+              "status=%r pa=0x%lx: a replacement that revoked U/S must be "
+              "re-validated (the old code returned the new frame)", Status, Pa);
+    return;
+  }
+  if ((Pf & (PFEC_PRESENT | PFEC_USER)) != (PFEC_PRESENT | PFEC_USER)) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_PERMS,
+              "pf=0x%x expected present|user after the supervisor-only "
+              "replacement", Pf);
+    return;
+  }
+  if (!R.Replaced) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_PERMS, "%a", "the race never fired");
+    return;
+  }
+  KAT_PASS (GUESTMEM_AD_REPLACE_PERMS);
+}
+
+STATIC
+VOID
+KatGuestMemAdReplaceP0 (
+  VOID
+  )
+{
+  KAT_RACE_RAM         R;
+  GUEST_PAGING_STATE   State;
+  UINT64               Pa = 0;
+  UINT32               Pf = 0;
+  EFI_STATUS           Status;
+
+  KAT_BEGIN ();
+  ZeroMem (&R, sizeof (R));
+  KatGuestMemSetup (&R.Mem, &State);
+  R.RaceAddr       = KAT_FAKE_PHYS_BASE + 0x3008;
+  R.ReplaceWith    = 0;                            // P = 0
+  R.ReplaceEnabled = TRUE;
+
+  Status = GuestMemoryWalk4Level (&State, 0x1000, GuestMemRead,
+                                    KatRaceRead, KatRaceOr64, &R, &Pa, &Pf);
+  if ((Status != EFI_NO_MAPPING) || ((Pf & PFEC_PRESENT) != 0)) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_P0,
+              "status=%r pa=0x%lx pf=0x%x: a concurrent P=0 must fault "
+              "not-present", Status, Pa, Pf);
+    return;
+  }
+  KAT_PASS (GUESTMEM_AD_REPLACE_P0);
+}
+
+STATIC
+VOID
+KatGuestMemAdReplace2M (
+  VOID
+  )
+{
+  KAT_RACE_RAM         R;
+  GUEST_PAGING_STATE   State;
+  UINT64               Pa = 0;
+  UINT32               Pf = 0;
+  EFI_STATUS           Status;
+
+  KAT_BEGIN ();
+  ZeroMem (&R, sizeof (R));
+  KatGuestMemSetup (&R.Mem, &State);
+  //
+  // Replace the PDE while its A bit is being set: the entry becomes a 2-MiB
+  // page mapping frame 2 MiB, so the restarted walk must translate 0x1000 to
+  // 0x201000 - not to the old 4-KiB leaf's frame.
+  //
+  R.RaceAddr       = KAT_FAKE_PHYS_BASE + 0x2000;   // PD[0]
+  R.ReplaceWith    = 0x200000ULL | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US | KAT_PTE_PS;
+  R.ReplaceEnabled = TRUE;
+
+  Status = GuestMemoryWalk4Level (&State, 0x1000, GuestMemRead,
+                                    KatRaceRead, KatRaceOr64, &R, &Pa, &Pf);
+  if (EFI_ERROR (Status) || (Pa != 0x201000ULL)) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_2M,
+              "status=%r pa=0x%lx expected 0x201000 (page-size change must be "
+              "re-walked, not mixed with the 4-KiB walk)", Status, Pa);
+    return;
+  }
+  KAT_PASS (GUESTMEM_AD_REPLACE_2M);
+}
+
+STATIC
+VOID
+KatGuestMemAdReplaceNx (
+  VOID
+  )
+{
+  KAT_RACE_RAM         R;
+  GUEST_PAGING_STATE   State;
+  UINT64               Pa = 0;
+  UINT32               Pf = 0;
+  EFI_STATUS           Status;
+
+  KAT_BEGIN ();
+  ZeroMem (&R, sizeof (R));
+  KatGuestMemSetup (&R.Mem, &State);
+  State.Efer |= BIT11;                             // EFER.NXE
+  R.RaceAddr       = KAT_FAKE_PHYS_BASE + 0x3008;   // PT[1]
+  R.ReplaceWith    = (KAT_FAKE_PHYS_BASE + 0x5000) | KAT_PTE_P | KAT_PTE_RW |
+                     KAT_PTE_US | (1ULL << 63);
+  R.ReplaceEnabled = TRUE;
+
+  Status = GuestMemoryWalk4Level (&State, 0x1000, GuestMemExecute,
+                                    KatRaceRead, KatRaceOr64, &R, &Pa, &Pf);
+  if ((Status != EFI_NO_MAPPING) || ((Pf & PFEC_INSTR) == 0)) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_NX,
+              "status=%r pa=0x%lx pf=0x%x: an NX bit set concurrently must "
+              "fault on the re-walk", Status, Pa, Pf);
+    return;
+  }
+  KAT_PASS (GUESTMEM_AD_REPLACE_NX);
+}
+
+//
+// V41/B (cross-page): the A/D race on the SECOND page of a two-page store.
+// The write preflight walks both pages without A/D writes, then the commit
+// loop walks page 0x1000 (writes 8 bytes), walks page 0x2000 and is told its
+// leaf was replaced: it must restart and put those 8 bytes in the NEW frame,
+// not in the frame the obsolete entry named and not back on page 0x1000.
+//
+STATIC
+VOID
+KatGuestMemAdReplaceXpage (
+  VOID
+  )
+{
+  KAT_RACE_RAM         R;
+  GUEST_PAGING_STATE   State;
+  UINT8                Data[16];
+  UINT64               FaultLa = 0;
+  UINT32               Pf = 0;
+  UINT64               *Pt;
+  UINT8                *F5000;
+  UINT8                *F6000;
+  UINT8                *F7000;
+  EFI_STATUS           Status;
+  UINTN                i;
+
+  KAT_BEGIN ();
+  ZeroMem (&R, sizeof (R));
+  KatGuestMemSetup (&R.Mem, &State);
+  Pt = (UINT64 *)(mKatPageRam + 0x3000);
+  Pt[2] = (KAT_FAKE_PHYS_BASE + 0x7000) | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US;
+  F5000 = mKatPageRam + 0x5000;
+  F6000 = mKatPageRam + 0x6000;
+  F7000 = mKatPageRam + 0x7000;
+  SetMem (F5000, 0x1000, 0x00);
+  SetMem (F6000, 0x1000, 0x00);
+  SetMem (F7000, 0x1000, 0x00);
+  for (i = 0; i < sizeof (Data); i++) {
+    Data[i] = (UINT8)(0x11 + i);
+  }
+
+  R.RaceAddr       = KAT_FAKE_PHYS_BASE + 0x3010;   // PT[2]
+  R.ReplaceWith    = (KAT_FAKE_PHYS_BASE + 0x6000) | KAT_PTE_P | KAT_PTE_RW | KAT_PTE_US;
+  R.ReplaceEnabled = TRUE;
+
+  Status = GuestMemoryWriteLinearEx (&State, 0x1FF8, Data, sizeof (Data),
+                                     KatRaceRead, KatFakeWrite, KatRaceOr64,
+                                     &R, &Pf, &FaultLa);
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_XPAGE,
+              "status=%r pf=0x%x fault_la=0x%lx", Status, Pf, FaultLa);
+    return;
+  }
+  if (!R.Replaced) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_XPAGE, "%a", "the cross-page race never fired");
+    return;
+  }
+  if (CompareMem (F5000 + 0xFF8, Data, 8) != 0) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_XPAGE,
+              "%a", "the first page's 8 bytes are not in frame 0x5000");
+    return;
+  }
+  if (CompareMem (F6000, Data + 8, 8) != 0) {
+    KAT_FAIL (GUESTMEM_AD_REPLACE_XPAGE,
+              "%a", "the second page's 8 bytes are not in the replacement frame "
+              "0x6000 (the restarted walk must use the new entry)");
+    return;
+  }
+  for (i = 0; i < 8; i++) {
+    if (F7000[i] != 0) {
+      KAT_FAIL (GUESTMEM_AD_REPLACE_XPAGE,
+                "%a", "the replaced (obsolete) frame 0x7000 was written");
+      return;
+    }
+  }
+  KAT_PASS (GUESTMEM_AD_REPLACE_XPAGE);
+}
+
+//
+// V41/C: the XSAVE legacy-region layout.  Two independent decisions:
+//   * x87 pointer format follows the instruction's REX.W: XSAVE (no REX.W)
+//     writes 32-bit FIP at 0x08, FCS 0x0C, FDP 0x10, FDS 0x14; XSAVE64 writes
+//     64-bit FIP at 0x08 and FDP at 0x10.  The audit's witness: FDP
+//     0x55667788 appeared at 0x0C and 0x10 was zero.
+//   * XMM8..XMM15 exist only in 64-bit mode: XSAVE (no REX.W) in 64-bit mode
+//     still writes 0x120..0x19F, outside 64-bit mode it writes only 0x80 bytes.
+//
+STATIC CONST UINT8  mKatInsn_XSAVE64_RBX[]  = { 0x48,0x0F,0xAE,0x23 };
+STATIC CONST UINT8  mKatInsn_XRSTOR64_RBX[] = { 0x48,0x0F,0xAE,0x2B };
+
+STATIC
+VOID
+KatXsaveSetXcr0_3 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  (VOID)Status;
+}
+
+STATIC
+VOID
+KatXsaveLegacyFdp (
+  VOID
+  )
+{
+  IA32_FX_BUFFER  Saved;
+  IA32_FX_BUFFER  Fx;
+  EFI_STATUS      Status;
+  UINT64          *Bv;
+  UINTN           i;
+
+  KAT_BEGIN ();
+  //
+  // The pointer-format checks must not depend on the execution mode a previous
+  // KAT (or the firmware) left in the per-CPU decode slot: pin long mode for
+  // the whole vector, and pin it again after the 32-bit sub-check.  V41/C.
+  //
+  EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+  KatXsaveSetXcr0_3 ();
+  VmxFxSave64 (&Saved);
+
+  //
+  // Install a known 64-bit FPU image: FIP = 0x12345678, FDP = 0x155667788
+  // (above 4 GiB), valid MXCSR.
+  //
+  ZeroMem (&Fx, sizeof (Fx));
+  *(UINT16 *)(Fx.Buffer + 0x00) = 0x037F;          // FCW
+  *(UINT32 *)(Fx.Buffer + 0x18) = 0x1F80;          // MXCSR
+  *(UINT64 *)(Fx.Buffer + 0x08) = 0x12345678ULL;   // FIP
+  *(UINT64 *)(Fx.Buffer + 0x10) = 0x155667788ULL;  // FDP
+  VmxFxRestore64 (&Fx);
+
+  //
+  // (1) XSAVE (REX.W = 0): 32-bit x87 layout.
+  //
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 24);
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 1;                          // RFBM = x87
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_RBX, sizeof (mKatInsn_XSAVE_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP, "XSAVE status=%r", Status);
+    return;
+  }
+  if ((*(UINT32 *)(mKatXsaveArea + 0x08) != 0x12345678UL) ||
+      (*(UINT32 *)(mKatXsaveArea + 0x10) != 0x55667788UL) ||
+      (*(UINT32 *)(mKatXsaveArea + 0x0C) != 0) ||
+      (*(UINT32 *)(mKatXsaveArea + 0x14) != 0)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP,
+              "32-bit form: fip=0x%x fcs=0x%x fdp=0x%x fds=0x%x (expected "
+              "0x12345678/0/0x55667788/0: FDP belongs at 0x10, not 0x0C)",
+              *(UINT32 *)(mKatXsaveArea + 0x08), *(UINT32 *)(mKatXsaveArea + 0x0C),
+              *(UINT32 *)(mKatXsaveArea + 0x10), *(UINT32 *)(mKatXsaveArea + 0x14));
+    return;
+  }
+
+  //
+  // (2) XSAVE64 (REX.W = 1): 64-bit x87 layout, full pointer preserved.
+  //
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 24);
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 1;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE64_RBX, sizeof (mKatInsn_XSAVE64_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP, "XSAVE64 status=%r", Status);
+    return;
+  }
+  if ((*(UINT64 *)(mKatXsaveArea + 0x08) != 0x12345678ULL) ||
+      (*(UINT64 *)(mKatXsaveArea + 0x10) != 0x155667788ULL)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP,
+              "64-bit form: fip=0x%lx fdp=0x%lx (expected 0x12345678/"
+              "0x155667788)",
+              *(UINT64 *)(mKatXsaveArea + 0x08),
+              *(UINT64 *)(mKatXsaveArea + 0x10));
+    return;
+  }
+
+  //
+  // (3) XMM8..XMM15: written in 64-bit mode even without REX.W.
+  //
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 24);
+  {
+    UINT8  Pat[16];
+    for (UINTN i = 0; i < 16; i++) {
+      Pat[i] = (UINT8)(0x80 + i);
+    }
+    ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+    X86SetXmm (8, Pat);                            // after the zeroing!
+    gGuestCurrent->Rax = 2;                        // RFBM = SSE
+    gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+    gGuestCurrent->OrigRip = 0x1000;
+    EmulatorSetTestControlState (0, CR4_OSXSAVE);
+    Status = EmulatorEmulateStream (mKatInsn_XSAVE_RBX, sizeof (mKatInsn_XSAVE_RBX));
+    EmulatorClearTestControlState ();
+    if (EFI_ERROR (Status)) {
+      VmxFxRestore64 (&Saved);
+      KAT_FAIL (XSAVE_LEGACY_FDP, "XSAVE(mask=2) status=%r", Status);
+      return;
+    }
+    if (CompareMem (mKatXsaveArea + 0x120, Pat, 16) != 0) {
+      VmxFxRestore64 (&Saved);
+      KAT_FAIL (XSAVE_LEGACY_FDP,
+                "%a", "XMM8 not written in 64-bit mode with REX.W=0");
+      return;
+    }
+  }
+
+  //
+  // (3b) 32-bit mode: XMM8..XMM15 are not part of the area at all and must not
+  //      be written.  The area must be addressable with 32-bit addressing for
+  //      this sub-check (a DXE image is below 4 GiB on these rigs).
+  //
+  if ((UINT64)(UINTN)mKatXsaveArea < 0x100000000ULL) {
+    UINT8  Pat[16];
+
+    for (UINTN i = 0; i < 16; i++) {
+      Pat[i] = (UINT8)(0x80 + i);
+    }
+    SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+    ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 24);
+    ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+    X86SetXmm (8, Pat);
+    gGuestCurrent->Rax = 2;
+    gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+    gGuestCurrent->OrigRip = 0x1000;
+    EmulatorSetDecodeMode (X86_DECODE_MODE_32);
+    EmulatorSetTestControlState (0, CR4_OSXSAVE);
+    Status = EmulatorEmulateStream (mKatInsn_XSAVE_RBX, sizeof (mKatInsn_XSAVE_RBX));
+    EmulatorClearTestControlState ();
+    EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+    if (EFI_ERROR (Status)) {
+      VmxFxRestore64 (&Saved);
+      KAT_FAIL (XSAVE_LEGACY_FDP, "32-bit-mode XSAVE status=%r", Status);
+      return;
+    }
+    for (i = 0; i < 0x80; i++) {
+      if (mKatXsaveArea[0x120 + i] != KAT_XSAVE_SENTINEL) {
+        VmxFxRestore64 (&Saved);
+        KAT_FAIL (XSAVE_LEGACY_FDP,
+                  "%a", "XSAVE in 32-bit mode wrote XMM8..XMM15 bytes 0x120..0x19F");
+        return;
+      }
+    }
+  }
+
+  VmxFxRestore64 (&Saved);
+
+  //
+  // (4) XRSTOR with a 32-bit-form area: FDP must come from 0x10, not 0x0C
+  //     (the audit's nonzero-FCS/FDS witness).  Read the live state back.
+  //
+  VmxFxSave64 (&Saved);
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), 0);
+  Bv = (UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF);
+  *Bv = 0x1;                                       // x87 present
+  *(UINT32 *)(mKatXsaveArea + 0x00) = 0x037F;      // FCW
+  *(UINT32 *)(mKatXsaveArea + 0x08) = 0xAAAAAAAAUL; // FIP
+  *(UINT32 *)(mKatXsaveArea + 0x0C) = 0xBBBBUL;     // FCS (must be ignored)
+  *(UINT32 *)(mKatXsaveArea + 0x10) = 0x55667788UL; // FDP
+  *(UINT32 *)(mKatXsaveArea + 0x14) = 0xCCCCUL;     // FDS (must be ignored)
+  *(UINT32 *)(mKatXsaveArea + 0x18) = 0x1F80;       // MXCSR
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 1;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XRSTOR_RBX, sizeof (mKatInsn_XRSTOR_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP, "XRSTOR status=%r", Status);
+    return;
+  }
+  VmxFxSave64 (&Fx);
+  if ((*(UINT32 *)(Fx.Buffer + 0x08) != 0xAAAAAAAAUL) ||
+      (*(UINT32 *)(Fx.Buffer + 0x10) != 0x55667788UL)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP,
+              "XRSTOR 32-bit form: live fip=0x%x fdp=0x%x (expected "
+              "0xAAAAAAAA/0x55667788: FDP is at 0x10, FCS/FDS are ignored)",
+              *(UINT32 *)(Fx.Buffer + 0x08), *(UINT32 *)(Fx.Buffer + 0x10));
+    return;
+  }
+  VmxFxRestore64 (&Saved);
+
+  //
+  // (5) XRSTOR64: the 64-bit form restores the full 64-bit FIP/FDP (the
+  //     pointer above 4 GiB must survive the round trip).
+  //
+  VmxFxSave64 (&Saved);
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), 0);
+  Bv = (UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF);
+  *Bv = 0x1;
+  *(UINT32 *)(mKatXsaveArea + 0x00) = 0x037F;
+  *(UINT64 *)(mKatXsaveArea + 0x08) = 0x1122334455667788ULL;
+  *(UINT64 *)(mKatXsaveArea + 0x10) = 0x99AABBCCDDEEFF00ULL;
+  *(UINT32 *)(mKatXsaveArea + 0x18) = 0x1F80;
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 1;
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XRSTOR64_RBX,
+                                  sizeof (mKatInsn_XRSTOR64_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP, "XRSTOR64 status=%r", Status);
+    return;
+  }
+  VmxFxSave64 (&Fx);
+  if ((*(UINT64 *)(Fx.Buffer + 0x08) != 0x1122334455667788ULL) ||
+      (*(UINT64 *)(Fx.Buffer + 0x10) != 0x99AABBCCDDEEFF00ULL)) {
+    UINT8  Rex = 0;
+    UINT8  Mode = 0xFF;
+
+    EmulatorGetLastDecodeInfo (&Rex, &Mode);
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP,
+              "XRSTOR64: live fip=0x%lx fdp=0x%lx (64-bit pointers above "
+              "4 GiB must round-trip; last decode rex=0x%02x mode=%u)",
+              *(UINT64 *)(Fx.Buffer + 0x08), *(UINT64 *)(Fx.Buffer + 0x10),
+              (UINT32)Rex, (UINT32)Mode);
+    return;
+  }
+  VmxFxRestore64 (&Saved);
+  KAT_PASS (XSAVE_LEGACY_FDP);
+}
+
+//
+// V41/D: XSAVE/XRSTOR with RFBM = 0 must access ONLY the XSAVE header.
+// Native XSAVE64/XRSTOR64 with mask zero succeed with the legacy 512 bytes in
+// a PROT_NONE page.  The access log is the observable form of that contract.
+//
+STATIC
+VOID
+KatXsaveMaskZeroAccess (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       i;
+  UINT8       A;
+
+  KAT_BEGIN ();
+  KatXsaveSetXcr0_3 ();
+
+  //
+  // (1) XSAVE mask = 0: read+write XSTATE_BV only; no legacy access.
+  //
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0;                          // RFBM = 0
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  XsaveTestAccessLogReset ();
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_RBX, sizeof (mKatInsn_XSAVE_RBX));
+  EmulatorClearTestControlState ();
+  XsaveTestAccessLogStop ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVE_MASK_ZERO_ACCESS, "XSAVE mask=0 status=%r", Status);
+    return;
+  }
+  for (i = 0; i < 0x200; i++) {
+    if (XsaveTestAccessLogGet (i) != 0) {
+      KAT_FAIL (XSAVE_MASK_ZERO_ACCESS,
+                "XSAVE mask=0 touched offset 0x%lx of the legacy region",
+                (UINT64)i);
+      return;
+    }
+  }
+  for (i = 0x200; i < 0x208; i++) {
+    A = XsaveTestAccessLogGet (i);
+    if ((A & (XSAVE_ACCESS_READ | XSAVE_ACCESS_WRITE)) !=
+        (XSAVE_ACCESS_READ | XSAVE_ACCESS_WRITE)) {
+      KAT_FAIL (XSAVE_MASK_ZERO_ACCESS,
+                "XSAVE mask=0 did not read+write XSTATE_BV at 0x%lx (log=0x%x)",
+                (UINT64)i, (UINT32)A);
+      return;
+    }
+  }
+  for (i = 0x208; i < 0x240; i++) {
+    if (XsaveTestAccessLogGet (i) != 0) {
+      KAT_FAIL (XSAVE_MASK_ZERO_ACCESS,
+                "XSAVE mask=0 touched header offset 0x%lx (only XSTATE_BV may "
+                "be written)", (UINT64)i);
+      return;
+    }
+  }
+
+  //
+  // (2) XRSTOR mask = 0 with a valid (all-zero) header and poisoned legacy
+  //     bytes: only the header may be read.  A poisoned MXCSR in the legacy
+  //     region proves the region is not even validated (let alone loaded).
+  //
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+  ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 24);  // XSTATE_BV + XCOMP_BV + 16..23
+  *(UINT32 *)(mKatXsaveArea + 0x18) = 0xDEAD0000UL; // illegal MXCSR (poison)
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 0;                          // restore mask = 0
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  XsaveTestAccessLogReset ();
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XRSTOR_RBX, sizeof (mKatInsn_XRSTOR_RBX));
+  EmulatorClearTestControlState ();
+  XsaveTestAccessLogStop ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVE_MASK_ZERO_ACCESS,
+              "XRSTOR mask=0 status=%r (a legal mask-zero restore must not "
+              "read or validate the legacy region)", Status);
+    return;
+  }
+  for (i = 0; i < 0x200; i++) {
+    if (XsaveTestAccessLogGet (i) != 0) {
+      KAT_FAIL (XSAVE_MASK_ZERO_ACCESS,
+                "XRSTOR mask=0 touched offset 0x%lx of the legacy region",
+                (UINT64)i);
+      return;
+    }
+  }
+  for (i = 0x200; i < 0x218; i++) {
+    if ((XsaveTestAccessLogGet (i) & XSAVE_ACCESS_READ) == 0) {
+      KAT_FAIL (XSAVE_MASK_ZERO_ACCESS,
+                "XRSTOR mask=0 did not read header byte 0x%lx (XSTATE_BV/"
+                "XCOMP_BV validation)", (UINT64)i);
+      return;
+    }
+  }
+
+  KAT_PASS (XSAVE_MASK_ZERO_ACCESS);
+}
+
+//
+// V41/E: XSAVE writes ONLY the XSTATE_BV field of the header.  The audit's
+// witness: header bytes 520..575 (= XCOMP_BV and the reserved tail, offsets
+// 0x208..0x23F) held 0xA5 and became 0; native preserves byte 520.  Zeroing
+// that tail also hid an invalid (compacted-form) area from a later XRSTOR.
+//
+STATIC
+VOID
+KatXsaveHeaderPreserve (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT64      OldBv;
+  UINT64      NewBv;
+  UINTN       i;
+
+  KAT_BEGIN ();
+  KatXsaveSetXcr0_3 ();
+
+  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
+  OldBv = 0x5;                                     // bits 0 and 2 outside RFBM
+  *(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF) = OldBv;
+
+  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+  gGuestCurrent->Rax = 2;                          // RFBM = SSE
+  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  Status = EmulatorEmulateStream (mKatInsn_XSAVE_RBX, sizeof (mKatInsn_XSAVE_RBX));
+  EmulatorClearTestControlState ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XSAVE_HEADER_PRESERVE, "XSAVE status=%r", Status);
+    return;
+  }
+
+  NewBv = *(UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF);
+  if (NewBv != ((OldBv & ~(UINT64)2) | 2)) {
+    KAT_FAIL (XSAVE_HEADER_PRESERVE,
+              "XSTATE_BV=0x%lx expected 0x%lx (unselected bits preserved, "
+              "selected bit set)", NewBv, (OldBv & ~(UINT64)2) | 2);
+    return;
+  }
+  if (*(UINT8 *)(mKatXsaveArea + 0x208) != KAT_XSAVE_SENTINEL) {
+    KAT_FAIL (XSAVE_HEADER_PRESERVE,
+              "XCOMP_BV byte 520 = 0x%x, expected the guest's 0x%x "
+              "(XSAVE must not write it)",
+              *(UINT8 *)(mKatXsaveArea + 0x208), KAT_XSAVE_SENTINEL);
+    return;
+  }
+  for (i = 0x209; i < 0x240; i++) {
+    if (*(UINT8 *)(mKatXsaveArea + i) != KAT_XSAVE_SENTINEL) {
+      KAT_FAIL (XSAVE_HEADER_PRESERVE,
+                "header byte 0x%lx = 0x%x, expected 0x%x (only XSTATE_BV is "
+                "architecturally written)", (UINT64)i,
+                *(UINT8 *)(mKatXsaveArea + i), KAT_XSAVE_SENTINEL);
+      return;
+    }
+  }
+  KAT_PASS (XSAVE_HEADER_PRESERVE);
+}
+
+//
+// V41/G: a 16-bit CS with a 0x67 override uses 32-BIT effective addressing:
+// mod=00 rm=000 is [eax], mod=00 rm=101 is the absolute [disp32] - NOT
+// RIP-relative - and the DS base is real.  The audit's witnesses:
+//   67 F3 0F B8 00              with DS.base 0x20000, EAX 0x80 -> 0x20080
+//   67 F3 0F B8 05 80 00 00 00 -> 0x20080 (it returned 0x10089, RIP-relative)
+//
+STATIC CONST UINT8 mKatInsn_POPCNT32_16_67_00[] = { 0x67,0xF3,0x0F,0xB8,0x00 };
+STATIC CONST UINT8 mKatInsn_POPCNT32_16_67_05[] = { 0x67,0xF3,0x0F,0xB8,0x05,
+                                                    0x80,0x00,0x00,0x00 };
+
+STATIC
+VOID
+KatDecode16Addr67 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Base;
+
+  KAT_BEGIN ();
+  mKatMem32 = 0x000000FF;                          // popcount 8
+  Base = (UINTN)&mKatMem32;
+  EmulatorSetDecodeMode16 (TRUE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, (UINT64)Base - 0x80);
+  gGuestCurrent->Rax = 0x80;
+
+  Status = EmulatorEmulateStream (mKatInsn_POPCNT32_16_67_00,
+                                  sizeof (mKatInsn_POPCNT32_16_67_00));
+  if (EFI_ERROR (Status) || ((gGuestCurrent->Rax & 0xFFFF) != 8)) {
+    EmulatorSetDecodeMode16 (FALSE);
+    EmulatorSetTestSegmentBase (X86_SEG_DS, 0);
+    KAT_FAIL (DECODE_16BIT_ADDR67,
+              "67 F3 0F B8 00: status=%r rax=0x%lx expected 8 (DS.base+EAX)",
+              Status, gGuestCurrent->Rax);
+    return;
+  }
+
+  KAT_BEGIN ();
+  EmulatorSetDecodeMode16 (TRUE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, (UINT64)Base - 0x80);
+  gGuestCurrent->Rax = 0;                          // unused for disp32 form
+  gGuestCurrent->OrigRip = 0x1000;
+  Status = EmulatorEmulateStream (mKatInsn_POPCNT32_16_67_05,
+                                  sizeof (mKatInsn_POPCNT32_16_67_05));
+  EmulatorSetDecodeMode16 (FALSE);
+  EmulatorSetTestSegmentBase (X86_SEG_DS, 0);
+  if (EFI_ERROR (Status) || ((gGuestCurrent->Rax & 0xFFFF) != 8)) {
+    KAT_FAIL (DECODE_16BIT_ADDR67,
+              "67 F3 0F B8 05 80 00 00 00: status=%r rax=0x%lx expected 8 "
+              "(absolute [disp32] + DS.base, not RIP-relative)",
+              Status, gGuestCurrent->Rax);
+    return;
+  }
+  KAT_PASS (DECODE_16BIT_ADDR67);
+}
+
+//
+// V41/I: repeated REX prefixes are legal; only the last one is effective and
+// a later legacy prefix cancels it.  F3 40 40 0F B8 C0 is POPCNT EAX,EAX.
+//
+STATIC CONST UINT8 mKatInsn_POPCNT_REX_REPEAT[] = { 0xF3,0x40,0x40,0x0F,0xB8,0xC0 };
+
+STATIC
+VOID
+KatDecodeRepeatedRex (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  KAT_BEGIN ();
+  EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+  gGuestCurrent->Rax = 0xF0F0F0F0F0F0F0F0ULL;
+  Status = EmulatorEmulateStream (mKatInsn_POPCNT_REX_REPEAT,
+                                  sizeof (mKatInsn_POPCNT_REX_REPEAT));
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (DECODE_REPEATED_REX,
+              "status=%r: F3 40 40 0F B8 C0 is a legal POPCNT", Status);
+    return;
+  }
+  if (gGuestCurrent->Rax != 0x10) {
+    KAT_FAIL (DECODE_REPEATED_REX,
+              "rax=0x%lx expected 0x10 (no REX.W: POPCNT r32 of 0xF0F0F0F0 has "
+              "16 set bits)", gGuestCurrent->Rax);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000 + sizeof (mKatInsn_POPCNT_REX_REPEAT)) {
+    KAT_FAIL (DECODE_REPEATED_REX, "rip=0x%lx expected 0x%lx",
+              gGuestCurrent->OrigRip,
+              (UINT64)(0x1000 + sizeof (mKatInsn_POPCNT_REX_REPEAT)));
+    return;
+  }
+  KAT_PASS (DECODE_REPEATED_REX);
 }
 
 //
@@ -5362,6 +6476,18 @@ EmulatorKAT (
   KatSse41FpXm ();
   KatSse41PinsrqPextrq ();
   KatVmxPdptPredicate ();
+  KatGuestMemPaeCr3 ();
+  KatGuestMemPaePdpteRsvd ();
+  KatGuestMemAdReplacePerms ();
+  KatGuestMemAdReplaceP0 ();
+  KatGuestMemAdReplace2M ();
+  KatGuestMemAdReplaceNx ();
+  KatGuestMemAdReplaceXpage ();
+  KatXsaveLegacyFdp ();
+  KatXsaveMaskZeroAccess ();
+  KatXsaveHeaderPreserve ();
+  KatDecode16Addr67 ();
+  KatDecodeRepeatedRex ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",

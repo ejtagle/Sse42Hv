@@ -157,6 +157,7 @@ typedef struct {
   BOOLEAN               Mode16;   // decoded in a 16-bit (non-long) context
   BOOLEAN               Mode32;   // decoded in a 32-bit (compat) context
   BOOLEAN               Addr16;   // 16-bit effective addressing
+  BOOLEAN               Addr32;   // 32-bit effective addressing (not long)
   BOOLEAN               OpSize16; // 16-bit operand size after prefix/Rex.W
 
 
