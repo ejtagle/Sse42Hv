@@ -415,17 +415,15 @@ CpuidHandle (
       //
       Ecx &= ~BIT15;
       //
-      // Topology must be one model across every leaf (V41/F).  Leaf 1 EBX
-      // reports the initial APIC ID in bits 31:24 and the maximum number of
-      // addressable logical processors in one package in bits 23:16; both used
-      // to be passed through from the host, so a 2-CPU guest could see the
-      // host's package size or an APIC ID that disagreed with the MADT, with
-      // leaf 0BH and the type-0/type-9 MADT entries.  Derive them from the
-      // same per-CPU source the topology leaf uses.
-      //
-      Ebx = (Ebx & ~0xFF00FF00u) |
-            ((ApicCpuApicId (VmxGetCurrentCpuIndex ()) & 0xFFu) << 24) |
-            ((CpuidPresentCpuCount () & 0xFFu) << 16);
+      // V43 FIX: leaf 1 EBX keeps the HOST's package size and initial APIC
+      // ID.  V41/F overlaid EBX[23:16] = Cpus and EBX[31:24] =
+      // ApicCpuApicId(); each value is defensible, but the pair (together with
+      // the synthesized leaf 4) describes a package the host's own cache
+      // descriptors do not, and Windows 11 25H2 bugchecks
+      // IRQL_NOT_LESS_OR_EQUAL in ntoskrnl during AP bring-up (measured, V43
+      // bisect).  Every APIC-ID source Windows reads (leaf 0B EDX, MSR 0x802,
+      // the LAPIC) already agrees with the MADT; only the package-size claim
+      // is withdrawn.  Do not reintroduce the overlay without a Windows arm.
       //
       // V31 (C-4): SSE4.1 is a separate promise from SSE4.2.  It used to be
       // advertised while the emulator implemented only a few of its opcodes,
@@ -548,48 +546,10 @@ CpuidHandle (
       Ecx |= CPUID_FEATURE_HYPERVISOR;
       break;
 
-    case 0x4: {
-      //
-      // Deterministic cache parameters (SDM Vol. 2A, leaf 04H).  Its topology
-      // fields must agree with leaf 1/0BH or an OS builds two different views
-      // of the same package (V41/F):
-      //   EAX[31:26] = maximum addressable core IDs in the package - 1
-      //   EAX[25:14] = maximum addressable logical processors sharing the
-      //                cache - 1 (no SMT here, so a per-core cache is shared
-      //                by one logical processor: 0)
-      //   EDX        = initial APIC ID of the executing CPU
-      // The cache geometry itself (size/associativity/type/level) is left as
-      // the host reports it: it is a property of the cache, not the topology.
-      //
-      UINT32  HostMax;
-      AsmCpuid (0, &HostMax, NULL, NULL, NULL);
-      if (HostMax >= 4) {
-        if (SubLeaf == 0) {
-          Eax &= ~0x03FFC000u;                       // 25:14 = 0
-          Eax = (Eax & ~0xFC000000u) |
-                (((CpuidPresentCpuCount () - 1) & 0x3F) << 26);
-        }
-        Edx = ApicCpuApicId (VmxGetCurrentCpuIndex ());
-      } else {
-        Eax = 0;
-        Ebx = 0;
-        Ecx = 0;
-        Edx = 0;
-      }
-      break;
-    }
-
     case 0xA:
       //
-      // Architectural performance monitoring (SDM Vol. 3B, leaf 0AH).  This
-      // virtual CPU has no PMU: the architectural MSRs a version > 0 promises
-      // (IA32_PERF_GLOBAL_STATUS 0x186, PERF_GLOBAL_CTRL 0x38F, ...) do not
-      // exist, and a guest that believed the leaf wrote 0x186 during boot and
-      // took a #GP it could not handle (measured: Windows 11 25H2 stopped at
-      // the firmware splash right after `WRMSR 0x186 <- 0`, v41w4).  Leaf 6's
-      // APERF/MPERF bits are already masked for the same reason (the MSRs do
-      // not exist on a Wolfdale-class part); the version leaf has to agree.
-      // Report version 0 and zero counters: no PMU, nothing to enumerate.
+      // V41/P2: no architectural PMU on this virtual CPU (kept by V43;
+      // this was not the AP-bring-up regression).
       //
       Eax = 0;
       Ebx = 0;

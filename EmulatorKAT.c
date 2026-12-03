@@ -4386,13 +4386,12 @@ KatCpuidLeaf0B (
     KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.1 returned an error");
     return;
   }
-  if (((gGuestCurrent->Rbx >> 16) & 0xFF) != Cpus) {
-    KAT_FAIL (CPUID_LEAF_0B,
-              "CPUID.1 EBX[23:16]=%lu expected %u (logical processors per "
-              "package)",
-              (gGuestCurrent->Rbx >> 16) & 0xFF, Cpus);
-    return;
-  }
+  //
+  // V43: EBX[23:16] (logical processors per package) is the HOST's value;
+  // the V41 overlay was withdrawn together with the leaf-4 synthesis (the
+  // pair broke Windows' AP bring-up).  The per-CPU APIC ID is still pinned
+  // above and against MSR 0x802 below.
+  //
   if (((gGuestCurrent->Rbx >> 24) & 0xFF) != (UINT32)MsrApicId) {
     KAT_FAIL (CPUID_LEAF_0B,
               "CPUID.1 EBX[31:24]=%lu expected MSR 0x802 APIC ID 0x%x",
@@ -4400,32 +4399,13 @@ KatCpuidLeaf0B (
     return;
   }
 
-  KAT_BEGIN ();
-  gGuestCurrent->Rax = 4;
-  gGuestCurrent->Rcx = 0;
-  if (EFI_ERROR (CpuidHandle ())) {
-    KAT_FAIL (CPUID_LEAF_0B, "%a", "CPUID.4 returned an error");
-    return;
-  }
-  if ((((gGuestCurrent->Rax >> 26) & 0x3F) + 1) != Cpus) {
-    KAT_FAIL (CPUID_LEAF_0B,
-              "CPUID.4 EAX[31:26]=%lu expected %u cores per package",
-              (gGuestCurrent->Rax >> 26) & 0x3F, Cpus);
-    return;
-  }
-  if (((gGuestCurrent->Rax >> 14) & 0xFFF) != 0) {
-    KAT_FAIL (CPUID_LEAF_0B,
-              "CPUID.4 EAX[25:14]=%lu expected 0 logical processors sharing a "
-              "per-core cache (no SMT)",
-              (gGuestCurrent->Rax >> 14) & 0xFFF);
-    return;
-  }
-  if ((UINT32)gGuestCurrent->Rdx != (UINT32)MsrApicId) {
-    KAT_FAIL (CPUID_LEAF_0B,
-              "CPUID.4 EDX APIC ID 0x%lx expected 0x%x",
-              gGuestCurrent->Rdx, (UINT32)MsrApicId);
-    return;
-  }
+  //
+  // V43: CPUID.4 is passed through from the host again (coherent cache
+  // geometry).  The V41 synthesis forced cores-per-package and a per-core
+  // cache-sharing count onto the host's cache descriptors; together with the
+  // withdrawn leaf-1 overlay that topology made Windows 11 25H2 bugcheck 0xA
+  // in ntoskrnl on the AP.  Nothing here is ours to pin now.
+  //
 
   KAT_BEGIN ();
   gGuestCurrent->Rax = 0xB;
