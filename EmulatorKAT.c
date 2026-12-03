@@ -6441,9 +6441,11 @@ KatS3ParkA20Stub (
 {
   extern UINT8  S3ParkStubTemplate[];
   extern UINT8  S3ParkStubTemplateEnd[];
+  extern UINT8  S3ParkStubEntry64[];
 
   CONST UINT8  *S   = S3ParkStubTemplate;
   UINTN         Len = (UINTN)(S3ParkStubTemplateEnd - S3ParkStubTemplate);
+  UINTN         CodeLen = (UINTN)(S3ParkStubEntry64 - S3ParkStubTemplate);
   UINTN         Inb = MAX_UINTN;
   UINTN         Test = MAX_UINTN;
   UINTN         And = MAX_UINTN;
@@ -6451,9 +6453,15 @@ KatS3ParkA20Stub (
   UINTN         Out = MAX_UINTN;
   UINTN         i;
 
-  if (Len == 0 || Len > 0x100) {
-    KAT_FAIL (S3_PARK_A20_STUB, "stub length %lu is outside the 0x100 code window",
-              (UINT64)Len);
+  //
+  // The template carries its parameter block at 0x100..0x188, so the whole
+  // template is longer than the code window; the CODE (through Entry64) is what
+  // must fit in 0x00..0xFF, and the whole thing must fit one 0x200-byte slot.
+  //
+  if (Len == 0 || Len > 0x200 || CodeLen == 0 || CodeLen > 0x100) {
+    KAT_FAIL (S3_PARK_A20_STUB,
+              "template %lu B / code %lu B violates slot 0x200 / code-window "
+              "0x100", (UINT64)Len, (UINT64)CodeLen);
     return;
   }
   for (i = 0; (i + 1) < Len; i++) {
