@@ -318,7 +318,41 @@ the same rule at runtime as `KAT PASS S3_PARK_A20_STUB`.
 
 ### 4.4 Windows 2-CPU regression
 
-(filled in from the KD/shell arms)
+Pristine media `winpe_m2_pristine.img` sha256
+`55FD134B05B36B58EFBD92AEE5C46884C8DD545551E5238DB83AAE0AAB7884AD` (hashed
+before and after the arms: unchanged).  Prod EFI
+`32B1DC55…A755FE2B` in `lb_v46_win.bin` (`F75167CA…CA988EF5`), 2 vCPUs.
+
+**Shell arm `v46cw1`** (pristine media, frames on, 1800 s budget): exit 0,
+`stop_reason=budget`, `crash_verdict=CLEAN` (174 distinct frames, no dominant
+blue field).  The final frame (`symbols\kd\v46cw1\last_frame.png`) is the WinPE
+console at `X:\Windows\System32>` after `wpeinit`.  Driver log
+(`com2_v46cw1.out`, 24,825 B): **0** `MSR-UNKNOWN-GP`, **0** VM-entry failures,
+**0** triple faults, **0** "MOV CR3 reserved bits" faults; CPU1 was launched by
+the firmware (`SIPI vec=0x87`) and again by the OS (`SIPI vec=0x01`), then the
+AP HLT watch retired (`this CPU is owned by the OS`).
+
+**KD arm `v46ckd1`** (KD copy `DDC70CE8…5F13`, late attach at t=1200 s, 2 vCPUs,
+`tools\kd_cpuprobe.py`): three samples at t=1331/1578/1914 s, all identical on
+the counts (`symbols\kd\v46ckd1\kdclient\cpu_probe.txt`):
+
+```
+KeNumberProcessors=2  Group0=2  KeMaximumProcessors=2
+KeActiveProcessors (KAFFINITY_EX) Count=1 Size=32 bitmap0=0x3  <-- KERNEL ONLINE SET
+cpu0 prcb=0xFFFFF8001BFF3180 number=0 idleHalt=1 ...
+cpu1 prcb=0xFFFF9F818A2C0180 number=1 idleHalt=1 ...
+KiBugCheckData code=0x0 p1=0x0 p2=0x0 p3=0x0 p4=0x0 (no bugcheck)
+VERDICT: installed=2  KeActiveProcessors.Count=1  online_bitmap0=0x3
+```
+
+`NUMBER_OF_PROCESSORS` is derived by WinPE from `KeNumberProcessors`, so the
+kernel probe is the authoritative value (2).  The shell frame in this arm shows
+the prompt but the injected `set N` keystrokes did not echo - Bochs reported
+`internal keyboard buffer full, ignoring scancode` during early boot, and the
+late injections never reached the console window.  The literal
+`NUMBER_OF_PROCESSORS=2` line was captured by v45's pristine-media shell arm on
+the sibling tree (its report), not re-captured here; this arm proves the shell,
+the 2-CPU online mask and the absence of a bugcheck on the v46 binary.
 
 ---
 
