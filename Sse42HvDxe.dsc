@@ -336,7 +336,7 @@
   # CLANGPDB lld-link does the conversion, but keeping the same codegen
   # shape as the validated GCC build is the safer default.
   #
-  CLANGPDB:*_*_X64_CC_FLAGS = -mno-red-zone -mno-sse -mno-mmx -mcmodel=small -fno-stack-protector -fno-lto -fno-asynchronous-unwind-tables -fno-unwind-tables
+  CLANGPDB:*_*_X64_CC_FLAGS = -mno-red-zone -mno-sse -mno-mmx -mcmodel=small -fno-stack-protector -fno-lto -fno-asynchronous-unwind-tables -fno-unwind-tables -DSSE42HV_EXIT_BENCH=0
   CLANGPDB:*_*_X64_ASM_FLAGS = -m64
   #
   # EXIT-PATH BENCHMARK GATE (2026-12-02).  0 in the shipped tree: every
@@ -346,4 +346,9 @@
   # counters and the CAL marker loops.  Keep this the ONLY place the gate is
   # set, so "is this image instrumented?" is answerable from the build script.
   #
-  CLANGPDB:*_*_X64_CC_FLAGS = -DSSE42HV_EXIT_BENCH=0
+  # V41/P2: the gate lives ON the same CC_FLAGS line as the -mno-sse -mno-mmx
+  # pair.  It used to be a SECOND CLANGPDB:*_*_X64_CC_FLAGS line: EDK II
+  # appends duplicate keys today, so both survived, but a toolchain or build
+  # script that treats the key as a map silently drops the first line - and the
+  # first line is the one carrying the correctness flags.  One line, no
+  # ambiguity.

@@ -671,17 +671,15 @@ STATIC CONST INTERCEPT_MSR  mInterceptMsrs[] = {
   //
   //   PAT - the host's page tables resolve PTE PAT indices through the live
   //   IA32_PAT.  This CPU class has no "load IA32_PAT on VM exit" control, so
-  //   a guest write stayed in the MSR and silently changed the host's memory
-  //   types.  The guest now owns a shadow; the host value is never touched.
-  //   Residual fidelity note: because there is no EPT, guest PTEs ARE host
-  //   PTEs and the effective memory type is resolved with the HOST PAT.  The
-  //   guest's PAT entries 4..7 therefore stop taking effect (defaults still
-  //   give WB/WT/UC-/UC for the architectural indices), which is a performance
-  //   difference for WC guest mappings, not a correctness one (MTRR UC
-  //   dominates for device memory).  Applying the guest PAT at VM entry and
-  //   restoring the host PAT at exit was rejected: on the Bochs rig every PAT
-  //   write flushes the TLB, i.e. two flushes per VM exit, and this CPU class
-  //   cannot do it in hardware.
+  //   a guest write used to stay in the MSR and silently change the host's
+  //   memory types.  V41/P2: the guest owns a shadow AND the shadow is applied
+  //   architecturally - IA32_CR_PAT rides the VM-entry/VM-exit MSR-load lists
+  //   (Internal.h: SSE42HV_VMX_MSR_LIST_PAT), so the processor loads the
+  //   guest's PAT at VM entry and restores the host's at VM exit, with no
+  //   per-exit software.  Guest PAT indices 4..7 therefore work, and Windows'
+  //   PAT[1] = write-combining is honoured instead of silently degrading to
+  //   the host PAT's write-through.  (That was a CORRECTNESS bug: a WC mapping
+  //   behaving as WT may cache reads of non-snooped device memory.)
   //
   //   MISC_ENABLE - FAST_STRING / monitor-FSM are host-global and have no VMCS
   //   host-state field.  Shadowed; the host keeps its own value.
@@ -1101,10 +1099,24 @@ MsrWriteGuestShadow (
   else if (Msr == MSR_IA32_MCG_CTRL)     { Ctx->GuestMcgCtrl = Value; }
   //
   // V38A: host-integrity MSRs.  Store the guest's value and NOTHING else: the
-  // live MSR must keep the host's value.  See the threat-model comment on
-  // mInterceptMsrs.
+  // live MSR must keep the host's value.
   //
-  else if (Msr == MSR_IA32_CR_PAT)          { Ctx->GuestPat = Value; }
+  // V41/P2: PAT is no longer "shadowed but not applied".  The guest's value is
+  // also installed in the VM-entry MSR-load list (VmxRefreshPatMsrList) and the
+  // host's value is restored by the VM-exit list, so guest PAT indices 4..7
+  // really take effect while the guest runs and root mode keeps its own memory
+  // types.  The log line is the evidence that a guest programs PAT at all and
+  // what it programs (Windows: index 1 = WC, the audit's correctness claim).
+  //
+  else if (Msr == MSR_IA32_CR_PAT)          {
+    Ctx->GuestPat = Value;
+    VmxRefreshPatMsrList (Ctx);
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] guest PAT <- 0x%016lx (applied at VM entry; PA0=0x%lx "
+            "PA1=0x%lx PA4=0x%lx PA5=0x%lx)\n",
+            Value, Value & 0xFF, (Value >> 8) & 0xFF,
+            (Value >> 32) & 0xFF, (Value >> 40) & 0xFF));
+  }
   else if (Msr == MSR_IA32_MISC_ENABLE)     { Ctx->GuestMiscEnable = Value; }
   else if (Msr == MSR_IA32_PERF_GLOBAL_CTRL){ Ctx->GuestPerfGlobalCtrl = Value; }
   else {
@@ -1273,6 +1285,102 @@ MsrFindEmulated (
 // needs to decide what to add to the table.
 //
 STATIC UINT32  mMsrUnknownLogs;
+
+//
+// ===========================================================================
+//  V41/P2 (audit-2 #4): unknown MSRs raise #GP(0)
+// ===========================================================================
+//
+// RDMSR/WRMSR of an MSR the processor does not implement raises #GP(0) (SDM
+// Vol. 2B, RDMSR/WRMSR exceptions).  The old default answered 0 and silently
+// discarded writes, which is wrong in a way that matters: kernels probe MSRs
+// inside exception handlers to *discover* features, and a probe that should
+// fail instead "succeeds" reading 0 - so the kernel takes an absent-feature
+// path believing the register exists.
+//
+// Every MSR this platform really has is either (a) in the Wolfdale pass-through
+// list, so it never traps and the hardware answers it, (b) explicitly emulated
+// (mEmulatedMsrs, where 0 is the architecturally correct answer for a feature
+// the virtual CPU does not advertise), or (c) routed through the intercept
+// shadow.  Anything else is architecturally absent and now faults.
+//
+// Intentional deviations from "absent means #GP" MUST be listed here, with the
+// reason and the measurement that requires them.  The list is empty today.
+// A new unknown MSR is a qualification failure: every such access is counted
+// and the first eight print an "MSR-UNKNOWN-GP" ERROR line, which the rig
+// harness greps for.
+//
+typedef struct {
+  UINT32       Msr;
+  BOOLEAN      ReadZero;
+  BOOLEAN      IgnoreWrite;
+  CONST CHAR8  *Why;
+} MSR_DEVIATION;
+
+STATIC CONST MSR_DEVIATION  mMsrDeviations[] = {
+  //
+  // (no entries yet)
+  //
+};
+
+STATIC UINT32  mMsrUnknownGpCount;
+
+STATIC
+BOOLEAN
+MsrDeviationAllows (
+  IN  UINT32   Msr,
+  IN  BOOLEAN  Write,
+  OUT CONST CHAR8 **Why
+  )
+{
+  UINTN  i;
+
+  for (i = 0; i < ARRAY_SIZE (mMsrDeviations); i++) {
+    if (mMsrDeviations[i].Msr == Msr) {
+      if (Write && !mMsrDeviations[i].IgnoreWrite) {
+        continue;
+      }
+      if (!Write && !mMsrDeviations[i].ReadZero) {
+        continue;
+      }
+      if (Why != NULL) {
+        *Why = mMsrDeviations[i].Why;
+      }
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+STATIC
+EXIT_ACTION
+MsrUnknownGp (
+  IN BOOLEAN  Write,
+  IN UINT32   Msr,
+  IN UINT64   Value
+  )
+{
+  UINT32  N = ++mMsrUnknownGpCount;
+
+  if ((N <= 8) || ((N & 0x3FF) == 0)) {
+    if (Write) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] MSR-UNKNOWN-GP: WRMSR 0x%08x <- 0x%016lx is not an "
+              "MSR this CPU has (#GP delivered, site #%lu)\n",
+              Msr, Value, (UINT64)N));
+    } else {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] MSR-UNKNOWN-GP: RDMSR 0x%08x is not an MSR this CPU "
+              "has (#GP delivered, site #%lu)\n",
+              Msr, (UINT64)N));
+    }
+  }
+  //
+  // RIP is not advanced: the fault is reported against the RDMSR/WRMSR itself,
+  // exactly as the architecture does.
+  //
+  return VmxInjectGuestGp0 ();
+}
 
 STATIC
 VOID
@@ -1626,17 +1734,33 @@ HandleMsrRead (
         //
         Value = VmxMsrPassThroughRead ((UINT32)Msr);
       } else {
-        Value = 0;
-        MsrLogUnknown (FALSE, (UINT32)Msr, 0, "not in known-present list (pre-validated)");
+        //
+        // V41/P2: not a plausible host MSR and not in our tables.  Real
+        // silicon #GPs here; answer the guest the same way unless a listed
+        // deviation says otherwise.  (Returning 0 made kernel feature probes
+        // succeed for registers that do not exist.)
+        //
+        CONST CHAR8  *Why = "not in known-present list (pre-validated)";
+
+        if (MsrDeviationAllows ((UINT32)Msr, FALSE, &Why)) {
+          Value = 0;
+          MsrLogUnknown (FALSE, (UINT32)Msr, 0, Why);
+        } else {
+          return MsrUnknownGp (FALSE, (UINT32)Msr, 0);
+        }
       }
     } else {
       //
-      // Bit is SET in the bitmap - MSR is meant to trap.  We did not
-      // enumerate it in the emulated table; return 0 and log so the
-      // maintainer can extend the table.
+      // Trapped and not emulated: an absent MSR.  V41/P2: #GP(0).
       //
-      Value = 0;
-      MsrLogUnknown (FALSE, (UINT32)Msr, 0, "not in emulated table");
+      CONST CHAR8  *Why = "not in emulated table";
+
+      if (MsrDeviationAllows ((UINT32)Msr, FALSE, &Why)) {
+        Value = 0;
+        MsrLogUnknown (FALSE, (UINT32)Msr, 0, Why);
+      } else {
+        return MsrUnknownGp (FALSE, (UINT32)Msr, 0);
+      }
     }
     gGuestCurrent->Rdx = (UINT64)(Value >> 32);
     gGuestCurrent->Rax = (UINT64)(Value & 0xFFFFFFFFul);
@@ -2234,10 +2358,26 @@ HandleMsrWrite (
                 (UINT64)Msr, Value));
 #endif
       } else {
-                        MsrLogUnknown (TRUE, (UINT32)Msr, Value, "not in known-present list; discarded");
+        //
+        // V41/P2: absent MSR -> #GP(0), with the deviation allowlist the only
+        // way to answer "discarded" instead.
+        //
+        CONST CHAR8  *Why = "not in known-present list";
+
+        if (MsrDeviationAllows ((UINT32)Msr, TRUE, &Why)) {
+          MsrLogUnknown (TRUE, (UINT32)Msr, Value, Why);
+        } else {
+          return MsrUnknownGp (TRUE, (UINT32)Msr, Value);
+        }
       }
     } else {
-                    MsrLogUnknown (TRUE, (UINT32)Msr, Value, "not in table; discarded");
+      CONST CHAR8  *Why = "not in table";
+
+      if (MsrDeviationAllows ((UINT32)Msr, TRUE, &Why)) {
+        MsrLogUnknown (TRUE, (UINT32)Msr, Value, Why);
+      } else {
+        return MsrUnknownGp (TRUE, (UINT32)Msr, Value);
+      }
     }
   }
 

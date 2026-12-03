@@ -229,6 +229,24 @@ EmulatorSetDecodeMode16 (
   EmulatorSetDecodeMode (Mode16 ? X86_DECODE_MODE_16 : X86_DECODE_MODE_64);
 }
 
+/**
+  The execution mode the current instruction is being decoded/emulated in.
+
+  Set by EmulatorEmulate from the guest's CS (L/D bits) before Decode, so it is
+  the architecture's own statement of "is this instruction running in 64-bit
+  mode" - which is what decides whether XMM8..XMM15 exist for XSAVE/XRSTOR
+  (SDM Vol. 1 13.4.1: those bytes are used only in 64-bit mode; executions
+  outside 64-bit mode neither write nor read them).  The x87 pointer format is a
+  different question and follows the instruction's REX.W, not this.  V41/C.
+**/
+UINT8
+EmulatorGetDecodeMode (
+  VOID
+  )
+{
+  return mDecodeModePerCpu[EmulatorCurrentCpuIndex ()];
+}
+
 VOID
 EmulatorSetTestSegmentBase (
   IN UINT32  Seg,
@@ -1089,7 +1107,7 @@ DecodeMemOperand (
   if (In->Addr16) {
     return DecodeMemOperand16 (In, AddrOut);
   }
-  if (In->Mode32) {
+  if (In->Addr32) {
     return DecodeMemOperand32 (In, AddrOut);
   }
 
@@ -1216,55 +1234,51 @@ Decode (
   Mode = mDecodeModePerCpu[EmulatorCurrentCpuIndex ()];
 
   //
-  // Legacy prefixes.  x86-64 permits any number of legacy prefixes as long as
-  // the whole instruction fits in 15 bytes, and redundant/repeated prefixes
-  // are legal (they simply re-assert the same attribute).  The bound below is
-  // therefore the architectural one, not an arbitrary 4: up to 14 prefix bytes,
-  // which leaves at least one byte for the opcode.  The previous 4-prefix cap
-  // mis-parsed a legal 5-prefix encoding of an emulated instruction (the fifth
-  // prefix was consumed as the opcode), so it fell through to the #UD
-  // reinjection and the guest saw #UD on an instruction real hardware executes
-  // (V30-E).
+  // Legacy prefixes and REX, scanned together in architectural order.
+  // x86-64 permits any number of legacy prefixes and any number of REX
+  // prefixes as long as the whole instruction fits in 15 bytes.  The rules
+  // (SDM Vol. 2A 2.3.1 / 2.3.2, "REX prefix"):
   //
-  // A 0x00 byte is not a prefix; it stops the loop like any other non-prefix
-  // byte (the old `*p != 0` test was redundant with the default branch).
+  //   * the REX prefix must immediately precede the opcode (or the 0F escape
+  //     byte); a legacy prefix after a REX makes that REX ineffective;
+  //   * with repeated REX prefixes, only the LAST one is effective.
+  //
+  // The old code consumed exactly one REX after the legacy loop, so
+  // `F3 40 40 0F B8 C0` (a legal repeated-REX POPCNT) treated the second 0x40
+  // as the opcode and misdecoded (V41/I).  The loop bound is the architectural
+  // 15-byte limit: at most 14 prefix bytes, leaving one byte for the opcode.
   //
   // The SDM says only one segment override takes effect; if multiple are
   // present, the last one wins - so we simply overwrite Legacy.Segment each
-  // time one is seen.  The address-size override (0x67) is recorded for
-  // completeness; in long mode it switches ModR/M address computation between
-  // 32-bit and 64-bit effective addresses, which for our identity-mapped
-  // (guest-physical == host-physical) setup only matters for the upper-32-bit
-  // truncation of the final address - handled in DecodeMemOperand by masking
-  // to 32 bits when HasAddrSize67 is set.
+  // time one is seen.
   //
   for (UINTN i = 0; i < X86_MAX_INSN_LEN - 1; i++) {
     switch (*p) {
-      case 0x66: Out->Legacy.Has66 = TRUE; p++; continue;
-      case 0xF2: Out->Legacy.HasF2 = TRUE; p++; continue;
-      case 0xF3: Out->Legacy.HasF3 = TRUE; p++; continue;
-      case 0x67: Out->Legacy.HasAddrSize67 = TRUE; p++; continue;
-      case 0x26: Out->Legacy.Segment = X86_SEG_ES; p++; continue;
-      case 0x2E: Out->Legacy.Segment = X86_SEG_CS; p++; continue;
-      case 0x36: Out->Legacy.Segment = X86_SEG_SS; p++; continue;
-      case 0x3E: Out->Legacy.Segment = X86_SEG_DS; p++; continue;
-      case 0x64: Out->Legacy.Segment = X86_SEG_FS; p++; continue;
-      case 0x65: Out->Legacy.Segment = X86_SEG_GS; p++; continue;
-      default: break;
+      case 0x66: Out->Legacy.Has66 = TRUE; Rex = 0; p++; continue;
+      case 0xF2: Out->Legacy.HasF2 = TRUE; Rex = 0; p++; continue;
+      case 0xF3: Out->Legacy.HasF3 = TRUE; Rex = 0; p++; continue;
+      case 0x67: Out->Legacy.HasAddrSize67 = TRUE; Rex = 0; p++; continue;
+      case 0x26: Out->Legacy.Segment = X86_SEG_ES; Rex = 0; p++; continue;
+      case 0x2E: Out->Legacy.Segment = X86_SEG_CS; Rex = 0; p++; continue;
+      case 0x36: Out->Legacy.Segment = X86_SEG_SS; Rex = 0; p++; continue;
+      case 0x3E: Out->Legacy.Segment = X86_SEG_DS; Rex = 0; p++; continue;
+      case 0x64: Out->Legacy.Segment = X86_SEG_FS; Rex = 0; p++; continue;
+      case 0x65: Out->Legacy.Segment = X86_SEG_GS; Rex = 0; p++; continue;
+      default:
+        //
+        // REX prefixes (0x40..0x4F) exist only in 64-bit mode; in 32-bit and
+        // 16-bit mode those bytes are INC/DEC r16/r32 opcodes and must reach
+        // the opcode path (V32/B1).
+        //
+        if ((Mode == X86_DECODE_MODE_64) &&
+            ((*p & REX_PREFIX_MASK) == REX_PREFIX_BASE)) {
+          Rex = *p;       // last REX wins; a later legacy prefix clears it
+          p++;
+          continue;
+        }
+        break;
     }
     break;
-  }
-
-  //
-  // REX prefix - long mode only (V32/B1).  In 32-bit and 16-bit mode the bytes
-  // 0x40..0x4F are the INC/DEC r16/r32 opcodes, not prefixes; consuming them
-  // as REX would mis-decode (and REX.W is impossible there, so a handler that
-  // tests it must never see one).
-  //
-  if ((Mode == X86_DECODE_MODE_64) &&
-      ((*p & REX_PREFIX_MASK) == REX_PREFIX_BASE)) {
-    Rex = *p;
-    p++;
   }
   Out->Rex = Rex;
 
@@ -1293,8 +1307,23 @@ Decode (
   {
     Out->Mode16 = (BOOLEAN)(Mode == X86_DECODE_MODE_16);
     Out->Mode32 = (BOOLEAN)(Mode == X86_DECODE_MODE_32);
+    //
+    // V41/G: address size is an architectural decision independent of the
+    // execution mode.  In 16-bit mode 67 raises the address size to 32; in
+    // 32-bit mode 67 lowers it to 16; in 64-bit mode 67 gives 32-bit
+    // addressing.  The old test only knew "16-bit addressing" and routed a
+    // 16-bit CS with a 67 override into the LONG-MODE path, where
+    // mod=00 rm=101 is RIP-relative and DS/SS bases are assumed zero - a
+    // 16-bit thunk then read [0x80] instead of DS.base+0x80 (the audit's two
+    // witnesses).  Addr32 is the missing middle case.
+    //
     Out->Addr16 = (BOOLEAN)((Out->Mode16 && (Out->Legacy.HasAddrSize67 == 0)) ||
                             (Out->Mode32 && (Out->Legacy.HasAddrSize67 != 0)));
+    Out->Addr32 = (BOOLEAN)(!Out->Addr16 &&
+                            ((Out->Mode16 && (Out->Legacy.HasAddrSize67 != 0)) ||
+                             (Out->Mode32) ||
+                             (Mode == X86_DECODE_MODE_64 &&
+                              (Out->Legacy.HasAddrSize67 != 0))));
     Out->OpSize16 = (BOOLEAN)(Out->Mode16 ? (Out->Legacy.Has66 == 0)
                                           : (Out->Legacy.Has66 != 0));
     if ((Rex & REX_W) != 0) {
@@ -3133,32 +3162,6 @@ EmulatorEmulate (
     return EFI_DEVICE_ERROR;
   }
   VMX_BENCH_START (VmxBenchSlotEmuFetch);
-  // Fetch through the guest page tables.  First read to the end of the
-  // current page; if the instruction may cross a page, fetch the second
-  // page separately.  Zero padding is safe for the decoder, then the
-  // decoded length is checked against the bytes actually fetched.
-  ZeroMem (Bytes, sizeof (Bytes));
-  First = 0x1000 - (UINTN)(gGuestCurrent->OrigRip & 0xFFF);
-  if (First > 15) First = 15;
-  Status = EmulatorFetchGuestInstruction (gGuestCurrent->OrigRip, Bytes, First);
-  if (EFI_ERROR (Status)) {
-    VMX_BENCH_STOP (VmxBenchSlotEmuFetch);
-    return Status;
-  }
-  Available = First;
-  if (Available < 15) {
-    Status = EmulatorFetchGuestInstruction (gGuestCurrent->OrigRip + Available,
-                                            Bytes + Available, 15 - Available);
-    if (EFI_ERROR (Status)) {
-      // Let the decoder determine the instruction length from bytes on
-      // the first page; if it extends across the faulting boundary the
-      // caller injects the pending guest #PF.
-    } else {
-      Available = 15;
-    }
-  }
-  CopyMem (mInsn, Bytes, sizeof (Bytes));
-
   //
   // Pick the decoder mode from the guest's CS (V32/B1).  Access-rights bit 13
   // is L and bit 14 is D/B (SDM Vol. 3C 24.4.1):
@@ -3169,6 +3172,16 @@ EmulatorEmulate (
   // The middle case used to be decoded as long mode, which turned its
   // absolute [disp32] operands into RIP-relative ones.
   //
+  // V41/G: the instruction FETCH is a linear address, not an offset.  Guest
+  // RIP is CS-relative; only in long mode is CS.base architecturally zero
+  // (and ignored), so a non-flat 16/32-bit CS must have its base added before
+  // the page walk.  The old code fetched from OrigRip directly, so an emulated
+  // instruction behind a segmented CS executed the bytes at the wrong linear
+  // address.  OrigRip itself stays the offset: RIP-relative addressing and the
+  // RIP advance are defined on it.
+  //
+  UINT64  FetchLinear;
+  UINT64  CsBase = 0;
   {
     UINTN  CsAr = 0;
     UINT8  Mode = X86_DECODE_MODE_64;
@@ -3183,7 +3196,44 @@ EmulatorEmulate (
       }
     }
     EmulatorSetDecodeMode (Mode);
+    if ((Mode != X86_DECODE_MODE_64) &&
+        (VmxRead (VMCS_GUEST_CS_BASE, &CsBase) != EFI_SUCCESS)) {
+      //
+      // Without the base the fetch address is not knowable.  Do not guess:
+      // the caller reports the failure instead of executing bytes from the
+      // wrong linear address.
+      //
+      VMX_BENCH_STOP (VmxBenchSlotEmuFetch);
+      return EFI_DEVICE_ERROR;
+    }
   }
+  FetchLinear = CsBase + gGuestCurrent->OrigRip;
+
+  // Fetch through the guest page tables.  First read to the end of the
+  // current page; if the instruction may cross a page, fetch the second
+  // page separately.  Zero padding is safe for the decoder, then the
+  // decoded length is checked against the bytes actually fetched.
+  ZeroMem (Bytes, sizeof (Bytes));
+  First = 0x1000 - (UINTN)(FetchLinear & 0xFFF);
+  if (First > 15) First = 15;
+  Status = EmulatorFetchGuestInstruction (FetchLinear, Bytes, First);
+  if (EFI_ERROR (Status)) {
+    VMX_BENCH_STOP (VmxBenchSlotEmuFetch);
+    return Status;
+  }
+  Available = First;
+  if (Available < 15) {
+    Status = EmulatorFetchGuestInstruction (FetchLinear + Available,
+                                            Bytes + Available, 15 - Available);
+    if (EFI_ERROR (Status)) {
+      // Let the decoder determine the instruction length from bytes on
+      // the first page; if it extends across the faulting boundary the
+      // caller injects the pending guest #PF.
+    } else {
+      Available = 15;
+    }
+  }
+  CopyMem (mInsn, Bytes, sizeof (Bytes));
   VMX_BENCH_STOP (VmxBenchSlotEmuFetch);
 
   VMX_BENCH_START (VmxBenchSlotEmuDecode);

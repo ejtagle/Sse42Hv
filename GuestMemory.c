@@ -52,6 +52,34 @@
 #define PFEC_INSTR   BIT4
 #define GUEST_PAGE_SIZE 0x1000ULL
 
+//
+// A concurrent guest update of a paging-structure entry makes the walk restart
+// from the top: every address and permission decision must come from one
+// consistent set of entries (V41/B).  A guest that rewrites its tables this
+// often is pathological, so the retry budget is small; the fallback walk below
+// still translates correctly but leaves A/D alone rather than mixing entries.
+//
+#define GUEST_WALK_RETRIES  8
+
+//
+// Legacy-PAE CR3: the PDPT base is bits 31:5 of the 32-bit CR3 (SDM Vol. 3A
+// 4.4, "CR3 with PAE paging").  It is NOT page-aligned: a guest may place its
+// 32-byte PDPT at 0x1020, 0x17E0 or 0x1FE0 inside a page.  Masking CR3 with a
+// page-frame mask (bits 51:12) and then ANDing ~0x1F cannot recover bits 11:5;
+// that made every such PDPT resolve to the page base and the walk fault on a
+// valid table (V41/A).
+//
+#define PAE_CR3_PDPT_MASK  0xFFFFFFE0u
+
+//
+// Reserved bits in a legacy-PAE PDPTE (SDM Vol. 3A Table 4-8): bits 2:1 and
+// 8:5 are reserved, and so are bits 63:MAXPHYADDR (which includes the XD bit -
+// a PDPTE has no NX function).  The page-frame check below covers
+// MAXPHYADDR-1:12; this mask covers the flag bytes and 63:MAXPHYADDR.
+//
+#define PDPTE_RESERVED_LOW   0x1E6ULL
+#define PDPTE_RESERVED_HIGH  0xFFFFFFF000000000ULL   // 63:36 on this platform
+
 STATIC
 UINT64
 PhysicalMask (
@@ -82,27 +110,45 @@ ReadEntry (
 STATIC
 EFI_STATUS
 UpdateEntryBits (
-  IN GUEST_PHYSICAL_READ  ReadPhysical,
-  IN GUEST_PHYSICAL_OR64  AtomicOrPhysical64,
-  IN VOID                *Context,
-  IN UINT64               Address,
-  IN OUT UINT64          *Entry,
-  IN UINT64               Bits
+  IN     GUEST_PHYSICAL_READ  ReadPhysical,
+  IN     GUEST_PHYSICAL_OR64  AtomicOrPhysical64,
+  IN     VOID                *Context,
+  IN     UINT64               Address,
+  IN OUT UINT64              *Entry,
+  IN     UINT64               Bits,
+  OUT    BOOLEAN             *Restart
   )
 {
-  EFI_STATUS Status;
+  EFI_STATUS  Status;
+  UINT64      Observed = 0;
+  BOOLEAN     Applied = FALSE;
 
+  *Restart = FALSE;
   if ((*Entry & Bits) == Bits) {
     return EFI_SUCCESS;
   }
-  // Page-table A/D updates must be atomic: another vCPU may concurrently
-  // update the same paging structure. The callback performs an atomic OR
-  // against guest physical memory and then we re-read the resulting entry.
-  Status = AtomicOrPhysical64 (Context, Address, Bits);
+  //
+  // Page-table A/D updates must be atomic AND conditional.  Another vCPU may
+  // replace the entry concurrently; an unconditional OR would then set A/D on
+  // the replacement and, worse, the re-read that used to follow it handed the
+  // replacement's frame back to a walk whose permission decisions came from
+  // the original entry (V41/B).  The callback compares against the validated
+  // value, so a replacement is reported instead of being folded into the walk:
+  // the caller restarts and re-validates everything.
+  //
+  Status = AtomicOrPhysical64 (Context, Address, *Entry, Bits,
+                               &Observed, &Applied);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  return ReadEntry (ReadPhysical, Context, Address, Entry);
+  *Entry = Observed;
+  if (!Applied) {
+    //
+    // The entry changed under us.  Do not use any of its fields: restart.
+    //
+    *Restart = TRUE;
+  }
+  return EFI_SUCCESS;
 }
 
 STATIC
@@ -126,14 +172,20 @@ PageFault (
   would misread that `CR3` as a PML4, which is why fault diagnostics could not
   decode a VM86 instruction.
 
-  A legacy PAE PDPTE is 8 bytes, the table is 32-byte aligned, and bits 2:1
-  are reserved (no R/W or U/S bits there), so permissions come from the PDE
-  and PTE.  PS is valid only in a PDE (2-MiB page).
+  A legacy PAE PDPTE is 8 bytes, the table is 32-byte aligned, and bits 2:1 and
+  8:5 are reserved (no R/W or U/S bits there; A/D/G are not maintained in a
+  PDPTE either), so permissions come from the PDE and PTE.  PS is valid only in
+  a PDE (2-MiB page).  Bits 63:MAXPHYADDR are reserved as well: a PDPTE has no
+  NX function even when EFER.NXE is set (SDM Vol. 3A Table 4-8).  V41/H.
 
   UpdateAd selects whether the walk maintains the hardware A/D bits: TRUE for
   a real translation (the CPU would have set them), FALSE for the write
   preflight in GuestMemoryTransferLinear, which must not leave accessed/dirty
   bits behind when a later page of the same transfer faults.
+
+  Restart is set when a concurrent guest update invalidated an entry the walk
+  had already validated: the caller re-runs the whole walk, so address and
+  permission decisions always come from one consistent entry set (V41/B).
 **/
 STATIC
 EFI_STATUS
@@ -146,7 +198,8 @@ GuestMemoryWalkPae (
   IN  GUEST_PHYSICAL_OR64       AtomicOrPhysical64,
   IN  VOID                     *Context,
   OUT UINT64                   *GuestPhysicalAddress,
-  OUT UINT32                   *PageFaultError
+  OUT UINT32                   *PageFaultError,
+  OUT BOOLEAN                  *Restart
   )
 {
   UINT64 Entry[3];
@@ -167,6 +220,7 @@ GuestMemoryWalkPae (
 
   *PageFaultError = 0;
   *GuestPhysicalAddress = 0;
+  *Restart = FALSE;
 
   IsWrite   = (Access == GuestMemWrite);
   IsExecute = (Access == GuestMemExecute);
@@ -177,7 +231,13 @@ GuestMemoryWalkPae (
 
   PhysicalMaskBits = PhysicalMask (State->PhysicalAddressBits);
 
-  EntryAddress[0] = (State->Cr3 & PhysicalMaskBits & ~0x1FULL) +
+  //
+  // V41/A: the PDPT base is bits 31:5 of the 32-bit CR3 - NOT a page frame.
+  // A guest may (and VM86 thunks do) place the 32-byte table at 0x1020/0x17E0/
+  // 0x1FE0 inside a page; masking with the page-frame mask first threw those
+  // bits away and the final &~0x1F could not recover them.
+  //
+  EntryAddress[0] = (UINT64)((UINT32)State->Cr3 & PAE_CR3_PDPT_MASK) +
                     (((LinearAddress >> 30) & 3) * 8);
   EntryAddress[1] = 0;
   EntryAddress[2] = 0;
@@ -209,11 +269,13 @@ GuestMemoryWalkPae (
 
     if (Level == 0) {
       //
-      // Legacy PAE PDPTE: PS and bits 2:1 are reserved.  The CPU sets A
-      // (bit 5) by itself, so a VM86 table the CPU has already walked must not
-      // be rejected for it.
+      // Legacy PAE PDPTE, SDM Vol. 3A Table 4-8: bits 2:1 and 8:5 are reserved
+      // (this covers PS, A, D and G - a PDPTE maintains none of them), and
+      // bits 63:MAXPHYADDR are reserved, including the XD bit.  The old check
+      // accepted bit 5 (A) and bit 63 with EFER.NXE=1, so a present PDPTE that
+      // hardware rejects was walked as if valid (V41/H).
       //
-      if ((Entry[Level] & PTE_PS) != 0 || (Entry[Level] & (BIT1 | BIT2)) != 0) {
+      if ((Entry[Level] & (PDPTE_RESERVED_LOW | PDPTE_RESERVED_HIGH)) != 0) {
         return PageFault (Pf | PFEC_PRESENT | PFEC_RSVD, PageFaultError);
       }
     } else {
@@ -251,9 +313,13 @@ GuestMemoryWalkPae (
     //
     if (Level != 0 && UpdateAd) {
       Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
-                                EntryAddress[Level], &Entry[Level], PTE_A);
+                                EntryAddress[Level], &Entry[Level], PTE_A,
+                                Restart);
       if (EFI_ERROR (Status)) {
         return Status;
+      }
+      if (*Restart) {
+        return EFI_SUCCESS;         // the entry was replaced: re-walk
       }
     }
 
@@ -285,9 +351,12 @@ Leaf:
   if (UpdateAd) {
     Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
                               LeafAddress, &Entry[Level],
-                              PTE_A | (IsWrite ? PTE_D : 0));
+                              PTE_A | (IsWrite ? PTE_D : 0), Restart);
     if (EFI_ERROR (Status)) {
       return Status;
+    }
+    if (*Restart) {
+      return EFI_SUCCESS;           // the leaf was replaced: re-walk
     }
   }
   *GuestPhysicalAddress = (Entry[Level] & PhysicalMaskBits & ~(PageSize - 1)) |
@@ -297,7 +366,7 @@ Leaf:
 
 STATIC
 EFI_STATUS
-GuestMemoryWalk4LevelEx (
+GuestMemoryWalkOnce (
   IN  CONST GUEST_PAGING_STATE *State,
   IN  UINT64                    LinearAddress,
   IN  GUEST_MEMORY_ACCESS       Access,
@@ -306,7 +375,8 @@ GuestMemoryWalk4LevelEx (
   IN  GUEST_PHYSICAL_OR64       AtomicOrPhysical64,
   IN  VOID                     *Context,
   OUT UINT64                   *GuestPhysicalAddress,
-  OUT UINT32                   *PageFaultError
+  OUT UINT32                   *PageFaultError,
+  OUT BOOLEAN                  *Restart
   )
 {
   UINT64 Entry[4];
@@ -326,12 +396,13 @@ GuestMemoryWalk4LevelEx (
   EFI_STATUS Status;
 
   if (State == NULL || ReadPhysical == NULL || AtomicOrPhysical64 == NULL ||
-      GuestPhysicalAddress == NULL || PageFaultError == NULL ||
+      GuestPhysicalAddress == NULL || PageFaultError == NULL || Restart == NULL ||
       Access > GuestMemExecute) {
     return EFI_INVALID_PARAMETER;
   }
   *PageFaultError = 0;
   *GuestPhysicalAddress = 0;
+  *Restart = FALSE;
 
   IsWrite = (Access == GuestMemWrite);
   IsExecute = (Access == GuestMemExecute);
@@ -349,7 +420,7 @@ GuestMemoryWalk4LevelEx (
     if ((State->Cr4 & CR4_PAE) != 0) {
       return GuestMemoryWalkPae (State, LinearAddress, Access, UpdateAd,
                                  ReadPhysical, AtomicOrPhysical64, Context,
-                                 GuestPhysicalAddress, PageFaultError);
+                                 GuestPhysicalAddress, PageFaultError, Restart);
     }
     return EFI_UNSUPPORTED;
   }
@@ -431,9 +502,13 @@ GuestMemoryWalk4LevelEx (
     //
     if (UpdateAd) {
       Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
-                                EntryAddress[Level], &Entry[Level], PTE_A);
+                                EntryAddress[Level], &Entry[Level], PTE_A,
+                                Restart);
       if (EFI_ERROR (Status)) {
         return Status;
+      }
+      if (*Restart) {
+        return EFI_SUCCESS;         // the entry was replaced: re-walk
       }
     }
 
@@ -466,14 +541,66 @@ Leaf:
   if (UpdateAd) {
     Status = UpdateEntryBits (ReadPhysical, AtomicOrPhysical64, Context,
                               LeafAddress, &Entry[Level],
-                              PTE_A | (IsWrite ? PTE_D : 0));
+                              PTE_A | (IsWrite ? PTE_D : 0), Restart);
     if (EFI_ERROR (Status)) {
       return Status;
+    }
+    if (*Restart) {
+      return EFI_SUCCESS;           // the leaf was replaced: re-walk
     }
   }
   *GuestPhysicalAddress = (Entry[Level] & PhysicalMaskBits & ~(PageSize - 1)) |
                           (LinearAddress & (PageSize - 1));
   return EFI_SUCCESS;
+}
+
+/**
+  Architectural retry wrapper: run the walk against one consistent set of
+  paging-structure entries.  A concurrent guest update detected by the A/D
+  compare-and-exchange makes the walk restart from CR3; only after the retry
+  budget is exhausted does the last attempt run without A/D writes (the
+  translation is still validated from fresh entries, it just does not claim
+  the access).  V41/B.
+**/
+STATIC
+EFI_STATUS
+GuestMemoryWalk4LevelEx (
+  IN  CONST GUEST_PAGING_STATE *State,
+  IN  UINT64                    LinearAddress,
+  IN  GUEST_MEMORY_ACCESS       Access,
+  IN  BOOLEAN                   UpdateAd,
+  IN  GUEST_PHYSICAL_READ       ReadPhysical,
+  IN  GUEST_PHYSICAL_OR64       AtomicOrPhysical64,
+  IN  VOID                     *Context,
+  OUT UINT64                   *GuestPhysicalAddress,
+  OUT UINT32                   *PageFaultError
+  )
+{
+  UINTN       Attempt;
+  BOOLEAN     Restart;
+  EFI_STATUS  Status;
+
+  for (Attempt = 0; Attempt < GUEST_WALK_RETRIES; Attempt++) {
+    Restart = FALSE;
+    Status = GuestMemoryWalkOnce (State, LinearAddress, Access, UpdateAd,
+               ReadPhysical, AtomicOrPhysical64, Context,
+               GuestPhysicalAddress, PageFaultError, &Restart);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+    if (!Restart) {
+      return EFI_SUCCESS;
+    }
+  }
+  //
+  // A guest that rewrites the entry under every attempt cannot be given a
+  // consistent A/D update.  Translate from fresh entries without claiming the
+  // access rather than spinning forever in VMX root.
+  //
+  Restart = FALSE;
+  return GuestMemoryWalkOnce (State, LinearAddress, Access, FALSE,
+           ReadPhysical, AtomicOrPhysical64, Context,
+           GuestPhysicalAddress, PageFaultError, &Restart);
 }
 
 /**

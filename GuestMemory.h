@@ -47,12 +47,36 @@ EFI_STATUS
   IN  UINTN   Length
   );
 
+/**
+  Atomically OR bits into one guest paging-structure entry, but ONLY if the
+  entry still holds the value the walker validated.
+
+  Compare-and-exchange, not a blind read-modify-write: another vCPU can replace
+  the entry (a different frame, different permissions, P=0) between the walker's
+  read and its A/D update.  A blind `*p |= Bits` followed by a re-read mixes the
+  freshly validated permissions with the replacement's frame - the walker then
+  returns an address the guest never authorised (V41/B).
+
+  @param[in]  Context          Caller context.
+  @param[in]  PhysicalAddress  8-byte-aligned guest physical address.
+  @param[in]  Expected         The exact entry value the walker validated.
+  @param[in]  Bits             A/D bits to OR into it.
+  @param[out] Observed         Entry value after the attempt: Expected|Bits when
+                               Applied, otherwise the concurrent replacement.
+  @param[out] Applied          TRUE when the OR was performed.
+
+  @retval EFI_SUCCESS          The attempt completed; see Applied.
+  @retval EFI_INVALID_PARAMETER Address not 8-byte aligned or outside RAM.
+**/
 typedef
 EFI_STATUS
 (EFIAPI *GUEST_PHYSICAL_OR64)(
-  IN  VOID   *Context,
-  IN  UINT64  PhysicalAddress,
-  IN  UINT64  Bits
+  IN  VOID     *Context,
+  IN  UINT64    PhysicalAddress,
+  IN  UINT64    Expected,
+  IN  UINT64    Bits,
+  OUT UINT64   *Observed,
+  OUT BOOLEAN  *Applied
   );
 
 /**

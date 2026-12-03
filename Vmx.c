@@ -2144,6 +2144,30 @@ VmxEferFallbackSelfTest (
 }
 
 /**
+  Refresh the VM-entry MSR-load list entry for IA32_CR_PAT from the guest
+  shadow.  Called whenever the guest writes PAT (Msr.c) and at setup.
+
+  V41/P2: PAT used to be shadowed and NEVER applied, so a guest's PAT indices
+  4..7 (and Windows' index 1 = write-combining) silently resolved through the
+  HOST PAT - index 1 there is write-through, so WC mappings behaved as WT and
+  cached reads of non-snooped device memory could go stale.  The value is now
+  loaded by the processor itself at VM entry and the host's value restored at
+  VM exit, which is the architectural mechanism and costs no per-exit software.
+**/
+VOID
+VmxRefreshPatMsrList (
+  IN VMX_CPU_CONTEXT  *Ctx
+  )
+{
+  if ((Ctx == NULL) || (Ctx->MsrEntryLoad == NULL)) {
+    return;
+  }
+  Ctx->MsrEntryLoad[SSE42HV_VMX_MSR_LIST_PAT].MsrIndex  = SSE42HV_MSR_IA32_CR_PAT;
+  Ctx->MsrEntryLoad[SSE42HV_VMX_MSR_LIST_PAT].Reserved  = 0;
+  Ctx->MsrEntryLoad[SSE42HV_VMX_MSR_LIST_PAT].MsrValue  = Ctx->GuestPat;
+}
+
+/**
   Refresh the VM-entry MSR-load list entry for EFER from the current shadow.
 
   Needed whenever Ctx->ShadowPaging flips: the value to load changes even when
@@ -2157,9 +2181,9 @@ VmxRefreshEferMsrList (
   if ((Ctx == NULL) || (Ctx->MsrEntryLoad == NULL)) {
     return;
   }
-  Ctx->MsrEntryLoad[0].MsrIndex = (UINT32)MSR_IA32_EFER;
-  Ctx->MsrEntryLoad[0].Reserved = 0;
-  Ctx->MsrEntryLoad[0].MsrValue  = VmxEferForMsrLoad (Ctx);
+  Ctx->MsrEntryLoad[SSE42HV_VMX_MSR_LIST_EFER].MsrIndex = (UINT32)MSR_IA32_EFER;
+  Ctx->MsrEntryLoad[SSE42HV_VMX_MSR_LIST_EFER].Reserved = 0;
+  Ctx->MsrEntryLoad[SSE42HV_VMX_MSR_LIST_EFER].MsrValue  = VmxEferForMsrLoad (Ctx);
 }
 
 /**
@@ -2330,18 +2354,40 @@ VmxEnableEferMsrLists (
   )
 {
   UINT64  HostEfer;
+  UINT64  HostPat;
 
   if (Ctx == NULL || Ctx->MsrEntryLoad == NULL || Ctx->MsrExitLoad == NULL) {
     return;
   }
 
   HostEfer = AsmReadMsr64 (MSR_IA32_EFER);
+  HostPat  = AsmReadMsr64 (SSE42HV_MSR_IA32_CR_PAT);
 
   VmxRefreshEferMsrList (Ctx);
+  VmxRefreshPatMsrList (Ctx);
 
-  Ctx->MsrExitLoad[0].MsrIndex = (UINT32)MSR_IA32_EFER;
-  Ctx->MsrExitLoad[0].Reserved = 0;
-  Ctx->MsrExitLoad[0].MsrValue = HostEfer;
+  Ctx->MsrExitLoad[SSE42HV_VMX_MSR_LIST_EFER].MsrIndex = (UINT32)MSR_IA32_EFER;
+  Ctx->MsrExitLoad[SSE42HV_VMX_MSR_LIST_EFER].Reserved = 0;
+  Ctx->MsrExitLoad[SSE42HV_VMX_MSR_LIST_EFER].MsrValue = HostEfer;
+
+  //
+  // Restore the host's PAT after every exit: root-mode page tables (and the
+  // guest page-table walker) resolve their memory types with it, and a guest
+  // is free to program PAT[1] = WC / PAT[4..7] for its own mappings.
+  //
+  Ctx->MsrExitLoad[SSE42HV_VMX_MSR_LIST_PAT].MsrIndex = SSE42HV_MSR_IA32_CR_PAT;
+  Ctx->MsrExitLoad[SSE42HV_VMX_MSR_LIST_PAT].Reserved = 0;
+  Ctx->MsrExitLoad[SSE42HV_VMX_MSR_LIST_PAT].MsrValue = HostPat;
+
+  if (Ctx->GuestPat == 0) {
+    //
+    // A context created before the shadow was seeded (or a guest that never
+    // wrote PAT) keeps the host value, which is the architectural reset
+    // configuration.
+    //
+    Ctx->GuestPat = HostPat;
+    VmxRefreshPatMsrList (Ctx);
+  }
 
   //
   // V32/C2.4: VMCS address fields hold PHYSICAL addresses.  DXE identity-maps
@@ -2353,14 +2399,15 @@ VmxEnableEferMsrLists (
             (UINTN)VmxHostVaToPa (Ctx->MsrEntryLoad));
   VmxWrite (VMCS_ADDR_EXIT_MSR_LOAD,
             (UINTN)VmxHostVaToPa (Ctx->MsrExitLoad));
-  VmxWrite (VMCS_CTRL_ENTRY_MSR_LOAD_COUNT, 1);
-  VmxWrite (VMCS_CTRL_EXIT_MSR_LOAD_COUNT,  1);
+  VmxWrite (VMCS_CTRL_ENTRY_MSR_LOAD_COUNT, SSE42HV_VMX_MSR_LIST_COUNT);
+  VmxWrite (VMCS_CTRL_EXIT_MSR_LOAD_COUNT,  SSE42HV_VMX_MSR_LIST_COUNT);
   VmxWrite (VMCS_CTRL_EXIT_MSR_STORE_COUNT, 0);
-  Ctx->MsrListCount = 1;
+  Ctx->MsrListCount = SSE42HV_VMX_MSR_LIST_COUNT;
 
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] VMX: EFER via MSR-load lists (guest=0x%lx host=0x%lx)\n",
-          Ctx->GuestEfer, HostEfer));
+          "[Sse42Hv] VMX: EFER+PAT via MSR-load lists (guest EFER=0x%lx "
+          "PAT=0x%lx, host EFER=0x%lx PAT=0x%lx)\n",
+          Ctx->GuestEfer, Ctx->GuestPat, HostEfer, HostPat));
 }
 
 EFI_STATUS

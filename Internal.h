@@ -1043,6 +1043,23 @@ VmxEnableEferMsrLists (
   IN VMX_CPU_CONTEXT  *Ctx
   );
 
+//
+// V41/P2: IA32_CR_PAT rides the same VM-entry/VM-exit MSR-load lists as EFER.
+// The guest's PAT shadow is loaded at VM entry and the host's PAT is restored
+// at VM exit, so guest PAT indices 4..7 (and index 1 on Windows, which
+// programs WC there) really take effect for guest accesses while root mode
+// keeps its own memory types.  List layout: [0] EFER, [1] PAT.
+//
+#define SSE42HV_VMX_MSR_LIST_EFER  0
+#define SSE42HV_VMX_MSR_LIST_PAT   1
+#define SSE42HV_VMX_MSR_LIST_COUNT 2
+#define SSE42HV_MSR_IA32_CR_PAT    0x00000277u
+
+VOID
+VmxRefreshPatMsrList (
+  IN VMX_CPU_CONTEXT  *Ctx
+  );
+
 /**
   Arm or disarm the external-interrupt VM-exit path for the CURRENT CPU's
   loaded VMCS (V32).
@@ -1511,7 +1528,7 @@ VmxHostCopyOf (
 //
 EFI_STATUS EFIAPI VmxHostReadGuestPhysical (IN VOID *Context, IN UINT64 PhysicalAddress, OUT VOID *Buffer, IN UINTN Length);
 EFI_STATUS EFIAPI VmxHostWriteGuestPhysical (IN VOID *Context, IN UINT64 PhysicalAddress, IN CONST VOID *Buffer, IN UINTN Length);
-EFI_STATUS EFIAPI VmxHostAtomicOrGuestPhysical64 (IN VOID *Context, IN UINT64 PhysicalAddress, IN UINT64 Bits);
+EFI_STATUS EFIAPI VmxHostAtomicOrGuestPhysical64 (IN VOID *Context, IN UINT64 PhysicalAddress, IN UINT64 Expected, IN UINT64 Bits, OUT UINT64 *Observed, OUT BOOLEAN *Applied);
 
 VOID *
 VmxHostAllocAlignedRuntimePages (

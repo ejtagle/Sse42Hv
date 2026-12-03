@@ -308,6 +308,41 @@ CpuidClampMaxPhyaddr (
 }
 
 //
+// Number of APIC-ID bits that select a core inside one package: the shift that
+// turns a linear x2APIC ID into the package ID.  With one thread per core and
+// all cores in a single package, that is ceil(log2(Cpus)): 0 for one CPU, 1 for
+// two, 2 for three or four (V41/F).  It must NOT be 0 for a multi-core package:
+// that claims every core is its own package, and the old code's hard-coded 4
+// claimed 16 cores per package while only publishing linear IDs 0..N-1.  Both
+// were wrong.
+//
+STATIC
+UINT32
+CpuidCoreShift (
+  IN UINT32  Cpus
+  )
+{
+  UINT32  Shift;
+
+  if (Cpus <= 1) {
+    return 0;
+  }
+  Shift = 0;
+  while (((UINT32)1 << Shift) < Cpus) {
+    Shift++;
+  }
+  return Shift;
+}
+
+UINT32
+CpuidTopologyCoreShift (
+  IN UINT32  Cpus
+  )
+{
+  return CpuidCoreShift (Cpus);
+}
+
+//
 // PUBLIC API.
 //
 EFI_STATUS
@@ -372,6 +407,18 @@ CpuidHandle (
       // what every production hypervisor does for non-nested guests.
       //
       Ecx &= ~CPUID_FEATURE_VMX;
+      //
+      // Topology must be one model across every leaf (V41/F).  Leaf 1 EBX
+      // reports the initial APIC ID in bits 31:24 and the maximum number of
+      // addressable logical processors in one package in bits 23:16; both used
+      // to be passed through from the host, so a 2-CPU guest could see the
+      // host's package size or an APIC ID that disagreed with the MADT, with
+      // leaf 0BH and the type-0/type-9 MADT entries.  Derive them from the
+      // same per-CPU source the topology leaf uses.
+      //
+      Ebx = (Ebx & ~0xFF00FF00u) |
+            ((ApicCpuApicId (VmxGetCurrentCpuIndex ()) & 0xFFu) << 24) |
+            ((CpuidPresentCpuCount () & 0xFFu) << 16);
       //
       // V31 (C-4): SSE4.1 is a separate promise from SSE4.2.  It used to be
       // advertised while the emulator implemented only a few of its opcodes,
@@ -494,6 +541,37 @@ CpuidHandle (
       Ecx |= CPUID_FEATURE_HYPERVISOR;
       break;
 
+    case 0x4: {
+      //
+      // Deterministic cache parameters (SDM Vol. 2A, leaf 04H).  Its topology
+      // fields must agree with leaf 1/0BH or an OS builds two different views
+      // of the same package (V41/F):
+      //   EAX[31:26] = maximum addressable core IDs in the package - 1
+      //   EAX[25:14] = maximum addressable logical processors sharing the
+      //                cache - 1 (no SMT here, so a per-core cache is shared
+      //                by one logical processor: 0)
+      //   EDX        = initial APIC ID of the executing CPU
+      // The cache geometry itself (size/associativity/type/level) is left as
+      // the host reports it: it is a property of the cache, not the topology.
+      //
+      UINT32  HostMax;
+      AsmCpuid (0, &HostMax, NULL, NULL, NULL);
+      if (HostMax >= 4) {
+        if (SubLeaf == 0) {
+          Eax &= ~0x03FFC000u;                       // 25:14 = 0
+          Eax = (Eax & ~0xFC000000u) |
+                (((CpuidPresentCpuCount () - 1) & 0x3F) << 26);
+        }
+        Edx = ApicCpuApicId (VmxGetCurrentCpuIndex ());
+      } else {
+        Eax = 0;
+        Ebx = 0;
+        Ecx = 0;
+        Edx = 0;
+      }
+      break;
+    }
+
     case 0x6:
       //
       // Thermal / power-management leaf.  This one is passed through from the
@@ -526,18 +604,17 @@ CpuidHandle (
       // after the handoff and before any console or debugger exists.
       //
       // Two levels, one package, LINEAR APIC IDs:
-      //   sub-leaf 0 (SMT)  : 1 logical processor, shift 0
-      //   sub-leaf 1 (Core) : all vCPUs of the platform, shift 0
+      //   sub-leaf 0 (SMT)  : 1 logical processor per core, shift 0
+      //   sub-leaf 1 (Core) : all vCPUs of the platform, shift ceil(log2(Cpus))
       //   sub-leaf >= 2     : level type 0, EBX 0 - terminates the walk
       //
-      // V31 (H-5): sub-leaf 1 used to report EAX=4, i.e. "APIC ID bits 4+
-      // select the core", while the IDs this platform publishes are linear
-      // 0/1/...  With EAX=4 an ID of 1 resolves to *thread 1 of core 0*, which
-      // contradicts EBX=1 at the SMT level and the "one thread per core"
-      // MADT/APIC-ID model - hal.dll's HalpQueryProcessorTopology then sees a
-      // topology that cannot exist on this platform.  The shift must be 0 at
-      // BOTH levels, because the core ID *is* the APIC ID here (one thread per
-      // core, no SMT): x2APIC_ID = (thread << 0) | (core << 0).
+      // V31 (H-5) correctly removed the hard-coded shift 4, but replaced it
+      // with 0 at BOTH levels and a comment claiming that was right.  It is
+      // not: at the core level EAX is the number of APIC-ID bits that select a
+      // core, i.e. the shift that yields the next-level (package) ID.  With
+      // two dense cores in one package that shift is 1; with four it is 2.
+      // Zero makes every core its own package, which contradicts EBX=Cpus and
+      // the single-package MADT (V41/F).
       //
       // EDX is the x2APIC ID of the CPU executing the CPUID, from the same
       // per-vCPU source as MSR 0x802 (ApicCpuApicId): hal.dll matches those
@@ -545,9 +622,11 @@ CpuidHandle (
       //
       UINT32  ApicId;
       UINT32  Cpus;
+      UINT32  CoreShift;
 
-      ApicId = ApicCpuApicId (VmxGetCurrentCpuIndex ());
-      Cpus   = CpuidPresentCpuCount ();
+      ApicId    = ApicCpuApicId (VmxGetCurrentCpuIndex ());
+      Cpus      = CpuidPresentCpuCount ();
+      CoreShift = CpuidCoreShift (Cpus);
       Eax    = 0;
       Ebx    = 0;
       Ecx    = SubLeaf;
@@ -557,7 +636,7 @@ CpuidHandle (
         Ebx = 1;                    // one logical processor per core
         Ecx = (1u << 8) | 0;        // level type 1 (SMT), level number 0
       } else if (SubLeaf == 1) {
-        Eax = 0;                    // Core: core ID == APIC ID (shift 0)
+        Eax = CoreShift;            // bits that select a core in the package
         Ebx = Cpus;                 // one package holds every vCPU
         Ecx = (2u << 8) | 1;        // level type 2 (Core), level number 1
       } else {

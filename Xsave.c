@@ -98,6 +98,80 @@
 //
 STATIC UINT64  mGuestXcr0PerCpu[SSE42HV_MAX_VCPU];
 
+//
+// Test hook (V41/D): record every XSAVE-area offset the emulation reads or
+// writes.  The architectural access set *is* the contract that XSAVE/XRSTOR
+// with RFBM = 0 must not touch the legacy region, and a boot KAT can observe
+// it directly instead of relying on a rig with a PROT_NONE page (which a DXE
+// driver cannot create without editing the live firmware page tables).
+//
+#define XSAVE_ACCESS_READ   0x01u
+#define XSAVE_ACCESS_WRITE  0x02u
+STATIC BOOLEAN  mXsaveAccessLog;
+STATIC UINT8    mXsaveAccess[XSAVE_TOTAL_SIZE];
+
+VOID
+XsaveTestAccessLogReset (
+  VOID
+  )
+{
+  ZeroMem (mXsaveAccess, sizeof (mXsaveAccess));
+  mXsaveAccessLog = TRUE;
+}
+
+VOID
+XsaveTestAccessLogStop (
+  VOID
+  )
+{
+  mXsaveAccessLog = FALSE;
+}
+
+UINT8
+XsaveTestAccessLogGet (
+  IN UINTN  Offset
+  )
+{
+  if (Offset >= XSAVE_TOTAL_SIZE) {
+    return 0;
+  }
+  return mXsaveAccess[Offset];
+}
+
+STATIC
+EFI_STATUS
+XsaveGuestRead (
+  IN  UINT64  Base,
+  IN  UINTN   Offset,
+  OUT VOID   *Buffer,
+  IN  UINTN   Length
+  )
+{
+  if (mXsaveAccessLog) {
+    for (UINTN i = 0; i < Length && (Offset + i) < XSAVE_TOTAL_SIZE; i++) {
+      mXsaveAccess[Offset + i] |= XSAVE_ACCESS_READ;
+    }
+  }
+  return EmulatorReadGuestMemory (Base + Offset, Buffer, Length);
+}
+
+STATIC
+EFI_STATUS
+XsaveGuestWrite (
+  IN UINT64  Base,
+  IN UINTN   Offset,
+  IN CONST VOID  *Buffer,
+  IN UINTN   Length
+  )
+{
+  if (mXsaveAccessLog) {
+    for (UINTN i = 0; i < Length && (Offset + i) < XSAVE_TOTAL_SIZE; i++) {
+      mXsaveAccess[Offset + i] |= XSAVE_ACCESS_WRITE;
+    }
+  }
+  return EmulatorWriteGuestMemory (Base + Offset, Buffer, Length);
+}
+
 STATIC
 UINTN
 XsaveCurrentCpuIndex (
@@ -205,41 +279,37 @@ STATIC
 IA32_FX_BUFFER  mGuestFxAreaPerCpu[SSE42HV_MAX_VCPU] __attribute__((aligned (16)));
 
 /**
-  TRUE when the current guest is running in 64-bit mode (CS.L=1) - V32/B4.
+  TRUE when the current guest instruction is executing in 64-bit mode (CS.L=1).
 
-  The FXSAVE area has two layouts.  FXSAVE64 (64-bit mode) stores a 64-bit
-  FIP/FDP and all sixteen XMM registers (XMM8..XMM15 live at 0xA0+8*16 =
-  0x120..0x19F).  The legacy 32-bit layout stores a 32-bit FIP/FDP and only
-  XMM0..XMM7 (0x120..0x19F is reserved).  XSAVE/XRSTOR executed by a 32-bit
-  compatibility-mode guest use the 32-bit layout, and an XSAVE64 (64-bit) area
-  must not be produced for it, nor may the reserved XMM8..XMM15 bytes be read
-  back.
+  This is ONE of the two independent layout decisions:
 
-  Outside VMX (the KAT harness, pre-launch) the driver itself is 64-bit, so
-  the 64-bit layout is the right answer.
+    * XMM8..XMM15 (legacy-region bytes 0x120..0x19F) exist only in 64-bit mode.
+      SDM Vol. 1 13.4.1: "Bytes 415:288 are used for the registers XMM8-XMM15.
+      These fields are used only in 64-bit mode. Executions of XSAVE and
+      XSAVEOPT outside 64-bit mode do not write to these bytes; executions of
+      XRSTOR outside 64-bit mode do not read these bytes and do not update
+      XMM8-XMM15."
+    * The x87 pointer format (32-bit FIP/FCS/FDP/FDS vs 64-bit FIP/FDP) follows
+      the instruction's REX.W prefix - "Like FXRSTOR and FXSAVE, the memory
+      format used for x87 state depends on a REX.W prefix" (XSAVE/XRSTOR
+      instruction pages, Vol. 2A).  That decision is made by the caller and is
+      deliberately NOT derived from this function: XSAVE64 is only encodable in
+      64-bit mode, but plain XSAVE in 64-bit mode produces the 32-bit x87
+      layout while still saving XMM8..XMM15.  Coupling the two (the old code
+      did) got both cases wrong.  V41/C.
+
+  The mode comes from the decoder, which EmulatorEmulate sets from the guest's
+  CS access rights before every instruction.  Before the first instruction (the
+  KAT harness, DXE self-test) the mode defaults to 64-bit, which is what the
+  driver itself runs in.
 **/
 STATIC
 BOOLEAN
-XsaveGuestIs64BitMode (
+XsaveGuestIn64BitMode (
   VOID
   )
 {
-  UINTN   CpuIndex;
-  UINTN   CsAr = 0;
-
-  CpuIndex = VmxGetCurrentCpuIndex ();
-  if ((CpuIndex >= SSE42HV_MAX_VCPU) || !gVmxContext[CpuIndex].VmxOn) {
-    return TRUE;
-  }
-  if (EFI_ERROR (VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr))) {
-    //
-    // Unknown is not a reason to pick the narrow layout: the 64-bit layout is
-    // a superset (its extra bytes are the guest's own XMM8..XMM15), whereas
-    // choosing 32-bit for a 64-bit guest would drop that state.
-    //
-    return TRUE;
-  }
-  return (BOOLEAN)((CsAr & BIT13) != 0);
+  return (BOOLEAN)(EmulatorGetDecodeMode () == X86_DECODE_MODE_64);
 }
 
 
@@ -545,24 +615,31 @@ XsaveXsetbv (
 // host into a scratch buffer, then copying the XMM0..XMM15 fields
 // over the FXSAVE result.
 //
-// V32/B4: FXSAVE64 (not EDK II's legacy 32-bit AsmFxSave) is required for the
-// 64-bit layout the loader uses: with `fxsave` the 64-bit FIP/FDP were
-// truncated and the XMM8..XMM15 window (0x120..0x19F) held stale bytes.  For
-// a guest actually running in 32-bit compatibility mode the architectural
-// layout is the 32-bit one, so the image is converted back: FIP/FDP become
-// 32-bit at 0x08/0x0C, 0x10..0x17 are reserved zero, and XMM8..XMM15 are
-// zeroed instead of filled.
+// V32/B4: FXSAVE64 (not EDK II's legacy 32-bit AsmFxSave) captures the full
+// 64-bit FIP/FDP and XMM8..XMM15.
+//
+// V41/C: two independent conversions from that 64-bit image:
+//   * the x87 pointer format follows the instruction's REX.W (RexW parameter):
+//     32-bit form -> FIP at 0x08, FCS at 0x0C, FDP at 0x10, FDS at 0x14;
+//     64-bit form -> FIP at 0x08 (64-bit), FDP at 0x10 (64-bit).
+//     The old conversion wrote FDP to 0x0C (over FCS) and left 0x10 zero - the
+//     audit's witness: FDP low dword 0x55667788 appeared at 0x0C.
+//   * XMM8..XMM15 are written only in 64-bit mode.  They are not zeroed
+//     either: outside 64-bit mode XSAVE simply does not write those bytes.
 //
 STATIC
 VOID
 XsaveBuildLegacy (
-  UINT8  *Dest     // 512 bytes
+  OUT UINT8    *Dest,     // 512 bytes
+  IN  BOOLEAN   RexW
   )
 {
   UINT8    Xmm[16];
-  UINT32   Fip;
-  UINT32   Fdp;
-  BOOLEAN  Guest64 = XsaveGuestIs64BitMode ();
+  UINT64   Fip64;
+  UINT64   Fdp64;
+  UINT32   Fip32;
+  UINT32   Fdp32;
+  BOOLEAN  Guest64 = XsaveGuestIn64BitMode ();
 
   //
   // Issue FXSAVE64 against the live FPU.  Per the state model above, the live
@@ -579,18 +656,23 @@ XsaveBuildLegacy (
   //
   CopyMem (Dest, &mFxArea, XSAVE_LEGACY_SIZE);
 
-  if (!Guest64) {
+  if (!RexW) {
     //
-    // FXSAVE64 lays FIP out as 8 bytes at 0x08 and FDP as 8 bytes at 0x10; the
-    // 32-bit layout wants FIP at 0x08 and FDP at 0x0C, both 32-bit, with
-    // 0x10..0x17 reserved.  Copying the 64-bit halves through would put the
-    // upper FDP dword where a 32-bit guest expects reserved bytes.
+    // 32-bit x87 layout (REX.W = 0): FIP at 0x08, FCS at 0x0C, FDP at 0x10,
+    // FDS at 0x14 - all 32-bit.  FXSAVE64 produced FIP (8 bytes) at 0x08 and
+    // FDP (8 bytes) at 0x10, so the low dwords move down and the selector
+    // slots are zero: the 64-bit image does not carry FCS/FDS, and the
+    // architecture allows software to see 0 there (the FCS/FDS fields are
+    // deprecated and saved as 0 when CPUID.7:EBX[13]=1; our hosts do not
+    // restore the selectors either).
     //
-    CopyMem (&Fip, Dest + 0x08, sizeof (Fip));
-    CopyMem (&Fdp, Dest + 0x10, sizeof (Fdp));
-    ZeroMem (Dest + 0x08, 0x10);
-    CopyMem (Dest + 0x08, &Fip, sizeof (Fip));
-    CopyMem (Dest + 0x0C, &Fdp, sizeof (Fdp));
+    CopyMem (&Fip64, Dest + 0x08, sizeof (Fip64));
+    CopyMem (&Fdp64, Dest + 0x10, sizeof (Fdp64));
+    Fip32 = (UINT32)Fip64;
+    Fdp32 = (UINT32)Fdp64;
+    ZeroMem (Dest + 0x08, 0x10);                  // FIP, FCS, FDP, FDS
+    CopyMem (Dest + 0x08, &Fip32, sizeof (Fip32));
+    CopyMem (Dest + 0x10, &Fdp32, sizeof (Fdp32));
   }
 
   //
@@ -598,10 +680,9 @@ XsaveBuildLegacy (
   // live XMM values, but the authoritative copy is gGuestCurrent->Xmm[] (the
   // emulator may have modified XMM0 via PCMPESTRI etc. before this XSAVE).
   //
-  // FXSAVE64 legacy layout: the XMM register bank begins at byte offset 0x0A0
-  // (ST0..ST7 occupy 0x020..0x09F) and XMM0..XMM15 occupy 0x0A0..0x19F.  In
-  // the 32-bit layout only XMM0..XMM7 (0x0A0..0x11F) exist and 0x120..0x19F
-  // is reserved, so that window is zeroed rather than filled.
+  // XMM0..XMM7 occupy 0x0A0..0x11F in both layouts.  XMM8..XMM15
+  // (0x120..0x19F) exist only in 64-bit mode and are left untouched outside
+  // it - XSAVE there does not write those bytes at all (SDM Vol. 1 13.4.1).
   //
   for (UINTN i = 0; i < XMM_COUNT; i++) {
     if (!Guest64 && (i >= 8)) {
@@ -609,9 +690,6 @@ XsaveBuildLegacy (
     }
     X86GetXmm ((UINT8)i, Xmm);
     CopyMem (Dest + 0x0A0 + i * 16, Xmm, 16);
-  }
-  if (!Guest64) {
-    ZeroMem (Dest + 0x0A0 + 8 * 16, 8 * 16);      // reserved XMM8..XMM15
   }
 }
 
@@ -622,19 +700,18 @@ XsaveBuildLegacy (
 // guest's buffer may not be 16-byte aligned), then re-read XMM0..15
 // from it into gGuestCurrent->Xmm[].
 //
-// V32/B4: the image layout follows the GUEST's mode.  A 32-bit
-// compatibility-mode guest's area holds a 32-bit FIP/FDP and only XMM0..XMM7;
-// its reserved XMM8..XMM15 window must not be read back into the live 64-bit
-// registers (that was the "XSAVE64 areas written in the wrong format" half of
-// the audit finding: the emulator was consuming/producing 64-bit images for a
-// 32-bit guest).
+// V41/C: the two layout decisions are independent.  The x87 pointer format
+// follows the instruction's REX.W (RexW): the 32-bit form has FIP at 0x08,
+// FCS at 0x0C, FDP at 0x10, FDS at 0x14; the 64-bit form has FIP/FDP at
+// 0x08/0x10.  XMM8..XMM15 are read back only in 64-bit mode, where they exist.
 //
 STATIC
 VOID
 XsaveApplyLegacy (
   CONST UINT8  *Src,
   UINT64        RestoreMask,
-  UINT64        XstateBv
+  UINT64        XstateBv,
+  BOOLEAN       RexW
   )
 {
   UINT8    *Current;
@@ -643,7 +720,7 @@ XsaveApplyLegacy (
   UINTN     i;
   UINT32    Fip;
   UINT32    Fdp;
-  BOOLEAN   Guest64 = XsaveGuestIs64BitMode ();
+  BOOLEAN   Guest64 = XsaveGuestIn64BitMode ();
 
   // Begin with the current live hardware state so unrequested XSAVE
   // components remain untouched, as required by XRSTOR semantics.
@@ -679,17 +756,19 @@ XsaveApplyLegacy (
 
   if ((RestoreMask & XCR0_X87) != 0) {
     if ((XstateBv & XCR0_X87) != 0) {
-      if (Guest64) {
-        CopyMem (Current + 0x00, Src + 0x00, 0x18); // x87 environment
+      if (RexW) {
+        CopyMem (Current + 0x00, Src + 0x00, 0x18); // 64-bit x87 environment
       } else {
         //
-        // 32-bit FXSAVE layout: FIP at 0x08, FDP at 0x0C, 0x10..0x17
-        // reserved.  Widen them into the 64-bit live layout (FIP at 0x08,
-        // FDP at 0x10) so FXRSTOR64 installs the right values.
+        // 32-bit FXSAVE layout: FIP at 0x08, FCS at 0x0C, FDP at 0x10, FDS at
+        // 0x14.  Widen the two 32-bit pointers into the 64-bit live layout
+        // (FIP at 0x08, FDP at 0x10) so FXRSTOR64 installs the right values.
+        // The FCS/FDS selectors are not part of the 64-bit FPU image and are
+        // not consumed by FXRSTOR64; the pointers are what hardware restores.
         //
         CopyMem (Current + 0x00, Src + 0x00, 0x08); // FCW/FSW/FTW/FOP
         CopyMem (&Fip, Src + 0x08, sizeof (Fip));
-        CopyMem (&Fdp, Src + 0x0C, sizeof (Fdp));
+        CopyMem (&Fdp, Src + 0x10, sizeof (Fdp));
         ZeroMem (Current + 0x08, 0x10);
         CopyMem (Current + 0x08, &Fip, sizeof (Fip));
         CopyMem (Current + 0x10, &Fdp, sizeof (Fdp));
@@ -758,11 +837,14 @@ XsaveSave (
   UINT8              RegField
   )
 {
-  __attribute__((aligned (64))) UINT8 Area[XSAVE_TOTAL_SIZE];
-  UINT64  ReqMask;
-  UINT64  Rfbm;
-  UINT64  XstateBv;
-  UINT64  OldXstateBv;
+  __attribute__((aligned (64))) UINT8 Image[XSAVE_LEGACY_SIZE];
+  UINT64   ReqMask;
+  UINT64   Rfbm;
+  UINT64   XstateBv;
+  UINT64   OldXstateBv;
+  BOOLEAN  Guest64;
+  BOOLEAN  RexW;
+  EFI_STATUS  Status;
 
   if (In->Map != 2 || In->Opcode != 0xAE) {
     return EFI_UNSUPPORTED;
@@ -779,7 +861,6 @@ XsaveSave (
   }
 
   if ((In->MemAddr & 63) != 0) return EFI_DEVICE_ERROR;
-  GUEST_MEM_READ (In->MemAddr, Area, sizeof (Area));
 
   //
   // SDM Vol. 1, 13.7 (XSAVE): RFBM := XCR0 AND EDX:EAX.  EDX:EAX is the
@@ -796,30 +877,60 @@ XsaveSave (
   //
   ReqMask = ((UINT64)X86GetGpr32 (REG_RDX) << 32) | X86GetGpr32 (REG_RAX);
   Rfbm    = mGuestXcr0 & ReqMask & XCR0_MASK_SUPPORTED;
+  Guest64 = XsaveGuestIn64BitMode ();
+  RexW    = (BOOLEAN)((In->Rex & REX_W) != 0);
 
   //
-  // Save only components selected by RFBM; preserve unrequested state
-  // bytes in the destination XSAVE area.
+  // V41/D: access only the bytes the instruction architecturally accesses.
+  // XSAVE with RFBM = 0 must touch the XSAVE header (XSTATE_BV) and nothing in
+  // the legacy region - native XSAVE64/XRSTOR64 with mask zero succeed with the
+  // legacy 512 bytes in a PROT_NONE page.  The old code read and wrote all 576
+  // bytes unconditionally, so a legal mask-zero XSAVE took a #PF.
+  //
+  Status = XsaveGuestRead (In->MemAddr, XSAVE_XSTATE_BV_OFF, &OldXstateBv,
+                           sizeof (OldXstateBv));
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
   if (Rfbm != 0) {
-    XsaveBuildLegacy ((UINT8 *)&mFxArea);
+    XsaveBuildLegacy (Image, RexW);
     if ((Rfbm & XCR0_X87) != 0) {
-      CopyMem (Area + 0x00, (UINT8 *)&mFxArea + 0x00, 0x18);
-      CopyMem (Area + 0x20, (UINT8 *)&mFxArea + 0x20, 0x80);
+      Status = XsaveGuestWrite (In->MemAddr, 0x00, Image + 0x00, 0x18);
+      if (EFI_ERROR (Status)) return Status;
+      Status = XsaveGuestWrite (In->MemAddr, 0x20, Image + 0x20, 0x80);
+      if (EFI_ERROR (Status)) return Status;
     }
     if ((Rfbm & XCR0_SSE) != 0) {
-      CopyMem (Area + 0x18, (UINT8 *)&mFxArea + 0x18, 0x08);
-      CopyMem (Area + 0xA0, (UINT8 *)&mFxArea + 0xA0, 0x100);
+      //
+      // MXCSR and MXCSR_MASK are saved when RFBM[1] (or RFBM[2]) is set; the
+      // XMM bank only up to XMM7 outside 64-bit mode, because those bytes are
+      // not part of the area's layout there.
+      //
+      Status = XsaveGuestWrite (In->MemAddr, 0x18, Image + 0x18, 0x08);
+      if (EFI_ERROR (Status)) return Status;
+      Status = XsaveGuestWrite (In->MemAddr, 0xA0, Image + 0xA0,
+                                Guest64 ? 0x100 : 0x80);
+      if (EFI_ERROR (Status)) return Status;
     }
   }
 
-  // Preserve XSTATE_BV bits not selected by RFBM.  Selected components
-  // are marked present by this implementation.  The standard-format
-  // XCOMP_BV and reserved header bytes are zero.
-  OldXstateBv = *(UINT64 *)(Area + XSAVE_XSTATE_BV_OFF);
+  //
+  // V41/E: XSAVE reads XSTATE_BV and writes a modified value back, and "does
+  // not write to any part of the XSAVE header other than the XSTATE_BV field"
+  // (SDM Vol. 2A, XSAVE).  XCOMP_BV and header bytes 24..63 belong to the
+  // guest (a compacted-form area a later XRSTOR must reject, software flags
+  // and so on) and must be preserved - the old code zeroed all 64 header bytes.
+  // XSTATE_BV keeps the bits not selected by RFBM and marks the selected
+  // components present (XINUSE = 1 for the state we always save; XSAVEOPT may
+  // also write them because it always saves what RFBM selects).
+  //
   XstateBv = (OldXstateBv & ~Rfbm) | Rfbm;
-  ZeroMem (Area + XSAVE_HEADER_OFFSET, XSAVE_HEADER_SIZE);
-  *(UINT64 *)(Area + XSAVE_XSTATE_BV_OFF) = XstateBv;
-  GUEST_MEM_WRITE (In->MemAddr, Area, sizeof (Area));
+  Status = XsaveGuestWrite (In->MemAddr, XSAVE_XSTATE_BV_OFF, &XstateBv,
+                            sizeof (XstateBv));
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
 
   return EFI_SUCCESS;
 }
@@ -834,9 +945,14 @@ XsaveRestore (
   X86_DECODED_INSN  *In
   )
 {
-  __attribute__((aligned (64))) UINT8 Area[XSAVE_TOTAL_SIZE];
+  __attribute__((aligned (64))) UINT8 Area[XSAVE_LEGACY_SIZE];
+  UINT8         Header[24];
   UINT64        XstateBv;
   UINT64        Mask;
+  UINT32        Mxcsr;
+  BOOLEAN       Guest64;
+
+  EFI_STATUS    Status;
 
   if (In->Map != 2 || In->Opcode != 0xAE) {
     return EFI_UNSUPPORTED;
@@ -849,7 +965,6 @@ XsaveRestore (
   }
 
   if ((In->MemAddr & 63) != 0) return EFI_DEVICE_ERROR;
-  GUEST_MEM_READ (In->MemAddr, Area, sizeof (Area));
 
   //
   // The EDX:EAX operand of XRSTOR is the *restore mask* (which bits
@@ -860,12 +975,23 @@ XsaveRestore (
   //
   Mask = (X86GetGpr64 (REG_RDX) << 32) | (X86GetGpr32 (REG_RAX) & 0xFFFFFFFFu);
   Mask &= mGuestXcr0 & XCR0_MASK_SUPPORTED;
+  Guest64 = XsaveGuestIn64BitMode ();
+
+  ZeroMem (Area, sizeof (Area));
 
   //
-  // Read XSTATE_BV from the area to know which components are
-  // actually present in the saved image.
+  // V41/D: XRSTOR reads only what it needs.  The header fields it validates
+  // are XSTATE_BV, XCOMP_BV and reserved bytes 16..23 (SDM checks bytes 23:8
+  // in the standard form; 24..63 are ignored).  With RFBM = 0 nothing in the
+  // legacy region is accessed at all - the audit's witness puts those 512
+  // bytes in a PROT_NONE page and native XRSTOR64 still succeeds.
   //
-  XstateBv = *(CONST UINT64 *)(Area + XSAVE_XSTATE_BV_OFF);
+  Status = XsaveGuestRead (In->MemAddr, XSAVE_HEADER_OFFSET, Header,
+                           sizeof (Header));
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  XstateBv = *(CONST UINT64 *)(Header + 0x00);
 
   //
   // XSAVE-header validation (SDM Vol. 1, 13.8 "Operation of XRSTOR", and the
@@ -888,7 +1014,7 @@ XsaveRestore (
     UINT64  CompBv;
     UINTN   i;
 
-    CompBv = *(CONST UINT64 *)(Area + XSAVE_COMP_BV_OFF);
+    CompBv = *(CONST UINT64 *)(Header + 0x08);
     if ((CompBv & BIT63) != 0) {
       return EFI_DEVICE_ERROR;           // compacted form, XSAVEC not supported
     }
@@ -896,13 +1022,7 @@ XsaveRestore (
       return EFI_DEVICE_ERROR;           // standard form: XCOMP_BV must be 0
     }
     for (i = 16; i < 24; i++) {
-      //
-      // Header bytes 8..23 are XCOMP_BV (already checked) plus reserved bytes
-      // 16..23.  Bytes 24..63 are architecturally ignored in the standard form
-      // (SDM checks 23:8 for standard and 63:16 for compacted), so they are
-      // deliberately not rejected here.
-      //
-      if (Area[XSAVE_HEADER_OFFSET + i] != 0) {
+      if (Header[i] != 0) {
         return EFI_DEVICE_ERROR;
       }
     }
@@ -929,9 +1049,41 @@ XsaveRestore (
   // MXCSR that a restore with XSTATE_BV[1]=0 then refused to validate.
   //
   if ((Mask & XCR0_SSE) != 0) {
-    UINT32  Mxcsr = *(CONST UINT32 *)(Area + 0x18);
+    Status = XsaveGuestRead (In->MemAddr, 0x18, &Mxcsr, sizeof (Mxcsr));
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
     if ((Mxcsr & 0xFFFF0000u) != 0) {
       return EFI_DEVICE_ERROR;
+    }
+  }
+
+  //
+  // Read exactly the legacy bytes the restore will consume.  A component that
+  // RFBM selects and XSTATE_BV says is not present is *initialized*, not read
+  // (SDM 13.8); MXCSR is the exception - it is loaded whenever RFBM[1] is set.
+  //
+  if (((Mask & XCR0_X87) != 0) && ((XstateBv & XCR0_X87) != 0)) {
+    Status = XsaveGuestRead (In->MemAddr, 0x00, Area + 0x00, 0x18);
+    if (EFI_ERROR (Status)) return Status;
+    Status = XsaveGuestRead (In->MemAddr, 0x20, Area + 0x20, 0x80);
+    if (EFI_ERROR (Status)) return Status;
+  }
+  if ((Mask & XCR0_SSE) != 0) {
+    if ((XstateBv & XCR0_SSE) != 0) {
+      Status = XsaveGuestRead (In->MemAddr, 0x18, Area + 0x18, 0x08);
+      if (EFI_ERROR (Status)) return Status;
+      Status = XsaveGuestRead (In->MemAddr, 0xA0, Area + 0xA0,
+                               Guest64 ? 0x100 : 0x80);
+      if (EFI_ERROR (Status)) return Status;
+    } else {
+      //
+      // XSTATE_BV[1] = 0: only MXCSR is loaded (the XMM registers are
+      // initialized to zero without reading the area).
+      //
+      Status = XsaveGuestRead (In->MemAddr, 0x18, Area + 0x18,
+                               sizeof (UINT32));
+      if (EFI_ERROR (Status)) return Status;
     }
   }
 
@@ -940,7 +1092,7 @@ XsaveRestore (
   // initializes the selected components whose bit is clear; components not
   // selected by the request mask are left untouched.
   //
-  XsaveApplyLegacy (Area, Mask, XstateBv);
+  XsaveApplyLegacy (Area, Mask, XstateBv, (BOOLEAN)((In->Rex & REX_W) != 0));
 
   return EFI_SUCCESS;
 }
