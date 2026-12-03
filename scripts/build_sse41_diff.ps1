@@ -47,6 +47,11 @@ Write-Host ("softfloat: {0} objects ({1} recompiled)" -f $objs.Count, $compiled)
 
 $exe = Join-Path $Out "sse41_diff.exe"
 $hincs = @("-I", (Join-Path $sf "include"), "-I", $sf, "-I", $Bochs)
-& $clang -std=c++17 -O2 -fno-strict-aliasing @hincs (Join-Path $root "scripts\sse41_diff.cc") @objs -o $exe
+#
+# -msse4.1: --hw-rows replays the KAT rows through the host's real SSE4.1
+# instructions (the silicon tie-breaker for the DPPS/DPPD rounding question).
+# The rest of the harness is scalar and unaffected.
+#
+& $clang -std=c++17 -O2 -fno-strict-aliasing '-msse4.1' @hincs (Join-Path $root "scripts\sse41_diff.cc") @objs -o $exe
 if ($LASTEXITCODE -ne 0) { throw "harness link failed" }
 Write-Host ("built {0} ({1:N0} bytes)" -f $exe, (Get-Item $exe).Length)

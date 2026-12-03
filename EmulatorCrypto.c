@@ -364,7 +364,15 @@ EmuAes (
   switch (In->Map) {
     case 3:
       switch (In->Opcode) {
-        case 0xDB:  // AESIMC
+        case 0xDB:  // AESIMC: xmm1 := InvMixColumns(xmm2/m128)
+          //
+          // v50 (KAT audit): this used to transform State in place, i.e. it
+          // computed InvMixColumns(dst) and ignored the source operand.  The
+          // single-op KAT happened to load both operands with the same value,
+          // so it pinned the bug.  AESIMC is a normal two-operand opcode:
+          // the result comes from xmm2/m128 (RoundKey here).
+          //
+          CopyMem (State, RoundKey, sizeof (State));
           AesInvMixColumns (State);
           break;
         case 0xDC:  // AESENC: ShiftRows, SubBytes, MixColumns, XOR rk
@@ -1487,6 +1495,34 @@ STATIC CONST UINT8  mAesKeygenInput[16] = {
   0xAB,0xF7,0x15,0x88,0x09,0xCF,0x4F,0x3C,
 };
 
+//
+// v50 KAT audit: the DRBG *update* is deterministic given (Key, V, data), and
+// that is the part a known-answer test can pin.  PrngInit's seed deliberately
+// mixes TSC/APIC id/free memory (and the firmware RNG protocol while it is
+// live), so it has no fixed expected output - see docs/V50_KAT_AUDIT_RESPONSE.md.
+// Expected values recomputed independently with Python hmac/hashlib
+// (scripts/verify_crypto.py).  SP 800-90A 10.1.2.2, HMAC-SHA-256.
+//
+STATIC CONST UINT8  mDrbgKatUpdateKey[32] = {
+  0x94,0x22,0xF7,0x13,0xE3,0xCB,0xA4,0xAE,0x63,0xAC,0x16,0x09,0xBA,0x1D,0x8A,0x78,
+  0xF4,0x6E,0x03,0xAF,0x3D,0xAC,0x3F,0xD0,0x2F,0x6F,0xE5,0x53,0x75,0xB7,0x57,0x40,
+};
+
+STATIC CONST UINT8  mDrbgKatUpdateV[32] = {
+  0xE0,0x02,0x11,0x70,0x1E,0x2A,0xBE,0xE4,0x52,0x76,0xB9,0xAC,0xF2,0x66,0x73,0x4C,
+  0x0C,0x61,0x24,0x29,0x3B,0x51,0xAD,0x5F,0xEA,0x54,0xC7,0x0E,0x74,0xBB,0x81,0x54,
+};
+
+STATIC CONST UINT8  mDrbgKatUpdateDataKey[32] = {
+  0x5B,0x38,0x86,0xB2,0x03,0x92,0x98,0x31,0x9B,0x4F,0x25,0x49,0x6D,0x21,0x0B,0x26,
+  0x1C,0xA4,0x5F,0x4A,0x42,0x2B,0xA7,0x66,0x7E,0x40,0x6E,0x2E,0x04,0xEE,0xD0,0x41,
+};
+
+STATIC CONST UINT8  mDrbgKatUpdateDataV[32] = {
+  0xBA,0x37,0x15,0xAB,0xA3,0x81,0x70,0xE5,0x5A,0x8A,0xB0,0x89,0x3B,0xE2,0x18,0xD4,
+  0xF9,0x1E,0xC7,0x04,0x13,0xB6,0xF5,0x14,0x98,0x76,0x57,0x3D,0x1E,0x80,0x0F,0xA4,
+};
+
 STATIC
 EFI_STATUS
 AesKatOp (
@@ -1663,6 +1699,96 @@ EmuCryptoKnownAnswerTest (
     if (CompareMem (Got, mAesKeygenFips, 16) != 0) {
       DEBUG ((DEBUG_ERROR, "[KAT] FAIL AESKEYGENASSIST_FIPS197 lanes\n")); Fails++;
     } else { DEBUG ((DEBUG_INFO, "[KAT] PASS AESKEYGENASSIST_FIPS197\n")); }
+  }
+
+  //
+  // FIPS-197 C.1 inverse cipher.  The round keys are the same published
+  // Appendix A.1 values; AESIMC derives the inverse-mixed keys for rounds 1..9
+  // exactly as a real AES-NI decrypt routine does, so this pins AESIMC,
+  // AESDEC and AESDECLAST end to end against the standard's plaintext (the
+  // single-op KATs in EmulatorKAT.c only pin one round each).
+  //
+  if (!EFI_ERROR (Status)) {
+    UINT8  InvRk[16];
+
+    CopyMem (State, mFips197Cipher, 16);
+    for (i = 0; i < 16; i++) {
+      State[i] ^= mFips197Rk[10][i];
+    }
+    for (i = 9; i >= 1; i--) {
+      X86SetXmm (1, mFips197Rk[i]);
+      Status = AesKatOp (3, 0xDB, 0);           // AESIMC
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "[KAT] FAIL AES128_FIPS197_DEC round %lu imc status=%r\n",
+                (UINT64)i, Status));
+        Fails++;
+        break;
+      }
+      X86GetXmm (0, InvRk);
+      X86SetXmm (0, State);
+      X86SetXmm (1, InvRk);
+      Status = AesKatOp (3, 0xDE, 0);           // AESDEC
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "[KAT] FAIL AES128_FIPS197_DEC round %lu status=%r\n",
+                (UINT64)i, Status));
+        Fails++;
+        break;
+      }
+      X86GetXmm (0, State);
+    }
+    if (i == 0) {
+      X86SetXmm (0, State);
+      X86SetXmm (1, mFips197Rk[0]);
+      Status = AesKatOp (3, 0xDF, 0);           // AESDECLAST
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "[KAT] FAIL AES128_FIPS197_DEC last round status=%r\n", Status));
+        Fails++;
+      } else {
+        X86GetXmm (0, Got);
+        if (CompareMem (Got, mFips197Plain, 16) != 0) {
+          DEBUG ((DEBUG_ERROR, "[KAT] FAIL AES128_FIPS197_DEC plaintext\n")); Fails++;
+        } else { DEBUG ((DEBUG_INFO, "[KAT] PASS AES128_FIPS197_DEC\n")); }
+      }
+    }
+  }
+
+  //
+  // DRBG core: SP 800-90A 10.1.2.2 update, HMAC-SHA-256.  The live state is
+  // saved and restored so a boot KAT cannot leave the RDRAND/RDSEED DRBG in a
+  // known state.
+  //
+  {
+    HMAC_DRBG  Saved;
+    UINT8      Data[16];
+    UINTN      k;
+
+    CopyMem (&Saved, &mDrbg, sizeof (Saved));
+    for (k = 0; k < DRBG_SEED_LEN; k++) {
+      mDrbg.Key[k] = (UINT8)k;
+      mDrbg.V[k]   = (UINT8)(0x20 + k);
+    }
+    DrbgUpdate (NULL, 0);
+    if ((CompareMem (mDrbg.Key, mDrbgKatUpdateKey, DRBG_SEED_LEN) != 0) ||
+        (CompareMem (mDrbg.V, mDrbgKatUpdateV, DRBG_SEED_LEN) != 0))
+    {
+      DEBUG ((DEBUG_ERROR, "[KAT] FAIL DRBG_UPDATE_NODATA\n")); Fails++;
+    } else { DEBUG ((DEBUG_INFO, "[KAT] PASS DRBG_UPDATE_NODATA\n")); }
+
+    for (k = 0; k < DRBG_SEED_LEN; k++) {
+      mDrbg.Key[k] = (UINT8)k;
+      mDrbg.V[k]   = (UINT8)(0x20 + k);
+    }
+    for (k = 0; k < sizeof (Data); k++) {
+      Data[k] = (UINT8)(0xA0 + k);
+    }
+    DrbgUpdate (Data, sizeof (Data));
+    if ((CompareMem (mDrbg.Key, mDrbgKatUpdateDataKey, DRBG_SEED_LEN) != 0) ||
+        (CompareMem (mDrbg.V, mDrbgKatUpdateDataV, DRBG_SEED_LEN) != 0))
+    {
+      DEBUG ((DEBUG_ERROR, "[KAT] FAIL DRBG_UPDATE_DATA\n")); Fails++;
+    } else { DEBUG ((DEBUG_INFO, "[KAT] PASS DRBG_UPDATE_DATA\n")); }
+
+    CopyMem (&mDrbg, &Saved, sizeof (Saved));
   }
 
   if (Fails != 0) {

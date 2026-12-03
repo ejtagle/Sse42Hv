@@ -20,6 +20,12 @@
 #define __EMULATOR_KAT_H__
 
 // Total number of KAT entries.
+//
+// v50 (KAT audit): this said 53 while the enum ended at id 50 (51 ids) - a
+// stale macro, harmless only because nothing iterates the enum.  The two new
+// carry-lane PCLMULQDQ KATs below fill the gap, so the macro and the enum now
+// agree at 53 ids; EmulatorKAT.c carries a STATIC_ASSERT that keeps them from
+// drifting again.
 #define EMULATOR_KAT_COUNT 53
 
 // Each entry: { name, insn_len, insn_bytes, setup_c, verify_desc }
@@ -98,6 +104,14 @@ typedef enum {
   EmuKat_GUARD_MOVBE_TS = 48,
   EmuKat_GUARD_RDRAND_TS = 49,
   EmuKat_GUARD_RDSEED_TS = 50,
+  //
+  // v50: the original three PCLMULQDQ KATs only multiplied 2*3 = 6 in the four
+  // lane combinations, so they never exercised the 64x64->128 carry/shift
+  // plumbing or the imm8[0] lane select with a full 128-bit product.  These
+  // two add a dense operands vector and the missing lo*hi lane pair.
+  //
+  EmuKat_PCLMULQDQ_carry = 51,
+  EmuKat_PCLMULQDQ_lane01 = 52,
 } EMULATOR_KAT_ID;
 
 // Instruction byte streams (one per KAT).
@@ -133,6 +147,8 @@ STATIC CONST UINT8  mKatInsn_AESKEYGENASSIST_rcon01[] = { 0x66, 0x0F, 0x3A, 0xDF
 STATIC CONST UINT8  mKatInsn_PCLMULQDQ_lo_lo[] = { 0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00 };
 STATIC CONST UINT8  mKatInsn_PCLMULQDQ_lo_hi[] = { 0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x10 };
 STATIC CONST UINT8  mKatInsn_PCLMULQDQ_hi_hi[] = { 0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x11 };
+STATIC CONST UINT8  mKatInsn_PCLMULQDQ_carry[] = { 0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00 };
+STATIC CONST UINT8  mKatInsn_PCLMULQDQ_lane01[] = { 0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x01 };
 STATIC CONST UINT8  mKatInsn_RDRAND_EAX_behavioral[] = { 0x0F, 0xC7, 0xF0 };
 STATIC CONST UINT8  mKatInsn_RDSEED_EAX_behavioral[] = { 0x0F, 0xC7, 0xF8 };
 STATIC CONST UINT8  mKatInsn_MOVBE_load32[] = { 0x0F, 0x38, 0xF0, 0x03 };

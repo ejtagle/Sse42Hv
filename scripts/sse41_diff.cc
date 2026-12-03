@@ -1648,9 +1648,263 @@ static int emit_kat(const char *path)
   return 0;
 }
 
+// ===========================================================================
+// Hardware oracle: replay KAT rows through the real SSE4.1 instructions.
+//
+// Bochs and SoftFloat are a second *model*, not the architecture.  Where the
+// generated KAT table and an independent exact-arithmetic reference disagree
+// (the DPPS/DPPD 1-ulp question) neither model can settle it: silicon is the
+// tie-breaker.  This mode feeds the same operand sets to the driver model and
+// to the host CPU and reports, per row, whether the model, the table and the
+// hardware agree.
+//
+// Row format (generated from EmulatorKATSse41.h, see docs/V50_KAT_DE.md):
+//   op imm mxcsr A_hex B_hex table_out_hex table_flags
+// with op one of dpps, dppd, roundps, roundpd, roundss, roundsd.  The '-' file
+// name reads stdin.  Requires a host with SSE4.1 (the development machines).
+// ===========================================================================
+#include <immintrin.h>
+
+struct HwRow {
+  char   op[12];
+  UINT8  imm;
+  UINT32 mxcsr;
+  UINT8  A[16];
+  UINT8  B[16];
+  UINT8  Out[16];
+  UINT32 Flags;
+  int    Line;
+};
+
+static int hex_nibble(char c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static bool parse_hex16(const char *s, UINT8 *dst, int bytes)
+{
+  if ((int)strlen(s) != bytes * 2) return false;
+  for (int i = 0; i < bytes; i++) {
+    int hi = hex_nibble(s[2 * i]);
+    int lo = hex_nibble(s[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    dst[i] = (UINT8)((hi << 4) | lo);
+  }
+  return true;
+}
+
+static void dump_hex(const UINT8 *p, int n)
+{
+  for (int i = 0; i < n; i++) printf("%02x", p[i]);
+}
+
+// The driver model (EmulatorSse41.h), exactly as the firmware calls it.
+static void hwrow_model(const HwRow &r, UINT8 *out, UINT32 *flags)
+{
+  UINT8  dst[16];
+  UINT32 ctl;
+  UINT32 f = 0;
+
+  memcpy(dst, r.A, 16);
+  ctl = ((r.mxcsr >> 13) & 3) |
+        ((r.mxcsr & 0x40) ? SSE41_FP_DAZ : 0) |
+        ((r.mxcsr & 0x8000) ? SSE41_FP_FZ : 0);
+  if (!strcmp(r.op, "dpps")) {
+    Sse41Dpps(dst, r.B, r.imm, ctl, &f);
+  } else if (!strcmp(r.op, "dppd")) {
+    Sse41Dppd(dst, r.B, r.imm, ctl, &f);
+  } else if (!strcmp(r.op, "roundps")) {
+    Sse41RoundPs(dst, r.B, r.imm, ctl, &f);
+  } else if (!strcmp(r.op, "roundpd")) {
+    Sse41RoundPd(dst, r.B, r.imm, ctl, &f);
+  } else if (!strcmp(r.op, "roundss")) {
+    Sse41RoundSs(dst, r.B, r.imm, ctl, &f);
+  } else {
+    Sse41RoundSd(dst, r.B, r.imm, ctl, &f);
+  }
+  memcpy(out, dst, 16);
+  *flags = f & 0x3F;
+}
+
+// imm8 is an immediate, so the intrinsics need constant cases.  Every imm8
+// the KAT exercises for DPPS/DPPD is listed; ROUND* uses all 16 low nibbles.
+#define HW_CASE_DP(fn, imm) \
+  case imm: v = _mm_castps_si128(fn(va, vb, imm)); break;
+//
+// The packed forms read only the source operand (xmm2/m128), so the hardware
+// call must use vb; the scalar forms take their lane 0 from vb and preserve
+// the rest of the destination in va.
+//
+#define HW_CASE_RPS(imm) \
+  case imm: v = _mm_castps_si128(_mm_round_ps(vb, imm)); break;
+#define HW_CASE_RPD(imm) \
+  case imm: v = _mm_castpd_si128(_mm_round_pd(_mm_castsi128_pd(_mm_loadu_si128((const __m128i *)r.B)), imm)); break;
+#define HW_CASE_RSS(imm) \
+  case imm: v = _mm_castps_si128(_mm_round_ss(va, vb, imm)); break;
+#define HW_CASE_RSD(imm) \
+  case imm: v = _mm_castpd_si128(_mm_round_sd(_mm_castsi128_pd(_mm_loadu_si128((const __m128i *)r.A)), _mm_castsi128_pd(_mm_loadu_si128((const __m128i *)r.B)), imm)); break;
+
+static bool hwrow_hardware(const HwRow &r, UINT8 *out, UINT32 *flags)
+{
+  __m128 va, vb;
+  __m128i v;
+  UINT32 mx;
+
+  va = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)r.A));
+  vb = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)r.B));
+  // Masks on: an unmasked exception would fault the host, and the flags are
+  // raised whether or not the exception is masked.
+  mx = (r.mxcsr | 0x1F80u) & 0xFFFFu;
+  _mm_setcsr(mx);
+
+  if (!strcmp(r.op, "dpps")) {
+    switch (r.imm) {
+      HW_CASE_DP(_mm_dp_ps, 0x00) HW_CASE_DP(_mm_dp_ps, 0x0f)
+      HW_CASE_DP(_mm_dp_ps, 0x11) HW_CASE_DP(_mm_dp_ps, 0x22)
+      HW_CASE_DP(_mm_dp_ps, 0x33) HW_CASE_DP(_mm_dp_ps, 0x44)
+      HW_CASE_DP(_mm_dp_ps, 0x55) HW_CASE_DP(_mm_dp_ps, 0x66)
+      HW_CASE_DP(_mm_dp_ps, 0x77) HW_CASE_DP(_mm_dp_ps, 0x7f)
+      HW_CASE_DP(_mm_dp_ps, 0x88) HW_CASE_DP(_mm_dp_ps, 0xaa)
+      HW_CASE_DP(_mm_dp_ps, 0xf0) HW_CASE_DP(_mm_dp_ps, 0xff)
+      default: return false;
+    }
+  } else if (!strcmp(r.op, "dppd")) {
+    switch (r.imm) {
+      HW_CASE_DP(_mm_dp_pd, 0x00) HW_CASE_DP(_mm_dp_pd, 0x0f)
+      HW_CASE_DP(_mm_dp_pd, 0x11) HW_CASE_DP(_mm_dp_pd, 0x22)
+      HW_CASE_DP(_mm_dp_pd, 0x33) HW_CASE_DP(_mm_dp_pd, 0x44)
+      HW_CASE_DP(_mm_dp_pd, 0x55) HW_CASE_DP(_mm_dp_pd, 0x66)
+      HW_CASE_DP(_mm_dp_pd, 0x77) HW_CASE_DP(_mm_dp_pd, 0x7f)
+      HW_CASE_DP(_mm_dp_pd, 0x88) HW_CASE_DP(_mm_dp_pd, 0xaa)
+      HW_CASE_DP(_mm_dp_pd, 0xf0) HW_CASE_DP(_mm_dp_pd, 0xff)
+      default: return false;
+    }
+  } else if (!strcmp(r.op, "roundps")) {
+    switch (r.imm & 0xF) {
+      HW_CASE_RPS(0x0) HW_CASE_RPS(0x1) HW_CASE_RPS(0x2) HW_CASE_RPS(0x3)
+      HW_CASE_RPS(0x4) HW_CASE_RPS(0x5) HW_CASE_RPS(0x6) HW_CASE_RPS(0x7)
+      HW_CASE_RPS(0x8) HW_CASE_RPS(0x9) HW_CASE_RPS(0xa) HW_CASE_RPS(0xb)
+      HW_CASE_RPS(0xc) HW_CASE_RPS(0xd) HW_CASE_RPS(0xe) HW_CASE_RPS(0xf)
+      default: return false;
+    }
+  } else if (!strcmp(r.op, "roundpd")) {
+    switch (r.imm & 0xF) {
+      HW_CASE_RPD(0x0) HW_CASE_RPD(0x1) HW_CASE_RPD(0x2) HW_CASE_RPD(0x3)
+      HW_CASE_RPD(0x4) HW_CASE_RPD(0x5) HW_CASE_RPD(0x6) HW_CASE_RPD(0x7)
+      HW_CASE_RPD(0x8) HW_CASE_RPD(0x9) HW_CASE_RPD(0xa) HW_CASE_RPD(0xb)
+      HW_CASE_RPD(0xc) HW_CASE_RPD(0xd) HW_CASE_RPD(0xe) HW_CASE_RPD(0xf)
+      default: return false;
+    }
+  } else if (!strcmp(r.op, "roundss")) {
+    switch (r.imm & 0xF) {
+      HW_CASE_RSS(0x0) HW_CASE_RSS(0x1) HW_CASE_RSS(0x2) HW_CASE_RSS(0x3)
+      HW_CASE_RSS(0x4) HW_CASE_RSS(0x5) HW_CASE_RSS(0x6) HW_CASE_RSS(0x7)
+      HW_CASE_RSS(0x8) HW_CASE_RSS(0x9) HW_CASE_RSS(0xa) HW_CASE_RSS(0xb)
+      HW_CASE_RSS(0xc) HW_CASE_RSS(0xd) HW_CASE_RSS(0xe) HW_CASE_RSS(0xf)
+      default: return false;
+    }
+  } else if (!strcmp(r.op, "roundsd")) {
+    switch (r.imm & 0xF) {
+      HW_CASE_RSD(0x0) HW_CASE_RSD(0x1) HW_CASE_RSD(0x2) HW_CASE_RSD(0x3)
+      HW_CASE_RSD(0x4) HW_CASE_RSD(0x5) HW_CASE_RSD(0x6) HW_CASE_RSD(0x7)
+      HW_CASE_RSD(0x8) HW_CASE_RSD(0x9) HW_CASE_RSD(0xa) HW_CASE_RSD(0xb)
+      HW_CASE_RSD(0xc) HW_CASE_RSD(0xd) HW_CASE_RSD(0xe) HW_CASE_RSD(0xf)
+      default: return false;
+    }
+  } else {
+    return false;
+  }
+
+  _mm_storeu_si128((__m128i *)out, v);
+  *flags = _mm_getcsr() & 0x3F;
+  _mm_setcsr(0x1F80u);
+  return true;
+}
+
+static int run_hw_rows(const char *path)
+{
+  FILE *f = (!strcmp(path, "-")) ? stdin : fopen(path, "r");
+  char line[4096];
+  int  lineno = 0;
+  int  total = 0, model_ne_table = 0, hw_ne_model = 0, hw_ne_table = 0;
+  int  skipped = 0;
+
+  if (f == nullptr) { printf("cannot open %s\n", path); return 1; }
+  while (fgets(line, sizeof(line), f) != nullptr) {
+    HwRow r;
+    char *p;
+    char *tok[8];
+    int   ntok = 0;
+
+    lineno++;
+    p = strchr(line, '#');
+    if (p != nullptr) *p = '\0';
+    p = strtok(line, " \t\r\n");
+    while (p != nullptr && ntok < 8) { tok[ntok++] = p; p = strtok(nullptr, " \t\r\n"); }
+    if (ntok == 0) continue;
+    if (ntok != 7) { printf("line %d: expected 7 fields, got %d\n", lineno, ntok); skipped++; continue; }
+    memset(&r, 0, sizeof(r));
+    strncpy(r.op, tok[0], sizeof(r.op) - 1);
+    r.imm   = (UINT8)strtoul(tok[1], nullptr, 0);
+    r.mxcsr = (UINT32)strtoul(tok[2], nullptr, 0);
+    r.Line  = lineno;
+    r.Flags = (UINT32)strtoul(tok[6], nullptr, 0);
+    if (!parse_hex16(tok[3], r.A, 16) || !parse_hex16(tok[4], r.B, 16) ||
+        !parse_hex16(tok[5], r.Out, 16)) {
+      printf("line %d: bad hex field\n", lineno);
+      skipped++;
+      continue;
+    }
+
+    UINT8  mout[16], hout[16];
+    UINT32 mflags, hflags;
+
+    hwrow_model(r, mout, &mflags);
+    total++;
+    bool mt = (memcmp(mout, r.Out, 16) == 0) && (mflags == r.Flags);
+    if (!mt) {
+      model_ne_table++;
+      printf("MODEL!=TABLE line %d op=%s imm=%02x mxcsr=%05x\n", lineno, r.op, r.imm, r.mxcsr);
+      printf("  A    "); dump_hex(r.A, 16); printf("\n  B    "); dump_hex(r.B, 16); printf("\n");
+      printf("  table "); dump_hex(r.Out, 16); printf(" flags=%02x\n", r.Flags);
+      printf("  model "); dump_hex(mout, 16); printf(" flags=%02x\n", mflags);
+    }
+
+    if (!hwrow_hardware(r, hout, &hflags)) {
+      printf("line %d: hardware execution unsupported for op=%s imm=%02x\n", lineno, r.op, r.imm);
+      skipped++;
+      continue;
+    }
+    bool hm = (memcmp(hout, mout, 16) == 0) && (hflags == mflags);
+    bool ht = (memcmp(hout, r.Out, 16) == 0) && (hflags == r.Flags);
+    if (!hm) hw_ne_model++;
+    if (!ht) hw_ne_table++;
+    printf("%-8s imm=%02x mxcsr=%05x  table:%s model:%s hw:%s  hw_flags=%02x table_flags=%02x\n",
+           r.op, r.imm, r.mxcsr, mt ? "=model" : "DIVERGES", "ok", hm ? "=model" : "DIVERGES",
+           hflags, r.Flags);
+    if (!hm) {
+      printf("  hw    "); dump_hex(hout, 16); printf(" flags=%02x\n", hflags);
+    }
+  }
+  if (f != stdin) fclose(f);
+
+  printf("\nhw-rows: %d rows, %d model!=table, %d hw!=model, %d hw!=table, %d skipped\n",
+         total, model_ne_table, hw_ne_model, hw_ne_table, skipped);
+  printf("RESULT: %s\n", (model_ne_table == 0 && hw_ne_model == 0 && hw_ne_table == 0)
+         ? "PASS - table, driver model and Intel hardware agree on every row"
+         : "FAIL - the three oracles do not agree");
+  return (model_ne_table == 0 && hw_ne_model == 0 && hw_ne_table == 0) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
   int rc = 0;
+
+  if (argc > 2 && strcmp(argv[1], "--hw-rows") == 0)
+    return run_hw_rows(argv[2]);
 
   if (argc > 2 && strcmp(argv[1], "--emit-kat") == 0)
     return emit_kat(argv[2]);

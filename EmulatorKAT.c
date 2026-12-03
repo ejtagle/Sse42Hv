@@ -27,7 +27,7 @@
     PCMPISTRI      9 KATs  (byte/word, signed/unsigned, ranges/equal-any/
                             equal-ordered, plus one m128 memory operand)
     PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length - added v0.24.1)
-    PCMPxSTRx      6 KATs  (table-driven differential: 1030 oracle vectors,
+    PCMPxSTRx      6 KATs  (table-driven differential: 1049 oracle vectors,
                             every imm8 of every form + polarity 1/3 sweeps;
                             the *M forms - PCMPISTRM and PCMPESTRM - and the
                             polarity-1/3 aggregation are covered here)
@@ -38,7 +38,7 @@
     AESDECLAST     1 KAT
     AESIMC         1 KAT
     AESKEYGENASSIST 1 KAT  (rcon=0x01)
-    PCLMULQDQ      3 KATs (lo*lo, lo*hi, hi*hi)
+    PCLMULQDQ      5 KATs (lo*lo, lo*hi, hi*hi, all-ones carry, lo*hi lane 01)
     RDRAND         1 KAT   (behavioral: CF=1, two reads differ)
     RDSEED         1 KAT   (behavioral: CF=1)
     MOVBE          2 KATs  (32-bit load + 32-bit store, both [rbx])
@@ -70,6 +70,16 @@
 #include "VmxExit.h"
 #include "Msr.h"
 #include "GuestMemory.h"
+
+//
+// v50 (KAT audit, P3): EMULATOR_KAT_COUNT was 53 while the enum ended at id 50.
+// Nothing iterated the enum, so the drift was invisible; this assertion makes
+// any future id addition (or a forgotten macro update) a build error.
+//
+STATIC_ASSERT (
+  EMULATOR_KAT_COUNT == (EmuKat_PCLMULQDQ_lane01 + 1),
+  "EMULATOR_KAT_COUNT must equal the number of ids in EMULATOR_KAT_ID"
+  );
 
 //
 // Reference byte patterns emitted by gen_emulator_kat.py.
@@ -233,6 +243,24 @@ STATIC CONST UINT8  mKatExpected_PCLMUL_lo_hi[] = {
 STATIC CONST UINT8  mKatExpected_PCLMUL_hi_hi[] = {
   0x06,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+};
+
+//
+// v50: dense-operand PCLMULQDQ vectors.  Both expected values were derived
+// independently of EmulatorCrypto.c with a bit-at-a-time carry-less multiply
+// (scripts/verify_crypto.py --check): an all-ones * all-ones product puts a set
+// bit in every even position of the 128-bit result, so any dropped or
+// mis-shifted 64x64->128 term shows up; the second selects A's HIGH lane and
+// B's LOW lane (imm8=0x01), the one lane pair the original three KATs missed.
+//
+STATIC CONST UINT8  mKatExpected_PCLMUL_carry[] = {
+  0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,
+  0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,
+};
+
+STATIC CONST UINT8  mKatExpected_PCLMUL_lane01[] = {
+  0x31,0x40,0x71,0x80,0xB1,0xC0,0xF1,0x00,
+  0x31,0x40,0x71,0x80,0xB1,0xC0,0xF1,0x00,
 };
 
 // PCMPISTRI equal-any imm=0: index = position of first match in B (the SOURCE)
@@ -3115,7 +3143,13 @@ KatAesimc (
   EFI_STATUS  Status;
   UINT8       State[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
   KAT_BEGIN ();
+  //
+  // v50: AESIMC reads xmm2/m128, it does not transform the destination's old
+  // value.  The original KAT only loaded xmm0, so it passed against an
+  // emulator that ignored the source; load both operands explicitly.
+  //
   X86SetXmm (0, State);
+  X86SetXmm (1, State);
   KAT_RUN (AESIMC_KAT);
   if (!KatCompareXmm (0, mKatExpected_AESIMC)) {
     KAT_FAIL (AESIMC_KAT, "xmm0 mismatch");
@@ -3208,6 +3242,62 @@ KatPclmulqdq_hi_hi (
     return;
   }
   KAT_PASS (PCLMULQDQ_hi_hi);
+}
+
+STATIC
+VOID
+KatPclmulqdq_carry (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  //
+  // 0xFFFFFFFFFFFFFFFF * 0xFFFFFFFFFFFFFFFF in GF(2)[x]:
+  //   (x^64-1)^2 = x^127 + x^125 + ... + x + 1 -> 0x5555...5555
+  // Every term of the 64x64 product is set, so the 64-bit lane assembly and
+  // the low-half/high-half XOR both have to be exactly right.
+  //
+  UINT8       A[16] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+                        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
+  UINT8       B[16] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+                        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCLMULQDQ_carry);
+  if (!KatCompareXmm (0, mKatExpected_PCLMUL_carry)) {
+    KAT_FAIL (PCLMULQDQ_carry, "xmm0 mismatch (all-ones carry-less product)");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCLMULQDQ_carry);
+}
+
+STATIC
+VOID
+KatPclmulqdq_lane01 (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  //
+  // imm8=0x01: A's HIGH qword times B's LOW qword.  A1 = 0x0FEDCBA987654321,
+  // B0 = 0x1111111111111111 -> 0x00F1C0B18071403100F1C0B180714031.
+  //
+  UINT8       A[16] = { 0xF0,0xDE,0xBC,0x9A,0x78,0x56,0x34,0x12,
+                        0x21,0x43,0x65,0x87,0xA9,0xCB,0xED,0x0F };
+  UINT8       B[16] = { 0x11,0x11,0x11,0x11,0x11,0x11,0x11,0x11,
+                        0x22,0x22,0x22,0x22,0x22,0x22,0x22,0x22 };
+  KAT_BEGIN ();
+  X86SetXmm (0, A);
+  X86SetXmm (1, B);
+  KAT_RUN (PCLMULQDQ_lane01);
+  if (!KatCompareXmm (0, mKatExpected_PCLMUL_lane01)) {
+    KAT_FAIL (PCLMULQDQ_lane01, "xmm0 mismatch (A high x B low)");
+    KatDumpXmm (0);
+    return;
+  }
+  KAT_PASS (PCLMULQDQ_lane01);
 }
 
 STATIC
@@ -6953,6 +7043,14 @@ EmulatorKAT (
   KatVm86StringIoPredicate ();
   KatNmiEntryInfoOneShot ();
   KatArenaBudget ();
+
+  //
+  // v50 KAT-audit additions.  Kept after KatArenaBudget() (and their KAT bodies
+  // in the PCLMULQDQ block above) so a parallel audit branch touching the end
+  // of this function merges without a conflict.
+  //
+  KatPclmulqdq_carry ();
+  KatPclmulqdq_lane01 ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",

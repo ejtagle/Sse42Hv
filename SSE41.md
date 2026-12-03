@@ -144,12 +144,19 @@ path, and the `pinsrq`/`pextrq` fix.
 ## Hardware cross-check
 
 Bochs and SoftFloat are an oracle, not silicon, so the model was also compared
-against the real SSE4.1 instructions this host executes (`tmp/hwcross.cc`,
-throw-away harness): DPPS, DPPD and ROUNDPS over random operands and every
-rounding-mode / suppress / DAZ / FZ combination, comparing both the result and
-the MXCSR flag bits.  **433,664 cases, 0 divergences from Intel hardware.**
-(That check needs a host with SSE4.1; it is a development aid, not part of the
-shipped test.)
+against the real SSE4.1 instructions this host executes: DPPS, DPPD and ROUNDPS
+over random operands and every rounding-mode / suppress / DAZ / FZ combination,
+comparing both the result and the MXCSR flag bits.  **433,664 cases, 0
+divergences from Intel hardware.**  (That check needs a host with SSE4.1; it is
+a development aid, not part of the shipped test.)
+
+The hardware path is no longer throw-away: `scripts/sse41_diff.cc --hw-rows
+<file>` replays a row file in the KAT's own terms (`op imm mxcsr A B table_out
+table_flags`) through the driver model *and* through the host CPU, and reports
+model-vs-table, hardware-vs-model and hardware-vs-table per row.  It is what
+settled the v50 KAT audit's DPPS/DPPD and denormal-flag questions (see
+`docs/V50_KAT_AUDIT_RESPONSE.md`).  Build it with
+`scripts/build_sse41_diff.ps1` (the harness now compiles with `-msse4.1`).
 
 ## Rig results (no-regression proof only)
 
