@@ -577,7 +577,12 @@ VmxSetupVmcsParkGuest (
   // launch makes when the firmware TR is unusable).
   //
   VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_SELECTOR, gVmxHostBlock.GuestTrSelector);
-  VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_BASE, (UINTN)gVmxHostBlock.Tss);
+  //
+  // H-2: this AP's own guest TSS slot (its VME redirection bitmap), not the
+  // one page every vCPU used to share.
+  //
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_BASE,
+                     (UINTN)VmxHostTssForCpu ((UINTN)(Ctx - gVmxContext), TRUE));
   VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_LIMIT, 0x67);
   VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8B);
 
@@ -1351,6 +1356,30 @@ S3WakeBuildPage (
   UINTN    Entry64Off;
 
   TemplateSize = (UINTN)S3WakeStubTemplateEnd - (UINTN)S3WakeStubTemplate;
+  //
+  // v52 (audit M-4): tie the C patch offsets to the generated layout.  The
+  // linker/assembler already fails if the stub's code grows past a `. =`
+  // pin (".org backwards"), but nothing checked that the C constants used to
+  // patch the copied page (S3_WAKE_STACK_OFF / ENTRY / CTX) still describe
+  // the template this build emitted.  If they drift, the stack-pointer patch
+  // would overwrite stub code - on the S3 wake path, where the failure is an
+  // unrecoverable resume hang with no serial output.  One boot-time check
+  // against the assembler's own end marker makes the drift impossible.
+  //
+  if (TemplateSize != S3_WAKE_CTX_OFF + sizeof (UINT64)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake stub: template size 0x%lx does not match the C "
+            "layout (ctx end 0x%lx) - refusing to build the wake page\n",
+            (UINT64)TemplateSize,
+            (UINT64)(S3_WAKE_CTX_OFF + sizeof (UINT64))));
+    return;
+  }
+  STATIC_ASSERT (S3_WAKE_STACK_OFF + sizeof (UINT64) <= S3_WAKE_ENTRY_OFF,
+                 "S3 wake stub stack field overlaps the entry pointer");
+  STATIC_ASSERT (S3_WAKE_ENTRY_OFF + sizeof (UINT64) <= S3_WAKE_CTX_OFF,
+                 "S3 wake stub entry field overlaps the context pointer");
+  STATIC_ASSERT (S3_WAKE_CTX_OFF + sizeof (UINT64) <= S3_WAKE_STACK_TOP,
+                 "S3 wake stub patched fields overlap the initial stack top");
   //
   // NOTE: the template is copied WHOLE, so its size legitimately exceeds
   // S3_WAKE_BLOCK_OFF - it carries the three 64-bit data fields the 64-bit
@@ -2152,7 +2181,11 @@ VmxSetupWakeVm86Guest (
   //
   VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_SELECTOR,
                      (UINTN)(gVmxHostBlock.GuestTrSelector & 0xFFF8));
-  VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_BASE, (UINTN)gVmxHostBlock.Tss);
+  //
+  // H-2: the BSP's own guest TSS slot (its VME redirection bitmap).
+  //
+  VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_BASE,
+                     (UINTN)VmxHostTssForCpu ((UINTN)(Ctx - gVmxContext), TRUE));
   VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_LIMIT, 0x67);
   VMX_WRITE_OR_FAIL (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8B);       // busy 64-bit TSS
   VMX_WRITE_OR_FAIL (VMCS_GUEST_LDTR_SELECTOR, 0);

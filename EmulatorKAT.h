@@ -26,7 +26,7 @@
 // carry-lane PCLMULQDQ KATs below fill the gap, so the macro and the enum now
 // agree at 53 ids; EmulatorKAT.c carries a STATIC_ASSERT that keeps them from
 // drifting again.
-#define EMULATOR_KAT_COUNT 53
+#define EMULATOR_KAT_COUNT 59
 
 // Each entry: { name, insn_len, insn_bytes, setup_c, verify_desc }
 typedef struct {
@@ -112,6 +112,18 @@ typedef enum {
   //
   EmuKat_PCLMULQDQ_carry = 51,
   EmuKat_PCLMULQDQ_lane01 = 52,
+  //
+  // v52 audit: C-1/H-1/H-3/M-3/M-6 pure-helper pins.  These are the decisions
+  // that used to be raw host dereferences or first-byte guesses; the KAT makes
+  // a regression a boot failure instead of a root fault or a guest triple
+  // fault.
+  //
+  EmuKat_VM86_WINDOW_POLICY = 53,
+  EmuKat_VM86_POPF_PREFIX_ORDER = 54,
+  EmuKat_IO_INSN_LENGTH_DECODE = 55,
+  EmuKat_STRING_IO_INDEX_WRAP = 56,
+  EmuKat_SIPI_VECTOR_RANGE = 57,
+  EmuKat_DIAG_RESET_SEMANTICS = 58,
 } EMULATOR_KAT_ID;
 
 // Instruction byte streams (one per KAT).

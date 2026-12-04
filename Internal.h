@@ -236,6 +236,22 @@
 #endif
 #define SSE42HV_RIP_REPEAT_LIMIT  64
 
+//
+// v52 (audit C-1): DIAG-only range assert for the few raw dereferences in the
+// exit path whose address is *supposed* to be driver-owned (the identity page
+// tables, the AP teardown mailbox, the relocated image).  Every guest-derived
+// access must go through the checked accessors instead; if a future edit lets
+// a guest-reachable value reach one of these, a DIAG build trips here (loud,
+// named) instead of taking a root #PF with a POST code.  Shipped builds
+// compile it out, so it costs nothing outside the diagnostic profile.
+//
+#if SSE42HV_DEBUG_CHECKS
+#define VMX_HOST_OWNED_ASSERT(Base, Length) \
+  ASSERT (VmxHostRangeIsHostOwned ((UINT64)(UINTN)(Base), (UINT64)(Length)))
+#else
+#define VMX_HOST_OWNED_ASSERT(Base, Length)  do { } while (0)
+#endif
+
 
 //
 // Run a SIPI-initialised AP in virtual-8086 mode instead of interpreting its
@@ -1796,6 +1812,28 @@ VmxHostAllocAlignedRuntimePages (
 VOID *
 VmxHostAllocPages (
   IN UINTN  Pages
+  );
+
+//
+// H-2 (v52 audit): per-vCPU TSS slots.  Guest=FALSE is the host TR slot,
+// Guest=TRUE is the VM86 guest TR slot (the one whose +0x48..+0x67 bytes are
+// the VME interrupt-redirection bitmap).  The two are separate per CPU, and
+// separate CPUs never share a slot.
+//
+VOID *
+VmxHostTssForCpu (
+  IN UINTN    Cpu,
+  IN BOOLEAN  Guest
+  );
+
+//
+// C-1 (v52 audit): is [Base, Base+Length) inside a driver-owned range (the
+// relocated image or the VMX arena)?  Backs VMX_HOST_OWNED_ASSERT.
+//
+BOOLEAN
+VmxHostRangeIsHostOwned (
+  IN UINT64  Base,
+  IN UINT64  Length
   );
 
 //

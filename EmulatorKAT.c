@@ -77,9 +77,20 @@
 // any future id addition (or a forgotten macro update) a build error.
 //
 STATIC_ASSERT (
-  EMULATOR_KAT_COUNT == (EmuKat_PCLMULQDQ_lane01 + 1),
+  EMULATOR_KAT_COUNT == (EmuKat_DIAG_RESET_SEMANTICS + 1),
   "EMULATOR_KAT_COUNT must equal the number of ids in EMULATOR_KAT_ID"
   );
+
+//
+// v52 (audit L-6): the generated differential tables must contain exactly the
+// row count their headers advertise.  C11 6.7.9p21 zero-fills a short
+// initializer list, so a truncated table would not be a build error - it
+// would silently become a set of all-zero rows that all pass trivially.
+//
+STATIC_ASSERT (ARRAY_SIZE (mPcmpxstrKat) == PCMPXSTR_KAT_COUNT,
+               "mPcmpxstrKat must have exactly PCMPXSTR_KAT_COUNT rows");
+STATIC_ASSERT (ARRAY_SIZE (mSse41Kat) == SSE41_KAT_COUNT,
+               "mSse41Kat must have exactly SSE41_KAT_COUNT rows");
 
 //
 // Reference byte patterns emitted by gen_emulator_kat.py.
@@ -7088,6 +7099,258 @@ KatArenaBudget (
 }
 
 //
+// v52 (audit C-1): the VM86 linear-address window/aperture policy is the
+// predicate that replaced the raw CPL0 dereferences.  Pin every shape:
+// legitimate thunk/SIPI accesses, the 16-bit segment-limit refusal, the
+// computed-into-VGA refusal, and the "segment lives in the aperture" pass for
+// the VGA BIOS and the option-ROM shadow.
+//
+STATIC
+VOID
+KatVm86WindowPolicy (
+  VOID
+  )
+{
+  if (!Vm86GuestWindowOk (0xF0000, 0x0100, 6)) {
+    KAT_FAIL (VM86_WINDOW_POLICY, "%a", "own CS window (0xF0000+0x100) refused");
+    return;
+  }
+  if (!Vm86GuestWindowOk (0x0000, 0x0400, 4)) {
+    KAT_FAIL (VM86_WINDOW_POLICY, "%a", "IVT (0+0x400) refused");
+    return;
+  }
+  if (!Vm86GuestWindowOk (0xFFFF0, 0x0010, 1)) {
+    KAT_FAIL (VM86_WINDOW_POLICY, "%a", "HMA 0x100000 refused");
+    return;
+  }
+  if (!Vm86GuestWindowOk (0xC0000, 0x0010, 4)) {
+    KAT_FAIL (VM86_WINDOW_POLICY, "%a", "own ROM-shadow segment refused");
+    return;
+  }
+  if (Vm86GuestWindowOk (0x9F000, 0x1000, 4)) {
+    KAT_FAIL (VM86_WINDOW_POLICY,
+              "%a", "DS=0x9F00 computing into the VGA aperture was accepted");
+    return;
+  }
+  if (!Vm86GuestWindowOk (0xA0000, 0x0100, 4)) {
+    KAT_FAIL (VM86_WINDOW_POLICY,
+              "%a", "a VGA data segment (base 0xA0000) was refused");
+    return;
+  }
+  if (Vm86GuestWindowOk (0x0000, 0xA0000, 1)) {
+    KAT_FAIL (VM86_WINDOW_POLICY,
+              "%a", "32-bit EA 0xA0000 (VGA) was accepted");
+    return;
+  }
+  if (Vm86GuestWindowOk (0xF0000, 0x10000, 6)) {
+    KAT_FAIL (VM86_WINDOW_POLICY,
+              "%a", "EA beyond the 16-bit segment limit was accepted");
+    return;
+  }
+  if (Vm86GuestWindowOk (0, 0xFFFF, 2)) {
+    KAT_FAIL (VM86_WINDOW_POLICY,
+              "%a", "a 2-byte access crossing offset 0xFFFF was accepted");
+    return;
+  }
+  if (!Vm86GuestWindowOk (0x1000, 0x0000, 6)) {
+    KAT_FAIL (VM86_WINDOW_POLICY, "%a", "SIPI page 0x1000 refused");
+    return;
+  }
+  KAT_PASS (VM86_WINDOW_POLICY);
+}
+
+//
+// v52 (audit H-1): operand size comes from a 0x66 anywhere in the prefix run.
+// `2E 66 9D` is o32 (32-bit POPFD) even though its first byte is the CS
+// override; `2E 9D` is 16-bit.  Both prefix orders must decode identically.
+//
+STATIC
+VOID
+KatVm86PopfPrefixOrder (
+  VOID
+  )
+{
+  STATIC CONST UINT8  OvThen66[] = { 0x2E, 0x66, 0x9D };
+  STATIC CONST UINT8  SsThen66[] = { 0x36, 0x66, 0x07 };
+  STATIC CONST UINT8  SixThenOv[] = { 0x66, 0x2E, 0x9D };
+  STATIC CONST UINT8  OvOnly[]    = { 0x2E, 0x9D };
+  STATIC CONST UINT8  Rep66Out[]  = { 0xF3, 0x66, 0x6F };
+  UINT8    Seg;
+  BOOLEAN  Addr32;
+  BOOLEAN  OpSize32;
+  BOOLEAN  Rep;
+  UINTN    Off;
+
+  Off = Vm86DecodePrefixes (OvThen66, sizeof (OvThen66), &Seg, &Addr32,
+                            &OpSize32, &Rep);
+  if ((Off != 2) || (Seg != 0x2E) || !OpSize32) {
+    KAT_FAIL (VM86_POPF_PREFIX_ORDER,
+              "%a", "2E 66 9D did not decode as o32 CS: POPFD");
+    return;
+  }
+  Off = Vm86DecodePrefixes (SsThen66, sizeof (SsThen66), &Seg, &Addr32,
+                            &OpSize32, &Rep);
+  if ((Off != 2) || (Seg != 0x36) || !OpSize32) {
+    KAT_FAIL (VM86_POPF_PREFIX_ORDER,
+              "%a", "36 66 07 did not decode as o32 SS: POP ES");
+    return;
+  }
+  Off = Vm86DecodePrefixes (SixThenOv, sizeof (SixThenOv), &Seg, &Addr32,
+                            &OpSize32, &Rep);
+  if ((Off != 2) || (Seg != 0x2E) || !OpSize32) {
+    KAT_FAIL (VM86_POPF_PREFIX_ORDER,
+              "%a", "66 2E 9D (66 before the override) must decode the same");
+    return;
+  }
+  Off = Vm86DecodePrefixes (OvOnly, sizeof (OvOnly), &Seg, &Addr32,
+                            &OpSize32, &Rep);
+  if ((Off != 1) || OpSize32) {
+    KAT_FAIL (VM86_POPF_PREFIX_ORDER,
+              "%a", "2E 9D must remain a 16-bit POPF");
+    return;
+  }
+  Off = Vm86DecodePrefixes (Rep66Out, sizeof (Rep66Out), &Seg, &Addr32,
+                            &OpSize32, &Rep);
+  if ((Off != 2) || !Rep || !OpSize32) {
+    KAT_FAIL (VM86_POPF_PREFIX_ORDER,
+              "%a", "F3 66 6F must decode as rep o32 OUTSD");
+    return;
+  }
+  KAT_PASS (VM86_POPF_PREFIX_ORDER);
+}
+
+//
+// v52 (audit H-3): I/O instruction length must be decoded, never guessed.  A
+// bare 6C/6E/EC/EE is one byte; E4-E7 carry an imm8; prefixes (including REX)
+// extend it.  An unknown/non-I/O byte must report failure so the caller halts
+// instead of skipping a made-up number of bytes.
+//
+STATIC
+VOID
+KatIoInsnLengthDecode (
+  VOID
+  )
+{
+  STATIC CONST UINT8  InImm[]  = { 0xE4, 0x60 };
+  STATIC CONST UINT8  InDx[]   = { 0xEC };
+  STATIC CONST UINT8  OutImm[] = { 0x66, 0xE5, 0x00, 0x00 };
+  STATIC CONST UINT8  Outs[]   = { 0xF3, 0x6C };
+  STATIC CONST UINT8  Prefixed[] = { 0x67, 0x66, 0x6F };
+  STATIC CONST UINT8  ShortImm[] = { 0xE4 };
+  STATIC CONST UINT8  NotIo[]  = { 0x90 };
+  UINTN  Len;
+
+  if (!VmxIoInsnLengthFromBytes (InImm, sizeof (InImm), &Len) || (Len != 2)) {
+    KAT_FAIL (IO_INSN_LENGTH_DECODE, "%a", "E4 60 must be 2 bytes");
+    return;
+  }
+  if (!VmxIoInsnLengthFromBytes (InDx, sizeof (InDx), &Len) || (Len != 1)) {
+    KAT_FAIL (IO_INSN_LENGTH_DECODE, "%a", "EC must be 1 byte");
+    return;
+  }
+  if (!VmxIoInsnLengthFromBytes (OutImm, sizeof (OutImm), &Len) || (Len != 3)) {
+    KAT_FAIL (IO_INSN_LENGTH_DECODE, "%a", "66 E5 imm8 must be 3 bytes");
+    return;
+  }
+  if (!VmxIoInsnLengthFromBytes (Outs, sizeof (Outs), &Len) || (Len != 2)) {
+    KAT_FAIL (IO_INSN_LENGTH_DECODE, "%a", "F3 6C must be 2 bytes");
+    return;
+  }
+  if (!VmxIoInsnLengthFromBytes (Prefixed, sizeof (Prefixed), &Len) || (Len != 3)) {
+    KAT_FAIL (IO_INSN_LENGTH_DECODE, "%a", "67 66 6F must be 3 bytes");
+    return;
+  }
+  if (VmxIoInsnLengthFromBytes (ShortImm, sizeof (ShortImm), &Len)) {
+    KAT_FAIL (IO_INSN_LENGTH_DECODE,
+              "%a", "E4 without its imm8 must not report a length");
+    return;
+  }
+  if (VmxIoInsnLengthFromBytes (NotIo, sizeof (NotIo), &Len)) {
+    KAT_FAIL (IO_INSN_LENGTH_DECODE, "%a", "0x90 is not an I/O instruction");
+    return;
+  }
+  KAT_PASS (IO_INSN_LENGTH_DECODE);
+}
+
+//
+// v52 (audit M-3): SI/DI wrap at the in-force address size.
+//
+STATIC
+VOID
+KatStringIoIndexWrap (
+  VOID
+  )
+{
+  if (StringIoStepIndex (0xFFFF, 1, 0xFFFF) != 0) {
+    KAT_FAIL (STRING_IO_INDEX_WRAP, "%a", "16-bit 0xFFFF+1 must wrap to 0");
+    return;
+  }
+  if (StringIoStepIndex (0xFFFF, 2, 0xFFFF) != 1) {
+    KAT_FAIL (STRING_IO_INDEX_WRAP, "%a", "16-bit 0xFFFF+2 must wrap to 1");
+    return;
+  }
+  if (StringIoStepIndex (0xFFFFFFFF, 4, 0xFFFFFFFF) != 3) {
+    KAT_FAIL (STRING_IO_INDEX_WRAP,
+              "%a", "32-bit 0xFFFFFFFF+4 must wrap to 3 (not 2^32+3)");
+    return;
+  }
+  if (StringIoStepIndex (0xFFFFFFFFFFFFFFFFull, 1, ~(UINT64)0) != 0) {
+    KAT_FAIL (STRING_IO_INDEX_WRAP, "%a", "64-bit wrap must be modulo 2^64");
+    return;
+  }
+  if (StringIoStepIndex (0x1000, 4, 0xFFFF) != 0x1004) {
+    KAT_FAIL (STRING_IO_INDEX_WRAP, "%a", "in-range step must be unchanged");
+    return;
+  }
+  KAT_PASS (STRING_IO_INDEX_WRAP);
+}
+
+//
+// v52 (audit M-6): a SIPI vector page must be conventional low RAM.  The
+// measured OS vectors are 0x01 and 0x87; 0xA0+ is the VGA/ROM aperture.
+//
+STATIC
+VOID
+KatSipiVectorRange (
+  VOID
+  )
+{
+  if (!SipiVectorPageIsLowRam (0x01) || !SipiVectorPageIsLowRam (0x87) ||
+      !SipiVectorPageIsLowRam (0x9F)) {
+    KAT_FAIL (SIPI_VECTOR_RANGE,
+              "%a", "a conventional low-RAM vector was refused");
+    return;
+  }
+  if (SipiVectorPageIsLowRam (0xA0) || SipiVectorPageIsLowRam (0xF0) ||
+      SipiVectorPageIsLowRam (0xFF)) {
+    KAT_FAIL (SIPI_VECTOR_RANGE,
+              "%a", "an aperture vector (0xA0000+) was accepted");
+    return;
+  }
+  KAT_PASS (SIPI_VECTOR_RANGE);
+}
+
+//
+// v52 (audit H-3b): the diagnostic/ratchet reset must clear every class of
+// state the launch path relies on (per-CPU ratchets, log budgets, the
+// "previous exit reason" the VM-entry dump reads).  The self-test dirties
+// representative fields and runs the exact reset the launch calls.
+//
+STATIC
+VOID
+KatDiagResetSemantics (
+  VOID
+  )
+{
+  if (!VmxExitDiagnosticsResetSelfTest ()) {
+    KAT_FAIL (DIAG_RESET_SEMANTICS,
+              "%a", "a diagnostic/ratchet field survived VmxExitResetDiagnostics");
+    return;
+  }
+  KAT_PASS (DIAG_RESET_SEMANTICS);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -7264,6 +7527,16 @@ EmulatorKAT (
   //
   KatPclmulqdq_carry ();
   KatPclmulqdq_lane01 ();
+
+  //
+  // v52 audit additions: C-1, H-1, H-3, M-3, M-6.
+  //
+  KatVm86WindowPolicy ();
+  KatVm86PopfPrefixOrder ();
+  KatIoInsnLengthDecode ();
+  KatStringIoIndexWrap ();
+  KatSipiVectorRange ();
+  KatDiagResetSemantics ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",

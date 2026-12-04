@@ -456,10 +456,15 @@ ASM_PFX(AsmVmxLaunchTrampoline):
 # -----------------------------------------------------------------------------
 # UINT32 AsmVmfunc(UINT32 EptpIndex)
 #   Only present if VMFUNC is enabled.  We emit it for completeness.
+#
+#   v52 (audit L-7): this is the MS x64 file, so the first argument is in
+#   %ecx, not %edi (that is the SysV register, and the two files are otherwise
+#   identical).  There is no caller today; using the wrong register would make
+#   a future one execute VMFUNC with a garbage EPTP index.
 # -----------------------------------------------------------------------------
 ASM_GLOBAL ASM_PFX(AsmVmfunc)
 ASM_PFX(AsmVmfunc):
-    movl    %edi, %eax
+    movl    %ecx, %eax
     vmfunc
     xorl    %eax, %eax
     ret

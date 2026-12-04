@@ -1075,7 +1075,13 @@ VmxSetupVmcsHost (
   HOST_WRITE_OR_FAIL (VMCS_HOST_FS_BASE, AsmReadMsr64 (MSR_IA32_FS_BASE));
   HOST_WRITE_OR_FAIL (VMCS_HOST_GS_BASE,
                       VmxHostGetRelocatedSymbol ((UINTN)&gGuest[CpuIndex]));
-  HOST_WRITE_OR_FAIL (VMCS_HOST_TR_BASE, (UINTN)gVmxHostBlock.Tss);
+  //
+  // H-2: this CPU's own host TSS slot.  The GDT descriptor at 0x18 is shared
+  // (VM exit takes the base from this field, not from the descriptor), but
+  // the page/bytes are no longer shared by every vCPU.
+  //
+  HOST_WRITE_OR_FAIL (VMCS_HOST_TR_BASE,
+                      (UINTN)VmxHostTssForCpu (CpuIndex, FALSE));
 
   // Host RIP is the relocated VM-exit entry; host RSP is private runtime data.
   HOST_WRITE_OR_FAIL (VMCS_HOST_RIP,
@@ -1142,10 +1148,33 @@ VmxSetupVmcsGuest (
   UINTN               Cr0;
   UINTN               Cr3;
   UINTN               Cr4;
+  UINTN               TssCpu;
   DEBUG ((DEBUG_INFO, "[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x%Lx Rsp=0x%Lx Rflags=0x%Lx\n", (UINT64)GuestRip, (UINT64)GuestRsp, (UINT64)GuestRflags));
   IA32_DESCRIPTOR     Gdtr;
   IA32_DESCRIPTOR     Idtr;
   UINT64              Efer;
+
+  TssCpu = (UINTN)(Ctx - gVmxContext);
+  if (TssCpu < SSE42HV_MAX_VCPU) {
+    //
+    // v52 (audit H-3b): every launch rebuilds the VMCS guest state, and the
+    // exit-path diagnostics/ratchets must not survive that.  This is the one
+    // point every launch funnels through (BSP cold boot, every AP, and both
+    // S3 re-launches).  The counters live in the RELOCATED image - the copy
+    // the exit path updates - so call through VmxHostGetRelocatedSymbol();
+    // a direct call would clear the original image's copies instead.  CPU 0
+    // also clears the file-scope log budgets; APs clear only their own slot,
+    // so concurrent AP launches cannot clobber the BSP's counters.
+    //
+    if (TssCpu == 0) {
+      ((VOID (*)(VOID))(UINTN)VmxHostGetRelocatedSymbol (
+         (UINTN)VmxExitResetAllDiagnostics)) ();
+    } else {
+      ((VOID (*)(UINTN))(UINTN)VmxHostGetRelocatedSymbol (
+         (UINTN)VmxExitResetDiagnostics)) (TssCpu);
+    }
+  }
+
   //
   // Segment access-rights descriptor encoding (SDM Vol. 3C, -24.4.1).
   // We construct the descriptor for a flat, present, data/code segment.
@@ -1255,10 +1284,21 @@ VmxSetupVmcsGuest (
   // hypervisor's own GDT, which holds a busy 64-bit TSS descriptor at
   // VMX_GDT_TSS_SEL, so point TR there.
   //
-  VmxWrite (VMCS_GUEST_TR_SELECTOR,      (UINTN)gVmxHostBlock.GuestTrSelector);
-  VmxWrite (VMCS_GUEST_TR_BASE,          (UINTN)gVmxHostBlock.Tss);
-  VmxWrite (VMCS_GUEST_TR_LIMIT,         0x67);   // sizeof(VMX_TSS_64) - 1
-  VmxWrite (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8b);   // 64-bit, busy TSS
+  {
+    UINTN  GuestTssCpu = (TssCpu < SSE42HV_MAX_VCPU) ? TssCpu : 0;
+
+    //
+    // H-2: the guest TR gets its own slot, not the host TR's page.  For a VM86
+    // guest the CPU walks the VME interrupt-redirection bitmap at TR base
+    // +0x48..+0x67; keeping that bitmap in a per-CPU guest slot means one
+    // vCPU's VM86 phase can never rewrite what another vCPU (or the host TR)
+    // is using.
+    //
+    VmxWrite (VMCS_GUEST_TR_SELECTOR,      (UINTN)gVmxHostBlock.GuestTrSelector);
+    VmxWrite (VMCS_GUEST_TR_BASE,          (UINTN)VmxHostTssForCpu (GuestTssCpu, TRUE));
+    VmxWrite (VMCS_GUEST_TR_LIMIT,         0x67);   // sizeof(VMX_TSS_64) - 1
+    VmxWrite (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8b);   // 64-bit, busy TSS
+  }
 
   VmxWrite (VMCS_GUEST_GDTR_BASE,  (UINTN)Gdtr.Base);
   VmxWrite (VMCS_GUEST_GDTR_LIMIT, Gdtr.Limit);

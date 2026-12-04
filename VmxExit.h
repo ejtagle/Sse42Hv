@@ -262,6 +262,93 @@ VmxExitArmPostBootTrace (
   );
 
 //
+// v52 (audit C-1): the VM86 linear-address window predicate.  A VM86 access is
+// legal only inside the 16-bit segment (EA + len - 1 <= 0xFFFF), below the
+// HMA, and outside the VGA/option-ROM apertures unless the segment the access
+// is relative to already lives there.  Pure; pinned by the boot KAT.
+//
+BOOLEAN
+Vm86GuestWindowOk (
+  IN UINT64  SegBase,
+  IN UINT64  Ea,
+  IN UINTN   Length
+  );
+
+//
+// v52 (audit H-1): legacy-prefix decoder.  Operand size must come from a 0x66
+// anywhere in the prefix run - including after a segment override - not from
+// the instruction's first byte.  Pure; pinned by the boot KAT.
+//
+UINTN
+Vm86DecodePrefixes (
+  IN  CONST UINT8  *Bytes,
+  IN  UINTN        Count,
+  OUT UINT8        *SegPrefix,
+  OUT BOOLEAN      *Addr32,
+  OUT BOOLEAN      *OpSize32,
+  OUT BOOLEAN      *Rep
+  );
+
+//
+// v52 (audit H-3): decode an I/O instruction's length from its bytes instead of
+// guessing one when the VMCS field is unreadable.  Pure; pinned by the boot KAT.
+//
+BOOLEAN
+VmxIoInsnLengthFromBytes (
+  IN  CONST UINT8  *Bytes,
+  IN  UINTN        Available,
+  OUT UINTN        *Length
+  );
+
+//
+// v52 (audit M-3): string-index update wrapped at the in-force address size
+// (16/32/64).  Pure; pinned by the boot KAT.
+//
+UINT64
+StringIoStepIndex (
+  IN UINT64  Index,
+  IN UINT64  Step,
+  IN UINT64  Mask
+  );
+
+//
+// v52 (audit M-6): a SIPI vector must land in conventional low RAM
+// (0x00000-0x9FFFF); anything else is a guest-chosen entry point into an
+// aperture and is refused.  Pure; pinned by the boot KAT.
+//
+BOOLEAN
+SipiVectorPageIsLowRam (
+  IN UINT8  Vector
+  );
+
+//
+// v52 (audit H-3b): reset the exit-path diagnostics/ratchets for one CPU, or
+// for every CPU plus the file-scope log budgets.  The exit path runs from the
+// relocated image, so callers must invoke these through
+// VmxHostGetRelocatedSymbol() - a direct call clears the original image's
+// copies, which the exit path never reads.
+//
+VOID
+VmxExitResetDiagnostics (
+  IN UINTN  CpuIndex
+  );
+
+VOID
+VmxExitResetAllDiagnostics (
+  VOID
+  );
+
+//
+// v52 (audit H-3b): boot self-test for the reset above (dirties representative
+// per-CPU ratchets and log budgets, resets, checks they are zero).
+//
+BOOLEAN
+EFIAPI
+VmxExitDiagnosticsResetSelfTest (
+  VOID
+  );
+
+//
 // Real-mode (VM86) interrupt frame.  The push and the IRET pop are exported so
 // the in-guest KAT can round-trip a frame through the exact code the VM86
 // emulation uses (SDM: [SP]=IP, [SP+2]=CS, [SP+4]=FLAGS).  See VmxExit.c.

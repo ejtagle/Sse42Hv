@@ -5651,7 +5651,8 @@ SipiSetupVm86Guest (
   // already correct and needs no restore on this path.
   //
   if (EFI_ERROR (VmxWrite (VMCS_GUEST_TR_SELECTOR, (UINTN)gVmxHostBlock.GuestTrSelector)) ||
-      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_BASE, (UINTN)gVmxHostBlock.Tss)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_BASE,
+                           (UINTN)VmxHostTssForCpu (CpuIndex, TRUE))) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_TR_LIMIT, 0x67)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8B))) {
     return EFI_DEVICE_ERROR;

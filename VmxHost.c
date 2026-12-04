@@ -196,7 +196,24 @@ VMX_DESCRIPTOR_POINTER  gVmxHostIdtr;
 #define VMX_HOST_ARENA_PER_CPU_PAGES \
   (VMX_HOST_ARENA_CPU_BASE_PAGES + VMX_HOST_ARENA_S3_PARK_PAGES + \
    VMX_HOST_ARENA_CPU_HEADROOM + VMX_HOST_ARENA_STACK_POOL_PAGES)
-#define VMX_HOST_ARENA_INFRA_PAGES    70  // PML4 + PDPT + 64 PDs + GDT + TSS + IDT + teardown mailbox
+//
+// H-2: the TSS is no longer one page shared by every vCPU and by both the
+// host TR and the VM86 guest TR.  Each CPU owns TWO slots of
+// VMX_TSS_SLOT_STRIDE bytes - one for the host TR, one for the guest TR - in
+// a single fixed block.  Two slots per CPU because the host TR and the VM86
+// guest TR have different consumers (VM-exit TR reload vs. the VME interrupt
+// redirection bitmap) and must not alias; a fixed block because the slots
+// must survive S3 and be addressable from the relocated exit path without a
+// per-CPU allocation (the S3 park VMCS is built from the BSP).
+//
+// The VME redirection bitmap lives at TSS+0x48..0x67 (IomapBase = 0x68), so
+// a 0x80-byte stride keeps every slot's bitmap inside its own slot.  The
+// static assertions below make a layout drift a build error.
+//
+#define VMX_TSS_SLOT_STRIDE           0x80
+#define VMX_TSS_SLOTS_PER_CPU         2
+#define VMX_TSS_SLOT_PAGES            4    // 64 CPUs * 2 slots * 0x80 = 16 KiB
+#define VMX_HOST_ARENA_INFRA_PAGES    74  // PML4 + PDPT + 64 PDs + GDT + TSS slots + IDT + teardown mailbox
 #define VMX_HOST_ARENA_ALIGNMENT      4096
 #define VMX_HOST_PHYSICAL_LIMIT       0x1000000000ULL  // 2^36, Wolfdale MAXPHYADDR
 
@@ -689,17 +706,41 @@ VmxHostBuildGdtAndTss (
 {
   UINT8      *Gdt;
   UINT16      GdtLimit;
-  VMX_TSS_64  *Tss;
+  VMX_TSS_64 *Tss;
+  UINTN       Slot;
+
+  STATIC_ASSERT (sizeof (VMX_TSS_64) <= VMX_TSS_SLOT_STRIDE,
+                 "a VMX_TSS_64 (including the VME bitmap at +0x48..+0x67) "
+                 "must fit inside one per-vCPU TSS slot");
+  STATIC_ASSERT (SSE42HV_MAX_VCPU * VMX_TSS_SLOTS_PER_CPU *
+                   VMX_TSS_SLOT_STRIDE <= VMX_TSS_SLOT_PAGES * SIZE_4KB,
+                 "VMX_TSS_SLOT_PAGES is too small for every vCPU's host+guest "
+                 "TSS slot");
+  STATIC_ASSERT (VMX_TSS_SLOTS_PER_CPU == 2,
+                 "the slot map below assumes host=2*cpu, guest=2*cpu+1");
 
   Gdt = (UINT8 *)VmxHostAllocAlignedRuntimePages (1);
-  Tss = (VMX_TSS_64 *)VmxHostAllocAlignedRuntimePages (1);
+  Tss = (VMX_TSS_64 *)VmxHostAllocAlignedRuntimePages (VMX_TSS_SLOT_PAGES);
   if (Gdt == NULL || Tss == NULL) {
     return EFI_OUT_OF_RESOURCES;
   }
 
   ZeroMem (Gdt, SIZE_4KB);
-  ZeroMem (Tss, sizeof (*Tss));
-  Tss->IomapBase = sizeof (*Tss);
+  ZeroMem (Tss, VMX_TSS_SLOT_PAGES * SIZE_4KB);
+  //
+  // Every slot is a valid 64-bit TSS with its I/O map base at the
+  // architectural offset, and every slot's VME redirection bitmap
+  // (IomapBase - 32 .. IomapBase + 31 = +0x48..+0x67) is zero: "redirect
+  // every vector through the V86 IVT", which is what a VM86 guest needs.
+  // The bitmap must be zero in EVERY slot, not just the first one: with
+  // H-2 each CPU now uses its own guest slot.
+  //
+  for (Slot = 0; Slot < SSE42HV_MAX_VCPU * VMX_TSS_SLOTS_PER_CPU; Slot++) {
+    VMX_TSS_64  *SlotTss =
+      (VMX_TSS_64 *)((UINT8 *)Tss + Slot * VMX_TSS_SLOT_STRIDE);
+
+    SlotTss->IomapBase = sizeof (VMX_TSS_64);
+  }
 
   //
   // Code segment (selector 0x08): L=1, D=0, P=1, S=1, type=0xB (exec/read).
@@ -763,6 +804,88 @@ VmxHostBuildGdtAndTss (
   gVmxHostGdtr.Base = (UINT64)(UINTN)Gdt;
 
   return EFI_SUCCESS;
+}
+
+/**
+  Return this CPU's TSS slot.
+
+  H-2 (v52 audit): the host TR and the VM86 guest TR used to be the same page
+  for every vCPU, and all vCPUs shared it.  The page is now divided into two
+  slots per CPU:
+
+    slot 2*Cpu     host TR - only VM-exit's TR reload and the (unused) RSP0
+                   privilege-transition stack ever look at it;
+    slot 2*Cpu + 1 guest TR - carries the 32-byte VME interrupt-redirection
+                   bitmap at +0x48..+0x67 that a CR4.VME `INT n` in VM86
+                   walks, and nothing the host relies on.
+
+  The GDT's 0x18 descriptor still points at slot 0: on VM exit the processor
+  validates the descriptor's TYPE from the GDT and takes the BASE from
+  VMCS_HOST_TR_BASE (SDM 26.2.2), so one descriptor serves every CPU while the
+  per-CPU base supplies the isolation.
+
+  @param[in] Cpu    Logical CPU index (clamped to SSE42HV_MAX_VCPU-1).
+  @param[in] Guest  TRUE for the VM86 guest slot, FALSE for the host slot.
+
+  @return The slot, or NULL if the TSS block has not been built yet.
+**/
+VOID *
+VmxHostTssForCpu (
+  IN UINTN    Cpu,
+  IN BOOLEAN  Guest
+  )
+{
+  UINTN  Slot;
+
+  if (gVmxHostBlock.Tss == NULL) {
+    return NULL;
+  }
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    Cpu = SSE42HV_MAX_VCPU - 1;
+  }
+  Slot = Cpu * VMX_TSS_SLOTS_PER_CPU + (Guest ? 1u : 0u);
+  return (VOID *)((UINT8 *)gVmxHostBlock.Tss +
+                  Slot * VMX_TSS_SLOT_STRIDE);
+}
+
+/**
+  Is [Base, Base+Length) entirely inside a range this driver itself allocated
+  and therefore knows is mapped, RAM-backed and guest-unreachable?
+
+  Used by the DIAG-only range asserts on the few remaining raw dereferences in
+  the VM-exit path (the host identity page tables, the AP teardown mailbox).
+  A guest-controlled address reaching one of those asserts is a C-1-class bug;
+  in a DIAG build it trips loudly here instead of faulting somewhere further
+  down, and in a shipped build the assert compiles out.
+
+  @param[in] Base    Start of the range.
+  @param[in] Length  Length in bytes (0 is allowed and returns FALSE).
+
+  @retval TRUE   the whole range is inside the relocated image or the arena.
+**/
+BOOLEAN
+VmxHostRangeIsHostOwned (
+  IN UINT64  Base,
+  IN UINT64  Length
+  )
+{
+  UINT64  End;
+
+  if ((Length == 0) || (Base + Length < Base)) {
+    return FALSE;
+  }
+  End = Base + Length;
+  if ((mRelocatedImageBase != 0) &&
+      (Base >= (UINT64)mRelocatedImageBase) &&
+      (End <= (UINT64)mRelocatedImageBase + mRelocatedImageSize)) {
+    return TRUE;
+  }
+  if ((mHostArenaBase != 0) &&
+      (Base >= (UINT64)mHostArenaBase) &&
+      (End <= (UINT64)mHostArenaBase + mHostArenaSize)) {
+    return TRUE;
+  }
+  return FALSE;
 }
 
 // -------------------------------------------------------------------
@@ -959,10 +1082,19 @@ VmxHostReadGuestPhysical (
   )
 {
   (VOID)Context;
-  if (Buffer == NULL || Length == 0 ||
-      PhysicalAddress >= VMX_HOST_PHYSICAL_LIMIT ||
-      (UINT64)(Length - 1) >= VMX_HOST_PHYSICAL_LIMIT - PhysicalAddress) {
+  if (Buffer == NULL || Length == 0) {
     return EFI_INVALID_PARAMETER;
+  }
+  //
+  // v52 (audit L-2): an out-of-range PHYSICAL address is an architectural
+  // page fault, not a bad call.  EmulatorTransferGuestMemory maps
+  // EFI_INVALID_PARAMETER to #GP and EFI_NO_MAPPING to #PF; a guest PTE that
+  // points above the enforced 36-bit width must raise #PF(#0/RSVD), like any
+  // other unmapped translation.
+  //
+  if (PhysicalAddress >= VMX_HOST_PHYSICAL_LIMIT ||
+      (UINT64)(Length - 1) >= VMX_HOST_PHYSICAL_LIMIT - PhysicalAddress) {
+    return EFI_NO_MAPPING;
   }
   CopyMem (Buffer, (CONST VOID *)(UINTN)PhysicalAddress, Length);
   return EFI_SUCCESS;
@@ -978,10 +1110,12 @@ VmxHostWriteGuestPhysical (
   )
 {
   (VOID)Context;
-  if (Buffer == NULL || Length == 0 ||
-      PhysicalAddress >= VMX_HOST_PHYSICAL_LIMIT ||
-      (UINT64)(Length - 1) >= VMX_HOST_PHYSICAL_LIMIT - PhysicalAddress) {
+  if (Buffer == NULL || Length == 0) {
     return EFI_INVALID_PARAMETER;
+  }
+  if (PhysicalAddress >= VMX_HOST_PHYSICAL_LIMIT ||
+      (UINT64)(Length - 1) >= VMX_HOST_PHYSICAL_LIMIT - PhysicalAddress) {
+    return EFI_NO_MAPPING;              // out-of-range physical = #PF (#L-2)
   }
   CopyMem ((VOID *)(UINTN)PhysicalAddress, Buffer, Length);
   return EFI_SUCCESS;
@@ -1849,8 +1983,11 @@ VmxHostArenaBudgetSelfTest (
                    VMX_HOST_ARENA_S3_PARK_PAGES +
                    VMX_HOST_ARENA_CPU_HEADROOM +
                    VMX_HOST_ARENA_STACK_POOL_PAGES;
-  // 1 PML4 + 1 PDPT + 64 PDs + 1 GDT + 1 TSS + 1 IDT + 1 teardown mailbox.
-  RequiredInfra  = 1 + 1 + 64 + 1 + 1 + 1 + 1;
+  // 1 PML4 + 1 PDPT + 64 PDs + 1 legacy (32-bit PAE) PDPT + 1 GDT + TSS slots
+  // + 1 IDT + 1 AP-teardown mailbox.  The legacy PDPT was missing from the old
+  // count; the arena's +1 slack page hid it.  H-2 then takes the TSS from one
+  // page to VMX_TSS_SLOT_PAGES.
+  RequiredInfra  = 1 + 1 + 64 + 1 + 1 + VMX_TSS_SLOT_PAGES + 1 + 1;
 
   if (VMX_HOST_ARENA_PER_CPU_PAGES < RequiredPerCpu) {
     return FALSE;

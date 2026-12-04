@@ -806,6 +806,11 @@ VmxApTeardownSelf (
   Ctx->VmxOn = FALSE;
 
   if (Phys != 0 && CpuIndex < SSE42HV_MAX_VCPU) {
+    //
+    // Driver-owned: Phys is the arena-backed AP-teardown mailbox published in
+    // gVmxHostBlock, never a guest value.  DIAG assert pins that.
+    //
+    VMX_HOST_OWNED_ASSERT (Phys, 1 + SSE42HV_MAX_VCPU);
     *(volatile UINT8 *)(UINTN)(Phys + 1 + CpuIndex) = 1;
     MemoryFence ();
   }
@@ -1060,28 +1065,282 @@ VmxDr6AfterSingleStep (
 // descriptor (triple fault at RIP 0x93).
 //
 STATIC
-UINT64
+BOOLEAN
 Vm86SegBase (
-  IN UINT8  SegPrefix
+  IN  UINT8   SegPrefix,
+  OUT UINT64  *Base
   )
 {
-  UINTN   Base = 0;
-  UINT32  Field;
+  UINTN   Selector = 0;
+  UINTN   BaseVal  = 0;
+  UINT32  SelField;
+  UINT32  BaseField;
 
   switch (SegPrefix) {
-    case 0x26: Field = VMCS_GUEST_ES_BASE; break;
-    case 0x2E: Field = VMCS_GUEST_CS_BASE; break;
-    case 0x36: Field = VMCS_GUEST_SS_BASE; break;
-    case 0x64: Field = VMCS_GUEST_FS_BASE; break;
-    case 0x65: Field = VMCS_GUEST_GS_BASE; break;
-    default:   Field = VMCS_GUEST_DS_BASE; break;
+    case 0x26: SelField = VMCS_GUEST_ES_SELECTOR; BaseField = VMCS_GUEST_ES_BASE; break;
+    case 0x2E: SelField = VMCS_GUEST_CS_SELECTOR; BaseField = VMCS_GUEST_CS_BASE; break;
+    case 0x36: SelField = VMCS_GUEST_SS_SELECTOR; BaseField = VMCS_GUEST_SS_BASE; break;
+    case 0x64: SelField = VMCS_GUEST_FS_SELECTOR; BaseField = VMCS_GUEST_FS_BASE; break;
+    case 0x65: SelField = VMCS_GUEST_GS_SELECTOR; BaseField = VMCS_GUEST_GS_BASE; break;
+    default:   SelField = VMCS_GUEST_DS_SELECTOR; BaseField = VMCS_GUEST_DS_BASE; break;
   }
-  (VOID)VmxRead (Field, &Base);
-  return (UINT64)Base;
+  //
+  // v52 (audit C-1): do not trust the base field on its own.  VM entry
+  // guarantees base == selector << 4 for a VM86 guest, and every writer in
+  // this driver maintains the identity, but the raw dereferences that used
+  // to consume this value assumed it.  Verify the architectural invariant
+  // here and refuse the instruction if the VMCS ever disagrees: a base that
+  // is not selector<<4 means the VMCS is not the state we think it is, and
+  // silently using it is exactly the C-1 class.
+  //
+  if (EFI_ERROR (VmxRead (SelField, &Selector)) ||
+      EFI_ERROR (VmxRead (BaseField, &BaseVal))) {
+    return FALSE;
+  }
+  if ((UINT64)BaseVal != ((UINT64)(Selector & 0xFFFF) << 4)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: segment %02x base 0x%lx != selector 0x%lx << 4 - "
+            "refusing the instruction\n",
+            (UINT32)SegPrefix, (UINT64)BaseVal, (UINT64)(Selector & 0xFFFF)));
+    return FALSE;
+  }
+  *Base = (UINT64)BaseVal;
+  return TRUE;
+}
+
+//
+// v52 (audit C-1): the VM86 linear-address window.
+//
+// A VM86 segment has a fixed 16-bit limit: an effective address (even one
+// computed with a 0x67 address-size override) must satisfy
+// EA + operand-size - 1 <= 0xFFFF, and the base is selector << 4 (checked by
+// Vm86SegBase).  The largest legal linear address is therefore
+// 0xFFFF0 + 0xFFFF = 0x10FFEF.
+//
+// Enforcing the limit is what closes the audit's "arbitrary 32-bit CPL0
+// access" class: before this, `67 0F 01 05 <disp32>` could compute any
+// 32-bit EA and the handler dereferenced segment_base + EA as a host
+// pointer in VMX root, i.e. straight at the local APIC, the RCBA/MSI window
+// or an unbacked hole.  With the limit enforced the whole address space a
+// VM86 guest can reach is the 1 MiB+64 KiB legacy window.
+//
+// Inside that window the legacy apertures are still reachable by a *segment
+// that lives there* (the VGA BIOS at 0xC0000, a VGA data segment at 0xA0000),
+// which is legitimate: those segments are the guest's own code/data.  What is
+// rejected is a computed access that lands in 0xA0000-0xFFFFF from a segment
+// outside it - the shape a descriptor-table instruction would need to aim at
+// chipset-decoded space without owning it.
+//
+#define VMX_VM86_MAX_EA         0xFFFFULL
+#define VMX_VM86_LINEAR_END     0x110000ULL   // 0xFFFF0 + 0xFFFF + 1
+
+STATIC UINT32 mVm86RejectCount;
+
+/**
+  Does (SegBase + Ea, Length) stay inside the architectural VM86 window and
+  outside the legacy apertures unless the segment itself lives there?
+
+  Pure function, exported for the boot KAT.
+
+  @param[in] SegBase  Guest segment base (already validated as selector << 4).
+  @param[in] Ea       Effective address (32-bit forms allowed, then bounded
+                      by the 64 KiB segment limit).
+  @param[in] Length   Access length in bytes (1..8).
+
+  @retval TRUE   the access is inside the guest's legal low-memory window.
+**/
+BOOLEAN
+Vm86GuestWindowOk (
+  IN UINT64  SegBase,
+  IN UINT64  Ea,
+  IN UINTN   Length
+  )
+{
+  UINT64  Start;
+  UINT64  End;
+
+  if ((Length == 0) || (Length > 8) || (Ea > VMX_VM86_MAX_EA) ||
+      ((UINT64)Length > (VMX_VM86_MAX_EA + 1) - Ea)) {
+    return FALSE;                     // 16-bit segment limit exceeded
+  }
+  Start = SegBase + Ea;
+  End   = Start + Length - 1;
+  if (Start > VMX_VM86_LINEAR_END || End >= VMX_VM86_LINEAR_END) {
+    return FALSE;
+  }
+  //
+  // Conventional low RAM (IVT/BDA/EBDA/trampolines) and the 0x100000-0x10FFEF
+  // HMA window (segment 0xFFFF0) are plain RAM.
+  //
+  if (End < 0xA0000) {
+    return TRUE;
+  }
+  if ((Start >= 0x100000) && (End < VMX_VM86_LINEAR_END)) {
+    return TRUE;
+  }
+  //
+  // VGA (0xA0000-0xBFFFF) and the option-ROM/shadow window (0xC0000-0xFFFFF):
+  // accepted only when the segment the access is relative to already lives
+  // there.  A segment elsewhere computing into this range is the C-1 write
+  // primitive, not a legitimate firmware access.
+  //
+  return (BOOLEAN)((SegBase >= 0xA0000) && (SegBase < 0x100000));
+}
+
+//
+// The checked guest-memory accessors for the VM86 handlers.  These are the
+// v52 replacement for every raw `*(volatile ...)(linear)` dereference the
+// audit's C-1 names.  They mirror Vm86StringIoMemory's proven choice: while a
+// firmware thunk runs (GuestVm86Mode) the guest CR3 is the driver's 32-bit
+// PAE identity PDPT, so the direct root physical accessor is exact; the SIPI
+// and S3-wake VM86 guests keep their own CR3, so those go through the page
+// walker (which reports failure instead of faulting).
+//
+STATIC
+BOOLEAN
+Vm86GuestRead (
+  IN  UINT64  Linear,
+  OUT VOID    *Buffer,
+  IN  UINTN   Length
+  )
+{
+  EFI_STATUS  Status;
+
+  if (gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode &&
+      gVmxHostBlock.Pdpt32Phys != 0) {
+    Status = VmxHostReadGuestPhysical (NULL, Linear, Buffer, Length);
+  } else {
+    Status = EmulatorReadGuestMemory (Linear, Buffer, Length);
+  }
+  return (BOOLEAN)(Status == EFI_SUCCESS);
+}
+
+STATIC
+BOOLEAN
+Vm86GuestWrite (
+  IN UINT64       Linear,
+  IN CONST VOID  *Buffer,
+  IN UINTN        Length
+  )
+{
+  EFI_STATUS  Status;
+
+  if (gVmxContext[VmxExitCpuIndex ()].GuestVm86Mode &&
+      gVmxHostBlock.Pdpt32Phys != 0) {
+    Status = VmxHostWriteGuestPhysical (NULL, Linear, Buffer, Length);
+  } else {
+    Status = EmulatorWriteGuestMemory (Linear, Buffer, Length);
+  }
+  return (BOOLEAN)(Status == EFI_SUCCESS);
+}
+
+/**
+  Count and report (first few per boot) a rejected VM86 guest address.  The
+  caller then takes the ordinary "instruction not emulated" path, which skips
+  and resumes - the shipped policy for a VM86 #GP (PcdSse42HvVm86GpHalt is
+  FALSE).  Nothing here halts or faults in VMX root.
+**/
+STATIC
+BOOLEAN
+Vm86RejectAccess (
+  IN UINT64  Linear,
+  IN UINT64  SegBase,
+  IN UINT64  Ea,
+  IN UINTN   Length,
+  IN BOOLEAN Write
+  )
+{
+  mVm86RejectCount++;
+  if ((mVm86RejectCount <= 8) || ((mVm86RejectCount % 256) == 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: rejected %a linear=0x%lx (seg=0x%lx ea=0x%lx "
+            "len=%lu) - outside the 16-bit window/aperture policy (%lu)\n",
+            Write ? "write" : "read", Linear, SegBase, Ea, (UINT64)Length,
+            (UINT64)mVm86RejectCount));
+  }
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+Vm86ReadSeg (
+  IN  UINT64  SegBase,
+  IN  UINT64  Ea,
+  OUT VOID    *Buffer,
+  IN  UINTN   Length
+  )
+{
+  if (!Vm86GuestWindowOk (SegBase, Ea, Length)) {
+    return Vm86RejectAccess (SegBase + Ea, SegBase, Ea, Length, FALSE);
+  }
+  if (!Vm86GuestRead (SegBase + Ea, Buffer, Length)) {
+    //
+    // A rejected/failed VM86 access takes the generic "skip and resume" path
+    // (the real-mode IVT cannot deliver a #PF), so any pending emulator fault
+    // recorded by the page walker must not leak into the next instruction.
+    //
+    EmulatorClearPendingFault ();
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: guest read failed at linear=0x%lx len=%lu\n",
+            (UINT64)(SegBase + Ea), (UINT64)Length));
+    return FALSE;
+  }
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+Vm86WriteSeg (
+  IN UINT64       SegBase,
+  IN UINT64       Ea,
+  IN CONST VOID  *Buffer,
+  IN UINTN        Length
+  )
+{
+  if (!Vm86GuestWindowOk (SegBase, Ea, Length)) {
+    return Vm86RejectAccess (SegBase + Ea, SegBase, Ea, Length, TRUE);
+  }
+  if (!Vm86GuestWrite (SegBase + Ea, Buffer, Length)) {
+    EmulatorClearPendingFault ();
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: guest write failed at linear=0x%lx len=%lu\n",
+            (UINT64)(SegBase + Ea), (UINT64)Length));
+    return FALSE;
+  }
+  return TRUE;
+}
+
+/**
+  Absolute (segment-independent) checked read for the few low-memory tables a
+  VM86 guest addresses without a segment base (the real-mode IVT).  Only
+  conventional low RAM is accepted: an absolute access has no segment window
+  to justify the apertures.
+**/
+STATIC
+BOOLEAN
+Vm86ReadLinear (
+  IN  UINT64  Linear,
+  OUT VOID    *Buffer,
+  IN  UINTN   Length
+  )
+{
+  if ((Length == 0) || (Linear + Length < Linear) ||
+      (Linear + Length > 0xA0000)) {
+    return Vm86RejectAccess (Linear, 0, Linear, Length, FALSE);
+  }
+  if (!Vm86GuestRead (Linear, Buffer, Length)) {
+    EmulatorClearPendingFault ();
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: low-memory read failed at linear=0x%lx len=%lu\n",
+            (UINT64)Linear, (UINT64)Length));
+    return FALSE;
+  }
+  return TRUE;
 }
 
 //------------------------------------------------------------------------------
 // Descriptor-table operand decode for a VM86 guest (LGDT/LIDT/SGDT/SIDT).
+//
 //
 // Op points at the ModR/M byte; Regs holds the eight architectural 32-bit GPRs
 // in ModR/M register order (EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI).  Returns
@@ -1209,6 +1468,63 @@ Vm86DecodeDtOperand (
     *Ea = (UINTN)EaVal;
     return Ix - 1;
   }
+}
+
+/**
+  Fetch a descriptor-table instruction's ModR/M operand from guest memory.
+
+  v52 (audit C-1): Vm86DecodeDtOperand is a pure decoder over bytes, but the
+  handler used to hand it a raw host pointer at CS.base + RIP + 2 - a
+  guest-controlled address dereferenced in VMX root.  Fetch up to the six
+  bytes an operand can occupy (ModR/M + SIB + disp32) through the checked
+  accessor instead, then decode the private copy.
+
+  A form whose operand bytes extend past the 16-bit CS limit (or past what
+  could be read) is reported as VM86_DT_OPERAND_REGISTER, i.e. "not a usable
+  memory operand", and the caller skips the instruction.
+
+  @param[in]  CsBase    Guest CS base (validated).
+  @param[in]  OpcodeRip Guest RIP of the 0F 01 opcode (prefixes consumed).
+  @param[in]  Addr32    TRUE if a 0x67 prefix selected 32-bit addressing.
+  @param[in]  Regs      The eight guest GPRs in ModR/M order.
+  @param[out] Ea        Decoded effective address.
+
+  @return Operand bytes after the ModR/M byte, or VM86_DT_OPERAND_REGISTER.
+**/
+STATIC
+UINTN
+Vm86FetchDtOperand (
+  IN  UINT64        CsBase,
+  IN  UINT64        OpcodeRip,
+  IN  BOOLEAN       Addr32,
+  IN  CONST UINT32  *Regs,
+  OUT UINTN         *Ea
+  )
+{
+  UINT8  Bytes[6];
+  UINTN  Have = 0;
+  UINTN  Op;
+  UINTN  k;
+
+  for (k = 0; k < sizeof (Bytes); k++) {
+    if (!Vm86ReadSeg (CsBase, OpcodeRip + 2 + k, &Bytes[k], 1)) {
+      break;
+    }
+    Have++;
+  }
+  if (Have == 0) {
+    return VM86_DT_OPERAND_REGISTER;
+  }
+  Op = Vm86DecodeDtOperand (Bytes, Addr32, Regs, Ea);
+  if ((Op != VM86_DT_OPERAND_REGISTER) && ((1 + Op) > Have)) {
+    //
+    // The decoder wanted operand bytes the guest cannot legally supply at
+    // this RIP (the operand crosses the 64 KiB segment limit): architecturally
+    // a #GP, so refuse instead of decoding from zero-filled bytes.
+    //
+    return VM86_DT_OPERAND_REGISTER;
+  }
+  return Op;
 }
 
 //------------------------------------------------------------------------------
@@ -1555,12 +1871,13 @@ EmulateVm86StringIo (
   Index  = X86GetGpr64 (IsOut ? REG_RSI : REG_RDI) & IndexMask;
   Port   = (UINT16)(X86GetGpr64 (REG_RDX) & 0xFFFF);
   Down   = (BOOLEAN)((Rflags & BIT10) != 0);          // DF
-  SegBase = IsOut ? Vm86SegBase (SegPrefix) : 0;
-  if (!IsOut) {
-    UINTN  EsBase = 0;
-
-    (VOID)VmxRead (VMCS_GUEST_ES_BASE, &EsBase);
-    SegBase = (UINT64)EsBase;
+  //
+  // v52 (audit C-1): the segment base is guest-controlled state; validate it
+  // (Vm86SegBase checks base == selector << 4) instead of trusting it.  INS
+  // always uses ES:DI and ignores an override; OUTS uses the override segment.
+  //
+  if (!Vm86SegBase (IsOut ? SegPrefix : 0x26, &SegBase)) {
+    return FALSE;
   }
 
   //
@@ -1589,6 +1906,17 @@ EmulateVm86StringIo (
   Terminated = 0;
   while (Count != 0 && Terminated < MaxTerms) {
     Linear = SegBase + Index;
+    //
+    // v52 (audit C-1, string-I/O form): with a 0x67 prefix the index register
+    // is 32-bit, so an unchecked SegBase + Index could leave the guest's
+    // 16-bit segment (architecturally a #GP) and reach arbitrary physical
+    // memory below 64 GiB through the root accessor.  Apply the same window
+    // predicate the descriptor-table handlers use before every element.
+    //
+    if (!Vm86GuestWindowOk (SegBase, Index, Size)) {
+      (VOID)Vm86RejectAccess (Linear, SegBase, Index, Size, (BOOLEAN)!IsOut);
+      return FALSE;
+    }
 
     if (IsOut) {
       if (!Vm86StringIoMemory (FALSE, Linear, &Value, Size)) {
@@ -1844,13 +2172,13 @@ Vm86PopIretFrame (
 STATIC
 BOOLEAN
 EmulateVm86SoftwareInterrupt (
-  IN UINT8  Opcode,
-  IN UINTN  Rip,
-  IN UINTN  Lin,
-  IN UINT8  RawFirst
+  IN UINT8    Opcode,
+  IN UINTN    Rip,
+  IN UINTN    Lin,
+  IN BOOLEAN  OpSize32
   )
 {
-  UINTN   SsBase = 0;
+  UINT64  SsBase = 0;
   UINTN   Sp;
   UINTN   Size;
   UINT32  Value;
@@ -1860,7 +2188,11 @@ EmulateVm86SoftwareInterrupt (
   UINT16  Ip;
   UINT32  Flags;
 
-  if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase))) {
+  //
+  // v52 (audit C-1): validate the guest SS base (base == selector << 4)
+  // before it is used as a host-side stack address.
+  //
+  if (!Vm86SegBase (0x36, &SsBase)) {
     return FALSE;
   }
   Sp = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
@@ -1871,7 +2203,12 @@ EmulateVm86SoftwareInterrupt (
   // is always 1.  The 32-bit form also clears VM and RF in the image.
   //
   if (Opcode == 0x9C) {
-    Size = (RawFirst == 0x66) ? 4 : 2;
+    //
+    // v52 (audit H-1): operand size comes from the decoded prefix run
+    // (OpSize32), not from the first raw byte: `2E 66 9C` is a 32-bit PUSHF
+    // even though its first byte is the CS override.
+    //
+    Size = OpSize32 ? 4 : 2;
     if (Sp < Size) {
       return FALSE;
     }
@@ -1880,7 +2217,7 @@ EmulateVm86SoftwareInterrupt (
     if (Size == 4) {
       Value &= ~(UINT32)(BIT16 | BIT17);            // RF, VM cleared in the image
     }
-    if (EFI_ERROR (EmulatorWriteGuestMemory ((UINT64)SsBase + Sp - Size, &Value, Size))) {
+    if (!Vm86WriteSeg (SsBase, (UINT64)(Sp - Size), &Value, Size)) {
       return FALSE;
     }
     gGuestCurrent->OrigRsp =
@@ -1915,7 +2252,14 @@ EmulateVm86SoftwareInterrupt (
     UINTN   CsSel = 0;
 
     if (Opcode == 0xCD) {
-      Vector  = *(volatile UINT8 *)(UINTN)(Lin + 1);
+      //
+      // v52 (audit C-1): the imm8 vector byte is guest code; read it through
+      // the checked accessor (Lin is the opcode's linear address, already
+      // inside the CS window, so use it as the segment base for the check).
+      //
+      if (!Vm86ReadSeg ((UINT64)Lin, 0, &Vector, 1)) {
+        return FALSE;
+      }
       InsnLen = 2;
     } else if (Opcode == 0xCC) {
       Vector = 3;
@@ -1932,7 +2276,7 @@ EmulateVm86SoftwareInterrupt (
     if (Sp < 6) {
       return FALSE;
     }
-    if (EFI_ERROR (EmulatorReadGuestMemory ((UINT64)Vector * 4, Iv, sizeof (Iv)))) {
+    if (!Vm86ReadLinear ((UINT64)Vector * 4, Iv, sizeof (Iv))) {
       return FALSE;
     }
     Ip     = (UINT16)(Iv[0] | (Iv[1] << 8));
@@ -2031,6 +2375,62 @@ EmulateVm86SoftwareInterrupt (
 // counters themselves live near the top of the file, before the string-I/O
 // handler that also uses them.)
 //
+/**
+  Decode the legacy-prefix run in front of a VM86 instruction.
+
+  v52 (audit H-1): operand size must be decided by whether a 0x66 appears
+  ANYWHERE in the prefix run, not by the instruction's first raw byte.  With a
+  segment override in front (`2E 66 9D`, `36 66 07`) the first byte is the
+  override and the old `RawFirst == 0x66` tests decoded POPFD as POPF - the
+  exact SS:SP drift that triple-faulted the Thunk16 shim before.  Keep the
+  scan pure so the boot KAT can pin both prefix orders.
+
+  @param[in]  Bytes      Instruction bytes starting at the instruction.
+  @param[in]  Count      Number of valid bytes in Bytes.
+  @param[out] SegPrefix  Last segment-override byte, or 0.
+  @param[out] Addr32     0x67 seen.
+  @param[out] OpSize32   0x66 seen (operand size 32, wherever it appears).
+  @param[out] Rep        F2/F3 seen.
+
+  @return Number of prefix bytes; Bytes[return] is the opcode if
+          return < Count.
+**/
+UINTN
+Vm86DecodePrefixes (
+  IN  CONST UINT8  *Bytes,
+  IN  UINTN        Count,
+  OUT UINT8        *SegPrefix,
+  OUT BOOLEAN      *Addr32,
+  OUT BOOLEAN      *OpSize32,
+  OUT BOOLEAN      *Rep
+  )
+{
+  UINTN  i = 0;
+
+  *SegPrefix = 0;
+  *Addr32    = FALSE;
+  *OpSize32  = FALSE;
+  *Rep       = FALSE;
+  while (i < Count) {
+    UINT8  Pb = Bytes[i];
+
+    if ((Pb == 0x26) || (Pb == 0x2E) || (Pb == 0x36) || (Pb == 0x3E) ||
+        (Pb == 0x64) || (Pb == 0x65)) {
+      *SegPrefix = Pb;
+    } else if (Pb == 0x66) {
+      *OpSize32 = TRUE;
+    } else if (Pb == 0x67) {
+      *Addr32 = TRUE;
+    } else if ((Pb == 0xF2) || (Pb == 0xF3)) {
+      *Rep = TRUE;
+    } else {
+      break;
+    }
+    i++;
+  }
+  return i;
+}
+
 STATIC
 BOOLEAN
 HandleVm86Privileged (
@@ -2043,7 +2443,6 @@ HandleVm86Privileged (
   UINTN   Lin;
   UINT8   B0;
   UINT8   B1;
-  UINT8   RawFirst;
   UINT8   SegPrefix = 0;
   BOOLEAN Addr32    = FALSE;
   BOOLEAN OpSize32  = FALSE;
@@ -2063,61 +2462,53 @@ HandleVm86Privileged (
     return FALSE;
   }
   Lin = CsBase + Rip;
-  //
-  // Capture the raw first byte at the instruction START.  The prefix-skip loop
-  // below moves Rip/Lin to the opcode, so anything that depends on whether the
-  // guest actually wrote an operand-size prefix (POPFD vs POPF, 32- vs 16-bit
-  // segment pop) must read it now, not from the advanced Lin.
-  //
-  RawFirst = *(volatile UINT8 *)(UINTN)Lin;
-  //
-  // Skip legacy prefixes before decoding.  A segment override (2E/36/3E/26/
-  // 64/65), an operand/address-size prefix (66/67) or a repeat prefix (F2/F3)
-  // is realistic in a stub - "2E: lgdt" and "F3 66 6F" (rep outsd) are the
-  // common ones - and none of them change the opcode we match.
-  // 66/67/F3/F2 decide the operand size, the addressing size and the repeat
-  // behaviour of the string I/O instructions below, so they are recorded here
-  // even though every match below only looks at the opcode byte.
-  //
   {
-    UINTN  P     = Lin;
-    UINTN  Guard = 0;
+    UINT8  PrefixBytes[6];
+    UINTN  Have = 0;
+    UINTN  Used;
+    UINTN  i;
 
-    while (Guard++ < 6) {
-      UINT8  Pb = *(volatile UINT8 *)(UINTN)P;
-      if (Pb == 0x26 || Pb == 0x2E || Pb == 0x36 || Pb == 0x3E ||
-          Pb == 0x64 || Pb == 0x65 || Pb == 0x66 || Pb == 0x67 ||
-          Pb == 0xF2 || Pb == 0xF3) {
-        //
-        // Remember the segment override and the address size: the descriptor
-        // table instructions below are the only memory operands this handler
-        // emulates, and the firmware's thunk writes them as "2E: lgdt"
-        // (CS-relative) and "o32" operand sizes.  Ignoring the override read
-        // the 6-byte pseudo-descriptor from DS+EA instead of CS+EA, which
-        // installed a garbage GDTR and made the thunk's final far jump resolve
-        // through a null descriptor.
-        //
-        if (Pb != 0x66 && Pb != 0x67 && Pb != 0xF2 && Pb != 0xF3) {
-          SegPrefix = Pb;
-        } else if (Pb == 0x67) {
-          Addr32 = TRUE;
-        } else if (Pb == 0x66) {
-          OpSize32 = TRUE;
-        } else {
-          RepPrefix = TRUE;         // F2/REPNE repeats string I/O like F3/REP
-        }
-        P++;
-        continue;
+    //
+    // v52 (audit C-1): the instruction bytes are at a guest-controlled
+    // linear address (CS.base + RIP).  Fetch them through the checked
+    // accessor and enforce the 16-bit segment limit - a raw host
+    // dereference here is the audit's C-1 site 1.
+    //
+    for (i = 0; i < sizeof (PrefixBytes); i++) {
+      if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip + i, &PrefixBytes[i], 1)) {
+        break;
       }
-      break;
+      Have++;
     }
-    if (P != Lin) {
-      Rip = P - CsBase;
-      Lin = P;
+    if (Have == 0) {
+      return FALSE;
+    }
+    Used = Vm86DecodePrefixes (PrefixBytes, Have, &SegPrefix, &Addr32,
+                               &OpSize32, &RepPrefix);
+    if (Used != 0) {
+      Rip += Used;
+      Lin  = CsBase + Rip;
     }
   }
-  B0  = *(volatile UINT8 *)(UINTN)Lin;
-  B1  = *(volatile UINT8 *)(UINTN)(Lin + 1);
+  //
+  // Opcode bytes, again through the checked accessor.  A #GP whose opcode
+  // lies outside the guest's 16-bit CS window cannot be emulated; returning
+  // FALSE hands it to the generic skip path, which reports it.
+  //
+  if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip, &B0, 1)) {
+    return FALSE;
+  }
+  //
+  // Only the 0F-prefixed opcodes need the second byte; reading it
+  // unconditionally would refuse a legal last-byte instruction at offset
+  // 0xFFFF for an instruction that has no second byte.
+  //
+  B1 = 0;
+  if (B0 == 0x0F) {
+    if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip + 1, &B1, 1)) {
+      return FALSE;
+    }
+  }
   //
   // WBINVD / INVD (0F 09 / 0F 08).  Privileged at CPL3, so a VM86 guest raises
   // #GP on them.  This became reachable as soon as the sender-side SIPI launch
@@ -2245,26 +2636,25 @@ HandleVm86Privileged (
   //
   if (B0 == 0x9D) {
     //
-    // The prefix-skip loop above consumed any leading 66, so B0 is the bare
-    // 9D opcode.  Whether this is POPFD or POPF is decided by the raw first
-    // byte captured before the loop, not by Lin (which now points at 9D).  A
-    // leading 66 in 16-bit code means a 4-byte pop; the operand-size prefix
-    // has already been consumed, so only the 9D byte remains for RIP.
-    // Getting this wrong drifted RIP into the middle of the following LEA and
-    // sent the stub to garbage.
+    // v52 (audit H-1): operand size is the decoded prefix flag (OpSize32),
+    // which is TRUE for a 0x66 anywhere in the prefix run - including after a
+    // segment override (`2E 66 9D`).  The old test read the instruction's
+    // first raw byte, so a prefixed POPFD was treated as a 16-bit POPF and
+    // drifted SS:SP by two - the exact class of triple fault the file's own
+    // comments record for the Thunk16 shim.
     //
-    BOOLEAN IsPopfd = (BOOLEAN)(RawFirst == 0x66);
+    BOOLEAN IsPopfd = OpSize32;
     UINTN   InsnLen = 1;
     UINTN   Size    = IsPopfd ? 4 : 2;
-    UINTN   SsBase  = 0;
+    UINT64  SsBase  = 0;
     UINTN   Sp      = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
     UINT32  Popped  = 0;
     UINT64  Keep    = (UINT64)(BIT9 | BIT12 | BIT13 | BIT17 | BIT19 | BIT20);
     UINT64  Allowed = (UINT64)(BIT0 | BIT2 | BIT4 | BIT6 | BIT7 | BIT8 |
                                BIT10 | BIT11 | BIT14 | BIT16 | BIT18 | BIT21);
 
-    if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
-        EFI_ERROR (Vm86ReadStackOperand (SsBase, Sp, Size, &Popped))) {
+    if (!Vm86SegBase (0x36, &SsBase) ||
+        EFI_ERROR (Vm86ReadStackOperand ((UINTN)SsBase, Sp, Size, &Popped))) {
       return FALSE;
     }
     gGuestCurrent->OrigRflags =
@@ -2307,10 +2697,16 @@ HandleVm86Privileged (
   //
   if ((B0 == 0x07) || (B0 == 0x17) || (B0 == 0x1F) ||
       ((B0 == 0x0F) && (B1 == 0xA1)) || ((B0 == 0x0F) && (B1 == 0xA9))) {
-    BOOLEAN Pop32   = (BOOLEAN)(RawFirst == 0x66);
+    //
+    // v52 (audit H-1): 32-bit -vs- 16-bit segment pop is the decoded prefix
+    // flag, not the instruction's first raw byte (`2E 66 07` is a 32-bit POP
+    // ES).  The old test silently used the 16-bit width and its two-byte SP
+    // drift is exactly what dislocated the shim's far-return frame.
+    //
+    BOOLEAN Pop32   = OpSize32;
     UINTN   InsnLen = (B0 == 0x0F) ? 2 : 1;
     UINTN   Size    = Pop32 ? 4 : 2;
-    UINTN   SsBase  = 0;
+    UINT64  SsBase  = 0;
     UINTN   Sp      = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
     UINT32  Popped  = 0;
     UINT32  SelField = 0;
@@ -2336,8 +2732,8 @@ HandleVm86Privileged (
       LimitField = VMCS_GUEST_GS_LIMIT;  ArField = VMCS_GUEST_GS_ACCESS_RIGHTS;
     }
 
-    if (EFI_ERROR (VmxRead (VMCS_GUEST_SS_BASE, &SsBase)) ||
-        EFI_ERROR (Vm86ReadStackOperand (SsBase, Sp, Size, &Popped))) {
+    if (!Vm86SegBase (0x36, &SsBase) ||
+        EFI_ERROR (Vm86ReadStackOperand ((UINTN)SsBase, Sp, Size, &Popped))) {
       return FALSE;
     }
     //
@@ -2411,8 +2807,8 @@ HandleVm86Privileged (
   {
     BOOLEAN  Vm86Vme = gVmxContext[VmxExitCpuIndex ()].Vm86Vme;
 
-    if (!Vm86Vme || (B0 == 0x9C && RawFirst == 0x66)) {
-      if (EmulateVm86SoftwareInterrupt (B0, Rip, Lin, RawFirst)) {
+    if (!Vm86Vme || (B0 == 0x9C && OpSize32)) {
+      if (EmulateVm86SoftwareInterrupt (B0, Rip, Lin, OpSize32)) {
         return TRUE;
       }
     }
@@ -2503,12 +2899,28 @@ HandleVm86Privileged (
     }
 
     {
-      UINT16  Port  = (B0 <= 0xE7)
-                        ? (UINT16)*(volatile UINT8 *)(UINTN)(Lin + 1)
-                        : (UINT16)(X86GetGpr64 (REG_RDX) & 0xFFFF);
-      UINT64  Rax   = X86GetGpr64 (REG_RAX);
-      UINT64  Mask  = (IoSize == 2) ? 0xFFFFull : 0xFFull;
-      UINT32  Value = (UINT32)Rax;
+      UINT16  Port;
+      UINT64  Rax;
+      UINT64  Mask;
+      UINT32  Value;
+
+      if (B0 <= 0xE7) {
+        UINT8  PortByte = 0;
+
+        //
+        // v52 (audit C-1): the imm8 port byte is guest code at a
+        // guest-controlled linear address - read it checked.
+        //
+        if (!Vm86ReadSeg ((UINT64)Lin, 0, &PortByte, 1)) {
+          return FALSE;
+        }
+        Port = PortByte;
+      } else {
+        Port = (UINT16)(X86GetGpr64 (REG_RDX) & 0xFFFF);
+      }
+      Rax   = X86GetGpr64 (REG_RAX);
+      Mask  = (IoSize == 2) ? 0xFFFFull : 0xFFull;
+      Value = (UINT32)Rax;
 
       if (!Vm86SpecialPortAccess (Port, IoIsOut, IoSize, &Value)) {
         if (IoIsOut) {
@@ -2631,7 +3043,15 @@ HandleVm86Privileged (
     UINT32  DtRegs[8];
     UINTN   DtIdx;
 
-    ModRm = *(volatile UINT8 *)(UINTN)(Lin + 2);
+    //
+    // v52 (audit C-1): the ModR/M byte is guest code at the guest's linear
+    // address; fetch it through the checked accessor.  The decoded operand
+    // bytes that follow (disp8/disp16/disp32) are consumed by
+    // Vm86DecodeDtOperand from the same buffer below.
+    //
+    if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip + 2, &ModRm, 1)) {
+      return FALSE;
+    }
     Mod   = (UINT8)(ModRm >> 6);
     Reg   = (UINT8)((ModRm >> 3) & 7);
     Rm    = (UINT8)(ModRm & 7);
@@ -2658,17 +3078,20 @@ HandleVm86Privileged (
       UINT64  StoreLimit;
       UINT64  StoreBase;
 
-      StoreOp = Vm86DecodeDtOperand ((CONST UINT8 *)(UINTN)(Lin + 2), Addr32,
-                                     DtRegs, &StoreEa);
+      StoreOp = Vm86FetchDtOperand ((UINT64)CsBase, (UINT64)Rip, Addr32,
+                                    DtRegs, &StoreEa);
       if (StoreOp == VM86_DT_OPERAND_REGISTER) {
         return FALSE;                 // SGDT/SIDT have no register form
       }
       StoreLen = 3 + StoreOp;
       //
       // The operand is relative to the override segment (the thunk writes
-      // "2E: sgdt"), not always DS.
+      // "2E: sgdt"), not always DS.  v52 (audit C-1): validate the segment
+      // base and route the store through the checked accessor.
       //
-      StoreDs = Vm86SegBase (SegPrefix);
+      if (!Vm86SegBase (SegPrefix, &StoreDs)) {
+        return FALSE;
+      }
       if (Reg == 0) {
         (VOID)VmxRead (VMCS_GUEST_GDTR_LIMIT, &StoreLimit);
         (VOID)VmxRead (VMCS_GUEST_GDTR_BASE, &StoreBase);
@@ -2695,8 +3118,15 @@ HandleVm86Privileged (
           StoreBase  = Ctx->Vm86ShadowIdtrBase;
         }
       }
-      *(volatile UINT16 *)(UINTN)(StoreDs + StoreEa) = (UINT16)StoreLimit;
-      *(volatile UINT32 *)(UINTN)(StoreDs + StoreEa + 2) = (UINT32)StoreBase;
+      {
+        UINT16  StoreLim16 = (UINT16)StoreLimit;
+        UINT32  StoreBase32 = (UINT32)StoreBase;
+
+        if (!Vm86WriteSeg (StoreDs, (UINT64)StoreEa, &StoreLim16, 2) ||
+            !Vm86WriteSeg (StoreDs, (UINT64)StoreEa + 2, &StoreBase32, 4)) {
+          return FALSE;
+        }
+      }
       VmxWrite (VMCS_GUEST_RIP, Rip + StoreLen);
       return TRUE;
     }
@@ -2722,8 +3152,8 @@ HandleVm86Privileged (
       UINTN            ShadowOp;
       UINT64           DsBase = 0;
 
-      ShadowOp = Vm86DecodeDtOperand ((CONST UINT8 *)(UINTN)(Lin + 2), Addr32,
-                                      DtRegs, &ShadowEa);
+      ShadowOp = Vm86FetchDtOperand ((UINT64)CsBase, (UINT64)Rip, Addr32,
+                                     DtRegs, &ShadowEa);
       if (ShadowOp == VM86_DT_OPERAND_REGISTER) {
         return FALSE;
       }
@@ -2732,8 +3162,12 @@ HandleVm86Privileged (
       // The pseudo-descriptor lives at the override segment's base + EA: the
       // thunk's "2E: lgdt" is CS-relative.  Reading DS+EA instead is what
       // installed a garbage GDTR (see the comment in the prefix loop).
+      // v52 (audit C-1): the base and the six operand bytes are guest state;
+      // validate the base and read the bytes through the checked accessor.
       //
-      DsBase = Vm86SegBase (SegPrefix);
+      if (!Vm86SegBase (SegPrefix, &DsBase)) {
+        return FALSE;
+      }
 
       //
       // A VM86 guest has no descriptor tables of its own (its vectors are the
@@ -2742,12 +3176,21 @@ HandleVm86Privileged (
       // the program sees exactly the value it programmed instead of noticing
       // that its LGDT/LIDT vanished.
       //
-      if (Reg == 2) {
-        Ctx->Vm86ShadowGdtrLimit = *(volatile UINT16 *)(UINTN)(DsBase + ShadowEa);
-        Ctx->Vm86ShadowGdtrBase  = *(volatile UINT32 *)(UINTN)(DsBase + ShadowEa + 2);
-      } else {
-        Ctx->Vm86ShadowIdtrLimit = *(volatile UINT16 *)(UINTN)(DsBase + ShadowEa);
-        Ctx->Vm86ShadowIdtrBase  = *(volatile UINT32 *)(UINTN)(DsBase + ShadowEa + 2);
+      {
+        UINT16  ShadowLim16 = 0;
+        UINT32  ShadowBase32 = 0;
+
+        if (!Vm86ReadSeg (DsBase, (UINT64)ShadowEa, &ShadowLim16, 2) ||
+            !Vm86ReadSeg (DsBase, (UINT64)ShadowEa + 2, &ShadowBase32, 4)) {
+          return FALSE;
+        }
+        if (Reg == 2) {
+          Ctx->Vm86ShadowGdtrLimit = ShadowLim16;
+          Ctx->Vm86ShadowGdtrBase  = ShadowBase32;
+        } else {
+          Ctx->Vm86ShadowIdtrLimit = ShadowLim16;
+          Ctx->Vm86ShadowIdtrBase  = ShadowBase32;
+        }
       }
       //
       // V32/A2: LGDT/LIDT from a VM86 thunk is not rare - the S3/Clover paths
@@ -2769,11 +3212,20 @@ HandleVm86Privileged (
         // up, so name its first two descriptors when it is installed.
         //
         if (Reg == 2 && Ctx->Vm86ShadowGdtrBase != 0 &&
-            Ctx->Vm86ShadowGdtrBase < 0x100000000ull) {
-          UINT64  Gd0 = *(volatile UINT64 *)(UINTN)Ctx->Vm86ShadowGdtrBase;
-          UINT64  Gd1 = *(volatile UINT64 *)(UINTN)(Ctx->Vm86ShadowGdtrBase + 8);
+            Ctx->Vm86ShadowGdtrBase >= 0x1000 &&
+            Ctx->Vm86ShadowGdtrBase + 16 <= 0xA0000) {
+          UINT64  Gd0 = 0;
+          UINT64  Gd1 = 0;
 
-          DEBUG ((DEBUG_INFO, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
+          //
+          // v52 (audit C-1): the shadow GDTR base is guest-written and was
+          // dereferenced raw here.  It is a diagnostic only; read it through
+          // the checked accessor and accept only conventional low RAM.
+          //
+          if (Vm86ReadLinear (Ctx->Vm86ShadowGdtrBase, &Gd0, sizeof (Gd0)) &&
+              Vm86ReadLinear (Ctx->Vm86ShadowGdtrBase + 8, &Gd1, sizeof (Gd1))) {
+            DEBUG ((DEBUG_INFO, "[Sse42Hv]   GDT[0]=0x%lx GDT[1]=0x%lx\n", Gd0, Gd1));
+          }
         }
       }      VmxWrite (VMCS_GUEST_RIP, Rip + SkipLen);
       (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
@@ -2783,8 +3235,8 @@ HandleVm86Privileged (
       return TRUE;
     }
     {
-      UINTN  DtOp = Vm86DecodeDtOperand ((CONST UINT8 *)(UINTN)(Lin + 2),
-                                         Addr32, DtRegs, &Ea);
+      UINTN  DtOp = Vm86FetchDtOperand ((UINT64)CsBase, (UINT64)Rip, Addr32,
+                                        DtRegs, &Ea);
 
       if (DtOp == VM86_DT_OPERAND_REGISTER) {
         return FALSE;                 // LGDT/LIDT have no register form
@@ -2793,14 +3245,18 @@ HandleVm86Privileged (
     }
     {
       UINT64  DsBase;
-      UINTN   Limit;
-      UINTN   Base32;
+      UINT16  Limit;
+      UINT32  Base32;
       //
       // CS-relative for the firmware's "2E: lgdt" - see Vm86SegBase.
+      // v52 (audit C-1): validate the base and read the pseudo-descriptor
+      // through the checked accessor.
       //
-      DsBase = Vm86SegBase (SegPrefix);
-      Limit  = *(volatile UINT16 *)(UINTN)(DsBase + Ea);
-      Base32 = *(volatile UINT32 *)(UINTN)(DsBase + Ea + 2);
+      if (!Vm86SegBase (SegPrefix, &DsBase) ||
+          !Vm86ReadSeg (DsBase, (UINT64)Ea, &Limit, 2) ||
+          !Vm86ReadSeg (DsBase, (UINT64)Ea + 2, &Base32, 4)) {
+        return FALSE;
+      }
       if (Reg == 2) {
         VmxWrite (VMCS_GUEST_GDTR_BASE, Base32);
         VmxWrite (VMCS_GUEST_GDTR_LIMIT, Limit);
@@ -2841,12 +3297,25 @@ HandleVm86Privileged (
           OldEa  = DtRegs[7] & 0xFFFF;
           HadOld = TRUE;
         } else if (Addr32 && Mod == 0 && Rm == 6) {
-          OldEa  = (UINTN) * (volatile UINT16 *)(UINTN)(Lin + 3);
+          UINT16  Disp16 = 0;
+
+          //
+          // v52 (audit C-1): the disp16 is guest code; fetch it checked.
+          //
+          if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip + 3, &Disp16, 2)) {
+            return FALSE;
+          }
+          OldEa  = Disp16;
           HadOld = TRUE;
         }
         if (HadOld) {
-          UINT16  OldLim = *(volatile UINT16 *)(UINTN)(DsBase + OldEa);
-          UINT32  OldBase = *(volatile UINT32 *)(UINTN)(DsBase + OldEa + 2);
+          UINT16  OldLim = 0;
+          UINT32  OldBase = 0;
+
+          if (!Vm86ReadSeg ((UINT64)DsBase, (UINT64)OldEa, &OldLim, 2) ||
+              !Vm86ReadSeg ((UINT64)DsBase, (UINT64)OldEa + 2, &OldBase, 4)) {
+            return FALSE;
+          }
 
           DEBUG ((DEBUG_INFO,
                   "[Sse42Hv] VM86 dt: SIPI guest %a at rip=0x%lx addr32=%u "
@@ -2877,9 +3346,20 @@ HandleVm86Privileged (
   // force internally (VMXE lives in CR4, PG is always 1 here).
   //
   if (B0 == 0x0F && B1 == 0x20) {
-    UINT8   RdCr  = (UINT8)((*(volatile UINT8 *)(UINTN)(Lin + 2) >> 3) & 7);
-    UINT8   RdGpr = (UINT8)(*(volatile UINT8 *)(UINTN)(Lin + 2) & 7);
+    UINT8   CrModRm = 0;
+    UINT8   RdCr;
+    UINT8   RdGpr;
     UINT64  RdVal = 0;
+
+    //
+    // v52 (audit C-1): the ModR/M byte is guest code at a guest-controlled
+    // linear address; fetch it through the checked accessor.
+    //
+    if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip + 2, &CrModRm, 1)) {
+      return FALSE;
+    }
+    RdCr  = (UINT8)((CrModRm >> 3) & 7);
+    RdGpr = (UINT8)(CrModRm & 7);
 
     if (RdCr == 0) {
       (VOID)VmxRead (VMCS_CR0_READ_SHADOW, &RdVal);
@@ -2894,10 +3374,21 @@ HandleVm86Privileged (
   }
 
   if (B0 == 0x0F && B1 == 0x22) {
-    UINT8   CrNum = (UINT8)((*(volatile UINT8 *)(UINTN)(Lin + 2) >> 3) & 7);
-    UINT8   Gpr   = (UINT8)(*(volatile UINT8 *)(UINTN)(Lin + 2) & 7);
-    UINT64  Value = X86GetGpr64 ((X86_GPR)Gpr) & 0xFFFFFFFF;
+    UINT8   CrModRm = 0;
+    UINT8   CrNum;
+    UINT8   Gpr;
+    UINT64  Value;
     UINT64  Fixed1;
+
+    //
+    // v52 (audit C-1): checked fetch of the guest's ModR/M byte.
+    //
+    if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip + 2, &CrModRm, 1)) {
+      return FALSE;
+    }
+    CrNum = (UINT8)((CrModRm >> 3) & 7);
+    Gpr   = (UINT8)(CrModRm & 7);
+    Value = X86GetGpr64 ((X86_GPR)Gpr) & 0xFFFFFFFF;
     if (CrNum == 0) {
       //
       // Distinguish the two directions the stub uses MOV CR0 for:
@@ -3613,9 +4104,10 @@ VmxApTraceRecord (
 }
 
 //
-// Physical-memory hex dump from VMX root (diagnostic only; the host runs on its
-// own identity page tables, so any RAM address below 4 GiB is a valid host
-// pointer in this rig).
+// Physical-memory hex dump from VMX root (diagnostic only).  v52 (audit C-1):
+// the bytes go through VmxHostReadGuestPhysical (bounded, returns a status)
+// instead of a raw host dereference, so a rig-injected bad address prints 0
+// rather than turning a diagnostic into a root #PF.
 //
 STATIC
 VOID
@@ -3633,8 +4125,10 @@ VmxApTraceMem (
   for (i = 0; i < Length; i += 16) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv]   mem 0x%lx:", Addr + i));
     for (j = 0; j < 16 && i + j < Length; j++) {
-      DEBUG ((DEBUG_ERROR, " %02x",
-              (UINTN)*(volatile UINT8 *)(UINTN)(Addr + i + j)));
+      UINT8  Byte = 0;
+
+      (VOID)VmxHostReadGuestPhysical (NULL, Addr + i + j, &Byte, 1);
+      DEBUG ((DEBUG_ERROR, " %02x", (UINTN)Byte));
     }
     DEBUG ((DEBUG_ERROR, "\n"));
   }
@@ -3841,10 +4335,11 @@ VmxExitArmPostBootTrace (
 }
 
 //
-// Physical-memory hex dump from VMX root.  Diagnostic only: the host runs on
-// its own identity page tables, so any RAM address below 4 GiB is valid here.
-// Only compiled when a diagnostic that uses it is enabled (an unused STATIC
-// function is a build warning).
+// Physical-memory hex dump from VMX root.  Diagnostic only, and (v52, audit
+// C-1) every byte goes through the bounded physical accessor rather than a raw
+// host dereference, so a rig-supplied bad address prints 0 instead of faulting
+// in root.  Only compiled when a diagnostic that uses it is enabled (an unused
+// STATIC function is a build warning).
 //
 #if SSE42HV_STEP_TRACE || SSE42HV_WINPE_THUNK_SRC
 STATIC
@@ -3863,8 +4358,10 @@ VmxDiagDumpPhys (
   for (i = 0; i < Length; i += 16) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv]   mem 0x%lx:", Addr + i));
     for (j = 0; j < 16 && i + j < Length; j++) {
-      DEBUG ((DEBUG_ERROR, " %02x",
-              (UINTN)*(volatile UINT8 *)(UINTN)(Addr + i + j)));
+      UINT8  Byte = 0;
+
+      (VOID)VmxHostReadGuestPhysical (NULL, Addr + i + j, &Byte, 1);
+      DEBUG ((DEBUG_ERROR, " %02x", (UINTN)Byte));
     }
     DEBUG ((DEBUG_ERROR, "\n"));
   }
@@ -3904,7 +4401,6 @@ VmxTraceIllusionStack (
   UINTN   Rsp = 0;
   UINTN   CsAr = 0;
   UINT32  Stk[4];
-  UINTN   i;
 
   //
   // v48 (audit M-09): ~8.7 ms per 16550 line from VMX root with IF=0.  This
@@ -3935,8 +4431,17 @@ VmxTraceIllusionStack (
   (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
   ZeroMem (Stk, sizeof (Stk));
   if (gVmxContext[Cpu].ShadowPaging && Rsp < 0x80000000ULL) {
-    for (i = 0; i < 4; i++) {
-      Stk[i] = *(volatile UINT32 *)(UINTN)(Rsp + i * 4);
+    UINT8  StkBytes[sizeof (Stk)];
+
+    //
+    // v52 (audit C-1): RSP is guest state.  While the PG=0 illusion is armed
+    // the guest's linear address IS its physical address (see the comment
+    // above), so read the frame through the bounded physical accessor instead
+    // of dereferencing a guest-chosen address raw.
+    //
+    if (!EFI_ERROR (VmxHostReadGuestPhysical (NULL, (UINT64)Rsp,
+                                             StkBytes, sizeof (StkBytes)))) {
+      CopyMem (Stk, StkBytes, sizeof (Stk));
     }
   }
   mSpStkPrints++;
@@ -3996,11 +4501,20 @@ VmxTraceWinpeThunkSource (
   // taken from.
   //
   VmxDiagDumpPhys (Base + SSE42HV_WINPE_RVA_GLOBALS, 32);
-  Gate = *(volatile UINT64 *)(UINTN)(Base + SSE42HV_WINPE_RVA_GLOBALS + 8);
+  Gate = 0;
+  //
+  // v52 (audit C-1): rig diagnostic - read the guest-chosen gate pointer
+  // through the bounded physical accessor, never raw.
+  //
+  (VOID)VmxHostReadGuestPhysical (NULL,
+                                  Base + SSE42HV_WINPE_RVA_GLOBALS + 8,
+                                  &Gate, sizeof (Gate));
   DEBUG ((DEBUG_ERROR, "[Sse42Hv] WPSRC gate=0x%lx", Gate));
   if (Gate != 0 && Gate + 16 < 0x100000000ULL) {
-    DEBUG ((DEBUG_ERROR, " *(u32)gate=0x%08x\n",
-            (UINT32)*(volatile UINT32 *)(UINTN)Gate));
+    UINT32  GateWord = 0;
+
+    (VOID)VmxHostReadGuestPhysical (NULL, Gate, &GateWord, sizeof (GateWord));
+    DEBUG ((DEBUG_ERROR, " *(u32)gate=0x%08x\n", GateWord));
     VmxDiagDumpPhys (Gate, 16);
   } else {
     DEBUG ((DEBUG_ERROR, " (null: linear 0 is mapped and zeroed in this guest, "
@@ -4131,6 +4645,18 @@ VmxStepTraceDb (
   (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
   (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
   if (mStepPrints < 200) {
+    UINT32  Stk[4];
+    UINT8   StkBytes[sizeof (Stk)];
+
+    ZeroMem (Stk, sizeof (Stk));
+    //
+    // v52 (audit C-1): the traced guest's RSP is guest state; read the frame
+    // through the bounded physical accessor instead of dereferencing it raw.
+    //
+    if (!EFI_ERROR (VmxHostReadGuestPhysical (NULL, (UINT64)Rsp,
+                                             StkBytes, sizeof (StkBytes)))) {
+      CopyMem (Stk, StkBytes, sizeof (Stk));
+    }
     mStepPrints++;
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] STEP%03lu rip=0x%lx csb=0x%lx rsp=0x%lx rfl=0x%lx "
@@ -4142,10 +4668,7 @@ VmxStepTraceDb (
             (UINTN)gInsnBytes[Cpu][2], (UINTN)gInsnBytes[Cpu][3],
             (UINTN)gInsnBytes[Cpu][4], (UINTN)gInsnBytes[Cpu][5],
             (UINTN)gInsnBytes[Cpu][6], (UINTN)gInsnBytes[Cpu][7],
-            (UINT32)*(volatile UINT32 *)(UINTN)Rsp,
-            (UINT32)*(volatile UINT32 *)(UINTN)(Rsp + 4),
-            (UINT32)*(volatile UINT32 *)(UINTN)(Rsp + 8),
-            (UINT32)*(volatile UINT32 *)(UINTN)(Rsp + 12)));
+            Stk[0], Stk[1], Stk[2], Stk[3]));
   }
   gGuestCurrent->OrigRip = (UINT64)Rip;
   gGuestCurrent->OrigRsp = (UINT64)Rsp;
@@ -4179,7 +4702,19 @@ GetGuestBytes (
   UINTN               CpuIndex;
   UINT32              LocalError;
 
-  *PfError = 0;  SetMem (Buffer, Length, 0);
+  //
+  // v52 (audit M-1): PfError is optional and four call sites pass NULL.  The
+  // unconditional store wrote four zero bytes to linear 0 - the guest's INT 0
+  // vector - on every VM86 skip diagnostic.  Never write through the pointer
+  // unless the caller supplied one.
+  //
+  if (PfError != NULL) {
+    *PfError = 0;
+  }
+  if (Buffer == NULL) {
+    return FALSE;
+  }
+  SetMem (Buffer, Length, 0);
   ZeroMem (&State, sizeof (State));
 
   if (EFI_ERROR (VmxRead (VMCS_GUEST_CR0, &Value))) {
@@ -4255,7 +4790,9 @@ GetGuestBytes (
                VmxHostReadGuestPhysical, VmxHostAtomicOrGuestPhysical64, NULL,
                &LocalError, NULL);
   }
-  *PfError = LocalError;
+  if (PfError != NULL) {
+    *PfError = LocalError;
+  }
   return (BOOLEAN)(Status == EFI_SUCCESS);
 }
 
@@ -6665,6 +7202,11 @@ STATIC UINT32  mHltLogged = 0;
 STATIC UINT32  mHltParkedWithQueue = 0;   // V23-7 diagnostics, bounded
 STATIC UINT32  mHltRetireWithQueue = 0;
 STATIC UINT32  mStringIoLogged = 0;
+//
+// v52 (audit H-3b): file scope so VmxExitResetDiagnostics() can clear it.
+// It used to be a function-scope static inside HandleIoInstruction.
+//
+STATIC UINTN   mUnknownSlpTypWrites = 0;
 STATIC UINT32  IsIoLogged = 0;
 STATIC UINT32  mTotalExits = 0;
 
@@ -7057,6 +7599,11 @@ VmxExitSummary (
   //
   Counts  = (UINT32 *)VmxHostGetRelocatedSymbol ((UINTN)mExitCounts);
   Samples = (UINT32 *)VmxHostGetRelocatedSymbol ((UINTN)mRipSampleCount);
+  //
+  // Driver-owned: the relocated image's own counter.  DIAG assert keeps a
+  // future edit from feeding a guest address here.
+  //
+  VMX_HOST_OWNED_ASSERT ((UINTN)&mTotalExits, sizeof (mTotalExits));
   Total   = *(volatile UINT32 *)VmxHostGetRelocatedSymbol ((UINTN)&mTotalExits);
   if (Counts == NULL) {
     Counts = mExitCounts;
@@ -7931,6 +8478,29 @@ VmxInitLogDrain (
 }
 
 //
+// v52 (audit M-6): is the SIPI vector's 4 KiB page inside conventional low
+// RAM?  A SIPI vector is 8 bits, so the arithmetic (vector << 12) cannot
+// overflow - but it can land in the VGA aperture or the option-ROM/shadow
+// window, and the VM86 launch would then start the OS's trampoline at an
+// address the driver never validated.  The OS vectors measured on this tree
+// are 0x01 and 0x87 (both < 0xA0), and the real-mode trampoline contract puts
+// the landing page below 1 MiB; refuse anything above the conventional RAM
+// window (0x00000-0x9FFFF) and park the AP with a named log line instead of
+// launching it into an aperture.
+//
+// Pure function, exported for the boot KAT.
+//
+BOOLEAN
+SipiVectorPageIsLowRam (
+  IN UINT8  Vector
+  )
+{
+  UINT64  Start = (UINT64)Vector << 12;
+
+  return (BOOLEAN)((Start + SIZE_4KB) <= 0xA0000);
+}
+
+//
 // INIT-signal exit (reason 3).  An INIT delivered to a guest in VMX
 // non-root ALWAYS exits (there is no opt-out bit in the pin-based
 // controls - see the comment in Vmx.h).  The OS sends INIT as the
@@ -8088,6 +8658,19 @@ HandleInit (
 
     Ctx->WaitForSipi = FALSE;
     Ctx->SipiVector  = Vector;
+    if (!SipiVectorPageIsLowRam (Vector)) {
+      //
+      // v52 (audit M-6): never launch the guest at a vector page outside
+      // conventional low RAM.  Park the AP and name the vector.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] AP %lu: refusing SIPI vector 0x%02x (page 0x%lx) - "
+              "outside conventional low RAM (0x00000-0x9FFFF); AP parked\n",
+              (UINT64)CpuIndex, (UINT64)Vector, (UINT64)((UINT64)Vector << 12)));
+      Ctx->WaitForSipi = TRUE;
+      VmxParkApInHlt (CpuIndex);
+      return ExitActionResume;
+    }
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] AP %lu: SIPI vector=0x%02x (sender-side) -> launching "
             "through Sipi.c\n", (UINT64)CpuIndex, (UINT64)Vector));
@@ -8400,6 +8983,18 @@ HandleSipi (
     // guest trampoline before multicore Windows boot can be considered
     // supported (see Docs/REPAIR_STATUS_v0.26.0.md).
     //
+    if (!SipiVectorPageIsLowRam (Vector)) {
+      //
+      // v52 (audit M-6): refuse a vector page outside conventional low RAM.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: refusing SIPI vector 0x%02x (page 0x%lx) - "
+              "outside conventional low RAM (0x00000-0x9FFFF); AP parked\n",
+              (UINT64)CpuIndex, (UINT64)Vector, (UINT64)((UINT64)Vector << 12)));
+      gVmxContext[CpuIndex].WaitForSipi = TRUE;
+      VmxParkApInHlt (CpuIndex);
+      return ExitActionResume;
+    }
     return SipiEmulateAndLaunch (Vector, CpuIndex);
   } else {
     #if SSE42HV_TRACE_EXITS
@@ -8767,7 +9362,8 @@ VmxWriteVm86Tr (
   // redirection fetch requires.
   //
   if (EFI_ERROR (VmxWrite (VMCS_GUEST_TR_SELECTOR, Selector & 0xFFF8)) ||
-      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_BASE, (UINTN)gVmxHostBlock.Tss)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_TR_BASE,
+                           (UINTN)VmxHostTssForCpu (VmxExitCpuIndex (), TRUE))) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_TR_LIMIT, 0x67)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8B))) {
     return EFI_DEVICE_ERROR;
@@ -8859,6 +9455,11 @@ VmxEnterVm86RealMode (
   if (gVmxHostBlock.Pdpt32Phys != 0) {
     PdptPhys = gVmxHostBlock.Pdpt32Phys;
   } else if (gVmxHostBlock.Pml4Phys != 0) {
+    //
+    // Driver-owned identity PML4 (arena).  DIAG assert: this must never be a
+    // guest-supplied address.
+    //
+    VMX_HOST_OWNED_ASSERT (gVmxHostBlock.Pml4Phys, SIZE_4KB);
     PdptPhys = *(volatile UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys & ~(UINT64)0xFFF;
   }
 
@@ -9882,8 +10483,18 @@ HandleCrAccess (
       }
       VmxWrite (VMCS_GUEST_CR0, CurGuestCr0);
     }
-    if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS) {
-      InsnLen = 2;
+    if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS ||
+        InsnLen == 0 || InsnLen > 15) {
+      //
+      // v52 (audit H-3): never guess an instruction length and then use it to
+      // advance guest RIP - the old `InsnLen = 2` fallback could skip into the
+      // middle of the next instruction.  The field is always valid on a CR
+      // access exit; failing to read it is a hypervisor bug, so fail loudly.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CLTS/LMSW: unreadable exit instruction length - "
+              "halting instead of guessing\n"));
+      return ExitActionHalt;
     }
     gGuestCurrent->OrigRip += InsnLen;
     VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
@@ -10344,6 +10955,122 @@ StringIoCountMask (
 }
 
 //
+// v52 (audit H-3): decode an I/O instruction's length from its bytes.
+//
+// The VMCS exit-instruction-length field is valid on an I/O exit, but the old
+// code substituted the constant 2 when the read failed.  That is a guess, and
+// for a bare 6C/6E/EC/EE (architecturally one byte) it skips the following
+// opcode.  This decoder replaces the guess: count the legacy/REX prefixes and
+// then the opcode, adding the imm8 byte for the E4-E7 forms.
+//
+// Pure function, exported for the boot KAT.
+//
+// @param[in]  Bytes      Instruction bytes.
+// @param[in]  Available  Number of valid bytes.
+// @param[out] Length     Decoded total instruction length.
+//
+// @retval TRUE   an I/O instruction was decoded and Length is set.
+// @retval FALSE  the bytes are not one of the I/O forms (or run out).
+//
+BOOLEAN
+VmxIoInsnLengthFromBytes (
+  IN  CONST UINT8  *Bytes,
+  IN  UINTN        Available,
+  OUT UINTN        *Length
+  )
+{
+  UINTN  i = 0;
+  UINT8  Opcode;
+
+  if ((Bytes == NULL) || (Length == NULL)) {
+    return FALSE;
+  }
+  while (i < Available) {
+    UINT8  B = Bytes[i];
+
+    if ((B == 0x26) || (B == 0x2E) || (B == 0x36) || (B == 0x3E) ||
+        (B == 0x64) || (B == 0x65) || (B == 0x66) || (B == 0x67) ||
+        (B == 0xF0) || (B == 0xF2) || (B == 0xF3) ||
+        ((B >= 0x40) && (B <= 0x4F))) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (i >= Available) {
+    return FALSE;
+  }
+  Opcode = Bytes[i];
+  if ((Opcode >= 0xE4) && (Opcode <= 0xE7)) {
+    *Length = i + 2;                       // opcode + imm8
+    return (BOOLEAN)(i + 2 <= Available);
+  }
+  if (((Opcode >= 0xEC) && (Opcode <= 0xEF)) ||
+      ((Opcode >= 0x6C) && (Opcode <= 0x6F))) {
+    *Length = i + 1;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  The exit instruction length for an I/O exit, or 0 if it cannot be established.
+
+  Primary source is the VMCS field (architecturally valid on every I/O exit);
+  the decode above is the fallback, and 0 means "unknown - the caller must
+  halt loudly rather than guess".
+**/
+STATIC
+UINTN
+VmxIoInsnLengthOrZero (
+  VOID
+  )
+{
+  UINTN   InsnLen = 0;
+  UINT8   Bytes[15];
+  UINT64  Lin;
+
+  if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) == EFI_SUCCESS &&
+      (InsnLen >= 1) && (InsnLen <= sizeof (Bytes))) {
+    return InsnLen;
+  }
+  Lin = GuestRipLinear ((UINT64)gGuestCurrent->OrigRip);
+  if (EFI_ERROR (EmulatorFetchGuestInstruction (Lin, Bytes, sizeof (Bytes)))) {
+    EmulatorClearPendingFault ();
+    return 0;
+  }
+  if (!VmxIoInsnLengthFromBytes (Bytes, sizeof (Bytes), &InsnLen)) {
+    return 0;
+  }
+  return InsnLen;
+}
+
+/**
+  v52 (audit M-3): step a string index register at the in-force address size.
+
+  The index register's width follows the address size (16/32/64), so the new
+  value must wrap at that width.  The old code always wrote the full 64-bit
+  sum, so an element ending exactly on a 64 KiB or 4 GiB boundary moved SI/DI
+  to 2^32+k instead of k and the next element landed outside the guest's
+  buffer.  Pure function, exported for the boot KAT.
+
+  @param[in] Index  Current (already masked) index.
+  @param[in] Step   +operand-size or -operand-size.
+  @param[in] Mask   0xFFFF / 0xFFFFFFFF / ~0.
+
+  @return Index + Step wrapped at Mask's width.
+**/
+UINT64
+StringIoStepIndex (
+  IN UINT64  Index,
+  IN UINT64  Step,
+  IN UINT64  Mask
+  )
+{
+  return (Index + Step) & Mask;
+}
+
+//
 // INS / OUTS handling.
 //
 // With unconditional I/O exiting the processor exits before *each*
@@ -10373,21 +11100,35 @@ HandleStringIo (
   UINT64  Index;
   UINT64  Count;
   UINT64  CountMask;
+  UINT64  AddrMask;
   UINTN   InsnLen;
   UINT16  Value16;
   UINT32  Value32;
 
-  if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
-    InsnLen = 2;
+  if ((InsnLen = VmxIoInsnLengthOrZero ()) == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] IO: unreadable instruction length at rip=0x%lx - "
+            "halting instead of guessing\n", (UINT64)gGuestCurrent->OrigRip));
+    return ExitActionHalt;
   }
 
   //
-  // The count register's width is the address size, which this exit does not
-  // report.  Only a REP form has a count at all, so resolve it there.
+  // The address size decides both the count register's width and the width
+  // the string index register (RSI/RDI) is updated at.  v52 (audit M-3): the
+  // old code stepped the index as a 64-bit value even when the in-force
+  // address size was 16 or 32 bits, so an access ending exactly on a 64 KiB
+  // or 4 GiB boundary moved the guest's SI/DI to 2^32+k instead of k and the
+  // next element wrote outside the guest's buffer.  Mask the new index with
+  // the same width-encoding StringIoCountMask() already provides for RCX.
+  //
+  AddrMask = StringIoCountMask ();
+
+  //
+  // Only a REP form has a count at all.
   //
   CountMask = 0;
   if (HasRep) {
-    CountMask = StringIoCountMask ();
+    CountMask = AddrMask;
     if ((X86GetGpr64 (REG_RCX) & CountMask) == 0) {
       //
       // REP with a zero count performs no iteration.  Bochs never reports an
@@ -10444,7 +11185,9 @@ HandleStringIo (
       //
       return InjectEmulatorFault ();
     }
-    X86SetGpr64 (REG_RDI, Index + Step);
+    X86SetGpr64 (REG_RDI,
+                 (X86GetGpr64 (REG_RDI) & ~AddrMask) |
+                 StringIoStepIndex (Index, Step, AddrMask));
   } else {
     Index = X86GetGpr64 (REG_RSI);
     if (EFI_ERROR (EmulatorReadGuestMemory (Index, Buffer, Size))) {
@@ -10466,7 +11209,9 @@ HandleStringIo (
         IoWrite32 (Port, Value32);
         break;
     }
-    X86SetGpr64 (REG_RSI, Index + Step);
+    X86SetGpr64 (REG_RSI,
+                 (X86GetGpr64 (REG_RSI) & ~AddrMask) |
+                 StringIoStepIndex (Index, Step, AddrMask));
   }
 
   if (HasRep) {
@@ -10598,6 +11343,11 @@ HandleIoInstruction (
       UINT8  BmByte = 0;
 
       if (VmxRead (VMCS_ADDR_IO_BITMAP_A, &BmA) == EFI_SUCCESS && BmA != 0) {
+        //
+        // Driver-owned: the A bitmap is an arena page named by the VMCS, not
+        // by the guest.
+        //
+        VMX_HOST_OWNED_ASSERT (BmA, SIZE_4KB);
         BmByte = *(volatile UINT8 *)(BmA + (SleepPortD & 0x7FFF) / 8);
       }
       IoDiag++;
@@ -10632,8 +11382,11 @@ HandleIoInstruction (
             "[Sse42Hv] IO: reserved size code %u at port 0x%x (qual=0x%lx)\n",
             (UINT32)(Qual & 0x7), Port, (UINT64)Qual));
     #endif
-    if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
-      InsnLen = 2;
+    if ((InsnLen = VmxIoInsnLengthOrZero ()) == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] IO: unreadable instruction length at rip=0x%lx - "
+              "halting instead of guessing\n", (UINT64)gGuestCurrent->OrigRip));
+      return ExitActionHalt;
     }
     gGuestCurrent->OrigRip += InsnLen;
     VmxWrite (VMCS_GUEST_RIP, gGuestCurrent->OrigRip);
@@ -10724,7 +11477,6 @@ HandleIoInstruction (
     // match.
     //
     if (SleepClass == SSE42HV_SLEEP_REFUSE) {
-      STATIC UINTN  mUnknownSlpTypWrites = 0;
       mUnknownSlpTypWrites++;
       if (mUnknownSlpTypWrites <= 8 || (mUnknownSlpTypWrites % 256) == 0) {
         DEBUG ((DEBUG_ERROR,
@@ -10738,8 +11490,11 @@ HandleIoInstruction (
                 (UINT32)Ctx->S5SlpTyp, (UINT32)(Ctx->S5SlpTypValid ? 1 : 0),
                 (UINT64)mUnknownSlpTypWrites));
       }
-      if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
-        InsnLen = 2;
+      if ((InsnLen = VmxIoInsnLengthOrZero ()) == 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] IO: unreadable instruction length at rip=0x%lx - "
+                "halting instead of guessing\n", (UINT64)gGuestCurrent->OrigRip));
+        return ExitActionHalt;
       }
       gGuestCurrent->OrigRip += InsnLen;
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
@@ -10765,8 +11520,11 @@ HandleIoInstruction (
         // resume the guest - the same safe behaviour as the disarmed path
         // below.  Sleeping would land on a wake vector we cannot service.
         //
-        if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
-          InsnLen = 2;
+        if ((InsnLen = VmxIoInsnLengthOrZero ()) == 0) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] IO: unreadable instruction length at rip=0x%lx - "
+                  "halting instead of guessing\n", (UINT64)gGuestCurrent->OrigRip));
+          return ExitActionHalt;
         }
         gGuestCurrent->OrigRip += InsnLen;
         VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
@@ -10792,8 +11550,11 @@ HandleIoInstruction (
               "[Sse42Hv] IO: refused disarmed S3 write 0x%04x -> port 0x%x\n",
               Value16, Port));
       #endif
-      if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
-        InsnLen = 2;
+      if ((InsnLen = VmxIoInsnLengthOrZero ()) == 0) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] IO: unreadable instruction length at rip=0x%lx - "
+                "halting instead of guessing\n", (UINT64)gGuestCurrent->OrigRip));
+        return ExitActionHalt;
       }
       gGuestCurrent->OrigRip += InsnLen;
       VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
@@ -10863,8 +11624,11 @@ HandleIoInstruction (
     }
   }
 
-  if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
-    InsnLen = 2;
+  if ((InsnLen = VmxIoInsnLengthOrZero ()) == 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] IO: unreadable instruction length at rip=0x%lx - "
+            "halting instead of guessing\n", (UINT64)gGuestCurrent->OrigRip));
+    return ExitActionHalt;
   }
   gGuestCurrent->OrigRip += InsnLen;
   VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
@@ -11356,6 +12120,146 @@ VmxPrepareGuestEntryMode (
 //
 STATIC UINT32 mPrevExitReason[SSE42HV_MAX_VCPU];   // per CPU: exit reason handled just before this one
 
+//
+// v52 (audit L-5): per-CPU deferral counter (was an unsynchronised
+// function-scope static shared by every CPU).
+//
+STATIC UINTN  mBlockedArmDeferrals[SSE42HV_MAX_VCPU];
+
+/**
+  v52 (audit H-3b): reset one CPU's exit-path diagnostics and ratchets.
+
+  The VMCS is torn down and rebuilt at every launch (the S3 park/re-arm path
+  and every re-launch), but the C-side trackers used to survive that: after an
+  S3 resume `DumpGuestStateOnEntryFailure` reported a "previous exit reason"
+  from before the sleep, the per-CPU entry-repair/fault ratchets carried an
+  exhausted boot budget, and every bounded logger had already spent its
+  "first few in full" allowance - so the highest-risk path in the driver was
+  the one with the least observability.
+
+  Called (through VmxHostGetRelocatedSymbol - the counters live in the
+  relocated image, which is the copy the exit path updates) at the start of
+  every VmxSetupVmcsGuest, i.e. for the BSP launch, every AP launch, and both
+  S3 re-launches.  CpuIndex < SSE42HV_MAX_VCPU resets just that CPU; the
+  global log budgets are reset by VmxExitResetAllDiagnostics().
+
+  @param[in] CpuIndex  CPU whose per-CPU state is cleared.
+**/
+VOID
+VmxExitResetDiagnostics (
+  IN UINTN  CpuIndex
+  )
+{
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return;
+  }
+  mPrevExitReason[CpuIndex]      = 0;
+  mParkedEventDrops[CpuIndex]    = 0;
+  mCr3Reasserts[CpuIndex]        = 0;
+  mPdptSanitized[CpuIndex]       = 0;
+  mBlockedArmDeferrals[CpuIndex] = 0;
+  mEntryRepairUsed[CpuIndex]     = 0;
+  mGuestFaultForced[CpuIndex]    = FALSE;
+  mEntryFailPost[CpuIndex]       = 0;
+  mEntryFailField[CpuIndex]      = 0;
+  ZeroMem (mFaultDumpPerVector[CpuIndex], sizeof (mFaultDumpPerVector[CpuIndex]));
+  mFaultDumpTotal[CpuIndex]      = 0;
+  ZeroMem (mRipSamples[CpuIndex], sizeof (mRipSamples[CpuIndex]));
+  mRipSampleCount[CpuIndex]      = 0;
+  mRipSamplePrints[CpuIndex]     = 0;
+#if SSE42HV_STEP_TRACE
+  mStepLeft[CpuIndex]            = 0;
+  mStepOneShot[CpuIndex]         = 0;
+#endif
+}
+
+/**
+  v52 (audit H-3b): reset every CPU and the file-scope diagnostic log budgets.
+
+  Called for the BSP launch (CpuIndex 0), which covers the cold boot and the
+  S3 resume tail; AP launches then reset only their own per-CPU state.
+**/
+VOID
+VmxExitResetAllDiagnostics (
+  VOID
+  )
+{
+  UINTN  i;
+
+  mVm86SkipCount          = 0;
+  mVm86SkipDetails        = 0;
+  mVm86HaltCount          = 0;
+  mVm86HaltWakeCount      = 0;
+  mVm86IntrDeliveries     = 0;
+  mVm86StringIoCount      = 0;
+  mVm86MsrUnhandled       = 0;
+  mVm86RejectCount        = 0;
+  mGdtrLogged             = 0;
+  mDtOperandLogged        = 0;
+  mApCrAccessLogged       = 0;
+  mCrAccessLogged         = 0;
+  mA20ClearPort92Logged   = FALSE;
+  mA20ClearKbcLogged      = FALSE;
+  mStringIoLogged         = 0;
+  mUnknownSlpTypWrites    = 0;
+  mSpStkPrints            = 0;
+#if SSE42HV_WINPE_THUNK_SRC
+  mWinpeSrcPrints         = 0;
+#endif
+#if SSE42HV_STEP_TRACE
+  mStepPrints             = 0;
+#endif
+  for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
+    VmxExitResetDiagnostics (i);
+  }
+}
+
+/**
+  v52 (audit H-3b): boot self-test for the diagnostic reset.
+
+  Dirties a representative set of the counters/ratchets the reset is supposed
+  to clear - a per-CPU ratchet (mEntryRepairUsed), a per-CPU log budget
+  (mBlockedArmDeferrals), the "previous exit reason" field the VM-entry dump
+  reads, and a file-scope budget - then calls the same function every launch
+  calls and checks all of them are zero.  A regression that leaves one of
+  them alive across a VMCS rebuild is a boot KAT failure, not a stale value
+  discovered on an S3 resume.
+
+  @retval TRUE   every sampled field was cleared.
+**/
+BOOLEAN
+EFIAPI
+VmxExitDiagnosticsResetSelfTest (
+  VOID
+  )
+{
+  UINTN  Cpu = 1;
+
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    Cpu = 0;
+  }
+  mVm86SkipCount          = 0x5A5A;
+  mVm86MsrUnhandled       = 7;
+  mVm86RejectCount        = 9;
+  mPrevExitReason[Cpu]    = 40;
+  mBlockedArmDeferrals[Cpu] = 11;
+  mEntryRepairUsed[Cpu]   = 3;
+  mGuestFaultForced[Cpu]  = TRUE;
+  mEntryFailPost[Cpu]     = 0x77;
+  mEntryFailField[Cpu]    = 6;
+
+  VmxExitResetAllDiagnostics ();
+
+  if ((mVm86SkipCount != 0) || (mVm86MsrUnhandled != 0) ||
+      (mVm86RejectCount != 0) || (mPrevExitReason[Cpu] != 0) ||
+      (mBlockedArmDeferrals[Cpu] != 0) || (mEntryRepairUsed[Cpu] != 0) ||
+      mGuestFaultForced[Cpu] || (mEntryFailPost[Cpu] != 0) ||
+      (mEntryFailField[Cpu] != 0)) {
+    return FALSE;
+  }
+  return TRUE;
+}
+
 STATIC
 VOID
 DumpGuestStateOnEntryFailure (
@@ -11416,10 +12320,19 @@ DumpGuestStateOnEntryFailure (
           P = 0;
         }
       }
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv]   CR3[%lu]       = 0x%lx   Pdpt32[%lu] = 0x%lx\n",
-              (UINT64)i, P, (UINT64)i,
-              *(volatile UINT64 *)(UINTN)((UINTN)gVmxHostBlock.Pdpt32Phys + i * 8)));
+      {
+        UINT64  Pdpt32Entry = 0;
+
+        //
+        // Driver-owned: the 32-bit PAE PDPT lives in the arena.  DIAG assert
+        // pins that it can never become a guest-supplied address.
+        //
+        VMX_HOST_OWNED_ASSERT (gVmxHostBlock.Pdpt32Phys, SIZE_4KB);
+        Pdpt32Entry = *(volatile UINT64 *)(UINTN)((UINTN)gVmxHostBlock.Pdpt32Phys + i * 8);
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv]   CR3[%lu]       = 0x%lx   Pdpt32[%lu] = 0x%lx\n",
+                (UINT64)i, P, (UINT64)i, Pdpt32Entry));
+      }
     }
   }
   DUMP_FIELD ("guest CR4    ", VMCS_GUEST_CR4);
@@ -13552,8 +14465,12 @@ VmxExitDispatch (
             ((ArmInfo & VM_ENTRY_INTR_TYPE_MASK) == 0) &&          // external
             (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &ArmIntr) == EFI_SUCCESS) &&
             ((ArmIntr & 0x3) != 0)) {
-          STATIC UINTN  mBlockedArmDeferrals;
-
+          //
+          // v52 (audit L-5): the deferral counter is per CPU now.  A single
+          // unsynchronised `++` updated by every CPU was a cross-CPU race on
+          // a statistic, and a per-CPU counter also resets correctly with
+          // VmxExitResetDiagnostics().
+          //
           if (VmxQueueInterrupt ((UINT32)ArmCpu,
                                  (UINT32)(ArmInfo & 0x80000FFF))) {
             (VOID)VmxWrite (VMCS_CTRL_ENTRY_INTERRUPT_INFO, 0);
@@ -13562,15 +14479,15 @@ VmxExitDispatch (
             EntryInfoArmedThisExit  = FALSE;
             VmxSetInterruptWindowExiting (TRUE);
             VmxSetHaltMwaitExiting (TRUE);
-            mBlockedArmDeferrals++;
-            if (mBlockedArmDeferrals <= 4 ||
-                (mBlockedArmDeferrals % 256) == 0) {
+            mBlockedArmDeferrals[ArmCpu]++;
+            if (mBlockedArmDeferrals[ArmCpu] <= 4 ||
+                (mBlockedArmDeferrals[ArmCpu] % 256) == 0) {
               DEBUG ((DEBUG_ERROR,
                       "[Sse42Hv] cpu%lu: deferred external vector 0x%lx - the "
                       "resume state is interrupt-blocked (interruptib=0x%lx); "
                       "kept queued with window exiting armed (%lu deferred)\n",
                       (UINT64)ArmCpu, (UINT64)(ArmInfo & 0xFF),
-                      (UINT64)ArmIntr, (UINT64)mBlockedArmDeferrals));
+                      (UINT64)ArmIntr, (UINT64)mBlockedArmDeferrals[ArmCpu]));
             }
           }
         }
