@@ -228,50 +228,64 @@ host).  Pinned by `CR4_READ_SHADOW_VMXE`.
 
 | profile | bytes | sha256 |
 |---|---|---|
-| diag (`PcdDebugPropertyMask=0x7`) | 562,976 | `6D625C38493E17D2B3785D27D1FCBC2105899DEDB64D518392AE88781C537887` |
-| prod (`0x6`) | 561,280 | `BA68F655CD524055DDDB359FBEF4E25D88C8CEFA26F94836519F21290899BF4A` |
-| lin (`0x6`) | 561,280 | `169DA986CB5A5E3B191E4ACDCBF19029024B7938928D011685056188C0584FDD` |
-| x2 (`0x6`) | 561,280 | `49FE85C7C25FE157F171F5706E7F7DF281BB1280A64C678A2980ECB7A81DD710` |
-| s3test (`0x7`) | 562,976 | `78E12BE94BCB8D453A9E67A8C5D39B6B45BAF73E198B8C375112B5777D691343` |
+| diag (`PcdDebugPropertyMask=0x7`) | 562,976 | `0253F4B8A1F7CB21BAE2BA83EFDCE6BDE8340BD2B8AF070B12D758BD49EDE85B` |
+| prod (`0x6`) | 561,280 | `7E2069266EC58B0025AAD474BA42386D6308D3496B8ABC27A98EF6632D03E584` |
+| lin (`0x6`) | 561,280 | `08975AC852B64B6239256F4A43648553F9C8DB4F76038B57DCAB3A550E110854` |
+| x2 (`0x6`) | 561,280 | `884EB57379FE7A283151DB09B21D6D9CAB57BECA532E72CB188AD0F1248F5105` |
+| s3test (`0x7`) | 562,976 | `05980D943BA604B8B8A28E40E717BFFA3E5793791252B7D641D425F5A9398444` |
+
+The build is reproducible: a clean rebuild of this tree produced these same
+five hashes.  Every INF/DSC in the private package was re-rooted
+(`Sse42Hv/` -> `Sse42HvV56/`; 0 stale references left) and the PCD table used
+was 0x6 for prod/lin/x2 and 0x7 for diag/s3test.
 
 Containers (repacked from the hash-verified v54 containers, kernel/initrd
 unchanged; each run recorded `container_unchanged=True`):
 
 | container | bytes | sha256 |
 |---|---|---|
-| `lb_v56_kat.bin` | 35,261,168 | `4E0093938795C10FBCDD49EA604ABCD2E2298F9861BD7644DEBD2217A5A19CD3` |
-| `lb_v56_lin.bin` | 35,259,472 | `154A1B3DB1C4E224DED6C0CE72B7697852D4CF179EF5AC24DE57A20066F4DF9C` |
-| `lb_v56_x2.bin` | 35,259,472 | `BC0D3B3F7CCDA08F05A1DF949202CD442E263FE4C09DDAB62D009138F3A5034F` |
-| `lb_v56_s3.bin` | 35,263,181 | `77E8FCAE56450D7EA400A7662F0A111CD0B211F828F22F05D1510EF0F4A3961C` |
-| `lb_v56_win.bin` | 561,280 | `BA68F655CD524055DDDB359FBEF4E25D88C8CEFA26F94836519F21290899BF4A` |
+| `lb_v56_kat.bin` | 35,261,232 | `D164212C51E5F4649D0988B1AB8694E10AEDC55C907360D426EC02F40F51E4D9` |
+| `lb_v56_lin.bin` | 35,259,536 | `91311FCB77CE6855DE22AE13AF14D9F1B4E18DACE885130766C2EFD3B59485A4` |
+| `lb_v56_x2.bin` | 35,259,536 | `0B7D309568B885555C6B108DD59EDA56E47940DB37295D73452974190B9A7A40` |
+| `lb_v56_s3.bin` | 35,263,245 | `FCD84C2213B9D6A855E8945E4C61D1B8928409A01758A2A0B33B951F2F17CFCC` |
+| `lb_v56_win.bin` | 561,280 | `7E2069266EC58B0025AAD474BA42386D6308D3496B8ABC27A98EF6632D03E584` |
 
-### Linux rigs — pool `v56d` (2 workers, pool wall 430.3 s)
+### Linux rigs — pool `v56f` (2 workers, pool wall 463.1 s)
 
 | tag | rig | exit | wall | result |
 |---|---|---|---|---|
-| `v56d_kat` | OVMF 2-CPU diag | 0 | 119.9 s | KAT **171/0**; `smp: Brought up 1 node, 2 CPUs`; `Run /init`; 72,000 exits |
-| `v56d_lin` | OVMF 2-CPU lin | 0 | 106.4 s | 2 CPUs; `Run /init` |
-| `v56d_x2` | OVMF 2-CPU x2APIC | 0 | 107.2 s | 2 CPUs; `Run /init` |
-| `v56d_clov` | Clover 2-CPU `/init` | 0 | 153.1 s | KAT 171/0; 2 CPUs; `cpu1/online = [1`; `Run /init`; 122,000 exits |
-| `v56d_s3c2` | Clover 2-CPU S3 | 0 | 150.0 s | KAT 171/0; `cpu1/online = [1`; **`CPU1 is up`**; `S3INIT: WAKE-OK (0x3)`; 132,000 exits |
-| `v56d_s3c1` | Clover 1-CPU S3 | 0 | 156.9 s | KAT 171/0; `cpu1/online = <missing>`; `S3INIT: WAKE-OK (0x3)`; 164,000 exits |
+| `v56f_kat` | OVMF 2-CPU diag | 0 | 126.7 s | KAT **171/0**; `smp: Brought up 1 node, 2 CPUs`; `Run /init`; 74,000 exits |
+| `v56f_lin` | OVMF 2-CPU lin | 0 | 115.2 s | 2 CPUs; `Run /init` |
+| `v56f_x2` | OVMF 2-CPU x2APIC | 0 | 97.6 s | 2 CPUs; `Run /init` |
+| `v56f_clov` | Clover 2-CPU `/init` | 0 | 139.0 s | KAT 171/0; `smp: Brought up 1 node, 2 CPUs`; `cpu1/online = [1`; `Run /init`; 122,000 exits |
+| `v56f_s3c2` | Clover 2-CPU S3 | 0 | 161.5 s | KAT 171/0; `cpu1/online = [1`; **`CPU1 is up`**; `S3INIT: WAKE-OK (suspend returned 0x0000000000000003)`; 122,000 exits |
+| `v56f_s3c1` | Clover 1-CPU S3 | 0 | 195.5 s | KAT 171/0; `smp: Brought up 1 node, 1 CPU`; `cpu1/online = <missing>`; `S3INIT: WAKE-OK (0x3)`; 164,000 exits |
 
-All six: `container_unchanged=True`, `disk_unchanged=True`, and the crash
-score reports `resets=0`, `vm_entry_fail=0`, `triple_fault=0`.  The KAT grew
-from 167 to **171** (four new labels: `AESKEYGENASSIST_EXPAND`,
+All six: `container_unchanged=True` and `disk_unchanged=True` (the Clover
+master was hashed before and after every arm: `7955FD3F...`), with no reset,
+VM-entry-failure or triple-fault line in any COM2 capture.  The KAT grew from
+167 to **171** (four new labels: `AESKEYGENASSIST_EXPAND`,
 `VM86_IMM8_OPERAND_OFFSET`, `CR4_READ_SHADOW_VMXE`,
-`SIPI_VM86_GP_INTERCEPT`); `kat_registration.py`: 171 definitions, registration
-audit clean.
+`SIPI_VM86_GP_INTERCEPT`); `kat_registration_v56.py`: 171 definitions,
+registration audit clean.  The KAT rig's PASS list contains all four new
+labels, and the two Clover arms exercise the VM86 imm8 path live (CPU1 SIPI
+launch, VM86 `LIDT`/`LGDT`, protected-mode transition) with both CPUs online.
 
-### Windows — pool `v56wa` (prod image, 2 vCPU, both media volatile)
+### Windows — pool `v56g` (prod image, 2 vCPU, both media volatile)
 
 | tag | media | wall | exit | result |
 |---|---|---|---|---|
-| `v56w_shell` | `winpe_m2_pristine.img` `55FD134B…84AD` | 2400 s | 0 | budget; `disk_unchanged=True`, container unchanged; COM2: 0 `MSR-UNKNOWN-GP`, 0 `Deliver NMI`, 0 `EXC#`; crash verdict CLEAN |
-| `v56w_kd` | `winpe_m2_kd.img` `DDC70CE8…5F13` | ~2100 s | n/a | KD cpuprobe: `KeNumberProcessors=2`, `KeActiveProcessors` bitmap0=`0x3`, `KiBugCheckData=0`; see the result block below |
+| `v56g_shell` | `winpe_m2_pristine.img` `55FD134B...84AD` | 2400.0 s | 0 | budget; `crash_verdict=CLEAN`; **the final frame shows the WinPE console at `X:\Windows\System32>`**; COM2: 0 `MSR-UNKNOWN-GP`, 0 `EXC#`, 0 `VM86: rejected`; Bochs log: 0 `Deliver NMI`; media hash before = after, container unchanged; EBS reached (`exit-summary why=ebs total=84576`) and CPU1 was launched by the OS (`SIPI vec=0x01 -> launch (apState=1 sipiPark=0)`) |
+| `v56g_kd` | `winpe_m2_kd.img` `DDC70CE8...5F13` | 2100 s | wrapper OOM (known) | KD cpuprobe, 3 samples (t=1200.6 / 1506.1 / 1807.6 s): `KeNumberProcessors=2 Group0=2 KeMaximumProcessors=2`; `KeActiveProcessors (KAFFINITY_EX) Count=1 Size=32 bitmap0=0x3`; `KiBugCheckData code=0x0 ... initialized=0x0 (no bugcheck)` in every sample; COM2: 0 `MSR-UNKNOWN-GP`, 0 `EXC#` |
 
-(Windows numbers are filled in from the run's evidence; this document is
-committed with the run.)
+`NUMBER_OF_PROCESSORS` is the kernel's `KeNumberProcessors` (2 here).  The
+shell echo itself was not captured because the instrumented Bochs reads
+`BX_KEYINJECT` once at startup (the V49 rig limitation), so the 780 bytes
+appended after boot were never typed; the shell arm does capture the visible
+prompt and the kernel-authoritative count is the same value.  The KD arm's
+Bochs log has 5 `Deliver NMI` lines, all from the probe's own break-ins (the
+kernel freezes the other CPUs by NMI when the debugger stops it); the shell
+arm, with no debugger attached, has 0.
 
 ## 7. Residual / deferred
 
