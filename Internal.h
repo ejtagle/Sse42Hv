@@ -521,6 +521,8 @@ typedef struct {
   // Sse42HvAcpiResolveSleepPort() before comparing/trapping it.
   //
   UINT16                Pm1aCntPort;       ///< FADT PM1a_CNT I/O port; 0 = unknown (deferred scan), not "unarmed"
+  UINT16                Pm1bCntPort;       ///< FADT PM1b_CNT I/O port; 0 = the FADT has no PM1b control register (v53 F-03)
+  BOOLEAN               SleepTrusted;      ///< v53 F-02: TRUE only when the ACPI scan proved the sleep picture (FADT + DSDT + PM1a port)
   UINT8                 S3SlpTyp;           ///< \_S3 SLP_TYP value learned from the DSDT
   BOOLEAN               S3SlpTypValid;      ///< TRUE once mS3SlpTyp was parsed
   BOOLEAN               S3Found;            ///< TRUE if ANY \_S3 definition was seen (even one whose SLP_TYP could not be learned, e.g. Method(\_S3))
@@ -1242,6 +1244,31 @@ Sse42HvAcpiGetSleepPort (
   );
 
 UINT16
+Sse42HvAcpiGetSleepPortB (
+  VOID
+  );
+
+BOOLEAN
+Sse42HvAcpiSleepStateTrusted (
+  VOID
+  );
+
+/**
+  v53 (audit F-03): reconstruct the 2-byte PM1_CNT value from ANY access that
+  overlaps a PM1a/PM1b control register (byte at the base or at base+1, 16-bit,
+  32-bit).  One classifier then sees every architectural I/O form.
+**/
+BOOLEAN
+Sse42HvAcpiNormalizeSleepWrite (
+  IN  UINT16  Port,
+  IN  UINT8   Size,
+  IN  UINT64  Value,
+  IN  UINT16  Pm1a,
+  IN  UINT16  Pm1b,
+  OUT UINT16  *Value16
+  );
+
+UINT16
 Sse42HvAcpiResolveSleepPort (
   IN UINT16  ContextPort
   );
@@ -1260,10 +1287,15 @@ Sse42HvAcpiResolveSleepPort (
 // request racing an unarmed hypervisor: REFUSE it.  Pass-through remains only
 // when no \_S3 exists at all.
 //
+// v53 (audit F-02): Trusted=FALSE means the scan never proved the sleep picture
+// (no FADT/DSDT/PM1a port).  Then even "no \_S3 was found" cannot be believed,
+// so every SLP_EN write is REFUSED.  S5 (power off -> cold boot) stays the one
+// safe forward.
+//
 #define SSE42HV_SLEEP_NONE    0u   ///< ordinary PM1 write: forward
 #define SSE42HV_SLEEP_S3      1u   ///< learned S3 with SLP_EN: S3 path
 #define SSE42HV_SLEEP_S5      2u   ///< learned S5 with SLP_EN: power off
-#define SSE42HV_SLEEP_REFUSE  3u   ///< unknown SLP_EN with \_S3 present / S3 armed: drop
+#define SSE42HV_SLEEP_REFUSE  3u   ///< unknown SLP_EN with \_S3 present / S3 armed / unknown scan: drop
 
 UINT32
 Sse42HvAcpiClassifySleepWrite (
@@ -1273,7 +1305,8 @@ Sse42HvAcpiClassifySleepWrite (
   IN BOOLEAN  S3SlpTypValid,
   IN UINT8    S3SlpTyp,
   IN BOOLEAN  S5SlpTypValid,
-  IN UINT8    S5SlpTyp
+  IN UINT8    S5SlpTyp,
+  IN BOOLEAN  Trusted
   );
 
 /**
@@ -1857,6 +1890,28 @@ S3TestTriggerS3 (
 VOID
 S3WakeChainPrepare (
   VOID
+  );
+
+/**
+  v53 (audit F-08): TRUE when Phys is a legal legacy-PAE CR3 for the S3 wake
+  guest (32-byte aligned, five pages entirely below 4 GiB).  Pure; pinned by the
+  boot KAT.
+**/
+BOOLEAN
+S3WakePdptUsable (
+  IN UINT64  Phys
+  );
+
+/**
+  v53 (audit F-13): the architectural validity check of XGETBV (CPL 0 and
+  ECX = 0, the only XCR this driver implements).  Split out so the boot KAT can
+  enumerate it without executing the instruction.  EFI_DEVICE_ERROR means the
+  guest would have taken #GP.
+**/
+EFI_STATUS
+XsaveXgetbvAllowed (
+  IN UINT64  Cpl,
+  IN UINT32  Selector
   );
 
 UINT64

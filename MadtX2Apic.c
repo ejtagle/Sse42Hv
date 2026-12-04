@@ -997,8 +997,8 @@ Sse42HvMadtExposeX2Apic (
       }
       //
       // Type 0 layout: type, len, ACPI Processor ID(1), APIC ID(1), flags(4).
-      // Type 9 layout (ACPI 6.x): type, len, reserved(2),
-      //                ACPI Processor UID(4) @4, x2APIC ID(4) @8, flags(4) @12.
+      // Type 9 layout (ACPI 6.x Table 5.29): type, len, reserved(2),
+      //                x2APIC ID(4) @4, flags(4) @8, ACPI Processor UID(4) @12.
       //
       if (X2Apic) {
         NewTable[Dst + 0] = MADT_TYPE_LX2APIC;
@@ -1008,11 +1008,11 @@ Sse42HvMadtExposeX2Apic (
         //
         // The source is a type-0 Local APIC record: ACPI processor ID @2,
         // APIC ID @3, flags (dword) @4.  Zero-extend the two one-byte IDs
-        // into the 32-bit UID and x2APIC ID fields.
+        // into the 32-bit x2APIC ID and UID fields.
         //
-        *(UINT32 *)(NewTable + Dst + 4)  = Madt[Src + 2];              // ACPI Processor UID
-        *(UINT32 *)(NewTable + Dst + 8)  = Madt[Src + 3];              // x2APIC ID
-        *(UINT32 *)(NewTable + Dst + 12) = *(UINT32 *)(Madt + Src + 4); // Flags
+        *(UINT32 *)(NewTable + Dst + 4)  = Madt[Src + 3];              // x2APIC ID
+        *(UINT32 *)(NewTable + Dst + 8)  = *(UINT32 *)(Madt + Src + 4); // Flags
+        *(UINT32 *)(NewTable + Dst + 12) = Madt[Src + 2];              // ACPI Processor UID
         ConvertedCount++;
         Dst += MADT_LX2APIC_LEN;
         DEBUG ((DEBUG_INFO,
@@ -1238,15 +1238,12 @@ Sse42HvMadtVerify (
   Both processor structure types are accepted:
     type 0 "Processor Local APIC"  (8 bytes): APIC ID @3, flags @4 (bit 0
                                               = Enabled);
-    type 9 "Processor Local x2APIC" (16 bytes): ACPI Processor UID @4,
-                                              x2APIC ID @8, flags @12 (bit 0
-                                              = Enabled).
-  The type-9 layout is fixed by ACPI 6.x Table 5.28.  Reading the UID (+4) as
-  the x2APIC ID targets the wrong CPU: the UID is a logical processor number
-  and has no architectural relation to the local APIC ID.  v42 (audit F) fixes
-  exactly that (the driver's own emitter writes UID @4 and x2APIC ID @8, so a
-  firmware that natively ships type-9 entries would have been INIT-SIPI'd at
-  the UID).
+    type 9 "Processor Local x2APIC" (16 bytes): x2APIC ID @4, flags @8 (bit 0
+                                              = Enabled), ACPI Processor UID @12.
+  The type-9 layout is fixed by ACPI 6.x Table 5.29.  v53 corrected the fields
+  (the pre-v53 code had UID and x2APIC ID swapped): reading the UID as the
+  x2APIC ID targets the wrong CPU on firmware whose UID differs from its APIC
+  ID.  The emitter writes the corrected layout too.
 
   @param[in]  Entry      Pointer to the structure.
   @param[in]  Remaining  Bytes available from Entry to the end of the MADT.
@@ -1288,8 +1285,14 @@ Sse42HvMadtProcessorEntry (
     if (Len < MADT_LX2APIC_LEN) {
       return FALSE;
     }
-    *ApicId  = *(UINT32 *)(Entry + 8);       // x2APIC ID
-    *Enabled = (BOOLEAN)((*(UINT32 *)(Entry + 12) & 0x01) != 0);
+    //
+    // v53: ACPI 6.x Table 5.29 (and ACPICA's ACPI_MADT_LOCAL_X2APIC):
+    //   +2 Reserved, +4 X2APIC ID, +8 Flags, +12 ACPI Processor UID.
+    // The pre-v53 code had UID and X2APIC ID swapped (+8 / +12), which only
+    // worked on firmware whose UID happens to equal its APIC ID.
+    //
+    *ApicId  = *(UINT32 *)(Entry + 4);       // x2APIC ID
+    *Enabled = (BOOLEAN)((*(UINT32 *)(Entry + 8) & 0x01) != 0);
     return TRUE;
   }
   return FALSE;
@@ -1298,11 +1301,13 @@ Sse42HvMadtProcessorEntry (
 /**
   v42 (audit F) KAT: synthetic type-0 and type-9 processor records.
 
-  The type-9 UID and x2APIC ID are deliberately different (7 vs 0x22) so the
-  pre-fix "+4" read returns 7 and fails the expected 0x22.  A second record
-  swaps them so a future "fix" that simply adds 8 to the *other* field is
-  caught too.  Also checks the flags dword at +12 (disabled) and a truncated
-  record.
+  The type-9 UID and x2APIC ID are deliberately different (7 vs 0x22) so a
+  reader that takes the wrong field fails.  A second record swaps them so a
+  future "fix" that simply adds 8 to the *other* field is caught too.  Also
+  checks the flags dword at +8 (disabled) and a truncated record.
+
+  v53: the layout is ACPI 6.x Table 5.29 (+4 ID, +8 flags, +12 UID); the
+  pre-v53 code pinned the UID/ID fields swapped.
 
   @retval TRUE  every synthetic record decoded per ACPI 6.x.
 **/
@@ -1317,16 +1322,16 @@ Sse42HvMadtEntrySelfTest (
   STATIC CONST UINT8  Type0[8]  = { 0, 8, 0x11, 0x03, 0x01, 0x00, 0x00, 0x00 };
   STATIC CONST UINT8  Type0d[8] = { 0, 8, 0x11, 0x03, 0x00, 0x00, 0x00, 0x00 };
   //
-  // type 9: type,len,reserved(2), UID @4, x2APIC id @8, flags @12.
+  // type 9: type,len,reserved(2), x2APIC id @4, flags @8, UID @12.
   //
   STATIC CONST UINT8  Type9[16] = {
-    9, 16, 0, 0,   7, 0, 0, 0,   0x22, 0, 0, 0,   1, 0, 0, 0
+    9, 16, 0, 0,   0x22, 0, 0, 0,   1, 0, 0, 0,   7, 0, 0, 0
   };
   STATIC CONST UINT8  Type9s[16] = {
-    9, 16, 0, 0,   0x22, 0, 0, 0,   7, 0, 0, 0,   1, 0, 0, 0
+    9, 16, 0, 0,   7, 0, 0, 0,   1, 0, 0, 0,   0x22, 0, 0, 0
   };
   STATIC CONST UINT8  Type9d[16] = {
-    9, 16, 0, 0,   7, 0, 0, 0,   0x22, 0, 0, 0,   0, 0, 0, 0
+    9, 16, 0, 0,   0x22, 0, 0, 0,   0, 0, 0, 0,   7, 0, 0, 0
   };
   UINT32   ApicId;
   BOOLEAN  Enabled;
@@ -1388,14 +1393,96 @@ Sse42HvMadtEntrySelfTest (
 }
 
 /**
+  v53 (audit F-05): pin the MADT to the CPUs this driver actually virtualized.
+
+  On firmware that publishes its ACPI tables only after the BSP launch, a late
+  MADT can list a CPU that was never brought under VMX.  The OS would then send
+  it an INIT-SIPI and run its trampoline on bare metal.  Rewriting the table is
+  too invasive at that point, but clearing the "Enabled" flag of each such
+  processor entry is enough: the ACPI interpreter will not bring up a disabled
+  processor, so no INIT-SIPI is sent.
+
+  Runs in place on the firmware MADT (same length, checksum repaired).  Called
+  from the ReadyToBoot callback only when the BSP is already a guest and the
+  final-MADT check found unvirtualized CPUs.
+
+  @return number of processor entries disabled.
+**/
+UINTN
+Sse42HvMadtDisableUnvirtualized (
+  VOID
+  )
+{
+  UINT8  *Sdt;
+  UINTN   SlotOffset;
+  UINTN   EntrySize;
+  UINT8  *Madt;
+  UINTN   Len;
+  UINTN   Src;
+  UINTN   Disabled = 0;
+  BOOLEAN Changed  = FALSE;
+
+  Madt = AcpiLocateTable (MADT_SIG, &Sdt, &SlotOffset, &EntrySize);
+  if (Madt == NULL) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT pin: no MADT to disable unvirtualized CPUs\n"));
+    return 0;
+  }
+  Len = *(UINT32 *)(Madt + 4);
+  if (Len <= MADT_ENTRY_START || Len > 0x10000 ||
+      (AcpiChecksum (Madt, Len) != Madt[ACPI_HDR_CHECKSUM])) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] MADT pin: table length/checksum invalid - refusing to "
+            "modify it\n"));
+    return 0;
+  }
+
+  Src = MADT_ENTRY_START;
+  while (Src + 2 <= Len) {
+    UINT8   Type = Madt[Src];
+    UINTN   E    = Madt[Src + 1];
+    UINT32  ApicId;
+    UINT32  *Flags;
+
+    if (E < 2 || Src + E > Len) {
+      break;
+    }
+    if ((Type == MADT_TYPE_LAPIC) && (E >= MADT_LAPIC_LEN)) {
+      ApicId = Madt[Src + 3];
+      Flags  = (UINT32 *)(Madt + Src + 4);
+    } else if ((Type == MADT_TYPE_LX2APIC) && (E >= MADT_LX2APIC_LEN)) {
+      ApicId = *(UINT32 *)(Madt + Src + 4);
+      Flags  = (UINT32 *)(Madt + Src + 8);
+    } else {
+      Src += E;
+      continue;
+    }
+    if (!VmxIsApicIdPresent (ApicId) && ((*Flags & 0x1) != 0)) {
+      *Flags &= ~1u;
+      Changed = TRUE;
+      Disabled++;
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] MADT pin: disabled processor entry APIC ID %u - this "
+              "driver did not virtualize that CPU\n", ApicId));
+    }
+    Src += E;
+  }
+
+  if (Changed) {
+    Madt[ACPI_HDR_CHECKSUM] = AcpiChecksum (Madt, Len);
+  }
+  return Disabled;
+}
+
+/**
   Enumerate the platform's processors from the firmware's MADT.
 
   Both processor structure types are accepted: type 0 "Processor Local APIC"
   (8 bytes, APIC ID at +3, flags at +4) and type 9 "Processor Local x2APIC"
-  (16 bytes, UID at +4, x2APIC ID at +8, flags at +12).  A type-0 entry whose
-  Enabled flag (bit 0) is clear is skipped: firmware that explicitly disables a
-  CPU in the MADT does not want it started.  A disabled type-9 entry is skipped
-  on the same rule.
+  (16 bytes, x2APIC ID at +4, flags at +8, UID at +12 - ACPI 6.x Table 5.29).
+  A type-0 entry whose Enabled flag (bit 0) is clear is skipped: firmware that
+  explicitly disables a CPU in the MADT does not want it started.  A disabled
+  type-9 entry is skipped on the same rule.
 
   This must run BEFORE Sse42HvMadtExposeX2Apic rewrites the table, and is
   independent of EFI_MP_SERVICES: it is how the driver learns that a CPU

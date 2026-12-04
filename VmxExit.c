@@ -158,6 +158,32 @@ VmxWriteCr8 (
   __asm__ __volatile__ ("mov %0, %%cr8" : : "r" (Value) : "memory");
 }
 
+/**
+  v53 (audit F-15): update the CR8/TPR shadow after a path that changed the
+  physical TPR behind the exit path's back.
+
+  The dispatcher snapshots CR8 at VM-exit entry and writes that snapshot back
+  immediately before VMRESUME (this CPU has no TPR shadow / virtual APIC, so
+  CR8 is shared between root and non-root).  An x2APIC WRMSR to IA32_X2APIC_TPR
+  (0x808) is forwarded to the real LAPIC by ApicMsrWrite(), which changes the
+  physical TPR - but the snapshot still held the pre-write value, so the
+  restore immediately undid the guest's TPR write.  The MSR path calls this
+  with CR8 = TPR[7:4] after a successful forward.
+
+  Called only from VMX root, on the current CPU.
+**/
+VOID
+VmxUpdateGuestCr8Shadow (
+  IN UINT64  Cr8
+  )
+{
+  UINTN  Cpu = VmxGetCurrentCpuIndex ();
+
+  if (Cpu < SSE42HV_MAX_VCPU) {
+    mGuestCr8[Cpu] = Cr8 & 0xF;
+  }
+}
+
 //
 // V34 (audit 2.1 of the second audit): TPR/CR8 check for queued injection.
 //
@@ -1818,11 +1844,33 @@ Vm86StringIoForwards (
   return (BOOLEAN)(GuestVm86Mode || WakeGuestMode);
 }
 
+/**
+  v53 (audit F-12): next guest RIP for a VM86 string-I/O instruction.
+
+  A REP that hits the 16 KiB chunk limit is left un-retired so it re-faults and
+  continues.  That continuation MUST point at the START of the instruction, not
+  at the opcode byte: the handler advances its local RIP past the prefix run
+  before decoding, and writing that post-prefix address back dropped the
+  operand-size / address-size / segment / REP prefixes - the continuation then
+  executed a different instruction.  Pure; pinned by the boot KAT.
+**/
+UINTN
+Vm86StringIoResumeRip (
+  IN UINTN  InsnRip,
+  IN UINTN  PrefixLen,
+  IN UINTN  Remaining
+  )
+{
+  return (Remaining != 0) ? InsnRip : (InsnRip + PrefixLen + 1);
+}
+
 STATIC
 BOOLEAN
 EmulateVm86StringIo (
   IN UINT8    Opcode,
-  IN UINTN    Rip,
+  IN UINTN    InsnRip,
+  IN UINTN    OpRip,
+  IN UINTN    PrefixLen,
   IN UINT8    SegPrefix,
   IN BOOLEAN  Addr32,
   IN BOOLEAN  OpSize32,
@@ -1859,7 +1907,7 @@ EmulateVm86StringIo (
     // reading the disk.  v48 (audit F-03): the old code tested
     // GuestVm86Mode alone and dropped the wake guest's REP INS/OUTS.
     //
-    VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+    VmxWrite (VMCS_GUEST_RIP, Vm86StringIoResumeRip (InsnRip, PrefixLen, 0));
     return TRUE;
   }
 
@@ -1899,7 +1947,7 @@ EmulateVm86StringIo (
             (Size == 1) ? "B" : ((Size == 2) ? "W" : "D"),
             Rep ? " (rep)" : "",
             (UINT32)Port, (UINT64)Count, (UINT64)Index, (UINT64)SegBase,
-            (UINT64)Rip));
+            (UINT64)OpRip));
   }
 
   MaxTerms   = SSE42HV_VM86_STRING_IO_BYTES / Size;
@@ -1921,6 +1969,38 @@ EmulateVm86StringIo (
     if (IsOut) {
       if (!Vm86StringIoMemory (FALSE, Linear, &Value, Size)) {
         return FALSE;
+      }
+      //
+      // v53 (audit F-03): a VM86 string OUT that overlaps PM1_CNT must not
+      // reach the chipset.  Same fail-closed rule as the single-access form:
+      // refuse the element and retire the REP.
+      //
+      {
+        UINT16  SleepValue;
+        UINTN   VmCpu = VmxExitCpuIndex ();
+        VMX_CPU_CONTEXT  *VmCtx = (VmCpu < SSE42HV_MAX_VCPU)
+                                  ? &gVmxContext[VmCpu] : NULL;
+
+        if ((VmCtx != NULL) &&
+            Sse42HvAcpiNormalizeSleepWrite (
+              Port, (UINT8)Size, Value,
+              Sse42HvAcpiResolveSleepPort (VmCtx->Pm1aCntPort),
+              VmCtx->Pm1bCntPort, &SleepValue)) {
+          UINT32  SleepClass = Sse42HvAcpiClassifySleepWrite (
+                                 SleepValue, VmCtx->S3Armed, VmCtx->S3Found,
+                                 VmCtx->S3SlpTypValid, VmCtx->S3SlpTyp,
+                                 VmCtx->S5SlpTypValid, VmCtx->S5SlpTyp,
+                                 VmCtx->SleepTrusted);
+          if (SleepClass != SSE42HV_SLEEP_NONE) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] VM86: REFUSED string OUT 0x%x to PM1_CNT port "
+                    "0x%x (class=%lu) - a real-mode sleep write would suspend "
+                    "outside the S3 policy\n",
+                    (UINT32)SleepValue, (UINT32)Port, (UINT64)SleepClass));
+            Count = 0;
+            break;
+          }
+        }
       }
       if (!Vm86SpecialPortAccess (Port, TRUE, Size, &Value)) {
         Vm86PortWrite (Port, Size, Value);
@@ -1957,19 +2037,19 @@ EmulateVm86StringIo (
   DEBUG ((DEBUG_WARN,
           "[Sse42Hv] VM86: string %a%a%a port=0x%x rip=0x%lx left=%lu\n",
           IsOut ? "OUT" : "IN", (Size == 1) ? "B" : ((Size == 2) ? "W" : "D"),
-          Rep ? " rep" : "", (UINT32)Port, (UINT64)Rip, (UINT64)Count));
+          Rep ? " rep" : "", (UINT32)Port, (UINT64)OpRip, (UINT64)Count));
   #endif
 
   if (Count != 0) {
     //
-    // Chunk limit: leave RIP on the instruction so the continuation re-faults
-    // and resumes with the updated count/index.
+    // Chunk limit: leave RIP at the START of the instruction (prefixes
+    // included) so the continuation re-faults with the original decode.
     //
-    VmxWrite (VMCS_GUEST_RIP, Rip);
+    VmxWrite (VMCS_GUEST_RIP, Vm86StringIoResumeRip (InsnRip, PrefixLen, Count));
     return TRUE;
   }
 
-  VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+  VmxWrite (VMCS_GUEST_RIP, Vm86StringIoResumeRip (InsnRip, PrefixLen, 0));
   return TRUE;
 }
 
@@ -2439,6 +2519,8 @@ HandleVm86Privileged (
 {
   UINTN   Rflags;
   UINTN   Rip;
+  UINTN   InsnRip;
+  UINTN   PrefixLen;
   UINTN   CsBase;
   UINTN   Lin;
   UINT8   B0;
@@ -2462,6 +2544,14 @@ HandleVm86Privileged (
     return FALSE;
   }
   Lin = CsBase + Rip;
+  //
+  // v53 (audit F-12): keep the instruction's original RIP and prefix length.
+  // The decode below advances the local Rip to the opcode, but a REP that hits
+  // the chunk limit must resume at the ORIGINAL instruction or the prefixes
+  // are lost on the next #GP.
+  //
+  InsnRip   = Rip;
+  PrefixLen = 0;
   {
     UINT8  PrefixBytes[6];
     UINTN  Have = 0;
@@ -2487,6 +2577,7 @@ HandleVm86Privileged (
                                &OpSize32, &RepPrefix);
     if (Used != 0) {
       Rip += Used;
+      PrefixLen = Used;
       Lin  = CsBase + Rip;
     }
   }
@@ -2874,8 +2965,8 @@ HandleVm86Privileged (
   // because they carry a repeat count and a memory operand.
   //
   if (B0 >= 0x6C && B0 <= 0x6F) {
-    if (EmulateVm86StringIo (B0, Rip, SegPrefix, Addr32, OpSize32,
-                             RepPrefix, (UINT64)Rflags)) {
+    if (EmulateVm86StringIo (B0, InsnRip, Rip, PrefixLen, SegPrefix, Addr32,
+                             OpSize32, RepPrefix, (UINT64)Rflags)) {
       return TRUE;
     }
     return FALSE;
@@ -2921,6 +3012,40 @@ HandleVm86Privileged (
       Rax   = X86GetGpr64 (REG_RAX);
       Mask  = (IoSize == 2) ? 0xFFFFull : 0xFFull;
       Value = (UINT32)Rax;
+
+      //
+      // v53 (audit F-03): a real-mode thunk's OUT to PM1_CNT bypassed the S3
+      // policy completely (this path forwards to hardware without consulting
+      // the classifier).  Refuse it and retire the instruction: a dropped
+      // sleep write can only prevent a suspend, never cause a bare-metal
+      // resume.
+      //
+      if (IoIsOut) {
+        UINT16  SleepValue;
+        VMX_CPU_CONTEXT  *VmCtx = (IoCpu < SSE42HV_MAX_VCPU)
+                                  ? &gVmxContext[IoCpu] : NULL;
+
+        if ((VmCtx != NULL) &&
+            Sse42HvAcpiNormalizeSleepWrite (
+              Port, (UINT8)IoSize, Value,
+              Sse42HvAcpiResolveSleepPort (VmCtx->Pm1aCntPort),
+              VmCtx->Pm1bCntPort, &SleepValue)) {
+          UINT32  SleepClass = Sse42HvAcpiClassifySleepWrite (
+                                 SleepValue, VmCtx->S3Armed, VmCtx->S3Found,
+                                 VmCtx->S3SlpTypValid, VmCtx->S3SlpTyp,
+                                 VmCtx->S5SlpTypValid, VmCtx->S5SlpTyp,
+                                 VmCtx->SleepTrusted);
+          if (SleepClass != SSE42HV_SLEEP_NONE) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] VM86: REFUSED OUT 0x%x to PM1_CNT port 0x%x "
+                    "(class=%lu) - forwarding it would suspend outside the S3 "
+                    "policy\n",
+                    (UINT32)SleepValue, (UINT32)Port, (UINT64)SleepClass));
+            VmxWrite (VMCS_GUEST_RIP, Rip + IoLen);
+            return TRUE;
+          }
+        }
+      }
 
       if (!Vm86SpecialPortAccess (Port, IoIsOut, IoSize, &Value)) {
         if (IoIsOut) {
@@ -11070,6 +11195,128 @@ StringIoStepIndex (
   return (Index + Step) & Mask;
 }
 
+/**
+  v53 (audit F-11): write a stepped string index back at the in-force address
+  size.  A 32-bit address-size operation zero-extends the result to 64 bits
+  (the upper half is NOT preserved), while a 16-bit operation updates only the
+  low 16 bits and preserves the upper 48.  The old code always preserved the
+  upper bits, so a 0x67 string instruction left ESI/EDI inconsistent with the
+  architecture.
+
+  Pure function, exported for the boot KAT.
+**/
+UINT64
+StringIoStoreIndex (
+  IN UINT64  Old,
+  IN UINT64  New,
+  IN UINT64  Mask
+  )
+{
+  if (Mask == 0xFFFFull) {
+    return (Old & ~0xFFFFull) | (New & 0xFFFFull);
+  }
+  return New & Mask;                 // 32-bit: zero-extend; 64-bit: full value
+}
+
+//
+// v53 (audit F-11): the architectural guest address of a string-I/O element.
+//
+// A VMX I/O exit does not report the address size or the segment override, so
+// both have to be decoded from the instruction bytes at RIP (the exit happens
+// before it retires).  The effective address rules:
+//
+//   long mode:  DS/ES base is ignored (0).  INS always uses ES:RDI (base 0);
+//               OUTS uses DS:RSI unless an FS/GS override names a base.
+//   non-long:   the selected segment's base is added (DS for OUTS, ES for INS,
+//               or the override).
+//
+// 32-bit address size zero-extends the index to 64 bits and the updated index
+// is written back zero-extended; 16-bit address size updates only the low 16
+// bits and preserves the upper 48.
+//
+STATIC
+VOID
+StringIoGuestState (
+  OUT BOOLEAN  *LongMode,
+  OUT UINT8    *SegOverride
+  )
+{
+  UINTN   CsAr = 0;
+  UINT8   Bytes[8];
+  UINTN   i;
+  UINT64  Lin;
+
+  *LongMode    = FALSE;
+  *SegOverride = 0;
+
+  if (!EFI_ERROR (VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &CsAr))) {
+    *LongMode = (BOOLEAN)((CsAr & BIT13) != 0);      // CS.L
+  }
+  Lin = GuestRipLinear ((UINT64)gGuestCurrent->OrigRip);
+  if (EFI_ERROR (EmulatorFetchGuestInstruction (Lin, Bytes, sizeof (Bytes)))) {
+    EmulatorClearPendingFault ();
+    return;
+  }
+  for (i = 0; i < sizeof (Bytes); i++) {
+    UINT8  B = Bytes[i];
+
+    if ((B == 0x26) || (B == 0x2E) || (B == 0x36) || (B == 0x3E) ||
+        (B == 0x64) || (B == 0x65)) {
+      *SegOverride = B;
+      continue;
+    }
+    if ((B == 0x66) || (B == 0x67) || (B == 0xF2) || (B == 0xF3)) {
+      continue;
+    }
+    break;
+  }
+  EmulatorClearPendingFault ();
+}
+
+STATIC
+UINT64
+StringIoSegmentBase (
+  IN BOOLEAN  IsIn,
+  IN UINT8    SegOverride,
+  IN BOOLEAN  LongMode
+  )
+{
+  UINTN  Field = 0;
+  UINTN  Base  = 0;
+
+  if (LongMode) {
+    if (IsIn) {
+      return 0;                                  // ES base is 0 in long mode
+    }
+    if (SegOverride == 0x64) {
+      Field = VMCS_GUEST_FS_BASE;
+    } else if (SegOverride == 0x65) {
+      Field = VMCS_GUEST_GS_BASE;
+    } else {
+      return 0;
+    }
+  } else if (IsIn) {
+    Field = VMCS_GUEST_ES_BASE;
+  } else if (SegOverride == 0x26) {
+    Field = VMCS_GUEST_ES_BASE;
+  } else if (SegOverride == 0x2E) {
+    Field = VMCS_GUEST_CS_BASE;
+  } else if (SegOverride == 0x36) {
+    Field = VMCS_GUEST_SS_BASE;
+  } else if (SegOverride == 0x64) {
+    Field = VMCS_GUEST_FS_BASE;
+  } else if (SegOverride == 0x65) {
+    Field = VMCS_GUEST_GS_BASE;
+  } else {
+    Field = VMCS_GUEST_DS_BASE;
+  }
+
+  if (EFI_ERROR (VmxRead (Field, &Base))) {
+    return 0;
+  }
+  return (UINT64)Base;
+}
+
 //
 // INS / OUTS handling.
 //
@@ -11104,6 +11351,9 @@ HandleStringIo (
   UINTN   InsnLen;
   UINT16  Value16;
   UINT32  Value32;
+  UINT8   SegOverride;
+  UINT64  SegBase;
+  BOOLEAN LongMode;
 
   if ((InsnLen = VmxIoInsnLengthOrZero ()) == 0) {
     DEBUG ((DEBUG_ERROR,
@@ -11122,6 +11372,13 @@ HandleStringIo (
   // the same width-encoding StringIoCountMask() already provides for RCX.
   //
   AddrMask = StringIoCountMask ();
+  //
+  // v53 (audit F-11): decode the segment override and long-mode bit, then the
+  // architectural segment base for this element.  The old code passed raw
+  // RSI/RDI to the walker: no address-size mask, no segment base.
+  //
+  StringIoGuestState (&LongMode, &SegOverride);
+  SegBase = StringIoSegmentBase (IsIn, SegOverride, LongMode);
 
   //
   // Only a REP form has a count at all.
@@ -11163,7 +11420,7 @@ HandleStringIo (
   EmulatorClearPendingFault ();
 
   if (IsIn) {
-    Index = X86GetGpr64 (REG_RDI);
+    Index = X86GetGpr64 (REG_RDI) & AddrMask;
     switch (Size) {
       case 1:
         Buffer[0] = IoRead8 (Port);
@@ -11177,7 +11434,7 @@ HandleStringIo (
         CopyMem (Buffer, &Value32, sizeof (Value32));
         break;
     }
-    if (EFI_ERROR (EmulatorWriteGuestMemory (Index, Buffer, Size))) {
+    if (EFI_ERROR (EmulatorWriteGuestMemory (SegBase + Index, Buffer, Size))) {
       //
       // The store faulted after the device was already read, so that
       // element is lost.  This requires the guest to have handed us an
@@ -11186,15 +11443,67 @@ HandleStringIo (
       return InjectEmulatorFault ();
     }
     X86SetGpr64 (REG_RDI,
-                 (X86GetGpr64 (REG_RDI) & ~AddrMask) |
-                 StringIoStepIndex (Index, Step, AddrMask));
+                 StringIoStoreIndex (X86GetGpr64 (REG_RDI),
+                                     StringIoStepIndex (Index, Step, AddrMask),
+                                     AddrMask));
   } else {
-    Index = X86GetGpr64 (REG_RSI);
-    if (EFI_ERROR (EmulatorReadGuestMemory (Index, Buffer, Size))) {
+    Index = X86GetGpr64 (REG_RSI) & AddrMask;
+    if (EFI_ERROR (EmulatorReadGuestMemory (SegBase + Index, Buffer, Size))) {
       //
       // Nothing has been consumed from the device yet: fully restartable.
       //
       return InjectEmulatorFault ();
+    }
+    //
+    // v53 (audit F-03): a string OUT that overlaps a PM1_CNT register goes
+    // through the same sleep classifier as the single-access forms.  This path
+    // used to reach the hardware BEFORE any S3 policy check, so `rep outs`
+    // to PM1a was a complete bypass.  A string-form sleep write is not a form
+    // any supported OS uses, so the safe answer is to refuse it outright
+    // (including the armed S3 case): dropping it can only prevent a suspend,
+    // never produce a bare-metal resume.
+    //
+    {
+      UINTN            StrCpu = VmxExitCpuIndex ();
+      VMX_CPU_CONTEXT  *StrCtx = (StrCpu < SSE42HV_MAX_VCPU)
+                                 ? &gVmxContext[StrCpu] : NULL;
+      UINT16           SleepValue;
+      UINT64           AccessValue = 0;
+      UINT32           SleepClass;
+
+      CopyMem (&AccessValue, Buffer, Size);
+      if ((StrCtx != NULL) &&
+          Sse42HvAcpiNormalizeSleepWrite (
+            Port, Size, AccessValue,
+            Sse42HvAcpiResolveSleepPort (StrCtx->Pm1aCntPort),
+            StrCtx->Pm1bCntPort, &SleepValue)) {
+        SleepClass = Sse42HvAcpiClassifySleepWrite (
+                       SleepValue, StrCtx->S3Armed, StrCtx->S3Found,
+                       StrCtx->S3SlpTypValid, StrCtx->S3SlpTyp,
+                       StrCtx->S5SlpTypValid, StrCtx->S5SlpTyp,
+                       StrCtx->SleepTrusted);
+        if (SleepClass != SSE42HV_SLEEP_NONE) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] S3 IO: REFUSED string-form OUT 0x%x <- 0x%x "
+                  "(size %u) to PM1_CNT port 0x%x: class=%lu - a REP OUTS "
+                  "sleep write is not a supported suspend form\n",
+                  (UINT32)SleepValue, (UINT32)AccessValue, (UINT32)Size,
+                  (UINT32)Port, (UINT64)SleepClass));
+          //
+          // Cancel the rest of the REP and retire the instruction without
+          // touching the device.
+          //
+          if (HasRep) {
+            X86SetGpr64 (REG_RCX,
+                         X86GetGpr64 (REG_RCX) & ~AddrMask);
+          }
+          gGuestCurrent->OrigRip += InsnLen;
+          VmxWrite (VMCS_GUEST_RIP,    gGuestCurrent->OrigRip);
+          VmxWrite (VMCS_GUEST_RFLAGS, gGuestCurrent->OrigRflags);
+          VmxWrite (VMCS_GUEST_RSP,    gGuestCurrent->OrigRsp);
+          return ExitActionResume;
+        }
+      }
     }
     switch (Size) {
       case 1:
@@ -11210,8 +11519,9 @@ HandleStringIo (
         break;
     }
     X86SetGpr64 (REG_RSI,
-                 (X86GetGpr64 (REG_RSI) & ~AddrMask) |
-                 StringIoStepIndex (Index, Step, AddrMask));
+                 StringIoStoreIndex (X86GetGpr64 (REG_RSI),
+                                     StringIoStepIndex (Index, Step, AddrMask),
+                                     AddrMask));
   }
 
   if (HasRep) {
@@ -11420,36 +11730,55 @@ HandleIoInstruction (
   // Decode the value being written (OUT direction only - INs to
   // PM1a_CNT are not sleep writes; pass them through to hardware).
   //
-  if (!IsIn && Port == Pm1aPort) {
-    if (Size == 1) {
-      Value8   = (UINT8) gGuestCurrent->Rax;
-      Value16  = Value8;
-    } else if (Size == 2) {
-      Value16  = (UINT16) gGuestCurrent->Rax;
-    } else {
-      Value32  = (UINT32) gGuestCurrent->Rax;
-      Value16  = (UINT16) Value32;
+  // v53 (audit F-03): EVERY access that overlaps a PM1a/PM1b control register
+  // goes through the normalizer, so the classifier sees byte writes to the high
+  // byte as well as the 8/16/32-bit forms at the base.  A byte write to
+  // PM1a_CNT+1 carries SLP_TYP (bits 10:12) and SLP_EN (bit 13) in its high
+  // byte; the old `Port == Pm1aPort` test forwarded it to the chipset.
+  //
+  {
+    UINT16  Pm1bPort = Ctx->Pm1bCntPort;
+    UINT16  SleepPort;
+    UINT64  AccessValue;
+
+    switch (Size) {
+      case 1:  AccessValue = (UINT8) gGuestCurrent->Rax;  break;
+      case 2:  AccessValue = (UINT16)gGuestCurrent->Rax;  break;
+      default: AccessValue = (UINT32)gGuestCurrent->Rax;  break;
     }
 
-    SlpTypField = (UINT16)((Value16 >> 10) & 0x7);
-    //
-    // v42 (audit I): one classifier decides S3 / S5 / drop.  The previous
-    // inline logic dropped only an SLP_EN write on an armed platform whose
-    // \_S3 type had NEVER parsed; a write whose type matched neither learned
-    // value (with \_S3 parsed) fell through to the generic pass-through with
-    // SLP_EN set - a real suspend forwarded to the chipset with VMX armed.
-    //
-    SleepClass = Sse42HvAcpiClassifySleepWrite (
-                   Value16,
-                   Ctx->S3Armed,
-                   Ctx->S3Found,
-                   Ctx->S3SlpTypValid,
-                   Ctx->S3SlpTyp,
-                   Ctx->S5SlpTypValid,
-                   Ctx->S5SlpTyp
-                   );
-    IsS3 = (BOOLEAN)(SleepClass == SSE42HV_SLEEP_S3);
-    IsS5 = (BOOLEAN)(SleepClass == SSE42HV_SLEEP_S5);
+    if (!IsIn &&
+        Sse42HvAcpiNormalizeSleepWrite (Port, Size, AccessValue, Pm1aPort,
+                                        Pm1bPort, &Value16)) {
+      //
+      // The register the write is actually aimed at: PM1b when the access
+      // starts at its base or its high byte, PM1a otherwise.
+      //
+      SleepPort = ((Pm1bPort != 0) &&
+                   ((Port == Pm1bPort) ||
+                    (Port == (UINT16)(Pm1bPort + 1))))
+                    ? Pm1bPort : Pm1aPort;
+
+      SlpTypField = (UINT16)((Value16 >> 10) & 0x7);
+      //
+      // v42 (audit I): one classifier decides S3 / S5 / drop.  The previous
+      // inline logic dropped only an SLP_EN write on an armed platform whose
+      // \_S3 type had NEVER parsed; a write whose type matched neither learned
+      // value (with \_S3 parsed) fell through to the generic pass-through with
+      // SLP_EN set - a real suspend forwarded to the chipset with VMX armed.
+      //
+      SleepClass = Sse42HvAcpiClassifySleepWrite (
+                     Value16,
+                     Ctx->S3Armed,
+                     Ctx->S3Found,
+                     Ctx->S3SlpTypValid,
+                     Ctx->S3SlpTyp,
+                     Ctx->S5SlpTypValid,
+                     Ctx->S5SlpTyp,
+                     Ctx->SleepTrusted
+                     );
+      IsS3 = (BOOLEAN)(SleepClass == SSE42HV_SLEEP_S3);
+      IsS5 = (BOOLEAN)(SleepClass == SSE42HV_SLEEP_S5);
 
     //
     // DIAGNOSTIC (S3 wake chain bring-up): one line per write to the sleep port,
@@ -11481,13 +11810,16 @@ HandleIoInstruction (
       if (mUnknownSlpTypWrites <= 8 || (mUnknownSlpTypWrites % 256) == 0) {
         DEBUG ((DEBUG_ERROR,
                 "[Sse42Hv] S3 IO: REFUSED SLP_EN write 0x%04x to port 0x%x - "
-                "the platform is S3-armed but the written SLP_TYP (%u) matches "
-                "neither the learned \\_S3 (%u/%u) nor \\_S5 (%u/%u) value; "
-                "passing it through would suspend with VMX armed and resume on "
-                "bare metal (%lu refused)\n",
-                (UINT32)Value16, (UINT32)Port, (UINT32)SlpTypField,
+                "%a; written SLP_TYP (%u), learned \\_S3 (%u/%u), \\_S5 "
+                "(%u/%u), scan-trusted=%u.  Passing it through could suspend "
+                "with VMX armed and resume on bare metal (%lu refused)\n",
+                (UINT32)Value16, (UINT32)Port,
+                (!Ctx->SleepTrusted) ? "the ACPI sleep state is UNTRUSTED"
+                                     : "the platform is S3-armed",
+                (UINT32)SlpTypField,
                 (UINT32)Ctx->S3SlpTyp, (UINT32)(Ctx->S3SlpTypValid ? 1 : 0),
                 (UINT32)Ctx->S5SlpTyp, (UINT32)(Ctx->S5SlpTypValid ? 1 : 0),
+                (UINT32)(Ctx->SleepTrusted ? 1 : 0),
                 (UINT64)mUnknownSlpTypWrites));
       }
       if ((InsnLen = VmxIoInsnLengthOrZero ()) == 0) {
@@ -11513,7 +11845,7 @@ HandleIoInstruction (
               "[Sse42Hv] IO: armed S3 sleep write 0x%04x -> port 0x%x "
               "(teardown + real OUT)\n", Value16, Port));
       #endif
-      if (S3PerformArmedSleep (Pm1aPort, Value16)) {
+      if (S3PerformArmedSleep (SleepPort, Value16)) {
         //
         // REFUSED: the armed path had nothing serviceable to chain to (no
         // 32-bit FACS waking vector, or no wake block).  Drop the write and
@@ -11596,12 +11928,22 @@ HandleIoInstruction (
         UINTN  Cr4 = AsmReadCr4 ();
         AsmWriteCr4 (Cr4 & ~CR4_VMXE);
       }
-      IoWrite16 (Pm1aPort, Value16);
+      //
+      // Replay the guest's access EXACTLY (port, width, value): a byte write
+      // to the high byte must not be widened into a word write at the base.
+      //
+      switch (Size) {
+        case 1:  IoWrite8  (Port, (UINT8) AccessValue);  break;
+        case 2:  IoWrite16 (Port, (UINT16)AccessValue);  break;
+        default: IoWrite32 (Port, (UINT32)AccessValue);  break;
+      }
       //
       // If the platform did not power off (it should have), halt.
       //
       return ExitActionHalt;
     }
+  }
+
   }
 
   //

@@ -7351,6 +7351,297 @@ KatDiagResetSemantics (
 }
 
 //
+// v53 (audit F-03): enumerate every I/O form that can write PM1_CNT and prove
+// that (a) the normalizer reconstructs the 16-bit register value and (b) the
+// classifier reaches the same REFUSE decision for each form.
+//
+STATIC
+VOID
+KatSleepIoForms (
+  VOID
+  )
+{
+  UINT16  V;
+  UINT32  C;
+
+  //
+  // 16-bit `out dx, ax` at the base: 0x2401 = SLP_TYP 1 + SLP_EN.
+  //
+  V = 0;
+  if (!Sse42HvAcpiNormalizeSleepWrite (0xB004, 2, 0x2401, 0xB004, 0, &V) ||
+      (V != 0x2401)) {
+    KAT_FAIL (SLEEP_IO_FORMS, "%a", "16-bit OUT at PM1a_CNT base not normalized");
+    return;
+  }
+  //
+  // 32-bit `out dx, eax` at the base.
+  //
+  V = 0;
+  if (!Sse42HvAcpiNormalizeSleepWrite (0xB004, 4, 0x00002401, 0xB004, 0, &V) ||
+      (V != 0x2401)) {
+    KAT_FAIL (SLEEP_IO_FORMS, "%a", "32-bit OUT at PM1a_CNT base not normalized");
+    return;
+  }
+  //
+  // Byte write to the HIGH byte (PM1a_CNT+1).  0x24 -> SLP_TYP 1 + SLP_EN.
+  //
+  V = 0;
+  if (!Sse42HvAcpiNormalizeSleepWrite (0xB005, 1, 0x24, 0xB004, 0, &V) ||
+      (V != 0x2400)) {
+    KAT_FAIL (SLEEP_IO_FORMS, "%a",
+              "byte OUT to PM1a_CNT+1 not reconstructed (the old hole)");
+    return;
+  }
+  //
+  // 32-bit access starting at the high byte: only its first byte is PM1_CNT.
+  //
+  V = 0;
+  if (!Sse42HvAcpiNormalizeSleepWrite (0xB005, 4, 0x00000024, 0xB004, 0, &V) ||
+      (V != 0x2400)) {
+    KAT_FAIL (SLEEP_IO_FORMS, "%a", "32-bit OUT at PM1a_CNT+1 not normalized");
+    return;
+  }
+  //
+  // PM1b control register high byte (and a non-overlapping port must not be
+  // mistaken for it).
+  //
+  V = 0;
+  if (!Sse42HvAcpiNormalizeSleepWrite (0x505, 1, 0x24, 0x604, 0x504, &V) ||
+      (V != 0x2400)) {
+    KAT_FAIL (SLEEP_IO_FORMS, "%a", "PM1b_CNT high-byte write not normalized");
+    return;
+  }
+  V = 0;
+  if (!Sse42HvAcpiNormalizeSleepWrite (0x504, 1, 0x24, 0x604, 0x504, &V) ||
+      (V != 0x0024)) {
+    KAT_FAIL (SLEEP_IO_FORMS, "%a", "PM1b_CNT low-byte write not normalized");
+    return;
+  }
+  V = 0;
+  if (Sse42HvAcpiNormalizeSleepWrite (0xB000, 1, 0x24, 0xB004, 0x504, &V)) {
+    KAT_FAIL (SLEEP_IO_FORMS, "%a", "non-overlapping port treated as PM1_CNT");
+    return;
+  }
+  //
+  // Every one of those forms must classify identically.  SLP_EN + an unknown
+  // type on an unarmed platform that SAW \_S3 -> REFUSE.
+  //
+  C = Sse42HvAcpiClassifySleepWrite (0x2400, FALSE, TRUE, FALSE, 0, TRUE, 7, TRUE);
+  if (C != SSE42HV_SLEEP_REFUSE) {
+    KAT_FAIL (SLEEP_IO_FORMS, "high-byte SLP_EN class=%lu", (UINT64)C);
+    return;
+  }
+  //
+  // v53 (audit F-02): an UNTRUSTED scan refuses even with S3Found = FALSE.
+  //
+  C = Sse42HvAcpiClassifySleepWrite (0x2400, FALSE, FALSE, FALSE, 0, TRUE, 7, FALSE);
+  if (C != SSE42HV_SLEEP_REFUSE) {
+    KAT_FAIL (SLEEP_IO_FORMS, "untrusted scan class=%lu (forwarded)", (UINT64)C);
+    return;
+  }
+  //
+  // S5 stays the one safe forward: power off -> cold boot.
+  //
+  C = Sse42HvAcpiClassifySleepWrite (0x3C00, FALSE, FALSE, FALSE, 0, TRUE, 7, FALSE);
+  if (C != SSE42HV_SLEEP_S5) {
+    KAT_FAIL (SLEEP_IO_FORMS, "S5 under untrusted scan class=%lu", (UINT64)C);
+    return;
+  }
+  KAT_PASS (SLEEP_IO_FORMS);
+}
+
+//
+// v53 (audit F-09): all three 16-bit stubs that program port 0x92 must use the
+// safe sequence: in al,0x92 / test al,2 / jnz / and al,0xFC / or al,2 /
+// out 0x92,al.  The park stub was fixed in v46; the AP-start and S3-wake stubs
+// still had the unsafe `inb; orb $0x02; outb` form.
+//
+STATIC
+VOID
+KatS3StubA20All (
+  VOID
+  )
+{
+  extern UINT8  S3ParkStubTemplate[];
+  extern UINT8  S3ParkStubTemplateEnd[];
+  extern UINT8  S3ApStartStubTemplate[];
+  extern UINT8  S3ApStartStubTemplateEnd[];
+  extern UINT8  S3WakeStubTemplate[];
+  extern UINT8  S3WakeStubTemplateEnd[];
+
+  struct {
+    UINT8  *Start;
+    UINT8  *End;
+    CHAR8  *Name;
+  } Stubs[3];
+  UINTN  S;
+
+  Stubs[0].Start = S3ParkStubTemplate;
+  Stubs[0].End   = S3ParkStubTemplateEnd;
+  Stubs[0].Name  = "park";
+  Stubs[1].Start = S3ApStartStubTemplate;
+  Stubs[1].End   = S3ApStartStubTemplateEnd;
+  Stubs[1].Name  = "AP-start";
+  Stubs[2].Start = S3WakeStubTemplate;
+  Stubs[2].End   = S3WakeStubTemplateEnd;
+  Stubs[2].Name  = "S3-wake";
+
+  for (S = 0; S < 3; S++) {
+    UINT8  *P = Stubs[S].Start;
+    UINTN   Len = (UINTN)(Stubs[S].End - Stubs[S].Start);
+    UINTN   i;
+    UINTN   Inb = MAX_UINTN;
+
+    for (i = 0; (i + 1) < Len; i++) {
+      if ((P[i] == 0xE4) && (P[i + 1] == 0x92)) {
+        Inb = i;
+        break;
+      }
+    }
+    if (Inb == MAX_UINTN) {
+      KAT_FAIL (S3_STUB_A20_ALL, "%a stub: no in al,0x92", Stubs[S].Name);
+      return;
+    }
+    //
+    // Expected byte run after the IN: A8 02 (test al,2) ... 24 FC (and al,0xFC)
+    // ... 0C 02 (or al,2) ... E6 92 (out 0x92,al).
+    //
+    {
+      UINT8  Need[8] = { 0xA8, 0x02, 0x24, 0xFC, 0x0C, 0x02, 0xE6, 0x92 };
+      UINTN  n = 0;
+      UINTN  j = Inb + 2;
+
+      while ((j < Len) && (n < ARRAY_SIZE (Need))) {
+        if (P[j] == Need[n]) {
+          n++;
+        } else if ((n == 2) && (P[j] == 0x75)) {
+          //
+          // `jnz rel8` sits between the test and the and: skip its operand.
+          //
+          j++;
+        } else if ((n == 0) && (P[j] != 0xA8)) {
+          //
+          // Anything else before the test means the stub does not use the
+          // sequence at all.
+          //
+          break;
+        }
+        j++;
+      }
+      if (n != ARRAY_SIZE (Need)) {
+        KAT_FAIL (S3_STUB_A20_ALL,
+                  "%a stub: unsafe port-0x92 sequence (matched %lu/8 bytes)",
+                  Stubs[S].Name, (UINT64)n);
+        return;
+      }
+    }
+  }
+  KAT_PASS (S3_STUB_A20_ALL);
+}
+
+//
+// v53 (audit F-12): a chunked VM86 REP must resume at the instruction's first
+// byte, prefixes included; a finished one advances past prefixes + opcode.
+//
+STATIC
+VOID
+KatStringIoPrefixResume (
+  VOID
+  )
+{
+  if (Vm86StringIoResumeRip (0x1000, 3, 5) != 0x1000) {
+    KAT_FAIL (STRING_IO_PREFIX_RESUME, "%a",
+              "chunk continuation resumed past the prefixes");
+    return;
+  }
+  if (Vm86StringIoResumeRip (0x1000, 3, 0) != 0x1004) {
+    KAT_FAIL (STRING_IO_PREFIX_RESUME, "%a",
+              "retirement did not skip prefixes + opcode");
+    return;
+  }
+  KAT_PASS (STRING_IO_PREFIX_RESUME);
+}
+
+//
+// v53 (audit F-11): 16-bit string index updates preserve the upper 48 bits;
+// 32-bit ones zero-extend instead of preserving stale high bits.
+//
+STATIC
+VOID
+KatStringIoIndexStore (
+  VOID
+  )
+{
+  if (StringIoStoreIndex (0xDEADBEEF0000FFFFull, 0x10000, 0xFFFFull) !=
+      0xDEADBEEF00000000ull) {
+    KAT_FAIL (STRING_IO_INDEX_STORE, "%a", "16-bit index did not wrap in place");
+    return;
+  }
+  if (StringIoStoreIndex (0xFFFFFFFFFFFFFFFFull, 0x100000000ull, 0xFFFFFFFFull) !=
+      0x0ull) {
+    KAT_FAIL (STRING_IO_INDEX_STORE, "%a", "32-bit index was not zero-extended");
+    return;
+  }
+  KAT_PASS (STRING_IO_INDEX_STORE);
+}
+
+//
+// v53 (audit F-08): the legacy-PAE wake CR3 must be 32-byte aligned and below
+// 4 GiB; a 64-bit address must be rejected, not truncated by CR3.
+//
+STATIC
+VOID
+KatS3WakePdptBelow4G (
+  VOID
+  )
+{
+  if (!S3WakePdptUsable (0x00123000ull)) {
+    KAT_FAIL (S3_WAKE_PDPT_BELOW_4G, "%a", "a legal low PDPT was rejected");
+    return;
+  }
+  if (S3WakePdptUsable (0x100000000ull)) {
+    KAT_FAIL (S3_WAKE_PDPT_BELOW_4G, "%a", "a >4 GiB PDPT was accepted");
+    return;
+  }
+  if (S3WakePdptUsable (0x00123010ull)) {
+    KAT_FAIL (S3_WAKE_PDPT_BELOW_4G, "%a",
+              "a 16-byte-aligned (not 32-byte) CR3 was accepted");
+    return;
+  }
+  if (S3WakePdptUsable (0xFFFFFF000ull)) {
+    KAT_FAIL (S3_WAKE_PDPT_BELOW_4G, "%a",
+              "a block crossing 4 GiB was accepted");
+    return;
+  }
+  KAT_PASS (S3_WAKE_PDPT_BELOW_4G);
+}
+
+//
+// v53 (audit F-13): XGETBV is ring-0; CPL 3 must fault for every selector and
+// the only implemented selector is XCR0 (ECX = 0).
+//
+STATIC
+VOID
+KatXgetbvCpl (
+  VOID
+  )
+{
+  if (EFI_ERROR (XsaveXgetbvAllowed (0, 0))) {
+    KAT_FAIL (XGETBV_CPL, "%a", "CPL0/ECX0 was rejected");
+    return;
+  }
+  if (!EFI_ERROR (XsaveXgetbvAllowed (3, 0))) {
+    KAT_FAIL (XGETBV_CPL, "%a", "ring-3 XGETBV did not #GP");
+    return;
+  }
+  if (!EFI_ERROR (XsaveXgetbvAllowed (0, 1))) {
+    KAT_FAIL (XGETBV_CPL, "%a", "unadvertised XCR selector was accepted");
+    return;
+  }
+  KAT_PASS (XGETBV_CPL);
+}
+
+//
 // Top-level entry.  Runs every KAT and prints the summary.
 //
 // C3 (v0.25.8): returns EFI_STATUS.  EFI_SUCCESS iff every KAT passed;
@@ -7537,6 +7828,18 @@ EmulatorKAT (
   KatStringIoIndexWrap ();
   KatSipiVectorRange ();
   KatDiagResetSemantics ();
+
+  //
+  // v53 audit additions: F-02/F-03 (sleep I/O forms + trust), F-08 (wake CR3),
+  // F-09 (all A20 stubs), F-11 (string index width), F-12 (prefix resume),
+  // F-13 (XGETBV CPL).
+  //
+  KatSleepIoForms ();
+  KatS3StubA20All ();
+  KatStringIoPrefixResume ();
+  KatStringIoIndexStore ();
+  KatS3WakePdptBelow4G ();
+  KatXgetbvCpl ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",

@@ -2236,6 +2236,22 @@ S3TestTriggerArm (
 STATIC BOOLEAN  mRefuseGuestLaunch = FALSE;
 
 //
+// v53 (audit F-02): ordering facts the ACPI trust gate needs.  mReadyToBootRan
+// tells the entry path that the callback already made its decision (the Bochs
+// boot-option ordering); mRtbRegistered tells it whether a later chance exists
+// at all.  When neither holds, entry is the last word and must fail closed.
+//
+STATIC BOOLEAN  mReadyToBootRan = FALSE;
+STATIC BOOLEAN  mRtbRegistered  = FALSE;
+
+//
+// v53 (audit F-04): set when an AP could not be returned to native operation
+// (it is still in VMX root and the BSP cannot execute VMXOFF for it).  The
+// native fallback then teardown-then-halts instead of continuing.
+//
+STATIC BOOLEAN  mApRootStuck = FALSE;
+
+//
 // v48 (audit M-03 / F-06): the copy-sync check now runs in every build (the
 // manifest is production code in VmxHost.c).  This flag makes it one-shot even
 // when the ReadyToBoot callback runs before relocation and the entry point then
@@ -2261,6 +2277,8 @@ Sse42HvReadyToBootCallback (
   )
 {
   UINT64  CallbackStartTsc = 0;
+
+  mReadyToBootRan = TRUE;
 
   //
   // Visibility for the "the callback never ran" case (Clover/legacy firmware
@@ -2338,6 +2356,23 @@ Sse42HvReadyToBootCallback (
       UINT32  Type9 = 0, Type0 = 0;
       Sse42HvMadtVerify (&Type9, &Type0);
       DEBUG ((DEBUG_INFO, "[Sse42Hv] MADT verify: type9=%u type0=%u\n", Type9, Type0));
+    } else if (FeaturePcdGet (PcdSse42HvForceX2ApicPlatform)) {
+      //
+      // v53 (audit F-16): in the x2APIC-only profile the CPUID/APIC_BASE claim
+      // is locked at entry, so an unrewritten MADT is a direct contradiction of
+      // what the guest is being told.  Before the launch this is a clean
+      // refusal; after it (this callback can run as the guest) it is fatal.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] FAIL-CLOSED: x2APIC profile selected but the MADT "
+              "rewrite failed (%r) - the guest would see x2APIC CPUID with an "
+              "xAPIC table\n", MadtStatus));
+      if (!gVmxContext[0].VmxOn) {
+        mRefuseGuestLaunch = TRUE;
+      } else {
+        IoWrite8 (0x80, 0xE7);
+        CpuDeadLoop ();
+      }
     }
   }
 
@@ -2392,11 +2427,32 @@ Sse42HvReadyToBootCallback (
       //
       // This callback is VOID.  On the Bochs harness it fires BEFORE the driver
       // entry point, so recording the refusal here is enough: the entry's
-      // launch gate sees it.  On firmware where the entry already launched the
-      // guest this callback runs as the guest and cannot undo the launch; the
-      // entry-time check below is the one that applies there.
+      // launch gate sees it.
       //
-      mRefuseGuestLaunch = TRUE;
+      // v53 (audit F-05): when the callback runs AFTER the launch (ordinary
+      // firmware ordering) there is no launch left to refuse - the BSP is
+      // already a guest.  Then the honest fix is to PIN the MADT: disable the
+      // processor entries for CPUs this driver did not virtualize, so the OS
+      // never sends them an INIT-SIPI.  If that cannot be done, fail closed.
+      //
+      if (!gVmxContext[0].VmxOn) {
+        mRefuseGuestLaunch = TRUE;
+      } else {
+        UINTN  Fixed = Sse42HvMadtDisableUnvirtualized ();
+
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] MADT: late unvirtualized CPU(s) - disabled %lu of "
+                "%lu processor entr(ies) so the OS will not start them\n",
+                (UINT64)Fixed, (UINT64)Missing));
+        if (Fixed < Missing) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] FAIL-CLOSED: %lu late MADT CPU(s) could not be "
+                  "disabled; the OS would start them on bare metal\n",
+                  (UINT64)(Missing - Fixed)));
+          IoWrite8 (0x80, 0xE6);
+          CpuDeadLoop ();
+        }
+      }
     }
   }
 
@@ -2439,6 +2495,29 @@ Sse42HvReadyToBootCallback (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] ReadyToBoot: S3 ARMED - suspend is offered and the "
             "hypervisor re-arms during the firmware's resume\n"));
+  }
+
+  //
+  // v53 (audit F-02): the disarmed contract above is only honest when the scan
+  // PROVED that no \_S3 is left and that the PM1a_CNT trap covers the port the
+  // OS will use.  If it did not, the guest must not run with an S3 it could
+  // still reach:
+  //   * pre-launch (Bochs ordering, VmxOn false): refuse the launch, cleanly;
+  //   * post-launch (ordinary firmware): there is nothing left to refuse, so
+  //     fail closed - halting is the only state that cannot resume bare metal.
+  //
+  if (!gVmxContext[0].S3Armed && !Sse42HvAcpiSleepStateTrusted ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] FAIL-CLOSED: the ACPI sleep state is NOT TRUSTED "
+            "(no FADT/DSDT/PM1a port) and S3 is disarmed - cannot guarantee "
+            "that the guest is not offered a sleep state this hypervisor "
+            "cannot survive\n"));
+    if (!gVmxContext[0].VmxOn) {
+      mRefuseGuestLaunch = TRUE;
+    } else {
+      IoWrite8 (0x80, 0xE5);
+      CpuDeadLoop ();
+    }
   }
 
   //
@@ -2552,6 +2631,13 @@ ApVmxEntry (
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] AP%lu VmxInitialize failed: %r\n",
             CpuIndex, Status));
     mApLaunchStatus[CpuIndex] = ApStateFailed;
+    //
+    // v53 (audit F-04): VmxInitializeForCpu restores CR4/CR0 and leaves VMX
+    // operation itself on every failure path, so this CPU is not stranded in
+    // VMX root.  Release the slot's bookkeeping (the arena is bump-allocated;
+    // nothing here is live any more).
+    //
+    VmxTeardownCpu (CpuIndex, FALSE);
     if (gVmxContext[CpuIndex].SelfStarted) {
       gVmxContext[CpuIndex].SelfStartPhase = 2;
     }
@@ -2586,11 +2672,15 @@ ApVmxEntry (
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] AP%lu launch failed: %r\n",
             CpuIndex, Status));
     //
-    // VmxInitializeForCpu succeeded (VMXON + VMCS built) but VMLAUNCH
-    // failed.  Leave the status as INIT_OK so the BSP's post-bringup
-    // sweep tears down this CPU's stale VMX state via VmxTeardown.
+    // v53 (audit F-04): VMLAUNCH failed but this CPU still owns VMXON and a
+    // loaded VMCS.  Tear it down HERE, on the AP itself: VMCLEAR/VMXOFF are
+    // per-CPU instructions, so the BSP's sweep could only free memory while
+    // the AP stayed in VMX root (the old code did exactly that and then left
+    // the CPU marked present in the APIC map).  VmxTeardownCpu(i, TRUE) on
+    // this CPU issues VMXOFF, restores CR4/CR0/RFLAGS and releases the slot.
     //
-    mApLaunchStatus[CpuIndex] = ApStateInitOk;
+    (VOID)VmxTeardownCpu (CpuIndex, TRUE);
+    mApLaunchStatus[CpuIndex] = ApStateFailed;
   }
 }
 
@@ -2678,16 +2768,42 @@ Sse42HvApTeardownSweep (
         break;   // healthy
       case ApStateInitOk:
         //
-        // VmxInitializeForCpu ran but the AP never launched.  Tear
-        // down its VMX state to avoid a leak.
+        // VmxInitializeForCpu ran but the AP never launched.  The AP tears
+        // itself down on its own failure path now; reaching this case means
+        // the AP never ran it at all, so the BSP cannot execute its VMXOFF.
         //
         DEBUG ((DEBUG_WARN,
-                "[Sse42Hv] AP%lu: VMX initialised but never launched - tearing down\n",
-                (UINT64)i));
-        VmxTeardownCpu (i, FALSE);
+                "[Sse42Hv] AP%lu: VMX initialised but never launched - "
+                "attempting teardown\n", (UINT64)i));
+        if (EFI_ERROR (VmxTeardownCpu (i, FALSE))) {
+          //
+          // v53 (audit F-04): do not free a live VMX slot and do not pretend
+          // the CPU is natively usable.  The caller sees mApRootStuck and
+          // fail-stops instead of returning to firmware with a split-brain
+          // machine.
+          //
+          mApRootStuck = TRUE;
+        } else {
+          ++TornDown;
+        }
         mApLaunchStatus[i] = ApStateFailed;
-        ++TornDown;
         ++Failed;
+        //
+        // It must not stay advertised: clear Present and the APIC map exactly
+        // like the ApStateFailed case below.
+        //
+        {
+          UINT32  BadId = gVmxContext[i].ApicId;
+
+          if (gVmxContext[i].Present) {
+            gVmxContext[i].Present = FALSE;
+            if (BadId < ARRAY_SIZE (mApicIdToCpuIndex)) {
+              mApicIdToCpuIndex[BadId] = SSE42HV_APIC_ID_INVALID;
+              VmxHostSyncScalar (&mApicIdToCpuIndex[BadId], sizeof (UINT8));
+            }
+            VmxHostSyncCpuState (i);
+          }
+        }
         break;
       case ApStateFailed:
         //
@@ -2915,15 +3031,23 @@ Sse42HvRefuseOrFailStop (
 {
   BOOLEAN  AllDown;
 
-  if (!Sse42HvAnyApLaunched (NumCpus)) {
+  if (!Sse42HvAnyApLaunched (NumCpus) && !mApRootStuck) {
     return;
   }
 
-  DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] FAIL-CLOSED (%a): APs are already in VMX non-root and the "
-          "BSP is not.  Refusing the native fallback: tearing every AP down "
-          "and halting instead of continuing with a split-brain machine\n",
-          Why));
+  if (mApRootStuck) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] FAIL-CLOSED (%a): an AP is still in VMX root and cannot "
+            "be stopped from the BSP.  A native fallback would free the image "
+            "under that CPU's VMX state, so the machine is halted instead\n",
+            Why));
+  } else {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] FAIL-CLOSED (%a): APs are already in VMX non-root and the "
+            "BSP is not.  Refusing the native fallback: tearing every AP down "
+            "and halting instead of continuing with a split-brain machine\n",
+            Why));
+  }
 
   AllDown = Sse42HvApTeardownAll (NumCpus);
   DEBUG ((DEBUG_ERROR,
@@ -3494,7 +3618,9 @@ Sse42HvDxeEntry (
   if (!Sse42HvAcpiSelfTest ()) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** ACPI scanner self-test FAILED - \\_S3 removal / "
-            "SLP_TYP parsing is not trustworthy ***\n"));
+            "SLP_TYP parsing is not trustworthy - refusing to launch the "
+            "guest ***\n"));
+    return EFI_DEVICE_ERROR;
   }
 
   //
@@ -3937,6 +4063,18 @@ Sse42HvDxeEntry (
     if (!EFI_ERROR (MadtStatus)) {
       UINT32  Type9 = 0, Type0 = 0;
       Sse42HvMadtVerify (&Type9, &Type0);
+    } else if (FeaturePcdGet (PcdSse42HvForceX2ApicPlatform) &&
+               (MadtStatus != EFI_NOT_FOUND)) {
+      //
+      // v53 (audit F-16): a MADT that exists but cannot be rewritten (bad
+      // checksum / bad length) must block the launch in the x2APIC profile.
+      // EFI_NOT_FOUND is the normal entry-time state (tables installed later);
+      // the ReadyToBoot callback owns that case.
+      //
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] launch gate: x2APIC profile and the MADT rewrite "
+              "failed (%r) - refusing the guest launch\n", MadtStatus));
+      mRefuseGuestLaunch = TRUE;
     }
   }
 
@@ -4033,6 +4171,34 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_WARN,
             "[Sse42Hv] ReadyToBoot event registration failed: %r "
             "(ACPI scan ran at entry or will not be retried)\n", Status));
+    mRtbRegistered = FALSE;
+  } else {
+    mRtbRegistered = TRUE;
+  }
+
+  //
+  // v53 (audit F-02): apply the S3 policy from the entry path too when there
+  // is no later chance to do it - either the callback already ran before this
+  // entry point (the Bochs boot-option ordering) or it will never run because
+  // registration failed.  On ordinary firmware the callback is registered and
+  // still ahead, so it remains the authority (the entry-time ACPI tables are
+  // usually not installed yet).
+  //
+  if (mReadyToBootRan || !mRtbRegistered) {
+    Sse42HvAcpiLateUpdate ();
+    //
+    // NOTE: the S3 policy is applied AFTER S3ResumeArm/S3ResumeFinish below -
+    // those are what make S3Armed final, and applying the disarmed policy
+    // before the armed state is known renames `_S3` out of a legitimately
+    // armed build (measured: the Clover S3 rig then never suspends).
+    //
+    if (!gVmxContext[0].S3Armed && !Sse42HvAcpiSleepStateTrusted ()) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] launch gate: S3 is disarmed but the ACPI sleep state "
+              "is UNTRUSTED and no later policy pass will run - refusing the "
+              "guest launch (fail closed)\n"));
+      mRefuseGuestLaunch = TRUE;
+    }
   }
 
   //
@@ -4312,6 +4478,28 @@ Sse42HvDxeEntry (
   // S3ResumeArm and this is a no-op there.
   //
   S3ResumeFinish ();
+
+  //
+  // v53 (audit F-02): NOW the armed state is final (S3ResumeArm on the legacy
+  // wake-chain path, S3ResumeFinish on the PI path).  Apply the S3 policy from
+  // the entry path as well as at ReadyToBoot.  This is the only application on
+  // firmware that never signals ReadyToBoot (Clover/legacy), where the entry
+  // scan already found the tables.  On ordinary firmware the tables are usually
+  // not installed yet: the call only marks the state untrusted (a WARN) and the
+  // ReadyToBoot pass remains authoritative.
+  //
+  if (mReadyToBootRan || !mRtbRegistered) {
+    Sse42HvAcpiLateUpdate ();
+  }
+  Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
+  if (mReadyToBootRan || !mRtbRegistered) {
+    if (!gVmxContext[0].S3Armed && !Sse42HvAcpiSleepStateTrusted ()) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] entry policy: S3 is disarmed but the ACPI sleep state "
+              "is UNTRUSTED and the guest is already launched - every SLP_EN "
+              "write is refused by the classifier (fail closed)\n"));
+    }
+  }
 
   //
   // v46 (audit): answer the VM86 unhandled-#GP policy from the log instead of

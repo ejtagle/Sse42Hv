@@ -395,9 +395,22 @@ __asm__ (
   // reserved allocation that may be above 1 MiB too.  ACPI requires the
   // platform to leave A20 on; we verify it ourselves instead of trusting it.
   //
+  // v53 (audit F-09): use the SAME safe port-0x92 sequence as
+  // S3ParkStubTemplate (v46).  Port 0x92 bit 0 is FAST RESET and is
+  // WRITE-ONLY on many chipsets, reading back 1 (or 0xFF).  The old
+  // `inb; orb $0x02; outb` therefore wrote the reset bit back and could
+  // reset the machine inside this 16-bit stub, before any log line.  Test
+  // A20 first and skip the write when it is already on; otherwise clear
+  // bits 0 AND 1 (0xFC) before setting A20 - Linux's enable_a20_fast and
+  // the OSDev A20 sequence both require the `and $0xFE`.
+  //
   "  inb  $0x92, %al\n"
-  "  orb  $0x02, %al\n"
+  "  testb $0x02, %al\n"
+  "  jnz  3f\n"
+  "  andb $0xFC, %al\n"        // clear FAST RESET (and A20)
+  "  orb  $0x02, %al\n"        // enable A20
   "  outb %al, $0x92\n"
+  "3:\n"
   "  lgdtl 0x140\n"
   "  lidtl 0x148\n"
   //
@@ -1143,9 +1156,20 @@ __asm__ (
   // relocated image are all above it).  ACPI says the platform hands us A20 on;
   // we do not assume it, exactly like the park and AP-start stubs.
   //
+  // v53 (audit F-09): this was still the unsafe `inb; orb $0x02; outb` form.
+  // Bit 0 of port 0x92 (FAST RESET) is write-only and reads back 1 on many
+  // chipsets, so OR-ing A20 in wrote the reset bit back and could reset the
+  // machine during the wake.  Test A20 and take the no-write path when it is
+  // already on; otherwise clear bits 0 AND 1 before setting A20, exactly like
+  // S3ParkStubTemplate (v46) and Linux's enable_a20_fast.
+  //
   "  inb  $0x92, %al\n"
-  "  orb  $0x02, %al\n"
+  "  testb $0x02, %al\n"
+  "  jnz  6f\n"
+  "  andb $0xFC, %al\n"        // clear FAST RESET (and A20)
+  "  orb  $0x02, %al\n"        // enable A20
   "  outb %al, $0x92\n"
+  "6:\n"
   "  lgdtl S3W_GDTR\n"
   "  lidtl S3W_IDTR\n"
   "  movb $0x47, %al\n"          // 'G' - descriptor tables loaded
@@ -1445,6 +1469,23 @@ S3WakeBuildPage (
 
   @retval TRUE  the wake guest has isolated page tables.
 **/
+/**
+  v53 (audit F-08): is this physical address usable as the legacy-PAE CR3 of the
+  S3 wake guest?  Legacy PAE (CR4.PAE=1, EFER.LME=0) takes a 32-bit CR3: the
+  table must be 32-byte aligned (bits 31:5 are the address, bits 4:0 reserved)
+  and every byte of it must be below 4 GiB.  Pure; pinned by the boot KAT.
+**/
+BOOLEAN
+S3WakePdptUsable (
+  IN UINT64  Phys
+  )
+{
+  if ((Phys == 0) || ((Phys & 0x1F) != 0)) {
+    return FALSE;
+  }
+  return (BOOLEAN)((Phys + 5 * SIZE_4KB) <= 0x100000000ull);
+}
+
 STATIC
 BOOLEAN
 S3WakeBuildGuestPageTables (
@@ -1472,12 +1513,28 @@ S3WakeBuildGuestPageTables (
   // One page for the PDPT and four for the page directories (0-4 GiB, 2 MiB
   // pages), reserved so the OS can never reclaim them.
   //
-  Pages = 0;
-  if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiReservedMemoryType,
+  // v53 (audit F-08): the wake guest runs with CR4.PAE=1 but EFER.LME=0, i.e.
+  // LEGACY PAE, where CR3 is a 32-bit physical address in bits 31:5 (bits 4:0
+  // reserved, bits 63:32 must be zero for VM entry).  AllocateMaxAddress keeps
+  // the whole block below 4 GiB; AllocateAnyPages could hand back a page above
+  // it and VM entry would fail during the wake.  The 32-byte alignment the
+  // architecture requires for a PAE CR3 is implied by the 4 KiB page alignment
+  // and checked explicitly below.
+  //
+  Pages = 0xFFFFFFFFull;
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
                                      5, &Pages))) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] S3 wake: isolated wake-guest page tables not allocated - "
             "the OS wake vector will run on the N9 identity map\n"));
+    return FALSE;
+  }
+  if (!S3WakePdptUsable (Pages)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3 wake: wake-guest PDPT at 0x%lx is not a usable legacy "
+            "PAE CR3 (must be 32-byte aligned and below 4 GiB) - the OS wake "
+            "vector will run on the N9 identity map\n",
+            (UINT64)Pages));
     return FALSE;
   }
   WakePdpt = (UINT64 *)(UINTN)Pages;
@@ -2422,7 +2479,23 @@ S3WakeChainEntry (
   // on a stale ApState == 3 and never starts CPU1.
   //
   ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
-  (VOID)S3ReArmApsForOs (ApicBase, Ctx->S3NumCpus, "S3 WAKE");
+  {
+    UINTN  Parked   = S3ReArmApsForOs (ApicBase, Ctx->S3NumCpus, "S3 WAKE");
+    UINTN  Expected = (Ctx->S3NumCpus > 1) ? (Ctx->S3NumCpus - 1) : 0;
+
+    //
+    // v53 (audit F-07): a partial AP park is fail-open.  An AP that did not
+    // park is outside VMX, so the OS's post-resume INIT-SIPI would start it on
+    // bare metal.  Refuse to continue rather than resume with missing CPUs.
+    //
+    if (Parked != Expected) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3 WAKE: only %lu/%lu AP(s) parked - resuming would "
+              "run the OS on bare-metal CPUs; halting (fail-closed)\n",
+              (UINT64)Parked, (UINT64)Expected));
+      CpuDeadLoop ();
+    }
+  }
 
   //
   // Build the OS wake guest.  Deliberately NOT AsmVmxLaunchTrampoline(): that
@@ -2609,6 +2682,7 @@ S3BuildParkVmcs (
   )
 {
   EFI_STATUS  Status;
+  UINT32      Err;
   UINT8      *Slot;
   UINTN       i;
   UINT64      Cr0Fixed0;
@@ -2617,12 +2691,16 @@ S3BuildParkVmcs (
   UINT64      Cr4Fixed1;
   UINT32      SlotCr0;
   UINT32      SlotCr4;
+  BOOLEAN     ParkVmcsLoaded;
+  UINTN       ParkVmcsLoadedPhys;
 
   if ((Pages == NULL) || (ApCount == 0)) {
     return EFI_SUCCESS;
   }
 
   Status = EFI_SUCCESS;
+  ParkVmcsLoaded     = FALSE;
+  ParkVmcsLoadedPhys = 0;
 
   //
   // The park stub has to re-create the whole VMX environment from a cold CPU
@@ -2687,7 +2765,6 @@ S3BuildParkVmcs (
   for (i = 1; i < NumCpus; i++) {
     VOID  *ParkVmcs;
     UINTN  ParkVmcsPhys;
-    UINT32 Err;
 
     Slot = (UINT8 *)(UINTN)Pages[i - 1];      // each AP owns a SIPI page
 
@@ -2740,27 +2817,32 @@ S3BuildParkVmcs (
     Err = AsmVmptrld ((UINT64)ParkVmcsPhys);
     if (Err != 0) {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMPTRLD park VMCS err=%u\n", Err));
-      return EFI_DEVICE_ERROR;
+      Status = EFI_DEVICE_ERROR;
+      goto RestoreBspVmcs;
     }
+    ParkVmcsLoaded     = TRUE;
+    ParkVmcsLoadedPhys = ParkVmcsPhys;
 
     Status = VmxSetupVmcsHost (&gVmxContext[i]);
     if (EFI_ERROR (Status)) {
-      break;
+      goto RestoreBspVmcs;
     }
     Status = VmxSetupVmcsControls (&gVmxContext[i]);
     if (EFI_ERROR (Status)) {
-      break;
+      goto RestoreBspVmcs;
     }
     Status = VmxSetupVmcsParkGuest (&gVmxContext[i], (UINTN)Slot);
     if (EFI_ERROR (Status)) {
-      break;
+      goto RestoreBspVmcs;
     }
 
     Err = AsmVmclear ((UINT64)ParkVmcsPhys);
     if (Err != 0) {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: VMCLEAR park VMCS err=%u\n", Err));
-      return EFI_DEVICE_ERROR;
+      Status = EFI_DEVICE_ERROR;
+      goto RestoreBspVmcs;
     }
+    ParkVmcsLoaded = FALSE;
 
     //
     // Back to the BSP's own (still-CLEAR) VMCS and record the slot.
@@ -2785,7 +2867,23 @@ S3BuildParkVmcs (
   }
 
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3: park VMCS setup failed: %r\n", Status));
+    //
+    // v53 (audit F-06): a failed park build must NOT leave the AP's partially
+    // configured park VMCS as the current VMCS.  S3ResumeArm logs the failure
+    // and the entry path then continues toward the BSP VMLAUNCH; without this
+    // reload that VMLAUNCH would run on the park VMCS with AP host state.
+    //
+RestoreBspVmcs:
+    if (ParkVmcsLoaded) {
+      (VOID)AsmVmclear ((UINT64)ParkVmcsLoadedPhys);
+      ParkVmcsLoaded = FALSE;
+    }
+    Err = AsmVmptrld (gVmxContext[0].VmcsPhys);
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] S3: park VMCS setup failed: %r; BSP VMCS %a\n",
+            Status,
+            (Err == 0) ? "restored (S3 stays REFUSED)"
+                       : "could NOT be restored - VMX state is unsafe"));
     return Status;
   }
 
@@ -3236,23 +3334,20 @@ S3ResumeFinish (
 
 //
 /**
-  V41/P2: record a permanent, loud marker when the S3 re-arm fails and the
-  resume is about to continue bare.
+  Record a permanent, loud marker when the S3 re-arm fails and STOP.
 
-  Audit-1 F14: every failure path here returned silently (or with a diag-only
-  line), leaving the OS running with the hypervisor's CPUID promises but no
-  hypervisor - a fail-open state.  There is no way to recover the VMX context
-  from inside this callback, so the policy is: keep resuming (halting would
-  turn a refused suspend into a dead machine) but make the state impossible to
-  miss -
-    * an ERROR line (the shipped PcdDebugPropertyMask=0x6 prints ERROR), and
-    * a magic + step + detail in the S3 wake block, which lives in reserved
-      RAM and survives the resume, so a later dump or the next boot can see
-      exactly where the re-arm stopped.
+  Audit-1 F14 (v41) recorded the failure and deliberately kept resuming: the
+  next instruction the OS executed under the retained CPUID promises would be
+  emulated, #UD on bare metal, and the machine would crash anyway.  v53 (audit
+  F-07) makes the failure fail-CLOSED instead: a resumed OS with no hypervisor
+  is a silent split-brain state, so after writing the marker the CPU halts and
+  the platform must be reset.  The marker is still written first because it
+  lives in reserved RAM and survives that reset - a later dump or the next boot
+  can see exactly where the re-arm stopped.
 
   @param[in] Ctx     BSP context (its S3WakePagePhys names the wake block).
   @param[in] Step    1=FEATURE_CONTROL, 2=VMXON, 3=VMCLEAR, 4=VMPTRLD,
-                     5=BSP launch.
+                     5=BSP launch, 6=AP re-arm shortfall.
   @param[in] Detail  The error/status value the failing step returned.
 **/
 STATIC
@@ -3270,9 +3365,10 @@ S3MarkRearmFailure (
       (Detail & 0xFFFF);
   }
   DEBUG ((DEBUG_ERROR,
-          "[Sse42Hv] S3-REARM-FAIL step=%u detail=0x%lx - the resume "
-          "continues BARE (marker in the S3 wake block at +0x%x)\n",
+          "[Sse42Hv] S3-REARM-FAIL step=%u detail=0x%lx - refusing to resume "
+          "bare; halting (fail-closed, marker in the S3 wake block at +0x%x)\n",
           Step, Detail, S3_WAKE_BLOCK_OFF + S3_WB_REARM_FAIL));
+  CpuDeadLoop ();
 }
 
 
@@ -3354,7 +3450,19 @@ S3VmxReArm (
   // the stale ApState so the OS's later INIT-SIPI-SIPI can launch the CPU.
   //
   ApicBase = (UINTN)(AsmReadMsr64 (MSR_IA32_APIC_BASE) & ~(UINT64)0xFFF);
-  (VOID)S3ReArmApsForOs (ApicBase, Ctx->S3NumCpus, "S3 resume");
+  {
+    UINTN  Parked   = S3ReArmApsForOs (ApicBase, Ctx->S3NumCpus, "S3 resume");
+    UINTN  Expected = (Ctx->S3NumCpus > 1) ? (Ctx->S3NumCpus - 1) : 0;
+
+    //
+    // v53 (audit F-07): see S3WakeEnter.  Resuming the BSP while an AP
+    // stayed outside VMX hands the OS a CPU that runs bare metal.
+    //
+    if (Parked != Expected) {
+      S3MarkRearmFailure (Ctx, 6, ((UINT64)Parked << 32) | Expected);
+      CpuDeadLoop ();
+    }
+  }
 
   //
   // Relaunch the BSP: VMCLEAR the launched VMCS, VMPTRLD it, then the

@@ -2408,7 +2408,22 @@ HandleMsrWrite (
       // interrupts - could never expire, while the single-CPU baseline
       // continues after that timeout.  Forward them here, unchanged.
       //
-      ApicMsrWrite ((UINT32)Msr, Value);
+      //
+      // v53 (audit F-15): TPR is the one forwarded register whose value the
+      // exit path also snapshots.  Keep the CR8 shadow in step with the real
+      // TPR the forward just wrote, or the pre-resume CR8 restore (see
+      // VmxExit.c) puts the OLD priority class back and the guest's TPR write
+      // is lost.  CR8 = TPR[7:4].
+      //
+      // v53 bisect note: the forward must stay UNCONDITIONAL - an earlier
+      // version of this edit only called ApicMsrWrite for TPR and silently
+      // dropped EOI/SVR/LVT/timer writes, which stopped the firmware's timer
+      // interrupts and the OS from ever being booted on the x2APIC rig.
+      //
+      (VOID)ApicMsrWrite ((UINT32)Msr, Value);
+      if (Msr == 0x808) {
+        VmxUpdateGuestCr8Shadow ((Value >> 4) & 0xF);
+      }
     }
     if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &InsnLen) != EFI_SUCCESS || InsnLen == 0) {
       InsnLen = 2;

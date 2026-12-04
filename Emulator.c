@@ -867,24 +867,32 @@ X86SetGpr8 (
 {
   UINT64  *Slot;
   UINT64  Mask = 0xFFFFFFFFFFFFFF00ull;
+  //
+  // v53 (audit F-23): a high-byte write replaces AH/CH/DH/BH - bits 15:8 - and
+  // must leave the LOW byte alone.  The old code reused the low-byte mask
+  // (which clears bits 7:0) and OR-ed the value into bits 15:8 without clearing
+  // the previous high byte, so any call with IsHighByte=TRUE combined old and
+  // new bits.  Dormant in the shipped build (no call sites), but wrong.
+  //
+  UINT64  HighMask = 0xFFFFFFFFFFFF00FFull;
 
   if (IsHighByte) {
     switch (Reg) {
       case REG_RSP:
         Slot = GPR_PTR (REG_RAX);
-        *Slot = (*Slot & Mask) | ((UINT64)Value << 8);
+        *Slot = (*Slot & HighMask) | ((UINT64)Value << 8);
         return;
       case REG_RBP:
         Slot = GPR_PTR (REG_RCX);
-        *Slot = (*Slot & Mask) | ((UINT64)Value << 8);
+        *Slot = (*Slot & HighMask) | ((UINT64)Value << 8);
         return;
       case REG_RSI:
         Slot = GPR_PTR (REG_RDX);
-        *Slot = (*Slot & Mask) | ((UINT64)Value << 8);
+        *Slot = (*Slot & HighMask) | ((UINT64)Value << 8);
         return;
       case REG_RDI:
         Slot = GPR_PTR (REG_RBX);
-        *Slot = (*Slot & Mask) | ((UINT64)Value << 8);
+        *Slot = (*Slot & HighMask) | ((UINT64)Value << 8);
         return;
       default:
         break;

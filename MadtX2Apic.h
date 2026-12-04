@@ -23,9 +23,9 @@ Sse42HvMadtListProcessors (
 
 /**
   Decode one MADT processor structure (type 0 Local APIC or type 9 Local
-  x2APIC).  For type 9 the APIC ID is the x2APIC ID at +8 and Enabled is bit 0
-  of the flags dword at +12; the ACPI Processor UID at +4 is NOT the APIC ID.
-  Exported so the KAT can pin the layout with a synthetic type-9 record.
+  x2APIC).  For type 9 the x2APIC ID is the dword at +4, Enabled is bit 0 of
+  the flags dword at +8, and the ACPI Processor UID is at +12 (ACPI 6.x
+  Table 5.29).  Exported so the KAT can pin the layout.
 **/
 BOOLEAN
 Sse42HvMadtProcessorEntry (
@@ -33,6 +33,17 @@ Sse42HvMadtProcessorEntry (
   IN  UINTN         Remaining,
   OUT UINT32       *ApicId,
   OUT BOOLEAN      *Enabled
+  );
+
+/**
+  v53 (audit F-05): clear the Enabled flag of every MADT processor entry whose
+  APIC ID is not in this driver's virtualized-CPU map.  Used when a late MADT
+  is discovered after the BSP launch, where refusing the launch is no longer
+  possible.  Returns the number of entries disabled.
+**/
+UINTN
+Sse42HvMadtDisableUnvirtualized (
+  VOID
   );
 
 /**

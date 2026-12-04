@@ -106,6 +106,14 @@ ReleaseLock (
   *Lock = 0;
 }
 
+//
+// Record header size: every record, including the WRAP marker, starts with a
+// full SSE42HV_DEBUG_RECORD.  The wrap path must therefore never reserve less
+// than this much padding (audit F-20).
+//
+STATIC_ASSERT (sizeof (SSE42HV_DEBUG_RECORD) == 16,
+               "the wrap padding rule below assumes a 16-byte record header");
+
 STATIC
 VOID
 CountDrop (
@@ -120,7 +128,23 @@ CountDrop (
   }
 
   InterlockedIncrement (&Ring->Dropped);
-  InterlockedIncrement (&Ring->DroppedBytes);
+  //
+  // v53 (audit F-24): DroppedBytes is a BYTE counter, not a second message
+  // counter.  The old InterlockedIncrement added one per dropped message, so
+  // the ring-loss statistic under-reported large records by orders of
+  // magnitude.  Add the payload length with a CAS loop (this runs off the
+  // producer lock, so a plain += would lose bytes when two CPUs drop at once).
+  //
+  {
+    UINT32  Old;
+    UINT32  New;
+
+    do {
+      Old = Ring->DroppedBytes;
+      New = Old + (UINT32)Length;
+    } while (InterlockedCompareExchange32 (
+               (volatile UINT32 *)&Ring->DroppedBytes, Old, New) != Old);
+  }
   Ring->LastDropLen = (UINT32)Length;
 }
 
@@ -220,7 +244,16 @@ Sse42HvDebugRingArm (
   Ring->Version      = SSE42HV_DEBUG_RING_VERSION;
   Ring->HeaderSize   = SSE42HV_DEBUG_RING_HEADER_SIZE;
   Ring->DataSize     = (UINT32)DataSize;
-  Ring->MaxRecord    = (DataSize >= 4096) ? 4096 : (UINT32)DataSize;
+  //
+  // v53 (audit F-20): a record may use at most DataSize - 16 bytes, because the
+  // wrap path now always leaves a full 16-byte marker at the end.  Clamp to
+  // 4096 (the transport's existing cap) and round the limit down to 4 bytes so
+  // the align4 Need below can never exceed it.
+  //
+  Ring->MaxRecord    = ((DataSize - sizeof (SSE42HV_DEBUG_RECORD)) < 4096)
+                       ? (UINT32)(DataSize - sizeof (SSE42HV_DEBUG_RECORD))
+                       : 4096u;
+  Ring->MaxRecord   &= ~3u;
   Ring->Head         = 0;
   Ring->Tail         = 0;
   Ring->Dropped      = 0;
@@ -402,7 +435,18 @@ Sse42HvDebugRingWrite (
 
   Pad   = 0;
   Total = Need;
-  if ((UINT64)Offset + Need > Ring->DataSize) {
+  //
+  // v53 (audit F-20): leave a FULL RECORD HEADER at the end of the data area
+  // before wrapping.  The old condition only wrapped when the record itself
+  // crossed DataSize, so a record starting in the last 4/8/12 bytes produced a
+  // WRAP marker with TotalLen = Pad = 4/8/12 and the 16-byte header was written
+  // past the allocation (v42 fixed the *real* record's masked index, not this).
+  // Wrapping when fewer than sizeof(SSE42HV_DEBUG_RECORD) bytes remain keeps
+  // every marker's header inside the ring: after each write the offset is either
+  // 0 or at most DataSize - 16, so Pad is always >= 16.
+  //
+  if ((UINT64)Offset + Need >
+      (UINT64)Ring->DataSize - sizeof (SSE42HV_DEBUG_RECORD)) {
     Pad   = Ring->DataSize - Offset;
     Total = Need + Pad;
   }
@@ -598,6 +642,62 @@ Sse42HvDebugRingSelfTest (
   if ((Rec->TotalLen != 416) || (Rec->PayloadLen != sizeof (mRingTestSmall)) ||
       (Rec->Commit != SSE42HV_DEBUG_RING_COMMIT_MSG) ||
       (CompareMem ((UINT8 *)(Rec + 1), mRingTestSmall, sizeof (mRingTestSmall)) != 0)) {
+    Ok = FALSE;
+  }
+
+  //
+  // v53 (audit F-20): SHORT-PAD wrap.  Re-fill to the same 16096-byte offset,
+  // then add a 264-byte payload (Need = 280) that, under the old rule, ended
+  // exactly at DataSize - 8.  The next 400-byte record then needed 416 bytes,
+  // found only 8, and wrote its 16-byte WRAP header 8 bytes past the data area.
+  // The new rule wraps the 264-byte record instead (Pad = 288), so the marker
+  // is full size and the following record starts at 0 (offset 280 after it).
+  //
+  Ring->Head = 0;
+  Ring->Tail = 0;
+  Sse42HvDebugRingWrite (mRingTestSmall, 16);
+  for (i = 0; i < 4; i++) {
+    Sse42HvDebugRingWrite (mRingTestBig, sizeof (mRingTestBig));
+  }
+  Ring->Tail = Ring->Head;
+  Sse42HvDebugRingWrite (mRingTestBig, 264);          // Need = 280
+  Ring->Tail = Ring->Head;
+  Sse42HvDebugRingWrite (mRingTestSmall, sizeof (mRingTestSmall));
+
+  //
+  // 32 (first small) + 16064 (four big) = 16096; then the 264-byte record
+  // wraps: Need 280 + Pad 288 = 568; then the 400-byte record at offset 280
+  // needs 416.  Head = 16096 + 568 + 416 = 17080, offset (Head & 0x3FFF) = 696.
+  //
+  if (Ring->Head != 17080) {
+    Ok = FALSE;
+  }
+
+  //
+  // The marker at 16096 must be a FULL 16-byte-header record: Pad = 288.
+  //
+  Rec = (volatile SSE42HV_DEBUG_RECORD *)(Data + 16096);
+  if ((Rec->PayloadLen != SSE42HV_DEBUG_RING_PAYLOAD_WRAP) ||
+      (Rec->Commit != SSE42HV_DEBUG_RING_COMMIT_WRAP) ||
+      (Rec->TotalLen != 288)) {
+    Ok = FALSE;
+  }
+
+  //
+  // The two records after the wrap: 264 bytes at 0, 400 bytes at 280.
+  //
+  Rec = (volatile SSE42HV_DEBUG_RECORD *)(Data + 0);
+  if ((Rec->TotalLen != 280) || (Rec->PayloadLen != 264) ||
+      (Rec->Commit != SSE42HV_DEBUG_RING_COMMIT_MSG)) {
+    Ok = FALSE;
+  }
+  Rec = (volatile SSE42HV_DEBUG_RECORD *)(Data + 280);
+  if ((Rec->TotalLen != 416) || (Rec->PayloadLen != sizeof (mRingTestSmall)) ||
+      (Rec->Commit != SSE42HV_DEBUG_RING_COMMIT_MSG)) {
+    Ok = FALSE;
+  }
+
+  if (Ring->Dropped != 0) {
     Ok = FALSE;
   }
 

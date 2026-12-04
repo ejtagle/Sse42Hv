@@ -26,7 +26,15 @@
   UefiRuntimeServicesTableLib|MdePkg/Library/UefiRuntimeServicesTableLib/UefiRuntimeServicesTableLib.inf
   DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
   DebugPrintErrorLevelLib|MdePkg/Library/BaseDebugPrintErrorLevelLib/BaseDebugPrintErrorLevelLib.inf
-  SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf
+  #
+  # v53 (audit F-21): DxeMain calls the Sse42HvDebugRing* API directly, and
+  # those symbols are provided by Sse42HvDebugRing.c inside the custom serial
+  # library.  BaseSerialPortLibNull provides only SerialPort* and left the
+  # driver with unresolved ring references, so this profile now selects the
+  # same SerialPortLib as the product DSC.  Debug output still comes from
+  # DebugLibNull, so the smoke build stays quiet.
+  #
+  SerialPortLib|Sse42Hv/Sse42HvSerialLib/Sse42HvSerialLib.inf
   BaseLib|MdePkg/Library/BaseLib/BaseLib.inf
   BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
   PrintLib|MdePkg/Library/BasePrintLib/BasePrintLib.inf
@@ -61,6 +69,14 @@
   # serial console (otherwise only DEBUG_ERROR prints).
   #
   gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x7
+  #
+  # The selected SerialPortLib consumes these (MdeModulePkg defaults exist,
+  # but pin them so the smoke build never depends on a changed DEC default).
+  #
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialBaudRate|115200
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialClockRate|1843200
+  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialFifoControl|0x00
   #
   # DebugPrintErrorLevel: include INFO (0x40) so the KAT PASS messages
   # appear on serial; DEBUG_ERROR (0x80000000) is always on.  Without

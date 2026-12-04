@@ -290,6 +290,19 @@ Vm86DecodePrefixes (
   );
 
 //
+// v53 (audit F-12): next guest RIP for a VM86 string-I/O instruction - the
+// original instruction RIP while a REP continues (so its prefixes survive the
+// chunk-limit re-fault), or the post-instruction RIP when it is done.  Pure;
+// pinned by the boot KAT.
+//
+UINTN
+Vm86StringIoResumeRip (
+  IN UINTN  InsnRip,
+  IN UINTN  PrefixLen,
+  IN UINTN  Remaining
+  );
+
+//
 // v52 (audit H-3): decode an I/O instruction's length from its bytes instead of
 // guessing one when the VMCS field is unreadable.  Pure; pinned by the boot KAT.
 //
@@ -301,6 +314,16 @@ VmxIoInsnLengthFromBytes (
   );
 
 //
+// v53 (audit F-15): keep the exit path's CR8/TPR snapshot in step after an
+// x2APIC WRMSR to IA32_X2APIC_TPR (0x808) was forwarded to the real LAPIC.
+// CR8 = TPR[7:4].  Without this the pre-resume CR8 restore undid the write.
+//
+VOID
+VmxUpdateGuestCr8Shadow (
+  IN UINT64  Cr8
+  );
+
+//
 // v52 (audit M-3): string-index update wrapped at the in-force address size
 // (16/32/64).  Pure; pinned by the boot KAT.
 //
@@ -308,6 +331,18 @@ UINT64
 StringIoStepIndex (
   IN UINT64  Index,
   IN UINT64  Step,
+  IN UINT64  Mask
+  );
+
+//
+// v53 (audit F-11): write a stepped string index back at the in-force address
+// size - 16-bit preserves the upper 48 bits, 32-bit zero-extends to 64.  Pure;
+// pinned by the boot KAT.
+//
+UINT64
+StringIoStoreIndex (
+  IN UINT64  Old,
+  IN UINT64  New,
   IN UINT64  Mask
   );
 

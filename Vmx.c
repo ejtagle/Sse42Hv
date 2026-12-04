@@ -752,8 +752,9 @@ VmxAllocateVmcs (
   ZeroMem (Ctx->IoBitmapA, VMCS_ALIGNMENT);
   ZeroMem (Ctx->IoBitmapB, VMCS_ALIGNMENT);
   {
-    UINT16  SleepPort = Sse42HvAcpiGetSleepPort ();
-    UINT16  PcdPort   = FixedPcdGet16 (PcdSse42HvPm1aCntPort);
+    UINT16  SleepPort  = Sse42HvAcpiGetSleepPort ();
+    UINT16  PcdPort    = FixedPcdGet16 (PcdSse42HvPm1aCntPort);
+    UINT16  SleepPortB = Sse42HvAcpiGetSleepPortB ();
 
     if (SleepPort != 0) {
       VmxTrapIoPort (SleepPort);
@@ -763,9 +764,18 @@ VmxAllocateVmcs (
       VmxTrapIoPort (PcdPort);
       VmxTrapIoPort ((UINT16)(PcdPort + 1));
     }
+    //
+    // v53 (audit F-03): a PM1b_CNT write with SLP_EN suspends just like PM1a.
+    // Trap it (and its high byte) when the FADT describes one.
+    //
+    if (SleepPortB != 0) {
+      VmxTrapIoPort (SleepPortB);
+      VmxTrapIoPort ((UINT16)(SleepPortB + 1));
+    }
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0x%x (PCD 0x%x)\n",
-            (UINT64)SleepPort, (UINT64)PcdPort));
+            "[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0x%x (PCD 0x%x), "
+            "PM1b_CNT 0x%x\n",
+            (UINT64)SleepPort, (UINT64)PcdPort, (UINT64)SleepPortB));
   }
 
   return EFI_SUCCESS;
@@ -1436,6 +1446,36 @@ VmxSetupVmcsGuest (
 // CpuIndex selects the slot in gVmxContext[].  Pass 0 for the BSP,
 // 1..N-1 for APs.
 // ---------------------------------------------------------------------------
+
+/**
+  v53 (audit F-04/F-22): undo a PARTIAL first-time bring-up on the CPU that
+  ran it.
+
+  Every failure after CR4.VMXE was set used to return with the CPU in VMX
+  root, CR4.VMXE still set, and SavedCr4 captured AFTER the enable (so even
+  the teardown path could not clear VMXE).  This restores the pre-driver
+  CR4/CR0/RFLAGS - captured before VmxEnableCr4 - and leaves VMX operation.
+  Must run on the CPU it restores (VmxInitializeForCpu always is).
+**/
+STATIC
+VOID
+VmxInitializeFailure (
+  IN VMX_CPU_CONTEXT  *Ctx
+  )
+{
+  if (Ctx->VmxOn) {
+    (VOID)AsmVmxoff ();
+    Ctx->VmxOn = FALSE;
+  }
+  //
+  // CR4 first (drop VMXE), then CR0: writing CR0 while VMXE is still set can
+  // #GP if the new CR0 clears PE (the same order VmxTeardownCpu documents).
+  //
+  AsmWriteCr4 (Ctx->SavedCr4);
+  AsmWriteCr0 (Ctx->SavedCr0);
+  AsmSetRflags (Ctx->SavedRflags);
+}
+
 EFI_STATUS
 VmxInitializeForCpu (
   UINTN  CpuIndex
@@ -1569,18 +1609,26 @@ VmxInitializeForCpu (
   }
 
   //
+  // v53 (audit F-22): capture the CPU state BEFORE the driver changes it.  The
+  // old order read CR4 after VmxEnableCr4, so SavedCr4 already contained
+  // VMXE and the teardown that claims to clear it restored the bit.  These
+  // values are also what VmxInitializeFailure restores on every partial
+  // bring-up failure.
+  //
+  Ctx->SavedCr0    = AsmReadCr0 ();
+  Ctx->SavedCr4    = AsmReadCr4 ();
+  Ctx->SavedRflags = AsmGetRflags ();
+
+  //
   // CR4.VMXE must be set on this CPU before VMXON.  The BSP sets it
   // via VmxEnableCr4(); each AP also calls this - it's idempotent
   // and safe to call from the AP's startup function.
   //
   Status = VmxEnableCr4 ();
   if (EFI_ERROR (Status)) {
+    VmxInitializeFailure (Ctx);
     return Status;
   }
-
-  Ctx->SavedCr0   = AsmReadCr0 ();
-  Ctx->SavedCr4   = AsmReadCr4 ();
-  Ctx->SavedRflags = AsmGetRflags ();
 
   //
   // Batch D (v0.25.10): initialise the per-CPU guest MSR shadows from
@@ -1630,6 +1678,7 @@ VmxInitializeForCpu (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMXON region alloc failed (cpu%lu): %r\n",
             CpuIndex, Status));
+    VmxInitializeFailure (Ctx);
     return Status;
   }
 
@@ -1660,6 +1709,7 @@ VmxInitializeForCpu (
   Err = AsmVmxon (Ctx->VmxonRegionPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMXON err=%u (cpu%lu)\n", Err, CpuIndex));
+    VmxInitializeFailure (Ctx);
     return EFI_DEVICE_ERROR;
   }
   Ctx->VmxOn = TRUE;
@@ -1668,6 +1718,7 @@ VmxInitializeForCpu (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMCS alloc failed (cpu%lu): %r\n",
             CpuIndex, Status));
+    VmxInitializeFailure (Ctx);
     return Status;
   }
 
@@ -1678,18 +1729,21 @@ VmxInitializeForCpu (
   Err = AsmVmclear (Ctx->VmcsPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMCLEAR err=%u (cpu%lu)\n", Err, CpuIndex));
+    VmxInitializeFailure (Ctx);
     return EFI_DEVICE_ERROR;
   }
 
   Err = AsmVmptrld (Ctx->VmcsPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMPTRLD err=%u (cpu%lu)\n", Err, CpuIndex));
+    VmxInitializeFailure (Ctx);
     return EFI_DEVICE_ERROR;
   }
 
   VMX_MARK ('C');
   Status = VmxSetupVmcsHost (Ctx);
   if (EFI_ERROR (Status)) {
+    VmxInitializeFailure (Ctx);
     return Status;
   }
 
@@ -1701,12 +1755,14 @@ VmxInitializeForCpu (
   VMX_MARK ('D');
   Status = VmxSetupVmcsGuest (Ctx, 0, 0, 0);
   if (EFI_ERROR (Status)) {
+    VmxInitializeFailure (Ctx);
     return Status;
   }
 
   VMX_MARK ('E');
   Status = VmxSetupVmcsControls (Ctx);
   if (EFI_ERROR (Status)) {
+    VmxInitializeFailure (Ctx);
     return Status;
   }
 
@@ -2017,13 +2073,15 @@ VmxTeardown (
 // CPU index.  When IssueVmxOff is TRUE (the BSP path, called on the
 // CPU itself), also issues VMXOFF and restores CR4/RFLAGS.
 //
-// When IssueVmxOff is FALSE (the AP sweep path, called from the BSP
-// for an AP that initialised but failed to launch), the allocations
-// are freed but no VMXOFF is issued - that would have to run on the
-// AP.  The AP's VMXON state is left in place; the OS will reclaim it
-// on reset or when it reinitialises VMX.  The important thing is that
-// the leaked memory is released so the allocator does not hand it to
-// the OS loader.
+// When IssueVmxOff is FALSE (the AP sweep path, called from the BSP), a CPU
+// that is still in VMX operation CANNOT be torn down: VMCLEAR/VMXOFF are
+// per-CPU instructions, so issuing them here would operate on the BSP.  v53
+// (audit F-04) refuses that case instead of pretending the slot was released:
+// the AP now tears itself down on its own failure path (ApVmxEntry), so a
+// leftover VmxOn here means a CPU that never ran the entry procedure.  The
+// slot is left intact, EFI_DEVICE_ERROR is returned, and the caller treats the
+// machine as unsafe rather than continuing to a native fallback with a CPU in
+// VMX root.
 //
 // Non-static so the H1 AP sweep in DxeMain.c can call it.
 //
@@ -2044,12 +2102,18 @@ VmxTeardownCpu (
     return EFI_SUCCESS;
   }
 
-  if (IssueVmxOff) {
-    Err = AsmVmxoff ();
-    if (Err != 0) {
-      DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMXOFF err=%u (CPU%lu)\n", Err, (UINT64)CpuIndex));
-      return EFI_DEVICE_ERROR;
-    }
+  if (!IssueVmxOff) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VmxTeardownCpu(%lu): CPU is still in VMX root and this "
+            "is not its own CPU - refusing to free live VMX state\n",
+            (UINT64)CpuIndex));
+    return EFI_DEVICE_ERROR;
+  }
+
+  Err = AsmVmxoff ();
+  if (Err != 0) {
+    DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMXOFF err=%u (CPU%lu)\n", Err, (UINT64)CpuIndex));
+    return EFI_DEVICE_ERROR;
   }
   Ctx->VmxOn = FALSE;
 
@@ -2086,28 +2150,27 @@ VmxTeardownCpu (
   Ctx->MsrListCount  = 0;
   Ctx->HostStack     = NULL;
 
-  if (IssueVmxOff) {
-    //
-    // Restore CR0, CR4 (clear VMXE) and RFLAGS - only valid when called
-    // on the current CPU.  M11 (v0.25.10 residual): SavedCr0 was
-    // captured at VmxInitializeForCpu but never restored; added here.
-    //
-    // K3 (v0.25.10 fix): the prior code wrote CR0 BEFORE CR4, which is
-    // the wrong order.  Per SDM Vol. 3 -23.8, CR4.VMXE must be CLEARED
-    // (via VMXOFF already done above, then this CR4 write that drops
-    // the VMXE bit) BEFORE CR0.PE/PG are touched.  Writing CR0 while
-    // VMXE is still set can #GP if the new CR0 clears PE.  Clear CR4
-    // (drop VMXE) first, then write CR0, then RFLAGS.  This matches
-    // the S5 path in VmxExit.c (VMXOFF -> clear CR4.VMXE).
-    //
-    AsmWriteCr4 (Ctx->SavedCr4);
-    AsmWriteCr0 (Ctx->SavedCr0);
-    AsmSetRflags (Ctx->SavedRflags);
-  }
+  //
+  // Restore CR0, CR4 (clear VMXE) and RFLAGS - only valid when called
+  // on the current CPU, which the IssueVmxOff guard above now guarantees.
+  // M11 (v0.25.10 residual): SavedCr0 was captured at VmxInitializeForCpu but
+  // never restored; added here.
+  //
+  // K3 (v0.25.10 fix): the prior code wrote CR0 BEFORE CR4, which is
+  // the wrong order.  Per SDM Vol. 3 -23.8, CR4.VMXE must be CLEARED
+  // (via VMXOFF already done above, then this CR4 write that drops
+  // the VMXE bit) BEFORE CR0.PE/PG are touched.  Writing CR0 while
+  // VMXE is still set can #GP if the new CR0 clears PE.  Clear CR4
+  // (drop VMXE) first, then write CR0, then RFLAGS.  This matches
+  // the S5 path in VmxExit.c (VMXOFF -> clear CR4.VMXE).
+  //
+  AsmWriteCr4 (Ctx->SavedCr4);
+  AsmWriteCr0 (Ctx->SavedCr0);
+  AsmSetRflags (Ctx->SavedRflags);
 
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] VmxTeardownCpu(%lu): slot released%s\n",
-          (UINT64)CpuIndex, IssueVmxOff ? " + VMXOFF" : " (AP sweep, no VMXOFF)"));
+          "[Sse42Hv] VmxTeardownCpu(%lu): slot released + VMXOFF\n",
+          (UINT64)CpuIndex));
   return EFI_SUCCESS;
 }
 //

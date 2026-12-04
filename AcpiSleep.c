@@ -83,6 +83,13 @@
 #define FADT_DSDT_MIN_LEN       0x2C
 #define FADT_PM1A_CNT_OFF       0x40    // UINT32, flat (all revisions)
 #define FADT_PM1A_CNT_MIN_LEN   0x44
+#define FADT_PM1B_CNT_OFF       0x44    // UINT32, flat (all revisions)
+#define FADT_PM1B_CNT_MIN_LEN   0x48
+#define FADT_X_DSDT_OFF         0x8C    // UINT64 (ACPI 2.0+)
+#define FADT_X_DSDT_MIN_LEN     0x94
+#define FADT_X_PM1A_CNT_OFF     0xAC    // 12-byte GAS (ACPI 4.0+)
+#define FADT_X_PM1B_CNT_OFF     0xB8    // 12-byte GAS (ACPI 4.0+)
+#define FADT_GAS_IO_SPACE       1       // GAS AddressSpaceId: system I/O
 
 //
 // AML opcodes used by the scanner come from the transitive
@@ -132,6 +139,19 @@ typedef struct {
 UINT16  gSse42HvSleepPort = 0;
 
 STATIC BOOLEAN  mSleepScanDone = FALSE;
+//
+// v53 (audit F-02): "the scan finished" and "the scan is trustworthy" are two
+// different states.  mSleepScanDone means the walker ran to completion (so the
+// deferred retry must not run again); mSleepScanTrusted means the walker could
+// actually PROVE the sleep picture: an FADT was read, its DSDT was sane, and a
+// PM1a_CNT port was learned.  While the state is untrusted the classifier
+// refuses every SLP_EN write (fail closed) and DxeMain refuses to launch (or
+// fail-stops a late discovery) rather than pretending S3 is disabled.
+//
+STATIC BOOLEAN  mSleepScanTrusted = FALSE;
+STATIC BOOLEAN  mFadtSeen  = FALSE;
+STATIC BOOLEAN  mDsdtSeen  = FALSE;
+STATIC UINT16   mPm1bPort  = 0;
 STATIC UINTN    mTablesScanned = 0;
 STATIC UINTN    mS3FoundTotal  = 0;
 STATIC UINTN    mS3RenamedTotal = 0;
@@ -713,6 +733,8 @@ Sse42HvAcpiPublishToContext (
   )
 {
   Ctx->Pm1aCntPort   = Sse42HvAcpiGetSleepPort ();
+  Ctx->Pm1bCntPort   = mPm1bPort;
+  Ctx->SleepTrusted  = mSleepScanTrusted;
   Ctx->S3SlpTyp      = mS3SlpTyp;
   Ctx->S3SlpTypValid = mS3SlpTypValid;
   Ctx->S3Found       = (BOOLEAN)(mS3FoundTotal != 0);
@@ -751,6 +773,8 @@ PublishSleepState (
     //
     for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
       CopyCtx[i].Pm1aCntPort   = Port;
+      CopyCtx[i].Pm1bCntPort   = mPm1bPort;
+      CopyCtx[i].SleepTrusted  = mSleepScanTrusted;
       CopyCtx[i].S3SlpTyp      = mS3SlpTyp;
       CopyCtx[i].S3SlpTypValid = mS3SlpTypValid;
       CopyCtx[i].S3Found       = (BOOLEAN)(mS3FoundTotal != 0);
@@ -813,14 +837,18 @@ Sse42HvAcpiScanAndPatch (
   } else {
     DEBUG ((DEBUG_WARN,
             "[Sse42Hv] ACPI sleep scan: RSDP has no SDT pointer\n"));
-    mSleepScanDone = TRUE;
+    //
+    // v53 (audit F-02): do NOT mark the scan complete here.  This is the
+    // entry-time phase on firmware whose ACPI tables are installed later; the
+    // ReadyToBoot retry must still run.  If it also fails, LateUpdate marks the
+    // scan done and the sleep state stays UNTRUSTED (fail closed).
+    //
     return;
   }
 
   if (!TableSane (Sdt) ||
       !SigIs (Sdt, EntrySize == 8 ? "XSDT" : "RSDT")) {
     DEBUG ((DEBUG_WARN, "[Sse42Hv] ACPI sleep scan: XSDT/RSDT invalid\n"));
-    mSleepScanDone = TRUE;
     return;
   }
 
@@ -848,10 +876,11 @@ Sse42HvAcpiScanAndPatch (
 
     if (SigIs (Tbl, "FACP")) {
       //
-      // FADT: PM1a_CNT port (flat field - stable across every FADT
-      // revision, and populated on OVMF and real firmware alike) and
-      // the DSDT pointer.
+      // FADT: PM1a/PM1b_CNT ports (flat fields are stable across revisions;
+      // the ACPI 4.0+ GAS forms are the fallback when the flat address is 0)
+      // and the DSDT pointer.
       //
+      mFadtSeen = TRUE;
       if (LearnedPort == 0 && Len >= FADT_PM1A_CNT_MIN_LEN) {
         UINT32  FlatPort;
 
@@ -860,12 +889,60 @@ Sse42HvAcpiScanAndPatch (
           LearnedPort = (UINT16)FlatPort;
         }
       }
+      //
+      // v53 (audit F-03): same for PM1b.  A write to PM1b_CNT with SLP_EN is
+      // an architectural suspend too, so it must be trapped and classified
+      // exactly like PM1a.
+      //
+      if (mPm1bPort == 0 && Len >= FADT_PM1B_CNT_MIN_LEN) {
+        UINT32  FlatPortB;
+
+        FlatPortB = Rd32 (Tbl + FADT_PM1B_CNT_OFF);
+        if (FlatPortB != 0 && FlatPortB <= 0xFFFF) {
+          mPm1bPort = (UINT16)FlatPortB;
+        }
+      }
+      //
+      // Extended (GAS) addresses: ACPI 4.0+ firmware may report the control
+      // register only here (flat field 0).  Accept only system-I/O space with
+      // a 16-bit-representable address; PM1_CNT is a 2-byte I/O register.
+      //
+      if (LearnedPort == 0 && Len >= FADT_X_PM1A_CNT_OFF + 12) {
+        UINT8   Space = Tbl[FADT_X_PM1A_CNT_OFF];
+        UINT64  Addr  = Rd64 (Tbl + FADT_X_PM1A_CNT_OFF + 4);
+
+        if (Space == FADT_GAS_IO_SPACE && Addr != 0 && Addr <= 0xFFFF) {
+          LearnedPort = (UINT16)Addr;
+        }
+      }
+      if (mPm1bPort == 0 && Len >= FADT_X_PM1B_CNT_OFF + 12) {
+        UINT8   Space = Tbl[FADT_X_PM1B_CNT_OFF];
+        UINT64  Addr  = Rd64 (Tbl + FADT_X_PM1B_CNT_OFF + 4);
+
+        if (Space == FADT_GAS_IO_SPACE && Addr != 0 && Addr <= 0xFFFF) {
+          mPm1bPort = (UINT16)Addr;
+        }
+      }
       if (NumTables < ACPI_MAX_TABLES && Len >= FADT_DSDT_MIN_LEN) {
         UINT8  *Dsdt;
+        UINT64  DsdtPhys = Rd32 (Tbl + FADT_DSDT_OFF);
 
-        Dsdt = (UINT8 *)(UINTN)Rd32 (Tbl + FADT_DSDT_OFF);
+        //
+        // ACPI 2.0+: when the 32-bit DSDT field cannot represent the address
+        // it is 0 and X_DSDT carries the real one.
+        //
+        if (DsdtPhys == 0 && Len >= FADT_X_DSDT_MIN_LEN) {
+          DsdtPhys = Rd64 (Tbl + FADT_X_DSDT_OFF);
+        }
+        Dsdt = (UINT8 *)(UINTN)DsdtPhys;
         if (Dsdt != NULL && TableSane (Dsdt) && SigIs (Dsdt, "DSDT")) {
+          mDsdtSeen = TRUE;
           Tables[NumTables++] = Dsdt;
+        } else {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] ACPI: FADT names DSDT 0x%lx but it is missing or "
+                  "not a sane DSDT - the \\_S3 picture cannot be trusted\n",
+                  (UINT64)DsdtPhys));
         }
       }
     } else if (SigIs (Tbl, "SSDT")) {
@@ -947,19 +1024,38 @@ Sse42HvAcpiScanAndPatch (
   }
 
   //
-  // Done unless we found nothing to scan - a completely empty XSDT at
-  // driver entry usually means the ACPI driver has not installed its
-  // SSDTs yet, so leave the flag clear for the ReadyToBoot retry.
+  // v53 (audit F-02): the state is trustworthy only when the walk actually saw
+  // the pieces the S3 policy is built on: a FADT, a sane DSDT, and a PM1a_CNT
+  // port.  Anything less means the classifier must refuse every SLP_EN write
+  // and the launch gate must refuse to pretend S3 is disabled.
   //
-  mSleepScanDone = (NumTables != 0);
+  mSleepScanTrusted = (BOOLEAN)(mFadtSeen && mDsdtSeen && (LearnedPort != 0));
+  if (!mSleepScanTrusted) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ACPI sleep scan: state is NOT TRUSTWORTHY (FADT=%u "
+            "DSDT=%u PM1a=%u) - every sleep-enable write is refused until a "
+            "later scan proves otherwise\n",
+            (UINT32)(mFadtSeen ? 1 : 0), (UINT32)(mDsdtSeen ? 1 : 0),
+            (UINT32)(LearnedPort != 0 ? 1 : 0)));
+  }
+
+  //
+  // Done: the walker ran to completion against a sane XSDT/RSDT.  (The earlier
+  // RSDP-missing / bad-SDT paths return WITHOUT setting this, so the
+  // ReadyToBoot retry still runs.)
+  //
+  mSleepScanDone = TRUE;
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ACPI sleep-state scan: %lu DSDT/SSDT table(s), "
           "_S3 found=%lu (policy applied at ReadyToBoot), PM1a_CNT "
-          "port=0x%x, S3 SLP_TYP=%u%a S5 SLP_TYP=%u%a\n",
+          "port=0x%x PM1b_CNT port=0x%x trusted=%u, S3 SLP_TYP=%u%a S5 "
+          "SLP_TYP=%u%a\n",
           (UINT64)NumTables,
           (UINT64)mS3FoundTotal,
           (UINT32)Sse42HvAcpiGetSleepPort (),
+          (UINT32)mPm1bPort,
+          (UINT32)(mSleepScanTrusted ? 1 : 0),
           (UINT32)mS3SlpTyp, mS3SlpTypValid ? "" : "?",
           (UINT32)mS5SlpTyp, mS5SlpTypValid ? "" : "?"));
 
@@ -985,9 +1081,19 @@ Sse42HvAcpiApplyS3Policy (
   UINTN            i;
 
   if (mTableCount == 0) {
+    //
+    // v53 (audit F-02): FAIL CLOSED, but this is also the NORMAL entry-time
+    // state on firmware whose ACPI tables are installed later.  Keep the state
+    // untrusted (the classifier refuses every SLP_EN write) and WARN here; the
+    // ReadyToBoot pass re-runs this and is the one that must be loud if the
+    // tables are still absent then (DxeMain turns that into a launch refusal /
+    // fail-closed halt).
+    //
+    mSleepScanTrusted = FALSE;
     DEBUG ((DEBUG_WARN,
-            "[Sse42Hv] ACPI S3 policy: no tables recorded - S3 stays "
-            "as the firmware advertises it\n"));
+            "[Sse42Hv] ACPI S3 policy: no ACPI tables recorded yet - cannot "
+            "remove \\_S3 or prove it absent; the sleep state stays UNTRUSTED "
+            "until a later scan sees the tables\n"));
     return;
   }
 
@@ -1033,10 +1139,12 @@ Sse42HvAcpiApplyS3Policy (
   // the boot diagnostic instead of silently advertising S3.
   //
   if (TotalFoundThisPass > TotalRenamed) {
+    mSleepScanTrusted = FALSE;
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] ACPI: %lu _S3 definition(s) found but only %lu "
-            "renamed in this policy pass - S3 may still be advertised; "
-            "disable S3 in BIOS setup\n",
+            "renamed in this policy pass - S3 may still be advertised; the "
+            "sleep state is UNTRUSTED and every SLP_EN write is refused "
+            "(disable S3 in BIOS setup)\n",
             (UINT64)TotalFoundThisPass, (UINT64)TotalRenamed));
   }
 }
@@ -1094,6 +1202,11 @@ Sse42HvAcpiResolveSleepPort (
   @param[in] S3SlpTyp       The learned \_S3 SLP_TYP.
   @param[in] S5SlpTypValid  TRUE if \_S5 was parsed.
   @param[in] S5SlpTyp       The learned \_S5 SLP_TYP.
+  @param[in] Trusted        v53 (audit F-02): TRUE only when the scan is proven
+                            complete (FADT + DSDT + PM1a port).  While FALSE no
+                            SLP_EN write may be forwarded: "no \_S3 was found"
+                            is then indistinguishable from "the scan never saw
+                            the table that defines it".
 
   @return SSE42HV_SLEEP_NONE (forward), _SLEEP_S3, _SLEEP_S5 or _SLEEP_REFUSE.
 **/
@@ -1105,7 +1218,8 @@ Sse42HvAcpiClassifySleepWrite (
   IN BOOLEAN  S3SlpTypValid,
   IN UINT8    S3SlpTyp,
   IN BOOLEAN  S5SlpTypValid,
-  IN UINT8    S5SlpTyp
+  IN UINT8    S5SlpTyp,
+  IN BOOLEAN  Trusted
   )
 {
   UINT16   SlpTypField;
@@ -1127,13 +1241,15 @@ Sse42HvAcpiClassifySleepWrite (
   if (S5SlpTypValid && (SlpTypField == S5SlpTyp)) {
     return SSE42HV_SLEEP_S5;
   }
-  if (S3Armed || S3Found) {
+  if (!Trusted || S3Armed || S3Found) {
     //
     // Armed: any unknown SLP_EN would suspend with VMX armed and resume on
     // bare metal.  Unarmed but \_S3 was seen: the platform still advertises
     // (or could still be asked for) the one sleep state whose resume skips the
     // hypervisor - a Method(_S3) whose value we could not learn, or a
-    // definition the rename could not reach.  Both are fail-closed.
+    // definition the rename could not reach.  v53: and UNTRUSTED means the
+    // scan never proved what the firmware offers, so an unknown SLP_EN could
+    // be exactly the S3 this module exists to refuse.
     //
     return SSE42HV_SLEEP_REFUSE;
   }
@@ -1160,12 +1276,12 @@ Sse42HvAcpiSleepClassifySelfTest (
   UINT16  BadWrite = (UINT16)((3u << 10) | BIT13);   // neither learned type
   UINT16  NoEn     = (UINT16)((5u << 10));           // SLP_EN clear
 
-  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, TRUE, TRUE, 5, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, TRUE, TRUE, 5, TRUE, 7, TRUE) !=
       SSE42HV_SLEEP_S3) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S3_ARMED\n"));
     return FALSE;
   }
-  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, TRUE, TRUE, 5, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, TRUE, TRUE, 5, TRUE, 7, TRUE) !=
       SSE42HV_SLEEP_S5) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S5_ARMED\n"));
     return FALSE;
@@ -1173,7 +1289,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // The audit-I defect: this used to fall through to the chipset.
   //
-  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, TRUE, 5, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, TRUE, 5, TRUE, 7, TRUE) !=
       SSE42HV_SLEEP_REFUSE) {
     DEBUG ((DEBUG_ERROR,
             "[KAT] FAIL SLP_TYP_UNKNOWN_ARMED (would suspend with VMX armed)\n"));
@@ -1182,7 +1298,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // The original M-7 case: armed, \_S3 never parsed.
   //
-  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, TRUE, FALSE, 0, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (S3Write, TRUE, TRUE, FALSE, 0, TRUE, 7, TRUE) !=
       SSE42HV_SLEEP_REFUSE) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNPARSED_ARMED\n"));
     return FALSE;
@@ -1190,7 +1306,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // S5 is still recognised when \_S3 was never parsed...
   //
-  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, TRUE, FALSE, 0, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (S5Write, TRUE, TRUE, FALSE, 0, TRUE, 7, TRUE) !=
       SSE42HV_SLEEP_S5) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_S5_WITHOUT_S3\n"));
     return FALSE;
@@ -1198,7 +1314,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // ...but an unparseable \_S5 cannot be forwarded on an armed platform.
   //
-  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, TRUE, 5, FALSE, 0) !=
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, TRUE, TRUE, TRUE, 5, FALSE, 0, TRUE) !=
       SSE42HV_SLEEP_REFUSE) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNKNOWN_WITHOUT_S5\n"));
     return FALSE;
@@ -1206,7 +1322,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   //
   // No SLP_EN is never a sleep request.
   //
-  if (Sse42HvAcpiClassifySleepWrite (NoEn, TRUE, TRUE, TRUE, 5, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (NoEn, TRUE, TRUE, TRUE, 5, TRUE, 7, TRUE) !=
       SSE42HV_SLEEP_NONE) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_NO_SLP_EN\n"));
     return FALSE;
@@ -1218,7 +1334,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   // returned NONE here and the write reached the chipset: a real suspend on a
   // platform whose hypervisor is not armed for it.
   //
-  if (Sse42HvAcpiClassifySleepWrite (BadWrite, FALSE, TRUE, FALSE, 0, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, FALSE, TRUE, FALSE, 0, TRUE, 7, TRUE) !=
       SSE42HV_SLEEP_REFUSE) {
     DEBUG ((DEBUG_ERROR,
             "[KAT] FAIL SLP_TYP_UNARMED_FOUND (\\_S3 seen but unknown SLP_TYP "
@@ -1229,7 +1345,7 @@ Sse42HvAcpiSleepClassifySelfTest (
   // Pass-through remains only when NO \_S3 exists at all: a platform that never
   // offered the sleep state has nothing this guard protects.
   //
-  if (Sse42HvAcpiClassifySleepWrite (BadWrite, FALSE, FALSE, FALSE, 0, TRUE, 7) !=
+  if (Sse42HvAcpiClassifySleepWrite (BadWrite, FALSE, FALSE, FALSE, 0, TRUE, 7, TRUE) !=
       SSE42HV_SLEEP_NONE) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL SLP_TYP_UNARMED_NO_S3\n"));
     return FALSE;
@@ -1250,8 +1366,10 @@ Sse42HvAcpiLateUpdate (
   VOID
   )
 {
-  UINT16  ArmedPort;
-  UINT16  NewPort;
+  UINT16  ArmedPortA;
+  UINT16  ArmedPortB;
+  UINT16  NewPortA;
+  UINT16  NewPortB;
   UINTN   i;
 
   if (mSleepScanDone) {
@@ -1259,45 +1377,53 @@ Sse42HvAcpiLateUpdate (
   }
 
   //
-  // Capture BEFORE the rescan.  Resolve it because 0 in the context
-  // means "not known yet", not "not armed": when the entry-time scan
-  // deferred, the scan never published the (still zeroed) field even
-  // though VmxInitCpuContext had armed the I/O bitmaps with the PCD
-  // fallback port.  Using the raw 0 here made the "port changed" test
-  // below false, so the bitmap kept trapping the PCD default and the
-  // firmware's real PM1a_CNT port stayed UNTRAPPED - an S3 write then
-  // reached the chipset without S3PerformArmedSleep, bypassing the
-  // whole S3 policy (no AP park, no VMXOFF, no refusal path).
+  // Capture BEFORE the rescan.  Resolve the PM1a field because 0 in the context
+  // means "not known yet", not "not armed": when the entry-time scan deferred,
+  // the scan never published the (still zeroed) field even though
+  // VmxInitCpuContext had armed the I/O bitmaps with the PCD fallback port.
+  // Using the raw 0 here made the "port changed" test below false, so the bitmap
+  // kept trapping the PCD default and the firmware's real PM1a_CNT port stayed
+  // UNTRAPPED - an S3 write then reached the chipset without S3PerformArmedSleep,
+  // bypassing the whole S3 policy (no AP park, no VMXOFF, no refusal path).
   //
-  ArmedPort = Sse42HvAcpiResolveSleepPort (gVmxContext[0].Pm1aCntPort);
+  ArmedPortA = Sse42HvAcpiResolveSleepPort (gVmxContext[0].Pm1aCntPort);
+  ArmedPortB = gVmxContext[0].Pm1bCntPort;      // 0 = not learned, not armed
 
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ACPI sleep scan deferred to ReadyToBoot - retrying\n"));
   Sse42HvAcpiScanAndPatch ();
 
   if (!mSleepScanDone) {
-    mSleepScanDone = TRUE;
+    mSleepScanDone    = TRUE;
+    mSleepScanTrusted = FALSE;
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] ACPI sleep scan: no DSDT/SSDT even at ReadyToBoot - "
-            "cannot remove _S3 (firmware without ACPI tables?)\n"));
+            "cannot remove or prove absent _S3 (firmware without ACPI tables?); "
+            "the sleep state is UNTRUSTED (fail closed)\n"));
     return;
   }
 
-  NewPort = Sse42HvAcpiGetSleepPort ();
+  NewPortA = Sse42HvAcpiGetSleepPort ();
+  NewPortB = Sse42HvAcpiGetSleepPortB ();
   //
-  // ArmedPort was resolved above, so it is 0 only when the PCD default is
+  // ArmedPortA was resolved above, so it is 0 only when the PCD default is
   // 0 too - i.e. the launch arming trapped nothing at all.  The newly
   // learned port must still be trapped in that case, hence the "changed"
-  // test does not require ArmedPort != 0 (it only skips the un-trap half).
+  // test does not require ArmedPortA != 0 (it only skips the un-trap half).
   //
-  if (NewPort != 0 && NewPort != ArmedPort) {
+  // v53 (audit F-03): PM1b is re-armed the same way.  Its "not armed" value is
+  // 0 (there is no PCD fallback for PM1b), so there is no 0xFFFF-style un-trap
+  // to skip there.
+  //
+  if ((NewPortA != 0 && NewPortA != ArmedPortA) ||
+      (NewPortB != 0 && NewPortB != ArmedPortB)) {
     //
-    // The bitmaps were armed at launch with the then-known port (the
-    // PCD default if the FADT was not installed).  Re-arm: restore
-    // pass-through on the old port, trap on the new one.  The bitmap
-    // memory lives in the reserved host block - the same physical
-    // pages every VMCS points at - so this takes effect on the next
-    // VM-entry I/O check without touching the VMCS.
+    // The bitmaps were armed at launch with the then-known ports (the PCD
+    // default if the FADT was not installed).  Re-arm: restore pass-through on
+    // the old ports, trap on the new ones.  The bitmap memory lives in the
+    // reserved host block - the same physical pages every VMCS points at - so
+    // this takes effect on the next VM-entry I/O check without touching the
+    // VMCS.
     //
     for (i = 0; i < SSE42HV_MAX_VCPU; i++) {
       UINT8  *BitmapA;
@@ -1314,20 +1440,30 @@ Sse42HvAcpiLateUpdate (
       // clearing bit (port + 1) for them would touch an unrelated port
       // (0x0000) through the 16-bit wrap.
       //
-      if (ArmedPort != 0) {
-        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, ArmedPort, FALSE);
-        if (ArmedPort != 0xFFFF) {
-          Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(ArmedPort + 1), FALSE);
+      if (ArmedPortA != 0) {
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, ArmedPortA, FALSE);
+        if (ArmedPortA != 0xFFFF) {
+          Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(ArmedPortA + 1), FALSE);
         }
       }
-      Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, NewPort, TRUE);
-      if (NewPort != 0xFFFF) {
-        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(NewPort + 1), TRUE);
+      if (ArmedPortB != 0 && ArmedPortB != 0xFFFF) {
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, ArmedPortB, FALSE);
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(ArmedPortB + 1), FALSE);
+      }
+      Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, NewPortA, TRUE);
+      if (NewPortA != 0xFFFF) {
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(NewPortA + 1), TRUE);
+      }
+      if (NewPortB != 0 && NewPortB != 0xFFFF) {
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, NewPortB, TRUE);
+        Sse42HvIoBitmapSetTrap (BitmapA, BitmapB, (UINT16)(NewPortB + 1), TRUE);
       }
     }
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] ACPI late scan re-armed PM1a_CNT trap port "
-            "0x%x -> 0x%x\n", (UINT32)ArmedPort, (UINT32)NewPort));
+            "[Sse42Hv] ACPI late scan re-armed PM1a_CNT trap 0x%x -> 0x%x, "
+            "PM1b_CNT 0x%x -> 0x%x\n",
+            (UINT32)ArmedPortA, (UINT32)NewPortA,
+            (UINT32)ArmedPortB, (UINT32)NewPortB));
   }
 }
 
@@ -1345,6 +1481,99 @@ Sse42HvAcpiGetSleepPort (
     return gSse42HvSleepPort;
   }
   return FixedPcdGet16 (PcdSse42HvPm1aCntPort);
+}
+
+/**
+  Effective PM1b_CNT port, or 0 when the FADT does not describe one.  PM1b is
+  optional in the FADT, so unlike PM1a there is no PCD fallback: a 0 here means
+  "no PM1b control register", which is the architectural meaning of a 0 flat
+  field (ACPI 6.x 4.8.3.2.1).
+**/
+UINT16
+Sse42HvAcpiGetSleepPortB (
+  VOID
+  )
+{
+  return mPm1bPort;
+}
+
+/**
+  v53 (audit F-02): TRUE only when the sleep picture is proven: a FADT and its
+  DSDT were read, a PM1a_CNT port was learned, and the S3 policy pass had no
+  definition it could not rename.  While FALSE, the classifier refuses every
+  SLP_EN write and the launch gate treats the machine as unsafe.
+**/
+BOOLEAN
+Sse42HvAcpiSleepStateTrusted (
+  VOID
+  )
+{
+  return mSleepScanTrusted;
+}
+
+/**
+  v53 (audit F-03): normalize ANY access that overlaps a PM1_CNT register into
+  the 16-bit register value, so one classifier sees every architectural form:
+
+    * 8-bit write to PM1_CNT     -> low byte
+    * 8-bit write to PM1_CNT + 1 -> high byte (carries SLP_TYP and SLP_EN)
+    * 16-bit / 32-bit write at the base -> low 16 bits
+    * an access starting before the base and overlapping it (the I/O bitmap
+      traps only base/base+1, but a 4-byte access at base-1 still exits if the
+      guest uses one)
+
+  @param[in]  Port    I/O port of the access.
+  @param[in]  Size    Operand size in bytes (1, 2 or 4).
+  @param[in]  Value   Value the guest wrote, little-endian at Port.
+  @param[in]  Pm1a    PM1a_CNT port (0 = none).
+  @param[in]  Pm1b    PM1b_CNT port (0 = none).
+  @param[out] Value16 Reconstructed value of the 2-byte PM1_CNT register.
+
+  @retval TRUE   the access overlaps a PM1_CNT register.
+  @retval FALSE  it does not (forward it untouched).
+**/
+BOOLEAN
+Sse42HvAcpiNormalizeSleepWrite (
+  IN  UINT16  Port,
+  IN  UINT8   Size,
+  IN  UINT64  Value,
+  IN  UINT16  Pm1a,
+  IN  UINT16  Pm1b,
+  OUT UINT16  *Value16
+  )
+{
+  UINT16  Bases[2];
+  UINTN   BaseIdx;
+  UINTN   ByteIdx;
+  BOOLEAN Matched = FALSE;
+
+  if (Value16 == NULL) {
+    return FALSE;
+  }
+  *Value16 = 0;
+
+  Bases[0] = Pm1a;
+  Bases[1] = Pm1b;
+  for (BaseIdx = 0; BaseIdx < 2; BaseIdx++) {
+    UINT16  Base = Bases[BaseIdx];
+
+    if (Base == 0) {
+      continue;
+    }
+    for (ByteIdx = 0; ByteIdx < Size; ByteIdx++) {
+      UINT16  AccessPort = (UINT16)(Port + ByteIdx);
+      UINT8   Byte       = (UINT8)(Value >> (8 * ByteIdx));
+
+      if (AccessPort == Base) {
+        *Value16 = (UINT16)((*Value16 & 0xFF00u) | Byte);
+        Matched = TRUE;
+      } else if (AccessPort == (UINT16)(Base + 1)) {
+        *Value16 = (UINT16)((*Value16 & 0x00FFu) | ((UINT16)Byte << 8));
+        Matched = TRUE;
+      }
+    }
+  }
+  return Matched;
 }
 
 // ---------------------------------------------------------------------------

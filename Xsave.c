@@ -543,6 +543,26 @@ XsaveHandleXsetbvExit (
 //
 // Returns EFI_SUCCESS or EFI_DEVICE_ERROR.
 //
+/**
+  v53 (audit F-13): architectural validity of XGETBV.  CPL must be 0 and, on
+  this driver (which implements only XCR0), ECX must be 0.  Returns
+  EFI_DEVICE_ERROR when the guest would have taken #GP(0).
+**/
+EFI_STATUS
+XsaveXgetbvAllowed (
+  IN UINT64  Cpl,
+  IN UINT32  Selector
+  )
+{
+  if (Cpl != 0) {
+    return EFI_DEVICE_ERROR;     // ring-3 XGETBV is #GP(0)
+  }
+  if (Selector != 0) {
+    return EFI_DEVICE_ERROR;     // XSS (ECX=1) is not advertised; others absent
+  }
+  return EFI_SUCCESS;
+}
+
 STATIC
 EFI_STATUS
 XsaveXgetbv (
@@ -550,6 +570,7 @@ XsaveXgetbv (
   )
 {
   UINT32  Selector;
+  EFI_STATUS  Status;
 
   if (In->Map != 2 || In->Opcode != 0x01) {
     return EFI_UNSUPPORTED;
@@ -565,17 +586,22 @@ XsaveXgetbv (
     return EFI_UNSUPPORTED;     // not XGETBV
   }
 
+  //
+  // v53 (audit F-13): XGETBV is a ring-0 instruction too.  The SDM #GP(0)
+  // list starts with "if the current privilege level is not 0" - the same
+  // rule XsaveXsetbvCore has enforced since V26-2.  The #UD intercept fires
+  // at every CPL, so without this a ring-3 guest could read the synthetic
+  // XCR0 instead of taking the architectural #GP.  VM86 counts as CPL 3.
+  //
   Selector = X86GetGpr32 (REG_RCX);
-  if (Selector == 0) {
-    X86SetGpr64 (REG_RAX, mGuestXcr0 & 0xFFFFFFFFu);
-    X86SetGpr64 (REG_RDX, mGuestXcr0 >> 32);
-    return EFI_SUCCESS;
+  Status   = XsaveXgetbvAllowed ((UINT64)EmulatorGuestCpl (), Selector);
+  if (EFI_ERROR (Status)) {
+    return Status;
   }
-  //
-  // ECX = 1 (XSS) is not advertised by CPUID.(0DH,1):EAX[2] = 0, and every
-  // other selector names no XCR at all: #GP, with EAX/EDX left untouched.
-  //
-  return EFI_DEVICE_ERROR;
+
+  X86SetGpr64 (REG_RAX, mGuestXcr0 & 0xFFFFFFFFu);
+  X86SetGpr64 (REG_RDX, mGuestXcr0 >> 32);
+  return EFI_SUCCESS;
 }
 
 //

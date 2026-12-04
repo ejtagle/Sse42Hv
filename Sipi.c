@@ -5662,6 +5662,14 @@ SipiSetupVm86Guest (
   // Segments: base = selector << 4, limit 0xFFFF, DPL 3, 16-bit types,
   // present, G=0, D/B=0, L=0.
   //
+  // v53 (audit F-10): match the ARCHITECTURAL SIPI reset state, not the CS
+  // value.  After INIT-SIPI the processor starts with CS = vector<<8 (base
+  // vector<<12) and DS/ES/SS = 0 (base 0, limit 0xFFFF); only CS points at the
+  // trampoline page.  The old code copied the CS selector/base into SS/DS/ES,
+  // so early data and stack accesses resolved into the trampoline page instead
+  // of low memory.  Real trampolines reload these segments themselves; the
+  // reset state is what a trampoline that does not is entitled to see.
+  //
   {
     UINTN  CsSel = ((UINTN)Vector << 8) & 0xFFFF;
     UINT32  CodeAr = 0x0000F3;  // VM86 requires exactly 0xF3: P=1 DPL=3 S=1 type=3
@@ -5670,16 +5678,16 @@ SipiSetupVm86Guest (
         EFI_ERROR (VmxWrite (VMCS_GUEST_CS_BASE, SegBase)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, CodeAr)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_SS_SELECTOR, CsSel)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_SS_BASE, SegBase)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_SS_SELECTOR, 0)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_SS_BASE, 0)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_SS_LIMIT, 0xFFFF)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, DataAr)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_DS_SELECTOR, CsSel)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_DS_BASE, SegBase)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_DS_SELECTOR, 0)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_DS_BASE, 0)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_DS_LIMIT, 0xFFFF)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_DS_ACCESS_RIGHTS, DataAr)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_ES_SELECTOR, CsSel)) ||
-        EFI_ERROR (VmxWrite (VMCS_GUEST_ES_BASE, SegBase)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_ES_SELECTOR, 0)) ||
+        EFI_ERROR (VmxWrite (VMCS_GUEST_ES_BASE, 0)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_ES_LIMIT, 0xFFFF)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_ES_ACCESS_RIGHTS, DataAr)) ||
         EFI_ERROR (VmxWrite (VMCS_GUEST_FS_SELECTOR, 0)) ||
