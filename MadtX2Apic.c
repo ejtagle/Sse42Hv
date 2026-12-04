@@ -1306,8 +1306,8 @@ Sse42HvMadtProcessorEntry (
   future "fix" that simply adds 8 to the *other* field is caught too.  Also
   checks the flags dword at +8 (disabled) and a truncated record.
 
-  v53: the layout is ACPI 6.x Table 5.29 (+4 ID, +8 flags, +12 UID); the
-  pre-v53 code pinned the UID/ID fields swapped.
+  v53: the layout is ACPI 6.x (+4 ID, +8 flags, +12 UID; Table 5-58 in ACPI
+  6.3); the pre-v53 code pinned the UID/ID fields swapped.
 
   @retval TRUE  every synthetic record decoded per ACPI 6.x.
 **/
@@ -1360,10 +1360,11 @@ Sse42HvMadtEntrySelfTest (
       (ApicId != 0x22) || !Enabled) {
     DEBUG ((DEBUG_ERROR,
             "[KAT] FAIL MADT_TYPE9_X2APIC_ID id=0x%x en=%u (expected 0x22; 7 "
-            "means the UID at +4 was used)\n", ApicId, (UINT32)Enabled));
+            "means the UID at +12 was used)\n", ApicId, (UINT32)Enabled));
     return FALSE;
   }
-  DEBUG ((DEBUG_INFO, "[KAT] PASS MADT_TYPE9_X2APIC_ID (+8)\n"));
+  DEBUG ((DEBUG_INFO,
+          "[KAT] PASS MADT_TYPE9_X2APIC_ID (id@+4, uid@+12)\n"));
 
   ApicId  = 0;
   Enabled = FALSE;
@@ -1388,7 +1389,7 @@ Sse42HvMadtEntrySelfTest (
     return FALSE;
   }
   DEBUG ((DEBUG_INFO,
-          "[KAT] PASS MADT_TYPE9_FLAGS_TRUNCATION (flags@+12, truncation)\n"));
+          "[KAT] PASS MADT_TYPE9_FLAGS_TRUNCATION (flags@+8, truncation)\n"));
   return TRUE;
 }
 
