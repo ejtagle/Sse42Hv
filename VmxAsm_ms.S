@@ -388,6 +388,18 @@ ASM_PFX(AsmVmxLaunchTrampoline):
     mov    %r15, %rcx              # rcx = CpuIndex
 
     #
+    # v56 (audit L-1): the Microsoft x64 ABI requires the CALLER to reserve a
+    # 32-byte home area at [RSP+0]..[RSP+0x1F] before `call`; the callee is
+    # allowed to spill its four register arguments there.  Without it, a
+    # callee that spilled r9 (GuestRflags) to [rsp+0x20] would overwrite the
+    # saved R15 at [RSP+0x18] and VMLAUNCH would enter the guest with a
+    # corrupted callee-saved register.  RSP%16 == 0 here, and the sub keeps it
+    # 16-byte aligned, so the `call` still leaves RSP%16 == 8 at callee entry.
+    # The captured-value loads above are all relative to the pre-sub RSP; the
+    # `add` after the call restores it on both return paths.
+    #
+    sub    $0x20, %rsp             # MS x64 home area for VmxLaunchGuestForCpu
+    #
     # Call VmxLaunchGuestForCpu(CpuIndex, GuestRip, GuestRsp, GuestRflags).
     # v0.23.0: this function ONLY sets up the VMCS guest-state area and
     # returns EFI_STATUS - it does NOT issue VMLAUNCH.  We do that
@@ -395,6 +407,7 @@ ASM_PFX(AsmVmxLaunchTrampoline):
     # registers, so the guest sees the caller's values.
     #
     call   ASM_PFX(VmxLaunchGuestForCpu)
+    add    $0x20, %rsp             # drop the home area
     # RAX = EFI_STATUS.  If it's an error, restore callee-saved + return.
     # If it's EFI_SUCCESS (0), fall through to the vmlaunch path.
     test   %rax, %rax

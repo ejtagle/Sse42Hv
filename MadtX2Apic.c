@@ -57,6 +57,11 @@
 #define ACPI_HDR_CHECKSUM   9u            /* checksum byte in every SDT header */
 #define MADT_HDR_EXTRA      8u            /* local APIC address + flags */
 #define MADT_ENTRY_START    (ACPI_HDR_SIZE + MADT_HDR_EXTRA)
+//
+// v56 (audit F-8): one cap for every RSDT/XSDT walker (the locate pass and the
+// evidence dump used 128 and 32 respectively).
+//
+#define ACPI_MAX_SDT_ENTRIES 128u
 
 #define MADT_TYPE_LAPIC     0u
 #define MADT_TYPE_IOAPIC    1u
@@ -337,8 +342,8 @@ AcpiLocateTable (
     return NULL;
   }
   Count = (*(UINT32 *)(Table + 4) - ACPI_HDR_SIZE) / Size;
-  if (Count > 128) {
-    Count = 128;
+  if (Count > ACPI_MAX_SDT_ENTRIES) {
+    Count = ACPI_MAX_SDT_ENTRIES;
   }
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] MADT locate: rsdp=%p sdt=%p entries=%lu size=%lu\n",
@@ -416,8 +421,13 @@ AcpiDumpSurface (
     return;
   }
   Count = (*(UINT32 *)(Sdt + 4) - ACPI_HDR_SIZE) / Size;
-  if (Count > 32) {
-    Count = 32;
+  //
+  // v56 (audit F-8): the locate walk and this dump must walk the same set of
+  // root tables.  The locate cap was 128 and the dump cap 32, so tables 33..128
+  // were found by the driver but invisible in its own evidence line.
+  //
+  if (Count > ACPI_MAX_SDT_ENTRIES) {
+    Count = ACPI_MAX_SDT_ENTRIES;
   }
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ACPI surface: rsdp=%p %a=%p entries=%lu\n",
@@ -638,6 +648,32 @@ Sse42HvMadtExposeX2Apic (
   OUT UINT8  **NewMadt
   )
 {
+  if (Converted != NULL) {
+    *Converted = 0;
+  }
+  if (NewMadt != NULL) {
+    *NewMadt = NULL;
+  }
+
+  //
+  // The OS must also learn that this APIC is in physical destination mode.
+  // In the x2APIC profile the x2APIC ICR forwarding translates the physical
+  // APIC ID in bits 63:32 to the xAPIC ICR high byte, so cluster-mode logical
+  // IPIs (the default when the flag is clear) would not be translated.  In
+  // the xAPIC profile the flag selects Linux's physical-destination IO-APIC
+  // routing instead of the cluster/logical model, which is what this
+  // hypervisor's real-LAPIC passthrough actually implements; leaving it clear
+  // was measured to lose the ATA IRQ14 on the Clover rig ("ata1: lost
+  // interrupt").  It is the platform's destination-mode claim for BOTH
+  // profiles, so it must be applied even when the MADT needs no rewrite.
+  //
+  // v56 (audit F-10): this call used to sit below the xAPIC-profile early
+  // return, so the claim never ran in the shipped default profile - exactly
+  // contradicting the paragraph above.  It is now applied first, before the
+  // profile gate, for both profiles.
+  //
+  AcpiClaimPhysicalApic ();
+
   // V38A (P2-5): the firmware-table rewrite is OFF in the shipped xAPIC
   // profile and ON only where it is required (the x2APIC-only platform).
   // MADT_REWRITE_TEST=1 is the explicit debug override for a bring-up build.
@@ -649,7 +685,7 @@ Sse42HvMadtExposeX2Apic (
 #else
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] MADT-REWRITE: OFF profile=xapic (firmware ACPI tables "
-            "left in place)\n"));
+            "left in place; FADT APIC_PHYSICAL claim already applied)\n"));
     return EFI_UNSUPPORTED;
 #endif
   } else {
@@ -689,8 +725,9 @@ Sse42HvMadtExposeX2Apic (
   }
 
   //
-  // Evidence: what the OS will actually see.  Bounded (<=32 tables) and
-  // called at most twice (driver entry + ReadyToBoot).
+  // Evidence: what the OS will actually see.  Bounded (<= ACPI_MAX_SDT_ENTRIES,
+  // the same cap as AcpiLocateTable) and called at most twice (driver entry +
+  // ReadyToBoot).
   //
   AcpiDumpSurface ();
 
@@ -702,18 +739,9 @@ Sse42HvMadtExposeX2Apic (
   }
 
   //
-  // The OS must also learn that this APIC is in physical destination mode.
-  // In the x2APIC profile the x2APIC ICR forwarding translates the physical
-  // APIC ID in bits 63:32 to the xAPIC ICR high byte, so cluster-mode logical
-  // IPIs (the default when the flag is clear) would not be translated.  In
-  // the xAPIC profile the flag selects Linux's physical-destination IO-APIC
-  // routing instead of the cluster/logical model, which is what this
-  // hypervisor's real-LAPIC passthrough actually implements; leaving it clear
-  // was measured to lose the ATA IRQ14 on the Clover rig ("ata1: lost
-  // interrupt").  It is the platform's destination-mode claim for BOTH
-  // profiles, so it is applied even when the MADT needs no rewrite.
+  // v56 (audit F-10): the FADT APIC_PHYSICAL claim is applied above, before the
+  // profile gate, so it covers this profile too (see the comment there).
   //
-  AcpiClaimPhysicalApic ();
 
   Madt = AcpiLocateTable (MADT_SIG, &Sdt, &SlotOffset, &EntrySize);
   if (Madt == NULL) {
@@ -1587,6 +1615,16 @@ MpTableFindConfigurationTable (
     }
     Len = Mpf[8];
     if (Len < 1 || Len > 16) {
+      continue;
+    }
+    //
+    // v56 (audit F-7): the floating-pointer structure is Len*16 bytes from
+    // Addr.  At the top of the BIOS area (Addr = 0xFFFF0, Len = 16) the old
+    // checksum loop read up to 240 bytes past 1 MiB.  A candidate structure
+    // that does not fit entirely inside the scanned window cannot be the MP
+    // table; reject it before the checksum.
+    //
+    if (((UINTN)Len * 16) > (0x100000 - Addr)) {
       continue;
     }
     Sum = 0;

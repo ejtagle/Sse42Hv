@@ -29,6 +29,17 @@ SipiEmulateAndLaunch (
   );
 
 //
+// v56 (audit H-3): TRUE when the exception bitmap arms #GP interception, the
+// state every VM86 SIPI launch depends on.  The launch refuses when the
+// VMWRITE (or its readback) cannot prove it; pure, pinned by the boot KAT.
+//
+BOOLEAN
+EFIAPI
+SipiVm86GpInterceptArmed (
+  IN UINTN  ExceptionBitmap
+  );
+
+//
 // The SipiRun software interpreter (and these self-tests, its only
 // remaining callers) is compiled only when the VM86 launch path is
 // disabled; see the guard in Sipi.c.  SSE42HV_SIPI_VM86 comes from

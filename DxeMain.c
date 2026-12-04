@@ -3828,40 +3828,59 @@ Sse42HvDxeEntry (
         if (!EFI_ERROR (Status)) {
           //
           // The AP ran VmxInitializeForCpu itself: its VmxOn flag, VMCS, host
-          // stack and bitmaps now live in the ORIGINAL image's context.  Mark
-          // it launched (the teardown sweep must not release it), publish
-          // Present/APIC ID and mirror the whole slot into the relocated image
-          // the VM-exit path reads.
+          // stack and bitmaps now live in the ORIGINAL image's context, and
+          // that function publishes the whole slot into the relocated image
+          // immediately before its VMLAUNCH (VmxHostSyncCpuState at the end of
+          // VmxInitializeForCpu).  Sse42HvApSelfStart also published the park
+          // state (SipiPark/WaitForSipi, Present, APIC ID) BEFORE the AP was
+          // started, and VmxInitializeForCpu preserves it across its ZeroMem.
           //
-          // It is parked in WAIT_FOR_SIPI (or, on hardware without that
-          // activity state, halted): the OS will start it with the standard
-          // INIT-SIPI-SIPI, where the SIPI is the reason-4 exit HandleSipi
-          // turns into SipiEmulateAndLaunch.  WaitForSipi publishes that state
-          // to the handler.
+          // v56 (audit H-2): this used to re-write ApState = 0 / SipiPark /
+          // WaitForSipi into the original slot and then do a WHOLE-SLOT
+          // VmxHostSyncCpuState here, i.e. after the AP was already live in
+          // VMX non-root.  A SIPI arriving in that window (firmware MP
+          // bring-up or another DXE driver) launches the AP: HandleSipi updates
+          // ApState/SipiVm86Guest in the RELOCATED copy, and the whole-slot
+          // copy then force-published ApState=0/WaitForSipi=TRUE over a running
+          // CPU - re-opening a double launch through SipiEmulateAndLaunch and
+          // clobbering ApFreshLaunch.  It was the only writer in the system
+          // that bypassed the Interlocked CAS discipline on ApState.
           //
-          mApLaunchStatus[Cpu]     = ApStateLaunched;
-          gVmxContext[Cpu].Present = TRUE;
-          gVmxContext[Cpu].ApicId  = Id;
-          gVmxContext[Cpu].SipiPark = TRUE;
-          gVmxContext[Cpu].WaitForSipi = TRUE;
-          gVmxContext[Cpu].ApState = 0;
-          VmxHostSyncCpuState (Cpu);
-
+          // Nothing here needs republishing: the AP's own pre-launch sync is
+          // the complete initialization, and the park fields were already
+          // published before the INIT-SIPI-SIPI.  Only the BSP-side launch
+          // bookkeeping is updated.  A failure to preserve the park fields
+          // (which would mean VmxInitializeForCpu's ZeroMem contract broke) is
+          // caught here rather than silently leaving a mis-classified AP.
           //
-          // Advertising a CPU the firmware never started is only safe if the
-          // OS can bring it online.  Prove that with the OS's own launch
-          // signal - a SIPI - and require the reason-4 exit.
-          //
-          if (!ApSelfStartProbeSipiWake (Cpu)) {
+          if (!gVmxContext[Cpu].SipiPark || !gVmxContext[Cpu].WaitForSipi) {
             DEBUG ((DEBUG_ERROR,
-                    "[Sse42Hv] AP self-start: CPU%lu (APIC %u) is virtualized but "
-                    "did not acknowledge a SIPI probe - a CPU parked in "
-                    "WAIT_FOR_SIPI that cannot take the reason-4 exit would never "
-                    "be started by the OS.  Keeping it out of the MP map and the "
-                    "MADT: the boot continues single-CPU on the firmware's own "
-                    "CPUs\n",
-                    (UINT64)Cpu, Id));
+                    "[Sse42Hv] AP self-start: CPU%lu park state was not "
+                    "preserved across VmxInitializeForCpu (sipiPark=%u "
+                    "waitSipi=%u) - refusing to advertise it\n",
+                    (UINT64)Cpu,
+                    (UINT32)(gVmxContext[Cpu].SipiPark ? 1 : 0),
+                    (UINT32)(gVmxContext[Cpu].WaitForSipi ? 1 : 0)));
             Status = EFI_DEVICE_ERROR;
+          } else {
+            mApLaunchStatus[Cpu] = ApStateLaunched;
+
+            //
+            // Advertising a CPU the firmware never started is only safe if the
+            // OS can bring it online.  Prove that with the OS's own launch
+            // signal - a SIPI - and require the reason-4 exit.
+            //
+            if (!ApSelfStartProbeSipiWake (Cpu)) {
+              DEBUG ((DEBUG_ERROR,
+                      "[Sse42Hv] AP self-start: CPU%lu (APIC %u) is virtualized but "
+                      "did not acknowledge a SIPI probe - a CPU parked in "
+                      "WAIT_FOR_SIPI that cannot take the reason-4 exit would never "
+                      "be started by the OS.  Keeping it out of the MP map and the "
+                      "MADT: the boot continues single-CPU on the firmware's own "
+                      "CPUs\n",
+                      (UINT64)Cpu, Id));
+              Status = EFI_DEVICE_ERROR;
+            }
           }
         }
         if (EFI_ERROR (Status)) {

@@ -5464,6 +5464,26 @@ SipiReconstructTr (
 // 20-bit VM86 addresses then translate 1:1 and the stub sees the memory it
 // expects.
 //
+//
+// v56 (audit H-3): the VM86 SIPI launch is only safe while #GP interception is
+// armed on that AP's VMCS.  Every VM86 privileged opcode (LGDT, `mov cr0`,
+// `INT n` without VME) is delivered as a #GP; with the bitmap bit clear the
+// processor vectors it to the host IDT's fatal #GP sink and the AP dies in VMX
+// root.  The old code discarded both the VMWRITE and its readback status and
+// still set SipiVm86Guest, which suppresses the dispatcher's RIP/RFLAGS/RSP
+// write-back - so a silently-dropped bitmap write was the worst possible
+// failure.  The launch now requires the bit to be present in the VMCS after
+// the write; this pure predicate is what both the launch and the KAT use.
+//
+BOOLEAN
+EFIAPI
+SipiVm86GpInterceptArmed (
+  IN UINTN  ExceptionBitmap
+  )
+{
+  return (BOOLEAN)((ExceptionBitmap & (UINTN)EXCEPTION_BITMAP_GP) != 0);
+}
+
 #if SSE42HV_SIPI_VM86
 STATIC
 EFI_STATUS
@@ -5546,13 +5566,26 @@ SipiSetupVm86Guest (
     // bits).
     //
     UINTN   EntryCtls = 0;
-    UINT64  PdptPhys = 0;
     if (VmxRead (VMCS_CTRL_ENTRY, &EntryCtls) == EFI_SUCCESS) {
-      VmxWrite (VMCS_CTRL_ENTRY, (UINT32)EntryCtls & ~VM_ENTRY_LONG_MODE);
+      (VOID)VmxWrite (VMCS_CTRL_ENTRY, (UINT32)EntryCtls & ~VM_ENTRY_LONG_MODE);
     }
-    if (gVmxHostBlock.Pml4Phys != 0) {
-      PdptPhys = *(volatile UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys & ~(UINT64)0xFFF;
+    //
+    // v56 (audit M-5): refuse when the legacy-PAE PDPT is missing.  The old
+    // code fell back to PML4[0] & ~0xFFF as the guest CR3; with IA-32e entry
+    // off the CPU then walks a PML4E as a PDPTE.  That is not a translation
+    // the architecture describes - it only "worked" because the first PML4E
+    // happens to point at the host PDPT.  Pdpt32Phys is allocated by
+    // VmxHostPrepare from the arena and a failure there already means the
+    // platform is unusable for a non-IA-32e guest, so fail closed here.
+    //
+    if (gVmxHostBlock.Pdpt32Phys == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: SIPI/VM86 refused: no legacy-PAE PDPT "
+              "(Pdpt32Phys=0) - a 32-bit CR3 cannot be built\n",
+              (UINT64)CpuIndex));
+      return EFI_DEVICE_ERROR;
     }
+  }
 
   //
   // Guest/host masks: the SIPI/VM86 launch depends on the guest's own
@@ -5599,7 +5632,7 @@ SipiSetupVm86Guest (
     }
   }
 
-  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (gVmxHostBlock.Pdpt32Phys != 0) ? gVmxHostBlock.Pdpt32Phys : PdptPhys)) ||
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR3, (UINTN)gVmxHostBlock.Pdpt32Phys)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, GuestCr0)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, GuestCr4)) ||
       EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, GuestCr0View)) ||
@@ -5617,7 +5650,7 @@ SipiSetupVm86Guest (
       // BSP it just booted on.
       //
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW,
-                           (GuestCr4 & ~CR4_VMXE) | (S->Cr4 & CR4_OSXSAVE)))) {
+                           VmxGuestCr4Shadow (GuestCr4, S->Cr4)))) {
     return EFI_DEVICE_ERROR;
   }
   //
@@ -5656,7 +5689,6 @@ SipiSetupVm86Guest (
       EFI_ERROR (VmxWrite (VMCS_GUEST_TR_LIMIT, 0x67)) ||
       EFI_ERROR (VmxWrite (VMCS_GUEST_TR_ACCESS_RIGHTS, 0x8B))) {
     return EFI_DEVICE_ERROR;
-  }
   }
   //
   // Segments: base = selector << 4, limit 0xFFFF, DPL 3, 16-bit types,
@@ -5735,8 +5767,35 @@ SipiSetupVm86Guest (
   //
   {
     UINTN  Bitmap = 0;
-    if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
-      (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP, (UINT32)(Bitmap | EXCEPTION_BITMAP_GP));
+    UINTN  BitmapBack = 0;
+
+    if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) != EFI_SUCCESS) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: SIPI/VM86 refused: cannot read the exception "
+              "bitmap (cannot prove #GP interception is off)\n",
+              (UINT64)CpuIndex));
+      return EFI_DEVICE_ERROR;
+    }
+    if (EFI_ERROR (VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                             (UINT32)(Bitmap | EXCEPTION_BITMAP_GP)))) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: SIPI/VM86 refused: failed to arm #GP "
+              "interception (bitmap 0x%lx) - a VM86 privileged opcode would "
+              "vector to the host's fatal #GP sink\n",
+              (UINT64)CpuIndex, (UINT64)Bitmap));
+      return EFI_DEVICE_ERROR;
+    }
+    //
+    // Read it back, exactly like the CR0/CR4 mask check above: the VMWRITE
+    // returning success is not proof the field holds the bit.
+    //
+    if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &BitmapBack) != EFI_SUCCESS ||
+        !SipiVm86GpInterceptArmed (BitmapBack)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU%lu: SIPI/VM86 refused: #GP interception not armed "
+              "after the write (bitmap 0x%lx) - the AP would die in VMX root\n",
+              (UINT64)CpuIndex, (UINT64)BitmapBack));
+      return EFI_DEVICE_ERROR;
     }
   }
   //
@@ -6025,7 +6084,7 @@ SipiEmulateAndLaunch (
       // CR4_FIXED0 - is never visible to the guest.
       //
       EFI_ERROR (VmxWrite (VMCS_CR4_READ_SHADOW,
-                           (GuestCr4 & ~CR4_VMXE) | (S.Cr4 & CR4_OSXSAVE))) ||
+                           VmxGuestCr4Shadow (GuestCr4, S.Cr4))) ||
       //
       // Carry the trampoline's EFER (it may have set LME for the long-
       // mode transition).  v0.25.6 hard-zeroed this, which would have

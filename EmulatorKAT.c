@@ -70,6 +70,8 @@
 #include "VmxExit.h"
 #include "Msr.h"
 #include "GuestMemory.h"
+#include "Vmx.h"
+#include "Sipi.h"
 
 //
 // v50 (KAT audit, P3): EMULATOR_KAT_COUNT was 53 while the enum ended at id 50.
@@ -77,7 +79,7 @@
 // any future id addition (or a forgotten macro update) a build error.
 //
 STATIC_ASSERT (
-  EMULATOR_KAT_COUNT == (EmuKat_DIAG_RESET_SEMANTICS + 1),
+  EMULATOR_KAT_COUNT == (EmuKat_SIPI_VM86_GP_INTERCEPT + 1),
   "EMULATOR_KAT_COUNT must equal the number of ids in EMULATOR_KAT_ID"
   );
 
@@ -229,11 +231,25 @@ STATIC CONST UINT8  mKatExpected_AESIMC[] = {
   0x02,0x07,0x00,0x05,0x06,0x03,0x04,0x01,
 };
 
-// AESKEYGENASSIST imm8=0x01 reference (SDM-correct layout)
+//
+// AESKEYGENASSIST imm8=0x01 reference (SDM lanes, derived independently).
+//
+// Input 12 34 56 78 9A BC DE F0 12 34 56 78 9A BC DE F0:
+//   X1 = X3 = 9A BC DE F0 -> SubWord = B8 65 1D 8C
+//   lane 0 = SubWord(X1)                  = B8 65 1D 8C
+//   lane 1 = RotWord(SubWord(X1)) ^ RCON  = 64 1D 8C B8
+//   lane 2 = SubWord(X3)                  = B8 65 1D 8C
+//   lane 3 = RotWord(SubWord(X3)) ^ RCON  = 64 1D 8C B8
+//
+// The previous constant had zeros in lanes 0/2 and no RotWord/RCON in lane 1:
+// it was generated from the implementation instead of the SDM, which is why the
+// wrong lane wiring passed the boot KAT.  S-box values here come from the
+// published FIPS-197 S-box (S(9A)=B8, S(BC)=65, S(DE)=1D, S(F0)=8C).
+//
 STATIC CONST UINT8  mKatExpected_AESKEYGENASSIST01[] = {
-  0x00,0x00,0x00,0x00,
   0xB8,0x65,0x1D,0x8C,
-  0x00,0x00,0x00,0x00,
+  0x64,0x1D,0x8C,0xB8,
+  0xB8,0x65,0x1D,0x8C,
   0x64,0x1D,0x8C,0xB8,
 };
 
@@ -3386,8 +3402,17 @@ KatAeskeygenassist (
     0x12,0x34,0x56,0x78, 0x9A,0xBC,0xDE,0xF0,
     0x12,0x34,0x56,0x78, 0x9A,0xBC,0xDE,0xF0
   };
+  UINT8       Poison[16];
+
   KAT_BEGIN ();
-  X86SetXmm (0, In);
+  //
+  // v56 (audit C-3): AESKEYGENASSIST reads xmm2/m128 (ModR/M rm = xmm1), so
+  // the input goes there; xmm0 (the destination) is poisoned to prove the
+  // emulator does not read its own destination's old value.
+  //
+  SetMem (Poison, sizeof (Poison), 0xFF);
+  X86SetXmm (0, Poison);
+  X86SetXmm (1, In);
   KAT_RUN (AESKEYGENASSIST_rcon01);
   if (!KatCompareXmm (0, mKatExpected_AESKEYGENASSIST01)) {
     KAT_FAIL (AESKEYGENASSIST_rcon01, "xmm0 mismatch");
@@ -7617,8 +7642,14 @@ KatS3WakePdptBelow4G (
 }
 
 //
-// v53 (audit F-13): XGETBV is ring-0; CPL 3 must fault for every selector and
-// the only implemented selector is XCR0 (ECX = 0).
+// v53 (audit F-13) / v56 (audit H-1): XGETBV's architectural #GP list contains
+// NO CPL condition - a ring-3 XGETBV(0) succeeds and returns XCR0 (glibc and
+// OpenSSL probe AVX exactly this way, and a Linux user process used to take a
+// spurious #GP here).  The v53 KAT asserted the opposite and has been replaced
+// by a real instruction-level test: XGETBV(0) at CPL 3 must return XCR0 and
+// retire, while an invalid selector (ECX=1, XG1 not advertised) must #GP at
+// CPL 3 without retiring.  XSETBV's CPL rule is separately covered by
+// XSAVE_XSETBV_CPL3 and stays.
 //
 STATIC
 VOID
@@ -7626,19 +7657,349 @@ KatXgetbvCpl (
   VOID
   )
 {
-  if (EFI_ERROR (XsaveXgetbvAllowed (0, 0))) {
-    KAT_FAIL (XGETBV_CPL, "%a", "CPL0/ECX0 was rejected");
+  EFI_STATUS  Status;
+  UINTN       Cpu;
+
+  //
+  // Establish XCR0 = 0x3 at CPL 0 (XSETBV is the ring-0 instruction).
+  //
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu >= SSE42HV_MAX_VCPU) {
+    Cpu = 0;
+  }
+  XsaveResetCpu (Cpu);
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0x3;
+  gGuestCurrent->Rcx = 0;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  EmulatorSetTestCpl (0);
+  Status = EmulatorEmulateStream (mKatInsn_XSETBV, sizeof (mKatInsn_XSETBV));
+  EmulatorClearTestControlState ();
+  EmulatorClearTestCpl ();
+  if (EFI_ERROR (Status) || XsaveGetGuestXcr0 () != 0x3) {
+    KAT_FAIL (XGETBV_CPL, "setup XSETBV(3) status=%r xcr0=0x%lx",
+              Status, XsaveGetGuestXcr0 ());
     return;
   }
-  if (!EFI_ERROR (XsaveXgetbvAllowed (3, 0))) {
-    KAT_FAIL (XGETBV_CPL, "%a", "ring-3 XGETBV did not #GP");
+
+  //
+  // The architecture: XGETBV(0) at CPL 3 is legal.  It must return XCR0 and
+  // advance RIP by 3 bytes (0F 01 D0).
+  //
+  KAT_BEGIN ();
+  gGuestCurrent->Rax = 0;
+  gGuestCurrent->Rdx = 0;
+  gGuestCurrent->Rcx = 0;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  EmulatorSetTestCpl (3);
+  Status = EmulatorEmulateStream (mKatInsn_XGETBV, sizeof (mKatInsn_XGETBV));
+  EmulatorClearTestControlState ();
+  EmulatorClearTestCpl ();
+  if (EFI_ERROR (Status)) {
+    KAT_FAIL (XGETBV_CPL,
+              "ring-3 XGETBV(0) returned %r - the SDM has no CPL condition "
+              "for XGETBV (only XSETBV is ring-0)", Status);
     return;
   }
-  if (!EFI_ERROR (XsaveXgetbvAllowed (0, 1))) {
-    KAT_FAIL (XGETBV_CPL, "%a", "unadvertised XCR selector was accepted");
+  if ((gGuestCurrent->Rax != 0x3) || (gGuestCurrent->Rdx != 0)) {
+    KAT_FAIL (XGETBV_CPL, "XCR0 read rax=0x%lx rdx=0x%lx, expected 0x3/0",
+              gGuestCurrent->Rax, gGuestCurrent->Rdx);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1003) {
+    KAT_FAIL (XGETBV_CPL, "ring-3 XGETBV advanced RIP to 0x%lx, expected 0x1003",
+              gGuestCurrent->OrigRip);
+    return;
+  }
+
+  //
+  // ECX = 1 selects XSS, which this CPU does not advertise (XG1 = 0): #GP(0)
+  // at any CPL, RIP not retired.
+  //
+  KAT_BEGIN ();
+  gGuestCurrent->Rcx = 1;
+  gGuestCurrent->OrigRip = 0x1000;
+  EmulatorSetTestControlState (0, CR4_OSXSAVE);
+  EmulatorSetTestCpl (3);
+  Status = EmulatorEmulateStream (mKatInsn_XGETBV, sizeof (mKatInsn_XGETBV));
+  EmulatorClearTestControlState ();
+  EmulatorClearTestCpl ();
+  if (Status != EFI_DEVICE_ERROR) {
+    KAT_FAIL (XGETBV_CPL, "ECX=1 status=%r expected EFI_DEVICE_ERROR (#GP)",
+              Status);
+    return;
+  }
+  if (gGuestCurrent->OrigRip != 0x1000) {
+    KAT_FAIL (XGETBV_CPL, "invalid selector advanced RIP to 0x%lx",
+              gGuestCurrent->OrigRip);
     return;
   }
   KAT_PASS (XGETBV_CPL);
+}
+
+//
+// v56 (audit C-3): end-to-end AES-128 key expansion through the real
+// AESKEYGENASSIST instruction.  This is the test the old KAT could not be:
+// the expected values are the PUBLISHED FIPS-197 Appendix A.1 round keys
+// (w4..w43), not the emulator's own output.  The expansion below is the
+// standard AES-NI sequence - broadcast lane 3, then XOR the key with its
+// byte-shifted copies - driven by the emulated instruction for every RCON.
+// A wrong lane (as v55 had: zero lanes 0/2, no RotWord/RCON in lane 1) cannot
+// produce the published schedule and fails here.
+//
+STATIC CONST UINT8  mKatAes128Key[16] = {
+  0x2B,0x7E,0x15,0x16,0x28,0xAE,0xD2,0xA6,
+  0xAB,0xF7,0x15,0x88,0x09,0xCF,0x4F,0x3C,
+};
+
+STATIC CONST UINT8  mKatAes128RoundKeys[160] = {
+  0xA0,0xFA,0xFE,0x17,0x88,0x54,0x2C,0xB1,
+  0x23,0xA3,0x39,0x39,0x2A,0x6C,0x76,0x05,
+  0xF2,0xC2,0x95,0xF2,0x7A,0x96,0xB9,0x43,
+  0x59,0x35,0x80,0x7A,0x73,0x59,0xF6,0x7F,
+  0x3D,0x80,0x47,0x7D,0x47,0x16,0xFE,0x3E,
+  0x1E,0x23,0x7E,0x44,0x6D,0x7A,0x88,0x3B,
+  0xEF,0x44,0xA5,0x41,0xA8,0x52,0x5B,0x7F,
+  0xB6,0x71,0x25,0x3B,0xDB,0x0B,0xAD,0x00,
+  0xD4,0xD1,0xC6,0xF8,0x7C,0x83,0x9D,0x87,
+  0xCA,0xF2,0xB8,0xBC,0x11,0xF9,0x15,0xBC,
+  0x6D,0x88,0xA3,0x7A,0x11,0x0B,0x3E,0xFD,
+  0xDB,0xF9,0x86,0x41,0xCA,0x00,0x93,0xFD,
+  0x4E,0x54,0xF7,0x0E,0x5F,0x5F,0xC9,0xF3,
+  0x84,0xA6,0x4F,0xB2,0x4E,0xA6,0xDC,0x4F,
+  0xEA,0xD2,0x73,0x21,0xB5,0x8D,0xBA,0xD2,
+  0x31,0x2B,0xF5,0x60,0x7F,0x8D,0x29,0x2F,
+  0xAC,0x77,0x66,0xF3,0x19,0xFA,0xDC,0x21,
+  0x28,0xD1,0x29,0x41,0x57,0x5C,0x00,0x6E,
+  0xD0,0x14,0xF9,0xA8,0xC9,0xEE,0x25,0x89,
+  0xE1,0x3F,0x0C,0xC8,0xB6,0x63,0x0C,0xA6,
+};
+
+STATIC
+VOID
+KatAeskeygenassistExpand (
+  VOID
+  )
+{
+  UINT8       Key[16];
+  UINT8       Next[16];
+  UINT8       T[16];
+  UINT8       Insn[6] = { 0x66, 0x0F, 0x3A, 0xDF, 0xC1, 0x01 };
+  UINT8       Rcon;
+  UINTN       Round;
+  UINTN       i;
+  EFI_STATUS  Status;
+
+  CopyMem (Key, mKatAes128Key, sizeof (Key));
+  Rcon = 1;
+  for (Round = 1; Round <= 10; Round++) {
+    KAT_BEGIN ();
+    X86SetXmm (1, Key);
+    Insn[5] = Rcon;
+    Status = EmulatorEmulateStream (Insn, sizeof (Insn));
+    if (EFI_ERROR (Status)) {
+      KAT_FAIL (AESKEYGENASSIST_EXPAND,
+                "round %lu AESKEYGENASSIST returned %r", (UINT64)Round, Status);
+      return;
+    }
+    X86GetXmm (0, T);
+    //
+    // Standard AES-128 expansion: new = key ^ {key << 4} ^ {key << 8} ^
+    // {key << 12}, then XOR the broadcast of lane 3 (g(last word)).
+    //
+    for (i = 0; i < 16; i++) {
+      UINT8  Acc = Key[i];
+
+      if (i >= 4)  { Acc ^= Key[i - 4]; }
+      if (i >= 8)  { Acc ^= Key[i - 8]; }
+      if (i >= 12) { Acc ^= Key[i - 12]; }
+      Next[i] = (UINT8)(Acc ^ T[12 + (i & 3)]);
+    }
+    if (CompareMem (Next, &mKatAes128RoundKeys[(Round - 1) * 16], 16) != 0) {
+      KAT_FAIL (AESKEYGENASSIST_EXPAND,
+                "round %lu round key is %02x%02x%02x%02x..., FIPS-197 A.1 "
+                "says %02x%02x%02x%02x... (AESKEYGENASSIST lane wiring)",
+                (UINT64)Round,
+                Next[0], Next[1], Next[2], Next[3],
+                mKatAes128RoundKeys[(Round - 1) * 16 + 0],
+                mKatAes128RoundKeys[(Round - 1) * 16 + 1],
+                mKatAes128RoundKeys[(Round - 1) * 16 + 2],
+                mKatAes128RoundKeys[(Round - 1) * 16 + 3]);
+      return;
+    }
+    CopyMem (Key, Next, sizeof (Key));
+    //
+    // Xtime on the round constant: 1,2,4,8,10,20,40,80,1B,36.
+    //
+    Rcon = (UINT8)(((Rcon & 0x80) != 0) ? ((Rcon << 1) ^ 0x1B)
+                                        : (Rcon << 1));
+  }
+  KAT_PASS (AESKEYGENASSIST_EXPAND);
+}
+
+//
+// v56 (audit C-1/C-2): the operand of `IN/OUT imm8` (E4..E7) and of `INT n`
+// (CD) is the byte AFTER the opcode.  Feed the exact encodings (including a
+// prefix run) through the same pure offset function the two handlers use; the
+// old code used offset 0 and these assertions would have failed.
+//
+STATIC
+VOID
+KatVm86Imm8OperandOffset (
+  VOID
+  )
+{
+  STATIC CONST UINT8  PortForms[] = { 0xE4, 0xE5, 0xE6, 0xE7 };
+  STATIC CONST UINT8  OtherForms[] = { 0xEC, 0xED, 0xEE, 0xEF, 0xCC, 0xCE,
+                                       0x9C, 0xCF, 0xF4, 0x6C, 0x6F };
+  UINTN  i;
+
+  for (i = 0; i < ARRAY_SIZE (PortForms); i++) {
+    if (Vm86Imm8OperandOffset (PortForms[i]) != 1) {
+      KAT_FAIL (VM86_IMM8_OPERAND_OFFSET,
+                "opcode 0x%02x offset %lu, expected 1", (UINT32)PortForms[i],
+                (UINT64)Vm86Imm8OperandOffset (PortForms[i]));
+      return;
+    }
+  }
+  if (Vm86Imm8OperandOffset (0xCD) != 1) {
+    KAT_FAIL (VM86_IMM8_OPERAND_OFFSET, "%a",
+              "INT n (0xCD) offset must be 1 (the vector byte)");
+    return;
+  }
+  for (i = 0; i < ARRAY_SIZE (OtherForms); i++) {
+    if (Vm86Imm8OperandOffset (OtherForms[i]) != 0) {
+      KAT_FAIL (VM86_IMM8_OPERAND_OFFSET,
+                "opcode 0x%02x must not take an imm8 operand", 
+                (UINT32)OtherForms[i]);
+      return;
+    }
+  }
+
+  //
+  // Exact byte sequences: with the opcode at index 0 (after any prefixes), the
+  // port/vector must be the immediate, never the opcode.
+  //
+  {
+    STATIC CONST struct {
+      UINT8  Opcode;
+      UINT8  Imm;
+    } Cases[] = {
+      { 0xE6, 0x70 },   // out 0x70, al  (CMOS index)
+      { 0xE4, 0x60 },   // in  al, 0x60  (KBC data)
+      { 0xE7, 0x80 },   // out 0x80, ax  (POST)
+      { 0xE5, 0x64 },   // in  ax, 0x64  (KBC command)
+      { 0xCD, 0x10 },   // int 0x10      (VGA BIOS)
+      { 0xCD, 0x13 },   // int 0x13      (disk BIOS)
+    };
+
+    for (i = 0; i < ARRAY_SIZE (Cases); i++) {
+      UINT8  Bytes[2];
+      UINTN  Off = Vm86Imm8OperandOffset (Cases[i].Opcode);
+
+      Bytes[0] = Cases[i].Opcode;
+      Bytes[1] = Cases[i].Imm;
+      if (Bytes[Off] != Cases[i].Imm) {
+        KAT_FAIL (VM86_IMM8_OPERAND_OFFSET,
+                  "%02x %02x decoded operand 0x%02x, expected the immediate "
+                  "0x%02x (offset 0 reads the opcode)",
+                  (UINT32)Bytes[0], (UINT32)Bytes[1], (UINT32)Bytes[Off],
+                  (UINT32)Cases[i].Imm);
+        return;
+      }
+    }
+  }
+
+  KAT_PASS (VM86_IMM8_OPERAND_OFFSET);
+}
+
+//
+// v56 (audit "CR4/VMXE"): every launch path builds VMCS_CR4_READ_SHADOW with
+// VmxGuestCr4Shadow.  Pin the two architectural rules in one place: VMXE never
+// appears (it is hypervisor state forced into the real CR4 by CR4_FIXED0), and
+// a guest OSXSAVE request survives in the shadow (the real field cannot hold it
+// on this host).
+//
+STATIC
+VOID
+KatCr4ReadShadowVmxe (
+  VOID
+  )
+{
+  UINT64  V;
+
+  //
+  // The S3 wake guest's shape: Cr4Fixed0 | PAE | VME, i.e. VMXE set.
+  //
+  V = VmxGuestCr4Shadow (CR4_VMXE | BIT5 | BIT0, 0);
+  if ((V & (UINT64)CR4_VMXE) != 0) {
+    KAT_FAIL (CR4_READ_SHADOW_VMXE,
+              "VMXE leaked into the CR4 read shadow (0x%lx) - the guest must "
+              "never see that VMX is enabled", V);
+    return;
+  }
+  if ((V & (UINT64)(BIT5 | BIT0)) != (UINT64)(BIT5 | BIT0)) {
+    KAT_FAIL (CR4_READ_SHADOW_VMXE,
+              "PAE/VME lost from the CR4 shadow (0x%lx)", V);
+    return;
+  }
+
+  //
+  // A guest that requested OSXSAVE must read it back; the real CR4's VMXE (and
+  // a stray host OSXSAVE) must not survive.
+  //
+  V = VmxGuestCr4Shadow (CR4_VMXE | CR4_OSXSAVE, CR4_OSXSAVE);
+  if (((V & (UINT64)CR4_VMXE) != 0) ||
+      ((V & (UINT64)CR4_OSXSAVE) == 0)) {
+    KAT_FAIL (CR4_READ_SHADOW_VMXE,
+              "OSXSAVE request: shadow 0x%lx (VMXE must be 0, OSXSAVE 1)", V);
+    return;
+  }
+  V = VmxGuestCr4Shadow (CR4_VMXE | CR4_OSXSAVE, 0);
+  if (((V & (UINT64)CR4_VMXE) != 0) || ((V & (UINT64)CR4_OSXSAVE) != 0)) {
+    KAT_FAIL (CR4_READ_SHADOW_VMXE,
+              "no OSXSAVE request: shadow 0x%lx must have neither VMXE nor "
+              "OSXSAVE", V);
+    return;
+  }
+
+  KAT_PASS (CR4_READ_SHADOW_VMXE);
+}
+
+//
+// v56 (audit H-3): the VM86 SIPI launch must refuse unless #GP interception is
+// armed.  With the bitmap bit clear every VM86 privileged opcode vectors to the
+// host's fatal #GP sink and the AP dies in VMX root.
+//
+STATIC
+VOID
+KatSipiVm86GpIntercept (
+  VOID
+  )
+{
+  if (!SipiVm86GpInterceptArmed (EXCEPTION_BITMAP_GP)) {
+    KAT_FAIL (SIPI_VM86_GP_INTERCEPT, "%a",
+              "a bitmap with the #GP bit was rejected");
+    return;
+  }
+  if (!SipiVm86GpInterceptArmed (0xFFFFFFFFu)) {
+    KAT_FAIL (SIPI_VM86_GP_INTERCEPT, "%a",
+              "an all-ones bitmap was rejected");
+    return;
+  }
+  if (SipiVm86GpInterceptArmed (0)) {
+    KAT_FAIL (SIPI_VM86_GP_INTERCEPT,
+              "%a", "a bitmap without #GP was accepted - a VM86 AP would die "
+              "in VMX root");
+    return;
+  }
+  if (SipiVm86GpInterceptArmed ((UINTN)~(UINTN)EXCEPTION_BITMAP_GP & 0xFFFF)) {
+    KAT_FAIL (SIPI_VM86_GP_INTERCEPT, "%a",
+              "a 16-bit bitmap without the #GP bit was accepted");
+    return;
+  }
+  KAT_PASS (SIPI_VM86_GP_INTERCEPT);
 }
 
 //
@@ -7840,6 +8201,16 @@ EmulatorKAT (
   KatStringIoIndexStore ();
   KatS3WakePdptBelow4G ();
   KatXgetbvCpl ();
+
+  //
+  // v56 audit additions: C-3 (AES-128 expansion through the real instruction),
+  // C-1/C-2 (VM86 imm8 operand offset), the four launch paths' CR4 read shadow
+  // (audit-3 F-1/H-5) and the VM86 SIPI #GP-interception invariant (H-3).
+  //
+  KatAeskeygenassistExpand ();
+  KatVm86Imm8OperandOffset ();
+  KatCr4ReadShadowVmxe ();
+  KatSipiVm86GpIntercept ();
 
   DEBUG ((DEBUG_INFO,
           "[KAT] === Summary: %d passed, %d failed ===\n",

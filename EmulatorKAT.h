@@ -26,7 +26,7 @@
 // carry-lane PCLMULQDQ KATs below fill the gap, so the macro and the enum now
 // agree at 53 ids; EmulatorKAT.c carries a STATIC_ASSERT that keeps them from
 // drifting again.
-#define EMULATOR_KAT_COUNT 59
+#define EMULATOR_KAT_COUNT 63
 
 // Each entry: { name, insn_len, insn_bytes, setup_c, verify_desc }
 typedef struct {
@@ -124,6 +124,17 @@ typedef enum {
   EmuKat_STRING_IO_INDEX_WRAP = 56,
   EmuKat_SIPI_VECTOR_RANGE = 57,
   EmuKat_DIAG_RESET_SEMANTICS = 58,
+  //
+  // v56 audit: C-1/C-2 operand offset, C-3 AESKEYGENASSIST lanes (end-to-end
+  // FIPS-197 expansion), the four launch paths' CR4 read shadow, and the VM86
+  // SIPI #GP-interception invariant.  (The fetch-cache CR3 key the audit
+  // flagged as L-3 is already pinned by GUESTMEM_PAE_CR3 - and the claim itself
+  // is wrong: 0xFFFFFFFFF is a 36-bit mask, so it keeps bits 11:0.)
+  //
+  EmuKat_AESKEYGENASSIST_EXPAND = 59,
+  EmuKat_VM86_IMM8_OPERAND_OFFSET = 60,
+  EmuKat_CR4_READ_SHADOW_VMXE = 61,
+  EmuKat_SIPI_VM86_GP_INTERCEPT = 62,
 } EMULATOR_KAT_ID;
 
 // Instruction byte streams (one per KAT).

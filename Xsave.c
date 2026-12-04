@@ -544,19 +544,28 @@ XsaveHandleXsetbvExit (
 // Returns EFI_SUCCESS or EFI_DEVICE_ERROR.
 //
 /**
-  v53 (audit F-13): architectural validity of XGETBV.  CPL must be 0 and, on
-  this driver (which implements only XCR0), ECX must be 0.  Returns
-  EFI_DEVICE_ERROR when the guest would have taken #GP(0).
+  v53 (audit F-13) / v56 (audit H-1): architectural validity of XGETBV.
+
+  XGETBV is NOT a ring-0 instruction.  The SDM's #GP list for XGETBV is
+  "if an invalid XCR is specified in ECX (includes ECX = 1 if
+  CPUID.(EAX=0DH,ECX=1):EAX.XG1[bit 2] = 0)" - it has no CPL condition, and
+  ring-3 XGETBV(0) is how glibc/OpenSSL probe AVX.  The v53 F-13 "fix"
+  imported XSETBV's "#GP if CPL != 0" rule into this function and made every
+  ring-3 XGETBV a spurious #GP (a Linux user process dies).  The CPL check
+  belongs to XSETBV only (XsaveXsetbvCore keeps it).  This function therefore
+  validates the selector and nothing else; the boot KAT runs the real
+  instruction at CPL 3 to keep the mistake from coming back.
+
+  @param[in] Selector  ECX (the XCR index).
+
+  @retval EFI_SUCCESS        XGETBV(Selector) would succeed.
+  @retval EFI_DEVICE_ERROR   it would take #GP(0).
 **/
 EFI_STATUS
 XsaveXgetbvAllowed (
-  IN UINT64  Cpl,
   IN UINT32  Selector
   )
 {
-  if (Cpl != 0) {
-    return EFI_DEVICE_ERROR;     // ring-3 XGETBV is #GP(0)
-  }
   if (Selector != 0) {
     return EFI_DEVICE_ERROR;     // XSS (ECX=1) is not advertised; others absent
   }
@@ -587,14 +596,12 @@ XsaveXgetbv (
   }
 
   //
-  // v53 (audit F-13): XGETBV is a ring-0 instruction too.  The SDM #GP(0)
-  // list starts with "if the current privilege level is not 0" - the same
-  // rule XsaveXsetbvCore has enforced since V26-2.  The #UD intercept fires
-  // at every CPL, so without this a ring-3 guest could read the synthetic
-  // XCR0 instead of taking the architectural #GP.  VM86 counts as CPL 3.
+  // v53 (audit F-13): the wrong-CPL claim is gone - see XsaveXgetbvAllowed.
+  // XGETBV is legal at every CPL; the #UD intercept fires at every CPL and
+  // only ECX selects the register.
   //
   Selector = X86GetGpr32 (REG_RCX);
-  Status   = XsaveXgetbvAllowed ((UINT64)EmulatorGuestCpl (), Selector);
+  Status   = XsaveXgetbvAllowed (Selector);
   if (EFI_ERROR (Status)) {
     return Status;
   }

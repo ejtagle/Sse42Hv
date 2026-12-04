@@ -412,59 +412,78 @@ EmuAes (
 
     case 4: {
       //
-      // AESKEYGENASSIST: take words 1 and 3 of the input (bytes 4..7
-      // and 12..15), apply SubWord then RotWord, XOR the Rcon byte
-      // into word 0 of each half.  The imm8 selects the round constant.
-      // Output layout matches the silicon's documented behaviour.
+      // AESKEYGENASSIST: all FOUR destination lanes are defined.  SDM Vol. 2A
+      // (AESKEYGENASSIST Operation):
+      //
+      //   X1[31:0]     := SRC[63:32]
+      //   X3[31:0]     := SRC[127:96]
+      //   RCON[31:0]   := ZeroExtend(imm8[7:0])
+      //   DEST[31:0]   := SubWord(X1)
+      //   DEST[63:32]  := RotWord(SubWord(X1)) XOR RCON
+      //   DEST[95:64]  := SubWord(X3)
+      //   DEST[127:96] := RotWord(SubWord(X3)) XOR RCON
+      //
+      // v56 (audit C-3): the code used to write zero to lanes 0 and 2 and
+      // SubWord(X1) without RotWord/RCON to lane 1 - and its comment quoted a
+      // pseudocode with zero lanes that does not exist in the SDM.  Both
+      // in-tree KATs had been generated from that implementation, so they
+      // passed while any guest AES key expansion through this instruction
+      // produced wrong round keys.  The expectations are now derived from
+      // FIPS-197 Appendix A.1 (the published key schedule) and the SDM lanes,
+      // independently of this code; both KATs below and the reference AES-128
+      // expansion KAT (KAT_AESKEYGENASSIST_EXPAND) pin it.
+      //
+      // SubWord applies the S-box to each byte; RotWord rotates the 32-bit
+      // word left by 8 bits, i.e. in register byte order [a b c d] -> [b c d a]
+      // (this is the direction FIPS-197's RotWord(09 cf 4f 3c) = cf 4f 3c 09
+      // has in the little-endian lane the instruction operates on - cross-
+      // checked by expanding the FIPS-197 key and comparing the round keys).
       //
       UINT8   Rcon;
       UINT8   W1[4];
       UINT8   W3[4];
       UINT8   Sw1[4];
       UINT8   Sw3[4];
+      UINT8   Rw1[4];
       UINT8   Rw3[4];
       UINT8   Out[16];
       UINTN   i;
 
       Rcon = (UINT8)In->Imm;
 
-      CopyMem (W1, &State[4], 4);
-      CopyMem (W3, &State[12], 4);
+      //
+      // The SOURCE of the instruction is xmm2/m128 (In->Rm, loaded into
+      // RoundKey above), NOT the destination.  v56 (audit C-3): the previous
+      // code read State (xmm1, the destination's old value) here; because the
+      // in-tree KATs loaded their input into the destination, that read the
+      // same register and the bug was invisible.  An independent FIPS-197
+      // expansion KAT (source in xmm1, result in xmm0) exposed it.
+      //
+      CopyMem (W1, &RoundKey[4], 4);
+      CopyMem (W3, &RoundKey[12], 4);
 
       for (i = 0; i < 4; i++) {
         Sw1[i] = mAesSbox[W1[i]];
         Sw3[i] = mAesSbox[W3[i]];
       }
       //
-      // RotWord: [a b c d] -> [b c d a]
-      // Only X3 (the high word) needs RotWord per SDM; X1 is written as
-      // SubWord without rotation.
+      // RotWord: [a b c d] -> [b c d a] in register byte order.
       //
+      Rw1[0] = Sw1[1]; Rw1[1] = Sw1[2]; Rw1[2] = Sw1[3]; Rw1[3] = Sw1[0];
       Rw3[0] = Sw3[1]; Rw3[1] = Sw3[2]; Rw3[2] = Sw3[3]; Rw3[3] = Sw3[0];
 
-      //
-      // Per Intel SDM Vol 2B AESKEYGENASSIST pseudocode:
-      //   DEST[31:0]   := 0
-      //   DEST[63:32]  := SubWord(SRC[63:32])           = SubBytes(X1)
-      //   DEST[95:64]  := 0
-      //   DEST[127:96] := RotWord(SubWord(SRC[127:96])) XOR (Rcon,0,0,0)
-      // The earlier code wrote (Rw1^Rcon, Sw1, Rw3^Rcon, Sw3) which is
-      // wrong on two counts: the W1 lane should NOT be rotated, and
-      // there should be ZERO lanes at positions 0 and 2.  Corrected
-      // here.  Caught by KAT AESKEYGENASSIST_rcon01 (EmulatorKAT.c).
-      //
-      Out[0]  = 0;
-      Out[1]  = 0;
-      Out[2]  = 0;
-      Out[3]  = 0;
-      Out[4]  = Sw1[0];
-      Out[5]  = Sw1[1];
-      Out[6]  = Sw1[2];
-      Out[7]  = Sw1[3];
-      Out[8]  = 0;
-      Out[9]  = 0;
-      Out[10] = 0;
-      Out[11] = 0;
+      Out[0]  = Sw1[0];
+      Out[1]  = Sw1[1];
+      Out[2]  = Sw1[2];
+      Out[3]  = Sw1[3];
+      Out[4]  = Rw1[0] ^ Rcon;
+      Out[5]  = Rw1[1];
+      Out[6]  = Rw1[2];
+      Out[7]  = Rw1[3];
+      Out[8]  = Sw3[0];
+      Out[9]  = Sw3[1];
+      Out[10] = Sw3[2];
+      Out[11] = Sw3[3];
       Out[12] = Rw3[0] ^ Rcon;
       Out[13] = Rw3[1];
       Out[14] = Rw3[2];
@@ -1308,7 +1327,13 @@ EmuMovbe (
   // REX.W is tested first on purpose: 66 REX.W is a 64-bit operand.
   //
   if (In->Mod == 3) {
-    return EFI_DEVICE_ERROR;
+    //
+    // v56 (audit L-4): MOVBE has no register-to-register form.  Mod = 3 is an
+    // unassigned encoding, i.e. #UD - not #GP.  EFI_UNSUPPORTED is "not one of
+    // my opcodes", which the dispatcher turns into #UD; EFI_DEVICE_ERROR would
+    // have injected #GP(0) instead.
+    //
+    return EFI_UNSUPPORTED;
   }
   if (In->Rex & REX_W) {
     Width = 8;
@@ -1481,13 +1506,23 @@ STATIC CONST UINT8  mFips197Cipher[16] = {
 };
 
 //
-// AESKEYGENASSIST(2b7e1516...09cf4f3c, imm8=1), derived from the FIPS-197
-// Appendix A.1 key: SubWord(w1) in lane 1 and RotWord(SubWord(w3))^rcon in
-// lane 3, with the two zero lanes the SDM pseudocode specifies.
+// AESKEYGENASSIST(2b7e1516...09cf4f3c, imm8=1), derived INDEPENDENTLY from the
+// FIPS-197 Appendix A.1 key schedule - not from the emulator's output:
+//
+//   X1 = bytes 4..7   = 28 ae d2 a6 -> SubWord = 34 e4 b5 24
+//   X3 = bytes 12..15 = 09 cf 4f 3c -> SubWord = 01 8a 84 eb
+//   lane 0 = SubWord(X1)                    = 34 e4 b5 24
+//   lane 1 = RotWord(SubWord(X1)) ^ RCON    = e5 b5 24 34   (e4 b5 24 34 ^ 01)
+//   lane 2 = SubWord(X3)                    = 01 8a 84 eb
+//   lane 3 = RotWord(SubWord(X3)) ^ RCON    = 8b 84 eb 01   (8a 84 eb 01 ^ 01)
+//
+// Cross-check: lane 3 is exactly g(w3)=8b84eb01 from the FIPS-197 expansion, and
+// running this instruction through the standard AES-128 key schedule reproduces
+// the published w4..w43 round keys (KAT_AESKEYGENASSIST_EXPAND).
 //
 STATIC CONST UINT8  mAesKeygenFips[16] = {
-  0x00,0x00,0x00,0x00,0x34,0xE4,0xB5,0x24,
-  0x00,0x00,0x00,0x00,0x8B,0x84,0xEB,0x01,
+  0x34,0xE4,0xB5,0x24,0xE5,0xB5,0x24,0x34,
+  0x01,0x8A,0x84,0xEB,0x8B,0x84,0xEB,0x01,
 };
 
 STATIC CONST UINT8  mAesKeygenInput[16] = {
@@ -1687,9 +1722,13 @@ EmuCryptoKnownAnswerTest (
 
   //
   // AESKEYGENASSIST against the same published key schedule (Appendix A.1):
-  // the instruction's lane-1/lane-3 output for rcon=1.
+  // the instruction's four lanes for rcon=1.  The SOURCE is xmm2/m128, so the
+  // key goes into xmm1; the destination (xmm0) is poisoned with 0xFF to prove
+  // the emulator reads the source and not the destination's old value.
   //
-  X86SetXmm (0, mAesKeygenInput);
+  SetMem (State, sizeof (State), 0xFF);
+  X86SetXmm (0, State);
+  X86SetXmm (1, mAesKeygenInput);
   Status = AesKatOp (4, 0xDF, 1);
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL AESKEYGENASSIST_FIPS197 status=%r\n", Status));

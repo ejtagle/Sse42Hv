@@ -275,6 +275,19 @@ Vm86GuestWindowOk (
   );
 
 //
+// v56 (audit C-1/C-2): offset of the imm8 operand that follows an opcode.
+// `IN/OUT imm8` (E4..E7) and `INT n` (CD) encode their port / vector in the
+// byte AFTER the opcode; the v52 checked fetch anchored Ea at 0, so it read the
+// opcode itself (port 0xE4..0xE7, IVT 0xCD).  Pure; pinned by the boot KAT
+// with the exact encodings.
+//
+UINTN
+EFIAPI
+Vm86Imm8OperandOffset (
+  IN UINT8  Opcode
+  );
+
+//
 // v52 (audit H-1): legacy-prefix decoder.  Operand size must come from a 0x66
 // anywhere in the prefix run - including after a segment override - not from
 // the instruction's first byte.  Pure; pinned by the boot KAT.

@@ -1644,13 +1644,23 @@ VmxHostSyncRuntimeMetadata (
            &gVmxHostGdtr, sizeof (gVmxHostGdtr));
   CopyMem ((VOID *)VmxHostGetRelocatedSymbol ((UINTN)&gVmxHostIdtr),
            &gVmxHostIdtr, sizeof (gVmxHostIdtr));
-  InterlockedExchange32 (&mHostArenaLock, 0);
+  //
+  // v56 (audit L-5): publish the copy's unlocked arena lock while the ORIGINAL
+  // lock is still held.  The old order released the original lock first and
+  // only then forced the copy's lock to 0; an allocation on this CPU between
+  // the two bumped the original NextOff without publishing it, so a later
+  // copy-side sub-allocation could hand out already-owned pages.  Holding the
+  // original lock across the copy-lock write closes that window (a copy-side
+  // allocator cannot start until the copy's lock is observed unlocked).
+  //
   {
     UINT32  Unlocked;
+
     Unlocked = 0;
     CopyMem ((VOID *)VmxHostGetRelocatedSymbol ((UINTN)&mHostArenaLock),
              &Unlocked, sizeof (Unlocked));
   }
+  InterlockedExchange32 (&mHostArenaLock, 0);
 #undef SYNC_RELOCATED_SCALAR
 }
 

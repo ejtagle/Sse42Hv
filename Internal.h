@@ -1566,6 +1566,22 @@ VmxGetGuestCr4View (
   );
 
 //
+// v56 (audit "CR4/VMXE"): the single builder for every launch path's
+// VMCS_CR4_READ_SHADOW.  CR4.VMXE is hypervisor state - CR4_FIXED0 forces it
+// into the real field (VMXON requires it), but the guest must never see that
+// VMX is enabled.  OSXSAVE is the opposite case: the guest may request it, the
+// real field cannot carry it on this XSAVE-less host, so the read shadow is the
+// only place it can live.  All four launch sites (boot, park, SIPI/VM86, S3
+// wake) use this function; the boot KAT pins that it can never leave VMXE set.
+//
+UINT64
+EFIAPI
+VmxGuestCr4Shadow (
+  IN UINT64  Cr4Real,
+  IN UINT64  Cr4Requested
+  );
+
+//
 // Build the APIC-ID -> CPU-index table used by VmxGetCurrentCpuIndex.
 // Call once at driver entry, after EFI_MP_SERVICES has been located.
 // Returns the number of logical processors found.  Safe to call with
@@ -1903,14 +1919,15 @@ S3WakePdptUsable (
   );
 
 /**
-  v53 (audit F-13): the architectural validity check of XGETBV (CPL 0 and
-  ECX = 0, the only XCR this driver implements).  Split out so the boot KAT can
-  enumerate it without executing the instruction.  EFI_DEVICE_ERROR means the
-  guest would have taken #GP.
+  v53 (audit F-13) / v56 (audit H-1): the architectural validity check of
+  XGETBV.  XGETBV has NO CPL requirement - the SDM's #GP list is only "invalid
+  XCR in ECX" - so this validates the selector alone (ECX = 0 is the only XCR
+  this driver implements).  Split out so the boot KAT can enumerate it without
+  executing the instruction.  EFI_DEVICE_ERROR means the guest would have
+  taken #GP.
 **/
 EFI_STATUS
 XsaveXgetbvAllowed (
-  IN UINT64  Cpl,
   IN UINT32  Selector
   );
 

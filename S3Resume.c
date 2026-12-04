@@ -7,16 +7,17 @@
   to RAM - is a valuable power feature.  This module makes S3 SAFE
   instead of refused.
 
-  Mechanism (PI S3 boot-script dispatch):
+  Mechanism (PI S3 boot-script dispatch), split into three phases by v42:
 
-    At driver entry S3ResumeInit() registers a DISPATCH entry in the
-    firmware's S3 boot script via EFI_S3_SAVE_STATE_PROTOCOL.  The
-    entry points at the RELOCATED IMAGE COPY's S3VmxReArm() (reserved
-    memory: RAM self-refresh preserves it through S3 and the OS never
-    reclaims it).  During S3 resume, OVMF's standalone boot-script
-    executor (64-bit long mode, dedicated stack, S3Nvs identity page
-    tables) replays the script and calls us BEFORE the wake-vector
-    transfer.  S3VmxReArm() then:
+    At driver entry S3ResumePrepare() records the plan (FADT/DSDT/scan, park
+    slots); before the launch S3ResumeArm() builds the park/VMX state; in guest
+    mode, after the launch, S3ResumeFinish() registers a DISPATCH entry in the
+    firmware's S3 boot script via EFI_S3_SAVE_STATE_PROTOCOL.  The entry points
+    at the RELOCATED IMAGE COPY's S3VmxReArm() (reserved memory: RAM
+    self-refresh preserves it through S3 and the OS never reclaims it).  During
+    S3 resume, OVMF's standalone boot-script executor (64-bit long mode,
+    dedicated stack, S3Nvs identity page tables) replays the script and calls us
+    BEFORE the wake-vector transfer.  S3VmxReArm() then:
 
       1. re-enables VMX on the BSP (IA32_FEATURE_CONTROL is re-locked
          if the S3 reset cleared it, CR4.VMXE, VMXON with the
@@ -67,10 +68,9 @@
 #include "Emulator.h"
 
 //
-// Forward declaration.  S3VmxReArm is defined further down in this
-// file (around line 535), but S3ResumeInit registers it with the
-// firmware's S3 boot-script dispatch table (around line 491) before
-// the compiler has seen its definition.
+// Forward declaration.  S3VmxReArm is defined further down in this file, but
+// the PI-path registration in S3ResumeFinish() references it before the
+// compiler has seen its definition.
 //
 VOID
 S3VmxReArm (
@@ -539,7 +539,7 @@ VmxSetupVmcsParkGuest (
   VMX_WRITE_OR_FAIL (VMCS_CR0_GUEST_HOST_MASK, 0);
   VMX_WRITE_OR_FAIL (VMCS_CR4_GUEST_HOST_MASK, (UINTN)SSE42HV_GUEST_CR4_HOST_MASK);
   VMX_WRITE_OR_FAIL (VMCS_CR0_READ_SHADOW, Cr0);
-  VMX_WRITE_OR_FAIL (VMCS_CR4_READ_SHADOW, (Cr4 & ~(UINT64)CR4_VMXE));
+  VMX_WRITE_OR_FAIL (VMCS_CR4_READ_SHADOW, VmxGuestCr4Shadow (Cr4, 0));
 
   VMX_WRITE_OR_FAIL (VMCS_GUEST_CR0, Cr0);
   VMX_WRITE_OR_FAIL (VMCS_GUEST_CR3, gVmxHostBlock.Pml4Phys);   // host-block identity tables
@@ -984,8 +984,18 @@ Sse42HvApSelfStart (
   // the AP and the launch is imminent, 2 = the bring-up failed and the AP is
   // parked in VMX root.
   //
+  // v56 (audit M-7): TSC-bounded (2 s) as well as iteration-bounded.  The old
+  // loop was 400,000 x 1,000 CpuPause() iterations with no deadline - over a
+  // second on a fast host and effectively unbounded on a preempted one.  The
+  // budget is generous for an AP that also prints its whole VmxInitialize over
+  // the 115200-baud serial line.
+  //
+  Deadline = AsmReadTsc () + 2000 * SSE42HV_TSC_TICKS_PER_MS;
   for (Spin = 0; Spin < 400000; Spin++) {
     if (Ctx->SelfStartPhase != 0) {
+      break;
+    }
+    if ((INT64)(AsmReadTsc () - Deadline) >= 0) {
       break;
     }
     for (i = 0; i < 1000; i++) {
@@ -1358,6 +1368,13 @@ extern UINT8  S3WakeStubFar64[];
 
 STATIC UINTN  mS3WakePage;          ///< physical == virtual (below 1 MiB, identity mapped)
 STATIC UINTN  mS3WakePdpt32;        ///< isolated 32-bit PAE PDPT for the wake guest (F6)
+//
+// v56 (audit H-9): how many times S3WakeChainPrepare() has run, to distinguish
+// the driver-entry attempt (tables may still appear) from the final ReadyToBoot
+// attempt.  File-scope like every other piece of S3 state, instead of a
+// function-local STATIC that was invisible to the rest of the phase machine.
+//
+STATIC UINTN  mS3WakePrepareCalls;
 
 /**
   Build (or rebuild) the contents of the wake page: stub template, GDT, GDTR,
@@ -1630,7 +1647,8 @@ S3WakeChainAllocate (
   silently rewinds that state machine - the class of bug the HandleSipi
   activity-state fallback was papering over.
 
-  So S3ResumeInit publishes exactly the fields it owns, on every CPU:
+  So S3ResumeArm (and S3ResumePrepare for the plan fields) publishes exactly
+  the fields it owns, on every CPU:
     * the S3 arming flags and wake-chain addresses the S3-entry path reads;
     * the APIC ids (the S3-entry park loop targets INIT/SIPI with them);
     * the park slot/VMCS addresses S3BuildParkSlots produced (the AP's own
@@ -1691,7 +1709,6 @@ S3WakeChainPrepare (
   UINT32   Length = 0;
   UINT8    Version = 0;
   UINTN    i;
-  STATIC UINTN  Calls;
 
   if (!gVmxContext[0].S3WakeChain) {
     return;
@@ -1699,12 +1716,12 @@ S3WakeChainPrepare (
   if (gVmxContext[0].S3FacsPhys != 0) {
     return;                                     // already cached (idempotent)
   }
-  Calls++;
+  mS3WakePrepareCalls++;
 
   Fadt = S3FindFadt ();
   if (Fadt == NULL) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] S3 wake: FADT not found (call %lu)\n", (UINT64)Calls));
+            "[Sse42Hv] S3 wake: FADT not found (call %lu)\n", (UINT64)mS3WakePrepareCalls));
     goto NotFound;
   }
   //
@@ -1724,7 +1741,7 @@ S3WakeChainPrepare (
   if (Facs == 0) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] S3 wake: FADT 0x%lx has no FACS pointer (call %lu)\n",
-            (UINT64)(UINTN)Fadt, (UINT64)Calls));
+            (UINT64)(UINTN)Fadt, (UINT64)mS3WakePrepareCalls));
     goto NotFound;
   }
   Length  = *(UINT32 *)(UINTN)(Facs + 0x04);
@@ -1758,7 +1775,7 @@ NotFound:
   // FACS there is nothing to chain to (finding F5), so S3 itself is disarmed
   // again and Sse42HvAcpiApplyS3Policy (called right after) removes \_S3.
   //
-  if (Calls < 2) {
+  if (mS3WakePrepareCalls < 2) {
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] S3 wake: no usable FACS yet - will retry at ReadyToBoot\n"));
     return;
@@ -2012,6 +2029,7 @@ S3ReArmApsForOs (
   UINTN  i;
   UINTN  Parked = 0;
   UINTN  Spin;
+  UINT64 Deadline;
 
   if (ApicBase == 0) {
     return 0;
@@ -2056,11 +2074,22 @@ S3ReArmApsForOs (
     // Poll briefly for the INIT-exit park.  If it succeeded, skip the SIPIs
     // (the interpreter cannot run the 0F-prefixed park stub).
     //
+    // v56 (audit M-7): v48/F-11 made every other root-mode poll TSC-bounded;
+    // these two were left iteration-bounded only.  40M CpuPause() iterations
+    // is a wide, unbounded-in-time window inside VMX root with IF=0.  The
+    // iteration cap stays as the broken-TSC backstop; the deadline is what
+    // bounds the wait in time.
+    //
     if (Flag != NULL) {
+      Deadline = AsmReadTsc () + 5 * SSE42HV_TSC_TICKS_PER_MS;
       for (Spin = 0; Spin < 1000000; Spin++) {
         if (*Flag != 0) {
           break;
         }
+        if ((INT64)(AsmReadTsc () - Deadline) >= 0) {
+          break;
+        }
+        CpuPause ();
       }
       if (*Flag != 0) {
         Parked++;
@@ -2089,6 +2118,12 @@ S3ReArmApsForOs (
     if (Flag == NULL) {
       continue;
     }
+    //
+    // v56 (audit M-7): time-bounded.  100 ms is generous for the AP's stub to
+    // rebuild its VMX environment (VmxInitialize + VMLAUNCH under Bochs), but
+    // it is a deadline, not 40M iterations of an unbounded-in-time loop.
+    //
+    Deadline = AsmReadTsc () + 100 * SSE42HV_TSC_TICKS_PER_MS;
     for (Spin = 0; Spin < 40000000; Spin++) {
       if (*Flag != 0) {
         Parked++;
@@ -2097,8 +2132,12 @@ S3ReArmApsForOs (
         gVmxContext[i].ParkRequested = FALSE;
         break;
       }
+      if ((INT64)(AsmReadTsc () - Deadline) >= 0) {
+        break;
+      }
+      CpuPause ();
     }
-    if (Spin >= 40000000) {
+    if (*Flag == 0) {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] %a: AP%lu (APIC %u) did not park\n",
               Phase, (UINT64)i, gVmxContext[i].ApicId));
@@ -2190,7 +2229,16 @@ VmxSetupWakeVm86Guest (
   // a real-mode -> protected-mode transition instead of "paging is already on".
   //
   VMX_WRITE_OR_FAIL (VMCS_CR0_READ_SHADOW, S3_WAKE_REAL_CR0);
-  VMX_WRITE_OR_FAIL (VMCS_CR4_READ_SHADOW, GuestCr4);
+  //
+  // v56 (audit "CR4/VMXE"): the wake guest is an AP-class launch and must
+  // publish the same CR4 view as the other three: VMXE is hypervisor state and
+  // never visible.  This site used to write GuestCr4 raw - and GuestCr4 is
+  // built with Cr4Fixed0, which contains VMXE on every VT-x part - so the OS's
+  // resume stub read back CR4.VMXE=1.  No OSXSAVE is requested here: the stub
+  // starts in real mode, where the architectural CR4 has it clear, and its
+  // later protected-mode write goes through the CR4-exit handler.
+  //
+  VMX_WRITE_OR_FAIL (VMCS_CR4_READ_SHADOW, VmxGuestCr4Shadow (GuestCr4, 0));
 
   VMX_WRITE_OR_FAIL (VMCS_GUEST_CR0, GuestCr0);
   VMX_WRITE_OR_FAIL (VMCS_GUEST_CR4, GuestCr4);
@@ -2735,8 +2783,8 @@ S3BuildParkVmcs (
   // defined inside VMX operation.  If VMXON has not RUN on this CPU yet the
   // VMPTRLD would raise #UD and kill the boot: return EFI_UNSUPPORTED and let
   // the caller keep S3 disarmed (the caller logs it).  Note this is now checked
-  // at the right time: v42 moved S3ResumeInit after VmxInitialize, so VmxOn is
-  // TRUE whenever this function is reached on the normal path.
+  // at the right time: v42 moved the S3 arming phases after VmxInitialize, so
+  // VmxOn is TRUE whenever this function is reached on the normal path.
   //
   if (!gVmxContext[0].VmxOn) {
     DEBUG ((DEBUG_WARN,
@@ -3413,9 +3461,11 @@ S3VmxReArm (
   //
   // IA32_FEATURE_CONTROL: an S3 CPU reset clears it on some machines
   // (Bochs/QEMU).  If unlocked, lock it with VMX-outside-SMX enabled;
-  // if locked without VMX we cannot re-arm - log and let the resume
-  // continue bare (the machine boots; the OS will #UD on the first
-  // emulated instruction, but halting here would be no better).
+  // if locked without VMX we cannot re-arm.  v53 (audit F-07) made this
+  // fail-CLOSED: S3MarkRearmFailure writes the permanent marker and halts.
+  // (The pre-v53 comment here said "log and let the resume continue bare";
+  // the code has not done that since F-07 - a resumed OS with the
+  // hypervisor's CPUID promises and no hypervisor is a silent split-brain.)
   //
   FeatureCtl = AsmReadMsr64 (MSR_IA32_FEATURE_CONTROL);
   if ((FeatureCtl & 1) == 0) {
@@ -3522,9 +3572,9 @@ S3VmxReArm (
 // ---------------------------------------------------------------------------
 // S3PerformArmedSleep - the entry-side teardown path.  Called from
 // HandleIoInstruction when the guest writes a recognised S3-typed
-// SLP_EN value to PM1a_CNT and S3 is ARMED (S3ResumeInit succeeded
-// at driver entry, registering the boot-script dispatch hook that
-// will re-arm the hypervisor on resume).
+// SLP_EN value to PM1a_CNT and S3 is ARMED (S3ResumeArm succeeded before the
+// launch and, on the PI path, S3ResumeFinish registered the boot-script
+// dispatch hook that will re-arm the hypervisor on resume).
 //
 //   Pm1aPort   FADT PM1a_CNT I/O port
 //   SlpValue   the exact 16-bit value the guest wrote (SLP_TYP | SLP_EN)
@@ -3532,7 +3582,7 @@ S3VmxReArm (
 // Steps (run in VMX root on the BSP, the CPU that took the I/O exit):
 //
 //   1. Park every AP.  The S3 resume path uses the same park stubs that
-//      S3ResumeInit pre-built below 1 MiB; here we re-purpose them on
+//      S3ResumePrepare pre-built below 1 MiB; here we re-purpose them on
 //      the way DOWN - INIT-SIPI-SIPI every AP to its park slot, wait
 //      for the park flag.  This guarantees no AP takes a VM-exit while
 //      we are tearing down the BSP's VMXON region (the race the prior

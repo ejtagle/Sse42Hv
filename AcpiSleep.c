@@ -106,11 +106,10 @@
 #define ACPI_MAX_TABLES         32
 
 //
-// Forward declaration.  Sse42HvAcpiGetSleepPort is defined further down
-// in this file (around line 849), but Sse42HvAcpiPublishToContext
-// (line 508) calls it earlier.  Without this prototype the compiler
-// infers an implicit `int()` declaration, which then conflicts with
-// the real `UINT16(void)` signature at definition time.
+// Forward declaration.  Sse42HvAcpiGetSleepPort is defined further down in
+// this file, but Sse42HvAcpiPublishToContext calls it earlier.  Without this
+// prototype the compiler infers an implicit `int()` declaration, which then
+// conflicts with the real `UINT16(void)` signature at definition time.
 //
 UINT16
 Sse42HvAcpiGetSleepPort (
@@ -1111,6 +1110,32 @@ Sse42HvAcpiApplyS3Policy (
   TotalRenamed       = 0;
   TotalFoundThisPass = 0;
   for (i = 0; i < mTableCount; i++) {
+    //
+    // v56 (audit M-3): this is the ONLY pass that writes to ACPI memory.  The
+    // v42-H comment promised the table was re-validated "immediately before the
+    // rename write", but the re-validation at :955-975 belongs to the
+    // parse-only entry scan (Rename = FALSE); this pass passed the recorded
+    // length straight to the scanner and then wrote `Z` bytes through it.  A
+    // table corrupted between the entry scan and ReadyToBoot (bit flip,
+    // SMM-induced) would have produced writes over a wild length.  Re-establish
+    // the proof here, at the point of use: if the table no longer checks out,
+    // skip it, mark the whole sleep state untrusted (so every SLP_EN write is
+    // refused) and say so.
+    //
+    {
+      UINT32  Relen = Rd32 (mTables[i] + ACPI_HDR_LEN_OFF);
+
+      if (Relen < ACPI_HDR_SIZE || Relen > 0x00100000 ||
+          !TableChecksumOk (mTables[i], Relen)) {
+        mSleepScanTrusted = FALSE;
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] ACPI S3 policy: refusing to patch the recorded "
+                "table at 0x%lx - its length/checksum is no longer valid; the "
+                "sleep state is UNTRUSTED and every SLP_EN write is refused\n",
+                (UINT64)(UINTN)mTables[i]));
+        continue;
+      }
+    }
     ZeroMem (&Scan, sizeof (Scan));
     ScanSleepAml (mTables[i], Rd32 (mTables[i] + ACPI_HDR_LEN_OFF), TRUE, &Scan);
     TotalFoundThisPass += Scan.S3Found;

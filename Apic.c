@@ -19,6 +19,7 @@
 
 #include "Apic.h"
 #include "Internal.h"
+#include "VmxExit.h"
 
 #include <Library/BaseLib.h>
 #include <Library/IoLib.h>
@@ -1124,7 +1125,20 @@ ApicMsrRead (
   // Registers that have no MMIO twin are synthesised from the real APIC.
   //
   if (Msr == 0x802) {                          // x2APIC ID
-    *Value = (UINT64)ApicCpuApicId (ApicCurrentCpu ());
+    //
+    // v56 (audit F-3): fail CLOSED when the caller's CPU cannot be resolved.
+    // ApicCpuApicId() falls back to the executing CPU's CPUID(1) initial APIC
+    // ID - the HOST's identity - which is exactly the disagreement with
+    // MADT/leaf-0xB/MSR-0x802 this module exists to avoid.  A vCPU with no
+    // slot has no architectural x2APIC ID to report; EFI_UNSUPPORTED makes
+    // Msr.c deliver #GP(0) rather than invent one.
+    //
+    UINTN  IdCpu;
+
+    if (!ApicTryCurrentCpu (&IdCpu)) {
+      return EFI_UNSUPPORTED;
+    }
+    *Value = (UINT64)ApicCpuApicId (IdCpu);
     return EFI_SUCCESS;
   }
   if (Msr == 0x803) {                          // x2APIC version
@@ -1137,7 +1151,12 @@ ApicMsrRead (
   //   bits 31:16 = APIC ID >> 4 (cluster), bits 15:0 = 1 << (APIC ID & 0xF).
   //
   if (Msr == 0x80D) {
-    *Value = (UINT64)ApicX2ApicLdr (ApicCpuApicId (ApicCurrentCpu ()));
+    UINTN  LdrCpu;
+
+    if (!ApicTryCurrentCpu (&LdrCpu)) {
+      return EFI_UNSUPPORTED;                  // same fail-closed rule as 0x802
+    }
+    *Value = (UINT64)ApicX2ApicLdr (ApicCpuApicId (LdrCpu));
     return EFI_SUCCESS;
   }
   //
@@ -1327,6 +1346,16 @@ ApicMsrWrite (
     return EFI_SUCCESS;
   }
   MmioWrite32 (Base + Offset, (UINT32)(Value & 0xFFFFFFFFu));
+  //
+  // v56 (audit F-2): the TPR forward is the one register whose value also
+  // lives in CR8 (CR8 = TPR[7:4]).  Keep the shadow here, at the single choke
+  // point, instead of only in Msr.c's caller: ApicSelfTest and any future
+  // caller of ApicMsrWrite(0x808) then cannot leave the guest's CR8 view
+  // behind the APIC's TPR.  Double-updating from Msr.c is idempotent.
+  //
+  if (Msr == 0x808) {
+    VmxUpdateGuestCr8Shadow ((Value >> 4) & 0xF);
+  }
   return EFI_SUCCESS;
 }
 

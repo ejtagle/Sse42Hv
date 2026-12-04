@@ -951,6 +951,34 @@ VmxGetGuestCr4View (
   return (UINT64)Cr4 & ~(UINT64)CR4_VMXE;
 }
 
+/**
+  Build the guest's CR4 read shadow for a launch path.
+
+  v56 (audit "CR4/VMXE"): the four launches used to open-code this mask, and
+  the S3 wake path forgot the VMXE term - so the woken OS read a CR4 that said
+  "VMX enabled outside SMX", hypervisor state the guest must never see.  One
+  function, used by VmxSetupVmcsGuest (boot), VmxSetupVmcsParkGuest (S3 park),
+  SipiSetupVm86Guest (SIPI/VM86) and VmxSetupWakeVm86Guest (S3 wake), and pinned
+  by the CR4_READ_SHADOW_VMXE KAT.
+
+  @param[in] Cr4Real       The real VMCS_GUEST_CR4 value for this launch.
+  @param[in] Cr4Requested  The CR4 the guest/trampoline asked to see; only its
+                           OSXSAVE bit is carried (the real field cannot hold
+                           OSXSAVE on this host, so the shadow is its home).
+
+  @return The value to write to VMCS_CR4_READ_SHADOW.  Never has VMXE set.
+**/
+UINT64
+EFIAPI
+VmxGuestCr4Shadow (
+  IN UINT64  Cr4Real,
+  IN UINT64  Cr4Requested
+  )
+{
+  return (Cr4Real & ~(UINT64)(CR4_VMXE | CR4_OSXSAVE)) |
+         (Cr4Requested & (UINT64)CR4_OSXSAVE);
+}
+
 // ---------------------------------------------------------------------------
 // Configure the host-state area of the VMCS.  When we VM-EXIT the CPU
 // loads these values, so they must point at memory that is valid for
@@ -1241,7 +1269,11 @@ VmxSetupVmcsGuest (
     VmxWrite (VMCS_CR0_GUEST_HOST_MASK, Cr0Mask);
     VmxWrite (VMCS_CR4_GUEST_HOST_MASK, Cr4Mask);
     VmxWrite (VMCS_CR0_READ_SHADOW, Cr0);
-    VmxWrite (VMCS_CR4_READ_SHADOW, Cr4Shadow & ~(UINT64)CR4_VMXE);
+    //
+    // One builder for the guest's CR4 view: VMXE never appears, OSXSAVE comes
+    // from the guest's own request (clear at reset).  See VmxGuestCr4Shadow.
+    //
+    VmxWrite (VMCS_CR4_READ_SHADOW, VmxGuestCr4Shadow (Cr4Shadow, Cr4Shadow));
   }
 
   VmxWrite (VMCS_GUEST_CR0, Cr0);
@@ -2793,6 +2825,26 @@ VmxSetupVmcsControls (
       // refuse.  Nothing is assumed: the readback decides.
       //
       VmxFetchCacheSetUsable ((ReadBack & PROC_INVLPG_EXITING) != 0);
+      //
+      // v56 (audit L-2): CR3-load/store exiting is NOT optional on this
+      // design.  The shadow-paging model installs the deferred CR3 at the
+      // guest's CR0.PG write and keeps the identity tables in place until
+      // then; a guest `mov cr3` that ran natively would replace those tables
+      // with its own (measured triple fault on the SIPI AP).  The control
+      // request was already masked against allowed-1, so a part that refuses
+      // bits 15/16 silently produced a request without them - and the old code
+      // only logged it.  Fail the setup instead: a VMCS without these exits
+      // must never be launched.
+      //
+      if ((ReadBack & (UINTN)(PROC_CR3_LOAD_EXITING | PROC_CR3_STORE_EXITING)) !=
+          (UINTN)(PROC_CR3_LOAD_EXITING | PROC_CR3_STORE_EXITING)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] VMX: procbased ctrls 0x%lx lost CR3-load/store "
+                "exiting (bits 15/16) - refusing the VMCS: a guest `mov cr3` "
+                "would run natively on the PG=0 illusion\n",
+                (UINT64)ReadBack));
+        return EFI_DEVICE_ERROR;
+      }
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] fetch cache: %a (INVLPG exiting %a; CR3 load/store and "
               "CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)\n",

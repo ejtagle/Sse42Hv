@@ -141,7 +141,12 @@ STATIC UINT32  mIpiKicks;
 // define the addresses numerically here.  The values are the canonical
 // Intel-SDM addresses (Vol. 4, "MSR Table").
 //
-//   0x0000004E  IA32_CORE_CAPABILITIES   (Whiskey Lake / Goldmont Plus+)
+//   0x0000004E  (reserved on Intel; some kernels probe it) - see below
+//   0x000000CF  IA32_CORE_CAPABILITIES   (Whiskey Lake / Goldmont Plus+).
+//                                          v56 (audit H-11): this list used to
+//                                          say 0x4E; the SDM address is 0xCF
+//                                          (0xCE is IA32_PLATFORM_INFO), which
+//                                          the #define below already used.
 //   0x000000CD  IA32_FSB_FREQ             (Core 2 - PRESENT, see below)
 //   0x000000CE  IA32_PLATFORM_INFO        (Core 2 / Yonah - PRESENT, see
 //                                          below; also the post-Nehalem
@@ -983,6 +988,10 @@ MsrWriteGuestShadow (
     // instructions run natively; the tracer is the only way to see the mode
     // switch they drive.  No-op unless this CPU is an S3-armed non-BSP that has
     // not been traced yet.
+    //
+    // v56 (audit H-12): both calls below are gated - this arm is compiled only
+    // with SSE42HV_STEP_TRACE, and VmxTraceIllusionStack checks
+    // PcdSse42HvExitDiag itself - so a shipped image pays nothing here.
     //
     VmxStepTraceArmWakeAp (48);
 #endif

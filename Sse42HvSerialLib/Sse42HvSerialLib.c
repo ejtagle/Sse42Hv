@@ -287,9 +287,27 @@ SerialPortInitialize (
   UINT32  Divisor;
   UINT8   Fcr;
 
-  mBase = (UINT16)PcdGet64 (PcdSerialRegisterBase);
-  if (mBase == 0) {
-    mBase = 0x3F8;
+  //
+  // v56 (audit L-6): this library drives a PORT-I/O 16550 (stride 1, IoRead8 /
+  // IoWrite8), so the register base is a 16-bit I/O port.  PcdSerialRegisterBase
+  // is a 64-bit PCD (MMIO UARTs put their base there), and the old
+  // (UINT16)PcdGet64() silently truncated anything above 64 KiB - programming a
+  // totally different port.  Refuse instead: a wrong UART base is worse than
+  // no debug output, and MARK('B') still makes the refusal visible.
+  //
+  {
+    UINT64  Base64 = PcdGet64 (PcdSerialRegisterBase);
+
+    if (Base64 == 0) {
+      Base64 = 0x3F8;
+    }
+    if (Base64 > 0xFFFF) {
+      mBase     = 0;
+      mDisabled = TRUE;
+      MARK ('B');
+      return EFI_UNSUPPORTED;
+    }
+    mBase = (UINT16)Base64;
   }
 
   Baud  = (UINT32)PcdGet32 (PcdSerialBaudRate);

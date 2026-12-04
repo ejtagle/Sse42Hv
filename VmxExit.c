@@ -1692,7 +1692,7 @@ Vm86SpecialPortAccess (
 **/
 STATIC
 UINT32
-Vm86PortRead (
+VmxPortRead (
   IN UINT16  Port,
   IN UINTN   Size
   )
@@ -1717,7 +1717,7 @@ Vm86PortRead (
 
 STATIC
 VOID
-Vm86PortWrite (
+VmxPortWrite (
   IN UINT16  Port,
   IN UINTN   Size,
   IN UINT32  Value
@@ -2003,12 +2003,12 @@ EmulateVm86StringIo (
         }
       }
       if (!Vm86SpecialPortAccess (Port, TRUE, Size, &Value)) {
-        Vm86PortWrite (Port, Size, Value);
+        VmxPortWrite (Port, Size, Value);
       }
     } else {
       Value = 0;
       if (!Vm86SpecialPortAccess (Port, FALSE, Size, &Value)) {
-        Value = Vm86PortRead (Port, Size);
+        Value = VmxPortRead (Port, Size);
       }
       if (!Vm86StringIoMemory (TRUE, Linear, &Value, Size)) {
         return FALSE;
@@ -2249,12 +2249,36 @@ Vm86PopIretFrame (
 //
 // Returns TRUE when the instruction was emulated (RIP/RSP/RFLAGS written).
 //
+//------------------------------------------------------------------------------
+// v56 (audit C-1/C-2): offset of the imm8 operand that follows an opcode.
+//
+// `IN AL/AX, imm8` (E4..E7) and `INT n` (CD) encode their port / vector as the
+// byte AFTER the opcode.  The v52 hardening fetched both through the checked
+// accessor but anchored the effective address on the opcode itself (Ea = 0 from
+// Lin = CS.base + Rip), so it read the opcode byte: every immediate-port I/O was
+// forwarded to port 0xE4..0xE7 and every software interrupt dispatched IVT
+// entry 0xCD.  Keeping the offset in one exported pure function lets the boot
+// KAT pin it with the exact byte sequences, and keeps the two fetch sites from
+// drifting apart again.
+//
+UINTN
+EFIAPI
+Vm86Imm8OperandOffset (
+  IN UINT8  Opcode
+  )
+{
+  if (((Opcode >= 0xE4) && (Opcode <= 0xE7)) || (Opcode == 0xCD)) {
+    return 1;
+  }
+  return 0;
+}
+
 STATIC
 BOOLEAN
 EmulateVm86SoftwareInterrupt (
   IN UINT8    Opcode,
   IN UINTN    Rip,
-  IN UINTN    Lin,
+  IN UINTN    CsBase,
   IN BOOLEAN  OpSize32
   )
 {
@@ -2333,11 +2357,16 @@ EmulateVm86SoftwareInterrupt (
 
     if (Opcode == 0xCD) {
       //
-      // v52 (audit C-1): the imm8 vector byte is guest code; read it through
-      // the checked accessor (Lin is the opcode's linear address, already
-      // inside the CS window, so use it as the segment base for the check).
+      // v56 (audit C-2): the vector is the byte AFTER the opcode.  The v52
+      // hardening anchored the read on the opcode's linear address and passed
+      // Ea = 0, i.e. it fetched 0xCD and dispatched IVT entry 0xCD for every
+      // software interrupt.  Anchor on CS.base and use the architectural
+      // effective address Rip + 1 so the 16-bit segment limit is enforced on
+      // the immediate too.
       //
-      if (!Vm86ReadSeg ((UINT64)Lin, 0, &Vector, 1)) {
+      if (!Vm86ReadSeg ((UINT64)CsBase,
+                        (UINT64)Rip + (UINT64)Vm86Imm8OperandOffset (Opcode),
+                        &Vector, 1)) {
         return FALSE;
       }
       InsnLen = 2;
@@ -2522,7 +2551,6 @@ HandleVm86Privileged (
   UINTN   InsnRip;
   UINTN   PrefixLen;
   UINTN   CsBase;
-  UINTN   Lin;
   UINT8   B0;
   UINT8   B1;
   UINT8   SegPrefix = 0;
@@ -2543,7 +2571,6 @@ HandleVm86Privileged (
       VmxRead (VMCS_GUEST_CS_BASE, &CsBase) != EFI_SUCCESS) {
     return FALSE;
   }
-  Lin = CsBase + Rip;
   //
   // v53 (audit F-12): keep the instruction's original RIP and prefix length.
   // The decode below advances the local Rip to the opcode, but a REP that hits
@@ -2553,7 +2580,7 @@ HandleVm86Privileged (
   InsnRip   = Rip;
   PrefixLen = 0;
   {
-    UINT8  PrefixBytes[6];
+    UINT8  PrefixBytes[15];
     UINTN  Have = 0;
     UINTN  Used;
     UINTN  i;
@@ -2563,6 +2590,14 @@ HandleVm86Privileged (
     // linear address (CS.base + RIP).  Fetch them through the checked
     // accessor and enforce the 16-bit segment limit - a raw host
     // dereference here is the audit's C-1 site 1.
+    //
+    // v56 (audit M-6): the buffer is the architectural maximum instruction
+    // length (15 bytes), not 6.  The SDM allows up to 14 redundant prefixes
+    // plus the opcode, so a legal 7+-prefix run used to leave the opcode
+    // byte outside the buffer and the decoder read a prefix byte as the
+    // opcode - a guest-visible difference on a legal instruction.  A run
+    // that fills all 15 bytes has no opcode inside the instruction at all
+    // (illegal encoding) and is refused below.
     //
     for (i = 0; i < sizeof (PrefixBytes); i++) {
       if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip + i, &PrefixBytes[i], 1)) {
@@ -2575,10 +2610,16 @@ HandleVm86Privileged (
     }
     Used = Vm86DecodePrefixes (PrefixBytes, Have, &SegPrefix, &Addr32,
                                &OpSize32, &RepPrefix);
+    if (Used == sizeof (PrefixBytes)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] VM86: 15-byte prefix run at rip=0x%lx has no opcode "
+              "(illegal encoding) - refusing the instruction\n",
+              (UINT64)InsnRip));
+      return FALSE;
+    }
     if (Used != 0) {
       Rip += Used;
       PrefixLen = Used;
-      Lin  = CsBase + Rip;
     }
   }
   //
@@ -2899,7 +2940,7 @@ HandleVm86Privileged (
     BOOLEAN  Vm86Vme = gVmxContext[VmxExitCpuIndex ()].Vm86Vme;
 
     if (!Vm86Vme || (B0 == 0x9C && OpSize32)) {
-      if (EmulateVm86SoftwareInterrupt (B0, Rip, Lin, OpSize32)) {
+      if (EmulateVm86SoftwareInterrupt (B0, Rip, CsBase, OpSize32)) {
         return TRUE;
       }
     }
@@ -3002,7 +3043,16 @@ HandleVm86Privileged (
         // v52 (audit C-1): the imm8 port byte is guest code at a
         // guest-controlled linear address - read it checked.
         //
-        if (!Vm86ReadSeg ((UINT64)Lin, 0, &PortByte, 1)) {
+        // v56 (audit C-1): the port is the byte AFTER the opcode.  v52
+        // anchored the read at Lin (the opcode's linear address) with Ea = 0,
+        // so `E6 70` forwarded the write to port 0xE6 (the opcode) and the
+        // firmware's intended CMOS/POST/A20/KBC port was silently lost.  Read
+        // at CS.base + Rip + 1: the segment limit then covers the immediate,
+        // exactly as the instruction does.
+        //
+        if (!Vm86ReadSeg ((UINT64)CsBase,
+                          (UINT64)Rip + (UINT64)Vm86Imm8OperandOffset (B0),
+                          &PortByte, 1)) {
           return FALSE;
         }
         Port = PortByte;
@@ -3049,9 +3099,9 @@ HandleVm86Privileged (
 
       if (!Vm86SpecialPortAccess (Port, IoIsOut, IoSize, &Value)) {
         if (IoIsOut) {
-          Vm86PortWrite (Port, IoSize, Value);
+          VmxPortWrite (Port, IoSize, Value);
         } else {
-          Rax = (Rax & ~Mask) | ((UINT64)Vm86PortRead (Port, IoSize) & Mask);
+          Rax = (Rax & ~Mask) | ((UINT64)VmxPortRead (Port, IoSize) & Mask);
           X86SetGpr64 (REG_RAX, Rax);
         }
       } else if (!IoIsOut) {
@@ -6288,7 +6338,7 @@ GuestCanAcceptInterruptEx (
     // With CR4.VME the guest's CLI/STI/POPF/IRET act on VIF (RFLAGS bit 19),
     // not IF (bit 9): an STI in the thunk leaves RFLAGS at 0x20002 - IF=0 -
     // and sets VIF.  Testing IF alone therefore rejected every interrupt for
-    // the whole thunk, which is how the depth-8 ring below filled up and
+    // the whole thunk, which is how the 64-entry ring below filled up and
     // dropped the newest vectors.  IF=1 implies VIF under VME, so accepting
     // either is the architectural test.  VIP (bit 20) means a virtual
     // interrupt is already pending at the V86 monitor, in which case the CPU
@@ -7199,7 +7249,7 @@ HandleExternalInterrupt (
 
   //
   // Not deliverable yet: remember it and ask to be woken when the guest becomes
-  // interruptible.  The queue is a per-CPU depth-8 ring (SSE42HV_INTR_QUEUE_DEPTH);
+  // interruptible.  The queue is a per-CPU 64-entry ring (SSE42HV_INTR_QUEUE_DEPTH);
   // VmxQueueInterrupt coalesces a duplicate vector and, when the ring is full,
   // drops the OLDEST entry (and counts it) instead of the incoming one.
   //
@@ -8340,25 +8390,33 @@ HandleTripleFault (
     // Same bytes straight out of physical memory: the guest's own page tables
     // are exactly what is under suspicion here, so a paging-independent read
     // of the identity-mapped low RAM says whether the code is there at all.
-    // The host runs on its own identity page tables in VMX root, so a physical
-    // address below 4 GiB is a valid host pointer in this rig.
+    //
+    // v56 (audit M-1): this used to raw-dereference the guest-derived linear
+    // address as a host pointer, guarded only by "< 4 GiB".  The host identity
+    // map deliberately leaves device apertures unmapped, so a triple fault
+    // whose CS.base+RIP lands in MMIO turned the diagnostic itself into a
+    // root #PF on the fatal path.  Use the bounded physical accessor, which
+    // returns a status instead of faulting.
     //
     if ((UINT64)CsBase + (UINT64)VmcsRip < 0x100000000ULL) {
-      volatile UINT8  *Phys = (volatile UINT8 *)(UINTN)((UINT64)CsBase + (UINT64)VmcsRip);
       UINT8   Raw[16];
-      UINTN   i;
+      UINT64  RawAddr = (UINT64)CsBase + (UINT64)VmcsRip;
 
-      for (i = 0; i < sizeof (Raw); i++) {
-        Raw[i] = Phys[i];
+      if (!EFI_ERROR (VmxHostReadGuestPhysical (NULL, RawAddr, Raw,
+                                                sizeof (Raw)))) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv]   phys @0x%lx: %02x %02x %02x %02x %02x %02x %02x "
+                "%02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                RawAddr,
+                (UINTN)Raw[0], (UINTN)Raw[1], (UINTN)Raw[2], (UINTN)Raw[3],
+                (UINTN)Raw[4], (UINTN)Raw[5], (UINTN)Raw[6], (UINTN)Raw[7],
+                (UINTN)Raw[8], (UINTN)Raw[9], (UINTN)Raw[10], (UINTN)Raw[11],
+                (UINTN)Raw[12], (UINTN)Raw[13], (UINTN)Raw[14], (UINTN)Raw[15]));
+      } else {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv]   phys @0x%lx: not mapped (read refused, no root "
+                "fault)\n", RawAddr));
       }
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv]   phys @0x%lx: %02x %02x %02x %02x %02x %02x %02x "
-              "%02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-              (UINT64)CsBase + (UINT64)VmcsRip,
-              (UINTN)Raw[0], (UINTN)Raw[1], (UINTN)Raw[2], (UINTN)Raw[3],
-              (UINTN)Raw[4], (UINTN)Raw[5], (UINTN)Raw[6], (UINTN)Raw[7],
-              (UINTN)Raw[8], (UINTN)Raw[9], (UINTN)Raw[10], (UINTN)Raw[11],
-              (UINTN)Raw[12], (UINTN)Raw[13], (UINTN)Raw[14], (UINTN)Raw[15]));
     }
   }
   VmxDumpModeEvents ();
@@ -11952,17 +12010,33 @@ HandleIoInstruction (
   // same direction the guest intended, then advance guest RIP by
   // the instruction length the VMCS reports and resume.
   //
+  // v56 (audit M-2): go through the width-correct helper, exactly as the VM86
+  // path does.  x86 permits an unaligned INW/INL/OUTW/OUTL with a
+  // guest-controlled DX (DX odd), and EDK2's IoLib asserts natural alignment;
+  // PcdDebugPropertyMask keeps ASSERT enabled even in RELEASE, so the old
+  // direct IoRead16/32 here was a guest-triggerable ASSERT - i.e. a dead vCPU
+  // in VMX root.  The helper splits unaligned accesses into byte cycles.
+  //
   if (IsIn) {
     switch (Size) {
-      case 1:  Value8  = IoRead8  (Port); gGuestCurrent->Rax = (gGuestCurrent->Rax & ~0xFFULL)           | (UINT64)Value8;  break;
-      case 2:  Value16 = IoRead16 (Port); gGuestCurrent->Rax = (gGuestCurrent->Rax & ~0xFFFFULL)         | (UINT64)Value16; break;
-      default: Value32 = IoRead32 (Port); gGuestCurrent->Rax = (gGuestCurrent->Rax & ~0xFFFFFFFFULL)     | (UINT64)Value32; break;
+      case 1:
+        Value8 = (UINT8)VmxPortRead (Port, 1);
+        gGuestCurrent->Rax = (gGuestCurrent->Rax & ~0xFFULL) | (UINT64)Value8;
+        break;
+      case 2:
+        Value16 = (UINT16)VmxPortRead (Port, 2);
+        gGuestCurrent->Rax = (gGuestCurrent->Rax & ~0xFFFFULL) | (UINT64)Value16;
+        break;
+      default:
+        Value32 = VmxPortRead (Port, 4);
+        gGuestCurrent->Rax = (gGuestCurrent->Rax & ~0xFFFFFFFFULL) | (UINT64)Value32;
+        break;
     }
   } else {
     switch (Size) {
-      case 1:  IoWrite8  (Port, (UINT8) gGuestCurrent->Rax); break;
-      case 2:  IoWrite16 (Port, (UINT16)gGuestCurrent->Rax); break;
-      default: IoWrite32 (Port, (UINT32)gGuestCurrent->Rax); break;
+      case 1:  VmxPortWrite (Port, 1, (UINT32)gGuestCurrent->Rax); break;
+      case 2:  VmxPortWrite (Port, 2, (UINT32)gGuestCurrent->Rax); break;
+      default: VmxPortWrite (Port, 4, (UINT32)gGuestCurrent->Rax); break;
     }
   }
 
