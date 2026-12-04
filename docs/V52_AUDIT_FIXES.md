@@ -356,9 +356,21 @@ All six: 0 VM-entry failures, 0 triple faults, 0 kernel panics, 0 resets,
 diagnostics for guest behaviour — a guest #UD dump is not a driver exception;
 the Windows prod counts below are the strict ones.)
 
-### Windows (pool `v52h`, shipping prod image, 2 vCPU, both media volatile)
+### Windows (shipping prod image `EE8292…CD46`, 2 vCPU, both media volatile)
 
-*(filled from the v52h run — see below)*
+| tag | media | result |
+|---|---|---|
+| `v52j_shell` | `winpe_m2_pristine.img` `55FD134B…84AD` | exit 0, wall 1500.2 s (budget); `crash_verdict=CLEAN`; 687 frame writes / 123 distinct / 31 stored; last frame is the WinPE prompt `X:\Windows\System32>` after `wpeinit`; media hash before = after = `55FD134B05B36B58EFBD92AEE5C46884C8DD545551E5238DB83AAE0AAB7884AD`; container unchanged |
+| `v52j_kd` | `winpe_m2_kd.img` `DDC70CE8…5F13` | kd_ack probe: kernel base `0xFFFFF801E8800000`, `KiBugCheckData` = 0 read twice, CR4 `0x6E8`; exit 3 is the known wrapper `RESULT.json` OOM (all evidence intact); media before = after |
+| `v52k_kd` | `winpe_m2_kd.img` `DDC70CE8…5F13` | **cpuprobe** (kernel-authoritative): `KeNumberProcessors=2 Group0=2 KeMaximumProcessors=2`; `KeActiveProcessors (KAFFINITY_EX) Count=1 Size=32 bitmap0=0x3`; cpu0/cpu1 PRCB number 0/1, `idleHalt=1`, clkInt 17364/17364; `KiBugCheckData code=0x0`; `VERDICT: installed=2 online_bitmap0=0x3`; exit 3 = same known wrapper OOM, media hash before = after = `DDC70CE8…5F13`, container unchanged |
+
+Windows com2 counts (both arms, 18,560 B each): `0 MSR-UNKNOWN-GP`,
+`0 Deliver NMI`, `0 EXC#`; `0 VM86: rejected`. The Bochs log of the KD arm
+carries 3 `[APIC1] Deliver NMI` lines, identical to the accepted
+v49c/v50/v51 KD arms (com2 count is 0). `NUMBER_OF_PROCESSORS` is not echoed
+on the shell console because the Bochs key injector reads `key_<tag>.txt`
+once at startup (rig limitation, same as v51); the kernel's
+`KeNumberProcessors=2` is the authoritative processor evidence.
 
 ### New KATs (runtime, all PASS in `v52g_kat`)
 
