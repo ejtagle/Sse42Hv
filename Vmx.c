@@ -1128,8 +1128,9 @@ VmxSetupVmcsHost (
   // The host stack: this CPU's slot of the contiguous pool when the pool exists
   // (the fast index path depends on exactly this placement), otherwise the old
   // per-CPU allocation.  This helper is called again when the S3 park VMCS is
-  // built for an AP (S3ResumeInit), and the park VMCS is a clone that must share
-  // the AP's host stack: re-allocating 32 KiB per call exhausted the per-CPU
+  // built for an AP (S3ResumeArm/S3BuildParkSlots), and the park VMCS is a clone
+  // that must share the AP's host stack: re-allocating 32 KiB per call exhausted
+  // the per-CPU
   // arena and made S3 arming fail with "park VMCS setup failed: Out of
   // Resources" on a multi-CPU system.  Computing the slot address is idempotent,
   // so the clone gets the same stack.

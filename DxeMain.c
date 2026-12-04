@@ -2461,11 +2461,11 @@ Sse42HvReadyToBootCallback (
   // armed -> \_S3 KEPT (suspend works, the dispatch hook re-arms the
   // hypervisor during resume); unarmed -> \_S3 REMOVED (the v0.18.0
   // safe fallback).  The armed state is final well before ReadyToBoot
-  // (S3ResumeInit ran at driver entry), and the OS parses ACPI only
-  // after ExitBootServices - still ahead of every consumer.
+  // (S3ResumePrepare/S3ResumeArm ran before the launch), and the OS parses
+  // ACPI only after ExitBootServices - still ahead of every consumer.
   //
   //
-  // S3 wake chain (LEGACY firmware only - a no-op unless S3ResumeInit armed it
+  // S3 wake chain (LEGACY firmware only - a no-op unless the S3 plan armed it
   // because the firmware has no EFI_S3_SAVE_STATE_PROTOCOL).  It caches the FACS
   // address/length/version while gST is still usable and disarms the chain (and
   // therefore S3 itself) if the FACS cannot be found: the SLP_EN trap runs after
@@ -2490,7 +2490,7 @@ Sse42HvReadyToBootCallback (
             "[Sse42Hv] ReadyToBoot: S3 DISARMED - the guest is offered no "
             "suspend state (\\_S3 renamed out of the ACPI tables); a sleep "
             "request therefore cannot resume on bare metal.  Multi-vCPU S3 is "
-            "refused while PcdSse42HvS3TestArm = FALSE (see S3ResumeInit)\n"));
+            "refused while PcdSse42HvS3TestArm = FALSE (see S3ResumeArm)\n"));
   } else {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] ReadyToBoot: S3 ARMED - suspend is offered and the "
@@ -3720,10 +3720,11 @@ Sse42HvDxeEntry (
   //
   // Publish every firmware CPU's initial APIC ID into its VMX context here,
   // before the host image is relocated.  The sender-side SIPI launch needs the
-  // target's APIC ID to kick it with an INIT (Msr.c), and S3ResumeInit - which
-  // used to be the only place that filled these in - is skipped entirely on
-  // firmware without the PI S3 stack (Clover), and can return early for other
-  // reasons.
+  // target's APIC ID to kick it with an INIT (Msr.c), and the old S3ResumeInit -
+  // which used to be the only place that filled these in - is skipped entirely
+  // on firmware without the PI S3 stack (Clover), and can return early for
+  // other reasons.  It no longer exists (v42 split it into Prepare/Arm/Finish),
+  // which is another reason this publication lives here.
   //
   {
     UINTN  Cpu;
