@@ -362,20 +362,22 @@ ReadyToBoot pass logs the disarmed contract with no fail-closed trigger.
 | `v53w_kd` | `winpe_m2_kd.img` `DDC70CE8…5F13` | KD cpuprobe at t=1306.4 s: **`KeNumberProcessors=2 Group0=2 KeMaximumProcessors=2`**, **`KeActiveProcessors (KAFFINITY_EX) Count=1 Size=32 bitmap0=0x3`**, `KiBugCheckData code=0x0` (read twice), cpu0/cpu1 PRCBs number 0/1 `idleHalt=1` with clock interrupts advancing on both, `VERDICT: installed=2 online_bitmap0=0x3`; `kd_ack` status `finished`, 28 packets / 14 acks / 1 continue.  Media hash before = after = `DDC70CE8…5F13`, container unchanged.  The wrapper ended with the known `ConvertTo-Json` `OutOfMemoryException` (exit 1) after writing all evidence — same wrapper defect as v52 (the probe output is complete). |
 | `v53w_shell` | `winpe_m2_pristine.img` `55FD134B…84AD` | exit 0, wall 1500.6 s (budget), `crash_verdict=CLEAN`, media hash before = after = `55FD134B05B36B58EFBD92AEE5C46884C8DD545551E5238DB83AAE0AAB7884AD`, container unchanged; COM2 `0 MSR-UNKNOWN-GP`, `0 Deliver NMI`, `0 EXC#`, `0 VM86: rejected`; its COM2 exit summary (`why=ebs total=84,482`) matches the v52j Windows shell arm to within 88 exits.  The console frame capture blanked after ~530 s (no key input in that arm), so the visible-prompt frame is supplied by the key-fed arm below. |
 
-`v53w_shell2` (same media, 1200 s, no keys) — exit 0, `crash_verdict=CLEAN`,
-media hash before = after = `55FD134B…84AD`, container unchanged; COM2 exit
-summary `why=ebs total=84,472` (same profile as the KD arm to within 10 exits)
-and the same last S3-IO line; frame capture shows the boot-manager splash at
-455 s and a black framebuffer from 484 s to the end.  The guest OS is running
-(the KD arm proves ntoskrnl + both CPUs at 1306 s in the same image), but the
-WinPE **console prompt was not captured** because the display blanked after the
-splash and the Bochs key injector holds `key_<tag>.txt` exclusively, so live
-keystrokes cannot be appended (an `Add-Content` attempt failed with a sharing
-violation; only a file written before `BX_KEYINJECT` is opened can be typed).
-This arm therefore contributes the OS-boot/no-crash/media evidence, not the
-visible prompt; the kernel-authoritative CPU evidence is the `v53w_kd` probe
-above.  The visible-prompt frame from the previous v52 round (same WinPE image,
-prior driver) is `symbols/kd/v52j_shell/last_frame.png`.
+`v53w_shell3` (same media, 900 s, key file raced in before Bochs opened it,
+containing `wpeinit` + `echo NUMBER_OF_PROCESSORS=%NUMBER_OF_PROCESSORS%`) —
+same result: exit 0, `crash_verdict=CLEAN`, media/container unchanged, COM2
+`0 MSR-UNKNOWN-GP / 0 Deliver NMI / 0 EXC#`, EBS summary `total=84,417`;
+frame capture again stops at the boot-manager splash (last changed frame 415 s
+before the end), so the prompt was still not visible.  The pre-open race works
+(the 59-byte file is written before `BX_KEYINJECT` is opened) but bytes typed
+during firmware boot are consumed before the WinPE console reads the keyboard.
+
+**Shell evidence, stated honestly:** the v53 shell arms prove OS handoff and a
+clean, non-crashing boot of the same WinPE image (EBS reached, exit profile and
+COM2 error counts identical to the KD arm), but they do **not** capture the
+visible `X:\Windows\System32>` prompt this round.  The strong Windows evidence
+is kernel-authoritative: `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`,
+`KiBugCheckData=0` from `v53w_kd`.  The visible-prompt frame from the previous
+round (same image, prior driver) is `symbols/kd/v52j_shell/last_frame.png`.
 
 
 ### F-09 byte proof (final image)
