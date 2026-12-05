@@ -245,8 +245,10 @@ it.  A second artifact was built for the legacy BIOS from the same driver and
 the same two rig media:
 
 `out\Sse42Hv_USB_legacy.img` — 639,959,040 B (610.3 MiB), sha256
-`79525CCFF2923D05A81F02136539E0CFF08B89B93512FC63EB391EA191690124`.
-README `out\Sse42Hv_USB_legacy_README.md`.
+`DB86AAB97F8C0DFF8125F9761CC3AB021C695777F805CC79E7B5DE2FFFA52CD1`.
+README `out\Sse42Hv_USB_legacy_README.md`; driver in it
+`62ACD4C66CAAEE3888CCD563D8A90BCD6252F195F9FCE3CD3DD9FA6AA40D0042`
+(563,584 B).
 
 Layout: MBR `boot0af` + two FAT32 (0x0C) partitions, because Clover's BIOS
 chain loads a FILE named `\BOOT` while WinPE owns a DIRECTORY of that name:
@@ -265,14 +267,25 @@ application — exactly the mechanism the Clover rigs use for the Linux containe
 
 Evidence (SeaBIOS + Bochs, the same firmware path as the rigs):
 
-* Clover's own log on the stick says
-  `Loading sse42hvdxe_hw_s3test.efi status=Success`, scans three volumes, and
-  creates `Loader entry created for ...\EFI\microsoft\Boot\bootmgfw.efi`.
-* With the label+Fast config the same image then produces a sustained BIOS
-  INT 13h VM86-thunk storm (CloverEFI Block I/O feeding bootmgfw) and 224,000
-  VM exits in a 200 s run, versus 28,000 exits and a static GUI in the
-  no-label/no-Fast run.  KAT 171/0 in both.
-* WinPE reaching `X:\Windows\System32>` was not observed in Bochs (WinPE boot is
-  ~40 min there); the legacy chain up to bootmgfw loading is proven.
+* **Exact delivered image**, Bochs 3.1 SeaBIOS: Clover's own log on the stick
+  says `Loading sse42hvdxe_hw_hw.efi status=Success`, `label : WINPE`,
+  `Checking volume "WINPE" ... match!`, `Loader entry created for
+  ...\EFI\Microsoft\Boot\bootmgfw.efi`, `Starting ...
+  bootmgfw.efi`, `Loading bootmgfw.efi status=Success`,
+  `start image 'bootmgfw.efi'`.  So BIOS -> boot0af -> boot1f32 -> boot7 ->
+  CloverEFI -> our driver -> WinPE boot manager is proven on the delivered
+  bytes.
+* The 15 s milestone block is visible on screen: the driver now also writes each
+  line straight into the 80x25 VGA text buffer at 0xB8000 (rows 8..14), because
+  CloverEFI loads drivers *before* its own console is initialised - measured:
+  the VGA text dump still showed the SeaBIOS screen and the framebuffer was
+  blank while the driver ran, so `gST->ConOut` alone had no visible surface.
+  The captured text dump during the hold contains all seven lines, including
+  `S3 ARMED`.
+* WinPE reaching `X:\Windows\System32>` was not observed in Bochs (WinPE boots
+  for tens of minutes there).
+* Earlier runs with a serial-enabled build of the same structure gave KAT
+  171/0 (224,000 VM exits in a 200 s run), so the hypervisor is fully alive on
+  this path.
 
 The UEFI image (`Sse42Hv_USB.img`/`.iso`) is kept but is NOT for this board.

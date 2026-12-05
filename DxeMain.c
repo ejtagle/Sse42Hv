@@ -84,6 +84,55 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 // redraws the screen as soon as this driver returns, so without a hold the
 // block would be visible for a fraction of a second.  0 disables it.
 //
+// LEGACY-CLOVER FALLBACK (2026-12-04): on a legacy-BIOS board CloverEFI loads
+// drivers BEFORE its own screen is initialised - measured in Bochs: the
+// framebuffer is still blank and the VGA text dump still shows the SeaBIOS
+// screen while the driver runs, so gST->ConOut output has no visible surface
+// yet.  The same lines are therefore ALSO written straight into the 80x25 VGA
+// text buffer at 0xB8000 (8 rows starting at row 8).  That is the screen the
+// BIOS left up at this point, so the block appears immediately; in a graphics
+// mode the write is harmless (the region is just VGA text memory and is never
+// read back by this driver).
+//
+STATIC UINTN  mVgaTextRow = 8;
+
+/**
+  Write one already-formatted line into the 80x25 VGA text buffer, padded to
+  the full row with spaces, white-on-black.  Printable ASCII only; any other
+  code unit becomes a space.
+**/
+STATIC
+VOID
+Sse42HvVgaTextLine (
+  IN CONST CHAR16  *Text,
+  IN UINTN          Row
+  )
+{
+  volatile UINT16  *Vga;
+  UINTN             Col;
+  BOOLEAN           Done;
+
+  Vga  = (volatile UINT16 *)(UINTN)0xB8000;
+  Done = FALSE;
+
+  for (Col = 0; Col < 80; Col++) {
+    CHAR16  Ch = L' ';
+
+    if (!Done) {
+      Ch = Text[Col];
+      if (Ch == 0) {
+        Done = TRUE;
+      }
+    }
+
+    if ((Ch < 0x20) || (Ch > 0x7E)) {
+      Ch = L' ';
+    }
+
+    Vga[Row * 80 + Col] = (UINT16)(0x0F00u | (UINT8)Ch);
+  }
+}
+
 STATIC
 VOID
 Sse42HvHwConsole (
@@ -98,15 +147,18 @@ Sse42HvHwConsole (
     return;
   }
 
-  if ((gST == NULL) || (gST->ConOut == NULL) || (gST->ConOut->OutputString == NULL)) {
-    return;
-  }
-
   VA_START (Marker, Format);
   UnicodeVSPrint (Line, sizeof (Line), Format, Marker);
   VA_END (Marker);
 
-  gST->ConOut->OutputString (gST->ConOut, Line);
+  if ((gST != NULL) && (gST->ConOut != NULL) && (gST->ConOut->OutputString != NULL)) {
+    gST->ConOut->OutputString (gST->ConOut, Line);
+  }
+
+  if (mVgaTextRow < 8 + 8) {
+    Sse42HvVgaTextLine (Line, mVgaTextRow);
+    mVgaTextRow++;
+  }
 }
 
 /**
