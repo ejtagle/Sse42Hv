@@ -46,6 +46,7 @@
   S3Resume.c
   VmxBench.c
   FetchCache.c
+  Sse42HvPanic.c
 # VMX asm comes in two ABI flavours; a preprocessor guard makes exactly one
 # of them emit code (MS x64 -> VmxAsm_ms.S, SysV AMD64 -> VmxAsm_sysv.S).
 
@@ -105,6 +106,12 @@ gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvSerialLog
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole
+  #
+  # Hardware-profile panic path: the screen is compiled in always and gated by
+  # PcdSse42HvPanicScreen; the platform reset is PCD-gated (default FALSE).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3
 gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot
@@ -134,6 +141,11 @@ gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt
   # Hardware-profile console hold (ms); 0 = no hold (rigs).
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsoleHoldMs
+  #
+  # Test-only: 1 forces HandleTripleFault once after the guest launch (private
+  # panic-proof builds only; every shipped profile keeps 0).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicTest
   #
   # Exit-path benchmark sizing (0 = disabled).  Only read by VmxBench.c, and
   # that file's contents are compiled out unless the DSC passes

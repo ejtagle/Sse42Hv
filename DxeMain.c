@@ -39,6 +39,7 @@
 #include "EmulatorCrypto.h"
 #include "VmxExit.h"
 #include "Sipi.h"
+#include "Sse42HvPanic.h"
 #include "../Sse42HvSerialLib/Sse42HvDebugTransport.h"
 
 //
@@ -95,6 +96,13 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 // read back by this driver).
 //
 STATIC UINTN  mVgaTextRow = 8;
+
+//
+// Progress tick for the hardware profile: one character in the top-right
+// corner per milestone, so a photo shows how far the driver got even if the
+// full block is later overwritten.  Also the POST progress code 0x50 + tick.
+//
+STATIC UINT8  mHwStageTick = 1;
 
 /**
   Write one already-formatted line into the 80x25 VGA text buffer, padded to
@@ -159,6 +167,14 @@ Sse42HvHwConsole (
     Sse42HvVgaTextLine (Line, mVgaTextRow);
     mVgaTextRow++;
   }
+
+  //
+  // Hardware-profile progress tick: updates row 1, the top-right character and
+  // POST 0x50 + tick, and records the stage for the next boot.  Cheap and
+  // bounded; a no-op unless PcdSse42HvHwConsole is TRUE.
+  //
+  Sse42HvPanicStage (mHwStageTick, Line);
+  mHwStageTick++;
 }
 
 /**
@@ -2502,8 +2518,7 @@ Sse42HvReadyToBootCallback (
       if (!gVmxContext[0].VmxOn) {
         mRefuseGuestLaunch = TRUE;
       } else {
-        IoWrite8 (0x80, 0xE7);
-        CpuDeadLoop ();
+        Sse42HvPanicFatalBoot (Sse42HvPanicPathMadtFailClose, 0xE7, 0);
       }
     }
   }
@@ -2581,8 +2596,8 @@ Sse42HvReadyToBootCallback (
                   "[Sse42Hv] FAIL-CLOSED: %lu late MADT CPU(s) could not be "
                   "disabled; the OS would start them on bare metal\n",
                   (UINT64)(Missing - Fixed)));
-          IoWrite8 (0x80, 0xE6);
-          CpuDeadLoop ();
+          Sse42HvPanicFatalBoot (
+            Sse42HvPanicPathMadtFailClose, 0xE6, (UINT32)(Missing - Fixed));
         }
       }
     }
@@ -2647,8 +2662,7 @@ Sse42HvReadyToBootCallback (
     if (!gVmxContext[0].VmxOn) {
       mRefuseGuestLaunch = TRUE;
     } else {
-      IoWrite8 (0x80, 0xE5);
-      CpuDeadLoop ();
+      Sse42HvPanicFatalBoot (Sse42HvPanicPathAcpiFailClose, 0xE5, 0);
     }
   }
 
@@ -3192,8 +3206,7 @@ Sse42HvRefuseOrFailStop (
   // Do not free the relocated image/arena here even when every AP acked: the
   // acked APs halt inside that image with IF=0 and cannot be unwound safely.
   //
-  IoWrite8 (0x80, 0xE3);
-  CpuDeadLoop ();
+  Sse42HvPanicFatalBoot (Sse42HvPanicPathFailClosed, 0xE3, 0);
 }
 
 //
@@ -3302,6 +3315,15 @@ Sse42HvDxeEntry (
   EFI_EVENT                 ReadyToBootEvent;
   EFI_TPL                   OldTpl;
 
+  //
+  // HARDWARE PROFILE, FIRST INSTRUCTION OF THE DRIVER: before the CPU gate,
+  // before any VMX work, before any boot-service call.  If a photograph of the
+  // board shows this banner, our code executed; if it shows only Clover's "7"
+  // (the boot7 stage marker) and then reboots, the driver never got here and
+  // the fault is in Clover, not in the hypervisor.
+  //
+  Sse42HvPanicBanner ();
+
   if (!ShouldRunHere ()) {
     //
     // Hardware profile: the serial log cannot say WHY the driver stayed out of
@@ -3316,6 +3338,14 @@ Sse42HvDxeEntry (
   }
 
   Sse42HvHwConsole (L"Sse42Hv: CPU gate PASS\r\n");
+
+  //
+  // Hardware profile: now that the driver has decided to run, reserve the
+  // previous-run record page, display what the last boot recorded (a warm reset
+  // usually preserves DRAM) and start this boot's record.  Before any VMX work,
+  // so a reset from here on still leaves a breadcrumb.
+  //
+  Sse42HvPanicRecordInit ();
 
   //
   // v42 (audit C): lap-crossing unit test of the debug-ring producer, run on

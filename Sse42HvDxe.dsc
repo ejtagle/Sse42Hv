@@ -111,6 +111,12 @@
   # has been demonstrated (test S3 last).
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsoleHoldMs|0
+
+  #
+  # Panic-path test (FixedAtBuild; 1 forces HandleTripleFault once in a private
+  # panic-proof build, 0 in every shipped profile).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicTest|0
   #
   # FIFO control.  This applied to BaseSerialPortLib16550, which derived its
   # burst size from it: 0x07 meant "FIFO enabled, 16 bytes" and filled a
@@ -243,6 +249,15 @@
   # redraws the screen.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole|FALSE
+
+  #
+  # Hardware-profile panic path (see the DEC).  The screen is ON by default (a
+  # dead machine that says where it died is the point); the platform reset is
+  # OFF by default (a reboot destroys the evidence).  The test switch is a
+  # FixedAtBuild PCD and lives in that section above.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen|TRUE
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE
 
   #
   # S3 wake-vector announce ports (0x4FA..0x4FD).  FALSE in the shipped image

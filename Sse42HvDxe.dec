@@ -202,6 +202,24 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole|FALSE|BOOLEAN|0x00000025
 
+  #
+  # HARDWARE-PROFILE PANIC SCREEN (2026-12-05).  TRUE (default): every fatal
+  # route paints the 80x25 VGA-text panic screen before halting.  FALSE: the
+  # fatal path only latches the POST code and halts (the pre-v57d behaviour, kept
+  # so a future profile can disable the screen deliberately).  The screen is
+  # always compiled in; this PCD only gates the paint.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen|TRUE|BOOLEAN|0x00000027
+
+  #
+  # PANIC PLATFORM RESET (2026-12-05).  FALSE (default): a fatal fault FREEZES
+  # the machine with the panic screen up.  TRUE: after painting, the BSP pulses
+  # the 8042 reset line (port 0x64, 0xFE) exactly as the old triple-fault path
+  # did.  A reboot destroys the only evidence a serial-free board can produce,
+  # so this stays off unless a specific board needs the watchdog/reset.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE|BOOLEAN|0x00000028
+
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
   #
@@ -451,3 +469,12 @@ gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse|FALSE|BOOLEAN|0x00000023
   # the hardware profile sets 15000 (15 s).
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvHwConsoleHoldMs|0|UINT16|0x00000026
+
+  #
+  # PANIC PATH TEST (TEST ONLY, default 0).  1: the next VM exit after the guest
+  # launch calls HandleTripleFault() once and the machine panics on purpose, so
+  # the panic screen and the halt behaviour can be exercised in Bochs.  A
+  # shipped image keeps 0.  Values >1 are reserved for future forced paths.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicTest|0|UINT8|0x00000029
+

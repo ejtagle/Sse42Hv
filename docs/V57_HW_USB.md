@@ -289,3 +289,32 @@ Evidence (SeaBIOS + Bochs, the same firmware path as the rigs):
   this path.
 
 The UEFI image (`Sse42Hv_USB.img`/`.iso`) is kept but is NOT for this board.
+
+## 9. V57d — panic screen, entry banner, and the "7" verdict (2026-12-05)
+
+The v57c image's real-hardware symptom ("a `7`, then reboot") is documented in
+`docs/V57D_PANIC_AND_ENTRY.md`.  The `7` is Clover's boot7 stage marker
+(`CHARACTER_TO_SHOW '7'`, written with BIOS `int 10h` before CloverX64 runs);
+it is not the hypervisor and not a POST code.  The v57c image had no
+driver-entry banner, so the photo could not prove the driver ran.
+
+v57d changes:
+
+* `Sse42HvPanic.c/h`: every fatal route paints an 80x25 text panic screen at
+  `0xB8000` and freezes; the 8042 reset (`0x64, 0xFE`) is gone from
+  `HandleTripleFault`/`HandleMachineCheck` and is PCD-gated
+  (`PcdSse42HvPanicReset`, default FALSE).
+* Driver entry's first instruction paints `Sse42Hv: driver entry` on row 0, a
+  stage line on row 1 and a top-right progress tick; POST `0x50..0x57` are the
+  same ticks.
+* Best-effort previous-run record in a reserved page (shows `record disabled`
+  when no fixed page is free; that is what the Bochs/Clover probe does).
+* PCDs `PcdSse42HvPanicScreen` (TRUE), `PcdSse42HvPanicReset` (FALSE),
+  `PcdSse42HvPanicTest` (0; 1 forces `HandleTripleFault` once in a private
+  build).  `PcdDebugPropertyMask` stays 0x6 in the hardware profile.
+
+Evidence: panic screen forced and captured in Bochs/SeaBIOS
+(`symbols\kd\legacypanic4\vga_legacypanic4.txt`); exact delivered legacy image
+booted with banner + milestones and Clover reaching `bootmgfw.efi`; eight rig
+arms green (KAT 171/0, both S3 WAKE-OK, Clover silent COM2 = 0 B).  Full
+details and hashes in `docs/V57D_PANIC_AND_ENTRY.md`.

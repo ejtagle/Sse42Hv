@@ -29,6 +29,7 @@
 #include "Msr.h"
 #include "Sipi.h"
 #include "Apic.h"
+#include "Sse42HvPanic.h"
 
 //
 // v48 (audit H-01): the AP teardown path restores the pre-VMX RFLAGS; the
@@ -268,6 +269,82 @@ STATIC BOOLEAN  mGuestFaultForced[SSE42HV_MAX_VCPU];
 //
 UINT8  gVmxHaltPost = 0xEE;
 
+//
+// HARDWARE PANIC PATH (2026-12-05).  A tiny always-on exit-reason ring so the
+// panic screen can show the shape that led to a fault, and the one-shot test
+// hook used by PcdSse42HvPanicTest to force HandleTripleFault in a private
+// build.  The ring is one byte + two indexes per exit; it is not a diagnostic
+// feature that can be compiled out, because the panic screen is the only
+// evidence on a board with no serial port.
+//
+STATIC UINT8    mRecentExitReasons[SSE42HV_MAX_VCPU][SSE42HV_PANIC_LAST_EXITS];
+STATIC UINT8    mRecentExitCount[SSE42HV_MAX_VCPU];
+STATIC UINT8    mRecentExitNext[SSE42HV_MAX_VCPU];
+STATIC BOOLEAN  mPanicTestFired;
+
+STATIC
+VOID
+VmxPanicFillFromVmcs (
+  IN OUT SSE42HV_PANIC_INFO  *Info,
+  IN UINT32                  Path,
+  IN UINT8                   PostCode,
+  IN UINT32                  Reason,
+  IN UINT32                  Qualification
+  );
+
+/**
+  Map the POST class (and, for the generic 0xEE, the exit reason) to the panic
+  screen's fatal-path name.  Kept in one place so the screen, the README and the
+  POST table cannot drift apart.
+**/
+STATIC
+UINT32
+VmxPanicPathFromPost (
+  IN UINT8   PostCode,
+  IN UINT32  Reason
+  )
+{
+  switch (PostCode) {
+    case 0xAD:
+      return Sse42HvPanicPathVmResumeFailure;
+    case 0xDE:
+      return Sse42HvPanicPathVmEntryGuestState;
+    case 0xDF:
+      return Sse42HvPanicPathVmEntryMsrLoading;
+    case 0xE1:
+      return Sse42HvPanicPathNoGuestState;
+    case 0xE2:
+      //
+      // 0xE2 is used by both the root-#PF sink (reason 14, the IDT vector) and
+      // the dispatcher's bad-CPU-index sink (reason 1).  The reason argument
+      // distinguishes them; there is no architectural #PF VM-exit reason.
+      //
+      return (Reason == 14) ?
+             Sse42HvPanicPathRootPf : Sse42HvPanicPathBadCpuState;
+    case 0xE3:
+      return Sse42HvPanicPathFailClosed;
+    case 0xE4:
+      return Sse42HvPanicPathS3ParkRefusal;
+    case 0xE5:
+      return Sse42HvPanicPathAcpiFailClose;
+    case 0xE6:
+    case 0xE7:
+      return Sse42HvPanicPathMadtFailClose;
+    case 0xEF:
+      return Sse42HvPanicPathRootGp;
+    default:
+      break;
+  }
+
+  if (Reason == (UINT32)VmxExitReasonTripleFault) {
+    return Sse42HvPanicPathTripleFault;
+  }
+  if (Reason == (UINT32)VmxExitReasonMachineCheck) {
+    return Sse42HvPanicPathMachineCheck;
+  }
+  return Sse42HvPanicPathUnhandledExit;
+}
+
 /**
   Last-resort observability for a fatal halt (V23-2).
 
@@ -276,6 +353,11 @@ UINT8  gVmxHaltPost = 0xEE;
   and emits one always-on, machine-readable line.  Called from the dispatcher's
   single halt tail, so every C-level ExitActionHalt produces exactly one of
   these regardless of which handler returned it.
+
+  Hardware profile: also paints the panic screen before returning to the
+  trampoline's halt loop.  The trailer is still reached (the trampoline calls
+  Sse42HvPanicHalt), so a caller that has already painted (HandleTripleFault)
+  keeps its more detailed screen - the paint is idempotent.
 
   @param[in] PostCode  Failure class latched on port 0x80.
   @param[in] Reason    VM-exit reason (or a synthetic class) for the line.
@@ -289,11 +371,23 @@ VmxFatalSink (
   IN UINT32  Field
   )
 {
+  SSE42HV_PANIC_INFO  Info;
+
   gVmxHaltPost = PostCode;
   IoWrite8 (0x80, PostCode);
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] FATAL-HALT: code=0x%02x reason=%u field=%u (POST 0x80)\n",
           (UINT32)PostCode, Reason, Field));
+
+  VmxPanicFillFromVmcs (
+    &Info,
+    VmxPanicPathFromPost (PostCode, Reason),
+    PostCode,
+    Reason,
+    0
+    );
+  Info.Field = Field;
+  Sse42HvPanicShow (&Info);
 }
 
 /**
@@ -323,14 +417,26 @@ VmxHostPageFaultFatal (
   IN UINT64  Rip
   )
 {
+  SSE42HV_PANIC_INFO  Info;
+
   gVmxHaltPost = 0xE2;
   IoWrite8 (0x80, 0xE2);
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] FATAL: VMX-root #PF at rip=0x%lx cr2=0x%lx - the host "
           "identity map has no page for that address (POST 0xE2, reason 14)\n",
           Rip, Cr2));
-  VmxFatalSink (0xE2, 14, 0);
-  CpuDeadLoop ();
+
+  //
+  // Hardware profile: paint the panic screen directly (this path does not go
+  // through VmxFatalSink - it needs CR2/root-RIP, which the sink does not
+  // receive) and then freeze.  A root #PF is exactly the case where the old
+  // code was a silent `cli; hlt`.
+  //
+  VmxPanicFillFromVmcs (&Info, Sse42HvPanicPathRootPf, 0xE2, 14, 0);
+  Info.RootRip = Rip;
+  Info.Cr2     = Cr2;
+  Sse42HvPanicShow (&Info);
+  Sse42HvPanicHalt (0xE2);
 }
 
 //
@@ -7385,6 +7491,160 @@ STATIC UINTN   mUnknownSlpTypWrites = 0;
 STATIC UINT32  IsIoLogged = 0;
 STATIC UINT32  mTotalExits = 0;
 
+/**
+  Fill the panic-screen state from the live VMCS and this CPU's exit ring.
+
+  Called on the fatal path only.  Every VMREAD is best-effort: a VMCS that is
+  not current (a root fault before VMPTRLD, an AP whose state is gone) simply
+  leaves the field zero and HaveVmcs stays 0, so the screen says "n/a" rather
+  than faulting again.
+
+  @param[out] Info            Zeroed and filled.
+  @param[in]  Path            Panic-path class for the banner.
+  @param[in]  PostCode        POST class being latched.
+  @param[in]  Reason          Exit reason / synthetic class.
+  @param[in]  Qualification   Caller-known qualification, or 0 to read the VMCS.
+**/
+STATIC
+VOID
+VmxPanicFillFromVmcs (
+  IN OUT SSE42HV_PANIC_INFO  *Info,
+  IN UINT32                  Path,
+  IN UINT8                   PostCode,
+  IN UINT32                  Reason,
+  IN UINT32                  Qualification
+  )
+{
+  UINTN                Cpu;
+  UINTN                Value;
+  UINTN                RingIndex;
+  UINT8                Count;
+  UINT8                Start;
+
+  if (Info == NULL) {
+    return;
+  }
+
+  ZeroMem (Info, sizeof (*Info));
+  Info->Path          = Path;
+  Info->PostCode      = PostCode;
+  Info->Reason        = Reason;
+  Info->Qualification = Qualification;
+  Info->CpuIndex      = 0xFF;
+  Info->ApicId        = 0xFF;
+  Info->ExitCount     = mTotalExits;
+
+  Cpu = VmxGetCurrentCpuIndex ();
+  if (Cpu < SSE42HV_MAX_VCPU) {
+    Info->CpuIndex = (UINT32)Cpu;
+    Info->ApicId   = gVmxContext[Cpu].ApicId;
+    Info->IsBsp    = (UINT8)((Cpu == 0) ? 1 : 0);
+    Info->VmxOn    = (UINT8)(gVmxContext[Cpu].VmxOn ? 1 : 0);
+
+    Count = mRecentExitCount[Cpu];
+    if (Count > SSE42HV_PANIC_LAST_EXITS) {
+      Count = SSE42HV_PANIC_LAST_EXITS;
+    }
+    Info->LastExitCount = Count;
+    if (Count != 0) {
+      Start = (UINT8)((mRecentExitNext[Cpu] + SSE42HV_PANIC_LAST_EXITS - Count) %
+                      SSE42HV_PANIC_LAST_EXITS);
+      for (RingIndex = 0; RingIndex < Count; RingIndex++) {
+        Info->LastExitReasons[RingIndex] =
+          mRecentExitReasons[Cpu][(Start + RingIndex) % SSE42HV_PANIC_LAST_EXITS];
+      }
+    }
+  }
+
+  if (gGuestCurrent != NULL) {
+    Info->ShadowRip = (UINT64)gGuestCurrent->OrigRip;
+    Info->GuestRsp  = (UINT64)gGuestCurrent->OrigRsp;
+  }
+
+  if ((Cpu >= SSE42HV_MAX_VCPU) || !gVmxContext[Cpu].VmxOn) {
+    return;
+  }
+
+  Info->HaveVmcs = 1;
+  if (AsmVmread (VMCS_GUEST_RIP, &Value) == 0) {
+    Info->VmcsRip = (UINT64)Value;
+    if (Info->ShadowRip == 0) {
+      Info->ShadowRip = (UINT64)Value;
+    }
+  }
+  if (AsmVmread (VMCS_GUEST_RSP, &Value) == 0) {
+    Info->GuestRsp = (UINT64)Value;
+  }
+  if (AsmVmread (VMCS_GUEST_CR0, &Value) == 0) {
+    Info->GuestCr0 = (UINT64)Value;
+  }
+  if (AsmVmread (VMCS_GUEST_CR3, &Value) == 0) {
+    Info->GuestCr3 = (UINT64)Value;
+  }
+  if (AsmVmread (VMCS_GUEST_CR4, &Value) == 0) {
+    Info->GuestCr4 = (UINT64)Value;
+  }
+  if (AsmVmread (VMCS_GUEST_CS_SELECTOR, &Value) == 0) {
+    Info->CsSel = (UINT16)Value;
+  }
+  if (AsmVmread (VMCS_GUEST_CS_ACCESS_RIGHTS, &Value) == 0) {
+    Info->CsAr = (UINT16)Value;
+  }
+  if (AsmVmread (VMCS_GUEST_ACTIVITY_STATE, &Value) == 0) {
+    Info->Activity = (UINT32)Value;
+  }
+  if (AsmVmread (VMCS_GUEST_IA32_EFER, &Value) == 0) {
+    Info->GuestEfer = (UINT64)Value;
+  } else {
+    Info->GuestEfer = gVmxContext[Cpu].GuestEfer;
+  }
+  if (Qualification == 0) {
+    if (AsmVmread (VMCS_EXIT_QUALIFICATION, &Value) == 0) {
+      Info->Qualification = (UINT32)Value;
+    }
+  }
+  if (AsmVmread (VMCS_RO_INSTR_ERROR, &Value) == 0) {
+    Info->InstrError = (UINT32)Value;
+  }
+}
+
+/**
+  VMX-root #GP / unexpected-exception sink (called from VmxExitAsm.S).
+
+  The interrupted root stack is not trusted after a fault in arbitrary code, so
+  this never returns: it paints the panic screen with the interrupted RIP and
+  the error code, then halts.
+
+  @param[in] Rip        Interrupted root RIP (0 when the stub has no saved RIP).
+  @param[in] ErrorCode  Exception error code, or 0.
+  @param[in] Vector     IDT vector (13 for #GP, 0xFF for the generic sink).
+**/
+VOID
+VmxRootFatalException (
+  IN UINT64  Rip,
+  IN UINT64  ErrorCode,
+  IN UINT32  Vector
+  )
+{
+  SSE42HV_PANIC_INFO  Info;
+
+  if (gSse42HvPanicInProgress != 0) {
+    CpuDeadLoop ();
+  }
+
+  VmxPanicFillFromVmcs (
+    &Info,
+    (Vector == 13) ? Sse42HvPanicPathRootGp : Sse42HvPanicPathRootException,
+    0xEF,
+    Vector,
+    0
+    );
+  Info.RootRip  = Rip;
+  Info.Field    = (UINT32)ErrorCode;
+  Sse42HvPanicShow (&Info);
+  Sse42HvPanicHalt (0xEF);
+}
+
 //
 // V40: the deferred INIT-evidence drain (defined next to HandleInit) is called
 // from the heartbeat below, so it needs a forward declaration.
@@ -7466,6 +7726,26 @@ VmxResumeFailure (
           "[Sse42Hv]   rip=0x%lx rsp=0x%lx rflags=0x%lx cr0=0x%lx cr3=0x%lx "
           "cr4=0x%lx activity=0x%lx\n",
           Rip, Rsp, Rflags, Cr0, Cr3, Cr4, Activity));
+
+  //
+  // Hardware profile: the trampoline calls Sse42HvPanicHalt as soon as this
+  // returns.  Paint now with the values just read, so the screen is not a
+  // generic "trampoline halt" but names VMRESUME and the instruction error.
+  //
+  {
+    SSE42HV_PANIC_INFO  Info;
+
+    VmxPanicFillFromVmcs (&Info, Sse42HvPanicPathVmResumeFailure, 0xAD, 0, 0);
+    Info.VmcsRip   = Rip;
+    Info.GuestRsp  = Rsp;
+    Info.GuestCr0  = Cr0;
+    Info.GuestCr3  = Cr3;
+    Info.GuestCr4  = Cr4;
+    Info.Activity  = (UINT32)Activity;
+    Info.InstrError = (UINT32)InsnErr;
+    Info.Field      = (UINT32)InsnErr;
+    Sse42HvPanicShow (&Info);
+  }
 }
 
 //
@@ -7578,6 +7858,21 @@ VmxExitAccount (
   //
   Total = ++mTotalExits;
   ExitCpu = VmxGetCurrentCpuIndex ();
+
+  //
+  // Hardware panic path: keep the last eight exit reasons per CPU.  Two byte
+  // stores; the panic screen is the only evidence on a board with no serial
+  // port, so this stays unconditional.
+  //
+  if (ExitCpu < SSE42HV_MAX_VCPU) {
+    UINT8  RingSlot = mRecentExitNext[ExitCpu];
+
+    mRecentExitReasons[ExitCpu][RingSlot] = (UINT8)(Basic & 0xFF);
+    mRecentExitNext[ExitCpu] = (UINT8)((RingSlot + 1) % SSE42HV_PANIC_LAST_EXITS);
+    if (mRecentExitCount[ExitCpu] < SSE42HV_PANIC_LAST_EXITS) {
+      mRecentExitCount[ExitCpu]++;
+    }
+  }
 
   //
   // CLOVER runtime-services repair (cheap while disarmed: one load).  DxeCore
@@ -8291,26 +8586,14 @@ HandleHlt (
 /**
   Triple fault (exit reason 2).  The guest has no valid IDT handler for a
   fault and the CPU has shut down - there is nothing to resume.  Report what
-  the guest was doing, then halt: a triple fault is a guest defect, and a
-  silent hang is the worst possible outcome for field diagnosis.
-**/
-STATIC
-VOID
-Sse42HvRequestPlatformReset (
-  VOID
-  )
-{
-  //
-  // Best effort: pulse the 8042 reset line so a fatal guest fault produces a
-  // reproducible reboot instead of a machine that looks dead.  If the platform
-  // ignores it, the caller still halts.
-  //
-  IoWrite8 (0x64, 0xFE);
-  for (UINTN i = 0; i < 100000; i++) {
-    CpuPause ();
-  }
-}
+  the guest was doing, paint the panic screen, then halt.
 
+  HARDWARE-PROFILE CHANGE (2026-12-05): this used to pulse the 8042 reset line
+  (IoWrite8 (0x64, 0xFE)) for the BSP.  Bochs ignores that write, so the rigs
+  stayed green; real hardware honours it, and the machine rebooted with every
+  trace destroyed.  The reset now lives behind PcdSse42HvPanicReset (default
+  FALSE) and is issued by the panic halt loop only after the screen is painted.
+**/
 STATIC
 EXIT_ACTION
 HandleTripleFault (
@@ -8466,21 +8749,34 @@ HandleTripleFault (
   }
 #endif
   DumpGuestStateOnEntryFailure (VmxExitReasonTripleFault);
+
+  //
+  // Paint the panic screen BEFORE the AP/BSP split: every CPU that triple
+  // faults gets a photographable record, and the BSP's screen is the last one
+  // written (the BSP is the CPU whose screen the operator sees).  The paint is
+  // idempotent, so the dispatcher's later VmxFatalSink cannot overwrite it.
+  //
+  {
+    SSE42HV_PANIC_INFO  Info;
+
+    VmxPanicFillFromVmcs (&Info, Sse42HvPanicPathTripleFault, 0xEE,
+                          VmxExitReasonTripleFault, 0);
+    Sse42HvPanicShow (&Info);
+  }
+
   //
   // Contain the fault on an AP: a secondary CPU going down must not reset the
-  // platform.  Reset only for the BSP (the machine cannot continue without it).
-  // A parked AP is a host-thread halt from VMX root; the BSP and the guest keep
-  // running, and the guest's CPU-up path times the AP out.  Without this the
-  // SIPI launch's failure mode was a full reset loop (three boots in one run)
-  // that never reaches /init.
+  // platform.  A parked AP is a host-thread halt from VMX root; the BSP and the
+  // guest keep running, and the guest's CPU-up path times the AP out.  Without
+  // this the SIPI launch's failure mode was a full reset loop (three boots in
+  // one run) that never reaches /init.  With the panic path, the AP freezes on
+  // the screen and the BSP's own screen remains the one on the monitor.
   //
   if (VmxGetCurrentCpuIndex () != 0) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] CPU%lu triple fault contained: AP parked, platform NOT "
             "reset; the BSP keeps running\n", (UINT64)VmxGetCurrentCpuIndex ()));
-    return ExitActionHalt;
   }
-  Sse42HvRequestPlatformReset ();
   return ExitActionHalt;
 }
 
@@ -8498,7 +8794,11 @@ HandleMachineCheck (
   DEBUG ((DEBUG_ERROR,
           "[Sse42Hv] *** GUEST MACHINE CHECK (exit 41) *** rip=0x%lx - halting\n",
           (UINT64)gGuestCurrent->OrigRip));
-  Sse42HvRequestPlatformReset ();
+  //
+  // No platform reset: the panic screen is painted by the dispatcher's halt
+  // sink (path "guest machine check", POST 0xEE, reason 41).  PcdSse42HvPanicReset
+  // is the only thing that can turn a fatal fault back into a reboot.
+  //
   return ExitActionHalt;
 }
 
@@ -14277,6 +14577,25 @@ VmxExitDispatch (
   }
   Basic = VMCS_EXIT_REASON_BASIC (ExitReason);
   VmxExitAccount (Basic);
+
+  //
+  // PANIC-PATH TEST (PcdSse42HvPanicTest, TEST ONLY, default 0).
+  //
+  // Force the real HandleTripleFault() on the first VM exit after the guest
+  // launch.  The handler reads the live VMCS, paints the panic screen and
+  // halts; the machine must freeze, not reboot.  This is how the panic screen
+  // is proven in Bochs without waiting for a guest defect.
+  //
+  if ((FixedPcdGet8 (PcdSse42HvPanicTest) == 1) && !mPanicTestFired &&
+      (VmxGetCurrentCpuIndex () == 0)) {
+    mPanicTestFired = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] PANIC TEST (PcdSse42HvPanicTest=1): forcing "
+            "HandleTripleFault() on cpu=%lu reason=%u\n",
+            (UINT64)VmxGetCurrentCpuIndex (), (UINT32)Basic));
+    return HandleTripleFault ();
+  }
+
 #if SSE42HV_AP_TRACE
   VmxApTraceRecord (Basic, Guest);
 #endif

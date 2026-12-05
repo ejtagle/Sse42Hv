@@ -562,21 +562,43 @@ ASM_PFX(VmxAsmHostEntry):
     # funnels through this label, including the VMRESUME-failure path above
     # and the APIC-map failure paths in the prologue.
     #
+    # HARDWARE-PROFILE PANIC PATH (2026-12-05): before freezing, call the C
+    # panic halt.  It paints the panic screen if no handler already did, then
+    # freezes.  The platform reset is inside the C function and is PCD-gated
+    # (default OFF); the old unconditional outb 0x64/0xFE is gone.
+    #
     movb   ASM_PFX(gVmxHaltPost)(%rip), %al
     outb   %al, $0x80
+    movzbl %al, %ecx
+    and    $-16, %rsp
+    sub    $0x20, %rsp
+    call   ASM_PFX(Sse42HvPanicHalt)
+.Lhalt_forever:
     cli
     hlt
-    jmp    .Lhalt
+    jmp    .Lhalt_forever
 
 
-# VMX-root exception sink. Any unexpected exception in root mode is fatal;
-# do not attempt to return through a potentially corrupted root stack.
+# VMX-root exception sink. Any unexpected exception in root mode is fatal; do
+# not attempt to return through a potentially corrupted root stack.
+#
+# HARDWARE-PROFILE PANIC PATH (2026-12-05): call the C sink with the
+# interrupted RIP and an error code of 0 (the generic IDT gate does not tell us
+# the vector, and an error-code vector's frame is not distinguishable here).
+# The C sink paints the panic screen and halts.  The in-progress byte prevents
+# a fault inside the painter from recursing into this handler forever.
 ASM_GLOBAL ASM_PFX(VmxHostFatalException)
 ASM_PFX(VmxHostFatalException):
     cli
-    # V23-2: same POST-port halting signal for an unexpected root-mode fault.
-    movb   $0xEF, %al
-    outb   %al, $0x80
+    movb   ASM_PFX(gSse42HvPanicInProgress)(%rip), %al
+    testb  %al, %al
+    jnz    .Lroot_fatal_halt
+    xorl   %ecx, %ecx
+    xorl   %edx, %edx
+    movl   $0xFF, %r8d
+    and    $-16, %rsp
+    sub    $0x20, %rsp
+    call   ASM_PFX(VmxRootFatalException)
 .Lroot_fatal_halt:
     hlt
     jmp    .Lroot_fatal_halt
@@ -693,10 +715,22 @@ ASM_PFX(VmxHostGpHandler):
     # stop.  No DEBUG() and no unwinding here: the interrupted root state is
     # unknown (this may not even be a VM-exit context).
     #
-    movb   $0xEF, %al
-    outb   %al, $0x80
-    cli
+    # HARDWARE-PROFILE PANIC PATH (2026-12-05): call the C sink with the saved
+    # RIP (above the error code) and the error code.  It paints the panic
+    # screen and freezes; the in-progress byte prevents recursion if the
+    # painter itself faults.
+    #
+    movb   ASM_PFX(gSse42HvPanicInProgress)(%rip), %al
+    testb  %al, %al
+    jnz    .Lgp_halt
+    movq   8(%rsp), %rcx          # saved RIP (above ErrorCode)
+    movq   (%rsp), %rdx           # #GP error code (always 0 here in practice)
+    movl   $13, %r8d
+    and    $-16, %rsp
+    sub    $0x20, %rsp
+    call   ASM_PFX(VmxRootFatalException)
 .Lgp_halt:
+    cli
     hlt
     jmp    .Lgp_halt
 

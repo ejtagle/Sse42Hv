@@ -66,6 +66,7 @@
 
 #include "Internal.h"
 #include "Emulator.h"
+#include "Sse42HvPanic.h"
 
 //
 // Forward declaration.  S3VmxReArm is defined further down in this file, but
@@ -2436,14 +2437,14 @@ S3WakeChainEntry (
   if (*(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_LO) != S3_WB_MAGIC_LO_VAL ||
       *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_MAGIC_HI) != S3_WB_MAGIC_HI_VAL) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 WAKE: wake block magic mismatch - halting\n"));
-    CpuDeadLoop ();
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 1);
   }
   Vector = *(volatile UINT32 *)(P + S3_WAKE_BLOCK_OFF + S3_WB_OSVECTOR);
   if (Vector == 0 || Vector >= 0x100000) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] S3 WAKE: OS vector 0x%x unusable - halting (never fall "
             "through to the OS image on bare metal)\n", Vector));
-    CpuDeadLoop ();
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 2);
   }
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] S3 WAKE: block: vmxon=0x%lx vmcs=0x%lx pml4=0x%lx pdpt32=0x%lx "
@@ -2512,7 +2513,7 @@ S3WakeChainEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] S3 WAKE: FEATURE_CONTROL locked without VMX - cannot "
             "re-arm, halting\n"));
-    CpuDeadLoop ();
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 3);
   }
 
   AsmWriteCr4 (AsmReadCr4 () | CR4_VMXE);
@@ -2520,7 +2521,7 @@ S3WakeChainEntry (
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 WAKE: VMXON(0x%lx) err=%u - halting\n",
             Ctx->VmxonRegionPhys, Err));
-    CpuDeadLoop ();
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 4);
   }
 
   //
@@ -2530,12 +2531,12 @@ S3WakeChainEntry (
   Err = AsmVmclear (Ctx->VmcsPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 WAKE: VMCLEAR err=%u - halting\n", Err));
-    CpuDeadLoop ();
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 5);
   }
   Err = AsmVmptrld (Ctx->VmcsPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] S3 WAKE: VMPTRLD err=%u - halting\n", Err));
-    CpuDeadLoop ();
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 6);
   }
 
   //
@@ -2563,7 +2564,7 @@ S3WakeChainEntry (
               "[Sse42Hv] S3 WAKE: only %lu/%lu AP(s) parked - resuming would "
               "run the OS on bare-metal CPUs; halting (fail-closed)\n",
               (UINT64)Parked, (UINT64)Expected));
-      CpuDeadLoop ();
+      Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 7);
     }
   }
 
@@ -2578,7 +2579,7 @@ S3WakeChainEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] S3 WAKE: wake-guest VMCS build failed (%r) - halting\n",
             Status));
-    CpuDeadLoop ();
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 8);
   }
 
   DEBUG ((DEBUG_INFO,
@@ -2599,7 +2600,7 @@ S3WakeChainEntry (
             "[Sse42Hv] S3 WAKE: VMLAUNCH failed err=%u instr_error=0x%lx - "
             "halting\n", Err, (UINT64)InstrErr));
   }
-  CpuDeadLoop ();
+  Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, 9);
 }
 
 // ---------------------------------------------------------------------------
@@ -3438,6 +3439,7 @@ S3MarkRearmFailure (
           "[Sse42Hv] S3-REARM-FAIL step=%u detail=0x%lx - refusing to resume "
           "bare; halting (fail-closed, marker in the S3 wake block at +0x%x)\n",
           Step, Detail, S3_WAKE_BLOCK_OFF + S3_WB_REARM_FAIL));
+  Sse42HvPanicFatalBoot (Sse42HvPanicPathS3WakeFailure, 0xE8, Step);
   CpuDeadLoop ();
 }
 
@@ -3794,8 +3796,7 @@ S3PerformArmedSleep (
             "parked, %lu failure(s).  A running/virtualized AP must never race "
             "the platform power-down; halting (POST 0xE4) instead.\n",
             (UINT64)Expected, (UINT64)Parked, (UINT64)Failed));
-    IoWrite8 (0x80, 0xE4);
-    CpuDeadLoop ();
+    Sse42HvPanicFatalBoot (Sse42HvPanicPathS3ParkRefusal, 0xE4, (UINT32)Failed);
   }
 
   //
@@ -3837,7 +3838,7 @@ S3PerformArmedSleep (
   // CpuDeadLoop is declared in <Library/CpuLib.h> (already pulled in
   // by the INF) and is the canonical "halt forever" idiom in UEFI.
   //
-  CpuDeadLoop ();
+  Sse42HvPanicFatalBoot (Sse42HvPanicPathS3SleepFailure, 0xE9, 0);
   return FALSE;                     // unreachable
 }
 // ---------------------------------------------------------------------------
