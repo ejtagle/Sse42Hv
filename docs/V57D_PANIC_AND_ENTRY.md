@@ -69,6 +69,11 @@ runs later (~19 s in the Bochs log) and would clear the screen then, but the
 driver holds its block for 15 s.  A driver that reached `VMLAUNCH` would
 therefore have been photographable; the user saw nothing.
 
+The v57c driver inside the delivered image (`62ACD4C6…`, 563,584 B) was
+reproduced byte-for-byte by building commit `d25ef66` with
+`tools\build_hw.ps1 -Profile hw`, so the VGA fallback was definitely in the
+image the board ran (its copy of the driver is not a missing-feature build).
+
 The leading hypothesis remains **plausible**: the old `HandleTripleFault`
 requested a platform reset with `IoWrite8 (0x64, 0xFE)`; Bochs ignores that
 write, real hardware honours it, and the reset destroys the screen.  But it is
