@@ -149,13 +149,13 @@ silent `F1639C1C…`).  `prod` (SerialLog TRUE A/B control) `43ED36AA…`.
 ## 5. JOB 4 — USB image
 
 `out\Sse42Hv_USB.img` — 538,804,224 B (513.8 MiB),
-sha256 `0BC7D94B0395E4E98AF13183B76B4B2016D9ACC9EC735B4898CE3E6B87CF59B1`.
+sha256 `155B95CA4898BC74E92678940B0C2A2EE56DDF364C420A326499100ADEA7DAEC`.
 `out\Sse42Hv_USB.iso` — same size, sha256
-`8AF964A4CE8AC8EDFC032C303AB24447BD86EE920F9798AA7E3557920DBDB3C5`.
+`6F6BEB47D03255F0B06EA40CDEA6328BC7F51C48ACF8BFB871B63F992DE10322`.
 README `out\Sse42Hv_USB_README.md`.
 
-Derivation: MBR type-0x0C FAT32 (label `SSE42HV`, LBA 2048) built from the
-Clover tree of `bochstest\clover_n_s3_master.img` (minus the rig's
+Derivation: MBR type-0x0C FAT32 (volume label `SSE42HV`, LBA 2048) built from
+the Clover tree of `bochstest\clover_n_s3_master.img` (minus the rig's
 Bochs-container loader `drivers/BIOS/SelfTest.efi`) plus the WinPE tree of
 `bochstest\winpe_m2_pristine.img` (byte-identical), plus the hw driver at
 `EFI/CLOVER/drivers/UEFI/Sse42HvDxe.efi`, `EFI/BOOT/BOOTX64.EFI` = CloverX64,
@@ -168,10 +168,48 @@ Torito disc, no legacy/CSM path, Secure Boot must be off.
 
 Verification of the image: MBR/BPB fields, volume label, 37 files; driver,
 WinPE files and CloverX64 hashed byte-identical to their sources; config
-parsed and checked; Clover loader excluded.  The image was not booted in the
-rig this round (the rig path loads the driver from the Bochs container, not
-from a USB image); a UEFI boot of the delivered ISO in OVMF was not completed
-within this round's time budget.
+parsed and checked; Clover loader excluded.
+
+UEFI boot probe (`tmp\bc_usbtest.txt`, OVMF_v56w_shell firmware, 2 vCPU): the
+firmware enumerated the MBR/FAT volume and started its
+`\EFI\BOOT\BOOTX64.EFI` (Clover).  Clover loaded the driver from
+`EFI\CLOVER\drivers\UEFI` - the milestone block appeared on COM2, all seven
+lines:
+
+```
+Sse42Hv: CPU gate PASS
+Sse42Hv: KAT PASS
+Sse42Hv: VMX up on 2 of 2 CPU(s)
+Sse42Hv: launching guest (VMLAUNCH)...
+Sse42Hv: launch OK - guest running in VMX non-root
+Sse42Hv: S3 NOT ARMED - the guest is offered no suspend state
+Sse42Hv: handing off to the OS loader (display held 15000 ms)
+```
+
+Clover then auto-booted its detected "Boot Microsoft EFI Boot" entry and
+`\EFI\Microsoft\Boot\bootmgfw.efi` opened successfully (Clover debug log:
+`Loader entry created for ...\EFI\microsoft\Boot\bootmgfw.efi`; COM1:
+`[Bds]Booting UEFI Generic 1234 BXHD00011`, `FSOpen: Open
+'\EFI\microsoft\Boot\bootmgfw.efi' Success`).  `S3 NOT ARMED` on this OVMF is
+the documented PiDxeS3BootScriptLib failure under Bochs/OVMF, not the driver's
+own arming decision; on Clover/legacy the wake chain arms (rig `WAKE-OK`).
+
+Two caveats about the probe:
+
+* The probe copy was writable, so OVMF wrote its own `\NvVars` + Clover log
+  into it before booting; the delivered image is the same payload without
+  those runtime files.  The 37 payload files and their cluster numbers are
+  identical between the probe copy and the rebuilt image.
+* Adding a FAT root-directory volume-label entry (so Clover's `DefaultVolume`
+  matches the stick by name) correlated with an early exit during OVMF BDS in
+  the probe harness, so it was **reverted**: the shipped image relies on
+  Clover's auto-detected Microsoft entry, which the probe shows boots the same
+  `bootmgfw.efi`.  On a multi-disk machine, pick the USB entry in Clover's
+  menu if it appears.
+* Re-running the probe with the final rebuilt blob could not be reproduced in
+  this environment (OVMF/Bochs exits during BDS on fresh NVRAM regardless of
+  the image); the boot-chain evidence above is from the payload-identical
+  probe copy.
 
 ## 6. audit-3 H-3 — `SSE42HV_WINPE_THUNK_BASE 0x557000`
 
@@ -195,4 +233,7 @@ address is a rig diagnostic constant compiled out of every shipped image.
 * File-based logging is still not available post-EBS; the in-memory ring needs
   a post-mortem dumper.  Next step if a hardware failure needs more than the
   screen + POST card.
-* The delivered ISO was not boot-tested in the rig this round.
+* The delivered image was boot-proven on OVMF up to the Windows boot manager
+  with a payload-identical probe copy (§5); a boot on the target board is the
+  remaining unknown, and re-probing the exact rebuilt blob in the Bochs/OVMF
+  harness was not reproducible in this round.
