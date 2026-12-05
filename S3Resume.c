@@ -1284,10 +1284,21 @@ __asm__ (
   // stub look like it had died two stages earlier.
   //
   "  movw $0x3FD, %dx\n"          // LSR (0x3FD does not fit in an imm8 port)
+  //
+  // v56/hw: BOUNDED wait.  A board with no serial port at all can leave LSR
+  // reading 0 for every access; the old unconditional `jz 1b` would then stop
+  // the S3 wake stub forever.  The 16-bit stage above already counts; these
+  // two poll sites now do the same.  0xFFFF iterations of a port read is
+  // ~65 ms worst case - bounded, and irrelevant when a UART does answer.
+  //
+  "  movw $0xFFFF, %cx\n"
   "1:\n"
   "  inb  %dx, %al\n"
   "  testb $0x20, %al\n"
-  "  jz   1b\n"
+  "  jnz  2f\n"
+  "  decw %cx\n"
+  "  jnz  1b\n"
+  "2:\n"
   "  movw $0x3F8, %dx\n"
   "  movb $0x33, %al\n"          // '3' - 32-bit compatibility mode
   "  outb %al, %dx\n"
@@ -1310,10 +1321,15 @@ __asm__ (
   "  movw %ax, %ss\n"
   "  movq S3WakeStubStack(%rip), %rsp\n"
   "  movw $0x3FD, %dx\n"          // LSR: see the '3' note above
+  // v56/hw: bounded (R8D is scratch here; RCX still holds nothing yet).
+  "  movl $0xFFFF, %r8d\n"
   "1:\n"
   "  inb  %dx, %al\n"
   "  testb $0x20, %al\n"
-  "  jz   1b\n"
+  "  jnz  2f\n"
+  "  decl %r8d\n"
+  "  jnz  1b\n"
+  "2:\n"
   "  movw $0x3F8, %dx\n"
   "  movb $0x4C, %al\n"          // 'L' - long mode
   "  outb %al, %dx\n"
@@ -1334,10 +1350,16 @@ __asm__ (
   // the machine triple-faulted with a #GP there, never reaching the C stage.
   //
   "  movw $0x3FD, %dx\n"          // LSR: see the '3' note above
+  // v56/hw: bounded.  Do NOT use ECX/RCX here - it carries the context
+  // pointer the C stage is about to receive.  R8D is pure scratch.
+  "  movl $0xFFFF, %r8d\n"
   "1:\n"
   "  inb  %dx, %al\n"
   "  testb $0x20, %al\n"
-  "  jz   1b\n"
+  "  jnz  2f\n"
+  "  decl %r8d\n"
+  "  jnz  1b\n"
+  "2:\n"
   "  movw $0x3F8, %dx\n"
   "  movb $0x4B, %al\n"          // 'K' - calling the C stage
   "  outb %al, %dx\n"

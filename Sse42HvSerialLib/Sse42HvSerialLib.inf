@@ -45,3 +45,11 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugTransport           ## CONSUMES
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingBase            ## CONSUMES
   gSse42HvTokenSpaceGuid.PcdSse42HvDebugRingSize            ## CONSUMES
+
+[FeaturePcd]
+  #
+  # Release-profile DEBUG transport switch (see the DEC).  FALSE makes every
+  # entry point of this library a no-op before any port I/O: a board with no
+  # serial ports never sees an in/out to 0x2F8/0x3F8 from the log path.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvSerialLog                ## CONSUMES

@@ -24,6 +24,7 @@
 #include <Library/BaseMemoryLib.h>
 #include <Library/IoLib.h>
 #include <Library/PcdLib.h>
+#include <Library/PrintLib.h>
 #include <Guid/EventGroup.h>
 #include <Protocol/Cpu.h>
 #include <Protocol/MpService.h>
@@ -55,6 +56,85 @@ Sse42HvApTeardownSweep (
 // Protocol GUID shared with the package's .dec file.
 //
 extern EFI_GUID  gSse42HvProtocolGuid;
+
+//
+// HARDWARE-PROFILE MILESTONES (2026-12-04).
+//
+// The target board has no serial ports, so the DEBUG() lines this driver emits
+// everywhere are invisible there.  When PcdSse42HvHwConsole is TRUE (hardware
+// profile only) a handful of BOUNDED milestone lines are written to the
+// firmware console instead, so a failure is a photographable screen rather
+// than a black one:
+//
+//   CPU gate PASS / NOT PASSED
+//   VMX up on N/M CPU(s)
+//   KAT PASS / FAILED
+//   launching guest...
+//   launch OK - guest running in VMX non-root
+//   S3 ARMED / NOT ARMED
+//   handing off to the OS loader
+//
+// They are only emitted from driver code that runs before the OS loader is
+// started.  Nothing is written from the VM-exit path and nothing is written
+// inside the root-mode window (RaiseTPL..VMLAUNCH), where boot services are
+// illegal.  The switch is FALSE in every rig profile, so the rigs' COM2/VGA
+// evidence does not change.
+//
+// The hold is a bounded gBS->Stall after the last line: the firmware/Clover
+// redraws the screen as soon as this driver returns, so without a hold the
+// block would be visible for a fraction of a second.  0 disables it.
+//
+STATIC
+VOID
+Sse42HvHwConsole (
+  IN CONST CHAR16  *Format,
+  ...
+  )
+{
+  VA_LIST  Marker;
+  CHAR16   Line[128];
+
+  if (!FeaturePcdGet (PcdSse42HvHwConsole)) {
+    return;
+  }
+
+  if ((gST == NULL) || (gST->ConOut == NULL) || (gST->ConOut->OutputString == NULL)) {
+    return;
+  }
+
+  VA_START (Marker, Format);
+  UnicodeVSPrint (Line, sizeof (Line), Format, Marker);
+  VA_END (Marker);
+
+  gST->ConOut->OutputString (gST->ConOut, Line);
+}
+
+/**
+  Keep the milestone block on screen for PcdSse42HvHwConsoleHoldMs before this
+  driver returns to whatever started it (Clover/BDS), which will redraw the
+  console.  A bounded boot-service Stall, never a loop; a no-op unless the
+  hardware console and a non-zero hold are configured.
+**/
+STATIC
+VOID
+Sse42HvHwConsoleHold (
+  VOID
+  )
+{
+  UINTN  HoldMs;
+
+  if (!FeaturePcdGet (PcdSse42HvHwConsole)) {
+    return;
+  }
+
+  HoldMs = (UINTN)FixedPcdGet16 (PcdSse42HvHwConsoleHoldMs);
+  if ((HoldMs == 0) || (gBS == NULL) || (gBS->Stall == NULL)) {
+    return;
+  }
+
+  gBS->Stall (HoldMs * 1000);
+}
+
 
 //
 // Forward declarations for the ACPI / S3 entry points that live in
@@ -3171,8 +3251,19 @@ Sse42HvDxeEntry (
   EFI_TPL                   OldTpl;
 
   if (!ShouldRunHere ()) {
+    //
+    // Hardware profile: the serial log cannot say WHY the driver stayed out of
+    // the boot, so put the one decision that matters on the console.  The
+    // machine continues natively (identical control flow to every other
+    // profile; only the visibility differs).
+    //
+    Sse42HvHwConsole (
+      L"Sse42Hv: CPU gate NOT PASSED - driver NOT installed, booting native\r\n");
+    Sse42HvHwConsoleHold ();
     return EFI_UNSUPPORTED;
   }
+
+  Sse42HvHwConsole (L"Sse42Hv: CPU gate PASS\r\n");
 
   //
   // v42 (audit C): lap-crossing unit test of the debug-ring producer, run on
@@ -3552,12 +3643,20 @@ Sse42HvDxeEntry (
               "[Sse42Hv] *** Emulator KAT failed (status=%r) - refusing to launch guest ***\n",
               KatStatus));
       //
+      // Hardware profile: the refusal is the single most important thing the
+      // screen can say.  The control flow is unchanged (return, no halt).
+      //
+      Sse42HvHwConsole (
+        L"Sse42Hv: KAT FAILED (%r) - guest NOT launched\r\n", KatStatus);
+      Sse42HvHwConsoleHold ();
+      //
       // Tear down any partial state and return the driver entry-point
       // error.  The DXE dispatcher will halt with an ASSERT on a
       // failed driver entry, which is the correct outcome here.
       //
       return KatStatus;
     }
+    Sse42HvHwConsole (L"Sse42Hv: KAT PASS\r\n");
   }
 
   //
@@ -3574,6 +3673,9 @@ Sse42HvDxeEntry (
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] *** crypto KAT failed (status=%r) - refusing to launch "
               "guest ***\n", CryptoStatus));
+      Sse42HvHwConsole (
+        L"Sse42Hv: crypto KAT FAILED (%r) - guest NOT launched\r\n", CryptoStatus);
+      Sse42HvHwConsoleHold ();
       return CryptoStatus;
     }
   }
@@ -4040,6 +4142,26 @@ Sse42HvDxeEntry (
   }
 
   //
+  // Hardware-profile milestone: how many of the CPUs the guest will be told
+  // about actually reached VMX non-root.  Counted from the same Present flags
+  // the MADT/MP publication uses, so the screen cannot disagree with the
+  // guest's view.
+  //
+  {
+    UINTN  Virtualized = 0;
+    UINTN  Cpu;
+
+    for (Cpu = 0; Cpu < NumCpus; Cpu++) {
+      if (gVmxContext[Cpu].Present) {
+        Virtualized++;
+      }
+    }
+
+    Sse42HvHwConsole (L"Sse42Hv: VMX up on %lu of %lu CPU(s)\r\n",
+                      (UINT64)Virtualized, (UINT64)NumCpus);
+  }
+
+  //
   // x2APIC-ONLY PLATFORM PROFILE (PcdSse42HvForceX2ApicPlatform).  When the
   // profile is selected, take the lock here, at driver entry, so a firmware
   // that never reaches ReadyToBoot (Clover) still boots the guest on the
@@ -4290,6 +4412,9 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] launch gate: refusing VMLAUNCH - continuing natively "
             "(see the MADT/AP messages above)\n"));
+    Sse42HvHwConsole (
+      L"Sse42Hv: launch gate REFUSED - guest NOT launched (booting native)\r\n");
+    Sse42HvHwConsoleHold ();
     gBS->UninstallMultipleProtocolInterfaces (
            Handle,
            &gSse42HvProtocolGuid,
@@ -4315,6 +4440,13 @@ Sse42HvDxeEntry (
     VmxHostTeardown ();
     return EFI_SUCCESS;
   }
+
+  //
+  // Hardware-profile milestone: last line emitted with boot services available
+  // before the root-mode window.  "Frozen here" means the CPU never came back
+  // from VMLAUNCH/VMRESUME (see the README's screen decoder).
+  //
+  Sse42HvHwConsole (L"Sse42Hv: launching guest (VMLAUNCH)...\r\n");
 
   //
   // v42 (audit A): ROOT-MODE WINDOW.  TPL_HIGH_LEVEL from the CR4.VMXE write
@@ -4343,6 +4475,9 @@ Sse42HvDxeEntry (
     Sse42HvRefuseOrFailStop (NumCpus, "BSP VmxInitialize failed");
     VmxTeardown ();
     gBS->RestoreTPL (OldTpl);
+    Sse42HvHwConsole (
+      L"Sse42Hv: VMX init FAILED (%r) - guest NOT launched\r\n", Status);
+    Sse42HvHwConsoleHold ();
     gBS->UninstallMultipleProtocolInterfaces (
            Handle,
            &gSse42HvProtocolGuid,
@@ -4423,6 +4558,9 @@ Sse42HvDxeEntry (
     Sse42HvRefuseOrFailStop (NumCpus, "BSP VMLAUNCH failed");
     VmxTeardown ();
     gBS->RestoreTPL (OldTpl);
+    Sse42HvHwConsole (
+      L"Sse42Hv: VMLAUNCH FAILED (%r) - guest NOT launched\r\n", Status);
+    Sse42HvHwConsoleHold ();
     gBS->UninstallMultipleProtocolInterfaces (
            Handle,
            &gSse42HvProtocolGuid,
@@ -4474,6 +4612,12 @@ Sse42HvDxeEntry (
   gBS->RestoreTPL (OldTpl);
 
   //
+  // Hardware profile: the launch is done.  Everything ABOVE this line is the
+  // path a frozen screen can have died on; everything BELOW runs as a guest.
+  //
+  Sse42HvHwConsole (L"Sse42Hv: launch OK - guest running in VMX non-root\r\n");
+
+  //
   // v42/B: arm the GetMemoryMap compatibility hook and the boot-services-table
   // repair only AFTER a successful VMLAUNCH.  Both are pointers into this
   // image; the pre-launch refusal/failure paths above return from the entry
@@ -4522,6 +4666,19 @@ Sse42HvDxeEntry (
   }
 
   //
+  // Hardware profile: the S3 contract the guest will be offered.  This is the
+  // last milestone before the OS loader runs, and the one line whose value can
+  // cost the machine (see the README's S3 section).
+  //
+  if (gVmxContext[0].S3Armed) {
+    Sse42HvHwConsole (
+      L"Sse42Hv: S3 ARMED - suspend enabled (RISK: real-HW S3 unvalidated)\r\n");
+  } else {
+    Sse42HvHwConsole (
+      L"Sse42Hv: S3 NOT ARMED - the guest is offered no suspend state\r\n");
+  }
+
+  //
   // v46 (audit): answer the VM86 unhandled-#GP policy from the log instead of
   // from comments that had drifted (an old comment called TRUE the "V41
   // shipping default"; DEC, DSC and every private build ship FALSE).  One line
@@ -4561,6 +4718,16 @@ if (!mCopySyncRan) {
   if (FeaturePcdGet (PcdSse42HvVerbose)) {
     GuestModeSelfTest ();
   }
+
+  //
+  // Hardware profile: last line of the block, then hold it on the console while
+  // this driver returns and the next boot stage (Clover/BDS) redraws.  A
+  // bounded Stall, and only when PcdSse42HvHwConsole is set.
+  //
+  Sse42HvHwConsole (
+    L"Sse42Hv: handing off to the OS loader (display held %u ms)\r\n",
+    (UINT32)FixedPcdGet16 (PcdSse42HvHwConsoleHoldMs));
+  Sse42HvHwConsoleHold ();
 
   return EFI_SUCCESS;
 }

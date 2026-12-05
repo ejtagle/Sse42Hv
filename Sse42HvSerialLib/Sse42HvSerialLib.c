@@ -34,6 +34,12 @@
   reservation fails - writes fall back to the UART, so a misconfigured rig
   build still produces a log instead of silently discarding it.
 
+  Release switch (PcdSse42HvSerialLog): FALSE turns ALL of the above into a
+  transport-level no-op before any port I/O (see SerialLogEnabled).  This is
+  the hardware profile for a board with no serial ports; it does not change
+  DEBUG() compilation, KAT decisions or POST codes - only where the bytes go
+  (nowhere).
+
   Copyright (c) 2024, Z.ai. All rights reserved.
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -97,6 +103,31 @@ STATIC BOOLEAN  mReported    = FALSE;
 STATIC UINT32   mTimeouts    = 0;
 STATIC UINT32   mConsecutive = 0;
 STATIC UINT8    mLastLsr     = 0;
+
+/**
+  TRUE when this build transports DEBUG output at all.
+
+  FALSE is the hardware profile: a board with no serial ports.  Every public
+  entry point below returns BEFORE it programs the UART, polls LSR or writes a
+  byte, so the image contains no in/out to 0x2F8/0x3F8 from the log path, no
+  THRE/TEMT wait and no timeout state machine.  The switch deliberately does
+  NOT shorten DEBUG(): PcdDebugPropertyMask stays 0x6 (PRINT+CODE), so every
+  DEBUG() call still compiles, still evaluates its arguments and still runs the
+  same control flow - only the transport discards the bytes.  That is the
+  property the v34 image (mask 0x4) lost, and it cost a round of wrong
+  conclusions.
+
+  The rig ring is gated by the same switch: a hardware image must never
+  announce a ring on the Bochs-only ports.
+**/
+STATIC
+BOOLEAN
+SerialLogEnabled (
+  VOID
+  )
+{
+  return FeaturePcdGet (PcdSse42HvSerialLog);
+}
 
 STATIC
 UINT8
@@ -288,6 +319,17 @@ SerialPortInitialize (
   UINT8   Fcr;
 
   //
+  // Hardware profile: no transport.  Returning SUCCESS here keeps the library
+  // constructor path identical (DebugLib treats an INIT failure as fatal);
+  // nothing below runs, so the UART is never programmed.
+  //
+  if (!SerialLogEnabled ()) {
+    mInitialised = FALSE;
+    mDisabled    = FALSE;
+    return RETURN_SUCCESS;
+  }
+
+  //
   // v56 (audit L-6): this library drives a PORT-I/O 16550 (stride 1, IoRead8 /
   // IoWrite8), so the register base is a 16-bit I/O port.  PcdSerialRegisterBase
   // is a 64-bit PCD (MMIO UARTs put their base there), and the old
@@ -394,6 +436,15 @@ SerialPortWrite (
   UINTN  Written;
   UINT8  Lsr;
 
+  //
+  // Transport-level no-op: no ring, no UART programming, no LSR poll, no
+  // timeout bookkeeping.  This is the first statement on purpose - a silent
+  // image must not even touch the port to discover that it is absent.
+  //
+  if (!SerialLogEnabled ()) {
+    return 0;
+  }
+
   if ((Buffer == NULL) || (NumberOfBytes == 0)) {
     return 0;
   }
@@ -462,6 +513,10 @@ SerialPortRead (
 {
   UINTN  Index = 0;
 
+  if (!SerialLogEnabled ()) {
+    return 0;
+  }
+
   if ((Buffer == NULL) || (NumberOfBytes == 0) || !mInitialised) {
     return 0;
   }
@@ -486,6 +541,10 @@ SerialPortPoll (
   VOID
   )
 {
+  if (!SerialLogEnabled ()) {
+    return FALSE;
+  }
+
   if (!mInitialised || UseRing ()) {
     return FALSE;
   }

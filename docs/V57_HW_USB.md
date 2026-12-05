@@ -1,0 +1,198 @@
+# V57 — real-Wolfdale hardware profile: silent serial, ConOut milestones, S3, USB image
+
+Round 2026-12-04.  Tree `work\Sse42HvDxe_hw` (branch `hw-serial`, based on
+master `7314b38`), private package `edkenv\edk2\Sse42HvHW`
+(`tools\build_hw.ps1`).  The target board has **no serial ports at all**, so
+every change below answers "how does this behave when nobody can read COM2".
+
+## 1. JOB 1 — serial transport switch (`PcdSse42HvSerialLog`)
+
+New `FeatureFlag` PCD (DEC token `0x00000024`, default TRUE).  FALSE is the
+hardware profile.  The library checks it **first** in every entry point:
+
+* `SerialPortWrite()` returns 0 before the NULL/size checks, before the ring
+  selection, before UART programming, before any LSR/THRE/TEMT poll and before
+  the timeout/self-disable state machine (`Sse42HvSerialLib.c`,
+  `SerialLogEnabled()`).
+* `SerialPortInitialize()` (the library constructor) returns SUCCESS without
+  touching `PcdSerialRegisterBase`; `Read`/`Poll` likewise.
+* The rig memory ring is gated by the same switch, so a hardware image can
+  never announce on the Bochs-only `0x4E0..0x4EC` ports.  Ring transport stays
+  `PcdSse42HvDebugTransport = 0` in the profile.
+
+**`PcdDebugPropertyMask` is untouched at `0x6`** (PRINT+CODE, ASSERT off).
+The v34 mistake was setting it to `0x4`, which cleared PRINT and silenced every
+`DEBUG()` *and* changed the compiled ASSERT machinery; the v35 correction is
+kept.  DEBUG() still compiles, still evaluates its arguments, and the KAT gate,
+refusal paths and POST codes are byte-for-byte the same code.
+
+### Proof that only the transport changed
+
+* Generated `AutoGen.h` (hw): `_PCD_VALUE_PcdSse42HvSerialLog ((BOOLEAN)0U)`,
+  `PcdDebugPropertyMask 0x6`, `PcdDebugPrintErrorLevel 0x80000000`,
+  `PcdSse42HvS3Enable/TestArm = 1`, `ForceX2ApicPlatform = 0`,
+  `S3WakeChainPorts = 0`, `DebugTransport = 0`, `DebugRingBase = 0`.
+* Disassembly of the hw image: `SerialPortWrite` starts with
+  `cmpb $0x0, <PcdSerialLog>(%rip)` / `je return0`; the return path is
+  `xor ebx,ebx; mov rbx,rax; epilogue`.  The PCD byte initialised in `.data`
+  is 0.
+* **A/B build**: `prod` (SerialLog TRUE) and `silent` (FALSE) are otherwise the
+  same PCD set.  Same size (563,360 B); **exactly three bytes differ in the
+  whole PE**, all of them the RIP-relative displacement of the feature-PCD load
+  (the 1-byte PCD lands 0x14 bytes apart in `.data` in the two links).  No code
+  byte changes and no other data byte changes.
+* Six-rig regression with SerialLog TRUE: KO (§4).
+* Serial-off build on the rigs: OVMF 2-CPU and Clover 2-CPU both reach
+  `Run /init` with `smp: Brought up 1 node, 2 CPUs`; the Clover arm's COM2
+  capture is **0 bytes** (the OVMF arm's 177 B is OVMF's own
+  `BdsDxe: No bootable option...` message, present in every serial-ON OVMF run
+  too).  A KAT failure would refuse the launch, so reaching `/init` also proves
+  the KAT gate passed silently.
+
+### Other UART touchpoints (grep audit)
+
+* `DxeMain.c` guest-mode self-test writes markers to `0x3F8`; it runs only
+  behind `PcdSse42HvVerbose` (FALSE in every profile, not overridden), so it is
+  unreachable in a normal boot.
+* `S3Resume.c` wake stub breadcrumbs write COM1 (`0x3F8`) from 16/32-bit stub
+  code.  These are not library calls and cannot see the PCD without patching a
+  pre-C stub, so they were left in place; instead **all three unbounded LSR
+  polls were bounded** (16-bit stage already had a counter; the 32-bit and both
+  64-bit sites now count 0xFFFF iterations).  On a board with no UART an
+  absent/`0x00` LSR can no longer hang the wake stub.  The S3 rigs
+  (`WAKE-OK`, CPU1 up) exercise the modified stub live.
+* `Vmx.c` `VMX_MARK` writes Bochs port `0xE9` only under
+  `SSE42HV_PORT_E9_MARKERS` (0).  Guest COM1 forwarding in `VmxExit.c` is
+  guest I/O, not driver logging.  POST writes on `0x80` are unchanged.
+* Ring transport (`PcdSse42HvDebugTransport`) is 0 in every profile here and is
+  additionally gated by the serial switch.
+
+## 2. JOB 2 — visual channel (ConOut milestones) and POST codes
+
+New FeatureFlag `PcdSse42HvHwConsole` (default FALSE; hardware TRUE) and
+FixedAtBuild `PcdSse42HvHwConsoleHoldMs` (default 0; hardware 15000).
+`Sse42HvHwConsole()` formats with `UnicodeVSPrint` and writes through
+`gST->ConOut->OutputString`; `Sse42HvHwConsoleHold()` is a bounded
+`gBS->Stall`.  Nothing is written from the VM-exit path and nothing inside the
+root-mode window (`RaiseTPL..VMLAUNCH`).
+
+Lines and sites:
+
+| line | site |
+|---|---|
+| `CPU gate PASS` / `CPU gate NOT PASSED - driver NOT installed, booting native` | entry, after `ShouldRunHere()` |
+| `KAT PASS` / `KAT FAILED (%r)` / `crypto KAT FAILED (%r)` | entry, around `EmulatorKAT()` / `EmuCryptoKnownAnswerTest()` |
+| `VMX up on N of M CPU(s)` | entry, after AP bring-up, from the Present flags |
+| `launching guest (VMLAUNCH)...` | entry, last boot-service output before `RaiseTPL` |
+| `launch OK - guest running in VMX non-root` | guest mode, after `RestoreTPL` |
+| `S3 ARMED ...` / `S3 NOT ARMED ...` | guest mode, after `S3ResumeFinish`/policy |
+| `handing off to the OS loader (display held N ms)` | end of entry, then the hold |
+
+Failure paths print one line and hold too (`Vmx init FAILED`, `VMLAUNCH
+FAILED`, `launch gate REFUSED`).  Control flow is unchanged: a refusal still
+returns/continues native exactly as before, only with a visible line.
+
+POST codes are unchanged (all `IoWrite8 (0x80, ...)` sites); the README on the
+USB image documents the complete table (0xDE/0xDF, 0xAD, 0xEE, 0xE1, 0xE2,
+0xE3, 0xE4, 0xE5, 0xE6, 0xE7) and what each screen means.
+
+Rig visibility: under OVMF the firmware console is a GOP graphics console, so
+the block renders on the framebuffer but is not in the VGA text dump or in
+COM2; the hardware-profile run in the rig is nevertheless proven to reach the
+block and the hold (wall +57 s vs the same run without the hold/console).  On
+real hardware the firmware GraphicsConsole renders it on screen, which is the
+intended channel.
+
+## 3. JOB 3 — S3 armed in the hardware profile
+
+Hardware profile only: `PcdSse42HvS3Enable = TRUE` **and**
+`PcdSse42HvS3TestArm = TRUE` (multi-vCPU park allowed).  `S3WakeChainPorts`
+stays FALSE (never touch `0x4FA..0x4FD` on real hardware), xAPIC stays
+(`ForceX2ApicPlatform = FALSE`), `LinuxDropIoApic = FALSE`.
+
+Risk statement (also in the user-facing README, prominently): real-hardware S3
+is unvalidated; the 2-CPU green result is Bochs/Clover only.  The port-`0x92`
+A20 fix (`andb $0xFC` before the A20 set) is untested on a real ICH7 and on an
+affected chipset can **reset the machine instead of sleeping**.  Multi-vCPU S3
+requires every AP to park; since v53 a failed park **halts with POST 0xE4**
+instead of sleeping - "the machine stops instead of suspending" is the designed
+fail-closed outcome.  Test S3 last, after a successful boot; expect the first
+attempt may reset the box.
+
+## 4. Verification (pool `v57hw`, 2 workers, pool wall 650.7 s, all exit 0)
+
+Containers repacked from the hash-verified v56 containers with
+`tools\repack_container.py` (kernel/initrd bytes unchanged; each run recorded
+`container_unchanged=True`; Clover master `7955FD3F…EA237D` unchanged).
+
+| tag | rig | wall | KAT | CPUs | result |
+|---|---|---|---|---|---|
+| `hwv_kat` | OVMF 2-CPU diag | 123.5 s | **171/0** | 2 | `Run /init`; 72,000 exits |
+| `hwv_lin` | OVMF 2-CPU lin | 109.0 s | n/a (prod mask) | 2 | `Run /init` |
+| `hwv_x2` | OVMF 2-CPU x2APIC | 112.2 s | n/a | 2 | `Run /init` |
+| `hwv_clov` | Clover 2-CPU | 174.9 s | **171/0** | 2 | `Brought up 1 node, 2 CPUs`; `Run /init`; 132,000 exits |
+| `hwv_s3c2` | Clover 2-CPU S3 | 182.9 s | **171/0** | 2 | `CPU1 is up`; `WAKE-OK (0x3)`; 132,000 exits |
+| `hwv_s3c1` | Clover 1-CPU S3 | 198.7 s | **171/0** | 1 | `WAKE-OK (0x3)`; 164,000 exits |
+| `hwv_silent` | OVMF 2-CPU, serial OFF | 114.6 s | silent | 2 | `Run /init`; COM2 177 B = OVMF's own BdsDxe only |
+| `hwv_clov_silent` | Clover 2-CPU, serial OFF | 153.1 s | silent | 2 | `Run /init`; **COM2 0 bytes** |
+
+Every run: 0 resets, 0 VM-entry failures, 0 triple faults, 0 kernel panics,
+disk unchanged, container unchanged.  A separate `v57view` pool ran the actual
+hardware-profile EFI (serial OFF, S3 armed, ConOut ON, 15 s hold) on OVMF and
+Clover: both reach `Run /init`; the hold is visible in the +57 s wall.
+
+Build reproducibility: after a comment-only edit in `S3Resume.c` every profile
+was rebuilt and reproduced its recorded hash exactly (hw `E3C0A8E6…`,
+diag `A6A4A29D…`, lin `60BE425B…`, x2 `8FE3AC2C…`, s3test `EFAD7F53…`,
+silent `F1639C1C…`).  `prod` (SerialLog TRUE A/B control) `43ED36AA…`.
+
+## 5. JOB 4 — USB image
+
+`out\Sse42Hv_USB.img` — 538,804,224 B (513.8 MiB),
+sha256 `0BC7D94B0395E4E98AF13183B76B4B2016D9ACC9EC735B4898CE3E6B87CF59B1`.
+`out\Sse42Hv_USB.iso` — same size, sha256
+`8AF964A4CE8AC8EDFC032C303AB24447BD86EE920F9798AA7E3557920DBDB3C5`.
+README `out\Sse42Hv_USB_README.md`.
+
+Derivation: MBR type-0x0C FAT32 (label `SSE42HV`, LBA 2048) built from the
+Clover tree of `bochstest\clover_n_s3_master.img` (minus the rig's
+Bochs-container loader `drivers/BIOS/SelfTest.efi`) plus the WinPE tree of
+`bochstest\winpe_m2_pristine.img` (byte-identical), plus the hw driver at
+`EFI/CLOVER/drivers/UEFI/Sse42HvDxe.efi`, `EFI/BOOT/BOOTX64.EFI` = CloverX64,
+and a `config.plist` with `Timeout=3`, `DefaultVolume=SSE42HV`,
+`DefaultLoader=\EFI\Microsoft\Boot\bootmgfw.efi` and one WinPE GUI entry.
+The `.iso` adds an oscdimg ISO9660/UDF header (`CD001` PVD, UDF `BEA01`) in
+sectors 0..1247, an MBR in sector 0, and the same FAT32 partition at LBA 2048.
+Write mode: **DD only** (Rufus DD image mode; Etcher/dd verbatim); not an El
+Torito disc, no legacy/CSM path, Secure Boot must be off.
+
+Verification of the image: MBR/BPB fields, volume label, 37 files; driver,
+WinPE files and CloverX64 hashed byte-identical to their sources; config
+parsed and checked; Clover loader excluded.  The image was not booted in the
+rig this round (the rig path loads the driver from the Bochs container, not
+from a USB image); a UEFI boot of the delivered ISO in OVMF was not completed
+within this round's time budget.
+
+## 6. audit-3 H-3 — `SSE42HV_WINPE_THUNK_BASE 0x557000`
+
+**Not reachable in a normal boot.**  `git grep` shows exactly one definition
+(`Internal.h:154`, plain `#define … 0`, not `#ifndef`-guarded) and four
+references, all inside `#if SSE42HV_WINPE_THUNK_SRC` blocks in `VmxExit.c`
+(4519/4632/10559/12622).  No `.dsc/.inf/.dec/.ps1` references the symbol, so
+no build flag can enable it.  The built hw image's map has no
+`VmxTraceWinpeThunkSource` symbol and no WinPE string.  No change needed; the
+address is a rig diagnostic constant compiled out of every shipped image.
+
+## 7. Residual / not validated
+
+* Real-hardware S3 (see §3).  The 2-CPU cycle is Bochs/Clover only.
+* The ConOut block is not capturable in Bochs (GOP console); it is proven to
+  run and hold, but the visible text is only verifiable by photographing the
+  board.  A UART-free board has no other capture channel.
+* The S3 wake-stub breadcrumbs still write COM1 (`0x3F8`) and are not gated by
+  `PcdSse42HvSerialLog`; their polls are bounded so an absent UART cannot hang
+  them, and the writes are harmless on a board with no COM1.
+* File-based logging is still not available post-EBS; the in-memory ring needs
+  a post-mortem dumper.  Next step if a hardware failure needs more than the
+  screen + POST card.
+* The delivered ISO was not boot-tested in the rig this round.

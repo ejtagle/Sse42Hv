@@ -165,6 +165,43 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|FALSE|BOOLEAN|0x00000012
 
+  #
+  # SERIAL-LOG TRANSPORT (2026-12-04).  TRUE (shipped default, every rig): the
+  # bounded 16550 library writes DEBUG() output to its port.  FALSE: the whole
+  # DEBUG transport becomes a no-op AT THE TRANSPORT LAYER - SerialPortWrite()
+  # returns before touching PcdSerialRegisterBase, so there is no I/O
+  # instruction to 0x2F8/0x3F8, no THRE/TEMT polling, no timeout accounting and
+  # no self-disable timer.  This exists for a board with NO serial ports at all:
+  # a probe/read on an absent UART is at best slow and at worst a boot-time hang.
+  #
+  # WHAT IT DOES NOT DO: it does not touch PcdDebugPropertyMask.  The v34
+  # mistake was setting that PCD to 0x4, which cleared DEBUG_PRINT_ENABLED and
+  # silenced every DEBUG() line *and* changed what the ASSERT machinery compiled
+  # in - a whole debugging round was spent on conclusions drawn from an image
+  # that could not print them.  The shipped value stays 0x6 (PRINT+CODE,
+  # ASSERT off) with this switch FALSE: DEBUG() calls still compile and still
+  # evaluate their arguments, they simply reach a writer that discards the
+  # bytes.  KAT pass/fail, the refusal paths and the POST codes are unchanged.
+  #
+  # Also gates the rig memory ring (Sse42HvDebugTransport=1): a hardware image
+  # must never announce its ring on Bochs-only ports 0x4E0..0x4EC.  The ring
+  # stays DEFAULT OFF in both cases.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvSerialLog|TRUE|BOOLEAN|0x00000024
+
+  #
+  # HARDWARE-PROFILE VISIBILITY (2026-12-04).  TRUE: the driver prints a
+  # handful of bounded milestone lines to the UEFI console (gST->ConOut) so a
+  # board with no serial port can still be diagnosed from a photograph.  FALSE
+  # (shipped default, every rig): no ConOut writes at all - the rigs' evidence
+  # is COM2/VGA captures and their profiles must not grow console output.
+  #
+  # The lines are only ever emitted from the driver's own code before the OS
+  # loader starts; they do not replace DEBUG(), they complement it on a machine
+  # where DEBUG() has nowhere to go.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole|FALSE|BOOLEAN|0x00000025
+
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
   #
@@ -403,3 +440,14 @@ gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse|FALSE|BOOLEAN|0x00000023
   gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchCount|0|UINT32|0x00000015
 
   gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchMode|0|UINT32|0x00000016
+
+  #
+  # HARDWARE-PROFILE CONSOLE HOLD (ms).  How long the milestone block printed by
+  # PcdSse42HvHwConsole stays on screen before the driver returns to the
+  # firmware/Clover, which will redraw the screen.  Without a hold the lines are
+  # visible for a fraction of a second and cannot be photographed; a value of 0
+  # disables the hold.  Only consulted when PcdSse42HvHwConsole is TRUE, and it
+  # is a BOUNDED gBS->Stall, never a loop.  Default 0 (rigs, diagnostics);
+  # the hardware profile sets 15000 (15 s).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvHwConsoleHoldMs|0|UINT16|0x00000026

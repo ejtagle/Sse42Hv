@@ -98,6 +98,13 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvHaltOnUnhandledExit
   gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable
 gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm
+  #
+  # Release-profile DEBUG transport switch (serial vs no output) and the
+  # hardware-profile ConOut milestones.  Both are FeaturePcds because
+  # DxeMain.c/SerialPortLib use FeaturePcdGet().
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvSerialLog
+  gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3
 gSse42HvTokenSpaceGuid.PcdSse42HvTestForceRefuse
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot
@@ -123,6 +130,10 @@ gSse42HvTokenSpaceGuid.PcdSse42HvVm86GpHalt
 [FixedPcd]
   gSse42HvTokenSpaceGuid.PcdSse42HvPm1aCntPort
   gSse42HvTokenSpaceGuid.PcdSse42HvCpuGateFault
+  #
+  # Hardware-profile console hold (ms); 0 = no hold (rigs).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvHwConsoleHoldMs
   #
   # Exit-path benchmark sizing (0 = disabled).  Only read by VmxBench.c, and
   # that file's contents are compiled out unless the DSC passes

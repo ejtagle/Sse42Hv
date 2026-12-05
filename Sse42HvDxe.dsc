@@ -106,6 +106,12 @@
 
   gSse42HvTokenSpaceGuid.PcdSse42HvExitBenchMode|0
   #
+  # Hardware-profile console hold (ms); see the DEC.  Only consulted when
+  # PcdSse42HvHwConsole is TRUE.  -Profile hw sets 15000 after a clean boot
+  # has been demonstrated (test S3 last).
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvHwConsoleHoldMs|0
+  #
   # FIFO control.  This applied to BaseSerialPortLib16550, which derived its
   # burst size from it: 0x07 meant "FIFO enabled, 16 bytes" and filled a
   # whole FIFO per LSR wait, so on the emulated 16550 (whose FIFO exists only
@@ -219,6 +225,24 @@
   # Never ship a build with this TRUE.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|FALSE
+
+  #
+  # Release-profile DEBUG transport switch (see the DEC).  TRUE here so the
+  # rigs and every ordinary build keep the bounded 16550 writer.  The
+  # hardware profile (tools\build_hw.ps1 -Profile hw) rewrites this to FALSE:
+  # SerialPortWrite becomes a no-op before any port I/O, while
+  # PcdDebugPropertyMask stays 0x6 and every KAT/refusal/POST decision is
+  # byte-identical.  Do not "simplify" this by lowering PcdDebugPropertyMask.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvSerialLog|TRUE
+
+  #
+  # Hardware-profile ConOut milestones (see the DEC).  FALSE in every rig
+  # profile; only -Profile hw sets it TRUE.  The hold below is a bounded
+  # gBS->Stall so the lines can be photographed before the next boot stage
+  # redraws the screen.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvHwConsole|FALSE
 
   #
   # S3 wake-vector announce ports (0x4FA..0x4FD).  FALSE in the shipped image
