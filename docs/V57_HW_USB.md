@@ -237,3 +237,42 @@ address is a rig diagnostic constant compiled out of every shipped image.
   with a payload-identical probe copy (§5); a boot on the target board is the
   remaining unknown, and re-probing the exact rebuilt blob in the Bochs/OVMF
   harness was not reproducible in this round.
+
+## 8. V57b correction — the target board is legacy-BIOS only
+
+The P5G41T-M LX has no UEFI firmware at all, so the UEFI image above cannot boot
+it.  A second artifact was built for the legacy BIOS from the same driver and
+the same two rig media:
+
+`out\Sse42Hv_USB_legacy.img` — 639,959,040 B (610.3 MiB), sha256
+`79525CCFF2923D05A81F02136539E0CFF08B89B93512FC63EB391EA191690124`.
+README `out\Sse42Hv_USB_legacy_README.md`.
+
+Layout: MBR `boot0af` + two FAT32 (0x0C) partitions, because Clover's BIOS
+chain loads a FILE named `\BOOT` while WinPE owns a DIRECTORY of that name:
+
+* partition 1 (96 MiB, ACTIVE): VBR = Clover `boot1f32`; `\BOOT` = boot7
+  (450,048 B); the CloverEFI tree; `drivers/BIOS/Sse42HvDxe.efi`;
+  `config.plist` with `Timeout=3`, `Fast=true`, `DefaultVolume=WINPE`,
+  `DefaultLoader=\EFI\Microsoft\Boot\bootmgfw.efi`.
+* partition 2 (514 MiB): the WinPE rig partition, byte-identical except its
+  BPB hidden-sectors/label and a root-directory `WINPE` label entry (Clover
+  reads the label from the directory, not the BPB).
+
+There is no Windows PBR and no BIOS `bootmgr` in this image: CloverEFI is a
+UEFI environment built on the legacy BIOS, so it loads bootmgfw.efi as an EFI
+application — exactly the mechanism the Clover rigs use for the Linux container.
+
+Evidence (SeaBIOS + Bochs, the same firmware path as the rigs):
+
+* Clover's own log on the stick says
+  `Loading sse42hvdxe_hw_s3test.efi status=Success`, scans three volumes, and
+  creates `Loader entry created for ...\EFI\microsoft\Boot\bootmgfw.efi`.
+* With the label+Fast config the same image then produces a sustained BIOS
+  INT 13h VM86-thunk storm (CloverEFI Block I/O feeding bootmgfw) and 224,000
+  VM exits in a 200 s run, versus 28,000 exits and a static GUI in the
+  no-label/no-Fast run.  KAT 171/0 in both.
+* WinPE reaching `X:\Windows\System32>` was not observed in Bochs (WinPE boot is
+  ~40 min there); the legacy chain up to bootmgfw loading is proven.
+
+The UEFI image (`Sse42Hv_USB.img`/`.iso`) is kept but is NOT for this board.
