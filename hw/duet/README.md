@@ -180,7 +180,12 @@ verbatim so the provenance is unambiguous.
 | `extract_winpe.py`, `extract_wim.py` | unpack the Microsoft WinPE inputs |
 | `nmake_proxy.c`, `nmake_proxy.exe` | tiny `nmake` shim used to get the old EDK2 build running |
 | `bs32.dis.txt` | annotated disassembly of the patched VBR |
-| `build.meta.txt`, `genfds*_cmd.txt`, `nmake_*.txt`, `shell_env.txt`, `bc_test.txt` | build provenance: exact commands, environment and timing |
+| `build.meta.txt`, `genfds*_cmd.txt`, `nmake_args.txt`, `bc_test.txt` | build provenance: exact commands and timing |
+
+`nmake_env.txt` and `shell_env.txt` were deliberately **not** imported: they
+are full environment dumps that embed the machine-specific DeepSeek Harness
+install path, and `build_fv.cmd` / `build_duet_rel.cmd` set every variable
+needed for the build themselves. They are not build inputs.
 
 ## Small binaries kept here
 

@@ -572,7 +572,7 @@ index d07c0bb25c6d2b6775538184611b629b7f1f38d1..fbea9ef08c4ec1cceffbfcf76a93c15f
  OnVirtualAddressChangeFs (
 diff --git a/DuetPkg/FSVariable/NvRuntimeFlush.c b/DuetPkg/FSVariable/NvRuntimeFlush.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..7525e7820dfe4a9234f6130fb552720a77575f46
+index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388c5a412bd
 --- /dev/null
 +++ b/DuetPkg/FSVariable/NvRuntimeFlush.c
 @@ -0,0 +1,1058 @@
@@ -616,7 +616,7 @@ index 0000000000000000000000000000000000000000..7525e7820dfe4a9234f6130fb552720a
 +  resets the machine; only the variables written after ExitBootServices are
 +  lost, exactly as before.
 +
-+  Copyright (c) 2026, Sse42Hv project. All rights reserved.<BR>
++  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.<BR>
 +  This program and the accompanying materials
 +  are licensed and made available under the terms and conditions of the BSD License
 +  which accompanies this distribution.  The full text of the license may be found at
@@ -1752,7 +1752,7 @@ index 777adea93626a6b710a3b0323d4bc0ee42a97497..b63acc9854f3481781c41f5c615ddeab
  #endif // _EFI_FLASH_LAYOUT
 diff --git a/DuetPkg/Include/Protocol/DuetNvFlush.h b/DuetPkg/Include/Protocol/DuetNvFlush.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..52061b487b2427a774355d60e87770fbcbcaee82
+index 0000000000000000000000000000000000000000..89c8da2320db4ec285223c8fb4e9124797b49fa8
 --- /dev/null
 +++ b/DuetPkg/Include/Protocol/DuetNvFlush.h
 @@ -0,0 +1,81 @@
@@ -1770,7 +1770,7 @@ index 0000000000000000000000000000000000000000..52061b487b2427a774355d60e87770fb
 +  The interface is a single call: Flush().  It returns quickly and never
 +  blocks the reset for long; the caller must reset even when the call fails.
 +
-+  Copyright (c) 2026, Sse42Hv project. All rights reserved.<BR>
++  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.<BR>
 +  This program and the accompanying materials
 +  are licensed and made available under the terms and conditions of the BSD License
 +  which accompanies this distribution.  The full text of the license may be found at
