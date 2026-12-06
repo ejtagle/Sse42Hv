@@ -216,7 +216,23 @@ These are directories, not single artifacts; sizes are the on-disk totals on
 | `cloverbuild` | 256 MB | Clover build area with `edk2/` + `s3fw/`; generated |
 
 The prebuilt r4428/r4961 binaries are the only hard-to-replace pieces; they
-are committed in `hw/blobs/clover/`.
+are committed in `hw/blobs/clover/`. **Only `boot7`'s 3,584-byte start block is
+rebuildable from source** (and it is byte-reproducible); the payload and both
+`CLOVERX64.EFI` are opaque, and r4428/r4961 were never run on hardware - see
+`hw/clover/README.md` §6-7.
+
+The upstream baselines are pinned in [`hw/clover/README.md`](hw/clover/README.md):
+
+| baseline | upstream commit | supplied archive SHA256 |
+|---|---|---|
+| `CloverBootloader-master` (post-r5176 trunk) | `f9e97c85b001efae4015dcfbd9f52605de95aa28` | `C4BD837738FA311800A7B27DB0ADD3EC943FC289B5DF728AD4CB4A3651BC70AC` |
+| `OpenCorePkg-master` (Clover fork, 1.0.9) | `c13ae0ffe5cbddfe7aaaab706e661e83e8676a1c` | `6696699419568191056582183407010F779BF898CFD9A6D31F3A48B609C034E7` |
+
+They are unmodified apart from the six patches in `hw/clover/patches/`
+(11 files). The digest rows below hash the *working* `clover_*` trees with the
+section 3.4 formula, which is not the same as the archive digests quoted in
+`hw/clover/README.md` §1; use the README digest to verify an archive, these to
+verify a working tree.
 
 ### 3.3 Environments and scratch
 

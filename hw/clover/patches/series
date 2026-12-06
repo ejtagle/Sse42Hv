@@ -1,0 +1,10 @@
+# Apply in this order to a clean CloverBootloader-master tree (upstream commit
+# f9e97c85b001efae4015dcfbd9f52605de95aa28). From the root of the extraction:
+#   git -c core.autocrlf=false apply -p1 --whitespace=nowarn ../hw/clover/patches/0001-....patch
+# See ../README.md sections 2 and 4.
+0001-basetools-build-with-modern-msvc.patch
+0002-mdepkg-clang-cl-compat.patch
+0003-cpudxe-no-serialportlib.patch
+0004-refit-lp64-assert-for-msvc.patch
+0005-clover-enable-pi-s3-bootscript.patch
+0006-clover-fv-shrink-and-refit-off.patch

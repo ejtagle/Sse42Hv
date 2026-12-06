@@ -10,6 +10,7 @@ hw/
   duet/       patches against edk2-stable201808, build/probe scripts, README
   bochs/      USB-enabled Bochs config diff, VS2019 project files, prebuilt exe
   docs/       out/*.md evidence docs + the workspace docs\ archive
+  clover/     Clover + OpenCorePkg baselines, patch series, boot7 recipe
   blobs/      small irreplaceable drivers/FV/boot sectors/Clover binaries
 ```
 
@@ -26,6 +27,11 @@ Start with:
   needs (ACPICA/IASL, NASM, Python 2.7, Perl, m4/flex/bison, MSVC) with version,
   hash and whether we patch it. Only ACPICA is patched; the patch is in
   `toolchain/patches/`.
+* [`clover/README.md`](clover/README.md) - the pinned Clover post-r5176 trunk
+  (`f9e97c85b`) and OpenCorePkg fork (`c13ae0ff`, 1.0.9): supplied-archive
+  hashes, the **six-patch** Clover series in `clover/patches/`, the verified
+  `boot7` start-block recipe, and which bytes of the old release binaries are
+  actually rebuildable.
 * [`docs/README.md`](docs/README.md) - what the DUET/CSM/USB/thunk evidence
   documents record and which hashes in them are stale.
 * [`blobs/README.md`](blobs/README.md) - every committed binary with its role
@@ -56,5 +62,8 @@ NV runtime-flush hooks are ours. The Bochs executable is a local MSVC 2019
 build of a 3.1.devel tree with USB host controllers and the debugger enabled;
 the config and project files are committed, the whole source tree is not. The
 Clover r4428/r4961 binaries are prebuilt `CLOVERX64.EFI` + `boot7` extracted
-from the old v2.4k payloads. The documentation is the `out/*.md` evidence set
-plus the previously unversioned workspace `docs\` archive.
+from the old v2.4k payloads; they were never run on hardware (only the failing
+r5176 was), and only `boot7`'s 3,584-byte start block is rebuildable from the
+pinned Clover tree (recipe in `clover/README.md`). The documentation is the
+`out/*.md` evidence set plus the previously unversioned workspace `docs\`
+archive.

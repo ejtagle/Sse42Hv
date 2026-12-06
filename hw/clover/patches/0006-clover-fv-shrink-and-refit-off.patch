@@ -1,0 +1,43 @@
+diff --git a/Clover.fdf b/Clover.fdf
+--- a/Clover.fdf
++++ b/Clover.fdf
+@@ -37,7 +37,7 @@
+ !endif
+ 
+ BlockSize          = 0x10000
+-NumBlocks          = 0x2a
++NumBlocks          = 0x14
+ FvAlignment        = 16         #FV alignment and FV attributes setting.
+ ERASE_POLARITY     = 1
+ MEMORY_MAPPED      = TRUE
+diff --git a/Clover.dsc b/Clover.dsc
+--- a/Clover.dsc
++++ b/Clover.dsc
+@@ -906,14 +906,19 @@
+   }
+ !endif
+ 
+-rEFIt_UEFI/refit.inf {
+-  #
+-  # Enable debug output.
+-  #
+-  <PcdsFixedAtBuild>
+-    gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x07
+-    gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000042
+-}
++# CLOVERX64.efi (rEFIt_UEFI/refit.inf) is compiled out of this firmware build.
++# The Clover application in this tree assumes an LP64 compiler (static_assert
++# sizeof(long)==8 in rEFIt_UEFI/PlatformEFI/posix/stdint.h, and C++ template
++# partial specialisations in cpp_foundation that clang-cl rejects), so the
++# release CLOVERX64.efi is used with the freshly built DUETEFIMAINFVX64 FV.
++#rEFIt_UEFI/refit.inf {
++#  #
++#  # Enable debug output.
++#  #
++#  <PcdsFixedAtBuild>
++#    gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x07
++#    gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000042
++#}
+ 
+ #from OpenCore
+ [PcdsPatchableInModule]

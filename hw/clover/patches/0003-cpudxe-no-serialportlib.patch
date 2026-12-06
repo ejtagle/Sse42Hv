@@ -1,0 +1,23 @@
+diff --git a/UefiCpuPkg/CpuDxe/CpuPageTable.c b/UefiCpuPkg/CpuDxe/CpuPageTable.c
+--- a/UefiCpuPkg/CpuDxe/CpuPageTable.c
++++ b/UefiCpuPkg/CpuDxe/CpuPageTable.c
+@@ -11,7 +11,6 @@
+ #include <Base.h>
+ #include <Uefi.h>
+ #include <Library/PeCoffGetEntryPointLib.h>
+-#include <Library/SerialPortLib.h>
+ #include <Library/SynchronizationLib.h>
+ #include <Library/PrintLib.h>
+ #include <Protocol/SmmBase2.h>
+@@ -1316,9 +1316,9 @@
+   }
+ 
+   //
+-  // Initialize the serial port before dumping.
++  // Clover: Clover.dsc has no SerialPortLib instance, so the serial-port
++  // init upstream does before DumpCpuContext is skipped here.
+   //
+-  SerialPortInitialize ();
+   //
+   // Display ExceptionType, CPU information and Image information
+   //

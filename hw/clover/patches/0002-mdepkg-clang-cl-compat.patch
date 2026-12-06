@@ -1,0 +1,139 @@
+diff --git a/MdePkg/Library/BaseIoLibIntrinsic/IoLibMsc.c b/MdePkg/Library/BaseIoLibIntrinsic/IoLibMsc.c
+--- a/MdePkg/Library/BaseIoLibIntrinsic/IoLibMsc.c
++++ b/MdePkg/Library/BaseIoLibIntrinsic/IoLibMsc.c
+@@ -21,6 +21,19 @@
+ // Microsoft Visual Studio 7.1 Function Prototypes for I/O Intrinsics.
+ //
+ 
++#if defined (__clang__)
++//
++// clang-cl dropped the _inp/_outp family; use the __in* / __out* builtins.
++//
++#include <intrin.h>
++#pragma intrinsic(__inbyte)
++#pragma intrinsic(__inword)
++#pragma intrinsic(__indword)
++#pragma intrinsic(__outbyte)
++#pragma intrinsic(__outword)
++#pragma intrinsic(__outdword)
++#pragma intrinsic(_ReadWriteBarrier)
++#else
+ int            _inp (unsigned short port);
+ unsigned short _inpw (unsigned short port);
+ unsigned long  _inpd (unsigned short port);
+@@ -36,6 +36,7 @@
+ #pragma intrinsic(_outpw)
+ #pragma intrinsic(_outpd)
+ #pragma intrinsic(_ReadWriteBarrier)
++#endif
+ 
+ //
+ // _ReadWriteBarrier() forces memory reads and writes to complete at the point
+@@ -68,7 +68,7 @@
+   UINT8                             Value;
+ 
+   _ReadWriteBarrier ();
+-  Value = (UINT8)_inp ((UINT16)Port);
++  Value = ((UINT8)__inbyte ((UINT16)Port));
+   _ReadWriteBarrier ();
+   return Value;
+ }
+@@ -96,7 +96,7 @@
+   )
+ {
+   _ReadWriteBarrier ();
+-  (UINT8)_outp ((UINT16)Port, Value);
++  __outbyte ((UINT16)Port, Value);
+   _ReadWriteBarrier ();
+   return Value;
+ }
+@@ -126,7 +126,7 @@
+ 
+   ASSERT ((Port & 1) == 0);
+   _ReadWriteBarrier ();
+-  Value = _inpw ((UINT16)Port);
++  Value = ((UINT16)__inword ((UINT16)Port));
+   _ReadWriteBarrier ();
+   return Value;
+ }
+@@ -156,7 +156,7 @@
+ {
+   ASSERT ((Port & 1) == 0);
+   _ReadWriteBarrier ();
+-  _outpw ((UINT16)Port, Value);
++  __outword ((UINT16)Port, Value);
+   _ReadWriteBarrier ();
+   return Value;
+ }
+@@ -186,7 +186,7 @@
+ 
+   ASSERT ((Port & 3) == 0);
+   _ReadWriteBarrier ();
+-  Value = _inpd ((UINT16)Port);
++  Value = ((UINT32)__indword ((UINT16)Port));
+   _ReadWriteBarrier ();
+   return Value;
+ }
+@@ -216,7 +216,7 @@
+ {
+   ASSERT ((Port & 3) == 0);
+   _ReadWriteBarrier ();
+-  _outpd ((UINT16)Port, Value);
++  __outdword ((UINT16)Port, Value);
+   _ReadWriteBarrier ();
+   return Value;
+ }
+diff --git a/MdePkg/Library/BaseLib/BaseLib.inf b/MdePkg/Library/BaseLib/BaseLib.inf
+--- a/MdePkg/Library/BaseLib/BaseLib.inf
++++ b/MdePkg/Library/BaseLib/BaseLib.inf
+@@ -218,8 +218,8 @@
+   X64/Lfence.nasm
+ 
+   X64/CpuBreakpoint.c | MSFT
+-  X64/WriteMsr64.c | MSFT
+-  X64/ReadMsr64.c | MSFT
++  X64/WriteMsr64.nasm
++  X64/ReadMsr64.nasm
+   X64/CpuPause.nasm| MSFT
+   X64/DisableInterrupts.nasm| MSFT
+   X64/EnableInterrupts.nasm| MSFT
+diff --git a/MdePkg/Library/BaseSynchronizationLib/InterlockedDecrementMsc.c b/MdePkg/Library/BaseSynchronizationLib/InterlockedDecrementMsc.c
+--- a/MdePkg/Library/BaseSynchronizationLib/InterlockedDecrementMsc.c
++++ b/MdePkg/Library/BaseSynchronizationLib/InterlockedDecrementMsc.c
+@@ -11,7 +11,7 @@
+ **/
+ 
+ long _InterlockedDecrement(
+-   long * lpAddend
++   volatile long * lpAddend
+ );
+ 
+ #pragma intrinsic(_InterlockedDecrement)
+@@ -35,6 +35,6 @@
+   IN      volatile UINT32           *Value
+   )
+ {
+-  return _InterlockedDecrement ((long *)(Value));
++  return _InterlockedDecrement ((volatile long *)(Value));
+ }
+ 
+diff --git a/MdePkg/Library/BaseSynchronizationLib/InterlockedIncrementMsc.c b/MdePkg/Library/BaseSynchronizationLib/InterlockedIncrementMsc.c
+--- a/MdePkg/Library/BaseSynchronizationLib/InterlockedIncrementMsc.c
++++ b/MdePkg/Library/BaseSynchronizationLib/InterlockedIncrementMsc.c
+@@ -11,7 +11,7 @@
+ **/
+ 
+ long _InterlockedIncrement(
+-   long * lpAddend
++   volatile long * lpAddend
+ );
+ 
+ #pragma intrinsic(_InterlockedIncrement)
+@@ -35,6 +35,6 @@
+   IN      volatile UINT32           *Value
+   )
+ {
+-  return _InterlockedIncrement ((long *)(Value));
++  return _InterlockedIncrement ((volatile long *)(Value));
+ }
+ 

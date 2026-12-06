@@ -1,0 +1,65 @@
+diff --git a/Clover.dsc b/Clover.dsc
+--- a/Clover.dsc
++++ b/Clover.dsc
+@@ -800,10 +800,38 @@
+   #FD
+   #IntelFrameworkModulePkg/Universal/Acpi/AcpiS3SaveDxe/AcpiS3SaveDxe.inf
+   #SaveResume/AcpiS3SaveDxe/AcpiS3SaveDxe.inf
+-  #MdeModulePkg/Universal/Acpi/S3SaveStateDxe/S3SaveStateDxe.inf
++  #
++  # PI S3 boot-script stack, enabled for the S3 test rig.
++  #
++  # PcdLib trap: the platform-wide PcdLib is BasePcdLibNull (line 127), whose
++  # PcdGetBool() just returns 0.  S3SaveStateDxe gates everything on
++  # PcdGetBool(PcdAcpiS3Enable) (S3SaveState.c:905), so with the default it
++  # returns EFI_UNSUPPORTED and EFI_S3_SAVE_STATE_PROTOCOL is never installed.
++  # Override it per module with DxePcdLib: the PCD DXE driver is in the FV and
++  # in APRIORI DXE, and PcdAcpiS3Enable's default in MdeModulePkg.dec is TRUE.
++  # The override also reaches the S3BootScriptLib instance linked into this
++  # module, which needs a real (dynamic) PcdS3BootScriptTablePrivateDataPtr.
++  #
++  MdeModulePkg/Universal/Acpi/S3SaveStateDxe/S3SaveStateDxe.inf {
++    <LibraryClasses>
++      PcdLib|MdePkg/Library/DxePcdLib/DxePcdLib.inf
++      # DxeS3BootScriptLib pulls PciSegmentLib, which this platform never maps.
++      PciSegmentLib|MdePkg/Library/BasePciSegmentLibPci/BasePciSegmentLibPci.inf
++  }
+   #MdeModulePkg/Universal/Acpi/SmmS3SaveState/SmmS3SaveState.inf
+-  #MdeModulePkg/Universal/Acpi/BootScriptExecutorDxe/BootScriptExecutorDxe.inf
++  #
++  # Resume side.  Compiled in, but see the note in Clover.fdf: on DUET there is
++  # no PEI phase (so S3Resume2Pei can never run) and no LockBox producer (so
++  # this driver's Depex, gEfiLockBoxProtocolGuid, can never be satisfied).
++  #
++  MdeModulePkg/Universal/Acpi/BootScriptExecutorDxe/BootScriptExecutorDxe.inf {
++    <LibraryClasses>
++      PcdLib|MdePkg/Library/DxePcdLib/DxePcdLib.inf
++      PciSegmentLib|MdePkg/Library/BasePciSegmentLibPci/BasePciSegmentLibPci.inf
++  }
+   #SaveResume/BootScriptExecutorDxe/BootScriptExecutorDxe.inf
++  # Not built: a PEIM cannot be dispatched by the DUET EfiLdr -> DxeIpl -> DxeCore
++  # boot flow, which has no PEI core and no PPI database at all.
+   #UefiCpuPkg/Universal/Acpi/S3Resume2Pei/S3Resume2Pei.inf
+ 
+   # Bios Thunk
+diff --git a/Clover.fdf b/Clover.fdf
+--- a/Clover.fdf
++++ b/Clover.fdf
+@@ -256,10 +256,15 @@
+     # FD
+ #INF  IntelFrameworkModulePkg/Universal/Acpi/AcpiS3SaveDxe/AcpiS3SaveDxe.inf
+ #INF  SaveResume/AcpiS3SaveDxe/AcpiS3SaveDxe.inf
+-#INF  MdeModulePkg/Universal/Acpi/S3SaveStateDxe/S3SaveStateDxe.inf
++# PI S3 boot-script stack, enabled for the S3 test rig (both modules are in
++# Clover.dsc with a PcdLib|DxePcdLib override for the BasePcdLibNull trap).
++INF  MdeModulePkg/Universal/Acpi/S3SaveStateDxe/S3SaveStateDxe.inf
+ #INF  MdeModulePkg/Universal/Acpi/SmmS3SaveState/SmmS3SaveState.inf
+-#INF  MdeModulePkg/Universal/Acpi/BootScriptExecutorDxe/BootScriptExecutorDxe.inf
++INF  MdeModulePkg/Universal/Acpi/BootScriptExecutorDxe/BootScriptExecutorDxe.inf
+ #INF  SaveResume/BootScriptExecutorDxe/BootScriptExecutorDxe.inf
++# S3Resume2Pei is a PEIM: the DUET boot flow in this tree (EfiLdr -> DxeIpl
++# -> DxeCore -> a single DXE-only FV) has no PEI core, no PEI dispatch and no
++# PPI database, so it could never be dispatched.  Left out on purpose.
+ #INF  UefiCpuPkg/Universal/Acpi/S3Resume2Pei/S3Resume2Pei.inf
+ 
+     # Misc
