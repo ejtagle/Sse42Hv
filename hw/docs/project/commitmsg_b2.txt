@@ -1,0 +1,58 @@
+fix(vmx): leave the PG=0 illusion coherent across a 64->32-bit mode switch
+
+The Windows 11 25H2 boot manager (bootmgfw.efi) runs a 64->32-bit thunk at
+rip=0x6D0F93 (mov cr0 clearing PG, then rdmsr/bts/wrmsr of EFER to set LME)
+and then calls into 32-bit code with paging off.  That is exactly the shape
+the PG=0 illusion exists for, and it was engaging - but wrongly:
+
+  * VmxSyncGuestLma derived EFER.LMA from the REAL CR0, whose PG is forced
+    to 1 while the illusion is armed.  So the guest's `mov cr0` that clears
+    PG kept LMA=1, and the same exit then committed the deferred CR3
+    (0x1AB000, bootmgfw's long-mode PML4) and rewrote the CR0 read shadow to
+    PG=1, ending the illusion before one instruction of the guest's unpaged
+    code ran.  The guest resumed in 32-bit PAE with a PML4 in CR3: rip
+    0x6D0FA5 is not mapped by it, the #PF could not be delivered (bootmgfw's
+    IDT is its own), and the machine triple-faulted.  Measured trace:
+    rip=0x6D0F93 CR0w(0x80010033 -> 0x10033) -> SPon -> LMA committed in the
+    SAME exit -> triple fault at 0x6D0FA5.
+
+    Fix: derive LMA from the guest-visible CR0.PG (read shadow) when the
+    illusion is armed, and delete the commit-at-LMA hack.  The architectural
+    commit point is the guest's CR0.PG=1 write, which always traps because
+    the processor compares the written value against the CR0 READ SHADOW
+    (SDM 3C 25.6.2; Bochs cpu/vmexit.cc VMexit_CR0_Write), and the shadow
+    reports PG=0.  HandleCrAccess' shadow-paging-OFF branch installs
+    ShadowCr3 there and the following VmxSyncGuestLma derives LMA=1.
+
+  * With that, the very next VM entry died with basic=34 (MsrLoading) at
+    rip=0x6D0F96: the VM-entry MSR-load list tried to load IA32_EFER with
+    LME=1 while the forced real CR0.PG=1 ("attempt to change LME while
+    paging is enabled").  While the illusion is armed the hardware must load
+    LME=LMA=0 and the guest keeps its own LME in the shadow (its RDMSR sees
+    it).  New VmxRefreshEferMsrList() computes the loadable value and is
+    called from VmxSetGuestEfer, VmxEnableEferMsrLists, every ShadowPaging
+    flip (CR0 path, SIPI/VM86 leave, S3 wake forward) and once per VM entry
+    as a safety net.
+
+Measured on the WinPE rig with the fix: no VM-entry failure, no triple
+fault, no platform reset; the guest executes its 32-bit thunk instruction by
+instruction (single-step trace: 0x6D0F98 -> 0x6D0F9D -> 0x6D0FA3 -> 0x6D0FA6)
+and then calls the function pointer it popped from its own stack, which is 0
+- the next blocker (the guest jumps to linear 0, executes the real-mode IVT
+as code and #GPs with its long-mode IDT still loaded).
+
+Diagnostics added (all bounded, always-printed on mode transitions only,
+because the firmware's debug mask 0x80400040 filters DEBUG_WARN - which is
+why the illusion being ARMED was invisible in the earlier WinPE logs):
+  - VmxTraceModeEvent(): per-CPU ring + one line per CR0/CR3/EFER event with
+    the full RIP/CS/CR3/read-shadow/EFER triplet, dumped by HandleTripleFault;
+  - HandleTripleFault now prints the architectural VMCS RIP next to the
+    software shadow, CS selector/AR/base, CS.L/D, the CR0 read shadow and
+    the paging-independent physical bytes at the faulting address;
+  - gated-off (0) single-step tracer (#DB + RFLAGS.TF) and #GP interception
+    inside the illusion, which is how the 32-bit thunk was decoded.
+
+Linux rigs with the same sources and PcdSse42HvLinuxDropIoApic=TRUE:
+OVMF 2-CPU /init + KAT 76/76 + x2apic + S3 ARMED, Clover 2-CPU /init + KAT
+76/76 + S3 ARMED + check_CR0 0, Clover 1-CPU S3 WAKE-OK; every run 0
+VM-entry failures, 0 triple faults, 0 resets, 0 panics.

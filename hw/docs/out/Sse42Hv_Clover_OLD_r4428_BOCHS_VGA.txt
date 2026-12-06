@@ -1,0 +1,25 @@
+Sse42Hv: driver entry                                                          7
+stage 7: handing off to the OS loader (display held 15000 ms)                   
+                                                                                
+PREVIOUS RUN: no free record page (record disabled)                             
+ . https://bochs.sourceforge.io                                                 
+ . https://www.nongnu.org/vgabios                                               
+                                                                                
+Bochs VBE Display Adapter enabled                                               
+Sse42Hv: CPU gate PASS                                                          
+Sse42Hv: KAT PASS                                                               
+Sse42Hv: VMX up on 2 of 2 CPU(s)                                                
+Sse42Hv: launching guest (VMLAUNCH)...                                          
+Sse42Hv: launch OK - guest running in VMX non-root                              
+Sse42Hv: S3 ARMED - suspend enabled (RISK: real-HW S3 unvalidated)              
+Sse42Hv: handing off to the OS loader (display held 15000 ms)                   
+                                                                                
+Booting from Hard Disk...                                                       
+7                                                                               
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                

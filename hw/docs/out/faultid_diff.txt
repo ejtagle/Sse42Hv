@@ -1,0 +1,659 @@
+--- Vmx.c.orig
++++ Vmx.c
+@@ -1662,7 +1662,35 @@
+   // launch will fail - but that is better than silently delivering
+   // interrupts to a host IDT that cannot handle them.
+   //
+-  PinCtrls = PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING;
++  //
++  // Defect A: also request the VMX-preemption timer (pin bit 6).  Its expiry
++  // is the only exit that can sample a guest spinning with interrupts
++  // disabled, and VmxExit.c's reason-52 handler is the RIP sampler.  The bit
++  // is only *requested*, never forced: VmxReadCtlMsr masks the request with
++  // the capability MSR's allowed sets, so hardware/emulators that do not
++  // implement the timer drop the bit instead of failing VM entry (Bochs
++  // VMfails a control bit that is not in allowed-1).
++  //
++  PinCtrls = PIN_EXTERNAL_INTERRUPT_EXITING | PIN_NMI_EXITING |
++             PIN_PREEMPTION_TIMER;
++  {
++    UINT32  PinMsrIdx = TrueCtrls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS
++                                  : MSR_IA32_VMX_PINBASED_CTLS;
++    UINT64  PinMsr    = AsmReadMsr64 (PinMsrIdx);
++
++    //
++    // allowed-0 (low half) = must-be-1 bits, allowed-1 (high half) = may-be-1
++    // bits: PIN_PREEMPTION_TIMER is usable only if it is in allowed-1.
++    //
++    DEBUG ((DEBUG_ERROR,
++            "[Sse42Hv] VMX: pin MSR 0x%x=0x%Lx allowed0=0x%x allowed1=0x%x "
++            "request=0x%x ptimer-allowed=%a\n",
++            (UINT32)PinMsrIdx, PinMsr,
++            (UINT32)(PinMsr & 0xFFFFFFFF), (UINT32)(PinMsr >> 32),
++            (UINT32)PinCtrls,
++            ((((UINT32)(PinMsr >> 32)) & PIN_PREEMPTION_TIMER) != 0)
++              ? "yes" : "no"));
++  }
+   PinCtrls = VmxReadCtlMsr (TrueCtrls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS
+                                       : MSR_IA32_VMX_PINBASED_CTLS,
+                             PinCtrls, TrueCtrls);
+@@ -1673,7 +1701,6 @@
+   // each expiry samples GUEST_RIP, which is how a guest spinning with
+   // interrupts disabled becomes visible at all.
+   //
+-  // (VMX-preemption timer not requested: Penryn/Bochs do not advertise it)
+   {
+     UINTN  PinReadback = 0;
+     if (AsmVmread (VMCS_CTRL_PIN, &PinReadback) == 0) {
+@@ -1686,6 +1713,18 @@
+       } else {
+         DEBUG ((DEBUG_INFO,
+                 "[Sse42Hv] VMX: pin-ctrls=0x%Lx (ext-int + NMI exiting armed)\n",
++                (UINT64)PinReadback));
++      }
++      if ((PinReadback & PIN_PREEMPTION_TIMER) != 0) {
++        VmxWrite (VMCS_GUEST_PREEMPTION_TIMER, 0x7FFFFFFF);
++        DEBUG ((DEBUG_ERROR,
++                "[Sse42Hv] VMX: pin-ctrls after mask=0x%Lx - preemption timer "
++                "ARMED counter=0x7FFFFFFF\n",
++                (UINT64)PinReadback));
++      } else {
++        DEBUG ((DEBUG_ERROR,
++                "[Sse42Hv] VMX: pin-ctrls after mask=0x%Lx - preemption timer "
++                "REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable\n",
+                 (UINT64)PinReadback));
+       }
+     }
+--- VmxExit.c.orig
++++ VmxExit.c
+@@ -20,8 +20,10 @@
+ #include <Library/DebugLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/IoLib.h>
++#include <Register/Intel/Msr.h>
+ #include "VmxExit.h"
+ #include "Emulator.h"
++#include "GuestMemory.h"
+ #include "Internal.h"
+ #include "Msr.h"
+ #include "Sipi.h"
+@@ -463,6 +465,427 @@
+   }
+   return FALSE;
+ }
++//
++// ---- Exception identity diagnostic (Defect B) -----------------------------
++//
++// HandleException() re-injects an exception without advancing RIP, so a guest
++// whose handler returns to the faulting instruction faults forever and every
++// VM exit is reason 0.  To identify *which* instruction loops, dump the first
++// few occurrences of each vector in full (vector, RIP, error code, CR2,
++// CS/RFLAGS, CR0/CR3/CR4/EFER, instruction bytes) and keep a small (tag,RIP)
++// histogram so the loop address stays visible after the dump budget is spent.
++//
++// Bounded by construction: fixed tables, capped output, no guest-memory loop,
++// and the only memory access goes through the page walker, which reports
++// failure instead of faulting.  It cannot livelock.
++//
++#define SSE42HV_FAULT_DUMP_PER_VECTOR  5
++#define SSE42HV_FAULT_DUMP_TOTAL       24
++#define SSE42HV_RIP_SAMPLE_SLOTS       8
++#define SSE42HV_RIP_SAMPLE_PERIOD      50000
++#define SSE42HV_RIP_SAMPLE_PRINTS      20
++
++typedef struct {
++  UINT32  Tag;     // guest exception vector, or 52 for a timer sample
++  UINT64  Rip;
++  UINT32  Count;
++} SSE42HV_RIP_SAMPLE;
++
++STATIC UINT32             mFaultDumpPerVector[32];
++STATIC UINT32             mFaultDumpTotal;
++STATIC SSE42HV_RIP_SAMPLE mRipSamples[SSE42HV_RIP_SAMPLE_SLOTS];
++STATIC UINT32             mRipSampleCount;
++STATIC UINT32             mRipSamplePrints;
++
++STATIC
++VOID
++VmxSampleRip (
++  IN UINT32  Tag,
++  IN UINT64  Rip
++  )
++{
++  UINTN  Index;
++  UINTN  Victim;
++
++  if (mRipSampleCount != 0xFFFFFFFF) {
++    mRipSampleCount++;
++  }
++
++  Victim = 0;
++  for (Index = 0; Index < SSE42HV_RIP_SAMPLE_SLOTS; Index++) {
++    if (mRipSamples[Index].Count == 0) {
++      mRipSamples[Index].Tag   = Tag;
++      mRipSamples[Index].Rip   = Rip;
++      mRipSamples[Index].Count = 1;
++      break;
++    }
++    if (mRipSamples[Index].Tag == Tag && mRipSamples[Index].Rip == Rip) {
++      mRipSamples[Index].Count++;
++      break;
++    }
++    if (mRipSamples[Index].Count < mRipSamples[Victim].Count) {
++      Victim = Index;
++    }
++  }
++  if (Index == SSE42HV_RIP_SAMPLE_SLOTS) {
++    // Table full, no match: evict the coldest slot.
++    mRipSamples[Victim].Tag   = Tag;
++    mRipSamples[Victim].Rip   = Rip;
++    mRipSamples[Victim].Count = 1;
++  }
++
++  if ((mRipSampleCount % SSE42HV_RIP_SAMPLE_PERIOD) != 0 ||
++      mRipSamplePrints >= SSE42HV_RIP_SAMPLE_PRINTS) {
++    return;
++  }
++  mRipSamplePrints++;
++  for (Index = 0; Index < SSE42HV_RIP_SAMPLE_SLOTS; Index++) {
++    if (mRipSamples[Index].Count != 0) {
++      DEBUG ((DEBUG_ERROR,
++              "[Sse42Hv] rip-sample#%lu tag=%u rip=0x%lx hits=%lu\n",
++              (UINT64)mRipSampleCount, (UINT32)mRipSamples[Index].Tag,
++              (UINT64)mRipSamples[Index].Rip,
++              (UINT64)mRipSamples[Index].Count));
++    }
++  }
++}
++
++STATIC
++BOOLEAN
++GetGuestBytes (
++  IN  UINT64   Linear,
++  OUT UINT8    *Buffer,
++  IN  UINTN    Length,
++  IN  BOOLEAN  Execute,
++  OUT UINT32   *PfError
++  )
++{
++  GUEST_PAGING_STATE  State;
++  EFI_STATUS          Status;
++  UINTN               Value;
++  UINT32              LocalError;
++
++  *PfError = 0;
++  SetMem (Buffer, Length, 0);
++  ZeroMem (&State, sizeof (State));
++
++  if (EFI_ERROR (VmxRead (VMCS_GUEST_CR0, &Value))) {
++    return FALSE;
++  }
++  State.Cr0 = (UINT64)Value;
++  if (EFI_ERROR (VmxRead (VMCS_GUEST_CR3, &Value))) {
++    return FALSE;
++  }
++  State.Cr3 = (UINT64)Value;
++  if (EFI_ERROR (VmxRead (VMCS_GUEST_CR4, &Value))) {
++    return FALSE;
++  }
++  State.Cr4 = (UINT64)Value;
++  if (EFI_ERROR (VmxRead (VMCS_GUEST_IA32_EFER, &Value))) {
++    // Same fallback as the emulator: some VMX implementations do not expose
++    // the guest EFER field.
++    State.Efer = AsmReadMsr64 (MSR_IA32_EFER);
++  } else {
++    State.Efer = (UINT64)Value;
++  }
++  if (!EFI_ERROR (VmxRead (VMCS_GUEST_CS_SELECTOR, &Value))) {
++    State.Cpl = (UINT8)(Value & 3);
++  }
++  State.PhysicalAddressBits = 36;
++
++  if ((State.Cr0 & CR0_PG) == 0) {
++    //
++    // Paging off: the linear address is the physical address and the IA-32e
++    // walker cannot be used.
++    //
++    return (BOOLEAN)(VmxHostReadGuestPhysical (NULL, Linear, Buffer, Length)
++                     == EFI_SUCCESS);
++  }
++
++  LocalError = 0;
++  if (Execute) {
++    Status = GuestMemoryFetchLinearEx (
++               &State, Linear, Buffer, Length,
++               VmxHostReadGuestPhysical, VmxHostAtomicOrGuestPhysical64, NULL,
++               &LocalError, NULL);
++  } else {
++    Status = GuestMemoryReadLinearEx (
++               &State, Linear, Buffer, Length,
++               VmxHostReadGuestPhysical, VmxHostAtomicOrGuestPhysical64, NULL,
++               &LocalError, NULL);
++  }
++  *PfError = LocalError;
++  return (BOOLEAN)(Status == EFI_SUCCESS);
++}
++
++//
++// Print the guest's page-table entries for one linear address, using the guest
++// CR3 from the VMCS and the VMX-root physical reader.  This shows *which* walk
++// level refuses the translation (absent PDE vs. present=0 PTE, ...).
++//
++STATIC
++VOID
++DumpFaultPageWalk (
++  IN UINT64  Va
++  )
++{
++  UINTN   Cr3;
++  UINT64  Pml4e;
++  UINT64  Pdpte;
++  UINT64  Pde;
++  UINT64  Pte;
++  UINT64  Table;
++  UINTN   Index;
++
++  Pml4e = 0;
++  Pdpte = 0;
++  Pde   = 0;
++  Pte   = 0;
++
++  if (EFI_ERROR (VmxRead (VMCS_GUEST_CR3, &Cr3))) {
++    return;
++  }
++  Table = (UINT64)Cr3 & ~0xFFFULL;
++  Index = (UINTN)((Va >> 39) & 0x1FF);
++  if (EFI_ERROR (VmxHostReadGuestPhysical (NULL, Table + Index * 8, &Pml4e, 8))) {
++    return;
++  }
++  if ((Pml4e & 1) != 0) {
++    Table = Pml4e & 0x000FFFFFFFFFF000ULL;
++    Index = (UINTN)((Va >> 30) & 0x1FF);
++    if (!EFI_ERROR (VmxHostReadGuestPhysical (NULL, Table + Index * 8, &Pdpte, 8)) &&
++        ((Pdpte & 1) != 0) && ((Pdpte & BIT7) == 0)) {
++      Table = Pdpte & 0x000FFFFFFFFFF000ULL;
++      Index = (UINTN)((Va >> 21) & 0x1FF);
++      if (!EFI_ERROR (VmxHostReadGuestPhysical (NULL, Table + Index * 8, &Pde, 8)) &&
++          ((Pde & 1) != 0) && ((Pde & BIT7) == 0)) {
++        Table = Pde & 0x000FFFFFFFFFF000ULL;
++        Index = (UINTN)((Va >> 12) & 0x1FF);
++        (VOID)VmxHostReadGuestPhysical (NULL, Table + Index * 8, &Pte, 8);
++      }
++    }
++  }
++
++  DEBUG ((DEBUG_ERROR,
++          "[Sse42Hv]   walk va=0x%lx cr3=0x%lx pml4e=0x%lx pdpte=0x%lx "
++          "pde=0x%lx pte=0x%lx\n",
++          Va, (UINT64)Cr3, Pml4e, Pdpte, Pde, Pte));
++
++  //
++  // Shape of the guest's identity map: how many 2-MiB PDEs are present in each
++  // of the four page directories reachable from PDPT[0..3].  A full 4-GiB
++  // identity map is 512 per directory; a small count means the decompressor
++  // only mapped the ranges it expected to touch.
++  //
++  {
++    UINT64  Counts[4];
++    UINTN   Dir;
++    UINTN   Slot;
++
++    for (Dir = 0; Dir < 4; Dir++) {
++      Counts[Dir] = 0;
++      Table = (Pml4e & 0x000FFFFFFFFFF000ULL);
++      Index = (UINTN)(((Va >> 39) & 0x1FF));
++      (VOID)Index;
++      if ((Pml4e & 1) == 0) {
++        break;
++      }
++      if (EFI_ERROR (VmxHostReadGuestPhysical (
++                       NULL, Table + ((UINT64)Dir * 8), &Pdpte, 8))) {
++        break;
++      }
++      if (((Pdpte & 1) == 0) || ((Pdpte & BIT7) != 0)) {
++        continue;
++      }
++      Table = Pdpte & 0x000FFFFFFFFFF000ULL;
++      for (Slot = 0; Slot < 512; Slot++) {
++        UINT64  Value = 0;
++        if (EFI_ERROR (VmxHostReadGuestPhysical (
++                         NULL, Table + ((UINT64)Slot * 8), &Value, 8))) {
++          break;
++        }
++        if ((Value & 1) != 0) {
++          Counts[Dir]++;
++        }
++      }
++    }
++    DEBUG ((DEBUG_ERROR,
++            "[Sse42Hv]   pdn: dir0=%lu dir1=%lu dir2=%lu dir3=%lu\n",
++            Counts[0], Counts[1], Counts[2], Counts[3]));
++  }
++}
++
++STATIC
++VOID
++DumpExceptionFault (
++  IN UINT32  Vector,
++  IN UINTN   ExitIntrInfo
++  )
++{
++  UINTN    Rip;
++  UINTN    ErrCode;
++  UINTN    Cs;
++  UINTN    Rflags;
++  UINTN    Cr0;
++  UINTN    Cr3;
++  UINTN    Cr4;
++  UINTN    Efer;
++  UINT64   Cr2;
++  UINT8    Bytes[16];
++  UINT32   PfError;
++  BOOLEAN  HaveBytes;
++  BOOLEAN  HaveErrorCode;
++
++  if (Vector >= 32) {
++    return;
++  }
++  if (mFaultDumpPerVector[Vector] >= SSE42HV_FAULT_DUMP_PER_VECTOR ||
++      mFaultDumpTotal >= SSE42HV_FAULT_DUMP_TOTAL) {
++    return;
++  }
++  mFaultDumpPerVector[Vector]++;
++  mFaultDumpTotal++;
++
++  Rip          = 0;
++  ErrCode      = 0;
++  Cs           = 0;
++  Rflags       = 0;
++  Cr0          = 0;
++  Cr3          = 0;
++  Cr4          = 0;
++  Efer         = 0;
++  Cr2          = mGuestCr2PerCpu[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU];
++  HaveErrorCode = (ExitIntrInfo & VM_EXIT_INTR_ERROR_CODE_VALID) != 0;
++
++  if (EFI_ERROR (VmxRead (VMCS_GUEST_RIP, &Rip))) {
++    DEBUG ((DEBUG_ERROR, "[Sse42Hv] EXC: GUEST_RIP unreadable\n"));
++    return;
++  }
++  if (HaveErrorCode) {
++    if (EFI_ERROR (VmxRead (VMCS_RO_EXIT_INTERRUPT_ERROR, &ErrCode))) {
++      ErrCode = 0;
++    }
++  }
++  VmxRead (VMCS_GUEST_CS_SELECTOR, &Cs);
++  VmxRead (VMCS_GUEST_RFLAGS, &Rflags);
++  VmxRead (VMCS_GUEST_CR0, &Cr0);
++  VmxRead (VMCS_GUEST_CR3, &Cr3);
++  VmxRead (VMCS_GUEST_CR4, &Cr4);
++  if (EFI_ERROR (VmxRead (VMCS_GUEST_IA32_EFER, &Efer))) {
++    // Fallback used by the emulator as well: not every VMX implementation
++    // exposes the guest EFER field.
++    Efer = AsmReadMsr64 (MSR_IA32_EFER);
++  }
++
++  DEBUG ((DEBUG_ERROR,
++          "[Sse42Hv] EXC#%lu vec=%lu%a rip=0x%lx err=0x%lx cr2=0x%lx "
++          "cs=0x%lx rflags=0x%lx\n",
++          (UINT64)mFaultDumpTotal, (UINT32)Vector,
++          (Vector == VECTOR_PF) ? "(#PF)" :
++          ((Vector == VECTOR_UD) ? "(#UD)" :
++           ((Vector == VECTOR_GP) ? "(#GP)" : "")),
++          (UINT64)Rip, (UINT64)ErrCode, Cr2, (UINT64)Cs, (UINT64)Rflags));
++
++  HaveBytes = GetGuestBytes ((UINT64)Rip, Bytes, sizeof (Bytes), TRUE, &PfError);
++  if (HaveBytes) {
++    DEBUG ((DEBUG_ERROR,
++            "[Sse42Hv]   insn: %02x %02x %02x %02x %02x %02x %02x %02x"
++            " %02x %02x %02x %02x %02x %02x %02x %02x\n",
++            (UINTN)Bytes[0],  (UINTN)Bytes[1],  (UINTN)Bytes[2],
++            (UINTN)Bytes[3],  (UINTN)Bytes[4],  (UINTN)Bytes[5],
++            (UINTN)Bytes[6],  (UINTN)Bytes[7],  (UINTN)Bytes[8],
++            (UINTN)Bytes[9],  (UINTN)Bytes[10], (UINTN)Bytes[11],
++            (UINTN)Bytes[12], (UINTN)Bytes[13], (UINTN)Bytes[14],
++            (UINTN)Bytes[15]));
++  } else {
++    DEBUG ((DEBUG_ERROR,
++            "[Sse42Hv]   insn: unavailable (walk of rip failed, pferr=0x%x)\n",
++            (UINT32)PfError));
++  }
++
++  DEBUG ((DEBUG_ERROR,
++          "[Sse42Hv]   cr0=0x%lx cr3=0x%lx cr4=0x%lx efer=0x%lx err-valid=%a\n",
++          (UINT64)Cr0, (UINT64)Cr3, (UINT64)Cr4, (UINT64)Efer,
++          HaveErrorCode ? "yes" : "no"));
++
++  //
++  // Faulting-address determination.  CR2 is not preserved across the VM exit
++  // on this implementation (it reads 0 in VMX root), but on a #PF exit the
++  // exit qualification carries the faulting linear address - on a data write
++  // it must equal the instruction's computed operand (RAX-4 here) - so use it
++  // and cross-check the guest's own page tables at that address.
++  //
++  {
++    UINTN    Qual = 0;
++    UINT64   FaultVa;
++    UINT8    Prev[16];
++    UINT32   PrevError = 0;
++
++    VmxRead (VMCS_EXIT_QUALIFICATION, &Qual);
++    FaultVa = (UINT64)Qual;
++    if (FaultVa == 0) {
++      FaultVa = Cr2;
++    }
++
++    DEBUG ((DEBUG_ERROR,
++            "[Sse42Hv]   gpr: rax=0x%lx rbx=0x%lx rdx=0x%lx rsp=0x%lx\n",
++            gGuestCurrent->Rax, gGuestCurrent->Rbx, gGuestCurrent->Rdx,
++            gGuestCurrent->OrigRsp));
++
++    if (Vector == VECTOR_PF) {
++      UINT8    Probe;
++      UINT32   MapError = 0;
++      BOOLEAN  Mapped;
++
++      Mapped = GetGuestBytes (FaultVa, &Probe, 1, FALSE, &MapError);
++      DEBUG ((DEBUG_ERROR,
++              "[Sse42Hv]   #PF faddr=0x%lx mapped-now=%a walk-pferr=0x%x "
++              "P=%u W=%u U=%u I=%u\n",
++              FaultVa, Mapped ? "yes" : "no", (UINT32)MapError,
++              (UINT32)(ErrCode & 1), (UINT32)((ErrCode >> 1) & 1),
++              (UINT32)((ErrCode >> 2) & 1), (UINT32)((ErrCode >> 4) & 1)));
++      DumpFaultPageWalk (FaultVa);
++
++      //
++      // Where the guest's #PF handler lives: with an iret-only stub the
++      // reinjected fault returns straight to the faulting store and loops.
++      //
++      {
++        UINT8   Gate[16];
++        UINTN   IdtBase = 0;
++        UINT64  Offset;
++
++        if (!EFI_ERROR (VmxRead (VMCS_GUEST_IDTR_BASE, &IdtBase)) &&
++            !EFI_ERROR (VmxHostReadGuestPhysical (
++                          NULL, (UINT64)IdtBase + (14 * 16), Gate, 16))) {
++          Offset = (UINT64)Gate[0] | ((UINT64)Gate[1] << 8) |
++                   ((UINT64)Gate[6] << 16) | ((UINT64)Gate[7] << 24) |
++                   ((UINT64)Gate[8] << 32) | ((UINT64)Gate[9] << 40) |
++                   ((UINT64)Gate[10] << 48) | ((UINT64)Gate[11] << 56);
++          DEBUG ((DEBUG_ERROR,
++                  "[Sse42Hv]   idt14: base=0x%lx off=0x%lx sel=0x%x attr=0x%x\n",
++                  (UINT64)IdtBase, Offset,
++                  (UINT32)(Gate[2] | (Gate[3] << 8)), (UINT32)Gate[5]));
++        }
++      }
++    }
++
++    if ((UINT64)Rip >= 16 &&
++        GetGuestBytes ((UINT64)Rip - 16, Prev, sizeof (Prev), TRUE, &PrevError)) {
++      DEBUG ((DEBUG_ERROR,
++              "[Sse42Hv]   prev: %02x %02x %02x %02x %02x %02x %02x %02x"
++              " %02x %02x %02x %02x %02x %02x %02x %02x\n",
++              (UINTN)Prev[0],  (UINTN)Prev[1],  (UINTN)Prev[2],
++              (UINTN)Prev[3],  (UINTN)Prev[4],  (UINTN)Prev[5],
++              (UINTN)Prev[6],  (UINTN)Prev[7],  (UINTN)Prev[8],
++              (UINTN)Prev[9],  (UINTN)Prev[10], (UINTN)Prev[11],
++              (UINTN)Prev[12], (UINTN)Prev[13], (UINTN)Prev[14],
++              (UINTN)Prev[15]));
++    }
++  }
++}
++
++
+ STATIC
+ EXIT_ACTION
+ HandleException (
+@@ -482,6 +905,15 @@
+   }
+ 
+   Vector = VM_EXIT_INTR_VECTOR (ExitIntrInfo);
++
++  //
++  // Defect B: identify the faulting instruction before the handler
++  // emulates or re-injects anything.  A reinjected fault returns to the
++  // same RIP and faults again, so this dump is the only place the loop
++  // is observable.
++  //
++  VmxSampleRip ((UINT32)Vector, (UINT64)gGuestCurrent->OrigRip);
++  DumpExceptionFault ((UINT32)Vector, ExitIntrInfo);
+ 
+     //
+     // A #GP from a VM86 guest means a privileged instruction: emulate it.
+@@ -874,6 +1306,98 @@
+ STATIC UINT32  IsIoLogged = 0;
+ STATIC UINT64  mTotalExits = 0;
+ 
++//
++// DIAGNOSTIC (temporary, investigation of the decompression livelock):
++// record the last VMXDIAG_RING exits and dump them with a *polled* raw
++// writer.  The DEBUG path assumes a 16-byte 16550 FIFO; the guest disables
++// the FIFO, so every DEBUG byte but the first two of each burst is dropped
++// by the emulated UART.  The polled writer waits for LSR.THRE per character,
++// so the dump always arrives intact.
++//
++#define VMXDIAG_RING  32
++
++STATIC UINT32  mVmxDiagRingReason[VMXDIAG_RING];
++STATIC UINT64  mVmxDiagRingRip[VMXDIAG_RING];
++STATIC UINT32  mVmxDiagRingPos = 0;
++STATIC UINT64  mVmxDiagNextDump = 500000;
++
++STATIC
++VOID
++VmxDiagPutC (
++  IN UINT8  C
++  )
++{
++  UINTN  Spin = 200000;
++
++  while (((IoRead8 (0x3FD) & 0x20) == 0) && (Spin != 0)) {
++    Spin--;
++  }
++  IoWrite8 (0x3F8, C);
++}
++
++STATIC
++VOID
++VmxDiagPutHex (
++  IN UINT64  V
++  )
++{
++  INTN  Shift;
++
++  for (Shift = 60; Shift >= 0; Shift -= 4) {
++    UINT8  N = (UINT8)((V >> Shift) & 0xF);
++    VmxDiagPutC ((UINT8)((N < 10) ? ('0' + N) : ('a' + N - 10)));
++  }
++}
++
++STATIC
++VOID
++VmxDiagPutDec (
++  IN UINT64  V
++  )
++{
++  CHAR8  Buf[20];
++  UINTN  N = 0;
++
++  if (V == 0) {
++    VmxDiagPutC ('0');
++    return;
++  }
++  while ((V != 0) && (N < sizeof (Buf))) {
++    Buf[N++] = (CHAR8)('0' + (V % 10));
++    V /= 10;
++  }
++  while (N != 0) {
++    VmxDiagPutC ((UINT8)Buf[--N]);
++  }
++}
++
++STATIC
++VOID
++VmxDiagDump (
++  IN UINT64  Total
++  )
++{
++  UINTN  i;
++  UINTN  k;
++
++  VmxDiagPutC ('\r'); VmxDiagPutC ('\n');
++  VmxDiagPutC ('#');  VmxDiagPutC ('R');  VmxDiagPutDec (Total);
++  VmxDiagPutC ('\r'); VmxDiagPutC ('\n');
++  for (i = 0; i < 64; i++) {
++    if (mExitCounts[i] != 0) {
++      VmxDiagPutC ('C'); VmxDiagPutDec (i);
++      VmxDiagPutC ('='); VmxDiagPutDec (mExitCounts[i]);
++      VmxDiagPutC ('\r'); VmxDiagPutC ('\n');
++    }
++  }
++  for (k = 0; k < VMXDIAG_RING; k++) {
++    i = (mVmxDiagRingPos + k) % VMXDIAG_RING;
++    VmxDiagPutC ('E'); VmxDiagPutDec (mVmxDiagRingReason[i]);
++    VmxDiagPutC (' '); VmxDiagPutHex (mVmxDiagRingRip[i]);
++    VmxDiagPutC ('\r'); VmxDiagPutC ('\n');
++  }
++}
++
+ STATIC
+ VOID
+ VmxExitAccount (
+@@ -881,11 +1405,24 @@
+   )
+ {
+   UINTN  i;
++  UINTN  Rip = 0;
+ 
+   mTotalExits++;
+   if (Basic < 64) {
+     mExitCounts[Basic]++;
+   }
++
++  if (VmxRead (VMCS_GUEST_RIP, &Rip) != EFI_SUCCESS) {
++    Rip = 0;
++  }
++  mVmxDiagRingReason[mVmxDiagRingPos] = Basic;
++  mVmxDiagRingRip[mVmxDiagRingPos]    = (UINT64)Rip;
++  mVmxDiagRingPos = (mVmxDiagRingPos + 1) % VMXDIAG_RING;
++  if (mTotalExits == mVmxDiagNextDump) {
++    VmxDiagDump (mTotalExits);
++    mVmxDiagNextDump += 500000;
++  }
++
+   if ((mTotalExits % 2000) != 0) {
+     return;
+   }
+@@ -2799,6 +3336,11 @@
+                       (UINT64)gGuestCurrent->OrigRflags));
+               #endif
+             }
++            //
++            // Feed the same sampler: with the timer armed this is the
++            // only way to see a guest that is spinning without exits.
++            //
++            VmxSampleRip (52, (UINT64)SampleRip);
+             VmxWrite (VMCS_GUEST_PREEMPTION_TIMER, 0x7FFFFFFF);
+             Action = ExitActionResume;
+           }

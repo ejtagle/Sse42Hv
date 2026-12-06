@@ -1,0 +1,160 @@
+Sse42Hv_DUET.img - NV variable persistence evidence
+Bochs 3.1 + SeaBIOS legacy BIOS; each boot is a separate Bochs process on the
+SAME disk image, so DRAM contents are lost between boots (real power-off).
+
+Firmware: DUET edk2-stable201808, DuetPkgX64.dsc RELEASE VS2015x86.
+Test app: DuetPkg/NvTest (built, but NOT in DuetPkg.fdf -> not in the image FV);
+          used as \EFI\BOOT\BOOTX64.EFI in the test image only.
+
+--- nvP1 : boot 1  (fresh EFIVAR.BIN: empty store) ---
+  NVTEST: ===== NVTest start =====
+  NVTEST: NvTestCount ABSENT (first boot or variables lost)
+  NVTEST: SetVariable(NvTestCount) status = 0
+  NVTEST: SetVariable(NvTestCount) new value = 1
+  NVTEST: readback status = 0
+  NVTEST: readback value = 1
+  NVTEST: QueryVariableInfo status = 0
+  NVTEST: MaxVariableStorageSize = 16356
+  NVTEST: RemainingVariableStorageSize = 15138
+  NVTEST: MaximumVariableSize = 4064
+  NVTEST: NvTestGlobal GetVariable status = 9223372036854775822
+  NVTEST: NvTestGlobal created status = 0
+  NVTEST:   var[1] MTC
+  NVTEST:   var[2] PlatformLang
+  NVTEST:   var[3] Lang
+  NVTEST:   var[4] ConOut
+  NVTEST:   var[5] ErrOut
+  NVTEST:   var[6] ConIn
+  NVTEST:   var[7] Boot0000
+  NVTEST:   var[8] BootOrder
+  NVTEST:   var[9] LastEnumLang
+  NVTEST:   var[10] MemoryTypeInformation
+  NVTEST:   var[11] NvTestCount
+  NVTEST:   var[12] NvTestGlobal
+  NVTEST:   var[13] BootOptionSupport
+  NVTEST:   var[14] OsIndicationsSupported
+  NVTEST:   var[15] LangCodes
+  NVTEST:   var[16] PlatformLangCodes
+  NVTEST:   var[17] ConOutDev
+  NVTEST:   var[18] ErrOutDev
+  NVTEST:   var[19] ConInDev
+  NVTEST:   var[20] BootCurrent
+  NVTEST: variable count in store = 20
+  NVTEST: ===== NVTest done =====
+
+--- nvP2 : boot 2  (same stick, power-cycled) ---
+  NVTEST: ===== NVTest start =====
+  NVTEST: NvTestCount FOUND from previous boot = 1
+  NVTEST: NvTestCount attributes = 7
+  NVTEST: NvTestCount size = 1
+  NVTEST: SetVariable(NvTestCount) status = 0
+  NVTEST: SetVariable(NvTestCount) new value = 2
+  NVTEST: readback status = 0
+  NVTEST: readback value = 2
+  NVTEST: QueryVariableInfo status = 0
+  NVTEST: MaxVariableStorageSize = 16356
+  NVTEST: RemainingVariableStorageSize = 15072
+  NVTEST: MaximumVariableSize = 4064
+  NVTEST: NvTestGlobal GetVariable status = 0
+  NVTEST: NvTestGlobal already present (persisted), UINT64 is = 42330
+  NVTEST:   var[1] PlatformLang
+  NVTEST:   var[2] Lang
+  NVTEST:   var[3] ConOut
+  NVTEST:   var[4] ErrOut
+  NVTEST:   var[5] ConIn
+  NVTEST:   var[6] Boot0000
+  NVTEST:   var[7] BootOrder
+  NVTEST:   var[8] LastEnumLang
+  NVTEST:   var[9] NvTestGlobal
+  NVTEST:   var[10] MTC
+  NVTEST:   var[11] MemoryTypeInformation
+  NVTEST:   var[12] NvTestCount
+  NVTEST:   var[13] BootOptionSupport
+  NVTEST:   var[14] OsIndicationsSupported
+  NVTEST:   var[15] LangCodes
+  NVTEST:   var[16] PlatformLangCodes
+  NVTEST:   var[17] ConOutDev
+  NVTEST:   var[18] ErrOutDev
+  NVTEST:   var[19] ConInDev
+  NVTEST:   var[20] BootCurrent
+  NVTEST: variable count in store = 20
+  NVTEST: ===== NVTest done =====
+
+--- nvP3 : boot 3  (same stick, power-cycled) ---
+  NVTEST: ===== NVTest start =====
+  NVTEST: NvTestCount FOUND from previous boot = 2
+  NVTEST: NvTestCount attributes = 7
+  NVTEST: NvTestCount size = 1
+  NVTEST: SetVariable(NvTestCount) status = 0
+  NVTEST: SetVariable(NvTestCount) new value = 3
+  NVTEST: readback status = 0
+  NVTEST: readback value = 3
+  NVTEST: QueryVariableInfo status = 0
+  NVTEST: MaxVariableStorageSize = 16356
+  NVTEST: RemainingVariableStorageSize = 15072
+  NVTEST: MaximumVariableSize = 4064
+  NVTEST: NvTestGlobal GetVariable status = 0
+  NVTEST: NvTestGlobal already present (persisted), UINT64 is = 42330
+  NVTEST:   var[1] PlatformLang
+  NVTEST:   var[2] Lang
+  NVTEST:   var[3] ConOut
+  NVTEST:   var[4] ErrOut
+  NVTEST:   var[5] ConIn
+  NVTEST:   var[6] Boot0000
+  NVTEST:   var[7] BootOrder
+  NVTEST:   var[8] LastEnumLang
+  NVTEST:   var[9] NvTestGlobal
+  NVTEST:   var[10] MemoryTypeInformation
+  NVTEST:   var[11] MTC
+  NVTEST:   var[12] NvTestCount
+  NVTEST:   var[13] BootOptionSupport
+  NVTEST:   var[14] OsIndicationsSupported
+  NVTEST:   var[15] LangCodes
+  NVTEST:   var[16] PlatformLangCodes
+  NVTEST:   var[17] ConOutDev
+  NVTEST:   var[18] ErrOutDev
+  NVTEST:   var[19] ConInDev
+  NVTEST:   var[20] BootCurrent
+  NVTEST: variable count in store = 20
+  NVTEST: ===== NVTest done =====
+
+--- nvP4 : boot 4  (same stick, disk moved ata0 -> ata1: different device path) ---
+  NVTEST: ===== NVTest start =====
+  NVTEST: NvTestCount FOUND from previous boot = 3
+  NVTEST: NvTestCount attributes = 7
+  NVTEST: NvTestCount size = 1
+  NVTEST: SetVariable(NvTestCount) status = 0
+  NVTEST: SetVariable(NvTestCount) new value = 4
+  NVTEST: readback status = 0
+  NVTEST: readback value = 4
+  NVTEST: QueryVariableInfo status = 0
+  NVTEST: MaxVariableStorageSize = 16356
+  NVTEST: RemainingVariableStorageSize = 15072
+  NVTEST: MaximumVariableSize = 4064
+  NVTEST: NvTestGlobal GetVariable status = 0
+  NVTEST: NvTestGlobal already present (persisted), UINT64 is = 42330
+  NVTEST:   var[1] PlatformLang
+  NVTEST:   var[2] Lang
+  NVTEST:   var[3] ConOut
+  NVTEST:   var[4] ErrOut
+  NVTEST:   var[5] ConIn
+  NVTEST:   var[6] LastEnumLang
+  NVTEST:   var[7] NvTestGlobal
+  NVTEST:   var[8] MemoryTypeInformation
+  NVTEST:   var[9] MTC
+  NVTEST:   var[10] Boot0000
+  NVTEST:   var[11] BootOrder
+  NVTEST:   var[12] NvTestCount
+  NVTEST:   var[13] BootOptionSupport
+  NVTEST:   var[14] OsIndicationsSupported
+  NVTEST:   var[15] LangCodes
+  NVTEST:   var[16] PlatformLangCodes
+  NVTEST:   var[17] ConOutDev
+  NVTEST:   var[18] ErrOutDev
+  NVTEST:   var[19] ConInDev
+  NVTEST:   var[20] BootCurrent
+  NVTEST: variable count in store = 20
+  NVTEST: ===== NVTest done =====
+
+Delivered image sha256: 5448AF4AF1321362D93364539DC7F036351D06DEC0FB442622E81CBEA67D7B96
+Delivered image contains \EFIVAR.BIN (16 KiB, valid empty store) at LBA 6610.

@@ -1,0 +1,78 @@
+fix(s3,apic): fire the TEST-ONLY S3 trigger deterministically; model x2APIC LDR/DFR and decode cluster IPIs
+
+Two defects that only Linux can see, plus the rig evidence for both.
+
+1. S3 test trigger (TEST ONLY, PcdSse42HvTestTriggerS3, default FALSE)
+
+The trigger armed a 40 ms one-shot timer at the END of the driver's
+ReadyToBoot callback and the notify never ran: no suspend, no S3BootScriptDone,
+no S3 resume.  Cause is event-queue ordering, not the timer:
+
+  * EDK2 queues timer notifies per TPL, FIFO, and dispatches them only on a TPL
+    unwind (MdeModulePkg/Core/Dxe/Event/Tpl.c CoreRestoreTpl +
+    Event.c CoreSignalEvent / CoreDispatchEventNotifies).
+  * The harness's SelfTest driver arms ITS 100 ms "boot the injected kernel"
+    timer from its own ReadyToBoot notification, and that timer calls
+    ExitBootServices, after which no timer can be dispatched again.
+  * Our ReadyToBoot callback does the MADT rewrite, the ACPI scan and the wake
+    chain prepare, which is slower than the 60 ms between the two arm points.
+    The 40 ms trigger was therefore created AFTER the 100 ms boot timer was
+    already due (and queued ahead of it); the kernel booted, boot services
+    died, and the trigger was lost - a test PCD that silently did nothing.
+
+Arm it at the START of the same ReadyToBoot callback instead: 40 ms < 100 ms
+keeps it ahead of the boot timer in every interleaving, and S3TestTriggerS3
+re-reads the FADT/FACS when it fires, so AcpiS3ContextSave (another
+ReadyToBoot notification) has still published the waking vector by then.
+Also trace the callback entry and print the TSC deltas so the race is
+measurable in the log rather than inferred.
+
+The legacy/Clover path cannot use this PCD at all: Clover boot7 never signals
+ReadyToBoot (the harness boots through its 5 s fallback timer), so no
+ReadyToBoot hook runs there.  The Clover cycle is driven by the OS itself -
+the S3 test initrd writes "mem" to /sys/power/state - and was re-verified end
+to end (S3INIT: WAKE-OK).
+
+2. x2APIC LDR/DFR and cluster-mode ICR destinations (Apic.c, Msr.c)
+
+An x2APIC guest derives its logical-destination IDs from LDR, and with the
+BIOS-enabled x2APIC path Linux picks the "cluster x2apic" APIC driver when the
+FADT claims cluster-format destinations (Clover's FADT does; OVMF's claims
+APIC_PHYSICAL, which is why only Clover hit this).  LDR/DFR were not modelled:
+
+  * LDR (0x80D) was synthesised from CPUID (fine) but its WRITE was forwarded
+    to the real xAPIC's LDR, although x2APIC LDR is read-only.
+  * DFR (0x80E) was not recognised at all: reads fell to the generic
+    "unknown MSR -> 0" path and writes to the generic MSR write path.
+  * An ICR (0x830) write pushed the guest's 32-bit destination into the real
+    xAPIC's 8-bit logical destination field and let the REAL LAPIC decide the
+    match.  That APIC is an xAPIC owned by the firmware: Bochs (like hardware)
+    resets LDR to 0 on every INIT (bx_local_apic_c::reset), and the OS's own
+    INIT-SIPI-SIPI resets every AP, while an x2APIC guest can never restore
+    LDR.  The destination therefore matched no CPU and the IPI was silently
+    dropped: the guest stopped in smp_call_function_many_cond ->
+    csd_lock_wait (measured RIP kernel text +0x154a5b, the `pause` in the
+    csd lock loop) waiting for an acknowledgement that could not arrive.
+
+Model the architectural state per CPU and decode destinations in software:
+LDR = ((APIC ID >> 4) << 16) | (1 << (APIC ID & 0xF)) (read-only, always
+consistent with the ID the guest reads from 0x802), DFR = 0xFFFFFFFF
+(read-only), and an ICR destination is decoded against that model (physical ID,
+cluster logical ID, the three shorthand forms, all-ones broadcast) and
+re-issued as one PHYSICAL xAPIC IPI per matching vCPU.  A destination that
+matches no vCPU is dropped and counted, never mis-delivered.  Msr.c's
+INIT/SIPI state machine uses the same decoder, so "which CPUs does this ICR
+name" has one answer.
+
+Verified on the private rigs (wall/exit/budget beside every log):
+  * OVMF 2 CPUs: /init, KAT 51/51, "x2apic enabled by BIOS" / "physical
+    x2apic", S3 ARMED, 2 type-9, 0 resets / VM-entry failures / triple faults.
+  * Clover 2 CPUs: /init, KAT 51/51, S3 ARMED, check_CR0 0, gate 0, resets 0,
+    no panics, no EFI-runtime remap failure.
+  * OVMF PI S3 cycle (test build): trigger fires, suspend, OVMF resume,
+    boot-script dispatch, 1/1 AP parked, BSP re-launched, S3BootScriptDone.
+  * Clover S3 cycle: S3 ENTRY -> 1/1 AP parked -> BSP VMX off -> real sleep
+    OUT -> Bochs S3 resume at the wake page -> VM86 wake guest, three CR0.PE
+    transitions -> "PM: suspend exit" / "S3INIT: WAKE-OK".
+  * x2APIC-only platform (PcdSse42HvForceX2ApicPlatform, TEST ONLY, default
+    FALSE): see docs/S3_TRIGGER_AND_CLUSTER_IPI.md.

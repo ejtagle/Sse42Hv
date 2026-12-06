@@ -1,0 +1,116 @@
+Sse42Hv_DUET_csm.img - Bochs/SeaBIOS legacy-BIOS probe evidence
+===============================================================================
+probe tag: final2        wall: 360.4 s   stop: budget   bochs exit: 1 (killed)
+image sha256:            9C78AE8ABD0406E518FDD225BED8C9F42DE2A74F7BDDCD894FD8D81AC45E2062
+boot copy sha256 after:  D897A8B49D3D158248BF10E0DBC909CF6DC61AB1FB1223B7003DA358492B6321
+    (a boot writes the NV store, so the copy's hash changes by design; the
+     delivered file is rebuilt pristine and hashed after this probe)
+
+SCENARIO - this probe deliberately models the board's problem
+-------------------------------------------------------------
+The stick is attached to a USB **OHCI** controller:
+  usb_ohci: port1=disk, options1="path:<img>, proto:bbb"
+SeaBIOS 1.16 boots from it with its own USB stack + INT 13h.  DUET ships
+UHCI/EHCI drivers but **no OHCI driver**, so from DUET's point of view the
+stick is invisible through its own USB stack - exactly like the board, where
+the AMI legacy-USB emulation owns the controller.  The only path from DUET to
+the volume is therefore the new INT 13h block driver.
+
+BASELINE (unmodified Sse42Hv_DUET.img, same OHCI stick, 175 s)
+--------------------------------------------------------------
+DUET boots to BDS; BDS finds no bootable filesystem and sits in the setup
+front page.  COM2 (DUET ConOut terminal) shows:
+
+  Bochs 2.00 GHz / Bochs 1024 MB RAM
+  Continue
+  <Standard English>          Select Language
+  >Boot Manager
+  >Device Manager
+  >Boot Maintenance Manager
+
+That is the board's symptom ("BDS finds no bootable filesystem"), reproduced
+in emulation.
+
+THIS IMAGE (final2, 360 s)
+--------------------------
+The new driver is loaded and publishes a block device on a vendor device
+path; DiskIo/Partition/FAT then mount the volume and BDS boots from it.
+
+=== COM1 (DxeCore debug): the CSM driver, its protocols, and the chain ===
+  Loading driver 5E1B33A2-2E64-4C0B-9E4D-1A2B3C4D5E6F      <- BiosBlockIoDxe
+  InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3F7CD140
+  Loading driver at 0x0003FAA8000 EntryPoint=0x0003FAA84B4
+  InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3F7CD890  <- DevicePath
+  InstallProtocolInterface: 964E5B21-6459-11D2-8E39-00A0C969723B 3F7CD828  <- BlockIo (ours)
+  Loading driver AD608272-D07F-4964-801E-7BD3B7888652                     <- DiskIoDxe
+  ... child DevicePath installs (DiskIo / Partition HD() node / FAT)
+  ...
+  Sse42Hv: KAT PASS
+  Sse42Hv: VMX up on 1 of 1 CPU(s)
+  InstallProtocolInterface: 4E9F1A2C-7B33-4D08-9C55-AABBCCDDEEFF 0
+  Sse42Hv: launching guest (VMLAUNCH)...
+  Sse42Hv: launch OK - guest running in VMX non-root
+  Sse42Hv: S3 ARMED - suspend enabled (RISK: real-HW S3 unvalidated)
+  Sse42Hv: handing off to the OS loader (display held 15000 ms)
+  Sse42Hv launcher: StartImage(\Sse42HvDxe.efi) returned: Success
+  Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+
+=== COM2 (DUET ConOut terminal), ANSI stripped ===
+  Sse42Hv launcher: DUET UEFI console up
+  Sse42Hv launcher: loading \Sse42HvDxe.efi BEFORE bootmgfw
+  Sse42Hv: CPU gate PASS
+  Sse42Hv: KAT PASS
+  Sse42Hv: VMX up on 1 of 1 CPU(s)
+  Sse42Hv: launching guest (VMLAUNCH)...
+  Sse42Hv: launch OK - guest running in VMX non-root
+  Sse42Hv: S3 ARMED - suspend enabled (RISK: real-HW S3 unvalidated)
+  Sse42Hv: handing off to the OS loader (display held 15000 ms)
+  Sse42Hv launcher: StartImage(\Sse42HvDxe.efi) returned: Success
+  Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+
+So on this image the boot order is: BIOS -> DUET MBR/VBR -> EfiLdr -> DXE ->
+BiosBlockIoDxe (INT 13h) -> DiskIo/Partition/FAT -> BDS ->
+\EFI\BOOT\BOOTX64.EFI (launcher) -> \Sse42HvDxe.efi (banner + milestones) ->
+bootmgfw.efi.
+
+Quantitative: in an earlier bring-up build of the same driver (tag csmC,
+130 s, per-call port-0xE9 trace) **66 INT 13h AH=42h/43h transfers** had been
+executed by the time the launcher ran, and the driver's own invocations of
+AH=08h, AH=41h and AH=48h all returned (EDD 3.0, 512-byte sectors,
+1,249,920 sectors).
+
+VGA TEXT DUMP - honest limitation
+---------------------------------
+The instrumented Bochs 0xB8000 dump is blank (2025 spaces) throughout this
+probe, and `vga_best` sampling every 250 ms never saw a non-blank screen.  The
+same 0xB8000 hook works under the ROMBIOS boot used for the previous image's
+probe, so this is a property of the SeaBIOS 1.16 + USB-OHCI configuration
+(SeaBIOS leaves the VGA in a mode where the text buffer is not readable
+through the Bochs memory hook).  The banner/milestone evidence above is
+therefore the COM1/COM2 capture, not a VGA dump.
+
+Not captured in this run: the `Loading driver at 0x000100000 ... bootmgfw.efi`
+line.  The launcher prints `starting bootmgfw.efi` and then loads a 2.7 MB
+file through INT 13h over emulated full-speed USB.
+
+A 620 s run (tag final3, same bytes) produced **byte-identical** COM1 (40510 B)
+and COM2 (672 B) logs: the boot stops at exactly that point.  The Bochs log at
+the endpoint shows the Sse42Hv hypervisor active (`VMWRITE: not supported
+field`, `MOV_CR4Rd: CPL!=0`, `LIDT: CPL != 0 causes #GP`, `POPFD: #GP(0) in
+v8086 mode`, then SMM entry) - i.e. the machine is in VMX non-root, not
+reading the disk.
+
+That points at a **composition problem, not a block-I/O problem**: every INT
+13h transfer *before* `VMLAUNCH` succeeds (the launcher and the 571 KB
+Sse42HvDxe are read that way), but the first real-mode BIOS call issued after
+the hypervisor has launched its guest does not return.  For comparison, the
+previous (non-CSM) image reached `Loading driver at 0x000100000 ...
+bootmgfw.efi` at ~200 s on an ATA disk, because DUET's ATA driver needs no
+real-mode transitions.
+
+Concrete next step, if this is the cause: make `Sse42HvLauncher.efi` call
+`LoadImage(\EFI\Microsoft\Boot\bootmgfw.efi)` **before** `StartImage` on the
+hypervisor driver, and `StartImage` it after.  `LoadImage` performs the 2.7 MB
+read; doing it before `VMLAUNCH` keeps every INT 13h call in the pre-VMX
+world, and the later `StartImage` needs no disk access at all.
+

@@ -1,0 +1,119 @@
+0:100  0:100  MemLog inited, TSC freq: 200018310
+0:100  0:000  CPU was calibrated with RTC
+0:100  0:000  LegacyRegion2: Chipset/proc: 0x12378086
+0:100  0:000   Unknown chipset
+0:100  0:000   Test PAM1=(0x41=00, 0x5a=00, 0x81=00, 0x91=00) at chipset 12378086
+0:100  0:000  , Chipset not detected - exiting
+1:371  1:270  Found supported controller for BiosBlockIO class=010180
+1:371  0:000  Int13Extensions: INT 13 41 DL=80 : CF=0 BX=AA55 CX=0007
+1:371  0:000  GetDriveParameters: INT 13 48 DL=80 : CF=0 AH=00
+1:371  0:000  BlockSize = 512  LastBlock = 2099199
+1:656  0:284  
+1:656  0:000  Now is 6.12.2026,  0:35:30 (GMT)
+1:656  0:000  Starting Clover revision: 4428 on CLOVER EFI
+1:656  0:000  Build with: [Args: -D NO_GRUB_DRIVERS_EMBEDDED -t XCODE8 | -D NO_GRUB_DRIVERS_EMBEDDED -D USE_LOW_EBDA -a X64 -b RELEASE -t XCODE8 -n 5 | OS: 10.12.6 | XCODE: 9.2]
+1:657  0:000  SelfDevicePath=PciRoot(0x0)\Pci(0x1,0x1)\Ata(0x0)\HD(1,MBR,0x00000000,0x800,0x100000) @3F5BA498
+1:657  0:000  SelfDirPath = \EFI\CLOVER
+1:657  0:000  === [ Get Smbios ] ========================================
+1:658  0:000  Type 16 Index = 0
+1:658  0:000  Total Memory Slots Count = 1
+1:658  0:000  Type 17 Index = 0
+1:658  0:000  Ignoring insane frequency value 18756MHz
+1:658  0:000  SmbiosTable.Type17->Speed = 0MHz
+1:658  0:000  SmbiosTable.Type17->Size = 1024MB
+1:658  0:000  SmbiosTable.Type17->Bank/Device =  DIMM 0
+1:658  0:000  SmbiosTable.Type17->Vendor = 
+1:658  0:000  SmbiosTable.Type17->SerialNumber = 
+1:658  0:000  SmbiosTable.Type17->PartNumber = 
+1:659  0:000  Boot status=0
+1:659  0:000  Running on: '' with board ''
+1:659  0:000  === [ GetCPUProperties ] ==================================
+1:659  0:000  CPU Vendor = 756E6547 Model=1067A
+1:659  0:000   The CPU supported SSE4.1
+1:659  0:000  BrandString = Intel(R) Core(TM)2 Duo CPU     T9600  @ 2.80GHz
+1:659  0:000  got cores from CPUID_1 = 1
+1:659  0:000   The CPU supported turbo
+1:659  0:000  MSR dumps:
+1:659  0:000  	@0x00CD=0
+1:659  0:000  	@0x0198=0
+1:659  0:000  FSBFrequency = 34 MHz, DMI FSBFrequency = 0 MHz, Corrected FSBFrequency = 0 MHz
+1:660  0:000  MaxDiv/MinDiv: 6.0/6
+1:660  0:000  Turbo: 7/0/0/0
+1:660  0:000  Features: 0xBFE9FBFF
+1:660  0:000  Threads: 1
+1:660  0:000  Cores: 1
+1:660  0:000  FSB: 0 MHz
+1:660  0:000  CPU: 200 MHz
+1:660  0:000  TSC: 200 MHz
+1:660  0:000  PIS: 0 MHz
+1:660  0:000  ExternalClock: 0 MHz
+1:660  0:000  === [ GetDevices ] ========================================
+1:661  0:000  PCI (00|00:00.00) : 8086 1237 class=060000
+1:661  0:000  PCI (00|00:01.00) : 8086 7000 class=060100
+1:661  0:000  PCI (00|00:01.01) : 8086 7010 class=010180
+1:661  0:000  PCI (00|00:01.03) : 8086 7113 class=068000
+1:661  0:000  === [ GetDefaultSettings ] ================================
+1:661  0:000  Clover load options size = 0 bytes
+1:666  0:005  EFI\CLOVER\config.plist loaded: Success
+1:667  0:000  === [ GetListOfThemes ] ===================================
+1:667  0:000  === [ Found config plists ] ===============================
+1:668  0:000  - config.plist
+1:668  0:000  === [ GetEarlyUserSettings ] ==============================
+1:668  0:000  timeout set to 15
+1:668  0:000  Custom boot CUSTOM_BOOT_DISABLED (0x0)
+1:673  0:004  Default theme: embedded
+1:675  0:002  === [ LoadDrivers ] =======================================
+1:743  0:067  Loading Sse42HvDxe_hw_hw.efi  status=Success
+17:477  15:733  === [ InitScreen ] ========================================
+29:491  12:014  Console modes reported: 1, available modes:
+29:777  0:285   - [01]: 80x25 (current mode)
+30:063  0:286  reinit: self device path=PciRoot(0x0)\Pci(0x1,0x1)\Ata(0x0)\HD(1,MBR,0x00000000,0x800,0x100000)
+30:381  0:318  Using embedded font: Success
+30:681  0:299  === [ GetMacAddress ] =====================================
+41:833  11:152  === [ ScanSPD ] ===========================================
+54:701  12:867  === [ GetAcpiTablesList ] =================================
+64:713  10:011  Get Acpi Tables List from RSDT:
+65:284  0:571   - [00]: FACP  BXPCFACP len=116
+65:711  0:427   - [01]: APIC  BXPCAPIC len=82
+65:997  0:285   - [02]: SSDT  BXPCSSDT len=68
+66:283  0:285   - [03]: HPET  BXPCHPET len=56
+66:568  0:285  Calibrated TSC Frequency = 200018310 = 200MHz
+66:856  0:288  === [ GetUserSettings ] ===================================
+77:442  10:585  === [ ScanVolumes ] =======================================
+89:166  11:724  Found 3 volumes with blockIO
+89:452  0:285  - [00]: Volume: PciRoot(0x0)\Pci(0x1,0x1)\Ata(0x0)
+90:036  0:583          Result of bootcode detection: bootable unknown (legacy)
+90:322  0:286  - [01]: Volume: PciRoot(0x0)\Pci(0x1,0x1)\Ata(0x0)\HD(1,MBR,0x00000000,0x800,0x100000)
+90:906  0:584          Result of bootcode detection: bootable unknown (legacy)
+92:436  1:529          This is SelfVolume !!
+92:721  0:285  - [02]: Volume: PciRoot(0x0)\Pci(0x1,0x1)\Ata(0x0)\HD(2,MBR,0x00000000,0x100800,0x100000)
+93:306  0:584          Result of bootcode detection: bootable unknown (legacy)
+104:110  10:804  PutNvramPlistToRtVars: nvram.plist not found
+104:396  0:285  === [ InitTheme ] =========================================
+116:695  12:298   using embedded theme
+117:013  0:317  Using embedded font: Success
+117:302  0:289  Choosing theme <null string>
+117:588  0:285  after NVRAM boot-args=
+117:874  0:286  === [ Dump SMC keys from NVRAM ] ==========================
+125:879  8:005  no AppleSMC protocol
+126:165  0:285  === [ AddCustomEntries ] ==================================
+136:462  10:297  Custom entry 0 Title:"Windows PE (Sse42Hv)" Path:"\EFI\Microsoft\Boot\bootmgfw.efi" Options:"-s -h" Type:7 Flags:0x0 matching Volume:"WINPE"
+138:178  1:715      Checking volume "" (PciRoot(0x0)\Pci(0x1,0x1)\Ata(0x0)\HD(1,MBR,0x00000000,0x800,0x100000)) ... skipped
+138:750  0:571      Checking volume "WINPE" (PciRoot(0x0)\Pci(0x1,0x1)\Ata(0x0)\HD(2,MBR,0x00000000,0x100800,0x100000)) ... match!
+139:337  0:587  Custom settings: <null string>.plist will  be applied
+139:626  0:289  Entry scan disabled
+139:912  0:285  === [ AddCustomTool ] =====================================
+151:079  11:166  === [ GetEfiBootDeviceFromNvram ] =========================
+158:802  7:723   - found entry 0. 'Boot Windows PE (Sse42Hv) from WINPE', Volume 'WINPE', DevicePath 'PciRoot(0x0)\Pci(0x1,0x1)\Ata(0x0)\HD(2,MBR,0x00000000,0x100800,0x100000)\EFI\Microsoft\Boot\bootmgfw.efii'
+159:088  0:285  DefaultIndex=0 and MainMenu.EntryCount=5
+159:379  0:291  GUI ready
+178:847  19:467  === [ StartLoader ] =======================================
+190:570  11:723  Finally: ExternalClock=33MHz BusSpeed=33336kHz CPUFreq=200MHz PIS: hw.busfrequency=132000000Hz
+191:144  0:573  Loading bootmgfw.efi  status=Success
+197:223  6:079  Closing events for Windows
+197:509  0:285  OtherOS: Found Acpi 2.0 RSDP 0x3FC5C000
+197:795  0:285  RSDT at 3FFF0000
+198:082  0:287  XSDT at 0
+198:368  0:285  FADT pointer = 3FFF0034
+198:654  0:286  Dir Windows not found. No patching will be done.
+198:938  0:283  Closing log

@@ -1,0 +1,25 @@
+DUET+CSM probe evidence - final image (EBS launch + HLT fix)
+============================================================
+image : out\Sse42Hv_DUET_csm_final.img
+        sha256 C144E6AB0ECA20634D5F1F15F9E201A642EBF69BF5D300FA49C1365614BB6F02
+driver: bochstest\Sse42HvDxe_hw_hw.efi
+        sha256 F0C59473CFA9FA22CE1264530288E3F28487B6F0E3388D3CC206BA231117FC88
+run   : work\duet\probe_csm\ebsref1 (bochs_usb.exe, 1000 s budget)
+result: wall=1000.5s stop=budget bochs_exit=1 com1=58486B com2=18330B
+
+COM1 plain-text milestones (ANSI/VT stream omitted):
+  Sse42Hv: firmware runs natively - VMLAUNCH deferred to ExitBootServices
+  Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+  Loading driver at 0x00010000000 EntryPoint=0x00010034B00 bootmgfw.efi
+  InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3F714798
+  ProtectUefiImageCommon - 0x3F714240
+    - 0x0000000010000000 - 0x00000000002E7000
+
+COM1 also contains the bootmgfw UI's "Loading files..." text (inside the VT100
+stream; verified by substring search, com1 contains 'Loading files...' = True).
+That is the Windows Boot Manager running.
+
+Notes: bootmgfw is loaded and Windows Boot Manager runs.  The BIOS-USB WIM
+load is too slow for winload's ExitBootServices inside the Bochs budget, so the
+deferred VMLAUNCH itself is captured on the six rigs (see
+out\Sse42Hv_DUET_csm_final_README.md), not on this CSM probe.

@@ -1,0 +1,153 @@
+Sse42Hv_DUET.img - DUET NV variables written AFTER ExitBootServices() and
+committed by the ResetSystem() runtime flush (evidence part 2).
+
+Firmware : DUET edk2-stable201808, DuetPkgX64.dsc RELEASE VS2015x86.
+           FSVariable + AcpiResetDxe as delivered in
+           out\Sse42Hv_DUET.img sha256 FA93659888AE7E25AB874085E48A996D0EDC4A334ECAE4029B2C387FCFA59E47
+Emulator : Bochs 3.1 + SeaBIOS legacy BIOS, 1024 MB, 1 vCPU, flat ATA disk on
+           ata0-master.
+Test app : DuetPkg/NvTest, built but deliberately NOT in DuetPkg.fdf, so it is
+           not in the firmware volume and not in the shipped image.  It is
+           used as \EFI\BOOT\BOOTX64.EFI in a test image built from the same
+           firmware.  The app is padded to the launcher's 9,152 bytes, so the
+           test image has the *same* on-disk layout as the delivered image:
+           \EFIVAR.BIN at LBA 6610, chain [264,265,266,267].  The test image
+           also carries \NVTEST.RT (target count 2), which arms the runtime
+           test.
+Test image: sha256 47B98B9EE4A34049DE9585B26A3BC4DD955706EA1E4812ED9C73F6A185F80C60 (after the runs below)
+
+What is measured
+----------------
+  * NvRtBoots is written while boot services are up: the ordinary FSVariable
+    write-through/ExitBootServices path (still works, still persists).
+  * NvRtCount is written ONLY after ExitBootServices().  At that point the FAT
+    driver and every block I/O/UEFI storage driver are gone, so the only code
+    that can put it on the disk is the ResetSystem() runtime flush added to
+    FSVariable/AcpiResetDxe.
+  * Until NvRtCount reaches the target (2), NvTest calls
+    ResetSystem(EfiResetCold).  Every "boot N" block below is a complete cold
+    reset of the emulated machine: the BIOS POSTs again and DRAM is lost.  The
+    disk image is the same file throughout.
+
+--- rtG1 : one Bochs process, TWO cold resets triggered by ResetSystem() ---
+  NVF: protocol install status=0000000000000000
+  NVF: discover
+  NVF: blkio ok
+  NVF: vbr ok spc=8 rsvd=32 fatsz=1217 root=2
+  NVF: root scan file_cl=264 size=16384
+  NVF: chain ok n=4 first=264
+  NVF: dp part=2048 havepart=1 ata=1 base=01F0 drv=0
+  NVF: ready lba=6610 sec=32
+  NVTEST: ===== NVTest start =====
+  NVTEST: mode = runtime flush test, target count = 2
+  NVTEST: boot (boot-services write) number = 1
+  NVTEST: SetVariable(NvRtBoots) at boot services status = 0
+  NVTEST: NvRtCount ABSENT (no runtime flush has persisted yet)
+  NVTEST: will ExitBootServices, write NvRtCount at runtime, then ResetSystem(EfiResetCold) = 1
+  NVTEST: runtime phase armed, leaving boot services
+  NVTEST: at runtime (boot services gone), SetVariable(NvRtCount) next
+  NVTEST: runtime SetVariable(NvRtCount) status = 0x0000000000000000
+  NVTEST: runtime readback status = 0x0000000000000000, value = 1 (RAM copy; set, not written)
+  NVTEST: runtime calling ResetSystem(EfiResetCold)
+  NVF: flush called rt=1
+  NVF: flush dirty=1 raw=1 lba=6610 sec=32
+  NVF: identify ok
+  NVF: capacity=1249920
+  NVF: writing
+  NVF: write done status=0000000000000000
+  NVF: raw write status=0000000000000000
+  NVF: protocol install status=0000000000000000
+  NVF: discover
+  NVF: blkio ok
+  NVF: vbr ok spc=8 rsvd=32 fatsz=1217 root=2
+  NVF: root scan file_cl=264 size=16384
+  NVF: chain ok n=4 first=264
+  NVF: dp part=2048 havepart=1 ata=1 base=01F0 drv=0
+  NVF: ready lba=6610 sec=32
+  NVTEST: ===== NVTest start =====
+  NVTEST: mode = runtime flush test, target count = 2
+  NVTEST: boot (boot-services write) number = 2
+  NVTEST: SetVariable(NvRtBoots) at boot services status = 0
+  NVTEST: NvRtCount FOUND from a previous runtime write = 1
+  NVTEST: NvRtCount attributes = 7
+  NVTEST: NvRtCount size = 1
+  NVTEST: will ExitBootServices, write NvRtCount at runtime, then ResetSystem(EfiResetCold) = 2
+  NVTEST: runtime phase armed, leaving boot services
+  NVTEST: at runtime (boot services gone), SetVariable(NvRtCount) next
+  NVTEST: runtime SetVariable(NvRtCount) status = 0x0000000000000000
+  NVTEST: runtime readback status = 0x0000000000000000, value = 2 (RAM copy; set, not written)
+  NVTEST: runtime calling ResetSystem(EfiResetCold)
+  NVF: flush called rt=1
+  NVF: flush dirty=1 raw=1 lba=6610 sec=32
+  NVF: identify ok
+  NVF: capacity=1249920
+  NVF: writing
+  NVF: write done status=0000000000000000
+  NVF: raw write status=0000000000000000
+  NVF: protocol install status=0000000000000000
+  NVF: discover
+  NVF: blkio ok
+  NVF: vbr ok spc=8 rsvd=32 fatsz=1217 root=2
+  NVF: root scan file_cl=264 size=16384
+  NVF: chain ok n=4 first=264
+  NVF: dp part=2048 havepart=1 ata=1 base=01F0 drv=0
+  NVF: ready lba=6610 sec=32
+  NVTEST: ===== NVTest start =====
+  NVTEST: mode = runtime flush test, target count = 2
+  NVTEST: boot (boot-services write) number = 3
+  NVTEST: SetVariable(NvRtBoots) at boot services status = 0
+  NVTEST: NvRtCount FOUND from a previous runtime write = 2
+  NVTEST: NvRtCount attributes = 7
+  NVTEST: NvRtCount size = 1
+  NVTEST: PROVEN: a variable written after ExitBootServices survived a cold reset = 2
+  NVTEST: ===== NVTest runtime-flush done =====
+
+--- rtG2 : SEPARATE Bochs process on the same disk image (power-off / power-on,
+          DRAM lost, no ResetSystem() needed) ---
+  NVF: protocol install status=0000000000000000
+  NVF: discover
+  NVF: blkio ok
+  NVF: vbr ok spc=8 rsvd=32 fatsz=1217 root=2
+  NVF: root scan file_cl=264 size=16384
+  NVF: chain ok n=4 first=264
+  NVF: dp part=2048 havepart=1 ata=1 base=01F0 drv=0
+  NVF: ready lba=6610 sec=32
+  NVTEST: ===== NVTest start =====
+  NVTEST: mode = runtime flush test, target count = 2
+  NVTEST: boot (boot-services write) number = 4
+  NVTEST: SetVariable(NvRtBoots) at boot services status = 0
+  NVTEST: NvRtCount FOUND from a previous runtime write = 2
+  NVTEST: NvRtCount attributes = 7
+  NVTEST: NvRtCount size = 1
+  NVTEST: PROVEN: a variable written after ExitBootServices survived a cold reset = 2
+  NVTEST: ===== NVTest runtime-flush done =====
+
+--- EFIVAR.BIN on disk after rtG2 (extracted from the test image) ---
+  EFIVAR.BIN size=16384, chain=[264, 265, 266, 267], LBA=6610
+  (same layout as out\Sse42Hv_DUET.img)
+    [live] off=0x0823  NvRtCount  {5A7E118B-1234-4E56-9A00-00005E42A001}  attr=0x00000007  size=1  data=32
+  (0x32 = '2'; attributes 0x00000007 = NV|BS|RT)
+
+The NV flush trace lines are the firmware's own COM1 diagnostics:
+  "NVF: ready lba=6610 sec=32"       boot-time discovery of the preallocated range
+  "NVF: flush called rt=1"           AcpiResetDxe called the flush at runtime
+  "NVF: identify ok / capacity=..."  the legacy ATA path really reached the drive
+  "NVF: write done status=0"         the 16 KiB store write completed
+  "NVF: raw write status=0"          FSVariable cleared Dirty
+
+Wall time / exit codes
+----------------------
+  rtG1 : wall 150.5 s, stop=budget, bochs_exit=1
+  rtG2 : wall 70.3 s, stop=budget, bochs_exit=1
+  (a budget stop force-kills Bochs after the app has halted on CpuDeadLoop;
+   exit code 1 is the taskkill, not a firmware failure)
+
+Build of the delivered image
+----------------------------
+  build_duet_rel.cmd  : rc=1; the only failure is the known build-time GenFds
+                        step, which build_fv.cmd replaces (no compile errors)
+  build_fv.cmd        : rc=0 (GenFds + PostBuild, era-correct Python 2.7)
+                        modules + FV together: 20.9 s
+  build_image.cmd     : rc=0, 8.7 s (mkduet.py; deterministic)
+  delivered image sha256 FA93659888AE7E25AB874085E48A996D0EDC4A334ECAE4029B2C387FCFA59E47
+  image verify        : rc=0, ALL STRUCTURAL CHECKS + FILE HASHES OK

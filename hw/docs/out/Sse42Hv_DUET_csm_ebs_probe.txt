@@ -1,0 +1,127 @@
+Sse42Hv DUET+CSM ordering fix - Bochs/SeaBIOS probe evidence
+=================================================================
+
+Scenario (same as the original CSM probe, out\Sse42Hv_DUET_csm_probe.txt):
+the stick is attached to a USB **OHCI** controller; SeaBIOS 1.16 boots it
+with its own USB stack, DUET has no OHCI driver, so the only path from DUET
+to the volume is the new INT 13h block driver (BiosBlockIoDxe) and every
+sector is read through a real-mode BIOS call.
+
+Bochs: work\duet\probe_csm\bochs_usb.exe (USB-enabled build), 1024 MB,
+core2_penryn_t9600, ips=200000000, nogui, port E9, COM1+COM2 to files.
+Command (all runs):
+  powershell -File work\duet\run_csm_probe.ps1 -Tag <tag> -Disk <img> \
+      -UsbDisk <img> -Seconds <N> -BochsExe work\duet\probe_csm\bochs_usb.exe
+
+Image under test : out\Sse42Hv_DUET_csm_ebs.img
+sha256           : C8E06D9D5C0985D999AEBFF669C7462AB4F99B6E4BA28E0BA21EC4503EEB79FE
+driver in it     : Sse42HvDxe_hw_hw.efi 573,696 B
+sha256           : FEC8AA8505EE5695401D9FB7DCE0FED20B00AFFBB9B00922A78D7066972B8372
+
+BEFORE - the delivered CSM image (entry-time launch), 620 s run
+--------------------------------------------------------------
+out\Sse42Hv_DUET_csm_probe.txt (final3) and the old reference build below.
+COM1 ends at:
+
+  Sse42Hv launcher: StartImage(\Sse42HvDxe.efi) returned: Success
+  Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+
+and nothing further.  A 620 s repeat was byte-identical (COM1 40,510 B,
+COM2 672 B).  bootmgfw.efi's 2.7 MB read never completes.
+
+REFERENCE DIAGNOSTIC RUN oldref4 - the hang, with the old driver traced
+------------------------------------------------------------------------
+Image : work\duet\probe_csm\oldrefdiag2.img (RELEASE FV + old v57 driver,
+        diag profile: SerialLog=TRUE, INFO debug on COM2)
+Driver: Sse42HvDxe_v57ref_diag.efi 572,864 B
+        sha256 80401F9DCD01F41C95822C41EF6F8C34A9859186D3BB000EE486B226949AA154
+Run   : -Seconds 480  wall 480.3 s  stop budget  bochs exit 1 (killed)
+COM1  : 38,969 B - ends at "starting bootmgfw.efi" (no bootmgfw load line)
+COM2  : 19,825 B - the driver trace; tail:
+
+  Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+  [Sse42Hv] MODE CR0w cpu0 rip=0xCE csb=0x9E000 cr0=0x80010031 sh0=0x80010031 cr3=0x3FE79000 sh3=0x0 sp=0 efer=0x500 a=0x10030 b=0x80010031 c=0x0
+  [Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+  [Sse42Hv] VMX: GUEST_IA32_EFER VMCS field rejected on this VMCS (penryn-class VMX / Bochs core2) - guest EFER is carried by the MSR-load lists; further failures of this write are not logged
+  [Sse42Hv] thunk: CR0.PE=0 -> VM86 entry (rip=0xCE rsp=0xF3C0 CR0=0x80010031 CR4=0x2629 CR3=0x3F4CD000 VM86Vme=1 TR=0x18)
+  [Sse42Hv] CPU0: VM86 interrupt arming ON (pin=0x1F exit=0x3EFFB) - external interrupts for this VM86 phase come through the IVT emulation
+  [Sse42Hv] EXC#1 cpu0 vec=13(#GP) rip=0xD1 err=0x0 cr2=0x0 cs=0x9E00 rflags=0x30002
+  [Sse42Hv]   insn: 0F 32 80 E4 FE 0F 30 0F 22 E5 8E D6 66 89 DC 66
+  ... (EXC#2 wrmsr, EXC#3 mov cr4, EXC#4 lidt, EXC#5 popfd - all emulated)
+  [Sse42Hv] VM86: LIDT virtualised at rip=0xF7 -> base=0x0 limit=0x3FF
+  [Sse42Hv] EXC#5 cpu0 vec=13(#GP) rip=0x103 err=0x0 cr2=0x0 cs=0x9E00 rflags=0x30046
+  [Sse42Hv]   insn: 66 9D 67 66 8D 64 24 04 66 CB 90 90 90 00 00 00
+  [Sse42Hv] VM86: HLT at rip=0x7D6A -> halted (1 halts), rsp=0x96B4
+
+That is the whole post-launch trace: the thunk entered VM86, its privileged
+prologue was emulated correctly (including LIDT), the far return reached the
+INT 13h stub, and the BIOS's wait path executed HLT; the VM86 HLT park then
+never wakes (thunk EFLAGS.IF=0, rflags=0x30046).  No further VM exits follow.
+
+AFTER candidate run newfix4 - pre-final driver build, 900 s
+-----------------------------------------------------------
+Image : work\duet\probe_csm\newhw2.img (RELEASE FV + the first fixed build)
+Driver: Sse42HvDxe_hw_hw.efi 573,472 B sha 59F91DE07DF9178D521938E41ECA3960CEE0D66E9848844E418270FCE8E31BDD
+Run   : -Seconds 900  wall 900.4 s  stop budget
+COM1  : 58,065 B.  The old hang is gone:
+
+  Sse42Hv: CPU gate PASS
+  Sse42Hv: KAT PASS
+  Sse42Hv: VMX up on 1 of 1 CPU(s)
+  Sse42Hv: VMX root retained - launch deferred to ExitBootServices   <- pre-final wording
+  Sse42Hv launcher: StartImage(\Sse42HvDxe.efi) returned: Success
+  Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+  Loading driver at 0x00010000000 EntryPoint=0x00010034B00 bootmgfw.efi
+  ... Windows Boot Manager "Loading files..." progress bar, then a second
+      stage load begins.  The 900 s budget ends while winload is still
+      reading through the BIOS; the deferred VMLAUNCH (at ExitBootServices)
+      is therefore not reached in this run.
+
+AFTER final image run finalebs1 - the delivered image
+-----------------------------------------------------
+Command: -Disk/-UsbDisk work\duet\probe_csm\finalebs.img -Seconds 1000
+finalebs.img is a byte copy of out\Sse42Hv_DUET_csm_ebs.img
+(sha256 C8E06D9D5C0985D999AEBFF669C7462AB4F99B6E4BA28E0BA21EC4503EEB79FE;
+the copy's hash changes by design after the probe because DUET writes its
+NV store through the CSM driver - that is itself the AH=43h write path).
+
+COM1 (ANSI stripped, key lines in order):
+
+  Loading driver at 0x0003F6F0000 EntryPoint=0x0003F6F02A0 Sse42HvLauncher.efi
+  Sse42Hv launcher: DUET UEFI console up
+  Sse42Hv launcher: loading \Sse42HvDxe.efi BEFORE bootmgfw
+  Sse42Hv: CPU gate PASS
+  Sse42Hv: KAT PASS
+  Sse42Hv: firmware runs natively - VMLAUNCH deferred to ExitBootServices
+  Sse42Hv launcher: StartImage(\Sse42HvDxe.efi) returned: Success
+  Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+  Loading driver at 0x00010000000 EntryPoint=0x00010034B00 bootmgfw.efi
+  <Windows Boot Manager screen + "Loading files..." progress bar>
+
+So on the delivered image the real-mode thunk works after the driver has run,
+bootmgfw.efi's 2.7 MB load completes, and Windows Boot Manager starts.  This
+is exactly the point where the previous image hung.
+
+Run result (work\duet\probe_csm\finalebs1\RESULT.json):
+  wall 1000.3 s, stop budget, bochs exit 1 (killed), COM1 59,270 B,
+  COM2 19,114 B, VGA text 2,025 B (blank in this SeaBIOS+OHCI configuration,
+  same limitation as the original probe; the COM logs are the evidence).
+  The image copy's NV store was written through AH=43h, so the probe copy's
+  hash after the run differs (that is the write path working, not corruption);
+  the delivered file is a fresh pristine build, not this probe copy.
+
+WHAT THIS DOES AND DOES NOT SHOW
+--------------------------------
+* Shown: the post-VMLAUNCH real-mode-thunk hang is gone; bootmgfw loads and
+  runs; the driver returns to the launcher and no longer launches at entry
+  ("firmware runs natively - VMLAUNCH deferred to ExitBootServices").
+* Not shown here: the deferred VMLAUNCH itself on the DUET path.  It happens
+  at winload's ExitBootServices, which the Bochs BIOS-USB path does not reach
+  inside the probe budget (tens of MB of winload/kernel reads at BIOS USB
+  speed).  The identical launch path is captured on the OVMF/Clover rigs:
+  symbols\kd\ebs_kat\com2_ebs_kat.out and symbols\kd\ebs_clov\com2_ebs_clov.out
+  contain "deferred launch: gBS->ExitBootServices hooked", "launching BSP
+  guest (VMLAUNCH, deferred)", "VmxHost: ExitBootServices seen" and post-EBS
+  exit counts (70,000 / 60,000), and the S3 rigs reach WAKE-OK.
+* The board's AMI legacy-USB INT 13h (SMM-assisted) cannot be reproduced in
+  Bochs; only the board run can prove that path.

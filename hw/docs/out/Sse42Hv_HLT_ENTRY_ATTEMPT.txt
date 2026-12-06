@@ -1,0 +1,43 @@
+Entry-time launch + HLT fix - raw Bochs evidence
+================================================
+Driver: bochstest\Sse42HvDxe_hw_entry.efi (PcdSse42HvLaunchAtEntry=TRUE)
+        sha256 0990B85152FCABFADF9EFF59CB36404944C84B9575DF04C178D8CF4E5D30D3DF
+
+(A) hw profile, tag entryhlt1 (1000 s budget)
+    result: wall=162.9s stop=process-exited bochs_exit=-1073741819 (0xC0000005)
+            com1=40529B com2=672B
+    COM1 tail:
+      Sse42Hv: launching guest (VMLAUNCH)...
+      Sse42Hv: launch OK - guest running in VMX non-root
+      Sse42Hv: S3 ARMED - suspend enabled ...
+      Sse42Hv: handing off to the OS loader (display held 15000 ms)
+      Sse42Hv launcher: StartImage(\Sse42HvDxe.efi) returned: Success
+      Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+    COM1 contains 'Loading driver at ... bootmgfw.efi' (DxeCore image load),
+    but not the bootmgfw UI's 'Loading files...'.
+
+(B) diag profile, tag entrydiag1 (SerialLog on)
+    result: wall=55.6s stop=process-exited bochs_exit=-1073741819 (0xC0000005)
+            com1=38969B com2=20702B
+    COM2 trace (driver):
+      [Sse42Hv] KAT VM86 HLT policy: PASS (12/12: IF=0/VIF=0 retires, IF=1 or VIF=1 parks, skip report 1..8/100k/1M)
+      [Sse42Hv] thunk: CR0.PE=0 -> VM86 entry (rip=0xCE ...)
+      [Sse42Hv] VM86: LIDT virtualised at rip=0xF7 -> base=0x0 limit=0x3FF
+      [Sse42Hv] VM86: HLT with IF=0/VIF=0 at rip=0x7D6A -> no-op (1 consecutive, cpu0, rflags=0x30006) ...
+      [Sse42Hv] VM86: LIDT virtualised at rip=0xCF85 -> base=0xF61BE limit=0x0
+      [Sse42Hv] VM86: LGDT virtualised at rip=0xCF8B -> base=0xF6180 limit=0x37
+      [Sse42Hv] thunk: left VM86, long-mode state restored (cr0.real=0x80010031 shadow=0x10031 requested=0x10031 cr4.shadow=0x628 shadowPaging=0 cr3=0x3FE79000)
+      [Sse42Hv] CPU0: VM86 interrupt arming OFF (pin=0x1E exit=0x36FFB) ...
+    Bochs log tail:
+      MOV_RdCR0: CPL!=0 not in real mode
+      MOV_CR0Rd: CPL!=0 not in real mode
+      VMWRITE: not supported field 0x00002806
+      >>PANIC<< prefetch: getHostMemAddr vetoed direct read, pAddr=0x000aafa1
+
+Reading: the HLT fix works (no-op line, then progress).  SeaBIOS's INT 13h
+handler then performs its own protected-mode switch (LIDT/LGDT/mov cr0 with
+PE=1), which VmxLeaveVm86RealMode cannot distinguish from the thunk's return:
+it restores the UEFI long-mode snapshot and the BIOS's 32-bit code continues in
+a mismatched context, which Bochs cannot execute (panic at pAddr=0xAAFA1).
+Entry-time launch therefore does not complete bootmgfw; the EBS deferral
+remains the shipped design.

@@ -1,0 +1,58 @@
+Sse42Hv_DUET.img - Bochs/SeaBIOS legacy-BIOS probe evidence
+probe tag: duetfinal   wall: 200.4 s   stop: budget
+image sha256: FA93659888AE7E25AB874085E48A996D0EDC4A334ECAE4029B2C387FCFA59E47
+boot copy sha256 after the run: 46671CE5A993D13EE22BC205DC59B1B7D8CA457A4DD69D81DDD139338A6EC4FD  (the boot itself writes the NV store;
+the delivered file is rebuilt pristine and re-hashed after this probe)
+
+=== VGA TEXT DUMP (0xB8000 as captured by the instrumented Bochs) ===
+Sse42Hv: driver entry                                                          7
+stage 7: handing off to the OS loader (display held 15000 ms)
+
+PREVIOUS RUN: none (cold boot, first boot, or DRAM lost)
+
+
+
+
+Sse42Hv: CPU gate PASS
+Sse42Hv: KAT PASS
+Sse42Hv: VMX up on 1 of 1 CPU(s)
+Sse42Hv: launching guest (VMLAUNCH)...
+Sse42Hv: launch OK - guest running in VMX non-root
+Sse42Hv: S3 ARMED - suspend enabled (RISK: real-HW S3 unvalidated)
+Sse42Hv: handing off to the OS loader (display held 15000 ms)
+
+
+
+
+
+
+
+
+
+
+
+=== COM2 (DUET ConOut terminal): launcher + driver + bootmgfw ===
+Sse42Hv launcher: DUET UEFI console up
+Sse42Hv launcher: loading \Sse42HvDxe.efi BEFORE bootmgfw
+Sse42Hv: CPU gate PASS
+Sse42Hv: KAT PASS
+Sse42Hv: VMX up on 1 of 1 CPU(s)
+Sse42Hv: launching guest (VMLAUNCH)...
+Sse42Hv: launch OK - guest running in VMX non-root
+Sse42Hv: S3 ARMED - suspend enabled (RISK: real-HW S3 unvalidated)
+Sse42Hv: handing off to the OS loader (display held 15000 ms)
+Sse42Hv launcher: StartImage(\Sse42HvDxe.efi) returned: Success
+Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+
+=== bootmgfw progress marker (Windows Boot Manager, after the driver) ===
+found "Loading files..." at COM2 byte offset 1002
+progress-bar writes after it: 200
+tail snippet: Loading files...[21;01H[22;01H[22;03H                                                                            [23;03H                                                                            [23;78H [23;03H[23;79H[24;01H[22;03H                   
+
+=== COM1 (DxeCore debug): load ordering ===
+  Sse42Hv launcher: DUET UEFI console up
+  Sse42Hv launcher: loading \Sse42HvDxe.efi BEFORE bootmgfw
+  InstallProtocolInterface: 4E9F1A2C-7B33-4D08-9C55-AABBCCDDEEFF 0
+  Sse42Hv launcher: StartImage(\Sse42HvDxe.efi) returned: Success
+  Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi
+  Loading driver at 0x00010000000 EntryPoint=0x00010034B00 bootmgfw.efi
