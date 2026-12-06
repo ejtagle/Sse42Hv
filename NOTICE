@@ -1,0 +1,139 @@
+Sse42HvDxe --- NOTICE
+=====================
+
+Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+
+This file exists because condition 3 ("EMULATION DISCLOSURE") of the
+Sse42Hv Emulation Disclosure License 1.0 (see LICENSE-Sse42HvDxe) refers to it.
+It lists, concretely, which processor features the driver provides in
+software.  A distributor that ships this driver -- and in particular one that
+pre-installs it on a hardware product or bundles it with firmware -- must tell
+the recipient and the end user that the features below are emulated by
+software and are not provided by the hardware.
+
+Every entry names the file it was derived from, so the list can be re-checked
+against the code rather than trusted.  Derived from `Cpuid.c` (the CPUID
+synthesis), `Emulator.c` / `EmulatorSse41.h` / `EmulatorPcmpxstr.h` /
+`EmulatorCrypto.c` (the instruction emulators), `Xsave.c`, `Apic.c`,
+`MadtX2Apic.c`, `CpuGate.h` and the PCD declarations in `Sse42HvDxe.dec`.
+
+
+1. Processor features advertised in CPUID and provided by emulation
+-------------------------------------------------------------------
+
+The driver patches the guest-visible CPUID so that these features appear
+present even on a processor that does not implement them.  Guest software
+(including the operating system) will therefore use them believing they are
+hardware.
+
+| Feature | CPUID bit set | What the guest sees | Emulated in |
+|---|---|---|---|
+| POPCNT | `CPUID.01H:ECX[23]` | the POPCNT instruction | `Emulator.c` (POPCNT r32/r64) |
+| SSE4.2 | `CPUID.01H:ECX[20]` | CRC32, PCMPESTRI, PCMPESTRM, PCMPISTRI, PCMPISTRM, PCMPGTQ and the rest of the SSE4.2 set | `Emulator.c`, `EmulatorPcmpxstr.h` |
+| SSE4.1 | `CPUID.01H:ECX[19]` | the complete 49-mnemonic SSE4.1 set (BLEND*, DPPS/DPPD, EXTRACTPS, INSERTPS, MPSADBW, MOVNTDQA, PACKUSDW, PEXTR*, PHMINPOSUW, PINSR*, PMAX*/PMIN*, PMOVSX*, PMOVZX*, PMULDQ, PTEST, PCMPEQQ, PBLENDW, PINSRD/Q, PEXTRD/Q, PMULLD, ROUND*) | `Emulator.c`, `EmulatorSse41.h`, `EmulatorSse41Fp.h` |
+| XSAVE | `CPUID.01H:ECX[26]` | XSAVE, XRSTOR, XGETBV, XSETBV, and the CPUID.0DH state enumeration (x87 + SSE state only: XCR0 mask 0x3, 576-byte area, XSAVEOPT) | `Xsave.c`, `Cpuid.c` |
+| OSXSAVE | `CPUID.01H:ECX[27]` | reports the guest's own virtual `CR4.OSXSAVE`, tracked in a CR4 read shadow | `Cpuid.c` |
+| x2APIC | `CPUID.01H:ECX[21]` | only when the opt-in profile `PcdSse42HvForceX2ApicPlatform` is TRUE: x2APIC MSRs 0x800-0x8FF are forwarded to a real xAPIC-mode local APIC, and the MADT is rewritten with type-9 Local x2APIC records.  Default is FALSE (the firmware's own xAPIC). | `Apic.c`, `MadtX2Apic.c`, `Sse42HvDxe.dec` |
+| Extended topology | `CPUID.0BH` | a synthesized SMT/Core topology for the vCPUs the driver actually virtualized | `Cpuid.c` |
+
+Notes on the above:
+
+* SSE4.1 is native on 45 nm Core 2 (Penryn/Wolfdale) and emulated on 65 nm
+  parts (Merom/Conroe/Kentsfield); SSE4.2 and POPCNT are emulated on every
+  processor this driver accepts (no Core 2 has SSE4.2).  The family/model gate
+  that decides this is `CpuGate.h`; the driver refuses to install on a
+  processor it cannot virtualize, and reports `Sse42HvCpuSkipHasSse42` and
+  stays out of the way on a processor that already has SSE4.2 natively.
+* XSAVE is advertised with a deliberately narrow promise: x87 and SSE state
+  only.  AVX and everything above it is hidden in CPUID and `XSETBV` of XCR0
+  bit 2 or 3 raises `#GP` (`Xsave.c`).
+
+
+2. Implemented in software but deliberately NOT advertised
+----------------------------------------------------------
+
+These are emulated by `EmulatorCrypto.c` but their CPUID bits are cleared or
+masked in `Cpuid.c`, so guest software should never see them as available.
+They are listed so that nobody concludes from the code that they are promised.
+
+| Feature | CPUID state | Emulated in |
+|---|---|---|
+| AES-NI (AESENC/AESENCLAST/AESDEC/AESDECLAST/AESIMC/AESKEYGENASSIST) | `CPUID.01H:ECX[25]` cleared | `EmulatorCrypto.c` |
+| PCLMULQDQ | `CPUID.01H:ECX[1]` cleared | `EmulatorCrypto.c` |
+| MOVBE | `CPUID.01H:ECX[22]` cleared | `EmulatorCrypto.c` |
+| RDRAND | `CPUID.01H:ECX[30]` cleared | `EmulatorCrypto.c` |
+| RDSEED | `CPUID.07H:EBX[18]` masked | `EmulatorCrypto.c` |
+| AVX / AVX2 / AVX-512 / AMX | masked out of `CPUID.01H:ECX` and `CPUID.07H` | not emulated; rejected |
+
+The driver also **hides** VT-x: it clears `CPUID.01H:ECX[5]` (VMX) so the guest
+will not attempt `VMXON`.  That is a removal of a hardware capability, not an
+emulated feature, but a user should know the processor's VT-x is in use by the
+firmware-resident hypervisor and is not available to the operating system.
+
+
+3. Platform interfaces that are virtualized
+-------------------------------------------
+
+These are not one-for-one instruction emulations, but they change what the
+machine does and are part of the same honesty requirement.
+
+* **The machine runs under a hypervisor.**  The driver installs itself as a
+  DXE driver and runs the operating system as a VMX guest.  It does not hide
+  that: `CPUID.01H:ECX[31]` (hypervisor present) is set and
+  `CPUID.40000000H` reports the vendor signature `Sse42HvDxe` with no
+  paravirtual features (`Cpuid.c`).
+* **Local APIC / IO-APIC.**  In the default profile the guest drives the real
+  xAPIC MMIO page; in the opt-in x2APIC profile the MSR interface is
+  forwarded to it (`Apic.c`).  `IA32_APIC_BASE` bit 10 is shadowed.
+* **ACPI.**  `Sse42HvAcpiApplyS3Policy` removes `\_S3` from the ACPI namespace
+  when S3 is not armed, and writes to the PM1a_CNT sleep port are trapped so
+  the driver can tear VMX down before the platform loses power
+  (`AcpiSleep.c`, `S3Resume.c`, `VmxExit.c`).  With `PcdSse42HvS3WakeChain`
+  the driver takes ownership of the FACS wake vector and publishes its own
+  wake stub (`S3Resume.c`).
+* **MADT rewrite.**  The processor list is truncated to the CPUs actually
+  virtualized, and in the x2APIC profile type-0 entries become type-9
+  (`MadtX2Apic.c`).
+* **Legacy BIOS thunks.**  Real-mode INT 10h/13h/RTC calls from the firmware
+  boot path are run as VM86 guests under the hypervisor
+  (`VmxExit.c`, `Sipi.c`).  This affects how the machine reaches the OS
+  loader, not what the OS sees afterwards.
+
+
+4. What a distributor must say
+------------------------------
+
+At minimum, a statement of the following shape, in the product documentation
+and in any statement of the product's processor capabilities:
+
+> This product uses the Sse42HvDxe firmware hypervisor.  The processor
+> features listed in its NOTICE file -- POPCNT, SSE4.1 (on processors that do
+> not implement it natively), SSE4.2, XSAVE/OSXSAVE and, when enabled, x2APIC
+> -- are provided by software emulation and are not provided by the hardware.
+> The operating system runs under this hypervisor, which reserves the
+> processor's VT-x capability and does not expose it to the operating system.
+
+Reproducing this NOTICE file unmodified in the product documentation also
+satisfies condition 3 (see condition 3(d) in LICENSE-Sse42HvDxe).
+
+
+5. Third-party components in this repository
+--------------------------------------------
+
+These are not covered by the Sse42Hv Emulation Disclosure License and keep
+their own terms:
+
+* **EDK II / TianoCore, DuetPkg** -- `BSD-2-Clause-Patent`
+  (`edkenv/edk2/License.txt` in the development workspace).  This repository
+  carries patches against DuetPkg (`hw\duet\patches\*.patch`), not vendored
+  EDK II source; the patches and the files they add are BSD-2-Clause-Patent.
+* **Bochs** -- GNU LGPL (`edkenv/Bochs/bochs/LICENSE`).  `scripts\sse41_diff.cc`
+  and `scripts\pcmpxstr_diff.cc` transcribe Bochs handlers verbatim, and
+  `EmulatorKATSse41.h` / `EmulatorKATPcmpxstr.h` are generated from those
+  oracles.  They are test-only material and are not linked into the driver,
+  but they are derivative works of Bochs.  **Open item:** they should be
+  marked `SPDX-License-Identifier: LGPL-2.1-or-later` with a Bochs attribution
+  before publication; that decision is the author's, so they carry no SPDX
+  header today.
+* **Clover, ACPICA, NASM, Perl/Cygwin, the Linux and Windows test payloads** --
+  their own licences; used as build inputs or test material.
