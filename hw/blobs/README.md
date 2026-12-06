@@ -2,9 +2,11 @@
 
 These are the binaries that are small enough for git (each well under 2 MB),
 cannot be rebuilt from source without the exact proprietary/toolchain inputs,
-and are needed to reproduce or identify a delivered image. Every file here is
-also listed in [`SHA256SUMS`](SHA256SUMS) and in the top-level
-[`MANIFEST.md`](../../MANIFEST.md).
+and are needed to reproduce or identify a delivered image. (One exception is
+`boot7`'s 3,584-byte start block, which **is** reproducible - precisely which
+bytes are rebuildable is set out in [`../clover/README.md`](../clover/README.md)
+§6.) Every file here is also listed in [`SHA256SUMS`](SHA256SUMS) and in the
+top-level [`MANIFEST.md`](../../MANIFEST.md).
 
 Disk images, firmware volumes used only as per-run test fixtures, WinPE
 payloads and upstream source trees are **not** here; see `MANIFEST.md`.
@@ -70,7 +72,39 @@ and `boot7` 439.5 KB) is upstream and was not copied; it is listed in the
 manifest.
 
 `boot7` is identical in size between the two releases but **not** byte-identical
-(hash differs); keep both.
+(hash differs); keep both. The **first 0xE00 bytes** (the start block) are
+identical across r4428, r4961 and the r5176 package,
+SHA256 `DDD0FD82FA0D452BB9C516B282910D4ECA331AEE02195F485F6911CA185250DB`; only
+the payload from `0xE00` onward differs.
+
+### What is rebuildable, and what is not
+
+This corrects the earlier blanket "cannot be rebuilt" statement. Full details,
+recipe and verification are in [`../clover/README.md`](../clover/README.md) §6.
+
+| part | size | rebuildable? |
+|---|---|---|
+| `boot7` start block, bytes `0x00..0xDFF` | 3,584 | **yes** - from `CloverEFI/BootSector/bin/Start64H4.com` + `efi64.com3` + `GenPage` (the tree's own build pipeline), then byte `0xA9` set to `'7'`. Reproduces the stock block byte-for-byte. |
+| `boot7` payload, bytes `0xE00..end` | 446,464 | **no** - it is the release's own compressed `EfiLoader/DxeIpl/DxeMain/DUETEFIMAINFVX64`. A build from the pinned post-r5176 trunk produces a different payload. |
+| `CLOVERX64.EFI` (both releases) | 740,032 / 926,752 | **no** - never rebuilt; the pinned tree's `Clover.dsc` compiles the application out and no `CLOVERX64.efi` exists in `Build/`. |
+
+The instrumented trace loaders were made by rebuilding the start block and
+splicing the stock payload from `0xE00`; the two worked examples
+(`boot7trace_lo` 450,048 B `2C291136...`, `boot7trace_hi` 482,816 B
+`4A0E196E...`) are **not preserved** - their `tmp\v62\` images were deleted and
+the hashes are quoted from the earlier round.
+
+### Hardware status
+
+**Neither of these two binaries has ever run on the target board.** r4428 and
+r4961 are Bochs-proven candidates only: the `out/Sse42Hv_Clover_OLD*.img`
+variants built from them were probed under Bochs and never burned. The Clover
+release that did run on the P5G41T-M LX is **r5176**, and it **failed** (printed
+its `7` marker, reset in under a second). Do not describe r4428/r4961 as a
+validated fallback; the board's high-water mark is plain DUET reaching
+`WELCOME TO EFI WORLD!`. See [`../../README.md`](../../README.md) §8 and
+[`../clover/README.md`](../clover/README.md) §7.
+
 
 ## Why these and not the images
 

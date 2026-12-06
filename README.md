@@ -462,7 +462,8 @@ DEBUG/RELEASE driver from a standard EDK II tree.
 
 **Every green result in this repository was measured under Bochs 3.1 with
 `cpu: model=core2_penryn_t9600`; none of the verified rows below is from real
-silicon.**  The one real board has run images, but not to a booted OS (below).
+silicon.**  The one real board has run two bootloader stacks, but not to a
+booted OS (below).
 
 ### Verified
 
@@ -485,12 +486,22 @@ constant (`EmulatorKAT.c`).
 
 ### Not verified
 
-* **The driver executing on the target board.**  The board's USB chain has run as
-  far as Clover's banner with the 4 KiB trace images, and the 450,048-byte
-  diagnostic `\BOOT` stub has printed its line on the board; the v57c production
-  image printed Clover's `7` and reset.  No photo of the driver-entry banner,
-  the milestone block or the panic screen from the board is recorded here, and
-  no OS boot on the board is recorded.
+* **The driver executing on the target board.**  Only two software stacks have
+  ever run on the board, and neither reached an OS.  **Clover r5176** (the
+  current prebuilt release) cleared the screen, printed its `7` stage marker and
+  reset in under a second; an instrumented loader printed
+  `Clover revision: 5176` but never reached `LoadDrivers`, and no
+  `\EFI\CLOVER\misc` log was produced.  **Plain DUET**, before the CSM work,
+  reached `WELCOME TO EFI WORLD!` in text mode and then went black because
+  DUET's own EHCI stack could not see the USB stick - that is the **high-water
+  mark**: the board's boot chain reaches DUET's DXE console, not an OS.  Also
+  run on the board: the `bigstub450k` image (printed `load=12345678 E820=0Be
+  A20=K`, proving the BIOS's USB-HDD INT 13h path works) and the boot7 trace
+  images (full trace plus Clover's banner).  The prebuilt **old-Clover r4428
+  and r4961 images were never run on hardware** - they are Bochs-proven
+  candidates only, not a validated fallback.  No photo of the driver-entry
+  banner, the milestone block or the panic screen from the board is recorded
+  here, and no OS boot on the board is recorded.
 * **S3 on real silicon.**  Every `WAKE-OK` result is from a Bochs rig.  No S3
   cycle on the board is recorded.
 * **A full Windows 11 25H2 installation.**  The furthest Windows result is the
