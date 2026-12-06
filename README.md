@@ -1,0 +1,625 @@
+# Sse42HvDxe
+
+A hypervisor that runs as a UEFI DXE driver on first-generation Intel VT-x
+hardware and uses virtualization to present a CPU that looks newer than the
+silicon actually is.
+
+> The processor features this driver advertises are provided by **software
+> emulation, not by the hardware**.  `NOTICE` lists them one by one, and
+> condition 3 of the driver licence requires a distributor to disclose that.
+> See [Emulated features and disclosure](#9-emulated-features-and-disclosure).
+
+## 1. What it is
+
+`Sse42HvDxe` is a single X64 UEFI driver (`Sse42HvDxe.inf`, module type
+`DXE_DRIVER`, entry point `Sse42HvDxeEntry`).  It enters VMX root before the
+operating system loader starts, holds the firmware there, and launches the
+operating system as a VMX guest on hardware that has no EPT, no VPID and no
+Unrestricted Guest; it intercepts the `#UD` exceptions the real CPU raises for
+instructions it does not implement, emulates those instructions, and synthesizes
+the CPUID leaves and MSRs the guest expects.  The result is a guest-visible CPU
+with POPCNT, SSE4.2, XSAVE/OSXSAVE and (on parts that lack it) SSE4.1, while the
+host is a 2008-era Core 2.  The driver hides VT-x from the guest, sets the
+hypervisor-present bit, and identifies itself as `Sse42HvDxe` (`Cpuid.c`,
+`Internal.h`).
+
+## 2. Why it exists
+
+The concrete goal is to run **Windows 11 25H2 x64** on a **2008-era Core 2 Duo
+(Wolfdale)** — the target board is an ASUS P5G41T-M LX (G41 + ICH7, AMI legacy
+BIOS, no UEFI) with a Wolfdale E8400/E8500/E8600-class part
+(`hw/docs/project/PRODUCTION_PLAN.md`).
+
+Windows 11 25H2 treats **POPCNT** and **SSE4.2** as hard requirements, and its
+loader also requires **XSAVE/OSXSAVE** and does not reach the kernel without
+them (`Cpuid.c`, `Xsave.c`).  A Wolfdale has **SSE4.1** but none of POPCNT,
+SSE4.2 or XSAVE; the silicon predates the whole XSAVE architecture and raises
+`#UD` for XSAVE/XRSTOR/XGETBV/XSETBV.  It does have Intel 64 and VT-x.
+
+So the problem is not "run an OS in a VM".  The problem is that the OS's own
+instruction stream contains instructions the CPU cannot execute, before any OS
+driver could possibly work around them.  The driver's approach is to let those
+instructions fault, emulate them, and tell the OS through CPUID that they exist —
+which is only honest because the emulator implements the whole feature set it
+advertises.  A bare Wolfdale cannot boot Windows 11 25H2; under this driver the
+25H2 kernel has reached a WinPE command prompt, which is the furthest verified
+point (see [Project status](#8-project-status)).  A full Windows 11 installation
+has not been demonstrated on any hardware.
+
+The AVX-class register file is deliberately *not* part of the claim: XSAVE is
+advertised with an x87+SSE state model only (XCR0 mask `0x3`, 576-byte area,
+XSAVEOPT), and `XSETBV` of XCR0 bit 2 or 3 raises `#GP` (`Xsave.c`).  The driver
+will not promise YMM/ZMM state the silicon cannot hold.
+
+## 3. What it does
+
+### CPUID virtualization
+
+Every guest CPUID exits and is answered from the host's real CPUID with the
+feature bits patched (`Cpuid.c`): SSE4.1 (bit 19), SSE4.2 (20), POPCNT (23) and
+XSAVE (26) are set; OSXSAVE (27) is derived from the guest's virtual
+`CR4.OSXSAVE`; VT-x (5), AES-NI (25), PCLMULQDQ (1), MOVBE (22), RDRAND (30) and
+the AVX/AVX-512 bits are cleared.  The maximum basic leaf is raised to `0x0D` so
+the synthesized topology leaf `0x0B` and XSAVE state leaf `0x0D` can be read.
+*Why:* the OS makes its instruction-set decisions from these bits, and a bit
+that is advertised but not implemented becomes a `#UD` in code that CPUID told
+the OS was legal; leaving VT-x visible would make Windows try to nest Hyper-V/VBS
+on a CPU that cannot.
+
+### MSR virtualization
+
+The MSR bitmap passes through the MSRs Wolfdale really has (EFER, STAR/LSTAR/
+CSTAR/FMASK, FS/GS/KERNEL_GS, SYSENTER, TSC, MISC_ENABLE, MTRR_*, PERF_*, MCG_*,
+FEATURE_CONTROL, ...) and traps the ones it does not (IA32_SPEC_CTRL,
+IA32_PRED_CMD, IA32_ARCH_CAPABILITIES, IA32_FLUSH_CMD, IA32_CORE_CAPABILITIES,
+IA32_TSX_CTRL, IA32_UMWAIT_CONTROL, IA32_XSS, IA32_XFD, ...), which are
+emulated conservatively so the guest sees an honest 2008 CPU.  EFER, PAT,
+APIC_BASE and the machine-check globals are shadowed rather than passed through,
+and an MSR that is neither present nor explicitly emulated raises `#GP(0)` like
+absent silicon (`Msr.c`).  *Why:* the guest has to get architectural answers for
+its MSR probes — absent registers must fault, present ones must read real
+hardware — and a bare access to an absent MSR would fault inside VMX root where
+the guest never sees it.
+
+### Instruction emulation
+
+The `#UD` exit decodes the faulting instruction, reads the saved GPR/XMM state,
+emulates the instruction and resumes the guest.  Implemented: POPCNT r32/r64,
+CRC32 r8/r16/r32, PCMPESTRI/M, PCMPISTRI/M, PCMPGTQ, the complete 49-mnemonic
+SSE4.1 set (43 table entries in `Emulator.c` plus the instructions handled
+elsewhere), and XSAVE/XRSTOR/XGETBV/XSETBV.  AES-NI, PCLMULQDQ, MOVBE and
+RDRAND/RDSEED are emulated but **not advertised**, as a safety net for software
+that executes them without checking CPUID.  Memory operands are translated by
+walking the guest's own page tables in software (`GuestMemory.c`, cached by
+`FetchCache.c`) because VMX root runs on the driver's identity CR3.
+*Why:* these are exactly the instructions the silicon cannot execute, and the
+OS executes them long before any of its own error handling exists.
+
+### Interrupts and APIC (xAPIC, x2APIC, INIT/SIPI, ICR)
+
+In the default profile the guest drives the real xAPIC MMIO page; the driver
+catches the INIT and SIPI the guest sends on the **receiving** CPU (VM exits 3
+and 4), runs the AP's real-mode startup trampoline in software until the AP
+switches to protected mode, and then launches it under VMX (`Sipi.c`,
+`VmxExit.c`).  In the opt-in x2APIC profile
+(`PcdSse42HvForceX2ApicPlatform=TRUE`) MSRs `0x800`-`0x8FF` are trapped and
+forwarded to the real xAPIC, ICR writes are intercepted, and the MADT is
+rewritten with type-9 records (`Apic.c`, `MadtX2Apic.c`).  *Why:* this CPU has no
+APIC virtualization and no Unrestricted Guest, so a SIPI cannot start a
+real-mode guest by itself, while Windows and Linux both bring APs up with
+INIT-SIPI-SIPI and wait for them.  x2APIC is not the default because Windows'
+HAL makes interrupt remapping mandatory for native x2APIC and this machine has
+no IOMMU; the measured result is a `0x5C` bugcheck (`Sse42HvDxe.dec`).
+
+### ACPI interception and S3
+
+The FADT is parsed at driver entry and the PM1a_CNT port is placed in the I/O
+bitmap, so a sleep write traps.  With S3 disarmed the driver removes `\_S3` from
+the DSDT/SSDTs and drops the SLP_EN write; with S3 armed it registers a PI S3
+boot-script dispatch entry that points at `S3VmxReArm` in the relocated image,
+re-enables VMX and re-launches the boot-script executor before the wake vector,
+and parks the APs in a stub below 1 MiB.  On firmware without the PI S3 stack it
+takes over the FACS wake vector instead (`PcdSse42HvS3WakeChain`)
+(`AcpiSleep.c`, `S3Resume.c`).  *Why:* an OS that resumes on bare metal will
+execute emulated instructions on hardware that raises `#UD` for them; resume has
+to happen under VMX or not at all.
+
+### MADT rewriting
+
+The MADT processor list is truncated to the CPUs this driver actually
+virtualized, and in the x2APIC profile type-0 (Local APIC), type-4 (Local APIC
+NMI) and type-5 (Local APIC Address Override) records are converted or dropped
+(`MadtX2Apic.c`).  *Why:* a guest that is told about a CPU the driver did not
+virtualize will try to start it natively, and the first POPCNT on that CPU
+faults on bare metal.
+
+### Shadow paging and the `PG=0` illusion
+
+`IA32_VMX_CR0_FIXED0` contains PG and this CPU has no Unrestricted Guest, so a
+VM entry with `CR0.PG=0` is rejected.  When the guest clears PG, the driver
+keeps real `PG=1`, switches the real CR3 to its identity PML4, remembers the
+guest's value in `ShadowCr3`, and reports `PG=0`/`PAE=0` through the CR read
+shadows and `LME=0` through the EFER shadow.  The guest's later `PG=1` write
+commits the deferred CR3 and ends the illusion (`VmxExit.c`, `Vmx.c`).
+*Why:* legacy boot protocols and the Windows 11 25H2 boot manager's own
+64-bit-to-32-bit "call unpaged code" thunk clear paging; without the illusion
+the VM entry is invalid or the guest runs on the wrong page tables.
+
+### Firmware thunks (VM86, including nested 32-bit protected mode)
+
+Once the launch has happened, code that clears `CR0.PE` and expects real mode —
+Clover's BIOS video/disk thunks, DUET's CSM block I/O — runs as a VM86 guest with
+the long-mode state snapshotted and restored on return.  With
+`PcdSse42HvThunkNestedPm=TRUE` the driver also models a thunk that leaves VM86
+for 32-bit protected mode with paging off (SeaBIOS's USB `INT 13h` handler does)
+and comes back, and refuses loudly with POST `0xE4` and the panic screen if the
+thunk turns paging on (`VmxExit.c`).  *Why:* the firmware executes real-mode
+transitions that a guest without Unrestricted Guest cannot make; the alternative
+is to keep the firmware in VMX root until it has finished its I/O, which is why
+the default launch point is ExitBootServices.
+
+### The known-answer-test gate
+
+At driver entry, before any VMXON or AP bring-up, the driver runs the emulator
+KAT suite (`EmulatorKAT.c`): hand-written corner cases plus dense vector tables
+generated from Bochs oracles (`EmulatorKATSse41.h`, `EmulatorKATPcmpxstr.h`),
+the XSAVE/XRSTOR state model, decode and exception-guard corners, the guest
+page-table walker, the APIC ICR paths, the S3 stubs, the CPU-gate decode, the
+MSR shadows and the arena budget.  Additional self-tests (crypto KATs,
+x2APIC forwarding, VM86 descriptor decoding, HLT policy, nested-PM transitions)
+run in the same phase.  A failure returns from the driver entry point, so
+nothing is launched; there is no "warn and continue" path for the emulator.
+*Why:* an instruction emulator is correctness-critical — a wrong CRC32 or
+PCMPxSTRx result corrupts the OS silently — and refusing to launch is better
+than booting a guest on an emulator whose answers stopped matching the oracle.
+
+### The panic screen
+
+Every fatal route paints an 80x25 text screen directly into the VGA text buffer
+at `0xB8000`, with the failing path, POST code, CPU, VMCS/shadow RIP, CR0/CR3/
+CR4/EFER, the last exit reasons and the last boot milestone, then freezes; the
+platform reset is a PCD (default off).  On the hardware profile a driver-entry
+banner and seven milestone lines are written the same way before the OS loader
+starts (`Sse42HvPanic.c`, `DxeMain.c`).  *Why:* the target board has no serial
+port, so a photograph of the screen is the only evidence a failure there can
+produce.
+
+## 4. How it works
+
+### 4.1 VMX root and non-root
+
+After `VMLAUNCH` the machine has two worlds:
+
+* **VMX root** runs the driver: the exit trampoline, the VMCSs, the page tables,
+  the bitmaps and the per-CPU host stacks.  VM exits load host state from the
+  VMCS — host CR3 is the driver's identity PML4, host RSP a per-CPU stack, host
+  RIP `VmxAsmHostEntry` in the relocated image, host GDT/IDT/TSS the driver's
+  own (`Vmx.c`, `VmxExitAsm.S`).
+* **VMX non-root** runs the guest: the APs from driver entry, then — after the
+  launch — the OS loader and the kernel.  Guest `#UD`, CPUID, RDMSR/WRMSR, CR
+  accesses, I/O port accesses and the INIT/SIPI delivery exits switch to root;
+  the dispatcher either handles the exit or re-injects the exception, then
+  executes `VMRESUME`.
+
+The exit set is deliberately small: `#UD` is the primary intercept, CPUID exits
+unconditionally, and the MSR and I/O bitmaps, CR3 load/store exiting, the
+CR0/CR4 guest/host masks and the INIT/SIPI exits provide the rest.  NMI exiting,
+HLT/MWAIT exiting and the preemption timer are optional — the gate reads the VMX
+capability MSRs, refuses only when a required control is missing, and otherwise
+degrades or disables the dependent diagnostic (`docs/CPU_COMPATIBILITY.md`).
+
+### 4.2 No EPT: guest-physical equals host-physical
+
+This CPU generation has no EPT, no VPID, no Unrestricted Guest and no APIC-access
+virtualization, and the driver needs none of them.  Without EPT there is no
+second-level address translation: **a guest-physical address is a
+machine-physical address**.  While the guest runs, its own CR3 is loaded; on
+every exit the CPU switches to the host CR3, the driver's identity map, so root
+code sees physical memory 1:1.  When the emulator has to read a memory operand
+it walks the guest's page tables in software, with a small translation cache;
+the walker enforces the part's 36-bit physical width (`GuestMemory.c`,
+`VmxHost.c`).
+
+This property is the source of every memory-isolation limitation in this
+document: there is no boundary between guest memory and hypervisor memory, and
+the driver makes no attempt to fake one.
+
+### 4.3 The two-image design
+
+UEFI loads the driver into `EfiBootServicesCode`/`EfiBootServicesData` memory.
+At `ExitBootServices` the OS takes ownership of the memory map and may reuse
+those pages — but the VMCS `HOST_RIP` points at the exit trampoline inside that
+image.  `VmxHostPrepare()`, called at driver entry, therefore:
+
+1. allocates the relocated image copy as `EfiReservedMemoryType` and copies the
+   entire loaded PE/COFF image (code, data, BSS) into it.  It is not
+   `EfiRuntimeServices*` on purpose: a loader's e820 conversion reports runtime
+   memory as usable RAM, and the OS would then hand the pages out and overwrite
+   the VMX state;
+2. walks the PE base-relocation directory and applies the delta to every
+   absolute address in the copy;
+3. points `HOST_RIP` at the copy's `VmxAsmHostEntry` and allocates the per-CPU
+   VMX arena (VMXON regions, VMCSs, MSR/I/O bitmaps, host stacks) in the same
+   reserved memory below 4 GiB (`VmxHost.c`).
+
+The copy is a **snapshot**, not a shared mapping.  Every mutable global that code
+running from the copy reads must be explicitly published into the copy after it
+is made (`VmxHostSyncScalar()` and the S3/ACPI publish sites); a forgotten
+publish is a stale read deep inside the exit path that looks like a guest bug.
+A manifest of the fields this design requires (`mCopySyncFields[]`) is compared
+between the original and the copy before the guest is launched — and at
+`ReadyToBoot` when an entry-time launch has already happened — in every build, so
+drift shows up as a refused launch or a startup line rather than a later fault.
+
+### 4.4 The deferred launch at ExitBootServices
+
+UEFI boot time is full of real-mode BIOS callbacks: CloverEFI's video/disk
+thunks and DUET's CSM block driver clear `CR0.PE`, far-jump to a 16-bit stub and
+issue `INT 10h`/`INT 13h`.  On a CPU without Unrestricted Guest those
+transitions cannot be represented in a VMX guest, so once `VMLAUNCH` has
+happened they must be turned into VM86 guests — and the VM86 model can only
+express the thunk shapes it was written for.  The driver therefore keeps the
+BSP in VMX root through the entire firmware boot and launches when the OS loader
+calls `ExitBootServices` (the shipped default,
+`PcdSse42HvLaunchAtEntry=FALSE`).
+
+The standard ExitBootServices notification is not sufficient: EDK2 queues it
+and dispatches it only when the TPL unwinds below `TPL_CALLBACK`, which does not
+happen on every firmware/loader combination.  The driver installs a thin
+wrapper in the `gBS->ExitBootServices` pointer, runs the deferred launch first —
+it is VMX instructions only, with no allocation, protocol call or memory-map
+key change — and then calls the firmware's own implementation.  The APs are
+brought up and parked in VMX non-root at driver entry; the BSP joins them at
+this point (`DxeMain.c`).
+
+The edge this leaves open is discussed in [Project status](#8-project-status):
+if a loader never calls `ExitBootServices`, the BSP stays native while the APs
+are already virtualized.
+
+### 4.5 Boot chain
+
+Legacy BIOS (the target board), with the Clover path that the delivered images
+use:
+
+```
+BIOS POST
+  -> MBR            boot0af
+  -> VBR            boot1f32 (FAT32)
+  -> \BOOT          Clover boot7          prints '7', enters long mode
+  ->                CloverX64.efi         a UEFI environment running on the BIOS
+  ->                EFI/CLOVER/drivers/BIOS/Sse42HvDxe.efi
+                      driver entry: CPU gate, KAT, VmxHostPrepare, AP bring-up,
+                      MADT truncation, S3 arming, wrapper on gBS->ExitBootServices
+  ->                bootmgfw.efi -> winload -> ntoskrnl
+                      VMLAUNCH happens inside the ExitBootServices wrapper;
+                      everything from here on runs in VMX non-root
+```
+
+The DUET variant replaces the Clover stages with the DUET firmware volume and a
+small launcher: `\EFI\BOOT\BOOTX64.EFI` loads `Sse42HvDxe.efi`, lets its entry
+point run, and only then starts `bootmgfw.efi` (`hw/duet/README.md`).  On a
+UEFI machine (OVMF, or Clover in UEFI mode) the firmware loads the driver
+directly and the chain starts at "UEFI boot option".
+
+### 4.6 Root/non-root layout
+
+```
+VMX root (the driver; the firmware until EBS)             VMX non-root (the guest)
+  original PE image                                         the APs, parked from driver entry
+    EfiBootServicesCode; freed at EBS                       after EBS: bootmgfw -> winload ->
+  relocated image copy          <---- HOST_RIP                ntoskrnl and the guest itself
+    EfiReservedMemoryType                                     run natively except...
+    exit trampoline, emulator, dispatcher                       #UD          (vector 6)
+  per-CPU arena                                                 CPUID        (reason 10)
+    EfiReservedMemoryType: VMXON, VMCS,                         RDMSR/WRMSR  (31/32)
+    MSR/I/O bitmaps, host stacks                                CR access    (28)
+  identity page tables (PML4, 2 MiB pages)                      I/O port     (30)
+    real PG=1, PAE=1, 0-64 GiB                                  INIT / SIPI  (3/4)
+  host CR3 = identity PML4
+```
+
+### 4.7 What is allowed to launch
+
+The driver refuses to launch rather than run on state it cannot vouch for.  The
+CPU gate refuses before any allocation or VMXON; the KAT suite and the other
+self-tests run before any VMX work; and the MADT, copy-sync and S3-trust checks
+run immediately before `VMLAUNCH` and set a refusal flag.  A refused launch is
+logged and, on the hardware profile, painted; the guest is not launched.  For
+the CPU-gate refusals the firmware continues to boot natively (on this hardware
+that means Linux survives and Windows cannot boot).  There is no path that
+launches the guest on an emulator whose KAT failed.
+
+## 5. Hardware requirements
+
+### Required
+
+| Requirement | Why |
+|---|---|
+| Intel CPU with VT-x (`CPUID.1H:ECX[5]`) and a usable `IA32_FEATURE_CONTROL` | the driver cannot start otherwise; VT-x must be enabled by firmware |
+| Intel 64 / IA-32e guest support: the VM-entry "IA-32e mode guest" allowed-1 bit, and host address-space size on exit | every guest here is 64-bit; a 32-bit-only VT-x part is refused before any VMXON |
+| External-interrupt exiting, MSR bitmaps, I/O bitmaps, CR3 load/store exiting, settable `CR4.VMXE` | the exit set the design depends on; checked against the capability MSRs |
+| 64-bit DXE firmware | the module is X64-only and cannot be loaded by a 32-bit UEFI |
+| Firmware that leaves VT-x on | a BIOS "Virtualization Technology" switch must be enabled; a locked `IA32_FEATURE_CONTROL` with VMXON outside SMX clear is a refusal |
+| The VMX arena below 4 GiB, and the relocated image below the 36-bit physical limit | the S3 park/wake stubs load the arena's PML4 with a 32-bit `mov cr3`; the image copy is allocated with `AllocateMaxAddress` at `2^36` |
+| For S3: a page below 1 MiB and a usable firmware S3 path | the AP park stub is reached by an 8-bit SIPI vector |
+
+### Not required
+
+EPT, VPID, Unrestricted Guest, APIC virtualization/APICv, hardware x2APIC,
+hardware XSAVE/XCR0, hardware SSE4.2/POPCNT (their absence is the point),
+AES-NI, PCLMULQDQ, MOVBE, RDRAND/RDSEED, and an IOMMU/VT-d.  NMI exiting,
+HLT/MWAIT exiting and the VMX preemption timer are optional: the driver reads
+their allowed-1 bits and degrades or disables the dependent diagnostic
+(`docs/CPU_COMPATIBILITY.md`).
+
+### Chipset, board, RAM and firmware notes
+
+* **Tested board:** ASUS P5G41T-M LX, G41 + ICH7, AMI legacy BIOS, **no UEFI**,
+  no serial ports.  It boots from a USB stick in `USB-HDD` mode with legacy USB
+  support enabled; there is no UEFI/CSM option and no Secure Boot on it.
+* **Tested rigs:** Bochs 3.1 (MSVC x64 build with `VMX=2`, SMP, APIC/IOAPIC)
+  with `cpu: model=core2_penryn_t9600`, 2 vCPUs (or 1 for the S3 runs),
+  3072 MB of guest RAM, and either OVMF or Clover/SeaBIOS as firmware.  A Linux
+  test guest has also run with 1 GB (`hw/docs/project/BOCHS_TEST_RIG.md`,
+  `hw/docs/project/LINUX_BOOTS_TO_USERSPACE.md`).
+* **Firmware:** legacy BIOS needs a UEFI environment on top of it — CloverEFI
+  (boot0af/boot1f32/boot7) or DUET (`edk2-stable201808` plus the six patches in
+  `hw/duet/patches`).  UEFI firmware works directly.  A 32-bit UEFI firmware
+  cannot load the driver regardless of the CPU.
+* **Boot media:** a raw disk image written to a USB stick in DD/image mode (not
+  ISO mode, not a file copy); 2 GiB or larger is recommended, because the
+  largest images are just over 1 GiB.  The Bochs rigs boot the same images from
+  a virtual disk.
+* **RAM:** the driver reserves its relocated image, a per-CPU VMX arena
+  (`VMX_HOST_ARENA_PER_CPU_PAGES` = 29 pages per CPU, i.e. 116 KiB) and
+  `VMX_HOST_ARENA_INFRA_PAGES` = 74 pages of shared infrastructure; it does not
+  otherwise size the machine.  The 64 GiB identity map is a mapping, not an
+  allocation.
+
+## 6. Supported CPUs
+
+The gate (`CpuGate.h`, `ShouldRunHere()` in `DxeMain.c`) accepts **family 6 with
+model < 0x25** and **family 0xF (NetBurst) with model <= 6** as candidates,
+rejects a CPU that already advertises SSE4.2, and then requires VT-x and the VMX
+controls above **at runtime**.  Family/model is only a candidate filter: the
+deciding evidence is `CPUID.VMX`, `IA32_FEATURE_CONTROL` and the capability
+MSRs read on the actual part.
+
+| CPU family (family/model) | VT-x | SSE4.1 in hardware | SSE4.2 / POPCNT in hardware | XSAVE in hardware | What the driver replaces |
+|---|---|---|---|---|---|
+| Core 2 65 nm — Merom, Conroe, Kentsfield (`6/0xF`) | model/S-Spec dependent; many mobile steppings have none | no | no | no | POPCNT, SSE4.2, XSAVE/OSXSAVE **and the whole SSE4.1 set**; VT-x is hidden |
+| Core 2 45 nm — Penryn, Wolfdale (`6/0x16`, `6/0x17`) | model/S-Spec dependent: E7xxx/E8xxx/T8xxx/T9xxx have it, many E5xxx/P7350 have it fused off | yes | no | no | POPCNT, SSE4.2, XSAVE/OSXSAVE; SSE4.1 runs natively; VT-x is hidden |
+| Core i7 / Nehalem (`6/0x1A`) | yes | yes | yes | not needed | nothing — skipped because SSE4.2 is present |
+| Sandy Bridge and later (`6/>= 0x25`) | yes | yes | yes | not needed | nothing — skipped |
+| Atom Bonnell (`6/0x1C`) and other non-VT-x family-6 parts | no | — | — | — | nothing — refused (no VT-x) |
+| NetBurst (`0xF/<= 6`): Prescott-2M, Cedar Mill, Presler, Pentium D 9xx | S-Spec dependent; Pentium D 8xx has none | no | no | no | same set as 65 nm Core 2, but no hardware has run it |
+
+**What is tested.**  The only CPU model any rig executes is Bochs
+`core2_penryn_t9600` — family 6, model `0x17`, stepping `0xA`, with SSE4.1 and
+without SSE4.2/POPCNT/XSAVE.  The decode and classification of Merom
+(`0x000006F6`), Penryn (`0x00010676`), Nehalem (`0x000106A5`), Prescott
+(`0x00000F43`), Presler (`0x00000F62`) and Northwood (`0x00000F29`), the
+family-`0x10` rejection and the `0x24`/`0x25` boundary are exercised by the
+`CPU_GATE_CORE2`, `CPU_GATE_NETBURST` and `CPU_GATE_BOUNDARIES` KATs on every
+boot (`EmulatorKAT.c`, `docs/CPU_COMPATIBILITY.md`).
+
+**What is expected, not tested.**  Execution on any 65 nm Core 2: the SSE4.1
+emulator is exercised by the KAT vectors on every boot, but no rig guest ever
+raises `#UD` on an SSE4.1 instruction, so the trap → emulate → resume path for
+SSE4.1 on a part that lacks it has not run end to end.  NetBurst support is
+code-reviewed and capability-gated but has never run on any hardware or model.
+Any real silicon is in this category: see [Project status](#8-project-status).
+
+**The classic false positives.**  Core 2 Duo T5500/T5600 (Merom) and Core 2 Duo
+P7350 (Penryn) are in the family/model range but usually have VT-x fused off;
+Wolfdale E5xxx and Celeron E3xxx are the same trap on the desktop.  A CPU that
+passes the family/model filter but reports `CPUID.VMX=0` is refused, not
+installed.  Nehalem has SSE4.2 and is skipped even though its model is in range.
+
+## 7. Software requirements
+
+### To build
+
+| Component | Version / role |
+|---|---|
+| EDK II | the driver builds in an EDK II tree with `MdePkg`, `MdeModulePkg`, `UefiCpuPkg`; the tree used for the published builds is `edkenv/edk2` and its exact revision is **not pinned in this repository** |
+| EDK II for DUET | `edk2-stable201808`, commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the six patches in `hw/duet/patches` (applied in `series` order) |
+| Driver toolchain | **CLANGPDB** (clang + `lld-link` + `llvm-lib`) or GCC5. MSVC cannot build the driver: the assembly is GNU-as syntax, 24 sites use GNU inline asm, and 11 use GCC attributes (`hw/docs/project/BUILD.md`) |
+| MSVC | only to build EDK II BaseTools/`GenFw` for the driver link step; for DUET, Visual Studio 2019 BuildTools with the v142 toolset (`vcvarsall.bat x86_amd64`) |
+| NASM | 3.02 (EDK II assembly and DUET) |
+| GNU make | 3.82 |
+| Python | Python 3 for the EDK II build driver; **Python 2.7 for DUET `GenFds`/`PostBuild`** (`hw/duet/scripts/build_fv.cmd`) |
+| Microsoft WinPE 25H2 media | required input to `hw/duet/scripts/mkduet.py` and `tools/mk_winpe_usb.py`; proprietary and not redistributable (`MANIFEST.md` §2.5) |
+
+The scripts that reproduce the published artifacts are under `tools/`
+(`build_efi.ps1`, `build_hw.ps1`, `build_v*.ps1`, `build_ovmf.ps1`,
+`build_bochs_ring.ps1`) and `hw/duet/scripts/` (`build_duet_rel.cmd` →
+`build_fv.cmd` → `build_image.cmd`, `build_csm.cmd`).  They are preserved as
+used and hard-code the original workspace root and the private worktree
+`work\Sse42HvDxe_hw`; adjust `ROOT`/`WORKSPACE`/`-Repo` or recreate that layout
+(`hw/README.md`, `hw/duet/README.md`).  `tools/build_efi.ps1` builds the
+DEBUG/RELEASE driver from a standard EDK II tree.
+
+### To run
+
+* An OS that can live with this virtual CPU.  **Windows 11 25H2 x64** is the
+  target; the verified Windows result is the 25H2 **WinPE** image, not a full
+  installation.  **Linux 6.10 (x86-64)** is the secondary test guest and has
+  booted to userspace under the driver.
+* The guest must not need AVX or anything above the advertised XSAVE state:
+  YMM/ZMM state is refused, not hidden.
+* Windows needs POPCNT/SSE4.2/XSAVE from the virtual CPU, so it only boots
+  under the driver on this hardware — there is no bare-metal fallback.
+
+## 8. Project status
+
+**Every green result in this repository was measured under Bochs 3.1 with
+`cpu: model=core2_penryn_t9600`; none of the verified rows below is from real
+silicon.**  The one real board has run images, but not to a booted OS (below).
+
+### Verified
+
+| Configuration | Result |
+|---|---|
+| OVMF 2-vCPU rig, Linux 6.10 (`fin_kat`/`fin_lin`, `v57d_kat2`/`v57d_lin2`) | reaches `/init`; the diag arm prints KAT `171/0`; 0 VM-entry failures, 0 triple faults, 0 resets |
+| Clover/SeaBIOS 2-vCPU rig, Linux 6.10 (`fin_clov`, `v57d_clov3`) | reaches `/init`; guest kernel reports `smp: Brought up 1 node, 2 CPUs`; KAT `171/0` |
+| Clover/SeaBIOS 1-vCPU S3 rig (`fin_s3c1`, `v57d_s3c1c`) | `S3 ARMED`; `S3INIT: WAKE-OK (0x3)`; KAT `171/0` |
+| Clover/SeaBIOS 2-vCPU S3 rig, test-arm build (`fin_s3c2`, `v57d_s3c2c`) | `S3INIT: WAKE-OK`; `CPU1 is up`; KAT `171/0` |
+| OVMF 2-vCPU x2APIC-profile rig, Linux (`fin_x2`, `v57d_x2b`) | reaches `/init`; the x2APIC-only platform profile (`PcdSse42HvForceX2ApicPlatform=TRUE`) is active, with the MSR-path APIC and the type-9 MADT rewrite |
+| OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
+| DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
+| CPU-gate fault injection (`PcdSse42HvCpuGateFault` = 1..4) | each refusal/degrade branch executes; refusals show no VMXON, no VMCS, no KAT, no launch |
+| Forced panic (`PcdSse42HvPanicTest=1`) | the panic screen paints and the machine freezes with no reset |
+
+The `171/0` figure is the last recorded full-battery `[KAT] === Summary: 171
+passed, 0 failed ===` from the `fin`/`v57` runs; the harness prints its own
+total and the source is not a fixed count (`EmulatorKAT.c`).
+
+### Not verified
+
+* **The driver executing on the target board.**  The board's USB chain has run as
+  far as Clover's banner with the 4 KiB trace images, and the 450,048-byte
+  diagnostic `\BOOT` stub has printed its line on the board; the v57c production
+  image printed Clover's `7` and reset.  No photo of the driver-entry banner,
+  the milestone block or the panic screen from the board is recorded here, and
+  no OS has booted on it.
+* **S3 on real silicon.**  Every `WAKE-OK` result is from a Bochs rig.  The
+  board has never been suspended under the driver.
+* **A full Windows 11 25H2 installation.**  The furthest Windows result is the
+  25H2 kernel in WinPE reaching its command prompt, on the OVMF rig.
+* **65 nm Core 2 execution** (the SSE4.1 `#UD` path end to end) and **NetBurst**
+  (any execution at all).  Both are code-complete and KAT-covered only.
+* **The USB boot path with entry-time launch under Bochs.**  It dies inside
+  Bochs's SMM/RSM VMX-restore path, not in driver code; the same driver and
+  image pass with an ATA boot disk (`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`
+  §5).  That attribution is an A/B on the emulator, not a hardware measurement.
+* **Real-hardware validation of anything.**  The project's rule is that an
+  unverified claim is named as unverified; this section is that rule applied.
+
+### Known limitations
+
+* **No EPT isolation.**  Guest-physical memory is host-physical memory, and a
+  guest kernel can read or write the hypervisor.  This is a compatibility shim
+  for a trusted single-tenant guest, not a security boundary
+  (`docs/V48_AUDIT_FIXES.md`).  The VM86 thunk map even grants CPL3 write access
+  to all of 0-4 GiB, including the hypervisor image and page tables, because the
+  firmware's own thunks write low memory; that is an accepted design constraint
+  (the `N9` comment in `VmxHost.c`), not an accident.
+* **MTRR and PERF pass-through.**  A guest `WRMSR` to an MTRR or to
+  `IA32_PERF_STATUS`/`IA32_PERF_CTL` reaches the real MSRs and changes the host's
+  memory types or performance requests.  This is documented as a host-integrity
+  exposure in `Msr.c` and accepted on this CPU class.
+* **No VPID.**  Guest translations are not tagged; CR3 load/store exiting is
+  requested, so every address-space switch is a VM exit (`Vmx.c`).
+* **The half-armed edge if `ExitBootServices` is never called.**  The APs are
+  already in VMX non-root at driver entry, while the BSP is still native.  A
+  loader that never calls `ExitBootServices` leaves a split machine: native BSP,
+  virtualized APs.  This is fail-open and cannot be detected by a timer; it is
+  documented in `hw/docs/out/Sse42Hv_EBS_DEFERRAL_AUDIT.md` §4.
+* **Multi-vCPU S3 is not a shipped default.**  The committed DSC sets
+  `PcdSse42HvS3TestArm=FALSE`, so `S3ResumeInit` refuses to arm S3 on a
+  multi-vCPU platform (it removes `\_S3` and drops the sleep write).  The rigs
+  and the hardware profile set it TRUE; real-hardware resume is unvalidated
+  either way.
+* **No AVX.**  XSAVE is limited to x87+SSE; `XSETBV` of XCR0 bit 2/3 raises
+  `#GP`.  Software that requires AVX will not run.
+* **X64 firmware only.**  A 32-bit UEFI firmware cannot load the module.
+* **Emulated features must be disclosed.**  Condition 3 of the driver licence is
+  a distribution obligation; see the next section.
+* **Cost.**  Every emulated instruction is a VM exit.  The measured cost under
+  Bochs is ~204 µs per emulated PCMPISTRI exit (`docs/V35_EXIT_PROFILE.md`);
+  that figure is an emulator instruction-count measurement, not silicon
+  performance, and it is why the exit path is so carefully bounded.
+
+## 9. Emulated features and disclosure
+
+The features below are provided by **software emulation** and are **not
+provided by the hardware**.  This is the user-visible statement that `NOTICE`
+requires and that condition 3 of `LICENSE-Sse42HvDxe` makes a distribution
+obligation:
+
+* **POPCNT** (`CPUID.01H:ECX[23]`) — emulated on every processor the driver
+  accepts.
+* **SSE4.2** (`CPUID.01H:ECX[20]`) — CRC32, PCMPESTRI/M, PCMPISTRI/M, PCMPGTQ
+  and the rest of the set, emulated on every accepted processor (no Core 2 has
+  it).
+* **SSE4.1** (`CPUID.01H:ECX[19]`) — native on 45 nm Core 2, emulated on 65 nm
+  Core 2.
+* **XSAVE / OSXSAVE** (`CPUID.01H:ECX[26]/[27]`) — emulated, with an x87+SSE
+  state model: XCR0 mask `0x3`, 576-byte area, XSAVEOPT.  AVX and above are
+  neither advertised nor accepted.
+* **x2APIC** (`CPUID.01H:ECX[21]`) — only in the opt-in
+  `PcdSse42HvForceX2ApicPlatform` profile; the default is the firmware's xAPIC.
+
+AES-NI, PCLMULQDQ, MOVBE, RDRAND and RDSEED are emulated but deliberately not
+advertised (`NOTICE` §2).  The guest is not lied to about being virtualized:
+`CPUID.01H:ECX[31]` is set and `CPUID.40000000H` reports the vendor signature
+`Sse42HvDxe`; VT-x is hidden because the firmware's hypervisor is using it.
+
+`NOTICE` is the authoritative list, with the CPUID bit, the guest-visible
+behavior and the source file for each entry.  Reproducing `NOTICE` unmodified in
+the product documentation satisfies condition 3 (see
+`LICENSE-Sse42HvDxe` §3(d)).
+
+## 10. Building and testing
+
+```bat
+:: the driver only (DEBUG and RELEASE), from a standard EDK II tree
+powershell -ExecutionPolicy Bypass -File tools\build_efi.ps1
+
+:: the hardware-profile images (private package; -Repo points at the worktree)
+powershell -ExecutionPolicy Bypass -File tools\build_hw.ps1 -Profile hw
+powershell -ExecutionPolicy Bypass -File tools\build_hw.ps1 -Profile hw ^
+    -NestedPm -EntryLaunch
+
+:: the DUET/CSM images
+call hw\duet\scripts\build_duet_rel.cmd
+call hw\duet\scripts\build_fv.cmd
+call hw\duet\scripts\build_image.cmd
+```
+
+The EDK II module is also buildable directly from its DSC (`Sse42HvDxe.dsc`,
+X64, CLANGPDB or GCC5).  The build helper scripts are the ones that reproduce
+the published profiles; see `hw/README.md` and `hw/duet/README.md` for the
+upstream trees, toolchain versions and absolute paths they expect.
+
+**The KAT gate runs on every boot.**  The driver entry point runs the emulator
+KAT suite and the other self-tests before any VMXON or guest launch; a failure
+returns an error from the entry point and the guest is not launched.  The pass
+or failure is visible in the log as:
+
+```
+[KAT] === Summary: <N> passed, <M> failed ===
+[KAT] *** <M> EMULATOR DEFECT(S) DETECTED - refusing to launch guest ***
+```
+
+On the hardware profile the same decision is also written to the screen as
+`Sse42Hv: KAT PASS` / `Sse42Hv: KAT FAILED (<status>) - guest NOT launched`.
+The KAT is the reason a regression in the emulator becomes a boot failure rather
+than silent data corruption in the guest.
+
+## 11. Licence and credits
+
+This repository is **not under a single licence** (`LICENSE` is the map):
+
+* **The driver** — the sources and build metadata listed in `LICENSE` — is under
+  the **Sse42Hv Emulation Disclosure License 1.0**,
+  `SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0`: BSD-2-Clause-
+  Patent plus the mandatory emulation-disclosure condition.  Full text:
+  `LICENSE-Sse42HvDxe`.
+* **Everything else written for this project** — `tools/`, `hw/duet/`,
+  `hw/docs/`, `scripts/`, `docs/`, `harness/`, and the `out/*.md` evidence files
+  in the development workspace — is **BSD-2-Clause-Patent**.
+* **Third-party material** (EDK II/DuetPkg, Clover, Bochs, ACPICA, NASM,
+  Perl/Cygwin, the test payloads) keeps its own licence; see `NOTICE` §5.  That
+  section also records one open item: the two Bochs-transcribed oracle scripts
+  and the KAT headers generated from them are derivative works of Bochs (LGPL)
+  and carry no SPDX header yet.
+
+The author and copyright holder is **Eduardo José Tagle**
+`<ejtagle@hotmail.com>` (`AUTHORS`).  Tools and reviewers who assisted are
+credited, as assistance only, in `CREDITS`.
+
+---
+
+Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
