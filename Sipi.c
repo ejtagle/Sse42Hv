@@ -105,7 +105,7 @@
 
   Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
-  SPDX-License-Identifier: BSD-2-Clause-Patent
+  SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
 
   Attribution: the author and copyright holder is named in AUTHORS at the
   repository root.  AI tools and human reviewers contributed assistance and

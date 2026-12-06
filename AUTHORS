@@ -19,7 +19,12 @@ Everything here that is not explicitly marked as third-party is
 
     Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
-and is distributed under the licence chosen in `LICENSE`.
+The driver sources are under the Sse42Hv Emulation Disclosure License 1.0
+(`SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0`); the tooling,
+patches, scripts and documentation we wrote are under `BSD-2-Clause-Patent`.
+`LICENSE` maps which file is which, `LICENSE-Sse42HvDxe` is the full text of
+the driver licence, and `NOTICE` lists the emulated features that licence
+requires a distributor to disclose.
 
 Year note: the notice year is derived from the repository history, which
 starts at 2026-11-23 and ends at 2026-12-06, so every file's year range is

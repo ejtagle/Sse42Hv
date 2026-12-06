@@ -1,128 +1,118 @@
-################################################################################
-#                                                                              #
-#                    ***  LICENSE NOT YET SELECTED  ***                        #
-#                                                                              #
-#  This file is a PLACEHOLDER, not a licence grant.  It records the decision    #
-#  the author has to make and the recommendation prepared for that decision.    #
-#  Do not treat it as permission to copy, modify or redistribute this work.     #
-#                                                                              #
-################################################################################
+Licensing of this repository
+============================
 
 Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 
-Sse42HvDxe (this repository: the hypervisor driver, its libraries, the
-self-test harness, the DUET patches, the rig tooling and the documentation) is
-the work of the author named in AUTHORS.
+Two licences are used, deliberately, plus the third-party material that keeps
+its own terms.  The split is by area, not by file history.
 
-A licence has deliberately NOT been picked yet, because the choice has
-consequences outside this repository (EDK II compatibility, binary
-distribution of the .efi images, and any future public host).  Everything
-below is a recommendation for the author to approve or reject.
+  driver sources and metadata
+      SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
+      text: LICENSE-Sse42HvDxe
 
+  everything else we wrote
+      SPDX-License-Identifier: BSD-2-Clause-Patent
 
-## Start here: the tree already declares a licence
-
-52 source and metadata files in this tree already carry
-
-    SPDX-License-Identifier: BSD-2-Clause-Patent
-
-(41 headers inherited the identifier through the old boilerplate; 11 more were
-added with it when the attribution was corrected).  That makes
-BSD-2-Clause-Patent the de-facto declared licence of the tree today.  Choosing
-anything else is not a one-line edit to this file: it means rewriting 52
-`SPDX-License-Identifier` lines, plus the DUET patches that already carry the
-EDK II BSD text for the files they add.
+  third-party material
+      its own licence; see NOTICE
 
 
-## Recommendation: BSD-2-Clause-Patent
+1. LicenseRef-Sse42Hv-Disclosure-1.0 -- the driver
+--------------------------------------------------
 
-Reasons
+This is the BSD 2-Clause "Simplified" License with the patent grant of
+BSD-2-Clause-Patent (the EDK II licence) plus one added condition: anyone who
+distributes the software must disclose to the end user that the advertised
+processor features listed in NOTICE are provided by software emulation and not
+by the hardware.  It is a disclosure requirement, not a prohibition.
 
-1. It is what EDK II itself uses (edkenv/edk2/License.txt:
-   `SPDX-License-Identifier: BSD-2-Clause-Patent`).  This driver compiles
-   against MdePkg and produces a DXE driver; keeping one identifier across the
-   driver, the EDK II tree and the DUET patches removes every mixing question.
-2. It adds an explicit patent grant with a defensive-termination clause on top
-   of plain BSD-2-Clause.  A hypervisor that implements Intel-defined VMX and
-   SSE4 behaviour is exactly the sort of code where that grant is worth having.
-3. It is permissive: no source-disclosure obligation, so the built images
-   (`.efi`, USB images) can be handed out or bundled freely.
-4. It is the conventional, unsurprising choice for UEFI/firmware code, so a
-   future public repository is reusable by other firmware projects and by
-   vendors without a legal review.
+It covers the hypervisor driver itself and its build metadata:
 
-Text to use: SPDX `BSD-2-Clause-Patent` (the OSI/SPDX text is the EDK II
-`License.txt`, which may simply be copied here with the copyright line above
-it).
+  root C sources and headers .... DxeMain.c, Vmx.c, Vmx.h, VmxHost.c,
+                                  VmxExit.c, VmxExit.h, VmxBench.c, VmxBench.h,
+                                  VmxAsm_ms.S, VmxAsm_sysv.S, VmxExitAsm.S,
+                                  Emulator.c, Emulator.h, EmulatorSse41.h,
+                                  EmulatorSse41Fp.h, EmulatorPcmpxstr.h,
+                                  EmulatorCrypto.c, EmulatorCrypto.h,
+                                  EmulatorKAT.c, EmulatorKAT.h,
+                                  EmulatorKATSse41.h, EmulatorKATPcmpxstr.h,
+                                  Cpuid.c, Msr.c, Msr.h, Xsave.c, Sipi.c,
+                                  Sipi.h, Apic.c, Apic.h, MadtX2Apic.c,
+                                  MadtX2Apic.h, GuestMemory.c, GuestMemory.h,
+                                  FetchCache.c, FetchCache.h, Internal.h,
+                                  CpuGate.h, X86.h, AcpiSleep.c, S3Resume.c,
+                                  Sse42HvPanic.c, Sse42HvPanic.h
+  root build metadata ........... Sse42HvDxe.inf, Sse42HvDxe.dec,
+                                  Sse42HvDxe.dsc, Sse42HvDxe.BochsSmoke.dsc
+  serial library ................ Sse42HvSerialLib/Sse42HvSerialLib.c,
+                                  Sse42HvSerialLib/Sse42HvSerialLib.inf,
+                                  Sse42HvSerialLib/Sse42HvDebugRing.c,
+                                  Sse42HvSerialLib/Sse42HvDebugTransport.h
 
+Any file whose header says
+`SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0` is covered by it;
+this list exists so that a file whose header is missing is still unambiguous.
 
-## Alternatives, and what each one implies
-
-### MIT
-
-- (a) Distributing the `.efi` binaries: allowed, with the copyright notice and
-  the licence text; no source obligation.  No patent grant, so downstream
-  users get no patent peace --- a small but real difference for this code.
-- (b) DUET / EDK II-derived parts: EDK II files keep their own
-  BSD-2-Clause-Patent notices and can be redistributed alongside MIT code, but
-  the repository becomes mixed-licence and every existing SPDX line would have
-  to be rewritten or would contradict this file.
-- (c) Future GitHub repository: the most familiar licence to hobbyists;
-  GitHub recognises it immediately.  Nothing wrong with it, it is just less
-  specific than BSD-2-Clause-Patent for firmware.
-
-### GPL-2.0 (or GPL-2.0-or-later)
-
-- (a) Distributing the `.efi` binaries: requires conveying the corresponding
-  source under GPL-2.0 to anyone who receives the binary.  A vendor that wants
-  to ship the image inside a proprietary product cannot.  This is the right
-  choice only if the goal is "this must always stay open".
-- (b) DUET / EDK II-derived parts: copyleft mixing needs care.  EDK II is
-  permissive (BSD-2-Clause-Patent, which carries a patent-retaliation clause
-  that is generally read as an extra restriction GPL-2.0 does not allow), so a
-  single firmware image built from EDK II plus GPL-2.0 driver code is a
-  compatibility question that needs a lawyer; the practical answer is to keep
-  the GPL-2.0 code out of the EDK II build, which for a DXE driver is not
-  really possible.  It also blocks contributing the driver back to any
-  permissive firmware tree.
-- (c) Future GitHub repository: GPL-2.0 is well understood and is common for
-  hypervisors (VirtualBox, Xen, KVM), but it would stop reuse in most firmware
-  projects and in anything closed.
-
-### BSD-2-Clause (no patent clause)
-
-- Same as the recommendation minus the patent grant.  No reason to prefer it
-  here, since the EDK II text is already the patent variant.
+The two generated KAT headers (`EmulatorKATSse41.h`,
+`EmulatorKATPcmpxstr.h`) are compiled into the driver and are therefore under
+the same licence, even though they carry no header of their own (they are
+generated by `scripts/sse41_diff.cc` and `scripts/pcmpxstr_diff.cc`).
 
 
-## Third-party material in this tree, and its licences
+2. BSD-2-Clause-Patent -- everything else we wrote
+--------------------------------------------------
 
-These are NOT covered by whatever licence is chosen here; their notices stay
-as they are.
+Covered: `tools\`, `hw\duet\` (patches and scripts), `hw\docs\`, `hw\bochs\`
+(recipes and local build files), `scripts\`, `docs\`, `harness\`, `out\*.md`
+in the development workspace, and this repository's own documentation
+(`README.md`, `MANIFEST.md`, `AUTHORS`, `CREDITS`, `NOTICE`, `SSE41.md`).
 
-- EDK II / TianoCore and DuetPkg ---- BSD-2-Clause-Patent
-  (`edkenv/edk2/License.txt`).  This repository ships *patches* against
-  DuetPkg (`hw/duet/patches/*.patch`), not vendored EDK II code; the patches
-  already carry the EDK II BSD text for the files they add.
-- Bochs ---- GNU LGPL (`edkenv/Bochs/bochs/LICENSE`).  Relevant because
-  `scripts/sse41_diff.cc` and `scripts/pcmpxstr_diff.cc` transcribe Bochs
-  handlers verbatim, and `EmulatorKATSse41.h` / `EmulatorKATPcmpxstr.h` are
-  generated from them.  Those are test-only oracles, not linked into the
-  driver, but they are derivative works of Bochs and should be marked
-  `SPDX-License-Identifier: LGPL-2.1-or-later` with a Bochs attribution before
-  any publication.  (Reported, not changed: it is a licensing decision, not a
-  header typo.)
-- Clover, ACPICA, NASM, Perl/Cygwin, the Linux and Windows test images ----
-  their own licences; used as build inputs or test payloads, not vendored as
-  project source.
+The patches under `hw\duet\patches\` modify DuetPkg and add files to it; they
+and the files they add are BSD-2-Clause-Patent, matching EDK II, and the added
+files carry the EDK II BSD text.
+
+The text is the EDK II `License.txt` (SPDX `BSD-2-Clause-Patent`).
 
 
-## To do once the author approves a licence
+3. Third-party material
+-----------------------
 
-1. Replace the placeholder body of this file with the full licence text and
-   keep the `Copyright (c) 2026 ...` line at the top.
-2. Make every `SPDX-License-Identifier` line in the tree match the choice.
-3. Record the third-party notices above in a `NOTICE` file (or keep this
-   section, renamed).
-4. If the choice is not BSD-2-Clause-Patent, decide explicitly what happens to
-   the Bochs-derived oracle scripts and the EDK II-derived DUET patches.
+EDK II / TianoCore, DuetPkg, Clover, Bochs, ACPICA, NASM, Perl/Cygwin and the
+test payloads keep their own copyright and their own licences.  Their notices
+are left intact.  See NOTICE section 5, which also records one open item: the
+two Bochs-transcribed oracle scripts and the KAT headers generated from them
+are derivative works of Bochs (LGPL) and should be marked as such before
+publication.
+
+
+4. What the split implies
+-------------------------
+
+(a) Distributing the .efi binaries.  The driver may be redistributed in binary
+    form, including pre-installed on a product or bundled in firmware, with
+    the copyright notice, the licence text and the NOTICE file included.
+    No source has to be offered.  The one obligation that is new compared with
+    plain BSD is condition 3: the product documentation and any statement of
+    the product's processor capabilities have to say that POPCNT, SSE4.1
+    (where not native), SSE4.2, XSAVE/OSXSAVE and, when enabled, x2APIC are
+    emulated in software, not provided by the hardware.  Reproducing NOTICE
+    unmodified satisfies it.
+
+(b) The DUET / EDK II-derived parts.  They stay BSD-2-Clause-Patent, so
+    nothing changes for them: the patches apply to EDK II, the added files
+    carry EDK II's BSD text, and a firmware image that combines them with the
+    driver is a combination of BSD-2-Clause-Patent material and the
+    driver under the disclosure licence.  That combination is permitted (the
+    disclosure condition applies to the distribution as a whole, and does not
+    relicense the EDK II parts); a distributor of such an image owes the
+    user the disclosure described in (a) and keeps EDK II's notices intact.
+
+(c) A future GitHub repository.  GitHub's licence detection will report
+    `BSD-2-Clause-Patent` for the bulk of the tree and an unknown
+    `LicenseRef-` identifier for the driver; the README states the split so a
+    visitor is not left guessing.  Licence scanners that only know the SPDX
+    list will flag the `LicenseRef-` identifier as unknown -- that is expected
+    for a custom licence and is why the full text sits at the repository root
+    (`LICENSE-Sse42HvDxe`) rather than behind a link.  If the repository adopts
+    REUSE, the text also belongs at
+    `LICENSES/LicenseRef-Sse42Hv-Disclosure-1.0.txt`.

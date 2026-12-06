@@ -3,7 +3,7 @@
 
   Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
-  SPDX-License-Identifier: BSD-2-Clause-Patent
+  SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
 **/
 
 #ifndef __SSE42HV_INTERNAL_H__

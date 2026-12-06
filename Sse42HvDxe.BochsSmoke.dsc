@@ -4,7 +4,7 @@
 ##
 #  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.<BR>
 #  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com><BR>
-#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#  SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
 ##
 
 [Defines]
