@@ -1,0 +1,149 @@
+# Fast, build-free repository verification.
+#
+# This job answers one question: "is this commit internally consistent?"  It
+# does NOT build the driver, does NOT run the emulator, and says NOTHING about
+# hardware.  A green check here means the patches still apply, the inventories
+# still match, every KAT is registered and the licences are declared.  See
+# docs/CI.md for the boundary and for what build.yml / rig.yml add.
+#
+# Every step is named after the incident it encodes; keep it that way.
+
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-invariants:
+    name: verify repository invariants (no build, no emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the pushed commit (full history for diff ranges)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ---------------------------------------------------------------------
+      # The harness is only reproducible if our patches still apply to the
+      # exact upstream commit they were generated against.  hw/bochs/README.md
+      # records that core.autocrlf=true silently rewrites every patched file
+      # to CRLF, so every apply in this file passes -c core.autocrlf=false.
+      # ---------------------------------------------------------------------
+      - name: Bochs patches (5 of 5) apply to the pinned baseline 8012eb41a
+        run: |
+          set -euo pipefail
+          BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
+          work="$(mktemp -d)"
+          git init -q "$work/bochs"
+          git -C "$work/bochs" remote add origin https://github.com/bochs-emu/Bochs
+          git -C "$work/bochs" fetch -q --depth 1 origin "$BOCHS_SHA"
+          git -C "$work/bochs" checkout -q FETCH_HEAD
+          test "$(git -C "$work/bochs" rev-parse HEAD)" = "$BOCHS_SHA"
+
+          # The patch files are pinned too: a truncated/corrupted patch that
+          # still applies must not pass.
+          ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
+
+          mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$')
+          test "${#patches[@]}" -eq 5 || { echo "expected 5 patches, series lists ${#patches[@]}"; exit 1; }
+          for patch in "${patches[@]}"; do
+            echo "applying $patch"
+            git -C "$work/bochs" -c core.autocrlf=false apply -p1 "hw/bochs/patches/$patch"
+          done
+
+          # The series is expected to touch exactly the ten driver-model files
+          # hw/bochs/README.md section 2 documents.  A new file means the
+          # patch set and the documentation have diverged.
+          changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
+          test "$changed" -eq 10 || { echo "patched tree changes $changed files, expected 10"; git -C "$work/bochs" diff --name-only; exit 1; }
+          echo "Bochs patch series: 5/5 applied, 10 source files changed"
+
+      - name: DUET patches (6 of 6) apply to edk2-stable201808 cb5f4f45
+        run: |
+          set -euo pipefail
+          EDK2_SHA=cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea
+          work="$(mktemp -d)"
+          git init -q "$work/edk2"
+          git -C "$work/edk2" remote add origin https://github.com/tianocore/edk2
+          git -C "$work/edk2" fetch -q --depth 1 origin "$EDK2_SHA"
+          git -C "$work/edk2" checkout -q FETCH_HEAD
+
+          mapfile -t patches < <(grep -v '^\s*#' hw/duet/patches/series | grep -v '^\s*$')
+          test "${#patches[@]}" -eq 6 || { echo "expected 6 patches, series lists ${#patches[@]}"; exit 1; }
+          for patch in "${patches[@]}"; do
+            echo "applying $patch"
+            git -C "$work/edk2" -c core.autocrlf=false apply -p1 "hw/duet/patches/$patch"
+          done
+          echo "DUET patch series: 6/6 applied"
+
+      # ---------------------------------------------------------------------
+      # MANIFEST.sha256 identifies the 89 large artifacts that are deliberately
+      # not in git.  They will be absent in CI - that is expected and must not
+      # fail the job.  What must fail: a malformed manifest, a duplicate path,
+      # or a present file whose hash does not match.  check_manifest.py also
+      # writes the parsed/verified/absent counts to the job summary.
+      # ---------------------------------------------------------------------
+      - name: MANIFEST.sha256 parses, has no duplicates, and present files match
+        run: python3 .github/scripts/check_manifest.py
+
+      # ---------------------------------------------------------------------
+      # This project has been bitten by KATs that were defined but never
+      # called: the suite printed green while a whole test was not executing.
+      # Every Kat*() with a result label must be called from EmulatorKAT().
+      # ---------------------------------------------------------------------
+      - name: KAT registration - no Kat*() test is defined but uncalled
+        run: python3 tools/kat_registration.py
+
+      # ---------------------------------------------------------------------
+      # The driver is not under a single licence; a source file without an
+      # SPDX line has no declared terms.  The two Bochs-derived KAT headers
+      # are a documented open item in NOTICE (section 5); the checker accepts
+      # them only while NOTICE still records the exception.
+      # ---------------------------------------------------------------------
+      - name: SPDX headers and the three licence files are present
+        run: python3 .github/scripts/check_spdx.py
+
+      # ---------------------------------------------------------------------
+      # Whitespace gate on the pushed range only (not the whole history).
+      # The repository stores source with CRLF; the pre-existing convention is
+      # not a defect, so "cr-at-eol" is configured to stop git from reporting
+      # every CR as trailing whitespace.  Anything else - real trailing blanks,
+      # space-before-tab - is a defect and fails.
+      # ---------------------------------------------------------------------
+      - name: git diff --check on the pushed range (CRLF is the repo convention)
+        run: |
+          set -euo pipefail
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            git fetch -q --no-tags origin master
+            BASE="$(git merge-base origin/master HEAD)"
+          fi
+          echo "checking $BASE..HEAD"
+          git -c core.whitespace=cr-at-eol diff --check "$BASE"..HEAD
+          echo "git diff --check: clean"
+
+      - name: Summary - what this job just proved, and what it did not
+        if: always()
+        run: |
+          {
+            echo "### verify (no build, no emulator)"
+            echo ""
+            echo "- Bochs 5-patch series and DUET 6-patch series apply to their pinned upstream commits."
+            echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
+            echo "- Every KAT definition has a call site."
+            echo "- SPDX headers and LICENSE / LICENSE-Sse42HvDxe / NOTICE are present."
+            echo "- The pushed range has no whitespace defects (CRLF tolerated)."
+            echo ""
+            echo "This job does **not** compile the driver, boot the emulator or exercise hardware."
+            echo "See docs/CI.md."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -3,21 +3,30 @@
 
 An unregistered KAT is worse than a failing one - it silently reports green.
 So: collect every `STATIC VOID KatXxx (` definition in EmulatorKAT.c, collect
-every `KatXxx ();` call inside the entry point, and report the difference.
+every `KatXxx ();` call inside EmulatorKAT(), and report the difference.
 
 A defined-but-uncalled function is only a PROBLEM if its body reports a
 KAT_PASS/KAT_FAIL result (i.e. it is a test).  A helper that reports nothing is
 fine and is listed separately.
 
-Also reports the number of distinct KAT_PASS labels, which is what the runtime
-"[KAT] === Summary: N passed ===" total is built from - so the expected total
-is one more than ... no, exactly this count, plus the PCMPxSTRx rows are one
-label per group.
+This is the check CI runs on every push (see .github/workflows/verify.yml and
+docs/CI.md).  The file it audits defaults to the EmulatorKAT.c next to this
+script's parent directory, so a fresh checkout needs no arguments; pass a path
+to audit another tree.
+
+The number of KAT_PASS call sites printed here is a LOWER BOUND on the runtime
+"[KAT] === Summary: N passed ===" total: four tests are table-driven and emit
+one PASS per row, so the run-time total is higher than the static site count
+(171 vs the 167 sites at the time of writing).  The rig uses the site count as
+the floor it asserts against instead of hard-coding a total that goes stale.
 """
+import os
 import re
 import sys
 
-PATH = r"C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\Sse42HvDxe-m2\EmulatorKAT.c"
+DEFAULT_PATH = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                 'EmulatorKAT.c'))
 
 DEF = re.compile(r'^STATIC\s+VOID\s+(Kat\w+)\s*\(', re.M)
 CALL = re.compile(r'^\s+(Kat\w+)\s*\(\s*\)\s*;', re.M)
@@ -39,17 +48,26 @@ def body_of(text, start):
 
 
 def main():
-    text = open(PATH, encoding='utf-8', errors='replace').read()
+    path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_PATH
+    text = open(path, encoding='utf-8', errors='replace').read()
     defs = [(m.group(1), m.end()) for m in DEF.finditer(text)]
     names = [n for n, _ in defs]
-    calls = CALL.findall(text)
 
+    entry = re.search(r'EFI_STATUS\s+EmulatorKAT\s*\(', text)
+    if entry is None:
+        print('*** EmulatorKAT() definition not found in %s' % path)
+        return 1
+    # Slice from the definition to the summary line: the runner is a flat list
+    # of calls, and brace matching is fooled by '{' / '}' inside DEBUG format
+    # strings.  Everything between the two is the registered set.
     summary = text.index('[KAT] === Summary')
-    body = text[text.rindex('VOID', 0, summary):summary]
-    registered = set(CALL.findall(body))
+    runner = text[entry.start():summary]
+    registered = set(CALL.findall(runner))
 
     print('definitions            : %d (%d unique)' % (len(names), len(set(names))))
-    print('calls in the KAT runner: %d (%d unique)' % (len(registered), len(registered)))
+    print('calls in the KAT runner: %d (unique tests)' % len(registered))
+    print('KAT_PASS sites in file  : %d (runtime total is >= this; table-driven '
+          'tests add one row each)' % len(re.findall(r'\bKAT_PASS\s*\(', text)))
 
     dupes = sorted({n for n in names if names.count(n) > 1})
     never = [(n, pos) for n, pos in defs if n not in registered]

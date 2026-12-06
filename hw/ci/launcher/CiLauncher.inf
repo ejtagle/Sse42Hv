@@ -1,0 +1,42 @@
+## @file
+#  CI-only launcher for the OVMF rig.  Not part of any shipped image.
+#
+#  Built into the OVMF firmware volume next to Sse42HvDxe and dispatched by
+#  the DXE core after the driver installs gSse42HvProtocolGuid.  Its entry
+#  point calls ExitBootServices and then runs a bounded guest workload.
+#  See docs/CI.md.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = CiLauncher
+  FILE_GUID                      = 2F6C0A51-9D4B-4E77-8C3A-6B1E5D0F9A42
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = CiLauncherEntry
+
+[Sources]
+  CiLauncher.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Sse42Hv/Sse42HvDxe/Sse42HvDxe.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  BaseLib
+  BaseMemoryLib
+  IoLib
+  MemoryAllocationLib
+
+[Guids]
+  gEfiEventReadyToBootGuid
+
+[Protocols]
+  gSse42HvProtocolGuid                        ## CONSUMES
+
+[Depex]
+  gSse42HvProtocolGuid

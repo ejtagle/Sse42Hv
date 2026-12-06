@@ -1,0 +1,131 @@
+# Windows build gate: the five driver profiles the project ships.
+#
+# This job compiles the driver; it does NOT boot it.  A green check means the
+# sources compile warning-free in every profile - not that any profile has
+# been exercised.  The emulator run is rig.yml; see docs/CI.md.
+#
+# Toolchain notes (hw/toolchain/README.md):
+#   * The five profiles are CLANGPDB X64 module builds against the pinned
+#     edk2 tree below, driven by Python 3.  MSVC is only used to build EDK II
+#     BaseTools (GenFw etc.) and GNU make drives the EDK II build.
+#   * edk2-stable201808 (the DUET tree) is Python 2.7/GenFds territory.  This
+#     workflow does not run GenFds: no shipped profile is a DUET firmware
+#     volume, and the DUET image build needs WinPE (proprietary).  The
+#     Python 2.7.18 / Strawberry Perl / VS2019 pins are therefore documented
+#     but not installed here; docs/CI.md records that scope limit.
+#   * NASM is installed because EDK II assembles MdePkg X64 .asm sources with
+#     it.  The runner image does not guarantee a NASM on PATH.
+
+name: build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # edk2-stable202611, the stable tag contemporary with the driver's library
+  # set (RegisterFilterLibNull, StackCheckLibNull).  Pinned, not "latest".
+  EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
+  EDK2_TAG: edk2-stable202611
+
+jobs:
+  driver-profiles:
+    name: build 5 profiles - emulated-only project, no hardware (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      # BaseTools' C tools are MSVC; CLANGPDB itself needs clang/lld-link from
+      # the runner's LLVM.  msvc-dev-cmd puts the VS environment in the job.
+      - name: Set up the MSVC environment for EDK II BaseTools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install GNU make and NASM
+        shell: pwsh
+        run: |
+          choco install make -y --no-progress
+          choco install nasm -y --no-progress
+          make --version
+          nasm -v
+
+      # Cache the pinned edk2 source *and* its built BaseTools.  Build outputs
+      # (edk2/Build) are removed again before the job ends, so a restored
+      # cache can never contain object files newer than the sources of a
+      # different commit - stale-object caches are how a build gate starts
+      # lying.  Key is the upstream commit only; the driver sources are always
+      # rebuilt from the checked-out commit.
+      - name: Restore the pinned edk2 tree and BaseTools
+        id: edk2-cache
+        uses: actions/cache@v4
+        with:
+          path: edk2
+          key: edk2-${{ runner.os }}-${{ env.EDK2_SHA }}-basertools-v1
+
+      - name: Fetch edk2 ${{ env.EDK2_TAG }} (${{ env.EDK2_SHA }})
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git init edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch --depth 1 origin $env:EDK2_SHA
+          git -C edk2 checkout -q FETCH_HEAD
+          if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
+
+      - name: Build EDK II BaseTools (GenFw, VfrCompile, ...)
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        working-directory: edk2
+        run: edksetup.bat Rebuild
+
+      - name: Build prod, lin, diag, x2, s3test - fail on any warning
+        shell: pwsh
+        run: |
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/ci-efi
+
+      - name: Record the profile hashes in the job summary
+        if: always()
+        shell: pwsh
+        run: |
+          $sum = "out/ci-efi/SHA256SUMS"
+          "### Driver profiles (compiled, not booted)" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "This job compiles the five profiles. It does not boot them; see rig.yml." | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "``key`` | ``sha256``" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "---|---" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          if (Test-Path $sum) {
+            Get-Content $sum | ForEach-Object {
+              $parts = $_ -split '  ', 2
+              "``$($parts[1])`` | ``$($parts[0])``" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+            }
+          }
+
+      - name: Keep cached edk2 free of this commit's build outputs
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path edk2\Build) { Remove-Item -Recurse -Force edk2\Build }
+
+      - name: Upload the driver .efi files and their hashes
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sse42HvDxe-profiles
+          path: out/ci-efi/
+          if-no-files-found: error
+          retention-days: 14

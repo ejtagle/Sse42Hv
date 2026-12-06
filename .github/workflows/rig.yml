@@ -1,0 +1,334 @@
+# The valuable gate: boot the driver in Bochs (headless) and assert the
+# emulated result.
+#
+# What this workflow proves:
+#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the five harness
+#     patches (verify.yml only proves the patches apply; this proves they
+#     compile and that the emulator runs).
+#   * OVMF (BSD-licensed, built here from pinned edk2 + the CI-only launcher)
+#     loads Sse42HvDxe as a DXE driver; the driver's KAT battery runs to
+#     completion with 0 failures, the entry path reaches the deferred launch,
+#     and the launcher's ExitBootServices handoff VMLAUNCHes the BSP.
+#   * The post-VMLAUNCH guest executes CPUID and sees this hypervisor's own
+#     "Sse42HvDxe" vendor signature, so the run is not a bare-metal fallback.
+#   * No triple fault / VM-entry failure / reset marker appears.
+#
+# What it does NOT prove: anything about real hardware, S3 resume, or a real
+# OS.  There is no guest OS and no WinPE here; the "guest" is a CI-only
+# launcher that halts after a bounded workload.  See docs/CI.md.
+#
+# S3 is NOT covered.  A 2-vCPU S3 arm would need a guest that writes PM1a_CNT
+# and a firmware resume path; without an OS payload that is not cheap, so it
+# is deliberately out of scope and documented as unverified.
+
+name: rig
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rig-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BOCHS_SHA: 8012eb41ac32fbab381307a0f2debe75a59902d9
+  EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
+  # ovmf-prebuilt publishes edk2-stable202611 binaries; pinned so the OVMF
+  # fallback is not "some release".  The rig builds OVMF itself, so this is
+  # only the shell.efi source we do not use; kept for provenance of the tag.
+  OVMF_TAG: edk2-stable202611
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Bochs: baseline + the five patches, built with MSVC.  Cached by the exact
+  # baseline commit + patch/config/project hashes.  This is the slow part on a
+  # cold cache (about 4-6 minutes); a warm cache is a download.
+  # ---------------------------------------------------------------------------
+  bochs:
+    name: build Bochs 3.1 + 5 patches (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC (Bochs is an MSVC project)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Restore the patched Bochs build
+        id: bochs-cache
+        uses: actions/cache@v4
+        with:
+          path: bochs-bin
+          key: bochs-${{ runner.os }}-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**', 'hw/bochs/config-rig.h', 'hw/bochs/bxversion.h', 'hw/bochs/vs2019/**') }}
+
+      - name: Fetch the pinned Bochs baseline
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git init bochs-src
+          git -C bochs-src remote add origin https://github.com/bochs-emu/Bochs
+          git -C bochs-src fetch --depth 1 origin $env:BOCHS_SHA 2>&1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+          git -C bochs-src checkout -q FETCH_HEAD
+          if ((git -C bochs-src rev-parse HEAD) -ne $env:BOCHS_SHA) { throw "Bochs checkout is not $env:BOCHS_SHA" }
+
+      - name: Verify and apply the five harness patches
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sums = @{}
+          Get-Content hw/bochs/patches/SHA256SUMS | ForEach-Object {
+            $parts = $_ -split '\s+', 2
+            if ($parts.Count -eq 2) { $sums[$parts[1].Trim()] = $parts[0].Trim() }
+          }
+          $patches = @(Get-Content hw/bochs/patches/series |
+            Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $_.Trim() })
+          if ($patches.Count -ne 5) { throw "expected 5 patches, series lists $($patches.Count)" }
+          foreach ($patch in $patches) {
+            $path = Join-Path "hw/bochs/patches" $patch
+            $hash = (Get-FileHash $path -Algorithm SHA256).Hash
+            if ($sums[$patch] -and $sums[$patch] -ne $hash) { throw "sha256 mismatch: $patch" }
+            git -C bochs-src -c core.autocrlf=false apply -p1 $path 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "patch did not apply: $patch" }
+          }
+          Write-Output "applied $($patches.Count) patches"
+
+      - name: Copy the committed build inputs and generate bxversion.rc
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Copy-Item hw/bochs/config-rig.h bochs-src/bochs/config.h -Force
+          Copy-Item hw/bochs/bxversion.h bochs-src/bochs/bxversion.h -Force
+          Copy-Item hw/bochs/vs2019 bochs-src/bochs/vs2019 -Recurse -Force
+          # bxversion.rc is generated by configure; generate the pinned values
+          # from the upstream .in (no timestamp, so builds stay comparable).
+          $rc = Get-Content bochs-src/bochs/bxversion.rc.in -Raw
+          $rc = $rc.Replace("@VER_MAJOR@", "3").Replace("@VER_MINOR@", "1").
+                    Replace("@VER_REVISION@", "0").Replace("@VER_DEV@", "1").
+                    Replace("@VERSION@", "3.1.devel").
+                    Replace("@REL_STRING@", "Bochs x86 Emulator 3.1.devel")
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "bochs-src/bochs/bxversion.rc"), $rc)
+
+      - name: Build x64 Release (v142 if present, else the image's v143)
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $v142 = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.v142.x86.x64 -property installationPath 2>$null
+          $toolset = if ($v142) { "v142" } else { "v143" }
+          Write-Output "using PlatformToolset=$toolset (MSVC pin is 14.29.30133/v142; v143 is the image fallback)"
+          msbuild bochs-src\bochs\vs2019\bochs.vcxproj `
+            /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset `
+            /m /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { throw "Bochs build failed" }
+          $exe = "bochs-src\bochs\obj-release\bochs.exe"
+          if (-not (Test-Path $exe)) { throw "Bochs executable missing: $exe" }
+          New-Item -ItemType Directory -Force -Path bochs-bin | Out-Null
+          Copy-Item $exe bochs-bin/bochs.exe -Force
+          Copy-Item bochs-src/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin bochs-bin/ -Force
+          (Get-FileHash bochs-bin/bochs.exe -Algorithm SHA256).Hash |
+            ForEach-Object { "$_  bochs.exe" } |
+            Set-Content bochs-bin/SHA256SUMS
+
+      - name: Record the Bochs hash
+        shell: pwsh
+        run: |
+          Get-FileHash bochs-bin/bochs.exe -Algorithm SHA256 | Format-List
+
+      - name: Upload the patched Bochs executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: bochs-patched
+          path: bochs-bin/
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # OVMF: built from pinned edk2 with Sse42HvDxe and the CI launcher embedded
+  # in the DXE firmware volume.  No disk image is needed, so the OVMF ATA
+  # BlockIo limitation documented in hw/docs/project/BOCHS_TEST_RIG.md cannot
+  # block the rig.
+  # ---------------------------------------------------------------------------
+  ovmf:
+    name: build rig OVMF with driver + launcher embedded (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC for EDK II BaseTools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install GNU make and NASM
+        shell: pwsh
+        run: |
+          choco install make -y --no-progress
+          choco install nasm -y --no-progress
+
+      # One cache for edk2 + BaseTools + the OpenSSL submodule + the OVMF
+      # build objects.  Keyed by the edk2 commit only: our own modules are
+      # always recompiled from the checked-out sources, which is cheaper than
+      # rebuilding all of OVMF and cannot serve a stale driver.
+      - name: Restore edk2, BaseTools, OpenSSL and the OVMF object cache
+        id: edk2-cache
+        uses: actions/cache@v4
+        with:
+          path: edk2
+          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v2
+
+      - name: Fetch edk2 ${{ env.EDK2_SHA }}
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git init edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch --depth 1 origin $env:EDK2_SHA 2>&1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+          git -C edk2 checkout -q FETCH_HEAD
+          if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
+
+      - name: Build EDK II BaseTools
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        working-directory: edk2
+        run: edksetup.bat Rebuild
+
+      - name: Force our modules (only) to rebuild from this commit
+        shell: pwsh
+        run: |
+          if (Test-Path "edk2\Build\OvmfX64\DEBUG_CLANGPDB\X64\Sse42Hv") {
+            Remove-Item -Recurse -Force "edk2\Build\OvmfX64\DEBUG_CLANGPDB\X64\Sse42Hv"
+          }
+
+      - name: Build OVMF with Sse42HvDxe and the CI launcher embedded
+        shell: pwsh
+        run: |
+          ./.github/scripts/prepare-ovmf.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/ci-rig
+
+      - name: Upload the rig firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: out/ci-rig/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record the firmware hash
+        shell: pwsh
+        run: Get-Content out/ci-rig/OVMF-ci.sha256
+
+  # ---------------------------------------------------------------------------
+  # Boot: a tiny headless Bochs run and strict assertions.  No disk, no OS,
+  # no WinPE.
+  # ---------------------------------------------------------------------------
+  boot:
+    name: boot in Bochs and assert KAT + launch + no crash
+    needs: [bochs, ovmf]
+    runs-on: windows-2022
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        shell: pwsh
+        run: |
+          python tools/kat_registration.py | Tee-Object -FilePath rig/kat-audit.txt
+
+      - name: Write the headless bochsrc
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path rig).Path
+          # No PowerShell here-string: its terminator must sit at column 0,
+          # which would break out of this YAML block scalar.
+          $lines = @(
+            '# CI-only: OVMF from romimage, no disk, no network, no GUI.',
+            'megs: 1024',
+            ('romimage: file="{0}\ovmf\OVMF-ci.fd", address=0xffc00000' -f $root),
+            ('vgaromimage: file="{0}\bochs\VGABIOS-lgpl-latest.bin"' -f $root),
+            'cpu: count=1, model=core2_penryn_t9600, ips=400000000',
+            'display_library: nogui',
+            'vga: extension=vbe',
+            'fw_cfg: enabled=1',
+            ('com1: enabled=1, mode=file, dev="{0}\com1.out"' -f $root),
+            ('com2: enabled=1, mode=file, dev="{0}\com2.out"' -f $root),
+            ('log: "{0}\bochs.log"' -f $root),
+            'panic: action=report',
+            'error: action=report',
+            'clock: sync=none, time0=local',
+            'port_e9_hack: enabled=1'
+          )
+          Set-Content -Path rig/bochsrc.txt -Value $lines
+
+      - name: Run Bochs headless and stop at the launcher's completion marker
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bochs = (Resolve-Path rig/bochs/bochs.exe).Path
+          $cfg = (Resolve-Path rig/bochsrc.txt).Path
+          $p = Start-Process -FilePath $bochs -ArgumentList @("-q", "-unlock", "-f", $cfg) `
+               -WorkingDirectory (Resolve-Path rig).Path -PassThru -WindowStyle Hidden `
+               -RedirectStandardOutput rig/bochs.stdout.txt -RedirectStandardError rig/bochs.stderr.txt
+          $deadline = (Get-Date).AddSeconds(240)
+          $hit = $false
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            if (Test-Path rig/com1.out) {
+              $text = Get-Content rig/com1.out -Raw -ErrorAction SilentlyContinue
+              if ($text -and $text.Contains("guest workload done - halting")) { $hit = $true; break }
+            }
+            if ($p.HasExited) { break }
+          }
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          Start-Sleep -Seconds 1
+          Write-Output "marker_seen=$hit bochs_running=$(-not $p.HasExited)"
+          if (Test-Path rig/com1.out) { Write-Output "com1 bytes: $((Get-Item rig/com1.out).Length)" }
+          if (Test-Path rig/com2.out) { Write-Output "com2 bytes: $((Get-Item rig/com2.out).Length)" }
+
+      - name: "Assert: KAT total/0, driver banner, deferred VMLAUNCH, guest CPUID, no crash"
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
+            -KatAudit rig/kat-audit.txt
+
+      - name: Upload the serial captures and Bochs log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14

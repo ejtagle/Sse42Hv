@@ -494,6 +494,13 @@ DEBUG/RELEASE driver from a standard EDK II tree.
 silicon.**  The one real board has run two bootloader stacks, but not to a
 booted OS (below).
 
+CI (`docs/CI.md`) runs three gates on every push: repository invariants, the
+five-profile build, and an emulated OVMF/Bochs boot of the driver.  Those are
+*emulated* results of the same kind as the table below, not board validation.
+The CI rig does not test S3, a real OS or any hardware, and it does not change
+any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green
+check as a hardware result.
+
 ### Verified
 
 | Configuration | Result |
@@ -671,6 +678,12 @@ On the hardware profile the same decision is also written to the screen as
 `Sse42Hv: KAT PASS` / `Sse42Hv: KAT FAILED (<status>) - guest NOT launched`.
 The KAT is the reason a regression in the emulator becomes a boot failure rather
 than silent data corruption in the guest.
+
+The same three gates run in CI: `verify.yml` (repository invariants, no build),
+`build.yml` (the five profiles, warning-free) and `rig.yml` (the driver booted
+inside OVMF under Bochs, with the KAT total and the deferred-launch handoff
+asserted).  [`docs/CI.md`](docs/CI.md) states exactly what those checks do and
+do not prove; they are emulated evidence, never hardware validation.
 
 ## 11. Licence and credits
 
