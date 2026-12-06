@@ -21,11 +21,13 @@
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/PcdLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
 #include "Sse42HvPanic.h"
+#include "Sse42HvGfxPanic.h"
 
 //
 // The 80x25 colour text buffer.  Attribute 0x0F = white on black; 0x4F = white
@@ -50,6 +52,9 @@
 #define SSE42HV_PANIC_RECORD_VERSION  1u
 
 #define SSE42HV_PANIC_RECORD_CANDIDATES  16
+#define SSE42HV_PANIC_RECORD_PAGE        0x1000ULL
+#define SSE42HV_PANIC_RECORD_MIN_ADDR    0x00100000ULL
+#define SSE42HV_PANIC_RECORD_MAX_ADDR    0x40000000ULL
 
 typedef struct {
   UINT64  Magic;
@@ -83,10 +88,13 @@ STATIC CONST EFI_PHYSICAL_ADDRESS  mRecordCandidates[SSE42HV_PANIC_RECORD_CANDID
   0x9A000ULL, 0x99000ULL, 0x98000ULL, 0x97000ULL,
   //
   // High fallbacks.  All are below 1 GiB, inside RAM on the target boards, and
-  // allocation fails cleanly (record disabled) if firmware owns them.
+  // allocation fails cleanly (record disabled) if firmware owns them.  The list
+  // deliberately avoids 0x3F000000, which the debug-ring transport prefers
+  // (DxeMain.c's ring hints): the two run-time claimants must not collide even
+  // though only one of them is enabled in any shipped profile.
   //
-  0x3F000000ULL, 0x3EF00000ULL, 0x3EE00000ULL, 0x3ED00000ULL,
-  0x3EC00000ULL, 0x3EB00000ULL, 0x3EA00000ULL, 0x3E900000ULL
+  0x3EF00000ULL, 0x3EE00000ULL, 0x3ED00000ULL, 0x3EC00000ULL,
+  0x3EB00000ULL, 0x3EA00000ULL, 0x3E900000ULL, 0x3E700000ULL
 };
 
 STATIC EFI_PHYSICAL_ADDRESS  mRecordPhys;
@@ -95,6 +103,14 @@ STATIC CHAR8                 mStageText[64];
 STATIC UINT8                 mStageTick;
 STATIC BOOLEAN               mPanicShown;
 STATIC BOOLEAN               mPanicIsBsp;
+
+//
+// Shadow of the 80x25 text screen.  The VGA writes below are the primary
+// screen; this copy is what the graphics renderer blits into the linear
+// framebuffer when the display is not in text mode any more (audit N-2).
+//
+STATIC CHAR8  mShadow[SSE42HV_VGA_ROWS][SSE42HV_VGA_COLS];
+STATIC UINT8  mShadowAttr[SSE42HV_VGA_ROWS][SSE42HV_VGA_COLS];
 
 volatile UINT8  gSse42HvPanicInProgress = 0;
 
@@ -114,6 +130,8 @@ VgaPutChar (
   if ((Row >= SSE42HV_VGA_ROWS) || (Col >= SSE42HV_VGA_COLS)) {
     return;
   }
+  mShadow[Row][Col]     = Ch;
+  mShadowAttr[Row][Col] = Attr;
   SSE42HV_VGA_BASE[Row * SSE42HV_VGA_COLS + Col] =
     (UINT16)(((UINT16)Attr << 8) | (UINT8)Ch);
 }
@@ -129,8 +147,7 @@ VgaClear (
 
   for (Row = 0; Row < SSE42HV_VGA_ROWS; Row++) {
     for (Col = 0; Col < SSE42HV_VGA_COLS; Col++) {
-      SSE42HV_VGA_BASE[Row * SSE42HV_VGA_COLS + Col] =
-        (UINT16)(((UINT16)Attr << 8) | (UINT8)' ');
+      VgaPutChar (Row, Col, ' ', Attr);
     }
   }
 }
@@ -434,17 +451,127 @@ Sse42HvPanicBanner (
   IoWrite8 (0x80, 0x50);
 }
 
+//
+// N-1 (audit): a record candidate is only considered when the UEFI memory map
+// says it is free conventional RAM.  The old code simply called AllocatePages
+// at 16 fixed addresses and relied on the firmware to refuse the ones it owned;
+// this makes the assumption checked instead of assumed.
+//
+STATIC
+BOOLEAN
+RecordPageIsConventional (
+  IN CONST EFI_MEMORY_DESCRIPTOR  *MemoryMap,
+  IN UINTN                        DescriptorCount,
+  IN UINTN                        DescriptorSize,
+  IN EFI_PHYSICAL_ADDRESS         Page
+  )
+{
+  UINTN                          Index;
+  CONST EFI_MEMORY_DESCRIPTOR    *Descriptor;
+  UINT64                         RangeStart;
+  UINT64                         RangeEnd;
+
+  if ((MemoryMap == NULL) || (DescriptorSize < sizeof (EFI_MEMORY_DESCRIPTOR))) {
+    return FALSE;
+  }
+  for (Index = 0; Index < DescriptorCount; Index++) {
+    Descriptor = (CONST EFI_MEMORY_DESCRIPTOR *)
+                 ((CONST UINT8 *)MemoryMap + Index * DescriptorSize);
+    if (Descriptor->Type != EfiConventionalMemory) {
+      continue;
+    }
+    RangeStart = Descriptor->PhysicalStart;
+    RangeEnd   = Descriptor->PhysicalStart +
+                 Descriptor->NumberOfPages * SSE42HV_PANIC_RECORD_PAGE;
+    if ((Page >= RangeStart) &&
+        (Page + SSE42HV_PANIC_RECORD_PAGE <= RangeEnd)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+//
+// Last-resort discovery: the lowest free page in the window that is not
+// handed out by any of the fixed candidates.  Deterministic for a given memory
+// map, which is the best that can be done without persistent storage.
+//
+STATIC
+EFI_PHYSICAL_ADDRESS
+RecordDiscoverPage (
+  IN CONST EFI_MEMORY_DESCRIPTOR  *MemoryMap,
+  IN UINTN                        DescriptorCount,
+  IN UINTN                        DescriptorSize,
+  IN EFI_PHYSICAL_ADDRESS         Lowest,
+  IN EFI_PHYSICAL_ADDRESS         Highest
+  )
+{
+  UINTN                          Index;
+  UINTN                          Candidate;
+  CONST EFI_MEMORY_DESCRIPTOR    *Descriptor;
+  EFI_PHYSICAL_ADDRESS           Best;
+  EFI_PHYSICAL_ADDRESS           Page;
+  UINT64                         RangeEnd;
+
+  Best = 0;
+  if ((MemoryMap == NULL) || (DescriptorSize < sizeof (EFI_MEMORY_DESCRIPTOR))) {
+    return 0;
+  }
+  for (Index = 0; Index < DescriptorCount; Index++) {
+    Descriptor = (CONST EFI_MEMORY_DESCRIPTOR *)
+                 ((CONST UINT8 *)MemoryMap + Index * DescriptorSize);
+    if (Descriptor->Type != EfiConventionalMemory) {
+      continue;
+    }
+    RangeEnd = Descriptor->PhysicalStart +
+               Descriptor->NumberOfPages * SSE42HV_PANIC_RECORD_PAGE;
+    if (RangeEnd <= Lowest) {
+      continue;
+    }
+    Page = (Descriptor->PhysicalStart + SSE42HV_PANIC_RECORD_PAGE - 1) &
+           ~(SSE42HV_PANIC_RECORD_PAGE - 1);
+    if (Page < Lowest) {
+      Page = (Lowest + SSE42HV_PANIC_RECORD_PAGE - 1) &
+             ~(SSE42HV_PANIC_RECORD_PAGE - 1);
+    }
+    if (Page + SSE42HV_PANIC_RECORD_PAGE > RangeEnd) {
+      continue;
+    }
+    if (Page >= Highest) {
+      continue;
+    }
+    for (Candidate = 0; Candidate < SSE42HV_PANIC_RECORD_CANDIDATES; Candidate++) {
+      if (mRecordCandidates[Candidate] == Page) {
+        break;
+      }
+    }
+    if (Candidate != SSE42HV_PANIC_RECORD_CANDIDATES) {
+      continue;                     // already tried (and failed) above
+    }
+    if ((Best == 0) || (Page < Best)) {
+      Best = Page;
+    }
+  }
+  return Best;
+}
+
 VOID
 Sse42HvPanicRecordInit (
   VOID
   )
-{
-  EFI_PHYSICAL_ADDRESS  Addr;
+{  EFI_PHYSICAL_ADDRESS  Addr;
   EFI_PHYSICAL_ADDRESS  Keep;
   BOOLEAN               KeepValid;
   UINTN                 Index;
   SSE42HV_PANIC_RECORD  Record;
   BOOLEAN               HaveRecord;
+  EFI_MEMORY_DESCRIPTOR *MemoryMap;
+  UINTN                 DescriptorSize;
+  UINTN                 DescriptorCount;
+  UINTN                 MapKey;
+  UINT32                DescriptorVersion;
+  EFI_STATUS            MapStatus;
+  BOOLEAN               MapUsable;
 
   if (!FeaturePcdGet (PcdSse42HvHwConsole)) {
     return;
@@ -456,19 +583,51 @@ Sse42HvPanicRecordInit (
   }
 
   //
-  // Allocate every fixed candidate that is free, keep the first page that
-  // carries a valid previous record (or the first allocation when none does),
-  // and free the rest.  AllocatePages does not clear the page, so a warm-reset
-  // record is still there when the allocation succeeds.  The address range is
-  // below 1 GiB; the target boards have at least 1 GiB, and if it is not free
-  // the allocation fails cleanly.
+  // N-1 (audit): the record page must not be an assumed address.  Read the
+  // UEFI memory map first and only touch candidates the map describes as free
+  // conventional RAM.  If none of the fixed candidates is free, discover one
+  // more candidate from the map itself (the lowest free page in the same
+  // below-1-GiB window).  The fixed list still comes first: it is what makes
+  // the page likely to be the same one on the next boot after a warm reset.
   //
-  Keep      = 0;
-  KeepValid = FALSE;
+  MemoryMap    = NULL;
+  DescriptorSize = 0;
+  DescriptorCount = 0;
+  MapUsable    = FALSE;
+  MapStatus    = EFI_SUCCESS;
+  {
+    UINTN  Size = 32 * 1024;
+
+    if (gBS->AllocatePool != NULL) {
+      if (!EFI_ERROR (gBS->AllocatePool (EfiBootServicesData, Size, (VOID **)&MemoryMap))) {
+        MapStatus = gBS->GetMemoryMap (&Size, MemoryMap, &MapKey,
+                                       &DescriptorSize, &DescriptorVersion);
+        if (MapStatus == EFI_BUFFER_TOO_SMALL) {
+          gBS->FreePool (MemoryMap);
+          Size += 8 * DescriptorSize;
+          if (!EFI_ERROR (gBS->AllocatePool (EfiBootServicesData, Size, (VOID **)&MemoryMap))) {
+            MapStatus = gBS->GetMemoryMap (&Size, MemoryMap, &MapKey,
+                                           &DescriptorSize, &DescriptorVersion);
+          }
+        }
+        if (!EFI_ERROR (MapStatus) && (DescriptorSize != 0)) {
+          DescriptorCount = Size / DescriptorSize;
+          MapUsable       = TRUE;
+        }
+      }
+    }
+  }
+
+  Keep       = 0;
+  KeepValid  = FALSE;
   HaveRecord = FALSE;
   ZeroMem (&Record, sizeof (Record));
   for (Index = 0; Index < SSE42HV_PANIC_RECORD_CANDIDATES; Index++) {
     Addr = mRecordCandidates[Index];
+    if (MapUsable &&
+        !RecordPageIsConventional (MemoryMap, DescriptorCount, DescriptorSize, Addr)) {
+      continue;
+    }
     if (EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, 1, &Addr))) {
       continue;
     }
@@ -490,6 +649,25 @@ Sse42HvPanicRecordInit (
     }
   }
 
+  //
+  // Nothing in the fixed list was free: ask the memory map for one page in the
+  // same window.  This is a last resort, not a promise that the page will be
+  // the same on the next boot; the fixed list is what normally makes that true.
+  //
+  if ((Keep == 0) && MapUsable) {
+    Addr = RecordDiscoverPage (MemoryMap, DescriptorCount, DescriptorSize,
+                               SSE42HV_PANIC_RECORD_MIN_ADDR,
+                               SSE42HV_PANIC_RECORD_MAX_ADDR);
+    if ((Addr != 0) &&
+        !EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, 1, &Addr))) {
+      Keep = Addr;
+    }
+  }
+
+  if (MapUsable) {
+    gBS->FreePool (MemoryMap);
+  }
+
   mRecordPhys = Keep;
   if (mRecordPhys == 0) {
     VgaWriteAscii (3, SSE42HV_ATTR_DIM,
@@ -499,6 +677,10 @@ Sse42HvPanicRecordInit (
   } else {
     ShowPreviousRecord (NULL);
   }
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] previous-run record page: 0x%lx (%s)\n",
+          (UINT64)mRecordPhys,
+          (mRecordPhys == 0) ? "disabled" : (HaveRecord ? "previous record found" : "blank")));
 
   //
   // Start this boot's record immediately, so even a reset in the next few
@@ -804,6 +986,29 @@ Sse42HvPanicShow (
 
   VgaWriteAscii (17, SSE42HV_ATTR_DIM,
                  "This is the Sse42Hv driver, not a BIOS/Clover message.");
+
+  //
+  // The text screen above is the primary, always-available channel.  Now try
+  // to paint the same shadow into the current linear framebuffer: after
+  // ExitBootServices the OS has usually switched the display to a graphics
+  // mode and 0xB8000 is no longer scanned out (audit N-2).  SelectMode tries
+  // VBE INT 10h 4F03/4F01 for the OS's *current* mode first, then the GOP mode
+  // cached at driver entry.  Every failure here falls through to the text
+  // screen and the POST code, which are already painted/armed.
+  //
+  {
+    SSE42HV_GFX_MODE  GfxMode;
+
+    if (Sse42HvGfxSelectMode (&GfxMode)) {
+      (VOID)Sse42HvGfxRender (
+              (CONST CHAR8 *)mShadow,
+              (CONST UINT8 *)mShadowAttr,
+              SSE42HV_VGA_ROWS,
+              SSE42HV_VGA_COLS,
+              &GfxMode
+              );
+    }
+  }
 
   //
   // The panic path may run from VMX root, where the host identity map marks

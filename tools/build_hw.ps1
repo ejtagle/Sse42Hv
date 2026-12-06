@@ -28,7 +28,7 @@
 #            HandleTripleFault once, so the panic screen can be proven in Bochs).
 param(
     [string]$Target = "RELEASE",
-    [ValidateSet("hw", "silent", "prod", "lin", "diag", "lindiag", "s3test", "x2", "base", "panic")]
+    [ValidateSet("hw", "silent", "prod", "lin", "diag", "lindiag", "s3test", "x2", "base", "panic", "gfxpanic", "gfxvbe")]
     [string]$Profile = "hw",
     [string]$Repo = "C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\Sse42HvDxe_hw",
     [switch]$SkipBusyCheck,
@@ -147,7 +147,7 @@ if ($Profile -ne "base") {
     $txt = [regex]::Replace($txt, "(PcdSse42HvHwConsoleHoldMs\|)[0-9]+", "`${1}$holdVal")
     # Panic-path proof build: force HandleTripleFault once on the first guest
     # VM exit.  Every other profile keeps 0.
-    $panicTestVal = $(if ($Profile -eq "panic") { "1" } else { "0" })
+    $panicTestVal = $(if ($Profile -eq "panic") { "1" } elseif ($Profile -eq "gfxpanic") { "2" } elseif ($Profile -eq "gfxvbe") { "3" } else { "0" })
     $txt = [regex]::Replace($txt, "(PcdSse42HvPanicTest\|)[0-9]+", "`${1}$panicTestVal")
     # Ring transport must stay OFF in every image here (rig builds that need it
     # use the v56 profiles/scripts; a hardware image must not announce 0x4E0..).

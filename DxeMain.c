@@ -41,6 +41,7 @@
 #include "VmxExit.h"
 #include "Sipi.h"
 #include "Sse42HvPanic.h"
+#include "Sse42HvGfxPanic.h"
 #include "../Sse42HvSerialLib/Sse42HvDebugTransport.h"
 
 //
@@ -2339,6 +2340,36 @@ Sse42HvExitBootServicesHook (
 {
   EFI_STATUS  Status;
 
+  //
+  // TEST ONLY (PcdSse42HvPanicTest 2/3): paint the panic screen here, at the
+  // loader's ExitBootServices call, where the OS has selected its graphics
+  // mode and the firmware's VBE BIOS is still reachable.  This is the real
+  // failure position (the launch happens immediately after); the branch is
+  // compiled out of every shipped profile because the PCD is FixedAtBuild 0.
+  // It may use boot services: production builds never execute it.
+  //
+  if ((FixedPcdGet8 (PcdSse42HvPanicTest) == 2) ||
+      (FixedPcdGet8 (PcdSse42HvPanicTest) == 3)) {
+    Sse42HvGfxRefresh ();
+    if (FixedPcdGet8 (PcdSse42HvPanicTest) == 3) {
+      if (!Sse42HvGfxTestSetVbeMode (0x143)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Gfx] TEST: VBE 0x143 rejected - falling back to the current mode\n"));
+      }
+    }
+    {
+      SSE42HV_PANIC_INFO  TestInfo;
+
+      ZeroMem (&TestInfo, sizeof (TestInfo));
+      TestInfo.Path     = Sse42HvPanicPathTest;
+      TestInfo.PostCode = 0xEF;
+      TestInfo.IsBsp    = 1;
+      TestInfo.HaveVmcs = 0;
+      Sse42HvPanicShow (&TestInfo);
+      Sse42HvPanicHalt (0xEF);
+    }
+  }
+
   if (!mDeferredLaunchAttempted) {
     Status = Sse42HvDeferredLaunch (TRUE);
     if (EFI_ERROR (Status)) {
@@ -2562,6 +2593,14 @@ Sse42HvReadyToBootCallback (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ReadyToBoot: callback entered (S3 %a)\n",
           gVmxContext[0].S3Armed ? "ARMED" : "disarmed"));
+
+  //
+  // Graphics-mode panic cache (audit N-2): the firmware's video driver may not
+  // exist yet at driver entry (measured on legacy Clover), so refresh the GOP
+  // cache while boot services are still live.  This callback is also the last
+  // boot-services point before the loader's own memory-map sequence.
+  //
+  Sse42HvGfxRefresh ();
 
   //
   // Exit accounting at the ReadyToBoot boundary: the firmware phase (DXE, BDS,
@@ -3494,6 +3533,17 @@ Sse42HvDxeEntry (
   // so a reset from here on still leaves a breadcrumb.
   //
   Sse42HvPanicRecordInit ();
+
+  //
+  // Graphics-mode panic (audit N-2).  Cache the current GOP mode and, on a
+  // legacy BIOS, prepare the bounded INT 10h thunk that lets the panic path ask
+  // VBE for the mode the OS actually selected.  Boot services are live here;
+  // every runtime resource is reserved below 1 MiB (or in reserved memory), so
+  // the panic path never allocates.  A failure only disables the graphics
+  // layer: the VGA text screen remains the primary channel.
+  //
+  Sse42HvGfxInit ();
+  (VOID)Sse42HvGfxSelfTest ();
 
   //
   // v42 (audit C): lap-crossing unit test of the debug-ring producer, run on

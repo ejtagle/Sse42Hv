@@ -48,6 +48,7 @@
   VmxBench.c
   FetchCache.c
   Sse42HvPanic.c
+  Sse42HvGfxPanic.c
 # VMX asm comes in two ABI flavours; a preprocessor guard makes exactly one
 # of them emit code (MS x64 -> VmxAsm_ms.S, SysV AMD64 -> VmxAsm_sysv.S).
 
@@ -87,6 +88,7 @@
   gEfiMpServiceProtocolGuid                       ## CONSUMES
   gEfiCpuArchProtocolGuid                         ## CONSUMES
   gEfiS3SaveStateProtocolGuid                     ## CONSUMES (S3 dispatch)
+  gEfiGraphicsOutputProtocolGuid                  ## CONSUMES (panic mode cache)
   gEfiRngProtocolGuid                             ## CONSUMES (C2: DRBG seeding)
 
 [Guids]
@@ -113,6 +115,8 @@ gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfx
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfxProbe
   #
   # Launch point: FALSE (default) = ExitBootServices, TRUE = driver entry.
   # The DEC/DSC set FALSE; see Sse42HvDxe.dec / DxeMain.c's launch-point comment.

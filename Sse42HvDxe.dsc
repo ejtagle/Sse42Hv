@@ -272,6 +272,13 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE
+  #
+  # Graphics-mode panic screen.  On by default: it is last-resort code and the
+  # text screen is still painted first.  The active framebuffer probe is the
+  # only part that writes to a base it did not just query, so it stays off.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfx|TRUE
+  gSse42HvTokenSpaceGuid.PcdSse42HvPanicGfxProbe|FALSE
 
   #
   # S3 wake-vector announce ports (0x4FA..0x4FD).  FALSE in the shipped image
