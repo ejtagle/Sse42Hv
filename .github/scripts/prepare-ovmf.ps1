@@ -65,17 +65,36 @@ Get-ChildItem (Join-Path $RepoRoot "hw\ci\launcher") -File | ForEach-Object {
 #    (DEBUG_ON_SERIAL_PORT=FALSE, i.e. the ignored 0x402 debug port), so COM2
 #    carries only the driver and COM1 only the launcher.
 #
-#    The debug PCDs are asserted, not rewritten: OVMF already builds with
-#    INFO enabled and DEBUG_PRINT+CODE (no ASSERT halt), which is what the
-#    driver's rig evidence was produced with.  If a future OVMF changes that,
-#    this script fails instead of silently producing a quiet firmware.
+#    The debug PCDs are SET here, not assumed: OVMF's tree does not
+#    necessarily carry the project-local DEBUG_INFO / no-ASSERT values, and
+#    without INFO the KAT PASS lines never reach COM2.  The values are the
+#    same ones the driver's own DSC uses for a diagnostic build.
 # ---------------------------------------------------------------------------
 $dscPath = Join-Path $EdkRoot "OvmfPkg\OvmfPkgX64.dsc"
 $dsc = [System.IO.File]::ReadAllText($dscPath)
 
-if ($dsc -notmatch 'PcdDebugPrintErrorLevel\|0x[0-9A-Fa-f]*40') {
-    throw "OvmfPkgX64.dsc no longer enables DEBUG_INFO (PcdDebugPrintErrorLevel ...40); the KAT PASS lines would be suppressed"
+# Set a PCD in the DSC: replace its value if it is present anywhere, else
+# insert it into [PcdsFixedAtBuild].  Values are hex except for booleans.
+function Set-DscPcd {
+    param([string]$Text, [string]$Line)
+    $trim  = $Line.Trim()
+    $parts = $trim -split '\|', 2
+    $name  = $parts[0]
+    $value = $parts[1]
+    if ($Text -match ([regex]::Escape($name) + '\|')) {
+        return [regex]::Replace($Text, '(' + [regex]::Escape($name) + '\|)[^ \r\n]+', '${1}' + $value)
+    }
+    $anchor = '(?m)^\[PcdsFixedAtBuild\]\r?\n'
+    if ($Text -notmatch $anchor) { throw "no [PcdsFixedAtBuild] section to insert $name" }
+    return ([regex]$anchor).Replace($Text, "[PcdsFixedAtBuild]`r`n  $trim`r`n", 1)
 }
+
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040'
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040'
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06'
+$dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8'
+[System.IO.File]::WriteAllText($dscPath, $dsc)
+Write-Output "patched ${dscPath}: DEBUG_INFO + no-ASSERT + serial base 0x2F8"
 
 $components = @(
     "  Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf",
@@ -94,27 +113,6 @@ if ($missing.Count -gt 0) {
     Write-Output "patched $dscPath with $($missing.Count) missing component(s)"
 } else {
     Write-Output "$dscPath already has the CI components"
-}
-
-if ($dsc -notmatch 'PcdSerialRegisterBase\|0x2F8') {
-    if ($dsc -match 'PcdSerialRegisterBase\|') {
-        $dsc = [regex]::Replace($dsc, '(PcdSerialRegisterBase\|)0x[0-9A-Fa-f]+', '${1}0x2F8')
-    } else {
-        # Append to the first [PcdsFixedAtBuild] section (before the next
-        # section header).  The PCD is FixedAtBuild in MdeModulePkg.dec.
-        $anchor = '(?m)^\[PcdsFixedAtBuild\]\r?\n'
-        if ($dsc -notmatch $anchor) {
-            throw "OvmfPkgX64.dsc has no [PcdsFixedAtBuild] section for PcdSerialRegisterBase"
-        }
-        $dsc = ([regex]$anchor).Replace(
-            $dsc,
-            "[PcdsFixedAtBuild]`r`n  # CI rig: driver log on COM2, launcher on COM1`r`n  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8`r`n",
-            1)
-    }
-    [System.IO.File]::WriteAllText($dscPath, $dsc)
-    Write-Output "patched ${dscPath}: PcdSerialRegisterBase=0x2F8"
-} else {
-    Write-Output "$dscPath already has PcdSerialRegisterBase=0x2F8"
 }
 
 # ---------------------------------------------------------------------------

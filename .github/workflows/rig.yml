@@ -95,7 +95,7 @@ jobs:
             Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $_.Trim() })
           if ($patches.Count -ne 5) { throw "expected 5 patches, series lists $($patches.Count)" }
           foreach ($patch in $patches) {
-            $path = Join-Path "hw/bochs/patches" $patch
+            $path = (Resolve-Path (Join-Path "hw/bochs/patches" $patch)).Path
             $hash = (Get-FileHash $path -Algorithm SHA256).Hash
             if ($sums[$patch] -and $sums[$patch] -ne $hash) { throw "sha256 mismatch: $patch" }
             git -C bochs-src -c core.autocrlf=false apply -p1 $path 2>&1 | Out-Null
@@ -175,11 +175,21 @@ jobs:
         with:
           arch: x64
 
-      - name: Install GNU make and NASM
+      - name: Install GNU make and the pinned NASM 3.02
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           choco install make -y --no-progress
-          choco install nasm -y --no-progress
+          $zip = Join-Path $env:RUNNER_TEMP "nasm-3.02-win64.zip"
+          Invoke-WebRequest -Uri "https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
+          $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
+          if (-not $nasm) { throw "nasm.exe not found after extraction" }
+          $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$($nasm.DirectoryName);$env:PATH"
+          $version = (& "$($nasm.FullName)" -v) -join " "
+          if ($version -notmatch "3\.02") { throw "NASM is not 3.02: $version" }
+          $version
 
       # One cache for edk2 + BaseTools + the OpenSSL submodule + the OVMF
       # build objects.  Keyed by the edk2 commit only: our own modules are
@@ -190,7 +200,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: edk2
-          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v2
+          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v3
 
       - name: Fetch edk2 ${{ env.EDK2_SHA }}
         if: steps.edk2-cache.outputs.cache-hit != 'true'
@@ -205,9 +215,24 @@ jobs:
 
       - name: Build EDK II BaseTools
         if: steps.edk2-cache.outputs.cache-hit != 'true'
-        shell: cmd
+        shell: pwsh
         working-directory: edk2
-        run: edksetup.bat Rebuild
+        run: |
+          $ErrorActionPreference = "Stop"
+          # See the same step in build.yml: the runner has VS2022, the
+          # project pins VS2019; suppress the two new MSVC 14.4x warnings for
+          # the host tools so /WX does not reject them.
+          $msCommon = "BaseTools\Source\C\Makefiles\ms.common"
+          $text = [System.IO.File]::ReadAllText($msCommon)
+          if ($text -notmatch '/wd4311') {
+              $text = $text.Replace('/W4 /WX', '/W4 /WX /wd4311 /wd4312')
+              [System.IO.File]::WriteAllText($msCommon, $text)
+          }
+          cmd /c "edksetup.bat Rebuild"
+          if (-not (Test-Path "BaseTools\Bin\Win32\GenFw.exe")) {
+              throw "BaseTools build failed: BaseTools\Bin\Win32\GenFw.exe is missing"
+          }
+          Write-Output "BaseTools built: $((Get-Item 'BaseTools\Bin\Win32\GenFw.exe').Length) B GenFw.exe"
 
       - name: Force our modules (only) to rebuild from this commit
         shell: pwsh

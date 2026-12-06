@@ -43,6 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
+          repo_root="$PWD"
           work="$(mktemp -d)"
           git init -q "$work/bochs"
           git -C "$work/bochs" remote add origin https://github.com/bochs-emu/Bochs
@@ -58,7 +59,8 @@ jobs:
           test "${#patches[@]}" -eq 5 || { echo "expected 5 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
-            git -C "$work/bochs" -c core.autocrlf=false apply -p1 "hw/bochs/patches/$patch"
+            # git -C changes the directory, so the patch path must be absolute.
+            git -C "$work/bochs" -c core.autocrlf=false apply -p1 "$repo_root/hw/bochs/patches/$patch"
           done
 
           # The series is expected to touch exactly the ten driver-model files
@@ -72,6 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           EDK2_SHA=cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea
+          repo_root="$PWD"
           work="$(mktemp -d)"
           git init -q "$work/edk2"
           git -C "$work/edk2" remote add origin https://github.com/tianocore/edk2
@@ -82,7 +85,7 @@ jobs:
           test "${#patches[@]}" -eq 6 || { echo "expected 6 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
-            git -C "$work/edk2" -c core.autocrlf=false apply -p1 "hw/duet/patches/$patch"
+            git -C "$work/edk2" -c core.autocrlf=false apply -p1 "$repo_root/hw/duet/patches/$patch"
           done
           echo "DUET patch series: 6/6 applied"
 

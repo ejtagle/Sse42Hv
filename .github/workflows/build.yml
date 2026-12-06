@@ -53,13 +53,22 @@ jobs:
         with:
           arch: x64
 
-      - name: Install GNU make and NASM
+      - name: Install GNU make and the pinned NASM 3.02
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           choco install make -y --no-progress
-          choco install nasm -y --no-progress
+          $zip = Join-Path $env:RUNNER_TEMP "nasm-3.02-win64.zip"
+          Invoke-WebRequest -Uri "https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
+          $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
+          if (-not $nasm) { throw "nasm.exe not found after extraction" }
+          $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$($nasm.DirectoryName);$env:PATH"
+          $version = (& "$($nasm.FullName)" -v) -join " "
+          if ($version -notmatch "3\.02") { throw "NASM is not 3.02: $version" }
           make --version
-          nasm -v
+          $version
 
       # Cache the pinned edk2 source *and* its built BaseTools.  Build outputs
       # (edk2/Build) are removed again before the job ends, so a restored
@@ -72,7 +81,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: edk2
-          key: edk2-${{ runner.os }}-${{ env.EDK2_SHA }}-basertools-v1
+          key: edk2-${{ runner.os }}-${{ env.EDK2_SHA }}-basertools-v2
 
       - name: Fetch edk2 ${{ env.EDK2_TAG }} (${{ env.EDK2_SHA }})
         if: steps.edk2-cache.outputs.cache-hit != 'true'
@@ -86,9 +95,28 @@ jobs:
 
       - name: Build EDK II BaseTools (GenFw, VfrCompile, ...)
         if: steps.edk2-cache.outputs.cache-hit != 'true'
-        shell: cmd
+        shell: pwsh
         working-directory: edk2
-        run: edksetup.bat Rebuild
+        run: |
+          $ErrorActionPreference = "Stop"
+          # The project pins VS2019 14.29; windows-2022 only has VS2022
+          # (cl 14.44), whose new C4311/C4312 warnings are escalated by
+          # BaseTools' /W4 /WX.  Suppress those two warnings for the HOST
+          # TOOLS only; the driver is built by clang, not MSVC, so the
+          # shipped code is unaffected.
+          $msCommon = "BaseTools\Source\C\Makefiles\ms.common"
+          $text = [System.IO.File]::ReadAllText($msCommon)
+          if ($text -notmatch '/wd4311') {
+              $text = $text.Replace('/W4 /WX', '/W4 /WX /wd4311 /wd4312')
+              [System.IO.File]::WriteAllText($msCommon, $text)
+          }
+          cmd /c "edksetup.bat Rebuild"
+          # edksetup.bat masks nmake failures; the presence of GenFw is the
+          # real gate.
+          if (-not (Test-Path "BaseTools\Bin\Win32\GenFw.exe")) {
+              throw "BaseTools build failed: BaseTools\Bin\Win32\GenFw.exe is missing"
+          }
+          Write-Output "BaseTools built: $((Get-Item 'BaseTools\Bin\Win32\GenFw.exe').Length) B GenFw.exe"
 
       - name: Build prod, lin, diag, x2, s3test - fail on any warning
         shell: pwsh
