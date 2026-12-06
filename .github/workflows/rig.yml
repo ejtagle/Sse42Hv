@@ -226,6 +226,29 @@ jobs:
           git -C edk2 checkout -q FETCH_HEAD
           if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
 
+      # A shallow edk2 clone has no submodules.  BaseTools needs Brotli; OVMF
+      # needs the OpenSSL submodule (prepare-ovmf.ps1 also initialises OpenSSL
+      # as a fallback).  Run even on a cache hit for pre-fix caches.
+      - name: Ensure the BaseTools Brotli and OVMF OpenSSL submodules
+        shell: pwsh
+        run: |
+          $brotli = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h"
+          if (-not (Test-Path $brotli)) {
+            git -C edk2 submodule update --init --depth 1 BaseTools/Source/C/BrotliCompress/brotli
+            if ($LASTEXITCODE -ne 0) {
+              git -C edk2 submodule update --init BaseTools/Source/C/BrotliCompress/brotli
+            }
+            if (-not (Test-Path $brotli)) { throw "Brotli submodule missing: $brotli" }
+          }
+          $openssl = "edk2\CryptoPkg\Library\OpensslLib\openssl\crypto"
+          if (-not (Test-Path $openssl)) {
+            git -C edk2 submodule update --init --depth 1 CryptoPkg/Library/OpensslLib/openssl
+            if ($LASTEXITCODE -ne 0) {
+              git -C edk2 submodule update --init CryptoPkg/Library/OpensslLib/openssl
+            }
+            if (-not (Test-Path $openssl)) { throw "OpenSSL submodule missing: $openssl" }
+          }
+          Write-Output "submodules present"
       - name: Build EDK II BaseTools
         if: steps.edk2-cache.outputs.cache-hit != 'true'
         shell: pwsh

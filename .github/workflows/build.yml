@@ -93,6 +93,22 @@ jobs:
           git -C edk2 checkout -q FETCH_HEAD
           if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
 
+      # BaseTools/Source/C/BrotliCompress/brotli is a git submodule; a shallow
+      # edk2 clone does not fetch it, and BaseTools' build then dies on
+      # brotli/c/common/constants.h.  Run this even on a cache hit: a cache
+      # saved from a pre-fix run may not contain it yet.
+      - name: Ensure the Brotli submodule BaseTools needs
+        shell: pwsh
+        run: |
+          $hdr = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h"
+          if (-not (Test-Path $hdr)) {
+            git -C edk2 submodule update --init --depth 1 BaseTools/Source/C/BrotliCompress/brotli
+            if ($LASTEXITCODE -ne 0) {
+              git -C edk2 submodule update --init BaseTools/Source/C/BrotliCompress/brotli
+            }
+            if (-not (Test-Path $hdr)) { throw "Brotli submodule missing: $hdr" }
+          }
+          Write-Output "Brotli submodule present"
       - name: Build EDK II BaseTools (GenFw, VfrCompile, ...)
         if: steps.edk2-cache.outputs.cache-hit != 'true'
         shell: pwsh
