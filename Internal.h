@@ -666,6 +666,50 @@ typedef struct {
   //
   BOOLEAN               GuestVm86Mode;     ///< TRUE while a real-mode thunk runs
   //
+  // Nested protected mode inside a firmware thunk (PcdSse42HvThunkNestedPm).
+  //
+  // A real BIOS handler is not required to stay in real mode: SeaBIOS's INT 13h
+  // entry stub runs transition32 (LIDT/LGDT/`mov cr0` PE=1 with PG=0), executes
+  // its 32-bit flat C handler, and comes back through transition16
+  // (`mov cr0` PE=0).  The thunk model therefore treats the thunk guest as a
+  // small machine that may switch between VM86 and 32-bit protected mode with
+  // paging off at ANY point, and models each switch:
+  //
+  //   ThunkGuest : a thunk guest exists (set by VmxEnterVm86RealMode, cleared
+  //                only when the guest leaves the thunk for its caller).
+  //   ThunkPm    : the thunk guest is currently in the nested protected-mode
+  //                phase (RFLAGS.VM=0, its own GDT/IDT live, PG=0 view kept by
+  //                the identity map).
+  //   GuestVm86Mode stays "the thunk guest is in VM86" (Disjoint from ThunkPm).
+  //
+  // The two shadow-paging fields below make the whole thunk TRANSPARENT to the
+  // caller's PG=0 illusion: VmxEnterThunkPm arms the illusion (the nested PM
+  // guest must see PG=0 while the real CR0 keeps PG=1), and the completion
+  // paths put the caller's bookkeeping back exactly as they found it.
+  //
+  BOOLEAN               ThunkGuest;        ///< a thunk guest exists (VM86 or nested PM)
+  BOOLEAN               ThunkPm;           ///< thunk guest is in the nested PM phase
+  BOOLEAN               ThunkSavedShadowPaging;
+  UINT64                ThunkSavedShadowCr3;
+  //
+  // The CR0 the CALLER saw immediately before it cleared PE, i.e. exactly what
+  // EDK2's Thunk16 saved with its entry-time `mov rax, cr0` and writes back in
+  // its epilogue.  It is NOT Vm86SavedGuestCr0: that field is read after the
+  // same VM exit already mirrored the PE=0 write into the read shadow, so it
+  // holds the *new* value (PE=0/PG=0) and would make the epilogue's
+  // PG=1 write look like a paging transition instead of the thunk returning.
+  //
+  UINT64                ThunkCallerCr0;
+  UINT64                ThunkPmEntryCr0;   ///< CR0 the guest wrote on the last VM86->PM switch
+  UINT64                ThunkPmEntryRip;
+  UINT64                ThunkVm86EntryRip; ///< RIP at the last thunk VM86 entry
+  UINT32                ThunkVm86Entries;  ///< transitions: VM86 entered
+  UINT32                ThunkPmEntries;    ///< transitions: left VM86 for the nested PM
+  UINT32                ThunkVm86Returns;  ///< transitions: nested PM -> VM86
+  UINT32                ThunkReturnCount;  ///< transitions: thunk returned to its caller
+  UINT32                ThunkRejects;      ///< transitions refused (fail-closed)
+  UINT8                 ThunkPostedMask;   ///< POST codes already emitted (first hit each)
+  //
   // TRUE while a SIPI trampoline runs as a VM86 guest programmed by
   // SipiSetupVm86Guest (the sender-side AP launch).  This is intentionally NOT
   // GuestVm86Mode: the firmware-thunk semantics (skip LGDT/LIDT, forward I/O,

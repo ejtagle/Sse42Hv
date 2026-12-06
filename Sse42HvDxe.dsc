@@ -269,6 +269,7 @@
   # bootmgfw on that firmware).  The EBS wrapper is installed in both modes.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE
+  gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE
 
   #
   # S3 wake-vector announce ports (0x4FA..0x4FD).  FALSE in the shipped image

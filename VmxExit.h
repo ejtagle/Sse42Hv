@@ -123,6 +123,55 @@ VmxVm86HltPolicySelfTest (
   );
 
 //
+// Nested protected mode inside a firmware thunk (PcdSse42HvThunkNestedPm).
+//
+// A BIOS handler may leave real mode, run 32-bit protected mode with paging
+// off, and come back - SeaBIOS's INT 13h does exactly that through
+// transition32/transition16.  These three things are pure policy, so they are
+// exported and pinned by a boot KAT:
+//
+//   VmxThunkCr0Action()      - classify a guest `mov cr0` taken while a thunk
+//                              guest is running into the transition to model,
+//                              the thunk completion, or a refusal.
+//   VmxThunkVm86ReentryOk()  - whether a protected-mode CS:IP can be expressed
+//                              as a VM86 guest state at all (CS base must be a
+//                              real-mode paragraph, RIP must fit in 16 bits).
+//
+typedef enum {
+  VmxThunkCr0NotThunk = 0,   ///< not a thunk guest: the caller's normal path
+  VmxThunkCr0Vm86Stay,       ///< PE=0 while already in VM86: the write is true
+  VmxThunkCr0ToPm,           ///< PE=1, PG=0: enter/continue the nested PM phase
+  VmxThunkCr0ToVm86,         ///< PE=0 from the nested PM phase: re-enter VM86
+  VmxThunkCr0Return,         ///< PG=1 and the caller's own CR0: the thunk returns
+  VmxThunkCr0EndPaging,      ///< PG=1 after an unpaged caller: its paging commit
+  VmxThunkCr0RejectPaging    ///< PG=1 and not the caller's CR0: not modelled
+} VMX_THUNK_CR0_ACTION;
+
+VMX_THUNK_CR0_ACTION
+VmxThunkCr0Action (
+  IN UINT64   RequestedCr0,
+  IN UINT64   PreThunkGuestCr0,
+  IN BOOLEAN  FromVm86,
+  IN BOOLEAN  InThunk
+  );
+
+BOOLEAN
+VmxThunkVm86ReentryOk (
+  IN UINT64  CsBase,
+  IN UINT64  Rip
+  );
+
+//
+// Boot KAT for the nested-PM transition table (VMX is not required).  Called
+// from DxeMain with the other self-tests; a failure refuses the launch.
+//
+BOOLEAN
+EFIAPI
+VmxThunkNestedPmSelfTest (
+  VOID
+  );
+
+//
 // V38A: the legacy-PAE PDPT gating predicate.  A 32-bit PAE CR3 may name any
 // RAM page, so the exit path may only clear PDPTE reserved bits after the page
 // has been decoded as a PDPT (see VmxSanitizeLegacyPdptBuffer in VmxExit.c).

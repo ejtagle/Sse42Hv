@@ -238,6 +238,7 @@
   # experiment, not the shipped default.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE|BOOLEAN|0x0000002A
+  gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm|FALSE|BOOLEAN|0x0000002B
 
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007

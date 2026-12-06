@@ -3833,6 +3833,24 @@ Sse42HvDxeEntry (
   }
 
   //
+  // 2026-12-06: nested protected mode inside a firmware thunk
+  // (PcdSse42HvThunkNestedPm).  The transition table decides whether a guest
+  // `mov cr0` inside the thunk enters the BIOS's own 32-bit protected mode,
+  // returns to VM86, ends the thunk (the caller's own CR0 comes back) or must
+  // be refused.  Getting it wrong is either a hang inside the BIOS handler or
+  // a snapshot restore in the middle of it, so pin every case on every boot.
+  //
+  if (!VmxThunkNestedPmSelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** thunk nested-PM KAT failed - refusing to launch the "
+            "guest ***\n"));
+    return EFI_DEVICE_ERROR;
+  }
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] thunk nested protected mode: %a (PcdSse42HvThunkNestedPm)\n",
+          FeaturePcdGet (PcdSse42HvThunkNestedPm) ? "ENABLED" : "disabled"));
+
+  //
   // EFER.LMA is derived, not stored: the guest cannot set it with WRMSR, and
   // the shadow must follow CR0.PG & EFER.LME (see VmxDeriveGuestLma).  Assert
   // the four input combinations plus a stale LMA bit here - a wrong derivation

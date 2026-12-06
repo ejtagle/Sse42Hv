@@ -38,6 +38,48 @@
 extern VOID  AsmSetRflags (UINTN  Rflags);
 
 //
+// Nested protected mode inside a firmware thunk (PcdSse42HvThunkNestedPm).
+// Forward declarations: the VM86 #GP handler (HandleVm86Privileged) and
+// HandleCrAccess use these, and they are defined with the rest of the
+// nested-PM code further down (next to VmxLeaveVm86RealMode, whose snapshot it
+// builds on).
+//
+STATIC UINT32  mThunkPmExitTrace;   // bounded nested-PM exit trace (bring-up)
+
+STATIC
+VOID
+VmxThunkRejectLoud (
+  IN UINTN         CpuIndex,
+  IN CONST CHAR8  *Why,
+  IN UINT64        Rip,
+  IN UINT64        RequestedCr0
+  );
+
+STATIC
+EFI_STATUS
+VmxEnterThunkPm (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  );
+
+STATIC
+EFI_STATUS
+VmxReenterThunkVm86 (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  );
+
+STATIC
+VOID
+VmxThunkReturnToCaller (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  );
+
+//
 // External-interrupt vector histogram (PcdSse42HvApicTrace).  On this platform
 // an external interrupt is the only way a device or the LAPIC timer reaches the
 // guest, so this histogram is what proves whether the timer interrupt is being
@@ -3022,6 +3064,91 @@ HandleVm86Privileged (
   }
 
   //
+  // MOV Sreg, r/m16 (8E /r).  In VM86 only SS (and CS) are privileged - the
+  // data-segment loads DS/ES/FS/GS execute natively - so reaching here means
+  // the guest is reloading SS.  Real-mode code does that all the time, and
+  // SeaBIOS's transition16 ends with `xorw %cx,%cx; movw %cx,%ss` to drop back
+  // to a paragraph-0 stack before it returns to its caller: skipping the write
+  // leaves SS at the previous paragraph and every following pop/retf/iret reads
+  // the wrong stack slot.  Emulate it architecturally: selector <- value,
+  // base <- value<<4, limit 0xFFFF, AR 0xF3 (the only VM86-legal data type),
+  // and set the MOV-SS interrupt shadow.
+  //
+  if (B0 == 0x8E) {
+    UINT8   MovModRm = 0;
+    UINT8   MovMod;
+    UINT8   MovReg;
+    UINT8   MovRm;
+    UINTN   MovSel;
+    UINTN   SelField;
+    UINTN   BaseField;
+    UINTN   LimitField;
+    UINTN   ArField;
+    BOOLEAN HaveSel = FALSE;
+
+    if (!Vm86ReadSeg ((UINT64)CsBase, (UINT64)Rip + 1, &MovModRm, 1)) {
+      return FALSE;
+    }
+    MovMod = (UINT8)(MovModRm >> 6);
+    MovReg = (UINT8)((MovModRm >> 3) & 7);
+    MovRm  = (UINT8)(MovModRm & 7);
+    if (MovReg == 2) {
+      SelField = VMCS_GUEST_SS_SELECTOR; BaseField = VMCS_GUEST_SS_BASE;
+      LimitField = VMCS_GUEST_SS_LIMIT;  ArField = VMCS_GUEST_SS_ACCESS_RIGHTS;
+    } else if (MovReg == 0) {
+      SelField = VMCS_GUEST_ES_SELECTOR; BaseField = VMCS_GUEST_ES_BASE;
+      LimitField = VMCS_GUEST_ES_LIMIT;  ArField = VMCS_GUEST_ES_ACCESS_RIGHTS;
+    } else if (MovReg == 3) {
+      SelField = VMCS_GUEST_DS_SELECTOR; BaseField = VMCS_GUEST_DS_BASE;
+      LimitField = VMCS_GUEST_DS_LIMIT;  ArField = VMCS_GUEST_DS_ACCESS_RIGHTS;
+    } else if (MovReg == 4) {
+      SelField = VMCS_GUEST_FS_SELECTOR; BaseField = VMCS_GUEST_FS_BASE;
+      LimitField = VMCS_GUEST_FS_LIMIT;  ArField = VMCS_GUEST_FS_ACCESS_RIGHTS;
+    } else if (MovReg == 5) {
+      SelField = VMCS_GUEST_GS_SELECTOR; BaseField = VMCS_GUEST_GS_BASE;
+      LimitField = VMCS_GUEST_GS_LIMIT;  ArField = VMCS_GUEST_GS_ACCESS_RIGHTS;
+    } else {
+      return FALSE;                 // MOV CS is not encodable / not emulated
+    }
+    if (MovMod == 3) {
+      MovSel  = (UINTN)(X86GetGpr64 ((X86_GPR)MovRm) & 0xFFFF);
+      HaveSel = TRUE;
+    } else {
+      //
+      // Memory form: deliberately not emulated here.  The architectural
+      // instruction length is only known after decoding the full 16-bit
+      // addressing form, and guessing it would advance RIP into the middle of
+      // the next instruction.  Returning FALSE hands the #GP to the generic
+      // skip path, which uses the processor-reported instruction length.
+      //
+      return FALSE;
+    }
+    if (HaveSel) {
+      (VOID)VmxWrite (SelField, MovSel & 0xFFFF);
+      (VOID)VmxWrite (BaseField, (UINTN)((MovSel & 0xFFFF) << 4));
+      (VOID)VmxWrite (LimitField, 0xFFFF);
+      (VOID)VmxWrite (ArField, 0xF3);
+      gGuestCurrent->OrigRflags = (UINT64)Rflags | BIT1;
+      if (MovReg == 2) {
+        //
+        // MOV SS blocks interrupts and debug exceptions until the end of the
+        // next instruction (SDM Vol. 3C 26.3.1.5).  Bit 1 is legal with the
+        // ACTIVE activity state; the HLT park clears it before it writes the
+        // HLT state.
+        //
+        UINTN  MovIntr = 0;
+
+        if (VmxRead (VMCS_GUEST_INTERRUPTIBILITY, &MovIntr) == EFI_SUCCESS) {
+          (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, MovIntr | (UINTN)BIT1);
+        }
+      }
+      VmxWrite (VMCS_GUEST_RIP, Rip + 2);
+      return TRUE;
+    }
+    return FALSE;
+  }
+
+  //
   // Segment-register pops (POP ES/SS/DS, POP FS/GS): privileged at IOPL 0 in
   // VM86, so they arrive here as #GP.  They MUST still pop, because the stub's
   // stack frame accounting depends on it - the Thunk16 shim does
@@ -3838,6 +3965,41 @@ HandleVm86Privileged (
         }
 
         if (ThunkCtx->GuestVm86Mode) {
+          //
+          // Nested protected mode (PcdSse42HvThunkNestedPm): the guest's
+          // `mov cr0` is a mode switch, not the thunk's return.  The classifier
+          // decides which one, and the only transition that ends the thunk is
+          // the guest restoring the caller's own CR0 with PG=1.
+          //
+          if (FeaturePcdGet (PcdSse42HvThunkNestedPm) && ThunkCtx->ThunkGuest) {
+            VMX_THUNK_CR0_ACTION  ThunkAct;
+
+            ThunkAct = VmxThunkCr0Action ((UINT64)Value, ThunkCtx->ThunkCallerCr0,
+                                          TRUE, TRUE);
+            switch (ThunkAct) {
+            case VmxThunkCr0Vm86Stay:
+              VmxWrite (VMCS_GUEST_RIP, Rip + 3);
+              return TRUE;
+            case VmxThunkCr0ToPm:
+              if (EFI_ERROR (VmxEnterThunkPm (ThunkCpu, (UINT64)(Rip + 3),
+                                              (UINT64)Value))) {
+                VmxThunkRejectLoud (ThunkCpu, "nested PM entry failed",
+                                    (UINT64)Rip, (UINT64)Value);
+                Sse42HvPanicHalt (0xE4);
+              }
+              return TRUE;
+            case VmxThunkCr0Return:
+              VmxThunkReturnToCaller (ThunkCpu, (UINT64)(Rip + 3), (UINT64)Value);
+              return TRUE;
+            case VmxThunkCr0RejectPaging:
+            default:
+              VmxThunkRejectLoud (ThunkCpu,
+                                  "mov cr0 with PG=1 inside the thunk",
+                                  (UINT64)Rip, (UINT64)Value);
+              Sse42HvPanicHalt (0xE4);
+              return TRUE;
+            }
+          }
           if ((Value & 1) == 0) {                 // CR0.PE being cleared
             VmxWrite (VMCS_GUEST_RIP, Rip + 3);
             return TRUE;
@@ -7173,6 +7335,168 @@ VmxVm86HltPolicySelfTest (
 }
 
 /**
+  Boot KAT for the nested-protected-mode transition table
+  (PcdSse42HvThunkNestedPm).
+
+  The whole table is pure (two CR0 values and a direction), so it runs at boot
+  without a VMCS or a guest.  A regression here is either a thunk that hangs in
+  the middle of a BIOS's protected-mode handler (the DUET+CSM failure this
+  exists to fix) or, worse, a paging transition that is taken for the thunk's
+  return and restores the caller's snapshot inside the BIOS's own code.  The
+  caller refuses to launch on failure.
+
+  Cases:
+    1.  no thunk guest                       -> the caller's normal path
+    2.  VM86, PE=0                           -> retire (already real mode)
+    3.  VM86, PE=1, PG=0                     -> enter the nested PM phase
+    4.  VM86, PE=1, PG=1, == caller CR0      -> thunk return (Thunk16 epilogue)
+    5.  VM86, PE=1, PG=1, caller was unpaged -> refused
+    6.  VM86, PE=1, PG=1, other bits differ  -> refused
+    7.  PM, PE=0                             -> back to VM86
+    8.  PM, PE=1, PG=0                       -> normal CR0 update in PM
+    9.  PM, PE=1, PG=1, unpaged caller       -> the caller's own paging commit
+    10. PM, PE=1, PG=1, paged caller, differs-> refused
+    11. CD/NW-only difference, PG=1          -> still the caller's CR0 (return)
+    12. VM86 re-entry representability table (paragraph CS base + 16-bit RIP)
+
+  @retval TRUE   every case matches.
+  @retval FALSE  a case is wrong (the caller refuses to launch).
+**/
+BOOLEAN
+EFIAPI
+VmxThunkNestedPmSelfTest (
+  VOID
+  )
+{
+  UINTN  Fails = 0;
+  UINTN  Cases = 0;
+
+  //
+  // The caller's two shapes: paged long mode (PG=1) and the 32-bit unpaged
+  // excursion the PG=0 illusion exists for (PG=1 real, PG=0 as the guest sees).
+  //
+  CONST UINT64  CallerPaged   = BIT31 | BIT16 | BIT5 | BIT4 | BIT0;   // PG|WP|NE|ET|PE
+  CONST UINT64  CallerUnpaged =          BIT16 | BIT5 | BIT4 | BIT0;   // WP|NE|ET|PE
+  CONST UINT64  Vm86RealCr0   =          BIT16 | BIT5 | BIT4;          // WP|NE|ET
+
+  Cases++;
+  if (VmxThunkCr0Action (CallerPaged, CallerPaged, TRUE, FALSE) != VmxThunkCr0NotThunk) {
+    Fails++;
+  }
+
+  //
+  // In VM86: PE=0 is already true (retire); PE=1 with PG=0 is the nested-PM
+  // transition - the value SeaBIOS's transition32 writes from inside the INT 13h
+  // handler, which the old model mistook for the thunk returning.
+  //
+  Cases++;
+  if (VmxThunkCr0Action (Vm86RealCr0, CallerUnpaged, TRUE, TRUE) != VmxThunkCr0Vm86Stay) {
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (CallerUnpaged, CallerUnpaged, TRUE, TRUE) != VmxThunkCr0ToPm) {
+    Fails++;
+  }
+
+  Cases++;
+  if (VmxThunkCr0Action (CallerPaged, CallerPaged, TRUE, TRUE) != VmxThunkCr0Return) {
+    Fails++;
+  }
+  //
+  // A CD/NW difference is host-owned cache control and must not stop the return
+  // from being recognised.
+  //
+  Cases++;
+  if (VmxThunkCr0Action ((CallerPaged | CR0_CD | CR0_NW), CallerPaged, TRUE, TRUE) !=
+      VmxThunkCr0Return) {
+    Fails++;
+  }
+
+  Cases++;
+  if (VmxThunkCr0Action (BIT31 | BIT0, CallerUnpaged, TRUE, TRUE) !=
+      VmxThunkCr0RejectPaging) {
+    //
+    // A 16-bit real-mode BIOS turning paging on inside the thunk: unmodelled.
+    //
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (BIT31 | BIT16 | BIT0, CallerPaged, TRUE, TRUE) !=
+      VmxThunkCr0RejectPaging) {
+    Fails++;
+  }
+
+  Cases++;
+  if (VmxThunkCr0Action (BIT4, CallerUnpaged, FALSE, TRUE) != VmxThunkCr0ToVm86) {
+    //
+    // PE=0 from the nested PM phase: the BIOS is going back to real mode.
+    //
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (CallerUnpaged, CallerUnpaged, FALSE, TRUE) != VmxThunkCr0ToPm) {
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (CallerPaged, CallerUnpaged, FALSE, TRUE) !=
+      VmxThunkCr0EndPaging) {
+    //
+    // The unpaged caller re-enabling paging on its way back to 64-bit code is
+    // ITS transition (the normal shadow-paging commit), not the thunk's.
+    //
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkCr0Action (BIT31 | BIT0, CallerPaged, FALSE, TRUE) !=
+      VmxThunkCr0RejectPaging) {
+    Fails++;
+  }
+
+  //
+  // VM86 re-entry: a real-mode CS base is a 16-byte-aligned paragraph below
+  // 1 MiB and IP must fit in 16 bits.
+  //
+  Cases++;
+  if (!VmxThunkVm86ReentryOk (0x000F0000, 0xCFE4)) {   // SeaBIOS transition16
+    Fails++;
+  }
+  Cases++;
+  if (!VmxThunkVm86ReentryOk (0x00000000, 0x0000)) {
+    Fails++;
+  }
+  Cases++;
+  if (!VmxThunkVm86ReentryOk (0x0009F000, 0xFFFF)) {
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkVm86ReentryOk (0x0000000C, 0x1000)) {    // not a paragraph
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkVm86ReentryOk (0x00100000, 0x0000)) {    // above 1 MiB
+    Fails++;
+  }
+  Cases++;
+  if (VmxThunkVm86ReentryOk (0x000F0000, 0x10000)) {   // IP > 16 bits
+    Fails++;
+  }
+
+  if (Fails != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] KAT thunk nested PM: FAIL (%lu/%lu cases wrong) - a BIOS "
+            "that leaves real mode would be mistaken for the thunk's return\n",
+            (UINT64)Fails, (UINT64)Cases));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] KAT thunk nested PM: PASS (%lu/%lu: PE=1/PG=0 enters PM, "
+          "PE=0 returns to VM86, the caller's own CR0 ends the thunk, paging "
+          "inside the thunk is refused)\n",
+          (UINT64)Cases, (UINT64)Cases));
+  return TRUE;
+}
+
+/**
   V34 (audit 2.1): boot KAT for the AP HLT-park ownership table.
 
   Six cases, all expressible without a VMCS: a fresh firmware AP (state 0/1/2,
@@ -9909,6 +10233,19 @@ VmxTestEntryInfoMatches (
 // uses for the AP path.
 //
 
+//
+// Nested protected mode inside a firmware thunk: the POST/latch helper is used
+// by VmxEnterVm86RealMode below and defined with the rest of the nested-PM code
+// further down.
+//
+STATIC
+VOID
+VmxThunkPostOnce (
+  IN VMX_CPU_CONTEXT  *Ctx,
+  IN UINT8             Bit,
+  IN UINT8             PostCode
+  );
+
 typedef struct {
   UINT32  SelField;
   UINT32  BaseField;
@@ -10321,6 +10658,39 @@ VmxEnterVm86RealMode (
 
   Ctx->GuestVm86Mode = TRUE;
   //
+  // Nested-PM bookkeeping (PcdSse42HvThunkNestedPm).  A new thunk starts in
+  // VM86 with the caller's PG=0 illusion exactly as the caller left it, and the
+  // WHOLE thunk - VM86 and every protected-mode excursion inside it - must hand
+  // it back unchanged.  The snapshot itself (Vm86Saved*) is taken above and is
+  // not touched by any of the nested transitions.
+  //
+  Ctx->ThunkGuest             = TRUE;
+  Ctx->ThunkPm                = FALSE;
+  Ctx->ThunkSavedShadowPaging = Ctx->ShadowPaging;
+  Ctx->ThunkSavedShadowCr3    = Ctx->ShadowCr3;
+  Ctx->ThunkVm86EntryRip      = Ctx->Vm86SavedRip;
+  Ctx->ThunkVm86Entries++;
+  VmxThunkPostOnce (Ctx, BIT0, 0xD0);
+  if ((Ctx->ThunkVm86Entries <= 8) || ((Ctx->ThunkVm86Entries % 1024) == 0)) {
+    UINTN   EntryCsAr = 0;
+    UINTN   EntryCsLim = 0;
+
+    (VOID)VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &EntryCsAr);
+    (VOID)VmxRead (VMCS_GUEST_CS_LIMIT, &EntryCsLim);
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] thunk: ENTER VM86 #%lu at %04x:%04x cs.ar=0x%lx "
+            "cs.lim=0x%lx cs.base=0x%lx cr0.real=0x%lx cr0.view=0x%lx "
+            "shadowPaging=%u cr3=0x%lx efer=0x%lx - nested PM %a\n",
+            (UINT64)Ctx->ThunkVm86Entries,
+            (UINT32)((Ctx->Vm86SavedCsBase >> 4) & 0xFFFF),
+            (UINT32)(Ctx->Vm86SavedRip & 0xFFFF),
+            (UINT64)EntryCsAr, (UINT64)EntryCsLim, Ctx->Vm86SavedCsBase,
+            Ctx->Vm86SavedCr0, Ctx->Vm86SavedGuestCr0,
+            (UINT32)(Ctx->ShadowPaging ? 1 : 0), Ctx->Vm86SavedCr3,
+            Ctx->Vm86SavedEfer,
+            FeaturePcdGet (PcdSse42HvThunkNestedPm) ? "enabled" : "disabled"));
+  }
+  //
   // DEBUG_INFO, not WARN: PcdDebugPrintErrorLevel is ERROR|INFO, so a WARN
   // here never reaches the log - which is how the CR4.VME loss below stayed
   // invisible for three batches.  Two lines per thunk is affordable.
@@ -10485,6 +10855,656 @@ VmxLeaveVm86RealMode (
           "shadowPaging=%u cr3=0x%lx)\n",
           Ctx->Vm86SavedCr0, GuestCr0View, RequestedCr0, GuestCr4View,
           (UINT32)(Ctx->ShadowPaging ? 1 : 0), Ctx->Vm86SavedCr3));
+}
+
+// ===========================================================================
+// Nested 32-bit protected mode inside a firmware thunk
+// (PcdSse42HvThunkNestedPm)
+// ===========================================================================
+//
+// A real BIOS interrupt handler is not required to stay in real mode.  SeaBIOS
+// (the firmware this driver is bring-up-tested on) runs every fixed entry point
+// through romlayout.S's transition32:
+//
+//   lidt pmode_IDT_info / lgdt rombios32_gdt_48   (16-bit, real mode)
+//   mov ecx,cr0 / and ~(PG|CD|NW) / or PE / mov cr0,ecx
+//   ljmpl SEG32_MODE32_CS, (BUILD_BIOS_ADDR+1f)   -> 32-bit flat code
+//
+// then transition16 goes back:
+//
+//   ljmpw SEG32_MODE16_CS, 1f                     (16-bit, base 0xF0000)
+// 1: mov ecx,cr0 / and ~PE / mov cr0,ecx
+//   ljmpw SEG_F000, 2f                            (real mode again)
+//
+// A later AMI BIOS may do the same, or an SMI-based USB-legacy handler may
+// perform its own mode transitions.  Before this, the thunk model treated the
+// FIRST `mov cr0` with PE=1 as "the thunk is returning", restored the UEFI
+// long-mode snapshot in the middle of the BIOS's protected-mode code, and the
+// guest then executed its 32-bit flat code in the wrong context (measured on
+// DUET+CSM: Bochs `>>PANIC<< prefetch ... pAddr=0x000aaFA1`).
+//
+// The model implemented here is deliberately not SeaBIOS-specific:
+//
+//   * The thunk guest may switch between VM86 (16-bit real mode) and 32-bit
+//     protected mode with paging OFF at any point and any number of times.
+//     Every switch is MODELLED, with the guest's own GDT/IDT applied:
+//       VmxEnterThunkPm()      VM86 -> PM  (its GDT/IDT go live)
+//       VmxReenterThunkVm86()  PM   -> VM86 (its GDTR/IDTR are preserved)
+//   * The pre-thunk snapshot stays untouched for the whole thunk, so the
+//     caller's context is what the completion path restores.
+//   * Completion is the guest returning to its caller, NOT a `mov cr0`:
+//       - the thunk's own epilogue restores the CR0 value it saved at entry
+//         (EDK2 Thunk16: `mov rax,cr0` ... `mov cr0,eax`) with PG=1, or
+//       - the caller itself re-enables paging after an unpaged excursion
+//         (the architectural 32->64-bit transition the PG=0 illusion exists
+//         for).
+//     Anything else that turns paging ON inside the thunk is REFUSED with a
+//     POST code and a panic instead of being guessed at.
+//   * Every switch is counted and logged, so a board that never does this
+//     reports zero and a board that does shows the counts.
+//
+// The re-entry rule for VM86 is architectural, not a convention: real mode
+// addresses memory as paragraph<<4:offset, so a protected-mode CS:IP can only
+// be re-expressed in VM86 when CS.base is a 16-byte-aligned value below 1 MiB
+// and RIP fits in 16 bits.  Anything else stops the CPU loudly.
+//
+
+/**
+  Classify a guest `mov cr0` taken while a firmware thunk guest is running.
+
+  Pure: no VMCS access, so the boot KAT pins the whole table.
+
+  @param[in] RequestedCr0      Exactly what the guest wrote to CR0.
+  @param[in] PreThunkGuestCr0  The caller's CR0 (read shadow) at thunk entry.
+  @param[in] FromVm86          TRUE when the write came from the VM86 phase.
+  @param[in] InThunk           TRUE when a thunk guest is running.
+
+  @retval VmxThunkCr0NotThunk       no thunk guest: the caller's normal path.
+  @retval VmxThunkCr0Vm86Stay       PE=0 in VM86: the write is already true.
+  @retval VmxThunkCr0ToPm           PE=1/PG=0: the nested protected-mode phase.
+  @retval VmxThunkCr0ToVm86         PE=0 from the nested PM phase.
+  @retval VmxThunkCr0Return         PG=1 with the caller's own CR0: completion.
+  @retval VmxThunkCr0EndPaging      PG=1 after an unpaged caller: its commit.
+  @retval VmxThunkCr0RejectPaging   PG=1 and not the caller's CR0: refused.
+**/
+VMX_THUNK_CR0_ACTION
+VmxThunkCr0Action (
+  IN UINT64   RequestedCr0,
+  IN UINT64   PreThunkGuestCr0,
+  IN BOOLEAN  FromVm86,
+  IN BOOLEAN  InThunk
+  )
+{
+  BOOLEAN  ReqPe;
+  BOOLEAN  ReqPg;
+  BOOLEAN  PrePg;
+
+  if (!InThunk) {
+    return VmxThunkCr0NotThunk;
+  }
+
+  ReqPe = (BOOLEAN)((RequestedCr0 & CR0_PE) != 0);
+  ReqPg = (BOOLEAN)((RequestedCr0 & CR0_PG) != 0);
+  PrePg = (BOOLEAN)((PreThunkGuestCr0 & CR0_PG) != 0);
+
+  if (!ReqPe) {
+    //
+    // Clearing PE means "real mode".  In VM86 that is already the truth (the
+    // guest is running with PE=0 as far as it can see); in the nested PM phase
+    // it is the BIOS coming back from its 32-bit excursion.
+    //
+    return FromVm86 ? VmxThunkCr0Vm86Stay : VmxThunkCr0ToVm86;
+  }
+
+  if (!ReqPg) {
+    //
+    // PE=1 with paging off: the state this model owns.  From VM86 it enters
+    // the nested PM phase; from the PM phase it is a normal CR0 update.
+    //
+    return VmxThunkCr0ToPm;
+  }
+
+  //
+  // PG=1: paging.  The one paging transition that belongs to the thunk is the
+  // caller's own CR0 being restored: EDK2's Thunk16 reads CR0 at entry
+  // (`mov rax, cr0`), strips PE|PG, and the epilogue writes the saved value
+  // back unchanged.  CD/NW are host-owned (cache control must stay with the
+  // hypervisor) so they are compared out; every other bit must match exactly.
+  //
+  if (((RequestedCr0 ^ PreThunkGuestCr0) & ~(UINT64)(CR0_CD | CR0_NW)) == 0) {
+    return VmxThunkCr0Return;
+  }
+
+  //
+  // Not the caller's CR0.  If the caller entered the thunk UNPAGED it has to
+  // re-enable paging itself on the way back to its own (32- or 64-bit) code -
+  // that is the architectural 32->64-bit transition the PG=0 illusion exists
+  // for, and it must take the normal shadow-paging commit path.  The guest's
+  // own CR3 is installed there (ShadowCr3 was preserved across the thunk).
+  //
+  if (!FromVm86 && !PrePg) {
+    return VmxThunkCr0EndPaging;
+  }
+
+  //
+  // A BIOS handler that turns paging on inside the thunk is the one transition
+  // this model does not implement (it would need the guest's own page tables
+  // under the identity map).  Refuse it loudly rather than restore a snapshot
+  // and hope.
+  //
+  return VmxThunkCr0RejectPaging;
+}
+
+/**
+  Can a protected-mode CS:IP be re-expressed as a VM86 guest state?
+
+  Real mode forms the linear address as (CS << 4) + IP with a 64 KiB segment and
+  a 16-bit IP, so VM86 - which the CPU validates as base == selector << 4 - can
+  only represent a CS whose base is a 16-byte-aligned paragraph below 1 MiB and
+  an IP that fits in 16 bits.  This is an architectural limit, not a policy.
+
+  @param[in] CsBase  The protected-mode CS base.
+  @param[in] Rip     The protected-mode RIP to resume at.
+
+  @retval TRUE   representable in VM86.
+  @retval FALSE  must be refused (the caller stops the CPU loudly).
+**/
+BOOLEAN
+VmxThunkVm86ReentryOk (
+  IN UINT64  CsBase,
+  IN UINT64  Rip
+  )
+{
+  return (BOOLEAN)(((CsBase & 0xF) == 0) &&
+                   (CsBase < 0x100000) &&
+                   (Rip <= 0xFFFF));
+}
+
+/**
+  Emit the one-shot POST code that marks a thunk transition class.
+
+  The hardware profile runs with the serial log OFF, so the POST port is the
+  only channel that reports "the BIOS really nested" on the target board.  Each
+  class is posted once per CPU: a normal boot posts nothing new after the first
+  occurrence, and a board whose BIOS never leaves real mode never posts at all.
+**/
+STATIC
+VOID
+VmxThunkPostOnce (
+  IN VMX_CPU_CONTEXT  *Ctx,
+  IN UINT8             Bit,
+  IN UINT8             PostCode
+  )
+{
+  if ((Ctx->ThunkPostedMask & Bit) != 0) {
+    return;
+  }
+  Ctx->ThunkPostedMask |= Bit;
+  IoWrite8 (0x80, PostCode);
+}
+
+/**
+  Log a refused thunk transition and paint the panic screen (fail-closed).
+
+  Called from the two CR0 paths when the guest asks for a transition this model
+  does not implement (paging on inside the thunk, or a real-mode re-entry that
+  CS:IP cannot express).  The guest is NOT resumed: the callers return
+  ExitActionHalt / never return.
+**/
+
+STATIC
+VOID
+VmxThunkRejectLoud (
+  IN UINTN         CpuIndex,
+  IN CONST CHAR8  *Why,
+  IN UINT64        Rip,
+  IN UINT64        RequestedCr0
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+
+  Ctx->ThunkRejects++;
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] thunk: REFUSED mode transition at rip=0x%lx (%a): "
+          "cr0=0x%lx pre-thunk.cr0=0x%lx pm=%u - nested PM models PE=1/PG=0 "
+          "only; stopping instead of guessing (POST 0xE4)\n",
+          Rip, Why, RequestedCr0, Ctx->ThunkCallerCr0,
+          (UINT32)(Ctx->ThunkPm ? 1 : 0)));
+  VmxFatalSink (0xE4, (UINT32)VmxExitReasonControlRegister, 0);
+}
+
+/**
+  VM86 -> nested protected mode: the thunk guest set CR0.PE with PG=0.
+
+  The guest keeps the CS base it was running at (real mode's hidden descriptor)
+  and its own GDT/IDT, which is what makes its own far jump to a flat 32-bit
+  descriptor resolve.  Paging stays OFF for the guest: the real CR0 keeps PG=1
+  on the identity tables (CR0_FIXED0 has no Unrestricted Guest here) and the
+  read shadow reports what the guest wrote.
+
+  @param[in] CpuIndex     CPU taking the exit.
+  @param[in] RipAfterMov  Guest RIP to resume at (after the `mov cr0`).
+  @param[in] RequestedCr0 Exactly what the guest wrote to CR0.
+**/
+STATIC
+EFI_STATUS
+VmxEnterThunkPm (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  UINT64            Cr0Fixed0;
+  UINT64            Cr0Fixed1;
+  UINT64            RealCr0;
+  UINT64            PdptPhys = 0;
+  UINTN             CsBase = 0;
+  UINTN             Rsp = 0;
+  UINTN             Rflags = 0;
+  UINTN             EntryCtls = 0;
+  UINTN             Bitmap = 0;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+
+  //
+  // The transition changes the paging mode the guest runs under (VM86's 16-bit
+  // segment model -> PAE identity), which no guest CR write announced.
+  //
+  VmxFetchCacheFlushAll ();
+
+  //
+  // The descriptor tables the guest programmed in VM86 ARE its tables now.  A
+  // VM86 guest has none of its own (its vectors are the IVT), so LGDT/LIDT were
+  // recorded in the shadow instead of applied; publishing them here is what
+  // makes the guest's `ljmpl` into its own flat 32-bit code resolve.  A guest
+  // that never loaded one keeps the values the caller had (real hardware keeps
+  // GDTR/IDTR across a PE toggle), which the snapshot seeded.
+  //
+  if ((Ctx->Vm86ShadowGdtrBase != 0) || (Ctx->Vm86ShadowGdtrLimit != 0)) {
+    (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, (UINTN)Ctx->Vm86ShadowGdtrBase);
+    (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, Ctx->Vm86ShadowGdtrLimit);
+  }
+  if ((Ctx->Vm86ShadowIdtrBase != 0) || (Ctx->Vm86ShadowIdtrLimit != 0)) {
+    (VOID)VmxWrite (VMCS_GUEST_IDTR_BASE, (UINTN)Ctx->Vm86ShadowIdtrBase);
+    (VOID)VmxWrite (VMCS_GUEST_IDTR_LIMIT, Ctx->Vm86ShadowIdtrLimit);
+  }
+
+  Cr0Fixed0 = AsmReadMsr64 (0x486);
+  Cr0Fixed1 = AsmReadMsr64 (0x487);
+  RealCr0   = (RequestedCr0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
+  RealCr0  &= ~((UINT64)(CR0_CD | CR0_NW));
+
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, RealCr0)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, RequestedCr0))) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // The paging-off view.  Save the CALLER's illusion bookkeeping only once (at
+  // VM86 entry, VmxEnterVm86RealMode) and put it back on every completion path,
+  // so a thunk can never change how the caller sees its own paging.
+  //
+  if (!Ctx->ShadowPaging) {
+    Ctx->ShadowPaging = TRUE;
+    Ctx->ShadowCr3    = Ctx->Vm86SavedCr3;
+    VmxRefreshEferMsrList (Ctx);
+  }
+  if (gVmxHostBlock.Pdpt32Phys != 0) {
+    PdptPhys = gVmxHostBlock.Pdpt32Phys;
+  } else if (gVmxHostBlock.Pml4Phys != 0) {
+    VMX_HOST_OWNED_ASSERT (gVmxHostBlock.Pml4Phys, SIZE_4KB);
+    PdptPhys = *(volatile UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys & ~(UINT64)0xFFF;
+  }
+  if (PdptPhys != 0) {
+    (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)PdptPhys);
+  }
+
+  //
+  // Execution view: ring-0 16-bit code at the base the guest was already
+  // running at, and ring-0 data segments for the rest.  Real mode's hidden
+  // descriptor is base=selector<<4, limit 0xFFFF, D=0, which is exactly what
+  // this programs; the guest's own far jump then loads its flat 32-bit CS from
+  // its GDT, the way the architecture does it.
+  //
+  (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+  (VOID)VmxWrite (VMCS_GUEST_CS_BASE, CsBase);
+  (VOID)VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x009B);   // 16-bit code, DPL 0
+  (VOID)VmxWrite (VMCS_GUEST_SS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_DS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_ES_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_FS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_GS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_SS_ACCESS_RIGHTS, 0x0093);   // data RW, DPL 0
+  (VOID)VmxWrite (VMCS_GUEST_DS_ACCESS_RIGHTS, 0x0093);
+  (VOID)VmxWrite (VMCS_GUEST_ES_ACCESS_RIGHTS, 0x0093);
+  (VOID)VmxWrite (VMCS_GUEST_FS_ACCESS_RIGHTS, 0x0093);
+  (VOID)VmxWrite (VMCS_GUEST_GS_ACCESS_RIGHTS, 0x0093);
+
+  //
+  // RFLAGS.VM must go (that is what "left VM86" means) together with the VM86
+  // flag virtualisation bits; bit 1 is reserved-1.  RSP keeps the 16-bit stack
+  // the guest was using - a protected-mode caller that needs a 32-bit stack
+  // computes its own linear ESP before it switches (SeaBIOS transition32 does).
+  //
+  (VOID)VmxRead (VMCS_GUEST_RFLAGS, &Rflags);
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
+  Rflags &= ~(UINTN)(BIT17 | BIT16 | BIT19 | BIT20);      // VM, RF, VIF, VIP
+  Rflags |= BIT1;
+  (VOID)VmxWrite (VMCS_GUEST_RFLAGS, Rflags);
+  (VOID)VmxWrite (VMCS_GUEST_RSP, Rsp);
+  (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)RipAfterMov);
+  (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
+  (VOID)VmxWrite (VMCS_GUEST_PENDING_DBG_EXCEPTIONS, 0);
+  (VOID)VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+
+  if (VmxRead (VMCS_CTRL_ENTRY, &EntryCtls) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_ENTRY,
+                    (UINTN)EntryCtls & ~(UINTN)VM_ENTRY_LONG_MODE);
+  }
+  VmxSetGuestEfer (Ctx, Ctx->GuestEfer & ~(UINT64)(BIT8 | BIT10));  // LME|LMA
+  //
+  // #GP interception is a VM86-only facility: in protected mode a #GP belongs
+  // to the guest's own IDT (the BIOS installed one before switching), not to
+  // the VM86 instruction emulator.
+  //
+  if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                    (UINTN)Bitmap & ~(UINTN)EXCEPTION_BITMAP_GP);
+  }
+
+  //
+  // The dispatcher's resume tail writes Orig* back whenever no VM86 phase is
+  // active, so these must be the protected-mode values.
+  //
+  gGuestCurrent->OrigRip    = RipAfterMov;
+  gGuestCurrent->OrigRsp    = (UINT64)Rsp;
+  gGuestCurrent->OrigRflags = (UINT64)Rflags;
+
+  Ctx->GuestVm86Mode   = FALSE;
+  Ctx->ThunkPm         = TRUE;
+  Ctx->ThunkPmEntryCr0 = RequestedCr0;
+  Ctx->ThunkPmEntryRip = RipAfterMov;
+  Ctx->Vm86HltNoopCount = 0;
+  Ctx->ThunkPmEntries++;
+  VmxThunkPostOnce (Ctx, BIT1, 0xD1);
+  if ((Ctx->ThunkPmEntries <= 8) || ((Ctx->ThunkPmEntries % 1024) == 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] thunk: VM86 -> nested 32-bit PM at rip=0x%lx "
+            "(cr0=0x%lx real=0x%lx gdtr=0x%lx/0x%lx idtr=0x%lx/0x%lx, "
+            "%lu PM entries)\n",
+            RipAfterMov, RequestedCr0, RealCr0,
+            (UINT64)Ctx->Vm86ShadowGdtrBase, (UINT64)Ctx->Vm86ShadowGdtrLimit,
+            (UINT64)Ctx->Vm86ShadowIdtrBase, (UINT64)Ctx->Vm86ShadowIdtrLimit,
+            (UINT64)Ctx->ThunkPmEntries));
+  }
+  return EFI_SUCCESS;
+}
+
+/**
+  Nested protected mode -> VM86: the thunk guest cleared CR0.PE.
+
+  Re-enters VM86 at the guest's CURRENT CS:IP with no snapshot restore - the
+  pre-thunk snapshot belongs to the caller and must survive the whole thunk.  A
+  protected-mode CS:IP that real mode cannot express is refused (see
+  VmxThunkVm86ReentryOk), not approximated.
+
+  @param[in] CpuIndex     CPU taking the exit.
+  @param[in] RipAfterMov  Guest RIP to resume at (after the `mov cr0`).
+  @param[in] RequestedCr0 Exactly what the guest wrote to CR0.
+
+  @retval EFI_SUCCESS      the guest now runs in VM86 at that CS:IP.
+  @retval EFI_UNSUPPORTED  CS:IP is not representable in real mode.
+**/
+STATIC
+EFI_STATUS
+VmxReenterThunkVm86 (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx;
+  VM86_SEG_DESC     Segs[5];
+  UINT64            Cr0Fixed0;
+  UINT64            Cr0Fixed1;
+  UINT64            Cr4Fixed0;
+  UINT64            Cr4Fixed1;
+  UINT64            RealCr0;
+  UINT64            RealCr4;
+  UINT64            CurCr4 = 0;
+  UINT64            PdptPhys = 0;
+  UINTN             CsBase = 0;
+  UINTN             Rsp = 0;
+  UINTN             EntryCtls = 0;
+  UINTN             Bitmap = 0;
+  UINTN             i;
+
+  if (CpuIndex >= SSE42HV_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
+  Ctx = &gVmxContext[CpuIndex];
+
+  (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+  if (!VmxThunkVm86ReentryOk ((UINT64)CsBase, RipAfterMov)) {
+    return EFI_UNSUPPORTED;
+  }
+
+  VmxFetchCacheFlushAll ();
+
+  //
+  // Preserve the guest's protected-mode tables: real hardware keeps GDTR/IDTR
+  // across a PE toggle, and a later PM re-entry must publish exactly these.  A
+  // VM86 LIDT/LGDT overwrites the shadow, so the guest's own view stays
+  // coherent in both directions.
+  //
+  (VOID)VmxRead (VMCS_GUEST_GDTR_BASE, &Ctx->Vm86ShadowGdtrBase);
+  (VOID)VmxRead (VMCS_GUEST_GDTR_LIMIT, &Ctx->Vm86ShadowGdtrLimit);
+  (VOID)VmxRead (VMCS_GUEST_IDTR_BASE, &Ctx->Vm86ShadowIdtrBase);
+  (VOID)VmxRead (VMCS_GUEST_IDTR_LIMIT, &Ctx->Vm86ShadowIdtrLimit);
+  (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_IDTR_BASE, 0);
+  (VOID)VmxWrite (VMCS_GUEST_IDTR_LIMIT, 0xFFFF);
+
+  //
+  // Segment values.  Clearing PE makes each selector a plain paragraph again
+  // (base = selector << 4, limit 0xFFFF), exactly as the architecture does -
+  // VM entry additionally requires base == selector << 4 for all six.
+  //
+  (VOID)VmxRead (VMCS_GUEST_RSP, &Rsp);
+  {
+    UINTN  CsSel = (CsBase >> 4) & 0xFFFF;
+
+    (VOID)VmxWrite (VMCS_GUEST_CS_SELECTOR, CsSel);
+    (VOID)VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)(CsSel << 4));
+    (VOID)VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF);
+    (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x0000F3);
+  }
+  Segs[0].SelField = VMCS_GUEST_SS_SELECTOR;
+  Segs[0].BaseField = VMCS_GUEST_SS_BASE; Segs[0].LimitField = VMCS_GUEST_SS_LIMIT;
+  Segs[0].ArField = VMCS_GUEST_SS_ACCESS_RIGHTS;
+  Segs[1].SelField = VMCS_GUEST_DS_SELECTOR;
+  Segs[1].BaseField = VMCS_GUEST_DS_BASE; Segs[1].LimitField = VMCS_GUEST_DS_LIMIT;
+  Segs[1].ArField = VMCS_GUEST_DS_ACCESS_RIGHTS;
+  Segs[2].SelField = VMCS_GUEST_ES_SELECTOR;
+  Segs[2].BaseField = VMCS_GUEST_ES_BASE; Segs[2].LimitField = VMCS_GUEST_ES_LIMIT;
+  Segs[2].ArField = VMCS_GUEST_ES_ACCESS_RIGHTS;
+  Segs[3].SelField = VMCS_GUEST_FS_SELECTOR;
+  Segs[3].BaseField = VMCS_GUEST_FS_BASE; Segs[3].LimitField = VMCS_GUEST_FS_LIMIT;
+  Segs[3].ArField = VMCS_GUEST_FS_ACCESS_RIGHTS;
+  Segs[4].SelField = VMCS_GUEST_GS_SELECTOR;
+  Segs[4].BaseField = VMCS_GUEST_GS_BASE; Segs[4].LimitField = VMCS_GUEST_GS_LIMIT;
+  Segs[4].ArField = VMCS_GUEST_GS_ACCESS_RIGHTS;
+  for (i = 0; i < 5; i++) {
+    UINTN  Sel = 0;
+
+    (VOID)VmxRead (Segs[i].SelField, &Sel);
+    Sel &= 0xFFFF;
+    (VOID)VmxWrite (Segs[i].SelField, Sel);
+    (VOID)VmxWrite (Segs[i].BaseField, (UINTN)(Sel << 4));
+    (VOID)VmxWrite (Segs[i].LimitField, 0xFFFF);
+    (VOID)VmxWrite (Segs[i].ArField, 0x0000F3);
+  }
+
+  Cr0Fixed0 = AsmReadMsr64 (0x486);
+  Cr0Fixed1 = AsmReadMsr64 (0x487);
+  Cr4Fixed0 = AsmReadMsr64 (0x488);
+  Cr4Fixed1 = AsmReadMsr64 (0x489);
+  RealCr0   = (RequestedCr0 | CR0_PE | BIT31 | Cr0Fixed0) & Cr0Fixed1;
+  RealCr0  &= ~((UINT64)(CR0_CD | CR0_NW));
+  (VOID)VmxRead (VMCS_GUEST_CR4, &CurCr4);
+  RealCr4   = (CurCr4 | Cr4Fixed0 | BIT5 | BIT0) & Cr4Fixed1;   // PAE | VME
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_CR0, RealCr0)) ||
+      EFI_ERROR (VmxWrite (VMCS_CR0_READ_SHADOW, RequestedCr0)) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_CR4, RealCr4))) {
+    return EFI_DEVICE_ERROR;
+  }
+  Ctx->Vm86Vme = (BOOLEAN)((RealCr4 & BIT0) != 0);
+  if (!Ctx->Vm86Vme) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] thunk: CR4.VME lost on the VM86 re-entry - every VM86 "
+            "INT n will #GP (software vectoring fallback)\n"));
+  }
+
+  if (gVmxHostBlock.Pdpt32Phys != 0) {
+    PdptPhys = gVmxHostBlock.Pdpt32Phys;
+  } else if (gVmxHostBlock.Pml4Phys != 0) {
+    VMX_HOST_OWNED_ASSERT (gVmxHostBlock.Pml4Phys, SIZE_4KB);
+    PdptPhys = *(volatile UINT64 *)(UINTN)gVmxHostBlock.Pml4Phys & ~(UINT64)0xFFF;
+  }
+  if (PdptPhys != 0) {
+    (VOID)VmxWrite (VMCS_GUEST_CR3, (UINTN)PdptPhys);
+  }
+
+  //
+  // The caller's illusion bookkeeping comes back exactly as it was before this
+  // thunk: the VM86 phase does not need it (VM86 has real PG=1 and an IVT).
+  //
+  if (Ctx->ShadowPaging != Ctx->ThunkSavedShadowPaging) {
+    Ctx->ShadowPaging = Ctx->ThunkSavedShadowPaging;
+    VmxRefreshEferMsrList (Ctx);
+  }
+
+  if (EFI_ERROR (VmxWrite (VMCS_GUEST_RFLAGS, 0x20002)) ||        // VM=1, IF=0
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RIP, (UINTN)(RipAfterMov & 0xFFFF))) ||
+      EFI_ERROR (VmxWrite (VMCS_GUEST_RSP, (UINTN)(Rsp & 0xFFFE)))) {
+    return EFI_DEVICE_ERROR;
+  }
+  (VOID)VmxWrite (VMCS_GUEST_INTERRUPTIBILITY, 0);
+  (VOID)VmxWrite (VMCS_GUEST_PENDING_DBG_EXCEPTIONS, 0);
+  (VOID)VmxWrite (VMCS_CTRL_ENTRY_INSTR_LENGTH, 0);
+
+  if (VmxRead (VMCS_CTRL_ENTRY, &EntryCtls) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_ENTRY,
+                    (UINTN)EntryCtls & ~(UINTN)VM_ENTRY_LONG_MODE);
+  }
+  VmxSetGuestEfer (Ctx, Ctx->GuestEfer & ~(UINT64)(BIT8 | BIT10));  // LME|LMA
+  if (VmxRead (VMCS_CTRL_EXCEPTION_BITMAP, &Bitmap) == EFI_SUCCESS) {
+    (VOID)VmxWrite (VMCS_CTRL_EXCEPTION_BITMAP,
+                    (UINTN)Bitmap | (UINTN)EXCEPTION_BITMAP_GP);
+  }
+  if (EFI_ERROR (VmxWriteVm86Tr ((UINTN)gVmxHostBlock.GuestTrSelector))) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  gGuestCurrent->OrigRip    = (UINT64)(RipAfterMov & 0xFFFF);
+  gGuestCurrent->OrigRsp    = (UINT64)(Rsp & 0xFFFE);
+  gGuestCurrent->OrigRflags = 0x20002;
+
+  Ctx->GuestVm86Mode    = TRUE;
+  Ctx->ThunkPm          = FALSE;
+  Ctx->Vm86HltNoopCount = 0;
+  Ctx->ThunkVm86Returns++;
+  VmxThunkPostOnce (Ctx, BIT2, 0xD2);
+  if ((Ctx->ThunkVm86Returns <= 8) || ((Ctx->ThunkVm86Returns % 1024) == 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] thunk: nested 32-bit PM -> VM86 at %04x:%04x "
+            "(cr0=0x%lx, %lu VM86 returns)\n",
+            (UINT32)(CsBase >> 4), (UINT32)(RipAfterMov & 0xFFFF),
+            RequestedCr0, (UINT64)Ctx->ThunkVm86Returns));
+  }
+  return EFI_SUCCESS;
+}
+
+/**
+  Thunk completion: the guest restored the caller's CR0 with PG=1.
+
+  Restores the pre-thunk snapshot exactly (VmxLeaveVm86RealMode), publishes the
+  GDT/IDT the thunk installed (its far jump back to the caller resolves through
+  them), puts the caller's shadow-paging bookkeeping back and resumes in
+  compatibility mode at the instruction after the `mov cr0` - whose far jump
+  loads the caller's own CS.
+
+  @param[in] CpuIndex     CPU taking the exit.
+  @param[in] RipAfterMov  Guest RIP to resume at.
+  @param[in] RequestedCr0 The CR0 the guest wrote (the caller's own value).
+**/
+STATIC
+VOID
+VmxThunkReturnToCaller (
+  IN UINTN   CpuIndex,
+  IN UINT64  RipAfterMov,
+  IN UINT64  RequestedCr0
+  )
+{
+  VMX_CPU_CONTEXT  *Ctx = &gVmxContext[CpuIndex];
+
+  VmxLeaveVm86RealMode (CpuIndex, RequestedCr0);
+
+  //
+  // The next instruction is the thunk epilogue's far jump back to the caller's
+  // CS (EDK2 Thunk16: `jmp <saved cs>:<linear>`, or the IA32 variant's `retf`).
+  // It runs in compatibility mode with a 16-bit CS, so make CS one - the
+  // snapshot's CS may be a 64-bit descriptor - and publish the thunk's GDT: the
+  // far jump resolves its selector through it.
+  //
+  (VOID)VmxWrite (VMCS_GUEST_CS_BASE, (UINTN)Ctx->Vm86SavedCsBase);
+  (VOID)VmxWrite (VMCS_GUEST_CS_LIMIT, 0xFFFF);
+  (VOID)VmxWrite (VMCS_GUEST_CS_ACCESS_RIGHTS, 0x009B);
+  if (Ctx->Vm86ShadowGdtrLimit != 0) {
+    (VOID)VmxWrite (VMCS_GUEST_GDTR_BASE, (UINTN)Ctx->Vm86ShadowGdtrBase);
+    (VOID)VmxWrite (VMCS_GUEST_GDTR_LIMIT, Ctx->Vm86ShadowGdtrLimit);
+  }
+  //
+  // The deferred tables must not outlive the thunk: a later SGDT/SIDT has to
+  // report the caller's own tables, and the next VM86 entry re-seeds the shadow
+  // from the live GDTR/IDTR in VmxSnapshotLongMode.
+  //
+  Ctx->Vm86ShadowGdtrBase  = 0;
+  Ctx->Vm86ShadowGdtrLimit = 0;
+  Ctx->Vm86ShadowIdtrBase  = 0;
+  Ctx->Vm86ShadowIdtrLimit = 0;
+
+  gGuestCurrent->OrigRip    = RipAfterMov;
+  gGuestCurrent->OrigRsp    = Ctx->Vm86SavedRsp;
+  gGuestCurrent->OrigRflags = Ctx->Vm86SavedRflags;
+  (VOID)VmxWrite (VMCS_GUEST_RIP, (UINTN)gGuestCurrent->OrigRip);
+  (VOID)VmxWrite (VMCS_GUEST_RSP, (UINTN)gGuestCurrent->OrigRsp);
+  (VOID)VmxWrite (VMCS_GUEST_RFLAGS, (UINTN)gGuestCurrent->OrigRflags);
+
+  //
+  // The caller's PG=0 illusion comes back exactly as it was: a thunk must not
+  // change whether (or on which CR3) the caller believes paging is off.
+  //
+  Ctx->ShadowPaging = Ctx->ThunkSavedShadowPaging;
+  Ctx->ShadowCr3    = Ctx->ThunkSavedShadowCr3;
+  VmxRefreshEferMsrList (Ctx);
+
+  Ctx->GuestVm86Mode = FALSE;
+  Ctx->ThunkPm       = FALSE;
+  Ctx->ThunkGuest    = FALSE;
+  Ctx->ThunkReturnCount++;
+  VmxThunkPostOnce (Ctx, BIT3, 0xD3);
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] thunk: RETURN to caller at rip=0x%lx (cr0=0x%lx, "
+          "%lu thunk returns, %lu PM entries, %lu VM86 returns)\n",
+          RipAfterMov, RequestedCr0, (UINT64)Ctx->ThunkReturnCount,
+          (UINT64)Ctx->ThunkPmEntries, (UINT64)Ctx->ThunkVm86Returns));
 }
 
 //
@@ -10919,6 +11939,69 @@ HandleCrAccess (
         UINT64  HostOwned0 = CR0_CD | CR0_NW;
 
       NewCr0 = X86GetGpr64 ((X86_GPR)SrcReg);
+      //
+      // Nested protected mode inside a firmware thunk
+      // (PcdSse42HvThunkNestedPm): while the thunk guest is in its protected
+      // mode phase every CR0 write is a mode switch or the caller's paging
+      // transition, not an ordinary guest write.  VM86 is not reachable from
+      // here (a VM86 `mov cr0` is a #GP handled by HandleVm86Privileged).
+      //
+      if (FeaturePcdGet (PcdSse42HvThunkNestedPm) &&
+          gVmxContext[VmxExitCpuIndex ()].ThunkGuest) {
+        VMX_CPU_CONTEXT      *ThunkCtx = &gVmxContext[VmxExitCpuIndex ()];
+        VMX_THUNK_CR0_ACTION  ThunkAct;
+        UINTN                 ThunkInsnLen = 0;
+        UINT64                ThunkRip;
+
+        if (VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &ThunkInsnLen) != EFI_SUCCESS ||
+            ThunkInsnLen == 0 || ThunkInsnLen > 15) {
+          ThunkInsnLen = 3;
+        }
+        ThunkRip = gGuestCurrent->OrigRip + ThunkInsnLen;
+        ThunkAct = VmxThunkCr0Action (NewCr0, ThunkCtx->ThunkCallerCr0,
+                                      FALSE, TRUE);
+        switch (ThunkAct) {
+        case VmxThunkCr0ToVm86:
+          if (EFI_ERROR (VmxReenterThunkVm86 (VmxExitCpuIndex (), ThunkRip,
+                                              NewCr0))) {
+            VmxThunkRejectLoud (VmxExitCpuIndex (),
+                                "mov cr0 PE=0 at a CS:IP real mode cannot "
+                                "represent", gGuestCurrent->OrigRip, NewCr0);
+            return ExitActionHalt;
+          }
+          return ExitActionResume;
+        case VmxThunkCr0Return:
+          VmxThunkReturnToCaller (VmxExitCpuIndex (), ThunkRip, NewCr0);
+          return ExitActionResume;
+        case VmxThunkCr0EndPaging:
+          //
+          // The caller (unpaged when it entered the thunk) is re-enabling
+          // paging for itself: the thunk is over, and the normal PG=1 commit
+          // below installs the caller's own deferred CR3.
+          //
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] thunk: caller resumed paging at rip=0x%lx "
+                  "(cr0=0x%lx, %lu PM entries, %lu VM86 returns) - thunk "
+                  "complete, normal paging commit\n",
+                  ThunkRip, NewCr0, (UINT64)ThunkCtx->ThunkPmEntries,
+                  (UINT64)ThunkCtx->ThunkVm86Returns));
+          ThunkCtx->ThunkGuest       = FALSE;
+          ThunkCtx->ThunkPm          = FALSE;
+          ThunkCtx->ThunkReturnCount++;
+          break;
+        case VmxThunkCr0ToPm:
+          //
+          // PE=1/PG=0 in the PM phase: an ordinary CR0 update that keeps the
+          // paging-off view.  Fall through to the normal merge below.
+          //
+          break;
+        default:
+          VmxThunkRejectLoud (VmxExitCpuIndex (),
+                              "mov cr0 with PG=1 inside the thunk",
+                              gGuestCurrent->OrigRip, NewCr0);
+          return ExitActionHalt;
+        }
+      }
       if (VmxRead (VMCS_CR0_READ_SHADOW, &OldShadow0) != EFI_SUCCESS) {
         return ExitActionHalt;
       }
@@ -11033,6 +12116,13 @@ HandleCrAccess (
           if (ThunkCpu >= SSE42HV_MAX_VCPU) {
             return ExitActionHalt;
           }
+          //
+          // Nested-PM bookkeeping: the caller's CR0 is what the shadow held
+          // BEFORE this write.  It is what the thunk's entry code saved and what
+          // its epilogue will write back, so it is the value the completion test
+          // compares against (see ThunkCallerCr0 in Internal.h).
+          //
+          gVmxContext[ThunkCpu].ThunkCallerCr0 = PrevShadow0;
           if (EFI_ERROR (VmxEnterVm86RealMode (ThunkCpu))) {
             DEBUG ((DEBUG_ERROR,
                     "[Sse42Hv] thunk: VM86 entry failed - halting\n"));
@@ -11162,6 +12252,22 @@ HandleCrAccess (
         UINTN  LmswQual = 0;
         if (VmxRead (VMCS_EXIT_QUALIFICATION, &LmswQual) == EFI_SUCCESS) {
           Shadow0 = (Shadow0 & ~(UINT64)0xF) | ((LmswQual >> 16) & 0xF);
+        }
+        //
+        // Nested PM inside a firmware thunk: LMSW can clear CR0.PE, and this
+        // path has no VM86 transition (it just masks PE back on through
+        // CR0_FIXED0, i.e. it would silently ignore the guest's real-mode
+        // request).  Refuse it instead: a BIOS that leaves protected mode with
+        // LMSW is a transition this model does not implement.
+        //
+        if (FeaturePcdGet (PcdSse42HvThunkNestedPm) &&
+            (VmxExitCpuIndex () < SSE42HV_MAX_VCPU) &&
+            gVmxContext[VmxExitCpuIndex ()].ThunkGuest &&
+            (Shadow0 & CR0_PE) == 0) {
+          VmxThunkRejectLoud (VmxExitCpuIndex (),
+                              "LMSW cleared CR0.PE inside the thunk",
+                              gGuestCurrent->OrigRip, Shadow0);
+          return ExitActionHalt;
         }
       }
     VmxWrite (VMCS_CR0_READ_SHADOW, Shadow0);
@@ -14516,6 +15622,8 @@ STATIC RIP_PROGRESS_REC  mRipProgress[SSE42HV_MAX_VCPU];
 STATIC UINTN             mRipProgressChecks;
 STATIC UINTN             mRipProgressStalls;
 
+
+
 STATIC
 BOOLEAN
 VmxRipMustAdvance (
@@ -14829,6 +15937,33 @@ VmxExitDispatch (
 #if SSE42HV_AP_TRACE
   VmxApTraceRecord (Basic, Guest);
 #endif
+
+  //
+  // Nested-PM bring-up trace (PcdSse42HvThunkNestedPm): the first exits taken
+  // while the thunk guest is in its protected-mode phase, with the RIP/CS the
+  // guest will resume at.  This is what shows whether the BIOS's own far jump
+  // into its flat 32-bit code resolved where it meant to.  Bounded hard (64 per
+  // boot): a normal thunk takes a handful of exits here, and a wrong GDT/CS
+  // shows up as an immediate run of exits at a nonsense RIP.
+  //
+  if (FeaturePcdGet (PcdSse42HvThunkNestedPm) &&
+      (VmxGetCurrentCpuIndex () < SSE42HV_MAX_VCPU) &&
+      gVmxContext[VmxGetCurrentCpuIndex ()].ThunkPm &&
+      (mThunkPmExitTrace < 64)) {
+    UINTN  TrCsBase = 0;
+    UINTN  TrRip    = 0;
+    UINTN  TrCsAr   = 0;
+
+    mThunkPmExitTrace++;
+    (VOID)VmxRead (VMCS_GUEST_CS_BASE, &TrCsBase);
+    (VOID)VmxRead (VMCS_GUEST_RIP, &TrRip);
+    (VOID)VmxRead (VMCS_GUEST_CS_ACCESS_RIGHTS, &TrCsAr);
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] THUNKPM exit #%lu reason=%u rip=0x%lx cs.base=0x%lx "
+            "cs.ar=0x%lx\n",
+            (UINT64)mThunkPmExitTrace, (UINT32)Basic, (UINT64)TrRip,
+            (UINT64)TrCsBase, (UINT64)TrCsAr));
+  }
   if (!VMX_BENCH_SKIPPED (VMX_BENCH_SKIP_FLIGHT)) {
     VmxFlightRecord (VmxExitCpuIndex (), Basic, Guest);
     VmxFlightProbe (VmxExitCpuIndex (), Basic, Guest, SlotIdx);
