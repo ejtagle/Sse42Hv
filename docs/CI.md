@@ -13,6 +13,32 @@ The short version:
 > compiles, and the driver boots in the emulator.  It does not mean the
 > driver works on the board, that S3 works, or that any OS boots.**
 
+## Current status (2026-12-06)
+
+These are real runs on the hosted runners, not a design description:
+
+| gate | runner | status | evidence |
+|---|---|---|---|
+| `verify` | `ubuntu-latest` | **green** | patch series, manifest, KAT registration, SPDX, whitespace all pass in ~15 s |
+| `build` | `windows-2022` | **green** | all five profiles compiled warning-free; `Sse42HvDxe_{prod,lin,diag,x2,s3test}.efi` + `SHA256SUMS` uploaded (~3 min warm) |
+| `rig` | `windows-2022` | **red - infrastructure, not the driver** | Bochs builds and uploads; OVMF compiles and links `Sse42HvDxe`; the firmware generation then dies in the host tool `GenFfs` |
+
+The `rig` failure is precise: `windows-2022` ships **VS2022 14.44**, while
+this project pins **VS2019 14.29**.  EDK II BaseTools built by VS2022 include
+a 32-bit `GenFfs.exe` that crashes with `0xC0000005` while generating a
+module FFS (`S3Resume2Pei`, `ReportStatusCodeRouterPei` were observed); the
+same build with the pinned VS2019 is the one the project has always used.
+Building the host tools 64-bit instead is not a drop-in fix because
+`VfrCompile`'s Pccts/antlr is not 64-bit clean.  The workflow is therefore
+complete and stops *before* booting anything; the boot/assert steps have not
+executed in CI yet and no CI result is claimed for them.  A runner with the
+pinned VS2019 (or a fixed `GenFfs`) is the remaining prerequisite.
+
+This status note exists so a red `rig` check cannot be misread as "the driver
+failed" and a green `verify`/`build` cannot be misread as "the driver was
+booted".  When the rig turns green, this section must be updated with the
+actual KAT total observed.
+
 ## The three workflows
 
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |

@@ -497,9 +497,14 @@ booted OS (below).
 CI (`docs/CI.md`) runs three gates on every push: repository invariants, the
 five-profile build, and an emulated OVMF/Bochs boot of the driver.  Those are
 *emulated* results of the same kind as the table below, not board validation.
-The CI rig does not test S3, a real OS or any hardware, and it does not change
-any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green
-check as a hardware result.
+At the time of writing `verify` and `build` are green in real runs; the `rig`
+gate is implemented but blocked while *building* the firmware by a
+`windows-2022` host-toolchain defect (VS2022-built 32-bit `GenFfs` crashes;
+the project pins VS2019), so **no CI boot result is claimed yet** -
+[`docs/CI.md`](docs/CI.md) records the exact failure.  The CI rig does not
+test S3, a real OS or any hardware, and it does not change any row in this
+section; see [`docs/CI.md`](docs/CI.md) before reading a green check as a
+hardware result.
 
 ### Verified
 
@@ -680,10 +685,12 @@ The KAT is the reason a regression in the emulator becomes a boot failure rather
 than silent data corruption in the guest.
 
 The same three gates run in CI: `verify.yml` (repository invariants, no build),
-`build.yml` (the five profiles, warning-free) and `rig.yml` (the driver booted
-inside OVMF under Bochs, with the KAT total and the deferred-launch handoff
-asserted).  [`docs/CI.md`](docs/CI.md) states exactly what those checks do and
-do not prove; they are emulated evidence, never hardware validation.
+`build.yml` (the five profiles, warning-free) and `rig.yml` (the driver built
+into OVMF and booted under Bochs, with the KAT total and the deferred-launch
+handoff asserted).  [`docs/CI.md`](docs/CI.md) states exactly what those checks
+do and do not prove, and its "Current status" section records which of them
+have actually run green; they are emulated evidence, never hardware
+validation.
 
 ## 11. Licence and credits
 
