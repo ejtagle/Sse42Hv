@@ -127,7 +127,12 @@ jobs:
         run: |
           set -euo pipefail
           BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+             || ! git rev-parse --verify -q "$BASE^{commit}" >/dev/null; then
+            # A new branch has no "before", and a force-push names a commit
+            # the runner did not fetch.  Fall back to the master merge-base:
+            # still a meaningful range, and never a fatal "bad object".
+            echo "base '$BASE' is not available (new branch or force-push); using origin/master merge-base"
             git fetch -q --no-tags origin master
             BASE="$(git merge-base origin/master HEAD)"
           fi
