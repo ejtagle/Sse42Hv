@@ -232,7 +232,30 @@ are committed in `hw/blobs/clover/`.
 | `linux-6.10.14` | 4 files, `arch/` only | Linux source fragment for the lifeboat UKI; not a complete kernel tree |
 | `snap_audit`, `src_v02510`, `tests`, `_y`, `tools_extra` | <15 MB total | small scratch/audit/test trees; not imported |
 
-### 3.4 Workspace-root scratch that was not imported
+### 3.4 Tree digests
+
+For the large source trees that stay out of git, the digest is a SHA256 over
+the sorted file list: for every file, feed `relpath\0size\0file_sha256\n` into
+one outer SHA256 (paths use `/`, sizes are decimal bytes). Directories are not
+listed; file contents and names determine the digest. Excluded from every
+digest: `.git`, `Build`, `Conf`, `obj-release`, `__pycache__`; Bochs also
+excludes `*.log`. This makes the digest a hash of the *source* tree, not of a
+particular build output.
+
+| tree | files hashed | bytes hashed | tree SHA256 |
+|---|---|---|---|
+| `work/duet/edk2-201808` (tag + our 6 patches) | 15,449 | 196,458,285 | `dea212591dd47853c31830996d098bc0cf3792c03d02de3ae76c40f3d35a3547` |
+| `work/duet/bochs_usb` (source without `obj-release`) | 1,271 | 33,117,690 | `3829210770e3998ec04091c03c6903c4e642111d665194eaeaceb6f50cca8d89` |
+| `clover_src` | 267 | 18,431,547 | `cf567e41671e7f5f88bd838c0c510ee2118ecbcb913eb13ed060b679e0dd283e` |
+| `clover_new` | 18,097 | 522,148,781 | `2bb1db3e74c923c4aeff7778e62bb5e56c27750f0413e095600c8c0cee4dc349` |
+| `clover_master` | 5,786 | 73,113,497 | `3c39780a50cdc406d32715366416719dfda0130b797487811bb4c61eedaf08e5` |
+
+`cloverbuild` (256 MB, generated from the Clover trees + `edk2/`) and `edkenv`
+(1.8 GB, EDK2 build environment) are intentionally **not** digested: they are
+build outputs / replaceable environments, not sources. Their size and role are
+recorded above.
+
+### 3.5 Workspace-root scratch that was not imported
 
 `build_nf.log` (20 MB), `com2_st.*.out` (serial logs), `lb_u.bin` (34.7 MB
 lifeboat container), `DxeMain.c`/`Msr.c`/`S3Resume.c`/`VmxExit.c` copies,
