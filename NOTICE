@@ -95,9 +95,17 @@ machine does and are part of the same honesty requirement.
   virtualized, and in the x2APIC profile type-0 entries become type-9
   (`MadtX2Apic.c`).
 * **Legacy BIOS thunks.**  Real-mode INT 10h/13h/RTC calls from the firmware
-  boot path are run as VM86 guests under the hypervisor
-  (`VmxExit.c`, `Sipi.c`).  This affects how the machine reaches the OS
-  loader, not what the OS sees afterwards.
+  boot path are handled in one of two modes, selected by the launch point
+  (`PcdSse42HvLaunchAtEntry`, `Sse42HvDxe.dsc`):
+  * With the shipped default `PcdSse42HvLaunchAtEntry=FALSE`, the BSP stays in
+    **VMX root** through the firmware boot and these thunks execute **natively,
+    with no hypervisor interception**.  VM86 is not involved until the deferred
+    launch at `ExitBootServices` (`DxeMain.c`, `Sse42HvDxe.dsc`).
+  * With the opt-in `PcdSse42HvLaunchAtEntry=TRUE`, `VMLAUNCH` happens at
+    driver entry, and post-launch firmware thunks are run as **VM86 guests**
+    under the hypervisor (`VmxExit.c`, `Sipi.c`).
+  Either way this affects how the machine reaches the OS loader, not what the
+  OS sees afterwards.
 
 
 4. What a distributor must say

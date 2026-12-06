@@ -222,13 +222,14 @@
   #
   # Multi-vCPU S3 TEST ARM (separate from PcdSse42HvS3Enable above, which is
   # deliberately NOT repurposed): a platform with more than one vCPU arms S3
-  # only when this is TRUE.  FALSE here is the shipped default - a 2-vCPU
-  # resume has been measured to lose the AP (the BSP comes back and prints
-  # WAKE-OK while CPU1 triple faults), so a multi-core machine must not sleep
-  # by accident: the driver refuses the arm, removes \_S3 and drops the SLP_EN
+  # only when this is TRUE.  FALSE here is the shipped default: a multi-core
+  # machine must not sleep into an unvalidated real-hardware resume by
+  # accident, so the driver refuses the arm, removes \_S3 and drops the SLP_EN
   # write instead.  Rig builds set this TRUE so the Clover 2-CPU S3 cycle keeps
-  # running where we can run it.  Real-hardware multi-vCPU resume is
-  # UNVALIDATED either way - docs/S3_REAL_HARDWARE_UNVALIDATED.md (H-2).
+  # running where we can run it (the V45 fix made that cycle green: "CPU1 is
+  # up" + WAKE-OK, docs/V45_S3_WAKE_AP_AND_X2APIC.md §1.6).  Real-hardware
+  # multi-vCPU resume is UNVALIDATED either way -
+  # docs/S3_REAL_HARDWARE_UNVALIDATED.md (H-2).
   # Never ship a build with this TRUE.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|FALSE

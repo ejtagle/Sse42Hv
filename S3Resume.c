@@ -3059,12 +3059,12 @@ S3ResumePrepare (
   // armed at all" switch, this one only decides whether the arm may happen on a
   // platform with more than one vCPU.
   //
-  // Why the split: a 2-vCPU resume has been measured to LOSE the APs.  The BSP
-  // comes back, the wake chain runs and the guest prints "S3INIT: WAKE-OK",
-  // but CPU1 is re-launched into a context that triple faults, so the guest
-  // reports "CPU1 failed to report alive state" and continues on one CPU - a
-  // multi-core machine that silently comes back as a single-core one.  A
-  // shipped build must not arm that by accident, so with the PCD FALSE the arm
+  // Why the split: a 2-vCPU resume is a test-only configuration.  Until V45 it
+  // was measured to LOSE the APs (the BSP came back and printed
+  // "S3INIT: WAKE-OK" while CPU1 was re-launched into a context that triple
+  // faulted); that defect is fixed (docs/V45_S3_WAKE_AP_AND_X2APIC.md §1.6) and
+  // the 2-CPU rig is green, but real-hardware multi-vCPU S3 remains unvalidated.
+  // A shipped build must not arm it by accident, so with the PCD FALSE the arm
   // is refused HERE: S3Armed stays FALSE, Sse42HvAcpiApplyS3Policy removes
   // \_S3 and HandleIoInstruction drops an S3-typed SLP_EN write.  Refusing is
   // the fail-closed answer: the machine keeps running on every CPU.

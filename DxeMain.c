@@ -4753,8 +4753,9 @@ Sse42HvDxeEntry (
 }
 
 /**
-  BSP launch: entry-time (PcdSse42HvLaunchAtEntry=TRUE, default) or deferred to
-  gBS->ExitBootServices (FALSE), as required by the one-shot state.  Called from
+  BSP launch: entry-time (PcdSse42HvLaunchAtEntry=TRUE) or deferred to
+  gBS->ExitBootServices (FALSE, the shipped default), as required by the one-shot
+  state.  Called from
   the driver entry point, the gBS->ExitBootServices wrapper, or the EBS
   notification fallback.  One-shot: a second ExitBootServices call (the winload
   map-key retry) re-enters the firmware implementation only.

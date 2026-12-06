@@ -3,9 +3,16 @@
 Written to survive context compaction. If you are resuming, read this first,
 then `git log --oneline -5` in `work/Sse42HvDxe`.
 
-> **2026-12-01 - S3 on real hardware is UNPROVEN.**  `PcdSse42HvS3Enable` remains
-> TRUE, but only the **1-CPU Bochs rig** cycle is verified (`S3 ARMED`,
-> `S3INIT: WAKE-OK`).  A 2-vCPU suspend on a part whose `IA32_VMX_MISC` bit 8 is 0
+> **2026-12-01 - S3 on real hardware is UNPROVEN.**  *(Corrected 2026-12-06:
+> the shipped DSC/DEC default is `PcdSse42HvS3Enable = FALSE`
+> (`Sse42HvDxe.dsc:220`); the S3 rig and hardware-profile builds set it TRUE at
+> build time.  The 2-vCPU AP loss recorded here was fixed in V45
+> (`docs/V45_S3_WAKE_AP_AND_X2APIC.md` §1.6): the 2-CPU `S3TestArm` rig reports
+> `CPU1 is up` + `WAKE-OK`.  Real-hardware S3 is still unproven and the bit-8=0
+> HLT-park path is still unvalidated.)*
+>
+> The **Bochs rigs** verify the cycle (`S3 ARMED`, `S3INIT: WAKE-OK`; `CPU1 is
+> up` on the 2-CPU arm).  A 2-vCPU suspend on a part whose `IA32_VMX_MISC` bit 8 is 0
 > is **unvalidated** (capability, not a part name - the audit reads a real
 > Wolfdale as 0x403C0, bit 8 SET: see S3_REAL_HARDWARE_UNVALIDATED.md): the APs may park and never be
 > re-launched, leaving the OS waiting forever.  Do not describe real-hardware S3

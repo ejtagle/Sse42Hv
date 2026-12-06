@@ -24,14 +24,15 @@
 
   VmxHostPrepare() does three things at driver entry:
 
-    1. Allocates a runtime-surviving block (EfiRuntimeServicesCode for
-       the relocated image copy + EfiRuntimeServicesData for the per-CPU
-       VMX state arena).  Both types survive ExitBootServices: the OS
-       sees them, marks them as runtime/driver memory, and never
-       reclaims them.
+    1. Allocates a runtime-surviving block as EfiReservedMemoryType for the
+       relocated image copy, and a second EfiReservedMemoryType block for the
+       per-CPU VMX state arena.  Reserved memory survives ExitBootServices and
+       is reported to the OS as reserved, so it is never handed out: runtime
+       memory is reported as usable RAM by a loader's e820 conversion and
+       would be recycled (see the allocation comment in VmxHostPrepare).
 
     2. memcpy's the entire loaded PE/COFF image (code + data + BSS)
-       into the EfiRuntimeServicesCode region.
+       into the EfiReservedMemoryType region.
 
     3. Walks the PE/COFF base-relocation directory and applies
        delta = (new base - original base) to every absolute address
@@ -56,20 +57,22 @@
   copied into the relocated image after initialization.  This remains
   a snapshot-based design and every newly added mutable global must be
   audited; the authoritative runtime-state architecture is not yet a
-  shared EfiRuntimeServicesData block.
+  shared reserved-memory block.
 
   END-TO-END VERIFICATION
   -----------------------
 
-  This code is correct by construction (PE/COFF relocation is a
-  well-specified, deterministic transform), but it has NOT been
-  end-to-end exercised through a real ExitBootServices transition
-  in this session.  The verification requires a working Bochs+OVMF
-  test platform actually booting an OS (not just the UEFI shell) -
-  the OS must reclaim boot-services memory so the difference
-  between original and relocated HOST_RIP is observable.  That
-  verification is a separate task; this file is the code that
-  would be verified.
+  PE/COFF relocation is a well-specified, deterministic transform.  The
+  transition has been exercised end to end on the Bochs rigs since the
+  deferred launch landed: the OS loader calls ExitBootServices, the deferred
+  launch runs from the gBS wrapper, the guest continues with HOST_RIP in the
+  relocated copy, and the driver logs
+  `VmxHost: ExitBootServices seen - exit path runs from relocated image at ...`.
+  The WinPE 25H2 rig reaches the shell prompt in that configuration and its
+  COM2 summary says `why=ebs` (docs/V56_AUDIT_FIXES.md §6; the deferred-launch
+  probe log is hw/docs/out/Sse42Hv_DUET_csm_ebs_probe.txt).  What is still
+  unverified is real hardware: no result here is from real silicon
+  (README §8).
 
   Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
@@ -131,7 +134,7 @@ STATIC UINTN                 mRelocatedImageSize   = 0;
 BOOLEAN                      mExitBootServicesSeen = FALSE;
 
 // Per-CPU VMX-state arena (VMXON regions, VMCSes, MSR/I-O bitmaps, host
-// stacks).  Allocated here in EfiRuntimeServicesData so the OS leaves
+// stacks).  Allocated here as EfiReservedMemoryType so the OS leaves
 // it alone after ExitBootServices.  Vmx.c's VmxAllocateVmxonRegion /
 // VmxAllocateVmcs / VmxSetupVmcsHost sub-allocate from this arena via
 // VmxHostAllocAlignedRuntimePages().
@@ -141,8 +144,8 @@ STATIC UINTN                 mHostArenaNextOff      = 0;
 STATIC volatile UINT32       mHostArenaLock         = 0;
 
 // Public host-block descriptor.  Populated by VmxHostPrepare; consumed
-// by S3Resume.c's VmxSetupVmcsParkGuest.  All fields point at
-// EfiRuntimeServicesData so they survive S3 suspend + resume.
+// by S3Resume.c's VmxSetupVmcsParkGuest.  All fields point into the
+// EfiReservedMemoryType arena so they survive S3 suspend + resume.
 VMX_HOST_BLOCK  gVmxHostBlock;
 
 //
@@ -932,8 +935,9 @@ VmxHostCopyOf (
 //
 // Sub-allocate 4 KiB-aligned pages from the per-CPU runtime arena.
 // Returns NULL on exhaustion (treated as fatal by callers, same as
-// AllocateAlignedPages).  Memory type is EfiRuntimeServicesData, so
-// the allocation survives ExitBootServices.
+// AllocateAlignedPages).  The arena is EfiReservedMemoryType (see
+// VmxHostPrepare), so the allocation survives ExitBootServices and is
+// never recycled by the OS.
 //
 // We keep this allocator deliberately simple - bump-pointer, no free
 // - because every allocation is per-CPU and lives for the lifetime

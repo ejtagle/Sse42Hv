@@ -114,8 +114,8 @@ gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicScreen
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset
   #
-  # Launch point: TRUE (default) = driver entry, FALSE = ExitBootServices.
-  # See Sse42HvDxe.dec / DxeMain.c's deferred-launch comment.
+  # Launch point: FALSE (default) = ExitBootServices, TRUE = driver entry.
+  # The DEC/DSC set FALSE; see Sse42HvDxe.dec / DxeMain.c's launch-point comment.
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry
   gSse42HvTokenSpaceGuid.PcdSse42HvThunkNestedPm

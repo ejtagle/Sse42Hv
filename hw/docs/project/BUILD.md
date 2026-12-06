@@ -66,8 +66,10 @@ wrappers in `BaseTools/BinWrappers/WindowsLike` expand `%PYTHON_COMMAND%` and
 ## 4. Deploy
 
 Copy `out/Sse42HvDxe_DEBUG.efi` to `EFI/CLOVER/drivers/UEFI/` on the ESP.
-Use RELEASE once the first boots are clean. `PcdSse42HvDeferVmxonToExitBootServices`
-is `TRUE` in the DSC, which is required for CloverEFI.
+Use RELEASE once the first boots are clean. `PcdSse42HvLaunchAtEntry` is `FALSE`
+in the DSC: the BSP stays in VMX root through the firmware boot and the launch
+is deferred to the OS loader's `ExitBootServices`, which is what the CloverEFI
+and DUET images use (`Sse42HvDxe.dsc`, `DxeMain.c`).
 
 ## 5. Defects the real build found (all fixed)
 
@@ -98,9 +100,9 @@ On a normal machine, skip `EDK_NO_MP` and use `edksetup.bat` + `build` as usual.
 
 | PCD | Value | Why |
 |---|---|---|
-| `PcdSse42HvDeferVmxonToExitBootServices` | `TRUE` | CloverEFI ordering; required |
-| `PcdSse42HvS3Enable` | `FALSE` | S3 path unproven |
-| `PcdSse42HvVerbose` | `TRUE` (DEC default) | keep for first boots |
+| `PcdSse42HvLaunchAtEntry` | `FALSE` | deferred launch at `ExitBootServices` (the shipped default) |
+| `PcdSse42HvS3Enable` | `FALSE` | S3 path unproven (the S3/hardware profile builds set it TRUE) |
+| `PcdSse42HvVerbose` | `FALSE` (DSC override; the DEC declares `TRUE`) | shipped value; diagnostic builds set it TRUE |
 | `PcdSse42HvHaltOnUnhandledExit` | `FALSE` | decision D4 |
 
 ## 8. First-boot checklist
