@@ -13,15 +13,15 @@ silicon actually is.
 
 `Sse42HvDxe` is a single X64 UEFI driver (`Sse42HvDxe.inf`, module type
 `DXE_DRIVER`, entry point `Sse42HvDxeEntry`).  It enters VMX root before the
-operating system loader starts, holds the firmware there, and launches the
-operating system as a VMX guest on hardware that has no EPT, no VPID and no
-Unrestricted Guest; it intercepts the `#UD` exceptions the real CPU raises for
-instructions it does not implement, emulates those instructions, and synthesizes
-the CPUID leaves and MSRs the guest expects.  The result is a guest-visible CPU
-with POPCNT, SSE4.2, XSAVE/OSXSAVE and (on parts that lack it) SSE4.1, while the
-host is a 2008-era Core 2.  The driver hides VT-x from the guest, sets the
-hypervisor-present bit, and identifies itself as `Sse42HvDxe` (`Cpuid.c`,
-`Internal.h`).
+operating system loader starts, keeps the booting CPU there through the firmware
+boot, and launches the operating system as a VMX guest on hardware that has no
+EPT, no VPID and no Unrestricted Guest; it intercepts the `#UD` exceptions the
+real CPU raises for instructions it does not implement, emulates those
+instructions, and synthesizes the CPUID leaves and MSRs the guest expects.  The
+result is a guest-visible CPU with POPCNT, SSE4.2, XSAVE/OSXSAVE and (on parts
+that lack it) SSE4.1, while the host is a 2008-era Core 2.  The driver hides
+VT-x from the guest, sets the hypervisor-present bit, and identifies itself as
+`Sse42HvDxe` (`Cpuid.c`, `Internal.h`).
 
 ## 2. Why it exists
 
@@ -114,15 +114,15 @@ no IOMMU; the measured result is a `0x5C` bugcheck (`Sse42HvDxe.dec`).
 ### ACPI interception and S3
 
 The FADT is parsed at driver entry and the PM1a_CNT port is placed in the I/O
-bitmap, so a sleep write traps.  With S3 disarmed the driver removes `\_S3` from
-the DSDT/SSDTs and drops the SLP_EN write; with S3 armed it registers a PI S3
-boot-script dispatch entry that points at `S3VmxReArm` in the relocated image,
-re-enables VMX and re-launches the boot-script executor before the wake vector,
-and parks the APs in a stub below 1 MiB.  On firmware without the PI S3 stack it
-takes over the FACS wake vector instead (`PcdSse42HvS3WakeChain`)
-(`AcpiSleep.c`, `S3Resume.c`).  *Why:* an OS that resumes on bare metal will
-execute emulated instructions on hardware that raises `#UD` for them; resume has
-to happen under VMX or not at all.
+bitmap, so a sleep write traps.  With S3 disarmed (`PcdSse42HvS3Enable=FALSE`,
+the committed DSC default) the driver removes `\_S3` from the DSDT/SSDTs and
+drops the SLP_EN write; with S3 armed it registers a PI S3 boot-script dispatch
+entry that points at `S3VmxReArm` in the relocated image, re-enables VMX and
+re-launches the boot-script executor before the wake vector, and parks the APs
+in a stub below 1 MiB.  On firmware without the PI S3 stack it takes over the FACS wake
+vector instead (`PcdSse42HvS3WakeChain`) (`AcpiSleep.c`, `S3Resume.c`).  *Why:*
+an OS that resumes on bare metal will execute emulated instructions on hardware
+that raises `#UD` for them; resume has to happen under VMX or not at all.
 
 ### MADT rewriting
 
@@ -178,11 +178,12 @@ than booting a guest on an emulator whose answers stopped matching the oracle.
 Every fatal route paints an 80x25 text screen directly into the VGA text buffer
 at `0xB8000`, with the failing path, POST code, CPU, VMCS/shadow RIP, CR0/CR3/
 CR4/EFER, the last exit reasons and the last boot milestone, then freezes; the
-platform reset is a PCD (default off).  On the hardware profile a driver-entry
-banner and seven milestone lines are written the same way before the OS loader
-starts (`Sse42HvPanic.c`, `DxeMain.c`).  *Why:* the target board has no serial
-port, so a photograph of the screen is the only evidence a failure there can
-produce.
+paint is gated by `PcdSse42HvPanicScreen` (TRUE) and the platform reset by
+`PcdSse42HvPanicReset` (FALSE), so a fault leaves the evidence on screen.  On the
+hardware profile a driver-entry banner and seven milestone lines are written the
+same way before the OS loader starts (`Sse42HvPanic.c`, `DxeMain.c`).  *Why:* the
+target board has no serial port, so a photograph of the screen is the only
+evidence a failure there can produce.
 
 ## 4. How it works
 
@@ -198,15 +199,16 @@ After `VMLAUNCH` the machine has two worlds:
 * **VMX non-root** runs the guest: the APs from driver entry, then — after the
   launch — the OS loader and the kernel.  Guest `#UD`, CPUID, RDMSR/WRMSR, CR
   accesses, I/O port accesses and the INIT/SIPI delivery exits switch to root;
-  the dispatcher either handles the exit or re-injects the exception, then
-  executes `VMRESUME`.
+  the dispatcher handles the exit (for an exit form it does not implement, it
+  advances the guest RIP and counts it; `PcdSse42HvHaltOnUnhandledExit=TRUE`
+  makes that fatal instead), then executes `VMRESUME`.
 
 The exit set is deliberately small: `#UD` is the primary intercept, CPUID exits
 unconditionally, and the MSR and I/O bitmaps, CR3 load/store exiting, the
 CR0/CR4 guest/host masks and the INIT/SIPI exits provide the rest.  NMI exiting,
 HLT/MWAIT exiting and the preemption timer are optional — the gate reads the VMX
 capability MSRs, refuses only when a required control is missing, and otherwise
-degrades or disables the dependent diagnostic (`docs/CPU_COMPATIBILITY.md`).
+degrades or disables the dependent diagnostic (`hw/docs/project/CPU_COMPATIBILITY.md`).
 
 ### 4.2 No EPT: guest-physical equals host-physical
 
@@ -350,7 +352,7 @@ hardware XSAVE/XCR0, hardware SSE4.2/POPCNT (their absence is the point),
 AES-NI, PCLMULQDQ, MOVBE, RDRAND/RDSEED, and an IOMMU/VT-d.  NMI exiting,
 HLT/MWAIT exiting and the VMX preemption timer are optional: the driver reads
 their allowed-1 bits and degrades or disables the dependent diagnostic
-(`docs/CPU_COMPATIBILITY.md`).
+(`hw/docs/project/CPU_COMPATIBILITY.md`).
 
 ### Chipset, board, RAM and firmware notes
 
@@ -394,6 +396,11 @@ MSRs read on the actual part.
 | Atom Bonnell (`6/0x1C`) and other non-VT-x family-6 parts | no | — | — | — | nothing — refused (no VT-x) |
 | NetBurst (`0xF/<= 6`): Prescott-2M, Cedar Mill, Presler, Pentium D 9xx | S-Spec dependent; Pentium D 8xx has none | no | no | no | same set as 65 nm Core 2, but no hardware has run it |
 
+The gate decodes family/model, not marketing names; the repository names Merom,
+Conroe, Kentsfield, Penryn and Wolfdale.  Other Core 2 SKUs in the same
+family/model ranges fall under the same rule but are not individually named or
+tested here.
+
 **What is tested.**  The only CPU model any rig executes is Bochs
 `core2_penryn_t9600` — family 6, model `0x17`, stepping `0xA`, with SSE4.1 and
 without SSE4.2/POPCNT/XSAVE.  The decode and classification of Merom
@@ -401,7 +408,7 @@ without SSE4.2/POPCNT/XSAVE.  The decode and classification of Merom
 (`0x00000F43`), Presler (`0x00000F62`) and Northwood (`0x00000F29`), the
 family-`0x10` rejection and the `0x24`/`0x25` boundary are exercised by the
 `CPU_GATE_CORE2`, `CPU_GATE_NETBURST` and `CPU_GATE_BOUNDARIES` KATs on every
-boot (`EmulatorKAT.c`, `docs/CPU_COMPATIBILITY.md`).
+boot (`EmulatorKAT.c`, `hw/docs/project/CPU_COMPATIBILITY.md`).
 
 **What is expected, not tested.**  Execution on any 65 nm Core 2: the SSE4.1
 emulator is exercised by the KAT vectors on every boot, but no rig guest ever
@@ -472,8 +479,9 @@ silicon.**  The one real board has run images, but not to a booted OS (below).
 | Forced panic (`PcdSse42HvPanicTest=1`) | the panic screen paints and the machine freezes with no reset |
 
 The `171/0` figure is the last recorded full-battery `[KAT] === Summary: 171
-passed, 0 failed ===` from the `fin`/`v57` runs; the harness prints its own
-total and the source is not a fixed count (`EmulatorKAT.c`).
+passed, 0 failed ===` from the `fin`/`v57` runs.  The harness prints its own
+total; the pass count includes table-driven vectors, so it is not a compile-time
+constant (`EmulatorKAT.c`).
 
 ### Not verified
 
@@ -482,13 +490,14 @@ total and the source is not a fixed count (`EmulatorKAT.c`).
   diagnostic `\BOOT` stub has printed its line on the board; the v57c production
   image printed Clover's `7` and reset.  No photo of the driver-entry banner,
   the milestone block or the panic screen from the board is recorded here, and
-  no OS has booted on it.
-* **S3 on real silicon.**  Every `WAKE-OK` result is from a Bochs rig.  The
-  board has never been suspended under the driver.
+  no OS boot on the board is recorded.
+* **S3 on real silicon.**  Every `WAKE-OK` result is from a Bochs rig.  No S3
+  cycle on the board is recorded.
 * **A full Windows 11 25H2 installation.**  The furthest Windows result is the
   25H2 kernel in WinPE reaching its command prompt, on the OVMF rig.
 * **65 nm Core 2 execution** (the SSE4.1 `#UD` path end to end) and **NetBurst**
-  (any execution at all).  Both are code-complete and KAT-covered only.
+  (any execution at all).  Both are implemented and KAT-covered; neither has
+  run as a guest.
 * **The USB boot path with entry-time launch under Bochs.**  It dies inside
   Bochs's SMM/RSM VMX-restore path, not in driver code; the same driver and
   image pass with an ATA boot disk (`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`
