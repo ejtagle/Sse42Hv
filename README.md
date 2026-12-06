@@ -1,6 +1,6 @@
 # Sse42HvDxe
 
-[![Ko-fi](https://shields.io)](https://ko-fi.com/ejtagle)
+[![Ko-fi]([https://shields.io](https://img.shields.io/badge/Ko--fi-Support%20me-FF5E5B?logo=ko-fi&logoColor=white))](https://ko-fi.com/ejtagle)
 
 A hypervisor that runs as a UEFI DXE driver on first-generation Intel VT-x
 hardware and uses virtualization to present a CPU that looks newer than the
