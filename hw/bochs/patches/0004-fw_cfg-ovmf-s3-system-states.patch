@@ -1,0 +1,21 @@
+diff --git a/bochs/iodev/fw_cfg.cc b/bochs/iodev/fw_cfg.cc
+index 54d9b3a1e..0b5bd9f62 100644
+--- a/bochs/iodev/fw_cfg.cc
++++ b/bochs/iodev/fw_cfg.cc
+@@ -725,6 +725,16 @@ void bx_fw_cfg_c::generate_acpi_tables(void)
+   add_file("etc/acpi/rsdp", rsdp_copy, rsdp_size);
+   add_file("etc/table-loader", loader_copy, loader_size);
+ 
++  //
++  // OVMF reads "etc/system-states" (6 bytes) and enables ACPI S3 support when
++  // byte[3] has BIT7 set (see OvmfPkg/Library/QemuFwCfgS3Lib).  Without this
++  // item the firmware builds without S3 and the guest never offers suspend.
++  //
++  Bit8u* system_states = new Bit8u[6];
++  memset(system_states, 0, 6);
++  system_states[3] = 0x80;          // S3 supported
++  add_file("etc/system-states", system_states, 6);
++
+   BX_INFO(("fw_cfg: added ACPI tables (%u bytes), RSDP (%u bytes), loader (%u bytes)",
+            tables_size, rsdp_size, loader_size));
+ }

@@ -1,0 +1,17 @@
+diff --git a/bochs/cpu/vmx.cc b/bochs/cpu/vmx.cc
+index 333d2c007..90986e812 100644
+--- a/bochs/cpu/vmx.cc
++++ b/bochs/cpu/vmx.cc
+@@ -433,6 +433,12 @@ void BX_CPU_C::VMabort(VMX_vmabort_code error_code)
+ 
+ Bit32u BX_CPU_C::VMXReadRevisionID(bx_phy_address pAddr)
+ {
++  // VMXReadRevisionID DEBUG: compare the VMCS-access read against a plain read
++  {
++    Bit32u v_vmcs  = read_physical_dword(pAddr, MEMTYPE(BX_CPU_THIS_PTR vmcs_memtype), BX_VMCS_ACCESS);
++    Bit32u v_plain = read_physical_dword(pAddr, MEMTYPE(BX_CPU_THIS_PTR vmcs_memtype), BX_ACCESS_REASON_NOT_SPECIFIED);
++    BX_ERROR(("VMXReadRevisionID DEBUG: pAddr=0x" FMT_PHY_ADDRX " vmcs=0x%x plain=0x%x", pAddr, v_vmcs, v_plain));
++  }
+   unsigned revision_id_field_offset = BX_CPU_THIS_PTR vmcs_map->vmcs_field_offset(VMCS_REVISION_ID_FIELD_ENCODING);
+   if(revision_id_field_offset >= VMX_VMCS_AREA_SIZE)
+     BX_PANIC(("Can't access VMCS_REVISION_ID encoding, offset=0x%x", revision_id_field_offset));

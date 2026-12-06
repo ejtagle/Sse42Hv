@@ -1,0 +1,77 @@
+diff --git a/bochs/cpu/init.cc b/bochs/cpu/init.cc
+index 450a5df69..3645467bf 100644
+--- a/bochs/cpu/init.cc
++++ b/bochs/cpu/init.cc
+@@ -46,6 +46,9 @@
+ 
+ #include "msr.h"
+ 
++// Sse42Hv test rig: ACPI S3 firmware waking vector (see siminterface.h).
++Bit32u bx_s3_wake_vector = 0;
++
+ #include <stdlib.h>
+ 
+ unsigned BX_CPU_C::maxphyaddr = BX_PHY_ADDRESS_WIDTH;
+@@ -1028,6 +1031,30 @@ void BX_CPU_C::reset(unsigned source)
+ 
+   flushICaches();
+ 
++  //
++  // Sse42Hv test rig: ACPI S3 resume.  A real chipset restarts the CPU at the
++  // firmware waking vector from the FACS (real mode, CS = vector >> 4,
++  // IP = vector & 0xF), not at the reset vector.  Without this the guest does a
++  // cold boot instead of an S3 resume and the firmware's S3 path never runs.
++  //
++  if (bx_s3_wake_vector != 0) {
++    Bit32u wv = bx_s3_wake_vector;
++    bx_s3_wake_vector = 0;
++    BX_INFO(("cpu reset: S3 resume, waking vector 0x%08x", wv));
++    BX_CPU_THIS_PTR prev_rip = RIP = (wv & 0x0F);
++    parse_selector((Bit16u)(wv >> 4),
++            &BX_CPU_THIS_PTR sregs[BX_SEG_REG_CS].selector);
++    BX_CPU_THIS_PTR sregs[BX_SEG_REG_CS].cache.u.segment.base = wv & 0xFFFF0;
++    BX_CPU_THIS_PTR sregs[BX_SEG_REG_CS].cache.u.segment.limit_scaled = 0xFFFF;
++    BX_CPU_THIS_PTR sregs[BX_SEG_REG_CS].cache.u.segment.g   = 0;
++    BX_CPU_THIS_PTR sregs[BX_SEG_REG_CS].cache.u.segment.d_b = 0;
++#if BX_SUPPORT_X86_64
++    BX_CPU_THIS_PTR sregs[BX_SEG_REG_CS].cache.u.segment.l   = 0;
++#endif
++    BX_CPU_THIS_PTR sregs[BX_SEG_REG_CS].cache.u.segment.avl = 0;
++    flushICaches();
++  }
++
+   /* DS (Data Segment) and descriptor cache */
+   parse_selector(0x0000,
+           &BX_CPU_THIS_PTR sregs[BX_SEG_REG_DS].selector);
+diff --git a/bochs/gui/siminterface.h b/bochs/gui/siminterface.h
+index 9e25975e3..244c9af52 100644
+--- a/bochs/gui/siminterface.h
++++ b/bochs/gui/siminterface.h
+@@ -828,5 +828,9 @@ typedef struct BOCHSAPI {
+ 
+ BOCHSAPI extern bx_startup_flags_t bx_startup_flags;
+ BOCHSAPI extern bool bx_user_quit;
++// Sse42Hv test rig: ACPI S3 firmware waking vector (0 = behave like a cold
++// reset).  The guest reports it through I/O port 0x4FA..0x4FD; the CPU reset
++// path starts execution there in real mode, which is what an S3 resume needs.
++BOCHSAPI extern Bit32u bx_s3_wake_vector;
+ 
+ #endif
+diff --git a/bochs/iodev/acpi.cc b/bochs/iodev/acpi.cc
+index afc8fa2f1..1a4f781f2 100644
+--- a/bochs/iodev/acpi.cc
++++ b/bochs/iodev/acpi.cc
+@@ -493,6 +493,13 @@ void bx_acpi_ctrl_c::write(Bit32u address, Bit32u value, unsigned io_len)
+                 break;
+               case 1:
+                 BX_INFO(("ACPI control: suspend to ram"));
++                if (bx_s3_wake_vector != 0) {
++                  BX_INFO(("ACPI: S3 resume will start at firmware waking "
++                           "vector 0x%08x", bx_s3_wake_vector));
++                } else {
++                  BX_INFO(("ACPI: no firmware waking vector reported - S3 "
++                           "behaves as a cold reset"));
++                }
+                 BX_ACPI_THIS s.pmsts |= (RSM_STS | PWRBTN_STS);
+                 DEV_cmos_set_reg(0xF, 0xFE);
+                 bx_pc_system.Reset(BX_RESET_HARDWARE);

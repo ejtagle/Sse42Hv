@@ -1,0 +1,704 @@
+diff --git a/bochs/iodev/keyboard.cc b/bochs/iodev/keyboard.cc
+index ce3e821e1..d08a8f247 100644
+--- a/bochs/iodev/keyboard.cc
++++ b/bochs/iodev/keyboard.cc
+@@ -53,6 +53,629 @@
+ #include "keyboard.h"
+ #include "scancodes.h"
+ 
++#include "cpu/cpu.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++// ---------------------------------------------------------------------------
++// Sse42Hv test rig: remote control of the emulated screen and keyboard.
++// Enabled by environment variables, so no bochsrc change is needed:
++//   BX_VGA_DUMP=<path>    write the 80x25 text screen there when it changes
++//   BX_KEYINJECT=<path>   bytes appended to this file are typed into the guest
++//   BX_LOG_RING=<path>    drain the guest's debug-log ring every 20 ms tick
++//                         and append the payload bytes to <path>.  The guest
++//                         announces the ring's physical address itself on the
++//                         announce ports (0x4E0..0x4EC); a legacy
++//                         "<hex phys>,<hex size>,<path>" form is still
++//                         accepted as a fixed pre-announcement.  The guest
++//                         side is Sse42HvSerialLib/Sse42HvDebugTransport.h;
++//                         the layout is duplicated below and must stay in sync.
++// ---------------------------------------------------------------------------
++#pragma pack(push, 1)
++struct bx_log_ring_header {
++  Bit32u magic;
++  Bit32u version;
++  Bit32u header_size;
++  Bit32u data_size;
++  Bit32u flags;
++  Bit32u max_record;
++  Bit64u head;
++  Bit64u tail;
++  Bit32u dropped;
++  Bit32u dropped_bytes;
++  Bit32u lock;
++  Bit32u sequence;
++  Bit64u committed;
++  Bit32u last_drop_len;
++  Bit32u generation;    // bumped by the guest on every Arm; reset detection
++};
++struct bx_log_ring_record {
++  Bit32u total_len;
++  Bit32u payload_len;
++  Bit32u sequence;
++  Bit32u commit;
++};
++#pragma pack(pop)
++
++#define BX_LOG_RING_MAGIC        0x53524C47u  // "SRLG"
++#define BX_LOG_RING_VERSION      1u
++#define BX_LOG_RING_HEADER_SIZE  0x1000u
++#define BX_LOG_RING_COMMIT_MSG   0x544D4D43u  // "CMMT"
++#define BX_LOG_RING_COMMIT_WRAP  0x50415257u  // "WRAP"
++#define BX_LOG_RING_PAYLOAD_WRAP 0xFFFFFFFFu
++
++static Bit32u      remote_timer_handle = 0;
++static const char *remote_vga_path = NULL;
++static const char *remote_key_path = NULL;
++static Bit8u       remote_last_text[4000];
++static long        remote_key_offset = 0;
++static const char *remote_rgb_path = NULL;
++static Bit32u      remote_rgb_w = 0, remote_rgb_h = 0, remote_rgb_bpp = 0, remote_rgb_lfb = 0;
++static Bit8u      *remote_rgb_buf = NULL;
++static int         remote_rgb_ticks = 0;
++static const char *remote_trace_path = NULL;
++static int         remote_trace_ticks = 0;
++static const char *remote_memdump = NULL;
++static const char *remote_loadfile = NULL;
++static int         remote_loadfile_done = 0;
++static int         remote_loadfile_ticks = 0;
++static int         remote_memdump_done = 0;
++static int         remote_memdump_ticks = 0;
++
++// --- memory log ring (BX_LOG_RING) -----------------------------------------
++static const char *remote_ring_env = NULL;
++static const char *remote_ring_path = NULL;
++static FILE       *remote_ring_fp = NULL;
++static Bit64u      remote_ring_base = 0;
++static Bit64u      remote_ring_size = 0;
++static Bit64u      remote_ring_tail = 0;        // our consumer cursor (bytes)
++static Bit32u      remote_ring_dropped_seen = 0;
++static Bit32u      remote_ring_dropped_bytes_seen = 0;
++static Bit32u      remote_ring_pending_ticks = 0;
++static Bit32u      remote_ring_generation = 0;
++static int         remote_ring_had_valid = 0;
++static Bit8u       remote_ring_scratch[4096];
++
++//
++// One-time announcement from the guest (Sse42HvSerialLib/Sse42HvDebugRing.c):
++//   0x4E0..0x4E7 base (LSB first), 0x4E8..0x4EB size, 0x4EC commit 0x52.
++// The driver reserves the block itself (the fixed PCD address is not reliably
++// free: on the Clover rig 0x3FF00000 is outside the usable memory map), so the
++// host must learn the real address instead of being told a constant.
++//
++static Bit64u remote_ring_ann_base = 0;
++static Bit32u remote_ring_ann_size = 0;
++
++static void remote_ring_io_write(void *ptr, Bit32u addr, Bit32u value, unsigned io_len)
++{
++  if ((addr >= 0x4E0) && (addr <= 0x4E7)) {
++    int shift = (int)(addr - 0x4E0) * 8;
++    remote_ring_ann_base = (remote_ring_ann_base & ~(((Bit64u)0xFF) << shift)) |
++                           (((Bit64u)(value & 0xFF)) << shift);
++    return;
++  }
++  if ((addr >= 0x4E8) && (addr <= 0x4EB)) {
++    int shift = (int)(addr - 0x4E8) * 8;
++    remote_ring_ann_size = (remote_ring_ann_size & ~(0xFFu << shift)) |
++                           (((Bit32u)(value & 0xFF)) << shift);
++    return;
++  }
++  if (addr == 0x4EC) {
++    Bit64u base = remote_ring_ann_base;
++    Bit32u size = remote_ring_ann_size;
++    Bit32u data;
++    if ((value & 0xFF) != 0x52) {
++      return;
++    }
++    if (base == 0 || (base & 0xFFF) != 0 || size < (BX_LOG_RING_HEADER_SIZE + 1024) ||
++        size > (16u * 1024u * 1024u)) {
++      fprintf(stderr, "bx log ring: ignoring invalid announcement base=0x%llx size=0x%x\n",
++              (unsigned long long)base, (unsigned)size);
++      return;
++    }
++    data = size - BX_LOG_RING_HEADER_SIZE;
++    if ((data & (data - 1)) != 0) {
++      fprintf(stderr, "bx log ring: ignoring announcement with non-power-of-two data area\n");
++      return;
++    }
++    if ((remote_ring_base == base) && (remote_ring_size == size)) {
++      return;   // same ring re-announced after an S3 resume: keep the cursor
++    }
++    if (remote_ring_base != 0) {
++      fprintf(stderr, "bx log ring: guest moved the ring 0x%llx -> 0x%llx\n",
++              (unsigned long long)remote_ring_base, (unsigned long long)base);
++      if (remote_ring_fp != NULL) {
++        fprintf(remote_ring_fp, "\n[bx ring: guest moved the ring to 0x%llx, restarting the cursor]\n",
++                (unsigned long long)base);
++        fflush(remote_ring_fp);
++      }
++    }
++    remote_ring_base = base;
++    remote_ring_size = size;
++    remote_ring_tail = 0;
++    remote_ring_dropped_seen = 0;
++    remote_ring_dropped_bytes_seen = 0;
++    remote_ring_pending_ticks = 0;
++    remote_ring_generation = 0;
++    fprintf(stderr, "bx log ring: guest announced base=0x%llx size=0x%llx\n",
++            (unsigned long long)base, (unsigned long long)size);
++  }
++}
++
++//
++// The guest publishes one message per record with the commit word written
++// last; a reader never consumes a record whose commit magic it has not seen.
++// If a writer dies mid-record the record is skipped after ~1 s (50 ticks) and
++// the skip is written to the output, so a crash never silently stops the log.
++//
++static void remote_ring_drain(void)
++{
++  struct bx_log_ring_header h;
++  Bit64u tail, head;
++  Bit32u data_off, data_size, guard;
++
++  if (remote_ring_fp == NULL || remote_ring_size == 0) {
++    return;
++  }
++
++  DEV_MEM_READ_PHYSICAL((bx_phy_address)remote_ring_base, sizeof(h), (Bit8u *)&h);
++  if ((h.magic != BX_LOG_RING_MAGIC) || (h.version != BX_LOG_RING_VERSION) ||
++      (h.header_size != BX_LOG_RING_HEADER_SIZE) || (h.data_size < 1024) ||
++      ((h.data_size & (h.data_size - 1)) != 0) || ((h.flags & 1) == 0) ||
++      (remote_ring_base + BX_LOG_RING_HEADER_SIZE + h.data_size > remote_ring_base + remote_ring_size)) {
++    if (remote_ring_had_valid) {
++      // The header was ours and then stopped being ours: the guest zeroed or
++      // moved it.  Say so once; the generation branch will pick the new ring
++      // up on the next tick.
++      fprintf(remote_ring_fp, "\n[bx ring: header became invalid (magic=0x%08x flags=0x%x); waiting for re-arm]\n",
++              (unsigned)h.magic, (unsigned)h.flags);
++      fflush(remote_ring_fp);
++      remote_ring_had_valid = 0;
++    }
++    return;
++  }
++  remote_ring_had_valid = 1;
++
++  data_off  = BX_LOG_RING_HEADER_SIZE;
++  data_size = h.data_size;
++  head      = h.head;
++  tail      = remote_ring_tail;
++
++  //
++  // A guest re-arm/reboot bumps the generation.  The ring may then be zeroed
++  // at any moment, so the ONLY safe response is to restart the consumer
++  // cursor at the new generation's origin - otherwise the fresh ring looks
++  // like a corrupt record at the old cursor.
++  //
++  if (h.generation != remote_ring_generation) {
++    if (remote_ring_generation != 0) {
++      fprintf(remote_ring_fp,
++              "\n[bx ring: guest re-armed the ring (generation %u -> %u); previous generation's "
++              "unread bytes discarded, draining the new log]\n",
++              (unsigned)remote_ring_generation, (unsigned)h.generation);
++      fflush(remote_ring_fp);
++    }
++    remote_ring_generation = h.generation;
++    remote_ring_tail = 0;
++    remote_ring_dropped_seen = 0;
++    remote_ring_dropped_bytes_seen = 0;
++    remote_ring_pending_ticks = 0;
++    tail = 0;
++  }
++
++  if (h.dropped != remote_ring_dropped_seen) {
++    Bit32u msg_delta = h.dropped - remote_ring_dropped_seen;
++    Bit32u byte_delta = h.dropped_bytes - remote_ring_dropped_bytes_seen;
++    fprintf(remote_ring_fp, "\n[bx ring: DROPPED %u messages / %u bytes - guest ring overflow]\n",
++            (unsigned)msg_delta, (unsigned)byte_delta);
++    fflush(remote_ring_fp);
++    remote_ring_dropped_seen = h.dropped;
++    remote_ring_dropped_bytes_seen = h.dropped_bytes;
++  }
++
++  if (head < tail) {
++    // Consumer ahead of producer: impossible with a correct producer, but a
++    // defensive resync keeps the log running (and says so) instead of
++    // wedging the ring.  The producer's free-space check would otherwise
++    // underflow and drop every later message.
++    fprintf(remote_ring_fp,
++            "\n[bx ring: consumer cursor 0x%llx is ahead of head 0x%llx; resynchronising to head]\n",
++            (unsigned long long)tail, (unsigned long long)head);
++    fflush(remote_ring_fp);
++    tail = head;
++    remote_ring_tail = tail;
++    DEV_MEM_WRITE_PHYSICAL((bx_phy_address)(remote_ring_base + 0x20), 8, (Bit8u *)&tail);
++    return;
++  }
++
++  guard = 0;
++  while ((tail < head) && (guard++ < 8192)) {
++    struct bx_log_ring_record r;
++    Bit32u off = (Bit32u)(tail & (data_size - 1));
++
++    if ((data_size - off) < sizeof(r)) {
++      // Tail padding at the end of the data area with no explicit marker.
++      tail += (data_size - off);
++      continue;
++    }
++
++    DEV_MEM_READ_PHYSICAL((bx_phy_address)(remote_ring_base + data_off + off), sizeof(r), (Bit8u *)&r);
++
++    if ((r.commit == BX_LOG_RING_COMMIT_WRAP) && (r.payload_len == BX_LOG_RING_PAYLOAD_WRAP)) {
++      if ((r.total_len < sizeof(r)) || (r.total_len > data_size) || ((r.total_len & 3) != 0)) {
++        fprintf(remote_ring_fp, "\n[bx ring: corrupt WRAP marker at 0x%llx, %llu bytes lost]\n",
++                (unsigned long long)tail, (unsigned long long)(head - tail));
++        fflush(remote_ring_fp);
++        tail = head;
++        break;
++      }
++      if ((tail + r.total_len) > head) {
++        break;   // reservation not fully visible in this snapshot
++      }
++      tail += r.total_len;
++      continue;
++    }
++
++    if (r.commit != BX_LOG_RING_COMMIT_MSG) {
++      // Partially written record: do not consume it yet.  A live writer needs
++      // microseconds; after ~1 s the writer is gone (crash) and the message is
++      // unrecoverable - skip it by its length and record the gap.
++      remote_ring_pending_ticks++;
++      if (remote_ring_pending_ticks < 50) {
++        break;
++      }
++      if ((r.total_len >= sizeof(r)) && (r.total_len <= data_size) && ((r.total_len & 3) == 0)) {
++        fprintf(remote_ring_fp, "\n[bx ring: skipped %u uncommitted bytes at 0x%llx (writer died mid-record)]\n",
++                (unsigned)r.total_len, (unsigned long long)tail);
++        fflush(remote_ring_fp);
++        tail += r.total_len;
++        remote_ring_pending_ticks = 0;
++        continue;
++      }
++      fprintf(remote_ring_fp, "\n[bx ring: unresynchronisable record at 0x%llx, %llu bytes lost]\n",
++              (unsigned long long)tail, (unsigned long long)(head - tail));
++      fflush(remote_ring_fp);
++      tail = head;
++      remote_ring_pending_ticks = 0;
++      break;
++    }
++
++    if ((r.total_len < sizeof(r)) || (r.total_len > data_size) || ((r.total_len & 3) != 0) ||
++        (r.payload_len > (r.total_len - sizeof(r))) ||
++        (r.payload_len > sizeof(remote_ring_scratch)) ||
++        ((data_size - off - sizeof(r)) < r.payload_len)) {
++      fprintf(remote_ring_fp, "\n[bx ring: bad record at 0x%llx (len=%u payload=%u), %llu bytes lost]\n",
++              (unsigned long long)tail, (unsigned)r.total_len, (unsigned)r.payload_len,
++              (unsigned long long)(head - tail));
++      fflush(remote_ring_fp);
++      tail = head;
++      break;
++    }
++
++    if ((tail + r.total_len) > head) {
++      // The record's commit is visible but the reservation is not inside the
++      // head snapshot we are draining (a torn read across two ticks):
++      // leave it for the next tick rather than advancing the cursor.
++      break;
++    }
++
++    if (r.payload_len != 0) {
++      DEV_MEM_READ_PHYSICAL((bx_phy_address)(remote_ring_base + data_off + off + sizeof(r)),
++                            r.payload_len, remote_ring_scratch);
++      fwrite(remote_ring_scratch, 1, r.payload_len, remote_ring_fp);
++    }
++
++    tail += r.total_len;
++    remote_ring_pending_ticks = 0;
++  }
++
++  remote_ring_tail = tail;
++  fflush(remote_ring_fp);
++
++  //
++  // Publish our consumer cursor back to the guest so its free-space check is
++  // accurate.  The guest never writes Tail; a torn 8-byte store is impossible
++  // on the emulated bus and the guest only reads it as a lower bound anyway.
++  //
++  DEV_MEM_WRITE_PHYSICAL((bx_phy_address)(remote_ring_base + 0x20), 8, (Bit8u *)&tail);
++}
++
++static int remote_ring_init(void)
++{
++  const char *env = getenv("BX_LOG_RING");
++  const char *path;
++  unsigned long long base = 0, size = 0;
++  char *end = NULL;
++
++  if (env == NULL) {
++    return 0;
++  }
++
++  //
++  // Two forms:
++  //   BX_LOG_RING=<path>                    wait for the guest's announcement
++  //   BX_LOG_RING=0x<base>,0x<size>[,<path>]  fixed pre-announcement (legacy)
++  //
++  if ((env[0] == '0') && ((env[1] == 'x') || (env[1] == 'X'))) {
++    base = strtoull(env, &end, 0);
++    if ((end == env) || (*end != ',')) {
++      fprintf(stderr, "bx log ring: fixed form must be 0x<phys>,0x<size>[,<path>]\n");
++      return 0;
++    }
++    size = strtoull(end + 1, &end, 0);
++    if ((size < (BX_LOG_RING_HEADER_SIZE + 1024)) || (size > (16u * 1024u * 1024u)) ||
++        ((base & 0xFFF) != 0)) {
++      fprintf(stderr, "bx log ring: invalid fixed geometry\n");
++      return 0;
++    }
++    if (*end == ',') {
++      path = end + 1;
++    } else {
++      path = getenv("BX_LOG_RING_FILE");
++    }
++  } else {
++    path = env;
++  }
++
++  if ((path == NULL) || (*path == 0)) {
++    fprintf(stderr, "bx log ring: no output path (BX_LOG_RING=<path> or BX_LOG_RING_FILE)\n");
++    return 0;
++  }
++
++  remote_ring_base = (Bit64u)base;
++  remote_ring_size = (Bit64u)size;
++  remote_ring_env  = env;
++  remote_ring_path = path;
++  remote_ring_fp   = fopen(path, "wb");
++  if (remote_ring_fp == NULL) {
++    fprintf(stderr, "bx log ring: cannot open output '%s'\n", path);
++    return 0;
++  }
++  remote_ring_tail = 0;
++  remote_ring_dropped_seen = 0;
++  remote_ring_dropped_bytes_seen = 0;
++  remote_ring_pending_ticks = 0;
++  fprintf(stderr, "bx log ring active: base=0x%llx size=0x%llx out=%s\n",
++          (unsigned long long)remote_ring_base, (unsigned long long)remote_ring_size, path);
++  return 1;
++}
++
++
++//
++// Sse42Hv test rig: guest-triggered image load over I/O ports.
++//   0x4F0..0x4F7 : guest writes the 64-bit target address, one byte at a time
++//   0x4F8        : guest writes 1 to load BX_LOADFILE into that address
++//   0x4F9        : guest reads status (0 busy, 1 ok, 2 error)
++// The guest allocates the buffer, so the emulator never writes into memory the
++// firmware owns.
++//
++static Bit64u remote_load_addr = 0;
++static Bit8u  remote_load_status = 0;
++
++static Bit32u remote_io_read(void *ptr, Bit32u addr, unsigned io_len)
++{
++  if (addr == 0x4F9) {
++    return remote_load_status;
++  }
++  return 0;
++}
++
++static void remote_io_write(void *ptr, Bit32u addr, Bit32u value, unsigned io_len)
++{
++  if ((addr >= 0x4F0) && (addr <= 0x4F7)) {
++    int shift = (int)(addr - 0x4F0) * 8;
++    remote_load_addr = (remote_load_addr & ~(((Bit64u)0xFF) << shift)) |
++                       (((Bit64u)(value & 0xFF)) << shift);
++    return;
++  }
++  if ((addr >= 0x4FA) && (addr <= 0x4FD)) {
++    int shift = (int)(addr - 0x4FA) * 8;
++    bx_s3_wake_vector = (bx_s3_wake_vector & ~(0xFFu << shift)) |
++                        (((Bit32u)(value & 0xFF)) << shift);
++    return;
++  }
++  if (addr == 0x4F8) {
++    remote_load_status = 2;
++    if (remote_loadfile != NULL) {
++      char pth[512];
++      if (sscanf(remote_loadfile, "%511s", pth) == 1) {
++        FILE *lf = fopen(pth, "rb");
++        if (lf != NULL) {
++          long sz;
++          fseek(lf, 0, SEEK_END);
++          sz = ftell(lf);
++          fseek(lf, 0, SEEK_SET);
++          if ((sz > 0) && (sz < (64L * 1024 * 1024))) {
++            Bit8u *lb = (Bit8u *)malloc((size_t)sz);
++            if (lb != NULL) {
++              if (fread(lb, 1, (size_t)sz, lf) == (size_t)sz) {
++                Bit32u hdr[2];
++                hdr[0] = 0x5A5A5A5A;          /* sanity magic for the guest */
++                hdr[1] = (Bit32u)sz;
++                DEV_MEM_WRITE_PHYSICAL((bx_phy_address)remote_load_addr, 8, (Bit8u *)hdr);
++                DEV_MEM_WRITE_PHYSICAL((bx_phy_address)(remote_load_addr + 8), (unsigned)sz, lb);
++                remote_load_status = 1;
++              }
++              free(lb);
++            }
++          }
++          fclose(lf);
++        }
++      }
++    }
++  }
++}
++
++static void remote_timer_handler(void *this_ptr)
++{
++  ((bx_keyb_c *)this_ptr)->remote_tick();
++}
++
++void bx_keyb_c::remote_tick(void)
++{
++  if ((remote_loadfile != NULL) && !remote_loadfile_done && (++remote_loadfile_ticks > 50)) {
++    unsigned long addr = 0; char pth[512];
++    remote_loadfile_done = 1;
++    fprintf(stderr, "loadfile: env=[%s]\n", remote_loadfile);
++    if (sscanf(remote_loadfile, "%lx,%511s", &addr, pth) == 2) {
++      fprintf(stderr, "loadfile: addr=0x%lx path=[%s]\n", addr, pth);
++      FILE *lf = fopen(pth, "rb");
++      if (lf != NULL) {
++        long sz;
++        fseek(lf, 0, SEEK_END); sz = ftell(lf); fseek(lf, 0, SEEK_SET);
++        if (sz > 0 && sz < (16 * 1024 * 1024)) {
++          Bit8u *lb = (Bit8u *)malloc((size_t)sz + 16);
++          if (lb != NULL) {
++            Bit32u hdr[4];
++            if (fread(lb + 16, 1, (size_t)sz, lf) == (size_t)sz) {
++              hdr[0] = 0x34454553; /* "SEE4" */ hdr[1] = (Bit32u)sz; hdr[2] = 0xFFFFFFFF; hdr[3] = 0;
++              memcpy(lb, hdr, 16);
++              DEV_MEM_WRITE_PHYSICAL(addr, (unsigned)(sz + 16), lb);
++              fprintf(stderr, "loadfile: wrote %ld bytes at 0x%lx\n", sz, addr);
++            }
++            free(lb);
++          }
++        }
++        fclose(lf);
++      }
++    } else {
++      fprintf(stderr, "loadfile: parsing failed\n");
++    }
++  }
++  if ((remote_memdump != NULL) && !remote_memdump_done && (++remote_memdump_ticks > 600)) {
++    unsigned long a = 0, n = 0, delay = 600; char pth[512];
++    if (sscanf(remote_memdump, "%lx,%lu,%511s", &a, &n, pth) == 3 && n > 0) {
++      // Optional 4th field: delay in timer ticks (20 ms each).  A dump taken
++      // too early shows zeros for memory a later phase has not written yet.
++      {
++        const char *comma = strrchr(pth, ',');
++        if (comma != NULL) {
++          char tmp[512];
++          unsigned long d = 0;
++          size_t keep = (size_t)(comma - pth);
++          if (keep < sizeof(tmp)) {
++            memcpy(tmp, pth, keep);
++            tmp[keep] = 0;
++            if (sscanf(comma + 1, "%lu", &d) == 1 && d > 0 && d < 1000000) {
++              delay = d;
++              strcpy(pth, tmp);
++            }
++          }
++        }
++      }
++      if (remote_memdump_ticks > delay) {
++        Bit8u *mb = (Bit8u *)malloc(n);
++        remote_memdump_done = 1;
++        if (mb != NULL) {
++          FILE *fm;
++          DEV_MEM_READ_PHYSICAL(a, n, mb);
++          fm = fopen(pth, "wb");
++          if (fm != NULL) { fwrite(mb, 1, n, fm); fclose(fm); }
++          free(mb);
++        }
++      }
++    }
++  }
++  if ((remote_trace_path != NULL) && (++remote_trace_ticks >= 50)) {
++    FILE *ft = fopen(remote_trace_path, "a");
++    remote_trace_ticks = 0;
++    if (ft != NULL) {
++      fprintf(ft, "%llx\n", (unsigned long long)BX_CPU(0)->get_instruction_pointer());
++      fclose(ft);
++    }
++  }
++  if ((remote_rgb_path != NULL) && (remote_rgb_w != 0)) {
++    // dump the linear framebuffer (raw RGB) every ~1 s
++    if (++remote_rgb_ticks >= 50) {
++      FILE *f;
++      Bit32u bytes = remote_rgb_w * remote_rgb_h * (remote_rgb_bpp / 8);
++      remote_rgb_ticks = 0;
++      if (remote_rgb_buf == NULL) remote_rgb_buf = (Bit8u *)malloc(bytes);
++      if (remote_rgb_buf != NULL) {
++        DEV_MEM_READ_PHYSICAL(remote_rgb_lfb, bytes, remote_rgb_buf);
++        f = fopen(remote_rgb_path, "wb");
++        if (f != NULL) { fwrite(remote_rgb_buf, 1, bytes, f); fclose(f); }
++      }
++    }
++  }
++  if (remote_vga_path != NULL) {
++    Bit8u buf[4000];
++    DEV_MEM_READ_PHYSICAL(0xB8000, 4000, buf);
++    if (memcmp(buf, remote_last_text, sizeof(buf)) != 0) {
++      FILE *f;
++      memcpy(remote_last_text, buf, sizeof(buf));
++      f = fopen(remote_vga_path, "wb");
++      if (f != NULL) {
++        int row, col;
++        for (row = 0; row < 25; row++) {
++          char line[81];
++          for (col = 0; col < 80; col++) {
++            Bit8u ch = buf[(row * 80 + col) * 2];
++            line[col] = (char)((ch >= 32 && ch < 127) ? ch : ' ');
++          }
++          line[80] = '\n';
++          fwrite(line, 1, sizeof(line), f);
++        }
++        fclose(f);
++      }
++    }
++  }
++  if (remote_key_path != NULL) {
++    FILE *f = fopen(remote_key_path, "rb");
++    if (f != NULL) {
++      long size;
++      fseek(f, 0, SEEK_END);
++      size = ftell(f);
++      if (size > remote_key_offset) {
++        int ch;
++        fseek(f, remote_key_offset, SEEK_SET);
++        while ((ch = fgetc(f)) != EOF) {
++          Bit32u key = 0;
++          int shift = 0, ok = 1;
++          remote_key_offset++;
++          if (ch >= 'a' && ch <= 'z') {
++            key = BX_KEY_A + (ch - 'a');
++          } else if (ch >= 'A' && ch <= 'Z') {
++            key = BX_KEY_A + (ch - 'A');
++            shift = 1;
++          } else if (ch >= '0' && ch <= '9') {
++            key = BX_KEY_0 + (ch - '0');
++          } else if (ch == ' ') {
++            key = BX_KEY_SPACE;
++          } else if (ch == '\n' || ch == '\r') {
++            key = BX_KEY_ENTER;
++          } else if (ch == '\t') {
++            key = BX_KEY_TAB;
++          } else if (ch == 8) {
++            key = BX_KEY_BACKSPACE;
++          } else if (ch == 27) {
++            key = BX_KEY_ESC;
++          } else {
++            ok = 0;
++          }
++          if (ok) {
++            if (shift) gen_scancode(BX_KEY_SHIFT_L);
++            gen_scancode(key);
++            gen_scancode(key | BX_KEY_RELEASED);
++            if (shift) gen_scancode(BX_KEY_SHIFT_L | BX_KEY_RELEASED);
++          }
++        }
++      }
++      fclose(f);
++    }
++  }
++
++  //
++  // Debug-log ring: drained on every 20 ms tick, not every second.  A crash
++  // run's last records are the interesting ones, and 20 ms of emulated time
++  // is far below any wall-clock granularity we measure.
++  //
++  if (remote_ring_fp != NULL) {
++    remote_ring_drain();
++  }
++}
++
+ #define LOG_THIS  theKeyboard->
+ 
+ bx_keyb_c *theKeyboard = NULL;
+@@ -125,6 +748,57 @@ void bx_keyb_c::init(void)
+                                  "8042 Keyboard controller");
+   BX_KEY_THIS timer_active = 0;
+ 
++  // Sse42Hv rig: periodic screen dump / key injection (20 ms)
++  remote_vga_path = getenv("BX_VGA_DUMP");
++  remote_key_path = getenv("BX_KEYINJECT");
++  remote_rgb_path = getenv("BX_VGA_RGB");
++  remote_trace_path = getenv("BX_TRACE");
++  remote_memdump = getenv("BX_MEMDUMP");
++  remote_loadfile = getenv("BX_LOADFILE");
++  remote_ring_env = getenv("BX_LOG_RING");
++  if (remote_ring_env != NULL) {
++    if (remote_ring_init()) {
++      Bit32u p;
++      for (p = 0x4E0; p <= 0x4EC; p++) {
++        DEV_register_iowrite_handler(this, remote_ring_io_write, p, "Sse42Hv log ring announce", 1);
++      }
++    }
++  }
++  {
++    const char *geom = getenv("BX_VGA_GEOM");
++    if (geom != NULL) {
++      unsigned w = 0, h = 0, bpp = 0, lfb = 0;
++      if (sscanf(geom, "%ux%ux%u,%x", &w, &h, &bpp, &lfb) == 4) {
++        remote_rgb_w = w; remote_rgb_h = h; remote_rgb_bpp = bpp; remote_rgb_lfb = lfb;
++      }
++    }
++  }
++  if (remote_loadfile != NULL) {
++    Bit32u p;
++    for (p = 0x4F0; p <= 0x4F8; p++) {
++      DEV_register_iowrite_handler(this, remote_io_write, p, "Sse42Hv remote load", 1);
++    }
++    DEV_register_ioread_handler(this, remote_io_read, 0x4F9, "Sse42Hv remote load status", 1);
++  }
++  // S3 firmware waking vector (0x4FA..0x4FD) is always available.
++  {
++    Bit32u p;
++    for (p = 0x4FA; p <= 0x4FD; p++) {
++      DEV_register_iowrite_handler(this, remote_io_write, p, "Sse42Hv S3 wake vector", 1);
++    }
++  }
++  if ((remote_vga_path != NULL) || (remote_key_path != NULL) || (remote_rgb_path != NULL) ||
++      (remote_trace_path != NULL) || (remote_memdump != NULL) || (remote_loadfile != NULL) ||
++      (remote_ring_fp != NULL)) {
++    remote_timer_handle = DEV_register_timer(this, remote_timer_handler,
++                                             20000, 1, 0, "remote control");
++    bx_pc_system.activate_timer(remote_timer_handle, 20000, 1);
++    BX_INFO(("remote control active: vga=%s keys=%s ring=%s", remote_vga_path ? remote_vga_path : "(none)",
++             remote_key_path ? remote_key_path : "(none)", remote_ring_path ? remote_ring_path : "(none)"));
++  } else {
++    BX_INFO(("remote control inactive (BX_VGA_DUMP/BX_KEYINJECT/BX_LOG_RING not set)"));
++  }
++
+   resetinternals(1);
+ 
+   BX_KEY_THIS s.kbd_internal_buffer.led_status = 0;
+diff --git a/bochs/iodev/keyboard.h b/bochs/iodev/keyboard.h
+index 76cad41a2..85de7eb7e 100644
+--- a/bochs/iodev/keyboard.h
++++ b/bochs/iodev/keyboard.h
+@@ -39,6 +39,7 @@ enum {
+ 
+ class bx_keyb_c : public bx_devmodel_c {
+ public:
++    void remote_tick(void);   // Sse42Hv rig: VGA dump + key injection
+   bx_keyb_c();
+   virtual ~bx_keyb_c();
+   // implement bx_devmodel_c interface

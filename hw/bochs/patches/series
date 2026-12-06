@@ -1,0 +1,10 @@
+# Apply in this order to a clean Bochs 3.1.devel tree (upstream commit
+# 8012eb41ac32fbab381307a0f2debe75a59902d9). From the directory that contains
+# bochs/:
+#   git -c core.autocrlf=false apply -p1 ../hw/bochs/patches/0001-....patch
+# See ../README.md sections 1 and 4.
+0001-remote-debugger-named-pipe.patch
+0002-acpi-s3-wake-vector.patch
+0003-remote-control-vga-keyboard.patch
+0004-fw_cfg-ovmf-s3-system-states.patch
+0005-vmx-vmcs-instrumentation.patch

@@ -1,0 +1,14 @@
+diff --git a/source/include/platform/acwin64.h b/source/include/platform/acwin64.h
+index fa7832e..b72af61 100644
+--- a/source/include/platform/acwin64.h
++++ b/source/include/platform/acwin64.h
+@@ -52,7 +52,9 @@
+ #define stat            _stat
+ #define fstat           _fstat
+ #define mkdir           _mkdir
++#if _MSC_VER < 1900
+ #define snprintf        _snprintf
++#endif
+ #if _MSC_VER <= 1200 /* Versions below VC++ 6 */
+ #define vsnprintf       _vsnprintf
+ #endif

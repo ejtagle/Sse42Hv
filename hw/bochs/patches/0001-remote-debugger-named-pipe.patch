@@ -1,0 +1,253 @@
+diff --git a/bochs/bx_debug/dbg_main.cc b/bochs/bx_debug/dbg_main.cc
+index 2c287abdd..da9e7e839 100644
+--- a/bochs/bx_debug/dbg_main.cc
++++ b/bochs/bx_debug/dbg_main.cc
+@@ -23,6 +23,21 @@ extern "C" {
+ #include <signal.h>
+ }
+ 
++//
++// Remote debugger control uses a TCP socket instead of stdin/stdout, so
++// winsock2.h must precede any header that pulls in windows.h.
++//
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <io.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#endif
++
+ #include "bochs.h"
+ #include "param_names.h"
+ #include "debug.h"
+@@ -99,6 +114,11 @@ void dbg_printf(const char *fmt, ...)
+     fflush(debugger_log);
+   }
+   SIM->debug_puts(buf); // send to debugger, which will free buf when done.
++  //
++  // When the remote pipe is in use stdout is not a console, so it is fully
++  // buffered and the reply would otherwise never reach the remote client.
++  //
++  fflush(stdout);
+ }
+ 
+ int bx_dbg_set_rcfile(const char *rcfile)
+@@ -113,12 +133,159 @@ void switch_dbg_cpu(unsigned cpu)
+   dbg_cpu = cpu;
+ }
+ 
++#ifdef _WIN32
++//
++// Remote debugger console.
++//
++// The debugger touches the console in exactly two places: bx_get_command()
++// reads a line with fgets(), and debug_puts() writes with fputs(stdout).
++// BX_DBG_REMOTE=1 replaces those two calls with direct Win32 I/O on a named
++// pipe.
++//
++// The pipe is created and accepted INSIDE bx_dbg_remote_gets(), not in a
++// background thread.  That is what makes reconnects work: a controller that
++// connects, sends one command and disconnects is detected as a short read, the
++// handle is closed, and the next prompt re-creates the pipe and accepts the
++// next controller.  So one booted Bochs session can be probed any number of
++// times, each from a throw-away process.
++//
++static HANDLE  s_dbg_client = INVALID_HANDLE_VALUE;
++static char    s_dbg_pipe[256] = "\\\\.\\pipe\\bochsdbg";
++static int     s_dbg_remote_on = 0;
++
++int bx_dbg_remote_is_on(void)
++{
++  return s_dbg_remote_on;
++}
++
++// Returns 1 if the text was written to a remote client.
++int bx_dbg_remote_puts(const char *text)
++{
++  DWORD n;
++
++  if (!s_dbg_remote_on || s_dbg_client == INVALID_HANDLE_VALUE) {
++    return 0;
++  }
++  if (!WriteFile(s_dbg_client, text, (DWORD)strlen(text), &n, NULL)) {
++    return 0;
++  }
++  return 1;
++}
++
++static void bx_dbg_remote_close(void)
++{
++  if (s_dbg_client != INVALID_HANDLE_VALUE) {
++    DisconnectNamedPipe(s_dbg_client);
++    CloseHandle(s_dbg_client);
++    s_dbg_client = INVALID_HANDLE_VALUE;
++  }
++}
++
++// Blocking create + accept of one controller connection.  Returns 1 on success.
++static int bx_dbg_remote_accept(void)
++{
++  HANDLE  h;
++  DWORD   mode = PIPE_READMODE_BYTE;
++  DWORD   err;
++
++  h = CreateNamedPipeA(
++        s_dbg_pipe,
++        PIPE_ACCESS_DUPLEX,
++        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
++        1, 65536, 65536, 0, NULL);
++  if (h == INVALID_HANDLE_VALUE) {
++    return 0;
++  }
++  fprintf(stderr, "bochs remote debug: waiting for a client on %s\n", s_dbg_pipe);
++  fflush(stderr);
++  if (!ConnectNamedPipe(h, NULL)) {
++    err = GetLastError();
++    if (err != ERROR_PIPE_CONNECTED) {
++      CloseHandle(h);
++      return 0;
++    }
++  }
++  SetNamedPipeHandleState(h, &mode, NULL, NULL);
++  s_dbg_client = h;
++  fprintf(stderr, "bochs remote debug: client connected\n");
++  fflush(stderr);
++  return 1;
++}
++
++// Returns 1 if a line was read from a controller.  Loops across reconnects.
++int bx_dbg_remote_gets(char *buf, int size)
++{
++  DWORD got;
++  DWORD n;
++  char  c;
++
++  if (!s_dbg_remote_on) {
++    return 0;
++  }
++  for (;;) {
++    if (s_dbg_client == INVALID_HANDLE_VALUE) {
++      if (!bx_dbg_remote_accept()) {
++        Sleep(200);
++        continue;
++      }
++      // The prompt for this command was already emitted before the accept, so
++      // send one now: the controller reads it as "you may send your command".
++      (void)bx_dbg_remote_puts("<bochs:0> ");
++    }
++    got = 0;
++    while (got < (DWORD)(size - 1)) {
++      if (!ReadFile(s_dbg_client, &c, 1, &n, NULL) || n == 0) {
++        break;
++      }
++      buf[got++] = c;
++      if (c == '\n') {
++        break;
++      }
++    }
++    if (got > 0) {
++      buf[got] = '\0';
++      return 1;
++    }
++    // Controller went away (or sent nothing): drop it and accept the next one.
++    fprintf(stderr, "bochs remote debug: client disconnected, re-accepting\n");
++    fflush(stderr);
++    bx_dbg_remote_close();
++  }
++}
++
++static void bx_dbg_open_remote(void)
++{
++  const char *env;
++
++  if (getenv("BX_DBG_REMOTE") == NULL) {
++    return;
++  }
++  env = getenv("BX_DBG_PIPE");
++  if (env != NULL && env[0] != '\0') {
++    _snprintf(s_dbg_pipe, sizeof(s_dbg_pipe), "\\\\.\\pipe\\%s", env);
++    s_dbg_pipe[sizeof(s_dbg_pipe) - 1] = '\0';
++  }
++  s_dbg_remote_on = 1;
++  fprintf(stderr, "bochs remote debug: enabled on %s\n", s_dbg_pipe);
++  fflush(stderr);
++}
++#else
++int bx_dbg_remote_is_on(void) { return 0; }
++int bx_dbg_remote_puts(const char *text) { return 0; }
++int bx_dbg_remote_gets(char *buf, int size) { return 0; }
++static void bx_dbg_open_remote(void) {}
++#endif
++
+ void bx_dbg_init(void)
+ {
+   memset(&bx_guard, 0, sizeof(bx_guard));
+   bx_guard.async.irq = 1;
+   bx_guard.async.dma = 1;
+ 
++#if BX_DEBUGGER && defined(WIN32)
++  bx_dbg_open_remote();
++#endif
++
+   bx_infile_stack_index = 0;
+   bx_infile_stack[0].fp = stdin;
+   strcpy(bx_infile_stack[0].fname, "stdin");
+@@ -316,13 +483,17 @@ void bx_get_command(void)
+       charptr_ret = &tmp_buf[0];
+     }
+   } else {
+-    charptr_ret = fgets(tmp_buf, sizeof(tmp_buf), bx_infile_stack[bx_infile_stack_index].fp);
++    charptr_ret = ((bx_infile_stack_index == 0) && bx_dbg_remote_is_on())
++                    ? (bx_dbg_remote_gets(tmp_buf, sizeof(tmp_buf)) ? tmp_buf : NULL)
++                    : fgets(tmp_buf, sizeof(tmp_buf), bx_infile_stack[bx_infile_stack_index].fp);
+   }
+ #else /* !HAVE_LIBREADLINE */
+   else {
+     if (bx_infile_stack_index == 0)
+       dbg_printf("%s", prompt);
+-    charptr_ret = fgets(tmp_buf, sizeof(tmp_buf), bx_infile_stack[bx_infile_stack_index].fp);
++    charptr_ret = ((bx_infile_stack_index == 0) && bx_dbg_remote_is_on())
++                    ? (bx_dbg_remote_gets(tmp_buf, sizeof(tmp_buf)) ? tmp_buf : NULL)
++                    : fgets(tmp_buf, sizeof(tmp_buf), bx_infile_stack[bx_infile_stack_index].fp);
+   }
+ #endif
+   if (charptr_ret == NULL) {
+diff --git a/bochs/bx_debug/debug.h b/bochs/bx_debug/debug.h
+index befe88672..79d30b15b 100644
+--- a/bochs/bx_debug/debug.h
++++ b/bochs/bx_debug/debug.h
+@@ -61,6 +61,13 @@ extern "C" {
+ 
+   // Yacc defs
+   extern int bxparse(void);
++
++// Remote debugger console (see dbg_main.cc): when enabled, the two console
++// call sites - bx_get_command()'s read and debug_puts()'s write - are served
++// over a named pipe instead of stdin/stdout.
++int bx_dbg_remote_is_on(void);
++int bx_dbg_remote_puts(const char *text);
++int bx_dbg_remote_gets(char *buf, int size);
+   extern void bxerror(const char *s);
+ };
+ 
+diff --git a/bochs/gui/siminterface.cc b/bochs/gui/siminterface.cc
+index 77a976ee9..adfa2a285 100644
+--- a/bochs/gui/siminterface.cc
++++ b/bochs/gui/siminterface.cc
+@@ -955,8 +955,10 @@ void bx_real_sim_c::debug_puts(const char *text)
+     event->u.logmsg.msg = text;
+     sim_to_ci_event(event);
+   } else {
+-    // text mode debugger: just write to console
+-    fputs(text, stdout);
++    // text mode debugger: console, or the remote debug pipe when enabled
++    if (!bx_dbg_remote_puts(text)) {
++      fputs(text, stdout);
++    }
+   }
+ }
+ #endif

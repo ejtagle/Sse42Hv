@@ -1,0 +1,3 @@
+# Apply to a clean ACPICA 20260930 tree (source/include/acpixf.h: ACPI_CA_VERSION 0x20260930).
+#   git -c core.autocrlf=false apply -p1 ../hw/toolchain/patches/0001-acpica-msvc-snprintf.patch
+0001-acpica-msvc-snprintf.patch
