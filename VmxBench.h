@@ -28,6 +28,10 @@
   the sum is compared against the measured whole-exit cost, and each top
   component is ablated at run time (mVmxBenchSkip) so the predicted and the
   measured delta are both numbers.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #ifndef SSE42HV_VMX_BENCH_H

@@ -1,0 +1,4 @@
+[
+  { "mode": "Ovmf",   "tag": "par_m1", "seconds": 480, "lb": "par\\lb_par_lin.bin" },
+  { "mode": "Clover", "tag": "par_m2", "seconds": 480, "lb": "par\\lb_par_s3.bin" }
+]

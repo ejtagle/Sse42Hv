@@ -1,0 +1,5 @@
+[
+  { "mode": "Ovmf", "tag": "v37sb_prod", "seconds": 240, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v37_bench.bin", "efi": "Sse42HvDxe_v37bench.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 }
+]

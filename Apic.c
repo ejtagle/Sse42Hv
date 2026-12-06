@@ -15,6 +15,10 @@
   IA32_APIC_BASE (0x1B) bit 10 (x2APIC enable) is *shadowed*: the host APIC is
   never switched to x2APIC mode (Penryn would #GP), so the bit exists only as
   software state that gates this forwarding path.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include "Apic.h"

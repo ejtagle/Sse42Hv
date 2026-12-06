@@ -16,7 +16,8 @@
   target; AVX is out of scope - and Windows 11's loader does not emit
   AVX before checking XCR0).
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 

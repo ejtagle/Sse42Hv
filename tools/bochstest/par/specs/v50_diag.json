@@ -1,0 +1,8 @@
+[
+  { "mode": "Ovmf", "tag": "v50x_a", "seconds": 180, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v48_kat.bin", "efi": "Sse42HvDxe_v48_diag.efi",
+    "stopMarker": "Run /init", "maxLogMB": 16, "maxComMB": 16, "frames": false },
+  { "mode": "Ovmf", "tag": "v50x_b", "seconds": 180, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v50_kat.bin", "efi": "Sse42HvDxe_v50_lin.efi",
+    "stopMarker": "Run /init", "maxLogMB": 16, "maxComMB": 16, "frames": false }
+]

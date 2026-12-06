@@ -1,0 +1,10 @@
+[
+  { "mode": "WinPE", "tag": "v43base", "seconds": 1400, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v43_base.bin", "efi": "Sse42HvDxe_v40_prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 120, "frameEvery": 5,
+    "kd": false, "frames": true, "cpuCount": 2 },
+  { "mode": "WinPE", "tag": "v43boff", "seconds": 700, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v43_VB.bin", "efi": "Sse42HvDxe_v43_VB.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 120, "frameEvery": 5,
+    "kd": false, "frames": true, "cpuCount": 2 }
+]

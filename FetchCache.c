@@ -1,6 +1,10 @@
 /** @file
   Instruction-fetch translation cache.  See FetchCache.h for the design and,
   more importantly, for the invalidation contract this implementation relies on.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include <Uefi.h>

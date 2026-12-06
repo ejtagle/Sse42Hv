@@ -11,7 +11,8 @@
 #  VMPTRLD, VMPTRST in C-callable functions that return the standard
 #  VM instruction error code (CF/ZF semantics mapped to a 32-bit int).
 #/
-#  Copyright (c) 2024, Z.ai. All rights reserved.
+#  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+#  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 #/
 

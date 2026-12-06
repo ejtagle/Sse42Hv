@@ -1,0 +1,27 @@
+fix(vm86): never inject #GP into a VM86 guest - skip unhandled instructions
+
+A #GP delivered to a VM86 guest is dispatched through the IDT, but this guest's
+IDTR is the real-mode IVT (base 0, limit 0xFFFF), so the "gate" is IVT bytes,
+delivery fails and recurses.  Bochs logged 1.6-1.7 million
+"gate descriptor is not valid (vector=0x0d)" lines in one run, and the thunk
+made no progress past each unemulated privileged instruction.
+
+HandleVm86Privileged already emulates the privileged instructions the thunk
+uses (cli/sti, hlt, lgdt/lidt/lmsw, mov cr, IN/OUT, and now RDMSR/WRMSR of
+EFER).  For anything it does not recognise, the dispatcher now advances the
+guest RIP by the exit instruction length instead of re-injecting #GP, and warns
+with the opcode bytes so the next missing emulation is visible.
+
+Clover/BIOS with this: the invalid-gate flood is gone (0 occurrences, was
+~1.6M), com2 output drops from 1120 to 612 lines, check_CR0=0, PDPTR=0,
+resets=0, one [SELFTEST] entry, KAT 33/33.
+
+Next layer, now clearly visible: the thunk reaches rip=0x103 and loops there on
+POPFD - Bochs says "POPFD: #GP(0) in v8086 mode" and the exit histogram is
+750k exception exits at that single RIP.  POPFD in VM86 is a genuine unemulated
+privileged instruction (IOPL=0), so it needs the same treatment as RDMSR: pop
+the 32-bit value, apply the flags a VM86 guest may change (not IOPL, not VM,
+IF only when IOPL=3), fix up ESP, advance RIP.  Note DEBUG_WARN is disabled at
+the current PcdDebugPrintErrorLevel (0x80000040 = ERROR|INFO), so the new skip
+warning does not appear in the log; use DEBUG_ERROR, or raise the level, when
+hunting the next one.

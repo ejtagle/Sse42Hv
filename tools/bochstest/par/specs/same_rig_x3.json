@@ -1,0 +1,5 @@
+[
+  { "mode": "Ovmf", "tag": "par_b1", "seconds": 480, "lb": "par\\lb_par_lin.bin" },
+  { "mode": "Ovmf", "tag": "par_b2", "seconds": 480, "lb": "par\\lb_par_lin.bin" },
+  { "mode": "Ovmf", "tag": "par_b3", "seconds": 480, "lb": "par\\lb_par_lin.bin" }
+]

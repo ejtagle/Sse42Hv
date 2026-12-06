@@ -1,0 +1,28 @@
+fix(host,msr): per-PDE UC rule in the identity map and correct IA32_SPEC_CTRL
+
+Review item 1 (UC rule): the E0000000-FFFFFFFF device window was decided from
+PdeBase, which is the page directory's base (i * 1 GiB) and never advances with
+the 2 MiB index j.  Once a PD's base crossed 0xE0000000 every page in that PD
+became UC (all RAM above 4 GiB) while the actual device window stayed WB.  The
+test now runs per 2 MiB PDE on the real physical address, and the UC bits are
+applied to a per-entry flags copy so they cannot leak into the following PDEs.
+
+Review item 4: MSR_IA32_SPEC_CTRL regressed to 0x4A; it is 0x48 (0x4A is
+IA32_ARCH_CAPABILITIES' neighbour and was never the SPEC_CTRL index).
+
+Build verified.  Not yet re-run on the rigs.
+
+Still open from the same review, in the agreed order:
+  * GuestMemoryWalkPae must skip UpdateEntryBits(A/D) at Level == 0 (the
+    PDPTE), where bit 5 is reserved for a legacy PAE entry - otherwise the
+    first GetGuestBytes on a VM86 guest poisons Pdpt32 and the next VM entry
+    fails the PDPTR check.
+  * #PF/#GP interception is unconditional (exception bitmap 0x6040): gate it
+    behind the VM86/diagnostic flag; also drop the FaultLinear != 0 CR2 guard,
+    add IDT-vectoring/#DF promotion and honour the NMI-unblocking bit.
+  * PCMPxSTRx word-form and signed byte ranges, with KATs.
+  * SMP: inspect ICR delivery modes (INIT/SIPI) instead of parking the AP in
+    HLT, which makes SIPI unreachable on Penryn.
+  * LMA set when a guest enables PG with LME; interpreter launch with PG=0.
+  * Minor: 0xE9 markers gated by a build flag, per-CPU rip-sample/fault-dump
+    state, stale Vmx.h CPUID/PAUSE defines, KVM vendor string decision.

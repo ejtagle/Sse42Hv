@@ -1,0 +1,67 @@
+[
+ {
+  "mode": "Clover",
+  "tag": "v58p_marker",
+  "seconds": 60,
+  "baseConfig": "bc_usb_v58.txt",
+  "master": "v58_chain_marker.img",
+  "lb": "par\\lb_hw_view.bin",
+  "diskMode": "copy",
+  "cpuCount": 2,
+  "maxLogMB": 64,
+  "maxComMB": 16,
+  "frames": false
+ },
+ {
+  "mode": "Clover",
+  "tag": "v58p_nodrv",
+  "seconds": 90,
+  "baseConfig": "bc_usb_v58.txt",
+  "master": "v58_chain_nodrv.img",
+  "lb": "par\\lb_hw_view.bin",
+  "diskMode": "copy",
+  "cpuCount": 2,
+  "maxLogMB": 200,
+  "maxComMB": 64,
+  "frames": false
+ },
+ {
+  "mode": "Clover",
+  "tag": "v58p_drv",
+  "seconds": 90,
+  "baseConfig": "bc_usb_v58.txt",
+  "master": "v58_chain_drv.img",
+  "lb": "par\\lb_hw_view.bin",
+  "diskMode": "copy",
+  "cpuCount": 2,
+  "maxLogMB": 200,
+  "maxComMB": 64,
+  "frames": false
+ },
+ {
+  "mode": "Clover",
+  "tag": "v58p_boot6",
+  "seconds": 90,
+  "baseConfig": "bc_usb_v58.txt",
+  "master": "v58_chain_boot6.img",
+  "lb": "par\\lb_hw_view.bin",
+  "diskMode": "copy",
+  "cpuCount": 2,
+  "maxLogMB": 200,
+  "maxComMB": 64,
+  "frames": false
+ },
+ {
+  "mode": "Clover",
+  "tag": "v58p_usb2p",
+  "seconds": 150,
+  "baseConfig": "bc_usb_v58.txt",
+  "master": "v58_usb_legacy2.img",
+  "lb": "par\\lb_hw_view.bin",
+  "diskMode": "copy",
+  "cpuCount": 2,
+  "maxLogMB": 200,
+  "maxComMB": 64,
+  "frames": false
+ }
+]

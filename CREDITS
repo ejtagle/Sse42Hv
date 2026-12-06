@@ -1,0 +1,30 @@
+# CREDITS
+
+Sse42HvDxe was written by **Eduardo José Tagle** `<ejtagle@hotmail.com>`.  The
+tools and people below contributed *assistance and review* while it was being
+built.  None of them is an author of the work, and none holds copyright in it.
+Any older file header, comment or commit message that says otherwise is an
+error and is superseded by `AUTHORS`.
+
+## AI tools and agents (assistance only)
+
+- **DeepSeek** (DeepSeek Harness agent) --- implementation drafts, code work,
+  audits and rig automation.
+- **Z.ai** --- continuous review and code suggestions.
+- **ChatGPT** (OpenAI) --- continuous review and code suggestions.
+- **Arena.ai** --- model comparison and review.
+- **Gemini** (Google) --- continuous review and code suggestions.
+
+## Human reviewers
+
+Colleagues and other people who reviewed designs, audit findings and patches
+across the project.  They are not named here because they have not asked to
+be; add names if they wish.
+
+## How to read this
+
+A copyright notice states who holds the rights.  These tools and reviewers do
+not hold them, so they must not appear in a `Copyright` line, an
+`SPDX-FileCopyrightText` line, or any `AUTHORS`/`Copyright` metadata field.
+Thanking them here, as this file does, is the right place for their
+contribution.

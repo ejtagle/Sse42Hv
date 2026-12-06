@@ -1,0 +1,5 @@
+[
+  { "mode": "WinPE", "tag": "v48chk_v46", "seconds": 300, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v46_win.bin", "efi": "Sse42HvDxe_v46_prod.efi",
+    "diskMode": "volatile", "maxLogMB": 100, "maxComMB": 64, "frames": false, "cpuCount": 2 }
+]

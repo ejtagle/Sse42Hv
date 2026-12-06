@@ -1,0 +1,6 @@
+[
+  { "mode": "WinPE", "tag": "v48z_kd", "seconds": 3000, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_kd.img", "lb": "par\\lb_v48_win.bin", "efi": "Sse42HvDxe_v48_prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64,
+    "kd": true, "noKdClient": true, "frames": false, "cpuCount": 2 }
+]

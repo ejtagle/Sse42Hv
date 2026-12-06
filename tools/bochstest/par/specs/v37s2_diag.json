@@ -1,0 +1,4 @@
+[
+  { "mode": "Ovmf", "tag": "v37s2_diag", "seconds": 240, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v37_benchdiag.bin", "efi": "Sse42HvDxe_v37benchdiag.efi", "cpuCount": 2 }
+]

@@ -17,6 +17,10 @@
   operation first (PcdSse42HvTestVmxonAtReadyToBoot arms it at ReadyToBoot), so
   the kernel runs as a VMX guest.  StartImage would never reach
   ExitBootServices, where production arms VMX.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 #include <Uefi.h>
 #include <Library/UefiBootServicesTableLib.h>

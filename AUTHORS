@@ -1,0 +1,39 @@
+# AUTHORS
+
+Sse42HvDxe --- an SSE4.1/SSE4.2 and VMX hypervisor for Intel Core 2
+(Penryn/Wolfdale) firmware systems, together with the DUET work, the
+hardware test images, the Bochs rig tooling and the project documentation.
+
+## Author and copyright holder
+
+    Eduardo José Tagle  <ejtagle@hotmail.com>
+
+Sole author and copyright holder of the original material in this
+repository: the hypervisor driver and its libraries (Vmx, VmxExit, Emulator,
+EmulatorSse41, EmulatorCrypto, EmulatorKAT, Sipi, Apic, MadtX2Apic, Msr,
+Xsave, GuestMemory, FetchCache, S3Resume, AcpiSleep, Sse42HvPanic,
+Sse42HvSerialLib, ...), the self-test harness, the DUET patches, the build and
+rig tooling, and the documentation written for this project.
+
+Everything here that is not explicitly marked as third-party is
+
+    Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+
+and is distributed under the licence chosen in `LICENSE`.
+
+Year note: the notice year is derived from the repository history, which
+starts at 2026-11-23 and ends at 2026-12-06, so every file's year range is
+`2026`.  An earlier "2024" notice was boilerplate and was wrong.
+
+## Third-party material
+
+EDK II / TianoCore, DuetPkg, Clover, Bochs, ACPICA, NASM, Perl/Cygwin and the
+other bundled components remain under their own copyright notices and their
+own licences.  Their notices are kept intact; nothing in this file claims
+them.
+
+## Assistance
+
+Tools and reviewers who helped during development are listed in `CREDITS`.
+They assisted the author.  They are not authors of this work and hold no
+copyright in it.

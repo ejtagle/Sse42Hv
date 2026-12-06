@@ -1,0 +1,5 @@
+[
+  { "mode": "Ovmf", "tag": "v38b_probe2", "seconds": 60, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v38b_probe2.bin", "efi": "Sse42HvDxe_v38b_bench_b1.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 }
+]

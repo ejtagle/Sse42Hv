@@ -1,0 +1,9 @@
+﻿[
+  { "mode": "Clover", "tag": "v45f1_s3c2b", "seconds": 420, "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v45fix_s3.bin", "efi": "Sse42HvDxe_v45_s3test.efi",
+    "diskMode": "volatile", "stopMarker": "S3INIT: WAKE-OK,S3INIT: FAIL,Kernel panic", "cpuCount": 2,
+    "maxLogMB": 32, "maxComMB": 32, "frames": false },
+  { "mode": "Ovmf", "tag": "v45x2d_ovmf", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v45x2d.bin", "efi": "Sse42HvDxe_v45_x2diag.efi",
+    "stopMarker": "Run /init", "maxLogMB": 24, "maxComMB": 24, "frames": false }
+]

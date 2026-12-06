@@ -1,0 +1,18 @@
+feat(vm86): emulate POPF/POPFD for the thunk's teardown epilogue
+
+The firmware's real-mode teardown ends with POPFD, which raises #GP at CPL3 in
+VM86 (Bochs: "POPFD: #GP(0) in v8086 mode"; the exit histogram showed 640k
+exception exits at rip=0x103).  Emulate it with VM86 semantics: pop 2 bytes
+(POPF) or 4 (POPFD, 66 prefix) from SS:SP, apply the flags a VM86 guest may
+change, keep IOPL/VM/IF/VIF/VIP, fix up SP and advance RIP.
+
+Not yet effective: the handler's instruction fetch still walks CR3 the
+long-mode way, so at CS:0x103 it reads the wrong bytes and the opcode never
+matches.  The exit histogram is unchanged (640k #GP at rip=0x103) and the
+Bochs POPFD message count is unchanged, so this commit is preparation - the
+matching fix is to make HandleVm86Privileged's fetch PAE-aware, the way
+GetGuestBytes was made PAE-aware in 7af4678.  After that the existing block
+should take effect immediately.
+
+Clover/BIOS otherwise unchanged and clean: check_CR0=0, PDPTR=0, resets=0, no
+invalid-gate flood, one [SELFTEST] entry, KAT 33/33.

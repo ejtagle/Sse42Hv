@@ -35,6 +35,10 @@
   Per CPU and direct-mapped, so a flush is O(1) and there is no cross-CPU state
   to keep coherent: an x86 TLB is per CPU, and a guest that changes a shared PTE
   must invalidate on each CPU that maps it.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #ifndef SSE42HV_FETCH_CACHE_H

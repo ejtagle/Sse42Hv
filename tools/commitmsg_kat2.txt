@@ -1,0 +1,17 @@
+test(kat): word/byte signed ranges and word equal-ordered vectors
+
+Three more PCMPxSTRx vectors, all passing on the emulator:
+
+  PCMPISTRI_word_ranges_signed  imm8=0x05  A={-7,+10} B={+1,+20}  ECX=0
+  PCMPISTRI_byte_ranges_signed  imm8=0x04  A={-2,+2}  B={+1,+5}   ECX=0
+  PCMPISTRI_word_eqordered      imm8=0x0D  A=L"AB" B=L"XAB"      ECX=1
+
+The signed-range vectors are the ones that would have failed before the rewrite:
+under the old unsigned-byte view -7 read as 0xF9 = 249 and the range became
+empty.  The equal-ordered vector first used imm8=0x0C (bit0 clear = byte form)
+against word data, which correctly produced ECX=0x10 (no match); 0x0D sets the
+word bit and the expected index is 1.
+
+OVMF: 37/37 KAT PASS (five PCMPxSTRx vectors: byte equal-any, word equal-any,
+word signed ranges, byte signed ranges, word equal-ordered), x2APIC self-test
+OK, S3 ARMED, Decompressing -> Run /init, 0 panic, 0 resets.

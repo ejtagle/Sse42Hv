@@ -7,7 +7,8 @@
   their bits so they pass through.  Everything else stays 0xFF (traps)
   and reaches HandleMsrRead / HandleMsrWrite here.
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 

@@ -1,0 +1,111 @@
+# PRIVATE verification driver for the v23 audit fixes.
+#
+#   powershell -ExecutionPolicy Bypass -File bochstest\v24_verify.ps1 -Phase build
+#   powershell -ExecutionPolicy Bypass -File bochstest\v24_verify.ps1 -Phase prod
+#   powershell -ExecutionPolicy Bypass -File bochstest\v24_verify.ps1 -Phase s3
+#   powershell -ExecutionPolicy Bypass -File bochstest\v24_verify.ps1 -Phase all
+#
+# Every artifact is private to this driver: package Sse42HvV24, EFI copies
+# Sse42HvDxe_v24prod/v24lin.efi, containers lb_v23.bin / lb_v24s3.bin and the
+# run_p.ps1 tags v23ovmf / v23clover / v24s3c1.  Nothing shared is written.
+#
+# Phases:
+#   build : production (LinuxDropIoApic=FALSE) + Linux rig (TRUE) EFI builds,
+#           then the two Linux guest containers around tmp\lifeboat_kernel.efi.
+#   prod  : OVMF 2-CPU and Clover 2-CPU normal boots (stop at "Run /init").
+#   s3    : Clover 1-CPU S3 boot (WAKE-OK marker), the S3 regression guard.
+#   all   : build + prod + s3.
+param(
+  [ValidateSet("all", "build", "prod", "s3")][string]$Phase = "all",
+  [string]$Tag = "v24"
+)
+
+$ErrorActionPreference = "Stop"
+$root  = "C:\Users\ejtagle\Documents\deepseek-harness\default-workspace"
+$b     = Join-Path $root "bochstest"
+$edk   = Join-Path $root "edkenv\edk2"
+$tools = Join-Path $root "tools"
+$bochs = Join-Path $edk "..\Bochs\bochs\obj-release\bochs.exe"
+
+function Assert-NoRigOrBuild([string]$Why) {
+  $busy = @(Get-CimInstance Win32_Process -Filter "Name='bochs.exe'")
+  if ($busy.Count -gt 0) {
+    $busy | ForEach-Object { Write-Host ("BUSY bochs pid={0} cmd={1}" -f $_.ProcessId, $_.CommandLine) }
+    throw "refusing to $Why while a rig is running (another agent owns it?)"
+  }
+}
+
+function Build-All {
+  Write-Host "=== build Linux rig (LinuxDropIoApic=TRUE) ==="
+  & powershell -ExecutionPolicy Bypass -File (Join-Path $b "v24_build.ps1") -Tag "${Tag}lin" -LinuxDropIoApic on
+  if ($LASTEXITCODE -ne 0) { throw "Linux rig build failed" }
+
+  $kern = Join-Path $root "tmp\lifeboat_kernel.efi"
+  $s3in = Join-Path $root "tmp\n_initrd.gz"
+  if (-not (Test-Path $kern) -or -not (Test-Path $s3in)) { throw "missing $kern or $s3in" }
+  $efi = Join-Path $b "Sse42HvDxe_${Tag}lin.efi"
+  $lb  = Join-Path $b "lb_$Tag.bin"
+  $lbs = Join-Path $b "lb_${Tag}s3.bin"
+  & python (Join-Path $tools "mk_container.py") $lb --hv $efi --kernel $kern
+  if ($LASTEXITCODE -ne 0) { throw "container build failed" }
+  & python (Join-Path $tools "mk_container.py") $lbs --hv $efi --kernel $kern --initrd $s3in
+  if ($LASTEXITCODE -ne 0) { throw "S3 container build failed" }
+  foreach ($p in @($efi, $lb, $lbs)) {
+    Write-Host ("artifact {0}  {1:N0} B  sha256={2}" -f $p, (Get-Item $p).Length,
+                (Get-FileHash $p -Algorithm SHA256).Hash)
+  }
+}
+
+function Run-Prod {
+  Assert-NoRigOrBuild "run the production rigs"
+  $lb = Join-Path $b "lb_$Tag.bin"
+  $efi = Join-Path $b "Sse42HvDxe_${Tag}lin.efi"
+  if (-not (Test-Path $lb) -or -not (Test-Path $efi)) { throw "run build first" }
+  Write-Host ("pre-run lb sha256={0}" -f (Get-FileHash $lb -Algorithm SHA256).Hash)
+  Write-Host "=== OVMF 2-CPU production rig ==="
+  & powershell -ExecutionPolicy Bypass -File (Join-Path $b "run_p.ps1") -Mode Ovmf -Tag "${Tag}ovmf" `
+      -Seconds 300 -Lb "lb_$Tag.bin" -Efi "Sse42HvDxe_${Tag}lin.efi"
+  Write-Host "=== Clover 2-CPU production rig ==="
+  & powershell -ExecutionPolicy Bypass -File (Join-Path $b "run_p.ps1") -Mode Clover -Tag "${Tag}clover" `
+      -Seconds 300 -Lb "lb_$Tag.bin" -Efi "Sse42HvDxe_${Tag}lin.efi"
+}
+
+function Run-S3 {
+  Assert-NoRigOrBuild "run the 1-CPU S3 rig"
+  $lb = Join-Path $b "lb_${Tag}s3.bin"
+  $efi = Join-Path $b "Sse42HvDxe_${Tag}lin.efi"
+  if (-not (Test-Path $lb)) { throw "run build first" }
+  Write-Host ("pre-run lb sha256={0}" -f (Get-FileHash $lb -Algorithm SHA256).Hash)
+  Write-Host "=== Clover 1-CPU S3 rig (the WAKE-OK regression guard) ==="
+  & powershell -ExecutionPolicy Bypass -File (Join-Path $b "run_p.ps1") -Mode Clover -Tag "${Tag}s3c1" `
+      -Seconds 300 -Lb "lb_${Tag}s3.bin" -Efi "Sse42HvDxe_${Tag}lin.efi" `
+      -Config "bc_p_clover1.txt" -Master "clover_n_s3_master.img" `
+      -StopMarker "S3INIT: WAKE-OK,Kernel panic,S3INIT: FAIL"
+}
+
+function Report {
+  foreach ($pair in @(
+      @("Ovmf",  "${Tag}ovmf",   (Join-Path $b "com1_p_Ovmf_${Tag}ovmf.out"),   (Join-Path $b "com2_p_Ovmf_${Tag}ovmf.out"),   (Join-Path $b "bochs_p_Ovmf_${Tag}ovmf.log")),
+      @("Clover","${Tag}clover", (Join-Path $b "com1_p_Clover_${Tag}clover.out"),(Join-Path $b "com2_p_Clover_${Tag}clover.out"),(Join-Path $b "bochs_p_Clover_${Tag}clover.log")),
+      @("Clover1","${Tag}s3c1",  (Join-Path $b "com1_p_Clover_${Tag}s3c1.out"), (Join-Path $b "com2_p_Clover_${Tag}s3c1.out"), (Join-Path $b "bochs_p_Clover_${Tag}s3c1.log")))) {
+    $mode = $pair[0]; $com1 = $pair[2]; $com2 = $pair[3]; $log = $pair[4]
+    if (-not (Test-Path $com1)) { continue }
+    function C([string]$p, [string]$pat) { if (Test-Path $p) { @(Select-String -Path $p -Pattern $pat -SimpleMatch).Count } else { 0 } }
+    Write-Host ("--- {0} rig ---" -f $mode)
+    Write-Host ("com1 /init={0} WAKE-OK={1} panic={2} brought-up={3}" -f `
+      (C $com1 "Run /init"), (C $com1 "S3INIT: WAKE-OK"), (C $com1 "Kernel panic"), (C $com1 "smp: Brought up"))
+    Write-Host ("com2 KAT PASS={0} FAIL={1} x2apic-ok={2} S3-ARMED={3} VM-entry-fail={4} triple-fault={5} FATAL={6} resets={7}" -f `
+      (C $com2 "KAT] PASS"), (C $com2 "KAT] FAIL"), (C $com2 "x2APIC self-test OK"), (C $com2 "S3 ARMED"),
+      (C $com2 "VM-entry failure:"), (C $com2 "GUEST TRIPLE FAULT"), (C $com2 "FATAL-HALT"), (C $log "resetting"))
+    Write-Host ("log check_CR0={0} gate-flood={1} resetting={2}" -f `
+      (C $log "check_CR0"), (C $log "gate descriptor is not valid"), (C $log "resetting"))
+  }
+}
+
+switch ($Phase) {
+  "build" { Build-All }
+  "prod"  { Run-Prod; Report }
+  "s3"    { Run-S3; Report }
+  "all"   { Build-All; Run-Prod; Run-S3; Report }
+}
+exit 0

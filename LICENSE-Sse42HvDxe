@@ -1,0 +1,116 @@
+Sse42Hv Emulation Disclosure License 1.0
+(BSD-2-Clause-Patent with a mandatory emulation-disclosure condition)
+
+SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
+
+Copyright (c) 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+
+This licence is the BSD 2-Clause "Simplified" License with the patent grant of
+BSD-2-Clause-Patent (the licence EDK II uses) plus one added condition:
+condition 3, which requires anyone who distributes this software to tell the
+end user which of the advertised processor features are provided by software
+emulation rather than by the hardware.  The features in question are listed in
+the NOTICE file that accompanies this software.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. EMULATION DISCLOSURE.  Any distribution of this software, in source or
+   binary form -- and in particular any distribution pre-installed on, bundled
+   with, or delivered as part of the firmware of a hardware product -- must
+   clearly and prominently inform the recipient and the end user, in the
+   product documentation and in any statement of the product's processor
+   capabilities, that the processor features identified in the accompanying
+   NOTICE file are provided by software emulation and are not provided by the
+   hardware.  Distributors must not represent those features as hardware
+   capabilities.  For the avoidance of doubt:
+
+   (a) this condition is a disclosure requirement, not a prohibition: it does
+       not restrict who may distribute the software or in what product;
+
+   (b) "product documentation" means the documentation shipped with the
+       product and any documentation made available to its users, including
+       a product web page or data sheet that states the product's processor
+       capabilities;
+
+   (c) it is satisfied by a statement that is at least as prominent as the
+       statement of the emulated feature it concerns, naming the emulated
+       features explicitly or by reference to the NOTICE file;
+
+   (d) a distributor that does not know whether a given feature is emulated
+       can satisfy the condition by reproducing the NOTICE file, unmodified,
+       in its product documentation.
+
+4. PATENT.  Subject to the terms and conditions of this license, each
+   copyright holder and contributor hereby grants to those receiving rights
+   under this license a perpetual, worldwide, non-exclusive, no-charge,
+   royalty-free, irrevocable (except for failure to satisfy the conditions of
+   this license) patent license to make, have made, use, offer to sell, sell,
+   import, and otherwise transfer this software, where such license applies
+   only to those patent claims, already acquired or hereafter acquired,
+   licensable by such copyright holder or contributor that are necessarily
+   infringed by:
+
+   (a) their Contribution(s) (the licensed copyrights of copyright holders and
+       non-copyrightable additions of contributors, in source or binary form)
+       alone; or
+
+   (b) combination of their Contribution(s) with the work of authorship to
+       which such Contribution(s) was added by such copyright holder or
+       contributor, if, at the time the Contribution is added, such addition
+       causes such combination to be necessarily infringed.  The patent
+       license shall not apply to any other combinations which include the
+       Contribution.
+
+   Except as expressly stated above, no rights or licenses from any copyright
+   holder or contributor is granted under this license, whether expressly, by
+   implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+
+NOTES (not part of the licence terms)
+
+* Why a custom identifier.  Because condition 3 is an addition to
+  BSD-2-Clause-Patent, the result is not that licence and must not be
+  identified as `BSD-2-Clause-Patent`.  It is named here with the SPDX
+  `LicenseRef-` form, which is the SPDX mechanism for a licence that is not on
+  the SPDX licence list.  Tools that only know the SPDX list will report
+  `LicenseRef-Sse42Hv-Disclosure-1.0` as an unknown licence; that is expected.
+
+* Open Source Definition.  The added condition constrains what a distributor
+  must *say*, not who may use the software or for what purpose; it is a notice
+  condition in the same family as conditions 1 and 2.  It is drafted to stay
+  within the Open Source Definition, but note that it is a custom licence: it
+  has not been submitted to the OSI and is not OSI-approved as such.
+
+* Which files.  This licence covers the driver sources of Sse42HvDxe (the files
+  whose `SPDX-License-Identifier` is `LicenseRef-Sse42Hv-Disclosure-1.0`).  The
+  rest of this repository -- `tools\`, `hw\duet\`, `hw\docs\`, `scripts\`,
+  `docs\`, `harness\` and `out\*.md` in the workspace -- is
+  `BSD-2-Clause-Patent`; see LICENSE.  Third-party material keeps its own
+  licence; see NOTICE.
+
+* REUSE.  `reuse lint` expects a licence text at
+  `LICENSES/LicenseRef-Sse42Hv-Disclosure-1.0.txt`.  This file is the
+  canonical text; copy or symlink it there if the repository adopts REUSE.

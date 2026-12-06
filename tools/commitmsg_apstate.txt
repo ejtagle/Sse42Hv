@@ -1,0 +1,22 @@
+feat(apic): drive per-AP INIT/SIPI state from the ICR writes
+
+The ICR instrumentation showed the firmware's real sequence on OVMF, after our
+arming: INIT (all-excluding-self), INIT 0x1, INIT 0x1, SIPI vector 0x99 0x1,
+SIPI 0x99 0x1.  That is the classic INIT-SIPI-SIPI, and it all happens after
+VMXON, so the sender side is where the AP state machine belongs.
+
+VMX_CPU_CONTEXT gains ApState / ApLastSipiVector (0 idle, 1 wait-sipi,
+2 sipi-seen).  The ICR write path decodes the delivery mode, vector, shorthand
+and destination, maps them onto the per-CPU contexts via ApicId, and moves the
+target APs: INIT -> wait-sipi, SIPI -> sipi-seen plus the vector.  Shorthand
+handling covers destination-field, self, all-including-self and
+all-excluding-self.
+
+OVMF: KAT 37/37, x2APIC self-test OK, S3 ARMED, Run /init, 0 panic, 0 resets;
+5 IPI lines, all 5 producing a state change (3 INIT, 2 SIPI), AP launched into
+VMX non-root.  Clover is unaffected (it reports a single CPU, so it issues no
+IPIs).
+
+Next step (b): on SIPI, use ApLastSipiVector to drive the trampoline through
+Sipi.c instead of waiting for an AP-side SIPI exit, which this CPU class does
+not model.

@@ -21,6 +21,10 @@
                             markers is that phase's wall time, so the base
                             phase gives the per-exit cost and each ablation
                             phase gives that component's share of it.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include <Uefi.h>

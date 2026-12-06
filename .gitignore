@@ -1,7 +1,94 @@
-# Build outputs and transient files
+# ---------------------------------------------------------------------------
+# Large-artifact guard for the Sse42Hv repository
+#
+# Git is for source, scripts, patches, docs and *small* binaries only. A file
+# is too big if it is a disk image, an ISO, a firmware volume, a WinPE payload
+# or an upstream source/build tree. Git cannot enforce a byte threshold, so
+# this file blocks the extensions and directory names those artifacts use,
+# and the committed small blobs are re-included explicitly at the end.
+# ---------------------------------------------------------------------------
+
+# Disk images / ISO / virtual disks / archives (0.5-1 GB each)
+*.img
+*.iso
+*.vhd
+*.vhdx
+*.vmdk
+*.qcow2
+*.raw
+*.wim
+*.sdi
+*.tar
+*.tar.*
+*.tgz
+*.gz
+*.lzma
+*.7z
+*.zip
+
+# Firmware volumes and per-run FDs (the committed DUET FV is .Fv, not .fd)
+*.fd
+
+# Build outputs / symbols / object files
 *.obj
-*.efi
+*.lib
+*.dll
 *.map
 *.pdb
-*.bin
+*.idb
+*.ilk
+*.exp
+*.tlog
+*.cod
+*.SBR
 Build/
+**/Build/
+Conf/
+**/Conf/
+obj-release/
+**/obj-release/
+
+# Vendored runtimes and upstream source trees (must never be committed here)
+/tools/perl/
+/tools/cygwin/
+/tools/nasm-3.02/
+/edkenv/
+/edk2/
+/edk2-201808/
+/bochs_usb/
+/clover_src/
+/clover_new/
+/clover_master/
+/cloverbuild/
+
+# Scratch and test evidence at the workspace root. These are rooted (leading
+# slash) so they do NOT hide tools/bochstest, which is committed as rig source.
+/out/
+/bochstest/
+/tmp/
+/symbols/
+/probe_csm/
+/backup/
+
+# Transient files
+*.log
+*.lock
+*.tmp
+__pycache__/
+*.pyc
+
+# ---------------------------------------------------------------------------
+# Re-included small binaries (must come after the ignore rules above).
+#   - tools/*.bin        : 512 B boot-sector probes and beacon payloads
+#   - hw/blobs/**        : the irreplaceable drivers / FV / boot sectors
+#   - hw/docs/out/*.LOG  : one 7 KB Clover r4428 evidence log
+# ---------------------------------------------------------------------------
+!tools/*.bin
+!hw/blobs/**/*.bin
+!hw/blobs/**/*.efi
+!hw/blobs/**/*.EFI
+!hw/blobs/**/*.Fv
+!hw/docs/out/*.LOG
+
+# Keep this file itself
+!.gitignore

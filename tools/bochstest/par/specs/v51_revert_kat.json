@@ -1,0 +1,5 @@
+﻿[
+  { "mode": "Ovmf", "tag": "v51r_kat", "seconds": 180, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v51r_kat.bin", "efi": "Sse42HvDxe_v51r_diag.efi",
+    "stopMarker": "crypto KAT failed", "maxLogMB": 16, "maxComMB": 16, "frames": false }
+]

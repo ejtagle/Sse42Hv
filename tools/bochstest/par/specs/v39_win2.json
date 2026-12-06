@@ -1,0 +1,6 @@
+[
+  { "mode": "WinPE", "tag": "v39w2", "seconds": 2100, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v39_winp.bin", "efi": "Sse42HvDxe_v39_prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 120, "frameEvery": 5,
+    "kd": false, "frames": true }
+]

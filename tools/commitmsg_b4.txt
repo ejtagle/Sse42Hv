@@ -1,0 +1,67 @@
+fix(vm86): program TR and CR4.VME for VM86, add the INT n fallback
+
+Batch B4 plus the four defects that fixing it exposed.  With B1+B2 in place the
+Clover guest finally reaches the real BIOS (CS=0xF0000) and every INT 10h/15h
+there was a #GP that the skip path silently dropped, so the BIOS call never
+happened and its stack frame was lost.
+
+B4(a) TR was never programmed for VM86 - both entry paths inherited whatever the
+firmware/VMCS setup left.  Program the hypervisor's own busy-TSS image
+(selector gVmxHostBlock.GuestTrSelector = 0x18, base = gVmxHostBlock.Tss,
+limit 0x67, AR 0x8B) in VmxEnterVm86RealMode and in SipiSetupVm86Guest, and
+snapshot/restore it around the BSP thunk.
+
+B4(b) "| BIT0 (VME) then & CR4_FIXED1" hides a lost VME completely, and VME is
+what makes the CPU vector a VM86 INT n through the V86 IVT.  Read CR4 back from
+the VMCS after the store and log an ERROR when bit 0 is gone (plus the requested
+CR4/FIXED0/FIXED1 values); the per-CPU result is recorded in Vm86Vme.  Measured
+on this Penryn model: VM86Vme=1 (CR4 0x2629), so VME does survive - but a guest
+`MOV CR4` inside the thunk used to drop it silently (the handler rebuilt CR4
+purely from the guest's value), which is how the INT n #GP storm started.  That
+write now re-asserts VME when the entry path proved FIXED1 accepts it.
+
+B4(c) Software fallback when VME is absent: PUSHF, INT n (push FLAGS/CS/IP with
+IOPL forced to 3, vector through the IVT at n*4, clear IF/TF/RF) and IRET (pop
+the 16-bit frame back), all gated on !Vm86Vme, so the verified VME path is
+untouched.  The 66-prefixed PUSHFD (0x66 9C) needs it even with VME: PUSHFD
+raises #GP in VM86 regardless of VME (SDM Vol. 2B), so that case is emulated
+unconditionally.  No interrupt/task gates - that stays batch C.
+
+Fixing the above made the thunk *exit* reachable for the first time, which
+exposed four more defects, all fixed here because otherwise the guest triple
+faults (measured) and the Clover rig cannot pass:
+
+1. VmxLeaveVm86RealMode clears GuestVm86Mode before the dispatcher's resume
+   tail, so the tail copied the stale VM86 OrigRip/OrigRsp/OrigRflags back into
+   the VMCS: "VMENTER FAIL: Enter to x86-64 guest with RFLAGS.VM" (basic=33).
+   Publish the long-mode values into the shadow as well.
+2. The instruction after the thunk's `mov cr0` that sets PE is
+   `jmp 0:strict dword 0` (EA ..), a legacy encoding that does not exist in
+   64-bit mode but is valid in IA-32e *compatibility* mode - which is where
+   real hardware is, with LMA=1 and CS still 16-bit.  Resuming with the
+   snapshot's CS (L=1) made it #UD and triple-faulted at RIP 0x93.  Resume with
+   CS base/limit 0xFFFF/AR 0x9B and publish the GDTR the stub installed with
+   LGDT, so the far jump resolves through the shadowed GDT.
+3. VMX_TSS_64 was laid out with implicit padding (UINT32 followed by UINT64), so
+   the architectural fields were shifted by 4: the I/O map base landed at
+   offset 108 instead of 102 and RSP0 at 8 instead of 4.  A VME INT n therefore
+   read a zero I/O-map base and computed a redirection-bitmap offset past the
+   TSS limit - Bochs: "v86_redirect_interrupt(): failed to fetch VME redirection
+   bitmap" - and raised #GP instead of vectoring.  Pack the struct and add
+   STATIC_ASSERTs on the three architectural offsets/size.
+4. The descriptor-table instructions (SGDT/SIDT/LGDT/LIDT) read their 6-byte
+   operand at DS+EA with an unsigned disp8.  The firmware's thunk writes them
+   as "2E: lgdt [bx-0x12]" (CS-relative, negative displacement), so the operand
+   was read from the wrong address: the LGDT installed a garbage GDTR
+   (base 0x669D66A9 limit 0xFA1) and the thunk's final far jump died on a null
+   descriptor.  Honour the segment-override prefix and sign-extend disp8; the
+   same LGDT now reads base 0x98130 limit 0x47 with GDT[1]=0xCF92000000FFFF (a
+   64-bit code segment), which is what the far jump needs.
+
+Verified (same binary, both rigs): OVMF KAT 40/0, x2APIC self-test OK, S3
+ARMED, Decompressing -> Run /init, panic 0, resets 0, VM-entry failures 0.
+Clover KAT 40/0, check_CR0=0, resets=0, no "gate descriptor is not valid",
+exactly one [SELFTEST] entry, VM-entry failures 0 - and for the first time the
+thunk completes: the harness reports "driver StartImage -> 0", "kernel boot
+scheduled at ReadyToBoot" and "done" (com1 312 -> 497 bytes) instead of the
+guest running off into CS=0xE82E0, with zero emulated-POPF/POPFD skips.

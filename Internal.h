@@ -1,7 +1,8 @@
 /** @file
   Internal shared types used across the SSE4.2 hypervisor.
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 

@@ -47,7 +47,8 @@
   page is allocated at driver entry as EfiReservedMemoryType (the OS can
   never use or move it) and its content survives S3 via self-refresh.
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 

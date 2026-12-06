@@ -1,0 +1,5 @@
+[
+  { "mode": "Ovmf", "tag": "v56c_kat", "seconds": 240, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v56_kat.bin", "efi": "Sse42HvDxe_v56_diag.efi",
+    "stopMarker": "Run /init", "maxLogMB": 16, "maxComMB": 16, "frames": false }
+]

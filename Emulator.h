@@ -26,7 +26,8 @@
     EMULATOR_STATUS_UD     -> inject #UD (vector 6)
     EMULATOR_STATUS_NM     -> inject #NM (vector 7, device not available)
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 

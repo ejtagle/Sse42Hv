@@ -1,0 +1,53 @@
+# hw/ - the hardware, DUET, Bochs and documentation work
+
+The hypervisor itself lives at the repository root and in `docs/`,
+`Sse42HvSerialLib/`. This directory preserves the *rest* of the project: the
+DUET firmware modifications, the CSM block driver, the USB Bochs rig, the
+evidence write-ups and the small binaries that are hard to rebuild.
+
+```
+hw/
+  duet/       patches against edk2-stable201808, build/probe scripts, README
+  bochs/      USB-enabled Bochs config diff, VS2019 project files, prebuilt exe
+  docs/       out/*.md evidence docs + the workspace docs\ archive
+  blobs/      small irreplaceable drivers/FV/boot sectors/Clover binaries
+```
+
+Start with:
+
+* [`duet/README.md`](duet/README.md) - exact upstream tag, the six patches and
+  what each one fixes, the bs32 VBR patch, and the full build recipe.
+* [`bochs/README.md`](bochs/README.md) - which Bochs build has UHCI/EHCI/OHCI,
+  the exact `config.h`, and how to rebuild the 2.5 MiB executable.
+* [`docs/README.md`](docs/README.md) - what the DUET/CSM/USB/thunk evidence
+  documents record and which hashes in them are stale.
+* [`blobs/README.md`](blobs/README.md) - every committed binary with its role
+  and SHA256.
+* [`../MANIFEST.md`](../MANIFEST.md) - every **large** artifact that is not in
+  git, with size, SHA256 and a rebuild recipe; [`../MANIFEST.sha256`](../MANIFEST.sha256)
+  is the machine-readable list.
+
+## What is deliberately not here
+
+The 610 MB-1 GB disk images, the EDK2/Clover/Bochs upstream trees, the
+Microsoft WinPE payloads and the build environments are not in git. They are
+listed and hashed in `../MANIFEST.md` / `../MANIFEST.sha256`. The rule is:
+**text, patches, docs and small irreplaceable binaries go in git; large
+artifacts get a manifest entry and a rebuild recipe.**
+
+The build scripts under `hw/duet/scripts/` and `tools/` hardcode the original
+absolute workspace root, `C:\Users\ejtagle\Documents\deepseek-harness\default-workspace`,
+because they were preserved as used. Either recreate that layout or edit the
+`ROOT` / `WORKSPACE` variables.
+
+## Provenance in one paragraph
+
+The DUET work is a set of edits on `tianocore/edk2` tag `edk2-stable201808`
+(commit `cb5f4f45`), captured as six `git apply` patches. The CSM block driver
+is a self-contained subset of Intel's CSM `BlockIoDxe`; the launcher and the
+NV runtime-flush hooks are ours. The Bochs executable is a local MSVC 2019
+build of a 3.1.devel tree with USB host controllers and the debugger enabled;
+the config and project files are committed, the whole source tree is not. The
+Clover r4428/r4961 binaries are prebuilt `CLOVERX64.EFI` + `boot7` extracted
+from the old v2.4k payloads. The documentation is the `out/*.md` evidence set
+plus the previously unversioned workspace `docs\` archive.

@@ -1,0 +1,43 @@
+fix(vm86): read the guest EFER shadow, and force RFLAGS[1] on POPF
+
+EmulatorGetPagingState fell back to the HOST IA32_EFER MSR when the VMCS has
+no GUEST_IA32_EFER field (first-gen VT-x, i.e. this emulated Penryn).  In VMX
+root that MSR is LMA=1 while a VM86 thunk runs with GuestEfer=0 and 32-bit
+PAE, so the walker took the PAE PDPT for a PML4, EmulatorReadGuestMemory
+failed, and every VM86 handler that reads the guest stack returned FALSE:
+the 66 9D POPFD and the segment pops were skipped as unhandled #GPs and the
+Thunk16 shim's stack frame never advanced.  Use the per-CPU shadow that
+VmxSetGuestEfer maintains, exactly as GetGuestBytes already did, and mirror
+GetGuestBytes' "VM86 is CPL 3" rule so both walkers agree on the privilege
+level of a VM86 access.
+
+That fix alone exposes the second half: once the POPF handler runs, the next
+VM entry fails with "VMENTER FAIL: RFLAGS[1] cleared".  RFLAGS bit 1 is
+reserved and always reads as 1, but the emulated POPF built RFLAGS from
+(Keep | Popped & Allowed) and bit 1 is in neither set, so the stub's popped
+word cleared it.  Force bit 1; VM (bit 17) and IOPL (bits 12:13) stay in Keep
+and still cannot be changed.
+
+Segment pops lost the stack pointer for the same reason POPF did: they only
+moved the C-side shadow and X86SetGpr64(REG_RSP), and the dispatcher's resume
+tail deliberately skips the Orig* -> VMCS copy while GuestVm86Mode is set, so
+the update never reached the guest (VM entry loads RSP from GUEST_RSP).
+Write VMCS_GUEST_RSP there too.  Base is now derived from exactly the
+selector written: the old code stored Sel & 0xFFF8 but used the full 16-bit
+Sel for the base, which is an invalid VM86 guest state ("bad DS.BASE") for
+any non-paragraph-aligned value; in VM86 the base is simply value << 4.
+
+Audit for the same defect class: every other handler that modifies
+gGuestCurrent->OrigRsp / OrigRflags already VMWRITEs the field in the same
+block (POPF at :245, CR-access, INS/OUTS, CPUID, XSETBV, the resume tail);
+no other handler writes only the Orig* copy.
+
+Verified (same binary, both rigs): OVMF KAT 40/0, x2APIC OK, S3 ARMED,
+Decompressing -> Run /init, panic 0, resets 0, VM-entry failures 0; Clover
+KAT 40/0, check_CR0=0, resets=0, no invalid-gate output, one [SELFTEST]
+entry, VM-entry failures 0.  The Clover guest now reaches the real BIOS at
+CS=0xF0000 instead of running off into CS=0xE82E0: the skip dump moves from
+1x "66 9D" at cs=0x98000 plus 2402x garbage at cs=0xE82E0 to 2430 skips that
+are all real BIOS instructions - 2384x HLT in the ROM idle loop, 28x INT 10h
+at 0xF0679, 4x IRET, plus PUSHF - i.e. exactly the VME-less interrupt path
+that batch B4 addresses.

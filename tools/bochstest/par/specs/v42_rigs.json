@@ -1,0 +1,29 @@
+[
+  { "mode": "Ovmf", "tag": "v42k1", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v42_kat.bin", "efi": "Sse42HvDxe_v42_diag.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Ovmf", "tag": "v42o1", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v42_lin.bin", "efi": "Sse42HvDxe_v42_lin.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Ovmf", "tag": "v42x1", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v42_x2.bin", "efi": "Sse42HvDxe_v42_x2.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Clover", "tag": "v42c2", "seconds": 300, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v42_s3.bin",
+    "efi": "Sse42HvDxe_v42_s3test.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Clover", "tag": "v42c1", "seconds": 300, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v42_s3.bin",
+    "efi": "Sse42HvDxe_v42_s3test.efi",
+    "stopMarker": "S3INIT: WAKE-OK,S3INIT: FAIL,Kernel panic", "cpuCount": 1 },
+
+  { "mode": "WinPE", "tag": "v42w1", "seconds": 1100, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v42_win.bin",
+    "efi": "Sse42HvDxe_v42_prod.efi", "diskMode": "volatile",
+    "maxLogMB": 200, "maxComMB": 64, "maxFrames": 120, "frameEvery": 5,
+    "kd": false, "frames": true }
+]

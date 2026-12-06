@@ -1,0 +1,17 @@
+[
+  {
+    "mode": "Clover",
+    "tag": "v53f_s3c2probe",
+    "seconds": 300,
+    "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img",
+    "lb": "par\\lb_v53_s3.bin",
+    "efi": "Sse42HvDxe_v53_s3test.efi",
+    "diskMode": "volatile",
+    "stopMarker": "S3INIT: WAKE-OK",
+    "cpuCount": 2,
+    "maxLogMB": 16,
+    "maxComMB": 16,
+    "frames": false
+  }
+]

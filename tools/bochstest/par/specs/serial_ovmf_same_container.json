@@ -1,0 +1,3 @@
+[
+  { "mode": "Ovmf", "tag": "par_s3", "seconds": 420, "lb": "par\\lb_par_lin.bin" }
+]

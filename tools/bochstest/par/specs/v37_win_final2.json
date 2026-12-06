@@ -1,0 +1,11 @@
+[
+  { "mode": "WinPE", "tag": "v37w4", "seconds": 1800, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v37_win_merge.bin", "efi": "Sse42HvDxe_v37prod_merge.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 60, "frameEvery": 5,
+    "kd": false, "frames": true },
+
+  { "mode": "WinPE", "tag": "v37L1", "seconds": 1800, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v37_win.bin", "efi": "Sse42HvDxe_v37prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 60, "frameEvery": 5,
+    "kd": false, "frames": true }
+]

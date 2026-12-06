@@ -1,0 +1,83 @@
+[
+  {
+    "mode": "Ovmf",
+    "tag": "v56f_kat",
+    "seconds": 260,
+    "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v56_kat.bin",
+    "efi": "Sse42HvDxe_v56_diag.efi",
+    "stopMarker": "Run /init",
+    "maxLogMB": 16,
+    "maxComMB": 16,
+    "frames": false
+  },
+  {
+    "mode": "Ovmf",
+    "tag": "v56f_lin",
+    "seconds": 260,
+    "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v56_lin.bin",
+    "efi": "Sse42HvDxe_v56_lin.efi",
+    "stopMarker": "Run /init",
+    "maxLogMB": 16,
+    "maxComMB": 16,
+    "frames": false
+  },
+  {
+    "mode": "Ovmf",
+    "tag": "v56f_x2",
+    "seconds": 260,
+    "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v56_x2.bin",
+    "efi": "Sse42HvDxe_v56_x2.efi",
+    "stopMarker": "Run /init",
+    "maxLogMB": 16,
+    "maxComMB": 16,
+    "frames": false
+  },
+  {
+    "mode": "Clover",
+    "tag": "v56f_clov",
+    "seconds": 260,
+    "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img",
+    "lb": "par\\lb_v56_s3.bin",
+    "efi": "Sse42HvDxe_v56_s3test.efi",
+    "diskMode": "volatile",
+    "stopMarker": "Run /init",
+    "cpuCount": 2,
+    "maxLogMB": 16,
+    "maxComMB": 16,
+    "frames": false
+  },
+  {
+    "mode": "Clover",
+    "tag": "v56f_s3c2",
+    "seconds": 320,
+    "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img",
+    "lb": "par\\lb_v56_s3.bin",
+    "efi": "Sse42HvDxe_v56_s3test.efi",
+    "diskMode": "volatile",
+    "stopMarker": "S3INIT: WAKE-OK",
+    "cpuCount": 2,
+    "maxLogMB": 16,
+    "maxComMB": 16,
+    "frames": false
+  },
+  {
+    "mode": "Clover",
+    "tag": "v56f_s3c1",
+    "seconds": 320,
+    "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img",
+    "lb": "par\\lb_v56_s3.bin",
+    "efi": "Sse42HvDxe_v56_s3test.efi",
+    "diskMode": "volatile",
+    "stopMarker": "S3INIT: WAKE-OK",
+    "cpuCount": 1,
+    "maxLogMB": 16,
+    "maxComMB": 16,
+    "frames": false
+  }
+]

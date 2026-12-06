@@ -1,0 +1,6 @@
+[
+  { "mode": "WinPE", "tag": "v37L1", "seconds": 1500, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v37_win.bin", "efi": "Sse42HvDxe_v37prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 40, "frameEvery": 10,
+    "kd": false, "frames": true }
+]

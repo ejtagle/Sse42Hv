@@ -1,5 +1,9 @@
 /** @file
   MADT rewrite: advertise Local x2APIC structures instead of the xAPIC ones.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 #ifndef SSE42HV_MADT_X2APIC_H
 #define SSE42HV_MADT_X2APIC_H

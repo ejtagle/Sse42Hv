@@ -1,0 +1,27 @@
+fix(vm86): keep the thunk's VM86 state alive across the resume tail
+
+Four defects kept the CloverEFI BIOS thunk from ever entering VM86:
+
+  * VmxEnterVm86RealMode stored the *live* EFER MSR as the save value (in VMX
+    root that is the host's) and never cleared LME/LMA.  The dispatcher's
+    resume tail then derived the VM-entry IA-32e control from a shadow that
+    still had LMA=1, re-arming IA-32e for a RFLAGS.VM=1 guest.  The shadow is
+    now the save value, LME|LMA are cleared on entry and restored in
+    VmxLeaveVm86RealMode.
+  * VmxPrepareGuestEntryMode forces IA-32e off whenever GuestVm86Mode is set,
+    so the invariant holds even if a path forgets the shadow.
+  * The ExitActionResume tail wrote gGuestCurrent->Orig{RIP,RFLAGS,RSP} over
+    the VM86 state unconditionally.  Those still hold the long-mode values
+    from the MOV CR0 exit that triggered the thunk, so RIP jumped back to
+    long-mode code and RFLAGS lost VM=1.  The write-back is skipped while
+    GuestVm86Mode; the VM86 handlers write the fields they change.
+  * CS is written with base = selector shifted left 4: a VM86 guest-state
+    check requires every segment base to equal that, and CS base 0 failed it.
+
+Clover/BIOS with this: check_CR0=0, no 3rd (13) exception, no reset, a single
+[SELFTEST] entry, markers A..G, KAT 33/33 PASS under Clover, and the guest
+state at the failing entry is now a legal VM86 state (CS 0x9800 base 0x98000,
+limits 0xFFFF, AR 0xF3, GDTR/IDTR 0/0xFFFF, RFLAGS 0x20002, IA-32e off).
+The entry still fails with basic=33, so one check beyond the visible fields is
+still unhappy; the next step is to surface Bochs's own VMENTER FAIL line.
+OVMF unaffected: 33/33 KAT, x2APIC OK, S3 ARMED, Run /init, no panic.

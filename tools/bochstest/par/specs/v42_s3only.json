@@ -1,0 +1,6 @@
+[
+  { "mode": "Clover", "tag": "v42h_c1", "seconds": 360, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v42f_s3.bin",
+    "efi": "Sse42HvDxe_v42_s3test.efi",
+    "stopMarker": "S3INIT: WAKE-OK,S3INIT: FAIL,Kernel panic", "cpuCount": 1 }
+]

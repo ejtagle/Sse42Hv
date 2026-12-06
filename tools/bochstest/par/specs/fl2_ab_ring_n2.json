@@ -1,0 +1,28 @@
+[
+    {
+        "mode":  "WinPE",
+        "tag":  "fl2_ab_r1",
+        "seconds":  900,
+        "baseConfig":  "bc_w_run_shell3.txt",
+        "master":  "winpe_m2_pristine.img",
+        "lb":  "Sse42HvDxe_fastlogab_ring-noisy.efi",
+        "efi":  "Sse42HvDxe_fastlogab_ring-noisy.efi",
+        "diskMode":  "volatile",
+        "frames":  true,
+        "ring":  true,
+        "bochs":  "C:\\Users\\ejtagle\\Documents\\deepseek-harness\\default-workspace\\edkenv\\Bochs\\bochs\\obj-release\\bochs-logring.exe"
+    },
+    {
+        "mode":  "WinPE",
+        "tag":  "fl2_ab_r2",
+        "seconds":  900,
+        "baseConfig":  "bc_w_run_shell3.txt",
+        "master":  "winpe_m2_pristine.img",
+        "lb":  "Sse42HvDxe_fastlogab_ring-noisy.efi",
+        "efi":  "Sse42HvDxe_fastlogab_ring-noisy.efi",
+        "diskMode":  "volatile",
+        "frames":  true,
+        "ring":  true,
+        "bochs":  "C:\\Users\\ejtagle\\Documents\\deepseek-harness\\default-workspace\\edkenv\\Bochs\\bochs\\obj-release\\bochs-logring.exe"
+    }
+]

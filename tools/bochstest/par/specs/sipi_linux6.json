@@ -1,0 +1,25 @@
+[
+  { "mode": "Ovmf", "tag": "sipi_ovmf2", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v36_lin.bin", "efi": "Sse42HvDxe_v36lin.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Ovmf", "tag": "sipi_x2", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v36_x2.bin", "efi": "Sse42HvDxe_v36x2.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Ovmf", "tag": "sipi_kat", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v36_kat.bin", "efi": "Sse42HvDxe_v36diag.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Clover", "tag": "sipi_clov2", "seconds": 420, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v36_s3.bin", "efi": "Sse42HvDxe_v36s3test.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Clover", "tag": "sipi_s3c1", "seconds": 420, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v36_s3.bin", "efi": "Sse42HvDxe_v36s3test.efi",
+    "stopMarker": "S3INIT: WAKE-OK,S3INIT: FAIL,Kernel panic", "cpuCount": 1 },
+
+  { "mode": "Clover", "tag": "sipi_s3p2", "seconds": 240, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v36_s3.bin", "efi": "Sse42HvDxe_v36s3test.efi",
+    "cpuCount": 2 }
+]

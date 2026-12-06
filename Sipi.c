@@ -103,12 +103,13 @@
   does not handle, the AP will halt with a diagnostic log line and
   the maintainer can extend the table.
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 
-  Provenance note: the "Z.ai" copyright line is boilerplate from the
-  assistant that drafted this file; the user owns the code.  See
-  CHANGES_v0.24.0.md -5 for the full provenance statement.
+  Attribution: the author and copyright holder is named in AUTHORS at the
+  repository root.  AI tools and human reviewers contributed assistance and
+  review only; they are not authors and hold no copyright in this file (CREDITS).
 **/
 
 #include <Uefi.h>

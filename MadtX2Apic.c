@@ -17,6 +17,10 @@
   The rewritten table is larger than the original, so it is rebuilt into ACPI
   NVS memory and the XSDT/RSDT entry is repointed at it; both checksums are
   recomputed.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include "Internal.h"

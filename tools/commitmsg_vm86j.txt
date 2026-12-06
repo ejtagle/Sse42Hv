@@ -1,0 +1,23 @@
+fix(vm86): only leave VM86 on a CR0 write that sets PE
+
+HandleVm86Privileged treated *any* MOV CR0 from a VM86 guest as "the thunk is
+returning to protected mode" and called VmxLeaveVm86RealMode.  The real stub
+(disassembled from physical 0x98000, the CSM's real-mode entry) uses MOV CR0
+twice in opposite directions, and its first use is the teardown: it clears
+CR0.PE as part of *entering* real mode, which is the very write that made
+VmxEnterVm86RealMode convert the guest to VM86.  Leaving VM86 there put the CPU
+back in long mode in the middle of the 16-bit sequence, so every following
+real-mode byte #GP'd - the "F0 3D 00 C0 9F 53" storm.
+
+The handler now looks at the value: PE=0 means "already in VM86, honour and
+advance"; PE=1 means "returning to protected mode", restores the long-mode
+snapshot as before.
+
+Clover/BIOS with this: the #GP storm at CS 0x9800 is over and the stub runs on
+into its next phase - the guest now far-transfers to CS base 0xE82E and takes
+#UD at RIP 0,1,2,... (executing at a base that is the selector value, not
+selector<<4, so it lands in the wrong bytes).  That is the next layer: the
+VM86 far transfer / segment base handling on the way back out of the stub.
+
+Clean otherwise: check_CR0=0, PDPTR=0, resets=0, no invalid-gate flood, one
+[SELFTEST] entry, KAT 33/33.

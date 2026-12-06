@@ -1,0 +1,19 @@
+fix(vm86): fetch skip-path instruction bytes at CS.base+EIP
+
+HandleException's VM86 unhandled-#GP diagnostic and the LOCK/REP skip-size
+heuristic read instruction bytes at raw gGuestCurrent->OrigRip.  VM86 EIP is
+an offset from CS.base, and the firmware thunk runs at CS.base 0x98000, so
+those reads hit physical 0-64K instead of the instruction:
+
+  VM86: unhandled #GP at cs=0x98000 rip=0x103 lin=0x98103 len=1
+        bytes=F0 3D 00 C0 9F 53 FF 00 - skipping
+
+The bogus 0xF0 then matched the LOCK/REP branch and forced SkipLen = 1, so
+"66 9D" was skipped as two one-byte instructions instead of one two-byte
+instruction.  Use GuestRipLinear() for the fetch (and for the diagnostic
+dump), matching what DumpExceptionFault and the log's lin= field already do.
+After the fix the same fault logs len=2 bytes=66 9D 66 67 8D 64 24 04.
+
+Clover/SeaBIOS unchanged otherwise: KAT 0 failures, check_CR0=0, resets=0,
+no invalid-gate output, one [SELFTEST] entry.  OVMF: KAT 40/40, x2APIC
+self-test OK, S3 ARMED, Decompressing -> Run /init, 0 panic, 0 resets.

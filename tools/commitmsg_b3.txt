@@ -1,0 +1,30 @@
+fix(vm86): bound the unhandled-#GP skip report instead of one line per skip
+
+The VM86 "skip the instruction and advance RIP" path logged every skip
+unconditionally.  Because a skipped instruction loses its architectural effect,
+the guest usually faults on the same kind of instruction forever, so the log
+was dominated by the diagnostic: measured 2402 identical lines in a single
+RELEASE Clover boot (562 KB of host log, 360 KB of it this message), and they
+buried every other line of the run.
+
+Note the premise this fixes: the message is DEBUG_ERROR and the driver's
+PcdDebugPrintErrorLevel is ERROR|INFO, so it is NOT compiled out in RELEASE -
+the measured 2402 lines came from a RELEASE build.  The defect is the volume,
+not the channel, so the channel stays DEBUG_ERROR (the same one the fault dump
+uses) and only the rate changes:
+
+  * the first 8 skips print in full - bytes, CS:IP, len, plus the CR0/CR4/
+    RFLAGS/EFER/RSP follow-up line - and a marker line says the budget is spent;
+  * after that, every 200th skip still names the instruction (bytes + CS:IP)
+    and carries the running skip number, so a skip that never stops remains
+    visible with its total count.
+
+Measured with the same guest state as the unbounded log (B1+B2 + this commit,
+RELEASE, Clover): 2430 skips produce 8 detail lines plus 13 summaries instead
+of 2430 lines - 116x fewer lines for identical information, and the run's host
+log drops from 562 KB to 176 KB.  In the final B4 state the same guest produces
+no skips at all, but the HLT idle loop alone reaches ~260k skips in 76 s and is
+still summarised in ~1300 lines instead of 260k.
+
+Clover: KAT 40/0, check_CR0=0, resets=0, no invalid-gate output, one [SELFTEST]
+entry, VM-entry failures 0 (unchanged; this commit only changes logging).

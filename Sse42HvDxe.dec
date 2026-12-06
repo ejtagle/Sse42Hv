@@ -3,7 +3,8 @@
 #  Exposes the public protocol by which other DXE drivers can query
 #  whether the SSE4.2 hypervisor is active.
 ##
-#  Copyright (c) 2024, Z.ai. All rights reserved.<BR>
+#  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.<BR>
+#  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com><BR>
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
 

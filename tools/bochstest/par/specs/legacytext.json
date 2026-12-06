@@ -1,0 +1,6 @@
+[
+  { "mode": "Clover", "tag": "legacytext", "seconds": 150, "baseConfig": "bc_usb_legacy.txt",
+    "master": "usb_legacy_exact.img", "lb": "par\\lb_hw_view.bin", "efi": "Sse42HvDxe_hw_hw.efi",
+    "diskMode": "copy", "stopMarker": "", "maxLogMB": 200, "maxComMB": 64,
+    "frames": false, "cpuCount": 2 }
+]

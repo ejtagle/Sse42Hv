@@ -13,7 +13,8 @@
     * The platform reset (8042 0x64/0xFE) is PCD-gated and DEFAULT OFF.  A
       frozen screen is the evidence; a reboot destroys it.
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 

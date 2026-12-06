@@ -1,0 +1,5 @@
+[
+  { "mode": "Ovmf", "tag": "v48c_fail", "seconds": 45, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v48_fail.bin", "efi": "Sse42HvDxe_v48_failtest.efi",
+    "stopMarker": "FAIL-CLOSED", "maxLogMB": 16, "maxComMB": 16, "frames": false }
+]

@@ -1,0 +1,37 @@
+fix(emulator): PCMPxSTRx imm8[1]=1 selects signed comparisons
+
+PcmpxstrCompute decoded the sign select backwards: SDM Vol. 2B says
+imm8[1]=1 means signed data, but the code set Signed when the bit was
+clear.  Every signed/unsigned range search therefore returned the
+opposite answer.
+
+The KATs encoded the same inversion: the two "signed" range vectors
+carried imm8=0x05 (unsigned words) and imm8=0x04 (unsigned bytes), and
+the pre-fix emulator treated them as signed, so 37/37 passed while
+testing the wrong convention.  Correct them to 0x07 (signed words) and
+0x06 (signed bytes); expected ECX stays 0 because the signed intervals
+[-7,+10] and [-2,+2] contain B[0].  Under the old code those vectors now
+fail (unsigned -> empty range -> ECX = lane count).  Also fix the stale
+0x0C comment on the word equal-ordered vector (it carries 0x0D).
+
+Three more bugs in the same word-form flags/index block, all keyed off a
+hardcoded 16 instead of 16/Width lanes:
+  * ZF tested LanesB != 0xFFFF, so every word-form result set ZF; SDM
+    says ZF = B shorter than 8 words.  SF had the same 16 hardcode, and
+    its implicit-length scan looked for a zero *byte*, so ASCII word
+    strings (zero high byte in every lane) always set SF.
+  * With no match, ECX was set to 16; SDM says 16 (8) - the word form
+    must return 8.
+
+New KATs (count 37 -> 40):
+  PCMPISTRI_byte_ranges_signboundary imm8=0x06, A={-16,+16},
+    B={-1,+15}: signed -> IntRes1=0b11, ECX=0, CF=1; unsigned -> empty
+    interval, ECX=16, CF=0.  This is the sign-boundary vector the old
+    suite lacked: it gives opposite answers under the two conventions.
+  PCMPISTRI_word_full_len imm8=0x03: 8 non-null word lanes in both
+    operands; ZF and SF must be clear (the old code set both).
+  PCMPISTRI_word_nomatch_idx imm8=0x03: A={1}, B={2}; ECX must be 8.
+
+OVMF: KAT 40/40, x2APIC self-test OK, S3 ARMED, Decompressing ->
+Run /init, 0 panic, 0 resets.  Clover/SeaBIOS: KAT 0 failures,
+check_CR0=0, resets=0, no invalid-gate flood, one [SELFTEST] entry.

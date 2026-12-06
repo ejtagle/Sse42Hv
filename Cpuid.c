@@ -53,7 +53,8 @@
       The leaf stays because a guest only needs CPUID.1:ECX[31] plus a
       well-formed 0x40000000 leaf to know it is virtualised.
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 

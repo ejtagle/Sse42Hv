@@ -2,7 +2,8 @@
 #  SSE4.2 Hypervisor DSC - package build description.
 #  Builds the single DXE driver module for X64.
 ##
-#  Copyright (c) 2024, Z.ai. All rights reserved.<BR>
+#  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.<BR>
+#  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com><BR>
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
 

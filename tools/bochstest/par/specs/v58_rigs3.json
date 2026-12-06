@@ -1,0 +1,47 @@
+[
+ {
+  "mode": "Clover",
+  "tag": "v58s_clov",
+  "seconds": 240,
+  "baseConfig": "bc_master_s3.txt",
+  "master": "clover_n_s3_master.img",
+  "lb": "par\\lb_hw_s3.bin",
+  "efi": "v58_hw_s3test.efi",
+  "diskMode": "volatile",
+  "stopMarker": "Run /init",
+  "cpuCount": 2,
+  "maxLogMB": 16,
+  "maxComMB": 16,
+  "frames": false
+ },
+ {
+  "mode": "Clover",
+  "tag": "v58s_s3c2",
+  "seconds": 280,
+  "baseConfig": "bc_master_s3.txt",
+  "master": "clover_n_s3_master.img",
+  "lb": "par\\lb_hw_s3.bin",
+  "efi": "v58_hw_s3test.efi",
+  "diskMode": "volatile",
+  "stopMarker": "S3INIT: WAKE-OK",
+  "cpuCount": 2,
+  "maxLogMB": 16,
+  "maxComMB": 16,
+  "frames": false
+ },
+ {
+  "mode": "Clover",
+  "tag": "v58s_s3c1",
+  "seconds": 280,
+  "baseConfig": "bc_master_s3.txt",
+  "master": "clover_n_s3_master.img",
+  "lb": "par\\lb_hw_s3.bin",
+  "efi": "v58_hw_s3test.efi",
+  "diskMode": "volatile",
+  "stopMarker": "S3INIT: WAKE-OK",
+  "cpuCount": 1,
+  "maxLogMB": 16,
+  "maxComMB": 16,
+  "frames": false
+ }
+]

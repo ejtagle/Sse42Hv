@@ -1,0 +1,27 @@
+fix(vm86): re-project the PAE PDPTEs before every entry (second entry now works)
+
+The CR3 dump at the failing second entry settled the question the exit reason
+could not:
+
+  guest CR3 = 0x3FB61000   Pdpt32Phys = 0x3FB61000   Cr3Reasserts = 4
+  CR3[0] = 0x3F01E021  CR3[1] = 0x3F01F001
+  CR3[2] = 0x3F020001  CR3[3] = 0x3F021001
+
+So the re-assert *did* run and CR3 *was* the 32-bit PDPT - the table itself was
+the problem.  Each entry is address | P | A: walking the table sets the A bit in
+memory (Bochs does it, and so does hardware), and a legacy PAE PDPTE has no A,
+PWT, PCD or permission bits - the reserved mask is bits 1-2 and 5-8 (SDM Vol. 3A
+4.4.1, and Bochs's PAGING_PAE_PDPTE_RESERVED_BITS = 0xFFF00000000001E6).  Hence
+the *first* entry passed and the *second* one failed the VM-entry PDPTR check.
+
+Fix: VmxPrepareGuestEntryMode re-projects the four entries as address | P (which
+is what VmxHost built) before re-asserting CR3 for a VM86 guest.  Clearing those
+bits is correct on hardware too, since they are reserved there.
+
+Clover/BIOS with this: PDPTR failure gone (0 occurrences), check_CR0=0, no
+3rd (13) exception, no reset, one [SELFTEST] entry, markers A..G, KAT 33/33.
+The thunk now gets past the second entry and faults on its next instruction in a
+#GP loop at rip=0xD1 err=0x6B (selector 0x68|RPL3); the instruction dump is
+unavailable because the byte walker reads CR3 as a PML4 while the guest is PAE -
+that walker, and the handling of that #GP, are the next layer.
+OVMF unaffected: 33/33 KAT, x2APIC OK, S3 ARMED, Run /init, no panic, 0 resets.

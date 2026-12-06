@@ -61,7 +61,8 @@
   Total reported size: 576 bytes (0x240).  This matches what Windows
   expects to see in CPUID.0DH:EBX when XCR0 = 0x3.
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 

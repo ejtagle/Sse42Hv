@@ -1,5 +1,9 @@
 ## @file
 #  Sse42Hv self-test harness: loads the hypervisor blob and exercises POPCNT/SSE4.2.
+#
+#  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.<BR>
+#  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com><BR>
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
 [Defines]
   INF_VERSION                    = 0x00010005

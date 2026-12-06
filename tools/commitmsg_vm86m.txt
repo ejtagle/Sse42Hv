@@ -1,0 +1,27 @@
+fix(vm86): ignore LGDT/LIDT from a VM86 guest so the IVT stays the vector table
+
+Debugger run at the point the shim returns into the caller showed the IDTR as
+base 0x501C9000 / limit 0x5018 - a long-mode IDT - instead of the 0/0xFFFF that
+VmxEnterVm86RealMode installs.  Cause: the 16-bit code executes LIDT (and LGDT),
+which #GPs in VM86, and HandleVm86Privileged's 0F 01 emulation dutifully
+programmed the VMCS with the caller's protected-mode tables.  From then on every
+exception delivery inside VM86 went through a long-mode IDT, produced "gate
+descriptor is not valid" by the million and could never be delivered.
+
+A VM86 guest has no descriptor tables of its own: its vectors are the real-mode
+IVT at 0.  So LGDT/LIDT are now ignored while GuestVm86Mode - the instruction is
+skipped and GDTR/IDTR are forced back to base 0 / limit 0xFFFF.  The stub's
+SGDT/SIDT/LGDT/LIDT dance is satisfied by doing nothing, because it reloads its
+own tables when it returns to protected mode.
+
+Clover/BIOS with this: "VM86: LIDT ignored at rip=0xF7" appears, the invalid-gate
+flood stays at 0, check_CR0=0, PDPTR=0, resets=0, one [SELFTEST] entry, KAT
+33/33.
+
+Remaining, with the frame now read from the right place (SS 0x9000:SP 0x8FF6 =
+linear 0x98FF6): the value E82E - the CS the guest ends up in - sits at
+0x98FF2, so the shim's retfd really does return to CS 0xE82E, and the code at
+0xE82E0 reads FF FF (uninitialised).  In other words the caller's 16-bit code
+was never copied into its real-mode segment: the segment is the one Thunk16's
+caller was supposed to fill, and it is empty.  That is a caller-side/question of
+which thunk we are catching, not a VM86-state problem.

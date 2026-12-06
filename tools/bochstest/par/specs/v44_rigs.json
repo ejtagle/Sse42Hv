@@ -1,0 +1,19 @@
+[
+  { "mode": "Ovmf", "tag": "v44r_kat", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v44_kat.bin", "efi": "Sse42HvDxe_v44_diag.efi",
+    "stopMarker": "Run /init", "maxLogMB": 16, "maxComMB": 16, "frames": false },
+  { "mode": "Ovmf", "tag": "v44r_ovmf", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v44_lin.bin", "efi": "Sse42HvDxe_v44_lin.efi",
+    "stopMarker": "Run /init", "maxLogMB": 16, "maxComMB": 16, "frames": false },
+  { "mode": "Ovmf", "tag": "v44r_x2", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v44_x2.bin", "efi": "Sse42HvDxe_v44_x2.efi",
+    "stopMarker": "Run /init", "maxLogMB": 16, "maxComMB": 16, "frames": false },
+  { "mode": "Clover", "tag": "v44r_clov", "seconds": 300, "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v44_s3.bin", "efi": "Sse42HvDxe_v44_s3test.efi",
+    "diskMode": "volatile", "stopMarker": "Run /init", "cpuCount": 2,
+    "maxLogMB": 16, "maxComMB": 16, "frames": false },
+  { "mode": "Clover", "tag": "v44r_s3c1", "seconds": 300, "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v44_s3.bin", "efi": "Sse42HvDxe_v44_s3test.efi",
+    "diskMode": "volatile", "stopMarker": "S3INIT: WAKE-OK", "cpuCount": 1,
+    "maxLogMB": 16, "maxComMB": 16, "frames": false }
+]

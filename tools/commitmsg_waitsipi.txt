@@ -1,0 +1,63 @@
+fix(smp): self-started APs park in WAIT_FOR_SIPI and the OS's SIPI launches them
+
+Clover never starts its second CPU; the driver starts it itself with
+INIT-SIPI-SIPI into a low-page stub, and the AP VMXONs/VMLAUNCHes into
+non-root.  The old design parked that AP in HLT and expected the OS's INIT to
+wake it.  Measured with an env-gated diagnostic emulator build: the FIRST
+probe INIT was delivered, latched, woke the AP and produced a real reason-3
+exit - and the AP then #UD'd inside VmxAsmHostEntry's XMM spill, because the
+self-start stub had set only CR4.PAE on the AP (host-state CR4 = 0x2020, no
+OSFXSR/OSXMMEXCPT; `movdqu %xmm1, 0xa0(%r11)` is #UD there).  The private
+VMX-root IDT turned that into a silent cli/hlt, the AP stayed in VMX root with
+INIT masked, and every later probe INIT was dropped as a consequence.  A real
+Wolfdale would behave identically, so the fix belongs in the design.
+
+The park:
+
+  * the stub loads CR4 (the BSP's, | PAE) as well as CR0/CR3, so the AP enters
+    VMX in the same environment as the BSP (OSFXSR/OSXMMEXCPT included);
+  * the AP is launched straight into the WAIT_FOR_SIPI guest activity state
+    (SelfStarted + raw IA32_VMX_MISC bit 8), so it executes no guest
+    instruction and only a SIPI can leave the state.  Hardware without that
+    activity state (Penryn/Wolfdale: bit 8 = 0) keeps the ACTIVE+HLT park and
+    the INIT kick;
+  * SelfStarted/SelfStartVector survive VmxInitializeForCpu's ZeroMem.
+
+The handshake (bounded, never a sleep):
+
+  * the AP publishes SelfStartPhase=1 after VmxInitializeForCpu and just before
+    VMLAUNCH; the BSP waits for it (bounded) and treats phase 2 as failure;
+  * the gate probes with a real SIPI at the stub vector.  HandleSipi acks
+    (SipiAckCount), re-parks the CPU in WAIT_FOR_SIPI and clears
+    ProbeSipiPending; the probe therefore proves "VMXON + VM entry + reason-4
+    exit + handler" end to end.  No ack in 8 bounded attempts leaves the CPU
+    out of the MP map and the MADT - we still never advertise a CPU we cannot
+    start.
+
+The launch is a SIPI:
+
+  * xAPIC guest (Clover's actual configuration): the OS's own INIT-SIPI-SIPI
+    reaches the real LAPIC; the INIT is a no-op transition in WAIT_FOR_SIPI and
+    the first SIPI is the reason-4 exit that runs SipiEmulateAndLaunch;
+  * x2APIC guest: the trapped ICR write kicks with ApicSendSipi(ApicId,
+    vector) instead of the old INIT kick, and an INIT aimed only at parked CPUs
+    is withheld (forwarding it would leave a pending INIT that resets the AP
+    after the SIPI on hardware that latches INIT in wait-for-SIPI);
+  * HandleInit keeps the WAIT_FOR_SIPI park if an INIT does arrive, and
+    HandleSipi clears SipiPark once the trampoline is launched.
+
+Clover keeps xAPIC + the firmware IO-APIC: the entry-time x2APIC lock is
+removed for this case because locking x2APIC drops the IO-APIC from the MADT
+and this guest then falls back to the LAPIC timer and hangs at "PM: RTC time"
+in a timer storm (measured).  The self-start SIPI needs no trapped ICR.
+
+Verified both rigs.  Clover: smp: Brought up 1 node, 2 CPUs, /init, MADT 2
+type-9, 40/40 KAT, resets 0, gate 0, VM-entry failures 0, triple faults 0
+(reason-4 exits: probe + OS SIPI).  OVMF unchanged: 2 CPUs, 40/40, x2APIC OK,
+S3 ARMED, 2 type-9, /init, resets 0; PI S3 cycle still suspends, resumes,
+re-arms and re-launches the BSP (the pre-existing 2-CPU AP park-stub prefetch
+panic is untouched).  Details: docs/CLOVER_AP_SELFSTART_WAIT_SIPI.md.
+
+Artifact: out/Sse42HvDxe_RELEASE.efi 204,768 B
+sha256 9BF688F725C46186FA8392251020D1EA5AE61F142D04AEE9AA824DE91711EC54
+(reproducible).

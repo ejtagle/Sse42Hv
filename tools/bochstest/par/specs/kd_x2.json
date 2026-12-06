@@ -1,0 +1,30 @@
+[
+  {
+    "mode": "WinPE",
+    "tag": "par_k1",
+    "seconds": 480,
+    "master": "winpe_usb4.img",
+    "lb": "par\\lb_par_win.bin",
+    "baseConfig": "bc_w_kdpipe.txt",
+    "stopMarker": "",
+    "kd": true,
+    "frames": true,
+    "geom": "1280x800x32,0xC0000000",
+    "maxFrames": 10,
+    "frameEvery": 30
+  },
+  {
+    "mode": "WinPE",
+    "tag": "par_k2",
+    "seconds": 480,
+    "master": "winpe_usb4.img",
+    "lb": "par\\lb_par_win.bin",
+    "baseConfig": "bc_w_kdpipe.txt",
+    "stopMarker": "",
+    "kd": true,
+    "frames": true,
+    "geom": "1280x800x32,0xC0000000",
+    "maxFrames": 10,
+    "frameEvery": 30
+  }
+]

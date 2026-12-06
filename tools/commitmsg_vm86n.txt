@@ -1,0 +1,22 @@
+feat(vm86): virtualise GDTR/IDTR for the guest instead of discarding LGDT/LIDT
+
+A VM86 guest cannot own the descriptor tables - its vectors must come from the
+real-mode IVT at 0 - so LGDT/LIDT from a VM86 guest are not applied to the
+hardware.  Discarding them entirely, though, breaks the guest's model of the
+world: the firmware saves the tables with SGDT/SIDT, installs its own, and
+later expects to read its own values back.  So the values are now recorded in
+per-CPU shadow fields (Internal.h: Vm86ShadowGdtrBase/Limit,
+Vm86ShadowIdtrBase/Limit), the hardware GDTR/IDTR are forced back to
+base 0 / limit 0xFFFF, and SGDT/SIDT report the shadow back to the guest.  The
+guest sees exactly what it programmed; the CPU keeps using the IVT.
+
+Clover/BIOS with this: "VM86: LIDT virtualised at rip=0xF7 -> base=0x501C9000
+limit=0x5018" (the caller's protected-mode IDT, now only reflected to the
+guest), check_CR0=0, PDPTR=0, resets=0, invalid-gate flood 0, one [SELFTEST]
+entry, KAT 33/33.
+
+The next layer is caller-side, not VM86-state: the shim's retfd returns to
+CS 0xE82E and the code there is FF FF - the segment's real-mode buffer was never
+filled - so the question is which thunk we are catching and why its buffer is
+empty (Clover's LegacyBios/Thunk RealModeBuffer setup, per
+clover_master\clover-master\LegacyBios\Thunk\Thunk.c).

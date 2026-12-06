@@ -1,0 +1,10 @@
+[
+  { "mode": "Ovmf", "tag": "hwv_view_ovmf", "seconds": 260, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_hw_view.bin", "efi": "Sse42HvDxe_hw_hw.efi",
+    "stopMarker": "Run /init", "maxLogMB": 16, "maxComMB": 16, "frames": false },
+
+  { "mode": "Clover", "tag": "hwv_view_clov", "seconds": 260, "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_hw_view.bin", "efi": "Sse42HvDxe_hw_hw.efi",
+    "diskMode": "volatile", "stopMarker": "Run /init", "cpuCount": 2,
+    "maxLogMB": 16, "maxComMB": 16, "frames": false }
+]

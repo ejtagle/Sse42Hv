@@ -1,0 +1,9 @@
+[
+  { "mode": "Ovmf", "tag": "v41k5", "seconds": 150, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v41_kat.bin", "efi": "Sse42HvDxe_v41_diag.efi",
+    "stopMarker": "Run /init", "maxLogMB": 16, "maxComMB": 16, "frames": false }
+]
+
+
+
+

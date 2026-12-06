@@ -1,0 +1,18 @@
+diag(apic): log x2APIC ICR writes (IPI delivery mode, vector, destination)
+
+First step of the SMP/ICR work: the hypervisor now observes every write to
+IA32_X2APIC_ICR (MSR 0x830) and prints the delivery mode (0 fixed, 4 NMI,
+5 INIT, 6 SIPI), the vector and the destination.  This is the evidence needed
+to drive the AP state machine from the sender side, which is the only way on
+this CPU class: a SIPI delivered to a CPU in VMX non-root is not modelled as a
+VM exit, so the AP-side view is incomplete.
+
+Result on the Clover/BIOS rig: zero ICR writes, because that firmware reports a
+single logical CPU ("detected 1 logical CPU(s)"), so StartupAllAPs brings up
+nothing and no INIT/SIPI is ever issued.  The SMP path is therefore not
+exercisable on the Clover rig at all; OVMF reports 2 CPUs and is the rig where
+the IPI sequence can be observed and the state machine built against.
+
+Clover otherwise unchanged: KAT 0 failures, check_CR0=0, resets=0, one
+[SELFTEST] entry.  The existing AP path (StartupAllAPs from the driver entry,
+AP VMXON + VMLAUNCH in Sipi.c) is untouched.

@@ -1,0 +1,6 @@
+[
+  { "mode": "WinPE", "tag": "usbprobe1", "seconds": 200, "baseConfig": "bc_usb_uefi.txt",
+    "master": "usb_hw.img", "lb": "par\\lb_hw_view.bin", "efi": "Sse42HvDxe_hw_hw.efi",
+    "diskMode": "volatile", "stopMarker": "", "maxLogMB": 200, "maxComMB": 64,
+    "frames": false, "cpuCount": 2 }
+]

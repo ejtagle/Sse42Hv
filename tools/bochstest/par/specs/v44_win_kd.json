@@ -1,0 +1,6 @@
+[
+  { "mode": "WinPE", "tag": "v44kd1", "seconds": 2200, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_kd.img", "lb": "par\\lb_v44_win.bin", "efi": "Sse42HvDxe_v44_prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64,
+    "kd": true, "kdLate": 1200, "kdClientSeconds": 2400, "frames": false, "cpuCount": 2 }
+]

@@ -1,0 +1,14 @@
+[
+  {
+    "mode": "WinPE",
+    "tag": "m2smoke",
+    "seconds": 150,
+    "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img",
+    "lb": "lb_m2_win_a1a2.bin",
+    "efi": "lb_m2_win_a1a2.bin",
+    "diskMode": "volatile",
+    "frames": true,
+    "kd": false
+  }
+]

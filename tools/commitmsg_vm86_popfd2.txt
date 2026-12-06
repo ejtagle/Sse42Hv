@@ -1,0 +1,22 @@
+fix(vm86): decide POPFD from the first byte at the instruction start
+
+HandleVm86Privileged's prefix-skip loop advances Lin past a leading 66, so
+the POPFD block's read of "First" from Lin always returned the 9D opcode and
+IsPopfd was always false: a "66 9D" POPFD popped 2 bytes instead of 4.  The
+earlier bf7ec2d fix has the same flaw - it also read Lin after the loop.
+
+Capture RawFirst once, before prefix skipping, and use it for the
+operand-size decision.  The RIP advance stays 1 from the post-prefix Rip
+(the 9D opcode); InsnLen = 2 would have over-advanced by the prefix length
+once IsPopfd became true.
+
+The segment-register pop block (a42f266) copied the same post-skip read, so
+POP FS/GS/ES/DS/SS with a leading 66 also popped 16 bits instead of 32; use
+RawFirst there too.
+
+Clover/SeaBIOS: the fault bytes are now read from CS.base+EIP and the skip
+uses the exit instruction length instead of misfiring on low-memory bytes;
+KAT 0 failures, check_CR0=0, resets=0, no invalid-gate output, one
+[SELFTEST] entry.  The POPFD itself still lands in the skip path because its
+stack read through the guest page tables fails first - a separate defect
+from this operand-size decision.

@@ -1,0 +1,5 @@
+[
+  { "mode": "Ovmf", "tag": "v39r_b1", "seconds": 300, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v39_b1.bin", "efi": "Sse42HvDxe_v39_diag_b1_p1.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 }
+]

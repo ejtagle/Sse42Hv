@@ -1,0 +1,14 @@
+test(kat): cover the PCMPISTRI word form (equal any)
+
+Adds mKatInsn_PCMPISTRI_word_eqany (66 0F 3A 63 C1 03) and
+KatPcmpistriWord(): XMM0 = L"AB", XMM1 = L"CB", expect ECX = 1
+(B lane 1 matches A lane 1).
+
+imm8[0] = 1 selects the word form and imm8[1] = 1 the unsigned comparison,
+so 0x03 is the "unsigned word, equal any" encoding.  My first attempt used
+0x02 (unsigned *bytes*) and the KAT produced ECX = 0x10 (no match), which is
+how the encoding mistake was caught - the emulator was correct and the test
+vector was wrong.
+
+KAT count 33 -> 34.  OVMF: 34/34 PASS, x2APIC self-test OK, S3 ARMED,
+Run /init, 0 panic, 0 resets.

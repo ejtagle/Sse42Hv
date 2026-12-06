@@ -1,0 +1,7 @@
+[
+  { "mode": "WinPE", "tag": "v38b_warm1", "seconds": 1800, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v38b_win0.bin",
+    "efi": "Sse42HvDxe_v38b_prod_b0.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 40, "frameEvery": 10,
+    "kd": false, "frames": true }
+]

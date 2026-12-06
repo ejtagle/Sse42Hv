@@ -1,0 +1,36 @@
+fix(vm86): size POPFD correctly when the prefix-skip ate the 66
+
+The stub at physical 0x98000 disassembles (correct alignment, ndisasm -b16) to
+
+  980CE  0F 22 C0              mov cr0,eax        (the teardown write, PE=0)
+  980D1  0F 32                 rdmsr              (EFER)
+  980D3  80 E4 FE              and ah,0xFE
+  980D6  0F 30                 wrmsr
+  980D8  0F 22 E5              mov cr4,ebp
+  980DB  8E D6                 mov ss,si
+  980DD  66 89 DC              mov esp,ebx
+  980E0  66 E8 00 00 00 00     call $+0           (get-EIP)
+  980E6  66 5D                 pop ebp
+  980E8  67 FF B4 24 3A 00 00 00  push word [esp+0x3A]
+  98101  0F A9                 pop gs
+  98103  66 9D                 popfd
+  98105  66 67 8D 64 24 04     lea esp,[esp+4]
+  9810B  66 CB                 retfd
+  9810D  90 90 90              ...
+
+i.e. the thunk ends with popfd / lea / retfd back to its caller - and the #GP at
+0x103 is the POPFD.  Emulating it as POPF (2 bytes popped, 1 byte advanced) was
+wrong because HandleVm86Privileged's prefix-skip loop consumes a leading 66, so
+the handler only ever saw the bare 9D.  It now looks at the raw first byte at
+the instruction address to decide: leading 66 means 4 bytes popped and 2 bytes
+of instruction.
+
+With this the stub runs its full epilogue and reaches the retfd; the far return
+then delivers control to CS 0xE82E, its caller, where the bytes are not what we
+expect (the caller was a 16-bit compatibility-mode context, not a VM86 one), so
+the next step is to treat retfd/retf in VM86 as "thunk finished": leave VM86
+like the PE=1 CR0 path does, restoring the long-mode snapshot, instead of
+letting the far return execute inside VM86.
+
+Clover/BIOS otherwise clean: check_CR0=0, PDPTR=0, resets=0, no invalid-gate
+flood, one [SELFTEST] entry, KAT 33/33.

@@ -16,6 +16,10 @@
 #  cannot be used under this hypervisor.  The 64-bit entry point (xloadflags
 #  XLF_KERNEL_64) runs with paging enabled, which is legal here, and the
 #  firmware's identity map already covers the kernel.
+#
+#  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+#  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
 #------------------------------------------------------------------------------
 
     .text

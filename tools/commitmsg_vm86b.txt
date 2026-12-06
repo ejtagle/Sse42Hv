@@ -1,0 +1,30 @@
+fix(vm86): open the VM86 entry - PAE PDPTE bits and the CR3 invariant
+
+Two independent fixes from vm86-feasibility's measurement, plus the CR3
+invariant that keeps them from being undone on a resume:
+
+  * VmxHost.c: the 32-bit PAE PDPT loaded as guest CR3 for a non-IA-32e guest
+    now has entries with address + P only.  In legacy PAE the PDPTE has no
+    R/W or U/S bits - bits 2:1 are reserved and must be 0 - and setting them
+    made every VM86 entry fail Bochs's VM-entry PDPTR check ("Guest State
+    PDPTRs Checks Failed"), which is what instr_error=0xC had been hiding.
+  * VmxHost.c: the first four 2 MiB page directories now carry U/S, because a
+    VM86 guest runs at CPL3 and faults (user-mode #PF, err=0x5) on supervisor
+    pages even though the PDPTE has no permission bits of its own.
+  * VmxExit.c: VmxPrepareGuestEntryMode re-asserts VMCS_GUEST_CR3 =
+    Pdpt32Phys on every resume while GuestVm86Mode.  A #GP handled on the
+    thunk's behalf can leave the firmware's long-mode CR3 in place, and the
+    next entry is then a PAE guest pointing at a PML4 - PDPTR check again.
+
+With this the thunk really runs: the log shows
+  EXC#1 vec=13(#GP) rip=0xD1 err=0x0 cr2=0x0 cs=0x9800 rflags=0x30002
+i.e. the guest entered VM86 at the firmware's CS:IP 0x9800:0xD1 and executed
+until its first privileged instruction, exactly as designed.
+
+Remaining: the *second* entry (the resume after that #GP) still trips the
+PDPTR check (previous exit reason 0, this one 33, one PDPTR message in the
+Bochs log), so the re-asserted CR3 is not reaching that entry.  Next step is
+to dump CR3 plus Pdpt32Phys and the four PDPTE values at the failure.
+OVMF is unaffected by construction (the whole block is gated on
+GuestVm86Mode); vm86-feasibility already verified OVMF green with the VmxHost
+half of this change.

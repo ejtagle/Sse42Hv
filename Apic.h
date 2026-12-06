@@ -1,5 +1,9 @@
 /** @file
   x2APIC virtualization: MSR 0x800-0x8FF forwarded to the real local APIC.
+
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #ifndef SSE42HV_APIC_H

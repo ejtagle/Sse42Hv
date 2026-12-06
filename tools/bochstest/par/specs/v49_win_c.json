@@ -1,0 +1,10 @@
+[
+  { "mode": "WinPE", "tag": "v49c_shell", "seconds": 1500, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v49_win.bin", "efi": "Sse42HvDxe_v49_prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 120, "frameEvery": 5,
+    "kd": false, "frames": true, "cpuCount": 2 },
+  { "mode": "WinPE", "tag": "v49c_kd", "seconds": 2100, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_kd.img", "lb": "par\\lb_v49_win.bin", "efi": "Sse42HvDxe_v49_prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64,
+    "kd": true, "kdLate": 1200, "kdClientSeconds": 2200, "frames": false, "cpuCount": 2 }
+]

@@ -1,0 +1,12 @@
+{
+    "mode":  "Ovmf",
+    "tag":  "v53x2old",
+    "seconds":  240,
+    "baseConfig":  "bc_master_ovmf.txt",
+    "lb":  "par\\lb_v53_x2old.bin",
+    "efi":  "Sse42HvDxe_v53_x2.efi",
+    "stopMarker":  "Run /init",
+    "maxLogMB":  16,
+    "maxComMB":  16,
+    "frames":  false
+}

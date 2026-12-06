@@ -1,0 +1,31 @@
+diag(vm86): dump the guest state at every unhandled #GP
+
+Extends the unhandled-#GP diagnostic with the error-code/exception
+information and the guest state: RFLAGS, CR0, CR4, CS limit/access rights,
+GuestVm86Mode, the EFER shadow and RSP.
+
+First run's finding, and it changes the picture: at every unhandled site the
+state is a perfectly legal VM86 guest -
+
+  err/vector field 0xB0D (vector 13, type 3, error-code valid)
+  rflags=0x30046  cr0=0xE0000031  cr4=0x2628  cs.lim=0xFFFF  cs.ar=0xF3
+  vm86=1  efer=0x0  rsp=0x8FEA
+
+- yet *every* instruction faults, including ones that are not privileged in
+VM86 at all: "3D 00 C0 9F 53" is CMP EAX,imm32 and "00 00" is
+ADD [BX+SI],AL.  In VM86 with IOPL=0 only privileged instructions raise #GP,
+so this is not architectural behaviour; it points at the emulator's VM86
+support.  That matches the source: Bochs's cpu/vmx.cc contains no VM86
+handling whatsoever (no guest-state checks, no VM86 execution paths - a grep
+for vm86 in that file returns nothing), so VMX non-root VM86 guests are
+plausibly unsupported there even though the SDM requires them on real
+hardware.
+
+If that holds, the CloverEFI VM86-thunk path cannot be validated on this rig:
+the driver's state is legal and the remaining fault is the emulator refusing
+to execute VM86 instructions.  The decisive check is a minimal VM86 guest
+(one or two plain arithmetic instructions) entered through
+VmxEnterVm86RealMode - if those #GP too, it is the emulator, not the driver.
+
+Committed for the log value; not a behaviour change (the diagnostic is the
+same code path, only more fields).

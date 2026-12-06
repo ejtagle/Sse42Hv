@@ -1,0 +1,23 @@
+[
+  { "mode": "Ovmf", "tag": "v38b_kat", "seconds": 420, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v38b_kat.bin", "efi": "Sse42HvDxe_v38b_diag_b1.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Ovmf", "tag": "v38b_ovmf", "seconds": 420, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v38b_lin.bin", "efi": "Sse42HvDxe_v38b_lin_b1.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Ovmf", "tag": "v38b_x2", "seconds": 420, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v38b_x2.bin", "efi": "Sse42HvDxe_v38b_x2_b1.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Clover", "tag": "v38b_clov", "seconds": 480, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v38b_s3.bin",
+    "efi": "Sse42HvDxe_v38b_s3test_b1.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "Clover", "tag": "v38b_s3c1", "seconds": 480, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v38b_s3.bin",
+    "efi": "Sse42HvDxe_v38b_s3test_b1.efi",
+    "stopMarker": "S3INIT: WAKE-OK,S3INIT: FAIL,Kernel panic", "cpuCount": 1 }
+]

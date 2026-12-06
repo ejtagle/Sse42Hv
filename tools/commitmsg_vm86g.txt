@@ -1,0 +1,29 @@
+fix(vm86): make the unhandled-#GP skip actually advance, and name the opcode
+
+Two things were wrong with the skip added in 2a68aa3:
+
+  * it only bumped gGuestCurrent->OrigRip, but the dispatcher's resume tail
+    deliberately does not copy OrigRip into the VMCS while GuestVm86Mode is
+    set - so the skip was discarded and the same instruction re-faulted
+    forever.  It now writes VMCS_GUEST_RIP directly.
+  * its warning was DEBUG_WARN, which the driver's configured level
+    (0x80000040 = ERROR|INFO) filters out, so the missing emulation was
+    invisible.  It is now DEBUG_ERROR and prints CS base, RIP, the linear
+    address, the exit instruction length and the first eight bytes.
+
+Clover/BIOS with this: the skip takes effect and the thunk advances past
+0x103 for the first time (it far-jumps into CS 0xE82E0, the EBDA).  The bytes
+at the first unhandled #GP are
+
+  F0 3D 00 C0 9F 53   LOCK CMP EAX,0x539FC000
+
+i.e. a LOCK prefix on a non-lockable instruction, which #GPs.  The exit
+instruction length for it is 2, so the skip lands mid-instruction (0x105 =
+00 C0), the stream mis-aligns and the guest then walks zero-filled memory
+one byte at a time.  So the next step is a real instruction-length decode in
+the skip path (prefixes, then opcode: imm32 forms like 3D/05/0D/15/1D/25/2D/35,
+ModRM+SIB+disp when the opcode has a ModRM, else one byte) instead of trusting
+the exit length.
+
+Everything else stays clean: check_CR0=0, PDPTR=0, resets=0, no invalid-gate
+flood, one [SELFTEST] entry, KAT 33/33.

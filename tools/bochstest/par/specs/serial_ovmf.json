@@ -1,0 +1,3 @@
+[
+  { "mode": "Ovmf", "tag": "par_s1", "seconds": 240 }
+]

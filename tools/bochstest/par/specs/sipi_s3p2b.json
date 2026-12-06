@@ -1,0 +1,5 @@
+[
+  { "mode": "Clover", "tag": "sipi_s3p2b", "seconds": 300, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v36_s3.bin", "efi": "Sse42HvDxe_v36s3test.efi",
+    "stopMarker": "NO-SUCH-MARKER", "cpuCount": 2 }
+]

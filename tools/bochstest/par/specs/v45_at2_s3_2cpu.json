@@ -1,0 +1,6 @@
+[
+  { "mode": "Clover", "tag": "v45at2_s3c2", "seconds": 420, "baseConfig": "bc_master_s3.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v45at_s3.bin", "efi": "Sse42HvDxe_v45_s3test_b0_at.efi",
+    "diskMode": "volatile", "stopMarker": "S3INIT: WAKE-OK,S3INIT: FAIL,Kernel panic", "cpuCount": 2,
+    "maxLogMB": 32, "maxComMB": 32, "frames": false }
+]

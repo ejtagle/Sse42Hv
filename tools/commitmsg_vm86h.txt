@@ -1,0 +1,22 @@
+fix(vm86): skip only the LOCK/REP prefix, not the whole exit length
+
+For "F0 3D 00 C0 9F 53" (LOCK CMP EAX,imm32) the CPU raises #GP on the LOCK
+prefix before decoding the rest, and the exit instruction length is 2 - so
+skipping it landed at 0x105 in the middle of the CMP's immediate and the stream
+mis-aligned.  Keeping the exit length for ordinary instructions but using 1 for
+a leading F0/F2/F3 drops just the illegal prefix and lets the real instruction
+execute.
+
+With this the thunk steps 0x103 F0 -> 0x104 3D 00 C0 9F 53 (the LOCK is gone)
+before it leaves for CS 0xE82E0, where it is now walking zero-filled memory one
+byte at a time with every instruction #GP-ing.
+
+That next layer needs the fault error code and a real instruction decoder: the
+exit instruction length is unreliable (it reported 1 for "3D 00 C0 9F 53",
+which is 5 bytes; and 1 for "00 00"), and a plain CMP should not #GP at all, so
+either the guest state is no longer what we think at 0x104 or the fault is not
+an instruction fault.  Dumping the #GP error code plus RFLAGS/CS/CR0 at each
+unhandled site is the next diagnostic; the current one prints the bytes only.
+
+Clean: check_CR0=0, PDPTR=0, resets=0, no invalid-gate flood, one
+[SELFTEST] entry, KAT 33/33.

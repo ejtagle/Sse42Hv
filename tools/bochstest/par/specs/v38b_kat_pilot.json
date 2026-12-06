@@ -1,0 +1,11 @@
+[
+  { "mode": "Ovmf", "tag": "v38b_kat", "seconds": 420, "baseConfig": "bc_master_ovmf.txt",
+    "lb": "par\\lb_v38b_kat.bin", "efi": "Sse42HvDxe_v38b_diag_b1.efi",
+    "stopMarker": "Run /init,Kernel panic", "cpuCount": 2 },
+
+  { "mode": "WinPE", "tag": "v38b_wpilot", "seconds": 600, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v38b_win.bin",
+    "efi": "Sse42HvDxe_v38b_prod_b1.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 20, "frameEvery": 15,
+    "kd": false, "frames": true }
+]

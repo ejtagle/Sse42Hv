@@ -1,0 +1,6 @@
+[
+  { "mode": "Clover", "tag": "legacyprobe3", "seconds": 150, "baseConfig": "bc_usb_legacy.txt",
+    "master": "usb_legacy_test.img", "lb": "par\\lb_hw_view.bin", "efi": "Sse42HvDxe_hw_s3test.efi",
+    "diskMode": "copy", "stopMarker": "", "maxLogMB": 100, "maxComMB": 64,
+    "frames": false, "cpuCount": 2 }
+]

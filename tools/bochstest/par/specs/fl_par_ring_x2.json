@@ -1,0 +1,4 @@
+[
+ {"mode":"Ovmf","tag":"fl_par1","seconds":240,"lb":"par\\lb_fl_lin_ring.bin","efi":"Sse42HvDxe_fastlog_ring-prod.efi","bochs":"C:\\Users\\ejtagle\\Documents\\deepseek-harness\\default-workspace\\edkenv\\Bochs\\bochs\\obj-release\\bochs-logring.exe","ring":true,"stopMarker":"Run /init,Kernel panic"},
+ {"mode":"Ovmf","tag":"fl_par2","seconds":240,"lb":"par\\lb_fl_lin_ring.bin","efi":"Sse42HvDxe_fastlog_ring-prod.efi","bochs":"C:\\Users\\ejtagle\\Documents\\deepseek-harness\\default-workspace\\edkenv\\Bochs\\bochs\\obj-release\\bochs-logring.exe","ring":true,"stopMarker":"Run /init,Kernel panic"}
+]

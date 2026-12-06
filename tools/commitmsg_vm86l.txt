@@ -1,0 +1,27 @@
+feat(vm86): keep A20 enabled, and never inject any exception into a VM86 guest
+
+Two safety/correctness fixes:
+
+  * A20.  Port 0x92 and the keyboard controller's 0xD1/0xDD/0xDF gate commands
+    are intercepted: writes are masked to keep A20 on (0x92 bit 1 forced) and
+    0x92 reads report it on.  The real-mode thunks (Thunk16's shim does INT 15h
+    AX=2401 and/or IN/OUT 0x92) only ever enable A20; a guest that disabled it
+    would alias physical addresses onto low memory and corrupt the hypervisor's
+    identity map, the relocated image and any OS buffer above 1 MiB.
+  * All exception vectors, not just #GP, are skipped for an unhandled
+    instruction while GuestVm86Mode.  A VM86 guest's exception delivery goes
+    through the IDT (our IDTR is the real-mode IVT), so an injected #UD #GPs
+    the delivery itself; Bochs logged millions of "gate descriptor is not
+    valid" lines.  With this the flood is gone (0 occurrences).
+
+Clover/BIOS with this: check_CR0=0, PDPTR=0, resets=0, no invalid-gate flood,
+one [SELFTEST] entry, KAT 33/33, and the guest now walks forward through the
+region it was returned to instead of faulting in place.
+
+The remaining problem is now unambiguous: the stub's final retfd lands at
+CS:IP 0xE82E:0, and that region reads back as all zeros - so the far-return
+frame on the guest stack is not what Thunk16 expects (IA32_REGS layout:
+EDI ESI EBP ESP EBX EDX ECX EAX, DS ES FS GS, EFLAGS, EIP, CS, SS).  The next
+step is to dump the guest's SS:SP frame at the retfd and compare it against
+that layout - the struct is in edk2\MdePkg\Library\BaseLib\X64\Thunk16.nasm and
+tells us exactly which 4/2-byte field is misaligned.

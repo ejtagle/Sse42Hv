@@ -6,7 +6,8 @@
   synthetic physical-memory reader and does not assume that a guest linear
   address is a host pointer.
 
-  Copyright (c) 2024, Z.ai. All rights reserved.
+  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 #ifndef __SSE42HV_GUEST_MEMORY_H__

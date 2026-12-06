@@ -1,0 +1,9 @@
+[
+  { "mode": "Clover", "tag": "sipi_s3p2b", "seconds": 300, "baseConfig": "bc_v28_clover.txt",
+    "master": "clover_n_s3_master.img", "lb": "par\\lb_v36_s3.bin", "efi": "Sse42HvDxe_v36s3test.efi",
+    "stopMarker": "NO-SUCH-MARKER", "cpuCount": 2 },
+  { "mode": "WinPE", "tag": "sipi_wL4", "seconds": 1800, "baseConfig": "bc_w_run_shell3.txt",
+    "master": "winpe_m2_pristine.img", "lb": "par\\lb_v36_win.bin", "efi": "Sse42HvDxe_v36prod.efi",
+    "diskMode": "volatile", "maxLogMB": 200, "maxComMB": 64, "maxFrames": 60, "frameEvery": 5,
+    "kd": false, "frames": true }
+]

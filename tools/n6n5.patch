@@ -1,0 +1,108 @@
+﻿diff --git a/VmxExit.c b/VmxExit.c
+index 9d9129a..333eec4 100644
+--- a/VmxExit.c
++++ b/VmxExit.c
+@@ -121,6 +121,7 @@ HandleVm86Privileged (
+   UINTN   Lin;
+   UINT8   B0;
+   UINT8   B1;
++  UINT8   RawFirst;
+   UINT8   ModRm;
+   UINT8   Mod;
+   UINT8   Reg;
+@@ -137,6 +138,13 @@ HandleVm86Privileged (
+   }
+   Lin = CsBase + Rip;
+   //
++  // Capture the raw first byte at the instruction START.  The prefix-skip loop
++  // below moves Rip/Lin to the opcode, so anything that depends on whether the
++  // guest actually wrote an operand-size prefix (POPFD vs POPF, 32- vs 16-bit
++  // segment pop) must read it now, not from the advanced Lin.
++  //
++  RawFirst = *(volatile UINT8 *)(UINTN)Lin;
++  //
+   // Skip legacy prefixes before decoding.  A segment override (2E/36/3E/26/
+   // 64/65) or an operand/address-size prefix (66/67) is realistic in a stub -
+   // "2E: lgdt" is the common one - and none of them change the opcode we match.
+@@ -207,18 +215,18 @@ HandleVm86Privileged (
+   // apply the flags a VM86 guest is allowed to change, keep IOPL/VM/IF (and
+   // VIF/VIP), and fix up SP.
+   //
+-  if ((B0 == 0x9D) || ((B0 == 0x66) && (B1 == 0x9D))) {
++  if (B0 == 0x9D) {
+     //
+-    // The prefix-skip loop above consumed any leading 66, so B0 is the opcode
+-    // even when the stub wrote "66 9D" (POPFD).  Look at the raw first byte to
+-    // pick the operand size: a leading 66 in 16-bit code means 4 bytes popped
+-    // and 2 bytes of instruction, otherwise 2 bytes popped and 1 of
+-    // instruction.  Getting this wrong drifted RIP into the middle of the
+-    // following LEA and sent the stub to garbage.
++    // The prefix-skip loop above consumed any leading 66, so B0 is the bare
++    // 9D opcode.  Whether this is POPFD or POPF is decided by the raw first
++    // byte captured before the loop, not by Lin (which now points at 9D).  A
++    // leading 66 in 16-bit code means a 4-byte pop; the operand-size prefix
++    // has already been consumed, so only the 9D byte remains for RIP.
++    // Getting this wrong drifted RIP into the middle of the following LEA and
++    // sent the stub to garbage.
+     //
+-    UINT8   First   = *(volatile UINT8 *)(UINTN)Lin;
+-    BOOLEAN IsPopfd = (BOOLEAN)(First == 0x66);
+-    UINTN   InsnLen = IsPopfd ? 2 : 1;
++    BOOLEAN IsPopfd = (BOOLEAN)(RawFirst == 0x66);
++    UINTN   InsnLen = 1;
+     UINTN   Size    = IsPopfd ? 4 : 2;
+     UINTN   SsBase  = 0;
+     UINTN   Sp      = (UINTN)(gGuestCurrent->OrigRsp & 0xFFFF);
+@@ -264,8 +272,7 @@ HandleVm86Privileged (
+   //
+   if ((B0 == 0x07) || (B0 == 0x17) || (B0 == 0x1F) ||
+       ((B0 == 0x0F) && (B1 == 0xA1)) || ((B0 == 0x0F) && (B1 == 0xA9))) {
+-    UINT8   First   = *(volatile UINT8 *)(UINTN)Lin;
+-    BOOLEAN Pop32   = (BOOLEAN)(First == 0x66);
++    BOOLEAN Pop32   = (BOOLEAN)(RawFirst == 0x66);
+     UINTN   InsnLen = (B0 == 0x0F) ? 2 : 1;
+     UINTN   Size    = Pop32 ? 4 : 2;
+     UINTN   SsBase  = 0;
+@@ -1281,12 +1288,21 @@ HandleException (
+     // opcode, which is what the next missing emulation has to implement.
+     //
+     if (gVmxContext[VmxGetCurrentCpuIndex () % SSE42HV_MAX_VCPU].GuestVm86Mode) {
+-      UINTN  SkipLen = 0;
+-      UINT8  B0 = 0;
+-      UINT8  B1 = 0;
++      UINTN   SkipLen = 0;
++      UINT8   B0 = 0;
++      UINT8   B1 = 0;
++      //
++      // VM86 EIP is an offset from CS.base, so the instruction bytes live at
++      // the LINEAR address, not at raw RIP.  The thunk runs at CS.base
++      // 0x98000, and reading low memory instead of 0x98xxx both printed
++      // useless bytes and fed the LOCK/REP heuristic below with whatever
++      // happens to sit at physical 0-64K (it saw an 0xF0 and mis-sized the
++      // skip, splitting "66 9D" into two one-byte skips).
++      //
++      UINT64  RipLin = GuestRipLinear ((UINT64)gGuestCurrent->OrigRip);
+ 
+-      (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip, &B0, 1, TRUE, NULL);
+-      (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip + 1, &B1, 1, TRUE, NULL);
++      (VOID)GetGuestBytes (RipLin, &B0, 1, TRUE, NULL);
++      (VOID)GetGuestBytes (RipLin + 1, &B1, 1, TRUE, NULL);
+       if ((VmxRead (VMCS_RO_EXIT_INSTR_LENGTH, &SkipLen) != EFI_SUCCESS) ||
+           (SkipLen == 0) || (SkipLen > 15)) {
+         SkipLen = 1;
+@@ -1315,13 +1331,13 @@ HandleException (
+ 
+         (VOID)VmxRead (VMCS_GUEST_CS_BASE, &CsBase);
+         for (k = 0; k < sizeof (Bytes); k++) {
+-          (VOID)GetGuestBytes ((UINT64)gGuestCurrent->OrigRip + k, &Bytes[k], 1, TRUE, NULL);
++          (VOID)GetGuestBytes (RipLin + k, &Bytes[k], 1, TRUE, NULL);
+         }
+         DEBUG ((DEBUG_ERROR,
+                 "[Sse42Hv] VM86: unhandled #GP at cs=0x%lx rip=0x%lx lin=0x%lx "
+                 "len=%lu bytes=%02x %02x %02x %02x %02x %02x %02x %02x - skipping\n",
+                 (UINT64)CsBase, (UINT64)gGuestCurrent->OrigRip,
+-                (UINT64)(CsBase + gGuestCurrent->OrigRip), (UINT64)SkipLen,
++                (UINT64)RipLin, (UINT64)SkipLen,
+                 (UINTN)Bytes[0], (UINTN)Bytes[1], (UINTN)Bytes[2], (UINTN)Bytes[3],
+                 (UINTN)Bytes[4], (UINTN)Bytes[5], (UINTN)Bytes[6], (UINTN)Bytes[7]));
+         {
