@@ -1,0 +1,34 @@
+[Gfx] no GOP protocol installed at this point
+[Gfx] legacy BIOS present: IVT[0x10]=0xC0007D70 IVT[0x08]=0xF000FEA5 base_mem=639 KiB
+[Gfx] INT 10h thunk ready at 0x7D000 (IVT[0x10]=0xC0007D70, stub 7D00:0A30)
+[Gfx] INT 10h AH=0F returned AL=0x3 (thunk works)
+[Gfx] 4F03 enter
+[Gfx] 4F03 leave ax=4F bx=3
+[Gfx] self-test PASS (mode validation, font, layout)
+[Sse42Hv] debug transport: serial (PcdSse42HvDebugTransport=0)
+[Sse42Hv] thunk nested protected mode: disabled (PcdSse42HvThunkNestedPm)
+[Sse42Hv] KAT EFER fallback (PG=0 mask, shadow retained): PASS (6/6)
+[Sse42Hv] FLIGHT dump cpu0 why=self-test(r8=0xff) #1000 reason=0 (oldest first; r8/r9 are the guest's values at that exit)
+[Sse42Hv] CPUID emulation failed (Device Error) at rip=0x1000 - injecting #UD with RIP unadvanced (the instruction did not retire)
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] platform: firmware MADT enumerates 2 CPU(s), MP services exposes 1 - 1 CPU(s) provisioned for AP self-start (first: index 1 APIC 1); the HOST_RSP fast CPU index is DISABLED on this platform
+[Sse42Hv] VMX: pin MSR 0x48D=0x3F00000016 allowed0=0x16 allowed1=0x3F request=0x48 extint=optional (VM86-only arming) ptimer-allowed=no
+[Sse42Hv] VMX: pin-ctrls after mask=0x1E - preemption timer REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable
+[Sse42Hv] fetch cache: ENABLED - CR0/CR3/CR4 writes, INVLPG and EFER invalidate (INVLPG exiting accepted; CR3 load/store and CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)
+[Sse42Hv] VMX: TSC offsetting ARMED (proc=0x1601E37A, TSC_OFFSET=0x0) - guest WRMSR IA32_TSC is honoured through the offset
+[Sse42Hv] MADT-REWRITE: OFF profile=xapic (firmware ACPI tables left in place; FADT APIC_PHYSICAL claim already applied)
+[Gfx] no GOP protocol installed at this point
+[Gfx] INT 10h AH=0F returned AL=0x3 (thunk works)
+[Gfx] 4F03 enter
+[Gfx] 4F03 leave ax=4F bx=3
+[Gfx] TEST 4F02 enter mode=0x143
+[Gfx] TEST 4F02 leave ax=4F
+[Gfx] TEST set VBE mode 0x143
+[Gfx] 4F03 enter
+[Gfx] 4F03 leave ax=4F bx=143
+[Gfx] 4F01 enter mode=0x143
+[Gfx] 4F01 leave ax=4F
+[Gfx] current mode from VBE: 0x143 800x600x32 base=0xE0000000
+[Gfx] panic painted in graphics: 800x600x32 stride=800 base=0xE0000000 scale=1 source=1
