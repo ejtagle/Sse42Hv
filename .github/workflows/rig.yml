@@ -233,12 +233,18 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           # See the same step in build.yml: the runner has VS2022, the
-          # project pins VS2019; suppress the two new MSVC 14.4x warnings for
-          # the host tools so /WX does not reject them.
+          # project pins VS2019; the host tools are built without /WX so the
+          # newer compiler's warnings cannot fail the firmware build.
           $msCommon = "BaseTools\Source\C\Makefiles\ms.common"
           $text = [System.IO.File]::ReadAllText($msCommon)
-          if ($text -notmatch '/wd4311') {
-              $text = $text.Replace('/W4 /WX', '/W4 /WX /wd4311 /wd4312')
+          if ($text -match '/W4 /WX') {
+              # Drop /WX for the host tools only.  The project pins VS2019
+              # 14.29, whose warning set is what upstream's /WX build was
+              # validated against; the image's VS2022 14.44 emits new
+              # C4267/C4311/C4312 warnings in the 32-bit BaseTools build.
+              # The driver is compiled by clang and remains warning-gated by
+              # build-profiles.ps1 / the OVMF warning scan.
+              $text = $text.Replace('/W4 /WX', '/W4')
               [System.IO.File]::WriteAllText($msCommon, $text)
           }
           cmd /c "edksetup.bat Rebuild"
