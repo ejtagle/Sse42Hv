@@ -31,12 +31,12 @@ Two files:
 |---|---|---|
 | `tools/` (root, 190 files) | all build scripts (`build_v*.ps1`, `build_hw.ps1`, `build_efi.ps1`, ...), KD tooling (`kd_ack.py`, `kd_cpuprobe.py`, `win_syms.py`, `crash_detect.py`, `merge_audit.py`), FAT/image tools, probe scripts, small probe `.bin`s, `backup/S3Resume.c.preWin` | 1.4 MB |
 | `tools/bochstest/` | 107 rig `.ps1` drivers + `sse42hv.bochsrc`; `par/` runner scripts, 163 JSON specs and 38 claim files | 0.9 MB |
-| `hw/duet/` | six `git apply` patches against `edk2-stable201808`, `series`, README, 34 build/probe scripts, `bs32.dis.txt`, build provenance | 0.5 MB |
+| `hw/duet/` | six `git apply` patches against `edk2-stable201808`, `series`, README, 32 build/probe scripts and helpers, `bs32.dis.txt`, build provenance | 0.4 MB |
 | `hw/bochs/` | USB-enabled Bochs `config.h`, `config-usb.diff`, `bxversion.h`, VS2019 project files, README and the 2.5 MiB prebuilt `bochs-3.1-usb-uhci-ehci-ohci.exe` | 2.5 MB |
 | `hw/docs/` | all `out/*.md` + `out/*.txt` evidence docs (36 files) and the 129-file workspace `docs\` archive | 1.8 MB |
 | `hw/blobs/` | 18 small, irreplaceable binaries: 4 hypervisor drivers, DUET FV/loaders/launcher/boot sectors, Clover r4428/r4961 `CLOVERX64.EFI`+`boot7`; plus README and `SHA256SUMS` | 6.3 MB |
 
-The committed payload is about **11 MB**, almost all text. Every binary in
+The committed payload is about **14 MB**, almost all text. Every binary in
 `hw/blobs/` is <= 1 MiB except the two Clover `CLOVERX64.EFI` (740,032 and
 926,752 B).
 
