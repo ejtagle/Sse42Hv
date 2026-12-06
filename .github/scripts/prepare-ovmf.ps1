@@ -187,7 +187,7 @@ $build = "python -u BaseTools\Source\Python\build\build.py " +
          "-p OvmfPkg\OvmfPkgX64.dsc -a X64 -t CLANGPDB -b DEBUG " +
          "-D DEBUG_ON_SERIAL_PORT=FALSE -D NETWORK_TLS_ENABLE=FALSE " +
          "-D SECURE_BOOT_ENABLE=FALSE -D TPM_ENABLE=FALSE -D SMM_REQUIRE=FALSE " +
-         "-n 4 > `"$log`" 2>&1"
+         "-n 2 > `"$log`" 2>&1"
 
 Write-Output "=== building rig OVMF (DEBUG, driver + CI launcher embedded) ==="
 $sw = [Diagnostics.Stopwatch]::StartNew()
