@@ -109,6 +109,20 @@ VmxVm86DtOperandSelfTest (
   );
 
 //
+// VM86 HLT policy boot KAT (2026-12-06).  Pins the pure policy that decides
+// whether a VM86 thunk HLT parks (IF/VIF set: a real wait, zero CPU) or retires
+// as a no-op (IF=0 and VIF=0: nothing could ever wake it - the first
+// post-VMLAUNCH DUET+CSM INT 13h hung exactly there), plus the bounded no-op
+// report schedule.  Called from DxeMain with the other self-tests; VMX is not
+// required.
+//
+BOOLEAN
+EFIAPI
+VmxVm86HltPolicySelfTest (
+  VOID
+  );
+
+//
 // V38A: the legacy-PAE PDPT gating predicate.  A 32-bit PAE CR3 may name any
 // RAM page, so the exit path may only clear PDPTE reserved bits after the page
 // has been decoded as a PDPT (see VmxSanitizeLegacyPdptBuffer in VmxExit.c).

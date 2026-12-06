@@ -2316,9 +2316,11 @@ Sse42HvExitBootServicesBookkeeping (
 /**
   gBS->ExitBootServices wrapper (v0.57).
 
-  The OS loader's final boot-service call is the one deterministic point at
-  which every boot-time real-mode BIOS thunk is behind us and boot services
-  are still fully usable.  Run the deferred launch first, then hand the call
+  The OS loader's final boot-service call.  In the PcdSse42HvLaunchAtEntry=TRUE
+  (default) mode the launch already happened at driver entry and this wrapper
+  only records the handoff after calling the firmware implementation.  In the
+  deferred mode it runs the allocation-free launch first (all boot services,
+  including the caller's memory-map key, are still valid), then hands the call
   to the firmware's own ExitBootServices.
 
   Re-entrancy: winload (and other loaders) re-fire ExitBootServices when the
@@ -3817,6 +3819,20 @@ Sse42HvDxeEntry (
   }
 
   //
+  // 2026-12-06: VM86 HLT policy.  A thunk HLT with IF=0 and VIF=0 must retire
+  // as a no-op (nothing can ever wake that park - the first DUET+CSM INT 13h
+  // after VMLAUNCH hung there), while an HLT with IF/VIF set must still park
+  // (an idle guest must not spin at 100%).  The policy is pure, so pin it on
+  // every boot; a regression is either a silent boot hang or a wasted CPU.
+  //
+  if (!VmxVm86HltPolicySelfTest ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] *** VM86 HLT policy KAT failed - refusing to launch the "
+            "guest ***\n"));
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
   // EFER.LMA is derived, not stored: the guest cannot set it with WRMSR, and
   // the shadow must follow CR0.PG & EFER.LME (see VmxDeriveGuestLma).  Assert
   // the four input combinations plus a stale LMA bit here - a wrong derivation
@@ -4585,15 +4601,19 @@ Sse42HvDxeEntry (
   }
 
   //
-  // v0.57 ORDERING FIX: DO NOT LAUNCH HERE.
+  // v0.58: launch here or defer, per PcdSse42HvLaunchAtEntry.
   //
-  // The BSP is launched from the gBS->ExitBootServices wrapper installed
-  // below, i.e. when the OS loader has finished every boot-time read and is
-  // about to take the machine.  Until then this CPU stays in VMX root with
-  // CR4.VMXE clear (VmxInitialize is only called from Sse42HvDeferredLaunch),
-  // so the firmware's real-mode BIOS thunks run natively instead of being
-  // forced through the VM86 conversion.  See the OS-handoff comment above the
-  // ExitBootServices wrapper for the measured DUET/CSM failure this fixes.
+  // FALSE (shipped default): keep this CPU in VMX root (CR4.VMXE clear) and
+  // launch from the gBS->ExitBootServices wrapper below (the v57-ebs design).
+  // Every firmware thunk stays native, the EBS path is allocation-free and
+  // memory-map-key neutral (audited), and it is the only design that works on
+  // firmware whose BIOS thunks do their own protected-mode switch (SeaBIOS).
+  //
+  // TRUE (experimental): launch NOW, at entry.  The VM86 HLT no-op fix makes
+  // the first post-VMLAUNCH thunk HLT retire, but the DUET+CSM SeaBIOS INT 13h
+  // then enters its own protected mode (LIDT/LGDT/mov cr0), which the VM86
+  // thunk model cannot express; measured to panic Bochs instead of loading
+  // bootmgfw.  Kept for firmware whose thunks are VM86-clean.
   //
   // The launch gate below stays at entry: a refused launch must not install
   // the wrapper, and the image must stay resident (returning an error from the
@@ -4661,9 +4681,12 @@ Sse42HvDxeEntry (
   } else {
     gBS->ExitBootServices = Sse42HvExitBootServicesHook;
     DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] deferred launch: gBS->ExitBootServices hooked (original "
-            "0x%lx) - VMLAUNCH runs when the OS loader calls it\n",
-            (UINT64)(UINTN)mOriginalExitBootServices));
+            "[Sse42Hv] gBS->ExitBootServices hooked (original 0x%lx) - launch "
+            "point: %a\n",
+            (UINT64)(UINTN)mOriginalExitBootServices,
+            FeaturePcdGet (PcdSse42HvLaunchAtEntry)
+              ? "driver entry (launched already), wrapper records the handoff"
+              : "this ExitBootServices call (deferred)"));
   }
 
   //
@@ -4677,6 +4700,30 @@ Sse42HvDxeEntry (
   mLaunchNumCpus   = NumCpus;
   mLaunchNumFwCpus = NumFwCpus;
 
+  if (FeaturePcdGet (PcdSse42HvLaunchAtEntry)) {
+    //
+    // EXPERIMENTAL ENTRY-TIME LAUNCH (PcdSse42HvLaunchAtEntry=TRUE; the shipped
+    // default is FALSE/EBS).
+    //
+    // The VM86 HLT no-op fix (VmxExit.c) makes the firmware's first
+    // post-VMLAUNCH real-mode BIOS HLT retire instead of parking forever.  On
+    // firmware whose thunk is VM86-clean this is the historical arming model
+    // and has no dependency on ExitBootServices.  It is NOT sufficient for the
+    // DUET+CSM SeaBIOS path, measured: after the HLT the INT 13h handler
+    // executes LIDT/LGDT and its own `mov cr0` protected-mode switch, which the
+    // VM86 thunk model treats as the thunk exit ("thunk: left VM86, long-mode
+    // state restored") and Bochs panics on the mismatched 32-bit context.  So
+    // this branch is kept for comparison/future firmware, not shipped on.
+    //
+    // The gBS->ExitBootServices wrapper installed above stays in place only to
+    // record the handoff (mExitBootServicesSeen + boot-services bookkeeping,
+    // including the Clover table repair); Sse42HvDeferredLaunch is one-shot,
+    // so the wrapper cannot launch a second time.
+    //
+    (VOID)Sse42HvDeferredLaunch (TRUE);
+    return EFI_SUCCESS;
+  }
+
   Sse42HvHwConsole (
     L"Sse42Hv: firmware runs natively - VMLAUNCH deferred to ExitBootServices\r\n");
 
@@ -4687,10 +4734,11 @@ Sse42HvDxeEntry (
 }
 
 /**
-  Deferred BSP launch (v0.57).  Called from the gBS->ExitBootServices wrapper
-  (normal path, boot services fully usable) or from the EBS notification
-  fallback.  One-shot: a second ExitBootServices call (the winload map-key
-  retry) re-enters the firmware implementation only.
+  BSP launch: entry-time (PcdSse42HvLaunchAtEntry=TRUE, default) or deferred to
+  gBS->ExitBootServices (FALSE), as required by the one-shot state.  Called from
+  the driver entry point, the gBS->ExitBootServices wrapper, or the EBS
+  notification fallback.  One-shot: a second ExitBootServices call (the winload
+  map-key retry) re-enters the firmware implementation only.
 **/
 STATIC
 EFI_STATUS

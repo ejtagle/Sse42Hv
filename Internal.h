@@ -753,6 +753,15 @@ typedef struct {
   UINT64                Vm86HaltRflags;   ///< RFLAGS at the HLT (VM=1, VIF...)
   UINT64                Vm86HaltRsp;      ///< 16-bit SP at the HLT
   //
+  // Number of CONSECUTIVE HLTs retired as no-ops because the VM86 thunk had no
+  // interrupt enable (IF=0 and VIF=0): a real HLT in that state can never be
+  // woken (only SMI/NMI, which the VM86 emulation cannot inject), so parking
+  // would hang the BIOS call forever.  Reset when the HLT parks (IF/VIF=1), on
+  // VM86 enter/leave, and by the per-CPU context zeroing.  Used by the bounded
+  // skip report ("HLT storm") and pinned by VmxVm86HltPolicySelfTest.
+  //
+  UINT32                Vm86HltNoopCount;
+  //
   // Descriptor tables as the *guest* believes them.  A VM86 guest has no
   // descriptor tables (its vectors are the real-mode IVT at 0), so the
   // hardware GDTR/IDTR stay at 0/0xFFFF while the guest is in VM86.  LGDT and

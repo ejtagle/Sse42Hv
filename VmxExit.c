@@ -1670,6 +1670,103 @@ Vm86FetchDtOperand (
 #define SSE42HV_VM86_HALT_DETAILS  6
 #define SSE42HV_VM86_HALT_SUMMARY  500
 
+//
+// VM86 HLT no-op policy (2026-12-06).  A VM86 HLT is privileged and arrives here
+// as #GP.  Parking it in GUEST_ACTIVITY_HLT is only correct if an interrupt can
+// ever be delivered to wake it.  For a VM86 guest with CR4.VME the architectural
+// interrupt-enable test is RFLAGS.IF | RFLAGS.VIF (GuestCanAcceptInterruptEx):
+// IF=1 implies VIF under VME.  When BOTH are clear (the CSM thunk runs with
+// EFLAGS.IF=0 and SeaBIOS's INT 13h wait path has not raised VIF either), no
+// maskable interrupt can retire the HLT; only SMI/NMI could, and the VM86
+// emulation has neither.  Parking there is what hung the first DUET+CSM
+// bootmgfw load forever (VM86: HLT at rip=0x7D6A -> halted).  Such an HLT is
+// therefore retired as a no-op: the BIOS polling loop re-checks the device and
+// makes forward progress.  An HLT with IF or VIF set still parks, so an OS/firmware
+// idle loop with interrupts enabled keeps costing zero CPU.
+//
+#define SSE42HV_VM86_HLT_NOOP_DETAILS  8
+#define SSE42HV_VM86_HLT_NOOP_SUMMARY  100000
+#define SSE42HV_VM86_HLT_NOOP_STORM    1000000
+
+typedef enum {
+  Vm86HltNotThunk = 0,   ///< not a firmware thunk (SIPI/VM86 guest): unchanged path
+  Vm86HltSkip,           ///< no interrupt can ever wake it: retire as a no-op
+  Vm86HltPark,           ///< IF or VIF set: a real halt, park until an interrupt
+} VM86_HLT_ACTION;
+
+STATIC
+VOID
+Vm86HltPolicyLog (
+  IN UINTN   CpuIndex,
+  IN UINTN   Rip,
+  IN UINT32  Count,
+  IN UINT64  Rflags
+  )
+{
+  DEBUG ((DEBUG_ERROR,
+          "[Sse42Hv] VM86: HLT with IF=0/VIF=0 at rip=0x%lx -> no-op (%lu "
+          "consecutive, cpu%lu, rflags=0x%lx) - a real HLT here could never be "
+          "woken (no SMI/NMI injection), so the polling loop must continue\n",
+          (UINT64)Rip, (UINT64)Count, (UINT64)CpuIndex, Rflags));
+  if (Count == SSE42HV_VM86_HLT_NOOP_STORM) {
+    //
+    // Bounded, one-shot diagnosis of a genuinely stuck BIOS loop.  This is a
+    // POST code only (the 0x80 port is the platform's diagnostic port and is
+    // already used by the panic/hardware profile); the guest keeps running.
+    //
+    IoWrite8 (0x80, 0xEA);
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] VM86: HLT no-op STORM (%lu consecutive) - the firmware "
+            "is spinning on a device that is not completing; POST 0xEA emitted, "
+            "continuing as a no-op\n", (UINT64)Count));
+  }
+}
+
+/**
+  Decide what a VM86 HLT must do.  Pure function (no VMCS access), so the boot
+  KAT pins it without a guest.
+
+  @param[in] Rflags         RFLAGS at the HLT (BIT9 = IF, BIT19 = VIF, BIT17 = VM).
+  @param[in] GuestVm86Mode  TRUE only for a BSP firmware thunk.
+  @return Vm86HltNotThunk, Vm86HltSkip or Vm86HltPark.
+**/
+STATIC
+VM86_HLT_ACTION
+Vm86HltPolicy (
+  IN UINT64   Rflags,
+  IN BOOLEAN  GuestVm86Mode
+  )
+{
+  if (!GuestVm86Mode) {
+    return Vm86HltNotThunk;
+  }
+  //
+  // IF (bit 9) or VIF (bit 19): an interrupt can be delivered under VME, so the
+  // HLT is a real wait.  IF=1 implies VIF, but accept either: a thunk that did
+  // `sti` has VIF=1 and IF=0, and it must still park.
+  //
+  if ((Rflags & (UINT64)(BIT9 | BIT19)) != 0) {
+    return Vm86HltPark;
+  }
+  return Vm86HltSkip;
+}
+
+/**
+  TRUE when the skip counter should produce a bounded report line.  The first
+  few no-ops are detailed, then a periodic summary, plus the one-shot storm
+  threshold.  Pure, so the boot KAT pins the arithmetic.
+**/
+STATIC
+BOOLEAN
+Vm86HltSkipReportDue (
+  IN UINT32  Count
+  )
+{
+  return (BOOLEAN)((Count <= SSE42HV_VM86_HLT_NOOP_DETAILS) ||
+                   ((Count % SSE42HV_VM86_HLT_NOOP_SUMMARY) == 0) ||
+                   (Count == SSE42HV_VM86_HLT_NOOP_STORM));
+}
+
 STATIC UINT32  mVm86HaltCount;
 STATIC UINT32  mVm86HaltWakeCount;
 STATIC UINT32  mVm86IntrDeliveries;
@@ -3245,14 +3342,40 @@ HandleVm86Privileged (
   //
   if (B0 == 0xF4) {
     VMX_CPU_CONTEXT  *HaltCtx = &gVmxContext[VmxExitCpuIndex ()];
+    VM86_HLT_ACTION   HltAction;
 
-    if (!HaltCtx->GuestVm86Mode) {
+    HltAction = Vm86HltPolicy ((UINT64)Rflags, HaltCtx->GuestVm86Mode);
+    if (HltAction == Vm86HltNotThunk) {
       //
       // Not a thunk: the AP SIPI stub path.  Leave RIP on the instruction so
       // the halt stays visible in the samples, as before.
       //
       return FALSE;
     }
+    if (HltAction == Vm86HltSkip) {
+      //
+      // No interrupt can ever retire this HLT: IF=0 and VIF=0.  Parking the
+      // vCPU in GUEST_ACTIVITY_HLT would hang the firmware's BIOS call forever
+      // (the measured DUET+CSM first-post-VMLAUNCH INT 13h: SeaBIOS's wait loop
+      // HLTs with IF=0, and no SMI/NMI can be injected into the VM86 guest).
+      // Retire it as a no-op: the BIOS polling loop re-checks the device and
+      // makes forward progress.  Bounded logging keeps a genuinely stuck loop
+      // visible without ever parking.
+      //
+      (VOID)VmxWrite (VMCS_GUEST_RIP, Rip + 1);
+      HaltCtx->Vm86HltNoopCount++;
+      if (Vm86HltSkipReportDue (HaltCtx->Vm86HltNoopCount)) {
+        Vm86HltPolicyLog (VmxExitCpuIndex (), Rip, HaltCtx->Vm86HltNoopCount,
+                          (UINT64)Rflags);
+      }
+      return TRUE;
+    }
+
+    //
+    // A real halt (IF or VIF set): the existing park path below.  Reset the
+    // no-op streak: this HLT is not part of a no-wake polling loop.
+    //
+    HaltCtx->Vm86HltNoopCount = 0;
 
     //
     // RIP is already past the prefixes, so this retires exactly the HLT byte.
@@ -6956,6 +7079,100 @@ VmxVm86DtOperandSelfTest (
 }
 
 /**
+  Boot KAT for the VM86 HLT no-op policy (2026-12-06).
+
+  The policy is pure (RFLAGS + GuestVm86Mode), so it runs at boot without a
+  VMCS or a guest.  Twelve cases:
+    - a non-thunk (SIPI VM86 guest) keeps the old unhandled path;
+    - a thunk HLT with IF=0 and VIF=0 retires as a no-op (the fix: parking
+      that state is what hung the first DUET+CSM bootmgfw load forever);
+    - a thunk HLT with IF=1, VIF=1 (VME's architectural enable), or both
+      still parks - an OS/firmware idle loop must cost no CPU;
+    - the skip report schedule is bounded (first 8, every 100,000, and the
+      one-shot 1,000,000 storm).
+  A regression here is either a silent boot hang (no-op missing) or a 100% CPU
+  idle loop (park missing), so the caller refuses to launch on failure.
+**/
+BOOLEAN
+EFIAPI
+VmxVm86HltPolicySelfTest (
+  VOID
+  )
+{
+  UINTN  Fails = 0;
+  UINTN  Cases = 0;
+
+  Cases++;
+  if (Vm86HltPolicy (0, FALSE) != Vm86HltNotThunk) {
+    Fails++;
+  }
+
+  // IF=0 and VIF=0: no maskable interrupt can ever retire the HLT.
+  Cases++;
+  if (Vm86HltPolicy (BIT17, TRUE) != Vm86HltSkip) {
+    Fails++;
+  }
+  Cases++;
+  if (Vm86HltPolicy (BIT17 | BIT1, TRUE) != Vm86HltSkip) {
+    Fails++;
+  }
+
+  // IF, VIF, or both: a real wait; the park path must stay.
+  Cases++;
+  if (Vm86HltPolicy (BIT17 | BIT9, TRUE) != Vm86HltPark) {
+    Fails++;
+  }
+  Cases++;
+  if (Vm86HltPolicy (BIT17 | BIT19, TRUE) != Vm86HltPark) {
+    Fails++;
+  }
+  Cases++;
+  if (Vm86HltPolicy (BIT17 | BIT9 | BIT19, TRUE) != Vm86HltPark) {
+    Fails++;
+  }
+
+  // Bounded skip report: detailed first 8, then 100k, then the 1M storm.
+  Cases++;
+  if (!Vm86HltSkipReportDue (1)) {
+    Fails++;
+  }
+  Cases++;
+  if (!Vm86HltSkipReportDue (8)) {
+    Fails++;
+  }
+  Cases++;
+  if (Vm86HltSkipReportDue (9)) {
+    Fails++;
+  }
+  Cases++;
+  if (Vm86HltSkipReportDue (99999)) {
+    Fails++;
+  }
+  Cases++;
+  if (!Vm86HltSkipReportDue (100000)) {
+    Fails++;
+  }
+  Cases++;
+  if (!Vm86HltSkipReportDue (1000000)) {
+    Fails++;
+  }
+
+  if (Fails != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] KAT VM86 HLT policy: FAIL (%lu/%lu cases wrong) - a "
+            "thunk HLT with no interrupt enable would park forever (boot hang) "
+            "or an interruptible idle HLT would spin at 100%%\n",
+            (UINT64)Fails, (UINT64)Cases));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] KAT VM86 HLT policy: PASS (%lu/%lu: IF=0/VIF=0 retires, "
+          "IF=1 or VIF=1 parks, skip report 1..8/100k/1M)\n",
+          (UINT64)Cases, (UINT64)Cases));
+  return TRUE;
+}
+
+/**
   V34 (audit 2.1): boot KAT for the AP HLT-park ownership table.
 
   Six cases, all expressible without a VMCS: a fresh firmware AP (state 0/1/2,
@@ -9914,6 +10131,13 @@ VmxEnterVm86RealMode (
   Ctx = &gVmxContext[CpuIndex];
 
   //
+  // A new VM86 thunk starts with a fresh HLT no-op streak.  A leftover count
+  // from a previous thunk would make the storm report fire early (or never, if
+  // the counter was above the summary period).
+  //
+  Ctx->Vm86HltNoopCount = 0;
+
+  //
   // v37: entering VM86 reprograms CR0/CR3/CR4 directly and changes the paging
   // mode, which is a TLB invalidation the guest never announced as a CR write.
   // Drop every CPU's fetch translations (mode transitions are rare).
@@ -10125,6 +10349,12 @@ VmxLeaveVm86RealMode (
   UINTN             Bitmap = 0;
   UINT64            GuestCr0View;
   UINT64            GuestCr4View;
+
+  //
+  // Leaving VM86 ends the thunk: no HLT no-op streak survives into long mode
+  // (the next thunk's VmxEnterVm86RealMode resets it again).
+  //
+  Ctx->Vm86HltNoopCount = 0;
 
   //
   // v37: leaving VM86 restores the long-mode CR0/CR3/CR4 directly in the VMCS,

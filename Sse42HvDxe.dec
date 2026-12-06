@@ -220,6 +220,25 @@
   #
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE|BOOLEAN|0x00000028
 
+  #
+  # LAUNCH POINT (2026-12-06).  FALSE (default): defer the BSP launch to the OS
+  # loader's ExitBootServices call - the v57-ebs design.  Its EBS path is
+  # allocation-free (no memory-map/key change; boot-services audit) and it is
+  # the only design that works on firmware whose real-mode BIOS thunks perform
+  # their own protected-mode switch (SeaBIOS's USB INT 13h: after the HLT it
+  # executes LIDT/LGDT/mov cr0, which the VM86 thunk model cannot express).
+  #
+  # TRUE: launch at driver entry - the historical arming model, kept for
+  # firmware whose thunks are VM86-clean.  The VM86 HLT no-op fix is in and
+  # makes the first post-VMLAUNCH INT 13h retire, but on the DUET+CSM SeaBIOS
+  # path the handler then enters its own protected mode and the VM86 thunk
+  # model treats the `mov cr0` as the thunk exit (measured: Bochs panic at
+  # pAddr=0xAAFA1 after "thunk: left VM86, long-mode state restored").  So
+  # entry-time launch does NOT complete bootmgfw on this firmware; it is an
+  # experiment, not the shipped default.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE|BOOLEAN|0x0000002A
+
 gSse42HvTokenSpaceGuid.PcdSse42HvTestTriggerS3|FALSE|BOOLEAN|0x00000006
 gSse42HvTokenSpaceGuid.PcdSse42HvTestVmxonAtReadyToBoot|FALSE|BOOLEAN|0x00000007
   #

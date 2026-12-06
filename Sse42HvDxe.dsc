@@ -260,6 +260,17 @@
   gSse42HvTokenSpaceGuid.PcdSse42HvPanicReset|FALSE
 
   #
+  # Launch point (2026-12-06).  FALSE (default) = defer the BSP launch to the
+  # OS loader's ExitBootServices (v57-ebs; allocation-free EBS path, works on
+  # firmware whose real-mode thunks do their own protected-mode switch).
+  # TRUE = launch at driver entry (experimental; the VM86 HLT no-op fix is in,
+  # but the DUET+CSM SeaBIOS INT 13h handler then performs LIDT/LGDT/mov cr0 and
+  # the VM86 thunk model treats that as the thunk exit - it does not complete
+  # bootmgfw on that firmware).  The EBS wrapper is installed in both modes.
+  #
+  gSse42HvTokenSpaceGuid.PcdSse42HvLaunchAtEntry|FALSE
+
+  #
   # S3 wake-vector announce ports (0x4FA..0x4FD).  FALSE in the shipped image
   # (v46): those legacy ports are unassigned on real hardware and only the Bochs
   # rig reads the wake vector from them.  The private s3test build flips this
