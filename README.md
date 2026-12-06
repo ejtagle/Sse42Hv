@@ -1,6 +1,6 @@
 # Sse42HvDxe
 
-[![Ko-fi](https://shields.io)](https://ko-fi.com)
+[![Ko-fi](https://shields.io)](https://ko-fi.com/ejtagle)
 
 A hypervisor that runs as a UEFI DXE driver on first-generation Intel VT-x
 hardware and uses virtualization to present a CPU that looks newer than the
@@ -700,8 +700,7 @@ Bringing clean, unmodified **Windows 11 24H2+** support to **Intel Core 2** proc
 
 If this project saved your old machine from becoming e-waste or helped you in your workflow, please consider supporting my work:
 
-* ☕ **[Buy me a coffee on Ko-fi](https://ko-fi.com)** *(One-time tips via PayPal)*
-* 🏛️ **[Back on Open Collective](https://opencollective.com)** *(For organizations or recurring sponsors)*
+* ☕ **[Buy me a coffee on Ko-fi](https://ko-fi.com/ejtagle)** *(One-time tips via PayPal)*
 
 ### Where do donations go?
 * **Test Hardware:** Sourcing specific LGA 775 motherboards, Core 2 Duo/Quad/Extreme CPUs, and legacy chipsets to ensure broad compatibility.
