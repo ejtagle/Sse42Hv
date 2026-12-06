@@ -58,6 +58,19 @@ jobs:
       - name: Check out the pushed commit
         uses: actions/checkout@v4
 
+      # The patch SHA256SUMS are hashes of the LF bytes.  A runner with
+      # core.autocrlf=true checks the patch files out as CRLF, which changes
+      # the hash and makes git apply see a different file.  Normalize the
+      # checkout and the clone to LF before touching the patch series.
+      - name: Normalize line endings to LF for the patch series
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git -c core.autocrlf=false checkout-index -f -a
+          $f = "hw/bochs/patches/0001-remote-debugger-named-pipe.patch"
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $f).Path)
+          if ($bytes -contains 13) { throw "$f still has CR bytes" }
+
       - name: Set up MSVC (Bochs is an MSVC project)
         uses: ilammy/msvc-dev-cmd@v1
         with:
