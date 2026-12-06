@@ -93,22 +93,29 @@ jobs:
           git -C edk2 checkout -q FETCH_HEAD
           if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
 
-      # BaseTools/Source/C/BrotliCompress/brotli is a git submodule; a shallow
-      # edk2 clone does not fetch it, and BaseTools' build then dies on
-      # brotli/c/common/constants.h.  Run this even on a cache hit: a cache
-      # saved from a pre-fix run may not contain it yet.
-      - name: Ensure the Brotli submodule BaseTools needs
+      # A shallow edk2 clone has no submodules.  BaseTools needs its own
+      # Brotli copy; MdePkg.dec's [Includes] lists the MipiSysT path, so the
+      # package cannot even be parsed without it; MdeModulePkg's private
+      # Brotli include is needed by the libraries OVMF/BDS pull in.  Run this
+      # even on a cache hit so a cache saved from a pre-fix run is repaired.
+      - name: Ensure the edk2 submodules the build parses
         shell: pwsh
         run: |
-          $hdr = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h"
-          if (-not (Test-Path $hdr)) {
-            git -C edk2 submodule update --init --depth 1 BaseTools/Source/C/BrotliCompress/brotli
-            if ($LASTEXITCODE -ne 0) {
-              git -C edk2 submodule update --init BaseTools/Source/C/BrotliCompress/brotli
+          $subs = @(
+            @{ Path = "BaseTools/Source/C/BrotliCompress/brotli";        Probe = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h" },
+            @{ Path = "MdePkg/Library/MipiSysTLib/mipisyst";            Probe = "edk2\MdePkg\Library\MipiSysTLib\mipisyst\library\include" },
+            @{ Path = "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"; Probe = "edk2\MdeModulePkg\Library\BrotliCustomDecompressLib\brotli\c\include" }
+          )
+          foreach ($sub in $subs) {
+            if (-not (Test-Path $sub.Probe)) {
+              git -C edk2 submodule update --init --depth 1 $sub.Path
+              if ($LASTEXITCODE -ne 0) {
+                git -C edk2 submodule update --init $sub.Path
+              }
+              if (-not (Test-Path $sub.Probe)) { throw "submodule missing: $($sub.Path)" }
             }
-            if (-not (Test-Path $hdr)) { throw "Brotli submodule missing: $hdr" }
+            Write-Output "submodule present: $($sub.Path)"
           }
-          Write-Output "Brotli submodule present"
       - name: Build EDK II BaseTools (GenFw, VfrCompile, ...)
         if: steps.edk2-cache.outputs.cache-hit != 'true'
         shell: pwsh
@@ -130,6 +137,12 @@ jobs:
               # build-profiles.ps1 / the OVMF warning scan.
               $text = $text.Replace('/W4 /WX', '/W4')
               [System.IO.File]::WriteAllText($msCommon, $text)
+          }
+          # VfrCompile has its own /WX outside ms.common (OVMF needs it).
+          $vfrMake = "BaseTools\Source\C\VfrCompile\Makefile"
+          $vfr = [System.IO.File]::ReadAllText($vfrMake)
+          if ($vfr -match '/WX') {
+              [System.IO.File]::WriteAllText($vfrMake, $vfr.Replace(' /WX', ''))
           }
           cmd /c "edksetup.bat Rebuild"
           # edksetup.bat masks nmake failures; the presence of GenFw is the

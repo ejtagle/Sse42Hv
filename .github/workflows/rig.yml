@@ -226,29 +226,30 @@ jobs:
           git -C edk2 checkout -q FETCH_HEAD
           if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
 
-      # A shallow edk2 clone has no submodules.  BaseTools needs Brotli; OVMF
-      # needs the OpenSSL submodule (prepare-ovmf.ps1 also initialises OpenSSL
-      # as a fallback).  Run even on a cache hit for pre-fix caches.
-      - name: Ensure the BaseTools Brotli and OVMF OpenSSL submodules
+      # A shallow edk2 clone has no submodules.  BaseTools needs its Brotli;
+      # MdePkg.dec's [Includes] needs MipiSysT; MdeModulePkg's private Brotli
+      # include is used by the decompress libraries; OVMF needs OpenSSL
+      # (prepare-ovmf.ps1 also initialises OpenSSL as a fallback).  Run even
+      # on a cache hit so pre-fix caches are repaired.
+      - name: Ensure the edk2 submodules the build parses
         shell: pwsh
         run: |
-          $brotli = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h"
-          if (-not (Test-Path $brotli)) {
-            git -C edk2 submodule update --init --depth 1 BaseTools/Source/C/BrotliCompress/brotli
-            if ($LASTEXITCODE -ne 0) {
-              git -C edk2 submodule update --init BaseTools/Source/C/BrotliCompress/brotli
+          $subs = @(
+            @{ Path = "BaseTools/Source/C/BrotliCompress/brotli";        Probe = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h" },
+            @{ Path = "MdePkg/Library/MipiSysTLib/mipisyst";            Probe = "edk2\MdePkg\Library\MipiSysTLib\mipisyst\library\include" },
+            @{ Path = "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"; Probe = "edk2\MdeModulePkg\Library\BrotliCustomDecompressLib\brotli\c\include" },
+            @{ Path = "CryptoPkg/Library/OpensslLib/openssl";           Probe = "edk2\CryptoPkg\Library\OpensslLib\openssl\crypto" }
+          )
+          foreach ($sub in $subs) {
+            if (-not (Test-Path $sub.Probe)) {
+              git -C edk2 submodule update --init --depth 1 $sub.Path
+              if ($LASTEXITCODE -ne 0) {
+                git -C edk2 submodule update --init $sub.Path
+              }
+              if (-not (Test-Path $sub.Probe)) { throw "submodule missing: $($sub.Path)" }
             }
-            if (-not (Test-Path $brotli)) { throw "Brotli submodule missing: $brotli" }
+            Write-Output "submodule present: $($sub.Path)"
           }
-          $openssl = "edk2\CryptoPkg\Library\OpensslLib\openssl\crypto"
-          if (-not (Test-Path $openssl)) {
-            git -C edk2 submodule update --init --depth 1 CryptoPkg/Library/OpensslLib/openssl
-            if ($LASTEXITCODE -ne 0) {
-              git -C edk2 submodule update --init CryptoPkg/Library/OpensslLib/openssl
-            }
-            if (-not (Test-Path $openssl)) { throw "OpenSSL submodule missing: $openssl" }
-          }
-          Write-Output "submodules present"
       - name: Build EDK II BaseTools
         if: steps.edk2-cache.outputs.cache-hit != 'true'
         shell: pwsh
@@ -265,10 +266,15 @@ jobs:
               # 14.29, whose warning set is what upstream's /WX build was
               # validated against; the image's VS2022 14.44 emits new
               # C4267/C4311/C4312 warnings in the 32-bit BaseTools build.
-              # The driver is compiled by clang and remains warning-gated by
-              # build-profiles.ps1 / the OVMF warning scan.
+              # The driver is compiled by clang and is still warning-gated.
               $text = $text.Replace('/W4 /WX', '/W4')
               [System.IO.File]::WriteAllText($msCommon, $text)
+          }
+          # VfrCompile has its own /WX outside ms.common and OVMF needs it.
+          $vfrMake = "BaseTools\Source\C\VfrCompile\Makefile"
+          $vfr = [System.IO.File]::ReadAllText($vfrMake)
+          if ($vfr -match '/WX') {
+              [System.IO.File]::WriteAllText($vfrMake, $vfr.Replace(' /WX', ''))
           }
           cmd /c "edksetup.bat Rebuild"
           if (-not (Test-Path "BaseTools\Bin\Win32\GenFw.exe")) {

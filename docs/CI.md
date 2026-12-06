@@ -78,6 +78,14 @@ The profile table is a deliberate copy of `tools/build_hw.ps1` lines 97-157:
   profile is a defect.
 * It archives `Sse42HvDxe_<profile>.efi` and `SHA256SUMS`.  Nothing is booted.
 
+One toolchain reality: the project pins **VS2019 14.29** and the GitHub
+`windows-2022` image only has **VS2022 14.44**.  EDK II's BaseTools are host
+tools; their makefiles use `/W4 /WX`, and the newer compiler emits warnings
+(C4267/C4311/C4312) the pinned compiler did not.  CI therefore builds
+BaseTools with `/WX` removed and fails if `GenFw.exe` is not produced.  This
+affects only the host tools; the driver itself is compiled by clang and is
+still warning-gated.  The exact pin remains the supported local toolchain.
+
 **Toolchain scope.** The five profiles are CLANGPDB X64 module builds against
 the modern edk2 tree and use Python 3; MSVC only builds BaseTools.  The
 pinned **Python 2.7.18 / Strawberry Perl / VS2019 (14.29.30133) / NASM 3.02**
