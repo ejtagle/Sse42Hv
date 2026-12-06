@@ -96,24 +96,38 @@ $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0
 [System.IO.File]::WriteAllText($dscPath, $dsc)
 Write-Output "patched ${dscPath}: DEBUG_INFO + no-ASSERT + serial base 0x2F8"
 
-$components = @(
-    "  Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf",
-    "  Sse42Hv/CiLauncher/CiLauncher.inf"
-)
-$missing = @($components | Where-Object { $dsc -notmatch [regex]::Escape($_.Trim()) })
-if ($missing.Count -gt 0) {
-    if ($dsc -notmatch '(?m)^\[Components\]') {
-        throw "OvmfPkgX64.dsc has no [Components] section"
+# The driver's DSC maps SerialPortLib to its own bounded 16550 library, which
+# also owns Sse42HvDebugRing.c.  OVMF's global SerialPortLib is a different
+# instance, so linking the driver from OVMF's DSC must carry the same
+# module-scoped override or the Sse42HvDebugRing* symbols are undefined.
+$driverInf = "Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf"
+$scopedDriver = @(
+    "  $driverInf {",
+    "    <LibraryClasses>",
+    "      SerialPortLib|Sse42Hv/Sse42HvSerialLib/Sse42HvSerialLib.inf",
+    "  }"
+) -join "`r`n"
+$launcherInf = "  Sse42Hv/CiLauncher/CiLauncher.inf"
+
+if ($dsc -notmatch 'SerialPortLib\|Sse42Hv/Sse42HvSerialLib') {
+    $driverPattern = '(?m)^[ \t]*' + [regex]::Escape($driverInf) + '[ \t]*$'
+    if ($dsc -match $driverPattern) {
+        $dsc = ([regex]$driverPattern).Replace($dsc, $scopedDriver, 1)
+        Write-Output "patched ${dscPath}: scoped SerialPortLib for Sse42HvDxe"
+    } else {
+        $dsc = ([regex]'(?m)^\[Components\]\r?\n').Replace(
+            $dsc, "[Components]`r`n$scopedDriver`r`n", 1)
+        Write-Output "patched ${dscPath}: added Sse42HvDxe with scoped SerialPortLib"
     }
-    # Insert only what is missing: re-running against a cached tree that
-    # already has one of the two modules must not add a duplicate component.
-    $insert = "[Components]`r`n" + ($missing -join "`r`n") + "`r`n"
-    $dsc = ([regex]'(?m)^\[Components\]\r?\n').Replace($dsc, $insert, 1)
-    [System.IO.File]::WriteAllText($dscPath, $dsc)
-    Write-Output "patched $dscPath with $($missing.Count) missing component(s)"
-} else {
-    Write-Output "$dscPath already has the CI components"
 }
+
+if ($dsc -notmatch [regex]::Escape($launcherInf.Trim())) {
+    $dsc = ([regex]'(?m)^\[Components\]\r?\n').Replace(
+        $dsc, "[Components]`r`n$launcherInf`r`n", 1)
+    Write-Output "patched ${dscPath}: added the CI launcher"
+}
+
+[System.IO.File]::WriteAllText($dscPath, $dsc)
 
 # ---------------------------------------------------------------------------
 # 3) Patch OvmfPkgX64.fdf: put both modules in [FV.DXEFV], the uncompressed
