@@ -228,9 +228,11 @@ jobs:
 
       # A shallow edk2 clone has no submodules.  BaseTools needs its Brotli;
       # MdePkg.dec's [Includes] needs MipiSysT; MdeModulePkg's private Brotli
-      # include is used by the decompress libraries; OVMF needs OpenSSL
-      # (prepare-ovmf.ps1 also initialises OpenSSL as a fallback).  Run even
-      # on a cache hit so pre-fix caches are repaired.
+      # include is used by the decompress libraries; CryptoPkg.dec lists the
+      # MbedTls path and SecurityPkg.dec lists libspdm, so both are needed to
+      # parse those packages; OVMF needs OpenSSL (prepare-ovmf.ps1 also
+      # initialises OpenSSL as a fallback).  Run even on a cache hit so
+      # pre-fix caches are repaired.
       - name: Ensure the edk2 submodules the build parses
         shell: pwsh
         run: |
@@ -238,7 +240,9 @@ jobs:
             @{ Path = "BaseTools/Source/C/BrotliCompress/brotli";        Probe = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h" },
             @{ Path = "MdePkg/Library/MipiSysTLib/mipisyst";            Probe = "edk2\MdePkg\Library\MipiSysTLib\mipisyst\library\include" },
             @{ Path = "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"; Probe = "edk2\MdeModulePkg\Library\BrotliCustomDecompressLib\brotli\c\include" },
-            @{ Path = "CryptoPkg/Library/OpensslLib/openssl";           Probe = "edk2\CryptoPkg\Library\OpensslLib\openssl\crypto" }
+            @{ Path = "CryptoPkg/Library/OpensslLib/openssl";           Probe = "edk2\CryptoPkg\Library\OpensslLib\openssl\crypto" },
+            @{ Path = "CryptoPkg/Library/MbedTlsLib/mbedtls";           Probe = "edk2\CryptoPkg\Library\MbedTlsLib\mbedtls\include" },
+            @{ Path = "SecurityPkg/DeviceSecurity/SpdmLib/libspdm";     Probe = "edk2\SecurityPkg\DeviceSecurity\SpdmLib\libspdm\include" }
           )
           foreach ($sub in $subs) {
             if (-not (Test-Path $sub.Probe)) {
