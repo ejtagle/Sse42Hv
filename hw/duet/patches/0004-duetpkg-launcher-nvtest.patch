@@ -1,0 +1,878 @@
+diff --git a/DuetPkg/Launcher/Launcher.c b/DuetPkg/Launcher/Launcher.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8989612fc67aa330fb88a761ebcb00d015e52497
+--- /dev/null
++++ b/DuetPkg/Launcher/Launcher.c
+@@ -0,0 +1,93 @@
++/** @file
++  Small UEFI application used as \EFI\BOOT\BOOTX64.EFI on the DUET stick.
++
++  It loads Sse42HvDxe.efi and lets its entry point run (CPU gate, KAT, VMX
++  bring-up, S3 arm) BEFORE starting the Windows boot manager.  If the driver
++  fails to load or its entry point returns an error, it halts here instead of
++  booting Windows, so the failure is visible on the text console.
++**/
++
++#include <Uefi.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/BaseLib.h>
++#include <Protocol/LoadedImage.h>
++
++STATIC
++EFI_STATUS
++LoadAndStart (
++  IN EFI_HANDLE  Parent,
++  IN CHAR16     *Path
++  )
++{
++  EFI_STATUS                Status;
++  EFI_LOADED_IMAGE_PROTOCOL *LoadedImage;
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
++  EFI_HANDLE                Image;
++
++  Status = gBS->HandleProtocol (Parent, &gEfiLoadedImageProtocolGuid, (VOID **)&LoadedImage);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  DevicePath = FileDevicePath (LoadedImage->DeviceHandle, Path);
++  if (DevicePath == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Image  = NULL;
++  Status = gBS->LoadImage (FALSE, Parent, DevicePath, NULL, 0, &Image);
++  FreePool (DevicePath);
++  if (EFI_ERROR (Status)) {
++    Print (L"Sse42Hv launcher: LoadImage(%s) failed: %r\r\n", Path, Status);
++    return Status;
++  }
++
++  Status = gBS->StartImage (Image, NULL, NULL);
++  Print (L"Sse42Hv launcher: StartImage(%s) returned: %r\r\n", Path, Status);
++  return Status;
++}
++
++EFI_STATUS
++EFIAPI
++UefiMain (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS Status;
++
++  SystemTable->ConOut->OutputString (
++    SystemTable->ConOut,
++    L"\r\nSse42Hv launcher: DUET UEFI console up\r\n"
++    L"Sse42Hv launcher: loading \\Sse42HvDxe.efi BEFORE bootmgfw\r\n"
++    );
++
++  Status = LoadAndStart (ImageHandle, L"\\Sse42HvDxe.efi");
++  if (EFI_ERROR (Status)) {
++    SystemTable->ConOut->OutputString (
++      SystemTable->ConOut,
++      L"Sse42Hv launcher: DRIVER FAILED - not starting Windows\r\n"
++      );
++    CpuDeadLoop ();
++  }
++
++  SystemTable->ConOut->OutputString (
++    SystemTable->ConOut,
++    L"Sse42Hv launcher: driver entry returned OK (KAT done) - starting bootmgfw.efi\r\n"
++    );
++
++  Status = LoadAndStart (ImageHandle, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi");
++  if (EFI_ERROR (Status)) {
++    SystemTable->ConOut->OutputString (
++      SystemTable->ConOut,
++      L"Sse42Hv launcher: bootmgfw did not start\r\n"
++      );
++    CpuDeadLoop ();
++  }
++
++  CpuDeadLoop ();
++  return EFI_SUCCESS;
++}
+diff --git a/DuetPkg/Launcher/Launcher.inf b/DuetPkg/Launcher/Launcher.inf
+new file mode 100644
+index 0000000000000000000000000000000000000000..755cbfdee45a484e1c6559215f79e0961690fbe2
+--- /dev/null
++++ b/DuetPkg/Launcher/Launcher.inf
+@@ -0,0 +1,31 @@
++## @file
++#  Sse42Hv DUET launcher: load the hypervisor driver, then bootmgfw.
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = Sse42HvLauncher
++  FILE_GUID                      = 8C1E5A44-3B7D-4F0E-9C2A-51D8E6B47A10
++  MODULE_TYPE                    = UEFI_APPLICATION
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = UefiMain
++
++[Sources]
++  Launcher.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++
++[Protocols]
++  gEfiLoadedImageProtocolGuid
++
++[LibraryClasses]
++  UefiApplicationEntryPoint
++  UefiBootServicesTableLib
++  UefiLib
++  DevicePathLib
++  MemoryAllocationLib
++  BaseMemoryLib
++  BaseLib
++  PrintLib
++
+diff --git a/DuetPkg/NvTest/NvTest.c b/DuetPkg/NvTest/NvTest.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cc9ab57c07d69f80d4b5acdeb2f023cada4a11a
+--- /dev/null
++++ b/DuetPkg/NvTest/NvTest.c
+@@ -0,0 +1,687 @@
++/** @file
++  NvTest - DUET NV-variable persistence probe.
++
++  Two modes:
++
++  * Without a marker file it behaves like the original probe: it prints what
++    it finds in the UEFI variable store, writes a boot-services counter and
++    halts.  That measures the FSVariable write-through path.
++
++  * With \NVTEST.RT present on the boot volume (the test image builder adds
++    it; the shipped image does not) it runs the *runtime* test.  It reads
++    NvRtCount, and until NvRtCount reaches the number stored in the marker it
++    calls ExitBootServices(), writes NvRtCount as a runtime-only variable -
++    i.e. after the FAT driver is already gone - and calls
++    ResetSystem(EfiResetCold).  The only code that can put that write on disk
++    is the ResetSystem() runtime flush in FSVariable/AcpiResetDxe.  The next
++    cold boot reads the value back; after two resets the app prints PROVEN and
++    halts.
++
++  Output goes to ConOut (DUET's VGA text console + COM2 terminal) and, raw,
++  to COM1 so the Bochs probe captures a clean, ordered log.  After
++  ExitBootServices() only the raw COM1 output is used - no boot services.
++
++  This module is a TEST TOOL.  It is listed in DuetPkgX64.dsc [Components]
++  only; it is deliberately NOT in DuetPkg.fdf, so it never enters the
++  firmware volume or the shipped image.
++**/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/IoLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Library/DevicePathLib.h>
++#include <Protocol/LoadedImage.h>
++#include <Protocol/SimpleFileSystem.h>
++
++//
++// Vendor GUID for our test variables (arbitrary, private to this test).
++//
++STATIC EFI_GUID  mNvTestGuid = {
++  0x5A7E118B, 0x1234, 0x4E56, { 0x9A, 0x00, 0x00, 0x00, 0x5E, 0x42, 0xA0, 0x01 }
++};
++
++STATIC EFI_GUID  mGlobalVariableGuid = {
++  0x8BE4DF61, 0x93CA, 0x11D2, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C }
++};
++
++STATIC VOID
++SerialPutC (
++  IN CHAR8  C
++  )
++{
++  UINTN  Spin;
++
++  for (Spin = 0; Spin < 100000; Spin++) {
++    if ((IoRead8 (0x3FD) & 0x20) != 0) {
++      break;
++    }
++  }
++  IoWrite8 (0x3F8, (UINT8)C);
++}
++
++STATIC VOID
++SerialPuts (
++  IN CHAR8  *S
++  )
++{
++  while (*S != '\0') {
++    if (*S == '\n') {
++      SerialPutC ('\r');
++    }
++    SerialPutC (*S++);
++  }
++}
++
++STATIC VOID
++SerialPutHex (
++  IN UINT64  V,
++  IN UINTN   Digits
++  )
++{
++  STATIC CHAR8  Hex[] = "0123456789ABCDEF";
++  UINTN         I;
++
++  for (I = 0; I < Digits; I++) {
++    SerialPutC (Hex[(V >> ((Digits - 1 - I) * 4)) & 0xF]);
++  }
++}
++
++STATIC VOID
++SerialPutDec (
++  IN UINT64  V
++  )
++{
++  CHAR8  Buf[24];
++  UINTN  N;
++
++  N = 0;
++  if (V == 0) {
++    SerialPutC ('0');
++    return;
++  }
++  while (V != 0 && N < sizeof (Buf)) {
++    Buf[N++] = (CHAR8)('0' + (V % 10));
++    V /= 10;
++  }
++  while (N != 0) {
++    SerialPutC (Buf[--N]);
++  }
++}
++
++//
++// Print to the UEFI console and to COM1, prefixed so it is easy to grep.
++// Only legal before ExitBootServices(); the runtime phase uses SerialPuts().
++//
++STATIC VOID
++Say (
++  IN CHAR8   *Text,
++  IN UINT64  Value,
++  IN BOOLEAN PrintValue
++  )
++{
++  CHAR16  Line[200];
++  UINTN   I;
++  UINTN   N;
++  UINT64  V;
++  CHAR8   Tmp[24];
++  BOOLEAN Neg;
++
++  SerialPuts ("NVTEST: ");
++  SerialPuts (Text);
++  if (PrintValue) {
++    SerialPuts (" = ");
++    SerialPutDec (Value);
++  }
++  SerialPuts ("\n");
++
++  I = 0;
++  while (Text[I] != '\0' && I < (sizeof (Line) / sizeof (Line[0])) - 32) {
++    Line[I] = (CHAR16)(UINT8)Text[I];
++    I++;
++  }
++  if (PrintValue) {
++    Line[I++] = L' ';
++    Line[I++] = L'=';
++    Line[I++] = L' ';
++    Neg = FALSE;
++    V   = Value;
++    if ((INT64)Value < 0 && Value > 0xFFFFFFFFULL) {
++      Neg = TRUE;
++      V   = (UINT64)(-(INT64)Value);
++    }
++    N = 0;
++    if (V == 0) {
++      Tmp[N++] = '0';
++    }
++    while (V != 0 && N < sizeof (Tmp)) {
++      Tmp[N++] = (CHAR8)('0' + (V % 10));
++      V /= 10;
++    }
++    if (Neg) {
++      Line[I++] = L'-';
++    }
++    while (N != 0) {
++      Line[I++] = (CHAR16)(UINT8)Tmp[--N];
++    }
++  }
++  Line[I++] = L'\r';
++  Line[I++] = L'\n';
++  Line[I]   = L'\0';
++  gST->ConOut->OutputString (gST->ConOut, Line);
++  //
++  // Keep the serial log visually aligned with the console.
++  //
++  SerialPutC ('\n');
++}
++
++STATIC UINT64
++ParseDec (
++  IN UINT8  *Data,
++  IN UINTN  Size
++  )
++{
++  UINT64  V;
++  UINTN   I;
++
++  V = 0;
++  for (I = 0; I < Size && Data[I] >= '0' && Data[I] <= '9'; I++) {
++    V = V * 10 + (Data[I] - '0');
++  }
++  return V;
++}
++
++STATIC UINTN
++FormatDec (
++  IN  UINT64  V,
++  OUT UINT8   *Buffer,
++  IN  UINTN   BufferSize
++  )
++{
++  CHAR8  Tmp[24];
++  UINTN  N;
++  UINTN  Size;
++
++  N = 0;
++  if (V == 0) {
++    Tmp[N++] = '0';
++  }
++  while (V != 0 && N < sizeof (Tmp)) {
++    Tmp[N++] = (CHAR8)('0' + (V % 10));
++    V /= 10;
++  }
++  Size = 0;
++  while (N != 0 && Size < BufferSize) {
++    Buffer[Size++] = (UINT8)Tmp[--N];
++  }
++  return Size;
++}
++
++/**
++  Check for \NVTEST.RT on the volume this application was loaded from and
++  read the target count from it.  A missing marker file means "run the
++  original boot-services test".
++
++  @param[out] Target  Target value of NvRtCount when the runtime test is armed.
++
++  @retval TRUE   The marker exists; the runtime test should run.
++  @retval FALSE  No marker; run the boot-services test.
++**/
++STATIC
++BOOLEAN
++NvRuntimeTestArmed (
++  OUT UINTN  *Target
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_LOADED_IMAGE_PROTOCOL        *Image;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Volume;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *File;
++  EFI_HANDLE                       Handle;
++  EFI_DEVICE_PATH_PROTOCOL         *DevicePath;
++  UINT8                            Data[16];
++  UINTN                            Size;
++  UINT64                           Value;
++
++  *Target = 2;
++
++  Status = gBS->HandleProtocol (
++                  gImageHandle,
++                  &gEfiLoadedImageProtocolGuid,
++                  (VOID **) &Image
++                  );
++  if (EFI_ERROR (Status) || Image->DeviceHandle == NULL) {
++    return FALSE;
++  }
++
++  Volume = NULL;
++  Status = gBS->HandleProtocol (
++                  Image->DeviceHandle,
++                  &gEfiSimpleFileSystemProtocolGuid,
++                  (VOID **) &Volume
++                  );
++  if (EFI_ERROR (Status) || Volume == NULL) {
++    //
++    // Fall back to resolving the loaded image's file path.
++    //
++    DevicePath = DuplicateDevicePath (Image->FilePath);
++    if (DevicePath == NULL) {
++      return FALSE;
++    }
++    Handle = NULL;
++    Status = gBS->LocateDevicePath (
++                    &gEfiSimpleFileSystemProtocolGuid,
++                    &DevicePath,
++                    &Handle
++                    );
++    FreePool (DevicePath);
++    if (EFI_ERROR (Status)) {
++      return FALSE;
++    }
++    Status = gBS->HandleProtocol (
++                    Handle,
++                    &gEfiSimpleFileSystemProtocolGuid,
++                    (VOID **) &Volume
++                    );
++    if (EFI_ERROR (Status) || Volume == NULL) {
++      return FALSE;
++    }
++  }
++
++  Root = NULL;
++  Status = Volume->OpenVolume (Volume, &Root);
++  if (EFI_ERROR (Status) || Root == NULL) {
++    return FALSE;
++  }
++
++  File = NULL;
++  Status = Root->Open (
++                   Root,
++                   &File,
++                   L"\\NVTEST.RT",
++                   EFI_FILE_MODE_READ,
++                   0
++                   );
++  Root->Close (Root);
++  if (EFI_ERROR (Status) || File == NULL) {
++    return FALSE;
++  }
++
++  Size = sizeof (Data);
++  ZeroMem (Data, sizeof (Data));
++  Status = File->Read (File, &Size, Data);
++  File->Close (File);
++  if (!EFI_ERROR (Status) && Size != 0) {
++    Value = ParseDec (Data, Size);
++    if (Value >= 1 && Value <= 8) {
++      *Target = (UINTN) Value;
++    }
++  }
++
++  return TRUE;
++}
++
++/**
++  Leave boot services.  The memory map can change between GetMemoryMap() and
++  ExitBootServices(), so retry as the specification requires.
++**/
++STATIC
++EFI_STATUS
++NvExitBootServices (
++  IN EFI_HANDLE  ImageHandle
++  )
++{
++  EFI_STATUS  Status;
++  UINTN       MapSize;
++  UINTN       MapKey;
++  UINTN       DescriptorSize;
++  UINT32      DescriptorVersion;
++  UINTN       Retry;
++  VOID        *Map;
++
++  MapSize = 0;
++  Map     = NULL;
++  Status  = gBS->GetMemoryMap (
++                   &MapSize,
++                   Map,
++                   &MapKey,
++                   &DescriptorSize,
++                   &DescriptorVersion
++                   );
++  if (Status != EFI_BUFFER_TOO_SMALL) {
++    return Status;
++  }
++
++  MapSize += 8 * DescriptorSize;
++  Map = AllocatePool (MapSize);
++  if (Map == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  for (Retry = 0; Retry < 8; Retry++) {
++    Status = gBS->GetMemoryMap (
++                    &MapSize,
++                    Map,
++                    &MapKey,
++                    &DescriptorSize,
++                    &DescriptorVersion
++                    );
++    if (EFI_ERROR (Status)) {
++      FreePool (Map);
++      return Status;
++    }
++    Status = gBS->ExitBootServices (ImageHandle, MapKey);
++    if (!EFI_ERROR (Status)) {
++      return EFI_SUCCESS;
++    }
++  }
++
++  FreePool (Map);
++  return Status;
++}
++
++/**
++  The runtime half of the test: write NvRtCount after ExitBootServices() and
++  ask for a cold reset.  Only the ResetSystem() runtime flush can persist the
++  writes done here.
++**/
++STATIC
++VOID
++NvRuntimePhase (
++  IN EFI_HANDLE  ImageHandle,
++  IN UINTN       Target
++  )
++{
++  EFI_STATUS  Status;
++  UINT8       Buffer[16];
++  UINTN       Size;
++  UINT64      Count;
++  UINT32      Attributes;
++
++  SerialPuts ("NVTEST: runtime phase armed, leaving boot services\n");
++  Status = NvExitBootServices (ImageHandle);
++  if (EFI_ERROR (Status)) {
++    SerialPuts ("NVTEST: ExitBootServices FAILED, status = 0x");
++    SerialPutHex ((UINT64) Status, 16);
++    SerialPuts ("\n");
++    CpuDeadLoop ();
++    return;
++  }
++
++  SerialPuts ("NVTEST: at runtime (boot services gone), SetVariable(NvRtCount) next\n");
++
++  Size = sizeof (Buffer);
++  ZeroMem (Buffer, sizeof (Buffer));
++  Status = gRT->GetVariable (
++                  L"NvRtCount",
++                  &mNvTestGuid,
++                  &Attributes,
++                  &Size,
++                  Buffer
++                  );
++  Count = (Status == EFI_SUCCESS) ? ParseDec (Buffer, Size) : 0;
++
++  Size = FormatDec (Count + 1, Buffer, sizeof (Buffer));
++  Status = gRT->SetVariable (
++                  L"NvRtCount",
++                  &mNvTestGuid,
++                  EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
++                  EFI_VARIABLE_RUNTIME_ACCESS,
++                  Size,
++                  Buffer
++                  );
++  SerialPuts ("NVTEST: runtime SetVariable(NvRtCount) status = 0x");
++  SerialPutHex ((UINT64) Status, 16);
++  SerialPuts ("\n");
++
++  Size = sizeof (Buffer);
++  ZeroMem (Buffer, sizeof (Buffer));
++  Status = gRT->GetVariable (
++                  L"NvRtCount",
++                  &mNvTestGuid,
++                  &Attributes,
++                  &Size,
++                  Buffer
++                  );
++  SerialPuts ("NVTEST: runtime readback status = 0x");
++  SerialPutHex ((UINT64) Status, 16);
++  SerialPuts (", value = ");
++  SerialPutDec (ParseDec (Buffer, Size));
++  SerialPuts (" (RAM copy; set, not written)\n");
++
++  SerialPuts ("NVTEST: runtime calling ResetSystem(EfiResetCold)\n");
++  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++
++  SerialPuts ("NVTEST: ResetSystem returned - reset service unavailable?\n");
++  CpuDeadLoop ();
++}
++
++EFI_STATUS
++EFIAPI
++UefiMain (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++  UINT8       Buffer[64];
++  UINTN       Size;
++  UINT64      Count;
++  UINT32      Attributes;
++  CHAR16      *Name;
++  EFI_GUID    Guid;
++  UINTN       NameSize;
++  UINTN       Total;
++  UINT64      MaxStore;
++  UINT64      RemainStore;
++  UINT64      MaxVar;
++  UINTN       Target;
++
++  SerialPuts ("\nNVTEST: ===== NVTest start =====\n");
++
++  //
++  // Runtime mode: \NVTEST.RT present on the boot volume.
++  //
++  if (NvRuntimeTestArmed (&Target)) {
++    UINT64  Boots;
++
++    SerialPuts ("NVTEST: mode = runtime flush test, target count = ");
++    SerialPutDec (Target);
++    SerialPuts ("\n");
++
++    //
++    // Boot-services counter: proves the ordinary FSVariable write-through path
++    // still works while boot services are up.
++    //
++    Size = sizeof (Buffer);
++    ZeroMem (Buffer, sizeof (Buffer));
++    Status = gRT->GetVariable (L"NvRtBoots", &mNvTestGuid, &Attributes, &Size, Buffer);
++    Boots = (Status == EFI_SUCCESS) ? ParseDec (Buffer, Size) : 0;
++    Boots++;
++    Size = FormatDec (Boots, Buffer, sizeof (Buffer));
++    Status = gRT->SetVariable (
++                    L"NvRtBoots",
++                    &mNvTestGuid,
++                    EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
++                    EFI_VARIABLE_RUNTIME_ACCESS,
++                    Size,
++                    Buffer
++                    );
++    Say ("boot (boot-services write) number", Boots, TRUE);
++    Say ("SetVariable(NvRtBoots) at boot services status", (UINT64)Status, TRUE);
++
++    //
++    // Runtime counter: only ever written after ExitBootServices().
++    //
++    Size = sizeof (Buffer);
++    ZeroMem (Buffer, sizeof (Buffer));
++    Status = gRT->GetVariable (L"NvRtCount", &mNvTestGuid, &Attributes, &Size, Buffer);
++    if (Status == EFI_NOT_FOUND) {
++      Count = 0;
++      Say ("NvRtCount ABSENT (no runtime flush has persisted yet)", 0, FALSE);
++    } else if (EFI_ERROR (Status)) {
++      Count = 0;
++      Say ("NvRtCount GetVariable FAILED", (UINT64)Status, TRUE);
++    } else {
++      Count = ParseDec (Buffer, Size);
++      Say ("NvRtCount FOUND from a previous runtime write", Count, TRUE);
++      Say ("NvRtCount attributes", Attributes, TRUE);
++      Say ("NvRtCount size", Size, TRUE);
++    }
++
++    if (Count >= Target) {
++      Say ("PROVEN: a variable written after ExitBootServices survived a cold reset", Count, TRUE);
++      Say ("===== NVTest runtime-flush done =====", 0, FALSE);
++      CpuDeadLoop ();
++    }
++
++    Say ("will ExitBootServices, write NvRtCount at runtime, then ResetSystem(EfiResetCold)", Count + 1, TRUE);
++    NvRuntimePhase (ImageHandle, Target);
++    CpuDeadLoop ();
++  }
++
++  //
++  // 1. Read the counter variable left by the previous boot.
++  //
++  Size = sizeof (Buffer);
++  ZeroMem (Buffer, sizeof (Buffer));
++  Status = gRT->GetVariable (
++                  L"NvTestCount",
++                  &mNvTestGuid,
++                  &Attributes,
++                  &Size,
++                  Buffer
++                  );
++  if (Status == EFI_NOT_FOUND) {
++    Say ("NvTestCount ABSENT (first boot or variables lost)", 0, FALSE);
++    Count = 0;
++  } else if (EFI_ERROR (Status)) {
++    Say ("NvTestCount GetVariable FAILED", (UINT64)Status, TRUE);
++    Count = 0;
++  } else {
++    Count = ParseDec (Buffer, Size);
++    Say ("NvTestCount FOUND from previous boot", Count, TRUE);
++    Say ("NvTestCount attributes", Attributes, TRUE);
++    Say ("NvTestCount size", Size, TRUE);
++  }
++
++  //
++  // 2. Write it back incremented, as a NON_VOLATILE | BOOTSERVICE | RUNTIME
++  //    variable, exactly the attribute set the Windows installer uses.
++  //
++  Count++;
++  Size = FormatDec (Count, Buffer, sizeof (Buffer));
++  Status = gRT->SetVariable (
++                  L"NvTestCount",
++                  &mNvTestGuid,
++                  EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
++                  EFI_VARIABLE_RUNTIME_ACCESS,
++                  Size,
++                  Buffer
++                  );
++  Say ("SetVariable(NvTestCount) status", (UINT64)Status, TRUE);
++  Say ("SetVariable(NvTestCount) new value", Count, TRUE);
++
++  //
++  // 3. Read it back in the same boot (proves the RAM store accepted it).
++  //
++  Size = sizeof (Buffer);
++  ZeroMem (Buffer, sizeof (Buffer));
++  Status = gRT->GetVariable (L"NvTestCount", &mNvTestGuid, &Attributes, &Size, Buffer);
++  Say ("readback status", (UINT64)Status, TRUE);
++  Say ("readback value", ParseDec (Buffer, Size), TRUE);
++
++  //
++  // 4. Store capacity, as the OS sees it.
++  //
++  MaxStore = RemainStore = MaxVar = 0;
++  Status = gRT->QueryVariableInfo (
++                  EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
++                  EFI_VARIABLE_RUNTIME_ACCESS,
++                  &MaxStore,
++                  &RemainStore,
++                  &MaxVar
++                  );
++  Say ("QueryVariableInfo status", (UINT64)Status, TRUE);
++  if (!EFI_ERROR (Status)) {
++    Say ("MaxVariableStorageSize", MaxStore, TRUE);
++    Say ("RemainingVariableStorageSize", RemainStore, TRUE);
++    Say ("MaximumVariableSize", MaxVar, TRUE);
++  }
++
++  //
++  // 5. A variable in the global namespace, which is the one the boot manager
++  //    and the Windows installer use.  The name is deliberately neutral: a
++  //    real global name changes firmware behaviour (OsIndications =
++  //    EFI_OS_INDICATIONS_BOOT_TO_FW_UI sends the next boot to the setup UI,
++  //    and a BootOrder naming non-existent Boot#### entries stops DUET's BDS
++  //    from booting), which would mask what this test is measuring.
++  //
++  Size   = sizeof (Buffer);
++  Status = gRT->GetVariable (L"NvTestGlobal", &mGlobalVariableGuid, &Attributes, &Size, Buffer);
++  Say ("NvTestGlobal GetVariable status", (UINT64)Status, TRUE);
++  if (Status == EFI_NOT_FOUND) {
++    ZeroMem (Buffer, sizeof (Buffer));
++    Buffer[0] = 0x5A;
++    Buffer[1] = 0xA5;
++    Status = gRT->SetVariable (
++                    L"NvTestGlobal",
++                    &mGlobalVariableGuid,
++                    EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
++                    EFI_VARIABLE_RUNTIME_ACCESS,
++                    8,
++                    Buffer
++                    );
++    Say ("NvTestGlobal created status", (UINT64)Status, TRUE);
++  } else if (!EFI_ERROR (Status)) {
++    Say ("NvTestGlobal already present (persisted), UINT64 is", *(UINT64 *)Buffer, TRUE);
++  }
++
++  //
++  // 6. Enumerate the whole store: the Windows installer walks it too.
++  //
++  Total    = 0;
++  NameSize = 128;
++  Name     = AllocatePool (NameSize);
++  if (Name != NULL) {
++    ZeroMem (&Guid, sizeof (Guid));
++    Name[0] = L'\0';
++    while (TRUE) {
++      Status = gRT->GetNextVariableName (&NameSize, Name, &Guid);
++      if (Status == EFI_NOT_FOUND) {
++        break;
++      }
++      if (EFI_ERROR (Status)) {
++        Say ("GetNextVariableName failed", (UINT64)Status, TRUE);
++        break;
++      }
++      Total++;
++      SerialPuts ("NVTEST:   var[");
++      SerialPutDec (Total);
++      SerialPuts ("] ");
++      {
++        UINTN  I = 0;
++        while (Name[I] != L'\0') {
++          SerialPutC ((CHAR8)(Name[I] < 0x80 ? Name[I] : '?'));
++          I++;
++        }
++      }
++      SerialPuts ("\n");
++      NameSize = 128;
++    }
++    FreePool (Name);
++  }
++  Say ("variable count in store", Total, TRUE);
++
++  Say ("===== NVTest done =====", 0, FALSE);
++
++  //
++  // Hold the screen so the probe's VGA/COM captures are stable.
++  //
++  CpuDeadLoop ();
++  return EFI_SUCCESS;
++}
+diff --git a/DuetPkg/NvTest/NvTest.inf b/DuetPkg/NvTest/NvTest.inf
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3d4543c28ce08f0490267c538487ba47a6c022d
+--- /dev/null
++++ b/DuetPkg/NvTest/NvTest.inf
+@@ -0,0 +1,35 @@
++## @file
++#  NvTest - DUET NV-variable persistence probe (test tool).
++#
++#  Listed in DuetPkgX64.dsc [Components] only, NOT in DuetPkg.fdf, so it is
++#  built but never placed in the firmware volume or the shipped image.
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = NvTest
++  FILE_GUID                      = 3C0B8E52-77A1-4C4E-8D6B-2E19B4A0F3C7
++  MODULE_TYPE                    = UEFI_APPLICATION
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = UefiMain
++
++[Packages]
++  MdePkg/MdePkg.dec
++
++[Sources]
++  NvTest.c
++
++[LibraryClasses]
++  UefiApplicationEntryPoint
++  UefiBootServicesTableLib
++  UefiRuntimeServicesTableLib
++  BaseLib
++  BaseMemoryLib
++  IoLib
++  DebugLib
++  MemoryAllocationLib
++  DevicePathLib
++
++[Protocols]
++  gEfiLoadedImageProtocolGuid
++  gEfiSimpleFileSystemProtocolGuid
+diff --git a/DuetPkg/SetEnv_X64.bat b/DuetPkg/SetEnv_X64.bat
+new file mode 100644
+index 0000000000000000000000000000000000000000..008b655216e66a023b80d78254aacc23121a1512
+--- /dev/null
++++ b/DuetPkg/SetEnv_X64.bat
+@@ -0,0 +1,2 @@
++set TARGET=RELEASE
++set TOOL_CHAIN_TAG=VS2015x86

@@ -1,0 +1,3 @@
+argv[0]=C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\nmake_proxy.exe
+argv[1]=/nologo
+argv[2]=tbuild

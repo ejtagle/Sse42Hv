@@ -1,0 +1,1604 @@
+diff --git a/DuetPkg/BiosBlockIoDxe/BiosBlockIo.c b/DuetPkg/BiosBlockIoDxe/BiosBlockIo.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c59b0b6dffdc52caf9fb6f48322536b6cb5817a
+--- /dev/null
++++ b/DuetPkg/BiosBlockIoDxe/BiosBlockIo.c
+@@ -0,0 +1,192 @@
++/** @file
++  DUET CSM-style legacy block I/O: expose the BIOS boot disk (INT 13h) as an
++  EFI_BLOCK_IO_PROTOCOL so that the standard DiskIo/Partition/FAT stack can
++  mount the volume the BIOS itself booted from.
++
++  This is the piece DUET lacks on boards where the BIOS's legacy USB support
++  owns the USB controller before DXE starts: DUET's own UHCI/EHCI stack then
++  cannot see the stick, but the BIOS can still read it through INT 13h.
++
++  The driver is a self-contained subset of Intel's CSM BlockIoDxe (the same
++  component CloverEFI ships as LegacyBios/BlockIoDxe).  It does not instantiate
++  EFI_LEGACY_BIOS_PROTOCOL: the real-mode call is made directly with the
++  BaseLib thunk, exactly as DuetPkg/BiosVideoThunkDxe already does for INT 10h.
++
++Copyright (c) 1999 - 2011, Intel Corporation. All rights reserved.<BR>
++This program and the accompanying materials are licensed and made available
++under the terms and conditions of the BSD License.
++
++**/
++
++#include "BiosBlockIo.h"
++
++STATIC CONST EFI_GUID  gBiosBlockIoDevicePathGuid = {
++  0x2f8e1c40, 0x5b7a, 0x4c21, { 0x9e, 0x3d, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }
++};
++
++/**
++  Build the device path of the legacy drive: a single vendor hardware node
++  carrying the BIOS drive number.  PartitionDxe appends the HD() partition
++  nodes to this, and FatPkg mounts whatever filesystem it finds.
++
++  @param  Dev  Instance whose DevicePath/DevicePathBuffer are filled in.
++
++**/
++STATIC
++VOID
++BiosBlockIoBuildDevicePath (
++  IN OUT BIOS_BLOCK_IO_DEV  *Dev
++  )
++{
++  BIOS_BLOCK_IO_DEVICE_PATH  *Node;
++
++  Node = &Dev->DevicePathBuffer;
++
++  ZeroMem (Node, sizeof (*Node));
++  Node->Vendor.Header.Type    = HARDWARE_DEVICE_PATH;
++  Node->Vendor.Header.SubType = HW_VENDOR_DP;
++  SetDevicePathNodeLength (&Node->Vendor.Header, sizeof (VENDOR_DEVICE_PATH) + sizeof (UINT8));
++  CopyMem (&Node->Vendor.Guid, (VOID *) &gBiosBlockIoDevicePathGuid, sizeof (EFI_GUID));
++  Node->DriveNumber = (UINT8) Dev->Bios.Number;
++
++  //
++  // A device path must end with an END node: GetDevicePathSize() walks to it,
++  // and DxeCore's CoreLocateDevicePath() asserts if it is missing.
++  //
++  Node->End.Type    = END_DEVICE_PATH_TYPE;
++  Node->End.SubType = END_ENTIRE_DEVICE_PATH_SUBTYPE;
++  SetDevicePathNodeLength (&Node->End, sizeof (EFI_DEVICE_PATH_PROTOCOL));
++
++  Dev->DevicePath = &Node->Vendor.Header;
++}
++
++/**
++  Driver entry point: prepare the real-mode thunk, probe BIOS drive 0x80 and
++  publish it as EFI_BLOCK_IO_PROTOCOL.
++
++  @param  ImageHandle  Handle of this driver image.
++  @param  SystemTable  Pointer to the system table.
++
++  @retval EFI_SUCCESS    The legacy drive is installed as a block device.
++  @retval EFI_NOT_FOUND  No usable INT 13h drive; nothing was installed.
++  @retval Others         The thunk could not be prepared.
++
++**/
++EFI_STATUS
++EFIAPI
++BiosBlockIoInitialize (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS                Status;
++  BIOS_BLOCK_IO_DEV         *Dev;
++  THUNK_CONTEXT             *ThunkContext;
++  EFI_LEGACY_8259_PROTOCOL  *Legacy8259;
++  CHAR8                     Info[CSM_VGA_COLUMNS + 1];
++  UINT32                    Vector13;
++
++  Legacy8259 = NULL;
++  CsmTraceStage ("CSM: stage 1 entry");
++  Status = gBS->LocateProtocol (&gEfiLegacy8259ProtocolGuid, NULL, (VOID **) &Legacy8259);
++  if (EFI_ERROR (Status)) {
++    Legacy8259 = NULL;
++  }
++  CsmTraceStage (Legacy8259 != NULL ? "CSM: stage 2 8259 present" : "CSM: stage 2 no 8259");
++
++  ThunkContext = AllocateZeroPool (sizeof (THUNK_CONTEXT));
++  if (ThunkContext == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Status = InitializeBiosIntCaller (ThunkContext);
++  if (EFI_ERROR (Status)) {
++    FreePool (ThunkContext);
++    CsmTraceSetInfo ("CSM: real-mode thunk buffer allocation FAILED");
++    CsmTraceUpdate ();
++    return Status;
++  }
++  CsmTraceStage ("CSM: stage 3 thunk ready");
++
++  if (Legacy8259 != NULL) {
++    InitializeInterruptRedirection (Legacy8259);
++  }
++
++  Status = BiosBlockIoAllocateBuffers ();
++  if (EFI_ERROR (Status)) {
++    FreePool (ThunkContext);
++    CsmTraceSetInfo ("CSM: below-1MB buffer allocation FAILED");
++    CsmTraceUpdate ();
++    return Status;
++  }
++  CsmTraceStage ("CSM: stage 4 buffers below 1MB");
++
++  Dev = AllocateZeroPool (sizeof (BIOS_BLOCK_IO_DEV));
++  if (Dev == NULL) {
++    FreePool (ThunkContext);
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Dev->Signature    = BIOS_BLOCK_IO_DEV_SIGNATURE;
++  Dev->Legacy8259   = Legacy8259;
++  Dev->ThunkContext = ThunkContext;
++  Dev->Bios.Floppy  = FALSE;
++  Dev->Bios.Number  = BIOS_BLOCK_IO_DRIVE;
++  Dev->Bios.Letter  = (UINT8) (BIOS_BLOCK_IO_DRIVE - 0x80 + 'C');
++
++  if (!BiosInitBlockIo (Dev)) {
++    CsmTraceSetInfo ("CSM: BIOS INT13 drive 0x80 not usable (no EDD)");
++    CsmTraceUpdate ();
++    FreePool (Dev);
++    FreePool (ThunkContext);
++    return EFI_NOT_FOUND;
++  }
++  CsmTraceStage ("CSM: stage 6 drive ok");
++
++  BiosBlockIoBuildDevicePath (Dev);
++  CsmTraceStage ("CSM: stage 7a install DevicePath");
++
++  Status = gBS->InstallProtocolInterface (
++                  &Dev->Handle,
++                  &gEfiDevicePathProtocolGuid,
++                  EFI_NATIVE_INTERFACE,
++                  Dev->DevicePath
++                  );
++  if (EFI_ERROR (Status)) {
++    FreePool (Dev);
++    FreePool (ThunkContext);
++    return Status;
++  }
++  CsmTraceStage ("CSM: stage 7b DevicePath ok");
++
++  Status = gBS->InstallProtocolInterface (
++                  &Dev->Handle,
++                  &gEfiBlockIoProtocolGuid,
++                  EFI_NATIVE_INTERFACE,
++                  &Dev->BlockIo
++                  );
++  if (EFI_ERROR (Status)) {
++    CsmTraceStage ("CSM: stage 7c BlockIo install FAILED");
++    FreePool (Dev);
++    FreePool (ThunkContext);
++    return Status;
++  }
++  CsmTraceStage ("CSM: stage 8 BlockIo installed");
++
++  Vector13 = *(volatile UINT32 *) (UINTN) 0x4C;
++  AsciiSPrint (
++    Info,
++    sizeof (Info),
++    "CSM: INT13 disk 0x80 EDD%d.%d %dB x%ld IVT13=%04x:%04x",
++    (Dev->Bios.EddVersion >> 4) & 0x0F,
++    Dev->Bios.EddVersion & 0x0F,
++    Dev->BlockMedia.BlockSize,
++    (UINT64) (Dev->BlockMedia.LastBlock + 1),
++    (UINT16) (Vector13 >> 16),
++    (UINT16) (Vector13 & 0xFFFF)
++    );
++  CsmTraceSetInfo (Info);
++  CsmTraceUpdate ();
++
++  return EFI_SUCCESS;
++}
+diff --git a/DuetPkg/BiosBlockIoDxe/BiosBlockIo.h b/DuetPkg/BiosBlockIoDxe/BiosBlockIo.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7e5b3bbee829009f9994d34fd935d7a022be3de
+--- /dev/null
++++ b/DuetPkg/BiosBlockIoDxe/BiosBlockIo.h
+@@ -0,0 +1,228 @@
++/** @file
++  EFI glue for a BIOS INT 13h block device (DUET CSM-style legacy disk access).
++
++  This is a deliberately small, self-contained subset of the Intel CSM
++  BlockIoDxe idea: instead of instantiating EFI_LEGACY_BIOS_PROTOCOL (which
++  would also require LegacyBiosPlatform + LegacyRegion2 + LegacyInterrupt), the
++  real-mode call is made directly with the BaseLib thunk (AsmPrepareThunk16 /
++  AsmThunk16), exactly as DuetPkg/BiosVideoThunkDxe already does for INT 10h.
++
++  One BIOS drive (BIOS_BLOCK_IO_DRIVE, default 0x80) is exposed as an
++  EFI_BLOCK_IO_PROTOCOL.  Reads and writes use EDD INT 13h AH=42h/43h with a
++  bounce buffer below 1 MB so that the BIOS is never asked to touch memory it
++  may not be able to address.
++
++Copyright (c) 1999 - 2011, Intel Corporation. All rights reserved.<BR>
++This program and the accompanying materials are licensed and made available
++under the terms and conditions of the BSD License.
++
++**/
++
++#ifndef _BIOS_BLOCK_IO_H_
++#define _BIOS_BLOCK_IO_H_
++
++#include <Uefi.h>
++
++#include <Protocol/BlockIo.h>
++#include <Protocol/DevicePath.h>
++#include <Protocol/Legacy8259.h>
++
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/IoLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/PrintLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiDriverEntryPoint.h>
++#include <Library/UefiLib.h>
++
++#include "Edd.h"
++
++//
++// Bring-up trace: 1 = per-stage markers to VGA row 24 and port 0xE9 (Bochs),
++// 0 = production (only the three summary lines at the bottom of the screen).
++//
++#define CSM_BRINGUP_TRACE     0
++
++//
++// Physical address of the legacy VGA text buffer, used for the boot trace.
++//
++#define CSM_VGA_TEXT_BASE     0x000B8000
++#define CSM_VGA_COLUMNS       80
++#define CSM_TRACE_FIRST_ROW   22
++#define CSM_TRACE_ROWS        3
++
++//
++// The single BIOS drive this driver exposes.  On the target board the USB
++// stick is the BIOS boot disk and is reachable only as drive 0x80.
++//
++#define BIOS_BLOCK_IO_DRIVE   0x80
++
++#define BIOS_BLOCK_IO_DEV_SIGNATURE   SIGNATURE_32 ('b', 'b', 'i', 'o')
++
++//
++// Buffers below 1 MB: EDD address packet, AH=48h drive parameters, and the
++// 0xFE00-byte (127 sector) bounce buffer.  17 pages of 4 KB is ample.
++//
++#define BLOCK_IO_BUFFER_PAGES         17
++
++//
++// Segment/offset helpers used by the legacy BIOS interface.  Both are only
++// used for addresses below 1 MB, where (segment << 4) + offset == address.
++//
++#define EFI_SEGMENT(_Adr)  (UINT16) ((UINT16) (((UINTN) (_Adr)) >> 4) & 0xf000)
++#define EFI_OFFSET(_Adr)   (UINT16) (((UINT16) ((UINTN) (_Adr))) & 0xffff)
++
++#pragma pack(1)
++typedef struct {
++  VENDOR_DEVICE_PATH        Vendor;
++  UINT8                     DriveNumber;
++  EFI_DEVICE_PATH_PROTOCOL  End;
++} BIOS_BLOCK_IO_DEVICE_PATH;
++#pragma pack()
++
++typedef struct {
++  UINTN                       Signature;
++
++  EFI_HANDLE                  Handle;
++  EFI_BLOCK_IO_PROTOCOL       BlockIo;
++  EFI_BLOCK_IO_MEDIA          BlockMedia;
++  EFI_DEVICE_PATH_PROTOCOL    *DevicePath;
++  BIOS_BLOCK_IO_DEVICE_PATH   DevicePathBuffer;
++
++  EFI_LEGACY_8259_PROTOCOL    *Legacy8259;
++  BIOS_LEGACY_DRIVE           Bios;
++  THUNK_CONTEXT               *ThunkContext;
++} BIOS_BLOCK_IO_DEV;
++
++#define BIOS_BLOCK_IO_FROM_THIS(a) \
++  CR (a, BIOS_BLOCK_IO_DEV, BlockIo, BIOS_BLOCK_IO_DEV_SIGNATURE)
++
++//
++// Bootstrap: locate the legacy 8259, prepare the real-mode thunk, enumerate
++// the BIOS drive and install EFI_BLOCK_IO_PROTOCOL on a new handle.
++//
++EFI_STATUS
++EFIAPI
++BiosBlockIoInitialize (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  );
++
++//
++// INT 13h primitives.
++//
++EFI_STATUS
++BiosBlockIoAllocateBuffers (
++  VOID
++  );
++
++BOOLEAN
++BiosInitBlockIo (
++  IN  BIOS_BLOCK_IO_DEV  *Dev
++  );
++
++UINTN
++Int13Present (
++  IN BIOS_BLOCK_IO_DEV  *Dev,
++  IN BIOS_LEGACY_DRIVE  *Drive
++  );
++
++UINTN
++Int13Extensions (
++  IN BIOS_BLOCK_IO_DEV  *Dev,
++  IN BIOS_LEGACY_DRIVE  *Drive
++  );
++
++UINTN
++GetDriveParameters (
++  IN BIOS_BLOCK_IO_DEV  *Dev,
++  IN BIOS_LEGACY_DRIVE  *Drive
++  );
++
++EFI_STATUS
++EFIAPI
++BiosBlockIoReadBlocks (
++  IN  EFI_BLOCK_IO_PROTOCOL  *This,
++  IN  UINT32                 MediaId,
++  IN  EFI_LBA                Lba,
++  IN  UINTN                  BufferSize,
++  OUT VOID                   *Buffer
++  );
++
++EFI_STATUS
++EFIAPI
++BiosBlockIoWriteBlocks (
++  IN  EFI_BLOCK_IO_PROTOCOL  *This,
++  IN  UINT32                 MediaId,
++  IN  EFI_LBA                Lba,
++  IN  UINTN                  BufferSize,
++  IN  VOID                   *Buffer
++  );
++
++EFI_STATUS
++EFIAPI
++BiosBlockIoFlushBlocks (
++  IN EFI_BLOCK_IO_PROTOCOL  *This
++  );
++
++EFI_STATUS
++EFIAPI
++BiosBlockIoReset (
++  IN EFI_BLOCK_IO_PROTOCOL  *This,
++  IN BOOLEAN                ExtendedVerification
++  );
++
++//
++// Real-mode thunk.
++//
++EFI_STATUS
++InitializeBiosIntCaller (
++  IN OUT THUNK_CONTEXT  *ThunkContext
++  );
++
++VOID
++InitializeInterruptRedirection (
++  IN EFI_LEGACY_8259_PROTOCOL  *Legacy8259
++  );
++
++BOOLEAN
++EFIAPI
++LegacyBiosInt86 (
++  IN     BIOS_BLOCK_IO_DEV       *BiosDev,
++  IN     UINT8                   BiosInt,
++  IN OUT IA32_REGISTER_SET       *Regs
++  );
++
++//
++// Boot trace to the VGA text buffer (the console does not exist yet when this
++// driver is dispatched, and the Sse42Hv driver writes 0xB8000 directly too).
++//
++VOID
++CsmE9Print (
++  IN CONST CHAR8  *Text
++  );
++
++VOID
++CsmTraceSetInfo (
++  IN CONST CHAR8  *Text
++  );
++
++VOID
++CsmTraceStage (
++  IN CONST CHAR8  *Text
++  );
++
++VOID
++CsmTraceThunk (
++  IN CONST CHAR8  *Text
++  );
++
++VOID
++CsmTraceUpdate (
++  VOID
++  );
++
++#endif
+diff --git a/DuetPkg/BiosBlockIoDxe/BiosBlockIoDxe.inf b/DuetPkg/BiosBlockIoDxe/BiosBlockIoDxe.inf
+new file mode 100644
+index 0000000000000000000000000000000000000000..717caa45f8723f735be86a7365b7d0b57321ab4d
+--- /dev/null
++++ b/DuetPkg/BiosBlockIoDxe/BiosBlockIoDxe.inf
+@@ -0,0 +1,53 @@
++## @file
++#  DUET CSM-style legacy block I/O: the BIOS boot disk (INT 13h) exposed as
++#  EFI_BLOCK_IO_PROTOCOL so the standard DiskIo/Partition/FAT stack can mount
++#  the volume the BIOS itself booted from.
++#
++#  This is a self-contained subset of Intel's CSM BiosThunk/BlockIoDxe.  It
++#  does not require EFI_LEGACY_BIOS_PROTOCOL or a LegacyBiosPlatform instance:
++#  the real-mode INT 13h call uses the BaseLib thunk directly, as
++#  DuetPkg/BiosVideoThunkDxe already does for INT 10h.
++#
++#  Copyright (c) 1999 - 2011, Intel Corporation. All rights reserved.<BR>
++#  This program and the accompanying materials are licensed and made available
++#  under the terms and conditions of the BSD License.
++#
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = BiosBlockIoDxe
++  FILE_GUID                      = 5e1b33a2-2e64-4c0b-9e4d-1a2b3c4d5e6f
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = BiosBlockIoInitialize
++
++[Sources]
++  BiosBlockIo.h
++  Edd.h
++  BiosBlockIo.c
++  BiosInt13.c
++  LegacyThunk.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  IntelFrameworkPkg/IntelFrameworkPkg.dec
++
++[LibraryClasses]
++  UefiDriverEntryPoint
++  DebugLib
++  BaseLib
++  BaseMemoryLib
++  IoLib
++  UefiBootServicesTableLib
++  DevicePathLib
++  MemoryAllocationLib
++  PrintLib
++
++[Protocols]
++  gEfiBlockIoProtocolGuid
++  gEfiDevicePathProtocolGuid
++  gEfiLegacy8259ProtocolGuid
++
++[Depex]
++  gEfiLegacy8259ProtocolGuid
+diff --git a/DuetPkg/BiosBlockIoDxe/BiosInt13.c b/DuetPkg/BiosBlockIoDxe/BiosInt13.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9749516c1f31508d600331a6ef0b620bd90d4be
+--- /dev/null
++++ b/DuetPkg/BiosBlockIoDxe/BiosInt13.c
+@@ -0,0 +1,617 @@
++/** @file
++  INT 13h (EDD) primitives for the DUET CSM-style block I/O driver.
++
++  All transfers are bounced through a buffer allocated below 1 MB and described
++  to the BIOS with the EDD seg:offset form (offset 0, length <= 0xFE00), so the
++  BIOS never has to address memory above 1 MB and a transfer can never cross a
++  64 KB boundary.  That is the most conservative form of AH=42h/43h and the one
++  a legacy USB-HDD emulation is most likely to implement correctly.
++
++  The read/write/geometry code follows Intel's CSM BlockIoDxe (the same code
++  CloverEFI ships), reduced to the EDD path that the target AMI BIOS provides.
++
++Copyright (c) 1999 - 2010, Intel Corporation. All rights reserved.<BR>
++This program and the accompanying materials are licensed and made available
++under the terms and conditions of the BSD License.
++
++**/
++
++#include "BiosBlockIo.h"
++
++//
++// Shared buffers, all below 1 MB.
++//
++STATIC EFI_PHYSICAL_ADDRESS       mBufferUnder1Mb  = 0;
++STATIC EDD_DEVICE_ADDRESS_PACKET  *mEddBuffer      = NULL;
++STATIC BIOS_LEGACY_DRIVE          *mLegacyScratch  = NULL;
++STATIC VOID                       *mBounceBuffer   = NULL;
++
++//
++// Boot trace state (visible in a 0xB8000 dump / on a photo of the screen).
++//
++STATIC UINT32  mTraceReadCalls   = 0;
++STATIC UINT64  mTraceReadSectors = 0;
++STATIC UINT64  mTraceLastLba     = 0;
++STATIC UINT32  mTraceWriteCalls  = 0;
++STATIC CHAR8   mTraceInfo[CSM_VGA_COLUMNS + 1];
++
++STATIC
++VOID
++CsmTraceWriteRow (
++  IN UINTN        Row,
++  IN CONST CHAR8  *Text
++  )
++{
++  volatile UINT16  *Line;
++  UINTN            Column;
++  UINTN            Length;
++
++  Line = (volatile UINT16 *) (UINTN) (CSM_VGA_TEXT_BASE + Row * CSM_VGA_COLUMNS * 2);
++
++  for (Length = 0; Length < CSM_VGA_COLUMNS && Text[Length] != '\0'; Length++) {
++  }
++  for (Column = 0; Column < CSM_VGA_COLUMNS; Column++) {
++    if (Column < Length) {
++      Line[Column] = (UINT16) (0x0F00 | (UINT8) Text[Column]);
++    } else {
++      Line[Column] = 0x0F20;
++    }
++  }
++}
++
++VOID
++CsmTraceSetInfo (
++  IN CONST CHAR8  *Text
++  )
++{
++  UINTN  Index;
++
++  for (Index = 0; Index < CSM_VGA_COLUMNS && Text[Index] != '\0'; Index++) {
++    mTraceInfo[Index] = Text[Index];
++  }
++  mTraceInfo[Index] = '\0';
++}
++
++/**
++  Write a string to the Bochs/OVMF port-0xE9 debug console.  This is the
++  reboot-proof trace channel used during bring-up (the BIOS clears the VGA
++  text screen on a reset).
++**/
++VOID
++CsmE9Print (
++  IN CONST CHAR8  *Text
++  )
++{
++#if CSM_BRINGUP_TRACE
++  while (*Text != '\0') {
++    IoWrite8 (0xE9, (UINT8) *Text);
++    Text++;
++  }
++#else
++  (VOID) Text;
++#endif
++}
++
++/**
++  Write a single progress marker to the bottom line of the VGA text screen.
++  If the boot hangs, the marker shows exactly how far the driver got.
++**/
++VOID
++CsmTraceStage (
++  IN CONST CHAR8  *Text
++  )
++{
++#if CSM_BRINGUP_TRACE
++  CsmTraceWriteRow (CSM_TRACE_FIRST_ROW + CSM_TRACE_ROWS - 1, Text);
++  CsmE9Print (Text);
++  CsmE9Print ("\r\n");
++#else
++  (VOID) Text;
++#endif
++}
++
++VOID
++CsmTraceThunk (
++  IN CONST CHAR8  *Text
++  )
++{
++#if CSM_BRINGUP_TRACE
++  CsmTraceWriteRow (CSM_TRACE_FIRST_ROW + CSM_TRACE_ROWS - 2, Text);
++  CsmE9Print (Text);
++  CsmE9Print ("\r\n");
++#else
++  (VOID) Text;
++#endif
++}
++
++VOID
++CsmTraceUpdate (
++  VOID
++  )
++{
++  CHAR8  Buffer[CSM_VGA_COLUMNS + 1];
++
++  CsmTraceWriteRow (CSM_TRACE_FIRST_ROW, mTraceInfo);
++  AsciiSPrint (
++    Buffer,
++    sizeof (Buffer),
++    "CSM: reads=%d sectors=%ld lastLBA=%ld writes=%d (INT13 AH=42h/43h)",
++    mTraceReadCalls,
++    mTraceReadSectors,
++    mTraceLastLba,
++    mTraceWriteCalls
++    );
++  CsmTraceWriteRow (CSM_TRACE_FIRST_ROW + 1, Buffer);
++  CsmTraceWriteRow (CSM_TRACE_FIRST_ROW + 2, "CSM: real-mode BIOS disk is serving the DUET boot");
++}
++
++/**
++  Allocate the below-1MB buffers used by every INT 13h call.
++
++  @retval EFI_SUCCESS  Buffers are ready.
++  @retval Others       Allocation failed.
++
++**/
++EFI_STATUS
++BiosBlockIoAllocateBuffers (
++  VOID
++  )
++{
++  EFI_STATUS            Status;
++  EFI_PHYSICAL_ADDRESS  Base;
++  UINTN                 Address;
++
++  if (mBufferUnder1Mb != 0) {
++    return EFI_SUCCESS;
++  }
++
++  Base = 0x100000;
++  Status = gBS->AllocatePages (
++                  AllocateMaxAddress,
++                  //
++                  // The 0x86000..EBDA range is already configured as ACPI NVS
++                  // by the DUET DxeIpl / BiosVideoThunkDxe allocations; asking
++                  // for a different type here makes DxeCore log a memory-type
++                  // conflict and pick the existing type anyway.
++                  //
++                  EfiACPIMemoryNVS,
++                  BLOCK_IO_BUFFER_PAGES,
++                  &Base
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  mBufferUnder1Mb = Base;
++  Address         = (UINTN) Base;
++
++  //
++  // Address packet first (page aligned, so it cannot cross a 64 KB boundary).
++  //
++  mEddBuffer = (EDD_DEVICE_ADDRESS_PACKET *) ALIGN_VALUE (Address, 16);
++  Address    = (UINTN) mEddBuffer + sizeof (EDD_DEVICE_ADDRESS_PACKET);
++
++  //
++  // Scratch area for INT 13h AH=48h drive parameters.
++  //
++  mLegacyScratch = (BIOS_LEGACY_DRIVE *) ALIGN_VALUE (Address, 8);
++  Address        = (UINTN) mLegacyScratch + sizeof (BIOS_LEGACY_DRIVE);
++
++  //
++  // 0xFE00-byte bounce buffer, 16-byte aligned: (buffer >> 4) is then exact,
++  // so the seg:offset handed to the BIOS starts at offset 0 of a 64 KB
++  // segment and a 127-sector transfer stays inside it.
++  //
++  mBounceBuffer = (VOID *) ALIGN_VALUE (Address, 16);
++
++  return EFI_SUCCESS;
++}
++
++/**
++  INT 13h AH=08h: is the drive present, and what is its CHS geometry?
++
++  @retval TRUE   The drive responded.
++  @retval FALSE  The drive is absent.
++
++**/
++UINTN
++Int13Present (
++  IN BIOS_BLOCK_IO_DEV  *Dev,
++  IN BIOS_LEGACY_DRIVE  *Drive
++  )
++{
++  UINTN                 CarryFlag;
++  UINT16                Cylinder;
++  IA32_REGISTER_SET     Regs;
++
++  ZeroMem (&Regs, sizeof (Regs));
++  Regs.H.AH = 0x08;
++  Regs.H.DL = (UINT8) Drive->Number;
++
++  CarryFlag = LegacyBiosInt86 (Dev, 0x13, &Regs);
++  if (CarryFlag != 0 || Regs.H.AH != 0x00) {
++    Drive->ErrorCode = Regs.H.AH;
++    return FALSE;
++  }
++
++  Drive->MaxHead     = (UINT8) (Regs.H.DH & 0x3f);
++  Cylinder           = (UINT16) (((UINT16) Regs.H.DH & 0xc0) << 4);
++  Cylinder           = (UINT16) (Cylinder | ((UINT16) Regs.H.CL & 0xc0) << 2);
++  Drive->MaxCylinder = (UINT16) (Cylinder + Regs.H.CH);
++  Drive->MaxSector   = (UINT8) (Regs.H.CL & 0x3f);
++
++  return TRUE;
++}
++
++/**
++  INT 13h AH=41h: does the drive support EDD extended disk access?
++
++  @retval TRUE   Extended INT 13h (AH=42h) is available.
++  @retval FALSE  It is not; this driver does not expose such a drive.
++
++**/
++UINTN
++Int13Extensions (
++  IN BIOS_BLOCK_IO_DEV  *Dev,
++  IN BIOS_LEGACY_DRIVE  *Drive
++  )
++{
++  UINTN              CarryFlag;
++  IA32_REGISTER_SET  Regs;
++
++  ZeroMem (&Regs, sizeof (Regs));
++  Regs.H.AH = 0x41;
++  Regs.X.BX = 0x55aa;
++  Regs.H.DL = (UINT8) Drive->Number;
++
++  CarryFlag = LegacyBiosInt86 (Dev, 0x13, &Regs);
++  if (CarryFlag != 0 || Regs.X.BX != 0xaa55) {
++    Drive->ExtendedInt13 = FALSE;
++    Drive->Edd           = FALSE;
++    return FALSE;
++  }
++
++  Drive->EddVersion              = Regs.H.AH;
++  Drive->ExtendedInt13           = (BOOLEAN) ((Regs.X.CX & 0x01) == 0x01);
++  Drive->DriveLockingAndEjecting = (BOOLEAN) ((Regs.X.CX & 0x02) == 0x02);
++  Drive->Edd                     = (BOOLEAN) ((Regs.X.CX & 0x04) == 0x04);
++  Drive->Extensions64Bit         = (BOOLEAN) (Regs.X.CX & 0x08);
++
++  return (UINTN) Drive->ExtendedInt13;
++}
++
++/**
++  INT 13h AH=48h: fetch the EDD drive parameters (sector count and size).
++
++  @retval TRUE   Parameters were returned and are self-consistent.
++  @retval FALSE  The call failed or returned nonsense.
++
++**/
++UINTN
++GetDriveParameters (
++  IN BIOS_BLOCK_IO_DEV  *Dev,
++  IN BIOS_LEGACY_DRIVE  *Drive
++  )
++{
++  UINTN              CarryFlag;
++  IA32_REGISTER_SET  Regs;
++
++  ZeroMem (&Regs, sizeof (Regs));
++  Regs.H.AH = 0x48;
++  Regs.H.DL = (UINT8) Drive->Number;
++
++  //
++  // EDD requires the caller to pass the maximum buffer size in the first
++  // field of the buffer.
++  //
++  mLegacyScratch->Parameters.StructureSize = (UINT16) sizeof (EDD_DRIVE_PARAMETERS);
++  Regs.E.DS = EFI_SEGMENT (&mLegacyScratch->Parameters);
++  Regs.X.SI = EFI_OFFSET (&mLegacyScratch->Parameters);
++
++  CarryFlag = LegacyBiosInt86 (Dev, 0x13, &Regs);
++  if (CarryFlag != 0 || Regs.H.AH != 0x00) {
++    Drive->ErrorCode = Regs.H.AH;
++    return FALSE;
++  }
++
++  CopyMem (&Drive->Parameters, &mLegacyScratch->Parameters, sizeof (EDD_DRIVE_PARAMETERS));
++  Drive->ParametersValid = TRUE;
++
++  if (Drive->Parameters.PhysicalSectors == 0) {
++    return FALSE;
++  }
++  if ((Drive->Parameters.BytesPerSector != 512)  &&
++      (Drive->Parameters.BytesPerSector != 1024) &&
++      (Drive->Parameters.BytesPerSector != 2048) &&
++      (Drive->Parameters.BytesPerSector != 4096)) {
++    return FALSE;
++  }
++
++  return TRUE;
++}
++
++/**
++  Initialize one block I/O device instance from the BIOS drive it describes.
++
++  @param  Dev  Instance to initialize.
++
++  @retval TRUE   The drive exists and supports EDD; the protocol is filled in.
++  @retval FALSE  The drive is absent or unusable.
++
++**/
++BOOLEAN
++BiosInitBlockIo (
++  IN  BIOS_BLOCK_IO_DEV  *Dev
++  )
++{
++  EFI_BLOCK_IO_PROTOCOL  *BlockIo;
++  EFI_BLOCK_IO_MEDIA     *BlockMedia;
++  BIOS_LEGACY_DRIVE      *Bios;
++
++  BlockIo    = &Dev->BlockIo;
++  BlockMedia = &Dev->BlockMedia;
++  Bios       = &Dev->Bios;
++
++  BlockIo->Revision = EFI_BLOCK_IO_PROTOCOL_REVISION;
++  BlockIo->Media    = BlockMedia;
++
++  CsmTraceStage ("CSM: >AH08");
++  if (!Int13Present (Dev, Bios)) {
++    CsmTraceStage ("CSM: AH08 fail - drive 0x80 absent");
++    return FALSE;
++  }
++  CsmTraceStage ("CSM: AH08 ok");
++  CsmTraceStage ("CSM: >AH41");
++  if (!Int13Extensions (Dev, Bios)) {
++    CsmTraceStage ("CSM: AH41 fail - no EDD");
++    return FALSE;
++  }
++  CsmTraceStage ("CSM: AH41 ok (EDD)");
++  CsmTraceStage ("CSM: >AH48");
++  if (!GetDriveParameters (Dev, Bios)) {
++    CsmTraceStage ("CSM: AH48 fail - no geometry");
++    return FALSE;
++  }
++  CsmTraceStage ("CSM: AH48 ok (geometry)");
++  BlockMedia->LastBlock = (EFI_LBA) Bios->Parameters.PhysicalSectors - 1;
++  BlockMedia->BlockSize = (UINT32) Bios->Parameters.BytesPerSector;
++
++  if ((Bios->Parameters.Flags & EDD_DEVICE_REMOVABLE) == EDD_DEVICE_REMOVABLE) {
++    BlockMedia->RemovableMedia = TRUE;
++  }
++
++  BlockMedia->LogicalPartition = FALSE;
++  BlockMedia->WriteCaching     = FALSE;
++  BlockMedia->ReadOnly         = FALSE;
++  BlockMedia->MediaPresent     = TRUE;
++  BlockMedia->MediaId          = 1;
++
++  BlockIo->Reset       = BiosBlockIoReset;
++  BlockIo->FlushBlocks = BiosBlockIoFlushBlocks;
++  BlockIo->ReadBlocks  = BiosBlockIoReadBlocks;
++  BlockIo->WriteBlocks = BiosBlockIoWriteBlocks;
++
++  return TRUE;
++}
++
++/**
++  Common implementation of the EDD read and write transfers.
++
++  @param  Dev        Instance of the block I/O device.
++  @param  Lba        Starting logical block address.
++  @param  BufferSize Size of the transfer in bytes.
++  @param  Buffer     Data buffer.
++  @param  Write      TRUE for AH=43h, FALSE for AH=42h.
++
++  @retval EFI_SUCCESS  The transfer completed.
++
++**/
++STATIC
++EFI_STATUS
++BiosTransferBlocks (
++  IN  BIOS_BLOCK_IO_DEV  *Dev,
++  IN  EFI_LBA            Lba,
++  IN  UINTN              BufferSize,
++  IN  VOID               *Buffer,
++  IN  BOOLEAN            Write
++  )
++{
++  EFI_BLOCK_IO_MEDIA        *Media;
++  EDD_DEVICE_ADDRESS_PACKET *AddressPacket;
++  IA32_REGISTER_SET         Regs;
++  UINTN                     BlockSize;
++  UINTN                     NumberOfBlocks;
++  UINTN                     MaxTransferBlocks;
++  UINTN                     TransferByteSize;
++  UINTN                     CarryFlag;
++  UINT8                     *Data;
++
++  Media     = Dev->BlockIo.Media;
++  BlockSize = Media->BlockSize;
++
++  if (BlockSize == 0) {
++    return EFI_NO_MEDIA;
++  }
++  if (Buffer == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++  if (BufferSize % BlockSize != 0) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++  if (BufferSize == 0) {
++    return EFI_SUCCESS;
++  }
++  if ((Lba > Media->LastBlock) || (Lba + (BufferSize / BlockSize) - 1 > Media->LastBlock)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  AddressPacket = mEddBuffer;
++  Data          = (UINT8 *) Buffer;
++
++  MaxTransferBlocks = MAX_EDD11_XFER / BlockSize;
++  if (MaxTransferBlocks > 0x7f) {
++    MaxTransferBlocks = 0x7f;
++  }
++  if (MaxTransferBlocks == 0) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  while (BufferSize > 0) {
++    NumberOfBlocks = BufferSize / BlockSize;
++    if (NumberOfBlocks > MaxTransferBlocks) {
++      NumberOfBlocks = MaxTransferBlocks;
++    }
++    TransferByteSize = NumberOfBlocks * BlockSize;
++
++    ZeroMem (AddressPacket, sizeof (EDD_DEVICE_ADDRESS_PACKET));
++    AddressPacket->PacketSizeInBytes = (UINT8) sizeof (EDD_DEVICE_ADDRESS_PACKET);
++    AddressPacket->NumberOfBlocks    = (UINT8) NumberOfBlocks;
++    AddressPacket->Lba               = (UINT64) Lba;
++    //
++    // Offset 0 of the 16-byte-aligned bounce buffer: a 127-sector transfer
++    // stays inside one 64 KB segment.  Fill the 64-bit field too, for BIOSes
++    // that look at it even when SegOffset is not -1.
++    //
++    AddressPacket->SegOffset      = (UINT32) LShiftU64 (RShiftU64 ((UINT64) (UINTN) mBounceBuffer, 4), 16);
++    AddressPacket->TransferBuffer = (UINT64) (UINTN) mBounceBuffer;
++
++    if (Write) {
++      CopyMem (mBounceBuffer, Data, TransferByteSize);
++    }
++
++    ZeroMem (&Regs, sizeof (Regs));
++    Regs.H.AH = Write ? 0x43 : 0x42;
++    Regs.H.DL = (UINT8) Dev->Bios.Number;
++    Regs.X.SI = EFI_OFFSET (AddressPacket);
++    Regs.E.DS = EFI_SEGMENT (AddressPacket);
++
++    CarryFlag = LegacyBiosInt86 (Dev, 0x13, &Regs);
++
++    Media->MediaPresent = TRUE;
++    if (CarryFlag != 0) {
++      Dev->Bios.ErrorCode = Regs.H.AH;
++      if (Regs.H.AH == BIOS_WRITE_PROTECTED) {
++        return EFI_WRITE_PROTECTED;
++      }
++      if (Dev->Bios.ErrorCode == BIOS_DISK_CHANGED) {
++        Media->MediaId++;
++        return EFI_MEDIA_CHANGED;
++      }
++      if (Media->RemovableMedia) {
++        Media->MediaPresent = FALSE;
++      }
++      return EFI_DEVICE_ERROR;
++    }
++
++    if (!Write) {
++      CopyMem (Data, mBounceBuffer, TransferByteSize);
++    }
++
++    if (Write) {
++      mTraceWriteCalls++;
++    } else {
++      mTraceReadCalls++;
++      mTraceReadSectors += NumberOfBlocks;
++      mTraceLastLba      = (UINT64) Lba;
++    }
++
++    BufferSize -= TransferByteSize;
++    Data       += TransferByteSize;
++    Lba        += NumberOfBlocks;
++  }
++
++  CsmTraceUpdate ();
++  return EFI_SUCCESS;
++}
++
++/**
++  Read BufferSize bytes from Lba into Buffer, through INT 13h AH=42h.
++**/
++EFI_STATUS
++EFIAPI
++BiosBlockIoReadBlocks (
++  IN  EFI_BLOCK_IO_PROTOCOL  *This,
++  IN  UINT32                 MediaId,
++  IN  EFI_LBA                Lba,
++  IN  UINTN                  BufferSize,
++  OUT VOID                   *Buffer
++  )
++{
++  BIOS_BLOCK_IO_DEV  *Dev;
++
++  Dev = BIOS_BLOCK_IO_FROM_THIS (This);
++  if (MediaId != This->Media->MediaId) {
++    return EFI_MEDIA_CHANGED;
++  }
++  if (!This->Media->MediaPresent) {
++    return EFI_NO_MEDIA;
++  }
++
++  return BiosTransferBlocks (Dev, Lba, BufferSize, Buffer, FALSE);
++}
++
++/**
++  Write BufferSize bytes from Buffer to Lba, through INT 13h AH=43h.
++**/
++EFI_STATUS
++EFIAPI
++BiosBlockIoWriteBlocks (
++  IN  EFI_BLOCK_IO_PROTOCOL  *This,
++  IN  UINT32                 MediaId,
++  IN  EFI_LBA                Lba,
++  IN  UINTN                  BufferSize,
++  IN  VOID                   *Buffer
++  )
++{
++  BIOS_BLOCK_IO_DEV  *Dev;
++
++  Dev = BIOS_BLOCK_IO_FROM_THIS (This);
++  if (MediaId != This->Media->MediaId) {
++    return EFI_MEDIA_CHANGED;
++  }
++  if (!This->Media->MediaPresent) {
++    return EFI_NO_MEDIA;
++  }
++  if (This->Media->ReadOnly) {
++    return EFI_WRITE_PROTECTED;
++  }
++
++  return BiosTransferBlocks (Dev, Lba, BufferSize, Buffer, TRUE);
++}
++
++/**
++  Flush the block device.  INT 13h has no flush primitive; transfers are
++  synchronous, so there is nothing to do.
++**/
++EFI_STATUS
++EFIAPI
++BiosBlockIoFlushBlocks (
++  IN EFI_BLOCK_IO_PROTOCOL  *This
++  )
++{
++  return EFI_SUCCESS;
++}
++
++/**
++  Reset the block device with INT 13h AH=00h.
++**/
++EFI_STATUS
++EFIAPI
++BiosBlockIoReset (
++  IN EFI_BLOCK_IO_PROTOCOL  *This,
++  IN BOOLEAN                ExtendedVerification
++  )
++{
++  BIOS_BLOCK_IO_DEV  *Dev;
++  IA32_REGISTER_SET  Regs;
++  UINTN              CarryFlag;
++
++  Dev = BIOS_BLOCK_IO_FROM_THIS (This);
++
++  ZeroMem (&Regs, sizeof (Regs));
++  Regs.H.AH = 0x00;
++  Regs.H.DL = (UINT8) Dev->Bios.Number;
++  CarryFlag = LegacyBiosInt86 (Dev, 0x13, &Regs);
++
++  return (CarryFlag != 0) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
++}
+diff --git a/DuetPkg/BiosBlockIoDxe/Edd.h b/DuetPkg/BiosBlockIoDxe/Edd.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..29c0af440fd0d98c3f0bbafbd670f53828bab566
+--- /dev/null
++++ b/DuetPkg/BiosBlockIoDxe/Edd.h
+@@ -0,0 +1,192 @@
++/** @file
++  Include file to suport EDD 3.0.
++  This file is coded to T13 D1386 Revision 3
++  Availible on http://www.t13.org/#Project drafts
++  Currently at ftp://fission.dt.wdc.com/pub/standards/x3t13/project/d1386r3.pdf
++
++Copyright (c) 1999 - 2010, Intel Corporation. All rights reserved.<BR>
++
++This program and the accompanying materials
++are licensed and made available under the terms and conditions
++of the BSD License which accompanies this distribution.  The
++full text of the license may be found at
++http://opensource.org/licenses/bsd-license.php
++
++THE PROGRAM IS DISTRIBUTED UNDER THE BSD LICENSE ON AN "AS IS" BASIS,
++WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
++
++**/
++
++#ifndef _EDD_H_
++#define _EDD_H_
++
++//
++// packing with no compiler padding, so that the fields
++// of the following architected structures can be
++// properly accessed from C code.
++//
++#pragma pack(1)
++
++typedef struct {
++  UINT8   Bus;
++  UINT8   Device;
++  UINT8   Function;
++  UINT8   Controller;
++  UINT32  Reserved;
++} EDD_PCI;
++
++typedef struct {
++  UINT16  Base;
++  UINT16  Reserved;
++  UINT32  Reserved2;
++} EDD_LEGACY;
++
++typedef union {
++  EDD_PCI     Pci;
++  EDD_LEGACY  Legacy;
++} EDD_INTERFACE_PATH;
++
++typedef struct {
++  UINT8 Master;
++  UINT8 Reserved[15];
++} EDD_ATA;
++
++typedef struct {
++  UINT8 Master;
++  UINT8 Lun;
++  UINT8 Reserved[14];
++} EDD_ATAPI;
++
++typedef struct {
++  UINT16  Pun;
++  UINT64  Lun;
++  UINT8   Reserved[6];
++} EDD_SCSI;
++
++typedef struct {
++  UINT64  SerialNumber;
++  UINT64  Reserved;
++} EDD_USB;
++
++typedef struct {
++  UINT64  Guid;
++  UINT64  Reserved;
++} EDD_1394;
++
++typedef struct {
++  UINT64  Wwn;
++  UINT64  Lun;
++} EDD_FIBRE;
++
++typedef union {
++  EDD_ATA   Ata;
++  EDD_ATAPI Atapi;
++  EDD_SCSI  Scsi;
++  EDD_USB   Usb;
++  EDD_1394  FireWire;
++  EDD_FIBRE FibreChannel;
++} EDD_DEVICE_PATH;
++
++typedef struct {
++  UINT16              StructureSize;
++  UINT16              Flags;
++  UINT32              MaxCylinders;
++  UINT32              MaxHeads;
++  UINT32              SectorsPerTrack;
++  UINT64              PhysicalSectors;
++  UINT16              BytesPerSector;
++  UINT32              Fdpt;
++  UINT16              Key;
++  UINT8               DevicePathLength;
++  UINT8               Reserved1;
++  UINT16              Reserved2;
++  CHAR8               HostBusType[4];
++  CHAR8               InterfaceType[8];
++  EDD_INTERFACE_PATH  InterfacePath;
++  EDD_DEVICE_PATH     DevicePath;
++  UINT8               Reserved3;
++  UINT8               Checksum;
++} EDD_DRIVE_PARAMETERS;
++
++//
++// EDD_DRIVE_PARAMETERS.Flags defines
++//
++#define EDD_GEOMETRY_VALID          0x02
++#define EDD_DEVICE_REMOVABLE        0x04
++#define EDD_WRITE_VERIFY_SUPPORTED  0x08
++#define EDD_DEVICE_CHANGE           0x10
++#define EDD_DEVICE_LOCKABLE         0x20
++
++//
++// BUGBUG: This bit does not follow the spec. It tends to be always set
++//  to work properly with Win98.
++//
++#define EDD_DEVICE_GEOMETRY_MAX 0x40
++
++typedef struct {
++  UINT8   PacketSizeInBytes;  // 0x18
++  UINT8   Zero;
++  UINT8   NumberOfBlocks;     // Max 0x7f
++  UINT8   Zero2;
++  UINT32  SegOffset;
++  UINT64  Lba;
++  UINT64  TransferBuffer;
++  UINT32  ExtendedBlockCount; // Max 0xffffffff
++  UINT32  Zero3;
++} EDD_DEVICE_ADDRESS_PACKET;
++
++#define EDD_VERSION_30  0x30
++
++//
++// Int 13 BIOS Errors
++//
++#define BIOS_PASS                   0x00
++#define BIOS_WRITE_PROTECTED        0x03
++#define BIOS_SECTOR_NOT_FOUND       0x04
++#define BIOS_RESET_FAILED           0x05
++#define BIOS_DISK_CHANGED           0x06
++#define BIOS_DRIVE_DOES_NOT_EXIST   0x07
++#define BIOS_DMA_ERROR              0x08
++#define BIOS_DATA_BOUNDRY_ERROR     0x09
++#define BIOS_BAD_SECTOR             0x0a
++#define BIOS_BAD_TRACK              0x0b
++#define BIOS_MEADIA_TYPE_NOT_FOUND  0x0c
++#define BIOS_INVALED_FORMAT         0x0d
++#define BIOS_ECC_ERROR              0x10
++#define BIOS_ECC_CORRECTED_ERROR    0x11
++#define BIOS_HARD_DRIVE_FAILURE     0x20
++#define BIOS_SEEK_FAILED            0x40
++#define BIOS_DRIVE_TIMEOUT          0x80
++#define BIOS_DRIVE_NOT_READY        0xaa
++#define BIOS_UNDEFINED_ERROR        0xbb
++#define BIOS_WRITE_FAULT            0xcc
++#define BIOS_SENSE_FAILED           0xff
++
++#define MAX_EDD11_XFER              0xfe00
++
++#pragma pack()
++//
++// Internal Data Structures
++//
++typedef struct {
++  CHAR8                 Letter;
++  UINT8                 Number;
++  UINT8                 EddVersion;
++  BOOLEAN               ExtendedInt13;
++  BOOLEAN               DriveLockingAndEjecting;
++  BOOLEAN               Edd;
++  BOOLEAN               Extensions64Bit;
++  BOOLEAN               ParametersValid;
++  UINT8                 ErrorCode;
++  VOID                  *FdptPointer;
++  BOOLEAN               Floppy;
++  BOOLEAN               AtapiFloppy;
++  UINT8                 MaxHead;
++  UINT8                 MaxSector;
++  UINT16                MaxCylinder;
++  UINT16                Pad;
++  EDD_DRIVE_PARAMETERS  Parameters;
++} BIOS_LEGACY_DRIVE;
++
++#endif
++
+diff --git a/DuetPkg/BiosBlockIoDxe/LegacyThunk.c b/DuetPkg/BiosBlockIoDxe/LegacyThunk.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..66048ad4188f09ce0ac3c5991a3a34260dbbfef1
+--- /dev/null
++++ b/DuetPkg/BiosBlockIoDxe/LegacyThunk.c
+@@ -0,0 +1,286 @@
++/** @file
++  Provide legacy thunk interface for accessing BIOS interrupts (INT 13h).
++
++  This file is a direct descendant of DuetPkg/BiosVideoThunkDxe/LegacyBiosThunk.c
++  (which in turn is the ancestor of CloverEFI's LegacyBios/BlockIoDxe/
++  LegacyBiosThunk.c).  DUET already ships and runs that driver on this board,
++  so the thunk mechanism itself is proven in this exact firmware: the IVT is
++  still owned by the BIOS at DXE time and AsmThunk16 can still enter real mode
++  from the X64 DXE environment.
++
++  Two small differences from the video thunk:
++    * InitializeBiosIntCaller returns a status instead of asserting, so a
++      failure disables the driver instead of hanging the boot.
++    * The 8259 mode switch is optional; without the protocol the 16-bit code
++      runs with interrupts disabled.
++
++Copyright (c) 2006 - 2007, Intel Corporation. All rights reserved.<BR>
++This program and the accompanying materials are licensed and made available
++under the terms and conditions of the BSD License.
++
++**/
++
++#include "BiosBlockIo.h"
++
++#define EFI_CPU_EFLAGS_IF 0x200
++
++/**
++  Initialize legacy environment for BIOS INT caller: allocate the real-mode
++  buffer below 1 MB and prepare the 16-bit transition code inside it.
++
++  @param  ThunkContext  The instance pointer of THUNK_CONTEXT.
++
++  @retval EFI_SUCCESS   The thunk is ready.
++  @retval Others        The real-mode buffer could not be allocated.
++
++**/
++EFI_STATUS
++InitializeBiosIntCaller (
++  IN OUT THUNK_CONTEXT  *ThunkContext
++  )
++{
++  EFI_STATUS            Status;
++  UINT32                RealModeBufferSize;
++  UINT32                ExtraStackSize;
++  EFI_PHYSICAL_ADDRESS  LegacyRegionBase;
++  UINT32                LegacyRegionSize;
++
++  AsmGetThunk16Properties (&RealModeBufferSize, &ExtraStackSize);
++  LegacyRegionSize = (((RealModeBufferSize + ExtraStackSize) / EFI_PAGE_SIZE) + 1) * EFI_PAGE_SIZE;
++  LegacyRegionBase = 0x100000;
++  Status = gBS->AllocatePages (
++                  AllocateMaxAddress,
++                  EfiACPIMemoryNVS,
++                  EFI_SIZE_TO_PAGES (LegacyRegionSize),
++                  &LegacyRegionBase
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  ZeroMem (ThunkContext, sizeof (THUNK_CONTEXT));
++  ThunkContext->RealModeBuffer     = (VOID *) (UINTN) LegacyRegionBase;
++  ThunkContext->RealModeBufferSize = LegacyRegionSize;
++  //
++  // Plain 16-bit real mode with 64 KB segments: no A20 INT 15h call and no
++  // big-real-mode 4 GB limits.  Everything this driver passes to the BIOS
++  // (IVT vector, address packet, bounce buffer) lives below 1 MB, so neither
++  // feature is needed, and both are extra mode transitions the BIOS never
++  // asked for.
++  //
++  ThunkContext->ThunkAttributes    = 0;
++  AsmPrepareThunk16 (ThunkContext);
++
++  {
++    CHAR8  Msg[96];
++    AsciiSPrint (
++      Msg,
++      sizeof (Msg),
++      "CSM: rmbuf=%lx size=%lx ivt13=%08x ivt10=%08x",
++      (UINT64) (UINTN) ThunkContext->RealModeBuffer,
++      (UINT64) LegacyRegionSize,
++      *(volatile UINT32 *) (UINTN) 0x4C,
++      *(volatile UINT32 *) (UINTN) 0x40
++      );
++    CsmE9Print (Msg);
++    CsmE9Print ("\r\n");
++  }
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Initialize interrupt redirection code and entries, because IDT vectors
++  0x68-0x6f must be redirected to IDT vectors 0x08-0x0f, or the interrupt will
++  be lost when we do the thunk.  NOTE: we do not reset the 8259 vector base,
++  because it would cause pending interrupts to be lost.
++
++  @param  Legacy8259  Instance pointer for EFI_LEGACY_8259_PROTOCOL.
++
++**/
++VOID
++InitializeInterruptRedirection (
++  IN EFI_LEGACY_8259_PROTOCOL  *Legacy8259
++  )
++{
++  EFI_STATUS            Status;
++  EFI_PHYSICAL_ADDRESS  LegacyRegionBase;
++  UINTN                 LegacyRegionLength;
++  volatile UINT32       *IdtArray;
++  UINTN                 Index;
++  UINT8                 ProtectedModeBaseVector;
++  STATIC CONST UINT32   InterruptRedirectionCode[8] = {
++    0x90CF08CD, // INT8; IRET; NOP
++    0x90CF09CD, // INT9; IRET; NOP
++    0x90CF0ACD, // INTA; IRET; NOP
++    0x90CF0BCD, // INTB; IRET; NOP
++    0x90CF0CCD, // INTC; IRET; NOP
++    0x90CF0DCD, // INTD; IRET; NOP
++    0x90CF0ECD, // INTE; IRET; NOP
++    0x90CF0FCD  // INTF; IRET; NOP
++  };
++
++  LegacyRegionLength = sizeof (InterruptRedirectionCode);
++  LegacyRegionBase   = 0x100000;
++  Status = gBS->AllocatePages (
++                  AllocateMaxAddress,
++                  EfiACPIMemoryNVS,
++                  EFI_SIZE_TO_PAGES (LegacyRegionLength),
++                  &LegacyRegionBase
++                  );
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  CopyMem ((VOID *) (UINTN) LegacyRegionBase, (VOID *) &InterruptRedirectionCode[0], sizeof (InterruptRedirectionCode));
++
++  //
++  // Get VectorBase; it should be 0x68.
++  //
++  Status = Legacy8259->GetVector (Legacy8259, Efi8259Irq0, &ProtectedModeBaseVector);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  //
++  // Patch IVT 0x68 ~ 0x6f.
++  //
++  IdtArray = (volatile UINT32 *) 0;
++  for (Index = 0; Index < 8; Index++) {
++    IdtArray[ProtectedModeBaseVector + Index] =
++      ((EFI_SEGMENT (LegacyRegionBase + Index * 4)) << 16) | (EFI_OFFSET (LegacyRegionBase + Index * 4));
++  }
++}
++
++/**
++  Thunk to 16-bit real mode and execute a software interrupt with a vector of
++  BiosInt.  Regs contains the 16-bit register context on entry and exit.
++
++  @param  BiosDev  Block I/O device (supplies the thunk context and 8259).
++  @param  BiosInt  Processor interrupt vector to invoke.
++  @param  Regs     Register context passed into (and returned) from the thunk.
++
++  @retval TRUE   Thunk completed and the BIOS reported no error (CF == 0).
++  @retval FALSE  The BIOS returned an error in CF.
++
++**/
++BOOLEAN
++EFIAPI
++LegacyBiosInt86 (
++  IN     BIOS_BLOCK_IO_DEV  *BiosDev,
++  IN     UINT8              BiosInt,
++  IN OUT IA32_REGISTER_SET  *Regs
++  )
++{
++  UINTN              Eflags;
++  IA32_REGISTER_SET  ThunkRegSet;
++  BOOLEAN            Ret;
++  UINT16             *Stack16;
++  UINT8              *Stub;
++  UINTN              StubLinear;
++  UINT16             StubSegment;
++
++  ZeroMem (&ThunkRegSet, sizeof (ThunkRegSet));
++  ThunkRegSet.E.EFLAGS.Bits.Reserved_0 = 1;
++  ThunkRegSet.E.EFLAGS.Bits.Reserved_1 = 0;
++  ThunkRegSet.E.EFLAGS.Bits.Reserved_2 = 0;
++  ThunkRegSet.E.EFLAGS.Bits.Reserved_3 = 0;
++  ThunkRegSet.E.EFLAGS.Bits.IOPL       = 3;
++  ThunkRegSet.E.EFLAGS.Bits.NT         = 0;
++  //
++  // Interrupts stay disabled for the whole 16-bit call, as in Intel's CSM
++  // LegacyBiosInt86.  A timer IRQ delivered while the CPU is in real mode
++  // (with the host's protected-mode IDT/stack torn down for the transition)
++  // is what a CSM must not allow; the BIOS disk handlers poll and do not
++  // need ticks.
++  //
++  ThunkRegSet.E.EFLAGS.Bits.IF         = 0;
++  ThunkRegSet.E.EFLAGS.Bits.TF         = 0;
++  ThunkRegSet.E.EFLAGS.Bits.CF         = 0;
++
++  ThunkRegSet.E.EDI  = Regs->E.EDI;
++  ThunkRegSet.E.ESI  = Regs->E.ESI;
++  ThunkRegSet.E.EBP  = Regs->E.EBP;
++  ThunkRegSet.E.EBX  = Regs->E.EBX;
++  ThunkRegSet.E.EDX  = Regs->E.EDX;
++  ThunkRegSet.E.ECX  = Regs->E.ECX;
++  ThunkRegSet.E.EAX  = Regs->E.EAX;
++  ThunkRegSet.E.DS   = Regs->E.DS;
++  ThunkRegSet.E.ES   = Regs->E.ES;
++
++  //
++  // The call to legacy 16-bit code is a critical section to EFI.
++  //
++  Eflags = AsmReadEflags ();
++  if ((Eflags & EFI_CPU_EFLAGS_IF) != 0) {
++    DisableInterrupts ();
++  }
++
++  //
++  // Set legacy 16-bit state.  0x08 is the legacy 8259 vector base.
++  //
++  if (BiosDev->Legacy8259 != NULL) {
++    BiosDev->Legacy8259->SetMode (BiosDev->Legacy8259, Efi8259LegacyMode, NULL, NULL);
++  }
++
++  Stack16 = (UINT16 *) ((UINT8 *) BiosDev->ThunkContext->RealModeBuffer + BiosDev->ThunkContext->RealModeBufferSize - sizeof (UINT16));
++
++  ThunkRegSet.E.SS   = (UINT16) (((UINTN) Stack16 >> 16) << 12);
++  ThunkRegSet.E.ESP  = (UINT16) (UINTN) Stack16;
++
++  //
++  // Enter the BIOS handler with a real INT instruction, not by far-calling
++  // the IVT target.  A BIOS interrupt handler returns with IRET, which
++  // expects the FLAGS:CS:IP frame that only an INT pushes; a far call pushes
++  // CS:IP alone, so the handler's IRET would pop garbage and jump to 0:0.
++  //
++  // Stub at offset 0xF00 of the real-mode buffer (past the copied transition
++  // code and shadowed GDT, below the stack):
++  //
++  //   CD xx   INT xx
++  //   CB      RETF   (returns to AsmThunk16's exit path)
++  //
++  Stub    = (UINT8 *) BiosDev->ThunkContext->RealModeBuffer + 0xF00;
++  Stub[0] = 0xCD;
++  Stub[1] = BiosInt;
++  Stub[2] = 0xCB;
++
++  StubLinear  = (UINTN) Stub;
++  StubSegment = EFI_SEGMENT (StubLinear);
++  ThunkRegSet.E.CS   = StubSegment;
++  ThunkRegSet.E.Eip  = (UINT32) (StubLinear - ((UINTN) StubSegment << 4));
++
++  BiosDev->ThunkContext->RealModeState = &ThunkRegSet;
++  CsmTraceThunk ("CSM: >>>> thunk enter (INT13)");
++  AsmThunk16 (BiosDev->ThunkContext);
++  CsmTraceThunk ("CSM: <<<< thunk return (INT13)");
++
++  //
++  // Restore the protected-mode interrupt state.
++  //
++  if (BiosDev->Legacy8259 != NULL) {
++    BiosDev->Legacy8259->SetMode (BiosDev->Legacy8259, Efi8259ProtectedMode, NULL, NULL);
++  }
++
++  if ((Eflags & EFI_CPU_EFLAGS_IF) != 0) {
++    EnableInterrupts ();
++  }
++
++  Regs->E.EDI      = ThunkRegSet.E.EDI;
++  Regs->E.ESI      = ThunkRegSet.E.ESI;
++  Regs->E.EBP      = ThunkRegSet.E.EBP;
++  Regs->E.EBX      = ThunkRegSet.E.EBX;
++  Regs->E.EDX      = ThunkRegSet.E.EDX;
++  Regs->E.ECX      = ThunkRegSet.E.ECX;
++  Regs->E.EAX      = ThunkRegSet.E.EAX;
++  Regs->E.SS       = ThunkRegSet.E.SS;
++  Regs->E.CS       = ThunkRegSet.E.CS;
++  Regs->E.DS       = ThunkRegSet.E.DS;
++  Regs->E.ES       = ThunkRegSet.E.ES;
++
++  CopyMem (&(Regs->E.EFLAGS), &(ThunkRegSet.E.EFLAGS), sizeof (UINT32));
++
++  Ret = (BOOLEAN) (Regs->E.EFLAGS.Bits.CF == 1);
++
++  return Ret;
++}

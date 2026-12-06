@@ -1,0 +1,193 @@
+diff --git a/DuetPkg/AcpiResetDxe/Reset.c b/DuetPkg/AcpiResetDxe/Reset.c
+index 425109a54dd29e84fcb939329f10a5095445f4ee..aa99c86f481be65c6cc23e827a7827f615978e60 100644
+--- a/DuetPkg/AcpiResetDxe/Reset.c
++++ b/DuetPkg/AcpiResetDxe/Reset.c
+@@ -15,8 +15,10 @@ WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
+ #include <PiDxe.h>
+ 
+ #include <Protocol/Reset.h>
++#include <Protocol/DuetNvFlush.h>
+ 
+ #include <Guid/AcpiDescription.h>
++#include <Guid/EventGroup.h>
+ 
+ #include <Library/BaseLib.h>
+ #include <Library/IoLib.h>
+@@ -25,6 +27,7 @@ WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
+ #include <Library/DebugLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeLib.h>
+ 
+ ///
+ /// Handle for the Reset Architectural Protocol
+@@ -36,6 +39,70 @@ EFI_HANDLE            mResetHandle = NULL;
+ ///
+ EFI_ACPI_DESCRIPTION  mAcpiDescription;
+ 
++///
++/// NV-store flush protocol published by FSVariable, and the events used to
++/// find it and to keep its pointer valid in virtual mode.  All three are
++/// runtime data: EfiAcpiResetSystem() may run long after boot services died.
++///
++STATIC DUET_NV_FLUSH_PROTOCOL  *mNvFlush = NULL;
++STATIC EFI_EVENT               mNvFlushNotifyEvent = NULL;
++STATIC VOID                    *mNvFlushRegistration = NULL;
++STATIC EFI_EVENT               mNvFlushVirtualEvent = NULL;
++
++/**
++  Protocol-install notification for the NV flush protocol.
++
++  FSVariable normally installs it before this driver is dispatched; the
++  notify only matters if the dispatch order ever changes.
++
++  @param[in] Event    The notify event (unused).
++  @param[in] Context  Unused.
++**/
++STATIC
++VOID
++EFIAPI
++NvFlushProtocolNotify (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  EFI_STATUS  Status;
++  VOID        *Interface;
++
++  Interface = NULL;
++  Status = gBS->LocateProtocol (
++                  &gDuetNvFlushProtocolGuid,
++                  NULL,
++                  &Interface
++                  );
++  if (!EFI_ERROR (Status) && Interface != NULL) {
++    mNvFlush = (DUET_NV_FLUSH_PROTOCOL *) Interface;
++  }
++}
++
++/**
++  Convert the cached NV flush protocol pointer for virtual mode.
++
++  The protocol object itself lives in FSVariable's runtime data; only the
++  pointer cached here needs converting (FSVariable converts the object's
++  Flush function pointer).
++
++  @param[in] Event    The virtual-address-change event (unused).
++  @param[in] Context  Unused.
++**/
++STATIC
++VOID
++EFIAPI
++NvFlushVirtualAddressChange (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  if (mNvFlush != NULL) {
++    EfiConvertPointer (0, (VOID **) &mNvFlush);
++  }
++}
++
+ /**
+   Reset the system.
+ 
+@@ -57,7 +124,21 @@ EfiAcpiResetSystem (
+   UINT8   Dev;
+   UINT8   Func;
+   UINT8   Register;
+-  
++
++  //
++  // Last chance to make the variables the OS wrote after ExitBootServices
++  // durable.  This is the legitimate point for firmware to touch storage
++  // again: the OS calls ResetSystem() while it is shutting its own storage
++  // drivers down.  FSVariable chooses the legal path - FAT write-through
++  // while boot services are still up, raw ATA PIO to the store's preallocated
++  // 4-cluster range at runtime - and is a clean no-op on media it cannot
++  // safely reach (AHCI, SCSI, USB).  A failure here must never prevent the
++  // reset, so the status is deliberately ignored.
++  //
++  if (mNvFlush != NULL && mNvFlush->Flush != NULL) {
++    (VOID) mNvFlush->Flush (mNvFlush);
++  }
++
+   switch (ResetType) {
+   case EfiResetShutdown:
+     //
+@@ -192,7 +273,50 @@ InitializeReset (
+   DEBUG ((DEBUG_INFO, "ACPI Reset Base  - %lx\n", mAcpiDescription.RESET_REG.Address));
+   DEBUG ((DEBUG_INFO, "ACPI Reset Value - %02x\n", (UINTN)mAcpiDescription.RESET_VALUE));
+   DEBUG ((DEBUG_INFO, "IAPC support     - %x\n", (UINTN)(mAcpiDescription.IAPC_BOOT_ARCH)));
+-  
++
++  //
++  // Find the NV-store flush protocol published by FSVariable.  Dispatch order
++  // usually puts FSVariable first; the protocol notify covers the other case.
++  // A missing protocol is not fatal - reset keeps working, only runtime
++  // variables would be lost.
++  //
++  Status = gBS->LocateProtocol (
++                  &gDuetNvFlushProtocolGuid,
++                  NULL,
++                  (VOID **) &mNvFlush
++                  );
++  if (EFI_ERROR (Status)) {
++    mNvFlush = NULL;
++    Status = gBS->CreateEvent (
++                    EVT_NOTIFY_SIGNAL,
++                    TPL_CALLBACK,
++                    NvFlushProtocolNotify,
++                    NULL,
++                    &mNvFlushNotifyEvent
++                    );
++    if (!EFI_ERROR (Status)) {
++      Status = gBS->RegisterProtocolNotify (
++                      &gDuetNvFlushProtocolGuid,
++                      mNvFlushNotifyEvent,
++                      &mNvFlushRegistration
++                      );
++    }
++  }
++
++  //
++  // Keep mNvFlush valid when the OS switches the runtime services to virtual
++  // addressing before it calls ResetSystem().
++  //
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_NOTIFY,
++                  NvFlushVirtualAddressChange,
++                  NULL,
++                  &gEfiEventVirtualAddressChangeGuid,
++                  &mNvFlushVirtualEvent
++                  );
++  ASSERT_EFI_ERROR (Status);
++
+   //
+   // Hook the runtime service table
+   //
+diff --git a/DuetPkg/AcpiResetDxe/Reset.inf b/DuetPkg/AcpiResetDxe/Reset.inf
+index 591bdcf697f2503f1a5cc369ae5502f31888a5e2..f7eefc6bc818704407d4489662d30a30df464a21 100644
+--- a/DuetPkg/AcpiResetDxe/Reset.inf
++++ b/DuetPkg/AcpiResetDxe/Reset.inf
+@@ -28,6 +28,7 @@
+   DebugLib
+   UefiBootServicesTableLib
+   UefiDriverEntryPoint
++  UefiRuntimeLib
+   IoLib
+   PciLib
+   HobLib
+@@ -39,9 +40,11 @@
+ 
+ [Protocols]
+   gEfiResetArchProtocolGuid
++  gDuetNvFlushProtocolGuid
+ 
+ [Guids]
+   gEfiAcpiDescriptionGuid
++  gEfiEventVirtualAddressChangeGuid
+ 
+ [Depex]
+   TRUE

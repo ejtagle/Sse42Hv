@@ -1,0 +1,22 @@
+# DUET probe - legacy SeaBIOS, single CPU, VGA text capture.
+megs: 1024
+romimage: file="C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\edkenv\Bochs\bochs\bios/BIOS-bochs-latest", address=0xfffe0000
+vgaromimage: file="C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\edkenv\Bochs\bochs\bios\VGABIOS-lgpl\VGABIOS-lgpl-latest.bin"
+cpu: count=1, model=core2_penryn_t9600, ips=200000000
+display_library: nogui
+vga: extension=vbe
+fw_cfg: enabled=0
+port_e9_hack: enabled=1
+ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14
+ata0-master: type=disk, mode=flat, path="C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\bochstest\v58_chain_marker.img"
+ata0-slave: type=none
+ata1: enabled=1, ioaddr1=0x170, ioaddr2=0x370, irq=15
+ata1-master: type=none
+ata1-slave: type=none
+boot: disk
+com1: enabled=1, mode=file, dev="C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\com1_test.out"
+com2: enabled=1, mode=file, dev="C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\com2_test.out"
+log: "C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\bochs_test.log"
+panic: action=report
+error: action=report
+clock: sync=none, time0=local

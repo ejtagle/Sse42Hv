@@ -1,0 +1,22 @@
+@echo off
+setlocal
+set WORKSPACE=C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\edk2-201808
+set EDK_TOOLS_PATH=%WORKSPACE%\BaseTools
+set EDK_TOOLS_BIN=C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\bt32
+set PATH=C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\tools\nasm-3.02;%EDK_TOOLS_BIN%;%PATH%
+set TMP=C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\tmp
+set TEMP=C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\tmp
+set CL=
+set _CL_=
+set VS2015_PREFIX=C:\Users\ejtagle\Documents\deepseek-harness\default-workspace\work\duet\vsroot\
+call "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x86_amd64
+if errorlevel 1 exit /b 91
+cd /d %WORKSPACE%
+echo BUILD_START %DATE% %TIME%
+build -p DuetPkg\DuetPkgX64.dsc -a X64 -t VS2015x86 -b DEBUG -n 1
+echo BUILD_EXIT=%ERRORLEVEL% %DATE% %TIME%
+exit /b %ERRORLEVEL%
+
+
+
+

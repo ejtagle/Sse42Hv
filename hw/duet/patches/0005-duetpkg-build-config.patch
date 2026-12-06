@@ -1,0 +1,126 @@
+diff --git a/DuetPkg/DuetPkg.dec b/DuetPkg/DuetPkg.dec
+index 0958af39c32b2966a413f92004a368032275c16f..02fa675450c4b861de07b7709b4d9cae6e67f25f 100644
+--- a/DuetPkg/DuetPkg.dec
++++ b/DuetPkg/DuetPkg.dec
+@@ -40,3 +40,9 @@
+ 
+   ## Include/Guid/LdrMemoryDescriptor.h
+   gLdrMemoryDescriptorGuid      = { 0x7701d7e5, 0x7d1d, 0x4432, { 0xa4, 0x68, 0x67, 0x3d, 0xab, 0x8a, 0xde, 0x60 }}
++
++[Protocols]
++  ## Include/Protocol/DuetNvFlush.h
++  ## Runtime commit of DUET's file-backed NV variable store (FSVariable ->
++  ## AcpiResetDxe).  DUET specific; not part of the UEFI/PI specifications.
++  gDuetNvFlushProtocolGuid      = { 0x9D2C5A41, 0x7E3B, 0x4F60, { 0xB2, 0x1A, 0x6C, 0x44, 0x8E, 0x91, 0x0D, 0x77 }}
+diff --git a/DuetPkg/DuetPkg.fdf b/DuetPkg/DuetPkg.fdf
+index f51af8a307db68cc7a13d068c8a0ba0c2b7ad023..3d5b866759bb8e64c7c2a14d237fa14636e3f5a7 100644
+--- a/DuetPkg/DuetPkg.fdf
++++ b/DuetPkg/DuetPkg.fdf
+@@ -60,8 +60,6 @@ INF  MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+ INF  MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+ INF  MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+ INF  MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+-
+-INF  MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+ INF  MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
+ INF  MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+ INF  DuetPkg/SmbiosGenDxe/SmbiosGen.inf
+@@ -95,18 +93,17 @@ INF  MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
+ INF  MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+ INF  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+ INF  MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+-
+   # ISA Support
+ INF  PcAtChipsetPkg/IsaAcpiDxe/IsaAcpi.inf
+ INF  IntelFrameworkModulePkg/Bus/Isa/IsaBusDxe/IsaBusDxe.inf
+ INF  IntelFrameworkModulePkg/Bus/Isa/IsaSerialDxe/IsaSerialDxe.inf
+ INF  IntelFrameworkModulePkg/Bus/Isa/Ps2KeyboardDxe/Ps2keyboardDxe.inf
+ INF  IntelFrameworkModulePkg/Bus/Isa/IsaFloppyDxe/IsaFloppyDxe.inf
+-
+ INF  MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+ INF  MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ INF  MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+ INF  DuetPkg/BiosVideoThunkDxe/BiosVideo.inf
++INF  DuetPkg/BiosBlockIoDxe/BiosBlockIoDxe.inf
+ 
+ INF  FatPkg/EnhancedFatDxe/Fat.inf
+ 
+@@ -148,3 +145,7 @@ FILE FREEFORM = PCD(gEfiIntelFrameworkModulePkgTokenSpaceGuid.PcdLogoFile) {
+         PE32     PE32                    |.efi
+   }
+ 
++
++
++
++
+diff --git a/DuetPkg/DuetPkgX64.dsc b/DuetPkg/DuetPkgX64.dsc
+index ee97dc2da2203e16967aff891406517176f8fe99..1563e1a68273adfadd18a61f34f690d05622a883 100644
+--- a/DuetPkg/DuetPkgX64.dsc
++++ b/DuetPkg/DuetPkgX64.dsc
+@@ -28,7 +28,7 @@
+   DSC_SPECIFICATION              = 0x00010005
+   OUTPUT_DIRECTORY               = Build/DuetPkgX64
+   SUPPORTED_ARCHITECTURES        = X64
+-  BUILD_TARGETS                  = DEBUG
++  BUILD_TARGETS                  = DEBUG|RELEASE
+   SKUID_IDENTIFIER               = DEFAULT
+   FLASH_DEFINITION               = DuetPkg/DuetPkg.fdf
+ !if $(TOOL_CHAIN_TAG) == GCC47 || $(TOOL_CHAIN_TAG) == GCC48 || $(TOOL_CHAIN_TAG) == GCC49 || $(TOOL_CHAIN_TAG) == GCC5
+@@ -139,6 +139,13 @@
+   gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x0
+   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x0
+   gEfiMdeModulePkgTokenSpaceGuid.PcdResetOnMemoryTypeInformationChange|FALSE
++  #
++  # Largest single NV variable DUET accepts.  The NV store is 16 KiB
++  # (DuetPkg/Include/FlashLayout.h NV_STORAGE_SIZE); the default 1 KiB cap is
++  # tight for the UEFI boot entries (Boot#### with a full device path plus
++  # optional data) that the Windows installer writes.
++  #
++  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x1000
+ 
+ [PcdsFeatureFlag]
+   gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE
+@@ -213,6 +220,8 @@
+ 
+   DuetPkg/SmbiosGenDxe/SmbiosGen.inf
+   #DuetPkg/FvbRuntimeService/DUETFwh.inf
++  DuetPkg/Launcher/Launcher.inf
++
+   DuetPkg/EfiLdr/EfiLdr.inf {
+     <LibraryClasses>
+       DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
+@@ -264,11 +273,22 @@
+ 
+   # Bios Thunk
+   DuetPkg/BiosVideoThunkDxe/BiosVideo.inf
++  #
++  # CSM-style legacy disk: the BIOS's own INT 13h handler as a block device.
++  # Needed when the BIOS's legacy USB emulation owns the USB controller before
++  # DXE starts, so DUET's UHCI/EHCI stack cannot see the boot stick.
++  #
++  DuetPkg/BiosBlockIoDxe/BiosBlockIoDxe.inf
+ 
+   #
+   # Sample Application
+   #
+-  MdeModulePkg/Application/HelloWorld/HelloWorld.inf
++  #
++  # NvTest is a TEST-ONLY NV-variable persistence probe.  It is built but
++  # deliberately absent from DuetPkg.fdf, so it never enters the firmware
++  # volume or the shipped image.
++  #
++  DuetPkg/NvTest/NvTest.inf
+ 
+ ###################################################################################################
+ #
+@@ -282,3 +302,10 @@
+ [BuildOptions]
+   MSFT:*_*_*_CC_FLAGS = /FAsc /FR$(@R).SBR
+ 
++
++
++
++
++
++
++

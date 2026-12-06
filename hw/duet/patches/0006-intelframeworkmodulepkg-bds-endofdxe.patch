@@ -1,0 +1,113 @@
+diff --git a/IntelFrameworkModulePkg/Library/GenericBdsLib/BdsBoot.c b/IntelFrameworkModulePkg/Library/GenericBdsLib/BdsBoot.c
+index 178679ffb8b688074b1d006b121e8ac4b48061e0..0ae0934593921fac101a93d147c73a1eff8f7a3e 100644
+--- a/IntelFrameworkModulePkg/Library/GenericBdsLib/BdsBoot.c
++++ b/IntelFrameworkModulePkg/Library/GenericBdsLib/BdsBoot.c
+@@ -2381,6 +2381,8 @@ BdsLibBootViaBootOption (
+                     &ImageHandle
+                     );
+ 
++    
++    DEBUG ((DEBUG_ERROR, "SSE42HV-BDS: LoadImage(option) = %r\n", Status));
+     //
+     // If we didn't find an image directly, we need to try as if it is a removable device boot option
+     // and load the image according to the default boot behavior for removable device.
+@@ -2391,6 +2393,8 @@ BdsLibBootViaBootOption (
+       // and get the bootable media handle
+       //
+       Handle = BdsLibGetBootableHandle(DevicePath);
++      
++      DEBUG ((DEBUG_ERROR, "SSE42HV-BDS: getBootableHandle = %p\n", Handle));
+       if (Handle != NULL) {
+         //
+         // Load the default boot file \EFI\BOOT\boot{machinename}.EFI from removable Media
+@@ -2407,7 +2411,9 @@ BdsLibBootViaBootOption (
+                           0,
+                           &ImageHandle
+                           );
+-        }
++        
++          DEBUG ((DEBUG_ERROR, "SSE42HV-BDS: LoadImage(\\EFI\\BOOT\\BOOTX64.EFI) = %r\n", Status));
++          }
+       }
+     }
+   }
+@@ -4377,3 +4383,4 @@ BdsLibUpdateFvFileDevicePath (
+   }
+   return EFI_NOT_FOUND;
+ }
++
+diff --git a/IntelFrameworkModulePkg/Universal/BdsDxe/BdsDxe.inf b/IntelFrameworkModulePkg/Universal/BdsDxe/BdsDxe.inf
+index 7fec0c9fe3b40a8b8ef57dfbb2b0146e6c2d21f1..a8806d3d610c1a693a0e7c42f9f67c85c0399adc 100644
+--- a/IntelFrameworkModulePkg/Universal/BdsDxe/BdsDxe.inf
++++ b/IntelFrameworkModulePkg/Universal/BdsDxe/BdsDxe.inf
+@@ -114,6 +114,7 @@
+   UefiHiiServicesLib
+ 
+ [Guids]
++  gEfiEndOfDxeEventGroupGuid
+   ## SOMETIMES_PRODUCES ## Variable:L"BootXXXX"          # Boot option variable
+   ## SOMETIMES_PRODUCES ## Variable:L"DriverXXXX"        # Driver load option.
+   ## SOMETIMES_PRODUCES ## Variable:L"PlatformLang"      # Platform supported languange in Rfc4646 format
+@@ -226,3 +227,4 @@
+ 
+ [UserExtensions.TianoCore."ExtraFiles"]
+   BdsDxeExtra.uni
++
+diff --git a/IntelFrameworkModulePkg/Universal/BdsDxe/BdsEntry.c b/IntelFrameworkModulePkg/Universal/BdsDxe/BdsEntry.c
+index b9bbce6150bf94c0ab3dc178d224d13f071835da..e81c567be1d57b13fa0546ebb35c9e343e6b35d7 100644
+--- a/IntelFrameworkModulePkg/Universal/BdsDxe/BdsEntry.c
++++ b/IntelFrameworkModulePkg/Universal/BdsDxe/BdsEntry.c
+@@ -17,6 +17,8 @@ WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
+ **/
+ 
+ #include "Bds.h"
++#include <Library/UefiLib.h>
++#include <Guid/EventGroup.h>
+ #include "Language.h"
+ #include "FrontPage.h"
+ #include "Hotkey.h"
+@@ -184,9 +186,21 @@ BdsBootDeviceSelect (
+   // we have no boot options in the following mini configuration boot.
+   // Give the last chance to enumerate the boot options.
+   //
+-  if (IsListEmpty (&BootLists)) {
+-    BdsLibEnumerateAllBootOption (&BootLists);
+-  }
++  // DUET note: DUET persists NV variables in \EFIVAR.BIN, so a BootOrder
++  // written during boot services survives a power cycle.  A Boot#### entry
++  // embeds a device path, so moving the boot USB stick to another port (or
++  // booting it on another machine) leaves those entries pointing at a device
++  // that is not there - and because they would then be the only entries in
++  // the list, the loop below would fall straight through to the front page
++  // with nothing left to try.
++  //
++  // Always enumerate as well and append to whatever BootOrder produced.  The
++  // persisted options are still tried first, so an OS-written boot order
++  // stays meaningful; the enumerated ones are the fallback that keeps the
++  // machine bootable.
++  //
++  BdsLibConnectAll ();
++  BdsLibEnumerateAllBootOption (&BootLists);
+ 
+   Link = BootLists.ForwardLink;
+ 
+@@ -577,6 +591,13 @@ BdsEntry (
+   //
+   // Setup some platform policy here
+   //
++  //
++  // Signal EndOfDxe now that FV drivers are dispatched and Driver#### images are
++  // loaded.  Without this, SecurityStubDxe's 3rd-party-image deferral rejects
++  // every image outside the DUET FV with EFI_ACCESS_DENIED in LoadImage().
++  //
++  EfiEventGroupSignal (&gEfiEndOfDxeEventGroupGuid);
++
+   PlatformBdsPolicyBehavior (&DriverOptionList, &BootOptionList, BdsProcessCapsules, BdsMemoryTest);
+   PERF_END (NULL, "PlatformBds", "BDS", 0);
+ 
+@@ -679,3 +700,5 @@ BdsDxeSetVariableAndReportStatusCodeOnError (
+   return Status;
+ }
+ 
++
++

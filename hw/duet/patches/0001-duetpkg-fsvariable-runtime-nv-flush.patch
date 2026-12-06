@@ -1,0 +1,1839 @@
+diff --git a/DuetPkg/FSVariable/FSVariable.c b/DuetPkg/FSVariable/FSVariable.c
+index 5feeade10d2f6f0ac5dc7fdf11dec92734940beb..4da2adf951457506619d64f69ae555768fb1ebad 100644
+--- a/DuetPkg/FSVariable/FSVariable.c
++++ b/DuetPkg/FSVariable/FSVariable.c
+@@ -26,6 +26,7 @@ Abstract:
+ --*/
+ 
+ #include "FSVariable.h"
++#include <Guid/EventGroup.h>
+ 
+ VARIABLE_STORE_HEADER mStoreHeaderTemplate = {
+   VARIABLE_STORE_SIGNATURE,
+@@ -87,6 +88,16 @@ OnSimpleFileSystemInstall (
+   IN VOID             *Context
+   );
+ 
++VOID
++EFIAPI
++FsVariableExitBootServices (
++  IN EFI_EVENT        Event,
++  IN VOID             *Context
++  );
++
++EFI_EVENT  mExitBootServicesEvent = NULL;
++EFI_EVENT  mVirtualAddressChangeEvent = NULL;
++
+ BOOLEAN
+ IsValidVariableHeader (
+   IN  VARIABLE_HEADER   *Variable
+@@ -1965,9 +1976,72 @@ Returns:
+                   );
+   ASSERT_EFI_ERROR (Status);
+ 
++  //
++  // Register the last-chance flush.  Everything the OS writes after
++  // ExitBootServices only lands in the RAM copy (there is no runtime-capable
++  // disk stack in DUET), but anything written up to this point is committed
++  // while the FAT driver is still callable.
++  //
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_NOTIFY,
++                  FsVariableExitBootServices,
++                  NULL,
++                  &gEfiEventExitBootServicesGuid,
++                  &mExitBootServicesEvent
++                  );
++  ASSERT_EFI_ERROR (Status);
++
++  //
++  // Register the virtual-address-change handler.  FSVariable's state lives in
++  // runtime allocations whose pointers must be converted when the OS switches
++  // to virtual addressing.  (The upstream driver declared this handler but
++  // never registered it; without the registration gRT->GetVariable/SetVariable
++  // only works if the OS happens to identity-map the runtime ranges.)
++  //
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_NOTIFY,
++                  OnVirtualAddressChangeFsv,
++                  NULL,
++                  &gEfiEventVirtualAddressChangeGuid,
++                  &mVirtualAddressChangeEvent
++                  );
++  ASSERT_EFI_ERROR (Status);
++
++  //
++  // Publish the protocol AcpiResetDxe uses to commit the store before a
++  // runtime ResetSystem().  A failure here must not break variable services.
++  //
++  (VOID) DuetNvFlushInstall ();
++
+   return Status;
+ }
+ 
++/**
++  Commit the NV store to its backing file one last time before boot services
++  disappear.
++
++  NOTE: this runs at TPL_NOTIFY from the ExitBootServices event group.  The
++  UefiRuntimeLib constructor registered its own handler on the same event
++  group *before* this one (library constructors run before the driver entry
++  point), so EfiAtRuntime() is already TRUE here - which is why the flush path
++  deliberately does not consult it.
++**/
++VOID
++EFIAPI
++FsVariableExitBootServices (
++  IN EFI_EVENT        Event,
++  IN VOID             *Context
++  )
++{
++  if (mGlobal == NULL) {
++    return;
++  }
++
++  FileFlushStore (mGlobal->VariableStore[NonVolatile]);
++}
++
+ 
+ 
+ VOID
+diff --git a/DuetPkg/FSVariable/FSVariable.h b/DuetPkg/FSVariable/FSVariable.h
+index cb37c29cc2a5819c5cd16010f7f8ad44bb5c2d37..5ad7eb7af236363eb184b7ed964949b1a554735a 100644
+--- a/DuetPkg/FSVariable/FSVariable.h
++++ b/DuetPkg/FSVariable/FSVariable.h
+@@ -104,6 +104,17 @@ typedef struct {
+   CHAR8              Lang[ISO_639_2_ENTRY_SIZE + 1];
+ } VARIABLE_GLOBAL;
+ 
++//
++// Defined in FSVariable.c, shared with FileStorage.c and NvRuntimeFlush.c
++//
++extern VARIABLE_STORE_HEADER  mStoreHeaderTemplate;
++extern VARIABLE_GLOBAL        *mGlobal;
++
++BOOLEAN
++IsValidVariableHeader (
++  IN  VARIABLE_HEADER   *Variable
++  );
++
+ //
+ // Functions
+ //
+diff --git a/DuetPkg/FSVariable/FSVariable.inf b/DuetPkg/FSVariable/FSVariable.inf
+index ad9037a8582aadfa5de394679ff632983b5e7217..ec6e30e881d66e1565bb4ff026e7209a0781b609 100644
+--- a/DuetPkg/FSVariable/FSVariable.inf
++++ b/DuetPkg/FSVariable/FSVariable.inf
+@@ -43,12 +43,14 @@
+   VariableStorage.h
+   FSVariable.c
+   FileStorage.c
++  NvRuntimeFlush.c
+   MemStorage.c
+ 
+ [LibraryClasses]
+   PcdLib
+   BaseMemoryLib
+   BaseLib
++  IoLib
+   UefiBootServicesTableLib
+   UefiRuntimeLib
+   DebugLib
+@@ -63,12 +65,15 @@
+   gEfiFlashMapHobGuid
+   gEfiVariableGuid
+   gEfiGlobalVariableGuid                        ## PRODUCES ## Variable Guid
++  gEfiEventExitBootServicesGuid
++  gEfiEventVirtualAddressChangeGuid
+   
+ [Protocols]
+   gEfiVariableArchProtocolGuid
+   gEfiVariableWriteArchProtocolGuid
+   gEfiSimpleFileSystemProtocolGuid
+   gEfiBlockIoProtocolGuid
++  gDuetNvFlushProtocolGuid
+ 
+ [Pcd]
+   gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize
+diff --git a/DuetPkg/FSVariable/FileStorage.c b/DuetPkg/FSVariable/FileStorage.c
+index d07c0bb25c6d2b6775538184611b629b7f1f38d1..fbea9ef08c4ec1cceffbfcf76a93c15f67566d10 100644
+--- a/DuetPkg/FSVariable/FileStorage.c
++++ b/DuetPkg/FSVariable/FileStorage.c
+@@ -64,6 +64,33 @@ OpenStore (
+   OUT EFI_FILE_PROTOCOL         **File
+   );
+ 
++STATIC
++EFI_STATUS
++FileStoreWriteAll (
++  IN VS_DEV   *Dev,
++  IN BOOLEAN  Create
++  );
++
++STATIC
++EFI_STATUS
++FileStoreReadAll (
++  IN  VS_DEV   *Dev,
++  OUT VOID     *Buffer
++  );
++
++STATIC
++BOOLEAN
++IsValidVariableStore (
++  IN VOID   *Buffer,
++  IN UINTN  Size
++  );
++
++STATIC
++BOOLEAN
++IsStorePristine (
++  IN VS_DEV  *Dev
++  );
++
+ //
+ // Implementation below:
+ //
+@@ -173,7 +200,24 @@ CheckStoreExists (
+ // call FileInitStorage(), which load variable content file to memory
+ // read the store_header, init store_header if it has not been inited (read sth. about format/heathy)
+ // reclaim space using scratch memory
+-
++//
++// Persistence contract implemented here:
++//
++//   * On a normal boot the boot sector (bs32.com + Start32) has already read
++//     EFIVAR.BIN from the root of the boot volume into the staging area at
++//     0x15000, before DxeIpl built the variable FV.  So the RAM store already
++//     contains the previous boot's variables and the file is *not* re-read.
++//   * If the RAM store is still empty when the volume shows up, the loader
++//     did not manage to load the file (missing file, or a file created after
++//     the loader ran).  In that case the file is authoritative and is loaded
++//     here, so the variables come back anyway.
++//   * If no usable file exists yet, it is created from the current RAM store.
++//
++// This ordering matters: blindly writing the RAM store here (as upstream DUET
++// did) can destroy a good store when the loader failed to load it, and blindly
++// reading the file can destroy variables already written by DXE drivers in
++// this boot.
++//
+ VOID
+ EFIAPI
+ OnSimpleFileSystemInstall (
+@@ -186,11 +230,10 @@ OnSimpleFileSystemInstall (
+   EFI_HANDLE                Handle;
+   EFI_DEVICE_PATH_PROTOCOL  *Device;
+   VS_DEV                    *Dev;
+-  EFI_FILE_PROTOCOL         *File;
+-  UINTN                     NumBytes;
++  UINT8                     *FileBuffer;
+ 
+   Dev = (VS_DEV *) Context;
+-  
++
+   if (VAR_FILE_DEVICEPATH (Dev) != NULL &&
+       !EFI_ERROR (CheckStoreExists (VAR_FILE_DEVICEPATH (Dev)))
+      ) {
+@@ -198,6 +241,7 @@ OnSimpleFileSystemInstall (
+     return ;
+   }
+ 
++  Device = NULL;
+   while (TRUE) {
+     HandleSize = sizeof (EFI_HANDLE);
+     Status = gBS->LocateHandle (
+@@ -218,18 +262,52 @@ OnSimpleFileSystemInstall (
+   }
+ 
+   VAR_FILE_DEVICEPATH (Dev) = Device;
+-  Status = OpenStore (
+-             VAR_FILE_DEVICEPATH (Dev), 
+-             VAR_FILE_FILEPATH (Dev), 
+-             EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ | EFI_FILE_MODE_CREATE,
+-             &File
+-             );
+-  ASSERT_EFI_ERROR (Status);
+-  
+-  NumBytes = Dev->Size;
+-  Status = File->Write (File, &NumBytes, VAR_DATA_PTR (Dev));
+-  ASSERT_EFI_ERROR (Status);
+-  FileClose (File);
++
++  FileBuffer = AllocatePool (Dev->Size);
++  if (FileBuffer == NULL) {
++    DEBUG ((EFI_D_ERROR, "FileStorage: out of memory\n"));
++    return ;
++  }
++
++  Status = FileStoreReadAll (Dev, FileBuffer);
++
++  if (!EFI_ERROR (Status) && IsValidVariableStore (FileBuffer, Dev->Size)) {
++    if (IsStorePristine (Dev)) {
++      //
++      // The boot sector did not load the store and nothing has been written
++      // in this boot yet: adopt the file's contents.
++      //
++      CopyMem (VAR_DATA_PTR (Dev), FileBuffer, Dev->Size);
++      Dev->Dirty = FALSE;
++      DEBUG ((EFI_D_ERROR, "FileStorage: restored store from file!\n"));
++    } else {
++      //
++      // Already seeded by the loader (normal boot).  Only write if something
++      // changed while the volume was not bound yet.
++      //
++      FileFlushStore (&Dev->VarStore);
++    }
++  } else {
++    //
++    // No usable file yet (or a damaged one): (re)create it from the RAM
++    // store so that the next boot finds a valid store.
++    //
++    DEBUG ((EFI_D_ERROR, "FileStorage: creating store file!\n"));
++    FileStoreWriteAll (Dev, TRUE);
++  }
++
++  FreePool (FileBuffer);
++
++  //
++  // The file is bound and, if it did not exist, has just been created.  Learn
++  // its exact on-disk cluster range now, while block I/O is still callable, so
++  // that the ResetSystem() runtime flush can rewrite it after
++  // ExitBootServices() without a FAT driver.  This is a no-op when the range
++  // is not a contiguous preallocated chain or when the volume does not sit on
++  // a legacy IDE channel.
++  //
++  DuetNvFlushDiscoverStore (Handle, Dev);
++
+   DEBUG ((EFI_D_ERROR, "FileStorage: Mapped to file!\n"));
+ }
+ 
+@@ -290,33 +368,32 @@ FileEraseStore(
+   IN VARIABLE_STORAGE   *This
+   )
+ {
+-  EFI_STATUS              Status;
+-  VS_DEV                  *Dev;
+-  EFI_FILE_PROTOCOL       *File;
+-  UINTN                   NumBytes;
++  VS_DEV  *Dev;
+ 
+-  Status = EFI_SUCCESS;
+-  Dev    = DEV_FROM_THIS(This);
++  Dev = DEV_FROM_THIS (This);
+ 
+   SetMem (VAR_DATA_PTR (Dev), Dev->Size, VAR_DEFAULT_VALUE);
++  Dev->Dirty = TRUE;
+ 
+-  if (!EfiAtRuntime () && VAR_FILE_DEVICEPATH (Dev) != NULL) {
+-    Status = OpenStore (
+-               VAR_FILE_DEVICEPATH (Dev), 
+-               VAR_FILE_FILEPATH (Dev), 
+-               EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ,
+-               &File
+-               );
+-    ASSERT_EFI_ERROR (Status);
+-    NumBytes = Dev->Size;
+-    Status = File->Write (File, &NumBytes, VAR_DATA_PTR (Dev));
+-    ASSERT_EFI_ERROR (Status);
+-    FileClose (File);
++  if (EfiAtRuntime () || VAR_FILE_DEVICEPATH (Dev) == NULL) {
++    return EFI_SUCCESS;
+   }
+-  
+-  return Status;
++
++  return FileStoreWriteAll (Dev, TRUE);
+ }
+ 
++/**
++  Commit a change to the store.
++
++  The RAM copy is always updated first (reads are served from it and the write
++  path stays asynchronous).  The whole 16 KiB store is then written back as one
++  image: it is only 16 KiB, changes are rare, and a full-image write can never
++  leave a half-updated variable behind, which a per-field write can.
++
++  A failed disk write is deliberately not reported to the caller - the
++  variable is valid and readable in RAM, and ExitBootServices retries the
++  flush while the FAT driver is still available.
++**/
+ EFI_STATUS
+ EFIAPI
+ FileWriteStore (
+@@ -326,34 +403,190 @@ FileWriteStore (
+   IN VOID                 *Buffer
+   )
+ {
+-  EFI_STATUS              Status;
+-  VS_DEV                  *Dev;
+-  EFI_FILE_PROTOCOL       *File;
++  VS_DEV  *Dev;
+ 
+-  Status = EFI_SUCCESS;
+-  Dev    = DEV_FROM_THIS(This);
++  Dev = DEV_FROM_THIS(This);
+ 
+   ASSERT (Buffer != NULL);
+   ASSERT (Offset + BufferSize <= Dev->Size);
+ 
+   CopyMem (VAR_DATA_PTR (Dev) + Offset, Buffer, BufferSize);
+-  
+-  if (!EfiAtRuntime () && VAR_FILE_DEVICEPATH (Dev) != NULL) {
+-    Status = OpenStore (
+-               VAR_FILE_DEVICEPATH (Dev), 
+-               VAR_FILE_FILEPATH (Dev), 
+-               EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ,
+-               &File
+-               );
+-    Status = File->SetPosition (File, Offset);
+-    ASSERT_EFI_ERROR (Status);
+-    Status = File->Write (File, &BufferSize, Buffer);
+-    ASSERT_EFI_ERROR (Status);
+-    FileClose (File);
++  Dev->Dirty = TRUE;
++
++  //
++  // No boot services left: the RAM copy is authoritative for the rest of this
++  // boot.  ExitBootServices gets one more chance to push it out.
++  //
++  if (EfiAtRuntime () || VAR_FILE_DEVICEPATH (Dev) == NULL) {
++    return EFI_SUCCESS;
++  }
++
++  (VOID) FileStoreWriteAll (Dev, TRUE);
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Rewrite the whole NV store to its backing file.
++
++  The file is preallocated to exactly Dev->Size bytes at a fixed cluster chain,
++  and this routine never changes its size, so an interrupted write can only
++  damage the store contents - it can never corrupt FAT metadata or cross-link
++  another file.  A damaged store is detected by the signature/format/state
++  check on the next boot and re-formatted as empty.
++**/
++STATIC
++EFI_STATUS
++FileStoreWriteAll (
++  IN VS_DEV   *Dev,
++  IN BOOLEAN  Create
++  )
++{
++  EFI_STATUS         Status;
++  EFI_FILE_PROTOCOL  *File;
++  UINTN              NumBytes;
++  UINT64             Mode;
++
++  Mode = EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ;
++  if (Create) {
++    Mode |= EFI_FILE_MODE_CREATE;
++  }
++
++  Status = OpenStore (
++             VAR_FILE_DEVICEPATH (Dev),
++             VAR_FILE_FILEPATH (Dev),
++             Mode,
++             &File
++             );
++  if (EFI_ERROR (Status) || File == NULL) {
++    return EFI_ERROR (Status) ? Status : EFI_NOT_FOUND;
+   }
++
++  NumBytes = Dev->Size;
++  Status   = File->SetPosition (File, 0);
++  if (!EFI_ERROR (Status)) {
++    Status = File->Write (File, &NumBytes, VAR_DATA_PTR (Dev));
++  }
++  if (!EFI_ERROR (Status)) {
++    Status = File->Flush (File);
++  }
++  File->Close (File);
++
++  if (!EFI_ERROR (Status)) {
++    Dev->Dirty = FALSE;
++  }
++
+   return Status;
+ }
+ 
++STATIC
++EFI_STATUS
++FileStoreReadAll (
++  IN  VS_DEV   *Dev,
++  OUT VOID     *Buffer
++  )
++{
++  EFI_STATUS         Status;
++  EFI_FILE_PROTOCOL  *File;
++  UINTN              ReadSize;
++
++  Status = OpenStore (
++             VAR_FILE_DEVICEPATH (Dev),
++             VAR_FILE_FILEPATH (Dev),
++             EFI_FILE_MODE_READ,
++             &File
++             );
++  if (EFI_ERROR (Status) || File == NULL) {
++    return EFI_NOT_FOUND;
++  }
++
++  ReadSize = Dev->Size;
++  Status   = File->Read (File, &ReadSize, Buffer);
++  File->Close (File);
++
++  if (EFI_ERROR (Status) || ReadSize != Dev->Size) {
++    return EFI_VOLUME_CORRUPTED;
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++BOOLEAN
++IsValidVariableStore (
++  IN VOID   *Buffer,
++  IN UINTN  Size
++  )
++{
++  VARIABLE_STORE_HEADER  *Header;
++
++  Header = (VARIABLE_STORE_HEADER *) Buffer;
++
++  if (!CompareGuid (&Header->Signature, &mStoreHeaderTemplate.Signature)) {
++    return FALSE;
++  }
++  if (Header->Format != mStoreHeaderTemplate.Format ||
++      Header->State  != mStoreHeaderTemplate.State) {
++    return FALSE;
++  }
++  //
++  // DxeIpl writes 0xFFFFFFFF into Size and lets the variable driver fix it up;
++  // accept either form.
++  //
++  if (Header->Size != Size && Header->Size != 0xFFFFFFFF) {
++    return FALSE;
++  }
++
++  return TRUE;
++}
++
++STATIC
++BOOLEAN
++IsStorePristine (
++  IN VS_DEV  *Dev
++  )
++{
++  VARIABLE_STORE_HEADER  *Header;
++  VARIABLE_HEADER        *Variable;
++
++  Header = (VARIABLE_STORE_HEADER *) VAR_DATA_PTR (Dev);
++  if (!IsValidVariableStore (Header, Dev->Size)) {
++    return TRUE;
++  }
++
++  Variable = (VARIABLE_HEADER *) (Header + 1);
++  if (IsValidVariableHeader (Variable)) {
++    return FALSE;
++  }
++
++  return TRUE;
++}
++
++/**
++  Push the whole NV store to disk.  Called from the ExitBootServices notify,
++  i.e. the last moment at which boot services (and therefore the FAT driver)
++  can still be used.
++**/
++EFI_STATUS
++EFIAPI
++FileFlushStore (
++  IN VARIABLE_STORAGE   *This
++  )
++{
++  VS_DEV  *Dev;
++
++  Dev = DEV_FROM_THIS (This);
++
++  if (VAR_FILE_DEVICEPATH (Dev) == NULL) {
++    return EFI_NOT_READY;
++  }
++  if (!Dev->Dirty) {
++    return EFI_SUCCESS;
++  }
++
++  return FileStoreWriteAll (Dev, TRUE);
++}
++
+ VOID
+ EFIAPI
+ OnVirtualAddressChangeFs (
+diff --git a/DuetPkg/FSVariable/NvRuntimeFlush.c b/DuetPkg/FSVariable/NvRuntimeFlush.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7525e7820dfe4a9234f6130fb552720a77575f46
+--- /dev/null
++++ b/DuetPkg/FSVariable/NvRuntimeFlush.c
+@@ -0,0 +1,1058 @@
++/** @file
++  Runtime write-back of DUET's NV variable store.
++
++  DUET has no flash and no SMM.  The NV store is the file \EFIVAR.BIN on the
++  DUET boot volume (a FAT32 partition), mirrored in RAM by FSVariable.  While
++  boot services are alive the whole 16 KiB store is rewritten through the FAT
++  driver on every variable change, and once more from the ExitBootServices
++  notify.  After that the FAT driver and its block I/O stack are gone, so a
++  variable written by the OS at runtime only reaches RAM.
++
++  This file closes that gap for the one moment the firmware is allowed to
++  touch storage again: ResetSystem(), the UEFI runtime service the OS calls
++  while it is shutting its own storage drivers down.  AcpiResetDxe calls the
++  DUET NV flush protocol just before it writes PM1_CNT / the ACPI reset
++  register / the 8042 reset line.
++
++  Two things make this safe on top of an ordinary BIOS:
++
++  * The LBA range is fixed, not computed at reset time.  At boot - while the
++    block I/O protocol is still usable - this file parses the FAT32 volume,
++    finds the EFIVAR.BIN directory entry, walks its cluster chain and requires
++    it to be exactly the preallocated chain of contiguous clusters (the image
++    builder allocates 4 contiguous 4 KiB clusters = 32 sectors = 16 KiB).
++    Only that byte range is ever written, so no FAT metadata, no directory
++    entry and no other file can be touched, even by a torn write.
++
++  * The write path is raw ATA PIO on the legacy/compatibility-mode IDE ports
++    (0x1F0/0x3F6 primary, 0x170/0x376 secondary).  It does not use a single
++    boot-services pointer, so it is legal at runtime.  Before writing, the
++    device is identified (IDENTIFY DEVICE), its LBA capacity is checked
++    against the target range, and any error, timeout or unexpected status
++    aborts the flush.  The reset then proceeds regardless; a failure here
++    can delay the reset by at most a few seconds and cannot hang it.
++
++  If the store is not on such an IDE channel (AHCI/SATA in AHCI mode, SCSI,
++  USB, or any non-contiguous file), the boot-time discovery publishes
++  "unsupported" and the runtime flush is a clean no-op.  AcpiResetDxe still
++  resets the machine; only the variables written after ExitBootServices are
++  lost, exactly as before.
++
++  Copyright (c) 2026, Sse42Hv project. All rights reserved.<BR>
++  This program and the accompanying materials
++  are licensed and made available under the terms and conditions of the BSD License
++  which accompanies this distribution.  The full text of the license may be found at
++  http://opensource.org/licenses/bsd-license.php
++
++  THE PROGRAM IS DISTRIBUTED UNDER THE BSD LICENSE ON AN "AS IS" BASIS,
++  WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
++
++**/
++
++#include "FSVariable.h"
++#include <Library/IoLib.h>
++#include <Guid/EventGroup.h>
++#include <Protocol/DuetNvFlush.h>
++
++//
++// Legacy/compatibility-mode IDE register offsets and status bits.
++//
++#define ATA_REG_DATA          0x00
++#define ATA_REG_ERROR         0x01
++#define ATA_REG_SECCOUNT      0x02
++#define ATA_REG_LBA0          0x03
++#define ATA_REG_LBA1          0x04
++#define ATA_REG_LBA2          0x05
++#define ATA_REG_DEVSEL        0x06
++#define ATA_REG_STATUS        0x07
++#define ATA_REG_COMMAND       0x07
++
++#define ATA_STATUS_BSY        0x80
++#define ATA_STATUS_DRDY       0x40
++#define ATA_STATUS_DF         0x20
++#define ATA_STATUS_DRQ        0x08
++#define ATA_STATUS_ERR        0x01
++
++#define ATA_COMMAND_IDENTIFY        0xEC
++#define ATA_COMMAND_WRITE_SECTORS   0x30
++#define ATA_COMMAND_FLUSH_CACHE     0xE7
++
++//
++// Bounded polling: a broken or absent controller must not delay the reset.
++// Each iteration is one I/O port read; a real ATA command completes in a few
++// microseconds, so these limits are generous while still finite.
++//
++#define ATA_POLL_LIMIT        500000
++
++#define ATA_PRIMARY_BASE      0x1F0
++#define ATA_PRIMARY_ALT       0x3F6
++#define ATA_SECONDARY_BASE    0x170
++#define ATA_SECONDARY_ALT     0x376
++
++#define NV_FAT32_EOC          0x0FFFFFF8
++#define NV_MAX_CHAIN          8
++
++//
++// Diagnostic trace on the legacy COM1 port (0x3F8).
++//
++// The reset path runs with no boot services and no console, so this is the
++// only way to report what the flush did.  It is deliberately kept in the
++// shipped build: the target board has no serial port, so nothing is visible
++// there, while the Bochs probe captures the decision ("ready lba=...",
++// "identify ok", "write done status=...") next to the test application's log.
++// Each character wait is bounded, so a missing or stuck UART cannot hold up
++// the reset for more than a fraction of a second.
++//
++#define NV_FLUSH_DEBUG        1
++
++#if NV_FLUSH_DEBUG
++STATIC
++VOID
++NvDbgPutC (
++  IN CHAR8  C
++  )
++{
++  UINTN  Spin;
++
++  for (Spin = 0; Spin < 10000; Spin++) {
++    if ((IoRead8 (0x3FD) & 0x20) != 0) {
++      break;
++    }
++  }
++  IoWrite8 (0x3F8, (UINT8)C);
++}
++
++STATIC
++VOID
++NvDbgPuts (
++  IN CHAR8  *S
++  )
++{
++  while (*S != '\0') {
++    if (*S == '\n') {
++      NvDbgPutC ('\r');
++    }
++    NvDbgPutC (*S++);
++  }
++}
++
++STATIC
++VOID
++NvDbgDec (
++  IN UINT64  V
++  )
++{
++  CHAR8  Buf[24];
++  UINTN  N;
++
++  N = 0;
++  if (V == 0) {
++    NvDbgPutC ('0');
++    return;
++  }
++  while (V != 0 && N < sizeof (Buf)) {
++    Buf[N++] = (CHAR8)('0' + (V % 10));
++    V /= 10;
++  }
++  while (N != 0) {
++    NvDbgPutC (Buf[--N]);
++  }
++}
++
++STATIC
++VOID
++NvDbgHex (
++  IN UINT64  V,
++  IN UINTN   Digits
++  )
++{
++  STATIC CHAR8  Hex[] = "0123456789ABCDEF";
++  UINTN         I;
++
++  for (I = 0; I < Digits; I++) {
++    NvDbgPutC (Hex[(V >> ((Digits - 1 - I) * 4)) & 0xF]);
++  }
++}
++
++#define NV_DBG(s)             NvDbgPuts (s)
++#define NV_DBG_DEC(v)         NvDbgDec ((UINT64) (v))
++#define NV_DBG_HEX(v, digits) NvDbgHex ((UINT64) (v), (digits))
++#else
++#define NV_DBG(s)
++#define NV_DBG_DEC(v)
++#define NV_DBG_HEX(v, digits)
++#endif
++
++STATIC DUET_NV_FLUSH_PROTOCOL  *mNvFlushProtocol = NULL;
++STATIC EFI_EVENT               mNvFlushVirtualEvent = NULL;
++
++/**
++  Read one or more 512-byte blocks through a block I/O instance.
++
++  Only used at boot services time, from DuetNvFlushDiscoverStore().
++
++  @param[in]  BlkIo    Block I/O instance of the DUET boot partition.
++  @param[in]  Lba      First 512-byte block, relative to the volume.
++  @param[in]  Count    Number of 512-byte blocks.
++  @param[out] Buffer   Destination buffer.
++
++  @retval EFI_SUCCESS  The blocks were read.
++  @return              Error from ReadBlocks().
++**/
++STATIC
++EFI_STATUS
++NvReadBlocks (
++  IN  EFI_BLOCK_IO_PROTOCOL  *BlkIo,
++  IN  UINT64                 Lba,
++  IN  UINTN                  Count,
++  OUT VOID                   *Buffer
++  )
++{
++  return BlkIo->ReadBlocks (
++                  BlkIo,
++                  BlkIo->Media->MediaId,
++                  Lba,
++                  Count * 512,
++                  Buffer
++                  );
++}
++
++/**
++  Return the next cluster of a FAT32 chain.
++
++  @param[in]  BlkIo    Block I/O instance of the DUET boot partition.
++  @param[in]  Rsvd     Reserved sectors (BPB offset 14).
++  @param[in]  FatSz    Sectors per FAT (BPB offset 36).
++  @param[in]  Cluster  Current cluster number.
++  @param[out] Next     Next cluster number (may be an end-of-chain value).
++
++  @retval EFI_SUCCESS           The FAT entry was read.
++  @retval EFI_VOLUME_CORRUPTED  The FAT entry lies outside the FAT.
++  @return                       Error from the block read.
++**/
++STATIC
++EFI_STATUS
++NvFatNext (
++  IN  EFI_BLOCK_IO_PROTOCOL  *BlkIo,
++  IN  UINT32                 Rsvd,
++  IN  UINT32                 FatSz,
++  IN  UINT32                 Cluster,
++  OUT UINT32                 *Next
++  )
++{
++  EFI_STATUS  Status;
++  UINT8       Sector[512];
++  UINT32      Offset;
++  UINT32      SectorIndex;
++  UINT32      Index;
++
++  Offset      = Cluster * 4;
++  SectorIndex = Rsvd + Offset / 512;
++  if (SectorIndex >= Rsvd + FatSz) {
++    return EFI_VOLUME_CORRUPTED;
++  }
++
++  Status = NvReadBlocks (BlkIo, SectorIndex, 1, Sector);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Index = Offset % 512;
++  *Next = (*(UINT32 *) &Sector[Index]) & 0x0FFFFFFF;
++  return EFI_SUCCESS;
++}
++
++/**
++  Learn where EFIVAR.BIN physically lives and whether it can be rewritten with
++  the raw ATA path after ExitBootServices().
++
++  Called by FileStorage.c once the simple file system is bound, i.e. while
++  block I/O is still callable.  On any failure the store is simply marked
++  "not runtime flushable"; the caller and the boot are unaffected.
++
++  @param[in]  SimpleFileSystemHandle  Handle that produced the volume.
++  @param[out] Dev                     Non-volatile store device to fill in.
++**/
++VOID
++DuetNvFlushDiscoverStore (
++  IN  EFI_HANDLE  SimpleFileSystemHandle,
++  OUT VS_DEV      *Dev
++  )
++{
++  EFI_STATUS                Status;
++  EFI_BLOCK_IO_PROTOCOL     *BlkIo;
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
++  EFI_DEVICE_PATH_PROTOCOL  *Node;
++  UINT8                     Vbr[512];
++  UINT8                     Dir[512];
++  UINT16                    Bps;
++  UINT8                     Spc;
++  UINT16                    Rsvd;
++  UINT8                     NFats;
++  UINT32                    FatSz;
++  UINT32                    RootClus;
++  UINT32                    ClusterBytes;
++  UINT32                    DataStart;
++  UINT32                    Cluster;
++  UINT32                    Next;
++  UINT32                    FileCluster;
++  UINT32                    FileSize;
++  UINT32                    Chain[NV_MAX_CHAIN];
++  UINT32                    ChainLen;
++  UINT32                    ExpectedClusters;
++  UINT32                    Index;
++  UINT32                    Entry;
++  UINT32                    SectorInCluster;
++  UINT64                    PartitionStart;
++  UINT16                    AtaBase;
++  UINT16                    AtaAltBase;
++  UINT8                     AtaDrive;
++  BOOLEAN                   HavePartition;
++  BOOLEAN                   FoundAta;
++  BOOLEAN                   EndOfDir;
++
++  Dev->Info.FileInfo.RawState   = NV_RAW_STATE_UNSUPPORTED;
++  Dev->Info.FileInfo.RawSectors = 0;
++  NV_DBG ("NVF: discover\n");
++
++  Status = gBS->HandleProtocol (
++                  SimpleFileSystemHandle,
++                  &gEfiBlockIoProtocolGuid,
++                  (VOID **) &BlkIo
++                  );
++  if (EFI_ERROR (Status) || BlkIo == NULL) {
++    return;
++  }
++  if (!BlkIo->Media->MediaPresent || BlkIo->Media->ReadOnly) {
++    return;
++  }
++  if (BlkIo->Media->BlockSize != 512 || BlkIo->Media->LastBlock < 2) {
++    return;
++  }
++  NV_DBG ("NVF: blkio ok\n");
++
++  Status = NvReadBlocks (BlkIo, 0, 1, Vbr);
++  if (EFI_ERROR (Status) || Vbr[510] != 0x55 || Vbr[511] != 0xAA) {
++    return;
++  }
++
++  Bps      = *(UINT16 *) &Vbr[11];
++  Spc      = Vbr[13];
++  Rsvd     = *(UINT16 *) &Vbr[14];
++  NFats    = Vbr[16];
++  FatSz    = *(UINT32 *) &Vbr[36];
++  RootClus = *(UINT32 *) &Vbr[44];
++
++  if (Bps != 512 || Spc == 0 || (Spc & (Spc - 1)) != 0) {
++    return;
++  }
++  if (Rsvd == 0 || NFats == 0 || FatSz == 0 || RootClus < 2 || RootClus >= NV_FAT32_EOC) {
++    return;
++  }
++  if (CompareMem (&Vbr[82], "FAT32   ", 8) != 0) {
++    return;
++  }
++  NV_DBG ("NVF: vbr ok spc=");
++  NV_DBG_DEC (Spc);
++  NV_DBG (" rsvd=");
++  NV_DBG_DEC (Rsvd);
++  NV_DBG (" fatsz=");
++  NV_DBG_DEC (FatSz);
++  NV_DBG (" root=");
++  NV_DBG_DEC (RootClus);
++  NV_DBG ("\n");
++
++  ClusterBytes = (UINT32) Spc * 512;
++  DataStart    = (UINT32) Rsvd + (UINT32) NFats * FatSz;
++
++  //
++  // Scan the root directory for the literal 8.3 name the boot sector also
++  // looks for.  No long-file-name handling is needed or wanted.
++  //
++  FileCluster = 0;
++  FileSize    = 0;
++  Cluster     = RootClus;
++  ChainLen    = 0;
++  EndOfDir    = FALSE;
++  while (!EndOfDir && Cluster < NV_FAT32_EOC && ChainLen < 256) {
++    ChainLen++;
++    for (SectorInCluster = 0; SectorInCluster < Spc && !EndOfDir; SectorInCluster++) {
++      Status = NvReadBlocks (
++                 BlkIo,
++                 (UINT64) DataStart + (UINT64) (Cluster - 2) * Spc + SectorInCluster,
++                 1,
++                 Dir
++                 );
++      if (EFI_ERROR (Status)) {
++        return;
++      }
++      for (Entry = 0; Entry < 512; Entry += 32) {
++        if (Dir[Entry] == 0x00) {
++          EndOfDir = TRUE;
++          break;
++        }
++        if (Dir[Entry] == 0xE5 || Dir[Entry + 11] == 0x0F || (Dir[Entry + 11] & 0x08) != 0) {
++          continue;
++        }
++        if (CompareMem (&Dir[Entry], "EFIVAR  BIN", 11) != 0) {
++          continue;
++        }
++        FileCluster = ((UINT32) Dir[Entry + 20] << 16) |
++                      ((UINT32) Dir[Entry + 21] << 24) |
++                      ((UINT32) Dir[Entry + 26]) |
++                      ((UINT32) Dir[Entry + 27] << 8);
++        FileSize    = *(UINT32 *) &Dir[Entry + 28];
++      }
++    }
++    if (FileCluster != 0) {
++      break;
++    }
++    Status = NvFatNext (BlkIo, Rsvd, FatSz, Cluster, &Next);
++    if (EFI_ERROR (Status)) {
++      return;
++    }
++    Cluster = Next;
++  }
++
++  NV_DBG ("NVF: root scan file_cl=");
++  NV_DBG_DEC (FileCluster);
++  NV_DBG (" size=");
++  NV_DBG_DEC (FileSize);
++  NV_DBG ("\n");
++  //
++  // The store file must still be exactly Dev->Size bytes and its chain must
++  // be the expected number of *consecutive* clusters.  Otherwise a raw write
++  // could land on unrelated data and we refuse to support it.
++  //
++  if (FileCluster < 2 || FileSize != (UINT32) Dev->Size) {
++    return;
++  }
++  if ((Dev->Size % ClusterBytes) != 0) {
++    return;
++  }
++  ExpectedClusters = (UINT32) (Dev->Size / ClusterBytes);
++  if (ExpectedClusters == 0 || ExpectedClusters > NV_MAX_CHAIN) {
++    return;
++  }
++
++  ChainLen = 1;
++  Chain[0] = FileCluster;
++  Cluster  = FileCluster;
++  while (ChainLen < NV_MAX_CHAIN) {
++    Status = NvFatNext (BlkIo, Rsvd, FatSz, Cluster, &Next);
++    if (EFI_ERROR (Status)) {
++      return;
++    }
++    if (Next >= NV_FAT32_EOC) {
++      break;
++    }
++    Chain[ChainLen++] = Next;
++    Cluster           = Next;
++  }
++  if (ChainLen != ExpectedClusters) {
++    return;
++  }
++  for (Index = 1; Index < ChainLen; Index++) {
++    if (Chain[Index] != Chain[0] + Index) {
++      return;
++    }
++  }
++  NV_DBG ("NVF: chain ok n=");
++  NV_DBG_DEC (ChainLen);
++  NV_DBG (" first=");
++  NV_DBG_DEC (Chain[0]);
++  NV_DBG ("\n");
++
++  //
++  // Absolute LBA = partition start + volume-relative first sector.
++  //
++  DevicePath    = DevicePathFromHandle (SimpleFileSystemHandle);
++  HavePartition = FALSE;
++  PartitionStart = 0;
++  FoundAta      = FALSE;
++  AtaBase       = 0;
++  AtaAltBase    = 0;
++  AtaDrive      = 0;
++  if (DevicePath != NULL) {
++    for (Node = DevicePath; !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
++      if (DevicePathType (Node) == MEDIA_DEVICE_PATH &&
++          DevicePathSubType (Node) == MEDIA_HARDDRIVE_DP &&
++          DevicePathNodeLength (Node) >= sizeof (HARDDRIVE_DEVICE_PATH)) {
++        PartitionStart = ((HARDDRIVE_DEVICE_PATH *) Node)->PartitionStart;
++        HavePartition  = TRUE;
++      } else if (DevicePathType (Node) == MESSAGING_DEVICE_PATH &&
++                 DevicePathSubType (Node) == MSG_ATAPI_DP &&
++                 DevicePathNodeLength (Node) >= sizeof (ATAPI_DEVICE_PATH)) {
++        if (((ATAPI_DEVICE_PATH *) Node)->PrimarySecondary <= 1 &&
++            ((ATAPI_DEVICE_PATH *) Node)->SlaveMaster <= 1) {
++          if (((ATAPI_DEVICE_PATH *) Node)->PrimarySecondary == 0) {
++            AtaBase    = ATA_PRIMARY_BASE;
++            AtaAltBase = ATA_PRIMARY_ALT;
++          } else {
++            AtaBase    = ATA_SECONDARY_BASE;
++            AtaAltBase = ATA_SECONDARY_ALT;
++          }
++          AtaDrive = ((ATAPI_DEVICE_PATH *) Node)->SlaveMaster;
++          FoundAta = TRUE;
++        }
++      }
++    }
++  }
++  if (!HavePartition) {
++    //
++    // Fall back to the BPB hidden-sector count (a partitioned FAT32 volume
++    // normally has the partition start there anyway).
++    //
++    PartitionStart = *(UINT32 *) &Vbr[28];
++  }
++  NV_DBG ("NVF: dp part=");
++  NV_DBG_DEC (PartitionStart);
++  NV_DBG (" havepart=");
++  NV_DBG_DEC (HavePartition);
++  NV_DBG (" ata=");
++  NV_DBG_DEC (FoundAta);
++  NV_DBG (" base=");
++  NV_DBG_HEX (AtaBase, 4);
++  NV_DBG (" drv=");
++  NV_DBG_DEC (AtaDrive);
++  NV_DBG ("\n");
++  if (!FoundAta) {
++    return;
++  }
++
++  Dev->Info.FileInfo.RawLba     = PartitionStart + DataStart + (UINT64) (Chain[0] - 2) * Spc;
++  Dev->Info.FileInfo.RawSectors = (UINT32) (Dev->Size / 512);
++  Dev->Info.FileInfo.AtaBase    = AtaBase;
++  Dev->Info.FileInfo.AtaAltBase = AtaAltBase;
++  Dev->Info.FileInfo.AtaDrive   = AtaDrive;
++  Dev->Info.FileInfo.RawState   = NV_RAW_STATE_READY;
++
++  NV_DBG ("NVF: ready lba=");
++  NV_DBG_DEC (Dev->Info.FileInfo.RawLba);
++  NV_DBG (" sec=");
++  NV_DBG_DEC (Dev->Info.FileInfo.RawSectors);
++  NV_DBG ("\n");
++
++  DEBUG ((
++    EFI_D_ERROR,
++    "NvRuntimeFlush: store LBA 0x%lx/%d sectors on ATA %x:%x\n",
++    Dev->Info.FileInfo.RawLba,
++    Dev->Info.FileInfo.RawSectors,
++    (UINTN) AtaBase,
++    (UINTN) AtaDrive
++    ));
++}
++
++/**
++  Wait until the selected ATA device clears BSY.
++
++  @param[in]  Base    Command block base port.
++  @param[out] Status  Last status read (optional).
++
++  @retval EFI_SUCCESS      The device is not busy.
++  @retval EFI_DEVICE_ERROR No device behind those ports (status 0xFF).
++  @retval EFI_TIMEOUT      BSY never cleared.
++**/
++STATIC
++EFI_STATUS
++NvAtaWaitNotBusy (
++  IN  UINT16  Base,
++  OUT UINT8   *Status OPTIONAL
++  )
++{
++  UINT32  Index;
++  UINT8   Sr;
++
++  for (Index = 0; Index < ATA_POLL_LIMIT; Index++) {
++    Sr = IoRead8 ((UINTN) Base + ATA_REG_STATUS);
++    if (Sr == 0xFF) {
++      if (Status != NULL) {
++        *Status = Sr;
++      }
++      return EFI_DEVICE_ERROR;
++    }
++    if ((Sr & ATA_STATUS_BSY) == 0) {
++      if (Status != NULL) {
++        *Status = Sr;
++      }
++      return EFI_SUCCESS;
++    }
++  }
++  if (Status != NULL) {
++    *Status = IoRead8 ((UINTN) Base + ATA_REG_STATUS);
++  }
++  return EFI_TIMEOUT;
++}
++
++/**
++  Wait until the selected ATA device is ready to transfer a PIO sector.
++
++  @param[in]  Base    Command block base port.
++  @param[out] Status  Last status read (optional).
++
++  @retval EFI_SUCCESS      DRQ is set and no error is pending.
++  @retval EFI_DEVICE_ERROR The device reported an error, or no device.
++  @retval EFI_TIMEOUT      DRQ never appeared.
++**/
++STATIC
++EFI_STATUS
++NvAtaWaitDrq (
++  IN  UINT16  Base,
++  OUT UINT8   *Status OPTIONAL
++  )
++{
++  UINT32  Index;
++  UINT8   Sr;
++
++  for (Index = 0; Index < ATA_POLL_LIMIT; Index++) {
++    Sr = IoRead8 ((UINTN) Base + ATA_REG_STATUS);
++    if (Sr == 0xFF) {
++      if (Status != NULL) {
++        *Status = Sr;
++      }
++      return EFI_DEVICE_ERROR;
++    }
++    if ((Sr & ATA_STATUS_BSY) == 0) {
++      if ((Sr & (ATA_STATUS_ERR | ATA_STATUS_DF)) != 0) {
++        if (Status != NULL) {
++          *Status = Sr;
++        }
++        return EFI_DEVICE_ERROR;
++      }
++      if ((Sr & ATA_STATUS_DRQ) != 0) {
++        if (Status != NULL) {
++          *Status = Sr;
++        }
++        return EFI_SUCCESS;
++      }
++    }
++  }
++  if (Status != NULL) {
++    *Status = IoRead8 ((UINTN) Base + ATA_REG_STATUS);
++  }
++  return EFI_TIMEOUT;
++}
++
++/**
++  Four ATA status port reads, the standard 400 ns settle delay.
++**/
++STATIC
++VOID
++NvAtaDelay400 (
++  IN UINT16  Base,
++  IN UINT16  AltBase
++  )
++{
++  //
++  // Four reads of the alternate status register = the classic 400 ns delay.
++  // Never read the data register here: it would consume a data word.
++  //
++  (VOID) IoRead8 ((UINTN) Base + ATA_REG_STATUS);
++  (VOID) IoRead8 ((UINTN) AltBase);
++  (VOID) IoRead8 ((UINTN) AltBase);
++  (VOID) IoRead8 ((UINTN) AltBase);
++}
++
++/**
++  Select an ATA master/slave device on a channel.
++**/
++STATIC
++EFI_STATUS
++NvAtaSelect (
++  IN UINT16  Base,
++  IN UINT16  AltBase,
++  IN UINT8   Drive
++  )
++{
++  IoWrite8 (
++    (UINTN) Base + ATA_REG_DEVSEL,
++    (UINT8) (0xA0 | ((Drive != 0) ? 0x10 : 0x00))
++    );
++  NvAtaDelay400 (Base, AltBase);
++  return NvAtaWaitNotBusy (Base, NULL);
++}
++
++/**
++  Issue IDENTIFY DEVICE and return the 256-word identify block.
++
++  This is the safety gate for the raw write: if the legacy ports do not reach
++  the ATA device that owns the store (AHCI mode, native-mode IDE, no disk),
++  this fails and the flush is skipped instead of writing blind.
++**/
++STATIC
++EFI_STATUS
++NvAtaIdentify (
++  IN  UINT16  Base,
++  IN  UINT16  AltBase,
++  IN  UINT8   Drive,
++  OUT UINT16  *Identify
++  )
++{
++  UINT32  Index;
++  UINT8   Sr;
++
++  if (EFI_ERROR (NvAtaSelect (Base, AltBase, Drive))) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  IoWrite8 ((UINTN) Base + ATA_REG_SECCOUNT, 0);
++  IoWrite8 ((UINTN) Base + ATA_REG_LBA0, 0);
++  IoWrite8 ((UINTN) Base + ATA_REG_LBA1, 0);
++  IoWrite8 ((UINTN) Base + ATA_REG_LBA2, 0);
++  IoWrite8 ((UINTN) Base + ATA_REG_COMMAND, ATA_COMMAND_IDENTIFY);
++  NvAtaDelay400 (Base, AltBase);
++
++  if (EFI_ERROR (NvAtaWaitNotBusy (Base, &Sr))) {
++    return EFI_DEVICE_ERROR;
++  }
++  if (Sr == 0x00 || (Sr & (ATA_STATUS_ERR | ATA_STATUS_DF)) != 0) {
++    return EFI_DEVICE_ERROR;
++  }
++  if ((Sr & ATA_STATUS_DRQ) == 0) {
++    if (EFI_ERROR (NvAtaWaitDrq (Base, &Sr))) {
++      return EFI_DEVICE_ERROR;
++    }
++  }
++
++  for (Index = 0; Index < 256; Index++) {
++    Identify[Index] = IoRead16 ((UINTN) Base + ATA_REG_DATA);
++  }
++
++  if (EFI_ERROR (NvAtaWaitNotBusy (Base, NULL))) {
++    return EFI_DEVICE_ERROR;
++  }
++  return EFI_SUCCESS;
++}
++
++/**
++  Extract the addressable sector count from an IDENTIFY block.
++**/
++STATIC
++EFI_STATUS
++NvAtaGetCapacity (
++  IN  UINT16  *Identify,
++  OUT UINT64  *Capacity
++  )
++{
++  //
++  // Word 49 bit 9: LBA addressing supported.
++  //
++  if ((Identify[49] & 0x0200) == 0) {
++    return EFI_UNSUPPORTED;
++  }
++
++  if ((Identify[83] & 0x0400) != 0) {
++    *Capacity = ((UINT64) Identify[100]) |
++                ((UINT64) Identify[101] << 16) |
++                ((UINT64) Identify[102] << 32) |
++                ((UINT64) Identify[103] << 48);
++  } else {
++    *Capacity = ((UINT64) Identify[60]) | ((UINT64) Identify[61] << 16);
++  }
++
++  if (*Capacity == 0) {
++    return EFI_UNSUPPORTED;
++  }
++  return EFI_SUCCESS;
++}
++
++/**
++  Write Count 512-byte sectors at Lba with ATA PIO, one sector per command.
++
++  One command per sector keeps the state machine simple and the error
++  reporting exact; 32 sectors is 16 KiB, so the extra commands cost nothing.
++  A final FLUSH CACHE makes the data durable before the reset is issued.
++**/
++STATIC
++EFI_STATUS
++NvAtaWriteSectors (
++  IN UINT16  Base,
++  IN UINT16  AltBase,
++  IN UINT8   Drive,
++  IN UINT32  Lba,
++  IN UINT32  Count,
++  IN UINT8   *Buffer
++  )
++{
++  EFI_STATUS  Status;
++  UINT32      Sector;
++  UINT32      Word;
++  UINT8       Sr;
++
++  for (Sector = 0; Sector < Count; Sector++) {
++    if (EFI_ERROR (NvAtaSelect (Base, AltBase, Drive))) {
++      return EFI_DEVICE_ERROR;
++    }
++
++    IoWrite8 ((UINTN) Base + ATA_REG_SECCOUNT, 1);
++    IoWrite8 ((UINTN) Base + ATA_REG_LBA0, (UINT8) (Lba & 0xFF));
++    IoWrite8 ((UINTN) Base + ATA_REG_LBA1, (UINT8) ((Lba >> 8) & 0xFF));
++    IoWrite8 ((UINTN) Base + ATA_REG_LBA2, (UINT8) ((Lba >> 16) & 0xFF));
++    IoWrite8 (
++      (UINTN) Base + ATA_REG_DEVSEL,
++      (UINT8) (0xE0 | ((Drive != 0) ? 0x10 : 0x00) | ((Lba >> 24) & 0x0F))
++      );
++    NvAtaDelay400 (Base, AltBase);
++    IoWrite8 ((UINTN) Base + ATA_REG_COMMAND, ATA_COMMAND_WRITE_SECTORS);
++    NvAtaDelay400 (Base, AltBase);
++
++    if (EFI_ERROR (NvAtaWaitDrq (Base, &Sr))) {
++      return EFI_DEVICE_ERROR;
++    }
++
++    for (Word = 0; Word < 256; Word++) {
++      IoWrite16 (
++        (UINTN) Base + ATA_REG_DATA,
++        (UINT16) ((UINT16) Buffer[Word * 2] | ((UINT16) Buffer[Word * 2 + 1] << 8))
++        );
++    }
++
++    if (EFI_ERROR (NvAtaWaitNotBusy (Base, &Sr))) {
++      return EFI_DEVICE_ERROR;
++    }
++    if ((Sr & (ATA_STATUS_ERR | ATA_STATUS_DF)) != 0) {
++      return EFI_DEVICE_ERROR;
++    }
++
++    Lba++;
++    Buffer += 512;
++  }
++
++  //
++  // Best effort: make sure the drive's write cache is on the medium before
++  // the reset pulls the rug out.  Failure does not invalidate the write.
++  //
++  Status = NvAtaSelect (Base, AltBase, Drive);
++  if (!EFI_ERROR (Status)) {
++    IoWrite8 ((UINTN) Base + ATA_REG_COMMAND, ATA_COMMAND_FLUSH_CACHE);
++    NvAtaDelay400 (Base, AltBase);
++    (VOID) NvAtaWaitNotBusy (Base, NULL);
++  }
++
++  return EFI_SUCCESS;
++}
++
++/**
++  Write the whole RAM store to its preallocated LBA range.
++
++  Every step is bounded and every failure returns; nothing here can loop
++  forever or touch anything outside [RawLba, RawLba + RawSectors).
++**/
++STATIC
++EFI_STATUS
++NvRawWriteStore (
++  IN VS_DEV  *Dev
++  )
++{
++  EFI_STATUS              Status;
++  VARIABLE_STORE_HEADER   *StoreHeader;
++  UINT16                  Identify[256];
++  UINT64                  Capacity;
++  UINT64                  Lba;
++  UINT32                  Sectors;
++  UINT16                  Base;
++  UINT16                  AltBase;
++  UINT8                   Drive;
++
++  if (Dev == NULL || Dev->Info.FileInfo.RawState != NV_RAW_STATE_READY) {
++    return EFI_UNSUPPORTED;
++  }
++  if (VAR_DATA_PTR (Dev) == NULL || Dev->Size == 0) {
++    return EFI_NOT_READY;
++  }
++
++  Lba     = Dev->Info.FileInfo.RawLba;
++  Sectors = Dev->Info.FileInfo.RawSectors;
++  Base    = Dev->Info.FileInfo.AtaBase;
++  AltBase = Dev->Info.FileInfo.AtaAltBase;
++  Drive   = Dev->Info.FileInfo.AtaDrive;
++
++  if (Sectors == 0 || (UINT64) Sectors * 512 != (UINT64) Dev->Size) {
++    return EFI_UNSUPPORTED;
++  }
++  if (Lba > 0x0FFFFFFF) {
++    //
++    // The raw path uses 28-bit LBA: not reachable on a BIOS geometry anyway.
++    //
++    return EFI_UNSUPPORTED;
++  }
++
++  //
++  // Refuse to write something that is not a DUET variable store header.
++  //
++  StoreHeader = (VARIABLE_STORE_HEADER *) VAR_DATA_PTR (Dev);
++  if (CompareMem (&StoreHeader->Signature, &mStoreHeaderTemplate.Signature, sizeof (EFI_GUID)) != 0 ||
++      StoreHeader->Format != mStoreHeaderTemplate.Format ||
++      StoreHeader->State  != mStoreHeaderTemplate.State) {
++    return EFI_VOLUME_CORRUPTED;
++  }
++
++  Status = NvAtaIdentify (Base, AltBase, Drive, Identify);
++  if (EFI_ERROR (Status)) {
++    NV_DBG ("NVF: identify fail\n");
++    return Status;
++  }
++  NV_DBG ("NVF: identify ok\n");
++
++  Status = NvAtaGetCapacity (Identify, &Capacity);
++  if (EFI_ERROR (Status)) {
++    NV_DBG ("NVF: capacity fail\n");
++    return Status;
++  }
++  NV_DBG ("NVF: capacity=");
++  NV_DBG_DEC (Capacity);
++  NV_DBG ("\n");
++  if (Lba >= Capacity || (UINT64) Sectors > Capacity - Lba) {
++    NV_DBG ("NVF: lba outside capacity\n");
++    return EFI_UNSUPPORTED;
++  }
++
++  NV_DBG ("NVF: writing\n");
++  Status = NvAtaWriteSectors (
++             Base,
++             AltBase,
++             Drive,
++             (UINT32) Lba,
++             Sectors,
++             VAR_DATA_PTR (Dev)
++             );
++  NV_DBG ("NVF: write done status=");
++  NV_DBG_HEX ((UINT64) Status, 16);
++  NV_DBG ("\n");
++  return Status;
++}
++
++/**
++  Commit the NV store.
++
++  Boot services: rewrite the file through the FAT driver (the same path used
++  for every other variable change).  Runtime: raw ATA PIO to the fixed LBA
++  range.  If the store is not dirty there is nothing to do; calling this any
++  number of times is harmless.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++DuetNvFlush (
++  IN DUET_NV_FLUSH_PROTOCOL  *This
++  )
++{
++  EFI_STATUS  Status;
++  VS_DEV      *Dev;
++
++  NV_DBG ("NVF: flush called rt=");
++  NV_DBG_DEC (EfiAtRuntime ());
++  NV_DBG ("\n");
++
++  if (mGlobal == NULL || mGlobal->VariableStore[NonVolatile] == NULL) {
++    NV_DBG ("NVF: flush no global\n");
++    return EFI_NOT_READY;
++  }
++
++  Dev = DEV_FROM_THIS (mGlobal->VariableStore[NonVolatile]);
++  if (Dev->Signature != VS_DEV_SIGNATURE) {
++    NV_DBG ("NVF: flush bad sig\n");
++    return EFI_NOT_READY;
++  }
++
++  NV_DBG ("NVF: flush dirty=");
++  NV_DBG_DEC (Dev->Dirty);
++  NV_DBG (" raw=");
++  NV_DBG_DEC (Dev->Info.FileInfo.RawState);
++  NV_DBG (" lba=");
++  NV_DBG_DEC (Dev->Info.FileInfo.RawLba);
++  NV_DBG (" sec=");
++  NV_DBG_DEC (Dev->Info.FileInfo.RawSectors);
++  NV_DBG ("\n");
++
++  if (!EfiAtRuntime ()) {
++    //
++    // ResetSystem() called during boot services (BDS, capsule update, ...):
++    // the FAT driver is still there, so use the normal write-through path.
++    //
++    return FileFlushStore (&Dev->VarStore);
++  }
++
++  if (!Dev->Dirty) {
++    return EFI_SUCCESS;
++  }
++
++  Status = NvRawWriteStore (Dev);
++  NV_DBG ("NVF: raw write status=");
++  NV_DBG_HEX ((UINT64) Status, 16);
++  NV_DBG ("\n");
++  if (!EFI_ERROR (Status)) {
++    Dev->Dirty = FALSE;
++  }
++  return Status;
++}
++
++/**
++  Convert the protocol pointer and the embedded Flush pointer for virtual
++  mode.  The protocol itself lives in EfiRuntimeServicesData.
++**/
++STATIC
++VOID
++EFIAPI
++NvFlushVirtualAddressChange (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  if (mNvFlushProtocol == NULL) {
++    return;
++  }
++
++  EfiConvertPointer (0, (VOID **) &mNvFlushProtocol);
++  EfiConvertPointer (0, (VOID **) &mNvFlushProtocol->Flush);
++}
++
++/**
++  Publish the DUET NV flush protocol.  Called once from
++  VariableServiceInitialize(), after the variable services are installed.
++**/
++EFI_STATUS
++DuetNvFlushInstall (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  Handle;
++
++  Status = gBS->AllocatePool (
++                  EfiRuntimeServicesData,
++                  sizeof (DUET_NV_FLUSH_PROTOCOL),
++                  (VOID **) &mNvFlushProtocol
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  ZeroMem (mNvFlushProtocol, sizeof (DUET_NV_FLUSH_PROTOCOL));
++  mNvFlushProtocol->Version = DUET_NV_FLUSH_PROTOCOL_VERSION;
++  mNvFlushProtocol->Flush   = DuetNvFlush;
++
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_NOTIFY,
++                  NvFlushVirtualAddressChange,
++                  NULL,
++                  &gEfiEventVirtualAddressChangeGuid,
++                  &mNvFlushVirtualEvent
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Handle = NULL;
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &Handle,
++                  &gDuetNvFlushProtocolGuid,
++                  mNvFlushProtocol,
++                  NULL
++                  );
++  NV_DBG ("NVF: protocol install status=");
++  NV_DBG_HEX ((UINT64) Status, 16);
++  NV_DBG ("\n");
++  return Status;
++}
+diff --git a/DuetPkg/FSVariable/VariableStorage.h b/DuetPkg/FSVariable/VariableStorage.h
+index 48cbd5d8056a4376ea4d264ecc8bb15b52fca34c..020340075415565d522a7abacb12f6936b026444 100644
+--- a/DuetPkg/FSVariable/VariableStorage.h
++++ b/DuetPkg/FSVariable/VariableStorage.h
+@@ -68,6 +68,16 @@ EFI_STATUS
+   IN VOID               *Buffer
+   );
+ 
++//
++// Push the whole NV store to its backing file.  Only legal while boot
++// services are alive; called from the ExitBootServices notify.
++//
++EFI_STATUS
++EFIAPI
++FileFlushStore (
++  IN VARIABLE_STORAGE   *This
++  );
++
+ struct _VARIABLE_STORAGE {
+ 
+   //
+@@ -83,8 +93,29 @@ typedef struct _VS_FILE_INFO {
+   EFI_DEVICE_PATH_PROTOCOL  *DevicePath;    // device having storage file
+   UINT32                    VolumeId;
+   CHAR16                    FilePath[256];
++
++  //
++  // Raw runtime write-back information.  Discovered once at boot, while the
++  // block I/O protocol can still be used to parse the volume's FAT, and then
++  // used by the ResetSystem() path after ExitBootServices().  It describes
++  // exactly the store file's preallocated contiguous cluster range.
++  //
++  UINT64                    RawLba;         // absolute disk LBA of first sector
++  UINT32                    RawSectors;     // number of 512-byte sectors
++  UINT16                    AtaBase;        // legacy IDE command block base
++  UINT16                    AtaAltBase;     // legacy IDE control/status base
++  UINT8                     AtaDrive;       // 0 = master, 1 = slave
++  UINT8                     RawState;       // NV_RAW_STATE_*
++  UINT16                    Reserved;
+ } VS_FILE_INFO;
+ 
++//
++// State of the raw runtime write-back path for the NV store.
++//
++#define NV_RAW_STATE_UNKNOWN      0
++#define NV_RAW_STATE_READY        1
++#define NV_RAW_STATE_UNSUPPORTED  2
++
+ typedef struct _VS_MEM_INFO {
+   UINT8                     *MemData;
+ } VS_MEM_INFO;
+@@ -93,6 +124,13 @@ typedef struct _VS_DEV {
+   UINT32             Signature;
+   VARIABLE_STORAGE   VarStore;
+   UINTN              Size;
++  //
++  // TRUE while the RAM copy holds changes that have not reached the file
++  // yet.  Cleared by every successful write-through, and retried once at
++  // ExitBootServices (the last moment the FAT driver is still callable).
++  //
++  BOOLEAN            Dirty;
++  UINT8              Reserved[3];
+   
+   union {
+     //
+@@ -114,5 +152,25 @@ typedef struct _VS_DEV {
+ #define VAR_FILE_VOLUMEID(a)    ((a)->Info.FileInfo.VolumeId)
+ #define VAR_FILE_FILEPATH(a)    ((a)->Info.FileInfo.FilePath)
+ 
++//
++// Install the DUET NV flush protocol (see Include/Protocol/DuetNvFlush.h).
++// Called once from VariableServiceInitialize().
++//
++EFI_STATUS
++DuetNvFlushInstall (
++  VOID
++  );
++
++//
++// Learn the on-disk location of EFIVAR.BIN and whether it can be rewritten
++// with the raw ATA PIO path at runtime.  Called with the simple file system
++// handle, i.e. while the block I/O protocol is still callable.  Never fails
++// the caller: on any problem the store simply stays "not runtime flushable".
++//
++VOID
++DuetNvFlushDiscoverStore (
++  IN EFI_HANDLE  SimpleFileSystemHandle,
++  IN VS_DEV      *Dev
++  );
+ 
+ #endif
+diff --git a/DuetPkg/Include/FlashLayout.h b/DuetPkg/Include/FlashLayout.h
+index 777adea93626a6b710a3b0323d4bc0ee42a97497..b63acc9854f3481781c41f5c615ddeab0bc008ea 100644
+--- a/DuetPkg/Include/FlashLayout.h
++++ b/DuetPkg/Include/FlashLayout.h
+@@ -40,5 +40,19 @@ Abstract:
+ #define NV_FTW_FVB_SIZE             ((NV_FTW_WORKING_SIZE + NV_FTW_SPARE_SIZE + EFI_RUNTIME_UPDATABLE_FV_HEADER_LENGTH + FV_BLOCK_MASK) & ~FV_BLOCK_MASK)
+ #define NV_FTW_FVB_BLOCK_NUM        (NV_FTW_FVB_SIZE / FV_BLOCK_SIZE)
+ 
+-#define NV_STORAGE_FILE_PATH        L".\\Efivar.bin"
++//
++// Backing file for the NV variable store, on the FAT volume DUET boots from.
++//
++// DUET's boot sector (bs32.com) locates this file by its literal 8.3 root
++// directory name "EFIVAR  BIN" and reads exactly NV_STORAGE_SIZE bytes of it
++// into the staging area at 0x15000 before DxeIpl builds the variable FV.
++// It therefore MUST stay in the root directory, MUST keep the 8.3 name
++// EFIVAR.BIN, and MUST be exactly NV_STORAGE_SIZE bytes.
++//
++// (Upstream used a relative path ".\\Efivar.bin" here; the FAT driver happens
++// to resolve that to the same root entry, but an absolute path is what the
++// UEFI file protocol actually specifies.)
++//
++#define NV_STORAGE_FILE_PATH        L"\\EFIVAR.BIN"
++
+ #endif // _EFI_FLASH_LAYOUT
+diff --git a/DuetPkg/Include/Protocol/DuetNvFlush.h b/DuetPkg/Include/Protocol/DuetNvFlush.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..52061b487b2427a774355d60e87770fbcbcaee82
+--- /dev/null
++++ b/DuetPkg/Include/Protocol/DuetNvFlush.h
+@@ -0,0 +1,81 @@
++/** @file
++  DUET-specific protocol used to commit the NV variable store at reset time.
++
++  DUET has no flash and no SMM: \EFIVAR.BIN on the boot volume *is* the NV
++  memory.  FSVariable keeps the authoritative copy in RAM and writes it back
++  through the FAT driver while boot services are alive.  After
++  ExitBootServices() the FAT driver is gone, so this protocol gives another
++  runtime driver (AcpiResetDxe) a runtime-safe way to ask the variable driver
++  to push the RAM copy to the preallocated cluster range before it resets the
++  machine.
++
++  The interface is a single call: Flush().  It returns quickly and never
++  blocks the reset for long; the caller must reset even when the call fails.
++
++  Copyright (c) 2026, Sse42Hv project. All rights reserved.<BR>
++  This program and the accompanying materials
++  are licensed and made available under the terms and conditions of the BSD License
++  which accompanies this distribution.  The full text of the license may be found at
++  http://opensource.org/licenses/bsd-license.php
++
++  THE PROGRAM IS DISTRIBUTED UNDER THE BSD LICENSE ON AN "AS IS" BASIS,
++  WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
++
++**/
++
++#ifndef __DUET_NV_FLUSH_PROTOCOL_H__
++#define __DUET_NV_FLUSH_PROTOCOL_H__
++
++#include <Uefi.h>
++
++///
++/// Global ID for the DUET NV flush protocol.
++///
++#define DUET_NV_FLUSH_PROTOCOL_GUID \
++  { 0x9D2C5A41, 0x7E3B, 0x4F60, { 0xB2, 0x1A, 0x6C, 0x44, 0x8E, 0x91, 0x0D, 0x77 } }
++
++#define DUET_NV_FLUSH_PROTOCOL_VERSION  0x00010000
++
++typedef struct _DUET_NV_FLUSH_PROTOCOL DUET_NV_FLUSH_PROTOCOL;
++
++/**
++  Commit the NV variable store to its backing storage.
++
++  While boot services are available this simply rewrites EFIVAR.BIN through
++  the FAT driver (used when ResetSystem() is called before
++  ExitBootServices()).  At runtime it writes the whole 16 KiB store directly
++  to the store file's preallocated 4-cluster range using the raw ATA PIO path;
++  that path is only published when the boot volume was found on a
++  legacy/compatibility-mode IDE channel.  On any other storage (AHCI, SCSI,
++  USB) the call is a clean no-op; it never faults and never touches FAT
++  metadata.
++
++  @param[in]  This    The protocol instance.
++
++  @retval EFI_SUCCESS       The store was already clean, or was committed.
++  @retval EFI_NOT_READY     The variable driver is not initialized yet.
++  @retval EFI_UNSUPPORTED   Runtime write-back is not available on this media.
++  @retval EFI_DEVICE_ERROR  The raw write was attempted and failed.
++  @retval EFI_VOLUME_CORRUPTED  The RAM store failed the sanity check.
++
++**/
++typedef
++EFI_STATUS
++(EFIAPI *DUET_NV_FLUSH) (
++  IN DUET_NV_FLUSH_PROTOCOL   *This
++  );
++
++struct _DUET_NV_FLUSH_PROTOCOL {
++  ///
++  /// Protocol version, DUET_NV_FLUSH_PROTOCOL_VERSION.
++  ///
++  UINT32                Version;
++  ///
++  /// Commit the NV store.  Idempotent; safe at boot services and at runtime.
++  ///
++  DUET_NV_FLUSH         Flush;
++};
++
++extern EFI_GUID gDuetNvFlushProtocolGuid;
++
++#endif

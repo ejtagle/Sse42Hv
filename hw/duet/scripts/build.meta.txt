@@ -1,0 +1,15 @@
+RC=1 ELAPSED=21.6s
+RC=1 ELAPSED=12.9s
+RC=1 ELAPSED=17.4s
+RC=1 ELAPSED=17.5s
+RC=1 ELAPSED=15.6s
+RC=1 ELAPSED=11.3s
+RC=1 ELAPSED=104.2s
+# --- DUET runtime NV flush at ResetSystem() (2026-12-05) ---
+BUILD modules+FV: RC=1(known GenFds)/0 total 20.9s
+BUILD image: RC=0 8.7s -> FA93659888AE7E25AB874085E48A996D0EDC4A334ECAE4029B2C387FCFA59E47
+BOCHS rtG1 (delivered layout LBA 6610, 2 cold resets + 3 boots): wall=150.5s stop=budget exit=1
+BOCHS rtG2 (separate power cycle, same image):                  wall=70.3s  stop=budget exit=1
+BOCHS duetfinal (ordinary boot probe): wall=200.4s stop=budget exit=1
+VERIFY image: RC=0 ALL STRUCTURAL CHECKS + FILE HASHES OK
+
