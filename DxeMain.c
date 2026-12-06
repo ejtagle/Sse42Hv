@@ -235,16 +235,37 @@ Sse42HvAcpiScanAndPatch (
   );
 
 //
-// v42 (audit A): S3 arming is split into three phases so that no boot service
-// runs inside the root-mode window (RaiseTPL(TPL_HIGH_LEVEL) .. VMLAUNCH):
-//   S3ResumePrepare - before the window: PCD gates, LocateProtocol, allocs.
-//   S3ResumeArm     - inside the window: VMX instructions only (park VMCS).
-//   S3ResumeFinish  - after VMLAUNCH, guest mode: boot-script dispatch write.
+// v42 (audit A) / v0.57 (EBS deferral) - S3 arming phases, chosen so that no
+// boot service runs inside the VMX root-mode window
+// (RaiseTPL(TPL_HIGH_LEVEL) .. VMLAUNCH):
+//   S3ResumePrepare          - driver entry: PCD gates, LocateProtocol, allocs.
+//   S3ResumeRegisterDispatch - driver entry: PI boot-script Write (allocates,
+//                              impossible after ExitBootServices).
+//   S3ResumeArm              - inside the launch window: VMX instructions only
+//                              (park VMCS build); publishes the legacy armed
+//                              state.
+//   S3ResumeFinish           - after VMLAUNCH and RestoreTPL: publishes the PI
+//                              armed state (no boot services).
 //
 EFI_STATUS
 S3ResumePrepare (
   IN EFI_MP_SERVICES_PROTOCOL  *MpServices,
   IN UINTN                      NumCpus
+  );
+
+VOID
+S3ResumeRegisterDispatch (
+  VOID
+  );
+
+BOOLEAN
+S3ResumePlanEnabled (
+  VOID
+  );
+
+BOOLEAN
+S3ResumeWillBeArmed (
+  VOID
   );
 
 VOID
@@ -1944,19 +1965,47 @@ GuestModeSelfTest (
 }
 
 //
-// ExitBootServices notification.  Everything the VM-exit path needs
-// lives in the EfiReservedMemory host block, and serial logging is raw
-// port I/O, so nothing has to be done here - we just record the
-// transition (in both image instances) so no future teardown path
-// touches gBS after the OS owns the machine.
+// OS handoff: the hypervisor engages at ExitBootServices (v0.57 deferral).
 //
-// There is no deferred-VMXON path any more.  It existed because CloverEFI's
-// BiosVideo.efi / BiosBlockIO.efi drop to 16-bit Real Mode for BIOS calls and
-// Wolfdale has no Unrestricted Guest, so VMX non-root used to be unable to run
-// them - the launch had to wait for ExitBootServices.  With
-// SSE42HV_VM86_REALMODE_THUNKS those thunks run as VM86 guests, so VMX is armed
-// at driver entry on every firmware and this callback only records the
-// transition.
+// WHY THE LAUNCH IS DEFERRED
+// --------------------------
+// UEFI boot-time code runs real-mode BIOS thunks: CloverEFI's BiosVideo/
+// BiosBlockIO and DUET's CSM block driver both clear CR0.PE, far-jump to a
+// 16-bit stub and INT 10h/13h.  A guest cannot run with CR0.PE=0 on a CPU
+// without Unrestricted Guest, so once VMLAUNCH has happened those thunks must
+// be turned into VM86 guests - and the VM86 conversion can only model the
+// thunk shapes it was written for.  DUET's MdePkg AsmThunk16 runs its 16-bit
+// transition code through a flat, base-0 code descriptor with a 32-bit EIP
+// inside the below-1MB real-mode buffer (CS base 0, EIP > 0xFFFF), which the
+// VM86 entry cannot represent (VM86 CS base is selector<<4 and EIP is 16-bit);
+// the first INT 13h after VMLAUNCH therefore dies on the transition.  The
+// ordering fix is not to teach VM86 every firmware thunk flavour: keep the
+// firmware in VMX ROOT until it has finished all of its I/O, and launch when
+// the OS takes the machine.
+//
+// The trigger is the OS loader's ExitBootServices call.  The standard
+// ExitBootServices *notification* is registered as well, but it alone is not
+// enough: EDK2 queues the notification at TPL_CALLBACK and dispatches it only
+// when the TPL unwinds below that level.  An OS loader calling EBS at
+// TPL_APPLICATION gets the dispatch for free (CoreReleaseEventLock restores
+// TPL_APPLICATION), but the Bochs Linux harness boots the kernel from a
+// TPL_NOTIFY timer and never unwinds, so the notification is queued and never
+// run - the exact reason commit 722dada had to move the arm to ReadyToBoot.
+// ReadyToBoot is not an alternative either: firmware signals it immediately
+// BEFORE the boot option is started (MdeModulePkg UefiBootManagerLib BmBoot.c,
+// EfiSignalEventReadyToBoot), i.e. before bootmgfw is even loaded and before
+// its 2.7 MB of INT 13h reads.  So the driver installs a thin wrapper in
+// gBS->ExitBootServices: it runs the deferred launch first (all boot-time I/O
+// is already done, boot services are still fully usable) and then calls the
+// firmware's own ExitBootServices.  This is deterministic on every firmware
+// and on every loader, and it is still exactly "at ExitBootServices".
+//
+// Everything that needs boot services (allocations, protocol lookups, the PI
+// S3 boot-script Write, the map hook) still runs at driver entry; the deferred
+// launch is VMX instructions, the VMLAUNCH, and the publication of the S3
+// armed state.  The AP bring-up stays at driver entry: it never depended on
+// the BSP being launched (the BSP's VmxInitialize already ran after it), and
+// an AP park does not need the BSP in VMX root.
 //
 // C4 (v0.25.9): this driver deliberately does NOT register a
 // gEfiEventVirtualAddressChangeGuid callback.  The OS calls
@@ -2215,18 +2264,35 @@ ApSelfStartEntry (
   IN OUT VOID  *Buffer
   );
 
+//
+// Deferred launch state (v0.57).  The entry point arms everything that needs
+// boot services and then RETURNS; the BSP is launched from the OS loader's
+// ExitBootServices call.  These globals are the one-shot state shared by the
+// gBS wrapper, the standard ExitBootServices notification and the entry.
+//
+STATIC EFI_EXIT_BOOT_SERVICES  mOriginalExitBootServices   = NULL;
+STATIC BOOLEAN                 mDeferredLaunchAttempted    = FALSE;
+STATIC BOOLEAN                 mDeferredLaunchSucceeded    = FALSE;
+STATIC BOOLEAN                 mExitBsBookkeepingDone      = FALSE;
+STATIC UINTN                   mLaunchNumCpus              = 0;
+STATIC UINTN                   mLaunchNumFwCpus            = 0;
+
+STATIC
+EFI_STATUS
+Sse42HvDeferredLaunch (
+  IN BOOLEAN  BootServicesIntact
+  );
+
 STATIC
 VOID
-EFIAPI
-Sse42HvExitBootServicesCallback (
-  IN EFI_EVENT  Event,
-  IN VOID       *Context
+Sse42HvExitBootServicesBookkeeping (
+  VOID
   )
 {
-  // v13: an unconditional trace so a queued-but-never-dispatched EBS event is
-  // visible.  EDK2 queues ExitBootServices notifications and dispatches them
-  // only on TPL unwind, so this line NOT appearing is itself the diagnosis.
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] ExitBootServices callback FIRED\n"));
+  if (mExitBsBookkeepingDone) {
+    return;
+  }
+  mExitBsBookkeepingDone = TRUE;
 
   //
   // Exit accounting at the handoff: the guest has just told us it is done with
@@ -2237,44 +2303,101 @@ Sse42HvExitBootServicesCallback (
 
   //
   // OS handoff: same x2APIC-only platform claim as the ReadyToBoot callback
-  // (idempotent).  Production loaders that dispatch ExitBootServices get it
-  // here; the Bochs harness never dispatches it and relies on ReadyToBoot.
+  // (idempotent).  Safe after ExitBootServices: MSR/CPUID only.
   //
   ApicLockX2ApicPlatform ();
 
-  //
-  // Idempotency guard.  winload (and other UEFI OS loaders) can re-fire
-  // ExitBootServices if the memory-map key changed between the loader's
-  // GetMemoryMap call and its ExitBootServices call - typically because
-  // *we* (or some other DXE driver) allocated memory inside the first
-  // callback invocation, changing the key.  Without this guard, the
-  // second invocation would re-run VmxInitialize (re-allocating every
-  // VMXON region / VMCS / bitmap - a leak AND a second gBS allocator
-  // call inside an ExitBootServices callback, which is undefined
-  // behaviour), re-StartupAllAPs (which would INIT-SIPI already-running
-  // APs), and re-issue AsmVmxLaunchTrampoline (which would VMRESUME
-  // from the wrong state).
-  //
-  // The first time through, after VMLAUNCH succeeds, we set the flag
-  // and return; any subsequent invocation short-circuits here.  This
-  // is the primary defense against the winload retry storm.  The
-  // VmxInitializeForCpu idempotency (see Vmx.c) is the secondary
-  // defense in case something else ever calls it twice.
-  //
-  static BOOLEAN  mExitBsVmxArmed = FALSE;
-  if (mExitBsVmxArmed) {
-    DEBUG ((DEBUG_INFO,
-            "[Sse42Hv] ExitBootServices: re-fired (winload retry?) - VMX "
-            "already armed, short-circuit\n"));
-    return;
-  }
-
-
   VmxHostNotifyExitBootServices ();
-  mExitBsVmxArmed = TRUE;
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ExitBootServices: host state is in reserved memory - "
           "VM-exits remain fully operational\n"));
+}
+
+/**
+  gBS->ExitBootServices wrapper (v0.57).
+
+  The OS loader's final boot-service call is the one deterministic point at
+  which every boot-time real-mode BIOS thunk is behind us and boot services
+  are still fully usable.  Run the deferred launch first, then hand the call
+  to the firmware's own ExitBootServices.
+
+  Re-entrancy: winload (and other loaders) re-fire ExitBootServices when the
+  memory-map key changed between GetMemoryMap and the call.  The launch is
+  one-shot (mDeferredLaunchAttempted); a retry only re-enters the firmware
+  implementation, exactly as it would without this wrapper.
+**/
+STATIC
+EFI_STATUS
+EFIAPI
+Sse42HvExitBootServicesHook (
+  IN EFI_HANDLE  ImageHandle,
+  IN UINTN       MapKey
+  )
+{
+  EFI_STATUS  Status;
+
+  if (!mDeferredLaunchAttempted) {
+    Status = Sse42HvDeferredLaunch (TRUE);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] ExitBootServices: deferred launch FAILED: %r - the "
+              "OS will boot on bare metal\n", Status));
+    }
+  }
+
+  if (mOriginalExitBootServices == NULL) {
+    //
+    // Cannot happen on the install path (the pointer is saved before the hook
+    // is published); fail closed rather than silently skipping the real EBS.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] ExitBootServices: original service pointer is NULL - "
+            "refusing the call\n"));
+    return EFI_DEVICE_ERROR;
+  }
+
+  Status = mOriginalExitBootServices (ImageHandle, MapKey);
+  if (!EFI_ERROR (Status)) {
+    Sse42HvExitBootServicesBookkeeping ();
+  }
+  return Status;
+}
+
+//
+// Standard ExitBootServices notification.  On firmware that dispatches it
+// synchronously (an OS loader calling EBS at TPL_APPLICATION - CoreReleaseEventLock
+// restores TPL_APPLICATION and CoreRestoreTpl then runs the queued notify),
+// this is the point where the driver records the handoff.  The launch itself
+// has already been done by the hook above; if the hook was never installed
+// this callback is the fallback trigger.  It is idempotent.
+//
+STATIC
+VOID
+EFIAPI
+Sse42HvExitBootServicesCallback (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_STATUS  Status;
+
+  // v13: an unconditional trace so a queued-but-never-dispatched EBS event is
+  // visible.  EDK2 queues ExitBootServices notifications and dispatches them
+  // only on TPL unwind, so this line NOT appearing is itself the diagnosis.
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] ExitBootServices callback FIRED (launched=%u)\n",
+          (UINT64)(mDeferredLaunchAttempted ? 1 : 0)));
+
+  if (!mDeferredLaunchAttempted && (mOriginalExitBootServices == NULL)) {
+    Status = Sse42HvDeferredLaunch (FALSE);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] ExitBootServices: deferred launch FAILED: %r - the "
+              "OS will boot on bare metal\n", Status));
+    }
+  }
+
+  Sse42HvExitBootServicesBookkeeping ();
 }
 
 //
@@ -2620,7 +2743,23 @@ Sse42HvReadyToBootCallback (
   //
   S3WakeChainPrepare ();
   Sse42HvAcpiLateUpdate ();
-  Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
+  //
+  // v0.57 deferral: when an S3 arm plan is pending, S3Armed is NOT final at
+  // ReadyToBoot - the launch (and S3ResumeArm, which publishes it on the
+  // legacy path) only runs at ExitBootServices.  Applying the disarmed policy
+  // here would rename \_S3 out of a build that is about to arm and the rigs'
+  // S3 cycle would never trigger.  The launch path applies the policy from the
+  // final state instead; with no plan (the normal, S3-disabled profile) this
+  // stays exactly the v0.18.0 behaviour.
+  //
+  if (!S3ResumePlanEnabled ()) {
+    Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] ReadyToBoot: S3 arm plan is pending - the ACPI S3 "
+            "policy is applied from the final armed state at ExitBootServices "
+            "(\\_S3 is NOT renamed here)\n"));
+  }
   //
   // V34 (audit 2.6): say LOUDLY, at the last moment before the OS reads ACPI,
   // which S3 contract the guest is getting.  "S3 was refused" is only safe if
@@ -2653,7 +2792,8 @@ Sse42HvReadyToBootCallback (
   //   * post-launch (ordinary firmware): there is nothing left to refuse, so
   //     fail closed - halting is the only state that cannot resume bare metal.
   //
-  if (!gVmxContext[0].S3Armed && !Sse42HvAcpiSleepStateTrusted ()) {
+  if (!S3ResumePlanEnabled () &&
+      !gVmxContext[0].S3Armed && !Sse42HvAcpiSleepStateTrusted ()) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] FAIL-CLOSED: the ACPI sleep state is NOT TRUSTED "
             "(no FADT/DSDT/PM1a port) and S3 is disarmed - cannot guarantee "
@@ -2682,10 +2822,16 @@ Sse42HvReadyToBootCallback (
   //
   // v48 (audit M-03 / F-06): production copy-sync check.  It is one bounded
   // CompareMem pass over ~20 fields per present CPU and it runs in every build.
-  // When this callback precedes relocation it is a no-op; the post-launch site
-  // in the entry point runs it for the Bochs boot-option ordering.
   //
-  if (!mCopySyncRan &&
+  // v0.57: with the launch deferred, the authoritative run is in
+  // Sse42HvDeferredLaunch AFTER VmxInitialize/S3ResumeArm - those are what
+  // publish the BSP slot and the S3 fields.  Running it here first (RTB fires
+  // before the launch on ordinary firmware) would compare pre-publish state and
+  // set the one-shot flag before the publishes, hiding a real drift.  So this
+  // site only handles firmware where the launch already happened.
+  //
+  if (mDeferredLaunchAttempted &&
+      !mCopySyncRan &&
       (VmxHostCopyOf ((VOID *)gVmxContext) != (VOID *)gVmxContext)) {
     UINTN  Drift = VmxHostCheckCopySync ();
 
@@ -2704,7 +2850,7 @@ Sse42HvReadyToBootCallback (
     }
   }
 #if SSE42HV_DEBUG_CHECKS
-  if (!mDebugChecksRan) {
+  if (mDeferredLaunchAttempted && !mDebugChecksRan) {
     VmxRipProgressSummary ();
     mDebugChecksRan = TRUE;
   }
@@ -3313,7 +3459,6 @@ Sse42HvDxeEntry (
   UINTN                     SelfStartedCpus = 0;
   EFI_EVENT                 ExitBtEvent;
   EFI_EVENT                 ReadyToBootEvent;
-  EFI_TPL                   OldTpl;
 
   //
   // HARDWARE PROFILE, FIRST INSTRUCTION OF THE DRIVER: before the CPU gate,
@@ -4224,24 +4369,12 @@ Sse42HvDxeEntry (
   }
 
   //
-  // Hardware-profile milestone: how many of the CPUs the guest will be told
-  // about actually reached VMX non-root.  Counted from the same Present flags
-  // the MADT/MP publication uses, so the screen cannot disagree with the
-  // guest's view.
+  // v0.57: the hardware-profile "VMX up on N of M CPU(s)" milestone is emitted
+  // by Sse42HvDeferredLaunch, not here.  At entry only the APs are in VMX
+  // non-root; the BSP's VmxInitialize (and therefore the true CPU count) only
+  // happens at ExitBootServices.  Printing the count here would claim a BSP
+  // state that does not exist yet.
   //
-  {
-    UINTN  Virtualized = 0;
-    UINTN  Cpu;
-
-    for (Cpu = 0; Cpu < NumCpus; Cpu++) {
-      if (gVmxContext[Cpu].Present) {
-        Virtualized++;
-      }
-    }
-
-    Sse42HvHwConsole (L"Sse42Hv: VMX up on %lu of %lu CPU(s)\r\n",
-                      (UINT64)Virtualized, (UINT64)NumCpus);
-  }
 
   //
   // x2APIC-ONLY PLATFORM PROFILE (PcdSse42HvForceX2ApicPlatform).  When the
@@ -4332,14 +4465,6 @@ Sse42HvDxeEntry (
   }
 
   //
-  // Apply the S3 ACPI policy NOW (the armed state is final at this
-  // point) as well as at ReadyToBoot: when this driver IS the boot
-  // option (the Bochs test deployment), the ReadyToBoot event fires
-  // BEFORE our entry point, so the entry-time application is the one
-  // that counts; on a real firmware-volume deployment both run, and
-  // the policy is idempotent.
-  //
-  //
   // S3 wake chain: cache the FACS now as well.  On the CloverEFI/legacy
   // deployment the ReadyToBoot notification never fires (the platform takes the
   // machine over from BDS's timer path), so an entry-time cache is the only
@@ -4350,17 +4475,28 @@ Sse42HvDxeEntry (
   S3WakeChainPrepare ();
 
   //
+  // v0.57: the PI boot-script dispatch Write is a firmware call that may
+  // allocate, and by ExitBootServices the memory map is already terminated, so
+  // it is registered HERE, at driver entry.  The park VMCS build (S3ResumeArm)
+  // and the armed-state publication (S3ResumeFinish) run later, in and after
+  // the launch window; see S3Resume.c.  The S3 ACPI policy is applied from the
+  // FINAL armed state by Sse42HvDeferredLaunch, after the launch (applying it
+  // here would disarm a build that is about to arm).
+  //
+  S3ResumeRegisterDispatch ();
+
+  //
   // Register the ExitBootServices notification.  The exit path never
   // calls boot services, but the callback records the transition in
   // both image instances so no future teardown path touches gBS after
   // the OS owns the machine.
   //
-  // v49 (audit 3.17b): there is no deferred launch here any more.  Since the
-  // VM86 real-mode thunks made entry-time VMXON universal, the callback only
-  // does EBS bookkeeping (exit summary, x2APIC lock publication, the "boot
-  // services are gone" flag, CLOVER boot-services repair arming).  Launching
-  // from an ExitBootServices notification would also be wrong on the Clover
-  // path for the reason documented at the callback body.
+  // v0.57: the launch itself is driven by the gBS->ExitBootServices wrapper
+  // installed below, not by this notification: EDK2 queues the notification at
+  // TPL_CALLBACK and only runs it on a TPL unwind, which an OS loader calling
+  // EBS at TPL_APPLICATION gets and the Bochs Linux harness (EBS from a
+  // TPL_NOTIFY timer, then straight into the kernel) does not.  The callback
+  // stays as the standards-based fallback trigger and as the EBS bookkeeping.
   //
   ExitBtEvent = NULL;
   Status = gBS->CreateEventEx (
@@ -4401,29 +4537,12 @@ Sse42HvDxeEntry (
   }
 
   //
-  // v53 (audit F-02): apply the S3 policy from the entry path too when there
-  // is no later chance to do it - either the callback already ran before this
-  // entry point (the Bochs boot-option ordering) or it will never run because
-  // registration failed.  On ordinary firmware the callback is registered and
-  // still ahead, so it remains the authority (the entry-time ACPI tables are
-  // usually not installed yet).
+  // v53 (audit F-02) / v0.57: the entry-time S3 policy pass is GONE.  With the
+  // launch deferred to ExitBootServices the armed state is not final here, and
+  // the deferred launch applies the policy from the final state (after
+  // S3ResumeArm/S3ResumeFinish and RestoreTPL).  The ACPI tables are also more
+  // complete by then, so this is strictly better than the old entry-time pass.
   //
-  if (mReadyToBootRan || !mRtbRegistered) {
-    Sse42HvAcpiLateUpdate ();
-    //
-    // NOTE: the S3 policy is applied AFTER S3ResumeArm/S3ResumeFinish below -
-    // those are what make S3Armed final, and applying the disarmed policy
-    // before the armed state is known renames `_S3` out of a legitimately
-    // armed build (measured: the Clover S3 rig then never suspends).
-    //
-    if (!gVmxContext[0].S3Armed && !Sse42HvAcpiSleepStateTrusted ()) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] launch gate: S3 is disarmed but the ACPI sleep state "
-              "is UNTRUSTED and no later policy pass will run - refusing the "
-              "guest launch (fail closed)\n"));
-      mRefuseGuestLaunch = TRUE;
-    }
-  }
 
   //
   // Install the protocol marker.
@@ -4466,19 +4585,21 @@ Sse42HvDxeEntry (
   }
 
   //
-  // Launch the BSP guest via the trampoline (which captures this CPU's
-  // RIP/RSP/RFLAGS into the per-CPU gLaunch* slot before VMLAUNCH).
-  // On a successful VMLAUNCH the CPU enters VMX non-root at the
-  // captured RIP with RAX = EFI_SUCCESS (AsmVmlaunch zeroes EAX before
-  // VMLAUNCH precisely so this return path is deterministic), so this
-  // function returns EFI_SUCCESS *as the guest* and the DXE core
-  // carries on in non-root mode.  From that point onward this driver's
-  // original image only runs in VMX root, via the exit handlers in
-  // the reserved-memory copy.
+  // v0.57 ORDERING FIX: DO NOT LAUNCH HERE.
   //
-  // Interrupts are still off (TPL_HIGH_LEVEL) from here to the launch:
-  // the guest inherits RFLAGS.IF=0 and RestoreTPL, executed in guest mode
-  // below, is what re-enables them.
+  // The BSP is launched from the gBS->ExitBootServices wrapper installed
+  // below, i.e. when the OS loader has finished every boot-time read and is
+  // about to take the machine.  Until then this CPU stays in VMX root with
+  // CR4.VMXE clear (VmxInitialize is only called from Sse42HvDeferredLaunch),
+  // so the firmware's real-mode BIOS thunks run natively instead of being
+  // forced through the VM86 conversion.  See the OS-handoff comment above the
+  // ExitBootServices wrapper for the measured DUET/CSM failure this fixes.
+  //
+  // The launch gate below stays at entry: a refused launch must not install
+  // the wrapper, and the image must stay resident (returning an error from the
+  // entry point makes EDK2 unload it, leaving the events/hook pointers dangling;
+  // EDK2 does not close the events an image created).  The deferred launch
+  // re-runs the gate on the FINAL MADT before VMLAUNCH.
   //
   //
   // V38A (H-03) / v42: final launch gate, evaluated BEFORE the root-mode
@@ -4524,72 +4645,204 @@ Sse42HvDxeEntry (
   }
 
   //
-  // Hardware-profile milestone: last line emitted with boot services available
-  // before the root-mode window.  "Frozen here" means the CPU never came back
+  // The two gBS hooks must be in place BEFORE the loader calls GetMemoryMap /
+  // ExitBootServices: the GetMemoryMap wrapper tells a Clover guest that this
+  // firmware keeps boot services alive at runtime, and the ExitBootServices
+  // wrapper is the deferred-launch trigger.  Neither allocates; the launched
+  // path only uses the runtime arena VmxHostPrepare reserved at entry.
+  //
+  Sse42HvInstallRuntimeMapCompat ();
+
+  mOriginalExitBootServices = gBS->ExitBootServices;
+  if (mOriginalExitBootServices == NULL) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] gBS->ExitBootServices is NULL - cannot install the "
+            "deferred-launch hook; falling back to the EBS notification\n"));
+  } else {
+    gBS->ExitBootServices = Sse42HvExitBootServicesHook;
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] deferred launch: gBS->ExitBootServices hooked (original "
+            "0x%lx) - VMLAUNCH runs when the OS loader calls it\n",
+            (UINT64)(UINTN)mOriginalExitBootServices));
+  }
+
+  //
+  // Save the boot-services table for the post-ExitBootServices repair Clover
+  // needs (its runtime drivers still call gBS->RaiseTPL/RestoreTPL).  This is
+  // the last point with gBS valid; the launch may happen after the memory map
+  // is terminated, where copying the table is no longer meaningful.
+  //
+  Sse42HvArmBootServicesRepair ();
+
+  mLaunchNumCpus   = NumCpus;
+  mLaunchNumFwCpus = NumFwCpus;
+
+  Sse42HvHwConsole (
+    L"Sse42Hv: firmware runs natively - VMLAUNCH deferred to ExitBootServices\r\n");
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] returning from DXE entry - VMXON/VMLAUNCH deferred to the "
+          "OS loader's ExitBootServices call\n"));
+  return EFI_SUCCESS;
+}
+
+/**
+  Deferred BSP launch (v0.57).  Called from the gBS->ExitBootServices wrapper
+  (normal path, boot services fully usable) or from the EBS notification
+  fallback.  One-shot: a second ExitBootServices call (the winload map-key
+  retry) re-enters the firmware implementation only.
+**/
+STATIC
+EFI_STATUS
+Sse42HvDeferredLaunch (
+  IN BOOLEAN  BootServicesIntact
+  )
+{
+  EFI_STATUS  Status;
+  EFI_TPL     OldTpl;
+  UINTN       NumCpus;
+  UINTN       NumFwCpus;
+  UINTN       Drift;
+
+  if (mDeferredLaunchAttempted) {
+    return mDeferredLaunchSucceeded ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+  }
+  mDeferredLaunchAttempted = TRUE;
+  mDeferredLaunchSucceeded = FALSE;
+  NumCpus                  = mLaunchNumCpus;
+  NumFwCpus                = mLaunchNumFwCpus;
+
+  //
+  // Final gate on the FINAL machine description.  The entry-time gate ran
+  // before BDS published the ACPI tables; the ReadyToBoot pass rewrote the
+  // MADT.  Re-check it here, still before any VMX state changes, so a CPU the
+  // OS can see is never left running bare metal.
+  //
+  {
+    UINTN   FwCpu;
+    UINT32  Ids[SSE42HV_MAX_VCPU];
+    UINTN   Count;
+    UINTN   i;
+
+    for (FwCpu = 1; FwCpu < NumFwCpus; FwCpu++) {
+      if (!gVmxContext[FwCpu].Present) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] launch gate: firmware CPU%lu (APIC %u) is not "
+                "virtualized at ExitBootServices\n",
+                (UINT64)FwCpu, gVmxContext[FwCpu].ApicId));
+        mRefuseGuestLaunch = TRUE;
+      }
+    }
+    Count = Sse42HvMadtListProcessors (Ids, SSE42HV_MAX_VCPU);
+    for (i = 0; i < Count; i++) {
+      if (!VmxIsApicIdPresent (Ids[i])) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] launch gate: final MADT advertises APIC ID %u but "
+                "this driver did not virtualize it\n", Ids[i]));
+        mRefuseGuestLaunch = TRUE;
+      }
+    }
+  }
+  if (mRefuseGuestLaunch) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] launch gate: REFUSING the deferred VMLAUNCH - the OS "
+            "continues natively (real CPUID, no emulation)\n"));
+    Sse42HvHwConsole (
+      L"Sse42Hv: launch gate REFUSED - guest NOT launched (booting native)\r\n");
+    return EFI_SECURITY_VIOLATION;
+  }
+
+  //
+  // Hardware-profile milestones.  "Frozen here" means the CPU never came back
   // from VMLAUNCH/VMRESUME (see the README's screen decoder).
   //
+  if (BootServicesIntact) {
+    UINTN  Virtualized = 0;
+    UINTN  Cpu;
+
+    for (Cpu = 0; Cpu < NumCpus; Cpu++) {
+      if (gVmxContext[Cpu].Present) {
+        Virtualized++;
+      }
+    }
+    Sse42HvHwConsole (L"Sse42Hv: VMX up on %lu of %lu CPU(s)\r\n",
+                      (UINT64)Virtualized, (UINT64)NumCpus);
+  }
   Sse42HvHwConsole (L"Sse42Hv: launching guest (VMLAUNCH)...\r\n");
 
   //
-  // v42 (audit A): ROOT-MODE WINDOW.  TPL_HIGH_LEVEL from the CR4.VMXE write
-  // inside VmxInitialize until VMLAUNCH.  Everything that needs a boot service
-  // has already run above; from here to the launch there is only VMX-root code
-  // that issues VMX instructions (S3ResumeArm: VMPTRLD/VMCLEAR) or reads the
-  // VMCS (VmxBenchCalibrate, measurement builds only).  See the block above the
-  // AP bring-up for the measured failure this ordering fixes.
+  // ROOT-MODE WINDOW: TPL_HIGH_LEVEL from the CR4.VMXE write until VMLAUNCH,
+  // so no firmware interrupt can run a real-mode thunk in VMX root (a
+  // root-mode `mov cr0` clearing PE is an un-interceptable #GP).  Only VMX
+  // instructions and the copy-sync CompareMem run inside it.
   //
   OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
 
   Status = VmxInitialize ();
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VmxInitialize failed: %r\n", Status));
-    //
-    // Clear CR4.VMXE first, then restore the TPL (which re-enables interrupts).
-    // Only then undo the boot-service registrations.  Do NOT free the host
-    // block here: v42 moved AP bring-up before this point, so an AP may already
-    // be running its VM-exit code from that block.
-    //
-    // v48 (audit H-01): if any AP is launched, this call tears it down and
-    // POST-halts; it never returns.  With no AP launched, the native fallback
-    // below is safe and VmxHostTeardown runs after the TPL is restored (it is a
-    // boot service).
-    //
     Sse42HvRefuseOrFailStop (NumCpus, "BSP VmxInitialize failed");
     VmxTeardown ();
     gBS->RestoreTPL (OldTpl);
     Sse42HvHwConsole (
       L"Sse42Hv: VMX init FAILED (%r) - guest NOT launched\r\n", Status);
-    Sse42HvHwConsoleHold ();
-    gBS->UninstallMultipleProtocolInterfaces (
-           Handle,
-           &gSse42HvProtocolGuid,
-           NULL,
-           NULL
-           );
-    if (ExitBtEvent != NULL) {
-      gBS->CloseEvent (ExitBtEvent);
-      ExitBtEvent = NULL;
-    }
-    if (ReadyToBootEvent != NULL) {
-      gBS->CloseEvent (ReadyToBootEvent);
-      ReadyToBootEvent = NULL;
-    }
-    //
-    // v48 (audit H-02): the TPL is restored and no AP ever entered the
-    // relocated image, so this is now safe.
-    //
-    VmxHostTeardown ();
-    return EFI_SUCCESS;
+    return Status;
   }
 
   //
-  // S3 park VMCS build (VMX instructions only).  On the PI path the
-  // boot-script dispatch write is deferred to S3ResumeFinish after VMLAUNCH;
-  // on the legacy wake-chain path S3ResumeArm publishes the armed state here.
+  // S3 park VMCS build (VMX instructions only).  The PI boot-script dispatch
+  // entry was registered at driver entry; on the legacy wake-chain path this
+  // publishes the armed state.
   //
   S3ResumeArm ();
 
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH)...\n"));
+  //
+  // Fail-closed S3 gate, now that the arm outcome is known: a disarmed build
+  // that cannot prove the guest is offered no suspend state must not run.
+  //
+  if (!S3ResumeWillBeArmed () && !Sse42HvAcpiSleepStateTrusted ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] launch gate: S3 is disarmed but the ACPI sleep state is "
+            "UNTRUSTED - refusing the deferred VMLAUNCH (fail closed)\n"));
+    mRefuseGuestLaunch = TRUE;
+  }
+
+  //
+  // Copy-sync, after every entry-time publish and after VmxInitialize /
+  // S3ResumeArm published the BSP slot and the S3 fields.  A drift is a
+  // forgotten publish and the exit path would read a stale value: refuse
+  // rather than consume it.
+  //
+  if (!mCopySyncRan) {
+    Drift = VmxHostCheckCopySync ();
+    mCopySyncRan = TRUE;
+    if (Drift != 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] COPY-SYNC: %lu field(s) drifted - refusing the "
+              "deferred guest launch\n", (UINT64)Drift));
+      mRefuseGuestLaunch = TRUE;
+    }
+  }
+#if SSE42HV_DEBUG_CHECKS
+  if (!mDebugChecksRan) {
+    VmxRipProgressSummary ();
+    mDebugChecksRan = TRUE;
+  }
+#endif
+
+  if (mRefuseGuestLaunch) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] launch gate: refusing the deferred VMLAUNCH - the OS "
+            "continues natively\n"));
+    Sse42HvHwConsole (
+      L"Sse42Hv: launch gate REFUSED - guest NOT launched (booting native)\r\n");
+    Sse42HvRefuseOrFailStop (NumCpus, "deferred launch gate refused");
+    VmxTeardown ();
+    gBS->RestoreTPL (OldTpl);
+    return EFI_SECURITY_VIOLATION;
+  }
+
+  DEBUG ((DEBUG_INFO, "[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...\n"));
 
   //
   // Exit-path benchmark calibration (measurement builds only; a no-op unless
@@ -4601,156 +4854,54 @@ Sse42HvDxeEntry (
   //
   VmxBenchCalibrate ();
 
-  //
-  // NOTE: the APIC timer is deliberately NOT masked any more.  During
-  // bring-up the periodic timer interrupt (vector 0x20) crashed OVMF's
-  // handler and LVTT bit 16 was masked for a deterministic self-test
-  // window - but the real cause turned out to be the exit trampoline
-  // clobbering the guest's RBP (see VmxExitAsm.S), so every guest frame
-  // access after the first resume landed inside the CPU-0 host stack.
-  // With that fixed, the guest must survive live timer interrupts.
-  //
   Status = AsmVmxLaunchTrampoline (0);
-
-  //
-  // DIAGNOSTIC: this is the FIRST instruction executed in guest mode
-  // (VMX non-root).  The GUESTEN diagnostic was removed once the
-  // v0.23.0 trampoline-owns-vmlaunch fix was confirmed: the guest now
-  // reaches this point reliably with all callee-saved registers intact.
-  //
-  DEBUG ((DEBUG_INFO, "[Sse42Hv] AsmVmxLaunchTrampoline returned Status=0x%Lx\n", (UINT64)Status));
   if (EFI_ERROR (Status)) {
-    //
-    // VMLAUNCH failed: still in VMX root, interrupts still off.  Tear VMX
-    // down first (VmxTeardown clears CR4.VMXE) and only then let the
-    // firmware have interrupts back - restoring TPL with VMXE set would
-    // re-open the root-mode real-mode-thunk #GP window.  Then undo the
-    // registrations and return EFI_SUCCESS: this is the honest native
-    // fallback and the image must stay resident so nothing that points into it
-    // is left dangling (v42/B - EDK2 unloads an image whose entry returns an
-    // error, and does not close the events it created).
-    //
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] BSP launch failed: %r - continuing natively\n", Status));
-    //
-    // v48 (audit H-01): with APs already in VMX non-root this call tears them
-    // down and POST-halts; it returns only when no AP was launched, in which
-    // case the rest of this block is the honest native fallback.
-    //
     Sse42HvRefuseOrFailStop (NumCpus, "BSP VMLAUNCH failed");
     VmxTeardown ();
     gBS->RestoreTPL (OldTpl);
     Sse42HvHwConsole (
       L"Sse42Hv: VMLAUNCH FAILED (%r) - guest NOT launched\r\n", Status);
-    Sse42HvHwConsoleHold ();
-    gBS->UninstallMultipleProtocolInterfaces (
-           Handle,
-           &gSse42HvProtocolGuid,
-           NULL,
-           NULL
-           );
-    if (ExitBtEvent != NULL) {
-      gBS->CloseEvent (ExitBtEvent);
-      ExitBtEvent = NULL;
-    }
-    if (ReadyToBootEvent != NULL) {
-      gBS->CloseEvent (ReadyToBootEvent);
-      ReadyToBootEvent = NULL;
-    }
-    //
-    // v48 (audit H-02): no AP is executing the relocated image on this path.
-    //
-    VmxHostTeardown ();
-    return EFI_SUCCESS;
+    return Status;
   }
 
   //
-  // Back in VMX non-root: the firmware (and this entry) now run as a guest,
-  // so firmware real-mode thunks are VM exits handled by
-  // VmxEnterVm86RealMode.  Re-enable interrupts, held off across the
-  // root-mode window above.  This must be the first thing the guest does:
-  // the APIC timer has been masked for the whole arm.
-  //
-  //
-  // EXIT-PATH BENCHMARK (measurement builds only; a no-op otherwise).  It runs
-  // HERE, as the first guest-mode code after VMLAUNCH and before interrupts are
-  // re-enabled: the guest is a normal non-root guest (so every PCMPISTRI below
-  // is a real #UD -> VM exit -> emulate -> VMRESUME), yet no firmware timer,
-  // no AP bring-up and no OS activity can interleave with the measurement.
-  // Running it from ReadyToBoot instead was tried first and is unusable: the
-  // firmware's own AP/console activity contaminates the sample.
+  // ===== GUEST MODE =====
+  // The firmware (and this function) now run in VMX non-root; the exit path
+  // runs from the relocated image.  Re-enable interrupts, held off across the
+  // root-mode window above.
   //
   VmxBenchStorm ();
-
-  //
-  // V38: the batching counterpart of the storm above.  Same window (guest mode,
-  // before interrupts are enabled), same PCD gating, so a bench build measures
-  // both the per-exit cost (VmxBenchStorm) and the exits/instruction a batch of
-  // four consecutive emulated instructions costs (VmxBatchStorm).  A no-op in
-  // every non-bench build and when batching is compiled out.
-  //
   VmxBatchStorm ();
-
   gBS->RestoreTPL (OldTpl);
 
-  //
-  // Hardware profile: the launch is done.  Everything ABOVE this line is the
-  // path a frozen screen can have died on; everything BELOW runs as a guest.
-  //
   Sse42HvHwConsole (L"Sse42Hv: launch OK - guest running in VMX non-root\r\n");
 
   //
-  // v42/B: arm the GetMemoryMap compatibility hook and the boot-services-table
-  // repair only AFTER a successful VMLAUNCH.  Both are pointers into this
-  // image; the pre-launch refusal/failure paths above return from the entry
-  // point, so arming them earlier would leave the firmware's BDS/loader calling
-  // into an image EDK2 is allowed to unload.
-  //
-  // Make the map the OS receives truthfully describe this firmware's runtime
-  // dependency on boot-services memory (see the block above for the defect).
-  //
-  Sse42HvInstallRuntimeMapCompat ();
-
-  //
-  // And arm the post-ExitBootServices repair of the boot-services table the
-  // firmware zeroes while its own runtime drivers still call it.
-  //
-  Sse42HvArmBootServicesRepair ();
-
-  //
-  // v42/A: the PI S3 boot-script dispatch write is a firmware protocol call
-  // (the script library allocates), so it runs here - guest mode, TPL restored -
-  // not inside the root-mode window.  The legacy path already armed in
-  // S3ResumeArm and this is a no-op there.
+  // PI S3 path: publish the armed state (the boot-script dispatch entry was
+  // registered at entry, the park VMCSes were built above).  Legacy no-op.
   //
   S3ResumeFinish ();
 
   //
-  // v53 (audit F-02): NOW the armed state is final (S3ResumeArm on the legacy
-  // wake-chain path, S3ResumeFinish on the PI path).  Apply the S3 policy from
-  // the entry path as well as at ReadyToBoot.  This is the only application on
-  // firmware that never signals ReadyToBoot (Clover/legacy), where the entry
-  // scan already found the tables.  On ordinary firmware the tables are usually
-  // not installed yet: the call only marks the state untrusted (a WARN) and the
-  // ReadyToBoot pass remains authoritative.
+  // Apply the ACPI S3 policy from the FINAL armed state.  The guest parses
+  // ACPI only after ExitBootServices, so this is still ahead of every consumer.
   //
   if (mReadyToBootRan || !mRtbRegistered) {
     Sse42HvAcpiLateUpdate ();
   }
   Sse42HvAcpiApplyS3Policy (gVmxContext[0].S3Armed);
-  if (mReadyToBootRan || !mRtbRegistered) {
-    if (!gVmxContext[0].S3Armed && !Sse42HvAcpiSleepStateTrusted ()) {
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] entry policy: S3 is disarmed but the ACPI sleep state "
-              "is UNTRUSTED and the guest is already launched - every SLP_EN "
-              "write is refused by the classifier (fail closed)\n"));
-    }
+  if (!gVmxContext[0].S3Armed && !Sse42HvAcpiSleepStateTrusted ()) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] launch: S3 is disarmed but the ACPI sleep state is "
+            "UNTRUSTED - every SLP_EN write is refused by the classifier "
+            "(fail closed)\n"));
   }
 
   //
   // Hardware profile: the S3 contract the guest will be offered.  This is the
-  // last milestone before the OS loader runs, and the one line whose value can
-  // cost the machine (see the README's S3 section).
+  // last milestone before the OS loader runs.
   //
   if (gVmxContext[0].S3Armed) {
     Sse42HvHwConsole (
@@ -4761,10 +4912,8 @@ Sse42HvDxeEntry (
   }
 
   //
-  // v46 (audit): answer the VM86 unhandled-#GP policy from the log instead of
-  // from comments that had drifted (an old comment called TRUE the "V41
-  // shipping default"; DEC, DSC and every private build ship FALSE).  One line
-  // per boot, INFO so it is visible in a diagnostic image and silent in prod.
+  // v46 (audit): answer the VM86 unhandled-#GP policy from the log, one line
+  // per boot.
   //
   DEBUG ((DEBUG_INFO,
           "[KAT] PASS VM86GP_HALT_POLICY (PcdSse42HvVm86GpHalt=%u: unhandled "
@@ -4773,29 +4922,9 @@ Sse42HvDxeEntry (
           FeaturePcdGet (PcdSse42HvVm86GpHalt)
             ? "HALT (fail-closed)" : "skip instruction + resume (shipped)"));
 
-//
-// v48 (audit M-03 / F-06): if the ReadyToBoot callback ran before this image
-// was relocated (Bochs boot-option ordering) it could not compare the two
-// images; do it here, now that the relocated copy is live and every entry-time
-// publish is done.  This is production code; the RIP-progress summary stays
-// debug-only.
-//
-if (!mCopySyncRan) {
-  (VOID)VmxHostCheckCopySync ();
-  mCopySyncRan = TRUE;
-}
-#if SSE42HV_DEBUG_CHECKS
-  if (!mDebugChecksRan) {
-    VmxRipProgressSummary ();
-    mDebugChecksRan = TRUE;
-  }
-#endif
-
   //
-  // Guest-mode return: EFI_SUCCESS in RAX, executing in VMX non-root.
-  // Run the guest-mode self-test - every check below exercises the
-  // real exit path (CPUID exits, #UD exits through the page-table
-  // walker, XMM spill/restore, known-answer values).
+  // Guest-mode self-test: every check below exercises the real exit path
+  // (CPUID exits, #UD exits through the page-table walker, XMM spill/restore).
   //
   if (FeaturePcdGet (PcdSse42HvVerbose)) {
     GuestModeSelfTest ();
@@ -4803,13 +4932,18 @@ if (!mCopySyncRan) {
 
   //
   // Hardware profile: last line of the block, then hold it on the console while
-  // this driver returns and the next boot stage (Clover/BDS) redraws.  A
-  // bounded Stall, and only when PcdSse42HvHwConsole is set.
+  // the OS loader takes over.  The hold is a bounded gBS->Stall and is only
+  // attempted when the caller runs BEFORE the firmware's ExitBootServices (the
+  // notification fallback runs after the timer has been disabled; stalling
+  // there could hang).
   //
-  Sse42HvHwConsole (
-    L"Sse42Hv: handing off to the OS loader (display held %u ms)\r\n",
-    (UINT32)FixedPcdGet16 (PcdSse42HvHwConsoleHoldMs));
-  Sse42HvHwConsoleHold ();
+  if (BootServicesIntact) {
+    Sse42HvHwConsole (
+      L"Sse42Hv: handing off to the OS loader (display held %u ms)\r\n",
+      (UINT32)FixedPcdGet16 (PcdSse42HvHwConsoleHoldMs));
+    Sse42HvHwConsoleHold ();
+  }
 
+  mDeferredLaunchSucceeded = TRUE;
   return EFI_SUCCESS;
 }

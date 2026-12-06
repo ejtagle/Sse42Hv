@@ -2988,6 +2988,7 @@ typedef struct {
   BOOLEAN                      Enabled;      ///< Prepare succeeded
   BOOLEAN                      PiPath;       ///< EFI_S3_SAVE_STATE_PROTOCOL found
   BOOLEAN                      ArmOk;        ///< Arm completed; Finish may arm
+  BOOLEAN                      DispatchOk;   ///< PI boot-script entry registered
   EFI_S3_SAVE_STATE_PROTOCOL  *SaveState;
   UINTN                        NumCpus;
   UINTN                        ApCount;
@@ -3272,9 +3273,19 @@ S3ResumeArm (
   if (mS3Plan.PiPath) {
     //
     // The dispatch registration is a firmware protocol call (boot script
-    // library: allocates) and must not run at TPL_HIGH; S3ResumeFinish does it
-    // after VMLAUNCH, as the first guest-mode work with TPL restored.
+    // library: allocates) and must not run at TPL_HIGH; it was done at driver
+    // entry by S3ResumeRegisterDispatch, while boot services were fully usable
+    // (it cannot run at ExitBootServices - the memory map is already
+    // terminated there).  If that registration failed, there is no resume hook:
+    // arming S3 would resume the OS on bare metal, so refuse the arm here.
     //
+    if (!mS3Plan.DispatchOk) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] S3: PI path has no registered dispatch entry - S3 "
+              "stays REFUSED (a resume would not re-arm the hypervisor)\n"));
+      mS3Plan.Enabled = FALSE;
+      return;
+    }
     mS3Plan.ArmOk = TRUE;
     return;
   }
@@ -3320,19 +3331,33 @@ S3ResumeArm (
 }
 
 /**
-  Phase 3 (guest mode, after VMLAUNCH and RestoreTPL; boot services allowed
-  again): register the PI boot-script dispatch entry and only then make the
-  armed state visible.  On the legacy path this is a no-op (Arm already did it).
+  Phase 2b (boot services allowed, NO VMX instructions and no S3Armed
+  publication): register the PI boot-script dispatch entry.
+
+  WHY THIS IS SPLIT FROM S3ResumeArm AND S3ResumeFinish
+  -----------------------------------------------------
+  v0.57 deferred the BSP VMLAUNCH to ExitBootServices, so S3ResumeArm (park
+  VMCS build) can no longer run at driver entry: it must run just before the
+  launch, in the same VMX-root window.  The PI dispatch registration, however,
+  is a firmware boot-script Write that may allocate, and by ExitBootServices
+  the memory map is terminated (EDK2 CoreExitBootServices calls
+  CoreTerminateMemoryMap BEFORE the notifications), so it cannot run there.
+  It is therefore registered HERE, at driver entry, while boot services are
+  fully usable and before the firmware locks/saves its boot script at
+  ReadyToBoot.  That is safe even though the park VMCSes do not exist yet:
+  the dispatch opcode only runs on an S3 RESUME, and S3 cannot happen unless
+  S3Armed is set - which S3ResumeArm/S3ResumeFinish do after the park build
+  succeeded.  A failed arm therefore leaves a registered dispatch that is
+  never reached, not an armed wake path.
 **/
 VOID
-S3ResumeFinish (
+S3ResumeRegisterDispatch (
   VOID
   )
 {
   EFI_STATUS  Status;
-  UINTN       i;
 
-  if (!mS3Plan.Enabled || !mS3Plan.ArmOk || !mS3Plan.PiPath) {
+  if (!mS3Plan.Enabled || !mS3Plan.PiPath || mS3Plan.DispatchOk) {
     return;
   }
 
@@ -3361,11 +3386,69 @@ S3ResumeFinish (
     return;
   }
 
+  mS3Plan.DispatchOk = TRUE;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] S3: PI dispatch hook registered at 0x%lx (entry time; "
+          "park VMCS build follows in the launch window)\n",
+          (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3VmxReArm)));
+}
+
+/**
+  True when an S3 arm plan exists and is still viable.  The ReadyToBoot
+  callback uses this to decide whether the disarmed-ACPI policy can be applied
+  there: when a plan is pending, S3Armed is not final until the deferred
+  launch has run S3ResumeArm, so renaming \_S3 at ReadyToBoot would disarm a
+  build that is about to arm (the Clover/OVMF s3test rigs).
+**/
+BOOLEAN
+S3ResumePlanEnabled (
+  VOID
+  )
+{
+  return mS3Plan.Enabled;
+}
+
+/**
+  True when S3 WILL be armed once the launch completes: the legacy path has
+  already published S3Armed in S3ResumeArm, the PI path only publishes it in
+  S3ResumeFinish but its arm is decided (ArmOk + registered dispatch).
+**/
+BOOLEAN
+S3ResumeWillBeArmed (
+  VOID
+  )
+{
+  if (!mS3Plan.Enabled) {
+    return FALSE;
+  }
+  if (mS3Plan.PiPath) {
+    return (BOOLEAN)(mS3Plan.ArmOk && mS3Plan.DispatchOk);
+  }
+  return (BOOLEAN)(gVmxContext[0].S3Armed != FALSE);
+}
+
+/**
+  Phase 3 (guest mode, after VMLAUNCH and RestoreTPL): make the armed state
+  visible.  On the legacy path S3ResumeArm already did that (no-op here); on
+  the PI path this is where S3Armed is published, after the dispatch entry was
+  registered at entry and the park VMCSes built in the launch window.
+**/
+VOID
+S3ResumeFinish (
+  VOID
+  )
+{
+  UINTN       i;
+
+  if (!mS3Plan.Enabled || !mS3Plan.ArmOk || !mS3Plan.PiPath) {
+    return;
+  }
+
   //
   // Everything is in place - NOW mark every CPU armed.  The S3-entry
   // path in HandleIoInstruction checks this flag to decide between the
-  // real sleep (armed, re-armed at resume by the dispatch above) and
-  // the v0.18.0 refusal.
+  // real sleep (armed, re-armed at resume by the dispatch registered at
+  // entry) and the v0.18.0 refusal.
   //
   for (i = 0; i < mS3Plan.NumCpus; i++) {
     gVmxContext[i].S3Armed = TRUE;
@@ -3383,7 +3466,7 @@ S3ResumeFinish (
   S3PublishArmState ();
 
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] S3 ARMED: dispatch hook registered at 0x%lx, park "
+          "[Sse42Hv] S3 ARMED: dispatch hook at 0x%lx, park "
           "page 0x%lx, %lu AP slot(s), %lu CPU(s)\n",
           (UINT64)(UINTN)VmxHostCopyOf ((VOID *)S3VmxReArm),
           (UINT64)((mS3Plan.ApCount != 0) ? mS3Plan.ParkPages[0] : 0),
