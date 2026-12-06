@@ -56,11 +56,19 @@ it is not blocking anything we can run right now.
 
 ### B. Shadow paging (second, behind a PCD)
 
+**Superseded 2026-12-06:** the PCD was never added.  The feature is compiled in
+unconditionally (`SSE42HV_SHADOW_PAGING 1`, `Internal.h`) and the dead
+`PcdSse42HvShadowPaging` was removed (`docs/V48_AUDIT_FIXES.md` L-13).  The
+text below is the original proposal, kept for the record; see
+`SHADOW_PAGING_DESIGN_AND_STATE.md` for the current state and
+`WINPE_BLOCKER2_FIX.md` for the measured 25H2 path.
+
 Reuse the parked branch `wip-shadow-paging` but with the two bugs found there
 fixed: take the "guest cleared PG" decision from **NewCr0** (not the merged
 value, which always has PG set), and keep CR4.PAE/EFER-LME forced while shadowing.
 Gate the whole thing on `PcdSse42HvShadowPaging` (default off) so the default
-build keeps today's behaviour.
+build keeps today's behaviour.  (Not implemented - the final design removed the
+PCD and compiles the feature in; see the note at the top of this section.)
 
 ## What this gives us for arbitrary OSes
 

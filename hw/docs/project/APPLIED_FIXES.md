@@ -204,6 +204,11 @@ Run `tests/decoder_matrix.exe`; exit code 0 means no divergence.
 
 ## C10 — CPUID policy: advertise POPCNT + SSE4.2 only (`Cpuid.c`, `Vmx.c`, `DxeMain.c`)
 
+> **Superseded:** the shipped policy later re-advertised SSE4.1 (emulated on
+> 65 nm parts) and XSAVE/OSXSAVE, because Windows 11 25H2 requires them
+> (`Cpuid.c:30`, `Xsave.c:10`; README §3).  The "Now" text below is the state at
+> the time of this change, not the current policy.
+
 **Was:** CPUID advertised SSE4.1, SSE4.2, POPCNT, MOVBE, AES-NI, PCLMULQDQ,
 XSAVE and OSXSAVE, while only a fraction of those instruction sets was
 implemented and Windows dispatched on the bits. The in-tree self-test even

@@ -217,8 +217,11 @@ line — the arm, not the cycle.  Do not claim S3 works from that line alone.
 | Milestones complete, then BSOD | we got to Windows; a bugcheck under VMX | photo of the stop code (e.g. `0x0000005C`) and the line above |
 | Reboot at suspend | the port-`0x92` A20 path on this chipset | machine model, whether the LED went out, POST code if any |
 
-Known-good reference: on a Wolfdale-class board the CPU gate prints
-`PASS`, the KAT `PASS`, and WinPE reaches `X:\Windows\System32>`.
+Known-good reference (measured on the Bochs OVMF rig with the Penryn CPU model -
+**not** on real hardware): the CPU gate prints `PASS`, the KAT `PASS`, and
+WinPE reaches `X:\Windows\System32>`.  No real board has been recorded reaching
+the driver banner or the prompt; the board's furthest recorded result is
+Clover's `7`, then a reset (README §8).
 
 ---
 

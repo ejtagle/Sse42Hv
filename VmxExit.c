@@ -12132,7 +12132,9 @@ HandleCrAccess (
           return ExitActionResume;
         }
         //
-        // Shadow paging (PcdSse42HvShadowPaging).
+        // Shadow paging (compile-time SSE42HV_SHADOW_PAGING; the
+        // PcdSse42HvShadowPaging it used to name was removed as a dead PCD -
+        // docs/V48_AUDIT_FIXES.md L-13).
         //
         // A legal guest here always has PG=1: CR0_FIXED0 contains PG and this CPU
         // has no Unrestricted Guest.  A guest that wants paging off (legacy boot

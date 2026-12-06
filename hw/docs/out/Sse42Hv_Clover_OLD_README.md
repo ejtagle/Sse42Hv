@@ -300,10 +300,12 @@ write mode was wrong.
   ACPI scan.  r4428 (older, same layout/driver) proceeds to
   `Loading bootmgfw.efi status=Success`.  Burn r4428 first; the r4961 image is
   for the board experiment the community asked for.
-* **WinPE reaching `X:\Windows\System32>` is not observed in Bochs**; the chain
-  is proven to `Loading bootmgfw.efi status=Success` and Clover’s
-  `Closing events for Windows`.  `Windows is loading files…` and the prompt are
-  hardware observations.
+* **WinPE reaching `X:\Windows\System32>` is not observed in Bochs on this
+  legacy/Clover path**; the chain is proven to
+  `Loading bootmgfw.efi status=Success` and Clover’s `Closing events for
+  Windows`.  On real hardware neither `Windows is loading files…` nor the
+  prompt has been observed; the prompt has been reached only on the OVMF Bochs
+  rig (`docs/V56_AUDIT_FIXES.md` §6).
 * The alternate boot-sector images are structurally verified and probed to the
   driver banner; if one hangs silently, the failure matrix in §6 points at the
   MBR vs VBR half.

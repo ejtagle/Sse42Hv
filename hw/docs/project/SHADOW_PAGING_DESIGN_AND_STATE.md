@@ -1,5 +1,14 @@
 # The paging wall, and the shadow-paging design that gets around it
 
+> **Status (2026-12-06): implemented and unconditional, not experimental.**
+> `SSE42HV_SHADOW_PAGING` is `1` (`Internal.h`), there is no
+> `PcdSse42HvShadowPaging` (it was removed as a dead PCD in
+> `docs/V48_AUDIT_FIXES.md` L-13), and the PG=0 illusion is engaged by the
+> Windows 11 25H2 boot manager's 64->32-bit thunk
+> (`hw/docs/project/WINPE_BLOCKER2_FIX.md`) as well as by the SIPI/VM86 AP
+> launch.  The "State: does not work yet" section below is the historical WIP
+> record at commit `d62c47e`; it is not the current state.
+
 ## The measured fact that reframes everything
 
 A VMX guest without Unrestricted Guest **cannot run with paging off**:
@@ -46,7 +55,7 @@ behaves exactly as it would with paging off.
   shadow keeps what the guest asked for.
 * `AsmJumpKernel64` + `XLF_KERNEL_64` entry selection in the loader.
 
-## State: does not work yet
+## State at commit `d62c47e`: did not work yet (historical)
 
 The rig now resets before any kernel output, and the tail is the firmware's own
 exception dump ("Can't find image information") - so the last batch regressed the

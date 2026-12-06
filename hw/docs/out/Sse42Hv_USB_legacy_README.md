@@ -1,4 +1,4 @@
-﻿> **SUPERSEDED - DO NOT BURN.** This describes the v57d image (`Sse42Hv_USB_legacy.img`,
+> **SUPERSEDED - DO NOT BURN.** This describes the v57d image (`Sse42Hv_USB_legacy.img`,
 > now renamed `Sse42Hv_USB_legacy_v57d-SUPERSEDED.img`). It has the panic screen but
 > **not** the load fix, and it is no longer the production artifact. Burn
 > `Sse42Hv_USB_boot7trace_lo.img` next and use `Sse42Hv_USB_v60.img` as production;
@@ -178,8 +178,9 @@ seven milestone lines; Clover's own log on the stick shows:
 
 So BIOS â†’ boot0af â†’ boot1f32 â†’ boot7 â†’ CloverEFI â†’ our driver â†’ WinPE boot
 manager is proven on the delivered bytes.  WinPE reaching
-`X:\Windows\System32>` is not observed in Bochs (it boots for tens of minutes
-there); the board is the remaining check.
+`X:\Windows\System32>` is not observed in Bochs **on this legacy/Clover path**
+(it boots for tens of minutes there); the board is the remaining check.  The
+prompt has been observed only on the OVMF rig (`docs/V56_AUDIT_FIXES.md` §6).
 
 ### Rigs (serial-on and silent)
 

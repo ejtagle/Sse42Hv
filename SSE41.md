@@ -175,7 +175,8 @@ marker and the guest's own log lines are the pass condition.)
 
 ## The testing limit, stated plainly
 
-The rigs are **Wolfdale/Penryn** hosts where SSE4.1 is native silicon, so the
+The rigs are Bochs systems modelling a **Penryn (`core2_penryn_t9600`)** CPU,
+where SSE4.1 is native *in the model* - no rig is real silicon - so the
 `#UD` exit never fires for these opcodes and the emulator is **not executed**
 by a rig boot.  The rigs prove only that the completed driver does not regress
 the existing guests.  Correctness of the emulation itself is established by the

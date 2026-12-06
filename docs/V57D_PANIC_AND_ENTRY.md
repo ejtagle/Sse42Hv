@@ -331,4 +331,6 @@ Driver hashes used by the arms: `hw_diag` `80401F9D…`, `hw_lin`
   probe.
 * A guest triple fault on an AP is contained; its panic paint can be
   overwritten by the still-running BSP.  BSP faults are the clean case.
-* WinPE reaching `X:\Windows\System32>` is still not observed in Bochs.
+* WinPE reaching `X:\Windows\System32>` is still not observed in Bochs **on the
+  legacy/Clover path**; the OVMF 2-vCPU rig reached it in v56g
+  (`docs/V56_AUDIT_FIXES.md` §6).

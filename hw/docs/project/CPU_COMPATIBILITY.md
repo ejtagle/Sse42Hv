@@ -155,8 +155,13 @@ no `VMXON region phys=`, no `VMXON err=`, no `VMX: pin MSR`, no
 
 ## KAT
 
-The in-guest KAT harness now runs three CPU-gate tests (normally 73 -> 76
-passing tests; the exact total is printed in the `Summary:` line):
+The in-guest KAT harness includes the three CPU-gate tests.  The suite's total
+is printed at run time in the `Summary:` line and grows as tests are added; the
+last recorded full-battery summary is **171 passed, 0 failed**
+(`[KAT] === Summary: 171 passed, 0 failed ===`, README §8,
+`docs/V56_AUDIT_FIXES.md` §6).  171 is a measurement, not a compile-time
+invariant; older records below say 76/76 because that was the total at the
+time.  The CPU-gate tests:
 
 * `CPU_GATE_CORE2` - Merom/Penryn/Nehalem decode incl. extended model;
 * `CPU_GATE_NETBURST` - Prescott/Presler/Northwood decode, extended-family
@@ -229,8 +234,10 @@ Bochs/Penryn capability gap and is correctly a non-refusal.
 "exit -1" is Bochs being stopped by the runner after the success marker; it is
 the normal documented rig outcome, not a guest failure.
 
-KAT total is 76/76 = the previous 73 tests + the three new
-`CPU_GATE_CORE2` / `CPU_GATE_NETBURST` / `CPU_GATE_BOUNDARIES` tests.
+The `76/76` in this table is the total as of that round (the previous 73 tests
+plus the three new `CPU_GATE_CORE2` / `CPU_GATE_NETBURST` /
+`CPU_GATE_BOUNDARIES` tests).  The current last recorded full-battery total is
+171/0 (see KAT above).
 
 Fault-build artifacts (test only, `CpuGateFault != 0`; never shipped):
 `Sse42HvDxe_cpgf1.efi` `7CD2F114E3762532257F9E50F4A270B50D9AD5E8D74B603C82A4771793E5A372`,

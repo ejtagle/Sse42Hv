@@ -462,9 +462,11 @@ silent Clover COM2 = 0 bytes.
   measured difference (≈886 one-sector calls vs ≈111 eight-sector calls, and
   the varying ES:BX offsets); the mechanism cannot be pinned down without the
   board.  What is proven is that it is *not* a `boot1f32` counter.
-* WinPE reaching `X:\Windows\System32>` is **not** observed in Bochs; the chain
-  is proven to `start image 'bootmgfw.efi'`.  `Windows is loading files…` and
-  the prompt are hardware-only observations.
+* WinPE reaching `X:\Windows\System32>` is **not** observed in Bochs **on this
+  legacy/Clover path**; the chain is proven to `start image 'bootmgfw.efi'`.
+  Neither `Windows is loading files…` nor the prompt has been observed on real
+  hardware; the prompt has been reached only on the OVMF Bochs rig
+  (`docs/V56_AUDIT_FIXES.md` §6).
 * The instrumented `boot7` (trace images) is a rebuild of the start block
   spliced onto the stock payload; in Bochs it boots Clover but Clover never
   reaches `LoadDrivers` with it (§3 fn.1).  That limits what a trace image can

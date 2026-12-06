@@ -376,7 +376,9 @@ Configuration of the driver (unchanged, verified in the build's `AutoGen.h`):
 * The panic screen assumes the VGA text mode present at driver-load time; in a
   graphics mode the text may be invisible (POST toggle `0xE0/0xE1` is the
   fallback).  The previous-run record is best effort and was disabled in Bochs.
-* WinPE reaching `X:\Windows\System32>` is not observed in Bochs.
+* WinPE reaching `X:\Windows\System32>` is not observed in Bochs **on this
+  legacy/Clover path**; the OVMF 2-vCPU rig reached it in v56g
+  (`docs/V56_AUDIT_FIXES.md` §6).
 
 ---
 

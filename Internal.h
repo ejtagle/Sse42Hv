@@ -91,7 +91,8 @@
 //
 // Shadow paging: keep the real guest legal (PG=1, PAE=1, CR3 -> identity)
 // while the read shadow reports what the guest asked for.  Needed by guests
-// that insist on paging off (legacy boot protocols); Windows does not.
+// that insist on paging off: legacy boot protocols, the S3 wake AP, and the
+// Windows 11 25H2 boot manager's 64->32-bit thunk (WINPE_BLOCKER2_FIX.md).
 //
 #define SSE42HV_SHADOW_PAGING  1   // real PG/PAE stay set; the read shadows carry the guest view
 

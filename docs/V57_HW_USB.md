@@ -282,8 +282,9 @@ Evidence (SeaBIOS + Bochs, the same firmware path as the rigs):
   blank while the driver ran, so `gST->ConOut` alone had no visible surface.
   The captured text dump during the hold contains all seven lines, including
   `S3 ARMED`.
-* WinPE reaching `X:\Windows\System32>` was not observed in Bochs (WinPE boots
-  for tens of minutes there).
+* WinPE reaching `X:\Windows\System32>` was not observed in Bochs **on this
+  legacy/Clover path** (WinPE boots for tens of minutes there); the OVMF
+  2-vCPU rig reached it in v56g (`docs/V56_AUDIT_FIXES.md` section 6).
 * Earlier runs with a serial-enabled build of the same structure gave KAT
   171/0 (224,000 VM exits in a 200 s run), so the hypervisor is fully alive on
   this path.

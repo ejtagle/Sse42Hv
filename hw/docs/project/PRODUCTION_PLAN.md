@@ -25,16 +25,23 @@ earlier one is broken.
 
 ## 1. Two decisions to make before writing more code
 
-### 1.1 What CPUID will claim (Step 0)
+### 1.1 What CPUID will claim (Step 0) - original proposal, superseded
 
-Claim **`POPCNT` + `SSE4.2` only**. Rationale:
+**Superseded (2026-12-06):** the shipped driver advertises POPCNT, SSE4.2, SSE4.1
+(emulated only on 65 nm parts) and XSAVE/OSXSAVE.  The code is the statement of
+truth: XSAVE is required by the Windows 11 25H2 loader (`Cpuid.c:30`,
+`Xsave.c:10`).  The original proposal is kept below for the record.
+
+Original proposal: claim **`POPCNT` + `SSE4.2` only**. Rationale:
 
 * Wolfdale already implements SSE4.1 natively — claiming it buys nothing and
   costs an emulation path that is unreachable on the target part but reachable
   on older models the driver accepts.
-* 25H2's documented hard requirements are POPCNT and SSE4.2. XSAVE, AES-NI,
-  PCLMULQDQ and MOVBE are **not** requirements (Windows 11 ran on Core 2, which
-  has none of them, until 24H2).
+* 25H2's documented hard requirements are POPCNT and SSE4.2; XSAVE/OSXSAVE
+  turned out to be required as well (the 25H2 loader stops before the kernel
+  without it — `Cpuid.c:30`, `Xsave.c:10`).  AES-NI, PCLMULQDQ and MOVBE are
+  **not** requirements (Windows 11 ran on Core 2, which has none of them, until
+  24H2).
 * Six instructions can be made bit-exact. Twenty cannot be made complete by
   adding cases.
 
@@ -107,7 +114,7 @@ With P0-2 not fixed, expect VM-entry failure reason 34 on the first launch.
 | # | Item | State |
 |---|---|---|
 | P1-1 | Decode I/O exit qualification as a size *code*, and implement INS/OUTS | **done** (`VmxExit.c`) |
-| P1-2 | Advertise POPCNT+SSE4.2 only; keep the XSAVE/AES/PCLMUL/MOVBE emulators as a safety net for software that executes them without checking. Reconcile `DxeMain.c`'s CPUID self-test (it asserted AESNI/PCLMUL/XSAVE **clear** while `Cpuid.c` set them) | **done** |
+| P1-2 | Advertise POPCNT + SSE4.2, plus SSE4.1 where emulated and XSAVE/OSXSAVE — the final policy, see §1.1 and `Cpuid.c:30`; keep the AES/PCLMUL/MOVBE emulators as a safety net for software that executes them without checking. Reconcile `DxeMain.c`'s CPUID self-test (it asserted AESNI/PCLMUL/XSAVE **clear** while `Cpuid.c` set them) | **done** |
 | P1-3 | Implement the six instructions exactly (§3), validated by the harness (§4) | open |
 | P1-4 | Fix the decoder: REX.B must not suppress SIB; RIP-relative operands; SIB no-base double displacement | **done** — `tests/decoder_matrix.exe`: 168 840/334 740 mismatches (50.4 %) before, **0 after** |
 | P1-5 | CPUID: return 0 for every leaf the host does not implement (leaf 7 is done; make it a general whitelist rather than a max-leaf test) | **partial** (`Cpuid.c`) |
