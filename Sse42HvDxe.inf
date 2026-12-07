@@ -194,3 +194,13 @@ gEfiCpuArchProtocolGuid
   #
   CLANGPDB:*_*_X64_CC_FLAGS = -mno-sse -mno-mmx -mno-red-zone
   GCC:*_*_X64_CC_FLAGS      = -mno-sse -mno-mmx -mno-red-zone
+  #
+  # These two are module-level, not platform-level, for a reason: the CI
+  # rig builds this module from OvmfPkg/OvmfPkgX64.dsc, whose
+  # [BuildOptions] do not carry the driver DSC's GCC link line.  Without
+  # them GenFw meets .eh_frame / linkonce sections it cannot convert (the
+  # driver DSC documents the same failure).  They are GCC-only; CLANGPDB
+  # is linked by lld-link.
+  #
+  GCC:*_*_X64_ASM_FLAGS     = -m64
+  GCC:*_*_X64_DLINK_FLAGS   = -Wl,--no-eh-frame-hdr,--no-ld-generated-unwind-info,--gc-sections -fno-lto
