@@ -221,7 +221,14 @@ jobs:
           set -euo pipefail
           # The decoder is compiled into the boot menu; it must build with no
           # firmware library and no libc, and with -Wall -Wextra, on gcc.
-          gcc -std=c99 -Wall -Wextra -Werror -ffreestanding -c \`n              -DGFX_HOST_BUILD -Ihw/fonts/gfxdecode -Ihw/fonts/gfxunpack-demo \`n              hw/fonts/gfxdecode/gfxdecode.c -o /tmp/gfxdecode.o
+          # Real newlines, each continued with a trailing backslash: an
+          # escaped "`n" in this block is two literal characters to bash, and
+          # gcc then treats `n as an input file and dies before the round
+          # trip runs ("linker input file not found: `n").  That failure has
+          # already masked the actual test once.
+          gcc -std=c99 -Wall -Wextra -Werror -ffreestanding -c \
+              -DGFX_HOST_BUILD -Ihw/fonts/gfxdecode -Ihw/fonts/gfxunpack-demo \
+              hw/fonts/gfxdecode/gfxdecode.c -o /tmp/gfxdecode.o
           echo "gfxdecode.c: freestanding, -Wall -Wextra -Werror clean"
 
       - name: Build the host tools (make)
