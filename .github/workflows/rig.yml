@@ -213,7 +213,7 @@ jobs:
   # block the rig.
   # ---------------------------------------------------------------------------
   ovmf:
-    name: build rig OVMF with driver + launcher embedded (Linux, GCCNOLTO)
+    name: build rig OVMF with driver + launcher embedded (Linux, CLANGPDB)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -225,7 +225,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            build-essential uuid-dev nasm acpica-tools python3
+            build-essential uuid-dev nasm acpica-tools python3 clang lld llvm
 
       # One cache for edk2 + BaseTools + the submodules + the OVMF build
       # objects.  Keyed by the edk2 commit and the runner OS (the Windows twin
@@ -238,11 +238,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: edk2
-          # v4 includes the hash of prepare-ovmf.ps1: the script patches the
+          # v5 uses CLANGPDB (the toolchain every historical rig used) and
+          # includes the hash of prepare-ovmf.ps1: the script patches the
           # platform DSC (PCDs), and a cached Build/ tree keyed only by the edk2
           # commit reuses stale AutoGen.h/objects, so a PCD change used to have
           # no effect on the built firmware at all.
-          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v4-${{ hashFiles('.github/scripts/prepare-ovmf.ps1') }}
+          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v5-${{ hashFiles('.github/scripts/prepare-ovmf.ps1') }}
 
       - name: Fetch edk2 ${{ env.EDK2_SHA }}
         if: steps.edk2-cache.outputs.cache-hit != 'true'
@@ -284,9 +285,13 @@ jobs:
           done
 
       # edksetup's Linux job: build the native host tools and create Conf/.
-      # The pinned edk2 names the GCC 5+ no-LTO toolchain "GCCNOLTO"; the
-      # LTO "GCC" tag is deliberately not used because this driver builds
-      # with -fno-lto.
+      # The firmware itself is built with CLANGPDB.  That is the toolchain
+      # every historical rig used, and lld-link emits the PE image directly;
+      # the GCC-family build compiles and links but its PEI/SEC exception
+      # path reset-loops in Bochs (exception 14 at the handler stack), which
+      # is a firmware-toolchain problem, not a driver one.  The driver still
+      # compiles and links under GCC in the build.yml path and in local GCC
+      # checks; this job's product is a bootable emulated firmware.
       - name: Build EDK II BaseTools (native, Linux)
         if: steps.edk2-cache.outputs.cache-hit != 'true'
         run: |
@@ -302,7 +307,7 @@ jobs:
 
       - name: Force our modules (only) to rebuild from this commit
         run: |
-          rm -rf "edk2/Build/OvmfX64/DEBUG_GCCNOLTO/X64/Sse42Hv"
+          rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/X64/Sse42Hv"
 
       - name: Build OVMF with Sse42HvDxe and the CI launcher embedded
         shell: pwsh
@@ -311,7 +316,7 @@ jobs:
             -EdkRoot (Resolve-Path edk2).Path `
             -RepoRoot (Resolve-Path .).Path `
             -OutDir out/ci-rig `
-            -Toolchain GCCNOLTO `
+            -Toolchain CLANGPDB `
             -PythonCommand python3 `
             -Threads 4
 
