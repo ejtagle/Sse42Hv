@@ -290,7 +290,7 @@ ASM_PFX(VmxAsmHostEntry):
     #------------------------------------------------------------------
     .set HOST_STACK_SHIFT, 15
 
-    movabs $ASM_PFX(mVmxHostStackPoolBase), %rdx
+    leaq ASM_PFX(mVmxHostStackPoolBase)(%rip), %rdx
     mov    (%rdx), %rdx              # RDX = pool base (0 = no pool)
     test   %rdx, %rdx
     jz     .Lcpuidx_cpuid
@@ -319,11 +319,11 @@ ASM_PFX(VmxAsmHostEntry):
     # both image copies exactly like the base, and the trampoline runs from the
     # relocated copy.
     #
-    movabs $ASM_PFX(mVmxHostStackPoolSlots), %rcx
+    leaq ASM_PFX(mVmxHostStackPoolSlots)(%rip), %rcx
     mov    (%rcx), %ecx              # ECX = slot count (zero-extends RCX)
     cmp    %rcx, %rax                # index >= slots -> use CPUID
     jae    .Lcpuidx_cpuid
-    movabs $ASM_PFX(gGuest), %r11
+    leaq ASM_PFX(gGuest)(%rip), %r11
     imul   $0x190, %rax, %rax
     add    %rax, %r11                # R11 = &gGuest[index]
     jmp    .Lcpuidx_have
@@ -354,7 +354,7 @@ ASM_PFX(VmxAsmHostEntry):
     jae    .Lcpuidx_fallback
 
     # Look up mApicIdToCpuIndex[APIC_ID] -> 0..63 or 0xFF (invalid).
-    movabs $ASM_PFX(mApicIdToCpuIndex), %rdx
+    leaq ASM_PFX(mApicIdToCpuIndex)(%rip), %rdx
     movzbl (%rdx, %rax), %eax     # EAX = CPU index (or 0xFF)
     cmp    $0xFF, %al
     je     .Lcpuidx_fallback
@@ -370,7 +370,7 @@ ASM_PFX(VmxAsmHostEntry):
     mov    %ebx, %eax             # EAX = 8-bit APIC ID
     cmp    $0x100, %eax
     jae    .Lhalt                 # invalid APIC ID: never fall back to BSP
-    movabs $ASM_PFX(mApicIdToCpuIndex), %rdx
+    leaq ASM_PFX(mApicIdToCpuIndex)(%rip), %rdx
     movzbl (%rdx, %rax), %eax     # EAX = CPU index (or 0xFF)
     cmp    $0xFF, %al
     je     .Lhalt                 # never alias an unknown AP to BSP state
@@ -382,7 +382,7 @@ ASM_PFX(VmxAsmHostEntry):
     # CPUID path: EAX = CPU index (0..63), compute R11 = &gGuest[index] =
     # gGuest + index * 0x190.  R11 is safe to clobber (guest R11 is on
     # the host stack).
-    movabs $ASM_PFX(gGuest), %r11
+    leaq ASM_PFX(gGuest)(%rip), %r11
     imul   $0x190, %rax, %rax
     add    %rax, %r11             # R11 = &gGuest[index]
 
@@ -872,7 +872,7 @@ ASM_PFX(VmxAsmPcmpistriStorm):
     jnz    .Lstorm_reg
     jmp    .Lstorm_ret
 .Lstorm_mem:
-    movabs $ASM_PFX(mVmxBenchStormBuf), %rdx
+    leaq ASM_PFX(mVmxBenchStormBuf)(%rip), %rdx
 .Lstorm_mem_loop:
     .byte  0x66,0x0F,0x3A,0x63,0x0A,0x41
     dec    %r8
@@ -1008,13 +1008,13 @@ ASM_PFX(VmxHostNmiHandler):
     cmpl    $0x100, %eax
     jae     .Lnmi_done
 .Lnmi_lookup:
-    movabs  $ASM_PFX(mApicIdToCpuIndex), %rdx
+    leaq  ASM_PFX(mApicIdToCpuIndex)(%rip), %rdx
     movzbl  (%rdx,%rax), %eax
     cmpb    $0xFF, %al
     je      .Lnmi_done
     cmpb    $64, %al
     jae     .Lnmi_done
-    movabs  $ASM_PFX(gVmxRootNmiPending), %rdx
+    leaq  ASM_PFX(gVmxRootNmiPending)(%rip), %rdx
     movb    $1, (%rdx,%rax)
 .Lnmi_done:
     popfq

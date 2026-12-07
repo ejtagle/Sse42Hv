@@ -198,6 +198,16 @@ def main():
 
         if "VmxAsmAbi.h" not in text:
             errors.append("%s: does not include VmxAsmAbi.h" % rel)
+        # An absolute symbol operand ($ASM_PFX(name), typically via movabs)
+        # emits a 32/64-bit absolute relocation.  The EDK II ELF/PIE link
+        # rejects or warns about it (text relocation), and the relocated image
+        # needs a base relocation the PE loader may not apply.  Use a
+        # RIP-relative LEA instead.
+        if re.search(r"\$ASM_PFX\(", text):
+            errors.append(
+                "%s: absolute symbol operand '$ASM_PFX(...)' - use a "
+                "RIP-relative leaq ASM_PFX(name)(%%rip) instead" % rel
+            )
         if efiapi_only:
             if "SSE42HV_ASM_EFIAPI_IS_MS" not in code:
                 errors.append(
