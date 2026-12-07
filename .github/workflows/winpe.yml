@@ -73,9 +73,17 @@ on:
         type: boolean
         default: false
       boot_budget_minutes:
-        description: "Wall-clock budget for the Bochs boot (the job cap is 60 min)"
+        description: "Wall-clock budget for the Bochs boot (the job cap is 120 min)"
         type: string
         default: "35"
+      bootmenu_budget_minutes:
+        description: "Budget for the boot-menu + WinPE arm (release image as the boot disk)"
+        type: string
+        default: "25"
+      require_bootmenu_console:
+        description: "Fail unless the boot-menu + WinPE arm reaches the WinPE console"
+        type: boolean
+        default: false
   schedule:
     # Nightly, off-peak.  A scheduled run always uses the default inputs, i.e.
     # the console stage is reported but not required.
@@ -122,7 +130,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bochs-win64
-          key: bochs-win-${{ env.BOCHS_SHA }}-v1-${{ hashFiles('hw/bochs/patches/**', 'hw/bochs/config-rig.h', 'hw/bochs/bxversion.h') }}
+          # v2 adds the pinned SeaBIOS: the boot-menu arm boots the release
+          # image as a legacy-BIOS disk in this same job, so the emulator
+          # artifact must carry the firmware that image was built for.
+          key: bochs-win-${{ env.BOCHS_SHA }}-v2-${{ hashFiles('hw/bochs/patches/**', 'hw/bochs/config-rig.h', 'hw/bochs/bxversion.h') }}
 
       - name: Fetch the pinned Bochs baseline
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -225,6 +236,9 @@ jobs:
           Copy-Item 'bochs-src\bochs\obj-release\bochs.exe' 'bochs-win64/bochs.exe' -Force
           Copy-Item 'bochs-src\bochs\bios\BIOS-bochs-latest' 'bochs-win64/' -Force
           Copy-Item 'bochs-src\bochs\bios\VGABIOS-lgpl\VGABIOS-lgpl-latest.bin' 'bochs-win64/' -Force
+          # The boot-menu arm boots the release image as a legacy-BIOS disk:
+          # SeaBIOS is the firmware that image is built for (docs/CI.md).
+          Copy-Item 'bochs-src\bochs\bios\SeaBIOS\bios.bin-1.16.0' 'bochs-win64/' -Force
           (Get-FileHash 'bochs-win64/bochs.exe' -Algorithm SHA256).Hash | Set-Content 'bochs-win64/SHA256SUMS.txt'
           Get-Content 'bochs-win64/SHA256SUMS.txt'
 
@@ -341,18 +355,23 @@ jobs:
   # ---------------------------------------------------------------------------
   winpe:
     name: build WinPE from the ADK and boot it in Bochs (Windows, in-job only)
-    needs: [bochs, firmware]
+    needs: [bochs, firmware, bootmenu-image]
     runs-on: windows-2025
-    timeout-minutes: 60
+    # Two boots now: the OVMF WinPE arm (budget 35 min by default) and the
+    # boot-menu arm (budget 25 min by default).  120 min leaves room for the
+    # ADK install, the media build and both budgets.
+    timeout-minutes: 120
 
     env:
       # Everything the image touches lives under the job's temp dir and is
       # deleted by the "Delete the WinPE media" step.
       WINPE_WORK: ${{ github.workspace }}\_winpe
       BOOT_BUDGET_MINUTES: ${{ github.event.inputs.boot_budget_minutes || '35' }}
+      BOOTMENU_BUDGET_MINUTES: ${{ github.event.inputs.bootmenu_budget_minutes || '25' }}
       STOP_AT: ${{ github.event.inputs.stop_at || 'bootmgr' }}
       REQUIRE_LOADER: ${{ github.event.inputs.require_loader || 'false' }}
       REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'false' }}
+      REQUIRE_BOOTMENU_CONSOLE: ${{ github.event.inputs.require_bootmenu_console || 'false' }}
 
     steps:
       - name: Check out the pushed commit
@@ -781,13 +800,122 @@ jobs:
           }
           exit $rc
 
+      # -----------------------------------------------------------------------
+      # Boot-menu matrix, WinPE cell (nightly): the *release-candidate* boot
+      # image is the BIOS boot disk, and the WinPE media this job just built
+      # (and must delete) is the second disk.  The image's own boot manager
+      # enumerates it, selects it after its 10 s timeout and starts the
+      # Windows Boot Manager.  Nothing else can call ExitBootServices in that
+      # chain, so the driver's exit summary is Windows' own handoff.
+      # -----------------------------------------------------------------------
+      - name: Boot the release-candidate image with the WinPE disk as second disk
+        if: always()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:WINPE_WORK 'run'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $image = Join-Path $env:WINPE_WORK 'winpe.img'
+          if (-not (Test-Path $image)) {
+            Write-Output "::error title=BOOTMENU WINPE::the WinPE disk was not built - nothing to boot"
+            exit 1
+          }
+          $rc = Join-Path $PWD 'rig\bootusb-image\Sse42Hv_BootUSB.img'
+          if (-not (Test-Path $rc)) {
+            Write-Output "::error title=BOOTMENU WINPE::the release-candidate image artifact is missing"
+            exit 1
+          }
+          $budget = [int]$env:BOOTMENU_BUDGET_MINUTES
+          Write-Output ("boot-menu + WinPE: rc={0} bytes, payload={1:N1} MB, budget={2} min" -f `
+            (Get-Item $rc).Length, ((Get-Item $image).Length/1MB), $budget)
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          python hw/release/probe_bootmenu.py `
+            --bochs (Join-Path $PWD 'rig\bochs-win64\bochs.exe') `
+            --bios (Join-Path $PWD 'rig\bochs-win64\bios.bin-1.16.0') `
+            --vgarom (Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin') `
+            --rc-image $rc `
+            --payload-image $image `
+            --mode winpe `
+            --out-dir $root --tag bootmenu `
+            --seconds ($budget * 60) --boot-deadline 240 `
+            --stop-marker 'WINPE-CONSOLE-REACHED|WINPE-WPEINIT-START' `
+            --vga-geom '1280x800x32,0xC0000000' `
+            --png (Join-Path $root 'bootmenu-console.png') `
+            --raw2png (Join-Path $PWD 'tools\raw2png.py') `
+            --require 'SSE42HV-BOOTMENU: begin' `
+            --require 'driver ACTIVE - KAT passed' `
+            --require 'SSE42HV-BOOTMENU: entries=[1-9]' `
+            --require 'SSE42HV-BOOTMENU: timeout - booting entry 1' `
+            --require 'SSE42HV-BOOTMENU: boot path=\\EFI\\BOOT\\BOOTX64\.EFI' `
+            --require-com2 'exit-summary why=ebs' `
+            --forbid 'GUEST TRIPLE FAULT' `
+            --forbid 'FATAL-HALT' `
+            --forbid 'FAIL-CLOSED' `
+            --forbid 'SSE42HV-BOOTMENU: boot FAILED'
+          $rcProbe = $LASTEXITCODE
+          $sw.Stop()
+          Write-Output ("boot-menu boot wall: {0:N1} s, probe rc={1}" -f $sw.Elapsed.TotalSeconds, $rcProbe)
+          "bootmenu_boot_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          # The probe's own assertion failures are already annotations; this
+          # step keeps the same rule as every other arm: a missing marker is a
+          # failure, never a skipped step.
+          if ($rcProbe -ne 0) { exit $rcProbe }
+
+      - name: "Assert: boot-menu -> WinPE payload -> Windows ExitBootServices"
+        if: always()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $args = @(
+            '-Com1', (Join-Path $root 'com1_bootmenu.out'),
+            '-Com2', (Join-Path $root 'com2_bootmenu.out'),
+            '-BochsLog', (Join-Path $root 'bochs_bootmenu.log'),
+            '-Mode', 'winpe',
+            '-Png', (Join-Path $root 'bootmenu-console.png')
+          )
+          if ($env:REQUIRE_BOOTMENU_CONSOLE -eq 'true') { $args += '-RequireConsole' }
+          $report = & ./.github/scripts/assert-bootmenu.ps1 @args 2>&1 | ForEach-Object { "$_" }
+          $rc = $LASTEXITCODE
+          $report | ForEach-Object { Write-Output $_ }
+          $report | Set-Content (Join-Path $root 'bootmenu-assertion.txt')
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
+          if ($rc -ne 0) {
+            $why = ($report | Where-Object { $_ -match '^\s*MISSING|^\s*FORBIDDEN|^BOOTMENU' }) -join ' || '
+            Write-Output "::error title=BOOTMENU WINPE ASSERT::$why"
+          }
+          exit $rc
+
+      - name: Record the boot-menu + WinPE evidence in the job summary
+        if: always()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:WINPE_WORK 'run'
+          {
+            echo "### Boot-menu matrix - release candidate + WinPE (emulated)"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            $rc = Join-Path $PWD 'rig\bootusb-image\Sse42Hv_BootUSB.img'
+            if (Test-Path $rc) {
+              echo ("| release image | ``{0}`` bytes, sha256 ``{1}`` |" -f (Get-Item $rc).Length, (Get-FileHash $rc -Algorithm SHA256).Hash.ToLower())
+            }
+            $png = Join-Path $root 'bootmenu-console.png'
+            if (Test-Path $png) {
+              echo ("| console PNG | ``{0}`` ({1:N0} bytes) |" -f $png, (Get-Item $png).Length)
+            } else {
+              echo "| console PNG | not captured (the WinPE console was not reached inside the budget) |"
+            }
+            echo "| boot log | com1_bootmenu.out / com2_bootmenu.out / bochs_bootmenu.log (artifact) |"
+            echo "| assertion | bootmenu-assertion.txt (artifact) |"
+          } >> $env:GITHUB_STEP_SUMMARY
+
       - name: "Licence boundary: the artifact set contains no image"
         if: always()
         shell: pwsh
         run: |
           # Mechanical proof that nothing derived from the WinPE media can be
-          # uploaded: the artifact step below names text files only, and this
-          # check fails if a payload file is anywhere near them.
+          # uploaded: the artifact step names text captures plus one console
+          # screenshot, and this check fails if a payload file is anywhere near
+          # them.
           $ErrorActionPreference = 'Stop'
           $art = Join-Path $env:WINPE_WORK 'run'
           if (-not (Test-Path $art)) { Write-Output "no artifact dir - nothing to upload"; exit 0 }
@@ -796,16 +924,18 @@ jobs:
             $bad | ForEach-Object { Write-Output ("PAYLOAD IN ARTIFACT SET: {0} ({1:N1} MB)" -f $_.FullName, ($_.Length/1MB)) }
             throw "a WinPE payload file reached the artifact directory - the boundary is broken"
           }
-          Write-Output "artifact set (text captures only):"
+          Write-Output "artifact set (text captures + one screenshot):"
           Get-ChildItem $art -File | ForEach-Object { Write-Output ("  {0,-24} {1,10:N0} B" -f $_.Name, $_.Length) }
 
-      - name: Upload the serial captures, the Bochs log and the assertion report
+      - name: Upload the serial captures, the Bochs log, the assertion and the PNG
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: winpe-output
-          # Explicit text files.  The disk image, the media tree and boot.wim
-          # are deliberately absent from this list (docs/CI.md).
+          # Explicit entries: text captures plus the boot-menu arm's console
+          # screenshot.  The disk image, the media tree and boot.wim are
+          # deliberately absent from this list (docs/CI.md); the raw
+          # framebuffer dump is not uploaded, only its PNG rendering.
           path: |
             ${{ github.workspace }}/_winpe/run/com1.out
             ${{ github.workspace }}/_winpe/run/com2.out
@@ -813,6 +943,13 @@ jobs:
             ${{ github.workspace }}/_winpe/run/bochs.stderr.txt
             ${{ github.workspace }}/_winpe/run/bochsrc.txt
             ${{ github.workspace }}/_winpe/run/assertion.txt
+            ${{ github.workspace }}/_winpe/run/com1_bootmenu.out
+            ${{ github.workspace }}/_winpe/run/com2_bootmenu.out
+            ${{ github.workspace }}/_winpe/run/bochs_bootmenu.log
+            ${{ github.workspace }}/_winpe/run/bochsrc_bootmenu.txt
+            ${{ github.workspace }}/_winpe/run/RESULT_bootmenu.json
+            ${{ github.workspace }}/_winpe/run/bootmenu-assertion.txt
+            ${{ github.workspace }}/_winpe/run/bootmenu-console.png
           if-no-files-found: warn
           retention-days: 14
 
@@ -841,3 +978,150 @@ jobs:
             throw "WinPE payload files remain on the runner after cleanup"
           }
           Write-Output "no WinPE media, .wim or disk image remains on the runner"
+  # ---------------------------------------------------------------------------
+  # BOOT-MENU MATRIX, image half (Windows): the release-candidate boot image
+  # from this commit.  This is the same assembly the release gate runs
+  # (driver prod + hw/release/bootmenu + hw/release/mk_bootusb.py +
+  # verify_bootusb.py) minus the publishing/probing, so the per-push arm boots
+  # the bytes a release would publish.
+  #
+  # EXPERIMENTAL: continue-on-error until the boot-menu arms have passed once;
+  # a failure annotates the exact step and does not turn the required rig gate
+  # red.  Remove the continue-on-error lines when the arms go green.
+  # ---------------------------------------------------------------------------
+  bootmenu-image:
+    name: boot-menu image - release-candidate bytes from this commit
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Set up the MSVC environment for EDK II BaseTools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install GNU make and the pinned NASM 3.02
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install make -y --no-progress
+          $zip = Join-Path $env:RUNNER_TEMP "nasm-3.02-win64.zip"
+          Invoke-WebRequest -Uri "https://www.nasm.us/pub/releasebuilds/3.02/win64/nasm-3.02-win64.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
+          $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
+          if (-not $nasm) { throw "nasm.exe not found after extraction" }
+          $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$($nasm.DirectoryName);$env:PATH"
+          $version = (& "$($nasm.FullName)" -v) -join " "
+          if ($version -notmatch "3\.02") { throw "NASM is not 3.02: $version" }
+          make --version
+          $version
+
+      # The same cache the `build` gate populates on this runner image: a warm
+      # cache makes this job a compile of this commit only.
+      - name: Restore the pinned edk2 tree and BaseTools
+        id: edk2-cache
+        uses: actions/cache@v4
+        with:
+          path: edk2
+          key: edk2-${{ runner.os }}-${{ env.EDK2_SHA }}-basertools-v2
+
+      - name: Fetch edk2 ${{ env.EDK2_SHA }}
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git init edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch --depth 1 origin $env:EDK2_SHA
+          git -C edk2 checkout -q FETCH_HEAD
+          if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
+
+      - name: Ensure the edk2 submodules the build parses
+        shell: pwsh
+        run: |
+          $subs = @(
+            @{ Path = "BaseTools/Source/C/BrotliCompress/brotli";        Probe = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h" },
+            @{ Path = "MdePkg/Library/MipiSysTLib/mipisyst";            Probe = "edk2\MdePkg\Library\MipiSysTLib\mipisyst\library\include" },
+            @{ Path = "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"; Probe = "edk2\MdeModulePkg\Library\BrotliCustomDecompressLib\brotli\c\include" }
+          )
+          foreach ($sub in $subs) {
+            if (-not (Test-Path $sub.Probe)) {
+              git -C edk2 submodule update --init --depth 1 $sub.Path
+              if ($LASTEXITCODE -ne 0) { git -C edk2 submodule update --init $sub.Path }
+              if (-not (Test-Path $sub.Probe)) { throw "submodule missing: $($sub.Path)" }
+            }
+          }
+
+      - name: Build EDK II BaseTools (GenFw, VfrCompile, ...)
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: edk2
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msCommon = "BaseTools\Source\C\Makefiles\ms.common"
+          $text = [System.IO.File]::ReadAllText($msCommon)
+          if ($text -match '/W4 /WX') { [System.IO.File]::WriteAllText($msCommon, $text.Replace('/W4 /WX', '/W4')) }
+          $vfrMake = "BaseTools\Source\C\VfrCompile\Makefile"
+          $vfr = [System.IO.File]::ReadAllText($vfrMake)
+          if ($vfr -match '/WX') { [System.IO.File]::WriteAllText($vfrMake, $vfr.Replace(' /WX', '')) }
+          cmd /c "edksetup.bat Rebuild"
+          if (-not (Test-Path "BaseTools\Bin\Win32\GenFw.exe")) {
+            throw "BaseTools build failed: BaseTools\Bin\Win32\GenFw.exe is missing"
+          }
+
+      - name: Build the shipping driver profile (prod), fail on any warning
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/release-efi -Profiles prod
+
+      - name: Build the boot manager
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-bootmenu.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/bootusb
+
+      - name: Assemble and verify the release-candidate image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python hw/release/mk_bootusb.py `
+            --driver out/release-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootusb/Sse42HvBootMenu.efi `
+            --out out/Sse42Hv_BootUSB.img `
+            --json out/bootusb_layout.json
+          python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB.img `
+            --layout out/bootusb_layout.json --json out/bootusb_verify.json
+          $hash = (Get-FileHash out/Sse42Hv_BootUSB.img -Algorithm SHA256).Hash.ToLower()
+          "$hash  Sse42Hv_BootUSB.img" | Set-Content out/Sse42Hv_BootUSB.img.sha256 -Encoding ASCII
+          Write-Output "boot-menu image: $((Get-Item out/Sse42Hv_BootUSB.img).Length) bytes sha256=$hash"
+          Write-Output "::notice title=BOOT-MENU IMAGE::$(Get-Content out/bootusb_verify.json -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 4 | Select-Object -First 1)"
+
+      - name: Keep cached edk2 free of this commit's build outputs
+        if: always()
+        shell: pwsh
+        run: if (Test-Path edk2\Build) { Remove-Item -Recurse -Force edk2\Build }
+
+      - name: Upload the release-candidate image and its structural proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootusb-image
+          path: |
+            out/Sse42Hv_BootUSB.img
+            out/Sse42Hv_BootUSB.img.sha256
+            out/bootusb_layout.json
+            out/bootusb_verify.json
+            out/release-efi/
+            out/bootusb/
+          if-no-files-found: error
+          retention-days: 14
+

@@ -276,8 +276,13 @@ def main(argv):
     ap.add_argument("--mbr", action="store_true")
     ap.add_argument("--boot0")
     ap.add_argument("--boot1")
+    # BPB volume label.  Callers that hand the image to DUET's boot menu use it
+    # so the menu's "volume N label=..." line names the payload disk; the
+    # default keeps the historical Clover output byte-identical.
+    ap.add_argument("--label", default="CLOVER")
     a, extra = ap.parse_known_args(argv[1:])
     a.files = extra
+    label = a.label.upper().encode("ascii")[:11].ljust(11)
 
     total_sectors = None
     if a.chs:
@@ -298,7 +303,7 @@ def main(argv):
         base = part_lba * fs.bps
         # shrink the volume description to the partition by carving it out
         part_sectors = fs.total
-        fs.boot_sector(base)
+        fs.boot_sector(base, volume_label=label)
         if a.boot1:
             # boot1f32 replaces the VBR code but the BPB must stay ours
             b1 = bytearray(open(a.boot1, "rb").read()[:512])
@@ -325,7 +330,7 @@ def main(argv):
         struct.pack_into("<I", fs.img, base + 28, part_lba)
         out = bytes(fs.img[:512]) + bytes(fs.img[512:base]) + bytes(fs.img[base:base + part_sectors * 512])
     else:
-        fs.boot_sector(0)
+        fs.boot_sector(0, volume_label=label)
         out = bytes(fs.img)
 
     open(a.image, "wb").write(out)

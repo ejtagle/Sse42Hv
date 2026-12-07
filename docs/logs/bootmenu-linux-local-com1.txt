@@ -1,0 +1,74 @@
+# Local validation run: release-candidate boot image + Linux loader on a second disk
+#
+# NOT a CI run and NOT a kernel boot.  The development host cannot build a Linux
+# vmlinux, so this run used the synthetic ELF64 container that the local rig
+# carries (same metadata as the CI kernel: physical e_entry=0x10000000,
+# phnum=5).  It stops where that synthetic image stops.  What it does show:
+#
+#   SeaBIOS -> the release-candidate image as ata0-master
+#     -> the boot manager -> Sse42HvDxe.efi ACTIVE (KAT passed)
+#     -> the menu enumerates volume 2 (the payload disk) with entries=1
+#     -> the 10 s timeout selects entry 1 and LoadImage+StartImage calls it
+#     -> harness/SelfTest.efi runs, reads the container through BX_LOADFILE
+#     -> its 5 s ReadyToBoot fallback fires (DUET signalled ReadyToBoot
+#        before the menu started it) and it reaches the kernel entry
+#     -> the synthetic kernel cannot be entered (low page allocation)
+#
+# Provenance: local Bochs 3.1 patched (hw/bochs commit 8012eb41a + the five
+# patches), SeaBIOS 1.16.0 from the pinned Bochs tree, image built by
+# work/Sse42HvDxe_rel out/Sse42Hv_BootUSB.img (release tree b9e9725; its
+# hw/release/bootmenu/Sse42HvBootMenu.c is byte-identical to this commit,
+# sha256 2D9A39E7...5E6529), payload disk from hw/release/mk_payload_disk.py,
+# CI loader SelfTest.efi from this commit, 1 vCPU, 1024 MiB, 1 GIPS.
+#
+# This log is the *pre-fix* behaviour: DUET does not let the loader reserve
+# 0x10000 as EfiReservedMemoryType, and a second local run showed 0x90000 is
+# refused too ("Incompatible memory types").  harness/SelfTest.c in this
+# commit adds the any-page fallback (boot_params is passed in %rsi on the
+# 64-bit entry, so it does not have to sit below 1 MiB); the CI arm runs the
+# fixed loader.  The log is kept because the DUET limitation is the finding.
+ConvertPages: failed to find range 3FEA0000 - 3FEA4FFF
+ConvertPages: failed to find range 3FEA5000 - 3FECFFFF
+ConvertPages: failed to find range 3FED0000 - 3FEFDFFF
+ConvertPages: failed to find range 3FEFE000 - 3FFFDFFF
+SSE42HV-BOOTMENU: begin
+SSE42HV-BOOTMENU: self image \EFI\BOOT\BOOTX64.EFI size=32672 (used to skip a second view of this volume)
+SSE42HV-BOOTMENU: driver image loaded - starting the entry point (KAT, VMXON, S3 policy)
+SSE42HV-BOOTMENU: driver entry point returned success
+SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed
+SSE42HV-BOOTMENU: cpus total=1 enabled=1
+SSE42HV-BOOTMENU: s3=refused acpi_rev=0
+SSE42HV-BOOTMENU: volume 0 label=SSE42HV hd0p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 1 label=SSE42HV hd1p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 2 label=LINPAY hd2p1 bytes=270532608
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 0
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 1
+SSE42HV-BOOTMENU: entry 1 volume=LINPAY hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=generic
+SSE42HV-BOOTMENU: entries=1
+SSE42HV-BOOTMENU: boot path=\EFI\BOOT\BOOTX64.EFI volume=LINPAY hd2p1
+Loading driver at 0x0003F9EE000 EntryPoint=0x0003F9EF1D8 SelfTest.efi
+[SELFTEST] entry
+[SELFTEST] ELF entry translation: 0x0000000000000006/0x0000000000000006 vectors OK
+[SELFTEST] buffer -> 0x0000000020000000
+[SELFTEST] load status -> 0x0000000000000001  magic -> 0x000000005a5a5a5a  size -> 0x00000000014e311e
+[SELFTEST] container: hv=0x0000000000000000 kernel=0x00000000014e27b0 initrd=0x000000000000095e
+[SELFTEST] kernel boot scheduled at ReadyToBoot
+[SELFTEST] kernel boot fallback timer armed (5 s, no ReadyToBoot)
+[SELFTEST] done
+SSE42HV-BOOTMENU: boot returned status=Success (the loader did not take over)
+  Boot returned Success - the loader did not take over  D???    ?2o?    ?Uo?   SSE42HV-BOOTMENU: volume 0 label=SSE42HV hd0p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 1 label=SSE42HV hd1p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 2 label=LINPAY hd2p1 bytes=270532608
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 0
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 1
+SSE42HV-BOOTMENU: entry 1 volume=LINPAY hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=generic
+[SELFTEST] kernel boot deferred to a timer callback
+[SELFTEST] timer fired - booting kernel
+[SELFTEST] ReadyToBoot: booting the injected kernel
+[SELFTEST] payload is an ELF64 vmlinux
+[SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005
+[SELFTEST] vmlinux: jump -> 0x0x0000000010000000 (e_entry=0x0x0000000010000000)
+ConvertPages: failed to find range 10000 - 10FFF
+[SELFTEST] vmlinux: low page allocation failed at 0x0000000000010000
+PEI_ASSERT!: [DxeCore] c:\users\ejtagle\documents\deepseek-harness\default-workspace\work\duet\edk2-201808\MdeModulePkg\Core\Dxe\Image\Image.c (1071): gEfiCurrentTpl < 16
+ERROR_UNRECOVERED:SOFTWARE_DXE_BS_DRIVER:ILLEGAL_SOFTWARE_STATE:0

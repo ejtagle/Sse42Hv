@@ -1,0 +1,59 @@
+# Published boot evidence: what is here, where it came from, what it shows
+
+This directory is the **text** half of the evidence the boot matrix publishes
+(`docs/CI.md`, "The boot matrix").  The bytes (full COM1/COM2 captures, the
+Bochs logs, the framebuffer PNGs) live in the workflow artifacts; this
+directory holds the small logs that are useful to read without an Actions
+login, with the provenance that makes each one citable.
+
+**Everything in here is emulated hardware.**  Bochs 3.1 with
+`cpu: model=core2_penryn_t9600`, not a board.  A log proves what the emulator
+did on the date and commit named in its header; it says nothing about the
+target machine.
+
+## Index
+
+| file | source | commit | date | what it shows |
+|---|---|---|---|---|
+| [`bootmenu-linux-local-com1.txt`](bootmenu-linux-local-com1.txt) | **local** validation run, no CI run ID | release image built by the release tree at `b9e9725` (its `Sse42HvBootMenu.c` is byte-identical to this tree); `harness/SelfTest.c` from this commit | 2026-12-07 | COM1: SeaBIOS boots the **release-candidate boot image** as the BIOS boot disk, the menu loads `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), enumerates the **second disk** (`volume 2 …`, `entries=1`), the 10 s timeout starts `harness/SelfTest.efi` from it, and the loader reaches the kernel entry.  The kernel itself is a **synthetic ELF64** (this host cannot build a vmlinux), so the log stops at the loader's low-page allocation; it is **not** a Linux boot |
+| [`bootmenu-linux-local-com2.txt`](bootmenu-linux-local-com2.txt) | same run | same | 2026-12-07 | COM2: DUET's console echo and the driver's log.  The image ships the **prod** profile (`DEBUG_ERROR`), so the INFO banner/KAT summary are not on the wire; the handoff line the arm asserts is `exit-summary why=ebs`, which this run never reached (see COM1) |
+
+## What the CI runs publish (artifact names to link)
+
+Per-push, `rig.yml` (`bootmenu-linux`, EXPERIMENTAL):
+
+| artifact | file | what it shows |
+|---|---|---|
+| `bootusb-image` | `Sse42Hv_BootUSB.img`, `bootusb_verify.json`, `bootusb_layout.json` | the release-candidate bytes the arm booted (sha256 also recorded in `RESULT_linux.json`) |
+| `bootmenu-linux-output` | `com1_linux.out` | the boot manager's `SSE42HV-BOOTMENU:` marker stream, the loader's progress, the **kernel console** (`Linux version 6.10.14`, `Run /init as init process`, `GUEST: DONE`) |
+| `bootmenu-linux-output` | `com2_linux.out` | DUET console echo + the driver's `exit-summary why=ebs` (the handoff proof) |
+| `bootmenu-linux-output` | `RESULT_linux.json`, `bochsrc_linux.txt`, `bochs_linux.log` | invocation, timings, stop reason, image/loader/BIOS hashes, the exact bochsrc |
+| `bootmenu-linux-output` | `assertion-evidence.txt`, `assertion-errors.txt`, `kat-audit.txt` | what the assertion observed and what (if anything) was missing |
+
+Nightly, `winpe.yml` (`bootmenu-winpe`, EXPERIMENTAL; same job as the OVMF
+WinPE arm):
+
+| artifact | file | what it shows |
+|---|---|---|
+| `winpe-output` | `com1_bootmenu.out`, `com2_bootmenu.out` | the menu starting the **Windows Boot Manager** from the WinPE disk, and the Windows OS loader's own `exit-summary why=ebs` |
+| `winpe-output` | `bootmenu-console.png` | a real `BX_VGA_RGB` framebuffer capture of the **WinPE console**, converted with `tools/raw2png.py`; the caption must say it is emulated and that the payload was the in-job WinPE media |
+| `winpe-output` | `bootmenu-assertion.txt`, `RESULT_bootmenu.json` | the staged verdict and the probe's record |
+| `bootusb-image` (same run) | `Sse42Hv_BootUSB.img` | the release-candidate image used as the boot disk |
+
+The WinPE media, `boot.wim` and the WinPE disk image are **never** uploaded:
+the arm builds them on the runner, boots them there, and deletes them in the
+same job (`docs/CI.md`, "The licence boundary").  The PNG is a screen capture,
+not media.
+
+## What is not here
+
+* **A Linux screenshot.**  The CI guest kernel has no framebuffer console and
+  the loader fills no `boot_params.screen_info`; its console is `ttyS0`.  A
+  `BX_VGA_RGB` frame would be blank.  Linux evidence is the COM1 log, not an
+  image.  This is a configuration limit, not a boot failure.
+* **A CI run ID for the local files above.**  They were produced before the
+  push that added the jobs, to tune the assertions and to prove the chain
+  locally; the CI run IDs for the same arms are recorded in `docs/CI.md` and in
+  the job annotations/artifacts of the run.
+* **S3.**  The boot-menu cells are one-vCPU configurations; the project's S3
+  rule requires two vCPUs, so S3 is not part of this matrix.

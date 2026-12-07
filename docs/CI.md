@@ -17,6 +17,14 @@ The short version:
 
 ## Current status (2026-12-07)
 
+**New in this round: the boot matrix.**  Two cells that had never been tested
+now have jobs: the **release-candidate boot image itself as the boot medium**
+with a Linux payload (`rig.yml` `bootmenu-image` + `bootmenu-linux`, per push)
+and with a WinPE payload (`winpe.yml` `bootmenu-winpe`, nightly).  Both are
+new and EXPERIMENTAL; their first runs' IDs are in the workflow history and
+the job annotations, and the matrix's "current status" column is the record.
+The rest of this page's numbers are from the runs named in each section.
+
 These are real runs on the hosted runners, not a design description.  The
 first green run was at **`5bb540c`** (PR #1, `ci/workflows`).  The branch was
 then rebased onto `master` and carries the correctness fixes this rig and the
@@ -136,10 +144,92 @@ boot result.
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 6-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; the five `.efi` files and their SHA256s are archived | the images are never booted; no PCD combination is exercised |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
-| `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 60 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2 | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
+| `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
 green check cannot be mistaken for a board result.
+
+## The boot matrix (added 2026-12-07)
+
+The matrix exists because the project supports **three** boot environments and
+had only ever tested two of them: OVMF (UEFI) in `rig.yml`/`winpe.yml`, and the
+release-candidate boot image's own external boot path only as far as its own
+menu.  The question this section answers is the one thing the release gate
+could not: **does the release-candidate image, as the boot medium, enumerate a
+second disk, start the loader on it, and fire the deferred VMLAUNCH inside that
+loader's `ExitBootServices`?**
+
+> **Every cell in this matrix is emulated hardware.**  No runner has a board
+> attached.  A green cell proves the behaviour in Bochs 3.1 with
+> `cpu: model=core2_penryn_t9600`; it proves nothing about the target board, a
+> real BIOS, or S3 on silicon.  `README.md` §8 remains authoritative.
+
+| boot environment | Linux payload | WinPE payload |
+|---|---|---|
+| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`, not yet re-run).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
+| **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
+| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: not yet run** (per push/PR, EXPERIMENTAL; this round added it).  `rig.yml` `bootmenu-linux`.  Boots the exact bytes `release.yml` would publish (`hw/release/mk_bootusb.py` output from the same driver prod profile + boot manager) as the BIOS boot disk, with `harness/SelfTest.efi` at `\EFI\BOOT\BOOTX64.EFI` on a second ATA disk.  Proves: SeaBIOS boots the image, the menu's own `Sse42HvDxe` load returns success, the menu **enumerates the second volume**, the 10 s timeout selects entry 1, `LoadImage`+`StartImage` really start the loader, the loader calls `ExitBootServices`, and the driver's `exit-summary why=ebs` (the only line the prod profile prints at the handoff) shows the VMX guest took that exit.  Then the **real 6.10.14 kernel must reach its initramfs `/init`** (`GUEST: DONE`) | **status: not yet run** (nightly, EXPERIMENTAL; this round added it).  `winpe.yml` `bootmenu-winpe`.  Same chain, payload = the WinPE media built in-job: the menu starts the Windows Boot Manager, which loads `boot.wim`; the Windows OS loader's own `ExitBootServices` is the only thing that can produce `exit-summary why=ebs` there.  Stage 4 (WinPE console) and the console PNG are budget-bound and only claimed when observed |
+
+**Why the second disk is on ATA, not USB.**  The release image's USB path is
+already the release gate's `usb-release`/`usb-payload` arms.  In the boot-menu
+arm the image is the **BIOS boot disk** (drive `0x80`), and the payload is on
+the secondary ATA channel: measured, DUET's ATA stack exposes the primary master
+(the boot disk, which is why the menu reports the boot volume twice) and the
+secondary master, but not the primary slave - and a payload disk whose MBR
+partition extends past the end of the image is silently not mounted at all.
+`hw/release/mk_payload_disk.py` exists to make both of those failures
+impossible: it pads the image so the partition ends exactly at the disk end and
+it refuses a boot file that is not an x86-64 EFI PE image.
+
+**What each new cell proves, and what it does not.**
+
+* `bootmenu-linux` proves the release candidate boots a **real Linux kernel**
+  *through its own boot manager* and that the hypervisor was loaded by that
+  menu rather than by firmware BDS.  The kernel is downloaded at the pinned tag
+  and never committed; the loader reads it through the emulator's `BX_LOADFILE`
+  test hook (the same mechanism every Linux arm uses), so the *disk* carries
+  the loader, not the kernel.  It does not prove the board, the USB transport,
+  a USB payload, S3, or that a real distribution's GRUB/shim payload works.
+* `bootmenu-winpe` proves the release candidate hands control to the **Windows
+  Boot Manager** from a second disk and that Windows' own loader calls
+  `ExitBootServices` under the hypervisor.  It does not prove a full Windows
+  installation, S3, or anything about silicon; the WinPE media is built on the
+  runner, booted there, and deleted there (the licence boundary in "The Windows
+  guest" is unchanged).
+* **S3 is deliberately absent from the boot-menu cells.**  The boot-menu image
+  is a one-vCPU configuration (the menu reports one logical CPU: DUET publishes
+  no MADT), and the project's rule is that an S3 arm must be the 2-vCPU
+  configuration.  S3 remains the OVMF `linux-s3` arm's business, which is red
+  and EXPERIMENTAL.
+
+**Budgets.**  `bootmenu-linux` is on the per-push path: the image build runs on
+`windows-2022` in parallel with the existing jobs and reuses `build.yml`'s edk2
+cache; the boot itself measured **117 s** on the development host at 1 GIPS
+(menu + timeout + loader + the loader's 5 s ReadyToBoot fallback).  The job cap
+is 20 min, the probe's hard cap 600 s, and the run stops as soon as the guest
+prints `GUEST: DONE`/`Kernel panic`.  `bootmenu-winpe` is nightly only and is a
+second boot inside the existing `winpe` job (cap raised to 120 min; the arm's
+own budget defaults to 25 min).
+
+**What is published, and where.**
+
+| artefact | where | what it shows |
+|---|---|---|
+| release-candidate image + `bootusb_verify.json` | `bootusb-image` artifact, both workflows | the exact bytes the arm booted (sha256 in `RESULT_*.json`) |
+| COM1 capture (`com1_bootmenu.out`) | `bootmenu-linux-output` artifact | the menu marker stream, the loader's progress, the kernel console (`console=ttyS0`) |
+| COM2 capture (`com2_bootmenu.out`) | `bootmenu-linux-output` artifact | DUET's console echo and the driver's `exit-summary why=ebs` |
+| `RESULT_linux.json`, `bochsrc_linux.txt`, `bochs_linux.log` | `bootmenu-linux-output` artifact | the invocation, timings, stop reason and the image/loader/BIOS hashes |
+| console PNG (`bootmenu-console.png`) | `winpe-output` artifact | a real `BX_VGA_RGB` framebuffer capture of the **WinPE console**, converted with `tools/raw2png.py` |
+| small text logs + provenance | [`docs/logs/`](logs/README.md) | the local validation run that tuned the assertions, indexed for the wiki |
+
+**There is no Linux PNG in this round, and the reason is configuration, not a
+boot.**  The CI guest kernel is built with no EFI, no framebuffer console and
+no `CONFIG_VT`-graphics path (`hw/ci/guest/x86_64_ci.config`), and the loader
+does not fill `boot_params.screen_info`; its console is `ttyS0`.  A
+`BX_VGA_RGB` capture would therefore be a blank framebuffer and publishing it
+would be a lie.  Linux evidence is the COM1/COM2 text; the framebuffer capture
+path is the WinPE cell, which does run a graphics console.
+
 
 ## What each workflow actually does
 
@@ -225,7 +315,13 @@ The required jobs are `bochs`, `kernel` (the Linux guest build), `ovmf` (the
 three firmware variants) and `boot` (the original single-vCPU launcher arm).
 The three Linux guest boot arms are separate, experimental
 (`continue-on-error`) jobs described in "The Linux guest arms" below; they do
-not gate the run while they are blocked.
+not gate the run while they are blocked.  Two more experimental jobs carry the
+boot-menu matrix's Linux cell: `bootmenu-image` (windows-2022 - the
+release-candidate image from this commit, built exactly as the release gate
+builds it) and `bootmenu-linux` (ubuntu-latest - the image as the legacy-BIOS
+boot disk with `harness/SelfTest.efi` on a second ATA disk).  Both are
+`continue-on-error` and named EXPERIMENTAL until the arm has passed once; see
+"The boot matrix" above.
 
 Each required job is cached by the exact upstream input:
 
@@ -815,7 +911,7 @@ the job summary the workflow writes:
 | DISM mount + `startnet.cmd` + commit | **14-20 s** | `boot.wim` ~340 MB |
 | assemble the FAT32 MBR disk | **6-8 s** | 513.8 MB image (geometry 1044/16/63) |
 | boot in Bochs to the furthest stage | **budget-bound** | default boot budget 35 min inside a 60 min job |
-| **whole `winpe` job** | **~15 min** when the guest stops early, up to the 60 min cap | |
+| **whole `winpe` job** | **~15 min** when the guest stops early, up to the 120 min cap | |
 
 Job-level costs that come from the other two jobs: the patched Bochs builds in
 **100 s** cold (83 s of MSBuild) and restores from its cache in **15 s**; the
@@ -927,6 +1023,14 @@ authoritative list of what is and is not verified.
   rows in `README.md` §8 (driver on the target board, S3 on silicon, a full
   Windows 11 installation, 65 nm Core 2 execution, NetBurst, the USB boot
   path) remain exactly as they are.  CI adds emulated evidence only.
+* **Every boot-matrix cell is emulated.**  Including the release-candidate
+  image cell: the image is the repository's own bytes, but the machine is
+  Bochs + SeaBIOS, not the board.  A green `bootmenu-linux`/`bootmenu-winpe`
+  cell does not say a USB stick made from the release boots a real machine.
+* **Clover as a CI boot environment.**  The Clover legacy-BIOS chain exists as
+  local rig work only (`hw/duet`, `hw/docs`); no CI job boots Clover, and this
+  round did not add one (the release-candidate cell is the legacy-BIOS cell
+  that matters).
 * **S3 on silicon.** The Linux S3 arm is experimental and currently blocked
   by the driver's deferred launch gate (see above); even when it is green it
   is emulated hardware, not the board, and the rig performs one boot that
@@ -952,11 +1056,13 @@ authoritative list of what is and is not verified.
 ## Limits and maintenance
 
 * Timeouts: `verify` 10 min, `build` 20 min, `rig` 20 min per build job and
-  15 min for the boot job; `winpe` 60 min (the ADK install and the WinPE
-  boot are the slow parts, and the boot budget defaults to 35 min); expected warm-cache times are far below that.  A
-  cold `rig` run has to build Bochs and OVMF once; both caches are keyed by
-  the pinned upstream commits and the patch hashes, so later runs only
-  rebuild the driver/launcher.
+  15 min for the boot job (`bootmenu-image` 30 min, `bootmenu-linux` 20 min);
+  `winpe` 120 min because it now runs two boots (the ADK install, the WinPE
+  boot and the boot-menu boot are the slow parts; the budgets default to 35 and
+  25 min).  Expected warm-cache times are far below that.  A cold `rig` run has
+  to build Bochs and OVMF once; both caches are keyed by the pinned upstream
+  commits and the patch hashes, so later runs only rebuild the
+  driver/launcher.
 * No secrets are needed; `permissions: contents: read` is set on every
   workflow.
 * The profile PCD table lives in `.github/scripts/build-profiles.ps1`; change

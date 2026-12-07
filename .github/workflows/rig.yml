@@ -113,10 +113,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bochs-bin
-          # The literal v2 invalidates binaries built before the channel was
-          # made portable; the hash covers the patches and this workflow's
-          # configure line.
-          key: bochs-${{ runner.os }}-v3-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
+          # The literal v4 adds the pinned SeaBIOS to the artifact: the
+          # boot-menu arm boots the release image as a *legacy-BIOS* disk, so
+          # it needs SeaBIOS (the release probe uses the same pinned copy).
+          # v3 invalidated binaries built before the channel was made portable;
+          # the hash covers the patches and this workflow's configure line.
+          key: bochs-${{ runner.os }}-v4-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
 
       - name: Fetch the pinned Bochs baseline
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -174,8 +176,14 @@ jobs:
           cp bochs-src/bochs/bochs bochs-bin/bochs
           cp bochs-src/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin bochs-bin/
           cp bochs-src/bochs/bios/BIOS-bochs-latest bochs-bin/
+          # The release-candidate image is a legacy-BIOS image, so the
+          # boot-menu arm boots it under the SeaBIOS the pinned baseline ships
+          # (the same copy the release probe uses).  A missing file is fatal:
+          # falling back to a distribution SeaBIOS would make the arm depend on
+          # the runner image instead of the pin.
+          cp bochs-src/bochs/bios/SeaBIOS/bios.bin-1.16.0 bochs-bin/
           chmod +x bochs-bin/bochs
-          ( cd bochs-bin && sha256sum bochs > SHA256SUMS )
+          ( cd bochs-bin && sha256sum bochs bios.bin-1.16.0 > SHA256SUMS )
           cat bochs-bin/SHA256SUMS
 
       # Proves the POSIX half of the remote debugger port.  The client is the
@@ -444,6 +452,18 @@ jobs:
           test -f out/ci-rig/OVMF-ci-launcher.fd
           test -f out/ci-rig/OVMF-ci-linux.fd
           test -f out/ci-rig/OVMF-ci-x2.fd
+
+      # The boot-menu arm puts this exact loader on the payload disk and lets
+      # the *release image's menu* start it.  Publishing it with the firmware
+      # artifact keeps one build of harness/SelfTest.c in the run.
+      - name: Publish the CI loader for the boot-menu payload disk
+        run: |
+          set -euo pipefail
+          loader="edk2/Build/OvmfX64/DEBUG_CLANGPDB/X64/SelfTest.efi"
+          test -f "$loader"
+          cp "$loader" out/ci-rig/SelfTest.efi
+          ( cd out/ci-rig && sha256sum SelfTest.efi )
+          echo "::notice title=CI LOADER::SelfTest.efi $(stat -c%s out/ci-rig/SelfTest.efi) bytes sha256=$(sha256sum out/ci-rig/SelfTest.efi | cut -d' ' -f1)"
 
       - name: Upload the rig firmware variants
         uses: actions/upload-artifact@v4
@@ -910,6 +930,294 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rig-output-linux-s3
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # BOOT-MENU MATRIX, image half (Windows): the release-candidate boot image
+  # from this commit.  This is the same assembly the release gate runs
+  # (driver prod + hw/release/bootmenu + hw/release/mk_bootusb.py +
+  # verify_bootusb.py) minus the publishing/probing, so the per-push arm boots
+  # the bytes a release would publish.
+  #
+  # EXPERIMENTAL: continue-on-error until the boot-menu arms have passed once;
+  # a failure annotates the exact step and does not turn the required rig gate
+  # red.  Remove the continue-on-error lines when the arms go green.
+  # ---------------------------------------------------------------------------
+  bootmenu-image:
+    name: boot-menu image - release-candidate bytes from this commit
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Set up the MSVC environment for EDK II BaseTools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install GNU make and the pinned NASM 3.02
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install make -y --no-progress
+          $zip = Join-Path $env:RUNNER_TEMP "nasm-3.02-win64.zip"
+          Invoke-WebRequest -Uri "https://www.nasm.us/pub/releasebuilds/3.02/win64/nasm-3.02-win64.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
+          $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
+          if (-not $nasm) { throw "nasm.exe not found after extraction" }
+          $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$($nasm.DirectoryName);$env:PATH"
+          $version = (& "$($nasm.FullName)" -v) -join " "
+          if ($version -notmatch "3\.02") { throw "NASM is not 3.02: $version" }
+          make --version
+          $version
+
+      # The same cache the `build` gate populates on this runner image: a warm
+      # cache makes this job a compile of this commit only.
+      - name: Restore the pinned edk2 tree and BaseTools
+        id: edk2-cache
+        uses: actions/cache@v4
+        with:
+          path: edk2
+          key: edk2-${{ runner.os }}-${{ env.EDK2_SHA }}-basertools-v2
+
+      - name: Fetch edk2 ${{ env.EDK2_SHA }}
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git init edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch --depth 1 origin $env:EDK2_SHA
+          git -C edk2 checkout -q FETCH_HEAD
+          if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
+
+      - name: Ensure the edk2 submodules the build parses
+        shell: pwsh
+        run: |
+          $subs = @(
+            @{ Path = "BaseTools/Source/C/BrotliCompress/brotli";        Probe = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h" },
+            @{ Path = "MdePkg/Library/MipiSysTLib/mipisyst";            Probe = "edk2\MdePkg\Library\MipiSysTLib\mipisyst\library\include" },
+            @{ Path = "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"; Probe = "edk2\MdeModulePkg\Library\BrotliCustomDecompressLib\brotli\c\include" }
+          )
+          foreach ($sub in $subs) {
+            if (-not (Test-Path $sub.Probe)) {
+              git -C edk2 submodule update --init --depth 1 $sub.Path
+              if ($LASTEXITCODE -ne 0) { git -C edk2 submodule update --init $sub.Path }
+              if (-not (Test-Path $sub.Probe)) { throw "submodule missing: $($sub.Path)" }
+            }
+          }
+
+      - name: Build EDK II BaseTools (GenFw, VfrCompile, ...)
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: edk2
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msCommon = "BaseTools\Source\C\Makefiles\ms.common"
+          $text = [System.IO.File]::ReadAllText($msCommon)
+          if ($text -match '/W4 /WX') { [System.IO.File]::WriteAllText($msCommon, $text.Replace('/W4 /WX', '/W4')) }
+          $vfrMake = "BaseTools\Source\C\VfrCompile\Makefile"
+          $vfr = [System.IO.File]::ReadAllText($vfrMake)
+          if ($vfr -match '/WX') { [System.IO.File]::WriteAllText($vfrMake, $vfr.Replace(' /WX', '')) }
+          cmd /c "edksetup.bat Rebuild"
+          if (-not (Test-Path "BaseTools\Bin\Win32\GenFw.exe")) {
+            throw "BaseTools build failed: BaseTools\Bin\Win32\GenFw.exe is missing"
+          }
+
+      - name: Build the shipping driver profile (prod), fail on any warning
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/release-efi -Profiles prod
+
+      - name: Build the boot manager
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-bootmenu.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/bootusb
+
+      - name: Assemble and verify the release-candidate image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python hw/release/mk_bootusb.py `
+            --driver out/release-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootusb/Sse42HvBootMenu.efi `
+            --out out/Sse42Hv_BootUSB.img `
+            --json out/bootusb_layout.json
+          python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB.img `
+            --layout out/bootusb_layout.json --json out/bootusb_verify.json
+          $hash = (Get-FileHash out/Sse42Hv_BootUSB.img -Algorithm SHA256).Hash.ToLower()
+          "$hash  Sse42Hv_BootUSB.img" | Set-Content out/Sse42Hv_BootUSB.img.sha256 -Encoding ASCII
+          Write-Output "boot-menu image: $((Get-Item out/Sse42Hv_BootUSB.img).Length) bytes sha256=$hash"
+          Write-Output "::notice title=BOOT-MENU IMAGE::$(Get-Content out/bootusb_verify.json -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 4 | Select-Object -First 1)"
+
+      - name: Keep cached edk2 free of this commit's build outputs
+        if: always()
+        shell: pwsh
+        run: if (Test-Path edk2\Build) { Remove-Item -Recurse -Force edk2\Build }
+
+      - name: Upload the release-candidate image and its structural proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootusb-image
+          path: |
+            out/Sse42Hv_BootUSB.img
+            out/Sse42Hv_BootUSB.img.sha256
+            out/bootusb_layout.json
+            out/bootusb_verify.json
+            out/release-efi/
+            out/bootusb/
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # BOOT-MENU MATRIX, Linux half (per push): the release image is the BIOS boot
+  # disk, a second ATA disk carries harness/SelfTest.efi, and the real Linux
+  # 6.10.14 kernel must reach its initramfs /init.  See docs/CI.md.
+  #
+  # EXPERIMENTAL: continue-on-error until this arm has passed once.
+  # ---------------------------------------------------------------------------
+  bootmenu-linux:
+    name: boot-menu + Linux payload - EXPERIMENTAL, not required
+    needs: [bochs, ovmf, kernel, bootmenu-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs (with the pinned SeaBIOS)
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the CI loader
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Download the Linux guest container
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-guest
+          path: rig/guest
+
+      - name: Download the release-candidate boot image
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: rig/bootusb
+
+      - name: Locate the KAT floor in the source (evidence, not a hard-coded total)
+        run: |
+          set -o pipefail
+          mkdir -p rig
+          python3 tools/kat_registration.py | tee rig/kat-audit.txt
+
+      - name: Build the payload disk (second disk, \\EFI\\BOOT\\BOOTX64.EFI = CI loader)
+        run: |
+          set -euo pipefail
+          test -f rig/ovmf/SelfTest.efi
+          python3 hw/release/mk_payload_disk.py \
+            --out rig/payload-linux.img \
+            --label LINPAY \
+            --json rig/payload-layout.json \
+            --file "EFI/BOOT/BOOTX64.EFI=$PWD/rig/ovmf/SelfTest.efi"
+          sha256sum rig/bootusb/Sse42Hv_BootUSB.img rig/payload-linux.img
+
+      - name: Run the emulator - release image as the boot disk, kernel payload on disk 2
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          python3 hw/release/probe_bootmenu.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --rc-image rig/bootusb/Sse42Hv_BootUSB.img \
+            --payload-image rig/payload-linux.img \
+            --payload-layout rig/payload-layout.json \
+            --container rig/guest/guest-normal.bin \
+            --mode linux \
+            --out-dir rig --tag linux \
+            --seconds 600 --boot-deadline 240 \
+            --stop-marker 'Kernel panic|GUEST: (DONE|FAIL)|SELFTEST\] (emulator did not provide|kernel boot timer create failed|vmlinux: (low page allocation failed|is neither|is not covered))' \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed' \
+            --require 'SSE42HV-BOOTMENU: entries=[1-9]' \
+            --require 'SSE42HV-BOOTMENU: timeout - booting entry 1' \
+            --require '\[SELFTEST\] entry' \
+            --require-com2 'exit-summary why=ebs' \
+            --forbid 'GUEST TRIPLE FAULT' \
+            --forbid 'FATAL-HALT' \
+            --forbid 'FAIL-CLOSED' \
+            --forbid 'SSE42HV-BOOTMENU: boot FAILED'
+
+      - name: Summarize the captures for the public annotations
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in @('rig/com1_linux.out','rig/com2_linux.out','rig/bochs_linux.log','rig/bochsrc_linux.txt')) {
+            if (Test-Path $name) {
+              $content = [System.IO.File]::ReadAllText($name)
+              $last = ((($content -split "`n") | Select-Object -Last 5) -join " | ") -replace "[`r`t`0]", " "
+              if ($last.Length -gt 700) { $last = $last.Substring($last.Length - 700) }
+              Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
+            } else {
+              Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
+            }
+          }
+
+      - name: "Assert: menu -> second disk -> payload -> deferred VMLAUNCH -> Linux init"
+        if: always()
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-bootmenu.ps1 `
+            -Com1 rig/com1_linux.out -Com2 rig/com2_linux.out `
+            -BochsLog rig/bochs_linux.log -KatAudit rig/kat-audit.txt -Mode linux
+
+      - name: Publish the assertion result as annotations
+        if: always()
+        shell: bash
+        run: |
+          if [ -s rig/assertion-errors.txt ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=BOOTMENU ASSERTION::$line"; fi
+            done < rig/assertion-errors.txt
+          elif [ -f rig/assertion-errors.txt ]; then
+            echo "::notice title=BOOTMENU ASSERTION::clean (every required marker observed, no forbidden marker)"
+          else
+            echo "::error title=BOOTMENU ASSERTION::assert-bootmenu.ps1 crashed before writing rig/assertion-errors.txt"
+          fi
+          if [ -f rig/RESULT_linux.json ]; then
+            echo "::notice title=BOOTMENU RESULT::$(tr -d '\n' < rig/RESULT_linux.json | cut -c1-1900)"
+          fi
+          if [ -s rig/assertion-evidence.txt ]; then
+            echo "::notice title=BOOTMENU EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
+          fi
+          if [ -f rig/com1_linux.out ]; then
+            echo "::notice title=KERNEL COM1 TAIL::$(grep -aE 'Linux version|Run /init|GUEST:|Kernel panic|SELFTEST' rig/com1_linux.out | tail -8 | tr '\n' ' ' | cut -c1-1900)"
+          fi
+
+      - name: Upload the boot-menu + Linux evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootmenu-linux-output
           path: rig/
           if-no-files-found: warn
           retention-days: 14

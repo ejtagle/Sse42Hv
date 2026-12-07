@@ -12,8 +12,12 @@ and the boot manager into one redistributable USB image:
 | `mk_bootusb.py` | the committed image builder (MBR + one active FAT32 partition) |
 | `verify_bootusb.py` | independent structural verifier (re-parses the image, compares with the builder's manifest) |
 | `probe_bootusb.py` | boots the image in Bochs/SeaBIOS and asserts what the operator would see |
+| `mk_payload_disk.py` | builds the **second disk** of the boot matrix (FAT32 + MBR, `\EFI\BOOT\BOOTX64.EFI` = the payload, padded so the partition ends at the disk end) |
+| `probe_bootmenu.py` | boots the release image as the BIOS boot disk with that payload disk attached and asserts the menu -> second disk -> `ExitBootServices` chain |
 | `../../.github/scripts/build-bootmenu.ps1` | CI/local build of the two applications |
+| `../../.github/scripts/assert-bootmenu.ps1` | strict marker assertions for the `linux` and `winpe` boot-menu cells |
 | `../../.github/workflows/release.yml` | the gate: build, probe (USB **and** ATA), publish |
+| `../../.github/workflows/rig.yml` | `bootmenu-image` + `bootmenu-linux`: the release candidate as the boot medium, per push |
 
 ## What the image is
 
@@ -140,6 +144,70 @@ python hw\release\probe_bootusb.py `
   --require 'SSE42HV-BOOTMENU: begin' --require 'driver ACTIVE - KAT passed' `
   --require 'entries=0' --require 'no bootable media - halting'
 ```
+
+## The boot-menu matrix: the release image as the boot medium
+
+The release gate proves the image boots and that its menu can start a loader
+that is on the *same* volume (the `usb-payload` arm adds `\shellx64.efi` to a
+copy of the image).  It never proved the thing the image exists for: that on a
+machine with a second disk, the menu **finds the second disk**, boots the
+loader on it, and the hypervisor's deferred `VMLAUNCH` fires inside *that*
+loader's `ExitBootServices`.
+
+`probe_bootmenu.py` boots exactly that configuration:
+
+```
+SeaBIOS -> release-candidate image (ata0-master, drive 0x80)
+        -> DUET BDS -> \EFI\BOOT\BOOTX64.EFI (this project's boot manager)
+        -> \Sse42HvDxe.efi (STARTED BY THE MENU, not by firmware BDS)
+        -> menu enumerates every SimpleFileSystem volume, finds the second disk
+        -> 10 s timeout selects entry 1 -> LoadImage + StartImage the payload
+        -> the payload calls ExitBootServices
+           -> the driver's deferred VMLAUNCH fires inside that call
+           -> COM2 says "exit-summary why=ebs"
+```
+
+The payload disk is built by `mk_payload_disk.py` from a file the job already
+built: `harness/SelfTest.efi` (Linux cell, reads the pinned kernel through the
+emulator's `BX_LOADFILE` hook) or the WinPE boot manager that the `winpe`
+workflow assembles on its own runner and deletes there (WinPE cell).
+
+Two measured facts are encoded in `mk_payload_disk.py` because both fail
+silently and cost a debugging round each:
+
+* the MBR partition must end **at** the end of the image.  `mkfat32.py` sizes
+  the FAT volume from `--size-mb` and then writes a partition starting at LBA
+  2048, so a caller that passes the volume size gets a partition one MiB past
+  the end of the file; DUET's `PartitionDxe` then rejects it, the menu reports
+  no second volume, and the arm looks like "the menu cannot see disks";
+* `\EFI\BOOT\BOOTX64.EFI` must be a **PE/COFF x86-64 EFI image**.  A raw
+  `vmlinux` or a script makes DUET's `LoadImage` return `EFI_UNSUPPORTED` and
+  the menu prints `Boot failed` instead of starting anything.
+
+The second disk is on the secondary ATA channel on purpose: measured, DUET's
+ATA stack exposes the primary master (the boot disk - which is why the menu
+reports the boot volume twice) and the secondary master, but not the primary
+slave.  The image's *USB* boot path stays the release gate's arms; a `usb_ohci`
+payload disk would also have needed an OHCI driver DUET does not ship.
+
+```
+# Linux cell (per push, rig.yml bootmenu-linux):
+python3 hw/release/mk_payload_disk.py --out out/payload-linux.img --label LINPAY \
+    --file 'EFI/BOOT/BOOTX64.EFI=out/ci-rig/SelfTest.efi'
+python3 hw/release/probe_bootmenu.py \
+    --bochs bochs-bin/bochs --bios bochs-bin/bios.bin-1.16.0 \
+    --vgarom bochs-bin/VGABIOS-lgpl-latest.bin \
+    --rc-image out/Sse42Hv_BootUSB.img --payload-image out/payload-linux.img \
+    --container guest-out/guest-normal.bin --mode linux \
+    --out-dir out/probe --tag linux --seconds 600
+```
+
+The release image's driver is the **prod** profile: its
+`PcdDebugPrintErrorLevel` is `DEBUG_ERROR`, so the INFO banner and the KAT
+summary are compiled out.  The arm asserts on what prod does print at the
+handoff (`exit-summary why=ebs`) and on the boot manager's own
+`driver ACTIVE - KAT passed` line - it does not pretend to see a KAT total the
+shipping image does not log.
 
 ## Licence: what is in the image
 

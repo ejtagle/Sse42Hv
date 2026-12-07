@@ -592,9 +592,66 @@ BootVmlinux (
   // The low pages are reserved before ExitBootServices so the guest cannot
   // reuse them for its own boot_params/cmdline/stack.
   //
-  for (i = 0; i < 3; i++) {
-    Addr = (i == 0) ? BootParamsPhys : ((i == 1) ? CmdLinePhys : StackPhys);
-    Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, 1, &Addr);
+  // Two address windows are tried.  OVMF exposes 0x10000/0x20000/0x30000 and
+  // that is the historical layout; DUET - the legacy-BIOS firmware the
+  // release-candidate boot-menu image ships - does not publish 0x10000 as
+  // conventional memory, and AllocatePages(AllocateAddress) there fails with
+  // "ConvertPages: failed to find range 10000 - 10FFF".  Measured on the
+  // boot-menu rig, where the menu starts this loader after ExitBootServices
+  // has already been signalled.  The second window stays below 640 KiB, which
+  // is all the boot protocol's zero page needs; the kernel is entered with
+  // boot_params in %rsi, not at a fixed address.
+  //
+  {
+    UINTN  Window;
+    UINT64 Bases[2][3] = {
+      { 0x10000, 0x20000, 0x30000 },
+      { 0x90000, 0x91000, 0x92000 },
+    };
+
+    Status = EFI_NOT_FOUND;
+    for (Window = 0; Window < 2; Window++) {
+      Addr  = 0;
+      Status = EFI_SUCCESS;
+      for (i = 0; i < 3; i++) {
+        Addr = (EFI_PHYSICAL_ADDRESS)Bases[Window][i];
+        Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, 1, &Addr);
+        if (EFI_ERROR (Status)) {
+          break;
+        }
+      }
+      if (!EFI_ERROR (Status)) {
+        BootParamsPhys = (EFI_PHYSICAL_ADDRESS)Bases[Window][0];
+        CmdLinePhys    = (EFI_PHYSICAL_ADDRESS)Bases[Window][1];
+        StackPhys      = (EFI_PHYSICAL_ADDRESS)Bases[Window][2];
+        if (Window != 0) {
+          Serial ("[SELFTEST] vmlinux: low pages at the 0x90000 window (0x10000 unavailable)\r\n");
+        }
+        break;
+      }
+    }
+    if (EFI_ERROR (Status)) {
+      //
+      // Neither low window is allocatable as reserved memory.  DUET's DXE
+      // core refuses both (measured: "ConvertPages: failed to find range
+      // 10000" and then "Incompatible memory types" at 0x90000), so fall back
+      // to any three reserved pages below 4 GiB.  The x86-64 boot protocol
+      // receives boot_params in %rsi and copies it into the kernel's own
+      // static zero page immediately, so the zero page does *not* have to sit
+      // below 1 MiB when the entry is the 64-bit one - only the real-mode
+      // trampoline needs a low address, and this loader never uses it.
+      //
+      Addr = 0;
+      Status = gBS->AllocatePages (AllocateAnyPages, EfiReservedMemoryType, 3, &Addr);
+      if (!EFI_ERROR (Status)) {
+        BootParamsPhys = Addr;
+        CmdLinePhys    = Addr + 0x1000;
+        StackPhys      = Addr + 0x2000;
+        Serial ("[SELFTEST] vmlinux: low pages unavailable - boot_params at ");
+        SerialHex ((UINT64)Addr);
+        Serial (" (64-bit entry, boot_params in %rsi)\r\n");
+      }
+    }
     if (EFI_ERROR (Status)) {
       Serial ("[SELFTEST] vmlinux: low page allocation failed at ");
       SerialHex ((UINT64)Addr);
