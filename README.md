@@ -563,11 +563,17 @@ The CI rig also builds a real Linux 6.10.14 guest from the pinned kernel.org
 tarball plus `hw/ci/guest/x86_64_ci.config`, with a libc-free initramfs built
 from `hw/ci/guest/init.c`, and carries experimental 2-CPU, x2APIC and 2-vCPU
 S3 boot arms.  Those three arms are **not green and are not part of the
-required gate**: the DXE dispatcher does not start `harness/SelfTest` although
-the `ovmf` job proves the module is in `DXEFV.Fv`, and the S3-armed firmware's
-deferred launch gate refuses before the guest is launched.  No row in the
-verified table below comes from those arms; they are documented in
-[`docs/CI.md`](docs/CI.md).
+required gate**.  Their two recorded blockers were re-read against the run's
+own annotations and both attributions were wrong: the loader *does* dispatch
+(the COM1 capture contains `[SELFTEST]` lines), and the kernel never booted
+because `IsElf64()` read `e_machine` at the wrong ELF offset while
+`BootVmlinux()` never called `ExitBootServices`.  With both fixed, the
+2-vCPU S3-armed firmware reaches the deferred gate, passes it (no refusal, no
+POST `0xE3`), VMLAUNCHes the BSP and reports `S3 ARMED`; the copy-sync
+refusal recorded earlier is traced to a real missing publish of the AP park
+addresses on the PI S3 path, also fixed.  No row in the verified table below
+comes from those arms until a CI run boots the real kernel and its
+assertions pass; they are documented in [`docs/CI.md`](docs/CI.md).
 
 The CI rig does not test S3, a real OS or any hardware, and it does not change
 any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green

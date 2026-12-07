@@ -2857,11 +2857,23 @@ Sse42HvReadyToBootCallback (
   // longer possible.
   //
   if (!gVmxContext[0].S3Armed) {
+    //
+    // v61: this line used to end with "Multi-vCPU S3 is refused while
+    // PcdSse42HvS3TestArm = FALSE" unconditionally.  On the PI S3 path the
+    // armed state is published by S3ResumeFinish, i.e. AFTER the deferred
+    // launch, so at ReadyToBoot "not armed yet" is the normal state of an arm
+    // that is about to succeed - and the old wording sent the CI blocker
+    // investigation after the wrong PCD.  Name the actual condition instead.
+    //
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] ReadyToBoot: S3 DISARMED - the guest is offered no "
-            "suspend state (\\_S3 renamed out of the ACPI tables); a sleep "
-            "request therefore cannot resume on bare metal.  Multi-vCPU S3 is "
-            "refused while PcdSse42HvS3TestArm = FALSE (see S3ResumeArm)\n"));
+            "[Sse42Hv] ReadyToBoot: S3 is NOT armed at this point - %a.  The "
+            "ACPI S3 policy follows the FINAL armed state applied at "
+            "ExitBootServices; if the arm fails there, \\_S3 stays renamed out "
+            "and a sleep request cannot resume on bare metal\n",
+            S3ResumePlanEnabled ()
+              ? "an arm plan is pending and publishes after the deferred launch"
+              : "no arm plan exists (PcdSse42HvS3Enable/S3TestArm disabled, or "
+                "Prepare/Arm failed)"));
   } else {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] ReadyToBoot: S3 ARMED - suspend is offered and the "

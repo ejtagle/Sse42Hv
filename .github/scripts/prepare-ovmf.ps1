@@ -44,7 +44,15 @@ param(
     [string]$PythonCommand = "",
     [int]$Threads = 2,
     [switch]$BuildBaseTools,
-    [switch]$SkipSubmodules
+    [switch]$SkipSubmodules,
+    # Diagnostic builds only: route the firmware's own DEBUG output (DxeCore's
+    # load/dispatch messages, BDS, SMM) to the serial port and raise the print
+    # mask to include DEBUG_LOAD/DEBUG_DISPATCH.  The shipped rig variants keep
+    # the default (0x80000040, no firmware debug on the wire) because the
+    # driver's COM2 log is what the assertions parse; this switch exists so a
+    # loader that never dispatches can be diagnosed.  See docs/CI.md.
+    [switch]$DebugOnSerialPort,
+    [string]$DebugPrintErrorLevel = "0x800000C6"
 )
 
 $ErrorActionPreference = "Stop"
@@ -198,8 +206,9 @@ function Set-DscFeaturePcd {
     return ([regex]$anchor).Replace($Text, "[PcdsFeatureFlag]$NewLine  $trim$NewLine", 1)
 }
 
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040' $nl
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040' $nl
+$errorLevel = if ($DebugOnSerialPort) { $DebugPrintErrorLevel } else { '0x80000040' }
+$dsc = Set-DscPcd $dsc "  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|$errorLevel" $nl
+$dsc = Set-DscPcd $dsc "  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|$errorLevel" $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8' $nl
 
@@ -415,7 +424,7 @@ $buildArgs = @(
     "-a", "X64",
     "-t", $Toolchain,
     "-b", "DEBUG",
-    "-D", "DEBUG_ON_SERIAL_PORT=FALSE",
+    "-D", ("DEBUG_ON_SERIAL_PORT=" + $(if ($DebugOnSerialPort) { "TRUE" } else { "FALSE" })),
     "-D", "NETWORK_TLS_ENABLE=FALSE",
     "-D", "SECURE_BOOT_ENABLE=FALSE",
     "-D", "TPM_ENABLE=FALSE",

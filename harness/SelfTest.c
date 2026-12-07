@@ -379,6 +379,7 @@ BootKernel (
 //
 STATIC UINT64  FindRsdp (VOID);
 STATIC UINTN   BuildE820 (IN UINT8  *BootParams);
+STATIC VOID    ExitBootServicesNow (VOID);
 
 STATIC
 BOOLEAN
@@ -407,7 +408,7 @@ BootVmlinux (
   PhOff     = *(UINT64 *)(Image + 0x20);           // e_phoff
   PhEntSize = *(UINT16 *)(Image + 0x36);           // e_phentsize
   PhNum     = *(UINT16 *)(Image + 0x38);           // e_phnum
-  Serial ("[SELFTEST] vmlinux: entry=0x");
+  Serial ("[SELFTEST] vmlinux: entry=");
   SerialHex (Entry);
   Serial (" phnum=");
   SerialHex ((UINT64)PhNum);
@@ -491,6 +492,17 @@ BootVmlinux (
   *(UINT32 *)(BootParams + BP_RAMDISK_IMAGE) = (UINT32)(UINTN)mInitrd;
   *(UINT32 *)(BootParams + BP_RAMDISK_SIZE)  = (UINT32)mInitrdSize;
   BuildE820 (BootParams);
+  //
+  // Leave boot services before jumping, exactly as the bzImage path does.
+  // This is what triggers the driver's deferred VMLAUNCH: its gBS->
+  // ExitBootServices wrapper runs inside this call, VMLAUNCHes the BSP and
+  // returns to the firmware implementation.  Without it a raw-vmlinux boot
+  // jumps into the kernel with the BSP still native while the APs are already
+  // in VMX non-root - the split machine the driver's fail-stop exists to
+  // prevent - and the S3/x2APIC arms never reach the launch gate at all.
+  // Everything after this point is CPU instructions and COM1 port I/O only.
+  //
+  ExitBootServicesNow ();
   Serial ("[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)\r\n");
   AsmJumpKernel64 ((UINT32)(Entry - 0xFFFFFFFF80000000ULL),
                    (UINT32)BootParamsPhys,
@@ -508,7 +520,8 @@ IsElf64 (
     return FALSE;
   }
   return (BOOLEAN)(Image[0] == 0x7F && Image[1] == 'E' && Image[2] == 'L' &&
-                   Image[3] == 'F' && Image[4] == 2 && *(UINT16 *)(Image + 0x3A) == 0x3E);
+                   Image[3] == 'F' && Image[4] == 2 &&
+                   *(UINT16 *)(Image + 0x12) == 0x3E);   // e_machine == EM_X86_64
 }
 //
 // Fill boot_params.e820_table from the EFI memory map.

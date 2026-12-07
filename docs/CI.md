@@ -13,7 +13,7 @@ The short version:
 > compiles, and the driver boots in the emulator.  It does not mean the
 > driver works on the board, that S3 works, or that any OS boots.**  The
 > Linux guest arms added on the `ci/linux-guest` branch are experimental and
-> currently blocked; see "The Linux guest arms" below.
+> not yet verified end to end; see "The Linux guest arms" below.
 
 ## Current status (2026-12-07)
 
@@ -363,32 +363,75 @@ are fixed, so they cannot turn the required `rig` gate red.
   same `harness/SelfTest.c` the local rigs used; the guest init is the only
   user-space program.
 
-**Current blockers (2026-12-07, branch `ci/linux-guest`)**
+**Blockers recorded on the branch, and what they actually were (2026-12-07)**
 
-1. **The DXE dispatcher never starts the guest loader.**  The launcher arm is
-   green (KAT 173/0) and the `ovmf` job proves `SelfTest` is built **and
-   present in `DXEFV.Fv`**, but on the Linux variants COM1 shows only OVMF
-   BDS and ends with `No bootable option or device was found`; there is no
-   `[SELFTEST]` line, so the loader entry never runs.  Changing its Depex
-   from `gEfiCpuArchProtocolGuid` to `gSse42HvProtocolGuid` (the launcher's
-   proven Depex) did not change the result.  This Bochs build does not
-   capture OVMF's `0xE9` debug, so the DXE load status is not visible; the
-   next step is a loader-side status print or an `DEBUG_ON_SERIAL_PORT` OVMF
-   build.  Until then the guest kernel, initramfs and containers are built
-   and the OVMF variants are green, but no Linux guest runs.
-2. **The S3-armed firmware's deferred launch gate refuses.**  The `linux`
-   variant reaches the driver's `ExitBootServices` gate and logs
-   `launch gate: refusing the deferred VMLAUNCH`, then
-   `FAIL-CLOSED (deferred launch gate refused)` with POST `0xE3`; the AP is
-   left in VMX non-root and the BSP never launches.  The S3 policy is armed
-   (`S3Enable`, `S3TestArm`, `S3WakeChainPorts` = TRUE), so this is a
-   driver/firmware ordering blocker in the 2-vCPU S3 arm, not a harness
-   timeout.  A 1-CPU S3 cycle would pass the gate but would not exercise the
-   AP park/re-arm path the task requires.
+The two blockers this section used to list were re-read against run
+`47797032809`'s own public annotations, and both attributions were wrong.
+What the run actually shows:
 
-Consequently **no green 2-CPU, x2APIC or S3 CI result is claimed**: the
-required gate is the original launcher arm plus the new build jobs, and the
-three boot arms are visible as failing-but-allowed experimental jobs.
+1. **The DXE dispatcher does start the guest loader.**  The `ovmf` job's
+   `DXEFV.Fv` check is not a file-name false positive: the only ASCII
+   `SelfTest` bytes in the volume are the CLANGPDB PDB path inside the
+   module's own PE image.  The S3 arm's COM1 capture ends with
+   `[SELFTEST] kernel LoadImage -> 0x8000000000000003` (EFI_UNSUPPORTED),
+   so `SelfTestEntry` ran, printed, read the container and tried to boot its
+   kernel.  The Depex (`gSse42HvProtocolGuid`), the module type and the load
+   address were never the problem, and changing the Depex could not have
+   helped.
+2. **The loader could not boot the kernel, so `ExitBootServices` was never
+   called.**  `harness/SelfTest.c`'s `IsElf64()` tested `e_machine` at file
+   offset `0x3A` - that is `e_shentsize`, `0x40` in every real ELF64 - and
+   compared it with `0x3E` (`EM_X86_64`).  A raw vmlinux was therefore never
+   recognised, and the loader fell through to `gBS->LoadImage`, which only
+   accepts PE/COFF, returning `EFI_UNSUPPORTED`; BDS then printed
+   `No bootable option or device was found`.  `e_machine` is at `0x12`.
+   On top of that, `BootVmlinux()` jumped to the kernel without calling
+   `ExitBootServices` at all, so even a recognised vmlinux would have left
+   the BSP native while the driver's APs were already in VMX non-root - the
+   split machine the driver's fail-stop exists to prevent.  Both defects are
+   fixed.
+3. **The S3 refusal was the copy-sync gate, not a machine-description/N-3
+   refusal - and it was right.**  Reproduced on the 2-vCPU S3-armed local
+   firmware, the gate names its own condition:
+   `COPY-SYNC DRIFT: cpu1 ParkVmcsPhys differs (original 0x3EB84000 copy
+   0x0)`, the same for `ParkSlotAddr` (0x9F000) and `ParkFlagAddr`
+   (0x9F110), then `[KAT] FAIL COPY_SYNC (3/44 field(s) drifted)`,
+   `COPY-SYNC: 3 field(s) drifted - refusing the deferred guest launch`,
+   `FAIL-CLOSED (deferred launch gate refused)` and POST `0xE3`.
+   `S3ResumeArm()`'s PI branch built the AP park VMCS/slot and returned
+   without publishing the three park addresses into the relocated image the
+   VM-exit path runs from; the publish only happened in `S3ResumeFinish()`,
+   after the launch.  The AP's own park path reads those fields from the
+   copy, so the gate was protecting a real half-armed S3 state.  The fix
+   publishes them in `S3ResumeArm()` and leaves the gate, `S3Armed` and the
+   fail-close untouched.  The `ReadyToBoot: S3 DISARMED ... Multi-vCPU S3 is
+   refused while PcdSse42HvS3TestArm = FALSE` line that pointed the
+   investigation at the PCD was a logging bug: on the PI path "not armed
+   yet" is the normal state at ReadyToBoot, and the line now names the
+   condition that actually applies.
+
+**Measured after the fixes (local, 2 vCPUs, S3-armed `linux` variant).**
+The same firmware that refused above now reports:
+
+```
+[SELFTEST] payload is an ELF64 vmlinux
+[SELFTEST] vmlinux: entry=0xffffffff81000000 phnum=1
+[SELFTEST] ExitBootServices done
+[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...
+[Sse42Hv] S3 ARMED: dispatch hook at 0x3EBD0BE6, park page 0x9F000, 1 AP slot(s), 2 CPU(s)
+[Sse42Hv] ExitBootServices: host state is in reserved memory - VM-exits remain fully operational
+```
+
+and the guest (a synthetic ELF64 stub standing in for the real kernel,
+because no Linux vmlinux can be built on the Windows development host)
+prints its marker in VMX non-root.  The fail-closed property is demonstrated
+by the pre-fix run of the same firmware: the missing publish produced the
+drift, the refusal and POST `0xE3`.
+
+**Still not verified.**  No CI run has booted the real 6.10.14 kernel yet:
+the fixes above are local evidence plus a push.  The three arms remain
+`continue-on-error` and EXPERIMENTAL, and the required gate stays green on
+the launcher arm while they are still red.
 
 **Branch gate, measured (2026-12-07).**  The required gate is green in run
 **47797032809** on `ci/linux-guest`: total **20.5 min** (warm caches), of
@@ -821,6 +864,15 @@ cd Bochs && git -c core.autocrlf=false apply -p1 ../hw/bochs/patches/0001-*.patc
 BX_DBG_REMOTE=1 ./bochs -q -debugger -f rig.bxrc &
 python3 .github/scripts/dbg-channel-smoke.py --path /tmp/bochsdbg
 ```
+
+`-DebugOnSerialPort` routes the firmware's own DEBUG output (DxeCore's
+load/dispatch messages, BDS, SMM) to the serial port and raises the print
+mask to include `DEBUG_LOAD` and `DEBUG_DISPATCH` (`0x800000C6`;
+`-DebugPrintErrorLevel <hex>` overrides it).  The shipped variants keep the
+default `0x80000040`, where no firmware debug reaches the wire and the
+driver's COM2 log is what the assertions parse.  That switch is what made
+the loader failure in this file visible: without it, a kernel that never
+booted looked exactly like a loader that never dispatched.
 
 `README.md` §8 remains the authoritative list of what is and is not verified.
 If a CI result ever appears to contradict it, the README is right and the CI

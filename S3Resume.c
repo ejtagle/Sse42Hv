@@ -3288,6 +3288,23 @@ S3ResumeArm (
       return;
     }
     mS3Plan.ArmOk = TRUE;
+    //
+    // Publish the park addresses S3BuildParkVmcs just wrote into the ORIGINAL
+    // context array.  Every VM exit after the launch runs from the relocated
+    // copy, and the AP's park path (HandleInit -> ParkRequested/ParkFlagAddr,
+    // S3PerformArmedSleep -> ParkSlotAddr) reads those fields from the copy.
+    // Leaving them unpublished made the copy-sync gate refuse the deferred
+    // launch on the 2-vCPU S3 arm:
+    //   COPY-SYNC DRIFT: cpu1 ParkVmcsPhys/ParkSlotAddr/ParkFlagAddr differ
+    //     (original 0x3EB84000/0x9F000/0x9F110, copy 0x0)
+    // The legacy wake-chain branch below publishes at the same point; the PI
+    // branch deferred the whole publish to S3ResumeFinish, which runs only
+    // AFTER the launch - too late for the gate (and for any AP exit in the
+    // launch window).  S3Armed stays FALSE here and is still published by
+    // S3ResumeFinish after VMLAUNCH, so the guest cannot observe a half-armed
+    // state; only the park addresses this function owns are made visible.
+    //
+    S3PublishArmState ();
     return;
   }
 
