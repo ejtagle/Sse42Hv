@@ -84,7 +84,7 @@ on:
   # branch.  Removed before the workflow reaches master - the shipped trigger
   # set is workflow_dispatch + schedule, by design (see the header).
   push:
-    branches: [ci/winpe]
+    branches: [ci/winpe, ci/winpe2]
 
 permissions:
   contents: read
