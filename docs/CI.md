@@ -16,18 +16,42 @@ The short version:
 ## Current status (2026-12-07)
 
 These are real runs on the hosted runners, not a design description.  The
-first green run was at **`5bb540c`** (PR #1, `ci/workflows`); the
-documentation tip **`4784a2b`** re-ran all three gates green as well
-(verify 47742171428, build 47742171492, rig 47742171475, `RIG ASSERTION:
-PASS - KAT 171/0`).
+first green run was at **`5bb540c`** (PR #1, `ci/workflows`).  The branch was
+then rebased onto `master` and carries the correctness fixes this rig and the
+N-3/N-4 audits exposed (the CPUID.0BH core-shift derivation, the TSC
+calibration and the deferred-gate fail-stop).  The rebased code tip
+**`84544ed`** re-ran all three gates green:
 
 | gate | runner | status | evidence |
 |---|---|---|---|
-| `verify` | `ubuntu-latest` | **green** | run 47741223621: the five Bochs patches apply to the pinned baseline, the ASM ABI audit passes, manifest/KAT registration/SPDX/whitespace pass (~20 s) |
-| `build` | `windows-2022` | **green** | run 47741223714: all five profiles compile warning-free after the ABI changes |
-| `rig` | `ubuntu-latest` | **green** | run **47741223648**: Bochs (configure/make + POSIX channel smoke test) and OVMF (CLANGPDB) build, the driver boots, and the assertion passes: `RIG ASSERTION: PASS - KAT 171/0, driver entry path, deferred VMLAUNCH, guest CPUID under VMX, no crash markers` |
+| `verify` | `ubuntu-latest` | **green** | run **47748520692** (push run 47748514148): the five Bochs patches apply to the pinned baseline, the ASM ABI audit passes, manifest/KAT-registration/SPDX/whitespace pass |
+| `build` | `windows-2022` | **green** | run **47748520689**: all five profiles (`prod`, `lin`, `diag`, `x2`, `s3test`) compile warning-free |
+| `rig` | `ubuntu-latest` | **green** | run **47748520741**: Bochs (configure/make + POSIX channel smoke test) and OVMF (CLANGPDB) build, the driver boots, and the assertion passes: `RIG ASSERTION: PASS - KAT 173/0, driver entry path, deferred VMLAUNCH, guest CPUID under VMX, no crash markers`.  The verbose guest self-test now runs in VMX non-root and the rig requires its `=== GUEST SELF-TEST PASSED: 15 passed, 0 failed ===` line |
 
-### The first green `rig` run, in numbers
+The merge to `master` is the same tree (the only delta is the documentation
+edit you are reading); the master push re-ran the three workflows and their
+run IDs are in the workflow history for the merge commit.
+
+### TSC calibration in the rig
+
+The rig's virtual TSC advances at the emulated instruction rate, not at a CPU
+frequency, so the calibration correctly rejects it and keeps the conservative
+default.  Observed in the `rig` run:
+
+```
+[Sse42Hv] TSC: no usable reference (no ACPI PM timer, no CPUID.15H/16H)
+          - keeping the conservative 3.2 GHz default (3200000 ticks/ms)
+[Sse42Hv] TSC: ACPI PM timer measurement (dPm=17898 dTsc=1999935)
+          implies an implausible TSC rate - reference rejected
+[KAT] PASS TSC_CALIBRATION
+```
+
+`dPm=17898` over the 5 ms window (3.579545 MHz) and `dTsc=1999935` is
+~100 MHz, outside the 0.5-5 GHz acceptance band, so the reference is rejected
+instead of trusted.  On the 2.93 GHz target the PM-timer path is accepted and
+the old 3.2 GHz constant is replaced by the measured rate.
+
+### The first green `rig` run, in numbers (historical)
 
 Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 
@@ -39,8 +63,10 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 
 Observed boot evidence:
 
-* `[KAT] === Summary: 171 passed, 0 failed ===` (static floor 167; the
-  assertion checks the floor plus the measured value, never a pinned 171);
+* `[KAT] === Summary: 171 passed, 0 failed ===` (static floor 167 at that time;
+  the current tree measures 173 with a floor of 169 - see "The KAT total"
+  below - and the assertion checks the floor plus the measured value, never a
+  pinned figure);
 * `[Sse42Hv] detected 1 logical CPU(s)`, `initialising VMX...`,
   `launching BSP guest (VMLAUNCH, deferred)...`, `ExitBootServices: host
   state is in reserved memory - VM-exits remain fully operational`, with
@@ -84,14 +110,17 @@ CHANNEL SMOKE: PASS - re-accept-per-command works and the framing is identical o
    first; calling `ExitBootServices` there skipped the driver's ACPI/S3 pass
    and the launch gate refused.  The launcher now arms a 10 ms timer and
    hands off after the whole ReadyToBoot dispatch has drained.
-6. **The verbose guest self-test is disabled in the rig firmware.**  Its
-   CPUID.0BH.1 check hard-codes `EAX == 4`, while the driver correctly
-   returns the core shift (0 for the single-vCPU rig); the failure then led
-   into XSAVE instruction checks and a `#UD` before the launcher.  The rig
-   asserts the KAT, the driver entry path, the deferred VMLAUNCH and the
-   launcher's guest CPUID workload; it does **not** claim the verbose guest
-   self-test.  Fixing that test's expectation is a driver follow-up, recorded
-   in the script comment.
+6. **The verbose guest self-test runs (and passes) in the rig firmware.**  It
+   used to be disabled because its CPUID.0BH.1 check hard-coded `EAX == 4`,
+   while the driver correctly returns the core shift (0 for the single-vCPU
+   rig); the failure then led into XSAVE instruction checks and a `#UD` before
+   the launcher.  The driver now derives the expected shift and count from the
+   vCPU set it publishes (`CpuidPlatformCoreShift/CoreCount`), the KAT pins the
+   derivation for 1, 2 and 4 vCPUs, and the rig firmware leaves
+   `PcdSse42HvVerbose` at its default TRUE.  The rig asserts the guest
+   self-test's `=== GUEST SELF-TEST PASSED` line together with the KAT, the
+   driver entry path, the deferred VMLAUNCH and the launcher's guest CPUID
+   workload.
 
 **No CI result says anything about real hardware.**  A green `rig` check
 proves the driver compiles, boots and hands off under emulation with this
@@ -104,7 +133,7 @@ boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 6-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; the five `.efi` files and their SHA256s are archived | the images are never booted; no PCD combination is exercised |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the driver reaches its deferred launch (the verbose guest self-test is disabled in the rig firmware and is not part of this claim); the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
 green check cannot be mistaken for a board result.
@@ -244,11 +273,15 @@ Three jobs, each cached by the exact upstream input:
      * the KAT total is **not hard-coded**: the run reports `N`, and the job
        asserts `N >=` the number of `KAT_PASS` call sites in `EmulatorKAT.c`
        (the static floor) while requiring `0 failed`.  At the time of writing
-       the measured total is **171** (README §8) and the static floor is
-       **167**: four table-driven tests emit one PASS per row, so the runtime
+       the measured total is **173** and the static floor is **169**: four
+       table-driven tests emit one PASS per row, so the runtime
        total is legitimately higher than the call-site count.  A new KAT
        raises the floor automatically; removing a test or skipping a row
        lowers the measured total below the floor and fails.
+     * the verbose guest self-test must print `=== GUEST SELF-TEST PASSED ===`
+       and no `GUEST SELF-TEST FAILED` line may appear.  The check is part of
+       the gate, not an extra: it is what proves the CPUID.0BH topology and
+       the XGETBV/OSXSAVE contract in VMX non-root.
      * forbidden markers: launch-gate refusal, `BSP launch failed`,
        `VmxInitialize failed`, copy-sync drift, `GUEST TRIPLE FAULT`,
        `VM-entry failure`, `FATAL-HALT`, and Bochs `>>PANIC<<`.
@@ -271,13 +304,15 @@ Three jobs, each cached by the exact upstream input:
 ## The KAT total: why it is measured, not asserted as 171
 
 `README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
-`fin`/`v57` runs.  `EmulatorKAT.c` contains 171 `Kat*()` definitions, 166 of
-which are called from `EmulatorKAT()` (five are helpers), and 167 `KAT_PASS`
-call sites; four table-driven tests add an extra PASS per row, which is how
-the run-time total reaches 171.  The total is therefore **not a compile-time
-constant**.  The rig asserts the format, `0 failed`, and `N >= 167`, and
-prints the measured `N`; it never hard-codes 171.  `verify.yml` separately
-proves that every test definition is still registered.
+`fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
+topology for 1/2/4 vCPUs and the TSC-calibration KAT), so `EmulatorKAT.c`
+contains 173 `Kat*()` definitions, 168 of which are called from
+`EmulatorKAT()` (five are helpers), and 169 `KAT_PASS` call sites; four
+table-driven tests add an extra PASS per row, which is how the run-time total
+reaches **173**.  The total is therefore **not a compile-time constant**.  The
+rig asserts the format, `0 failed`, and `N >= 169`, and prints the measured
+`N`; it never hard-codes 173.  `verify.yml` separately proves that every test
+definition is still registered.
 
 ## What CI deliberately does not cover
 

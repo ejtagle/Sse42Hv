@@ -497,19 +497,31 @@ booted OS (below).
 CI (`docs/CI.md`) runs three gates on every push: repository invariants, the
 five-profile build, and an emulated OVMF/Bochs boot of the driver.  Those are
 *emulated* results of the same kind as the table below, not board validation.
-At the time of writing all three gates are green in real runs on the current
-tip.  The `rig` gate could not run on `windows-2022` (its 32-bit `GenFfs`
-built by VS2022 14.44 crashes even though the project pins VS2019 14.29), so
-it moved to `ubuntu-latest`, where Bochs builds with `configure && make` and
-the firmware with EDK II's CLANGPDB toolchain.  The first green run
-(47741223648, 2026-12-07) booted the driver into OVMF under Bochs and
-reported `[KAT] === Summary: 171 passed, 0 failed ===`, the deferred
+At the time of writing all three gates are green in real runs on the merge
+tip (the run IDs are in [`docs/CI.md`](docs/CI.md)).  The `rig` gate could not
+run on `windows-2022` (its 32-bit `GenFfs` built by VS2022 14.44 crashes even
+though the project pins VS2019 14.29), so it moved to `ubuntu-latest`, where
+Bochs builds with `configure && make` and the firmware with EDK II's CLANGPDB
+toolchain.  The rig boot reports `[KAT] === Summary: 173 passed, 0 failed ===`,
+the verbose guest self-test running in VMX non-root (its CPUID.0BH.1
+expectation is now derived from the published vCPU set - one vCPU means shift
+0 - instead of the hard-coded 4 that used to kill the boot), the deferred
 VMLAUNCH, the launcher's `Sse42HvDxe` CPUID vendor leaf and no crash marker.
-The verbose guest self-test is disabled in the rig firmware (its topology
-check has a hard-coded expectation) and is not part of that claim.  The CI rig
-does not test S3, a real OS or any hardware, and it does not change any row in
-this section; see [`docs/CI.md`](docs/CI.md) before reading a green check as a
-hardware result.
+
+The root-mode busy-wait budgets (AP teardown, S3 park, ICR handshakes) no
+longer assume a 3.2 GHz TSC.  The ticks-per-millisecond figure is calibrated at
+boot against the ACPI PM timer (FADT `PM_TMR_BLK`, the fixed 3.579545 MHz
+counter), falling back to CPUID.15H/16H and then to the conservative 3.2 GHz
+constant; the path taken is logged, a measured reference outside 0.5-5 GHz is
+rejected, and the value is published into the relocated runtime image before
+the OS handoff so the S3 code can read it after ExitBootServices.  On the
+2.93 GHz Wolfdale target the old constant made every nominal 10 ms phase
+10.9 ms.  The CI rig's virtual TSC advances at its instruction rate (~100 MHz),
+which the band rejects, so the rig keeps the conservative constant by design.
+
+The CI rig does not test S3, a real OS or any hardware, and it does not change
+any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green
+check as a hardware result.
 
 ### Verified
 
@@ -524,11 +536,14 @@ hardware result.
 | DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
 | CPU-gate fault injection (`PcdSse42HvCpuGateFault` = 1..4) | each refusal/degrade branch executes; refusals show no VMXON, no VMCS, no KAT, no launch |
 | Forced panic (`PcdSse42HvPanicTest=1`) | the panic screen paints and the machine freezes with no reset |
+| Deferred-gate failtest (`PcdSse42HvTestForceRefuse=TRUE`, OVMF 2-vCPU) | the deferred final gate runs the fail-stop: `FAIL-CLOSED (deferred launch gate refused (final machine description))`, AP1 `leaving VMX operation (VMXOFF)`, `every launched AP left VMX`, BSP `POST 0xE3`; the launcher never gets control back (audit N-3) |
 
 The `171/0` figure is the last recorded full-battery `[KAT] === Summary: 171
-passed, 0 failed ===` from the `fin`/`v57` runs.  The harness prints its own
-total; the pass count includes table-driven vectors, so it is not a compile-time
-constant (`EmulatorKAT.c`).
+passed, 0 failed ===` from the `fin`/`v57` runs.  The current tree adds two
+tests (the derived CPUID.0BH topology for 1/2/4 vCPUs and the TSC-calibration
+KAT with its rejection cases), so the CI rig now measures **173**; the harness
+prints its own total and the pass count includes table-driven vectors, so it is
+never treated as a compile-time constant (`EmulatorKAT.c`).
 
 ### Not verified
 
@@ -586,9 +601,13 @@ constant (`EmulatorKAT.c`).
   fails (or a gate refuses) and any AP is already virtualized,
   `Sse42HvRefuseOrFailStop` tears the APs down and POST-halts (0xE3) rather than
   returning a split machine; only a machine with no AP launched continues
-  natively.  One duplicate final gate inside `Sse42HvDeferredLaunch` returns
-  before that fail-stop.  It is unreachable with today's entry gate plus the
-  ReadyToBoot MADT truncation, but it is recorded here rather than claimed safe.
+  natively.  The duplicate final gate inside `Sse42HvDeferredLaunch` used to
+  return before that fail-stop (audit N-3).  It is fixed: that gate now calls
+  `Sse42HvRefuseOrFailStop` itself, so an AP-virtualized machine POST-halts on
+  either refusal point.  The test-only `PcdSse42HvTestForceRefuse` now injects
+  at the deferred gate (the entry-time gate used to shadow it) and the failtest
+  image proves the AP teardown + POST 0xE3 there; the shipped PCD value stays
+  FALSE.
 * **Graphics-mode panic is best effort.**  The VBE query describes the mode the
   OS selected only when the firmware's real-mode BIOS is still callable; the GOP
   cache describes the mode at entry/ReadyToBoot and can be stale if the loader
