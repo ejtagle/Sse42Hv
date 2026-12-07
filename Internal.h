@@ -171,10 +171,17 @@
 //
 // Bounded to SSE42HV_POST_EBS_TRACE_LINES lines per boot; DEBUG_ERROR (this
 // firmware's mask filters DEBUG_WARN) and only after ExitBootServices, so a
-// normal boot is unaffected.  OFF by default: the Linux rigs also call
-// ExitBootServices and their logs are compared line by line.
+// normal boot is unaffected.
 //
-#define SSE42HV_POST_EBS_TRACE        0
+// The code is now always compiled in and the decision moved to a RUNTIME switch
+// (PcdSse42HvExitDiag, checked by VmxExitArmPostBootTrace), because the question
+// it answers - "where exactly does an OS loader stop after ExitBootServices" -
+// can only be asked by a firmware the rig built, and a compile-time constant
+// forced a second firmware build to ask it.  PcdSse42HvExitDiag is FALSE in
+// every shipped profile (Sse42HvDxe.dec), so a production image still prints
+// nothing extra; prepare-ovmf.ps1 turns it on for the Linux rig variants.
+//
+#define SSE42HV_POST_EBS_TRACE        1
 #define SSE42HV_POST_EBS_TRACE_LINES  160
 
 //

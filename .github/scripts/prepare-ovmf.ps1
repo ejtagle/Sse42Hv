@@ -228,6 +228,14 @@ if ($null -ne $Verbose) {
     $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvVerbose|" + $(if ($Verbose) { "TRUE" } else { "FALSE" })) $nl
 }
 
+# Bounded post-ExitBootServices handoff trace (Internal.h /
+# VmxExitArmPostBootTrace).  Off in a shipped image, on in the Linux rig
+# variants: the arms exist to find out where an OS loader stops, and "the guest
+# printed nothing" is not an answer.  The launcher arm keeps it off so its log
+# stays line-comparable with the historical runs.
+$ExitDiag = ($Variant -ne "launcher")
+$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvExitDiag|" + $(if ($ExitDiag) { "TRUE" } else { "FALSE" })) $nl
+
 if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
     $anchor = "[Components]$nl"
     if ($dsc -notmatch [regex]::Escape($anchor)) {
@@ -502,6 +510,7 @@ function Assert-AutogenPcd {
 
 Assert-AutogenPcd $autogenText 'PcdSse42HvForceX2ApicPlatform' ([int]$ForceX2Apic) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvLinuxDropIoApic' ([int]$LinuxDropIoApic) $autogen.FullName
+Assert-AutogenPcd $autogenText 'PcdSse42HvExitDiag' ([int]$ExitDiag) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3Enable' ([int]$S3Enable) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3TestArm' ([int]$S3TestArm) $autogen.FullName
 Assert-AutogenPcd $autogenText 'PcdSse42HvS3WakeChainPorts' ([int]$S3WakeChainPorts) $autogen.FullName

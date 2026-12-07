@@ -4897,6 +4897,14 @@ VmxExitArmPostBootTrace (
   )
 {
 #if SSE42HV_POST_EBS_TRACE
+  //
+  // Runtime switch, not a build switch: a shipped image keeps the diagnostic
+  // PCD FALSE and pays nothing, while the rig firmware can ask "where did the
+  // OS stop" without a second firmware build (see Internal.h).
+  //
+  if (!FeaturePcdGet (PcdSse42HvExitDiag)) {
+    return;
+  }
   mPostBootLinesLeft = SSE42HV_POST_EBS_TRACE_LINES;
   VmxHostSyncScalar (&mPostBootLinesLeft, sizeof (mPostBootLinesLeft));
 #endif
