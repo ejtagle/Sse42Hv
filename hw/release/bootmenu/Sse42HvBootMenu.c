@@ -1472,10 +1472,14 @@ PaintGfxMenu (
   //
   // Body: about 1/44 of the screen height per line (17 px at 768, 13.6 at 600).
   // Title: about 1/26 (29 px at 768, 23 at 600).  Both are fractional scales:
-  // the antialiasing is what makes them look right.
+  // the antialiasing is what makes them look right.  The divisors are the real
+  // cell heights of the parsed faces (ISO body 10, Marlin title 9), so the
+  // sizes do not depend on a hard-coded face.
   //
-  BodyScale  = (UINT32)(((UINT64)Height << 16) / 44u / 10u);
-  TitleScale = (UINT32)(((UINT64)Height << 16) / 26u / 9u);
+  BodyScale  = (UINT32)(((UINT64)Height << 16) / 44u /
+                        Sse42HvBootGfxFaceHeight (SSE42HV_BOOT_FACE_BODY));
+  TitleScale = (UINT32)(((UINT64)Height << 16) / 26u /
+                        Sse42HvBootGfxFaceHeight (SSE42HV_BOOT_FACE_TITLE));
   if (BodyScale < 0x10000u) {
     BodyScale = 0x10000u;
   }
@@ -1660,7 +1664,8 @@ PaintGfxStatus (
     Margin = 12u;
   }
 
-  BodyScale = (UINT32)(((UINT64)Height << 16) / 44u / 10u);
+  BodyScale = (UINT32)(((UINT64)Height << 16) / 44u /
+                       Sse42HvBootGfxFaceHeight (SSE42HV_BOOT_FACE_BODY));
   if (BodyScale < 0x10000u) {
     BodyScale = 0x10000u;
   }
@@ -2227,6 +2232,37 @@ UefiMain (
   }
 
   LogLine ("SSE42HV-BOOTMENU: font KAT passed - 4 faces, 896 glyphs decoded");
+
+  //
+  // 0b. Layout self-test.  The font KAT proves the blobs decode to the
+  //     committed data; this proves the text renderer lays them out
+  //     proportionally.  It measures "iiii" and "WWWW" through the same
+  //     Sse42HvBootGfxTextWidth() the menu centres with, so a body face that
+  //     advances by a constant cell (or a pen loop that ignores the decoded
+  //     advance) stops the boot here instead of painting fixed spacing.
+  //
+  {
+    UINT32  IiiiWidth;
+    UINT32  WwwwWidth;
+
+    if (!Sse42HvBootGfxLayoutKat (&IiiiWidth, &WwwwWidth)) {
+      LogLine (
+        "SSE42HV-BOOTMENU: fail closed - LAYOUT SELF-TEST FAILED iiii=%u px WWWW=%u px @1.0x",
+        (UINT32)IiiiWidth,
+        (UINT32)WwwwWidth
+        );
+      PaintRow (ROW_TITLE, "  Sse42Hv boot manager - LAYOUT SELF-TEST FAILED");
+      SetMessage ("LAYOUT SELF-TEST FAILED (iiii=%u px, WWWW=%u px) - not starting anything",
+                  (UINT32)IiiiWidth, (UINT32)WwwwWidth);
+      CpuDeadLoop ();
+    }
+
+    LogLine (
+      "SSE42HV-BOOTMENU: layout KAT passed - body face proportional, iiii=%u px WWWW=%u px @1.0x",
+      (UINT32)IiiiWidth,
+      (UINT32)WwwwWidth
+      );
+  }
 
   //
   // 1. Hypervisor first, exactly like the launcher this replaces.  A driver

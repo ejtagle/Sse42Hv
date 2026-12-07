@@ -7,7 +7,11 @@
 #                              byte-identical to the committed ones, decode
 #                              them with the firmware's decoder and require
 #                              every glyph to be pixel-identical to the source
-#   make test                - alias for roundtrip
+#   make layout-test         - the proportional-layout unit test: the body
+#                              face's width("iiii") must be < width("WWWW")
+#   make logo-test           - the logo-aspect test (needs Pillow): the
+#                              committed JPEG's emblem must be circular
+#   make test                - roundtrip + layout-test
 #   make blobs               - regenerate hw/fonts/data from the supplied fonts
 #   make freetype-atlas      - OPT-IN: build the FreeType 2.9 font importer
 #                              (needs FREETYPE_SRC=<extracted freetype-2.9>)
@@ -53,7 +57,7 @@ PACKER_SRCS := \
 	gfxpack/MonochromeImage.cpp \
 	gfxpack/PixelArea.cpp
 
-.PHONY: all roundtrip test blobs clean freetype-atlas
+.PHONY: all roundtrip test layout-test logo-test blobs clean freetype-atlas
 
 all: $(PACKER) $(DEMO)
 
@@ -77,7 +81,18 @@ roundtrip: all
 	$(PYTHON) $(PY) verify --packer $(PACKER) --demo $(DEMO) \
 	    --sources gfxpack/fonts --data data --workdir $(BUILD)/pack
 
-test: roundtrip
+# The layout rule lives in the firmware's decoder (GfxFontAdvancePixels) and its
+# consumer (Sse42HvBootGfx.c); this test reads the committed blobs with the
+# independent Python reader, applies the same rule and requires
+# width("iiii") < width("WWWW") for the face the boot menu selects.
+layout-test:
+	$(PYTHON) ../../tools/fonts/test_layout.py
+
+# Needs Pillow (the workspace Python has it): decodes the committed JPEG.
+logo-test:
+	$(PYTHON) ../../tools/test_logo_aspect.py
+
+test: roundtrip layout-test
 
 #
 # OPT-IN FreeType importer (ImportFreeType.cpp / ImportAntialiasedFreeType.cpp).

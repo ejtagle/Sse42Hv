@@ -59,16 +59,50 @@ published.
 | committed blob | source in the package | cell | pitch | historical name |
 |---|---|---|---|---|
 | `Sse42HvFontIso6x10` | `ISO10646-1.fon` | 6x10 | fixed | `isofontinc.h` / `marlin_iso_font` |
-| `Sse42HvFontIso6x10Prop` | `ISO10646-1.fon` | 6x10 | **proportional** | `isofontpropinc.h` / `marlin_iso_font_prop` |
+| `Sse42HvFontIso6x10Prop` | `ISO10646-1.fon` | 6x10 | **proportional flag, fixed 6 px advance** | `isofontpropinc.h` / `marlin_iso_font_prop` |
 | `Sse42HvFontMarlin6x9` | `marlinfont.h` | 6x9 | fixed | `marlinfontinc.h` / `marlin_font` |
-| `Sse42HvFontMarlin6x9Prop` | `marlinfont.h` | 6x9 | **proportional** | `marlinfontpropinc.h` / `marlin_font_prop` |
+| `Sse42HvFontMarlin6x9Prop` | `marlinfont.h` | 6x9 | **proportional (real per-glyph advances)** | `marlinfontpropinc.h` / `marlin_font_prop` |
 
 The generated C symbols keep the `mSse42HvFont...` names (the historical
 names above are recorded, not used).  All four are **1-bit monochrome**: the
 antialiasing the boot menu shows is produced at render time by
-area-coverage blending, not stored in the font data.  The two proportional
-faces are what the one-screen layout uses (Marlin for the title, ISO for the
-body).
+area-coverage blending, not stored in the font data.
+
+**The ISO "proportional" face is not really proportional in its stored bytes.**
+`ISO10646-1.fon` is a fixed-pitch Windows bitmap font: its character table
+stores the 6-px cell width for every glyph, so the "prop" variant's per-glyph
+advance bytes are all 6 (verified: `parse_fon()` returns `distinct [6]`).  The
+proportional flag only changes how the glyph is cropped/placed, not the pitch.
+A renderer that trusts those bytes literally paints uniform spacing - that was
+the reported defect.  `GfxFontParse()` therefore marks such a face
+`NominalAdvance` (a proportional face whose stored advances are all equal) and
+the pitch rule advances it by the **glyph's own bitmap width + 1**, the only
+per-glyph proportional metric the container carries: 2 px for `i`, 6 px for
+`W`, 6 px for most letters (the source's 5-px ink plus the 1-px cell gap).  The
+Marlin 6x9 proportional face has genuinely different stored advances (3 px `i`,
+5 px `W`, 4 px for most letters) and is used as-is for the title.
+
+`GfxFontAdvancePixels()` in `hw/fonts/gfxdecode/gfxdecode.c` is the single
+pitch rule the firmware and the host tests share: a fixed-pitch face advances
+by the header's cell width; a proportional face by the glyph's stored advance;
+a nominal-cell proportional face by the glyph width + 1 for visible glyphs and
+by the stored cell for blanks; a blank glyph with no stored advance (the
+u8glib space) by half the cell height.  The renderer applies its 16.16 scale to
+that value.  `GfxFontHash()` still covers the *stored* advance, so moving the
+rule into the decoder does not change a font KAT hash.  The blank rules matter:
+using width + 1 for the ISO space collapsed the words to
+`software-emulatedSSE4.2` in the first fixed capture, and the Marlin space
+(stored 0) would have advanced 2 px instead of 5.
+
+The boot menu additionally runs a **layout self-test at boot**
+(`Sse42HvBootGfxLayoutKat`): it measures `"iiii"` and `"WWWW"` through the same
+`Sse42HvBootGfxTextWidth()` the menu centres with and refuses to start if
+`"WWWW"` is not at least 25% wider.  The committed host test
+`tools/fonts/test_layout.py` does the same measurement from the committed
+blobs (8 vs 24 px at 1.0x, 12 vs 40 px at the 1024x768 body scale, 12 vs 32 px
+at 800x600) and runs in the `tools` CI job.  Its negative control applies the
+old "store the byte" rule to the same ISO face and gets 24 vs 24 - the exact
+uniform spacing the capture showed.
 
 Regenerate and verify:
 
@@ -144,6 +178,19 @@ decoder agree for **all four faces, all 224 glyphs each (896 glyphs)**.
 The same three hashes are the fidelity proof for the portable build: the blob
 produced by the MSVC build of `gfxpack`, the blob produced by the GNU
 (gcc/clang) build, and the committed blob are identical.
+
+The same CI job runs two numeric asset/layout guards (no emulator):
+
+* `python tools/test_logo_aspect.py` - decodes the committed
+  `docs/logo/sse42hv-logo-256.jpg`, thresholds the gold emblem, and requires
+  `|bbox width - bbox height| <= 2 px` (measured: 240x241, `|dw| = 1`), checks
+  the frame is square and the C array matches the JPEG byte for byte, and
+  checks that `Sse42HvBootGfxDrawLogo()` maps both axes through one `Size`.
+* `python tools/fonts/test_layout.py` - applies the `GfxFontAdvancePixels()`
+  rule to the committed blobs and requires `width("iiii") < width("WWWW")` by
+  at least 25% for the face the boot menu selects (measured: 8 vs 24 px at
+  1.0x, 12 vs 40 px at 1024x768, 12 vs 32 px at 800x600), plus a negative
+  control showing the old store-the-byte rule is 24 vs 24 and would fail.
 
 **Not exercised** (stated here rather than silently skipped):
 

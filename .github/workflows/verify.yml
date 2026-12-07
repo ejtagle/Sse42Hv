@@ -199,7 +199,7 @@ jobs:
   # regression fails here, before any firmware build.
   # ---------------------------------------------------------------------------
   tools:
-    name: gfxpack round trip (encoder -> committed blob -> firmware decoder)
+    name: gfxpack round trip, font layout and logo aspect
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -237,16 +237,36 @@ jobs:
       - name: Round trip - four fonts, blob-exact and pixel-exact
         run: make -C hw/fonts roundtrip
 
+      #
+      # The two visual defects this job now guards: the logo was squashed into
+      # an ellipse (a 1376x768 source resized straight to 256x256) and body
+      # text advanced by a constant cell instead of the decoded per-glyph
+      # advance.  Both are numeric checks, no emulator: the logo test measures
+      # the emblem's bounding box in the committed JPEG, the layout test sums
+      # the committed faces' advances through the same pitch rule the firmware
+      # calls and requires width("iiii") < width("WWWW") by at least 25%.
+      #
+      - name: Logo aspect - the committed emblem must be circular
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check pillow
+          python3 tools/test_logo_aspect.py
+
+      - name: Layout - the body face must be laid out proportionally
+        run: python3 tools/fonts/test_layout.py
+
       - name: Summary - what this job just proved, and what it did not
         if: always()
         run: |
           {
-            echo "### gfxpack round trip"
+            echo "### gfxpack round trip, font layout and logo aspect"
             echo ""
             echo "- gfxpack (the author's encoder) builds with gcc and no FreeType."
             echo "- gfxdecode.c builds freestanding with -Wall -Wextra -Werror."
             echo "- Re-packing each of the four supplied faces produces a blob byte-identical to the committed one."
             echo "- Decoding it with the firmware's decoder reproduces every glyph (advance, box, origin, pixels) of the source font."
+            echo "- The committed logo JPEG is square AND its thresholded emblem is circular (|width-height| <= 2 px)."
+            echo "- The boot menu's body face gives width(\"iiii\") < width(\"WWWW\") by at least 25% at 1.0x, 1024x768 and 800x600."
             echo ""
             echo "Not exercised: the colour and alpha containers (no C decoder in this tree, unused by the firmware),"
             echo "the antialiased font container (rejected by design) and the FreeType importers (opt-in, see docs/fonts/README.md)."

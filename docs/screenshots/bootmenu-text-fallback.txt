@@ -8,25 +8,29 @@ model=core2_penryn_t9600, ips=400000000, megs: 1024, display_library: nogui,
 Bochs's ISA adapter - the configuration docs/CI.md records) and
 `vga: extension=none`, which is what forces the no-GOP/no-VBE fallback.
 
-Media: out/capture5/img1024.img (the release-candidate layout built from the
-merge commit: prod driver 605,888 B + the 87,072 B boot menu) as ata0-master.
-No payload disk: the menu reports entries=0 and never boots anything, so the
-screen is not disturbed by a second boot.
+Media: out/advfix-cap/img-bootmenu-800x600x32.img (the 800x600-capped layout
+build of THIS FIX: prod driver 605,888 B + the 95,488 B boot menu) as
+ata0-master, plus the PAYLOAD disk (hw/release/mk_payload_disk.py) as
+ata1-master so the menu has one real entry.  The text console path is the same
+code for the 800x600 and 1024x768 builds; only the graphics layout cap differs.
 
 Capture path: the patched Bochs' BX_VGA_DUMP hook reads the 80x25 text buffer at
 0xB8000 every 20 ms tick and writes it when it changes.  The dump below is that
-file, one text row per line, at the moment the run was stopped (12 s
-after the menu logged `entries=0`, i.e. after the menu's own paint).  Row-padding
-trailing blanks are trimmed so the file passes the repository whitespace gate;
-nothing else is changed.
+file, one text row per line, at the moment the run was stopped (2 s after the
+menu logged `entries=1`, i.e. after the menu's own paint).  Row-padding trailing
+blanks are trimmed so the file passes the repository whitespace gate; nothing
+else is changed.
 
 COM1, the machine-readable proof that this really is the text fallback
-(the menu's own marker stream, in order, abridged to the lines that matter):
+(the menu's own marker stream, in order, abridged to the lines that matter).
+The layout KAT line is the new one from this fix; it runs before a mode exists,
+so the text console sees it too:
 
   SSE42HV-BOOTMENU: begin
-  SSE42HV-BOOTMENU: self image \EFI\BOOT\BOOTX64.EFI size=87072 ...
+  SSE42HV-BOOTMENU: self image \EFI\BOOT\BOOTX64.EFI size=95488 (used to skip a second view of this volume)
   SSE42HV-BOOTMENU: font KAT passed - 4 faces, 896 glyphs decoded
-  SSE42HV-BOOTMENU: driver image loaded - starting the entry point (...)
+  SSE42HV-BOOTMENU: layout KAT passed - body face proportional, iiii=8 px WWWW=24 px @1.0x
+  SSE42HV-BOOTMENU: driver image loaded - starting the entry point (KAT, VMXON, S3 policy)
   SSE42HV-BOOTMENU: driver entry point returned success
   SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed
   SSE42HV-BOOTMENU: gfx menu skipped - no GOP/VBE graphics mode, text console kept
@@ -34,64 +38,37 @@ COM1, the machine-readable proof that this really is the text fallback
   SSE42HV-BOOTMENU: s3=armed acpi_rev=0
   SSE42HV-BOOTMENU: volume 0 label=SSE42HV hd0p1 bytes=268932096
   SSE42HV-BOOTMENU: volume 1 label=SSE42HV hd1p1 bytes=268932096
+  SSE42HV-BOOTMENU: volume 2 label=PAYLOAD hd2p1 bytes=270532608
   SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 0
   SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 1
-  SSE42HV-BOOTMENU: entries=0
+  SSE42HV-BOOTMENU: entry 1 volume=PAYLOAD hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=generic
+  SSE42HV-BOOTMENU: entries=1
 
-What the dump shows, and what it does not
------------------------------------------
-The menu's own rows are there at the rows it paints: the title (row 1), the
-hypervisor line (3), the CPU line (4), the S3 line (5), the table header (7) and
-the empty entry list.  This is the same content as the graphics page, minus the
-logo and the proportional antialiased font: no VBE mode exists, so
-`Sse42HvBootGfxBegin()` fails and the 80x25 console keeps the words.
 
-The dump is NOT a clean picture of the menu.  Two things share 0xB8000:
-
-* the firmware's own console (SeaBIOS's drive-list string and the CSM's INT13
-  lines are visible on rows the menu leaves blank), and
-* the menu's own ConOut write of each row, which DUET implements with a shadow
-  screen and a scrolling terminal.
-
-The consequence is recorded rather than hidden: the bottom rows that the menu
-paints its status and copyright/Ko-fi footer on are overwritten by the CSM's
-INT13 console lines before the dump settles, so **the footer line is not
-visible in this text-mode dump**.  The footer IS on the text page (the menu
-paints it with the same PaintRow call the graphics page uses, Sse42HvBootMenu.c
-"Footer: the copyright holder and the Ko-fi link are on screen even when no
-graphics mode exists"), and it IS proven on screen by the two graphics captures
-in this directory (`bootmenu-1024x768x32.png`, `bootmenu-800x600x32.png`, both
-with the footer at the bottom).  What is missing is a legible 80x25 dump of it
-on this rig, because the DUET+CSM console that makes the disk visible is also
-the console that paints over the last three rows.
-
-This is emulated evidence, not a hardware result.  README.md section 8 remains
-the authority.
-
----- raw BX_VGA_DUMP, one 80-column row per line, verbatim ----
+Raw BX_VGA_DUMP (80x25 text buffer, 25 rows):
 
   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
   Sse42Hv boot manager - generic legacy-BIOS USB boot image skipped:no-vbe-grap
   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
   hypervisor : ACTIVE - KAT passed, VMXON done, S3 policy applied SSE42HV-BOOTM
-  CPUs       : 1 logical (ACPI MADT)     C ?    M[ ?    `  ?    M m?    @ m?
-  S3         : armed (ACPI rev 0, \_S3 present in the DSDT)     M m?    @ m?
+  CPUs       : 1 logical (ACPI MADT)     C ?    M[ ?    `  ?    M m?      m?
+  S3         : armed (ACPI rev 0, \_S3 present in the DSDT)     M m?      m?
   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  #  volume                 size  boot target   8[ ?    `  ?    8 m?    @ m?
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+  #  volume                 size  boot target   8[ ?    `  ?    8 m?      m?
+  > 1  PAYLOAD hd2p1          258M  \EFI\BOOT\BOOTX64.EFI (generic)       m?
+
+
+                         WELCOME TO EFI WORLD!
+
+
+
+
+
+
+
 
 
 
 CSM: INT13 disk 0x80 EDD3.0 512B x527306 IVT13=F000:E3FE
-CSM: reads=42 sectors=1756 lastLBA=2048 writes=2 (INT13 AH=42h/43h)
+CSM: reads=42 sectors=1756 lastLBA=2048 writes=8 (INT13 AH=42h/43h)
 CSM: real-mode BIOS disk is serving the DUET boot

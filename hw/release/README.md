@@ -224,22 +224,29 @@ rule (the UEFI console code page and the 8x16 font have no emoji glyphs):
   `Support the project: https://ko-fi.com/ejtagle`.
   The commit is baked by `build-profiles.ps1` from `git rev-parse --short HEAD`;
   a build outside that script says `unversioned` instead of inventing a version.
-* **Graphical splash.**  The boot manager draws it only **after**
+* **Graphical one-screen menu.**  The boot manager draws it only **after**
   `StartHypervisor()` has returned success and its status was checked, so a
-  failed driver can never be followed by a splash that looks like success.  It
-  is 1024x768 (or 800x600) at 32bpp, with the project name at 5x, the description,
-  version/build, copyright, Ko-fi URL at 2x, and the real logo (see
-  `docs/logo/README.md`) at 256 px on 1024x768 and 200 px on 800x600.  Any key
-  skips it; the menu's 10 s countdown starts afterwards, unchanged.
+  failed driver can never be followed by a screen that looks like success.  It
+  is 1024x768 (or 800x600) at 32bpp: the circular logo (see
+  `docs/logo/README.md`) at 256 px on 1024x768 and 200 px on 800x600, the
+  project name at a fractional title scale, the description/version/build, the
+  hypervisor status block, the volume table, the key help and the
+  copyright/Ko-fi footer, all on one page.  Type is proportional
+  (GfxPack faces, antialiased at fractional scales): the title uses Marlin's
+  real per-glyph advances and the body uses the ISO face's glyph widths under
+  the nominal-cell rule, so `"iiii"` and `"WWWW"` do not share a pitch.  It is
+  bounded (2.5 s) and any key skips it; the menu's 10 s countdown starts
+  afterwards, unchanged.
 * **Support page.**  `S` on the menu opens the full "Support the Project" text
   (intro, e-waste sentence, Ko-fi URL on its own line, "Where do donations go?"
-  and the two bullets) at 2x, paginated 2 pages, any key next page, Esc back.
+  and the two bullets) in the same proportional body face, paginated, any key
+  next page, Esc back.
 
 **Text-mode fallback.**  No GOP and no VBE (the shipped probe's SeaBIOS answers
 INT 10h but not VBE in this configuration; a UEFI-only machine has GOP instead)
-means the boot manager stays in 80x25: the menu runs, the splash is skipped, and
-`S` shows the same support text as a paginated text page.  The menu is never
-withheld because the display cannot do graphics.
+means the boot manager stays in 80x25: the menu runs, the graphics page is
+skipped, and `S` shows the same support text as a paginated text page.  The
+menu is never withheld because the display cannot do graphics.
 
 **ASCII substitutions.**  The heart emoji is replaced by the "Support the
 Project" heading over an `=` rule; the coffee-cup emoji by a `*` bullet; the
@@ -248,17 +255,18 @@ accented `é` in the copyright holder by plain `e`.  The requested **Windows 11
 as **25H2 WinPE** (no full installation), and this discrepancy is recorded, not
 silently resolved.
 
-**Captures and the capture limitation.**  `docs/screenshots/banner-splash-*` and
-`banner-support-1024x768x32.png` are real Bochs captures.  The pre-PCI Bochs VBE
-linear framebuffer reports `0xE0000000` to the guest but is **not readable** by
-this Bochs build's `BX_VGA_RGB` hook (measured: 3 MiB of `0xFF`), and enabling
-PCI makes DUET hang on this image.  The evidence therefore comes from a
-**test-only build** (`-DSSE42HV_BOOTMENU_SCREENSHOT=1`) that copies the finished
-framebuffer into RAM at `0x20000000`, which `BX_MEMDUMP` can read; the shipped
-image does not contain that copy.  `tools/capture_banner.py` orchestrates the
-run and the marker stream; the raw dumps are converted with the workspace's
-`tools/raw2png.py`.  The COM1 markers from the same runs are the machine-readable
-proof that the mode was entered (`splash begin mode=1024x768x32 vbe=0x144`).
+**Captures.**  `docs/screenshots/bootmenu-1024x768x32.png` and
+`bootmenu-800x600x32.png` are real **`BX_VGA_RGB` framebuffer reads** of the VBE
+linear framebuffer from the **shipped** boot menu, on a PCI-enabled rig
+(`pci: enabled=1, chipset=i440fx`, ISA VGA): with PCI present the LFB at
+`0xE0000000` is a mapped region the patched Bochs hook can read.  The
+`slot1=pcivga` configuration, not PCI itself, is the one that hangs DUET.  The
+older `banner-*` captures are from the previous fixed-cell renderer and came
+from a **test-only build** (`-DSSE42HV_BOOTMENU_SCREENSHOT=1`) that copied the
+finished framebuffer to RAM at `0x20000000`; the shipped image does not contain
+that copy.  The COM1 markers from the capture runs are the machine-readable
+proof that the mode was entered (`gfx menu begin mode=1024x768x32
+vbe=0x144`); the raw dumps are converted with `tools/raw2png.py`.
 
 ## Licence: what is in the image
 

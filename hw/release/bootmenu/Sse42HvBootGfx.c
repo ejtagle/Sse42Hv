@@ -4,8 +4,13 @@
 
   Layout is computed from the real mode dimensions; all type is proportional
   and antialiased, at fractional scales (so 800x600 and 1024x768 both get a
-  legible body and a large title).  The logo is a 256x256 JPEG decoded at boot
-  by picojpeg - 18 KB in the image instead of the old 131 KB RGB565 array.
+  legible body and a large title).  The pen advance is the decoded per-glyph
+  advance where the face carries one (the Marlin title: 3 px 'i', 5 px 'W'),
+  and the glyph's own width + 1 where the face is a fixed-pitch source packed
+  with the proportional flag (the ISO body), all through GfxFontAdvancePixels.
+  The logo is a 256x256 JPEG decoded at boot by picojpeg - ~25 KB in the image
+  instead of the old 131 KB RGB565 array - generated from a square crop of the
+  circular emblem, so it is drawn 1:1 in aspect.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -337,6 +342,15 @@ BootGfxParseFaces (
     return FALSE;
   }
 
+  //
+  // The body face is the ISO 6x10 proportional blob.  Its source .FON is a
+  // fixed-pitch font whose character table stores the 6-px cell width for
+  // every glyph, so the blob's per-glyph advance bytes are all 6; the decoder
+  // marks such a face NominalAdvance (see gfxdecode.h) and the pitch rule
+  // advances it by the glyph's own bitmap width + 1, which is the only
+  // proportional metric the container carries.  The Marlin face carries real
+  // per-glyph advances (3 px 'i', 5 px 'W') and is used for the title.
+  //
   if (!GfxFontParse (&mBodyFace, mSse42HvFontIso6x10Prop,
                      SSE42HV_FONT_ISO6X10PROP_BYTES)) {
     return FALSE;
@@ -380,6 +394,60 @@ Sse42HvBootGfxFontKatFailures (
   return mFontKatMask;
 }
 
+/**
+  Layout self-test: the body face must really be proportional.
+
+  The measured widths come from the same Sse42HvBootGfxTextWidth() the menu
+  centres with, which sums GfxFontAdvancePixels() per glyph - the decoder's
+  pitch rule, not a per-character constant.  "WWWW" must be at least 25% wider
+  than "iiii"; on the ISO body face that is 24 vs 8 font pixels at 1.0x (the
+  blob's stored advances are all 6, so the rule uses each glyph's own width).
+  The old store-the-byte rule would give 24 vs 24 and fail here, before the
+  menu paints a monospaced screen.
+**/
+BOOLEAN
+Sse42HvBootGfxLayoutKat (
+  OUT UINT32  *IiiiWidth,
+  OUT UINT32  *WwwwWidth
+  )
+{
+  UINT32  Narrow;
+  UINT32  Wide;
+
+  if ((IiiiWidth == NULL) || (WwwwWidth == NULL)) {
+    return FALSE;
+  }
+
+  *IiiiWidth = 0;
+  *WwwwWidth = 0;
+
+  if (!BootGfxParseFaces ()) {
+    return FALSE;
+  }
+
+  Narrow = Sse42HvBootGfxTextWidth (
+             SSE42HV_BOOT_FACE_BODY,
+             SSE42HV_BOOT_SCALE_ONE,
+             "iiii"
+             );
+  Wide   = Sse42HvBootGfxTextWidth (
+             SSE42HV_BOOT_FACE_BODY,
+             SSE42HV_BOOT_SCALE_ONE,
+             "WWWW"
+             );
+
+  *IiiiWidth = Narrow;
+  *WwwwWidth = Wide;
+
+  //
+  // Require a meaningful margin (25%): a face that advances every glyph by the
+  // same cell width returns 24 and 24 here, and must stop the boot rather than
+  // paint fixed spacing again.
+  //
+  return (BOOLEAN)((Narrow != 0) &&
+                   (((UINT64)Narrow * 5u) <= ((UINT64)Wide * 4u)));
+}
+
 STATIC
 CONST GFX_FONT *
 BootGfxFace (
@@ -391,28 +459,6 @@ BootGfxFace (
   }
 
   return (Face == SSE42HV_BOOT_FACE_TITLE) ? &mTitleFace : &mBodyFace;
-}
-
-STATIC
-UINT32
-BootGfxGlyphAdvance (
-  IN CONST GFX_FONT   *Font,
-  IN CONST GFX_GLYPH  *Glyph
-  )
-{
-  if (!Font->Proportional) {
-    return Font->FixedAdvance;
-  }
-
-  if (Glyph->Advance != 0) {
-    return Glyph->Advance;
-  }
-
-  //
-  // A blank glyph in a proportional face stores 0; give it one pixel so words
-  // do not run together.  This is a rendering rule, not a format rule.
-  //
-  return (UINT32)Glyph->Width + 1u;
 }
 
 UINT32
@@ -471,7 +517,7 @@ Sse42HvBootGfxTextWidth (
       continue;
     }
 
-    Width += (UINT32)(((UINT64)BootGfxGlyphAdvance (Font, &Glyph) * Scale16 + 0x8000u) >> 16);
+    Width += (UINT32)(((UINT64)GfxFontAdvancePixels (Font, &Glyph) * Scale16 + 0x8000u) >> 16);
   }
 
   return Width;
@@ -624,7 +670,7 @@ Sse42HvBootGfxDrawText (
       Rgb
       );
 
-    PenX += (UINT32)(((UINT64)BootGfxGlyphAdvance (Font, &Glyph) * Scale16 + 0x8000u) >> 16);
+    PenX += (UINT32)(((UINT64)GfxFontAdvancePixels (Font, &Glyph) * Scale16 + 0x8000u) >> 16);
   }
 
   return PenX - X;
@@ -698,6 +744,17 @@ Sse42HvBootGfxHeight (
   )
 {
   return mGfxActive ? mGfxMode.Height : 0;
+}
+
+UINT32
+Sse42HvBootGfxFaceHeight (
+  IN UINTN  Face
+  )
+{
+  CONST GFX_FONT  *Font;
+
+  Font = BootGfxFace (Face);
+  return (Font == NULL) ? 0u : (UINT32)Font->Height;
 }
 
 //
@@ -863,6 +920,13 @@ Sse42HvBootGfxDrawLogo (
     return;
   }
 
+  //
+  // Both axes map a square source (SSE42HV_LOGO_JPEG_WIDTH ==
+  // SSE42HV_LOGO_JPEG_HEIGHT, enforced in Sse42HvLogoJpeg.h) onto a Size x Size
+  // destination through the same Size denominator: one scale, no independent
+  // X/Y stretch.  The asset itself is a square crop of the circular emblem
+  // (tools/mk_logo.py), so the circle stays a circle here.
+  //
   for (Dy = 0; Dy < Size; Dy++) {
     UINT32  Sy;
 
@@ -950,7 +1014,7 @@ BootGfxAverageAdvance (
       continue;
     }
 
-    Total += BootGfxGlyphAdvance (Font, &Glyph);
+    Total += GfxFontAdvancePixels (Font, &Glyph);
     Count++;
   }
 

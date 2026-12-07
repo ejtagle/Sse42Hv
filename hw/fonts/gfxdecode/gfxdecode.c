@@ -301,6 +301,61 @@ FontDecodeBitmap (
   return TRUE;
 }
 
+/**
+  Does every glyph record carry the same advance?
+
+  A proportional face packed from a fixed-pitch source keeps one advance byte
+  per glyph, but the source only had a cell width to give: every byte is the
+  same (the ISO .FON stores 6 for all 224 glyphs).  That is detected here and
+  reported as GFX_FONT.NominalAdvance so GfxFontAdvancePixels() can fall back
+  to the glyph's own bitmap width instead of advancing by the nominal cell.
+
+  @param[in]  Font     Parsed font.
+  @param[out] Same     TRUE when every glyph record has the same advance.
+
+  @retval TRUE   The whole glyph stream was walkable.
+  @retval FALSE  A record ran past the blob.
+**/
+STATIC
+BOOLEAN
+FontAdvancesAreNominal (
+  IN  CONST GFX_FONT  *Font,
+  OUT BOOLEAN         *Same
+  )
+{
+  UINT8    Advance;
+  UINT8    Reference;
+  UINT32   Pos;
+  UINT32   DataPos;
+  UINT32   Length;
+  UINT32   Next;
+  UINT32   Ch;
+  BOOLEAN  Have;
+
+  Pos       = Font->GlyphTable;
+  Reference = 0;
+  Have      = FALSE;
+
+  for (Ch = Font->FirstChar; Ch <= Font->LastChar; Ch++) {
+    if (!FontGlyphRecord (Font, Pos, &Advance, &DataPos, &Length, &Next)) {
+      return FALSE;
+    }
+
+    if (!Have) {
+      Reference = Advance;
+      Have      = TRUE;
+    } else if (Advance != Reference) {
+      *Same = FALSE;
+      return TRUE;
+    }
+
+    Pos = Next;
+  }
+
+  *Same = Have;
+  return TRUE;
+}
+
 BOOLEAN
 GfxFontParse (
   OUT GFX_FONT     *Font,
@@ -308,8 +363,9 @@ GfxFontParse (
   IN  UINT32            Size
   )
 {
-  UINT32  Groups;
-  UINT32  HeaderBytes;
+  UINT32   Groups;
+  UINT32   HeaderBytes;
+  BOOLEAN  AllSame;
 
   if (Font == NULL) {
     return FALSE;
@@ -355,6 +411,19 @@ GfxFontParse (
     FontZero (Font, sizeof (*Font));
     return FALSE;
   }
+
+  //
+  // Walk the whole glyph stream once.  This both validates it (every record
+  // must be inside the blob) and classifies a "proportional" face whose
+  // advances are all the same as a nominal-cell face; see the function's
+  // comment and GfxFontAdvancePixels().
+  //
+  if (!FontAdvancesAreNominal (Font, &AllSame)) {
+    FontZero (Font, sizeof (*Font));
+    return FALSE;
+  }
+
+  Font->NominalAdvance = (BOOLEAN)(Font->Proportional && AllSame);
 
   return TRUE;
 }
@@ -447,6 +516,77 @@ GfxFontPixel (
   Stride = (Glyph->Width + 7u) / 8u;
   return (BOOLEAN)((Glyph->Bits[Y * Stride + (X >> 3)] &
                     (UINT8)(0x80u >> (X & 7u))) != 0);
+}
+
+/**
+  Is the decoded bitmap empty?
+
+  The container's canonical blank is a 1x1 zero box (space), but a face may
+  also contain other all-zero glyphs; the pitch rule cares about "no ink", not
+  about the box size.
+**/
+STATIC
+BOOLEAN
+FontGlyphIsBlank (
+  IN CONST GFX_GLYPH  *Glyph
+  )
+{
+  UINT32  Stride;
+  UINT32  Index;
+
+  Stride = (Glyph->Width + 7u) / 8u;
+  for (Index = 0; Index < Stride * Glyph->Height; Index++) {
+    if (Glyph->Bits[Index] != 0) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+UINT32
+GfxFontAdvancePixels (
+  IN CONST GFX_FONT   *Font,
+  IN CONST GFX_GLYPH  *Glyph
+  )
+{
+  if ((Font == NULL) || (Glyph == NULL)) {
+    return 0;
+  }
+
+  if (!Font->Proportional) {
+    return Font->FixedAdvance;
+  }
+
+  if (Glyph->Advance == 0) {
+    if (FontGlyphIsBlank (Glyph)) {
+      //
+      // A blank glyph with no stored pitch (the u8glib Marlin space): a word
+      // space is about half a cell.  Returning Width + 1 here (2 px) is what
+      // collapsed the spaces between words in the captured screen.
+      //
+      return ((UINT32)Font->Height + 1u) / 2u;
+    }
+
+    return (UINT32)Glyph->Width + 1u;
+  }
+
+  if (Font->NominalAdvance) {
+    //
+    // The stored byte is the same nominal cell for every glyph (a fixed-pitch
+    // source packed with the proportional flag).  A blank glyph - the ISO
+    // space - keeps that cell width: the byte is exactly the space width.  A
+    // visible glyph advances by its own bitmap width + 1, the per-glyph metric
+    // that makes "iiii" narrower than "WWWW".
+    //
+    if (FontGlyphIsBlank (Glyph)) {
+      return Glyph->Advance;
+    }
+
+    return (UINT32)Glyph->Width + 1u;
+  }
+
+  return Glyph->Advance;
 }
 
 UINT32

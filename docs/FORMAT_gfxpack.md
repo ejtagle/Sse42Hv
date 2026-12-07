@@ -102,8 +102,22 @@ Two facts about `advance` that a renderer must know:
   (the Marlin face stores 1..6).  The face, not the glyph, decides: a
   fixed-pitch face advances by `flags & 0x3F`, a proportional face by the
   per-glyph `advance`.  `gfxdecode.c` reports the stored value verbatim and
-  the boot menu's renderer applies that rule, so a format regression cannot
+  `GfxFontAdvancePixels()` applies that rule, so a format regression cannot
   hide in the layout code.
+
+**"Proportional" is a flag, not a promise that the advances differ.**  A
+proportional face packed from a *fixed-pitch* source still carries one advance
+per glyph, but every one of them is the cell width: `ISO10646-1.fon` is a
+fixed-pitch Windows font whose character table stores 6 px for all 224 glyphs,
+so `Sse42HvFontIso6x10Prop` reports `distinct advances = [6]`.  A renderer that
+advances by those bytes literally paints uniform spacing - that was the reported
+defect.  The decoder marks such a face **`NominalAdvance`** (proportional, but
+all stored advances equal) and the pitch rule uses the glyph's own bitmap width
++ 1 instead: 2 px for `i`, 6 px for `W`, i.e. the source's ink plus the cell
+gap.  A face with real advances (the u8glib Marlin: 3 px `i`, 5 px `W`) is used
+as-is; that is the boot menu's title face, while the ISO face is the body.
+`tools/fonts/test_layout.py` measures this from the committed blobs: `"iiii"`
+8 px vs `"WWWW"` 24 px at 1.0x, and it fails if they are equal.
 
 ### 2.3 Packed bitmap
 
@@ -203,8 +217,14 @@ A conforming decoder must:
 3. **Reject bit 7** (antialiased container) and any glyph whose box exceeds
    the implementation's buffer, rather than truncating it.
 4. **Report** `advance`, `box` (`width`,`height`), `origin` (`x`,`y`) and the
-   1-bit bitmap.  It must **not** clamp the advance or synthesise one: the
-   pitch rule (§2.2) belongs to the renderer.
+   1-bit bitmap.  `GfxFontGlyph()` must **not** clamp the advance or synthesise
+   one: it reports the stored byte verbatim, and `GfxFontHash()` covers that
+   byte.  The pitch rule (fixed face: header cell width; proportional face:
+   per-glyph advance; nominal-cell proportional face: glyph bitmap width + 1
+   for visible glyphs and the stored cell for blanks; blank glyph with no
+   stored advance: half the cell height) is the separate
+   `GfxFontAdvancePixels()` function, shared by the firmware renderer and the
+   host layout test.
 5. **Mask the padding bits** of the last column.
 6. Treat an empty glyph (1x1, all zero) as a valid blank, not as an error.
 
@@ -229,13 +249,18 @@ The four faces in `hw/fonts/data` are the four supplied fonts, re-packed:
 | `Sse42HvFontMarlin6x9` | `marlinfont.h` (u8glib v1) | 6x9 | no | `marlinfontinc.h` / `marlin_font` |
 | `Sse42HvFontMarlin6x9Prop` | `marlinfont.h` (u8glib v1) | 6x9 | yes | `marlinfontpropinc.h` / `marlin_font_prop` |
 
-**What "proportional" changes** is *only* the advance: the glyph bitmaps of
-`isofontinc.h` and `isofontpropinc.h` are identical (the ISO `.FON` glyphs are
-already tight, so the crop is the same), and the same holds for the Marlin
-pair.  The fixed face advances by the cell width (6 px) for every character;
-the proportional face advances by the stored per-glyph advance.  That is why
-the boot menu can fit a menu line plus a logo plus a footer on one screen when
-the old 8x16 console font could not.
+**What "proportional" changes.**  For the u8glib Marlin pair the glyph records
+are byte-identical and only the header flag differs: the fixed face advances by
+the cell width, the proportional face by the stored per-glyph advance (real
+advances: 3 px `i`, 5 px `W`).  For the `.FON` ISO pair the flag also changes
+the glyph placement (the proportional variant left-crops the glyph), but the
+per-glyph advances remain the 6-px cell width of a fixed-pitch source, so it is
+marked `NominalAdvance` and laid out by the glyph's own width + 1.  The boot
+menu draws its title with the **Marlin proportional** face and its body with
+the **ISO proportional** face under that nominal-cell rule; the fixed-pitch ISO
+face stays in the image for the font KAT and the text-mode fallback.  The
+proportional advance is what lets a menu line, the logo and the footer share
+one screen where the old 8x16 console font could not.
 
 **Are they antialiased?**  No: all four are **1-bit monochrome** (the
 container's bit 7 is clear).  The antialiasing in the boot menu is produced at

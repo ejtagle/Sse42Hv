@@ -13,6 +13,9 @@
   takes 16 sub-samples of the scaled glyph and the coverage becomes the alpha
   of a blended pixel.  That is what lets a 6x9 face render legibly at 1.5x on
   800x600 and at 3.4x as a title, instead of the old integer-only 8x16 blits.
+  The pen advances by the face's pitch rule (GfxFontAdvancePixels): Marlin's
+  real per-glyph advances for the title, and the glyph's own width + 1 for the
+  ISO body, whose source .FON stores one nominal 6-px cell for every glyph.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -27,11 +30,14 @@
 #include "Sse42HvBootText.h"
 
 //
-// The faces the graphics mode can draw.  Both are proportional; the Marlin
-// face is one pixel shorter and is used for titles/headings.
+// The faces the graphics mode can draw.  Marlin 6x9 proportional is the title
+// (real per-glyph advances: 3 px for 'i', 5 px for 'W', 4 px for most
+// letters); ISO 6x10 proportional is the body.  The ISO blob's advances are
+// all the nominal 6-px cell of a fixed-pitch .FON, so GfxFontAdvancePixels()
+// lays it out by the glyph's own bitmap width + 1.
 //
-#define SSE42HV_BOOT_FACE_TITLE  0u   ///< Marlin 6x9 proportional
-#define SSE42HV_BOOT_FACE_BODY   1u   ///< ISO 6x10 proportional
+#define SSE42HV_BOOT_FACE_TITLE  0u   ///< Marlin 6x9 proportional, title scale
+#define SSE42HV_BOOT_FACE_BODY   1u   ///< ISO 6x10 proportional, body scale
 #define SSE42HV_BOOT_FACE_COUNT  2u
 
 //
@@ -92,6 +98,17 @@ Sse42HvBootGfxWidth (
 UINT32
 Sse42HvBootGfxHeight (
   VOID
+  );
+
+/**
+  Cell height in font pixels of a parsed face (0 when the faces are not parsed
+  yet).  The menu derives its 16.16 body/title scales from the real cell height
+  instead of a hard-coded 6x10 / 6x9, so swapping a face cannot silently shrink
+  the type.
+**/
+UINT32
+Sse42HvBootGfxFaceHeight (
+  IN UINTN  Face
   );
 
 /**
@@ -249,6 +266,24 @@ Sse42HvBootGfxPresent (
 UINT32
 Sse42HvBootGfxFontKatFailures (
   VOID
+  );
+
+/**
+  Layout self-test: the body face must lay text out proportionally.
+
+  Parses the faces (idempotent) and measures "iiii" and "WWWW" at 1.0x with the
+  same Sse42HvBootGfxTextWidth() the menu uses.  Returns FALSE when the two
+  widths are not separated by at least 25% - i.e. when the selected face
+  advances by a constant instead of its decoded per-glyph advance.  The two
+  measured widths are also returned so the caller can log them.
+
+  @param[out] IiiiWidth  Width of "iiii" in pixels at scale 1.0.
+  @param[out] WwwwWidth  Width of "WWWW" in pixels at scale 1.0.
+**/
+BOOLEAN
+Sse42HvBootGfxLayoutKat (
+  OUT UINT32  *IiiiWidth,
+  OUT UINT32  *WwwwWidth
   );
 
 #endif // SSE42HV_BOOT_GFX_H_

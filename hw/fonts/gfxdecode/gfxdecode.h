@@ -57,6 +57,10 @@ typedef struct {
   UINT8        Ascent;         ///< baseline, in pixels below the top of the cell
   UINT8        FixedAdvance;   ///< cell advance when the face is fixed pitch
   BOOLEAN      Proportional;   ///< TRUE: every glyph carries its own advance
+  BOOLEAN      NominalAdvance; ///< proportional, but all stored advances are
+                               ///< the same value: the source was a
+                               ///< fixed-pitch face and that value is the
+                               ///< nominal cell, not a per-glyph advance
   UINT32       GlyphTable;     ///< blob offset of the first glyph record
 } GFX_FONT;
 
@@ -121,6 +125,42 @@ GfxFontPixel (
   IN CONST GFX_GLYPH  *Glyph,
   IN UINT32            X,
   IN UINT32            Y
+  );
+
+/**
+  The face's pitch rule: how far the pen moves after drawing Glyph.
+
+  This is the format's advance semantics, in one place so the boot menu and the
+  host tests cannot disagree:
+
+    * a fixed-pitch face advances by Font->FixedAdvance and ignores the
+      per-glyph byte (the Marlin fixed face stores 1..6 there, and must not use
+      it);
+    * a proportional face with real per-glyph advances (Font->NominalAdvance
+      FALSE) advances by Glyph->Advance, the byte the container carries;
+    * a proportional face whose stored advances are all the same
+      (Font->NominalAdvance TRUE) came from a fixed-pitch source whose advance
+      byte is the nominal cell width - the ISO .FON stores 6 for all 224
+      glyphs.  A *visible* glyph on such a face advances by Glyph->Width + 1,
+      the only per-glyph proportional metric the container carries (without
+      this, "iiii" and "WWWW" get the same pen advance and the screen is
+      monospaced again); a *blank* glyph keeps the stored cell width, because
+      that byte is exactly the space width;
+    * a proportional blank glyph with no stored advance (the u8glib Marlin
+      space stores 0) advances by half the cell height - a word space - rather
+      than Width + 1, which would collapse the spaces between words.
+
+  The result is in font pixels; the caller applies its own 16.16 scale.  This
+  is a layout rule, not a format rule: GfxFontGlyph() still reports the stored
+  advance verbatim, and GfxFontHash() covers that stored value, so this
+  function cannot change a font's KAT hash.
+
+  @return The pen advance in font pixels (0 for a NULL Font/Glyph).
+**/
+UINT32
+GfxFontAdvancePixels (
+  IN CONST GFX_FONT   *Font,
+  IN CONST GFX_GLYPH  *Glyph
   );
 
 /**
