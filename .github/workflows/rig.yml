@@ -1424,14 +1424,10 @@ jobs:
           test -f rig/bootusb/Sse42Hv_BootUSB.img
           test -f rig/bootusb/bootusb_layout.json
           sha256sum rig/bootusb/Sse42Hv_BootUSB.img
-          expected="$(awk '$2 == "hw/blobs/duet/fv/Efildr20" { print $1 }' hw/blobs/SHA256SUMS)"
-          actual="$(python3 - <<'PY'
-          import json
-          with open("rig/bootusb/bootusb_layout.json", "r", encoding="utf-8") as handle:
-              layout = json.load(handle)
-          print(next(entry["sha256"] for entry in layout["files"] if entry["name"] == "EFILDR20"))
-          PY
-          )"
+          # hw/blobs/SHA256SUMS is stored with CRLF and upper-case hex on
+          # Windows; the image's layout manifest is LF/lower-case.
+          expected="$(tr -d '\r' < hw/blobs/SHA256SUMS | awk '$2 == "hw/blobs/duet/fv/Efildr20" { print $1 }' | tr 'A-F' 'a-f')"
+          actual="$(python3 -c 'import json, sys; layout = json.load(open(sys.argv[1])); print(next(entry["sha256"] for entry in layout["files"] if entry["name"] == "EFILDR20"))' rig/bootusb/bootusb_layout.json)"
           test -n "$expected"
           test "$expected" = "$actual"
           echo "EFILDR20 sha256=$actual (hw/blobs/SHA256SUMS)"
