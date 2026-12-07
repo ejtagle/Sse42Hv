@@ -354,7 +354,7 @@ prove nothing about it.  Three arms run on every release:
 | arm | transport | assertion |
 |---|---|---|
 | `usb-release` | OHCI USB mass storage (the board's path) | the released bytes reach the boot menu, the hypervisor reports `ACTIVE`, `entries=0`, `no bootable media - halting` |
-| `usb-payload` | OHCI USB mass storage | the menu lists `\shellx64.efi`, the 10 s timeout fires, the loader is `LoadImage`+`StartImage`d and prints its marker |
+| `usb-payload` | OHCI USB mass storage | the menu lists `\shellx64.efi`, the 10 s timeout fires, the loader is `LoadImage`+`StartImage`d, and then that loader calls `ExitBootServices`: the deferred VMLAUNCH fires inside the call and the post-EBS `CPUID.40000000H` reports `Sse42HvDxe` (the menu-chain ordering proof) |
 | `ata-release` | plain ATA disk | the same bytes through the other transport (control) |
 
 The USB arms disable both ATA channels, so a passing USB run cannot be the ATA
@@ -448,7 +448,14 @@ definition is still registered.
   same script builds the Windows CLANGPDB firmware (default) and the Linux
   CLANGPDB firmware (`-Toolchain CLANGPDB -PythonCommand python3`); the
   GCCNOLTO option remains for compile-only checks.
-* `assert-rig.ps1` is one cross-platform script, not two copies: it uses only
+* **A push to `master` queues, it does not cancel.**  The three gates set
+  `cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}`: a pull
+  request is superseded (correct - the newer commit is the one under review),
+  but a push to `master` waits for the run in flight.  Cancelling a
+  multi-minute boot verification because a documentation commit landed
+  discards exactly the result the gate exists to produce.  The `release`
+  workflow is keyed by the commit for the same reason, and its `gate` job turns
+  a repeat run of an already-published commit into a no-op.* `assert-rig.ps1` is one cross-platform script, not two copies: it uses only
   .NET file APIs and runs under `pwsh` on the Ubuntu runner as well as under
   Windows PowerShell.
 * `tools/asm_abi_check.py` is the build-free ABI tripwire for the hand-written

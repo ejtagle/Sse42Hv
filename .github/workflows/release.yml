@@ -61,9 +61,14 @@ permissions:
   contents: read
   actions: read
 
-concurrency:
-  group: release-${{ github.repository }}
-  cancel-in-progress: false
+# NO concurrency group on purpose.  A workflow_run workflow gets one event per
+# gate completion (three per push, plus any re-run), and a shared group made
+# those events cancel each other: measured on this repository, six runs of one
+# commit were cancelled while a run for an older commit held the group, and
+# nothing was ever published.  Serialisation is not needed here because the
+# pipeline is idempotent: `gate` turns a repeat run of an already-published
+# commit into a no-op, the tag is derived from the commit, and `publish` uses
+# `gh release upload --clobber` / `gh release edit` for an existing release.
 
 env:
   EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
@@ -594,13 +599,15 @@ jobs:
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
             --image art/Sse42Hv_BootUSB_probe.img --mode usb --usb-hc ohci \
             --seconds 240 --out-dir probe --tag usb-payload \
+            --stop-marker 'SSE42HV-PROBE-PAYLOAD: (halting|HYPERVISOR GUEST NOT)' \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
             --require 'entries=[1-9][0-9]*' \
             --require 'path=\\shellx64\.efi' \
             --require 'timeout - booting entry 1' \
             --require 'SSE42HV-PROBE-PAYLOAD: started' \
-            --require 'boot returned status=Success' \
+            --require 'ExitBootServices returned' \
+            --require 'HYPERVISOR GUEST CONFIRMED' \
             --forbid 'DRIVER FAILED' \
             --forbid 'GUEST TRIPLE FAULT'
 
