@@ -135,6 +135,11 @@ jobs:
       # not a defect, so "cr-at-eol" is configured to stop git from reporting
       # every CR as trailing whitespace.  Anything else - real trailing blanks,
       # space-before-tab - is a defect and fails.
+      #
+      # *.patch files are exempt: a unified diff represents a blank context
+      # line as a single space, so every patch file is full of "trailing
+      # whitespace" that is actually protocol.  The patches are still checked
+      # for byte identity by SHA256SUMS above.
       # ---------------------------------------------------------------------
       - name: git diff --check on the pushed range (CRLF is the repo convention)
         run: |
@@ -150,8 +155,10 @@ jobs:
             BASE="$(git merge-base origin/master HEAD)"
           fi
           echo "checking $BASE..HEAD"
-          git -c core.whitespace=cr-at-eol diff --check "$BASE"..HEAD
-          echo "git diff --check: clean"
+          git -c core.whitespace=cr-at-eol diff --check "$BASE"..HEAD -- . \
+            ':(exclude)hw/bochs/patches/*.patch' \
+            ':(exclude)hw/duet/patches/*.patch'
+          echo "git diff --check: clean (patch-file diff context exempt)"
 
       - name: Summary - what this job just proved, and what it did not
         if: always()

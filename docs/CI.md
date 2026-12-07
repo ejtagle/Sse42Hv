@@ -99,7 +99,10 @@ green check cannot be mistaken for a board result.
 7. **Whitespace.** `git -c core.whitespace=cr-at-eol diff --check` on the
    pushed range only.  The repository stores sources with CRLF; `cr-at-eol`
    makes that convention invisible while real trailing blanks and
-   space-before-tab defects still fail.
+   space-before-tab defects still fail.  `*.patch` files are exempt from the
+   gate: a unified diff represents a blank context line as a single leading
+   space, so a patch file is full of whitespace that is actually protocol.
+   The patches are instead pinned byte-for-byte by SHA256SUMS.
 
 ### `build.yml` - compile all five profiles
 
