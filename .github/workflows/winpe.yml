@@ -415,10 +415,10 @@ jobs:
             if (Test-Path $dir) {
               $log = Get-ChildItem $dir -Filter '*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
               if ($log) {
-                Write-Output "--- $what: $($log.Name) (tail) ---"
+                Write-Output "--- ${what}: $($log.Name) (tail) ---"
                 Get-Content $log.FullName -Tail 30 | ForEach-Object { Write-Output $_ }
                 $tail = (Get-Content $log.FullName | Select-String -Pattern 'e000:|ERROR' | Select-Object -Last 3 | ForEach-Object { $_.Line }) -join ' / '
-                Write-Output "::error title=$what::$tail"
+                Write-Output "::error title=${what}::${tail}"
               }
             }
           }
@@ -426,8 +426,10 @@ jobs:
           function Invoke-AdkSetup([string]$exe, [string[]]$arguments, [string]$what) {
             $p = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
             Write-Output "$what exit=$($p.ExitCode) args=$($arguments -join ' ')"
-            if ($p.ExitCode -notin 0,3010) { return $false }
-            return $true
+            if ($p.ExitCode -notin 0,3010) {
+              Show-AdkFailure $what
+              throw "$what failed with exit code $($p.ExitCode)"
+            }
           }
 
           $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -439,20 +441,16 @@ jobs:
           # seconds.  The base needs exactly one feature; the add-on supplies
           # the WinPE media.
           $base = @('/quiet','/norestart','/features','OptionId.DeploymentTools')
-          if (-not (Invoke-AdkSetup 'adk-installers\adksetup.exe' $base 'adksetup')) {
-            Show-AdkFailure 'adk-base-install'
-            throw "adksetup failed"
-          }
+          Invoke-AdkSetup 'adk-installers\adksetup.exe' $base 'adksetup'
 
           $addon = @('/quiet','/norestart','/features','OptionId.WindowsPreinstallationEnvironment')
-          if (-not (Invoke-AdkSetup 'adk-installers\adkwinpesetup.exe' $addon 'adkwinpesetup')) {
+          try {
+            Invoke-AdkSetup 'adk-installers\adkwinpesetup.exe' $addon 'adkwinpesetup'
+          } catch {
             # Fallback: the add-on carries only the WinPE option, so installing
             # "all of it" is the same thing.  Recorded, not silent.
             Write-Output "retrying the WinPE add-on without /features (the add-on has one option)"
-            if (-not (Invoke-AdkSetup 'adk-installers\adkwinpesetup.exe' @('/quiet','/norestart') 'adkwinpesetup-retry')) {
-              Show-AdkFailure 'adk-winpe-install'
-              throw "adkwinpesetup failed"
-            }
+            Invoke-AdkSetup 'adk-installers\adkwinpesetup.exe' @('/quiet','/norestart') 'adkwinpesetup-retry'
           }
           $sw.Stop()
           Write-Output ("install wall: {0:N1} s" -f $sw.Elapsed.TotalSeconds)
@@ -498,7 +496,7 @@ jobs:
           $copypeOut | ForEach-Object { Write-Output $_ }
           $sw.Stop()
           if ($rc -ne 0) {
-            Write-Output "::error title=copype::copype failed rc=$rc: $(($copypeOut | Select-Object -Last 3) -join ' / ')"
+            Write-Output "::error title=copype::copype failed rc=${rc}: $(($copypeOut | Select-Object -Last 3) -join ' / ')"
             throw "copype failed: $rc"
           }
           $wim = Join-Path $media 'media\sources\boot.wim'
