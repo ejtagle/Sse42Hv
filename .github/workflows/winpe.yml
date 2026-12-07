@@ -345,7 +345,7 @@ jobs:
     env:
       # Everything the image touches lives under the job's temp dir and is
       # deleted by the "Delete the WinPE media" step.
-      WINPE_WORK: ${{ runner.temp }}\winpe
+      WINPE_WORK: ${{ github.workspace }}\_winpe
       BOOT_BUDGET_MINUTES: ${{ github.event.inputs.boot_budget_minutes || '35' }}
       REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'false' }}
 
@@ -675,12 +675,12 @@ jobs:
           # Explicit text files.  The disk image, the media tree and boot.wim
           # are deliberately absent from this list (docs/CI.md).
           path: |
-            ${{ runner.temp }}/winpe/run/com1.out
-            ${{ runner.temp }}/winpe/run/com2.out
-            ${{ runner.temp }}/winpe/run/bochs.log
-            ${{ runner.temp }}/winpe/run/bochs.stderr.txt
-            ${{ runner.temp }}/winpe/run/bochsrc.txt
-            ${{ runner.temp }}/winpe/run/assertion.txt
+            ${{ github.workspace }}/_winpe/run/com1.out
+            ${{ github.workspace }}/_winpe/run/com2.out
+            ${{ github.workspace }}/_winpe/run/bochs.log
+            ${{ github.workspace }}/_winpe/run/bochs.stderr.txt
+            ${{ github.workspace }}/_winpe/run/bochsrc.txt
+            ${{ github.workspace }}/_winpe/run/assertion.txt
           if-no-files-found: warn
           retention-days: 14
 
