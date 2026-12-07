@@ -177,6 +177,25 @@ if ($dsc -notmatch '-Wno-maybe-uninitialized') {
     }
     $dsc = $dsc.Replace($anchor, "$anchor  GCC:*_*_*_CC_FLAGS = -Wno-maybe-uninitialized$nl")
 }
+
+# ---------------------------------------------------------------------------
+# The GCC firmware's PEI/SEC exception path is linked PIE: the build log
+# carries "relocation in read-only section .text" / "creating DT_TEXTREL in a
+# PIE" from CpuExceptionHandlerLib and TdxDxe.  GenFw converts the ELF to PE;
+# the resulting firmware reset-loops in SEC with an exception 14 at the
+# exception-handler stack.  The project's known-good OVMF is the CLANGPDB
+# build (lld-link emits the PE directly, no textrel), so try the fixed-address
+# GCC form: the flags below come after the toolchain's -fpie/-pie and win.
+# If the image still cannot boot, the OVMF job falls back to CLANGPDB.
+# ---------------------------------------------------------------------------
+if ($Toolchain -ne "CLANGPDB" -and $dsc -notmatch '-fno-pie') {
+    $anchor = "[BuildOptions]$nl"
+    $gccNoPie = @(
+        "  GCC:*_*_X64_CC_FLAGS = -fno-pie -fno-pic",
+        "  GCC:*_*_X64_DLINK_FLAGS = -no-pie"
+    ) -join $nl
+    $dsc = $dsc.Replace($anchor, "$anchor$gccNoPie$nl")
+}
 [System.IO.File]::WriteAllText($dscPath, $dsc)
 Write-Output "patched ${dscPath}: DEBUG_INFO + no-ASSERT + serial base 0x2F8"
 foreach ($probe in @('PcdPeiMemoryBinsEnable', 'PcdAcpiS3Enable', 'PcdEntryPointOverrideFwCfgVarName', 'PcdImageProtectionPolicy', 'PcdDebugIoPort')) {
