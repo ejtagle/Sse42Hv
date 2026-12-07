@@ -703,7 +703,7 @@ GfxPrepareThunk (
   mThunkContext.RealModeState      = mThunkRegs;
   mThunkContext.RealModeBuffer     = (VOID *)(UINTN)mThunkPage;
   mThunkContext.RealModeBufferSize = SSE42HV_GFX_PAGE_SIZE;
-  mThunkContext.ThunkAttributes    = THUNK_ATTRIBUTE_BIG_REAL_MODE;
+  mThunkContext.ThunkAttributes    = 0;
   AsmPrepareThunk16 (&mThunkContext);
   mThunkReady = TRUE;
 
