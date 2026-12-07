@@ -40,4 +40,5 @@
   gEfiLoadFile2ProtocolGuid
   gEfiLoadedImageProtocolGuid
   gEfiDevicePathProtocolGuid
+  gEfiGraphicsOutputProtocolGuid              ## CONSUMES (boot_params.screen_info)
   gSse42HvProtocolGuid                        ## CONSUMES

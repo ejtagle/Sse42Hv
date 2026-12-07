@@ -696,6 +696,20 @@ jobs:
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
+      - name: Convert the framebuffer capture if the guest painted one
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ -s rig/vga.rgb ]; then
+            # 1280x800x32 is the OVMF GOP mode run-rig.sh captures; the loader
+            # logs the geometry it actually put in screen_info, so a mismatch is
+            # visible in com1.out next to this artifact.
+            python3 tools/raw2png.py rig/vga.rgb rig/vga.png 1280 800 32 \
+              && ls -l rig/vga.png || echo "raw2png failed"
+          else
+            echo "no framebuffer capture (the guest did not reach a framebuffer console)"
+          fi
+
       - name: Upload the serial captures and Bochs log
         if: always()
         uses: actions/upload-artifact@v4
