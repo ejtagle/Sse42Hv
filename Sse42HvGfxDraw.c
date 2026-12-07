@@ -151,6 +151,134 @@ Sse42HvGfxPackColor (
   }
 }
 
+UINT32
+Sse42HvGfxUnpackColor (
+  IN CONST SSE42HV_GFX_MODE  *Mode,
+  IN UINT32                  Pixel
+  )
+{
+  UINT32  R;
+  UINT32  G;
+  UINT32  B;
+
+  if (Mode == NULL) {
+    return 0;
+  }
+
+  switch (Mode->Format) {
+    case SSE42HV_GFX_FMT_BGRX32:
+      return Pixel & 0x00FFFFFFu;
+    case SSE42HV_GFX_FMT_RGBX32:
+      return ((Pixel & 0xFFu) << 16) | (Pixel & 0xFF00u) | ((Pixel >> 16) & 0xFFu);
+    case SSE42HV_GFX_FMT_BGR24:
+    case SSE42HV_GFX_FMT_RGB24:
+      return Pixel & 0x00FFFFFFu;
+    case SSE42HV_GFX_FMT_RGB565:
+      R = (Pixel >> 11) & 0x1Fu;
+      G = (Pixel >> 5) & 0x3Fu;
+      B = Pixel & 0x1Fu;
+      return (((R << 3) | (R >> 2)) << 16) |
+             (((G << 2) | (G >> 4)) << 8) |
+             ((B << 3) | (B >> 2));
+    case SSE42HV_GFX_FMT_MASK16:
+    case SSE42HV_GFX_FMT_MASK32:
+      R = (((Pixel & (((1u << (Mode->RedMask >> 24)) - 1u) << (Mode->RedMask & 0xFF)))
+            >> (Mode->RedMask & 0xFF)) << (8 - (Mode->RedMask >> 24))) & 0xFFu;
+      G = (((Pixel & (((1u << (Mode->GreenMask >> 24)) - 1u) << (Mode->GreenMask & 0xFF)))
+            >> (Mode->GreenMask & 0xFF)) << (8 - (Mode->GreenMask >> 24))) & 0xFFu;
+      B = (((Pixel & (((1u << (Mode->BlueMask >> 24)) - 1u) << (Mode->BlueMask & 0xFF)))
+            >> (Mode->BlueMask & 0xFF)) << (8 - (Mode->BlueMask >> 24))) & 0xFFu;
+      return (R << 16) | (G << 8) | B;
+    default:
+      return 0;
+  }
+}
+
+VOID
+Sse42HvGfxBlendPixel (
+  IN CONST SSE42HV_GFX_MODE  *Mode,
+  IN UINT32                  X,
+  IN UINT32                  Y,
+  IN UINT32                  Rgb,
+  IN UINT32                  Alpha
+  )
+{
+  UINT64  Offset;
+  UINT8   *Pixel;
+  UINT32  Stored;
+  UINT32  Back;
+  UINT32  Out;
+  UINT32  Fore;
+
+  if ((Mode == NULL) || (Mode->Base == 0) || (Alpha == 0) ||
+      (X >= Mode->Width) || (Y >= Mode->Height)) {
+    return;
+  }
+
+  if (Alpha >= 255) {
+    Sse42HvGfxFillRect (Mode, X, Y, 1, 1, Sse42HvGfxPackColor (Mode, Rgb));
+    return;
+  }
+
+  Offset = (UINT64)Y * Mode->Stride * Mode->BytesPerPixel +
+           (UINT64)X * Mode->BytesPerPixel;
+  Pixel  = (UINT8 *)(UINTN)(Mode->Base + Offset);
+
+  switch (Mode->BytesPerPixel) {
+    case 4:
+      Stored = *(volatile UINT32 *)Pixel;
+      break;
+    case 3:
+      if (Mode->Format == SSE42HV_GFX_FMT_RGB24) {
+        Stored = ((UINT32)Pixel[0] << 16) | ((UINT32)Pixel[1] << 8) | Pixel[2];
+      } else {
+        Stored = ((UINT32)Pixel[2] << 16) | ((UINT32)Pixel[1] << 8) | Pixel[0];
+      }
+
+      break;
+    case 2:
+      Stored = *(volatile UINT16 *)Pixel;
+      break;
+    default:
+      return;
+  }
+
+  Back = Sse42HvGfxUnpackColor (Mode, Stored);
+
+  Out = 0;
+  {
+    UINT32  Shift;
+
+    for (Shift = 16; Shift != 0; Shift -= 8) {
+      Fore  = (Rgb >> Shift) & 0xFFu;
+      Back  = (Back & ~(0xFFu << Shift)) |
+              ((((Back >> Shift) & 0xFFu) * (255u - Alpha) +
+                Fore * Alpha + 127u) / 255u) << Shift;
+    }
+
+    Fore  = Rgb & 0xFFu;
+    Back  = (Back & ~0xFFu) |
+            ((((Back & 0xFFu) * (255u - Alpha) + Fore * Alpha + 127u) / 255u));
+  }
+
+  Out = Sse42HvGfxPackColor (Mode, Back);
+  if (Mode->BytesPerPixel == 2) {
+    *(volatile UINT16 *)Pixel = (UINT16)Out;
+  } else if (Mode->BytesPerPixel == 3) {
+    if (Mode->Format == SSE42HV_GFX_FMT_RGB24) {
+      Pixel[0] = (UINT8)((Out >> 16) & 0xFFu);
+      Pixel[1] = (UINT8)((Out >> 8) & 0xFFu);
+      Pixel[2] = (UINT8)(Out & 0xFFu);
+    } else {
+      Pixel[0] = (UINT8)(Out & 0xFFu);
+      Pixel[1] = (UINT8)((Out >> 8) & 0xFFu);
+      Pixel[2] = (UINT8)((Out >> 16) & 0xFFu);
+    }
+  } else {
+    *(volatile UINT32 *)Pixel = Out;
+  }
+}
+
 VOID
 Sse42HvGfxFillRect (
   IN CONST SSE42HV_GFX_MODE  *Mode,

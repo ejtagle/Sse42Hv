@@ -58,6 +58,7 @@
 
 #include "Sse42HvBootGfx.h"
 #include "Sse42HvBootText.h"
+#include "Sse42HvVersion.h"
 
 //
 // The hypervisor's presence-only protocol.  Declared by Sse42HvDxe.dec, which
@@ -208,6 +209,7 @@ STATIC EFI_LOADED_IMAGE_PROTOCOL        *mSelfImage;
 STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *mConOut;
 STATIC EFI_SIMPLE_TEXT_INPUT_PROTOCOL   *mConIn;
 STATIC BOOLEAN                          mConOutUsable;
+STATIC BOOLEAN                          mGfxOwnedBySupport;
 
 STATIC CHAR8   mLine[MENU_COLS + 1];
 STATIC CHAR16  mWide[MENU_COLS + 1];
@@ -302,6 +304,13 @@ SerialLine (
   SerialPutC ('\r');
   SerialPutC ('\n');
 }
+
+STATIC
+VOID
+SetMessage (
+  IN CONST CHAR8  *Format,
+  ...
+  );
 
 /**
   Paint one padded row into the 0xB8000 text framebuffer.  This is the
@@ -1247,21 +1256,409 @@ ClearScreenBoth (
 **/
 STATIC
 VOID
+PaintGfxMenu (
+  VOID
+  );
+
+/**
+  Open the graphics session and paint the one-screen menu.
+
+  This replaces the old 2.5 s splash: the logo, the menu list, the status, the
+  copyright and the Ko-fi URL are on ONE screen (the user's request), so there
+  is no page to wait on and no key to "skip".  Without a GOP/VBE mode the
+  80x25 console keeps the same words and the same footer line.
+**/
+STATIC
+VOID
 ShowSplash (
   VOID
   )
 {
   if (!Sse42HvBootGfxBegin ()) {
-    LogLine ("SSE42HV-BOOTMENU: splash skipped - no GOP/VBE graphics mode, text console kept");
+    LogLine ("SSE42HV-BOOTMENU: gfx menu skipped - no GOP/VBE graphics mode, text console kept");
     return;
   }
 
-  LogLine ("SSE42HV-BOOTMENU: splash begin mode=%a", Sse42HvBootGfxModeName ());
-  Sse42HvBootGfxDrawSplash ();
-  (VOID)WaitForKey (MENU_SPLASH_MS, NULL);
-  Sse42HvBootGfxEnd ();
-  ClearScreenBoth ();
-  LogLine ("SSE42HV-BOOTMENU: splash end");
+  LogLine (
+    "SSE42HV-BOOTMENU: gfx menu begin mode=%a logo=%a",
+    Sse42HvBootGfxModeName (),
+    Sse42HvBootGfxLogoReady () ? "jpeg" : "absent"
+    );
+  PaintGfxMenu ();
+  LogLine ("SSE42HV-BOOTMENU: gfx menu end");
+}
+
+
+//
+// Graphical page scratch: thirteen rows of three columns, plus the status and
+// header lines.  Static, because the boot manager has no heap of its own and
+// the page is repainted from the same buffers.
+//
+STATIC CHAR8  mGfxColumn[MENU_TABLE_ROWS][3][48];
+STATIC CHAR8  mGfxStatus[96];
+STATIC CHAR8  mGfxMessage[96];
+STATIC CHAR8  mGfxLineHypervisor[96];
+STATIC CHAR8  mGfxLineCpus[80];
+STATIC CHAR8  mGfxLineS3[96];
+
+//
+// Palette of the graphical page (0x00RRGGBB).  Kept here as well as in the gfx
+// module because the page, not the primitive layer, decides the look.
+//
+#define GFX_MENU_BG        0x0B1220u
+#define GFX_MENU_TITLE     0xFFFFFFu
+#define GFX_MENU_TEXT      0xC8D0E0u
+#define GFX_MENU_DIM       0x8A93A6u
+#define GFX_MENU_URL       0x5BD1E6u
+#define GFX_MENU_ACCENT    0xE23A5Au
+#define GFX_MENU_SELECT    0x1E3A5Fu
+#define GFX_MENU_MARK      0xE8C060u
+
+/**
+  Rebuild the strings of the graphical page from the current state.  One place,
+  so a repaint after a key and a repaint after a failed boot say the same thing.
+**/
+STATIC
+VOID
+FormatGfxMenu (
+  VOID
+  )
+{
+  UINTN  Row;
+  UINTN  Index;
+
+  if (HypervisorActive ()) {
+    AsciiSPrint (mGfxLineHypervisor, sizeof (mGfxLineHypervisor),
+                 "hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied");
+  } else {
+    AsciiSPrint (mGfxLineHypervisor, sizeof (mGfxLineHypervisor),
+                 "hypervisor: NOT ACTIVE");
+  }
+
+  AsciiSPrint (mGfxLineCpus, sizeof (mGfxLineCpus),
+               "CPUs: %d logical (ACPI MADT)", (UINT32)mEnabledCpus);
+
+  if (mS3Armed) {
+    AsciiSPrint (mGfxLineS3, sizeof (mGfxLineS3),
+                 "S3: armed (ACPI rev %d, \\_S3 in the DSDT)", (UINT32)mAcpiRevision);
+  } else {
+    AsciiSPrint (mGfxLineS3, sizeof (mGfxLineS3),
+                 "S3: refused or absent (ACPI rev %d)", (UINT32)mAcpiRevision);
+  }
+
+  if (mSelected < mFirstVisible) {
+    mFirstVisible = mSelected;
+  }
+
+  if ((mEntryCount > 0) && (mSelected >= mFirstVisible + MENU_TABLE_ROWS)) {
+    mFirstVisible = mSelected - MENU_TABLE_ROWS + 1;
+  }
+
+  for (Row = 0; Row < MENU_TABLE_ROWS; Row++) {
+    Index = mFirstVisible + Row;
+    mGfxColumn[Row][0][0] = '\0';
+    mGfxColumn[Row][1][0] = '\0';
+    mGfxColumn[Row][2][0] = '\0';
+    if (Index >= mEntryCount) {
+      continue;
+    }
+
+    AsciiSPrint (mGfxColumn[Row][0], sizeof (mGfxColumn[Row][0]), "%a %d",
+                 (Index == mSelected) ? ">" : " ", (UINT32)(Index + 1));
+    AsciiSPrint (mGfxColumn[Row][1], sizeof (mGfxColumn[Row][1]), "%s",
+                 mEntries[Index].Volume);
+    AsciiSPrint (mGfxColumn[Row][2], sizeof (mGfxColumn[Row][2]), "%dM  %s (%s)",
+                 (UINT32)(mEntries[Index].VolumeBytes >> 20),
+                 mEntries[Index].Path, mEntries[Index].What);
+  }
+
+  if (mEntryCount == 0) {
+    AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                 "No bootable EFI media found - put a bootable disk in and press R");
+  } else if (mCountdown > 0) {
+    AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                 "Booting entry %d of %d in %d s (any key cancels)",
+                 (UINT32)(mSelected + 1), (UINT32)mEntryCount, (UINT32)mCountdown);
+  } else {
+    AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                 "Selected entry %d of %d - press Enter to boot",
+                 (UINT32)(mSelected + 1), (UINT32)mEntryCount);
+  }
+}
+
+/**
+  Record the last message and show it on whichever console is active.
+**/
+STATIC
+VOID
+SetMessage (
+  IN CONST CHAR8  *Format,
+  ...
+  )
+{
+  VA_LIST  Marker;
+
+  VA_START (Marker, Format);
+  AsciiVSPrint (mGfxMessage, sizeof (mGfxMessage), Format, Marker);
+  VA_END (Marker);
+
+  ScreenRowFormat (ROW_MESSAGE, "  %a", mGfxMessage);
+  if (Sse42HvBootGfxActive ()) {
+    PaintGfxMenu ();
+  }
+}
+
+/**
+  Paint the one-screen graphics page: logo, identity, the menu list, the
+  status and the copyright + Ko-fi footer, all visible together.
+
+  Every size is derived from the real mode dimensions, so the same code lays
+  out 1024x768 and 800x600 (the two modes the captures use).
+**/
+STATIC
+VOID
+PaintGfxMenu (
+  VOID
+  )
+{
+  UINT32      Width;
+  UINT32      Height;
+  UINT32      Margin;
+  UINT32      LogoSize;
+  UINT32      TextX;
+  UINT32      TextW;
+  UINT32      BodyScale;
+  UINT32      TitleScale;
+  UINT32      BodyLine;
+  UINT32      TitleLine;
+  UINT32      Y;
+  UINT32      FooterY;
+  UINT32      RowTop;
+  UINT32      RowLine;
+  UINTN       Rows;
+  UINTN       Row;
+  UINTN       Index;
+  CHAR8       VersionLine[96];
+  CHAR8       KeysLine[96];
+  CHAR8       Footer[96];
+  UINT32      X;
+
+  if (!Sse42HvBootGfxActive ()) {
+    return;
+  }
+
+  Width  = Sse42HvBootGfxWidth ();
+  Height = Sse42HvBootGfxHeight ();
+  Margin = Width / 32u;
+  if (Margin < 12u) {
+    Margin = 12u;
+  }
+
+  //
+  // Body: about 1/44 of the screen height per line (17 px at 768, 13.6 at 600).
+  // Title: about 1/26 (29 px at 768, 23 at 600).  Both are fractional scales:
+  // the antialiasing is what makes them look right.
+  //
+  BodyScale  = (UINT32)(((UINT64)Height << 16) / 44u / 10u);
+  TitleScale = (UINT32)(((UINT64)Height << 16) / 26u / 9u);
+  if (BodyScale < 0x10000u) {
+    BodyScale = 0x10000u;
+  }
+  if (TitleScale < 0x10000u) {
+    TitleScale = 0x10000u;
+  }
+
+  BodyLine  = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, BodyScale);
+  TitleLine = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_TITLE, TitleScale);
+
+  FormatGfxMenu ();
+
+  Sse42HvBootGfxClear (GFX_MENU_BG);
+
+  //
+  // Left column: the logo, as large as the page allows.
+  //
+  LogoSize = Height / 3u;
+  if (LogoSize > Width / 4u) {
+    LogoSize = Width / 4u;
+  }
+  if (LogoSize > 256u) {
+    LogoSize = 256u;
+  }
+  if (LogoSize < 128u) {
+    LogoSize = 0;
+  }
+
+  if (LogoSize != 0) {
+    Sse42HvBootGfxDrawLogo (Margin, Margin, LogoSize);
+  }
+
+  TextX = (LogoSize != 0) ? (Margin + LogoSize + Margin) : Margin;
+  TextW = Width - TextX - Margin;
+
+  //
+  // Title block.
+  //
+  Y = Margin;
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_TITLE, TitleScale,
+                                TextX, Y, "Sse42Hv boot manager", GFX_MENU_TITLE);
+  Y += TitleLine + 6u;
+
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX, Y,
+                                SSE42HV_BOOT_SPLASH_SUMMARY1, GFX_MENU_TEXT);
+  Y += BodyLine;
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX, Y,
+                                SSE42HV_BOOT_SPLASH_SUMMARY2, GFX_MENU_TEXT);
+  Y += BodyLine + 4u;
+
+  AsciiSPrint (VersionLine, sizeof (VersionLine), "Version %a", SSE42HV_VERSION_STRING);
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX, Y,
+                                VersionLine, GFX_MENU_DIM);
+  Y += BodyLine + 8u;
+
+  Sse42HvBootGfxFill (TextX, Y, TextW, 2u, GFX_MENU_ACCENT);
+  Y += 10u;
+
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX, Y,
+                                mGfxLineHypervisor, GFX_MENU_TEXT);
+  Y += BodyLine;
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX, Y,
+                                mGfxLineCpus, GFX_MENU_TEXT);
+  Y += BodyLine;
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX, Y,
+                                mGfxLineS3, GFX_MENU_TEXT);
+  Y += BodyLine + 12u;
+
+  //
+  // Footer block, from the bottom up: copyright + URL, the status line, the
+  // keys line.  Everything above them is the table.
+  //
+  FooterY = Height - Margin - BodyLine;
+  AsciiSPrint (Footer, sizeof (Footer), "%a   %a",
+               SSE42HV_COPYRIGHT_LINE, SSE42HV_SUPPORT_URL);
+  (VOID)Sse42HvBootGfxDrawText (
+           SSE42HV_BOOT_FACE_BODY, BodyScale,
+           (Width - Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale, Footer)) / 2u,
+           FooterY, Footer, GFX_MENU_URL);
+
+  Sse42HvBootGfxFill (Margin, FooterY - 8u, Width - 2u * Margin, 1u, 0x24304Au);
+
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                TextX, FooterY - BodyLine - 6u, mGfxStatus, GFX_MENU_MARK);
+
+  if (mGfxMessage[0] != '\0') {
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, Margin,
+                                  FooterY - 2u * BodyLine - 6u, mGfxMessage, GFX_MENU_ACCENT);
+  }
+
+  AsciiSPrint (KeysLine, sizeof (KeysLine),
+               "Up/Down select   Enter boot   S support   R rescan");
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX,
+                                FooterY - 2u * BodyLine - 6u - ((mGfxMessage[0] != '\0') ? BodyLine : 0u),
+                                KeysLine, GFX_MENU_DIM);
+
+  //
+  // The table: `#`, volume, size + boot target.  Only the rows that fit between
+  // the header block and the keys line are drawn.
+  //
+  RowTop  = Y;
+  RowLine = BodyLine + 3u;
+  Rows    = MENU_TABLE_ROWS;
+  {
+    UINT32  Available;
+
+    Available = (FooterY - 3u * BodyLine - 18u);
+    if (Available > RowTop) {
+      Available -= RowTop;
+    } else {
+      Available = 0;
+    }
+
+    if ((RowLine != 0) && ((Available / RowLine) < Rows)) {
+      Rows = Available / RowLine;
+    }
+  }
+
+  X = TextX;
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, X, Y,
+                                "#  volume", GFX_MENU_DIM);
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                X + (TextW / 5u), Y, "size    boot target", GFX_MENU_DIM);
+  Y += BodyLine + 2u;
+
+  for (Row = 0; Row < Rows; Row++) {
+    Index = mFirstVisible + Row;
+    if (Index >= mEntryCount) {
+      break;
+    }
+
+    if (Index == mSelected) {
+      Sse42HvBootGfxFill (TextX - 4u, Y - 1u, TextW + 8u, RowLine + 1u, GFX_MENU_SELECT);
+    }
+
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, X, Y,
+                                  mGfxColumn[Row][0],
+                                  (Index == mSelected) ? GFX_MENU_MARK : GFX_MENU_TEXT);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                  X + (BodyLine + 6u), Y, mGfxColumn[Row][1], GFX_MENU_TEXT);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                  X + (TextW / 5u), Y, mGfxColumn[Row][2], GFX_MENU_TEXT);
+    Y += RowLine;
+  }
+
+  Sse42HvBootGfxPresent ();
+
+#ifdef SSE42HV_BOOTMENU_SCREENSHOT_HOLD
+  //
+  // TEST ONLY, for the evidence camera: the page is complete, so stop here and
+  // let the BX_MEMDUMP hook read the copy at any later time.  Never defined in
+  // a shipped build.
+  //
+  CpuDeadLoop ();
+#endif
+}
+
+/**
+  Repaint only the status line (the one-second countdown must not re-render the
+  page: under emulation that is visible, and in a capture it is noise).
+**/
+STATIC
+VOID
+PaintGfxStatus (
+  VOID
+  )
+{
+  UINT32  Width;
+  UINT32  Height;
+  UINT32  Margin;
+  UINT32  BodyScale;
+  UINT32  BodyLine;
+
+  if (!Sse42HvBootGfxActive ()) {
+    return;
+  }
+
+  Width  = Sse42HvBootGfxWidth ();
+  Height = Sse42HvBootGfxHeight ();
+  Margin = Width / 32u;
+  if (Margin < 12u) {
+    Margin = 12u;
+  }
+
+  BodyScale = (UINT32)(((UINT64)Height << 16) / 44u / 10u);
+  if (BodyScale < 0x10000u) {
+    BodyScale = 0x10000u;
+  }
+  BodyLine = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, BodyScale);
+
+  FormatGfxMenu ();
+
+  Sse42HvBootGfxFill (Margin, Height - Margin - 2u * BodyLine - 6u,
+                      Width - 2u * Margin, BodyLine, GFX_MENU_BG);
+  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                Width / 4u, Height - Margin - 2u * BodyLine - 6u,
+                                mGfxStatus, GFX_MENU_MARK);
+  Sse42HvBootGfxPresent ();
 }
 
 /**
@@ -1275,6 +1672,11 @@ PaintMenu (
 {
   UINTN  Row;
   UINTN  Index;
+
+  if (Sse42HvBootGfxActive ()) {
+    PaintGfxMenu ();
+    return;
+  }
 
   if (mConOutUsable) {
     mConOut->SetCursorPosition (mConOut, 0, 0);
@@ -1334,7 +1736,12 @@ PaintMenu (
   PaintRow (ROW_KEYS, "  Up/Down (or +/-) select   Enter boot   S support   R rescan");
   PaintStatusRow ();
   PaintRow (ROW_MESSAGE, "");
-  PaintRow (ROW_SPARE, "  Support the project: press S   Ko-fi: https://ko-fi.com/ejtagle");
+  //
+  // Footer: the copyright holder and the Ko-fi link are on screen even when
+  // no graphics mode exists - the user asked for them in the text fallback
+  // explicitly, and they are on the one-screen graphics page too.
+  //
+  PaintRow (ROW_SPARE, "  (c) 2026 Eduardo Jose Tagle  " SSE42HV_SUPPORT_URL "  [S] support");
 }
 
 /**
@@ -1347,6 +1754,11 @@ PaintStatusRow (
   VOID
   )
 {
+  if (Sse42HvBootGfxActive ()) {
+    PaintGfxStatus ();
+    return;
+  }
+
   if (mEntryCount == 0) {
     PaintRow (ROW_STATUS, "  No bootable EFI media found - put a bootable disk in and press R");
   } else if (mCountdown > 0) {
@@ -1459,7 +1871,8 @@ ShowSupport (
   UINTN          Row;
   UINTN          Index;
 
-  if (Sse42HvBootGfxBegin ()) {
+  mGfxOwnedBySupport = (BOOLEAN)!Sse42HvBootGfxActive ();
+  if (!mGfxOwnedBySupport || Sse42HvBootGfxBegin ()) {
     Sse42HvBootTextBuildSupport (&mSupportText, Sse42HvBootGfxSupportColumns (), FALSE);
     Pages = Sse42HvBootGfxSupportPages (&mSupportText);
     LogLine (
@@ -1485,8 +1898,12 @@ ShowSupport (
       }
     }
 
-    Sse42HvBootGfxEnd ();
-    ClearScreenBoth ();
+    if (mGfxOwnedBySupport) {
+      mGfxOwnedBySupport = FALSE;
+      Sse42HvBootGfxEnd ();
+      ClearScreenBoth ();
+    }
+
     LogLine ("SSE42HV-BOOTMENU: support end");
     return;
   }
@@ -1566,7 +1983,7 @@ BootEntry (
   DevicePath = FileDevicePath (Entry->Handle, Entry->Path);
   if (DevicePath == NULL) {
     LogLine ("SSE42HV-BOOTMENU: boot FAILED - FileDevicePath returned NULL");
-    PaintRow (ROW_MESSAGE, "  Boot failed: no device path for the selection");
+    SetMessage ("Boot failed: no device path for the selection");
     return EFI_OUT_OF_RESOURCES;
   }
 
@@ -1576,7 +1993,7 @@ BootEntry (
 
   if (EFI_ERROR (Status)) {
     LogLine ("SSE42HV-BOOTMENU: boot FAILED - LoadImage %r", Status);
-    ScreenRowFormat (ROW_MESSAGE, "  Boot failed: LoadImage returned %r", Status);
+    SetMessage ("Boot failed: LoadImage returned %r", Status);
     return Status;
   }
 
@@ -1589,9 +2006,41 @@ BootEntry (
   // over.  Report it and let the user choose again.
   //
   LogLine ("SSE42HV-BOOTMENU: boot returned status=%r (the loader did not take over)", Status);
-  ScreenRowFormat (ROW_MESSAGE, "  Boot returned %r - the loader did not take over", Status);
+  SetMessage ("Boot returned %r - the loader did not take over", Status);
 
   return Status;
+}
+
+/**
+  Try one entry.
+
+  The graphics mode is left first: a UEFI loader draws on the firmware's
+  console, and leaving a VBE mode set would make that console invisible.  If
+  the loader returns (it did not take the machine over) the graphical page is
+  re-established, or the text console is used when the mode cannot be set
+  again - the menu keeps working either way.
+**/
+STATIC
+VOID
+BootSelected (
+  IN MENU_ENTRY  *Entry
+  )
+{
+  BOOLEAN  WasGraphical;
+
+  WasGraphical = Sse42HvBootGfxActive ();
+  if (WasGraphical) {
+    Sse42HvBootGfxEnd ();
+    ClearScreenBoth ();
+  }
+
+  (VOID)BootEntry (Entry);
+
+  if (WasGraphical) {
+    if (!Sse42HvBootGfxBegin ()) {
+      ClearScreenBoth ();
+    }
+  }
 }
 
 /**
@@ -1641,12 +2090,12 @@ RunMenu (
 
       if (mEntryCount == 0) {
         LogLine ("SSE42HV-BOOTMENU: no bootable media - halting, nothing was started");
-        PaintRow (ROW_MESSAGE, "  Halted: no bootable EFI media.  Reset the machine to try again.");
+        SetMessage ("Halted: no bootable EFI media.  Reset the machine to try again.");
         CpuDeadLoop ();
       }
 
       LogLine ("SSE42HV-BOOTMENU: timeout - booting entry 1");
-      (VOID)BootEntry (&mEntries[0]);
+      BootSelected (&mEntries[0]);
       EnumerateEntries ();
       mCountdown = 0;
       Repaint    = TRUE;
@@ -1702,7 +2151,7 @@ RunMenu (
       }
 
       LogLine ("SSE42HV-BOOTMENU: user selected entry %d", (UINT32)(mSelected + 1));
-      (VOID)BootEntry (&mEntries[mSelected]);
+      BootSelected (&mEntries[mSelected]);
       EnumerateEntries ();
       mCountdown = 0;
       Repaint    = TRUE;
@@ -1742,6 +2191,27 @@ UefiMain (
 
   gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&mSelfImage);
   LoadSelfIdentity ();
+
+  //
+  // 0. Font self-test.  The committed GfxPack blobs are decoded and hashed by
+  //    the same decoder the host round-trip test links (hw/fonts/gfxdecode);
+  //    the expected hashes came from the host reference decoder, so a blob
+  //    that no longer matches its source stops the boot here instead of
+  //    painting a wrong screen.  Fail closed, like the driver check below: it
+  //    starts nothing and says why.
+  //
+  if (!Sse42HvBootGfxFontKat ()) {
+    LogLine (
+      "SSE42HV-BOOTMENU: fail closed - FONT SELF-TEST FAILED mask=0x%x",
+      (UINT32)Sse42HvBootGfxFontKatFailures ()
+      );
+    PaintRow (ROW_TITLE, "  Sse42Hv boot manager - FONT SELF-TEST FAILED");
+    SetMessage ("FONT SELF-TEST FAILED (mask 0x%x) - not starting anything",
+                (UINT32)Sse42HvBootGfxFontKatFailures ());
+    CpuDeadLoop ();
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: font KAT passed - 4 faces, 896 glyphs decoded");
 
   //
   // 1. Hypervisor first, exactly like the launcher this replaces.  A driver

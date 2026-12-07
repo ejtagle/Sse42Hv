@@ -77,6 +77,27 @@ foreach ($shared in @("Sse42HvGfxProtocol.h", "Sse42HvGfxDraw.c", "Sse42HvGfxDra
 }
 
 #
+# The GfxPack decoder (hw/fonts/gfxdecode), the committed faces
+# (hw/fonts/data) and picojpeg (hw/fonts/picojpeg) are staged flat, so the
+# module builds from one directory while git keeps one copy of each.  The
+# decoder is the same source hw/fonts/gfxunpack-demo links on the host.
+#
+$gfxTrees = @(
+    @{ Dir = "hw/fonts/gfxdecode"; Filter = @("*.c", "*.h") },
+    @{ Dir = "hw/fonts/data";      Filter = @("*.c", "*.h") },
+    @{ Dir = "hw/fonts/picojpeg";  Filter = @("*.c", "*.h") }
+)
+foreach ($tree in $gfxTrees) {
+    $dir = Join-Path $RepoRoot $tree.Dir
+    if (-not (Test-Path $dir)) { throw "missing graphics source tree: $dir" }
+    foreach ($pattern in $tree.Filter) {
+        Get-ChildItem (Join-Path $dir $pattern) -File | ForEach-Object {
+            Copy-Item $_.FullName $menuDst -Force
+        }
+    }
+}
+
+#
 # Build identity: the commit this .efi was produced from.  A checkout without
 # .git (a source tarball) falls back to "unversioned" rather than inventing a
 # version; the banner then says so.

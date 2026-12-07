@@ -1,0 +1,143 @@
+/** @file
+  Decoder for the GfxPack compressed bitmap/font format.
+
+  This is the freestanding C port of the decompressor in the author's
+  bmp_import tool - renamed gfxpack in this tree because it imports, compresses
+  and packs (see hw/fonts/gfxpack and docs/FORMAT_gfxpack.md).
+
+  ONE decoder: this file is compiled into the boot manager's graphics path and
+  into the host reference decoder of hw/fonts/gfxunpack-demo.  The round-trip
+  test therefore exercises the firmware's own code, not a second
+  implementation of the format written to agree with it.
+
+  Design rules:
+    * no libc, no allocation, no floating point, no 64-bit division: every
+      read is bounds-checked against the blob size and every write against the
+      caller's glyph buffer, so a corrupt or truncated blob fails closed;
+    * the blob is CONST data: nothing is decompressed into a RAM font image
+      (the firmware has no room for 224 glyph bitmaps per face);
+    * only the 1-bit ("monochrome") container is supported.  The antialiased
+      container (header bit 7, RLGR-coded pixels) is a different format and is
+      rejected, not misparsed.
+
+  Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#ifndef GFX_DECODE_H_
+#define GFX_DECODE_H_
+
+#if defined (GFX_HOST_BUILD)
+#include "Sse42HvHostTypes.h"
+#else
+#include <Uefi.h>
+#endif
+
+//
+// Bound of one decoded glyph.  The supplied faces are 6x10 and 6x9 cells and
+// no glyph bounding box exceeds the cell, but the container can describe up to
+// 271x271; a caller that wants to detect "too big for this build" gets FALSE
+// from GfxFontGlyph rather than a truncated bitmap.
+//
+#define GFX_FONT_MAX_WIDTH   32u
+#define GFX_FONT_MAX_HEIGHT  24u
+#define GFX_FONT_MAX_BYTES   (((GFX_FONT_MAX_WIDTH + 7u) / 8u) * GFX_FONT_MAX_HEIGHT)
+
+//
+// A parsed font header.  Filled in by GfxFontParse(); never mutated
+// afterwards, so one instance can be shared by every caller.
+//
+typedef struct {
+  CONST UINT8  *Blob;
+  UINT32       Size;
+  UINT8        FirstChar;      ///< first character code in the glyph stream
+  UINT8        LastChar;       ///< last character code (inclusive)
+  UINT8        Height;         ///< line height the face was designed for
+  UINT8        Ascent;         ///< baseline, in pixels below the top of the cell
+  UINT8        FixedAdvance;   ///< cell advance when the face is fixed pitch
+  BOOLEAN      Proportional;   ///< TRUE: every glyph carries its own advance
+  UINT32       GlyphTable;     ///< blob offset of the first glyph record
+} GFX_FONT;
+
+//
+// One decoded glyph: its bounding box, where that box sits relative to the pen
+// (OffsetX) and to the baseline (OffsetY, counted from the top of the cell),
+// its advance, and the 1-bit coverage bitmap (row major, MSB first, one row
+// padded to a whole byte).
+//
+typedef struct {
+  UINT8  Advance;
+  UINT8  Width;
+  UINT8  Height;
+  UINT8  OffsetX;
+  UINT8  OffsetY;
+  UINT8  Bits[GFX_FONT_MAX_BYTES];
+} GFX_GLYPH;
+
+/**
+  Parse and validate a font container.
+
+  @param[out] Font  Receives the parsed header.  Zeroed when the call fails.
+  @param[in]  Blob  The compressed font, as committed in hw/fonts/data.
+  @param[in]  Size  Its size in bytes.
+
+  @retval TRUE   The container is well formed and decodable by this module.
+  @retval FALSE  Truncated, inconsistent, or the antialiased container this
+                 build does not implement.
+**/
+BOOLEAN
+GfxFontParse (
+  OUT GFX_FONT     *Font,
+  IN  CONST UINT8  *Blob,
+  IN  UINT32        Size
+  );
+
+/**
+  Decode one character.
+
+  @param[in]  Font   A font parsed by GfxFontParse().
+  @param[in]  Ch     Character code (0x20..0xFF for the supplied faces).
+  @param[out] Glyph  Receives the glyph; unchanged on failure.
+
+  @retval TRUE   Glyph decoded; Glyph is valid.
+  @retval FALSE  Ch outside the face, or a glyph record that runs past the
+                 blob, or a bounding box larger than GFX_FONT_MAX_*.
+**/
+BOOLEAN
+GfxFontGlyph (
+  IN  CONST GFX_FONT  *Font,
+  IN  UINT8            Ch,
+  OUT GFX_GLYPH       *Glyph
+  );
+
+/**
+  Test one pixel of a decoded glyph.
+
+  @retval TRUE when the pixel is part of the glyph.
+**/
+BOOLEAN
+GfxFontPixel (
+  IN CONST GFX_GLYPH  *Glyph,
+  IN UINT32            X,
+  IN UINT32            Y
+  );
+
+/**
+  Order-independent 32-bit hash of every decoded glyph of a face.
+
+  Covers the advance, the bounding box, the offsets and every bitmap byte, so
+  any change to the committed blob - or a decoder regression - changes the
+  value.  The boot manager compares it against the constant the host reference
+  decoder printed (hw/fonts/gfxunpack-demo), which is the runtime KAT.
+
+  @return FNV-1a hash over the canonical glyph serialisation, seeded with
+          Seed (pass 2166136261 for a plain hash).
+**/
+UINT32
+GfxFontHash (
+  IN CONST GFX_FONT  *Font,
+  IN UINT32           Seed
+  );
+
+#endif // GFX_DECODE_H_

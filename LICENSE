@@ -10,11 +10,14 @@ its own terms.  The split is by area, not by file history.
       SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
       text: LICENSE-Sse42HvDxe
 
-  everything else we wrote
+  the boot manager application
+      SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
+
+  everything else we wrote (tools, fonts, the graphics decoder/demo)
       SPDX-License-Identifier: BSD-2-Clause-Patent
 
   third-party material
-      its own licence; see NOTICE
+      its own licence; see NOTICE (picojpeg, EDK II, Bochs, ...)
 
 
 1. LicenseRef-Sse42Hv-Disclosure-1.0 -- the driver
@@ -49,6 +52,10 @@ It covers the hypervisor driver itself and its build metadata:
                                   Sse42HvSerialLib/Sse42HvSerialLib.inf,
                                   Sse42HvSerialLib/Sse42HvDebugRing.c,
                                   Sse42HvSerialLib/Sse42HvDebugTransport.h
+  boot manager .................. hw/release/bootmenu/*.c, *.h, *.inf, *.dsc
+                                  (Sse42HvBootMenu, Sse42HvBootGfx,
+                                  Sse42HvBootText, Sse42HvLogoJpeg,
+                                  Sse42HvProbePayload)
 
 Any file whose header says
 `SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0` is covered by it;
@@ -67,6 +74,20 @@ Covered: `tools\`, `hw\duet\` (patches and scripts), `hw\docs\`, `hw\bochs\`
 (recipes and local build files), `scripts\`, `docs\`, `harness\`, `out\*.md`
 in the development workspace, and this repository's own documentation
 (`README.md`, `MANIFEST.md`, `AUTHORS`, `CREDITS`, `NOTICE`, `SSE41.md`).
+
+Also covered, and listed explicitly because they are newer than the original
+split: the whole graphics/font toolchain under `hw\fonts\` -- the packer
+(`gfxpack`, originally `bmp_import`), the GfxPack decoder (`gfxdecode`), the
+host reference decoder (`gfxunpack-demo`), the generated font blobs
+(`hw\fonts\data\`), and the development tools `tools\fonts\gfxpack.py` and
+`tools\mk_logo.py`.  These are first-party tools, not hypervisor code, and
+they are deliberately under the OSI-approved BSD-2-Clause-Patent licence so
+other projects can reuse the format and the decoder without the emulation
+disclosure condition.
+
+`hw\fonts\picojpeg\` is **not** covered by this section: it is Rich
+Geldreich's picojpeg v1.1, public domain, and keeps its own terms (NOTICE
+section 5).
 
 Also BSD-2-Clause-Patent because both the driver and the BSD boot manager
 build them: `Sse42HvGfxDraw.c`, `Sse42HvGfxDraw.h`, `Sse42HvGfxVideo.c`,

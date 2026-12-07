@@ -92,3 +92,5 @@ __pycache__/
 
 # Keep this file itself
 !.gitignore
+
+hw/fonts/build/

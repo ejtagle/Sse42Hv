@@ -1,11 +1,11 @@
 /** @file
-  Graphical splash and support page.  See Sse42HvBootGfx.h.
+  Graphics mode, proportional antialiased text and the JPEG logo.  See
+  Sse42HvBootGfx.h.
 
-  Layout is computed from the real mode dimensions and centred; all type is
-  integer-scaled from the shared 8x16 font (5x for the project name, 2x for the
-  body).  The heart below the text is drawn procedurally from two filled
-  circles and a triangle - no binary asset, nothing to license, and the shape is
-  auditable arithmetic in this file.
+  Layout is computed from the real mode dimensions; all type is proportional
+  and antialiased, at fractional scales (so 800x600 and 1024x768 both get a
+  legible body and a large title).  The logo is a 256x256 JPEG decoded at boot
+  by picojpeg - 18 KB in the image instead of the old 131 KB RGB565 array.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -16,6 +16,7 @@
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
@@ -24,37 +25,38 @@
 #include "Sse42HvGfxDraw.h"
 #include "Sse42HvGfxVideo.h"
 #include "Sse42HvGfxProtocol.h"
-#include "Sse42HvLogo.h"
+#include "Sse42HvLogoJpeg.h"
 #include "Sse42HvVersion.h"
 
+#include "gfxdecode.h"
+
+#include "Sse42HvFontIso6x10.h"
+#include "Sse42HvFontIso6x10Prop.h"
+#include "Sse42HvFontMarlin6x9.h"
+#include "Sse42HvFontMarlin6x9Prop.h"
+
+#include "picojpeg.h"
+
+//
+// Palette (0x00RRGGBB).  The same dark blue-grey the text-mode console cannot
+// show, so the graphics mode is an improvement, not a sidegrade.
+//
 #define BOOTGFX_BG            0x0B1220u
 #define BOOTGFX_TITLE         0xFFFFFFu
 #define BOOTGFX_TEXT          0xC8D0E0u
 #define BOOTGFX_VERSION       0x7FA8D0u
-#define BOOTGFX_COPYRIGHT     0x9098A8u
+#define BOOTGFX_COPYRIGHT     0x8A93A6u
 #define BOOTGFX_URL           0x5BD1E6u
 #define BOOTGFX_HINT          0x707888u
 #define BOOTGFX_ACCENT        0xE23A5Au
 #define BOOTGFX_BULLET        0xE8C060u
+#define BOOTGFX_PANEL         0x111C30u
+#define BOOTGFX_SELECTED      0x1E3A5Fu
 
 #define BOOTGFX_MARGIN        32u
-#define BOOTGFX_BODY_SCALE    2u
-#define BOOTGFX_TITLE_SCALE   3u
-#define BOOTGFX_BODY_Y        100u
-#define BOOTGFX_FOOTER_H      40u
 
 //
-// The logo holds the project's own "SSE42Hv" wordmark and its fine print, so
-// it needs a real screen to stay legible.  Below 800x600 the splash keeps the
-// scaled text and omits the logo rather than shrinking it into noise; the
-// 80x25 fallback never draws it at all.
-//
-#define BOOTGFX_LOGO_MIN_WIDTH   800u
-#define BOOTGFX_LOGO_MIN_HEIGHT  600u
-#define BOOTGFX_LOGO_MIN_SIZE    128u
-
-//
-// The largest VBE mode the splash will use.  The shipped build is 1024x768; the
+// The largest VBE mode the menu will use.  The shipped build is 1024x768; the
 // 800x600 evidence build overrides both on the compiler command line.  The
 // scan itself is done here (through the driver's protocol) rather than asking
 // the driver to pick, so these caps describe the boot manager's layout even
@@ -89,11 +91,39 @@ STATIC CHAR8              mGfxModeName[64];
 STATIC SSE42HV_GFX_PROTOCOL  *mGfxProtocol;
 
 //
-// Route every mode call through the driver's protocol when it is present
-// (the normal release-image case: the driver has already reserved the low
-// pages), and through this module's own copy only when a driver without the
-// protocol is in the chain.
+// The four committed faces.  All four are decoded by the KAT; the two
+// proportional ones are what the menu draws with.
 //
+typedef struct {
+  CONST UINT8  *Blob;
+  UINT32       Size;
+  UINT32       ExpectedHash;
+} BOOT_FACE_BLOB;
+
+STATIC CONST BOOT_FACE_BLOB  mFaceBlobs[4] = {
+  { mSse42HvFontIso6x10,     SSE42HV_FONT_ISO6X10_BYTES,      SSE42HV_FONT_ISO6X10_HASH     },
+  { mSse42HvFontIso6x10Prop, SSE42HV_FONT_ISO6X10PROP_BYTES,  SSE42HV_FONT_ISO6X10PROP_HASH },
+  { mSse42HvFontMarlin6x9,   SSE42HV_FONT_MARLIN6X9_BYTES,    SSE42HV_FONT_MARLIN6X9_HASH   },
+  { mSse42HvFontMarlin6x9Prop, SSE42HV_FONT_MARLIN6X9PROP_BYTES, SSE42HV_FONT_MARLIN6X9PROP_HASH },
+};
+
+STATIC GFX_FONT  mTitleFace;
+STATIC GFX_FONT  mBodyFace;
+STATIC BOOLEAN   mFacesReady;
+STATIC UINT32    mFontKatMask;
+
+//
+// The logo: a JPEG in the image, decoded once per graphics session into a
+// pool buffer.  256x256 RGB is 196,608 bytes, which is why this is allocated
+// on demand and freed by Sse42HvBootGfxEnd().
+//
+#define BOOTGFX_LOGO_STATE_UNTRIED  0u
+#define BOOTGFX_LOGO_STATE_READY    1u
+#define BOOTGFX_LOGO_STATE_FAILED   2u
+
+STATIC UINT8   *mLogoImage;
+STATIC UINT32   mLogoState;
+
 STATIC
 BOOLEAN
 BootGfxProtoReady (
@@ -179,190 +209,6 @@ BootGfxSetTextMode (
 }
 
 STATIC
-VOID
-BootGfxClear (
-  IN UINT32  Color
-  )
-{
-  Sse42HvGfxFillRect (&mGfxMode, 0, 0, mGfxMode.Width, mGfxMode.Height, Color);
-}
-
-STATIC
-VOID
-BootGfxCentered (
-  IN UINT32      Y,
-  IN UINT32      Scale,
-  IN CONST CHAR8 *Text,
-  IN UINT32      Foreground
-  )
-{
-  UINT32  Width;
-
-  if (Text == NULL) {
-    return;
-  }
-  Width = Sse42HvGfxTextWidth (Text, Scale);
-  if (Width >= mGfxMode.Width) {
-    Width = mGfxMode.Width;
-  }
-  Sse42HvGfxDrawText (
-    &mGfxMode,
-    (mGfxMode.Width - Width) / 2,
-    Y,
-    Scale,
-    Text,
-    Foreground,
-    BOOTGFX_BG
-    );
-}
-
-//
-// Draw the project's real logo, sourced from docs/logo/sse42hv-logo-dark.jpg
-// and reduced to a 256x256 RGB565 C array by tools/mk_logo.py.  Nearest-
-// neighbour is deliberate: the emblem is drawn at 160-256 px, the sample step
-// is integral or near-integral, and bilinear interpolation would cost far more
-// emulated cycles for no visible gain on a dark glossy circle.
-//
-STATIC
-VOID
-BootGfxDrawLogo (
-  IN UINT32  CenterX,
-  IN UINT32  TopY,
-  IN UINT32  Size
-  )
-{
-  UINT32  Dx;
-  UINT32  Dy;
-  UINT32  Sx;
-  UINT32  Sy;
-  UINT32  X0;
-  UINT32  Y0;
-  UINT16  Rgb565;
-  UINT32  R;
-  UINT32  G;
-  UINT32  B;
-  UINT32  Rgb888;
-
-  if ((Size < BOOTGFX_LOGO_MIN_SIZE) ||
-      (Size > SSE42HV_LOGO_WIDTH) ||
-      (mGfxMode.Width < BOOTGFX_LOGO_MIN_WIDTH) ||
-      (mGfxMode.Height < BOOTGFX_LOGO_MIN_HEIGHT)) {
-    return;
-  }
-
-  X0 = CenterX - Size / 2;
-  Y0 = TopY;
-
-  //
-  // Write the destination directly, row by row, instead of calling the
-  // rectangle blitter once per pixel: 65,536 calls are measurable under Bochs,
-  // and this runs on the boot path.  The three whole-pixel formats the splash
-  // can be in (32/24/16 bpp) get a tight loop; anything masked falls back to the
-  // general blitter.
-  //
-  for (Dy = 0; Dy < Size; Dy++) {
-    UINT8   *RowBase;
-    UINT64   Offset;
-
-    Sy = Dy * SSE42HV_LOGO_HEIGHT / Size;
-    Offset = (UINT64)(Y0 + Dy) * mGfxMode.Stride * mGfxMode.BytesPerPixel +
-             (UINT64)X0 * mGfxMode.BytesPerPixel;
-    RowBase = (UINT8 *)(UINTN)(mGfxMode.Base + Offset);
-
-    for (Dx = 0; Dx < Size; Dx++) {
-      Sx = Dx * SSE42HV_LOGO_WIDTH / Size;
-      Rgb565 = mSse42HvLogo565[Sy * SSE42HV_LOGO_WIDTH + Sx];
-      R = (Rgb565 >> 11) & 0x1F;
-      G = (Rgb565 >> 5) & 0x3F;
-      B = Rgb565 & 0x1F;
-      Rgb888 = (((R << 3) | (R >> 2)) << 16) |
-               (((G << 2) | (G >> 4)) << 8) |
-               ((B << 3) | (B >> 2));
-      switch (mGfxMode.Format) {
-        case SSE42HV_GFX_FMT_BGRX32:
-        case SSE42HV_GFX_FMT_RGBX32:
-          ((volatile UINT32 *)RowBase)[Dx] =
-            Sse42HvGfxPackColor (&mGfxMode, Rgb888);
-          break;
-        case SSE42HV_GFX_FMT_MASK32:
-          ((volatile UINT32 *)RowBase)[Dx] =
-            Sse42HvGfxPackColor (&mGfxMode, Rgb888);
-          break;
-        case SSE42HV_GFX_FMT_BGR24:
-        case SSE42HV_GFX_FMT_RGB24:
-          {
-            UINT32  Packed;
-
-            Packed = Sse42HvGfxPackColor (&mGfxMode, Rgb888);
-            if (mGfxMode.Format == SSE42HV_GFX_FMT_RGB24) {
-              RowBase[Dx * 3 + 0] = (UINT8)(Packed >> 16);
-              RowBase[Dx * 3 + 1] = (UINT8)(Packed >> 8);
-              RowBase[Dx * 3 + 2] = (UINT8)Packed;
-            } else {
-              RowBase[Dx * 3 + 0] = (UINT8)Packed;
-              RowBase[Dx * 3 + 1] = (UINT8)(Packed >> 8);
-              RowBase[Dx * 3 + 2] = (UINT8)(Packed >> 16);
-            }
-          }
-          break;
-        case SSE42HV_GFX_FMT_MASK16:
-        case SSE42HV_GFX_FMT_RGB565:
-          ((volatile UINT16 *)RowBase)[Dx] =
-            (UINT16)Sse42HvGfxPackColor (&mGfxMode, Rgb888);
-          break;
-        default:
-          Sse42HvGfxFillRect (&mGfxMode, X0 + Dx, Y0 + Dy, 1, 1,
-                              Sse42HvGfxPackColor (&mGfxMode, Rgb888));
-          break;
-      }
-    }
-  }
-}
-
-#ifdef SSE42HV_BOOTMENU_SCREENSHOT
-STATIC
-VOID
-BootGfxScreenshotCopy (
-  VOID
-  )
-{
-  EFI_PHYSICAL_ADDRESS  Address;
-  UINTN                 Bytes;
-  UINTN                 Pages;
-
-  if (!mGfxActive) {
-    return;
-  }
-  Bytes = (UINTN)mGfxMode.Height * mGfxMode.Stride * mGfxMode.BytesPerPixel;
-  if (Bytes == 0) {
-    return;
-  }
-  Pages = (Bytes + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE;
-  if (mShotBuffer == NULL) {
-    Address = BOOTGFX_SHOT_ADDRESS;
-    if (EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiLoaderData, Pages,
-                                       &Address))) {
-      return;
-    }
-    mShotBuffer = (UINT8 *)(UINTN)Address;
-    mShotPages  = Pages;
-  }
-  if (Pages > mShotPages) {
-    return;
-  }
-  CopyMem (mShotBuffer, (VOID *)(UINTN)mGfxMode.Base, Bytes);
-}
-#else
-STATIC
-VOID
-BootGfxScreenshotCopy (
-  VOID
-  )
-{
-}
-#endif
-
-STATIC
 BOOLEAN
 BootGfxPickMode (
   OUT UINT16  *Chosen
@@ -415,77 +261,704 @@ BootGfxPickMode (
   return TRUE;
 }
 
+#ifdef SSE42HV_BOOTMENU_SCREENSHOT
+STATIC
 VOID
-Sse42HvBootGfxDrawSplash (
+BootGfxScreenshotCopy (
   VOID
   )
 {
-  UINT32  TitleY;
-  UINT32  SummaryY;
-  UINT32  VersionY;
-  UINT32  CopyrightY;
-  UINT32  UrlY;
-  UINT32  HintY;
-  UINT32  IconSize;
-  UINT32  IconY;
-  UINT32  RuleWidth;
-  CHAR8   VersionLine[64];
+  EFI_PHYSICAL_ADDRESS  Address;
+  UINTN                 Bytes;
+  UINTN                 Pages;
 
   if (!mGfxActive) {
     return;
   }
-
-  BootGfxClear (BOOTGFX_BG);
-
-  TitleY     = mGfxMode.Height / 12;
-  SummaryY   = TitleY + 16 * 5 + 20;
-  VersionY   = SummaryY + 16 * 2 * 2 + 18;
-  CopyrightY = VersionY + 16 * 2 + 8;
-  UrlY       = CopyrightY + 16 * 2 + 8;
-  HintY      = mGfxMode.Height - 24;
-
-  BootGfxCentered (TitleY, 5, SSE42HV_BOOT_SPLASH_TITLE, BOOTGFX_TITLE);
-
-  RuleWidth = mGfxMode.Width / 3;
-  Sse42HvGfxFillRect (
-    &mGfxMode,
-    (mGfxMode.Width - RuleWidth) / 2,
-    TitleY + 16 * 5 + 8,
-    RuleWidth,
-    4,
-    BOOTGFX_ACCENT
-    );
-
-  BootGfxCentered (SummaryY, 2, SSE42HV_BOOT_SPLASH_SUMMARY1, BOOTGFX_TEXT);
-  BootGfxCentered (SummaryY + 16 * 2 + 4, 2, SSE42HV_BOOT_SPLASH_SUMMARY2, BOOTGFX_TEXT);
-
-  AsciiSPrint (VersionLine, sizeof (VersionLine), "Version %a", SSE42HV_VERSION_STRING);
-  BootGfxCentered (VersionY, 2, VersionLine, BOOTGFX_VERSION);
-
-  BootGfxCentered (CopyrightY, 2, SSE42HV_COPYRIGHT_LINE, BOOTGFX_COPYRIGHT);
-  BootGfxCentered (UrlY, 2, SSE42HV_BOOT_SUPPORT_URL, BOOTGFX_URL);
-
-  //
-  // The project logo sits below the text.  It is the real asset (cropped,
-  // circular-masked, 256x256 RGB565) drawn at up to 256 px; on an 800x600
-  // screen that is 200 px, and below 800x600 the text stays and the logo is
-  // omitted so its own fine print does not turn into noise.
-  //
-  IconSize = mGfxMode.Width / 3;
-  if (IconSize > mGfxMode.Height / 3) {
-    IconSize = mGfxMode.Height / 3;
+  Bytes = (UINTN)mGfxMode.Height * mGfxMode.Stride * mGfxMode.BytesPerPixel;
+  if (Bytes == 0) {
+    return;
   }
-  if (IconSize > SSE42HV_LOGO_WIDTH) {
-    IconSize = SSE42HV_LOGO_WIDTH;
+  Pages = (Bytes + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE;
+  if (mShotBuffer == NULL) {
+    Address = BOOTGFX_SHOT_ADDRESS;
+    if (EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiLoaderData, Pages,
+                                       &Address))) {
+      return;
+    }
+    mShotBuffer = (UINT8 *)(UINTN)Address;
+    mShotPages  = Pages;
   }
-  IconY = UrlY + 16 * 2 + mGfxMode.Height / 16;
-  if (IconY + IconSize + 8 > HintY) {
-    IconY = HintY - IconSize - 8;
+  if (Pages > mShotPages) {
+    return;
   }
-  BootGfxDrawLogo (mGfxMode.Width / 2, IconY, IconSize);
+  CopyMem (mShotBuffer, (VOID *)(UINTN)mGfxMode.Base, Bytes);
+}
+#else
+STATIC
+VOID
+BootGfxScreenshotCopy (
+  VOID
+  )
+{
+}
+#endif
 
-  BootGfxCentered (HintY, 1, SSE42HV_BOOT_SPLASH_HINT, BOOTGFX_HINT);
+/**
+  Copy the finished framebuffer to the dump buffer.  Called by every page
+  painter, so a capture always sees the complete screen.
+**/
+VOID
+Sse42HvBootGfxPresent (
+  VOID
+  )
+{
   BootGfxScreenshotCopy ();
+}
+
+//
+// ---------------------------------------------------------------------------
+// Fonts
+// ---------------------------------------------------------------------------
+//
+
+STATIC
+BOOLEAN
+BootGfxParseFaces (
+  VOID
+  )
+{
+  if (mFacesReady) {
+    return TRUE;
+  }
+
+  if (!GfxFontParse (&mTitleFace, mSse42HvFontMarlin6x9Prop,
+                     SSE42HV_FONT_MARLIN6X9PROP_BYTES)) {
+    return FALSE;
+  }
+
+  if (!GfxFontParse (&mBodyFace, mSse42HvFontIso6x10Prop,
+                     SSE42HV_FONT_ISO6X10PROP_BYTES)) {
+    return FALSE;
+  }
+
+  mFacesReady = TRUE;
+  return TRUE;
+}
+
+BOOLEAN
+Sse42HvBootGfxFontKat (
+  VOID
+  )
+{
+  UINTN   Index;
+  UINT32  Hash;
+
+  mFontKatMask = 0;
+  for (Index = 0; Index < ARRAY_SIZE (mFaceBlobs); Index++) {
+    GFX_FONT  Font;
+
+    if (!GfxFontParse (&Font, mFaceBlobs[Index].Blob, mFaceBlobs[Index].Size)) {
+      mFontKatMask |= (1u << Index);
+      continue;
+    }
+
+    Hash = GfxFontHash (&Font, 2166136261u);
+    if (Hash != mFaceBlobs[Index].ExpectedHash) {
+      mFontKatMask |= (1u << Index);
+    }
+  }
+
+  return (BOOLEAN)(mFontKatMask == 0);
+}
+
+UINT32
+Sse42HvBootGfxFontKatFailures (
+  VOID
+  )
+{
+  return mFontKatMask;
+}
+
+STATIC
+CONST GFX_FONT *
+BootGfxFace (
+  IN UINTN  Face
+  )
+{
+  if (!mFacesReady) {
+    return NULL;
+  }
+
+  return (Face == SSE42HV_BOOT_FACE_TITLE) ? &mTitleFace : &mBodyFace;
+}
+
+STATIC
+UINT32
+BootGfxGlyphAdvance (
+  IN CONST GFX_FONT   *Font,
+  IN CONST GFX_GLYPH  *Glyph
+  )
+{
+  if (!Font->Proportional) {
+    return Font->FixedAdvance;
+  }
+
+  if (Glyph->Advance != 0) {
+    return Glyph->Advance;
+  }
+
+  //
+  // A blank glyph in a proportional face stores 0; give it one pixel so words
+  // do not run together.  This is a rendering rule, not a format rule.
+  //
+  return (UINT32)Glyph->Width + 1u;
+}
+
+UINT32
+Sse42HvBootGfxLineHeight (
+  IN UINTN   Face,
+  IN UINT32  Scale16
+  )
+{
+  CONST GFX_FONT  *Font;
+
+  Font = BootGfxFace (Face);
+  if ((Font == NULL) || (Scale16 == 0)) {
+    return 0;
+  }
+
+  return (UINT32)(((UINT64)Font->Height * Scale16 + 0xFFFFu) >> 16);
+}
+
+UINT32
+Sse42HvBootGfxAscent (
+  IN UINTN   Face,
+  IN UINT32  Scale16
+  )
+{
+  CONST GFX_FONT  *Font;
+
+  Font = BootGfxFace (Face);
+  if ((Font == NULL) || (Scale16 == 0)) {
+    return 0;
+  }
+
+  return (UINT32)(((UINT64)Font->Ascent * Scale16 + 0xFFFFu) >> 16);
+}
+
+UINT32
+Sse42HvBootGfxTextWidth (
+  IN UINTN        Face,
+  IN UINT32       Scale16,
+  IN CONST CHAR8  *Text
+  )
+{
+  CONST GFX_FONT  *Font;
+  GFX_GLYPH       Glyph;
+  UINT32          Width;
+  UINTN           Index;
+
+  Font = BootGfxFace (Face);
+  if ((Font == NULL) || (Text == NULL) || (Scale16 == 0)) {
+    return 0;
+  }
+
+  Width = 0;
+  for (Index = 0; Text[Index] != '\0'; Index++) {
+    if (!GfxFontGlyph (Font, (UINT8)Text[Index], &Glyph)) {
+      Width += (UINT32)(((UINT64)Font->FixedAdvance * Scale16 + 0x8000u) >> 16);
+      continue;
+    }
+
+    Width += (UINT32)(((UINT64)BootGfxGlyphAdvance (Font, &Glyph) * Scale16 + 0x8000u) >> 16);
+  }
+
+  return Width;
+}
+
+/**
+  Blend one glyph into the framebuffer with area-coverage antialiasing.
+
+  For every destination pixel, sixteen sub-samples (4x4) are mapped back into
+  glyph space; the number that land inside a set glyph pixel becomes the alpha
+  of the blend.  The mapping is exact integer arithmetic (1/8 pixel units), so
+  a fractional scale produces genuinely grey edge pixels instead of a hard
+  duplicated/dropped row.
+**/
+STATIC
+VOID
+BootGfxBlitGlyph (
+  IN CONST GFX_GLYPH  *Glyph,
+  IN UINT32            X,
+  IN UINT32            Y,
+  IN UINT32            Scale16,
+  IN UINT32            Rgb
+  )
+{
+  UINT32  DestWidth;
+  UINT32  DestHeight;
+  UINT32  Dx;
+  UINT32  Dy;
+  UINT32  Stride;
+
+  if ((Glyph->Width == 0) || (Glyph->Height == 0) || (Scale16 == 0)) {
+    return;
+  }
+
+  DestWidth  = (UINT32)(((UINT64)Glyph->Width * Scale16 + 0xFFFFu) >> 16);
+  DestHeight = (UINT32)(((UINT64)Glyph->Height * Scale16 + 0xFFFFu) >> 16);
+  Stride     = (Glyph->Width + 7u) / 8u;
+
+  for (Dy = 0; Dy < DestHeight; Dy++) {
+    UINT32  RowY[4];
+    UINT32  RowBits[4];
+    UINTN   Sub;
+    BOOLEAN AnyRow;
+
+    //
+    // The four source rows this destination row samples.  A row outside the
+    // glyph is blank, so the pixel stays untouched there.
+    //
+    AnyRow = FALSE;
+    for (Sub = 0; Sub < 4; Sub++) {
+      UINT32  Pos8;
+      UINT32  Row;
+
+      Pos8   = (UINT32)((((UINT64)(Dy * 8u + 2u * Sub + 1u)) << 16) / Scale16);
+      Row    = Pos8 >> 3;
+      RowY[Sub] = Row;
+      RowBits[Sub] = (Row < Glyph->Height) ? 1u : 0u;
+      if (RowBits[Sub] != 0) {
+        AnyRow = TRUE;
+      }
+    }
+
+    if (!AnyRow) {
+      continue;
+    }
+
+    for (Dx = 0; Dx < DestWidth; Dx++) {
+      UINT32  Col[4];
+      UINT32  Coverage;
+      UINT32  Alpha;
+
+      for (Sub = 0; Sub < 4; Sub++) {
+        UINT32  Pos8;
+
+        Pos8    = (UINT32)((((UINT64)(Dx * 8u + 2u * Sub + 1u)) << 16) / Scale16);
+        Col[Sub] = Pos8 >> 3;
+      }
+
+      Coverage = 0;
+      for (Sub = 0; Sub < 4; Sub++) {
+        UINT32  Row;
+        UINT32  Bits;
+        UINTN   Index;
+
+        Row = RowY[Sub];
+        if (Row >= Glyph->Height) {
+          continue;
+        }
+
+        Bits = 0;
+        for (Index = 0; Index < 4; Index++) {
+          UINT32  Column;
+
+          Column = Col[Index];
+          if (Column >= Glyph->Width) {
+            continue;
+          }
+
+          if ((Glyph->Bits[Row * Stride + (Column >> 3)] &
+               (UINT8)(0x80u >> (Column & 7u))) != 0) {
+            Bits++;
+          }
+        }
+
+        Coverage += Bits;
+      }
+
+      if (Coverage == 0) {
+        continue;
+      }
+
+      Alpha = (Coverage * 255u + 8u) / 16u;
+      Sse42HvGfxBlendPixel (&mGfxMode, X + Dx, Y + Dy, Rgb, Alpha);
+    }
+  }
+}
+
+UINT32
+Sse42HvBootGfxDrawText (
+  IN UINTN        Face,
+  IN UINT32       Scale16,
+  IN UINT32       X,
+  IN UINT32       Y,
+  IN CONST CHAR8  *Text,
+  IN UINT32       Rgb
+  )
+{
+  CONST GFX_FONT  *Font;
+  GFX_GLYPH       Glyph;
+  UINT32          PenX;
+  UINTN           Index;
+
+  Font = BootGfxFace (Face);
+  if ((Font == NULL) || (Text == NULL) || (Scale16 == 0)) {
+    return 0;
+  }
+
+  PenX = X;
+  for (Index = 0; Text[Index] != '\0'; Index++) {
+    if (!GfxFontGlyph (Font, (UINT8)Text[Index], &Glyph)) {
+      PenX += (UINT32)(((UINT64)Font->FixedAdvance * Scale16 + 0x8000u) >> 16);
+      continue;
+    }
+
+    BootGfxBlitGlyph (
+      &Glyph,
+      PenX + (UINT32)(((UINT64)Glyph.OffsetX * Scale16 + 0x8000u) >> 16),
+      Y    + (UINT32)(((UINT64)Glyph.OffsetY * Scale16 + 0x8000u) >> 16),
+      Scale16,
+      Rgb
+      );
+
+    PenX += (UINT32)(((UINT64)BootGfxGlyphAdvance (Font, &Glyph) * Scale16 + 0x8000u) >> 16);
+  }
+
+  return PenX - X;
+}
+
+VOID
+Sse42HvBootGfxDrawTextCentered (
+  IN UINTN        Face,
+  IN UINT32       Scale16,
+  IN UINT32       Y,
+  IN CONST CHAR8  *Text,
+  IN UINT32       Rgb
+  )
+{
+  UINT32  Width;
+
+  if (!mGfxActive || (Text == NULL)) {
+    return;
+  }
+
+  Width = Sse42HvBootGfxTextWidth (Face, Scale16, Text);
+  if (Width >= mGfxMode.Width) {
+    Width = mGfxMode.Width;
+  }
+
+  (VOID)Sse42HvBootGfxDrawText (Face, Scale16, (mGfxMode.Width - Width) / 2,
+                                Y, Text, Rgb);
+}
+
+VOID
+Sse42HvBootGfxFill (
+  IN UINT32  X,
+  IN UINT32  Y,
+  IN UINT32  Width,
+  IN UINT32  Height,
+  IN UINT32  Rgb
+  )
+{
+  if (!mGfxActive) {
+    return;
+  }
+
+  Sse42HvGfxFillRect (&mGfxMode, X, Y, Width, Height,
+                      Sse42HvGfxPackColor (&mGfxMode, Rgb));
+}
+
+VOID
+Sse42HvBootGfxClear (
+  IN UINT32  Rgb
+  )
+{
+  if (!mGfxActive) {
+    return;
+  }
+
+  Sse42HvGfxFillRect (&mGfxMode, 0, 0, mGfxMode.Width, mGfxMode.Height,
+                      Sse42HvGfxPackColor (&mGfxMode, Rgb));
+}
+
+UINT32
+Sse42HvBootGfxWidth (
+  VOID
+  )
+{
+  return mGfxActive ? mGfxMode.Width : 0;
+}
+
+UINT32
+Sse42HvBootGfxHeight (
+  VOID
+  )
+{
+  return mGfxActive ? mGfxMode.Height : 0;
+}
+
+//
+// ---------------------------------------------------------------------------
+// Logo: a JPEG decoded by picojpeg
+// ---------------------------------------------------------------------------
+//
+
+STATIC UINT32          mJpegPos;
+STATIC CONST UINT8    *mJpegData;
+STATIC UINT32          mJpegSize;
+
+STATIC
+UINT8
+BootGfxJpegRead (
+  UINT8  *Buffer,
+  UINT8   BufferSize,
+  UINT8  *Read,
+  VOID   *Context
+  )
+{
+  UINT32  Remaining;
+  UINT32  Count;
+
+  (VOID)Context;
+
+  Remaining = mJpegSize - mJpegPos;
+  Count     = (Remaining < BufferSize) ? Remaining : BufferSize;
+  if (Count != 0) {
+    CopyMem (Buffer, mJpegData + mJpegPos, Count);
+  }
+
+  *Read    = (UINT8)Count;
+  mJpegPos += Count;
+  return 0;
+}
+
+/**
+  Decode the embedded JPEG once.  Any failure is non-fatal: the menu then
+  draws without a logo, and the caller logs it.
+**/
+STATIC
+BOOLEAN
+BootGfxLogoDecode (
+  VOID
+  )
+{
+  pjpeg_image_info_t  Info;
+  UINT8               Status;
+  UINT8              *Image;
+  UINT32              Bytes;
+  UINT32              Mx;
+  UINT32              My;
+
+  if (mLogoState == BOOTGFX_LOGO_STATE_READY) {
+    return TRUE;
+  }
+
+  if (mLogoState == BOOTGFX_LOGO_STATE_FAILED) {
+    return FALSE;
+  }
+
+  mJpegData = mSse42HvLogoJpeg;
+  mJpegSize = SSE42HV_LOGO_JPEG_BYTES;
+  mJpegPos  = 0;
+
+  Status = pjpeg_decode_init (&Info, BootGfxJpegRead, NULL, 0);
+  if (Status != 0) {
+    mLogoState = BOOTGFX_LOGO_STATE_FAILED;
+    return FALSE;
+  }
+
+  if ((Info.m_width != SSE42HV_LOGO_JPEG_WIDTH) ||
+      (Info.m_height != SSE42HV_LOGO_JPEG_HEIGHT)) {
+    mLogoState = BOOTGFX_LOGO_STATE_FAILED;
+    return FALSE;
+  }
+
+  Bytes = (UINT32)Info.m_width * (UINT32)Info.m_height * 3u;
+  Image = AllocatePool (Bytes);
+  if (Image == NULL) {
+    mLogoState = BOOTGFX_LOGO_STATE_FAILED;
+    return FALSE;
+  }
+
+  for (My = 0; My < Info.m_MCUSPerCol; My++) {
+    for (Mx = 0; Mx < Info.m_MCUSPerRow; Mx++) {
+      UINT32  X0;
+      UINT32  Y0;
+      UINT32  Y;
+      UINT32  X;
+
+      Status = pjpeg_decode_mcu ();
+      if (Status != 0) {
+        FreePool (Image);
+        mLogoState = BOOTGFX_LOGO_STATE_FAILED;
+        return FALSE;
+      }
+
+      X0 = Mx * Info.m_MCUWidth;
+      Y0 = My * Info.m_MCUHeight;
+
+      for (Y = 0; Y < Info.m_MCUHeight; Y += 8) {
+        UINT32  BlockY;
+
+        for (X = 0; X < Info.m_MCUWidth; X += 8) {
+          UINT32        Src;
+          UINT32        BlockX;
+          CONST UINT8  *SrcR;
+          CONST UINT8  *SrcG;
+          CONST UINT8  *SrcB;
+
+          Src    = X * 8u + Y * 16u;
+          SrcR   = Info.m_pMCUBufR + Src;
+          SrcG   = Info.m_pMCUBufG + Src;
+          SrcB   = Info.m_pMCUBufB + Src;
+
+          for (BlockY = 0; (BlockY < 8) && ((Y0 + Y + BlockY) < Info.m_height); BlockY++) {
+            UINT32  Ry;
+            UINT8  *Dst;
+
+            Ry  = (Y0 + Y + BlockY) * Info.m_width;
+            for (BlockX = 0; (BlockX < 8) && ((X0 + X + BlockX) < Info.m_width); BlockX++) {
+              Dst = Image + (Ry + X0 + X + BlockX) * 3u;
+              Dst[0] = SrcR[BlockX];
+              Dst[1] = SrcG[BlockX];
+              Dst[2] = SrcB[BlockX];
+            }
+
+            SrcR += 8;
+            SrcG += 8;
+            SrcB += 8;
+          }
+        }
+      }
+    }
+  }
+
+  mLogoImage  = Image;
+  mLogoState  = BOOTGFX_LOGO_STATE_READY;
+  return TRUE;
+}
+
+BOOLEAN
+Sse42HvBootGfxLogoReady (
+  VOID
+  )
+{
+  return (BOOLEAN)(mLogoState == BOOTGFX_LOGO_STATE_READY);
+}
+
+VOID
+Sse42HvBootGfxDrawLogo (
+  IN UINT32  X,
+  IN UINT32  Y,
+  IN UINT32  Size
+  )
+{
+  UINT32  Dx;
+  UINT32  Dy;
+
+  if (!mGfxActive || (Size == 0) || !BootGfxLogoDecode ()) {
+    return;
+  }
+
+  for (Dy = 0; Dy < Size; Dy++) {
+    UINT32  Sy;
+
+    Sy = (UINT32)(((UINT64)Dy * SSE42HV_LOGO_JPEG_HEIGHT) / Size);
+    if (Sy >= SSE42HV_LOGO_JPEG_HEIGHT) {
+      Sy = SSE42HV_LOGO_JPEG_HEIGHT - 1u;
+    }
+
+    for (Dx = 0; Dx < Size; Dx++) {
+      UINT32        Sx;
+      CONST UINT8  *Src;
+
+      Sx = (UINT32)(((UINT64)Dx * SSE42HV_LOGO_JPEG_WIDTH) / Size);
+      if (Sx >= SSE42HV_LOGO_JPEG_WIDTH) {
+        Sx = SSE42HV_LOGO_JPEG_WIDTH - 1u;
+      }
+
+      Src = mLogoImage + (Sy * SSE42HV_LOGO_JPEG_WIDTH + Sx) * 3u;
+      Sse42HvGfxBlendPixel (
+        &mGfxMode,
+        X + Dx,
+        Y + Dy,
+        ((UINT32)Src[0] << 16) | ((UINT32)Src[1] << 8) | Src[2],
+        255
+        );
+    }
+  }
+}
+
+//
+// ---------------------------------------------------------------------------
+// Support page
+// ---------------------------------------------------------------------------
+//
+
+STATIC
+UINT32
+BootGfxBodyScale (
+  VOID
+  )
+{
+  //
+  // One body line takes about 1/38 of the screen height: 20 px at 768,
+  // 15.8 px at 600.  Fractional on purpose - the antialiasing makes it clean.
+  //
+  if (!mGfxActive || (mGfxMode.Height == 0)) {
+    return SSE42HV_BOOT_SCALE_ONE;
+  }
+
+  return (UINT32)(((UINT64)mGfxMode.Height << 16) / 38u / mBodyFace.Height);
+}
+
+STATIC
+UINT32
+BootGfxTitleScale (
+  VOID
+  )
+{
+  if (!mGfxActive || (mGfxMode.Height == 0)) {
+    return SSE42HV_BOOT_SCALE_ONE;
+  }
+
+  return (UINT32)(((UINT64)mGfxMode.Height << 16) / 22u / mTitleFace.Height);
+}
+
+/**
+  Average advance of the body face, in font pixels, over the printable range.
+  Used to size the wrapping column count; one pass over 95 glyphs at boot.
+**/
+STATIC
+UINT32
+BootGfxAverageAdvance (
+  IN CONST GFX_FONT  *Font
+  )
+{
+  GFX_GLYPH  Glyph;
+  UINT32     Total;
+  UINT32     Count;
+  UINTN      Code;
+
+  Total = 0;
+  Count = 0;
+  for (Code = 0x20; Code < 0x7F; Code++) {
+    if (!GfxFontGlyph (Font, (UINT8)Code, &Glyph)) {
+      continue;
+    }
+
+    Total += BootGfxGlyphAdvance (Font, &Glyph);
+    Count++;
+  }
+
+  if (Count == 0) {
+    return Font->Height;
+  }
+
+  return (Total + Count - 1u) / Count;
 }
 
 UINTN
@@ -493,21 +966,34 @@ Sse42HvBootGfxSupportColumns (
   VOID
   )
 {
-  UINTN  Columns;
+  UINTN   Columns;
+  UINT32  Advance;
+  UINT32  Scale;
 
-  if (!mGfxActive) {
+  if (!mGfxActive || !mFacesReady) {
     return 78;
   }
-  if (mGfxMode.Width <= 2 * BOOTGFX_MARGIN + 16 * BOOTGFX_BODY_SCALE) {
-    return 12;
+
+  Scale = BootGfxBodyScale ();
+  Advance = BootGfxAverageAdvance (&mBodyFace);
+  if (Advance == 0) {
+    Advance = 6;
   }
-  Columns = (mGfxMode.Width - 2 * BOOTGFX_MARGIN) / (8 * BOOTGFX_BODY_SCALE);
+
+  Advance = (UINT32)(((UINT64)Advance * Scale + 0x8000u) >> 16);
+  if ((Advance == 0) || (mGfxMode.Width <= 2u * BOOTGFX_MARGIN + Advance)) {
+    return 24;
+  }
+
+  Columns = (mGfxMode.Width - 2u * BOOTGFX_MARGIN) / Advance;
   if (Columns > SSE42HV_BOOT_TEXT_LINE_MAX - 1) {
     Columns = SSE42HV_BOOT_TEXT_LINE_MAX - 1;
   }
+
   if (Columns < 24) {
     Columns = 24;
   }
+
   return Columns;
 }
 
@@ -516,18 +1002,27 @@ Sse42HvBootGfxSupportRows (
   VOID
   )
 {
-  UINTN  Rows;
+  UINTN   Rows;
+  UINT32  Top;
+  UINT32  Line;
+  UINT32  Footer;
 
-  if (!mGfxActive) {
+  if (!mGfxActive || !mFacesReady) {
     return 18;
   }
-  if (mGfxMode.Height <= BOOTGFX_BODY_Y + BOOTGFX_FOOTER_H + 16 * BOOTGFX_BODY_SCALE) {
+
+  Top    = 24u + Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_TITLE, BootGfxTitleScale ()) + 24u;
+  Footer = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, BootGfxBodyScale ()) * 2u;
+  Line   = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, BootGfxBodyScale ());
+  if ((Line == 0) || (mGfxMode.Height <= Top + Footer + Line)) {
     return 1;
   }
-  Rows = (mGfxMode.Height - BOOTGFX_BODY_Y - BOOTGFX_FOOTER_H) / (16 * BOOTGFX_BODY_SCALE);
+
+  Rows = (mGfxMode.Height - Top - Footer) / Line;
   if (Rows == 0) {
     Rows = 1;
   }
+
   return Rows;
 }
 
@@ -557,46 +1052,57 @@ Sse42HvBootGfxDrawSupport (
   UINTN   Row;
   UINTN   Index;
   UINTN   Rows;
+  UINT32  Scale;
+  UINT32  TitleScale;
   UINT32  Y;
-  UINT32  Width;
+  UINT32  Line;
+  UINT32  RuleWidth;
   CHAR8   Footer[80];
 
-  if (!mGfxActive || (Text == NULL) || (Pages == 0)) {
+  if (!mGfxActive || !mFacesReady || (Text == NULL) || (Pages == 0)) {
     return;
   }
 
-  BootGfxClear (BOOTGFX_BG);
+  Sse42HvBootGfxClear (BOOTGFX_BG);
 
-  BootGfxCentered (28, BOOTGFX_TITLE_SCALE, SSE42HV_BOOT_SUPPORT_TITLE, BOOTGFX_TITLE);
-  Width = mGfxMode.Width / 2;
-  Sse42HvGfxFillRect (&mGfxMode, (mGfxMode.Width - Width) / 2, 28 + 16 * BOOTGFX_TITLE_SCALE + 8,
-                      Width, 3, BOOTGFX_ACCENT);
+  Scale      = BootGfxBodyScale ();
+  TitleScale = BootGfxTitleScale ();
+
+  (VOID)Sse42HvBootGfxDrawText (
+           SSE42HV_BOOT_FACE_TITLE, TitleScale,
+           (mGfxMode.Width - Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_TITLE,
+                                                      TitleScale,
+                                                      SSE42HV_BOOT_SUPPORT_TITLE)) / 2,
+           24,
+           SSE42HV_BOOT_SUPPORT_TITLE,
+           BOOTGFX_TITLE
+           );
+
+  RuleWidth = mGfxMode.Width / 2u;
+  Sse42HvBootGfxFill ((mGfxMode.Width - RuleWidth) / 2u,
+                      24u + Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_TITLE, TitleScale) + 8u,
+                      RuleWidth, 3u, BOOTGFX_ACCENT);
 
   Rows  = Sse42HvBootGfxSupportRows ();
   Index = Page * Rows;
+  Line  = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, Scale);
+  Y     = 24u + Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_TITLE, TitleScale) + 24u;
 
   for (Row = 0; (Row < Rows) && (Index < Text->Count); Row++, Index++) {
-    UINT32  Foreground;
-    CONST CHAR8  *Line;
+    UINT32       Foreground;
+    CONST CHAR8  *Content;
 
-    Line = Text->Lines[Index];
-    Y    = BOOTGFX_BODY_Y + (UINT32)Row * 16 * BOOTGFX_BODY_SCALE;
-
+    Content    = Text->Lines[Index];
     Foreground = BOOTGFX_TEXT;
-    if ((Line[0] == 'h') && (Line[1] == 't') && (Line[2] == 't') && (Line[3] == 'p')) {
+    if ((Content[0] == 'h') && (Content[1] == 't') && (Content[2] == 't') && (Content[3] == 'p')) {
       Foreground = BOOTGFX_URL;
-    } else if ((Line[0] == ' ') && (Line[1] == ' ') && (Line[2] == '*')) {
+    } else if ((Content[0] == ' ') && (Content[1] == ' ') && (Content[2] == '*')) {
       Foreground = BOOTGFX_BULLET;
     }
-    Sse42HvGfxDrawText (
-      &mGfxMode,
-      BOOTGFX_MARGIN,
-      Y,
-      BOOTGFX_BODY_SCALE,
-      Line,
-      Foreground,
-      BOOTGFX_BG
-      );
+
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, Scale,
+                                  BOOTGFX_MARGIN, Y, Content, Foreground);
+    Y += Line;
   }
 
   if (Page + 1 < Pages) {
@@ -606,9 +1112,17 @@ Sse42HvBootGfxDrawSupport (
     AsciiSPrint (Footer, sizeof (Footer), "Page %d of %d  -  any key: back to menu",
                  (UINT32)(Page + 1), (UINT32)Pages);
   }
-  BootGfxCentered (mGfxMode.Height - 24, 1, Footer, BOOTGFX_HINT);
-  BootGfxScreenshotCopy ();
+
+  Sse42HvBootGfxDrawTextCentered (SSE42HV_BOOT_FACE_BODY, Scale,
+                                  mGfxMode.Height - Line - 8u, Footer, BOOTGFX_HINT);
+  Sse42HvBootGfxPresent ();
 }
+
+//
+// ---------------------------------------------------------------------------
+// Mode management
+// ---------------------------------------------------------------------------
+//
 
 STATIC
 BOOLEAN
@@ -661,6 +1175,10 @@ Sse42HvBootGfxBegin (
       Sse42HvGfxVideoInit (TRUE, 0x60000);
     }
     mGfxInited = TRUE;
+  }
+
+  if (!BootGfxParseFaces ()) {
+    return BootGfxFail ("skipped:font-table-invalid");
   }
 
   //
@@ -733,11 +1251,25 @@ Sse42HvBootGfxBegin (
   return TRUE;
 }
 
+BOOLEAN
+Sse42HvBootGfxActive (
+  VOID
+  )
+{
+  return mGfxActive;
+}
+
 VOID
 Sse42HvBootGfxEnd (
   VOID
   )
 {
+  if (mLogoImage != NULL) {
+    FreePool (mLogoImage);
+    mLogoImage  = NULL;
+    mLogoState  = BOOTGFX_LOGO_STATE_UNTRIED;
+  }
+
   if (!mGfxActive) {
     return;
   }
