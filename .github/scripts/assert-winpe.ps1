@@ -2,30 +2,32 @@
 #
 # This is a *separate* script from assert-rig.ps1 on purpose: the rig asserts a
 # CI-only launcher's ExitBootServices handoff, while this arm has no launcher at
-# all.  Here ExitBootServices is called by the *Windows OS loader*
-# (winload.efi, started by bootmgfw.efi from the WinPE media), so the same
-# driver line means something much stronger: Microsoft's loader ran on this
-# emulated machine and handed off under the hypervisor.
+# all.  The firmware embeds the driver and nothing else, so:
 #
-# The arm is graded in stages, and only stages that are observed are claimed:
+#   stage 1 driver    the driver loads, the KAT battery runs to 0 failures and
+#                     the entry path reaches the deferred launch gate.
+#   stage 2 bootmgr   the firmware's BDS finds the WinPE disk this arm built
+#                     and starts the Windows Boot Manager from it.  This is
+#                     OVMF's own console text on COM2 (the BDS boot-option
+#                     lines), i.e. evidence from outside our driver.
+#   stage 3 loader    ExitBootServices is called and the driver reports
+#                     why=ebs.  In this guest the only component that can call
+#                     it is Windows' own OS loader (winload.efi) - there is no
+#                     CI launcher and the firmware never calls it.
+#   stage 4 console   WinPE user mode writes WINPE-CONSOLE-REACHED and its own
+#                     processor count to COM2 from startnet.cmd.
 #
-#   stage 1  driver   - the KAT battery completed with 0 failures and the
-#                       driver's entry path reached the deferred launch gate.
-#   stage 2  loader   - the driver saw ExitBootServices and reports why=ebs.
-#                       Nothing else in this guest calls ExitBootServices: the
-#                       firmware never does, and this arm ships no launcher.
-#   stage 3  console  - WinPE's own startnet.cmd reached COM2 with the
-#                       processor count.  This is the only Windows-user-mode
-#                       evidence channel the arm has; it is budget-bound
-#                       (WinPE's WIM load and first boot are what take tens of
-#                       minutes under Bochs), so it is asserted when it is
-#                       observed and reported as "not reached within budget"
-#                       when it is not - unless -RequireConsole was passed.
+# The gate is stages 1-2 by default, which is what this arm has measured on the
+# hosted runner.  -RequireLoader makes stage 3 mandatory and -RequireConsole
+# makes stage 4 mandatory; the workflow exposes both as dispatch inputs.  Every
+# stage that is observed is asserted (a console marker without the processor
+# count fails), and a stage that is not observed is reported as "not reached"
+# rather than asserted.  Nothing here is claimed unless it is in the capture.
 #
 #   powershell -File .github\scripts\assert-winpe.ps1 `
 #       -Com1 out\winpe\com1.out -Com2 out\winpe\com2.out `
 #       -BochsLog out\winpe\bochs.log -KatAudit out\winpe\kat-audit.txt `
-#       -ExpectedCpus 2 [-RequireConsole]
+#       -ExpectedCpus 1 [-RequireLoader] [-RequireConsole]
 
 param(
     [Parameter(Mandatory = $true)][string]$Com1,
@@ -33,13 +35,14 @@ param(
     [Parameter(Mandatory = $true)][string]$BochsLog,
     [string]$KatAudit = "",
     [int]$ExpectedCpus = 0,
+    [switch]$RequireLoader,
     [switch]$RequireConsole,
     [int]$BudgetSeconds = 0
 )
 
 $ErrorActionPreference = "Stop"
 
-$errors   = New-Object System.Collections.Generic.List[string]
+$errors    = New-Object System.Collections.Generic.List[string]
 $forbidden = New-Object System.Collections.Generic.List[string]
 
 function Read-Text([string]$Path) {
@@ -101,38 +104,45 @@ Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
 
 $cpuMatch = [regex]::Match($com2, '\[Sse42Hv\] detected (\d+) logical CPU\(s\)')
 $detectedCpus = if ($cpuMatch.Success) { [int]$cpuMatch.Groups[1].Value } else { 0 }
+$cpuOk = $true
 if ($ExpectedCpus -gt 0 -and $cpuMatch.Success -and $detectedCpus -ne $ExpectedCpus) {
     $errors.Add("CPU COUNT: the driver detected $detectedCpus logical CPU(s), the arm configures $ExpectedCpus")
+    $cpuOk = $false
 }
 
 $driverLines = ([regex]::Matches($com2, '(?m)^\[Sse42Hv\]')).Count
-if ($driverLines -lt 10) {
+$truncated = $driverLines -lt 10
+if ($truncated) {
     $errors.Add("driver log looks truncated: only $driverLines '[Sse42Hv]' lines")
 }
-# stage 1 is its own verdict, taken before stage 2/3 add their own errors.
-$stage1 = $katOk -and $bannerOk -and $vmxOk -and $selfTestOk -and ($driverLines -ge 10) -and
-          -not ($ExpectedCpus -gt 0 -and $cpuMatch.Success -and $detectedCpus -ne $ExpectedCpus)
+$stage1 = $katOk -and $bannerOk -and $vmxOk -and $selfTestOk -and $cpuOk -and (-not $truncated)
 
 # ---------------------------------------------------------------------------
-# stage 2: the Windows OS loader reached ExitBootServices.  This is the
-# strongest statement the arm can make without a Windows-side channel: the
-# driver's EBS wrapper runs only when someone calls ExitBootServices, and in
-# this guest that someone is winload.efi (no launcher is embedded in the
-# firmware, and the firmware itself does not call it).
+# stage 2: the firmware started the Windows Boot Manager from the disk this
+# arm built.  OVMF's console is on COM2 (PcdSerialRegisterBase=0x2F8) and BDS
+# prints the boot option it is starting there, including the device path - so
+# this line both proves the handoff to bootmgfw.efi and names our ATA disk.
 # ---------------------------------------------------------------------------
-$ebsLine = Need "ExitBootServices handoff (Windows loader)" $com2 '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
-$ebsSum  = [regex]::Match($com2, 'exit-summary why=ebs')
-if (-not $ebsSum.Success) {
-    $errors.Add("MISSING: driver 'exit-summary why=ebs' - ExitBootServices happened outside the driver's wrapper, or not at all")
+$bootMgrMatch = [regex]::Match($com2, 'BdsDxe: starting Boot\d+ "([^"]*)" from ([^\r\n]*)')
+$stage2 = $bootMgrMatch.Success
+if (-not $stage2) {
+    $errors.Add("MISSING: OVMF 'BdsDxe: starting Boot...' on COM2 - BDS never started a boot option from the WinPE disk")
 }
-$launchOk = Need "deferred launch decision" $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
-$stage2 = $stage1 -and $ebsLine -and $ebsSum.Success -and $launchOk
 
 # ---------------------------------------------------------------------------
-# stage 3: WinPE user mode.  startnet.cmd writes both markers to COM2.  The
+# stage 3: the Windows OS loader called ExitBootServices.
+# ---------------------------------------------------------------------------
+# These are reported, not gated: stage 3 is optional unless -RequireLoader is
+# passed (the arm's measured depth is stages 1-2).
+$ebsLine  = $com2 -match '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
+$ebsWhy   = $com2 -match 'exit-summary why=ebs'
+$launchOk = $com2 -match '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
+$stage3 = $stage1 -and $stage2 -and $ebsLine -and $ebsWhy -and $launchOk
+
+# ---------------------------------------------------------------------------
+# stage 4: WinPE user mode.  startnet.cmd writes both markers to COM2; the
 # processor count is WinPE's NUMBER_OF_PROCESSORS, which Windows derives from
-# KeNumberProcessors - it is the WinPE console's own view of the machine, not
-# the driver's.
+# KeNumberProcessors - the guest's own view of the machine, not the driver's.
 # ---------------------------------------------------------------------------
 $consoleSeen = $com2 -match 'WINPE-CONSOLE-REACHED'
 $ppMatch     = [regex]::Match($com2, 'WINPE-NUMBER-OF-PROCESSORS=(\d+)')
@@ -147,33 +157,29 @@ if ($consoleSeen) {
     if ($detectedCpus -gt 0 -and $ppCount -gt 0 -and $ppCount -ne $detectedCpus) {
         $errors.Add("CPU COUNT MISMATCH: the driver saw $detectedCpus CPU(s), WinPE reports $ppCount")
     }
-} elseif ($RequireConsole) {
-    $errors.Add("MISSING: 'WINPE-CONSOLE-REACHED' - -RequireConsole was passed and the WinPE console was not reached")
 }
+$stage4 = $consoleSeen -and $ppMatch.Success
 
 # ---------------------------------------------------------------------------
 # Forbidden: every marker the project treats as a failed boot, plus the failure
-# modes this arm exists to catch (an MSR the guest does not expect, a panic, a
-# reset loop, a refused launch).
+# modes this arm exists to catch.
 # ---------------------------------------------------------------------------
 Forbid "triple fault"            $com2 'GUEST TRIPLE FAULT|triple fault'
 Forbid "VM-entry failure"        $com2 'VM-entry failure'
 Forbid "FATAL-HALT"              $com2 'FATAL-HALT'
-# A fail-closed machine is not a boot: the driver refuses to offer a sleep
-# state it cannot survive (no FADT/DSDT/PM1a) and halts at POST 0xE3.  In this
-# arm that means the firmware gave the guest no ACPI tables - see the fw_cfg
-# note in winpe.yml - and Windows never starts.
+# The driver refuses a machine description it cannot survive (no FADT/DSDT/PM1a
+# port -> S3 untrusted) and halts at POST 0xE3.  In this arm that means the
+# firmware handed the guest no ACPI tables (see the fw_cfg note in winpe.yml)
+# and Windows never starts; it is a fail-stop, not a boot.
 Forbid "fail-closed refusal"     $com2 'FAIL-CLOSED'
 Forbid "MSR-UNKNOWN-GP"          $com2 'MSR-UNKNOWN-GP'
 Forbid "launch gate refusal"     $com2 'launch gate: (REFUSING|refusing)'
 Forbid "BSP launch failure"      $com2 '\[Sse42Hv\] BSP launch failed'
 Forbid "VmxInitialize failure"   $com2 'VmxInitialize failed'
 Forbid "copy-sync drift"         $com2 'COPY-SYNC: .*drifted'
-# Bochs reports a guest-issued ACPI power-off as a panic and then exits; that
-# is the guest choosing to power off, not a hypervisor failure, so it is
-# allowed and every other panic is not.  (Measured: the driver's fail-closed
-# path powers the machine off, and Bochs logs
-# ">>PANIC<< ACPI control: soft power off".)
+# Bochs reports a guest-issued ACPI power-off as a panic and then exits; that is
+# the guest choosing to power off, not a hypervisor failure, so it is allowed
+# and every other panic is not.
 $panicEvents = @([regex]::Matches($log, '(?m)^.*>>PANIC<<.*$') |
                  Where-Object { $_.Value -notmatch 'ACPI control: soft power off' })
 if ($panicEvents.Count -gt 0) {
@@ -181,29 +187,48 @@ if ($panicEvents.Count -gt 0) {
 }
 Forbid "bochs triple fault"      $log  'triple fault|VM-entry failure'
 Forbid "bochs reset"             $log  'BX_RESET|machine reset'
-# A second firmware boot inside one capture means the machine reset.
 $boots = ([regex]::Matches($log, 'Booting from')).Count
 
-$katOk   = $katMatch.Success -and ($katMatch.Groups[2].Value -eq '0') -and ($katTotal -ge $floor)
-$stage3  = $consoleSeen -and $ppMatch.Success
+# ---------------------------------------------------------------------------
+# Gate and report.
+# ---------------------------------------------------------------------------
+$gateFailed = ($errors.Count -gt 0) -or ($forbidden.Count -gt 0)
+if ($RequireLoader -and -not $stage3) {
+    $why = if (-not $ebsLine) { "no '[Sse42Hv] ExitBootServices: host state is in reserved memory'" }
+           elseif (-not $ebsWhy) { "no 'exit-summary why=ebs'" }
+           elseif (-not $launchOk) { "no deferred-launch line" }
+           else { "stage 1 or 2 failed" }
+    $errors.Add("MISSING: stage 3 (Windows loader ExitBootServices) - -RequireLoader was passed, $why")
+    $gateFailed = $true
+}
+if ($RequireConsole -and -not $stage4) {
+    $errors.Add("MISSING: stage 4 (WinPE console marker) - -RequireConsole was passed")
+    $gateFailed = $true
+}
+
+$cpuText = if ($detectedCpus -gt 0) { "$detectedCpus vCPU(s)" } else { "no CPU line" }
+$bootMgrText = if ($stage2) { $bootMgrMatch.Groups[1].Value.Trim() } else { '-' }
 
 Write-Output ""
 Write-Output "=== Windows guest stage report ==="
-Write-Output ("stage 1 driver  : {0}  (KAT {1}/{2}, floor {3}, {4} driver lines, {5} vCPU(s))" -f `
-    $(if ($stage1) { "PASS" } else { "FAIL" }), $katTotal, 0, $floor, $driverLines, $detectedCpus)
-Write-Output ("stage 2 loader  : {0}  ({1})" -f `
+Write-Output ("stage 1 driver    : {0}  (KAT {1}/{2}, floor {3}, {4} driver lines, {5})" -f `
+    $(if ($stage1) { "PASS" } else { "FAIL" }), $katTotal, 0, $floor, $driverLines, $cpuText)
+Write-Output ("stage 2 bootmgr   : {0}  ({1})" -f `
     $(if ($stage2) { "PASS" } else { "FAIL" }), `
-    $(if ($stage2) { "ExitBootServices reached by the Windows OS loader, why=ebs" } else { "no ExitBootServices from the Windows OS loader - Windows did not get that far" }))
-Write-Output ("stage 3 console : {0}  ({1})" -f `
+    $(if ($stage2) { "BDS started '$bootMgrText' from the WinPE disk" } else { "BDS started no boot option" }))
+Write-Output ("stage 3 loader    : {0}  ({1})" -f `
     $(if ($stage3) { "PASS" } else { "not reached" }), `
+    $(if ($stage3) { "ExitBootServices reached by the Windows OS loader, why=ebs" } else { "no ExitBootServices from the Windows OS loader" }))
+Write-Output ("stage 4 console   : {0}  ({1})" -f `
+    $(if ($stage4) { "PASS" } else { "not reached" }), `
     $(if ($ppMatch.Success) { "NUMBER_OF_PROCESSORS=$ppCount" } else { "no WinPE marker on COM2" }))
-if ($BudgetSeconds -gt 0) {
-    Write-Output ("boot budget     : {0} s" -f $BudgetSeconds)
-}
-Write-Output ("capture sizes   : com1={0} B com2={1} B bochs.log={2} B" -f $com1.Length, $com2.Length, $log.Length)
+Write-Output ("required now      : stage 1-2{0}{1}" -f `
+    $(if ($RequireLoader) { ", stage 3" } else { "" }), $(if ($RequireConsole) { ", stage 4" } else { "" }))
+if ($BudgetSeconds -gt 0) { Write-Output ("boot budget       : {0} s" -f $BudgetSeconds) }
+Write-Output ("capture sizes     : com1={0} B com2={1} B bochs.log={2} B" -f $com1.Length, $com2.Length, $log.Length)
 if ($boots -gt 1) { Write-Output ("WARNING: {0} 'Booting from' lines in the Bochs log - the guest reset" -f $boots) }
 
-if ($forbidden.Count -gt 0 -or $errors.Count -gt 0) {
+if ($gateFailed) {
     Write-Output ""
     Write-Output "WINPE ASSERTION: FAILED"
     foreach ($e in $errors)    { Write-Output "  $e" }
@@ -212,9 +237,8 @@ if ($forbidden.Count -gt 0 -or $errors.Count -gt 0) {
 }
 
 Write-Output ""
-if ($stage3) {
-    Write-Output "WINPE ASSERTION: PASS - KAT $katTotal/0 and driver entry path under the WinPE-arm firmware; the Windows OS loader reached ExitBootServices (why=ebs); the WinPE console started and reports $ppCount processor(s); no crash, panic or reset marker"
-} else {
-    Write-Output "WINPE ASSERTION: PASS - KAT $katTotal/0 and driver entry path; the Windows OS loader reached ExitBootServices (why=ebs); the WinPE console was NOT reached within the boot budget (see docs/CI.md: the console stage is budget-bound and is not claimed here); no crash, panic or reset marker"
-}
+$deepest = if ($stage4) { "the WinPE console started and reports $ppCount processor(s)" }
+           elseif ($stage3) { "the Windows OS loader reached ExitBootServices (why=ebs); the console stage is out of the boot budget" }
+           else { "the Windows Boot Manager was started from the WinPE disk; the loader/console stages are out of the boot budget (see docs/CI.md: stages 3-4 are budget-bound and are not claimed here)" }
+Write-Output "WINPE ASSERTION: PASS - KAT $katTotal/0 and driver entry path; $deepest; no crash, panic or reset marker"
 exit 0

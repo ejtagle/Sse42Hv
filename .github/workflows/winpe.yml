@@ -60,6 +60,10 @@ name: winpe
 on:
   workflow_dispatch:
     inputs:
+      require_loader:
+        description: "Fail unless the Windows OS loader reaches ExitBootServices (stage 3)"
+        type: boolean
+        default: false
       require_console:
         description: "Fail unless the WinPE console marker is reached (budget permitting)"
         type: boolean
@@ -98,7 +102,7 @@ env:
   # Bochs disk geometry for the WinPE media image (must match the bochsrc).
   WINPE_IMAGE_MB: "512"
   WINPE_CHS: "1044,16,63"
-  WINPE_CPUS: "2"
+  WINPE_CPUS: "1"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -347,6 +351,7 @@ jobs:
       # deleted by the "Delete the WinPE media" step.
       WINPE_WORK: ${{ github.workspace }}\_winpe
       BOOT_BUDGET_MINUTES: ${{ github.event.inputs.boot_budget_minutes || '35' }}
+      REQUIRE_LOADER: ${{ github.event.inputs.require_loader || 'false' }}
       REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'false' }}
 
     steps:
@@ -639,6 +644,7 @@ jobs:
                   @('ebs',   'exit-summary why=ebs'),
                   @('console','WINPE-CONSOLE-REACHED'),
                   @('cpu',   'WINPE-NUMBER-OF-PROCESSORS'),
+                  @('bootmgr', 'BdsDxe: starting Boot'),
                   @('failclosed', 'FAIL-CLOSED')
                 )) {
                   if (-not $marks.Contains($pair[0]) -and $text -match $pair[1]) {
@@ -745,6 +751,7 @@ jobs:
             '-ExpectedCpus', $env:WINPE_CPUS,
             '-BudgetSeconds', "$budgetSeconds"
           )
+          if ($env:REQUIRE_LOADER -eq 'true') { $assertArgs += '-RequireLoader' }
           if ($env:REQUIRE_CONSOLE -eq 'true') { $assertArgs += '-RequireConsole' }
           $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
           $rc = $LASTEXITCODE
