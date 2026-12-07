@@ -65,6 +65,14 @@ $com1 = Read-Text $Com1
 $com2 = Read-Text $Com2
 $log  = Read-Text $BochsLog
 
+# Result files read by the always-run "Publish the assertion result" step.
+# They are written unconditionally so a red job names its stop point even if
+# this process is killed or the workflow-command parsing misses a line.
+$resultDir = [System.IO.Path]::GetDirectoryName($Com1)
+if ([string]::IsNullOrEmpty($resultDir)) { $resultDir = "." }
+$errorsPath   = Join-Path $resultDir "assertion-errors.txt"
+$evidencePath = Join-Path $resultDir "assertion-evidence.txt"
+
 # ---------------------------------------------------------------------------
 # The KAT total.  The run prints "[KAT] === Summary: N passed, M failed ===".
 # The static KAT_PASS site count is the floor: four tests are table-driven and
@@ -210,6 +218,29 @@ if (-not $isLinux) {
         Forbid "guest S3INIT failure"     $com1 'S3INIT: FAIL'
     }
 }
+
+# ---------------------------------------------------------------------------
+# Publishable evidence: the key driver/loader/guest lines and the run status,
+# written to a file that the always-run annotation step reads.  The append-only
+# error list is written unconditionally (empty means the assertion passed).
+# ---------------------------------------------------------------------------
+$statusPath = Join-Path $resultDir "run-status.txt"
+$statusText = if ([System.IO.File]::Exists($statusPath)) {
+    [System.IO.File]::ReadAllText($statusPath).Replace("`r", " ").Replace("`n", " ")
+} else {
+    "no run-status.txt"
+}
+$key2 = @($com2 -split "`n" | Where-Object {
+    $_ -match '\[KAT\] === Summary|\[Sse42Hv\] (detected |initialising VMX|launching BSP|ExitBootServices:|S3 )'
+} | Select-Object -Last 12) -join " | "
+$key1 = @($com1 -split "`n" | Where-Object {
+    $_ -match 'CI-LAUNCHER: (DXE|ReadyToBoot|ExitBootServices|guest CPUID|guest workload)|SELFTEST\]|Linux version|smp: Brought|GUEST:|S3INIT:'
+} | Select-Object -Last 12) -join " | "
+$evidenceText = ("mode=" + $Mode + " KAT=" + $katTotal + " floor=" + $floor +
+    " driverlines=" + $driverLines + " status=[" + $statusText + "]`nCOM2=[" +
+    $key2 + "]`nCOM1=[" + $key1 + "]")
+[System.IO.File]::WriteAllText($evidencePath, $evidenceText)
+[System.IO.File]::WriteAllText($errorsPath, ($errors -join "`n"))
 
 Write-Output "assert mode          : $Mode (expected $expectedCpus vCPU)"
 Write-Output "KAT total reported   : $katTotal (floor from source: $floor)"

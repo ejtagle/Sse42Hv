@@ -259,7 +259,8 @@ jobs:
           if ! bash hw/ci/guest/build-kernel.sh \
                  --tag "$LINUX_TAG" --sha256 "$LINUX_SHA256" \
                  --out kernel-out --jobs "$(nproc)" 2>&1 | tee kernel-build.log; then
-            echo "::error title=KERNEL BUILD FAILED::$(tail -8 kernel-build.log | tr '\n' ' ' | cut -c1-1500)"
+            details="$(grep -E 'error:|Error [0-9]+|undefined reference|No rule to make|Cannot find|not found|not in final' kernel-build.log | tail -6 | tr '\n' ' ' | cut -c1-1800)"
+            echo "::error title=KERNEL BUILD FAILED::${details:-$(tail -6 kernel-build.log | tr '\n' ' ' | cut -c1-1800)}"
             exit 1
           fi
 
@@ -398,8 +399,9 @@ jobs:
                    -Variant "$variant" \
                    -Toolchain CLANGPDB \
                    -PythonCommand python3 \
-                   -Threads 4; then
-              echo "::error title=OVMF $variant BUILD FAILED::$(tail -12 "out/ci-rig/build_ovmf_rig_$variant.log" 2>/dev/null | tr '\n' ' ' | cut -c1-1500)"
+                   -Threads 4 2>&1 | tee "out/ci-rig/prepare_$variant.log"; then
+              details="$(grep -E 'Exception|error:|Error|FAILED|does not|missing|compiled as|throw' "out/ci-rig/prepare_$variant.log" 2>/dev/null | tail -5 | tr '\n' ' ' | cut -c1-1800)"
+              echo "::error title=OVMF $variant BUILD FAILED::${details:-$(tail -8 "out/ci-rig/prepare_$variant.log" 2>/dev/null | tr '\n' ' ' | cut -c1-1800)}"
               exit 1
             fi
           done
@@ -483,6 +485,27 @@ jobs:
             -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
             -KatAudit rig/kat-audit.txt -Mode launcher
 
+      - name: Publish the assertion result as annotations
+        if: always()
+        shell: bash
+        run: |
+          if [ -s rig/assertion-errors.txt ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=RIG ASSERTION::$line"; fi
+            done < rig/assertion-errors.txt
+          elif [ -f rig/assertion-errors.txt ]; then
+            echo "::notice title=RIG ASSERTION::clean (no missing or forbidden marker)"
+          else
+            echo "::error title=RIG ASSERTION::assert-rig.ps1 crashed before writing rig/assertion-errors.txt"
+          fi
+          has() {
+            if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
+          }
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          echo "::notice title=MARKER PROBE::$probe"
+          if [ -s rig/assertion-evidence.txt ]; then
+            echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
+          fi
       - name: Upload the serial captures and Bochs log
         if: always()
         uses: actions/upload-artifact@v4
@@ -560,6 +583,27 @@ jobs:
             -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
             -KatAudit rig/kat-audit.txt -Mode linux-2cpu
 
+      - name: Publish the assertion result as annotations
+        if: always()
+        shell: bash
+        run: |
+          if [ -s rig/assertion-errors.txt ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=RIG ASSERTION::$line"; fi
+            done < rig/assertion-errors.txt
+          elif [ -f rig/assertion-errors.txt ]; then
+            echo "::notice title=RIG ASSERTION::clean (no missing or forbidden marker)"
+          else
+            echo "::error title=RIG ASSERTION::assert-rig.ps1 crashed before writing rig/assertion-errors.txt"
+          fi
+          has() {
+            if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
+          }
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          echo "::notice title=MARKER PROBE::$probe"
+          if [ -s rig/assertion-evidence.txt ]; then
+            echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
+          fi
       - name: Upload the serial captures and Bochs log
         if: always()
         uses: actions/upload-artifact@v4
@@ -637,6 +681,27 @@ jobs:
             -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
             -KatAudit rig/kat-audit.txt -Mode linux-x2apic
 
+      - name: Publish the assertion result as annotations
+        if: always()
+        shell: bash
+        run: |
+          if [ -s rig/assertion-errors.txt ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=RIG ASSERTION::$line"; fi
+            done < rig/assertion-errors.txt
+          elif [ -f rig/assertion-errors.txt ]; then
+            echo "::notice title=RIG ASSERTION::clean (no missing or forbidden marker)"
+          else
+            echo "::error title=RIG ASSERTION::assert-rig.ps1 crashed before writing rig/assertion-errors.txt"
+          fi
+          has() {
+            if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
+          }
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          echo "::notice title=MARKER PROBE::$probe"
+          if [ -s rig/assertion-evidence.txt ]; then
+            echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
+          fi
       - name: Upload the serial captures and Bochs log
         if: always()
         uses: actions/upload-artifact@v4
@@ -717,6 +782,27 @@ jobs:
             -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
             -KatAudit rig/kat-audit.txt -Mode linux-s3
 
+      - name: Publish the assertion result as annotations
+        if: always()
+        shell: bash
+        run: |
+          if [ -s rig/assertion-errors.txt ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=RIG ASSERTION::$line"; fi
+            done < rig/assertion-errors.txt
+          elif [ -f rig/assertion-errors.txt ]; then
+            echo "::notice title=RIG ASSERTION::clean (no missing or forbidden marker)"
+          else
+            echo "::error title=RIG ASSERTION::assert-rig.ps1 crashed before writing rig/assertion-errors.txt"
+          fi
+          has() {
+            if grep -qF -- "$2" "$1" 2>/dev/null; then echo 1; else echo 0; fi
+          }
+          probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
+          echo "::notice title=MARKER PROBE::$probe"
+          if [ -s rig/assertion-evidence.txt ]; then
+            echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
+          fi
       - name: Upload the serial captures and Bochs log
         if: always()
         uses: actions/upload-artifact@v4
