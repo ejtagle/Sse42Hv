@@ -1,35 +1,47 @@
-Sse42Hv boot manager - 80x25 text-mode fallback, raw screen dump
-=================================================================
+Sse42Hv Boot Manager - 80x25 text-mode fallback, raw screen dump
+==================================================================
 
 Run: Bochs 3.1 (the project's five-patch build), Bochs's own BIOS
 (BIOS-bochs-latest at 0xfffe0000) + VGABIOS-lgpl, cpu: count=1,
 model=core2_penryn_t9600, ips=400000000, megs: 1024, display_library: nogui,
 `pci: enabled=1, chipset=i440fx` (the PCI chipset present, the VGA left as
-Bochs's ISA adapter - the configuration docs/CI.md records) and
-`vga: extension=none`, which is what forces the no-GOP/no-VBE fallback.
+Bochs's ISA adapter) and `vga: extension=none`, which is what forces the
+no-GOP/no-VBE fallback.
 
-Media: out/advfix-cap/img-bootmenu-800x600x32.img (the 800x600-capped layout
-build of THIS FIX: prod driver 605,888 B + the 95,488 B boot menu) as
-ata0-master, plus the PAYLOAD disk (hw/release/mk_payload_disk.py) as
-ata1-master so the menu has one real entry.  The text console path is the same
-code for the 800x600 and 1024x768 builds; only the graphics layout cap differs.
+Media: the menu image built from this round's shipped menu (104,384 B, build
+c7b69ce, no test defines) and the prod driver (605,888 B) as ata0-master, plus
+the PAYLOAD disk so the menu has one real entry.  The text path is the same
+code for the 1024x768 and 800x600 builds; only the graphics layout cap differs.
+
+Key hints in text mode: the same bracketed runs as the graphics page, expressed
+with the VGA attribute byte.  Per cell: `0x1F` = white on blue for
+[Up/Down/+/-], [Enter], [S] and [R/Esc] (30 characters), `0x07` = light grey on
+black for the words between them.  Footer: `0x0E` (yellow) for the copyright,
+`0x06` (brown, the palette's closest colour to the light orange; the 16-colour
+VGA palette has no orange) for the support line.  VGA cannot express the
+graphics page's #A0A0A0 / #FFE87C / #FFA64D exactly; these are the substitutions.
 
 Capture path: the patched Bochs' BX_VGA_DUMP hook reads the 80x25 text buffer at
 0xB8000 every 20 ms tick and writes it when it changes.  The dump below is that
-file, one text row per line, at the moment the run was stopped (2 s after the
-menu logged `entries=1`, i.e. after the menu's own paint).  Row-padding trailing
-blanks are trimmed so the file passes the repository whitespace gate; nothing
-else is changed.
+file, the last text screen before the run was stopped (the stop is asynchronous,
+so the marker stream continues past `entries=1` into the countdown and the
+payload boot; the text buffer still holds the menu at `in 1 s`).  Row-padding
+trailing blanks are trimmed so the file passes the repository whitespace gate;
+nothing else is changed.
 
-COM1, the machine-readable proof that this really is the text fallback
-(the menu's own marker stream, in order, abridged to the lines that matter).
-The layout KAT line is the new one from this fix; it runs before a mode exists,
-so the text console sees it too:
+The table rows are not legible in this dump: the DUET+CSM console that makes the
+disk visible writes its INT13 lines into the same 0xB8000 buffer and overwrites
+rows 8-20 (and part of row 23) before the dump settles.  The key row and the two
+footer rows are this application's and are legible; the graphics captures in
+this directory prove the whole page.
+
+COM1, the machine-readable proof that this really is the text fallback (the
+menu's marker stream, in order, abridged to the lines that matter):
 
   SSE42HV-BOOTMENU: begin
-  SSE42HV-BOOTMENU: self image \EFI\BOOT\BOOTX64.EFI size=95488 (used to skip a second view of this volume)
-  SSE42HV-BOOTMENU: font KAT passed - 4 faces, 896 glyphs decoded
-  SSE42HV-BOOTMENU: layout KAT passed - body face proportional, iiii=8 px WWWW=24 px @1.0x
+  SSE42HV-BOOTMENU: self image \EFI\BOOT\BOOTX64.EFI size=104384 (used to skip a second view of this volume)
+  SSE42HV-BOOTMENU: font KAT passed - 6 faces, 1086 glyphs decoded
+  SSE42HV-BOOTMENU: layout KAT passed - body face proportional, iiii=20 px WWWW=68 px @1.0x
   SSE42HV-BOOTMENU: driver image loaded - starting the entry point (KAT, VMXON, S3 policy)
   SSE42HV-BOOTMENU: driver entry point returned success
   SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed
@@ -43,32 +55,47 @@ so the text console sees it too:
   SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 1
   SSE42HV-BOOTMENU: entry 1 volume=PAYLOAD hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=generic
   SSE42HV-BOOTMENU: entries=1
+  SSE42HV-BOOTMENU: timeout - booting entry 1
+  SSE42HV-BOOTMENU: boot path=\EFI\BOOT\BOOTX64.EFI volume=PAYLOAD hd2p1
 
 
 Raw BX_VGA_DUMP (80x25 text buffer, 25 rows):
 
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  Sse42Hv boot manager - generic legacy-BIOS USB boot image skipped:no-vbe-grap
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  hypervisor : ACTIVE - KAT passed, VMXON done, S3 policy applied SSE42HV-BOOTM
-  CPUs       : 1 logical (ACPI MADT)     C ?    M[ ?    `  ?    M m?      m?
-  S3         : armed (ACPI rev 0, \_S3 present in the DSDT)     M m?      m?
-  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
-  #  volume                 size  boot target   8[ ?    `  ?    8 m?      m?
-  > 1  PAYLOAD hd2p1          258M  \EFI\BOOT\BOOTX64.EFI (generic)       m?
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+    Sse42Hv Boot Manager - generic legacy-BIOS USB boot image skipped:no-vbe-grap
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+    hypervisor : ACTIVE - KAT passed, VMXON done, S3 policy applied SSE42HV-BOOTM
+    CPUs       : 1 logical (ACPI MADT)     C ?    M[ ?    P  ?    M m?      m?
+    S3         : armed (ACPI rev 0, \_S3 present in the DSDT)     M m?      m?
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+    #  volume                 size  boot target    [ ?    P  ?      m?      m?
+    > 1  PAYLOAD hd2p1          258M  \EFI\BOOT\BOOTX64.EFI (generic)       m?
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+   P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8
+    [Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [R/Esc] Rescan
+                   Booting entry 1 of 1 in 1 s (any key cancels)  d          ?
+                       Copyright (c) 2026 Eduardo Jose Tagle ?              m?
+                       Support us: https://ko-fi.com/ejtagle               F ?
 
 
-                         WELCOME TO EFI WORLD!
+Attribute evidence (separate run, no PAYLOAD disk so the page stays up; a
+one-shot BX_MEMDUMP of 0xB8000, 4,000 bytes, one character + one attribute per
+cell).  Only rows 21-24 are this application's: rows 8-20 are the DUET/CSM
+console writing into the same buffer, as stated above.  Row 21 is the key row:
+30 cells at 0x1F - exactly the 13 + 7 + 3 + 7 bracketed characters - and 50 at
+0x07; rows 23/24 are the two footers:
 
-
-
-
-
-
-
-
-
-
-CSM: INT13 disk 0x80 EDD3.0 512B x527306 IVT13=F000:E3FE
-CSM: reads=42 sectors=1756 lastLBA=2048 writes=8 (INT13 AH=42h/43h)
-CSM: real-mode BIOS disk is serving the DUET boot
+row 21 attrs=0x07 x50, 0x1F x30           |  [Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [R/Esc] Rescan|
+row 22 attrs=0x07 x80                     |       No bootable EFI media found - put a bootable disk in and press R|
+row 23 attrs=0x0E x80                     |                     Copyright (c) 2026 Eduardo Jose Tagle ?            ..m?|
+row 24 attrs=0x06 x80                     |                     Support us: https://ko-fi.com/ejtagle      .       .F.?|

@@ -2256,9 +2256,13 @@ PaintGfxMenu (
   //
   // TEST ONLY, for the evidence camera: the page is complete, so stop here and
   // let the BX_MEMDUMP hook read the copy at any later time.  Never defined in
-  // a shipped build.
+  // a shipped build.  The hold waits for a page that has entries: the menu is
+  // painted once before the media enumeration (empty table) and once after it,
+  // and the evidence is the second page.
   //
-  CpuDeadLoop ();
+  if (mEntryCount != 0) {
+    CpuDeadLoop ();
+  }
 #endif
 }
 
