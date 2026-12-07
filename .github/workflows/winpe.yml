@@ -395,7 +395,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: rig
-          pattern: "{ovmf-winpe,bochs-win64}"
+          pattern: "{ovmf-winpe,bochs-win64,bootusb-image}"
           merge-multiple: false
 
       - name: Restore the ADK installer bootstrappers (public downloads only)
