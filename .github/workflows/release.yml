@@ -318,6 +318,17 @@ jobs:
           ./.github/scripts/assert-banner.ps1 `
             -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi"
 
+      # docs/ISA_BASELINE.md: the two PE images that go on the published stick
+      # must not contain an instruction the target CPU cannot execute.  The
+      # driver's reviewed guest-mode probes are allowed by exact encoding.
+      - name: ISA baseline guard - no instruction the target CPU cannot execute
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-isa.ps1 `
+            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi" `
+            -MapRoot "out/release-efi","out/bootusb" `
+            -GuestProbes
+
       - name: Assemble the image with the committed builder
         shell: pwsh
         run: |

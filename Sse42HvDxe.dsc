@@ -379,7 +379,23 @@
   # -fno-lto is retained because this EDK II GCC toolchain's LTO path
   # produces relocation forms not accepted by this GenFw version.
   #
-  GCC:*_*_X64_CC_FLAGS   = -mno-red-zone -mno-sse -mno-mmx -mcmodel=small -fno-stack-protector -fno-lto -fno-asynchronous-unwind-tables -fno-unwind-tables
+  # ISA PIN (2026-12-07 ISA audit, docs/ISA_BASELINE.md).  EDK II's X64
+  # toolchain definitions pass -target x86_64-pc-windows-msvc/-m64 and NO
+  # -march/-mtune (contrast IA32, which pins -march=i586): the effective
+  # baseline is whatever the installed compiler defaults to.  Upstream clang
+  # defaults to x86-64 today, but the IA32 precedent and the CI-built Linux
+  # guest (compiled for x86-64-v3 by a default target, then #UD on BMI2) show
+  # that this cannot be left implicit.  Pin the AMD64 baseline explicitly
+  # and name every extension the admitted parts lack.
+  #
+  # x86-64 -- not core2/penryn: the driver's own root-mode code must also run
+  # on 65 nm Core 2 (no SSE4.1) and on the admitted NetBurst family (no
+  # SSSE3), see README.md section 6.  SSE4.1/SSE4.2/POPCNT/MOVBE/XSAVE/AVX/
+  # BMI are guest-visible emulation, never compiler targets.
+  #
+  # tools/isa_guard.py checks the built PE images against this policy in CI.
+  #
+  GCC:*_*_X64_CC_FLAGS   = -mno-red-zone -mno-sse -mno-mmx -mcmodel=small -fno-stack-protector -fno-lto -fno-asynchronous-unwind-tables -fno-unwind-tables -march=x86-64 -mtune=generic -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-sse4.2 -mno-popcnt -mno-movbe -mno-aes -mno-pclmul -mno-fma -mno-f16c -mno-xsave -mno-rdrnd -mno-rdseed
   #
   # VmxAsm.S / VmxExitAsm.S are GNU-as (AT&T syntax) files.  EDK II's
   # GCC toolchain assembles .S files by invoking GCC with -m64; the
@@ -404,7 +420,11 @@
   # CLANGPDB lld-link does the conversion, but keeping the same codegen
   # shape as the validated GCC build is the safer default.
   #
-  CLANGPDB:*_*_X64_CC_FLAGS = -mno-red-zone -mno-sse -mno-mmx -mcmodel=small -fno-stack-protector -fno-lto -fno-asynchronous-unwind-tables -fno-unwind-tables -DSSE42HV_EXIT_BENCH=0
+  # The ISA pin must stay on this line, for the same duplicate-key reason as
+  # the benchmark gate below.  -march=x86-64 is the AMD64 baseline; every
+  # -mno-* names an extension the admitted CPUs lack (docs/ISA_BASELINE.md).
+  #
+  CLANGPDB:*_*_X64_CC_FLAGS = -mno-red-zone -mno-sse -mno-mmx -mcmodel=small -fno-stack-protector -fno-lto -fno-asynchronous-unwind-tables -fno-unwind-tables -DSSE42HV_EXIT_BENCH=0 -march=x86-64 -mtune=generic -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-sse4.2 -mno-popcnt -mno-movbe -mno-aes -mno-pclmul -mno-fma -mno-f16c -mno-xsave -mno-rdrnd -mno-rdseed
   CLANGPDB:*_*_X64_ASM_FLAGS = -m64
   #
   # EXIT-PATH BENCHMARK GATE (2026-12-02).  0 in the shipped tree: every

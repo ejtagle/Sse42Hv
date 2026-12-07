@@ -400,6 +400,32 @@ volume, and the shipped DUET image needs WinPE (`BOOT.WIM`, proprietary).  The
 DUET *patch series* is still verified on every push by `verify.yml`; the DUET
 *firmware build* is an explicit CI gap (see below).
 
+### The ISA baseline guard (added 2026-12-07)
+
+`docs/ISA_BASELINE.md` fixes the instruction set the shipped images may use:
+Wolfdale/Penryn has SSE4.1 but no SSE4.2/POPCNT/MOVBE/XSAVE/AVX/BMI, and the
+driver's root-mode code must also run on 65 nm Core 2 and the admitted
+NetBurst family, so it is compiled for plain x86-64.  Two things enforce it:
+
+* `Sse42HvDxe.dsc` and `hw/release/bootmenu/Sse42HvBootMenu.dsc` pass
+  `-march=x86-64 -mtune=generic -mno-avx ...` in `[BuildOptions]`.  EDK II's
+  X64 toolchain passes **no** `-march` (IA32 is pinned to i586), so without
+  this the baseline would be whatever the runner's compiler defaults to.
+* `tools/isa_guard.py` (through `.github/scripts/assert-isa.ps1`) disassembles
+  every shipped PE image, fails on an instruction outside the baseline and
+  prints its address, mnemonic and enclosing function.  The reviewed
+  guest-mode probes are allowed by exact encoding only (`--guest-probes`).  It
+  runs in `build.yml` (five profiles), `release.yml` (`prod` driver + boot
+  menu) and `rig.yml` `bootmenu-image` (the same two images before the
+  release-candidate image is assembled).
+
+The 2026-12-07 audit found no defect in the shipped binaries: the only
+non-baseline instructions are the 13 guest-mode probes (VMX non-root) and
+`VMX*` itself.  All five profiles are byte-identical with and without the pin,
+so the KAT and rig behaviour are unchanged by construction.  The audit table,
+the per-address list and what remains unchecked (DUET's 16/32-bit prefix,
+`Efildr20Pure`, third-party blobs) are in `docs/ISA_BASELINE.md`.
+
 ### `rig.yml` - the emulated boot
 
 The required jobs are `bochs`, `kernel` (the Linux guest build), `ovmf` (the

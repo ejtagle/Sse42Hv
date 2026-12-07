@@ -1187,6 +1187,18 @@ jobs:
             -RepoRoot (Resolve-Path .).Path `
             -OutDir out/bootusb
 
+      # docs/ISA_BASELINE.md: the image assembled below must not carry an
+      # instruction the target cannot execute (the driver's guest-mode probes
+      # are allowed by exact encoding; the boot menu has no exceptions).
+      - name: ISA baseline guard - no instruction the target CPU cannot execute
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/assert-isa.ps1 `
+            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi" `
+            -MapRoot "out/release-efi","out/bootusb" `
+            -GuestProbes
+
       - name: Assemble and verify the release-candidate image
         shell: pwsh
         run: |

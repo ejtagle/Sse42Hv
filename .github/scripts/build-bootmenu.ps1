@@ -215,6 +215,14 @@ foreach ($name in $artifacts.Keys) {
 
     $dest = Join-Path $OutDir ("{0}.efi" -f $name)
     Copy-Item $path $dest -Force
+    # Keep the linker map beside the image for tools/isa_guard.py function
+    # attribution (see docs/ISA_BASELINE.md).
+    $map = Get-ChildItem (Join-Path $EdkRoot "Build/Sse42HvBootUsb") -Recurse -File `
+        -Filter "$name.map" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($map) {
+        Copy-Item $map.FullName (Join-Path $OutDir ("{0}.map" -f $name)) -Force
+    }
     $hash = (Get-FileHash $dest -Algorithm SHA256).Hash
     Write-Output ("{0}: {1} B sha256={2} warnings=0" -f $name, (Get-Item $dest).Length, $hash)
     $sums += ("{0}  {1}.efi" -f $hash, $name)

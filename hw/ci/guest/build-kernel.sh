@@ -188,20 +188,26 @@ test -s "$OUT/vmlinux" || { echo "vmlinux not produced" >&2; exit 1; }
 # and checksum routines: they are compiled with per-file -m flags and reached
 # only through a CPUID dispatch, so flagging them would be a false positive
 # (measured: a whole-vmlinux grep stops on arch/x86 crypto objects).
+#
+# The group below is the full docs/ISA_BASELINE.md denylist, not only BMI2:
+# the two functions must be clean of SSE4.2/POPCNT/MOVBE/AES/XSAVE/AVX/BMI/SHA.
+# The pattern is anchored on the tab before objdump's mnemonic column, so a
+# call to a symbol such as vprintk (an operand) cannot match the AVX branch.
 isa_check() {
+    local bad=$'\t(v[a-z0-9]+|shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext|blsi|blsr|blsmsk|popcnt|movbe|crc32|pcmpistri|pcmpistrm|pcmpestri|pcmpestrm|pcmpgtq|aesenc|aesenclast|aesdec|aesdeclast|aesimc|aeskeygenassist|pclmulqdq|xsave|xsave64|xsaveopt|xsavec|xsaves|xrstor|xrstor64|xrstors|xgetbv|xsetbv|rdrand|rdseed|rdtscp|invpcid|sha1msg1|sha1msg2|sha1nexte|sha1rnds4|sha256msg1|sha256msg2|sha256rnds2)\\b'
     local sym
     for sym in cgroup_init_subsys vsnprintf; do
         if objdump -d --disassemble="$sym" "$OUT/vmlinux" 2>/dev/null |
-               grep -qE '\b(shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext)\b'; then
-            echo "BMI2 instruction inside $sym - the emulated Penryn has none:" >&2
+               grep -qE "$bad"; then
+            echo "disallowed instruction inside $sym - the emulated Penryn has none:" >&2
             objdump -d --disassemble="$sym" "$OUT/vmlinux" |
-                grep -E '\b(shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext)\b' >&2
+                grep -E "$bad" >&2
             exit 1
         fi
     done
 }
 isa_check
-echo "ISA check: cgroup_init_subsys and vsnprintf are BMI2-free (Penryn-safe)"
+echo "ISA check: cgroup_init_subsys and vsnprintf are Penryn-safe (no BMI/SSE4.2/AVX/...)"
 
 echo "kernel: $(cat "$OUT/kernel.release")  $(wc -c < "$OUT/bzImage") bytes bzImage  $(wc -c < "$OUT/vmlinux") bytes vmlinux"
 sha256sum "$OUT/bzImage" "$OUT/vmlinux"

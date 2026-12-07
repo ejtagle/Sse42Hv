@@ -50,6 +50,15 @@
 
 [BuildOptions]
   #
+  # ISA PIN (2026-12-07 ISA audit, docs/ISA_BASELINE.md).  This application
+  # runs on the same Wolfdale/Penryn target as the driver - and after the
+  # driver's VMLAUNCH it runs as the hypervisor's guest, where AVX/BMI are
+  # not emulated.  EDK II's X64 CLANGPDB toolchain passes no -march at all,
+  # so pin the AMD64 baseline here the same way Sse42HvDxe.dsc does.
+  #
+  GCC:*_*_X64_CC_FLAGS     = -march=x86-64 -mtune=generic -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-sse4.2 -mno-popcnt -mno-movbe -mno-aes -mno-pclmul -mno-fma -mno-f16c -mno-xsave -mno-rdrnd -mno-rdseed
+  CLANGPDB:*_*_X64_CC_FLAGS = -march=x86-64 -mtune=generic -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 -mno-sse4.2 -mno-popcnt -mno-movbe -mno-aes -mno-pclmul -mno-fma -mno-f16c -mno-xsave -mno-rdrnd -mno-rdseed
+  #
   # The splash picks the largest validated VBE mode up to 1024x768.  To prove
   # the same layout at 800x600 (see hw/release/README.md, "Banner/splash
   # captures"), uncomment the next line, build to a different -OutDir, capture,

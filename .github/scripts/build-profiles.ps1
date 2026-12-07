@@ -239,6 +239,17 @@ try {
 
         $dest = Join-Path $OutDir ("Sse42HvDxe_{0}.efi" -f $profile)
         Copy-Item $efi $dest -Force
+        # Keep the linker map next to the image: tools/isa_guard.py needs it to
+        # name the enclosing function of a disallowed instruction, and the next
+        # profile's build overwrites the one under Build/.
+        $map = Get-ChildItem (Join-Path $EdkRoot "Build\$OutputDirName") -Recurse -File `
+            -Filter "Sse42HvDxe.map" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($map) {
+            Copy-Item $map.FullName (Join-Path $OutDir ("Sse42HvDxe_{0}.map" -f $profile)) -Force
+        } else {
+            Write-Output "WARNING: ${profile}: Sse42HvDxe.map not found; ISA guard will not name functions"
+        }
         $hash = (Get-FileHash $dest -Algorithm SHA256).Hash
         $size = (Get-Item $dest).Length
         $builds += [pscustomobject]@{ Profile = $profile; Path = $dest; Sha256 = $hash; Bytes = $size }

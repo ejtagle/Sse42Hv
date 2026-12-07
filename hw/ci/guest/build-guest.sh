@@ -66,6 +66,26 @@ echo "=== building the guest inits ==="
 build_init "$OUT/init"
 build_init "$OUT/init-s3" -DS3_ARM=1 -DGUEST_BUILD_S3=1
 
+# The guest CPU is a Penryn: an instruction it does not implement is a #UD in
+# user space, and there is no console to report it.  -march=core2 above pins
+# the target, but prove the result: the init is small and has no CPUID-
+# dispatched code, so a whole-binary scan has no false positives here.
+# (objdump puts the mnemonic after a tab; the pattern is anchored on it so a
+# call to vsnprintf cannot match the AVX alternative.)
+ISA_BAD=$'\t(v[a-z0-9]+|shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext|popcnt|movbe|crc32|pcmpistri|pcmpistrm|pcmpestri|pcmpestrm|pcmpgtq|aesenc|aesenclast|aesdec|aesdeclast|aesimc|aeskeygenassist|pclmulqdq|xsave|xsave64|xsaveopt|xsavec|xsaves|xrstor|xrstor64|xrstors|xgetbv|xsetbv|rdrand|rdseed|rdtscp|invpcid|sha1msg1|sha1msg2|sha1nexte|sha1rnds4|sha256msg1|sha256msg2|sha256rnds2)\\b'
+isa_check_init() {
+    local bin="$1" bad
+    bad="$(objdump -d -M intel "$bin" | grep -E "$ISA_BAD" || true)"
+    if [ -n "$bad" ]; then
+        echo "disallowed instruction in $bin - the Penryn target cannot execute it:" >&2
+        echo "$bad" >&2
+        exit 1
+    fi
+    echo "ISA check: $(basename "$bin") is Penryn-safe (no BMI/SSE4.2/AVX/...)"
+}
+isa_check_init "$OUT/init"
+isa_check_init "$OUT/init-s3"
+
 mkdir -p "$OUT/initramfs"
 for name in dev proc sys tmp; do
     mkdir -p "$OUT/initramfs/$name"

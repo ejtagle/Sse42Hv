@@ -172,6 +172,21 @@ jobs:
           $pe = Get-ChildItem out/ci-efi/*.efi | ForEach-Object { $_.FullName }
           ./.github/scripts/assert-banner.ps1 -Pe $pe
 
+      # ISA baseline guard (docs/ISA_BASELINE.md).  The driver is compiled for
+      # x86-64, not for a newer default the runner's compiler might prefer:
+      # Wolfdale/Penryn has no SSE4.2/POPCNT/MOVBE/XSAVE/AVX/BMI, and an
+      # instruction in a hot path would #UD before any output exists.  This
+      # scans the five shipped PE images and fails on any instruction outside
+      # the baseline; the reviewed guest-mode probes are allowed by exact
+      # encoding only.
+      - name: ISA baseline guard - no instruction the target CPU cannot execute
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-isa.ps1 `
+            -Pe (Get-ChildItem out/ci-efi/*.efi | ForEach-Object { $_.FullName }) `
+            -MapRoot (Resolve-Path out/ci-efi).Path `
+            -GuestProbes
+
       - name: Record the profile hashes in the job summary
         if: always()
         shell: pwsh
