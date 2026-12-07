@@ -1222,7 +1222,7 @@ authoritative list of what is and is not verified.
   |---|---|
   | `pci: enabled=1, chipset=i440fx, slot1=pcivga` | DUET reaches `WELCOME TO EFI WORLD!`, loads its DXE drivers, then takes a **triple fault** at BDS: `exception(): 3rd (13) exception with no resolution`, CPU in 16-bit compatibility mode (CS base `0x8b000`, RIP `0x93`) executing `jmpf 0x0038:0x0008b09b`, Bochs resets and the loop repeats every ~12.7 G instructions |
   | same, with `VGABIOS-lgpl-latest-debug.bin` (a different VGA ROM build) | the same triple fault, 8 resets - so it is not one ROM image |
-  | `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA) | boots to the menu in **22.7 s** (measured with the shipped image), driver KAT passes, `splash begin mode=1024x768x32 vbe=0x144 base=0xE0000000`, and the LFB is a real registered region, so `BX_VGA_RGB` returns pixels |
+  | `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA) | boots to the menu in **23.5 s** (measured with the shipped image), driver KAT passes, `splash begin mode=1024x768x32 vbe=0x144 base=0xE0000000`, and the LFB is a real registered region, so `BX_VGA_RGB` returns pixels |
   | `pci: disabled` | boots to the menu too, but no PIIX3/ACPI: `s3=refused acpi_rev=0`, and the VBE LFB is not mapped (measured earlier: 3 MiB of `0xFF`), which is why the earlier captures needed a test-only RAM copy |
 
   So the "DUET does not work with PCI" story is not a DUET limitation - the

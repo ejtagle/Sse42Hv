@@ -135,8 +135,8 @@ buffer handling.
 
 | configuration | result |
 |---|---|
-| `pci` disabled | CI probe **PASS**, menu, 21 s |
-| `pci: enabled=1, chipset=i440fx` (ISA VGA) | CI probe **PASS** with the PCI line added, menu, 22.7 s |
+| no `pci:` line (Bochs' default is PCI **enabled**, VGA on the ISA adapter) | CI probe **PASS**, menu, 21 s |
+| `pci: enabled=1, chipset=i440fx` (ISA VGA, the same shape written out) | CI probe **PASS** with the line added, menu, 23.5 s |
 | `pci: enabled=1, chipset=i440fx, slot1=pcivga`, `VGABIOS-lgpl-latest.bin` | **triple fault** at 12,699,409,54i, `interrupt(long mode)` x3, `3rd (13)`, resets every ~12.7 G instructions; COM1 stops at BiosVideo's EDID installs (319,700 B) |
 | same, `VGABIOS-lgpl-latest-debug.bin` (different ROM build) | **triple fault**, 8 resets, crash point 10,681,674,35i |
 | `slot1=cirrus` (plugin not built in this binary) | no PCI VGA device -> no bind -> **menu runs** (`skip self ... entries=0`, driver `ACTIVE - KAT passed`) |
@@ -178,7 +178,7 @@ What each result rules in/out:
 ## 6. Reproducing it
 
 ```powershell
-# menu, PCI on, ISA VGA (the shipped rig):
+# menu: the release gate's own configuration (Bochs' default is PCI on,\n# VGA on the ISA adapter).  --pci writes the same shape out explicitly:
 python hw\release\probe_bootusb.py --bochs hw\bochs\bochs-3.1-usb-uhci-ehci-ohci.exe `
   --bios <bochs>\bios\SeaBIOS\bios.bin-1.16.0 --bios-addr 0xfffc0000 `
   --vgarom <bochs>\bios\VGABIOS-lgpl\VGABIOS-lgpl-latest.bin `
