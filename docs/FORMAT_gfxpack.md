@@ -5,12 +5,18 @@ Status: **implemented and round-trip verified**.  The encoder is
 compresses and packs); the decoder is `hw/fonts/gfxdecode/gfxdecode.c`, which
 the boot manager and the host reference decoder `hw/fonts/gfxunpack-demo` both
 link.  Everything below is derived from the encoder sources, and every
-statement was checked by re-packing the four supplied faces and decoding them
-back (`make -C hw/fonts roundtrip`, `tools/fonts/gfxpack.py verify`).
+statement was checked by re-packing the supplied faces and decoding them back
+(`make -C hw/fonts roundtrip`, `tools/fonts/gfxpack.py verify`).
+
+The encoder now also reads Adobe **BDF** bitmap fonts directly (a plain-text
+parser, `ImportBDF.cpp` - no FreeType); the container it writes is byte-for-byte
+the same format, so nothing in this document changed for it.  §10 records how a
+BDF's fields map onto the container.  The two Helvetica BDF faces the boot menu
+draws with are third-party data: see `docs/fonts/README.md` §9 and `NOTICE` §5.
 
 This document is the authority for the on-disk format.  Renaming the tool did
-**not** change a byte of it: the four committed blobs are exactly what the
-packer writes.
+**not** change a byte of it: the committed blobs are exactly what the packer
+writes.
 
 ---
 
@@ -20,7 +26,7 @@ GfxPack has one run-coding scheme and three containers that use it:
 
 | container | encoder | reader | used by |
 |---|---|---|---|
-| **monochrome font** | `CompressFont.cpp` → `ImportFNT.cpp` / `ImportU8GFNT.cpp` → `CompressMonoImage.cpp` | `gfxdecode.c` (firmware + host) | the boot menu's proportional text |
+| **monochrome font** | `CompressFont.cpp` → `ImportFNT.cpp` / `ImportU8GFNT.cpp` / `ImportBDF.cpp` → `CompressMonoImage.cpp` | `gfxdecode.c` (firmware + host) | the boot menu's proportional text |
 | **monochrome image** | `CompressMonoBitmap.cpp` | same run coding | not used by the firmware |
 | **colour image** | `CompressColorImage.cpp` (RLGR) | not implemented here | not used by the firmware |
 | **alpha image** | `CompressAlphaImage.cpp` (RLGR) | not implemented here | not used by the firmware |
@@ -97,7 +103,8 @@ supplied faces is 9 bytes, so it never occurs there.
 Two facts about `advance` that a renderer must know:
 
 * the packer stores the source's own advance (`dfCharTable` width for a `.FON`
-  glyph, the BBX width for a u8glib glyph), **not** the cropped bitmap width;
+  glyph, the BBX width for a u8glib glyph, the **DWIDTH** for a BDF glyph),
+  **not** the cropped bitmap width;
 * a *fixed-pitch* face stores per-glyph advances too, and they can differ
   (the Marlin face stores 1..6).  The face, not the glyph, decides: a
   fixed-pitch face advances by `flags & 0x3F`, a proportional face by the
@@ -237,13 +244,18 @@ floating point and no 64-bit division.
 
 The container is indexed by **character code directly**: glyph *n* of the
 stream is character `first + n`.  There is no Unicode mapping, no glyph id, no
-cmap.  For the supplied faces the range is 0x20..0xFF (224 glyphs), so ASCII
-and Latin-1 are present and everything the boot menu prints is one of them.
+cmap.  For the four supplied `.FON`/u8glib faces the range is 0x20..0xFF (224
+glyphs), so ASCII and Latin-1 are present and everything the boot menu prints
+is one of them.  The two BDF faces are packed over the **printable ASCII**
+range only (0x20..0x7E, 95 glyphs), because that is the range the menu prints;
+a code outside the range is simply not in the face.
 
-The four faces in `hw/fonts/data` are the four supplied fonts, re-packed:
+The six faces in `hw/fonts/data` are the supplied fonts, re-packed:
 
 | blob | source | cell | proportional | historical name in the author's package |
 |---|---|---|---|---|
+| `Sse42HvFontHelvB14` | `helvB14.bdf` (third-party, §10) | 21 (ascent 16, descent 5) | **yes, real DWIDTH** | none |
+| `Sse42HvFontHelvB24` | `helvB24.bdf` (third-party, §10) | 35 (ascent 28, descent 7) | **yes, real DWIDTH** | none |
 | `Sse42HvFontIso6x10` | `ISO10646-1.fon` | 6x10 | no | `isofontinc.h` / `marlin_iso_font` |
 | `Sse42HvFontIso6x10Prop` | `ISO10646-1.fon` | 6x10 | yes | `isofontpropinc.h` / `marlin_iso_font_prop` |
 | `Sse42HvFontMarlin6x9` | `marlinfont.h` (u8glib v1) | 6x9 | no | `marlinfontinc.h` / `marlin_font` |
@@ -255,14 +267,14 @@ the cell width, the proportional face by the stored per-glyph advance (real
 advances: 3 px `i`, 5 px `W`).  For the `.FON` ISO pair the flag also changes
 the glyph placement (the proportional variant left-crops the glyph), but the
 per-glyph advances remain the 6-px cell width of a fixed-pitch source, so it is
-marked `NominalAdvance` and laid out by the glyph's own width + 1.  The boot
-menu draws its title with the **Marlin proportional** face and its body with
-the **ISO proportional** face under that nominal-cell rule; the fixed-pitch ISO
-face stays in the image for the font KAT and the text-mode fallback.  The
-proportional advance is what lets a menu line, the logo and the footer share
-one screen where the old 8x16 console font could not.
+marked `NominalAdvance` and laid out by the glyph's own width + 1.  **The boot
+menu now draws its title with `Sse42HvFontHelvB24` and its body with
+`Sse42HvFontHelvB14`**: a BDF's DWIDTH is a genuine per-glyph advance (5 px `i`,
+17 px `W` in the body face at 1.0x), so `NominalAdvance` does not engage for
+either and the pen follows the stored byte.  The four ISO/Marlin faces remain
+committed and linked as the decoder's regression set and the round-trip matrix.
 
-**Are they antialiased?**  No: all four are **1-bit monochrome** (the
+**Are they antialiased?**  No: all six are **1-bit monochrome** (the
 container's bit 7 is clear).  The antialiasing in the boot menu is produced at
 render time by area-coverage blending (`Sse42HvBootGfx.c`), not carried in the
 font data.
@@ -283,6 +295,8 @@ image's placement.  Decoding it is §2.3.
 
 | | uncompressed | GfxPack | ratio |
 |---|---|---|---|
+| HelvB14 (95 ASCII glyphs) | 1,961 B | 1,718 B | 87% |
+| HelvB24 (95 ASCII glyphs) | 4,627 B | 3,288 B | 71% |
 | ISO 6x10, fixed | 2,240 B | 2,255 B | 100% (tiny glyphs: the per-glyph advance+length costs more than the RLE saves) |
 | ISO 6x10, proportional | 2,240 B | 2,255 B | 100% |
 | Marlin 6x9, fixed | 2,283 B | 2,170 B | 95% |
@@ -290,7 +304,14 @@ image's placement.  Decoding it is §2.3.
 
 The format's value here is not the ratio: it is that a 224-glyph 6x10 face
 costs 2.2 KB in the .efi instead of a 10x16 bitmap font's 4 KB, and that the
-proportional advance is carried per glyph.
+proportional advance is carried per glyph.  The two Helvetica faces are much
+larger glyphs (up to 29x32 px) yet cost 1,718 B and 3,288 B because they cover
+only the 95 printable ASCII glyphs the menu prints and the run coding handles
+1-bit text well.  Together they are **5,006 B**, against 8,850 B for the four
+legacy faces; the boot menu links all six (the font KAT is the reason), so the
+font payload in the .efi is 13,856 B.  Dropping the four legacy faces from the
+image would save 8,850 B and leave 5,006 B; that is a packaging decision, not a
+format one.
 
 ---
 
@@ -352,7 +373,84 @@ an alpha (coverage) plane.
 |---|---|
 | packer (encoder) | `hw/fonts/gfxpack/` (originally `bmp_import`) |
 | packer CLI used by the tools/CI | `hw/fonts/gfxpack/gfxpack_cli.cpp` |
+| BDF parser (encoder input) | `hw/fonts/gfxpack/ImportBDF.cpp` |
+| supplied BDF sources | `hw/fonts/gfxpack/fonts/*.bdf` |
 | decoder (one implementation) | `hw/fonts/gfxdecode/gfxdecode.c` |
 | host reference decoder + BMP writer | `hw/fonts/gfxunpack-demo/` |
 | committed blobs | `hw/fonts/data/` |
 | regenerate / verify | `tools/fonts/gfxpack.py`, `make -C hw/fonts roundtrip` |
+
+---
+
+## 10. BDF import: how a BDF maps onto the container
+
+`hw/fonts/gfxpack/ImportBDF.cpp` reads an Adobe **BDF 2.1** font - plain text,
+no FreeType, no rasteriser - and emits the *unchanged* monochrome font
+container.  Nothing in §2 was extended for it.  The CLI selects it by the
+`.bdf` suffix or with `--bdf`; the `.FON` and u8glib paths are untouched.
+
+Fields read (the rest of a BDF is ignored, including `SWIDTH`, `ATTRIBUTES`
+and the `FONT`/`SIZE` metadata):
+
+| BDF line | use |
+|---|---|
+| `STARTFONT 2.x` | format check; anything but 2.x is rejected |
+| `FONTBOUNDINGBOX w h x y` | only the width, for the generated `.h` comment |
+| `FONT_ASCENT n` | cell baseline; `ascent` in the blob header |
+| `FONT_DESCENT n` | cell bottom; `height = ascent + descent` |
+| `CHARS n` | checked against the parsed count, not trusted |
+| `ENCODING c` | character code of the glyphs that follow (`-1` = unencoded, skipped) |
+| `DWIDTH x y` | the glyph's **advance**; stored as the per-glyph byte |
+| `BBX w h xoff yoff` | bitmap box and bearings (see the mapping below) |
+| `BITMAP` + h rows | the 1-bit bitmap, left-aligned, MSB first, zero-padded to a byte |
+
+Only the printable ASCII range is packed by default (`ENCODING` 32..126, 95
+glyphs); `gfxpack`'s existing `startCode`/`endCode` arguments can narrow it, and
+every code in the requested range must exist in the file - a hole would shift
+every later character, because the container maps glyph *n* to `first + n`
+(§5).  The emitted header always sets the proportional flag: a BDF's `DWIDTH`
+is a real per-glyph advance.
+
+### 10.1 Geometry mapping
+
+`BBX w h xoff yoff` is a box relative to the pen and the **baseline**, with y
+growing upward.  The container stores a cropped bitmap plus an origin relative
+to the pen (`OffsetX`) and to the top of the cell (`OffsetY`).  With
+`Ascent` = `FONT_ASCENT`:
+
+```
+OffsetX = cropX + xoff
+OffsetY = cropY + Ascent - (yoff + h)
+Advance = DWIDTH.x
+```
+
+which is the same formula the u8glib importer uses (`ImportU8GFNT.cpp`), so the
+same decoder reads both.  The crop is §2.3's: the bounding box of the set
+pixels, with the crop counts folded into the origin.
+
+Two practical points:
+
+* **The cell covers every packed glyph.**  `Ascent` and the descent are raised
+  if a printable glyph's ink would otherwise sit outside the declared cell (a
+  face whose accents exceed its `FONT_ASCENT`).  For the supplied faces the
+  declared values are exact: 16/5 for helvB14 (cell 21) and 28/7 for helvB24
+  (cell 35).
+* **A negative left bearing is shifted, not cropped.**  The container's origin
+  fields are unsigned, and helvB14's `j` has `xoff = -1`.  The importer shifts
+  the whole face right by the most negative bearing (`min(xoff, 0)`), so every
+  glyph keeps its position relative to every other glyph and only the face's
+  left edge gains one blank pixel.  The alternative - cropping the offending
+  column - would lose real ink.  `helvB14` is the only supplied face affected
+  (`min xoff = -1`); `helvB24` has `min xoff = 0` and is not shifted.
+
+### 10.2 What the import does not do
+
+* It does not modify the glyphs: pixels, advances and bearings are the source's
+  own; only the encoding changes.
+* It does not rasterise, hint, antialias or re-scale.  The faces are 1-bit by
+  construction, and the boot menu's antialiasing happens at render time.
+* It does not invent a fixed-pitch variant of a BDF.  A BDF is proportional by
+  definition; if a fixed cell is wanted, use a `.FON`.
+
+The two faces imported this way are third-party Adobe/DEC data; their licence
+and provenance are recorded in `docs/fonts/README.md` §9 and `NOTICE` §5.

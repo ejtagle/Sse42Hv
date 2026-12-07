@@ -35,6 +35,22 @@ projects, and the licence of every piece is recorded in
 `hw/fonts/picojpeg/` is **not** the author's work: it is Rich Geldreich's
 picojpeg v1.1, public domain.
 
+## Third-party graphics assets
+
+The boot menu's body and title type are **Adobe Helvetica Bold** bitmap faces,
+supplied as BDF and re-encoded into the GfxPack container.  They are not the
+author's work and are not under this project's licences: they keep the
+**Adobe / Digital Equipment Corporation X11 Bitmap Font License** (with the
+separate Linotype-Hell trademark notice from the files).  Upstream is
+`x2go/vcxsrv` tag `1.13.1.0`, `xorg-server/fonts.src` (the X.Org bitmap font
+distribution).  The verbatim notices, the input file hashes and the statement
+of what was (and was not) changed are in `docs/fonts/README.md` §9 and
+`NOTICE` §5.
+
+Everything else under `hw/fonts/` -- the packer, the BDF parser, the decoder,
+the host reference decoder and the generated blobs as generated data -- is the
+author's first-party work.
+
 ## Project assets
 
 The project logo under `docs/logo/` is an **AI-generated image (Google

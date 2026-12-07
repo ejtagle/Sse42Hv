@@ -3,7 +3,8 @@
 #   make                     - build gfxpack (the packer) and gfxunpack-demo
 #                              (the host reference decoder)
 #   make roundtrip           - build, then run the full font round trip:
-#                              re-pack all four faces, require the blobs to be
+#                              re-pack every face (the four supplied sources and
+#                              the two BDF faces), require the blobs to be
 #                              byte-identical to the committed ones, decode
 #                              them with the firmware's decoder and require
 #                              every glyph to be pixel-identical to the source
@@ -53,6 +54,7 @@ PACKER_SRCS := \
 	gfxpack/CompressMonoBitmap.cpp \
 	gfxpack/ImportFNT.cpp \
 	gfxpack/ImportU8GFNT.cpp \
+	gfxpack/ImportBDF.cpp \
 	gfxpack/ByteStream.cpp \
 	gfxpack/MonochromeImage.cpp \
 	gfxpack/PixelArea.cpp
@@ -122,7 +124,7 @@ freetype-atlas:
 	    gfxpack/CompressFont.cpp gfxpack/CompressMonoImage.cpp \
 	    gfxpack/CompressMonoBitmap.cpp gfxpack/CompressColorImage.cpp \
 	    gfxpack/CompressAlphaImage.cpp gfxpack/ImportFNT.cpp \
-	    gfxpack/ImportU8GFNT.cpp gfxpack/ImportFreeType.cpp \
+	    gfxpack/ImportU8GFNT.cpp gfxpack/ImportBDF.cpp gfxpack/ImportFreeType.cpp \
 	    gfxpack/ImportAntialiasedFreeType.cpp gfxpack/ByteStream.cpp \
 	    gfxpack/MonochromeImage.cpp gfxpack/ColorImage.cpp \
 	    gfxpack/AlphaImage.cpp gfxpack/PixelArea.cpp gfxpack/Stream.cpp \

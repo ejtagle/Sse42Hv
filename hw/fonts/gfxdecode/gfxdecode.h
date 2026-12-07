@@ -35,13 +35,19 @@
 #endif
 
 //
-// Bound of one decoded glyph.  The supplied faces are 6x10 and 6x9 cells and
-// no glyph bounding box exceeds the cell, but the container can describe up to
-// 271x271; a caller that wants to detect "too big for this build" gets FALSE
-// from GfxFontGlyph rather than a truncated bitmap.
+// Bound of one decoded glyph.  The container can describe up to 271x271; a
+// caller that wants to detect "too big for this build" gets FALSE from
+// GfxFontGlyph rather than a truncated bitmap, so the bound is the largest
+// glyph of the faces this build actually ships.
+//
+// The boot menu's title face is helvB24 (cell 35: ascent 28, descent 7); its
+// widest printable glyph is '@' (29 px) and its tallest is 'j' (32 px).  The
+// previous value (32x24) was sized for the 6x10/6x9 ISO and Marlin faces and
+// silently rejected every helvB24 glyph taller than 24 px - which is nearly all
+// of them - so the runtime KAT and the decoder both need this bound.
 //
 #define GFX_FONT_MAX_WIDTH   32u
-#define GFX_FONT_MAX_HEIGHT  24u
+#define GFX_FONT_MAX_HEIGHT  40u
 #define GFX_FONT_MAX_BYTES   (((GFX_FONT_MAX_WIDTH + 7u) / 8u) * GFX_FONT_MAX_HEIGHT)
 
 //

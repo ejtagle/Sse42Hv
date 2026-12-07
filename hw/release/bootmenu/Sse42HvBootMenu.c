@@ -86,6 +86,14 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 #define MENU_ROWS            25
 #define MENU_TABLE_ROWS      13
 #define MENU_TEXT_ATTR       0x07
+//
+// White on blue, as a VGA attribute byte: bits 6..4 = background 1 (blue),
+// bits 3..0 = foreground 15 (white).  The graphics page draws the same hint
+// with a blue fill and white glyphs; this is the text-mode equivalent, applied
+// to the whole 80x25 row by PaintRowAttr (a VGA row has one attribute per
+// cell, so a full-width band is the clean form of "these rows are hints").
+//
+#define MENU_KEY_ATTR        0x1F
 #define MENU_TEXT_BASE       0x000B8000ULL
 
 #define MENU_COM1_BASE       0x3F8
@@ -212,6 +220,11 @@ STATIC UINT32       mAcpiRevision;
 STATIC BOOLEAN      mS3Armed;
 STATIC BOOLEAN      mSelfKnown;
 STATIC UINT64       mSelfSize;
+//
+// Set once the graphical table geometry has been written to the COM1 marker
+// stream; a rescan clears it because the labels and sizes may have changed.
+//
+STATIC BOOLEAN      mGfxTableLogged;
 STATIC UINT8        mSelfHead[512];
 
 STATIC EFI_HANDLE                       mImageHandle;
@@ -326,12 +339,16 @@ SetMessage (
   Paint one padded row into the 0xB8000 text framebuffer.  This is the
   fallback when the firmware's ConOut is unusable, and it is the same
   mechanism the driver's VGA panic path uses.
+
+  Attr is the VGA attribute byte for every cell of the row, so a caller can
+  paint a whole-row band (the key hints are white on blue, attribute 0x1F).
 **/
 STATIC
 VOID
-VgaTextOut (
+VgaTextOutAttr (
   IN UINTN        Row,
-  IN CONST CHAR8  *Text
+  IN CONST CHAR8  *Text,
+  IN UINT8        Attr
   )
 {
   CHAR16  *Cell;
@@ -349,8 +366,18 @@ VgaTextOut (
     // is blanked so a repaint can never leave a stale character there.
     //
     Cell[Column] = (CHAR16)((Column < MENU_COLS ? (UINT8)Text[Column] : ' ') |
-                            (MENU_TEXT_ATTR << 8));
+                            ((UINT16)Attr << 8));
   }
+}
+
+STATIC
+VOID
+VgaTextOut (
+  IN UINTN        Row,
+  IN CONST CHAR8  *Text
+  )
+{
+  VgaTextOutAttr (Row, Text, MENU_TEXT_ATTR);
 }
 
 STATIC
@@ -416,6 +443,50 @@ ScreenRow (
 }
 
 /**
+  Same as ScreenRow, but every cell of the row carries Attr, and ConOut is set
+  to the matching EFI_TEXT_ATTR for the write.  Used for the supported-keys
+  row(s): white on blue (VGA 0x1F), so the hints are a distinct band on the
+  80x25 screen exactly as they are a distinct chip row in graphics mode.
+**/
+STATIC
+VOID
+ScreenRowAttr (
+  IN UINTN        Row,
+  IN CONST CHAR8  *Text,
+  IN UINT8        Attr
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < MENU_COLS; Index++) {
+    mLine[Index] = (Text[Index] != '\0') ? Text[Index] : ' ';
+    mWide[Index] = (CHAR16)mLine[Index];
+  }
+
+  mLine[MENU_COLS] = '\0';
+  mWide[MENU_COLS] = L'\0';
+
+  VgaTextOutAttr (Row, mLine, Attr);
+
+  if (mConOutUsable) {
+    for (Index = 0; Index < MENU_COLS; Index++) {
+      if (mLine[Index] != ' ') {
+        mConOut->SetAttribute (
+                   mConOut,
+                   (Attr == MENU_KEY_ATTR)
+                   ? EFI_TEXT_ATTR (EFI_WHITE, EFI_BLUE)
+                   : EFI_TEXT_ATTR (EFI_LIGHTGRAY, EFI_BLACK)
+                   );
+        mConOut->SetCursorPosition (mConOut, 0, Row);
+        mConOut->OutputString (mConOut, mWide);
+        mConOut->SetAttribute (mConOut, EFI_TEXT_ATTR (EFI_LIGHTGRAY, EFI_BLACK));
+        break;
+      }
+    }
+  }
+}
+
+/**
   Paint one row.  Mostly a name, but it keeps the call sites readable: painting
   is not logging.  The machine-readable evidence is the "SSE42HV-BOOTMENU:"
   marker stream on COM1 (LogLine), which cannot be confused with the
@@ -429,6 +500,21 @@ PaintRow (
   )
 {
   ScreenRow (Row, Text);
+}
+
+/**
+  Paint one row with an explicit VGA attribute: the text-mode key hints are
+  white on blue (MENU_KEY_ATTR) instead of the console's usual grey on black.
+**/
+STATIC
+VOID
+PaintRowAttr (
+  IN UINTN        Row,
+  IN CONST CHAR8  *Text,
+  IN UINT8        Attr
+  )
+{
+  ScreenRowAttr (Row, Text, Attr);
 }
 
 STATIC
@@ -447,6 +533,25 @@ ScreenRowFormat (
   VA_END (Marker);
 
   ScreenRow (Row, Buffer);
+}
+
+STATIC
+VOID
+ScreenRowFormatAttr (
+  IN UINTN        Row,
+  IN UINT8        Attr,
+  IN CONST CHAR8  *Format,
+  ...
+  )
+{
+  CHAR8    Buffer[MENU_COLS + 1];
+  VA_LIST  Marker;
+
+  VA_START (Marker, Format);
+  AsciiVSPrint (Buffer, sizeof (Buffer), Format, Marker);
+  VA_END (Marker);
+
+  ScreenRowAttr (Row, Buffer, Attr);
 }
 
 STATIC
@@ -852,6 +957,11 @@ EnumerateEntries (
   mEntryCount   = 0;
   mSelected     = 0;
   mFirstVisible = 0;
+  //
+  // A rescan can change the labels and sizes the columns were measured from,
+  // so the next painted page logs its own geometry.
+  //
+  mGfxTableLogged = FALSE;
 
   OpenVolumes ();
   if (mVolumeCount == 0) {
@@ -1305,11 +1415,12 @@ ShowSplash (
 
 
 //
-// Graphical page scratch: thirteen rows of three columns, plus the status and
-// header lines.  Static, because the boot manager has no heap of its own and
-// the page is repainted from the same buffers.
+// Graphical page scratch: thirteen rows of four columns (index, label, size,
+// boot target), plus the status and header lines.  Static, because the boot
+// manager has no heap of its own and the page is repainted from the same
+// buffers.
 //
-STATIC CHAR8  mGfxColumn[MENU_TABLE_ROWS][3][48];
+STATIC CHAR8  mGfxColumn[MENU_TABLE_ROWS][4][72];
 STATIC CHAR8  mGfxStatus[96];
 STATIC CHAR8  mGfxMessage[96];
 STATIC CHAR8  mGfxLineHypervisor[96];
@@ -1328,6 +1439,13 @@ STATIC CHAR8  mGfxLineS3[96];
 #define GFX_MENU_ACCENT    0xE23A5Au
 #define GFX_MENU_SELECT    0x1E3A5Fu
 #define GFX_MENU_MARK      0xE8C060u
+//
+// Key hints: white text on a blue fill.  Two colours the rest of the page does
+// not use, so the supported-keys line cannot be mistaken for menu body text.
+// The text-mode fallback uses the same colours through VGA attribute 0x1F.
+//
+#define GFX_MENU_KEY_FG    0xFFFFFFu
+#define GFX_MENU_KEY_BG    0x1D4ED8u
 
 /**
   Rebuild the strings of the graphical page from the current state.  One place,
@@ -1374,6 +1492,7 @@ FormatGfxMenu (
     mGfxColumn[Row][0][0] = '\0';
     mGfxColumn[Row][1][0] = '\0';
     mGfxColumn[Row][2][0] = '\0';
+    mGfxColumn[Row][3][0] = '\0';
     if (Index >= mEntryCount) {
       continue;
     }
@@ -1382,8 +1501,9 @@ FormatGfxMenu (
                  (Index == mSelected) ? ">" : " ", (UINT32)(Index + 1));
     AsciiSPrint (mGfxColumn[Row][1], sizeof (mGfxColumn[Row][1]), "%s",
                  mEntries[Index].Volume);
-    AsciiSPrint (mGfxColumn[Row][2], sizeof (mGfxColumn[Row][2]), "%dM  %s (%s)",
-                 (UINT32)(mEntries[Index].VolumeBytes >> 20),
+    AsciiSPrint (mGfxColumn[Row][2], sizeof (mGfxColumn[Row][2]), "%dM",
+                 (UINT32)(mEntries[Index].VolumeBytes >> 20));
+    AsciiSPrint (mGfxColumn[Row][3], sizeof (mGfxColumn[Row][3]), "%s (%s)",
                  mEntries[Index].Path, mEntries[Index].What);
   }
 
@@ -1424,6 +1544,134 @@ SetMessage (
 }
 
 /**
+  Body and title scales, derived from the real mode height and the parsed cell
+  height (never a hard-coded face size).  The page and the status repaint share
+  these, so a countdown tick cannot draw at a different size than the page.
+
+  With the Helvetica cells (21 px body, 35 px title) the formula yields 0.83 at
+  1024x768 and 0.66 at 800x600; the floor only bites on a 640x480 panel.  The
+  previous floor of 1.0 existed for the 10-px ISO cell and would have rendered
+  the new body at its native 21 px, too wide for the table at 800x600.
+**/
+STATIC
+UINT32
+BootMenuBodyScale (
+  VOID
+  )
+{
+  UINT32  Height;
+  UINT32  Cell;
+  UINT32  Scale;
+
+  if (!Sse42HvBootGfxActive ()) {
+    return SSE42HV_BOOT_SCALE_ONE;
+  }
+
+  Height = Sse42HvBootGfxHeight ();
+  Cell   = Sse42HvBootGfxFaceHeight (SSE42HV_BOOT_FACE_BODY);
+  if ((Height == 0) || (Cell == 0)) {
+    return SSE42HV_BOOT_SCALE_MIN;
+  }
+
+  Scale = (UINT32)(((UINT64)Height << 16) / 44u / Cell);
+  if (Scale < SSE42HV_BOOT_SCALE_MIN) {
+    Scale = SSE42HV_BOOT_SCALE_MIN;
+  }
+  return Scale;
+}
+
+STATIC
+UINT32
+BootMenuTitleScale (
+  VOID
+  )
+{
+  UINT32  Height;
+  UINT32  Cell;
+  UINT32  Scale;
+
+  if (!Sse42HvBootGfxActive ()) {
+    return SSE42HV_BOOT_SCALE_ONE;
+  }
+
+  Height = Sse42HvBootGfxHeight ();
+  Cell   = Sse42HvBootGfxFaceHeight (SSE42HV_BOOT_FACE_TITLE);
+  if ((Height == 0) || (Cell == 0)) {
+    return SSE42HV_BOOT_SCALE_MIN;
+  }
+
+  Scale = (UINT32)(((UINT64)Height << 16) / 26u / Cell);
+  if (Scale < SSE42HV_BOOT_SCALE_MIN) {
+    Scale = SSE42HV_BOOT_SCALE_MIN;
+  }
+  return Scale;
+}
+
+/**
+  Copy Text into Out, shortened with a trailing "..." only when it does not fit
+  MaxWidth.  Returns the width of what was written (0 when even "..." does not
+  fit).  This is the last resort for a pathologically long label; the normal
+  layout sizes the columns so that every realistic label fits untouched.
+**/
+STATIC
+UINT32
+BootMenuFitText (
+  IN  UINTN        Face,
+  IN  UINT32       Scale,
+  IN  CONST CHAR8  *Text,
+  IN  UINT32       MaxWidth,
+  OUT CHAR8        *Out,
+  IN  UINTN        OutSize
+  )
+{
+  UINTN   Length;
+  UINTN   Keep;
+  UINTN   Index;
+  UINT32  Width;
+
+  if ((Out == NULL) || (OutSize < 2u) || (Text == NULL)) {
+    return 0;
+  }
+
+  Length = 0;
+  while ((Text[Length] != '\0') && ((Length + 1u) < OutSize)) {
+    Out[Length] = Text[Length];
+    Length++;
+  }
+  Out[Length] = '\0';
+
+  Width = Sse42HvBootGfxTextWidth (Face, Scale, Out);
+  if (Width <= MaxWidth) {
+    return Width;
+  }
+
+  //
+  // Drop one character at a time and re-measure with "..." appended.  The
+  // strings here are at most a couple of dozen characters, so the quadratic
+  // scan costs nothing at boot.
+  //
+  for (Keep = Length; Keep > 0; Keep--) {
+    if ((Keep + 4u) > OutSize) {
+      continue;
+    }
+    for (Index = 0; Index < Keep; Index++) {
+      Out[Index] = Text[Index];
+    }
+    Out[Keep]      = '.';
+    Out[Keep + 1u] = '.';
+    Out[Keep + 2u] = '.';
+    Out[Keep + 3u] = '\0';
+    Width = Sse42HvBootGfxTextWidth (Face, Scale, Out);
+    if (Width <= MaxWidth) {
+      return Width;
+    }
+  }
+
+  Out[0] = '\0';
+  return 0;
+}
+
+/**
   Paint the one-screen graphics page: logo, identity, the menu list, the
   status and the copyright + Ko-fi footer, all visible together.
 
@@ -1454,7 +1702,6 @@ PaintGfxMenu (
   UINTN       Row;
   UINTN       Index;
   CHAR8       VersionLine[96];
-  CHAR8       KeysLine[96];
   CHAR8       Footer[96];
   UINT32      X;
 
@@ -1470,22 +1717,11 @@ PaintGfxMenu (
   }
 
   //
-  // Body: about 1/44 of the screen height per line (17 px at 768, 13.6 at 600).
-  // Title: about 1/26 (29 px at 768, 23 at 600).  Both are fractional scales:
-  // the antialiasing is what makes them look right.  The divisors are the real
-  // cell heights of the parsed faces (ISO body 10, Marlin title 9), so the
-  // sizes do not depend on a hard-coded face.
+  // Body/title scales come from the shared helpers (mode height and the parsed
+  // cell height), so the status repaint uses exactly the same numbers.
   //
-  BodyScale  = (UINT32)(((UINT64)Height << 16) / 44u /
-                        Sse42HvBootGfxFaceHeight (SSE42HV_BOOT_FACE_BODY));
-  TitleScale = (UINT32)(((UINT64)Height << 16) / 26u /
-                        Sse42HvBootGfxFaceHeight (SSE42HV_BOOT_FACE_TITLE));
-  if (BodyScale < 0x10000u) {
-    BodyScale = 0x10000u;
-  }
-  if (TitleScale < 0x10000u) {
-    TitleScale = 0x10000u;
-  }
+  BodyScale  = BootMenuBodyScale ();
+  TitleScale = BootMenuTitleScale ();
 
   BodyLine  = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, BodyScale);
   TitleLine = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_TITLE, TitleScale);
@@ -1570,11 +1806,74 @@ PaintGfxMenu (
                                   FooterY - 2u * BodyLine - 6u, mGfxMessage, GFX_MENU_ACCENT);
   }
 
-  AsciiSPrint (KeysLine, sizeof (KeysLine),
-               "Up/Down select   Enter boot   S support   R rescan");
-  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX,
-                                FooterY - 2u * BodyLine - 6u - ((mGfxMessage[0] != '\0') ? BodyLine : 0u),
-                                KeysLine, GFX_MENU_DIM);
+  //
+  // Supported keys, as styled runs: white text on a blue fill, one chip per
+  // key, so the line is visually distinct from the menu body.  Each run owns
+  // its foreground/background pair (Sse42HvBootGfxDrawTextRun); there is no
+  // global text colour here.  The row is laid out from the measured widths and
+  // is placed one PadY above the old baseline so the fill cannot touch the
+  // status line below it.
+  //
+  {
+    STATIC CONST CHAR8 * CONST  Keys[4] = {
+      "Up/Down (+/-)",
+      "Enter boot",
+      "S support",
+      "R/Esc rescan"
+    };
+    UINT32  KeyPadX;
+    UINT32  KeyPadY;
+    UINT32  KeyGap;
+    UINT32  KeyY;
+    UINT32  ChipX;
+    UINT32  RowWidth;
+    UINTN   Key;
+
+    KeyPadX = BodyLine / 4u;
+    if (KeyPadX < 3u) {
+      KeyPadX = 3u;
+    }
+    KeyPadY = BodyLine / 8u;
+    if (KeyPadY < 2u) {
+      KeyPadY = 2u;
+    }
+    KeyGap = BodyLine / 2u;
+    if (KeyGap < 6u) {
+      KeyGap = 6u;
+    }
+
+    KeyY = FooterY - 2u * BodyLine - 6u - KeyPadY;
+    if (mGfxMessage[0] != '\0') {
+      KeyY -= BodyLine;
+    }
+
+    ChipX    = TextX;
+    RowWidth = 0;
+    for (Key = 0; Key < ARRAY_SIZE (Keys); Key++) {
+      UINT32  RunWidth;
+      UINT32  RunX;
+
+      RunX     = ChipX + KeyPadX;
+      RunWidth = Sse42HvBootGfxDrawTextRun (
+                   SSE42HV_BOOT_FACE_BODY, BodyScale,
+                   RunX, KeyY, Keys[Key],
+                   GFX_MENU_KEY_FG, TRUE, GFX_MENU_KEY_BG, KeyPadX, KeyPadY
+                   );
+      ChipX    = RunX + RunWidth + KeyPadX + KeyGap;
+      RowWidth = (RunX + RunWidth + KeyPadX) - TextX;
+    }
+
+    //
+    // Measured proof for the capture: the chip row must stay inside the text
+    // column, and it does so at both modes because the widths come from the
+    // same renderer the page uses.
+    //
+    LogLine (
+      "SSE42HV-BOOTMENU: key hints chips=%d row=%d px of %d px at body scale %d/65536, white 0x%06x on blue 0x%06x",
+      (UINT32)ARRAY_SIZE (Keys), RowWidth, TextW, BodyScale,
+      (UINT32)GFX_MENU_KEY_FG, (UINT32)GFX_MENU_KEY_BG
+      );
+  }
 
   //
   // The table: `#`, volume, size + boot target.  Only the rows that fit between
@@ -1598,31 +1897,198 @@ PaintGfxMenu (
     }
   }
 
+  //
+  // The table: index, volume label, size, boot target.  Every column position
+  // is MEASURED with Sse42HvBootGfxTextWidth() from the strings this page will
+  // draw, never a fixed fraction of the panel.
+  //
+  // What the old layout did (and the captures showed): the label was drawn at
+  // X + (BodyLine + 6) and the size + target at X + TextW/5.  At 1024x768 the
+  // label column was 110 px for a 154 px "PAYLOAD hd2p1", and the "> 1" of the
+  // index column is 26 px wide against a 24 px offset - so the index painted
+  // over the label's first character and the label's tail was overwritten by
+  // the size.  Measuring the four columns makes both impossible: each column
+  // starts after the previous one's widest string plus a gap.
+  //
   X = TextX;
-  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, X, Y,
-                                "#  volume", GFX_MENU_DIM);
-  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
-                                X + (TextW / 5u), Y, "size    boot target", GFX_MENU_DIM);
-  Y += BodyLine + 2u;
+  {
+    UINT32  HashWidth;
+    UINT32  LabelWidth;
+    UINT32  SizeWidth;
+    UINT32  TargetWidth;
+    UINT32  Gap;
+    UINT32  VolX;
+    UINT32  SizeX;
+    UINT32  TargetX;
+    UINT32  TargetMax;
+    UINT32  LabelMax;
+    UINT32  MinTarget;
+    UINT32  CellWidth;
+    CHAR8   Cell[72];
 
-  for (Row = 0; Row < Rows; Row++) {
-    Index = mFirstVisible + Row;
-    if (Index >= mEntryCount) {
-      break;
+    Gap = BodyLine / 2u;
+    if (Gap < 6u) {
+      Gap = 6u;
     }
 
-    if (Index == mSelected) {
-      Sse42HvBootGfxFill (TextX - 4u, Y - 1u, TextW + 8u, RowLine + 1u, GFX_MENU_SELECT);
+    HashWidth   = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale, "> 32");
+    LabelWidth  = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale, "volume");
+    SizeWidth   = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale, "size");
+    TargetWidth = 0;
+
+    for (Row = 0; (Row < Rows) && (Row < MENU_TABLE_ROWS); Row++) {
+      if (mGfxColumn[Row][1][0] == '\0') {
+        continue;
+      }
+      CellWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                           mGfxColumn[Row][0]);
+      if (CellWidth > HashWidth) {
+        HashWidth = CellWidth;
+      }
+      CellWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                           mGfxColumn[Row][1]);
+      if (CellWidth > LabelWidth) {
+        LabelWidth = CellWidth;
+      }
+      CellWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                           mGfxColumn[Row][2]);
+      if (CellWidth > SizeWidth) {
+        SizeWidth = CellWidth;
+      }
+      CellWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                           mGfxColumn[Row][3]);
+      if (CellWidth > TargetWidth) {
+        TargetWidth = CellWidth;
+      }
     }
+
+    VolX    = X + HashWidth + Gap;
+    SizeX   = VolX + LabelWidth + Gap;
+    TargetX = SizeX + SizeWidth + Gap;
+
+    //
+    // The boot target is the one column that can be elided without losing the
+    // entry's identity.  It keeps at least a quarter of the text column; if
+    // the measured label column would push it further right, the label column
+    // gives way (and only then is a label shortened with "...").
+    //
+    MinTarget = TextW / 4u;
+    if (TargetX + MinTarget > X + TextW) {
+      UINT32  Over;
+
+      Over       = TargetX + MinTarget - (X + TextW);
+      LabelWidth = (Over < LabelWidth) ? (LabelWidth - Over) : 0;
+      SizeX      = VolX + LabelWidth + Gap;
+      TargetX    = SizeX + SizeWidth + Gap;
+    }
+
+    LabelMax  = (SizeX > Gap + VolX) ? (SizeX - Gap - VolX) : 0;
+    TargetMax = (X + TextW > TargetX) ? ((X + TextW) - TargetX) : 0;
 
     (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, X, Y,
-                                  mGfxColumn[Row][0],
-                                  (Index == mSelected) ? GFX_MENU_MARK : GFX_MENU_TEXT);
-    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
-                                  X + (BodyLine + 6u), Y, mGfxColumn[Row][1], GFX_MENU_TEXT);
-    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
-                                  X + (TextW / 5u), Y, mGfxColumn[Row][2], GFX_MENU_TEXT);
-    Y += RowLine;
+                                  "#", GFX_MENU_DIM);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, VolX, Y,
+                                  "volume", GFX_MENU_DIM);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, SizeX, Y,
+                                  "size", GFX_MENU_DIM);
+    if (BootMenuFitText (SSE42HV_BOOT_FACE_BODY, BodyScale, "boot target",
+                         TargetMax, Cell, sizeof (Cell)) != 0) {
+      (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TargetX, Y,
+                                    Cell, GFX_MENU_DIM);
+    }
+    Y += BodyLine + 2u;
+
+    for (Row = 0; Row < Rows; Row++) {
+      Index = mFirstVisible + Row;
+      if (Index >= mEntryCount) {
+        break;
+      }
+
+      if (Index == mSelected) {
+        Sse42HvBootGfxFill (TextX - 4u, Y - 1u, TextW + 8u, RowLine + 1u, GFX_MENU_SELECT);
+      }
+
+      (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, X, Y,
+                                    mGfxColumn[Row][0],
+                                    (Index == mSelected) ? GFX_MENU_MARK : GFX_MENU_TEXT);
+
+      (VOID)BootMenuFitText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                             mGfxColumn[Row][1], LabelMax, Cell, sizeof (Cell));
+      (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, VolX, Y,
+                                    Cell, GFX_MENU_TEXT);
+
+      (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, SizeX, Y,
+                                    mGfxColumn[Row][2], GFX_MENU_TEXT);
+
+      if (TargetMax != 0) {
+        (VOID)BootMenuFitText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                               mGfxColumn[Row][3], TargetMax, Cell, sizeof (Cell));
+        if (Cell[0] != '\0') {
+          (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                        TargetX, Y, Cell, GFX_MENU_TEXT);
+        }
+      }
+
+      Y += RowLine;
+    }
+
+    //
+    // The measured geometry, once per boot with entries on the page: this is
+    // the evidence that every column starts after the previous one and that
+    // the label/hdNpM/size fit, at the mode the capture was taken in, with the
+    // widths the firmware's own renderer produced.  The second line tests the
+    // longest realistic labels against the whole row: hash + label + size +
+    // target + gaps.  (The page is painted once before the media enumeration,
+    // with an empty table; logging that geometry would measure nothing, so the
+    // log waits for the first paint that has rows.)
+    //
+    if (!mGfxTableLogged && (mEntryCount != 0)) {
+      UINT32  Required;
+      UINT32  AllFit;
+
+      mGfxTableLogged = TRUE;
+
+      LogLine (
+        "SSE42HV-BOOTMENU: table geometry mode=%dx%d body=%d/65536 x=%d textW=%d hash=%d volX=%d labelMax=%d sizeX=%d sizeMax=%d targetX=%d targetMax=%d targetMaxWidth=%d",
+        (UINT32)Sse42HvBootGfxWidth (), (UINT32)Sse42HvBootGfxHeight (),
+        BodyScale, X, TextW, HashWidth, VolX, LabelMax, SizeX, SizeWidth,
+        TargetX, TargetMax, TargetWidth
+        );
+
+      Required = HashWidth + Gap;
+      {
+        STATIC CONST CHAR8 * CONST  Labels[5] = {
+          "PAYLOAD hd2p1",
+          "LINPAY hd0p1",
+          "CLOVER hd0p1",
+          "WINPE hd0p1",
+          "MYVOLUME1 hd0p1"
+        };
+        UINTN  Label;
+
+        AllFit = 1;
+        for (Label = 0; Label < ARRAY_SIZE (Labels); Label++) {
+          UINT32  Width;
+          UINT32  Row;
+
+          Width  = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                            Labels[Label]);
+          Row    = Required + Width + Gap + SizeWidth + Gap + TargetWidth;
+          if (Row > TextW) {
+            AllFit = 0;
+          }
+          LogLine (
+            "SSE42HV-BOOTMENU: table label '%a' width=%d rowWidth=%d of %d px %a",
+            Labels[Label], Width, Row, TextW, (Row <= TextW) ? "fits" : "OVERFLOW"
+            );
+        }
+      }
+
+      LogLine (
+        "SSE42HV-BOOTMENU: table columns hash@%d label@%d size@%d target@%d, label/size/target all fit=%d",
+        X, VolX, SizeX, TargetX, AllFit
+        );
+    }
   }
 
   Sse42HvBootGfxPresent ();
@@ -1664,12 +2130,8 @@ PaintGfxStatus (
     Margin = 12u;
   }
 
-  BodyScale = (UINT32)(((UINT64)Height << 16) / 44u /
-                       Sse42HvBootGfxFaceHeight (SSE42HV_BOOT_FACE_BODY));
-  if (BodyScale < 0x10000u) {
-    BodyScale = 0x10000u;
-  }
-  BodyLine = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, BodyScale);
+  BodyScale = BootMenuBodyScale ();
+  BodyLine  = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, BodyScale);
 
   FormatGfxMenu ();
 
@@ -1753,7 +2215,16 @@ PaintMenu (
       );
   }
 
-  PaintRow (ROW_KEYS, "  Up/Down (or +/-) select   Enter boot   S support   R rescan");
+  //
+  // Supported keys, white on blue: the same styled-run colours the graphics
+  // page uses, carried here by the VGA attribute byte (a text row has one
+  // attribute per cell, so the whole row is the band).
+  //
+  PaintRowAttr (
+    ROW_KEYS,
+    "  Up/Down (or +/-) select   Enter boot   S support   R/Esc rescan",
+    MENU_KEY_ATTR
+    );
   PaintStatusRow ();
   PaintRow (ROW_MESSAGE, "");
   //
@@ -1955,14 +2426,16 @@ ShowSupport (
     }
 
     if (Page + 1 < Pages) {
-      ScreenRowFormat (
+      ScreenRowFormatAttr (
         ROW_SPARE,
+        MENU_KEY_ATTR,
         "  Page %d of %d - any key: next page - Esc: menu",
         (UINT32)(Page + 1), (UINT32)Pages
         );
     } else {
-      ScreenRowFormat (
+      ScreenRowFormatAttr (
         ROW_SPARE,
+        MENU_KEY_ATTR,
         "  Page %d of %d - any key: back to menu",
         (UINT32)(Page + 1), (UINT32)Pages
         );
@@ -2231,7 +2704,7 @@ UefiMain (
     CpuDeadLoop ();
   }
 
-  LogLine ("SSE42HV-BOOTMENU: font KAT passed - 4 faces, 896 glyphs decoded");
+  LogLine ("SSE42HV-BOOTMENU: font KAT passed - 6 faces, 1086 glyphs decoded");
 
   //
   // 0b. Layout self-test.  The font KAT proves the blobs decode to the

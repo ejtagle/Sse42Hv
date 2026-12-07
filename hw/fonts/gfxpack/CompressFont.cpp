@@ -6,8 +6,32 @@
 #include "CompressFont.h"
 #include "ImportFNT.h"
 #include "ImportU8GFNT.h"
+#include "ImportBDF.h"
 #include "ImportFreeType.h"
 #include "ImportAntialiasedFreeType.h"
+
+/**
+  Case-insensitive suffix test, so a source's extension decides the importer the
+  same way on Windows and on Linux.
+**/
+static bool hasSuffix(const char* file, const char* suffix)
+{
+	const size_t fileLength = strlen(file);
+	const size_t suffixLength = strlen(suffix);
+	if (fileLength < suffixLength) {
+		return false;
+	}
+	for (size_t index = 0; index < suffixLength; index++) {
+		char a = file[fileLength - suffixLength + index];
+		char b = suffix[index];
+		if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+		if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+		if (a != b) {
+			return false;
+		}
+	}
+	return true;
+}
 
 static void dumpFontToInclude(PixelScanOrder order, const char* incfile, const char* symbol, const Point& sz, int used,
                               bool asProportional,
@@ -30,18 +54,29 @@ void CompressFont(PixelScanOrder order, const char* file, const char* outfile, c
                   int startCode,
                   int endCode,
                   int pointSize,
-				  bool antialias)
+				  bool antialias,
+				  const char* sourceKind)
 {
-	const int l = strlen(file);
-	if (l > 1 && strcmp(&file[l - 2], ".h") == 0) {
+	//
+	// Which importer runs: an explicit sourceKind wins, otherwise the suffix
+	// selects it (.bdf, .h, .ttf/.woff/.woff2, anything else = Windows .FON).
+	// The BDF path is a plain-text parser - no FreeType - and always emits a
+	// proportional face, because a BDF's DWIDTH is a real per-glyph advance.
+	//
+	if ((sourceKind != NULL && hasSuffix(sourceKind, "bdf")) || hasSuffix(file, ".bdf")) {
+		int used = 0;
+		Point sz;
+		const auto r = importBDF(order, file, sz, used, startCode, endCode);
+		dumpFontToInclude(order, outfile, symbol, sz, used, true, r);
+		return;
+	}
+
+	if (hasSuffix(file, ".h")) {
 		int used = 0;
 		Point sz;
 		const auto r = importU8GFNT(order, file, asProportional, sz, used, startCode, endCode);
 		dumpFontToInclude(order, outfile, symbol, sz, used, asProportional, r);
-	} else if ((l > 3 && strcmp(&file[l - 4], ".ttf") == 0) ||
-		(l > 4 && strcmp(&file[l - 5], ".woff") == 0) ||
-		(l > 5 && strcmp(&file[l - 6], ".woff2") == 0)
-	) {
+	} else if (hasSuffix(file, ".ttf") || hasSuffix(file, ".woff") || hasSuffix(file, ".woff2")) {
 		if (antialias) {
 			int used = 0;
 			Point sz;

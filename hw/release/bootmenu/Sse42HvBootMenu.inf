@@ -42,9 +42,17 @@
   gfxdecode.c
   gfxdecode.h
   #
-  # The four committed GfxPack faces (hw/fonts/data).  Proprietary packer,
-  # BSD-2-Clause-Patent output; see docs/fonts/README.md.
+  # The committed GfxPack faces (hw/fonts/data).  The two Helvetica faces are
+  # what this menu draws with; the four ISO/Marlin faces stay linked as the
+  # decoder's regression set (the runtime font KAT hashes all six).  The
+  # Helvetica bitmaps are third-party Adobe/DEC X11 data - see NOTICE and
+  # docs/fonts/README.md section 9.  The generated blobs themselves are
+  # BSD-2-Clause-Patent like the packer that emits them.
   #
+  Sse42HvFontHelvB14.c
+  Sse42HvFontHelvB14.h
+  Sse42HvFontHelvB24.c
+  Sse42HvFontHelvB24.h
   Sse42HvFontIso6x10.c
   Sse42HvFontIso6x10.h
   Sse42HvFontIso6x10Prop.c

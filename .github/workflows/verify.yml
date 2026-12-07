@@ -192,11 +192,12 @@ jobs:
   # ---------------------------------------------------------------------------
   # The GfxPack round trip.  Fast (seconds), no emulator, no EDK II: it builds
   # the author's packer and the host reference decoder with the system gcc,
-  # re-packs the four supplied faces and requires the blobs to be
-  # byte-identical to the committed ones and every decoded glyph to be
-  # pixel-identical to the source font.  The decoder it links is the same
-  # source the boot menu links (hw/fonts/gfxdecode/gfxdecode.c), so a decoder
-  # regression fails here, before any firmware build.
+  # re-packs the six supplied faces (four .FON/u8glib sources and the two BDF
+  # Helvetica faces) and requires the blobs to be byte-identical to the
+  # committed ones and every decoded glyph to be pixel-identical to the source
+  # font.  The decoder it links is the same source the boot menu links
+  # (hw/fonts/gfxdecode/gfxdecode.c), so a decoder regression fails here,
+  # before any firmware build.
   # ---------------------------------------------------------------------------
   tools:
     name: gfxpack round trip, font layout and logo aspect
@@ -234,7 +235,7 @@ jobs:
       - name: Build the host tools (make)
         run: make -C hw/fonts all
 
-      - name: Round trip - four fonts, blob-exact and pixel-exact
+      - name: Round trip - six fonts, blob-exact and pixel-exact
         run: make -C hw/fonts roundtrip
 
       #
@@ -261,12 +262,12 @@ jobs:
           {
             echo "### gfxpack round trip, font layout and logo aspect"
             echo ""
-            echo "- gfxpack (the author's encoder) builds with gcc and no FreeType."
+            echo "- gfxpack (the author's encoder, including its BDF parser) builds with gcc and no FreeType."
             echo "- gfxdecode.c builds freestanding with -Wall -Wextra -Werror."
-            echo "- Re-packing each of the four supplied faces produces a blob byte-identical to the committed one."
-            echo "- Decoding it with the firmware's decoder reproduces every glyph (advance, box, origin, pixels) of the source font."
+            echo "- Re-packing each of the six supplied faces produces a blob byte-identical to the committed one."
+            echo "- Decoding it with the firmware's decoder reproduces every glyph (advance, box, origin, pixels) of the source font, BDF faces included."
             echo "- The committed logo JPEG is square AND its thresholded emblem is circular (|width-height| <= 2 px)."
-            echo "- The boot menu's body face gives width(\"iiii\") < width(\"WWWW\") by at least 25% at 1.0x, 1024x768 and 800x600."
+            echo "- The boot menu's HelvB14 body face gives width(\"iiii\") < width(\"WWWW\") by at least 25% at 1.0x, 1024x768 and 800x600 (20 vs 68 px at 1.0x)."
             echo ""
             echo "Not exercised: the colour and alpha containers (no C decoder in this tree, unused by the firmware),"
             echo "the antialiased font container (rejected by design) and the FreeType importers (opt-in, see docs/fonts/README.md)."

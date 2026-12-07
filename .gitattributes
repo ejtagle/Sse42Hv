@@ -1,0 +1,10 @@
+# Git attributes for the Sse42Hv repository.
+#
+# The two supplied BDF faces are upstream text and are committed byte-for-byte
+# as received: their licence record in docs/fonts/README.md section 9 quotes the
+# files' own sha256, so normalising them would break that identification.  BDF
+# headers legitimately end a comment with a space ("COMMENT " with an empty
+# comment), which git's whitespace gate would otherwise report as trailing
+# whitespace.  Disable only that check for these two paths; every other file is
+# still gated.
+hw/fonts/gfxpack/fonts/*.bdf whitespace=-trailing-space

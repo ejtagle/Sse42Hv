@@ -12,12 +12,17 @@ Sse42HvBootGfxTextWidth), and requires:
 
 for the face the boot menu actually selects as its body face.
 
-The ISO body face is the interesting case: its source .FON is fixed-pitch, so
-every one of its stored advance bytes is the nominal 6-px cell.  The old
-consumer used that byte and got 24 px for both strings - uniform spacing, the
-reported defect.  GfxFontAdvancePixels() detects that face (all advances equal)
-and advances by the glyph's own bitmap width + 1, which gives 8 vs 24 px at
-1.0x.  The negative control below measures the old rule explicitly.
+The body face is the HelvB14 BDF import.  A BDF carries a real per-glyph
+DWIDTH, so its stored advances differ where the design does ('i' 5 px, 'W' 17
+px at 1.0x) and the decoder's NominalAdvance fallback must NOT engage; the
+measured widths are 20 vs 68 px at 1.0x.
+
+The negative control stays on the legacy ISO 6x10 face that was body text
+before this round: its source .FON is fixed-pitch, so every stored advance is
+the nominal 6-px cell.  The new pitch rule recovers 8 vs 24 px from it, and the
+old store-the-byte rule gives 24 vs 24 - the uniform spacing the earlier
+capture showed.  That keeps both paths covered even though the menu no longer
+draws with that face.
 
 It also guards the consumer source: both Sse42HvBootGfxTextWidth() and
 Sse42HvBootGfxDrawText() must advance through GfxFontAdvancePixels(), so a
@@ -106,9 +111,11 @@ def text_width(font, text, scale16, rule=advance_pixels):
     return width
 
 
-def menu_body_scale(screen_height, cell_height):
-    """Mirror of PaintGfxMenu()'s body scale, which uses the cell height."""
-    return (screen_height << 16) // 44 // cell_height
+def menu_scale(screen_height, cell_height, divisor):
+    """Mirror of BootMenuBodyScale()/BootMenuTitleScale(): height/divisor/cell,
+    floored at SSE42HV_BOOT_SCALE_MIN (0x9999 = 0.6)."""
+    scale = (screen_height << 16) // divisor // cell_height
+    return max(scale, 0x9999)
 
 
 def face_symbol_from_source(which):
@@ -140,6 +147,13 @@ def function_body(source, name):
     return None
 
 
+def face_by_id(gfxpack, face_id):
+    face = next((f for f in gfxpack.FACES if f["id"] == face_id), None)
+    if face is None:
+        sys.exit("test_layout.py: %s is not a committed face" % face_id)
+    return face
+
+
 def main():
     gfxpack = load_gfxpack()
 
@@ -151,14 +165,18 @@ def main():
     if face is None:
         sys.exit("test_layout.py: %s is not a committed face" % symbol)
     font = load_face(gfxpack, face["header"])
-    print("body face: %s (%s, %dx%d, proportional=%s, nominal-advance=%s)"
-          % (face["id"], face["header"], 6, font["height"],
+    print("body face: %s (%s, cell %d px, ascent %d, proportional=%s, "
+          "nominal-advance=%s)"
+          % (face["id"], face["header"], font["height"], font["ascent"],
              font["proportional"], font["nominal"]))
+    check(face["id"] == "HelvB14", "the body face is the HelvB14 BDF import")
     check(font["proportional"], "body face is tagged proportional")
+    check(not font["nominal"],
+          "the BDF body face is NOT a nominal-cell face (its DWIDTHs vary, so "
+          "the fallback must not engage)")
 
     #
-    # 2. The pitch rule must produce more than one effective advance, even
-    #    when every stored advance is the same nominal cell.
+    # 2. The pitch rule must produce more than one effective advance.
     #
     stored = sorted(set(glyph["advance"] for code, glyph in font["glyphs"].items()
                         if 0x20 <= code < 0x7F))
@@ -170,15 +188,25 @@ def main():
     check(len(effective) >= 2,
           "the pitch rule produces more than one advance (%d distinct)"
           % len(effective))
-    if font["nominal"]:
-        check(len(stored) == 1,
-              "the ISO body stores one nominal cell (%d) and the rule recovers "
-              "the glyph widths" % stored[0])
+    check(len(stored) >= 2,
+          "the BDF body stores real per-glyph DWIDTHs (%d distinct)" % len(stored))
+
+    body_i = font["glyphs"].get(0x69)
+    body_w = font["glyphs"].get(0x57)
+    check(body_i is not None and body_w is not None,
+          "the body face contains 'i' and 'W'")
+    if body_i and body_w:
+        i_advance = advance_pixels(font, body_i)
+        w_advance = advance_pixels(font, body_w)
+        print("body advances at 1.0x:   'i'=%d px  'W'=%d px  (stored %d / %d)"
+              % (i_advance, w_advance, body_i["advance"], body_w["advance"]))
+        check(i_advance == 5 and w_advance == 17,
+              "measured advances are 'i'=5 px and 'W'=17 px at 1.0x")
+        check(i_advance * 3 <= w_advance,
+              "the wide glyph is at least 3x the narrow one")
 
     #
-    # 2b. Word spaces must keep a real width.  Width + 1 on a blank glyph is
-    #     2 px and collapses the gaps between words; the captured defect showed
-    #     "software-emulatedSSE4.2" with no space at all.
+    # 2b. Word spaces must keep a real width.
     #
     body_space = font["glyphs"].get(0x20)
     body_space_advance = advance_pixels(font, body_space) if body_space else 0
@@ -193,6 +221,7 @@ def main():
     title_symbol = face_symbol_from_source("mTitleFace")
     title = next(f for f in gfxpack.FACES if f["symbol"] == title_symbol)
     title_font = load_face(gfxpack, title["header"])
+    check(title["id"] == "HelvB24", "the title face is the HelvB24 BDF import")
     title_space = title_font["glyphs"].get(0x20)
     title_space_advance = (advance_pixels(title_font, title_space)
                            if title_space else 0)
@@ -204,12 +233,13 @@ def main():
 
     #
     # 3. The required measurement: "iiii" vs "WWWW", at 1.0x and at the real
-    #    1024x768 / 800x600 menu body scales.
+    #    1024x768 / 800x600 menu body scales (the scale the firmware derives
+    #    from the mode height and the parsed cell height, floor 0.6).
     #
     scales = [
         ("1.0x", 0x10000),
-        ("1024x768 menu", menu_body_scale(768, font["height"])),
-        ("800x600 menu", menu_body_scale(600, font["height"])),
+        ("1024x768 menu", menu_scale(768, font["height"], 44)),
+        ("800x600 menu", menu_scale(600, font["height"], 44)),
     ]
     for label, scale16 in scales:
         narrow = text_width(font, "iiii", scale16)
@@ -243,16 +273,26 @@ def main():
           "gfxdecode.h documents the nominal-advance case")
 
     #
-    # 5. Negative control: the pre-fix rule.  On the same ISO body face it
-    #    advances by the stored 6-px cell for every glyph and gives 24 vs 24 -
-    #    exactly the uniform spacing the reported capture showed.
+    # 5. Negative control on the legacy ISO face: the pre-fix rule advances by
+    #    the stored 6-px cell for every glyph and gives 24 vs 24 - exactly the
+    #    uniform spacing the earlier capture showed.  The current rule recovers
+    #    8 vs 24 from the same bytes, so the nominal-cell path stays covered.
     #
-    old_narrow = text_width(font, "iiii", 0x10000, stored_advance_pixels)
-    old_wide = text_width(font, "WWWW", 0x10000, stored_advance_pixels)
+    iso = load_face(gfxpack, face_by_id(gfxpack, "ISO6x10Prop")["header"])
+    check(iso["nominal"], "the legacy ISO face is classified NominalAdvance")
+    old_narrow = text_width(iso, "iiii", 0x10000, stored_advance_pixels)
+    old_wide = text_width(iso, "WWWW", 0x10000, stored_advance_pixels)
+    new_narrow = text_width(iso, "iiii", 0x10000)
+    new_wide = text_width(iso, "WWWW", 0x10000)
     print("negative control: store-the-byte rule iiii=%d px WWWW=%d px"
           % (old_narrow, old_wide))
+    print("nominal-cell rule on the same ISO face: iiii=%d px WWWW=%d px"
+          % (new_narrow, new_wide))
     check(old_narrow == old_wide,
-          "the pre-fix rule is uniform (24 vs 24) and would fail this test")
+          "the pre-fix rule is uniform (%d vs %d) and would fail this test"
+          % (old_narrow, old_wide))
+    check(new_narrow < new_wide,
+          "the nominal-cell rule still lays the ISO face out proportionally")
 
     print()
     if FAILURES:

@@ -39,11 +39,17 @@ import sys
 import tempfile
 
 # ---------------------------------------------------------------------------
-# The four supplied faces: source file -> (header, C symbol, proportional)
+# The supplied faces: source file -> (header, C symbol, proportional)
 #
 # The historical source names are kept in "source" so a reader can trace the
 # blob back to the author's original package (fonts/isofontpropinc.h etc. were
 # the generated outputs there; here the generated headers are hw/fonts/data).
+#
+# The last two are THIRD-PARTY: Adobe/DEC X11 bitmap faces supplied as BDF
+# (helvB14/helvB24, from x2go/vcxsrv 1.13.1.0, xorg-server/fonts.src).  They are
+# packed by the same encoder through the BDF parser; the blob is a
+# re-encoding of the same glyph bitmaps, not a modified font.  See
+# docs/fonts/README.md section 9 and NOTICE for the exact licence text.
 # ---------------------------------------------------------------------------
 FACES = [
     {
@@ -86,7 +92,53 @@ FACES = [
         "history": "marlinfontpropinc.h / marlin_font_prop",
         "description": "Marlin 6x9 proportional (title / headings)",
     },
+    {
+        "id": "HelvB14",
+        "header": "Sse42HvFontHelvB14.h",
+        "symbol": "mSse42HvFontHelvB14",
+        "source": "helvB14.bdf",
+        "kind": "bdf",
+        "proportional": True,
+        "history": "none - Adobe Helvetica Bold, third-party X11 bitmap face",
+        "description": "Helvetica Bold 14 BDF (helvB14.bdf) - the boot menu's body face",
+    },
+    {
+        "id": "HelvB24",
+        "header": "Sse42HvFontHelvB24.h",
+        "symbol": "mSse42HvFontHelvB24",
+        "source": "helvB24.bdf",
+        "kind": "bdf",
+        "proportional": True,
+        "history": "none - Adobe Helvetica Bold, third-party X11 bitmap face",
+        "description": "Helvetica Bold 24 BDF (helvB24.bdf) - the boot menu's title face",
+    },
 ]
+
+#
+# Faces whose glyph data is not the author's: the generated header carries the
+# upstream notice so the blob cannot be mistaken for BSD-licensed data.
+#
+THIRD_PARTY = {
+    "HelvB14": "Adobe Helvetica Bold 14 BDF (helvB14.bdf)",
+    "HelvB24": "Adobe Helvetica Bold 24 BDF (helvB24.bdf)",
+}
+
+THIRD_PARTY_NOTICE = """\
+  THIRD-PARTY GLYPH DATA.  The bitmaps in this file are a re-encoding of
+  {asset} as shipped in x2go/vcxsrv 1.13.1.0, xorg-server/fonts.src.
+  Copyright 1984-1989, 1994 Adobe Systems Incorporated.
+  Copyright 1988, 1994 Digital Equipment Corporation.
+  Permission to use, copy, modify, distribute and sell this software and its
+  documentation for any purpose and without fee is hereby granted, provided
+  that the above copyright notices appear in all copies and that both those
+  copyright notices and this permission notice appear in supporting
+  documentation.  Adobe Systems and Digital Equipment Corporation make no
+  representations about the suitability of this software for any purpose.
+  It is provided "as is" without express or implied warranty.
+  The face is NOT covered by the project's BSD-2-Clause-Patent licence or the
+  Sse42Hv disclosure licence; see NOTICE and docs/fonts/README.md section 9.
+  This project does not modify the font: the blob is the same glyph bitmaps in
+  the GfxPack container (a format change, not an artistic change)."""
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +302,106 @@ def parse_u8g(path):
             "glyphs": glyphs, "width": width, "fixed_width": width}
 
 
+def parse_bdf(path):
+    """Parse an Adobe BDF 2.1 bitmap font the way ImportBDF.cpp does.
+
+    Returns the same shape parse_fon()/parse_u8g() do, with glyph entries
+    (advance, width, height, rows, x_off, y_off) where rows[x][y] is one pixel.
+    The C importer shifts a face whose left bearing is negative by the most
+    negative bearing (the container's origin is unsigned); the returned
+    x_off already carries that shift, exactly like the emitted blob.
+    """
+    lines = open(path, "r", errors="replace").read().splitlines()
+    ascent = descent = None
+    bbox = None
+    raw = {}
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("FONT_ASCENT"):
+            ascent = int(line.split()[1])
+        elif line.startswith("FONT_DESCENT"):
+            descent = int(line.split()[1])
+        elif line.startswith("FONTBOUNDINGBOX"):
+            bbox = tuple(int(v) for v in line.split()[1:5])
+        elif line.startswith("STARTCHAR"):
+            glyph = {}
+            i += 1
+            while i < len(lines) and not lines[i].startswith("ENDCHAR"):
+                fields = lines[i].split()
+                if fields:
+                    key = fields[0]
+                    if key == "ENCODING":
+                        glyph["enc"] = int(fields[1])
+                    elif key == "DWIDTH":
+                        glyph["dw"] = int(fields[1])
+                    elif key == "BBX":
+                        glyph["bbx"] = tuple(int(v) for v in fields[1:5])
+                    elif key == "BITMAP":
+                        height = glyph["bbx"][1]
+                        glyph["rows"] = [lines[i + 1 + n].strip()
+                                         for n in range(height)]
+                        i += height
+                i += 1
+            if "enc" in glyph:
+                raw[glyph["enc"]] = glyph
+        i += 1
+
+    if ascent is None or descent is None:
+        raise SystemExit("%s: BDF without FONT_ASCENT/FONT_DESCENT" % path)
+    if bbox is None:
+        raise SystemExit("%s: BDF without FONTBOUNDINGBOX" % path)
+
+    first, last = 32, 126
+
+    def row_bits(glyph):
+        """The BBX bitmap as rows[x][y], left-aligned MSB-first hex."""
+        width, height = glyph["bbx"][0], glyph["bbx"][1]
+        bits = [[False] * max(height, 1) for _ in range(max(width, 1))]
+        for y in range(height):
+            pattern = []
+            for char in glyph.get("rows", [""] * height)[y]:
+                value = int(char, 16)
+                for bit in range(4):
+                    pattern.append(bool(value & (8 >> bit)))
+            for x in range(width):
+                bits[x][y] = pattern[x] if x < len(pattern) else False
+        return bits
+
+    selected = {}
+    for code in range(first, last + 1):
+        glyph = raw.get(code)
+        if glyph is None:
+            raise SystemExit("%s: no glyph for character code %d" % (path, code))
+        width, height = glyph["bbx"][0], glyph["bbx"][1]
+        selected[code] = (glyph["dw"], max(width, 1), max(height, 1),
+                          row_bits(glyph), glyph["bbx"][2], glyph["bbx"][3])
+
+    # The cell covers the packed glyphs even when the declared ascent/descent is
+    # tighter than a printable character's ink; the C importer does the same.
+    max_top = max(y_off + h for (_a, _w, h, _r, _x, y_off)
+                  in selected.values())
+    max_descent = max(-y_off for (_a, _w, _h, _r, _x, y_off)
+                      in selected.values())
+    used_ascent = max(ascent, max_top)
+    used_descent = max(descent, max_descent)
+    height = used_ascent + used_descent
+
+    if height < 1 or height > 255:
+        raise SystemExit("%s: cell %d px does not fit the format's byte" % (path, height))
+
+    min_x_off = min(x_off for (_a, _w, _h, _r, x_off, _y) in selected.values())
+    min_x_off = min(min_x_off, 0)
+    glyphs = {}
+    for code, (advance, width, glyph_height, bits, x_off, y_off) in selected.items():
+        glyphs[code] = (advance, width, glyph_height, bits,
+                        x_off - min_x_off, y_off)
+
+    return {"height": height, "ascent": used_ascent, "first": first,
+            "last": last, "glyphs": glyphs, "width": bbox[0],
+            "fixed_width": 0, "min_x_off": min_x_off}
+
+
 def pix(rows, x, y):
     """Bitmap access that is safe for the 0x0 boxes u8glib uses for spaces."""
     if x < 0 or y < 0 or x >= len(rows) or y >= len(rows[x]):
@@ -309,6 +461,9 @@ def expected_glyphs(face, src):
             w = len(rows)
             x_off = y_off = 0
             fnt_y = 0
+        elif face["kind"] == "bdf":
+            advance, w, h, rows, x_off, y_off = entry
+            fnt_y = src["ascent"] - (h + y_off)
         else:
             w, h, rows, x_off, y_off = entry
             advance = w
@@ -459,12 +614,10 @@ HEADER_TEMPLATE = """\
 /** @file
   {description}
 
-  GENERATED by tools/fonts/gfxpack.py from the author's {source} with the
-  author's packer (hw/fonts/gfxpack, originally bmp_import).  Do not edit by
-  hand: re-run the tool.  The format is docs/FORMAT_gfxpack.md.
+{generated_block}
 
-  Historical names: this face was {history} in the author's package.
-
+{history_line}
+{third_party}
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -496,7 +649,7 @@ SOURCE_TEMPLATE = """\
   GENERATED by tools/fonts/gfxpack.py - do not edit by hand.
   Encoder: hw/fonts/gfxpack (the author's bmp_import); format:
   docs/FORMAT_gfxpack.md; decoder: hw/fonts/gfxdecode.
-
+{third_party}
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -517,14 +670,41 @@ def wrap_bytes(data):
     return "\n".join(lines)
 
 
+def face_provenance(face):
+    if face["kind"] == "bdf":
+        return ("  GENERATED by tools/fonts/gfxpack.py from the user-supplied %s\n"
+                "  with gfxpack's BDF parser (hw/fonts/gfxpack/ImportBDF.cpp).  Do\n"
+                "  not edit by hand: re-run the tool.  The format is\n"
+                "  docs/FORMAT_gfxpack.md." % face["source"])
+    return ("  GENERATED by tools/fonts/gfxpack.py from the author's %s with the\n"
+            "  author's packer (hw/fonts/gfxpack, originally bmp_import).  Do not edit by\n"
+            "  hand: re-run the tool.  The format is docs/FORMAT_gfxpack.md."
+            % face["source"])
+
+
+def face_history(face):
+    if face["kind"] == "bdf":
+        return "  Historical names: %s." % face["history"]
+    return ("  Historical names: this face was %s in the author's package."
+            % face["history"])
+
+
+def face_third_party(face):
+    asset = THIRD_PARTY.get(face["id"])
+    if not asset:
+        return ""
+    return "\n" + THIRD_PARTY_NOTICE.format(asset=asset) + "\n"
+
+
 def emit(face, data, hash_value, outdir):
     guard = re.sub(r"[^A-Za-z0-9]", "_", face["id"]).upper()
     header_path = os.path.join(outdir, face["header"])
     with open(header_path, "w", newline="\n") as f:
         f.write(HEADER_TEMPLATE.format(
             description=face["description"],
-            source=face["source"],
-            history=face["history"],
+            generated_block=face_provenance(face),
+            history_line=face_history(face),
+            third_party=face_third_party(face),
             guard=guard,
             id_upper=face["id"].upper(),
             symbol=face["symbol"],
@@ -536,6 +716,7 @@ def emit(face, data, hash_value, outdir):
     with open(source_path, "w", newline="\n") as f:
         f.write(SOURCE_TEMPLATE.format(
             description=face["description"],
+            third_party=face_third_party(face),
             header=face["header"],
             symbol=face["symbol"],
             id_upper=face["id"].upper(),
@@ -568,6 +749,8 @@ def pack_face(face, packer, srcdir, workdir):
     args = [packer, os.path.join(srcdir, face["source"]), out, face["symbol"]]
     if face["kind"] == "u8g":
         args.append("-f")
+    if face["kind"] == "bdf":
+        args.append("--bdf")
     if face["proportional"]:
         args.append("-p")
     result = subprocess.run(args, capture_output=True, text=True)
@@ -652,7 +835,11 @@ def cmd_verify(args):
 
 def parse_source(face, srcdir):
     path = os.path.join(srcdir, face["source"])
-    return parse_fon(path) if face["kind"] == "fon" else parse_u8g(path)
+    if face["kind"] == "fon":
+        return parse_fon(path)
+    if face["kind"] == "bdf":
+        return parse_bdf(path)
+    return parse_u8g(path)
 
 
 def parse_demo_dump(path):

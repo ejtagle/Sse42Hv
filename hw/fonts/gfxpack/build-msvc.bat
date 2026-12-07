@@ -12,9 +12,9 @@ rem author's gfx_import.cpp can be linked instead:
 rem
 rem   cl /nologo /EHsc /utf-8 /O2 gfx_import.cpp CompressFont.cpp
 rem      CompressMonoBitmap.cpp CompressMonoImage.cpp CompressColorImage.cpp
-rem      CompressAlphaImage.cpp ImportFNT.cpp ImportU8GFNT.cpp ByteStream.cpp
-rem      MonochromeImage.cpp ColorImage.cpp AlphaImage.cpp PixelArea.cpp
-rem      Stream.cpp gfxpack_stubs.cpp
+rem      CompressAlphaImage.cpp ImportFNT.cpp ImportU8GFNT.cpp ImportBDF.cpp
+rem      ByteStream.cpp MonochromeImage.cpp ColorImage.cpp AlphaImage.cpp
+rem      PixelArea.cpp Stream.cpp gfxpack_stubs.cpp
 rem
 rem (That path needs <intrin.h>, so MSVC only.)
 setlocal
@@ -29,7 +29,7 @@ if errorlevel 1 (
 
 cl /nologo /EHsc /utf-8 /W3 /O2 /Fe:%OUT% ^
    gfxpack_cli.cpp gfxpack_stubs.cpp CompressFont.cpp CompressMonoImage.cpp ^
-   CompressMonoBitmap.cpp ImportFNT.cpp ImportU8GFNT.cpp ByteStream.cpp ^
-   MonochromeImage.cpp PixelArea.cpp
+   CompressMonoBitmap.cpp ImportFNT.cpp ImportU8GFNT.cpp ImportBDF.cpp ^
+   ByteStream.cpp MonochromeImage.cpp PixelArea.cpp
 if errorlevel 1 exit /b 1
 echo gfxpack: %OUT%

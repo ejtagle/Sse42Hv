@@ -4,13 +4,13 @@
 
   Layout is computed from the real mode dimensions; all type is proportional
   and antialiased, at fractional scales (so 800x600 and 1024x768 both get a
-  legible body and a large title).  The pen advance is the decoded per-glyph
-  advance where the face carries one (the Marlin title: 3 px 'i', 5 px 'W'),
-  and the glyph's own width + 1 where the face is a fixed-pitch source packed
-  with the proportional flag (the ISO body), all through GfxFontAdvancePixels.
-  The logo is a 256x256 JPEG decoded at boot by picojpeg - ~25 KB in the image
-  instead of the old 131 KB RGB565 array - generated from a square crop of the
-  circular emblem, so it is drawn 1:1 in aspect.
+  legible body and a large title).  The faces are the two Helvetica Bold BDF
+  imports: both carry real per-glyph DWIDTH advances (body 'i' 5 px, 'W' 17 px
+  at 1.0x), so the pen follows GfxFontAdvancePixels() literally - there is no
+  nominal-cell fallback for either face.  The logo is a 256x256 JPEG decoded at
+  boot by picojpeg - ~25 KB in the image instead of the old 131 KB RGB565
+  array - generated from a square crop of the circular emblem, so it is drawn
+  1:1 in aspect.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -39,6 +39,8 @@
 #include "Sse42HvFontIso6x10Prop.h"
 #include "Sse42HvFontMarlin6x9.h"
 #include "Sse42HvFontMarlin6x9Prop.h"
+#include "Sse42HvFontHelvB14.h"
+#include "Sse42HvFontHelvB24.h"
 
 #include "picojpeg.h"
 
@@ -57,6 +59,13 @@
 #define BOOTGFX_BULLET        0xE8C060u
 #define BOOTGFX_PANEL         0x111C30u
 #define BOOTGFX_SELECTED      0x1E3A5Fu
+//
+// Key hints: white on blue, deliberately unlike the body text.  The pair is
+// passed per run to Sse42HvBootGfxDrawTextRun, so the page owns the look; the
+// text-mode fallback uses the same white-on-blue through VGA attribute 0x1F.
+//
+#define BOOTGFX_KEY_FG        0xFFFFFFu
+#define BOOTGFX_KEY_BG        0x1D4ED8u
 
 #define BOOTGFX_MARGIN        32u
 
@@ -96,8 +105,9 @@ STATIC CHAR8              mGfxModeName[64];
 STATIC SSE42HV_GFX_PROTOCOL  *mGfxProtocol;
 
 //
-// The four committed faces.  All four are decoded by the KAT; the two
-// proportional ones are what the menu draws with.
+// The committed faces.  All six are decoded by the KAT (the four legacy
+// ISO/Marlin faces are kept as the decoder's regression set and as the
+// round-trip matrix); the two Helvetica faces are what the menu draws with.
 //
 typedef struct {
   CONST UINT8  *Blob;
@@ -105,11 +115,13 @@ typedef struct {
   UINT32       ExpectedHash;
 } BOOT_FACE_BLOB;
 
-STATIC CONST BOOT_FACE_BLOB  mFaceBlobs[4] = {
+STATIC CONST BOOT_FACE_BLOB  mFaceBlobs[6] = {
   { mSse42HvFontIso6x10,     SSE42HV_FONT_ISO6X10_BYTES,      SSE42HV_FONT_ISO6X10_HASH     },
   { mSse42HvFontIso6x10Prop, SSE42HV_FONT_ISO6X10PROP_BYTES,  SSE42HV_FONT_ISO6X10PROP_HASH },
   { mSse42HvFontMarlin6x9,   SSE42HV_FONT_MARLIN6X9_BYTES,    SSE42HV_FONT_MARLIN6X9_HASH   },
   { mSse42HvFontMarlin6x9Prop, SSE42HV_FONT_MARLIN6X9PROP_BYTES, SSE42HV_FONT_MARLIN6X9PROP_HASH },
+  { mSse42HvFontHelvB14,     SSE42HV_FONT_HELVB14_BYTES,      SSE42HV_FONT_HELVB14_HASH     },
+  { mSse42HvFontHelvB24,     SSE42HV_FONT_HELVB24_BYTES,      SSE42HV_FONT_HELVB24_HASH     },
 };
 
 STATIC GFX_FONT  mTitleFace;
@@ -337,22 +349,21 @@ BootGfxParseFaces (
     return TRUE;
   }
 
-  if (!GfxFontParse (&mTitleFace, mSse42HvFontMarlin6x9Prop,
-                     SSE42HV_FONT_MARLIN6X9PROP_BYTES)) {
+  if (!GfxFontParse (&mTitleFace, mSse42HvFontHelvB24,
+                     SSE42HV_FONT_HELVB24_BYTES)) {
     return FALSE;
   }
 
   //
-  // The body face is the ISO 6x10 proportional blob.  Its source .FON is a
-  // fixed-pitch font whose character table stores the 6-px cell width for
-  // every glyph, so the blob's per-glyph advance bytes are all 6; the decoder
-  // marks such a face NominalAdvance (see gfxdecode.h) and the pitch rule
-  // advances it by the glyph's own bitmap width + 1, which is the only
-  // proportional metric the container carries.  The Marlin face carries real
-  // per-glyph advances (3 px 'i', 5 px 'W') and is used for the title.
+  // The body face is the HelvB14 BDF import.  A BDF carries a real per-glyph
+  // DWIDTH, so every stored advance differs where the design does: 5 px for
+  // 'i', 17 px for 'W' at 1.0x.  The decoder's NominalAdvance fallback
+  // therefore never engages for this face, and the pen advances by the stored
+  // byte.  The old nominal-cell ISO face stays committed for the KAT and the
+  // round trip only.
   //
-  if (!GfxFontParse (&mBodyFace, mSse42HvFontIso6x10Prop,
-                     SSE42HV_FONT_ISO6X10PROP_BYTES)) {
+  if (!GfxFontParse (&mBodyFace, mSse42HvFontHelvB14,
+                     SSE42HV_FONT_HELVB14_BYTES)) {
     return FALSE;
   }
 
@@ -400,10 +411,11 @@ Sse42HvBootGfxFontKatFailures (
   The measured widths come from the same Sse42HvBootGfxTextWidth() the menu
   centres with, which sums GfxFontAdvancePixels() per glyph - the decoder's
   pitch rule, not a per-character constant.  "WWWW" must be at least 25% wider
-  than "iiii"; on the ISO body face that is 24 vs 8 font pixels at 1.0x (the
-  blob's stored advances are all 6, so the rule uses each glyph's own width).
-  The old store-the-byte rule would give 24 vs 24 and fail here, before the
-  menu paints a monospaced screen.
+  than "iiii"; on the HelvB14 body face that is 68 vs 20 font pixels at 1.0x
+  (the stored DWIDTHs are 5 px for 'i' and 17 px for 'W', so the rule uses the
+  real advances directly).  The old store-a-nominal-cell behaviour on the
+  legacy ISO face gave 24 vs 24 and would fail here, before the menu paints a
+  monospaced screen.
 **/
 BOOLEAN
 Sse42HvBootGfxLayoutKat (
@@ -441,8 +453,8 @@ Sse42HvBootGfxLayoutKat (
 
   //
   // Require a meaningful margin (25%): a face that advances every glyph by the
-  // same cell width returns 24 and 24 here, and must stop the boot rather than
-  // paint fixed spacing again.
+  // same cell width returns equal widths here, and must stop the boot rather
+  // than paint fixed spacing again.
   //
   return (BOOLEAN)((Narrow != 0) &&
                    (((UINT64)Narrow * 5u) <= ((UINT64)Wide * 4u)));
@@ -698,6 +710,55 @@ Sse42HvBootGfxDrawTextCentered (
 
   (VOID)Sse42HvBootGfxDrawText (Face, Scale16, (mGfxMode.Width - Width) / 2,
                                 Y, Text, Rgb);
+}
+
+UINT32
+Sse42HvBootGfxDrawTextRun (
+  IN UINTN        Face,
+  IN UINT32       Scale16,
+  IN UINT32       X,
+  IN UINT32       Y,
+  IN CONST CHAR8  *Text,
+  IN UINT32       Rgb,
+  IN BOOLEAN      HasBackground,
+  IN UINT32       BackgroundRgb,
+  IN UINT32       PadX,
+  IN UINT32       PadY
+  )
+{
+  UINT32  Width;
+
+  Width = Sse42HvBootGfxTextWidth (Face, Scale16, Text);
+  if (!mGfxActive || (Text == NULL) || (Scale16 == 0)) {
+    return Width;
+  }
+
+  if (HasBackground) {
+    UINT32  FillX;
+    UINT32  FillY;
+    UINT32  FillWidth;
+    UINT32  FillHeight;
+    UINT32  LineHeight;
+    UINT32  Advance;
+
+    //
+    // Use the run's real advance as the fill width, not the string's ink width:
+    // two runs of the same text then fill identically whether or not their
+    // last glyph overhangs its advance.  Sse42HvBootGfxTextWidth() is that
+    // advance (it sums the same pitch rule the pen loop uses).
+    //
+    Advance    = Width;
+    LineHeight = Sse42HvBootGfxLineHeight (Face, Scale16);
+    FillX      = (X > PadX) ? (X - PadX) : 0;
+    FillY      = (Y > PadY) ? (Y - PadY) : 0;
+    FillWidth  = Advance + 2u * PadX;
+    FillHeight = LineHeight + 2u * PadY;
+
+    Sse42HvBootGfxFill (FillX, FillY, FillWidth, FillHeight, BackgroundRgb);
+  }
+
+  (VOID)Sse42HvBootGfxDrawText (Face, Scale16, X, Y, Text, Rgb);
+  return Width;
 }
 
 VOID
@@ -1177,8 +1238,37 @@ Sse42HvBootGfxDrawSupport (
                  (UINT32)(Page + 1), (UINT32)Pages);
   }
 
-  Sse42HvBootGfxDrawTextCentered (SSE42HV_BOOT_FACE_BODY, Scale,
-                                  mGfxMode.Height - Line - 8u, Footer, BOOTGFX_HINT);
+  //
+  // The footer is a key hint too (any key / Esc), so it is drawn as a styled
+  // run - white on blue - instead of the dim body colour.  Centred by
+  // measuring the string, then the run fills its own padded background.
+  //
+  {
+    UINT32  FooterWidth;
+    UINT32  FooterPadX;
+    UINT32  FooterPadY;
+
+    FooterWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, Scale, Footer);
+    if (FooterWidth >= mGfxMode.Width) {
+      FooterWidth = mGfxMode.Width;
+    }
+    FooterPadX = Line / 4u;
+    if (FooterPadX < 3u) {
+      FooterPadX = 3u;
+    }
+    FooterPadY = Line / 8u;
+    if (FooterPadY < 2u) {
+      FooterPadY = 2u;
+    }
+    (VOID)Sse42HvBootGfxDrawTextRun (
+             SSE42HV_BOOT_FACE_BODY, Scale,
+             (mGfxMode.Width - FooterWidth) / 2u,
+             mGfxMode.Height - Line - 8u,
+             Footer,
+             BOOTGFX_KEY_FG, TRUE, BOOTGFX_KEY_BG, FooterPadX, FooterPadY
+             );
+  }
+
   Sse42HvBootGfxPresent ();
 }
 

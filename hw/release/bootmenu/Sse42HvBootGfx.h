@@ -11,11 +11,14 @@
   decoded by hw/fonts/gfxdecode - the same decoder the host round-trip test
   links - and rendered with area-coverage antialiasing: each destination pixel
   takes 16 sub-samples of the scaled glyph and the coverage becomes the alpha
-  of a blended pixel.  That is what lets a 6x9 face render legibly at 1.5x on
-  800x600 and at 3.4x as a title, instead of the old integer-only 8x16 blits.
-  The pen advances by the face's pitch rule (GfxFontAdvancePixels): Marlin's
-  real per-glyph advances for the title, and the glyph's own width + 1 for the
-  ISO body, whose source .FON stores one nominal 6-px cell for every glyph.
+  of a blended pixel.  That is what lets a 21-px body face render legibly at
+  0.65x on 800x600 and a 35-px title face at 0.84x, instead of the old
+  integer-only 8x16 blits.
+  The faces are Helvetica Bold BDF imports (helvB14 body, helvB24 title); both
+  carry real per-glyph DWIDTH advances, so the pen follows
+  GfxFontAdvancePixels() literally - 'i' is 5 px and 'W' 17 px at 1.0x in the
+  body face.  The older ISO/Marlin blobs stay committed (the round trip and the
+  font KAT cover them) but are not what this menu draws with.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -30,14 +33,13 @@
 #include "Sse42HvBootText.h"
 
 //
-// The faces the graphics mode can draw.  Marlin 6x9 proportional is the title
-// (real per-glyph advances: 3 px for 'i', 5 px for 'W', 4 px for most
-// letters); ISO 6x10 proportional is the body.  The ISO blob's advances are
-// all the nominal 6-px cell of a fixed-pitch .FON, so GfxFontAdvancePixels()
-// lays it out by the glyph's own bitmap width + 1.
+// The faces the graphics mode can draw.  HelvB24 (Adobe Helvetica Bold 24 BDF,
+// cell 35 px) is the title; HelvB14 (Helvetica Bold 14 BDF, cell 21 px) is the
+// body.  Both are proportional with real per-glyph DWIDTH advances, so the
+// nominal-cell fallback never engages for them.
 //
-#define SSE42HV_BOOT_FACE_TITLE  0u   ///< Marlin 6x9 proportional, title scale
-#define SSE42HV_BOOT_FACE_BODY   1u   ///< ISO 6x10 proportional, body scale
+#define SSE42HV_BOOT_FACE_TITLE  0u   ///< HelvB24, title scale
+#define SSE42HV_BOOT_FACE_BODY   1u   ///< HelvB14, body scale
 #define SSE42HV_BOOT_FACE_COUNT  2u
 
 //
@@ -45,6 +47,17 @@
 // required - the antialiasing is what makes fractional scales usable.
 //
 #define SSE42HV_BOOT_SCALE_ONE   0x00010000u
+
+//
+// Lowest body/title scale the menu will use.  The menu derives its scale from
+// the real mode height and the parsed cell height (Height/44 for the body,
+// Height/26 for the title); with the 21-px and 35-px Helvetica cells that is
+// 0.65 at 800x600 and 0.83 at 1024x768.  The old floor of 1.0 was sized for
+// the 10-px ISO cell and would blow the new body up to its native 21 px, which
+// is what pushed the table past the panel at 800x600.  0.6 keeps the type
+// legible on a 640x480 panel while letting the formula do its job.
+//
+#define SSE42HV_BOOT_SCALE_MIN   0x00009999u
 
 /**
   Enter a graphics mode usable for the one-screen menu.
@@ -180,6 +193,37 @@ Sse42HvBootGfxDrawTextCentered (
   );
 
 /**
+  Draw Text as a styled run: an optional background rectangle behind the text,
+  then the text in its own foreground colour.  Returns the text width.
+
+  This is the primitive the key hints are made of: the caller passes the
+  background and foreground per run, so the page - not the renderer - decides
+  the look, and two runs on the same line can have different colours.  The
+  background is filled with Sse42HvBootGfxFill (so it is clipped to the mode)
+  and covers the text plus PadX/PadY on every side; the glyphs themselves are
+  blended over it by Sse42HvBootGfxDrawText, i.e. the same antialiased blitter
+  the rest of the page uses.
+
+  @param[in]  HasBackground  FALSE draws text only (BackgroundRgb/Pad* ignored).
+  @param[in]  BackgroundRgb  0x00RRGGBB fill colour behind the run.
+  @param[in]  PadX           Horizontal padding of the fill, each side.
+  @param[in]  PadY           Vertical padding of the fill, each side.
+**/
+UINT32
+Sse42HvBootGfxDrawTextRun (
+  IN UINTN        Face,
+  IN UINT32       Scale16,
+  IN UINT32       X,
+  IN UINT32       Y,
+  IN CONST CHAR8  *Text,
+  IN UINT32       Rgb,
+  IN BOOLEAN      HasBackground,
+  IN UINT32       BackgroundRgb,
+  IN UINT32       PadX,
+  IN UINT32       PadY
+  );
+
+/**
   Fill a rectangle and clear the whole screen, in 0x00RRGGBB.
 **/
 VOID
@@ -261,7 +305,8 @@ Sse42HvBootGfxPresent (
 
 /**
   Which faces the last Sse42HvBootGfxFontKat() found bad, as a bit mask
-  (bit 0 ISO fixed, 1 ISO proportional, 2 Marlin fixed, 3 Marlin proportional).
+  (bit 0 ISO fixed, 1 ISO proportional, 2 Marlin fixed, 3 Marlin proportional,
+  4 HelvB14 body, 5 HelvB24 title).
 **/
 UINT32
 Sse42HvBootGfxFontKatFailures (
