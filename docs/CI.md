@@ -19,9 +19,9 @@ These are real runs on the hosted runners, not a design description:
 
 | gate | runner | status | evidence |
 |---|---|---|---|
-| `verify` | `ubuntu-latest` | **green** | patch series, manifest, KAT registration, SPDX checks, whitespace and the new ASM ABI audit all pass in ~15 s |
-| `build` | `windows-2022` | **green** | all five profiles compiled warning-free; `Sse42HvDxe_{prod,lin,diag,x2,s3test}.efi` + `SHA256SUMS` uploaded (~3 min warm) |
-| `rig` | `ubuntu-latest` | **moved to Linux; the first run of the moved job is the result that counts** | Bochs now builds with `configure && make`; OVMF with EDK II's native GCC toolchain; see below |
+| `verify` | `ubuntu-latest` | **green on the tip before this change; this change has not run in CI yet** | patch series, manifest, SPDX, KAT registration and whitespace passed in ~15 s on `d1c3fc8`; the ASM ABI audit is new in this change |
+| `build` | `windows-2022` | **green on the tip before this change; this change has not run in CI yet** | all five profiles compiled warning-free on `d1c3fc8`; the ABI header/guard change compiles in the same CLANGPDB build locally (593,472-byte `Sse42HvDxe.efi`, `VmxAsm_ms.obj` only) |
+| `rig` | `ubuntu-latest` | **moved to Linux; no run of the moved job has been observed** | Bochs now builds with `configure && make`; OVMF with EDK II's native GCC toolchain; see below |
 
 ### Why `rig` moved off Windows
 

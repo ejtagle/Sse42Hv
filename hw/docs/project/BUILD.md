@@ -16,7 +16,7 @@ One command reproduces it: `powershell -ExecutionPolicy Bypass -File tools\build
 ## 1. Toolchain decision (important)
 
 The module is **X64 only** and must be built with a **GCC-compatible**
-toolchain (`CLANGPDB` here, or `GCC5`). It cannot be built with `-t VS2019`:
+toolchain (`CLANGPDB` here, or the GCC family - `GCCNOLTO` in the pinned edk2, which selects the System V assembly variant automatically; see `docs/ASM_ABI.md`). It cannot be built with `-t VS2019`:
 
 * `VmxAsm.S` / `VmxExitAsm.S` are GCC-syntax assembly;
 * 24 sites use GNU inline asm, and **MSVC has no inline asm on x64**;
