@@ -259,7 +259,7 @@ jobs:
           if ! bash hw/ci/guest/build-kernel.sh \
                  --tag "$LINUX_TAG" --sha256 "$LINUX_SHA256" \
                  --out kernel-out --jobs "$(nproc)" 2>&1 | tee kernel-build.log; then
-            details="$(grep -E 'error:|Error [0-9]+|undefined reference|No rule to make|Cannot find|not found|not in final' kernel-build.log | tail -6 | tr '\n' ' ' | cut -c1-1800)"
+            details="$(grep -E 'error:|Error [0-9]+|undefined reference|No rule to make|Cannot find|not found|not in final' kernel-build.log | tail -6 | tr '\n' ' ' | cut -c1-1800 || true)"
             echo "::error title=KERNEL BUILD FAILED::${details:-$(tail -6 kernel-build.log | tr '\n' ' ' | cut -c1-1800)}"
             exit 1
           fi
@@ -391,6 +391,10 @@ jobs:
             # Our package only: a stale AutoGen.h would compile the previous
             # variant's PCDs into the driver.  prepare-ovmf.ps1 re-checks the
             # compiled values after every build as a second gate.
+            # The DSC/FDF copies are rewritten for this variant; drop the FV
+            # as well so GenFds cannot reuse a firmware built from the
+            # previous variant's module list.
+            rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/FV"
             rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/X64/Sse42Hv"
             if ! pwsh -NoProfile -File .github/scripts/prepare-ovmf.ps1 \
                    -EdkRoot "$PWD/edk2" \
@@ -400,7 +404,7 @@ jobs:
                    -Toolchain CLANGPDB \
                    -PythonCommand python3 \
                    -Threads 4 2>&1 | tee "out/ci-rig/prepare_$variant.log"; then
-              details="$(grep -E 'Exception|error:|Error|FAILED|does not|missing|compiled as|throw' "out/ci-rig/prepare_$variant.log" 2>/dev/null | tail -5 | tr '\n' ' ' | cut -c1-1800)"
+              details="$(grep -E 'Exception|error:|Error|FAILED|does not|missing|compiled as|throw' "out/ci-rig/prepare_$variant.log" 2>/dev/null | tail -5 | tr '\n' ' ' | cut -c1-1800 || true)"
               echo "::error title=OVMF $variant BUILD FAILED::${details:-$(tail -8 "out/ci-rig/prepare_$variant.log" 2>/dev/null | tr '\n' ' ' | cut -c1-1800)}"
               exit 1
             fi

@@ -69,6 +69,38 @@ SRC="$WORK/linux-${TAG#v}"
 test -d "$SRC" || { echo "expected source tree $SRC missing" >&2; exit 1; }
 
 cd "$SRC"
+
+# Linux 6.10.14 predates the -std=gnu11 addition to the boot/decompressor
+# Makefiles, which reset KBUILD_CFLAGS from scratch; with a compiler whose
+# default is C23 (the GitHub runner's GCC) the decompressor then fails with
+# "cannot use keyword 'false' as enumeration constant" in <linux/stddef.h>.
+# Add the flag to those two local assignments only - the same one-line change
+# later kernels carry - and prove it took before spending a build on it.
+python3 - <<'PY'
+import pathlib
+import re
+
+fixes = [
+    ("arch/x86/boot/compressed/Makefile",
+     r"(?m)^KBUILD_CFLAGS := -m\$\(BITS\) -O2 \$\(CLANG_FLAGS\)\s*$",
+     "KBUILD_CFLAGS := -m$(BITS) -O2 $(CLANG_FLAGS) -std=gnu11"),
+    ("arch/x86/boot/Makefile",
+     r"(?m)^KBUILD_CFLAGS\s*:=\s*\$\(REALMODE_CFLAGS\)\s*-D_SETUP\s*$",
+     "KBUILD_CFLAGS := $(REALMODE_CFLAGS) -D_SETUP -std=gnu11"),
+]
+for name, pattern, replacement in fixes:
+    path = pathlib.Path(name)
+    text = path.read_text()
+    if "-std=gnu11" not in text:
+        text, count = re.subn(pattern, replacement, text, count=1)
+        if count != 1:
+            raise SystemExit("cannot add -std=gnu11 to %s: flag assignment not found" % name)
+        path.write_text(text)
+    if "-std=gnu11" not in path.read_text():
+        raise SystemExit("failed to add -std=gnu11 to %s" % name)
+    print("gnu11: %s" % name)
+PY
+
 echo "=== defconfig + fragment ($(basename "$FRAGMENT")) ==="
 make -s ARCH=x86_64 defconfig
 bash "$ROOT/hw/ci/guest/merge-fragment.sh" "$SRC" "$FRAGMENT"
