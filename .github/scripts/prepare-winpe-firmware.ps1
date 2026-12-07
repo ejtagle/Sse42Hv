@@ -159,22 +159,30 @@ if ($dsc -notmatch '-Wno-maybe-uninitialized') {
     $dsc = $dsc.Replace($anchor, "$anchor  GCC:*_*_*_CC_FLAGS = -Wno-maybe-uninitialized$nl")
 }
 
-# SataControllerDxe: the PIIX3 IDE controller driver.  Modern edk2's
-# OvmfPkgX64.dsc gates the legacy IDE stack out, so this firmware would have
-# no BlockIo for the WinPE disk and BDS would find no bootable device.  Add it
-# (and its DXE FV INF below) if the pinned tree does not already carry it.
-$sataInf  = "OvmfPkg/SataControllerDxe/SataControllerDxe.inf"
-$sataPath = Join-Path (Join-Path $EdkRoot "OvmfPkg") "SataControllerDxe/SataControllerDxe.inf"
-if (-not (Test-Path $sataPath)) {
-    throw "the pinned edk2 tree has no $sataInf - the WinPE disk would never reach BDS"
+# The PIIX3 IDE stack.  This firmware must offer BDS a BlockIo for the WinPE
+# disk (ata0-master), otherwise the guest has no boot device and no Windows
+# ever starts.  The pinned edk2 carries the stack - SataControllerDxe (which
+# binds the emulated PIIX3 IDE controller and produces AtaPassThru) plus
+# AtaAtapiPassThru and AtaBusDxe - so normally nothing is added here; the
+# script asserts they are present in *both* the DSC and the FDF, because a
+# component in the DSC alone is compiled but never put in the firmware volume,
+# and the failure mode is a silent "no bootable device".
+$ideStack = @(
+    "MdeModulePkg/Bus/Pci/SataControllerDxe/SataControllerDxe.inf",
+    "MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AtaAtapiPassThru.inf",
+    "MdeModulePkg/Bus/Ata/AtaBusDxe/AtaBusDxe.inf"
+)
+foreach ($inf in $ideStack) {
+    if (-not (Test-Path (Join-Path $EdkRoot $inf))) {
+        throw "the pinned edk2 tree has no $inf - the WinPE disk would never reach BDS"
+    }
+    if ($dsc -notmatch [regex]::Escape($inf)) {
+        $dsc = ([regex]'(?m)^\[Components\]\r?\n').Replace(
+            $dsc, "[Components]$nl  $inf$nl", 1)
+        Write-Output "patched ${dscPath}: added $inf (PIIX3 IDE BlockIo)"
+    }
 }
-if ($dsc -notmatch [regex]::Escape($sataInf)) {
-    $dsc = ([regex]'(?m)^\[Components\]\r?\n').Replace(
-        $dsc, "[Components]$nl  $sataInf$nl", 1)
-    Write-Output "patched ${dscPath}: added SataControllerDxe (PIIX3 IDE BlockIo)"
-} else {
-    Write-Output "${dscPath} already lists SataControllerDxe"
-}
+Write-Output "PIIX3 IDE stack present: $($ideStack.Count) driver(s)"
 
 # The driver's DSC maps SerialPortLib to its own bounded 16550 library, which
 # also owns Sse42HvDebugRing.c.  Linking it from OVMF's DSC needs the same
@@ -208,10 +216,10 @@ if ($dsc -notmatch 'SerialPortLib\|Sse42Hv/Sse42HvSerialLib') {
 $fdfPath = Join-Path $ovmfPkg "OvmfPkgX64.fdf"
 $fdfLines = [System.IO.File]::ReadAllLines($fdfPath)
 $fdfText  = [System.IO.File]::ReadAllText($fdfPath)
-$infLines = @(
-    "INF  Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf",
-    "INF  OvmfPkg/SataControllerDxe/SataControllerDxe.inf"
-)
+$infLines = @("INF  Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf")
+foreach ($inf in $ideStack) {
+    if ($fdfText -notmatch [regex]::Escape($inf)) { $infLines += "INF  $inf" }
+}
 
 $missingInf = @($infLines | Where-Object { $fdfText -notmatch [regex]::Escape($_) })
 if ($missingInf.Count -gt 0) {
