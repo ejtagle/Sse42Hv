@@ -15,8 +15,11 @@ The short version:
 
 ## Current status (2026-12-07)
 
-These are real runs on the hosted runners, not a design description.  The tip
-is **`5bb540c`** (PR #1, `ci/workflows`).
+These are real runs on the hosted runners, not a design description.  The
+first green run was at **`5bb540c`** (PR #1, `ci/workflows`); the
+documentation tip **`4784a2b`** re-ran all three gates green as well
+(verify 47742171428, build 47742171492, rig 47742171475, `RIG ASSERTION:
+PASS - KAT 171/0`).
 
 | gate | runner | status | evidence |
 |---|---|---|---|
