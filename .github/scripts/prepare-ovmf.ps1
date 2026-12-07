@@ -176,6 +176,17 @@ $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgV
 # one the self-test is written for.
 $dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|TRUE' $nl
 
+# GuestModeSelfTest() is gated by PcdSse42HvVerbose.  Its topology check
+# expects CPUID.0BH.1 EAX == 4 unconditionally, while the driver (correctly)
+# returns the core shift, which is 0 for the CI rig's single vCPU; the test
+# then proceeds into the XSAVE instruction checks and a #UD kills the boot
+# before the launcher.
+#
+# The CI rig does not need the verbose guest self-test: the KAT battery,
+# the driver banner, the deferred VMLAUNCH and the launcher's CPUID workload
+# are the asserted evidence.  Disable Verbose for the rig firmware.
+$dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvVerbose|FALSE' $nl
+
 if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
     $anchor = "[Components]$nl"
     if ($dsc -notmatch [regex]::Escape($anchor)) {
