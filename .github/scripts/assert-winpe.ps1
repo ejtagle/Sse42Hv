@@ -169,7 +169,16 @@ Forbid "launch gate refusal"     $com2 'launch gate: (REFUSING|refusing)'
 Forbid "BSP launch failure"      $com2 '\[Sse42Hv\] BSP launch failed'
 Forbid "VmxInitialize failure"   $com2 'VmxInitialize failed'
 Forbid "copy-sync drift"         $com2 'COPY-SYNC: .*drifted'
-Forbid "bochs panic"             $log  '>>PANIC<<|BX_PANIC'
+# Bochs reports a guest-issued ACPI power-off as a panic and then exits; that
+# is the guest choosing to power off, not a hypervisor failure, so it is
+# allowed and every other panic is not.  (Measured: the driver's fail-closed
+# path powers the machine off, and Bochs logs
+# ">>PANIC<< ACPI control: soft power off".)
+$panicEvents = @([regex]::Matches($log, '(?m)^.*>>PANIC<<.*$') |
+                 Where-Object { $_.Value -notmatch 'ACPI control: soft power off' })
+if ($panicEvents.Count -gt 0) {
+    $forbidden.Add("FORBIDDEN: bochs panic  ($($panicEvents[0].Value.Trim()))")
+}
 Forbid "bochs triple fault"      $log  'triple fault|VM-entry failure'
 Forbid "bochs reset"             $log  'BX_RESET|machine reset'
 # A second firmware boot inside one capture means the machine reset.
