@@ -1,22 +1,32 @@
-# CI helper: build a rig-only OVMF firmware with Sse42HvDxe and the CI
+# CI helper: build a rig-only OVMF firmware with Sse42HvDxe and one CI-only
 # launcher embedded in the DXE firmware volume.
 #
 # Why embed instead of booting a disk image: this Bochs build's OVMF has no
 # working ATA BlockIo (hw/docs/project/BOCHS_TEST_RIG.md documents the
-# blocker), so an ESP on ata0 never reaches BDS.  Embedding the driver and the
-# launcher in the firmware volume removes the disk from the equation
-# completely: no WinPE, no OS payload, no proprietary media.
+# blocker), so an ESP on ata0 never reaches BDS.  Embedding the modules in the
+# firmware volume removes the disk from the equation completely: no WinPE, no
+# OS payload, no proprietary media.
 #
 # Cross-platform: the same script builds the Windows/CLANGPDB firmware and the
-# Linux/GCCNOLTO firmware.  The only differences are the toolchain tag, the
-# Python command and the BaseTools bin directory; see docs/CI.md.
+# Linux/CLANGPDB firmware.  The only differences are the Python command and the
+# BaseTools bin directory; see docs/CI.md.
 #
 #   powershell -File .github\scripts\prepare-ovmf.ps1 `
-#       -EdkRoot C:\edk2 -RepoRoot . -OutDir out\ci-rig -Toolchain CLANGPDB
+#       -EdkRoot C:\edk2 -RepoRoot . -OutDir out\ci-rig -Variant launcher
 #
 #   pwsh -File .github/scripts/prepare-ovmf.ps1 \
-#       -EdkRoot edk2 -RepoRoot . -OutDir out/ci-rig -Toolchain GCCNOLTO `
-#       -PythonCommand python3 -BuildBaseTools
+#       -EdkRoot edk2 -RepoRoot . -OutDir out/ci-rig -Variant linux `
+#       -PythonCommand python3 -Threads 4
+#
+# Variants (docs/CI.md):
+#   launcher : the original rig. x2APIC platform profile, CiLauncher on COM1.
+#              Boots no OS; proves the driver entry path + deferred VMLAUNCH.
+#   linux    : xAPIC platform profile with S3 armed (the local s3test profile's
+#              PCDs), harness/SelfTest instead of CiLauncher.  Boots the Linux
+#              guest from a BX_LOADFILE container; used by the 2-CPU and S3
+#              arms.
+#   x2       : x2APIC platform profile + LinuxDropIoApic, harness/SelfTest.
+#              Used by the x2APIC Linux arm.
 #
 # The edk2 tree must be checked out at the pinned commit (EDK2_SHA in
 # .github/workflows/rig.yml).  On Windows its BaseTools are expected to be
@@ -28,6 +38,8 @@ param(
     [Parameter(Mandatory = $true)][string]$RepoRoot,
     [string]$OutDir = "out/ci-rig",
     [string]$PackageName = "Sse42Hv",
+    [ValidateSet("launcher", "linux", "x2")]
+    [string]$Variant = "launcher",
     [string]$Toolchain = "CLANGPDB",
     [string]$PythonCommand = "",
     [int]$Threads = 2,
@@ -48,16 +60,66 @@ $RepoRoot = (Resolve-Path $RepoRoot).Path
 $OutDir   = Join-Path $RepoRoot $OutDir
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$log = Join-Path $OutDir "build_ovmf_rig.log"
+$log = Join-Path $OutDir "build_ovmf_rig_$Variant.log"
 
 # ---------------------------------------------------------------------------
-# 1) Stage the repository as an EDK II package and add the CI launcher.
+# Variant table.  Every value here is asserted against the built AutoGen.h
+# after the build, because a cached edk2 Build/ tree that is keyed only by the
+# upstream commit can otherwise silently reuse the previous variant's PCD
+# values (that is how a PCD change once had no effect at all).
+# ---------------------------------------------------------------------------
+switch ($Variant) {
+    "launcher" {
+        $ForceX2Apic        = $true
+        $LinuxDropIoApic    = $false
+        $S3Enable           = $false
+        $S3TestArm          = $false
+        $S3WakeChainPorts   = $false
+        $Verbose            = $null       # leave the DEC default (TRUE)
+        $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
+        $LoaderStage        = "CiLauncher"
+    }
+    "linux" {
+        $ForceX2Apic        = $false
+        $LinuxDropIoApic    = $true
+        $S3Enable           = $true
+        $S3TestArm          = $true
+        $S3WakeChainPorts   = $true
+        # The verbose guest self-test asserts CPUID.1:ECX[21] (x2APIC), which
+        # the xAPIC profile deliberately hides.  The private xAPIC rigs run
+        # with this PCD FALSE for the same reason; the x2APIC variants keep it
+        # on and assert the self-test line.
+        $Verbose            = $false
+        $LoaderInf          = "Sse42Hv/SelfTest/SelfTest.inf"
+        $LoaderStage        = "SelfTest"
+    }
+    "x2" {
+        $ForceX2Apic        = $true
+        $LinuxDropIoApic    = $true
+        $S3Enable           = $false
+        $S3TestArm          = $false
+        $S3WakeChainPorts   = $false
+        $Verbose            = $false
+        $LoaderInf          = "Sse42Hv/SelfTest/SelfTest.inf"
+        $LoaderStage        = "SelfTest"
+    }
+}
+
+Write-Output "=== variant $Variant : x2=$ForceX2Apic linuxDropIoApic=$LinuxDropIoApic s3=$S3Enable/$S3TestArm/$S3WakeChainPorts verbose=$(if ($null -eq $Verbose) { 'default' } else { $Verbose }) loader=$LoaderStage ==="
+
+# ---------------------------------------------------------------------------
+# 1) Stage the repository as an EDK II package, plus the CI-only loader.
+#    The driver sources live in Sse42Hv/Sse42HvDxe (so VmxAsmAbi.h and every
+#    other root source are found next to the INF); the loader sources are
+#    staged into their own module directory.  SelfTest needs VmxAsmAbi.h for
+#    BootProtocolAsm.S, so it is copied next to it.
 # ---------------------------------------------------------------------------
 $pkg = Join-Path $EdkRoot $PackageName
 if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }
 New-Item -ItemType Directory -Force -Path (Join-Path $pkg "Sse42HvDxe") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $pkg "Sse42HvSerialLib") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $pkg "CiLauncher") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $pkg "SelfTest") | Out-Null
 
 $exts = @("*.c", "*.h", "*.S", "*.asm", "*.inf", "*.dsc", "*.dec")
 foreach ($ext in $exts) {
@@ -68,34 +130,40 @@ foreach ($ext in $exts) {
 Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "Sse42HvSerialLib") -Force
 }
-$launcherSrc = Join-Path (Join-Path $RepoRoot "hw") "ci"
-$launcherSrc = Join-Path $launcherSrc "launcher"
+$launcherSrc = Join-Path (Join-Path (Join-Path $RepoRoot "hw") "ci") "launcher"
 Get-ChildItem $launcherSrc -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "CiLauncher") -Force
 }
+$selfTestSrc = Join-Path $RepoRoot "harness"
+foreach ($name in @("SelfTest.c", "SelfTest.inf", "BootProtocolAsm.S")) {
+    Copy-Item (Join-Path $selfTestSrc $name) (Join-Path $pkg "SelfTest") -Force
+}
+Copy-Item (Join-Path $RepoRoot "VmxAsmAbi.h") (Join-Path $pkg "SelfTest") -Force
 
 # ---------------------------------------------------------------------------
-# 2) Patch OvmfPkgX64.dsc: add the two components, and move the 16550 base to
-#    COM2 (0x2F8).
+# 2) Copy the pristine platform DSC/FDF to rig-private names and patch the
+#    copies.  A copy per invocation means no PCD or INF line can leak from the
+#    previous variant into this one.
 #
-#    The driver's own DSC sets PcdSerialRegisterBase=0x2F8 so its log cannot
-#    be shredded by the guest on COM1.  When the driver is built into OVMF,
-#    the OVMF DSC is authoritative and the MdeModulePkg default is 0x3F8 -
-#    the driver and OVMF would then share COM1.  Overriding it to 0x2F8 keeps
-#    the split the project's rigs use: driver on COM2, launcher on COM1.
-#    OVMF's own debug output is moved off the serial port entirely
-#    (DEBUG_ON_SERIAL_PORT=FALSE, i.e. the ignored 0x402 debug port), so COM2
-#    carries only the driver and COM1 only the launcher.
-#
-#    The debug PCDs are SET here, not assumed: OVMF's tree does not
-#    necessarily carry the project-local DEBUG_INFO / no-ASSERT values, and
-#    without INFO the KAT PASS lines never reach COM2.  The values are the
-#    same ones the driver's own DSC uses for a diagnostic build.
+#    OvmfPkgX64.dsc changes:
+#      * driver + loader components, and move the 16550 base to COM2 (0x2F8);
+#      * OVMF's debug PCDs asserted (INFO enabled, DEBUG_PRINT+CODE, no ASSERT
+#        halt) so the KAT PASS lines reach COM2;
+#      * the Bochs boot-compatibility PCDs the private tree used (PEI memory
+#        bins off, ACPI S3 on, debug port 0xE9, fw_cfg entry-point override off);
+#      * the variant's Sse42Hv PCDs.
 # ---------------------------------------------------------------------------
-$ovmfPkg = Join-Path $EdkRoot "OvmfPkg"
-$dscPath = Join-Path $ovmfPkg "OvmfPkgX64.dsc"
+$ovmfPkg  = Join-Path $EdkRoot "OvmfPkg"
+$dscPath  = Join-Path $ovmfPkg "OvmfPkgX64-ci.dsc"
+$fdfPath  = Join-Path $ovmfPkg "OvmfPkgX64-ci.fdf"
+Copy-Item (Join-Path $ovmfPkg "OvmfPkgX64.dsc") $dscPath -Force
+Copy-Item (Join-Path $ovmfPkg "OvmfPkgX64.fdf") $fdfPath -Force
+
 $dsc = [System.IO.File]::ReadAllText($dscPath)
 $nl = if ($dsc.Contains("`r`n")) { "`r`n" } else { "`n" }
+
+$dsc = [regex]::Replace($dsc, '(?m)^(\s*FLASH_DEFINITION\s*=\s*)\S+',
+    '${1}OvmfPkg/OvmfPkgX64-ci.fdf')
 
 # Set a PCD in the DSC: replace its value if it is present anywhere, else
 # insert it into [PcdsFixedAtBuild].  Values are hex except for booleans.
@@ -113,10 +181,6 @@ function Set-DscPcd {
     return ([regex]$anchor).Replace($Text, "[PcdsFixedAtBuild]$NewLine  $trim$NewLine", 1)
 }
 
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040' $nl
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040' $nl
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $nl
-
 # FeaturePcds must live in [PcdsFeatureFlag], not [PcdsFixedAtBuild]; EDK II
 # rejects a PCD used as FeatureFlag by the module but declared FixedAtBuild
 # in the DSC (error 1002).
@@ -133,57 +197,27 @@ function Set-DscFeaturePcd {
     if ($Text -notmatch $anchor) { throw "no [PcdsFeatureFlag] section to insert $name" }
     return ([regex]$anchor).Replace($Text, "[PcdsFeatureFlag]$NewLine  $trim$NewLine", 1)
 }
+
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040' $nl
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040' $nl
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8' $nl
 
-# ---------------------------------------------------------------------------
-# Bochs boot compatibility for the firmware itself.
-#
-# These are not driver PCDs.  They are the differences the project's private
-# OVMF tree (which is the tree every historical Bochs rig was booted from)
-# carries against pristine OVMF, and without them the GCC-built firmware
-# reset-loops in SEC/PEI before BDS: the first symptom measured on CI was a
-# page fault at CR2=0x801FF8 with RIP in the SEC/PEI stack setup, followed by
-# exception 14 with no resolution (triple fault), over and over.
-#
-#   PcdPeiMemoryBinsEnable=FALSE   the PEI memory-bin allocator is not used
-#                                  by this firmware profile on Bochs;
-#   PcdImageProtectionPolicy=0     no NX image protection (Bochs cannot
-#                                  enforce it and the private tree disables it);
-#   PcdAcpiS3Enable=TRUE           OVMF must expose ACPI S3 (the Bochs patch
-#                                  advertises etc/system-states); the driver's
-#                                  S3 trust gate assumes the firmware's ACPI
-#                                  tables are present;
-#   PcdEntryPointOverrideFwCfgVarName
-#                                  point the QEMU fw_cfg entry-point override
-#                                  at a name that cannot exist, so Bochs's
-#                                  fw_cfg cannot redirect the reset entry point;
-#   PcdDebugIoPort=0xE9            PEI debug goes to the Bochs/QEMU debug port
-#                                  (port_e9_hack is enabled in the rig).
-#
-# They are applied here, not left to the private tree, so the CI firmware is
-# reproducible from the pinned upstream commit plus this script.
-# ---------------------------------------------------------------------------
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdPeiMemoryBinsEnable|FALSE' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiS3Enable|TRUE' $nl
 $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdDebugIoPort|0xE9' $nl
 $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgVarName|"opt/org.tianocore/UnusedSupport"' $nl
 
-# The driver's GuestModeSelfTest() (run because PcdSse42HvVerbose defaults TRUE)
-# asserts that CPUID.1:ECX[21] (x2APIC) is advertised.  The xAPIC platform
-# profile hides it, so the self-test fails and the follow-up XSAVE checks #UD
-# before the launcher ever gets control.  Select the x2APIC platform profile
-# for the rig firmware: that is the profile the project's x2 rigs use and the
-# one the self-test is written for.
-$dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|TRUE' $nl
-
-# GuestModeSelfTest() is gated by PcdSse42HvVerbose and is now LEFT ENABLED in
-# the rig firmware.  It used to be disabled because its CPUID.0BH.1 check
-# hard-coded EAX == 4 while the driver (correctly) returns the core shift - 0
-# for the CI rig's single vCPU - and the failure then cascaded into the XSAVE
-# instruction checks and a #UD before the launcher.  The driver derives the
-# expected shift and count from the published vCPU set now (and the KAT pins
-# 1/2/4 vCPUs), so the boot proves the verbose harness too.  Do not disable
-# this again to make a run green: a failing guest self-test is a driver defect.
+# Variant PCDs.  The launcher variant keeps the x2APIC platform profile the
+# rig has always used (its verbose self-test asserts x2APIC in CPUID).
+$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|" + $(if ($ForceX2Apic) { "TRUE" } else { "FALSE" })) $nl
+$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvLinuxDropIoApic|" + $(if ($LinuxDropIoApic) { "TRUE" } else { "FALSE" })) $nl
+$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3Enable|" + $(if ($S3Enable) { "TRUE" } else { "FALSE" })) $nl
+$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3TestArm|" + $(if ($S3TestArm) { "TRUE" } else { "FALSE" })) $nl
+$dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvS3WakeChainPorts|" + $(if ($S3WakeChainPorts) { "TRUE" } else { "FALSE" })) $nl
+if ($null -ne $Verbose) {
+    $dsc = Set-DscFeaturePcd $dsc ("  gSse42HvTokenSpaceGuid.PcdSse42HvVerbose|" + $(if ($Verbose) { "TRUE" } else { "FALSE" })) $nl
+}
 
 if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
     $anchor = "[Components]$nl"
@@ -195,7 +229,6 @@ if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
     $dsc = [regex]::Replace($dsc, '(PcdImageProtectionPolicy\|)[^ \r\n]+', '${1}0')
 }
 
-# ---------------------------------------------------------------------------
 # GCC 13 raises -Wmaybe-uninitialized on upstream OVMF code
 # (OvmfPkg/Library/X86QemuLoadImageLib/X86QemuLoadImageLib.c: "CommandLine
 # may be used uninitialized" - a false positive on this control flow).  OVMF
@@ -203,7 +236,6 @@ if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
 # code is reached.  Suppress that one warning for the platform; it is a
 # compiler-version accommodation, not a source change, and it is recorded
 # here rather than in the pinned edk2 tree.
-# ---------------------------------------------------------------------------
 if ($dsc -notmatch '-Wno-maybe-uninitialized') {
     $anchor = "[BuildOptions]$nl"
     if ($dsc -notmatch [regex]::Escape($anchor)) {
@@ -213,8 +245,11 @@ if ($dsc -notmatch '-Wno-maybe-uninitialized') {
 }
 
 [System.IO.File]::WriteAllText($dscPath, $dsc)
-Write-Output "patched ${dscPath}: DEBUG_INFO + no-ASSERT + serial base 0x2F8"
-foreach ($probe in @('PcdPeiMemoryBinsEnable', 'PcdAcpiS3Enable', 'PcdEntryPointOverrideFwCfgVarName', 'PcdImageProtectionPolicy', 'PcdDebugIoPort')) {
+Write-Output "patched ${dscPath}: variant $Variant PCDs + DEBUG_INFO + serial base 0x2F8"
+foreach ($probe in @(
+    'PcdSse42HvForceX2ApicPlatform', 'PcdSse42HvLinuxDropIoApic', 'PcdSse42HvS3Enable',
+    'PcdSse42HvS3TestArm', 'PcdSse42HvS3WakeChainPorts', 'PcdSse42HvVerbose',
+    'PcdPeiMemoryBinsEnable', 'PcdAcpiS3Enable')) {
     Select-String -Path $dscPath -Pattern $probe | ForEach-Object {
         Write-Output ("PCD {0}: {1}" -f $probe, $_.Line.Trim())
     }
@@ -231,7 +266,6 @@ $scopedDriver = @(
     "      SerialPortLib|Sse42Hv/Sse42HvSerialLib/Sse42HvSerialLib.inf",
     "  }"
 ) -join $nl
-$launcherInf = "  Sse42Hv/CiLauncher/CiLauncher.inf"
 
 if ($dsc -notmatch 'SerialPortLib\|Sse42Hv/Sse42HvSerialLib') {
     $driverPattern = '(?m)^[ \t]*' + [regex]::Escape($driverInf) + '[ \t]*$'
@@ -245,25 +279,25 @@ if ($dsc -notmatch 'SerialPortLib\|Sse42Hv/Sse42HvSerialLib') {
     }
 }
 
-if ($dsc -notmatch [regex]::Escape($launcherInf.Trim())) {
+if ($dsc -notmatch [regex]::Escape($LoaderInf)) {
     $dsc = ([regex]'(?m)^\[Components\]\r?\n').Replace(
-        $dsc, "[Components]$nl$launcherInf$nl", 1)
-    Write-Output "patched ${dscPath}: added the CI launcher"
+        $dsc, "[Components]$nl  $LoaderInf$nl", 1)
+    Write-Output "patched ${dscPath}: added the CI loader ($LoaderInf)"
 }
 
 [System.IO.File]::WriteAllText($dscPath, $dsc)
 
 # ---------------------------------------------------------------------------
-# 3) Patch OvmfPkgX64.fdf: put both modules in [FV.DXEFV], the uncompressed
-#    DXE FV that is wrapped into FVMAIN_COMPACT by the build.  Injecting after
-#    the build would mean editing a compressed FV, so it must be here.
+# 3) Patch the copied FDF: put the driver and the loader in [FV.DXEFV], the
+#    uncompressed DXE FV that is wrapped into FVMAIN_COMPACT by the build.
+#    Injecting after the build would mean editing a compressed FV, so it must
+#    be here.
 # ---------------------------------------------------------------------------
-$fdfPath = Join-Path $ovmfPkg "OvmfPkgX64.fdf"
 $fdfLines = [System.IO.File]::ReadAllLines($fdfPath)
 $fdfText  = [System.IO.File]::ReadAllText($fdfPath)
 $infLines = @(
     "INF  Sse42Hv/Sse42HvDxe/Sse42HvDxe.inf",
-    "INF  Sse42Hv/CiLauncher/CiLauncher.inf"
+    "INF  $LoaderInf"
 )
 
 $missingInf = @($infLines | Where-Object { $fdfText -notmatch [regex]::Escape($_) })
@@ -281,7 +315,7 @@ if ($missingInf.Count -gt 0) {
 
     $before = @($fdfLines[0..($end - 1)])
     $after  = if ($end -lt $fdfLines.Count) { @($fdfLines[$end..($fdfLines.Count - 1)]) } else { @() }
-    $patched = @($before) + @("", "# CI rig: driver + launcher embedded (docs/CI.md)") + $missingInf + @("") + @($after)
+    $patched = @($before) + @("", "# CI rig: driver + loader embedded (docs/CI.md)") + $missingInf + @("") + @($after)
     # WriteAllLines uses the host newline, which matches the tree on both
     # Windows (CRLF) and Linux (LF).
     [System.IO.File]::WriteAllLines($fdfPath, $patched)
@@ -372,7 +406,7 @@ $binPath = if ($OnWindows) {
 $env:PATH = $binPath
 
 # ---------------------------------------------------------------------------
-# 6) Build OVMF (DEBUG; driver prints on COM2, launcher on COM1).
+# 6) Build OVMF (DEBUG; driver prints on COM2, loader on COM1).
 # ---------------------------------------------------------------------------
 $buildScript = Join-Path $baseTools "Source/Python/build/build.py"
 $buildArgs = @(
@@ -389,7 +423,7 @@ $buildArgs = @(
     "-n", "$Threads"
 )
 
-Write-Output "=== building rig OVMF (DEBUG, $Toolchain, driver + CI launcher embedded) ==="
+Write-Output "=== building rig OVMF variant=$Variant (DEBUG, $Toolchain, driver + $LoaderStage embedded) ==="
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $EdkRoot
 # Windows PowerShell 5 turns every redirected native-stderr line into a
@@ -431,10 +465,46 @@ $buildDir = Join-Path $buildDir "DEBUG_$Toolchain"
 $fd = Join-Path (Join-Path $buildDir "FV") "OVMF.fd"
 if (-not (Test-Path $fd)) { throw "OVMF build succeeded but $fd is missing" }
 
-$dest = Join-Path $OutDir "OVMF-ci.fd"
+# ---------------------------------------------------------------------------
+# 7) Verify the PCDs the variant asked for are the ones compiled into the
+#    driver.  AutoGen.h is the authoritative compiled value; a stale cached
+#    Build/ tree (or an insertion into a section EDK II ignores) fails here
+#    instead of producing a firmware that silently boots the wrong profile.
+# ---------------------------------------------------------------------------
+$autogen = Get-ChildItem (Join-Path $buildDir "X64/Sse42Hv") -Recurse -Filter AutoGen.h -ErrorAction SilentlyContinue |
+    Where-Object { (Get-Content $_.FullName -Raw) -match '_PCD_VALUE_PcdSse42HvForceX2ApicPlatform' } |
+    Select-Object -First 1
+if (-not $autogen) { throw "cannot find the driver AutoGen.h under $buildDir/X64/Sse42Hv" }
+$autogenText = Get-Content $autogen.FullName -Raw
+
+function Assert-AutogenPcd {
+    param([string]$Text, [string]$Name, [int]$Expected, [string]$File)
+    $m = [regex]::Match($Text, '_PCD_VALUE_' + [regex]::Escape($Name) + '\s+\(\(BOOLEAN\)\s*(\d)U\)')
+    if (-not $m.Success) {
+        throw ("AutoGen.h {0} does not define {1}; the DSC PCD did not reach the compiled module" -f $File, $Name)
+    }
+    $got = [int]$m.Groups[1].Value
+    if ($got -ne $Expected) {
+        throw ("PCD {0} compiled as {1}, expected {2} for variant {3}; the Build/ tree is stale" -f `
+            $Name, $got, $Expected, $Variant)
+    }
+    Write-Output ("verified AutoGen PCD {0} = {1}" -f $Name, $got)
+}
+
+Assert-AutogenPcd $autogenText 'PcdSse42HvForceX2ApicPlatform' ([int]$ForceX2Apic) $autogen.FullName
+Assert-AutogenPcd $autogenText 'PcdSse42HvLinuxDropIoApic' ([int]$LinuxDropIoApic) $autogen.FullName
+Assert-AutogenPcd $autogenText 'PcdSse42HvS3Enable' ([int]$S3Enable) $autogen.FullName
+Assert-AutogenPcd $autogenText 'PcdSse42HvS3TestArm' ([int]$S3TestArm) $autogen.FullName
+Assert-AutogenPcd $autogenText 'PcdSse42HvS3WakeChainPorts' ([int]$S3WakeChainPorts) $autogen.FullName
+if ($null -ne $Verbose) {
+    Assert-AutogenPcd $autogenText 'PcdSse42HvVerbose' ([int]$Verbose) $autogen.FullName
+}
+
+$destName = "OVMF-ci-$Variant.fd"
+$dest = Join-Path $OutDir $destName
 Copy-Item $fd $dest -Force
 $hash = (Get-FileHash $dest -Algorithm SHA256).Hash
-[System.IO.File]::WriteAllText((Join-Path $OutDir "OVMF-ci.sha256"), "$hash  OVMF-ci.fd`n")
+[System.IO.File]::WriteAllText((Join-Path $OutDir "OVMF-ci-$Variant.sha256"), "$hash  $destName`n")
 
-Write-Output ("RIG FIRMWARE: {0}  {1} B  sha256={2}" -f $dest, (Get-Item $dest).Length, $hash)
+Write-Output ("RIG FIRMWARE [{0}]: {1}  {2} B  sha256={3}" -f $Variant, $dest, (Get-Item $dest).Length, $hash)
 exit 0

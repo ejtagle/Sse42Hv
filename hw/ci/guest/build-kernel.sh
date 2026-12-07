@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Build the CI Linux guest kernel from a pinned upstream tag plus the committed
+# config fragment (hw/ci/guest/x86_64_ci.config).  See docs/CI.md.
+#
+# The tarball is pinned by URL *and* SHA256, so a moved tag or a tampered
+# mirror fails the job instead of silently changing the guest.  Nothing is
+# committed: the bzImage is a CI artifact and is cached by the workflow.
+#
+# Usage:
+#   hw/ci/guest/build-kernel.sh --tag v6.10.14 \
+#       --sha256 55e5... --out kernel-out [--jobs N]
+#
+# Requires: curl, xz, tar, make, gcc, flex, bison, bc, libelf-dev, libssl-dev.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+FRAGMENT="$ROOT/hw/ci/guest/x86_64_ci.config"
+
+TAG=""
+SHA256=""
+OUT="kernel-out"
+JOBS="$(nproc 2>/dev/null || echo 2)"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --tag) TAG="$2"; shift 2 ;;
+        --sha256) SHA256="$2"; shift 2 ;;
+        --out) OUT="$2"; shift 2 ;;
+        --jobs) JOBS="$2"; shift 2 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+if [ -z "$TAG" ] || [ -z "$SHA256" ]; then
+    echo "usage: $0 --tag vX.Y.Z --sha256 <tarball sha256> --out DIR" >&2
+    exit 2
+fi
+
+case "$TAG" in
+    v6.*) SERIES="v6.x" ;;
+    v5.*) SERIES="v5.x" ;;
+    *) echo "unsupported tag series: $TAG" >&2; exit 2 ;;
+esac
+
+TARBALL="linux-${TAG#v}.tar.xz"
+URL="https://cdn.kernel.org/pub/linux/kernel/${SERIES}/${TARBALL}"
+
+mkdir -p "$OUT"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+echo "=== fetching $URL ==="
+curl -fL --retry 3 --retry-delay 2 -o "$WORK/$TARBALL" "$URL"
+echo "$SHA256  $WORK/$TARBALL" | sha256sum -c -
+echo "tarball sha256 verified: $SHA256"
+
+tar -C "$WORK" -xf "$WORK/$TARBALL"
+SRC="$WORK/linux-${TAG#v}"
+test -d "$SRC" || { echo "expected source tree $SRC missing" >&2; exit 1; }
+
+cd "$SRC"
+echo "=== defconfig + fragment ($(basename "$FRAGMENT")) ==="
+make -s ARCH=x86_64 defconfig
+bash "$ROOT/hw/ci/guest/merge-fragment.sh" "$SRC" "$FRAGMENT"
+
+echo "=== verifying the merged .config ==="
+require_set() {
+    if ! grep -q "^$1=y$" .config; then
+        echo "CONFIG $1 is not =y after the merge" >&2
+        exit 1
+    fi
+}
+
+require_unset() {
+    if grep -q "^$1=y$" .config; then
+        echo "CONFIG $1 is unexpectedly =y after the merge" >&2
+        exit 1
+    fi
+}
+
+require_set CONFIG_SMP
+require_set CONFIG_X86_X2APIC
+require_set CONFIG_ACPI
+require_set CONFIG_SUSPEND
+require_set CONFIG_ACPI_SLEEP
+require_set CONFIG_BLK_DEV_INITRD
+require_set CONFIG_DEVTMPFS
+require_set CONFIG_BINFMT_ELF
+require_unset CONFIG_MODULES
+require_unset CONFIG_RANDOMIZE_BASE
+echo "merged config: SMP, X2APIC, ACPI S3, initrd, no modules, no KASLR"
+
+echo "=== building bzImage (-j$JOBS) ==="
+make -j"$JOBS" ARCH=x86_64 bzImage
+
+cp arch/x86/boot/bzImage "$OUT/bzImage"
+cp .config "$OUT/kernel.config"
+make -s ARCH=x86_64 kernelrelease > "$OUT/kernel.release"
+test -s "$OUT/bzImage" || { echo "bzImage not produced" >&2; exit 1; }
+
+echo "kernel: $(cat "$OUT/kernel.release")  $(wc -c < "$OUT/bzImage") bytes bzImage"
+sha256sum "$OUT/bzImage"

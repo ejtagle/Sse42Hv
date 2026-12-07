@@ -17,24 +17,31 @@
 #   * Bochs 3.1 is rebuilt from the pinned upstream commit + the five harness
 #     patches (verify.yml only proves the patches apply; this proves they
 #     compile and that the emulator runs).
-#   * The patched remote debugger channel works: the same client talks to the
-#     POSIX Unix-domain socket that talks to the Windows named pipe, with the
-#     same <bochs:N> framing and re-accept-per-command semantics.
-#   * OVMF (BSD-licensed, built here from pinned edk2 + the CI-only launcher)
-#     loads Sse42HvDxe as a DXE driver; the driver's KAT battery runs to
-#     completion with 0 failures, the entry path reaches the deferred launch,
-#     and the launcher's ExitBootServices handoff VMLAUNCHes the BSP.
-#   * The post-VMLAUNCH guest executes CPUID and sees this hypervisor's own
-#     "Sse42HvDxe" vendor signature, so the run is not a bare-metal fallback.
-#   * No triple fault / VM-entry failure / reset marker appears.
+#   * The patched remote debugger channel works (POSIX Unix-domain socket).
+#   * OVMF (BSD-licensed, built here from pinned edk2) loads Sse42HvDxe as a
+#     DXE driver; the driver's KAT battery runs to completion with 0 failures,
+#     the entry path reaches the deferred launch, and ExitBootServices
+#     VMLAUNCHes the BSP.
+#   * The original launcher arm: the post-VMLAUNCH guest executes CPUID and
+#     sees this hypervisor's own "Sse42HvDxe" vendor signature, so the run is
+#     not a bare-metal fallback.
+#   * The Linux arms: harness/SelfTest loads a Linux 6.10.14 kernel built in
+#     this workflow from the pinned upstream tarball + the committed config
+#     fragment, and a libc-free initramfs built from hw/ci/guest.  The guest
+#     proves:
+#       - linux-2cpu    the kernel boots under VMX and brings up two CPUs;
+#       - linux-x2apic  the kernel actually uses x2APIC on the x2APIC
+#                       platform profile (dmesg + a type-9-only MADT);
+#       - linux-s3      a 2-vCPU ACPI S3 suspend/resume through the Bochs
+#                       wake-vector patch: the BSP suspends, OVMF's S3 resume
+#                       runs, the driver re-arms VMX from the boot-script
+#                       dispatch, the AP is parked and re-launched, and the
+#                       guest resumes with cpu1 back online.
+#   * No triple fault / VM-entry failure / panic marker appears.
 #
-# What it does NOT prove: anything about real hardware, S3 resume, or a real
-# OS.  There is no guest OS and no WinPE here; the "guest" is a CI-only
-# launcher that halts after a bounded workload.  See docs/CI.md.
-#
-# S3 is NOT covered.  A 2-vCPU S3 arm would need a guest that writes PM1a_CNT
-# and a firmware resume path; without an OS payload that is not cheap, so it
-# is deliberately out of scope and documented as unverified.
+# What it does NOT prove: anything about real hardware, or that S3 works on a
+# board.  The guest is a CI-only Linux image; there is no WinPE, no
+# proprietary payload and no disk.  See docs/CI.md.
 
 name: rig
 
@@ -53,13 +60,16 @@ concurrency:
 env:
   BOCHS_SHA: 8012eb41ac32fbab381307a0f2debe75a59902d9
   EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
+  # Linux 6.10.14, the kernel the local rigs booted (docs/V57D_PANIC_AND_ENTRY.md).
+  # The SHA256 is the kernel.org sha256sums.asc value for that release.
+  LINUX_TAG: v6.10.14
+  LINUX_SHA256: 55e5bcbc68d66776fc46896291f0a24844beb57817345a854d65e3d055fa423e
 
 jobs:
   # ---------------------------------------------------------------------------
   # Bochs: baseline + the five patches, built with the host's GCC.  Cached by
-  # the exact baseline commit + patch hashes + the configure arguments.  This
-  # is the slow part on a cold cache (about 3-6 minutes); a warm cache is a
-  # download.
+  # the exact baseline commit + patch hashes.  This is the slow part on a cold
+  # cache (about 3-6 minutes); a warm cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
     name: build Bochs 3.1 + 5 patches (Linux, configure/make)
@@ -207,15 +217,84 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # OVMF: built from pinned edk2 with Sse42HvDxe and the CI launcher embedded
-  # in the DXE firmware volume.  No disk image is needed, so the OVMF ATA
-  # BlockIo limitation documented in hw/docs/project/BOCHS_TEST_RIG.md cannot
-  # block the rig.
+  # Linux guest: the kernel is built here from the pinned upstream tarball +
+  # hw/ci/guest/x86_64_ci.config, and the initramfs/containers are built from
+  # hw/ci/guest.  Nothing is committed and nothing is downloaded except the
+  # pinned kernel.org tarball (SHA256-verified).  The built kernel is cached by
+  # tag + fragment hash; the initramfs is rebuilt every run because it is
+  # small and its sources are the thing under test.
+  # ---------------------------------------------------------------------------
+  kernel:
+    name: build Linux 6.10.14 guest (pinned tag + config fragment)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Install the kernel and guest build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential flex bison bc libelf-dev libssl-dev \
+            xz-utils curl file binutils gzip
+
+      - name: Restore the built kernel
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: kernel-out
+          # Keyed by the pinned tag, the config fragment and the scripts that
+          # shape the build.  The init/initramfs sources are deliberately NOT
+          # part of this key: they do not change the kernel image and are
+          # rebuilt unconditionally below.
+          key: linux-${{ runner.os }}-${{ env.LINUX_TAG }}-v1-${{ hashFiles('hw/ci/guest/x86_64_ci.config', 'hw/ci/guest/build-kernel.sh', 'hw/ci/guest/merge-fragment.sh') }}
+
+      - name: Build the pinned Linux kernel
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash hw/ci/guest/build-kernel.sh \
+            --tag "$LINUX_TAG" --sha256 "$LINUX_SHA256" \
+            --out kernel-out --jobs "$(nproc)"
+
+      - name: Show the cached kernel identity
+        run: |
+          set -euo pipefail
+          test -s kernel-out/bzImage
+          cat kernel-out/kernel.release
+          sha256sum kernel-out/bzImage
+
+      - name: Build the guest init, initramfs and containers
+        run: |
+          set -euo pipefail
+          chmod +x hw/ci/guest/*.sh
+          bash hw/ci/guest/build-guest.sh kernel-out/bzImage guest-out
+
+      - name: Upload the guest artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-guest
+          path: guest-out/
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # OVMF: built from pinned edk2 with Sse42HvDxe and one CI-only loader
+  # embedded in the DXE firmware volume.  Three variants are built from the
+  # same edk2 tree:
+  #   launcher : x2APIC profile + CiLauncher (the original, no-OS arm).
+  #   linux    : xAPIC profile + S3 armed + harness/SelfTest (2-CPU and S3 arms).
+  #   x2       : x2APIC profile + harness/SelfTest (the x2APIC arm).
+  # Each variant gets a fresh copy of OvmfPkgX64.dsc/fdf and its compiled PCDs
+  # are checked from AutoGen.h, so a stale Build/ cache cannot silently boot
+  # the previous variant.
   # ---------------------------------------------------------------------------
   ovmf:
-    name: build rig OVMF with driver + launcher embedded (Linux, CLANGPDB)
+    name: build rig OVMF variants with driver + CI loader (Linux, CLANGPDB)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Check out the pushed commit
@@ -228,22 +307,17 @@ jobs:
             build-essential uuid-dev nasm acpica-tools python3 clang lld llvm
 
       # One cache for edk2 + BaseTools + the submodules + the OVMF build
-      # objects.  Keyed by the edk2 commit and the runner OS (the Windows twin
-      # of this cache holds PE/COFF host tools and must never be restored
-      # here).  Our own modules are always recompiled from the checked-out
-      # sources, which is cheaper than rebuilding all of OVMF and cannot serve
-      # a stale driver.
+      # objects.  Keyed by the edk2 commit, the runner OS and the prepare
+      # script (the script patches the platform DSC/FDF; a cached Build/ tree
+      # keyed only by the upstream commit reuses stale AutoGen).
       - name: Restore edk2, BaseTools, submodules and the OVMF object cache
         id: edk2-cache
         uses: actions/cache@v4
         with:
           path: edk2
-          # v5 uses CLANGPDB (the toolchain every historical rig used) and
-          # includes the hash of prepare-ovmf.ps1: the script patches the
-          # platform DSC (PCDs), and a cached Build/ tree keyed only by the edk2
-          # commit reuses stale AutoGen.h/objects, so a PCD change used to have
-          # no effect on the built firmware at all.
-          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v5-${{ hashFiles('.github/scripts/prepare-ovmf.ps1') }}
+          # v6: variant-aware prepare-ovmf.ps1 (three DSC/FDF copies, PCD
+          # assertions in AutoGen.h).
+          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v6-${{ hashFiles('.github/scripts/prepare-ovmf.ps1') }}
 
       - name: Fetch edk2 ${{ env.EDK2_SHA }}
         if: steps.edk2-cache.outputs.cache-hit != 'true'
@@ -259,8 +333,7 @@ jobs:
       # MdePkg.dec's [Includes] needs MipiSysT; MdeModulePkg's private Brotli
       # include is used by the decompress libraries; CryptoPkg.dec lists the
       # MbedTls path and SecurityPkg.dec lists libspdm, so both are needed to
-      # parse those packages; OVMF needs OpenSSL (prepare-ovmf.ps1 also
-      # initialises OpenSSL as a fallback).  Run even on a cache hit so
+      # parse those packages; OVMF needs OpenSSL.  Run even on a cache hit so
       # pre-fix caches are repaired.
       - name: Ensure the edk2 submodules the build parses
         run: |
@@ -285,13 +358,8 @@ jobs:
           done
 
       # edksetup's Linux job: build the native host tools and create Conf/.
-      # The firmware itself is built with CLANGPDB.  That is the toolchain
-      # every historical rig used, and lld-link emits the PE image directly;
-      # the GCC-family build compiles and links but its PEI/SEC exception
-      # path reset-loops in Bochs (exception 14 at the handler stack), which
-      # is a firmware-toolchain problem, not a driver one.  The driver still
-      # compiles and links under GCC in the build.yml path and in local GCC
-      # checks; this job's product is a bootable emulated firmware.
+      # The firmware itself is built with CLANGPDB, the toolchain every
+      # historical rig used; lld-link emits the PE image directly.
       - name: Build EDK II BaseTools (native, Linux)
         if: steps.edk2-cache.outputs.cache-hit != 'true'
         run: |
@@ -305,22 +373,30 @@ jobs:
           done
           test -x edk2/BaseTools/BinWrappers/PosixLike/GenFw
 
-      - name: Force our modules (only) to rebuild from this commit
+      - name: Build the launcher, linux and x2 firmware variants
         run: |
-          rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/X64/Sse42Hv"
+          set -euo pipefail
+          chmod +x .github/scripts/*.sh || true
+          for variant in launcher linux x2; do
+            echo "=== $variant ==="
+            # Our package only: a stale AutoGen.h would compile the previous
+            # variant's PCDs into the driver.  prepare-ovmf.ps1 re-checks the
+            # compiled values after every build as a second gate.
+            rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/X64/Sse42Hv"
+            pwsh -NoProfile -File .github/scripts/prepare-ovmf.ps1 \
+              -EdkRoot "$PWD/edk2" \
+              -RepoRoot "$PWD" \
+              -OutDir out/ci-rig \
+              -Variant "$variant" \
+              -Toolchain CLANGPDB \
+              -PythonCommand python3 \
+              -Threads 4
+          done
+          test -f out/ci-rig/OVMF-ci-launcher.fd
+          test -f out/ci-rig/OVMF-ci-linux.fd
+          test -f out/ci-rig/OVMF-ci-x2.fd
 
-      - name: Build OVMF with Sse42HvDxe and the CI launcher embedded
-        shell: pwsh
-        run: |
-          ./.github/scripts/prepare-ovmf.ps1 `
-            -EdkRoot (Resolve-Path edk2).Path `
-            -RepoRoot (Resolve-Path .).Path `
-            -OutDir out/ci-rig `
-            -Toolchain CLANGPDB `
-            -PythonCommand python3 `
-            -Threads 4
-
-      - name: Upload the rig firmware
+      - name: Upload the rig firmware variants
         uses: actions/upload-artifact@v4
         with:
           name: ovmf-ci-firmware
@@ -328,15 +404,16 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Record the firmware hash
-        run: cat out/ci-rig/OVMF-ci.sha256
+      - name: Record the firmware hashes
+        run: |
+          set -euo pipefail
+          cat out/ci-rig/OVMF-ci-*.sha256
 
   # ---------------------------------------------------------------------------
-  # Boot: a tiny headless Bochs run and strict assertions.  No disk, no OS,
-  # no WinPE.
+  # Boot: the original no-OS launcher arm.  No disk, no guest OS, one vCPU.
   # ---------------------------------------------------------------------------
   boot:
-    name: boot in Bochs and assert KAT + launch + no crash (Linux)
+    name: boot launcher arm in Bochs and assert KAT + launch + no crash (Linux)
     needs: [bochs, ovmf]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -363,79 +440,218 @@ jobs:
           mkdir -p rig
           python3 tools/kat_registration.py | tee rig/kat-audit.txt
 
-      - name: Write the headless bochsrc
-        run: |
-          set -euo pipefail
-          root="$PWD/rig"
-          chmod +x "$root/bochs/bochs"
-          cat > rig/bochsrc.txt <<EOF
-          # CI-only: OVMF from romimage, no disk, no network, no GUI.
-          megs: 1024
-          romimage: file="$root/ovmf/OVMF-ci.fd", address=0xffc00000
-          vgaromimage: file="$root/bochs/VGABIOS-lgpl-latest.bin"
-          cpu: count=1, model=core2_penryn_t9600, ips=400000000
-          display_library: nogui
-          vga: extension=vbe
-          fw_cfg: enabled=1
-          com1: enabled=1, mode=file, dev="$root/com1.out"
-          com2: enabled=1, mode=file, dev="$root/com2.out"
-          log: "$root/bochs.log"
-          panic: action=report
-          error: action=report
-          clock: sync=none, time0=local
-          port_e9_hack: enabled=1
-          EOF
-          cat rig/bochsrc.txt
-
       - name: Run Bochs headless and stop at the launcher's completion marker
         run: |
           set -euo pipefail
-          ./rig/bochs/bochs -q -unlock -f rig/bochsrc.txt \
-            > rig/bochs.stdout.txt 2> rig/bochs.stderr.txt &
-          pid=$!
-          hit=0
-          for _ in $(seq 1 120); do
-            sleep 2
-            if [ -f rig/com1.out ] && grep -q "guest workload done - halting" rig/com1.out; then
-              hit=1
-              break
-            fi
-            if ! kill -0 "$pid" 2>/dev/null; then
-              break
-            fi
-          done
-          if kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-          fi
-          sleep 1
-          echo "marker_seen=$hit"
-          for f in com1.out com2.out bochs.log; do
-            if [ -f "rig/$f" ]; then
-              echo "$f bytes: $(wc -c < "rig/$f")"
-            fi
-          done
-          if [ "$hit" -ne 1 ]; then
-            echo "--- bochs stderr ---"
-            cat rig/bochs.stderr.txt || true
-            echo "--- com1 tail ---"
-            tail -40 rig/com1.out 2>/dev/null || true
-            echo "--- com2 tail ---"
-            tail -40 rig/com2.out 2>/dev/null || true
-          fi
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          cp rig/ovmf/OVMF-ci-launcher.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 1 --mode launcher \
+            --marker "CI-LAUNCHER: guest workload done" --timeout 300
 
       - name: "Assert: KAT total/0, driver banner, deferred VMLAUNCH, guest CPUID, no crash"
         shell: pwsh
         run: |
           ./.github/scripts/assert-rig.ps1 `
             -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
-            -KatAudit rig/kat-audit.txt
+            -KatAudit rig/kat-audit.txt -Mode launcher
 
       - name: Upload the serial captures and Bochs log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rig-output
+          name: rig-output-launcher
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Boot: Linux 2-CPU arm.  Replaces the missing Clover /init arm: the kernel
+  # must boot under VMX and bring both vCPUs up.
+  # ---------------------------------------------------------------------------
+  boot-linux-2cpu:
+    name: boot Linux 2-CPU guest in Bochs and assert SMP + KAT (Linux)
+    needs: [bochs, ovmf, kernel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Download the Linux guest
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-guest
+          path: rig/guest
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        run: |
+          set -o pipefail
+          mkdir -p rig
+          python3 tools/kat_registration.py | tee rig/kat-audit.txt
+
+      - name: Run Bochs headless and stop at the guest's completion marker
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          cp rig/ovmf/OVMF-ci-linux.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
+            --guest rig/guest/guest-normal.bin \
+            --marker "GUEST: DONE" --timeout 900
+
+      - name: "Assert: KAT total/0, Linux boot under VMX, 2 CPUs online, no crash"
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
+            -KatAudit rig/kat-audit.txt -Mode linux-2cpu
+
+      - name: Upload the serial captures and Bochs log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-linux-2cpu
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Boot: x2APIC arm.  The guest kernel must actually use x2APIC (its own
+  # dmesg), and the APIC table must be type-9 only.
+  # ---------------------------------------------------------------------------
+  boot-linux-x2apic:
+    name: boot Linux x2APIC guest in Bochs and assert x2APIC + KAT (Linux)
+    needs: [bochs, ovmf, kernel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Download the Linux guest
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-guest
+          path: rig/guest
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        run: |
+          set -o pipefail
+          mkdir -p rig
+          python3 tools/kat_registration.py | tee rig/kat-audit.txt
+
+      - name: Run Bochs headless and stop at the guest's completion marker
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          cp rig/ovmf/OVMF-ci-x2.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
+            --guest rig/guest/guest-normal.bin \
+            --marker "GUEST: DONE" --timeout 900
+
+      - name: "Assert: x2APIC MADT rewrite, kernel x2APIC evidence, 2 CPUs, KAT"
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
+            -KatAudit rig/kat-audit.txt -Mode linux-x2apic
+
+      - name: Upload the serial captures and Bochs log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-linux-x2apic
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Boot: S3 arm.  2 vCPU because a single-vCPU resume does not exercise the AP
+  # park/re-arm path.  The guest requests ACPI S3; the driver traps the
+  # PM1a_CNT write, parks the AP, announces the wake chain, and Bochs patch
+  # 0002 resumes the CPU at that vector; OVMF's S3 resume runs and the driver
+  # re-arms VMX from the boot-script dispatch.
+  # ---------------------------------------------------------------------------
+  boot-linux-s3:
+    name: boot Linux 2-vCPU S3 guest in Bochs and assert suspend/resume (Linux)
+    needs: [bochs, ovmf, kernel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Download the Linux guest
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-guest
+          path: rig/guest
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        run: |
+          set -o pipefail
+          mkdir -p rig
+          python3 tools/kat_registration.py | tee rig/kat-audit.txt
+
+      - name: Run Bochs headless and stop at the guest's completion marker
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          cp rig/ovmf/OVMF-ci-linux.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
+            --guest rig/guest/guest-s3.bin \
+            --marker "GUEST: DONE" --timeout 1200
+
+      - name: "Assert: S3 armed, AP parked, WAKE-OK, BSP re-launched, cpu1 online, KAT"
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/com1.out -Com2 rig/com2.out -BochsLog rig/bochs.log `
+            -KatAudit rig/kat-audit.txt -Mode linux-s3
+
+      - name: Upload the serial captures and Bochs log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-linux-s3
           path: rig/
           if-no-files-found: warn
           retention-days: 14

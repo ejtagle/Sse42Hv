@@ -50,7 +50,13 @@ STATIC EFI_GUID  mInitrdMediaGuid = LINUX_EFI_INITRD_MEDIA_GUID;
 // Kernel command line, passed through either the EFI stub's LoadOptions or the
 // boot protocol's cmd_line_ptr.
 //
-STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 ignore_loglevel earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 memblock=debug intremap=off";
+// CI rig command line: COM1 is the guest console (the driver owns COM2), the
+// early console must be up before the real 8250 driver binds so a boot that
+// dies in early setup is still visible, and loglevel=7 keeps the kernel's
+// own KERN_INFO evidence (smp, x2apic, PM) on the wire.  The
+// `acpi_rsdp=0x...` parameter is appended by BootBzImage below.
+//
+STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 loglevel=7 earlycon=uart8250,io,0x3f8 intremap=off nokaslr";
 
 //
 // EFI_LOADED_IMAGE_PROTOCOL.LoadOptions is CHAR16* per the UEFI spec, and the

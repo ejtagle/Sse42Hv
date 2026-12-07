@@ -6,20 +6,39 @@
 # total is read from the run and checked against the number of KAT_PASS sites
 # in the source, so adding a KAT does not require editing this file.
 #
+# Modes:
+#   launcher      the original arm: no guest OS, CiLauncher halts after a
+#                 bounded CPUID workload and prints the hypervisor's own vendor
+#                 leaf.
+#   linux-2cpu    harness/SelfTest boots the Linux guest; the guest must report
+#                 two processors and both online.
+#   linux-x2apic  same guest on the x2APIC firmware profile; the guest must
+#                 report that the kernel is using x2APIC and that the APIC
+#                 table is x2APIC-only.
+#   linux-s3      same guest with S3_ARM=1 on the xAPIC+S3 firmware; the guest
+#                 must request ACPI S3, the hypervisor must run its park /
+#                 re-arm chain, the machine must resume, and cpu1 must be back
+#                 online.
+#
 #   powershell -File .github\scripts\assert-rig.ps1 `
 #       -Com1 out\ci-rig\com1.out -Com2 out\ci-rig\com2.out `
-#       -BochsLog out\ci-rig\bochs.log -KatAudit out\ci-rig\kat-audit.txt
+#       -BochsLog out\ci-rig\bochs.log -KatAudit out\ci-rig\kat-audit.txt `
+#       -Mode linux-s3
 
 param(
     [Parameter(Mandatory = $true)][string]$Com1,
     [Parameter(Mandatory = $true)][string]$Com2,
     [Parameter(Mandatory = $true)][string]$BochsLog,
-    [string]$KatAudit = ""
+    [string]$KatAudit = "",
+    [ValidateSet("launcher", "linux-2cpu", "linux-x2apic", "linux-s3")]
+    [string]$Mode = "launcher"
 )
 
 $ErrorActionPreference = "Stop"
 
 $errors = New-Object System.Collections.Generic.List[string]
+$isLinux = $Mode -ne "launcher"
+$expectedCpus = if ($isLinux) { 2 } else { 1 }
 
 function Read-Text([string]$Path) {
     # .NET APIs, not Test-Path/Get-Content: the latter go through the
@@ -83,21 +102,29 @@ if ($katTotal -lt $floor) {
 }
 
 # ---------------------------------------------------------------------------
-# The driver banner / entry path (all DEBUG_INFO on COM2).
+# The driver banner / entry path (all DEBUG_INFO on COM2).  The CPU count is
+# part of the claim: 1 vCPU for the original launcher arm, 2 for every Linux
+# arm (S3 must exercise the AP park/re-arm path, not a single-CPU resume).
 # ---------------------------------------------------------------------------
 Need "KAT harness begin"            $com2 '\[KAT\] === Emulator KAT harness begin ==='
-Need "driver CPU detection line"    $com2 '\[Sse42Hv\] detected \d+ logical CPU\(s\)'
+Need "driver CPU detection line"    $com2 ("\[Sse42Hv\] detected " + $expectedCpus + " logical CPU\(s\)")
 Need "driver VMX initialisation"    $com2 '\[Sse42Hv\] initialising VMX'
 Need "deferred launch decision"     $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
 Need "ExitBootServices bookkeeping" $com2 '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
-#
-# The verbose guest self-test runs in VMX non-root and is part of the claim:
-# it is exactly the CPUID.0BH.1 check whose hard-coded EAX == 4 killed the
-# boot on the single-vCPU rig.  A failing (or silently disabled) self-test
-# must not pass this gate.
-#
-Need "verbose guest self-test"      $com2 '\[Sse42Hv\] === GUEST SELF-TEST PASSED'
+Forbid "deferred launch failure"    $com2 'deferred launch FAILED'
 Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
+
+if (-not $isLinux) {
+    #
+    # The verbose guest self-test runs in VMX non-root and is part of the
+    # launcher arm's claim: it is exactly the CPUID.0BH.1 check whose
+    # hard-coded EAX == 4 killed the boot on the single-vCPU rig.  The Linux
+    # arms use the private rigs' xAPIC profile, where PcdSse42HvVerbose is
+    # FALSE because the self-test asserts CPUID.1:ECX[21] (x2APIC), which the
+    # xAPIC profile hides.
+    #
+    Need "verbose guest self-test"  $com2 '\[Sse42Hv\] === GUEST SELF-TEST PASSED'
+}
 
 $driverLines = ([regex]::Matches($com2, '(?m)^\[Sse42Hv\]')).Count
 if ($driverLines -lt 10) {
@@ -105,20 +132,7 @@ if ($driverLines -lt 10) {
 }
 
 # ---------------------------------------------------------------------------
-# The launcher: ReadyToBoot hook, EBS handoff, and the post-VMLAUNCH guest
-# workload.  The CPUID vendor values are the driver's own "Sse42HvDxe"
-# signature; a failed VMLAUNCH would return the host CPU's values instead.
-# ---------------------------------------------------------------------------
-Need "launcher DXE entry"          $com1 'CI-LAUNCHER: DXE driver entry reached'
-Need "launcher RTB armed"          $com1 'CI-LAUNCHER: ReadyToBoot notification armed'
-Need "launcher RTB call"           $com1 'CI-LAUNCHER: ReadyToBoot - calling ExitBootServices'
-Need "launcher EBS returned"       $com1 'CI-LAUNCHER: ExitBootServices returned'
-Need "guest CPUID vendor leaf"     $com1 'guest CPUID\.40000000H eax=0x[0-9A-F]{16} ebx=0x0000000034657353 ecx=0x0000000044764832 edx=0x0000000000006578'
-Need "guest workload finished"     $com1 'CI-LAUNCHER: guest workload done'
-
-# ---------------------------------------------------------------------------
-# Failure paths that must not appear (these are the markers the project's
-# crash_detect / verify scripts treat as a failed boot).
+# Every arm: no crash / panic / fail-stop marker, and no Bochs panic.
 # ---------------------------------------------------------------------------
 Forbid "launch gate refusal"   $com2 'launch gate: (REFUSING|refusing)'
 Forbid "BSP launch failure"    $com2 '\[Sse42Hv\] BSP launch failed'
@@ -129,10 +143,79 @@ Forbid "VM-entry failure"      $com2 'VM-entry failure'
 Forbid "FATAL-HALT"            $com2 'FATAL-HALT'
 Forbid "bochs panic"           $log  '>>PANIC<<|BX_PANIC|triple fault|VM-entry failure'
 
+if (-not $isLinux) {
+    # -----------------------------------------------------------------------
+    # The launcher: ReadyToBoot hook, EBS handoff, and the post-VMLAUNCH guest
+    # workload.  The CPUID vendor values are the driver's own "Sse42HvDxe"
+    # signature; a failed VMLAUNCH would return the host CPU's values instead.
+    # -----------------------------------------------------------------------
+    Need "launcher DXE entry"          $com1 'CI-LAUNCHER: DXE driver entry reached'
+    Need "launcher RTB armed"          $com1 'CI-LAUNCHER: ReadyToBoot notification armed'
+    Need "launcher RTB call"           $com1 'CI-LAUNCHER: ReadyToBoot - calling ExitBootServices'
+    Need "launcher EBS returned"       $com1 'CI-LAUNCHER: ExitBootServices returned'
+    Need "guest CPUID vendor leaf"     $com1 'guest CPUID\.40000000H eax=0x[0-9A-F]{16} ebx=0x0000000034657353 ecx=0x0000000044764832 edx=0x0000000000006578'
+    Need "guest workload finished"     $com1 'CI-LAUNCHER: guest workload done'
+} else {
+    # -----------------------------------------------------------------------
+    # The Linux arms.  COM1 is the guest console; the loader is
+    # harness/SelfTest, the kernel is the pinned CI guest, and the last line
+    # is the guest init's own completion marker.
+    # -----------------------------------------------------------------------
+    Need "loader entry"                $com1 '\[SELFTEST\] entry'
+    Need "loader container"            $com1 '\[SELFTEST\] container: hv=0x0 kernel=0x[0-9A-Fa-f]+ initrd=0x[0-9A-Fa-f]+'
+    Need "loader kernel scheduled"     $com1 '\[SELFTEST\] kernel boot scheduled at ReadyToBoot'
+    Need "loader bzImage parsed"       $com1 '\[SELFTEST\] bzImage: setup=0x[0-9A-Fa-f]+ kernel=0x[0-9A-Fa-f]+'
+    Need "loader boot protocol"        $com1 '\[SELFTEST\] bzImage: booting via the 32-bit boot protocol'
+    Need "loader 64-bit entry"         $com1 '\[SELFTEST\] bzImage: entering the 64-bit entry point'
+    Need "kernel version"              $com1 'Linux version 6\.10\.14'
+    Need "kernel ran init"             $com1 'Run /init as init process'
+    Need "guest banner"                $com1 'GUEST: entry build='
+    Need "guest kernel version"        $com1 'GUEST: kver=Linux version 6\.10\.14'
+    Need "guest processor count"       $com1 'GUEST: cpuinfo processors=2'
+    Need "guest online set"            $com1 'GUEST: online=\[0-1\]'
+    Need "guest completion marker"     $com1 'GUEST: DONE'
+
+    Forbid "kernel panic"              $com1 'Kernel panic'
+    Forbid "guest SMP failure"         $com1 'GUEST: SMP-FAIL'
+    Forbid "guest CPU1 failure"        $com1 'CPU1 failed to report alive state'
+    Forbid "kernel BUG"                $com1 'BUG: unable to handle'
+
+    # The guest's own SMP verdict is required for every Linux arm.
+    Need "guest SMP pass marker"       $com1 'GUEST: SMP-OK'
+    Need "kernel SMP count"            $com1 'smp: Brought up 1 node, 2 CPUs'
+    Forbid "kernel counted one CPU"    $com1 'smp: Brought up 1 node, 1 CPU'
+
+    if ($Mode -eq "linux-x2apic") {
+        Need "x2APIC MADT rewrite armed" $com2 'MADT-REWRITE: ARMED profile=x2apic'
+        Need "x2APIC kernel evidence"    $com1 '(?i)x2apic: enabled by BIOS'
+        Need "guest APIC table"          $com1 'GUEST: madt type9=2 type0=0'
+        Need "guest x2APIC pass marker"  $com1 'GUEST: X2APIC-OK'
+        Forbid "guest x2APIC absent"     $com1 'GUEST: X2APIC-ABSENT'
+    }
+
+    if ($Mode -eq "linux-s3") {
+        Need "S3 armed in the driver"     $com2 'S3 ARMED: dispatch hook'
+        Need "S3 parked the AP"           $com2 'S3 ENTRY: parking 1 AP\(s\)'
+        Need "guest selected deep sleep"  $com1 'GUEST: mem_sleep now = \[.*\[deep\]\]'
+        Need "guest requested S3"         $com1 "S3INIT: writing 'mem' to /sys/power/state"
+        Need "guest resumed"              $com1 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
+        Need "firmware S3 resume dispatch" $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor'
+        Need "BSP re-launched as guest"   $com2 'S3 resume: BSP re-launched into VMX non-root'
+        Need "guest cpu1 back online"     $com1 'GUEST: S3-OK cpu1_online=1'
+        Forbid "S3 refused"               $com2 'S3 refused'
+        Forbid "S3 wake/re-arm failure"   $com2 'S3 wake/re-arm failed'
+        Forbid "S3 sleep did not take"    $com2 'S3 sleep did not take'
+        Forbid "S3 not armed"             $com2 'S3 resume support not armed'
+        Forbid "guest S3 failure"         $com1 'GUEST: S3-FAIL'
+        Forbid "guest S3INIT failure"     $com1 'S3INIT: FAIL'
+    }
+}
+
+Write-Output "assert mode          : $Mode (expected $expectedCpus vCPU)"
 Write-Output "KAT total reported   : $katTotal (floor from source: $floor)"
 Write-Output "driver lines (COM2)  : $driverLines"
 Write-Output "driver log bytes     : $($com2.Length)"
-Write-Output "launcher log bytes   : $($com1.Length)"
+Write-Output "guest/launcher bytes : $($com1.Length)"
 Write-Output "bochs log bytes      : $($log.Length)"
 
 if ($errors.Count -gt 0) {
@@ -142,6 +225,15 @@ if ($errors.Count -gt 0) {
     exit 1
 }
 
+$claim = if ($Mode -eq "launcher") {
+    "KAT $katTotal/0, driver entry path, deferred VMLAUNCH, guest CPUID under VMX, no crash markers"
+} elseif ($Mode -eq "linux-2cpu") {
+    "KAT $katTotal/0, Linux 6.10 guest booted under VMX, 2 CPUs online, no crash markers"
+} elseif ($Mode -eq "linux-x2apic") {
+    "KAT $katTotal/0, Linux 6.10 guest under VMX on the x2APIC platform profile (kernel uses x2APIC, MADT type-9 only), 2 CPUs online, no crash markers"
+} else {
+    "KAT $katTotal/0, Linux 6.10 guest, 2-vCPU ACPI S3 suspend/resume through the Bochs wake-vector patch, AP parked and cpu1 back online, no crash markers"
+}
 Write-Output ""
-Write-Output "RIG ASSERTION: PASS - KAT $katTotal/0, driver entry path, deferred VMLAUNCH, guest CPUID under VMX, no crash markers"
+Write-Output "RIG ASSERTION: PASS - $claim"
 exit 0
