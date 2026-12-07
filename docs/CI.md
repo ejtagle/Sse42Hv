@@ -389,6 +389,16 @@ Consequently **no green 2-CPU, x2APIC or S3 CI result is claimed**: the
 required gate is the original launcher arm plus the new build jobs, and the
 three boot arms are visible as failing-but-allowed experimental jobs.
 
+**Branch gate, measured (2026-12-07).**  The required gate is green in run
+**47797032809** on `ci/linux-guest`: total **20.5 min** (warm caches), of
+which the launcher boot is **0.8 min** and reports `KAT 173/0` (static floor
+169, 203 `[Sse42Hv]` lines, self-test 15/0, guest CPUID vendor `Sse42HvDxe`);
+`kernel` 0.8 min, `ovmf` 4.7 min (all three variants), `bochs` 0.2 min.
+The experimental arms ran in the same run for 10.3 min (2-CPU), 10.3 min
+(x2APIC) and 15.3 min (S3); all three are `continue-on-error` and their
+failure does not change the run's success, which is why the green result must
+be read together with this section.
+
 ## The release gate: the legacy-BIOS USB boot image
 
 `release.yml` publishes the bootable USB image described in
