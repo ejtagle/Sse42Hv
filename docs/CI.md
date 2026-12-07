@@ -34,8 +34,18 @@ x86-64-v3 on the image's GCC 15.2.  Fixed in `27a2ddc`: `CONFIG_MCORE2=y`
 (`-march=core2`, which is also the truthful description of the target this
 project is validated on), a build-time check that `CONFIG_MCORE2` survived the
 merge, a disassembly check that rejects a `vmlinux` containing any BMI2
-mnemonic, and `-march=core2` for the guest init as well.  Whether the kernel
-now reaches userspace is what the next run measures; it is not claimed here.
+mnemonic, and `-march=core2` for the guest init as well.  **Measured after the
+fix** (run **47897605161**, job `build Linux 6.10.14 guest`): the kernel builds
+with `CONFIG_MCORE2=y`, `CONFIG_GENERIC_CPU` unset, and the scoped disassembly
+check passes - `cgroup_init_subsys` and `vsnprintf`, the two functions that
+raised `#UD`, contain no BMI2 instruction in the new `vmlinux`
+(sha256 in that run's artifact).  **Not yet observed:** the kernel reaching
+`Linux version`/`/init`.  That run's boot arms were *skipped* because its
+`ovmf` job failed on an unrelated, concurrently pushed change (a new `diag`
+firmware variant whose build reports "SelfTest is absent from the EDK II build
+log"), so the arms did not execute; a later run has to boot it.  A local
+attempt (the same MCORE2 container on the Windows rig, 420 s) did not even
+reach the loader, so it proves nothing either way and is not cited.
 
 **New in this round: the Linux handoff is observable end to end, and the
 open item is now named precisely.**  Three things changed in run
