@@ -1068,6 +1068,7 @@ Sse42HvPanicFatalBoot (
 }
 
 VOID
+EFIAPI
 Sse42HvPanicHalt (
   IN UINT8  PostCode
   )

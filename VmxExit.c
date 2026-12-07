@@ -455,6 +455,7 @@ VmxFatalSink (
   serial output so a second fault still leaves the names in memory.
 **/
 VOID
+EFIAPI
 VmxHostPageFaultFatal (
   IN UINT64  Cr2,
   IN UINT64  Rip
@@ -8162,6 +8163,7 @@ VmxPanicFillFromVmcs (
   @param[in] Vector     IDT vector (13 for #GP, 0xFF for the generic sink).
 **/
 VOID
+EFIAPI
 VmxRootFatalException (
   IN UINT64  Rip,
   IN UINT64  ErrorCode,

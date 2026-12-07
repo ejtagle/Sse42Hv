@@ -185,6 +185,7 @@ Sse42HvPanicFatalBoot (
   @param[in] PostCode  Failure class to latch on port 0x80 before halting.
 **/
 VOID
+EFIAPI
 Sse42HvPanicHalt (
   IN UINT8  PostCode
   );

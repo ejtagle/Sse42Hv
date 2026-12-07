@@ -997,6 +997,21 @@ VmxHostPageFaultFatal (
   );
 
 //
+// Root-mode fatal sink: VmxExitAsm.S calls it from the host #GP / generic
+// exception stubs with Rip in RCX, ErrorCode in RDX and Vector in R8, i.e.
+// EFIAPI (MS x64) on every toolchain.  It had no prototype and no EFIAPI
+// annotation before; that compiled cleanly and would have read SysV
+// registers on a GCC build.  Keep both the prototype and the assertion.
+//
+VOID
+EFIAPI
+VmxRootFatalException (
+  IN UINT64  Rip,
+  IN UINT64  ErrorCode,
+  IN UINT32  Vector
+  );
+
+//
 // v48 (audit M-08 / F-09): the handler is reached from hand-written assembly
 // (VmxHostPfHandler in VmxExitAsm.S), so its calling convention is part of the
 // asm/C contract, not an implementation detail.  It MUST be EFIAPI: on the
@@ -1013,6 +1028,14 @@ STATIC_ASSERT (
                                 VMX_PF_FATAL_ABI),
   "VmxHostPageFaultFatal must be EFIAPI (MS x64 ABI): VmxExitAsm.S passes "
   "CR2/RIP in RCX/RDX"
+  );
+
+typedef VOID (EFIAPI *VMX_ROOT_FATAL_ABI) (UINT64, UINT64, UINT32);
+STATIC_ASSERT (
+  __builtin_types_compatible_p (__typeof__ (&VmxRootFatalException),
+                                VMX_ROOT_FATAL_ABI),
+  "VmxRootFatalException must be EFIAPI (MS x64 ABI): VmxExitAsm.S passes "
+  "Rip/ErrorCode/Vector in RCX/RDX/R8"
   );
 #endif
 

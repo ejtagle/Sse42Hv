@@ -130,6 +130,60 @@ def classify(reg):
     return "other"
 
 
+# C functions called from hand-written assembly.  VmxExitAsm.S calls only
+# EFIAPI functions (MS x64 argument registers on every toolchain); the VMX
+# intrinsics call VmxLaunchGuestForCpu with the compiler's default convention
+# instead, so that one must NOT be EFIAPI.
+ASM_CALLEES = {
+    "VmxExitAsm.S": {
+        "VmxExitDispatch": True,
+        "VmxResumeFailure": True,
+        "Sse42HvPanicHalt": True,
+        "VmxRootFatalException": True,
+        "VmxHostPageFaultFatal": True,
+    },
+    "VmxAsm_ms.S": {"VmxLaunchGuestForCpu": False},
+    "VmxAsm_sysv.S": {"VmxLaunchGuestForCpu": False},
+}
+
+
+def check_asm_callees(errors):
+    """Every C callee of an .S file must have the ABI the .S assumes."""
+    sources = {}
+    for name in ("Internal.h", "Sse42HvPanic.h"):
+        path = ROOT / name
+        if path.exists():
+            sources[name] = path.read_text(encoding="utf-8", errors="replace")
+    for path in ROOT.glob("*.c"):
+        sources[path.name] = path.read_text(encoding="utf-8", errors="replace")
+    all_text = "\n".join(sources.values())
+
+    for asm_file, callees in ASM_CALLEES.items():
+        text = (ROOT / asm_file).read_text(encoding="utf-8", errors="replace")
+        called = set(re.findall(r"call\s+ASM_PFX\((\w+)\)", text))
+        for func, must_be_efiapi in callees.items():
+            if func not in called:
+                errors.append(
+                    "%s: expected a call to %s, but none is present" % (asm_file, func)
+                )
+                continue
+            annotated = re.search(
+                r"EFIAPI\s*\n\s*" + re.escape(func) + r"\s*\(", all_text
+            )
+            if must_be_efiapi and annotated is None:
+                errors.append(
+                    "%s calls %s, which must be declared/defined EFIAPI "
+                    "(MS x64 registers); no EFIAPI annotation was found"
+                    % (asm_file, func)
+                )
+            if not must_be_efiapi and annotated is not None:
+                errors.append(
+                    "%s calls %s with the compiler's default convention, but "
+                    "%s is declared EFIAPI" % (asm_file, func, func)
+                )
+        print("%-16s C callees: %s" % (asm_file, ", ".join(sorted(called)) or "-"))
+
+
 def main():
     errors = []
     rows = []
@@ -207,6 +261,8 @@ def main():
         )
         summary = ", ".join("%%%s x%d" % (r, c) for r, c in interesting) or "-"
         print("%-28s %-5s %-5d %s" % (rel, abi, nfuncs, summary))
+    check_asm_callees(errors)
+
     print()
     print("Note: every function's first argument register is checked against")
     print("the variant in VmxAsmAbi.h; comments and scratch registers ignored.")
