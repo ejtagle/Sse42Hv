@@ -73,6 +73,16 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 // banner exactly when the interesting line is printed.
 //
 #define MENU_COLS            79
+//
+// The 0xB8000 text framebuffer is 80 columns wide.  MENU_COLS is the printable
+// width (one column is left alone so a firmware cursor/attribute at 79 is not
+// trampled), but the ROW STRIDE is the hardware's 80.  Using MENU_COLS as the
+// stride shifted every row one cell left of the previous one, so the text
+// fallback painted a diagonal skew instead of a screen - measured in the
+// BX_VGA_DUMP capture of the 80x25 fallback, where each row's text started one
+// column earlier than the row above it.
+//
+#define MENU_TEXT_STRIDE     80
 #define MENU_ROWS            25
 #define MENU_TABLE_ROWS      13
 #define MENU_TEXT_ATTR       0x07
@@ -331,10 +341,15 @@ VgaTextOut (
     return;
   }
 
-  Cell = (CHAR16 *)(UINTN)(MENU_TEXT_BASE + Row * MENU_COLS * 2);
+  Cell = (CHAR16 *)(UINTN)(MENU_TEXT_BASE + Row * MENU_TEXT_STRIDE * 2);
 
-  for (Column = 0; Column < MENU_COLS; Column++) {
-    Cell[Column] = (CHAR16)((UINT8)Text[Column] | (MENU_TEXT_ATTR << 8));
+  for (Column = 0; Column < MENU_TEXT_STRIDE; Column++) {
+    //
+    // The printable row is MENU_COLS wide; the last cell of the hardware row
+    // is blanked so a repaint can never leave a stale character there.
+    //
+    Cell[Column] = (CHAR16)((Column < MENU_COLS ? (UINT8)Text[Column] : ' ') |
+                            (MENU_TEXT_ATTR << 8));
   }
 }
 
@@ -348,7 +363,7 @@ VgaClear (
   UINTN   Index;
 
   Cell = (CHAR16 *)(UINTN)MENU_TEXT_BASE;
-  for (Index = 0; Index < (UINTN)MENU_COLS * MENU_ROWS; Index++) {
+  for (Index = 0; Index < (UINTN)MENU_TEXT_STRIDE * MENU_ROWS; Index++) {
     Cell[Index] = (CHAR16)(' ' | (MENU_TEXT_ATTR << 8));
   }
 }
