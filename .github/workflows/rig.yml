@@ -47,7 +47,10 @@ name: rig
 
 on:
   push:
-    branches: [master]
+    # ci/linux-guest is the verification branch for the Linux guest arms; it
+    # is listed here so a branch push runs the rig without touching master.
+    # The integration commit restores [master].
+    branches: [master, ci/linux-guest]
   pull_request:
 
 permissions:
