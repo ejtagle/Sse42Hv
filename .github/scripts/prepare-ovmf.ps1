@@ -119,6 +119,49 @@ $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $n
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8' $nl
 
 # ---------------------------------------------------------------------------
+# Bochs boot compatibility for the firmware itself.
+#
+# These are not driver PCDs.  They are the differences the project's private
+# OVMF tree (which is the tree every historical Bochs rig was booted from)
+# carries against pristine OVMF, and without them the GCC-built firmware
+# reset-loops in SEC/PEI before BDS: the first symptom measured on CI was a
+# page fault at CR2=0x801FF8 with RIP in the SEC/PEI stack setup, followed by
+# exception 14 with no resolution (triple fault), over and over.
+#
+#   PcdPeiMemoryBinsEnable=FALSE   the PEI memory-bin allocator is not used
+#                                  by this firmware profile on Bochs;
+#   PcdImageProtectionPolicy=0     no NX image protection (Bochs cannot
+#                                  enforce it and the private tree disables it);
+#   PcdAcpiS3Enable=TRUE           OVMF must expose ACPI S3 (the Bochs patch
+#                                  advertises etc/system-states); the driver's
+#                                  S3 trust gate assumes the firmware's ACPI
+#                                  tables are present;
+#   PcdEntryPointOverrideFwCfgVarName
+#                                  point the QEMU fw_cfg entry-point override
+#                                  at a name that cannot exist, so Bochs's
+#                                  fw_cfg cannot redirect the reset entry point;
+#   PcdDebugIoPort=0xE9            PEI debug goes to the Bochs/QEMU debug port
+#                                  (port_e9_hack is enabled in the rig).
+#
+# They are applied here, not left to the private tree, so the CI firmware is
+# reproducible from the pinned upstream commit plus this script.
+# ---------------------------------------------------------------------------
+$dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdPeiMemoryBinsEnable|FALSE' $nl
+$dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiS3Enable|TRUE' $nl
+$dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdDebugIoPort|0xE9' $nl
+$dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgVarName|"opt/org.tianocore/UnusedSupport"' $nl
+
+if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
+    $anchor = "[Components]$nl"
+    if ($dsc -notmatch [regex]::Escape($anchor)) {
+        throw "OvmfPkgX64.dsc has no [Components] section"
+    }
+    $dsc = $dsc.Replace($anchor, "[PcdsPatchableInModule]$nl  gEfiMdeModulePkgTokenSpaceGuid.PcdImageProtectionPolicy|0$nl$nl$anchor")
+} elseif ($dsc -match 'PcdImageProtectionPolicy\|') {
+    $dsc = [regex]::Replace($dsc, '(PcdImageProtectionPolicy\|)[^ \r\n]+', '${1}0')
+}
+
+# ---------------------------------------------------------------------------
 # GCC 13 raises -Wmaybe-uninitialized on upstream OVMF code
 # (OvmfPkg/Library/X86QemuLoadImageLib/X86QemuLoadImageLib.c: "CommandLine
 # may be used uninitialized" - a false positive on this control flow).  OVMF
