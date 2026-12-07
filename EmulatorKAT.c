@@ -6328,7 +6328,7 @@ KatXsaveSetXcr0_3 (
 
 STATIC
 VOID
-KatXsaveLegacyFdpBody (
+KatXsaveLegacyFdp (
   VOID
   )
 {
@@ -6611,43 +6611,6 @@ KatXsaveLegacyFdpBody (
   }
   VmxFxRestore64 (&Saved);
   KAT_PASS (XSAVE_LEGACY_FDP);
-}
-
-/**
-  Run the XSAVE legacy-region test with timer events masked.
-
-  The test installs a known x87 image with FXRSTOR64 and then requires the
-  emulated XSAVE64 to save exactly that image.  XSAVE operates on the LIVE FPU
-  state, so a timer interrupt delivered between the two can run firmware code
-  that saves/restores the FPU with the legacy 32-bit FNSAVE/FRSTOR form, which
-  truncates FDP[63:32] - the read-back then reports fdp=0x55667788 instead of
-  0x155667788 and blames the emulator's layout.  Measured on the legacy DUET
-  rig: the same image failed 2/2 times under host load and passed when the
-  interrupt window moved.  Raising TPL only around this test removes that
-  timing dependence.
-
-  The whole KAT battery is deliberately NOT run at TPL_HIGH: several tests call
-  boot services (the RDRAND/RDSEED path calls LocateProtocol, which is not
-  legal at TPL_HIGH), and masking them would replace a timing race with a
-  deadlock.  This body makes no boot-service call, so the narrow window is
-  safe; NMI/SMI-class clobbers that TPL cannot mask are still caught by the
-  precondition checks and reported as a clobber, never as a layout defect.
-**/
-STATIC
-VOID
-KatXsaveLegacyFdp (
-  VOID
-  )
-{
-  EFI_TPL  OldTpl;
-
-  if ((gBS == NULL) || (gBS->RaiseTPL == NULL)) {
-    KatXsaveLegacyFdpBody ();
-    return;
-  }
-  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
-  KatXsaveLegacyFdpBody ();
-  gBS->RestoreTPL (OldTpl);
 }
 
 //
@@ -8409,7 +8372,34 @@ EmulatorKAT (
   KatGuestMemAdReplace2M ();
   KatGuestMemAdReplaceNx ();
   KatGuestMemAdReplaceXpage ();
-  KatXsaveLegacyFdp ();
+  //
+  // XSAVE/XRSTOR operate on the LIVE x87 state and this test installs a known
+  // image with FXRSTOR64 and reads it back with XSAVE64.  A timer interrupt
+  // delivered in that window can run firmware code that saves/restores the FPU
+  // with the legacy 32-bit FNSAVE/FRSTOR form, which truncates FDP[63:32]; the
+  // read-back then reports fdp=0x55667788 instead of 0x155667788 and blames
+  // the emulator's layout.  Measured on the legacy DUET rig: the same image
+  // failed 2/2 under host load and passed when the window moved.
+  //
+  // Mask timer events for this one call.  The whole battery must stay below
+  // TPL_HIGH: the RDRAND/RDSEED path calls LocateProtocol, which is not legal
+  // at TPL_HIGH, so masking everything would replace a timing race with a
+  // deadlock.  KatXsaveLegacyFdp itself makes no boot-service call.
+  //
+  {
+    EFI_TPL  KatOldTpl;
+    BOOLEAN  KatTplRaised;
+
+    KatTplRaised = (BOOLEAN)((gBS != NULL) && (gBS->RaiseTPL != NULL));
+    KatOldTpl    = TPL_APPLICATION;
+    if (KatTplRaised) {
+      KatOldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+    }
+    KatXsaveLegacyFdp ();
+    if (KatTplRaised) {
+      gBS->RestoreTPL (KatOldTpl);
+    }
+  }
   KatXsaveMaskZeroAccess ();
   KatXsaveHeaderPreserve ();
   KatDecode16Addr67 ();
