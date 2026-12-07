@@ -54,8 +54,11 @@ permissions:
   contents: read
 
 concurrency:
+  # A push to master QUEUES behind the run in flight instead of cancelling it:
+  # a multi-minute boot verification must never be thrown away because a docs
+  # commit landed.  A pull request is superseded, which is what you want there.
   group: rig-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 env:
   BOCHS_SHA: 8012eb41ac32fbab381307a0f2debe75a59902d9

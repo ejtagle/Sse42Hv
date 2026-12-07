@@ -61,8 +61,11 @@ permissions:
   contents: read
   actions: read
 
+# Keyed by the commit, so the three workflow_run triggers of one push take
+# turns (the gate's already-published check makes the later ones no-ops) while
+# a different commit's release is not cancelled by a newer pending run.
 concurrency:
-  group: release-${{ github.repository }}
+  group: release-${{ github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
 
 env:
@@ -594,13 +597,15 @@ jobs:
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
             --image art/Sse42Hv_BootUSB_probe.img --mode usb --usb-hc ohci \
             --seconds 240 --out-dir probe --tag usb-payload \
+            --stop-marker 'SSE42HV-PROBE-PAYLOAD: (halting|HYPERVISOR GUEST NOT)' \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
             --require 'entries=[1-9][0-9]*' \
             --require 'path=\\shellx64\.efi' \
             --require 'timeout - booting entry 1' \
             --require 'SSE42HV-PROBE-PAYLOAD: started' \
-            --require 'boot returned status=Success' \
+            --require 'ExitBootServices returned' \
+            --require 'HYPERVISOR GUEST CONFIRMED' \
             --forbid 'DRIVER FAILED' \
             --forbid 'GUEST TRIPLE FAULT'
 

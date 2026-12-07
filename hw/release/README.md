@@ -99,7 +99,7 @@ which is the only firmware this image is meant for - in three arms:
 | arm | transport | what it proves |
 |---|---|---|
 | `usb-release` | OHCI USB mass storage | the released bytes boot to the menu, the driver loads, the menu reports no bootable media (the released image has no OS payload) |
-| `usb-payload` | OHCI USB mass storage | the menu enumerates the volume, lists the candidate, honours the timeout and **really starts** a loader (`LoadImage` + `StartImage`) |
+| `usb-payload` | OHCI USB mass storage | the menu enumerates the volume, lists the candidate, honours the timeout, **really starts** a loader (`LoadImage` + `StartImage`), and that loader then calls `ExitBootServices` - proving the deferred VMLAUNCH still fires for a menu-driven chain (`CPUID.40000000H` afterwards reports `Sse42HvDxe`) |
 | `ata-release` | plain ATA disk | the same bytes through the other transport, as a control |
 
 The USB arm is the one that matters: the target board's AMI BIOS owns the USB
