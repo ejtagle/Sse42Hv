@@ -31,14 +31,14 @@ CFLAGS=(
 )
 
 build_init() {
-    local define="${1:-}"
-    local output="$2"
-    local extra=()
-    # An empty "$define" would reach gcc as an empty file name ("cannot find
-    # : No such file or directory"), so only pass the flag when it is set.
-    if [ -n "$define" ]; then extra=("$define"); fi
+    local output="$1"
+    shift
+    # Each remaining argument is one compiler flag.  Passing "-DS3_ARM=1
+    # -DGUEST_BUILD_S3=1" as a single string would make gcc define S3_ARM to
+    # the rest of that string; passing an empty string would make it an empty
+    # input file ("cannot find : No such file or directory").
     # shellcheck disable=SC2086
-    $CC "${CFLAGS[@]}" "${extra[@]}" -Wl,-e,_start -Wl,--build-id=none \
+    $CC "${CFLAGS[@]}" "$@" -Wl,-e,_start -Wl,--build-id=none \
         -o "$output" "$ROOT/hw/ci/guest/init.c"
     if readelf -l "$output" 2>/dev/null | grep -q 'INTERP'; then
         echo "init is dynamically linked (PT_INTERP present): $output" >&2
@@ -48,8 +48,8 @@ build_init() {
 }
 
 echo "=== building the guest inits ==="
-build_init "" "$OUT/init"
-build_init "-DS3_ARM=1 -DGUEST_BUILD_S3=1" "$OUT/init-s3"
+build_init "$OUT/init"
+build_init "$OUT/init-s3" -DS3_ARM=1 -DGUEST_BUILD_S3=1
 
 mkdir -p "$OUT/initramfs"
 for name in dev proc sys tmp; do

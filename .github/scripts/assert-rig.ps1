@@ -61,14 +61,22 @@ function Forbid([string]$What, [string]$Text, [string]$Pattern) {
     }
 }
 
-$com1 = Read-Text $Com1
-$com2 = Read-Text $Com2
-$log  = Read-Text $BochsLog
+# PowerShell variables are case-insensitive: the old script reused the
+# parameter names as the capture text ($com1 = Read-Text $Com1), which is
+# harmless only until something needs the path again.  Keep the paths in
+# distinct names.
+$com1Path = $Com1
+$com2Path = $Com2
+$logPath  = $BochsLog
+
+$com1 = Read-Text $com1Path
+$com2 = Read-Text $com2Path
+$log  = Read-Text $logPath
 
 # Result files read by the always-run "Publish the assertion result" step.
 # They are written unconditionally so a red job names its stop point even if
 # this process is killed or the workflow-command parsing misses a line.
-$resultDir = [System.IO.Path]::GetDirectoryName($Com1)
+$resultDir = [System.IO.Path]::GetDirectoryName($com1Path)
 if ([string]::IsNullOrEmpty($resultDir)) { $resultDir = "." }
 $errorsPath   = Join-Path $resultDir "assertion-errors.txt"
 $evidencePath = Join-Path $resultDir "assertion-evidence.txt"
