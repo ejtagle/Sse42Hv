@@ -437,6 +437,27 @@ locally the same script reproduced the FV with VS2019 14.29.  A failure here
 means the patch series, the toolchain paths or the pinned blob has drifted -
 the job prints the rebuilt hash and the log tail in its annotations.
 
+**The first hosted attempt failed before the build, on line endings.**  Run
+**47939482899** (commit `ebd858e`) failed step 5, "Fetch edk2-stable201808 and
+apply the seven DUET patches": patch `0001` was rejected on all six of its files
+with `patch does not apply`, so the build step never ran.  The patches were not
+at fault.  `edk2-stable201808` stores the `DuetPkg` / `IntelFrameworkModulePkg`
+files with CRLF *in the objects* (`DuetPkg/FSVariable/FSVariable.c`: 67,033
+bytes, 1,992 CRLF, 0 LF), so the checkout is CRLF whatever `core.autocrlf`
+says, and the committed patches carry CRLF context lines to match.  The old step
+read each patch, rewrote it to LF (`-replace "\r\n", "\n"`) and applied it with
+`-c core.autocrlf=false`, which disables git's CRLF-to-LF normalisation of the
+base file: every context line then mismatched.  `git -c core.autocrlf=false
+apply -p1` works only with the committed bytes -- the combination `verify.yml`
+uses, and the one that reproduces the locally patched tree (536 files compared,
+0 differences).
+
+The step now extracts each patch from the git object database (byte-exact, so a
+runner whose git converts line endings on checkout cannot alter it), checks the
+extracted bytes against the committed blob hash, applies it with
+`-c core.autocrlf=false apply -p1`, echoes every command's output and throws
+with the command and exit code, so the next failure names its own cause.
+
 ### The ISA baseline guard (added 2026-12-07)
 
 `docs/ISA_BASELINE.md` fixes the instruction set the shipped images may use:

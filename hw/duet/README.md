@@ -29,13 +29,32 @@ for %p in (hw\duet\patches\000*.patch) do git -C edk2-201808 apply "%p"
 ```
 
 The local clone had `core.autocrlf=true`; these are ordinary `git diff` patches
-(not `git format-patch`), so `git apply` is the right tool. To reproduce the
-exact checkout on Windows keep `core.autocrlf=true`. On Linux the patches apply
-with LF endings; compile output is unaffected.
+(not `git format-patch`), so `git apply` is the right tool.
+
+**Line endings are load bearing, and the tree is CRLF everywhere.** The
+`edk2-stable201808` objects for the `DuetPkg` / `IntelFrameworkModulePkg` files
+these patches touch contain CRLF (`DuetPkg/FSVariable/FSVariable.c` is 67,033
+bytes: 1,992 CRLF, 0 LF), so a checkout is CRLF on Windows *and* on Linux, with
+`core.autocrlf` true or false; there is no LF tree to apply them to. The patches
+match that: their `diff --git` / `index` / `---` / `+++` / `@@` headers are LF,
+their context and removed lines are CRLF, and 450 of patch 0001's added lines
+are CRLF as well. Two things follow:
+
+* rewriting a patch to LF - a "tidy" `-replace "\r\n", "\n"` - turns every
+  context line into a mismatch and `git apply` reports `patch does not apply`
+  for every file. That is exactly how the first hosted `duet-fv` run
+  (47939482899) failed its fetch/patch step, before any build ran;
+* `core.autocrlf=true` hides that mismatch by normalising the CRLF base file to
+  LF before comparing, but it rewrites the whole applied tree, so every apply
+  must pass `-c core.autocrlf=false` (the same invocation `verify.yml` uses).
 
 The patch series was checked with `git apply --check` against a fresh worktree
-of `cb5f4f45`: all seven apply on the LF tree CI uses, and the one modified-file
-patch (0007) also applies on the CRLF Windows checkout.
+of `cb5f4f45`: all seven apply to its CRLF files with
+`git -c core.autocrlf=false apply -p1`, and that combination also reproduces the
+locally patched tree (536 files compared, 0 differences). The **committed patch
+bytes** are the contract: `build_fv_ci.ps1`'s CI step extracts them from the git
+object database (so a runner whose git converts line endings on checkout cannot
+alter them) and applies them with `-c core.autocrlf=false`.
 
 ### `0007-duetpkg-biosvideo-thunk-eflags.patch`
 

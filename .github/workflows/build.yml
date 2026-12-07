@@ -284,28 +284,75 @@ jobs:
           $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           Write-Output "nasm: $($nasm.DirectoryName) $version"
 
+      # The seven patches MUST be applied with their committed bytes and
+      # `-c core.autocrlf=false`; both halves of that are load bearing:
+      #
+      #   * edk2-stable201808 stores the DuetPkg / IntelFrameworkModulePkg files
+      #     these patches touch with CRLF *in the objects themselves* (e.g.
+      #     DuetPkg/FSVariable/FSVariable.c is 67033 bytes, 1992 CRLF, 0 LF), so
+      #     the checkout is CRLF whatever core.autocrlf says, and the committed
+      #     patches carry CRLF context/removed lines to match.  Rewriting a
+      #     patch to LF (a "tidy" `-replace "`r`n", "`n"`) turns every context
+      #     line into a mismatch and git apply reports "patch does not apply" for
+      #     every file - that is exactly how run 47939482899 failed this step.
+      #   * core.autocrlf=true would silently normalise the CRLF base file to LF
+      #     before matching and rewrite the applied tree, so it must stay false.
+      #
+      # The patch bytes are taken from the object database rather than from the
+      # checkout, so a runner whose git rewrites line endings on checkout cannot
+      # alter them (verified by hashing the extracted blob against the commit).
+      # Every native command's output is echoed and a failure throws with the
+      # exit code, so the next failure names its own cause instead of vanishing.
       - name: Fetch edk2-stable201808 and apply the seven DUET patches
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          git init edk2
-          git -C edk2 remote add origin https://github.com/tianocore/edk2
-          git -C edk2 fetch --depth 1 origin $env:DUET_EDK2_SHA
-          git -C edk2 -c core.autocrlf=false checkout -q FETCH_HEAD
-          if ((git -C edk2 rev-parse HEAD) -ne $env:DUET_EDK2_SHA) { throw "edk2 checkout is not $env:DUET_EDK2_SHA" }
-          $patches = Get-Content hw/duet/patches/series | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() -ne '' }
+
+          function Invoke-Git([string]$What, [string[]]$GitArgs) {
+            Write-Host "--- $What"
+            Write-Host "    git $($GitArgs -join ' ')"
+            $out = & git @GitArgs 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) {
+              throw "$What failed: git $($GitArgs -join ' ') exited $code (its output is above)"
+            }
+            return $out
+          }
+
+          $repo = (Get-Location).Path
+          Invoke-Git "git init edk2" @("init", "edk2") | Out-Null
+          Invoke-Git "git remote add" @("-C", "edk2", "remote", "add", "origin", "https://github.com/tianocore/edk2") | Out-Null
+          Invoke-Git "git fetch" @("-C", "edk2", "fetch", "--depth", "1", "origin", $env:DUET_EDK2_SHA) | Out-Null
+          Invoke-Git "git checkout" @("-C", "edk2", "-c", "core.autocrlf=false", "checkout", "-q", "FETCH_HEAD") | Out-Null
+          $head = (Invoke-Git "git rev-parse" @("-C", "edk2", "rev-parse", "HEAD") | Select-Object -First 1)
+          if ($head -ne $env:DUET_EDK2_SHA) {
+            throw "edk2 checkout is '$head', expected $env:DUET_EDK2_SHA"
+          }
+
+          $patches = @(Get-Content hw/duet/patches/series |
+            Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() -ne '' } |
+            ForEach-Object { $_.Trim() })
           if ($patches.Count -ne 7) { throw "expected 7 DUET patches, series lists $($patches.Count)" }
+
           $work = Join-Path $env:RUNNER_TEMP "duet-patches"
           New-Item -ItemType Directory -Path $work -Force | Out-Null
-          foreach ($patch in $patches) {
-            $name = $patch.Trim()
-            $text = ([System.IO.File]::ReadAllText("hw/duet/patches/$name")) -replace "`r`n", "`n"
+          foreach ($name in $patches) {
+            $spec = "HEAD:hw/duet/patches/$name"
             $path = Join-Path $work $name
-            [System.IO.File]::WriteAllText($path, $text)
-            git -C edk2 -c core.autocrlf=false apply $path
-            if ($LASTEXITCODE -ne 0) { throw "patch $name failed to apply" }
+            $expected = (Invoke-Git "git rev-parse $spec" @("-C", $repo, "rev-parse", $spec) | Select-Object -First 1)
+            # Byte-exact by construction: cmd.exe redirects the stream at the OS
+            # level, so PowerShell never decodes (and never re-encodes) it.
+            Write-Host "--- extract $name (blob $expected)"
+            & cmd.exe /d /c ('git -C "{0}" cat-file blob "{1}" > "{2}"' -f $repo, $spec, $path)
+            if ($LASTEXITCODE -ne 0) { throw "could not extract $spec to $path (exit $LASTEXITCODE)" }
+            $actual = (Invoke-Git "git hash-object $name" @("-C", $repo, "hash-object", "--no-filters", $path) | Select-Object -First 1)
+            if ($actual -ne $expected) {
+              throw "$name was extracted as $actual, but the committed blob is $expected - the patch bytes were rewritten"
+            }
+            Invoke-Git "git apply $name" @("-C", "edk2", "-c", "core.autocrlf=false", "apply", "-p1", $path) | Out-Null
           }
-          Write-Output "applied $($patches.Count)/$($patches.Count) DUET patches"
+          Write-Output "applied $($patches.Count)/$($patches.Count) DUET patches to edk2 $head"
 
       - name: Build the DUET firmware volume with the self-contained toolchain
         shell: pwsh
