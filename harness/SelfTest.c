@@ -381,6 +381,118 @@ STATIC UINT64  FindRsdp (VOID);
 STATIC UINTN   BuildE820 (IN UINT8  *BootParams);
 STATIC VOID    ExitBootServicesNow (VOID);
 
+//
+// __START_KERNEL_map and KERNEL_IMAGE_SIZE (arch/x86/include/asm/page_64_types.h).
+//
+#define KERNEL_MAP_BASE     0xFFFFFFFF80000000ULL
+#define KERNEL_MAP_SIZE     0x40000000ULL
+
+//
+// A vmlinux has at most a handful of PT_LOAD segments (the CI kernel logs
+// phnum=5); this is the bound the entry-coverage check uses.
+//
+#define MAX_LOAD_SEGMENTS   16
+
+/**
+  Translate an ELF64 e_entry into the physical address the CPU must jump to.
+
+  A Linux x86-64 vmlinux is linked with `ENTRY(phys_startup_64)` and
+  `phys_startup_64 = ABSOLUTE(startup_64 - __START_KERNEL_map)`, so **e_entry
+  is already physical**.  That is what the CI kernel logs:
+  `[SELFTEST] vmlinux: entry=0x0000000010000000` for
+  CONFIG_PHYSICAL_START=0x10000000.  An image built with a virtual entry (the
+  local synthetic stubs used the kernel-map form, 0xffffffff81…/0xffffffff90…)
+  must have the kernel-map base removed once.
+
+  Subtracting the kernel-map base from an entry that is already physical maps
+  0x10000000 to 0x90000000 - outside the guest's RAM - and the guest triple
+  faults on its first instruction fetch, before the kernel executes anything.
+  Accept exactly the two documented forms and refuse everything else.
+
+  @param[in]  Entry     ELF64 e_entry.
+  @param[out] Physical  Physical jump target on success.
+
+  @retval TRUE   Entry was physical or kernel-map virtual; Physical is valid.
+  @retval FALSE  Entry is neither; the caller must not jump.
+**/
+STATIC
+BOOLEAN
+ElfEntryToPhysical (
+  IN  UINT64  Entry,
+  OUT UINT64  *Physical
+  )
+{
+  if (Physical == NULL) {
+    return FALSE;
+  }
+  if ((Entry >= KERNEL_MAP_BASE) && (Entry < (KERNEL_MAP_BASE + KERNEL_MAP_SIZE))) {
+    *Physical = Entry - KERNEL_MAP_BASE;
+    return TRUE;
+  }
+  if (Entry < 0x100000000ULL) {
+    *Physical = Entry;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+//
+// Vectors for the transition above, run once at loader entry.  The regression
+// this exists for: a physical e_entry must pass through unchanged.  A failure
+// is loud on COM1 (the Linux arms' capture) rather than a silent triple fault.
+//
+STATIC
+UINTN
+ElfEntrySelfTest (
+  VOID
+  )
+{
+  STATIC CONST struct {
+    UINT64   Entry;
+    BOOLEAN  Accept;
+    UINT64   Physical;
+  } Vectors[] = {
+    // The CI vmlinux (CONFIG_PHYSICAL_START=0x10000000): physical, unchanged.
+    { 0x0000000010000000ULL, TRUE,  0x0000000010000000ULL },
+    // A low physical entry is valid too.
+    { 0x0000000000100000ULL, TRUE,  0x0000000000100000ULL },
+    // Kernel-map virtual entry forms (local synthetic stubs).
+    { 0xFFFFFFFF90000000ULL, TRUE,  0x0000000010000000ULL },
+    { 0xFFFFFFFF81000000ULL, TRUE,  0x0000000001000000ULL },
+    // Neither physical below 4 GiB nor inside the kernel map: refuse.
+    { 0x0000000100000000ULL, FALSE, 0 },
+    { 0xFFFFFFFF00000000ULL, FALSE, 0 },
+  };
+  UINTN  Index;
+  UINTN  Failures = 0;
+
+  for (Index = 0; Index < ARRAY_SIZE (Vectors); Index++) {
+    UINT64   Physical = 0;
+    BOOLEAN  Accept   = ElfEntryToPhysical (Vectors[Index].Entry, &Physical);
+    BOOLEAN  Ok       = (BOOLEAN)(Accept == Vectors[Index].Accept);
+
+    if (Ok && Accept) {
+      Ok = (BOOLEAN)(Physical == Vectors[Index].Physical);
+    }
+    if (!Ok) {
+      Failures++;
+      Serial ("[SELFTEST] ELF entry vector FAILED: e_entry=0x");
+      SerialHex (Vectors[Index].Entry);
+      Serial (" accepted=");
+      SerialHex ((UINT64)(Accept ? 1 : 0));
+      Serial (" physical=0x");
+      SerialHex (Physical);
+      Serial ("\r\n");
+    }
+  }
+  Serial ("[SELFTEST] ELF entry translation: ");
+  SerialHex ((UINT64)(ARRAY_SIZE (Vectors) - Failures));
+  Serial ("/");
+  SerialHex ((UINT64)ARRAY_SIZE (Vectors));
+  Serial (" vectors OK\r\n");
+  return Failures;
+}
+
 STATIC
 BOOLEAN
 BootVmlinux (
@@ -389,6 +501,10 @@ BootVmlinux (
   )
 {
   UINT64      Entry;
+  UINT64      PhysEntry = 0;
+  UINT64      SegStart[MAX_LOAD_SEGMENTS];
+  UINT64      SegEnd[MAX_LOAD_SEGMENTS];
+  UINTN       SegCount = 0;
   UINTN       PhOff;
   UINTN       PhNum;
   UINTN       PhEntSize;
@@ -425,7 +541,7 @@ BootVmlinux (
     if (Type != 1) {                                // PT_LOAD
       continue;
     }
-    Phys = (PAddr != 0) ? PAddr : (VAddr - 0xFFFFFFFF80000000ULL);
+    Phys = (PAddr != 0) ? PAddr : (VAddr - KERNEL_MAP_BASE);
     if (Phys + MemSz > 0xFFFFFFFFULL || Off + FileSz > Size) {
       Serial ("[SELFTEST] vmlinux: segment out of range\r\n");
       return FALSE;
@@ -434,7 +550,44 @@ BootVmlinux (
     if (MemSz > FileSz) {
       ZeroMem ((VOID *)(UINTN)(Phys + FileSz), (UINTN)(MemSz - FileSz));
     }
+    if (SegCount < MAX_LOAD_SEGMENTS) {
+      SegStart[SegCount] = Phys;
+      SegEnd[SegCount]   = Phys + MemSz;
+      SegCount++;
+    }
   }
+  //
+  // The entry invariant.  e_entry is physical on a real vmlinux and must be
+  // used as-is; only a kernel-map virtual entry loses the base, once.  Then
+  // the result MUST be inside a PT_LOAD segment we just loaded: jumping into
+  // an address nothing covers is a triple fault on the first instruction
+  // fetch, with no way to tell it apart from a guest fault (the 2026-12-07
+  // CI failure: e_entry=0x10000000 was mapped to 0x90000000 and the guest
+  // died before startup_64 executed a single instruction).
+  //
+  if (!ElfEntryToPhysical (Entry, &PhysEntry)) {
+    Serial ("[SELFTEST] vmlinux: e_entry=0x");
+    SerialHex (Entry);
+    Serial (" is neither physical below 4 GiB nor inside the kernel map - "
+            "refusing to jump\r\n");
+    return FALSE;
+  }
+  for (i = 0; i < SegCount; i++) {
+    if ((PhysEntry >= SegStart[i]) && (PhysEntry < SegEnd[i])) {
+      break;
+    }
+  }
+  if (i == SegCount) {
+    Serial ("[SELFTEST] vmlinux: entry 0x");
+    SerialHex (PhysEntry);
+    Serial (" is not covered by any PT_LOAD segment - refusing to jump\r\n");
+    return FALSE;
+  }
+  Serial ("[SELFTEST] vmlinux: jump -> 0x");
+  SerialHex (PhysEntry);
+  Serial (" (e_entry=0x");
+  SerialHex (Entry);
+  Serial (")\r\n");
   //
   // The low pages are reserved before ExitBootServices so the guest cannot
   // reuse them for its own boot_params/cmdline/stack.
@@ -488,7 +641,7 @@ BootVmlinux (
     Serial ("[SELFTEST] acpi rsdp not found - the kernel will run without ACPI\r\n");
   }
   *(UINT32 *)(BootParams + BP_CMD_LINE_PTR)  = (UINT32)CmdLinePhys;
-  *(UINT32 *)(BootParams + BP_CODE32_START)  = (UINT32)(Entry - 0xFFFFFFFF80000000ULL);
+  *(UINT32 *)(BootParams + BP_CODE32_START)  = (UINT32)PhysEntry;
   *(UINT32 *)(BootParams + BP_RAMDISK_IMAGE) = (UINT32)(UINTN)mInitrd;
   *(UINT32 *)(BootParams + BP_RAMDISK_SIZE)  = (UINT32)mInitrdSize;
   BuildE820 (BootParams);
@@ -504,7 +657,7 @@ BootVmlinux (
   //
   ExitBootServicesNow ();
   Serial ("[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)\r\n");
-  AsmJumpKernel64 ((UINT32)(Entry - 0xFFFFFFFF80000000ULL),
+  AsmJumpKernel64 ((UINT32)PhysEntry,
                    (UINT32)BootParamsPhys,
                    (UINT32)(StackPhys + 0x1000 - 16));
   return TRUE;
@@ -1174,6 +1327,14 @@ SelfTestEntry (
 
   SerialInit ();
   Serial ("\r\n[SELFTEST] entry\r\n");
+
+  //
+  // Unit-test the ELF entry translation at every boot.  This is the invariant
+  // the 2026-12-07 CI triple fault violated: a physical e_entry
+  // (0x10000000) must reach the CPU unchanged, not be turned into a
+  // kernel-map offset (0x90000000).
+  //
+  (VOID)ElfEntrySelfTest ();
 
   //
   // The container is tens of megabytes (kernel + initrd), and the emulator

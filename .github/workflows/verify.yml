@@ -123,6 +123,15 @@ jobs:
       - name: ASM ABI audit - one convention per .S, chosen by the toolchain
         run: python3 tools/asm_abi_check.py
 
+      # A Linux x86-64 vmlinux's e_entry is PHYSICAL (ENTRY(phys_startup_64)),
+      # so the loader must not subtract the kernel map base from it again.
+      # That bug turned 0x10000000 into 0x90000000 and the guest triple-faulted
+      # on its first instruction fetch with no kernel code executed.  Build-free
+      # audit of the translation, the PT_LOAD coverage check, the loader's own
+      # vector self-test, and the two call sites.
+      - name: Loader ELF entry - a physical e_entry is not offset again
+        run: python3 tools/loader_entry_check.py
+
       # ---------------------------------------------------------------------
       # The driver is not under a single licence; a source file without an
       # SPDX line has no declared terms.  The two Bochs-derived KAT headers
