@@ -219,15 +219,13 @@ jobs:
           set -euo pipefail
           # The decoder is compiled into the boot menu; it must build with no
           # firmware library and no libc, and with -Wall -Wextra, on gcc.
-          gcc -std=c99 -Wall -Wextra -Werror -ffreestanding -c \
-              -DGFX_HOST_BUILD -Ihw/fonts/gfxdecode -Ihw/fonts/gfxunpack-demo \
-              hw/fonts/gfxdecode/gfxdecode.c -o /tmp/gfxdecode.o
+          gcc -std=c99 -Wall -Wextra -Werror -ffreestanding -c \`n              -DGFX_HOST_BUILD -Ihw/fonts/gfxdecode -Ihw/fonts/gfxunpack-demo \`n              hw/fonts/gfxdecode/gfxdecode.c -o /tmp/gfxdecode.o
           echo "gfxdecode.c: freestanding, -Wall -Wextra -Werror clean"
 
       - name: Build the host tools (make)
         run: make -C hw/fonts all
 
-      - name: Round trip: four fonts, blob-exact and pixel-exact
+      - name: Round trip - four fonts, blob-exact and pixel-exact
         run: make -C hw/fonts roundtrip
 
       - name: Summary - what this job just proved, and what it did not
