@@ -60,6 +60,10 @@ name: winpe
 on:
   workflow_dispatch:
     inputs:
+      stop_at:
+        description: "Stop the boot as soon as this stage is reached: bootmgr | loader | console"
+        type: string
+        default: "bootmgr"
       require_loader:
         description: "Fail unless the Windows OS loader reaches ExitBootServices (stage 3)"
         type: boolean
@@ -351,6 +355,7 @@ jobs:
       # deleted by the "Delete the WinPE media" step.
       WINPE_WORK: ${{ github.workspace }}\_winpe
       BOOT_BUDGET_MINUTES: ${{ github.event.inputs.boot_budget_minutes || '35' }}
+      STOP_AT: ${{ github.event.inputs.stop_at || 'bootmgr' }}
       REQUIRE_LOADER: ${{ github.event.inputs.require_loader || 'false' }}
       REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'false' }}
 
@@ -626,7 +631,15 @@ jobs:
           $cfg   = Join-Path $root 'bochsrc.txt'
           $com2  = Join-Path $root 'com2.out'
           $budget = [int]$env:BOOT_BUDGET_MINUTES
-          Write-Output "boot budget: $budget min"
+          # Which stage is deep enough to stop at?  stop_at sets the floor, and
+          # a required stage can only raise it.  Stopping at the stage the arm
+          # asserts is what keeps a nightly run at ~15 min instead of 40.
+          $ranks = @{ 'bootmgr' = 2; 'loader' = 3; 'console' = 4 }
+          $target = if ($ranks.ContainsKey($env:STOP_AT)) { $ranks[$env:STOP_AT] } else { 2 }
+          if ($env:REQUIRE_LOADER -eq 'true' -and $target -lt 3) { $target = 3 }
+          if ($env:REQUIRE_CONSOLE -eq 'true' -and $target -lt 4) { $target = 4 }
+          $markerRank = @{ 'bootmgr' = 2; 'ebs' = 3; 'console' = 4 }
+          Write-Output "boot budget: $budget min, stop at stage $target (stop_at=$env:STOP_AT)"
           $sw = [Diagnostics.Stopwatch]::StartNew()
           $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfg) -PassThru `
                  -RedirectStandardOutput (Join-Path $root 'bochs.stdout.txt') `
@@ -657,7 +670,14 @@ jobs:
             } catch {
               Write-Output "capture read failed (ignored): $($_.Exception.Message)"
             }
-            if ($marks.Contains('console')) { break }
+            $reached = 0
+            foreach ($key in $marks.Keys) {
+              if ($markerRank.ContainsKey($key) -and $markerRank[$key] -gt $reached) { $reached = $markerRank[$key] }
+            }
+            if ($reached -ge $target) {
+              Write-Output "stage $reached reached - stopping the boot (target stage $target)"
+              break
+            }
             if ($marks.Contains('failclosed')) { Write-Output 'driver fail-closed - stopping early'; break }
             if ($p.HasExited) { Write-Output "bochs exited by itself: $($p.ExitCode)"; break }
             $bochsLog = Join-Path $root 'bochs.log'
