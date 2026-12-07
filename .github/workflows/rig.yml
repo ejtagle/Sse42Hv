@@ -425,6 +425,21 @@ jobs:
               tail -40 "out/ci-rig/build_ovmf_rig_$variant.log" || true
               exit 1
             fi
+            # Built is not the same as present in the firmware volume.  The
+            # FFS UI section carries the module name, so the uncompressed DXE
+            # FV is a direct check that BDS can ever dispatch the loader.
+            fv="edk2/Build/OvmfX64/DEBUG_CLANGPDB/FV/DXEFV.Fv"
+            if [ ! -f "$fv" ]; then
+              echo "::error title=OVMF $variant: NO DXEFV::expected $fv"
+              exit 1
+            fi
+            if [ "$variant" = "launcher" ]; then expect=CiLauncher; else expect=SelfTest; fi
+            if ! grep -a -q "$expect" "$fv"; then
+              echo "::error title=OVMF $variant: $expect NOT IN DXEFV::the module was built but is absent from the DXE firmware volume"
+              grep -a -o -E 'CiLauncher|SelfTest|Sse42HvDxe' "$fv" | sort | uniq -c || true
+              exit 1
+            fi
+            echo "loader $expect present in DXEFV ($variant)"
           done
           test -f out/ci-rig/OVMF-ci-launcher.fd
           test -f out/ci-rig/OVMF-ci-linux.fd
