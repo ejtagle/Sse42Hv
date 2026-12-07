@@ -166,6 +166,11 @@ Three jobs, each cached by the exact upstream input:
      no-LTO definition.  The LTO `GCC` tag is deliberately not used: this
      driver builds with `-fno-lto`, and `VmxAsmAbi.h` selects the System V
      assembly variant from `__GNUC__` + no `_WIN32`.
+   * GCC 13 (ubuntu-24.04) raises `-Wmaybe-uninitialized` on upstream OVMF's
+     `X86QemuLoadImageLib.c` (`CommandLine` false positive).  OVMF builds with
+     `-Werror`, so `prepare-ovmf.ps1` appends `-Wno-maybe-uninitialized` to the
+     platform `[BuildOptions]`; that is a compiler-version accommodation,
+     recorded in the script, not a source change in the pinned tree.
    * Why embedded: this Bochs build's OVMF has no working ATA `BlockIo`, so an
      ESP on `ata0` never reaches BDS.  That blocker is documented in
      `hw/docs/project/BOCHS_TEST_RIG.md`.  Embedding the two modules removes
@@ -209,11 +214,16 @@ Three jobs, each cached by the exact upstream input:
    The launcher is a `DXE_DRIVER` whose Depex is `gSse42HvProtocolGuid`, so
    it is dispatched only after the hypervisor driver has completed its entry
    path and installed the protocol.  Its entry point registers a ReadyToBoot
-   notification and returns, so the firmware still runs the driver's own
-   ReadyToBoot callback (ACPI/MADT/S3 policy) before the handoff.  The
-   notification is where `ExitBootServices` is called - the same phase an OS
-   loader uses.  After the handoff the launcher is a guest: it uses only CPU
-   instructions and COM1 port I/O, runs a bounded CPUID/RDTSC workload and
+   notification and returns.  EDK II signals event notifications LIFO
+   (`CoreSignalEvent` inserts at the head), so this later-registered callback
+   runs *before* the driver's ACPI/S3 policy pass if it calls
+   `ExitBootServices` directly - measured on the local rig: KAT 171/0, but the
+   launch gate refused because the ACPI sleep state was still untrusted.  The
+   launcher therefore arms a 10 ms one-shot timer at ReadyToBoot and calls
+   `ExitBootServices` from the timer notification, after the whole ReadyToBoot
+   dispatch (driver callback included) has drained.  That is the same phase an
+   OS loader uses.  After the handoff the launcher is a guest: it uses only
+   CPU instructions and COM1 port I/O, runs a bounded CPUID/RDTSC workload and
    halts; the workflow kills Bochs after the completion marker.
 
 ## The KAT total: why it is measured, not asserted as 171
