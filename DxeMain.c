@@ -1461,6 +1461,8 @@ GuestModeSelfTest (
     UINT32  D1a;
     UINT32  D1b;
     UINTN   SubPass;
+    UINT32  ExpectedCoreShift;
+    UINT32  ExpectedCoreCount;
 
     SubPass   = 0;
     Cr4Before = 0;
@@ -1504,6 +1506,17 @@ GuestModeSelfTest (
       SubPass |= 4;
     }
 
+    //
+    // v60 (CI rig): the expected Core-level shift is a property of the vCPU
+    // set the platform publishes, not a constant.  The old assertion was
+    // EAX == 4 unconditionally; the CI rig runs ONE vCPU, the driver
+    // correctly synthesizes shift 0, and the failing check cascaded into the
+    // XSAVE instruction tests and a #UD before the launcher ever ran.  Derive
+    // it (and EBX = 1 << shift) through the same helpers CpuidHandle uses.
+    //
+    ExpectedCoreShift = CpuidPlatformCoreShift ();
+    ExpectedCoreCount = CpuidPlatformCoreCount ();
+
     asm volatile (
       "movl $0xB, %%eax\n\txorl %%ecx, %%ecx\n\tcpuid\n\t"
       "movl %%eax, %0\n\tmovl %%ebx, %1\n\tmovl %%ecx, %2\n\tmovl %%edx, %3\n\t"
@@ -1520,7 +1533,8 @@ GuestModeSelfTest (
       );
     if ((B0a == 0) && (B0b == 1) && (B0c == 0x100) &&
         (B0d == ((Xb >> 24) & 0xFF)) &&
-        (B1a == 4) && (B1b >= 1) && (B1c == 0x201) &&
+        (B1a == ExpectedCoreShift) && (B1b == ExpectedCoreCount) &&
+        (B1c == 0x201) &&
         (B1d == B0d)) {
       SubPass |= 8;
     }
@@ -1532,16 +1546,18 @@ GuestModeSelfTest (
               "[Sse42Hv] guest OSXSAVE transition OK: cr4 0x%Lx -> 0x%Lx "
               "(bit18 reads back, CPUID.1 ECX[27]=1); CPUID.0D = 0x%x/0x%x/"
               "0x%x/0x%x and 0D.1 = 0x%x/0x%x; CPUID.0B.0 edx=0x%x, "
-              "0B.1 ebx=%u\n",
-              Cr4Before, Cr4Now, D0a, D0b, D0c, D0d, D1a, D1b, B0d, B1b));
+              "0B.1 eax=%u ebx=%u (expected shift %u, count %u)\n",
+              Cr4Before, Cr4Now, D0a, D0b, D0c, D0d, D1a, D1b, B0d, B1a, B1b,
+              ExpectedCoreShift, ExpectedCoreCount));
       Pass++;
     } else {
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] guest XSAVE/topology contract FAIL: mask=0x%lx "
               "cr4=0x%Lx cpuid1.ecx=0x%x 0D=%x/%x/%x/%x 0D.1=%x/%x "
-              "0B=%x/%x/%x/%x 0B.1=%x/%x/%x/%x\n",
+              "0B=%x/%x/%x/%x 0B.1=%x/%x/%x/%x (expected shift %u count %u)\n",
               (UINT64)SubPass, Cr4Now, Xc, D0a, D0b, D0c, D0d,
-              D1a, D1b, B0a, B0b, B0c, B0d, B1a, B1b, B1c, B1d));
+              D1a, D1b, B0a, B0b, B0c, B0d, B1a, B1b, B1c, B1d,
+              ExpectedCoreShift, ExpectedCoreCount));
       Fail++;
     }
   }
@@ -2785,6 +2801,16 @@ Sse42HvReadyToBootCallback (
   //
   S3WakeChainPrepare ();
   Sse42HvAcpiLateUpdate ();
+
+  //
+  // v60 (audit N-4): the ACPI tables (and therefore the FADT PM timer) are
+  // certainly installed at ReadyToBoot.  Re-run the calibration so the
+  // ExitBootServices AP-teardown and the S3 park deadlines use the value
+  // measured against the best reference, and publish it into the relocated
+  // image copy.  Unchanged results are a no-op and log nothing.
+  //
+  Sse42HvTscCalibrate ();
+  Sse42HvTscPublish ();
   //
   // v0.57 deferral: when an S3 arm plan is pending, S3Armed is NOT final at
   // ReadyToBoot - the launch (and S3ResumeArm, which publishes it on the
@@ -3303,7 +3329,7 @@ Sse42HvApTeardownAll (
     // path is bounded and does not print until it has already acknowledged.
     // TSC-bound, never iteration-bound (audit F-11).
     //
-    Deadline = AsmReadTsc () + 10 * SSE42HV_TSC_TICKS_PER_MS;
+    Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (10);
     while ((INT64)(AsmReadTsc () - Deadline) < 0) {
       Seen = 0;
       for (i = 1; i < NumCpus && i < SSE42HV_MAX_VCPU; i++) {
@@ -3948,6 +3974,14 @@ Sse42HvDxeEntry (
     return EFI_DEVICE_ERROR;
   }
 
+  //
+  // v60 (audit N-4): measure the TSC rate before the KAT so the boot battery
+  // pins the value it will actually use.  The ACPI tables may not be installed
+  // this early; the scan below and the ReadyToBoot pass retry with the PM timer
+  // and the KAT's band check runs on whatever path was taken.
+  //
+  Sse42HvTscCalibrate ();
+
   {
     EFI_STATUS  KatStatus = EmulatorKAT ();
     if (EFI_ERROR (KatStatus)) {
@@ -4050,6 +4084,13 @@ Sse42HvDxeEntry (
   // the scan defers and Sse42HvReadyToBootCallback retries it.
   //
   Sse42HvAcpiScanAndPatch ();
+
+  //
+  // The scan may just have learned the FADT PM timer port (or the ACPI tables
+  // may have appeared since the pre-KAT attempt): re-run the calibration and,
+  // once the relocated image copy exists, publish the value into it.
+  //
+  Sse42HvTscCalibrate ();
 
   //
   // Locate EFI_MP_SERVICES_PROTOCOL FIRST.  The APIC-ID -> CPU-index
@@ -4185,6 +4226,14 @@ Sse42HvDxeEntry (
   // (see EmulatorCryptoPublishDrbg).
   //
   EmulatorCryptoPublishDrbg ();
+
+  //
+  // v60 (audit N-4): the relocated image copy exists now - publish the
+  // calibrated TSC rate into it.  S3Resume.c's park/wake paths and the AP
+  // teardown run from that copy after ExitBootServices, so a value that lived
+  // only in the original DXE image would be unreadable (or stale) there.
+  //
+  Sse42HvTscPublish ();
 
   DEBUG ((DEBUG_INFO, "[Sse42Hv] initialising VMX...\n"));
 
@@ -4398,17 +4447,13 @@ Sse42HvDxeEntry (
   }
 
   //
-  // v48 (audit H-01) TEST-ONLY: force the refusal path after AP bring-up so the
-  // AP-teardown/POST-halt behaviour can be exercised deliberately on the rig
-  // instead of waiting for a firmware that fails to virtualize a CPU.  Shipped
-  // PCD value is FALSE; the failtest build sets it TRUE.
+  // v48 (audit H-01) TEST-ONLY: the refusal is forced from the DEFERRED launch
+  // path now (see Sse42HvDeferredLaunch).  Injecting at entry was always caught
+  // by the entry-time gate, so it could not exercise the final machine-
+  // description gate at all - and that gate is the one audit N-3 found could
+  // return before the fail-stop.  Shipped PCD value is FALSE; the failtest
+  // build sets it TRUE and expects AP teardown + POST 0xE3 at ExitBootServices.
   //
-  if (FeaturePcdGet (PcdSse42HvTestForceRefuse)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] TEST: PcdSse42HvTestForceRefuse=TRUE - forcing the "
-            "post-AP refusal path (expect AP teardown + POST 0xE3)\n"));
-    mRefuseGuestLaunch = TRUE;
-  }
 
   //
   // V38A (audit H-03): a firmware CPU that failed VMXON/VMLAUNCH is still
@@ -4831,6 +4876,20 @@ Sse42HvDeferredLaunch (
   NumFwCpus                = mLaunchNumFwCpus;
 
   //
+  // v60 TEST-ONLY (moved from driver entry): force the refusal through THIS
+  // function's final machine-description gate.  At entry the same flag was
+  // caught by the entry-time gate, so the deferred gate - the one audit N-3
+  // found could return before Sse42HvRefuseOrFailStop - was never exercised.
+  // Shipped PCD value is FALSE; the failtest build sets it TRUE.
+  //
+  if (FeaturePcdGet (PcdSse42HvTestForceRefuse)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] TEST: PcdSse42HvTestForceRefuse=TRUE - forcing the "
+            "DEFERRED final-gate refusal (expect AP teardown + POST 0xE3)\n"));
+    mRefuseGuestLaunch = TRUE;
+  }
+
+  //
   // Final gate on the FINAL machine description.  The entry-time gate ran
   // before BDS published the ACPI tables; the ReadyToBoot pass rewrote the
   // MADT.  Re-check it here, still before any VMX state changes, so a CPU the
@@ -4867,6 +4926,20 @@ Sse42HvDeferredLaunch (
             "continues natively (real CPUID, no emulation)\n"));
     Sse42HvHwConsole (
       L"Sse42Hv: launch gate REFUSED - guest NOT launched (booting native)\r\n");
+    //
+    // v60 (audit N-3): this gate used to return here, BEFORE the fail-stop.
+    // It is unreachable with today's entry gate plus the ReadyToBoot MADT
+    // truncation, but if it ever fires on a machine whose APs are already in
+    // VMX non-root, "continue natively" is a split brain: the BSP would run
+    // native while the APs stay virtualized by a half of the driver that no
+    // longer manages them.  Route it through the same decision point as the
+    // later gate: with any AP launched it tears the APs down and POST-halts
+    // (0xE3); with no AP launched it returns and the native fallback is honest.
+    // The BSP is not in VMX yet (VmxInitialize runs below), so there is no
+    // BSP state to tear down here.
+    //
+    Sse42HvRefuseOrFailStop (
+      NumCpus, "deferred launch gate refused (final machine description)");
     return EFI_SECURITY_VIOLATION;
   }
 

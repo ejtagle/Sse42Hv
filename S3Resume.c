@@ -705,7 +705,7 @@ LapicSendIpi (
     if ((*IcrLoReg & LAPIC_DELIVERY_BUSY) == 0) {
       return TRUE;
     }
-    if ((AsmReadTsc () - Start) >= (UINT64)SSE42HV_TSC_TICKS_PER_MS) {
+    if ((AsmReadTsc () - Start) >= Sse42HvTscMsToTicks (1)) {
       break;
     }
     CpuPause ();
@@ -964,7 +964,7 @@ Sse42HvApSelfStart (
   // explicitly time-bounded (10 ms), with the iteration cap kept only as a
   // backstop for a broken TSC.
   //
-  Deadline = AsmReadTsc () + 10 * SSE42HV_TSC_TICKS_PER_MS;
+  Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (10);
   for (Spin = 0; Spin < 2000000; Spin++) {
     if ((INT64)(AsmReadTsc () - Deadline) >= 0) {
       break;
@@ -992,7 +992,7 @@ Sse42HvApSelfStart (
   // budget is generous for an AP that also prints its whole VmxInitialize over
   // the 115200-baud serial line.
   //
-  Deadline = AsmReadTsc () + 2000 * SSE42HV_TSC_TICKS_PER_MS;
+  Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (2000);
   for (Spin = 0; Spin < 400000; Spin++) {
     if (Ctx->SelfStartPhase != 0) {
       break;
@@ -2105,7 +2105,7 @@ S3ReArmApsForOs (
     // bounds the wait in time.
     //
     if (Flag != NULL) {
-      Deadline = AsmReadTsc () + 5 * SSE42HV_TSC_TICKS_PER_MS;
+      Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (5);
       for (Spin = 0; Spin < 1000000; Spin++) {
         if (*Flag != 0) {
           break;
@@ -2147,7 +2147,7 @@ S3ReArmApsForOs (
     // rebuild its VMX environment (VmxInitialize + VMLAUNCH under Bochs), but
     // it is a deadline, not 40M iterations of an unbounded-in-time loop.
     //
-    Deadline = AsmReadTsc () + 100 * SSE42HV_TSC_TICKS_PER_MS;
+    Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (100);
     for (Spin = 0; Spin < 40000000; Spin++) {
       if (*Flag != 0) {
         Parked++;
@@ -3813,7 +3813,7 @@ S3PerformArmedSleep (
     // succeeded, skip the SIPIs (the interpreter cannot run the 0F-prefixed
     // park stub).  v48 (audit F-11): time-bounded, not iteration-bounded.
     //
-    Deadline = AsmReadTsc () + 5 * SSE42HV_TSC_TICKS_PER_MS;
+    Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (5);
     for (Spin = 0; Spin < 1000000; Spin++) {
       if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
         break;
@@ -3837,7 +3837,7 @@ S3PerformArmedSleep (
       Failed++;
       continue;
     }
-    Deadline = AsmReadTsc () + 20 * SSE42HV_TSC_TICKS_PER_MS;
+    Deadline = AsmReadTsc () + Sse42HvTscMsToTicks (20);
     for (Spin = 0; Spin < 40000000; Spin++) {
       if (*(volatile UINT8 *)(UINTN)gVmxContext[i].ParkFlagAddr != 0) {
         break;

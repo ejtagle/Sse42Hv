@@ -816,7 +816,7 @@ ApicIcrWaitIdle (
     if ((*IcrLowReg & XAPIC_ICR_DELIVERY_BUSY) == 0) {
       return TRUE;
     }
-    if ((AsmReadTsc () - Start) >= (UINT64)SSE42HV_TSC_TICKS_PER_MS) {
+    if ((AsmReadTsc () - Start) >= Sse42HvTscMsToTicks (1)) {
       break;
     }
     CpuPause ();

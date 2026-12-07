@@ -360,6 +360,26 @@ CpuidTopologyCoreCount (
   IN UINT32  Cpus
   );
 
+/**
+  v60: the same two derived values for the vCPU set the platform actually
+  publishes (gVmxContext[].Present), i.e. exactly what CPUID.0BH.1 reports.
+
+  The guest-mode self-test used to compare sub-leaf 1 EAX against the constant
+  4; on the CI rig's one vCPU the driver correctly returns the core shift 0, so
+  the test failed and the boot died before the launcher.  The expected value is
+  a property of the platform (1 -> 0, 2 -> 1, 4 -> 2), never a constant, and
+  these accessors are that single source for the self-test.
+**/
+UINT32
+CpuidPlatformCoreShift (
+  VOID
+  );
+
+UINT32
+CpuidPlatformCoreCount (
+  VOID
+  );
+
 //
 // XSAVE / XRSTOR / XGETBV / XSETBV emulator.  Called from the #UD
 // dispatch path for any instruction whose opcode matches the XSAVE

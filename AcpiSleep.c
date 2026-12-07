@@ -59,6 +59,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/IoLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Guid/Acpi.h>
 
@@ -90,6 +91,12 @@
 #define FADT_X_DSDT_MIN_LEN     0x94
 #define FADT_X_PM1A_CNT_OFF     0xAC    // 12-byte GAS (ACPI 4.0+)
 #define FADT_X_PM1B_CNT_OFF     0xB8    // 12-byte GAS (ACPI 4.0+)
+#define FADT_PM_TMR_BLK_OFF     0x4C    // UINT32, flat (all revisions)
+#define FADT_PM_TMR_MIN_LEN     0x50
+#define FADT_PM_TMR_LEN_OFF     0x5B    // UINT8 counter width in bytes (ACPI 2.0+)
+#define FADT_PM_TMR_LEN_MIN_LEN 0x5C
+#define FADT_X_PM_TMR_BLK_OFF   0xD0    // 12-byte GAS (ACPI 4.0+)
+#define FADT_X_PM_TMR_MIN_LEN   0xDC
 #define FADT_GAS_IO_SPACE       1       // GAS AddressSpaceId: system I/O
 
 //
@@ -1805,4 +1812,389 @@ Sse42HvAcpiScanAccountingSelfTest (
   DEBUG ((DEBUG_INFO,
           "[Sse42Hv] ACPI per-pass accounting KAT PASS (pass1 4/4, pass2 0/0)\n"));
   return TRUE;
+}
+
+// ===========================================================================
+// TSC calibration (v60, audit N-4)
+//
+// The root-mode busy-wait budgets (AP teardown, S3 park, ICR handshakes) are
+// expressed in TSC ticks.  The ticks-per-millisecond figure used to be the
+// hard-coded 3.2 GHz constant, which is the wrong machine for the 2.93 GHz
+// Wolfdale target (every nominal 10 ms phase ran 10.9 ms) and, on any part
+// FASTER than 3.2 GHz, would have run the same teardown deadlines short - the
+// unsafe direction.  It is now measured against a known-good reference:
+//
+//   1. the ACPI PM timer (FADT PM_TMR_BLK), whose 3.579545 MHz frequency the
+//      ACPI specification fixes and whose port this file already parses for
+//      the sleep-state policy;
+//   2. CPUID.15H (core crystal clock * EBX/EAX), then CPUID.16H (base MHz);
+//   3. the 3.2 GHz default, which over-waits on every slower part.
+//
+// A measured rate outside 0.5..5 GHz is treated as a broken reference, not as
+// a CPU: the emulator's virtual TSC advances at its instruction rate (~MHz),
+// so a rig keeps the conservative default instead of shrinking every deadline
+// by three orders of magnitude.  The selected value and path are logged.
+//
+// The value must be readable after ExitBootServices (S3Resume.c's park and
+// wake paths, which run from the relocated image in EfiReservedMemory), so it
+// is a runtime variable mirrored by Sse42HvTscPublish() - never a #define and
+// never boot-services memory.
+// ===========================================================================
+
+UINT64  mTscTicksPerMs  = SSE42HV_TSC_TICKS_PER_MS_DEFAULT;
+UINT32  mTscCalibSource = SSE42HV_TSC_SRC_CONSTANT;
+
+STATIC
+CONST CHAR8 *
+TscCalibSourceName (
+  IN UINT32  Source
+  )
+{
+  switch (Source) {
+    case SSE42HV_TSC_SRC_PM_TIMER: return "ACPI PM timer";
+    case SSE42HV_TSC_SRC_CPUID15:  return "CPUID.15H crystal";
+    case SSE42HV_TSC_SRC_CPUID16:  return "CPUID.16H base MHz";
+    default:                       return "conservative 3.2 GHz default";
+  }
+}
+
+STATIC
+BOOLEAN
+TscHzPlausible (
+  IN UINT64  Hz
+  )
+{
+  return (BOOLEAN)(Hz >= (SSE42HV_TSC_TICKS_PER_MS_MIN * 1000ULL) &&
+                   Hz <= (SSE42HV_TSC_TICKS_PER_MS_MAX * 1000ULL));
+}
+
+/**
+  Pure conversion + sanity check shared by the PM-timer path and the KAT.
+
+  TscHz = TscTicks * ReferenceHz / ReferenceTicks, computed without overflow.
+  Rejected (FALSE, *TscHz untouched):
+    * a zero reference frequency / zero window / zero TSC delta;
+    * a window shorter than 1 ms (port-read and interrupt jitter dominates);
+    * a reference wider than 32 bits (cannot occur: PM_TMR is <= 32 bits and
+      the CPUID.15H/16H fields are 32-bit; guarding it keeps the multiply
+      below from wrapping);
+    * a reference faster than 100 MHz (no supported crystal is; bounds the
+      remainder product);
+    * an implied TSC rate outside the plausible CPU band, which is how a
+      stuck/aliased/wrong reference is REJECTED instead of trusted.
+**/
+BOOLEAN
+Sse42HvTscCalibFromReference (
+  IN  UINT64  ReferenceHz,
+  IN  UINT64  ReferenceTicks,
+  IN  UINT64  TscTicks,
+  OUT UINT64  *TscHz
+  )
+{
+  UINT64  MaxRatio;
+  UINT64  Hz;
+
+  if ((TscHz == NULL) || (ReferenceHz == 0) || (ReferenceTicks == 0) ||
+      (TscTicks == 0)) {
+    return FALSE;
+  }
+  if (ReferenceHz > 100000000ULL) {
+    return FALSE;
+  }
+  if (ReferenceTicks > 0xFFFFFFFFULL) {
+    return FALSE;
+  }
+  if (ReferenceTicks < (ReferenceHz / 1000)) {
+    return FALSE;
+  }
+  //
+  // Reject an impossible ratio BEFORE multiplying, so a corrupted reference
+  // cannot overflow its way into the band.
+  //
+  MaxRatio = (SSE42HV_TSC_TICKS_PER_MS_MAX * 1000ULL) / ReferenceHz;
+  if (MaxRatio == 0) {
+    MaxRatio = 1;
+  }
+  if ((TscTicks / ReferenceTicks) > MaxRatio) {
+    return FALSE;
+  }
+
+  Hz = ((TscTicks / ReferenceTicks) * ReferenceHz) +
+       (((TscTicks % ReferenceTicks) * ReferenceHz) / ReferenceTicks);
+  if (!TscHzPlausible (Hz)) {
+    return FALSE;
+  }
+  *TscHz = Hz;
+  return TRUE;
+}
+
+UINT64
+Sse42HvTscMsToTicks (
+  IN UINT64  Milliseconds
+  )
+{
+  return Milliseconds * mTscTicksPerMs;
+}
+
+VOID
+Sse42HvTscPublish (
+  VOID
+  )
+{
+  VmxHostSyncScalar (&mTscTicksPerMs, sizeof (mTscTicksPerMs));
+  VmxHostSyncScalar (&mTscCalibSource, sizeof (mTscCalibSource));
+}
+
+//
+// Find the FADT's PM timer block.  Same RSDT/XSDT walk as the sleep scan, kept
+// separate because the calibration also runs before that scan has ever been
+// called (and must not depend on its state).  Returns the 16-bit I/O port and
+// the counter width in bytes (1..4, default 4), or 0 when the FADT does not
+// describe a usable system-I/O PM timer.
+//
+STATIC
+UINT16
+AcpiFindPmTimerPort (
+  OUT UINT8  *Width
+  )
+{
+  UINT8   *Rsdp;
+  UINT8   *Sdt;
+  UINTN    EntrySize;
+  UINTN    EntryCount;
+  UINTN    EntryIdx;
+  UINT32   Len;
+
+  if (Width == NULL) {
+    return 0;
+  }
+  *Width = 4;
+
+  Rsdp = FindRsdp ();
+  if ((Rsdp == NULL) || !SigIs (Rsdp, "RSD PTR ")) {
+    return 0;
+  }
+  if ((Rsdp[RSDP_REVISION_OFF] >= 2) && (Rd64 (Rsdp + RSDP_XSDT_ADDR_OFF) != 0)) {
+    Sdt       = (UINT8 *)(UINTN)Rd64 (Rsdp + RSDP_XSDT_ADDR_OFF);
+    EntrySize = 8;
+  } else if (Rd32 (Rsdp + RSDP_RSDT_ADDR_OFF) != 0) {
+    Sdt       = (UINT8 *)(UINTN)Rd32 (Rsdp + RSDP_RSDT_ADDR_OFF);
+    EntrySize = 4;
+  } else {
+    return 0;
+  }
+  if (!TableSane (Sdt) || !SigIs (Sdt, EntrySize == 8 ? "XSDT" : "RSDT")) {
+    return 0;
+  }
+
+  Len        = Rd32 (Sdt + ACPI_HDR_LEN_OFF);
+  EntryCount = (UINTN)((Len - ACPI_HDR_SIZE) / EntrySize);
+  if (EntryCount > 128) {
+    EntryCount = 128;
+  }
+  for (EntryIdx = 0; EntryIdx < EntryCount; EntryIdx++) {
+    UINT8  *Tbl;
+    UINT32  TblLen;
+
+    Tbl = (UINT8 *)(UINTN)(EntrySize == 8
+                             ? Rd64 (Sdt + ACPI_HDR_SIZE + EntryIdx * 8)
+                             : Rd32 (Sdt + ACPI_HDR_SIZE + EntryIdx * 4));
+    if (!TableSane (Tbl) || !SigIs (Tbl, "FACP")) {
+      continue;
+    }
+    TblLen = Rd32 (Tbl + ACPI_HDR_LEN_OFF);
+    if (TblLen >= FADT_PM_TMR_LEN_MIN_LEN) {
+      UINT8  W = Tbl[FADT_PM_TMR_LEN_OFF];
+      if ((W >= 1) && (W <= 4)) {
+        *Width = W;
+      }
+    }
+    if (TblLen >= FADT_PM_TMR_MIN_LEN) {
+      UINT32  Flat = Rd32 (Tbl + FADT_PM_TMR_BLK_OFF);
+      if ((Flat != 0) && (Flat <= 0xFFFF)) {
+        return (UINT16)Flat;
+      }
+    }
+    if (TblLen >= FADT_X_PM_TMR_MIN_LEN) {
+      UINT8   Space = Tbl[FADT_X_PM_TMR_BLK_OFF];
+      UINT64  Addr  = Rd64 (Tbl + FADT_X_PM_TMR_BLK_OFF + 4);
+      if ((Space == FADT_GAS_IO_SPACE) && (Addr != 0) && (Addr <= 0xFFFF)) {
+        return (UINT16)Addr;
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
+//
+// Measure the TSC over a PM-timer window.  The window is 5 ms of PM ticks:
+// short enough that a broken counter cannot stall the boot, long enough that
+// one or two port-read jitter counts are only ~0.01% of the measurement.
+//
+STATIC
+BOOLEAN
+TscMeasureWithPmTimer (
+  IN  UINT16  Port,
+  IN  UINT8   Width,
+  OUT UINT64  *TscHz
+  )
+{
+  UINT64  Mask;
+  UINT64  WindowTicks;
+  UINT64  PmStart;
+  UINT64  PmNow;
+  UINT64  PmDelta;
+  UINT64  StartTsc;
+  UINT64  EndTsc;
+  UINTN   Spin;
+  UINTN   MaxSpin;
+
+  if ((Width == 0) || (Width > 4)) {
+    Width = 4;
+  }
+  Mask        = (Width >= 4) ? 0xFFFFFFFFULL : ((1ULL << (Width * 8)) - 1);
+  WindowTicks = SSE42HV_ACPI_PM_TIMER_HZ / 200;      // 5 ms
+  MaxSpin     = 2000000;
+
+  PmStart  = (UINT64)IoRead32 (Port) & Mask;
+  StartTsc = AsmReadTsc ();
+  for (Spin = 0; Spin < MaxSpin; Spin++) {
+    PmNow = (UINT64)IoRead32 (Port) & Mask;
+    if (((PmNow - PmStart) & Mask) >= WindowTicks) {
+      break;
+    }
+    //
+    // A counter that has not moved at all after 100k reads is stuck; do not
+    // burn the whole cap on a port that is not the PM timer.
+    //
+    if ((Spin == 100000) && (PmNow == PmStart)) {
+      break;
+    }
+    CpuPause ();
+  }
+  EndTsc  = AsmReadTsc ();
+  PmNow   = (UINT64)IoRead32 (Port) & Mask;
+  PmDelta = (PmNow - PmStart) & Mask;
+
+  if ((Spin >= MaxSpin) || (PmDelta < WindowTicks)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] TSC: ACPI PM timer at port 0x%x did not advance %lu "
+            "ticks in the measurement window - reference rejected\n",
+            (UINT32)Port, (UINT64)WindowTicks));
+    return FALSE;
+  }
+  if (PmDelta > (Mask >> 1)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] TSC: ACPI PM timer wrapped during the measurement "
+            "(delta=0x%lx) - reference rejected\n", PmDelta));
+    return FALSE;
+  }
+  if (!Sse42HvTscCalibFromReference (SSE42HV_ACPI_PM_TIMER_HZ, PmDelta,
+                                     EndTsc - StartTsc, TscHz)) {
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] TSC: ACPI PM timer measurement (dPm=%lu dTsc=%lu) "
+            "implies an implausible TSC rate - reference rejected\n",
+            PmDelta, EndTsc - StartTsc));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] TSC: ACPI PM timer port 0x%x width %u: dPm=%lu dTsc=%lu "
+          "-> %lu Hz\n", (UINT32)Port, (UINT32)Width, PmDelta,
+          EndTsc - StartTsc, *TscHz));
+  return TRUE;
+}
+
+VOID
+Sse42HvTscCalibrate (
+  VOID
+  )
+{
+  UINT64  Hz;
+  UINT64  TicksPerMs;
+  UINT32  Source;
+  UINT16  PmPort;
+  UINT8   PmWidth;
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+
+  Hz         = 0;
+  TicksPerMs = SSE42HV_TSC_TICKS_PER_MS_DEFAULT;
+  Source     = SSE42HV_TSC_SRC_CONSTANT;
+
+  //
+  // 1. ACPI PM timer.
+  //
+  PmPort = AcpiFindPmTimerPort (&PmWidth);
+  if (PmPort != 0) {
+    if (TscMeasureWithPmTimer (PmPort, PmWidth, &Hz)) {
+      Source = SSE42HV_TSC_SRC_PM_TIMER;
+    }
+  }
+
+  //
+  // 2. CPUID.15H: TSC Hz = crystal Hz * EBX / EAX.  EBX/EAX is the
+  //    TSC/crystal ratio; both zero mean "not enumerated".
+  //
+  if (Source == SSE42HV_TSC_SRC_CONSTANT) {
+    AsmCpuid (0x15, &Eax, &Ebx, &Ecx, &Edx);
+    if ((Eax != 0) && (Ebx != 0) && (Ecx != 0) && (Ebx <= 1000)) {
+      Hz = ((UINT64)Ecx * Ebx) / Eax;
+      if (TscHzPlausible (Hz)) {
+        Source = SSE42HV_TSC_SRC_CPUID15;
+      } else {
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] TSC: CPUID.15H (crystal %u Hz, ratio %u/%u) -> %lu "
+                "Hz is outside the plausible band - rejected\n",
+                Ecx, Ebx, Eax, Hz));
+        Hz = 0;
+      }
+    }
+  }
+
+  //
+  // 3. CPUID.16H: base frequency in MHz (the conservative choice: an OS sees
+  //    BASE MHz, and this part's TSC advances at the base frequency).
+  //
+  if (Source == SSE42HV_TSC_SRC_CONSTANT) {
+    AsmCpuid (0x16, &Eax, &Ebx, &Ecx, &Edx);
+    if ((Eax != 0) && (Eax <= 100000)) {
+      Hz = (UINT64)Eax * 1000000ULL;
+      if (TscHzPlausible (Hz)) {
+        Source = SSE42HV_TSC_SRC_CPUID16;
+      } else {
+        DEBUG ((DEBUG_WARN,
+                "[Sse42Hv] TSC: CPUID.16H base frequency %u MHz is outside "
+                "the plausible band - rejected\n", Eax));
+        Hz = 0;
+      }
+    }
+  }
+
+  if (Source == SSE42HV_TSC_SRC_CONSTANT) {
+    TicksPerMs = SSE42HV_TSC_TICKS_PER_MS_DEFAULT;
+  } else {
+    TicksPerMs = (Hz + 500) / 1000;      // round to the nearest tick
+  }
+
+  if ((TicksPerMs == mTscTicksPerMs) && (Source == mTscCalibSource)) {
+    return;
+  }
+
+  mTscTicksPerMs  = TicksPerMs;
+  mTscCalibSource = Source;
+
+  if (Source == SSE42HV_TSC_SRC_CONSTANT) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] TSC: no usable reference (no ACPI PM timer, no "
+            "CPUID.15H/16H) - keeping the conservative 3.2 GHz default "
+            "(%lu ticks/ms): every teardown wait over-runs on a slower part, "
+            "which is the safe direction\n", TicksPerMs));
+  } else {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] TSC calibrated: %lu Hz = %lu ticks/ms via %a\n",
+            Hz, TicksPerMs, TscCalibSourceName (Source)));
+  }
 }

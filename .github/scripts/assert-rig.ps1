@@ -90,6 +90,14 @@ Need "driver CPU detection line"    $com2 '\[Sse42Hv\] detected \d+ logical CPU\
 Need "driver VMX initialisation"    $com2 '\[Sse42Hv\] initialising VMX'
 Need "deferred launch decision"     $com2 '\[Sse42Hv\] launching BSP guest \(VMLAUNCH, deferred\)'
 Need "ExitBootServices bookkeeping" $com2 '\[Sse42Hv\] ExitBootServices: host state is in reserved memory'
+#
+# The verbose guest self-test runs in VMX non-root and is part of the claim:
+# it is exactly the CPUID.0BH.1 check whose hard-coded EAX == 4 killed the
+# boot on the single-vCPU rig.  A failing (or silently disabled) self-test
+# must not pass this gate.
+#
+Need "verbose guest self-test"      $com2 '\[Sse42Hv\] === GUEST SELF-TEST PASSED'
+Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
 
 $driverLines = ([regex]::Matches($com2, '(?m)^\[Sse42Hv\]')).Count
 if ($driverLines -lt 10) {

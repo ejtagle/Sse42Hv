@@ -7054,6 +7054,182 @@ KatCpuidLeaf0BCoreCount (
 }
 
 //
+// v60 (CI rig): CPUID leaf 0BH sub-leaf 1 EAX is DERIVED, never 4.  The
+// guest-mode self-test in DxeMain.c used to assert EAX == 4 unconditionally;
+// the CI rig runs a single vCPU, the driver correctly reported shift 0, the
+// check failed, and the boot cascaded into the XSAVE instruction tests and
+// #UD'd before the launcher.  Pin the derivation for the three package sizes
+// reachable here (1, 2 and 4 vCPUs => shift 0/1/2, EBX 1/2/4) both in the
+// model helpers and in the REAL CpuidHandle output, by publishing that many
+// vCPUs in gVmxContext[] for the duration of one CPUID instruction.  A
+// hard-coded expectation anywhere is then a KAT failure, not a boot failure.
+//
+STATIC
+VOID
+KatCpuidTopologyShift (
+  VOID
+  )
+{
+  STATIC CONST UINT32  Sizes[3]  = { 1, 2, 4 };
+  STATIC CONST UINT32  Shifts[3] = { 0, 1, 2 };
+  BOOLEAN              SavedPresent[SSE42HV_MAX_VCPU];
+  UINTN                i;
+  UINTN                Cpu;
+  UINT32               Got;
+
+  for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+    SavedPresent[Cpu] = gVmxContext[Cpu].Present;
+  }
+
+  for (i = 0; i < 3; i++) {
+    if (CpuidTopologyCoreShift (Sizes[i]) != Shifts[i]) {
+      Got = CpuidTopologyCoreShift (Sizes[i]);
+      KAT_FAIL (CPUID_TOPOLOGY_SHIFT,
+                "CoreShift(%u)=%u expected %u", Sizes[i], Got, Shifts[i]);
+      return;
+    }
+    if (CpuidTopologyCoreCount (Sizes[i]) != (1u << Shifts[i])) {
+      Got = CpuidTopologyCoreCount (Sizes[i]);
+      KAT_FAIL (CPUID_TOPOLOGY_SHIFT,
+                "CoreCount(%u)=%u expected %u", Sizes[i], Got, 1u << Shifts[i]);
+      return;
+    }
+
+    //
+    // Publish exactly Sizes[i] vCPUs and ask the real handler.  This is what
+    // a guest sees; it must agree with the helpers and with EBX == 1 << EAX,
+    // or a topology consumer (hal.dll) builds a picture that contradicts the
+    // MADT.  Restore the publication before any check can return.
+    //
+    for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+      gVmxContext[Cpu].Present = (BOOLEAN)(Cpu < Sizes[i]);
+    }
+    KAT_BEGIN ();
+    gGuestCurrent->Rax = 0xB;
+    gGuestCurrent->Rcx = 1;
+    if (EFI_ERROR (CpuidHandle ())) {
+      for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+        gVmxContext[Cpu].Present = SavedPresent[Cpu];
+      }
+      KAT_FAIL (CPUID_TOPOLOGY_SHIFT, "%a", "CPUID.0B.1 returned an error");
+      return;
+    }
+    for (Cpu = 0; Cpu < SSE42HV_MAX_VCPU; Cpu++) {
+      gVmxContext[Cpu].Present = SavedPresent[Cpu];
+    }
+    if ((gGuestCurrent->Rax != Shifts[i]) ||
+        (gGuestCurrent->Rbx != (1u << Shifts[i])) ||
+        (gGuestCurrent->Rcx != 0x201)) {
+      KAT_FAIL (CPUID_TOPOLOGY_SHIFT,
+                "%u vCPU(s): 0B.1 = 0x%lx/0x%lx/0x%lx, expected %u/%u/0x201",
+                Sizes[i], gGuestCurrent->Rax, gGuestCurrent->Rbx,
+                gGuestCurrent->Rcx, Shifts[i], 1u << Shifts[i]);
+      return;
+    }
+  }
+
+  KAT_PASS (CPUID_TOPOLOGY_SHIFT);
+}
+
+//
+// v60 (audit N-4): every root-mode deadline is expressed in TSC ticks, and
+// the ticks-per-millisecond figure is CALIBRATED at boot.  Pin the conversion
+// arithmetic against a known-good reference, pin that a broken/absurd
+// reference is REJECTED rather than trusted, and pin the live value's band and
+// source.  The old hard-coded 3.2 GHz constant was the wrong machine for the
+// 2.93 GHz target; this keeps a silently wrong calibration from shipping.
+//
+STATIC
+VOID
+KatTscCalibration (
+  VOID
+  )
+{
+  UINT64  Hz;
+  UINT64  Want;
+
+  //
+  // Known-answer conversion: a 1 MHz reference over 10 ms (10,000 counts)
+  // with 29,300,000 TSC ticks is exactly 2.93 GHz.
+  //
+  Hz = 0;
+  if (!Sse42HvTscCalibFromReference (1000000, 10000, 29300000, &Hz) ||
+      (Hz != 2930000000ULL)) {
+    KAT_FAIL (TSC_CALIBRATION,
+              "1 MHz reference / 10 ms / 29.3M ticks = %lu Hz, expected "
+              "2930000000", Hz);
+    return;
+  }
+
+  //
+  // The ACPI PM timer's actual frequency over 1 ms: the result must land
+  // within 0.1% of 2.93 GHz (the measurement is arithmetic, not a rate).
+  //
+  Hz   = 0;
+  Want = 2930000000ULL;
+  if (!Sse42HvTscCalibFromReference (SSE42HV_ACPI_PM_TIMER_HZ, 3579, 2930000,
+                                     &Hz) ||
+      (Hz < Want - (Want / 1000)) || (Hz > Want + (Want / 1000))) {
+    KAT_FAIL (TSC_CALIBRATION,
+              "PM timer 3579545 Hz / 3579 counts / 2.93M ticks = %lu Hz, "
+              "expected 2.93 GHz +/- 0.1%%", Hz);
+    return;
+  }
+
+  //
+  // Rejections.  Each of these is a reference that must NOT be trusted:
+  // zero frequency, zero window, sub-millisecond window, an absurd (2 GHz)
+  // reference, a result above 10 GHz, a result below 10 MHz, and a reference
+  // nearly as large as the TSC (the wrap/aliasing shape).
+  //
+  Hz = 0;
+  if (Sse42HvTscCalibFromReference (0, 10000, 29300000, &Hz) ||
+      Sse42HvTscCalibFromReference (SSE42HV_ACPI_PM_TIMER_HZ, 0, 29300000, &Hz) ||
+      Sse42HvTscCalibFromReference (SSE42HV_ACPI_PM_TIMER_HZ, 100, 2930000, &Hz) ||
+      Sse42HvTscCalibFromReference (2000000000ULL, 1000000, 1000000, &Hz) ||
+      Sse42HvTscCalibFromReference (1000000, 10000, 100000000, &Hz) ||
+      Sse42HvTscCalibFromReference (1000000, 10000, 100, &Hz) ||
+      Sse42HvTscCalibFromReference (SSE42HV_ACPI_PM_TIMER_HZ, 0xFFFFFFF0ULL,
+                                    1000000, &Hz)) {
+    KAT_FAIL (TSC_CALIBRATION,
+              "%a", "an absurd/invalid reference was accepted");
+    return;
+  }
+
+  //
+  // Live value: any source is fine, but the value must be in the plausible
+  // CPU band, and the no-reference path must be exactly the documented
+  // conservative default (never some other unverified number).
+  //
+  if ((mTscCalibSource > SSE42HV_TSC_SRC_PM_TIMER) ||
+      (mTscTicksPerMs < SSE42HV_TSC_TICKS_PER_MS_MIN) ||
+      (mTscTicksPerMs > SSE42HV_TSC_TICKS_PER_MS_MAX)) {
+    KAT_FAIL (TSC_CALIBRATION,
+              "live calibration source=%u ticks/ms=%lu is outside the "
+              "plausible band [%lu..%lu]", mTscCalibSource, mTscTicksPerMs,
+              (UINT64)SSE42HV_TSC_TICKS_PER_MS_MIN,
+              (UINT64)SSE42HV_TSC_TICKS_PER_MS_MAX);
+    return;
+  }
+  if ((mTscCalibSource == SSE42HV_TSC_SRC_CONSTANT) &&
+      (mTscTicksPerMs != SSE42HV_TSC_TICKS_PER_MS_DEFAULT)) {
+    KAT_FAIL (TSC_CALIBRATION,
+              "constant path publishes %lu ticks/ms, expected the documented "
+              "default %lu", mTscTicksPerMs,
+              (UINT64)SSE42HV_TSC_TICKS_PER_MS_DEFAULT);
+    return;
+  }
+  if (Sse42HvTscMsToTicks (10) != (10 * mTscTicksPerMs)) {
+    KAT_FAIL (TSC_CALIBRATION,
+              "MsToTicks(10)=%lu is not 10 * %lu",
+              Sse42HvTscMsToTicks (10), mTscTicksPerMs);
+    return;
+  }
+
+  KAT_PASS (TSC_CALIBRATION);
+}
+
+//
 // v48 (audit F-03): the REP string-I/O predicate must forward for BOTH the
 // firmware BSP thunk (GuestVm86Mode) and the S3 wake guest (WakeGuestMode).
 // The old string handler tested GuestVm86Mode alone, so `rep insw` in the wake
@@ -8126,6 +8302,8 @@ EmulatorKAT (
   KatCpuidXsaveOsxsave ();
   KatCpuidLeaf0D ();
   KatCpuidLeaf0B ();
+  KatCpuidTopologyShift ();
+  KatTscCalibration ();
   KatCpuidMaxPhyaddr ();
   KatCpuGateCore2 ();
   KatCpuGateNetBurst ();

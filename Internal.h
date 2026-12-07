@@ -1580,12 +1580,92 @@ VmxCpuIndexFromHostStack (
 
 //
 // v48 (audit F-11): root-mode busy-wait budgets are expressed in TSC ticks,
-// never loop iterations.  This is the conservative tick-per-millisecond figure
-// used to convert the ~1 ms policy limit into ticks on every supported part
-// (3.2 GHz); a slower part simply gets a shorter real-time wait and a faster
-// one a proportionally longer one.
+// never loop iterations.
 //
-#define SSE42HV_TSC_TICKS_PER_MS  3200000ULL
+// v60 (audit N-4): the ticks-per-millisecond figure is MEASURED at boot, not
+// assumed.  It used to be the 3.2 GHz constant below, which is the wrong
+// machine for the 2.93 GHz Wolfdale target: every nominal 10 ms phase ran
+// 10.9 ms there, and a part faster than 3.2 GHz would have run the same
+// teardown deadlines SHORT - the unsafe direction.  The published value is:
+//
+//   1. calibrated against the ACPI PM timer (FADT PM_TMR_BLK; the ACPI spec
+//      fixes that counter at 3.579545 MHz) when a sane FADT + counter exists;
+//   2. else CPUID.15H (crystal Hz * EBX/EAX) or CPUID.16H (base MHz);
+//   3. else the conservative 3.2 GHz default, which over-waits on every
+//      slower part and is the safe direction for a teardown timeout.
+//
+// AcpiSleep.c owns the calibration and logs the path taken.  It is a runtime
+// variable, not a #define, because S3Resume.c reads it after ExitBootServices
+// from the relocated image copy: any re-calibration after VmxHostPrepare must
+// be mirrored with VmxHostSyncScalar (Sse42HvTscPublish does that).  A
+// measured value outside this band is rejected as a broken reference - the
+// emulator's virtual TSC advances at its instruction rate (~MHz), not at a
+// plausible CPU frequency, so a rig keeps the conservative default.
+//
+#define SSE42HV_TSC_TICKS_PER_MS_DEFAULT  3200000ULL   // 3.2 GHz, conservative
+#define SSE42HV_TSC_TICKS_PER_MS_MIN      500000ULL    // 0.5 GHz
+#define SSE42HV_TSC_TICKS_PER_MS_MAX      5000000ULL   // 5 GHz
+#define SSE42HV_ACPI_PM_TIMER_HZ          3579545ULL   // ACPI spec, fixed
+
+//
+// Which reference produced mTscTicksPerMs.  Logged and pinned by the KAT.
+//
+#define SSE42HV_TSC_SRC_CONSTANT  0u   ///< no usable reference: 3.2 GHz default
+#define SSE42HV_TSC_SRC_CPUID16   1u   ///< CPUID.16H base frequency
+#define SSE42HV_TSC_SRC_CPUID15   2u   ///< CPUID.15H crystal * EBX/EAX
+#define SSE42HV_TSC_SRC_PM_TIMER  3u   ///< ACPI PM timer measurement
+
+//
+// The calibrated ticks-per-millisecond and the source that produced it.  Both
+// are mirrored into the relocated image copy (VmxHostSyncScalar) before the
+// first VM exit that can consume them.
+//
+extern UINT64  mTscTicksPerMs;
+extern UINT32  mTscCalibSource;
+
+/**
+  Convert milliseconds to TSC ticks using the calibrated value.  Every
+  root-mode deadline must go through this, never through a literal rate.
+**/
+UINT64
+Sse42HvTscMsToTicks (
+  IN UINT64  Milliseconds
+  );
+
+/**
+  Publish the calibrated value into the relocated image copy.  Safe to call
+  before VmxHostPrepare (no-op); must be called after any re-calibration.
+**/
+VOID
+Sse42HvTscPublish (
+  VOID
+  );
+
+/**
+  Calibrate mTscTicksPerMs from the best available reference and record the
+  source.  Idempotent and cheap when the answer does not change; every path
+  is logged.  Call at driver entry and again at ReadyToBoot (the ACPI tables
+  may only be installed by then).
+**/
+VOID
+Sse42HvTscCalibrate (
+  VOID
+  );
+
+/**
+  Pure conversion + sanity check used by the calibration and pinned by the
+  KAT: TscHz = TscTicks * ReferenceHz / ReferenceTicks, accepted only when
+  the reference window is at least 1 ms and the result is a plausible TSC
+  frequency (SSE42HV_TSC_TICKS_PER_MS_MIN..MAX).  Returns FALSE and leaves
+  *TscHz untouched for a zero/too-short/absurd reference.
+**/
+BOOLEAN
+Sse42HvTscCalibFromReference (
+  IN  UINT64  ReferenceHz,
+  IN  UINT64  ReferenceTicks,
+  IN  UINT64  TscTicks,
+  OUT UINT64  *TscHz
+  );
 
 //
 // v48 (audit H-01): byte 0 of gVmxHostBlock.ApTeardownPhys.  The BSP writes it

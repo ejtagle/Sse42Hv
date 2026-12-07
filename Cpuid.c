@@ -388,6 +388,30 @@ CpuidTopologyCoreCount (
   return (UINT32)1 << CpuidCoreShift (Cpus);
 }
 
+/**
+  v60: the values the platform's own vCPU set produces.  The guest-visible
+  CPUID.0BH is synthesized from CpuidPresentCpuCount(), so anything that wants
+  to check the guest's answer (the guest-mode self-test, the KAT) must derive
+  the expectation through the same helper instead of hard-coding it.  The rig
+  that exposed this runs a single vCPU: EAX = 0, EBX = 1 there, while a 4-vCPU
+  package reports EAX = 2, EBX = 4.
+**/
+UINT32
+CpuidPlatformCoreShift (
+  VOID
+  )
+{
+  return CpuidCoreShift (CpuidPresentCpuCount ());
+}
+
+UINT32
+CpuidPlatformCoreCount (
+  VOID
+  )
+{
+  return CpuidTopologyCoreCount (CpuidPresentCpuCount ());
+}
+
 //
 // PUBLIC API.
 //
