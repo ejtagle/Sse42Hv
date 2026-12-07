@@ -238,7 +238,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: edk2
-          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v3
+          # v4 includes the hash of prepare-ovmf.ps1: the script patches the
+          # platform DSC (PCDs), and a cached Build/ tree keyed only by the edk2
+          # commit reuses stale AutoGen.h/objects, so a PCD change used to have
+          # no effect on the built firmware at all.
+          key: edk2-rig-${{ runner.os }}-${{ env.EDK2_SHA }}-v4-${{ hashFiles('.github/scripts/prepare-ovmf.ps1') }}
 
       - name: Fetch edk2 ${{ env.EDK2_SHA }}
         if: steps.edk2-cache.outputs.cache-hit != 'true'
