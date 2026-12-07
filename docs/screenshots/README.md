@@ -1,0 +1,247 @@
+# Boot screenshots: what each image is, how it was captured, and what it proves
+
+This directory holds the repository copies of the captures used by the page
+[`docs/wiki/Booting-under-the-hypervisor.md`](../wiki/Booting-under-the-hypervisor.md)
+(for the GitHub wiki: "Booting under the hypervisor").  Every entry below records
+what the image shows, the rig, firmware, capture path and run tag that produced
+it, and its verification status.
+
+Three rules apply to this directory:
+
+* **Everything here is emulated.**  Bochs 3.1 with
+  `cpu: model=core2_penryn_t9600` (a Penryn-class CPU with SSE4.1 but no
+  SSE4.2/POPCNT).  Nothing here was captured on real hardware, and no caption
+  may be read as a board result.
+* **`README.md` §8 is the authority.**  It is the statement of what is and is not
+  verified; these notes restate it per image and add no claim beyond it.
+* **`symbols/` is not authoritative.**  It is a working directory that has
+  already been pruned once; the files here, committed to git, are the durable
+  copies.  The captures were copied from `symbols/`, not moved.
+
+| file | bytes | pixels | SHA256 |
+|---|---|---|---|
+| [`windows-11-25h2-winpe-console.png`](windows-11-25h2-winpe-console.png) | 14,128 | 1280x800 | `31CB49B233AA4AD17E4F1AE4671969DBDE2B469EBFEF6A4EBAD912601639E227` |
+| [`panic-graphics-800x600x32.png`](panic-graphics-800x600x32.png) | 12,338 | 800x600 | `278F68345C190912882D2D24D6040E5236FC79EDBA73ABF647508ECA3B4D8678` |
+
+Neither image contains WinPE media, a `.wim`, a disk image or any other
+Microsoft payload: both are framebuffer dumps, and nothing in them can be turned
+back into the media they were booted from (`docs/CI.md`, "The licence
+boundary").
+
+---
+
+## 1. `windows-11-25h2-winpe-console.png`
+
+### What the image shows
+
+The WinPE command console of **Windows 11 25H2 WinPE** at
+`X:\Windows\System32>`, in a colour, windowed desktop: the window title bar
+reads `Administrator: X:\windows\system32\cmd.exe`, the line
+`X:\Windows\System32>wpeinit` has run, and the prompt has returned.  The guest's
+own graphics stack and window manager are painting, so this is not a text-mode
+console capture and not a firmware screen.
+
+`README.md` §8 identifies the guest as Windows 11 25H2 WinPE; that is the
+authority for the version.  The image is 1280x800, converted from the rig's raw
+1280x800x32 framebuffer dump.
+
+### How it was captured
+
+| | |
+|---|---|
+| **Rig** | Bochs 3.1, the project's five-patch build (`bochs.exe` SHA256 `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`), `cpu: count=2, model=core2_penryn_t9600, ips=400000000`, `megs: 3072`, `vga: extension=vbe`, `fw_cfg: enabled=1`, `display_library: nogui`, `panic: action=report` |
+| **Firmware** | OVMF, project build; the run's own config loads `OVMF_v56g_shell.fd` at `0xffc00000` with a `flash_data` file.  No test launcher is in this boot chain: the component that calls `ExitBootServices` under the driver and the component that starts CPU1 are both Microsoft's own (see the evidence below) |
+| **Media** | `winpe_m2_pristine.img`, a 538,804,224 B (1044/16/63) FAT32 MBR disk on `ata0-master`, opened `volatile` (read-only master + per-run redolog).  Master SHA256 before and after the run: `55FD134B05B36B58EFBD92AEE5C46884C8DD545551E5238DB83AAE0AAB7884AD` (unchanged) |
+| **Capture path** | framebuffer dump `BX_VGA_RGB` / `BX_VGA_GEOM` (Bochs patch 0003, `hw/bochs/README.md` §2), geometry `1280x800x32,0xC0000000`; 1,305 framebuffer writes, 192 distinct frames, copied by the harness and converted from the raw 4,096,000 B dump with `tools/raw2png.py` |
+| **Run / tag** | `v56g_shell`, started 2026-12-04 18:43:27 -03:00, ended 19:23:27 -03:00, 2400 s budget, `stop_reason=budget` (Bochs killed at the budget, `bochs_exit=-1`), `crash_verdict=CLEAN` |
+| **Evidence file** | `symbols/kd/v56g_shell/last_frame.png` (working copy, byte-identical to the file here), with `RUN.txt`, `MANIFEST.txt`, `frames_v56g_shell.csv` and the raw `last_frame.bin` |
+
+### The kernel's own values, read with a debugger
+
+The same WinPE profile was booted again with the Kernel Debugger transport
+enabled and a KD client attached (`winpe_m2_kd.img`, SHA256
+`DDC70CE8...5F13`, tag **`v56g_kd`**, 2100 s).  The client read the guest
+kernel's own structures - not a shell echo - at t = 1200.6 s, 1506.1 s and
+1807.6 s:
+
+```
+KeNumberProcessors=2  Group0=2  KeMaximumProcessors=2
+KeActiveProcessors (KAFFINITY_EX) Count=1 Size=32 bitmap0=0x3
+KiBugCheckData code=0x0 p1=0x0 p2=0x0 p3=0x0 p4=0x0 initialized=0x0 (no bugcheck)
+```
+
+`Count=1` is the number of affinity groups; `bitmap0=0x3` sets bits 0 and 1, so
+two processors are online (the probe records that a plain-`KAFFINITY` reading
+would give `popcount=2`).  The KD run ended with a wrapper OOM (a known harness
+issue) after the third sample had been written.
+
+The shell run's own COM2 capture shows the handoff and the AP launch:
+
+```
+[Sse42Hv] exit-summary why=ebs total=84576 ... cpu-exits 0=84525 1=51 ...
+[Sse42Hv] CPU1: SIPI vec=0x01 -> launch (activity=3 waitSipi=1 apState=1 sipiPark=0)
+```
+
+with zero `MSR-UNKNOWN-GP`, zero `VM86: rejected`, zero `GUEST TRIPLE FAULT`,
+zero `VM-entry failure`, zero `FATAL-HALT`, and 0 `Deliver NMI` lines in the
+Bochs log.
+
+### Verification status
+
+**Verified in `README.md` §8, emulated only.**  The verified row is:
+
+> OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE
+> console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`,
+> `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0`
+
+**What the pair proves.**  A real Microsoft Windows 11 25H2 WinPE session ran
+under the hypervisor on this rig: the Windows loader called
+`ExitBootServices` under the driver (reason `ebs`, 84,576 exits), Windows
+started CPU1 through the driver's SIPI path, WinPE user mode reached its own
+command prompt, and the kernel's own data says two processors are installed and
+online with no bugcheck pending.
+
+**What it does not prove.**  Nothing about real hardware, the target board, S3,
+the USB boot path (this is an emulated ATA disk) or a full Windows 11
+installation (WinPE is the deployment environment: no setup, no servicing
+stack, no installed OS).  The frame does not show a shell echo of
+`NUMBER_OF_PROCESSORS`: this Bochs build reads `BX_KEYINJECT` once at startup,
+so the bytes appended after boot were never typed (`docs/V56_AUDIT_FIXES.md`
+§6).  The processor count quoted above is the KD probe's read of
+`KeNumberProcessors`, which is the same value the shell would echo, but it is
+not a shell echo.
+
+### File provenance
+
+Copied (not moved) on 2026-12-07 from
+`symbols/kd/v56g_shell/last_frame.png`; byte-identical (same SHA256).
+
+---
+
+## 2. `panic-graphics-800x600x32.png`
+
+### What the image shows
+
+The driver's **panic screen**, painted into a graphics mode: the 80x25 text
+shadow rendered as an 8x16 font blit in an **800x600x32** linear framebuffer
+(VBE mode **0x143**, base `0xE0000000`), centred at scale 1 with a red border.
+It is not a boot.  It is the screen a failing machine stops on so that a
+photograph can be decoded later.
+
+The screen reads (this capture, verbatim):
+
+```
+*** Sse42Hv PANIC - CPU HALTED, PLATFORM NOT RESET ***
+FATAL: PANIC TEST (forced)
+POST=0xEF field=0x00 cpu=0 apic=0x00 reason=0
+vmcs   rip=n/a (no VMCS current at this fatal path)
+shadow rip=0x0000000000000000
+rsp=0x0000000000000000
+cr0=0x0000000000000000 cr3=0x0000000000000000
+cr4=0x0000000000000000 efer=0x0000000000000000
+LMA=0 activity=0 cs=0x0000 ar=0x0000 vmxon=0
+qual=0x00000000 instrerr=0x00000000 exits=0
+(none recorded)
+root rip=0x0000000000000000
+cr2=0x0000000000000000
+last stage:
+PHOTOGRAPH THIS SCREEN, then power-cycle the machine
+DISABLED (PcdSse42HvPanicReset=FALSE) - screen stays
+
+This is the Sse42Hv driver, not a BIOS/Clover message.
+```
+
+Every value is zero because this is the **forced** test path
+(`PcdSse42HvPanicTest=3`): the test zeroes the info block and fills in only
+`Path = PANIC TEST (forced)`, `PostCode = 0xEF`, `IsBsp = 1` and
+`HaveVmcs = 0` before painting (`DxeMain.c`, `Sse42HvExitBootServicesHook`).
+The zeros are the test's, not a fault's.
+
+### How it was captured
+
+| | |
+|---|---|
+| **Rig** | Clover/SeaBIOS, Bochs 3.1 (same five-patch build), `cpu: count=2, model=core2_penryn_t9600, ips=200000000`, `megs: 1024`, SeaBIOS `BIOS-bochs-latest` at `0xfffe0000`, `vga: extension=vbe`, `fw_cfg: enabled=0`, `display_library: nogui`, Clover disk `clover_n_s3_master.img` (640/16/63) opened `volatile`; master SHA256 `7955FD3F...` identical before and after.  (The run's config file header comment still says "1-CPU Clover rig"; its actual `cpu: count=2` line is the operating setting) |
+| **Trigger** | forced panic test at the loader's `ExitBootServices`: the test branch sets VBE mode 0x143 itself, then paints and halts.  The loader had loaded a bzImage container, but the test fires at the handoff, so no guest kernel instruction ran in this run |
+| **Capture path** | framebuffer dump `BX_VGA_RGB` / `BX_VGA_GEOM`, geometry `800x600x32,0xE0000000`; raw frame `raw/frame_002_21s.bin` (1,920,000 B, SHA256 `68B15582...`), converted with `tools/raw2png.py` to `frame_002_21s.png` |
+| **Run / tag** | `v59_gfxproof`, 2026-12-06 15:29:57 -03:00 to 15:32:07 -03:00, 130.1 s wall, 130 s budget, `stop_reason=budget`, `crash_verdict=CLEAN`, 2 distinct frames |
+| **Serial record** | `hw/docs/out/Sse42Hv_gfx_panic_serial.txt` (the run's COM2 log) |
+
+The serial record of the mode path, in order (condensed: the per-call
+enter/leave pairs are elided):
+
+```
+[Gfx] INT 10h AH=0F returned AL=0x3 (thunk works)
+[Gfx] TEST 4F02 enter mode=0x143
+[Gfx] TEST set VBE mode 0x143
+[Gfx] 4F03 enter
+[Gfx] 4F03 leave ax=4F bx=143
+[Gfx] current mode from VBE: 0x143 800x600x32 base=0xE0000000
+[Gfx] panic painted in graphics: 800x600x32 stride=800 base=0xE0000000 scale=1 source=1
+```
+
+`source=1` is the VBE query path (the test build's mode), not the GOP cache.
+
+### Why the machine freezes instead of resetting
+
+`Sse42HvPanicHalt()` issues the reset (`out 0x64, 0xFE`) **only** when
+`PcdSse42HvPanicReset` is TRUE, and the shipped default is FALSE.  On FALSE it
+spins forever, so the screen stays readable and a phone photo can be decoded;
+on the hardware profile it toggles POST `0xE0`/`0xE1` at roughly 1 Hz so a POST
+card still shows a live, stopped CPU.  The line
+`DISABLED (PcdSse42HvPanicReset=FALSE) - screen stays` is the screen stating
+which of the two behaviours is in force.
+
+### Verification status
+
+**The forced panic is a verified row in `README.md` §8, emulated only:**
+
+> Forced panic (`PcdSse42HvPanicTest=1`) | the panic screen paints and the
+> machine freezes with no reset
+
+This capture is the **graphics-path variant** of that screen
+(`PcdSse42HvPanicTest=3`, which sets VBE mode 0x143 first); the no-reset freeze
+is the same halt loop.  The graphics path itself is recorded in
+[`docs/V59_AUDIT_AND_GFX_PANIC.md`](../V59_AUDIT_AND_GFX_PANIC.md) §3, not as a
+separate row in `README.md` §8.
+
+**What it proves.**  In this configuration the panic path describes an
+800x600x32 VBE mode (`4F03` read-back `0x143`, `4F01` gives base `0xE0000000`)
+and paints the complete 80x25 shadow into that linear framebuffer - the visible
+result is the full screen, not a partial blit - and then halts without a reset.
+The text screen at `0xB8000` is painted first on every panic, so the same
+information survives if the graphics mode cannot be described.
+
+**What it does not prove.**  It is not a boot and no OS ran to completion in
+this run.  It is not a real fault: the context is zeroed by the test, so the
+screen demonstrates the layout, not a diagnosis.  It does not prove that a mode
+an **OS** selected is described correctly: the test sets `0x143` itself, and the
+VBE read-back then describes the mode the test just set.  The driver's
+`README.md` §8 "Known limitations" still calls graphics-mode panic **best
+effort** (the VBE query needs a callable real-mode BIOS; the GOP cache can be
+stale; the active probe is off by default), and this capture does not change
+that.  Nothing here is real hardware.
+
+### File provenance
+
+The committed original is
+[`hw/docs/out/Sse42Hv_gfx_panic_800x600.png`](../../hw/docs/out/Sse42Hv_gfx_panic_800x600.png);
+the copy here is byte-identical (SHA256
+`278F68345C190912882D2D24D6040E5236FC79EDBA73ABF647508ECA3B4D8678`).  The
+working-directory frame `symbols/kd/v59_gfxproof/frame_002_21s.png` has the same
+SHA256, and its raw source `raw/frame_002_21s.bin` is what the rig dumped.
+
+---
+
+## How to reproduce the captures
+
+The gates and the rig commands are in [`docs/CI.md`](../CI.md): the three
+per-push workflows (`verify`, `build`, `rig`), the manual/nightly `winpe` arm,
+the local OVMF build (`prepare-ovmf.ps1`), the Bochs build and the debugger
+channel smoke test, and `assert-rig.ps1`.  The framebuffer captures need the
+patched Bochs (`BX_VGA_RGB` / `BX_VGA_GEOM`) plus `tools/raw2png.py`.
+
+The one capture that does not exist is a **real board**: no board is attached to
+any runner, the board has never been recorded running the driver to a booted OS,
+and `README.md` §8 still lists the driver on the target board under
+"Not verified".  A real-hardware capture is outstanding.
