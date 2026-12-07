@@ -1,5 +1,13 @@
 # Booting under the hypervisor
 
+![The Sse42Hv project logo: a gold and green circular emblem on a dark circuit-board background](../logo/social-preview.png)
+
+*The project logo (AI-generated with Google Gemini, supplied by the project
+author; provenance and licensing in
+[`docs/logo/README.md`](../logo/README.md)).  It is the same emblem the boot
+manager shows on its splash screen; the picture is an asset, not a hardware or
+verification result.*
+
 > **Status: all captures are from emulated hardware (Bochs). Nothing on this
 > page was captured on real hardware.**  The authoritative statement of what is
 > and is not verified is

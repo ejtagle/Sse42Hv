@@ -3566,6 +3566,17 @@ Sse42HvDxeEntry (
   //
   Sse42HvPanicBanner ();
 
+  //
+  // IDENTITY BANNER, also before the CPU gate: the project, what it emulates,
+  // the build's commit, the copyright holder and the support URL.  Written to
+  // ConOut and 0xB8000 on every profile (not gated by the hardware-console or
+  // serial switches, because the board has neither a serial port nor a usable
+  // console at this point) on rows 2..6, leaving the milestone block at rows
+  // 8..15 alone.  It adds no stall: five console writes and one bounded DEBUG
+  // line, no gBS->Stall.
+  //
+  Sse42HvBanner ();
+
   if (!ShouldRunHere ()) {
     //
     // Hardware profile: the serial log cannot say WHY the driver stayed out of

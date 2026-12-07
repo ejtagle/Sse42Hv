@@ -28,6 +28,7 @@
 
 #include "Sse42HvPanic.h"
 #include "Sse42HvGfxPanic.h"
+#include "Sse42HvVersion.h"
 
 //
 // The 80x25 colour text buffer.  Attribute 0x0F = white on black; 0x4F = white
@@ -449,6 +450,99 @@ Sse42HvPanicBanner (
   mStageTick = 0;
   AppendStr (mStageText, 0, sizeof (mStageText), "driver entry");
   IoWrite8 (0x80, 0x50);
+}
+
+//
+// Identity banner.  Five ASCII lines, rows 2..6, so the hardware milestone
+// block (rows 8..15, eight lines) is untouched and the panic screen can still
+// clear the whole screen from row 0 when a fatal path fires.
+//
+// Both channels are written on every profile, independent of
+// PcdSse42HvHwConsole and independent of the serial switch: the board has no
+// serial ports, so gST->ConOut plus the 0xB8000 text buffer are the visible
+// copies, and one DEBUG_ERROR mirror line makes the same identity readable in
+// a COM2 capture.  Nothing here blocks: the only added time is that one
+// bounded debug line (the serial writer has its own deadline) plus the five
+// console writes.
+//
+// ASCII substitutions, stated because the source is deliberately ASCII-only:
+//   * the heart emoji in the support text is replaced by a '*' marker /
+//     '=' rule line (the UEFI console font has no emoji glyph);
+//   * the coffee-cup emoji is replaced by '*';
+//   * the accented 'é' in the copyright holder is transliterated to 'e', the
+//     standard ASCII form of the same name (UTF-8 would not render on a
+//     code-page console or in the 8x16 font).
+//
+STATIC CONST CHAR8  *mBannerLines[] = {
+  SSE42HV_PROJECT_NAME " - " SSE42HV_PROJECT_SUMMARY,
+  "Version " SSE42HV_VERSION_STRING,
+  SSE42HV_COPYRIGHT_LINE,
+  "Emulated features, not hardware capabilities - see NOTICE",
+  "Support the project: " SSE42HV_SUPPORT_URL
+};
+
+STATIC
+VOID
+BannerLine (
+  IN UINTN        Row,
+  IN CONST CHAR8  *Ascii,
+  IN UINT8        Attr
+  )
+{
+  CHAR16  Wide[SSE42HV_VGA_COLS + 1];
+
+  VgaWriteAscii (Row, Attr, Ascii);
+
+  if ((gST != NULL) && (gST->ConOut != NULL) && (gST->ConOut->OutputString != NULL)) {
+    AsciiStrToUnicodeStrS (Ascii, Wide, SSE42HV_VGA_COLS + 1);
+    gST->ConOut->OutputString (gST->ConOut, Wide);
+    gST->ConOut->OutputString (gST->ConOut, L"\r\n");
+  }
+}
+
+VOID
+Sse42HvBanner (
+  VOID
+  )
+{
+  UINTN  Index;
+  UINTN  Row;
+
+  //
+  // Put the firmware console on the same rows the VGA copy uses, so the two
+  // channels agree and the five lines cannot scroll a 25-row screen.  A console
+  // that does not support cursor addressing (a serial terminal) just returns an
+  // error here; the OutputString calls below still deliver the text.
+  //
+  if ((gST != NULL) && (gST->ConOut != NULL) && (gST->ConOut->SetCursorPosition != NULL)) {
+    gST->ConOut->SetCursorPosition (gST->ConOut, 0, 2);
+  }
+
+  for (Index = 0; Index < ARRAY_SIZE (mBannerLines); Index++) {
+    Row = 2 + Index;
+    //
+    // Row 2 carries the project name in the same white-on-red as the hardware
+    // banner; the rest is white-on-black with the support URL in yellow.
+    //
+    BannerLine (Row, mBannerLines[Index],
+                (Index == 0) ? SSE42HV_ATTR_BANNER :
+                ((Index == ARRAY_SIZE (mBannerLines) - 1) ? SSE42HV_ATTR_ALERT : SSE42HV_ATTR_NORMAL));
+  }
+
+  //
+  // The COM2 mirror is a debug line, not the banner's transport: a missing
+  // UART cannot hide the banner (ConOut and 0xB8000 were already written), and
+  // the line is bounded by the serial library's deadline.
+  //
+  DEBUG ((
+    DEBUG_ERROR,
+    "[Sse42Hv] banner: %a - %a | Version %a | %a | %a\n",
+    SSE42HV_PROJECT_NAME,
+    SSE42HV_PROJECT_SUMMARY,
+    SSE42HV_VERSION_STRING,
+    SSE42HV_COPYRIGHT_LINE,
+    SSE42HV_SUPPORT_URL
+    ));
 }
 
 //

@@ -122,6 +122,23 @@ Sse42HvPanicBanner (
   );
 
 /**
+  Identity banner: project name, one-line description, version/build, copyright
+  holder and the Ko-fi URL, as five ASCII lines on rows 2..6.  Written to
+  gST->ConOut AND straight into the 0xB8000 text buffer, on every profile and
+  independent of PcdSse42HvHwConsole and of the serial switch, plus one
+  DEBUG_ERROR mirror for a COM2 capture.  Rows 2..6 leave the hardware milestone
+  block (rows 8..15) alone, and the panic screen clears the whole screen when a
+  fatal path fires, so the banner can never mask a failure.
+
+  Called as the second statement of the DXE entry point (after
+  Sse42HvPanicBanner), before the CPU gate and before any VMX work.
+**/
+VOID
+Sse42HvBanner (
+  VOID
+  );
+
+/**
   Allocate the previous-run record page (fixed candidate addresses, best
   effort), display what the previous boot recorded, then start this boot's
   record.  Called after the CPU gate passes and before any VMX work.

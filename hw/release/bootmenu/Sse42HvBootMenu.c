@@ -56,6 +56,9 @@
 #include <Guid/FileInfo.h>
 #include <IndustryStandard/Acpi.h>
 
+#include "Sse42HvBootGfx.h"
+#include "Sse42HvBootText.h"
+
 //
 // The hypervisor's presence-only protocol.  Declared by Sse42HvDxe.dec, which
 // this module's INF names in [Packages], so the tree keeps exactly one
@@ -80,6 +83,7 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 #define MENU_MAX_ENTRIES     32
 #define MENU_MAX_VOLUMES     8
 #define MENU_TIMEOUT_SECS    10
+#define MENU_SPLASH_MS       2500
 #define MENU_DSDT_SCAN_MAX   (1024U * 1024U)
 
 #define MENU_DRIVER_PATH     L"\\Sse42HvDxe.efi"
@@ -209,10 +213,42 @@ STATIC CHAR8   mLine[MENU_COLS + 1];
 STATIC CHAR16  mWide[MENU_COLS + 1];
 STATIC UINT8   mSector[4096];
 
+//
+// The support page is built once per width into this static buffer: 64 lines
+// of 80 bytes is 5 KiB, which is too much for the UEFI application stack and
+// has no business being heap-allocated for a one-shot page.
+//
+STATIC SSE42HV_BOOT_TEXT  mSupportText;
+
 STATIC
 VOID
 PaintStatusRow (
   VOID
+  );
+
+STATIC
+VOID
+ShowSplash (
+  VOID
+  );
+
+STATIC
+VOID
+ShowSupport (
+  VOID
+  );
+
+STATIC
+VOID
+ClearScreenBoth (
+  VOID
+  );
+
+STATIC
+BOOLEAN
+WaitForKey (
+  IN  UINTN          TimeoutMs,
+  OUT EFI_INPUT_KEY  *Key
   );
 
 /**
@@ -1182,6 +1218,53 @@ StartHypervisor (
 }
 
 /**
+  Clear the firmware console and the 0xB8000 text buffer.  Used after a
+  graphics page because a VBE mode switch leaves the text buffer and DUET's
+  console shadow describing different content.
+**/
+STATIC
+VOID
+ClearScreenBoth (
+  VOID
+  )
+{
+  if (mConOutUsable) {
+    mConOut->SetAttribute (mConOut, EFI_TEXT_ATTR (EFI_LIGHTGRAY, EFI_BLACK));
+    mConOut->ClearScreen (mConOut);
+  }
+  VgaClear ();
+}
+
+/**
+  Show the graphical identity splash when a graphics mode is available.  Any
+  key skips it (consumed, so it cannot also select a menu entry); without a
+  GOP/VBE mode the menu simply continues in the 80x25 text console - the menu
+  is never withheld.
+
+  Runs AFTER the hypervisor has been loaded and its status checked, so a splash
+  can never be read as "the driver worked".  The 2.5 s budget is a bounded
+  boot-service wait; the menu's own 10 s countdown starts afterwards, unchanged.
+**/
+STATIC
+VOID
+ShowSplash (
+  VOID
+  )
+{
+  if (!Sse42HvBootGfxBegin ()) {
+    LogLine ("SSE42HV-BOOTMENU: splash skipped - no GOP/VBE graphics mode, text console kept");
+    return;
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: splash begin mode=%a", Sse42HvBootGfxModeName ());
+  Sse42HvBootGfxDrawSplash ();
+  (VOID)WaitForKey (MENU_SPLASH_MS, NULL);
+  Sse42HvBootGfxEnd ();
+  ClearScreenBoth ();
+  LogLine ("SSE42HV-BOOTMENU: splash end");
+}
+
+/**
   Paint the whole screen.
 **/
 STATIC
@@ -1248,10 +1331,10 @@ PaintMenu (
       );
   }
 
-  PaintRow (ROW_KEYS, "  Up/Down (or +/-) select   Enter boot   R or Esc rescan");
+  PaintRow (ROW_KEYS, "  Up/Down (or +/-) select   Enter boot   S support   R rescan");
   PaintStatusRow ();
   PaintRow (ROW_MESSAGE, "");
-  PaintRow (ROW_SPARE, "");
+  PaintRow (ROW_SPARE, "  Support the project: press S   Ko-fi: https://ko-fi.com/ejtagle");
 }
 
 /**
@@ -1353,6 +1436,111 @@ WaitForKey (
 
   gBS->CloseEvent (Timer);
   return FALSE;
+}
+
+/**
+  Support page: the full "Support the Project" text, reachable with S from the
+  menu.  Graphics when a GOP/VBE mode is available (2x body, paginated), the
+  same words in the 80x25 console otherwise.  Esc returns immediately; on the
+  last page any key returns.  Every line is mirrored on COM1, so the page is
+  reviewable from a serial capture even when no framebuffer exists.
+**/
+STATIC
+VOID
+ShowSupport (
+  VOID
+  )
+{
+  EFI_INPUT_KEY  Key;
+  BOOLEAN        Got;
+  UINTN          Page;
+  UINTN          Pages;
+  UINTN          Rows;
+  UINTN          Row;
+  UINTN          Index;
+
+  if (Sse42HvBootGfxBegin ()) {
+    Sse42HvBootTextBuildSupport (&mSupportText, Sse42HvBootGfxSupportColumns (), FALSE);
+    Pages = Sse42HvBootGfxSupportPages (&mSupportText);
+    LogLine (
+      "SSE42HV-BOOTMENU: support begin mode=%a cols=%d pages=%d",
+      Sse42HvBootGfxModeName (),
+      (UINT32)Sse42HvBootGfxSupportColumns (),
+      (UINT32)Pages
+      );
+
+    for (Page = 0; Page < Pages; Page++) {
+      Sse42HvBootGfxDrawSupport (&mSupportText, Page, Pages);
+      do {
+        Got = WaitForKey (1000, &Key);
+      } while (!Got);
+
+      LogLine (
+        "SSE42HV-BOOTMENU: support page=%d of %d key=0x%x scan=0x%x",
+        (UINT32)(Page + 1), (UINT32)Pages,
+        (UINT32)Key.UnicodeChar, (UINT32)Key.ScanCode
+        );
+      if (Key.ScanCode == SCAN_ESC) {
+        break;
+      }
+    }
+
+    Sse42HvBootGfxEnd ();
+    ClearScreenBoth ();
+    LogLine ("SSE42HV-BOOTMENU: support end");
+    return;
+  }
+
+  //
+  // Text-mode fallback: the same content, wrapped to 78 columns and paged to
+  // 22 rows, with the title as the first row.
+  //
+  Sse42HvBootTextBuildSupport (&mSupportText, MENU_COLS - 1, TRUE);
+  Rows  = 22;
+  Pages = (mSupportText.Count + Rows - 1) / Rows;
+  LogLine (
+    "SSE42HV-BOOTMENU: support begin text-mode cols=%d pages=%d",
+    (UINT32)(MENU_COLS - 1), (UINT32)Pages
+    );
+
+  for (Page = 0; Page < Pages; Page++) {
+    for (Row = 0; Row < MENU_ROWS; Row++) {
+      PaintRow (Row, "");
+    }
+
+    for (Row = 0; Row < Rows; Row++) {
+      Index = Page * Rows + Row;
+      if (Index >= mSupportText.Count) {
+        break;
+      }
+      PaintRow (1 + Row, mSupportText.Lines[Index]);
+      LogLine ("SSE42HV-BOOTMENU: support line=%a", mSupportText.Lines[Index]);
+    }
+
+    if (Page + 1 < Pages) {
+      ScreenRowFormat (
+        ROW_SPARE,
+        "  Page %d of %d - any key: next page - Esc: menu",
+        (UINT32)(Page + 1), (UINT32)Pages
+        );
+    } else {
+      ScreenRowFormat (
+        ROW_SPARE,
+        "  Page %d of %d - any key: back to menu",
+        (UINT32)(Page + 1), (UINT32)Pages
+        );
+    }
+
+    do {
+      Got = WaitForKey (1000, &Key);
+    } while (!Got);
+    if (Key.ScanCode == SCAN_ESC) {
+      break;
+    }
+  }
+
+  ClearScreenBoth ();
+  LogLine ("SSE42HV-BOOTMENU: support end (text mode)");
 }
 
 /**
@@ -1491,6 +1679,14 @@ RunMenu (
       continue;
     }
 
+    if ((Key.UnicodeChar == L's') || (Key.UnicodeChar == L'S')) {
+      LogLine ("SSE42HV-BOOTMENU: support requested");
+      ShowSupport ();
+      mCountdown = MENU_TIMEOUT_SECS;
+      Repaint    = TRUE;
+      continue;
+    }
+
     if ((Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar == L'r') || (Key.UnicodeChar == L'R')) {
       LogLine ("SSE42HV-BOOTMENU: rescan requested");
       EnumerateEntries ();
@@ -1570,6 +1766,15 @@ UefiMain (
   mTotalCpus = mEnabledCpus;
 
   LogLine ("SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed");
+
+  //
+  // Identity splash, only now: the driver is up and its status was checked, so
+  // the splash cannot advertise a hypervisor that failed to start.  It is
+  // bounded (MENU_SPLASH_MS) and any key skips it; the menu countdown below is
+  // started afterwards and keeps its 10 s budget.
+  //
+  ShowSplash ();
+
   LogLine ("SSE42HV-BOOTMENU: cpus total=%d enabled=%d", (UINT32)mTotalCpus, (UINT32)mEnabledCpus);
   LogLine (
     "SSE42HV-BOOTMENU: s3=%a acpi_rev=%d",

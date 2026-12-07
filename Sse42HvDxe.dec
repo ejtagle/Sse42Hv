@@ -31,6 +31,14 @@
   ##
   gSse42HvProtocolGuid = { 0x4E9F1A2C, 0x7B33, 0x4D08, { 0x9C, 0x55, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF } }
 
+  ##
+  # Graphical-mode services of the driver's panic path (INT 10h VBE thunk and
+  # GOP cache), shared with the boot manager so the splash/support page uses
+  # the driver's already-reserved low memory instead of competing for it.
+  # The interface is Sse42HvGfxProtocol.h at the repository root.
+  ##
+  gSse42HvGfxProtocolGuid = { 0x8B7C21D4, 0x3A56, 0x4F19, { 0xA2, 0x6E, 0x5D, 0x44, 0x91, 0x0B, 0xC7, 0x38 } }
+
 [PcdsFeatureFlag]
   #
   # Whether to print one line per emulated instruction to the UEFI

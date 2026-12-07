@@ -33,6 +33,7 @@
   DevicePathLib|MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.inf
   IoLib|MdePkg/Library/BaseIoLibIntrinsic/BaseIoLibIntrinsic.inf
   SynchronizationLib|MdePkg/Library/BaseSynchronizationLib/BaseSynchronizationLib.inf
+  TimerLib|MdePkg/Library/BaseTimerLibNullTemplate/BaseTimerLibNullTemplate.inf
   PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
   DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf
   RegisterFilterLib|MdePkg/Library/RegisterFilterLibNull/RegisterFilterLibNull.inf
@@ -46,3 +47,13 @@
   # StartImage path.  It is never part of the released image.
   #
   Sse42Hv/BootMenu/Sse42HvProbePayload.inf
+
+[BuildOptions]
+  #
+  # The splash picks the largest validated VBE mode up to 1024x768.  To prove
+  # the same layout at 800x600 (see hw/release/README.md, "Banner/splash
+  # captures"), uncomment the next line, build to a different -OutDir, capture,
+  # and then restore this file.  The shipped build uses the default cap.
+  #
+  # CLANGPDB:*_*_X64_CC_FLAGS = -DSSE42HV_BOOTMENU_MAX_WIDTH=800u -DSSE42HV_BOOTMENU_MAX_HEIGHT=600u
+

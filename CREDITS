@@ -15,6 +15,14 @@ error and is superseded by `AUTHORS`.
 - **Arena.ai** --- model comparison and review.
 - **Gemini** (Google) --- continuous review and code suggestions.
 
+## Project assets
+
+The project logo under `docs/logo/` is an **AI-generated image (Google
+Gemini), supplied by the project author**, who selected it for the project.
+The tool is recorded above as assistance only; no other person or organisation
+is an author of the image or holds copyright in it.  Provenance and the
+licensing caveat are stated in `docs/logo/README.md`.
+
 ## Human reviewers
 
 Colleagues and other people who reviewed designs, audit findings and patches

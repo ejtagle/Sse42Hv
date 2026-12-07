@@ -25,6 +25,28 @@
 
 [Sources]
   Sse42HvBootMenu.c
+  Sse42HvBootGfx.c
+  Sse42HvBootText.c
+  #
+  # The project logo, generated from docs/logo/sse42hv-logo-dark.jpg by
+  # tools/mk_logo.py.  Committed as C, so the build has no image dependency.
+  #
+  Sse42HvLogo.c
+  Sse42HvLogo.h
+  #
+  # Shared with the DXE driver's graphics panic screen: the blitter/font and the
+  # GOP/VBE mode discovery.  build-bootmenu.ps1 copies these from the repository
+  # root into the staged package; they are one source file in git, not a copy.
+  #
+  Sse42HvGfxDraw.c
+  Sse42HvGfxVideo.c
+  Sse42HvBootGfx.h
+  Sse42HvBootText.h
+  Sse42HvGfxDraw.h
+  Sse42HvGfxVideo.h
+  Sse42HvGfxProtocol.h
+  Sse42HvGfxFont.h
+  Sse42HvVersion.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -43,12 +65,21 @@
   MemoryAllocationLib
   DevicePathLib
   IoLib
+  SynchronizationLib
+  DebugLib
+  PcdLib
 
 [Protocols]
   gEfiSimpleFileSystemProtocolGuid                ## CONSUMES (media enumeration)
   gEfiBlockIoProtocolGuid                         ## CONSUMES (volume label and size)
   gEfiLoadedImageProtocolGuid                     ## CONSUMES (own volume and path)
   gSse42HvProtocolGuid                            ## CONSUMES (hypervisor is live)
+  gSse42HvGfxProtocolGuid                         ## CONSUMES (the driver's VBE thunk and
+                                                  ##          mode services, so the splash does
+                                                  ##          not reserve a second low-memory thunk)
+  gEfiGraphicsOutputProtocolGuid                  ## CONSUMES (graphical splash; the
+                                                  ##          legacy VBE path is used when
+                                                  ##          no GOP is installed)
 
 [Guids]
   gEfiFileInfoGuid                                ## CONSUMES (own image size)

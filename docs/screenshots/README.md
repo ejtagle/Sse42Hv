@@ -22,6 +22,9 @@ Three rules apply to this directory:
 |---|---|---|---|
 | [`windows-11-25h2-winpe-console.png`](windows-11-25h2-winpe-console.png) | 14,128 | 1280x800 | `31CB49B233AA4AD17E4F1AE4671969DBDE2B469EBFEF6A4EBAD912601639E227` |
 | [`panic-graphics-800x600x32.png`](panic-graphics-800x600x32.png) | 12,338 | 800x600 | `278F68345C190912882D2D24D6040E5236FC79EDBA73ABF647508ECA3B4D8678` |
+| [`banner-splash-1024x768x32.png`](banner-splash-1024x768x32.png) | 103,867 | 1024x768 | `15B2B7611B6E3C53F4F652FC562A8238BCD55443F910BF89387DB686EDF8BD45` |
+| [`banner-support-1024x768x32.png`](banner-support-1024x768x32.png) | 26,466 | 1024x768 | `C755D727708AFE2D03051742351BB09E0BD493BF70CB0B276DF2373784EAC2A2` |
+| [`banner-splash-800x600x32.png`](banner-splash-800x600x32.png) | 70,199 | 800x600 | `B410D53646C1DD6735FCF06EDDA739D53156F697120477AE5020EEF4DD214605` |
 
 Neither image contains WinPE media, a `.wim`, a disk image or any other
 Microsoft payload: both are framebuffer dumps, and nothing in them can be turned
@@ -245,3 +248,43 @@ The one capture that does not exist is a **real board**: no board is attached to
 any runner, the board has never been recorded running the driver to a booted OS,
 and `README.md` §8 still lists the driver on the target board under
 "Not verified".  A real-hardware capture is outstanding.
+
+---
+
+## The identity splash and support page (2026-12-07)
+
+These three frames are the boot manager's **graphical splash** and its
+**support page**, captured from the release-candidate image under Bochs 3.1 +
+Bochs's own BIOS (`BIOS-bochs-latest`, the BIOS the V59 panic capture used) with
+`cpu: model=core2_penryn_t9600`, `vga: extension=vbe`.  The driver is the prod
+profile; the boot manager is the release build.
+
+| image | mode | layout | proof |
+|---|---|---|---|
+| `banner-splash-1024x768x32.png` | 1024x768x32, VBE mode `0x144`, LFB `0xE0000000` | title 5x (40x80 px glyphs), body 2x, logo 256x256 | `SSE42HV-BOOTMENU: splash begin mode=1024x768x32 vbe=0x144`, then `splash end` |
+| `banner-support-1024x768x32.png` | same | title 3x, body 2x, 60 columns, 2 pages | `support begin mode=1024x768x32 vbe=0x144 cols=60 pages=2` |
+| `banner-splash-800x600x32.png` | 800x600x32, VBE mode `0x143`, LFB `0xE0000000` | title 5x, body 2x, logo 200x200 | `splash begin mode=800x600x32 vbe=0x143` |
+
+`banner-splash-800x600x32.png` is from a **test build** with the splash cap
+lowered to 800x600 (`-DSSE42HV_BOOTMENU_MAX_WIDTH=800u
+-DSSE42HV_BOOTMENU_MAX_HEIGHT=600u`); the shipped build picks the largest mode
+up to 1024x768.  The layout code is the same in both.
+
+**Why a RAM copy, not `BX_VGA_RGB`?**  The pre-PCI Bochs VBE linear framebuffer
+is reported to the guest at `0xE0000000` but this Bochs build's `BX_VGA_RGB`
+hook reads `0xFF` from it (measured: 3 MiB of `0xFF`); enabling PCI makes DUET
+hang on this image, and the pinned SeaBIOS answers INT 10h but not VBE.  The
+three frames therefore come from a **test-only** build
+(`-DSSE42HV_BOOTMENU_SCREENSHOT=1`) whose finished framebuffer is copied to RAM
+at `0x20000000` and dumped with `BX_MEMDUMP` (delay 1200 ticks).  The copy is not
+in the shipped image; the pixels are the real framebuffer the boot manager drew.
+
+**How the run was driven.**  `tools/capture_banner.py` builds the bochsrc, starts
+Bochs, watches the `SSE42HV-BOOTMENU:` COM1 stream, and (for the support page)
+writes `s` to the `BX_KEYINJECT` file as soon as `entries=` appears.  The raw
+1.92/3.15 MB dumps are converted with the workspace's `tools/raw2png.py`.
+
+**Text-mode fallback.**  With `vga: extension=none` (no VBE) and no GOP, the same
+menu runs in 80x25, logs `splash skipped - no GOP/VBE graphics mode`, and `S`
+shows the same support text as a paginated text page; the `BX_VGA_DUMP`
+snapshot is the evidence (see `banner-text-fallback.txt`).

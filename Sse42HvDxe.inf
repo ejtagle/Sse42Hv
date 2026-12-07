@@ -49,6 +49,18 @@
   FetchCache.c
   Sse42HvPanic.c
   Sse42HvGfxPanic.c
+  #
+  # Shared with the boot manager (hw/release/bootmenu): the blitter/font and the
+  # GOP/VBE mode discovery.  BSD-2-Clause-Patent so both images can build them;
+  # see Sse42HvGfxDraw.h.
+  #
+  Sse42HvGfxDraw.c
+  Sse42HvGfxVideo.c
+  Sse42HvGfxDraw.h
+  Sse42HvGfxVideo.h
+  Sse42HvGfxProtocol.h
+  Sse42HvGfxFont.h
+  Sse42HvVersion.h
 # The x86-64 calling convention is a compile-time property of the source:
 # VmxAsmAbi.h selects it from the toolchain and each .S asserts its variant.
 # Never select an ABI by file name or by a macro list inside a .S file.
@@ -87,6 +99,8 @@
 
 [Protocols]
   gSse42HvProtocolGuid                           ## PRODUCES
+  gSse42HvGfxProtocolGuid                        ## PRODUCES (graphics-mode services
+                                                 ##          shared with the boot manager)
   gEfiMpServiceProtocolGuid                       ## CONSUMES
   gEfiCpuArchProtocolGuid                         ## CONSUMES
   gEfiS3SaveStateProtocolGuid                     ## CONSUMES (S3 dispatch)

@@ -2,6 +2,13 @@
 
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20me-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/ejtagle)
 
+![The Sse42Hv project logo: a gold and green circular emblem on a dark circuit-board background](docs/logo/social-preview.png)
+
+*Project logo, AI-generated with Google Gemini and supplied by the project
+author; provenance and the licensing caveat are in
+[`docs/logo/README.md`](docs/logo/README.md).  It is an asset, not a
+verification result.*
+
 A hypervisor that runs as a UEFI DXE driver on first-generation Intel VT-x
 hardware and uses virtualization to present a CPU that looks newer than the
 silicon actually is.
@@ -55,6 +62,42 @@ result is a guest-visible CPU with POPCNT, SSE4.2, XSAVE/OSXSAVE and (on parts
 that lack it) SSE4.1, while the host is a 2008-era Core 2.  The driver hides
 VT-x from the guest, sets the hypervisor-present bit, and identifies itself as
 `Sse42HvDxe` (`Cpuid.c`, `Internal.h`).
+
+### Startup banner, splash and support page
+
+The driver's entry point prints a five-line ASCII identity banner on rows 2-6,
+straight to `gST->ConOut` **and** to the `0xB8000` text buffer on every profile,
+with one `DEBUG_ERROR` mirror so a COM2 capture shows the same identity:
+
+```
+Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2
+Version 0.59 build <commit>
+Copyright (c) 2026 Eduardo Jose Tagle
+Emulated features, not hardware capabilities - see NOTICE
+Support the project: https://ko-fi.com/ejtagle
+```
+
+The version is the static phase label `0.59` plus the short commit that the
+CI/release build scripts bake from `git rev-parse --short HEAD`; a build that
+does not run those scripts says `unversioned` rather than inventing a version.
+The banner adds no stall and runs before the CPU gate and before any VMX work.
+It cannot mask a failure: a CPU-gate refusal, KAT failure or panic paints its
+own screen over the whole display.
+
+The boot manager shows a **graphical splash** only after it has loaded the
+driver and checked its status (driver-first, fail-closed), then a support page
+on `S` with the full "Support the Project" text.  The logo is the real project
+asset (cropped and reduced by `tools/mk_logo.py`), 256 px at 1024x768 and
+200 px at 800x600; below 800x600 the scaled text is kept and the logo omitted.
+Without GOP or VBE the menu and the support page stay in the 80x25 text
+console.  The support text is ASCII: the heart and coffee emoji are replaced by
+an `=` rule and `*` bullets, and the accented `e` is transliterated, because
+the console code page and the 8x16 font cannot render them.
+
+The support page keeps the requested **Windows 11 24H2+** wording.  Sections 7
+and 8 identify the verified Windows target as **25H2 WinPE**, and no full
+Windows installation has been verified; the banner itself makes no OS-support
+claim.  The two statements are reported here, not silently reconciled.
 
 ## 2. Why it exists
 

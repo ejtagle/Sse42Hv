@@ -163,6 +163,15 @@ jobs:
             -RepoRoot (Resolve-Path .).Path `
             -OutDir out/ci-efi
 
+      # A release must not silently lose the identity banner: grep the built
+      # PE images for the project name, the Ko-fi URL and the copyright holder,
+      # in both ASCII and UTF-16LE (the driver's ConOut strings are CHAR16).
+      - name: Banner strings are present in every built driver image
+        shell: pwsh
+        run: |
+          $pe = Get-ChildItem out/ci-efi/*.efi | ForEach-Object { $_.FullName }
+          ./.github/scripts/assert-banner.ps1 -Pe $pe
+
       - name: Record the profile hashes in the job summary
         if: always()
         shell: pwsh

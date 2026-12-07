@@ -309,6 +309,15 @@ jobs:
             -RepoRoot (Resolve-Path .).Path `
             -OutDir out/bootusb
 
+      # Both PE images that go on the published stick must carry the identity
+      # banner strings (project name, Ko-fi URL, copyright holder).  This is
+      # the gate that makes "the banner silently vanished" a red run.
+      - name: Banner strings are present in the shipping PE images
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-banner.ps1 `
+            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi"
+
       - name: Assemble the image with the committed builder
         shell: pwsh
         run: |
