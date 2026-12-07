@@ -32,7 +32,7 @@ Write it **in raw/DD mode** (Rufus: choose the `.img`, keep *DD image*; Linux:
 
 ```
 BIOS -> MBR -> FAT32 boot sector -> EFILDR20 (patched DUET, our firmware) ->
-Sse42Hv boot manager (\EFI\BOOT\BOOTX64.EFI) -> loads \Sse42HvDxe.efi FIRST ->
+Sse42Hv Boot Manager (\EFI\BOOT\BOOTX64.EFI) -> loads \Sse42HvDxe.efi FIRST ->
 the boot loader you select -> its ExitBootServices -> deferred VMLAUNCH
 ```
 

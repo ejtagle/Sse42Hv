@@ -1,6 +1,6 @@
 /** @file
   Graphics mode, proportional antialiased text and the JPEG logo for the
-  Sse42Hv boot manager.
+  Sse42Hv Boot Manager.
 
   Uses the primitives shared with the driver's graphics panic screen
   (Sse42HvGfxDraw.c) and the same GOP/VBE discovery (Sse42HvGfxVideo.c).  The
@@ -193,34 +193,55 @@ Sse42HvBootGfxDrawTextCentered (
   );
 
 /**
-  Draw Text as a styled run: an optional background rectangle behind the text,
-  then the text in its own foreground colour.  Returns the text width.
+  One styled run: a piece of text with its own foreground and background.
 
-  This is the primitive the key hints are made of: the caller passes the
-  background and foreground per run, so the page - not the renderer - decides
-  the look, and two runs on the same line can have different colours.  The
-  background is filled with Sse42HvBootGfxFill (so it is clipped to the mode)
-  and covers the text plus PadX/PadY on every side; the glyphs themselves are
-  blended over it by Sse42HvBootGfxDrawText, i.e. the same antialiased blitter
-  the rest of the page uses.
+  The run primitive exists so a line can change colour mid-text without the
+  renderer hard-coding one global colour: the key hints are bracketed runs in
+  white on blue with the surrounding words in grey on black, all on one line.
+  The background is a filled rectangle behind the run's own text box (its
+  measured advance width by one line height), drawn with the same clipped fill
+  the page uses; the glyphs are blended over it by the same antialiased
+  blitter.
+**/
+typedef struct {
+  CONST CHAR8  *Text;            ///< NUL-terminated ASCII (may be empty)
+  UINT32       ForegroundRgb;    ///< 0x00RRGGBB glyph colour
+  UINT32       BackgroundRgb;    ///< 0x00RRGGBB fill behind this run
+} SSE42HV_BOOT_TEXT_RUN;
 
-  @param[in]  HasBackground  FALSE draws text only (BackgroundRgb/Pad* ignored).
-  @param[in]  BackgroundRgb  0x00RRGGBB fill colour behind the run.
-  @param[in]  PadX           Horizontal padding of the fill, each side.
-  @param[in]  PadY           Vertical padding of the fill, each side.
+/**
+  Width in pixels of a list of styled runs, as Sse42HvBootGfxDrawTextRuns()
+  will draw it.  Use it to centre a multi-colour line on the mode width.
 **/
 UINT32
-Sse42HvBootGfxDrawTextRun (
-  IN UINTN        Face,
-  IN UINT32       Scale16,
-  IN UINT32       X,
-  IN UINT32       Y,
-  IN CONST CHAR8  *Text,
-  IN UINT32       Rgb,
-  IN BOOLEAN      HasBackground,
-  IN UINT32       BackgroundRgb,
-  IN UINT32       PadX,
-  IN UINT32       PadY
+Sse42HvBootGfxTextRunsWidth (
+  IN UINTN                        Face,
+  IN UINT32                       Scale16,
+  IN CONST SSE42HV_BOOT_TEXT_RUN  *Runs,
+  IN UINTN                        RunCount
+  );
+
+/**
+  Draw a list of styled runs left to right, starting at (X, Y).  Returns the
+  total advance width.
+
+  Every run fills its own background band and then draws its text, so adjacent
+  runs can have different colours and the blue "key" bands of the hints are
+  exactly the runs' text boxes.  Runs are drawn back to back with no implicit
+  gap: put the separating spaces in the run text (as the page does), so the
+  spacing is measured by the same renderer that draws it.
+
+  This is the general primitive: a selected row or a warning line can pass the
+  same array with different colours, and nothing in it knows about "keys".
+**/
+UINT32
+Sse42HvBootGfxDrawTextRuns (
+  IN UINTN                        Face,
+  IN UINT32                       Scale16,
+  IN UINT32                       X,
+  IN UINT32                       Y,
+  IN CONST SSE42HV_BOOT_TEXT_RUN  *Runs,
+  IN UINTN                        RunCount
   );
 
 /**

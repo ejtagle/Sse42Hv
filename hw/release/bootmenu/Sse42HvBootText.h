@@ -23,8 +23,20 @@
 
 #include <Uefi.h>
 
+#include "Sse42HvVersion.h"
+
 #define SSE42HV_BOOT_TEXT_MAX_LINES  64
 #define SSE42HV_BOOT_TEXT_LINE_MAX   80
+
+//
+// The two-line footer of the graphical page.  The copyright is its own line and
+// the appeal its own line, because they are centred independently and carry
+// different colours (light yellow / light orange).  The URL is the same
+// constant the release scripts grep the shipped images for.
+//
+#define SSE42HV_BOOT_SUPPORT_APPEAL \
+  "If this program is useful to you, PLEASE consider supporting us: " \
+  SSE42HV_SUPPORT_URL
 
 typedef struct {
   CHAR8   Lines[SSE42HV_BOOT_TEXT_MAX_LINES][SSE42HV_BOOT_TEXT_LINE_MAX];

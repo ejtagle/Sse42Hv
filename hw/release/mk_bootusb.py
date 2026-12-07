@@ -11,7 +11,7 @@ OS payload at all:
     \\EFILDR20              the patched DUET firmware (Efildr20)
     \\EFIVAR.BIN            DUET's NV variable store, preallocated and contiguous
     \\Sse42HvDxe.efi        the hypervisor
-    \\EFI\\BOOT\\BOOTX64.EFI  the Sse42Hv boot manager
+    \\EFI\\BOOT\\BOOTX64.EFI  the Sse42Hv Boot Manager
 
 so the image contains only this project's code plus BSD-licensed DUET and is
 freely redistributable.  It is DD-writable (Rufus "DD image" mode).

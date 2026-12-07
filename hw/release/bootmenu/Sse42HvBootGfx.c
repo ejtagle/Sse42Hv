@@ -45,27 +45,30 @@
 #include "picojpeg.h"
 
 //
-// Palette (0x00RRGGBB).  The same dark blue-grey the text-mode console cannot
-// show, so the graphics mode is an improvement, not a sidegrade.
+// Palette (0x00RRGGBB).  Black background, as the user's reference screen; the
+// accent colours are chosen to survive RGB565 quantisation (the framebuffer
+// path expands 565 back to 888, see docs/screenshots/README.md): #FFE87C ->
+// #FFEB7B, #FFA64D -> #FFA64A, #A0A0A0 -> #A2A2A2, #0000A0 -> #0000A2.
 //
-#define BOOTGFX_BG            0x0B1220u
+#define BOOTGFX_BG            0x000000u
 #define BOOTGFX_TITLE         0xFFFFFFu
 #define BOOTGFX_TEXT          0xC8D0E0u
 #define BOOTGFX_VERSION       0x7FA8D0u
-#define BOOTGFX_COPYRIGHT     0x8A93A6u
+#define BOOTGFX_COPYRIGHT     0xFFE87Cu
+#define BOOTGFX_SUPPORT       0xFFA64Du
 #define BOOTGFX_URL           0x5BD1E6u
-#define BOOTGFX_HINT          0x707888u
+#define BOOTGFX_HINT          0xA0A0A0u
 #define BOOTGFX_ACCENT        0xE23A5Au
 #define BOOTGFX_BULLET        0xE8C060u
 #define BOOTGFX_PANEL         0x111C30u
 #define BOOTGFX_SELECTED      0x1E3A5Fu
 //
-// Key hints: white on blue, deliberately unlike the body text.  The pair is
-// passed per run to Sse42HvBootGfxDrawTextRun, so the page owns the look; the
-// text-mode fallback uses the same white-on-blue through VGA attribute 0x1F.
+// Key hints: white text on a blue band.  The pair is passed per run to
+// Sse42HvBootGfxDrawTextRuns, so the page owns the look; the text-mode fallback
+// uses the same effect through VGA attribute 0x1F.
 //
 #define BOOTGFX_KEY_FG        0xFFFFFFu
-#define BOOTGFX_KEY_BG        0x1D4ED8u
+#define BOOTGFX_KEY_BG        0x0000A0u
 
 #define BOOTGFX_MARGIN        32u
 
@@ -713,52 +716,71 @@ Sse42HvBootGfxDrawTextCentered (
 }
 
 UINT32
-Sse42HvBootGfxDrawTextRun (
-  IN UINTN        Face,
-  IN UINT32       Scale16,
-  IN UINT32       X,
-  IN UINT32       Y,
-  IN CONST CHAR8  *Text,
-  IN UINT32       Rgb,
-  IN BOOLEAN      HasBackground,
-  IN UINT32       BackgroundRgb,
-  IN UINT32       PadX,
-  IN UINT32       PadY
+Sse42HvBootGfxTextRunsWidth (
+  IN UINTN                        Face,
+  IN UINT32                       Scale16,
+  IN CONST SSE42HV_BOOT_TEXT_RUN  *Runs,
+  IN UINTN                        RunCount
   )
 {
   UINT32  Width;
+  UINTN   Index;
 
-  Width = Sse42HvBootGfxTextWidth (Face, Scale16, Text);
-  if (!mGfxActive || (Text == NULL) || (Scale16 == 0)) {
-    return Width;
+  if ((Runs == NULL) || (RunCount == 0)) {
+    return 0;
   }
 
-  if (HasBackground) {
-    UINT32  FillX;
-    UINT32  FillY;
-    UINT32  FillWidth;
-    UINT32  FillHeight;
-    UINT32  LineHeight;
-    UINT32  Advance;
-
-    //
-    // Use the run's real advance as the fill width, not the string's ink width:
-    // two runs of the same text then fill identically whether or not their
-    // last glyph overhangs its advance.  Sse42HvBootGfxTextWidth() is that
-    // advance (it sums the same pitch rule the pen loop uses).
-    //
-    Advance    = Width;
-    LineHeight = Sse42HvBootGfxLineHeight (Face, Scale16);
-    FillX      = (X > PadX) ? (X - PadX) : 0;
-    FillY      = (Y > PadY) ? (Y - PadY) : 0;
-    FillWidth  = Advance + 2u * PadX;
-    FillHeight = LineHeight + 2u * PadY;
-
-    Sse42HvBootGfxFill (FillX, FillY, FillWidth, FillHeight, BackgroundRgb);
+  Width = 0;
+  for (Index = 0; Index < RunCount; Index++) {
+    Width += Sse42HvBootGfxTextWidth (Face, Scale16, Runs[Index].Text);
   }
-
-  (VOID)Sse42HvBootGfxDrawText (Face, Scale16, X, Y, Text, Rgb);
   return Width;
+}
+
+UINT32
+Sse42HvBootGfxDrawTextRuns (
+  IN UINTN                        Face,
+  IN UINT32                       Scale16,
+  IN UINT32                       X,
+  IN UINT32                       Y,
+  IN CONST SSE42HV_BOOT_TEXT_RUN  *Runs,
+  IN UINTN                        RunCount
+  )
+{
+  UINT32  PenX;
+  UINT32  LineHeight;
+  UINTN   Index;
+
+  if ((Runs == NULL) || (RunCount == 0)) {
+    return 0;
+  }
+
+  PenX       = X;
+  LineHeight = Sse42HvBootGfxLineHeight (Face, Scale16);
+  for (Index = 0; Index < RunCount; Index++) {
+    UINT32  Width;
+
+    if ((Runs[Index].Text == NULL) || (Scale16 == 0)) {
+      continue;
+    }
+
+    Width = Sse42HvBootGfxTextWidth (Face, Scale16, Runs[Index].Text);
+
+    //
+    // The background is the run's own text box: its measured advance by one
+    // line cell.  Filling only when the page is live also keeps this callable
+    // before a mode exists (the measuring path above still returns widths).
+    //
+    if (mGfxActive && (Width != 0)) {
+      Sse42HvBootGfxFill (PenX, Y, Width, LineHeight, Runs[Index].BackgroundRgb);
+    }
+
+    (VOID)Sse42HvBootGfxDrawText (Face, Scale16, PenX, Y, Runs[Index].Text,
+                                  Runs[Index].ForegroundRgb);
+    PenX += Width;
+  }
+
+  return PenX - X;
 }
 
 VOID
@@ -1182,7 +1204,6 @@ Sse42HvBootGfxDrawSupport (
   UINT32  Y;
   UINT32  Line;
   UINT32  RuleWidth;
-  CHAR8   Footer[80];
 
   if (!mGfxActive || !mFacesReady || (Text == NULL) || (Pages == 0)) {
     return;
@@ -1230,42 +1251,63 @@ Sse42HvBootGfxDrawSupport (
     Y += Line;
   }
 
-  if (Page + 1 < Pages) {
-    AsciiSPrint (Footer, sizeof (Footer), "Page %d of %d  -  any key: next page  -  Esc: back to menu",
-                 (UINT32)(Page + 1), (UINT32)Pages);
-  } else {
-    AsciiSPrint (Footer, sizeof (Footer), "Page %d of %d  -  any key: back to menu",
-                 (UINT32)(Page + 1), (UINT32)Pages);
-  }
-
   //
-  // The footer is a key hint too (any key / Esc), so it is drawn as a styled
-  // run - white on blue - instead of the dim body colour.  Centred by
-  // measuring the string, then the run fills its own padded background.
+  // The footer is a key hint too (any key / Esc), so it is drawn with the same
+  // styled-run primitive: the bracketed key tokens in white on blue, the
+  // sentence around them in the hint grey on the page's black.  The line is
+  // centred by measuring the runs with the same renderer that draws them.
   //
   {
-    UINT32  FooterWidth;
-    UINT32  FooterPadX;
-    UINT32  FooterPadY;
+    CHAR8                    Prefix[48];
+    SSE42HV_BOOT_TEXT_RUN    Runs[5];
+    UINTN                    RunCount;
+    UINT32                   FooterWidth;
 
-    FooterWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, Scale, Footer);
+    if (Page + 1 < Pages) {
+      AsciiSPrint (Prefix, sizeof (Prefix), "Page %d of %d  -  ",
+                   (UINT32)(Page + 1), (UINT32)Pages);
+      Runs[0].Text          = Prefix;
+      Runs[0].ForegroundRgb = BOOTGFX_HINT;
+      Runs[0].BackgroundRgb = BOOTGFX_BG;
+      Runs[1].Text          = "[Any key]";
+      Runs[1].ForegroundRgb = BOOTGFX_KEY_FG;
+      Runs[1].BackgroundRgb = BOOTGFX_KEY_BG;
+      Runs[2].Text          = " Next page  -  ";
+      Runs[2].ForegroundRgb = BOOTGFX_HINT;
+      Runs[2].BackgroundRgb = BOOTGFX_BG;
+      Runs[3].Text          = "[Esc]";
+      Runs[3].ForegroundRgb = BOOTGFX_KEY_FG;
+      Runs[3].BackgroundRgb = BOOTGFX_KEY_BG;
+      Runs[4].Text          = " Back to menu";
+      Runs[4].ForegroundRgb = BOOTGFX_HINT;
+      Runs[4].BackgroundRgb = BOOTGFX_BG;
+      RunCount              = ARRAY_SIZE (Runs);
+    } else {
+      AsciiSPrint (Prefix, sizeof (Prefix), "Page %d of %d  -  ",
+                   (UINT32)(Page + 1), (UINT32)Pages);
+      Runs[0].Text          = Prefix;
+      Runs[0].ForegroundRgb = BOOTGFX_HINT;
+      Runs[0].BackgroundRgb = BOOTGFX_BG;
+      Runs[1].Text          = "[Any key]";
+      Runs[1].ForegroundRgb = BOOTGFX_KEY_FG;
+      Runs[1].BackgroundRgb = BOOTGFX_KEY_BG;
+      Runs[2].Text          = " Back to menu";
+      Runs[2].ForegroundRgb = BOOTGFX_HINT;
+      Runs[2].BackgroundRgb = BOOTGFX_BG;
+      RunCount              = 3;
+    }
+
+    FooterWidth = Sse42HvBootGfxTextRunsWidth (SSE42HV_BOOT_FACE_BODY, Scale,
+                                               Runs, RunCount);
     if (FooterWidth >= mGfxMode.Width) {
       FooterWidth = mGfxMode.Width;
     }
-    FooterPadX = Line / 4u;
-    if (FooterPadX < 3u) {
-      FooterPadX = 3u;
-    }
-    FooterPadY = Line / 8u;
-    if (FooterPadY < 2u) {
-      FooterPadY = 2u;
-    }
-    (VOID)Sse42HvBootGfxDrawTextRun (
+
+    (VOID)Sse42HvBootGfxDrawTextRuns (
              SSE42HV_BOOT_FACE_BODY, Scale,
              (mGfxMode.Width - FooterWidth) / 2u,
              mGfxMode.Height - Line - 8u,
-             Footer,
-             BOOTGFX_KEY_FG, TRUE, BOOTGFX_KEY_BG, FooterPadX, FooterPadY
+             Runs, RunCount
              );
   }
 

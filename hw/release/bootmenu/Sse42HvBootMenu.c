@@ -1,5 +1,5 @@
 /** @file
-  Sse42Hv boot manager - the \EFI\BOOT\BOOTX64.EFI application of the generic
+  Sse42Hv Boot Manager - the \EFI\BOOT\BOOTX64.EFI application of the generic
   legacy-BIOS USB boot image.
 
   It replaces the old Sse42HvLauncher, which hard-coded the Windows Boot
@@ -87,13 +87,15 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 #define MENU_TABLE_ROWS      13
 #define MENU_TEXT_ATTR       0x07
 //
-// White on blue, as a VGA attribute byte: bits 6..4 = background 1 (blue),
-// bits 3..0 = foreground 15 (white).  The graphics page draws the same hint
-// with a blue fill and white glyphs; this is the text-mode equivalent, applied
-// to the whole 80x25 row by PaintRowAttr (a VGA row has one attribute per
-// cell, so a full-width band is the clean form of "these rows are hints").
+// VGA attributes used by the styled rows.  The 16-colour text palette cannot
+// carry #A0A0A0 / #FFE87C / #FFA64D exactly, so the nearest readable values are
+// used and reported: 0x07 light grey for the graphics hint grey, 0x0E yellow
+// for the light yellow copyright, 0x06 brown for the light orange appeal (the
+// closest the palette has to orange; there is no orange attribute).
 //
-#define MENU_KEY_ATTR        0x1F
+#define MENU_KEY_ATTR        0x1F   // white on blue: the bracketed key runs
+#define MENU_COPYRIGHT_ATTR  0x0E   // yellow
+#define MENU_SUPPORT_ATTR    0x06   // brown (orange substitute)
 #define MENU_TEXT_BASE       0x000B8000ULL
 
 #define MENU_COM1_BASE       0x3F8
@@ -125,18 +127,22 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 #define MENU_MADT_LOCAL_X2APIC    9
 
 //
-// Row map (0-based; see PaintMenu).
+// Row map (0-based; see PaintMenu).  Two footer rows are needed now: the
+// copyright on its own centred line and the support appeal on the next one.
+// The message row moved to the free blank line above the table so the footers
+// keep rows 23 and 24.
 //
 #define ROW_TITLE            1
 #define ROW_HYPERVISOR       3
 #define ROW_CPUS             4
 #define ROW_S3               5
+#define ROW_MESSAGE          6
 #define ROW_TABLE_HEADER     7
 #define ROW_TABLE_FIRST      8
 #define ROW_KEYS             (ROW_TABLE_FIRST + MENU_TABLE_ROWS)      // 21
 #define ROW_STATUS           (ROW_KEYS + 1)                            // 22
-#define ROW_MESSAGE          (ROW_KEYS + 2)                            // 23
-#define ROW_SPARE            (ROW_KEYS + 3)                            // 24
+#define ROW_COPYRIGHT        (ROW_KEYS + 2)                            // 23
+#define ROW_SUPPORT          (ROW_KEYS + 3)                            // 24
 
 //
 // ACPI FADT field offsets (ACPI 6.x, the same numbers the driver's AML pass
@@ -335,6 +341,16 @@ SetMessage (
   ...
   );
 
+//
+// A text-mode styled run: one attribute byte per run.  VGA has one attribute
+// per cell, so this expresses the same white-on-blue key bands and grey text
+// the graphics run primitive draws - it is not a reduced fallback.
+//
+typedef struct {
+  CONST CHAR8  *Text;
+  UINT8        Attribute;
+} MENU_TEXT_RUN;
+
 /**
   Paint one padded row into the 0xB8000 text framebuffer.  This is the
   fallback when the firmware's ConOut is unusable, and it is the same
@@ -502,21 +518,6 @@ PaintRow (
   ScreenRow (Row, Text);
 }
 
-/**
-  Paint one row with an explicit VGA attribute: the text-mode key hints are
-  white on blue (MENU_KEY_ATTR) instead of the console's usual grey on black.
-**/
-STATIC
-VOID
-PaintRowAttr (
-  IN UINTN        Row,
-  IN CONST CHAR8  *Text,
-  IN UINT8        Attr
-  )
-{
-  ScreenRowAttr (Row, Text, Attr);
-}
-
 STATIC
 VOID
 ScreenRowFormat (
@@ -535,21 +536,118 @@ ScreenRowFormat (
   ScreenRow (Row, Buffer);
 }
 
+/**
+  Write a styled row: each run's characters get that run's attribute byte, and
+  the rest of the 80-column row is blanked with the console attribute.  This is
+  the text-mode counterpart of Sse42HvBootGfxDrawTextRuns - the same visual
+  contract (key words white on blue, surrounding text on black) expressed the
+  only way a text mode can express it, one attribute per cell.
+**/
 STATIC
 VOID
-ScreenRowFormatAttr (
-  IN UINTN        Row,
-  IN UINT8        Attr,
-  IN CONST CHAR8  *Format,
-  ...
+VgaTextOutRuns (
+  IN UINTN                Row,
+  IN CONST MENU_TEXT_RUN  *Runs,
+  IN UINTN                Count
   )
 {
-  CHAR8    Buffer[MENU_COLS + 1];
-  VA_LIST  Marker;
+  CHAR16  *Cell;
+  UINTN   Column;
+  UINTN   Index;
+  UINTN   Char;
 
-  VA_START (Marker, Format);
-  AsciiVSPrint (Buffer, sizeof (Buffer), Format, Marker);
-  VA_END (Marker);
+  if (Row >= MENU_ROWS) {
+    return;
+  }
+
+  Cell = (CHAR16 *)(UINTN)(MENU_TEXT_BASE + Row * MENU_TEXT_STRIDE * 2);
+
+  for (Column = 0; Column < MENU_TEXT_STRIDE; Column++) {
+    Cell[Column] = (CHAR16)(' ' | ((UINT16)MENU_TEXT_ATTR << 8));
+  }
+
+  Column = 0;
+  for (Index = 0; (Index < Count) && (Runs[Index].Text != NULL); Index++) {
+    for (Char = 0; (Runs[Index].Text[Char] != '\0') && (Column < MENU_COLS);
+         Char++, Column++) {
+      Cell[Column] = (CHAR16)((UINT8)Runs[Index].Text[Char] |
+                              ((UINT16)Runs[Index].Attribute << 8));
+    }
+  }
+}
+
+STATIC
+VOID
+ScreenRowRuns (
+  IN UINTN                Row,
+  IN CONST MENU_TEXT_RUN  *Runs,
+  IN UINTN                Count
+  )
+{
+  UINTN  Column;
+  UINTN  Index;
+  UINTN  Char;
+
+  VgaTextOutRuns (Row, Runs, Count);
+
+  if (!mConOutUsable) {
+    return;
+  }
+
+  //
+  // ConOut has no per-cell attribute: write each run with its own attribute at
+  // its own column.  That reproduces the VGA look on a graphical console and
+  // is harmless on a serial terminal (which ignores colours).
+  //
+  Column = 0;
+  for (Index = 0; (Index < Count) && (Runs[Index].Text != NULL); Index++) {
+    for (Char = 0; Runs[Index].Text[Char] != '\0'; Char++) {
+      mWide[Char] = (CHAR16)Runs[Index].Text[Char];
+    }
+    mWide[Char] = L'\0';
+    if (Char == 0) {
+      continue;
+    }
+    mConOut->SetCursorPosition (mConOut, Column, Row);
+    mConOut->SetAttribute (mConOut, Runs[Index].Attribute);
+    mConOut->OutputString (mConOut, mWide);
+    Column += Char;
+  }
+
+  mConOut->SetAttribute (mConOut, EFI_TEXT_ATTR (EFI_LIGHTGRAY, EFI_BLACK));
+}
+
+/**
+  Paint a centred text row: the string is padded on the left by half the spare
+  columns, so the 80x25 fallback centres the countdown and the two footer lines
+  exactly as the graphics page centres them by measurement.
+**/
+STATIC
+VOID
+PaintCenteredRow (
+  IN UINTN        Row,
+  IN CONST CHAR8  *Text,
+  IN UINT8        Attr
+  )
+{
+  CHAR8  Buffer[MENU_COLS + 1];
+  UINTN  Length;
+  UINTN  Pad;
+  UINTN  Index;
+
+  Length = 0;
+  while ((Text[Length] != '\0') && (Length < MENU_COLS)) {
+    Length++;
+  }
+
+  Pad = (MENU_COLS - Length) / 2u;
+  for (Index = 0; Index < Pad; Index++) {
+    Buffer[Index] = ' ';
+  }
+  for (Index = 0; Index < Length; Index++) {
+    Buffer[Pad + Index] = Text[Index];
+  }
+  Buffer[Pad + Length] = '\0';
 
   ScreenRowAttr (Row, Buffer, Attr);
 }
@@ -1428,10 +1526,13 @@ STATIC CHAR8  mGfxLineCpus[80];
 STATIC CHAR8  mGfxLineS3[96];
 
 //
-// Palette of the graphical page (0x00RRGGBB).  Kept here as well as in the gfx
-// module because the page, not the primitive layer, decides the look.
+// Palette of the graphical page (0x00RRGGBB).  Black background, as the user's
+// reference screen.  The key/hint colours are the requested set, chosen so
+// RGB565 quantisation cannot shift them perceptibly (the expanded values are
+// noted where they differ): #0000A0 -> #0000A2, #A0A0A0 -> #A2A2A2,
+// #FFE87C -> #FFEB7B, #FFA64D -> #FFA64A.
 //
-#define GFX_MENU_BG        0x0B1220u
+#define GFX_MENU_BG        0x000000u
 #define GFX_MENU_TITLE     0xFFFFFFu
 #define GFX_MENU_TEXT      0xC8D0E0u
 #define GFX_MENU_DIM       0x8A93A6u
@@ -1440,12 +1541,52 @@ STATIC CHAR8  mGfxLineS3[96];
 #define GFX_MENU_SELECT    0x1E3A5Fu
 #define GFX_MENU_MARK      0xE8C060u
 //
-// Key hints: white text on a blue fill.  Two colours the rest of the page does
-// not use, so the supported-keys line cannot be mistaken for menu body text.
-// The text-mode fallback uses the same colours through VGA attribute 0x1F.
+// Key hints: the bracketed key words are white on blue; everything around them
+// is the hint grey on the page background.  The pairs are per-run data passed
+// to Sse42HvBootGfxDrawTextRuns - there is no global text colour here.
 //
 #define GFX_MENU_KEY_FG    0xFFFFFFu
-#define GFX_MENU_KEY_BG    0x1D4ED8u
+#define GFX_MENU_KEY_BG    0x0000A0u
+#define GFX_MENU_HINT_FG   0xA0A0A0u
+//
+// Two-line footer: copyright in light yellow, the support appeal in light
+// orange.  Both are centred independently on the mode width.
+//
+#define GFX_MENU_COPYRIGHT 0xFFE87Cu
+#define GFX_MENU_SUPPORT   0xFFA64Du
+
+//
+// The supported-keys line, as styled runs.  The bracketed runs are the key
+// names; the separating text stays outside the blue.  One array, drawn by the
+// general run primitive, so the same words and the same colours are used by
+// the graphics page and (as VGA attributes) by the text fallback.
+//
+STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
+  { "[Up/Down/+/-]", GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { ": Select  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
+  { "[Enter]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { " Boot  ",       GFX_MENU_HINT_FG, GFX_MENU_BG    },
+  { "[S]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { " Support  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
+  { "[R/Esc]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { " Rescan",       GFX_MENU_HINT_FG, GFX_MENU_BG    }
+};
+
+//
+// The same line as text-mode runs: the 80x25 path has one attribute byte per
+// cell, so it can express the exact same white-on-blue / grey-on-black split.
+//
+STATIC CONST MENU_TEXT_RUN  mTextKeysRuns[] = {
+  { "  ",             MENU_TEXT_ATTR   },
+  { "[Up/Down/+/-]",  MENU_KEY_ATTR    },
+  { ": Select  ",     MENU_TEXT_ATTR   },
+  { "[Enter]",        MENU_KEY_ATTR    },
+  { " Boot  ",        MENU_TEXT_ATTR   },
+  { "[S]",            MENU_KEY_ATTR    },
+  { " Support  ",     MENU_TEXT_ATTR   },
+  { "[R/Esc]",        MENU_KEY_ATTR    },
+  { " Rescan",        MENU_TEXT_ATTR   }
+};
 
 /**
   Rebuild the strings of the graphical page from the current state.  One place,
@@ -1696,13 +1837,15 @@ PaintGfxMenu (
   UINT32      TitleLine;
   UINT32      Y;
   UINT32      FooterY;
+  UINT32      CopyrightY;
+  UINT32      StatusY;
+  UINT32      KeysY;
   UINT32      RowTop;
   UINT32      RowLine;
   UINTN       Rows;
   UINTN       Row;
   UINTN       Index;
   CHAR8       VersionLine[96];
-  CHAR8       Footer[96];
   UINT32      X;
 
   if (!Sse42HvBootGfxActive ()) {
@@ -1756,7 +1899,7 @@ PaintGfxMenu (
   //
   Y = Margin;
   (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_TITLE, TitleScale,
-                                TextX, Y, "Sse42Hv boot manager", GFX_MENU_TITLE);
+                                TextX, Y, "Sse42Hv Boot Manager", GFX_MENU_TITLE);
   Y += TitleLine + 6u;
 
   (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, TextX, Y,
@@ -1785,93 +1928,105 @@ PaintGfxMenu (
   Y += BodyLine + 12u;
 
   //
-  // Footer block, from the bottom up: copyright + URL, the status line, the
-  // keys line.  Everything above them is the table.
+  // Footer block, from the bottom up: the support appeal (light orange), the
+  // copyright (light yellow), the accent rule, the status line and the keys
+  // line.  Both footer lines are centred independently, each from its own
+  // measured width, because they are different lengths.
   //
-  FooterY = Height - Margin - BodyLine;
-  AsciiSPrint (Footer, sizeof (Footer), "%a   %a",
-               SSE42HV_COPYRIGHT_LINE, SSE42HV_SUPPORT_URL);
-  (VOID)Sse42HvBootGfxDrawText (
-           SSE42HV_BOOT_FACE_BODY, BodyScale,
-           (Width - Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale, Footer)) / 2u,
-           FooterY, Footer, GFX_MENU_URL);
+  FooterY     = Height - Margin - BodyLine;          // support appeal
+  CopyrightY  = FooterY - BodyLine;                  // copyright
+  StatusY     = CopyrightY - BodyLine - 6u;          // countdown / status
+  KeysY       = StatusY - BodyLine - 6u;             // supported keys
 
-  Sse42HvBootGfxFill (Margin, FooterY - 8u, Width - 2u * Margin, 1u, 0x24304Au);
+  {
+    UINT32  CopyrightWidth;
+    UINT32  SupportWidth;
 
-  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
-                                TextX, FooterY - BodyLine - 6u, mGfxStatus, GFX_MENU_MARK);
+    CopyrightWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                              SSE42HV_COPYRIGHT_LINE);
+    SupportWidth   = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                              SSE42HV_BOOT_SUPPORT_APPEAL);
+
+    (VOID)Sse42HvBootGfxDrawText (
+             SSE42HV_BOOT_FACE_BODY, BodyScale,
+             (Width - SupportWidth) / 2u,
+             FooterY, SSE42HV_BOOT_SUPPORT_APPEAL, GFX_MENU_SUPPORT);
+
+    (VOID)Sse42HvBootGfxDrawText (
+             SSE42HV_BOOT_FACE_BODY, BodyScale,
+             (Width - CopyrightWidth) / 2u,
+             CopyrightY, SSE42HV_COPYRIGHT_LINE, GFX_MENU_COPYRIGHT);
+
+    //
+    // Both centring positions are measured, not estimated, and are stated in
+    // the capture's own log so the screenshot can be checked against them.
+    //
+    LogLine (
+      "SSE42HV-BOOTMENU: footer copyright width=%d px centred x=%d, support width=%d px centred x=%d, mode=%dx%d",
+      CopyrightWidth, (Width - CopyrightWidth) / 2u,
+      SupportWidth, (Width - SupportWidth) / 2u,
+      Width, Height
+      );
+  }
+
+  Sse42HvBootGfxFill (Margin, CopyrightY - 8u, Width - 2u * Margin, 1u, 0x24304Au);
+
+  //
+  // The status line (the countdown, or the selection/no-media text) is centred
+  // on the mode width from its own measured width, and repainted the same way
+  // by PaintGfxStatus().
+  //
+  {
+    UINT32  StatusWidth;
+    UINT32  StatusX;
+
+    StatusWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                           mGfxStatus);
+    if (StatusWidth >= Width) {
+      StatusWidth = Width;
+    }
+    StatusX = (Width - StatusWidth) / 2u;
+
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                  StatusX, StatusY, mGfxStatus, GFX_MENU_MARK);
+
+    LogLine (
+      "SSE42HV-BOOTMENU: status line '%a' width=%d px centred x=%d of %d",
+      mGfxStatus, StatusWidth, StatusX, Width
+      );
+  }
 
   if (mGfxMessage[0] != '\0') {
     (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, Margin,
-                                  FooterY - 2u * BodyLine - 6u, mGfxMessage, GFX_MENU_ACCENT);
+                                  KeysY - BodyLine - 6u, mGfxMessage, GFX_MENU_ACCENT);
   }
 
   //
-  // Supported keys, as styled runs: white text on a blue fill, one chip per
-  // key, so the line is visually distinct from the menu body.  Each run owns
-  // its foreground/background pair (Sse42HvBootGfxDrawTextRun); there is no
-  // global text colour here.  The row is laid out from the measured widths and
-  // is placed one PadY above the old baseline so the fill cannot touch the
-  // status line below it.
+  // Supported keys as one line of styled runs: the bracketed key names are
+  // white on blue, the words around them are the hint grey on the page
+  // background.  Drawn by the general run primitive from mGfxKeysRuns, so the
+  // page owns the colours and the primitive knows nothing about keys.
   //
   {
-    STATIC CONST CHAR8 * CONST  Keys[4] = {
-      "Up/Down (+/-)",
-      "Enter boot",
-      "S support",
-      "R/Esc rescan"
-    };
-    UINT32  KeyPadX;
-    UINT32  KeyPadY;
-    UINT32  KeyGap;
-    UINT32  KeyY;
-    UINT32  ChipX;
-    UINT32  RowWidth;
-    UINTN   Key;
+    UINT32  KeyWidth;
 
-    KeyPadX = BodyLine / 4u;
-    if (KeyPadX < 3u) {
-      KeyPadX = 3u;
-    }
-    KeyPadY = BodyLine / 8u;
-    if (KeyPadY < 2u) {
-      KeyPadY = 2u;
-    }
-    KeyGap = BodyLine / 2u;
-    if (KeyGap < 6u) {
-      KeyGap = 6u;
-    }
-
-    KeyY = FooterY - 2u * BodyLine - 6u - KeyPadY;
-    if (mGfxMessage[0] != '\0') {
-      KeyY -= BodyLine;
-    }
-
-    ChipX    = TextX;
-    RowWidth = 0;
-    for (Key = 0; Key < ARRAY_SIZE (Keys); Key++) {
-      UINT32  RunWidth;
-      UINT32  RunX;
-
-      RunX     = ChipX + KeyPadX;
-      RunWidth = Sse42HvBootGfxDrawTextRun (
-                   SSE42HV_BOOT_FACE_BODY, BodyScale,
-                   RunX, KeyY, Keys[Key],
-                   GFX_MENU_KEY_FG, TRUE, GFX_MENU_KEY_BG, KeyPadX, KeyPadY
-                   );
-      ChipX    = RunX + RunWidth + KeyPadX + KeyGap;
-      RowWidth = (RunX + RunWidth + KeyPadX) - TextX;
-    }
+    KeyWidth = Sse42HvBootGfxTextRunsWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                            mGfxKeysRuns,
+                                            ARRAY_SIZE (mGfxKeysRuns));
+    (VOID)Sse42HvBootGfxDrawTextRuns (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                      TextX, KeysY,
+                                      mGfxKeysRuns, ARRAY_SIZE (mGfxKeysRuns));
 
     //
-    // Measured proof for the capture: the chip row must stay inside the text
-    // column, and it does so at both modes because the widths come from the
-    // same renderer the page uses.
+    // Measured proof for the capture: the run line must stay inside the text
+    // column at both modes, and it does because the widths come from the same
+    // renderer that draws it.
     //
     LogLine (
-      "SSE42HV-BOOTMENU: key hints chips=%d row=%d px of %d px at body scale %d/65536, white 0x%06x on blue 0x%06x",
-      (UINT32)ARRAY_SIZE (Keys), RowWidth, TextW, BodyScale,
-      (UINT32)GFX_MENU_KEY_FG, (UINT32)GFX_MENU_KEY_BG
+      "SSE42HV-BOOTMENU: key hints runs=%d width=%d px of %d px at body scale %d/65536, keys white 0x%06x on blue 0x%06x, hints 0x%06x on 0x%06x",
+      (UINT32)ARRAY_SIZE (mGfxKeysRuns), KeyWidth, TextW, BodyScale,
+      (UINT32)GFX_MENU_KEY_FG, (UINT32)GFX_MENU_KEY_BG,
+      (UINT32)GFX_MENU_HINT_FG, (UINT32)GFX_MENU_BG
       );
   }
 
@@ -1885,7 +2040,11 @@ PaintGfxMenu (
   {
     UINT32  Available;
 
-    Available = (FooterY - 3u * BodyLine - 18u);
+    //
+    // Everything the table must stay above: the keys line, the status line and
+    // the two footer lines, with the same gaps the page leaves between them.
+    //
+    Available = (KeysY > 12u) ? (KeysY - 12u) : 0u;
     if (Available > RowTop) {
       Available -= RowTop;
     } else {
@@ -2135,11 +2294,27 @@ PaintGfxStatus (
 
   FormatGfxMenu ();
 
-  Sse42HvBootGfxFill (Margin, Height - Margin - 2u * BodyLine - 6u,
-                      Width - 2u * Margin, BodyLine, GFX_MENU_BG);
-  (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
-                                Width / 4u, Height - Margin - 2u * BodyLine - 6u,
-                                mGfxStatus, GFX_MENU_MARK);
+  //
+  // Repaint the status band at the same Y and centring PaintGfxMenu() uses:
+  // FooterY (support) - BodyLine (copyright) - BodyLine - 6.
+  //
+  {
+    UINT32  StatusY;
+    UINT32  StatusWidth;
+
+    StatusY     = Height - Margin - 3u * BodyLine - 6u;
+    StatusWidth = Sse42HvBootGfxTextWidth (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                           mGfxStatus);
+    if (StatusWidth >= Width) {
+      StatusWidth = Width;
+    }
+
+    Sse42HvBootGfxFill (Margin, StatusY, Width - 2u * Margin, BodyLine, GFX_MENU_BG);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                  (Width - StatusWidth) / 2u, StatusY,
+                                  mGfxStatus, GFX_MENU_MARK);
+  }
+
   Sse42HvBootGfxPresent ();
 }
 
@@ -2167,7 +2342,7 @@ PaintMenu (
   }
 
   PaintRow (0, "");
-  PaintRow (ROW_TITLE, "  Sse42Hv boot manager - generic legacy-BIOS USB boot image");
+  PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - generic legacy-BIOS USB boot image");
   PaintRow (2, "");
 
   if (HypervisorActive ()) {
@@ -2216,23 +2391,27 @@ PaintMenu (
   }
 
   //
-  // Supported keys, white on blue: the same styled-run colours the graphics
-  // page uses, carried here by the VGA attribute byte (a text row has one
-  // attribute per cell, so the whole row is the band).
+  // Supported keys, as attribute runs: the bracketed key names are white on
+  // blue, the words around them the console's light grey on black.  The 80x25
+  // path has one attribute per cell, so this is the same split the graphics
+  // page draws - not a whole-row band.
   //
-  PaintRowAttr (
-    ROW_KEYS,
-    "  Up/Down (or +/-) select   Enter boot   S support   R/Esc rescan",
-    MENU_KEY_ATTR
-    );
+  ScreenRowRuns (ROW_KEYS, mTextKeysRuns, ARRAY_SIZE (mTextKeysRuns));
   PaintStatusRow ();
   PaintRow (ROW_MESSAGE, "");
+
   //
-  // Footer: the copyright holder and the Ko-fi link are on screen even when
-  // no graphics mode exists - the user asked for them in the text fallback
-  // explicitly, and they are on the one-screen graphics page too.
+  // Two centred footer lines, the same words as the graphics page.  VGA has no
+  // #FFE87C/#FFA64D and no #A0A0A0: 0x0E (yellow) and 0x06 (brown, the closest
+  // attribute to orange) are the substitutions, stated in docs/screenshots/
+  // README.md.  The support sentence is 89 characters and does not fit the
+  // 79-column console, so the text fallback keeps the URL on its own line
+  // rather than truncating it.
   //
-  PaintRow (ROW_SPARE, "  (c) 2026 Eduardo Jose Tagle  " SSE42HV_SUPPORT_URL "  [S] support");
+  PaintCenteredRow (ROW_COPYRIGHT, SSE42HV_COPYRIGHT_LINE, MENU_COPYRIGHT_ATTR);
+  PaintCenteredRow (ROW_SUPPORT,
+                    "Support us: " SSE42HV_SUPPORT_URL,
+                    MENU_SUPPORT_ATTR);
 }
 
 /**
@@ -2251,22 +2430,32 @@ PaintStatusRow (
   }
 
   if (mEntryCount == 0) {
-    PaintRow (ROW_STATUS, "  No bootable EFI media found - put a bootable disk in and press R");
-  } else if (mCountdown > 0) {
-    ScreenRowFormat (
+    PaintCenteredRow (
       ROW_STATUS,
-      "  Booting entry %d of %d in %d s (any key cancels)",
+      "No bootable EFI media found - put a bootable disk in and press R",
+      MENU_TEXT_ATTR
+      );
+  } else if (mCountdown > 0) {
+    CHAR8  Buffer[MENU_COLS + 1];
+
+    AsciiSPrint (
+      Buffer, sizeof (Buffer),
+      "Booting entry %d of %d in %d s (any key cancels)",
       (UINT32)(mSelected + 1),
       (UINT32)mEntryCount,
       (UINT32)mCountdown
       );
+    PaintCenteredRow (ROW_STATUS, Buffer, MENU_TEXT_ATTR);
   } else {
-    ScreenRowFormat (
-      ROW_STATUS,
-      "  Selected entry %d of %d - press Enter to boot",
+    CHAR8  Buffer[MENU_COLS + 1];
+
+    AsciiSPrint (
+      Buffer, sizeof (Buffer),
+      "Selected entry %d of %d - press Enter to boot",
       (UINT32)(mSelected + 1),
       (UINT32)mEntryCount
       );
+    PaintCenteredRow (ROW_STATUS, Buffer, MENU_TEXT_ATTR);
   }
 }
 
@@ -2425,20 +2614,32 @@ ShowSupport (
       LogLine ("SSE42HV-BOOTMENU: support line=%a", mSupportText.Lines[Index]);
     }
 
-    if (Page + 1 < Pages) {
-      ScreenRowFormatAttr (
-        ROW_SPARE,
-        MENU_KEY_ATTR,
-        "  Page %d of %d - any key: next page - Esc: menu",
-        (UINT32)(Page + 1), (UINT32)Pages
-        );
-    } else {
-      ScreenRowFormatAttr (
-        ROW_SPARE,
-        MENU_KEY_ATTR,
-        "  Page %d of %d - any key: back to menu",
-        (UINT32)(Page + 1), (UINT32)Pages
-        );
+    {
+      CHAR8          Prefix[48];
+      MENU_TEXT_RUN  Runs[5];
+      UINTN          RunCount;
+
+      AsciiSPrint (Prefix, sizeof (Prefix), "  Page %d of %d  -  ",
+                   (UINT32)(Page + 1), (UINT32)Pages);
+      Runs[0].Text      = Prefix;
+      Runs[0].Attribute = MENU_TEXT_ATTR;
+      Runs[1].Text      = "[Any key]";
+      Runs[1].Attribute = MENU_KEY_ATTR;
+      if (Page + 1 < Pages) {
+        Runs[2].Text      = " Next page  -  ";
+        Runs[2].Attribute = MENU_TEXT_ATTR;
+        Runs[3].Text      = "[Esc]";
+        Runs[3].Attribute = MENU_KEY_ATTR;
+        Runs[4].Text      = " Back to menu";
+        Runs[4].Attribute = MENU_TEXT_ATTR;
+        RunCount          = ARRAY_SIZE (Runs);
+      } else {
+        Runs[2].Text      = " Back to menu";
+        Runs[2].Attribute = MENU_TEXT_ATTR;
+        RunCount          = 3;
+      }
+
+      ScreenRowRuns (ROW_SUPPORT, Runs, RunCount);
     }
 
     do {
@@ -2698,7 +2899,7 @@ UefiMain (
       "SSE42HV-BOOTMENU: fail closed - FONT SELF-TEST FAILED mask=0x%x",
       (UINT32)Sse42HvBootGfxFontKatFailures ()
       );
-    PaintRow (ROW_TITLE, "  Sse42Hv boot manager - FONT SELF-TEST FAILED");
+    PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - FONT SELF-TEST FAILED");
     SetMessage ("FONT SELF-TEST FAILED (mask 0x%x) - not starting anything",
                 (UINT32)Sse42HvBootGfxFontKatFailures ());
     CpuDeadLoop ();
@@ -2724,7 +2925,7 @@ UefiMain (
         (UINT32)IiiiWidth,
         (UINT32)WwwwWidth
         );
-      PaintRow (ROW_TITLE, "  Sse42Hv boot manager - LAYOUT SELF-TEST FAILED");
+      PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - LAYOUT SELF-TEST FAILED");
       SetMessage ("LAYOUT SELF-TEST FAILED (iiii=%u px, WWWW=%u px) - not starting anything",
                   (UINT32)IiiiWidth, (UINT32)WwwwWidth);
       CpuDeadLoop ();
@@ -2742,7 +2943,7 @@ UefiMain (
   //    that is absent, cannot be loaded, or whose entry point returns an
   //    error stops the boot here with a message on the console.  No menu.
   //
-  PaintRow (ROW_TITLE, "  Sse42Hv boot manager - loading the hypervisor first");
+  PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - loading the hypervisor first");
   Status = StartHypervisor ();
   if (EFI_ERROR (Status)) {
     PaintRow (ROW_MESSAGE, "  DRIVER FAILED - not starting anything");
