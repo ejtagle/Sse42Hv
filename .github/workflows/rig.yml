@@ -474,23 +474,24 @@ jobs:
           chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
           cp rig/ovmf/OVMF-ci-launcher.fd rig/ovmf/OVMF.fd
           bash .github/scripts/run-rig.sh --cpu 1 --mode launcher \
-            --marker "CI-LAUNCHER: guest workload done" --timeout 300
+            --marker "CI-LAUNCHER: guest workload done" --timeout 300 2>&1 | tee rig/run-rig.log
 
       - name: Summarize the captures for the public annotations
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log')) {
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log')) {
             if (Test-Path $name) {
               $content = [System.IO.File]::ReadAllText($name)
-              $last = ((($content -split "`n") | Select-Object -Last 3) -join " | ") -replace "`r", " "
-              if ($last.Length -gt 500) { $last = $last.Substring($last.Length - 500) }
+              $last = ((($content -split "`n") | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
+              if ($last.Length -gt 700) { $last = $last.Substring($last.Length - 700) }
               Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
             } else {
               Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
             }
           }
       - name: "Assert: KAT total/0, driver banner, deferred VMLAUNCH, guest CPUID, no crash"
+        if: always()
         shell: pwsh
         run: |
           ./.github/scripts/assert-rig.ps1 `
@@ -572,23 +573,24 @@ jobs:
           cp rig/ovmf/OVMF-ci-linux.fd rig/ovmf/OVMF.fd
           bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
             --guest rig/guest/guest-normal.bin \
-            --marker "GUEST: DONE" --timeout 900
+            --marker "GUEST: DONE" --timeout 600 2>&1 | tee rig/run-rig.log
 
       - name: Summarize the captures for the public annotations
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log')) {
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log')) {
             if (Test-Path $name) {
               $content = [System.IO.File]::ReadAllText($name)
-              $last = ((($content -split "`n") | Select-Object -Last 3) -join " | ") -replace "`r", " "
-              if ($last.Length -gt 500) { $last = $last.Substring($last.Length - 500) }
+              $last = ((($content -split "`n") | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
+              if ($last.Length -gt 700) { $last = $last.Substring($last.Length - 700) }
               Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
             } else {
               Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
             }
           }
       - name: "Assert: KAT total/0, Linux boot under VMX, 2 CPUs online, no crash"
+        if: always()
         shell: pwsh
         run: |
           ./.github/scripts/assert-rig.ps1 `
@@ -670,23 +672,24 @@ jobs:
           cp rig/ovmf/OVMF-ci-x2.fd rig/ovmf/OVMF.fd
           bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
             --guest rig/guest/guest-normal.bin \
-            --marker "GUEST: DONE" --timeout 900
+            --marker "GUEST: DONE" --timeout 600 2>&1 | tee rig/run-rig.log
 
       - name: Summarize the captures for the public annotations
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log')) {
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log')) {
             if (Test-Path $name) {
               $content = [System.IO.File]::ReadAllText($name)
-              $last = ((($content -split "`n") | Select-Object -Last 3) -join " | ") -replace "`r", " "
-              if ($last.Length -gt 500) { $last = $last.Substring($last.Length - 500) }
+              $last = ((($content -split "`n") | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
+              if ($last.Length -gt 700) { $last = $last.Substring($last.Length - 700) }
               Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
             } else {
               Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
             }
           }
       - name: "Assert: x2APIC MADT rewrite, kernel x2APIC evidence, 2 CPUs, KAT"
+        if: always()
         shell: pwsh
         run: |
           ./.github/scripts/assert-rig.ps1 `
@@ -771,23 +774,24 @@ jobs:
           cp rig/ovmf/OVMF-ci-linux.fd rig/ovmf/OVMF.fd
           bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
             --guest rig/guest/guest-s3.bin \
-            --marker "GUEST: DONE" --timeout 1200
+            --marker "GUEST: DONE" --timeout 900 2>&1 | tee rig/run-rig.log
 
       - name: Summarize the captures for the public annotations
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log')) {
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log')) {
             if (Test-Path $name) {
               $content = [System.IO.File]::ReadAllText($name)
-              $last = ((($content -split "`n") | Select-Object -Last 3) -join " | ") -replace "`r", " "
-              if ($last.Length -gt 500) { $last = $last.Substring($last.Length - 500) }
+              $last = ((($content -split "`n") | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
+              if ($last.Length -gt 700) { $last = $last.Substring($last.Length - 700) }
               Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
             } else {
               Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
             }
           }
       - name: "Assert: S3 armed, AP parked, WAKE-OK, BSP re-launched, cpu1 online, KAT"
+        if: always()
         shell: pwsh
         run: |
           ./.github/scripts/assert-rig.ps1 `
