@@ -571,9 +571,40 @@ because `IsElf64()` read `e_machine` at the wrong ELF offset while
 2-vCPU S3-armed firmware reaches the deferred gate, passes it (no refusal, no
 POST `0xE3`), VMLAUNCHes the BSP and reports `S3 ARMED`; the copy-sync
 refusal recorded earlier is traced to a real missing publish of the AP park
-addresses on the PI S3 path, also fixed.  No row in the verified table below
-comes from those arms until a CI run boots the real kernel and its
-assertions pass; they are documented in [`docs/CI.md`](docs/CI.md).
+addresses on the PI S3 path, also fixed.
+
+A third blocker then surfaced in run `47809771183`, and its recorded
+diagnosis is corrected here: the kernel did **not** execute a single
+instruction.  A Linux x86-64 vmlinux is linked with
+`ENTRY(phys_startup_64)`, so its ELF `e_entry` is **physical** (`0x10000000`
+for `CONFIG_PHYSICAL_START=0x10000000`, which is what the loader logged);
+`BootVmlinux()` subtracted the kernel-map base from it once more and jumped
+to `0x90000000`, an address outside the guest's RAM and covered by no
+PT_LOAD segment.  The guest executed exactly what it was told to execute, so
+the defect is in the harness, not in the hypervisor and not in the kernel.
+It was reproduced locally with the same OVMF variant, the same driver and the
+same Bochs model using an ELF64 with the CI kernel's metadata (physical
+`e_entry`, `phnum=5`): `*** GUEST TRIPLE FAULT *** rip=0x90000000
+rsp=0x30FF0 cr0=0x80010033 cr3=0x3FC01000 cr4=0x2668`, `VMCS rip=0x90000000
+cs=38 ar=A09B`, `phys @0x90000000: FF ...`, ending in the same
+`FATAL-HALT: code=0xEE reason=2 field=0` line the CI capture's COM2 tail
+shows.  The fix translates the entry in one place (`ElfEntryToPhysical()`),
+refuses to jump unless the result is inside a PT_LOAD segment that was just
+loaded, uses that address for the jump and for `boot_params.code32_start`,
+self-tests the translation on every boot, and is enforced by
+`tools/loader_entry_check.py` in the required `verify` gate.  With the fix,
+the rebuilt firmware reports `[SELFTEST] ELF entry translation: 6/6 vectors
+OK`, `[SELFTEST] vmlinux: jump -> 0x0000000010000000
+(e_entry=0x0000000010000000)` and the image prints its marker at the entry;
+a `startup_64`-shaped image prints `ABCDEFGH` - entry fetch, `wrmsr
+MSR_GS_BASE`, its own CR3, a jump to the kernel-map virtual alias, CR4, EFER,
+CR0 and a CPUID - with no `GUEST TRIPLE FAULT`, no `FATAL-HALT` and no
+`VM-entry failed` on COM2.  In other words the hypervisor's CR/MSR handling
+is not what stopped the boot.  No row in the verified table below comes from
+those arms: the real kernel is still not built on the development host, no CI
+run has booted it yet, and the arms remain
+`continue-on-error`/EXPERIMENTAL.  The required gate on `master` is green in
+run `47809771183` (KAT `173/0`), with those arms red.
 
 The CI rig does not test S3, a real OS or any hardware, and it does not change
 any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green

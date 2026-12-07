@@ -410,8 +410,73 @@ What the run actually shows:
    yet" is the normal state at ReadyToBoot, and the line now names the
    condition that actually applies.
 
-**Measured after the fixes (local, 2 vCPUs, S3-armed `linux` variant).**
-The same firmware that refused above now reports:
+4. **The kernel was never entered: the loader jumped to an address that does
+   not exist.**  With the two defects above fixed, run `47809771183`'s Linux
+   arms reached the handoff and stopped there.  COM1 ends with the loader's
+   own progress, COM2 with a triple fault:
+   ```
+   [SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005
+   [SELFTEST] acpi rsdp -> 0x000000003fb7e000
+   [SELFTEST] e820: 0x0000000000000062 entries from the EFI memory map
+   [SELFTEST] ExitBootServices done
+   [SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)
+   ```
+   ```
+   [Sse42Hv]   GDTR base     = 0x3ED84000
+   [Sse42Hv]   GDTR limit    = 0x17
+   [Sse42Hv]   IDTR base     = 0x3BF3BE58
+   [Sse42Hv]   IDTR limit    = 0xFFF
+   [Sse42Hv] FATAL-HALT: code=0xEE reason=2 field=0 (POST 0x80)
+   ```
+   (the full record is in the job's `rig/com2.out`; the arm's annotation only
+   publishes its last five lines, which is the panic screen's `GDTR/IDTR`
+   tail).  A Linux x86-64 vmlinux is linked with `ENTRY(phys_startup_64)` and
+   `phys_startup_64 = ABSOLUTE(startup_64 - __START_KERNEL_map)`, so its ELF
+   `e_entry` is **physical** — `0x10000000` for
+   `CONFIG_PHYSICAL_START=0x10000000`, exactly what the loader printed.
+   `BootVmlinux()` then subtracted the kernel-map base from it, so the jump
+   went to `0x90000000`: outside the guest's 1 GiB of RAM and covered by no
+   PT_LOAD segment.  No kernel instruction was ever fetched.
+
+   Reproduced locally with the same OVMF `linux` variant, the same driver and
+   the same Bochs model, using an ELF64 whose *metadata* is the CI kernel's
+   (physical `e_entry`, `phnum=5`, PT_LOAD segments at their physical
+   addresses) and a stub in place of the 72 MB kernel.  The record the CI
+   capture can only show the tail of:
+   ```
+   [Sse42Hv] *** GUEST TRIPLE FAULT *** rip=0x90000000 rsp=0x30FF0 cr0=0x80010033 cr3=0x3FC01000 cr4=0x2668
+   [Sse42Hv]   VMCS rip=0x90000000 cs=38 ar=A09B base=0x0 sh0=0x80010033 sp=0 scr3=0x0 cs.l/d=1/0
+   [Sse42Hv]   trampoline insn bytes @rip: 00 00 00 00 00 00 00 00 00 00 00 00
+   [Sse42Hv]   faulting insn @0x90000000: FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
+   [Sse42Hv]   phys @0x90000000: FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF
+   ...
+   [Sse42Hv]   guest RIP     = 0x90000000
+   ...
+   [Sse42Hv]   IDTR base     = 0x3BF3BE58
+   [Sse42Hv]   IDTR limit    = 0xFFF
+   [Sse42Hv] FATAL-HALT: code=0xEE reason=2 field=0 (POST 0x80)
+   ```
+   The `FATAL-HALT` line, the IDTR base/limit, the exit reason and the
+   `RSP`/`CR0`/`CR3`/`CR4` triplet are identical to the CI capture; only the
+   `GDTR` differs, because the page tables are at a different address.
+
+   This is a **harness** defect, not a hypervisor and not a kernel one: the
+   guest executed exactly what the loader told it to execute.  It is fixed by
+   translating `e_entry` in one place (`ElfEntryToPhysical()`: an address
+   below 4 GiB is already physical and passes through unchanged, a kernel-map
+   virtual entry loses the base exactly once, anything else is refused),
+   refusing to jump unless the result lies inside a PT_LOAD segment that was
+   just loaded, and using the validated address for both the jump and
+   `boot_params.code32_start`.  Two anti-regression checks were added: the
+   loader self-tests the translation on every boot (`[SELFTEST] ELF entry
+   translation: 6/6 vectors OK`, including `0x10000000 -> 0x10000000`), and
+   `verify.yml` now runs `tools/loader_entry_check.py`, which fails the
+   required gate if the jump, the `code32_start` write or the coverage check
+   stop using the validated entry, or if `e_entry` is offset again.
+
+**Measured after the S3 fix (local, 2 vCPUs, S3-armed `linux` variant).**
+The same firmware that refused above, with the park-address publish fixed,
+reports:
 
 ```
 [SELFTEST] payload is an ELF64 vmlinux
@@ -428,10 +493,48 @@ prints its marker in VMX non-root.  The fail-closed property is demonstrated
 by the pre-fix run of the same firmware: the missing publish produced the
 drift, the refusal and POST `0xE3`.
 
-**Still not verified.**  No CI run has booted the real 6.10.14 kernel yet:
-the fixes above are local evidence plus a push.  The three arms remain
-`continue-on-error` and EXPERIMENTAL, and the required gate stays green on
-the launcher arm while they are still red.
+**Measured after the loader fix (local, 2 vCPUs, `linux` variant, rebuilt
+firmware).**  The same physical-entry ELF64 that died at `0x90000000` above now
+reports its translation and runs at the kernel's own entry point:
+
+```
+[SELFTEST] ELF entry translation: 0x0000000000000006/0x0000000000000006 vectors OK
+[SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005
+[SELFTEST] vmlinux: jump -> 0x0000000010000000 (e_entry=0x0000000010000000)
+[SELFTEST] ExitBootServices done
+[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)
+PHYSKERNEL
+```
+
+and a second image whose entry performs the `startup_64` sequence - `wrmsr`
+`MSR_GS_BASE`, load its own CR3, jump to the kernel-map virtual alias, write
+CR4, read-modify-write EFER (SCE|NX), write CR0 as Linux does, CPUID - prints
+one marker per step:
+
+```
+[SELFTEST] vmlinux: jump -> 0x0000000010000000 (e_entry=0x0000000010000000)
+[SELFTEST] ExitBootServices done
+[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)
+ABCDEFGH
+```
+
+`A` is the entry fetch at `0x10000000`, `B` the `MSR_GS_BASE` write, `C` the
+CR3 switch to the image's own page tables, `D` execution at
+`0xffffffff90000000` under those tables, `E`/`F`/`G` the CR4, EFER and CR0
+writes, `H` a CPUID at the kernel virtual address.  COM2 in both runs contains
+no `GUEST TRIPLE FAULT`, no `FATAL-HALT` and no `VM-entry failed`: the
+CR0/CR4/EFER/CR3 handling the kernel needs on entry is exercised in VMX
+non-root and is not what stopped the boot.
+
+**Still not verified.**  No CI run has booted the real 6.10.14 kernel yet: the
+loader fix above is local evidence (a rebuilt firmware plus an ELF64 with the
+CI kernel's metadata) and a commit.  The Windows development host cannot build
+a Linux vmlinux, so "the kernel prints to COM1 / reaches init" is still
+unproven - what is proven is that the loader now enters the kernel at the
+kernel's own physical entry and that the guest survives the exact privileged
+sequence `startup_64` performs there.  The three arms remain
+`continue-on-error` and EXPERIMENTAL, and the required gate stays green on the
+launcher arm while they are still red.
 
 **Branch gate, measured (2026-12-07).**  The required gate is green in run
 **47797032809** on `ci/linux-guest`: total **20.5 min** (warm caches), of
@@ -442,6 +545,15 @@ The experimental arms ran in the same run for 10.3 min (2-CPU), 10.3 min
 (x2APIC) and 15.3 min (S3); all three are `continue-on-error` and their
 failure does not change the run's success, which is why the green result must
 be read together with this section.
+
+**Merged gate, measured (2026-12-07).**  The same gate is green on `master`
+in run **47809771183** (commit `7c885ec`): the launcher arm reports
+`KAT 173/0` (`[SELFTEST]` evidence and the guest CPUID vendor leaf are in the
+run annotations), and the three Linux arms are the red, continue-on-error
+arms.  Their captures are what identified blocker 4 above: COM1 ends at
+`[SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005` ...
+`jumping to the kernel entry (paging on)` and COM2 ends with the panic
+screen's `GDTR/IDTR` tail and `FATAL-HALT: code=0xEE reason=2 field=0`.
 
 ## The release gate: the legacy-BIOS USB boot image
 
@@ -505,6 +617,38 @@ display backend produces them; the assertions read the COM1 capture, which
 carries both the `SSE42HV-BOOTMENU:` marker stream and the firmware console
 echo of the same screen rows (in a headless run the VGA snapshot hook can stay
 blank - that is a property of the display backend, not of the image).
+
+**Run 47810115178: the USB arm never reached the image (2026-12-07).**
+`gate` ✓, `image` ✓, `probe` ✗ (`PROBE (USB, gate)`, exit code 1), `publish`
+skipped; the second run of the same commit (`47813117051`) failed the same
+way.  The probe job ran 11:46:18-11:51:39: checkout, the `apt` install, the
+cached Bochs restore and the 25 s OHCI smoke test account for roughly a
+minute, so the arm consumed its whole `--seconds 240` hard timeout.  The only
+annotation was `Process completed with exit code 1`; the job log is not
+public, so the COM1 capture that would name the failing assertion cannot be
+read from outside the run.
+
+What can be excluded: the probe scripts and `mk_bootusb.py` are unchanged
+across the merge; the image job's own structural verification passed; and the
+same probe passes locally against an image this repository's builder
+produced, with the project's pinned SeaBIOS 1.16.0, on both the USB and ATA
+arms (`SSE42HV-BOOTMENU: begin` ... `driver ACTIVE - KAT passed` ...
+`entries=0` ... `no bootable media - halting`).  That leaves the invocation:
+the one unpinned input was `/usr/share/seabios/bios.bin` from `apt`, whose
+size and boot behaviour are properties of the runner image rather than of
+this repository.
+
+Fixed in four places: the probe boots the SeaBIOS that the pinned Bochs
+baseline ships (`bios/SeaBIOS/bios.bin-1.16.0`, now copied into `bochs-bin/`
+and cached with the Bochs build, with the distribution copy as a *recorded*
+fallback); the ROM mapping address is derived from the image size instead of
+two hard-coded cases; a `--boot-deadline` stops an arm that produced no
+`SSE42HV-BOOTMENU` marker at all after 90 s instead of burning the full
+timeout; and a failing arm emits
+`::error title=PROBE <tag> FAIL::...` plus the COM1 tail as annotations, so
+the next red probe names its own state in public annotations.  None of this
+changes what the gate requires: `publish` still needs a passing probe.  It is
+unproven until a release run executes it.
 
 ### Tag scheme and idempotency
 
