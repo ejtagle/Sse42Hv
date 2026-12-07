@@ -225,8 +225,8 @@ under modern MSVC), provides the `Trim`/`GenFds` Python 2.7 entry points the
 frozen BaseTools would have provided, and runs
 `BaseTools/Source/Python/build/build.py`.
 
-The `build.yml` job `duet-fv` (windows-2022, EXPERIMENTAL/`continue-on-error`
-until its first hosted green run) installs Python 2.7.18 and NASM 3.02, fetches
+The `build.yml` job `duet-fv` (windows-2022; gating since its first hosted green
+run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
 `edk2-stable201808` at `cb5f4f45`, applies the seven patches, runs the script
 and **fails unless `DUETEFIMAINFV.Fv` equals
 `E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3`**.  The same

@@ -12,8 +12,8 @@
 #     `duet-fv` job below rebuilds that firmware volume from the seven-patch
 #     series with Python 2.7, NASM 3.02 and the runner's v142 (MSVC 14.29)
 #     toolset, and requires the rebuilt volume to equal the committed blob.
-#     It is EXPERIMENTAL (continue-on-error) until its first hosted green run;
-#     the shipped image still needs WinPE, which is proprietary and not here.
+#     Green on the hosted runner in run 47943729662 (commit cf838a2), so it
+#     gates; the shipped image still needs WinPE, proprietary and not here.
 #   * NASM is installed because EDK II assembles MdePkg X64 .asm sources with
 #     it.  The runner image does not guarantee a NASM on PATH.
 
@@ -239,13 +239,14 @@ jobs:
   # loader) is uploaded for inspection; PostBuild compresses the standalone
   # DxeCore.efi/DxeIpl.efi, so its bytes are not the reproducibility contract.
   #
-  # EXPERIMENTAL: continue-on-error until its first hosted green run.
+  # Hosted green run 47943729662 (2026-12-07, commit cf838a2): every step passed
+  # and the rebuilt volume equalled E64FBF2E..., so this job gates.  It was
+  # continue-on-error only until that first hosted green run.
   # ---------------------------------------------------------------------------
   duet-fv:
-    name: DUET firmware volume from the seven-patch series - EXPERIMENTAL
+    name: DUET firmware volume from the seven-patch series
     runs-on: windows-2022
     timeout-minutes: 45
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit
