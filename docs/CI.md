@@ -17,6 +17,26 @@ The short version:
 
 ## Current status (2026-12-07)
 
+**The silence is now explained, and it was never the hypervisor or the
+loader.**  Run **47889048264** (commit `3032dd0`) ran the rig firmware with the
+bounded post-`ExitBootServices` handoff trace enabled, so COM2 has one line per
+VM exit with the guest RIP.  It shows the kernel executing the entry, the CR3
+switch, `reset_early_page_tables`, `__early_make_pgtable` (the early `#PF` for
+`__va(boot_params)` being handled, i.e. `copy_bootdata` completing),
+`load_ucode_bsp` - and then `#UD` at `cgroup_init_subsys+0xca`, whose bytes are
+`C4 E2 79 F7 D2` (**SHLX**), followed by `#UD` inside `vsnprintf+0xa9`
+(`C4 E2 42 F7 ..`, **SARX**), the printk path the `#UD` handler itself uses,
+until the exception frames exhaust the stack.  Both are **BMI2** instructions,
+and the guest CPU (`core2_penryn_t9600`) has no BMI2.  The CI kernel contained
+them because `CONFIG_GENERIC_CPU=y` (the defconfig default) does not pin
+`-march`, so the kernel was built for the runner compiler's default target -
+x86-64-v3 on the image's GCC 15.2.  Fixed in `27a2ddc`: `CONFIG_MCORE2=y`
+(`-march=core2`, which is also the truthful description of the target this
+project is validated on), a build-time check that `CONFIG_MCORE2` survived the
+merge, a disassembly check that rejects a `vmlinux` containing any BMI2
+mnemonic, and `-march=core2` for the guest init as well.  Whether the kernel
+now reaches userspace is what the next run measures; it is not claimed here.
+
 **New in this round: the Linux handoff is observable end to end, and the
 open item is now named precisely.**  Three things changed in run
 **47883925461** (commit `4ded1f0`):
@@ -36,20 +56,6 @@ open item is now named precisely.**  Three things changed in run
    96 from OVMF's - the zero page holds 128), and `screen_info`.
 3. the guest kernel builds a framebuffer console and `screen_info` is filled
    (see "The boot matrix" for what that measured).
-
-The kernel is **still silent**, and the surviving evidence is now narrow: the
-guest executes the kernel entry, the CR3 switch and the EFER/CR0 writes in
-`common_startup_64`, and then produces no console output and no crash marker -
-no `Linux version`, no `Kernel panic`, no `GUEST TRIPLE FAULT`, no
-`VM-entry failure`.  NX was the leading hypothesis for that silence (the
-kernel sets `early_pmd_flags |= _PAGE_NX` in the same sequence as the EFER
-write, and the first page the early `#PF` handler maps is `boot_params`), and
-run 47883925461 **refutes it**: EFER.NXE was genuinely set and the kernel still
-stopped.  The next observation is the hypervisor's exit stream, which
-`SSE42HV_POST_EBS_TRACE` now provides at run time through
-`PcdSse42HvExitDiag` (commit `3032dd0`, enabled by `prepare-ovmf.ps1` for the
-Linux rig variants only).  Until that run's COM2 is read, "where it stops
-after `x86_64_start_kernel`" is unproven.
 
 **New in the previous round: the boot matrix.**  Two cells that had never been tested
 now have jobs: the **release-candidate boot image itself as the boot medium**

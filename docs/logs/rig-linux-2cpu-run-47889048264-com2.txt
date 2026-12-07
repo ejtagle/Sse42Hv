@@ -1,0 +1,87 @@
+# CI run 47889048264, COM2 of job: boot Linux 2-CPU guest - EXPERIMENTAL
+# commit 3032dd0 (master), 2026-12-07.  This is the run that named the silence.
+#
+# The OVMF 2-CPU arm with the bounded post-ExitBootServices handoff trace
+# enabled (PcdSse42HvExitDiag=TRUE in the rig firmware only).  One line per VM
+# exit after the loader called ExitBootServices, with the exit reason (basic),
+# the guest RIP, CR0/CR3/EFER, and a page-table walk for the first exits and
+# the first faults.  The extract starts at the first traced exit.
+#
+# Reading it, with the RIPs resolved against this run own vmlinux:
+#   n=9   basic=28  rip=0x1000004D          mov cr3 - the kernel early page tables
+#   n=10  basic=32  rip=0x90027C68          WRMSR (GS_BASE) in common_startup_64
+#   n=11  basic=10  rip=0x90027C74          CPUID.80000001H (the NX probe)
+#   n=12  basic=31  rip=0x90027C7D          RDMSR EFER
+#         (there is no EFER WRMSR: the loader already set 0xD01, so the kernel
+#          cmpl/je skips it - that is the run 47883925461 fix working)
+#   n=13  basic=28  rip=0x90D65698          reset_early_page_tables+0x38 (write_cr3)
+#   n=14  basic=28  rip=0x90D6572C          __early_make_pgtable+0x1c (read_cr3_pa)
+#         -> the early #PF for __va(boot_params) happened and was handled:
+#            copy_bootdata mapped the page and completed
+#   n=15..17      CPUIDs in load_ucode_bsp / x86_cpuid_vendor
+#   n=18  basic=0   rip=0x90D8629A          EXCEPTION vec=6 (#UD)
+#   n=19/20 basic=0 rip=0x904E4C09          EXCEPTION vec=6 (#UD) again
+#
+# The driver own exception dumps name the instruction:
+#   [Sse42Hv] EXC#2 cpu0 vec=6(#UD) rip=0xFFFFFFFF904E4C09 ...
+#   [Sse42Hv]   insn: C4 E2 42 F7 5C 24 28 ...
+# and the two RIPs resolve to BMI2 instructions:
+#   0xFFFFFFFF90D8629A = cgroup_init_subsys+0xca  (C4 E2 79 F7 D2, SHLX)
+#   0xFFFFFFFF904E4C09 = vsnprintf+0xa9           (C4 E2 42 F7 ..., SARX)
+# The guest CPU (core2_penryn_t9600) has no BMI2, so the first SHLX raises
+# #UD, the #UD printk path itself (vsnprintf) raises #UD again, and the
+# exception frames pile up (RSP descends 0x...3BB8 -> 0x...38B8 per dump)
+# until the machine dies silently.  That was the whole Linux silence.
+#
+# The kernel was built for the runner compiler default target (x86-64-v3 on
+# GCC 15.2) because CONFIG_GENERIC_CPU does not pin -march; commit 27a2ddc
+# pins CONFIG_MCORE2 and fails the build if any BMI2 mnemonic survives in
+# vmlinux.
+
+
+[Sse42Hv] POSTEBS n=1 cpu0 basic=32 rip=0x1000001C cs=0x38 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTWALK va=0x1000001C cr3=0x3FC01000 pml4=0x3FC02023 pdpt=0x3FC03023 pd=0x100000E3 pt=0x0
+[Sse42Hv] POSTEBS n=2 cpu0 basic=10 rip=0x10027CDD cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTWALK va=0x10027CDD cr3=0x3FC01000 pml4=0x3FC02023 pdpt=0x3FC03023 pd=0x100000E3 pt=0x0
+[Sse42Hv] POSTEBS n=3 cpu0 basic=10 rip=0x10027D26 cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTWALK va=0x10027D26 cr3=0x3FC01000 pml4=0x3FC02023 pdpt=0x3FC03023 pd=0x100000E3 pt=0x0
+[Sse42Hv] POSTEBS n=4 cpu0 basic=31 rip=0x10027D4C cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTWALK va=0x10027D4C cr3=0x3FC01000 pml4=0x3FC02023 pdpt=0x3FC03023 pd=0x100000E3 pt=0x0
+[Sse42Hv] POSTEBS n=5 cpu0 basic=10 rip=0x10027D5B cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTEBS n=6 cpu0 basic=10 rip=0x10027D70 cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTEBS n=7 cpu0 basic=10 rip=0x10027D7E cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTEBS n=8 cpu0 basic=10 rip=0x10027D93 cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTEBS n=9 cpu0 basic=28 rip=0x1000004D cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] MODE CR3w cpu0 rip=0x1000004D csb=0x0 cr0=0x80010033 sh0=0x80010033 cr3=0x10DBA000 sh3=0x0 sp=0 efer=0xD01 a=0x10DBA000 b=0x3FC01000 c=0x0
+[Sse42Hv] POSTEBS n=10 cpu0 basic=32 rip=0xFFFFFFFF90027C68 cs=0x10 cr0=0x80010033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS n=11 cpu0 basic=10 rip=0xFFFFFFFF90027C74 cs=0x10 cr0=0x80010033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS n=12 cpu0 basic=31 rip=0xFFFFFFFF90027C7D cs=0x10 cr0=0x80010033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS n=13 cpu0 basic=28 rip=0xFFFFFFFF90D65698 cs=0x10 cr0=0x80050033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS n=14 cpu0 basic=28 rip=0xFFFFFFFF90D6572C cs=0x10 cr0=0x80050033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS n=15 cpu0 basic=10 rip=0xFFFFFFFF90D71131 cs=0x10 cr0=0x80050033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS n=16 cpu0 basic=10 rip=0xFFFFFFFF90048855 cs=0x10 cr0=0x80050033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS n=17 cpu0 basic=10 rip=0xFFFFFFFF90D71177 cs=0x10 cr0=0x80050033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS n=18 cpu0 basic=0 rip=0xFFFFFFFF90D8629A cs=0x10 cr0=0x80050033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS exc cpu0 vec=0x6 int=0x80000306 err=0x0 cr2=0xFFFF888000010000 rflags=0x10086
+[Sse42Hv] POSTWALK va=0xFFFFFFFF90D8629A cr3=0x10DBA000 pml4=0x10A2C067 pdpt=0x10A2D063 pd=0x10C001E3 pt=0x0
+[Sse42Hv] EXC#1 cpu0 vec=6(#UD) rip=0xFFFFFFFF90D8629A err=0x0 cr2=0xFFFF888000010000 cs=0x10 rflags=0x10086
+[Sse42Hv]   insn: C4 E2 79 F7 D2 66 09 15 A4 53 DD FF 31 D2 48 83
+[Sse42Hv]   cr0=0x80050033 cr3=0x10DBA000 cr4=0x20F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x0 rbx=0xFFFFFFFF90B305A0 rdx=0x1 rsp=0xFFFFFFFF90A03EB8
+[Sse42Hv]   prev: 2C D5 A0 CB B2 90 31 D2 48 83 7B 78 00 0F 95 C2
+[Sse42Hv] POSTEBS n=19 cpu0 basic=0 rip=0xFFFFFFFF904E4C09 cs=0x10 cr0=0x80050033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS exc cpu0 vec=0x6 int=0x80000306 err=0x0 cr2=0xFFFF888000010000 rflags=0x10082
+[Sse42Hv] POSTWALK va=0xFFFFFFFF904E4C09 cr3=0x10DBA000 pml4=0x10A2C067 pdpt=0x10A2D063 pd=0x104001E3 pt=0x0
+[Sse42Hv] EXC#2 cpu0 vec=6(#UD) rip=0xFFFFFFFF904E4C09 err=0x0 cr2=0xFFFF888000010000 cs=0x10 rflags=0x10082
+[Sse42Hv]   insn: C4 E2 42 F7 5C 24 28 4D 8D 14 0F 40 80 FD 04 0F
+[Sse42Hv]   cr0=0x80050033 cr3=0x10DBA000 cr4=0x20F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x2 rbx=0x0 rdx=0xFFFFFFFF909AB630 rsp=0xFFFFFFFF90A03BB8
+[Sse42Hv]   prev: 24 28 BF 08 00 00 00 44 0F B6 5C 24 2C 48 63 C8
+[Sse42Hv] POSTEBS n=20 cpu0 basic=0 rip=0xFFFFFFFF904E4C09 cs=0x10 cr0=0x80050033 cr3=0x10DBA000 efer=0xD01
+[Sse42Hv] POSTEBS exc cpu0 vec=0x6 int=0x80000306 err=0x0 cr2=0xFFFF888000010000 rflags=0x10082
+[Sse42Hv] POSTWALK va=0xFFFFFFFF904E4C09 cr3=0x10DBA000 pml4=0x10A2C067 pdpt=0x10A2D063 pd=0x104001E3 pt=0x0
+[Sse42Hv] EXC#3 cpu0 vec=6(#UD) rip=0xFFFFFFFF904E4C09 err=0x0 cr2=0xFFFF888000010000 cs=0x10 rflags=0x10082
+[Sse42Hv]   insn: C4 E2 42 F7 5C 24 28 4D 8D 14 0F 40 80 FD 04 0F
+[Sse42Hv]   cr0=0x80050033 cr3=0x10DBA000 cr4=0x20F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x2 rbx=0x0 rdx=0xFFFFFFFF909AB630 rsp=0xFFFFFFFF90A038B8
+[Sse42Hv]   prev: 24 28 BF 08 00 00 00 44 0F B6 5C 24 2C 48 63 C8
