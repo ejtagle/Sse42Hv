@@ -1,0 +1,25 @@
+﻿# CI run 47867737029, COM2 of the same boot (driver log + DUET console echo).
+# commit 2f5001c, 2026-12-07.  Emulated hardware.
+#
+# The Windows handoff: the Windows Boot Manager called ExitBootServices and
+# the driver printed its exit summary inside that call -
+#   [Sse42Hv] exit-summary why=ebs total=2 r28=2 ...
+# - so the deferred VMLAUNCH fired inside *Windows*' ExitBootServices, the
+# only component in this chain that can call it.  The MODE lines are the boot
+# manager / OS loader switching page tables in VMX non-root; the IO exits on
+# 0xB004 are the guest's ACPI PM1a_CNT accesses after the handoff.  The WinPE
+# console was not reached (no WINPE-* marker), so the arm stops at the loader
+# handoff.  (Repeated MODE CR3w lines are elided.)
+
+[Sse42Hv] exit-summary why=ebs total=2 r28=2 cpu-exits 0=2 fetchcache=on hit=1 miss=1 flush=2
+[Sse42Hv] MODE CR3w cpu0 rip=0x11A424F csb=0x0 cr0=0x80010031 sh0=0x80010031 cr3=0x1AD000 sh3=0x0 sp=0 efer=0xD00 a=0x1AD000 b=0x3FE79000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFF803CFF2149A csb=0x0 cr0=0x80050031 sh0=0x80050031 cr3=0x3D765000 sh3=0x0 sp=0 efer=0xD01 a=0x3D765000 b=0x1AD000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFF803CFF20E94 csb=0x0 cr0=0x80050031 sh0=0x80050031 cr3=0x1AD000 sh3=0x0 sp=0 efer=0xD01 a=0x1AD000 b=0x3D765000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFF803CFF2149A csb=0x0 cr0=0x80050031 sh0=0x80050031 cr3=0x3D765000 sh3=0x0 sp=0 efer=0xD01 a=0x3D765000 b=0x1AD000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFF803CFF20E94 csb=0x0 cr0=0x80050031 sh0=0x80050031 cr3=0x1AD000 sh3=0x0 sp=0 efer=0xD01 a=0x1AD000 b=0x3D765000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFF803CFF2149A csb=0x0 cr0=0x80050031 sh0=0x80050031 cr3=0x3D765000 sh3=0x0 sp=0 efer=0xD01 a=0x3D765000 b=0x1AD000 c=0x0
+[Sse42Hv] IO exit #1: port=0xB004 size=2 IN sleepPort=0xB004 bitmapA=0x3F4D8000 byte=0x00 bit=0 ctxPort=0xB004
+[Sse42Hv] IO exit #2: port=0xB004 size=2 IN sleepPort=0xB004 bitmapA=0x3F4D8000 byte=0x00 bit=0 ctxPort=0xB004
+[Sse42Hv] IO exit #3: port=0xB004 size=2 IN sleepPort=0xB004 bitmapA=0x3F4D8000 byte=0x00 bit=0 ctxPort=0xB004
+[Sse42Hv] IO exit #4: port=0xB004 size=2 OUT sleepPort=0xB004 bitmapA=0x3F4D8000 byte=0x00 bit=0 ctxPort=0xB004
+[Sse42Hv] S3 IO: OUT 0xB004 <- 0x1 (size 2) SLP_TYP=0 S3=0 S5=0 armed=0 chain=0 slptyp=0/0 class=0 facs=0x0 page=0x0

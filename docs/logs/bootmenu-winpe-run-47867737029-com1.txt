@@ -1,0 +1,104 @@
+﻿# CI run 47867737029, winpe job, "Boot the release-candidate image with the WinPE disk as second disk"
+# commit 2f5001c, 2026-12-07.  Emulated hardware.
+#
+# The release-candidate image is the BIOS boot disk; the WinPE media built in
+# this job is the second disk (FAT32, 512 MiB, label CLOVER).  The menu:
+#   - enumerated it as volume 2 and listed TWO entries:
+#       entry 1 \EFI\BOOT\BOOTX64.EFI            (generic)
+#       entry 2 \EFI\Microsoft\Boot\bootmgfw.efi (Windows)
+#   - the 10 s timeout selected entry 1 and LoadImage+StartImage'd
+#     bootmgfw.efi (the Windows Boot Manager) from that disk;
+#   - Windows printed its own "Loading files..." progress to the console.
+#
+# The WinPE console (WINPE-CONSOLE-REACHED) was never reached and the
+# framebuffer capture is blank (see the COM2 extract and docs/CI.md).
+
+ProtectUefiImageCommon - 0x3F7E28C0
+ProtectUefiImageCommon - 0x3F7D9AC0
+ProtectUefiImageCommon - 0x3F7DA240
+ProtectUefiImageCommon - 0x3F7D91C0
+ProtectUefiImageCommon - 0x3F7D68C0
+ProtectUefiImageCommon - 0x3F7D6240
+ProtectUefiImageCommon - 0x3F7D5240
+ProtectUefiImageCommon - 0x3F7D43C0
+ProtectUefiImageCommon - 0x3F7D3D40
+ProtectUefiImageCommon - 0x3F7D34C0
+ProtectUefiImageCommon - 0x3F7D2AC0
+ProtectUefiImageCommon - 0x3F7C72C0
+ProtectUefiImageCommon - 0x3FEEA108
+ProtectUefiImageCommon - 0x3F7E28C0
+ProtectUefiImageCommon - 0x3F7D9AC0
+ProtectUefiImageCommon - 0x3F7DA240
+ProtectUefiImageCommon - 0x3F7D91C0
+ProtectUefiImageCommon - 0x3F7D68C0
+ProtectUefiImageCommon - 0x3F7D6240
+ProtectUefiImageCommon - 0x3F7D5240
+ProtectUefiImageCommon - 0x3F7D43C0
+ProtectUefiImageCommon - 0x3F7D3D40
+ProtectUefiImageCommon - 0x3F7D34C0
+ProtectUefiImageCommon - 0x3F7D2AC0
+ProtectUefiImageCommon - 0x3F7C72C0
+ProtectUefiImageCommon - 0x3F7CE040
+ProtectUefiImageCommon - 0x3F7CDD40
+ProtectUefiImageCommon - 0x3F7CD140
+ProtectUefiImageCommon - 0x3F7CCAC0
+ProtectUefiImageCommon - 0x3F7CBAC0
+ProtectUefiImageCommon - 0x3F7CC440
+ProtectUefiImageCommon - 0x3F7CAB40
+ProtectUefiImageCommon - 0x3F7C9140
+ProtectUefiImageCommon - 0x3F7C8340
+ProtectUefiImageCommon - 0x3F7C6BC0
+ProtectUefiImageCommon - 0x3F7C67C0
+ProtectUefiImageCommon - 0x3F792940
+ProtectUefiImageCommon - 0x3F7922C0
+ProtectUefiImageCommon - 0x3F790140
+ProtectUefiImageCommon - 0x3F78F040
+ProtectUefiImageCommon - 0x3F78A540
+ProtectUefiImageCommon - 0x3F789B40
+ProtectUefiImageCommon - 0x3F7891C0
+ProtectUefiImageCommon - 0x3F788C40
+ProtectUefiImageCommon - 0x3F788240
+ProtectUefiImageCommon - 0x3F787D40
+ProtectUefiImageCommon - 0x3F7873C0
+ProtectUefiImageCommon - 0x3F782140
+ProtectUefiImageCommon - 0x3F782640
+ProtectUefiImageCommon - 0x3F786140
+ProtectUefiImageCommon - 0x3F7865C0
+ProtectUefiImageCommon - 0x3F7858C0
+ProtectUefiImageCommon - 0x3F784040
+ProtectUefiImageCommon - 0x3F784A40
+ProtectUefiImageCommon - 0x3F783040
+ProtectUefiImageCommon - 0x3F783440
+ProtectUefiImageCommon - 0x3F77E040
+ProtectUefiImageCommon - 0x3F77E440
+ProtectUefiImageCommon - 0x3F781B40
+ProtectUefiImageCommon - 0x3F7812C0
+ProtectUefiImageCommon - 0x3F780D40
+ProtectUefiImageCommon - 0x3F7804C0
+ProtectUefiImageCommon - 0x3F77F0C0
+ProtectUefiImageCommon - 0x3F77F5C0
+ProtectUefiImageCommon - 0x3F710440
+SSE42HV-BOOTMENU: begin
+SSE42HV-BOOTMENU: self image \EFI\BOOT\BOOTX64.EFI size=46208 (used to skip a second view of this volume)
+ProtectUefiImageCommon - 0x3F70A940
+SSE42HV-BOOTMENU: driver image loaded - starting the entry point (KAT, VMXON, S3 policy)
+SSE42HV-BOOTMENU: driver entry point returned success
+SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed
+SSE42HV-BOOTMENU: cpus total=1 enabled=1
+SSE42HV-BOOTMENU: s3=refused acpi_rev=0
+SSE42HV-BOOTMENU: volume 0 label=SSE42HV hd0p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 1 label=SSE42HV hd1p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 2 label=CLOVER hd2p1 bytes=536870912
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 0
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 1
+SSE42HV-BOOTMENU: entry 1 volume=CLOVER hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=generic
+SSE42HV-BOOTMENU: entry 2 volume=CLOVER hd2p1 path=\EFI\Microsoft\Boot\bootmgfw.efi what=Windows
+SSE42HV-BOOTMENU: entries=2
+SSE42HV-BOOTMENU: boot path=\EFI\BOOT\BOOTX64.EFI volume=CLOVER hd2p1
+Loading driver at 0x00010000000 EntryPoint=0x000100422E0 bootmgfw.efi
+ProtectUefiImageCommon - 0x3F476040
+SetUefiImageMemoryAttributes - 0x000000003FBED000 - 0x0000000000005000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003FBEC000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003FBEB000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003FBEA000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003FBE7000 - 0x0000000000003000 (0x0000000000000008)

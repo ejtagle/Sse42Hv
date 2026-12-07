@@ -865,14 +865,17 @@ jobs:
         shell: pwsh
         run: |
           $root = Join-Path $env:WINPE_WORK 'run'
-          $assertArgs = @(
-            '-Com1', (Join-Path $root 'com1_bootmenu.out'),
-            '-Com2', (Join-Path $root 'com2_bootmenu.out'),
-            '-BochsLog', (Join-Path $root 'bochs_bootmenu.log'),
-            '-Mode', 'winpe',
-            '-Png', (Join-Path $root 'bootmenu-console.png')
-          )
-          if ($env:REQUIRE_BOOTMENU_CONSOLE -eq 'true') { $assertArgs += '-RequireConsole' }
+          # Named splatting only: an array of '-Name', value pairs is positional
+          # splatting, which binds "-Com1" itself as the -Com1 value and fails on
+          # -Mode (measured in run 47867737029).
+          $assertArgs = @{
+            Com1     = (Join-Path $root 'com1_bootmenu.out')
+            Com2     = (Join-Path $root 'com2_bootmenu.out')
+            BochsLog = (Join-Path $root 'bochs_bootmenu.log')
+            Mode     = 'winpe'
+            Png      = (Join-Path $root 'bootmenu-console.png')
+          }
+          if ($env:REQUIRE_BOOTMENU_CONSOLE -eq 'true') { $assertArgs['RequireConsole'] = $true }
           $report = & ./.github/scripts/assert-bootmenu.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
           $rc = $LASTEXITCODE
           $report | ForEach-Object { Write-Output $_ }
