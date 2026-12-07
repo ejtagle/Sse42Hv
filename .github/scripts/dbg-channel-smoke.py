@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Client-side test for the Bochs remote debugger channel.
+r"""Client-side test for the Bochs remote debugger channel.
 
 This one client speaks to both implementations of the channel:
 
