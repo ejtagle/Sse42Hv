@@ -11,14 +11,21 @@ param(
     [string]$OutDir = "out/gfxmenu",
     [string]$Target = "RELEASE",
     [string]$Toolchain = "CLANGPDB",
-    [string]$ExtraDefines = ""
+    [string]$ExtraDefines = "",
+    #
+    # Private package name.  Other local builds (tools/build_hw.ps1,
+    # .github/scripts/prepare-ovmf.ps1) stage - and WIPE - edk2/Sse42Hv while
+    # they run, which deletes this staging area in the middle of the build.
+    # Pass a private name to build next to them instead of on top of them.
+    #
+    [string]$PackageName = "Sse42Hv"
 )
 
 $ErrorActionPreference = "Stop"
 $OutDir = Join-Path $RepoRoot $OutDir
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$pkg = Join-Path $EdkRoot "Sse42Hv"
+$pkg = Join-Path $EdkRoot $PackageName
 New-Item -ItemType Directory -Force -Path (Join-Path $pkg "Sse42HvDxe") | Out-Null
 Copy-Item (Join-Path $RepoRoot "Sse42HvDxe.dec") (Join-Path $pkg "Sse42HvDxe") -Force
 
@@ -35,15 +42,48 @@ foreach ($shared in @("Sse42HvGfxProtocol.h", "Sse42HvGfxDraw.c", "Sse42HvGfxDra
 }
 
 #
-# TEST ONLY defines (e.g. -DSSE42HV_BOOTMENU_SCREENSHOT=1 for the capture hook)
-# are applied to the STAGED INF only: the committed INF never carries them.
+#
+# Re-root every package reference (Sse42Hv/ -> <PackageName>/) in the staged
+# INF/DSC, the same way tools/build_hw.ps1 does for its private package.
+#
+if ($PackageName -ne 'Sse42Hv') {
+    foreach ($f in @(Get-ChildItem $menuDst -File | Where-Object { $_.Extension -in ".inf", ".dsc" })) {
+        $x = [System.IO.File]::ReadAllText($f.FullName)
+        if ($x.Contains('Sse42Hv/')) {
+            [System.IO.File]::WriteAllText($f.FullName, $x.Replace('Sse42Hv/', "$PackageName/"))
+        }
+    }
+}
+
+#
+# TEST ONLY defines (e.g. -DSSE42HV_BOOTMENU_SCREENSHOT=1 for the capture hook,
+# or -DSSE42HV_BOOTMENU_MAX_WIDTH=800u -DSSE42HV_BOOTMENU_MAX_HEIGHT=600u to
+# force the 800x600 layout) are applied to the STAGED sources only: neither the
+# committed INF nor any committed .c ever carries them.
+#
+# They are injected as #define lines rather than as compiler flags on purpose.
+# Adding a CLANGPDB entry to the INF's [BuildOptions] *replaces* the toolchain's
+# default flag set for every source of that module, which drops this tree's
+# -Wno-unused-but-set-variable / -Wno-unsequenced suppressions and turns the
+# untouched vendored picojpeg into -Werror failures.  A #define at the top of a
+# staged .c does exactly what -DNAME=VALUE would do to that file and nothing
+# else.
 #
 if ($ExtraDefines -ne "") {
-    $infPath = Join-Path $menuDst "Sse42HvBootMenu.inf"
-    $text = Get-Content $infPath -Raw
-    $text = $text -replace '(GCC:\*_\*_\*_CC_FLAGS = [^\r\n]*)', ('$1 ' + $ExtraDefines)
-    Set-Content $infPath $text -NoNewline
-    Write-Output "staged INF defines: $ExtraDefines"
+    $defines = @()
+    foreach ($token in ($ExtraDefines -split '\s+' | Where-Object { $_ -like '-D*' })) {
+        $name, $value = ($token.Substring(2) -split '=', 2)
+        if ($value -eq $null -or $value -eq "") { $value = "1" }
+        $defines += "#define $name $value"
+    }
+    if ($defines.Count -gt 0) {
+        $block = ($defines -join "`n") + "`n"
+        foreach ($f in @(Get-ChildItem $menuDst -File -Filter "*.c")) {
+            $x = [System.IO.File]::ReadAllText($f.FullName)
+            [System.IO.File]::WriteAllText($f.FullName, $block + $x)
+        }
+        Write-Output ("staged source defines: " + ($defines -join ' '))
+    }
 }
 
 foreach ($tree in @("hw/fonts/gfxdecode", "hw/fonts/data", "hw/fonts/picojpeg")) {
@@ -76,6 +116,38 @@ $env:CONF_PATH       = Join-Path $EdkRoot "Conf"
 $env:PYTHON_COMMAND  = "python"
 $env:PYTHONPATH      = Join-Path $EdkRoot "BaseTools\Source\Python"
 $env:EDK_NO_MP       = "1"
+#
+# EDK II shells out to `make` for every module.  This host's GNU make is the
+# one shipped with VisualGDB and it is NOT on the default PATH (tools/
+# build_efi.ps1 and tools/build_hw.ps1 add it for the same reason); without it
+# build.py reports only "error 7000: Failed to execute command ... make tbuild"
+# for every module in about two seconds, which reads like a compiler problem.
+#
+$makeDir = "C:\Program Files (x86)\Sysprogs\VisualGDB"
+if ((Test-Path (Join-Path $makeDir "make.exe")) -and
+    -not (Get-Command make.exe -ErrorAction SilentlyContinue)) {
+    $env:PATH = $makeDir + [System.IO.Path]::PathSeparator + $env:PATH
+}
+if (-not (Get-Command make.exe -ErrorAction SilentlyContinue)) {
+    throw "GNU make not found: install it or put make.exe on PATH (see tools/build_efi.ps1)"
+}
+#
+# EDK II assembles BaseLib with nasm.  The private toolchain layout puts it in
+# <repo>\tools\nasm-3.02, but on this host the unpacked nasm lives one level up
+# (the workspace root) and the repo's tools/ tree only exists when a build tree
+# was unpacked inside the checkout.  Look in both before failing.
+#
+$nasm = @(
+    (Join-Path $RepoRoot "tools\nasm-3.02"),
+    (Join-Path (Split-Path -Parent $RepoRoot) "tools\nasm-3.02"),
+    (Join-Path (Split-Path -Parent (Split-Path -Parent $RepoRoot)) "tools\nasm-3.02")
+) | Where-Object { Test-Path (Join-Path $_ "nasm.exe") } | Select-Object -First 1
+if ($nasm) {
+    $env:PATH = $nasm + [System.IO.Path]::PathSeparator + $env:PATH
+}
+if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+    throw "nasm not found: expected tools\nasm-3.02\nasm.exe (repo or workspace root) or nasm.exe on PATH"
+}
 $env:PATH = @(
     (Join-Path $EdkRoot "BaseTools\Bin\Win32"),
     (Join-Path $EdkRoot "BaseTools\BinWrappers\WindowsLike"),
@@ -84,7 +156,7 @@ $env:PATH = @(
 ) -join [System.IO.Path]::PathSeparator
 
 $buildScript = Join-Path $EdkRoot "BaseTools\Source\Python\build\build.py"
-$buildArgs = @("-u", $buildScript, "-p", "Sse42Hv/BootMenu/Sse42HvBootMenu.dsc",
+$buildArgs = @("-u", $buildScript, "-p", "$PackageName/BootMenu/Sse42HvBootMenu.dsc",
                "-a", "X64", "-t", $Toolchain, "-b", $Target, "-n", "2")
 
 $log = Join-Path $OutDir "build_bootmenu.log"
