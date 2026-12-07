@@ -61,12 +61,14 @@ permissions:
   contents: read
   actions: read
 
-# Keyed by the commit, so the three workflow_run triggers of one push take
-# turns (the gate's already-published check makes the later ones no-ops) while
-# a different commit's release is not cancelled by a newer pending run.
-concurrency:
-  group: release-${{ github.event.workflow_run.head_sha || github.sha }}
-  cancel-in-progress: false
+# NO concurrency group on purpose.  A workflow_run workflow gets one event per
+# gate completion (three per push, plus any re-run), and a shared group made
+# those events cancel each other: measured on this repository, six runs of one
+# commit were cancelled while a run for an older commit held the group, and
+# nothing was ever published.  Serialisation is not needed here because the
+# pipeline is idempotent: `gate` turns a repeat run of an already-published
+# commit into a no-op, the tag is derived from the commit, and `publish` uses
+# `gh release upload --clobber` / `gh release edit` for an existing release.
 
 env:
   EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
