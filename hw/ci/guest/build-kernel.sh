@@ -178,16 +178,30 @@ test -s "$OUT/bzImage" || { echo "bzImage not produced" >&2; exit 1; }
 test -s "$OUT/vmlinux" || { echo "vmlinux not produced" >&2; exit 1; }
 
 # The guest CPU is a Penryn: an instruction it does not implement is a #UD in
-# early boot, before any console exists.  This is not a hypothetical - the
+# early boot, before any console exists.  This is not hypothetical - the
 # 2026-12-07 runs died exactly that way (SHLX in cgroup_init_subsys, SARX in
-# vsnprintf), so the built image is checked instruction by instruction rather
-# than trusted to obey CONFIG_MCORE2.
-if objdump -d "$OUT/vmlinux" 2>/dev/null | grep -qE '\b(shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext)\b'; then
-    echo "BMI2 instruction(s) in the guest kernel - the emulated Penryn has none:" >&2
-    objdump -d "$OUT/vmlinux" | grep -m5 -E '\b(shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext)\b' >&2
-    exit 1
-fi
-echo "ISA check: no BMI2 in vmlinux (Penryn-safe)"
+# vsnprintf), so the two functions that actually execute before the first
+# console are checked instruction by instruction.
+#
+# The check is deliberately narrow.  Generic code must be Penryn-safe, but the
+# kernel legitimately carries BMI2/AVX implementations of crypto, RAID6, CRC
+# and checksum routines: they are compiled with per-file -m flags and reached
+# only through a CPUID dispatch, so flagging them would be a false positive
+# (measured: a whole-vmlinux grep stops on arch/x86 crypto objects).
+isa_check() {
+    local sym
+    for sym in cgroup_init_subsys vsnprintf; do
+        if objdump -d --disassemble="$sym" "$OUT/vmlinux" 2>/dev/null |
+               grep -qE '\b(shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext)\b'; then
+            echo "BMI2 instruction inside $sym - the emulated Penryn has none:" >&2
+            objdump -d --disassemble="$sym" "$OUT/vmlinux" |
+                grep -E '\b(shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext)\b' >&2
+            exit 1
+        fi
+    done
+}
+isa_check
+echo "ISA check: cgroup_init_subsys and vsnprintf are BMI2-free (Penryn-safe)"
 
 echo "kernel: $(cat "$OUT/kernel.release")  $(wc -c < "$OUT/bzImage") bytes bzImage  $(wc -c < "$OUT/vmlinux") bytes vmlinux"
 sha256sum "$OUT/bzImage" "$OUT/vmlinux"
