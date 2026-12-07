@@ -16,10 +16,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-KERNEL="${1:?usage: build-guest.sh <bzImage> <outdir>}"
+KERNEL_ARG="${1:?usage: build-guest.sh <bzImage> <outdir>}"
 OUT="${2:?usage: build-guest.sh <bzImage> <outdir>}"
 CC="${CC:-gcc}"
 
+# The guest is booted as a raw vmlinux (the bzImage decompressor's CR3/EFER
+# changes triple-fault under this VMX guest model); the vmlinux sits next to
+# the bzImage the workflow passes in.
+KERNEL_DIR="$(cd "$(dirname "$KERNEL_ARG")" && pwd)"
+if [ -s "$KERNEL_DIR/vmlinux" ]; then
+    KERNEL="$KERNEL_DIR/vmlinux"
+else
+    KERNEL="$KERNEL_ARG"
+fi
 test -s "$KERNEL" || { echo "missing kernel image: $KERNEL" >&2; exit 1; }
 mkdir -p "$OUT"
 
@@ -77,11 +86,23 @@ python3 "$ROOT/hw/ci/guest/mk-container.py" \
     --kernel "$KERNEL" --initrd "$OUT/initramfs-s3.cpio.gz" \
     "$OUT/guest-s3.bin"
 
-cp "$KERNEL" "$OUT/bzImage"
-if [ -f "$(dirname "$KERNEL")/kernel.config" ]; then
-    cp "$(dirname "$KERNEL")/kernel.config" "$OUT/kernel.config"
+cp "$KERNEL" "$OUT/guest-kernel"
+if [ -s "$KERNEL_DIR/bzImage" ]; then
+    cp "$KERNEL_DIR/bzImage" "$OUT/bzImage"
+fi
+if [ -s "$KERNEL_DIR/kernel.config" ]; then
+    cp "$KERNEL_DIR/kernel.config" "$OUT/kernel.config"
 fi
 
-( cd "$OUT" && sha256sum bzImage initramfs-normal.cpio.gz initramfs-s3.cpio.gz \
-    guest-normal.bin guest-s3.bin > SHA256SUMS )
+# BX_LOADFILE refuses files >= 64 MiB; the vmlinux + initrd must stay under it.
+for image in guest-normal.bin guest-s3.bin; do
+    bytes=$(wc -c < "$OUT/$image")
+    if [ "$bytes" -ge $((64 * 1024 * 1024)) ]; then
+        echo "$image is $bytes bytes, over the 64 MiB BX_LOADFILE limit" >&2
+        exit 1
+    fi
+done
+
+( cd "$OUT" && sha256sum guest-kernel guest-normal.bin guest-s3.bin \
+    initramfs-normal.cpio.gz initramfs-s3.cpio.gz > SHA256SUMS )
 cat "$OUT/SHA256SUMS"

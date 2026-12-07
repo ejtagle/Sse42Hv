@@ -19,6 +19,7 @@
 
 [Packages]
   MdePkg/MdePkg.dec
+  Sse42Hv/Sse42HvDxe/Sse42HvDxe.dec
 
 [LibraryClasses]
   UefiDriverEntryPoint
@@ -28,10 +29,15 @@
   MemoryAllocationLib
   BaseLib
 
+# Dispatch after Sse42HvDxe installs its protocol, exactly like the launcher.
+# The CPU-arch Depex is satisfied so early that the loader's serial output and
+# its container load raced the firmware; the CI launcher (which depends on this
+# protocol) has always dispatched reliably.
 [Depex]
-  gEfiCpuArchProtocolGuid
+  gSse42HvProtocolGuid
 
 [Protocols]
   gEfiLoadFile2ProtocolGuid
   gEfiLoadedImageProtocolGuid
   gEfiDevicePathProtocolGuid
+  gSse42HvProtocolGuid                        ## CONSUMES

@@ -71,12 +71,17 @@ EOF
 rm -f "$ROOT/com1.out" "$ROOT/com2.out" "$ROOT/bochs.log" "$ROOT/run-status.txt"
 
 echo "run-rig: mode=$MODE cpu=$CPU marker=[$MARKER] guest=[${GUEST:--}]"
+# BX_VGA_DUMP (patch 0003) writes the 80x25 text screen whenever it changes.
+# The Linux arms capture it as a second console: if the kernel's earlycon or
+# ttyS0 console never comes up, the VGA text screen still says where the boot
+# stopped (and the driver's panic/fail-close screen is painted there).
 if [ "$MODE" = "launcher" ]; then
     env -u BX_LOADFILE "$ROOT/bochs/bochs" -q -unlock -f "$ROOT/bochsrc.txt" \
         > "$ROOT/bochs.stdout.txt" 2> "$ROOT/bochs.stderr.txt" &
 else
     test -f "$GUEST" || { echo "run-rig: missing guest container $GUEST" >&2; exit 1; }
-    BX_LOADFILE="$(realpath "$GUEST")" "$ROOT/bochs/bochs" -q -unlock -f "$ROOT/bochsrc.txt" \
+    BX_LOADFILE="$(realpath "$GUEST")" BX_VGA_DUMP="$ROOT/vga.txt" \
+        "$ROOT/bochs/bochs" -q -unlock -f "$ROOT/bochsrc.txt" \
         > "$ROOT/bochs.stdout.txt" 2> "$ROOT/bochs.stderr.txt" &
 fi
 pid=$!
@@ -107,6 +112,10 @@ done
 
 if kill -0 "$pid" 2>/dev/null; then
     kill "$pid" 2>/dev/null || true
+    # Bochs' nogui build does not always retire on SIGTERM; a stuck `wait`
+    # would burn the job timeout and take the assertion down with it.
+    sleep 2
+    kill -9 "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
 fi
 sleep 1
@@ -133,7 +142,7 @@ if [ "$hit" -ne 1 ]; then
     # the runner's log; make a missing marker name the actual stop point.
     com1_tail=$(tail -4 "$ROOT/com1.out" 2>/dev/null | tr '\r\n' '  ' | cut -c1-700)
     com2_tail=$(tail -4 "$ROOT/com2.out" 2>/dev/null | tr '\r\n' '  ' | cut -c1-700)
-    echo "::error title=RIG MARKER MISSING::$Mode marker=[$MARKER] com1=[$com1_tail] com2=[$com2_tail]"
+    echo "::error title=RIG MARKER MISSING::$MODE marker=[$MARKER] com1=[$com1_tail] com2=[$com2_tail]"
 fi
 
 # Missing markers are the assertion's business, not this step's.

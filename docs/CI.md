@@ -11,7 +11,9 @@ The short version:
 
 > **A green CI check means the repository is self-consistent, the driver
 > compiles, and the driver boots in the emulator.  It does not mean the
-> driver works on the board, that S3 works, or that any OS boots.**
+> driver works on the board, that S3 works, or that any OS boots.**  The
+> Linux guest arms added on the `ci/linux-guest` branch are experimental and
+> currently blocked; see "The Linux guest arms" below.
 
 ## Current status (2026-12-07)
 
@@ -219,7 +221,13 @@ DUET *patch series* is still verified on every push by `verify.yml`; the DUET
 
 ### `rig.yml` - the emulated boot
 
-Three jobs, each cached by the exact upstream input:
+The required jobs are `bochs`, `kernel` (the Linux guest build), `ovmf` (the
+three firmware variants) and `boot` (the original single-vCPU launcher arm).
+The three Linux guest boot arms are separate, experimental
+(`continue-on-error`) jobs described in "The Linux guest arms" below; they do
+not gate the run while they are blocked.
+
+Each required job is cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
    five patches, then `./configure && make` with the POSIX equivalent of the
@@ -301,6 +309,96 @@ Three jobs, each cached by the exact upstream input:
    OS loader uses.  After the handoff the launcher is a guest: it uses only
    CPU instructions and COM1 port I/O, runs a bounded CPUID/RDTSC workload and
    halts; the workflow kills Bochs after the completion marker.
+
+### The Linux guest arms (experimental; not part of the required gate)
+
+The branch also carries a real Linux guest, because an OS is what makes S3 and
+x2APIC observable.  The guest **build** jobs are green and part of the gate;
+the three **boot** arms are `continue-on-error: true` until the blockers below
+are fixed, so they cannot turn the required `rig` gate red.
+
+**What is built and green**
+
+* `kernel` - downloads `linux-6.10.14.tar.xz` from kernel.org (SHA256
+  `55e5bcbc68d66776fc46896291f0a24844beb57817345a854d65e3d055fa423e`), merges
+  `hw/ci/guest/x86_64_ci.config` over `x86_64_defconfig`, and builds
+  `bzImage` + `vmlinux`.  Linux is **GPL-2.0-only**; it is downloaded at a
+  pinned tag and is never committed or redistributed.  Two build-copy-only
+  accommodations are needed and recorded in `build-kernel.sh`: `-std=gnu11`
+  on the boot/decompressor and EFI-libstub Makefiles (6.10.14 predates the
+  runner's C23 default), and `CONFIG_PHYSICAL_START=0x10000000` (the default
+  0x1000000 is firmware-owned; the symbol only has a prompt with
+  `CONFIG_EXPERT`).  The cache key is the tag + fragment + build script.
+* the guest payload step (`hw/ci/guest/build-guest.sh`) compiles
+  `hw/ci/guest/init.c` twice (normal, S3), packs a deterministic newc cpio
+  and gzip initramfs, and writes the `'SSE4' | hv | kernel | initrd`
+  containers that `harness/SelfTest.c` reads through Bochs' `BX_LOADFILE`.
+  The init is libc-free (raw x86-64 syscalls) and original
+  **BSD-2-Clause-Patent** code; there is no BusyBox, no third-party static
+  binary, no WinPE and no committed kernel image.
+* `ovmf` - three firmware variants from fresh copies of the pristine
+  platform: `launcher` (x2APIC + `CiLauncher`, the required arm), `linux`
+  (xAPIC + the s3test PCDs + `SelfTest`) and `x2` (x2APIC + `SelfTest`).
+  Every variant's compiled PCDs are asserted from `AutoGen.h`, the loader
+  must appear both in the EDK II build log and in the uncompressed
+  `DXEFV.Fv`, and the firmware hashes are published as run notices.  The
+  2-CPU and x2APIC arms use the S3-off `x2` firmware; the S3 arm uses the
+  S3-armed `linux` firmware.
+
+**The boot arms and what they assert (once the blockers are fixed)**
+
+* `linux-2cpu` (2 vCPU): the kernel boots under VMX, `smp: Brought up 1 node,
+  2 CPUs`, the driver banner/KAT, no crash markers.
+* `linux-x2apic` (2 vCPU): the kernel's own `x2apic: enabled by BIOS` line,
+  a type-9-only MADT (`GUEST: madt type9=2 type0=0`), the driver's
+  `MADT-REWRITE: ARMED profile=x2apic`, 2 CPUs online, KAT.
+* `linux-s3` (2 vCPU): the guest selects the ACPI `deep` state and writes
+  `mem`; the driver parks the AP, Bochs patch `0002` resumes at the announced
+  wake vector, OVMF runs its S3 resume, the driver re-arms VMX from the boot
+  script, and the guest must print `S3INIT: WAKE-OK` and
+  `GUEST: S3-OK cpu1_online=1`.
+* All three require the KAT total/0 and the driver entry path, forbid the
+  crash/triple-fault/VM-entry-failure/panic markers, and print the measured
+  KAT total (floor from source, never a pinned number).  The loader is the
+  same `harness/SelfTest.c` the local rigs used; the guest init is the only
+  user-space program.
+
+**Current blockers (2026-12-07, branch `ci/linux-guest`)**
+
+1. **The DXE dispatcher never starts the guest loader.**  The launcher arm is
+   green (KAT 173/0) and the `ovmf` job proves `SelfTest` is built **and
+   present in `DXEFV.Fv`**, but on the Linux variants COM1 shows only OVMF
+   BDS and ends with `No bootable option or device was found`; there is no
+   `[SELFTEST]` line, so the loader entry never runs.  Changing its Depex
+   from `gEfiCpuArchProtocolGuid` to `gSse42HvProtocolGuid` (the launcher's
+   proven Depex) did not change the result.  This Bochs build does not
+   capture OVMF's `0xE9` debug, so the DXE load status is not visible; the
+   next step is a loader-side status print or an `DEBUG_ON_SERIAL_PORT` OVMF
+   build.  Until then the guest kernel, initramfs and containers are built
+   and the OVMF variants are green, but no Linux guest runs.
+2. **The S3-armed firmware's deferred launch gate refuses.**  The `linux`
+   variant reaches the driver's `ExitBootServices` gate and logs
+   `launch gate: refusing the deferred VMLAUNCH`, then
+   `FAIL-CLOSED (deferred launch gate refused)` with POST `0xE3`; the AP is
+   left in VMX non-root and the BSP never launches.  The S3 policy is armed
+   (`S3Enable`, `S3TestArm`, `S3WakeChainPorts` = TRUE), so this is a
+   driver/firmware ordering blocker in the 2-vCPU S3 arm, not a harness
+   timeout.  A 1-CPU S3 cycle would pass the gate but would not exercise the
+   AP park/re-arm path the task requires.
+
+Consequently **no green 2-CPU, x2APIC or S3 CI result is claimed**: the
+required gate is the original launcher arm plus the new build jobs, and the
+three boot arms are visible as failing-but-allowed experimental jobs.
+
+**Branch gate, measured (2026-12-07).**  The required gate is green in run
+**47797032809** on `ci/linux-guest`: total **20.5 min** (warm caches), of
+which the launcher boot is **0.8 min** and reports `KAT 173/0` (static floor
+169, 203 `[Sse42Hv]` lines, self-test 15/0, guest CPUID vendor `Sse42HvDxe`);
+`kernel` 0.8 min, `ovmf` 4.7 min (all three variants), `bochs` 0.2 min.
+The experimental arms ran in the same run for 10.3 min (2-CPU), 10.3 min
+(x2APIC) and 15.3 min (S3); all three are `continue-on-error` and their
+failure does not change the run's success, which is why the green result must
+be read together with this section.
 
 ## The release gate: the legacy-BIOS USB boot image
 
@@ -642,23 +740,27 @@ authoritative list of what is and is not verified.
   rows in `README.md` §8 (driver on the target board, S3 on silicon, a full
   Windows 11 installation, 65 nm Core 2 execution, NetBurst, the USB boot
   path) remain exactly as they are.  CI adds emulated evidence only.
-* **S3.** The rig performs one boot and never suspends.  A 2-vCPU S3 arm would
-  need a guest that writes `PM1a_CNT` and a firmware resume path; without an
-  OS payload that is not cheap, so it is not claimed.
-* **A real OS in the per-push gates.** `verify`, `build` and `rig` have no
-  guest OS: the rig's "guest" is a CI-only launcher.  A real Microsoft OS
-  is only reached by the manual/nightly `winpe` arm, which builds its
-  WinPE image from the ADK at run time and deletes it with the job - no
-  Microsoft payload is in the repository, in the Actions cache or in any
-  artifact (see "The licence boundary" above).  A full Windows
-  installation is still not covered anywhere.
+* **S3 on silicon.** The Linux S3 arm is experimental and currently blocked
+  by the driver's deferred launch gate (see above); even when it is green it
+  is emulated hardware, not the board, and the rig performs one boot that
+  never suspends unless the guest asks for it.
+* **A booted OS in the required gate.** `verify`, `build` and `rig` have no
+  guest OS: the rig's "guest" is a CI-only launcher.  The rig builds a real
+  Linux guest from the pinned kernel.org tarball (GPL-2.0, never committed or
+  redistributed) and carries experimental 2-CPU, x2APIC and 2-vCPU S3 boot
+  arms; the arms are not green yet (see above).  A real Microsoft OS is only
+  reached by the manual/nightly `winpe` arm, which builds its WinPE image from
+  the ADK at run time and deletes it with the job - no Microsoft payload is in
+  the repository, in the Actions cache or in any artifact (see "The licence
+  boundary" above).  A full Windows installation is still not covered anywhere.
 * **The DUET/CSM firmware build.** The six DUET patches are verified against
   `edk2-stable201808` on every push, but building the DUET firmware volume
   (the Python 2.7/GenFds path) and the shipped DUET image (WinPE) are out of
   scope.  This is the main reason the Python 2.7/Perl/VS2019 pins are not
   installed in `build.yml`.
-* **A 2-vCPU launch.** The rig uses one vCPU for determinism.  The project's
-  two-vCPU/SMP paths are covered by the private rigs, not by CI.
+* **A 2-vCPU launch in the required gate.** The experimental Linux arms use
+  two vCPUs, but until the loader blocker is fixed the required gate still
+  runs the single-vCPU launcher.
 
 ## Limits and maintenance
 
