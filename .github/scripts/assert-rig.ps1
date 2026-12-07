@@ -36,9 +36,32 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+#
+# A terminating error before the result files are written would leave the
+# workflow with nothing but an exit code.  Record the exception where the
+# always-run annotation step reads it.  ($IsLinux/$IsWindows are read-only
+# automatic variables in PowerShell 7 - never assign to them.)
+#
+trap {
+    $dir = "rig"
+    if (Get-Variable -Name com1Path -ErrorAction SilentlyContinue) {
+        $parent = Split-Path -Parent $com1Path
+        if (-not [string]::IsNullOrEmpty($parent)) { $dir = $parent }
+    }
+    $detail = "assert-rig.ps1 EXCEPTION: " + $_.Exception.GetType().Name + ": " +
+        $_.Exception.Message + " at line " + $_.InvocationInfo.ScriptLineNumber +
+        ": " + (($_.InvocationInfo.Line -replace "\s+", " ").Trim())
+    try {
+        [System.IO.File]::WriteAllText((Join-Path $dir "assertion-errors.txt"), $detail)
+    } catch {
+    }
+    Write-Output $detail
+    exit 1
+}
+
 $errors = New-Object System.Collections.Generic.List[string]
-$isLinux = $Mode -ne "launcher"
-$expectedCpus = if ($isLinux) { 2 } else { 1 }
+$linuxMode = $Mode -ne "launcher"
+$expectedCpus = if ($linuxMode) { 2 } else { 1 }
 
 function Read-Text([string]$Path) {
     # .NET APIs, not Test-Path/Get-Content: the latter go through the
@@ -130,7 +153,7 @@ Need "ExitBootServices bookkeeping" $com2 '\[Sse42Hv\] ExitBootServices: host st
 Forbid "deferred launch failure"    $com2 'deferred launch FAILED'
 Forbid "guest self-test failure"    $com2 'GUEST SELF-TEST FAILED'
 
-if (-not $isLinux) {
+if (-not $linuxMode) {
     #
     # The verbose guest self-test runs in VMX non-root and is part of the
     # launcher arm's claim: it is exactly the CPUID.0BH.1 check whose
@@ -159,7 +182,7 @@ Forbid "VM-entry failure"      $com2 'VM-entry failure'
 Forbid "FATAL-HALT"            $com2 'FATAL-HALT'
 Forbid "bochs panic"           $log  '>>PANIC<<|BX_PANIC|triple fault|VM-entry failure'
 
-if (-not $isLinux) {
+if (-not $linuxMode) {
     # -----------------------------------------------------------------------
     # The launcher: ReadyToBoot hook, EBS handoff, and the post-VMLAUNCH guest
     # workload.  The CPUID vendor values are the driver's own "Sse42HvDxe"
@@ -297,7 +320,7 @@ $claim = if ($Mode -eq "launcher") {
 # check-run annotations API is readable); it also prints the KAT total the
 # task asks for.
 $evidence = @()
-if ($isLinux) {
+if ($linuxMode) {
     foreach ($pattern in @(
         'smp: Brought up 1 node, \d+ CPUs',
         'GUEST: dmesg-x2apic=[^\r\n]*',
