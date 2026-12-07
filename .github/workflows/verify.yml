@@ -210,8 +210,10 @@ jobs:
       - name: Toolchain
         run: |
           set -euo pipefail
-          gcc --version | head -1
-          make --version | head -1
+          # No '| head -1' here on purpose: under 'set -o pipefail' the writer
+          # can take SIGPIPE and fail an otherwise healthy step.
+          gcc --version
+          make --version
           python3 --version
 
       - name: The decoder is freestanding and warning-clean
