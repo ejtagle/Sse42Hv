@@ -148,10 +148,16 @@ echo "=== building bzImage (-j$JOBS) ==="
 make -j"$JOBS" ARCH=x86_64 bzImage
 
 cp arch/x86/boot/bzImage "$OUT/bzImage"
+# The guest is booted as a raw vmlinux: the bzImage decompressor's CR3/EFER
+# changes triple-fault under this VMX guest model, while the vmlinux entry
+# (paging stays on) is the path the rigs use.  vmlinux is a bzImage
+# prerequisite, so it already exists here.
+cp vmlinux "$OUT/vmlinux"
 cp .config "$OUT/kernel.config"
 make -s ARCH=x86_64 kernelrelease > "$OUT/kernel.release"
 test -s "$OUT/bzImage" || { echo "bzImage not produced" >&2; exit 1; }
+test -s "$OUT/vmlinux" || { echo "vmlinux not produced" >&2; exit 1; }
 
-echo "kernel: $(cat "$OUT/kernel.release")  $(wc -c < "$OUT/bzImage") bytes bzImage"
-sha256sum "$OUT/bzImage"
-echo "::notice title=KERNEL::$(cat "$OUT/kernel.release") bzImage=$(sha256sum "$OUT/bzImage" | cut -d' ' -f1)"
+echo "kernel: $(cat "$OUT/kernel.release")  $(wc -c < "$OUT/bzImage") bytes bzImage  $(wc -c < "$OUT/vmlinux") bytes vmlinux"
+sha256sum "$OUT/bzImage" "$OUT/vmlinux"
+echo "::notice title=KERNEL::$(cat "$OUT/kernel.release") bzImage=$(sha256sum "$OUT/bzImage" | cut -d' ' -f1) vmlinux=$(sha256sum "$OUT/vmlinux" | cut -d' ' -f1)"

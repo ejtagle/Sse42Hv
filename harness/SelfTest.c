@@ -368,13 +368,18 @@ BootKernel (
 //
 // Boot an ELF vmlinux directly.
 //
-// The bzImage path costs a decompression step and, more importantly, ties the
-// image to the decompressor's memory budget (setup header init_size).  A raw
-// vmlinux has neither problem: load the PT_LOAD segments at their physical
-// addresses, pass boot_params in %rsi, and jump to e_entry in long mode with
-// paging on.  The kernel's own startup_64 builds its page tables from there,
-// and the symbols map exactly because the running image *is* the vmlinux.
+// The bzImage path costs a decompression step and, more importantly, the
+// decompressor changes CR3/EFER under the firmware's page tables; under VMX
+// that path is not the one the local rigs proved (they booted a raw
+// vmlinux image).  A raw vmlinux has neither problem: load the PT_LOAD
+// segments at their physical addresses, pass boot_params in %rsi, and jump to
+// e_entry in long mode with paging on.  The kernel's own startup_64 builds its
+// page tables from there, and the symbols map exactly because the running
+// image *is* the vmlinux.
 //
+STATIC UINT64  FindRsdp (VOID);
+STATIC UINTN   BuildE820 (IN UINT8  *BootParams);
+
 STATIC
 BOOLEAN
 BootVmlinux (
@@ -389,7 +394,15 @@ BootVmlinux (
   UINTN       i;
   UINT8      *BootParams;
   EFI_PHYSICAL_ADDRESS  BootParamsPhys = 0x10000;
+  EFI_PHYSICAL_ADDRESS  CmdLinePhys    = 0x20000;
   EFI_PHYSICAL_ADDRESS  StackPhys      = 0x30000;
+  EFI_PHYSICAL_ADDRESS  Addr;
+  EFI_STATUS            Status;
+  UINT64                Rsdp;
+  UINTN                 CmdLen;
+  UINTN                 Len;
+  UINTN                 d;
+
   Entry     = *(UINT64 *)(Image + 0x18);           // e_entry
   PhOff     = *(UINT64 *)(Image + 0x20);           // e_phoff
   PhEntSize = *(UINT16 *)(Image + 0x36);           // e_phentsize
@@ -422,20 +435,63 @@ BootVmlinux (
     }
   }
   //
-  // boot_params: cmdline and the standard header fields.  No initrd here.
+  // The low pages are reserved before ExitBootServices so the guest cannot
+  // reuse them for its own boot_params/cmdline/stack.
+  //
+  for (i = 0; i < 3; i++) {
+    Addr = (i == 0) ? BootParamsPhys : ((i == 1) ? CmdLinePhys : StackPhys);
+    Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, 1, &Addr);
+    if (EFI_ERROR (Status)) {
+      Serial ("[SELFTEST] vmlinux: low page allocation failed at ");
+      SerialHex ((UINT64)Addr);
+      Serial ("\r\n");
+      return FALSE;
+    }
+  }
+  //
+  // boot_params: cmdline, initrd, e820, ACPI RSDP.  The kernel is entered at
+  // its ELF entry with paging on, so this is the only description it gets.
   //
   BootParams = (UINT8 *)(UINTN)BootParamsPhys;
   ZeroMem (BootParams, 4096);
-  {
-    UINTN  CmdLen = AsciiStrLen (mCmdLine) + 1;
-    if (CmdLen > 2048) {
-      CmdLen = 2048;
-    }
-    CopyMem ((VOID *)(UINTN)0x20000, mCmdLine, CmdLen);
+  //
+  // A raw vmlinux has no setup header; the kernel still reads the standard
+  // boot_params header fields, so provide the ones a boot loader would.
+  //
+  *(UINT16 *)(BootParams + BP_BOOT_FLAG)   = 0xAA55;
+  *(UINT32 *)(BootParams + BP_HEADER)      = 0x53726448;   // "HdrS"
+  *(UINT16 *)(BootParams + 0x206)          = 0x020F;
+  *(UINT8  *)(BootParams + BP_SETUP_SECTS) = 0;
+  ZeroMem ((VOID *)(UINTN)CmdLinePhys, 4096);
+  CmdLen = AsciiStrLen (mCmdLine) + 1;
+  if (CmdLen > 1024) {
+    CmdLen = 1024;
   }
-  *(UINT32 *)(BootParams + BP_CMD_LINE_PTR) = 0x20000;
-  *(UINT32 *)(BootParams + BP_CODE32_START) = (UINT32)(Entry - 0xFFFFFFFF80000000ULL);
-  Serial ("[SELFTEST] vmlinux: jumping to the kernel entry (paging on)\r\n");
+  CopyMem ((VOID *)(UINTN)CmdLinePhys, mCmdLine, CmdLen);
+  Rsdp = FindRsdp ();
+  if (Rsdp != 0) {
+    *(UINT64 *)(BootParams + 0x70) = Rsdp;
+    Len = AsciiStrLen ((CHAR8 *)(UINTN)CmdLinePhys);
+    AsciiStrCpyS ((CHAR8 *)(UINTN)CmdLinePhys + Len, 1024 - Len, " acpi_rsdp=0x");
+    Len += 12;
+    for (d = 0; d < 16; d++) {
+      UINTN  Nib = (UINTN)((Rsdp >> (60 - 4 * d)) & 0xF);
+      ((CHAR8 *)(UINTN)CmdLinePhys)[Len + d] =
+        (CHAR8)(Nib < 10 ? ('0' + Nib) : ('a' + Nib - 10));
+    }
+    ((CHAR8 *)(UINTN)CmdLinePhys)[Len + 16] = 0;
+    Serial ("[SELFTEST] acpi rsdp -> ");
+    SerialHex (Rsdp);
+    Serial ("\r\n");
+  } else {
+    Serial ("[SELFTEST] acpi rsdp not found - the kernel will run without ACPI\r\n");
+  }
+  *(UINT32 *)(BootParams + BP_CMD_LINE_PTR)  = (UINT32)CmdLinePhys;
+  *(UINT32 *)(BootParams + BP_CODE32_START)  = (UINT32)(Entry - 0xFFFFFFFF80000000ULL);
+  *(UINT32 *)(BootParams + BP_RAMDISK_IMAGE) = (UINT32)(UINTN)mInitrd;
+  *(UINT32 *)(BootParams + BP_RAMDISK_SIZE)  = (UINT32)mInitrdSize;
+  BuildE820 (BootParams);
+  Serial ("[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)\r\n");
   AsmJumpKernel64 ((UINT32)(Entry - 0xFFFFFFFF80000000ULL),
                    (UINT32)BootParamsPhys,
                    (UINT32)(StackPhys + 0x1000 - 16));
@@ -898,6 +954,19 @@ BootKernelNow (
   if (IsBzImage (mKernel, (UINT32)mKernelSize) &&
       !((mKernel[0] == 'M') && (mKernel[1] == 'Z'))) {
     if (BootBzImage (mKernel, (UINT32)mKernelSize)) {
+      return;
+    }
+  }
+
+  //
+  // The CI guest image is a raw vmlinux (ELF64): load its PT_LOAD segments and
+  // enter the kernel's own startup_64 with paging on.  That is the path the
+  // local rigs proved and it does not go through the bzImage decompressor,
+  // whose CR3/EFER changes triple-fault under this VMX guest model.
+  //
+  if (IsElf64 (mKernel, (UINT32)mKernelSize)) {
+    Serial ("[SELFTEST] payload is an ELF64 vmlinux\r\n");
+    if (BootVmlinux (mKernel, (UINT32)mKernelSize)) {
       return;
     }
   }
