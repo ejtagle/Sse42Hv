@@ -65,6 +65,22 @@ def build_bochsrc(args) -> str:
         "vga: extension=vbe",
         "fw_cfg: enabled=0",
         "port_e9_hack: enabled=1",
+    ]
+    #
+    # The PCI line is opt-in and verbatim, because the interesting PCI
+    # configurations are a small matrix and each one is evidence:
+    #
+    #   --pci "pci: enabled=1, chipset=i440fx"                  ISA VGA, boots
+    #   --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga"    triple faults
+    #
+    # See hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md: a PCI VGA device is
+    # what makes DUET's BiosVideoThunkDxe bind and call INT 10h into the VGA
+    # option ROM, and that thunk's return path is what faults.  The default
+    # (no line) is the release gate's configuration and is unchanged.
+    #
+    if args.pci:
+        lines.append(args.pci)
+    lines += [
         "ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14",
         "ata1: enabled=1, ioaddr1=0x170, ioaddr2=0x370, irq=15",
     ]
@@ -127,6 +143,13 @@ def main(argv=None) -> int:
                              "which is where a SeaBIOS image must be mapped "
                              "(256 KiB -> 0xfffc0000, 512 KiB -> 0xfff80000)")
     parser.add_argument("--vgarom", required=True, help="VGABIOS image")
+    parser.add_argument("--pci", default="",
+                        help="verbatim bochsrc PCI line, e.g. "
+                             "'pci: enabled=1, chipset=i440fx' (ISA VGA) or "
+                             "'pci: enabled=1, chipset=i440fx, slot1=pcivga' "
+                             "(the BIOS/VGA topology that triple faults, see "
+                             "hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md).  "
+                             "Default: no line, the release gate's config.")
     parser.add_argument("--image", required=True, help="the .img to boot (never modified)")
     parser.add_argument("--mode", choices=("usb", "ata"), default="usb")
     parser.add_argument("--usb-hc", choices=("ohci", "uhci", "ehci"), default="ohci")

@@ -1220,27 +1220,49 @@ authoritative list of what is and is not verified.
 
   | configuration | result |
   |---|---|
-  | `pci: enabled=1, chipset=i440fx, slot1=pcivga` | DUET reaches `WELCOME TO EFI WORLD!`, loads its DXE drivers, then takes a **triple fault** at BDS: `exception(): 3rd (13) exception with no resolution`, CPU in 16-bit protected-mode code (CS base `0x8b000`, RIP `0x93`) executing `jmpf 0x0038:0x0008b09b`, Bochs resets and the loop repeats every ~25 G instructions |
-  | `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA) | boots to the menu in **~98 s**, driver KAT passes, `splash begin mode=1024x768x32 vbe=0x144 base=0xE0000000`, and the LFB is a real registered region, so `BX_VGA_RGB` returns pixels |
+  | `pci: enabled=1, chipset=i440fx, slot1=pcivga` | DUET reaches `WELCOME TO EFI WORLD!`, loads its DXE drivers, then takes a **triple fault** at BDS: `exception(): 3rd (13) exception with no resolution`, CPU in 16-bit compatibility mode (CS base `0x8b000`, RIP `0x93`) executing `jmpf 0x0038:0x0008b09b`, Bochs resets and the loop repeats every ~12.7 G instructions |
+  | same, with `VGABIOS-lgpl-latest-debug.bin` (a different VGA ROM build) | the same triple fault, 8 resets - so it is not one ROM image |
+  | `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA) | boots to the menu in **22.7 s** (measured with the shipped image), driver KAT passes, `splash begin mode=1024x768x32 vbe=0x144 base=0xE0000000`, and the LFB is a real registered region, so `BX_VGA_RGB` returns pixels |
   | `pci: disabled` | boots to the menu too, but no PIIX3/ACPI: `s3=refused acpi_rev=0`, and the VBE LFB is not mapped (measured earlier: 3 MiB of `0xFF`), which is why the earlier captures needed a test-only RAM copy |
 
   So the "DUET does not work with PCI" story is not a DUET limitation - the
   board itself ran DUET with PCI enabled to `WELCOME TO EFI WORLD!`
-  (`README.md` §8) - and it is not PCI either: it is the **PCI VGA option
-  ROM** path in this Bochs build that faults.  The rig therefore boots with
-  the PCI chipset present and the VGA left as Bochs's ISA adapter, and the
-  captures in `docs/screenshots/` come from the real `BX_VGA_RGB` framebuffer
-  (no RAM-copy hack), at `0xE0000000`.
+  (`README.md` §8) - and it is not PCI either (row 3 boots).  The fault is in
+  **DUET's own 16-bit thunk return path**, and it is a *PCI VGA device* that
+  reaches it: `DuetPkg/BiosVideoThunkDxe` binds only to a PCI VGA handle, so a
+  machine whose VGA is on the ISA adapter never runs it, and a machine with a
+  PCI VGA runs it at BDS `ConnectAll`.  DUET has no CSM `LegacyBiosDxe` and
+  `PciBusNoEnumerationDxe` only loads *EFI* images from option ROMs, so the ROM
+  is not "executed as an option ROM": its `INT 10h` handler is called through
+  `AsmThunk16`, the handler returns, and the thunk's epilogue `jmp
+  0x0038:<linear>` (reload `CS` to re-enter 64-bit mode) is where the #GP
+  happens.  The evidence, the mechanism (an uninitialised `EFLAGS` word at the
+  top of the real-mode buffer, `TF=1`, and the thunk's dummy real-mode IDT still
+  loaded in the long-mode window), the experiment matrix and the proposed
+  one-hunk fix are in
+  [`../hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](../hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md).
+  It is **DUET's defect, not Bochs's**: Bochs behaves architecturally (a far
+  jump from compatibility mode to a 64-bit `CS` is allowed; an invalid
+  long-mode IDT gate is a #GP) and the uninitialised word is in DUET's buffer.
+
+  The rig therefore boots with the PCI chipset present and the VGA left as
+  Bochs's ISA adapter, and the captures in `docs/screenshots/` come from the
+  real `BX_VGA_RGB` framebuffer (no RAM-copy hack), at `0xE0000000`.  The
+  release-gate probes are unchanged (`probe_bootusb.py` still emits no `pci:`
+  line by default); `probe_bootusb.py --pci "<line>"` now reproduces either
+  shape with the shipped bytes.
 
   **This is a test gap, and it is named as one:** the target board's graphics
   device is a PCI device (Intel G41 IGD), and the only configuration that
   reproduces a PCI VGA here - `slot1=pcivga` - is the one that triple-faults
   before the menu.  A defect that only appears when the VGA is enumerated on
-  PCI (option-ROM init, BAR assignment, VGA legacy decode behind a PCI
-  bridge) would not be caught by any job in this repository.  Whether the
-  fault lives in Bochs's PCI VGA ROM mapping or in DUET's 16-bit BIOS thunk
-  was not separated; the recorded evidence is the reproducible fault, its
-  instruction, and the configuration that avoids it.
+  PCI would not be caught by any job in this repository, and the shipped image
+  still contains it: a board whose VGA BIOS returns to the thunk with the same
+  `EFLAGS` history would reset at BDS.  What the board actually does is the
+  open question in `README.md` §8; the single observation that discriminates
+  this from the USB/EHCI theory is a COM1 capture across BDS (the DUET debug
+  stream restarting, i.e. a reset, versus stopping, i.e. a hang).
+
 
 ## Limits and maintenance
 

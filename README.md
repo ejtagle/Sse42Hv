@@ -683,9 +683,20 @@ never treated as a compile-time constant (`EmulatorKAT.c`).
   reset in under a second; an instrumented loader printed
   `Clover revision: 5176` but never reached `LoadDrivers`, and no
   `\EFI\CLOVER\misc` log was produced.  **Plain DUET**, before the CSM work,
-  reached `WELCOME TO EFI WORLD!` in text mode and then went black because
-  DUET's own EHCI stack could not see the USB stick - that is the **high-water
-  mark**: the board's boot chain reaches DUET's DXE console, not an OS.  Also
+  reached `WELCOME TO EFI WORLD!` in text mode and then went black - that is the
+  **high-water mark**: the board's boot chain reaches DUET's DXE console, not an
+  OS.  The black screen was attributed to DUET's own EHCI stack not seeing the
+  USB stick, but that attribution was **never proven**.  It now has a better
+  candidate: on this board the graphics device is a **PCI** VGA (Intel G41 IGD),
+  and a PCI VGA makes DUET's `BiosVideoThunkDxe` bind and call `INT 10h` through
+  its 16-bit thunk at BDS, where the thunk's return path triple-faults (measured
+  with two different VGA ROM builds: `hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`).
+  A triple fault at BDS happens *after* `WELCOME TO EFI WORLD!` and looks exactly
+  like this black screen.  The single observation that would tell the two apart
+  is a **COM1 capture across BDS**: the shipped DUET prints its debug stream to
+  COM1, so a reset shows `Enter DUET Loader...`/`WELCOME TO EFI WORLD!` again
+  (the stream restarts) while the USB/EHCI hypothesis leaves the stream stopped
+  at the last `InstallProtocolInterface`.  No such capture exists.  Also
   run on the board: the `bigstub450k` image (printed `load=12345678 E820=0Be
   A20=K`, proving the BIOS's USB-HDD INT 13h path works) and the boot7 trace
   images (full trace plus Clover's banner).  The prebuilt **old-Clover r4428
