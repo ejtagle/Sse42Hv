@@ -529,7 +529,16 @@ CI (`docs/CI.md`) runs three gates on every push: repository invariants, the
 five-profile build, and an emulated OVMF/Bochs boot of the driver.  Those are
 *emulated* results of the same kind as the table below, not board validation.
 At the time of writing all three gates are green in real runs on the merge
-tip (the run IDs are in [`docs/CI.md`](docs/CI.md)).  The `rig` gate could not
+tip (the run IDs are in [`docs/CI.md`](docs/CI.md)).
+
+A fourth, **manual/nightly** arm (`winpe.yml`, `docs/CI.md`) is not on the
+push path: it installs the Windows ADK on a `windows-2025` runner, builds a
+WinPE image there with `copype`, boots it in Bochs, and deletes the image
+before the job ends - it is never committed, cached or uploaded.  It
+asserts the driver path, the Windows Boot Manager being started from the
+emulated disk, and (budget permitting) the Windows loader and the WinPE
+console.  It changes no row below: it is emulated evidence of the same
+kind, and the board remains unvalidated for all of it.  The `rig` gate could not
 run on `windows-2022` (its 32-bit `GenFfs` built by VS2022 14.44 crashes even
 though the project pins VS2019 14.29), so it moved to `ubuntu-latest`, where
 Bochs builds with `configure && make` and the firmware with EDK II's CLANGPDB
