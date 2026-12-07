@@ -406,18 +406,54 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
+          # Diagnostics that survive the log: a failed ADK setup writes its
+          # reason to %TEMP%\adk\*.log, and GitHub only records the annotation
+          # below in a readable place, so publish the tail as ::error::.
+          function Show-AdkFailure([string]$what) {
+            $dir = Join-Path $env:TEMP 'adk'
+            if (Test-Path $dir) {
+              $log = Get-ChildItem $dir -Filter '*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+              if ($log) {
+                Write-Output "--- $what: $($log.Name) (tail) ---"
+                Get-Content $log.FullName -Tail 30 | ForEach-Object { Write-Output $_ }
+                $tail = (Get-Content $log.FullName | Select-String -Pattern 'e000:|ERROR' | Select-Object -Last 3 | ForEach-Object { $_.Line }) -join ' / '
+                Write-Output "::error title=$what::$tail"
+              }
+            }
+          }
+
+          function Invoke-AdkSetup([string]$exe, [string[]]$arguments, [string]$what) {
+            $p = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+            Write-Output "$what exit=$($p.ExitCode) args=$($arguments -join ' ')"
+            if ($p.ExitCode -notin 0,3010) { return $false }
+            return $true
+          }
+
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          $common = @('/quiet','/norestart','/ceip','off','/features')
-          $p = Start-Process -FilePath 'adk-installers\adksetup.exe' `
-                -ArgumentList ($common + @('OptionId.DeploymentTools','OptionId.WindowsPreinstallationEnvironment')) `
-                -Wait -PassThru
-          Write-Output "adksetup exit=$($p.ExitCode)"
-          if ($p.ExitCode -notin 0,3010) { throw "adksetup failed: $($p.ExitCode)" }
-          $p = Start-Process -FilePath 'adk-installers\adkwinpesetup.exe' `
-                -ArgumentList ($common + @('OptionId.WindowsPreinstallationEnvironment')) `
-                -Wait -PassThru
-          Write-Output "adkwinpesetup exit=$($p.ExitCode)"
-          if ($p.ExitCode -notin 0,3010) { throw "adkwinpesetup failed: $($p.ExitCode)" }
+
+          # The base ADK has no WinPE option - OptionId.WindowsPreinstallationEnvironment
+          # is in the *add-on* installer.  Measured: passing it to adksetup.exe
+          # makes setup exit 1001 (0x3E9) with "The following features
+          # specified by the /features switch are not available", in about five
+          # seconds.  The base needs exactly one feature; the add-on supplies
+          # the WinPE media.
+          $base = @('/quiet','/norestart','/features','OptionId.DeploymentTools')
+          if (-not (Invoke-AdkSetup 'adk-installers\adksetup.exe' $base 'adksetup')) {
+            Show-AdkFailure 'adk-base-install'
+            throw "adksetup failed"
+          }
+
+          $addon = @('/quiet','/norestart','/features','OptionId.WindowsPreinstallationEnvironment')
+          if (-not (Invoke-AdkSetup 'adk-installers\adkwinpesetup.exe' $addon 'adkwinpesetup')) {
+            # Fallback: the add-on carries only the WinPE option, so installing
+            # "all of it" is the same thing.  Recorded, not silent.
+            Write-Output "retrying the WinPE add-on without /features (the add-on has one option)"
+            if (-not (Invoke-AdkSetup 'adk-installers\adkwinpesetup.exe' @('/quiet','/norestart') 'adkwinpesetup-retry')) {
+              Show-AdkFailure 'adk-winpe-install'
+              throw "adkwinpesetup failed"
+            }
+          }
           $sw.Stop()
           Write-Output ("install wall: {0:N1} s" -f $sw.Elapsed.TotalSeconds)
 
@@ -440,6 +476,7 @@ jobs:
           "adk_installed_total_mb=$([math]::Round($total/1MB))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           "adk_install_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
           Write-Output ("ADK root: {0}  total {1:N0} MB" -f $adkRoot, ($total/1MB))
+          Write-Output "::notice title=adk-install::installed_mb=$([math]::Round($total/1MB)) wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1)) version=$ver"
 
       - name: copype a WinPE image
         shell: pwsh
@@ -456,9 +493,14 @@ jobs:
           $env:OSCDImgRoot = Join-Path $adkRoot 'Deployment Tools\amd64\Oscdimg'
           $env:DISMRoot   = Join-Path $env:SystemRoot 'System32'
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          & (Join-Path $env:WinPERoot 'copype.cmd') amd64 $media
-          if ($LASTEXITCODE -ne 0) { throw "copype failed: $LASTEXITCODE" }
+          $copypeOut = & (Join-Path $env:WinPERoot 'copype.cmd') amd64 $media 2>&1 | ForEach-Object { "$_" }
+          $rc = $LASTEXITCODE
+          $copypeOut | ForEach-Object { Write-Output $_ }
           $sw.Stop()
+          if ($rc -ne 0) {
+            Write-Output "::error title=copype::copype failed rc=$rc: $(($copypeOut | Select-Object -Last 3) -join ' / ')"
+            throw "copype failed: $rc"
+          }
           $wim = Join-Path $media 'media\sources\boot.wim'
           if (-not (Test-Path $wim)) { throw "copype produced no $wim" }
           $size = (Get-ChildItem (Join-Path $media 'media') -Recurse -File | Measure-Object Length -Sum).Sum
