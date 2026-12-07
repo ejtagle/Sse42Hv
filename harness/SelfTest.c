@@ -884,11 +884,16 @@ BootKernelNow (
   Serial ("[SELFTEST] ReadyToBoot: booting the injected kernel\r\n");
 
   //
-  // A raw bzImage goes through the 32-bit boot protocol; a PE/UKI image needs
-  // the EFI stub.  The boot protocol path controls the load address, which is
-  // what the EFI stub got wrong here.
+  // The CI guest kernel is a bzImage built with CONFIG_EFI_STUB, i.e. a
+  // PE/COFF image whose "MZ" header makes it loadable by the firmware.  Load
+  // it through the EFI stub (the path the local Lifeboat rigs proved): the
+  // stub owns the image allocation, publishes the initrd through the
+  // LINUX_EFI_INITRD_MEDIA_GUID LoadFile2 protocol and hands ACPI over
+  // natively.  The 32/64-bit boot protocol's boot_params/e820/low-page path
+  // is only used for a bzImage that is not an EFI-stub PE.
   //
-  if (IsBzImage (mKernel, (UINT32)mKernelSize)) {
+  if (IsBzImage (mKernel, (UINT32)mKernelSize) &&
+      !((mKernel[0] == 'M') && (mKernel[1] == 'Z'))) {
     if (BootBzImage (mKernel, (UINT32)mKernelSize)) {
       return;
     }

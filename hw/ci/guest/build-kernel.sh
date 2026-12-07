@@ -87,6 +87,12 @@ fixes = [
     ("arch/x86/boot/Makefile",
      r"(?m)^KBUILD_CFLAGS\s*:=\s*\$\(REALMODE_CFLAGS\)\s*-D_SETUP\s*$",
      "KBUILD_CFLAGS := $(REALMODE_CFLAGS) -D_SETUP -std=gnu11"),
+    # The EFI libstub (used by the CONFIG_EFI_STUB kernel) rebuilds
+    # KBUILD_CFLAGS from cflags-y the same way; tpm.o then hits the same C23
+    # bool/keyword problem.
+    ("drivers/firmware/efi/libstub/Makefile",
+     r"(?m)^cflags-y\s*:=\s*\$\(KBUILD_CFLAGS\)\s*$",
+     "cflags-y := $(KBUILD_CFLAGS)\ncflags-y += -std=gnu11"),
 ]
 for name, pattern, replacement in fixes:
     path = pathlib.Path(name)
@@ -130,7 +136,13 @@ require_set CONFIG_DEVTMPFS
 require_set CONFIG_BINFMT_ELF
 require_unset CONFIG_MODULES
 require_unset CONFIG_RANDOMIZE_BASE
-echo "merged config: SMP, X2APIC, ACPI S3, initrd, no modules, no KASLR"
+if ! grep -q '^CONFIG_PHYSICAL_START=0x10000000$' .config; then
+    echo "CONFIG_PHYSICAL_START did not take effect (0x10000000 requested);" >&2
+    echo "it needs CONFIG_EXPERT=y or olddefconfig resets it to 0x1000000," >&2
+    echo "which OVMF owns - the decompressor would overwrite firmware memory." >&2
+    exit 1
+fi
+echo "merged config: SMP, X2APIC, ACPI S3, initrd, no modules, no KASLR, kernel at 256 MiB"
 
 echo "=== building bzImage (-j$JOBS) ==="
 make -j"$JOBS" ARCH=x86_64 bzImage

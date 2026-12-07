@@ -519,6 +519,8 @@ jobs:
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900)"
             if [ -n "$gate" ]; then echo "::notice title=DRIVER GATE::$gate"; fi
+            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500)"
+            if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
@@ -625,6 +627,8 @@ jobs:
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900)"
             if [ -n "$gate" ]; then echo "::notice title=DRIVER GATE::$gate"; fi
+            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500)"
+            if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
@@ -728,6 +732,8 @@ jobs:
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900)"
             if [ -n "$gate" ]; then echo "::notice title=DRIVER GATE::$gate"; fi
+            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500)"
+            if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
@@ -834,6 +840,8 @@ jobs:
           if [ -f rig/com2.out ]; then
             gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900)"
             if [ -n "$gate" ]; then echo "::notice title=DRIVER GATE::$gate"; fi
+            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500)"
+            if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
