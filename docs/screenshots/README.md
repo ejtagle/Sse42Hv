@@ -25,6 +25,7 @@ Three rules apply to this directory:
 | [`banner-splash-1024x768x32.png`](banner-splash-1024x768x32.png) | 103,867 | 1024x768 | `15B2B7611B6E3C53F4F652FC562A8238BCD55443F910BF89387DB686EDF8BD45` |
 | [`banner-support-1024x768x32.png`](banner-support-1024x768x32.png) | 26,466 | 1024x768 | `C755D727708AFE2D03051742351BB09E0BD493BF70CB0B276DF2373784EAC2A2` |
 | [`banner-splash-800x600x32.png`](banner-splash-800x600x32.png) | 70,199 | 800x600 | `B410D53646C1DD6735FCF06EDDA739D53156F697120477AE5020EEF4DD214605` |
+| [`banner-text-fallback.txt`](banner-text-fallback.txt) | text | 80x25 | the no-VBE COM1 marker and menu state |
 
 Neither image contains WinPE media, a `.wim`, a disk image or any other
 Microsoft payload: both are framebuffer dumps, and nothing in them can be turned
@@ -287,4 +288,4 @@ writes `s` to the `BX_KEYINJECT` file as soon as `entries=` appears.  The raw
 **Text-mode fallback.**  With `vga: extension=none` (no VBE) and no GOP, the same
 menu runs in 80x25, logs `splash skipped - no GOP/VBE graphics mode`, and `S`
 shows the same support text as a paginated text page; the `BX_VGA_DUMP`
-snapshot is the evidence (see `banner-text-fallback.txt`).
+marker is the evidence (see `banner-text-fallback.txt`).

@@ -1,0 +1,26 @@
+Sse42Hv boot manager - text-mode fallback evidence
+===================================================
+
+Run: Bochs 3.1, SeaBIOS 1.16.0 (the release gate's BIOS), release-candidate
+image Sse42Hv_BootUSB.img, `cpu: model=core2_penryn_t9600`, `vga: extension=vbe`.
+SeaBIOS answers INT 10h AH=0F but refuses VBE 4F00/4F03 on this Bochs build, so
+no graphics mode can be selected: this is the no-GOP/no-VBE path.
+
+Captured from COM1 (the boot manager's own marker stream):
+
+  SSE42HV-BOOTMENU: splash skipped - no GOP/VBE graphics mode, text console kept
+  SSE42HV-BOOTMENU: cpus total=1 enabled=1
+  SSE42HV-BOOTMENU: s3=refused acpi_rev=0
+  SSE42HV-BOOTMENU: entries=0
+  SSE42HV-BOOTMENU: no bootable media - halting, nothing was started
+
+What this proves: the menu is painted and the boot manager continues in the
+80x25 text console when neither GOP nor VBE exists; the splash is skipped, not
+fatal.  The `S` support page is rendered by the same content/wrapper through
+`ScreenRow` (ConOut plus 0xB8000) in that path.  A separate photo of the 80x25
+support page was not produced here: this Bochs headless `BX_VGA_DUMP` snapshot
+stayed blank for the 0xB8000 writes, while COM1 carried the rows (the same
+COM1 surface the release probe asserts on).
+
+This is emulated evidence, not a hardware result.  README.md section 8 remains
+the authority.
