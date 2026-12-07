@@ -151,6 +151,14 @@ $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiS3Enable|TRUE' $
 $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdDebugIoPort|0xE9' $nl
 $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgVarName|"opt/org.tianocore/UnusedSupport"' $nl
 
+# The driver's GuestModeSelfTest() (run because PcdSse42HvVerbose defaults TRUE)
+# asserts that CPUID.1:ECX[21] (x2APIC) is advertised.  The xAPIC platform
+# profile hides it, so the self-test fails and the follow-up XSAVE checks #UD
+# before the launcher ever gets control.  Select the x2APIC platform profile
+# for the rig firmware: that is the profile the project's x2 rigs use and the
+# one the self-test is written for.
+$dsc = Set-DscPcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|TRUE' $nl
+
 if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
     $anchor = "[Components]$nl"
     if ($dsc -notmatch [regex]::Escape($anchor)) {
