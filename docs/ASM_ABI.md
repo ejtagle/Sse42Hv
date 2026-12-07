@@ -96,7 +96,14 @@ used, and fails when:
   code, or `VmxAsm_sysv.S` uses `%r8/%r9`, the MS arg-3/arg-4 registers;
 * an exported function whose first argument is known reads the wrong ABI's
   arg-1 register (`AsmVmfunc` is the case that found L-7: `%ecx` in the MS
-  twin, `%edi` in the SysV twin).
+  twin, `%edi` in the SysV twin);
+* a `.S` file contains an absolute symbol operand (`$ASM_PFX(name)`), which the
+  ELF/PIE link rejects or relocates as a text relocation - use a RIP-relative
+  `leaq ASM_PFX(name)(%rip)` instead;
+* a C function called from a `.S` file does not have the ABI the assembly
+  assumes: every `call ASM_PFX(Name)` in `VmxExitAsm.S` must resolve to an
+  EFIAPI declaration/definition, while `VmxLaunchGuestForCpu` (called from the
+  ABI twins) must deliberately not be EFIAPI.
 
 It is a heuristic, not a proof: scratch-register use is legal and ignored,
 and a wrong register in a function outside the table would not be caught.
@@ -109,5 +116,8 @@ the cheap tripwire.
   both twins is byte-identical to the pre-change files; only the guard macro
   changed.  The five profiles still compile warning-free (see `docs/CI.md`).
 * **Linux / GCC (GCCNOLTO)**: the SysV twin is selected, `EFIAPI` is
-  `ms_abi` as asserted by the toolchain definition, and the CI rig build is
-  the compile proof.
+  `ms_abi` as asserted by the toolchain definition.  The GCC OVMF build
+  compiled and linked the driver (`Sse42HvDxe.efi`) in CI, which is the GCC
+  compile proof; the boot firmware is CLANGPDB for an unrelated OVMF
+  PEI/SEC issue (see `docs/CI.md`), and its `#UD` in the guest self-test is
+  not an ABI-selection failure - the selected image is the MS twin.

@@ -498,14 +498,17 @@ CI (`docs/CI.md`) runs three gates on every push: repository invariants, the
 five-profile build, and an emulated OVMF/Bochs boot of the driver.  Those are
 *emulated* results of the same kind as the table below, not board validation.
 At the time of writing `verify` and `build` are green in real runs on the
-previous tip.  The `rig` gate could not run on `windows-2022`: its 32-bit
+current tip.  The `rig` gate could not run on `windows-2022`: its 32-bit
 `GenFfs` built by VS2022 14.44 crashes even though the project pins VS2019
-14.29, so the job has been moved to `ubuntu-latest`, where Bochs builds with
-`configure && make` and OVMF with EDK II's native GCC toolchain.  **No CI boot
-result is claimed yet** - the moved job has not been observed green, and
-[`docs/CI.md`](docs/CI.md) records exactly that.  The CI rig does not test S3,
-a real OS or any hardware, and it does not change any row in this section; see
-[`docs/CI.md`](docs/CI.md) before reading a green check as a hardware result.
+14.29, so the job moved to `ubuntu-latest`, where Bochs builds with
+`configure && make` and the firmware with EDK II's CLANGPDB toolchain.  That
+moved job has now run: Bochs and OVMF build, the driver's KAT reports
+**171/0**, the deferred VMLAUNCH succeeds and the guest self-tests execute,
+but the rig assertion still fails at the guest CPUID/XSAVE contract check and
+a `#UD` in `Sse42HvDxe`; **no CI boot result is claimed**.  The CI rig does not
+test S3, a real OS or any hardware, and it does not change any row in this
+section; see [`docs/CI.md`](docs/CI.md) before reading a green check as a
+hardware result.
 
 ### Verified
 

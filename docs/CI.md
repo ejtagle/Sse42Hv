@@ -13,15 +13,16 @@ The short version:
 > compiles, and the driver boots in the emulator.  It does not mean the
 > driver works on the board, that S3 works, or that any OS boots.**
 
-## Current status (2026-12-06)
+## Current status (2026-12-07)
 
-These are real runs on the hosted runners, not a design description:
+These are real runs on the hosted runners, not a design description.  The tip
+is **`677af95`** (PR #1, `ci/workflows`).
 
 | gate | runner | status | evidence |
 |---|---|---|---|
-| `verify` | `ubuntu-latest` | **green on the tip before this change; this change has not run in CI yet** | patch series, manifest, SPDX, KAT registration and whitespace passed in ~15 s on `d1c3fc8`; the ASM ABI audit is new in this change |
-| `build` | `windows-2022` | **green on the tip before this change; this change has not run in CI yet** | all five profiles compiled warning-free on `d1c3fc8`; the ABI header/guard change compiles in the same CLANGPDB build locally (593,472-byte `Sse42HvDxe.efi`, `VmxAsm_ms.obj` only) |
-| `rig` | `ubuntu-latest` | **moved to Linux; no run of the moved job has been observed** | Bochs now builds with `configure && make`; OVMF with EDK II's native GCC toolchain; see below |
+| `verify` | `ubuntu-latest` | **green** | run 47737785428: the five Bochs patches apply to the pinned baseline, the ASM ABI audit passes, manifest/KAT registration/SPDX/whitespace pass (~20 s) |
+| `build` | `windows-2022` | **green** | run 47737785410: all five profiles compile warning-free after the ABI changes |
+| `rig` | `ubuntu-latest` | **red - and now past the infrastructure failures, in the driver's guest self-test** | run 47737785462: Bochs builds and the POSIX channel smoke test passes; OVMF (CLANGPDB) builds and boots; the driver runs KAT **171/0**, reaches the deferred VMLAUNCH, and the guest workload runs.  The assertion then fails because the guest self-test reports `guest CPUID FAIL` / `guest XSAVE/topology contract FAIL`, and a `#UD` (vector 6) is taken at RIP `0x3ECA35A6` in `Sse42HvDxe` after the guest tests.  Details below. |
 
 ### Why `rig` moved off Windows
 
@@ -39,20 +40,46 @@ to `ubuntu-latest`, where:
 
 * Bochs builds from the pinned baseline with `configure && make` and the five
   harness patches (the only Win32-bound patch, the remote debugger channel,
-  was made portable - see `hw/bochs/README.md` section 3);
-* OVMF builds with EDK II's **native GCC toolchain** (`GCCNOLTO` in the pinned
-  tree: the GCC 5+ no-LTO definition, since this driver builds with
-  `-fno-lto`), so `GenFfs` is a 64-bit native binary and the whole
-  VS2022/32-bit failure class disappears;
+  was made portable - see `hw/bochs/README.md` section 3).  The POSIX socket
+  protocol is exercised on every run by
+  `.github/scripts/dbg-channel-smoke.py`;
+* EDK II BaseTools are built natively, so `GenFfs` is a 64-bit host tool and
+  the whole VS2022/32-bit failure class disappears;
 * the boot is the same headless `bochs -q`.
+
+The firmware toolchain is **CLANGPDB**, not the GCC family.  The GCC
+(`GCCNOLTO`) OVMF build was tried first and it *compiles and links* - that
+path proved the driver's System V ABI fixes - but its PEI/SEC exception path
+reset-loops in Bochs (exception 14 at the exception-handler stack, with
+`DT_TEXTREL`/read-only-section relocations in the link log).  CLANGPDB is the
+toolchain every historical rig used and lld-link emits the PE directly.  The
+GCC compile proof is still kept in this history (the GCC OVMF job produced
+`Sse42HvDxe.efi` before the boot attempt).
 
 `build.yml` stays on Windows because that is what produces the shipping
 binaries; `verify.yml` stays on Linux.
 
-**No boot result is claimed until the moved job has actually run.**  When it
-does, this section must record the observed KAT total and the run id.  CI
-still proves things about *emulated* hardware only - a green `rig` check is
-not a board result, an S3 result, or an OS boot result.
+### What the observed `rig` failure is, exactly
+
+Run 47737785462, boot job.  COM2 shows the complete KAT suite - `[KAT] ===
+Summary: 171 passed, 0 failed ===` - the driver banner, `initialising VMX`,
+`launching BSP guest (VMLAUNCH, deferred)`, and the launcher's timer handoff
+(`ReadyToBoot - arming the deferred handoff` then `ReadyToBoot - calling
+ExitBootServices`).  VMLAUNCH succeeds and the guest self-tests run (CRC32B,
+POPCNT, x2APIC MSR, PCMPEQQ, PMULLD, PEXTRD/PINSRD, MOVBE all OK, and the
+hypervisor CPUID leaf is visible), but the locked guest CPUID.1 contract and
+the XSAVE/topology contract fail, and the firmware's exception handler then
+reports `#UD` at RIP `0x3ECA35A6` (image base `0x3EC99000`, `Sse42HvDxe`).
+
+So the remaining blocker is **driver/rig configuration or 64-bit guest-mode
+behaviour**, not the emulator build, the channel, OVMF compilation or the
+handoff: the launcher/ExitBootServices interaction works.  The assertion is
+correct to fail: the workflow requires the guest CPUID vendor leaf and
+`guest workload done`, which did not appear.
+
+**No CI boot result is claimed.**  CI still proves things about *emulated*
+hardware only - a green `rig` check would not be a board result, an S3 result
+or an OS boot result.
 
 ## The three workflows
 
@@ -60,7 +87,7 @@ not a board result, an S3 result, or an OS boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 6-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; the five `.efi` files and their SHA256s are archived | the images are never booted; no PCD combination is exercised |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, GCC) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
 green check cannot be mistaken for a board result.
@@ -162,15 +189,13 @@ Three jobs, each cached by the exact upstream input:
    build OVMF from `OvmfPkg/OvmfPkgX64.dsc` with **`Sse42HvDxe` and a CI-only
    launcher embedded in `[FV.DXEFV]`**.  The launcher source lives in
    `hw/ci/launcher/` and is never part of a shipped image.
-   * The toolchain is `GCCNOLTO`, the pinned edk2's name for the GCC 5+
-     no-LTO definition.  The LTO `GCC` tag is deliberately not used: this
-     driver builds with `-fno-lto`, and `VmxAsmAbi.h` selects the System V
-     assembly variant from `__GNUC__` + no `_WIN32`.
-   * GCC 13 (ubuntu-24.04) raises `-Wmaybe-uninitialized` on upstream OVMF's
-     `X86QemuLoadImageLib.c` (`CommandLine` false positive).  OVMF builds with
-     `-Werror`, so `prepare-ovmf.ps1` appends `-Wno-maybe-uninitialized` to the
-     platform `[BuildOptions]`; that is a compiler-version accommodation,
-     recorded in the script, not a source change in the pinned tree.
+   * The toolchain is `CLANGPDB` (clang + lld-link), the toolchain the
+     project's historical rigs used; lld-link emits the PE image directly.
+     The GCC-family (`GCCNOLTO`) OVMF build compiles and links - and did
+     prove the driver's System V ABI fixes - but its PEI/SEC exception path
+     reset-loops in Bochs, so it is not the boot firmware.  GCC 13's
+     `-Wmaybe-uninitialized` accommodation is still in the script (it was
+     needed to get that compile proof).
    * Why embedded: this Bochs build's OVMF has no working ATA `BlockIo`, so an
      ESP on `ata0` never reaches BDS.  That blocker is documented in
      `hw/docs/project/BOCHS_TEST_RIG.md`.  Embedding the two modules removes
@@ -270,7 +295,8 @@ proves that every test definition is still registered.
 * The OVMF embedding patch is generated by `.github/scripts/prepare-ovmf.ps1`
   and applied to the pinned edk2 tree at run time; nothing is vendored.  The
   same script builds the Windows CLANGPDB firmware (default) and the Linux
-  `GCCNOLTO` firmware (`-Toolchain GCCNOLTO -PythonCommand python3`).
+  CLANGPDB firmware (`-Toolchain CLANGPDB -PythonCommand python3`); the
+  GCCNOLTO option remains for compile-only checks.
 * `assert-rig.ps1` is one cross-platform script, not two copies: it uses only
   .NET file APIs and runs under `pwsh` on the Ubuntu runner as well as under
   Windows PowerShell.
@@ -295,9 +321,10 @@ powershell -File .github/scripts/prepare-ovmf.ps1 -EdkRoot C:\edk2 -RepoRoot . -
 
 ```sh
 # rig firmware (Linux, after: make -C edk2/BaseTools && create edk2/Conf)
+# CLANGPDB is the boot firmware; -Toolchain GCCNOLTO is compile-only
 pwsh -File .github/scripts/prepare-ovmf.ps1 \
     -EdkRoot edk2 -RepoRoot . -OutDir out/ci-rig \
-    -Toolchain GCCNOLTO -PythonCommand python3 -Threads 4
+    -Toolchain CLANGPDB -PythonCommand python3 -Threads 4
 
 # Bochs + the debugger channel (Linux)
 cd Bochs && git -c core.autocrlf=false apply -p1 ../hw/bochs/patches/0001-*.patch
