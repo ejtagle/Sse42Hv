@@ -114,11 +114,11 @@ def build_bochsrc(args):
         # primary master is the boot disk itself.
         'ata1-master: type=disk, mode=flat, path="%s"' % args.payload_image,
         "ata1-slave: type=none",
-        # No USB: the image's USB boot path is the release gate's arm.  This
-        # arm is about the menu -> second disk -> ExitBootServices chain.
-        "usb_ohci: enabled=0",
-        "usb_uhci: enabled=0",
-        "usb_ehci: enabled=0",
+        # No USB lines at all.  This arm boots the image through SeaBIOS as an
+        # ATA disk; the image's USB path is the release gate's arm.  Writing
+        # "usb_ohci: enabled=0" would be fatal on a Bochs built without USB
+        # (the directive does not exist and the bochsrc parser panics), which
+        # is exactly the build the Linux rig uses.
         "boot: disk",
         'com1: enabled=1, mode=file, dev="%s"' % args.com1,
         'com2: enabled=1, mode=file, dev="%s"' % args.com2,
