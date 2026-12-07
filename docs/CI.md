@@ -855,6 +855,32 @@ rig asserts the format, `0 failed`, and `N >= 169`, and prints the measured
 `N`; it never hard-codes 173.  `verify.yml` separately proves that every test
 definition is still registered.
 
+### KAT profile parity: the same test must give the same answer
+
+`rig.yml` used to boot **one** PCD set (the shipping profile).  That is not
+enough: `XSAVE_LEGACY_FDP` once passed in the OVMF prod rig and failed
+(`fdp=0x55667788`, expected `0x155667788`) on the legacy DUET boot-menu arm.
+The failure looked like an XSAVE64 layout defect, but the emulator was correct:
+the test installs a known x87 state with `FXRSTOR64` and reads it back with
+`XSAVE64`, and a firmware timer interrupt delivered in that window saved and
+restored the live FPU with the **32-bit** legacy form, truncating
+`FDP[63:32]`.  The same image failed 2/2 under host load and passed when the
+window moved.  The test now raises TPL to `TPL_HIGH_LEVEL` for its own body
+only (the rest of the battery must stay below it: the RDRAND/RDSEED path calls
+`LocateProtocol`, which is not legal at TPL_HIGH), and it reads the live FPU
+back immediately before the save so a remaining NMI/SMI-class clobber is
+reported as `precondition ... truncated`, never as a layout defect.
+
+The recurrence guard is the `kat-profiles` job in `rig.yml`: the `ovmf` job
+builds one firmware with the shipping PCDs and one with
+`-DSSE42HV_DEBUG_CHECKS=1`, `PcdDebugPropertyMask=0x7`, ERROR|INFO printing and
+ExitStats/HotPathTrace/ExitDiag (`OVMF-ci-diag.fd`); the job boots both with the
+same Bochs binary and launcher workload and runs
+`tools/kat_profile_guard.py` over the two COM2 captures.  The guard fails on
+any difference: a missing label, a PASS in one profile and FAIL in the other,
+different totals, or any failure on either side.  A test whose result depends
+on a build flag is a defect, not a footnote.
+
 ## The Windows guest (`winpe.yml`) - manual and nightly, never on push
 
 `winpe.yml` is the only gate that starts a **Microsoft operating system**.  It

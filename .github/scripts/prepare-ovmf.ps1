@@ -38,13 +38,22 @@ param(
     [Parameter(Mandatory = $true)][string]$RepoRoot,
     [string]$OutDir = "out/ci-rig",
     [string]$PackageName = "Sse42Hv",
-    [ValidateSet("launcher", "linux", "x2")]
+    [ValidateSet("launcher", "linux", "x2", "diag")]
     [string]$Variant = "launcher",
     [string]$Toolchain = "CLANGPDB",
     [string]$PythonCommand = "",
     [int]$Threads = 2,
     [switch]$BuildBaseTools,
     [switch]$SkipSubmodules,
+    #
+    # Build the driver with the DIAGNOSTIC PCD set (PcdDebugPropertyMask=0x7,
+    # ERROR|INFO printing, ExitStats/HotPathTrace/ExitDiag, and
+    # -DSSE42HV_DEBUG_CHECKS=1) while keeping every platform PCD of the
+    # launcher variant.  The kat-profiles CI job builds one firmware with and
+    # one without this switch and fails if the KAT pass/fail sets differ: a
+    # test that changes outcome with a build flag is a defect, not a footnote.
+    #
+    [switch]$DiagProfile,
     # Diagnostic builds only: route the firmware's own DEBUG output (DxeCore's
     # load/dispatch messages, BDS, SMM) to the serial port and raise the print
     # mask to include DEBUG_LOAD/DEBUG_DISPATCH.  The shipped rig variants keep
@@ -110,6 +119,20 @@ switch ($Variant) {
         $Verbose            = $false
         $LoaderInf          = "Sse42Hv/SelfTest/SelfTest.inf"
         $LoaderStage        = "SelfTest"
+    }
+    "diag" {
+        # Same platform shape as the launcher variant, but the driver is built
+        # with the diagnostic PCD set.  The kat-profiles gate runs this
+        # firmware and the launcher firmware and compares every KAT label.
+        $ForceX2Apic        = $true
+        $LinuxDropIoApic    = $false
+        $S3Enable           = $false
+        $S3TestArm          = $false
+        $S3WakeChainPorts   = $false
+        $Verbose            = $null
+        $LoaderInf          = "Sse42Hv/CiLauncher/CiLauncher.inf"
+        $LoaderStage        = "CiLauncher"
+        $DiagProfile        = $true
     }
 }
 
@@ -207,9 +230,27 @@ function Set-DscFeaturePcd {
 }
 
 $errorLevel = if ($DebugOnSerialPort) { $DebugPrintErrorLevel } else { '0x80000040' }
+$debugMask  = if ($DiagProfile) { '0x07' } else { '0x06' }
 $dsc = Set-DscPcd $dsc "  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|$errorLevel" $nl
 $dsc = Set-DscPcd $dsc "  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|$errorLevel" $nl
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $nl
+$dsc = Set-DscPcd $dsc "  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|$debugMask" $nl
+if ($DiagProfile) {
+    # Mirror tools\build_hw.ps1 -Profile diag exactly: ExitStats + HotPathTrace
+    # + ExitDiag on, and SSE42HV_DEBUG_CHECKS=1 for the driver.  The gate is
+    # the comparison of this firmware's KAT labels with the launcher's, so a
+    # missing switch here shows up as a differing result set rather than as a
+    # silently weaker test.
+    $dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvExitStats|TRUE' $nl
+    $dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvHotPathTrace|TRUE' $nl
+    $dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvExitDiag|TRUE' $nl
+    $anchor = "[BuildOptions]$nl"
+    if ($dsc -notmatch [regex]::Escape($anchor)) {
+        throw "OvmfPkgX64.dsc has no [BuildOptions] section"
+    }
+    if ($dsc -notmatch 'SSE42HV_DEBUG_CHECKS') {
+        $dsc = $dsc.Replace($anchor, "$anchor  CLANGPDB:*_*_X64_CC_FLAGS = -DSSE42HV_DEBUG_CHECKS=1$nl")
+    }
+}
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8' $nl
 
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdPeiMemoryBinsEnable|FALSE' $nl

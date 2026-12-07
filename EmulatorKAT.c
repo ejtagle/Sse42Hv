@@ -6328,14 +6328,17 @@ KatXsaveSetXcr0_3 (
 
 STATIC
 VOID
-KatXsaveLegacyFdp (
+KatXsaveLegacyFdpBody (
   VOID
   )
 {
-  IA32_FX_BUFFER  Saved;
-  IA32_FX_BUFFER  Fx;
+  IA32_FX_BUFFER  Saved __attribute__((aligned (16)));
+  IA32_FX_BUFFER  Fx __attribute__((aligned (16)));
+  IA32_FX_BUFFER  Pre __attribute__((aligned (16)));
   EFI_STATUS      Status;
   UINT64          *Bv;
+  UINT8           Rex;
+  UINT8           Mode;
   UINTN           i;
 
   KAT_BEGIN ();
@@ -6358,6 +6361,25 @@ KatXsaveLegacyFdp (
   *(UINT64 *)(Fx.Buffer + 0x08) = 0x12345678ULL;   // FIP
   *(UINT64 *)(Fx.Buffer + 0x10) = 0x155667788ULL;  // FDP
   VmxFxRestore64 (&Fx);
+
+  //
+  // Prove the architecture accepted the image before the emulated instruction
+  // is judged: read the live FPU back with FXSAVE64 and report a truncated
+  // image as a *precondition* failure.  Without this, a 32-bit-form
+  // save/restore of the live FPU (an interrupt handler, a firmware thunk)
+  // between here and the XSAVE looks exactly like an XSAVE64 layout defect.
+  //
+  VmxFxSave64 (&Pre);
+  if ((*(UINT64 *)(Pre.Buffer + 0x08) != 0x12345678ULL) ||
+      (*(UINT64 *)(Pre.Buffer + 0x10) != 0x155667788ULL)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP,
+              "precondition: FXSAVE64 after FXRSTOR64 reads fip=0x%lx "
+              "fdp=0x%lx (expected 0x12345678/0x155667788) - the live FPU "
+              "image was truncated before XSAVE64 ran",
+              *(UINT64 *)(Pre.Buffer + 0x08), *(UINT64 *)(Pre.Buffer + 0x10));
+    return;
+  }
 
   //
   // (1) XSAVE (REX.W = 0): 32-bit x87 layout.
@@ -6392,6 +6414,22 @@ KatXsaveLegacyFdp (
   //
   // (2) XSAVE64 (REX.W = 1): 64-bit x87 layout, full pointer preserved.
   //
+  // Re-read the live FPU immediately before the save.  The window since the
+  // FXRSTOR64 above includes the whole 32-bit-form sub-check; a firmware FPU
+  // context save delivered in that window truncates FDP[63:32] and the
+  // XSAVE64 result would otherwise be blamed on the emulator's layout.
+  //
+  VmxFxSave64 (&Pre);
+  if ((*(UINT64 *)(Pre.Buffer + 0x08) != 0x12345678ULL) ||
+      (*(UINT64 *)(Pre.Buffer + 0x10) != 0x155667788ULL)) {
+    VmxFxRestore64 (&Saved);
+    KAT_FAIL (XSAVE_LEGACY_FDP,
+              "precondition before XSAVE64: FXSAVE64 reads fip=0x%lx "
+              "fdp=0x%lx (expected 0x12345678/0x155667788) - the live FPU "
+              "image was truncated while the test was setting up",
+              *(UINT64 *)(Pre.Buffer + 0x08), *(UINT64 *)(Pre.Buffer + 0x10));
+    return;
+  }
   SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), KAT_XSAVE_SENTINEL);
   ZeroMem (mKatXsaveArea + KAT_XSAVE_BV_OFF, 24);
   ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
@@ -6406,14 +6444,18 @@ KatXsaveLegacyFdp (
     KAT_FAIL (XSAVE_LEGACY_FDP, "XSAVE64 status=%r", Status);
     return;
   }
+  EmulatorGetLastDecodeInfo (&Rex, &Mode);
   if ((*(UINT64 *)(mKatXsaveArea + 0x08) != 0x12345678ULL) ||
       (*(UINT64 *)(mKatXsaveArea + 0x10) != 0x155667788ULL)) {
     VmxFxRestore64 (&Saved);
     KAT_FAIL (XSAVE_LEGACY_FDP,
               "64-bit form: fip=0x%lx fdp=0x%lx (expected 0x12345678/"
-              "0x155667788)",
+              "0x155667788) rex=0x%02x mode=%u fcs@0x0c=0x%x fds@0x14=0x%x",
               *(UINT64 *)(mKatXsaveArea + 0x08),
-              *(UINT64 *)(mKatXsaveArea + 0x10));
+              *(UINT64 *)(mKatXsaveArea + 0x10),
+              (UINT32)Rex, (UINT32)Mode,
+              *(UINT32 *)(mKatXsaveArea + 0x0C),
+              *(UINT32 *)(mKatXsaveArea + 0x14));
     return;
   }
 
@@ -6569,6 +6611,43 @@ KatXsaveLegacyFdp (
   }
   VmxFxRestore64 (&Saved);
   KAT_PASS (XSAVE_LEGACY_FDP);
+}
+
+/**
+  Run the XSAVE legacy-region test with timer events masked.
+
+  The test installs a known x87 image with FXRSTOR64 and then requires the
+  emulated XSAVE64 to save exactly that image.  XSAVE operates on the LIVE FPU
+  state, so a timer interrupt delivered between the two can run firmware code
+  that saves/restores the FPU with the legacy 32-bit FNSAVE/FRSTOR form, which
+  truncates FDP[63:32] - the read-back then reports fdp=0x55667788 instead of
+  0x155667788 and blames the emulator's layout.  Measured on the legacy DUET
+  rig: the same image failed 2/2 times under host load and passed when the
+  interrupt window moved.  Raising TPL only around this test removes that
+  timing dependence.
+
+  The whole KAT battery is deliberately NOT run at TPL_HIGH: several tests call
+  boot services (the RDRAND/RDSEED path calls LocateProtocol, which is not
+  legal at TPL_HIGH), and masking them would replace a timing race with a
+  deadlock.  This body makes no boot-service call, so the narrow window is
+  safe; NMI/SMI-class clobbers that TPL cannot mask are still caught by the
+  precondition checks and reported as a clobber, never as a layout defect.
+**/
+STATIC
+VOID
+KatXsaveLegacyFdp (
+  VOID
+  )
+{
+  EFI_TPL  OldTpl;
+
+  if ((gBS == NULL) || (gBS->RaiseTPL == NULL)) {
+    KatXsaveLegacyFdpBody ();
+    return;
+  }
+  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+  KatXsaveLegacyFdpBody ();
+  gBS->RestoreTPL (OldTpl);
 }
 
 //

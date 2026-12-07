@@ -400,7 +400,7 @@ jobs:
           # The per-variant tee below opens its log before pwsh runs and
           # prepare-ovmf.ps1 is what normally creates this directory.
           mkdir -p out/ci-rig
-          for variant in launcher linux x2; do
+          for variant in launcher linux x2 diag; do
             echo "=== $variant ==="
             # Our package only: a stale AutoGen.h would compile the previous
             # variant's PCDs into the driver.  prepare-ovmf.ps1 re-checks the
@@ -441,7 +441,7 @@ jobs:
               echo "::error title=OVMF $variant: NO DXEFV::expected $fv"
               exit 1
             fi
-            if [ "$variant" = "launcher" ]; then expect=CiLauncher; else expect=SelfTest; fi
+            if [ "$variant" = "launcher" ] || [ "$variant" = "diag" ]; then expect=CiLauncher; else expect=SelfTest; fi
             if ! grep -a -q "$expect" "$fv"; then
               echo "::error title=OVMF $variant: $expect NOT IN DXEFV::the module was built but is absent from the DXE firmware volume"
               grep -a -o -E 'CiLauncher|SelfTest|Sse42HvDxe' "$fv" | sort | uniq -c || true
@@ -452,6 +452,7 @@ jobs:
           test -f out/ci-rig/OVMF-ci-launcher.fd
           test -f out/ci-rig/OVMF-ci-linux.fd
           test -f out/ci-rig/OVMF-ci-x2.fd
+          test -f out/ci-rig/OVMF-ci-diag.fd
 
       # The boot-menu arm puts this exact loader on the payload disk and lets
       # the *release image's menu* start it.  Publishing it with the firmware
@@ -477,7 +478,7 @@ jobs:
         run: |
           set -euo pipefail
           cat out/ci-rig/OVMF-ci-*.sha256
-          for f in out/ci-rig/OVMF-ci-launcher.fd out/ci-rig/OVMF-ci-linux.fd out/ci-rig/OVMF-ci-x2.fd; do
+          for f in out/ci-rig/OVMF-ci-launcher.fd out/ci-rig/OVMF-ci-linux.fd out/ci-rig/OVMF-ci-x2.fd out/ci-rig/OVMF-ci-diag.fd; do
             echo "::notice title=OVMF $(basename "$f")::$(stat -c%s "$f") bytes sha256=$(sha256sum "$f" | cut -d' ' -f1)"
           done
 
@@ -582,6 +583,107 @@ jobs:
         with:
           name: rig-output-launcher
           path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # KAT profile parity: the same source tree, the same test, two profiles.
+  #
+  # A KAT that passes with the shipping PCDs and fails with the diagnostic
+  # PCDs (or vice versa) means one of the two images is not testing the code
+  # it claims to test, or that the test is not deterministic.  Either is a
+  # defect.  Both firmwares are built by the `ovmf` job from one checkout:
+  # OVMF-ci-launcher.fd (PcdDebugPropertyMask=0x6, SSE42HV_DEBUG_CHECKS=0) and
+  # OVMF-ci-diag.fd (0x7, ERROR|INFO, ExitStats/HotPathTrace/ExitDiag,
+  # -DSSE42HV_DEBUG_CHECKS=1).  This job boots each with the same Bochs binary
+  # and the same launcher workload, then compares every [KAT] label and the
+  # pass/fail outcome.  Any difference - including a label present on only one
+  # side - fails the job.
+  # ---------------------------------------------------------------------------
+  kat-profiles:
+    name: KAT parity - shipping vs diagnostic profile (Linux)
+    needs: [bochs, ovmf]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: kat/bochs
+
+      - name: Download the rig firmware variants
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: kat/ovmf
+
+      - name: Stage both arms with private Bochs and firmware copies
+        run: |-
+          set -euo pipefail
+          chmod +x kat/bochs/bochs
+          for arm in prod diag; do
+            mkdir -p "kat/$arm/rig/bochs" "kat/$arm/rig/ovmf"
+            cp kat/bochs/bochs kat/bochs/VGABIOS-lgpl-latest.bin "kat/$arm/rig/bochs/"
+            cp kat/bochs/bios.bin-1.16.0 "kat/$arm/rig/bochs/" 2>/dev/null || true
+          done
+          cp kat/ovmf/OVMF-ci-launcher.fd kat/prod/rig/ovmf/OVMF.fd
+          cp kat/ovmf/OVMF-ci-diag.fd     kat/diag/rig/ovmf/OVMF.fd
+
+      - name: Run the shipping-profile launcher firmware
+        run: |-
+          set -euo pipefail
+          chmod +x .github/scripts/run-rig.sh
+          cd kat/prod
+          bash "$GITHUB_WORKSPACE/.github/scripts/run-rig.sh" \
+            --cpu 1 --mode launcher \
+            --marker "CI-LAUNCHER: guest workload done" --timeout 300 \
+            2>&1 | tee rig/run-rig.log
+
+      - name: Run the diagnostic-profile launcher firmware
+        run: |-
+          set -euo pipefail
+          chmod +x .github/scripts/run-rig.sh
+          cd kat/diag
+          bash "$GITHUB_WORKSPACE/.github/scripts/run-rig.sh" \
+            --cpu 1 --mode launcher \
+            --marker "CI-LAUNCHER: guest workload done" --timeout 300 \
+            2>&1 | tee rig/run-rig.log
+
+      - name: Compare the KAT result sets (prod vs diag)
+        run: |-
+          set -euo pipefail
+          python3 tools/kat_profile_guard.py \
+            --prod kat/prod/rig/com2.out \
+            --diag kat/diag/rig/com2.out \
+            --json kat/kat-profile-guard.json
+
+      - name: Publish the summaries and the comparison as annotations
+        if: always()
+        shell: bash
+        run: |-
+          for arm in prod diag; do
+            if [ -f "kat/$arm/rig/com2.out" ]; then
+              summary="$(grep -E '\[KAT\] === Summary:' "kat/$arm/rig/com2.out" | tail -1 || true)"
+              echo "::notice title=KAT $arm::${summary:-MISSING SUMMARY}"
+            else
+              echo "::error title=KAT $arm::COM2 capture missing"
+            fi
+          done
+          if [ -s kat/kat-profile-guard.json ]; then
+            echo "::notice title=KAT PROFILE GUARD::$(tr '\n' ' ' < kat/kat-profile-guard.json | cut -c1-1900)"
+          fi
+
+      - name: Upload the parity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-kat-profiles
+          path: kat/
           if-no-files-found: warn
           retention-days: 14
 
