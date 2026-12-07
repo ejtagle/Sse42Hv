@@ -7,21 +7,41 @@
 # launcher in the firmware volume removes the disk from the equation
 # completely: no WinPE, no OS payload, no proprietary media.
 #
+# Cross-platform: the same script builds the Windows/CLANGPDB firmware and the
+# Linux/GCCNOLTO firmware.  The only differences are the toolchain tag, the
+# Python command and the BaseTools bin directory; see docs/CI.md.
+#
 #   powershell -File .github\scripts\prepare-ovmf.ps1 `
-#       -EdkRoot C:\edk2 -RepoRoot . -OutDir out\ci-rig
+#       -EdkRoot C:\edk2 -RepoRoot . -OutDir out\ci-rig -Toolchain CLANGPDB
+#
+#   pwsh -File .github/scripts/prepare-ovmf.ps1 \
+#       -EdkRoot edk2 -RepoRoot . -OutDir out/ci-rig -Toolchain GCCNOLTO `
+#       -PythonCommand python3 -BuildBaseTools
 #
 # The edk2 tree must be checked out at the pinned commit (EDK2_SHA in
-# .github/workflows/rig.yml) and its BaseTools already built.
+# .github/workflows/rig.yml).  On Windows its BaseTools are expected to be
+# built by the caller (edksetup.bat Rebuild); on Linux pass -BuildBaseTools,
+# which runs `make -C BaseTools`.
 
 param(
     [Parameter(Mandatory = $true)][string]$EdkRoot,
     [Parameter(Mandatory = $true)][string]$RepoRoot,
     [string]$OutDir = "out/ci-rig",
     [string]$PackageName = "Sse42Hv",
+    [string]$Toolchain = "CLANGPDB",
+    [string]$PythonCommand = "",
+    [int]$Threads = 2,
+    [switch]$BuildBaseTools,
     [switch]$SkipSubmodules
 )
 
 $ErrorActionPreference = "Stop"
+
+$OnWindows = ($env:OS -eq "Windows_NT")
+if ($PythonCommand -eq "") {
+    $PythonCommand = if ($OnWindows) { "python" } else { "python3" }
+}
+$PathSeparator = [System.IO.Path]::PathSeparator
 
 $EdkRoot  = (Resolve-Path $EdkRoot).Path
 $RepoRoot = (Resolve-Path $RepoRoot).Path
@@ -48,7 +68,9 @@ foreach ($ext in $exts) {
 Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "Sse42HvSerialLib") -Force
 }
-Get-ChildItem (Join-Path $RepoRoot "hw\ci\launcher") -File | ForEach-Object {
+$launcherSrc = Join-Path (Join-Path $RepoRoot "hw") "ci"
+$launcherSrc = Join-Path $launcherSrc "launcher"
+Get-ChildItem $launcherSrc -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "CiLauncher") -Force
 }
 
@@ -70,13 +92,15 @@ Get-ChildItem (Join-Path $RepoRoot "hw\ci\launcher") -File | ForEach-Object {
 #    without INFO the KAT PASS lines never reach COM2.  The values are the
 #    same ones the driver's own DSC uses for a diagnostic build.
 # ---------------------------------------------------------------------------
-$dscPath = Join-Path $EdkRoot "OvmfPkg\OvmfPkgX64.dsc"
+$ovmfPkg = Join-Path $EdkRoot "OvmfPkg"
+$dscPath = Join-Path $ovmfPkg "OvmfPkgX64.dsc"
 $dsc = [System.IO.File]::ReadAllText($dscPath)
+$nl = if ($dsc.Contains("`r`n")) { "`r`n" } else { "`n" }
 
 # Set a PCD in the DSC: replace its value if it is present anywhere, else
 # insert it into [PcdsFixedAtBuild].  Values are hex except for booleans.
 function Set-DscPcd {
-    param([string]$Text, [string]$Line)
+    param([string]$Text, [string]$Line, [string]$NewLine)
     $trim  = $Line.Trim()
     $parts = $trim -split '\|', 2
     $name  = $parts[0]
@@ -86,13 +110,13 @@ function Set-DscPcd {
     }
     $anchor = '(?m)^\[PcdsFixedAtBuild\]\r?\n'
     if ($Text -notmatch $anchor) { throw "no [PcdsFixedAtBuild] section to insert $name" }
-    return ([regex]$anchor).Replace($Text, "[PcdsFixedAtBuild]`r`n  $trim`r`n", 1)
+    return ([regex]$anchor).Replace($Text, "[PcdsFixedAtBuild]$NewLine  $trim$NewLine", 1)
 }
 
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040'
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040'
-$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06'
-$dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8'
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040' $nl
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040' $nl
+$dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $nl
+$dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8' $nl
 [System.IO.File]::WriteAllText($dscPath, $dsc)
 Write-Output "patched ${dscPath}: DEBUG_INFO + no-ASSERT + serial base 0x2F8"
 
@@ -106,7 +130,7 @@ $scopedDriver = @(
     "    <LibraryClasses>",
     "      SerialPortLib|Sse42Hv/Sse42HvSerialLib/Sse42HvSerialLib.inf",
     "  }"
-) -join "`r`n"
+) -join $nl
 $launcherInf = "  Sse42Hv/CiLauncher/CiLauncher.inf"
 
 if ($dsc -notmatch 'SerialPortLib\|Sse42Hv/Sse42HvSerialLib') {
@@ -116,14 +140,14 @@ if ($dsc -notmatch 'SerialPortLib\|Sse42Hv/Sse42HvSerialLib') {
         Write-Output "patched ${dscPath}: scoped SerialPortLib for Sse42HvDxe"
     } else {
         $dsc = ([regex]'(?m)^\[Components\]\r?\n').Replace(
-            $dsc, "[Components]`r`n$scopedDriver`r`n", 1)
+            $dsc, "[Components]$nl$scopedDriver$nl", 1)
         Write-Output "patched ${dscPath}: added Sse42HvDxe with scoped SerialPortLib"
     }
 }
 
 if ($dsc -notmatch [regex]::Escape($launcherInf.Trim())) {
     $dsc = ([regex]'(?m)^\[Components\]\r?\n').Replace(
-        $dsc, "[Components]`r`n$launcherInf`r`n", 1)
+        $dsc, "[Components]$nl$launcherInf$nl", 1)
     Write-Output "patched ${dscPath}: added the CI launcher"
 }
 
@@ -134,7 +158,7 @@ if ($dsc -notmatch [regex]::Escape($launcherInf.Trim())) {
 #    DXE FV that is wrapped into FVMAIN_COMPACT by the build.  Injecting after
 #    the build would mean editing a compressed FV, so it must be here.
 # ---------------------------------------------------------------------------
-$fdfPath = Join-Path $EdkRoot "OvmfPkg\OvmfPkgX64.fdf"
+$fdfPath = Join-Path $ovmfPkg "OvmfPkgX64.fdf"
 $fdfLines = [System.IO.File]::ReadAllLines($fdfPath)
 $fdfText  = [System.IO.File]::ReadAllText($fdfPath)
 $infLines = @(
@@ -158,6 +182,8 @@ if ($missingInf.Count -gt 0) {
     $before = @($fdfLines[0..($end - 1)])
     $after  = if ($end -lt $fdfLines.Count) { @($fdfLines[$end..($fdfLines.Count - 1)]) } else { @() }
     $patched = @($before) + @("", "# CI rig: driver + launcher embedded (docs/CI.md)") + $missingInf + @("") + @($after)
+    # WriteAllLines uses the host newline, which matches the tree on both
+    # Windows (CRLF) and Linux (LF).
     [System.IO.File]::WriteAllLines($fdfPath, $patched)
     Write-Output "patched ${fdfPath}: added $($infLines.Count) INF lines to [FV.DXEFV]"
 } else {
@@ -168,7 +194,10 @@ if ($missingInf.Count -gt 0) {
 # 4) OVMF needs the OpenSSL submodule when CryptoPkg is built.  The workflow
 #    restores it from cache; initialise it here if the cache was cold.
 # ---------------------------------------------------------------------------
-$openssl = Join-Path $EdkRoot "CryptoPkg\Library\OpensslLib\openssl\crypto"
+$openssl = Join-Path $EdkRoot "CryptoPkg"
+$openssl = Join-Path $openssl "Library"
+$openssl = Join-Path $openssl "OpensslLib"
+$openssl = Join-Path $openssl "openssl/crypto"
 if (-not (Test-Path $openssl)) {
     if ($SkipSubmodules) {
         throw "OpenSSL submodule missing at $openssl and -SkipSubmodules was passed"
@@ -180,36 +209,94 @@ if (-not (Test-Path $openssl)) {
 }
 
 # ---------------------------------------------------------------------------
-# 5) Build OVMF (DEBUG, serial debug on COM1; the driver prints on COM2).
+# 5) Toolchain environment.
+#
+#    Conf/ is normally created by edksetup; a cached edk2 tree already has it,
+#    a fresh one does not.  Creating the three template copies is exactly what
+#    edksetup does for them and keeps this script usable on both platforms.
 # ---------------------------------------------------------------------------
+$baseTools = Join-Path $EdkRoot "BaseTools"
+$confPath  = Join-Path $EdkRoot "Conf"
 $env:WORKSPACE       = $EdkRoot
-$env:EDK_TOOLS_PATH  = Join-Path $EdkRoot "BaseTools"
-$env:BASE_TOOLS_PATH = $env:EDK_TOOLS_PATH
-$env:CONF_PATH       = Join-Path $EdkRoot "Conf"
-$env:PYTHON_COMMAND  = "python"
-$env:PYTHONPATH      = Join-Path $EdkRoot "BaseTools\Source\Python"
+$env:EDK_TOOLS_PATH  = $baseTools
+$env:BASE_TOOLS_PATH = $baseTools
+$env:CONF_PATH       = $confPath
+$env:PYTHON_COMMAND  = $PythonCommand
+$env:PYTHONPATH      = Join-Path $baseTools "Source/Python"
 $env:EDK_NO_MP       = "1"
-$llvm = if ($env:LLVM_ROOT) { $env:LLVM_ROOT } else { "C:\Program Files\LLVM\bin" }
-$env:PATH = (@(
-    (Join-Path $EdkRoot "BaseTools\Bin\Win32"),
-    (Join-Path $EdkRoot "BaseTools\BinWrappers\WindowsLike"),
-    $llvm,
-    $env:PATH
-) -join ";")
 
-$build = "python -u BaseTools\Source\Python\build\build.py " +
-         "-p OvmfPkg\OvmfPkgX64.dsc -a X64 -t CLANGPDB -b DEBUG " +
-         "-D DEBUG_ON_SERIAL_PORT=FALSE -D NETWORK_TLS_ENABLE=FALSE " +
-         "-D SECURE_BOOT_ENABLE=FALSE -D TPM_ENABLE=FALSE -D SMM_REQUIRE=FALSE " +
-         "-n 2 > `"$log`" 2>&1"
+if ($BuildBaseTools) {
+    if ($OnWindows) {
+        Push-Location $EdkRoot
+        cmd /c "edksetup.bat Rebuild"
+        $rc = $LASTEXITCODE
+        Pop-Location
+    } else {
+        Push-Location $baseTools
+        & make -j $Threads
+        $rc = $LASTEXITCODE
+        Pop-Location
+        if ($rc -eq 0) {
+            New-Item -ItemType Directory -Force -Path $confPath | Out-Null
+            foreach ($pair in @(
+                @("target.template", "target.txt"),
+                @("tools_def.template", "tools_def.txt"),
+                @("build_rule.template", "build_rule.txt")
+            )) {
+                $src = Join-Path (Join-Path $baseTools "Conf") $pair[0]
+                $dst = Join-Path $confPath $pair[1]
+                if (-not (Test-Path $dst)) { Copy-Item $src $dst -Force }
+            }
+        }
+    }
+    if ($rc -ne 0) { throw "BaseTools build failed (rc=$rc)" }
+}
 
-Write-Output "=== building rig OVMF (DEBUG, driver + CI launcher embedded) ==="
+if (-not (Test-Path (Join-Path $confPath "tools_def.txt"))) {
+    throw "Conf/tools_def.txt is missing; build BaseTools first (-BuildBaseTools) or run edksetup"
+}
+
+$binPath = if ($OnWindows) {
+    @(
+        (Join-Path $baseTools "Bin/Win32"),
+        (Join-Path $baseTools "BinWrappers/WindowsLike"),
+        $(if ($env:LLVM_ROOT) { $env:LLVM_ROOT } else { "C:\Program Files\LLVM\bin" }),
+        $env:PATH
+    ) -join $PathSeparator
+} else {
+    @(
+        (Join-Path $baseTools "BinWrappers/PosixLike"),
+        $env:PATH
+    ) -join $PathSeparator
+}
+$env:PATH = $binPath
+
+# ---------------------------------------------------------------------------
+# 6) Build OVMF (DEBUG; driver prints on COM2, launcher on COM1).
+# ---------------------------------------------------------------------------
+$buildScript = Join-Path $baseTools "Source/Python/build/build.py"
+$buildArgs = @(
+    "-u", $buildScript,
+    "-p", $dscPath,
+    "-a", "X64",
+    "-t", $Toolchain,
+    "-b", "DEBUG",
+    "-D", "DEBUG_ON_SERIAL_PORT=FALSE",
+    "-D", "NETWORK_TLS_ENABLE=FALSE",
+    "-D", "SECURE_BOOT_ENABLE=FALSE",
+    "-D", "TPM_ENABLE=FALSE",
+    "-D", "SMM_REQUIRE=FALSE",
+    "-n", "$Threads"
+)
+
+Write-Output "=== building rig OVMF (DEBUG, $Toolchain, driver + CI launcher embedded) ==="
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $EdkRoot
-cmd /c $build
+$output = & $PythonCommand @buildArgs 2>&1
 $rc = $LASTEXITCODE
 Pop-Location
 $sw.Stop()
+$output | Set-Content -Path $log -Encoding utf8
 Write-Output ("OVMF build rc={0} wall={1:N1}s log={2}" -f $rc, $sw.Elapsed.TotalSeconds, $log)
 
 if ($rc -ne 0) {
@@ -218,18 +305,17 @@ if ($rc -ne 0) {
     exit 1
 }
 
-$warnings = @()
-if (Test-Path $log) {
-    $warnings = @(Select-String -Path $log -Pattern 'warning:' |
-        Where-Object { $_.Line -match 'Sse42Hv|CiLauncher' })
-}
+$warnings = @($output | Where-Object { $_ -match 'warning:' -and $_ -match 'Sse42Hv|CiLauncher' })
 if ($warnings.Count -gt 0) {
     Write-Output "OVMF build produced $($warnings.Count) warning(s) in the CI modules:"
-    $warnings | Select-Object -First 20 | ForEach-Object { "  " + $_.Line.Trim() }
+    $warnings | Select-Object -First 20 | ForEach-Object { "  " + $_.Trim() }
     exit 1
 }
 
-$fd = Join-Path $EdkRoot "Build\OvmfX64\DEBUG_CLANGPDB\FV\OVMF.fd"
+$buildDir = Join-Path $EdkRoot "Build"
+$buildDir = Join-Path $buildDir "OvmfX64"
+$buildDir = Join-Path $buildDir "DEBUG_$Toolchain"
+$fd = Join-Path (Join-Path $buildDir "FV") "OVMF.fd"
 if (-not (Test-Path $fd)) { throw "OVMF build succeeded but $fd is missing" }
 
 $dest = Join-Path $OutDir "OVMF-ci.fd"
