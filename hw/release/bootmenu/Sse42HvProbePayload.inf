@@ -1,0 +1,35 @@
+## @file
+#  Test-only probe payload for the Sse42Hv boot image (see the file comment
+#  in Sse42HvProbePayload.c).  Never part of the released image.
+#
+#  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = Sse42HvProbePayload
+  FILE_GUID                      = 9F3B5D18-4C62-4A07-B5E3-1D8A7C6B2E45
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = UefiMain
+  SUPPORTED_ARCHITECTURES        = X64
+
+[Sources]
+  Sse42HvProbePayload.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  BaseLib
+  BaseMemoryLib
+  PrintLib
+  MemoryAllocationLib
+  DevicePathLib
+  IoLib
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid                     ## CONSUMES

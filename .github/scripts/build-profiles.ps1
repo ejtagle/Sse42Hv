@@ -21,7 +21,13 @@ param(
     [string]$OutDir = "out/ci-efi",
     [string]$Target = "RELEASE",
     [string]$PackageName = "Sse42Hv",
-    [string]$OutputDirName = "Sse42HvCI"
+    [string]$OutputDirName = "Sse42HvCI",
+    #
+    # The build gate builds all five profiles.  The release workflow only needs
+    # the shipping one, and passes "-Profiles prod" so it does not spend the
+    # gate's time again; the default keeps build.yml's behaviour unchanged.
+    #
+    [string[]]$Profiles = @("prod", "lin", "diag", "x2", "s3test")
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +37,7 @@ $RepoRoot = (Resolve-Path $RepoRoot).Path
 $OutDir   = Join-Path $RepoRoot $OutDir
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$profiles = @("prod", "lin", "diag", "x2", "s3test")
+$profiles = @($Profiles | Where-Object { $_ })
 
 # ---------------------------------------------------------------------------
 # 1) Stage the repository as an EDK II package: <EdkRoot>\Sse42Hv\

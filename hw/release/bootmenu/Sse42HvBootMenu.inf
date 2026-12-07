@@ -1,0 +1,56 @@
+## @file
+#  Sse42Hv boot manager --- module description.
+#
+#  The \EFI\BOOT\BOOTX64.EFI application of the generic legacy-BIOS USB boot
+#  image: it starts the hypervisor first (fail-closed) and then offers the
+#  bootable EFI media it can see.  See Sse42HvBootMenu.c.
+#
+#  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = Sse42HvBootMenu
+  FILE_GUID                      = 6C1E7A24-9D58-4C3B-8E71-5A0D2F4B6C81
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = UefiMain
+
+  #
+  # X64 only: this is the BOOTX64.EFI of an X64 firmware and the hypervisor
+  # module it starts is X64.
+  #
+  SUPPORTED_ARCHITECTURES        = X64
+
+[Sources]
+  Sse42HvBootMenu.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  #
+  # For gSse42HvProtocolGuid: the single definition of the hypervisor's
+  # presence protocol lives in the package DEC, not in a copy here.
+  #
+  Sse42Hv/Sse42HvDxe/Sse42HvDxe.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  BaseLib
+  BaseMemoryLib
+  PrintLib
+  MemoryAllocationLib
+  DevicePathLib
+  IoLib
+
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid                ## CONSUMES (media enumeration)
+  gEfiBlockIoProtocolGuid                         ## CONSUMES (volume label and size)
+  gEfiLoadedImageProtocolGuid                     ## CONSUMES (own volume and path)
+  gSse42HvProtocolGuid                            ## CONSUMES (hypervisor is live)
+
+[Guids]
+  gEfiFileInfoGuid                                ## CONSUMES (own image size)
+  gEfiAcpiTableGuid                               ## CONSUMES (RSDP, ACPI 1.0)
+  gEfiAcpi20TableGuid                             ## CONSUMES (RSDP, ACPI 2.0+)

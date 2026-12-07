@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Boot a Sse42Hv_BootUSB image in Bochs and assert what the operator would see.
+
+Two transports are supported, and the release gate runs BOTH:
+
+  --mode usb   the image is attached as a USB mass-storage device on an OHCI
+               controller, which is how the target board's AMI BIOS exposes a
+               stick (its own USB stack owns the controller before any UEFI
+               firmware runs), and it is the path hw/duet/scripts/run_csm_probe.ps1
+               proved for the DUET/CSM image.  This build of Bochs must have
+               BX_SUPPORT_USB_OHCI compiled in (hw/bochs/config.h, the
+               committed bochs-3.1-usb-uhci-ehci-ohci.exe, or a
+               --enable-usb-ohci configure on Linux).
+
+  --mode ata   the image is attached as a plain ATA disk.  Cheaper, and it
+               isolates "the image's own boot chain is broken" from "the USB
+               path is broken".
+
+The firmware is SeaBIOS (bios/SeaBIOS/bios.bin-1.16.0 in the Bochs tree, or
+the distribution's /usr/share/seabios/bios.bin) - the image is a legacy-BIOS
+image, so OVMF would prove nothing about it.
+
+The probe waits for a stop marker on COM1 instead of burning the whole
+timeout, then kills Bochs, and asserts the markers the release notes quote:
+the boot-manager banner, the driver's ACTIVE status, the enumerated media and
+(per arm) either the "no bootable media" diagnosis or a booted payload.  It
+also captures the 0xB8000 text screen through the BX_VGA_DUMP hook the Bochs
+patches add, so the report can show the actual menu.
+
+SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+SPDX-License-Identifier: BSD-2-Clause-Patent
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+COM1_MARKERS = "SSE42HV-BOOTMENU:"
+
+
+def read_text(path: str) -> str:
+    for _ in range(10):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+        except OSError:
+            time.sleep(0.2)
+    return ""
+
+
+def build_bochsrc(args) -> str:
+    lines = [
+        "megs: %d" % args.mem_mb,
+        'romimage: file="%s", address=%s' % (args.bios, args.bios_addr),
+        'vgaromimage: file="%s"' % args.vgarom,
+        "cpu: count=1, model=core2_penryn_t9600, ips=%d" % args.ips,
+        "display_library: nogui",
+        "vga: extension=vbe",
+        "fw_cfg: enabled=0",
+        "port_e9_hack: enabled=1",
+        "ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14",
+        "ata1: enabled=1, ioaddr1=0x170, ioaddr2=0x370, irq=15",
+    ]
+
+    if args.mode == "ata":
+        lines += [
+            "ata0-master: type=disk, mode=flat, path=\"%s\"" % args.image,
+            "ata0-slave: type=none",
+            "ata1-master: type=none",
+            "ata1-slave: type=none",
+        ]
+    else:
+        # No ATA disk at all: the only bootable device is the emulated stick,
+        # so a passing run cannot be the ATA path in disguise.
+        lines += [
+            "ata0-master: type=none",
+            "ata0-slave: type=none",
+            "ata1-master: type=none",
+            "ata1-slave: type=none",
+        ]
+        if args.usb_hc == "ohci":
+            lines += [
+                "usb_ohci: enabled=1",
+                'usb_ohci: port%d=disk, options%d="path:%s, proto:bbb"'
+                % (args.usb_port, args.usb_port, args.image),
+            ]
+        elif args.usb_hc == "uhci":
+            lines += [
+                "usb_uhci: enabled=1",
+                'usb_uhci: port%d=disk, options%d="path:%s, proto:bbb, speed:full"'
+                % (args.usb_port, args.usb_port, args.image),
+            ]
+        elif args.usb_hc == "ehci":
+            lines += [
+                "usb_ehci: enabled=1",
+                'usb_ehci: port%d=disk, options%d="path:%s, proto:bbb, speed:high"'
+                % (args.usb_port, args.usb_port, args.image),
+            ]
+        else:
+            raise SystemExit("unknown --usb-hc %r" % args.usb_hc)
+
+    lines += [
+        "boot: cdrom, disk, floppy",
+        'com1: enabled=1, mode=file, dev="%s"' % args.com1,
+        'com2: enabled=1, mode=file, dev="%s"' % args.com2,
+        'log: "%s"' % args.log,
+        "panic: action=report",
+        "error: action=report",
+        "clock: sync=none, time0=local",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--bochs", required=True, help="bochs executable")
+    parser.add_argument("--bios", required=True, help="SeaBIOS rom image")
+    parser.add_argument("--bios-addr", default="0xfffc0000",
+                        help="romimage address (0xfffc0000 for a 256 KiB SeaBIOS)")
+    parser.add_argument("--vgarom", required=True, help="VGABIOS image")
+    parser.add_argument("--image", required=True, help="the .img to boot (never modified)")
+    parser.add_argument("--mode", choices=("usb", "ata"), default="usb")
+    parser.add_argument("--usb-hc", choices=("ohci", "uhci", "ehci"), default="ohci")
+    parser.add_argument("--usb-port", type=int, default=1)
+    parser.add_argument("--seconds", type=int, default=240, help="hard timeout")
+    parser.add_argument("--mem-mb", type=int, default=1024)
+    parser.add_argument("--ips", type=int, default=200000000)
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--tag", default="probe")
+    parser.add_argument("--stop-marker", default=r"SSE42HV-BOOTMENU: (boot returned|no bootable media)")
+    parser.add_argument("--require", action="append", default=[],
+                        help="regex that must appear in the COM1 capture")
+    parser.add_argument("--require-screen", action="append", default=[],
+                        help="regex that must appear in the 0xB8000 text dump")
+    parser.add_argument("--forbid", action="append", default=[],
+                        help="regex that must NOT appear in the COM1 capture")
+    args = parser.parse_args(argv)
+
+    args.image = os.path.abspath(args.image)
+    os.makedirs(args.out_dir, exist_ok=True)
+    args.com1 = os.path.join(args.out_dir, "com1_%s.out" % args.tag)
+    args.com2 = os.path.join(args.out_dir, "com2_%s.out" % args.tag)
+    args.log = os.path.join(args.out_dir, "bochs_%s.log" % args.tag)
+    vga = os.path.join(args.out_dir, "vga_%s.txt" % args.tag)
+    cfg = os.path.join(args.out_dir, "bochsrc_%s.txt" % args.tag)
+    stdout = os.path.join(args.out_dir, "stdout_%s.txt" % args.tag)
+    stderr = os.path.join(args.out_dir, "stderr_%s.txt" % args.tag)
+
+    for path in (args.com1, args.com2, args.log, vga, stdout, stderr):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    with open(cfg, "w", encoding="ascii") as handle:
+        handle.write(build_bochsrc(args))
+
+    # Bochs refuses to open an image that has a stale .lock next to it.
+    for suffix in ("", ".lock"):
+        try:
+            os.remove(args.image + suffix if suffix else args.image + ".lock")
+        except OSError:
+            pass
+
+    env = dict(os.environ)
+    env["BX_VGA_DUMP"] = vga
+    env.pop("BX_VGA_RGB", None)
+    env.pop("BX_VGA_GEOM", None)
+
+    print("=== bochs %s mode=%s image=%s ===" % (args.tag, args.mode, os.path.basename(args.image)))
+    print(open(cfg, "r", encoding="ascii").read())
+
+    started = time.time()
+    best_screen = ""
+    best_score = -1
+    with open(stdout, "w", encoding="utf-8") as out_handle, open(stderr, "w", encoding="utf-8") as err_handle:
+        process = subprocess.Popen(
+            [args.bochs, "-q", "-f", cfg],
+            stdout=out_handle,
+            stderr=err_handle,
+            env=env,
+        )
+        stop_reason = "timeout"
+        try:
+            while time.time() - started < args.seconds:
+                if process.poll() is not None:
+                    stop_reason = "process-exited"
+                    break
+                #
+                # BX_VGA_DUMP rewrites the 0xB8000 text snapshot whenever the
+                # VGA model sees a text update, so a later graphics mode (or a
+                # console that repaints) can erase the screen we want.  Sample
+                # it and keep the most informative snapshot, the same way
+                # hw/duet/scripts/run_csm_probe.ps1 does.
+                #
+                snapshot = read_text(vga)
+                if snapshot:
+                    score = sum(1 for ch in snapshot if ch not in (" ", "\n", "\r"))
+                    if score > best_score:
+                        best_score = score
+                        best_screen = snapshot
+                if args.stop_marker and re.search(args.stop_marker, read_text(args.com1)):
+                    stop_reason = "stop-marker"
+                    time.sleep(1.0)
+                    break
+                time.sleep(0.25)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+
+    wall = round(time.time() - started, 1)
+    com1 = read_text(args.com1)
+    com2 = read_text(args.com2)
+    screen = read_text(vga)
+    if best_score > 0 and len(best_screen) >= len(screen):
+        screen = best_screen
+    if best_screen:
+        with open(os.path.join(args.out_dir, "vga_best_%s.txt" % args.tag), "w", encoding="ascii", errors="replace") as handle:
+            handle.write(best_screen)
+    bochs_log = read_text(args.log)
+
+    failures = []
+    if stop_reason == "process-exited" and process.returncode not in (0, None):
+        failures.append("bochs exited with %r before the stop marker" % process.returncode)
+    for pattern in args.require:
+        if not re.search(pattern, com1):
+            failures.append("COM1 is missing required %r" % pattern)
+    for pattern in args.require_screen:
+        if not re.search(pattern, screen):
+            failures.append("the text screen is missing required %r" % pattern)
+    for pattern in args.forbid:
+        if re.search(pattern, com1):
+            failures.append("COM1 contains forbidden %r" % pattern)
+        if re.search(pattern, screen):
+            failures.append("the text screen contains forbidden %r" % pattern)
+
+    markers = [line for line in com1.splitlines() if COM1_MARKERS in line]
+
+    result = {
+        "tag": args.tag,
+        "mode": args.mode,
+        "usb_hc": args.usb_hc if args.mode == "usb" else None,
+        "image": args.image,
+        "image_bytes": os.path.getsize(args.image),
+        "bochs": os.path.abspath(args.bochs),
+        "bios": os.path.abspath(args.bios),
+        "bios_addr": args.bios_addr,
+        "bochsrc": os.path.abspath(cfg),
+        "wall_s": wall,
+        "stop_reason": stop_reason,
+        "com1_bytes": len(com1),
+        "screen_bytes": len(screen),
+        "markers": markers,
+        "failures": failures,
+        "pass": not failures,
+    }
+    with open(os.path.join(args.out_dir, "RESULT_%s.json" % args.tag), "w", encoding="utf-8") as handle:
+        json.dump(result, handle, indent=2)
+        handle.write("\n")
+
+    print("--- COM1 markers (%d) ---" % len(markers))
+    for line in markers:
+        print("  " + line)
+    print("--- 0xB8000 text screen ---")
+    print(screen)
+    print("--- end of screen ---")
+    print("wall=%ss stop=%s com1=%d bytes screen=%d bytes" % (wall, stop_reason, len(com1), len(screen)))
+
+    if bochs_log:
+        for line in bochs_log.splitlines():
+            if "PANIC" in line or "ERROR" in line:
+                failures.append("bochs log: " + line)
+        if failures != result["failures"]:
+            result["failures"] = failures
+            result["pass"] = not failures
+            with open(os.path.join(args.out_dir, "RESULT_%s.json" % args.tag), "w", encoding="utf-8") as handle:
+                json.dump(result, handle, indent=2)
+                handle.write("\n")
+
+    if failures:
+        print("PROBE %s: FAIL" % args.tag)
+        for failure in failures:
+            print("  - " + failure)
+        return 1
+
+    print("PROBE %s: PASS" % args.tag)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

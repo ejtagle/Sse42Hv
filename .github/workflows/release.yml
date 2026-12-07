@@ -1,0 +1,697 @@
+# Release gate: build the generic legacy-BIOS USB boot image and publish it.
+#
+# Trigger and gating (docs/CI.md, "The release gate"):
+#
+#   * This workflow runs on `workflow_run` for the three existing gates, not on
+#     `push`, because the gates are three separate workflows and a release must
+#     only happen after ALL of them are green for the SAME commit.  A single
+#     workflow with `needs:` would mean moving verify.yml/build.yml/rig.yml
+#     into this file, which would change what those gates are and how their
+#     required checks are named.
+#   * `gate` re-checks it instead of trusting the triggering event: it asks the
+#     Actions API whether verify, build AND rig all completed successfully for
+#     the commit, and fails if any of the three is missing, red or still
+#     running (bounded wait).  So a release is published only from a commit
+#     whose three gates are green - `workflow_run.conclusion == 'success'` for
+#     one of them is not enough, and a `workflow_dispatch` run is gated the
+#     same way unless it is explicitly asked to skip the gate.
+#   * The publish job `needs: [gate, image, probe]`.  If the image build or
+#     EITHER emulator probe (USB mass storage through SeaBIOS, and the ATA
+#     control arm) fails, the publish job does not run at all: nothing is
+#     uploaded and no release is created or updated.  The probe is a hard
+#     dependency, not a note in a document.
+#
+# Tag scheme: `usb-<YYYY.MM.DD>-<short-sha>` (the commit's date, then the
+# commit).  Properties:
+#   * monotonic - the date prefix grows with the commit date;
+#   * unique per commit - a re-run of the same commit reuses the tag, so the
+#     release is UPDATED (gh release upload --clobber) instead of duplicated;
+#   * history is never rewritten - an existing tag is never moved or deleted,
+#     and a release is only ever created for the commit it names.
+#
+# SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+
+name: release
+
+on:
+  workflow_run:
+    workflows: [verify, build, rig]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit to release (default: the current master tip)"
+        required: false
+        default: ""
+      skip_gate:
+        description: "Publish even if the three gates are not all green (NOT a release)"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build and probe, do not publish"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
+  EDK2_TAG: edk2-stable202611
+  BOCHS_SHA: 8012eb41ac32fbab381307a0f2debe75a59902d9
+  IMAGE_NAME: Sse42Hv_BootUSB.img
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) Gate: which commit, and are all three gates green for it?
+  # ---------------------------------------------------------------------------
+  gate:
+    name: gate - the three CI gates must be green for the same commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      sha: ${{ steps.decide.outputs.sha }}
+      tag: ${{ steps.decide.outputs.tag }}
+      publish: ${{ steps.decide.outputs.publish }}
+
+    steps:
+      - name: Decide the commit and check the three gates
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+          SKIP_GATE: ${{ github.event.inputs.skip_gate }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+
+          if [ "$EVENT" = "workflow_run" ]; then
+            if [ "$RUN_CONCLUSION" != "success" ]; then
+              echo "::error::the triggering gate finished '$RUN_CONCLUSION' - nothing to release"
+              exit 1
+            fi
+            if [ "$RUN_BRANCH" != "master" ]; then
+              echo "release runs only for master (this run was for '$RUN_BRANCH')"
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              echo "sha=$RUN_SHA" >> "$GITHUB_OUTPUT"
+              echo "tag=none" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sha="$RUN_SHA"
+          else
+            sha="${INPUT_REF:-$(gh api "repos/$repo/commits/master" --jq .sha)}"
+          fi
+
+          skip="${SKIP_GATE:-false}"
+          publish=true
+          if [ "${DRY_RUN:-false}" = "true" ]; then publish=false; fi
+          if [ "$skip" = "true" ]; then
+            echo "::warning::skip_gate is set - the release gate is bypassed for this run"
+            publish=false
+          fi
+
+          if [ "$skip" != "true" ]; then
+            echo "checking the three gates for $sha ..."
+            failed=""
+            for attempt in $(seq 1 40); do
+              failed=""
+              for wf in verify build rig; do
+                conclusion=$(gh api \
+                  "repos/$repo/actions/workflows/$wf.yml/runs?head_sha=$sha&per_page=20" \
+                  --jq '[.workflow_runs[] | select(.head_sha == "'"$sha"'")] | sort_by(.created_at) | last | .conclusion // "missing"' \
+                  2>/dev/null || echo "missing")
+                echo "  $wf: $conclusion"
+                if [ "$conclusion" != "success" ]; then
+                  failed="$failed $wf($conclusion)"
+                fi
+              done
+              if [ -z "$failed" ]; then break; fi
+              echo "waiting for:$failed (attempt $attempt/40)"
+              sleep 30
+            done
+            if [ -n "$failed" ]; then
+              echo "::error::refusing to release $sha - gates not green:$failed"
+              exit 1
+            fi
+            echo "all three gates are green for $sha"
+          fi
+
+          date=$(gh api "repos/$repo/commits/$sha" --jq .commit.committer.date | cut -d'T' -f1 | tr -d '-')
+          tag="usb-${date:0:4}.${date:4:2}.${date:6:2}-${sha:0:7}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "commit=$sha tag=$tag publish=$publish"
+          {
+            echo "### Release gate"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| commit | \`$sha\` |"
+            echo "| tag | \`$tag\` |"
+            echo "| publish | \`$publish\` |"
+            echo "| gates | verify + build + rig, all required green |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 2) Image: the driver (prod), the boot manager, and the committed builder.
+  #    Windows because that is the toolchain the green `build` gate uses.
+  # ---------------------------------------------------------------------------
+  image:
+    name: build the image - driver prod + boot menu, assembled by hw/release
+    needs: gate
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+
+      - name: Set up the MSVC environment for EDK II BaseTools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install GNU make and the pinned NASM 3.02
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install make -y --no-progress
+          $zip = Join-Path $env:RUNNER_TEMP "nasm-3.02-win64.zip"
+          Invoke-WebRequest -Uri "https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
+          $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
+          if (-not $nasm) { throw "nasm.exe not found after extraction" }
+          $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$($nasm.DirectoryName);$env:PATH"
+          $version = (& "$($nasm.FullName)" -v) -join " "
+          if ($version -notmatch "3\.02") { throw "NASM is not 3.02: $version" }
+          make --version
+          $version
+
+      # Same cache key as build.yml: a warm cache from the build gate is reused.
+      - name: Restore the pinned edk2 tree and BaseTools
+        id: edk2-cache
+        uses: actions/cache@v4
+        with:
+          path: edk2
+          key: edk2-${{ runner.os }}-${{ env.EDK2_SHA }}-basertools-v2
+
+      - name: Fetch edk2 ${{ env.EDK2_TAG }} (${{ env.EDK2_SHA }})
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git init edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch --depth 1 origin $env:EDK2_SHA
+          git -C edk2 checkout -q FETCH_HEAD
+          if ((git -C edk2 rev-parse HEAD) -ne $env:EDK2_SHA) { throw "edk2 checkout is not $env:EDK2_SHA" }
+
+      - name: Ensure the edk2 submodules the build parses
+        shell: pwsh
+        run: |
+          $subs = @(
+            @{ Path = "BaseTools/Source/C/BrotliCompress/brotli";        Probe = "edk2\BaseTools\Source\C\BrotliCompress\brotli\c\common\constants.h" },
+            @{ Path = "MdePkg/Library/MipiSysTLib/mipisyst";            Probe = "edk2\MdePkg\Library\MipiSysTLib\mipisyst\library\include" },
+            @{ Path = "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli"; Probe = "edk2\MdeModulePkg\Library\BrotliCustomDecompressLib\brotli\c\include" }
+          )
+          foreach ($sub in $subs) {
+            if (-not (Test-Path $sub.Probe)) {
+              git -C edk2 submodule update --init --depth 1 $sub.Path
+              if ($LASTEXITCODE -ne 0) { git -C edk2 submodule update --init $sub.Path }
+              if (-not (Test-Path $sub.Probe)) { throw "submodule missing: $($sub.Path)" }
+            }
+          }
+
+      - name: Build EDK II BaseTools (GenFw, VfrCompile, ...)
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: edk2
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msCommon = "BaseTools\Source\C\Makefiles\ms.common"
+          $text = [System.IO.File]::ReadAllText($msCommon)
+          if ($text -match '/W4 /WX') { [System.IO.File]::WriteAllText($msCommon, $text.Replace('/W4 /WX', '/W4')) }
+          $vfrMake = "BaseTools\Source\C\VfrCompile\Makefile"
+          $vfr = [System.IO.File]::ReadAllText($vfrMake)
+          if ($vfr -match '/WX') { [System.IO.File]::WriteAllText($vfrMake, $vfr.Replace(' /WX', '')) }
+          cmd /c "edksetup.bat Rebuild"
+          if (-not (Test-Path "BaseTools\Bin\Win32\GenFw.exe")) {
+            throw "BaseTools build failed: BaseTools\Bin\Win32\GenFw.exe is missing"
+          }
+
+      - name: Build the shipping driver profile (prod), fail on any warning
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/release-efi -Profiles prod
+
+      - name: Build the boot manager and the probe payload
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-bootmenu.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/bootusb
+
+      - name: Assemble the image with the committed builder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python hw/release/mk_bootusb.py `
+            --driver out/release-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootusb/Sse42HvBootMenu.efi `
+            --out "out/$env:IMAGE_NAME" `
+            --json out/bootusb_layout.json
+          # The probe image: the same bytes plus our own test payload at
+          # \shellx64.efi, so the probe can exercise the menu's
+          # select -> LoadImage -> StartImage path without a real OS loader.
+          python hw/release/mk_bootusb.py `
+            --driver out/release-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootusb/Sse42HvBootMenu.efi `
+            --extra "\shellx64.efi=out/bootusb/Sse42HvProbePayload.efi" `
+            --out out/Sse42Hv_BootUSB_probe.img `
+            --json out/bootusb_probe_layout.json
+
+      - name: Structural verification (MBR, partition, BPB, FAT, file placement)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python hw/release/verify_bootusb.py "out/$env:IMAGE_NAME" `
+            --layout out/bootusb_layout.json --json out/bootusb_verify.json
+          python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB_probe.img `
+            --layout out/bootusb_probe_layout.json --expect-extra shellx64.efi `
+            --json out/bootusb_probe_verify.json
+
+      - name: Write the release notes and the checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hash = (Get-FileHash "out/$env:IMAGE_NAME" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $env:IMAGE_NAME" | Set-Content out/Sse42Hv_BootUSB.img.sha256 -Encoding ASCII
+          $verify = Get-Content out/bootusb_verify.json -Raw | ConvertFrom-Json
+          $layout = Get-Content out/bootusb_layout.json -Raw | ConvertFrom-Json
+          $lines = @()
+          $lines += "## Sse42Hv boot image for legacy BIOS machines"
+          $lines += ""
+          $lines += "Bootable USB image: **patched DUET (legacy BIOS firmware) -> Sse42HvDxe -> boot menu**."
+          $lines += "Write it to a USB stick **in raw/DD mode** (Rufus: *Device* -> *Boot selection: DD image*;"
+          $lines += "``dd if=Sse42Hv_BootUSB.img of=/dev/sdX bs=4M`` on Linux/macOS)."
+          $lines += ""
+          $lines += "| | |"
+          $lines += "|---|---|"
+          $lines += "| image | ``$env:IMAGE_NAME`` |"
+          $lines += "| bytes | $($verify.image_bytes) |"
+          $lines += "| sha256 | ``$hash`` |"
+          $lines += "| partition | active FAT32 at LBA $($verify.part_start_lba), $($verify.clusters) clusters x $($verify.cluster_bytes) B |"
+          $lines += "| boot manager | SHA256 ``$($verify.files.'EFI/BOOT/BOOTX64.EFI'.sha256)`` |"
+          $lines += "| hypervisor | SHA256 ``$($verify.files.'Sse42HvDxe.efi'.sha256)`` (prod profile) |"
+          $lines += "| DUET firmware | SHA256 ``$($verify.files.'EFILDR20'.sha256)`` (pinned hw/blobs/duet/fv/Efildr20) |"
+          $lines += ""
+          $lines += "**Contents:** this project's boot manager, this project's hypervisor and the"
+          $lines += "patched DUET firmware built from ``hw/duet/patches`` only.  There is no Microsoft"
+          $lines += "payload, no WinPE and no proprietary file in the image; DUET and this project's"
+          $lines += "code are BSD-licensed (driver: Sse42Hv Emulation Disclosure License 1.0)."
+          $lines += ""
+          $lines += "**What it does:** the boot menu loads ``\Sse42HvDxe.efi`` first and refuses to"
+          $lines += "boot anything if the hypervisor does not come up (``DRIVER FAILED - not starting``"
+          $lines += "``anything``), then offers every bootable EFI loader it can find on the machine's"
+          $lines += "volumes (``\EFI\BOOT\BOOTX64.EFI``, Windows, the Linux vendor shims/grubs,"
+          $lines += "rEFInd, systemd-boot and a UEFI shell when present).  The first entry boots"
+          $lines += "after a 10 s timeout."
+          $lines += ""
+          $lines += "**Built from** commit ``$($env:GITHUB_SHA)`` by ``.github/workflows/release.yml``;"
+          $lines += "the three CI gates (verify, build, rig) were green for it.  The same bytes were"
+          $lines += "booted in Bochs through SeaBIOS - as a **USB mass-storage device** (OHCI) and as"
+          $lines += "an ATA disk - before publication; the probe logs are in the workflow run."
+          $lines += ""
+          $lines += "See ``README.md`` (Download) and ``docs/CI.md`` (the release gate) in the repository."
+          $lines | Set-Content out/RELEASE_NOTES.md -Encoding UTF8
+          Get-Content out/RELEASE_NOTES.md
+
+      - name: Keep cached edk2 free of this commit's build outputs
+        if: always()
+        shell: pwsh
+        run: if (Test-Path edk2\Build) { Remove-Item -Recurse -Force edk2\Build }
+
+      - name: Upload the image, the probe image and the evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootusb-image
+          path: |
+            out/Sse42Hv_BootUSB.img
+            out/Sse42Hv_BootUSB.img.sha256
+            out/Sse42Hv_BootUSB_probe.img
+            out/bootusb_layout.json
+            out/bootusb_verify.json
+            out/bootusb_probe_layout.json
+            out/bootusb_probe_verify.json
+            out/RELEASE_NOTES.md
+            out/release-efi/
+            out/bootusb/
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # 3) Probe: the released bytes, as a USB stick AND as an ATA disk, through
+  #    SeaBIOS.  This job is a hard dependency of `publish`.
+  # ---------------------------------------------------------------------------
+  probe:
+    name: probe the exact bytes in Bochs/SeaBIOS - USB mass storage and ATA
+    needs: [gate, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+
+      - name: Install the Bochs, Bochs-BIOS and probe dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential flex bison pkg-config python3 seabios
+          ls -l /usr/share/seabios/bios.bin
+          stat -c 'seabios bytes=%s' /usr/share/seabios/bios.bin
+
+      # The released image is a legacy-BIOS image: the firmware that must boot
+      # it is SeaBIOS, not OVMF.  This Bochs build enables BOTH the VMX model
+      # (the hypervisor must really run) and the OHCI USB controller (the image
+      # must boot as a USB disk, which is how the target board sees it).
+      - name: Restore the patched Bochs build (VMX + OHCI USB)
+        id: bochs-cache
+        uses: actions/cache@v4
+        with:
+          path: bochs-bin
+          key: bochs-release-v1-${{ runner.os }}-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
+
+      - name: Normalize the patch series to LF
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for path in Path("hw/bochs/patches").glob("*.patch"):
+              text = path.read_text()
+              lf = text.replace("\r\n", "\n")
+              if lf != text:
+                  path.write_text(lf)
+          PY
+
+      - name: Fetch the pinned Bochs baseline
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init -q bochs-src
+          git -C bochs-src remote add origin https://github.com/bochs-emu/Bochs
+          git -C bochs-src fetch -q --depth 1 origin "$BOCHS_SHA"
+          git -C bochs-src checkout -q FETCH_HEAD
+          test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
+
+      - name: Verify and apply the five harness patches
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
+          mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
+          test "${#patches[@]}" -eq 5
+          for patch in "${patches[@]}"; do
+            git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
+          done
+
+      - name: Configure and build Bochs with VMX and OHCI USB
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd bochs-src/bochs
+          ./configure \
+            --enable-cpu-level=6 \
+            --enable-x86-64 \
+            --enable-vmx=2 \
+            --enable-smp \
+            --enable-usb \
+            --enable-usb-ohci \
+            --enable-pci \
+            --enable-debugger \
+            --disable-debugger-gui \
+            --disable-readline \
+            --enable-monitor-mwait \
+            --enable-clgd54xx \
+            --with-nogui \
+            --without-x11 --without-sdl --without-sdl2 --without-term \
+            --without-rfb --without-vncsrv --without-wx
+          make -j"$(nproc)"
+
+      - name: Install the Bochs binary and its BIOS images
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p bochs-bin
+          cp bochs-src/bochs/bochs bochs-bin/bochs
+          cp bochs-src/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin bochs-bin/
+          cp bochs-src/bochs/bios/BIOS-bochs-latest bochs-bin/ || true
+          chmod +x bochs-bin/bochs
+          ( cd bochs-bin && sha256sum bochs > SHA256SUMS && cat SHA256SUMS )
+
+      - name: Prove the OHCI USB controller and the VMX model are compiled in
+        run: |
+          set -euo pipefail
+          chmod +x bochs-bin/bochs
+          bios_addr=0xfffe0000
+          size=$(stat -c%s /usr/share/seabios/bios.bin)
+          if [ "$size" -gt 131072 ]; then bios_addr=0xfffc0000; fi
+          echo "seabios $size bytes -> romimage address $bios_addr"
+          work="$(mktemp -d)"
+          cat > "$work/probe.bxrc" <<EOF
+          megs: 32
+          romimage: file=/usr/share/seabios/bios.bin, address=$bios_addr
+          vgaromimage: file=$PWD/bochs-bin/VGABIOS-lgpl-latest.bin
+          cpu: count=1, model=core2_penryn_t9600, ips=100000000
+          display_library: nogui
+          usb_ohci: enabled=1
+          clock: sync=none, time0=local
+          log: $work/bochs.log
+          EOF
+          timeout 25 ./bochs-bin/bochs -q -f "$work/probe.bxrc" > "$work/out.txt" 2>&1 || true
+          cat "$work/out.txt"
+          cat "$work/bochs.log" 2>/dev/null || true
+          # A build without BX_SUPPORT_USB_OHCI rejects the usb_ohci line, and a
+          # build without BX_SUPPORT_VMX refuses to start at all.  Both fail the
+          # job: a "USB probe" on a Bochs without USB would be meaningless.
+          if grep -qiE "unknown option.*usb_ohci|usb_ohci.*unknown|not compiled in" "$work/out.txt" "$work/bochs.log" 2>/dev/null; then
+            echo "::error::this Bochs build has no OHCI USB support - the USB probe would be meaningless"
+            exit 1
+          fi
+          if grep -qiE "unknown option|bochsrc.*error" "$work/out.txt" 2>/dev/null; then
+            echo "::error::Bochs rejected the probe bochsrc - see the log above"
+            exit 1
+          fi
+          echo "OHCI USB accepted by the Bochs configuration parser"
+
+      - name: Download the built image
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: art
+
+      - name: Confirm the bytes are the ones that were built
+        id: bytes
+        run: |
+          set -euo pipefail
+          cd art
+          sha256sum -c Sse42Hv_BootUSB.img.sha256
+          sha256=$(sha256sum Sse42Hv_BootUSB.img | cut -d' ' -f1)
+          bytes=$(stat -c%s Sse42Hv_BootUSB.img)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "bytes=$bytes" >> "$GITHUB_OUTPUT"
+          echo "image sha256=$sha256 bytes=$bytes"
+
+      # Arm 1: the released bytes as a USB mass-storage device on OHCI, which
+      # is the transport the target board uses.  This is the release gate.
+      - name: "PROBE (USB, gate): released bytes boot to the menu"
+        run: |
+          set -euo pipefail
+          bios_addr=0xfffe0000
+          size=$(stat -c%s /usr/share/seabios/bios.bin)
+          if [ "$size" -gt 131072 ]; then bios_addr=0xfffc0000; fi
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/bochs-bin/bochs" \
+            --bios /usr/share/seabios/bios.bin --bios-addr "$bios_addr" \
+            --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
+            --image art/Sse42Hv_BootUSB.img --mode usb --usb-hc ohci \
+            --seconds 240 --out-dir probe --tag usb-release \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed' \
+            --require 'entries=0' \
+            --require 'no bootable media - halting' \
+            --forbid 'DRIVER FAILED' \
+            --forbid 'DRIVER MISSING' \
+            --forbid 'GUEST TRIPLE FAULT'
+
+      # Arm 2: the same bytes plus our own probe payload at \shellx64.efi, so
+      # the menu has something to enumerate and boot.  Proves select ->
+      # LoadImage -> StartImage really works through the USB path.
+      - name: "PROBE (USB, payload): the menu enumerates and boots a loader"
+        run: |
+          set -euo pipefail
+          bios_addr=0xfffe0000
+          size=$(stat -c%s /usr/share/seabios/bios.bin)
+          if [ "$size" -gt 131072 ]; then bios_addr=0xfffc0000; fi
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/bochs-bin/bochs" \
+            --bios /usr/share/seabios/bios.bin --bios-addr "$bios_addr" \
+            --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
+            --image art/Sse42Hv_BootUSB_probe.img --mode usb --usb-hc ohci \
+            --seconds 240 --out-dir probe --tag usb-payload \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed' \
+            --require 'entries=1' \
+            --require 'path=\\shellx64\.efi' \
+            --require 'timeout - booting entry 1' \
+            --require 'SSE42HV-PROBE-PAYLOAD: started' \
+            --require 'boot returned status=Success' \
+            --forbid 'DRIVER FAILED' \
+            --forbid 'GUEST TRIPLE FAULT'
+
+      # Arm 3: the ATA control.  If USB passes and ATA fails (or the reverse)
+      # that difference is exactly what the board exercises, so both are
+      # recorded on every release.
+      - name: "PROBE (ATA, control): the same bytes as a plain ATA disk"
+        run: |
+          set -euo pipefail
+          bios_addr=0xfffe0000
+          size=$(stat -c%s /usr/share/seabios/bios.bin)
+          if [ "$size" -gt 131072 ]; then bios_addr=0xfffc0000; fi
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/bochs-bin/bochs" \
+            --bios /usr/share/seabios/bios.bin --bios-addr "$bios_addr" \
+            --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
+            --image art/Sse42Hv_BootUSB.img --mode ata \
+            --seconds 240 --out-dir probe --tag ata-release \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed' \
+            --require 'entries=0' \
+            --require 'no bootable media - halting' \
+            --forbid 'DRIVER FAILED' \
+            --forbid 'GUEST TRIPLE FAULT'
+
+      - name: Record the probe evidence in the job summary
+        if: always()
+        run: |
+          {
+            echo "### Emulator probe (Bochs 3.1 + SeaBIOS, legacy BIOS boot)"
+            echo ""
+            echo "| arm | transport | result |"
+            echo "|---|---|---|"
+            for f in probe/RESULT_*.json; do
+              [ -e "$f" ] || continue
+              python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("| %s | %s | %s |" % (d["tag"], d["mode"], "PASS" if d["pass"] else "FAIL"))' "$f"
+            done
+            echo ""
+            echo "Image sha256: \`${{ steps.bytes.outputs.sha256 }}\` (${{ steps.bytes.outputs.bytes }} bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the probed image and the probe evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootusb-probed
+          path: |
+            art/Sse42Hv_BootUSB.img
+            art/Sse42Hv_BootUSB.img.sha256
+            art/RELEASE_NOTES.md
+            art/bootusb_verify.json
+            art/bootusb_layout.json
+            probe/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show the captured menu text
+        if: always()
+        run: |
+          for f in probe/com1_*.out; do
+            [ -e "$f" ] || continue
+            echo "=== $f: SSE42HV-BOOTMENU marker stream ==="
+            grep -a 'SSE42HV' "$f" | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' | head -40 || true
+          done
+
+  # ---------------------------------------------------------------------------
+  # 4) Publish: create the release, or update the one for this commit.
+  #    `needs` is what makes the probe a hard gate: no probe, no release.
+  # ---------------------------------------------------------------------------
+  publish:
+    name: publish the release - idempotent, gated on the USB probe
+    needs: [gate, image, probe]
+    if: needs.gate.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the probed image and its evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-probed
+          path: rel
+
+      - name: Publish (create, or update the existing release for this commit)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd rel
+          test -f Sse42Hv_BootUSB.img
+          test -f Sse42Hv_BootUSB.img.sha256
+          test -f RELEASE_NOTES.md
+          sha256sum -c Sse42Hv_BootUSB.img.sha256
+
+          title="Sse42Hv legacy-BIOS USB boot image ${TAG}"
+          files="Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json"
+
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            echo "release $TAG already exists - updating it in place (no duplicate, no tag move)"
+            gh release upload "$TAG" $files --clobber --repo "$REPO"
+            gh release edit "$TAG" --repo "$REPO" \
+              --title "$title" --notes-file RELEASE_NOTES.md --latest
+          else
+            echo "creating release $TAG for $SHA"
+            gh release create "$TAG" --repo "$REPO" \
+              --target "$SHA" --title "$title" --notes-file RELEASE_NOTES.md --latest \
+              $files
+          fi
+
+          url=$(gh release view "$TAG" --repo "$REPO" --json url --jq .url)
+          echo "release: $url"
+          {
+            echo "### Published release"
+            echo ""
+            echo "$url"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| tag | \`$TAG\` |"
+            echo "| commit | \`$SHA\` |"
+            echo "| image sha256 | \`$(cut -d' ' -f1 Sse42Hv_BootUSB.img.sha256)\` |"
+            echo "| image bytes | $(stat -c%s Sse42Hv_BootUSB.img) |"
+            echo "| gate | the USB/SeaBIOS probe ran on these exact bytes (job \`probe\`) |"
+          } >> "$GITHUB_STEP_SUMMARY"

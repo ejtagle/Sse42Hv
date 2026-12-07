@@ -301,6 +301,105 @@ Three jobs, each cached by the exact upstream input:
    CPU instructions and COM1 port I/O, runs a bounded CPUID/RDTSC workload and
    halts; the workflow kills Bochs after the completion marker.
 
+## The release gate: the legacy-BIOS USB boot image
+
+`release.yml` publishes the bootable USB image described in
+[`hw/release/README.md`](../hw/release/README.md).  It is not a fourth
+correctness gate - it is the distribution gate - and it is built so that it
+cannot publish from a red tree or from an unproven image.
+
+### Trigger and gating: `workflow_run`, not `needs:`
+
+The three gates are three separate workflows, so the release listens to
+**`workflow_run: [verify, build, rig]`** and then re-checks the state itself,
+instead of being a fourth workflow with `needs:`.  The alternative (one
+workflow with `needs:`) would mean moving `verify.yml`/`build.yml`/`rig.yml`
+into the release workflow, which changes what those checks are, how their
+required statuses are named, and what a "green gate" means for every PR.  The
+cost of `workflow_run` is that its event only says *one* of the three finished,
+so the `gate` job asks the Actions API for the `verify`, `build` **and** `rig`
+runs of that exact commit and fails unless all three completed successfully:
+
+```
+for wf in verify build rig; do
+  gh api "repos/$REPO/actions/workflows/$wf.yml/runs?head_sha=$SHA" ...
+done
+```
+
+It waits (bounded, 20 min) for a gate that is still running, refuses anything
+that is not `master`, and refuses a commit whose gates are red or missing.  A
+`workflow_dispatch` run goes through the same check unless `skip_gate` is
+explicitly set - and that path sets `publish=false`, so a bypassed gate can
+build and probe but never publish.
+
+### The probe is a hard dependency of the publish job
+
+```
+gate -> image -> probe -> publish        (needs: [gate, image], needs: [gate, image, probe])
+```
+
+`publish` has `needs: [gate, image, probe]` and a `if:` on the gate output, so
+a failed build **or a failed probe** means the job never starts: no release is
+created and no asset is uploaded.  The publish job also re-verifies the
+`sha256` of the image it is about to attach, and that image is the artifact the
+probe job downloaded, probed and re-uploaded - the bytes that were booted are
+the bytes that are published.
+
+### What the probe is
+
+Bochs 3.1 built here with **`--enable-vmx=2` and `--enable-usb-ohci`**, and
+**SeaBIOS** as the ROM image - the image is a legacy-BIOS image, so OVMF would
+prove nothing about it.  Three arms run on every release:
+
+| arm | transport | assertion |
+|---|---|---|
+| `usb-release` | OHCI USB mass storage (the board's path) | the released bytes reach the boot menu, the hypervisor reports `ACTIVE`, `entries=0`, `no bootable media - halting` |
+| `usb-payload` | OHCI USB mass storage | the menu lists `\shellx64.efi`, the 10 s timeout fires, the loader is `LoadImage`+`StartImage`d and prints its marker |
+| `ata-release` | plain ATA disk | the same bytes through the other transport (control) |
+
+The USB arms disable both ATA channels, so a passing USB run cannot be the ATA
+path in disguise.  `BX_VGA_DUMP` text snapshots are attached when the host's
+display backend produces them; the assertions read the COM1 capture, which
+carries both the `SSE42HV-BOOTMENU:` marker stream and the firmware console
+echo of the same screen rows (in a headless run the VGA snapshot hook can stay
+blank - that is a property of the display backend, not of the image).
+
+### Tag scheme and idempotency
+
+`usb-<YYYY.MM.DD>-<short-sha>`, from the commit's committer date and the commit
+itself.  It is monotonic (the date prefix grows), unique per commit, and never
+moved: re-running the workflow for the same commit resolves to the same tag, so
+the release is **updated in place**
+
+```
+gh release upload "$TAG" <files> --clobber
+gh release edit   "$TAG" --title ... --notes-file RELEASE_NOTES.md --latest
+```
+
+and only a commit with no release yet goes through `gh release create
+--target <sha>`.  A duplicate release for the same commit cannot be created,
+and history is never rewritten.  `--latest` keeps
+`/releases/latest` pointing at the newest published image.
+
+### What the image contains, and what it does not
+
+`\EFILDR20` (the patched DUET firmware), `\EFIVAR.BIN` (DUET's NV store),
+`\Sse42HvDxe.efi` (the prod driver profile built by this workflow) and
+`\EFI\BOOT\BOOTX64.EFI` (the boot manager).  `hw/release/verify_bootusb.py`
+parses the image independently and **fails on any other file**, so a
+proprietary payload cannot be added without failing the job.  The DUET firmware
+volume is the pinned `hw/blobs/duet/fv/Efildr20` (SHA256-checked by the
+builder): rebuilding it needs the edk2-stable201808 `GenFds` path (Python 2.7 +
+VS2019), which stays the documented CI gap below - the image provably contains
+the firmware built from this repository's patch series, and the step that would
+rebuild it is named here rather than implied.
+
+### Permissions
+
+`contents: read` + `actions: read` for the workflow; the `publish` job alone
+raises `contents: write`, and it uses `GITHUB_TOKEN`.  No credential is read
+from any keystore and no secret is stored.
+
 ## The KAT total: why it is measured, not asserted as 171
 
 `README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the

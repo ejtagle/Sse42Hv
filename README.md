@@ -11,6 +11,37 @@ silicon actually is.
 > condition 3 of the driver licence requires a distributor to disclose that.
 > See [Emulated features and disclosure](#9-emulated-features-and-disclosure).
 
+## Download: the legacy-BIOS USB boot image
+
+Every green `master` publishes a **bootable USB image** for legacy-BIOS
+machines, built by CI from that commit and probed in Bochs/SeaBIOS (as a USB
+mass-storage device and as an ATA disk) before it is attached:
+
+**[github.com/ejtagle/Sse42Hv/releases/latest](https://github.com/ejtagle/Sse42Hv/releases/latest)**
+- asset `Sse42Hv_BootUSB.img` (+ `.sha256`), tag `usb-<date>-<short-sha>`.
+
+Write it **in raw/DD mode** (Rufus: choose the `.img`, keep *DD image*; Linux:
+`dd if=Sse42Hv_BootUSB.img of=/dev/sdX bs=4M conv=fsync`).  The chain is
+
+```
+BIOS -> MBR -> FAT32 boot sector -> EFILDR20 (patched DUET, our firmware) ->
+Sse42Hv boot manager (\EFI\BOOT\BOOTX64.EFI) -> loads \Sse42HvDxe.efi FIRST ->
+the boot loader you select -> its ExitBootServices -> deferred VMLAUNCH
+```
+
+The boot manager refuses to boot anything if the hypervisor does not come up
+(`DRIVER FAILED - not starting anything`), then lists every bootable EFI loader
+it can find (`\EFI\BOOT\BOOTX64.EFI`, Windows, Ubuntu/Fedora/Debian/openSUSE
+shims and grubs, rEFInd, systemd-boot, a UEFI shell) with its volume, size and
+path, and boots the first entry after a 10 s timeout.  The status block above
+the menu shows the hypervisor as live (KAT passed, VMXON done), the logical CPU
+count from the MADT and whether S3 is armed (`\_S3` still in the DSDT).
+
+The image contains **only this project's code plus BSD-licensed DUET**: no
+WinPE, no Microsoft file, freely redistributable.  It is 257.5 MiB because
+FAT32 requires at least 65525 clusters and the driver's NV store needs 4 KiB
+clusters - the arithmetic is in [`hw/release/README.md`](hw/release/README.md).
+
 ## 1. What it is
 
 `Sse42HvDxe` is a single X64 UEFI driver (`Sse42HvDxe.inf`, module type
@@ -686,7 +717,25 @@ powershell -ExecutionPolicy Bypass -File tools\build_hw.ps1 -Profile hw ^
 call hw\duet\scripts\build_duet_rel.cmd
 call hw\duet\scripts\build_fv.cmd
 call hw\duet\scripts\build_image.cmd
+
+:: the released legacy-BIOS USB image (driver + boot manager + DUET firmware)
+powershell -ExecutionPolicy Bypass -File .github\scripts\build-profiles.ps1 ^
+    -EdkRoot C:\edk2 -RepoRoot . -OutDir out\release-efi -Profiles prod
+powershell -ExecutionPolicy Bypass -File .github\scripts\build-bootmenu.ps1 ^
+    -EdkRoot C:\edk2 -RepoRoot . -OutDir out\bootusb
+python hw\release\mk_bootusb.py --driver out\release-efi\Sse42HvDxe_prod.efi ^
+    --bootmenu out\bootusb\Sse42HvBootMenu.efi --out out\Sse42Hv_BootUSB.img ^
+    --json out\bootusb_layout.json
+python hw\release\verify_bootusb.py out\Sse42Hv_BootUSB.img --layout out\bootusb_layout.json
+:: and the emulator proof (Bochs + SeaBIOS, USB mass storage or ATA)
+python hw\release\probe_bootusb.py --bochs <bochs.exe> --bios <bios.bin> ^
+    --vgarom <vgabios.bin> --image out\Sse42Hv_BootUSB.img --mode usb ^
+    --out-dir out\probe --tag usb-release
 ```
+
+[`hw/release/README.md`](hw/release/README.md) documents the image layout, the
+257.5 MiB floor, the write mode, the probe and exactly what the image contains;
+`.github/workflows/release.yml` is the pipeline that publishes it.
 
 The EDK II module is also buildable directly from its DSC (`Sse42HvDxe.dsc`,
 X64, CLANGPDB or the GCC family).  The build helper scripts are the ones that
