@@ -722,43 +722,48 @@ BootBzImage (
     }
   }
   //
-  // The protocol's default load address is 0x100000, but that region is already
-  // owned by firmware here.  Modern bzImages are relocatable (setup header
-  // 0x234 bit 0): any 2 MB-aligned address at or above 0x100000 works provided
-  // boot_params.code32_start is updated to match.
+  // The compressed image and the decompressed kernel must NOT occupy the same
+  // address: the decompressor reads the compressed stream while writing the
+  // output.  pref_address (setup header 0x258) is the *output* address the
+  // kernel was linked for (CONFIG_PHYSICAL_START); reserve that region, then
+  // place the compressed image somewhere else below 1 GiB and point
+  // code32_start at it.
   //
   if ((*(UINT16 *)(Image + 0x234) & 0x0001) == 0) {
     Serial ("[SELFTEST] bzImage: kernel is not relocatable\r\n");
     return FALSE;
   }
   {
-    EFI_PHYSICAL_ADDRESS  Search;
+    EFI_PHYSICAL_ADDRESS  Pref     = (EFI_PHYSICAL_ADDRESS)(*(UINT32 *)(Image + 0x258));
+    EFI_PHYSICAL_ADDRESS  Output   = Pref;
+    EFI_PHYSICAL_ADDRESS  Input    = 0x40000000;
     UINTN                 InitSize = *(UINT32 *)(Image + 0x260);
-    UINTN                 Pages  = EFI_SIZE_TO_PAGES ((InitSize > KernelBytes) ? InitSize : KernelBytes);
+    UINTN                 OutPages = EFI_SIZE_TO_PAGES ((InitSize > KernelBytes) ? InitSize : KernelBytes);
+    UINTN                 InPages  = EFI_SIZE_TO_PAGES (KernelBytes);
 
-    //
-    // Try the kernel's preferred address first (setup header 0x258).  The
-    // decompressor relocates itself there anyway, so placing it there avoids a
-    // pointless - and collision-prone - copy.  Fall back to any 2 MB-aligned
-    // region below 1 GB.
-    //
-    Search     = (EFI_PHYSICAL_ADDRESS)(*(UINT32 *)(Image + 0x258));
-    KernelPhys = Search;
-    if ((Search < 0x100000) || ((Search & 0x1FFFFF) != 0) ||
+    if ((Pref < 0x100000) || ((Pref & 0x1FFFFF) != 0) ||
         EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType,
-                                       Pages, &KernelPhys))) {
-      Search = 0x40000000;
-      if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
-                                         Pages + 512, &Search))) {
-        Serial ("[SELFTEST] bzImage: kernel allocation failed\r\n");
-        return FALSE;
-      }
-      KernelPhys = (Search + 0x1FFFFF) & ~((EFI_PHYSICAL_ADDRESS)0x1FFFFF);
+                                       OutPages, &Output))) {
+      Serial ("[SELFTEST] bzImage: cannot reserve the decompression output at ");
+      SerialHex ((UINT64)Pref);
+      Serial ("\r\n");
+      return FALSE;
     }
-    Code32     = (UINT32)KernelPhys;
-    Serial ("[SELFTEST] bzImage: pref=");
-    SerialHex ((UINT64)(*(UINT32 *)(Image + 0x258)));
-    Serial (" placed at ");
+    if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType,
+                                       InPages + 512, &Input))) {
+      Serial ("[SELFTEST] bzImage: input allocation failed\r\n");
+      return FALSE;
+    }
+    KernelPhys = (Input + 0x1FFFFF) & ~((EFI_PHYSICAL_ADDRESS)0x1FFFFF);
+    if ((KernelPhys < Output + (EFI_PHYSICAL_ADDRESS)OutPages * 4096) &&
+        (KernelPhys + (EFI_PHYSICAL_ADDRESS)InPages * 4096 > Output)) {
+      Serial ("[SELFTEST] bzImage: input and output overlap - refusing\r\n");
+      return FALSE;
+    }
+    Code32 = (UINT32)KernelPhys;
+    Serial ("[SELFTEST] bzImage: output=");
+    SerialHex ((UINT64)Output);
+    Serial (" input=");
     SerialHex ((UINT64)KernelPhys);
     Serial ("\r\n");
   }
@@ -773,12 +778,10 @@ BootBzImage (
   *(UINT32 *)(BootParams + BP_CODE32_START)  = Code32;
 
   //
-  // Tell the decompressor where we actually put it: pref_address (0x258) is the
-  // address it will relocate itself to, and the kernel reports it as its
-  // physical base.  Leaving the image's own value (0x1000000 here) makes it
-  // relocate into memory this firmware already owns.
+  // pref_address (setup header 0x258) is the decompression output address and
+  // is left at the image's CONFIG_PHYSICAL_START value; code32_start points at
+  // the separate compressed-image copy placed above.
   //
-  *(UINT32 *)(BootParams + 0x258) = (UINT32)KernelPhys;
 
   ZeroMem ((VOID *)(UINTN)CmdLinePhys, 4096);
   AsciiStrCpyS ((CHAR8 *)(UINTN)CmdLinePhys, 1024, mCmdLine);
