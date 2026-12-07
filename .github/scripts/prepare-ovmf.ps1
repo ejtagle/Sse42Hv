@@ -179,6 +179,11 @@ if ($dsc -notmatch '-Wno-maybe-uninitialized') {
 }
 [System.IO.File]::WriteAllText($dscPath, $dsc)
 Write-Output "patched ${dscPath}: DEBUG_INFO + no-ASSERT + serial base 0x2F8"
+foreach ($probe in @('PcdPeiMemoryBinsEnable', 'PcdAcpiS3Enable', 'PcdEntryPointOverrideFwCfgVarName', 'PcdImageProtectionPolicy', 'PcdDebugIoPort')) {
+    Select-String -Path $dscPath -Pattern $probe | ForEach-Object {
+        Write-Output ("PCD {0}: {1}" -f $probe, $_.Line.Trim())
+    }
+}
 
 # The driver's DSC maps SerialPortLib to its own bounded 16550 library, which
 # also owns Sse42HvDebugRing.c.  OVMF's global SerialPortLib is a different
