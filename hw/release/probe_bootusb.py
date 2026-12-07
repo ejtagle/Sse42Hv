@@ -34,6 +34,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -121,14 +122,19 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bochs", required=True, help="bochs executable")
     parser.add_argument("--bios", required=True, help="SeaBIOS rom image")
-    parser.add_argument("--bios-addr", default="0xfffc0000",
-                        help="romimage address (0xfffc0000 for a 256 KiB SeaBIOS)")
+    parser.add_argument("--bios-addr", default="",
+                        help="romimage address; default is 4 GiB - the ROM size, "
+                             "which is where a SeaBIOS image must be mapped "
+                             "(256 KiB -> 0xfffc0000, 512 KiB -> 0xfff80000)")
     parser.add_argument("--vgarom", required=True, help="VGABIOS image")
     parser.add_argument("--image", required=True, help="the .img to boot (never modified)")
     parser.add_argument("--mode", choices=("usb", "ata"), default="usb")
     parser.add_argument("--usb-hc", choices=("ohci", "uhci", "ehci"), default="ohci")
     parser.add_argument("--usb-port", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=240, help="hard timeout")
+    parser.add_argument("--boot-deadline", type=int, default=90,
+                        help="fail fast when the firmware has produced no "
+                             "SSE42HV-BOOTMENU marker by this many seconds")
     parser.add_argument("--mem-mb", type=int, default=1024)
     parser.add_argument("--ips", type=int, default=200000000)
     parser.add_argument("--out-dir", required=True)
@@ -142,7 +148,27 @@ def main(argv=None) -> int:
                         help="regex that must NOT appear in the COM1 capture")
     args = parser.parse_args(argv)
 
+    #
+    # The firmware address is a property of the image, not a constant: a ROM is
+    # mapped so that it ends at 4 GiB.  The old default (0xfffc0000) silently
+    # assumed a 256 KiB SeaBIOS; a distro that ships 128 KiB or 512 KiB then
+    # boots nothing and the arm looks like a hung image instead of a wrong
+    # mapping.  Derive it and record it.
+    #
+    bios_bytes = os.path.getsize(args.bios)
+    with open(args.bios, "rb") as bios_handle:
+        bios_sha256 = hashlib.sha256(bios_handle.read()).hexdigest()
+    if args.bios_addr:
+        bios_addr = args.bios_addr
+    else:
+        bios_addr = "0x%08x" % (0x100000000 - bios_bytes)
+        if bios_bytes & (bios_bytes - 1) or bios_bytes < 0x10000:
+            raise SystemExit("--bios %r is %d bytes, not a power-of-two ROM "
+                             "image; pass --bios-addr explicitly" % (args.bios, bios_bytes))
+    args.bios_addr = bios_addr
+
     args.image = os.path.abspath(args.image)
+
     os.makedirs(args.out_dir, exist_ok=True)
     args.com1 = os.path.join(args.out_dir, "com1_%s.out" % args.tag)
     args.com2 = os.path.join(args.out_dir, "com2_%s.out" % args.tag)
@@ -205,9 +231,20 @@ def main(argv=None) -> int:
                     if score > best_score:
                         best_score = score
                         best_screen = snapshot
-                if args.stop_marker and re.search(args.stop_marker, read_text(args.com1)):
+                com1_now = read_text(args.com1)
+                if args.stop_marker and re.search(args.stop_marker, com1_now):
                     stop_reason = "stop-marker"
                     time.sleep(1.0)
+                    break
+                #
+                # Fail fast when the firmware never even starts the image: a
+                # 240 s silent timeout says nothing, while "no boot-menu marker
+                # after 90 s" names the stage that is broken (firmware/ROM
+                # mapping/transport) instead of the image's own assertions.
+                #
+                if (args.boot_deadline and (time.time() - started) >= args.boot_deadline
+                        and COM1_MARKERS not in com1_now):
+                    stop_reason = "no-boot-marker"
                     break
                 time.sleep(0.25)
         finally:
@@ -232,6 +269,20 @@ def main(argv=None) -> int:
     failures = []
     if stop_reason == "process-exited" and process.returncode not in (0, None):
         failures.append("bochs exited with %r before the stop marker" % process.returncode)
+    if stop_reason == "no-boot-marker":
+        #
+        # Nothing of the image ran.  Name the invocation inputs, because that is
+        # what is in scope here: firmware image and its mapping, the transport,
+        # and what COM1 actually carried.  Without this the job only said
+        # "process completed with exit code 1".
+        #
+        tail = " / ".join(line for line in com1.splitlines() if line.strip())[-400:]
+        failures.append(
+            "the firmware produced no %s marker within %d s (BIOS %s, %d bytes, "
+            "sha256 %s, romimage at %s, mode=%s hc=%s); COM1 carried %d bytes%s"
+            % (COM1_MARKERS, args.boot_deadline, os.path.basename(args.bios),
+               bios_bytes, bios_sha256, args.bios_addr, args.mode, args.usb_hc,
+               len(com1), (": " + repr(tail)) if tail else " (nothing)"))
     for pattern in args.require:
         if not re.search(pattern, com1):
             failures.append("COM1 is missing required %r" % pattern)
@@ -254,6 +305,8 @@ def main(argv=None) -> int:
         "image_bytes": os.path.getsize(args.image),
         "bochs": os.path.abspath(args.bochs),
         "bios": os.path.abspath(args.bios),
+        "bios_bytes": bios_bytes,
+        "bios_sha256": bios_sha256,
         "bios_addr": args.bios_addr,
         "bochsrc": os.path.abspath(cfg),
         "wall_s": wall,
@@ -291,6 +344,24 @@ def main(argv=None) -> int:
         print("PROBE %s: FAIL" % args.tag)
         for failure in failures:
             print("  - " + failure)
+        #
+        # GitHub only keeps the job log behind a login; annotations are public
+        # and are the trace the next reader of a red run actually sees.  Emit
+        # the failure and the COM1 tail as annotations, one line each, with the
+        # newlines GitHub needs escaped.
+        #
+        def annotate(title, message):
+            text = re.sub(r"[\r\n]+", " ", message)[:1800]
+            print("::error title=%s::%s" % (title, text))
+
+        annotate("PROBE %s FAIL" % args.tag, " | ".join(failures))
+        tail_lines = [line for line in com1.splitlines() if line.strip()][-4:]
+        if tail_lines:
+            annotate("PROBE %s COM1 tail" % args.tag, " / ".join(tail_lines))
+        else:
+            annotate("PROBE %s COM1 tail" % args.tag,
+                     "COM1 is empty (%d bytes); BIOS=%s bytes sha256=%s at %s"
+                     % (len(com1), bios_bytes, bios_sha256, args.bios_addr))
         return 1
 
     print("PROBE %s: PASS" % args.tag)

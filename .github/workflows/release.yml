@@ -441,7 +441,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bochs-bin
-          key: bochs-release-v1-${{ runner.os }}-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
+          key: bochs-release-v2-${{ runner.os }}-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
 
       - name: Normalize the patch series to LF
         run: |
@@ -506,6 +506,15 @@ jobs:
           cp bochs-src/bochs/bochs bochs-bin/bochs
           cp bochs-src/bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin bochs-bin/
           cp bochs-src/bochs/bios/BIOS-bochs-latest bochs-bin/ || true
+          # The SeaBIOS the probe boots is part of the pinned Bochs tree.  Using
+          # it (instead of whatever /usr/share/seabios/bios.bin the runner image
+          # ships that week) removes the only unpinned input from the probe: a
+          # distro SeaBIOS with a different size or boot behaviour changes the
+          # ROM mapping and the boot path under the image, which surfaced as a
+          # silent 240 s timeout in the USB arm, not as an image failure.
+          if [ -f bochs-src/bochs/bios/SeaBIOS/bios.bin-1.16.0 ]; then
+            cp bochs-src/bochs/bios/SeaBIOS/bios.bin-1.16.0 bochs-bin/
+          fi
           chmod +x bochs-bin/bochs
           ( cd bochs-bin && sha256sum bochs > SHA256SUMS && cat SHA256SUMS )
 
@@ -513,14 +522,27 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x bochs-bin/bochs
-          bios_addr=0xfffe0000
-          size=$(stat -c%s /usr/share/seabios/bios.bin)
-          if [ "$size" -gt 131072 ]; then bios_addr=0xfffc0000; fi
-          echo "seabios $size bytes -> romimage address $bios_addr"
+          # The firmware is pinned: the Bochs tree ships SeaBIOS 1.16.0 (the
+          # image the local green probe used).  Only fall back to the
+          # distribution copy - and say so - when the cache predates the pin.
+          if [ -f bochs-bin/bios.bin-1.16.0 ]; then
+            bios="$PWD/bochs-bin/bios.bin-1.16.0"
+            echo "PROBE_BIOS=$bios" >> "$GITHUB_ENV"
+            echo "SeaBIOS: pinned Bochs tree copy"
+          else
+            bios=/usr/share/seabios/bios.bin
+            echo "PROBE_BIOS=$bios" >> "$GITHUB_ENV"
+            echo "SeaBIOS: distribution copy (pinned Bochs tree copy absent)"
+          fi
+          size=$(stat -c%s "$bios")
+          echo "PROBE_BIOS_BYTES=$size" >> "$GITHUB_ENV"
+          echo "probe firmware: $bios  $size bytes  sha256=$(sha256sum "$bios" | cut -d' ' -f1)"
+          bios_addr=$(python3 -c 'import sys; n=int(sys.argv[1]); print("0x%08x" % (0x100000000 - n))' "$size")
+          echo "probe firmware romimage address: $bios_addr"
           work="$(mktemp -d)"
           cat > "$work/probe.bxrc" <<EOF
           megs: 32
-          romimage: file=/usr/share/seabios/bios.bin, address=$bios_addr
+          romimage: file=$bios, address=$bios_addr
           vgaromimage: file=$PWD/bochs-bin/VGABIOS-lgpl-latest.bin
           cpu: count=1, model=core2_penryn_t9600, ips=100000000
           display_library: nogui
@@ -567,12 +589,9 @@ jobs:
       - name: "PROBE (USB, gate): released bytes boot to the menu"
         run: |
           set -euo pipefail
-          bios_addr=0xfffe0000
-          size=$(stat -c%s /usr/share/seabios/bios.bin)
-          if [ "$size" -gt 131072 ]; then bios_addr=0xfffc0000; fi
           python3 hw/release/probe_bootusb.py \
             --bochs "$PWD/bochs-bin/bochs" \
-            --bios /usr/share/seabios/bios.bin --bios-addr "$bios_addr" \
+            --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
             --image art/Sse42Hv_BootUSB.img --mode usb --usb-hc ohci \
             --seconds 240 --out-dir probe --tag usb-release \
@@ -590,12 +609,9 @@ jobs:
       - name: "PROBE (USB, payload): the menu enumerates and boots a loader"
         run: |
           set -euo pipefail
-          bios_addr=0xfffe0000
-          size=$(stat -c%s /usr/share/seabios/bios.bin)
-          if [ "$size" -gt 131072 ]; then bios_addr=0xfffc0000; fi
           python3 hw/release/probe_bootusb.py \
             --bochs "$PWD/bochs-bin/bochs" \
-            --bios /usr/share/seabios/bios.bin --bios-addr "$bios_addr" \
+            --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
             --image art/Sse42Hv_BootUSB_probe.img --mode usb --usb-hc ohci \
             --seconds 240 --out-dir probe --tag usb-payload \
@@ -617,12 +633,9 @@ jobs:
       - name: "PROBE (ATA, control): the same bytes as a plain ATA disk"
         run: |
           set -euo pipefail
-          bios_addr=0xfffe0000
-          size=$(stat -c%s /usr/share/seabios/bios.bin)
-          if [ "$size" -gt 131072 ]; then bios_addr=0xfffc0000; fi
           python3 hw/release/probe_bootusb.py \
             --bochs "$PWD/bochs-bin/bochs" \
-            --bios /usr/share/seabios/bios.bin --bios-addr "$bios_addr" \
+            --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
             --image art/Sse42Hv_BootUSB.img --mode ata \
             --seconds 240 --out-dir probe --tag ata-release \
