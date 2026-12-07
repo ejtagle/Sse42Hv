@@ -31,10 +31,14 @@ CFLAGS=(
 )
 
 build_init() {
-    local define="$1"
+    local define="${1:-}"
     local output="$2"
+    local extra=()
+    # An empty "$define" would reach gcc as an empty file name ("cannot find
+    # : No such file or directory"), so only pass the flag when it is set.
+    if [ -n "$define" ]; then extra=("$define"); fi
     # shellcheck disable=SC2086
-    $CC "${CFLAGS[@]}" "$define" -Wl,-e,_start -Wl,--build-id=none \
+    $CC "${CFLAGS[@]}" "${extra[@]}" -Wl,-e,_start -Wl,--build-id=none \
         -o "$output" "$ROOT/hw/ci/guest/init.c"
     if readelf -l "$output" 2>/dev/null | grep -q 'INTERP'; then
         echo "init is dynamically linked (PT_INTERP present): $output" >&2

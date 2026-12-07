@@ -386,6 +386,9 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x .github/scripts/*.sh || true
+          # The per-variant tee below opens its log before pwsh runs and
+          # prepare-ovmf.ps1 is what normally creates this directory.
+          mkdir -p out/ci-rig
           for variant in launcher linux x2; do
             echo "=== $variant ==="
             # Our package only: a stale AutoGen.h would compile the previous
@@ -405,7 +408,9 @@ jobs:
                    -PythonCommand python3 \
                    -Threads 4 2>&1 | tee "out/ci-rig/prepare_$variant.log"; then
               details="$(grep -E 'Exception|error:|Error|FAILED|does not|missing|compiled as|throw' "out/ci-rig/prepare_$variant.log" 2>/dev/null | tail -5 | tr '\n' ' ' | cut -c1-1800 || true)"
-              echo "::error title=OVMF $variant BUILD FAILED::${details:-$(tail -8 "out/ci-rig/prepare_$variant.log" 2>/dev/null | tr '\n' ' ' | cut -c1-1800)}"
+              msg="${details:-$(tail -8 "out/ci-rig/prepare_$variant.log" 2>/dev/null | tr '\n' ' ' | cut -c1-1800 || true)}"
+              if [ -z "$msg" ]; then msg="unknown (prepare log empty; the pwsh process produced no output)"; fi
+              echo "::error title=OVMF $variant BUILD FAILED::$msg"
               exit 1
             fi
           done
