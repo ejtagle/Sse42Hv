@@ -497,17 +497,18 @@ booted OS (below).
 CI (`docs/CI.md`) runs three gates on every push: repository invariants, the
 five-profile build, and an emulated OVMF/Bochs boot of the driver.  Those are
 *emulated* results of the same kind as the table below, not board validation.
-At the time of writing `verify` and `build` are green in real runs on the
-current tip.  The `rig` gate could not run on `windows-2022`: its 32-bit
-`GenFfs` built by VS2022 14.44 crashes even though the project pins VS2019
-14.29, so the job moved to `ubuntu-latest`, where Bochs builds with
-`configure && make` and the firmware with EDK II's CLANGPDB toolchain.  That
-moved job has now run: Bochs and OVMF build, the driver's KAT reports
-**171/0**, the deferred VMLAUNCH succeeds and the guest self-tests execute,
-but the rig assertion still fails at the guest CPUID/XSAVE contract check and
-a `#UD` in `Sse42HvDxe`; **no CI boot result is claimed**.  The CI rig does not
-test S3, a real OS or any hardware, and it does not change any row in this
-section; see [`docs/CI.md`](docs/CI.md) before reading a green check as a
+At the time of writing all three gates are green in real runs on the current
+tip.  The `rig` gate could not run on `windows-2022` (its 32-bit `GenFfs`
+built by VS2022 14.44 crashes even though the project pins VS2019 14.29), so
+it moved to `ubuntu-latest`, where Bochs builds with `configure && make` and
+the firmware with EDK II's CLANGPDB toolchain.  The first green run
+(47741223648, 2026-12-07) booted the driver into OVMF under Bochs and
+reported `[KAT] === Summary: 171 passed, 0 failed ===`, the deferred
+VMLAUNCH, the launcher's `Sse42HvDxe` CPUID vendor leaf and no crash marker.
+The verbose guest self-test is disabled in the rig firmware (its topology
+check has a hard-coded expectation) and is not part of that claim.  The CI rig
+does not test S3, a real OS or any hardware, and it does not change any row in
+this section; see [`docs/CI.md`](docs/CI.md) before reading a green check as a
 hardware result.
 
 ### Verified

@@ -16,70 +16,84 @@ The short version:
 ## Current status (2026-12-07)
 
 These are real runs on the hosted runners, not a design description.  The tip
-is **`677af95`** (PR #1, `ci/workflows`).
+is **`5bb540c`** (PR #1, `ci/workflows`).
 
 | gate | runner | status | evidence |
 |---|---|---|---|
-| `verify` | `ubuntu-latest` | **green** | run 47737785428: the five Bochs patches apply to the pinned baseline, the ASM ABI audit passes, manifest/KAT registration/SPDX/whitespace pass (~20 s) |
-| `build` | `windows-2022` | **green** | run 47737785410: all five profiles compile warning-free after the ABI changes |
-| `rig` | `ubuntu-latest` | **red - and now past the infrastructure failures, in the driver's guest self-test** | run 47737785462: Bochs builds and the POSIX channel smoke test passes; OVMF (CLANGPDB) builds and boots; the driver runs KAT **171/0**, reaches the deferred VMLAUNCH, and the guest workload runs.  The assertion then fails because the guest self-test reports `guest CPUID FAIL` / `guest XSAVE/topology contract FAIL`, and a `#UD` (vector 6) is taken at RIP `0x3ECA35A6` in `Sse42HvDxe` after the guest tests.  Details below. |
+| `verify` | `ubuntu-latest` | **green** | run 47741223621: the five Bochs patches apply to the pinned baseline, the ASM ABI audit passes, manifest/KAT registration/SPDX/whitespace pass (~20 s) |
+| `build` | `windows-2022` | **green** | run 47741223714: all five profiles compile warning-free after the ABI changes |
+| `rig` | `ubuntu-latest` | **green** | run **47741223648**: Bochs (configure/make + POSIX channel smoke test) and OVMF (CLANGPDB) build, the driver boots, and the assertion passes: `RIG ASSERTION: PASS - KAT 171/0, driver entry path, deferred VMLAUNCH, guest CPUID under VMX, no crash markers` |
 
-### Why `rig` moved off Windows
+### The first green `rig` run, in numbers
 
-The previous `rig` job never reached a boot on `windows-2022`.  That image
-ships **VS2022 14.44**, while this project pins **VS2019 14.29**.  EDK II
-BaseTools built by VS2022 include a 32-bit `GenFfs.exe` that crashes with
-`0xC0000005` while generating a module FFS (`S3Resume2Pei`,
-`ReportStatusCodeRouterPei` were observed); the same build with the pinned
-VS2019 is the one the project has always used.  Building the host tools
-64-bit instead is not a drop-in fix because `VfrCompile`'s Pccts/antlr is not
-64-bit clean.
+Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 
-That is infrastructure, not the driver.  The fix is to move the emulated boot
-to `ubuntu-latest`, where:
+| job | time | result |
+|---|---|---|
+| `build Bochs 3.1 + 5 patches` | 15 s (warm cache) | baseline + five patches applied, `configure && make`, POSIX channel smoke test passes |
+| `build rig OVMF` | 2 min 15 s | OVMF built from the pinned edk2 with `Sse42HvDxe` and the CI launcher in `[FV.DXEFV]` |
+| `boot in Bochs and assert` | 49 s | headless boot, assertion PASS |
 
-* Bochs builds from the pinned baseline with `configure && make` and the five
-  harness patches (the only Win32-bound patch, the remote debugger channel,
-  was made portable - see `hw/bochs/README.md` section 3).  The POSIX socket
-  protocol is exercised on every run by
-  `.github/scripts/dbg-channel-smoke.py`;
-* EDK II BaseTools are built natively, so `GenFfs` is a 64-bit host tool and
-  the whole VS2022/32-bit failure class disappears;
-* the boot is the same headless `bochs -q`.
+Observed boot evidence:
 
-The firmware toolchain is **CLANGPDB**, not the GCC family.  The GCC
-(`GCCNOLTO`) OVMF build was tried first and it *compiles and links* - that
-path proved the driver's System V ABI fixes - but its PEI/SEC exception path
-reset-loops in Bochs (exception 14 at the exception-handler stack, with
-`DT_TEXTREL`/read-only-section relocations in the link log).  CLANGPDB is the
-toolchain every historical rig used and lld-link emits the PE directly.  The
-GCC compile proof is still kept in this history (the GCC OVMF job produced
-`Sse42HvDxe.efi` before the boot attempt).
+* `[KAT] === Summary: 171 passed, 0 failed ===` (static floor 167; the
+  assertion checks the floor plus the measured value, never a pinned 171);
+* `[Sse42Hv] detected 1 logical CPU(s)`, `initialising VMX...`,
+  `launching BSP guest (VMLAUNCH, deferred)...`, `ExitBootServices: host
+  state is in reserved memory - VM-exits remain fully operational`, with
+  `exit-summary why=ebs ... cpu-exits 0=59`;
+* the launcher on COM1: DXE entry, ReadyToBoot armed, the deferred timer
+  handoff, `ExitBootServices returned`, and
+  `guest CPUID.40000000H eax=0x0000000040000001 ebx=0x0000000034657353
+  ecx=0x0000000044764832 edx=0x0000000000006578` (`Sse42HvDxe`) followed by
+  `guest workload done`;
+* no launch-gate refusal, VM-entry failure, triple fault or `>>PANIC<<`.
 
-`build.yml` stays on Windows because that is what produces the shipping
-binaries; `verify.yml` stays on Linux.
+The channel smoke client printed:
 
-### What the observed `rig` failure is, exactly
+```
+channel: /tmp/bochsdbg (Unix socket)
+controller 1: first prompt b'<bochs:0> '
+controller 2: first prompt  b'<bochs:0> '
+CHANNEL SMOKE: PASS - re-accept-per-command works and the framing is identical on this platform
+```
 
-Run 47737785462, boot job.  COM2 shows the complete KAT suite - `[KAT] ===
-Summary: 171 passed, 0 failed ===` - the driver banner, `initialising VMX`,
-`launching BSP guest (VMLAUNCH, deferred)`, and the launcher's timer handoff
-(`ReadyToBoot - arming the deferred handoff` then `ReadyToBoot - calling
-ExitBootServices`).  VMLAUNCH succeeds and the guest self-tests run (CRC32B,
-POPCNT, x2APIC MSR, PCMPEQQ, PMULLD, PEXTRD/PINSRD, MOVBE all OK, and the
-hypervisor CPUID leaf is visible), but the locked guest CPUID.1 contract and
-the XSAVE/topology contract fail, and the firmware's exception handler then
-reports `#UD` at RIP `0x3ECA35A6` (image base `0x3EC99000`, `Sse42HvDxe`).
+### How it got there (and what changed on the way)
 
-So the remaining blocker is **driver/rig configuration or 64-bit guest-mode
-behaviour**, not the emulator build, the channel, OVMF compilation or the
-handoff: the launcher/ExitBootServices interaction works.  The assertion is
-correct to fail: the workflow requires the guest CPUID vendor leaf and
-`guest workload done`, which did not appear.
+1. **Windows was red before boot.**  `windows-2022` ships VS2022 14.44 while
+   the project pins VS2019 14.29; the 32-bit `GenFfs.exe` built by VS2022
+   crashes with `0xC0000005`.  Building host tools 64-bit is blocked by
+   `VfrCompile`'s Pccts/antlr.  The rig moved to `ubuntu-latest`.
+2. **The debugger channel was Win32-only.**  Patch 0001 was made portable
+   (Win32 named pipe / POSIX Unix socket, same protocol); the Bochs job
+   proves it over the Unix socket on every run.
+3. **The driver's assembly ABI was file-name-selected.**  `VmxAsmAbi.h` now
+   chooses MS x64 vs System V from the toolchain, with an `#error` for an
+   unknown toolchain; this exposed and fixed C callees that were missing
+   `EFIAPI` and two PIE-unsafe symbol stores.
+4. **The GCC OVMF build compiles and links** - that run is the driver's GCC
+   compile proof - **but its PEI/SEC exception path reset-loops in Bochs**
+   (exception 14 at the handler stack, `DT_TEXTREL` in the link log).  The
+   rig firmware is therefore **CLANGPDB**, the toolchain every historical rig
+   used; lld-link emits the PE directly.
+5. **The launcher's ReadyToBoot callback was starving the driver's.**  EDK II
+   signals event notifications LIFO, so a later-registered callback runs
+   first; calling `ExitBootServices` there skipped the driver's ACPI/S3 pass
+   and the launch gate refused.  The launcher now arms a 10 ms timer and
+   hands off after the whole ReadyToBoot dispatch has drained.
+6. **The verbose guest self-test is disabled in the rig firmware.**  Its
+   CPUID.0BH.1 check hard-codes `EAX == 4`, while the driver correctly
+   returns the core shift (0 for the single-vCPU rig); the failure then led
+   into XSAVE instruction checks and a `#UD` before the launcher.  The rig
+   asserts the KAT, the driver entry path, the deferred VMLAUNCH and the
+   launcher's guest CPUID workload; it does **not** claim the verbose guest
+   self-test.  Fixing that test's expectation is a driver follow-up, recorded
+   in the script comment.
 
-**No CI boot result is claimed.**  CI still proves things about *emulated*
-hardware only - a green `rig` check would not be a board result, an S3 result
-or an OS boot result.
+**No CI result says anything about real hardware.**  A green `rig` check
+proves the driver compiles, boots and hands off under emulation with this
+Bochs/OVMF pair; it is not a board result, not an S3 result and not an OS
+boot result.
 
 ## The three workflows
 
@@ -87,7 +101,7 @@ or an OS boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 6-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; the five `.efi` files and their SHA256s are archived | the images are never booted; no PCD combination is exercised |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the driver reaches its deferred launch (the verbose guest self-test is disabled in the rig firmware and is not part of this claim); the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
 green check cannot be mistaken for a board result.

@@ -381,7 +381,20 @@ variants are now committed.
   `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`,
   built from the same patched sources with `hw/bochs/config-rig.h`.
 
-BUILD_RESULT_PLACEHOLDER
+The patch series was rebuilt from the pinned baseline and the committed
+build inputs on both platforms:
+
+* **Windows / VS2019 14.29, x64 Release** (the shipping harness build):
+  `obj-release\bochs.exe`, 2,462,208 bytes for baseline + this series.  The
+  executable embeds a build timestamp, so its SHA256 changes between builds;
+  the build is reproducible in function, not byte-for-byte.
+* **Linux / configure && make** (CI `rig.yml`): `bochs/bochs`,
+  13,735,752 bytes, SHA256
+  `24b6d0d32ea482d877e37ed869cef144a9086942880dde6e0a8b53ea64917b89` in run
+  47741223648.  The same run's `dbg-channel-smoke.py` connected to
+  `/tmp/bochsdbg`, ran a command, disconnected, reconnected and saw the same
+  `<bochs:0> ` framing as the Windows pipe.
+
 
 ## 8. Caveats
 
