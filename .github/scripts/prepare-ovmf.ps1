@@ -116,6 +116,23 @@ function Set-DscPcd {
 $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000040' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $nl
+
+# FeaturePcds must live in [PcdsFeatureFlag], not [PcdsFixedAtBuild]; EDK II
+# rejects a PCD used as FeatureFlag by the module but declared FixedAtBuild
+# in the DSC (error 1002).
+function Set-DscFeaturePcd {
+    param([string]$Text, [string]$Line, [string]$NewLine)
+    $trim  = $Line.Trim()
+    $parts = $trim -split '\|', 2
+    $name  = $parts[0]
+    $value = $parts[1]
+    if ($Text -match ([regex]::Escape($name) + '\|')) {
+        return [regex]::Replace($Text, '(' + [regex]::Escape($name) + '\|)[^ \r\n]+', '${1}' + $value)
+    }
+    $anchor = '(?m)^\[PcdsFeatureFlag\]\r?\n'
+    if ($Text -notmatch $anchor) { throw "no [PcdsFeatureFlag] section to insert $name" }
+    return ([regex]$anchor).Replace($Text, "[PcdsFeatureFlag]$NewLine  $trim$NewLine", 1)
+}
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8' $nl
 
 # ---------------------------------------------------------------------------
@@ -157,7 +174,7 @@ $dsc = Set-DscPcd $dsc '  gUefiOvmfPkgTokenSpaceGuid.PcdEntryPointOverrideFwCfgV
 # before the launcher ever gets control.  Select the x2APIC platform profile
 # for the rig firmware: that is the profile the project's x2 rigs use and the
 # one the self-test is written for.
-$dsc = Set-DscPcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|TRUE' $nl
+$dsc = Set-DscFeaturePcd $dsc '  gSse42HvTokenSpaceGuid.PcdSse42HvForceX2ApicPlatform|TRUE' $nl
 
 if ($dsc -notmatch '\[PcdsPatchableInModule\]') {
     $anchor = "[Components]$nl"
