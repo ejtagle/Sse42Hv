@@ -938,6 +938,22 @@ any difference: a missing label, a PASS in one profile and FAIL in the other,
 different totals, or any failure on either side.  A test whose result depends
 on a build flag is a defect, not a footnote.
 
+One exception is defined, reported and kept short: **`RIP_PROGRESS`**.  The
+VM-exit RIP-progress detector and the KAT that proves it ran are compiled only
+with `SSE42HV_DEBUG_CHECKS` (`VmxExit.c`, next to the "deliberately excluded"
+exit-reason list), so the shipping firmware has no such label to compare
+against.  The guard treats `RIP_PROGRESS` as an expected diagnostic-only label,
+prints it with the reason and writes it into the JSON evidence
+(`diag_only_allowed`); every other diag-only label still fails, and a label
+present in the shipping capture but missing from the diagnostic one is always a
+failure - that would mean the diagnostic build dropped a test.
+
+Measured in run **47908179974** (job `KAT parity`): prod 173 passed / 0 failed
+/ 197 labels, diag 173 passed / 0 failed / 198 labels, the only difference being
+`RIP_PROGRESS`.  That run is also the record of the first version's failure: the
+guard was strict about every label, so a diagnostic-only detector made the
+whole `rig` workflow red while every required job in it was green.
+
 ## The Windows guest (`winpe.yml`) - manual and nightly, never on push
 
 `winpe.yml` is the only gate that starts a **Microsoft operating system**.  It

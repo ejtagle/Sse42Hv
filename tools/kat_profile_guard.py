@@ -19,6 +19,15 @@ built with the shipping PCD set and one with the diagnostic PCD set
 (``-DSSE42HV_DEBUG_CHECKS=1`` + ``PcdDebugPropertyMask=0x7`` + the INFO print
 level).  The tool never decides that a failure is acceptable: any failed test
 is a failure here, on either side.
+
+One exception is defined and reported, not silent: a label in
+``DIAG_ONLY_ALLOWED`` may exist only in the diagnostic capture.  Those are
+detectors whose *code* is compiled only with ``SSE42HV_DEBUG_CHECKS`` and whose
+KAT only proves the detector ran - there is no shipping counterpart to compare
+against.  The allow-list, with the reason for each entry, is printed and written
+to the JSON, and the direction that matters is still strict: a label present in
+the shipping capture and missing from the diagnostic one is always an error
+(the diagnostic build dropped a test the shipping build runs).
 """
 
 from __future__ import annotations
@@ -35,6 +44,24 @@ FAIL_RE = re.compile(r"\[KAT\]\s+FAIL\s+([A-Za-z0-9_.-]+)")
 SUMMARY_RE = re.compile(
     r"\[KAT\]\s+===\s+Summary:\s+(\d+)\s+passed,\s+(\d+)\s+failed\s+==="
 )
+
+#
+# Labels that exist ONLY in the diagnostic profile, by design, each with the
+# reason.  This is a policy decision, not a loophole: the guard's rule is that
+# one *test* must give the same answer in both profiles, and a detector whose
+# code is compiled out of the shipping build is not a different answer - it is
+# an extra check with no shipping counterpart.  Anything else stays an error,
+# and a prod-only label is always an error.  Keep the list short and justified;
+# a test that merely *happens* to differ must be fixed, not added here.
+#
+DIAG_ONLY_ALLOWED = {
+    "RIP_PROGRESS": (
+        "the VM-exit RIP-progress detector and its proof-of-run KAT are inside "
+        "#if SSE42HV_DEBUG_CHECKS (VmxExit.c, 'Deliberately excluded' comment "
+        "block); the shipping build has no such code, so there is no shipping "
+        "label to compare - it is a diagnostic, not a behaviour under test"
+    ),
+}
 
 
 @dataclass
@@ -114,6 +141,8 @@ def compare(prod: ProfileResult, diag: ProfileResult) -> list[str]:
     for label in prod_only:
         errors.append("only in %s: %s" % (prod.name, label))
     for label in diag_only:
+        if label in DIAG_ONLY_ALLOWED:
+            continue
         errors.append("only in %s: %s" % (diag.name, label))
 
     for label in sorted(set(prod.results) & set(diag.results)):
@@ -164,6 +193,11 @@ def main(argv: list[str] | None = None) -> int:
         },
         "identical": not errors,
         "errors": errors,
+        "diag_only_allowed": {
+            label: DIAG_ONLY_ALLOWED[label]
+            for label in sorted(set(diag.results) - set(prod.results))
+            if label in DIAG_ONLY_ALLOWED
+        },
     }
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
@@ -183,6 +217,8 @@ def main(argv: list[str] | None = None) -> int:
                 else "",
             )
         )
+    for label, reason in payload["diag_only_allowed"].items():
+        print("  allowed diag-only label: %s (%s)" % (label, reason))
     for error in errors:
         print("  - %s" % error)
     return 0 if not errors else 1
