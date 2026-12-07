@@ -329,7 +329,13 @@ if ($rc -ne 0) {
     exit 1
 }
 
-$warnings = @($output | Where-Object { $_ -match 'warning:' -and $_ -match 'Sse42Hv|CiLauncher' })
+# Match warnings from the staged package only.  The old filter used
+# 'Sse42Hv|CiLauncher', which also matches every absolute path in the log
+# (/home/runner/work/Sse42Hv/Sse42Hv/...) and therefore classified ten
+# upstream OVMF linker warnings as ours.
+$warnings = @($output | Where-Object {
+    $_ -match 'warning:' -and $_ -match 'edk2[\\/]Sse42Hv[\\/]'
+})
 if ($warnings.Count -gt 0) {
     Write-Output "OVMF build produced $($warnings.Count) warning(s) in the CI modules:"
     $warnings | Select-Object -First 20 | ForEach-Object { "  " + $_.Trim() }
