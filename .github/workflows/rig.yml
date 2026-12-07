@@ -517,9 +517,9 @@ jobs:
           probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
-            gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900)"
+            gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
             if [ -n "$gate" ]; then echo "::notice title=DRIVER GATE::$gate"; fi
-            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500)"
+            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500 || true)"
             if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
           if [ -s rig/assertion-evidence.txt ]; then
@@ -625,9 +625,9 @@ jobs:
           probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
-            gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900)"
+            gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
             if [ -n "$gate" ]; then echo "::notice title=DRIVER GATE::$gate"; fi
-            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500)"
+            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500 || true)"
             if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
           if [ -s rig/assertion-evidence.txt ]; then
@@ -730,9 +730,9 @@ jobs:
           probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
-            gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900)"
+            gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
             if [ -n "$gate" ]; then echo "::notice title=DRIVER GATE::$gate"; fi
-            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500)"
+            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500 || true)"
             if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
           if [ -s rig/assertion-evidence.txt ]; then
@@ -838,9 +838,9 @@ jobs:
           probe="kat_begin=$(has rig/com2.out '[KAT] === Emulator KAT harness begin ===') kat_summary=$(has rig/com2.out '[KAT] === Summary:') detected=$(has rig/com2.out '[Sse42Hv] detected') vmx=$(has rig/com2.out '[Sse42Hv] initialising VMX') launch=$(has rig/com2.out 'launching BSP guest (VMLAUNCH, deferred)') ebs=$(has rig/com2.out 'ExitBootServices: host state is in reserved memory') selftest=$(has rig/com2.out '=== GUEST SELF-TEST PASSED') cpuid=$(has rig/com1.out 'guest CPUID.40000000H') launcher_done=$(has rig/com1.out 'CI-LAUNCHER: guest workload done') kernel=$(has rig/com1.out 'Linux version 6.10.14') smp=$(has rig/com1.out 'smp: Brought up 1 node, 2 CPUs') guest_done=$(has rig/com1.out 'GUEST: DONE')"
           echo "::notice title=MARKER PROBE::$probe"
           if [ -f rig/com2.out ]; then
-            gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900)"
+            gate="$(grep -E -B3 -A2 'launch gate|FAIL-CLOSED|ACPI S3 policy|S3 ARMED|MADT-REWRITE' rig/com2.out | tr '\n' ' ' | cut -c1-1900 || true)"
             if [ -n "$gate" ]; then echo "::notice title=DRIVER GATE::$gate"; fi
-            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500)"
+            reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500 || true)"
             if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
           if [ -s rig/assertion-evidence.txt ]; then
