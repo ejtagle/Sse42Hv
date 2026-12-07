@@ -26,6 +26,9 @@ Three rules apply to this directory:
 | [`banner-support-1024x768x32.png`](banner-support-1024x768x32.png) | 26,466 | 1024x768 | `C755D727708AFE2D03051742351BB09E0BD493BF70CB0B276DF2373784EAC2A2` |
 | [`banner-splash-800x600x32.png`](banner-splash-800x600x32.png) | 70,199 | 800x600 | `B410D53646C1DD6735FCF06EDDA739D53156F697120477AE5020EEF4DD214605` |
 | [`banner-text-fallback.txt`](banner-text-fallback.txt) | text | 80x25 | the no-VBE COM1 marker and menu state |
+| [`bootmenu-1024x768x32.png`](bootmenu-1024x768x32.png) | 149,294 | 1024x768 | `08DCE0D61F236172403CE7BA7083CD7BF02480A5D51DA8117FDEB2D2754C90BA` |
+| [`bootmenu-800x600x32.png`](bootmenu-800x600x32.png) | 96,632 | 800x600 | `A61EE598454F684343B658CC269F8F658CFFA79299A1D30F9FBAE0D5AE258435` |
+| [`bootmenu-text-fallback.txt`](bootmenu-text-fallback.txt) | text | 80x25 | the no-VBE raw text dump + COM1 markers (footer overwritten by the CSM, stated in the file) |
 
 Neither image contains WinPE media, a `.wim`, a disk image or any other
 Microsoft payload: both are framebuffer dumps, and nothing in them can be turned
@@ -234,6 +237,90 @@ the copy here is byte-identical (SHA256
 `278F68345C190912882D2D24D6040E5236FC79EDBA73ABF647508ECA3B4D8678`).  The
 working-directory frame `symbols/kd/v59_gfxproof/frame_002_21s.png` has the same
 SHA256, and its raw source `raw/frame_002_21s.bin` is what the rig dumped.
+
+---
+
+## 3. `bootmenu-1024x768x32.png`, `bootmenu-800x600x32.png` - the one-screen boot menu
+
+### What the images show
+
+The **boot manager's one-screen menu** from the release-candidate image: the
+identity logo at the left, the title, the version/build line, the hypervisor
+status block (`hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied`,
+`CPUs: 1 logical (ACPI MADT)`, `S3: armed (ACPI rev 0, \_S3 present in the
+DSDT)`), the volume/entry table with the payload entry selected, the key help
+and the **copyright + Ko-fi footer**, all on one screen.  The 1024x768 frame
+also shows the boot countdown (`Booting entry 1 of 1 in 8 s`).
+
+These are real **`BX_VGA_RGB` framebuffer reads of the VBE linear framebuffer**,
+not a test-only RAM copy: the rig boots with `pci: enabled=1` so the VBE LFB is
+a mapped region and Bochs' patched hook can read it at `0xE0000000`.  This is
+the first pair of boot-menu captures taken that way - the earlier splash
+captures in this directory needed a `SSE42HV_BOOTMENU_SCREENSHOT` test build
+that copied the frame to RAM, because with `pci: enabled=0` the LFB is not
+mapped and the hook reads `0xFF` (see `docs/CI.md`, "What CI deliberately does
+not cover - the board's PCI VGA").
+
+| image | mode (menu's own marker) | raw dump | PNG |
+|---|---|---|---|
+| `bootmenu-1024x768x32.png` | `gfx menu begin mode=1024x768x32 vbe=0x144 base=0xE0000000` | `frame-cap5-1024.bin`, 3,145,728 B, SHA256 `0EE896A6B61A6C47F9FB6807232DE06BA5FE5F3BC843561ADE4A6AAA200A66D3` | 149,294 B, 1024x768 |
+| `bootmenu-800x600x32.png` | `gfx menu begin mode=800x600x32 vbe=0x143 base=0xE0000000` | `frame-cap6-800.bin`, 1,920,000 B, SHA256 `462FEE51ED3D87630316F42DB9501373B62193EE1DB21991846F0F5B3589B175` | 96,632 B, 800x600 |
+
+### How they were captured
+
+| | |
+|---|---|
+| **Rig** | Bochs 3.1, the project's five-patch build; `cpu: count=1, model=core2_penryn_t9600, ips=400000000`, `megs: 1024`, `display_library: nogui`, `pci: enabled=1, chipset=i440fx`, `vga: extension=vbe`, `vgaromimage` = `bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin`, `romimage` = `bios/BIOS-bochs-latest` at `0xfffe0000` |
+| **Firmware** | none: the release image's own patched DUET (legacy BIOS) chain - SeaBIOS/Bochs BIOS boots the image, DUET's BDS starts `\EFI\BOOT\BOOTX64.EFI` |
+| **Media** | `img1024.img` / `img800.img`, 269,980,672 B each, assembled by `hw/release/mk_bootusb.py` from **this commit** (`Sse42HvDxe_hw_prod.efi`, 605,888 B, SHA256 `F878379FC6F7C4D52736321A6981C2A9D69C6109DB30B9D1CE48CD6A11714F44`, and the boot menu `.efi`, 87,072 B: SHA256 `3DA7B9288556D546456F997C823DD08735184CC091181DF2C83D8DDF68603F18` for the 1024 build, `FD25660F5FCB5666C5E0F1C6ACAE605AE1A25835D395D7A8E71EFD305A7F30BD` for the 800x600-capped build). A second ATA disk (`mk_payload_disk.py`, label `PAYLOAD`) carries the test payload, so the menu has one real entry to show |
+| **Capture path** | `BX_VGA_RGB` + `BX_VGA_GEOM` (`1024x768x32,0xE0000000` and `800x600x32,0xE0000000`; note the geometry separator is a comma), converted with `tools/raw2png.py` |
+| **Run / tag** | `cap5-1024` (87.6 s to the menu) and `cap6-800` (49.6 s), 2026-12-07, 0 hardware resets in each; the container was stopped a few seconds after the menu's `gfx menu end` marker so the frame is the painted page |
+
+The 800x600 build is the **test-only** layout cap the boot menu documents
+(`-DSSE42HV_BOOTMENU_MAX_WIDTH=800u -DSSE42HV_BOOTMENU_MAX_HEIGHT=600u` applied
+to the staged sources by `tools/build_bootmenu_local.ps1 -ExtraDefines`); the
+shipped build picks the largest mode up to 1024x768.  The layout code is the
+same in both.
+
+`logo=absent` in the menu's `gfx menu begin` line is the readiness probe at the
+moment the line is logged - it is written *before* `PaintGfxMenu()` decodes the
+JPEG - and the frames show the decoded emblem, so the marker is not evidence
+that the logo failed.
+
+### Verification status
+
+**Emulated evidence for the release candidate's own menu, and for the
+`BX_VGA_RGB` capture path on a PCI-enabled rig.**  It is not a hardware result:
+no board is attached, and the target board's VGA is a PCI device while this rig
+deliberately keeps Bochs's ISA VGA (the `slot1=pcivga` configuration triple
+faults in DUET - `docs/CI.md` records the fault, the instruction and the test
+gap that leaves).
+
+### File provenance
+
+Both PNGs were produced by `tools/raw2png.py` from the raw dumps whose SHA256
+are in the table above; the PNG SHA256 are
+`08DCE0D61F236172403CE7BA7083CD7BF02480A5D51DA8117FDEB2D2754C90BA` (1024x768,
+149,294 B) and
+`A61EE598454F684343B658CC269F8F658CFFA79299A1D30F9FBAE0D5AE258435` (800x600,
+96,632 B).  Nothing was retouched.
+
+## 4. `bootmenu-text-fallback.txt` - the same menu with no VBE at all
+
+With `vga: extension=none` the menu logs
+`gfx menu skipped - no GOP/VBE graphics mode, text console kept` and paints the
+same words on the 80x25 console, including the copyright/Ko-fi footer
+(`Sse42HvBootMenu.c`, the `PaintRow (ROW_SPARE, ...)` call the graphics page
+uses too).  The committed file is the raw `BX_VGA_DUMP` of the 80x25 buffer plus
+the COM1 marker stream and a note.
+
+It is **not** a clean picture of the footer: the DUET+CSM console that makes the
+disk visible also writes its INT13 lines into the same `0xB8000` buffer and
+overwrites the bottom rows before the dump settles, so the footer line is not
+legible there.  The footer is proven on screen by the two graphics captures in
+this directory.  The limitation is stated in the file itself and in
+`docs/CI.md`; the previous round's `banner-text-fallback.txt` had the same
+constraint and recorded the COM1 marker stream only.
 
 ---
 
