@@ -22,6 +22,27 @@
 #/  a default-convention function and this file becomes wrong on SysV
 #/  toolchains.  Keep the EFIAPI on those two prototypes.
 #/
+#/
+#/  ABI TABLE (the two conventions, for comparison):
+#/
+#/      argument     MS x64 (what this file uses)   System V (compiler default)
+#/      ----------   ----------------------------   ---------------------------
+#/      arg 1        %rcx                           %rdi
+#/      arg 2        %rdx                           %rsi
+#/      arg 3        %r8                            %rdx
+#/      arg 4        %r9                            %rcx
+#/      return       %rax                           %rax
+#/
+#/  This file uses the MS x64 column because every C function it calls is
+#/  EFIAPI.  It is intentionally ABI-independent, not a per-ABI twin; the
+#/  assertion below makes a toolchain whose EFIAPI is not ms_abi fail at
+#/  assembly time instead of miscalling at run time.
+#/
+#include "VmxAsmAbi.h"
+
+#if !SSE42HV_ASM_EFIAPI_IS_MS
+#error "VmxExitAsm.S assumes EDK II EFIAPI is the Microsoft x64 convention, which is false for this toolchain."
+#endif
 #/  VmxAsmHostEntry is the value loaded into HOST_RIP.  When the CPU
 #/  delivers a VM-exit it loads host CS/SS/RSP/RIP and jumps to our
 #/  trampoline.  We:

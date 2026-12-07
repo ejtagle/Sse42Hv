@@ -1,16 +1,31 @@
-#
-# ABI selection: this file contributes code only when the toolchain's default
-# calling convention is Microsoft x64 (rcx, rdx, r8, r9).  The System V twin,
-# VmxAsm_sysv.S, carries the guard for the other toolchains.  Both files are
-# compiled; exactly one of them emits symbols.
-#
-#if defined(_WIN32) || defined(_MSC_VER) || defined(__MINGW32__) || defined(_M_X64) || defined(_M_AMD64)
 #/// @file
-#  VMX instruction intrinsics, GNU as (AT&T syntax).
+#  VMX instruction intrinsics, GNU as (AT&T syntax) - Microsoft x64 variant.
 #  Wraps VMXON, VMXOFF, VMREAD, VMWRITE, VMLAUNCH, VMRESUME, VMCLEAR,
 #  VMPTRLD, VMPTRST in C-callable functions that return the standard
 #  VM instruction error code (CF/ZF semantics mapped to a 32-bit int).
 #/
+#
+# CALLING CONVENTION - READ THIS BEFORE CHANGING A REGISTER.
+#
+#   argument     MS x64 (this file)   System V (VmxAsm_sysv.S)
+#   ----------   ------------------   ------------------------
+#   arg 1        %rcx                %rdi
+#   arg 2        %rdx                %rsi
+#   arg 3        %r8                 %rdx
+#   arg 4        %r9                 %rcx
+#   return       %rax                %rax
+#   callee-save  %rbx,%rbp,%rsi,%rdi,%r12-%r15
+#                                     %rbx,%rbp,%r12-%r15
+#
+# This file is compiled only when VmxAsmAbi.h selects the Microsoft x64 ABI.
+# The selection is a preprocessor decision made from the toolchain in
+# VmxAsmAbi.h - NOT from this file's name and NOT from a macro list here.
+# The twin file, VmxAsm_sysv.S, is the other branch; both are listed in the
+# INF and exactly one emits symbols.
+#
+#include "VmxAsmAbi.h"
+
+#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_MS
 #  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
 #  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 #  SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
@@ -37,10 +52,10 @@ ASM_PFX(AsmVmxon):
     #
     # vmxon/vmptrld/vmclear all take a 64-bit memory operand (the SDM
     # requires m64, not a register).  The caller passes the phys address
-    # in %rdi, so we spill it to the stack and reference it as (%rsp).
+    # in %rcx (MS x64 arg 1), so we spill it to the stack and use (%rsp).
     #
     # CRITICAL: capture RFLAGS with pushfq IMMEDIATELY after the VMX
-    # instruction, BEFORE the pop %rdi.  The pop modifies RFLAGS.ZF (and
+    # instruction, BEFORE the pop %rcx.  The pop modifies RFLAGS.ZF (and
     # could modify CF on a fault), so testing jc/jz after the pop reads
     # the POP's flags, not VMXON's.  This bug previously caused every
     # VMXON call to spuriously return err=3 ("both flags clear") even
@@ -295,10 +310,12 @@ ASM_PFX(AsmVmresume):
 #   read the return address and the caller's stack pointer without
 #   the compiler inserting its own prologue first.
 #
-#   C ABI:  CpuIndex passed in %rdi.
-#           GuestRip   passed in %rsi (arg 2).
-#           GuestRsp   passed in %rdx (arg 3).
-#           GuestRflags passed in %rcx (arg 4).
+#   C ABI (MS x64 - this file): CpuIndex   passed in %rcx (arg 1)
+#                               GuestRip   passed in %rdx (arg 2)
+#                               GuestRsp   passed in %r8  (arg 3)
+#                               GuestRflags passed in %r9 (arg 4)
+#   C ABI (SysV - VmxAsm_sysv.S): CpuIndex %rdi, GuestRip %rsi,
+#                                 GuestRsp %rdx, GuestRflags %rcx.
 #   Returns EFI_STATUS in %rax (only on the failure path).
 #
 # WHY THE TRAMPOLINE OWNS VMLAUNCH (v0.23.0 redesign):

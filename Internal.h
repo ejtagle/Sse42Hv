@@ -1080,14 +1080,14 @@ AsmVmfunc (
 // C ABI: this prototype deliberately has NO EFIAPI, so each caller uses the
 // compiler's *default* integer calling convention and the build selects the
 // matching assembly variant:
-//   * MS x64 (rcx, rdx, r8, r9) - VmxAsm_ms.S.  Its guard is true when the
-//     toolchain targets Windows/COFF (_WIN32 / _MSC_VER / __MINGW32__ /
-//     _M_X64 / _M_AMD64); this is the driver's CLANGPDB build, and CpuIndex
-//     therefore arrives in RCX.
-//   * SysV AMD64 (rdi, rsi, rdx, rcx) - VmxAsm_sysv.S, compiled otherwise,
-//     with CpuIndex in RDI.
-// Both .S files are listed in the INF and each carries the complementary
-// guard, so exactly one emits symbols.  See docs/ASM_ABI.md.
+//   * MS x64 (rcx, rdx, r8, r9) - VmxAsm_ms.S, selected by VmxAsmAbi.h when
+//     the toolchain is MSVC/clang-cl or a GNU compiler targeting Windows.
+//     This is the driver's CLANGPDB build, so CpuIndex arrives in RCX.
+//   * SysV AMD64 (rdi, rsi, rdx, rcx) - VmxAsm_sysv.S, selected otherwise
+//     (GCC/clang on ELF), with CpuIndex in RDI.
+// Both .S files are listed in the INF and each asserts the single value of
+// SSE42HV_ASM_ABI, so exactly one emits symbols and an unknown toolchain is
+// a compile-time #error.  See docs/ASM_ABI.md.
 //
 // Do NOT add EFIAPI here.  On a SysV build EFIAPI forces ms_abi (CpuIndex in
 // rcx) while VmxAsm_sysv.S reads rdi - exactly the v0.22.2 mismatch that made

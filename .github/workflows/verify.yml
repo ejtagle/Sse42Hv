@@ -39,6 +39,11 @@ jobs:
       # records that core.autocrlf=true silently rewrites every patched file
       # to CRLF, so every apply in this file passes -c core.autocrlf=false.
       # ---------------------------------------------------------------------
+      # The Bochs series is platform-neutral: patch 0001 selects the Win32
+      # named pipe or the POSIX Unix-domain socket at compile time, and the
+      # other four patches are guest I/O ports, firmware state and plain C++.
+      # Applying the same five files on Linux therefore proves the POSIX
+      # branch of the series as well as the Win32 one.
       - name: Bochs patches (5 of 5) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
@@ -107,6 +112,14 @@ jobs:
       - name: KAT registration - no Kat*() test is defined but uncalled
         run: python3 tools/kat_registration.py
 
+      # The driver's hand-written .S files select the x86-64 calling
+      # convention from the toolchain (VmxAsmAbi.h).  A register read from the
+      # wrong ABI compiles and links cleanly and fails at run time (audit
+      # L-7), so this check is build-free: it reports which ABI branch each
+      # file is in and fails on a known-wrong ABI argument register.
+      - name: ASM ABI audit - one convention per .S, chosen by the toolchain
+        run: python3 tools/asm_abi_check.py
+
       # ---------------------------------------------------------------------
       # The driver is not under a single licence; a source file without an
       # SPDX line has no declared terms.  The two Bochs-derived KAT headers
@@ -149,6 +162,7 @@ jobs:
             echo "- Bochs 5-patch series and DUET 6-patch series apply to their pinned upstream commits."
             echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
             echo "- Every KAT definition has a call site."
+            echo "- Every hand-written .S declares the x86-64 ABI it is written for."
             echo "- SPDX headers and LICENSE / LICENSE-Sse42HvDxe / NOTICE are present."
             echo "- The pushed range has no whitespace defects (CRLF tolerated)."
             echo ""

@@ -1,16 +1,30 @@
-#
-# ABI selection: this file contributes code only when the toolchain's default
-# calling convention is System V AMD64 (rdi, rsi, rdx, rcx).  The Microsoft
-# twin, VmxAsm_ms.S, carries the guard for MSVC/clang-cl/windows targets.
-# Both files are compiled; exactly one of them emits symbols.
-#
-#if !(defined(_WIN32) || defined(_MSC_VER) || defined(__MINGW32__) || defined(_M_X64) || defined(_M_AMD64))
 #/// @file
-#  VMX instruction intrinsics, GNU as (AT&T syntax).
+#  VMX instruction intrinsics, GNU as (AT&T syntax) - System V AMD64 variant.
 #  Wraps VMXON, VMXOFF, VMREAD, VMWRITE, VMLAUNCH, VMRESUME, VMCLEAR,
 #  VMPTRLD, VMPTRST in C-callable functions that return the standard
 #  VM instruction error code (CF/ZF semantics mapped to a 32-bit int).
 #/
+#
+# CALLING CONVENTION - READ THIS BEFORE CHANGING A REGISTER.
+#
+#   argument     System V (this file)   MS x64 (VmxAsm_ms.S)
+#   ----------   --------------------   --------------------
+#   arg 1        %rdi                  %rcx
+#   arg 2        %rsi                  %rdx
+#   arg 3        %rdx                  %r8
+#   arg 4        %rcx                  %r9
+#   return       %rax                  %rax
+#   callee-save  %rbx,%rbp,%r12-%r15   %rbx,%rbp,%rsi,%rdi,%r12-%r15
+#
+# This file is compiled only when VmxAsmAbi.h selects the System V AMD64 ABI.
+# The selection is a preprocessor decision made from the toolchain in
+# VmxAsmAbi.h - NOT from this file's name and NOT from a macro list here.
+# The twin file, VmxAsm_ms.S, is the other branch; both are listed in the
+# INF and exactly one emits symbols.
+#
+#include "VmxAsmAbi.h"
+
+#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_SYSV
 #  Copyright (c) 2026, Eduardo José Tagle <ejtagle@hotmail.com>. All rights reserved.
 #  SPDX-FileCopyrightText: 2026 Eduardo José Tagle <ejtagle@hotmail.com>
 #  SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0

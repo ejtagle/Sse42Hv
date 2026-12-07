@@ -460,7 +460,7 @@ installed.  Nehalem has SSE4.2 and is skipped even though its model is in range.
 |---|---|
 | EDK II | the driver builds in an EDK II tree with `MdePkg`, `MdeModulePkg`, `UefiCpuPkg`; the tree used for the published builds is `edkenv/edk2` and its exact revision is **not pinned in this repository** |
 | EDK II for DUET | `edk2-stable201808`, commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the six patches in `hw/duet/patches` (applied in `series` order) |
-| Driver toolchain | **CLANGPDB** (clang + `lld-link` + `llvm-lib`) or GCC5. MSVC cannot build the driver: the assembly is GNU-as syntax, 24 sites use GNU inline asm, and 11 use GCC attributes (`hw/docs/project/BUILD.md`) |
+| Driver toolchain | **CLANGPDB** (clang + `lld-link` + `llvm-lib`) or the GCC family (`GCCNOLTO` in the pinned edk2; the System V assembly variant is selected automatically). MSVC cannot build the driver: the assembly is GNU-as syntax, 24 sites use GNU inline asm, and 11 use GCC attributes (`hw/docs/project/BUILD.md`) |
 | MSVC | only to build EDK II BaseTools/`GenFw` for the driver link step; for DUET, Visual Studio 2019 BuildTools with the v142 toolset (`vcvarsall.bat x86_amd64`) |
 | NASM | 3.02 (EDK II assembly and DUET) |
 | GNU make | 3.82 |
@@ -665,9 +665,21 @@ call hw\duet\scripts\build_image.cmd
 ```
 
 The EDK II module is also buildable directly from its DSC (`Sse42HvDxe.dsc`,
-X64, CLANGPDB or GCC5).  The build helper scripts are the ones that reproduce
-the published profiles; see `hw/README.md` and `hw/duet/README.md` for the
-upstream trees, toolchain versions and absolute paths they expect.
+X64, CLANGPDB or the GCC family).  The build helper scripts are the ones that
+reproduce the published profiles; see `hw/README.md` and `hw/duet/README.md`
+for the upstream trees, toolchain versions and absolute paths they expect.
+
+**Calling convention.** The hand-written `.S` files (`VmxAsm_ms.S`,
+`VmxAsm_sysv.S`, `VmxExitAsm.S`, `harness/BootProtocolAsm.S`) are assembled
+with the compiler's default x86-64 convention, and that default differs
+between Microsoft x64 (MSVC, clang-cl, MinGW: `rcx, rdx, r8, r9`) and System
+V AMD64 (GCC and clang on ELF: `rdi, rsi, rdx, rcx`).  `VmxAsmAbi.h` makes the
+choice from the toolchain and each file asserts which variant it is;
+`docs/ASM_ABI.md` is the inventory.  A mismatch **compiles and links cleanly
+and fails only at run time** - VMXON with a garbage region address, VMFUNC
+with a garbage EPTP index (audit L-7), or an EFIAPI callee entered with the
+wrong registers at the first VM exit.  Before changing a register in a `.S`
+file, read the two-ABI table at the top of that file.
 
 **The KAT gate runs on every boot.**  The driver entry point runs the emulator
 KAT suite and the other self-tests before any VMXON or guest launch; a failure
@@ -684,10 +696,10 @@ On the hardware profile the same decision is also written to the screen as
 The KAT is the reason a regression in the emulator becomes a boot failure rather
 than silent data corruption in the guest.
 
-The same three gates run in CI: `verify.yml` (repository invariants, no build),
-`build.yml` (the five profiles, warning-free) and `rig.yml` (the driver built
-into OVMF and booted under Bochs, with the KAT total and the deferred-launch
-handoff asserted).  [`docs/CI.md`](docs/CI.md) states exactly what those checks
+The same three gates run in CI: `verify.yml` (repository invariants, no build,
+including the ASM ABI audit), `build.yml` (the five profiles, warning-free, on
+Windows) and `rig.yml` (the driver built into OVMF and booted under Bochs on
+Linux, with the KAT total and the deferred-launch handoff asserted).  [`docs/CI.md`](docs/CI.md) states exactly what those checks
 do and do not prove, and its "Current status" section records which of them
 have actually run green; they are emulated evidence, never hardware
 validation.
