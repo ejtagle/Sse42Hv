@@ -127,13 +127,14 @@ proves the driver compiles, boots and hands off under emulation with this
 Bochs/OVMF pair; it is not a board result, not an S3 result and not an OS
 boot result.
 
-## The three workflows
+## The workflows
 
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 6-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; the five `.efi` files and their SHA256s are archived | the images are never booted; no PCD combination is exercised |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
+| `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 60 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2 | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
 green check cannot be mistaken for a board result.
@@ -413,6 +414,228 @@ rig asserts the format, `0 failed`, and `N >= 169`, and prints the measured
 `N`; it never hard-codes 173.  `verify.yml` separately proves that every test
 definition is still registered.
 
+## The Windows guest (`winpe.yml`) - manual and nightly, never on push
+
+`winpe.yml` is the only gate that starts a **Microsoft operating system**.  It
+is deliberately not on the push path: the ADK is a multi-gigabyte download and
+install, and a WinPE boot is the slowest thing this project boots (measured
+numbers below).  It runs on `workflow_dispatch` and on a nightly schedule, on a
+**`windows-2025`** runner, and every step of it happens on that one machine:
+the WinPE image is built there from a **run-time Windows ADK download**, booted
+there in Bochs, and deleted before the job ends.  It never leaves the runner.
+
+### What it proves, in stages
+
+The arm is graded in four stages.  Every stage that is observed is asserted; a
+stage that is not observed is reported as "not reached" and is not claimed.
+The default gate is **stages 1-2** - the depth this arm has measured on the
+hosted runner.  The `require_loader` and `require_console` dispatch inputs make
+stages 3 and 4 mandatory for a run that should prove more.
+
+| stage | channel | evidence | what it establishes |
+|---|---|---|---|
+| 1 driver | COM2 (the driver's log) | `[KAT] === Summary: N passed, 0 failed ===` with `N >=` the KAT_PASS call-site floor, `[Sse42Hv] detected N logical CPU(s)`, `initialising VMX`, `=== GUEST SELF-TEST PASSED`, `launching BSP guest (VMLAUNCH, deferred)` | the driver loads in a firmware built for a real OS boot, the whole battery runs, the entry path reaches the deferred gate |
+| 2 boot manager | COM2 (OVMF's console) | `BdsDxe: starting Boot0002 "..." from .../Ata(Primary,Master,0x0)` | the firmware found **this arm's** WinPE disk and gave control to the Windows Boot Manager (`\EFI\BOOT\BOOTX64.EFI`) |
+| 3 OS loader | COM2 (the driver's log) | `[Sse42Hv] ExitBootServices: host state is in reserved memory` and `exit-summary why=ebs` | the **Windows OS loader** ran and handed off under the hypervisor |
+| 4 WinPE console | COM2 (`startnet.cmd`) | `WINPE-CONSOLE-REACHED`, `WINPE-NUMBER-OF-PROCESSORS=<N>` | WinPE user mode started; Windows' own count agrees with the driver's |
+
+Stage 3 is the strongest statement the arm can make without a Windows-side
+debugger, and it is worth more here than in `rig.yml`: the rig's driver sees
+`ExitBootServices` because the **CI launcher** calls it, while this firmware
+embeds the driver and **no launcher at all**, so the only component left in the
+guest that can call it is Windows' own loader.  Stage 2 is what makes stage 3
+credible from outside our code: that line is OVMF's, and its device path names
+the emulated ATA disk this workflow assembled.
+
+The forbidden set is the project's crash vocabulary plus the failure modes this
+arm exists to catch: `GUEST TRIPLE FAULT`, `VM-entry failure`, `FATAL-HALT`,
+`FAIL-CLOSED`, `MSR-UNKNOWN-GP`, a launch-gate refusal, `GUEST SELF-TEST
+FAILED`, any Bochs `>>PANIC<<` other than a guest ACPI power-off (Bochs reports
+a guest-issued power-off as a panic; the guest is allowed to power off), and a
+reset.
+
+### What it does not prove
+
+* **Nothing about real hardware.**  The machine is Bochs 3.1 with
+  `cpu: model=core2_penryn_t9600` (no SSE4.2, no POPCNT - that is the point).
+* **Not a full Windows installation.**  WinPE is the deployment environment,
+  not the installed OS: no setup, no driver store, no servicing stack, no
+  desktop.  A full Windows 11 installation is still not covered by CI.
+* **No S3, no USB boot path, no DUET/CSM.**  One boot, one disk, one arm.
+* **The console stage is budget-bound.**  WinPE's WIM load and first boot are
+  what take the time under Bochs.  When the budget stops the machine before the
+  console marker appears, the arm says so and passes on the stages it did
+  observe; it never asserts a console it did not see.
+
+### The licence boundary: build at run time, use in-job, delete
+
+Microsoft's Windows PE is licensed for use on the machine that has the ADK
+installed.  That is exactly what this workflow does, and nothing else:
+
+* the ADK and the WinPE add-on are downloaded from Microsoft **at run time**
+  and installed on the runner;
+* `copype` builds the media on the runner, a `startnet.cmd` marker is injected
+  with DISM, the FAT32 boot disk is assembled from that media, and a Bochs
+  process on the same runner boots it;
+* the media tree, `boot.wim` and the disk image are **deleted before the job
+  ends**, and nothing derived from them is uploaded, cached or committed.
+
+GitHub's servers are a third party, so:
+
+* **Not permitted, and not done:** committing the `.wim`, uploading it as a
+  workflow artifact, putting it in the Actions cache, or publishing it
+  anywhere.
+* **Permitted, and done:** the two **installer bootstrappers** (`adksetup.exe`,
+  `adkwinpesetup.exe`; public Microsoft downloads of ~2 MB each) are cached,
+  because they are a public download and not a WinPE image.  Nothing else from
+  Microsoft is cached - not the installed ADK tree, not the media, not the
+  `.wim`, not the disk image.
+
+**Why the built image is never cached, even "privately".**  The restriction is
+not about who can download the artifact; it is that the image would be *stored
+on a third party's servers at all*.  GitHub's cache lives on GitHub's
+infrastructure, so caching the built WinPE would be hosting Microsoft's payload
+there regardless of the UI, the permissions, or whether any individual
+developer can retrieve it.  There is no GitHub-side mechanism that makes that
+acceptable.  A **self-hosted** runner would change that analysis - the disk
+would be the user's own - but that is a separate decision and not something
+this workflow does.  Caching the image is the "optimisation" this paragraph
+exists to stop.
+
+The workflow enforces the boundary mechanically rather than by convention:
+
+1. the upload step names **six text files** (`com1.out`, `com2.out`,
+   `bochs.log`, `bochs.stderr.txt`, `bochsrc.txt`, `assertion.txt`) and nothing
+   else, so no artifact path can match a payload;
+2. immediately before it, a step fails the job if any `*.wim`, `*.img`,
+   `*.iso`, `*.vhd` or `*.vhdx` exists in the artifact directory;
+3. after the upload, and **always** (including after a failed boot), a step
+   deletes the whole work directory and re-scans the runner's temp dir and
+   workspace for `*.wim` / `*.img` / `*.iso`, failing the job if one remains.
+
+The captures that are uploaded contain driver text, OVMF console text and the
+`WINPE-*` marker lines.  No base64, no image chunks, nothing that could be
+turned back into the media.
+
+### Cost, measured
+
+Numbers from the runs named in the table, taken from their own step timings and
+the job summary the workflow writes:
+
+| step | wall clock | note |
+|---|---|---|
+| download the two ADK installer bootstrappers (cache miss / hit) | 2 s / 0 s | ~2 MB each; the ADK's payload download happens inside the install and is not separable from it |
+| install the ADK (`OptionId.DeploymentTools`) + the WinPE add-on | **78-237 s** | same pinned installers, three runs; the spread is the payload download and MSI work |
+| `copype amd64` | **11-17 s** | media tree ~374 MB |
+| DISM mount + `startnet.cmd` + commit | **14-20 s** | `boot.wim` ~340 MB |
+| assemble the FAT32 MBR disk | **6-8 s** | 513.8 MB image (geometry 1044/16/63) |
+| boot in Bochs to the furthest stage | **budget-bound** | default boot budget 35 min inside a 60 min job |
+| **whole `winpe` job** | **~15 min** when the guest stops early, up to the 60 min cap | |
+
+Job-level costs that come from the other two jobs: the patched Bochs builds in
+**100 s** cold (83 s of MSBuild) and restores from its cache in **15 s**; the
+OVMF for this arm builds in **80-90 s** (plus ~40 s of cold edk2/BaseTools
+work).
+
+Installed footprint, measured on the runner: **2059 MB** for the two features
+together.  The WinPE add-on is essentially all of it (**1966 MB**, against
+85 MB for Deployment Tools): the user's hypothesis that a selective install is
+small is **half right**.  Selective install does avoid the Assessment and
+Performance toolkits, USMT, VAMT, ICD and the App-V sequencer, but the WinPE
+add-on itself - `winpe.wim`, the optional components and 30-odd localisation
+directories - is ~1.9 GB and cannot be trimmed by feature selection.  It fits
+comfortably in the runner's free space (the job fails below 8 GB free before it
+starts), but it is not "way less" than the ADK.
+
+### The exact commands (a future runner image will need them)
+
+The ADK is version-pinned, not "latest": the two `go.microsoft.com/fwlink` ids
+resolve to ADK **10.1.26100.9457 (September 2026)** and its WinPE add-on, the
+version that supports Windows Server 2025 hosts and Windows 11 25H2/26H2
+payloads.  The install step asserts `adksetup.exe`'s `FileVersion` against the
+pin and fails if Microsoft republishes the link, so a version bump is a
+deliberate edit here plus this paragraph.
+
+```
+adksetup.exe      /quiet /norestart /features OptionId.DeploymentTools
+adkwinpesetup.exe /quiet /norestart /features OptionId.WindowsPreinstallationEnvironment
+```
+
+Two measured facts that cost this arm two red runs and are easy to get wrong:
+
+* **The base ADK has no WinPE option.**  Its own feature list is
+  `OptionId.DeploymentTools`, `Documentation`, `ImagingAndConfigurationDesigner`,
+  `ICDConfigurationDesigner`, `UserStateMigrationTool`,
+  `VolumeActivationManagementTool`, `WindowsPerformanceToolkit`,
+  `WindowsAssessmentToolkit`, `ApplicationCompatibilityToolkit`, `UEVTools`,
+  `AppmanSequencer`, `AppmanAutoSequencer` plus infrastructure options.
+  Passing `OptionId.WindowsPreinstallationEnvironment` to `adksetup.exe` makes
+  setup exit **1001 (0x3E9)** in about five seconds with "The following
+  features specified by the /features switch are not available".
+* **`copype.cmd` needs the ADK's own environment.**  Run it from the "Deployment
+  and Imaging Tools Environment" - or set `WinPERoot`, `OSCDImgRoot` and `DISMRoot` (`%SystemRoot%\System32`) yourself, which is
+  what the workflow does.  Without `DISMRoot` it fails in 1.5 s with
+  `""\Dism.exe"" is not recognized`; with the variables set it needs
+  **administrator** rights, because `copype` mounts `boot.wim` read-only with
+  DISM.  The hosted Windows runners run the job as an administrator.
+
+### How far the Windows guest actually gets
+
+The arm records the firmware console as well as the driver log: OVMF's console
+is on COM2 (`PcdSerialRegisterBase=0x2F8`) and prints BDS's own boot-option
+lines, so the capture shows the guest's progress even before Windows says
+anything.  The deepest measured run reads:
+
+```
+[Sse42Hv] detected 1 logical CPU(s)
+...
+BdsDxe: loading Boot0002 "UEFI Generic 1234 BXHD00011 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)
+BdsDxe: starting Boot0002 "UEFI Generic 1234 BXHD00011 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)
+```
+
+The `Ata(Primary,Master,0x0)` device path is the emulated PIIX3 IDE disk this
+arm assembles, so BDS reading that disk and starting the Windows Boot Manager
+is measured, not assumed.  Whether the *loader* stage is reached inside the
+budget is recorded per run (`stage 3` in the assertion report and the
+`winpe_marker_*` summary lines); it is not claimed for runs that did not.
+
+Three measured findings are worth recording, because each cost this arm a red
+run and none of them is visible in a design review:
+
+* **No `fw_cfg` means no ACPI.**  Without the device, OVMF installs no ACPI
+  tables, the guest has no `FADT`/`DSDT`/`PM1a` port, and the driver's S3 trust
+  gate **fail-closes** (`FAIL-CLOSED: the ACPI sleep state is NOT TRUSTED`) and
+  halts before Windows is reached.  This Bochs build generates the tables into
+  fw_cfg (`iodev/fw_cfg.cc` -> `etc/acpi/tables`, `etc/acpi/rsdp`), which is
+  why `rig.yml` enables it and passes the same gate.  The assertion forbids
+  `FAIL-CLOSED`, so this cannot be mistaken for a boot.
+* **Two vCPUs stall in the AP bring-up under this firmware.**  A 2-vCPU run
+  spent the entire 35 min budget with COM2 still printing AP1 `MODE LMA` /
+  `CR3 access` lines; the arm therefore uses **one vCPU**, the configuration
+  `rig.yml` has proven, and the console stage (if reached) reports
+  `NUMBER_OF_PROCESSORS=1`.  A 2-vCPU WinPE arm is a follow-up, not a claim.
+* **A guest ACPI power-off is not a crash.**  Bochs reports it as
+  `>>PANIC<< ACPI control: soft power off` and the `nogui` display library
+  exits with code 1 through its `exit()` stub.  The assertion allows that one
+  panic and no other, and the boot step stops early when it sees it instead of
+  burning the budget.
+
+### Why it is manual and nightly
+
+The three per-push gates stay `verify.yml`, `build.yml` and `rig.yml`.  This
+arm installs a multi-gigabyte ADK and then spends minutes-to-tens-of-minutes
+inside a Bochs WinPE boot, so a per-push trigger would burn that on every
+commit for a result that changes only when the driver, the firmware or the ADK
+changes.  The nightly run is the regression signal; `workflow_dispatch` is for
+the day a Windows-guest question comes up.
+
+### This is not a board test
+
+Same rule as everywhere else in this file: a green `winpe` run is an
+**emulated** result.  It does not say the target board boots Windows, that the
+driver is correct on silicon, or that S3 works.  `README.md` §8 remains the
+authoritative list of what is and is not verified.
+
 ## What CI deliberately does not cover
 
 * **Real hardware.** No board is attached to any runner.  The "Not verified"
@@ -422,8 +645,13 @@ definition is still registered.
 * **S3.** The rig performs one boot and never suspends.  A 2-vCPU S3 arm would
   need a guest that writes `PM1a_CNT` and a firmware resume path; without an
   OS payload that is not cheap, so it is not claimed.
-* **A real OS / WinPE.** The rig has no guest OS.  `BOOT.WIM` is proprietary
-  and is not in the repository or in CI.
+* **A real OS in the per-push gates.** `verify`, `build` and `rig` have no
+  guest OS: the rig's "guest" is a CI-only launcher.  A real Microsoft OS
+  is only reached by the manual/nightly `winpe` arm, which builds its
+  WinPE image from the ADK at run time and deletes it with the job - no
+  Microsoft payload is in the repository, in the Actions cache or in any
+  artifact (see "The licence boundary" above).  A full Windows
+  installation is still not covered anywhere.
 * **The DUET/CSM firmware build.** The six DUET patches are verified against
   `edk2-stable201808` on every push, but building the DUET firmware volume
   (the Python 2.7/GenFds path) and the shipped DUET image (WinPE) are out of
@@ -435,7 +663,8 @@ definition is still registered.
 ## Limits and maintenance
 
 * Timeouts: `verify` 10 min, `build` 20 min, `rig` 20 min per build job and
-  15 min for the boot job; expected warm-cache times are far below that.  A
+  15 min for the boot job; `winpe` 60 min (the ADK install and the WinPE
+  boot are the slow parts, and the boot budget defaults to 35 min); expected warm-cache times are far below that.  A
   cold `rig` run has to build Bochs and OVMF once; both caches are keyed by
   the pinned upstream commits and the patch hashes, so later runs only
   rebuild the driver/launcher.
