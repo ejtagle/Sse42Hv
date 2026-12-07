@@ -1,0 +1,25 @@
+diff --git a/DuetPkg/BiosVideoThunkDxe/LegacyBiosThunk.c b/DuetPkg/BiosVideoThunkDxe/LegacyBiosThunk.c
+index 6dc453ff..34acf0b9 100644
+--- a/DuetPkg/BiosVideoThunkDxe/LegacyBiosThunk.c
++++ b/DuetPkg/BiosVideoThunkDxe/LegacyBiosThunk.c
+@@ -179,6 +179,20 @@ LegacyBiosInt86 (
+   
+   Stack16 = (UINT16 *)((UINT8 *) BiosDev->ThunkContext->RealModeBuffer + BiosDev->ThunkContext->RealModeBufferSize - sizeof (UINT16));
+ 
++  //
++  // The 16-bit interrupt handler is entered with a far call and returns with
++  // IRET, which pops EIP, CS and EFLAGS.  The thunk reserves only the 4-byte
++  // far return address (InternalAsmThunk16's `stosd`) at the top of the
++  // buffer, so the EFLAGS it pops is the last two bytes of RealModeBuffer.
++  // Those bytes are never initialised, and a stray TF there makes the
++  // handler's IRET single-step the thunk epilogue: the trap is delivered
++  // after `mov cr0` has entered long mode while the thunk's dummy real-mode
++  // IDT is still loaded, which is a #GP -> #DF -> triple fault.  Give the
++  // handler a deterministic real-mode EFLAGS (reserved bit 1 set, IF set,
++  // TF and NT clear) before every call.
++  //
++  *(UINT16 *) Stack16 = 0x0202;
++
+   ThunkRegSet.E.SS   = (UINT16) (((UINTN) Stack16 >> 16) << 12);
+   ThunkRegSet.E.ESP  = (UINT16) (UINTN) Stack16;
+ 

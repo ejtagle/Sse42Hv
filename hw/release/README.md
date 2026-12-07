@@ -260,7 +260,9 @@ silently resolved.
 linear framebuffer from the **shipped** boot menu, on a PCI-enabled rig
 (`pci: enabled=1, chipset=i440fx`, ISA VGA): with PCI present the LFB at
 `0xE0000000` is a mapped region the patched Bochs hook can read.  The
-`slot1=pcivga` configuration, not PCI itself, is the one that hangs DUET.  The
+`slot1=pcivga` configuration, not PCI itself, is the one that used to hang DUET
+before DUET patch 0007 (it now reaches the menu; see
+`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`).  The
 older `banner-*` captures are from the previous fixed-cell renderer and came
 from a **test-only build** (`-DSSE42HV_BOOTMENU_SCREENSHOT=1`) that copied the
 finished framebuffer to RAM at `0x20000000`; the shipped image does not contain

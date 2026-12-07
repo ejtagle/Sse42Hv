@@ -195,7 +195,7 @@ boot result.
 
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
-| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 6-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
+| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived | the images are never booted; no PCD combination is exercised |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
@@ -305,7 +305,7 @@ remains the COM1/COM2 text.
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
    result must touch exactly the ten files `hw/bochs/README.md` §2 documents.
-2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the six patches from
+2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the seven patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,
    and every entry that *is* present in the checkout is SHA256-verified.  The
@@ -438,7 +438,9 @@ release-candidate image from this commit, built exactly as the release gate
 builds it) and `bootmenu-linux` (ubuntu-latest - the image as the legacy-BIOS
 boot disk with `harness/SelfTest.efi` on a second ATA disk).  Both are
 `continue-on-error` and named EXPERIMENTAL until the arm has passed once; see
-"The boot matrix" above.
+"The boot matrix" above.  A third experimental job, `bootmenu-pcivga`, boots
+that same image with `slot1=pcivga` (the target board's graphics topology) and
+is described under "The board's PCI *VGA*" below.
 
 Each required job is cached by the exact upstream input:
 
@@ -1203,66 +1205,90 @@ authoritative list of what is and is not verified.
   the ADK at run time and deletes it with the job - no Microsoft payload is in
   the repository, in the Actions cache or in any artifact (see "The licence
   boundary" above).  A full Windows installation is still not covered anywhere.
-* **The DUET/CSM firmware build.** The six DUET patches are verified against
+* **The DUET/CSM firmware build.** The seven DUET patches are verified against
   `edk2-stable201808` on every push, but building the DUET firmware volume
-  (the Python 2.7/GenFds path) and the shipped DUET image (WinPE) are out of
-  scope.  This is the main reason the Python 2.7/Perl/VS2019 pins are not
-  installed in `build.yml`.
+  (the Python 2.7/GenFds path) and the shipped DUET image (WinPE) are still not
+  in CI.  The PCI-VGA fix (patch 0007) *was* built on the local Windows host
+  with the documented toolchain and the rebuilt `Efildr20` is committed, so the
+  shipped image carries it; a future push that changes DUET source still needs
+  the same local rebuild.  This is the main reason the Python 2.7/Perl/VS2019
+  pins are not installed in `build.yml`.
 * **A 2-vCPU launch in the required gate.** The experimental Linux arms use
   two vCPUs, but until the loader blocker is fixed the required gate still
   runs the single-vCPU launcher.
-* **The board's PCI *VGA*.**  The released boot-menu rig runs with PCI enabled
-  (`pci: enabled=1, chipset=i440fx`), which is the board's chipset shape: the
-  PIIX3 south bridge exists, DUET enumerates PCI and ACPI, and the menu reports
-  `s3=armed acpi_rev=0` (measured; with `pci: enabled=0` there is no PIIX3, no
-  ACPI, and the menu refuses S3 with `acpi_rev=0`).  The one PCI device this
-  Bochs build cannot carry is the VGA:
+* **The board's PCI *VGA*.**  This was the repository's blind spot and is now
+  both fixed and covered by an experimental job.  The target board's graphics
+  device is a PCI device (Intel G41 IGD), while every release-gate boot leaves
+  the VGA on Bochs's **ISA** adapter.  DUET's `DuetPkg/BiosVideoThunkDxe` binds
+  only to a PCI VGA handle and calls the VGA BIOS `INT 10h` through
+  `AsmThunk16`, so the `slot1=pcivga` configuration is the only one that runs
+  the thunk's return path - and it used to triple-fault in it.
 
-  | configuration | result |
-  |---|---|
-  | `pci: enabled=1, chipset=i440fx, slot1=pcivga` | DUET reaches `WELCOME TO EFI WORLD!`, loads its DXE drivers, then takes a **triple fault** at BDS: `exception(): 3rd (13) exception with no resolution`, CPU in 16-bit compatibility mode (CS base `0x8b000`, RIP `0x93`) executing `jmpf 0x0038:0x0008b09b`, Bochs resets and the loop repeats every ~12.7 G instructions |
-  | same, with `VGABIOS-lgpl-latest-debug.bin` (a different VGA ROM build) | the same triple fault, 8 resets - so it is not one ROM image |
-  | `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA) | boots to the menu in **23.5 s** (measured with the shipped image), driver KAT passes, `splash begin mode=1024x768x32 vbe=0x144 base=0xE0000000`, and the LFB is a real registered region, so `BX_VGA_RGB` returns pixels |
-  | `pci: disabled` | boots to the menu too, but no PIIX3/ACPI: `s3=refused acpi_rev=0`, and the VBE LFB is not mapped (measured earlier: 3 MiB of `0xFF`), which is why the earlier captures needed a test-only RAM copy |
-
-  So the "DUET does not work with PCI" story is not a DUET limitation - the
-  board itself ran DUET with PCI enabled to `WELCOME TO EFI WORLD!`
-  (`README.md` §8) - and it is not PCI either (row 3 boots).  The fault is in
-  **DUET's own 16-bit thunk return path**, and it is a *PCI VGA device* that
-  reaches it: `DuetPkg/BiosVideoThunkDxe` binds only to a PCI VGA handle, so a
-  machine whose VGA is on the ISA adapter never runs it, and a machine with a
-  PCI VGA runs it at BDS `ConnectAll`.  DUET has no CSM `LegacyBiosDxe` and
-  `PciBusNoEnumerationDxe` only loads *EFI* images from option ROMs, so the ROM
-  is not "executed as an option ROM": its `INT 10h` handler is called through
-  `AsmThunk16`, the handler returns, and the thunk's epilogue `jmp
-  0x0038:<linear>` (reload `CS` to re-enter 64-bit mode) is where the #GP
-  happens.  The evidence, the mechanism (an uninitialised `EFLAGS` word at the
-  top of the real-mode buffer, `TF=1`, and the thunk's dummy real-mode IDT still
-  loaded in the long-mode window), the experiment matrix and the proposed
-  one-hunk fix are in
+  **Confirmed mechanism (2026-12-07).**  The 16-bit handler is entered with a
+  far call and returns with `IRET`, which pops EIP, CS and **EFLAGS**.  The
+  thunk reserves only the 4-byte far return address at the top of the real-mode
+  buffer, so the EFLAGS word is `RealModeBuffer + RealModeBufferSize - 2` -
+  uninitialised memory.  When it contained `TF=1` (measured: `0x7361`), the
+  single-step trap was delivered after `mov cr0` had entered long mode while
+  the thunk's dummy real-mode IDT (`base 0, limit 0x3FF`) was still loaded:
+  `#GP -> #DF ->` triple fault.  The frame is `EFLAGS=0x00017102`,
+  `CS:8b00 RIP=0x93`, `jmpf 0x0038:0x0008b09b`; Bochs logs
+  `interrupt(long mode): gate descriptor is not valid sys seg` x3 and
+  `3rd (13) exception`.  The confirmation is a COM1 print of the word plus a
+  seeding A/B: writing `0x0102` there made the fault frame report
+  `EFLAGS=0x00010102`, and writing `0x0202` removes the fault.  Full evidence:
   [`../hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](../hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md).
-  It is **DUET's defect, not Bochs's**: Bochs behaves architecturally (a far
-  jump from compatibility mode to a 64-bit `CS` is allowed; an invalid
-  long-mode IDT gate is a #GP) and the uninitialised word is in DUET's buffer.
 
-  The rig therefore boots with the PCI chipset present and the VGA left as
-  Bochs's ISA adapter, and the captures in `docs/screenshots/` come from the
-  real `BX_VGA_RGB` framebuffer (no RAM-copy hack), at `0xE0000000`.  The
-  release-gate probes are unchanged (`probe_bootusb.py` still emits no `pci:`
-  line by default); `probe_bootusb.py --pci "<line>"` now reproduces either
-  shape with the shipped bytes.
+  **Fix and shipped bytes.**  DUET patch
+  `hw/duet/patches/0007-duetpkg-biosvideo-thunk-eflags.patch` writes `0x0202`
+  (bit 1 + `IF`; `TF=0`, `NT=0`) to that word before every `AsmThunk16`.  The
+  seven-patch series still applies to the pinned `edk2-stable201808`
+  (`cb5f4f45`); the FV was rebuilt with Python 2.7 + GenFds + VS2019 (the
+  documented local path) and `Efildr20` is now
+  `D26888A4D7D3676D95761917D151056579AC2546C76A06EC2EC25140CF923EEE`
+  (`DUETEFIMAINFV.Fv`
+  `E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3`).
+  The rebuilt release image is
+  `854814DEB366F4759B893B9CF9693731F890D44C9B4EF7FEE8E8FF2AE568B1A5`
+  (269,980,672 B, deterministic on a second build) and `verify_bootusb.py`
+  passes.  Measured: `slot1=pcivga` now reaches `SSE42HV-BOOTMENU: begin`,
+  reports `driver ACTIVE - KAT passed`, `entries=0`,
+  `no bootable media - halting` in **130.5 s** with **0 resets** (before: a
+  triple-fault loop, 2 resets in 90 s); with a payload on the volume the menu
+  lists `entries=2`, boots entry 1, and the payload prints
+  `SSE42HV-PROBE-PAYLOAD: started`, `ExitBootServices returned` and
+  `HYPERVISOR GUEST CONFIRMED`.  The ISA-VGA release-gate configuration is
+  unchanged (same markers, 126.1 s, no fault markers).
 
-  **This is a test gap, and it is named as one:** the target board's graphics
-  device is a PCI device (Intel G41 IGD), and the only configuration that
-  reproduces a PCI VGA here - `slot1=pcivga` - is the one that triple-faults
-  before the menu.  A defect that only appears when the VGA is enumerated on
-  PCI would not be caught by any job in this repository, and the shipped image
-  still contains it: a board whose VGA BIOS returns to the thunk with the same
-  `EFLAGS` history would reset at BDS.  What the board actually does is the
-  open question in `README.md` §8; the single observation that discriminates
-  this from the USB/EHCI theory is a COM1 capture across BDS (the DUET debug
-  stream restarting, i.e. a reset, versus stopping, i.e. a hang).
+  **CI coverage.**  `rig.yml` now has `bootmenu-pcivga`: it boots the
+  release-candidate image from this commit with
+  `pci: enabled=1, chipset=i440fx, slot1=pcivga`, checks that the image's
+  `EFILDR20` is the loader pinned in `hw/blobs/SHA256SUMS`, and requires the
+  menu/driver/KAT markers while forbidding `GUEST TRIPLE FAULT`.  It is
+  `continue-on-error` (EXPERIMENTAL) until it has passed on the hosted runner:
+  a red run is visible but does not gate `master`.  The ISA release gate
+  (`usb-release`/`usb-payload`/`ata-release`) remains the required coverage.
+  The DUET *firmware build* is still not in CI (Python 2.7/VS2019), so the
+  committed `Efildr20` is the artefact the job tests; a future DUET source
+  change still needs the local rebuild recorded in `hw/duet/README.md`.
 
+  **What the next board session should look for - no serial port needed.**
+  The black screen after `WELCOME TO EFI WORLD!` is now **more likely this
+  thunk fault than the USB/EHCI theory**, because the board's IGD is exactly
+  the PCI-VGA topology that used to fault at BDS.  The two hypotheses are
+  distinguishable by looking at the screen:
+
+  * **reset loop** - the POST screen / `WELCOME TO EFI WORLD!` **reappears**
+    and goes black again, repeatedly: that is **this thunk fault** (the triple
+    fault resets through the chipset and the BIOS re-posts);
+  * **frozen** - the banner stays up and nothing more happens, no re-post:
+    that is **not** this fault and points at the USB path.
+
+  The released image now carries patch 0007, so a board test with the rebuilt
+  image should not reset-loop; if it still does, the VGA BIOS's return path
+  differs in a way this rig cannot see, and the fault document's section 8
+  records what remains unproven (the board's own IGD VGA BIOS was never
+  observed).
 
 ## Limits and maintenance
 

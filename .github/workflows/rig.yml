@@ -1374,3 +1374,120 @@ jobs:
           path: rig/
           if-no-files-found: warn
           retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # BOOT-MENU + PCI VGA, EXPERIMENTAL (this is the target board's graphics
+  # topology, not the rig's).
+  #
+  # DUET's BiosVideoThunkDxe binds only to a PCI VGA handle and calls the VGA
+  # BIOS INT 10h through AsmThunk16.  Before hw/duet patch 0007 the 16-bit
+  # handler's IRET popped an uninitialised EFLAGS word from the top of the
+  # real-mode buffer; a stray TF=1 there single-stepped the thunk epilogue in
+  # the window where `mov cr0` has entered long mode but the dummy real-mode
+  # IDT is still loaded, and BDS triple-faulted.  Every other job boots with
+  # the VGA on Bochs's ISA adapter, so none of them ever ran that path.
+  #
+  # The image is the release-candidate bytes built by `bootmenu-image` from
+  # this commit, which carries the rebuilt EFILDR20 (patch 0007).  The check
+  # below proves the image carries the loader pinned in hw/blobs/SHA256SUMS
+  # before booting it with `slot1=pcivga`.
+  #
+  # EXPERIMENTAL: continue-on-error until this arm has passed on the hosted
+  # runner; it does not gate the required `rig` result.
+  # ---------------------------------------------------------------------------
+  bootmenu-pcivga:
+    name: boot-menu + PCI VGA (slot1=pcivga) - EXPERIMENTAL, not required
+    needs: [bochs, bootmenu-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs (with the pinned SeaBIOS)
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the release-candidate boot image and its layout
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: rig/bootusb
+
+      - name: Prove the image carries the EFILDR20 that patch 0007 rebuilds
+        run: |
+          set -euo pipefail
+          test -f rig/bootusb/Sse42Hv_BootUSB.img
+          test -f rig/bootusb/bootusb_layout.json
+          sha256sum rig/bootusb/Sse42Hv_BootUSB.img
+          expected="$(awk '$2 == "hw/blobs/duet/fv/Efildr20" { print $1 }' hw/blobs/SHA256SUMS)"
+          actual="$(python3 - <<'PY'
+          import json
+          with open("rig/bootusb/bootusb_layout.json", "r", encoding="utf-8") as handle:
+              layout = json.load(handle)
+          print(next(entry["sha256"] for entry in layout["files"] if entry["name"] == "EFILDR20"))
+          PY
+          )"
+          test -n "$expected"
+          test "$expected" = "$actual"
+          echo "EFILDR20 sha256=$actual (hw/blobs/SHA256SUMS)"
+
+      - name: Run the emulator with a PCI VGA device (BiosVideo thunk path)
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/bootusb/Sse42Hv_BootUSB.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 600 --boot-deadline 300 \
+            --out-dir rig --tag pcivga \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed' \
+            --require 'entries=0' \
+            --require 'no bootable media - halting' \
+            --forbid 'GUEST TRIPLE FAULT' \
+            --forbid 'DRIVER FAILED' \
+            --forbid 'DRIVER MISSING'
+
+      - name: Summarize the captures for the public annotations
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in @('rig/com1_pcivga.out','rig/com2_pcivga.out','rig/bochs_pcivga.log','rig/bochsrc_pcivga.txt')) {
+            if (Test-Path $name) {
+              $content = [System.IO.File]::ReadAllText($name)
+              $last = ((($content -split "`n") | Select-Object -Last 5) -join " | ") -replace "[`r`t`0]", " "
+              if ($last.Length -gt 700) { $last = $last.Substring($last.Length - 700) }
+              Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
+            } else {
+              Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
+            }
+          }
+
+      - name: Publish the result as annotations
+        if: always()
+        shell: bash
+        run: |
+          if [ -f rig/RESULT_pcivga.json ]; then
+            echo "::notice title=PCIVGA RESULT::$(tr -d '\n' < rig/RESULT_pcivga.json | cut -c1-1900)"
+          fi
+          if [ -f rig/com1_pcivga.out ]; then
+            echo "::notice title=PCIVGA MENU::$(grep -a 'SSE42HV-BOOTMENU:' rig/com1_pcivga.out | tail -6 | tr '\n' ' ' | cut -c1-1900)"
+            echo "::notice title=PCIVGA FAULT CHECK::$(grep -acE '3rd \(13\) exception|interrupt\(long mode\)' rig/bochs_pcivga.log 2>/dev/null || true) fault marker(s) in the Bochs log"
+          fi
+
+      - name: Upload the PCI-VGA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootmenu-pcivga-output
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14

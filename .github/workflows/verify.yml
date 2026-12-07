@@ -78,7 +78,7 @@ jobs:
           test "$changed" -eq 10 || { echo "patched tree changes $changed files, expected 10"; git -C "$work/bochs" diff --name-only; exit 1; }
           echo "Bochs patch series: 5/5 applied, 10 source files changed"
 
-      - name: DUET patches (6 of 6) apply to edk2-stable201808 cb5f4f45
+      - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
         run: |
           set -euo pipefail
           EDK2_SHA=cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea
@@ -90,12 +90,12 @@ jobs:
           git -C "$work/edk2" checkout -q FETCH_HEAD
 
           mapfile -t patches < <(grep -v '^\s*#' hw/duet/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 6 || { echo "expected 6 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 7 || { echo "expected 7 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C "$work/edk2" -c core.autocrlf=false apply -p1 "$repo_root/hw/duet/patches/$patch"
           done
-          echo "DUET patch series: 6/6 applied"
+          echo "DUET patch series: 7/7 applied"
 
       # ---------------------------------------------------------------------
       # MANIFEST.sha256 identifies the 89 large artifacts that are deliberately

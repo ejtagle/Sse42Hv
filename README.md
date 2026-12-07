@@ -468,7 +468,7 @@ their allowed-1 bits and degrades or disables the dependent diagnostic
   test guest has also run with 1 GB (`hw/docs/project/BOCHS_TEST_RIG.md`,
   `hw/docs/project/LINUX_BOOTS_TO_USERSPACE.md`).
 * **Firmware:** legacy BIOS needs a UEFI environment on top of it — CloverEFI
-  (boot0af/boot1f32/boot7) or DUET (`edk2-stable201808` plus the six patches in
+  (boot0af/boot1f32/boot7) or DUET (`edk2-stable201808` plus the seven patches in
   `hw/duet/patches`).  UEFI firmware works directly.  A 32-bit UEFI firmware
   cannot load the driver regardless of the CPU.
 * **Boot media:** a raw disk image written to a USB stick in DD/image mode (not
@@ -533,7 +533,7 @@ installed.  Nehalem has SSE4.2 and is skipped even though its model is in range.
 | Component | Version / role |
 |---|---|
 | EDK II | the driver builds in an EDK II tree with `MdePkg`, `MdeModulePkg`, `UefiCpuPkg`; the tree used for the published builds is `edkenv/edk2` and its exact revision is **not pinned in this repository** |
-| EDK II for DUET | `edk2-stable201808`, commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the six patches in `hw/duet/patches` (applied in `series` order) |
+| EDK II for DUET | `edk2-stable201808`, commit `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea`, plus the seven patches in `hw/duet/patches` (applied in `series` order) |
 | Driver toolchain | **CLANGPDB** (clang + `lld-link` + `llvm-lib`) or the GCC family (`GCCNOLTO` in the pinned edk2; the System V assembly variant is selected automatically). MSVC cannot build the driver: the assembly is GNU-as syntax, 24 sites use GNU inline asm, and 11 use GCC attributes (`hw/docs/project/BUILD.md`) |
 | MSVC | only to build EDK II BaseTools/`GenFw` for the driver link step; for DUET, Visual Studio 2019 BuildTools with the v142 toolset (`vcvarsall.bat x86_amd64`) |
 | NASM | 3.02 (EDK II assembly and DUET) |
@@ -687,16 +687,20 @@ never treated as a compile-time constant (`EmulatorKAT.c`).
   **high-water mark**: the board's boot chain reaches DUET's DXE console, not an
   OS.  The black screen was attributed to DUET's own EHCI stack not seeing the
   USB stick, but that attribution was **never proven**.  It now has a better
-  candidate: on this board the graphics device is a **PCI** VGA (Intel G41 IGD),
-  and a PCI VGA makes DUET's `BiosVideoThunkDxe` bind and call `INT 10h` through
-  its 16-bit thunk at BDS, where the thunk's return path triple-faults (measured
-  with two different VGA ROM builds: `hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`).
-  A triple fault at BDS happens *after* `WELCOME TO EFI WORLD!` and looks exactly
-  like this black screen.  The single observation that would tell the two apart
-  is a **COM1 capture across BDS**: the shipped DUET prints its debug stream to
-  COM1, so a reset shows `Enter DUET Loader...`/`WELCOME TO EFI WORLD!` again
-  (the stream restarts) while the USB/EHCI hypothesis leaves the stream stopped
-  at the last `InstallProtocolInterface`.  No such capture exists.  Also
+  candidate, and that candidate is **fixed**: on this board the graphics device
+  is a **PCI** VGA (Intel G41 IGD), and a PCI VGA makes DUET's
+  `BiosVideoThunkDxe` bind and call `INT 10h` through its 16-bit thunk at BDS,
+  where the thunk's return path popped an uninitialised `EFLAGS` with `TF=1`
+  and triple-faulted.  DUET patch 0007 initialises that word; the rebuilt loader
+  is in the shipped image and the `slot1=pcivga` rig now reaches the boot menu
+  (`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`).  A triple fault at BDS happens
+  *after* `WELCOME TO EFI WORLD!` and looks exactly like this black screen.
+  **The next board session can tell the two hypotheses apart without a serial
+  port:** if the POST screen / `WELCOME TO EFI WORLD!` **reappears** (a reset
+  loop), it is this thunk fault; if the banner stays up and nothing more
+  happens (frozen), it is the USB path.  With a COM1 capture the same
+  distinction is the DUET stream restarting versus stopping.  No such capture
+  exists yet, and the board's own IGD VGA BIOS return has not been observed.  Also
   run on the board: the `bigstub450k` image (printed `load=12345678 E820=0Be
   A20=K`, proving the BIOS's USB-HDD INT 13h path works) and the boot7 trace
   images (full trace plus Clover's banner).  The prebuilt **old-Clover r4428

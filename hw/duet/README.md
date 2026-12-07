@@ -18,7 +18,7 @@ megabyte images are **not** committed; see [`../../MANIFEST.md`](../../MANIFEST.
 | commit | `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` |
 | commit subject | `MdePkg Cper.h: Add generic error macros for ARM platform` |
 | local clone used | `work\duet\edk2-201808` (776 MB, detached at the tag) |
-| local state captured | 14 modified files + 13 new files, as the six patches below |
+| local state captured | 15 modified files + 13 new files, as the seven patches below |
 
 Apply the patches to a clean checkout, in `series` order:
 
@@ -34,7 +34,33 @@ exact checkout on Windows keep `core.autocrlf=true`. On Linux the patches apply
 with LF endings; compile output is unaffected.
 
 The patch series was checked with `git apply --check` against a fresh worktree
-of `cb5f4f45`.
+of `cb5f4f45`: all seven apply on the LF tree CI uses, and the one modified-file
+patch (0007) also applies on the CRLF Windows checkout.
+
+### `0007-duetpkg-biosvideo-thunk-eflags.patch`
+
+`DuetPkg/BiosVideoThunkDxe/LegacyBiosThunk.c`, one hunk: before every
+`AsmThunk16`, write `0x0202` to the last two bytes of the real-mode buffer -
+the word the 16-bit interrupt handler's `IRET` pops as `EFLAGS`.
+
+The handler is entered with a far call and returns with `IRET`, which pops EIP,
+CS and EFLAGS.  The thunk reserves only the 4-byte far return address at the top
+of the buffer (`stosd` in `InternalAsmThunk16`), so the popped EFLAGS word is
+the never-initialised `RealModeBuffer + RealModeBufferSize - 2`.  A stray `TF`
+there made the handler's `IRET` single-step the thunk epilogue: the trap was
+delivered after `mov cr0` had entered long mode while the thunk's dummy
+real-mode IDT was still loaded, and `#GP -> #DF ->` triple-faulted BDS.  This is
+exactly what happened on a machine with a **PCI VGA**: `BiosVideoThunkDxe` binds
+only to one, calls the VGA BIOS `INT 10h`, and every ISA-VGA rig was blind to
+it.
+
+`0x0202` is reserved bit 1 (always 1) plus `IF`; `TF=0`, `NT=0`, `IOPL=0`.  The
+store is per call, so the next `IRET` gets the value regardless of what a
+previous handler left at the top of the stack.  Confirmation (a COM1 print of
+the word, then a seeded-word A/B), the before/after probe measurements and the
+board's reset-loop-vs-frozen discriminator are in
+[`../docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](../docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md).
+
 
 ## What each patch changes and why
 
@@ -157,6 +183,20 @@ Scripts, in order:
    `BOOTMGFW.EFI`, `BCD`, `BOOT.SDI`) and a hypervisor driver `.efi`.
 4. `build_csm.cmd` - rebuilds only the new `BiosBlockIoDxe` module.
 
+Rebuilt for the PCI-VGA fix (patch 0007) on 2026-12-07 with exactly this
+recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02):
+`build_duet_rel.cmd` compiled `BiosVideo` and exited 1 at its own GenFds step as
+documented, then `build_fv.cmd` produced
+`Build\DuetPkgX64\RELEASE_VS2015x86\FV\Efildr20`, SHA256
+`D26888A4D7D3676D95761917D151056579AC2546C76A06EC2EC25140CF923EEE`
+(`DUETEFIMAINFV.Fv`
+`E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3`).  That
+loader is what is committed in `hw/blobs/duet/fv` and what the rebuilt boot
+image carries; the image built from it twice is byte-identical
+(`854814DEB366F4759B893B9CF9693731F890D44C9B4EF7FEE8E8FF2AE568B1A5`) and boots
+the `slot1=pcivga` configuration to the menu.
+
+
 All scripts hardcode the original workspace root,
 `C:\Users\ejtagle\Documents\deepseek-harness\default-workspace`. Either recreate
 that layout or edit the `ROOT` / `WORKSPACE` variables; the paths are preserved
@@ -208,3 +248,10 @@ produce the same image bytes. The final image's SHA256 is recorded in
 `MANIFEST.sha256`; note that `out\Sse42Hv_DUET_csm_final.sha256.txt` is stale
 (the image was regenerated after a read-only probe let DUET write its NV store
 back through Bochs). Use the manifest hash, not the old `.sha256.txt`.
+
+The same determinism holds for the release image builder: two
+`hw\release\mk_bootusb.py` runs from the same inputs (the updated `Efildr20`,
+`Sse42HvDxe.efi` and `Sse42HvBootMenu.efi`) produced the identical image
+`854814DEB366F4759B893B9CF9693731F890D44C9B4EF7FEE8E8FF2AE568B1A5` (269,980,672
+B).  `hw/blobs/SHA256SUMS` pins the loader the builder verifies, so a stale
+`Efildr20` cannot silently be shipped after a DUET source change.

@@ -42,12 +42,24 @@ because rebuilding requires the private EDK2 environment described in
 | `bootsector/bootsect.com`, `bs16.com` | 512 each | stock DUET boot-sector stages, for comparison |
 | `bootsector/Start32.com` | 4,096 | stock 32-bit start stage |
 
-The FV and loader are the exact inputs used to build
-`out\Sse42Hv_DUET_csm_final.img`; the image is 639,959,040 bytes and its current
-SHA256 (after the NV-write regeneration) is
+The FV and `Efildr20` were rebuilt on 2026-12-07 with the seven-patch series
+(0007 fixes the PCI-VGA thunk's `IRET` EFLAGS word).  They are now
+`E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3` and
+`D26888A4D7D3676D95761917D151056579AC2546C76A06EC2EC25140CF923EEE`
+respectively; the shipped release image built from that `Efildr20` is
+`854814DEB366F4759B893B9CF9693731F890D44C9B4EF7FEE8E8FF2AE568B1A5`.  The old
+values were `7D32DA0D…` (FV) and `311E951C…` (loader), the pre-fix bytes the
+release image `08C75768…` carried.  `Efildr20Pure` is the **pre-fix** pure CSM
+loader and was not rebuilt: no shipped image uses it, and the CSM image
+predates the fix.
+
+The FV and loader were the exact inputs used to build
+`out\Sse42Hv_DUET_csm_final.img` (that CSM image predates the 2026-12-07
+rebuild); the image is 639,959,040 bytes and its current SHA256 is
 `D1E656ED8B718C2DA59D41902FE604B19E5F882C7DBF3465D217F80E779F11BD`.
 The old `out\Sse42Hv_DUET_csm_final.sha256.txt` records the pre-regeneration
 hash; use the manifest.
+
 
 `bs32-vbr-fix.com` was generated from the committed `bs32.com` with the exact
 byte edits coded in `../duet/scripts/mkduet.py`; only bytes `0x08C..0x0A1` and

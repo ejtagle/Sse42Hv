@@ -281,7 +281,8 @@ These are real **`BX_VGA_RGB` framebuffer reads of the VBE linear
 framebuffer** from the **shipped** boot menu, not a test-only RAM copy: the
 rig boots with `pci: enabled=1` so the VBE LFB is a mapped region and Bochs'
 patched hook can read it at `0xE0000000`.  The `slot1=pcivga` configuration
-(not PCI itself) is the one that hangs DUET; this rig keeps Bochs's ISA VGA.
+(not PCI itself) is the one that used to hang DUET before DUET patch 0007; this
+rig keeps Bochs's ISA VGA.
 The earlier `banner-*` captures in this directory are from the previous
 fixed-cell renderer and used a RAM-copy build; they are kept as history, but
 they are not the current menu.
