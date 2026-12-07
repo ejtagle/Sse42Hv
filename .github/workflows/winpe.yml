@@ -865,15 +865,15 @@ jobs:
         shell: pwsh
         run: |
           $root = Join-Path $env:WINPE_WORK 'run'
-          $args = @(
+          $assertArgs = @(
             '-Com1', (Join-Path $root 'com1_bootmenu.out'),
             '-Com2', (Join-Path $root 'com2_bootmenu.out'),
             '-BochsLog', (Join-Path $root 'bochs_bootmenu.log'),
             '-Mode', 'winpe',
             '-Png', (Join-Path $root 'bootmenu-console.png')
           )
-          if ($env:REQUIRE_BOOTMENU_CONSOLE -eq 'true') { $args += '-RequireConsole' }
-          $report = & ./.github/scripts/assert-bootmenu.ps1 @args 2>&1 | ForEach-Object { "$_" }
+          if ($env:REQUIRE_BOOTMENU_CONSOLE -eq 'true') { $assertArgs += '-RequireConsole' }
+          $report = & ./.github/scripts/assert-bootmenu.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
           $rc = $LASTEXITCODE
           $report | ForEach-Object { Write-Output $_ }
           $report | Set-Content (Join-Path $root 'bootmenu-assertion.txt')
@@ -1039,7 +1039,7 @@ jobs:
           $env:PATH = "$($nasm.DirectoryName);$env:PATH"
           $version = (& "$($nasm.FullName)" -v) -join " "
           Write-Output "nasm version: $version"
-          if ($version -notmatch "^(2\.1[5-9]|2\.[2-9][0-9]|3\.)") { throw "NASM $version is too old for this tree" }
+          if ($version -notmatch '(^|\s)(2\.1[5-9]|2\.[2-9][0-9]|3\.[0-9])') { throw "NASM $version is too old for this tree" }
           make --version
 
       - name: Restore the pinned edk2 tree and BaseTools

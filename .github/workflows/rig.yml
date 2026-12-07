@@ -995,7 +995,7 @@ jobs:
           $env:PATH = "$($nasm.DirectoryName);$env:PATH"
           $version = (& "$($nasm.FullName)" -v) -join " "
           Write-Output "nasm version: $version"
-          if ($version -notmatch "^(2\.1[5-9]|2\.[2-9][0-9]|3\.)") { throw "NASM $version is too old for this tree" }
+          if ($version -notmatch '(^|\s)(2\.1[5-9]|2\.[2-9][0-9]|3\.[0-9])') { throw "NASM $version is too old for this tree" }
           make --version
 
       - name: Restore the pinned edk2 tree and BaseTools

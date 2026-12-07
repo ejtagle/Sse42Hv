@@ -1,32 +1,35 @@
-# Local validation run: release-candidate boot image + Linux loader on a second disk
+﻿# Local validation run: release-candidate boot image + Linux loader on a second disk
 #
-# NOT a CI run and NOT a kernel boot.  The development host cannot build a Linux
-# vmlinux, so this run used the synthetic ELF64 container that the local rig
-# carries (same metadata as the CI kernel: physical e_entry=0x10000000,
-# phnum=5).  It stops where that synthetic image stops.  What it does show:
+# NOT a CI run.  The development host cannot build a Linux vmlinux, so this run
+# used the synthetic ELF64 container the local rig carries (same metadata as the
+# CI kernel: physical e_entry=0x10000000, phnum=5).  What it shows:
 #
-#   SeaBIOS -> the release-candidate image as ata0-master
+#   SeaBIOS -> the release-candidate image as ata0-master (drive 0x80)
 #     -> the boot manager -> Sse42HvDxe.efi ACTIVE (KAT passed)
 #     -> the menu enumerates volume 2 (the payload disk) with entries=1
 #     -> the 10 s timeout selects entry 1 and LoadImage+StartImage calls it
 #     -> harness/SelfTest.efi runs, reads the container through BX_LOADFILE
 #     -> its 5 s ReadyToBoot fallback fires (DUET signalled ReadyToBoot
-#        before the menu started it) and it reaches the kernel entry
-#     -> the synthetic kernel cannot be entered (low page allocation)
+#        before the menu started it)
+#     -> the loader reserves boot_params (any-page fallback: DUET refuses
+#        both low windows), builds the e820 map and calls ExitBootServices
+#     -> [SELFTEST] ExitBootServices done / boot_params ready, jumping
+#
+# The hypervisor evidence for the same run is in
+# bootmenu-linux-local-com2.txt: the driver prints its exit summary at that
+# ExitBootServices and the guest keeps executing at the kernel entry
+# (rip=0x1000004D, then the kernel-map alias).  That is the ordering this arm
+# exists to prove: the deferred VMLAUNCH fires inside the *payload loader*
+# ExitBootServices, which the boot menu started.
 #
 # Provenance: local Bochs 3.1 patched (hw/bochs commit 8012eb41a + the five
-# patches), SeaBIOS 1.16.0 from the pinned Bochs tree, image built by
+# patches), SeaBIOS 1.16.0 from the pinned Bochs tree, boot image built by
 # work/Sse42HvDxe_rel out/Sse42Hv_BootUSB.img (release tree b9e9725; its
 # hw/release/bootmenu/Sse42HvBootMenu.c is byte-identical to this commit,
 # sha256 2D9A39E7...5E6529), payload disk from hw/release/mk_payload_disk.py,
-# CI loader SelfTest.efi from this commit, 1 vCPU, 1024 MiB, 1 GIPS.
-#
-# This log is the *pre-fix* behaviour: DUET does not let the loader reserve
-# 0x10000 as EfiReservedMemoryType, and a second local run showed 0x90000 is
-# refused too ("Incompatible memory types").  harness/SelfTest.c in this
-# commit adds the any-page fallback (boot_params is passed in %rsi on the
-# 64-bit entry, so it does not have to sit below 1 MiB); the CI arm runs the
-# fixed loader.  The log is kept because the DUET limitation is the finding.
+# loader harness/SelfTest.efi from this commit (with the DUET low-page
+# fallback), 1 vCPU, 1024 MiB, 1 GIPS.  Date: 2026-12-07.  No CI run ID.
+
 ConvertPages: failed to find range 3FEA0000 - 3FEA4FFF
 ConvertPages: failed to find range 3FEA5000 - 3FECFFFF
 ConvertPages: failed to find range 3FED0000 - 3FEFDFFF
@@ -69,6 +72,9 @@ SSE42HV-BOOTMENU: entry 1 volume=LINPAY hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=ge
 [SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005
 [SELFTEST] vmlinux: jump -> 0x0x0000000010000000 (e_entry=0x0x0000000010000000)
 ConvertPages: failed to find range 10000 - 10FFF
-[SELFTEST] vmlinux: low page allocation failed at 0x0000000000010000
-PEI_ASSERT!: [DxeCore] c:\users\ejtagle\documents\deepseek-harness\default-workspace\work\duet\edk2-201808\MdeModulePkg\Core\Dxe\Image\Image.c (1071): gEfiCurrentTpl < 16
-ERROR_UNRECOVERED:SOFTWARE_DXE_BS_DRIVER:ILLEGAL_SOFTWARE_STATE:0
+ConvertPages: Incompatible memory types, the pages to allocate have been allocated
+[SELFTEST] vmlinux: low pages unavailable - boot_params at 0x000000003fcf4000 (64-bit entry, boot_params in %rsi)
+[SELFTEST] acpi rsdp -> 0x000000003fdf5000
+[SELFTEST] e820: 0x0000000000000022 entries from the EFI memory map
+[SELFTEST] ExitBootServices done
+[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)
