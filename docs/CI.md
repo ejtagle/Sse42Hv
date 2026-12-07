@@ -196,7 +196,7 @@ boot result.
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
-| `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived | the images are never booted; no PCD combination is exercised |
+| `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; **experimentally**, the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
@@ -383,22 +383,59 @@ The profile table is a deliberate copy of `tools/build_hw.ps1` lines 97-157:
   from a release.  `release.yml` runs the same script over both shipping PE
   images (`Sse42HvDxe_prod.efi` and `Sse42HvBootMenu.efi`).
 
-One toolchain reality: the project pins **VS2019 14.29** and the GitHub
-`windows-2022` image only has **VS2022 14.44**.  EDK II's BaseTools are host
-tools; their makefiles use `/W4 /WX`, and the newer compiler emits warnings
-(C4267/C4311/C4312) the pinned compiler did not.  CI therefore builds
-BaseTools with `/WX` removed and fails if `GenFw.exe` is not produced.  This
-affects only the host tools; the driver itself is compiled by clang and is
-still warning-gated.  The exact pin remains the supported local toolchain.
+One toolchain reality: the project pins **VS2019 14.29**.  The GitHub
+`windows-2022` image defaults to **VS2022 14.44**, while EDK II's 2018
+BaseTools makefiles use `/W4 /WX`, and the newer compiler's C4311/C4312
+warnings become errors.  CI therefore builds those host tools with `/WX`
+removed and fails if `GenFw.exe` is not produced.  The image also carries the
+**v142 toolset (MSVC 14.29.30133)** inside the VS2022 installation; the DUET
+firmware job selects it with `vcvarsall -vcvars_ver=14.29`, which is what makes
+the firmware volume byte-reproducible.  The driver itself is compiled by clang
+and remains warning-gated.
 
 **Toolchain scope.** The five profiles are CLANGPDB X64 module builds against
 the modern edk2 tree and use Python 3; MSVC only builds BaseTools.  The
 pinned **Python 2.7.18 / Strawberry Perl / VS2019 (14.29.30133) / NASM 3.02**
 set in `hw/toolchain/README.md` belongs to the **edk2-stable201808 DUET /
-GenFds** path.  CI does not run GenFds: no shipped profile is a DUET firmware
-volume, and the shipped DUET image needs WinPE (`BOOT.WIM`, proprietary).  The
-DUET *patch series* is still verified on every push by `verify.yml`; the DUET
-*firmware build* is an explicit CI gap (see below).
+GenFds** path.  CI now covers that path with the experimental `duet-fv` job
+(below): Python 2.7.18 and NASM 3.02 are installed at run time, the 201808
+BaseTools are built from source, and the rebuilt firmware volume must equal
+the committed blob.  What remains out of scope is the shipped DUET *image*:
+it needs WinPE (`BOOT.WIM`, proprietary).
+
+### `build.yml` `duet-fv` - rebuild the DUET firmware volume (experimental)
+
+This is the CI gap that `verify.yml` (patch application only) could not close,
+and it used to be described here as "needs Python 2.7/VS2019, out of scope".
+It is now a job, because the 201808 tree can be built without the pinned
+machine image:
+
+* **Python 2.7.18** is installed at run time (`choco install python2`) - the
+  2018 GenFds/PostBuild are Python 2 and the frozen `GenFds.exe` cannot import
+  its own package under a modern Python, so the job runs the scripts directly.
+* **NASM 3.02** is the same pinned archive the driver build uses.
+* **MSVC 14.29.30133** comes from the windows-2022 image's own v142 component
+  (inside the VS2022 installation), selected with `-vcvars_ver=14.29`; no
+  VS2019 download is needed.
+* `hw/duet/build_fv_ci.ps1` does the rest: create `Conf/` from the templates
+  with the discovered tool paths, remove `/WX` from the 2018 BaseTools
+  makefiles (the host-tool sources emit C4311/C4312 under 14.29, which `/WX`
+  turns into build failures; the firmware modules keep their own `/WX`), build
+  `Pccts`' `antlr`/`dlg` first, build the BaseTools C tools, add `Trim`/`GenFds`
+  Python entry points, and run `build.py` with Python 2.7.  `build.py` compiles
+  the modules and runs GenFds + PostBuild.
+
+The job then **fails unless the rebuilt `DUETEFIMAINFV.Fv` is byte-identical**
+to the committed blob (`E64FBF2E…`).  That is the property the release needs:
+the shipped loader `Efildr20` is a PostBuild wrapper around that volume, and
+the wrapper is not byte-stable because PostBuild LZMA-compresses the standalone
+`DxeCore.efi`/`DxeIpl.efi`, whose PE headers carry build-time state.  The job
+uploads the FV, the loader and the build log as the `duet-fv` artifact.
+
+It is **EXPERIMENTAL** (`continue-on-error`) until its first hosted green run;
+locally the same script reproduced the FV with VS2019 14.29.  A failure here
+means the patch series, the toolchain paths or the pinned blob has drifted -
+the job prints the rebuilt hash and the log tail in its annotations.
 
 ### The ISA baseline guard (added 2026-12-07)
 
@@ -1206,13 +1243,12 @@ authoritative list of what is and is not verified.
   the repository, in the Actions cache or in any artifact (see "The licence
   boundary" above).  A full Windows installation is still not covered anywhere.
 * **The DUET/CSM firmware build.** The seven DUET patches are verified against
-  `edk2-stable201808` on every push, but building the DUET firmware volume
-  (the Python 2.7/GenFds path) and the shipped DUET image (WinPE) are still not
-  in CI.  The PCI-VGA fix (patch 0007) *was* built on the local Windows host
-  with the documented toolchain and the rebuilt `Efildr20` is committed, so the
-  shipped image carries it; a future push that changes DUET source still needs
-  the same local rebuild.  This is the main reason the Python 2.7/Perl/VS2019
-  pins are not installed in `build.yml`.
+  `edk2-stable201808` on every push, and the experimental `duet-fv` job in
+  `build.yml` now rebuilds the firmware volume from source with Python 2.7,
+  NASM 3.02 and the runner's v142 toolset, requiring it to equal the committed
+  blob.  The shipped DUET *image* (WinPE `BOOT.WIM`) is still out of scope; the
+  FV rebuild is the part that matters for the firmware and for the PCI-VGA fix
+  (patch 0007), and it is no longer an unverified local step.
 * **A 2-vCPU launch in the required gate.** The experimental Linux arms use
   two vCPUs, but until the loader blocker is fixed the required gate still
   runs the single-vCPU launcher.

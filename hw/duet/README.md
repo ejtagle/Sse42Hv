@@ -196,6 +196,29 @@ image carries; the image built from it twice is byte-identical
 (`854814DEB366F4759B893B9CF9693731F890D44C9B4EF7FEE8E8FF2AE568B1A5`) and boots
 the `slot1=pcivga` configuration to the menu.
 
+## Building the FV in CI, and proving the blob
+
+`build_fv_ci.ps1` is the scripted form of the recipe and needs no checked-in
+binaries: it creates `Conf/` from `BaseTools/Conf/*.template` with the
+discovered v142 toolset paths, builds the 201808 BaseTools C tools from source
+(with `/WX` removed and Pccts `antlr`/`dlg` built first - the 2018 headers warn
+under modern MSVC), provides the `Trim`/`GenFds` Python 2.7 entry points the
+frozen BaseTools would have provided, and runs
+`BaseTools/Source/Python/build/build.py`.
+
+The `build.yml` job `duet-fv` (windows-2022, EXPERIMENTAL/`continue-on-error`
+until its first hosted green run) installs Python 2.7.18 and NASM 3.02, fetches
+`edk2-stable201808` at `cb5f4f45`, applies the seven patches, runs the script
+and **fails unless `DUETEFIMAINFV.Fv` equals
+`E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3`**.  The same
+script reproduced that volume byte-for-byte on the development host (VS2019
+14.29).  `Efildr20` is uploaded with the FV, but its hash is not the
+reproducibility contract: PostBuild LZMA-compresses the standalone
+`DxeCore.efi`/`DxeIpl.efi`, whose PE headers are build-time dependent, so the
+wrapper differs even when the volume is identical.  The shipped loader remains
+the locally built `D26888A4...` blob; the CI job proves the FV inside it.
+
+
 
 All scripts hardcode the original workspace root,
 `C:\Users\ejtagle\Documents\deepseek-harness\default-workspace`. Either recreate
@@ -212,6 +235,7 @@ verbatim so the provenance is unambiguous.
 |---|---|
 | `build_duet.cmd`, `build_duet_n1.cmd`, `build_duet_rel.cmd` | compile the DUET modules (DEBUG / iteration / RELEASE) |
 | `build_fv.cmd` | GenFds + PostBuild with Python 2.7 |
+| `build_fv_ci.ps1` | self-contained FV build for CI: BaseTools from source, `Conf/` generation, Python 2.7 tools, FV-hash assertion |
 | `build_csm.cmd` | rebuild only `BiosBlockIoDxe` |
 | `build_image.cmd`, `mkduet.py` | assemble the bootable USB image |
 | `mk_nvprobe_rt.py`, `mk_probe_txt.py`, `nvtool.py` | insert/inspect the `NvTest` probe and its result text |

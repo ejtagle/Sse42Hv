@@ -8,11 +8,12 @@
 #   * The five profiles are CLANGPDB X64 module builds against the pinned
 #     edk2 tree below, driven by Python 3.  MSVC is only used to build EDK II
 #     BaseTools (GenFw etc.) and GNU make drives the EDK II build.
-#   * edk2-stable201808 (the DUET tree) is Python 2.7/GenFds territory.  This
-#     workflow does not run GenFds: no shipped profile is a DUET firmware
-#     volume, and the DUET image build needs WinPE (proprietary).  The
-#     Python 2.7.18 / Strawberry Perl / VS2019 pins are therefore documented
-#     but not installed here; docs/CI.md records that scope limit.
+#   * edk2-stable201808 (the DUET tree) is Python 2.7/GenFds territory.  The
+#     `duet-fv` job below rebuilds that firmware volume from the seven-patch
+#     series with Python 2.7, NASM 3.02 and the runner's v142 (MSVC 14.29)
+#     toolset, and requires the rebuilt volume to equal the committed blob.
+#     It is EXPERIMENTAL (continue-on-error) until its first hosted green run;
+#     the shipped image still needs WinPE, which is proprietary and not here.
 #   * NASM is installed because EDK II assembles MdePkg X64 .asm sources with
 #     it.  The runner image does not guarantee a NASM on PATH.
 
@@ -38,6 +39,8 @@ env:
   # set (RegisterFilterLibNull, StackCheckLibNull).  Pinned, not "latest".
   EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
   EDK2_TAG: edk2-stable202611
+  # edk2-stable201808, the DUET firmware tree (hw/duet/patches apply here).
+  DUET_EDK2_SHA: cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea
 
 jobs:
   driver-profiles:
@@ -217,4 +220,124 @@ jobs:
           name: Sse42HvDxe-profiles
           path: out/ci-efi/
           if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # DUET firmware volume: rebuild the blob the release image carries from the
+  # seven-patch series, instead of trusting a committed binary.  This is the
+  # step docs/CI.md used to list as an explicit gap.
+  #
+  # The 201808 tree builds with Python 2.7 (GenFds/PostBuild) and the v142
+  # toolset (MSVC 14.29 - the runner image carries it inside VS2022).  The
+  # script also builds the 201808 BaseTools C tools from source, because the
+  # frozen GenFds.exe cannot run under a modern Python and the runner has no
+  # checked-in BaseTools binary.  See hw/duet/build_fv_ci.ps1.
+  #
+  # The assertion is the *firmware volume* hash (DUETEFIMAINFV.Fv): it is
+  # byte-reproducible from this tree, which proves the patch series and the
+  # build both still produce the shipped FV.  Efildr20 (the LZMA-wrapped
+  # loader) is uploaded for inspection; PostBuild compresses the standalone
+  # DxeCore.efi/DxeIpl.efi, so its bytes are not the reproducibility contract.
+  #
+  # EXPERIMENTAL: continue-on-error until its first hosted green run.
+  # ---------------------------------------------------------------------------
+  duet-fv:
+    name: DUET firmware volume from the seven-patch series - EXPERIMENTAL
+    runs-on: windows-2022
+    timeout-minutes: 45
+    continue-on-error: true
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Install Python 2.7.18 (GenFds/PostBuild are Python 2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install python2 -y --no-progress
+          if (-not (Test-Path "C:\Python27\python.exe")) { throw "python2 did not install to C:\Python27" }
+          & "C:\Python27\python.exe" --version
+
+      - name: Install the pinned NASM 3.02
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "nasm-3.02-win64.zip"
+          $uri = "https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip"
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 3 -and -not $downloaded; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $uri -OutFile $zip -UseBasicParsing
+              $downloaded = $true
+            } catch {
+              Write-Output "nasm download attempt $attempt failed: $($_.Exception.Message)"
+              Start-Sleep -Seconds 10
+            }
+          }
+          if (-not $downloaded) { throw "the pinned NASM 3.02 archive could not be downloaded" }
+          Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
+          $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
+          if (-not $nasm) { throw "nasm.exe not found after extraction" }
+          $version = (& "$($nasm.FullName)" -v) -join " "
+          if ($version -notmatch "3\.02") { throw "NASM is not 3.02: $version" }
+          $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Output "nasm: $($nasm.DirectoryName) $version"
+
+      - name: Fetch edk2-stable201808 and apply the seven DUET patches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git init edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch --depth 1 origin $env:DUET_EDK2_SHA
+          git -C edk2 -c core.autocrlf=false checkout -q FETCH_HEAD
+          if ((git -C edk2 rev-parse HEAD) -ne $env:DUET_EDK2_SHA) { throw "edk2 checkout is not $env:DUET_EDK2_SHA" }
+          $patches = Get-Content hw/duet/patches/series | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() -ne '' }
+          if ($patches.Count -ne 7) { throw "expected 7 DUET patches, series lists $($patches.Count)" }
+          $work = Join-Path $env:RUNNER_TEMP "duet-patches"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          foreach ($patch in $patches) {
+            $name = $patch.Trim()
+            $text = ([System.IO.File]::ReadAllText("hw/duet/patches/$name")) -replace "`r`n", "`n"
+            $path = Join-Path $work $name
+            [System.IO.File]::WriteAllText($path, $text)
+            git -C edk2 -c core.autocrlf=false apply $path
+            if ($LASTEXITCODE -ne 0) { throw "patch $name failed to apply" }
+          }
+          Write-Output "applied $($patches.Count)/$($patches.Count) DUET patches"
+
+      - name: Build the DUET firmware volume with the self-contained toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nasm = (Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1).DirectoryName
+          & .\hw\duet\build_fv_ci.ps1 `
+              -EdkRoot (Resolve-Path edk2).Path `
+              -Python "C:\Python27\python.exe" `
+              -NasmDir $nasm `
+              -OutDir out\duet-fv
+
+      - name: Publish the rebuilt volume hash
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path out\duet-fv\SHA256SUMS) {
+            Get-Content out\duet-fv\SHA256SUMS | ForEach-Object {
+              $parts = $_ -split '  ', 2
+              Write-Output ("::notice title=DUET FV::" + $parts[1] + " sha256=" + $parts[0])
+            }
+          }
+          if (Test-Path out\duet-fv\build-duet-fv.log) {
+            $tail = ((Get-Content out\duet-fv\build-duet-fv.log | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
+            Write-Output ("::notice title=DUET FV LOG::" + $tail)
+          }
+
+      - name: Upload the rebuilt FV, loader, hashes and log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: duet-fv
+          path: out/duet-fv/
+          if-no-files-found: warn
           retention-days: 14
