@@ -550,6 +550,16 @@ the OS handoff so the S3 code can read it after ExitBootServices.  On the
 10.9 ms.  The CI rig's virtual TSC advances at its instruction rate (~100 MHz),
 which the band rejects, so the rig keeps the conservative constant by design.
 
+The CI rig also builds a real Linux 6.10.14 guest from the pinned kernel.org
+tarball plus `hw/ci/guest/x86_64_ci.config`, with a libc-free initramfs built
+from `hw/ci/guest/init.c`, and carries experimental 2-CPU, x2APIC and 2-vCPU
+S3 boot arms.  Those three arms are **not green and are not part of the
+required gate**: the DXE dispatcher does not start `harness/SelfTest` although
+the `ovmf` job proves the module is in `DXEFV.Fv`, and the S3-armed firmware's
+deferred launch gate refuses before the guest is launched.  No row in the
+verified table below comes from those arms; they are documented in
+[`docs/CI.md`](docs/CI.md).
+
 The CI rig does not test S3, a real OS or any hardware, and it does not change
 any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green
 check as a hardware result.
