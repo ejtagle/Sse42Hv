@@ -187,6 +187,14 @@ CiExitBootServices (
   return Status;
 }
 
+STATIC
+VOID
+EFIAPI
+CiHandoff (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  );
+
 /**
   ReadyToBoot notification.  Arms a one-shot timer instead of calling
   ExitBootServices here: EDK II signals event notifications LIFO, so this
