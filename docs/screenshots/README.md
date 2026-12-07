@@ -244,7 +244,8 @@ SHA256, and its raw source `raw/frame_002_21s.bin` is what the rig dumped.
 
 ### What the images show
 
-The **boot manager's one-screen menu** from this round's build: the circular
+The **boot manager's one-screen menu** from the build this page documents: the
+circular
 identity logo at the left, the title, the version/build line, the hypervisor
 status block, the volume/entry table with the payload entry selected, the key
 hints, the countdown and the two-line footer, all on one screen.
@@ -435,7 +436,11 @@ SHA256 are in the table above; the PNG SHA256 are in the same table.  Nothing
 was retouched.  The menu `.efi` hashes: camera build 95,712 B
 `899A4EF0545237DE84D28CF686850412E613DD41E4B6DA4B93F1AC0F7624DA46`
 (1024x768) and `90519078A7F3E81F173970F6224DE963B73A7EA37A31AA60AA12AF3FA303E771`
-(800x600-capped).
+(800x600-capped).  The shipped build (no test defines) is 95,456 B: SHA256
+`FEBDF70D711E49AA10DC956131950A68BDE2D377A88F3F3C12FFA9B506BCFB39` (1024x768)
+and `A08E1DC5A093BEABE51D35D245F3119F2BC9C6EFC318491F4A31C219A69A67F6`
+(800x600-capped); the 1024x768 one is the binary the text-mode run in §4
+booted.
 
 ## 4. `bootmenu-text-fallback.txt` - the same menu with no VBE at all
 
@@ -446,6 +451,15 @@ current shipped menu is **95,456 B** and logs
 `font KAT passed - 2 faces, 190 glyphs decoded` (the numbers quoted inside the
 capture's COM1 stream are that build's own).  The graphics captures in this
 directory are the re-captured ones (§3).
+
+The current shipped menu was nonetheless booted in the same
+`vga: extension=none` rig - 95,456 B, SHA256
+`FEBDF70D711E49AA10DC956131950A68BDE2D377A88F3F3C12FFA9B506BCFB39` - and its
+COM1 stream records `self image ... size=95456`,
+`font KAT passed - 2 faces, 190 glyphs decoded`, the unchanged layout KAT
+(`iiii=20 px WWWW=68 px @1.0x`) and `entries=1`.  So the text path still
+works; the raw dump and attribute evidence below remain the previous build's
+capture, and the attribute code was not touched.
 
 With `vga: extension=none` the menu logs
 `gfx menu skipped - no GOP/VBE graphics mode, text console kept` and paints the
