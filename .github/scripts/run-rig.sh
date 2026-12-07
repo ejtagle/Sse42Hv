@@ -128,6 +128,12 @@ if [ "$hit" -ne 1 ]; then
     tail -60 "$ROOT/com1.out" 2>/dev/null || true
     echo "--- com2 tail ---"
     tail -60 "$ROOT/com2.out" 2>/dev/null || true
+
+    # Public check-run annotations are the only diagnostics visible without
+    # the runner's log; make a missing marker name the actual stop point.
+    com1_tail=$(tail -4 "$ROOT/com1.out" 2>/dev/null | tr '\r\n' '  ' | cut -c1-700)
+    com2_tail=$(tail -4 "$ROOT/com2.out" 2>/dev/null | tr '\r\n' '  ' | cut -c1-700)
+    echo "::error title=RIG MARKER MISSING::$Mode marker=[$MARKER] com1=[$com1_tail] com2=[$com2_tail]"
 fi
 
 # Missing markers are the assertion's business, not this step's.

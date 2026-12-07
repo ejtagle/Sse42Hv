@@ -46,9 +46,18 @@ esac
 TARBALL="linux-${TAG#v}.tar.xz"
 URL="https://cdn.kernel.org/pub/linux/kernel/${SERIES}/${TARBALL}"
 
+# OUT is used after `cd "$SRC"`, so make it absolute now.  A relative path
+# would silently write the artifacts into the temporary source tree (and the
+# EXIT trap would then delete them).
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+# The workflow reads the last annotation on failure; name the command that
+# failed so a red job does not require the build log to explain itself.
+set -o errtrace
+trap 'rc=$?; echo "::error title=KERNEL BUILD FAILED::rc=$rc line=$LINENO cmd=[$BASH_COMMAND]"' ERR
 
 echo "=== fetching $URL ==="
 curl -fL --retry 3 --retry-delay 2 -o "$WORK/$TARBALL" "$URL"
@@ -101,3 +110,4 @@ test -s "$OUT/bzImage" || { echo "bzImage not produced" >&2; exit 1; }
 
 echo "kernel: $(cat "$OUT/kernel.release")  $(wc -c < "$OUT/bzImage") bytes bzImage"
 sha256sum "$OUT/bzImage"
+echo "::notice title=KERNEL::$(cat "$OUT/kernel.release") bzImage=$(sha256sum "$OUT/bzImage" | cut -d' ' -f1)"

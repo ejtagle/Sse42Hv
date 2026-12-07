@@ -255,9 +255,13 @@ jobs:
         if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          bash hw/ci/guest/build-kernel.sh \
-            --tag "$LINUX_TAG" --sha256 "$LINUX_SHA256" \
-            --out kernel-out --jobs "$(nproc)"
+          set -o pipefail
+          if ! bash hw/ci/guest/build-kernel.sh \
+                 --tag "$LINUX_TAG" --sha256 "$LINUX_SHA256" \
+                 --out kernel-out --jobs "$(nproc)" 2>&1 | tee kernel-build.log; then
+            echo "::error title=KERNEL BUILD FAILED::$(tail -8 kernel-build.log | tr '\n' ' ' | cut -c1-1500)"
+            exit 1
+          fi
 
       - name: Show the cached kernel identity
         run: |
@@ -269,8 +273,12 @@ jobs:
       - name: Build the guest init, initramfs and containers
         run: |
           set -euo pipefail
+          set -o pipefail
           chmod +x hw/ci/guest/*.sh
-          bash hw/ci/guest/build-guest.sh kernel-out/bzImage guest-out
+          if ! bash hw/ci/guest/build-guest.sh kernel-out/bzImage guest-out 2>&1 | tee guest-build.log; then
+            echo "::error title=GUEST BUILD FAILED::$(tail -10 guest-build.log | tr '\n' ' ' | cut -c1-1500)"
+            exit 1
+          fi
 
       - name: Upload the guest artifacts
         uses: actions/upload-artifact@v4
@@ -383,14 +391,17 @@ jobs:
             # variant's PCDs into the driver.  prepare-ovmf.ps1 re-checks the
             # compiled values after every build as a second gate.
             rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/X64/Sse42Hv"
-            pwsh -NoProfile -File .github/scripts/prepare-ovmf.ps1 \
-              -EdkRoot "$PWD/edk2" \
-              -RepoRoot "$PWD" \
-              -OutDir out/ci-rig \
-              -Variant "$variant" \
-              -Toolchain CLANGPDB \
-              -PythonCommand python3 \
-              -Threads 4
+            if ! pwsh -NoProfile -File .github/scripts/prepare-ovmf.ps1 \
+                   -EdkRoot "$PWD/edk2" \
+                   -RepoRoot "$PWD" \
+                   -OutDir out/ci-rig \
+                   -Variant "$variant" \
+                   -Toolchain CLANGPDB \
+                   -PythonCommand python3 \
+                   -Threads 4; then
+              echo "::error title=OVMF $variant BUILD FAILED::$(tail -12 "out/ci-rig/build_ovmf_rig_$variant.log" 2>/dev/null | tr '\n' ' ' | cut -c1-1500)"
+              exit 1
+            fi
           done
           test -f out/ci-rig/OVMF-ci-launcher.fd
           test -f out/ci-rig/OVMF-ci-linux.fd
@@ -408,6 +419,9 @@ jobs:
         run: |
           set -euo pipefail
           cat out/ci-rig/OVMF-ci-*.sha256
+          for f in out/ci-rig/OVMF-ci-launcher.fd out/ci-rig/OVMF-ci-linux.fd out/ci-rig/OVMF-ci-x2.fd; do
+            echo "::notice title=OVMF $(basename "$f")::$(stat -c%s "$f") bytes sha256=$(sha256sum "$f" | cut -d' ' -f1)"
+          done
 
   # ---------------------------------------------------------------------------
   # Boot: the original no-OS launcher arm.  No disk, no guest OS, one vCPU.
@@ -448,6 +462,20 @@ jobs:
           bash .github/scripts/run-rig.sh --cpu 1 --mode launcher \
             --marker "CI-LAUNCHER: guest workload done" --timeout 300
 
+      - name: Summarize the captures for the public annotations
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log')) {
+            if (Test-Path $name) {
+              $content = [System.IO.File]::ReadAllText($name)
+              $last = ((($content -split "`n") | Select-Object -Last 3) -join " | ") -replace "`r", " "
+              if ($last.Length -gt 500) { $last = $last.Substring($last.Length - 500) }
+              Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
+            } else {
+              Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
+            }
+          }
       - name: "Assert: KAT total/0, driver banner, deferred VMLAUNCH, guest CPUID, no crash"
         shell: pwsh
         run: |
@@ -511,6 +539,20 @@ jobs:
             --guest rig/guest/guest-normal.bin \
             --marker "GUEST: DONE" --timeout 900
 
+      - name: Summarize the captures for the public annotations
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log')) {
+            if (Test-Path $name) {
+              $content = [System.IO.File]::ReadAllText($name)
+              $last = ((($content -split "`n") | Select-Object -Last 3) -join " | ") -replace "`r", " "
+              if ($last.Length -gt 500) { $last = $last.Substring($last.Length - 500) }
+              Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
+            } else {
+              Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
+            }
+          }
       - name: "Assert: KAT total/0, Linux boot under VMX, 2 CPUs online, no crash"
         shell: pwsh
         run: |
@@ -574,6 +616,20 @@ jobs:
             --guest rig/guest/guest-normal.bin \
             --marker "GUEST: DONE" --timeout 900
 
+      - name: Summarize the captures for the public annotations
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log')) {
+            if (Test-Path $name) {
+              $content = [System.IO.File]::ReadAllText($name)
+              $last = ((($content -split "`n") | Select-Object -Last 3) -join " | ") -replace "`r", " "
+              if ($last.Length -gt 500) { $last = $last.Substring($last.Length - 500) }
+              Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
+            } else {
+              Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
+            }
+          }
       - name: "Assert: x2APIC MADT rewrite, kernel x2APIC evidence, 2 CPUs, KAT"
         shell: pwsh
         run: |
@@ -640,6 +696,20 @@ jobs:
             --guest rig/guest/guest-s3.bin \
             --marker "GUEST: DONE" --timeout 1200
 
+      - name: Summarize the captures for the public annotations
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log')) {
+            if (Test-Path $name) {
+              $content = [System.IO.File]::ReadAllText($name)
+              $last = ((($content -split "`n") | Select-Object -Last 3) -join " | ") -replace "`r", " "
+              if ($last.Length -gt 500) { $last = $last.Substring($last.Length - 500) }
+              Write-Output ("::notice title=EVIDENCE " + $name + "::" + $content.Length + " bytes; last=[" + $last + "]")
+            } else {
+              Write-Output ("::notice title=EVIDENCE " + $name + "::MISSING")
+            }
+          }
       - name: "Assert: S3 armed, AP parked, WAKE-OK, BSP re-launched, cpu1 online, KAT"
         shell: pwsh
         run: |

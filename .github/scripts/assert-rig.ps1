@@ -222,6 +222,24 @@ if ($errors.Count -gt 0) {
     Write-Output ""
     Write-Output "RIG ASSERTION: FAILED"
     foreach ($e in $errors) { Write-Output "  $e" }
+
+    # Workflow annotations are the only diagnostics readable without the
+    # runner's log (the repository is public, the Actions log API is not), so
+    # a red run must name its stop point in the annotations.  One annotation
+    # per failed marker plus one evidence line with both serial tails.
+    foreach ($e in $errors) {
+        $flat = (($e -replace "`r", " ") -replace "`n", " ")
+        Write-Output ("::error title=RIG ASSERTION (" + $Mode + ")::" + $flat)
+    }
+
+    $tail1 = @($com1 -split "`n" | Select-Object -Last 4) -join " | "
+    $tail2 = @($com2 -split "`n" | Select-Object -Last 4) -join " | "
+    $flat1 = ((($tail1 -replace "`r", " ") -replace "`n", " ")).Trim()
+    $flat2 = ((($tail2 -replace "`r", " ") -replace "`n", " ")).Trim()
+    if ($flat1.Length -gt 600) { $flat1 = $flat1.Substring($flat1.Length - 600) }
+    if ($flat2.Length -gt 600) { $flat2 = $flat2.Substring($flat2.Length - 600) }
+    Write-Output ("::error title=RIG EVIDENCE (" + $Mode + ")::KAT=" + $katTotal +
+        " floor=" + $floor + " COM1=[" + $flat1 + "] COM2=[" + $flat2 + "]")
     exit 1
 }
 
@@ -234,6 +252,28 @@ $claim = if ($Mode -eq "launcher") {
 } else {
     "KAT $katTotal/0, Linux 6.10 guest, 2-vCPU ACPI S3 suspend/resume through the Bochs wake-vector patch, AP parked and cpu1 back online, no crash markers"
 }
+
+# Public notice with the measured values.  This is the evidence record that
+# survives without the runner log (the repository is public and the
+# check-run annotations API is readable); it also prints the KAT total the
+# task asks for.
+$evidence = @()
+if ($isLinux) {
+    foreach ($pattern in @(
+        'smp: Brought up 1 node, \d+ CPUs',
+        'GUEST: dmesg-x2apic=[^\r\n]*',
+        'GUEST: madt type9=\d+ type0=\d+',
+        'GUEST: SMP-OK',
+        'GUEST: X2APIC-OK',
+        'S3INIT: WAKE-OK[^\r\n]*',
+        'GUEST: S3-OK[^\r\n]*')) {
+        $m = [regex]::Match($com1, $pattern)
+        if ($m.Success) { $evidence += $m.Value }
+    }
+}
+$notice = ("KAT " + $katTotal + "/0 " + (($evidence | ForEach-Object { "| " + $_ }) -join " "))
+Write-Output ("::notice title=RIG PASS (" + $Mode + ")::" + $notice)
+
 Write-Output ""
 Write-Output "RIG ASSERTION: PASS - $claim"
 exit 0
