@@ -426,12 +426,17 @@ jobs:
             fi
             # The Linux arms are useless if their loader is not actually in
             # the firmware volume.  The build log lists every module EDK II
-            # built; make its absence a hard, named failure.
-            if [ "$variant" != "launcher" ] && \
-               ! grep -q 'SelfTest' "out/ci-rig/build_ovmf_rig_$variant.log"; then
-              echo "::error title=OVMF $variant: SELF-TEST LOADER NOT BUILT::SelfTest is absent from the EDK II build log"
-              tail -40 "out/ci-rig/build_ovmf_rig_$variant.log" || true
-              exit 1
+            # built; make its absence a hard, named failure.  Only the arms
+            # that DO load SelfTest are checked: `launcher` and the newer
+            # `diag` variant load CiLauncher, and requiring SelfTest from them
+            # failed the whole job on a loader they never had (measured: run
+            # 47897605161, "SelfTest is absent from the EDK II build log").
+            if [ "$variant" = "linux" ] || [ "$variant" = "x2" ]; then
+              if ! grep -q 'SelfTest' "out/ci-rig/build_ovmf_rig_$variant.log"; then
+                echo "::error title=OVMF $variant: SELF-TEST LOADER NOT BUILT::SelfTest is absent from the EDK II build log"
+                tail -40 "out/ci-rig/build_ovmf_rig_$variant.log" || true
+                exit 1
+              fi
             fi
             # Built is not the same as present in the firmware volume.  The
             # FFS UI section carries the module name, so the uncompressed DXE
