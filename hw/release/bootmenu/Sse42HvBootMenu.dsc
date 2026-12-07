@@ -56,4 +56,3 @@
   # and then restore this file.  The shipped build uses the default cap.
   #
   # CLANGPDB:*_*_X64_CC_FLAGS = -DSSE42HV_BOOTMENU_MAX_WIDTH=800u -DSSE42HV_BOOTMENU_MAX_HEIGHT=600u
-
