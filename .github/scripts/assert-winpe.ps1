@@ -159,6 +159,11 @@ if ($consoleSeen) {
 Forbid "triple fault"            $com2 'GUEST TRIPLE FAULT|triple fault'
 Forbid "VM-entry failure"        $com2 'VM-entry failure'
 Forbid "FATAL-HALT"              $com2 'FATAL-HALT'
+# A fail-closed machine is not a boot: the driver refuses to offer a sleep
+# state it cannot survive (no FADT/DSDT/PM1a) and halts at POST 0xE3.  In this
+# arm that means the firmware gave the guest no ACPI tables - see the fw_cfg
+# note in winpe.yml - and Windows never starts.
+Forbid "fail-closed refusal"     $com2 'FAIL-CLOSED'
 Forbid "MSR-UNKNOWN-GP"          $com2 'MSR-UNKNOWN-GP'
 Forbid "launch gate refusal"     $com2 'launch gate: (REFUSING|refusing)'
 Forbid "BSP launch failure"      $com2 '\[Sse42Hv\] BSP launch failed'

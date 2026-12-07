@@ -594,6 +594,12 @@ jobs:
             # without it bootmgr has no GOP and its progress UI is invisible
             # (not fatal - the assertions use COM2, never the screen).
             'pci: enabled=1, chipset=i440fx, slot1=pcivga',
+            # fw_cfg is not optional here: this Bochs build generates the ACPI
+            # tables (etc/acpi/tables, etc/acpi/rsdp) and OVMF installs them from
+            # there.  Without the device the guest has no FADT/DSDT/PM1a port and
+            # the driver's S3 trust gate fail-closes before Windows is reached -
+            # measured in run 47764243400; with it the rig's own S3 gate passes.
+            'fw_cfg: enabled=1',
             'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
             "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
             "com1: enabled=1, mode=file, dev=`"$root\com1.out`"",
@@ -632,7 +638,8 @@ jobs:
                   @('kat',   '\[KAT\] === Summary'),
                   @('ebs',   'exit-summary why=ebs'),
                   @('console','WINPE-CONSOLE-REACHED'),
-                  @('cpu',   'WINPE-NUMBER-OF-PROCESSORS')
+                  @('cpu',   'WINPE-NUMBER-OF-PROCESSORS'),
+                  @('failclosed', 'FAIL-CLOSED')
                 )) {
                   if (-not $marks.Contains($pair[0]) -and $text -match $pair[1]) {
                     $marks[$pair[0]] = [math]::Round($sw.Elapsed.TotalSeconds,1)
@@ -645,6 +652,7 @@ jobs:
               Write-Output "capture read failed (ignored): $($_.Exception.Message)"
             }
             if ($marks.Contains('console')) { break }
+            if ($marks.Contains('failclosed')) { Write-Output 'driver fail-closed - stopping early'; break }
             if ($p.HasExited) { Write-Output "bochs exited by itself: $($p.ExitCode)"; break }
             $bochsLog = Join-Path $root 'bochs.log'
             if (Test-Path $bochsLog) {
