@@ -122,7 +122,9 @@ defect.  The decoder marks such a face **`NominalAdvance`** (proportional, but
 all stored advances equal) and the pitch rule uses the glyph's own bitmap width
 + 1 instead: 2 px for `i`, 6 px for `W`, i.e. the source's ink plus the cell
 gap.  A face with real advances (the u8glib Marlin: 3 px `i`, 5 px `W`) is used
-as-is; that is the boot menu's title face, while the ISO face is the body.
+as-is; the boot menu no longer draws with either legacy face (its title and
+body are the two Helvetica BDF imports), so the rule stays covered by the host
+layout test rather than by the menu.
 `tools/fonts/test_layout.py` measures this from the committed blobs: `"iiii"`
 8 px vs `"WWWW"` 24 px at 1.0x, and it fails if they are equal.
 
@@ -272,7 +274,8 @@ menu now draws its title with `Sse42HvFontHelvB24` and its body with
 `Sse42HvFontHelvB14`**: a BDF's DWIDTH is a genuine per-glyph advance (5 px `i`,
 17 px `W` in the body face at 1.0x), so `NominalAdvance` does not engage for
 either and the pen follows the stored byte.  The four ISO/Marlin faces remain
-committed and linked as the decoder's regression set and the round-trip matrix.
+committed and are the **host** round trip's regression set; they are no longer
+linked into the boot menu executable (§7).
 
 **Are they antialiased?**  No: all six are **1-bit monochrome** (the
 container's bit 7 is clear).  The antialiasing in the boot menu is produced at
@@ -308,10 +311,23 @@ proportional advance is carried per glyph.  The two Helvetica faces are much
 larger glyphs (up to 29x32 px) yet cost 1,718 B and 3,288 B because they cover
 only the 95 printable ASCII glyphs the menu prints and the run coding handles
 1-bit text well.  Together they are **5,006 B**, against 8,850 B for the four
-legacy faces; the boot menu links all six (the font KAT is the reason), so the
-font payload in the .efi is 13,856 B.  Dropping the four legacy faces from the
-image would save 8,850 B and leave 5,006 B; that is a packaging decision, not a
-format one.
+legacy faces.
+
+**Only the two Helvetica faces are linked into the boot menu executable.**  Its
+font payload is 5,006 B and its runtime font KAT covers exactly those two faces
+(2 x 95 = 190 glyphs; it used to hash all six).  The four legacy faces are
+linked into nothing: they stay committed in `hw/fonts/data` and stay in the
+host round trip, which is the format's regression matrix.  The split is
+deliberate:
+
+> **host round trip = format coverage (6 faces); runtime KAT = what ships
+> (2 faces).**
+
+Removing the four legacy faces from the executable took it from **104,384 B to
+95,456 B**.  The reclaimed **8,928 B** is 8,850 B of blobs, plus 14 B of
+per-blob 16-byte alignment padding, plus 64 B for the four 16-byte entries that
+left the KAT table.  That is a packaging decision, not a format one: no byte of
+the container changed, and both Helvetica blobs are untouched.
 
 ---
 

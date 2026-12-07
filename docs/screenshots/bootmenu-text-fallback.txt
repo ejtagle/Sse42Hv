@@ -1,6 +1,12 @@
 Sse42Hv Boot Manager - 80x25 text-mode fallback, raw screen dump
 ==================================================================
 
+NOTE ADDED LATER (provenance, not part of the capture): this run predates the
+legacy-font unlink.  Its menu was 104,384 B and its font KAT covered 6 faces;
+the current shipped menu is 95,456 B and its runtime KAT covers the 2 Helvetica
+faces (190 glyphs).  The text-mode strings and this code path did not change,
+so the capture was not re-run.  See docs/screenshots/README.md section 4.
+
 Run: Bochs 3.1 (the project's five-patch build), Bochs's own BIOS
 (BIOS-bochs-latest at 0xfffe0000) + VGABIOS-lgpl, cpu: count=1,
 model=core2_penryn_t9600, ips=400000000, megs: 1024, display_library: nogui,
@@ -8,10 +14,11 @@ model=core2_penryn_t9600, ips=400000000, megs: 1024, display_library: nogui,
 Bochs's ISA adapter) and `vga: extension=none`, which is what forces the
 no-GOP/no-VBE fallback.
 
-Media: the menu image built from this round's shipped menu (104,384 B, build
-c7b69ce, no test defines) and the prod driver (605,888 B) as ata0-master, plus
-the PAYLOAD disk so the menu has one real entry.  The text path is the same
-code for the 1024x768 and 800x600 builds; only the graphics layout cap differs.
+Media: the menu image built from the previous round's shipped menu (104,384 B,
+build c7b69ce, no test defines) and the prod driver (605,888 B) as ata0-master,
+plus the PAYLOAD disk so the menu has one real entry.  The text path is the
+same code for the 1024x768 and 800x600 builds; only the graphics layout cap
+differs.
 
 Key hints in text mode: the same bracketed runs as the graphics page, expressed
 with the VGA attribute byte.  Per cell: `0x1F` = white on blue for

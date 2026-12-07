@@ -381,8 +381,9 @@ framebuffer; nothing is retouched.
 |---|---|
 | **Rig** | Bochs 3.1, the project's five-patch build (`bochs.exe` SHA256 `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`), `cpu: count=1, model=core2_penryn_t9600, ips=400000000`, `megs: 1024`, `display_library: nogui`, `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA), `vga: extension=vbe`, `fw_cfg: enabled=0` |
 | **BIOS** | `bios/BIOS-bochs-latest` at `0xfffe0000` + `VGABIOS-lgpl-latest.bin` |
-| **Media** | the menu image built by `hw/release/mk_bootusb.py` from the **shipped** menu `.efi` (104,384 B, no test defines) and the prod driver `Sse42HvDxe_hw_prod.efi` 605,888 B; a second ATA disk (`out/advfix-cap/payload-1024.img`, label `PAYLOAD`) supplies the one real entry |
-| **Camera build** | the same sources with `-DSSE42HV_BOOTMENU_SCREENSHOT=1 -DSSE42HV_BOOTMENU_SCREENSHOT_HOLD=1` (plus the 800x600 caps for the second frame): 104,640 B.  The build id on screen is `c7b69ce`; the tree it was built from is that commit plus the test-only hold guard, which is committed as `a5afd23` (the guard is compiled only with the test define, never into a shipped build) |
+| **Media** | the menu image built by `hw/release/mk_bootusb.py` from the **camera** build (`95,712 B`, the test-only screenshot/hold defines) and the prod driver `Sse42HvDxe_hw_prod.efi` 605,888 B; a second ATA disk (the `PAYLOAD` disk, SHA256 `89140E34...`) supplies the one real entry |
+| **Camera build** | the same sources with `-DSSE42HV_BOOTMENU_SCREENSHOT=1 -DSSE42HV_BOOTMENU_SCREENSHOT_HOLD=1` (plus the 800x600 caps for the second frame): **95,712 B**, SHA256 `899A4EF0545237DE84D28CF686850412E613DD41E4B6DA4B93F1AC0F7624DA46` (1024x768) and `90519078A7F3E81F173970F6224DE963B73A7EA37A31AA60AA12AF3FA303E771` (800x600-capped).  The build id on screen is `c7b69ce`: the camera bakes that commit string so the re-capture is byte-comparable with the previous round's frame.  The sources are the font-unlink tree (the four legacy ISO/Marlin blobs are not linked; the runtime KAT covers 2 faces) |
+| **Shipped build** | the same tree with no test defines: **95,456 B** (was 104,384 B before the legacy-font unlink; `docs/fonts/README.md` §6) |
 | **Capture path** | `BX_MEMDUMP=0x20000000,<W*H*4>,<raw>,4000` (one shot at 80 s, after the hold), geometry recorded by the run's `vga-*.txt`; raw frames converted with `tools/raw2png.py` |
 | **Run tags** | `bootmenu-1024x768x32` and `bootmenu-800x600x32`, 2026-12-07, both stopped by the hold (no reset, no boot of the payload) |
 
@@ -392,8 +393,8 @@ framebuffer; nothing is retouched.
 | `bootmenu-800x600x32.png` | `gfx menu begin mode=800x600x32 vbe=0x143 base=0xE0000000` | `frame-bootmenu-800x600x32.bin`, 1,920,000 B, SHA256 `1B16B8415FA11F774D44C2EC93C107ADD4429B599E97299B83B9AA715D7ABFD4` | 123,926 B, 800x600, SHA256 `AF3283B6431FED27EC8E995B962D1332B9A58E18ADF193D61566F0FDE9EB4901` |
 
 The menu images themselves (both 269,980,672 B): SHA256
-`75D86CF3B4A703D0BFE40E2F4B93887A87AD1610A21FDBC91CABB723108ABE83` (1024x768)
-and `93C4A967402003C92458729CBC9FB2CAD361A837DE01F033C3C8EAB1D2F3704A`
+`73D5DEE7938829D5C4D75F863641A11C1B69089644C849D9F29296B2B0560DF6` (1024x768)
+and `6B669EF2D934D8B09EB217F3B76D55EE74235C1F2C49B62F2716F4CD11FC4055`
 (800x600).  The payload disk is `89140E3487A7FEA0E9EEAE5E55E57CD68F572A8EDF7E24904CC1393F34230A50`
 (the same PAYLOAD disk the previous round used).
 
@@ -407,24 +408,44 @@ applied to the staged sources); the shipped build picks the largest mode up to
 **Emulated evidence for this round's menu, from a real RAM copy of the
 framebuffer it drew.**  It is not a hardware result: no board is attached, and
 the framebuffer camera is test-only.  The same run's COM1 markers record
-`font KAT passed - 6 faces, 1086 glyphs decoded`, the layout KAT
+`font KAT passed - 2 faces, 190 glyphs decoded`, the layout KAT
 (`iiii=20 px WWWW=68 px @1.0x`), the measured column geometry, the key-run
 widths and the centring positions quoted above.  The driver is the prod profile
 (its own KAT passed in the chain: `driver entry point returned success`,
 `driver ACTIVE - KAT passed, VMXON done, protocol installed`).
 
+**Re-captured after the legacy-font unlink, and pixel-identical.**  The four
+legacy GfxPack faces were removed from the boot menu executable and from its
+runtime font KAT (104,384 B -> 95,456 B, 8,928 B reclaimed;
+`docs/fonts/README.md` §6).  Both frames were then re-captured from the new
+build with the same rig, the same driver, the same `PAYLOAD` disk and the same
+camera defines (build id `c7b69ce` forced so the version line is comparable):
+the raw frames and the PNGs are **byte-identical** to the committed ones -
+1024x768 frame `1878EA5E...`, PNG `EB8A82FC...`; 800x600 frame `1B16B841...`,
+PNG `AF3283B6...`.  The only COM1 differences are the intended ones:
+`self image ... size=95712` and `font KAT passed - 2 faces, 190 glyphs
+decoded`.  The layout KAT is unchanged (`iiii=20 px WWWW=68 px @1.0x`), which
+is the point: the menu draws with the same two faces, so the removed blobs were
+never visible.
+
 ### File provenance
 
 Both PNGs were produced by `tools/raw2png.py` from the raw RAM dumps whose
 SHA256 are in the table above; the PNG SHA256 are in the same table.  Nothing
-was retouched.  The menu `.efi` hashes (this round): shipped 104,384 B
-`6A27C7F054520DE049629C972A4D4A4F1CE3053753669DDC91520A32D10DA2E4`
-(1024x768) and `1649A9F194B010667BDD8B0B1F9E92FDF8298967994BB7464CF444A0DE565E37`
-(800x600-capped); camera build 104,640 B
-`A87C1B1AA4F09FFF1DAEDC150A2173A0206CB63CDB36FFE49A78AF9BC6B6BFAD` and
-`453C5155A7C9EB19B5F39050A756124BEB659DBBA6ED5624820BAD84BBA31A73`.
+was retouched.  The menu `.efi` hashes: camera build 95,712 B
+`899A4EF0545237DE84D28CF686850412E613DD41E4B6DA4B93F1AC0F7624DA46`
+(1024x768) and `90519078A7F3E81F173970F6224DE963B73A7EA37A31AA60AA12AF3FA303E771`
+(800x600-capped).
 
 ## 4. `bootmenu-text-fallback.txt` - the same menu with no VBE at all
+
+**Provenance note:** this capture is from the **previous** shipped menu
+(104,384 B, build `c7b69ce`).  The legacy-font unlink changed neither the
+text-mode strings nor this code path, so it was deliberately not re-run; the
+current shipped menu is **95,456 B** and logs
+`font KAT passed - 2 faces, 190 glyphs decoded` (the numbers quoted inside the
+capture's COM1 stream are that build's own).  The graphics captures in this
+directory are the re-captured ones (§3).
 
 With `vga: extension=none` the menu logs
 `gfx menu skipped - no GOP/VBE graphics mode, text console kept` and paints the

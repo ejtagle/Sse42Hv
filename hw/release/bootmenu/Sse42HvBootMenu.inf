@@ -42,25 +42,21 @@
   gfxdecode.c
   gfxdecode.h
   #
-  # The committed GfxPack faces (hw/fonts/data).  The two Helvetica faces are
-  # what this menu draws with; the four ISO/Marlin faces stay linked as the
-  # decoder's regression set (the runtime font KAT hashes all six).  The
-  # Helvetica bitmaps are third-party Adobe/DEC X11 data - see NOTICE and
-  # docs/fonts/README.md section 9.  The generated blobs themselves are
-  # BSD-2-Clause-Patent like the packer that emits them.
+  # The committed GfxPack faces this application ships and the runtime font
+  # KAT covers: just the two Helvetica faces the menu draws with.  The four
+  # legacy ISO/Marlin blobs (Sse42HvFontIso6x10*, Sse42HvFontMarlin6x9*) stay
+  # committed in hw/fonts/data and stay in the host round trip as the format's
+  # six-face regression set, but they are not linked here: they would cost
+  # 8,850 B and nothing draws with them.  Host round trip = format coverage
+  # (6 faces); runtime KAT = what ships (2 faces).  The Helvetica bitmaps are
+  # third-party Adobe/DEC X11 data - see NOTICE and docs/fonts/README.md
+  # section 9.  The generated blobs themselves are BSD-2-Clause-Patent like
+  # the packer that emits them.
   #
   Sse42HvFontHelvB14.c
   Sse42HvFontHelvB14.h
   Sse42HvFontHelvB24.c
   Sse42HvFontHelvB24.h
-  Sse42HvFontIso6x10.c
-  Sse42HvFontIso6x10.h
-  Sse42HvFontIso6x10Prop.c
-  Sse42HvFontIso6x10Prop.h
-  Sse42HvFontMarlin6x9.c
-  Sse42HvFontMarlin6x9.h
-  Sse42HvFontMarlin6x9Prop.c
-  Sse42HvFontMarlin6x9Prop.h
   #
   # picojpeg v1.1 (public domain, Rich Geldreich) - the JPEG decoder for the
   # logo.  Third-party, unmodified, licence in hw/fonts/picojpeg.

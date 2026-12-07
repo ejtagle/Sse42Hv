@@ -17,8 +17,10 @@
   The faces are Helvetica Bold BDF imports (helvB14 body, helvB24 title); both
   carry real per-glyph DWIDTH advances, so the pen follows
   GfxFontAdvancePixels() literally - 'i' is 5 px and 'W' 17 px at 1.0x in the
-  body face.  The older ISO/Marlin blobs stay committed (the round trip and the
-  font KAT cover them) but are not what this menu draws with.
+  body face.  The older ISO/Marlin blobs stay committed and in the host round
+  trip (the format's six-face regression set) but are no longer linked into
+  this application: the split is host round trip = format coverage (6 faces),
+  runtime KAT = what ships (2 faces).
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -125,13 +127,13 @@ Sse42HvBootGfxFaceHeight (
   );
 
 /**
-  Decode-time self-test of the committed font blobs.
-
-  Decodes every glyph of all four committed faces, hashes them with the
-  decoder's own hash and compares against the constants the host reference
-  decoder printed (hw/fonts/gfxunpack-demo).  Fails closed: the caller must
-  refuse to start anything when this returns FALSE.  Independent of the
-  graphics mode - it can run before a mode exists.
+  Decodes every glyph of the two committed GfxPack faces this application
+  ships (HelvB14 body, HelvB24 title), hashes them with the decoder's own hash
+  and compares against the constants the host reference decoder printed
+  (hw/fonts/gfxunpack-demo).  The four legacy ISO/Marlin faces are covered by
+  the host round trip only, not here.  Fails closed: the caller must refuse to
+  start anything when this returns FALSE.  Independent of the graphics mode -
+  it can run before a mode exists.
 **/
 BOOLEAN
 Sse42HvBootGfxFontKat (
@@ -326,8 +328,7 @@ Sse42HvBootGfxPresent (
 
 /**
   Which faces the last Sse42HvBootGfxFontKat() found bad, as a bit mask
-  (bit 0 ISO fixed, 1 ISO proportional, 2 Marlin fixed, 3 Marlin proportional,
-  4 HelvB14 body, 5 HelvB24 title).
+  (bit 0 HelvB14 body, 1 HelvB24 title).
 **/
 UINT32
 Sse42HvBootGfxFontKatFailures (

@@ -232,9 +232,14 @@ rule (the UEFI console code page and the 8x16 font have no emoji glyphs):
   project name at a fractional title scale, the description/version/build, the
   hypervisor status block, the volume table, the key help and the
   copyright/Ko-fi footer, all on one page.  Type is proportional
-  (GfxPack faces, antialiased at fractional scales): the title uses Marlin's
-  real per-glyph advances and the body uses the ISO face's glyph widths under
-  the nominal-cell rule, so `"iiii"` and `"WWWW"` do not share a pitch.  It is
+  (GfxPack faces, antialiased at fractional scales): the title is Adobe
+  Helvetica Bold 24 (`Sse42HvFontHelvB24`) and the body Helvetica Bold 14
+  (`Sse42HvFontHelvB14`), both imported from BDF with real per-glyph `DWIDTH`
+  advances (5 px `i`, 17 px `W` at 1.0x), so `"iiii"` and `"WWWW"` do not
+  share a pitch.  These two faces are the only font blobs linked into the
+  boot menu and the only ones its runtime font KAT covers; the four legacy
+  ISO/Marlin blobs stay committed and in the host round trip as the format's
+  six-face regression set (see `docs/fonts/README.md` §3/§6).  It is
   bounded (2.5 s) and any key skips it; the menu's 10 s countdown starts
   afterwards, unchanged.
 * **Support page.**  `S` on the menu opens the full "Support the Project" text

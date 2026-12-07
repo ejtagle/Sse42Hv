@@ -2909,7 +2909,7 @@ UefiMain (
     CpuDeadLoop ();
   }
 
-  LogLine ("SSE42HV-BOOTMENU: font KAT passed - 6 faces, 1086 glyphs decoded");
+  LogLine ("SSE42HV-BOOTMENU: font KAT passed - 2 faces, 190 glyphs decoded");
 
   //
   // 0b. Layout self-test.  The font KAT proves the blobs decode to the

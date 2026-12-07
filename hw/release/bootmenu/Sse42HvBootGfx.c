@@ -35,10 +35,6 @@
 
 #include "gfxdecode.h"
 
-#include "Sse42HvFontIso6x10.h"
-#include "Sse42HvFontIso6x10Prop.h"
-#include "Sse42HvFontMarlin6x9.h"
-#include "Sse42HvFontMarlin6x9Prop.h"
 #include "Sse42HvFontHelvB14.h"
 #include "Sse42HvFontHelvB24.h"
 
@@ -108,9 +104,13 @@ STATIC CHAR8              mGfxModeName[64];
 STATIC SSE42HV_GFX_PROTOCOL  *mGfxProtocol;
 
 //
-// The committed faces.  All six are decoded by the KAT (the four legacy
-// ISO/Marlin faces are kept as the decoder's regression set and as the
-// round-trip matrix); the two Helvetica faces are what the menu draws with.
+// The faces this executable links and the runtime KAT covers: exactly the two
+// Helvetica faces the menu draws with.  The four legacy ISO/Marlin blobs stay
+// committed in hw/fonts/data and stay in the host round trip (the format's
+// regression set), but they are no longer linked here: linking them bought the
+// binary nothing, and they were linked only because this KAT used to cover
+// them.  Host round trip = format coverage (six faces); runtime KAT = what
+// ships (two faces).
 //
 typedef struct {
   CONST UINT8  *Blob;
@@ -118,13 +118,9 @@ typedef struct {
   UINT32       ExpectedHash;
 } BOOT_FACE_BLOB;
 
-STATIC CONST BOOT_FACE_BLOB  mFaceBlobs[6] = {
-  { mSse42HvFontIso6x10,     SSE42HV_FONT_ISO6X10_BYTES,      SSE42HV_FONT_ISO6X10_HASH     },
-  { mSse42HvFontIso6x10Prop, SSE42HV_FONT_ISO6X10PROP_BYTES,  SSE42HV_FONT_ISO6X10PROP_HASH },
-  { mSse42HvFontMarlin6x9,   SSE42HV_FONT_MARLIN6X9_BYTES,    SSE42HV_FONT_MARLIN6X9_HASH   },
-  { mSse42HvFontMarlin6x9Prop, SSE42HV_FONT_MARLIN6X9PROP_BYTES, SSE42HV_FONT_MARLIN6X9PROP_HASH },
-  { mSse42HvFontHelvB14,     SSE42HV_FONT_HELVB14_BYTES,      SSE42HV_FONT_HELVB14_HASH     },
-  { mSse42HvFontHelvB24,     SSE42HV_FONT_HELVB24_BYTES,      SSE42HV_FONT_HELVB24_HASH     },
+STATIC CONST BOOT_FACE_BLOB  mFaceBlobs[2] = {
+  { mSse42HvFontHelvB14, SSE42HV_FONT_HELVB14_BYTES, SSE42HV_FONT_HELVB14_HASH },
+  { mSse42HvFontHelvB24, SSE42HV_FONT_HELVB24_BYTES, SSE42HV_FONT_HELVB24_HASH },
 };
 
 STATIC GFX_FONT  mTitleFace;
@@ -362,8 +358,8 @@ BootGfxParseFaces (
   // DWIDTH, so every stored advance differs where the design does: 5 px for
   // 'i', 17 px for 'W' at 1.0x.  The decoder's NominalAdvance fallback
   // therefore never engages for this face, and the pen advances by the stored
-  // byte.  The old nominal-cell ISO face stays committed for the KAT and the
-  // round trip only.
+  // byte.  The old nominal-cell ISO face stays committed for the host round
+  // trip only; it is not linked here.
   //
   if (!GfxFontParse (&mBodyFace, mSse42HvFontHelvB14,
                      SSE42HV_FONT_HELVB14_BYTES)) {
