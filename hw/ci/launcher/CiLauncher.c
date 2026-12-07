@@ -12,12 +12,20 @@
        ReadyToBoot notification and returns, so the firmware still runs its
        normal BDS/ReadyToBoot path - including the driver's own ReadyToBoot
        callback, which finalises the ACPI tables and the S3 policy.
-    3. At ReadyToBoot this callback calls gBS->ExitBootServices.  That enters
-       the driver's ExitBootServices wrapper, which VMLAUNCHes the BSP; the
-       firmware implementation then retires boot services.  From that point on
-       this code is a *guest*: it uses CPU instructions and COM1 port I/O only
-       - no boot services, no protocol calls, no allocations - and it never
-       returns to BDS, because boot services are gone.
+    3. The ReadyToBoot callback does NOT call ExitBootServices directly.
+       EDK II's event signal queue is LIFO (CoreSignalEvent inserts at the
+       head), so a notification registered later - this one - runs BEFORE the
+       driver's, and calling ExitBootServices there starves the driver's ACPI/
+       S3 policy pass (measured: the launch gate then refuses with "ACPI
+       sleep state is UNTRUSTED").  Instead the callback arms a 10 ms timer;
+       the timer notification runs only after the whole ReadyToBoot dispatch
+       (including the driver's callback) has drained, and that is where
+       ExitBootServices is called.
+    4. ExitBootServices enters the driver's wrapper, which VMLAUNCHes the BSP;
+       the firmware implementation then retires boot services.  From that
+       point on this code is a *guest*: it uses CPU instructions and COM1 port
+       I/O only - no boot services, no protocol calls, no allocations - and it
+       never returns to BDS, because boot services are gone.
 
   Everything is bounded and the final state is a halt, so the workflow kills
   Bochs after the completion marker appears.
@@ -35,6 +43,12 @@
 #define CI_COM1_BASE  0x3F8
 
 STATIC EFI_HANDLE  mImageHandle = NULL;
+
+//
+// One-shot timer used to defer the handoff until after every ReadyToBoot
+// notification (the driver's included) has run.  See the file comment.
+//
+STATIC EFI_EVENT  mHandoffTimer = NULL;
 
 /**
   Write one byte to COM1, polling LSR.THRE with a bounded spin.
@@ -174,9 +188,10 @@ CiExitBootServices (
 }
 
 /**
-  ReadyToBoot notification.  This is the OS-loader-equivalent handoff point:
-  the driver's own ReadyToBoot callback has already run, so the ACPI/S3 state
-  the deferred launch gate checks is final.  This callback never returns.
+  ReadyToBoot notification.  Arms a one-shot timer instead of calling
+  ExitBootServices here: EDK II signals event notifications LIFO, so this
+  notification runs before the driver's, and an immediate ExitBootServices
+  would starve the driver's ACPI/S3 policy pass.
 **/
 STATIC
 VOID
@@ -187,11 +202,45 @@ CiReadyToBoot (
   )
 {
   EFI_STATUS  Status;
+
+  CiMark ("ReadyToBoot - arming the deferred handoff (one timer tick)");
+
+  Status = gBS->SetTimer (mHandoffTimer, TimerRelative, 10 * 1000 * 10);
+  if (EFI_ERROR (Status)) {
+    //
+    // Fail safe rather than hang: if the timer cannot be armed, take the old
+    // path.  The driver may then refuse the launch, which is exactly what the
+    // assertion is for.
+    //
+    CiMark ("FAIL handoff-timer, falling back to an immediate handoff");
+    CiHandoff (NULL, NULL);
+  }
+}
+
+/**
+  Deferred handoff: the OS-loader-equivalent point.  Runs from a timer, i.e.
+  after the whole ReadyToBoot notification queue has drained, so the driver's
+  own ReadyToBoot callback has finalised the ACPI/S3 state the deferred launch
+  gate checks.  This function never returns.
+**/
+STATIC
+VOID
+EFIAPI
+CiHandoff (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_STATUS  Status;
   UINT32      Eax;
   UINT32      Ebx;
   UINT32      Ecx;
   UINT32      Edx;
   UINTN       Round;
+
+  if (Event != NULL) {
+    gBS->SetTimer (Event, TimerCancel, 0);
+  }
 
   CiMark ("ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)");
 
@@ -269,6 +318,21 @@ CiLauncherEntry (
   mImageHandle = ImageHandle;
 
   CiMark ("DXE driver entry reached (driver protocol is installed)");
+
+  Status = gBS->CreateEvent (
+                  EVT_TIMER | EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  CiHandoff,
+                  NULL,
+                  &mHandoffTimer
+                  );
+  if (EFI_ERROR (Status)) {
+    CiPuts ("CI-LAUNCHER: CreateEvent(handoff timer) FAILED, status=");
+    CiPutHex ((UINT64)Status);
+    CiPuts ("\n");
+    CiMark ("FAIL handoff-timer-create");
+    return Status;
+  }
 
   Event  = NULL;
   Status = gBS->CreateEventEx (
