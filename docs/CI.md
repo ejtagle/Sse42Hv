@@ -19,33 +19,48 @@ These are real runs on the hosted runners, not a design description:
 
 | gate | runner | status | evidence |
 |---|---|---|---|
-| `verify` | `ubuntu-latest` | **green** | patch series, manifest, KAT registration, SPDX, whitespace all pass in ~15 s |
+| `verify` | `ubuntu-latest` | **green** | patch series, manifest, KAT registration, SPDX checks, whitespace and the new ASM ABI audit all pass in ~15 s |
 | `build` | `windows-2022` | **green** | all five profiles compiled warning-free; `Sse42HvDxe_{prod,lin,diag,x2,s3test}.efi` + `SHA256SUMS` uploaded (~3 min warm) |
-| `rig` | `windows-2022` | **red - infrastructure, not the driver** | Bochs builds and uploads; OVMF compiles and links `Sse42HvDxe`; the firmware generation then dies in the host tool `GenFfs` |
+| `rig` | `ubuntu-latest` | **moved to Linux; the first run of the moved job is the result that counts** | Bochs now builds with `configure && make`; OVMF with EDK II's native GCC toolchain; see below |
 
-The `rig` failure is precise: `windows-2022` ships **VS2022 14.44**, while
-this project pins **VS2019 14.29**.  EDK II BaseTools built by VS2022 include
-a 32-bit `GenFfs.exe` that crashes with `0xC0000005` while generating a
-module FFS (`S3Resume2Pei`, `ReportStatusCodeRouterPei` were observed); the
-same build with the pinned VS2019 is the one the project has always used.
-Building the host tools 64-bit instead is not a drop-in fix because
-`VfrCompile`'s Pccts/antlr is not 64-bit clean.  The workflow is therefore
-complete and stops *before* booting anything; the boot/assert steps have not
-executed in CI yet and no CI result is claimed for them.  A runner with the
-pinned VS2019 (or a fixed `GenFfs`) is the remaining prerequisite.
+### Why `rig` moved off Windows
 
-This status note exists so a red `rig` check cannot be misread as "the driver
-failed" and a green `verify`/`build` cannot be misread as "the driver was
-booted".  When the rig turns green, this section must be updated with the
-actual KAT total observed.
+The previous `rig` job never reached a boot on `windows-2022`.  That image
+ships **VS2022 14.44**, while this project pins **VS2019 14.29**.  EDK II
+BaseTools built by VS2022 include a 32-bit `GenFfs.exe` that crashes with
+`0xC0000005` while generating a module FFS (`S3Resume2Pei`,
+`ReportStatusCodeRouterPei` were observed); the same build with the pinned
+VS2019 is the one the project has always used.  Building the host tools
+64-bit instead is not a drop-in fix because `VfrCompile`'s Pccts/antlr is not
+64-bit clean.
+
+That is infrastructure, not the driver.  The fix is to move the emulated boot
+to `ubuntu-latest`, where:
+
+* Bochs builds from the pinned baseline with `configure && make` and the five
+  harness patches (the only Win32-bound patch, the remote debugger channel,
+  was made portable - see `hw/bochs/README.md` section 3);
+* OVMF builds with EDK II's **native GCC toolchain** (`GCCNOLTO` in the pinned
+  tree: the GCC 5+ no-LTO definition, since this driver builds with
+  `-fno-lto`), so `GenFfs` is a 64-bit native binary and the whole
+  VS2022/32-bit failure class disappears;
+* the boot is the same headless `bochs -q`.
+
+`build.yml` stays on Windows because that is what produces the shipping
+binaries; `verify.yml` stays on Linux.
+
+**No boot result is claimed until the moved job has actually run.**  When it
+does, this section must record the observed KAT total and the run id.  CI
+still proves things about *emulated* hardware only - a green `rig` check is
+not a board result, an S3 result, or an OS boot result.
 
 ## The three workflows
 
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
-| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 6-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
+| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 6-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; the five `.efi` files and their SHA256s are archived | the images are never booted; no PCD combination is exercised |
-| `rig.yml` | `windows-2022` | pushes to `master` + PRs | < 15 min (warm cache) | Bochs is built from the pinned baseline + the five patches; OVMF (built here) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, GCC) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
 green check cannot be mistaken for a board result.
@@ -77,7 +92,11 @@ green check cannot be mistaken for a board result.
    exist; every C / assembly / header file in the driver must carry an
    `SPDX-License-Identifier`.  The two generated Bochs-derived KAT headers are
    accepted **only** while `NOTICE` §5 still records them as an open item.
-6. **Whitespace.** `git -c core.whitespace=cr-at-eol diff --check` on the
+6. **ASM ABI.** `tools/asm_abi_check.py` reports, per `.S`, which x86-64
+   calling convention it is written for and which ABI argument registers it
+   uses, and fails on a wrong-ABI register (the audit L-7 shape).  It is
+   build-free; `docs/ASM_ABI.md` is the inventory and the rule.
+7. **Whitespace.** `git -c core.whitespace=cr-at-eol diff --check` on the
    pushed range only.  The repository stores sources with CRLF; `cr-at-eol`
    makes that convention invisible while real trailing blanks and
    space-before-tab defects still fail.
@@ -126,15 +145,24 @@ DUET *patch series* is still verified on every push by `verify.yml`; the DUET
 Three jobs, each cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
-   five patches, copy the committed `config-rig.h` / `bxversion.h` / `vs2019`
-   project files, generate the pinned `bxversion.rc`, and build x64 Release
-   with MSVC (`v142` when the image has it, otherwise `v143`).  The cache key
-   is the baseline commit plus hashes of the patches and build inputs.
-2. **`ovmf`** - clone edk2 at the pinned commit, build BaseTools, initialise
-   the `CryptoPkg/Library/OpensslLib/openssl` submodule, and build OVMF from
-   `OvmfPkg/OvmfPkgX64.dsc` with **`Sse42HvDxe` and a CI-only launcher
-   embedded in `[FV.DXEFV]`**.  The launcher source lives in
+   five patches, then `./configure && make` with the POSIX equivalent of the
+   committed `config-rig.h` (cpu level 6, x86-64, VMX=2, internal debugger,
+   no readline, nogui).  `hw/bochs/config-rig.h` itself is a Windows/autotools
+   generated file and is not copied here; `configure` regenerates `config.h`.
+   The job then runs `.github/scripts/dbg-channel-smoke.py` against the new
+   `/tmp/bochsdbg` Unix socket: connect, `n`, disconnect, reconnect, `r`, and
+   check the `<bochs:0> ` / `<bochs:N> ` framing.  The client is the same file
+   the Windows harness uses - only the endpoint argument differs.  The cache
+   key is the baseline commit plus the patch hashes.
+2. **`ovmf`** - clone edk2 at the pinned commit, build BaseTools with the
+   native compiler, initialise the submodules the package parse needs, and
+   build OVMF from `OvmfPkg/OvmfPkgX64.dsc` with **`Sse42HvDxe` and a CI-only
+   launcher embedded in `[FV.DXEFV]`**.  The launcher source lives in
    `hw/ci/launcher/` and is never part of a shipped image.
+   * The toolchain is `GCCNOLTO`, the pinned edk2's name for the GCC 5+
+     no-LTO definition.  The LTO `GCC` tag is deliberately not used: this
+     driver builds with `-fno-lto`, and `VmxAsmAbi.h` selects the System V
+     assembly variant from `__GNUC__` + no `_WIN32`.
    * Why embedded: this Bochs build's OVMF has no working ATA `BlockIo`, so an
      ESP on `ata0` never reaches BDS.  That blocker is documented in
      `hw/docs/project/BOCHS_TEST_RIG.md`.  Embedding the two modules removes
@@ -219,28 +247,50 @@ proves that every test definition is still registered.
 
 * Timeouts: `verify` 10 min, `build` 20 min, `rig` 20 min per build job and
   15 min for the boot job; expected warm-cache times are far below that.  A
-  cold `rig` run has to build Bochs and OVMF once; the caches are keyed by
-  the pinned upstream commits so later runs only rebuild the driver/launcher.
+  cold `rig` run has to build Bochs and OVMF once; both caches are keyed by
+  the pinned upstream commits and the patch hashes, so later runs only
+  rebuild the driver/launcher.
 * No secrets are needed; `permissions: contents: read` is set on every
   workflow.
 * The profile PCD table lives in `.github/scripts/build-profiles.ps1`; change
   it with `tools/build_hw.ps1`.
 * The OVMF embedding patch is generated by `.github/scripts/prepare-ovmf.ps1`
-  and applied to the pinned edk2 tree at run time; nothing is vendored.
+  and applied to the pinned edk2 tree at run time; nothing is vendored.  The
+  same script builds the Windows CLANGPDB firmware (default) and the Linux
+  `GCCNOLTO` firmware (`-Toolchain GCCNOLTO -PythonCommand python3`).
+* `assert-rig.ps1` is one cross-platform script, not two copies: it uses only
+  .NET file APIs and runs under `pwsh` on the Ubuntu runner as well as under
+  Windows PowerShell.
+* `tools/asm_abi_check.py` is the build-free ABI tripwire for the hand-written
+  `.S` files; `docs/ASM_ABI.md` records the inventory and the failure modes.
 
 ## Running the same checks locally
 
 ```powershell
 # verify (Linux or Git Bash)
-python tools/kat_registration.py
-python .github/scripts/check_manifest.py
-python .github/scripts/check_spdx.py
+python3 tools/kat_registration.py
+python3 .github/scripts/check_manifest.py
+python3 .github/scripts/check_spdx.py
+python3 tools/asm_abi_check.py
 
 # build (Windows, after edksetup.bat Rebuild)
 powershell -File .github/scripts/build-profiles.ps1 -EdkRoot C:\edk2 -RepoRoot . -OutDir out\ci-efi
 
-# rig firmware (Windows, after BaseTools build)
+# rig firmware (Windows, after BaseTools build; CLANGPDB is the default)
 powershell -File .github/scripts/prepare-ovmf.ps1 -EdkRoot C:\edk2 -RepoRoot . -OutDir out\ci-rig
+```
+
+```sh
+# rig firmware (Linux, after: make -C edk2/BaseTools && create edk2/Conf)
+pwsh -File .github/scripts/prepare-ovmf.ps1 \
+    -EdkRoot edk2 -RepoRoot . -OutDir out/ci-rig \
+    -Toolchain GCCNOLTO -PythonCommand python3 -Threads 4
+
+# Bochs + the debugger channel (Linux)
+cd Bochs && git -c core.autocrlf=false apply -p1 ../hw/bochs/patches/0001-*.patch
+# ...then the configure line in hw/bochs/README.md section 5.2, make, and:
+BX_DBG_REMOTE=1 ./bochs -q -debugger -f rig.bxrc &
+python3 .github/scripts/dbg-channel-smoke.py --path /tmp/bochsdbg
 ```
 
 `README.md` §8 remains the authoritative list of what is and is not verified.

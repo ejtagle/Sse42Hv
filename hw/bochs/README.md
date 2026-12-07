@@ -92,7 +92,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 
 | # | patch | files | adds |
 |---|---|---|---|
-| 1 | `0001-remote-debugger-named-pipe.patch` | `bx_debug/debug.h`, `bx_debug/dbg_main.cc`, `gui/siminterface.cc` | the remote debugger console |
+| 1 | `0001-remote-debugger-channel.patch` | `bx_debug/debug.h`, `bx_debug/dbg_main.cc`, `gui/siminterface.cc` | the remote debugger console: Win32 named pipe, POSIX Unix-domain socket |
 | 2 | `0002-acpi-s3-wake-vector.patch` | `gui/siminterface.h`, `iodev/acpi.cc`, `cpu/init.cc` | ACPI S3 firmware waking vector |
 | 3 | `0003-remote-control-vga-keyboard.patch` | `iodev/keyboard.cc`, `iodev/keyboard.h` | VGA/console inspection, key injection, memory dump, loadfile, log ring |
 | 4 | `0004-fw_cfg-ovmf-s3-system-states.patch` | `iodev/fw_cfg.cc` | declares S3 support to OVMF |
@@ -101,35 +101,58 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order matters;
 patches 1 and 4/5 are independent of the others.
 
-### 0001 - remote debugger console over a named pipe
+### 0001 - remote debugger console over a named pipe or Unix socket
 
 Stock Bochs' internal debugger reads commands from `stdin` and writes to
 `stdout`. That is unusable for automated rigs: the process is started by a
 runner, there is no console to type into, and stdout is redirected to a file.
-This patch replaces exactly the two console call sites with Win32 named-pipe
-I/O on `\\.\pipe\bochsdbg`:
+This patch replaces exactly the two console call sites with a byte-stream
+channel:
 
-* `bx_dbg_remote_gets()` - creates the pipe and **accepts a client inside the
-  read call**, so a controller that connects, sends one command and
-  disconnects is detected as a short read and the next prompt re-creates the
-  pipe and accepts the next controller. One booted Bochs session can therefore
-  be probed any number of times from throw-away processes.
-* `bx_dbg_remote_puts()` - writes through the pipe, and re-emits the
-  `<bochs:N>` prompt after each accept so the client knows it may send.
+| platform | transport | default endpoint |
+|---|---|---|
+| Win32 | named pipe (`CreateNamedPipe`/`ConnectNamedPipe`) | `\\.\pipe\bochsdbg` |
+| POSIX | `AF_UNIX`/`SOCK_STREAM` | `/tmp/bochsdbg` |
+
+The transport primitives (`channel_open`, `channel_accept`, `channel_read`,
+`channel_write`, `channel_close_client`) are the only platform-specific code,
+and they live in one block in `dbg_main.cc`. The accept loop, the
+`<bochs:0> ` "you may send" prompt and the `<bochs:N>` framing are shared, so
+the **client protocol is byte-identical** and one client works against either
+platform:
+
+* `bx_dbg_remote_gets()` - creates/accepts the channel **inside the read
+  call**, so a controller that connects, sends one command and disconnects is
+  detected as a short read and the next prompt accepts the next controller.
+  One booted Bochs session can therefore be probed any number of times from
+  throw-away processes. Each fresh connection receives `<bochs:0> ` first.
+* `bx_dbg_remote_puts()` - writes through the channel, and re-emits the
+  `<bochs:0> ` prompt after each accept so the client knows it may send.
 * `gui/siminterface.cc::debug_puts()` falls back to `fputs(stdout)` when remote
   mode is off, so non-remote use is unchanged.
-* `dbg_printf()` gained an `fflush(stdout)`: with the pipe in use stdout is a
-  file, and the reply would otherwise sit in the buffer.
+* `dbg_printf()` gained an `fflush(stdout)`: with the channel in use stdout is
+  a file, and the reply would otherwise sit in the buffer.
+* When Bochs is built with GNU readline, the remote branch is tested before
+  the readline branch and emits the prompt itself; otherwise readline would
+  own the console and the channel would never be read.
 
-Enabled by `BX_DBG_REMOTE=1`; `BX_DBG_PIPE=<name>` overrides the pipe name.
-Requires `_WIN32` and `BX_DEBUGGER`; on other builds the entry points compile
-to stubs.
+Enabled by `BX_DBG_REMOTE=1`. `BX_DBG_PIPE` overrides the endpoint on both
+platforms, with the platform's natural meaning: on Win32 it is a bare pipe
+name (the `\\.\pipe\` prefix is added), on POSIX it is the socket path
+verbatim. On POSIX a stale socket file from a killed Bochs is unlinked before
+`bind()`, so a single instance per path is assumed.
 
-**Harness scripts that depend on it** (`BX_DBG_REMOTE` plus the matching pipe
+Requires `BX_DEBUGGER`. With the debugger compiled out the whole block is
+excluded, and with `BX_DBG_REMOTE` unset the entry points return 0 and the
+debugger keeps using stdin/stdout.
+
+**Harness scripts that depend on it** (`BX_DBG_REMOTE` plus the matching
 client): `tools/bochstest/launch_dbg.ps1`, `dbgclient.ps1`, `dbg_park.ps1`,
 `apdbg.ps1`, `run_n_dbg.ps1`, `s3break.ps1`, `s3break2.ps1`, `s3dbg2.ps1`,
-`kd_ack_run.ps1`, `cpugate_refusal_run.ps1`, `run_m1.ps1`.
-Debugger commands these scripts issue over the pipe: `r`, `c`, `sreg`,
+`kd_ack_run.ps1`, `cpugate_refusal_run.ps1`, `run_m1.ps1`.  The CI smoke
+client is `.github/scripts/dbg-channel-smoke.py`; it takes the endpoint as its
+only platform-specific argument.
+Debugger commands these scripts issue over the channel: `r`, `c`, `sreg`,
 `u /`, `xp /`, `pb`, `watch`, `trace`, `dump`.
 
 ### 0002 - ACPI S3 firmware waking vector
@@ -217,12 +240,15 @@ that read the VMX diagnostics (the `vmxdiag` build logs).
 ## 4. Applying the patches
 
 ```sh
-# from the directory that contains bochs/  (e.g. Bochs/ or a ttt.zip extraction)
+# from the directory that contains bochs/  (e.g. the Bochs/ clone root)
 cd Bochs
 for p in /path/to/hw/bochs/patches/0*.patch; do
     git -c core.autocrlf=false apply -p1 "$p"
 done
 ```
+
+Apply them in the order listed by `patches/series`; patch 3 uses
+`bx_s3_wake_vector`, which patch 2 defines.
 
 **Line endings matter.** This host has `core.autocrlf=true` set system-wide
 (`git config --system core.autocrlf` returns `true`), and with that setting
@@ -230,11 +256,22 @@ done
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All five patches were verified to apply, in order, to a fresh extraction of the
-baseline, and the result is **byte-identical** to the ten modified files in
-`work\duet\bochs_usb` (after the CRLF/BOM normalisation described above).
+All five patches were verified to apply, in order, to a fresh **git
+checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
+exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
+result is byte-identical to the built tree. The series is platform-neutral:
+patch 0001's Win32/POSIX choice is made by the preprocessor inside the patched
+source, so the same ten files result on both platforms. (A *zip extraction*
+stored with CRLF does not match LF patch context; use a git checkout or run
+`patch -p1`, which normalises. `git apply --ignore-whitespace` also works.)
 
 ## 5. Building
+
+Two host builds are supported, and both start from baseline + patches
+(section 4). The MSVC build is the one the historical evidence came from; the
+Linux build is the one CI's `rig` job uses.
+
+### 5.1 Windows / MSVC
 
 The MSVC project files are upstream's, committed here for convenience
 (`vs2019/`). Upstream also ships them as
@@ -260,6 +297,40 @@ files, placed where the build steps below expect them.
    The executable lands in `obj-release\bochs.exe`. `bxhub` is known not to
    link on this host with unresolved `vnet_server_c` symbols; it is not needed.
 
+### 5.2 Linux / POSIX
+
+Dependencies: a C/C++ toolchain, GNU make, and flex/bison if you want make to
+regenerate the debugger parser (the generated `bx_debug/bx_parser.cc` and
+`bx_lexer.c` are committed, so a build without flex/bison also works once).
+`configure` generates `config.h`; do **not** copy the Windows
+`config-rig.h` (that file is a generated MSVC configuration, not a portable
+header).
+
+The configure line below is the POSIX equivalent of `config-rig.h`: cpu level
+6, x86-64, VMX=2, the internal debugger (needed by the remote channel), no
+readline (the channel must own the console), PCI/VBE for OVMF, and the nogui
+display used by the headless boots.
+
+```sh
+cd bochs
+./configure \
+    --enable-cpu-level=6 --enable-x86-64 --enable-vmx=2 --enable-smp \
+    --enable-debugger --disable-debugger-gui --disable-readline \
+    --enable-monitor-mwait --enable-pci --enable-clgd54xx \
+    --with-nogui \
+    --without-x11 --without-sdl --without-sdl2 --without-term \
+    --without-rfb --without-vncsrv --without-wx
+make -j"$(nproc)"
+```
+
+The binary is `bochs/bochs`; the BIOS/VGA option ROM images are under `bios/`
+(`bios/BIOS-bochs-latest`, `bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin`).
+`rig.yml` runs exactly these commands and caches `bochs-bin/`.
+
+The remote debugger channel defaults to the Unix-domain socket
+`/tmp/bochsdbg` on POSIX (named pipe `\\.\pipe\bochsdbg` on Win32);
+`BX_DBG_PIPE=/some/path` overrides it.
+
 ## 6. What the harness needs from Bochs
 
 The rigs rely on the following. Everything in the first block is **added by
@@ -270,7 +341,7 @@ pinned baseline provides - nothing else is used.
 
 | facility | mechanism | used by |
 |---|---|---|
-| remote debugger console | `BX_DBG_REMOTE`, `\\.\pipe\bochsdbg`, `<bochs:N>` prompts | debugger scripts (11) |
+| remote debugger console | `BX_DBG_REMOTE`, `\\.\pipe\bochsdbg` (Win32) / `/tmp/bochsdbg` (POSIX), `<bochs:N>` prompts | debugger scripts (11), CI smoke test |
 | text screen inspection | `BX_VGA_DUMP` | 9 scripts |
 | RGB framebuffer inspection | `BX_VGA_RGB`, `BX_VGA_GEOM` | 14 scripts |
 | keyboard injection | `BX_KEYINJECT` | 5 scripts, incl. WinPE keyfeeds |
