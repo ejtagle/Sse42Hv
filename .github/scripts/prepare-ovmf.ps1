@@ -117,6 +117,23 @@ $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x800
 $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdFixedDebugPrintErrorLevel|0x80000040' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x06' $nl
 $dsc = Set-DscPcd $dsc '  gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterBase|0x2F8' $nl
+
+# ---------------------------------------------------------------------------
+# GCC 13 raises -Wmaybe-uninitialized on upstream OVMF code
+# (OvmfPkg/Library/X86QemuLoadImageLib/X86QemuLoadImageLib.c: "CommandLine
+# may be used uninitialized" - a false positive on this control flow).  OVMF
+# builds with -Wall -Werror, so it becomes a build failure before any of our
+# code is reached.  Suppress that one warning for the platform; it is a
+# compiler-version accommodation, not a source change, and it is recorded
+# here rather than in the pinned edk2 tree.
+# ---------------------------------------------------------------------------
+if ($dsc -notmatch '-Wno-maybe-uninitialized') {
+    $anchor = "[BuildOptions]$nl"
+    if ($dsc -notmatch [regex]::Escape($anchor)) {
+        throw "OvmfPkgX64.dsc has no [BuildOptions] section"
+    }
+    $dsc = $dsc.Replace($anchor, "$anchor  GCC:*_*_*_CC_FLAGS = -Wno-maybe-uninitialized$nl")
+}
 [System.IO.File]::WriteAllText($dscPath, $dsc)
 Write-Output "patched ${dscPath}: DEBUG_INFO + no-ASSERT + serial base 0x2F8"
 
@@ -292,8 +309,15 @@ $buildArgs = @(
 Write-Output "=== building rig OVMF (DEBUG, $Toolchain, driver + CI launcher embedded) ==="
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $EdkRoot
+# Windows PowerShell 5 turns every redirected native-stderr line into a
+# terminating error under $ErrorActionPreference = "Stop"; build.py writes
+# progress to stderr.  Keep the local preference permissive for the call and
+# judge the build by the exit code alone.
+$savedEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $output = & $PythonCommand @buildArgs 2>&1
 $rc = $LASTEXITCODE
+$ErrorActionPreference = $savedEap
 Pop-Location
 $sw.Stop()
 $output | Set-Content -Path $log -Encoding utf8
