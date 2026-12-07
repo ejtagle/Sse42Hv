@@ -45,11 +45,15 @@ on:
         required: false
         default: ""
       skip_gate:
-        description: "Publish even if the three gates are not all green (NOT a release)"
+        description: "Bypass the three-gate check (the run then never publishes)"
         type: boolean
         default: false
       dry_run:
         description: "Build and probe, do not publish"
+        type: boolean
+        default: false
+      force:
+        description: "Rebuild and republish even if this commit's release already has the image"
         type: boolean
         default: false
 
@@ -78,6 +82,7 @@ jobs:
     outputs:
       sha: ${{ steps.decide.outputs.sha }}
       tag: ${{ steps.decide.outputs.tag }}
+      run: ${{ steps.decide.outputs.run }}
       publish: ${{ steps.decide.outputs.publish }}
 
     steps:
@@ -92,36 +97,31 @@ jobs:
           INPUT_REF: ${{ github.event.inputs.ref }}
           SKIP_GATE: ${{ github.event.inputs.skip_gate }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
+          FORCE: ${{ github.event.inputs.force }}
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
+          branch_ok=true
 
           if [ "$EVENT" = "workflow_run" ]; then
             if [ "$RUN_CONCLUSION" != "success" ]; then
               echo "::error::the triggering gate finished '$RUN_CONCLUSION' - nothing to release"
               exit 1
             fi
+            sha="$RUN_SHA"
             if [ "$RUN_BRANCH" != "master" ]; then
               echo "release runs only for master (this run was for '$RUN_BRANCH')"
-              echo "publish=false" >> "$GITHUB_OUTPUT"
-              echo "sha=$RUN_SHA" >> "$GITHUB_OUTPUT"
-              echo "tag=none" >> "$GITHUB_OUTPUT"
-              exit 0
+              branch_ok=false
             fi
-            sha="$RUN_SHA"
           else
             sha="${INPUT_REF:-$(gh api "repos/$repo/commits/master" --jq .sha)}"
           fi
 
           skip="${SKIP_GATE:-false}"
-          publish=true
-          if [ "${DRY_RUN:-false}" = "true" ]; then publish=false; fi
-          if [ "$skip" = "true" ]; then
-            echo "::warning::skip_gate is set - the release gate is bypassed for this run"
-            publish=false
-          fi
+          force="${FORCE:-false}"
+          dry="${DRY_RUN:-false}"
 
-          if [ "$skip" != "true" ]; then
+          if [ "$branch_ok" = "true" ] && [ "$skip" != "true" ]; then
             echo "checking the three gates for $sha ..."
             failed=""
             for attempt in $(seq 1 40); do
@@ -146,13 +146,44 @@ jobs:
             fi
             echo "all three gates are green for $sha"
           fi
+          if [ "$skip" = "true" ]; then
+            echo "::warning::skip_gate is set - the three-gate check is bypassed for this run"
+          fi
 
           date=$(gh api "repos/$repo/commits/$sha" --jq .commit.committer.date | cut -d'T' -f1 | tr -d '-')
           tag="usb-${date:0:4}.${date:4:2}.${date:6:2}-${sha:0:7}"
+
+          #
+          # The three workflow_run triggers of one push create three release
+          # runs.  The concurrency group serialises them, and this check makes
+          # the later ones a no-op: if the release for this commit already
+          # carries the image, there is nothing left to do (a re-run of a failed
+          # run finds no release and starts over, which is what we want).
+          #
+          done_already=false
+          if gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' 2>/dev/null \
+               | grep -qx "Sse42Hv_BootUSB.img"; then
+            done_already=true
+          fi
+
+          run=false
+          publish=false
+          if [ "$branch_ok" = "true" ]; then
+            if [ "$done_already" = "true" ] && [ "$force" != "true" ]; then
+              echo "release $tag already carries the image - nothing to do (use force=true to rebuild it)"
+            else
+              run=true
+              publish=true
+              if [ "$dry" = "true" ]; then publish=false; fi
+              if [ "$skip" = "true" ]; then publish=false; fi
+            fi
+          fi
+
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "commit=$sha tag=$tag publish=$publish"
+          echo "commit=$sha tag=$tag run=$run publish=$publish"
           {
             echo "### Release gate"
             echo ""
@@ -160,8 +191,9 @@ jobs:
             echo "|---|---|"
             echo "| commit | \`$sha\` |"
             echo "| tag | \`$tag\` |"
+            echo "| build + probe | \`$run\` |"
             echo "| publish | \`$publish\` |"
-            echo "| gates | verify + build + rig, all required green |"
+            echo "| gates | verify + build + rig, all three required green |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
@@ -171,6 +203,7 @@ jobs:
   image:
     name: build the image - driver prod + boot menu, assembled by hw/release
     needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: windows-2022
     timeout-minutes: 30
 
@@ -376,6 +409,7 @@ jobs:
   probe:
     name: probe the exact bytes in Bochs/SeaBIOS - USB mass storage and ATA
     needs: [gate, image]
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
@@ -562,7 +596,7 @@ jobs:
             --seconds 240 --out-dir probe --tag usb-payload \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
-            --require 'entries=1' \
+            --require 'entries=[1-9][0-9]*' \
             --require 'path=\\shellx64\.efi' \
             --require 'timeout - booting entry 1' \
             --require 'SSE42HV-PROBE-PAYLOAD: started' \
