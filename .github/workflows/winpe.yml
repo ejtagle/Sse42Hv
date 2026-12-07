@@ -1,0 +1,711 @@
+# Windows-guest (WinPE) arm - MANUAL / NIGHTLY ONLY, never on push or PR.
+#
+# What this arm is for
+# --------------------
+# Every other gate boots the driver with *firmware only*: rig.yml's "guest" is
+# a CI-only launcher that calls ExitBootServices and halts.  Nothing in this
+# repository has ever booted a real Microsoft OS in CI.  This arm does: it
+# builds a WinPE image **on the runner from a run-time Windows ADK download**,
+# boots it in Bochs, and asserts how far Windows itself got.
+#
+# What it proves (and only what was observed - see docs/CI.md)
+#   * the driver loads in a firmware built for a real OS boot, runs its KAT
+#     battery to 0 failures, and reaches its deferred launch gate;
+#   * the Windows Boot Manager and winload.efi run, and the Windows OS loader
+#     calls ExitBootServices under the hypervisor.  In this arm nothing else
+#     can: the firmware never calls it and there is no CI launcher here, so the
+#     driver's `exit-summary why=ebs` line is Windows' own handoff;
+#   * if the boot budget reaches it, WinPE's user mode writes a marker and its
+#     own processor count to COM2 - the only Windows-side text channel a
+#     headless, GUI-less Bochs run has.
+# It does NOT prove anything about real hardware, S3, a full Windows
+# installation, or a real board.  README.md section 8 stays authoritative.
+#
+# The licence boundary (do not "optimise" this away)
+# --------------------------------------------------
+# Microsoft's WinPE is licensed for installation and use on the machine that
+# has the ADK.  That is exactly what this arm does:
+#
+#   * the Windows ADK and the WinPE add-on are downloaded from Microsoft at
+#     run time and installed on the runner;
+#   * `copype` builds the WinPE media on the runner, and the media is booted by
+#     a Bochs instance on the same runner;
+#   * the media, the .wim and the disk image are **deleted before the job
+#     ends**, and nothing derived from them is uploaded, cached or committed.
+#
+# GitHub's servers are a third party.  Caching or uploading the built image
+# would be redistributing Microsoft's payload no matter who can download it, so
+# this workflow caches **only the two public installer bootstrappers** (a
+# public Microsoft download, a few MB) and **the Bochs build** (ours).  It
+# never caches the ADK installation tree, the WinPE media, the .wim or the
+# disk image.  The step "Licence boundary" checks the artifact set before
+# upload, and "Delete the WinPE media" proves the payload is gone.
+#
+# Why it is not on push
+# --------------------
+# The ADK install is a multi-GB download plus install (measured in the job
+# summary: minutes, not seconds), and the WinPE boot is the slowest thing this
+# project boots - WinPE's WIM load and first boot take tens of minutes under
+# Bochs.  A per-push trigger would spend that on every commit.  The three
+# per-push gates stay verify.yml / build.yml / rig.yml; this arm is
+# `workflow_dispatch` plus a nightly run, by design.
+#
+# Coordination: this file is deliberately separate from rig.yml, and it uses
+# its own scripts (.github/scripts/prepare-winpe-firmware.ps1,
+# build-winpe-media.py, assert-winpe.ps1).  It does not modify rig.yml, its
+# scripts, the Bochs/DUET patch series or the ABI files.
+
+name: winpe
+
+on:
+  workflow_dispatch:
+    inputs:
+      require_console:
+        description: "Fail unless the WinPE console marker is reached (budget permitting)"
+        type: boolean
+        default: false
+      boot_budget_minutes:
+        description: "Wall-clock budget for the Bochs boot (the job cap is 60 min)"
+        type: string
+        default: "35"
+  schedule:
+    # Nightly, off-peak.  A scheduled run always uses the default inputs, i.e.
+    # the console stage is reported but not required.
+    - cron: "17 5 * * *"
+  # TEMPORARY (development only): lets the first run be triggered from this
+  # branch.  Removed before the workflow reaches master - the shipped trigger
+  # set is workflow_dispatch + schedule, by design (see the header).
+  push:
+    branches: [ci/winpe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winpe-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BOCHS_SHA: 8012eb41ac32fbab381307a0f2debe75a59902d9
+  EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
+  # ADK 10.1.26100.9457 (September 2026) and the matching WinPE add-on.
+  # These two fwlinks are version-pinned, not "latest": a future bump must be
+  # a deliberate edit here plus a docs/CI.md update (the install asserts the
+  # version, so a silent change is caught).
+  ADK_URL: https://go.microsoft.com/fwlink/?linkid=2289980
+  ADK_WINPE_URL: https://go.microsoft.com/fwlink/?linkid=2289981
+  ADK_VERSION: 10.1.26100.9457
+  # Bochs disk geometry for the WinPE media image (must match the bochsrc).
+  WINPE_IMAGE_MB: "512"
+  WINPE_CHS: "1044,16,63"
+  WINPE_CPUS: "2"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # The emulator: pinned Bochs baseline + the five harness patches, built with
+  # the runner's MSVC.  This is ours, so it is cached.
+  # ---------------------------------------------------------------------------
+  bochs:
+    name: build patched Bochs 3.1 (Windows, MSVC)
+    runs-on: windows-2022
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Restore the patched Bochs build
+        id: bochs-cache
+        uses: actions/cache@v4
+        with:
+          path: bochs-win64
+          key: bochs-win-${{ env.BOCHS_SHA }}-v1-${{ hashFiles('hw/bochs/patches/**', 'hw/bochs/config-rig.h', 'hw/bochs/bxversion.h') }}
+
+      - name: Fetch the pinned Bochs baseline
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git init -q bochs-src
+          git -C bochs-src remote add origin https://github.com/bochs-emu/Bochs
+          git -C bochs-src fetch -q --depth 1 origin $env:BOCHS_SHA
+          git -C bochs-src checkout -q FETCH_HEAD
+          $head = git -C bochs-src rev-parse HEAD
+          if ($head -ne $env:BOCHS_SHA) { throw "baseline mismatch: $head" }
+          Write-Output "baseline $head"
+
+      # The patch files are pinned byte-for-byte by SHA256SUMS.  A Windows
+      # checkout can rewrite them to CRLF (core.autocrlf); normalise to LF and
+      # verify the hashes before applying, so a mangled patch fails loudly
+      # instead of producing a mysterious build error.
+      - name: Verify and apply the five harness patches
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = 'hw/bochs/patches'
+          foreach ($f in Get-ChildItem $dir -Filter '*.patch') {
+            $text = [System.IO.File]::ReadAllText($f.FullName)
+            $lf = $text.Replace("`r`n", "`n")
+            if ($lf -ne $text) {
+              [System.IO.File]::WriteAllText($f.FullName, $lf)
+              Write-Output "normalised $($f.Name) to LF"
+            }
+          }
+          $sums = Get-Content "$dir/SHA256SUMS"
+          foreach ($line in $sums) {
+            if ($line -notmatch '^([0-9A-Fa-f]{64})\s+\*?(.+)$') { continue }
+            $want = $Matches[1].ToUpper(); $name = $Matches[2].Trim()
+            $path = Join-Path $dir $name
+            if (-not (Test-Path $path)) { throw "SHA256SUMS lists a missing file: $name" }
+            $got = (Get-FileHash $path -Algorithm SHA256).Hash
+            if ($got -ne $want) { throw "$name sha256 $got != $want" }
+            Write-Output "sha256 ok: $name"
+          }
+          $patches = Get-Content "$dir/series" | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() -ne '' } | ForEach-Object { $_.Trim() }
+          if ($patches.Count -ne 5) { throw "expected 5 patches, series lists $($patches.Count)" }
+          foreach ($p in $patches) {
+            git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/$dir/$p"
+            if ($LASTEXITCODE -ne 0) { throw "patch failed: $p" }
+            Write-Output "applied $p"
+          }
+
+      # The MSVC solution ships in git (hw/bochs/vs2019) and expects the two
+      # files Bochs' autotools `configure` would generate next to the sources:
+      # config.h (the committed rig configuration) and bxversion.h/_rc.  The
+      # repository carries config-rig.h and bxversion.h; bxversion.rc is
+      # expanded from the baseline tree's own bxversion.rc.in, so nothing is
+      # invented here.
+      - name: Stage the MSVC build inputs
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = 'bochs-src/bochs'
+          Copy-Item 'hw/bochs/vs2019' "$src/vs2019" -Recurse -Force
+          Copy-Item 'hw/bochs/config-rig.h' "$src/config.h" -Force
+          Copy-Item 'hw/bochs/bxversion.h' "$src/bxversion.h" -Force
+          $tpl = Get-Content "$src/bxversion.rc.in" -Raw
+          $rc = $tpl.Replace('@VER_MAJOR@','3').Replace('@VER_MINOR@','1').Replace('@VER_REVISION@','0').Replace('@VER_DEV@','1').Replace('@VERSION@','3.1.devel').Replace('@REL_STRING@','Bochs x86 Emulator 3.1.devel (CI MSVC build)')
+          [System.IO.File]::WriteAllText((Join-Path $PWD "$src/bxversion.rc"), $rc)
+          Write-Output "staged vs2019/, config.h (config-rig.h), bxversion.h, bxversion.rc"
+
+      # Only the `bochs` target: the solution's auxiliary projects (bximage,
+      # bxhub, niclist, the plugins) are not needed and one of them fails to
+      # build on this tree.  The toolset is the runner's (v143); the pinned
+      # v142 project files are the historical local build's, and the emulator
+      # behaviour this arm depends on is in the patched sources, not the
+      # toolset.
+      - name: Build bochs.exe (MSVC, Release x64)
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -products * -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msbuild) { throw "no MSBuild found via vswhere" }
+          Write-Output "msbuild: $msbuild"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & $msbuild 'bochs-src\bochs\vs2019\bochs.sln' /t:bochs /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /m:2 /v:m /nologo
+          $rc = $LASTEXITCODE
+          $sw.Stop()
+          Write-Output ("msbuild rc={0} wall={1:N1}s" -f $rc, $sw.Elapsed.TotalSeconds)
+          if ($rc -ne 0) { throw "Bochs build failed (rc=$rc)" }
+          if (-not (Test-Path 'bochs-src\bochs\obj-release\bochs.exe')) { throw "bochs.exe missing after the build" }
+
+      - name: Install the binary and the BIOS images
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path bochs-win64 | Out-Null
+          Copy-Item 'bochs-src\bochs\obj-release\bochs.exe' 'bochs-win64/bochs.exe' -Force
+          Copy-Item 'bochs-src\bochs\bios\BIOS-bochs-latest' 'bochs-win64/' -Force
+          Copy-Item 'bochs-src\bochs\bios\VGABIOS-lgpl\VGABIOS-lgpl-latest.bin' 'bochs-win64/' -Force
+          (Get-FileHash 'bochs-win64/bochs.exe' -Algorithm SHA256).Hash | Set-Content 'bochs-win64/SHA256SUMS.txt'
+          Get-Content 'bochs-win64/SHA256SUMS.txt'
+
+      - name: Upload the patched Bochs
+        uses: actions/upload-artifact@v4
+        with:
+          name: bochs-win64
+          path: bochs-win64/
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # The firmware: OVMF with the driver embedded and no launcher, plus the IDE
+  # controller driver that gives BDS a BlockIo for the WinPE disk.  Built on
+  # Linux because the Windows runner's 32-bit GenFfs cannot be built with
+  # VS2022 (docs/CI.md); the output is BSD-licensed firmware, ours to upload.
+  # ---------------------------------------------------------------------------
+  firmware:
+    name: build the WinPE-arm OVMF with the driver embedded (Linux, CLANGPDB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Install the EDK II build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential uuid-dev nasm acpica-tools python3 clang lld llvm
+
+      - name: Restore edk2, BaseTools, submodules and the OVMF object cache
+        id: edk2-cache
+        uses: actions/cache@v4
+        with:
+          path: edk2
+          # Separate from rig.yml's cache key: this firmware patches the DSC
+          # and FDF differently (no launcher, SataControllerDxe), so it must
+          # never share a Build/ tree with the rig firmware.
+          key: edk2-winpe-${{ runner.os }}-${{ env.EDK2_SHA }}-v1-${{ hashFiles('.github/scripts/prepare-winpe-firmware.ps1') }}
+
+      - name: Fetch edk2 ${{ env.EDK2_SHA }}
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init -q edk2
+          git -C edk2 remote add origin https://github.com/tianocore/edk2
+          git -C edk2 fetch -q --depth 1 origin "$EDK2_SHA"
+          git -C edk2 checkout -q FETCH_HEAD
+          test "$(git -C edk2 rev-parse HEAD)" = "$EDK2_SHA"
+
+      - name: Ensure the edk2 submodules the build parses
+        run: |
+          set -euo pipefail
+          subs=(
+            "BaseTools/Source/C/BrotliCompress/brotli|edk2/BaseTools/Source/C/BrotliCompress/brotli/c/common/constants.h"
+            "MdePkg/Library/MipiSysTLib/mipisyst|edk2/MdePkg/Library/MipiSysTLib/mipisyst/library/include"
+            "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli|edk2/MdeModulePkg/Library/BrotliCustomDecompressLib/brotli/c/include"
+            "CryptoPkg/Library/OpensslLib/openssl|edk2/CryptoPkg/Library/OpensslLib/openssl/crypto"
+            "CryptoPkg/Library/MbedTlsLib/mbedtls|edk2/CryptoPkg/Library/MbedTlsLib/mbedtls/include"
+            "SecurityPkg/DeviceSecurity/SpdmLib/libspdm|edk2/SecurityPkg/DeviceSecurity/SpdmLib/libspdm/include"
+          )
+          for entry in "${subs[@]}"; do
+            path="${entry%%|*}"
+            probe="${entry##*|}"
+            if [ ! -e "$probe" ]; then
+              git -C edk2 submodule update --init --depth 1 "$path" || \
+                git -C edk2 submodule update --init "$path"
+              test -e "$probe" || { echo "submodule missing: $path"; exit 1; }
+            fi
+            echo "submodule present: $path"
+          done
+
+      - name: Build EDK II BaseTools (native, Linux)
+        if: steps.edk2-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          make -C edk2/BaseTools -j"$(nproc)"
+          mkdir -p edk2/Conf
+          for t in target tools_def build_rule; do
+            if [ ! -f "edk2/Conf/$t.txt" ]; then
+              cp "edk2/BaseTools/Conf/$t.template" "edk2/Conf/$t.txt"
+            fi
+          done
+          test -x edk2/BaseTools/BinWrappers/PosixLike/GenFw
+
+      - name: Force the driver to rebuild from this commit
+        run: rm -rf "edk2/Build/OvmfX64/DEBUG_CLANGPDB/X64/Sse42Hv"
+
+      - name: Build the WinPE-arm firmware
+        shell: pwsh
+        run: |
+          ./.github/scripts/prepare-winpe-firmware.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/winpe-firmware `
+            -Toolchain CLANGPDB `
+            -PythonCommand python3 `
+            -Threads 4
+
+      - name: Upload the WinPE-arm firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: ovmf-winpe
+          path: out/winpe-firmware/
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # The Windows guest.  One job, because the WinPE image must never leave the
+  # machine that built it: ADK install -> copype -> inject -> image -> boot ->
+  # assert -> delete.
+  # ---------------------------------------------------------------------------
+  winpe:
+    name: build WinPE from the ADK and boot it in Bochs (Windows, in-job only)
+    needs: [bochs, firmware]
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    env:
+      # Everything the image touches lives under the job's temp dir and is
+      # deleted by the "Delete the WinPE media" step.
+      WINPE_WORK: ${{ runner.temp }}\winpe
+      BOOT_BUDGET_MINUTES: ${{ github.event.inputs.boot_budget_minutes || '35' }}
+      REQUIRE_CONSOLE: ${{ github.event.inputs.require_console || 'false' }}
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Report the runner and the disk headroom
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Output "runner image: $env:ImageOS / $env:RUNNER_OS"
+          Get-CimInstance Win32_OperatingSystem | ForEach-Object { Write-Output ("host: {0} build {1}" -f $_.Caption, $_.BuildNumber) }
+          $free = (Get-PSDrive C).Free
+          Write-Output ("C: free before the ADK install: {0:N1} GB" -f ($free/1GB))
+          # The measured install footprint is a little over 2 GB (Deployment
+          # Tools ~85 MB + the WinPE add-on ~1.9 GB); the media and the disk
+          # image add <1.5 GB more, transiently.  8 GB is the safety floor.
+          if ($free -lt 8GB) { throw "not enough disk for the ADK install: $([math]::Round($free/1GB,1)) GB free, 8 GB required" }
+          "disk_free_gb_before=$([math]::Round($free/1GB,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -ErrorAction SilentlyContinue
+
+      - name: Download the WinPE-arm firmware and Bochs
+        uses: actions/download-artifact@v4
+        with:
+          path: rig
+          pattern: "{ovmf-winpe,bochs-win64}"
+          merge-multiple: false
+
+      - name: Restore the ADK installer bootstrappers (public downloads only)
+        id: adk-cache
+        uses: actions/cache@v4
+        with:
+          path: adk-installers
+          key: adk-installers-${{ env.ADK_VERSION }}-v1
+
+      - name: Download the ADK and the WinPE add-on
+        if: steps.adk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path adk-installers | Out-Null
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          # -MaximumRedirection: go.microsoft.com/fwlink redirects to the real
+          # download host.  The progress bar is off to keep the log small.
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $env:ADK_URL       -OutFile 'adk-installers/adksetup.exe'       -UseBasicParsing -MaximumRedirection 10
+          Invoke-WebRequest -Uri $env:ADK_WINPE_URL -OutFile 'adk-installers/adkwinpesetup.exe' -UseBasicParsing -MaximumRedirection 10
+          $sw.Stop()
+          Get-ChildItem adk-installers | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            Write-Output ("downloaded {0}  {1:N2} MB  sha256={2}" -f $_.Name, ($_.Length/1MB), $h)
+            "adk_download_$($_.Name)=$([math]::Round($_.Length/1MB,2))MB $h" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          }
+          Write-Output ("download wall: {0:N1} s" -f $sw.Elapsed.TotalSeconds)
+          "adk_download_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Install the ADK (Deployment Tools + WinPE add-on only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $common = @('/quiet','/norestart','/ceip','off','/features')
+          $p = Start-Process -FilePath 'adk-installers\adksetup.exe' `
+                -ArgumentList ($common + @('OptionId.DeploymentTools','OptionId.WindowsPreinstallationEnvironment')) `
+                -Wait -PassThru
+          Write-Output "adksetup exit=$($p.ExitCode)"
+          if ($p.ExitCode -notin 0,3010) { throw "adksetup failed: $($p.ExitCode)" }
+          $p = Start-Process -FilePath 'adk-installers\adkwinpesetup.exe' `
+                -ArgumentList ($common + @('OptionId.WindowsPreinstallationEnvironment')) `
+                -Wait -PassThru
+          Write-Output "adkwinpesetup exit=$($p.ExitCode)"
+          if ($p.ExitCode -notin 0,3010) { throw "adkwinpesetup failed: $($p.ExitCode)" }
+          $sw.Stop()
+          Write-Output ("install wall: {0:N1} s" -f $sw.Elapsed.TotalSeconds)
+
+          $adkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Assessment and Deployment Kit'
+          if (-not (Test-Path (Join-Path $adkRoot 'Windows Preinstallation Environment\copype.cmd'))) {
+            throw "copype.cmd is missing after the install (looked in $adkRoot)"
+          }
+          $ver = (Get-Item 'adk-installers\adksetup.exe').VersionInfo.FileVersion
+          Write-Output "adksetup FileVersion=$ver (pinned $env:ADK_VERSION)"
+          if ($ver -ne $env:ADK_VERSION) {
+            throw "the ADK fwlink now serves $ver, this arm is written for $env:ADK_VERSION - update ADK_URL/ADK_VERSION and docs/CI.md deliberately"
+          }
+          foreach ($feature in @('Deployment Tools','Windows Preinstallation Environment')) {
+            $size = (Get-ChildItem (Join-Path $adkRoot $feature) -Recurse -File -ErrorAction SilentlyContinue |
+                     Measure-Object Length -Sum).Sum
+            Write-Output ("installed {0}: {1:N0} MB" -f $feature, ($size/1MB))
+            "adk_installed_$($feature -replace ' ','_')_mb=$([math]::Round($size/1MB))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          }
+          $total = (Get-ChildItem $adkRoot -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+          "adk_installed_total_mb=$([math]::Round($total/1MB))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "adk_install_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          Write-Output ("ADK root: {0}  total {1:N0} MB" -f $adkRoot, ($total/1MB))
+
+      - name: copype a WinPE image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $adkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Assessment and Deployment Kit'
+          $media   = Join-Path $env:WINPE_WORK 'media-root'
+          if (Test-Path $env:WINPE_WORK) { Remove-Item -Recurse -Force $env:WINPE_WORK }
+          New-Item -ItemType Directory -Force -Path $env:WINPE_WORK | Out-Null
+          # copype.cmd reads these from the ADK's "Deployment and Imaging
+          # Tools Environment"; set them explicitly so the step is independent
+          # of that shell.
+          $env:WinPERoot  = Join-Path $adkRoot 'Windows Preinstallation Environment'
+          $env:OSCDImgRoot = Join-Path $adkRoot 'Deployment Tools\amd64\Oscdimg'
+          $env:DISMRoot   = Join-Path $env:SystemRoot 'System32'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & (Join-Path $env:WinPERoot 'copype.cmd') amd64 $media
+          if ($LASTEXITCODE -ne 0) { throw "copype failed: $LASTEXITCODE" }
+          $sw.Stop()
+          $wim = Join-Path $media 'media\sources\boot.wim'
+          if (-not (Test-Path $wim)) { throw "copype produced no $wim" }
+          $size = (Get-ChildItem (Join-Path $media 'media') -Recurse -File | Measure-Object Length -Sum).Sum
+          $wimHash = (Get-FileHash $wim -Algorithm SHA256).Hash
+          Write-Output ("copype wall {0:N1} s, media {1:N0} MB, boot.wim {2:N1} MB sha256={3}" -f `
+            $sw.Elapsed.TotalSeconds, ($size/1MB), ((Get-Item $wim).Length/1MB), $wimHash)
+          "copype_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_media_mb=$([math]::Round($size/1MB))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "boot_wim_sha256=$wimHash" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Inject the COM2 startnet.cmd into boot.wim
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $media = Join-Path $env:WINPE_WORK 'media-root\media'
+          $wim   = Join-Path $media 'sources\boot.wim'
+          $mount = Join-Path $env:WINPE_WORK 'mount'
+          New-Item -ItemType Directory -Force -Path $mount | Out-Null
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & dism.exe /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mount"
+          if ($LASTEXITCODE -ne 0) { throw "dism mount failed: $LASTEXITCODE" }
+          # WinPE's default shell is winpeshl.exe -> startnet.cmd.  The markers
+          # go to COM2 (the driver's debug port; COM1 is the guest's).  They are
+          # written before wpeinit so they arrive even if the console never
+          # settles.  NUMBER_OF_PROCESSORS is the kernel's KeNumberProcessors as
+          # WinPE derives it for its own environment.
+          $startnet = @(
+            '@echo off',
+            'rem Windows-guest CI arm marker channel (docs/CI.md).',
+            'echo WINPE-CONSOLE-REACHED>COM2',
+            'echo WINPE-NUMBER-OF-PROCESSORS=%NUMBER_OF_PROCESSORS%>COM2',
+            'mode COM2: BAUD=115200 PARITY=n DATA=8 STOP=1 XON=off ODSR=off OCTS=off >nul 2>&1',
+            'echo WINPE-WPEINIT-START>COM2',
+            'wpeinit',
+            'echo WINPE-WPEINIT-DONE>COM2',
+            'cmd.exe'
+          ) -join "`r`n"
+          $target = Join-Path $mount 'Windows\System32\startnet.cmd'
+          if (-not (Test-Path (Split-Path $target))) { throw "boot.wim has no Windows\System32" }
+          [System.IO.File]::WriteAllText($target, $startnet + "`r`n", [System.Text.Encoding]::ASCII)
+          Write-Output "wrote $target ($($startnet.Length) bytes)"
+          & dism.exe /Unmount-Image /MountDir:"$mount" /Commit
+          if ($LASTEXITCODE -ne 0) { throw "dism unmount/commit failed: $LASTEXITCODE" }
+          $sw.Stop()
+          Write-Output ("dism inject wall {0:N1} s, boot.wim now {1:N1} MB" -f $sw.Elapsed.TotalSeconds, ((Get-Item $wim).Length/1MB))
+          "dism_inject_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Build the FAT32 boot disk from the media
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $media = Join-Path $env:WINPE_WORK 'media-root\media'
+          $out   = Join-Path $env:WINPE_WORK 'winpe.img'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          python .github/scripts/build-winpe-media.py --media $media --out $out --size-mb $env:WINPE_IMAGE_MB --chs $env:WINPE_CHS
+          if ($LASTEXITCODE -ne 0) { throw "media image build failed: $LASTEXITCODE" }
+          $sw.Stop()
+          $img = Get-Item $out
+          Write-Output ("disk image: {0:N1} MB  sha256={1}  wall {2:N1} s" -f ($img.Length/1MB), (Get-FileHash $out -Algorithm SHA256).Hash, $sw.Elapsed.TotalSeconds)
+          "winpe_img_mb=$([math]::Round($img.Length/1MB,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          "winpe_img_build_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Write the headless bochsrc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $fw  = Join-Path $PWD 'rig\ovmf-winpe\OVMF-winpe.fd'
+          $vga = Join-Path $PWD 'rig\bochs-win64\VGABIOS-lgpl-latest.bin'
+          $img = Join-Path $env:WINPE_WORK 'winpe.img'
+          $chs = $env:WINPE_CHS.Split(',')
+          $cfg = @(
+            '# CI-only: OVMF + the WinPE disk, no network, no GUI, no ISO.',
+            'megs: 3072',
+            "romimage: file=`"$fw`", address=0xffc00000",
+            "vgaromimage: file=`"$vga`"",
+            # 1 GIPS: Bochs throttles to this figure, so a faster runner boots
+            # WinPE sooner.  The historical local rigs used 400 MIPS for
+            # reproducible timing; this arm is wall-clock bound, not
+            # determinism bound.
+            "cpu: count=$env:WINPE_CPUS, model=core2_penryn_t9600, ips=1000000000",
+            'display_library: nogui',
+            'vga: extension=vbe',
+            # pcivga: OVMF's QemuVideoDxe binds the VGA only as a PCI device;
+            # without it bootmgr has no GOP and its progress UI is invisible
+            # (not fatal - the assertions use COM2, never the screen).
+            'pci: enabled=1, chipset=i440fx, slot1=pcivga',
+            'ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14',
+            "ata0-master: type=disk, path=`"$img`", mode=flat, cylinders=$($chs[0]), heads=$($chs[1]), spt=$($chs[2])",
+            "com1: enabled=1, mode=file, dev=`"$root\com1.out`"",
+            "com2: enabled=1, mode=file, dev=`"$root\com2.out`"",
+            "log: `"$root\bochs.log`"",
+            'panic: action=report',
+            'error: action=report',
+            'clock: sync=none, time0=local'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $root 'bochsrc.txt'), $cfg + "`r`n")
+          Get-Content (Join-Path $root 'bochsrc.txt')
+
+      - name: Boot WinPE in Bochs and stop at the first marker or the budget
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $bochs = Join-Path $PWD 'rig\bochs-win64\bochs.exe'
+          $cfg   = Join-Path $root 'bochsrc.txt'
+          $com2  = Join-Path $root 'com2.out'
+          $budget = [int]$env:BOOT_BUDGET_MINUTES
+          Write-Output "boot budget: $budget min"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $bochs -ArgumentList @('-q','-unlock','-f',$cfg) -PassThru `
+                 -RedirectStandardOutput (Join-Path $root 'bochs.stdout.txt') `
+                 -RedirectStandardError  (Join-Path $root 'bochs.stderr.txt')
+          $deadline = (Get-Date).AddMinutes($budget)
+          $marks = [ordered]@{}
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 5
+            try {
+              if (Test-Path $com2) {
+                $text = [System.IO.File]::ReadAllText($com2)
+                foreach ($pair in @(
+                  @('kat',   '\[KAT\] === Summary'),
+                  @('ebs',   'exit-summary why=ebs'),
+                  @('console','WINPE-CONSOLE-REACHED'),
+                  @('cpu',   'WINPE-NUMBER-OF-PROCESSORS')
+                )) {
+                  if (-not $marks.Contains($pair[0]) -and $text -match $pair[1]) {
+                    $marks[$pair[0]] = [math]::Round($sw.Elapsed.TotalSeconds,1)
+                    Write-Output ("marker {0} at +{1:N1} s" -f $pair[0], $sw.Elapsed.TotalSeconds)
+                    "winpe_marker_$($pair[0])_s=$($marks[$pair[0]])" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+                  }
+                }
+              }
+            } catch {
+              Write-Output "capture read failed (ignored): $($_.Exception.Message)"
+            }
+            if ($marks.Contains('console')) { break }
+            if ($p.HasExited) { Write-Output "bochs exited by itself: $($p.ExitCode)"; break }
+          }
+          $sw.Stop()
+          if (-not $p.HasExited) { $p.Kill(); Start-Sleep -Seconds 1 }
+          Write-Output ("boot wall: {0:N1} s" -f $sw.Elapsed.TotalSeconds)
+          foreach ($f in @('com1.out','com2.out','bochs.log')) {
+            $path = Join-Path $root $f
+            if (Test-Path $path) { Write-Output ("{0}: {1} B" -f $f, (Get-Item $path).Length) }
+          }
+          "boot_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          # One annotation with the numbers this arm exists to report, so the
+          # measurement is visible without opening the log.
+          $metric = ($marks.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)s" }) -join ' '
+          Write-Output "::notice title=winpe-metrics::boot_wall_s=$([math]::Round($sw.Elapsed.TotalSeconds,1)) budget_min=$budget markers=[$metric]"
+          if (Test-Path (Join-Path $root 'com2.out')) {
+            Write-Output "--- COM2 tail ---"
+            Get-Content (Join-Path $root 'com2.out') -Tail 25
+          }
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:WINPE_WORK 'run\kat-audit.txt'
+          New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+          python tools/kat_registration.py 2>&1 | Tee-Object -FilePath $out
+          if ($LASTEXITCODE -ne 0) { throw "kat_registration.py failed: $LASTEXITCODE" }
+
+      - name: "Assert: driver KAT, Windows loader handoff, WinPE console if reached, no crash"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:WINPE_WORK 'run'
+          $budgetSeconds = [int]$env:BOOT_BUDGET_MINUTES * 60
+          $assertArgs = @(
+            '-Com1', (Join-Path $root 'com1.out'),
+            '-Com2', (Join-Path $root 'com2.out'),
+            '-BochsLog', (Join-Path $root 'bochs.log'),
+            '-KatAudit', (Join-Path $root 'kat-audit.txt'),
+            '-ExpectedCpus', $env:WINPE_CPUS,
+            '-BudgetSeconds', "$budgetSeconds"
+          )
+          if ($env:REQUIRE_CONSOLE -eq 'true') { $assertArgs += '-RequireConsole' }
+          $report = & ./.github/scripts/assert-winpe.ps1 @assertArgs 2>&1 | ForEach-Object { "$_" }
+          $rc = $LASTEXITCODE
+          $report | ForEach-Object { Write-Output $_ }
+          $report | Set-Content (Join-Path $root 'assertion.txt')
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -ErrorAction SilentlyContinue
+          $verdict = ($report | Where-Object { $_ -match '^stage ' }) -join ' | '
+          Write-Output "::notice title=winpe-stages::$verdict"
+          exit $rc
+
+      - name: "Licence boundary: the artifact set contains no image"
+        if: always()
+        shell: pwsh
+        run: |
+          # Mechanical proof that nothing derived from the WinPE media can be
+          # uploaded: the artifact step below names text files only, and this
+          # check fails if a payload file is anywhere near them.
+          $ErrorActionPreference = 'Stop'
+          $art = Join-Path $env:WINPE_WORK 'run'
+          if (-not (Test-Path $art)) { Write-Output "no artifact dir - nothing to upload"; exit 0 }
+          $bad = Get-ChildItem $art -Recurse -File -Include *.wim,*.img,*.iso,*.vhdx,*.vhd -ErrorAction SilentlyContinue
+          if ($bad) {
+            $bad | ForEach-Object { Write-Output ("PAYLOAD IN ARTIFACT SET: {0} ({1:N1} MB)" -f $_.FullName, ($_.Length/1MB)) }
+            throw "a WinPE payload file reached the artifact directory - the boundary is broken"
+          }
+          Write-Output "artifact set (text captures only):"
+          Get-ChildItem $art -File | ForEach-Object { Write-Output ("  {0,-24} {1,10:N0} B" -f $_.Name, $_.Length) }
+
+      - name: Upload the serial captures, the Bochs log and the assertion report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: winpe-output
+          # Explicit text files.  The disk image, the media tree and boot.wim
+          # are deliberately absent from this list (docs/CI.md).
+          path: |
+            ${{ runner.temp }}/winpe/run/com1.out
+            ${{ runner.temp }}/winpe/run/com2.out
+            ${{ runner.temp }}/winpe/run/bochs.log
+            ${{ runner.temp }}/winpe/run/bochs.stderr.txt
+            ${{ runner.temp }}/winpe/run/bochsrc.txt
+            ${{ runner.temp }}/winpe/run/assertion.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Delete the WinPE media and the disk image
+        if: always()
+        shell: pwsh
+        run: |
+          # The job's licence obligation: build at run time, use in-job,
+          # delete.  This step runs even when the boot failed.
+          $ErrorActionPreference = 'Continue'
+          $work = $env:WINPE_WORK
+          if (Test-Path $work) {
+            $size = (Get-ChildItem $work -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+            Write-Output ("deleting {0} ({1:N0} MB)" -f $work, ($size/1MB))
+            Remove-Item -Recurse -Force $work -ErrorAction Continue
+          }
+          $left = @()
+          foreach ($root in @($env:RUNNER_TEMP, $env:GITHUB_WORKSPACE)) {
+            if (Test-Path $root) {
+              $left += Get-ChildItem $root -Recurse -File -Include *.wim,*.img,*.iso -ErrorAction SilentlyContinue |
+                       Where-Object { $_.FullName -notmatch '\\rig\\(ovmf-winpe|bochs-win64)\\' }
+            }
+          }
+          if ($left.Count -gt 0) {
+            $left | ForEach-Object { Write-Output ("MEDIA STILL PRESENT: {0}" -f $_.FullName) }
+            throw "WinPE payload files remain on the runner after cleanup"
+          }
+          Write-Output "no WinPE media, .wim or disk image remains on the runner"
