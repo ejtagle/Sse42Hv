@@ -333,6 +333,27 @@ remains the COM1/COM2 text.
    space, so a patch file is full of whitespace that is actually protocol.
    The patches are instead pinned byte-for-byte by SHA256SUMS.
 
+**The GfxPack round trip** is a second job in this workflow (`tools`, "gfxpack
+round trip").  It builds the author's packer (`hw/fonts/gfxpack`) and the host
+reference decoder (`hw/fonts/gfxunpack-demo`) with the runner's gcc and make,
+then `make -C hw/fonts roundtrip` re-packs the four supplied faces and requires
+each blob to be **byte-identical** to the committed one in `hw/fonts/data`, and
+decodes it with `hw/fonts/gfxdecode/gfxdecode.c` - the same source the boot menu
+links - requiring every glyph (advance, box, origin, pixels) to be
+pixel-identical to the source font.  A separate step compiles that decoder
+freestanding (`-ffreestanding -Wall -Wextra -Werror`), because in the firmware it
+has no libc.  `docs/FORMAT_gfxpack.md` is the format and
+`docs/fonts/README.md` the provenance of the faces and the vendor sources.
+
+That freestanding step is also a recorded incident.  It once carried a literal
+backslash-backtick-n where a line continuation belonged, so bash handed gcc the
+two characters as an input file; gcc said `linker input file not found: \`n` and
+the job died **before** `make roundtrip` ever ran.  A red check that never
+reaches the assertion is worse than a failing one: it says "the encoder is
+broken" when nothing was tested.  The command is now real newlines with trailing
+backslashes (the step's comment says why), so a green `tools` check means the
+encoder, the committed blobs and the firmware's decoder still agree.
+
 ### `build.yml` - compile all five profiles
 
 The profile table is a deliberate copy of `tools/build_hw.ps1` lines 97-157:
@@ -1148,6 +1169,36 @@ authoritative list of what is and is not verified.
 * **A 2-vCPU launch in the required gate.** The experimental Linux arms use
   two vCPUs, but until the loader blocker is fixed the required gate still
   runs the single-vCPU launcher.
+* **The board's PCI *VGA*.**  The released boot-menu rig runs with PCI enabled
+  (`pci: enabled=1, chipset=i440fx`), which is the board's chipset shape: the
+  PIIX3 south bridge exists, DUET enumerates PCI and ACPI, and the menu reports
+  `s3=armed acpi_rev=0` (measured; with `pci: enabled=0` there is no PIIX3, no
+  ACPI, and the menu refuses S3 with `acpi_rev=0`).  The one PCI device this
+  Bochs build cannot carry is the VGA:
+
+  | configuration | result |
+  |---|---|
+  | `pci: enabled=1, chipset=i440fx, slot1=pcivga` | DUET reaches `WELCOME TO EFI WORLD!`, loads its DXE drivers, then takes a **triple fault** at BDS: `exception(): 3rd (13) exception with no resolution`, CPU in 16-bit protected-mode code (CS base `0x8b000`, RIP `0x93`) executing `jmpf 0x0038:0x0008b09b`, Bochs resets and the loop repeats every ~25 G instructions |
+  | `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA) | boots to the menu in **~98 s**, driver KAT passes, `splash begin mode=1024x768x32 vbe=0x144 base=0xE0000000`, and the LFB is a real registered region, so `BX_VGA_RGB` returns pixels |
+  | `pci: disabled` | boots to the menu too, but no PIIX3/ACPI: `s3=refused acpi_rev=0`, and the VBE LFB is not mapped (measured earlier: 3 MiB of `0xFF`), which is why the earlier captures needed a test-only RAM copy |
+
+  So the "DUET does not work with PCI" story is not a DUET limitation - the
+  board itself ran DUET with PCI enabled to `WELCOME TO EFI WORLD!`
+  (`README.md` §8) - and it is not PCI either: it is the **PCI VGA option
+  ROM** path in this Bochs build that faults.  The rig therefore boots with
+  the PCI chipset present and the VGA left as Bochs's ISA adapter, and the
+  captures in `docs/screenshots/` come from the real `BX_VGA_RGB` framebuffer
+  (no RAM-copy hack), at `0xE0000000`.
+
+  **This is a test gap, and it is named as one:** the target board's graphics
+  device is a PCI device (Intel G41 IGD), and the only configuration that
+  reproduces a PCI VGA here - `slot1=pcivga` - is the one that triple-faults
+  before the menu.  A defect that only appears when the VGA is enumerated on
+  PCI (option-ROM init, BAR assignment, VGA legacy decode behind a PCI
+  bridge) would not be caught by any job in this repository.  Whether the
+  fault lives in Bochs's PCI VGA ROM mapping or in DUET's 16-bit BIOS thunk
+  was not separated; the recorded evidence is the reproducible fault, its
+  instruction, and the configuration that avoids it.
 
 ## Limits and maintenance
 
