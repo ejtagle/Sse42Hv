@@ -1811,13 +1811,30 @@ GuestModeSelfTest (
   // (8) XGETBV  ==  0F 01 D0  with ECX=0  (#UD exit on Penryn-class
   //     hardware; the emulator answers guest XCR0 = x87|SSE = 3).
   //
+  //     v60: XGETBV is architecturally #UD when CR4.OSXSAVE=0, and the
+  //     emulator enforces that through EmulatorCheckXmmGuards - correctly.
+  //     The (1b) block above restored the firmware's CR4 (OSXSAVE clear)
+  //     after its transition check, so this test used to run WITHOUT
+  //     OSXSAVE: the emulated #UD was re-injected into the guest, whose
+  //     #UD handler looped forever.  That is the second defect behind the
+  //     disabled verbose self-test (the topology check was the first).
+  //     Enable OSXSAVE for exactly this instruction, then put the
+  //     firmware's CR4 back.
+  //
   {
+    UINT64  XgetbvCr4Save;
+    UINT64  XgetbvCr4;
+
+    asm volatile ("mov %%cr4, %0" : "=r" (XgetbvCr4Save));
+    XgetbvCr4 = XgetbvCr4Save | (1ULL << 18);       // CR4.OSXSAVE
+    asm volatile ("mov %0, %%cr4" : : "r" (XgetbvCr4) : "memory");
     asm volatile (
       ".byte 0x0F, 0x01, 0xD0\n\t"                // xgetbv
       : "=a" (Val)
       : "c" (0u)
       : "edx"
       );
+    asm volatile ("mov %0, %%cr4" : : "r" (XgetbvCr4Save) : "memory");
     if (Val == 3) {
       DEBUG ((DEBUG_INFO, "[Sse42Hv] guest XGETBV OK: xcr0=0x%x\n", Val));
       Pass++;

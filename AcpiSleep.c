@@ -1844,6 +1844,14 @@ Sse42HvAcpiScanAccountingSelfTest (
 UINT64  mTscTicksPerMs  = SSE42HV_TSC_TICKS_PER_MS_DEFAULT;
 UINT32  mTscCalibSource = SSE42HV_TSC_SRC_CONSTANT;
 
+//
+// TRUE once the selected path has been logged.  Without it the conservative
+// default is silent: the first calibration computes exactly the values the
+// globals were initialised with, so "nothing changed" would skip the log and
+// the boot would never say that no reference was usable.
+//
+STATIC BOOLEAN  mTscCalibLogged = FALSE;
+
 STATIC
 CONST CHAR8 *
 TscCalibSourceName (
@@ -2078,21 +2086,21 @@ TscMeasureWithPmTimer (
   PmDelta = (PmNow - PmStart) & Mask;
 
   if ((Spin >= MaxSpin) || (PmDelta < WindowTicks)) {
-    DEBUG ((DEBUG_WARN,
+    DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] TSC: ACPI PM timer at port 0x%x did not advance %lu "
             "ticks in the measurement window - reference rejected\n",
             (UINT32)Port, (UINT64)WindowTicks));
     return FALSE;
   }
   if (PmDelta > (Mask >> 1)) {
-    DEBUG ((DEBUG_WARN,
+    DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] TSC: ACPI PM timer wrapped during the measurement "
             "(delta=0x%lx) - reference rejected\n", PmDelta));
     return FALSE;
   }
   if (!Sse42HvTscCalibFromReference (SSE42HV_ACPI_PM_TIMER_HZ, PmDelta,
                                      EndTsc - StartTsc, TscHz)) {
-    DEBUG ((DEBUG_WARN,
+    DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] TSC: ACPI PM timer measurement (dPm=%lu dTsc=%lu) "
             "implies an implausible TSC rate - reference rejected\n",
             PmDelta, EndTsc - StartTsc));
@@ -2145,7 +2153,7 @@ Sse42HvTscCalibrate (
       if (TscHzPlausible (Hz)) {
         Source = SSE42HV_TSC_SRC_CPUID15;
       } else {
-        DEBUG ((DEBUG_WARN,
+        DEBUG ((DEBUG_ERROR,
                 "[Sse42Hv] TSC: CPUID.15H (crystal %u Hz, ratio %u/%u) -> %lu "
                 "Hz is outside the plausible band - rejected\n",
                 Ecx, Ebx, Eax, Hz));
@@ -2165,7 +2173,7 @@ Sse42HvTscCalibrate (
       if (TscHzPlausible (Hz)) {
         Source = SSE42HV_TSC_SRC_CPUID16;
       } else {
-        DEBUG ((DEBUG_WARN,
+        DEBUG ((DEBUG_ERROR,
                 "[Sse42Hv] TSC: CPUID.16H base frequency %u MHz is outside "
                 "the plausible band - rejected\n", Eax));
         Hz = 0;
@@ -2179,12 +2187,14 @@ Sse42HvTscCalibrate (
     TicksPerMs = (Hz + 500) / 1000;      // round to the nearest tick
   }
 
-  if ((TicksPerMs == mTscTicksPerMs) && (Source == mTscCalibSource)) {
+  if ((TicksPerMs == mTscTicksPerMs) && (Source == mTscCalibSource) &&
+      mTscCalibLogged) {
     return;
   }
 
   mTscTicksPerMs  = TicksPerMs;
   mTscCalibSource = Source;
+  mTscCalibLogged = TRUE;
 
   if (Source == SSE42HV_TSC_SRC_CONSTANT) {
     DEBUG ((DEBUG_ERROR,
