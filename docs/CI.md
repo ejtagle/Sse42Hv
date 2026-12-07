@@ -17,7 +17,41 @@ The short version:
 
 ## Current status (2026-12-07)
 
-**New in this round: the boot matrix.**  Two cells that had never been tested
+**New in this round: the Linux handoff is observable end to end, and the
+open item is now named precisely.**  Three things changed in run
+**47883925461** (commit `4ded1f0`):
+
+1. the loader programs `EFER` itself before `ExitBootServices` (SCE, plus NXE
+   when the CPU has NX), so a *raw vmlinux* handoff no longer starts with
+   `EFER.NXE=0` - the bzImage path never had that problem because its
+   decompressor sets NXE natively.  The driver now logs
+   `guest EFER=0xD01` at the MSR-load setup and the kernel's first `mov cr3`
+   runs with `efer=0xD01`, and the kernel's own `Setup EFER` write is skipped
+   (`cmpl %edx,%eax; je`), so the handoff no longer depends on the
+   hypervisor's EFER emulation.  Measured in the boot-menu arm's COM2.
+2. the loader prints the whole handoff description on COM1 before the jump:
+   `cmd_line_ptr` and the command-line bytes (`earlyprintk=serial,ttyS0,115200
+   ...`), `initrd` image/size (passed in `boot_params`, no `initrd=` needed),
+   `acpi_rsdp`, all e820 entries with base/len/type (35 from DUET's EFI map,
+   96 from OVMF's - the zero page holds 128), and `screen_info`.
+3. the guest kernel builds a framebuffer console and `screen_info` is filled
+   (see "The boot matrix" for what that measured).
+
+The kernel is **still silent**, and the surviving evidence is now narrow: the
+guest executes the kernel entry, the CR3 switch and the EFER/CR0 writes in
+`common_startup_64`, and then produces no console output and no crash marker -
+no `Linux version`, no `Kernel panic`, no `GUEST TRIPLE FAULT`, no
+`VM-entry failure`.  NX was the leading hypothesis for that silence (the
+kernel sets `early_pmd_flags |= _PAGE_NX` in the same sequence as the EFER
+write, and the first page the early `#PF` handler maps is `boot_params`), and
+run 47883925461 **refutes it**: EFER.NXE was genuinely set and the kernel still
+stopped.  The next observation is the hypervisor's exit stream, which
+`SSE42HV_POST_EBS_TRACE` now provides at run time through
+`PcdSse42HvExitDiag` (commit `3032dd0`, enabled by `prepare-ovmf.ps1` for the
+Linux rig variants only).  Until that run's COM2 is read, "where it stops
+after `x86_64_start_kernel`" is unproven.
+
+**New in the previous round: the boot matrix.**  Two cells that had never been tested
 now have jobs: the **release-candidate boot image itself as the boot medium**
 with a Linux payload (`rig.yml` `bootmenu-image` + `bootmenu-linux`, per push)
 and with a WinPE payload (`winpe.yml` `bootmenu-winpe`, nightly).  First
@@ -172,7 +206,7 @@ loader's `ExitBootServices`?**
 |---|---|---|
 | **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
-| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step failed on a workflow splatting bug, not on a marker: the committed assertion script passes on the run's own captures (`assert-bootmenu.ps1 -Mode winpe`), and the fix is in this tree.
+| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step failed on a workflow splatting bug, not on a marker: the committed assertion script passes on the run's own captures (`assert-bootmenu.ps1 -Mode winpe`), and the fix is in this tree.
 
 **Why the second disk is on ATA, not USB.**  The release image's USB path is
 already the release gate's `usb-release`/`usb-payload` arms.  In the boot-menu
@@ -226,13 +260,22 @@ own budget defaults to 25 min).
 | console PNG (`bootmenu-console.png`) | `winpe-output` artifact | a real `BX_VGA_RGB` framebuffer capture of the **WinPE console**, converted with `tools/raw2png.py` |
 | small text logs + provenance | [`docs/logs/`](logs/README.md) | the local validation run that tuned the assertions **and** the CI run 47861236365 COM1/COM2 extracts, indexed for the wiki |
 
-**There is no Linux PNG in this round, and the reason is configuration, not a
-boot.**  The CI guest kernel is built with no EFI, no framebuffer console and
-no `CONFIG_VT`-graphics path (`hw/ci/guest/x86_64_ci.config`), and the loader
-does not fill `boot_params.screen_info`; its console is `ttyS0`.  A
-`BX_VGA_RGB` capture would therefore be a blank framebuffer and publishing it
-would be a lie.  Linux evidence is the COM1/COM2 text; the framebuffer capture
-path is the WinPE cell, which does run a graphics console.
+**There is still no Linux PNG, and that is now a measurement, not an
+assumption.**  The two configuration limits the previous round recorded are
+fixed: `hw/ci/guest/x86_64_ci.config` now builds the framebuffer console
+(`CONFIG_FB`, `CONFIG_FB_VESA`, `CONFIG_FRAMEBUFFER_CONSOLE`, EFI-free) and the
+loader fills `boot_params.screen_info` instead of leaving it zeroed.  What is
+still missing is a *linear framebuffer to paint on*: the loader's own new
+`screen_info:` line reports what each chain actually has, and both report
+`VGA text 80x25 (no GOP linear framebuffer)` - the boot-menu chain's VGA BIOS
+refuses the VBE mode query outright (`[Gfx] VBE 4F03 refused: AX=0x4F03`), and
+this OVMF build's console is VGA text too.  A `BX_VGA_RGB` capture there is a
+blank frame, so none is published.  The OVMF Linux arm's runner now captures
+the VBE framebuffer and converts it with `tools/raw2png.py`
+(`rig/vga.rgb` -> `rig/vga.png` in the arm's artifact), so a booting kernel on a
+graphics-console firmware produces the PNG without further work; that is the
+one line of the screenshot task that is wired but unproven.  Linux evidence
+remains the COM1/COM2 text.
 
 
 ## What each workflow actually does

@@ -650,9 +650,9 @@ PrepareEferForHandoff (
     NewEfer |= SELFTEST_EFER_NXE;
   }
 
-  Serial ("[SELFTEST] EFER: 0x");
+  Serial ("[SELFTEST] EFER: ");
   SerialHex (Efer);
-  Serial (" -> 0x");
+  Serial (" -> ");
   SerialHex (NewEfer);
   if (NewEfer == Efer) {
     Serial (" (already SCE|NXE)");
@@ -688,28 +688,28 @@ LogBootParams (
   UINTN  Index;
   UINT8  Entries;
 
-  Serial ("[SELFTEST] boot_params=0x");
+  Serial ("[SELFTEST] boot_params=");
   SerialHex ((UINT64)(UINTN)BootParams);
-  Serial (" hdr.version=0x");
+  Serial (" hdr.version=");
   SerialHex ((UINT64)*(UINT16 *)(BootParams + 0x206));
-  Serial (" hdr.code32_start=0x");
+  Serial (" hdr.code32_start=");
   SerialHex ((UINT64)*(UINT32 *)(BootParams + 0x214));
-  Serial (" cmd_line_ptr=0x");
+  Serial (" cmd_line_ptr=");
   SerialHex ((UINT64)CmdLinePhys);
   Serial ("\r\n");
   Serial ("[SELFTEST] cmdline -> ");
   Serial ((CHAR8 *)(UINTN)CmdLinePhys);
   Serial ("\r\n");
-  Serial ("[SELFTEST] initrd: image=0x");
+  Serial ("[SELFTEST] initrd: image=");
   SerialHex ((UINT64)RamdiskImage);
-  Serial (" size=0x");
+  Serial (" size=");
   SerialHex ((UINT64)RamdiskSize);
   Serial (" (passed in boot_params; no initrd= on the command line)\r\n");
-  Serial ("[SELFTEST] boot_params.hdr.ramdisk_image=0x");
+  Serial ("[SELFTEST] boot_params.hdr.ramdisk_image=");
   SerialHex ((UINT64)*(UINT32 *)(BootParams + 0x218));
-  Serial (" ramdisk_size=0x");
+  Serial (" ramdisk_size=");
   SerialHex ((UINT64)*(UINT32 *)(BootParams + 0x21C));
-  Serial (" acpi_rsdp=0x");
+  Serial (" acpi_rsdp=");
   SerialHex (*(UINT64 *)(BootParams + 0x70));
   Serial ("\r\n");
 
@@ -721,9 +721,9 @@ LogBootParams (
     UINT8  *E = BootParams + BP_E820_TABLE + Index * 20;
     Serial ("[SELFTEST] e820[");
     SerialDec (Index);
-    Serial ("] base=0x");
+    Serial ("] base=");
     SerialHex (*(UINT64 *)(E + 0));
-    Serial (" len=0x");
+    Serial (" len=");
     SerialHex (*(UINT64 *)(E + 8));
     Serial (" type=");
     SerialDec ((UINTN)*(UINT32 *)(E + 16));

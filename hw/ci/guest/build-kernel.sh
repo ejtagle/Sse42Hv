@@ -134,8 +134,27 @@ require_set CONFIG_ACPI_SLEEP
 require_set CONFIG_BLK_DEV_INITRD
 require_set CONFIG_DEVTMPFS
 require_set CONFIG_BINFMT_ELF
+require_set CONFIG_FB
+require_set CONFIG_FB_VESA
+require_set CONFIG_FRAMEBUFFER_CONSOLE
 require_unset CONFIG_MODULES
 require_unset CONFIG_RANDOMIZE_BASE
+# The guest CPU is the emulated Penryn (the whole project is validated on 45/65
+# nm Core 2).  If the kernel is built for the compiler's default target instead
+# (x86-64-v3 on the CI runner's GCC 15), generic code comes out with BMI2
+# instructions - measured in run 47889048264: SHLX in cgroup_init_subsys, SARX
+# in vsnprintf - which this CPU does not implement, and the guest dies on the
+# first one with a #UD cascade.  Pin the target and prove it.
+if ! grep -q '^CONFIG_MCORE2=y$' .config; then
+    echo "CONFIG_MCORE2 is not =y after the merge: the kernel would be built for" >&2
+    echo "the compiler's default -march (x86-64-v3 on this runner) and would emit" >&2
+    echo "BMI2/AVX in generic code, which the emulated Penryn raises #UD on." >&2
+    exit 1
+fi
+if grep -q '^CONFIG_GENERIC_CPU=y$' .config; then
+    echo "CONFIG_GENERIC_CPU is =y: the target ISA is not pinned (see CONFIG_MCORE2)" >&2
+    exit 1
+fi
 if ! grep -q '^CONFIG_PHYSICAL_START=0x10000000$' .config; then
     echo "CONFIG_PHYSICAL_START did not take effect (0x10000000 requested);" >&2
     echo "it needs CONFIG_EXPERT=y or olddefconfig resets it to 0x1000000," >&2
@@ -157,6 +176,18 @@ cp .config "$OUT/kernel.config"
 make -s ARCH=x86_64 kernelrelease > "$OUT/kernel.release"
 test -s "$OUT/bzImage" || { echo "bzImage not produced" >&2; exit 1; }
 test -s "$OUT/vmlinux" || { echo "vmlinux not produced" >&2; exit 1; }
+
+# The guest CPU is a Penryn: an instruction it does not implement is a #UD in
+# early boot, before any console exists.  This is not a hypothetical - the
+# 2026-12-07 runs died exactly that way (SHLX in cgroup_init_subsys, SARX in
+# vsnprintf), so the built image is checked instruction by instruction rather
+# than trusted to obey CONFIG_MCORE2.
+if objdump -d "$OUT/vmlinux" 2>/dev/null | grep -qE '\b(shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext)\b'; then
+    echo "BMI2 instruction(s) in the guest kernel - the emulated Penryn has none:" >&2
+    objdump -d "$OUT/vmlinux" | grep -m5 -E '\b(shlx|shrx|sarx|bzhi|andn|mulx|rorx|pdep|pext)\b' >&2
+    exit 1
+fi
+echo "ISA check: no BMI2 in vmlinux (Penryn-safe)"
 
 echo "kernel: $(cat "$OUT/kernel.release")  $(wc -c < "$OUT/bzImage") bytes bzImage  $(wc -c < "$OUT/vmlinux") bytes vmlinux"
 sha256sum "$OUT/bzImage" "$OUT/vmlinux"

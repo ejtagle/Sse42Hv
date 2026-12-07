@@ -35,6 +35,12 @@ mkdir -p "$OUT"
 CFLAGS=(
     -std=c11 -static -nostdlib -ffreestanding -fno-builtin
     -fno-stack-protector -fno-pie -no-pie -Os
+    # The guest CPU is a Penryn.  Without an explicit -march the compiler's
+    # default target decides, and on the CI runner (GCC 15, Ubuntu) that is
+    # x86-64-v3, whose BMI2 instructions this CPU raises #UD on - the same
+    # defect that killed the kernel in the 2026-12-07 runs (see
+    # build-kernel.sh).  Userspace must get the same pinning.
+    -march=core2 -mtune=generic
     -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-ident
     -Wall -Wextra -Werror
 )

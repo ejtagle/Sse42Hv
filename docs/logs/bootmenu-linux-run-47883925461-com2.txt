@@ -1,0 +1,58 @@
+# CI run 47883925461, COM2 of the same job (driver log + DUET console echo).
+# commit 4ded1f0, 2026-12-07.
+#
+# The ordering proof and the EFER proof:
+#   [Sse42Hv] exit-summary why=ebs total=52 ...
+# - the deferred VMLAUNCH happened inside the payload loader's
+#   ExitBootServices, which the boot menu started;
+#   [Sse42Hv] MODE CR3w cpu0 rip=0x1000004D ... efer=0xD01
+# - the kernel's first CR3 write now runs with EFER=0xD01 (LME|LMA|SCE|NXE).
+#   Before the loader programmed EFER itself (run 47861236365) the same line
+#   read efer=0x500, so the kernel entered with NX disabled;
+# - there is NO MODE EFER line any more: the kernel's own
+#   "Setup EFER" write in common_startup_64 now finds its value already
+#   present and skips the WRMSR (arch/x86/kernel/head_64.S cmpl/je),
+#   i.e. the handoff no longer depends on the hypervisor's EFER emulation;
+#   [Gfx] VBE 4F03 refused: AX=0x4F03 (BDA[0x449] mode byte=0x0)
+# - measured: this legacy-BIOS chain has NO VBE linear framebuffer, which is
+#   why the loader describes VGA text mode 3 in screen_info on this arm and
+#   why no framebuffer console (and therefore no screenshot) can exist here.
+#
+# The prod profile is DEBUG_ERROR: the INFO banner and the KAT summary are not
+# on the wire, which is why the arm asserts the menu's own ACTIVE line.
+
+
+[2J[01;01H[=3h[2J[01;01[2J[01;01H[=3h[2J[01;01H[0m[35m[40m[2J[01;01H[=3h[2J[01;01H[0m[37m[40m[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[02;01H  Sse42Hv boot manager - loading the hypervisor first SSE42HV-BOOTMENU: splash [03;01HSse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2
+Version 0.59 build 4ded1f0
+Copyright (c) 2026 Eduardo Jose Tagle
+Emulated features, not hardware capabilities - see NOTICE
+Support the project: https://ko-fi.com/ejtagle
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build 4ded1f0 | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Gfx] no GOP protocol installed at this point
+[Gfx] legacy BIOS present: IVT[0x10]=0xF000F065 IVT[0x08]=0xF000FEA5 base_mem=639 KiB
+[Gfx] INT 10h thunk ready at 0x89000 (IVT[0x10]=0xF000F065, stub 8900:0A30)
+[Gfx] INT 10h AH=0F returned AL=0x0 (thunk works)
+[Gfx] VBE 4F00: AX=0x4F00 signature=     version=0
+[Gfx] VBE 4F03 refused: AX=0x4F03 (BDA[0x449] mode byte=0x0)
+[Gfx] self-test PASS (mode validation, font, layout)
+[Sse42Hv] debug transport: serial (PcdSse42HvDebugTransport=0)
+[Sse42Hv] thunk nested protected mode: disabled (PcdSse42HvThunkNestedPm)
+[Sse42Hv] KAT EFER fallback (PG=0 mask, shadow retained): PASS (6/6)
+[Sse42Hv] FLIGHT dump cpu0 why=self-test(r8=0xff) #1000 reason=0 (oldest first; r8/r9 are the guest's values at that exit)
+[Sse42Hv] CPUID emulation failed (Device Error) at rip=0x1000 - injecting #UD with RIP unadvanced (the instruction did not retire)
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] MADT-REWRITE: OFF profile=xapic (firmware ACPI tables left in place; FADT APIC_PHYSICAL claim already applied)
+[Gfx] VBE 4F03 refused: AX=0x4F03 (BDA[0x449] mode byte=0x0)
+[Gfx] VBE 4F03 refused: AX=0x4F03 (BDA[0x449] mode byte=0x0)
+[01;01H[01;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[02;01H  Sse42Hv boot manager - generic legacy-BIOS USB boot image skipped:no-vbe-grap[03;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[04;01H  hypervisor : ACTIVE - KAT passed, VMXON done, S3 policy applied %02d/%02d/%04[05;01H  CPUs       : 1 logical (ACPI MADT)    ?Se?    4ke?    P???    4       @?,?   [06;01H  S3         : refused or absent (ACPI rev 0, no \_S3 in the DSDT)      @?,?   [07;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[08;01H  #  volume                 size  boot target   8ke?    P???    8       @?,?   [09;01H  > 1  LINPAY hd2p1           258M  \EFI\BOOT\BOOTX64.EFI (generic)     @?,?   [10;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[11;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[12;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[13;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[14;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[15;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[16;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[17;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[18;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[19;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[20;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[21;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[22;01H  Up/Down (or +/-) select   Enter boot   S support   R rescan skipped:no-vbe-th[23;01H  Booting entry 1 of 1 in 10 s (any key cancels)        ?       ?       @?,?   [24;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[25;01H  Support the project: press S   Ko-fi: https://ko-fi.com/ejtagle Copyright (c)[23;01H  Booting entry 1 of 1 in 9 s (any key cancels) d       ?       ????    @?,?   [23;01H  Booting entry 1 of 1 in 8 s (any key cancels) d       ?       ????    @?,?   [23;01H  Booting entry 1 of 1 in 7 s (any key cancels) d       ?       ????    @?,?   [23;01H  Booting entry 1 of 1 in 6 s (any key cancels) d       ?       ????    @?,?   [23;01H  Booting entry 1 of 1 in 5 s (any key cancels) d       ?       ????    @?,?   [23;01H  Booting entry 1 of 1 in 4 s (any key cancels) d       ?       ????    @?,?   [23;01H  Booting entry 1 of 1 in 3 s (any key cancels) d       ?       ????    @?,?   [23;01H  Booting entry 1 of 1 in 2 s (any key cancels) d       ?       ????    @?,?   [23;01H  Booting entry 1 of 1 in 1 s (any key cancels) d       ?       ????    @?,?   [24;01H  Boot returned Success - the loader did not take over  D???    ?t/?    ? 0?   [01;01H[01;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[02;01H  Sse42Hv boot manager - generic legacy-BIOS USB boot image skipped:no-vbe-grap[03;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[04;01H  hypervisor : ACTIVE - KAT passed, VMXON done, S3 policy applied %02d/%02d/%04[05;01H  CPUs       : 1 logical (ACPI MADT)    ?Se?    4ke?    P???    4       @?,?   [06;01H  S3         : refused or absent (ACPI rev 0, no \_S3 in the DSDT)      @?,?   [07;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[08;01H  #  volume                 size  boot target   8ke?    P???    8       @?,?   [09;01H  > 1  LINPAY hd2p1           258M  \EFI\BOOT\BOOTX64.EFI (generic)     @?,?   [10;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[11;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[12;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[13;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[14;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[15;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[16;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[17;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[18;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[19;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[20;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[21;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[22;01H  Up/Down (or +/-) select   Enter boot   S support   R rescan skipped:no-vbe-th[23;01H  Selected entry 1 of 1 - press Enter to boot           ?       ?       @?,?   [24;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[25;01H  Support the project: press S   Ko-fi: https://ko-fi.com/ejtagle Copyright (c)[Sse42Hv] host stacks: one 32768-byte-stride pool at 0x3F0E0000, 1 slot(s) - the VM-exit CPU index is pointer arithmetic from HOST_RSP
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] VMX: pin MSR 0x48D=0x3F00000016 allowed0=0x16 allowed1=0x3F request=0x48 extint=optional (VM86-only arming) ptimer-allowed=no
+[Sse42Hv] VMX: pin-ctrls after mask=0x1E - preemption timer REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable
+[Sse42Hv] fetch cache: ENABLED - CR0/CR3/CR4 writes, INVLPG and EFER invalidate (INVLPG exiting accepted; CR3 load/store and CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)
+[Sse42Hv] VMX: TSC offsetting ARMED (proc=0x1601E37A, TSC_OFFSET=0x0) - guest WRMSR IA32_TSC is honoured through the offset
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] exit-summary why=ebs total=52 r10=36 r28=10 r31=6 cpu-exits 0=52 fetchcache=on hit=1 miss=1 flush=3
+[Sse42Hv] x2APIC capability: CPUID.1:ECX[21]=0, APIC_BASE[10]=0, MADT type-0 (xAPIC platform profile)
+[Sse42Hv] MODE CR3w cpu0 rip=0x1000004D csb=0x0 cr0=0x80010031 sh0=0x80010031 cr3=0x10DBA000 sh3=0x0 sp=0 efer=0xD01 a=0x10DBA000 b=0x3FA7C000 c=0x0

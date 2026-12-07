@@ -1,0 +1,101 @@
+# CI run 47883925461, job: boot-menu + Linux payload - EXPERIMENTAL, not required
+# commit 4ded1f0 (master), 2026-12-07
+#
+# COM1 of the release-candidate boot image booted as the BIOS boot disk with the
+# payload disk (harness/SelfTest.efi at \EFI\BOOT\BOOTX64.EFI) on the secondary
+# ATA channel.  This is the real CI build of both sides.
+#
+# Observed: SeaBIOS -> boot manager -> Sse42HvDxe.efi ACTIVE (KAT passed) ->
+# volume 2 (LINPAY) -> LoadImage+StartImage of SelfTest.efi -> the deferred
+# VMLAUNCH inside ExitBootServices -> the kernel entry.
+#
+# This extract starts at the loader's first line and is complete from there:
+# the loader's whole handoff description (command line bytes, initrd, all 35
+# e820 entries, screen_info, native EFER programming) and then the handoff.
+# The kernel is the real 6.10.14 vmlinux from the pinned tarball; it was
+# entered at its physical entry 0x10000000 with EFER.NXE set, and it printed
+# nothing on COM1 in the probe's 600 s: no Linux version, no /init, no
+# GUEST: DONE.  The arm is red and the kernel boot is the open item.
+#
+# NOTE: the 0x0x double prefix in some lines is the loader printing 0x before
+# SerialHex(), which prints its own prefix; it is cosmetic and fixed in the
+# next commit.  The values are correct.
+
+
+[SELFTEST] entry
+[SELFTEST] ELF entry translation: 0x0000000000000006/0x0000000000000006 vectors OK
+[SELFTEST] buffer -> 0x0000000020000000
+[SELFTEST] load status -> 0x0000000000000001  magic -> 0x000000005a5a5a5a  size -> 0x00000000014f4396
+[SELFTEST] container: hv=0x0000000000000000 kernel=0x00000000014f3a28 initrd=0x000000000000095e
+[SELFTEST] kernel boot scheduled at ReadyToBoot
+[SELFTEST] kernel boot fallback timer armed (5 s, no ReadyToBoot)
+[SELFTEST] done
+SSE42HV-BOOTMENU: boot returned status=Success (the loader did not take over)
+[24;01H  Boot returned Success - the loader did not take over  D???    ?t/?    ? 0?   SSE42HV-BOOTMENU: volume 0 label=SSE42HV hd0p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 1 label=SSE42HV hd1p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 2 label=LINPAY hd2p1 bytes=270532608
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 0
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 1
+SSE42HV-BOOTMENU: entry 1 volume=LINPAY hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=generic
+[01;01H[01;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[02;01H  Sse42Hv boot manager - generic legacy-BIOS USB boot image skipped:no-vbe-grap[03;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[04;01H  hypervisor : ACTIVE - KAT passed, VMXON done, S3 policy applied %02d/%02d/%04[05;01H  CPUs       : 1 logical (ACPI MADT)    ?Se?    4ke?    P???    4       @?,?   [06;01H  S3         : refused or absent (ACPI rev 0, no \_S3 in the DSDT)      @?,?   [07;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[08;01H  #  volume                 size  boot target   8ke?    P???    8       @?,?   [09;01H  > 1  LINPAY hd2p1           258M  \EFI\BOOT\BOOTX64.EFI (generic)     @?,?   [10;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[11;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[12;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[13;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[14;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[15;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[16;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[17;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[18;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[19;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[20;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[21;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[22;01H  Up/Down (or +/-) select   Enter boot   S support   R rescan skipped:no-vbe-th[23;01H  Selected entry 1 of 1 - press Enter to boot           ?       ?       @?,?   [24;01H  P r i m a r y   S e c o n d a r y   F l o p p y   H D ( % d , % s , 0 x % 0 8[25;01H  Support the project: press S   Ko-fi: https://ko-fi.com/ejtagle Copyright (c)[SELFTEST] SetTimer -> 0x0000000000000000
+[SELFTEST] kernel boot deferred to a timer callback
+[SELFTEST] timer fired - booting kernel
+[SELFTEST] ReadyToBoot: booting the injected kernel
+[SELFTEST] payload is an ELF64 vmlinux
+[SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005
+[SELFTEST] vmlinux: jump -> 0x0000000010000000 (e_entry=0x0000000010000000)
+ConvertPages: failed to find range 10000 - 10FFF
+ConvertPages: Incompatible memory types, the pages to allocate have been allocated
+[SELFTEST] vmlinux: low pages unavailable - boot_params at 0x000000003f8f7000 (64-bit entry, boot_params in %rsi)
+[SELFTEST] acpi rsdp -> 0x000000003f9f8000
+[SELFTEST] e820: 0x0000000000000023 entries from the EFI memory map
+[SELFTEST] boot_params=0x0x000000003f8f7000 hdr.version=0x0x000000000000020f hdr.code32_start=0x0x0000000010000000 cmd_line_ptr=0x0x000000003f8f8000
+[SELFTEST] cmdline -> console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003f9f8000
+[SELFTEST] initrd: image=0x0x00000000214f3a40 size=0x0x000000000000095e (passed in boot_params; no initrd= on the command line)
+[SELFTEST] boot_params.hdr.ramdisk_image=0x0x00000000214f3a40 ramdisk_size=0x0x000000000000095e acpi_rsdp=0x0x000000003f9f8000
+[SELFTEST] e820_table: 35 entries (zero-page capacity 128)
+[SELFTEST] e820[0] base=0x0x0000000000086000 len=0x0x0000000000003000 type=1
+[SELFTEST] e820[1] base=0x0x0000000000089000 len=0x0x0000000000003000 type=2
+[SELFTEST] e820[2] base=0x0x000000000008c000 len=0x0x0000000000013000 type=4
+[SELFTEST] e820[3] base=0x0x0000000000100000 len=0x0x000000001ff00000 type=1
+[SELFTEST] e820[4] base=0x0x0000000020000000 len=0x0x000000000a000000 type=2
+[SELFTEST] e820[5] base=0x0x000000002a000000 len=0x0x0000000013756000 type=1
+[SELFTEST] e820[6] base=0x0x000000003d756000 len=0x0x0000000000122000 type=1
+[SELFTEST] e820[7] base=0x0x000000003d878000 len=0x0x0000000001188000 type=1
+[SELFTEST] e820[8] base=0x0x000000003ea00000 len=0x0x00000000000de000 type=1
+[SELFTEST] e820[9] base=0x0x000000003eade000 len=0x0x0000000000122000 type=2
+[SELFTEST] e820[10] base=0x0x000000003ec00000 len=0x0x0000000000401000 type=1
+[SELFTEST] e820[11] base=0x0x000000003f001000 len=0x0x0000000000083000 type=1
+[SELFTEST] e820[12] base=0x0x000000003f084000 len=0x0x000000000000a000 type=1
+[SELFTEST] e820[13] base=0x0x000000003f08e000 len=0x0x0000000000068000 type=2
+[SELFTEST] e820[14] base=0x0x000000003f0f6000 len=0x0x00000000000ff000 type=1
+[SELFTEST] e820[15] base=0x0x000000003f1f5000 len=0x0x0000000000001000 type=1
+[SELFTEST] e820[16] base=0x0x000000003f1f6000 len=0x0x00000000000cd000 type=1
+[SELFTEST] e820[17] base=0x0x000000003f2c3000 len=0x0x0000000000033000 type=1
+[SELFTEST] e820[18] base=0x0x000000003f2f6000 len=0x0x0000000000001000 type=1
+[SELFTEST] e820[19] base=0x0x000000003f2f7000 len=0x0x00000000001ff000 type=1
+[SELFTEST] e820[20] base=0x0x000000003f4f6000 len=0x0x00000000000fa000 type=1
+[SELFTEST] e820[21] base=0x0x000000003f5f0000 len=0x0x0000000000106000 type=1
+[SELFTEST] e820[22] base=0x0x000000003f6f6000 len=0x0x0000000000100000 type=1
+[SELFTEST] e820[23] base=0x0x000000003f7f6000 len=0x0x0000000000100000 type=1
+[SELFTEST] e820[24] base=0x0x000000003f8f6000 len=0x0x0000000000004000 type=2
+[SELFTEST] e820[25] base=0x0x000000003f8fa000 len=0x0x0000000000100000 type=4
+[SELFTEST] e820[26] base=0x0x000000003f9fa000 len=0x0x0000000000080000 type=3
+[SELFTEST] e820[27] base=0x0x000000003fa7a000 len=0x0x0000000000426000 type=1
+[SELFTEST] e820[28] base=0x0x000000003fed0000 len=0x0x0000000000001000 type=1
+[SELFTEST] e820[29] base=0x0x000000003fed1000 len=0x0x0000000000024000 type=1
+[SELFTEST] e820[30] base=0x0x000000003fef5000 len=0x0x0000000000002000 type=1
+[SELFTEST] e820[31] base=0x0x000000003fef7000 len=0x0x0000000000007000 type=1
+[SELFTEST] e820[32] base=0x0x000000003fffe000 len=0x0x0000000000002000 type=2
+[SELFTEST] e820[33] base=0x0x00000000fffc0000 len=0x0x0000000000040000 type=2
+[SELFTEST] e820[34] base=0x0x000000003fea0000 len=0x0x0000000000005000 type=2
+[SELFTEST] screen_info: VGA text 80x25 (no GOP linear framebuffer) - the kernel's console is ttyS0 only
+[SELFTEST] EFER: 0x0x0000000000000500 -> 0x0x0000000000000d01 (SCE,NXE) - native WRMSR before ExitBootServices
+SetUefiImageMemoryAttributes - 0x000000003F7F5000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7F0000 - 0x0000000000005000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7EF000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7EE000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7ED000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7EA000 - 0x0000000000003000 (0x0000000000000008)
+[SELFTEST] ExitBootServices done
+[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)

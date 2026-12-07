@@ -15,6 +15,8 @@ target machine.
 
 | file | source | commit | date | what it shows |
 |---|---|---|---|---|
+| [`bootmenu-linux-run-47883925461-com1.txt`](bootmenu-linux-run-47883925461-com1.txt) | **CI**, `rig` run `47883925461`, job `bootmenu-linux` | `4ded1f0` | 2026-12-07 | COM1 from the loader's first line: the loader's whole **handoff description** - `cmd_line_ptr` and the command-line bytes (`earlyprintk=serial,ttyS0,115200`, `earlycon=uart8250,io,0x3f8`, `console=tty0 console=ttyS0`), `hdr.version`/`code32_start`, the initrd image/size in `boot_params`, `acpi_rsdp`, all 35 e820 entries (base/len/type), `screen_info`, and the **native EFER programming** (`0x500 -> 0xD01`, SCE|NXE) - then `ExitBootServices` and the jump.  The real 6.10.14 kernel is entered at `0x10000000` and prints **nothing** for 600 s |
+| [`bootmenu-linux-run-47883925461-com2.txt`](bootmenu-linux-run-47883925461-com2.txt) | same run/job | `4ded1f0` | 2026-12-07 | COM2: `exit-summary why=ebs total=52` (the deferred VMLAUNCH inside the loader's `ExitBootServices`), `MODE CR3w cpu0 rip=0x1000004D ... efer=0xD01` (the kernel's first CR3 write now runs with NX enabled; the same line read `efer=0x500` in run 47861236365), **no `MODE EFER` line** (the kernel's own `Setup EFER` write is skipped because the value is already there), and `[Gfx] VBE 4F03 refused` - this chain has no VBE linear framebuffer, which is why `screen_info` describes VGA text |
 | [`bootmenu-linux-run-47861236365-com1.txt`](bootmenu-linux-run-47861236365-com1.txt) | **CI**, `rig` run `47861236365`, job `bootmenu-linux` | `646c598` | 2026-12-07 | COM1 of the CI arm: SeaBIOS boots the release image, the menu enumerates the second disk (`LINPAY`), starts `harness/SelfTest.efi`, the loader calls `ExitBootServices`, and the **real 6.10.14 kernel** is entered at `0x10000000`.  It then printed **nothing** for 600 s: the arm is red on the kernel, not on the menu/loader |
 | [`bootmenu-linux-run-47861236365-com2.txt`](bootmenu-linux-run-47861236365-com2.txt) | same run/job | `646c598` | 2026-12-07 | COM2: the driver's `exit-summary why=ebs total=52` at that `ExitBootServices` and the `MODE CR3w` / `MODE EFER` lines showing the guest executing the kernel entry in VMX non-root - the ordering proof |
 | [`bootmenu-winpe-run-47867737029-com1.txt`](bootmenu-winpe-run-47867737029-com1.txt) | **CI**, `winpe` run `47867737029`, job `winpe` (boot-menu step) | `2f5001c` | 2026-12-07 | COM1: the release image's menu enumerates the WinPE disk as volume 2, lists `\EFI\BOOT\BOOTX64.EFI` and `\EFI\Microsoft\Boot\bootmgfw.efi`, and starts the **Windows Boot Manager** from the second disk; Windows prints `Loading files...`.  The WinPE console was not reached |
@@ -53,10 +55,16 @@ not media.
 
 ## What is not here
 
-* **A Linux screenshot.**  The CI guest kernel has no framebuffer console and
-  the loader fills no `boot_params.screen_info`; its console is `ttyS0`.  A
-  `BX_VGA_RGB` frame would be blank.  Linux evidence is the COM1 log, not an
-  image.  This is a configuration limit, not a boot failure.
+* **A Linux screenshot.**  The configuration half of that is fixed (the guest
+  kernel builds `CONFIG_FB`/`CONFIG_FB_VESA`/`CONFIG_FRAMEBUFFER_CONSOLE` and
+  the loader fills `boot_params.screen_info`); what is missing is a linear
+  framebuffer to paint on.  The loader's own `screen_info:` line says which
+  chain has one, and both CI chains report `VGA text 80x25 (no GOP linear
+  framebuffer)` - the boot-menu chain's VGA BIOS refuses the VBE query
+  (`[Gfx] VBE 4F03 refused`).  A `BX_VGA_RGB` frame there is blank, so none is
+  published.  The OVMF Linux arm's runner captures and converts the
+  framebuffer (`rig/vga.png` in its artifact) for a firmware that does have a
+  graphics console; that path is wired, not yet observed.
 * **A CI run ID for the local files above.**  They were produced before the
   push that added the jobs, to tune the assertions and to prove the chain
   locally; the CI run IDs for the same arms are recorded in `docs/CI.md` and in
