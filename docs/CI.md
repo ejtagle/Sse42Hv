@@ -20,10 +20,14 @@ The short version:
 **New in this round: the boot matrix.**  Two cells that had never been tested
 now have jobs: the **release-candidate boot image itself as the boot medium**
 with a Linux payload (`rig.yml` `bootmenu-image` + `bootmenu-linux`, per push)
-and with a WinPE payload (`winpe.yml` `bootmenu-winpe`, nightly).  Both are
-new and EXPERIMENTAL; their first runs' IDs are in the workflow history and
-the job annotations, and the matrix's "current status" column is the record.
-The rest of this page's numbers are from the runs named in each section.
+and with a WinPE payload (`winpe.yml` `bootmenu-winpe`, nightly).  First
+results: the image builds and the Linux cell's *ordering* half passed in run
+**47861236365** (the menu enumerated the second disk, started the loader, and
+the driver's `exit-summary why=ebs` proves the deferred VMLAUNCH fired inside
+its `ExitBootServices`); the **kernel** half is red - the real 6.10.14 kernel
+was entered but printed nothing and did not reach `/init`.  The WinPE cell was
+dispatched as run **47861373511**.  Both are EXPERIMENTAL; the matrix's
+"current status" column is the record.
 
 These are real runs on the hosted runners, not a design description.  The
 first green run was at **`5bb540c`** (PR #1, `ci/workflows`).  The branch was
@@ -166,9 +170,9 @@ loader's `ExitBootServices`?**
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
-| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`, not yet re-run).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
+| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
-| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: not yet run** (per push/PR, EXPERIMENTAL; this round added it).  `rig.yml` `bootmenu-linux`.  Boots the exact bytes `release.yml` would publish (`hw/release/mk_bootusb.py` output from the same driver prod profile + boot manager) as the BIOS boot disk, with `harness/SelfTest.efi` at `\EFI\BOOT\BOOTX64.EFI` on a second ATA disk.  Proves: SeaBIOS boots the image, the menu's own `Sse42HvDxe` load returns success, the menu **enumerates the second volume**, the 10 s timeout selects entry 1, `LoadImage`+`StartImage` really start the loader, the loader calls `ExitBootServices`, and the driver's `exit-summary why=ebs` (the only line the prod profile prints at the handoff) shows the VMX guest took that exit.  Then the **real 6.10.14 kernel must reach its initramfs `/init`** (`GUEST: DONE`) | **status: not yet run** (nightly, EXPERIMENTAL; this round added it).  `winpe.yml` `bootmenu-winpe`.  Same chain, payload = the WinPE media built in-job: the menu starts the Windows Boot Manager, which loads `boot.wim`; the Windows OS loader's own `ExitBootServices` is the only thing that can produce `exit-summary why=ebs` there.  Stage 4 (WinPE console) and the console PNG are budget-bound and only claimed when observed |
+| **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  | **status: running** (nightly/manual, EXPERIMENTAL; dispatched run **47861373511**, commit `646c598`).  `winpe.yml` `bootmenu-winpe`.  Same chain, payload = the WinPE media built in-job: the menu starts the Windows Boot Manager, which loads `boot.wim`; the Windows OS loader's own `ExitBootServices` is the only thing that can produce `exit-summary why=ebs` there.  Stage 4 (WinPE console) and the console PNG are budget-bound and only claimed when observed |
 
 **Why the second disk is on ATA, not USB.**  The release image's USB path is
 already the release gate's `usb-release`/`usb-payload` arms.  In the boot-menu
@@ -220,7 +224,7 @@ own budget defaults to 25 min).
 | COM2 capture (`com2_bootmenu.out`) | `bootmenu-linux-output` artifact | DUET's console echo and the driver's `exit-summary why=ebs` |
 | `RESULT_linux.json`, `bochsrc_linux.txt`, `bochs_linux.log` | `bootmenu-linux-output` artifact | the invocation, timings, stop reason and the image/loader/BIOS hashes |
 | console PNG (`bootmenu-console.png`) | `winpe-output` artifact | a real `BX_VGA_RGB` framebuffer capture of the **WinPE console**, converted with `tools/raw2png.py` |
-| small text logs + provenance | [`docs/logs/`](logs/README.md) | the local validation run that tuned the assertions, indexed for the wiki |
+| small text logs + provenance | [`docs/logs/`](logs/README.md) | the local validation run that tuned the assertions **and** the CI run 47861236365 COM1/COM2 extracts, indexed for the wiki |
 
 **There is no Linux PNG in this round, and the reason is configuration, not a
 boot.**  The CI guest kernel is built with no EFI, no framebuffer console and

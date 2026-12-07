@@ -1,0 +1,39 @@
+﻿# CI run 47861236365, COM2 of the same job (driver log + DUET console echo).
+# commit 646c598, 2026-12-07.
+#
+# The ordering proof: the prod driver prints its exit summary at the
+# ExitBootServices VM exit -
+#   [Sse42Hv] exit-summary why=ebs total=52 ...
+# - and the guest keeps executing (MODE CR3w at 0x1000004D, MODE EFER at
+# 0xFFFFFFFF90027C9E).  The deferred VMLAUNCH happened inside the *payload
+# loader*'s ExitBootServices, which the boot menu started; that half of the
+# arm passed.  The kernel then stopped producing output (see COM1).
+#
+# The prod profile is DEBUG_ERROR: the INFO banner and the KAT summary are not
+# on the wire, which is why the arm asserts the menu's own ACTIVE line.
+
+[Gfx] legacy BIOS present: IVT[0x10]=0xF000F065 IVT[0x08]=0xF000FEA5 base_mem=639 KiB
+[Gfx] INT 10h thunk ready at 0x89000 (IVT[0x10]=0xF000F065, stub 8900:0A30)
+[Gfx] INT 10h AH=0F returned AL=0x0 (thunk works)
+[Gfx] self-test PASS (mode validation, font, layout)
+[Sse42Hv] debug transport: serial (PcdSse42HvDebugTransport=0)
+[Sse42Hv] thunk nested protected mode: disabled (PcdSse42HvThunkNestedPm)
+[Sse42Hv] KAT EFER fallback (PG=0 mask, shadow retained): PASS (6/6)
+[Sse42Hv] FLIGHT dump cpu0 why=self-test(r8=0xff) #1000 reason=0 (oldest first; r8/r9 are the guest's values at that exit)
+[Sse42Hv] CPUID emulation failed (Device Error) at rip=0x1000 - injecting #UD with RIP unadvanced (the instruction did not retire)
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] MADT-REWRITE: OFF profile=xapic (firmware ACPI tables left in place; FADT APIC_PHYSICAL claim already applied)
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] VMX: pin MSR 0x48D=0x3F00000016 allowed0=0x16 allowed1=0x3F request=0x48 extint=optional (VM86-only arming) ptimer-allowed=no
+[Sse42Hv] VMX: pin-ctrls after mask=0x1E - preemption timer REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable
+[Sse42Hv] fetch cache: ENABLED - CR0/CR3/CR4 writes, INVLPG and EFER invalidate (INVLPG exiting accepted; CR3 load/store and CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)
+[Sse42Hv] VMX: TSC offsetting ARMED (proc=0x1601E37A, TSC_OFFSET=0x0) - guest WRMSR IA32_TSC is honoured through the offset
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] exit-summary why=ebs total=52 r10=36 r28=10 r31=6 cpu-exits 0=52 fetchcache=on hit=1 miss=1 flush=3
+[Sse42Hv] x2APIC capability: CPUID.1:ECX[21]=0, APIC_BASE[10]=0, MADT type-0 (xAPIC platform profile)
+[Sse42Hv] MODE CR3w cpu0 rip=0x1000004D csb=0x0 cr0=0x80010031 sh0=0x80010031 cr3=0x10DB2000 sh3=0x0 sp=0 efer=0x500 a=0x10DB2000 b=0x3FA7C000 c=0x0
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] VMX: GUEST_IA32_EFER VMCS field rejected on this VMCS (penryn-class VMX / Bochs core2) - guest EFER is carried by the MSR-load lists; further failures of this write are not logged
+[Sse42Hv] MODE EFER cpu0 rip=0xFFFFFFFF90027C9E csb=0x0 cr0=0x80010031 sh0=0x80010031 cr3=0x10DB2000 sh3=0x0 sp=0 efer=0xD01 a=0xD01 b=0x500 c=0xD01

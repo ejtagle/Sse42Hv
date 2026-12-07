@@ -1,0 +1,72 @@
+﻿# CI run 47861236365, job "boot-menu + Linux payload - EXPERIMENTAL, not required"
+# commit 646c598 (ci/boot-matrix merged to master), 2026-12-07
+#
+# COM1 of the release-candidate boot image booted as the BIOS boot disk with
+# the payload disk (harness/SelfTest.efi at \EFI\BOOT\BOOTX64.EFI) on the
+# secondary ATA channel.  This is the real CI build of both sides.
+#
+# Observed: SeaBIOS -> the boot manager -> Sse42HvDxe.efi ACTIVE (KAT passed)
+#   -> volume 2 (LINPAY) enumerated, entries=1, timeout selects entry 1
+#   -> LoadImage+StartImage of SelfTest.efi -> container hv=0 kernel=21899184
+#   -> the 5 s ReadyToBoot fallback -> ExitBootServices -> the kernel entry
+#
+# The kernel is the real Linux 6.10.14 vmlinux from the pinned tarball
+# (contains "Linux version" / startup_64 / x86_64_start_kernel).  It was
+# entered at its physical entry 0x10000000, but it printed NOTHING on COM1
+# in the probe's 600 s: the arm is red and the kernel boot is the open item.
+# The hypervisor/ordering half of the arm passed - see the COM2 extract.
+
+ConvertPages: failed to find range 3FEA0000 - 3FEA4FFF
+ConvertPages: failed to find range 3FEA5000 - 3FECFFFF
+ConvertPages: failed to find range 3FED0000 - 3FEFDFFF
+ConvertPages: failed to find range 3FEFE000 - 3FFFDFFF
+SSE42HV-BOOTMENU: begin
+SSE42HV-BOOTMENU: self image \EFI\BOOT\BOOTX64.EFI size=46208 (used to skip a second view of this volume)
+SSE42HV-BOOTMENU: driver image loaded - starting the entry point (KAT, VMXON, S3 policy)
+SSE42HV-BOOTMENU: driver entry point returned success
+SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed
+SSE42HV-BOOTMENU: cpus total=1 enabled=1
+SSE42HV-BOOTMENU: s3=refused acpi_rev=0
+SSE42HV-BOOTMENU: volume 0 label=SSE42HV hd0p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 1 label=SSE42HV hd1p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 2 label=LINPAY hd2p1 bytes=270532608
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 0
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 1
+SSE42HV-BOOTMENU: entry 1 volume=LINPAY hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=generic
+SSE42HV-BOOTMENU: entries=1
+SSE42HV-BOOTMENU: boot path=\EFI\BOOT\BOOTX64.EFI volume=LINPAY hd2p1
+Loading driver at 0x0003F5F1000 EntryPoint=0x0003F5F21D8 SelfTest.efi
+[SELFTEST] entry
+[SELFTEST] ELF entry translation: 0x0000000000000006/0x0000000000000006 vectors OK
+[SELFTEST] buffer -> 0x0000000020000000
+[SELFTEST] load status -> 0x0000000000000001  magic -> 0x000000005a5a5a5a  size -> 0x00000000014e311e
+[SELFTEST] container: hv=0x0000000000000000 kernel=0x00000000014e27b0 initrd=0x000000000000095e
+[SELFTEST] kernel boot scheduled at ReadyToBoot
+[SELFTEST] kernel boot fallback timer armed (5 s, no ReadyToBoot)
+[SELFTEST] done
+SSE42HV-BOOTMENU: boot returned status=Success (the loader did not take over)
+  Boot returned Success - the loader did not take over  D???    ?#0?    ??0?   SSE42HV-BOOTMENU: volume 0 label=SSE42HV hd0p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 1 label=SSE42HV hd1p1 bytes=268932096
+SSE42HV-BOOTMENU: volume 2 label=LINPAY hd2p1 bytes=270532608
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 0
+SSE42HV-BOOTMENU: skip self \EFI\BOOT\BOOTX64.EFI on volume 1
+SSE42HV-BOOTMENU: entry 1 volume=LINPAY hd2p1 path=\EFI\BOOT\BOOTX64.EFI what=generic
+[SELFTEST] kernel boot deferred to a timer callback
+[SELFTEST] timer fired - booting kernel
+[SELFTEST] ReadyToBoot: booting the injected kernel
+[SELFTEST] payload is an ELF64 vmlinux
+[SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005
+[SELFTEST] vmlinux: jump -> 0x0x0000000010000000 (e_entry=0x0x0000000010000000)
+ConvertPages: failed to find range 10000 - 10FFF
+ConvertPages: Incompatible memory types, the pages to allocate have been allocated
+[SELFTEST] vmlinux: low pages unavailable - boot_params at 0x000000003f8f7000 (64-bit entry, boot_params in %rsi)
+[SELFTEST] acpi rsdp -> 0x000000003f9f8000
+[SELFTEST] e820: 0x0000000000000023 entries from the EFI memory map
+SetUefiImageMemoryAttributes - 0x000000003F7F5000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7F0000 - 0x0000000000005000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7EF000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7EE000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7ED000 - 0x0000000000001000 (0x0000000000000008)
+SetUefiImageMemoryAttributes - 0x000000003F7EA000 - 0x0000000000003000 (0x0000000000000008)
+[SELFTEST] ExitBootServices done
+[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)
