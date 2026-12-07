@@ -140,6 +140,35 @@ Sse42HvGfxPackColor (
   );
 
 /**
+  Unpack one stored pixel back to 0x00RRGGBB.  The exact inverse of
+  Sse42HvGfxPackColor() for every format, so a blended pixel round-trips.
+**/
+UINT32
+Sse42HvGfxUnpackColor (
+  IN CONST SSE42HV_GFX_MODE  *Mode,
+  IN UINT32                  Pixel
+  );
+
+/**
+  Alpha-blend one pixel: result = Rgb * Alpha/255 + screen * (255-Alpha)/255.
+
+  Alpha 0 leaves the screen untouched, 255 writes Rgb.  Used by the boot
+  manager's antialiased proportional text (coverage is computed per pixel) and
+  by the JPEG logo.  The panic screen does not call it, so its behaviour is
+  unchanged; the pixel-format rules stay in this one file.
+
+  No-op outside the mode or for Alpha == 0.
+**/
+VOID
+Sse42HvGfxBlendPixel (
+  IN CONST SSE42HV_GFX_MODE  *Mode,
+  IN UINT32                  X,
+  IN UINT32                  Y,
+  IN UINT32                  Rgb,
+  IN UINT32                  Alpha
+  );
+
+/**
   Fill a rectangle clipped to the mode.  No-op for an invalid mode or an empty
   rectangle.
 **/

@@ -150,5 +150,23 @@ their own terms:
   (`gUsStdNarrowGlyphData`, Copyright (c) 2006 - 2008 Intel Corporation).  The
   generator keeps printable ASCII and crops the UEFI 8x19 glyph cell to rows
   2..17; the header carries the EDK II licence and the Intel copyright notice.
+* **picojpeg v1.1** -- **public domain** (Rich Geldreich
+  `<richgel99@gmail.com>`, as stated in `picojpeg.c`/`picojpeg.h` themselves;
+  source archive `picojpeg_v11_r2.7z`).  Committed unmodified in
+  `hw/fonts/picojpeg/` and decoded at boot for the boot manager's logo.  It is
+  not under this project's licences.
+* **The GfxPack toolchain** (`hw/fonts/gfxpack`, `gfxdecode`,
+  `gfxunpack-demo`, the generated blobs in `hw/fonts/data`, and
+  `tools/fonts/gfxpack.py`) is first-party work of the project author, under
+  `BSD-2-Clause-Patent`.  It does not emulate any processor feature, so the
+  disclosure condition of `LicenseRef-Sse42Hv-Disclosure-1.0` does not apply
+  to it - and, being BSD-2-Clause-Patent, it is reusable on its own terms.
+* **FreeType 2.9** -- *not vendored, not built by default*.  The optional
+  `ImportFreeType.cpp` importer was written against FreeType 2.9
+  (`freetype-2.9.zip`, sha256
+  `C59517F36B3A26FE04C7D33E2D4E780BC9487FB540DD10358C89F6123AD59692`);
+  if it is ever built, it is used under the **FreeType Project License**
+  (BSD-style, attribution required): Copyright (c) The FreeType Project
+  (www.freetype.org).  It is a development-time tool only, never shipped.
 * **Clover, ACPICA, NASM, Perl/Cygwin, the Linux and Windows test payloads** --
   their own licences; used as build inputs or test material.

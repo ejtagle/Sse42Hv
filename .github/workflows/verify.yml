@@ -188,3 +188,59 @@ jobs:
             echo "This job does **not** compile the driver, boot the emulator or exercise hardware."
             echo "See docs/CI.md."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # The GfxPack round trip.  Fast (seconds), no emulator, no EDK II: it builds
+  # the author's packer and the host reference decoder with the system gcc,
+  # re-packs the four supplied faces and requires the blobs to be
+  # byte-identical to the committed ones and every decoded glyph to be
+  # pixel-identical to the source font.  The decoder it links is the same
+  # source the boot menu links (hw/fonts/gfxdecode/gfxdecode.c), so a decoder
+  # regression fails here, before any firmware build.
+  # ---------------------------------------------------------------------------
+  tools:
+    name: gfxpack round trip (encoder -> committed blob -> firmware decoder)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          gcc --version | head -1
+          make --version | head -1
+          python3 --version
+
+      - name: The decoder is freestanding and warning-clean
+        run: |
+          set -euo pipefail
+          # The decoder is compiled into the boot menu; it must build with no
+          # firmware library and no libc, and with -Wall -Wextra, on gcc.
+          gcc -std=c99 -Wall -Wextra -Werror -ffreestanding -c \
+              -DGFX_HOST_BUILD -Ihw/fonts/gfxdecode -Ihw/fonts/gfxunpack-demo \
+              hw/fonts/gfxdecode/gfxdecode.c -o /tmp/gfxdecode.o
+          echo "gfxdecode.c: freestanding, -Wall -Wextra -Werror clean"
+
+      - name: Build the host tools (make)
+        run: make -C hw/fonts all
+
+      - name: Round trip: four fonts, blob-exact and pixel-exact
+        run: make -C hw/fonts roundtrip
+
+      - name: Summary - what this job just proved, and what it did not
+        if: always()
+        run: |
+          {
+            echo "### gfxpack round trip"
+            echo ""
+            echo "- gfxpack (the author's encoder) builds with gcc and no FreeType."
+            echo "- gfxdecode.c builds freestanding with -Wall -Wextra -Werror."
+            echo "- Re-packing each of the four supplied faces produces a blob byte-identical to the committed one."
+            echo "- Decoding it with the firmware's decoder reproduces every glyph (advance, box, origin, pixels) of the source font."
+            echo ""
+            echo "Not exercised: the colour and alpha containers (no C decoder in this tree, unused by the firmware),"
+            echo "the antialiased font container (rejected by design) and the FreeType importers (opt-in, see docs/fonts/README.md)."
+          } >> "$GITHUB_STEP_SUMMARY"

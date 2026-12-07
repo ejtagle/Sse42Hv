@@ -15,6 +15,26 @@ error and is superseded by `AUTHORS`.
 - **Arena.ai** --- model comparison and review.
 - **Gemini** (Google) --- continuous review and code suggestions.
 
+## Graphics and font tools
+
+The graphics/font toolchain under `hw/fonts/` -- the packer `gfxpack`
+(originally called `bmp_import`), its associated image classes, and the
+`monograph` and `tft` experiments it grew out of -- was written by **Eduardo
+Jose Tagle** for embedded systems before this project, from the source package
+`extra-src.zip`.  In this tree those tools, the freestanding C decoder
+(`gfxdecode`), the host reference decoder (`gfxunpack-demo`) and the generated
+font blobs are first-party work under `BSD-2-Clause-Patent`.
+
+The decompressor began as the Arduino example in that package (`monograph`);
+it was ported to freestanding C for this project.  The alpha-blending text
+renderer began as the approach in the package's `tft` graphics library.
+Provenance, the decision to absorb rather than publish those two Arduino
+projects, and the licence of every piece is recorded in
+`docs/fonts/README.md`.
+
+`hw/fonts/picojpeg/` is **not** the author's work: it is Rich Geldreich's
+picojpeg v1.1, public domain.
+
 ## Project assets
 
 The project logo under `docs/logo/` is an **AI-generated image (Google

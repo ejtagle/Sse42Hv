@@ -28,11 +28,37 @@
   Sse42HvBootGfx.c
   Sse42HvBootText.c
   #
-  # The project logo, generated from docs/logo/sse42hv-logo-dark.jpg by
-  # tools/mk_logo.py.  Committed as C, so the build has no image dependency.
+  # The project logo, as a 256x256 JPEG generated from
+  # docs/logo/sse42hv-logo-dark.jpg by tools/mk_logo.py.  Committed as C, so
+  # the build has no image dependency; decoded at boot by picojpeg.
   #
-  Sse42HvLogo.c
-  Sse42HvLogo.h
+  Sse42HvLogoJpeg.c
+  Sse42HvLogoJpeg.h
+  #
+  # The GfxPack decoder (hw/fonts/gfxdecode): the SAME source the host
+  # reference decoder hw/fonts/gfxunpack-demo links, which is what makes the
+  # round-trip test a proof about the firmware's own code.
+  #
+  gfxdecode.c
+  gfxdecode.h
+  #
+  # The four committed GfxPack faces (hw/fonts/data).  Proprietary packer,
+  # BSD-2-Clause-Patent output; see docs/fonts/README.md.
+  #
+  Sse42HvFontIso6x10.c
+  Sse42HvFontIso6x10.h
+  Sse42HvFontIso6x10Prop.c
+  Sse42HvFontIso6x10Prop.h
+  Sse42HvFontMarlin6x9.c
+  Sse42HvFontMarlin6x9.h
+  Sse42HvFontMarlin6x9Prop.c
+  Sse42HvFontMarlin6x9Prop.h
+  #
+  # picojpeg v1.1 (public domain, Rich Geldreich) - the JPEG decoder for the
+  # logo.  Third-party, unmodified, licence in hw/fonts/picojpeg.
+  #
+  picojpeg.c
+  picojpeg.h
   #
   # Shared with the DXE driver's graphics panic screen: the blitter/font and the
   # GOP/VBE mode discovery.  build-bootmenu.ps1 copies these from the repository
@@ -85,3 +111,14 @@
   gEfiFileInfoGuid                                ## CONSUMES (own image size)
   gEfiAcpiTableGuid                               ## CONSUMES (RSDP, ACPI 1.0)
   gEfiAcpi20TableGuid                             ## CONSUMES (RSDP, ACPI 2.0+)
+
+[BuildOptions]
+  #
+  # picojpeg v1.1 (third-party, public domain) is not warning-clean under this
+  # project's -Wall -Werror: it has four set-but-unused locals in its SOS parser
+  # and four pointer updates whose sequencing clang flags.  Both are benign in
+  # the decoder paths used here, and the file is kept byte-identical to
+  # upstream, so the two warnings are silenced for THIS application only (the
+  # driver's profile keeps them enabled).
+  #
+  GCC:*_*_*_CC_FLAGS = -Wno-unused-but-set-variable -Wno-unsequenced -Wno-unused-function

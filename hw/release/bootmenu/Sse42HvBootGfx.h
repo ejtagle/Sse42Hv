@@ -1,10 +1,18 @@
 /** @file
-  Graphical splash and support page for the Sse42Hv boot manager.
+  Graphics mode, proportional antialiased text and the JPEG logo for the
+  Sse42Hv boot manager.
 
   Uses the primitives shared with the driver's graphics panic screen
   (Sse42HvGfxDraw.c) and the same GOP/VBE discovery (Sse42HvGfxVideo.c).  The
   text content and wrapping live in Sse42HvBootText.c so the 80x25 fallback in
   Sse42HvBootMenu.c shows the same words.
+
+  Type: the two committed GfxPack proportional faces (hw/fonts/data) are
+  decoded by hw/fonts/gfxdecode - the same decoder the host round-trip test
+  links - and rendered with area-coverage antialiasing: each destination pixel
+  takes 16 sub-samples of the scaled glyph and the coverage becomes the alpha
+  of a blended pixel.  That is what lets a 6x9 face render legibly at 1.5x on
+  800x600 and at 3.4x as a title, instead of the old integer-only 8x16 blits.
 
   Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
   SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
@@ -15,10 +23,25 @@
 #define SSE42HV_BOOT_GFX_H_
 
 #include <Uefi.h>
+
 #include "Sse42HvBootText.h"
 
+//
+// The faces the graphics mode can draw.  Both are proportional; the Marlin
+// face is one pixel shorter and is used for titles/headings.
+//
+#define SSE42HV_BOOT_FACE_TITLE  0u   ///< Marlin 6x9 proportional
+#define SSE42HV_BOOT_FACE_BODY   1u   ///< ISO 6x10 proportional
+#define SSE42HV_BOOT_FACE_COUNT  2u
+
+//
+// Scales are 16.16 fixed point: 0x00020000 is 2.0.  Integer scales are not
+// required - the antialiasing is what makes fractional scales usable.
+//
+#define SSE42HV_BOOT_SCALE_ONE   0x00010000u
+
 /**
-  Enter a graphics mode usable for the splash/support page.
+  Enter a graphics mode usable for the one-screen menu.
 
   First tries the mode that is already current (GOP under OVMF, or a VBE
   graphics mode a previous stage left up), then - only with a legacy BIOS - asks
@@ -34,7 +57,7 @@ Sse42HvBootGfxBegin (
 /**
   Leave the graphics mode entered by Sse42HvBootGfxBegin(): restore the mode
   that was current before it, or VGA text mode 3 when the previous mode was
-  text.  A no-op if Begin failed.  The caller repaints the menu afterwards.
+  text.  A no-op if Begin failed.  Also releases the decoded logo.
 **/
 VOID
 Sse42HvBootGfxEnd (
@@ -42,8 +65,16 @@ Sse42HvBootGfxEnd (
   );
 
 /**
+  TRUE while a graphics mode is active and the faces are parsed.
+**/
+BOOLEAN
+Sse42HvBootGfxActive (
+  VOID
+  );
+
+/**
   A one-line description of the active mode for the COM1 marker stream, e.g.
-  "1024x768x32 vbe=0x14b scale=2".  Empty when no mode is active.
+  "1024x768x32 vbe=0x144 base=0xE0000000".  Empty when no mode is active.
 **/
 CONST CHAR8 *
 Sse42HvBootGfxModeName (
@@ -51,17 +82,125 @@ Sse42HvBootGfxModeName (
   );
 
 /**
-  Paint the full-screen identity splash: project name at 5x, the one-line
-  description at 2x, version/build, copyright, Ko-fi URL, and a large
-  procedurally drawn heart below the text.  No effect without an active mode.
+  Pixel geometry of the active mode (0 when no mode is active).
 **/
-VOID
-Sse42HvBootGfxDrawSplash (
+UINT32
+Sse42HvBootGfxWidth (
+  VOID
+  );
+
+UINT32
+Sse42HvBootGfxHeight (
   VOID
   );
 
 /**
-  Number of text columns the support page uses at the active mode and 2x font.
+  Decode-time self-test of the committed font blobs.
+
+  Decodes every glyph of all four committed faces, hashes them with the
+  decoder's own hash and compares against the constants the host reference
+  decoder printed (hw/fonts/gfxunpack-demo).  Fails closed: the caller must
+  refuse to start anything when this returns FALSE.  Independent of the
+  graphics mode - it can run before a mode exists.
+**/
+BOOLEAN
+Sse42HvBootGfxFontKat (
+  VOID
+  );
+
+/**
+  Height in pixels of one line of Face at Scale16, and the distance from the
+  top of the cell to the baseline.
+**/
+UINT32
+Sse42HvBootGfxLineHeight (
+  IN UINTN   Face,
+  IN UINT32  Scale16
+  );
+
+UINT32
+Sse42HvBootGfxAscent (
+  IN UINTN   Face,
+  IN UINT32  Scale16
+  );
+
+/**
+  Width in pixels of Text in Face at Scale16 (0 for a NULL/empty string).
+**/
+UINT32
+Sse42HvBootGfxTextWidth (
+  IN UINTN        Face,
+  IN UINT32       Scale16,
+  IN CONST CHAR8  *Text
+  );
+
+/**
+  Draw Text with its top-left at (X, Y).  Returns the advance width.
+
+  Characters the face does not contain are skipped (a blank advance), and the
+  integer size of a glyph is never assumed: every pixel's coverage is sampled.
+**/
+UINT32
+Sse42HvBootGfxDrawText (
+  IN UINTN        Face,
+  IN UINT32       Scale16,
+  IN UINT32       X,
+  IN UINT32       Y,
+  IN CONST CHAR8  *Text,
+  IN UINT32       Rgb
+  );
+
+/**
+  Draw Text centred on the active mode's width, starting at Y.
+**/
+VOID
+Sse42HvBootGfxDrawTextCentered (
+  IN UINTN        Face,
+  IN UINT32       Scale16,
+  IN UINT32       Y,
+  IN CONST CHAR8  *Text,
+  IN UINT32       Rgb
+  );
+
+/**
+  Fill a rectangle and clear the whole screen, in 0x00RRGGBB.
+**/
+VOID
+Sse42HvBootGfxFill (
+  IN UINT32  X,
+  IN UINT32  Y,
+  IN UINT32  Width,
+  IN UINT32  Height,
+  IN UINT32  Rgb
+  );
+
+VOID
+Sse42HvBootGfxClear (
+  IN UINT32  Rgb
+  );
+
+/**
+  TRUE when the logo JPEG was decoded and is available for drawing.
+**/
+BOOLEAN
+Sse42HvBootGfxLogoReady (
+  VOID
+  );
+
+/**
+  Draw the logo at (X, Y) scaled to Size x Size pixels (nearest neighbour from
+  the 256x256 decoded image).  No-op when the JPEG could not be decoded, so a
+  logo problem costs the logo, never the menu.
+**/
+VOID
+Sse42HvBootGfxDrawLogo (
+  IN UINT32  X,
+  IN UINT32  Y,
+  IN UINT32  Size
+  );
+
+/**
+  Number of text columns the support page uses at the active mode and body size.
 **/
 UINTN
 Sse42HvBootGfxSupportColumns (
@@ -85,13 +224,31 @@ Sse42HvBootGfxSupportPages (
   );
 
 /**
-  Paint one page of the support panel: title at 3x, body at 2x, page footer.
+  Paint one page of the support panel (proportional antialiased text).
 **/
 VOID
 Sse42HvBootGfxDrawSupport (
   IN CONST SSE42HV_BOOT_TEXT  *Text,
   IN UINTN                    Page,
   IN UINTN                    Pages
+  );
+
+/**
+  Make the finished framebuffer visible to the test-only capture hook.  A
+  no-op in a shipped build (-DSSE42HV_BOOTMENU_SCREENSHOT is not defined).
+**/
+VOID
+Sse42HvBootGfxPresent (
+  VOID
+  );
+
+/**
+  Which faces the last Sse42HvBootGfxFontKat() found bad, as a bit mask
+  (bit 0 ISO fixed, 1 ISO proportional, 2 Marlin fixed, 3 Marlin proportional).
+**/
+UINT32
+Sse42HvBootGfxFontKatFailures (
+  VOID
   );
 
 #endif // SSE42HV_BOOT_GFX_H_
