@@ -770,7 +770,14 @@ ASM_PFX(VmxHostGpHandler):
     movl   %r10d, %r10d
     cmpq   $64, %r10                 # SSE42HV_MAX_VCPU
     jae    .Lgp_recover_read_nostore
-    movb   $1, ASM_PFX(mMsrReadGpFault)(%r10)
+    #
+    # PIE-safe addressing: an indexed absolute displacement is an
+    # R_X86_64_32S relocation, which the ELF/PIE link rejects.  Form the base
+    # with a RIP-relative LEA in RAX (dead here: the recovery path zeroes it
+    # for the return value) and index off that.
+    #
+    leaq   ASM_PFX(mMsrReadGpFault)(%rip), %rax
+    movb   $1, (%rax,%r10)
 .Lgp_recover_read_nostore:
     addq   $2, %rax
     movq   %rax, 8(%rsp)          # write back advanced RIP
@@ -800,7 +807,9 @@ ASM_PFX(VmxHostGpHandler):
     movl   %r8d, %r8d              # zero-extend the UINT32 CPU index
     cmpq   $64, %r8                 # SSE42HV_MAX_VCPU
     jae    .Lgp_recover_write_nostore
-    movb   $1, ASM_PFX(mMsrWriteGpFault)(%r8)
+    # Same PIE-safe form as the read path; RAX is zeroed below.
+    leaq   ASM_PFX(mMsrWriteGpFault)(%rip), %rax
+    movb   $1, (%rax,%r8)
 .Lgp_recover_write_nostore:
     addq   $2, %rax
     movq   %rax, 8(%rsp)          # write back advanced RIP
