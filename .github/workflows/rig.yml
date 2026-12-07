@@ -416,6 +416,15 @@ jobs:
               echo "::error title=OVMF $variant BUILD FAILED::$msg"
               exit 1
             fi
+            # The Linux arms are useless if their loader is not actually in
+            # the firmware volume.  The build log lists every module EDK II
+            # built; make its absence a hard, named failure.
+            if [ "$variant" != "launcher" ] && \
+               ! grep -q 'SelfTest' "out/ci-rig/build_ovmf_rig_$variant.log"; then
+              echo "::error title=OVMF $variant: SELF-TEST LOADER NOT BUILT::SelfTest is absent from the EDK II build log"
+              tail -40 "out/ci-rig/build_ovmf_rig_$variant.log" || true
+              exit 1
+            fi
           done
           test -f out/ci-rig/OVMF-ci-launcher.fd
           test -f out/ci-rig/OVMF-ci-linux.fd
@@ -480,7 +489,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log')) {
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log','rig/bochs.stdout.txt','rig/bochs.stderr.txt')) {
             if (Test-Path $name) {
               $content = [System.IO.File]::ReadAllText($name)
               $last = ((($content -split "`n") | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
@@ -522,6 +531,8 @@ jobs:
             reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500 || true)"
             if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
+          e9="$(grep -aE 'SelfTest|Sse42Hv|CiLauncher|Loading driver|ASSERT|DXE|Boot Manager' rig/bochs.stdout.txt rig/bochs.stderr.txt rig/bochs.log 2>/dev/null | tail -12 | tr '\n' ' ' | cut -c1-1900 || true)"
+          if [ -n "$e9" ]; then echo "::notice title=E9 DEBUG::$e9"; fi
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
@@ -588,7 +599,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log')) {
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log','rig/bochs.stdout.txt','rig/bochs.stderr.txt')) {
             if (Test-Path $name) {
               $content = [System.IO.File]::ReadAllText($name)
               $last = ((($content -split "`n") | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
@@ -630,6 +641,8 @@ jobs:
             reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500 || true)"
             if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
+          e9="$(grep -aE 'SelfTest|Sse42Hv|CiLauncher|Loading driver|ASSERT|DXE|Boot Manager' rig/bochs.stdout.txt rig/bochs.stderr.txt rig/bochs.log 2>/dev/null | tail -12 | tr '\n' ' ' | cut -c1-1900 || true)"
+          if [ -n "$e9" ]; then echo "::notice title=E9 DEBUG::$e9"; fi
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
@@ -693,7 +706,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log')) {
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log','rig/bochs.stdout.txt','rig/bochs.stderr.txt')) {
             if (Test-Path $name) {
               $content = [System.IO.File]::ReadAllText($name)
               $last = ((($content -split "`n") | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
@@ -735,6 +748,8 @@ jobs:
             reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500 || true)"
             if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
+          e9="$(grep -aE 'SelfTest|Sse42Hv|CiLauncher|Loading driver|ASSERT|DXE|Boot Manager' rig/bochs.stdout.txt rig/bochs.stderr.txt rig/bochs.log 2>/dev/null | tail -12 | tr '\n' ' ' | cut -c1-1900 || true)"
+          if [ -n "$e9" ]; then echo "::notice title=E9 DEBUG::$e9"; fi
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
@@ -801,7 +816,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log')) {
+          foreach ($name in @('rig/com1.out','rig/com2.out','rig/bochs.log','rig/vga.txt','rig/run-rig.log','rig/bochs.stdout.txt','rig/bochs.stderr.txt')) {
             if (Test-Path $name) {
               $content = [System.IO.File]::ReadAllText($name)
               $last = ((($content -split "`n") | Select-Object -Last 6) -join " | ") -replace "[`r`t`0]", " "
@@ -843,6 +858,8 @@ jobs:
             reason="$(grep -E 'launch gate: (firmware CPU|final MADT)' rig/com2.out | tr '\n' ' ' | cut -c1-1500 || true)"
             if [ -n "$reason" ]; then echo "::notice title=GATE REASON::$reason"; fi
           fi
+          e9="$(grep -aE 'SelfTest|Sse42Hv|CiLauncher|Loading driver|ASSERT|DXE|Boot Manager' rig/bochs.stdout.txt rig/bochs.stderr.txt rig/bochs.log 2>/dev/null | tail -12 | tr '\n' ' ' | cut -c1-1900 || true)"
+          if [ -n "$e9" ]; then echo "::notice title=E9 DEBUG::$e9"; fi
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
