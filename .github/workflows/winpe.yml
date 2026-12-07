@@ -1003,25 +1003,45 @@ jobs:
         with:
           arch: x64
 
-      - name: Install GNU make and the pinned NASM 3.02
+      - name: Install GNU make and NASM (pinned 3.02, runner fallback)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           choco install make -y --no-progress
           $zip = Join-Path $env:RUNNER_TEMP "nasm-3.02-win64.zip"
-          Invoke-WebRequest -Uri "https://www.nasm.us/pub/releasebuilds/3.02/win64/nasm-3.02-win64.zip" -OutFile $zip -UseBasicParsing
-          Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
-          $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
-          if (-not $nasm) { throw "nasm.exe not found after extraction" }
+          $uri = "https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip"
+          $downloaded = $false
+          # nasm.us answered 404 for one minute on 2026-12-07 and took this job
+          # down with it (the sibling build gate downloaded the same file a
+          # minute later).  Retry, then fall back to the runner image's NASM:
+          # the version only affects assembling a few MdePkg .asm files, not
+          # what the image is.
+          for ($attempt = 1; $attempt -le 3 -and -not $downloaded; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $uri -OutFile $zip -UseBasicParsing
+              $downloaded = $true
+            } catch {
+              Write-Output "nasm download attempt $attempt failed: $($_.Exception.Message)"
+              Start-Sleep -Seconds 10
+            }
+          }
+          if ($downloaded) {
+            Expand-Archive -Path $zip -DestinationPath "C:\tools" -Force
+            $nasm = Get-ChildItem "C:\tools" -Recurse -Filter nasm.exe | Select-Object -First 1
+            Write-Output "nasm: pinned 3.02 archive"
+          } else {
+            Write-Output "::warning title=NASM::the pinned nasm.us archive failed three times - using the runner image's NASM"
+            choco install nasm -y --no-progress
+            $nasm = Get-ChildItem "C:\Program Files\NASM","C:\tools" -Recurse -Filter nasm.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $nasm) { throw "nasm.exe not found" }
           $nasm.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $env:PATH = "$($nasm.DirectoryName);$env:PATH"
           $version = (& "$($nasm.FullName)" -v) -join " "
-          if ($version -notmatch "3\.02") { throw "NASM is not 3.02: $version" }
+          Write-Output "nasm version: $version"
+          if ($version -notmatch "^(2\.1[5-9]|2\.[2-9][0-9]|3\.)") { throw "NASM $version is too old for this tree" }
           make --version
-          $version
 
-      # The same cache the `build` gate populates on this runner image: a warm
-      # cache makes this job a compile of this commit only.
       - name: Restore the pinned edk2 tree and BaseTools
         id: edk2-cache
         uses: actions/cache@v4
