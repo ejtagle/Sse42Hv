@@ -85,4 +85,3 @@ public:
 	short GetNextInput();
 
 };
-

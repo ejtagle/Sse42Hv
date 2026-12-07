@@ -5,17 +5,17 @@
 #include <string.h>
 
 // Predictors in Image Coding
-// This is a short one.I'm talking about heuristics for predicting the 
+// This is a short one.I'm talking about heuristics for predicting the
 // value of a pixel based on its neighbours, for the purposes of generating
 // residuals with less entropy than the input pixels, and which are thus more
-// compressible. 
+// compressible.
 //
-// I'm going to define the predictors in terms of pixels called N, W and NW, 
+// I'm going to define the predictors in terms of pixels called N, W and NW,
 // being the pixels lying to the north, west and northwest of the target,
 // respectively. I'll call the predicted value P.
 //
 // PNG defines five predictors :
-// 
+//
 // None: P = 0
 // Sub, aka West : P = W
 // Up, aka North : P = N

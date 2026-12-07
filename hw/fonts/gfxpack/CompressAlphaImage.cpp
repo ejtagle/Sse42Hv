@@ -152,7 +152,7 @@ static void DecodeRow(DecodeCtx* ctx, int width, uint8_t* NR, int pred)
 #endif
 }
 
-// Decodes an already encoded image 
+// Decodes an already encoded image
 static void DecodeImage(void* px, int maxPaletteEntries = 256)
 {
 	// Get a pointer to the image stream
@@ -207,7 +207,7 @@ static void DecodeImage(void* px, int maxPaletteEntries = 256)
 	uint8_t NA[320] = { 0 };
 
 	// Decode the alpha component
-	// Get the predictor used 
+	// Get the predictor used
 	const int pred = RLGR_Decode(&ctxA) + 3;
 
 	// Go row by row
@@ -308,7 +308,7 @@ ByteStream Compress(const AlphaImage& img, const Rect& rc, const Point& off,int 
 	int PUA[7] = { 0 };
 #endif
 
-	// Different predictors 
+	// Different predictors
 	// 0-sub
 	// 1-up
 	// 2-average

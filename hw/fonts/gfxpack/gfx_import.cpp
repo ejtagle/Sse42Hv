@@ -1,4 +1,4 @@
-// This program takes a monochrome bitmap or font and compresses it 
+// This program takes a monochrome bitmap or font and compresses it
 // into the format expected by the monograph printing primitives
 
 #include <stdio.h>

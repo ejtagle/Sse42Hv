@@ -159,7 +159,7 @@ ByteStream importFNT(PixelScanOrder order, const char* fntfile, bool asProportio
 			uint8_t fontData[256]; // More than enough for normal fonts
 			fread(fontData, 1, dataLen, f);
 
-			// Data is scanned by 8bit columns, from top to bottom 
+			// Data is scanned by 8bit columns, from top to bottom
 
 			// Create a bitmap for the glyph
 			MonoImage bmp(charWidth, fde.dfPixHeight);

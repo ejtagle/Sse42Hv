@@ -507,8 +507,7 @@ SOURCE_TEMPLATE = """\
 CONST UINT8  {symbol}[SSE42HV_FONT_{id_upper}_BYTES] = {{
 {bytes}
 }};
-
-"""
+"""  # no trailing blank line: verify.yml's whitespace gate flags one at EOF
 
 
 def wrap_bytes(data):

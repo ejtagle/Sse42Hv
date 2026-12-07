@@ -162,7 +162,7 @@ void ColorImage::load(const char* bmpfile)
 		 bitFields.blueMask != 0x000000FF || bitFields.alphaMask != 0xFF000000)) {
 		// We have a 32bit BMP, but color components are not where we expect them to be. Reorder them
 
-		// Get shift count		
+		// Get shift count
 		int m, redShift = 0;
 		for (m = bitFields.redMask, redShift = 0; m && !(m & 0xFF); redShift += 8, m >>= 8);
 
@@ -192,7 +192,7 @@ void ColorImage::load(const char* bmpfile)
 		};
 	}
 
-	// Now cleanup the color channels. 
+	// Now cleanup the color channels.
 	int totalPixels = _sizeX * _sizeY;
 	uint32_t* p = _data;
 	while (totalPixels--) {
@@ -376,7 +376,7 @@ void ColorImage::truncateTo16Bpp()
 				pPix[4 * x + 3] = aAfter;
 			}
 #endif
-		
+
 		}
 		pPix += strideIn;
 	}

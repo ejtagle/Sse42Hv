@@ -42,5 +42,5 @@ public:
 		_data[(_sizeY - 1 - y) * _strideX + x] = value;
 	}
 
-	
+
 };

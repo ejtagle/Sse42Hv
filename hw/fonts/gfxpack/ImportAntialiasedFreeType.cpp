@@ -160,7 +160,7 @@ ByteStream importAntialiasedFreeType(const char* fntfile, bool asProportional, P
 		//Point fntOff(0, fontAscender - slot->bitmap_top);
 		Point fntOff(bmpLeft, fontAscender - slot->bitmap_top);
 
-		// We should also take advance into account... 
+		// We should also take advance into account...
 		//slot->advance.x;
 
 		if (fntOff.getX() < 0 || fntOff.getX() > 63 ||
@@ -248,4 +248,3 @@ ByteStream importAntialiasedFreeType(const char* fntfile, bool asProportional, P
 
 	return hdr;
 }
-

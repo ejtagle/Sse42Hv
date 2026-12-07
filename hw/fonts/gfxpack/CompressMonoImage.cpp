@@ -388,7 +388,7 @@ static ByteStream CompressTemplate(const MonoImage& img, const Rect& rc, const P
 						}
 						verbatimCount--;
 
-						// Dump verbatim mode 
+						// Dump verbatim mode
 						int off2 = 0;
 						int todo = verbatimCount;
 						while (todo) {

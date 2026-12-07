@@ -149,7 +149,7 @@ ByteStream importFreeType(PixelScanOrder order, const char* fntfile, bool asProp
 			fntOffsets[fntOffsetsCount++] = fntStream.len();
 		}
 
-		// Get the clipping area 
+		// Get the clipping area
 		auto rc = getPixelArea(bmp);
 
 		// Get the left margin of the bitmap.
@@ -160,7 +160,7 @@ ByteStream importFreeType(PixelScanOrder order, const char* fntfile, bool asProp
 		//Point fntOff(0, fontAscender - slot->bitmap_top);
 		Point fntOff(bmpLeft, fontAscender - slot->bitmap_top);
 
-		// We should also take advance into account... 
+		// We should also take advance into account...
 		//slot->advance.x;
 
 		if (fntOff.getX() < 0 || fntOff.getX() > 63 ||
@@ -249,4 +249,3 @@ ByteStream importFreeType(PixelScanOrder order, const char* fntfile, bool asProp
 
 	return hdr;
 }
-

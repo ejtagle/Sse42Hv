@@ -15,8 +15,8 @@
 #define DQ_GR   (4)    // decrease in kp after zero symbol in GR mode
 
 
-// 
-// Converts the input value to (2 * abs(input) - sign(input)), 
+//
+// Converts the input value to (2 * abs(input) - sign(input)),
 // where sign(input) = (input < 0 ? 1 : 0) and returns it
 //
 static unsigned int Get2MagSign(
@@ -37,7 +37,7 @@ static unsigned int Get2MagSign(
 	return (input << 1) ^ (input >> (sizeof(int) * 8 - 1));
 }
 
-// 
+//
 // Converts from (2 * magnitude - sign) to integer
 //
 static int GetIntFrom2MagSign(unsigned int twoMs)
@@ -140,7 +140,7 @@ static void RLGR_Encode(EncodeCtx* ctx, OutBitstream* out, InStream* in)
 				printf("[0]");
 #endif
 				numZeros -= runmax;
-				ctx->k = UpdateParam(&ctx->kp, UP_GR); // update kp, k 
+				ctx->k = UpdateParam(&ctx->kp, UP_GR); // update kp, k
 				runmax = 1 << ctx->k;
 			}
 
@@ -198,7 +198,7 @@ struct DecodeCtx {
 
 	uint32_t bitShifter;
 	int avBits; // Count of available bits
-	uint8_t* streamPtr; // 
+	uint8_t* streamPtr; //
 };
 
 static unsigned int GetBits(DecodeCtx* ctx, int count)
@@ -407,7 +407,7 @@ static int RLGR_Decode(DecodeCtx* ctx)
 #endif
 			ctx->ZeroCount += run;
 
-			// get nonzero value, starting with sign bit and 
+			// get nonzero value, starting with sign bit and
 			// then GRCode for magnitude - 1
 			const int sign = GetBits(ctx, 1);
 #ifdef _DEBUG_SYMS

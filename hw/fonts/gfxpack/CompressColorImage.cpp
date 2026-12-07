@@ -4,9 +4,9 @@
 
 // Compress an already loaded color image.
 //  Images are always 32bit truecolor with alpha channel
-//  
+//
 // We use a fixed predictor, but selected per row, then encode deltas using and adative RLE-Rice-Golomb coding
-// 
+//
 
 
 #include <limits.h>
@@ -23,7 +23,7 @@ static void DecodeRow(DecodeCtx* ctx, int width, uint8_t* NR, uint8_t* lastPred)
 {
 	uint8_t W = 0;
 
-	// Get the predictor used 
+	// Get the predictor used
 	*lastPred += RLGR_Decode(ctx);
 
 	// Now, for each column, decompress the delta value
@@ -170,7 +170,7 @@ static void DecodeRow(DecodeCtx* ctx, int width, uint8_t* NR, uint8_t* lastPred)
 // W : W[-1] = N
 // NW: NW[-1] = N
 
-// Decodes an already encoded image 
+// Decodes an already encoded image
 static void DecodeImage(void* px)
 {
 	// Get a pointer to the image stream
@@ -278,7 +278,7 @@ void CompressColorBitmap(const ColorImage& img, const char* outfile, const char*
 	uint8_t lastPredR = 0, lastPredG = 0, lastPredB = 0, lastPredA = 0;
 	for (int y = 0; y < img.height(); y++) {
 
-		// Different predictors 
+		// Different predictors
 		// 0-sub
 		// 1-up
 		// 2-average
