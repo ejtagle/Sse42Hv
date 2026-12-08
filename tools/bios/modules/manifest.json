@@ -1,0 +1,95 @@
+{
+  "rom": "P5G41T-M-LX-ASUS-1101.ROM",
+  "rom_size": 1048576,
+  "rom_sha256": "371F4F4917EB40B3D761F2CABB306F8F7C570934596967A6EB4C93AE8DE97403",
+  "modules": [
+    {
+      "file": "00_asus_header.bin",
+      "rom_offset": "0x000000",
+      "size": 192,
+      "size_hex": "0xC0",
+      "sha256": "8111BFD148C22A536466E5F985D24BEA",
+      "note": "ASUS/AMI ROM header: \"ASUSTEK\", dword 0x0001067A (Penryn CPUID) at +0x3C and +0x84, BCD date 0x09282010 at +0x38 / 0x20100928 at +0x74"
+    },
+    {
+      "file": "01_capsule.raw",
+      "rom_offset": "0x0000C0",
+      "size": 517777,
+      "size_hex": "0x7E691",
+      "sha256": "F5931E558D7160956C85E7A6004F9A72",
+      "note": "High-entropy container (H=7.818 first 128K, H=7.995 rest). NOT decompressed. Presumed to hold the compressed AMIBIOS8 module set (setup, POST, ACPI, ...)."
+    },
+    {
+      "file": "02_blob_B8000.bin",
+      "rom_offset": "0x0B8000",
+      "size": 32768,
+      "size_hex": "0x8000",
+      "sha256": "A9140ECC23A7FF8199804829F6F3577E",
+      "note": "32 KiB high-entropy blob appended to the 0xB0000 bank (H=7.9483). Not decompressed."
+    },
+    {
+      "file": "03_cpu16_module.bin",
+      "rom_offset": "0x0B0000",
+      "size": 32768,
+      "size_hex": "0x8000",
+      "sha256": "617B95ECAB43472EC3137F2353C743F4",
+      "note": "16-bit real/unreal-mode module: header at +0, entry at +0x60, PM far-thunk +0x82..+0x88, E9 rel16 service table at +0x100 (44 entries). Contains the complete early CPU MSR init (MTRR, APIC_BASE, MISC_ENABLE, PERFMON, thermal). No MSR 0x3A."
+    },
+    {
+      "file": "04_blob_C0000.bin",
+      "rom_offset": "0x0C0000",
+      "size": 4096,
+      "size_hex": "0x1000",
+      "sha256": "74CA1E245E6BD78236EA4CFCB0F90DE7",
+      "note": "4 KiB high-entropy blob before the PE module. Not decompressed."
+    },
+    {
+      "file": "05_pe_module.bin",
+      "rom_offset": "0x0C1000",
+      "size": 35072,
+      "size_hex": "0x8900",
+      "sha256": "43C9CA96B627E8DCA2B1E7196B1D0A04",
+      "note": "PE32 module. MZ, e_lfanew=0xB8 -> PE at +0xB8; Machine 0x014C, 2 sections, ImageBase 0, SizeOfImage 0x8900, .text RVA 0x200/0x6AE0, .data RVA 0x6CE0/0x1C20. Followed by 0x2000 bytes of 0xFF."
+    },
+    {
+      "file": "06_oem_id_block.bin",
+      "rom_offset": "0x0CB900",
+      "size": 18175,
+      "size_hex": "0x46FF",
+      "sha256": "4F9968DCAD4594ECC8586C3E603D0EFF",
+      "note": "AMI/OEM identification block: \"$ASUSAMI$\", \"P5G41T-M-LX\", \"1101\", \"06/08/2012-10:18:22\", \"Eaglelake\", \"ASUS\", \"rombuild420\" at 0xCC0D0..; \"AMIBIOSC\" at 0xCFFEA"
+    },
+    {
+      "file": "07_amiebblk_module.bin",
+      "rom_offset": "0x0E0000",
+      "size": 35116,
+      "size_hex": "0x892C",
+      "sha256": "2F22EC86237979B519E132FC475174A8",
+      "note": "\"AMIEBBLK\" name[8] + 0x2C-byte AMI header, then a BYTE-IDENTICAL copy of 05_pe_module.bin (0x8900 bytes) at 0xE002C. Ends exactly at 0xE892C; 0xFF follows."
+    },
+    {
+      "file": "08_bootblock_F.bin",
+      "rom_offset": "0x0F0000",
+      "size": 65536,
+      "size_hex": "0x10000",
+      "sha256": "17C8DBBC7C5427BAD4AFEDEE5F475D3E",
+      "note": "Boot block (64 KiB): ROM-ID \"P5G41TM ROM\" at +0x40, service jump table at +0x70 (49 E9 rel16 entries), \"AMIBIOSC\" at +0x39C, AMIBIOSC scanner at +0x3B4, 16-bit code, compressed blob 0xF7000..0xFBFFF, \"$IIS$BTS\"/\"A1527000\" at +0xFFD6"
+    },
+    {
+      "file": "09_blob_F7000.bin",
+      "rom_offset": "0x0F7000",
+      "size": 20480,
+      "size_hex": "0x5000",
+      "sha256": "23CD00C13A987680623B958DA54578B6",
+      "note": "20 KiB high-entropy blob inside the boot block (H=7.9910). Not decompressed."
+    },
+    {
+      "file": "10_reset_tail.bin",
+      "rom_offset": "0x0FF000",
+      "size": 4096,
+      "size_hex": "0x1000",
+      "sha256": "D9C79436042EC457780C32BEAA4D1591",
+      "note": "Reset vector at +0xFF0: EA AA FF 00 F0  (jmp F000:FFAA); date \"06/08/12\" at +0xFF5; bytes 00 FC 00; far-jump thunk E9 C3 00 at 0xFFFAA"
+    }
+  ]
+}
