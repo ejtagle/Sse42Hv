@@ -441,7 +441,10 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 3) Probe: the released bytes, as a USB stick AND as an ATA disk, through
-  #    SeaBIOS.  This job is a hard dependency of `publish`.
+  #    SeaBIOS.  This job is a hard dependency of `publish`.  Every arm boots a
+  #    copy of the downloaded image: booting writes DUET's NV store back into
+  #    the FAT volume, and the released file must stay byte-identical to what
+  #    the probe confirmed (see the copy step below).
   # ---------------------------------------------------------------------------
   probe:
     name: probe the exact bytes in Bochs/SeaBIOS - USB mass storage and ATA
@@ -616,6 +619,25 @@ jobs:
           echo "bytes=$bytes" >> "$GITHUB_OUTPUT"
           echo "image sha256=$sha256 bytes=$bytes"
 
+      # Bochs opens a flat disk image read-write, and DUET writes its NV
+      # variables (\EFIVAR.BIN) back into the FAT volume while it boots.  After
+      # the arms ran, the image in the uploaded artifact of run 47986416833
+      # hashed 6a3af264... while its own .sha256 said 91f4f35d...: 2,213 bytes
+      # inside the partition, all in 0x184052..0x1858C8, had been rewritten by
+      # the boot.  The bytes that are released must be the bytes the probe
+      # confirmed, not the bytes the probe left behind - and the publish step's
+      # `sha256sum -c` must be able to hold, so every arm boots a COPY and
+      # `art/` stays pristine.
+      - name: Boot copies, so probing cannot rewrite the released image
+        run: |
+          set -euo pipefail
+          mkdir -p boot
+          cp art/Sse42Hv_BootUSB.img boot/Sse42Hv_BootUSB.img
+          cp art/Sse42Hv_BootUSB_probe.img boot/Sse42Hv_BootUSB_probe.img
+          cmp art/Sse42Hv_BootUSB.img boot/Sse42Hv_BootUSB.img
+          cmp art/Sse42Hv_BootUSB_probe.img boot/Sse42Hv_BootUSB_probe.img
+          echo "the probe boots byte-identical copies; art/ stays the released image"
+
       # Arm 1: the released bytes as a USB mass-storage device on OHCI, which
       # is the transport the target board uses.  This is the release gate.
       - name: "PROBE (USB, gate): released bytes boot to the menu"
@@ -625,7 +647,7 @@ jobs:
             --bochs "$PWD/bochs-bin/bochs" \
             --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
-            --image art/Sse42Hv_BootUSB.img --mode usb --usb-hc ohci \
+            --image boot/Sse42Hv_BootUSB.img --mode usb --usb-hc ohci \
             --seconds 240 --out-dir probe --tag usb-release \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
@@ -645,7 +667,7 @@ jobs:
             --bochs "$PWD/bochs-bin/bochs" \
             --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
-            --image art/Sse42Hv_BootUSB_probe.img --mode usb --usb-hc ohci \
+            --image boot/Sse42Hv_BootUSB_probe.img --mode usb --usb-hc ohci \
             --seconds 240 --out-dir probe --tag usb-payload \
             --stop-marker 'SSE42HV-PROBE-PAYLOAD: (halting|HYPERVISOR GUEST NOT)' \
             --require 'SSE42HV-BOOTMENU: begin' \
@@ -669,7 +691,7 @@ jobs:
             --bochs "$PWD/bochs-bin/bochs" \
             --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
-            --image art/Sse42Hv_BootUSB.img --mode ata \
+            --image boot/Sse42Hv_BootUSB.img --mode ata \
             --seconds 240 --out-dir probe --tag ata-release \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
@@ -721,6 +743,9 @@ jobs:
               exit 1
             }
           done
+          # The probe booted copies; this check is what makes "the probed bytes
+          # are the published bytes" true and keeps it true: if an arm ever
+          # rewrote art/ again, this is the red line, before the upload.
           ( cd release-artifact && sha256sum -c Sse42Hv_BootUSB.img.sha256 )
           ls -l release-artifact
 

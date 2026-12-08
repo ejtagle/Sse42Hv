@@ -165,6 +165,18 @@ artifact download had succeeded).  The publish step still accepts either a
 flat payload or one nested under `art/`, so an artifact from either layout is
 published or refused explicitly - never silently skipped.
 
+The same step had a second, independent failure waiting behind the first: the
+probe used to boot `art/Sse42Hv_BootUSB.img` in place, and Bochs opens a flat
+image read-write while DUET writes its NV variables (`\EFIVAR.BIN`) back into
+the FAT volume during boot.  On the artifact of run 47986416833 the image that
+had been confirmed as `91f4f35d...` hashed `6a3af264...` after the three arms:
+2,213 bytes rewritten inside the partition (`0x184052..0x1858C8`).  A
+`sha256sum -c` on that artifact can never pass, and the bytes a naive upload
+would have attached would not have been the bytes the probe validated.  Every
+arm now boots a byte-identical copy under `boot/`, so `art/` stays pristine;
+the staging step re-runs `sha256sum -c` after the arms as the guard that this
+cannot regress.
+
 Before it touches the release, `publish`
 
 * asserts all five files exist **and are non-empty** (a publish that uploads

@@ -1003,7 +1003,17 @@ artifact root to the least common ancestor of its entries - the workspace root
 `test -f Sse42Hv_BootUSB.img` exited 1.  Measured on run **47986416833**
 (commit `6adead6`): the job died six seconds in, after the artifact had
 downloaded successfully, having produced no error of its own beyond
-`Process completed with exit code 1`.  `publish` now
+`Process completed with exit code 1`.  The same step had a second, independent
+failure waiting behind the first: the probe used to boot the downloaded image
+in place, and Bochs opens a flat image read-write while DUET writes its NV
+variables (`\EFIVAR.BIN`) back into the FAT volume during boot.  On the
+artifact of run 47986416833 the image that had been confirmed as `91f4f35d...`
+hashed `6a3af264...` after the three arms - 2,213 bytes rewritten inside the
+partition (`0x184052..0x1858C8`) - so `sha256sum -c` could never pass, and the
+bytes a naive upload attached would not have been the bytes the probe
+validated.  Each arm now boots a byte-identical copy under `boot/`; `art/`
+stays pristine and the staging step re-runs `sha256sum -c` after the arms, so
+a future regression is a red run, not a bad release.  `publish` now
 
 * finds the payload in the flat layout **or** under `art/`, and prints the
   file list if neither holds the image, so a different upload layout can
