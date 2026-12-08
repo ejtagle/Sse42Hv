@@ -35,21 +35,43 @@ Microsoft payload: both are framebuffer dumps, and nothing in them can be turned
 back into the media they were booted from (`docs/CI.md`, "The licence
 boundary").
 
-**There is no Linux guest screenshot, and the reason is a capture defect, not a
-guest one.**  Since 2026-12-08 the CI 2-CPU Linux arm boots the real kernel to
-`/init` on a real framebuffer console: the kernel logs `fb0: VESA VGA frame
+**There is no Linux guest screenshot, and the reason is now measured.**  The
+guest side works: since 2026-12-08 the CI 2-CPU Linux arm boots the real kernel
+to `/init` on a real framebuffer console - the kernel logs `fb0: VESA VGA frame
 buffer device` and `Console: switching to colour frame buffer device 160x50`
-(`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`).  The host-side capture,
-however, returns nothing: `BX_VGA_RGB` (Bochs patch `0003`) reads the VBE linear
-framebuffer with `DEV_MEM_READ_PHYSICAL()`, and this Bochs build answers `0xFF`
-for the whole frame.  Measured twice on 2026-12-08 - at the PCI BAR the loader
-publishes (`0x80000000`, run tag `pcivga2`) and at Bochs' own legacy VBE base
-(`0xE0000000`, run tag `pcivga3`) - `vga.rgb` was 4,096,000 bytes of `0xFF`,
-100 % one byte.  The CI capture step therefore detects a flat frame and
-publishes **no PNG** rather than a white one, and no screenshot is claimed for
-the Linux guest.  Fixing it is a Bochs change (read the VBE memory through a
-path that honours the VGA device's MMIO); it is not a kernel or hypervisor
-defect.
+(`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`) - so the screen exists.
+
+The **host-side capture hook** used to return `0xFF` for the whole frame, and
+that was Bochs patch `0003` reading a **stale address**: `BX_VGA_RGB` read the
+VBE linear framebuffer with `DEV_MEM_READ_PHYSICAL()`, which walks the
+memory-handler chain and answers `0xFF` when nothing decodes the address.  On
+this arm the guest moves the address: at tick 85,422,258,804 Linux re-assigns the
+VGA's PCI BAR, and `bochs.log` (rig run **48081617616**) records
+`Memory access handlers unregistered: 0x80000000 - 0x80ffffff`, then
+`Register memory access handlers: 0xc0000000 - 0xc0ffffff` /
+`BAR #0: mem base address = 0xc0000000`.  The geometry carried the base the
+loader published before the move (`0x80000000`), so the read answered `0xFF` for
+all 4,096,000 bytes - at that base and, in a PCI configuration, at Bochs'
+legacy `0xE0000000` as well (nothing decodes it there).
+
+**Bochs patch `0008` fixes the hook** (`hw/bochs/README.md` section 3): it reads
+through the adapter's own `mem_read()`, asks the adapter for its live LFB window
+(`get_lfb_base()`), follows the window when the geometry's base is stale
+(`BX_VGA_RGB: 0x80000000 is not served by the VGA adapter ... read the adapter's
+live window 0xc0000000-0xc0ffffff instead`), and **fails by name** on a flat
+frame (`capture FAILED (FLAT-FRAME)`, no file written) rather than publishing a
+plausible-looking picture of nothing.  Measured on the run's own firmware and
+guest container: the frame after the move is no longer `0xFF` (4,096,000 bytes,
+**106 distinct byte values**).
+
+That frame is **not** the Linux console, though: it is the firmware's TianoCore
+splash, and it never changes (a checksum over the frame changes once, early, and
+never again), so the kernel's `fbcon` output is not reaching the emulated
+adapter after the BAR re-assignment.  The capture step therefore publishes the
+frame only as "the adapter's framebuffer", never as "the guest's console", and no
+Linux-guest screenshot is claimed.  The remaining defect is guest-side (the
+kernel's framebuffer writes stop landing in the device), not in the hook, and it
+needs its own arm.
 
 ---
 
@@ -386,13 +408,21 @@ boot manager copy its finished framebuffer to physical `0x20000000`, and
 captured page is the one with the PAYLOAD row.)  **The shipped build does not
 contain the copy or the hold.**
 
-Why not `BX_VGA_RGB` this time: the committed previous round's frames were LFB
-reads, but on this rig at this revision the hook returns `0xFF` for the whole
-3 MiB after the menu paints (measured: the dump file is 3,145,728 bytes of
-`0xFF`, and the 1024x768 mode line still reports `base=0xE0000000`).  The
-RAM-copy path reads the pixels the menu actually drew and does not depend on
-the LFB being mappable by the hook.  The copy is a plain `CopyMem` of the
-framebuffer; nothing is retouched.
+Why the RAM copy this time: the committed previous round's frames were LFB
+reads, but the hook of that build returned `0xFF` for the whole 3 MiB after the
+menu paints (measured: the dump file was 3,145,728 bytes of `0xFF`, and the
+1024x768 mode line reported `base=0xE0000000`).  The RAM-copy path reads the
+pixels the menu actually drew and does not depend on the LFB being mappable by
+the hook.  The copy is a plain `CopyMem` of the framebuffer; nothing is
+retouched.
+
+Since Bochs patch `0008` the LFB hook works on this rig too, and it was verified
+against this camera: the 1024x768 page captured through `BX_VGA_RGB` /
+`BX_VGA_GEOM` at `0xE0000000` is **byte-identical** to the camera frame
+(SHA256 `2D4F01909050A0333720117726C8BB3DB40281CDA3E2B26B4854E5DDDF0D1D04`) -
+37,905 distinct RGB colours, page-background mean luminance 0.3 against 66.3 in
+the title band (max 255).  The camera build is kept for the committed frames
+because it is the build they were made with, not because the hook needs it.
 
 | | |
 |---|---|
@@ -514,9 +544,10 @@ The gates and the rig commands are in [`docs/CI.md`](../CI.md): the three
 per-push workflows (`verify`, `build`, `rig`), the manual/nightly `winpe` arm,
 the local OVMF build (`prepare-ovmf.ps1`), the Bochs build and the debugger
 channel smoke test, and `assert-rig.ps1`.  The framebuffer captures need the
-patched Bochs: either `BX_VGA_RGB` / `BX_VGA_GEOM` (a live LFB read) or, as
-this round used, the test-only RAM-copy build plus `BX_MEMDUMP`; both
-convert with `tools/raw2png.py`.
+patched Bochs: `BX_VGA_RGB` / `BX_VGA_GEOM` reads the live LFB through the
+adapter (Bochs patch `0008`, which follows the adapter's window if the guest
+moved it and refuses to write a flat frame), or the test-only RAM-copy build
+plus `BX_MEMDUMP`; both convert with `tools/raw2png.py`.
 
 The one capture that does not exist is a **real board**: no board is attached to
 any runner, the board has never been recorded running the driver to a booted OS,

@@ -10,3 +10,4 @@
 0005-vmx-vmcs-instrumentation.patch
 0006-core2-duo-merom-t7700-model.patch
 0007-usb-backing-image-swap.patch
+0008-vga-lfb-capture-through-the-adapter.patch

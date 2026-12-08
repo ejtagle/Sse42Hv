@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the seven patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the eight patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 7 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 8 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -143,7 +143,7 @@ jobs:
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 7 || { echo "expected 7 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 8 || { echo "expected 8 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 7 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 8 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -1042,35 +1042,34 @@ jobs:
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
-      - name: Convert the framebuffer capture, or name why there is none
+      - name: Convert the framebuffer capture, and assert it is not a flat frame
         if: always()
         run: |
           set -uo pipefail
-          # Measured, twice, in this session and recorded in
-          # docs/screenshots/README.md: Bochs patch 0003's BX_VGA_RGB hook reads
-          # the guest's VBE linear framebuffer through
-          # DEV_MEM_READ_PHYSICAL(), and this Bochs build answers 0xFF for the
-          # whole 4,096,000-byte frame - at the PCI BAR the loader publishes
-          # (0x80000000) and at Bochs' own legacy base (0xE0000000).  The
-          # framebuffer console itself works (the kernel's own log says
-          # "fb0: VESA VGA frame buffer device" / "Console: switching to colour
-          # frame buffer device"), so what is missing is the *host-side capture
-          # hook*, not the guest's screen.  Publishing a white PNG as "the
-          # guest's screen" would be a lie, so this step publishes nothing in
-          # that case and says so; it must not fail the arm, whose claim is
-          # carried by the serial evidence.
+          # Bochs patch 0008 makes BX_VGA_RGB read the frame through the VGA
+          # adapter's own mem_read() and its *live* LFB window (get_lfb_base())
+          # instead of a generic physical read of the base the geometry names.
+          # Measured before that patch (rig run 48081617616, 2026-12-08): the
+          # Linux guest re-assigns the VGA's PCI BAR from 0x80000000 to
+          # 0xC0000000 while it enumerates the bus, so the geometry's base was
+          # decoded by nothing and the whole 4,096,000-byte frame read 0xFF.
+          # A flat frame is now a *failure* with a name in bochs.log
+          # ("capture FAILED (FLAT-FRAME)"), not a white PNG and not a warning:
+          # with the hook fixed, a flat capture means the arm has no screen and
+          # its evidence must not be reported as one.
+          fail() {
+            echo "::error title=$1::$2"
+            exit 1
+          }
           if [ ! -s rig/vga.rgb ]; then
-            echo "::warning title=NO FRAMEBUFFER CAPTURE::rig/vga.rgb is missing"
-            exit 0
+            fail "NO FRAMEBUFFER CAPTURE" "rig/vga.rgb is missing; BX_VGA_RGB (Bochs patch 0008) writes it every second, so a missing frame means the hook did not run or refused to publish a flat frame (see the FLAT-FRAME line in rig/bochs.log)"
           fi
           if [ ! -s rig/vga-geom.txt ]; then
-            echo "::warning title=NO CAPTURE GEOMETRY::rig/vga-geom.txt is missing"
-            exit 0
+            fail "NO CAPTURE GEOMETRY" "rig/vga-geom.txt is missing"
           fi
           geom="$(sed -n 's/^vga-geom=\([0-9][0-9]*\)x\([0-9][0-9]*\)x\([0-9][0-9]*\),0x[0-9A-Fa-f][0-9A-Fa-f]*$/\1 \2 \3/p' rig/vga-geom.txt)"
           if [ -z "$geom" ]; then
-            echo "::warning title=BAD CAPTURE GEOMETRY::$(cat rig/vga-geom.txt)"
-            exit 0
+            fail "BAD CAPTURE GEOMETRY" "$(cat rig/vga-geom.txt)"
           fi
           set -- $geom
           if python3 - "$1" "$2" "$3" <<'PY'
@@ -1081,17 +1080,18 @@ jobs:
           pct = 100.0 * top[1] / max(1, len(data))
           print("vga.rgb: %d bytes; dominant byte 0x%02x covers %.2f%%" % (len(data), top[0], pct))
           # A screen with a console on it is nowhere near uniform.  >99% one
-          # byte means the hook read an address nothing answers for.
-          sys.exit(0 if pct > 99.0 else 1)
+          # byte means the hook read an address nothing answers for, and patch
+          # 0008 makes that case write no file at all.
+          sys.exit(1 if pct > 99.0 else 0)
           PY
           then
-            echo "::warning title=CAPTURE HOOK BROKEN::BX_VGA_RGB returned a flat frame (no screen content). Bochs patch 0003 reads the VBE LFB through DEV_MEM_READ_PHYSICAL and this build answers 0xFF; the framebuffer console itself is up (fb0 + fbcon in com1.out). No PNG is published for this run."
+            python3 tools/raw2png.py rig/vga.rgb rig/vga.png "$1" "$2" "$3"
+            ls -l rig/vga.rgb rig/vga.png
+            echo "::notice title=FRAMEBUFFER CAPTURE::$(stat -c%s rig/vga.png) B PNG at $1x$2x$3"
+          else
             rm -f rig/vga.png
-            exit 0
+            fail "FLAT FRAME" "BX_VGA_RGB returned a frame that is one byte value everywhere (see the dominant-byte line above and the FLAT-FRAME line in rig/bochs.log). No PNG is published: a flat frame is not a screen."
           fi
-          python3 tools/raw2png.py rig/vga.rgb rig/vga.png "$1" "$2" "$3"
-          ls -l rig/vga.rgb rig/vga.png
-          echo "::notice title=FRAMEBUFFER CAPTURE::$(stat -c%s rig/vga.png) B PNG at $1x$2x$3"
 
       - name: Upload the serial captures and Bochs log
         if: always()

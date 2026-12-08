@@ -174,7 +174,7 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 
 | job | time | result |
 |---|---|---|
-| `build Bochs 3.1 + 7 patches` | 15 s (warm cache) | baseline + seven patches applied, `configure && make`, POSIX channel smoke test passes |
+| `build Bochs 3.1 + 8 patches` | 15 s (warm cache) | baseline + eight patches applied, `configure && make`, POSIX channel smoke test passes |
 | `build rig OVMF` | 2 min 15 s | OVMF built from the pinned edk2 with `Sse42HvDxe` and the CI launcher in `[FV.DXEFV]` |
 | `boot in Bochs and assert` | 49 s | headless boot, assertion PASS |
 
@@ -250,7 +250,7 @@ boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 6-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the seven patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the eight patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -356,7 +356,7 @@ remains the COM1/COM2 text.
 1. **Bochs patches.** A fresh `git init` + `fetch --depth 1` of
    `github.com/bochs-emu/Bochs` at commit
    `8012eb41ac32fbab381307a0f2debe75a59902d9`; `sha256sum -c` on the patch
-   files; the seven patches from `hw/bochs/patches/series` are applied with
+   files; the eight patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
    result must touch exactly twenty-one existing files and add three, as `hw/bochs/README.md` section 2 documents (twenty-four files, 1986/7).
@@ -561,7 +561,7 @@ is `continue-on-error` and named EXPERIMENTAL until it has passed once; see
 Each required job is cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
-   seven patches, then `./configure && make` with the POSIX equivalent of the
+   eight patches, then `./configure && make` with the POSIX equivalent of the
    committed `hw/bochs/config.h` (cpu level 6, x86-64, VMX=2, SMP, internal
    debugger, no readline, monitor/mwait, PCI, CL-GD54xx, nogui, and the
    **UHCI/OHCI/EHCI USB controller models**).  The remaining switches match the
@@ -1072,18 +1072,44 @@ the `bootmenu-pcivga` arm uses); the loader then logs
 `screen_info: VESA LFB 1280x800x32 lfb=0x80000000 pitch=5120 (GOP)` and the
 kernel brings up `fb0: VESA VGA frame buffer device` + fbcon at 160x50.
 
-The **screenshot is still not published**, and this is a harness defect, not a
-guest one: Bochs patch `0003`'s `BX_VGA_RGB` hook reads the linear framebuffer
-with `DEV_MEM_READ_PHYSICAL()`, and this Bochs build answers `0xFF` for the whole
-frame.  Measured twice in this session - at the PCI BAR the loader publishes
-(`0x80000000`) and at Bochs' own legacy VBE base (`0xE0000000`) - `vga.rgb` was
-4,096,000 bytes of `0xFF` in both runs, i.e. 100 % one byte.  The capture step
-detects a flat frame, publishes no PNG and emits a `CAPTURE HOOK BROKEN`
-annotation, so a green arm never implies a screenshot.  Fixing it means teaching
-`BX_VGA_RGB` to read the VBE memory through a path that honours the VGA's MMIO
-(a Bochs change, not a kernel or hypervisor one); until then the framebuffer
-console is proven by the kernel's own `fb0`/fbcon lines and nothing is claimed
-about pixels.
+**The capture hook is fixed; the Linux console is still not on the screen.**  The
+`0xFF` frame had a measured cause, and it was not a raw RAM read.  Bochs patch
+`0003`'s `BX_VGA_RGB` read the frame with `DEV_MEM_READ_PHYSICAL()`, which *does*
+walk the memory-handler chain (`BX_MEM_C::readPhysicalPage()`); it answers `0xFF`
+through that chain's "bogus memory" branch when **nothing decodes the address**.
+On this arm the guest moves the address: at tick 85,422,258,804 Linux re-assigns
+the VGA's PCI BAR and the run's `bochs.log` records it in two adjacent lines -
+`Memory access handlers unregistered: 0x80000000 - 0x80ffffff` then
+`Register memory access handlers: 0xc0000000 - 0xc0ffffff` /
+`BAR #0: mem base address = 0xc0000000`.  The geometry `BX_VGA_GEOM` carries the
+base the *loader* published (`0x80000000`, from `boot_params.screen_info`), so
+from that tick on the frame read an address the adapter no longer serves and the
+whole 4,096,000 bytes were `0xFF`.  The adapter had moved its window; the hook
+was reading a stale address, which is why the same `0xFF` came back at the old
+BAR and at Bochs' legacy base `0xE0000000` (never decoded in this PCI
+configuration).
+
+Patch **0008** fixes the hook: it asks the adapter where its window is
+(`get_lfb_base()`/`get_lfb_size()`), reads through
+`bx_devices.pluginVgaDevice->mem_read()` - the entry the emulated CPU uses for
+that range - follows the window when the geometry's base is stale (logged
+`BX_VGA_RGB: 0x80000000 is not served by the VGA adapter ... read the adapter's
+live window 0xc0000000-0xc0ffffff instead`), and **fails by name** on a flat
+frame (`capture FAILED (FLAT-FRAME)`, no file written) instead of publishing
+garbage.  Measured locally on the run's own firmware and guest container: the
+frame after the move is no longer `0xFF` - 4,096,000 bytes with **106 distinct
+byte values** - so the hook works.
+
+What that frame *contains* is a different, guest-side fact, and it is **not** the
+Linux console: the captured pixels are the firmware's TianoCore splash, and the
+frame content does not change after the first capture (a checksum over the frame
+changes once, at tick 52,000,000,000, and never again).  The kernel's `fbcon`
+output is therefore **not reaching the emulated adapter** in this configuration,
+so the arm still publishes no Linux console screenshot and the `fb0`/fbcon lines
+remain the only claim about the guest's screen.  The capture step is now a real
+assertion (missing or flat frame = job failure) rather than a warning, and the
+new open item is named: the guest's framebuffer writes do not land in the device
+after the BAR is re-assigned, which needs its own arm.
 
 **What the arm now asserts** (`assert-rig.ps1`, mode `linux-2cpu`): the loader's
 container line, `hdr.type_of_loader=0xff`, the initrd image/size, the vmlinux
@@ -1094,8 +1120,12 @@ line, `Run /init as init process`, `GUEST: entry build=`, `GUEST: kver=`,
 `Kernel panic`, `VFS: Cannot open root device`, `GUEST: SMP-FAIL`, the
 crash/triple-fault/VM-entry-failure/launch-refusal markers and a flat capture
 geometry.  It also cross-checks the mode the loader published against the
-geometry `BX_VGA_GEOM` read, so a firmware that moves the BAR is a named failure
-rather than a plausible-looking PNG of some other memory.
+geometry `BX_VGA_GEOM` read, so a firmware that publishes one base and sets
+another is a named failure rather than a plausible-looking PNG of some other
+memory.  (A **guest** that moves the BAR *after* the loader published - which is
+exactly what Linux does here - is handled by patch `0008`, which reads the
+adapter's live window and logs the substitution; the geometry check still passes
+because the geometry is what the loader published.)
 
 **Guest markers vs. the kernel's printk (a flake the first gating run found).**
 The guest init writes to `/dev/console`, which is the same `ttyS0` the kernel

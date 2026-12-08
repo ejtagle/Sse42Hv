@@ -78,20 +78,25 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-24 files changed, 1986 insertions(+), 7 deletions(-)
+27 files changed, 2130 insertions(+), 7 deletions(-)
 ```
 
-That is 21 existing files plus 3 new ones.  The first five patches account for
+That is 24 existing files plus 3 new ones.  The first five patches account for
 10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
 normalisation described below); patch 0006 (the Merom model) accounts for
 7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
 for the remaining 7 files and 419 insertions (it edits ten files, but three of
 them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
-already in the table above).
+already in the table above); patch 0008 (the framebuffer capture) adds the
+remaining 3 files and 144 insertions, plus another 113 lines in
+`iodev/keyboard.cc`.
 
 | file | +/- | what it carries |
 |---|---|---|
-| `iodev/keyboard.cc` | +674 | remote control block: VGA text/RGB dump, key injection, memory dump, `BX_LOADFILE`, guest log ring, guest I/O ports, 20 ms tick |
+| `iodev/keyboard.cc` | +787 | remote control block: VGA text/RGB dump, key injection, memory dump, `BX_LOADFILE`, guest log ring, guest I/O ports, 20 ms tick, the device-side framebuffer read with its flat-frame self-check |
+| `iodev/iodev.h` | +10 | the VGA stub's `get_lfb_base()`/`get_lfb_size()`: where the adapter *currently* serves its linear framebuffer |
+| `iodev/display/vga.h` | +2 | the same two accessors on `bx_vga_c` |
+| `iodev/display/vga.cc` | +19 | their implementation: `vbe.base_address` (kept in step with the PCI BAR) and the adapter's memory size |
 | `bx_debug/dbg_main.cc` | +175/-2 | remote debugger console over a Win32 named pipe |
 | `cpu/init.cc` | +27 | CPU reset resumes at the ACPI firmware waking vector |
 | `iodev/fw_cfg.cc` | +10 | `etc/system-states` item so OVMF builds with S3 enabled |
@@ -108,7 +113,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
-for all seven patches is the 1986/7 above.
+ for all eight patches is the 2130/7 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -149,6 +154,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 5 | `0005-vmx-vmcs-instrumentation.patch` | `cpu/vmx.cc` | VMCS-access read instrumentation |
 | 6 | `0006-core2-duo-merom-t7700-model.patch` | `cpu/cpudb/intel/core2_duo_merom_t7700.{cc,h,txt}` (new), `cpudb.h`, `cpu/cpudb/Makefile.in`, both `vs2019*` CPUDB projects | a 65 nm Core 2 model with no SSE4.1/SSE4.2/POPCNT/XSAVE, for the Merom arm |
 | 7 | `0007-usb-backing-image-swap.patch` | `iodev/usb/usb_common.{cc,h}`, `iodev/usb/usb_msd.{cc,h}`, `iodev/usb/usb_{ohci,uhci,ehci}.cc`, `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` | the `usbswap` debugger command and the `BX_DBG_BREAK` file trigger it is driven with |
+| 8 | `0008-vga-lfb-capture-through-the-adapter.patch` | `iodev/keyboard.cc`, `iodev/iodev.h`, `iodev/display/vga.{h,cc}` | `BX_VGA_RGB` reads the frame through the adapter's own `mem_read()` and its live LFB window, and a flat frame fails by name |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -156,6 +162,9 @@ matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
 independent of each other too - they touch disjoint files - so their
 relative order is a naming decision, not a dependency.  The model is
 0006 because a CPU definition is the smaller, more reusable half.
+Patch 0008 depends on 0003: it replaces the body of the `BX_VGA_RGB`
+capture that 0003 installs, and it is numbered last because it is a fix to
+a facility the earlier patches already provide.
 
 ### 0001 - remote debugger console over a named pipe or Unix socket
 
@@ -417,6 +426,59 @@ the run ids and the exact captures.
 > path.  This is a test-harness capability, not a claim that the product is
 > hot-plug capable.
 
+### 0008 - the framebuffer capture reads the adapter, not a stale address
+
+`BX_VGA_RGB` used `DEV_MEM_READ_PHYSICAL()`, a **generic physical read**.  That
+call does consult the memory-handler table - it is not a raw RAM copy - but the
+table is keyed by *address*, and a guest may move the address: Linux re-assigns
+the VGA's PCI BAR while it enumerates the bus (measured: tick
+85,422,258,804 in `rig` run 48081617616's `bochs.log`, `Memory access handlers
+unregistered: 0x80000000 - 0x80ffffff` immediately followed by
+`Register memory access handlers: 0xc0000000 - 0xc0ffffff` /
+`BAR #0: mem base address = 0xc0000000`).  The loader's
+`boot_params.screen_info`, and therefore `BX_VGA_GEOM`, still names the old base
+`0x80000000`, which nothing decodes any more: a generic physical read answers
+`0xFF` for the whole frame - the "bogus memory" value `BX_MEM_C::readPhysicalPage()`
+returns for an address no handler covers.  The adapter had moved its window; no
+pixels were lost by the hook.
+
+The capture now asks the adapter itself:
+
+* `bx_vga_c::get_lfb_base()` / `get_lfb_size()` (new, declared on the stub in
+  `iodev/iodev.h` and implemented in `iodev/display/vga.{h,cc}`) report the
+  window the adapter currently serves - `vbe.base_address`, which
+  `pci_bar_change_notify()` keeps in step with the BAR - and report `0` when the
+  adapter is not in a VBE graphics mode, so "no window" is distinguishable from
+  "window at zero".
+* the frame is read through `bx_devices.pluginVgaDevice->mem_read()`, the entry
+  the emulated CPU uses for that physical range, instead of a generic physical
+  read.
+* when the geometry's base answers a flat frame and the adapter has a window
+  somewhere else, that window is read instead and the substitution is logged:
+  `BX_VGA_RGB: 0x80000000 is not served by the VGA adapter (the geometry's LFB
+  base); read the adapter's live window 0xc0000000-0xc0ffffff instead`.
+* a flat frame is a **named failure**: `BX_VGA_RGB: capture FAILED
+  (FLAT-FRAME) - all <N> bytes read 0x<XX> at 0x<addr>; the VGA adapter reports
+  its LFB window as ...`, and no frame file is written (one left by an earlier
+  capture is removed), so a regression cannot publish a plausible-looking
+  picture of nothing.
+
+The command surface is unchanged: the same `BX_VGA_RGB` / `BX_VGA_GEOM`
+variables and the same raw frame layout.  A geometry base that points at guest
+RAM - the boot menu's test-only camera at `0x20000000`,
+`docs/screenshots/README.md` section 3 - still works: the substitution only
+happens when the requested address is flat *and* the adapter has a different
+window.
+
+**Measured.**  The 1024x768 boot menu captured through this path in a local
+Windows build of baseline + all eight patches is **byte-identical** (SHA256
+`2D4F01909050A0333720117726C8BB3DB40281CDA3E2B26B4854E5DDDF0D1D04`) to the same
+page captured through the test-only RAM copy, i.e. `mem_read()` returns exactly
+the pixels the guest drew: 37,905 distinct RGB colours, page-background mean
+luminance 0.3 against 66.3 in the title band (max 255).  The early capture in
+the same run (before the guest sets a VBE mode) is reported as
+`capture FAILED (FLAT-FRAME)` and writes no file.
+
 ### 3.7 - CPU models, and what each one provides
 
 `cpu: model=` selects one of these.  "Native" means the instruction executes
@@ -497,10 +559,10 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All seven patches were verified to apply, in order, to a fresh **git
+All eight patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 24 files (21 modified + 3 added) and the same 1986/7 as
+result is the same 27 files (24 modified + 3 added) and the same 2130/7 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
 the same twenty-four files result on both platforms. (A *zip
@@ -629,7 +691,7 @@ pinned baseline provides - nothing else is used.
 |---|---|---|
 | remote debugger console | `BX_DBG_REMOTE`, `\\.\pipe\bochsdbg` (Win32) / `/tmp/bochsdbg` (POSIX), `<bochs:N>` prompts | debugger scripts (11), CI smoke test |
 | text screen inspection | `BX_VGA_DUMP` | 9 scripts |
-| RGB framebuffer inspection | `BX_VGA_RGB`, `BX_VGA_GEOM` | 14 scripts |
+| RGB framebuffer inspection | `BX_VGA_RGB`, `BX_VGA_GEOM` (patch 0008 reads through the adapter's `mem_read()` and its live LFB window; a flat frame fails by name) | 14 scripts |
 | keyboard injection | `BX_KEYINJECT` | 5 scripts, incl. WinPE keyfeeds |
 | guest memory dump | `BX_MEMDUMP` | 4 scripts |
 | guest-triggered payload load | `BX_LOADFILE`, ports `0x4F0..0x4F9` | 53 scripts |
@@ -668,18 +730,19 @@ variants are now committed.
 * committed binary: `bochs-3.1-usb-uhci-ehci-ohci.exe`, 2,621,440 bytes,
   SHA256 `2F03B8D8C2885265C36FAC9967972CB4986B09E8E75029DC42C79662C41E5321`
   - identical to `work\duet\bochs_usb\obj-release\bochs.exe`, i.e. the file the
-  USB rig actually runs.  **That binary predates patches 0006 and 0007 and
-  therefore has neither the `core2_duo_merom_t7700` model nor the `usbswap`
-  command**; the Merom and swap arms use the source-built binary from CI
-  (`rig.yml`'s `bochs` job), never this committed file.  A local MSVC x64
-  Release build of baseline + all seven patches is 2,628,096 bytes and accepts
-  both additions; it is not committed because the executable embeds a
-  timestamp and because the CI build is the authoritative one.
+  USB rig actually runs.  **That binary predates patches 0006, 0007 and 0008 and
+  therefore has neither the `core2_duo_merom_t7700` model, nor the `usbswap`
+  command, nor the device-side framebuffer read**; the Merom and swap arms, and
+  every framebuffer capture, use the source-built binary from CI (`rig.yml`'s
+  `bochs` job), never this committed file.  A local MSVC x64 Release build of
+  baseline + all eight patches is 2,630,656 bytes and accepts all three
+  additions; it is not committed because the executable embeds a timestamp and
+  because the CI build is the authoritative one.
 * the non-USB rig binary `edkenv\Bochs\bochs\obj-release\bochs.exe` is
   2,457,600 bytes, SHA256
   `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`,
   built from the same patched sources with `hw/bochs/config-rig.h`; like the
-  committed USB binary it predates patches 0006 and 0007.
+  committed USB binary it predates patches 0006, 0007 and 0008.
 
 The patch series was rebuilt from the pinned baseline and the committed
 build inputs on both platforms:
@@ -697,9 +760,10 @@ build inputs on both platforms:
   preceding run's binary, same size and feature set, was
   `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
   size and the feature set are the reproducible part.  The series has since
-  grown to seven patches: patch 0006 adds one CPUDB translation unit and
+  grown to eight patches: patch 0006 adds one CPUDB translation unit,
   patch 0007 adds the USB swap command plus the device-side medium
-  replacement, so the current sizes are the ones measured for this series
+  replacement, and patch 0008 adds the VGA adapter accessors the capture
+  reads through, so the current sizes are the ones measured for this series
   (section 5.4); `rig.yml` prints the cold-build seconds on every rebuild.
   The cold configure+make took **39 s** on that runner, and the five USB
   controller objects (`usb_uhci`, `usb_ohci`, `usb_ehci`, `uhci_core`,

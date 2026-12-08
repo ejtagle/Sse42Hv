@@ -152,7 +152,7 @@ jobs:
       # checkout can rewrite them to CRLF (core.autocrlf); normalise to LF and
       # verify the hashes before applying, so a mangled patch fails loudly
       # instead of producing a mysterious build error.
-      - name: Verify and apply the seven harness patches
+      - name: Verify and apply the eight harness patches
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -177,7 +177,7 @@ jobs:
             Write-Output "sha256 ok: $name"
           }
           $patches = Get-Content "$dir/series" | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() -ne '' } | ForEach-Object { $_.Trim() }
-          if ($patches.Count -ne 7) { throw "expected 7 patches, series lists $($patches.Count)" }
+          if ($patches.Count -ne 8) { throw "expected 8 patches, series lists $($patches.Count)" }
           foreach ($p in $patches) {
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/$dir/$p"
             if ($LASTEXITCODE -ne 0) { throw "patch failed: $p" }
