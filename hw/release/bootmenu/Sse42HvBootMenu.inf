@@ -28,6 +28,17 @@
   Sse42HvBootGfx.c
   Sse42HvBootText.c
   #
+  # Install / verify / repair of a GPT disk with an ESP (A on the menu).  The
+  # logic lives in hw/install and is staged here by build-bootmenu.ps1; the two
+  # generated headers carry the exact stage-1 and ESP-VBR bytes this build
+  # writes (hw/install/mk_gptstage1.py, mk_gptvbr.py), so the firmware and the
+  # offline image builder cannot disagree about them.
+  #
+  Sse42HvInstall.c
+  Sse42HvInstall.h
+  Sse42HvGptStage1.h
+  Sse42HvGptVbr.h
+  #
   # The project logo, as a 256x256 JPEG generated from
   # docs/logo/sse42hv-logo-dark.jpg by tools/mk_logo.py.  Committed as C, so
   # the build has no image dependency; decoded at boot by picojpeg.

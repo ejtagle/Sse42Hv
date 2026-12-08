@@ -58,6 +58,7 @@
 
 #include "Sse42HvBootGfx.h"
 #include "Sse42HvBootText.h"
+#include "Sse42HvInstall.h"
 #include "Sse42HvVersion.h"
 
 //
@@ -1568,6 +1569,8 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
   { " Boot  ",       GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[S]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Support  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
+  { "[A]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { " Install  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[R/Esc]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Rescan",       GFX_MENU_HINT_FG, GFX_MENU_BG    }
 };
@@ -1578,12 +1581,14 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
 //
 STATIC CONST MENU_TEXT_RUN  mTextKeysRuns[] = {
   { "  ",             MENU_TEXT_ATTR   },
-  { "[Up/Down/+/-]",  MENU_KEY_ATTR    },
-  { ": Select  ",     MENU_TEXT_ATTR   },
+  { "[Up/Down]",      MENU_KEY_ATTR    },
+  { " Select  ",      MENU_TEXT_ATTR   },
   { "[Enter]",        MENU_KEY_ATTR    },
   { " Boot  ",        MENU_TEXT_ATTR   },
   { "[S]",            MENU_KEY_ATTR    },
   { " Support  ",     MENU_TEXT_ATTR   },
+  { "[A]",            MENU_KEY_ATTR    },
+  { " Install  ",     MENU_TEXT_ATTR   },
   { "[R/Esc]",        MENU_KEY_ATTR    },
   { " Rescan",        MENU_TEXT_ATTR   }
 };
@@ -2658,6 +2663,1026 @@ ShowSupport (
   LogLine ("SSE42HV-BOOTMENU: support end (text mode)");
 }
 
+//
+// ---------------------------------------------------------------------------
+// Install / verify / repair screen, opened with A on the menu.
+// ---------------------------------------------------------------------------
+//
+// Two facts shape this screen:
+//
+//   * it is the DESTRUCTIVE context of this application, so it is visually
+//     distinct (a red header band in graphics mode, white-on-red rows in text
+//     mode) and nothing is written without a typed confirmation that names the
+//     disk, its size, the ESP and every byte range the operation writes;
+//   * it must work on the target board, which is a legacy-BIOS machine whose
+//     console is 80x25 text.  The screen is therefore a plain row model -
+//     ASCII text plus a style per row - painted either into the 0xB8000 text
+//     buffer or, when a graphics mode is up, as antialiased body text with
+//     filled bands.
+//
+// The read-only scan runs when the screen opens and on R; V re-runs it and
+// writes nothing; I and U are the only paths that write, and each asks for a
+// word to be typed.
+//
+#define INSTALL_STYLE_NORMAL    0
+#define INSTALL_STYLE_DIM       1
+#define INSTALL_STYLE_HEADER    2
+#define INSTALL_STYLE_WARN      3
+#define INSTALL_STYLE_KEY       4
+#define INSTALL_STYLE_SELECT    5
+
+#define INSTALL_ROW_TABLE       4
+#define INSTALL_ROW_TABLE_ROWS  8
+#define INSTALL_ROW_FIRST_DETAIL 13
+
+STATIC INSTALL_DISK  mInstallDisks[INSTALL_MAX_DISKS];
+STATIC UINTN         mInstallCount;
+STATIC UINTN         mInstallSelected;
+STATIC CHAR8         mInstallText[MENU_ROWS][MENU_COLS + 1];
+STATIC UINT8         mInstallStyle[MENU_ROWS];
+STATIC BOOLEAN       mInstallWasGfx;
+
+STATIC
+VOID
+InstallCentered (
+  IN UINTN        Row,
+  IN CONST CHAR8  *Text,
+  IN UINT8        Style
+  );
+
+STATIC
+VOID
+LogInstallScreen (
+  VOID
+  );
+
+/**
+  Blank the row model.
+**/
+STATIC
+VOID
+InstallScreenReset (
+  VOID
+  )
+{
+  UINTN  Row;
+
+  for (Row = 0; Row < MENU_ROWS; Row++) {
+    SetMem (mInstallText[Row], MENU_COLS, ' ');
+    mInstallText[Row][MENU_COLS] = '\0';
+    mInstallStyle[Row] = INSTALL_STYLE_NORMAL;
+  }
+}
+
+/**
+  One row of the model.  Text longer than the screen is truncated here, not by
+  the painter, so what COM1 shows is what the screen shows.
+**/
+STATIC
+VOID
+InstallLine (
+  IN UINTN        Row,
+  IN UINT8        Style,
+  IN CONST CHAR8  *Format,
+  ...
+  )
+{
+  VA_LIST  Marker;
+  UINTN    Length;
+
+  if (Row >= MENU_ROWS) {
+    return;
+  }
+
+  VA_START (Marker, Format);
+  AsciiVSPrint (mInstallText[Row], MENU_COLS + 1, Format, Marker);
+  VA_END (Marker);
+
+  Length = 0;
+  while ((mInstallText[Row][Length] != '\0') && (Length < MENU_COLS)) {
+    Length++;
+  }
+
+  while (Length < MENU_COLS) {
+    mInstallText[Row][Length++] = ' ';
+  }
+
+  mInstallText[Row][MENU_COLS] = '\0';
+  mInstallStyle[Row] = Style;
+}
+
+/**
+  Wrap Text into up to MaxRows rows starting at StartRow, on spaces where it
+  can.  Returns the number of rows used.
+**/
+STATIC
+UINTN
+InstallWrap (
+  IN CONST CHAR8  *Text,
+  IN UINTN        StartRow,
+  IN UINTN        MaxRows,
+  IN UINT8        Style
+  )
+{
+  CHAR8  Buffer[MENU_COLS + 1];
+  UINTN  Used;
+  UINTN  Length;
+  UINTN  Break;
+
+  Used = 0;
+  while ((Used < MaxRows) && (*Text != '\0')) {
+    Length = 0;
+    while ((Text[Length] != '\0') && (Length < MENU_COLS - 4)) {
+      Length++;
+    }
+
+    if (Text[Length] == '\0') {
+      Break = Length;
+    } else {
+      Break = Length;
+      while ((Break > 0) && (Text[Break] != ' ')) {
+        Break--;
+      }
+
+      if (Break == 0) {
+        Break = Length;
+      }
+    }
+
+    CopyMem (Buffer, Text, Break);
+    Buffer[Break] = '\0';
+    InstallLine (StartRow + Used, Style, "%a", Buffer);
+    Used++;
+
+    Text += Break;
+    while (*Text == ' ') {
+      Text++;
+    }
+  }
+
+  return Used;
+}
+
+/**
+  Text-mode painter: the same per-row attribute map the rest of the menu uses,
+  with white-on-red for the destructive header.
+**/
+STATIC
+VOID
+InstallPaintText (
+  VOID
+  )
+{
+  UINTN  Row;
+  UINTN  Column;
+  UINT8  Attr;
+  UINTN  Foreground;
+  UINTN  Background;
+
+  for (Row = 0; Row < MENU_ROWS; Row++) {
+    switch (mInstallStyle[Row]) {
+      case INSTALL_STYLE_HEADER:
+        Attr = 0x4F;                    // white on red
+        Foreground = EFI_WHITE;
+        Background = EFI_RED;
+        break;
+      case INSTALL_STYLE_WARN:
+        Attr = 0x0C;                    // light red
+        Foreground = EFI_LIGHTRED;
+        Background = EFI_BLACK;
+        break;
+      case INSTALL_STYLE_KEY:
+        Attr = 0x1F;                    // white on blue
+        Foreground = EFI_WHITE;
+        Background = EFI_BLUE;
+        break;
+      case INSTALL_STYLE_SELECT:
+        Attr = 0x70;                    // black on grey
+        Foreground = EFI_BLACK;
+        Background = EFI_LIGHTGRAY;
+        break;
+      case INSTALL_STYLE_DIM:
+        Attr = 0x08;                    // dark grey
+        Foreground = EFI_DARKGRAY;
+        Background = EFI_BLACK;
+        break;
+      default:
+        Attr = 0x07;                    // light grey
+        Foreground = EFI_LIGHTGRAY;
+        Background = EFI_BLACK;
+        break;
+    }
+
+    VgaTextOutAttr (Row, mInstallText[Row], Attr);
+
+    if (mConOutUsable) {
+      for (Column = 0; Column < MENU_COLS; Column++) {
+        if (mInstallText[Row][Column] != ' ') {
+          mWide[Column] = (CHAR16)mInstallText[Row][Column];
+        } else {
+          mWide[Column] = L' ';
+        }
+      }
+
+      mWide[MENU_COLS] = L'\0';
+      mConOut->SetAttribute (mConOut, EFI_TEXT_ATTR (Foreground, Background));
+      mConOut->SetCursorPosition (mConOut, 0, Row);
+      mConOut->OutputString (mConOut, mWide);
+      mConOut->SetAttribute (mConOut, EFI_TEXT_ATTR (EFI_LIGHTGRAY, EFI_BLACK));
+    }
+  }
+}
+
+/**
+  Graphics painter: the same rows, as body text with filled bands.  The header
+  is a red band across the full width, the selected disk a blue band, and the
+  keys row a blue band - the "different header colour" of the destructive
+  context, expressed in the mode the menu is actually in.
+**/
+STATIC
+VOID
+InstallPaintGfx (
+  VOID
+  )
+{
+  UINT32  Scale;
+  UINT32  Line;
+  UINT32  Width;
+  UINT32  Height;
+  UINT32  Row;
+  UINT32  Top;
+  UINT32  Y;
+  UINT32  Rgb;
+
+  Scale  = BootMenuBodyScale ();
+  Line   = Sse42HvBootGfxLineHeight (SSE42HV_BOOT_FACE_BODY, Scale);
+  Width  = Sse42HvBootGfxWidth ();
+  Height = Sse42HvBootGfxHeight ();
+  if (Line < 8) {
+    Line = 8;
+  }
+
+  Top = 6;
+  if ((Top + MENU_ROWS * Line) > Height) {
+    Line = (Height - Top) / MENU_ROWS;
+    if (Line < 8) {
+      Line = 8;
+    }
+  }
+
+  Sse42HvBootGfxClear (0x000000);
+  Sse42HvBootGfxFill (0, 0, Width, 2 * Line + Top, 0x8B1A1A);
+
+  for (Row = 0; Row < MENU_ROWS; Row++) {
+    Y = Top + Row * Line;
+    if ((Y + Line) > Height) {
+      break;
+    }
+
+    switch (mInstallStyle[Row]) {
+      case INSTALL_STYLE_HEADER:
+        Rgb = 0xFFFFFF;
+        break;
+      case INSTALL_STYLE_WARN:
+        Rgb = 0xFF6060;
+        break;
+      case INSTALL_STYLE_DIM:
+        Rgb = 0x8A93A6;
+        break;
+      case INSTALL_STYLE_SELECT:
+        Sse42HvBootGfxFill (0, (Y > 0) ? (Y - 1) : 0, Width, Line, 0x1E3A5F);
+        Rgb = 0xFFFFFF;
+        break;
+      case INSTALL_STYLE_KEY:
+        Sse42HvBootGfxFill (0, (Y > 0) ? (Y - 1) : 0, Width, Line, 0x0000A0);
+        Rgb = 0xFFFFFF;
+        break;
+      default:
+        Rgb = 0xC8D0E0;
+        break;
+    }
+
+    if (mInstallText[Row][0] != ' ') {
+      Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, Scale, 8, Y, mInstallText[Row], Rgb);
+    }
+  }
+
+  Sse42HvBootGfxPresent ();
+}
+
+STATIC
+VOID
+InstallPaint (
+  VOID
+  )
+{
+  if (Sse42HvBootGfxActive ()) {
+    InstallPaintGfx ();
+  } else {
+    InstallPaintText ();
+  }
+}
+
+/**
+  The disk table and the selected disk's detail.
+**/
+STATIC
+VOID
+InstallBuildScreen (
+  VOID
+  )
+{
+  UINTN          Row;
+  INSTALL_DISK   *Disk;
+  CHAR8          Name[24];
+
+  InstallScreenReset ();
+
+  InstallLine (0, INSTALL_STYLE_HEADER,
+               "Sse42Hv INSTALL - this screen WRITES to a disk's boot area");
+  InstallLine (1, INSTALL_STYLE_HEADER,
+               "Nothing is written until a disk is selected and a word is typed.");
+  InstallLine (2, INSTALL_STYLE_DIM,
+               "Writes: 446 bytes at LBA 0, the ESP boot sector, four files. Never a partition table.");
+  InstallLine (3, INSTALL_STYLE_NORMAL,
+               "  #  disk                          table   ESP    stage1    files  verdict");
+
+  for (Row = 0; Row < INSTALL_ROW_TABLE_ROWS; Row++) {
+    if (Row >= mInstallCount) {
+      InstallLine (INSTALL_ROW_TABLE + Row, INSTALL_STYLE_DIM, "");
+      continue;
+    }
+
+    Disk = &mInstallDisks[Row];
+    AsciiSPrint (Name, sizeof (Name), "%ld GiB %a", Disk->Bytes >> 30,
+                 Disk->ReadOnly ? "ro" : "rw");
+
+    InstallLine (
+      INSTALL_ROW_TABLE + Row,
+      (Row == mInstallSelected) ? INSTALL_STYLE_SELECT : INSTALL_STYLE_NORMAL,
+      "  %a %-2d %-27a %-7a %-6a %-9a %-5a %a",
+      (Row == mInstallSelected) ? ">" : " ",
+      (UINT32)Row,
+      Name,
+      Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : (Disk->HybridMbr ? "hybrid" : "?")),
+      Disk->EspCount ? "yes" : "no",
+      Disk->Stage1Present ? "present" : ((Disk->MbrKind == InstallMbrForeign) ? "other" : "absent"),
+      Disk->FilesPresent ? "yes" : "no",
+      InstallVerdictName (Disk->Verdict)
+      );
+  }
+
+  if ((mInstallCount == 0) || (mInstallSelected >= mInstallCount)) {
+    InstallLine (INSTALL_ROW_FIRST_DETAIL, INSTALL_STYLE_WARN,
+                 "  No installable block device was found.");
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 1, INSTALL_STYLE_DIM, "");
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 2, INSTALL_STYLE_DIM, "");
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 3, INSTALL_STYLE_DIM, "");
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 4, INSTALL_STYLE_DIM, "");
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 5, INSTALL_STYLE_DIM, "");
+  } else {
+    Disk = &mInstallDisks[mInstallSelected];
+
+    InstallLine (INSTALL_ROW_FIRST_DETAIL, INSTALL_STYLE_NORMAL,
+                 "  Selected : %s", Disk->Name);
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 1, INSTALL_STYLE_DIM,
+                 "  Path     : %s", Disk->PathText);
+
+    if (Disk->EspCount > 0) {
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 2, INSTALL_STYLE_NORMAL,
+                   "  Table    : %a, %d partitions, ESP is partition %d at LBA %ld..%ld",
+                   Disk->GptValid ? "GPT" : "?",
+                   (UINT32)Disk->PartitionCount,
+                   (UINT32)Disk->EspPartitionNumber,
+                   Disk->EspFirstLba,
+                   Disk->EspLastLba);
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 3, INSTALL_STYLE_NORMAL,
+                   "  ESP      : %a, %d B/cluster, %ld KiB free, root window %d/%d entries",
+                   Disk->EspFat32 ? "FAT32" : "not FAT32",
+                   (UINT32)Disk->EspClusterBytes,
+                   Disk->EspFreeKnown ? (UINT64)(Disk->EspFreeBytes >> 10) : (UINT64)0,
+                   (UINT32)Disk->EspRootUsed,
+                   (UINT32)Disk->EspRootSlots);
+    } else {
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 2, INSTALL_STYLE_NORMAL,
+                   "  Table    : %a, %d partitions, no ESP",
+                   Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : "?"),
+                   (UINT32)Disk->PartitionCount);
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 3, INSTALL_STYLE_DIM, "");
+    }
+
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 4, INSTALL_STYLE_NORMAL,
+                 "  State    : stage1 %a, files %a (loader %a, NV store %a, driver %a, menu %a)",
+                 Disk->Stage1Present ? "present" : "absent",
+                 Disk->FilesPresent ? "complete" : "incomplete",
+                 Disk->HaveLoader ? "ok" : "missing",
+                 Disk->HaveNvStore ? "ok" : "missing",
+                 Disk->HaveDriver ? "ok" : "missing",
+                 Disk->HaveMenu ? "ok" : "missing");
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 5, INSTALL_STYLE_NORMAL,
+                 "  Verdict  : %a%a%a",
+                 InstallVerdictName (Disk->Verdict),
+                 (Disk->Reason[0] != '\0') ? " - " : "",
+                 "");
+
+    if (Disk->Reason[0] != '\0') {
+      InstallWrap (Disk->Reason, INSTALL_ROW_FIRST_DETAIL + 6, 2, INSTALL_STYLE_WARN);
+    } else {
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 6, INSTALL_STYLE_DIM, "");
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 7, INSTALL_STYLE_DIM, "");
+    }
+  }
+
+  InstallLine (21, INSTALL_STYLE_KEY,
+               "  [Up/Down] select   [V] verify only   [I] install/repair   [U] uninstall   [R] rescan   [Esc] back");
+  InstallLine (22, INSTALL_STYLE_DIM,
+               "  Reading a disk is safe. Installing writes 446 bytes at LBA 0 (bytes 446..511 are");
+  InstallLine (23, INSTALL_STYLE_DIM,
+               "  compared and left alone), the ESP boot sector, and the four files - nothing else.");
+  InstallCentered (24, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
+
+  LogInstallScreen ();
+}
+
+/**
+  Write the model to COM1, so a capture contains exactly what the operator saw.
+**/
+STATIC
+VOID
+LogInstallScreen (
+  VOID
+  )
+{
+  UINTN  Row;
+
+  for (Row = 0; Row < MENU_ROWS; Row++) {
+    UINTN  Length;
+
+    Length = 0;
+    while ((mInstallText[Row][Length] != '\0') && (Length < MENU_COLS)) {
+      Length++;
+    }
+
+    while ((Length > 0) && (mInstallText[Row][Length - 1] == ' ')) {
+      Length--;
+    }
+
+    if (Length == 0) {
+      continue;
+    }
+
+    mLine[Length] = '\0';
+    CopyMem (mLine, mInstallText[Row], Length);
+    mLine[Length] = '\0';
+    LogLine ("SSE42HV-INSTALL: | %a", mLine);
+  }
+}
+
+/**
+  A centred row in the model.
+**/
+STATIC
+VOID
+InstallCentered (
+  IN UINTN        Row,
+  IN CONST CHAR8  *Text,
+  IN UINT8        Style
+  )
+{
+  UINTN  Length;
+  UINTN  Pad;
+  UINTN  Index;
+
+  Length = 0;
+  while ((Text[Length] != '\0') && (Length < MENU_COLS)) {
+    Length++;
+  }
+
+  Pad = (MENU_COLS - Length) / 2u;
+  for (Index = 0; Index < MENU_COLS; Index++) {
+    mLine[Index] = ' ';
+  }
+
+  for (Index = 0; Index < Length; Index++) {
+    mLine[Pad + Index] = Text[Index];
+  }
+
+  InstallLine (Row, Style, "%a", mLine);
+}
+
+/**
+  The confirmation screen: name the disk, its size, the ESP and EVERY byte range
+  the operation writes.  The word to type is the only way past it.
+**/
+STATIC
+VOID
+InstallBuildConfirm (
+  IN BOOLEAN  Uninstall
+  )
+{
+  INSTALL_DISK  *Disk;
+  CHAR8         Sha[17];
+  UINT64        Size;
+
+  InstallScreenReset ();
+
+  if (Uninstall) {
+    InstallLine (0, INSTALL_STYLE_HEADER,
+                 "CONFIRM UNINSTALL - restore the backed-up bytes and files");
+    InstallLine (1, INSTALL_STYLE_HEADER,
+                 "This writes to the disk below.  Nothing else is touched.");
+  } else {
+    InstallLine (0, INSTALL_STYLE_HEADER,
+                 "CONFIRM INSTALL - this is the destructive path");
+    InstallLine (1, INSTALL_STYLE_HEADER,
+                 "This writes to the disk below.  Nothing else is touched.");
+  }
+
+  if (mInstallSelected >= mInstallCount) {
+    InstallLine (3, INSTALL_STYLE_WARN, "  No disk selected.");
+    return;
+  }
+
+  Disk = &mInstallDisks[mInstallSelected];
+
+  InstallLine (3, INSTALL_STYLE_NORMAL, "  Disk     : %s", Disk->Name);
+  InstallLine (4, INSTALL_STYLE_NORMAL, "  Path     : %s", Disk->PathText);
+  InstallLine (5, INSTALL_STYLE_NORMAL,
+               "  Table    : %a, %d partitions, ESP partition %d at LBA %ld..%ld",
+               Disk->GptValid ? "GPT" : "?",
+               (UINT32)Disk->PartitionCount,
+               (UINT32)Disk->EspPartitionNumber,
+               Disk->EspFirstLba,
+               Disk->EspLastLba);
+  InstallLine (6, INSTALL_STYLE_NORMAL,
+               "  ESP      : %a %d B/cluster, %ld KiB free",
+               Disk->EspFat32 ? "FAT32" : "not FAT32",
+               (UINT32)Disk->EspClusterBytes,
+               Disk->EspFreeKnown ? (UINT64)(Disk->EspFreeBytes >> 10) : (UINT64)0);
+
+  InstallLine (7, INSTALL_STYLE_WARN, "  Bytes this operation writes:");
+
+  if (Uninstall) {
+    InstallLine (8, INSTALL_STYLE_NORMAL,
+                 "    LBA 0, bytes 0..445      446 B  restored from \\SSE42HV\\backup\\sector0-33.bin");
+    InstallLine (9, INSTALL_STYLE_NORMAL,
+                 "    LBA %ld, sector 0       512 B  the ESP's original boot sector", Disk->EspFirstLba);
+    InstallLine (10, INSTALL_STYLE_NORMAL,
+                 "    \\EFI\\BOOT\\BOOTX64.EFI        the file that was there before the install");
+    InstallLine (11, INSTALL_STYLE_NORMAL,
+                 "    \\Sse42HvDxe.efi             the file that was there before the install");
+    InstallLine (12, INSTALL_STYLE_DIM,
+                 "    (files are restored only when a backup of them exists)");
+  } else {
+    CopyMem (Sha, InstallStage1Sha (), 16);
+    Sha[16] = '\0';
+    InstallLine (8, INSTALL_STYLE_NORMAL,
+                 "    LBA 0, bytes 0..445      446 B  stage 1 (sha256 %a...)", Sha);
+    InstallLine (9, INSTALL_STYLE_NORMAL,
+                 "    LBA %ld, sector 0       512 B  DUET bs32 boot sector + this ESP's BPB",
+                 Disk->EspFirstLba);
+    Size = InstallSourceFileSize (Disk, 1);
+    InstallLine (10, INSTALL_STYLE_NORMAL,
+                 "    \\EFILDR20            %8ld B  the loader (replaced if different)", Size);
+    Size = InstallSourceFileSize (Disk, 0);
+    InstallLine (11, INSTALL_STYLE_NORMAL,
+                 "    \\EFIVAR.BIN          %8ld B  NV store (created only if absent)", Size);
+    Size = InstallSourceFileSize (Disk, 2);
+    InstallLine (12, INSTALL_STYLE_NORMAL,
+                 "    \\Sse42HvDxe.efi      %8ld B  the hypervisor (replaced if different)", Size);
+    Size = InstallSourceFileSize (Disk, 3);
+    InstallLine (13, INSTALL_STYLE_NORMAL,
+                 "    \\EFI\\BOOT\\BOOTX64.EFI %7ld B  the boot manager (replaced if different)", Size);
+    InstallLine (14, INSTALL_STYLE_NORMAL,
+                 "    \\SSE42HV\\backup\\       %8d B  first 34 sectors + the ESP boot sector",
+                 (UINT32)(INSTALL_BACKUP_BYTES + INSTALL_SECTOR));
+  }
+
+  InstallLine (16, INSTALL_STYLE_DIM,
+               "  NOT written: bytes 446..509 (partition table), 510..511 (0x55AA), any");
+  InstallLine (17, INSTALL_STYLE_DIM,
+               "  partition's size, type or contents, and any file system structure.");
+
+  if (!Uninstall && (Disk->BitLocker || Disk->HybridMbr || Disk->DynamicDisk)) {
+    InstallLine (18, INSTALL_STYLE_WARN, "  WARNING: %a", Disk->Reason);
+  } else {
+    InstallLine (18, INSTALL_STYLE_DIM, "");
+  }
+
+  InstallLine (20, INSTALL_STYLE_KEY,
+               "  Type %a and press Enter to proceed.   [Esc] cancels.",
+               Uninstall ? "UNINSTALL" : "INSTALL");
+  InstallLine (21, INSTALL_STYLE_WARN, "  > ");
+  InstallLine (22, INSTALL_STYLE_DIM, "");
+  InstallLine (23, INSTALL_STYLE_DIM, "");
+  InstallCentered (24, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
+
+  LogInstallScreen ();
+}
+
+/**
+  The result screen.
+**/
+STATIC
+VOID
+InstallBuildResult (
+  IN BOOLEAN              Ok,
+  IN CONST CHAR8          *Title,
+  IN CONST INSTALL_RESULT *Result,
+  IN INSTALL_DISK         *Disk
+  )
+{
+  InstallScreenReset ();
+
+  InstallLine (0, INSTALL_STYLE_HEADER, "%a", Title);
+  InstallLine (1, INSTALL_STYLE_HEADER,
+               "%a", Ok ? "SUCCEEDED - every write was read back and compared" : "FAILED - see the detail below");
+  InstallLine (3, INSTALL_STYLE_NORMAL, "  Disk  : %s", Disk->Name);
+  InstallLine (4, INSTALL_STYLE_NORMAL,
+               "  Result: %a", Result->Detail);
+  InstallLine (6, INSTALL_STYLE_NORMAL,
+               "  Verdict now: %a%a%a",
+               InstallVerdictName (Disk->Verdict),
+               (Disk->Reason[0] != '\0') ? " - " : "",
+               "");
+  if (Disk->Reason[0] != '\0') {
+    InstallWrap (Disk->Reason, 7, 2, INSTALL_STYLE_DIM);
+  }
+
+  InstallLine (10, INSTALL_STYLE_NORMAL,
+               "  stage1 %a   ESP boot sector %a   files written %d   unchanged %d   backup %a",
+               Result->Stage1Written ? "written" : "not written",
+               Result->VbrWritten ? "written" : "not written",
+               (UINT32)Result->FilesWritten,
+               (UINT32)Result->FilesUnchanged,
+               Result->BackupWritten ? "written" : "kept");
+  InstallLine (11, INSTALL_STYLE_NORMAL,
+               "  verified %a   restored MBR %a   restored boot sector %a   restored files %d",
+               Result->Verified ? "yes" : "no",
+               Result->RestoredMbr ? "yes" : "no",
+               Result->RestoredVbr ? "yes" : "no",
+               (UINT32)Result->FilesRestored);
+
+  InstallLine (21, INSTALL_STYLE_KEY, "  [Any key] back to the disk table");
+  InstallLine (22, INSTALL_STYLE_DIM,
+               "  A boot of this disk now runs: stage 1 -> ESP VBR -> \\EFILDR20 -> DUET ->");
+  InstallLine (23, INSTALL_STYLE_DIM,
+               "  \\EFI\\BOOT\\BOOTX64.EFI -> \\Sse42HvDxe.efi -> the loader you select.");
+  InstallCentered (24, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
+
+  LogInstallScreen ();
+}
+
+/**
+  Read a word from the keyboard and compare it (case-insensitively) with Word.
+  Enter accepts, Esc cancels, backspace edits.  The typed text is echoed on the
+  row the caller left the cursor line on.
+**/
+STATIC
+BOOLEAN
+InstallAskWord (
+  IN CONST CHAR16  *Word
+  )
+{
+  EFI_INPUT_KEY  Key;
+  CHAR16         Typed[16];
+  UINTN          Length;
+  UINTN          Index;
+  BOOLEAN        Got;
+
+  Length = 0;
+  Typed[0] = L'\0';
+
+  for ( ; ; ) {
+    do {
+      Got = WaitForKey (250, &Key);
+    } while (!Got);
+
+    if (Key.ScanCode == SCAN_ESC) {
+      LogLine ("SSE42HV-INSTALL: confirmation cancelled");
+      return FALSE;
+    }
+
+    if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN) {
+      Typed[Length] = L'\0';
+      for (Index = 0; Index < Length; Index++) {
+        if ((Typed[Index] >= L'a') && (Typed[Index] <= L'z')) {
+          Typed[Index] = (CHAR16)(Typed[Index] - L'a' + L'A');
+        }
+      }
+
+      if (StrCmp (Typed, Word) == 0) {
+        LogLine ("SSE42HV-INSTALL: confirmation accepted (%s)", Word);
+        return TRUE;
+      }
+
+      LogLine ("SSE42HV-INSTALL: confirmation word did not match");
+      InstallLine (21, INSTALL_STYLE_WARN, "  > (did not match - type it again, Esc cancels)");
+      InstallPaint ();
+      Length = 0;
+      continue;
+    }
+
+    if (Key.ScanCode == SCAN_DELETE) {
+      if (Length > 0) {
+        Length--;
+      }
+    } else if ((Key.UnicodeChar >= 0x20) && (Key.UnicodeChar < 0x7F) && (Length + 1 < ARRAY_SIZE (Typed))) {
+      Typed[Length++] = Key.UnicodeChar;
+    } else {
+      continue;
+    }
+
+    Typed[Length] = L'\0';
+    {
+      CHAR8  Echo[24];
+      UINTN  Cell;
+
+      for (Cell = 0; (Cell < Length) && (Cell + 1 < sizeof (Echo)); Cell++) {
+        Echo[Cell] = (CHAR8)Typed[Cell];
+      }
+
+      Echo[Cell] = '\0';
+      InstallLine (21, INSTALL_STYLE_WARN, "  > %a", Echo);
+      InstallPaint ();
+    }
+  }
+}
+
+/**
+  Run one operation and show its result.  Only I and U reach this.
+**/
+STATIC
+VOID
+InstallRunOperation (
+  IN BOOLEAN  Uninstall
+  )
+{
+  INSTALL_RESULT  Result;
+  INSTALL_DISK    *Disk;
+  EFI_STATUS      Status;
+
+  Disk = &mInstallDisks[mInstallSelected];
+
+  if (Uninstall) {
+    LogLine ("SSE42HV-INSTALL: uninstall begin disk=%d", (UINT32)mInstallSelected);
+    Status = InstallUninstall (Disk, &Result);
+    LogLine ("SSE42HV-INSTALL: uninstall status=%r verified=%d detail=%a",
+             Status, Result.Verified, Result.Detail);
+    InstallBuildResult (!EFI_ERROR (Status), "UNINSTALL", &Result, Disk);
+  } else {
+    LogLine ("SSE42HV-INSTALL: install begin disk=%d", (UINT32)mInstallSelected);
+    Status = InstallApply (Disk, &Result);
+    LogLine ("SSE42HV-INSTALL: install status=%r verified=%d detail=%a",
+             Status, Result.Verified, Result.Detail);
+    InstallBuildResult (!EFI_ERROR (Status), "INSTALL / REPAIR", &Result, Disk);
+  }
+
+  InstallPaint ();
+}
+
+/**
+  The install screen.  A on the menu opens it; Esc returns to the menu.
+
+  The screen leaves the graphics mode while it is open (its rows are painted
+  either way) and re-enters it on the way back, so a text-only board and a
+  graphical one see the same information.
+**/
+STATIC
+VOID
+ShowInstall (
+  VOID
+  )
+{
+  EFI_INPUT_KEY  Key;
+  BOOLEAN        Got;
+  BOOLEAN        Leave;
+  BOOLEAN        Busy;
+  UINTN          Index;
+  CHAR8          Buffer[INSTALL_DETAIL_CHARS];
+
+  mInstallWasGfx = Sse42HvBootGfxActive ();
+  if (mInstallWasGfx) {
+    Sse42HvBootGfxEnd ();
+    ClearScreenBoth ();
+  }
+
+  InstallSetSelfVolume ((mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL);
+
+  LogLine ("SSE42HV-INSTALL: begin (read-only scan)");
+  InstallScan (mInstallDisks, INSTALL_MAX_DISKS, &mInstallCount);
+  for (Index = 0; Index < mInstallCount; Index++) {
+    InstallDescribe (&mInstallDisks[Index], Index, Buffer, sizeof (Buffer));
+    LogLine ("SSE42HV-INSTALL: scan %a", Buffer);
+  }
+
+  LogLine ("SSE42HV-INSTALL: disks=%d", (UINT32)mInstallCount);
+  mInstallSelected = 0;
+  InstallBuildScreen ();
+  InstallPaint ();
+
+  Leave = FALSE;
+  Busy  = FALSE;
+  while (!Leave) {
+    do {
+      Got = WaitForKey (250, &Key);
+    } while (!Got && !Leave);
+
+    if (!Got) {
+      continue;
+    }
+
+    if (Key.ScanCode == SCAN_ESC) {
+      Leave = TRUE;
+      continue;
+    }
+
+    if ((Key.UnicodeChar == L'r') || (Key.UnicodeChar == L'R')) {
+      LogLine ("SSE42HV-INSTALL: rescan");
+      InstallScan (mInstallDisks, INSTALL_MAX_DISKS, &mInstallCount);
+      if (mInstallSelected >= mInstallCount) {
+        mInstallSelected = 0;
+      }
+
+      InstallBuildScreen ();
+      InstallPaint ();
+      continue;
+    }
+
+    if ((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_PAGE_UP)) {
+      if ((mInstallCount > 0) && (mInstallSelected > 0)) {
+        mInstallSelected--;
+        InstallBuildScreen ();
+        InstallPaint ();
+      }
+
+      continue;
+    }
+
+    if ((Key.ScanCode == SCAN_DOWN) || (Key.ScanCode == SCAN_PAGE_DOWN)) {
+      if ((mInstallCount > 0) && (mInstallSelected + 1 < mInstallCount)) {
+        mInstallSelected++;
+        InstallBuildScreen ();
+        InstallPaint ();
+      }
+
+      continue;
+    }
+
+    if ((Key.UnicodeChar == L'v') || (Key.UnicodeChar == L'V')) {
+      INSTALL_RESULT  Result;
+
+      if (mInstallSelected >= mInstallCount) {
+        continue;
+      }
+
+      LogLine ("SSE42HV-INSTALL: verify-only disk=%d", (UINT32)mInstallSelected);
+      InstallVerifyOnly (&mInstallDisks[mInstallSelected], &Result);
+      LogLine ("SSE42HV-INSTALL: verify-only verdict=%a%a%a",
+               InstallVerdictName (mInstallDisks[mInstallSelected].Verdict),
+               (mInstallDisks[mInstallSelected].Reason[0] != '\0') ? " - " : "",
+               mInstallDisks[mInstallSelected].Reason);
+      InstallBuildResult (Result.Verified, "VERIFY ONLY (no write was performed)",
+                          &Result, &mInstallDisks[mInstallSelected]);
+      InstallPaint ();
+      continue;
+    }
+
+    if (((Key.UnicodeChar == L'i') || (Key.UnicodeChar == L'I')) && !Busy) {
+      if (mInstallSelected >= mInstallCount) {
+        continue;
+      }
+
+      if (mInstallDisks[mInstallSelected].Verdict == InstallVerdictNotInstallable) {
+        LogLine ("SSE42HV-INSTALL: install refused - %a", mInstallDisks[mInstallSelected].Reason);
+        InstallLine (20, INSTALL_STYLE_WARN, "  Refused: %a", "this disk is not installable");
+        InstallWrap (mInstallDisks[mInstallSelected].Reason, 21, 2, INSTALL_STYLE_WARN);
+        InstallPaint ();
+        continue;
+      }
+
+      InstallBuildConfirm (FALSE);
+      InstallPaint ();
+      if (InstallAskWord (L"INSTALL")) {
+        Busy = TRUE;
+        InstallRunOperation (FALSE);
+        Busy = FALSE;
+      } else {
+        InstallBuildScreen ();
+        InstallPaint ();
+      }
+
+      continue;
+    }
+
+    if (((Key.UnicodeChar == L'u') || (Key.UnicodeChar == L'U')) && !Busy) {
+      if (mInstallSelected >= mInstallCount) {
+        continue;
+      }
+
+      InstallBuildConfirm (TRUE);
+      InstallPaint ();
+      if (InstallAskWord (L"UNINSTALL")) {
+        Busy = TRUE;
+        InstallRunOperation (TRUE);
+        Busy = FALSE;
+      } else {
+        InstallBuildScreen ();
+        InstallPaint ();
+      }
+
+      continue;
+    }
+
+    //
+    // Any other key on a result screen (or anywhere) returns to the table: the
+    // screen never traps the operator in a sub-page.
+    //
+    if (mInstallSelected < mInstallCount) {
+      InstallBuildScreen ();
+      InstallPaint ();
+    }
+  }
+
+  LogLine ("SSE42HV-INSTALL: end");
+
+  if (mInstallWasGfx) {
+    if (!Sse42HvBootGfxBegin ()) {
+      ClearScreenBoth ();
+    }
+  }
+}
+
+#if defined(SSE42HV_BOOTMENU_INSTALL_AUTOTEST)
+/**
+  Test-only: run the install (or the uninstall) with no keyboard at all, so a
+  Bochs run can prove the write path and the read-back.  NEVER part of a
+  shipped image - the shipped build does not define this macro, and the release
+  probe asserts that the screen it boots has no autotest.
+
+  Mode 1 = install on the first installable disk, 2 = uninstall, 3 = verify.
+**/
+STATIC
+VOID
+InstallAutotest (
+  VOID
+  )
+{
+  INSTALL_RESULT  Result;
+  CHAR8           Buffer[INSTALL_DETAIL_CHARS];
+  UINTN           Index;
+  UINTN           Target;
+
+  InstallSetSelfVolume ((mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL);
+  LogLine ("SSE42HV-INSTALL: autotest begin mode=%d", SSE42HV_BOOTMENU_INSTALL_AUTOTEST);
+
+  InstallScan (mInstallDisks, INSTALL_MAX_DISKS, &mInstallCount);
+  for (Index = 0; Index < mInstallCount; Index++) {
+    InstallDescribe (&mInstallDisks[Index], Index, Buffer, sizeof (Buffer));
+    LogLine ("SSE42HV-INSTALL: autotest scan %a", Buffer);
+  }
+
+  Target = INSTALL_MAX_DISKS;
+  for (Index = 0; Index < mInstallCount; Index++) {
+    if (mInstallDisks[Index].Verdict != InstallVerdictNotInstallable) {
+      Target = Index;
+      break;
+    }
+  }
+
+  if (Target == INSTALL_MAX_DISKS) {
+    LogLine ("SSE42HV-INSTALL: autotest no installable disk");
+    LogLine ("SSE42HV-INSTALL: autotest done");
+    CpuDeadLoop ();
+  }
+
+  mInstallSelected = Target;
+
+#if SSE42HV_BOOTMENU_INSTALL_AUTOTEST == 3
+  InstallVerifyOnly (&mInstallDisks[Target], &Result);
+  LogLine ("SSE42HV-INSTALL: autotest verify verified=%d detail=%a",
+           Result.Verified, Result.Detail);
+#elif SSE42HV_BOOTMENU_INSTALL_AUTOTEST == 2
+  (VOID)InstallUninstall (&mInstallDisks[Target], &Result);
+  LogLine ("SSE42HV-INSTALL: autotest uninstall restored_mbr=%d restored_vbr=%d files=%d detail=%a",
+           Result.RestoredMbr, Result.RestoredVbr, (UINT32)Result.FilesRestored, Result.Detail);
+#else
+  (VOID)InstallApply (&mInstallDisks[Target], &Result);
+  LogLine ("SSE42HV-INSTALL: autotest install verified=%d stage1=%d vbr=%d files=%d detail=%a",
+           Result.Verified, Result.Stage1Written, Result.VbrWritten,
+           (UINT32)Result.FilesWritten, Result.Detail);
+#endif
+
+  InstallDescribe (&mInstallDisks[Target], Target, Buffer, sizeof (Buffer));
+  LogLine ("SSE42HV-INSTALL: autotest after %a", Buffer);
+
+  InstallBuildResult (TRUE, "AUTOTEST", &Result, &mInstallDisks[Target]);
+  InstallPaint ();
+  LogLine ("SSE42HV-INSTALL: autotest done");
+  CpuDeadLoop ();
+}
+#endif
+
 /**
   Load and start one entry.  A loader that takes the machine over never
   returns here: it calls ExitBootServices, which fires the hypervisor's
@@ -2834,6 +3859,15 @@ RunMenu (
       continue;
     }
 
+    if ((Key.UnicodeChar == L'a') || (Key.UnicodeChar == L'A')) {
+      LogLine ("SSE42HV-BOOTMENU: install screen requested");
+      ShowInstall ();
+      LogLine ("SSE42HV-BOOTMENU: install screen closed");
+      mCountdown = MENU_TIMEOUT_SECS;
+      Repaint    = TRUE;
+      continue;
+    }
+
     if ((Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar == L'r') || (Key.UnicodeChar == L'R')) {
       LogLine ("SSE42HV-BOOTMENU: rescan requested");
       EnumerateEntries ();
@@ -2889,6 +3923,12 @@ UefiMain (
 
   gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&mSelfImage);
   LoadSelfIdentity ();
+
+  //
+  // The installer copies the four boot files from the volume this application
+  // was loaded from, so it is told that handle once, here.
+  //
+  InstallSetSelfVolume ((mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL);
 
   //
   // 0. Font self-test.  The committed GfxPack blobs are decoded and hashed by
@@ -2965,6 +4005,14 @@ UefiMain (
   mTotalCpus = mEnabledCpus;
 
   LogLine ("SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed");
+
+#if defined(SSE42HV_BOOTMENU_INSTALL_AUTOTEST)
+  //
+  // Test-only build: run the install / uninstall with no keyboard and halt.
+  // Never part of a shipped image (the macro is only set by the GPT/ESP probe).
+  //
+  InstallAutotest ();
+#endif
 
   //
   // Identity splash, only now: the driver is up and its status was checked, so

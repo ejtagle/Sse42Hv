@@ -1187,6 +1187,26 @@ jobs:
             -RepoRoot (Resolve-Path .).Path `
             -OutDir out/bootusb
 
+      # ------------------------------------------------------------------
+      # TEST-ONLY builds for the GPT/ESP installer probe below: the same boot
+      # manager with -DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2, which runs the
+      # install (or the uninstall) with no keyboard and halts.  The release
+      # image above is built WITHOUT the define and therefore does not contain
+      # the autotest; see hw/install/README.md.
+      # ------------------------------------------------------------------
+      - name: Build the installer autotest boot managers (test-only, never shipped)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          foreach ($mode in @(1, 2)) {
+            ./.github/scripts/build-bootmenu.ps1 `
+              -EdkRoot (Resolve-Path edk2).Path `
+              -RepoRoot (Resolve-Path .).Path `
+              -OutDir "out/gpt-autotest$mode" `
+              -Defines "SSE42HV_BOOTMENU_INSTALL_AUTOTEST=$mode"
+          }
+
       # docs/ISA_BASELINE.md: the image assembled below must not carry an
       # instruction the target cannot execute (the driver's guest-mode probes
       # are allowed by exact encoding; the boot menu has no exceptions).
@@ -1231,6 +1251,8 @@ jobs:
             out/bootusb_verify.json
             out/release-efi/
             out/bootusb/
+            out/gpt-autotest1/
+            out/gpt-autotest2/
           if-no-files-found: error
           retention-days: 14
 
@@ -1485,5 +1507,181 @@ jobs:
         with:
           name: bootmenu-pcivga-output
           path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # GPT/ESP INSTALL (added 2026-12-07): stage 1 in the protective MBR, the ESP
+  # boot sector and the installer, end to end, in Bochs/SeaBIOS.  See
+  # hw/install/README.md and docs/CI.md, "The GPT/ESP install arm".
+  #
+  # EXPERIMENTAL: continue-on-error until this arm has passed once on the
+  # hosted runner.  The install and uninstall arms use TEST-ONLY boot-manager
+  # builds (-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2); the shipped image is
+  # built without the define and does not contain the autotest.
+  # ---------------------------------------------------------------------------
+  bootmenu-gpt:
+    name: GPT/ESP install - EXPERIMENTAL, not required
+    needs: [bochs, bootmenu-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs (with the pinned SeaBIOS)
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the release-candidate bytes and the test-only installer builds
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: rig/bootusb
+
+      - name: Install NASM and require the generated stage-1/VBR headers to be current
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nasm
+          nasm -v
+          python3 hw/install/mk_gptstage1.py --check
+          python3 hw/install/mk_gptvbr.py --check
+
+      - name: Build the GPT disks, the USB arm image and the test-only install sticks
+        run: |
+          set -euo pipefail
+          DRIVER=rig/bootusb/release-efi/Sse42HvDxe_prod.efi
+          MENU=rig/bootusb/bootusb/Sse42HvBootMenu.efi
+          mkdir -p rig/gpt
+          python3 hw/install/mkgptdisk.py --out rig/gpt/esp32.img \
+            --driver "$DRIVER" --bootmenu "$MENU" --json rig/gpt/esp32.json
+          python3 hw/install/mkgptdisk.py --out rig/gpt/target.img \
+            --driver "$DRIVER" --bootmenu "$MENU" --zero-stage1 --json rig/gpt/target.json
+          python3 hw/install/mkgptdisk.py --out rig/gpt/target16.img --fat16 \
+            --driver "$DRIVER" --bootmenu "$MENU" --json rig/gpt/target16.json
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
+            --bootmenu rig/bootusb/gpt-autotest1/Sse42HvBootMenu.efi \
+            --out rig/gpt/stick-install.img --no-blob-check
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
+            --bootmenu rig/bootusb/gpt-autotest2/Sse42HvBootMenu.efi \
+            --out rig/gpt/stick-uninstall.img --no-blob-check
+          sha256sum rig/gpt/*.img rig/bootusb/gpt-autotest*/Sse42HvBootMenu.efi
+
+      - name: Arm 1+2 - a GPT disk with an ESP boots with no stick (ATA and USB)
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          for arm in ata usb; do
+            if [ "$arm" = "ata" ]; then
+              usb=""; extra=(--target rig/gpt/esp32.img)
+            else
+              usb="--usb"; extra=(--stick rig/gpt/esp32.img)
+            fi
+            python3 hw/install/probe_gptboot.py \
+              --bochs "$PWD/rig/bochs/bochs" \
+              --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+              --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+              $usb "${extra[@]}" \
+              --out-dir rig/gpt --tag "phase0-$arm" --seconds 300 \
+              --stop-on 'no bootable media' \
+              --require 'SSE42HV-BOOTMENU: begin' \
+              --require 'driver ACTIVE - KAT passed'
+          done
+
+      - name: Arm 3+4 - install to a zeroed GPT disk, then verify the bytes structurally
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-install.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag install --seconds 300 \
+            --stop-on 'SSE42HV-INSTALL: autotest done' \
+            --require 'SSE42HV-INSTALL: autotest install verified=1' \
+            --require 'stage 1 written' \
+            --require 'verdict=healthy'
+          python3 hw/install/mkgptdisk.py --verify rig/gpt/target.img --require installed \
+            | tee rig/gpt/verify-installed.json
+
+      - name: Arm 5 - the installed disk boots on its own, and repair is a no-op
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag installed-boot --seconds 300 \
+            --stop-on 'SSE42HV-INSTALL: autotest done' \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed' \
+            --require 'autotest install verified=1' \
+            --require 'stage1=0 vbr=0 files=0'
+
+      - name: Arm 6+7 - uninstall restores the code area, and stage 1 is gone
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-uninstall.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag uninstall --seconds 300 \
+            --stop-on 'SSE42HV-INSTALL: autotest done' \
+            --require 'restored_mbr=1 restored_vbr=1'
+          python3 hw/install/mkgptdisk.py --verify rig/gpt/target.img --require absent \
+            | tee rig/gpt/verify-uninstalled.json
+
+      - name: Arm 8+9 - a FAT16 ESP is refused by the installer, and does not boot
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-install.img --target rig/gpt/target16.img \
+            --out-dir rig/gpt --tag fat16 --seconds 300 \
+            --stop-on 'SSE42HV-INSTALL: autotest done' \
+            --require 'the ESP is FAT16 \(FATSz16=[0-9]+\)' \
+            --require 'verdict=not installable' \
+            --require 'autotest no installable disk'
+          # the negative control: booting that FAT16 ESP reaches the VBR and
+          # stops there (bs16 looks for EFILDR16, which this project does not ship)
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --target rig/gpt/target16.img \
+            --out-dir rig/gpt --tag fat16boot --seconds 90 --boot-deadline 30 \
+            --stop-on 'SSE42HV-BOOTMENU: begin' \
+            --forbid 'SSE42HV-BOOTMENU: begin'
+
+      - name: Publish the result as annotations
+        if: always()
+        shell: bash
+        run: |
+          for tag in phase0-ata phase0-usb install installed-boot uninstall fat16 fat16boot; do
+            if [ -f "rig/gpt/RESULT_$tag.json" ]; then
+              echo "::notice title=GPT $tag::$(tr -d '\n' < rig/gpt/RESULT_$tag.json | cut -c1-1600)"
+            fi
+          done
+          for tag in install installed-boot uninstall fat16; do
+            if [ -f "rig/gpt/com1_$tag.out" ]; then
+              echo "::notice title=GPT $tag log::$(grep -a 'SSE42HV-INSTALL:' rig/gpt/com1_$tag.out | tail -4 | tr '\n' ' ' | cut -c1-1600)"
+            fi
+          done
+
+      - name: Upload the GPT/ESP evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootmenu-gpt-output
+          path: rig/gpt/
           if-no-files-found: warn
           retention-days: 14

@@ -27,7 +27,14 @@ param(
     [string]$Toolchain = "CLANGPDB",
     [string]$PackageName = "Sse42Hv",
     [string]$PythonCommand = "",
-    [int]$Threads = 2
+    [int]$Threads = 2,
+    #
+    # Extra preprocessor defines for THIS build, space-separated, e.g.
+    #   -Defines "SSE42HV_BOOTMENU_INSTALL_AUTOTEST=1"
+    # The GPT/ESP probe builds a no-keyboard installer this way; the shipped
+    # image never sets a define and therefore never contains the autotest.
+    #
+    [string]$Defines = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -61,6 +68,32 @@ $menuDst = Join-Path $pkg "BootMenu"
 New-Item -ItemType Directory -Force -Path $menuDst | Out-Null
 Get-ChildItem $menuSrc -File -Include *.c, *.h, *.inf, *.dsc -Recurse | ForEach-Object {
     Copy-Item $_.FullName $menuDst -Force
+}
+#
+# The installer (scan / install / verify / repair) lives in hw/install: the C
+# sources are compiled into this application, and the two generated headers are
+# the exact stage-1 and ESP boot-sector bytes it writes.  One copy in git.
+#
+$installSrc = Join-Path (Join-Path $RepoRoot "hw") "install"
+if (-not (Test-Path $installSrc)) { throw "missing installer source tree: $installSrc" }
+Get-ChildItem $installSrc -File -Recurse -Include *.c, *.h | ForEach-Object {
+    Copy-Item $_.FullName $menuDst -Force
+}
+#
+# A build with extra defines is a TEST build (the GPT/ESP probe's no-keyboard
+# installer).  -Defines appends to the staged DSC's [BuildOptions], which is the
+# last section of that file; EDK II concatenates matching BuildOptions lines.
+#
+if ($Defines -ne "") {
+    $extra = ($Defines -split '\s+' | Where-Object { $_ -ne "" } | ForEach-Object { "-D$_" }) -join " "
+    Add-Content -Path (Join-Path $menuDst "Sse42HvBootMenu.dsc") -Encoding ascii -Value @(
+        "",
+        "#",
+        "# TEST BUILD (-Defines): not a shipped image.",
+        "#",
+        "  CLANGPDB:*_*_X64_CC_FLAGS = $extra"
+    )
+    Write-Output "test build defines: $extra"
 }
 #
 # The graphics primitives/font and the GOP+VBE discovery are shared with the

@@ -406,6 +406,22 @@ point run, and only then starts `bootmgfw.efi` (`hw/duet/README.md`).  On a
 UEFI machine (OVMF, or Clover in UEFI mode) the firmware loads the driver
 directly and the chain starts at "UEFI boot option".
 
+A **GPT disk** can carry the same chain without a stick, which is what the
+install feature (`A` on the boot menu, `hw/install`) is for:
+
+```
+BIOS POST
+  -> LBA 0, bytes 0..445     stage 1 (446 B, protective MBR; the partition
+                             table at 446..509 and 0x55AA are never written)
+  -> the ESP's boot sector   DUET's patched FAT32 VBR + this ESP's own BPB
+  -> \EFILDR20               DUET firmware volume
+  -> DUET BDS -> \EFI\BOOT\BOOTX64.EFI (the boot manager) -> \Sse42HvDxe.efi
+  -> the loader you select -> its ExitBootServices -> deferred VMLAUNCH
+```
+
+The same image boots the same way as an ATA disk and as a USB disk; stage 1 and
+stage 2 are the same bytes either way.
+
 ### 4.6 Root/non-root layout
 
 ```
@@ -663,6 +679,7 @@ check as a hardware result.
 | Clover/SeaBIOS 2-vCPU S3 rig, test-arm build (`fin_s3c2`, `v57d_s3c2c`) | `S3INIT: WAKE-OK`; `CPU1 is up`; KAT `171/0` |
 | OVMF 2-vCPU x2APIC-profile rig, Linux (`fin_x2`, `v57d_x2b`) | reaches `/init`; the x2APIC-only platform profile (`PcdSse42HvForceX2ApicPlatform=TRUE`) is active, with the MSR-path APIC and the type-9 MADT rewrite |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
+| Bochs/SeaBIOS GPT+ESP rig (`gpt-ata`, `gpt-usb`, `gpt-install`) | a GPT disk with a FAT32 ESP boots the whole chain through stage 1 (446 B of the protective MBR) with **no USB stick**, as an ATA disk and as an OHCI USB disk; the installer writes the committed stage-1 bytes and the ESP VBR, its read-back verifies, repair is a no-op (`stage1=0 vbr=0 files=0`), uninstall restores the code area, and a FAT16 ESP is refused (`hw/install/README.md`) |
 | DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
 | CPU-gate fault injection (`PcdSse42HvCpuGateFault` = 1..4) | each refusal/degrade branch executes; refusals show no VMXON, no VMCS, no KAT, no launch |
 | Forced panic (`PcdSse42HvPanicTest=1`) | the panic screen paints and the machine freezes with no reset |
@@ -677,6 +694,16 @@ never treated as a compile-time constant (`EmulatorKAT.c`).
 
 ### Not verified
 
+* **The install feature on a real disk.**  Everything in `hw/install` -
+  stage 1's GPT walk, the ESP boot-sector graft, the install/repair/uninstall
+  write path and its read-back - was measured only in **Bochs 3.1 + SeaBIOS**
+  (`gpt-ata`, `gpt-usb`, `gpt-install`, `hw/install/README.md`).  No board has
+  run it, no real Windows ESP (Windows setup or `MBR2GPT`) has been installed
+  to, and a BIOS that requires an **active MBR partition** will not boot the
+  disk (stage 1 leaves the partition table alone, as it must - SeaBIOS does not
+  have that requirement).  A 4K-native disk, a BitLocker metadata block that is
+  not at the start of a basic-data partition, and the NV-flush consequence on a
+  real shared ESP are likewise unproven; the code refuses the first two.
 * **The driver executing on the target board.**  Only two software stacks have
   ever run on the board, and neither reached an OS.  **Clover r5176** (the
   current prebuilt release) cleared the screen, printed its `7` stage marker and
@@ -850,6 +877,35 @@ python hw\release\probe_bootusb.py --bochs <bochs.exe> --bios <bios.bin> ^
 [`hw/release/README.md`](hw/release/README.md) documents the image layout, the
 257.5 MiB floor, the write mode, the probe and exactly what the image contains;
 `.github/workflows/release.yml` is the pipeline that publishes it.
+
+The **GPT/ESP install** path has its own tools and probe
+([`hw/install/README.md`](hw/install/README.md)):
+
+```bat
+:: stage 1 (446 bytes), from source; --check re-assembles and fails on drift
+python hw\install\mk_gptstage1.py
+python hw\install\mk_gptstage1.py --check
+python hw\install\mk_gptvbr.py
+
+:: a GPT disk with a FAT32 ESP: the Phase-0 proof image, and its re-parse
+python hw\install\mkgptdisk.py --out out\gpt\esp32.img ^
+    --driver out\release-efi\Sse42HvDxe_prod.efi ^
+    --bootmenu out\bootusb\Sse42HvBootMenu.efi --json out\gpt\esp32.json
+python hw\install\mkgptdisk.py --verify out\gpt\esp32.img
+
+:: boot it (ATA, or as a USB disk with --usb) and assert the menu/driver markers
+python hw\install\probe_gptboot.py --bochs <bochs.exe> --bios <SeaBIOS> ^
+    --vgarom <VGABIOS> --target out\gpt\esp32.img --out-dir out\probe --tag gpt-ata ^
+    --require "SSE42HV-BOOTMENU: begin" --require "driver ACTIVE - KAT passed"
+
+:: the installer without a keyboard (TEST build; the shipped image has no autotest)
+powershell -File .github\scripts\build-bootmenu.ps1 -EdkRoot C:\edk2 -RepoRoot . ^
+    -OutDir out\gpt\autotest1 -Defines SSE42HV_BOOTMENU_INSTALL_AUTOTEST=1
+```
+
+On the machine itself the feature is the **`A`** key of the boot menu: it scans
+every disk read-only, refuses anything it cannot prove safe, and writes only
+after the word `INSTALL` has been typed.
 
 The EDK II module is also buildable directly from its DSC (`Sse42HvDxe.dsc`,
 X64, CLANGPDB or the GCC family).  The build helper scripts are the ones that

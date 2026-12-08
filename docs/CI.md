@@ -1239,6 +1239,38 @@ Same rule as everywhere else in this file: a green `winpe` run is an
 driver is correct on silicon, or that S3 works.  `README.md` §8 remains the
 authoritative list of what is and is not verified.
 
+## The GPT/ESP install arm (added 2026-12-07)
+
+The install feature (`hw/install`, `A` on the boot menu) has its own job,
+`rig.yml` `bootmenu-gpt`, and it is **EXPERIMENTAL / `continue-on-error`** until
+it has passed once on the hosted runner.  It boots GNU/Linux's Bochs against the
+release-candidate bytes of the same commit:
+
+| arm | configuration | what it asserts |
+|---|---|---|
+| Phase 0, ATA | GPT image with a FAT32 ESP as `ata0-master` (drive `0x80`), `slot1=pcivga` | `SSE42HV-BOOTMENU: begin`, `driver ACTIVE - KAT passed`: stage 1 -> ESP VBR -> `\EFILDR20` -> DUET -> the menu, with **no stick** |
+| Phase 0, USB | the same image as an **OHCI USB disk**, both ATA channels disabled | the same two markers: the transport is the only difference |
+| install | the release-candidate stick (a **test-only** build with `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`) as the boot disk, a GPT disk whose ESP is ready but whose MBR code area is zeroes on `ata1-master` | `autotest install verified=1`; the scan refuses the stick (MBR) and installs to the GPT disk |
+| structural | `mkgptdisk.py --verify --require installed` | the firmware wrote the **committed** 446 stage-1 bytes, the ESP VBR with `BPB_HiddSec == StartLBA`, and the four files; the GPT CRCs still verify |
+| installed boot | the installed disk alone as `ata0-master` | `begin` + `driver ACTIVE - KAT passed` + `stage1=0 vbr=0 files=0`: the disk boots the chain **and** the installer is idempotent |
+| uninstall | a `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=2` stick plus the installed disk | `restored_mbr=1`, then `mkgptdisk.py --verify --require absent` |
+| FAT16 | a FAT16 ESP | the installer refuses it with the `FATSz16` reason and lists no installable disk |
+
+The autotest builds are **test-only**: the release image is built without
+`-Defines`, so it does not contain `InstallAutotest()`, and the job's
+`bootmenu-image` half is unchanged by them (the two extra `.efi` files are
+added to the same artifact).
+
+**What a green `bootmenu-gpt` proves:** in Bochs 3.1 + SeaBIOS, with the
+target board's PCI-VGA topology, a GPT disk with a FAT32 ESP boots this
+project's chain without a USB stick; the installer's own writes reproduce the
+reference bytes and read back byte-identical; repair is a no-op on an installed
+disk; uninstall restores the code area; a FAT16 ESP is refused.
+**What it does not prove:** anything about the board, a real Windows ESP
+(`MBR2GPT` or Windows setup), a real BIOS that requires an active MBR partition,
+a 4K-native disk, or BitLocker (the rig's disk has none).  `README.md` §8 and
+`hw/install/README.md` remain authoritative for the unverified list.
+
 ## What CI deliberately does not cover
 
 * **Real hardware.** No board is attached to any runner.  The "Not verified"

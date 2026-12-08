@@ -35,6 +35,7 @@ Two files:
 | `hw/bochs/` | USB-enabled Bochs `config.h`, `config-usb.diff`, `bxversion.h`, VS2019 project files, README and the 2.5 MiB prebuilt `bochs-3.1-usb-uhci-ehci-ohci.exe` | 2.5 MB |
 | `hw/docs/` | all `out/*.md` + `out/*.txt` evidence docs (36 files) and the 129-file workspace `docs\` archive | 1.8 MB |
 | `hw/blobs/` | 18 small, irreplaceable binaries: 4 hypervisor drivers, DUET FV/loaders/launcher/boot sectors, Clover r4428/r4961 `CLOVERX64.EFI`+`boot7`; plus README and `SHA256SUMS` | 6.3 MB |
+| `hw/install/` | the GPT/ESP install feature: `gptstage1.asm` (446-byte stage 1), the two generators, `mkgptdisk.py` (offline GPT/ESP image builder and verifier), `probe_gptboot.py`, the installer (`Sse42HvInstall.c/.h`) and its README - plus two **generated** headers carrying the exact stage-1 and ESP-VBR bytes | 0.3 MB |
 
 The committed payload is about **14 MB**, almost all text. Every binary in
 `hw/blobs/` is <= 1 MiB except the two Clover `CLOVERX64.EFI` (740,032 and
