@@ -250,7 +250,7 @@ boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 9-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the nine patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arm boots the shipped SeaBIOS image, reads the whole flash through RCBA + 0x3020 and asserts the dump is byte-identical to the ROM file (rung 1 of the BIOS-ROM read path, untestable before patch 0009); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the nine patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through RCBA + 0x3020: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder runs rung 1 against a synthetic 1 MiB AMI flash, its dump byte-identical to that file (rung 1 of the BIOS-ROM read path, untestable before patch 0009); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -359,7 +359,7 @@ remains the COM1/COM2 text.
    files; the nine patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
-   result must touch exactly twenty-eight existing files and add three, as `hw/bochs/README.md` section 2 documents (thirty-one files, 2712/7).
+   result must touch exactly twenty-eight existing files and add three, as `hw/bochs/README.md` section 2 documents (thirty-one files, 2766/7).
 2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the seven patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,
@@ -724,11 +724,33 @@ Bochs: a 440FX/PIIX3 machine has no device at `0:1f.0`, no RCBA register and
 no SPI controller, and that document's section 6 says so explicitly.
 `hw/bochs/patches/0009` removes the excuse: an ICH7-style LPC bridge at
 `0:1f.0` with the legacy SPI register file behind it, **read-only**, backed by
-the `romimage` Bochs already loaded.
+the `romimage` Bochs already loaded or by an explicit `BX_ICH7_SPI_FLASH`
+file.
 
-**The arm.**  `boot-spi` (required, no `continue-on-error`) boots the shipped
-SeaBIOS image (`bios.bin-1.16.0`, the ROM the GPT/ESP arms load) as the
-romimage and a CI-only floppy whose boot sector runs `hw/bochs/spi_probe.asm`.
+**Two arms, one job.**  `boot-spi` (required, no `continue-on-error`) runs
+both:
+
+* **controller arm** (`--mode raw`) - the shipped SeaBIOS image
+  (`bios.bin-1.16.0`, the ROM the GPT/ESP arms load) is the flash and the CPU
+  ROM; a CI-only floppy payload (`hw/bochs/spi_probe.asm`) performs the
+  reference register dance, relocates RCBA, attempts a PAGE PROGRAM cycle and
+  an out-of-range read (both must end in `FCERR`), and leaves the dump at
+  `0x50000`.  The host asserts the dump's SHA-256 equals the ROM file's.
+* **reader arm** (`--mode reader`) - the firmware's own reader,
+  `hw/bios/vtx_rom_read.c`, is compiled **unchanged** (`VTX_ROM_READ_ENABLE`,
+  i386 freestanding) and runs inside the guest on top of a tiny injected
+  platform (`hw/bochs/vtx_probe_adapter.c`: PCI config, volatile MMIO, the
+  16550).  Rung 0 is tried first, and its candidate probe always reads the same
+  top-of-memory bytes (the `Base + Size - 0x20` expression wraps to
+  `4 GiB - 0x20` for every size), so with one image playing both roles rung 0
+  always wins.  The arm therefore boots SeaBIOS as the CPU ROM (no AMI/Award
+  marker at its top: rung 0 refuses) and gives the controller a separate
+  synthetic **1 MiB AMI-marked flash** through `BX_ICH7_SPI_FLASH` (the
+  committed synthetic AMI95 fixture at offset 0, `AMIBIOSC` at `size-0x16`).
+  The reader's own 1/2/4/8 MiB list finds the marker at 1 MiB on rung 1 - **no
+  size parameter is passed** - and the dump at `0x200000` must hash-equal that
+  flash file.
+
 The controller is enabled with `BX_ICH7_SPI=1` (patch 0009 is compiled
 unconditionally but instantiated only when asked).  That opt-in is not
 cosmetic: the first attempt made it present on every 440FX machine, and the
@@ -736,39 +758,27 @@ extra PCI function shifted the timing of this workflow's GPT/ESP USB rescan
 arm enough that its first `usbswap` met an OHCI bulk transfer in flight
 (`rig` run 48162532358, `swap-forward` step).  Every arm other than
 `boot-spi` now runs the machine it ran before.
-The payload reads the whole flash through `RCBA + 0x3020`, relocates RCBA,
-attempts a PAGE PROGRAM cycle and an out-of-range read (both must end in
-`FCERR`), and leaves the dump at `0x50000`; `hw/bochs/spi_probe.py` captures it
-with `BX_MEMDUMP` (patch 0003) and **asserts the dump's SHA-256 equals the ROM
-file's SHA-256**.  Byte equality is the proof: the emulated controller
-returned the real image, not a stub.  The arm also asserts the controller's
-own log lines (backing-store size, default RCBA, and the
-`REJECTED - this model is read-only` line), so a green run names the mechanism
-as well as the result.
 
 Locally measured (2026-12-08, MSVC build of baseline + all nine patches):
 
-| item | value |
+| arm | measurement |
 |---|---|
-| romimage | `bios.bin-1.16.0`, 262144 bytes, SHA-256 `1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167` |
-| SPI dump | 262144 bytes, SHA-256 `1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167` (**byte-identical**) |
-| controller | `rcba=0xfed1c000`, `spibar=0xfed1f020`; RCBA relocation ok |
-| refusals | `PAGE PROGRAM` opcode rejected, out-of-range read rejected |
+| raw, romimage | `bios.bin-1.16.0`, 262144 bytes, SHA-256 `1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167` |
+| raw, SPI dump | 262144 bytes, SHA-256 `1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167` (**byte-identical**) |
+| raw, controller | `rcba=0xfed1c000`, `spibar=0xfed1f020`; RCBA relocation ok; PAGE PROGRAM and out-of-range reads refused |
+| reader, flash | synthetic AMI image, 1048576 bytes, SHA-256 `c7b077af280e9c5f42fb89d75f867961171dc04123813975feaeb97185f71a08` |
+| reader, result | `status=OK rung=1 size=0x100000 cycles=0x4001 rcba=0xfed1c000 spibar=0xfed1f020 vendor=8086 device=27b8` |
+| reader, dump | 1048576 bytes, SHA-256 `c7b077af280e9c5f42fb89d75f867961171dc04123813975feaeb97185f71a08` (**byte-identical**) |
 
-**What it proves and what it does not.**  It proves the emulated controller
-returns the exact ROM bytes and that the read-only guarantee holds under a
-deliberately attempted program cycle.  It does **not** prove real ICH7 silicon
-behaves the same way, and it does not exercise the firmware's own
-`VtxReadRom()` (the arm's payload is the reference register dance).  The C
-reader that landed on master during this work (`hw/bios/vtx_rom_read.c`,
-commit `ef22a6d`) uses the same register contract - `SPIS` CDS `0x0004`,
-FCERR `0x0008`, `SPIC` SCGO `0x0002` with opcode slot 2 and DBC in bits 13:8,
-a 16-bit `SPIC` store, `DS` clear - so its sequence is executable against the
-model.  It probes fixed 1/2/4/8 MiB flash sizes and validates an ASUS
-AMI/Award marker, while this model's flash part is exactly the `romimage`
-(a 256 KiB SeaBIOS here), so wiring that reader into this arm needs a
-romimage of a probed size with the expected marker (or a size parameter).
-The contract is listed in `hw/bochs/README.md`, patch 0009.
+**What it proves and what it does not.**  The controller arm proves the
+emulated controller returns the exact ROM bytes and that the read-only
+guarantee holds under a deliberately attempted program cycle.  The reader arm
+proves the *unmodified* `VtxReadRom()` ladder completes rung 1 against that
+controller - its own fixed candidate sizes and marker validation, no size
+parameter - and the dump is the flash.  Neither proves real ICH7 silicon
+behaves the same way; the register facts remain unverified on the board and
+the reader's first hardware execution is still on the board.  The contract
+both sides honour is in `hw/bochs/README.md`, patch 0009.
 ### The Linux guest arms (the 2-CPU arm is part of the required gate since 2026-12-08)
 
 The branch also carries a real Linux guest, because an OS is what makes S3 and

@@ -311,22 +311,29 @@ jobs:
   #
   # Until hw/bochs patch 0009 the 440FX/PIIX3 machine had no device at 0:1f.0,
   # no RCBA register and no SPI controller, so `RCBA + 0x3020` could not be
-  # executed at all (docs/ROM_SELF_ANALYSIS.md section 6).  This job boots the
-  # shipped SeaBIOS image as the romimage, runs hw/bochs/spi_probe.asm from a
-  # CI-only floppy to read the whole flash through the emulated controller, and
-  # asserts the BX_MEMDUMP capture's SHA-256 equals the ROM file's SHA-256.
-  # Byte equality is the proof: the controller returned the real image, not a
-  # stub.  The payload also attempts a PAGE PROGRAM cycle and an out-of-range
-  # read and requires both to end in FCERR, so the read-only guarantee is
-  # measured, not just claimed.  The arm does not depend on the firmware's own
-  # VtxReadRom(): it is the reference register dance, and the contract the C
-  # side must match is in the patch 0009 section of hw/bochs/README.md.
+  # executed at all (docs/ROM_SELF_ANALYSIS.md section 6).  Two arms:
+  #
+  #   raw    - hw/bochs/spi_probe.asm performs the reference register dance
+  #            against the shipped SeaBIOS romimage; the dump must equal it.
+  #   reader - hw/bios/vtx_rom_read.c, compiled unchanged, runs its real
+  #            1/2/4/8 MiB ladder inside the guest.  Rung 0 always aliases the
+  #            CPU ROM, so the arm boots SeaBIOS as the CPU ROM and gives the
+  #            controller a separate synthetic 1 MiB AMI-marked flash
+  #            (BX_ICH7_SPI_FLASH): rung 0 refuses, rung 1 reads the part, and
+  #            the dump must equal that flash.  No size parameter is passed.
+  #
+  # Byte equality is the proof in both arms.  The raw payload also attempts a
+  # PAGE PROGRAM cycle and an out-of-range read (both must end in FCERR), so
+  # the read-only guarantee is measured, not just claimed.  The device is
+  # opt-in (BX_ICH7_SPI=1): an always-present extra PCI function perturbed the
+  # timing-sensitive GPT/ESP USB-rescan arm (rig run 48162532358); every other
+  # arm runs the machine it ran before.
   # ---------------------------------------------------------------------------
   boot-spi:
-    name: ICH7 SPI flash readback - dump == romimage (Linux)
+    name: ICH7 SPI flash readback - controller + reader, dumps == images (Linux)
     needs: [bochs]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Check out the pushed commit
@@ -338,59 +345,82 @@ jobs:
           name: bochs-patched
           path: rig/bochs
 
-      - name: Install NASM
+      - name: Install NASM and the i386 freestanding toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends nasm
+          sudo apt-get install -y -qq --no-install-recommends nasm clang binutils
           nasm -v
+          clang --version | head -1
+          ld --version | head -1
+          objcopy --version | head -1
 
       # A build that silently lost the device must fail here, by name, not in
-      # the boot.  The strings are the model's own: the backing-store line the
-      # probe asserts and the read-only refusal it exercises.
+      # the boot.  The strings are the model's own.
       - name: Prove the SPI controller is compiled into this Bochs
         run: |
           set -euo pipefail
           for s in "ICH7 SPI: flash backing store" \
                    "ICH7 SPI: RCBA = 0x%08x" \
-                   "REJECTED - this model is read-only"; do
+                   "REJECTED - this model is read-only" \
+                   "BX_ICH7_SPI_FLASH"; do
             if ! grep -a -qF -- "$s" rig/bochs/bochs; then
               echo "::error title=SPI CONTROLLER MISSING::this Bochs binary does not contain '$s'"
               exit 1
             fi
           done
-          echo "the patched Bochs contains the ICH7 SPI model and its read-only refusal"
+          echo "the patched Bochs contains the ICH7 SPI model, its refusal and the flash override"
 
-      - name: Boot the probe and require the dump to equal the romimage
+      - name: Arm 1 - reference register dance, dump must equal the romimage
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs
-          python3 hw/bochs/spi_probe.py \
+          python3 hw/bochs/spi_probe.py --mode raw \
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
-            --out-dir rig/spi --seconds 180
+            --out-dir rig/spi/raw --seconds 180
+
+      - name: Arm 2 - the unmodified VtxReadRom ladder, dump must equal the flash
+        run: |
+          set -euo pipefail
+          python3 hw/bochs/spi_probe.py --mode reader \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --cc clang --ld ld --objcopy objcopy \
+            --out-dir rig/spi/reader --seconds 180
 
       - name: Publish the hashes and the read-only evidence
         if: always()
         shell: bash
         run: |
-          if [ -f rig/spi/RESULT_spi.json ]; then
-            echo "::notice title=SPI RESULT::$(tr -d '\n' < rig/spi/RESULT_spi.json | cut -c1-1800)"
-            python3 - <<'PY'
-          import json
-          r = json.load(open("rig/spi/RESULT_spi.json"))
-          print("::notice title=SPI HASHES::rom=%s dump=%s size=%s verdict=%s" % (
-              r["rom"]["sha256"], r["dump"]["sha256"], r["dump"]["size"], r["verdict"]))
+          python3 - <<'PY'
+          import json, os
+          for path, tag in (("rig/spi/raw/RESULT_spi.json", "SPI RAW"),
+                            ("rig/spi/reader/RESULT_vtx_reader.json", "SPI READER")):
+              if not os.path.isfile(path):
+                  print("::error title=%s::missing %s" % (tag, path))
+                  continue
+              r = json.load(open(path))
+              print("::notice title=%s::%s" % (tag, json.dumps(r)[:1800]))
+              if tag == "SPI RAW":
+                  print("::notice title=SPI RAW HASHES::rom=%s dump=%s size=%s verdict=%s" % (
+                      r["rom"]["sha256"], r["dump"]["sha256"], r["dump"]["size"], r["verdict"]))
+              else:
+                  print("::notice title=SPI READER HASHES::flash=%s dump=%s size=%s rung=%s verdict=%s" % (
+                      r["flash"]["sha256"], r["dump"]["sha256"], r["dump"]["size"],
+                      r["vtx_read_rom"].get("rung"), r["verdict"]))
           PY
-          else
-            echo "::error title=SPI RESULT::missing rig/spi/RESULT_spi.json"
-          fi
-          if [ -f rig/spi/com1.out ]; then
-            echo "::notice title=SPI SERIAL::$(tr '\r\n' '  ' < rig/spi/com1.out | cut -c1-1800)"
-          fi
-          if [ -f rig/spi/bochs.log ]; then
-            echo "::notice title=SPI CONTROLLER::$(grep -a 'ICH7 SPI:' rig/spi/bochs.log | tail -6 | tr '\n' ' ' | cut -c1-1800)"
-          fi
+          for f in rig/spi/raw/com1.out rig/spi/reader/vtx_com1.out; do
+            if [ -f "$f" ]; then
+              echo "::notice title=SPI SERIAL $(basename "$f")::$(tr '\r\n' '  ' < "$f" | cut -c1-1600)"
+            fi
+          done
+          for f in rig/spi/raw/bochs.log rig/spi/reader/vtx_bochs.log; do
+            if [ -f "$f" ]; then
+              echo "::notice title=SPI CONTROLLER $(basename "$f")::$(grep -a 'ICH7 SPI:' "$f" | tail -6 | tr '\n' ' ' | cut -c1-1600)"
+            fi
+          done
 
       - name: Upload the SPI evidence
         if: always()

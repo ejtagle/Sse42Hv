@@ -5,15 +5,16 @@
 # and the legacy SPI flash controller at RCBA + 0x3020, so the firmware's
 # rung-1 BIOS-ROM read path can be executed in emulation.  Read-only by
 # design: only the READ opcode (0x03) is executed; every program/erase opcode
-# ends in FCERR and never reaches the backing store, which is the romimage
-# Bochs already loaded.  The device is compiled unconditionally and
-# instantiated only when the harness sets BX_ICH7_SPI=1 on a 440FX machine
-# (see hw/bochs/README.md section 3.9 for the register map, the opcode matrix,
-# the no-RCBA/no-image behaviour and the CI arm that proves the readback
-# byte-for-byte).
+# ends in FCERR and never reaches the backing store.  The flash is the
+# 'romimage' Bochs already loaded, or an explicit read-only file selected with
+# BX_ICH7_SPI_FLASH (needed to run the firmware's own reader: rung 0 always
+# aliases the CPU ROM, so one image cannot play both roles).  The device is
+# compiled unconditionally and instantiated only when the harness sets
+# BX_ICH7_SPI=1 on a 440FX machine (see hw/bochs/README.md section 3.9 for the
+# register map, the opcode matrix, the no-image behaviour and the two CI arms).
 #
 diff --git a/bochs/iodev/pci2isa.cc b/bochs/iodev/pci2isa.cc
-index 1269d89..9ea49e9 100644
+index 1269d89..9ece6f5 100644
 --- a/bochs/iodev/pci2isa.cc
 +++ b/bochs/iodev/pci2isa.cc
 @@ -41,6 +41,7 @@
@@ -72,7 +73,7 @@ index 1269d89..9ea49e9 100644
  }
  
  void bx_piix3_c::register_state(void)
-@@ -524,4 +552,475 @@ void bx_piix3_c::debug_dump(int argc, char **argv)
+@@ -524,4 +552,528 @@ void bx_piix3_c::debug_dump(int argc, char **argv)
  }
  #endif
  
@@ -211,10 +212,16 @@ index 1269d89..9ea49e9 100644
 +  s.rom = NULL;
 +  s.rom_size = 0;
 +  s.rom_ok = false;
++  s.rom_owned = false;
 +}
 +
 +bx_ich7_spi_c::~bx_ich7_spi_c()
 +{
++  if (s.rom_owned && (s.rom != NULL)) {
++    free(s.rom);
++    s.rom = NULL;
++    s.rom_owned = false;
++  }
 +  BX_DEBUG(("Exit"));
 +}
 +
@@ -233,6 +240,48 @@ index 1269d89..9ea49e9 100644
 +  s.rom = BX_MEM_THIS get_bios_rom_image(&s.rom_size);
 +  s.rom_ok = (s.rom != NULL);
 +
++  // Optional explicit flash file.  The default backing store is the system
++  // BIOS image ('romimage'), which is what a real board's flash contains.  The
++  // override exists so a test can run the firmware's actual read ladder against
++  // a flash image of a standard size without replacing the boot firmware: the
++  // ladder's rung 0 aliases the CPU's ROM at the top of 4 GiB, so with both
++  // roles played by one file rung 0 always wins and rung 1 is never reached.
++  // This file is read-only and is never written by this model.
++  {
++    const char *flash_path = getenv("BX_ICH7_SPI_FLASH");
++    if ((flash_path != NULL) && (flash_path[0] != '\0')) {
++      s.rom = NULL;
++      s.rom_size = 0;
++      s.rom_ok = false;
++      {
++        FILE *fp = fopen(flash_path, "rb");
++        if (fp == NULL) {
++          BX_ERROR(("ICH7 SPI: cannot open BX_ICH7_SPI_FLASH='%s'; every cycle will fail with FCERR",
++                    flash_path));
++        } else {
++          long len = -1;
++          if ((fseek(fp, 0, SEEK_END) == 0) && ((len = ftell(fp)) > 0) &&
++              (fseek(fp, 0, SEEK_SET) == 0)) {
++            Bit8u *buf = (Bit8u *)malloc((size_t)len);
++            if ((buf != NULL) && (fread(buf, 1, (size_t)len, fp) == (size_t)len)) {
++              s.rom = buf;
++              s.rom_size = (Bit32u)len;
++              s.rom_ok = true;
++              s.rom_owned = true;
++            } else {
++              free(buf);
++              BX_ERROR(("ICH7 SPI: could not read %ld bytes from BX_ICH7_SPI_FLASH='%s'",
++                        len, flash_path));
++            }
++          } else {
++            BX_ERROR(("ICH7 SPI: could not size BX_ICH7_SPI_FLASH='%s'", flash_path));
++          }
++          fclose(fp);
++        }
++      }
++    }
++  }
++
 +  reset(0);
 +
 +  if (!DEV_register_pci_handlers(this, &s.devfunc, BX_PLUGIN_PCI2ISA,
@@ -242,10 +291,15 @@ index 1269d89..9ea49e9 100644
 +  }
 +
 +  if (s.rom_ok) {
-+    BX_INFO(("ICH7 SPI: flash backing store is the %u-byte system BIOS image (read-only)",
-+             (unsigned)s.rom_size));
++    if (s.rom_owned) {
++      BX_INFO(("ICH7 SPI: flash backing store is the %u-byte BX_ICH7_SPI_FLASH file (read-only)",
++               (unsigned)s.rom_size));
++    } else {
++      BX_INFO(("ICH7 SPI: flash backing store is the %u-byte system BIOS image (read-only)",
++               (unsigned)s.rom_size));
++    }
 +  } else {
-+    BX_ERROR(("ICH7 SPI: no system BIOS image loaded (romimage); every SPI cycle will fail with FCERR"));
++    BX_ERROR(("ICH7 SPI: no flash image; every SPI cycle will fail with FCERR"));
 +  }
 +}
 +
@@ -402,7 +456,7 @@ index 1269d89..9ea49e9 100644
 +  if (!s.rom_ok) {
 +    s.fcerr = true;
 +    s.cds = true;
-+    BX_ERROR(("ICH7 SPI: READ refused - no system BIOS image was loaded (romimage)"));
++    BX_ERROR(("ICH7 SPI: READ refused - no flash image is loaded (neither 'romimage' nor BX_ICH7_SPI_FLASH)"));
 +    return;
 +  }
 +  if (((Bit64u)addr + count) > (Bit64u)s.rom_size) {
@@ -549,10 +603,10 @@ index 1269d89..9ea49e9 100644
 +}
  #endif /* BX_SUPPORT_PCI */
 diff --git a/bochs/iodev/pci2isa.h b/bochs/iodev/pci2isa.h
-index 76ff6d8..f26ebcc 100644
+index 76ff6d8..15d7fa6 100644
 --- a/bochs/iodev/pci2isa.h
 +++ b/bochs/iodev/pci2isa.h
-@@ -68,4 +68,63 @@ private:
+@@ -68,4 +68,64 @@ private:
  #endif
  };
  
@@ -610,6 +664,7 @@ index 76ff6d8..f26ebcc 100644
 +    Bit8u  *rom;
 +    Bit32u rom_size;
 +    bool   rom_ok;
++    bool   rom_owned;   // rom points at a BX_ICH7_SPI_FLASH buffer (free it)
 +  } s;
 +};
 +
