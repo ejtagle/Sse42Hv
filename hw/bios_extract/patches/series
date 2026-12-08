@@ -1,0 +1,12 @@
+# Apply in this order to a clean coreboot/bios_extract tree at the pinned
+# upstream commit 0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0.  From the
+# directory that contains src/:
+#
+#   git -c core.autocrlf=false apply -p1 </path/to/0001-....patch
+#
+# See ../README.md sections 2 and 3.  The committed tree in this directory is
+# already upstream + this series; the patches are kept so the fix can be
+# reviewed, re-applied to a fresh clone, and offered upstream.
+0001-lh5-bound-the-output-and-report-decode-failures.patch
+0002-ami95-validate-the-part-chain-and-bound-the-expansion.patch
+0003-ami95-fail-the-run-when-a-part-did-not-extract.patch

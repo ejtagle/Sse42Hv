@@ -1,0 +1,43 @@
+diff --git a/src/ami.c b/src/ami.c
+index f7799cd..507c9c8 100644
+--- a/src/ami.c
++++ b/src/ami.c
+@@ -154,10 +154,10 @@ Bool
+ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 	     uint32_t AMIBOffset, uint32_t ABCOffset)
+ {
+-	Bool Compressed;
++	Bool Compressed, Failed = FALSE;
+ 	uint32_t Offset;
+ 	char Date[9];
+-	int i, PartCount = 0;
++	int i, PartCount = 0, PartsFailed = 0;
+ 	struct {
+ 		uint32_t Header;	/* file offset of the part header */
+ 		uint32_t Data;		/* file offset of its packed payload */
+@@ -432,9 +432,11 @@ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 			munmap(Buffer, (int)ExpandedSize);
+ 		}
+ 
+-		if (PartFailed)
++		if (PartFailed) {
+ 			remove(filename);
+-		else {
++			Failed = TRUE;
++			PartsFailed++;
++		} else {
+ 			Parts[PartCount].Header = PartOffset;
+ 			Parts[PartCount].Data = DataOffset;
+ 			Parts[PartCount].Size = PackedSize;
+@@ -455,5 +457,10 @@ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 			    le16toh(part->PrePartLo);
+ 	}
+ 
+-	return TRUE;
++	if (PartsFailed)
++		fprintf(stderr,
++			"Error: %d part(s) failed to extract; the output is incomplete.\n",
++			PartsFailed);
++
++	return Failed ? FALSE : TRUE;
+ }

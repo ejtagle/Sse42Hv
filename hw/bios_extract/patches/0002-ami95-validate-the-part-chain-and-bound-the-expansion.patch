@@ -1,0 +1,252 @@
+diff --git a/src/ami.c b/src/ami.c
+index 22fc031..f7799cd 100644
+--- a/src/ami.c
++++ b/src/ami.c
+@@ -122,6 +122,31 @@ static char *AMI95ModuleNameGet(uint8_t ID)
+ 	return NULL;
+ }
+ 
++/*
++ * Do [Start1, Start1 + Length1) and [Start2, Start2 + Length2) intersect?
++ * The lengths come from the image, so use 64-bit arithmetic for the ends.
++ */
++static Bool
++AMI95RangeOverlaps(uint32_t Start1, uint32_t Length1,
++		   uint32_t Start2, uint32_t Length2)
++{
++	uint64_t End1 = (uint64_t)Start1 + Length1;
++	uint64_t End2 = (uint64_t)Start2 + Length2;
++
++	return (Start1 < End2) && (Start2 < End1);
++}
++
++/*
++ * 0xff is erased flash and 0xfe is not an AMI module ID; a chain that walks
++ * into padding or into a payload usually lands on one of them.  Any other ID
++ * is accepted, named or not: OEMs use module IDs outside AMI's table.
++ */
++static Bool
++AMI95PartIDPlausible(uint8_t PartID)
++{
++	return (PartID != 0xFF) && (PartID != 0xFE);
++}
++
+ /*
+  *
+  */
+@@ -132,7 +157,12 @@ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 	Bool Compressed;
+ 	uint32_t Offset;
+ 	char Date[9];
+-	int i;
++	int i, PartCount = 0;
++	struct {
++		uint32_t Header;	/* file offset of the part header */
++		uint32_t Data;		/* file offset of its packed payload */
++		uint32_t Size;		/* packed payload length */
++	} Parts[0x80];
+ 
+ 	struct abc {
+ 		const char AMIBIOSC[8];
+@@ -227,9 +257,40 @@ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 	for (i = 0; i < 0x80; i++) {
+ 		char filename[64], *ModuleName;
+ 		unsigned char *Buffer;
+-		int BufferSize, ROMSize, Result;
++		uint32_t PartOffset, DataOffset, PackedSize, ExpandedSize;
++		int HeaderSize, j;
++		Bool PartFailed = FALSE, PayloadFits;
++
++		/*
++		 * The chain carries absolute ROM addresses and the image is
++		 * mapped at BIOSOffset; a link outside that window is not a part
++		 * and must not be dereferenced.
++		 */
++		if (Offset < (uint32_t)BIOSOffset) {
++			fprintf(stderr,
++				"Error: part address 0x%05X is below the image base 0x%05X; stopping the chain\n",
++				Offset, BIOSOffset);
++			return FALSE;
++		}
++
++		PartOffset = Offset - BIOSOffset;
++		if ((PartOffset >= (uint32_t)BIOSLength) ||
++		    ((uint32_t)BIOSLength - PartOffset <
++		     (uint32_t)sizeof(struct part))) {
++			fprintf(stderr,
++				"Error: part address 0x%05X is outside the %d-byte image; stopping the chain\n",
++				Offset, BIOSLength);
++			return FALSE;
++		}
++
++		part = (struct part *)(BIOSImage + PartOffset);
+ 
+-		part = (struct part *)(BIOSImage + (Offset - BIOSOffset));
++		if (!AMI95PartIDPlausible(part->PartID)) {
++			fprintf(stderr,
++				"Error: part at 0x%05X: implausible module ID 0x%02X; stopping the chain\n",
++				PartOffset, part->PartID);
++			return FALSE;
++		}
+ 
+ 		if (part->IsComprs & 0x80)
+ 			Compressed = FALSE;
+@@ -252,31 +313,42 @@ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 			sprintf(filename, "amibody_%02x.rom", part->PartID);
+ 
+ 		if (Compressed) {
+-			ROMSize = le32toh(part->ROMSize);
+-			BufferSize = le32toh(part->ExpSize);
++			HeaderSize = 0x14;
++			PackedSize = le32toh(part->ROMSize);
++			ExpandedSize = le32toh(part->ExpSize);
+ 		} else {
+-			BufferSize = le16toh(part->CSize);
+-			if (!BufferSize || (BufferSize == 0xFFFF)) {
+-				bigpart =
+-				    (struct bigpart *)(BIOSImage +
+-						       (Offset - BIOSOffset) -
+-						       sizeof(struct bigpart));
+-				BufferSize = le32toh(bigpart->CSize);
++			uint32_t PlainSize = le16toh(part->CSize);
++
++			HeaderSize = 0x0C;
++			if (!PlainSize || (PlainSize == 0xFFFF)) {
++				if (PartOffset < sizeof(struct bigpart)) {
++					fprintf(stderr,
++						"Error: part at 0x%05X: big-part length before the image start; stopping the chain\n",
++						PartOffset);
++					return FALSE;
++				}
++				bigpart = (struct bigpart *)(BIOSImage +
++							     PartOffset -
++							     sizeof(struct bigpart));
++				PlainSize = le32toh(bigpart->CSize);
+ 			}
+-			ROMSize = BufferSize;
++			PackedSize = PlainSize;
++			ExpandedSize = PlainSize;
+ 		}
+ 
++		DataOffset = PartOffset + HeaderSize;
++
+ 		if (Compressed)
+ 			printf("0x%05X (%6d bytes)", Offset - BIOSOffset + 0x14,
+-			       ROMSize);
++			       (int)PackedSize);
+ 		else
+ 			printf("0x%05X (%6d bytes)", Offset - BIOSOffset + 0x0C,
+-			       ROMSize);
++			       (int)PackedSize);
+ 
+ 		printf(" -> %-20s", filename);
+ 
+ 		if (Compressed)
+-			printf(" (%6d bytes)", BufferSize);
++			printf(" (%6d bytes)", (int)ExpandedSize);
+ 		else
+ 			printf("               ");
+ 
+@@ -286,25 +358,87 @@ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 		else
+ 			printf("\n");
+ 
+-		Buffer = MMapOutputFile(filename, BufferSize);
+-		if (!Buffer)
+-			return FALSE;
++		/*
++		 * The packed payload, and therefore everything the decoder may
++		 * read from it, has to fit in the mapped image.  For a stored
++		 * part this is also the memcpy() bound.
++		 */
++		PayloadFits = (DataOffset <= (uint32_t)BIOSLength) &&
++			      (PackedSize <= (uint32_t)BIOSLength - DataOffset);
++		if (!PayloadFits) {
++			fprintf(stderr,
++				"Error: part at 0x%05X: %u packed bytes at 0x%05X do not fit in the %d-byte image\n",
++				PartOffset, PackedSize, DataOffset, BIOSLength);
++			PartFailed = TRUE;
++		}
+ 
+-		Result = 0;
+-		if (Compressed)
+-			Result = LH5Decode(BIOSImage + (Offset - BIOSOffset) + 0x14,
+-					   ROMSize, Buffer, BufferSize);
+-		else
+-			memcpy(Buffer, BIOSImage + (Offset - BIOSOffset) + 0x0C,
+-			       BufferSize);
++		/*
++		 * ExpSize sizes the output mapping and is read from the image:
++		 * a module cannot expand to more than the whole ROM image.
++		 */
++		if (Compressed &&
++		    (!ExpandedSize || (ExpandedSize > (uint32_t)BIOSLength))) {
++			fprintf(stderr,
++				"Error: part at 0x%05X: expanded size %u does not fit in the %d-byte image (packed %u bytes)\n",
++				PartOffset, ExpandedSize, BIOSLength, PackedSize);
++			PartFailed = TRUE;
++		}
+ 
+-		munmap(Buffer, BufferSize);
++		/*
++		 * The chain partitions the ROM: no two parts may claim the same
++		 * bytes.  A header inside an earlier payload (or a payload over
++		 * an earlier header) is a mis-parse, not a part.
++		 */
++		for (j = 0; (j < PartCount) && PayloadFits; j++) {
++			if (AMI95RangeOverlaps(PartOffset,
++					       (uint32_t)sizeof(struct part),
++					       Parts[j].Header,
++					       (uint32_t)sizeof(struct part)) ||
++			    AMI95RangeOverlaps(PartOffset,
++					       (uint32_t)sizeof(struct part),
++					       Parts[j].Data, Parts[j].Size) ||
++			    AMI95RangeOverlaps(DataOffset, PackedSize,
++					       Parts[j].Header,
++					       (uint32_t)sizeof(struct part)) ||
++			    AMI95RangeOverlaps(DataOffset, PackedSize,
++					       Parts[j].Data, Parts[j].Size)) {
++				fprintf(stderr,
++					"Error: part at 0x%05X: data at 0x%05X (%u bytes) overlaps part at 0x%05X\n",
++					PartOffset, DataOffset, PackedSize,
++					Parts[j].Header);
++				PartFailed = TRUE;
++				break;
++			}
++		}
+ 
+-		if (Result) {
+-			fprintf(stderr,
+-				"Error: failed to decode %s (%d packed bytes into %d bytes); not extracted\n",
+-				filename, ROMSize, BufferSize);
++		if (!PartFailed) {
++			Buffer = MMapOutputFile(filename, (int)ExpandedSize);
++			if (!Buffer)
++				return FALSE;
++
++			if (Compressed) {
++				if (LH5Decode(BIOSImage + DataOffset,
++					      (int)PackedSize, Buffer,
++					      (int)ExpandedSize)) {
++					fprintf(stderr,
++						"Error: part at 0x%05X: LH5 decode of %u packed bytes into %u bytes failed; not extracted\n",
++						PartOffset, PackedSize,
++						ExpandedSize);
++					PartFailed = TRUE;
++				}
++			} else
++				memcpy(Buffer, BIOSImage + DataOffset, PackedSize);
++
++			munmap(Buffer, (int)ExpandedSize);
++		}
++
++		if (PartFailed)
+ 			remove(filename);
++		else {
++			Parts[PartCount].Header = PartOffset;
++			Parts[PartCount].Data = DataOffset;
++			Parts[PartCount].Size = PackedSize;
++			PartCount++;
+ 		}
+ 
+ 		if ((le16toh(part->PrePartHi) == 0xFFFF)

@@ -328,3 +328,107 @@ jobs:
             echo "Not exercised: the colour and alpha containers (no C decoder in this tree, unused by the firmware),"
             echo "the antialiased font container (rejected by design) and the FreeType importers (opt-in, see docs/fonts/README.md)."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # The bios_extract fork (hw/bios_extract).  The ROM it was written for is not
+  # redistributable, so the behaviour is pinned by the synthetic AMI95 images
+  # in hw/bios_extract/tests/fixtures: two valid LH5 parts around the measured
+  # 51,753,006-byte ExpSize, a part whose stream is not LH5, a chain link into
+  # padding and a link outside the image.  What this job proves is that the
+  # committed tree really is upstream + the three patches, that it builds on
+  # POSIX, and that the patched tool rejects the bad parts and still expands the
+  # good ones byte-for-byte.  It says nothing about the real ROM (one-off, see
+  # hw/bios_extract/README.md section 7).
+  # ---------------------------------------------------------------------------
+  bios-extract:
+    name: bios_extract - series applies, POSIX build, corrupt AMI95 part rejected
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      # Same discipline as the Bochs and DUET series: the patch bytes are
+      # pinned, the series count is fixed, and the series is applied to the
+      # exact upstream commit it was generated against.
+      - name: The series is pinned (SHA256SUMS) and lists three patches
+        run: |
+          set -euo pipefail
+          ( cd hw/bios_extract/patches && sha256sum -c SHA256SUMS )
+          mapfile -t patches < <(grep -v '^\s*#' hw/bios_extract/patches/series | grep -v '^\s*$' | tr -d '\r')
+          test "${#patches[@]}" -eq 3 || { echo "expected 3 patches, series lists ${#patches[@]}"; exit 1; }
+          echo "series: ${patches[*]}"
+
+      - name: Fork == coreboot/bios_extract 0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0 + the series
+        run: |
+          set -euo pipefail
+          BIOS_EXTRACT_SHA=0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0
+          repo_root="$PWD"
+          work="$(mktemp -d)"
+          git init -q "$work/upstream"
+          git -C "$work/upstream" remote add origin https://github.com/coreboot/bios_extract
+          git -C "$work/upstream" fetch -q --depth 1 origin "$BIOS_EXTRACT_SHA"
+          git -C "$work/upstream" checkout -q FETCH_HEAD
+          test "$(git -C "$work/upstream" rev-parse HEAD)" = "$BIOS_EXTRACT_SHA"
+
+          mapfile -t patches < <(grep -v '^\s*#' hw/bios_extract/patches/series | grep -v '^\s*$' | tr -d '\r')
+          for patch in "${patches[@]}"; do
+            echo "applying $patch"
+            git -C "$work/upstream" -c core.autocrlf=false apply -p1 "$repo_root/hw/bios_extract/patches/$patch"
+          done
+
+          # The committed tree is the fork.  Compare every upstream file byte
+          # for byte; the repo-only material (the series itself, the MSVC
+          # recipe, the tests, our README.md) is not part of the fork.
+          diff -r -x .git -x patches -x msvc -x tests -x README.md "$work/upstream" hw/bios_extract
+          echo "fork == coreboot/bios_extract $BIOS_EXTRACT_SHA + ${#patches[@]} patches"
+          echo "work=$work" >> "$GITHUB_ENV"
+
+      - name: POSIX build, then the corrupt-part self-test
+        run: |
+          set -euo pipefail
+          make -C "$work/upstream" bios_extract
+          python3 hw/bios_extract/tests/selftest.py --tool "$work/upstream/bios_extract"
+
+      - name: Summary - what this job just proved, and what it did not
+        if: always()
+        run: |
+          {
+            echo "### bios_extract (fork of coreboot/bios_extract)"
+            echo ""
+            echo "- The three patches are byte-pinned by SHA256SUMS and apply to upstream 0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0 in order."
+            echo "- The committed tree equals that upstream commit + the series (38 upstream files, 4 changed by the 3 patches)."
+            echo "- The patched tool builds with the upstream Makefile on Linux."
+            echo "- The synthetic AMI95 fixtures: the 51,753,006-byte ExpSize part and the non-LH5 part are rejected with their named diagnostics and no output file, while the valid LH5 parts decode byte-for-byte and the run exits non-zero."
+            echo "- A chain link into padding and a link outside the image are stopped with a named error."
+            echo ""
+            echo "Not exercised: the real ROM (not redistributable; one-off analysis), and the award/phoenix call sites (compile-checked only)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # The MSVC recipe is not the CI build (POSIX is), but it is the build the
+  # original measurement used, and an unmaintained Windows path is how a
+  # platform-specific shim rots.  Same fixture test as the Linux job.
+  # ---------------------------------------------------------------------------
+  bios-extract-msvc:
+    name: bios_extract - MSVC build and the same corrupt-part self-test
+    runs-on: windows-2022
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: cmd
+        run: |
+          python --version
+          where cl || echo "cl is not on PATH yet; build.bat loads vcvars itself"
+
+      - name: Build with MSVC
+        shell: cmd
+        run: call hw\bios_extract\msvc\build.bat
+
+      - name: The corrupt AMI95 part is rejected and the good parts decode
+        run: python hw/bios_extract/tests/selftest.py --tool hw/bios_extract/msvc/bios_extract.exe
