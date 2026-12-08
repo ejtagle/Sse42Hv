@@ -133,10 +133,14 @@ Results on this branch:
   the 8 (rounding mode, suppress) configurations**, plus 2^26 random doubles
   each: 34,359,738,368 + 536,870,912 cases, **0 divergences**.
 
-The in-guest KAT (`EmulatorKATSse41.h`, 1048 rows generated from the oracle)
-replays every opcode in register form, memory form, and the `REX.W` forms,
-through the real emulator at boot; `SSE41_KAT` fails the boot if any row
-diverges.  `SSE41_COVERAGE`, `SSE41_ALIGN_*`, `SSE41_PEXTRW_C5_MEM`,
+The in-guest KAT replays the **1,048 rows** of the SSE4.1 oracle table
+(`EmulatorKATSse41.h`) - one instruction per row, so 1,048 instruction replays,
+not a count of opcodes - through the real emulator at boot.  The table covers
+every opcode in register form, memory form, and the `REX.W` forms; `SSE41_KAT`
+fails the boot if any row diverges, and the KAT logs
+`[KAT] 1048 SSE4.1 oracle rows` so CI's COM2 capture carries the number.  The
+PCMPxSTRx table is a separate table with **1,049 rows**, replayed by the
+`PCMPXSTR_*` KATs.  `SSE41_COVERAGE`, `SSE41_ALIGN_*`, `SSE41_PEXTRW_C5_MEM`,
 `SSE41_FP_XM` and `SSE41_PINSRQ_PEXTRQ` pin the table size, the Type-4/Type-5
 alignment split (including `MXCSR.MM`), the 0F C5 register-only rule, the #XM
 path, and the `pinsrq`/`pextrq` fix.

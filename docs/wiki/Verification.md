@@ -20,11 +20,11 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 | `verify.yml` | every push + PR | the repository is internally consistent: the Bochs 5-patch and DUET 7-patch series still apply to their pinned upstream commits, `MANIFEST.sha256` parses with no duplicates, every KAT definition has a call site, every hand-written `.S` declares its x86-64 ABI, the loader does not offset a physical ELF entry again, SPDX headers and licence files are present, the pushed range has no whitespace defects | nothing is compiled or executed |
 | `verify.yml` `tools` | every push + PR | the GfxPack round trip (six faces, blob-exact and pixel-exact), the freestanding decoder, the logo aspect and the proportional layout | the colour/alpha containers, the antialiased container and the FreeType importers, which are not exercised |
 | `build.yml` | pushes to `master` + PRs | the driver compiles **warning-free** as five profiles (`prod`, `lin`, `diag`, `x2`, `s3test`), the identity banner is present in every `.efi`, the ISA guard passes, and the DUET firmware volume rebuilds to the committed blob | the images are never booted; no PCD combination is exercised |
-| `rig.yml` | pushes to `master` + PRs | Bochs and OVMF build from pinned sources, the driver loads as a DXE driver, the KAT reports **0 failed**, the verbose guest self-test passes **in VMX non-root**, the deferred `VMLAUNCH` fires inside `ExitBootServices`, and a post-launch guest CPUID returns this hypervisor's own `Sse42HvDxe` signature, with no triple fault, VM-entry failure or reset | real silicon, S3, a real OS, the DUET/CSM image, or a 2-vCPU launch |
+| `rig.yml` | pushes to `master` + PRs | Bochs and OVMF build from pinned sources, the driver loads as a DXE driver, the KAT reports **0 failed**, the verbose guest self-test passes **in VMX non-root**, the deferred `VMLAUNCH` fires inside `ExitBootServices`, and a post-launch guest CPUID returns this hypervisor's own `Sse42HvDxe` signature, with no triple fault, VM-entry failure or reset; the GPT/ESP chain boots over ATA and OHCI USB, installs, reboots, uninstalls and refuses a FAT16 ESP, and the release image boots on the target board's PCI-VGA topology | real silicon, S3, a real OS, the DUET/CSM image, or a 2-vCPU launch |
 | `winpe.yml` | `workflow_dispatch` + nightly | a real Microsoft **WinPE** boots on an OVMF that embeds the driver and **no launcher**: OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, the Windows loader calls `ExitBootServices` under the hypervisor, and (budget permitting) WinPE user mode reports its processor count | a full Windows installation, S3, the legacy chain, or hardware |
 | `release.yml` | `workflow_run` of the three gates | the distribution gate: `gate -> image -> probe -> publish`, where `publish` needs a **passing probe**, and the probe boots the image over OHCI USB and ATA with the USB arm's ATA channels disabled | anything about a stick made from the image on a real machine |
-| `rig.yml` `bootmenu-gpt` | per push | the GPT/ESP install path: the disk boots the chain with no stick (ATA and USB), the installer writes the committed bytes and reads them back, repair is a no-op, uninstall restores the code area, FAT16 is refused | a real Windows-created ESP, a 4K-native disk, BitLocker, or the board |
-| `rig.yml` `bootmenu-pcivga` | per push, labelled EXPERIMENTAL in `docs/CI.md` | the target board's **PCI-VGA** topology, where the DUET thunk used to triple-fault at BDS | the board's own IGD VGA BIOS, or a reset-loop observation on silicon |
+| `rig.yml` `bootmenu-gpt` | per push, **required** | the GPT/ESP install path: the disk boots the chain with no stick (ATA and USB), the installer writes the committed bytes and reads them back, repair is a no-op, uninstall restores the code area, FAT16 is refused | a real Windows-created ESP, a 4K-native disk, BitLocker, or the board |
+| `rig.yml` `bootmenu-pcivga` | per push, **required** since 2026-12-08 | the target board's **PCI-VGA** topology, where the DUET thunk used to triple-fault at BDS | the board's own IGD VGA BIOS, or a reset-loop observation on silicon |
 | `rig.yml` Linux arms | per push, **EXPERIMENTAL** | the 2-CPU, x2APIC and 2-vCPU S3 Linux boot arms | they are **not green** and are not part of the required gate |
 
 Job and step names deliberately say "emulated" and "compiled, not booted", so a
@@ -149,8 +149,9 @@ way - that has never been observed.  See [Limitations](Limitations).
   2-vCPU configuration, so S3 stays the (experimental) OVMF arm's business.
 * **Clover as a CI boot environment.**  The Clover legacy-BIOS chain exists as
   local rig work only; no CI job boots Clover.
-* **The USB boot path in the required gate.**  The release gate's USB arms and
-  the `bootmenu-gpt` USB arm run it; the required `rig` gate does not.  One known
+* **USB transport on silicon.**  The release gate's USB arms and the required
+  `rig` gate's `bootmenu-gpt` USB arm run it in Bochs; no runner has a real USB
+  stick on the board.  One known
   Bochs limitation is recorded rather than hidden: the USB boot
   path with **entry-time** launch dies inside Bochs's SMM/RSM VMX-restore path,
   not in driver code; the same driver and image pass with an ATA boot disk.

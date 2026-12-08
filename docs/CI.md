@@ -229,7 +229,7 @@ boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path **in the required gate** (the EXPERIMENTAL `bootmenu-gpt` job and the release gate run the legacy-BIOS USB transport), or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -522,18 +522,17 @@ the per-address list and what remains unchecked (DUET's 16/32-bit prefix,
 ### `rig.yml` - the emulated boot
 
 The required jobs are `bochs`, `kernel` (the Linux guest build), `ovmf` (the
-three firmware variants) and `boot` (the original single-vCPU launcher arm).
-The three Linux guest boot arms are separate, experimental
-(`continue-on-error`) jobs described in "The Linux guest arms" below; they do
-not gate the run while they are blocked.  Two more experimental jobs carry the
-boot-menu matrix's Linux cell: `bootmenu-image` (windows-2022 - the
+three firmware variants), `boot` (the original single-vCPU launcher arm),
+`kat-profiles` (shipping vs diagnostic KAT parity), `bootmenu-image` (the
 release-candidate image from this commit, built exactly as the release gate
-builds it) and `bootmenu-linux` (ubuntu-latest - the image as the legacy-BIOS
-boot disk with `harness/SelfTest.efi` on a second ATA disk).  Both are
-`continue-on-error` and named EXPERIMENTAL until the arm has passed once; see
-"The boot matrix" above.  A third experimental job, `bootmenu-pcivga`, boots
-that same image with `slot1=pcivga` (the target board's graphics topology) and
-is described under "The board's PCI *VGA*" below.
+builds it), `bootmenu-gpt` (the GPT/ESP install arm) and `bootmenu-pcivga` (the
+target board's PCI-VGA topology).  The three Linux guest boot arms are
+separate, experimental (`continue-on-error`) jobs described in "The Linux guest
+arms" below; they do not gate the run while they are blocked.  The boot-menu
+matrix's Linux cell is `bootmenu-linux` (ubuntu-latest - the image as the
+legacy-BIOS boot disk with `harness/SelfTest.efi` on a second ATA disk), which
+is `continue-on-error` and named EXPERIMENTAL until it has passed once; see
+"The boot matrix" above.
 
 Each required job is cached by the exact upstream input:
 
@@ -1293,9 +1292,9 @@ authoritative list of what is and is not verified.
 ## The GPT/ESP install arm (added 2026-12-07)
 
 The install feature (`hw/install`, `A` on the boot menu) has its own job,
-`rig.yml` `bootmenu-gpt`, and it is **EXPERIMENTAL / `continue-on-error`** until
-it has passed once on the hosted runner.  It boots GNU/Linux's Bochs against the
-release-candidate bytes of the same commit:
+`rig.yml` `bootmenu-gpt`.  It is a **required** job since 2026-12-08: it boots
+GNU/Linux's Bochs against the release-candidate bytes of the same commit, first
+on ATA and then through an OHCI USB disk:
 
 | arm | configuration | what it asserts |
 |---|---|---|
@@ -1312,12 +1311,42 @@ The autotest builds are **test-only**: the release image is built without
 `bootmenu-image` half is unchanged by them (the two extra `.efi` files are
 added to the same artifact).
 
+**First failure, first green, and the gate.**  The first hosted run,
+**47955336341** (commit `bec5098`, 2026-12-08), failed at Arm 1+2: `phase0-ata`
+passed, but `phase0-usb` lasted 2.0 s, wrote no COM1 bytes and was reported as
+missing `SSE42HV-BOOTMENU: begin` and `driver ACTIVE - KAT passed` - the hosted
+Bochs had been built without the OHCI model (`usb_ohci: enabled=1` was
+rejected).  `f526941` made that case a recorded **SKIPPED** instead of a pass,
+and run **47956503961** was the first green job (USB arm skipped); `87cb281`
+built UHCI/OHCI/EHCI into the rig's Bochs (its own run, **47965856322**, failed
+in that Bochs build and skipped this job); and **47966385377** (commit
+`64a4613`) was the first run in which every arm that existed then - phase0 ATA
+and USB, install, installed-boot, uninstall, FAT16 and its negative control -
+**executed and passed**.  Runs **47962786784**, **47967975578**, **47968098453**
+and **47971975014** have been green since.  On the tip **`a35e401`** (run
+**47971975014**, job **147160880422**) every arm passed again: phase0 ATA
+25.4 s, phase0 USB 33.0 s, install 30.4 s, installed-boot 26.1 s, uninstall
+29.3 s, FAT16 18.9 s, FAT16 negative control 31.3 s.  `continue-on-error` was
+therefore removed and the job renamed from "GPT/ESP install - EXPERIMENTAL, not
+required" to "GPT/ESP install"; a failure now fails the required `rig` gate.
+
+**Added and awaiting CI evidence.**  A further arm - a same-size rewrite of
+`\EFI\BOOT\BOOTX64.EFI` that must be reported as `verdict=ESP files differ`
+before repair, repaired with `verified=1 files=1`, and `healthy` again after
+it - plus `uefi=yes` in the install/installed-boot requirements are being added
+to this job.  They are green in the local Windows Bochs rig but had not run on
+the hosted runner when this promotion landed, so they gate the moment they are
+committed; if either fails there, it names a repair-path defect, not a reason
+to re-add the job-level `continue-on-error`.
+
 **What a green `bootmenu-gpt` proves:** in Bochs 3.1 + SeaBIOS, with the
 target board's PCI-VGA topology, a GPT disk with a FAT32 ESP boots this
 project's chain without a USB stick, **through both transports** - the same
 image as an ATA disk and as an OHCI USB disk.  The installer's own writes
 reproduce the reference bytes and read back byte-identical; repair is a no-op
 on an installed disk; uninstall restores the code area; a FAT16 ESP is refused.
+Since 2026-12-08 this is a required `rig` job, so a green `rig` check now means
+this ran and passed.
 
 **What it does not prove:** anything about the board, a real Windows ESP
 (`MBR2GPT` or Windows setup), the native UEFI boot of an installed ESP (a
@@ -1380,13 +1409,14 @@ and media attached after the menu has appeared).
 * **A 2-vCPU launch in the required gate.** The experimental Linux arms use
   two vCPUs, but until the loader blocker is fixed the required gate still
   runs the single-vCPU launcher.
-* **The board's PCI *VGA*.**  This was the repository's blind spot and is now
-  both fixed and covered by an experimental job.  The target board's graphics
-  device is a PCI device (Intel G41 IGD), while every release-gate boot leaves
-  the VGA on Bochs's **ISA** adapter.  DUET's `DuetPkg/BiosVideoThunkDxe` binds
-  only to a PCI VGA handle and calls the VGA BIOS `INT 10h` through
-  `AsmThunk16`, so the `slot1=pcivga` configuration is the only one that runs
-  the thunk's return path - and it used to triple-fault in it.
+* **The board's own PCI *VGA* firmware.**  This was the repository's blind
+  spot; the topology is now fixed and covered by the required
+  `bootmenu-pcivga` job, but the option ROM there is Bochs's VGA BIOS, not the
+  board's Intel G41 IGD VGA BIOS, so the board's own return path is still not
+  observed.  DUET's `DuetPkg/BiosVideoThunkDxe` binds only to a PCI VGA handle
+  and calls the VGA BIOS `INT 10h` through `AsmThunk16`, so the `slot1=pcivga`
+  configuration is the only one that runs that return path - and it used to
+  triple-fault in it.
 
   **Confirmed mechanism (2026-12-07).**  The 16-bit handler is entered with a
   far call and returns with `IRET`, which pops EIP, CS and **EFLAGS**.  The
@@ -1424,14 +1454,20 @@ and media attached after the menu has appeared).
   `HYPERVISOR GUEST CONFIRMED`.  The ISA-VGA release-gate configuration is
   unchanged (same markers, 126.1 s, no fault markers).
 
-  **CI coverage.**  `rig.yml` now has `bootmenu-pcivga`: it boots the
+  **CI coverage.**  `rig.yml` has `bootmenu-pcivga`: it boots the
   release-candidate image from this commit with
   `pci: enabled=1, chipset=i440fx, slot1=pcivga`, checks that the image's
   `EFILDR20` is the loader pinned in `hw/blobs/SHA256SUMS`, and requires the
-  menu/driver/KAT markers while forbidding `GUEST TRIPLE FAULT`.  It is
-  `continue-on-error` (EXPERIMENTAL) until it has passed on the hosted runner:
-  a red run is visible but does not gate `master`.  The ISA release gate
-  (`usb-release`/`usb-payload`/`ata-release`) remains the required coverage.
+  menu/driver/KAT markers while forbidding `GUEST TRIPLE FAULT`.  It is a
+  **required** job since 2026-12-08.  The first hosted run, **47931574605**
+  (commit `c3d198d`, 2026-12-07), failed before the boot at "Prove the image
+  carries the EFILDR20 that patch 0007 rebuilds": the pin was compared case- and
+  CR-sensitively (fixed in `72e8493`).  Run **47932123714** (commit `72e8493`)
+  was the first green run and every push run since has been green, including
+  **47971975014** (`a35e401`, job **147160880523**).  The triple fault itself
+  was reproduced and fixed locally before this job existed - that history is in
+  "Confirmed mechanism" above, not in a run.  The ISA release gate
+  (`usb-release`/`usb-payload`/`ata-release`) remains the release coverage.
   The DUET *firmware build* is now in CI (`build.yml` `duet-fv`, gating since
   run **47943729662**), so a DUET source change that stops reproducing the
   committed FV fails `build.yml`; the committed `Efildr20` remains the artefact

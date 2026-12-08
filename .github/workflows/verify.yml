@@ -115,6 +115,18 @@ jobs:
       - name: KAT registration - no Kat*() test is defined but uncalled
         run: python3 tools/kat_registration.py
 
+      # ---------------------------------------------------------------------
+      # The generated KAT tables have hand-maintained row counts in
+      # EmulatorKATSse41.h / EmulatorKATPcmpxstr.h / EmulatorKATPopcnt.h and
+      # those numbers are quoted in README.md, SSE41.md and the EmulatorKAT.c
+      # header.  The same count lived in three places and drifted (1,048 vs
+      # 1,049 vs 1,061), and a one-row-short C initializer zero-fills instead
+      # of failing the build.  This checks the initialised row counts, the
+      # macros, the documents and the boot-log line together.
+      # ---------------------------------------------------------------------
+      - name: KAT row counts - tables, macros and documents agree
+        run: python3 tools/kat_row_counts.py
+
       # The driver's hand-written .S files select the x86-64 calling
       # convention from the toolchain (VmxAsmAbi.h).  A register read from the
       # wrong ABI compiles and links cleanly and fails at run time (audit
@@ -190,9 +202,10 @@ jobs:
           {
             echo "### verify (no build, no emulator)"
             echo ""
-            echo "- Bochs 5-patch series and DUET 6-patch series apply to their pinned upstream commits."
+            echo "- Bochs 5-patch series and DUET 7-patch series apply to their pinned upstream commits."
             echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
             echo "- Every KAT definition has a call site."
+            echo "- Every generated KAT table has exactly the row count its macro advertises, and README.md, SSE41.md and the EmulatorKAT.c header quote that same number."
             echo "- Every hand-written .S declares the x86-64 ABI it is written for."
             echo "- The loader does not offset a physical ELF e_entry again."
             echo "- The wiki sources in docs/wiki/ are one page set: every page is reachable from Home and every link resolves."

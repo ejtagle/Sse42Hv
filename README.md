@@ -201,14 +201,16 @@ POPCNT has its own per-encoding KAT table (`EmulatorKATPopcnt.h`, documented in
 [`docs/EMULATED_POPCNT.md`](docs/EMULATED_POPCNT.md)): every accepted form is a
 row (r16/r32/r64, register and memory, FS/GS, `67`, repeated REX/F3, `REX.R`)
 and so is every form that must raise `#UD` (missing `F3`, `LOCK`).  The SSE4.1
-path is replayed from 1,048 generated oracle rows (every implemented opcode in
-register and memory form, with the interesting `imm8` and rounding variants).
-Every row runs before VMXON, and one mismatch refuses the launch.  *Why:* the
-OS does not execute a mnemonic name, it executes an encoding, and a decoder
-that silently drops a prefix or an operand width produces a wrong count with no
-fault at all; a mnemonic-level test cannot see that.  *Why these instructions:* they are exactly the ones the silicon
-cannot execute, and the OS executes them long before any of its own error
-handling exists.
+path is replayed from the 1,048 rows of its generated oracle table
+(`EmulatorKATSse41.h`; one instruction replay per row, every implemented opcode
+in register and memory form, with the interesting `imm8` and rounding
+variants).  The separate PCMPxSTRx table has 1,049 rows and is replayed by its
+own KATs.  Every row runs before VMXON, and one mismatch refuses the launch.
+*Why:* the OS does not execute a mnemonic name, it executes an encoding, and a
+decoder that silently drops a prefix or an operand width produces a wrong count
+with no fault at all; a mnemonic-level test cannot see that.  *Why these
+instructions:* they are exactly the ones the silicon cannot execute, and the OS
+executes them long before any of its own error handling exists.
 
 ### Interrupts and APIC (xAPIC, x2APIC, INIT/SIPI, ICR)
 

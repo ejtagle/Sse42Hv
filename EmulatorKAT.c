@@ -7,13 +7,18 @@
   expected byte patterns into EmulatorKAT.h.  This file drives each
   KAT through EmulatorEmulateStream() and prints PASS/FAIL.
 
-  Coverage (v0.32 adds the SSE4.1 set: 1061 generated rows + 8 targeted KATs):
-    POPCNT         6 KATs  (r32/rm32 zero, allset, partial; r64/rm64;
-                            r64 with a memory operand; r64 with REX.B/r11)
-    CRC32         11 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word - added v0.24.1;
+  Coverage (the SSE4.1 set is the 1,048-row oracle table in
+  EmulatorKATSse41.h, replayed once per row, plus the targeted KATs listed
+  below; the PCMPxSTRx table is a separate 1,049-row table):
+    POPCNT        12 KATs  (r32/rm32 zero, allset, partial; r64/rm64;
+                            r64 with a memory operand; r64 with REX.B/r11;
+                            VM86 and 32-bit-mode addressing; the per-encoding
+                            table)
+    CRC32         19 KATs  (r32/rm8 'A'; r32/rm32 dword; r32/rm16 word - added v0.24.1;
                              r/m8 byte-register decode: SIL/DIL/BPL/SPL with REX and
                              AH/CH/DH/BH without REX - added for the Windows-critical
-                             REX_B-vs-Rex bug)
+                             REX_B-vs-Rex bug; R8B..R15B (REX.B byte-register
+                             forms))
     PCMPEQQ        3 KATs  (reg-reg mixed eq/neq; REX.R/xmm8 form; 16-bit-mode
                             [bx] memory operand)
     PCMPGTQ        1 KAT   (signed 64-bit)
@@ -27,10 +32,13 @@
     PCMPISTRI      9 KATs  (byte/word, signed/unsigned, ranges/equal-any/
                             equal-ordered, plus one m128 memory operand)
     PCMPESTRI      1 KAT   (equal-any, imm8=0, explicit length - added v0.24.1)
-    PCMPxSTRx      6 KATs  (table-driven differential: 1049 oracle vectors,
-                            every imm8 of every form + polarity 1/3 sweeps;
-                            the *M forms - PCMPISTRM and PCMPESTRM - and the
-                            polarity-1/3 aggregation are covered here)
+    PCMPxSTRx      7 KATs  (table-driven differential over the 1,049-row
+                            PCMPxSTRx table: every imm8 of every form plus the
+                            polarity 1/3 sweeps; the *M forms - PCMPISTRM and
+                            PCMPESTRM - and the polarity-1/3 aggregation are
+                            covered here.  One row is one vector; the polarity
+                            sweeps re-run a subset, so the number of instruction
+                            replays is larger than the row count)
     PCMPISTRM      1 KAT   (equal-any, imm8=0x40 bitmask)
     AESENC         1 KAT   (FIPS-197 vector)
     AESENCLAST     1 KAT
@@ -5279,6 +5287,13 @@ KatSse41Rows (
   EFI_STATUS  Status;
 
   Failed = 0;
+  //
+  // Print the row count itself, not only the pass/fail summary: it is the
+  // number the documents quote, CI's COM2 capture carries it, and
+  // tools/kat_row_counts.py asserts it against the header and the documents.
+  //
+  DEBUG ((DEBUG_INFO, "[KAT] %lu SSE4.1 oracle rows\n",
+          (UINT64)SSE41_KAT_COUNT));
   for (v = 0; v < SSE41_KAT_COUNT; v++) {
     CONST SSE41_KAT_ROW  *K = &mSse41Kat[v];
     UINT8                Got[16];

@@ -1141,9 +1141,10 @@ jobs:
   # verify_bootusb.py) minus the publishing/probing, so the per-push arm boots
   # the bytes a release would publish.
   #
-  # EXPERIMENTAL: continue-on-error until the boot-menu arms have passed once;
-  # a failure annotates the exact step and does not turn the required rig gate
-  # red.  Remove the continue-on-error lines when the arms go green.
+  # This job is required: the release-candidate bytes are what every boot-menu
+  # arm and the release gate consume, so a failure here fails `rig` before any
+  # boot is attempted.  It carries no continue-on-error (the old "EXPERIMENTAL"
+  # comment here outlived the flag; corrected 2026-12-08).
   # ---------------------------------------------------------------------------
   bootmenu-image:
     name: boot-menu image - release-candidate bytes from this commit
@@ -1477,8 +1478,8 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # BOOT-MENU + PCI VGA, EXPERIMENTAL (this is the target board's graphics
-  # topology, not the rig's).
+  # BOOT-MENU + PCI VGA (this is the target board's graphics topology, not the
+  # rig's).
   #
   # DUET's BiosVideoThunkDxe binds only to a PCI VGA handle and calls the VGA
   # BIOS INT 10h through AsmThunk16.  Before hw/duet patch 0007 the 16-bit
@@ -1493,15 +1494,19 @@ jobs:
   # below proves the image carries the loader pinned in hw/blobs/SHA256SUMS
   # before booting it with `slot1=pcivga`.
   #
-  # EXPERIMENTAL: continue-on-error until this arm has passed on the hosted
-  # runner; it does not gate the required `rig` result.
+  # REQUIRED since 2026-12-08.  The first hosted run, 47931574605 (c3d198d),
+  # failed the EFILDR20 pin check below (the pin was compared case- and
+  # CR-sensitively; fixed in 72e8493); run 47932123714 (72e8493) was the first
+  # green run and every push run since has been green, including 47971975014
+  # (a35e401), so continue-on-error was removed and the EXPERIMENTAL label
+  # dropped.  The triple fault itself was reproduced and fixed locally before
+  # this job existed (docs/CI.md, "The board's PCI *VGA*").
   # ---------------------------------------------------------------------------
   bootmenu-pcivga:
-    name: boot-menu + PCI VGA (slot1=pcivga) - EXPERIMENTAL, not required
+    name: boot-menu + PCI VGA (slot1=pcivga)
     needs: [bochs, bootmenu-image]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit
@@ -1599,17 +1604,26 @@ jobs:
   # startup, so the USB arm is a real assertion: it fails with its measured
   # evidence if the image cannot boot as a USB disk, and it never skips.
   #
-  # EXPERIMENTAL: continue-on-error until this arm has passed once on the
-  # hosted runner.  The install and uninstall arms use TEST-ONLY boot-manager
-  # builds (-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2); the shipped image is
-  # built without the define and does not contain the autotest.
+  # GATING since 2026-12-08.  Hosted history, recorded in docs/CI.md:
+  #   * first run 47955336341 (bec5098) failed at Arm 1+2: phase0-ata passed but
+  #     phase0-usb exited in 2.0 s with empty COM1 because the hosted Bochs had
+  #     no OHCI model;
+  #   * 47956503961 (f526941) was the first green job, with the USB arm recorded
+  #     as SKIPPED where the emulator had no USB model;
+  #   * 47966385377 (64a4613) was the first run in which every arm that existed
+  #     then - phase0 ATA and USB, install, installed-boot, uninstall and the
+  #     FAT16 pair - executed and passed;
+  #   * green on every push run since, including 47971975014 (a35e401), which is
+  #     why continue-on-error was removed.
+  # The install and uninstall arms use TEST-ONLY boot-manager builds
+  # (-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2); the shipped image is built
+  # without the define and does not contain the autotest.
   # ---------------------------------------------------------------------------
   bootmenu-gpt:
-    name: GPT/ESP install - EXPERIMENTAL, not required
+    name: GPT/ESP install
     needs: [bochs, bootmenu-image]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit
