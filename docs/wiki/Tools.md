@@ -83,13 +83,14 @@ project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
 ## 2. The Bochs harness
 
 Every piece of evidence in this repository came out of a **locally patched Bochs
-3.1.devel**.  The source edits are carried as a five-patch series against a
+3.1.devel**.  The source edits are carried as a nine-patch series against a
 pinned upstream commit
 (`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
 the repository alone
 ([`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md)).
-Ten source files change; the series is platform-neutral (the Win32/POSIX choice
-is made by the preprocessor inside the patched source).
+Twenty-eight source files change and three are added; the series is
+platform-neutral (the Win32/POSIX choice is made by the preprocessor inside the
+patched source).
 
 | Patch | What it adds | Why the harness needs it |
 |---|---|---|
@@ -98,6 +99,10 @@ is made by the preprocessor inside the patched source).
 | `0003` remote control | `BX_VGA_DUMP`, `BX_VGA_RGB`/`BX_VGA_GEOM`, `BX_KEYINJECT`, `BX_MEMDUMP`, `BX_LOADFILE` (guest ports `0x4F0`-`0x4F9`), `BX_LOG_RING` (ports `0x4E0`-`0x4EC`) | screenshots, key injection, framebuffer and memory dumps, loading a payload into a running guest without touching its disk |
 | `0004` OVMF S3 enablement | the fw_cfg item `etc/system-states` | without it OVMF is built without S3 and the guest never offers suspend |
 | `0005` VMCS instrumentation | both reads of the VMCS revision field, reported separately | distinguishes a different VMCS mapping from a VMCS-access-path difference |
+| `0006` Merom CPU model | `core2_duo_merom_t7700`: 65 nm Core 2, 64-bit, VT-x, no SSE4.1/SSE4.2/POPCNT/XSAVE | the stock Penryn model executes SSE4.1 natively, so the emulator's trap path is never reached on it |
+| `0007` USB backing-image swap | the `usbswap <port> <path>` debugger command and the `BX_DBG_BREAK` file trigger | the deep-rescan experiment needs a USB disk's backing file replaced while the guest is stopped |
+| `0008` VGA capture through the adapter | `BX_VGA_RGB` reads the frame through the adapter's own `mem_read()` and its live LFB window; a flat frame fails by name | Linux re-assigns the VGA BAR, so a generic physical read of the old address returned `0xFF` for the whole frame |
+| `0009` ICH7 SPI flash controller | an ICH7-style LPC bridge at `0:1f.0` (RCBA at config `0xf0`) and a read-only legacy SPI controller at `RCBA + 0x3020`, backed by the `romimage` | rung 1 of the BIOS-ROM read path (`RCBA + 0x3020`) could not be executed under Bochs at all; the `boot-spi` arm now proves the readback is byte-identical to the ROM |
 
 The VGA capture is what makes a screenshot from a headless run possible at all:
 `BX_VGA_RGB` reads the linear framebuffer, `BX_VGA_DUMP` the 80x25 text screen,
@@ -105,7 +110,8 @@ and `tools/raw2png.py` converts the raw dump.  The picture published in
 [Booting under the hypervisor](Booting-under-the-hypervisor) was produced that
 way.  The remote channel is smoke-tested in CI over the POSIX socket
 (`.github/scripts/dbg-channel-smoke.py`), and the CI `bochs` job requires the
-binary to contain the UHCI/OHCI/EHCI USB models before any USB arm runs.
+binary to contain the UHCI/OHCI/EHCI USB models before any USB arm runs, and
+the ICH7 SPI model before the `boot-spi` arm runs.
 
 Line endings are load bearing: `git apply` must be given
 `-c core.autocrlf=false`, because a system-wide `core.autocrlf=true` rewrites

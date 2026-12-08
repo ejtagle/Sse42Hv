@@ -19,10 +19,11 @@ Start with:
 * [`duet/README.md`](duet/README.md) - exact upstream tag, the seven patches and
   what each one fixes, the bs32 VBR patch, and the full build recipe.
 * [`bochs/README.md`](bochs/README.md) - the pinned Bochs 3.1.devel baseline
-  (upstream commit `8012eb41a`), the **five-patch series** in `bochs/patches/`
-  that adds the remote debugger pipe, the VGA/keyboard/log-ring remote control
-  and the ACPI S3 waking vector, the two `config.h` variants, and how to rebuild
-  the executable.
+  (upstream commit `8012eb41a`), the **nine-patch series** in `bochs/patches/`
+  that adds the remote debugger pipe, the VGA/keyboard/log-ring remote control,
+  the ACPI S3 waking vector, the Merom CPU model, the USB backing-image swap,
+  the adapter-side framebuffer capture and the read-only ICH7 SPI flash
+  controller, the two `config.h` variants, and how to rebuild the executable.
 * [`toolchain/README.md`](toolchain/README.md) - every external tool the build
   needs (ACPICA/IASL, NASM, Python 2.7, Perl, m4/flex/bison, MSVC) with version,
   hash and whether we patch it. Only ACPICA is patched; the patch is in

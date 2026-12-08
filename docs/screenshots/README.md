@@ -416,7 +416,7 @@ shipped build contains neither define.
 
 | | |
 |---|---|
-| **Rig** | Bochs 3.1, **baseline + all eight patches** (the new build: 2,464,256 B, `bochs.exe` SHA256 `E567D63D26DD22AFB06FA78761E9E3A2481EC1317B9D3EBC7ABB654D7B860302`; patch `0008` is the capture fix), `cpu: count=1, model=core2_penryn_t9600, ips=400000000`, `megs: 1024`, `display_library: nogui`, `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA), `vga: extension=vbe` |
+| **Rig** | Bochs 3.1, **baseline + patches 0001-0008** (the capture build: 2,464,256 B, `bochs.exe` SHA256 `E567D63D26DD22AFB06FA78761E9E3A2481EC1317B9D3EBC7ABB654D7B860302`; patch `0008` is the capture fix), `cpu: count=1, model=core2_penryn_t9600, ips=400000000`, `megs: 1024`, `display_library: nogui`, `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA), `vga: extension=vbe` |
 | **BIOS** | `bios/BIOS-bochs-latest` at `0xfffe0000` + `VGABIOS-lgpl-latest.bin` |
 | **Driver** | the prod profile built at `23318bd`: 608,832 B, SHA256 `830B245F365D308AB659F196FFB5572842CF913CF8517C52A0D76DEB42FCA4AA` |
 | **Menu (1024)** | the camera/hold build at `23318bd`: 143,584 B, SHA256 `FF9106F9D18F1BB89ABFEDECA61D3DEED791C20F5073362E43EAD1D034FCBE5F` |
@@ -443,7 +443,7 @@ repairs it`, and the status line says `Every entry is bypassed - press Enter to
 boot one anyway`.  It is a real screen from the same hold run; the target's
 boot files were never executed.
 
-The eight-patch `bochs.exe` used for these three frames was built with the
+The `bochs.exe` with patches 0001-0008 used for these three frames was built with the
 recipe in [`hw/bochs/README.md`](../hw/bochs/README.md) §5.1 (baseline + the
 committed patches in `patches/series`, including `0008-vga-lfb-capture-through-
 the-adapter.patch`, MSVC x64 Release); the capture tool takes its path with

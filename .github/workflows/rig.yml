@@ -6,7 +6,7 @@
 # the 32-bit BaseTools GenFfs.exe built by VS2022 crashes with 0xC0000005
 # while generating the firmware.  On ubuntu-latest:
 #   * Bochs builds from the upstream baseline with `configure && make` and the
-#     seven harness patches;
+#     nine harness patches;
 #   * EDK II's native GCC toolchain builds OVMF, so GenFfs is a 64-bit host
 #     tool and the whole VS2022/32-bit failure class disappears;
 #   * the boot is headless `bochs -q`.
@@ -14,7 +14,7 @@
 # binaries.  verify.yml stays on Linux.
 #
 # What this workflow proves:
-#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the seven harness
+#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the nine harness
 #     patches (verify.yml only proves the patches apply; this proves they
 #     compile and that the emulator runs).
 #   * The emulator has the UHCI, OHCI and EHCI USB controller models compiled
@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the eight patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the nine patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 8 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 9 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -137,13 +137,13 @@ jobs:
           git -C bochs-src checkout -q FETCH_HEAD
           test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
 
-      - name: Verify and apply the seven harness patches
+      - name: Verify and apply the nine harness patches
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 8 || { echo "expected 8 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 9 || { echo "expected 9 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 8 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 9 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -306,6 +306,100 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # ---------------------------------------------------------------------------
+  # ICH7 SPI flash readback: rung 1 of the BIOS-ROM read path, in emulation.
+  #
+  # Until hw/bochs patch 0009 the 440FX/PIIX3 machine had no device at 0:1f.0,
+  # no RCBA register and no SPI controller, so `RCBA + 0x3020` could not be
+  # executed at all (docs/ROM_SELF_ANALYSIS.md section 6).  This job boots the
+  # shipped SeaBIOS image as the romimage, runs hw/bochs/spi_probe.asm from a
+  # CI-only floppy to read the whole flash through the emulated controller, and
+  # asserts the BX_MEMDUMP capture's SHA-256 equals the ROM file's SHA-256.
+  # Byte equality is the proof: the controller returned the real image, not a
+  # stub.  The payload also attempts a PAGE PROGRAM cycle and an out-of-range
+  # read and requires both to end in FCERR, so the read-only guarantee is
+  # measured, not just claimed.  The arm does not depend on the firmware's own
+  # VtxReadRom(): it is the reference register dance, and the contract the C
+  # side must match is in the patch 0009 section of hw/bochs/README.md.
+  # ---------------------------------------------------------------------------
+  boot-spi:
+    name: ICH7 SPI flash readback - dump == romimage (Linux)
+    needs: [bochs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Install NASM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends nasm
+          nasm -v
+
+      # A build that silently lost the device must fail here, by name, not in
+      # the boot.  The strings are the model's own: the backing-store line the
+      # probe asserts and the read-only refusal it exercises.
+      - name: Prove the SPI controller is compiled into this Bochs
+        run: |
+          set -euo pipefail
+          for s in "ICH7 SPI: flash backing store" \
+                   "ICH7 SPI: RCBA = 0x%08x" \
+                   "REJECTED - this model is read-only"; do
+            if ! grep -a -qF -- "$s" rig/bochs/bochs; then
+              echo "::error title=SPI CONTROLLER MISSING::this Bochs binary does not contain '$s'"
+              exit 1
+            fi
+          done
+          echo "the patched Bochs contains the ICH7 SPI model and its read-only refusal"
+
+      - name: Boot the probe and require the dump to equal the romimage
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          python3 hw/bochs/spi_probe.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --out-dir rig/spi --seconds 180
+
+      - name: Publish the hashes and the read-only evidence
+        if: always()
+        shell: bash
+        run: |
+          if [ -f rig/spi/RESULT_spi.json ]; then
+            echo "::notice title=SPI RESULT::$(tr -d '\n' < rig/spi/RESULT_spi.json | cut -c1-1800)"
+            python3 - <<'PY'
+          import json
+          r = json.load(open("rig/spi/RESULT_spi.json"))
+          print("::notice title=SPI HASHES::rom=%s dump=%s size=%s verdict=%s" % (
+              r["rom"]["sha256"], r["dump"]["sha256"], r["dump"]["size"], r["verdict"]))
+          PY
+          else
+            echo "::error title=SPI RESULT::missing rig/spi/RESULT_spi.json"
+          fi
+          if [ -f rig/spi/com1.out ]; then
+            echo "::notice title=SPI SERIAL::$(tr '\r\n' '  ' < rig/spi/com1.out | cut -c1-1800)"
+          fi
+          if [ -f rig/spi/bochs.log ]; then
+            echo "::notice title=SPI CONTROLLER::$(grep -a 'ICH7 SPI:' rig/spi/bochs.log | tail -6 | tr '\n' ' ' | cut -c1-1800)"
+          fi
+
+      - name: Upload the SPI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spi-flash-output
+          path: rig/spi/
+          if-no-files-found: warn
+          retention-days: 14
   # ---------------------------------------------------------------------------
   # Linux guest: the kernel is built here from the pinned upstream tarball +
   # hw/ci/guest/x86_64_ci.config, and the initramfs/containers are built from

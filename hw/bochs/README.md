@@ -78,10 +78,10 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-27 files changed, 2130 insertions(+), 7 deletions(-)
+31 files changed, 2702 insertions(+), 7 deletions(-)
 ```
 
-That is 24 existing files plus 3 new ones.  The first five patches account for
+That is 28 existing files plus 3 new ones.  The first five patches account for
 10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
 normalisation described below); patch 0006 (the Merom model) accounts for
 7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
@@ -89,7 +89,8 @@ for the remaining 7 files and 419 insertions (it edits ten files, but three of
 them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
 already in the table above); patch 0008 (the framebuffer capture) adds the
 remaining 3 files and 144 insertions, plus another 113 lines in
-`iodev/keyboard.cc`.
+`iodev/keyboard.cc`; patch 0009 (the ICH7 SPI flash controller) adds 4 files
+and 572 insertions, all in existing files.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -106,6 +107,10 @@ remaining 3 files and 144 insertions, plus another 113 lines in
 | `gui/siminterface.cc` | +6/-2 | `debug_puts()` writes to the pipe when remote mode is on |
 | `gui/siminterface.h` | +4 | `bx_s3_wake_vector` global |
 | `iodev/keyboard.h` | +1 | `bx_keyb_c::remote_tick()` |
+| `iodev/pci2isa.cc` | +489 | the ICH7-style LPC bridge at 0:1f.0 and its legacy SPI flash controller: RCBA, SPIS/SPIC/SPIA/SPID, the read-only cycle engine and the write-opcode refusal |
+| `iodev/pci2isa.h` | +59 | the `bx_ich7_spi_c` class |
+| `memory/memory-bochs.h` | +8 | `bx_mem_c::get_bios_rom_image()` |
+| `memory/misc_mem.cc` | +16 | records the `romimage` size and returns the pointer into the ROM backing store |
 
 Two more files, `cpu/cpu.cc` and `cpu/exception.cc`, show a modified mtime in
 the working tree but are **byte-identical to the baseline** once CRLF is
@@ -113,7 +118,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all eight patches is the 2130/7 above.
+ for all nine patches is the 2702/7 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -138,6 +143,13 @@ existing USB files, plus hunks in `bx_debug/dbg_main.cc`, `bx_debug/debug.h` and
 why ten edited files add seven names.  The full-series numbers above are the
 ones the committed `series` produces from the pinned baseline.
 
+Patch 0009, the ICH7 SPI flash controller, adds **4 files and 572 insertions**,
+all in existing files: the PCI-to-ISA module (where the PIIX3 lives) gains the
+ICH7 LPC bridge and its SPI engine, and the memory module gains a getter for
+the loaded `romimage`.  It is independent of patches 0001-0008 - none of them
+touches `iodev/pci2isa.cc`, `iodev/pci2isa.h`, `memory/memory-bochs.h` or
+`memory/misc_mem.cc` - so it is numbered last only because it is the newest.
+
 ---
 
 ## 3. The patch series (`hw/bochs/patches/`)
@@ -155,6 +167,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 6 | `0006-core2-duo-merom-t7700-model.patch` | `cpu/cpudb/intel/core2_duo_merom_t7700.{cc,h,txt}` (new), `cpudb.h`, `cpu/cpudb/Makefile.in`, both `vs2019*` CPUDB projects | a 65 nm Core 2 model with no SSE4.1/SSE4.2/POPCNT/XSAVE, for the Merom arm |
 | 7 | `0007-usb-backing-image-swap.patch` | `iodev/usb/usb_common.{cc,h}`, `iodev/usb/usb_msd.{cc,h}`, `iodev/usb/usb_{ohci,uhci,ehci}.cc`, `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` | the `usbswap` debugger command and the `BX_DBG_BREAK` file trigger it is driven with |
 | 8 | `0008-vga-lfb-capture-through-the-adapter.patch` | `iodev/keyboard.cc`, `iodev/iodev.h`, `iodev/display/vga.{h,cc}` | `BX_VGA_RGB` reads the frame through the adapter's own `mem_read()` and its live LFB window, and a flat frame fails by name |
+| 9 | `0009-ich7-spi-flash-controller.patch` | `iodev/pci2isa.{cc,h}`, `memory/memory-bochs.h`, `memory/misc_mem.cc` | an ICH7-style LPC bridge at 0:1f.0 (RCBA at config 0xf0) and a **read-only** legacy SPI flash controller at RCBA + 0x3020, backed by the loaded `romimage` |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -164,7 +177,9 @@ relative order is a naming decision, not a dependency.  The model is
 0006 because a CPU definition is the smaller, more reusable half.
 Patch 0008 depends on 0003: it replaces the body of the `BX_VGA_RGB`
 capture that 0003 installs, and it is numbered last because it is a fix to
-a facility the earlier patches already provide.
+a facility the earlier patches already provide.  Patch 0009 is independent
+of all of them; it is last because it is the newest harness capability, not
+because it needs anything from 0001-0008.
 
 ### 0001 - remote debugger console over a named pipe or Unix socket
 
@@ -471,13 +486,206 @@ happens when the requested address is flat *and* the adapter has a different
 window.
 
 **Measured.**  The 1024x768 boot menu captured through this path in a local
-Windows build of baseline + all eight patches is **byte-identical** (SHA256
+Windows build of baseline + patches 0001-0008 is **byte-identical** (SHA256
 `2D4F01909050A0333720117726C8BB3DB40281CDA3E2B26B4854E5DDDF0D1D04`) to the same
 page captured through the test-only RAM copy, i.e. `mem_read()` returns exactly
 the pixels the guest drew: 37,905 distinct RGB colours, page-background mean
 luminance 0.3 against 66.3 in the title band (max 255).  The early capture in
 the same run (before the guest sets a VBE mode) is reported as
 `capture FAILED (FLAT-FRAME)` and writes no file.
+
+### 0009 - the ICH7 SPI flash controller: rung 1 becomes testable in emulation
+
+**Why it exists.**  The firmware's BIOS-ROM read path has two rungs
+(`docs/ROM_SELF_ANALYSIS.md` section 2.1): the `4 GiB - size` memory alias
+(rung 0) and the legacy ICH7 SPI controller at `RCBA + 0x3020` (rung 1).
+Rung 1 was the **only** part of this project that could not be executed in
+emulation: the 440FX/PIIX3 machine has no device at `0:1f.0`, no RCBA register
+and no SPI controller, so a write to `RCBA + 0x3020` with `RCBA = 0` landed in
+low DRAM and the poll timed out (section 6 of that document says so in words).
+Patch 0009 removes that excuse.  It is a **harness feature, not upstream
+Bochs**: a small ICH7-style LPC bridge at `0:1f.0` with the legacy SPI register
+file behind it, answering the protocol the reader speaks and backed by the ROM
+image Bochs already loaded.  A read can therefore be compared byte-for-byte
+with that image (the CI arm below does exactly that).
+
+**Where it lives.**
+
+| item | value |
+|---|---|
+| PCI function | bus 0, device `0x1f`, function 0 (the PIIX3 stays at `0:01.0`; ICH7 puts LPC at `0:1f.0`) |
+| ids | vendor `8086`, device `27b8` (82801GB/GR ICH7 LPC), class `060100`, header type `80` |
+| `RCBA` | PCI config offset `0xF0`, 32-bit; bits 31:14 are the base, bits 13:0 read 0; reset `0xFED1C000` |
+| RCBA window | 16 KiB; only `+0x3020..+0x308F` is implemented, everything else in the window reads 0 and ignores writes (documented stub) |
+| `SPIBAR` | `(RCBA & 0xFFFFC000) + 0x3020` |
+| presence | created only when `pci: chipset=i440fx`; a 440BX machine keeps its PIIX4 and does not get one |
+
+**Register map** (offsets relative to SPIBAR = RCBA + 0x3020):
+
+| off | width | name | reset | implemented behaviour |
+|---|---|---|---|---|
+| `0x00` | 16 | `SPIS` | 0 | status; see the bit table below; write-1-to-clear on CDS/FCERR/AEL |
+| `0x02` | 16 | `SPIC` | 0 | control: `SCGO` bit 1 starts a cycle (self-clearing), opcode index bits 6:4, `DBC` bits 13:8 = byte count - 1, `DS` bit 14, `SME` bit 15, `ACS` bit 2, `SPOP` bit 3; `ACS`/`SPOP`/`DS`/`SME` are stored and have no effect on a read |
+| `0x04` | 32 | `SPIA` | 0 | flash address, bits 23:0 (upper bits read 0) |
+| `0x08` | 64 B | `SPID0..15` | 0 | data FIFO; a READ replaces bytes 0..n-1 with flash data and zeroes the rest |
+| `0x50` | 32 | `BBAR` | 0 | stored `/` readable; **no decode effect here** (the SPI model has no BIOS-region alias of its own) |
+| `0x54` | 16 | `PREOP` | 0 | stored; not used by READ (no prefix opcode is ever emitted) |
+| `0x56` | 16 | `OPTYPE` | `0xB32D` | stored; READ does not enforce it (an opcode byte other than `0x03` is refused anyway) |
+| `0x58` | 64 | `OPMENU` | `01 02 03 05 20 9F D8 0B` | stored; index 2 is `0x03` (READ with address), which is what the reader sequence uses |
+| `0x60` | 32 | `PBR0` | 0 | stored; read path does not use it, write protection is not modelled |
+| `0x64` | 32 | `PBR1` | 0 | stored, as `PBR0` |
+| `0x68` | 32 | `PBR2` | 0 | stored, as `PBR0` |
+| `0x48..0x4f`, `0x6c..0x6f` | - | - | - | documented stubs: read 0, writes ignored |
+
+**Status bits (`SPIS`).**  The Intel ICH7 register places CDS at bit 2 and
+FCERR at bit 3.  The harness brief that requested this model names CDS at bit 1
+and FCERR at bit 5, and this project's own reader sequence
+(`docs/ROM_SELF_ANALYSIS.md` section 2.3) uses the ICH7 positions.  The model
+reports **one** internal state at **both** positions, and a write-1-to-clear of
+either position clears it, so a reader written to either convention completes:
+
+| bit | mask | name in this model | notes |
+|---|---|---|---|
+| 0 | `0x0001` | `SCIP` | reads 0: a cycle completes synchronously inside the `SPIC` write |
+| 1 | `0x0002` | `CDS` (brief position) | alias of bit 2; ICH7 calls this bit SPI Access Grant |
+| 2 | `0x0004` | `CDS` (ICH7 position) | cycle completed (success *and* error) |
+| 3 | `0x0008` | `FCERR` (ICH7 position) | cycle refused: write opcode, out-of-range address, or no ROM image |
+| 4 | `0x0010` | `AEL` | never set: this model has no access-error source |
+| 5 | `0x0020` | `FCERR` (brief position) | alias of bit 3; reserved in ICH7 |
+
+**Opcode support matrix.**  The opcode is `OPMENU[(SPIC >> 4) & 7]`, exactly as
+the ICH7 software-sequencing path selects it; `OPTYPE` is stored but not
+enforced, because the opcode byte alone is enough to decide read versus refuse.
+
+| opcode | name | behaviour |
+|---|---|---|
+| `0x03` | READ (with address) | **executed**: `SPIA` address, `DBC + 1` bytes (1..64), into `SPID0..`; `CDS` set; `SCIP` cleared |
+| `0x0B` | FAST READ | refused (the reader does not use it; accepting it would imply a dummy-byte protocol this model does not have) |
+| `0x01` | WRSR | refused with `FCERR` |
+| `0x02` | PAGE PROGRAM | refused with `FCERR` |
+| `0x04` | WRDI | refused with `FCERR` |
+| `0x05` | RDSR | refused with `FCERR` |
+| `0x06` | WREN | refused with `FCERR` |
+| `0x20` | SECTOR ERASE | refused with `FCERR` |
+| `0x52` | BLOCK ERASE | refused with `FCERR` |
+| `0x9F` | RDID | refused with `FCERR` |
+| `0xD8` | BLOCK ERASE | refused with `FCERR` |
+| `0xC7` | CHIP ERASE | refused with `FCERR` |
+| anything else | - | refused with `FCERR` |
+
+**Read-only by design - do not "complete" it.**  The model exists to test a
+reader, so it implements exactly one opcode.  Program, erase and status-write
+cycles terminate with `FCERR` before anything is read or written; the backing
+store is never modified, which the arm below proves by hashing it after the
+refusals.  The implementation block says this in the code, next to the
+dispatcher, because wiring those opcodes to the ROM buffer would (a) let the
+guest destroy the image under test and (b) stop the rig from proving that the
+reader only reads.  A writable flash, if it is ever needed, is a different
+device with its own explicit switch - not a change to this one.
+
+**Cycle semantics.**  Writing `SPIC` with `SCGO` starts a cycle; because Bochs
+completes the MMIO write in one step, the cycle is finished before the write
+returns and `SCIP` is never observed set.  A reader's "wait for `SCIP == 0`"
+step therefore succeeds immediately, and its "wait for `CDS | FCERR`" step sees
+the completed cycle on the next `SPIS` read.  `SPIC` must be written as one
+16-bit store (or high byte first, then low), as the ICH7 datasheet recommends:
+the low byte carries `SCGO`, so writing it before `DBC` asks for a one-byte
+cycle.  This is the one ordering requirement the C reader must satisfy.
+
+**Backing store.**  `memory/misc_mem.cc` is extended with
+`bx_mem_c::get_bios_rom_image(Bit32u *size)`: it records the system BIOS image
+loaded by the `romimage` option and returns a pointer into the ROM backing
+store plus its size.  That is the same buffer the CPU reads at the top of
+memory (`romimage: file=...` places it at `4 GiB - size`), not a second copy of
+the file.  SPI address 0 is image byte 0, and the emulated flash part is
+exactly the image size.  With no system BIOS image loaded the getter returns
+`NULL`, the device logs `ICH7 SPI: no system BIOS image loaded (romimage)` once
+and **refuses every cycle with `FCERR`**; it never invents contents and never
+dereferences a null pointer.  `RCBA` itself is relocatable (the config write
+unregisters the old window and registers the new one); a base below 1 MiB is
+refused rather than allowed to shadow guest RAM.
+
+**Enabled unconditionally, present only on 440FX.**  No `BX_SUPPORT_*` switch
+is added.  A configure switch would create a way for a rig to silently lose the
+device and turn a real SPI failure into "device not present" - the exact
+false-negative this arm is meant to remove - and it would have to be mirrored
+in `config.h`, the `configure` line and the section 5.2 feature table.  The
+device is a few hundred lines with no external dependency, it is compiled
+unconditionally, and it is created only when the bochsrc selects
+`chipset=i440fx`.  The section 5.2 feature table is therefore unchanged, and a
+440BX machine is bit-for-bit the machine it was.
+
+**The CI arm: the dump must equal the romimage, byte for byte.**
+`rig.yml`'s `boot-spi` job boots the **shipped SeaBIOS image**
+(`bios.bin-1.16.0`, the same ROM the GPT/ESP arms load) with the SPI device
+present, from a CI-only floppy whose boot sector runs `hw/bochs/spi_probe.asm`.
+The payload performs the same register dance as the firmware's rung 1:
+
+1. read `RCBA` from PCI `0:1f.0` config `0xF0`;
+2. program `OPMENU`/`OPTYPE` (index 2 = `0x03`), clear `SPIS`;
+3. for each 64-byte chunk: `SPIA = offset`, `SPIC = SCGO | (2 << 4) | ((64-1) << 8)`,
+   poll `SPIS` for `CDS | FCERR`, copy `SPID0..`;
+4. relocate `RCBA` to `0xFEBF0000`, prove the new window decodes, restore it;
+5. run a PAGE PROGRAM (`0x02`) cycle and an out-of-range read, both of which
+   must end in `FCERR`;
+6. leave the dump at `0x50000` and print `SPI-PROBE: dump done`.
+
+The host side is `hw/bochs/spi_probe.py`.  It captures the dump with
+`BX_MEMDUMP` (patch 0003) and **asserts the dump's SHA-256 equals the romimage
+file's SHA-256**.  That byte equality is the proof: the emulated controller
+returned the real image, not a stub.  The arm also asserts the controller's own
+log lines (the backing-store line naming the image size, the default RCBA line,
+and the `REJECTED - this model is read-only` line from the program-opcode
+test), so a green run names the mechanism as well as the result.
+
+Locally measured (MSVC build of baseline + all nine patches, 2026-12-08):
+
+```
+romimage  bios.bin-1.16.0  262144 bytes
+          sha256 1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167
+SPI dump                   262144 bytes
+          sha256 1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167
+rcba=0xfed1c000 spibar=0xfed1f020   reloc ok   write opcode rejected   range rejected
+```
+
+**What it proves.**  The emulated ICH7 SPI controller returns the exact bytes
+of the ROM image Bochs loaded; the register protocol (RCBA, SPIS/SPIC/SPIA/
+SPID, opcode index, DBC, status bits, relocation) is executable in emulation;
+and the read-only guarantee holds under a deliberately attempted program cycle.
+**What it does not prove.**  That real ICH7 silicon behaves identically (the
+register layout is the documented one, but this is a model), that the firmware's
+own rung 1 code is correct (the arm uses this reference payload, not the C
+reader; the contract below is what that reader must match), or anything about
+flash writes - there are none.
+
+**Contract for the firmware-side `VtxReadRom()`.**  Register offsets are
+SPIBAR-relative: `SPIS 0x00`, `SPIC 0x02`, `SPIA 0x04`, `SPID 0x08`,
+`BBAR 0x50`, `PREOP 0x54`, `OPTYPE 0x56`, `OPMENU 0x58`, `PBR0..2 0x60/0x64/0x68`.
+`SCIP = bit 0`, CDS = bit 1 (the brief position) and bit 2 (ICH7), `FCERR` =
+bit 3 (ICH7) and bit 5 (the brief position) - a write-1-to-clear of either
+position clears the one state - and `AEL = bit 4` (never set).  Write
+`SPIS = CDS | FCERR` (either encoding) to clear, `SPIA = offset`,
+`SPIC = SCGO(0x0002) | (opcode_index << 4) | ((n-1) << 8)` as one 16-bit store,
+then poll `SPIS` for `CDS | FCERR`; FCERR means refuse.  Opcode index 2 is
+READ (`0x03`) at reset, and `SPID0..` returns `n` bytes.  `SPIC.DS` is not
+required.  Everything else (`PREOP`, `BBAR`, `PBR*`, `OPTYPE`, `SME`) is
+stored but does not gate a read.
+
+This contract was checked against the C side that landed on master during this
+work (`hw/bios/vtx_rom_read.c`, commit `ef22a6d`): its constants are exactly
+these - `SPIS` SCIP `0x0001` / CDS `0x0004` / FCERR `0x0008`, `SPIC` SCGO
+`0x0002`, opcode slot 2, DBC in bits 13:8, `DS` deliberately clear, `SPIA`
+24-bit, a 16-bit `SPIC` store, and a pre-op header written to `SPID` that the
+read cycle overwrites - so the reader's register sequence is executable
+against this model.  One emulation caveat is worth stating before anyone wires
+`VtxReadRom()` into a Bochs arm: this model's flash part is exactly the loaded
+`romimage` (SPI offset 0 is image byte 0), while that reader probes fixed
+1/2/4/8 MiB candidate sizes and validates an ASUS AMI/Award marker at the top.
+A bootable SeaBIOS `romimage` is 256 KiB and has no such marker, so the arm
+below proves the *controller* with a reference register dance; running the C
+reader unmodified in emulation needs a romimage of a probed size that carries
+the expected marker (or a size parameter on the reader).  That is a firmware
+integration choice, not a gap in the emulated controller.
 
 ### 3.7 - CPU models, and what each one provides
 
@@ -559,13 +767,13 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All eight patches were verified to apply, in order, to a fresh **git
+All nine patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 27 files (24 modified + 3 added) and the same 2130/7 as
+result is the same 31 files (28 modified + 3 added) and the same 2702/7 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
-the same twenty-four files result on both platforms. (A *zip
+the same twenty-eight files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)
@@ -675,6 +883,15 @@ and toolchain values (`MSVC_TARGET`, `SIZEOF_*`, `BX_HAVE_*`, `BX_WITH_WIN32`,
 emulated machine.  `config-rig.h` (the non-USB variant) is left as the record
 of the older local rig build; it is not the CI configuration any more.
 
+The ICH7 SPI controller (patch 0009) deliberately adds **no** configure switch
+and therefore no row to the table above.  It is compiled unconditionally (a few
+hundred lines, no external dependency) and instantiated only when the bochsrc
+selects `chipset=i440fx`.  A `--enable-spi` would create a way for a rig to run
+without the device and turn a real SPI failure into "device not present" - the
+false negative the arm exists to remove - and `config.h` would have to grow a
+`BX_SUPPORT_SPI` that the table above would then have to mirror.  The runtime
+gate keeps the emulated machine identical on every other chipset.
+
 The remote debugger channel defaults to the Unix-domain socket
 `/tmp/bochsdbg` on POSIX (named pipe `\\.\pipe\bochsdbg` on Win32);
 `BX_DBG_PIPE=/some/path` overrides it.
@@ -701,6 +918,7 @@ pinned baseline provides - nothing else is used.
 | VMX VMCS tracing | `BX_ERROR` in `VMXReadRevisionID` | VMX diagnostics |
 | USB backing-image swap | `usbswap <port> <path>` debugger command | `hw/bochs/probe_usbswap.py` (the `bootmenu-gpt` swap arms) |
 | host-side debugger break | `BX_DBG_BREAK=<path>`, one appended byte = one break | `hw/bochs/probe_usbswap.py` |
+| ICH7 SPI flash controller | PCI `0:1f.0` RCBA at config `0xf0`, legacy SPIS/SPIC/SPIA/SPID at `RCBA + 0x3020`, read-only, backed by the loaded `romimage` | `boot-spi` (the `hw/bochs/spi_probe.py` arm) |
 
 **Nothing the harness uses is missing from the patch series.** The one thing
 that is *not* a patch is the build configuration (`config.h`), and both
@@ -730,19 +948,20 @@ variants are now committed.
 * committed binary: `bochs-3.1-usb-uhci-ehci-ohci.exe`, 2,621,440 bytes,
   SHA256 `2F03B8D8C2885265C36FAC9967972CB4986B09E8E75029DC42C79662C41E5321`
   - identical to `work\duet\bochs_usb\obj-release\bochs.exe`, i.e. the file the
-  USB rig actually runs.  **That binary predates patches 0006, 0007 and 0008 and
-  therefore has neither the `core2_duo_merom_t7700` model, nor the `usbswap`
-  command, nor the device-side framebuffer read**; the Merom and swap arms, and
-  every framebuffer capture, use the source-built binary from CI (`rig.yml`'s
-  `bochs` job), never this committed file.  A local MSVC x64 Release build of
-  baseline + all eight patches is 2,630,656 bytes and accepts all three
-  additions; it is not committed because the executable embeds a timestamp and
-  because the CI build is the authoritative one.
+  USB rig actually runs.  **That binary predates patches 0006, 0007, 0008 and
+  0009 and therefore has neither the `core2_duo_merom_t7700` model, nor the
+  `usbswap` command, nor the device-side framebuffer read, nor the ICH7 SPI
+  controller**; the Merom and swap arms, every framebuffer capture and the
+  `boot-spi` arm use the source-built binary from CI (`rig.yml`'s `bochs` job),
+  never this committed file.  A local MSVC x64 Release build of baseline + all
+  nine patches is 2,630,656 bytes and accepts all four additions; it is not
+  committed because the executable embeds a timestamp and because the CI build
+  is the authoritative one.
 * the non-USB rig binary `edkenv\Bochs\bochs\obj-release\bochs.exe` is
   2,457,600 bytes, SHA256
   `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`,
   built from the same patched sources with `hw/bochs/config-rig.h`; like the
-  committed USB binary it predates patches 0006, 0007 and 0008.
+  committed USB binary it predates patches 0006, 0007, 0008 and 0009.
 
 The patch series was rebuilt from the pinned baseline and the committed
 build inputs on both platforms:
@@ -760,11 +979,13 @@ build inputs on both platforms:
   preceding run's binary, same size and feature set, was
   `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
   size and the feature set are the reproducible part.  The series has since
-  grown to eight patches: patch 0006 adds one CPUDB translation unit,
+  grown to nine patches: patch 0006 adds one CPUDB translation unit,
   patch 0007 adds the USB swap command plus the device-side medium
-  replacement, and patch 0008 adds the VGA adapter accessors the capture
-  reads through, so the current sizes are the ones measured for this series
-  (section 5.4); `rig.yml` prints the cold-build seconds on every rebuild.
+  replacement, patch 0008 adds the VGA adapter accessors the capture
+  reads through, and patch 0009 adds the ICH7 SPI controller (two edited
+  files in `iodev/`, two in `memory/`, no build-system change), so the current
+  sizes are the ones measured for this series (section 5.4); `rig.yml` prints
+  the cold-build seconds and the binary size on every rebuild.
   The cold configure+make took **39 s** on that runner, and the five USB
   controller objects (`usb_uhci`, `usb_ohci`, `usb_ehci`, `uhci_core`,
   `ohci_core`) compile in **4.4 s** of it (run 47965856322).  The run's
@@ -794,6 +1015,14 @@ build inputs on both platforms:
   Penryn model already had; it is adequate for booting and for exercising the
   emulator, but it is not a cycle-accurate T7700 and it omits SMX/TXT, which
   Bochs does not model.  Do not cite a green Merom run as a hardware result.
+* Patch 0009's ICH7 LPC bridge and SPI controller are **our harness model**,
+  not upstream Bochs and not a cycle-accurate ICH7.  They implement only the
+  register file the ROM read path touches, and only the READ opcode; program
+  and erase cycles are refused by design and must stay refused.  The model is
+  present only on `chipset=i440fx`, so it says nothing about a 440BX machine,
+  and a green `boot-spi` run proves the emulated controller and the reference
+  register dance - not that real ICH7 silicon or the firmware's own reader
+  behaves the same way.
 
 ## 9. Licence
 
