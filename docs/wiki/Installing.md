@@ -50,24 +50,59 @@ device at all - and none of them is a fault in the installer or the disk.
 
 ## Attach both media at power-on
 
-The menu is a **volume browser**, not a device manager.  `R`/`Esc` re-runs
-`LocateHandleBuffer(ByProtocol, SimpleFileSystem)` over the volumes the firmware
-has **already published**; there is no USB bus rescan and no
-`ConnectController()`.  So:
+The menu is a **volume browser**, not a device manager, but its rescan is no
+longer just an enumeration.  `R`/`Esc` on the menu (and `R` on the install
+screen) run two passes, in this order:
 
+1. a **connect-all**: `ConnectController(handle, NULL, NULL, TRUE)` on every
+   handle in the handle database - the same "connect all" pass BDS runs at boot -
+   so a driver binding can attach to a handle that is already present;
+2. a **volume remount**: `DisconnectController()` followed by
+   `ConnectController()` on every `SimpleFileSystem` handle.  Stopping the FAT
+   driver frees the volume it cached, including the root directory it read when
+   the volume was mounted, and starting it reads the medium again.
+
+The second pass is what changed the measured verdict.  A device that stays
+present while its **contents change** is now picked up: after a swap the volume
+label **and** the entry list follow the new medium, and the stale-entry case is
+gone.  Measured 2026-12-08 in Bochs with the harness's `usbswap` command, at
+commit `914ea23` (hosted `rig` run `47987774896`): in both directions the label
+and the entries follow the swapped-in image - forward the new
+`\shellx64.efi` entry appears and `Enter` boots it through the re-mounted volume,
+reverse the old entry disappears.  The probe's verdict moved from `label-only`
+to `deep-rescan`, and its old `--expect label-only` now fails.
+
+That is still **not a device hot-plug**, and the difference matters:
+
+* a forced remount is not a USB disconnect/connect - the experiment replaces the
+  backing file of an **already-enumerated** device and leaves the USB topology
+  alone;
+* a **newly attached** device additionally needs the firmware's USB stack to
+  notice and bind the port after the connect-all.  The menu now asks every driver
+  binding, so the menu side of that question is implemented, but whether the
+  board's firmware re-enumerates a freshly plugged port is **unmeasured on the
+  board** - no emulated arm can answer it.
+
+The practical guidance is therefore unchanged, for a reason that is now
+different:
+
+* **attach both media at power-on** - the hypervisor stick and the OS installer,
+  on two ports or through a hub - then select the installer from the menu.
+  Until a board session says otherwise this remains the reliable path: the
+  rescan mechanism is now in the image, but the firmware half of a real plug is
+  unverified;
 * the menu does not need the installer present at first paint, and a rescan can
   pick up a volume that has appeared in the firmware's handle database since the
   last scan;
 * the installer **does** need to be attached and enumerated by the firmware
-  before you press `Enter` on its entry - reboot with both media attached rather
-  than expecting a rescan to invent a second stick;
-* hot-plugging a medium after the menu has appeared is **not implemented and not
-  measured**.
+  before you press `Enter` on its entry - do not expect a rescan to invent a
+  device the firmware's USB stack has not bound.
 
 Which volumes the board's menu actually lists is one of the first things a board
 session has to write down, because it decides whether the installer can come from
 a second stick, from the ESP of the hypervisor stick itself, or from an internal
-disk.
+disk.  The same session has to answer whether a stick plugged in after power-on
+ever appears.
 
 ## Repair requires the stick
 
