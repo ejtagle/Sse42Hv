@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build the DUET firmware volume (and loader) from the seven-patch series
+    Build the DUET firmware volume (and loader) from the eight-patch series
     with a self-contained toolchain, so CI can rebuild the binary the release
     image ships instead of trusting the committed blob.
 
@@ -57,7 +57,7 @@ param(
     [Parameter(Mandatory = $true)][string]$NasmDir,
     [Parameter(Mandatory = $true)][string]$OutDir,
     [string]$VsInstall = "",
-    [string]$ExpectedFvSha256 = "E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3",
+    [string]$ExpectedFvSha256 = "AFD9A29BBB4C83D1DD8413BDF5CB21CCE2A71FF7CD298B2A57A3B40BC8DE3DA2",
     [string]$BuildTarget = "RELEASE",
     [string]$ToolChain = "VS2015x86"
 )

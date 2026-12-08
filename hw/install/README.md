@@ -171,7 +171,7 @@ concrete**, not a guess:
   looks for a file named **`EFILDR16`**, not `EFILDR20`
   (`LOADER_FILENAME_PART2 EQU 036315244h` = `"DR16"`);
 * this project ships **no `EFILDR16`**: the pinned loader is `Efildr20`
-  (`hw/blobs/duet/fv`, `D26888A4...`), the FAT32 variant built by
+  (`hw/blobs/duet/fv`, `06BF6CB5...`), the FAT32 variant built by
   `build_fv_ci.ps1`.  Building the FAT16 variant means rebuilding DUET's
   `start16`/`Efildr16` path, which no CI job produces;
 * `bs16`'s `ReadBlocks` uses **CHS (`INT 13h AH=02h`) with a cylinder limit**

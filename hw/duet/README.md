@@ -18,7 +18,7 @@ megabyte images are **not** committed; see [`../../MANIFEST.md`](../../MANIFEST.
 | commit | `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` |
 | commit subject | `MdePkg Cper.h: Add generic error macros for ARM platform` |
 | local clone used | `work\duet\edk2-201808` (776 MB, detached at the tag) |
-| local state captured | 15 modified files + 13 new files, as the seven patches below |
+| local state captured | 15 modified files + 20 new files, as the eight patches below |
 
 Apply the patches to a clean checkout, in `series` order:
 
@@ -48,13 +48,17 @@ are CRLF as well. Two things follow:
   LF before comparing, but it rewrites the whole applied tree, so every apply
   must pass `-c core.autocrlf=false` (the same invocation `verify.yml` uses).
 
-The patch series was checked with `git apply --check` against a fresh worktree
-of `cb5f4f45`: all seven apply to its CRLF files with
-`git -c core.autocrlf=false apply -p1`, and that combination also reproduces the
-locally patched tree (536 files compared, 0 differences). The **committed patch
-bytes** are the contract: `build_fv_ci.ps1`'s CI step extracts them from the git
-object database (so a runner whose git converts line endings on checkout cannot
-alter them) and applies them with `-c core.autocrlf=false`.
+The patch series was checked against a clean `cb5f4f45` worktree: all eight
+apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (35 paths:
+15 modified, 20 added), and the resulting paths were compared with the patched
+build tree.  The only differences are pre-existing line endings in four added
+files that never enter the firmware volume (0003's `Edd.h`/`LegacyThunk.c` are
+in the removed `BiosBlockIoDxe`, and 0004's `Launcher.inf`/`SetEnv_X64.bat` are
+build inputs).  The **committed patch bytes** are the contract:
+`build_fv_ci.ps1`'s CI step extracts them from the git object database (so a
+runner whose git converts line endings on checkout cannot alter them) and
+applies them with `-c core.autocrlf=false`.  The same bytes are listed in
+`patches/SHA256SUMS` together with `series` for offline verification.
 
 ### `0007-duetpkg-biosvideo-thunk-eflags.patch`
 
@@ -80,6 +84,150 @@ the word, then a seeded-word A/B), the before/after probe measurements and the
 board's reset-loop-vs-frozen discriminator are in
 [`../docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](../docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md).
 
+
+## One storage path: the firmware's INT 13h
+
+The rule this directory now enforces is simple: **DUET exposes exactly one
+storage interface, the firmware's real-mode INT 13h, and nothing else in the
+firmware volume produces block devices.**  `DuetPkg/Int13BlockIoDxe` (patch
+0008) is that producer; `DiskIo -> Partition -> Fat` consume it.
+
+The board evidence that forced the decision: the DUET boot itself arrived
+through the BIOS's INT 13h handler (its screen carried
+`CSM: INT13 disk 0x00 EDD3.0 512B x3930112 reads=0 sectors=0 lastLBA=0`), yet
+the boot menu then found **no `SimpleFileSystem` volume at all** although the
+same stick had just booted the machine.  A driver that had published a block
+device but recorded zero reads was not the path the firmware volume was being
+read through; the native USB stack was.  Two independent storage stacks on a
+board whose legacy USB emulation owns the controller before DXE can disagree
+about the same disk (and DUET's EHCI driver, while bound, sets the EHCI
+"turn off legacy support" bit - the PCD that did it,
+`PcdTurnOffUsbLegacySupport`, is gone with its only consumers).  The native
+stacks are therefore pruned, not merely disabled: whatever the firmware's
+INT 13h reports is the only thing DUET can see.
+
+### `0008-duetpkg-int13-blockio-single-path.patch`
+
+New module `DuetPkg/Int13BlockIoDxe`; `DuetPkg/DuetPkgX64.dsc` and
+`DuetPkg/DuetPkg.fdf` lose the native block stacks and gain this module.
+
+**Enumeration.**  Drives `0x00`-`0x03` (the floppy range; a board can map a USB
+stick there - the board above reports `0x00`) and `0x80`-`0x8F` (fixed disks)
+are probed, twenty slots in all, because probing all 256 values turns boot into
+a sequence of BIOS timeouts.  For each drive:
+
+1. `INT 13h AH=15h` - drive type (0 absent, 1/2 floppy, 3 fixed, 4 removable);
+2. `INT 13h AH=41h` (`BX=55AAh`) - EDD presence and version;
+3. `INT 13h AH=48h` - EDD 1.1 parameters: sector count, bytes per sector, and
+   the removable/media-change flags;
+4. `INT 13h AH=08h` - CHS geometry, and the fallback when EDD is absent or
+   `AH=48h` fails.  A drive is read by EDD when `AH=41h` says `AH=42h` is
+   implemented, otherwise by CHS; `Int13TraceDevice()` prints which path each
+   drive used (`INT13: disk 0x80 EDD3.0 512B last=... RO` or
+   `INT13: disk 0x81 CHS 512B last=... RO`) on the VGA text buffer and the
+   Bochs port-0xE9 console.
+
+One `EFI_BLOCK_IO_PROTOCOL` **and** one `EFI_BLOCK_IO2_PROTOCOL` are installed
+per usable drive on a handle with a vendor device path carrying the BIOS drive
+number.  `MediaId` is `0x100 + drive` and is incremented when `AH=42h` reports
+`06h` (media changed); `BlockSize` is the `AH=48h` bytes-per-sector (512 for a
+CHS path); `LastBlock` is `PhysicalSectors - 1` or the CHS-derived total;
+`ReadOnly` is `TRUE`; `RemovableMedia` follows `AH=15h` type 4 and the
+`AH=48h` removable flag; `IoAlign` is 0 because every transfer is bounced
+through a buffer this driver owns, so the caller's alignment does not matter.
+
+**Read path.**  EDD drives use `INT 13h AH=42h` with an EDD address packet
+below 1 MB.  CHS drives use `INT 13h AH=02h` with the `AH=08h` geometry.  Both
+paths transfer through a 0xFE00-byte bounce buffer allocated below 1 MB and
+16-byte aligned, described at offset 0 of its real-mode segment: a chunk is at
+most 0xFE00 bytes (127 sectors of 512 B, fewer for larger sectors) and cannot
+cross a 64 KiB boundary.  A CHS chunk also never crosses a track.  A failed
+read is retried once after `INT 13h AH=00h` (reset); a second failure is mapped
+to `EFI_NO_MEDIA` (removable medium gone, `MediaPresent = FALSE`),
+`EFI_MEDIA_CHANGED` (`ah=06h`, `MediaId++`) or `EFI_DEVICE_ERROR`.
+`Int13TraceUpdate()` keeps the board's `INT13: reads=... sectors=...
+lastLBA=... writes=refused(...)` counter line, so the path can be seen to have
+served the boot.
+
+**Read-only policy.**  `WriteBlocks`/`WriteBlocksEx` return
+`EFI_WRITE_PROTECTED` unconditionally; `FlushBlocks` is `EFI_SUCCESS` (INT 13h
+has no flush and the reads are synchronous).  This is a decision, not an
+omission: a boot manager only reads; a wrong `AH=43h`/`AH=03h` write through a
+legacy USB emulation can destroy a partition table; and the one write DUET
+really needs - committing `\EFIVAR.BIN` at `ResetSystem()` - is raw ATA PIO in
+patch 0001, not BlockIo.  Making the INT 13h devices read-only therefore
+cannot break NV persistence, while a write path cannot be tested on the board
+without risking the disk.  The write attempt count is kept at zero on the boot
+path and shown in the trace; it is expected to stay zero.
+
+**Thunk and ordering.**  The real-mode call is the same mechanism as
+`DuetPkg/BiosVideoThunkDxe` and patch 0003's `BiosBlockIoDxe`:
+`AsmGetThunk16Properties`/`AsmPrepareThunk16`/`AsmThunk16` on a buffer below
+1 MB, with the 8259 switched to legacy mode when
+`EFI_LEGACY_8259_PROTOCOL` is present.  Ordering matters on a board that also
+runs `Sse42HvDxe`: `Int13BlockIoDxe` is a firmware-volume DXE driver, so its
+initial enumeration and the BDS volume mount happen **before** the boot menu
+loads `Sse42HvDxe.efi`.  The shipped hypervisor defers `VMLAUNCH` to
+`ExitBootServices`, so those reads run natively, not under VMX.  A read issued
+after a guest has been launched (e.g. a menu rescan in a configuration that
+launches at driver entry) is a real-mode thunk from VMX root; the hypervisor
+models exactly that shape as a VM86 guest with the nested 32-bit protected-mode
+phase and the HLT no-op policy (`docs/wiki/Architecture.md` §6), which is the
+same policy `BiosVideoThunkDxe` and Clover's BIOS thunks already exercise.
+This driver issues no `HLT` and no `AH=43h`; it therefore adds no new thunk
+shape, only more `INT 13h` calls of the shape already proven in Bochs.
+
+**Pruned from the firmware volume** (`DuetPkg.fdf`; the same modules are gone
+from the `[Components]` list in `DuetPkgX64.dsc`):
+
+| removed | why |
+|---|---|
+| `DuetPkg/SataControllerDxe` | AHCI/IDE controller binding; native block producer |
+| `MdeModulePkg/Bus/Ata/AtaAtapiPassThru` | ATA/ATAPI pass-through; native block producer |
+| `MdeModulePkg/Bus/Ata/AtaBusDxe` | ATA bus; binds the pass-through |
+| `MdeModulePkg/Bus/Scsi/ScsiBusDxe` | SCSI bus over ATA/ATAPI |
+| `MdeModulePkg/Bus/Scsi/ScsiDiskDxe` | SCSI disk -> `EFI_BLOCK_IO_PROTOCOL`; native block producer |
+| `MdeModulePkg/Bus/Pci/UhciDxe` | USB UHCI host controller |
+| `MdeModulePkg/Bus/Pci/EhciDxe` | USB EHCI host controller; also clears the EHCI legacy-support bit |
+| `MdeModulePkg/Bus/Usb/UsbBusDxe` | USB bus; binds the host controllers |
+| `MdeModulePkg/Bus/Usb/UsbKbDxe` | USB keyboard; no host controller remains for it |
+| `MdeModulePkg/Bus/Usb/UsbMassStorageDxe` | USB mass storage -> `EFI_BLOCK_IO_PROTOCOL`; native block producer |
+| `IntelFrameworkModulePkg/Bus/Isa/IsaFloppyDxe` | ISA floppy -> `EFI_BLOCK_IO_PROTOCOL`; native block producer |
+| `DuetPkg/BiosBlockIoDxe` (patch 0003) | superseded by the multi-drive module; removed from the FV so drive `0x80` cannot be published twice.  Its sources stay in the patch for provenance |
+
+**Kept**: `DiskIoDxe`, `EnglishDxe`, `PartitionDxe`, `EnhancedFatDxe` (the
+consumers this change is about), `BiosVideoThunkDxe`, the ISA input/console
+drivers (`IsaAcpiDxe`, `IsaBusDxe`, `IsaSerialDxe`, `Ps2KeyboardDxe`),
+`TerminalDxe` and the rest of the platform.  PS/2 keyboard and serial remain
+the menu's input/console; no USB keyboard is claimed.
+
+### The Bochs proof of the single path
+
+The release image assembled from this FV boots in Bochs 3.1 + SeaBIOS 1.16.0
+with the native stacks gone, and the boot menu (the release candidate's own
+`Sse42HvBootMenu.efi`, the hypervisor and `EFILDR20` all read through the new
+driver) lists:
+
+* `volume 0 label=SSE42HV hd0p1` when the image is an **ATA** disk;
+* `volume 0 label=SSE42HV hd0p1` when the same image is an **OHCI USB**
+  mass-storage device (`usb_ohci` + `proto:bbb`, the board's transport);
+* `volume 0 label=SSE42HV hd0p1` **and** `volume 1 label=INT13B hd1p1` with
+  two ATA disks, and the same two volumes with two OHCI USB disks - the
+  two-drive case that proves enumeration is not hard-coded to drive `0x80`;
+* `entries=1` and `timeout - booting entry 1` for a payload on the second
+  volume, followed by `SSE42HV-PROBE-PAYLOAD: started` - the menu's
+  `LoadImage`/`StartImage` path also reads through INT 13h.
+
+`probe_bootusb.py --second-image ...` is that two-drive arm, and `release.yml`
+now asserts both volume lines in its `usb-release`/`ata-release`/`two-drives`
+probes.  The boot-menu matrix (`rig.yml` `bootmenu-linux`) already boots the
+release image plus a second ATA payload disk; it now reaches both volumes
+through the same INT13 driver and asserts the resulting entry and payload boot.
+
+What Bochs cannot exercise: the board's AMI SMM-assisted legacy USB handler;
+a drive that really has **no EDD** (SeaBIOS always offers EDD, so the CHS path
+is compiled and inspected but not exercised by this probe); a 4 KiB-sector
+INT 13h disk; and any write (by design - this driver never issues one).
 
 ## What each patch changes and why
 
@@ -200,20 +348,25 @@ Scripts, in order:
 3. `build_image.cmd` - runs `mkduet.py` to lay out the 639,959,040-byte FAT32
    image. It needs `work\duet\winpe` (Microsoft WinPE `BOOT.WIM`,
    `BOOTMGFW.EFI`, `BCD`, `BOOT.SDI`) and a hypervisor driver `.efi`.
-4. `build_csm.cmd` - rebuilds only the new `BiosBlockIoDxe` module.
+4. `build_csm.cmd` - rebuilds only the patch-0003 `BiosBlockIoDxe` module
+   (kept for provenance; it is no longer in the firmware volume).
 
-Rebuilt for the PCI-VGA fix (patch 0007) on 2026-12-07 with exactly this
-recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02):
-`build_duet_rel.cmd` compiled `BiosVideo` and exited 1 at its own GenFds step as
-documented, then `build_fv.cmd` produced
+Rebuilt for the single-storage-path change (patch 0008) on 2026-12-08 with
+exactly this recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02):
+`build_duet_rel.cmd` compiled the modules and exited 1 at its own GenFds step
+as documented, then `build_fv.cmd` produced
 `Build\DuetPkgX64\RELEASE_VS2015x86\FV\Efildr20`, SHA256
-`D26888A4D7D3676D95761917D151056579AC2546C76A06EC2EC25140CF923EEE`
+`06BF6CB597CD999C084949FA496EB06D2232CD1B32750CFF31095F40AAC9E8D0`
 (`DUETEFIMAINFV.Fv`
-`E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3`).  That
-loader is what is committed in `hw/blobs/duet/fv` and what the rebuilt boot
-image carries; the image built from it twice is byte-identical
-(`854814DEB366F4759B893B9CF9693731F890D44C9B4EF7FEE8E8FF2AE568B1A5`) and boots
-the `slot1=pcivga` configuration to the menu.
+`AFD9A29BBB4C83D1DD8413BDF5CB21CCE2A71FF7CD298B2A57A3B40BC8DE3DA2`,
+851,968 bytes; `Efildr20Pure` `7A08C019D2C2A4183DC3F34C4D3B9FCD977DE9A3E1E9250F63BBC3957597910B`).
+The volume is 192 KiB smaller than the patch-0007 one because the native block
+stacks left it; GenFds emits the smallest whole number of 64 KiB blocks, the
+loader is still 483,328 bytes, and `mkduet.py`/`mk_bootusb.py` are unchanged.
+That loader is what is committed in `hw/blobs/duet/fv`; the release image is
+assembled from it by the release gate, and this host booted the assembled
+image through SeaBIOS as both an ATA disk and an OHCI USB disk to the menu
+(see the Bochs proof above).
 
 ## Building the FV in CI, and proving the blob
 
@@ -227,15 +380,15 @@ frozen BaseTools would have provided, and runs
 
 The `build.yml` job `duet-fv` (windows-2022; gating since its first hosted green
 run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
-`edk2-stable201808` at `cb5f4f45`, applies the seven patches, runs the script
+`edk2-stable201808` at `cb5f4f45`, applies the eight patches, runs the script
 and **fails unless `DUETEFIMAINFV.Fv` equals
-`E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3`**.  The same
+`AFD9A29BBB4C83D1DD8413BDF5CB21CCE2A71FF7CD298B2A57A3B40BC8DE3DA2`**.  The same
 script reproduced that volume byte-for-byte on the development host (VS2019
-14.29).  `Efildr20` is uploaded with the FV, but its hash is not the
-reproducibility contract: PostBuild LZMA-compresses the standalone
+14.29) after a clean rebuild.  `Efildr20` is uploaded with the FV, but its hash
+is not the reproducibility contract: PostBuild LZMA-compresses the standalone
 `DxeCore.efi`/`DxeIpl.efi`, whose PE headers are build-time dependent, so the
 wrapper differs even when the volume is identical.  The shipped loader remains
-the locally built `D26888A4...` blob; the CI job proves the FV inside it.
+the locally built `06BF6CB5...` blob; the CI job proves the FV inside it.
 
 
 
@@ -274,7 +427,7 @@ needed for the build themselves. They are not build inputs.
 
 [`../blobs/duet`](../blobs/duet) contains the irreplaceable small outputs:
 
-* `fv/DUETEFIMAINFV.Fv` (1,048,576 B), `fv/Efildr20` (483,328 B),
+* `fv/DUETEFIMAINFV.Fv` (851,968 B), `fv/Efildr20` (483,328 B),
   `fv/Efildr20Pure` (454,299 B);
 * `launcher/Sse42HvLauncher.efi` (9,152 B) and `launcher/NvTest_pad.efi`
   (9,152 B);
@@ -294,7 +447,11 @@ back through Bochs). Use the manifest hash, not the old `.sha256.txt`.
 
 The same determinism holds for the release image builder: two
 `hw\release\mk_bootusb.py` runs from the same inputs (the updated `Efildr20`,
-`Sse42HvDxe.efi` and `Sse42HvBootMenu.efi`) produced the identical image
-`854814DEB366F4759B893B9CF9693731F890D44C9B4EF7FEE8E8FF2AE568B1A5` (269,980,672
-B).  `hw/blobs/SHA256SUMS` pins the loader the builder verifies, so a stale
-`Efildr20` cannot silently be shipped after a DUET source change.
+`Sse42HvDxe.efi` and `Sse42HvBootMenu.efi`) produce identical image bytes.
+With the patch-0008 `Efildr20` and the driver/menu extracted from the previous
+release candidate, the assembled image the Bochs proof above booted is
+`643EC4DB9B3689792D336E55F70DD724870D46A8A0849B0AD6A0B8E2BBE1C82E`
+(269,980,672 B); when the release gate rebuilds both EFI images from source the
+inputs differ, so it records that image's hash in the release instead of
+pinning it here.  `hw/blobs/SHA256SUMS` pins the loader the builder verifies,
+so a stale `Efildr20` cannot silently be shipped after a DUET source change.

@@ -31,9 +31,9 @@ because rebuilding requires the private EDK2 environment described in
 
 | file | bytes | role |
 |---|---|---|
-| `fv/DUETEFIMAINFV.Fv` | 1,048,576 | RELEASE DUET firmware volume (GenFds + PostBuild output) |
+| `fv/DUETEFIMAINFV.Fv` | 851,968 | RELEASE DUET firmware volume (GenFds + PostBuild output) |
 | `fv/Efildr20` | 483,328 | 32-bit DUET EFI loader (`mkduet.py` copies this as `EFILDR20`) |
-| `fv/Efildr20Pure` | 454,299 | pure loader used by the CSM image (under the 0x70000 limit) |
+| `fv/Efildr20Pure` | 397,267 | pure loader used by the CSM image (under the 0x70000 limit) |
 | `launcher/Sse42HvLauncher.efi` | 9,152 | `\EFI\BOOT\BOOTX64.EFI` launcher that loads and starts `Sse42HvDxe.efi` before bootmgfw |
 | `launcher/NvTest_pad.efi` | 9,152 | test-only NV-variable probe app (never in the shipped FV) |
 | `bootsector/Mbr.com` | 512 | DUET MBR; `mkduet.py` grafts the partition table |
@@ -42,16 +42,20 @@ because rebuilding requires the private EDK2 environment described in
 | `bootsector/bootsect.com`, `bs16.com` | 512 each | stock DUET boot-sector stages, for comparison |
 | `bootsector/Start32.com` | 4,096 | stock 32-bit start stage |
 
-The FV and `Efildr20` were rebuilt on 2026-12-07 with the seven-patch series
-(0007 fixes the PCI-VGA thunk's `IRET` EFLAGS word).  They are now
-`E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3` and
-`D26888A4D7D3676D95761917D151056579AC2546C76A06EC2EC25140CF923EEE`
-respectively; the shipped release image built from that `Efildr20` is
-`854814DEB366F4759B893B9CF9693731F890D44C9B4EF7FEE8E8FF2AE568B1A5`.  The old
-values were `7D32DA0D…` (FV) and `311E951C…` (loader), the pre-fix bytes the
-release image `08C75768…` carried.  `Efildr20Pure` is the **pre-fix** pure CSM
-loader and was not rebuilt: no shipped image uses it, and the CSM image
-predates the fix.
+The FV and `Efildr20` were rebuilt on 2026-12-08 with the eight-patch series
+(0008 makes the firmware's `INT 13h` the only block-device path and prunes the
+native USB/ATA/SCSI/floppy stacks; 0007 fixes the PCI-VGA thunk's `IRET` EFLAGS
+word).  They are now
+`AFD9A29BBB4C83D1DD8413BDF5CB21CCE2A71FF7CD298B2A57A3B40BC8DE3DA2` (851,968 B,
+the volume shrank by 192 KiB because the native stacks left it) and
+`06BF6CB597CD999C084949FA496EB06D2232CD1B32750CFF31095F40AAC9E8D0`
+respectively; `Efildr20Pure` is
+`7A08C019D2C2A4183DC3F34C4D3B9FCD977DE9A3E1E9250F63BBC3957597910B` (397,267 B).
+The release gate assembles the boot image from this `Efildr20` plus the
+driver/menu built by the same commit and records the image hash in the release;
+it is no longer pinned here because it is not a DUET artifact.  The previous
+values were `E64FBF2E...` (FV) / `D26888A4...` (loader) for the seven-patch
+series, and `7D32DA0D…` (FV) / `311E951C…` (loader) before the PCI-VGA fix.
 
 The FV and loader were the exact inputs used to build
 `out\Sse42Hv_DUET_csm_final.img` (that CSM image predates the 2026-12-07

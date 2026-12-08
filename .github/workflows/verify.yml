@@ -93,7 +93,7 @@ jobs:
           test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
           echo "Bochs patch series: 9/9 applied, 28 source files changed, 3 added (31 files, README section 2)"
 
-      - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
+      - name: DUET patches (8 of 8) apply to edk2-stable201808 cb5f4f45
         run: |
           set -euo pipefail
           EDK2_SHA=cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea
@@ -105,12 +105,12 @@ jobs:
           git -C "$work/edk2" checkout -q FETCH_HEAD
 
           mapfile -t patches < <(grep -v '^\s*#' hw/duet/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 7 || { echo "expected 7 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 8 || { echo "expected 8 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C "$work/edk2" -c core.autocrlf=false apply -p1 "$repo_root/hw/duet/patches/$patch"
           done
-          echo "DUET patch series: 7/7 applied"
+          echo "DUET patch series: 8/8 applied"
 
       # ---------------------------------------------------------------------
       # MANIFEST.sha256 identifies the 89 large artifacts that are deliberately
@@ -232,7 +232,7 @@ jobs:
           {
             echo "### verify (no build, no emulator)"
             echo ""
-            echo "- Bochs 9-patch series and DUET 7-patch series apply to their pinned upstream commits."
+            echo "- Bochs 9-patch series and DUET 8-patch series apply to their pinned upstream commits."
             echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
             echo "- Every KAT definition has a call site."
             echo "- Every generated KAT table has exactly the row count its macro advertises, and README.md, SSE41.md and the EmulatorKAT.c header quote that same number."
