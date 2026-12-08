@@ -279,6 +279,64 @@ def test_fixtures(exe, fixture_dir):
         check(values["reason"] == "REFUSED_AMI_NO_ITEM_STRING",
               "%s: reason %s" % (name, values["reason"]))
 
+    # 2d. Round 3: the cross-check's three structural tolerances and the P5K
+    #     trap.  Every fixture here is a shape the old check refused or
+    #     mis-read; the tolerances are structural, not per-vendor.
+    values = analyse(exe, fixture("ami_cross_ah.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_cross_ah")
+    check(values["cross_check_token"] == "0x8300",
+          "ami_cross_ah: cross-check token %s" % values.get("cross_check_token"))
+
+    values = analyse(exe, fixture("ami_cross_block_window.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_cross_block_window")
+    check(values["cross_check_token"] == "0x8300",
+          "ami_cross_block_window: cross-check token %s" %
+          values.get("cross_check_token"))
+
+    values = analyse(exe, fixture("ami_cross_after_branch.rom"))
+    check(values["refused"] == "1", "ami_cross_after_branch: must refuse")
+    check(values["reason"] == "REFUSED_AMI_NO_CROSS_CHECK",
+          "ami_cross_after_branch: reason %s" % values["reason"])
+
+    values = analyse(exe, fixture("ami_cross_double_token.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_cross_double_token")
+    check(values["cross_check_token"] == "0x8300",
+          "ami_cross_double_token: cross-check token %s" %
+          values.get("cross_check_token"))
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    check("ami.cross_check.agree" in facts,
+          "ami_cross_double_token: the second width-8 token must be recorded as agreement")
+
+    values = analyse(exe, fixture("ami_cross_width_disagree.rom"))
+    check(values["refused"] == "1", "ami_cross_width_disagree: must refuse")
+    check(values["reason"] == "REFUSED_AMI_NO_CROSS_CHECK",
+          "ami_cross_width_disagree: reason %s" % values["reason"])
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    check("ami.cross_check.ambiguous" in facts,
+          "ami_cross_width_disagree: a width disagreement must be ambiguous")
+
+    # The P5K/P5K SE trap: the answer must rest on the width-8 pair, not on the
+    # width-3 `cmp al,bl; jbe; xchg bl,al` clamp.  The 75-entry exclusion table
+    # also proves the analyser reads the table length from the image.
+    values = analyse(exe, fixture("ami_cross_p5k_trap.rom"))
+    expect_answer(values, "extended", 0x4E, 3, 0x0008, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_cross_p5k_trap")
+    check(num(values, "setup_token") == 0x1673, "ami_cross_p5k_trap: token")
+    check(values["cross_check_token"] == "0x8300",
+          "ami_cross_p5k_trap: cross-check token %s" %
+          values.get("cross_check_token"))
+    check(num(values, "checksum_1_exclusion_count") == 75,
+          "ami_cross_p5k_trap: 75-entry table, got %s" %
+          values.get("checksum_1_exclusion_count"))
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    check("ami.cross_check.not_equality" in facts,
+          "ami_cross_p5k_trap: the clamp site must be excluded as non-equality")
+    check("ami.cross_check.agree" in facts,
+          "ami_cross_p5k_trap: the width-8 pair must agree")
+
     # 3. Refusals.  Every one names its own reason and never guesses.
     cases = [
         ("ami_bad_lh5.rom", "REFUSED_AMI_LH5_FAILED", "Kraft"),
@@ -387,12 +445,18 @@ def test_fixtures(exe, fixture_dir):
                                              fixture("ami_title_asrock.rom"),
                                              fixture("ami_title_vanderpool.rom"),
                                              fixture("ami_help_only.rom"),
-                                             fixture("ami_other_language.rom")],
+                                             fixture("ami_other_language.rom"),
+                                             fixture("ami_cross_ah.rom"),
+                                             fixture("ami_cross_block_window.rom"),
+                                             fixture("ami_cross_after_branch.rom"),
+                                             fixture("ami_cross_double_token.rom"),
+                                             fixture("ami_cross_width_disagree.rom"),
+                                             fixture("ami_cross_p5k_trap.rom")],
                                        fixture_dir, label="fixtures")
-    # 3 parts per clean image (39) plus the one deliberately broken chain link
+    # 3 parts per clean image (57) plus the one deliberately broken chain link
     # in ami_bad_slab_first, which both decoders must reject.
-    check(total == 39 and rejected == 1,
-          "fixtures: expected 39 parts decoded and 1 rejected, got %d (+%d rejected)" %
+    check(total == 57 and rejected == 1,
+          "fixtures: expected 57 parts decoded and 1 rejected, got %d (+%d rejected)" %
           (total, rejected))
 
 

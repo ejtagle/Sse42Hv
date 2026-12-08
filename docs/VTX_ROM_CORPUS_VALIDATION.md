@@ -561,7 +561,12 @@ control is 0 with header link `0xB01F4`; all 14 one-MiB AMI images walk the same
 part count before and after (20, 21, 19, 24, 19, 21 …). The Python reference
 `tools/bios/ami_parts.py` carries the same rule.
 
-### 8.3 Corpus delta — before and after
+### 8.3 Corpus delta — before and after (round 2)
+
+> **Current state:** this section records the round-2 result. Round 3 (§8.8)
+> widens `AmiCrossCheck` by the three structural facts of §8.5, and the twelve
+> non-ASUS AMI images below **now answer** with those derived bits. The Award
+> rows are unchanged by round 3.
 
 | verdict | before | after |
 |---|---|---|
@@ -603,18 +608,27 @@ string is checked after the cross-check, which none of the 12 passes yet.
 | image | bank | index | bit | mask | token | cross-check |
 |---|---|---|---|---|---|---|
 | P5G41T-M LX2/GB 0408 ORIG / 771 / 0504 ORIG / 771 | extended | `0x2B` | 7 | `0x0080` | `0x155F` | `0x8300` |
-| P5K (AHCI mod) | extended | `0x4E` | 3 | `0x0008` | `0x1673` | `0x3700` |
-| P5K SE (771) | extended | `0x4B` | 3 | `0x0008` | `0x165B` | `0x36E0` |
+| P5K (AHCI mod) | extended | `0x4E` | 3 | `0x0008` | `0x1673` | `0x8300` (round 3; was `0x3700`) |
+| P5K SE (771) | extended | `0x4B` | 3 | `0x0008` | `0x165B` | `0x8300` (round 3; was `0x36E0`) |
 
-Every field in the JSON summary is identical before and after (verdict, bank,
-index, bit, mask, token, cross-check token), and the SHA-256 of every image was
-identical before and after the run. `0x2A`/7 is the *control* board
-(P5G41T-M LX, ten packages + 1101); the corpus's four LX2/GB images derive
-`0x2B`/7, and that is also unchanged. The full local acceptance run is
-**1056 checks / 0 failures**, 231 LH5 parts byte-identical, 5 rejected by both
-decoders — the same 231/5 as before; the increase is the new fixtures (§8.7).
+Every decision field in the JSON summary is identical before and after (verdict,
+bank, index, bit, mask, setup token, coverage), and the SHA-256 of every image
+was identical before and after every run. Round 3 changes two summary fields
+only: the P5K/P5K SE `cross_check_token` becomes the width-8 `0x8300` (the real
+cross-check, §8.8) instead of the width-3 clamp token, and `evidence_count`
+grows by the new `agree`/`not_equality` records. The derived bits are the same.
+`0x2A`/7 is the
+*control* board (P5G41T-M LX, ten packages + 1101); the corpus's four LX2/GB
+images derive `0x2B`/7, and that is also unchanged. The round-2 full local
+acceptance run was **1056 checks / 0 failures**, 231 LH5 parts byte-identical,
+5 rejected by both decoders. Round 3 is **1152 checks / 0 failures** with the
+same 231/5 (§8.8).
 
 ### 8.5 What the cross-check would need, with evidence
+
+> **Implemented in round 3.** The three tolerances below, and the P5K trap,
+> are implemented in `AmiCrossCheck`; §8.8 records the result. The rest of this
+> section is the evidence that motivated them, left as measured.
 
 All twelve non-ASUS AMI images now reach `AmiCrossCheck` and stop there. The
 check demands: `mov ax,<token>; lcall <the exact setup-reader entry>`, a token of
@@ -750,24 +764,139 @@ committed.
 | `fseg_help_only.bin` | the phrase is only a record's Help string | `REFUSED_AWARD_NO_ITEM` |
 | `fseg_translated.bin` | translated item label | `REFUSED_AWARD_NO_ITEM` |
 
-**CI:** the fixture matrix goes from **197 to 327 checks**, all passing; the LH5
-differential on fixtures goes from 18 parts to **39 parts (+1 deliberately broken
-link)**, still byte-identical between C and Python. The local acceptance run is
-**1056 checks / 0 failures** (the extra 130 are the same new fixtures), 231
-real parts byte-identical, 5 rejected by both decoders.
+**CI (round 2):** the fixture matrix goes from **197 to 327 checks**, all
+passing; the LH5 differential on fixtures goes from 18 parts to **39 parts (+1
+deliberately broken link)**, still byte-identical between C and Python. The
+local acceptance run is **1056 checks / 0 failures** (the extra 130 are the same
+new fixtures), 231 real parts byte-identical, 5 rejected by both decoders.
 
-**What still refuses, and why [proved]:**
+**What still refuses after round 2, and why [proved]:**
 
 * **12 non-ASUS AMI images** at `AMI_NO_CROSS_CHECK`: the cross-check evidence
   exists (§8.5) but the check is not yet tolerant of it; unchanged by design in
-  this round. The derived tokens/bits above are *derived, unconfirmed* and must
-  not be used to flip a bit.
+  this round. Round 3 (§8.8) makes all twelve answer.
 * **2 Gigabyte 945-era images** (`GA-945P-S3`, `GA-8I945GMBX`) at
   `AWARD_NO_CHECKSUM`: the checksum loop is a 945-era shape, not the 0x2E/0x2F
-  loop the analyser knows.
+  loop the analyser knows. Unchanged by round 3.
 * **6 Gigabyte images** at `AWARD_NEEDS_FSEG`: the by-design refusal. Award item
-  derivation still needs a live F-segment dump.
+  derivation still needs a live F-segment dump. Unchanged by round 3.
 
 Reproduction: the commands of §6, with `--manifest` pointing at the 26-image
 manifest and the same `mkdir`-free, read-only driver. The driver still hashes
 every image before and after; all 26 hashes were unchanged.
+
+---
+
+## 8.8 Round 3 — the cross-check widened by evidence
+
+**Status:** `AmiCrossCheck` now implements the three structural facts of §8.5
+and resolves the P5K/P5K SE trap. All **12 non-ASUS AMI images answer** with the
+§8.5 bits; the **6 ASUS answers are unchanged** in bank/index/bit/mask, setup
+token and coverage; the **8 Award refusals are unchanged**. The check is still
+mandatory: a token with no byte-wise equality consumer, or two cross tokens that
+disagree on width, still refuses with `REFUSED_AMI_NO_CROSS_CHECK`.
+
+### 8.8.1 The three rules, and why each is structural
+
+| # | old behaviour | new rule | why it is structural |
+|---|---|---|---|
+| 1 | only `cmp al,bl` (`38 D8`) counted | accept `cmp al,r8` (`38 /r` with `rm=AL`) **and** the equivalent `3A /r` with `reg=AL`, for any r8 != AL | the value is read into AL and compared byte-wise with another 8-bit value. The register is a scratch choice, not the evidence. AL-vs-AL is rejected because it proves nothing |
+| 2 | `38 D8` searched in the 14 bytes after `mov ax,<token>` | decode instructions from the end of the `lcall` to the end of the **enclosing basic block** (first branch/return), and require the compare's flags to be consumed by the **immediately following je/jne** | the ten-byte DS/segment load puts `cmp al,ah` at +18; a byte count is a guess about that prologue. The block end is the structural unit. Requiring the equality branch separates the cross-check (`cmp; je`) from P5K's clamp (`cmp; jbe; xchg`) |
+| 3 | `MatchToken != Token` was ambiguous | all accepted cross tokens must agree on the **derived width class**; different token values of the same width corroborate, and only a width disagreement is ambiguous | each image carries two different width-8 tokens (`0x8300` and `0x82xx/0x86xx`). They are different setup questions, so their bank/index/bit payloads differ by design; the width is the derivation the cross-check tests. A width disagreement would move the mask and is refused |
+
+The code also decodes instruction boundaries instead of raw-searching bytes. This
+matters for the real P5K bytes: `24 38 C0 E8 03` is `and al,0x38; shr al,3`, and
+a raw scanner reads the `38 C0` across the instruction boundary as `cmp al,al`.
+That is not an instruction and is not evidence.
+
+### 8.8.2 P5K / P5K SE: the clamp is not the cross-check
+
+The two answering P5K images carry four kinds of exact-reader token. Round 3
+re-examined all of them:
+
+| token | bytes after `lcall` | meaning | used? |
+|---|---|---|---|
+| `0x8300` (w8) | `1E 68 00 F0 1F 8A 26 <a16> 1F 38 E0 74 12` | DS load, `cmp al,ah`, `je` | **yes** |
+| `0x82C0` (P5K) / `0x82B8` (P5K SE), w8 | `38 F8 74 0F` | `cmp al,bh`, `je` | **yes**, agrees with `0x8300` on width 8 |
+| `0x3700` / `0x36E0`, w3 | `38 D8 76 02 86 C3 59 5B C3` | `cmp al,bl; jbe +2; xchg bl,al; pop; pop; ret` | **no**: a min/clamp helper, not an equality cross-check |
+| `0x62D1` (w6) | `24 38 C0 E8 03 5B CB` (and in the other copy `24 07 5B CB`) | `and al,0x38; shr al,3; pop bx; retf` | **no**: no compare instruction at all |
+
+The P5K answer therefore rests on the width-8 pair, not on `0x3700`. The derived
+bit is unchanged: P5K `ext 0x4E`/bit 3, P5K SE `ext 0x4B`/bit 3. The analyser
+records `ami.cross_check.not_equality` at the `0x3700` compare sites and
+`ami.cross_check.agree` for the second width-8 token, so the decision is visible
+in the evidence, not implied by a special case. There is no P5K/P5K SE branch in
+the code.
+
+### 8.8.3 Corpus delta
+
+`corpus_vtx_analyse.py` over the same 26-image manifest, before and after:
+
+| outcome | before round 3 | after round 3 |
+|---|---|---|
+| `ANSWER`, ASUS controls | 6 | **6** (unchanged fields; P5K/P5K SE cross token now `0x8300`) |
+| `ANSWER`, non-ASUS AMI | 0 | **12** |
+| `REFUSED_AMI_NO_CROSS_CHECK` | 12 | **0** |
+| `AWARD_NEEDS_FSEG` | 6 | **6** |
+| `AWARD_NO_CHECKSUM` | 2 | **2** |
+
+Per image, the twelve newly answering non-ASUS AMI images:
+
+| image | writer token | cross token | bank | index | bit | mask | exclusion entries | coverage |
+|---|---|---|---|---|---|---|---|---|
+| ASRock P45DE | `0x16BB` | `0x8300` | extended | `0x57` | 3 | `0x0008` | 41 | `0x37-0xF5` |
+| ASRock P43C-ME | `0x1644` | `0x8300` | extended | `0x48` | 4 | `0x0010` | 32 | `0x37-0xF5` |
+| ASRock G41M-GS | `0x161A` | `0x8300` | extended | `0x43` | 2 | `0x0004` | 45 | `0x37-0xF5` |
+| ASRock G41C-S | `0x15FC` | `0x8300` | extended | `0x3F` | 4 | `0x0010` | 40 | `0x37-0xF5` |
+| ASRock G31M-GS | `0x15B3` | `0x8300` | extended | `0x36` | 3 | `0x0008` | 51 | `0x37-0xF5` |
+| Biostar P43-A7 ORIG | `0x15FD` | `0x8300` | extended | `0x3F` | 5 | `0x0020` | 71 | `0x37-0xF5` |
+| Biostar P43-A7 771 | `0x15FD` | `0x8300` | extended | `0x3F` | 5 | `0x0020` | 71 | `0x37-0xF5` |
+| Biostar G31-M7 (G31CM201) | `0x1547` | `0x8300` | extended | `0x28` | 7 | `0x0080` | 84 | `0x37-0xF5` |
+| Biostar G31-M7 (09/25/09) | `0x1547` | `0x8300` | extended | `0x28` | 7 | `0x0080` | 84 | `0x37-0xF5` |
+| Biostar G31-M7 (07/31/08) | `0x1536` | `0x8300` | extended | `0x26` | 6 | `0x0040` | 52 | `0x37-0xF5` |
+| ECS G41T-M6 ORIG | `0x15B8` | `0x8300` | extended | `0x37` | 0 | `0x0001` | 34 | `0x37-0xF5` |
+| ECS G41T-M6 771 | `0x15B8` | `0x8300` | extended | `0x37` | 0 | `0x0001` | 34 | `0x37-0xF5` |
+
+Every one agrees with the derived bits of §8.5. The two ECS rows also confirm
+the §8.5 correction: their own 34-entry table does **not** contain `0xB7`, so
+the derived byte is covered by `0x3E/0x3F`.
+
+### 8.8.4 The exclusion table is per image (32-84 entries)
+
+The table length is read from the image. The ASUS controls happen to have 76
+entries; the 26-image corpus ranges from **32** (ASRock P43C-ME) to **84**
+(Biostar G31-M7 G31CM201 and 09/25/09). The other values are 34 (ECS), 40
+(G41C-S), 41 (P45DE), 45 (G41M-GS), 46 (P5K, P5K SE), 51 (G31M-GS), 52 (G31-M7
+07/31/08), 71 (P43-A7) and 75 (the four ASUS P5G41T-M LX2/GB images). Every
+derived byte is covered by its own image's table. No code may assume the ASUS
+76-entry table; `VTX_MAX_EXCLUSIONS` is only a 128-entry array bound, and
+`ami.checksum.exclusion_table` records the count actually read.
+
+### 8.8.5 CI fixtures and counts
+
+Six generated fixtures pin the new tolerances (`tools/bios/mk_vtx_fixture.py`,
+no ROM bytes committed):
+
+| fixture | shape | asserted result |
+|---|---|---|
+| `ami_cross_ah.rom` | one cross token, `cmp al,ah` at +18 after the ten-byte DS load | baseline answer, cross token `0x8300` |
+| `ami_cross_block_window.rom` | 160 NOPs put the compare at +168, inside one block | baseline answer |
+| `ami_cross_after_branch.rom` | a branch precedes the compare; the compare is in a successor block | `REFUSED_AMI_NO_CROSS_CHECK` |
+| `ami_cross_double_token.rom` | two different width-8 tokens, both read through the exact reader and equality-compared | baseline answer, `ami.cross_check.agree` |
+| `ami_cross_width_disagree.rom` | width-8 and width-3 tokens, both equality-compared | `REFUSED_AMI_NO_CROSS_CHECK`, `ami.cross_check.ambiguous` |
+| `ami_cross_p5k_trap.rom` | the P5K shape: writer `0x1673`, width-8 pair, `0x3700` clamp and `0x62D1` `and`/`shr` site, 75-entry table | `ext 0x4E`/3, cross token `0x8300`, `ami.cross_check.not_equality` + `agree`, 75 exclusions |
+
+**CI counts:** the fixture matrix goes from **327 to 423 checks**, all passing;
+the fixture LH5 differential goes from **39 to 57 parts** (+1 deliberately broken
+link), still byte-identical between C and Python. The local acceptance run goes
+from **1056 to 1152 checks / 0 failures**, with the same **231 real parts
+byte-identical** and the same **5 parts rejected** by both decoders.
+
+### 8.8.6 Controls and hashes
+
+The six ASUS corpus answers are unchanged in bank/index/bit/mask/setup-token/
+coverage (§8.4), including the four LX2/GB `0x2B`/7 and the two P5K-family
+`0x4E`/3 and `0x4B`/3. The eleven P5G41T-M LX local acceptance images are still `0x2A`/7.
+All 26 ROM SHA-256 values are identical before and after the round-3 runs, and
+the driver checks each file's hash before and after analysis; all 26
+`rom_unchanged` flags are true. No ROM is committed; the corpus stays in `tmp/`.

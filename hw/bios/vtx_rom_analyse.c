@@ -20,7 +20,8 @@
       callee is whatever that call targets (it moves between builds: 0x8F08 in
       1101, 0x8EE8 in 0604-1001, 0x9018 in 0503/0602, 0x9188 in 0304-0403);
     * a second, wider token read through the SAME setup-reader entry and
-      consumed byte-wise (`cmp al,bl`) - the width cross-check of section 17.4;
+      consumed byte-wise (`cmp al,r8` then an equality branch) in its basic
+      block - the width cross-check of section 17.4;
     * the RUN_CSEG decoder arithmetic `and bx,0FFFh` / `shr bx,3` /
       `shr dx,0Ch` / `div bx` (section 17.4);
     * the extended-bank reader `cmp al,0x80` / `jae` / `sub al,0x80` and the
@@ -1867,13 +1868,633 @@ AmiFindWriters (
   }
 }
 
+//
+// ---------------------------------------------------------------------------
+// Instruction-boundary helpers for the AMI cross-check.
+// ---------------------------------------------------------------------------
+//
+// This is a length decoder, not an emulator.  The cross-check needs instruction
+// boundaries for two structural reasons:
+//
+//   * the compare may sit at +18 because a ten-byte DS load precedes it, so a
+//     fixed byte window is the wrong bound.  The right bound is the end of the
+//     enclosing basic block: the first branch or return after the `lcall`;
+//   * a raw byte search for `38 C0` finds the immediate of `and al,0x38`
+//     immediately followed by the opcode C0 (`shr al,3`), and calls that
+//     `cmp al,al`.  It is not an instruction, and comparing AL with AL is not
+//     byte-wise corroboration of anything.
+//
+// Only the legacy 16/32-bit forms that occur in AMI setup code are decoded.  An
+// unknown opcode returns 0; the caller then refuses rather than guessing.
+//
+STATIC
+BOOLEAN
+VtxInsnPrefix (
+  IN UINT8  Byte
+  )
+{
+  return (BOOLEAN)((Byte == 0x26) || (Byte == 0x2E) || (Byte == 0x36) ||
+                   (Byte == 0x3E) || (Byte == 0x64) || (Byte == 0x65) ||
+                   (Byte == 0x66) || (Byte == 0x67) ||
+                   (Byte == 0xF0) || (Byte == 0xF2) || (Byte == 0xF3));
+}
+
+//
+// Offset of the first opcode byte at or after At (prefixes skipped), or
+// VTX_OFFSET_NONE if the prefix run is implausible or runs off the code.
+//
+STATIC
+UINT32
+VtxOpcodeAt (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32  Cursor;
+  UINT32  Count;
+
+  Cursor = At;
+  for (Count = 0; Count < 8; Count++) {
+    if (Cursor >= CodeSize) {
+      return VTX_OFFSET_NONE;
+    }
+    if (!VtxInsnPrefix (Code[Cursor])) {
+      return Cursor;
+    }
+    Cursor++;
+  }
+  return VTX_OFFSET_NONE;
+}
+
+/**
+  Length in bytes of the ModR/M operand at At, or 0 if it runs off the code.
+
+  Address32 is the 0x67 state: 16-bit addressing is the 8086 form the AMI setup
+  code uses, and the 32-bit form is decoded only so a stray prefix cannot make
+  the walker desynchronise.
+**/
+STATIC
+UINT32
+VtxModRmLength (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At,
+  IN BOOLEAN      Address32
+  )
+{
+  UINT8   ModRm;
+  UINT8   Mod;
+  UINT8   Rm;
+  UINT32  Length;
+
+  if (At >= CodeSize) {
+    return 0;
+  }
+  ModRm  = Code[At];
+  Mod    = (UINT8)(ModRm >> 6);
+  Rm     = (UINT8)(ModRm & 7);
+  Length = 1;
+  if (Mod == 3) {
+    return Length;
+  }
+  if (!Address32) {
+    if (Mod == 0) {
+      if (Rm == 6) {
+        Length += 2;
+      }
+    } else if (Mod == 1) {
+      Length += 1;
+    } else {
+      Length += 2;
+    }
+    return Length;
+  }
+  if ((Mod == 0) && (Rm == 5)) {
+    Length += 4;
+  } else if (Rm == 4) {
+    UINT8  Sib;
+
+    if ((At + 1) >= CodeSize) {
+      return 0;
+    }
+    Sib = Code[At + 1];
+    Length += 1;
+    if ((Mod == 0) && ((Sib & 7) == 5)) {
+      Length += 4;
+    } else if (Mod == 1) {
+      Length += 1;
+    } else if (Mod == 2) {
+      Length += 4;
+    }
+  } else if (Mod == 1) {
+    Length += 1;
+  } else if (Mod == 2) {
+    Length += 4;
+  }
+  return Length;
+}
+
+/**
+  Length in bytes of the instruction at At, or 0 if it cannot be decoded.
+
+  The operand and address sizes follow the 0x66/0x67 prefixes.  The immediate
+  sizes therefore follow the CPU's mode, not a per-ROM constant.
+**/
+STATIC
+UINT32
+VtxInsnLength (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32   Cursor;
+  UINT32   Prefix;
+  UINT8    Opcode;
+  BOOLEAN  Operand32;
+  BOOLEAN  Address32;
+  BOOLEAN  HasModRm;
+  UINT32   Immediate;
+  UINT32   ModRmLength;
+
+  if (At >= CodeSize) {
+    return 0;
+  }
+  Cursor    = At;
+  Operand32 = FALSE;
+  Address32 = FALSE;
+  for (Prefix = 0; Prefix < 8; Prefix++) {
+    if (Cursor >= CodeSize) {
+      return 0;
+    }
+    Opcode = Code[Cursor];
+    if (!VtxInsnPrefix (Opcode)) {
+      break;
+    }
+    if (Opcode == 0x66) {
+      Operand32 = TRUE;
+    } else if (Opcode == 0x67) {
+      Address32 = TRUE;
+    }
+    Cursor++;
+  }
+  if (Prefix == 8) {
+    return 0;
+  }
+  if (Cursor >= CodeSize) {
+    return 0;
+  }
+  Opcode = Code[Cursor++];
+  HasModRm  = FALSE;
+  Immediate = 0;
+
+  if (Opcode == 0x0F) {
+    if (Cursor >= CodeSize) {
+      return 0;
+    }
+    Opcode = Code[Cursor++];
+    if ((Opcode >= 0x80) && (Opcode <= 0x8F)) {
+      Immediate = Operand32 ? 4u : 2u;
+    } else {
+      switch (Opcode) {
+        case 0x05: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0B:
+        case 0x0E: case 0x30: case 0x31: case 0x32: case 0x33:
+        case 0x34: case 0x35: case 0x77: case 0xA0: case 0xA1: case 0xA2:
+        case 0xA8: case 0xA9: case 0xAA:
+          break;
+        case 0x1F: case 0xA3: case 0xAB: case 0xAF: case 0xB0: case 0xB1:
+        case 0xB3: case 0xB6: case 0xB7: case 0xBB: case 0xBE: case 0xBF:
+        case 0xC7:
+          HasModRm = TRUE;
+          break;
+        case 0xBA:
+          HasModRm  = TRUE;
+          Immediate = 1;
+          break;
+        default:
+          return 0;
+      }
+    }
+  } else if (Opcode < 0x40) {
+    switch (Opcode) {
+      case 0x00: case 0x01: case 0x02: case 0x03:
+      case 0x08: case 0x09: case 0x0A: case 0x0B:
+      case 0x10: case 0x11: case 0x12: case 0x13:
+      case 0x18: case 0x19: case 0x1A: case 0x1B:
+      case 0x20: case 0x21: case 0x22: case 0x23:
+      case 0x28: case 0x29: case 0x2A: case 0x2B:
+      case 0x30: case 0x31: case 0x32: case 0x33:
+      case 0x38: case 0x39: case 0x3A: case 0x3B:
+        HasModRm = TRUE;
+        break;
+      case 0x04: case 0x0C: case 0x14: case 0x1C:
+      case 0x24: case 0x2C: case 0x34: case 0x3C:
+        Immediate = 1;
+        break;
+      case 0x05: case 0x0D: case 0x15: case 0x1D:
+      case 0x25: case 0x2D: case 0x35: case 0x3D:
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0x06: case 0x07: case 0x0E: case 0x16: case 0x17:
+      case 0x1E: case 0x1F: case 0x27: case 0x2F: case 0x37: case 0x3F:
+        break;
+      default:
+        return 0;
+    }
+  } else if (Opcode < 0x50) {
+    // inc/dec reg16/32
+  } else if (Opcode < 0x60) {
+    // push/pop reg16/32
+  } else if (Opcode < 0x70) {
+    switch (Opcode) {
+      case 0x60: case 0x61: case 0x6C: case 0x6D: case 0x6E: case 0x6F:
+        break;
+      case 0x62: case 0x63:
+        HasModRm = TRUE;
+        break;
+      case 0x68:
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0x69:
+        HasModRm  = TRUE;
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0x6A:
+        Immediate = 1;
+        break;
+      case 0x6B:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      default:
+        return 0;
+    }
+  } else if (Opcode < 0x80) {
+    Immediate = 1;                           // jcc rel8
+  } else if (Opcode < 0x90) {
+    switch (Opcode) {
+      case 0x80: case 0x82:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      case 0x81:
+        HasModRm  = TRUE;
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0x83:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      default:                               // 84-8F are ModR/M forms
+        HasModRm = TRUE;
+        break;
+    }
+  } else if (Opcode < 0xA0) {
+    switch (Opcode) {
+      case 0x9A:
+        Immediate = Operand32 ? 6u : 4u;
+        break;
+      case 0x98: case 0x99: case 0x9B: case 0x9C: case 0x9D:
+      case 0x9E: case 0x9F:
+        break;
+      default:
+        break;                               // nop/xchg/pushf/popf/sahf/lahf
+    }
+  } else if (Opcode < 0xB0) {
+    switch (Opcode) {
+      case 0xA0: case 0xA1: case 0xA2: case 0xA3:
+        Immediate = Address32 ? 4u : 2u;
+        break;
+      case 0xA8:
+        Immediate = 1;
+        break;
+      case 0xA9:
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      default:
+        break;                               // string ops
+    }
+  } else if (Opcode < 0xC0) {
+    if (Opcode < 0xB8) {
+      Immediate = 1;
+    } else {
+      Immediate = Operand32 ? 4u : 2u;
+    }
+  } else if (Opcode < 0xD0) {
+    switch (Opcode) {
+      case 0xC0: case 0xC1:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      case 0xC2:
+        Immediate = 2;
+        break;
+      case 0xC3:
+        break;
+      case 0xC4: case 0xC5:
+        HasModRm = TRUE;
+        break;
+      case 0xC6:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      case 0xC7:
+        HasModRm  = TRUE;
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0xC8:
+        Immediate = 3;                       // enter imm16, imm8
+        break;
+      case 0xC9: case 0xCB: case 0xCC: case 0xCE: case 0xCF:
+        break;
+      case 0xCA:
+        Immediate = 2;
+        break;
+      case 0xCD:
+        Immediate = 1;
+        break;
+      default:
+        return 0;
+    }
+  } else if (Opcode < 0xE0) {
+    switch (Opcode) {
+      case 0xD0: case 0xD1: case 0xD2: case 0xD3:
+        HasModRm = TRUE;
+        break;
+      case 0xD4: case 0xD5:
+        Immediate = 1;
+        break;
+      case 0xD6: case 0xD7:
+        break;
+      default:                               // D8-DF x87
+        HasModRm = TRUE;
+        break;
+    }
+  } else if (Opcode < 0xF0) {
+    switch (Opcode) {
+      case 0xE0: case 0xE1: case 0xE2: case 0xE3:
+        Immediate = 1;
+        break;
+      case 0xE4: case 0xE5: case 0xE6: case 0xE7:
+        Immediate = 1;
+        break;
+      case 0xE8: case 0xE9:
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0xEA:
+        Immediate = Operand32 ? 6u : 4u;
+        break;
+      case 0xEB:
+        Immediate = 1;
+        break;
+      case 0xEC: case 0xED: case 0xEE: case 0xEF:
+        break;
+      default:
+        return 0;
+    }
+  } else {
+    switch (Opcode) {
+      case 0xF1: case 0xF4: case 0xF5:
+      case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD:
+        break;
+      case 0xF6:
+      case 0xF7:
+        HasModRm = TRUE;
+        if ((Cursor < CodeSize) && (((Code[Cursor] >> 3) & 7) < 2)) {
+          Immediate = (Opcode == 0xF6) ? 1u : (Operand32 ? 4u : 2u);
+        }
+        break;
+      case 0xFE: case 0xFF:
+        HasModRm = TRUE;
+        break;
+      default:
+        return 0;
+    }
+  }
+
+  if (HasModRm) {
+    ModRmLength = VtxModRmLength (Code, CodeSize, Cursor, Address32);
+    if (ModRmLength == 0) {
+      return 0;
+    }
+    Cursor += ModRmLength;
+  }
+  if ((Cursor + Immediate) > CodeSize) {
+    return 0;
+  }
+  return (Cursor + Immediate) - At;
+}
+
+//
+// True if the instruction at At is a conditional branch that tests equality:
+// short JZ/JNZ (74/75) or near JZ/JNZ (0F 84/85).  A magnitude branch (JBE and
+// friends) is deliberately not equality: P5K's 3700 site is
+// `cmp al,bl; jbe; xchg bl,al`, a min/clamp helper, not the setup reader's
+// cross-check.
+//
+STATIC
+BOOLEAN
+VtxInsnIsEqualityBranch (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32  OpcodeAt;
+
+  OpcodeAt = VtxOpcodeAt (Code, CodeSize, At);
+  if (OpcodeAt == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  if ((Code[OpcodeAt] == 0x74) || (Code[OpcodeAt] == 0x75)) {
+    return TRUE;
+  }
+  if (((OpcodeAt + 1) < CodeSize) && (Code[OpcodeAt] == 0x0F) &&
+      ((Code[OpcodeAt + 1] == 0x84) || (Code[OpcodeAt + 1] == 0x85)))
+  {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+//
+// True if the instruction at At ends a basic block: branch, return, interrupt
+// or halt.  A call is not a block end - it returns to the next instruction.
+//
+STATIC
+BOOLEAN
+VtxInsnEndsBlock (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32  OpcodeAt;
+  UINT8   Opcode;
+
+  OpcodeAt = VtxOpcodeAt (Code, CodeSize, At);
+  if (OpcodeAt == VTX_OFFSET_NONE) {
+    return TRUE;
+  }
+  Opcode = Code[OpcodeAt];
+  if (((Opcode >= 0x70) && (Opcode <= 0x7F)) ||
+      ((Opcode >= 0xE0) && (Opcode <= 0xE3)) ||
+      (Opcode == 0xE9) || (Opcode == 0xEA) || (Opcode == 0xEB) ||
+      (Opcode == 0xC2) || (Opcode == 0xC3) || (Opcode == 0xCA) ||
+      (Opcode == 0xCB) || (Opcode == 0xCC) || (Opcode == 0xCD) ||
+      (Opcode == 0xCE) || (Opcode == 0xCF) || (Opcode == 0xF4))
+  {
+    return TRUE;
+  }
+  if (((OpcodeAt + 1) < CodeSize) && (Opcode == 0x0F) &&
+      (Code[OpcodeAt + 1] >= 0x80) && (Code[OpcodeAt + 1] <= 0x8F))
+  {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  If the instruction at At is `cmp al, r8` with r8 != AL, return r8's encoding
+  (0..7, where AH is 4) and the compare's opcode offset; else return 0xFF.
+
+  38 /r is `cmp r/m8,r8` with rm == AL (`cmp al,r8`); 3A /r is `cmp r8,r/m8`
+  with reg == AL, the same comparison written the other way round.  Both are
+  accepted because equality is symmetric; the corpus uses 38 E0 (AH), 38 F8
+  (BH) and 38 D8 (BL).  AL against AL is rejected: it compares the value with
+  itself and corroborates nothing.
+**/
+STATIC
+UINT8
+VtxCmpAlOther (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       At,
+  OUT UINT32       *CmpAt
+  )
+{
+  UINT32  OpcodeAt;
+  UINT8   ModRm;
+  UINT8   Mod;
+  UINT8   Reg;
+  UINT8   Rm;
+
+  OpcodeAt = VtxOpcodeAt (Code, CodeSize, At);
+  if ((OpcodeAt == VTX_OFFSET_NONE) || ((OpcodeAt + 1) >= CodeSize)) {
+    return 0xFF;
+  }
+  if ((Code[OpcodeAt] != 0x38) && (Code[OpcodeAt] != 0x3A)) {
+    return 0xFF;
+  }
+  ModRm = Code[OpcodeAt + 1];
+  Mod   = (UINT8)(ModRm >> 6);
+  Reg   = (UINT8)((ModRm >> 3) & 7);
+  Rm    = (UINT8)(ModRm & 7);
+  if (Mod != 3) {
+    return 0xFF;
+  }
+  if ((Code[OpcodeAt] == 0x38) && (Rm == 0) && (Reg != 0)) {
+    *CmpAt = OpcodeAt;
+    return Reg;
+  }
+  if ((Code[OpcodeAt] == 0x3A) && (Reg == 0) && (Rm != 0)) {
+    *CmpAt = OpcodeAt;
+    return Rm;
+  }
+  return 0xFF;
+}
+
+/**
+  Find the byte-wide consumer of the setup token read at TokenSite.
+
+  The `mov ax,<token>` and its `lcall <reader>` are 8 bytes.  From there the
+  walker decodes instructions until the compare is found or the basic block
+  ends.  The bound is the first branch or return, not a byte count: the corpus
+  inserts a ten-byte DS/segment load before `cmp al,ah`, which puts the compare
+  at +18, and any fixed 14- or 128-byte window is a guess about that prologue.
+
+  A compare counts only when its flags are consumed by the immediately following
+  equality branch.  That is the cross-check shape (`cmp al,ah; je`) and it is
+  what separates it from P5K's `cmp al,bl; jbe; xchg bl,al` clamp helper.
+**/
+STATIC
+BOOLEAN
+AmiCrossConsumer (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       TokenSite,
+  OUT UINT32       *CmpSite,
+  OUT UINT8        *CmpReg,
+  OUT BOOLEAN      *SawNonEquality
+  )
+{
+  UINT32  At;
+  UINT32  Length;
+  UINT32  CompareAt;
+  UINT8   Other;
+
+  *CmpSite        = VTX_OFFSET_NONE;
+  *CmpReg         = 0;
+  *SawNonEquality = FALSE;
+
+  //
+  // B8 imm16 (3) + 9A ptr16:16 (5).
+  //
+  At = TokenSite + 8;
+  while (At < CodeSize) {
+    Length = VtxInsnLength (Code, CodeSize, At);
+    if (Length == 0) {
+      return FALSE;
+    }
+
+    Other = VtxCmpAlOther (Code, CodeSize, At, &CompareAt);
+    if (Other != 0xFF) {
+      UINT32  Next;
+
+      Next = At + Length;
+      if (VtxInsnIsEqualityBranch (Code, CodeSize, Next)) {
+        *CmpSite = CompareAt;
+        *CmpReg  = Other;
+        return TRUE;
+      }
+      if (VtxInsnEndsBlock (Code, CodeSize, Next)) {
+        *CmpSite        = CompareAt;
+        *CmpReg         = Other;
+        *SawNonEquality = TRUE;
+        return FALSE;
+      }
+    }
+
+    if (VtxInsnEndsBlock (Code, CodeSize, At)) {
+      return FALSE;
+    }
+    At += Length;
+  }
+  return FALSE;
+}
+
 /**
   The second-token cross-check (ROM_SELF_ANALYSIS section 3.5 C1).
 
   The same ROM reads a second setup question through the SAME setup reader and
-  consumes it byte-wise (`cmp al,bl`).  That token must decode to a different
-  width class; a decoder with the width rule wrong cannot pass both.  If no
-  such token exists the width rule is unconfirmed and the analysis refuses.
+  consumes it byte-wise.  That token must decode to a different width class; a
+  decoder with the width rule wrong cannot pass both.
+
+  Three structural tolerances are applied, and only these three:
+
+    1. the compare register is not fixed - `cmp al,ah`, `cmp al,bh` and
+       `cmp al,bl` all compare the returned byte with another 8-bit value;
+    2. the consumer is bounded by its basic block, not by 14 (or 128) bytes;
+    3. several wide tokens may match.  Two different width-8 tokens agree on
+       the width class, so they corroborate it.  Different widths would be a
+       genuine disagreement and are ambiguous.
+
+  P5K / P5K SE are the trap: their 0x3700/0x36E0 width-3 reads end in
+  `cmp al,bl; jbe; xchg bl,al`, a clamp helper, and the old code used them only
+  because it wanted any `38 D8`.  That is not the setup reader's cross-check:
+  it never tests equality.  The width-8 pair (`0x8300`/`cmp al,ah` and
+  `0x82C0`/`cmp al,bh`) is the real cross-check, and it is accepted here.
 **/
 STATIC
 BOOLEAN
@@ -1898,6 +2519,10 @@ AmiCrossCheck (
   UINT32       MatchCount;
   UINT16       MatchToken;
   UINT32       MatchSite;
+  UINT8        MatchWidth;
+  UINT32       CmpSite;
+  UINT8        CmpReg;
+  BOOLEAN      SawNonEquality;
   UINT32       Index;
 
   Code       = Slab->Data;
@@ -1905,6 +2530,7 @@ AmiCrossCheck (
   MatchCount = 0;
   MatchToken = 0;
   MatchSite  = VTX_OFFSET_NONE;
+  MatchWidth = 0;
 
   for (Scan = 0; (Scan + 5) < CodeSize; Scan++) {
     if (Code[Scan] != 0x9A) {
@@ -1937,24 +2563,34 @@ AmiCrossCheck (
       continue;
     }
 
-    //
-    // The consumer must treat the value as a byte: `cmp al,bl` within the 14
-    // bytes after `mov ax,<token>` (the Python reference looks at
-    // around[5:14], i.e. start offsets token_site+5 .. token_site+13).
-    //
-    if (VtxFind (Code, CodeSize, (CONST UINT8 *)"\x38\xD8", 2,
-                 TokenSite + 5, TokenSite + 14) == VTX_OFFSET_NONE)
+    if (!AmiCrossConsumer (Code, CodeSize, TokenSite, &CmpSite, &CmpReg,
+                           &SawNonEquality))
     {
+      if (SawNonEquality) {
+        AddEvidence (Result, "ami.cross_check.not_equality", VTX_OFFSET_NONE,
+                     Result->AmiSlabPartRomOffset, TokenSite, Token, CmpSite);
+      }
       continue;
     }
+
     if (MatchCount == 0) {
       MatchToken = Token;
       MatchSite  = TokenSite;
+      MatchWidth = Width;
       MatchCount = 1;
-    } else if (MatchToken != Token) {
+    } else if (Width != MatchWidth) {
       AddEvidence (Result, "ami.cross_check.ambiguous", VTX_OFFSET_NONE,
                    Result->AmiSlabPartRomOffset, TokenSite, Token, MatchToken);
       return FALSE;
+    } else {
+      //
+      // A second token of the same width class.  The token values are
+      // different setup questions, so their bank/index/bit payloads are
+      // expected to differ; the width is the derivation the cross-check tests.
+      //
+      MatchCount++;
+      AddEvidence (Result, "ami.cross_check.agree", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, TokenSite, Token, Width);
     }
   }
 
@@ -2567,13 +3203,14 @@ AmiAnalyse (
 
   //
   // The second token of a different width, read through the same setup reader
-  // and consumed byte-wise: the width-rule cross-check.
+  // and consumed by a byte-wise equality compare inside its basic block: the
+  // width-rule cross-check.
   //
   if (!AmiCrossCheck (&Slab, Result, Token, Result->FieldWidth, Reader,
                       WriterCount, Result->TokenSites, &CrossToken, &CrossSite))
   {
     Refuse (Result, VTX_REFUSED_AMI_NO_CROSS_CHECK,
-            "no second setup token of a different width was confirmed byte-wise");
+            "no second setup token of a different width was confirmed by a byte-wise equality compare");
     return FALSE;
   }
   Result->CrossCheckToken = CrossToken;

@@ -73,7 +73,7 @@ token applies to another board just because the vendor prefix matches.
 | `language` | whether the exact string `Intel(R) Virtualization Tech` is present in the decoded Multilanguage part, its offset, and the help text. |
 | `writers` | the two MSR-0x3A writers (primary and SMX variant).  Each has the decoded SLAB offset of the `mov ecx,0x3A`, the `wrmsr` offset, the token, and the LOCK evidence. |
 | `reads` | the read-only sites: the SENTER test (bit 3) and the setup-server cross-check that compares MSR bits 1/2 with the same setup question. |
-| `cross_check` | the second token (`0x8300`) and the byte-wide `cmp al,bl` that proves its width is 8, not 1. |
+| `cross_check` | the second token (`0x8300`) and the byte-wide `cmp al,r8; je/jne` in its basic block that proves its width is 8, not 1.  Any r8 is accepted; the analyser's rule is structural, not ASUS-specific. |
 | `decoder` | the `and`/`shr`/`div` sites in the decoded `RUN_CSEG` that implement the formula above.  Addresses are `F000:` offsets. |
 | `bank_rule` | the `cmp al,0x80` wrappers and `out 0x72`/`out 0x73` primitives that select standard vs extended CMOS. |
 | `token_consistent_across_writers` | false means the primary and SMX writers loaded different tokens; the script fails the run in that case. |

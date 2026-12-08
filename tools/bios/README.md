@@ -117,7 +117,10 @@ python tools/bios/cmos_checksum.py selftest
   The checksum itself: `0x2E/0x2F` = plain 16-bit sum of logical CMOS `0x10–0x2D`;
   `0x3E/0x3F` = plain 16-bit sum of `0x37–0xF5` minus the 76-entry exclusion
   table at `F000:1DD8` (effective `0x37–0xF3`), both stored big-endian.  `0xAA`
-  is covered by the second sum, not the first.
+  is covered by the second sum, not the first.  The 76 entries are this board's
+  table, not a rule: `vtx_rom_analyse.c` reads the count from the image (the
+  26-image corpus ranges from 32 to 84 entries) and every derived byte is
+  covered by its own image's table.
 
 Not committed: the ROM, `modules/*.bin`, `out/` (decoded modules, audit dumps), the 72 MMTool
 logs, `*.pkl`/`*.asm` listings and any `tmp/` scratch — all of it is either third-party or

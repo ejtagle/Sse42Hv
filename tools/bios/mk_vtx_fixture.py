@@ -151,9 +151,40 @@ def _run_cseg(vw_value=0x00F5, excluded=None, table_present=True, decoder_gap=0)
     return bytes(code)
 
 
+# ModR/M byte for `cmp al,<reg>`: opcode 38, mod=11, rm=AL (0), reg=r8.
+CMP_AL = {"al": 0xC0, "cl": 0xC8, "dl": 0xD0, "bl": 0xD8,
+          "ah": 0xE0, "ch": 0xE8, "dh": 0xF0, "bh": 0xF8}
+
+# The ten-byte DS/segment load the corpus puts between the setup read and
+# `cmp al,ah`: push ds ; push F000 ; pop ds ; mov ah,[0x02BA] ; pop ds.  Its
+# length is why the compare sits at +18 and why a 14-byte window is wrong.
+DS_LOAD_PREFIX = bytes.fromhex("1E 68 00 F0 1F 8A 26 BA 02 1F")
+
+
+def _cross_seq(reader, token, reg=None, prefix=b"", branch=b"\x74\x00"):
+    """One setup read through the exact reader, plus its byte-wide consumer.
+
+    reg=None writes the read with no compare (the no-crosscheck shape).
+    branch is the instruction after `cmp al,<reg>`; the analyser accepts the
+    compare only when that is an equality branch (74/75) immediately after it.
+    """
+    seq = b"\xb8" + struct.pack("<H", token)          # mov ax,<token>
+    seq += b"\x9a" + struct.pack("<HH", reader & 0xFFFF, reader >> 16)
+    seq += prefix
+    if reg is not None:
+        seq += b"\x38" + bytes([reg])                 # cmp al,<reg>
+        seq += branch
+    return seq
+
+
 def _post_cseg(token1, token2, reader=0xF0001000, and_f9=True, cross_token=0x8300,
-               cross_cmp=True):
-    """A synthetic POST_CSEG with two MSR-0x3A writers and a cross-check read."""
+               cross_cmp=True, cross_sites=None):
+    """A synthetic POST_CSEG with two MSR-0x3A writers and cross-check reads.
+
+    cross_sites overrides the single default site.  Each entry is a dict with
+    offset, token, and optional reg/prefix/branch (see _cross_seq).  The
+    fixtures use it to pin the three widened tolerances and the P5K clamp.
+    """
     code = bytearray(b"\x90" * 0x300)
 
     def writer(offset, token):
@@ -174,12 +205,18 @@ def _post_cseg(token1, token2, reader=0xF0001000, and_f9=True, cross_token=0x830
     writer(0x00, token1)
     writer(0x40, token2)
 
-    cross = bytearray()
-    cross += b"\xb8" + struct.pack("<H", cross_token)  # mov ax,<cross token>
-    cross += b"\x9a" + struct.pack("<HH", reader & 0xFFFF, reader >> 16)
-    if cross_cmp:
-        cross += b"\x90" * 4 + b"\x38\xd8"             # ... ; cmp al,bl at +12
-    code[0x100:0x100 + len(cross)] = cross
+    if cross_sites is None:
+        if cross_cmp:
+            # The default site keeps the original fixture shape: four NOPs and
+            # `cmp al,bl ; je`.  It is the ASUS answer's cross-check.
+            cross_sites = [dict(offset=0x100, token=cross_token, reg=CMP_AL["bl"],
+                                prefix=b"\x90" * 4, branch=b"\x74\x00")]
+        else:
+            cross_sites = [dict(offset=0x100, token=cross_token, reg=None)]
+    for site in cross_sites:
+        seq = _cross_seq(reader, site["token"], site.get("reg"),
+                         site.get("prefix", b""), site.get("branch", b"\x74\x00"))
+        code[site["offset"]:site["offset"] + len(seq)] = seq
     return bytes(code)
 
 
@@ -216,7 +253,7 @@ def _part_header(next_offset, csize, part_id, flags, real_cs, rom_size, exp_size
 
 
 def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
-                 cross_cmp=True, excluded=None, table_present=True,
+                 cross_cmp=True, cross_sites=None, excluded=None, table_present=True,
                  ml_text=b"Intel(R) Virtualization Tech",
                  font_record=b"$ASUSAMI$\x0cP5G41T-M-LX\x000902\x0001/01/2011-00:00:00\x00",
                  corrupt_lh5=False, slab_stored=False, bad_slab_first=False,
@@ -240,7 +277,8 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
     run = _run_cseg(excluded=excluded, table_present=table_present,
                     decoder_gap=decoder_gap)
     post = _post_cseg(token, token2 if token2 is not None else token,
-                      and_f9=and_f9, cross_token=cross_token, cross_cmp=cross_cmp)
+                      and_f9=and_f9, cross_token=cross_token, cross_cmp=cross_cmp,
+                      cross_sites=cross_sites)
     slab = _slab_container(run, post)
 
     slab_stream = lh5_encode_literals(slab)
@@ -485,6 +523,66 @@ def fixtures():
                  b"capabilities provided by Intel(R) Virtualization Tech."))
     items["ami_other_language.rom"] = make_ami_rom(
         ml_text=b"Intel(R) Virtualisierungstechnik")
+
+    # Round 3: the three structural tolerances of the AMI cross-check, plus the
+    # P5K/P5K SE trap.  Each fixture is a shape the old check refused or
+    # mis-read; none of them weakens the check, they only pin the evidence.
+    #
+    # 1. Any compare register.  The corpus compares AL with AH (38 E0) and BH
+    #    (38 F8); ASUS compares it with BL (38 D8).  The ten-byte DS load puts
+    #    `cmp al,ah` at +18, outside the old 14-byte window.
+    items["ami_cross_ah.rom"] = make_ami_rom(cross_sites=[
+        dict(offset=0x100, token=0x8300, reg=CMP_AL["ah"],
+             prefix=DS_LOAD_PREFIX, branch=b"\x74\x00")])
+
+    # 2a. The basic block, not a byte count: 160 NOPs put the compare at +168,
+    #     beyond any 14- or 128-byte window; the block ends at the je.
+    items["ami_cross_block_window.rom"] = make_ami_rom(cross_sites=[
+        dict(offset=0x100, token=0x8300, reg=CMP_AL["bl"],
+             prefix=b"\x90" * 160, branch=b"\x74\x00")])
+    # 2b. Negative control: a branch precedes the compare, so the compare is in
+    #     a successor block and must not count for this read.
+    items["ami_cross_after_branch.rom"] = make_ami_rom(cross_sites=[
+        dict(offset=0x100, token=0x8300, reg=CMP_AL["bl"],
+             prefix=b"\x74\x04", branch=b"\x74\x00")])
+
+    # 3. Agreeing double token: 0x8300 and 0x8358 are different width-8
+    #    tokens, both read through the exact reader and compared byte-wise.
+    #    The old `different token => ambiguous` rule rejected that agreement;
+    #    the shared width class is the evidence, so the answer stands.
+    items["ami_cross_double_token.rom"] = make_ami_rom(cross_sites=[
+        dict(offset=0x100, token=0x8300, reg=CMP_AL["ah"],
+             prefix=DS_LOAD_PREFIX, branch=b"\x74\x00"),
+        dict(offset=0x180, token=0x8358, reg=CMP_AL["bh"],
+             prefix=b"", branch=b"\x74\x00")])
+    # 3b. Negative control: widths 8 and 3 genuinely disagree.  Refuse.
+    items["ami_cross_width_disagree.rom"] = make_ami_rom(cross_sites=[
+        dict(offset=0x100, token=0x8300, reg=CMP_AL["ah"],
+             prefix=DS_LOAD_PREFIX, branch=b"\x74\x00"),
+        dict(offset=0x180, token=0x3700, reg=CMP_AL["bl"],
+             prefix=b"", branch=b"\x74\x00")])
+
+    # 4. The P5K/P5K SE trap.  Writer 0x1673 derives extended index 0x4E, bit 3
+    #    (the real P5K answer).  The real cross-check is the width-8 pair; the
+    #    width-3 0x3700 site is the clamp helper `cmp al,bl; jbe; xchg bl,al`
+    #    and must not be used.  The 0x62D1 site is `and al,0x38; shr al,3; ...`:
+    #    a raw byte search reads the 38 C0 inside it as `cmp al,al`, which is
+    #    not an instruction and proves nothing.  The exclusion table has 75
+    #    entries (the ASUS table minus 0xCE) so the P5K target byte 0xCE is
+    #    covered; no code may assume the ASUS 76-entry table.
+    items["ami_cross_p5k_trap.rom"] = make_ami_rom(
+        token=0x1673,
+        excluded=[entry for entry in cmos_checksum.AMI_EXCLUDED if entry != 0xCE],
+        cross_sites=[
+            dict(offset=0x100, token=0x8300, reg=CMP_AL["ah"],
+                 prefix=DS_LOAD_PREFIX, branch=b"\x74\x00"),
+            dict(offset=0x180, token=0x82C0, reg=CMP_AL["bh"],
+                 prefix=b"", branch=b"\x74\x00"),
+            dict(offset=0x200, token=0x3700, reg=CMP_AL["bl"],
+                 prefix=b"", branch=b"\x76\x02\x86\xC3\x59\x5B\xC3"),
+            dict(offset=0x280, token=0x62D1,
+                 prefix=b"\x24\x38\xC0\xE8\x03\x5B\xCB", reg=None),
+        ])
 
     # Refusals.
     items["ami_bad_lh5.rom"] = make_ami_rom(corrupt_lh5=True)

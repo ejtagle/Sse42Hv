@@ -81,8 +81,11 @@
 #define VTX_MAX_BLOCKS            128u
 
 //
-// The largest exclusion table read from a decoded SLAB.  The measured table
-// has 76 entries; anything above this bound is treated as "not a table".
+// The largest exclusion table read from a decoded SLAB.  The length is read
+// from the image, never assumed: the ASUS controls happen to carry 76 entries,
+// but the measured corpus tables run from 32 to 84 entries and each image's
+// derived byte is covered by its own table.  This bound only keeps a corrupt
+// table from overrunning the array.
 //
 #define VTX_MAX_EXCLUSIONS        128u
 

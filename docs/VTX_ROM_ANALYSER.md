@@ -173,9 +173,15 @@ The four confirmation checks the analyser requires before it will answer:
 2. **the token arithmetic read out of the image** — `and bx,0FFFh` / `shr bx,3` /
    `shr dx,0Ch` / `mov bx,8; div bx` located in `RUN_CSEG`;
 3. **the second token of a different width** — `0x8300` (byte `0x60`, width 8)
-   read through the *same* setup-reader entry and consumed byte-wise (`cmp al,bl`
-   at `+8` after the `mov ax`); a token decoder with the width rule wrong cannot
-   pass both `0x1557` (width 1) and `0x8300` (width 8);
+   read through the *same* setup-reader entry and consumed byte-wise; a token
+   decoder with the width rule wrong cannot pass both `0x1557` (width 1) and
+   `0x8300` (width 8). The compare register is not fixed (`cmp al,ah`, `cmp
+   al,bh`, `cmp al,bl` are all byte-wise), the consumer is bounded by its basic
+   block rather than by a byte count, and two different tokens of the same
+   width corroborate rather than conflict. P5K's `0x3700` `cmp al,bl; jbe;
+   xchg bl,al` is a clamp helper and is not used; its width-8 pair is the
+   cross-check. See [`VTX_ROM_CORPUS_VALIDATION.md`](VTX_ROM_CORPUS_VALIDATION.md)
+   §8.8;
 4. **the bank route** — since the derived byte is `0xAA >= 0x80`, the image must
    contain `cmp al,0x80` / `jae` / `sub al,0x80` and the `out 0x72` / `out 0x73`
    primitives, or the extended-bank answer is not this image's rule.
@@ -363,7 +369,14 @@ the documents say". The first board run is the experiment that turns that into
      (`award_e9_vector`) and a degenerate one (`award_bad_vector`); and the
      `Award Modular BIOS` banner with a version, without one, and with an
      explicit 4.51PG (`award_modular_bios`, `award_banner_no_version`,
-     `award_451pg`). The fixture matrix is **327 checks**, up from 197;
+     `award_451pg`); and the round-3 cross-check tolerances of
+     [`VTX_ROM_CORPUS_VALIDATION.md`](VTX_ROM_CORPUS_VALIDATION.md) §8.8: a
+     non-BL compare register (`ami_cross_ah`), a basic-block window beyond 128
+     bytes plus its branch-before-compare negative (`ami_cross_block_window`,
+     `ami_cross_after_branch`), two agreeing width-8 tokens plus a genuine
+     width disagreement (`ami_cross_double_token`, `ami_cross_width_disagree`),
+     and the P5K clamp trap (`ami_cross_p5k_trap`). The fixture matrix is
+     **423 checks**, up from 197;
    * every refusal: bad LH5 (Kraft), writer shape, disagreeing writers, missing
      cross-check, missing exclusion table, a bit inside the exclusion table,
      missing item string, unknown core;
