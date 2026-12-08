@@ -21,7 +21,7 @@ already in force for the ASUS ROM.
 | Does the BIOS write `IA32_FEATURE_CONTROL`? | **Yes — 6 `mov ecx,0x3A` sites per ROM, 4 of them `wrmsr`, and every writer sets `LOCK` (bit 0).** This is the single biggest difference from the AMI sample *before* its container was decoded: here the code is plaintext inside one LH5 component and needs no container archaeology. |
 | The gate | CPUID.1:ECX[5] (`VT-x`) **and** a setup-variable read decide a RAM flag (`ES:[0xD85C]` bit 5, module-relative); the flag is then applied at MSR-lock time: set → `wrmsr(0x3A, msr\|4\|1)` = `0x5`, clear → `wrmsr(0x3A, msr\|1)` = `0x1`. **[proved by decode]** |
 | Setup item | the string **`Virtualization Technology`** exists in the setup string module `_EN_CODE.BIN` (component type `0x4029`), with its help text, as entry 9 of a 23-entry `CPU Feature` string block. **[proved]** |
-| Its attribute byte / CMOS bit | **NOT located.** Section 6 says exactly what was searched and why nothing is claimed. This is the one deliverable the samples did **not** yield. |
+| Its attribute byte / CMOS bit | **Not recovered for these ROMs**, but the record layout is now known from `awdbedit`'s source (§6.1): a 25-byte `ItemAward` with `status`, `cmosIndex`/`cmosMask`, defaults and Fseg string pointers. The ROM stores it packed/relocated in `_ITEM.BIN`, so the values are not readable without unpacking it (a POST/Fseg dump or an expander). The bit awdbedit calls hidden is `0x8000`; the APPEND/HIDDEN caveat is in §6.1. |
 | Case | **Case A** for both ROMs (item present, and the writer consults a setup value). |
 | Safe route | Setup value, not a ROM patch — *and only if the polarity in §5.4 is confirmed on hardware first*, because the branch as decoded is counter-intuitive. |
 
@@ -40,6 +40,12 @@ times are unchanged, so nothing wrote to them.  All work happened on copies unde
 `tmp\bios\awd\`.  `713D1P53.BIN`'s hash is also the answer to a question the user did not
 ask: it is **byte-identical** to the zlib output of `530_1018.EXE` (§2.3), so the hand
 extraction was reproducible to the byte.
+
+At the end of the `awdbedit`-source pass the two extracted ROM copies were re-hashed and
+still match the table (`C92151B7…DE77`, `093426DC…5C05`), with the same sizes and
+modification times.  The two `.EXE`s and the `713D1P53.BIN` package are not present under
+`tmp\bios` in this workspace, so those three hashes are the values recorded in this table
+and in `tmp\bios\awd\extract.json` (they were never opened in this pass).
 
 ---
 
@@ -156,11 +162,15 @@ Reproduce with `python tools/bios/award_se.py <exe> --rom-dir DIR`.
 | setup banner | `awardext.rom`, offset `0x4B47` | `Phoenix - AwardBIOS CMOS Setup Utility` |
 | BIOS ID | ROM `0x1FFFE8` | `6A79O009` |
 
-The length-prefixed record at `0x1E060` in the `0x5000` component is exactly the structure
-`awdbedit`'s `biosGetVersion()` reads (it looks at `+0x1E060` of component `0x5000` and
-scans for `v4.51PG` / `v6.00PG` / `v6.0`).  That is a second, independent path to the same
-verdict, and it is the reason the version is a **string in a decoded component**, not a
-guess from the file name.
+The length-prefixed record at `0x1E060` in the `0x5000` component is the one
+`awdbedit`'s `biosGetVersion()` reads (it looks at `+0x1E060`, takes the first byte as the
+length, and scans that many bytes for `v4.51PG` / `v6.00PG` / `v6.0`).  In **both of these
+ROMs that record is `0x14 "Phoenix - AwardBIOS"`**, not `v6.00PG`, so `biosGetVersion()`
+returns `Unknown` and the editor refuses the image before parsing anything (§6.1).  The
+actual `Phoenix - AwardBIOS v6.00PG` string is the separate length-prefixed record at
+`0x12DF7` (length `0x1D` at `0x12DF6`).  So the version is still a string in a decoded
+component, but it is **not** the record `awdbedit` reads — an important correction to the
+first reading of `biosGetVersion()`.
 
 `v4.51PG` is absent from both images; `Phoenix` appears only in the `Phoenix - AwardBIOS`
 banner pair, never as a standalone PhoenixBIOS core banner.  So:
@@ -416,32 +426,37 @@ and after — see §7.
 ## 6. What I could **not** prove — attribute byte, CMOS bit, checksum
 
 The assignment asks for the item's attribute byte with the hidden/disabled bit, its CMOS
-location, and the `0x2E/0x2F` checksum over `0x10–0x2D`.  **I did not establish any of the
-three, and I am not going to manufacture them.**  Here is exactly what was tried and what
-the evidence does and does not support.
+location, and the `0x2E/0x2F` checksum over `0x10–0x2D`.  **The attribute byte and the CMOS
+location were not established; the checksum was, in a later pass (§6(d)).**  The record
+*layout* is no longer unknown: §6.1 recovers the 25-byte `ItemAward` from `awdbedit`'s
+source, including the `status` bits, `cmosIndex`/`cmosMask` and both defaults.  What is
+still missing is the **expanded Fseg image**: the BIOS stores the records
+packed/relocated in `_ITEM.BIN`, so the 25-byte records are not visible in the ROM.  Here
+is exactly what was tried and what the evidence does and does not support.
 
-**(a) No classic item table with attribute bytes was located.**  The 6.00PG setup data is
-split across modules (`_EN_CODE.BIN` strings, `_ITEM.BIN`, `EXTFGRP.BIN`, `awardext.rom`
-code) rather than concentrated in the single 4.51PG-style item table that `modbin` edits.
-`_ITEM.BIN` is 7,840 bytes and *looks* structured: the first records show a 25-byte
-regularity with an index byte running `00, 01, 02, 03` at `0x12, 0x2B, 0x44, 0x5D`, and the
-early records carry one-hot values (`0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0080`) that
-look exactly like a CMOS bit allocation.  **It does not survive a census.**  Testing the
-stride across the whole file, `_ITEM.BIN[0x12 + 25k] == k & 0xFF` holds for only **7 of 312**
-records; the candidate mask field at body offset 13 is one-hot in only **34/312** records;
-and the field at body offset 12 takes 25 distinct values.  So the 25-byte regularity is a
-local property of a few leading records, not the file's record structure, and the
-"bit-allocation" reading is an artefact of looking at those few.  Reporting a bit from that
-layout would be numerology, so none is reported.
+**(a) No classic item table with attribute bytes was located in the ROM.**  The 6.00PG
+setup data is split across modules (`_EN_CODE.BIN` strings, `_ITEM.BIN`, `EXTFGRP.BIN`,
+`awardext.rom` code) rather than concentrated in the single 4.51PG-style item table that
+`modbin` edits.  §6.1 now supplies the record layout from `awdbedit`'s source, and the
+reason this census failed is that `_ITEM.BIN` is the packed/relocated image the BIOS expands
+into Fseg, not the 25-byte array itself.  The old 25-byte observation is reproduced and
+explained there: `_ITEM.BIN` is 7,840 bytes and *looks* structured (the first records show a
+25-byte regularity with an index byte running `00, 01, 02, 03` at `0x12, 0x2B, 0x44, 0x5D`,
+and one-hot values that look like a CMOS bit allocation), but **it does not survive a
+census**.  Testing the stride across the whole file, `_ITEM.BIN[0x12 + 25k] == k & 0xFF`
+holds for only **7 of 312** records, and a strict `ItemAward` scan finds **no run of even
+three** valid records in either module.  So the 25-byte regularity is a local property of a
+few leading bytes, not the file's record structure.
 
 **(b) The strings are not referenced by raw offset from outside `_EN_CODE.BIN`.**  The u16
 `0x3FD3` (the VT-x string's offset in `713D1P53`) occurs **exactly once** in that image's 18
 decoded components: at `_EN_CODE.BIN + 0x4254`, inside its own block table.  It does not
 occur at all in `713D1S50`, whose VT-x string is at `0x4043` instead — which is itself the
 point: the offset moved between two builds of the same board, so nothing outside the string
-module could have held it as a constant.  The setup engine therefore resolves strings
-through indices, not pointers, and there is no direct `string → item record` edge to follow
-statically without first decoding the index scheme.
+module could have held it as a constant.  §6.1 explains why: `ItemAward.pointerToHeader` is
+a **load-relative offset** added after the module is expanded/relocated, so a raw `0x3FD3`
+can only appear in an expanded Fseg image, not in the packed `_ITEM.BIN` bytes.  There is no
+direct `string → item record` edge to follow in the ROM without first expanding it.
 
 **(c) The one setup accessor that *was* found operates on RAM, not CMOS.**
 In the `0x5000` component at offset `0x14BA`:
@@ -465,14 +480,26 @@ with `DS = 0x2000`, so the setup image lives at `DS:0x0367` in RAM and items are
 **byte index + bit**, the classic Award shape — but the *table that maps an item to its
 index/bit* is the piece that was not found, so the VT-x item's index is unknown.
 
-**(d) The `0x2E/0x2F` CMOS checksum was not found.**  Immediate-compare searches for
-`cmp al,0x2e` / `cmp al,0x2f` / `cmp dh,0x2e` / `cmp dh,0x2d` across all decoded components
-produced only unrelated hits — `cmp al,0x2f` at `0x7A1` and `0xC4E` of the `0x5000` module
-are a slot/length comparison and a PCI-ish identifier test, and neither is preceded by a
-`0x10–0x2D` read loop.  A loop that reads CMOS `0x10..0x2D` through ports `0x70/0x71` and
-accumulates into `0x2E/0x2F` was **not** located.  Absence of a hit is not proof of absence —
-the loop may be table-driven or live in a module that is not in the component table — so the
-statement is "not found", not "not present".
+**(d) The `0x2E/0x2F` CMOS checksum *was* found (later pass).**  It is in the raw
+`E000` block, not in the LZH components: both ROMs contain the same routine at
+**`E000:EF40` (ROM `0x1EEF40`, byte-identical in `713D1P53` and `713D1S50`)**.  It sums
+logical CMOS `0x10–0x2D` (30 bytes) into `BX`, reads `0x2E` into `AH` and `0x2F` into
+`AL`, and executes `cmp bx,ax`: equal jumps to `0x1EE927` (continue boot), not-equal
+jumps to `0x1EEEDC` (the CMOS-invalidate/defaults path, which sets the CMOS `0x51`
+status bits and clears `0x92–0xFF`/extended `0x80–0xFF`).  So the Award convention is
+confirmed, not assumed:
+
+* coverage: logical `0x10–0x2D`, no exclusions;
+* algorithm: plain 16-bit sum, no complement;
+* storage: `0x2E` = high byte, `0x2F` = low byte (big-endian).
+
+The caveat is honest: the routine is not the target of any direct near/far branch in the
+image (it sits behind an unconditional `jmp 0x1EEF6A` at `0x1EEF3E`; entry is through the
+decompression module's stack-based state machine), so **the algorithm is [proved], its
+reachability at every boot is [inferred]**.  It does not supply the item location either:
+it protects exactly `0x10–0x2D`, and whether the VT-x byte lives in that block is still
+unknown.  Full listing and the consequences: `docs/CMOS_TOGGLE_DESIGN.md` §3.
+
 
 **What would settle (a)–(d), in order of cost:** (1) run the setup engine in an emulator
 with an INT/port trace and watch which `DS:0x0367+n` byte changes when the item is toggled
@@ -482,19 +509,252 @@ visible against one where it is hidden and diff `_ITEM.BIN`/`EXTFGRP.BIN` — bu
 samples are *both* hidden, which is exactly why they cannot answer it.
 
 **On `awdbedit`:** the tool is usable as *documentation* (`awdbedit/bios.cpp`
-`biosOpenFile()` and `awdbedit/lzh.h` gave the member/header/layout rules used in §4, and
-`biosGetVersion()` gave the `0x1E060` rule in §3) but not as an *editor* for this job:
+`biosOpenFile()` and `awdbedit/lzh.h` gave the member/header/layout rules used in §4,
+`biosGetVersion()` showed the `0x1E060` record is *not* the `v6.00PG` one in these images
+(§3.1), and `awdbe_builtins/sysbios_menu.h` gives the setup-item record in §6.1) but not as
+an *editor* for this job:
 
 * it is a **Win32 GUI** application (dialog templates, `CreateDialog`, `HWND`, plugin DLLs);
   there is no CLI;
 * `biosOpenFile()` rejects any image whose size is `> 1024*1024` — these are 2 MiB images;
-* it has **no setup-item editor**.  Its plugins are `awdbe_builtins` (EPA / fullscreen logo)
-  and `awdbe_wavedit` (startup WAVE sounds); it edits LZH *components*, not setup
-  attributes.  So the assignment's "awdbedit/modbin can flip it" is only true of `modbin`,
-  not of `awdbedit`.
+* it **does** have a Setup Menu tab (`awdbe_builtins/sysbios_menu.cpp`), contrary to the
+  earlier reading of the GUI: it parses the 25-byte `sysbiosMenuStruct`, shows the
+  `Active / Show-only / Disabled` state and the CMOS index/mask, and can *simulate* the menu
+  in a console.  But it is **read-only** (no code assigns `status`; `sysbiosUpdateDialog`
+  does not touch the menu; the source itself says changes "will not be applied to the BIOS
+  image"), and its parser is the 4.51PG Fseg-table parser — it does not match these 6.00PG
+  images (§6.1).  So the assignment's "awdbedit/modbin can flip it" remains true only of
+  `modbin`.
 
 Per the assignment's own instruction, the analysis was done with Python + `capstone`
 instead of fighting a GUI build.
+
+### 6.1 What `awdbedit`'s source encodes — and what it does not
+
+`awdbedit` was cloned read-only to `tmp\bios\awd\awdbedit` from
+`https://codeberg.org/KOLANICH-mirrors/awdbedit`, commit
+**`8159a66a076dde22aff00278c0a0410979cdc424`** (2022-08-05, "Create a basic workflow for
+building").  The mirror is a **single squashed import** of the SourceForge tree (every file
+still carries `$Id: ... 2004/04/11`); its GitHub twin is archived and points at Codeberg,
+and SourceForge answered this host with HTTP 403, so there is no newer source to use.  The
+licence is **GPL-2.0-or-later** (`COPYING.md`, `LICENSES/`).  Only its text was read for
+format knowledge; the scripts here are independently written, and the quotes below are
+short identification snippets, not code taken for reuse.
+
+The relevant files are:
+
+| file | role |
+|---|---|
+| `awdbe_builtins/sysbios_menu.h` | the setup-item record (`sysbiosMenuStruct`, 25 bytes, packed) and the menu-definition record |
+| `awdbe_builtins/modbin.h` | the status bits (`STATUS_HIDDEN`, `STATUS_ITEMDISABLE`, …) |
+| `awdbe_builtins/sysbios_menu.cpp` | parser: strings, option lists, CMOS read/write, defaults, the console menu simulator |
+| `awdbe_builtins/builtins.cpp` | binds that editor to component type `0x5000` ("System BIOS") and `0x6000` ("BIOS Setup Menu") |
+| `awdbe_builtins/sysbios.cpp` | version detection, tab dispatch, checksum |
+
+#### The record — certain from the code
+
+`sysbios_menu.h:45-61`:
+
+```c
+typedef struct
+{
+	uint16_t	status;
+	uint16_t	pointerToHeader;
+	uint16_t	chipRegIndex;
+	uint16_t	chipRegMask;
+	uint8_t		cmosIndex;
+	uint16_t	cmosMask;
+	uint16_t	pointerToItemTable;
+	uint16_t	itemMinIndex;
+	uint16_t	itemMaxIndex;
+	uint8_t		xPosition;
+	uint8_t		yPosition;
+	uint16_t	biosDefaultIdx;
+	uint16_t	setupDefaultIdx;
+	uint16_t	pointerToHelp;
+} sysbiosMenuStruct;
+```
+
+It is inside `#pragma pack(push, 1)` (`sysbios_menu.h:40-44` and `:69-73`), so the offsets
+below are exact and there is no padding:
+
+| offset | size | field | what the code does with it |
+|---|---|---|---|
+| `0x00` | 2 | `status` | bit flags; see below |
+| `0x02` | 2 | `pointerToHeader` | `(biosPtr + base) + value` — the label string |
+| `0x04` | 2 | `chipRegIndex` | chipset register index |
+| `0x06` | 2 | `chipRegMask` | chipset register mask |
+| `0x08` | 1 | `cmosIndex` | CMOS byte index |
+| `0x09` | 2 | `cmosMask` | bit mask inside that byte (deliberately unaligned) |
+| `0x0B` | 2 | `pointerToItemTable` | offset of the option-string list |
+| `0x0D` | 2 | `itemMinIndex` | first valid option index |
+| `0x0F` | 2 | `itemMaxIndex` | last valid option index (`0xFFFF` = not enumerated) |
+| `0x11` | 1 | `xPosition` | menu column |
+| `0x12` | 1 | `yPosition` | menu row |
+| `0x13` | 2 | `biosDefaultIdx` | default option under "BIOS defaults" |
+| `0x15` | 2 | `setupDefaultIdx` | default option under "Setup defaults" |
+| `0x17` | 2 | `pointerToHelp` | `(biosPtr + base) + value` — the help string |
+
+The record is **25 bytes (0x19)**.  Because `cmosMask` starts at `0x09`, a record is not a
+naturally aligned C struct; it must be read as packed bytes or with explicit offsets.
+
+#### Status bits — certain for awdbedit's model, inferred for 6.00PG
+
+`modbin.h:57-72`:
+
+```c
+#define STATUS_SHOWONLY			0x0004
+#define STATUS_ITEMDISABLE		0x0008
+#define STATUS_NOMODBIN			0x0080		// disallow item editing by modbin
+#define STATUS_INPUT			0x0100
+#define STATUS_TYPENUM			0x0200
+#define STATUS_TYPEHEX			0x0400
+#define STATUS_DIGIT_MASK		0x1800
+#define STATUS_HIDDEN			0x8000
+```
+
+`sysbios_menu.cpp:644-645` is the test that decides whether an item is drawn at all, and
+`:775`/`:791` the same test for keyboard navigation:
+
+```c
+if ((me->menuPtr->status & STATUS_ITEMDISABLE) || (me->menuPtr->status & STATUS_HIDDEN))
+	return;
+```
+
+So, **in awdbedit's model**, bit `0x8000` means "not shown and not selectable", `0x0008` is
+"disabled", and `0x0004` is "show-only".  That is the field that "enables" an item, and
+`0x8000` is the bit the code names `STATUS_HIDDEN`.
+
+Caveat, and it matters: the rom.by Award documentation names the **same bit `APPEND`** and
+has no `HIDDEN` at all (`Award Inside`, ItemAward status list).  There is no record from
+these two 6.00PG images that can be read to settle which semantic applies (see below), so
+"`0x8000` hides a 6.00PG item" is **[inferred]**, while "awdbedit's `sysbios_menu.cpp`
+treats `0x8000` as hidden" is **[proved from the source]**.  A visibility-diff pair would
+settle the former.
+
+#### CMOS and defaults — certain from the code
+
+`sysbios_menu.cpp:1290-1308`:
+
+```c
+uint16_t sysbiosCMOSRead(uint8_t index, uint16_t mask)
+{
+	if (mask & 0xFF00)
+	{
+		val   = (cmosTable[index] << 8) | (cmosTable[index + 1]);
+		val  &= mask;
+		val >>= sysbiosGetMaskShift(mask);
+	}
+	else
+	{
+		val   = cmosTable[index] & mask;
+		val >>= sysbiosGetMaskShift(mask);
+	}
+	return val;
+}
+```
+
+So a one-hot `cmosMask` selects bit 0, 1, 2, … of `cmosIndex` (`0x0004` = bit 2), and a mask
+with a high byte selects the 16-bit field at `cmosIndex`/`cmosIndex+1`.  The default path is
+`sysbiosCMOSLoadDefaults` (`sysbios_menu.cpp:1336-1367`): `cmosTable[cmosIndex]` is set to
+`biosDefaultIdx` (BIOS defaults) or `setupDefaultIdx` (Setup defaults) through the same
+mask, clamped to `itemList->itemCount - 1`.
+
+The record therefore **does carry a CMOS location and a default value**; that is the format
+answer the previous section could not give.
+
+#### How a record is tied to its string — certain from the code
+
+`sysbiosAddToMenuEntryList` (`sysbios_menu.cpp:143-190`) does:
+
+```c
+ptr16 = (uint16_t *)&pMenu->pointerToHeader;
+ptr   = (uint8_t *)((biosPtr + biosBaseOffset) + *ptr16);
+...
+ptr16 = (uint16_t *)&pMenu->pointerToHelp;
+ptr   = (uint8_t *)((biosPtr + biosBaseOffset) + *ptr16);
+```
+
+It is an **offset added to the setup module's load base**, not an index and not a file
+offset.  `sysbiosCreateMenuItems` (`:242-323`) uses the same formula for
+`pointerToItemTable` and parses the target as a run of `MENU_DONE`-terminated strings.  In
+the 4.51PG path `biosPtr` is the `0x5000` component and `biosBaseOffset` is `0x10000`; in
+the `awdbeBIOSVer60` path ("v6.0", not 6.00PG) the base is the `0x6000` component with
+offset 0 (`:1102-1114`).  This is why looking for `0x3FD3` as a raw u16 in `_ITEM.BIN` could
+not work: the value is a segment offset after relocation, not a file offset.
+
+#### What "enable" means in awdbedit: nothing is written
+
+This is the decisive negative for the "unhide" route.  The Setup Menu tab is a **viewer and
+a simulator**, not an editor:
+
+* `sysbiosConfigMenuFunc` reads `status` into the `Active / Show-only / Disabled` radio
+  buttons (`sysbios_menu.cpp:988-998`) and reads the CMOS/register index and mask into
+  fields (`:1026-1037`), but there is **no assignment to `status` anywhere in the plugin**
+  (grep for `menuPtr->status =` finds nothing) and `awdbeSetModified` is called only by the
+  main/timing/options/chipset/drive/IRQ tabs, never by `sysbios_menu.cpp`.
+* `sysbiosUpdateDialog` (`sysbios.cpp:410-437`) calls `sysbiosUpdateMain`,
+  `sysbiosUpdateBIOSTiming` and `sysbiosUpdateBIOSOptions`; there is **no**
+  `sysbiosUpdateMenu`.
+* The only command handled in the menu dialog is `IDC_MENU_RUN`
+  (`sysbios_menu.cpp:1044-1063`), which starts `runSetupMenu`; that fills a
+  `static uint8_t cmosTable[0x80]` (`:49`) with defaults in **RAM** (`:1244`) and lets the
+  user navigate a console window.  It never touches `fe->data`.
+* The disabled block at `sysbios_menu.cpp:177-192` says it outright: "any changes made in
+  any of the controls will not be applied to the BIOS image".
+
+There is therefore **no "enable item" transformation to copy** from awdbedit: it can name
+the bit (`0x8000`), and it can show the CMOS location and default, but it cannot unhide an
+item or write the item table back.
+
+#### Why this layout does not directly apply to these two ROMs
+
+* `sysbiosRefreshDialog` (`sysbios.cpp:355-408`) is bound to component type `0x5000`
+  (`builtins.cpp:258`, `:349-352`).  `sysbiosVersion` comes from `biosGetVersion()`; that
+  function (`awdbedit/bios.cpp:3145-3184`) reads the length byte at `0x1E060` and scans only
+  that one record for `v4.51PG`/`v6.00PG`/`v6.0`.  In both ROMs the record there is
+  `0x14 "Phoenix - AwardBIOS"`, so it returns **`awdbeBIOSVerUnknown`** and
+  `sysbiosRefreshDialog` bails out at `sysbios.cpp:363-367` ("Unable to determine the System
+  BIOS's version!") before any menu parsing.  The actual `v6.00PG` string is the separate
+  record at `0x12DF7`.  So awdbedit does not even recognise these images as 6.00PG; the
+  bullets below are the counterfactual for a version override.
+* If it got past that, `sysbiosRefreshMenu` (`sysbios_menu.cpp:1072-1207`) would take the
+  **else** branch (the 4.51PG-style multi-page path) and compute
+  `menuDefPtr = (ptr + 0x10000) + *(uint16_t *)(ptr + 0x1F85D)`.
+  In both ROMs `*(uint16_t *)(0x5000 + 0x1F85D)` is `0x0AB3`, so the target is `0x10AB3` of
+  the `0x5000` component — which is code (`90 01 9D 03 00 00 …`), not a `sysbiosMenuDef`.
+  The tab would render garbage for these images.
+* The `awdbeBIOSVer60` branch that *does* look for a separate setup component
+  (`awdbeSearchForID(myID, 0x6000)`) is never taken: these are 6.00PG, and the images
+  contain no `0x6000` component.
+* Most importantly, the 25-byte `ItemAward` records are **not present uncompressed in
+  `_ITEM.BIN`**.  `_ITEM.BIN` (module ID `0x40B5`) is the packed image that the BIOS expands
+  into the start of Fseg, with relocation (`Award Inside`: "if the BIOS finds a module with
+  ID = 40B5:0000 it unpacks it right into the very beginning of Fseg"; *BIOS Disassembly
+  Ninjutsu Uncovered* lists `_ITEM.BIN and _EN_CODE.BIN` under "decompression (with
+  relocation)").  Measured (`tools/bios/award_item.py`): byte entropy 4.010/4.007, and **no
+  25-byte alignment in either module yields even three consecutive records whose
+  `pointerToHeader`/`pointerToHelp` resolve to a string start in `_EN_CODE`** — the longest
+  valid run is 0.  A plain `ItemAward` array would yield hundreds.
+* The one seductive hit is `713D1S50` `_ITEM.BIN + 0x14B3`: the 25-byte block there contains
+  `0x4043`, the VT title offset in S50, and parses as `status=0x0004`, `cmos=0x00/0x0001`,
+  `itemMin/itemMax=0/0`, `biosDefault/setupDefault=0x0000/0x0A07`, `help=0xFFFF`.  But the
+  **same 25 bytes occur at `713D1P53` `_ITEM.BIN + 0x1493`**, and in P53 `0x4043` is
+  *inside* "Vanderpool Technology" (the VT title is at `0x3FD3`), not a string start.  A
+  block that is identical in two builds cannot hold a direct pointer to two different
+  string offsets; the value must be relocated at load time.  Its fields also do not describe
+  a coherent VT item: `cmosIndex=0`, `cmosMask=0x0001` would put it at bit 0 of CMOS byte 0
+  (the seconds field), and `setupDefault=0x0A07` is outside the 0/1 range of an
+  Enable/Disable item.  It is **not** the VT record.  [proved by the two-ROM comparison]
+
+**What that leaves.**  The layout is no longer the unknown; the missing piece is the
+expanded Fseg image.  Three routes, in increasing cost: (1) a **visibility-diff pair** —
+one build with the item visible, one without, diff the expanded `_ITEM.BIN`/Fseg; (2) a
+**setup-engine trace or emulator run** that lets POST expand `_ITEM.BIN` and then dumps Fseg;
+(3) find/port the `_ITEM.BIN` expander itself.  `tools/bios/award_item.py --fseg` is written
+for the first two: give it a dump and a label, and it reports `status` (with the `0x8000`
+and `0x0008` bits), `cmosIndex`, `cmosMask`, the bit number and both defaults.
+
 
 ---
 
@@ -614,8 +874,10 @@ That shared layer is small and worth building; the backends are where the work i
   are *one data point about the era*, not a survey.  Nothing here proves that other
   6.00PG builds, other OEMs, 4.51PG, PhoenixBIOS 4.0 or Insyde gate VT-x the same way.
 * **The decisive derivation failed on both.**  The attribute byte and the CMOS bit were not
-  found (§6).  A method that cannot produce them on its two calibration samples has not
-  earned the right to claim it works "across the era".
+  found (§6).  The `0x2E/0x2F` checksum *was* found in the later pass (§6(d)), but it does
+  not supply the item location: it protects `0x10–0x2D` and says nothing about which byte
+  the item occupies.  A method that cannot produce the item byte on its two calibration
+  samples has not earned the right to claim it works "across the era".
 * **The polarity is inferred.**  Everything downstream of §5.4 — including the advice about
   which way to flip the value — inherits that.
 * **No hardware.**  Not one `rdmsr(0x3A)` was executed.  The AMI document is explicit that
@@ -644,17 +906,21 @@ Scripts (committed, no firmware):
 | `tools/bios/award_se.py` | unpacks the self-extracting `.EXE`: marker, compressed length, zlib/raw-deflate fallback, 0x130-byte package split, structural checks on the ROM |
 | `tools/bios/award_parts.py` | walks the Award LZH member table (gap-aware), decodes `-lh5-` members with the repo's `lh5.py`, verifies LHA CRC-16 and header sums |
 | `tools/bios/award_vtx.py` | end-to-end: core/version detect, component inventory, VT-x string locate, every `mov ecx,0x3A` site with a write/lock/setup-read classification, and the A/B/C verdict |
+| `tools/bios/award_item.py` | implements the 25-byte `ItemAward` from §6.1; `--item` proves the raw `_ITEM.BIN` is not a plain array, `--fseg` recovers `status`/`cmosIndex`/`cmosMask`/defaults from a POST/Fseg dump |
 
 ```
 python tools/bios/award_se.py     200-1016.exe 530_1018.EXE --rom-dir OUT
 python tools/bios/award_parts.py  OUT/713D1P53.rom -o MODS
 python tools/bios/award_vtx.py    OUT/713D1P53.rom --json vtx.json
+python tools/bios/award_item.py   --item MODS/40B5__ITEM.BIN --strings MODS/4029__EN_CODE.BIN
+python tools/bios/award_item.py   --fseg fseg.bin --find "Virtualization Technology"
 ```
 
 Working copies, decoded members and JSON dumps live under `tmp\bios\awd\` and are not
 committed.  `awdbedit` was cloned (read-only reference) to `tmp\bios\awd\awdbedit` from
-`https://codeberg.org/KOLANICH-mirrors/awdbedit`; only its source was read, it was not
-built.
+`https://codeberg.org/KOLANICH-mirrors/awdbedit` at commit
+`8159a66a076dde22aff00278c0a0410979cdc424`; only its source was read, it was not built, and
+it is GPL-2.0-or-later (see §6.1).
 
 Nothing in this document is committed as firmware: the two ROMs and all 34 decoded members
 stay in `tmp\`.
