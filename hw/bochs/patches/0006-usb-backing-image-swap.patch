@@ -1,0 +1,592 @@
+diff --git a/bochs/bx_debug/dbg_main.cc b/bochs/bx_debug/dbg_main.cc
+index 58c5531..85308fc 100644
+--- a/bochs/bx_debug/dbg_main.cc
++++ b/bochs/bx_debug/dbg_main.cc
+@@ -503,6 +503,76 @@ void bx_dbg_interpret_line(char *cmd)
+   bxparse();
+ }
+ 
++//
++// Sse42Hv test rig: the "usbswap" command.
++//
++// SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
++// SPDX-License-Identifier: LGPL-2.1-or-later
++//
++//   usbswap <port> <host path>
++//
++// Served here rather than in the debugger grammar because the argument is a
++// HOST path: it may contain spaces, backslashes and characters the expression
++// lexer owns, and it is not something the debugger's type system can describe.
++// The command is claimed only when the line starts with the literal word, so
++// no existing command changes meaning; it is a no-op unless it is typed.  The
++// reply is one line on the same console/channel the command came from, and the
++// CPU state the debugger owns is untouched: this changes a device's medium,
++// never the USB topology.
++//
++static int bx_dbg_usbswap_command(char *cmd)
++{
++  char *p, *end;
++  char  path[BX_PATHNAME_LEN];
++  char  reply[768];
++  unsigned long port;
++
++  while ((*cmd == ' ') || (*cmd == '\t')) {
++    cmd++;
++  }
++  if (strncmp(cmd, "usbswap", 7) != 0) {
++    return 0;
++  }
++  p = cmd + 7;
++  if ((*p != ' ') && (*p != '\t') && (*p != '\n') && (*p != '\r') && (*p != 0)) {
++    return 0;   // a different word that happens to start with "usbswap"
++  }
++  while ((*p == ' ') || (*p == '\t')) {
++    p++;
++  }
++  port = strtoul(p, &end, 0);
++  if ((end == p) || ((*end != ' ') && (*end != '\t'))) {
++    dbg_printf("usbswap: syntax is 'usbswap <port> <host path>'\n");
++    return 1;
++  }
++  p = end;
++  while ((*p == ' ') || (*p == '\t')) {
++    p++;
++  }
++  // The path is the rest of the line: host paths may contain spaces, and
++  // quoting them would make an already awkward debugger argument worse.
++  end = p;
++  while ((*end != 0) && (*end != '\n') && (*end != '\r')) {
++    end++;
++  }
++  while ((end > p) && ((end[-1] == ' ') || (end[-1] == '\t'))) {
++    end--;
++  }
++  if ((end == p) || ((size_t)(end - p) >= sizeof(path))) {
++    dbg_printf("usbswap: syntax is 'usbswap <port> <host path>'\n");
++    return 1;
++  }
++  memcpy(path, p, (size_t)(end - p));
++  path[end - p] = 0;
++  reply[0] = 0;
++  if (bx_usb_swap_disk((int)port, path, reply, sizeof(reply)) < 0) {
++    dbg_printf("%s\n", reply[0] ? reply : "usbswap: failed\n");
++  } else {
++    dbg_printf("%s\n", reply[0] ? reply : "usbswap: done\n");
++  }
++  return 1;
++}
++
+ void bx_dbg_user_input_loop(void)
+ {
+   int reti;
+@@ -515,6 +585,9 @@ void bx_dbg_user_input_loop(void)
+     SIM->set_display_mode(DISP_MODE_CONFIG);
+     SIM->get_param_bool(BXPN_MOUSE_ENABLED)->set(0);
+     bx_get_command();
++    if ((bx_infile_stack_index == 0) && bx_dbg_usbswap_command(tmp_buf_ptr)) {
++      continue;
++    }
+ reparse:
+     if ((*tmp_buf_ptr == '\n') || (*tmp_buf_ptr == 0))
+     {
+diff --git a/bochs/bx_debug/debug.h b/bochs/bx_debug/debug.h
+index 359e463..fce81b7 100644
+--- a/bochs/bx_debug/debug.h
++++ b/bochs/bx_debug/debug.h
+@@ -240,6 +240,17 @@ typedef enum {
+ 
+ BOCHSAPI void bx_debug_break(void);
+ BOCHSAPI void bx_dbg_request_activation(unsigned cpu, const char *reason);
++//
++// Sse42Hv test rig: "usbswap <port> <host path>" replaces the backing image of
++// the USB mass-storage disk attached on <port> (1-based, as in the bochsrc
++// "portN=" option).  The device stays enumerated; only its medium changes.
++// Defined in iodev/usb/usb_common.cc, implemented by usb_msd_device_c.  Returns
++// 1 when the medium was replaced, 0 when there is no swappable disk on that
++// port, and -1 on failure; 'reply' receives one line for the debugger console.
++// SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
++// SPDX-License-Identifier: LGPL-2.1-or-later
++//
++BOCHSAPI int bx_usb_swap_disk(int port, const char *path, char *reply, int reply_len);
+ void bx_dbg_activate(void);
+ void bx_dbg_detach_command(void);
+ 
+diff --git a/bochs/iodev/keyboard.cc b/bochs/iodev/keyboard.cc
+index d08a8f2..494c6de 100644
+--- a/bochs/iodev/keyboard.cc
++++ b/bochs/iodev/keyboard.cc
+@@ -123,6 +123,25 @@ static int         remote_loadfile_ticks = 0;
+ static int         remote_memdump_done = 0;
+ static int         remote_memdump_ticks = 0;
+ 
++// --- debugger break trigger (BX_DBG_BREAK) ---------------------------------
++//
++// Sse42Hv test rig: the usbswap experiment has to stop the guest while it
++// replaces a backing file, because the debugger only reads commands when it
++// owns the CPU.  A host-side file trigger is portable (no SIGINT delivery and
++// no console), follows the BX_KEYINJECT file-tailing model, and costs nothing
++// when the variable is unset: one appended byte requests one break.
++//
++static const char *remote_break_path = NULL;
++static long        remote_break_offset = 0;
++
++#if BX_DEBUGGER
++// bx_debug/debug.h owns this declaration, but it also pulls in the instruction
++// decoder; this file needs the one entry point only.
++extern void bx_debug_break(void);
++#endif
++
++static void remote_break_poll(void);
++
+ // --- memory log ring (BX_LOG_RING) -----------------------------------------
+ static const char *remote_ring_env = NULL;
+ static const char *remote_ring_path = NULL;
+@@ -621,6 +640,9 @@ void bx_keyb_c::remote_tick(void)
+       }
+     }
+   }
++  // Break before typing keys, so a probe that writes both in the same tick
++  // stops the guest first and only then delivers the key.
++  remote_break_poll();
+   if (remote_key_path != NULL) {
+     FILE *f = fopen(remote_key_path, "rb");
+     if (f != NULL) {
+@@ -676,6 +698,32 @@ void bx_keyb_c::remote_tick(void)
+   }
+ }
+ 
++static void remote_break_poll(void)
++{
++  FILE *f;
++  long  size;
++
++  if (remote_break_path == NULL) {
++    return;
++  }
++  f = fopen(remote_break_path, "rb");
++  if (f == NULL) {
++    return;
++  }
++  fseek(f, 0, SEEK_END);
++  size = ftell(f);
++  fclose(f);
++  if (size <= remote_break_offset) {
++    return;
++  }
++  remote_break_offset = size;
++  fprintf(stderr, "bx dbg break: requested (%ld)\n", size);
++  fflush(stderr);
++#if BX_DEBUGGER
++  bx_debug_break();
++#endif
++}
++
+ #define LOG_THIS  theKeyboard->
+ 
+ bx_keyb_c *theKeyboard = NULL;
+@@ -755,6 +803,7 @@ void bx_keyb_c::init(void)
+   remote_trace_path = getenv("BX_TRACE");
+   remote_memdump = getenv("BX_MEMDUMP");
+   remote_loadfile = getenv("BX_LOADFILE");
++  remote_break_path = getenv("BX_DBG_BREAK");
+   remote_ring_env = getenv("BX_LOG_RING");
+   if (remote_ring_env != NULL) {
+     if (remote_ring_init()) {
+@@ -789,7 +838,7 @@ void bx_keyb_c::init(void)
+   }
+   if ((remote_vga_path != NULL) || (remote_key_path != NULL) || (remote_rgb_path != NULL) ||
+       (remote_trace_path != NULL) || (remote_memdump != NULL) || (remote_loadfile != NULL) ||
+-      (remote_ring_fp != NULL)) {
++      (remote_break_path != NULL) || (remote_ring_fp != NULL)) {
+     remote_timer_handle = DEV_register_timer(this, remote_timer_handler,
+                                              20000, 1, 0, "remote control");
+     bx_pc_system.activate_timer(remote_timer_handle, 20000, 1);
+diff --git a/bochs/iodev/usb/usb_common.cc b/bochs/iodev/usb/usb_common.cc
+index c3a0c1d..3bb231f 100644
+--- a/bochs/iodev/usb/usb_common.cc
++++ b/bochs/iodev/usb/usb_common.cc
+@@ -903,4 +903,130 @@ int usb_device_c::set_usb_string(Bit8u *buf, const char *str)
+   return (int)(q - buf);
+ }
+ 
++//
++// Sse42Hv test rig: the "usbswap" debugger command.
++//
++// SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
++// SPDX-License-Identifier: LGPL-2.1-or-later
++//
++// The command has to find "the USB disk on port N" without being told which
++// host controller model owns the port, so each controller registers its port
++// table at init() time.  A port number is 1-based, exactly as in the bochsrc
++// "portN=" option; controllers are searched in registration order and the
++// reply names the one that matched, so a multi-controller rig is readable.
++//
++// bx_usb_swap_disk() itself touches no hardware state: it hands the request
++// to the device sitting on that port (usb_device_c::swap_media, implemented by
++// usb_msd_device_c).  A build without USB still links the debugger command and
++// answers "not compiled in".
++//
++#define BX_USB_SWAP_MAX_CTL 4
++
++static struct {
++  const char *name;
++  int ports;
++  usb_device_c **devices;
++} s_usb_ctl[BX_USB_SWAP_MAX_CTL];
++static int s_usb_ctl_count = 0;
++
++void bx_usb_register_controller(const char *name, int ports, usb_device_c **devices)
++{
++  if (s_usb_ctl_count >= BX_USB_SWAP_MAX_CTL) {
++    // Cannot happen with the three controller models compiled in; say so on
++    // the console rather than BX_ERROR(), whose LOG_THIS is the enclosing
++    // (member) object from line 284 onwards.
++    fprintf(stderr, "usbswap: USB controller '%s' not registered: table full\n", name);
++    fflush(stderr);
++    return;
++  }
++  s_usb_ctl[s_usb_ctl_count].name    = name;
++  s_usb_ctl[s_usb_ctl_count].ports   = ports;
++  s_usb_ctl[s_usb_ctl_count].devices = devices;
++  s_usb_ctl_count++;
++}
++
++void bx_usb_unregister_controller(const char *name)
++{
++  for (int i = 0; i < s_usb_ctl_count; i++) {
++    if (!strcmp(s_usb_ctl[i].name, name)) {
++      for (int j = i; j < s_usb_ctl_count - 1; j++) {
++        s_usb_ctl[j] = s_usb_ctl[j + 1];
++      }
++      s_usb_ctl_count--;
++      return;
++    }
++  }
++}
++
++int bx_usb_swap_disk(int port, const char *path, char *reply, int reply_len)
++{
++  char body[512];
++  char reason[512];
++  int  reason_ctl = -1;
++
++  if ((reply == NULL) || (reply_len <= 0)) {
++    return -1;
++  }
++  reply[0] = 0;
++  if (port < 1) {
++    snprintf(reply, reply_len, "usbswap: port numbers start at 1");
++    return -1;
++  }
++  for (int i = 0; i < s_usb_ctl_count; i++) {
++    usb_device_c *dev;
++    int result;
++
++    if (port > s_usb_ctl[i].ports) {
++      continue;
++    }
++    dev = s_usb_ctl[i].devices[port - 1];
++    if (dev == NULL) {
++      continue;
++    }
++    body[0] = 0;
++    result = dev->swap_media(path, body, sizeof(body));
++    if (result == 1) {
++      snprintf(reply, reply_len, "usbswap: %s port %d: %s",
++               s_usb_ctl[i].name, port, body);
++      return 1;
++    }
++    if (result < 0) {
++      snprintf(reply, reply_len, "usbswap: %s port %d: %s",
++               s_usb_ctl[i].name, port, body);
++      return -1;
++    }
++    // Not a swappable disk: remember the first explanation but keep looking on
++    // the other controllers, so a keyboard on UHCI port 1 cannot hide a disk
++    // on OHCI port 1.
++    if (reason_ctl < 0) {
++      reason_ctl = i;
++      snprintf(reason, sizeof(reason), "%s", body[0] ? body : "not a swappable USB medium");
++    }
++  }
++  if (reason_ctl >= 0) {
++    snprintf(reply, reply_len, "usbswap: %s port %d: %s",
++             s_usb_ctl[reason_ctl].name, port, reason);
++    return 0;
++  }
++  snprintf(reply, reply_len,
++           "usbswap: no USB device attached on port %d (the command changes a "
++           "device's backing file; it does not add one)", port);
++  return 0;
++}
++
++#else
++
++//
++// Sse42Hv test rig: keep the symbol available to a debugger-only build.
++//
++BOCHSAPI int bx_usb_swap_disk(int port, const char *path, char *reply, int reply_len)
++{
++  (void)port;
++  (void)path;
++  if ((reply != NULL) && (reply_len > 0)) {
++    snprintf(reply, reply_len, "usbswap: USB support is not compiled into this Bochs");
++  }
++  return -1;
++}
++
+ #endif // BX_SUPPORT_PCI && BX_SUPPORT_PCIUSB
+diff --git a/bochs/iodev/usb/usb_common.h b/bochs/iodev/usb/usb_common.h
+index 464755c..1e16a02 100644
+--- a/bochs/iodev/usb/usb_common.h
++++ b/bochs/iodev/usb/usb_common.h
+@@ -213,6 +213,18 @@ private:
+ 
+ BOCHSAPI extern bx_usbdev_ctl_c bx_usbdev_ctl;
+ 
++//
++// Sse42Hv test rig: the USB host controllers register their port table here so
++// one debugger command can find the device attached on a port without knowing
++// which controller model is in use.  A controller registers once in init()
++// (the array lives in the controller object and does not move) and unregisters
++// in its destructor.  bx_usb_swap_disk() is the command's implementation; see
++// iodev/usb/usb_common.cc and bx_debug/dbg_main.cc.
++//
++BOCHSAPI void bx_usb_register_controller(const char *name, int ports, usb_device_c **devices);
++BOCHSAPI void bx_usb_unregister_controller(const char *name);
++BOCHSAPI int bx_usb_swap_disk(int port, const char *path, char *reply, int reply_len);
++
+ class BOCHSAPI usb_device_c : public logfunctions {
+ public:
+   usb_device_c(void);
+@@ -233,6 +245,25 @@ public:
+   virtual void cancel_packet(USBPacket *p) {}
+   virtual bool set_option(const char *option) { return 0; }
+   virtual void runtime_config() {}
++  //
++  // Sse42Hv test rig: replace the medium of a USB mass-storage disk at
++  // runtime without touching the USB topology.  The device stays enumerated
++  // and addressed; only the backing file behind it changes, which is exactly
++  // the "media changed under a live device" case the boot manager's rescan is
++  // being measured against.  Returns 1 when the medium was replaced, 0 when
++  // this device has no replaceable medium, and -1 when the replacement failed
++  // (the old medium is kept, so a failed command is a no-op).  'reply'
++  // receives one line of text for the debugger console either way.
++  //
++  // SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
++  // SPDX-License-Identifier: LGPL-2.1-or-later
++  //
++  virtual int swap_media(const char *path, char *reply, int reply_len) {
++    (void)path;
++    (void)reply;
++    (void)reply_len;
++    return 0;
++  }
+ 
+   bool get_connected() const { return d.connected; }
+   int get_speed() const { return d.speed; }
+diff --git a/bochs/iodev/usb/usb_ehci.cc b/bochs/iodev/usb/usb_ehci.cc
+index b66d70b..b7c7af9 100644
+--- a/bochs/iodev/usb/usb_ehci.cc
++++ b/bochs/iodev/usb/usb_ehci.cc
+@@ -243,6 +243,9 @@ bx_usb_ehci_c::~bx_usb_ehci_c()
+ 
+   SIM->unregister_runtime_config_handler(rt_conf_id);
+ 
++  // Sse42Hv test rig: the registered port table lives in this object.
++  bx_usb_unregister_controller("ehci");
++
+   for (i = 0; i < 3; i++) {
+     if (BX_EHCI_THIS uhci[i] != NULL)
+       delete BX_EHCI_THIS uhci[i];
+@@ -387,6 +390,8 @@ void bx_usb_ehci_c::init(void)
+     BX_EHCI_THIS hub.usb_port[i].owner_change = 0;
+     BX_EHCI_THIS hub.usb_port[i].portsc = 0;
+   }
++  // Sse42Hv test rig: let the "usbswap" debugger command find a device by port.
++  bx_usb_register_controller("ehci", USB_EHCI_PORTS, &BX_EHCI_THIS hub.usb_port[0].device);
+ 
+   // register handler for correct device connect handling after runtime config
+   BX_EHCI_THIS rt_conf_id = SIM->register_runtime_config_handler(BX_EHCI_THIS_PTR, runtime_config_handler);
+diff --git a/bochs/iodev/usb/usb_msd.cc b/bochs/iodev/usb/usb_msd.cc
+index 04356b0..71ba8b9 100644
+--- a/bochs/iodev/usb/usb_msd.cc
++++ b/bochs/iodev/usb/usb_msd.cc
+@@ -790,6 +790,117 @@ const char* usb_msd_device_c::get_info()
+   return s.info_txt;
+ }
+ 
++//
++// Sse42Hv test rig: replace this disk's backing image at runtime (usbswap).
++//
++// SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
++// SPDX-License-Identifier: LGPL-2.1-or-later
++//
++// This is the "eject + insert the same device" primitive the boot manager's
++// rescan experiment needs, and it deliberately does NOT touch the USB
++// topology: the device keeps its address, configuration and endpoints, so the
++// guest sees the SAME device with different media.  That is a different thing
++// from a hot-plug (which Bochs cannot do for a running guest either).
++//
++// The new image is opened BEFORE the old one is released, so a command that
++// names a bad path changes nothing.  On success the old SCSI device and image
++// are destroyed and a new scsi_device_t is built, which is what resets the
++// media state: READ CAPACITY, the block size and the request queue all come
++// from the new image, exactly as if the disk had been inserted.
++//
++int usb_msd_device_c::swap_media(const char *path, char *reply, int reply_len)
++{
++  device_image_t *image;
++  scsi_device_t  *scsi_dev;
++  char            old_path[BX_PATHNAME_LEN];
++
++  if (d.type != USB_MSD_TYPE_DISK) {
++    snprintf(reply, reply_len, "this port holds a USB CD-ROM, not a disk");
++    return 0;
++  }
++  if ((path == NULL) || (path[0] == 0)) {
++    snprintf(reply, reply_len, "the new image path is empty");
++    return -1;
++  }
++  if (strlen(path) >= BX_PATHNAME_LEN) {
++    snprintf(reply, reply_len, "the new image path is too long");
++    return -1;
++  }
++  //
++  // A deferred bulk packet means a SCSI transfer is half way through: its DMA
++  // buffer lives in the scsi_device_t we would destroy.  The debugger command
++  // runs with the CPU stopped, so this is a real state, not a race; do nothing
++  // rather than corrupt the in-flight transfer.
++  //
++  if (s.packet != NULL) {
++    snprintf(reply, reply_len, "a bulk transfer is in flight; retry when the guest is idle");
++    return -1;
++  }
++
++  image = DEV_hdimage_init_image(s.image_mode, 0, s.journal);
++  image->sect_size = (!strcmp(s.image_mode, "vvfat")) ? 512 : s.sect_size;
++  if (image->open(path) < 0) {
++    delete image;
++    snprintf(reply, reply_len, "cannot open '%s'; the old image is still in use", path);
++    return -1;
++  }
++  image->heads = 16;
++  image->spt = 63;
++  if (!strcmp(s.image_mode, "vvfat")) {
++    Bit64u hdsize = ((Bit64u) s.size) << 20;
++    image->cylinders = (unsigned) (hdsize / image->heads / image->spt / 512);
++  } else {
++    image->cylinders = (unsigned) (image->hd_size / image->heads / image->spt / image->sect_size);
++  }
++  scsi_dev = new scsi_device_t(image, 0, usb_msd_command_complete, (void*)this);
++
++  //
++  // Eject: the SCSI device owns its request buffers, the image owns the host
++  // file.  The save/restore parameter for the image carries a handler bound to
++  // the old object, so it is removed before the object is deleted and
++  // re-created for the new one.
++  //
++  strcpy(old_path, s.fname);
++  if (s.sr_list != NULL) {
++    s.sr_list->remove("image");
++  }
++  delete s.scsi_dev;
++  s.hdimage->close();
++  delete s.hdimage;
++
++  // Insert: the device keeps its identity; only the medium is new.
++  s.hdimage = image;
++  s.scsi_dev = scsi_dev;
++  strcpy(s.fname, path);
++  if (s.sr_list != NULL) {
++    s.hdimage->register_state(s.sr_list);
++  }
++  //
++  // Reset the bulk-only transfer state: no tag, residue, buffer pointer or
++  // deferred packet from the old medium may survive into the new one.
++  //
++  s.mode       = USB_MSDM_CBW;
++  s.tag        = 0;
++  s.scsi_len   = 0;
++  s.usb_len    = 0;
++  s.data_len   = 0;
++  s.residue    = 0;
++  s.scsi_buf   = NULL;
++  s.usb_buf    = NULL;
++  s.packet     = NULL;
++  s.result     = 0;
++  snprintf(s.info_txt, sizeof(s.info_txt), "USB HD: path='%s', mode='%s', sect_size=%d",
++           s.fname, s.image_mode, s.hdimage->sect_size);
++  BX_INFO(("USB HD: backing image replaced: '%s' -> '%s' (" FMT_LL "u bytes, "
++           "%u bytes/sector)", old_path, s.fname, s.hdimage->hd_size,
++           s.hdimage->sect_size));
++  snprintf(reply, reply_len,
++           "media replaced: '%s' -> '%s' (" FMT_LL "u bytes, " FMT_LL "u sectors)",
++           old_path, s.fname, s.hdimage->hd_size,
++           s.hdimage->hd_size / s.hdimage->sect_size);
++  return 1;
++}
++
+ void usb_msd_device_c::register_state_specific(bx_list_c *parent)
+ {
+   s.sr_list = new bx_list_c(parent, "s", "USB MSD Device State");
+diff --git a/bochs/iodev/usb/usb_msd.h b/bochs/iodev/usb/usb_msd.h
+index a317ff9..a0a684e 100644
+--- a/bochs/iodev/usb/usb_msd.h
++++ b/bochs/iodev/usb/usb_msd.h
+@@ -70,6 +70,8 @@ public:
+   virtual bool set_option(const char *option);
+   virtual const char* get_info();
+   virtual void runtime_config(void);
++  // Sse42Hv test rig: eject the current image and insert 'path' (usbswap).
++  virtual int swap_media(const char *path, char *reply, int reply_len);
+   void restore_handler(bx_list_c *conf);
+ 
+   virtual void handle_reset();
+diff --git a/bochs/iodev/usb/usb_ohci.cc b/bochs/iodev/usb/usb_ohci.cc
+index 357cf57..8a6608f 100644
+--- a/bochs/iodev/usb/usb_ohci.cc
++++ b/bochs/iodev/usb/usb_ohci.cc
+@@ -111,6 +111,9 @@ bx_usb_ohci_c::~bx_usb_ohci_c()
+ 
+   SIM->unregister_runtime_config_handler(rt_conf_id);
+ 
++  // Sse42Hv test rig: the registered port table lives in this object.
++  bx_usb_unregister_controller("ohci");
++
+   for (int i=0; i<USB_OHCI_PORTS; i++) {
+     sprintf(pname, "port%d.device", i+1);
+     SIM->get_param_enum(pname, SIM->get_param(BXPN_USB_OHCI))->set_handler(NULL);
+@@ -169,6 +172,8 @@ void bx_usb_ohci_c::init(void)
+     BX_OHCI_THIS hub.usb_port[i].device = NULL;
+     BX_OHCI_THIS hub.usb_port[i].HcRhPortStatus = 0;
+   }
++  // Sse42Hv test rig: let the "usbswap" debugger command find a device by port.
++  bx_usb_register_controller("ohci", USB_OHCI_PORTS, &BX_OHCI_THIS hub.usb_port[0].device);
+ 
+   // register handler for correct device connect handling after runtime config
+   BX_OHCI_THIS rt_conf_id = SIM->register_runtime_config_handler(BX_OHCI_THIS_PTR, runtime_config_handler);
+diff --git a/bochs/iodev/usb/usb_uhci.cc b/bochs/iodev/usb/usb_uhci.cc
+index 19c02e3..657c6f0 100644
+--- a/bochs/iodev/usb/usb_uhci.cc
++++ b/bochs/iodev/usb/usb_uhci.cc
+@@ -112,6 +112,9 @@ bx_usb_uhci_c::~bx_usb_uhci_c()
+ 
+   SIM->unregister_runtime_config_handler(rt_conf_id);
+ 
++  // Sse42Hv test rig: the registered port table lives in this object.
++  bx_usb_unregister_controller("uhci");
++
+   for (int i=0; i<USB_UHCI_PORTS; i++) {
+     sprintf(pname, "port%d.device", i+1);
+     SIM->get_param_enum(pname, SIM->get_param(BXPN_USB_UHCI))->set_handler(NULL);
+@@ -182,6 +185,9 @@ void bx_usb_uhci_c::init(void)
+     over_current->set_handler(usb_param_oc_handler);
+   }
+ 
++  // Sse42Hv test rig: let the "usbswap" debugger command find a device by port.
++  bx_usb_register_controller("uhci", USB_UHCI_PORTS, &BX_UHCI_THIS hub.usb_port[0].device);
++
+   // register handler for correct device connect handling after runtime config
+   BX_UHCI_THIS rt_conf_id = SIM->register_runtime_config_handler(BX_UHCI_THIS_PTR, runtime_config_handler);
+   BX_UHCI_THIS device_change = 0;

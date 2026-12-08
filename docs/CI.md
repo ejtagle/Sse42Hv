@@ -229,7 +229,7 @@ boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the six patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, measure that a rescan after a USB backing-file swap does **not** see the new file system (patch 0006), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -333,7 +333,7 @@ remains the COM1/COM2 text.
 1. **Bochs patches.** A fresh `git init` + `fetch --depth 1` of
    `github.com/bochs-emu/Bochs` at commit
    `8012eb41ac32fbab381307a0f2debe75a59902d9`; `sha256sum -c` on the patch
-   files; the five patches from `hw/bochs/patches/series` are applied with
+   files; the six patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
    result must touch exactly the ten files `hw/bochs/README.md` Â§2 documents.
@@ -537,7 +537,7 @@ is `continue-on-error` and named EXPERIMENTAL until it has passed once; see
 Each required job is cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
-   five patches, then `./configure && make` with the POSIX equivalent of the
+   six patches, then `./configure && make` with the POSIX equivalent of the
    committed `hw/bochs/config.h` (cpu level 6, x86-64, VMX=2, SMP, internal
    debugger, no readline, monitor/mwait, PCI, CL-GD54xx, nogui, and the
    **UHCI/OHCI/EHCI USB controller models**).  The remaining switches match the
@@ -1381,7 +1381,76 @@ statement is in `hw/install/README.md`.
 then write the chain onto its ESP with `A` and boot the disk without a stick -
 is [`INSTALL_FLOW.md`](INSTALL_FLOW.md), which also states what this job does
 not cover (a real Windows-created ESP, an OS installer running under the chain,
-and media attached after the menu has appeared).
+and real device hot-plug).
+
+## Rescan vs backing-file swap: the `usbswap` experiment (added 2026-12-08)
+
+`INSTALL_FLOW.md` section 2 carried an open question.  The menu's `R`/`Esc`
+rescan re-runs `OpenVolumes()` but does no `ConnectController` and no USB
+re-enumeration, so the documented guidance is "attach both media at power-on".
+The install flow's "unplug the hypervisor stick, plug the installer" step is
+the one case that guidance might be too pessimistic about: the **device stays
+enumerated**, only its contents change.  If the rescan re-read the file system,
+the menu would see the installer - and the "swap the stick" step would work
+even though no hot-plug happened.
+
+Bochs could not express that experiment: the bochsrc image path is read once,
+and the UI is not scriptable.  Patch **0006** adds a remote-debugger command,
+served by `bx_dbg_user_input_loop()` on the same channel the (`BX_DBG_REMOTE`)
+probes already use:
+
+```
+usbswap <port> <host path>
+```
+
+and `BX_DBG_BREAK=<path>` (one appended byte = one break), because the guest
+only reads debugger commands while the debugger owns the CPU.  The command
+opens the new image, swaps it into an already-enumerated `usb_msd_device_c`,
+rebuilds the `scsi_device_t` (media state, capacity) and leaves the USB
+topology alone.  `hw/bochs/README.md` section 3 documents the syntax and the
+caveat; `hw/bochs/probe_usbswap.py` is the probe.
+
+**The arms** are added to `bootmenu-gpt` (they need the same SeaBIOS, the same
+release-candidate bytes and the same `bochs-patched` artifact):
+
+| arm | configuration | what it asserts |
+|---|---|---|
+| `swap-forward` | `stick-empty.img` (label `SSE42HV`, no root candidate: the shipped shape, `entries=0`) booted as an **OHCI USB disk**; the debugger swaps in `stick-payload.img` (label `INSTALL`, one `\shellx64.efi`) with the guest stopped; `r` is then typed through `BX_KEYINJECT` | `media replaced` in the command reply; the post-rescan volume label is `INSTALL`; the post-rescan entry list does **not** contain `\shellx64.efi`.  Verdict `label-only`. |
+| `swap-reverse` | the two images exchanged, so the old medium has `\shellx64.efi` and the new one does not | `media replaced`; post-rescan label `SSE42HV`; the old `\shellx64.efi` entry is **still listed**.  Verdict `label-only`. |
+
+Both images are built by `mk_bootusb.py` to the **same geometry** (same size,
+same partition start), so the only thing changing under the guest is content;
+the arm checks that equality.  Both directions are asserted explicitly so a
+change in either layer moves a red/green boundary that is read on every push.
+
+**Measured, 2026-12-08 (local Windows Bochs; the hosted arm runs from this
+commit's `rig` job).**  The rescan **does** re-read the block device: the
+menu's `SSE42HV-BOOTMENU: volume` line changes to the new image's FAT label and
+size, because `VolumeInfo()` reads sector 0 straight through `BlockIo`.  The
+**entry list does not change**: `\shellx64.efi` does not appear when it is only
+on the new image, and it is still listed after the image that contains it has
+been swapped away (now labelled with the new volume).  The firmware's mounted
+FAT volume (`EnhancedFatDxe`: `Volume->RootDirEnt`/root directory cache,
+reused by `OpenVolume`) serves the file list it read at mount time.
+
+**So the answer is negative in the sense that matters:** a backing-file swap
+is *not* equivalent to media attached at power-on.  Pressing `R` after the
+installer's stick replaces the hypervisor stick does **not** offer the
+installer's files, even though the device never disappeared and the block
+device is re-read.  The documented "attach both media at power-on" guidance is
+the correct and only reliable one; the "maybe a rescan re-reads the file
+system" hypothesis is measured false.
+
+**What these arms do not say:**
+
+* nothing about the shipped product becoming hot-plug capable - the command is
+  a test-harness capability that replaces a **backing file**;
+* nothing about a **device** hot-plug: no USB disconnect/connect is performed,
+  no `ConnectController` is run, and the firmware's enumeration behaviour on
+  the board is still an open, unmeasured question;
+* nothing about a *different* firmware or a *newer* `EnhancedFatDxe`: the
+  verdict is a property of the code in this image, which is why the arms assert
+  it on every push rather than stating it in prose.
 
 ## What CI deliberately does not cover
 

@@ -83,6 +83,12 @@ patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM, which is why it is 913/4 rather
 than 916/7.
 
+That table is the historical five-patch build. Patch 6 (2026-12-08) extends the
+series to **17 files, 1469 insertions, 7 deletions**: two new USB-layer headers
+and five existing USB files, plus hunks in `bx_debug/dbg_main.cc`,
+`bx_debug/debug.h` and `iodev/keyboard.cc`. The full-series numbers are the
+ones the committed `series` produces from the pinned baseline.
+
 ---
 
 ## 3. The patch series (`hw/bochs/patches/`)
@@ -97,9 +103,11 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 3 | `0003-remote-control-vga-keyboard.patch` | `iodev/keyboard.cc`, `iodev/keyboard.h` | VGA/console inspection, key injection, memory dump, loadfile, log ring |
 | 4 | `0004-fw_cfg-ovmf-s3-system-states.patch` | `iodev/fw_cfg.cc` | declares S3 support to OVMF |
 | 5 | `0005-vmx-vmcs-instrumentation.patch` | `cpu/vmx.cc` | VMCS-access read instrumentation |
+| 6 | `0006-usb-backing-image-swap.patch` | `iodev/usb/usb_common.{cc,h}`, `iodev/usb/usb_msd.{cc,h}`, `iodev/usb/usb_{ohci,uhci,ehci}.cc`, `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` | the `usbswap` debugger command and the `BX_DBG_BREAK` file trigger it is driven with |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order matters;
-patches 1 and 4/5 are independent of the others.
+patches 1 and 4/5 are independent of the others. Patch 6 is independent of all
+of them (it only adds code), but it is last in the series.
 
 ### 0001 - remote debugger console over a named pipe or Unix socket
 
@@ -235,6 +243,67 @@ investigation: it distinguishes a genuinely different VMCS mapping from a
 VMCS-access-path difference. It is noisy by design and only matters for runs
 that read the VMX diagnostics (the `vmxdiag` build logs).
 
+### 0006 - `usbswap`: swap a USB disk's backing image at runtime
+
+The harness could change what a USB disk *is* only at power-on: the bochsrc
+naming `portN=disk, optionsN="path:..."` is read once, and the boot manager's
+`R`/`Esc` rescan re-reads volumes but does no `ConnectController`, so nothing
+in the rig could ask the open question in `docs/INSTALL_FLOW.md` section 2:
+*if an already-enumerated device's backing file is replaced, does the menu's
+rescan see the new contents?*
+
+Patch 6 adds a remote-debugger command for exactly that:
+
+```
+usbswap <port> <host path>
+```
+
+* `<port>` is **1-based**, the same number as in the bochsrc `portN=` option.
+  All compiled-in controllers that registered a port table are searched; the
+  reply names the one that matched (`usbswap: ohci port 1: ...`). The command
+  is served by `bx_dbg_user_input_loop()` before the debugger grammar, so it
+  works on both transports (named pipe / Unix socket) with no parser change.
+* `<host path>` is the rest of the line, verbatim (leading spaces trimmed):
+  a host path is not an expression, may contain spaces and backslashes, and
+  quoting it would make an awkward debugger argument worse.
+* It opens the new image **before** releasing the old one, so a typo changes
+  nothing; on success the old `scsi_device_t`/image are destroyed and a new
+  `scsi_device_t` is built, which is what resets the media state (READ
+  CAPACITY, block size, request queue). The device keeps its address,
+  configuration and endpoints: this changes **a backing file**, not the USB
+  topology. It is not persisted and the bochsrc still names the original file.
+* Nothing runs unless the command is typed: no environment variable, no
+  port, no timer. A build without USB still links it and answers "USB support
+  is not compiled into this Bochs".
+* Why a debugger command and not the I/O-port style of `BX_LOADFILE`: the
+  experiment is host-driven and the guest must be **stopped** while the file
+  is replaced, but the guest has no reason to write such a command (the boot
+  menu is not a shell), and a string in guest memory would need a guest agent
+  to place it. The debugger channel already exists for exactly this kind of
+  host-side control.
+
+The command alone is not enough: the guest only reads debugger commands while
+the debugger owns the CPU, so a host needs a portable way to stop it. Patch 6
+also adds **`BX_DBG_BREAK=<path>`**: one byte appended to that file requests
+one break, the same file-tailing model as `BX_KEYINJECT`, with no SIGINT and
+no console. It is inert when the variable is unset.
+
+**Measured answer** (2026-12-08, Windows host and the `bootmenu-gpt` arm):
+the rescan **does** re-read the block device - the menu's volume line changes
+to the new image's FAT label - but the firmware's mounted FAT volume still
+serves the **old** file list. In the reverse direction the menu keeps listing
+`\shellx64.efi` after it has been swapped for an image that does not contain
+it, now labelled with the new volume. So a backing-file swap is not
+equivalent to media attached at power-on, and the "attach both media at
+power-on" guidance is the reliable one. `hw/bochs/probe_usbswap.py` is the
+probe; `docs/CI.md` ("Rescan vs backing-file swap") and
+`docs/INSTALL_FLOW.md` section 2 carry the conclusion.
+
+> This is a test-harness capability that measures our rescan. It says nothing
+> about the shipped product becoming hot-plug capable, and a backing-file swap
+> is not a device hot-plug: real re-enumeration needs a USB disconnect/connect
+> plus `ConnectController`, which the firmware still does not do.
+
 ---
 
 ## 4. Applying the patches
@@ -256,14 +325,15 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All five patches were verified to apply, in order, to a fresh **git
+All six patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
 result is byte-identical to the built tree. The series is platform-neutral:
 patch 0001's Win32/POSIX choice is made by the preprocessor inside the patched
-source, so the same ten files result on both platforms. (A *zip extraction*
-stored with CRLF does not match LF patch context; use a git checkout or run
-`patch -p1`, which normalises. `git apply --ignore-whitespace` also works.)
+source, so the same seventeen files result on both platforms. (A *zip
+extraction* stored with CRLF does not match LF patch context; use a git
+checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
+also works.)
 
 ## 5. Building
 
@@ -394,6 +464,8 @@ pinned baseline provides - nothing else is used.
 | ACPI S3 wake vector | `bx_s3_wake_vector`, ports `0x4FA..0x4FD` | S3 arms |
 | OVMF S3 enablement | fw_cfg `etc/system-states` | OVMF S3 arms |
 | VMX VMCS tracing | `BX_ERROR` in `VMXReadRevisionID` | VMX diagnostics |
+| USB backing-image swap | `usbswap <port> <path>` debugger command | `hw/bochs/probe_usbswap.py` (the `bootmenu-gpt` swap arms) |
+| host-side debugger break | `BX_DBG_BREAK=<path>`, one appended byte = one break | `hw/bochs/probe_usbswap.py` |
 
 **Nothing the harness uses is missing from the patch series.** The one thing
 that is *not* a patch is the build configuration (`config.h`), and both
@@ -432,19 +504,24 @@ build inputs on both platforms:
 * **Windows / VS2019 14.29, x64 Release** (the shipping harness build):
   `obj-release\bochs.exe`, 2,462,208 bytes for baseline + this series.  The
   executable embeds a build timestamp, so its SHA256 changes between builds;
-  the build is reproducible in function, not byte-for-byte.
+  the build is reproducible in function, not byte-for-byte.  With patch 6 the
+  same MSVC build is 2,625,536 bytes (the USB layer now carries the swap
+  command and the device-side medium replacement).
 * **Linux / configure && make** (CI `rig.yml`): `bochs/bochs`, **14,710,920
-  bytes** in run 47966385377, SHA256
+  bytes** in run 47966385377 (five-patch series), SHA256
   `01c2c727fe287581bc6678003f5ede98c45da60afec1078b10840d76e583aeec`.  The
   executable embeds a build stamp, so the hash differs between builds (the
   preceding run's binary, same size and feature set, was
   `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
-  size and the feature set are the reproducible part.  The cold
-  configure+make took **39 s** on that runner, and the five USB controller
-  objects (`usb_uhci`, `usb_ohci`, `usb_ehci`, `uhci_core`, `ohci_core`)
-  compile in **4.4 s** of it (run 47965856322).  The run's startup check
-  printed `USB support: UHCI OHCI EHCI`, and `dbg-channel-smoke.py` connected
-  to `/tmp/bochsdbg`, ran a command, disconnected, reconnected and saw the same
+  size and the feature set are the reproducible part.  The series has since
+  grown to six patches; the current binary's size is recorded by the
+  `rig.yml` run that builds it (the `bochs` job prints the cold-build
+  seconds).  The cold configure+make took **39 s** on that runner, and the
+  five USB controller objects (`usb_uhci`, `usb_ohci`, `usb_ehci`,
+  `uhci_core`, `ohci_core`) compile in **4.4 s** of it (run 47965856322).  The
+  run's startup check printed `USB support: UHCI OHCI EHCI`, and
+  `dbg-channel-smoke.py` connected to `/tmp/bochsdbg`, ran a command,
+  disconnected, reconnected and saw the same
   `<bochs:0> ` framing as the Windows pipe.
 
 

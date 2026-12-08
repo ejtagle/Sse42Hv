@@ -151,14 +151,46 @@ media strategies below is available:
 * **media visible at power-on**: what every measured arm does (the stick as the
   boot disk, a second disk or a USB disk with the payload).  This is the
   supported case;
-* **second stick plugged in after the menu appears**: *not implemented and not
-  measured.*  Nothing in this project re-enumerates USB, and no probe attaches a
-  medium after its boot has started (`hw/install/probe_gptboot.py`).
+* **second stick plugged in after the menu appears**: *not implemented*.  A
+  device the firmware's USB stack never bound cannot appear in the handle
+  database because a key was pressed, and nothing in this project
+  re-enumerates USB.  The one case that used to be unmeasured - the device
+  stays enumerated and only its **backing contents** change, which is what
+  "unplug the hypervisor stick, plug the installer into the same port" would
+  look like if the firmware kept the port alive - was measured on 2026-12-08
+  with the harness's new `usbswap` debugger command (`hw/bochs/README.md`
+  section 3, patch 0006; `hw/bochs/probe_usbswap.py`).  The menu was booted as
+  an OHCI USB disk, its backing file was replaced while the guest was stopped,
+  and `R` was pressed:
+
+  * the volume line **did** change to the new image's FAT label and size -
+    `VolumeInfo()` reads sector 0 straight off the block device, so the rescan
+    really does re-read the medium;
+  * the **entry list did not**.  In the forward direction `\shellx64.efi`,
+    present only on the swapped-in installer-shaped image, never appeared; in
+    the reverse direction the menu kept listing `\shellx64.efi` after it had
+    been swapped for an image that does not contain it, now labelled with the
+    new volume.
+
+  The firmware's mounted FAT volume (DuetPkg's `EnhancedFatDxe`) keeps the
+  root directory it read when the volume was mounted; `OpenVolume()` reuses
+  that volume.  So a backing-file swap is **not** equivalent to media attached
+  at power-on: the installer's files would not be offered, and a stale entry
+  could even be selected.  That is the measured reason the guidance below is
+  the reliable one, not a guess.
 
 **Practical rule: attach both media at power-on** - the hypervisor stick and
 the OS installer, on two ports or through a hub - then select the installer
-from the menu.  Do not rely on hot-plug: a medium the firmware did not
-enumerate before the menu started will not appear because a key was pressed.
+from the menu.  Do not rely on hot-plug, and do not rely on swapping the
+stick's contents and pressing `R`: a medium the firmware did not enumerate and
+mount before the menu started will not appear because a key was pressed.
+
+> A backing-file swap is not a **device** hot-plug.  The emulator command
+> changes the file behind an already-enumerated device; it does not disconnect
+> and reconnect a device, and it does not make the firmware re-run
+> `ConnectController`/`OpenVolume`.  The board-side enumeration question stays
+> separate and is still unanswered; this measurement only removes the "maybe
+> the rescan re-reads the file system" hypothesis.
 
 Two more facts about the menu that decide what happens when you are not looking:
 

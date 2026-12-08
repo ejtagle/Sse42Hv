@@ -6,7 +6,7 @@
 # the 32-bit BaseTools GenFfs.exe built by VS2022 crashes with 0xC0000005
 # while generating the firmware.  On ubuntu-latest:
 #   * Bochs builds from the upstream baseline with `configure && make` and the
-#     five harness patches;
+#     six harness patches;
 #   * EDK II's native GCC toolchain builds OVMF, so GenFfs is a 64-bit host
 #     tool and the whole VS2022/32-bit failure class disappears;
 #   * the boot is headless `bochs -q`.
@@ -14,7 +14,7 @@
 # binaries.  verify.yml stays on Linux.
 #
 # What this workflow proves:
-#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the five harness
+#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the six harness
 #     patches (verify.yml only proves the patches apply; this proves they
 #     compile and that the emulator runs).
 #   * The emulator has the UHCI, OHCI and EHCI USB controller models compiled
@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the five patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the six patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 5 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 6 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -137,13 +137,13 @@ jobs:
           git -C bochs-src checkout -q FETCH_HEAD
           test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
 
-      - name: Verify and apply the five harness patches
+      - name: Verify and apply the six harness patches
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 5 || { echo "expected 5 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 6 || { echo "expected 6 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 5 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 6 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -1677,6 +1677,78 @@ jobs:
             --out rig/gpt/stick-repair.img --no-blob-check
           sha256sum rig/gpt/*.img rig/bootusb/gpt-autotest*/Sse42HvBootMenu.efi
 
+      # ------------------------------------------------------------------
+      # Arm 10+11: the boot menu's rescan after a USB backing-file swap.
+      #
+      # The menu's R/Esc rescan re-runs OpenVolumes() but does no
+      # ConnectController and no USB re-enumeration, so the documented
+      # guidance is "attach both media at power-on".  The open question was
+      # whether swapping an ALREADY ENUMERATED device's BACKING FILE is
+      # enough - the device stays present, only its contents change.  Patch
+      # 0006 adds the `usbswap` debugger command so a probe can make exactly
+      # that swap with the guest stopped, press r, and read the menu's own
+      # marker stream.
+      #
+      # The measured answer (2026-12-08, local Windows Bochs; the hosted arm
+      # runs from this commit): the
+      # rescan re-reads the BLOCK device (the volume label changes to the new
+      # image's) but the firmware's mounted FAT volume still serves the OLD
+      # file list.  A backing-file swap is therefore NOT equivalent to media
+      # attached at power-on, and the "attach both at power-on" guidance is
+      # not pessimistic.  These arms assert that measured behaviour in both
+      # directions; if the firmware ever starts re-reading the FAT volume the
+      # verdict becomes `new-content` and the arm goes red with the evidence
+      # instead of silently changing.
+      # ------------------------------------------------------------------
+      - name: Build the two USB backing-file images (same geometry, different file set)
+        run: |
+          set -euo pipefail
+          DRIVER=rig/bootusb/release-efi/Sse42HvDxe_prod.efi
+          MENU=rig/bootusb/bootusb/Sse42HvBootMenu.efi
+          PAYLOAD=rig/bootusb/bootusb/Sse42HvProbePayload.efi
+          mkdir -p rig/swap
+          # The "hypervisor stick": the shipped image shape, whose only EFI
+          # file is the menu itself (the menu skips that as self, entries=0).
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" --bootmenu "$MENU" \
+            --label SSE42HV --out rig/swap/stick-empty.img --json rig/swap/stick-empty.json
+          # The "installer/payload stick": one extra root candidate
+          # (\shellx64.efi), which the menu lists as entry 1.
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" --bootmenu "$MENU" \
+            --label INSTALL --extra "\shellx64.efi=$PAYLOAD" \
+            --out rig/swap/stick-payload.img --json rig/swap/stick-payload.json
+          # Same geometry is part of the experiment: the USB disk's size must
+          # not change under the guest, only its contents.
+          test "$(stat -c %s rig/swap/stick-empty.img)" = "$(stat -c %s rig/swap/stick-payload.img)"
+          python3 hw/release/verify_bootusb.py rig/swap/stick-payload.img \
+            --layout rig/swap/stick-payload.json --expect-extra shellx64.efi > /dev/null
+          sha256sum rig/swap/*.img
+
+      - name: Arm 10+11 - rescan after a USB backing-file swap (both directions)
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          # Direction 1: empty stick -> installer stick.  If the rescan saw the
+          # new file system, entry 1 (\shellx64.efi) would appear.
+          python3 hw/bochs/probe_usbswap.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image-a rig/swap/stick-empty.img --label-a SSE42HV \
+            --image-b rig/swap/stick-payload.img --label-b INSTALL \
+            --new-entry '\shellx64.efi' --expect label-only \
+            --out-dir rig/swap --tag swap-forward --seconds 300 --boot-deadline 200
+          # Direction 2: installer stick -> empty stick.  If the rescan saw the
+          # new file system, the old \shellx64.efi entry would disappear; the
+          # measured result is that it stays, now labelled with the new volume.
+          python3 hw/bochs/probe_usbswap.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image-a rig/swap/stick-payload.img --label-a INSTALL \
+            --image-b rig/swap/stick-empty.img --label-b SSE42HV \
+            --old-entry '\shellx64.efi' --expect label-only \
+            --out-dir rig/swap --tag swap-reverse --seconds 300 --boot-deadline 200
+
       - name: Arm 1+2 - a GPT disk with an ESP boots with no stick (ATA and USB)
         run: |
           set -euo pipefail
@@ -1839,6 +1911,11 @@ jobs:
               echo "::notice title=GPT $tag::$(tr -d '\n' < rig/gpt/RESULT_$tag.json | cut -c1-1600)"
             fi
           done
+          for tag in swap-forward swap-reverse; do
+            if [ -f "rig/swap/RESULT_$tag.json" ]; then
+              echo "::notice title=USB SWAP $tag::$(tr -d '\n' < rig/swap/RESULT_$tag.json | cut -c1-1600)"
+            fi
+          done
           for tag in install installed-boot repair-align repair-patched uninstall fat16; do
             if [ -f "rig/gpt/com1_$tag.out" ]; then
               echo "::notice title=GPT $tag log::$(grep -a 'SSE42HV-INSTALL:' rig/gpt/com1_$tag.out | tail -4 | tr '\n' ' ' | cut -c1-1600)"
@@ -1850,6 +1927,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bootmenu-gpt-output
-          path: rig/gpt/
+          path: |
+            rig/gpt/
+            rig/swap/
           if-no-files-found: warn
           retention-days: 14
