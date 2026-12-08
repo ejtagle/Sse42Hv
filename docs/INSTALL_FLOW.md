@@ -159,7 +159,7 @@ media strategies below is available:
   "unplug the hypervisor stick, plug the installer into the same port" would
   look like if the firmware kept the port alive - was measured on 2026-12-08
   with the harness's new `usbswap` debugger command (`hw/bochs/README.md`
-  section 3, patch 0006; `hw/bochs/probe_usbswap.py`).  The menu was booted as
+  section 3, patch 0007; `hw/bochs/probe_usbswap.py`).  The menu was booted as
   an OHCI USB disk, its backing file was replaced while the guest was stopped,
   and `R` was pressed:
 

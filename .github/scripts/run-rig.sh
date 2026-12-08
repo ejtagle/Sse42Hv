@@ -8,7 +8,8 @@
 #
 # Usage:
 #   .github/scripts/run-rig.sh --cpu 2 --mode linux --guest rig/guest/guest-s3.bin \
-#       --marker "GUEST: DONE" [--timeout 900] [--ips 400000000]
+#       --marker "GUEST: DONE" [--timeout 900] [--ips 400000000] \
+#       [--cpu-model core2_duo_merom_t7700]
 #
 # --mode launcher means "no BX_LOADFILE": the embedded CiLauncher runs its own
 # CPUID workload and halts.  Any other value exports BX_LOADFILE=<guest>, which
@@ -24,6 +25,10 @@ MARKER=""
 TIMEOUT=600
 IPS=400000000
 MEGS=1024
+# The board-target model every arm has always used.  The Merom arm overrides it
+# with core2_duo_merom_t7700 (hw/bochs/README.md, "CPU models") so the same
+# driver runs on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE.
+CPU_MODEL="core2_penryn_t9600"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -34,6 +39,7 @@ while [ "$#" -gt 0 ]; do
         --timeout) TIMEOUT="$2"; shift 2 ;;
         --ips) IPS="$2"; shift 2 ;;
         --megs) MEGS="$2"; shift 2 ;;
+        --cpu-model) CPU_MODEL="$2"; shift 2 ;;
         *) echo "run-rig: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -55,7 +61,7 @@ cat > "$ROOT/bochsrc.txt" <<EOF
 megs: $MEGS
 romimage: file="$ROOT/ovmf/OVMF.fd", address=0xffc00000
 vgaromimage: file="$ROOT/bochs/VGABIOS-lgpl-latest.bin"
-cpu: count=$CPU, model=core2_penryn_t9600, ips=$IPS
+cpu: count=$CPU, model=$CPU_MODEL, ips=$IPS
 display_library: nogui
 vga: extension=vbe
 fw_cfg: enabled=1
@@ -70,7 +76,7 @@ EOF
 
 rm -f "$ROOT/com1.out" "$ROOT/com2.out" "$ROOT/bochs.log" "$ROOT/run-status.txt"
 
-echo "run-rig: mode=$MODE cpu=$CPU marker=[$MARKER] guest=[${GUEST:--}]"
+echo "run-rig: mode=$MODE cpu=$CPU model=$CPU_MODEL marker=[$MARKER] guest=[${GUEST:--}]"
 # BX_VGA_DUMP (patch 0003) writes the 80x25 text screen whenever it changes.
 # The Linux arms capture it as a second console: if the kernel's earlycon or
 # ttyS0 console never comes up, the VGA text screen still says where the boot

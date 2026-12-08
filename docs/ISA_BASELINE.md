@@ -23,11 +23,19 @@ BMI2, and the stack was exhausted.  One instruction is enough.
 `README.md` §6 defines the CPU gate (`CpuGate.h`, `ShouldRunHere()`):
 
 * **Wolfdale/Penryn, 45 nm Core 2** (family 6, model `0x17`; the repository
-  also names model `0x16`) - the target board.  The only model any rig
-  executes is Bochs `core2_penryn_t9600` (family 6, model `0x17`, stepping
-  `0xA`), with SSE4.1 and without SSE4.2/POPCNT/XSAVE (`README.md` §6).
+  also names model `0x16`) - the target board.  The board-target arms execute
+  Bochs `core2_penryn_t9600` (family 6, model `0x17`, stepping `0xA`), with
+  SSE4.1 in hardware and no SSE4.2/POPCNT.  (Real Wolfdale has no XSAVE; the
+  Bochs model enables it, but the driver keeps the guest's real
+  `CR4.OSXSAVE` clear, so the guest's XSAVE path is emulated there too.)
+  **On Penryn the SSE4.1 emulator is bypassed; the Penryn arm does not test
+  it.**  These arms do not exercise the SSE4.1 emulator; the `boot-merom` arm
+  is the one that does.
 * **Merom/Conroe/Kentsfield, 65 nm Core 2** (family 6, model `0x0F`) - admitted;
-  the driver emulates the whole SSE4.1 set for these parts.
+  the driver emulates the whole SSE4.1 set for these parts.  The
+  `boot-merom` arm runs Bochs `core2_duo_merom_t7700` (a model this repository
+  adds; see `hw/bochs/README.md` §3.7), which has no SSE4.1, no SSE4.2, no
+  POPCNT and no XSAVE, so every one of those features is emulated.
 * **NetBurst** (family `0xF`, model <= 6: Prescott-2M, Cedar Mill, Presler,
   Pentium D 9xx) - admitted and capability-gated, never run on hardware.
 
@@ -36,6 +44,19 @@ for the DXE driver is not "Wolfdale" but the **intersection** of the three:
 64-bit mode + SSE2 + VT-x, with no SSSE3/SSE4.1/SSE4.2 dependency.  The
 guest-visible CPUID can be richer than that, because the guest's unsupported
 instructions are emulated.
+
+**The 65 nm claim is now tested, in the emulator.**  `rig.yml`'s `boot-merom`
+job boots the same launcher firmware and the same shipped boot-menu image on
+the Merom model.  Measured 2026-12-08: the KAT battery reports its full total
+with `0 failed`, the guest self-test reports `15 passed, 0 failed`, the guest
+CPUID overlay reads back identically to the Penryn run
+(`ecx=0x84B8639D` with SSE4.1/SSE4.2/POPCNT/XSAVE set), and the
+`ExitBootServices` exit summary records four more exception exits than Penryn
+(`r0=11` vs `7`) - the SSE4.1 instructions that Penryn executed natively and
+Merom had to emulate.  This is the end-to-end proof of the ISA baseline for
+the **root code** as well: the firmware, the driver and the boot menu all ran
+on a CPU with none of those instructions.  It is still emulated hardware, not
+the board.
 
 ## 2. Feature table for the Wolfdale target (and the driver floor)
 
@@ -327,9 +348,11 @@ exits 1 and prints all 13 guest probes, e.g.
 * The Linux guest kernel is checked only in the two functions that execute
   before the first console (`build-kernel.sh`); its CPUID-dispatched crypto
   and RAID code legitimately carries BMI2/AVX and is not flagged.
-* The audit is static (plus the KAT under Bochs).  It says nothing about
-  whether the board executes these binaries successfully - that remains
-  unverified (README.md section 8, "Not verified").
+* The audit is static (plus the KAT under Bochs).  The `boot-merom` arm now
+  executes the same root code end to end on a CPU with no SSE4.1/SSE4.2/POPCNT/
+  XSAVE, which is the dynamic proof the static audit could not give.  Neither
+  says whether the **board** executes these binaries successfully - that
+  remains unverified (README.md section 8, "Not verified").
 * The assembled `Sse42Hv_BootUSB.img` is checked through its parts, not by
   disassembling the image.
 

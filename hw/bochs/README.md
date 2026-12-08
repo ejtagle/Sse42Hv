@@ -9,6 +9,12 @@ edits were not**. This directory now carries them as a patch series against a
 pinned upstream baseline, so the emulator can be rebuilt from the repository
 alone.
 
+The series also adds **`core2_duo_merom_t7700`**, a 65 nm Core 2 CPU model that
+has no SSE4.1, no SSE4.2, no POPCNT and no XSAVE.  Bochs 3.1 ships only the
+Penryn model, which has SSE4.1 in hardware; without a model that lacks it, the
+SSE4.1 emulator is never reached by a guest on any rig.  Section 3.7 is the
+model table and the evidence; the model is patch 0006.
+
 ---
 
 ## 1. Upstream baseline
@@ -29,6 +35,18 @@ differences and both are pure CRLF-vs-LF rewrites** (no semantic change):
 `build/win32/nsis/bochs.nsi.in` and `patches/bochs-bios-win32.diff` are stored
 with CRLF in the supplied archive and with LF in git.
 
+### CPU models in the upstream baseline
+
+Bochs 3.1.devel's CPU database (`cpu/cpudb/`) has exactly one Core 2 model,
+`core2_penryn_t9600`.  There is no Merom/Conroe/Kentsfield model in this
+release, and there is none in the 2.5.1, 2.6.11, 2.7 or 2.8 releases either
+(their `cpudb` directories were checked).  In particular
+**`core2_duo_merom_t7700` is not an upstream Bochs model**; the name is used by
+this repository for the model patch 0006 adds, chosen to match the CPU class
+`docs/ISA_BASELINE.md` admits (65 nm Core 2, family 6, model `0x0F`).  Patch
+0006 registers it in the same `cpudb` list as every other model, so
+`cpu: model=core2_duo_merom_t7700` is a normal Bochs model selection.
+
 ### Obtaining the baseline
 
 ```sh
@@ -47,8 +65,8 @@ the same patched tree**, which is why they look identical to each other:
 
 | tree | files | relation to baseline |
 |---|---|---|
-| `work\duet\bochs_usb` | 1271 | baseline + the 10 patched files + `config.h` (USB build) + `vs2019\` + generated `bxversion.h`/`bxversion.rc` + `build\win32\config.h` |
-| `edkenv\Bochs\bochs` | 1271 | **identical to the above except `config.h`** (this one has USB disabled) |
+| `work\duet\bochs_usb` | 1274 | baseline + the 14 patched files + the 3 added model files + `config.h` (USB build) + `vs2019\` + generated `bxversion.h`/`bxversion.rc` + `build\win32\config.h` |
+| `edkenv\Bochs\bochs` | 1274 | **identical to the above except `config.h`** (this one has USB disabled) |
 
 `Bochs/bochs-testing` and `Bochs/bochs-performance` are untouched upstream
 directories (0 differences).
@@ -57,11 +75,19 @@ directories (0 differences).
 
 ## 2. What was actually modified
 
-Full recursive diff of `work\duet\bochs_usb` against the baseline:
+Full recursive diff of the patched tree against the baseline:
 
 ```
-10 files changed, 913 insertions(+), 4 deletions(-)
+24 files changed, 1986 insertions(+), 7 deletions(-)
 ```
+
+That is 21 existing files plus 3 new ones.  The first five patches account for
+10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
+normalisation described below); patch 0006 (the Merom model) accounts for
+7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
+for the remaining 7 files and 419 insertions (it edits ten files, but three of
+them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
+already in the table above).
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -80,13 +106,31 @@ Two more files, `cpu/cpu.cc` and `cpu/exception.cc`, show a modified mtime in
 the working tree but are **byte-identical to the baseline** once CRLF is
 normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
-series is normalised to LF and without BOM, which is why it is 913/4 rather
-than 916/7.
+series is normalised to LF and without BOM.  The per-file counts in the first
+table are from the original working-tree diff; the patch series' own git stat
+for all seven patches is the 1986/7 above.
 
-That table is the historical five-patch build. Patch 6 (2026-12-08) extends the
-series to **17 files, 1469 insertions, 7 deletions**: two new USB-layer headers
-and five existing USB files, plus hunks in `bx_debug/dbg_main.cc`,
-`bx_debug/debug.h` and `iodev/keyboard.cc`. The full-series numbers are the
+Patch 0006, the Merom model, adds or edits:
+
+| file | +/- | what it carries |
+|---|---|---|
+| `cpu/cpudb/intel/core2_duo_merom_t7700.cc` | +382 | the CPUID tables and the feature set of a 65 nm Core 2 Duo T7700 (family 6, model `0x0F`): no SSE4.1, SSE4.2, POPCNT or XSAVE |
+| `cpu/cpudb/intel/core2_duo_merom_t7700.h` | +57 | the model class and its factory |
+| `cpu/cpudb/intel/core2_duo_merom_t7700.txt` | +62 | provenance: the real T7700 CPUID/feature data and what differs from the Penryn dump |
+| `cpudb.h` | +1 | `bx_define_cpudb(core2_duo_merom_t7700)` |
+| `cpu/cpudb/Makefile.in` | +11 | the POSIX object and its dependency list |
+| `build/win32/vs2019-workspace/vs2019/cpudb.vcxproj` | +2 | the MSVC compile/include entries |
+| `build/win32/vs2019-workspace/vs2019-plugins/cpudb.vcxproj` | +2 | the same for the plugins workspace |
+
+`hw\bochs\vs2019\cpudb.vcxproj` (the project copy the MSVC build recipe uses)
+carries the same two entries and is updated in the repository, not by the
+patch.
+
+Patch 0007, the USB swap, adds **7 files and 419 insertions** to the series: two
+new USB-layer headers (`usb_common.h` is new, `usb_msd.h` is extended) and five
+existing USB files, plus hunks in `bx_debug/dbg_main.cc`, `bx_debug/debug.h` and
+`iodev/keyboard.cc`.  Those last three are already in the first table, which is
+why ten edited files add seven names.  The full-series numbers above are the
 ones the committed `series` produces from the pinned baseline.
 
 ---
@@ -103,11 +147,15 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 3 | `0003-remote-control-vga-keyboard.patch` | `iodev/keyboard.cc`, `iodev/keyboard.h` | VGA/console inspection, key injection, memory dump, loadfile, log ring |
 | 4 | `0004-fw_cfg-ovmf-s3-system-states.patch` | `iodev/fw_cfg.cc` | declares S3 support to OVMF |
 | 5 | `0005-vmx-vmcs-instrumentation.patch` | `cpu/vmx.cc` | VMCS-access read instrumentation |
-| 6 | `0006-usb-backing-image-swap.patch` | `iodev/usb/usb_common.{cc,h}`, `iodev/usb/usb_msd.{cc,h}`, `iodev/usb/usb_{ohci,uhci,ehci}.cc`, `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` | the `usbswap` debugger command and the `BX_DBG_BREAK` file trigger it is driven with |
+| 6 | `0006-core2-duo-merom-t7700-model.patch` | `cpu/cpudb/intel/core2_duo_merom_t7700.{cc,h,txt}` (new), `cpudb.h`, `cpu/cpudb/Makefile.in`, both `vs2019*` CPUDB projects | a 65 nm Core 2 model with no SSE4.1/SSE4.2/POPCNT/XSAVE, for the Merom arm |
+| 7 | `0007-usb-backing-image-swap.patch` | `iodev/usb/usb_common.{cc,h}`, `iodev/usb/usb_msd.{cc,h}`, `iodev/usb/usb_{ohci,uhci,ehci}.cc`, `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` | the `usbswap` debugger command and the `BX_DBG_BREAK` file trigger it is driven with |
 
-Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order matters;
-patches 1 and 4/5 are independent of the others. Patch 6 is independent of all
-of them (it only adds code), but it is last in the series.
+Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
+matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
+(the Merom model) and patch 0007 (the USB backing-image swap) are
+independent of each other too - they touch disjoint files - so their
+relative order is a naming decision, not a dependency.  The model is
+0006 because a CPU definition is the smaller, more reusable half.
 
 ### 0001 - remote debugger console over a named pipe or Unix socket
 
@@ -243,7 +291,46 @@ investigation: it distinguishes a genuinely different VMCS mapping from a
 VMCS-access-path difference. It is noisy by design and only matters for runs
 that read the VMX diagnostics (the `vmxdiag` build logs).
 
-### 0006 - `usbswap`: swap a USB disk's backing image at runtime
+### 0006 - a 65 nm Core 2 model the emulator can be exercised on
+
+**Why it exists.**  The board-target model, `core2_penryn_t9600`, has SSE4.1
+in hardware.  Every Penryn arm therefore executes SSE4.1 instructions
+natively: `#UD` never fires for them, the VM-exit handler is never entered for
+them, and the SSE4.1 emulator is not part of the run at all.  The project's
+`docs/ISA_BASELINE.md` admits 65 nm Core 2 precisely because those parts do
+**not** have SSE4.1, and the driver is supposed to emulate it there.  Before
+this patch no Bochs model could express that CPU.
+
+**What upstream has.**  Nothing usable: `cpu/cpudb/intel/` has one Core 2
+model (Penryn), and 2.5.1/2.6.11/2.7/2.8 have the same set.  The older
+alternatives cannot replace it: `core_duo_t2400_yonah` and `atom_n270` are
+32-bit only, `p4_prescott_celeron_336` has no VT-x, and the Nehalem/Sandy
+Bridge models all have SSE4.1 and SSE4.2 (Sandy Bridge has XSAVE too).  The
+model is therefore part of the harness patch series, not a stock choice.
+
+**What it models.**  A Core 2 Duo T7700 (Merom, 65 nm, CPUID `6.F.B`):
+64-bit, VT-x, SSE3, SSSE3, CMPXCHG16B, MONITOR/MWAIT; **no SSE4.1, no SSE4.2,
+no POPCNT, no MOVBE, no XSAVE, no RDRAND, no AES/PCLMULQDQ**.  CPUID.0 tops
+out at `0x0A` (there is no leaf `0x0D`), CPUID.1:ECX is `0x0000E3BD` (the real
+CPU reports `0xE3FD`; the only difference is SMX/TXT, which Bochs does not
+model - omitting it can only make the model more conservative), and the L2 is
+4 MiB, 16-way.  The provenance and every derived field are in
+`cpu/cpudb/intel/core2_duo_merom_t7700.txt`.
+
+**How it is registered.**  Like every other model: the class derives from
+`bx_cpuid_t`, `cpudb.h` lists it, `cpu/cpudb/Makefile.in` compiles it into
+`libcpudb.a`, and both MSVC CPUDB projects list the two new files.  The
+`model=` parser then accepts
+`cpu: model=core2_duo_merom_t7700` with no other change.
+
+**What it is not.**  It is a reconstruction from a real T7700 CPUID dump plus
+the Core 2 values the Penryn model already carries, not a dump from Bochs and
+not silicon.  Its APIC/cache/performance leaves are sufficient to boot and to
+size caches; they are not a cycle-accurate T7700.  See section 3.7 for what the
+arm proves and what it does not.
+
+
+### 0007 - `usbswap`: swap a USB disk's backing image at runtime
 
 The harness could change what a USB disk *is* only at power-on: the bochsrc
 naming `portN=disk, optionsN="path:..."` is read once, and the boot manager's
@@ -252,7 +339,7 @@ in the rig could ask the open question in `docs/INSTALL_FLOW.md` section 2:
 *if an already-enumerated device's backing file is replaced, does the menu's
 rescan see the new contents?*
 
-Patch 6 adds a remote-debugger command for exactly that:
+Patch 7 adds a remote-debugger command for exactly that:
 
 ```
 usbswap <port> <host path>
@@ -283,12 +370,13 @@ usbswap <port> <host path>
   host-side control.
 
 The command alone is not enough: the guest only reads debugger commands while
-the debugger owns the CPU, so a host needs a portable way to stop it. Patch 6
+the debugger owns the CPU, so a host needs a portable way to stop it. Patch 7
 also adds **`BX_DBG_BREAK=<path>`**: one byte appended to that file requests
 one break, the same file-tailing model as `BX_KEYINJECT`, with no SIGINT and
 no console. It is inert when the variable is unset.
 
-**Measured answer** (2026-12-08, Windows host and the `bootmenu-gpt` arm):
+**Measured answer** (2026-12-08, Windows host, and hosted `rig` run
+**47980022017** - `bootmenu-gpt` green with both swap arms):
 the rescan **does** re-read the block device - the menu's volume line changes
 to the new image's FAT label - but the firmware's mounted FAT volume still
 serves the **old** file list. In the reverse direction the menu keeps listing
@@ -303,6 +391,65 @@ probe; `docs/CI.md` ("Rescan vs backing-file swap") and
 > about the shipped product becoming hot-plug capable, and a backing-file swap
 > is not a device hot-plug: real re-enumeration needs a USB disconnect/connect
 > plus `ConnectController`, which the firmware still does not do.
+
+### 3.7 - CPU models, and what each one provides
+
+`cpu: model=` selects one of these.  "Native" means the instruction executes
+on the emulated CPU; "-" means the CPUID bit is clear and the instruction
+raises `#UD`, so the driver's emulator has to handle it.  A model is only
+usable for this 64-bit VT-x driver if it has both long mode and VT-x.
+
+| Bochs model | CPUID | 64-bit | VT-x | SSE4.1 | SSE4.2 | POPCNT | XSAVE | What the model exercises |
+|---|---|---|---|---|---|---|---|---|
+| `core2_penryn_t9600` (stock, the board target) | 6/0x17/0xA | yes | yes | **native** | - | - | **native** (Bochs enables it; real Penryn has none) | SSE4.2/POPCNT emulated. **SSE4.1 is bypassed.** The guest still traps XSAVE because the driver keeps the real `CR4.OSXSAVE` clear |
+| `core2_duo_merom_t7700` (patch 0006) | 6/0x0F/0xB | yes | yes | - | - | - | - | **all four emulated**: SSE4.1, SSE4.2, POPCNT and XSAVE |
+| `core_duo_t2400_yonah` | 6/0x0E/0xC | **no** | yes | - | - | - | - | unusable: 32-bit only |
+| `atom_n270` | 6/0x1C/0x2 | **no** | **no** | - | - | - | - | unusable: 32-bit, and the CPU gate refuses (no VT-x) |
+| `p4_prescott_celeron_336` | 0xF/0x4/0x1 | yes | **no** | - | - | - | - | unusable for the driver: the CPU gate refuses (no VT-x) |
+| `corei5_lynnfield_750` | 6/0x1E/0x5 | yes | yes | native | native | native | - | XSAVE emulated; SSE4.1/4.2/POPCNT bypassed |
+| `corei5_arrandale_m520` | 6/0x25/0x2 | yes | yes | native | native | native | - | same, plus AES/PCLMULQDQ native |
+| `corei7_sandy_bridge_2600K` | 6/0x2A/0x7 | yes | yes | native | native | native | native | nothing this driver emulates is exercised (AVX is native but never advertised to the guest) |
+| `corei7_haswell_4770` | 6/0x3C/0x3 | yes | yes | native | native | native | native | same; AVX2/MOVBE/RDRAND also native, all hidden from the guest |
+
+The table is the answer to "which model should an arm use": only Merom has
+none of the four features the driver emulates.  Nehalem/Westmere test only
+XSAVE; Penryn tests everything except SSE4.1; Sandy Bridge and later test no
+emulated instruction at all.
+
+> **On Penryn the SSE4.1 emulator is bypassed; the Penryn arm does not test
+> it.**  A green `boot`/`bootmenu-*` run on `core2_penryn_t9600` proves the
+> guest's SSE4.1 instructions worked, not that our SSE4.1 code did anything.
+> The `boot-merom` job is the arm that executes the `#UD` -> emulate -> resume
+> path for SSE4.1.
+
+**The XSAVE caveat.**  The stock `core2_penryn_t9600` model enables
+`BX_ISA_XSAVE` and reports CPUID.1:ECX[26], unlike a real Penryn.  That does
+not bypass the driver's XSAVE emulator: the VMCS marks `CR4.OSXSAVE` host-owned
+because the driver was written for a host without XSAVE, so the guest's write
+lands in the read shadow and the real `CR4.OSXSAVE` stays 0.  The guest's
+XSAVE-family instructions therefore `#UD` and are emulated on both models.
+What the Penryn model does bypass is SSE4.1, whose instructions are gated by
+CPUID.1:ECX[19] alone and execute natively when it is set.
+
+**The Merom arm's evidence (local, 2026-12-08).**  The OVMF launcher firmware
+booted on `core2_duo_merom_t7700` with `[KAT] === Summary: 173 passed, 0
+failed ===` (the 173 is the firmware built before the last KAT addition; the
+CI firmware reports its own total and asserts it against the source floor),
+`=== GUEST SELF-TEST PASSED: 15 passed, 0 failed ===`, and the guest CPUID
+overlay read back `ecx=0x84B8639D` with SSE4.1/SSE4.2/POPCNT/XSAVE set - the
+same value the Penryn run produced.  The measurable difference is the trap
+path: the `ExitBootServices` exit summary recorded **11 exception exits on
+Merom vs 7 on Penryn**, the four extra being the SSE4.1 groups in the guest
+self-test that Penryn executed natively.  The shipped boot-menu image also
+booted on the same model and reached `SSE42HV-BOOTMENU: begin`, `driver ACTIVE
+- KAT passed`, `entries=0`, `no bootable media - halting`.
+
+**What it does not prove.**  Bochs is not silicon: the model is a
+reconstruction, the board has never run the driver, and a Bochs-only result
+cannot validate the target's microarchitecture.  The model also omits SMX/TXT
+(not modelled by Bochs) and does not claim to reproduce a T7700's performance
+counters.  The Penryn arm remains the board-target arm; Merom is the
+emulator-coverage arm.
 
 ---
 
@@ -476,10 +623,13 @@ variants are now committed.
 * `-debugger` command line, `bx_debug` command set (`r`, `c`, `sreg`, `u /`,
   `xp /`, `pb`, `watch`, `trace`, `dump`) - driven over the patched pipe.
 * `bochsrc` options: `megs`, `romimage` (OVMF `OVMF-pure-efi.fd` at
-  `0xffe00000`), `vgaromimage`, `cpu: count=..., ips=...`, `display_library:
-  nogui`, `vga: extension=vbe`, `ata0-master` flat disk, `boot: disk`,
-  `com1: mode=file`, `log:`, `panic: action=report`, `error: action=report`,
-  `clock: sync=none`.
+  `0xffe00000`), `vgaromimage`, `cpu: count=..., model=..., ips=...`,
+  `display_library: nogui`, `vga: extension=vbe`, `ata0-master` flat disk,
+  `boot: disk`, `com1: mode=file`, `log:`, `panic: action=report`,
+  `error: action=report`, `clock: sync=none`.
+* `cpu: model=` selection.  The stock `core2_penryn_t9600` is the board-target
+  model; patch 0006 adds `core2_duo_merom_t7700`.  Section 3.7 tabulates what
+  each model provides and which features it leaves to the emulator.
 * `usb_uhci` / `usb_ohci` / `usb_ehci` device models (the `disk` class
   supports `portN=disk, optionsN="path:..., proto:bbb"`) and the CL-GD54xx VGA
   model - compiled in by `config.h` on MSVC and by the configure line above on
@@ -492,11 +642,18 @@ variants are now committed.
 * committed binary: `bochs-3.1-usb-uhci-ehci-ohci.exe`, 2,621,440 bytes,
   SHA256 `2F03B8D8C2885265C36FAC9967972CB4986B09E8E75029DC42C79662C41E5321`
   - identical to `work\duet\bochs_usb\obj-release\bochs.exe`, i.e. the file the
-  USB rig actually runs.
+  USB rig actually runs.  **That binary predates patches 0006 and 0007 and
+  therefore has neither the `core2_duo_merom_t7700` model nor the `usbswap`
+  command**; the Merom and swap arms use the source-built binary from CI
+  (`rig.yml`'s `bochs` job), never this committed file.  A local MSVC x64
+  Release build of baseline + all seven patches is 2,628,096 bytes and accepts
+  both additions; it is not committed because the executable embeds a
+  timestamp and because the CI build is the authoritative one.
 * the non-USB rig binary `edkenv\Bochs\bochs\obj-release\bochs.exe` is
   2,457,600 bytes, SHA256
   `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`,
-  built from the same patched sources with `hw/bochs/config-rig.h`.
+  built from the same patched sources with `hw/bochs/config-rig.h`; like the
+  committed USB binary it predates patches 0006 and 0007.
 
 The patch series was rebuilt from the pinned baseline and the committed
 build inputs on both platforms:
@@ -508,21 +665,26 @@ build inputs on both platforms:
   same MSVC build is 2,625,536 bytes (the USB layer now carries the swap
   command and the device-side medium replacement).
 * **Linux / configure && make** (CI `rig.yml`): `bochs/bochs`, **14,710,920
-  bytes** in run 47966385377 (five-patch series), SHA256
+  bytes** in run 47966385377 (the then-five-patch series), SHA256
   `01c2c727fe287581bc6678003f5ede98c45da60afec1078b10840d76e583aeec`.  The
   executable embeds a build stamp, so the hash differs between builds (the
   preceding run's binary, same size and feature set, was
   `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
   size and the feature set are the reproducible part.  The series has since
-  grown to six patches; the current binary's size is recorded by the
-  `rig.yml` run that builds it (the `bochs` job prints the cold-build
-  seconds).  The cold configure+make took **39 s** on that runner, and the
-  five USB controller objects (`usb_uhci`, `usb_ohci`, `usb_ehci`,
-  `uhci_core`, `ohci_core`) compile in **4.4 s** of it (run 47965856322).  The
-  run's startup check printed `USB support: UHCI OHCI EHCI`, and
+  grown to seven patches: patch 0006 adds one CPUDB translation unit and
+  patch 0007 adds the USB swap command plus the device-side medium
+  replacement, so the current sizes are the ones measured for this series
+  (section 5.4); `rig.yml` prints the cold-build seconds on every rebuild.
+  The cold configure+make took **39 s** on that runner, and the five USB
+  controller objects (`usb_uhci`, `usb_ohci`, `usb_ehci`, `uhci_core`,
+  `ohci_core`) compile in **4.4 s** of it (run 47965856322).  The run's
+  startup check printed `USB support: UHCI OHCI EHCI`, and
   `dbg-channel-smoke.py` connected to `/tmp/bochsdbg`, ran a command,
-  disconnected, reconnected and saw the same
-  `<bochs:0> ` framing as the Windows pipe.
+  disconnected, reconnected and saw the same `<bochs:0> ` framing as the
+  Windows pipe.  The `boot-merom` job is the consumer of patch 0006's
+  object: if the model were not compiled in,
+  `cpu: model=core2_duo_merom_t7700` would be rejected at bochsrc parse
+  time and the job would fail before booting anything.
 
 
 ## 8. Caveats
@@ -537,6 +699,11 @@ build inputs on both platforms:
 * The patches are against **this** baseline commit. They are small and
   localised, so they will probably apply to nearby upstream revisions with
   fuzz, but only `8012eb41a` is verified.
+* Patch 0006's `core2_duo_merom_t7700` is **our model**, not upstream Bochs.
+  It is reconstructed from a real T7700 CPUID dump and the Core 2 leaves the
+  Penryn model already had; it is adequate for booting and for exercising the
+  emulator, but it is not a cycle-accurate T7700 and it omits SMX/TXT, which
+  Bochs does not model.  Do not cite a green Merom run as a hardware result.
 
 ## 9. Licence
 
