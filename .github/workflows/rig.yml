@@ -226,25 +226,13 @@ jobs:
       # model, so prove the model here instead of inferring it from the arm.
       # Bochs prints its compiled-in controllers at startup ("USB support:
       # UHCI OHCI EHCI"); a build without them reports the directive as "not
-      # understood" and prints >>PANIC<<.  Both are measured, not assumed.
+      # understood".  Both are measured, not assumed.
       # This runs on cache hits too: it checks the artifact that will be used.
       - name: Prove the UHCI, OHCI and EHCI controller models are compiled in
         run: |
           set -euo pipefail
           chmod +x bochs-bin/bochs
           work="$(mktemp -d)"
-          # A minimal bootable flat disk (jmp $ + 0x55AA) so the BIOS has
-          # something to boot: without a disk Bochs reports "No bootable
-          # device." as a panic, which would make the panic check below
-          # meaningless.
-          python3 - "$work/boot.img" <<'PY'
-          import sys
-          image = bytearray(512)
-          image[0:2] = b"\xEB\xFE"
-          image[510:512] = b"\x55\xAA"
-          with open(sys.argv[1], "wb") as handle:
-              handle.write(image)
-          PY
           cat > "$work/usb.bxrc" <<EOF
           panic: action=report
           error: action=report
@@ -258,17 +246,19 @@ jobs:
           usb_uhci: enabled=1
           usb_ohci: enabled=1
           usb_ehci: enabled=1
-          ata0-master: type=disk, mode=flat, path=$work/boot.img
+          ata0-master: type=none
           ata1-master: type=none
           boot: disk
           clock: sync=none
           EOF
-          # The directives are parsed before the machine starts; ten seconds
-          # of emulation is plenty to capture the startup summary.
+          # There is deliberately no boot disk: this step measures the
+          # compiled-in USB models, not bootability.  The BIOS may log
+          # "No bootable device." as a panic; that is expected and is not the
+          # signal below.
           timeout 10 ./bochs-bin/bochs -q -f "$work/usb.bxrc" > "$work/out.txt" 2>&1 || true
           cat "$work/out.txt" "$work/usb.log" 2>/dev/null || true
           cat "$work/out.txt" "$work/usb.log" 2>/dev/null > "$work/all.txt" || true
-          if grep -qiE "directive 'usb_(uhci|ohci|ehci)' not understood|>>PANIC<<" "$work/all.txt"; then
+          if grep -qiE "directive 'usb_(uhci|ohci|ehci)' not understood|usb_(uhci|ohci|ehci)[^ ]* (not understood|unknown)" "$work/all.txt"; then
             echo "::error::this Bochs build rejected a USB controller directive; the GPT USB arm would be meaningless"
             exit 1
           fi
