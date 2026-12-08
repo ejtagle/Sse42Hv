@@ -5,9 +5,9 @@
 #
 # COM1: everything from the loader first line to the end of the capture.  The OVMF
 # firmware debug that precedes it (819 lines of PEI/DXE dispatch, the same stream
-# every rig run prints) is elided; the byte-identical full capture is the
-# rig-output-linux-2cpu artifact of that run, whose assertion step exited 0 with an
-# empty assertion-errors.txt.
+# every rig run prints) is elided; the full capture is the rig-output-linux-2cpu
+# artifact of that run, whose assertion step exited 0 with an empty
+# assertion-errors.txt.
 #
 # The boot, in order (all of it below):
 #   [SELFTEST] boot_params=0x... hdr.type_of_loader=0x...ff       the fix
@@ -23,6 +23,10 @@
 #
 # No "Kernel panic", no "VFS: Cannot open root device", no "GUEST: SMP-FAIL".
 # The marker wait ended at 54 s with marker_seen=1.
+#
+# Trailing blanks were stripped from every line so that git diff --check stays
+# clean; no other byte was changed.  Lines beginning with # are this header;
+# the capture starts at line 30.
 [SELFTEST] entry
 [SELFTEST] ELF entry translation: 0x0000000000000006/0x0000000000000006 vectors OK
 [SELFTEST] buffer -> 0x0000000020000000
@@ -1016,8 +1020,8 @@ VirtHstiQemuFirmwareFlashCheck: FFC84010 behaves as ROM
     0.024405] last_pfn = 0x3ff70 max_arch_pfn = 0x400000000
 [    0.035044] MTRR map: 4 entries (2 fixed + 2 variable; max 18), built from 8 variable MTRRs
     0.035044] MTRR map: 4 entries (2 fixed + 2 variable; max 18), built from 8 variable MTRRs
-[    0.051561] x86/PAT: Configuration [0-7]: WB  WC  UC- UC  WB  WP  UC- WT  
-    0.051561] x86/PAT: Configuration [0-7]: WB  WC  UC- UC  WB  WP  UC- WT  
+[    0.051561] x86/PAT: Configuration [0-7]: WB  WC  UC- UC  WB  WP  UC- WT
+    0.051561] x86/PAT: Configuration [0-7]: WB  WC  UC- UC  WB  WP  UC- WT
 [    0.073721] x2apic: enabled by BIOS, switching to x2apic ops
     0.073721] x2apic: enabled by BIOS, switching to x2apic ops
 [    1.036201] RAMDISK: [mem 0x214f5e90-0x214f6fff]
@@ -1170,8 +1174,8 @@ VirtHstiQemuFirmwareFlashCheck: FFC84010 behaves as ROM
     1.996922] percpu: Embedded 45 pages/cpu s152408 r0 d31912 u1048576
 [    2.009534] pcpu-alloc: s152408 r0 d31912 u1048576 alloc=1*2097152
     2.009534] pcpu-alloc: s152408 r0 d31912 u1048576 alloc=1*2097152
-[    2.021733] pcpu-alloc: [0] 0 1 
-    2.021733] pcpu-alloc: [0] 0 1 
+[    2.021733] pcpu-alloc: [0] 0 1
+    2.021733] pcpu-alloc: [0] 0 1
 [    2.028240] Kernel command line: console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003fb7e000
     2.028240] Kernel command line: console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003fb7e000
 [    2.065376] Unknown kernel command line parameters "nokaslr intremap=off acpi_rsdp=0000000003fb7e000", will be passed to user space.
@@ -1180,8 +1184,8 @@ VirtHstiQemuFirmwareFlashCheck: FFC84010 behaves as ROM
     2.089556] Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
 [    2.105320] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
     2.105320] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
-[    2.121817] Fallback order for Node 0: 0 
-    2.121817] Fallback order for Node 0: 0 
+[    2.121817] Fallback order for Node 0: 0
+    2.121817] Fallback order for Node 0: 0
 [    2.121842] Built 1 zonelists, mobility grouping on.  Total pages: 220020
     2.121842] Built 1 zonelists, mobility grouping on.  Total pages: 220020
 [    2.143081] Policy zone: DMA32

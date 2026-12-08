@@ -1,6 +1,6 @@
 # CI run 48081617616 (pull_request), same job as the -com1 file: COM2, the
 # hypervisor driver own log (DEBUG_INFO profile).  Everything from the start of
-# the capture to the end: the KAT battery summary, the driver banner, the
+# the capture to the end: the driver banner, the KAT battery summary, the
 # deferred VMLAUNCH inside the loader ExitBootServices, and the post-EBS MODE
 # lines that prove the guest was executing in VMX non-root while the kernel
 # booted.
@@ -11,7 +11,9 @@
 # anywhere in the capture.  The boot is under the hypervisor, not a bare-metal
 # fallback.
 #
-# Lines beginning with # are this header; the capture starts at line 15.
+# Trailing blanks were stripped so that git diff --check stays clean; no other
+# byte was changed.  Lines beginning with # are this header; the capture starts
+# at line 17.
 [Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build unversioned | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
 [Sse42Hv] CPU: GenuineIntel family 6 (0x6) model 0x17 stepping 0xA (Core 2 Penryn/Wolfdale), hardware SSE4.2=0
 [Sse42Hv] CPU gate: IA32_FEATURE_CONTROL=0x5 (lock=1 vmxon-outside-smx=1)
@@ -335,7 +337,7 @@
 [Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
 [Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
 [Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
-[[SSssee4422HHvv]]  aAlPl1 :A PCsR 3l aaucnccehsesd= 1i nrteog =V0M Xv anloune-=r0oxo0t 
+[[SSssee4422HHvv]]  aAlPl1 :A PCsR 3l aaucnccehsesd= 1i nrteog =V0M Xv anloune-=r0oxo0t
 r
 ip[S=s0ex432FH1v0]C FMFA0D
 T
@@ -730,7 +732,7 @@ _CAP_XAPIC_DISABLE reported (our own vendor, no KVM interface)
 [Sse42Hv] AP 1: SIPI 0x99 claimed 1 -> 2 (vector published before the claim)
 [Sse42Hv] SIPI: physical delivery suppressed to 1 AP(s) the driver owns - the sender-side launch starts this CPU
 [[SSssee4422HHvv]]  SCIPPUI1::  CSPIUP1I  vveecct=o0rx=909x 9-9>  rleacuonrcdhe d( a-c>t iSvIiPtIy =k3i cwka ittoS iApPiI=C1  1a p(Ssteantdee=r2- ssiidpei Plaarukn=c1h),
- 
+
 [WSAsIeT4_2FHOvR]_ SCIPPUI1 :p aArPk )H
 L
 [TS swea4t2cHhv ]R EITPIIR:E DI C(RH=L0Tx 1e0x0i0t0i0n6g9 9c lmeoadree=d6  -( StIhPiIs)  CvPeUc tiosr =o0wxn9e9d  dbeys tt=h0ex 1O Ss hf=r0o m- >n oAwP so ns)i
@@ -740,11 +742,11 @@ v
 ][ SCsPeU412:H vS]I PSII PrIe:a lp-hmyosdiec aelm udlealtiivoenr ya ts upphpyrse s0sxe0d0 0t9o9 010 0A P((vse)c =t0hxe9 9d)r
 i
 ve[rS soew4n2sH v-]  tChPeU 1s:e nAdPe rl-asuindceh elda uinnc hV Ms8t6a ratts  0txh9i9s0 0C0P:U0
- 
+
 (i[dSesnet4i2tHyv ]p aIgPiIn:g ,I CCRR=00.xr1e0a0l0=000x689090 0m0o0d3e1= 6v i(eSwI=P0Ix)3 0v eCcRt4o=r0=x02x09291  dVeMs8t6=V0mxe1= 1s hT=R0= 0-x>1 8A)P
 s
  s[iSpsie-4s2eHevn]
- 
+
 CPU1: VM86 interrupt arming ON (pin=0x1F exit=0x3EFFB) - external interrupts for this VM86 phase come through the IVT emulation
 [Sse42Hv] EXC#1 cpu1 vec=13(#GP) rip=0x1 err=0x0 cr2=0x0 cs=0x9900 rflags=0x30002
 [Sse42Hv]   insn: 0F 09 EA 08 10 00 98 8C C8 8E D8 8E C0 8E D0 66
@@ -893,8 +895,8 @@ s=1 reg=0 value=0x0 rip=0xFFFFFFFF9005EB19
 2
 A000 c=0x0
 [Sse[4S2sHev4]2 HAvP]1 :M OCDRE3  CaRc3cwe scsp=u00  rreigp==00 xvFaFlFuFeF=F0FxF39E0C6B041060902  rcispb==00xxF0F FcFrF0F=F0Fx98000055E000F363
- 
-[sShs0e=402xH8v0]0 5M0O0D3E3  CcRr33w= 0cxp3uE1D Ar1i0p0=00 xsFhF3F=F0FxF0F Fs9p0=005 Ee0fFe6r =c0sxbD=001x 0a =c0rx03=E0DxA810000500 0b3=30 xs3hE0D=A00x080000 5c0=003x30 
+
+[sShs0e=402xH8v0]0 5M0O0D3E3  CcRr33w= 0cxp3uE1D Ar1i0p0=00 xsFhF3F=F0FxF0F Fs9p0=005 Ee0fFe6r =c0sxbD=001x 0a =c0rx03=E0DxA810000500 0b3=30 xs3hE0D=A00x080000 5c0=003x30
 c
 [rS3s=e04x23HEvC]B 4M0O0D0E  sChR33=w0 xc9pCu000 0r ispp==00x FeFfFeFrF=F0FxFD90016 0a1=908x33 EcCsBb4=000x00  bc=r00x=100xA820A0050000 3c3= 0sxh00
 =
@@ -925,21 +927,21 @@ h
 0
 3[3S scer432=H0vx]3 EMCOBD4E0 0C0R 3swh 3c=p0ux09 Cr0i0p0= 0sxpF=F0F FeFfFeFrF=900x6D00116 9a2= 0cxs3bE=C0Bx400 0c0r 0b==00xx81000A520A003030  sch=00=x00x
 8
-[0S0s5e04023H3v ]c rA3P=10:x 3CERD3A 1a0c0c0e sssh=30= 0rxe0g =s0p =v0a leufee=r0=x01x0DA021A 0a0=00 xr3iEpD=A01x0F0F0F FbF=F0FxF39E0D0A50E000F06 
+[0S0s5e04023H3v ]c rA3P=10:x 3CERD3A 1a0c0c0e sssh=30= 0rxe0g =s0p =v0a leufee=r0=x01x0DA021A 0a0=00 xr3iEpD=A01x0F0F0F FbF=F0FxF39E0D0A50E000F06
 c
 =0[Sxs0e
 4
 [2SHsve]4 2MHOvD]E  MCORD3Ew  CcRp3uw1  crpiup0= 0rxiFpF=F0FxFFFFFFFF9F0F0F5FE900F660 1c9s8b3= 0cxs0b =c0rx00= 0cxr800=005x08003035 0s0h303= 0sxh800=005x08003035 0c0r333= 0cxr130=A02xA30E0D0A 0s0h030= 0sxh93C=000x00  sspp==00  eeffeerr==00xxDD0011  aa==00xx130EAD2AA0000000  bb==00xx33EECDBA41000000  cc==00xx00
 
 
-[Ss[eS4s2eH4v2]H vA]P 1M:O DCER 3C Ra3cwc ecspsu=00  rriepg==00x FvFaFlFuFeF=F0Fx930E6C0B14609020  crsibp==00xx0F FcFrF0F=F0FxF890000550E003F36 
+[Ss[eS4s2eH4v2]H vA]P 1M:O DCER 3C Ra3cwc ecspsu=00  rriepg==00x FvFaFlFuFeF=F0Fx930E6C0B14609020  crsibp==00xx0F FcFrF0F=F0FxF890000550E003F36
 s
 h0[S=s0ex4820H0v5]0 0M3O3D Ec rC3R=30wx 3cEpDuA11 0r0i0p =s0hx3F=F0FxF0F FsFpF=900 0e5fEe0rF=60 xcDs0b1= 0ax=00 xc3rE0D=A01x080000 5b0=003x33 EsDhA00=000x08 0c0=500x003
 3
 [ Scsre34=20Hxv3]E CMBO4D0E0 0C Rs3hw3 =c0pxu90C 0r0i0p =s0px=F0F FeFfFeFrF=F09x0D60011 9a8=30 xc3sEbC=B04x000 0c rb0==00xx1800A025A0000303  cs=h00x=00
 x
 [8S0s0e54020H3v3]  cArP31=:0 xC3RE3D Aa0c0c0e0s ss=h03 =r0exg0= 0s pv=a0l ueef=e0rx=100xAD20A10 0a0= 0rxi3pE=D0Ax0F0F0F0F FbF=F0Fx930E0D5AE100F060
- 
+
 c[=S0sxe04
 2
 [HSvs]e 4M2OHDvE]  CMRO3DwE  cCpRu31w  rcippu=00 xrFiFpF=F0FxFFFFFF9F0F0F5FEF09F066 0c1s6b9=20 xc0s bc=r00x=00 xc8r000=500x083030 5s0h003=30 xs8h000=500x083030 5c0r033=30 xc1r03A=20Ax030E0D As1h030=00 xs9hC30=000x 0s ps=p0= 0e feefre=r0=x0Dx0D10 1a =a0=x01x03AE2DAA010000 0b =b0=x03xE3CEBD4A000000 0c =c0=x00x
