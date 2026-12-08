@@ -4,6 +4,7 @@
 # Carved regions + the manifests' binary payloads
 modules/*.bin
 modules/out/
+out/
 
 # Disassembly / census dumps and capstone caches
 *.asm

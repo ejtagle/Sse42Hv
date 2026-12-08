@@ -1,0 +1,128 @@
+block,offset,length,used,first16,owner
+0,0x0000C0,4096,4096,f2 98 92 f1 07 1d 5d b5 b1 f4 34 c2 91 70 7a fd,microcode 0001067A rev A0B
+1,0x0010C0,4096,4039,38 25 c7 ce 80 5c dc 11 f9 30 a7 86 c9 65 35 31,microcode 0001067A rev A0B
+2,0x0020C0,4096,4039,a2 39 d3 40 ac 95 70 47 dc b4 36 68 f8 64 21 5e,microcode 00010677 rev 70A
+3,0x0030C0,4096,4039,35 76 5c cd 0d 94 03 16 8b 7e 6e 97 d1 c8 ba 02,microcode 00010676 rev 60F
+4,0x0040C0,4096,4039,35 76 5c cd 0d 94 03 16 8b 7e 6e 97 d1 c8 ba 02,microcode 00010676 rev 60F
+5,0x0050C0,4096,4039,25 46 56 8a d7 28 d9 de 89 27 e1 96 0c 8a 22 4b,microcode 00010674 rev 404
+6,0x0060C0,4096,4039,25 46 56 8a d7 28 d9 de 89 27 e1 96 0c 8a 22 4b,microcode 00010674 rev 404
+7,0x0070C0,4096,4039,f1 89 c5 0a 31 c6 e1 49 26 55 09 11 f8 cc 15 20,microcode 00010671 rev 106
+8,0x0080C0,4096,4096,f1 89 c5 0a 31 c6 e1 49 26 55 09 11 f8 cc 15 20,microcode 00010671 rev 106
+9,0x0090C0,4096,4096,fc 56 ab 71 3c fc 84 dd f8 ce 30 a4 33 54 27 aa,microcode 00010661 rev 43
+10,0x00A0C0,4096,4096,60 7e 3b ba 56 6e 53 37 74 ce 3d f7 ba 31 ae 4c,microcode 00010660 rev 4
+11,0x00B0C0,4096,4096,7e 6b 18 3c 81 fc 66 c5 8a 07 bc 48 f1 e6 91 45,part 0x11 P6 Microcode
+12,0x00C0C0,4096,4096,9d 0d 94 e5 72 24 bf d0 7f 61 bd a1 18 db 1f cd,microcode 00000F64 rev 4
+13,0x00D0C0,4096,4096,30 2e 21 b3 e8 fd 5f 24 b4 50 51 3e af 55 4e 53,microcode 00000F62 rev F
+14,0x00E0C0,4096,4096,1c 57 76 b5 86 d9 5c 4b b1 08 27 13 5a c2 f1 80,part 0x11 P6 Microcode
+15,0x00F0C0,4096,4096,c5 53 bf 97 e8 2a d2 59 47 3e cf 8e 42 40 a1 0e,microcode 00000F47 rev 3
+16,0x0100C0,4096,4096,a6 b6 b4 e4 fe 5f ef b3 0d 08 c6 77 28 89 5e 2c,microcode 00000F44 rev 6
+17,0x0110C0,4096,4096,73 98 79 73 2e 25 bd ee 02 5c f3 26 08 22 d5 17,microcode 00000F41 rev 17
+18,0x0120C0,4096,4096,78 73 b0 16 f1 25 f2 cc de 0f b2 eb 99 4d 52 b0,microcode 00000F41 rev 17
+19,0x0130C0,4096,4096,c9 4e 06 9e f1 79 8a a0 3d e0 d3 de 95 ca dd 52,microcode 00000F34 rev 17
+20,0x0140C0,4096,4096,19 7e 10 43 d7 de d5 2a 96 cb 74 c2 41 0d 95 a3,microcode 00000F34 rev 17
+21,0x0150C0,4096,4096,41 b8 ac e5 69 55 df 08 b9 8f 95 df 77 82 6b d8,microcode 000006FD rev A4
+22,0x0160C0,4096,4096,4f e4 f4 98 e9 d2 04 a5 7e f4 57 6d 09 54 01 4a,microcode 000006FB rev BA
+23,0x0170C0,4096,4096,4f e4 f4 98 e9 d2 04 a5 7e f4 57 6d 09 54 01 4a,microcode 000006FB rev BA
+24,0x0180C0,4096,4096,80 03 1f 9e 8c 1c 09 d9 9e 73 ef f0 16 f3 ca 40,microcode 000006F9 rev 82
+25,0x0190C0,4096,4096,42 56 05 76 40 39 28 fb 0c 4d ce c5 9a 73 2d 33,microcode 000006F7 rev 6A
+26,0x01A0C0,4096,4096,a6 29 1a d8 d5 ba 4e 08 ca f0 ff 17 96 18 a8 4a,microcode 000006F6 rev D0
+27,0x01B0C0,4096,4096,32 a1 fe 8e ef a6 cf 82 1d a1 4f 87 8f 5a 22 18,microcode 000006F5 rev 33
+28,0x01C0C0,4096,4096,32 a1 fe 8e ef a6 cf 82 1d a1 4f 87 8f 5a 22 18,microcode 000006F5 rev 33
+29,0x01D0C0,4096,4096,5a ec cd 4a 95 f5 23 e6 eb ba 3f 3f de b4 3e d7,microcode 000006F4 rev 26
+30,0x01E0C0,4096,4096,b8 25 02 63 ce 01 f2 0d 48 e5 a4 4f 2b 22 6c 2f,microcode 000006F2 rev 5D
+31,0x01F0C0,4096,4096,fd 5d f4 4c 51 bb 37 d5 11 b3 d3 51 5b ab 9c 3b,microcode 000006F1 rev 12
+32,0x0200C0,4096,4096,71 d1 e1 4c 69 2c ab 78 a9 9d 78 45 c9 89 82 1f,microcode 000006F0 rev 5
+33,0x0210C0,4096,4096,ff ea 8d 84 87 c5 f5 a3 e3 0f 45 6a a0 6b 38 4d,part 0x1B SLAB
+34,0x0220C0,4096,4096,86 4f 2c eb 9e b1 21 d3 d2 94 a9 b4 92 a6 a4 5f,part 0x1B SLAB
+35,0x0230C0,4096,4096,82 a0 41 97 4b 89 f0 72 bc 2b 35 d4 5c 11 67 6e,part 0x1B SLAB
+36,0x0240C0,4096,4096,27 68 16 86 cf 7b a1 2d 48 c0 f7 c9 09 70 c6 11,part 0x1B SLAB
+37,0x0250C0,4096,4096,9c aa 2c 6c 0a 6f f7 c3 8c c7 56 0c 4e 75 cf 26,part 0x1B SLAB
+38,0x0260C0,4096,4096,8f 26 b8 42 26 88 51 f5 db f8 79 83 f2 44 d4 ef,part 0x1B SLAB
+39,0x0270C0,4096,4096,5e 13 ff 55 05 3e 88 a4 6b 3f 7c 1c 64 dd 95 34,part 0x1B SLAB
+40,0x0280C0,4096,4096,b5 77 b1 08 30 0f f5 e1 b1 08 3b 17 7a 1e bc d1,part 0x1B SLAB
+41,0x0290C0,4096,4096,87 37 71 d6 2b 9b e4 d2 56 c3 a7 e1 d6 fc 87 8e,part 0x1B SLAB
+42,0x02A0C0,4096,4096,7b d3 79 fb 33 ee fb 43 f5 18 1e 70 9e ca 4d ac,part 0x1B SLAB
+43,0x02B0C0,4096,4096,0b 99 01 73 22 fa d6 48 75 30 c9 75 a7 39 9d 57,part 0x1B SLAB
+44,0x02C0C0,4096,4096,a9 45 56 72 cc 9f a6 3b b9 27 64 c1 86 c4 3a e2,part 0x1B SLAB
+45,0x02D0C0,4096,4096,25 68 30 fb 01 c2 32 87 ec 8b 86 03 aa 49 eb 36,part 0x1B SLAB
+46,0x02E0C0,4096,4096,7f 46 35 2a fb ea d4 d6 74 b2 13 ef e8 62 59 ed,part 0x1B SLAB
+47,0x02F0C0,4096,4096,4a 59 bb b1 ee f5 09 2c 2f bc ae a1 84 98 6d 96,part 0x1B SLAB
+48,0x0300C0,4096,4096,35 00 ac 81 6f ec fb f9 c1 b8 f8 a6 57 38 28 93,part 0x1B SLAB
+49,0x0310C0,4096,4096,42 ee 7c 15 a5 b4 8b 59 c8 8a 46 91 69 17 07 91,part 0x1B SLAB
+50,0x0320C0,4096,4096,96 6b ff 5c 65 66 81 b8 ca 1f fa 0b 6a a4 0e e4,part 0x1B SLAB
+51,0x0330C0,4096,4096,64 6e 1f 76 c2 cf f4 90 c0 8b 0b ef 2c 87 3a 04,part 0x1B SLAB
+52,0x0340C0,4096,4096,73 b8 a9 3d 7e bb 4f 83 9f 96 55 47 26 a3 fd a7,part 0x1B SLAB
+53,0x0350C0,4096,4096,95 e9 cc 73 2e 07 07 ea 5d ca 1b 7a aa 4c 16 e6,part 0x1B SLAB
+54,0x0360C0,4096,4096,48 16 4c 95 98 76 fd cc 9d 6a 6e 75 ff 56 2b 02,part 0x1B SLAB
+55,0x0370C0,4096,4096,61 83 38 ce 12 09 46 24 81 49 4c 15 b0 24 a8 cd,part 0x1B SLAB
+56,0x0380C0,4096,4096,af 90 5c bd 3a 78 3e 71 39 3e 6e d5 8c 74 d0 d5,part 0x1B SLAB
+57,0x0390C0,4096,4096,65 9d cc 65 f5 9d 3f d1 8e ee c8 a6 29 39 10 47,part 0x1B SLAB
+58,0x03A0C0,4096,4096,c8 dc 47 12 d3 8a 16 44 e2 43 88 b6 8a 86 8d cb,part 0x1B SLAB
+59,0x03B0C0,4096,4096,41 79 fe 10 0c 83 05 1e 88 f5 86 fd ec 12 44 c2,part 0x1B SLAB
+60,0x03C0C0,4096,4096,76 3d 8f 57 57 85 0e 2c 3a 3b 15 80 2a 84 7d 89,part 0x1B SLAB
+61,0x03D0C0,4096,4096,51 55 09 46 03 7d 82 8d 51 0e 5d 54 fa b1 92 04,part 0x1B SLAB
+62,0x03E0C0,4096,4096,ec 66 35 38 dc 6e 57 1b 1b 95 87 c3 6d 7b 09 e7,part 0x1B SLAB
+63,0x03F0C0,4096,4096,ce d9 e0 a1 19 f9 36 32 82 ca 21 c7 0f 27 1f 28,part 0x1B SLAB
+64,0x0400C0,4096,4096,36 dc e4 5b 61 5a 74 1e 27 01 53 a0 6d 6c e3 eb,part 0x1B SLAB
+65,0x0410C0,4096,4096,c8 a3 4f 0f fc 26 91 a7 cc fc 93 55 22 65 94 7a,part 0x1B SLAB
+66,0x0420C0,4096,4096,8e c2 2d b6 4e 2d b6 70 ad bd b5 e4 5d 3e 4d 4c,part 0x1B SLAB
+67,0x0430C0,4096,4096,fd 23 1a b4 e4 1a 4a e6 89 1c 4a ed 17 45 75 2b,part 0x1B SLAB
+68,0x0440C0,4096,4096,92 80 be ef d6 89 8c 2b 53 d2 43 d4 40 14 09 6e,part 0x1B SLAB
+69,0x0450C0,4096,4096,4e 92 9c c5 4c 12 b6 71 7a 7d 2e 01 0d 6c c3 80,part 0x1B SLAB
+70,0x0460C0,4096,4096,cf 18 41 f1 b7 66 bb 6e 56 ee d7 96 fc 59 92 16,part 0x1B SLAB
+71,0x0470C0,4096,4096,b2 12 fe c0 10 4b 73 ff 9e 8d b1 4f 8a f9 0b e9,part 0x1B SLAB
+72,0x0480C0,4096,4096,cb 85 14 08 ef f2 14 92 26 57 46 d0 84 63 31 78,part 0x1B SLAB
+73,0x0490C0,4096,4096,ab 6a 7b 2f 0f fa b2 e2 9f c1 23 05 b4 47 9a 67,part 0x1B SLAB
+74,0x04A0C0,4096,4096,5d 80 bc b1 c8 8a ab 5e 5f b4 e0 19 31 aa d8 17,part 0x1B SLAB
+75,0x04B0C0,4096,4096,03 8b 50 4e 1d d5 a8 20 20 62 d4 7f 1f 44 35 2f,part 0x1B SLAB
+76,0x04C0C0,4096,4096,fc 22 d9 06 de 71 84 db c9 36 df fc 60 44 ea dd,part 0x1B SLAB
+77,0x04D0C0,4096,4096,48 1b ed 09 80 f3 0d ec 98 68 b4 60 21 e6 ed 07,part 0x1B SLAB
+78,0x04E0C0,4096,4096,e0 64 5a b8 02 aa b5 38 2c 67 97 8b 5b 73 8e 9c,part 0x1B SLAB
+79,0x04F0C0,4096,4096,ee 90 1f 76 e0 7b d4 07 76 31 b4 80 e2 c0 35 69,part 0x1B SLAB
+80,0x0500C0,4096,4096,f9 6d aa 5b 32 62 50 eb fe d1 2a ef f6 57 ea ee,part 0x1B SLAB
+81,0x0510C0,4096,4096,e7 e5 3a e1 f6 3b d2 cd 9e 79 18 12 84 bc 0c a7,part 0x1B SLAB
+82,0x0520C0,4096,4096,8f 00 ba 48 02 bf 70 17 7c 11 f0 24 e0 4d 80 a2,part 0xF2 ?
+83,0x0530C0,4096,4096,70 b3 43 b2 19 2e e3 16 57 93 90 91 d5 de f2 c1,part 0xF2 ?
+84,0x0540C0,4096,4096,69 e7 13 5a 46 61 f2 0c dc 9d 44 91 99 d3 53 04,part 0xF2 ?
+85,0x0550C0,4096,4096,c2 6f 06 a7 ed ed 6a 3e f7 b1 5d 5a 1c bf 85 15,part 0xF2 ?
+86,0x0560C0,4096,4096,e4 0f 3a dc 44 b6 2d 1f 57 38 2f e7 54 17 22 76,part 0xF2 ?
+87,0x0570C0,4096,4096,83 41 5e 8e 03 53 ae 66 ca 33 c1 0e a4 58 b2 56,part 0xF2 ?
+88,0x0580C0,4096,4096,7f ad ef c6 a5 65 57 30 a3 40 d9 c8 0f 3b 2e 5f,part 0xF2 ?
+89,0x0590C0,4096,4096,5c d9 bb 75 87 7a b1 f8 8f 14 bd 90 b5 a5 75 43,part 0xF2 ?
+90,0x05A0C0,4096,4096,54 2b b4 4a d4 7a c2 66 5c 79 28 04 5b 07 42 73,part 0xF2 ?
+91,0x05B0C0,4096,4096,e5 31 c9 35 a9 a6 73 0d 80 ae 33 ef 0d 84 c4 21,part 0xF2 ?
+92,0x05C0C0,4096,4096,82 e7 ea 59 34 4a aa 8b 9e 2c 45 a1 43 f6 36 b2,part 0xF2 ?
+93,0x05D0C0,4096,4096,c6 30 d9 9f c3 ee 52 3f 1e 60 73 0f bb 88 7e 65,part 0xF2 ?
+94,0x05E0C0,4096,4096,f0 b9 f9 55 f7 db c1 08 e7 1b 9e c7 d2 b9 be 29,part 0xF2 ?
+95,0x05F0C0,4096,4096,40 8a 24 4e cf 88 61 4a a0 29 b3 11 2b f8 60 fb,part 0xF2 ?
+96,0x0600C0,4096,4096,58 19 5c a5 fa 48 06 9d e4 21 89 ea a5 ef cc e7,part 0xF2 ?
+97,0x0610C0,4096,4096,83 14 e9 d0 c7 b8 0f 1c 1d ff 10 01 bf 24 7f 86,part 0xF2 ?
+98,0x0620C0,4096,4096,a8 ff 3b 45 37 99 18 bb 9b 2e c3 fb b7 e3 67 11,part 0xF2 ?
+99,0x0630C0,4096,4096,eb cd 9f ac fc 4f 93 2f 79 2b ac e9 54 fc 63 d6,part 0xF5 ?
+100,0x0640C0,4096,4096,86 50 23 32 70 47 d2 e7 7f d0 11 d3 80 22 00 26,part 0xF5 ?
+101,0x0650C0,4096,4096,b1 f4 57 b0 76 10 1f a5 5a 35 1e af 81 ed 2a ef,part 0xF5 ?
+102,0x0660C0,4096,4096,65 30 2b 7a b5 f4 96 48 b9 ba eb 43 2a 2e dd 23,part 0xF5 ?
+103,0x0670C0,4096,4096,75 02 64 4c a7 2e 25 db 7d 3d f9 df 6e 6b 93 85,part 0xF5 ?
+104,0x0680C0,4096,4096,88 70 9b d1 43 da c3 2c 12 eb 51 e4 a6 15 13 d5,part 0xF5 ?
+105,0x0690C0,4096,4096,e4 79 fc 6b e9 ae 7e d5 6d 87 ae 6d 85 7d 0e f0,part 0xF5 ?
+106,0x06A0C0,4096,4096,71 b4 1e 46 ff db d4 79 1e cf b7 f2 4f e1 fa 47,part 0xF5 ?
+107,0x06B0C0,4096,4096,73 e6 e9 6c 7e b1 f9 bf f7 1f 26 bf a1 ec 6b f4,part 0x20 PCI AddOn ROM
+108,0x06C0C0,4096,4096,42 a6 c1 9e e0 c1 cd c7 22 5e e0 db e5 0c dc 17,part 0x20 PCI AddOn ROM
+109,0x06D0C0,4096,4095,a0 e3 5c 6c 28 cb 07 a9 d3 b7 a9 83 cb 71 b1 96,part 0x20 PCI AddOn ROM
+110,0x06E0C0,4096,4096,b8 d0 67 b7 38 7e 34 27 8b 96 9a bb 32 04 64 58,part 0x20 PCI AddOn ROM
+111,0x06F0C0,4096,4096,63 79 6d 79 cf 3a a6 8d f6 5a 41 f0 4d ad 3a 8c,part 0x20 PCI AddOn ROM
+112,0x0700C0,4096,4096,fb 80 93 06 e1 bd 0b 76 2c d9 32 63 3f 74 26 f8,part 0x20 PCI AddOn ROM
+113,0x0710C0,4096,4096,fc bb 83 1c 36 9d ed 77 06 aa 97 18 fd c1 84 43,part 0x20 PCI AddOn ROM
+114,0x0720C0,4096,4096,37 e7 50 8b 0d d8 5f c9 9e 2b 24 ad 65 18 a6 ad,part 0x20 PCI AddOn ROM
+115,0x0730C0,4096,4096,9c 2b fa 45 69 54 e5 1f 4c 88 b7 99 3a 05 18 95,part 0x20 PCI AddOn ROM
+116,0x0740C0,4096,4096,15 21 f3 45 5f 38 e4 86 04 dd 28 3f 66 ef d1 04,part 0x04 Setup Client
+117,0x0750C0,4096,4096,5f 78 8d 40 7c d4 19 af e3 a3 73 86 56 66 c1 3f,part 0x04 Setup Client
+118,0x0760C0,4096,4096,6b 65 bf c6 90 bb fe de 92 0c 35 55 ec 5d 72 f3,part 0x04 Setup Client
+119,0x0770C0,4096,4096,a2 35 73 76 8e 15 af bc 33 19 c3 5e 82 ed c7 ca,part 0x04 Setup Client
+120,0x0780C0,4096,4096,eb d2 ea ad 0b 32 34 dd 9b 86 54 9d 39 e9 32 0c,part 0x04 Setup Client
+121,0x0790C0,4096,4096,de 7e f3 9f dd f3 fc ce b3 53 ac 8b ac e8 75 9e,part 0x21 Multilanguage
+122,0x07A0C0,4096,4096,80 89 14 8c 39 a3 c2 46 48 a8 a7 d4 10 73 31 22,part 0x21 Multilanguage
+123,0x07B0C0,4096,4096,8b 76 11 ba 1b d3 31 ae ad aa a8 64 c1 85 75 39,part 0x21 Multilanguage
+124,0x07C0C0,4096,4096,71 05 c1 2b d7 ba a7 a0 40 98 5d f0 cf 0f be 83,part 0x21 Multilanguage
+125,0x07D0C0,4096,4096,f8 d4 d4 56 7a d1 25 ba f3 d1 4b 6f 98 fc c8 d1,part 0x18 ADM (Display MGR)
+126,0x07E0C0,1681,1680,2d 3c 4e ec 3e f4 5f 82 f4 33 0f 4b ae 4f b2 5f,part 0x18 ADM (Display MGR)

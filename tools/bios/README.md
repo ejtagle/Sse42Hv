@@ -33,6 +33,7 @@ regenerate them freely.
 ## What each script does
 
 Structural map / first pass
+* `rompath.py` — resolves the ROM (`$BIOS_ROM`, then `./P5G41T-M-LX-ASUS-1101.ROM`, then the original `tmp/bios/`), verifies the SHA-256, and is imported by every other script.
 * `recon.py` — size + SHA-256, per-64 KiB entropy, 4 KiB page class map, opcode census, string hunt.
 * `dump2.py` — hexdumps of the region boundaries + 0x200-byte entropy around the transitions.
 * `scan_headers.py` — region hexdumps and 8-character AMI module-name candidates.
@@ -64,5 +65,23 @@ MMTool 3.26 attempt (doc §13) — `mm/`
 * `mm/mmtool_res.py` — parses the PE resource tree (menu bar, dialog captions, string table) to recover the click-path.
 * `mm/audit3a.py` — the independent three-method 0x3A audit over the whole image, with every hit attributed to a region from `modules/manifest.json`.
 
-Not committed: the ROM, `modules/*.bin`, the 72 MMTool logs, `*.pkl`/`*.asm`
-listings and any `tmp/` scratch — all of it is either third-party or regenerable.
+Container decode (doc §14) — the part that actually cracked it
+* `lh5.py` — **pure-Python LH5 / `-lh5-` decoder** (LHA: 8 KiB LZSS + static Huffman). The codec AMIBIOS8 uses for compressed parts.
+* `ami_parts.py` — `AMIBIOSC` ABC header, the backwards `seg:off` part chain and the 20-byte part header.
+* `decode_parts.py` — walks the chain, LH5-decodes every part into `out/decoded/<id>_<name>.bin`, writes `manifest.json`, and checks every decoded length against the header's `ExpSize`.
+* `blockmap.py` — **the real structure map** (doc §14.1–§14.3): the 28 Intel microcode updates, the 22 parts, and what every 4 KiB window of the old "block" model is; writes `blockmap.csv` (committed).
+* `audit_decoded.py` — **the 0x3A / `CPUID.1:ECX[5]` audit over the decoded modules**: every site, its aligned disassembly, its SLAB block and load address, and the `0x1557` setup-question references.
+
+Quick start for the decode:
+
+```
+set BIOS_ROM=C:\path\to\P5G41T-M-LX-ASUS-1101.ROM
+python blockmap.py          # what the container really is
+python decode_parts.py      # 14 LH5 modules + 7 stored, byte-verified
+python audit_decoded.py     # 4 MSR 0x3A sites, 2 of them writes
+```
+
+Not committed: the ROM, `modules/*.bin`, `out/` (decoded modules, audit dumps), the 72 MMTool
+logs, `*.pkl`/`*.asm` listings and any `tmp/` scratch — all of it is either third-party or
+regenerable. `modules/manifest.json`, `mm/manifest.json` and `blockmap.csv` *are* committed:
+they are metadata, not payloads.
