@@ -120,7 +120,7 @@ def build_bochsrc(args) -> str:
         "megs: %d" % args.mem_mb,
         'romimage: file="%s", address=%s' % (os.path.abspath(args.bios), bios_address(args.bios)),
         'vgaromimage: file="%s"' % os.path.abspath(args.vgarom),
-        "cpu: count=1, model=core2_penryn_t9600, ips=%d" % args.ips,
+        "cpu: count=1, model=core2_penryn_t9600, ips=%d, cpuid_freq=ips" % args.ips,
         "display_library: nogui",
         "vga: extension=vbe",
         "fw_cfg: enabled=0",

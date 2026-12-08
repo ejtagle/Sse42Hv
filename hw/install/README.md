@@ -286,6 +286,9 @@ would not boot.
 | `gpt-ata` | GPT + FAT32 ESP, ATA disk | PASS: menu + driver active | 29.3 s |
 | `gpt-usb` | the same image as an OHCI USB disk | PASS: same markers | 52.5 s (Windows rig); 32.3 s (CI run 47966385377) |
 | `install` | install stick + GPT disk with a zeroed code area | PASS: `verified=1 stage1=1 vbr=0 files=1`, verdict healthy | 38.7 s |
+| `verify-content` | **before this fix**: verify-only stick + installed disk whose `\EFI\BOOT\BOOTX64.EFI` was a different test build | the defect: `verdict=healthy` although the file differed (presence-only) | 23.7 s |
+| `verify-content` | after the fix, same configuration | PASS: `verdict=ESP files differ`, reason names `\EFI\BOOT\BOOTX64.EFI (boot loader replaced?)`, 1,216,768 B / 26.1 M TSC ticks = 130 ms | 33.5 s |
+| `repair-content` | the installed disk's `\EFI\BOOT\BOOTX64.EFI` rewritten with the **same size**, one byte different; mode-4 stick | PASS: pre-verify `ESP files differ`, `I` rewrites 1 file (`verified=1 files=1`), post-verify `healthy` | 29.0 s (second run; 35.5 s including menu alignment) |
 | (structural) | `mkgptdisk.py --verify --require installed` | PASS: stage 1 == the committed 446 bytes, VBR `HiddSec=2048` | - |
 | `installed-boot` | the installed disk alone | PASS: menu + driver + idempotent (`stage1=0 vbr=0 files=0`) | 36.0 s |
 | `uninstall` | uninstall stick + installed disk | PASS: `restored_mbr=1 restored_vbr=1 files=3` | 36.5 s |
@@ -300,10 +303,10 @@ the committed MSVC build now carry the same USB controller feature set (UHCI,
 OHCI, EHCI), so the USB arm is measured on both hosts instead of being skipped
 in CI.
 
-The firmware builds used: boot manager 123,648 B (shipped), 124,384 B
-(install autotest), 124,416 B (uninstall autotest) - all warning-free, all
-inside the ISA baseline (`tools/isa_guard.py`: 16,291 instructions, 0
-disallowed).
+The firmware builds used for the content-comparison round: boot manager
+126,880 B (shipped), 127,648 B (install autotest), 128,160 B (verify/repair
+autotest) - all warning-free, all inside the ISA baseline
+(`tools/isa_guard.py`: 16,711 instructions, 0 disallowed).
 
 
 ---
@@ -317,16 +320,38 @@ disallowed).
 
 | verdict | meaning |
 |---|---|
-| `healthy` | stage 1 present (446 bytes, byte-identical) **and** all four ESP files present |
+| `healthy` | stage 1 present (446 bytes, byte-identical), all four ESP files present, the three executable files are this build's (size + digest against the running stick), and `\EFIVAR.BIN` is exactly 16 KiB |
+| `ESP files differ` | stage 1 present and all four files present, but `\EFILDR20`, `\Sse42HvDxe.efi` or `\EFI\BOOT\BOOTX64.EFI` fails the size/digest comparison (the reason names it; the boot loader says `(boot loader replaced?)`), or `\EFIVAR.BIN` is not 16 KiB |
 | `stage 1 missing` | the ESP is ready, the MBR code area holds no stage 1 (it is zeroes) |
 | `ESP files missing` | stage 1 present, one or more of the four files absent (the reason names which) |
 | `both missing` | neither: a fresh ESP from this feature's point of view |
 | `not installable` | refused, with a reason (see the rules below) |
 
+`healthy` and `ESP files differ` are deliberately distinct.  A replaced boot
+loader is not "missing": the disk still boots, and on a UEFI machine it boots
+`bootmgfw` without the hypervisor, so the verdict has to say the contents are
+not this build's.  The detail pane also prints an **independent**
+`UEFI: yes (ESP loader present)` / `no (no \EFI\BOOT\BOOTX64.EFI)` field: on a
+UEFI machine the firmware reads the GPT and loads `\EFI\BOOT\BOOTX64.EFI`, never
+`LBA 0`, so that is the field that decides whether the disk boots there.  It is
+independent of the legacy verdict in both directions.
+
+`[V]` compares the three executable files by size **and digest** against the
+volume the menu booted from - the same source `[I]` copies from - and compares
+`\EFIVAR.BIN` by size only: it is DUET's live variable store, its contents
+change whenever DUET flushes variables through the FAT driver, and install
+creates it once and never rewrites it.  The comparison is read-only.  Booted
+from the installed disk's own menu the source is that same ESP, so the
+comparison is degenerate and the reason line says so; boot the stick for an
+independent check.  Measured cost in the Bochs rig: 1,216,768 B in 26,146,664
+TSC ticks = 130 ms (200 M ticks/s), the same read cost as the install's digest
+pass.
+
 The scan also prints, per disk: size, read/write, GPT/MBR/hybrid, the ESP's
 partition number and LBA range, the ESP's cluster size and free space, the root
 window (`used/slots` in the cluster `bs32` scans), which of the four files are
-present, and whether the ESP's boot sector is this build's.  It never writes.
+present, whether the ESP's boot sector is this build's, and the UEFI field.  It
+never writes.
 
 ### The safety rules, as implemented (not as intended)
 

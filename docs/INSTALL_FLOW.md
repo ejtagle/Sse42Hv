@@ -155,6 +155,11 @@ media strategies below is available:
   measured.*  Nothing in this project re-enumerates USB, and no probe attaches a
   medium after its boot has started (`hw/install/probe_gptboot.py`).
 
+**Practical rule: attach both media at power-on** - the hypervisor stick and
+the OS installer, on two ports or through a hub - then select the installer
+from the menu.  Do not rely on hot-plug: a medium the firmware did not
+enumerate before the menu started will not appear because a key was pressed.
+
 Two more facts about the menu that decide what happens when you are not looking:
 
 * the countdown is **10 s** (`MENU_TIMEOUT_SECS`), and the timeout boots
@@ -181,8 +186,15 @@ loaded from (falling back to any other volume that carries `\EFILDR20` and
 **stick**: booted from the installed disk's own menu, the source and the
 destination are the same ESP, so identical files are counted as unchanged and a
 *missing* file cannot be repaired (the screen says `the running volume has no
-<file> to install`).  `[V]` and `[U]` do not need the source volume and work
-from either menu.
+<file> to install`).  **Repair therefore requires booting the stick**; from the
+installed disk's own menu a missing file cannot be repaired.
+
+`[V]` reads that same source volume to compare the three executable files by
+size and digest, so it is an independent check when it runs from the stick.
+Booted from the installed disk's own menu, the source is that same ESP and the
+comparison is degenerate - the reason line says `the source volume is this same
+ESP: file contents were not independently compared (boot the stick to check
+them)`.  `[U]` does not need the source volume.
 
 ---
 
@@ -295,8 +307,8 @@ Boot the **stick**, press `A`, select the disk, press `V`.  `V` re-scans and
 writes nothing.  The disk table is one row per whole-disk block device:
 
 ```
-  #  disk                          table   ESP    stage1    files  verdict
-> 0  112 GiB rw                    GPT     yes    present   yes    healthy
+  #  disk                    table   ESP    stage1   files  verdict
+> 0  112 GiB rw              GPT     yes    present  match  healthy
 ```
 
 and the detail block under it is the part to read (the values below describe a
@@ -307,21 +319,38 @@ typical installed Windows disk; yours are read from the disk):
   Path     : PciRoot(0x0)/Pci(0x1F,0x2)/Ata(0x0)/HD(...)
   Table    : GPT, 4 partitions, ESP is partition 1 at LBA 2048..206847
   ESP      : FAT32, 1024 B/cluster, 60123 KiB free, root window 6/32 entries
-  State    : stage1 present, files complete (loader ok, NV store ok, driver ok, menu ok)
+  State    : stage1 ok, files match (loader ok, NV ok, driver ok, menu ok)
+  UEFI     : yes (ESP loader present)
   Verdict  : healthy
 ```
 
 What to look for, field by field:
 
-* **`Verdict: healthy`** - stage 1 is present **byte-for-byte** and the four ESP
-  files exist.  There is no separate "UEFI-bootable" field: the
-  `\EFI\BOOT\BOOTX64.EFI` check is the `menu ok` term of the `State` row, and
-  `files complete` is all four terms together;
-* **`stage1 present`** - the 446 bytes in `LBA 0` are this build's; the same row
-  would show `other` if another boot manager's code were there instead;
-* **`loader ok` / `NV store ok` / `driver ok` / `menu ok`** - the four files,
-  in the order `\EFILDR20`, `\EFIVAR.BIN`, `\Sse42HvDxe.efi`,
-  `\EFI\BOOT\BOOTX64.EFI`.  A missing one is named in the verdict's reason line;
+* **`Verdict: healthy`** - stage 1 is present **byte-for-byte**, the four ESP
+  files exist, and the three executable ones are **this build's**: their size
+  and digest match the volume the menu booted from (the stick), and
+  `\EFIVAR.BIN` is exactly 16 KiB.  A file that is present but different is
+  **not** healthy - see `ESP files differ` below;
+* **`State: files match`** - the four per-file terms are `loader ok`, `NV ok`,
+  `driver ok` and `menu ok`.  `files DIFFER` names the file(s) that are not this
+  build's (`menu diff` with the verdict `ESP files differ` is the Windows
+  feature-update case); `stage1 ok` is the 446 bytes in `LBA 0`, the same row
+  shows `other` if another boot manager's code is there instead;
+* **`UEFI: yes (ESP loader present)`** - an **independent** field: a UEFI
+  machine never executes `LBA 0`; it reads the GPT and loads
+  `\EFI\BOOT\BOOTX64.EFI`, so this is the field that decides whether the disk
+  boots on a UEFI machine.  `no (no \EFI\BOOT\BOOTX64.EFI)` means the generic
+  loader path is gone; `no (no ESP)` means there is no ESP at all.  It is
+  independent of the legacy verdict: a disk can be legacy-bootable and not
+  UEFI-bootable, or the reverse.  After a Windows update replaces the loader
+  with `bootmgfw.efi` this field stays `yes` while the verdict becomes
+  `ESP files differ`;
+* **`loader ok` / `NV ok` / `driver ok` / `menu ok`** - the four files, in the
+  order `\EFILDR20`, `\EFIVAR.BIN`, `\Sse42HvDxe.efi`, `\EFI\BOOT\BOOTX64.EFI`.
+  The three executable files are compared by **size and digest**; `\EFIVAR.BIN`
+  by **size only** (16 KiB), because it is DUET's live variable store and its
+  contents change on every boot where DUET writes variables.  A missing file is
+  named in the verdict's reason line;
 * **`ESP`** - `FAT32`, its cluster size and free space, and the `root window
   <used>/<slots>` that `bs32` will scan;
 * **`Table`** - `GPT` and the ESP's partition number and LBA range.
@@ -330,29 +359,42 @@ The verdicts and what they mean:
 
 | verdict | meaning | what to do |
 |---|---|---|
-| `healthy` | stage 1 present and all four ESP files present | nothing.  If the reason line adds `installed, but the backup ... is incomplete: run repair` or `... the ESP boot sector is not this build's: run repair`, press `I` - a healthy disk can still carry that warning |
+| `healthy` | stage 1 present, all four ESP files present, and the three executable files are byte-for-byte this build's (size + digest against the running stick); `\EFIVAR.BIN` is 16 KiB | nothing.  If the reason line adds `installed, but the backup ... is incomplete: run repair` or `... the ESP boot sector is not this build's: run repair`, press `I` - a healthy disk can still carry that warning |
+| `ESP files differ` | stage 1 present and all four files present, but **the contents are not this build's**: `\EFI\BOOT\BOOTX64.EFI` (most often; the reason says `(boot loader replaced?)`), `\Sse42HvDxe.efi` or `\EFILDR20` fails the size/digest comparison, or `\EFIVAR.BIN` is not 16 KiB.  The disk still boots - but **without the hypervisor** if the file is the boot loader | `I` from the **stick** rewrites the differing executable file(s) and re-verifies.  A wrong-size `\EFIVAR.BIN` is refused: the installer never rewrites the live NV store |
 | `stage 1 missing` | the ESP is ready but `LBA 0` bytes 0..445 do not hold stage 1 - zeroes after an OS install, or another boot manager's code (the reason line says which) | `I` installs stage 1 (this is the state right after an OS install, i.e. step 4); if the code area holds another boot manager, `I` refuses |
 | `ESP files missing` | stage 1 present, but one or more of the four files is absent (the reason names which) | `I` from the **stick** (see section 6) |
 | `both missing` | neither: a fresh ESP from this feature's point of view | `I` |
 | `not installable` | refused, with the reason that caused it | see section 7; the write path is not reachable for this disk |
 
-`[V]` is **presence** checking plus the stage-1 byte comparison and the ESP
-boot-sector check.  It does not compare the *contents* of the four ESP files:
-the size and digest comparison happens inside `[I]`, which rewrites a file only
-when it differs.  So if you suspect a boot file was replaced (section 6), run
-`[I]` - it is idempotent, and on an already-correct disk it writes nothing.
+`[V]` compares the three executable ESP files by **size and digest** against the
+volume the menu booted from - the running stick is the source, exactly as it is
+for `[I]` - and `\EFIVAR.BIN` by size (16 KiB).  A replaced boot loader is
+therefore a verdict, not a blind spot.  The comparison is read-only and streams
+about 1.2 MiB (483 KiB `\EFILDR20` + 592 KiB `\Sse42HvDxe.efi` + ~124 KiB
+menu); measured in the Bochs rig at 200 MIPS it was **about 26.1 M TSC ticks =
+130 ms** for a 1,216,768-byte stream, i.e. the same read cost as the install's
+own digest pass.  Booted from the installed disk's own menu the source is that
+same ESP, so the comparison is degenerate and the reason line says so; boot the
+stick for an independent check.
 
 ---
 
 ## 6. Recovery
 
-The chain survives most things, but three things can break it: a Windows feature
-update or `bcdboot` rewriting `\EFI\BOOT\BOOTX64.EFI`, a disk tool rewriting the
-boot sector or the MBR code area, and partitioning tools moving or reformatting
-the ESP.  The recovery procedure is always the same:
+The chain survives most things, but four things can break it: a Windows feature
+update or `bcdboot` rewriting `\EFI\BOOT\BOOTX64.EFI`, a tool replacing
+`\Sse42HvDxe.efi` or `\EFILDR20`, a disk tool rewriting the boot sector or the
+MBR code area, and partitioning tools moving or reformatting the ESP.
+
+**Repair requires booting the stick.**  Install/repair takes its source from the
+volume the menu booted from; from the installed disk's own menu that source is
+the disk itself, so a missing file cannot be repaired there (`the running volume
+has no <file> to install`) and a replaced file would only be compared with
+itself.  The recovery procedure is always the same:
 
 1. boot the **stick** (the disk will not boot if the chain is broken);
-2. `A` -> select the disk -> **`V`**: the verdict names what is missing;
+2. `A` -> select the disk -> **`V`**: the verdict names what is missing **or
+   what differs**;
 3. **`I`** to repair - the same write path as the install, writing only what
    differs, reading everything back and requiring the `healthy` verdict again;
 4. **`U`** to uninstall, if you want the disk back the way it was.
@@ -361,11 +403,18 @@ What each breakage looks like and what the code does about it:
 
 | symptom | `V` says | what happens |
 |---|---|---|
-| `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (bcdboot/feature update) | `healthy` - the file is present, and `V` does not digest it | the disk now boots `bootmgfw` **without** the hypervisor, so Windows starts on a bare Core 2.  `I` from the stick compares size+digest, rewrites the file and restores the menu.  This is the one break `V` alone cannot see |
+| `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (bcdboot/feature update) | **`ESP files differ`**, the reason naming `\EFI\BOOT\BOOTX64.EFI (boot loader replaced?)`, and `UEFI: yes (ESP loader present)` | the disk still boots - but `bootmgfw`, **without the hypervisor**, so Windows starts on a bare Core 2.  `I` from the stick compares size+digest, rewrites the file and restores the menu.  This is the break that used to report `healthy` |
+| `\Sse42HvDxe.efi` or `\EFILDR20` replaced (same size or not) | **`ESP files differ`**, the reason naming the file | `I` from the stick rewrites the differing file(s); the disk would otherwise reach the menu but load a foreign hypervisor/loader |
+| `\EFIVAR.BIN` is not 16 KiB | **`ESP files differ`** with `\EFIVAR.BIN is <n> bytes, expected 16384` | `I` **refuses**: the live NV store is never rewritten.  Restore a 16 KiB store by hand, or let a fresh ESP install create one |
 | the ESP boot sector rewritten (partition tool) | `healthy` with `... the ESP boot sector is not this build's: run repair` | `I` rewrites the boot sector and reads it back |
 | the MBR code area rewritten by another boot manager (a BIOS-mode `grub-install`, a `bootrec /fixmbr`, some imaging tools) | `stage 1 missing` with `(it holds another boot manager)` | `I` **refuses** (`the MBR code area holds another boot manager`): the feature never overwrites a third-party MBR.  Decide which boot manager you want; `U` would restore the pre-install bytes from its backup |
 | a boot file deleted (ESP repaired/cleaned) | `ESP files missing`, the reason naming the file | `I` from the stick copies it back |
 | ESP reformatted or the disk re-partitioned | `not installable` with the reason (no ESP, not FAT32, too little free, root window too small) | re-create the ESP with the OS's own tooling, then `I` |
+
+The UEFI field is independent of the legacy verdict in the table: after a
+feature update replaces the loader, `UEFI: yes` means the machine still boots
+the disk, and `ESP files differ` means it boots **something else** - which is
+exactly the failure the user needs to see named, not a generic "missing".
 
 `U` (uninstall) restores, in this order: the **code bytes 0..445** of `LBA 0`
 from `\SSE42HV\backup\sector0-33.bin`, the ESP's **original boot sector** (only

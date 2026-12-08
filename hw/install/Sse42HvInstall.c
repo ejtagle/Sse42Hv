@@ -140,11 +140,30 @@ STATIC UINT8   mChunk[4096];
 //
 STATIC EFI_HANDLE  mSelfVolume;
 
+//
+// The source files' size and digest, computed at most once per source volume.
+// The stick is read-only for the whole session, so a digest cannot go stale;
+// the handle key re-computes if the source volume changes (a different stick,
+// or the installed disk's own ESP when the menu was booted from it).
+//
+typedef struct {
+  EFI_HANDLE  Volume;
+  BOOLEAN     Valid[4];
+  UINT32      Digest[4];
+  UINT64      Size[4];
+} INSTALL_SOURCE_DIGESTS;
+
+STATIC INSTALL_SOURCE_DIGESTS  mSourceDigests;
+
 VOID
 InstallSetSelfVolume (
   IN EFI_HANDLE  VolumeHandle
   )
 {
+  if (mSelfVolume != VolumeHandle) {
+    ZeroMem (&mSourceDigests, sizeof (mSourceDigests));
+  }
+
   mSelfVolume = VolumeHandle;
 }
 
@@ -864,6 +883,32 @@ OpenRoot (
   return SimpleFs->OpenVolume (SimpleFs, Root);
 }
 
+//
+// Defined after the file-transfer helpers, used by AnalyseDisk() through these
+// prototypes: the scan is what makes "healthy" mean "contents match".
+//
+STATIC
+EFI_STATUS
+FileDigest (
+  IN  EFI_FILE_PROTOCOL  *Root,
+  IN  CONST CHAR16       *Path,
+  OUT UINT32             *Digest,
+  OUT UINT64             *Size
+  );
+
+STATIC
+EFI_STATUS
+FindSourceVolume (
+  IN  INSTALL_DISK  *Disk,
+  OUT EFI_HANDLE    *VolumeHandle
+  );
+
+STATIC
+VOID
+CompareEspContents (
+  IN OUT INSTALL_DISK  *Disk
+  );
+
 STATIC
 VOID
 CheckEspFiles (
@@ -884,7 +929,7 @@ CheckEspFiles (
   }
 
   Disk->HaveLoader  = EspFileExists (Root, INSTALL_LOADER_NAME, NULL);
-  Disk->HaveNvStore = EspFileExists (Root, INSTALL_NVSTORE_NAME, NULL);
+  Disk->HaveNvStore = EspFileExists (Root, INSTALL_NVSTORE_NAME, &Disk->NvStoreBytes);
   Disk->HaveDriver  = EspFileExists (Root, INSTALL_DRIVER_NAME, NULL);
   Disk->HaveMenu    = EspFileExists (Root, INSTALL_MENU_NAME, NULL);
 
@@ -947,6 +992,16 @@ AnalyseDisk (
   Disk->FilesPresent   = FALSE;
   Disk->BackupPresent  = FALSE;
   Disk->BackupComplete = FALSE;
+  Disk->UefiBootable   = FALSE;
+  Disk->LoaderOk       = FALSE;
+  Disk->NvStoreOk      = FALSE;
+  Disk->DriverOk       = FALSE;
+  Disk->MenuOk         = FALSE;
+  Disk->FilesDiffer    = FALSE;
+  Disk->ContentsCompared = FALSE;
+  Disk->SameSourceVolume = FALSE;
+  Disk->NvStoreBytes   = 0;
+  Disk->CompareBytes   = 0;
   Disk->Verdict        = InstallVerdictNotInstallable;
   Disk->Reason[0]      = '\0';
 
@@ -1125,6 +1180,17 @@ AnalyseDisk (
     return;
   }
 
+  //
+  // Read the ESP's files first: whether the disk is UEFI-bootable is
+  // independent of the legacy install verdict (and of the FAT32 refusal
+  // below), and a user checking a disk after a Windows update needs that
+  // answer even on a disk this feature would not install to.
+  //
+  CheckEspFiles (Disk);
+  Disk->FilesPresent = (BOOLEAN)(Disk->HaveLoader && Disk->HaveNvStore &&
+                                 Disk->HaveDriver && Disk->HaveMenu);
+  Disk->UefiBootable = (BOOLEAN)((Disk->EspVolumeHandle != NULL) && Disk->HaveMenu);
+
   Status = ReadEspStructures (Disk);
   if (EFI_ERROR (Status)) {
     return;
@@ -1141,16 +1207,71 @@ AnalyseDisk (
     return;
   }
 
-  CheckEspFiles (Disk);
-  Disk->FilesPresent = (BOOLEAN)(Disk->HaveLoader && Disk->HaveNvStore &&
-                                 Disk->HaveDriver && Disk->HaveMenu);
-
   if (Disk->Stage1Present && Disk->FilesPresent) {
+    //
+    // The four files are all there; now prove they are THIS build's.  Size
+    // and digest are compared against the volume the menu was loaded from
+    // (the same source install/repair copies from), so a replaced boot loader
+    // cannot pass as healthy.  Still read-only.
+    //
+    CompareEspContents (Disk);
+
+    if (Disk->FilesDiffer) {
+      Disk->Verdict = InstallVerdictFilesDiffer;
+      if (!Disk->NvStoreOk) {
+        Reason (
+          Disk,
+          "\\EFIVAR.BIN is %ld bytes, expected %d: the live NV store is not this build's "
+          "(install/repair refuses to replace it)",
+          Disk->NvStoreBytes, INSTALL_NV_STORE_BYTES
+          );
+      } else if (!Disk->MenuOk) {
+        //
+        // The boot loader is the file a Windows feature update or bcdboot
+        // replaces with bootmgfw.efi.  Name it, and say what it means: the disk
+        // boots, but not through this hypervisor.
+        //
+        if (Disk->LoaderOk && Disk->DriverOk) {
+          Reason (
+            Disk,
+            "\\EFI\\BOOT\\BOOTX64.EFI differs (boot loader replaced?) - run install/repair from the stick"
+            );
+        } else {
+          Reason (
+            Disk,
+            "\\EFI\\BOOT\\BOOTX64.EFI differs (boot loader replaced?); also %a%a - "
+            "run install/repair from the stick",
+            Disk->LoaderOk ? "" : "\\EFILDR20 ",
+            Disk->DriverOk ? "" : "\\Sse42HvDxe.efi "
+            );
+        }
+      } else {
+        Reason (
+          Disk,
+          "%a%a differ from this build's - run install/repair from the stick",
+          Disk->LoaderOk ? "" : "\\EFILDR20 ",
+          Disk->DriverOk ? "" : "\\Sse42HvDxe.efi "
+          );
+      }
+
+      return;
+    }
+
     Disk->Verdict = InstallVerdictHealthy;
     if (!Disk->BackupComplete) {
       Reason (Disk, "installed, but the backup in \\SSE42HV\\backup is incomplete: run repair");
     } else if (!Disk->EspVbrOurs) {
       Reason (Disk, "installed, but the ESP boot sector is not this build's: run repair");
+    } else if (!Disk->ContentsCompared) {
+      if (Disk->SameSourceVolume) {
+        Reason (
+          Disk,
+          "the source volume is this same ESP: file contents were not independently compared "
+          "(boot the stick to check them)"
+          );
+      } else {
+        Reason (Disk, "the source volume could not be read: the ESP files' contents were not compared");
+      }
     }
 
     return;
@@ -1366,6 +1487,235 @@ FileDigest (
   *Digest = Hash;
   File->Close (File);
   return EFI_SUCCESS;
+}
+
+/**
+  The digest of one of the three executable source files, computed at most once
+  for a given source volume.  TRUE when the source has the file, FALSE when it
+  does not (or cannot be read).
+**/
+STATIC
+BOOLEAN
+SourceFileDigest (
+  IN  EFI_HANDLE         Source,
+  IN  EFI_FILE_PROTOCOL  *SourceRoot,
+  IN  UINTN              Index,
+  OUT UINT32             *Digest,
+  OUT UINT64             *Size,
+  OUT BOOLEAN            *Cached
+  )
+{
+  if (mSourceDigests.Volume != Source) {
+    ZeroMem (&mSourceDigests, sizeof (mSourceDigests));
+    mSourceDigests.Volume = Source;
+  }
+
+  *Cached = mSourceDigests.Valid[Index];
+  if (!mSourceDigests.Valid[Index]) {
+    if (EFI_ERROR (
+          FileDigest (
+            SourceRoot,
+            mFileSpecs[Index].Name,
+            &mSourceDigests.Digest[Index],
+            &mSourceDigests.Size[Index]
+            )
+          ))
+    {
+      return FALSE;
+    }
+
+    mSourceDigests.Valid[Index] = TRUE;
+    *Cached                     = FALSE;
+  }
+
+  *Digest = mSourceDigests.Digest[Index];
+  *Size   = mSourceDigests.Size[Index];
+  return TRUE;
+}
+
+/**
+  Compare the ESP's files against the volume this boot manager was loaded from
+  - the same source install/repair copies from.  Read-only.
+
+  The three executable files (\EFILDR20, \Sse42HvDxe.efi,
+  \EFI\BOOT\BOOTX64.EFI) are compared by size AND digest: that is what makes a
+  Windows feature update or a boot-repair tool replacing BOOTX64.EFI visible.
+  \EFIVAR.BIN is compared by size only (exactly 16 KiB): it is DUET's live
+  variable store, its contents change whenever DUET flushes variables through
+  the FAT driver, and install/repair deliberately never rewrites it.
+
+  When the source volume IS this ESP (the menu was booted from the disk being
+  checked) there is no independent copy to compare against: SameSourceVolume is
+  set and the caller reports the caveat instead of pretending to have checked.
+**/
+STATIC
+VOID
+CompareEspContents (
+  IN OUT INSTALL_DISK  *Disk
+  )
+{
+  EFI_HANDLE                       Source;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SourceFs;
+  EFI_FILE_PROTOCOL                *SourceRoot;
+  EFI_FILE_PROTOCOL                *DestRoot;
+  BOOLEAN                          Ok[4];
+  BOOLEAN                          AllCompared;
+  UINTN                            Index;
+
+  ZeroMem (Ok, sizeof (Ok));
+  Disk->LoaderOk         = FALSE;
+  Disk->NvStoreOk        = FALSE;
+  Disk->DriverOk         = FALSE;
+  Disk->MenuOk           = FALSE;
+  Disk->FilesDiffer      = FALSE;
+  Disk->ContentsCompared = FALSE;
+  Disk->SameSourceVolume = FALSE;
+  Disk->CompareBytes     = 0;
+
+  Disk->NvStoreOk = (BOOLEAN)(Disk->HaveNvStore &&
+                              (Disk->NvStoreBytes == INSTALL_NV_STORE_BYTES));
+  if (!Disk->NvStoreOk) {
+    Disk->FilesDiffer = TRUE;
+  }
+
+  if (!Disk->HaveLoader || !Disk->HaveNvStore || !Disk->HaveDriver || !Disk->HaveMenu) {
+    return;                             // a missing file is its own verdict
+  }
+
+  if (EFI_ERROR (FindSourceVolume (Disk, &Source)) || (Source == NULL)) {
+    return;
+  }
+
+  if (Source == Disk->EspVolumeHandle) {
+    Disk->SameSourceVolume = TRUE;
+    return;
+  }
+
+  SourceFs   = NULL;
+  SourceRoot = NULL;
+  DestRoot   = NULL;
+  if (EFI_ERROR (gBS->HandleProtocol (Source, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SourceFs)) ||
+      (SourceFs == NULL) ||
+      EFI_ERROR (SourceFs->OpenVolume (SourceFs, &SourceRoot)) ||
+      (SourceRoot == NULL))
+  {
+    return;
+  }
+
+  if (EFI_ERROR (OpenRoot (Disk, &DestRoot)) || (DestRoot == NULL)) {
+    SourceRoot->Close (SourceRoot);
+    return;
+  }
+
+  AllCompared = TRUE;
+  for (Index = 1; Index < ARRAY_SIZE (mFileSpecs); Index++) {
+    UINT32   SourceDigest;
+    UINT32   DestDigest;
+    UINT64   SourceSize;
+    UINT64   DestSize;
+    BOOLEAN  Cached;
+
+    if (!SourceFileDigest (Source, SourceRoot, Index, &SourceDigest, &SourceSize, &Cached)) {
+      AllCompared = FALSE;
+      continue;
+    }
+
+    if (!Cached) {
+      Disk->CompareBytes += SourceSize;
+    }
+
+    if (EFI_ERROR (FileDigest (DestRoot, mFileSpecs[Index].Name, &DestDigest, &DestSize))) {
+      Disk->FilesDiffer = TRUE;         // present but unreadable: not this build's
+      AllCompared       = FALSE;
+      continue;
+    }
+
+    Disk->CompareBytes += DestSize;
+    if ((DestSize == SourceSize) && (DestDigest == SourceDigest)) {
+      Ok[Index] = TRUE;
+    } else {
+      Disk->FilesDiffer = TRUE;
+    }
+  }
+
+  Disk->LoaderOk         = Ok[1];
+  Disk->DriverOk         = Ok[2];
+  Disk->MenuOk           = Ok[3];
+  Disk->ContentsCompared = AllCompared;
+
+  SourceRoot->Close (SourceRoot);
+  DestRoot->Close (DestRoot);
+}
+
+/**
+  The CPU's TSC ticks per millisecond, from CPUID.16H (base MHz) or
+  CPUID.15H (crystal * EBX/EAX).  When the CPU model does not enumerate either
+  (a Core 2 does not), measure it once against a 10 ms gBS->Stall: the PIT is
+  accurate to well under the 1% that matters for a cost line.  Only used to
+  make the verify-cost log line human-readable; the tick count itself is always
+  logged.
+**/
+STATIC
+UINT64
+InstallTscTicksPerMs (
+  VOID
+  )
+{
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  UINT64  Hz;
+  UINT64  Start;
+  UINT64  Elapsed;
+
+  AsmCpuid (0x16, &Eax, &Ebx, &Ecx, &Edx);
+  if ((Eax >= 100) && (Eax <= 100000)) {
+    return (UINT64)Eax * 1000;
+  }
+
+  Hz = 0;
+  AsmCpuid (0x15, &Eax, &Ebx, &Ecx, &Edx);
+  if ((Eax != 0) && (Ebx != 0) && (Ecx != 0)) {
+    Hz = (UINT64)Ecx * (UINT64)Ebx / (UINT64)Eax;
+  }
+
+  if ((Hz >= 100000000ULL) && (Hz <= 10000000000ULL)) {
+    return Hz / 1000;
+  }
+
+  //
+  // No enumeration: measure.  10 ms is long enough that the PIT granularity
+  // is noise and short enough that a verify does not notice it.
+  //
+  Start = AsmReadTsc ();
+  gBS->Stall (10 * 1000);
+  Elapsed = AsmReadTsc () - Start;
+  if (Elapsed == 0) {
+    return 0;
+  }
+
+  return Elapsed / 10;
+}
+
+STATIC
+UINT32
+InstallTscToMs (
+  IN UINT64  Ticks
+  )
+{
+  UINT64  TicksPerMs;
+
+  TicksPerMs = InstallTscTicksPerMs ();
+  if (TicksPerMs == 0) {
+    return 0;
+  }
+
+  if (Ticks / TicksPerMs > 0xFFFFFFFFULL) {
+    return 0xFFFFFFFFu;
+  }
+
+  return (UINT32)(Ticks / TicksPerMs);
 }
 
 STATIC
@@ -2157,8 +2507,14 @@ InstallVerifyOnly (
   OUT    INSTALL_RESULT *Result
   )
 {
+  UINT64  StartTsc;
+
   ZeroMem (Result, sizeof (*Result));
+  StartTsc = AsmReadTsc ();
   InstallRescan (Disk);
+  Result->VerifyTsc    = AsmReadTsc () - StartTsc;
+  Result->VerifyMs     = InstallTscToMs (Result->VerifyTsc);
+  Result->CompareBytes = Disk->CompareBytes;
 
   Result->Verified = (BOOLEAN)(Disk->Verdict == InstallVerdictHealthy);
   AsciiSPrint (Result->Detail, sizeof (Result->Detail),
@@ -2321,6 +2677,8 @@ InstallVerdictName (
   switch (Verdict) {
     case InstallVerdictHealthy:
       return "healthy";
+    case InstallVerdictFilesDiffer:
+      return "ESP files differ";
     case InstallVerdictStage1Missing:
       return "stage 1 missing";
     case InstallVerdictFilesMissing:
@@ -2329,6 +2687,47 @@ InstallVerdictName (
       return "both missing";
     default:
       return "not installable";
+  }
+}
+
+VOID
+InstallVerdictSummary (
+  IN  INSTALL_DISK  *Disk,
+  OUT CHAR8         *Buffer,
+  IN  UINTN         Size
+  )
+{
+  if (Disk->Verdict != InstallVerdictFilesDiffer) {
+    AsciiSPrint (Buffer, Size, "%a", InstallVerdictName (Disk->Verdict));
+    return;
+  }
+
+  if (!Disk->NvStoreOk) {
+    AsciiSPrint (Buffer, Size, "ESP files differ: \\EFIVAR.BIN is not %d bytes", INSTALL_NV_STORE_BYTES);
+  } else if (!Disk->MenuOk) {
+    if (Disk->LoaderOk && Disk->DriverOk) {
+      AsciiSPrint (
+        Buffer,
+        Size,
+        "ESP files differ: \\EFI\\BOOT\\BOOTX64.EFI (boot loader replaced?)"
+        );
+    } else {
+      AsciiSPrint (
+        Buffer,
+        Size,
+        "ESP files differ: \\EFI\\BOOT\\BOOTX64.EFI (boot loader replaced?) and %a%a",
+        Disk->LoaderOk ? "" : "\\EFILDR20 ",
+        Disk->DriverOk ? "" : "\\Sse42HvDxe.efi"
+        );
+    }
+  } else {
+    AsciiSPrint (
+      Buffer,
+      Size,
+      "ESP files differ: %a%a",
+      Disk->LoaderOk ? "" : "\\EFILDR20 ",
+      Disk->DriverOk ? "" : "\\Sse42HvDxe.efi"
+      );
   }
 }
 
@@ -2344,12 +2743,13 @@ InstallDescribe (
     AsciiSPrint (
       Buffer,
       Size,
-      "disk %d: %ld GiB%a style=%a esp=%d verdict=%a%a%a",
+      "disk %d: %ld GiB%a style=%a esp=%d uefi=%a verdict=%a%a%a",
       (UINT32)Index,
       Disk->Bytes >> 30,
       Disk->ReadOnly ? " (ro)" : "",
       Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : (Disk->HybridMbr ? "hybrid" : "?")),
       (UINT32)Disk->EspCount,
+      Disk->UefiBootable ? "yes" : "no",
       InstallVerdictName (Disk->Verdict),
       (Disk->Reason[0] != '\0') ? " - " : "",
       Disk->Reason
@@ -2358,12 +2758,13 @@ InstallDescribe (
     AsciiSPrint (
       Buffer,
       Size,
-      "disk %d: %ld MiB%a style=%a esp=%d verdict=%a%a%a",
+      "disk %d: %ld MiB%a style=%a esp=%d uefi=%a verdict=%a%a%a",
       (UINT32)Index,
       Disk->Bytes >> 20,
       Disk->ReadOnly ? " (ro)" : "",
       Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : (Disk->HybridMbr ? "hybrid" : "?")),
       (UINT32)Disk->EspCount,
+      Disk->UefiBootable ? "yes" : "no",
       InstallVerdictName (Disk->Verdict),
       (Disk->Reason[0] != '\0') ? " - " : "",
       Disk->Reason

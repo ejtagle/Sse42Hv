@@ -2995,6 +2995,7 @@ InstallBuildScreen (
   UINTN          Row;
   INSTALL_DISK   *Disk;
   CHAR8          Name[24];
+  CHAR8          Summary[INSTALL_DETAIL_CHARS];
 
   InstallScreenReset ();
 
@@ -3005,7 +3006,7 @@ InstallBuildScreen (
   InstallLine (2, INSTALL_STYLE_DIM,
                "Writes: 446 bytes at LBA 0, the ESP boot sector, four files. Never a partition table.");
   InstallLine (3, INSTALL_STYLE_NORMAL,
-               "  #  disk                          table   ESP    stage1    files  verdict");
+               "  #  disk                    table   ESP    stage1   files  verdict");
 
   for (Row = 0; Row < INSTALL_ROW_TABLE_ROWS; Row++) {
     if (Row >= mInstallCount) {
@@ -3020,14 +3021,16 @@ InstallBuildScreen (
     InstallLine (
       INSTALL_ROW_TABLE + Row,
       (Row == mInstallSelected) ? INSTALL_STYLE_SELECT : INSTALL_STYLE_NORMAL,
-      "  %a %-2d %-27a %-7a %-6a %-9a %-5a %a",
+      "  %a %-2d %-23a %-7a %-6a %-8a %-6a %a",
       (Row == mInstallSelected) ? ">" : " ",
       (UINT32)Row,
       Name,
       Disk->GptValid ? "GPT" : (Disk->LegacyMbr ? "MBR" : (Disk->HybridMbr ? "hybrid" : "?")),
       Disk->EspCount ? "yes" : "no",
       Disk->Stage1Present ? "present" : ((Disk->MbrKind == InstallMbrForeign) ? "other" : "absent"),
-      Disk->FilesPresent ? "yes" : "no",
+      Disk->FilesPresent
+      ? (Disk->FilesDiffer ? "differ" : (Disk->ContentsCompared ? "match" : "yes"))
+      : "no",
       InstallVerdictName (Disk->Verdict)
       );
   }
@@ -3071,34 +3074,52 @@ InstallBuildScreen (
       InstallLine (INSTALL_ROW_FIRST_DETAIL + 3, INSTALL_STYLE_DIM, "");
     }
 
-    InstallLine (INSTALL_ROW_FIRST_DETAIL + 4, INSTALL_STYLE_NORMAL,
-                 "  State    : stage1 %a, files %a (loader %a, NV store %a, driver %a, menu %a)",
-                 Disk->Stage1Present ? "present" : "absent",
-                 Disk->FilesPresent ? "complete" : "incomplete",
-                 Disk->HaveLoader ? "ok" : "missing",
-                 Disk->HaveNvStore ? "ok" : "missing",
-                 Disk->HaveDriver ? "ok" : "missing",
-                 Disk->HaveMenu ? "ok" : "missing");
+    if (Disk->Stage1Present && Disk->FilesPresent) {
+      if (Disk->FilesDiffer) {
+        InstallLine (INSTALL_ROW_FIRST_DETAIL + 4, INSTALL_STYLE_WARN,
+                     "  State    : stage1 ok, files DIFFER (loader %a, NV %a, driver %a, menu %a)",
+                     Disk->LoaderOk ? "ok" : "diff",
+                     Disk->NvStoreOk ? "ok" : "size",
+                     Disk->DriverOk ? "ok" : "diff",
+                     Disk->MenuOk ? "ok" : "diff");
+      } else if (Disk->ContentsCompared) {
+        InstallLine (INSTALL_ROW_FIRST_DETAIL + 4, INSTALL_STYLE_NORMAL,
+                     "  State    : stage1 ok, files match (loader ok, NV ok, driver ok, menu ok)");
+      } else {
+        InstallLine (INSTALL_ROW_FIRST_DETAIL + 4, INSTALL_STYLE_WARN,
+                     "  State    : stage1 ok, files present (contents not compared)");
+      }
+    } else {
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 4, INSTALL_STYLE_NORMAL,
+                   "  State    : stage1 %a, files %a",
+                   Disk->Stage1Present ? "present" : "absent",
+                   Disk->FilesPresent ? "present" : "incomplete");
+    }
+
     InstallLine (INSTALL_ROW_FIRST_DETAIL + 5, INSTALL_STYLE_NORMAL,
-                 "  Verdict  : %a%a%a",
-                 InstallVerdictName (Disk->Verdict),
-                 (Disk->Reason[0] != '\0') ? " - " : "",
-                 "");
+                 "  UEFI     : %a",
+                 Disk->UefiBootable
+                 ? "yes (ESP loader present)"
+                 : ((Disk->EspVolumeHandle != NULL)
+                    ? "no (no \\EFI\\BOOT\\BOOTX64.EFI)"
+                    : "no (no ESP)"));
+
+    InstallVerdictSummary (Disk, Summary, sizeof (Summary));
+    InstallLine (INSTALL_ROW_FIRST_DETAIL + 6, INSTALL_STYLE_NORMAL,
+                 "  Verdict  : %a", Summary);
 
     if (Disk->Reason[0] != '\0') {
-      InstallWrap (Disk->Reason, INSTALL_ROW_FIRST_DETAIL + 6, 2, INSTALL_STYLE_WARN);
+      InstallWrap (Disk->Reason, INSTALL_ROW_FIRST_DETAIL + 7, 2, INSTALL_STYLE_WARN);
     } else {
-      InstallLine (INSTALL_ROW_FIRST_DETAIL + 6, INSTALL_STYLE_DIM, "");
       InstallLine (INSTALL_ROW_FIRST_DETAIL + 7, INSTALL_STYLE_DIM, "");
+      InstallLine (INSTALL_ROW_FIRST_DETAIL + 8, INSTALL_STYLE_DIM, "");
     }
   }
 
-  InstallLine (21, INSTALL_STYLE_KEY,
+  InstallLine (22, INSTALL_STYLE_KEY,
                "  [Up/Down] select   [V] verify only   [I] install/repair   [U] uninstall   [R] rescan   [Esc] back");
-  InstallLine (22, INSTALL_STYLE_DIM,
-               "  Reading a disk is safe. Installing writes 446 bytes at LBA 0 (bytes 446..511 are");
   InstallLine (23, INSTALL_STYLE_DIM,
-               "  compared and left alone), the ESP boot sector, and the four files - nothing else.");
+               "  Reading a disk is safe. Installing writes 446 B at LBA 0, the ESP boot sector and the four files.");
   InstallCentered (24, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
 
   LogInstallScreen ();
@@ -3292,6 +3313,8 @@ InstallBuildResult (
   IN INSTALL_DISK         *Disk
   )
 {
+  CHAR8  Summary[INSTALL_DETAIL_CHARS];
+
   InstallScreenReset ();
 
   InstallLine (0, INSTALL_STYLE_HEADER, "%a", Title);
@@ -3300,14 +3323,20 @@ InstallBuildResult (
   InstallLine (3, INSTALL_STYLE_NORMAL, "  Disk  : %s", Disk->Name);
   InstallLine (4, INSTALL_STYLE_NORMAL,
                "  Result: %a", Result->Detail);
+  InstallVerdictSummary (Disk, Summary, sizeof (Summary));
   InstallLine (6, INSTALL_STYLE_NORMAL,
-               "  Verdict now: %a%a%a",
-               InstallVerdictName (Disk->Verdict),
-               (Disk->Reason[0] != '\0') ? " - " : "",
-               "");
+               "  Verdict now: %a", Summary);
   if (Disk->Reason[0] != '\0') {
     InstallWrap (Disk->Reason, 7, 2, INSTALL_STYLE_DIM);
   }
+
+  InstallLine (9, INSTALL_STYLE_NORMAL,
+               "  UEFI bootable: %a",
+               Disk->UefiBootable
+               ? "yes (ESP loader present)"
+               : ((Disk->EspVolumeHandle != NULL)
+                  ? "no (no \\EFI\\BOOT\\BOOTX64.EFI)"
+                  : "no (no ESP)"));
 
   InstallLine (10, INSTALL_STYLE_NORMAL,
                "  stage1 %a   ESP boot sector %a   files written %d   unchanged %d   backup %a",
@@ -3542,6 +3571,11 @@ ShowInstall (
                InstallVerdictName (mInstallDisks[mInstallSelected].Verdict),
                (mInstallDisks[mInstallSelected].Reason[0] != '\0') ? " - " : "",
                mInstallDisks[mInstallSelected].Reason);
+      LogLine ("SSE42HV-INSTALL: verify-only contents bytes=%ld tsc=%ld ms=%u compared=%d differ=%d uefi=%d",
+               Result.CompareBytes, Result.VerifyTsc, Result.VerifyMs,
+               mInstallDisks[mInstallSelected].ContentsCompared,
+               mInstallDisks[mInstallSelected].FilesDiffer,
+               mInstallDisks[mInstallSelected].UefiBootable);
       InstallBuildResult (Result.Verified, "VERIFY ONLY (no write was performed)",
                           &Result, &mInstallDisks[mInstallSelected]);
       InstallPaint ();
@@ -3620,7 +3654,11 @@ ShowInstall (
   shipped image - the shipped build does not define this macro, and the release
   probe asserts that the screen it boots has no autotest.
 
-  Mode 1 = install on the first installable disk, 2 = uninstall, 3 = verify.
+  Mode 1 = install on the first installable disk, 2 = uninstall, 3 = verify,
+  4 = verify, repair, verify again (the content-mismatch arm: the target's ESP
+  file has been rewritten with different bytes of the same size, so mode 4's
+  first verify must report ESP files differ, the repair must rewrite it, and
+  its second verify must report healthy).
 **/
 STATIC
 VOID
@@ -3658,10 +3696,44 @@ InstallAutotest (
 
   mInstallSelected = Target;
 
+  //
+  // Paint the same table/detail screen the interactive `A` screen shows, so
+  // the autotest's COM1 capture proves the rendered verdict, the file terms
+  // and the UEFI field, not only the log strings behind them.
+  //
+  InstallBuildScreen ();
+  InstallPaint ();
+  LogLine ("SSE42HV-INSTALL: autotest table painted");
+
 #if SSE42HV_BOOTMENU_INSTALL_AUTOTEST == 3
   InstallVerifyOnly (&mInstallDisks[Target], &Result);
-  LogLine ("SSE42HV-INSTALL: autotest verify verified=%d detail=%a",
-           Result.Verified, Result.Detail);
+  LogLine ("SSE42HV-INSTALL: autotest verify verdict=%a verified=%d bytes=%ld tsc=%ld ms=%u detail=%a",
+           InstallVerdictName (mInstallDisks[Target].Verdict), Result.Verified,
+           Result.CompareBytes, Result.VerifyTsc, Result.VerifyMs, Result.Detail);
+#elif SSE42HV_BOOTMENU_INSTALL_AUTOTEST == 4
+  {
+    INSTALL_RESULT  RepairResult;
+    INSTALL_RESULT  VerifyResult;
+
+    InstallVerifyOnly (&mInstallDisks[Target], &Result);
+    LogLine ("SSE42HV-INSTALL: autotest verify-before-repair verdict=%a verified=%d bytes=%ld tsc=%ld ms=%u detail=%a",
+             InstallVerdictName (mInstallDisks[Target].Verdict), Result.Verified,
+             Result.CompareBytes, Result.VerifyTsc, Result.VerifyMs, Result.Detail);
+
+    ZeroMem (&RepairResult, sizeof (RepairResult));
+    (VOID)InstallApply (&mInstallDisks[Target], &RepairResult);
+    LogLine ("SSE42HV-INSTALL: autotest repair verified=%d files=%d unchanged=%d detail=%a",
+             RepairResult.Verified, (UINT32)RepairResult.FilesWritten,
+             (UINT32)RepairResult.FilesUnchanged, RepairResult.Detail);
+
+    InstallVerifyOnly (&mInstallDisks[Target], &VerifyResult);
+    LogLine ("SSE42HV-INSTALL: autotest verify-after-repair verdict=%a verified=%d bytes=%ld tsc=%ld ms=%u detail=%a",
+             InstallVerdictName (mInstallDisks[Target].Verdict), VerifyResult.Verified,
+             VerifyResult.CompareBytes, VerifyResult.VerifyTsc, VerifyResult.VerifyMs,
+             VerifyResult.Detail);
+
+    CopyMem (&Result, &RepairResult, sizeof (Result));
+  }
 #elif SSE42HV_BOOTMENU_INSTALL_AUTOTEST == 2
   (VOID)InstallUninstall (&mInstallDisks[Target], &Result);
   LogLine ("SSE42HV-INSTALL: autotest uninstall restored_mbr=%d restored_vbr=%d files=%d detail=%a",

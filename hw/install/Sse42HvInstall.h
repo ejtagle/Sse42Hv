@@ -12,6 +12,13 @@
       verify it;
     * repair: the same operation is idempotent, so running it on an installed
       disk re-verifies and rewrites only what is missing or different;
+    * verify: re-scan read-only and compare the four ESP files with the source
+      volume (the running stick), by size + digest for the three executable
+      files and by size for the live NV store.  A file that is present but not
+      this build's is its own verdict - `ESP files differ`, naming the file -
+      never `healthy`.  The scan also reports whether the disk is UEFI-bootable
+      (the generic ESP loader exists), a field independent of the legacy
+      verdict because UEFI firmware never executes LBA 0;
     * uninstall: restore the backed-up sector-0 code bytes, the ESP's original
       boot sector and the files that were replaced.
 
@@ -48,7 +55,7 @@
 
 #define INSTALL_PATH_CHARS      72
 #define INSTALL_NAME_CHARS      72
-#define INSTALL_REASON_CHARS    96
+#define INSTALL_REASON_CHARS    160
 #define INSTALL_DETAIL_CHARS    160
 
 //
@@ -90,12 +97,19 @@ typedef enum {
 } INSTALL_MBR_KIND;
 
 /**
-  The verdict the screen shows.  The first four are installable states (install
-  or repair makes them healthy); the last one is a refusal with a reason.
+  The verdict the screen shows.  Every state except NotInstallable is
+  installable (install or repair makes it healthy); NotInstallable is a refusal
+  with a reason.
+
+  Healthy and FilesDiffer are deliberately distinct: "the four files are there
+  but one of them is not this build's" is a different break from "a file is
+  missing", because the repair is the same but the cause - a boot loader a
+  Windows feature update replaced, for instance - is worth naming.
 **/
 typedef enum {
   InstallVerdictNotInstallable = 0,
-  InstallVerdictHealthy,        ///< stage 1 + all four ESP files present
+  InstallVerdictHealthy,        ///< stage 1 + four files present, contents match
+  InstallVerdictFilesDiffer,    ///< all four present, contents not this build's
   InstallVerdictStage1Missing,  ///< ESP files present, MBR code area is zeroes
   InstallVerdictFilesMissing,   ///< stage 1 present, one or more ESP files absent
   InstallVerdictBothMissing     ///< neither: a fresh ESP from this feature's view
@@ -159,12 +173,40 @@ typedef struct {
   BOOLEAN                     BackupPresent;
   BOOLEAN                     BackupComplete;
 
+  //
+  // Independent of the legacy-boot verdict: on a UEFI machine the firmware
+  // never executes LBA 0, it reads the GPT and loads \EFI\BOOT\BOOTX64.EFI.
+  // TRUE when that file is present on this disk's ESP (the generic ESP loader
+  // path), FALSE otherwise - including on a disk refused for the legacy path.
+  //
+  BOOLEAN                     UefiBootable;
+
+  //
+  // What the ESP's files actually hold.  The three executable files are
+  // compared by size AND digest against the volume this boot manager was
+  // loaded from; \EFIVAR.BIN is compared by size only (16 KiB), because it is
+  // DUET's live variable store: its contents legitimately change on every
+  // boot where DUET flushes variables through the FAT driver, so digesting it
+  // would report every booted disk as broken and install would refuse to
+  // "repair" it (it creates the store once and never rewrites it).
+  //
+  BOOLEAN                     LoaderOk;             ///< \EFILDR20 contents match
+  BOOLEAN                     NvStoreOk;            ///< \EFIVAR.BIN is exactly 16 KiB
+  BOOLEAN                     DriverOk;             ///< \Sse42HvDxe.efi contents match
+  BOOLEAN                     MenuOk;               ///< \EFI\BOOT\BOOTX64.EFI matches
+  BOOLEAN                     FilesDiffer;          ///< present, but not this build's
+  BOOLEAN                     ContentsCompared;     ///< the three code files were digested
+  BOOLEAN                     SameSourceVolume;     ///< the source IS this ESP: no independent check
+  UINT64                      NvStoreBytes;
+  UINT64                      CompareBytes;         ///< bytes the comparison streamed
+
   INSTALL_VERDICT             Verdict;
   CHAR8                       Reason[INSTALL_REASON_CHARS];
 } INSTALL_DISK;
 
 /**
-  What one install / uninstall did, for the result screen and the COM1 log.
+  What one install / uninstall / verify did, for the result screen and the
+  COM1 log.
 **/
 typedef struct {
   BOOLEAN     BackupWritten;
@@ -177,6 +219,14 @@ typedef struct {
   BOOLEAN     RestoredMbr;
   BOOLEAN     RestoredVbr;
   UINTN       FilesRestored;
+  //
+  // Verify-only cost, so the COM1 log records what the content comparison
+  // streamed and how long the rescan took.  VerifyMs is 0 only when even the
+  // 10 ms Stall calibration fails; VerifyTsc is always valid.
+  //
+  UINT64      CompareBytes;
+  UINT64      VerifyTsc;
+  UINT32      VerifyMs;
   CHAR8       Detail[INSTALL_DETAIL_CHARS];
 } INSTALL_RESULT;
 
@@ -232,8 +282,16 @@ InstallApply (
 /**
   Verify only: re-scan the disk and report, writing nothing.
 
+  The re-scan compares the three executable ESP files' size AND digest (and
+  the NV store's size) against the volume this boot manager was loaded from,
+  so a replaced boot loader is a distinct verdict - ESP files differ - and not
+  healthy.  When that source volume is the disk's own ESP the comparison is
+  degenerate and the reason line says so; boot the stick for an independent
+  check.
+
   @param[in,out] Disk    The disk; its Verdict is refreshed.
-  @param[out]    Result  Result->Verified is TRUE when the disk is healthy.
+  @param[out]    Result  Result->Verified is TRUE only for a healthy disk;
+                         CompareBytes/VerifyTsc/VerifyMs record the cost.
 **/
 EFI_STATUS
 InstallVerifyOnly (
@@ -261,6 +319,19 @@ InstallUninstall (
 CONST CHAR8 *
 InstallVerdictName (
   IN INSTALL_VERDICT  Verdict
+  );
+
+/**
+  The verdict as the one line the detail pane and the result screen show.  For
+  ESP files differ it names the file that is not this build's, so the operator
+  reads "\\EFI\\BOOT\\BOOTX64.EFI (boot loader replaced?)" instead of a generic
+  "contents differ".
+**/
+VOID
+InstallVerdictSummary (
+  IN  INSTALL_DISK  *Disk,
+  OUT CHAR8         *Buffer,
+  IN  UINTN         Size
   );
 
 /**
