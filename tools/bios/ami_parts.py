@@ -128,11 +128,38 @@ def find_abc(image):
                    "begin_lo": begin_lo, "begin_hi": begin_hi}
 
 
-def part_offset(lo, hi, image_len):
+def load_base(image, abc):
+    """Where the image is mapped in the 1 MiB real-mode space.
+
+    An AMI95 part link is a real-mode seg:off pointer into that space, not a
+    file offset.  The image occupies the top of it: base = 0x100000 - size
+    (0 for 1 MiB, 0x80000 for the 512 KiB G31/G41 builds).  The ABC header's
+    own first link says whether this image's links are physical or already
+    image-relative.  Same rule as hw/bios/vtx_rom_analyse.c AmiLoadBase.
+    """
+    size = len(image)
+    if size > 0x100000:
+        return 0
+    base = 0x100000 - size
+    first = (abc["begin_hi"] << 4) + abc["begin_lo"]
+    if first < size:
+        return 0
+    if first >= base and first - base < size:
+        return base
+    return 0
+
+
+def part_offset(lo, hi, image_len, base=0):
     """seg:off -> file offset.  1 MiB images use 16-byte paragraphs."""
     if image_len > 0x100000:
         return (hi << 16) + lo
-    return (hi << 4) + lo
+    raw = (hi << 4) + lo
+    if raw < base:
+        return None
+    raw -= base
+    if raw >= image_len:
+        return None
+    return raw
 
 
 def walk_parts(image, limit=0x80):
@@ -140,11 +167,12 @@ def walk_parts(image, limit=0x80):
     abc_off, abc = find_abc(image)
     if abc is None:
         raise ValueError("no AMIBIOSC ABC header in the image")
-    offset = part_offset(abc["begin_lo"], abc["begin_hi"], len(image))
+    base = load_base(image, abc)
+    offset = part_offset(abc["begin_lo"], abc["begin_hi"], len(image), base)
     parts = []
     seen = set()
     for index in range(limit):
-        if offset in seen or offset + 0x14 > len(image):
+        if offset is None or offset in seen or offset + 0x14 > len(image):
             break
         seen.add(offset)
         pre_lo, pre_hi, csize, pid, comp, real_cs, rom_size, exp_size = \
@@ -154,5 +182,5 @@ def walk_parts(image, limit=0x80):
         parts.append(part)
         if pre_lo == 0xFFFF or pre_hi == 0xFFFF:
             break
-        offset = part_offset(pre_lo, pre_hi, len(image))
+        offset = part_offset(pre_lo, pre_hi, len(image), base)
     return abc_off, abc, parts

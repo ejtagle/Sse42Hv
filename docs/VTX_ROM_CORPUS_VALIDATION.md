@@ -506,3 +506,268 @@ be committed.
 * **The secondary corpus is stock, not Xeon-patched.** For the analyser's question
   the difference is immaterial (and §4.4 proves it on the pairs where both exist),
   but it is not the corpus the page distributes.
+
+---
+
+## 8. Round 2 — the five local gaps fixed
+
+**Status:** the five confirmation shapes of §4.3 are fixed in the committed
+analyser, and the same 26-image corpus was re-run. The six ASUS answers are
+**byte-for-byte unchanged** (§8.3); **all 20 refusals moved off the wall they
+were stuck on**, and none became an answer, because the next gate is a real
+one: the twelve non-ASUS AMI images now stop at `AMI_NO_CROSS_CHECK` (the check
+was deliberately not weakened, §8.5) and the Award images stop at their
+by-design `AWARD_NEEDS_FSEG` or at the 945-era checksum shape (§8.6).
+**Labels:** **[proved]** measured with the committed analyser on the named image
+or fixture; **[inferred]** the reading stated.
+
+### 8.1 The five rules, and why each is structural
+
+| # | old behaviour | new rule | why it is structural | effect on the 26 |
+|---|---|---|---|---|
+| 1 | `AmiPartOffset` treated `(Hi<<4)+Lo` as a file offset for every image ≤ 1 MiB. It never formed a load base, so a 512 KiB image's links (`0x80000-0xFFFFF`) were read as out-of-image offsets and the chain died | `Base = 0x100000 - ImageSize`; the ABC header's own first link decides whether the chain is physical (link ≥ ImageSize, subtract Base) or image-relative (link inside the image, base 0); every link is range-checked | The base is a function of the image size, not a constant; the header's link is the image's own statement of its address space. A 1 MiB image necessarily has Base 0 (every seg:off is < 0x100000), so it cannot move | **4** `BAD_CHAIN` → `NO_CROSS_CHECK`: ASRock G31M-GS, Biostar G31-M7 ×3. Parts walked: 15/16/16/15 (was 0) |
+| 2 | `mov bx,8; div bx` searched in `[AndBx, AndBx+0x80)` | Search the enclosing **RUN_CSEG block** (start/end read from the SLAB container) for the full idiom `mov ax,bx; xor dx,dx; mov bx,8; div bx; mov cl,dl` | Function boundaries do not bound this: the anchor's own routine ends 5 ret/retf instructions before the divide helper in ASUS (which already answers) and 3 in ASRock. The block is the structural unit that contains both; the 11-byte idiom makes the block-wide match more specific, not less. Measured distance: 119 bytes (ASUS), 129 (ASRock/Biostar/ECS) | **8** `NO_DECODER` → `NO_CROSS_CHECK`: ASRock ×4, Biostar P43-A7 ×2, ECS ×2 |
+| 3 | Award reset vector must be exactly `EA 5B E0 00 F0` | `EA <off16> <seg16>` with `seg == F000` and target `< 0xFFF0`, **or** `E9 <rel16>` with target `(0xFFF3+rel) & 0xFFFF < 0xFFF0`; then `*MRB*` at EOF-11 and `Award BootBlock` are still required | A reset vector is a control transfer out of the 16-byte cell at F000:FFF0 into the F-segment, not one literal. The form and target are validated; the marker that follows is unchanged | **7** `UNKNOWN_CORE` → 6 × `AWARD_NEEDS_FSEG` + GA-945P-S3 `AWARD_NO_CHECKSUM` |
+| 4 | decoded 0x5000 must contain `"Phoenix - AwardBIOS"`, then `v6.00PG` anywhere in the component | Banner = prefix + optional suffix; prefixes `Phoenix - AwardBIOS` and `Award Modular BIOS`; the suffix is reported in `BiosVersion`; an explicit non-6.00PG suffix is refused, an absent suffix is not | A banner is an identity prefix plus a version field, and the container/marker/checksum are the structural Award evidence. The GA-8I945GMBX banner is `Award Modular BIOS v6.00PG` | **1** `AWARD_NO_SYSTEM_BIOS` → `AWARD_NO_CHECKSUM` (GA-8I945GMBX) |
+| 5 | item title must equal one of three literals (case-sensitive) | Whole NUL-terminated string matches `[Intel(R) | Intel ] (Virtualization Technology | Virtualization Tech | Vanderpool Technology | Vanderpool)` + optional trailing punctuation, case-insensitively; Award records must point at it with their **Name** field | The string boundary is the item name, and the body is the English item name; help text is a different, longer string and a translated title has different words. No substring search | no corpus movement (the 12 AMI images stop at cross-check first). Fixtures pin the ASRock `tech.` spelling and both negative controls |
+
+### 8.2 The 512 KiB bug, stated exactly
+
+**What the code assumed [proved]:** for `ImageSize <= 0x100000`,
+`AmiPartOffset` returned `(Hi << 4) + Lo` and the walker used that as a file
+offset. That is only correct when the image fills the 1 MiB real-mode space
+(load base 0). A 512 KiB image is mapped at `0x80000-0xFFFFF`, so its links are
+physical addresses and need `-0x80000`; the old code never subtracted anything
+and therefore "computed the load base as if the image were 1 MiB" (base 0)
+rather than `0x100000 - ImageSize`.
+
+**The correct rule [proved]:** `Base = 0x100000 - ImageSize` for images up to
+1 MiB. The ABC header's first link tells which convention the image uses: if it
+is inside the file the chain is image-relative (base 0); if it is in the
+top-mapped window (`>= ImageSize` and `link - Base < ImageSize`) the base is
+subtracted. Every link is rejected if it falls below the base or outside the
+image.
+
+**Evidence [proved]:** `bio_g31m7.ROM`: ABC at `0x5FFEA`, first link
+`0xDF83C`, part header at `0x5F83C = 0xDF83C - 0x80000` (pre=DA1B:0010,
+csize=0x798, id=0x08, stored). `asrock_g31mgs.ROM`: `0xE783C -> 0x6783C`.
+The analyser now records `ami.load_base` as evidence: **524288 (0x80000)** with
+header links **0xE783C / 0xDF83C** on those four images.
+
+**1 MiB images are unaffected [proved]:** their `(Hi<<4)+Lo` is always
+`< 0x100000 = ImageSize`, so the rule returns base 0 and the offset is the same
+number as before. The analyser's `ami.load_base` evidence on the ASUS 0408
+control is 0 with header link `0xB01F4`; all 14 one-MiB AMI images walk the same
+part count before and after (20, 21, 19, 24, 19, 21 …). The Python reference
+`tools/bios/ami_parts.py` carries the same rule.
+
+### 8.3 Corpus delta — before and after
+
+| verdict | before | after |
+|---|---|---|
+| `ANSWER` | 6 | **6** |
+| `REFUSED_AMI_NO_DECODER` | 8 | 0 |
+| `REFUSED_AMI_BAD_CHAIN` | 4 | 0 |
+| `REFUSED_UNKNOWN_CORE` | 7 | 0 |
+| `REFUSED_AWARD_NO_SYSTEM_BIOS` | 1 | 0 |
+| `REFUSED_AMI_NO_CROSS_CHECK` | 0 | **12** |
+| `REFUSED_AWARD_NEEDS_FSEG` | 0 | **6** |
+| `REFUSED_AWARD_NO_CHECKSUM` | 0 | **2** |
+
+Per image (`corpus_vtx_analyse.py` over the 26 images, run before and after):
+
+| image | before | after | derived token → bit (refused, unconfirmed) |
+|---|---|---|---|
+| P5G41T-M LX2/GB 0408/0504 ORIG+771, P5K, P5K SE | ANSWER | **ANSWER** | unchanged (§8.4) |
+| ASRock P45DE | `AMI_NO_DECODER` | `AMI_NO_CROSS_CHECK` | `0x16BB` → ext `0x57`/3, mask `0x0008` |
+| ASRock P43C-ME | `AMI_NO_DECODER` | `AMI_NO_CROSS_CHECK` | `0x1644` → ext `0x48`/4, mask `0x0010` |
+| ASRock G41M-GS | `AMI_NO_DECODER` | `AMI_NO_CROSS_CHECK` | `0x161A` → ext `0x43`/2, mask `0x0004` |
+| ASRock G41C-S | `AMI_NO_DECODER` | `AMI_NO_CROSS_CHECK` | `0x15FC` → ext `0x3F`/4, mask `0x0010` |
+| ASRock G31M-GS | `AMI_BAD_CHAIN` | `AMI_NO_CROSS_CHECK` | `0x15B3` → ext `0x36`/3, mask `0x0008` |
+| Biostar P43-A7 ×2 | `AMI_NO_DECODER` | `AMI_NO_CROSS_CHECK` | `0x15FD` → ext `0x3F`/5, mask `0x0020` |
+| Biostar G31-M7 (G31CM201, 09/25/09) | `AMI_BAD_CHAIN` | `AMI_NO_CROSS_CHECK` | `0x1547` → ext `0x28`/7, mask `0x0080` |
+| Biostar G31-M7 (07/31/08) | `AMI_BAD_CHAIN` | `AMI_NO_CROSS_CHECK` | `0x1536` → ext `0x26`/6, mask `0x0040` |
+| ECS G41T-M6 ×2 | `AMI_NO_DECODER` | `AMI_NO_CROSS_CHECK` | `0x15B8` → ext `0x37`/0, mask `0x0001` (byte `0xB7` is covered by this image's own 34-entry exclusion table; §8.5) |
+| Gigabyte GA-965P-DQ6 ×2, GA-EP45-DQ6, GA-G31-S3L, GA-G31M-ES2L, GA-EP41T-USB3 | `UNKNOWN_CORE` | `AWARD_NEEDS_FSEG` | Award; no F-segment supplied |
+| Gigabyte GA-945P-S3 | `UNKNOWN_CORE` | `AWARD_NO_CHECKSUM` | Award; 945-era checksum loop is a different shape |
+| Gigabyte GA-8I945GMBX | `AWARD_NO_SYSTEM_BIOS` | `AWARD_NO_CHECKSUM` | Award; same 945-era checksum shape |
+
+The last 8 are **not answers** and cannot be: Award item derivation needs a live
+F-segment (§5 of [`VTX_ROM_ANALYSER.md`](VTX_ROM_ANALYSER.md)). The three
+predicted movements were **8 (gap 2), 7 (gap 3) and 4 (gap 1)** and all three
+landed exactly. Gap 5 moved no corpus number, for the stated reason: the item
+string is checked after the cross-check, which none of the 12 passes yet.
+
+### 8.4 The six answering images are unchanged (regression baseline)
+
+| image | bank | index | bit | mask | token | cross-check |
+|---|---|---|---|---|---|---|
+| P5G41T-M LX2/GB 0408 ORIG / 771 / 0504 ORIG / 771 | extended | `0x2B` | 7 | `0x0080` | `0x155F` | `0x8300` |
+| P5K (AHCI mod) | extended | `0x4E` | 3 | `0x0008` | `0x1673` | `0x3700` |
+| P5K SE (771) | extended | `0x4B` | 3 | `0x0008` | `0x165B` | `0x36E0` |
+
+Every field in the JSON summary is identical before and after (verdict, bank,
+index, bit, mask, token, cross-check token), and the SHA-256 of every image was
+identical before and after the run. `0x2A`/7 is the *control* board
+(P5G41T-M LX, ten packages + 1101); the corpus's four LX2/GB images derive
+`0x2B`/7, and that is also unchanged. The full local acceptance run is
+**1056 checks / 0 failures**, 231 LH5 parts byte-identical, 5 rejected by both
+decoders — the same 231/5 as before; the increase is the new fixtures (§8.7).
+
+### 8.5 What the cross-check would need, with evidence
+
+All twelve non-ASUS AMI images now reach `AmiCrossCheck` and stop there. The
+check demands: `mov ax,<token>; lcall <the exact setup-reader entry>`, a token of
+a different width from the writer's, and `cmp al,bl` (`38 D8`) within 14 bytes.
+The evidence below was read from the decoded SLAB of every image after the five
+fixes. **[proved]**
+
+| image | writer token | reader entry | exact-entry width-8 read → compare | second width-8 token → compare | ASRock +0xC read |
+|---|---|---|---|---|---|
+| ASRock P45DE | `0x16BB` | `F000:7628` | `0x8300` → `cmp al,ah` at +18 | `0x8358` → `cmp al,bh` at +8 | `0x8268` at `F000:7634` (+12), 8 sites |
+| ASRock P43C-ME | `0x1644` | `F000:7658` | `0x8300` → `cmp al,ah` +18 | `0x8688` → `cmp al,bh` +8 | `0x8268` (+12) |
+| ASRock G41M-GS | `0x161A` | `F000:73DE` | `0x8300` → `cmp al,ah` +18 | `0x8650` → `cmp al,bh` +8 | `0x8268` (+12) |
+| ASRock G41C-S | `0x15FC` | `F000:73CE` | `0x8300` → `cmp al,ah` +18 | `0x8630` → `cmp al,bh` +8 | `0x8268` (+12) |
+| ASRock G31M-GS | `0x15B3` | `F000:784E` | `0x8300` → `cmp al,ah` +18 | `0x8278` → `cmp al,bh` +8 | `0x8268` (+12) |
+| Biostar P43-A7 ×2 | `0x15FD` | `F000:76B2` | `0x8300` → `cmp al,ah` +18 | `0x8648` → `cmp al,bh` +8 | – |
+| ECS G41T-M6 ×2 | `0x15B8` | `F000:73BE` | `0x8300` → `cmp al,ah` +18 | `0x8600` → `cmp al,bh` +8 | – |
+| Biostar G31-M7 (201, 09/25) | `0x1547` | `F000:788E` | `0x8300` → `cmp al,ah` +18 | `0x82A8` → `cmp al,bh` +8 | – |
+| Biostar G31-M7 (07/31/08) | `0x1536` | `F000:780E` | `0x8300` → `cmp al,ah` +18 | `0x82E0` → `cmp al,bh` +8 | – |
+
+Representative bytes (ECS G41T-M6, decoded SLAB `0x35FE`):
+
+```
+B8 00 83          mov ax,0x8300
+9A BE 73 00 F0    lcall F000:73BE          <- the exact writer reader entry
+1E 68 00 F0 1F    push ds ; push F000 ; pop ds
+8A 26 BA 02       mov ah,[0x02BA]          <- the byte to compare against
+1F                pop ds
+38 E0             cmp al,ah                <- at token_site+18, outside +14
+74 12             je ...
+0F B6 DC          movzx bx,ah
+B8 00 83 9A CA 73 00 F0   mov ax,0x8300 ; lcall F000:73CA  (reader+0xC)
+E8 62 02          call ...
+```
+
+The same bytes with `38 D8` (ASUS 0408, `0x13DD0`) are the shape the current
+check already accepts:
+
+```
+B8 00 83 9A C8 92 00 F0    mov ax,0x8300 ; lcall F000:92C8
+38 D8 74 12                cmp al,bl ; je ...
+```
+
+So the cross-check needs to be tolerant of **three structural facts**, and no
+more:
+
+1. **The compare register is not fixed.** The corpus compares AL against AH
+   (`38 E0`) or BH (`38 F8`); ASUS compares against BL (`38 D8`). The evidence is
+   still "the returned byte is compared byte-wise with another 8-bit value".
+2. **The compare is not necessarily 14 bytes away.** The 10-byte DS/segment
+   prefix that loads AH puts `cmp al,ah` at +18; the `cmp al,bh` form is at +8.
+   The structural bound is the end of the enclosing basic block (first
+   branch/return after the `lcall`), not a byte count.
+3. **Several wide tokens may match.** Each of the 12 carries two different
+   width-8 tokens (`0x8300` and the `0x82xx/0x86xx` one). They agree on the
+   width class (8), so they corroborate the width rule; the current
+   `MatchToken != Token → ambiguous` branch would turn that agreement into a
+   refusal. The next round must decide that agreeing width classes are evidence
+   and only disagreeing widths are ambiguous.
+
+**The trap for the next round: P5K / P5K SE.** A register-agnostic widening is
+not enough by itself. The two P5K images (which must keep answering) contain
+`0x8300`/`cmp al,ah` at +18 and `0x82C0`/`cmp al,bh` at +8 *and* the width-3
+tokens `0x3700`/`0x36E0` with `cmp al,bl` at +8 that the current check uses. A
+rule that accepts every AL compare and then requires a single width would call
+those three different widths (3, 6, 8) ambiguous and **lose the P5K answer**.
+The P5K `0x3700` context is `B8 00 37 9A ... 38 D8 76 02 86 C3` (compare, `jbe`,
+`xchg bl,al`) — a clamp-looking helper, not obviously the setup-reader
+cross-check. Any relaxation must re-establish why that site is or is not the
+same proof before it is relied on. **A refusal still beats a guess.**
+
+**Entry-point tolerance is optional, not required, for these twelve:** every one
+has the wide-token read through the exact writer entry, so the +0xC read is not
+needed to pass. If the next round does use the ASRock `0x8268` site, the rule is
+"an entry inside the same ret-terminated reader routine" (the +0xC entry is the
+same routine entered 12 bytes in), which is structural; the `0x8268` site has no
+`cmp al,r8` within 24 bytes, so it would still need (2).
+
+**Measured consequence [counterfactual, not committed]:** a scratch copy of the
+committed source with one change — `AmiCrossCheck` returns TRUE — makes **all
+twelve answer** with the §8.3 bits (`0x57`/3, `0x48`/4, `0x43`/2, `0x3F`/4,
+`0x36`/3, `0x3F`/5, `0x28`/7 ×2, `0x26`/6, `0x37`/0), with checksum kind
+`AMI 0x3E/0x3F` and coverage covering the byte. Nothing else was relaxed, and
+the ASRock spelling is exercised in that run: without gap 5 the G41-family
+ASRock images would then stop at `AMI_NO_ITEM_STRING`. The cross-check is
+therefore the **only** remaining gate between these twelve images and answers;
+that is why it must be widened by evidence, not bypassed. The counterfactual is
+in `tmp/` and was never committed.
+
+**Correction to §4.5's ECS late trap [proved by the counterfactual]:** the ECS
+G41T-M6 image's own exclusion table has **34** entries and starts
+`2E 2F 33 34 35 36 3E 3F 54 60 62 68 70 A9 C0..D3`; `0xB7` is **not** in it, so
+the derived byte `0xB7` is covered by `0x3E/0x3F` and ECS passes the checksum
+gate. The round-1 sentence that ECS would be refused by
+`AMI_CHECKSUM_NOT_COVER` assumed the ASUS-family table; the table is per image,
+as the design says. The twelve tables differ in length (32-84 entries) and
+contents, and every derived byte is covered by its own image's table.
+
+### 8.6 Award banners actually carried by the corpus
+
+| image | decoded 0x5000 banner | version reported |
+|---|---|---|
+| 7 Gigabyte `E9` images + GA-8I945GMBX | `Award Modular BIOS v6.00PG` | `v6.00PG` |
+| Dell 713D1P53 / 713D1S50 (controls, not in the 26) | `Phoenix - AwardBIOS v6.00PG` | `v6.00PG` |
+
+**Correction to the round-1 wording:** GA-8I945GMBX does carry `v6.00PG`; what it
+lacks is the `Phoenix - AwardBIOS` *prefix*, and that is what the old exact-string
+test refused. No image in the corpus carries a prefix with an **empty** suffix;
+the optional-suffix path is proved by the `award_banner_no_version.rom` fixture
+(empty version, same structural core, same `AWARD_NEEDS_FSEG` gate), not by a
+real image. GA-8I945GMBX now gets past the banner and stops at
+`AWARD_NO_CHECKSUM`, the 945-era checksum loop being a shape this module does
+not know. It still does not answer, and could not without an F-segment.
+
+### 8.7 New CI fixtures, and what still refuses
+
+All generated from constants by `tools/bios/mk_vtx_fixture.py`; no ROM bytes are
+committed.
+
+| fixture | shape | asserted result |
+|---|---|---|
+| `ami_512k_load_base.rom` | 512 KiB image, every part link stored as a 1 MiB physical address | the baseline answer (`0x2A`/7/`0x0080`, `0x37-0xF5`) |
+| `ami_decoder_129.rom` | divide-by-8 helper at anchor+129 (the corpus distance) | baseline answer |
+| `ami_decoder_0x180.rom` | helper at anchor+0x180, beyond any near window | baseline answer |
+| `ami_title_asrock.rom` | `Intel(R) Virtualization tech.` | baseline answer |
+| `ami_title_vanderpool.rom` | `Vanderpool Technology` | baseline answer |
+| `ami_help_only.rom` | the phrase only inside a long help sentence | `REFUSED_AMI_NO_ITEM_STRING` |
+| `ami_other_language.rom` | `Intel(R) Virtualisierungstechnik` | `REFUSED_AMI_NO_ITEM_STRING` |
+| `award_e9_vector.rom` | `E9 disp16` reset vector + `*MRB*` | `REFUSED_AWARD_NEEDS_FSEG`, core 6.00PG |
+| `award_bad_vector.rom` | `E9 00 00` jumps back into the vector cell | `REFUSED_UNKNOWN_CORE` |
+| `award_modular_bios.rom` | `Award Modular BIOS v6.00PG` | `REFUSED_AWARD_NEEDS_FSEG`, version `v6.00PG` |
+| `award_banner_no_version.rom` | `Award Modular BIOS` + NUL | `REFUSED_AWARD_NEEDS_FSEG`, version empty |
+| `award_451pg.rom` | explicit `v4.51PG` | `REFUSED_UNKNOWN_CORE` |
+| `fseg_help_only.bin` | the phrase is only a record's Help string | `REFUSED_AWARD_NO_ITEM` |
+| `fseg_translated.bin` | translated item label | `REFUSED_AWARD_NO_ITEM` |
+
+**CI:** the fixture matrix goes from **197 to 327 checks**, all passing; the LH5
+differential on fixtures goes from 18 parts to **39 parts (+1 deliberately broken
+link)**, still byte-identical between C and Python. The local acceptance run is
+**1056 checks / 0 failures** (the extra 130 are the same new fixtures), 231
+real parts byte-identical, 5 rejected by both decoders.
+
+**What still refuses, and why [proved]:**
+
+* **12 non-ASUS AMI images** at `AMI_NO_CROSS_CHECK`: the cross-check evidence
+  exists (§8.5) but the check is not yet tolerant of it; unchanged by design in
+  this round. The derived tokens/bits above are *derived, unconfirmed* and must
+  not be used to flip a bit.
+* **2 Gigabyte 945-era images** (`GA-945P-S3`, `GA-8I945GMBX`) at
+  `AWARD_NO_CHECKSUM`: the checksum loop is a 945-era shape, not the 0x2E/0x2F
+  loop the analyser knows.
+* **6 Gigabyte images** at `AWARD_NEEDS_FSEG`: the by-design refusal. Award item
+  derivation still needs a live F-segment dump.
+
+Reproduction: the commands of §6, with `--manifest` pointing at the 26-image
+manifest and the same `mkdir`-free, read-only driver. The driver still hashes
+every image before and after; all 26 hashes were unchanged.

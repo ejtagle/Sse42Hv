@@ -244,6 +244,41 @@ def test_fixtures(exe, fixture_dir):
     check(values["cross_check_token"] == "0x1157",
           "ami_std_40_width8: cross-check token %s" % values.get("cross_check_token"))
 
+    # 2c. The five shapes the multi-vendor corpus exposed (round 2).
+    #     Gap 1: a 512 KiB image whose links are physical addresses; the base
+    #     is derived from the image size, and the answer is the same one the
+    #     1 MiB baseline derives.
+    values = analyse(exe, fixture("ami_512k_load_base.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_512k_load_base")
+    check(num(values, "setup_token") == 0x1557, "ami_512k_load_base: token")
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    check("ami.load_base" in facts, "ami_512k_load_base: load-base evidence missing")
+
+    #     Gap 2: the divide-by-8 helper at anchor+129 (the corpus shape) and at
+    #     a distance no fixed near window covers, proving the block bound.
+    for name in ("ami_decoder_129.rom", "ami_decoder_0x180.rom"):
+        values = analyse(exe, fixture(name))
+        expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                      name)
+        check(num(values, "setup_token") == 0x1557, "%s: token" % name)
+
+    #     Gap 5: ASRock's lower-case "tech." and the P5K "Vanderpool Technology"
+    #     are titles; the same phrase inside a help sentence and a translated
+    #     title are not.
+    for name, text in (("ami_title_asrock.rom", "ASRock spelling"),
+                       ("ami_title_vanderpool.rom", "Vanderpool Technology")):
+        values = analyse(exe, fixture(name))
+        expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                      name)
+        check(num(values, "setup_token") == 0x1557, "%s: token (%s)" % (name, text))
+
+    for name in ("ami_help_only.rom", "ami_other_language.rom"):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse" % name)
+        check(values["reason"] == "REFUSED_AMI_NO_ITEM_STRING",
+              "%s: reason %s" % (name, values["reason"]))
+
     # 3. Refusals.  Every one names its own reason and never guesses.
     cases = [
         ("ami_bad_lh5.rom", "REFUSED_AMI_LH5_FAILED", "Kraft"),
@@ -278,6 +313,46 @@ def test_fixtures(exe, fixture_dir):
     check(values["bios_version"] == "v6.00PG", "award: banner %r" % values["bios_version"])
     check(num(values, "award_member_count") == 1, "award: one member")
 
+    # 4b. The two Award shapes the corpus exposed (round 2).
+    #     Gap 3: `E9 disp16` is a legal reset vector; the marker after it is
+    #     still *MRB*, so the image is Award and stops at the by-design
+    #     F-segment refusal.  A degenerate E9 that jumps back into the vector
+    #     cell is not a reset vector.
+    values = analyse(exe, fixture("award_e9_vector.rom"))
+    check(values["refused"] == "1", "award_e9_vector: must refuse without an F-segment")
+    check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
+          "award_e9_vector: reason %s" % values["reason"])
+    check(values["core"] == "Phoenix-Award 6.00PG",
+          "award_e9_vector: core %s" % values["core"])
+    check(values["bios_version"] == "v6.00PG",
+          "award_e9_vector: banner %r" % values["bios_version"])
+
+    values = analyse(exe, fixture("award_bad_vector.rom"))
+    check(values["refused"] == "1", "award_bad_vector: must refuse")
+    check(values["reason"] == "REFUSED_UNKNOWN_CORE",
+          "award_bad_vector: reason %s" % values["reason"])
+
+    #     Gap 4: the banner is prefix + optional suffix.  `Award Modular BIOS`
+    #     is the GA-8I945GMBX banner, with or without a version; an explicit
+    #     4.51PG is not the item layout this module knows.
+    for name, version in (("award_modular_bios.rom", "v6.00PG"),
+                          ("award_banner_no_version.rom", "")):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse without an F-segment" % name)
+        check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
+              "%s: reason %s" % (name, values["reason"]))
+        check(values["core"] == "Phoenix-Award 6.00PG",
+              "%s: core %s" % (name, values["core"]))
+        check(values["bios_version"] == version,
+              "%s: banner %r, expected %r" % (name, values["bios_version"], version))
+
+    values = analyse(exe, fixture("award_451pg.rom"))
+    check(values["refused"] == "1", "award_451pg: must refuse")
+    check(values["reason"] == "REFUSED_UNKNOWN_CORE",
+          "award_451pg: reason %s" % values["reason"])
+    check(values["bios_version"] == "v4.51PG",
+          "award_451pg: banner %r" % values["bios_version"])
+
     # 5. Award with an expanded F-segment: the item record is parsed.
     values = analyse(exe, fixture("award_600pg.rom"), fixture("fseg_ok.bin"))
     check(values["refused"] == "0", "award+fseg: must answer (reason %s)" % values["reason"])
@@ -290,7 +365,11 @@ def test_fixtures(exe, fixture_dir):
 
     for name, reason in (("fseg_outside.bin", "REFUSED_AWARD_ITEM_OUTSIDE"),
                          ("fseg_ambiguous.bin", "REFUSED_AWARD_AMBIGUOUS_ITEM"),
-                         ("fseg_empty.bin", "REFUSED_AWARD_NO_ITEM")):
+                         ("fseg_empty.bin", "REFUSED_AWARD_NO_ITEM"),
+                         # Gap 5 negative controls: the phrase only as a Help
+                         # string, and a translated title, are not item titles.
+                         ("fseg_help_only.bin", "REFUSED_AWARD_NO_ITEM"),
+                         ("fseg_translated.bin", "REFUSED_AWARD_NO_ITEM")):
         values = analyse(exe, fixture("award_600pg.rom"), fixture(name))
         check(values["refused"] == "1", "%s: must refuse" % name)
         check(values["reason"] == reason, "%s: reason %s, got %s" % (name, reason, values["reason"]))
@@ -301,12 +380,19 @@ def test_fixtures(exe, fixture_dir):
                                              fixture("ami_ext_b4_bit5.rom"),
                                              fixture("ami_slab_stored.rom"),
                                              fixture("ami_bad_slab_first.rom"),
-                                             fixture("ami_std_40_width8.rom")],
+                                             fixture("ami_std_40_width8.rom"),
+                                             fixture("ami_512k_load_base.rom"),
+                                             fixture("ami_decoder_129.rom"),
+                                             fixture("ami_decoder_0x180.rom"),
+                                             fixture("ami_title_asrock.rom"),
+                                             fixture("ami_title_vanderpool.rom"),
+                                             fixture("ami_help_only.rom"),
+                                             fixture("ami_other_language.rom")],
                                        fixture_dir, label="fixtures")
-    # 3 parts per clean image (18) plus the one deliberately broken chain link
+    # 3 parts per clean image (39) plus the one deliberately broken chain link
     # in ami_bad_slab_first, which both decoders must reject.
-    check(total == 18 and rejected == 1,
-          "fixtures: expected 18 parts decoded and 1 rejected, got %d (+%d rejected)" %
+    check(total == 39 and rejected == 1,
+          "fixtures: expected 39 parts decoded and 1 rejected, got %d (+%d rejected)" %
           (total, rejected))
 
 

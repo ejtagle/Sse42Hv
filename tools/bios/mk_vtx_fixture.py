@@ -105,39 +105,49 @@ SLAB_IMAGE_SIZE = 0x8000
 ABC_OFFSET = 0x0200
 
 
-def _run_cseg(vw_value=0x00F5, excluded=None, table_present=True):
-    """A synthetic RUN_CSEG carrying every pattern the analyser looks for."""
-    code = bytearray(b"\x90" * 0x200)
+def _run_cseg(vw_value=0x00F5, excluded=None, table_present=True, decoder_gap=0):
+    """A synthetic RUN_CSEG carrying every pattern the analyser looks for.
+
+    decoder_gap places the divide-by-8 helper that far after the token-decoder
+    anchor.  The real builds put it at +119 (ASUS) or +129 (ASRock/Biostar/ECS),
+    and the analyser must find it by scanning the enclosing RUN_CSEG block, not
+    by a fixed window; the fixtures use 0, 129 and 0x180 to pin that.
+    """
+    code = bytearray(b"\x90" * 0x400)
 
     def put(offset, blob):
         code[offset:offset + len(blob)] = blob
 
-    # The token decoder arithmetic (section 17.4).
-    put(0x00, bytes.fromhex("81e3ff0f"))       # and bx,0FFFh
-    put(0x04, bytes.fromhex("c1eb03"))         # shr bx,3
-    put(0x07, bytes.fromhex("c1ea0c"))         # shr dx,0Ch
-    put(0x0A, bytes.fromhex("bb0800f7f3"))     # mov bx,8 ; div bx
+    # The token decoder arithmetic.  The anchor and its two shifts stay at the
+    # start; the divide-by-8 helper is a separate leaf routine in the real
+    # images, so its distance is a parameter.
+    put(0x000, bytes.fromhex("81e3ff0f"))       # and bx,0FFFh
+    put(0x004, bytes.fromhex("c1eb03"))         # shr bx,3
+    put(0x007, bytes.fromhex("c1ea0c"))         # shr dx,0Ch
+    put(0x00A + decoder_gap,
+        bytes.fromhex("8bc333d2bb0800f7f38aca"))  # mov ax,bx; xor dx,dx; mov bx,8;
+                                                  # div bx; mov cl,dl
 
     # The extended-bank route (section 17.4 "Bank evidence").
-    put(0x10, bytes.fromhex("3c807305"))       # cmp al,0x80 ; jae +5
-    put(0x18, bytes.fromhex("2c80"))           # sub al,0x80
-    put(0x20, bytes.fromhex("e672"))           # out 0x72,al
-    put(0x22, bytes.fromhex("e673"))           # out 0x73,al
+    put(0x200, bytes.fromhex("3c807305"))       # cmp al,0x80 ; jae +5
+    put(0x208, bytes.fromhex("2c80"))           # sub al,0x80
+    put(0x210, bytes.fromhex("e672"))           # out 0x72,al
+    put(0x212, bytes.fromhex("e673"))           # out 0x73,al
 
     # The checksum writer pair (CMOS_TOGGLE_DESIGN section 2.2).  `mov
-    # cx,cs:[0x50]` must sit within the 0x20 bytes before the writer and must
+    # cx,cs:[0x240]` must sit within the 0x20 bytes before the writer and must
     # not overlap it.
-    put(0x28, bytes.fromhex("2e8b0e") + struct.pack("<H", 0x0050))  # mov cx,cs:[0x50]
-    put(0x30, bytes.fromhex("6660b91e00be1000"))  # pushal; mov cx,0x1E; mov si,0x10
-    put(0x38, bytes.fromhex("bb2e00"))            # mov bx,0x2E
-    put(0x3C, bytes.fromhex("83e936be3700"))      # sub cx,0x36 ; mov si,0x37
-    put(0x44, bytes.fromhex("bb3e00"))            # mov bx,0x3E
-    struct.pack_into("<H", code, 0x50, vw_value)  # Vw: the second sum's bound
+    put(0x220, bytes.fromhex("2e8b0e") + struct.pack("<H", 0x0240))  # mov cx,cs:[0x240]
+    put(0x228, bytes.fromhex("6660b91e00be1000"))  # pushal; mov cx,0x1E; mov si,0x10
+    put(0x230, bytes.fromhex("bb2e00"))            # mov bx,0x2E
+    put(0x234, bytes.fromhex("83e936be3700"))      # sub cx,0x36 ; mov si,0x37
+    put(0x23C, bytes.fromhex("bb3e00"))            # mov bx,0x3E
+    struct.pack_into("<H", code, 0x240, vw_value)  # Vw: the second sum's bound
 
     if table_present:
         entries = sorted(excluded if excluded is not None else cmos_checksum.AMI_EXCLUDED)
         blob = b"".join(struct.pack("<H", entry) for entry in entries) + b"\x00\x00"
-        put(0x60, blob)
+        put(0x250, blob)
     return bytes(code)
 
 
@@ -197,7 +207,7 @@ def _slab_container(run_cseg, post_cseg):
 
 
 def _part_header(next_offset, csize, part_id, flags, real_cs, rom_size, exp_size):
-    if next_offset == 0xFFFF:
+    if next_offset is None:
         lo = hi = 0xFFFF
     else:
         hi, lo = (next_offset >> 4, next_offset & 0xF)
@@ -209,7 +219,8 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                  cross_cmp=True, excluded=None, table_present=True,
                  ml_text=b"Intel(R) Virtualization Tech",
                  font_record=b"$ASUSAMI$\x0cP5G41T-M-LX\x000902\x0001/01/2011-00:00:00\x00",
-                 corrupt_lh5=False, slab_stored=False, bad_slab_first=False):
+                 corrupt_lh5=False, slab_stored=False, bad_slab_first=False,
+                 decoder_gap=0, image_size=SLAB_IMAGE_SIZE, load_base=0):
     """Build one synthetic AMIBIOS8 image.  Returns the image bytes.
 
     slab_stored    writes the SLAB part uncompressed (IsComprs 0x80, 12-byte
@@ -219,8 +230,15 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                    check, walked BEFORE the real SLAB.  That is the shape the
                    0802+ ASUS images carry as a false chain entry (a link that
                    must be counted as rejected and skipped, not fatal).
+    decoder_gap    distance from the token-decoder anchor to the divide-by-8
+                   helper (0, 129 and 0x180 are used).
+    image_size /   a 512 KiB image maps at 0x80000-0xFFFFF, so its seg:off
+    load_base      links are physical addresses and every link is stored with
+                   load_base added; the analyser must derive that base from the
+                   image size and subtract it.
     """
-    run = _run_cseg(excluded=excluded, table_present=table_present)
+    run = _run_cseg(excluded=excluded, table_present=table_present,
+                    decoder_gap=decoder_gap)
     post = _post_cseg(token, token2 if token2 is not None else token,
                       and_f9=and_f9, cross_token=cross_token, cross_cmp=cross_cmp)
     slab = _slab_container(run, post)
@@ -235,41 +253,42 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
     slab_off = 0x1800
     bad_off = 0x4000
 
-    image = bytearray(b"\xff" * SLAB_IMAGE_SIZE)
+    image = bytearray(b"\xff" * image_size)
     image[0x00:0x10] = b"VTX_ANALYSER_FIX"
     image[0x40:0x4C] = b"AMIBOOT ROM\x00"
 
     # Font Database: a stored part, so its payload is visible as-is.
     font_payload = font_record + b"\x00" * 8
-    image[font_off:font_off + 12] = _part_header(0xFFFF, len(font_payload), 0x30,
-                                                 0x80, 0, len(font_payload), 0)[:12]
+    image[font_off:font_off + 12] = _part_header(None, len(font_payload),
+                                                 0x30, 0x80, 0, len(font_payload), 0)[:12]
     image[font_off + 12:font_off + 12 + len(font_payload)] = font_payload
 
     # Multilanguage: LH5, carries the item title.
-    image[ml_off:ml_off + 20] = _part_header(font_off, len(ml_stream) + 2, 0x21,
+    image[ml_off:ml_off + 20] = _part_header(load_base + font_off, len(ml_stream) + 2, 0x21,
                                              0x00, 0, len(ml_stream), len(ml_text) + 65)
     image[ml_off + 20:ml_off + 20 + len(ml_stream)] = ml_stream
 
     # SLAB: LH5 by default, or stored (12-byte header, raw payload at +0x0C).
     if slab_stored:
-        image[slab_off:slab_off + 12] = _part_header(ml_off, len(slab), 0x1B,
+        image[slab_off:slab_off + 12] = _part_header(load_base + ml_off, len(slab), 0x1B,
                                                      0x80, 0, len(slab), len(slab))[:12]
         image[slab_off + 12:slab_off + 12 + len(slab)] = slab
     else:
-        image[slab_off:slab_off + 20] = _part_header(ml_off, len(slab_stream) + 2, 0x1B,
-                                                     0x00, 0, len(slab_stream), len(slab))
+        image[slab_off:slab_off + 20] = _part_header(load_base + ml_off, len(slab_stream) + 2,
+                                                     0x1B, 0x00, 0, len(slab_stream), len(slab))
         image[slab_off + 20:slab_off + 20 + len(slab_stream)] = slab_stream
 
     # An extra, undecodable 0x1B link walked before the real SLAB.
     head_off = slab_off
     if bad_slab_first:
         bad_stream = _corrupt_c_len_code(lh5_encode_literals(slab))
-        image[bad_off:bad_off + 20] = _part_header(slab_off, len(bad_stream) + 2, 0x1B,
-                                                   0x00, 0, len(bad_stream), len(slab))
+        image[bad_off:bad_off + 20] = _part_header(load_base + slab_off, len(bad_stream) + 2,
+                                                   0x1B, 0x00, 0, len(bad_stream), len(slab))
         image[bad_off + 20:bad_off + 20 + len(bad_stream)] = bad_stream
         head_off = bad_off
 
-    hi, lo = (head_off >> 4, head_off & 0xF)
+    begin = load_base + head_off
+    hi, lo = (begin >> 4, begin & 0xF)
     abc = struct.pack("<8s4sHIHH", b"AMIBIOSC", b"0800", 0xFFFF, 0, lo, hi)
     image[ABC_OFFSET:ABC_OFFSET + len(abc)] = abc
     return bytes(image)
@@ -307,14 +326,19 @@ def _lha_member(name, type_id, original, payload, method=b"-lh5-"):
     return header + payload
 
 
-def make_award_rom():
-    """A synthetic Award 6.00PG-shaped image (no F-segment records in it)."""
-    banner = (b"\x00" * 0x100 +
-              b"Phoenix - AwardBIOS v6.00PG\x00" +
-              b"Copyright (C) 1984-2007, Phoenix Technologies, LTD\x00" +
-              b"\x00" * 0x100)
-    member = _lha_member(b"SYSTEM.BIN", 0x5000, len(banner),
-                         lh5_encode_literals(banner))
+def make_award_rom(banner=b"Phoenix - AwardBIOS v6.00PG\x00", vector="ea"):
+    """A synthetic Award 6.00PG-shaped image (no F-segment records in it).
+
+    banner  the 0x5000 banner, prefix plus optional version suffix.
+    vector  the reset-vector form: "ea" (EA 5B E0 00 F0, the Dell/Phoenix
+            shape), "e9" (E9 disp16, the Gigabyte Award shape), or "bad"
+            (E9 00 00, which jumps back into the vector cell and must not be
+            accepted as a reset vector).
+    """
+    blob = (b"\x00" * 0x100 + banner +
+            b"\x00" * 0x100)
+    member = _lha_member(b"SYSTEM.BIN", 0x5000, len(blob),
+                         lh5_encode_literals(blob))
 
     image = bytearray(b"\xff" * AWARD_IMAGE_SIZE)
     image[AWARD_CHECKSUM_OFFSET:AWARD_CHECKSUM_OFFSET + len(_award_checksum_loop())] = \
@@ -324,7 +348,16 @@ def make_award_rom():
     image[0x1E000:0x1E000 + len(boot_block)] = boot_block
 
     # The end marker: reset vector at EOF-16 and *MRB* at EOF-11.
-    image[AWARD_IMAGE_SIZE - 16:AWARD_IMAGE_SIZE - 11] = b"\xea\x5b\xe0\x00\xf0"
+    if vector == "ea":
+        image[AWARD_IMAGE_SIZE - 16:AWARD_IMAGE_SIZE - 11] = b"\xea\x5b\xe0\x00\xf0"
+    elif vector == "e9":
+        # Near jump from F000:FFF0 to F000:FB00: target = 0xFFF3 + rel.
+        rel = (0xFB00 - 0xFFF3) & 0xFFFF
+        image[AWARD_IMAGE_SIZE - 16:AWARD_IMAGE_SIZE - 13] = b"\xe9" + struct.pack("<H", rel)
+        image[AWARD_IMAGE_SIZE - 13:AWARD_IMAGE_SIZE - 11] = b"\x00\x00"
+    else:
+        image[AWARD_IMAGE_SIZE - 16:AWARD_IMAGE_SIZE - 13] = b"\xe9\x00\x00"
+        image[AWARD_IMAGE_SIZE - 13:AWARD_IMAGE_SIZE - 11] = b"\x00\x00"
     image[AWARD_IMAGE_SIZE - 11:AWARD_IMAGE_SIZE - 6] = b"*MRB*"
     return bytes(image)
 
@@ -345,7 +378,14 @@ def _item_record(status, name, help_at, cmos_index, cmos_mask, x=42, y=12,
 
 
 def make_fseg(variant="ok"):
-    """Build an expanded F-segment image.  Variants: ok, outside, ambiguous, empty."""
+    """Build an expanded F-segment image.
+
+    Variants: ok, outside, ambiguous, empty, help_only, translated.
+      help_only   the VT-x phrase exists only as an item's Help string; the
+                  record's Name points at a non-VT-x label, so there is no item.
+      translated  the only title-like string is another language's name, which
+                  the English title grammar must not match.
+    """
     segment = bytearray(b"\x00" * FSEG_SIZE)
     if variant == "empty":
         return bytes(segment)
@@ -353,6 +393,12 @@ def make_fseg(variant="ok"):
     label = b"Virtualization Technology\x00"
     help_text = (b"When enabled, a VMM can utilize the additional hardware capabilities "
                  b"provided by Vanderpool Technology.\x00")
+    if variant == "help_only":
+        label = b"Memory Remap Feature\x00"
+        help_text = b"Intel(R) Virtualization Tech.\x00"
+    elif variant == "translated":
+        label = b"Intel(R) Virtualisierungstechnik\x00"
+
     segment[FSEG_LABEL:FSEG_LABEL + len(label)] = label
     segment[FSEG_HELP:FSEG_HELP + len(help_text)] = help_text
 
@@ -368,6 +414,10 @@ def make_fseg(variant="ok"):
         # A second record pointing at the same label: the analyser must refuse.
         segment[FSEG_FIRST_RECORD + 25:FSEG_FIRST_RECORD + 50] = _item_record(
             0x8000, FSEG_LABEL, 0xFFFF, 0x1A, 0x0002)
+    elif variant in ("help_only", "translated"):
+        # No unrelated second record: the question is only whether the title
+        # string and the record's Name pointer agree.
+        pass
     else:
         segment[FSEG_FIRST_RECORD + 25:FSEG_FIRST_RECORD + 50] = other
     return bytes(segment)
@@ -410,6 +460,32 @@ def fixtures():
     items["ami_bad_slab_first.rom"] = make_ami_rom(bad_slab_first=True)
     items["ami_std_40_width8.rom"] = make_ami_rom(token=0x8200, cross_token=0x1157)
 
+    # The five shapes the multi-vendor corpus exposed (round 2), each pinned to
+    # the same answer where the shape is an answer, and to its named refusal
+    # where the shape alone is not enough evidence.
+    #
+    # 1. A 512 KiB image: the chain links are physical addresses in the 1 MiB
+    #    space (0x80000-0xFFFFF), so the analyser must derive the 0x80000 load
+    #    base from the image size and rebase every link (four corpus images:
+    #    ASRock G31M-GS, Biostar G31-M7 x3).
+    items["ami_512k_load_base.rom"] = make_ami_rom(image_size=0x80000, load_base=0x80000)
+    # 2. The divide-by-8 helper at anchor+129 (ASRock/Biostar/ECS, 8 images) and
+    #    at a distance no plausible fixed window covers, to prove the search is
+    #    bounded by the RUN_CSEG block and not by a wider constant.
+    items["ami_decoder_129.rom"] = make_ami_rom(decoder_gap=129)
+    items["ami_decoder_0x180.rom"] = make_ami_rom(decoder_gap=0x180)
+    # 5. Item-title spellings: ASRock's lower-case "tech.", and Vanderpool
+    #    Technology (the P5K controls).  The two refusals below are the negative
+    #    controls: the phrase inside a help sentence and a translated title are
+    #    not item titles.
+    items["ami_title_asrock.rom"] = make_ami_rom(ml_text=b"Intel(R) Virtualization tech.")
+    items["ami_title_vanderpool.rom"] = make_ami_rom(ml_text=b"Vanderpool Technology")
+    items["ami_help_only.rom"] = make_ami_rom(
+        ml_text=(b"When enabled, a VMM can utilize the additional hardware "
+                 b"capabilities provided by Intel(R) Virtualization Tech."))
+    items["ami_other_language.rom"] = make_ami_rom(
+        ml_text=b"Intel(R) Virtualisierungstechnik")
+
     # Refusals.
     items["ami_bad_lh5.rom"] = make_ami_rom(corrupt_lh5=True)
     items["ami_writer_shape.rom"] = make_ami_rom(and_f9=False)
@@ -419,10 +495,25 @@ def fixtures():
     items["ami_no_string.rom"] = make_ami_rom(ml_text=b"Nothing to see here")
 
     items["award_600pg.rom"] = make_award_rom()
+    # 3. Reset vector as `E9 disp16` (Gigabyte Award, 7 corpus images) and a
+    #    degenerate near jump back into the 16-byte vector cell (must refuse).
+    items["award_e9_vector.rom"] = make_award_rom(vector="e9")
+    items["award_bad_vector.rom"] = make_award_rom(vector="bad")
+    # 4. Banner prefix variants: `Award Modular BIOS` (GA-8I945GMBX) with a
+    #    version, the same prefix with no version suffix (optional), and an
+    #    explicit 4.51PG (this module only knows the 6.00PG item layout).
+    items["award_modular_bios.rom"] = make_award_rom(
+        banner=b"Award Modular BIOS v6.00PG\x00")
+    items["award_banner_no_version.rom"] = make_award_rom(
+        banner=b"Award Modular BIOS\x00")
+    items["award_451pg.rom"] = make_award_rom(
+        banner=b"Award Modular BIOS v4.51PG\x00")
     items["fseg_ok.bin"] = make_fseg("ok")
     items["fseg_outside.bin"] = make_fseg("outside")
     items["fseg_ambiguous.bin"] = make_fseg("ambiguous")
     items["fseg_empty.bin"] = make_fseg("empty")
+    items["fseg_help_only.bin"] = make_fseg("help_only")
+    items["fseg_translated.bin"] = make_fseg("translated")
 
     items["unknown.rom"] = b"\x00" * 0x8000
     return items

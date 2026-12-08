@@ -253,6 +253,166 @@ VtxSetText (
   Dst[Index] = 0;
 }
 
+/**
+  Case-insensitive equality for the item-title grammar (ASCII only; no locale).
+**/
+STATIC
+BOOLEAN
+VtxEqualsNoCase (
+  IN CONST UINT8  *A,
+  IN CONST UINT8  *B,
+  IN UINT32       Len
+  )
+{
+  UINT32  Index;
+  UINT8   Ca;
+  UINT8   Cb;
+
+  for (Index = 0; Index < Len; Index++) {
+    Ca = A[Index];
+    Cb = B[Index];
+    if ((Ca >= 'A') && (Ca <= 'Z')) {
+      Ca = (UINT8)(Ca - 'A' + 'a');
+    }
+    if ((Cb >= 'A') && (Cb <= 'Z')) {
+      Cb = (UINT8)(Cb - 'A' + 'a');
+    }
+    if (Ca != Cb) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+/**
+  Does one complete string name the VT-x setup item?
+
+  The grammar, read from what the corpus actually carries, is:
+
+    [ "Intel(R) " | "Intel " ] ( "Virtualization Technology"
+                               | "Virtualization Tech"
+                               | "Vanderpool Technology"
+                               | "Vanderpool" )
+    optionally followed by trailing spaces and sentence punctuation (. , : ;)
+
+  ...compared case-insensitively.  The corpus spellings this accepts are
+  `Intel(R) Virtualization Tech` (ASUS/Biostar), `Intel(R) Virtualization tech.`
+  (ASRock), `Intel Virtualization Technology` (ECS) and `Vanderpool Technology`
+  (P5K).
+
+  Why this cannot match help text or another language:
+    * the whole NUL-terminated string must match: the help strings in the same
+      parts start "When enabled, a VMM..." and only contain the phrase in the
+      middle, so they fail;
+    * the body is English and exact after the optional vendor prefix; a
+      translated title (`Virtualisierungstechnik`, `Virtualisation`, ...) does
+      not contain these words and fails;
+    * a bare "Virtualization" is not a title: the Technology/Tech word is
+      required.
+  A match is therefore an item title, not a substring of a sentence.
+**/
+STATIC
+BOOLEAN
+VtxTitleIsVtx (
+  IN CONST UINT8  *Text,
+  IN UINT32       Len
+  )
+{
+  UINT32  Body;
+  UINT32  At;
+
+  //
+  // Trim trailing spaces and sentence punctuation.  ASRock writes
+  // "Intel(R) Virtualization tech." - the period belongs to the label, not to
+  // the item name.
+  //
+  while (Len != 0) {
+    UINT8  Last;
+
+    Last = Text[Len - 1];
+    if ((Last == ' ') || (Last == '\t') || (Last == '.') || (Last == ',') ||
+        (Last == ':') || (Last == ';'))
+    {
+      Len--;
+    } else {
+      break;
+    }
+  }
+  if (Len == 0) {
+    return FALSE;
+  }
+
+  At = 0;
+  if ((Len >= 9) && VtxEqualsNoCase (Text, (CONST UINT8 *)"Intel(R) ", 9)) {
+    At = 9;
+  } else if ((Len >= 6) && VtxEqualsNoCase (Text, (CONST UINT8 *)"Intel ", 6)) {
+    At = 6;
+  }
+  Body = Len - At;
+  if ((Body == 25) &&
+      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Virtualization Technology", 25))
+  {
+    return TRUE;
+  }
+  if ((Body == 19) &&
+      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Virtualization Tech", 19))
+  {
+    return TRUE;
+  }
+  if ((Body == 21) &&
+      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Vanderpool Technology", 21))
+  {
+    return TRUE;
+  }
+  if ((Body == 10) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Vanderpool", 10)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  Find the next complete, NUL-terminated string that is the VT-x item title.
+
+  The string boundary is the structure that does the filtering: a title starts
+  at offset 0 or after a NUL and ends at the next NUL, and the whole of it must
+  satisfy VtxTitleIsVtx.  A phrase inside a longer help string is therefore
+  never a candidate.
+**/
+STATIC
+BOOLEAN
+VtxFindTitleString (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  IN  UINT32       From,
+  OUT UINT32       *FoundAt
+  )
+{
+  UINT32  At;
+  UINT32  End;
+
+  At = From;
+  while (At < Size) {
+    if ((At != 0) && (Data[At - 1] != 0)) {
+      At++;
+      continue;
+    }
+    End = At;
+    while ((End < Size) && (Data[End] != 0)) {
+      End++;
+    }
+    if (End >= Size) {
+      return FALSE;                // an unterminated run cannot be a title
+    }
+    if ((End > At) && VtxTitleIsVtx (Data + At, End - At)) {
+      *FoundAt = At;
+      return TRUE;
+    }
+    At = End;
+    At++;                          // continue after this string's NUL
+  }
+  return FALSE;
+}
+
 STATIC
 UINT8
 VtxLowestBit (
@@ -887,18 +1047,82 @@ Lh5Decode (
 // 0xAFFE:0x0014 to 0xAFFF4 only by luck and then mis-walk the next link as
 // 0x14 instead of 0x24.
 //
+// AMI95 part links are not file offsets: they are real-mode seg:off pointers
+// into the 1 MiB address space the flash is mapped in at reset.  A 1 MiB image
+// fills that space (base 0); a 512 KiB image is mapped at its top
+// (0x80000-0xFFFFF), so every link needs that load base subtracted.  The base
+// is derived from the image size and the convention (physical vs already
+// image-relative) from the ABC header's own first link; see AmiLoadBase.
+//
 STATIC
 UINT32
 AmiPartOffset (
   IN UINT16  Lo,
   IN UINT16  Hi,
-  IN UINT32  ImageSize
+  IN UINT32  ImageSize,
+  IN UINT32  LoadBase
   )
 {
+  UINT32  Raw;
+
   if (ImageSize > 0x100000u) {
     return ((UINT32)Hi << 16) + Lo;
   }
-  return ((UINT32)Hi << 4) + Lo;
+  Raw = ((UINT32)Hi << 4) + Lo;
+  if (Raw < LoadBase) {
+    return VTX_OFFSET_NONE;      // below the mapped window: not a part of this image
+  }
+  Raw -= LoadBase;
+  if (Raw >= ImageSize) {
+    return VTX_OFFSET_NONE;      // link leaves the image
+  }
+  return Raw;
+}
+
+/**
+  Where an AMIBIOS8 image is mapped in the 1 MiB real-mode address space.
+
+  The image occupies the top of that space, so the load base is
+  0x100000 - ImageSize: 0 for a 1 MiB image, 0x80000 for the 512 KiB G31/G41
+  builds, 0xF8000 for a 32 KiB fixture.  Deriving it from the image size is the
+  rule; the remaining question is whether this image's links are physical
+  addresses or already image-relative.  The ABC header's own first link answers
+  that without a vendor or a board constant:
+
+    * link inside the image          -> image-relative chain, base 0;
+    * link in the top-mapped window  -> physical chain, subtract the base.
+
+  Evidence for the top-mapped case (docs/VTX_ROM_CORPUS_VALIDATION.md section
+  4.3 shape 4): bio_g31m7.ROM (512 KiB) has its ABC header at 0x5FFEA and its
+  first link is 0xDF83C; the part header it names is at file offset 0x5F83C,
+  exactly 0xDF83C - 0x80000.  The four 512 KiB images all carry a valid part
+  header there, and the 1 MiB images cannot be affected because their links are
+  always < 0x100000 = ImageSize, so their base is 0.
+**/
+STATIC
+UINT32
+AmiLoadBase (
+  IN CONST UINT8  *Rom,
+  IN UINT32       AbcOffset,
+  IN UINT32       ImageSize
+  )
+{
+  UINT32  Base;
+  UINT32  First;
+
+  if (ImageSize > 0x100000u) {
+    return 0;
+  }
+  Base  = 0x100000u - ImageSize;
+  First = ((UINT32)VtxLe16 (Rom + AbcOffset + 0x14) << 4) +
+          VtxLe16 (Rom + AbcOffset + 0x12);
+  if (First < ImageSize) {
+    return 0;                    // the chain is already image-relative
+  }
+  if ((First >= Base) && ((First - Base) < ImageSize)) {
+    return Base;                 // a physical address in the top-mapped window
+  }
+  return 0;                      // no valid reading; the walk will refuse the link
 }
 
 STATIC
@@ -952,6 +1176,7 @@ VtxAmiPartWalk (
   )
 {
   UINT32   AbcOffset;
+  UINT32   LoadBase;
   UINT32   Offset;
   UINT32   Index;
   UINT32   Seen[VTX_MAX_PARTS];
@@ -972,12 +1197,13 @@ VtxAmiPartWalk (
   if (!AmiFindAbc (Rom, RomSize, &AbcOffset)) {
     return FALSE;
   }
+  LoadBase = AmiLoadBase (Rom, AbcOffset, RomSize);
   Offset = AmiPartOffset (VtxLe16 (Rom + AbcOffset + 0x12),
-                          VtxLe16 (Rom + AbcOffset + 0x14), RomSize);
+                          VtxLe16 (Rom + AbcOffset + 0x14), RomSize, LoadBase);
   for (Index = 0; Index < Capacity; Index++) {
     UINT32  J;
 
-    if ((Offset + 0x14) > RomSize) {
+    if ((Offset == VTX_OFFSET_NONE) || (Offset + 0x14) > RomSize) {
       return FALSE;
     }
     for (J = 0; J < Index; J++) {
@@ -1030,7 +1256,7 @@ VtxAmiPartWalk (
     if ((PreLo == 0xFFFF) || (PreHi == 0xFFFF)) {
       return TRUE;
     }
-    Offset = AmiPartOffset (PreLo, PreHi, RomSize);
+    Offset = AmiPartOffset (PreLo, PreHi, RomSize, LoadBase);
   }
   return TRUE;
 }
@@ -1779,14 +2005,28 @@ AmiCheckDecoder (
       break;
     }
   }
-  DivBx = VTX_OFFSET_NONE;
-  for (Scan = AndBx; (Scan + 4) < (AndBx + 0x80) && (Scan + 4) < Slab->Size; Scan++) {
-    if ((Code[Scan] == 0xBB) && (Code[Scan + 1] == 0x08) && (Code[Scan + 2] == 0x00) &&
-        (Code[Scan + 3] == 0xF7) && (Code[Scan + 4] == 0xF3))
-    {
-      DivBx = Scan;
-      break;
-    }
+  //
+  // The divide-by-8 helper.  It is NOT part of the function that carries the
+  // anchor: in the ASUS images themselves there are five ret/retf instructions
+  // between `and bx,0FFFh` and this helper, and in the ASRock/Biostar/ECS
+  // builds the helper sits at anchor+129.  A "stop at the next function end"
+  // bound would therefore cut off the instruction in the images that already
+  // answer.  The structural bound is the enclosing RUN_CSEG code block (its
+  // start and end are read from the SLAB container, not from a constant), and
+  // the match is the complete arithmetic idiom
+  //
+  //   mov ax,bx ; xor dx,dx ; mov bx,8 ; div bx ; mov cl,dl
+  //
+  // which is the divide-by-8 whose quotient is the CMOS byte and whose
+  // remainder is the bit.  It occurs exactly once per measured RUN_CSEG
+  // (6 ASUS controls + 12 non-ASUS images that reach this point), so the
+  // block-wide scan is more specific than the old 0x80 window, not less.
+  //
+  DivBx = VtxFind (Code, Slab->Size,
+                   (CONST UINT8 *)"\x8B\xC3\x33\xD2\xBB\x08\x00\xF7\xF3\x8A\xCA", 11,
+                   AndBx, RunEnd);
+  if (DivBx != VTX_OFFSET_NONE) {
+    DivBx += 4;                  // point at `mov bx,8`, as the evidence records it
   }
   if ((ShrBx == VTX_OFFSET_NONE) || (ShrDx == VTX_OFFSET_NONE) || (DivBx == VTX_OFFSET_NONE)) {
     AddEvidence (Result, "ami.decoder.partial", VTX_OFFSET_NONE,
@@ -2137,12 +2377,8 @@ AmiAnalyse (
   OUT VTX_ROM_ANALYSIS  *Result
   )
 {
-  static CONST CHAR8 *Labels[3] = {
-    "Intel(R) Virtualization Tech",
-    "Virtualization Technology",
-    "Vanderpool"
-  };
   UINT32          AbcOffset;
+  UINT32          LoadBase;
   VTX_AMI_PART    Parts[VTX_MAX_PARTS];
   UINT32          PartCount;
   UINT32          Index;
@@ -2176,6 +2412,11 @@ AmiAnalyse (
   Result->AmiAbcVersion   = (UINT16)(((UINT16)Rom[AbcOffset + 8] << 8) | Rom[AbcOffset + 9]);
   AddEvidence (Result, "ami.abc_header", AbcOffset, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
                (UINT32)Result->AmiAbcVersion, RomSize);
+  LoadBase = AmiLoadBase (Rom, AbcOffset, RomSize);
+  AddEvidence (Result, "ami.load_base", VTX_OFFSET_NONE, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               LoadBase,
+               ((UINT32)VtxLe16 (Rom + AbcOffset + 0x14) << 4) +
+               VtxLe16 (Rom + AbcOffset + 0x12));
 
   if (!VtxAmiPartWalk (Rom, RomSize, Parts, VTX_MAX_PARTS, &PartCount)) {
     Refuse (Result, VTX_REFUSED_AMI_BAD_CHAIN,
@@ -2368,19 +2609,10 @@ AmiAnalyse (
     {
       continue;
     }
-    for (Label = 0; Label < 3; Label++) {
-      UINT32  At;
-
-      At = VtxFind (PartData, PartSize, (CONST UINT8 *)Labels[Label],
-                    VtxTextLen (Labels[Label]), 0, PartSize);
-      if (At != VTX_OFFSET_NONE) {
-        AddEvidence (Result, "ami.item_string", VTX_OFFSET_NONE, Parts[Index].DataOffset,
-                     At, Label, PartSize);
-        StringFound = TRUE;
-        break;
-      }
-    }
-    if (StringFound) {
+    if (VtxFindTitleString (PartData, PartSize, 0, &Label)) {
+      AddEvidence (Result, "ami.item_string", VTX_OFFSET_NONE, Parts[Index].DataOffset,
+                   Label, 0, PartSize);
+      StringFound = TRUE;
       break;
     }
   }
@@ -2461,10 +2693,65 @@ typedef struct {
 } VTX_AWARD_MEMBER;
 
 /**
-  The Award end-marker signature: the reset vector `EA 5B E0 00 F0` 16 bytes
-  from the end, `*MRB*` 11 bytes from the end, and the boot-block banner in
-  plain text.  These are structural: they are where an Award flash image keeps
-  them, which is the point of a signature.
+  Is the 16-byte cell at physical 0xFFFF0 (the reset vector) a transfer out of
+  itself and into the F-segment?
+
+  The CPU starts at F000:FFF0, so this cell holds the first instruction the
+  firmware executes.  It is a jump, not a fixed byte pattern:
+
+    EA <off16> <seg16>  far jump; the target must stay in the F-segment and
+                        leave the 16-byte cell.  The Dell/Phoenix images use
+                        EA 5B E0 00 F0 (F000:E05B); this is one instance.
+    E9 <rel16>          near jump; the target is (0xFFF3 + rel) & 0xFFFF, and
+                        must leave the cell.  The Gigabyte Award images use
+                        this form, e.g. E9 BA FA 00 (target 0xFAAD).
+
+  Other real-mode transfers are plausible reset vectors (EB rel8, E8 rel16, an
+  EA to another segment), but no image in the corpus exhibits them; they are
+  refused rather than guessed.  The marker that follows is validated
+  separately: `*MRB*` at EOF-11 and the "Award BootBlock" text.
+**/
+STATIC
+BOOLEAN
+AwardResetVectorOk (
+  IN CONST UINT8  *Rom,
+  IN UINT32       RomSize
+  )
+{
+  CONST UINT8  *Vector;
+  UINT32       Target;
+
+  if (RomSize < 0x10000) {
+    return FALSE;
+  }
+  Vector = Rom + RomSize - 16;
+  if (Vector[0] == 0xEA) {
+    //
+    // Far jump: ptr16:16 stores offset first, then segment.  The reset context
+    // is the F-segment; a jump elsewhere is not the Award boot-block transfer
+    // this signature is about.
+    //
+    if ((Vector[3] != 0x00) || (Vector[4] != 0xF0)) {
+      return FALSE;
+    }
+    Target = (UINT32)Vector[1] | ((UINT32)Vector[2] << 8);
+    return (BOOLEAN)(Target < 0xFFF0);
+  }
+  if (Vector[0] == 0xE9) {
+    Target = (0xFFF3u + (UINT32)Vector[1] + ((UINT32)Vector[2] << 8)) & 0xFFFFu;
+    return (BOOLEAN)(Target < 0xFFF0);
+  }
+  return FALSE;
+}
+
+/**
+  The Award end-marker signature: a reset-vector transfer at EOF-16 (either the
+  `EA 5B E0 00 F0` far jump or an `E9 disp16` near jump), `*MRB*` 11 bytes from
+  the end, and the boot-block banner in plain text.  These are structural: they
+  are where an Award flash image keeps them, which is the point of a signature.
+  Evidence: docs/VTX_ROM_CORPUS_VALIDATION.md section 4.3 shape 1 - seven
+  Gigabyte images carry `E9 disp16` and `*MRB*`, and the old EA-only test
+  classified all seven as not-Award.
 **/
 STATIC
 BOOLEAN
@@ -2473,15 +2760,7 @@ AwardIsAward (
   IN UINT32       RomSize
   )
 {
-  if (RomSize < 0x10000) {
-    return FALSE;
-  }
-  if ((Rom[RomSize - 16] != 0xEA) ||
-      (Rom[RomSize - 15] != 0x5B) ||
-      (Rom[RomSize - 14] != 0xE0) ||
-      (Rom[RomSize - 13] != 0x00) ||
-      (Rom[RomSize - 12] != 0xF0))
-  {
+  if (!AwardResetVectorOk (Rom, RomSize)) {
     return FALSE;
   }
   if (!VtxEqual (Rom + RomSize - 11, (CONST UINT8 *)"*MRB*", 5)) {
@@ -2780,92 +3059,84 @@ AwardFindItem (
   IN  OUT VTX_ROM_ANALYSIS *Result
   )
 {
-  static CONST CHAR8 *Labels[3] = {
-    "Intel(R) Virtualization Tech",
-    "Virtualization Technology",
-    "Vanderpool"
-  };
-  UINT32  LabelIndex;
   UINT32  HitCount;
   UINT32  HitRecord;
   UINT32  HitLabel;
+  UINT32  SearchFrom;
+  UINT32  At;
 
   *Ambiguous = FALSE;
   HitCount   = 0;
   HitRecord  = VTX_OFFSET_NONE;
   HitLabel   = VTX_OFFSET_NONE;
 
-  for (LabelIndex = 0; LabelIndex < 3; LabelIndex++) {
-    UINT32  LabelLen;
-    UINT32  At;
+  //
+  // Candidate labels are complete strings that satisfy the title grammar
+  // (VtxFindTitleString).  That is what rejects the help text: the help string
+  // is one long "When enabled, ..." sentence, not a title.  A record only
+  // counts when its *Name* pointer is the label; a record whose Help pointer
+  // happens to aim at the same word is not evidence for the item.
+  //
+  SearchFrom = 0;
+  while (VtxFindTitleString (FSegment, FSegSize, SearchFrom, &At)) {
+    UINT32  Phase;
 
-    LabelLen = VtxTextLen (Labels[LabelIndex]);
-    At       = 0;
-    for (;;) {
-      UINT32  Phase;
+    //
+    // Every 25-byte phase is tried: the table start is not assumed, and the
+    // record shape below is what rejects a random byte triple.
+    //
+    for (Phase = 0; Phase < 25; Phase++) {
+      UINT32  Offset;
 
-      At = VtxFind (FSegment, FSegSize, (CONST UINT8 *)Labels[LabelIndex], LabelLen,
-                    At, FSegSize);
-      if (At == VTX_OFFSET_NONE) {
-        break;
-      }
-      //
-      // Every 25-byte phase is tried: the table start is not assumed, and the
-      // record shape below is what rejects a random byte triple.
-      //
-      for (Phase = 0; Phase < 25; Phase++) {
-        UINT32  Offset;
+      for (Offset = Phase; (Offset + 25) <= FSegSize; Offset += 25) {
+        UINT16  Name;
+        UINT16  Help;
+        UINT16  ItemMin;
+        UINT16  ItemMax;
+        UINT16  BiosDef;
+        UINT16  SetupDef;
+        UINT8   X;
+        UINT8   Y;
 
-        for (Offset = Phase; (Offset + 25) <= FSegSize; Offset += 25) {
-          UINT16  Name;
-          UINT16  Help;
-          UINT16  ItemMin;
-          UINT16  ItemMax;
-          UINT16  BiosDef;
-          UINT16  SetupDef;
-          UINT8   X;
-          UINT8   Y;
-
-          Name = VtxLe16 (FSegment + Offset + 0x02);
-          if ((Name != At) && (VtxLe16 (FSegment + Offset + 0x17) != At)) {
-            continue;
-          }
-          if ((Name == 0) || (Name == 0xFFFF)) {
-            continue;
-          }
-          Help     = VtxLe16 (FSegment + Offset + 0x17);
-          ItemMin  = VtxLe16 (FSegment + Offset + 0x0D);
-          ItemMax  = VtxLe16 (FSegment + Offset + 0x0F);
-          BiosDef  = VtxLe16 (FSegment + Offset + 0x13);
-          SetupDef = VtxLe16 (FSegment + Offset + 0x15);
-          X        = FSegment[Offset + 0x11];
-          Y        = FSegment[Offset + 0x12];
-          if ((X >= 80) || (Y >= 25)) {
-            continue;
-          }
-          if ((BiosDef > 0x100) || (SetupDef > 0x100)) {
-            continue;
-          }
-          if ((ItemMax != 0xFFFF) && (ItemMin > ItemMax)) {
-            continue;
-          }
-          if ((Help != 0xFFFF) && (Help >= FSegSize)) {
-            continue;
-          }
-          if (HitCount == 0) {
-            HitRecord = Offset;
-            HitLabel  = At;
-            HitCount  = 1;
-          } else if (HitRecord != Offset) {
-            AddEvidence (Result, "award.item.ambiguous", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
-                         Offset, HitRecord, 0);
-            *Ambiguous = TRUE;
-            return FALSE;
-          }
+        Name = VtxLe16 (FSegment + Offset + 0x02);
+        if (Name != At) {
+          continue;
+        }
+        if ((Name == 0) || (Name == 0xFFFF)) {
+          continue;
+        }
+        Help     = VtxLe16 (FSegment + Offset + 0x17);
+        ItemMin  = VtxLe16 (FSegment + Offset + 0x0D);
+        ItemMax  = VtxLe16 (FSegment + Offset + 0x0F);
+        BiosDef  = VtxLe16 (FSegment + Offset + 0x13);
+        SetupDef = VtxLe16 (FSegment + Offset + 0x15);
+        X        = FSegment[Offset + 0x11];
+        Y        = FSegment[Offset + 0x12];
+        if ((X >= 80) || (Y >= 25)) {
+          continue;
+        }
+        if ((BiosDef > 0x100) || (SetupDef > 0x100)) {
+          continue;
+        }
+        if ((ItemMax != 0xFFFF) && (ItemMin > ItemMax)) {
+          continue;
+        }
+        if ((Help != 0xFFFF) && (Help >= FSegSize)) {
+          continue;
+        }
+        if (HitCount == 0) {
+          HitRecord = Offset;
+          HitLabel  = At;
+          HitCount  = 1;
+        } else if (HitRecord != Offset) {
+          AddEvidence (Result, "award.item.ambiguous", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+                       Offset, HitRecord, 0);
+          *Ambiguous = TRUE;
+          return FALSE;
         }
       }
-      At++;
     }
+    SearchFrom = At + 1;
   }
 
   if (HitCount == 0) {
@@ -2885,6 +3156,49 @@ AwardFindItem (
   return TRUE;
 }
 
+/**
+  Locate the core banner and its optional version suffix.
+
+  The banner is a prefix plus an optional suffix, not one exact string: the
+  Phoenix-Award builds print `Phoenix - AwardBIOS v6.00PG`, while Gigabyte's
+  945-era Award build prints `Award Modular BIOS v6.00PG`.  Both prefixes
+  identify the same Award 6.00PG family, and whatever suffix follows the
+  prefix is reported verbatim in BiosVersion.
+
+  The suffix is optional.  A build that carries the prefix and no version is
+  still Award - its container, end marker and 0x2E/0x2F checksum are the
+  structural evidence - so the version string is left empty rather than
+  invented, and the analysis continues to the same refusal gates as any other
+  Award image.
+
+  Returns NULL when neither prefix is present, or the prefix length when one is.
+**/
+STATIC
+CONST UINT8 *
+AwardFindBanner (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       DataSize,
+  OUT UINT32       *PrefixLen
+  )
+{
+  static CONST CHAR8 *Prefixes[2] = {
+    "Phoenix - AwardBIOS",
+    "Award Modular BIOS"
+  };
+  UINT32       Index;
+  CONST UINT8  *Banner;
+
+  *PrefixLen = 0;
+  for (Index = 0; Index < 2; Index++) {
+    Banner = VtxFindText (Data, DataSize, Prefixes[Index]);
+    if (Banner != NULL) {
+      *PrefixLen = VtxTextLen (Prefixes[Index]);
+      return Banner;
+    }
+  }
+  return NULL;
+}
+
 STATIC
 BOOLEAN
 AwardAnalyse (
@@ -2902,6 +3216,9 @@ AwardAnalyse (
   UINT32            Index;
   UINT32            SystemBios;
   CONST UINT8       *Banner;
+  UINT32            PrefixLen;
+  UINT32            Suffix;
+  UINT32            VersionLen;
   CONST UINT8       *Data;
   UINT32            DataSize;
   UINT32            Consumed;
@@ -2985,39 +3302,56 @@ AwardAnalyse (
   Data     = Work->DecodeBuffer;
   DataSize = Members[SystemBios].OriginalSize;
 
-  Banner = VtxFindText (Data, DataSize, "Phoenix - AwardBIOS");
+  Banner = AwardFindBanner (Data, DataSize, &PrefixLen);
   if (Banner == NULL) {
     Refuse (Result, VTX_REFUSED_AWARD_NO_SYSTEM_BIOS,
-            "the decoded 0x5000 component has no Phoenix-Award banner");
+            "the decoded 0x5000 component has no Phoenix/Award banner");
     return FALSE;
   }
   AddEvidence (Result, "award.core_banner", VTX_OFFSET_NONE,
                Members[SystemBios].DataOffset,
-               (UINT32)(Banner - Data), 0, 0);
+               (UINT32)(Banner - Data), PrefixLen, 0);
 
   //
-  // The banner is "Phoenix - AwardBIOS v6.00PG"; the version text starts 19
-  // bytes in ("Phoenix - AwardBIOS " is 20 characters, so +19 is a safe start
-  // for the run up to the NUL the record carries).
+  // The suffix runs from the byte after the prefix to the NUL the record
+  // carries.  Skip the separating spaces, trim trailing spaces, and report what
+  // is actually there.  A missing suffix is not an error; an explicit
+  // different version is, because the item record layout this module knows is
+  // the 6.00PG one.
   //
+  Suffix = PrefixLen;
+  while (((Banner + Suffix) < (Data + DataSize)) &&
+         ((Banner[Suffix] == ' ') || (Banner[Suffix] == '\t')))
   {
-    UINT32  Len;
-
-    Len = 0;
-    while (((Banner + 20 + Len) < (Data + DataSize)) &&
-           (Len < (sizeof (Result->BiosVersion) - 1)) &&
-           (Banner[20 + Len] != 0) && (Banner[20 + Len] != 0xFF))
-    {
-      Len++;
-    }
-    if (Len != 0) {
-      VtxSetText (Result->BiosVersion, sizeof (Result->BiosVersion), Banner + 20, Len);
-    }
+    Suffix++;
   }
-  if (!VtxHasText (Data, DataSize, "v6.00PG")) {
-    Refuse (Result, VTX_REFUSED_UNKNOWN_CORE,
-            "the banner is not Award 6.00PG (this module only knows 6.00PG)");
-    return FALSE;
+  VersionLen = 0;
+  while (((Banner + Suffix + VersionLen) < (Data + DataSize)) &&
+         (VersionLen < (sizeof (Result->BiosVersion) - 1)) &&
+         (Banner[Suffix + VersionLen] != 0) && (Banner[Suffix + VersionLen] != 0xFF))
+  {
+    VersionLen++;
+  }
+  while ((VersionLen != 0) &&
+         ((Banner[Suffix + VersionLen - 1] == ' ') ||
+          (Banner[Suffix + VersionLen - 1] == '\t')))
+  {
+    VersionLen--;
+  }
+  if (VersionLen != 0) {
+    VtxSetText (Result->BiosVersion, sizeof (Result->BiosVersion),
+                Banner + Suffix, VersionLen);
+    AddEvidence (Result, "award.banner.version", VTX_OFFSET_NONE,
+                 Members[SystemBios].DataOffset, Suffix, VersionLen, 0);
+    if (!VtxHasText (Banner + Suffix, VersionLen, "6.00PG")) {
+      Refuse (Result, VTX_REFUSED_UNKNOWN_CORE,
+              "the banner names an Award version this module does not know "
+              "(only 6.00PG item records are parsed)");
+      return FALSE;
+    }
+  } else {
+    AddEvidence (Result, "award.banner.version_absent", VTX_OFFSET_NONE,
+                 Members[SystemBios].DataOffset, Suffix, 0, 0);
   }
 
   if (!AwardFindChecksum (Rom, RomSize, Result)) {

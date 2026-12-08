@@ -351,12 +351,26 @@ the documents say". The first board run is the experiment that turns that into
      **8-bit-wide writer token**) — the three shapes the multi-vendor corpus
      exercised that the original fixtures did not; see
      [`VTX_ROM_CORPUS_VALIDATION.md`](VTX_ROM_CORPUS_VALIDATION.md) §5;
+   * the round-2 shapes of
+     [`VTX_ROM_CORPUS_VALIDATION.md`](VTX_ROM_CORPUS_VALIDATION.md) §8: a
+     **512 KiB image with physical part links** (`ami_512k_load_base`), the
+     divide-by-8 helper at **anchor+129** and at **+0x180**
+     (`ami_decoder_129`, `ami_decoder_0x180`), the ASRock title spelling
+     (`ami_title_asrock`) and `Vanderpool Technology`
+     (`ami_title_vanderpool`), with the help-text and translated-title
+     refusals (`ami_help_only`, `ami_other_language`, `fseg_help_only`,
+     `fseg_translated`); an **`E9 disp16` reset vector**
+     (`award_e9_vector`) and a degenerate one (`award_bad_vector`); and the
+     `Award Modular BIOS` banner with a version, without one, and with an
+     explicit 4.51PG (`award_modular_bios`, `award_banner_no_version`,
+     `award_451pg`). The fixture matrix is **327 checks**, up from 197;
    * every refusal: bad LH5 (Kraft), writer shape, disagreeing writers, missing
      cross-check, missing exclusion table, a bit inside the exclusion table,
      missing item string, unknown core;
    * the Award container (banner from the `0x5000` member, `0x2E/0x2F`
      coverage), the `REFUSED_AWARD_NEEDS_FSEG` answer, and the F-segment parser
-     on three synthetic dumps (answer / outside coverage / ambiguous);
+     on the synthetic dumps (answer / outside coverage / ambiguous / help-only /
+     translated title);
 3. runs the **C-vs-Python LH5 differential** on the fixtures' parts;
 4. builds `vtx_rom_read.c` with and without `VTX_ROM_READ_ENABLE` (empty unit
    without it) and runs the **mock** ladder test;
