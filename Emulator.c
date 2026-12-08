@@ -199,9 +199,14 @@ STATIC UINT8  mDecodeModePerCpu[SSE42HV_MAX_VCPU + 1];
 
 //
 // Segment bases for the synthetic (KAT) path; only used while VMX is off,
-// because then no VMCS is available to read the real ones from.
+// because then no VMCS is available to read the real ones from.  `Valid`
+// records which entries were set explicitly: the 16/32-bit path always
+// reads these values (they default to 0), while the long-mode FS/GS path
+// keeps interpreting the live MSRs unless a KAT has installed a synthetic
+// base, so root-mode behaviour is unchanged when no test is running.
 //
-STATIC UINT64  mTestSegBase[8];
+STATIC UINT64   mTestSegBase[8];
+STATIC UINT32   mTestSegValid;
 
 //
 // Synthetic-path (KAT) override for CR0/CR4, used to exercise the XMM
@@ -279,6 +284,23 @@ EmulatorSetTestSegmentBase (
 {
   if ((Seg & 7) < 8) {
     mTestSegBase[Seg & 7] = Base;
+    mTestSegValid |= (UINT32)(1u << (Seg & 7));
+  }
+}
+
+//
+// Drop an explicit synthetic base again.  Needed by long-mode FS/GS tests:
+// once cleared, the synthetic path goes back to reading the live MSR, which
+// is what root-mode emulation must interpret when no test is overriding it.
+//
+VOID
+EmulatorClearTestSegmentBase (
+  IN UINT32  Seg
+  )
+{
+  if ((Seg & 7) < 8) {
+    mTestSegBase[Seg & 7] = 0;
+    mTestSegValid &= ~(UINT32)(1u << (Seg & 7));
   }
 }
 
@@ -1206,7 +1228,11 @@ DecodeMemOperand (
       UINTN  GuestBase;
       UINTN  CpuFs = VmxGetCurrentCpuIndex ();
       if ((CpuFs < SSE42HV_MAX_VCPU) && !gVmxContext[CpuFs].VmxOn) {
-        GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_FS_BASE);
+        if ((mTestSegValid & (1u << X86_SEG_FS)) != 0) {
+          GuestBase = (UINTN)mTestSegBase[X86_SEG_FS];
+        } else {
+          GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_FS_BASE);
+        }
       } else if (EFI_ERROR (VmxRead (VMCS_GUEST_FS_BASE, &GuestBase))) {
         EmulatorSetPendingGp ();
         return FALSE;
@@ -1218,7 +1244,11 @@ DecodeMemOperand (
       UINTN  GuestBase;
       UINTN  CpuGs = VmxGetCurrentCpuIndex ();
       if ((CpuGs < SSE42HV_MAX_VCPU) && !gVmxContext[CpuGs].VmxOn) {
-        GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_GS_BASE);
+        if ((mTestSegValid & (1u << X86_SEG_GS)) != 0) {
+          GuestBase = (UINTN)mTestSegBase[X86_SEG_GS];
+        } else {
+          GuestBase = (UINTN)AsmReadMsr64 (MSR_IA32_GS_BASE);
+        }
       } else if (EFI_ERROR (VmxRead (VMCS_GUEST_GS_BASE, &GuestBase))) {
         EmulatorSetPendingGp ();
         return FALSE;

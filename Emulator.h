@@ -187,11 +187,20 @@ EmulatorGetLastDecodeInfo (
 //
 // Segment bases for the synthetic (KAT) path, where no VMCS can be read.
 // Index with X86_SEG_* (1..6).  Only consulted while VMX is not on.
+// EmulatorSetTestSegmentBase records the value as an explicit override;
+// EmulatorClearTestSegmentBase drops it again.  Long-mode FS/GS fall back
+// to the live FS_BASE/GS_BASE MSRs when no override is installed, so the
+// default root-mode interpretation is unchanged.
 //
 VOID
 EmulatorSetTestSegmentBase (
   IN UINT32  Seg,
   IN UINT64  Base
+  );
+
+VOID
+EmulatorClearTestSegmentBase (
+  IN UINT32  Seg
   );
 
 //

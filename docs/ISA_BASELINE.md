@@ -67,6 +67,13 @@ instruction cannot execute.
 | VT-x (`VMXON`, `VMCLEAR`, `VMPTRLD`, `VMREAD`, `VMWRITE`, `VMLAUNCH`, `VMRESUME`, `VMFUNC`, ...) | `CPUID.01H:ECX.VMX[5]` + `IA32_FEATURE_CONTROL` | **yes, required** | model/S-Spec dependent | S-Spec dependent | **yes** - this is the product |
 | MONITOR/MWAIT | `CPUID.01H:ECX.MONITOR[3]` | yes | yes | yes | optional only |
 
+The emulated POPCNT encoding contract - every accepted r16/r32/r64 register and
+memory form, FS/GS and `67`, the redundant prefixes, and the encodings that
+must raise `#UD` - is documented and KAT-pinned per encoding in
+[`EMULATED_POPCNT.md`](EMULATED_POPCNT.md).  That file is about the guest-facing
+emulation; the policy in this file is about what the driver's own root-mode
+code may contain.
+
 ### Evidence
 
 * **Wolfdale instruction set**: Intel ARK lists the Core 2 Duo E8400

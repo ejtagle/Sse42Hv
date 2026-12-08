@@ -66,6 +66,7 @@
 #include "CpuGate.h"
 #include "Apic.h"
 #include "EmulatorKAT.h"
+#include "EmulatorKATPopcnt.h"
 #include "EmulatorKATPcmpxstr.h"
 #include "EmulatorKATSse41.h"
 #include "VmxExit.h"
@@ -94,6 +95,8 @@ STATIC_ASSERT (ARRAY_SIZE (mPcmpxstrKat) == PCMPXSTR_KAT_COUNT,
                "mPcmpxstrKat must have exactly PCMPXSTR_KAT_COUNT rows");
 STATIC_ASSERT (ARRAY_SIZE (mSse41Kat) == SSE41_KAT_COUNT,
                "mSse41Kat must have exactly SSE41_KAT_COUNT rows");
+STATIC_ASSERT (ARRAY_SIZE (mPopcntKat) == POPCNT_KAT_COUNT,
+               "mPopcntKat must have exactly POPCNT_KAT_COUNT rows");
 
 //
 // Reference byte patterns emitted by gen_emulator_kat.py.
@@ -692,6 +695,173 @@ KatPopcnt64_rexb_r11 (
     return;
   }
   KAT_PASS (POPCNT64_REXB_R11);
+}
+
+//
+// Per-encoding POPCNT table (EmulatorKATPopcnt.h).
+//
+// Every other POPCNT KAT above is a hand-written corner case; this one is
+// the encoding contract.  Each row carries the complete instruction bytes
+// (prefixes included), the synthetic machine state, the exact post-state
+// (full destination GPR and full RFLAGS) and the expected fault, and the
+// real decoder and semantics are replayed against it.
+//
+// The memory rows need a controlled linear address.  The synthetic KAT
+// path runs with VMX off, so the runner installs FS/GS bases through the
+// test hook (EmulatorSetTestSegmentBase) instead of a VMCS.  The disp32 in
+// every segment row is 0x80000000: in long mode that is the sign-extended
+// address 0xFFFFFFFF80000000, and the base is chosen so the correct row
+// lands exactly on buffer A or B.  If the override were ignored, the read
+// would target 0xFFFFFFFF80000000 (unmapped), and if FS and GS were
+// swapped the row would read the other buffer - both are observable.
+//
+// Buffer A's 16/32/64-bit counts are 4/12/44 and buffer B's are 2/2/34, so
+// a wrong operand width changes the answer.  The counts are plain integer
+// popcounts; docs/EMULATED_POPCNT.md records the derivation and the
+// independent disassembly of every row.
+//
+STATIC UINT8  mPopcntKatBufA[16] __attribute__((aligned (16))) = {
+  0x0F, 0x00, 0x0F, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+STATIC UINT8  mPopcntKatBufB[16] __attribute__((aligned (16))) = {
+  0x03, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+STATIC
+BOOLEAN
+KatPopcntEncodingsRun (
+  VOID
+  )
+{
+  UINTN       v;
+  UINTN       Failed;
+
+  Failed = 0;
+  for (v = 0; v < POPCNT_KAT_COUNT; v++) {
+    CONST POPCNT_KAT_ROW  *K = &mPopcntKat[v];
+    EFI_STATUS             Status;
+    UINT64                 DstGot;
+    BOOLEAN                Bad;
+    BOOLEAN                PendingFault;
+
+    KAT_BEGIN ();
+    EmulatorClearPendingFault ();
+    gGuestCurrent->OrigRflags = K->InitRflags;
+    X86SetGpr64 ((X86_GPR)K->DstReg, K->DstInit);
+    if (K->SrcReg != POPCNT_KAT_NO_SRC_REG) {
+      X86SetGpr64 ((X86_GPR)K->SrcReg, K->SrcValue);
+    }
+    switch (K->AddrKind) {
+      case POPCNT_KAT_ADDR_RBX:
+        X86SetGpr64 (REG_RBX, (UINT64)(UINTN)mPopcntKatBufA);
+        break;
+      case POPCNT_KAT_ADDR_FS:
+      case POPCNT_KAT_ADDR_GS:
+        //
+        // Sign-extended disp32 + base = buffer A / B: FS points at A and
+        // GS at B, so a swapped or ignored override cannot pass.
+        //
+        EmulatorSetTestSegmentBase (X86_SEG_FS,
+          (UINT64)(UINTN)mPopcntKatBufA + 0x80000000ULL);
+        EmulatorSetTestSegmentBase (X86_SEG_GS,
+          (UINT64)(UINTN)mPopcntKatBufB + 0x80000000ULL);
+        break;
+      case POPCNT_KAT_ADDR_67_FS:
+        //
+        // 67 zero-extends the disp32 before the base is added, so FS.base
+        // is A - 0x80000000.  Ignoring 67 sign-extends instead and reads
+        // A - 2^32, not buffer A.
+        //
+        EmulatorSetTestSegmentBase (X86_SEG_FS,
+          (UINT64)(UINTN)mPopcntKatBufA - 0x80000000ULL);
+        EmulatorSetTestSegmentBase (X86_SEG_GS,
+          (UINT64)(UINTN)mPopcntKatBufB - 0x80000000ULL);
+        break;
+      default:
+        break;
+    }
+
+    Status = EmulatorEmulateStream (K->Insn, K->InsnLen);
+
+    if ((K->AddrKind == POPCNT_KAT_ADDR_FS) ||
+        (K->AddrKind == POPCNT_KAT_ADDR_GS) ||
+        (K->AddrKind == POPCNT_KAT_ADDR_67_FS)) {
+      EmulatorClearTestSegmentBase (X86_SEG_FS);
+      EmulatorClearTestSegmentBase (X86_SEG_GS);
+    }
+
+    DstGot = X86GetGpr64 ((X86_GPR)K->DstReg);
+    PendingFault = EmulatorGetPendingFault (NULL, NULL, NULL);
+    Bad = FALSE;
+
+    if (K->ExpectedFault == POPCNT_KAT_FAULT_UD) {
+      //
+      // #UD is not a pending fault here: the dispatcher re-injects it when
+      // the emulator returns EFI_UNSUPPORTED.  The instruction must not
+      // retire and must not modify its destination or RFLAGS.
+      //
+      if (Status != EFI_UNSUPPORTED) {
+        Bad = TRUE;
+      } else if (gGuestCurrent->OrigRip != 0x1000) {
+        Bad = TRUE;
+      } else if (PendingFault) {
+        Bad = TRUE;
+      } else if (DstGot != K->ExpectedDst) {
+        Bad = TRUE;
+      } else if (gGuestCurrent->OrigRflags != K->ExpectedRflags) {
+        Bad = TRUE;
+      }
+    } else {
+      if (EFI_ERROR (Status)) {
+        Bad = TRUE;
+      } else if (gGuestCurrent->OrigRip != 0x1000 + K->InsnLen) {
+        Bad = TRUE;
+      } else if (DstGot != K->ExpectedDst) {
+        Bad = TRUE;
+      } else if (gGuestCurrent->OrigRflags != K->ExpectedRflags) {
+        Bad = TRUE;
+      } else if (PendingFault) {
+        Bad = TRUE;
+      }
+    }
+
+    if (Bad) {
+      Failed++;
+      if (Failed <= 8) {
+        DEBUG ((DEBUG_ERROR,
+                "[KAT]   popcnt row %a: status=%r rip=0x%lx dst=0x%lx "
+                "rflags=0x%lx expected dst=0x%lx rflags=0x%lx%a\n",
+                K->Name, Status, gGuestCurrent->OrigRip, DstGot,
+                gGuestCurrent->OrigRflags, K->ExpectedDst, K->ExpectedRflags,
+                (K->ExpectedFault == POPCNT_KAT_FAULT_UD) ? " (expected #UD)" : ""));
+      }
+    }
+  }
+
+  if (Failed != 0) {
+    DEBUG ((DEBUG_ERROR, "[KAT]   %lu of %lu POPCNT encodings failed\n",
+            (UINT64)Failed, (UINT64)POPCNT_KAT_COUNT));
+    return FALSE;
+  }
+  DEBUG ((DEBUG_INFO, "[KAT]   %lu POPCNT encodings match the per-encoding table\n",
+          (UINT64)POPCNT_KAT_COUNT));
+  return TRUE;
+}
+
+STATIC
+VOID
+KatPopcntEncodings (
+  VOID
+  )
+{
+  KAT_BEGIN ();
+  if (!KatPopcntEncodingsRun ()) {
+    KAT_FAIL (POPCNT_ENCODINGS, "%a", "encoding row mismatch (first eight above)");
+    return;
+  }
+  KAT_PASS (POPCNT_ENCODINGS);
 }
 
 //
@@ -8248,6 +8418,7 @@ EmulatorKAT (
   KatPopcnt32_mem_abs_mode32 ();
   KatPopcnt32_mem_abs_dsbase_mode32 ();
   KatPopcnt64_rexb_r11 ();
+  KatPopcntEncodings ();
   KatCrc32_byte ();
   KatCrc32_dword ();
   KatCrc32_word ();

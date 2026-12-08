@@ -128,7 +128,7 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 Observed boot evidence:
 
 * `[KAT] === Summary: 171 passed, 0 failed ===` (static floor 167 at that time;
-  the current tree measures 173 with a floor of 169 - see "The KAT total"
+  the current tree measures 174 with a floor of 170 - see "The KAT total"
   below - and the assertion checks the floor plus the measured value, never a
   pinned figure);
 * `[Sse42Hv] detected 1 logical CPU(s)`, `initialising VMX...`,
@@ -558,11 +558,14 @@ Each required job is cached by the exact upstream input:
      * the KAT total is **not hard-coded**: the run reports `N`, and the job
        asserts `N >=` the number of `KAT_PASS` call sites in `EmulatorKAT.c`
        (the static floor) while requiring `0 failed`.  At the time of writing
-       the measured total is **173** and the static floor is **169**: four
-       table-driven tests emit one PASS per row, so the runtime
-       total is legitimately higher than the call-site count.  A new KAT
-       raises the floor automatically; removing a test or skipping a row
-       lowers the measured total below the floor and fails.
+       the measured total is **174** and the static floor is **170**: four
+       tests emit more than one PASS per run, so the runtime total is
+       legitimately higher than the call-site count.  A new KAT raises the
+       floor automatically; removing a test or skipping a row lowers the
+       measured total below the floor and fails.  The per-encoding POPCNT
+       table is not one of those four: it is one call site and one PASS
+       (`POPCNT_ENCODINGS`, 17 rows), and its rows are diagnostics, not extra
+       summary counts.
      * the verbose guest self-test must print `=== GUEST SELF-TEST PASSED ===`
        and no `GUEST SELF-TEST FAILED` line may appear.  The check is part of
        the gate, not an extra: it is what proves the CPUID.0BH topology and
@@ -962,18 +965,21 @@ rebuild it is named here rather than implied.
 raises `contents: write`, and it uses `GITHUB_TOKEN`.  No credential is read
 from any keystore and no secret is stored.
 
-## The KAT total: why it is measured, not asserted as 171
+## The KAT total: why it is measured, not hard-coded
 
 `README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
 `fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
-topology for 1/2/4 vCPUs and the TSC-calibration KAT), so `EmulatorKAT.c`
-contains 173 `Kat*()` definitions, 168 of which are called from
-`EmulatorKAT()` (five are helpers), and 169 `KAT_PASS` call sites; four
-table-driven tests add an extra PASS per row, which is how the run-time total
-reaches **173**.  The total is therefore **not a compile-time constant**.  The
-rig asserts the format, `0 failed`, and `N >= 169`, and prints the measured
-`N`; it never hard-codes 173.  `verify.yml` separately proves that every test
-definition is still registered.
+topology for 1/2/4 vCPUs and the TSC-calibration KAT) and the per-encoding
+POPCNT table, so `EmulatorKAT.c` contains 174 `Kat*()` definitions, 169 of
+which are called from `EmulatorKAT()` (five are helpers), and 170 `KAT_PASS`
+call sites; four tests emit an extra PASS on each run, which is how the
+run-time total reaches **174**.  The POPCNT table is not one of those four:
+its 17 rows are walked inside `POPCNT_ENCODINGS` and do not add 17 summary
+passes (their names appear only in failure diagnostics).  The total is
+therefore **not a compile-time constant**.  The rig asserts the format,
+`0 failed`, and `N >= 170`, and prints the measured `N`; it never hard-codes
+174.  `verify.yml` separately proves that every test definition is still
+registered.
 
 ### KAT profile parity: the same test must give the same answer
 

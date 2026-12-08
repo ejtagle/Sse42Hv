@@ -160,16 +160,30 @@ the guest never sees it.
 ### Instruction emulation
 
 The `#UD` exit decodes the faulting instruction, reads the saved GPR/XMM state,
-emulates the instruction and resumes the guest.  Implemented: POPCNT r32/r64,
-CRC32 r8/r16/r32, PCMPESTRI/M, PCMPISTRI/M, PCMPGTQ, the complete 49-mnemonic
-SSE4.1 set (43 table entries in `Emulator.c` plus the instructions handled
-elsewhere), and XSAVE/XRSTOR/XGETBV/XSETBV.  AES-NI, PCLMULQDQ, MOVBE and
-RDRAND/RDSEED are emulated but **not advertised**, as a safety net for software
-that executes them without checking CPUID.  Memory operands are translated by
-walking the guest's own page tables in software (`GuestMemory.c`, cached by
+emulates the instruction and resumes the guest.  Implemented: POPCNT r16/r32/r64
+in register and memory forms (FS/GS overrides, the `67` address-size prefix and
+redundant REX/F3 prefixes included), CRC32 r8/r16/r32, PCMPESTRI/M,
+PCMPISTRI/M, PCMPGTQ, the complete 49-mnemonic SSE4.1 set (43 table entries in
+`Emulator.c` plus the instructions handled elsewhere), and
+XSAVE/XRSTOR/XGETBV/XSETBV.  AES-NI, PCLMULQDQ, MOVBE and RDRAND/RDSEED are
+emulated but **not advertised**, as a safety net for software that executes
+them without checking CPUID.  Memory operands are translated by walking the
+guest's own page tables in software (`GuestMemory.c`, cached by
 `FetchCache.c`) because VMX root runs on the driver's identity CR3.
-*Why:* these are exactly the instructions the silicon cannot execute, and the
-OS executes them long before any of its own error handling exists.
+
+The emulated instruction set is pinned **per encoding, not per mnemonic**.
+POPCNT has its own per-encoding KAT table (`EmulatorKATPopcnt.h`, documented in
+[`docs/EMULATED_POPCNT.md`](docs/EMULATED_POPCNT.md)): every accepted form is a
+row (r16/r32/r64, register and memory, FS/GS, `67`, repeated REX/F3, `REX.R`)
+and so is every form that must raise `#UD` (missing `F3`, `LOCK`).  The SSE4.1
+path is replayed from 1,048 generated oracle rows (every implemented opcode in
+register and memory form, with the interesting `imm8` and rounding variants).
+Every row runs before VMXON, and one mismatch refuses the launch.  *Why:* the
+OS does not execute a mnemonic name, it executes an encoding, and a decoder
+that silently drops a prefix or an operand width produces a wrong count with no
+fault at all; a mnemonic-level test cannot see that.  *Why these instructions:* they are exactly the ones the silicon
+cannot execute, and the OS executes them long before any of its own error
+handling exists.
 
 ### Interrupts and APIC (xAPIC, x2APIC, INIT/SIPI, ICR)
 
@@ -601,7 +615,7 @@ kind, and the board remains unvalidated for all of it.  The `rig` gate could not
 run on `windows-2022` (its 32-bit `GenFfs` built by VS2022 14.44 crashes even
 though the project pins VS2019 14.29), so it moved to `ubuntu-latest`, where
 Bochs builds with `configure && make` and the firmware with EDK II's CLANGPDB
-toolchain.  The rig boot reports `[KAT] === Summary: 173 passed, 0 failed ===`,
+toolchain.  The rig boot reports `[KAT] === Summary: 174 passed, 0 failed ===`,
 the verbose guest self-test running in VMX non-root (its CPUID.0BH.1
 expectation is now derived from the published vCPU set - one vCPU means shift
 0 - instead of the hard-coded 4 that used to kill the boot), the deferred
