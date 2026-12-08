@@ -472,12 +472,13 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All six patches were verified to apply, in order, to a fresh **git
+All seven patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is byte-identical to the built tree. The series is platform-neutral:
-patch 0001's Win32/POSIX choice is made by the preprocessor inside the patched
-source, so the same seventeen files result on both platforms. (A *zip
+result is the same 24 files (21 modified + 3 added) and the same 1986/7 as
+the tree that was built. The series is platform-neutral: patch 0001's
+Win32/POSIX choice is made by the preprocessor inside the patched source, so
+the same twenty-four files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)
