@@ -2098,7 +2098,7 @@ jobs:
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --image rig/bootusb/Sse42Hv_BootUSB_gatefail.img --mode ata \
-            --seconds 240 --boot-deadline 180 --out-dir rig --tag gate-timeout \
+            --ips 1000000000 --seconds 240 --boot-deadline 180 --out-dir rig --tag gate-timeout \
             --stop-marker 'GATE: the timer will not boot a guest natively' \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'SSE42HV-BOOTMENU: entries=[1-9][0-9]*' \
@@ -2121,7 +2121,7 @@ jobs:
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --stick rig/bootusb/Sse42Hv_BootUSB_gatefail.img \
             --pci "pci: enabled=1, chipset=i440fx" \
-            --seconds 240 --boot-deadline 9999 --out-dir rig --tag gate-enter \
+            --ips 1000000000 --seconds 240 --boot-deadline 9999 --out-dir rig --tag gate-enter \
             --keys '\n' --keys-after 'GATE: the timer will not boot a guest natively' \
             --keys-delay 1.5 --keys-interval 0.7 \
             --stop-marker 'GATE: refused entry 1' \
@@ -2142,7 +2142,7 @@ jobs:
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --stick rig/bootusb/Sse42Hv_BootUSB_gatefail.img \
             --pci "pci: enabled=1, chipset=i440fx" \
-            --seconds 300 --boot-deadline 9999 --out-dir rig --tag gate-override \
+            --ips 1000000000 --seconds 300 --boot-deadline 9999 --out-dir rig --tag gate-override \
             --keys 'oy' --keys-after 'GATE: the timer will not boot a guest natively' \
             --keys-delay 1.5 --keys-interval 0.7 \
             --stop-marker 'SSE42HV-PROBE-PAYLOAD: started' \
@@ -2164,7 +2164,7 @@ jobs:
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --image rig/bootusb/Sse42Hv_BootUSB_gatefail_diag.img --mode ata \
-            --seconds 300 --boot-deadline 180 --out-dir rig --tag gate-diag \
+            --ips 1000000000 --seconds 300 --boot-deadline 180 --out-dir rig --tag gate-diag \
             --stop-marker 'diag-autotest PASS' \
             --require 'REFUSED by the driver: CPU gate' \
             --require 'VERDICT: hypervisor NOT ACTIVE' \
