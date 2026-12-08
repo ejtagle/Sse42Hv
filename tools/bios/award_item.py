@@ -206,6 +206,17 @@ def find_strings(data, needle):
         start = at + 1
 
 
+def merged_image(data, strings=None, strings_base=0):
+    """Return a view in which *strings* sits at *strings_base* over *data*."""
+    if strings is None:
+        return data
+    end = strings_base + len(strings)
+    out = bytearray(max(len(data), end))
+    out[:len(data)] = data
+    out[strings_base:end] = strings
+    return bytes(out)
+
+
 def find_item_by_string(data, needle, strings=None, strings_base=0, endian="<"):
     """Find ItemAward records whose name/help points at *needle*.
 
@@ -331,17 +342,18 @@ def main(argv=None):
         strings = open(args.strings, "rb").read() if args.strings else None
         if not args.find:
             ap.error("--fseg needs --find TEXT")
+        display = merged_image(data, strings, args.strings_base)
         hits = find_item_by_string(data, args.find.encode("latin-1"),
                                    strings=strings, strings_base=args.strings_base)
         result["fseg"] = {
             "path": args.fseg,
             "find": args.find,
-            "hits": [describe(r, strings if strings is not None else data) for r in hits],
+            "hits": [describe(r, display) for r in hits],
         }
         if not hits:
             print("no ItemAward record points at %r in %s" % (args.find, args.fseg))
         for r in hits:
-            d = describe(r, strings if strings is not None else data)
+            d = describe(r, display)
             print(json.dumps(d, indent=2, sort_keys=True))
 
     if args.record is not None:
@@ -351,11 +363,15 @@ def main(argv=None):
             dump_blob = open(args.item, "rb").read()
         else:
             ap.error("--record needs --item or --fseg")
-        dump_strings = open(args.strings, "rb").read() if args.strings else dump_blob
+        if args.fseg:
+            dump_strings = open(args.strings, "rb").read() if args.strings else None
+            display = merged_image(dump_blob, dump_strings, args.strings_base)
+        else:
+            display = open(args.strings, "rb").read() if args.strings else dump_blob
         r = parse_record(dump_blob, args.record)
         if r is None:
             ap.error("record at 0x%X does not fit in the image" % args.record)
-        d = describe(r, dump_strings)
+        d = describe(r, display)
         result["record"] = d
         print(json.dumps(d, indent=2, sort_keys=True))
 
