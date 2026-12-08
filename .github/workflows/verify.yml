@@ -156,6 +156,21 @@ jobs:
       - name: Wiki sources - one page set, reachable from Home, links resolve
         run: python3 tools/wiki_check.py
 
+      # Source mode cannot see the live wiki, so a source edit that was never
+      # republished used to pass here and leave the published wiki stale.  The
+      # wiki is a public repository, so this is the same class of network
+      # dependency the Bochs/edk2 fetches above already are.  It runs on a
+      # master push only: a pull request from a fork cannot publish the wiki.
+      # Re-run tools/wiki_publish.py --push if this fails.
+      - name: Wiki published - the live wiki is the render of docs/wiki (master push)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          git clone --depth 1 https://github.com/ejtagle/Sse42Hv.wiki.git "$work/wiki"
+          python3 tools/wiki_check.py --wiki-dir "$work/wiki"
+          rm -rf "$work"
+
       # ---------------------------------------------------------------------
       # The driver is not under a single licence; a source file without an
       # SPDX line has no declared terms.  The two Bochs-derived KAT headers
@@ -209,6 +224,7 @@ jobs:
             echo "- Every hand-written .S declares the x86-64 ABI it is written for."
             echo "- The loader does not offset a physical ELF e_entry again."
             echo "- The wiki sources in docs/wiki/ are one page set: every page is reachable from Home and every link resolves."
+            echo "- On a master push, the live wiki clone is the byte-exact render of docs/wiki/ (source-only edits that were never republished fail here)."
             echo "- SPDX headers and LICENSE / LICENSE-Sse42HvDxe / NOTICE are present."
             echo "- The pushed range has no whitespace defects (CRLF tolerated)."
             echo ""

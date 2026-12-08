@@ -99,6 +99,12 @@ STATIC_ASSERT (
 // initializer list, so a truncated table would not be a build error - it
 // would silently become a set of all-zero rows that all pass trivially.
 //
+// NOTE: the three ARRAY_SIZE() asserts below are tautological - the array is
+// declared with the macro as its bound, so ARRAY_SIZE always equals it, and a
+// short initialiser zero-fills rather than shrinking the array.  They document
+// the contract; they do not verify the row count.  tools/kat_row_counts.py
+// (run by verify.yml) counts initialisers and is the real check.
+//
 STATIC_ASSERT (ARRAY_SIZE (mPcmpxstrKat) == PCMPXSTR_KAT_COUNT,
                "mPcmpxstrKat must have exactly PCMPXSTR_KAT_COUNT rows");
 STATIC_ASSERT (ARRAY_SIZE (mSse41Kat) == SSE41_KAT_COUNT,

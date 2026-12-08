@@ -17,6 +17,14 @@ updated when the generator was fixed.  A C initializer that is one row short
 is not a build error either: it zero-fills, and the declared array size still
 matches the macro, so ARRAY_SIZE stays right while the table loses a row.
 
+The ``STATIC_ASSERT (ARRAY_SIZE (mXxx) == XXX_KAT_COUNT)`` lines in
+EmulatorKAT.c are **tautological** and do not verify the table length: the
+array is declared with ``XXX_KAT_COUNT`` as its bound, so ARRAY_SIZE always
+equals it, and a short initializer list zero-fills the remainder instead of
+shrinking the array.  They document intent only.  This checker is what
+actually counts initializers; a future reader should not read the assert as
+proof that the table has the advertised number of rows.
+
 This checker is build-free and fails on any of those conditions:
 
   * a macro disagrees with the number of rows actually initialised;

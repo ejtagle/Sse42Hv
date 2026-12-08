@@ -79,7 +79,16 @@ The defaults are a clone at `work/Sse42Hv_wiki` (a sibling of the repository
 checkout) and the remote `https://github.com/ejtagle/Sse42Hv.wiki.git`; both can
 be overridden with `--wiki-dir` and `--remote`.  The script refuses to commit
 when the published tree does not match `docs/wiki`, and refuses to overwrite an
-uncommitted clone unless `--allow-dirty` is passed.
+uncommitted clone unless `--allow-dirty` is passed.  It is the only supported
+publish path: do not edit the wiki clone by hand (the next publish overwrites it,
+and the published-mode check compares it against `docs/wiki`).
+
+**A source-only change leaves the live wiki stale.**  Editing a page here (or an
+image under `docs/screenshots/` or `docs/logo/`) and pushing the repository does
+not update GitHub's copy of the wiki; only `tools/wiki_publish.py --push` does.
+Publish before (or together with) the repository push.  Published mode is
+enforced on a push to `master`, so a source-only change shows up as a red
+`verify` check instead of a silent divergence.
 
 ## The check
 
@@ -101,9 +110,12 @@ every referenced `images/...` file to exist - so a page cannot exist in one plac
 and not the other, and a page cannot silently drift from its source.  A file
 named `_*.md` (a GitHub wiki sidebar or footer) is not part of the page set.
 
-`verify.yml` runs the source mode on every push, so a broken page fails the
-repository-invariants job.  The published-mode half runs inside
-`tools/wiki_publish.py` immediately before the commit, i.e. on every publication.
+`verify.yml` runs the source mode on every push and pull request.  It runs the
+published mode on a push to `master` (a shallow clone of the public wiki), so a
+source edit that was not republished fails the repository-invariants job.  Pull
+requests run source mode only: a contributor cannot publish the wiki from a
+fork.  The published-mode half also runs inside `tools/wiki_publish.py`
+immediately before the commit, i.e. on every publication.
 
 ## Notes
 
