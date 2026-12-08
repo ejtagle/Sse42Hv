@@ -17,6 +17,9 @@
 #   * Bochs 3.1 is rebuilt from the pinned upstream commit + the five harness
 #     patches (verify.yml only proves the patches apply; this proves they
 #     compile and that the emulator runs).
+#   * The emulator has the UHCI, OHCI and EHCI USB controller models compiled
+#     in (the same feature set as the committed hw/bochs/config.h), proven by a
+#     startup check, not assumed.
 #   * The patched remote debugger channel works (POSIX Unix-domain socket).
 #   * OVMF (BSD-licensed, built here from pinned edk2) loads Sse42HvDxe as a
 #     DXE driver; the driver's KAT battery runs to completion with 0 failures,
@@ -71,8 +74,9 @@ env:
 jobs:
   # ---------------------------------------------------------------------------
   # Bochs: baseline + the five patches, built with the host's GCC.  Cached by
-  # the exact baseline commit + patch hashes.  This is the slow part on a cold
-  # cache (about 3-6 minutes); a warm cache is a download.
+  # the exact baseline commit + patch hashes + the configure-line version
+  # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
+  # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
     name: build Bochs 3.1 + 5 patches (Linux, configure/make)
@@ -113,12 +117,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bochs-bin
-          # The literal v4 adds the pinned SeaBIOS to the artifact: the
-          # boot-menu arm boots the release image as a *legacy-BIOS* disk, so
-          # it needs SeaBIOS (the release probe uses the same pinned copy).
-          # v3 invalidated binaries built before the channel was made portable;
-          # the hash covers the patches and this workflow's configure line.
-          key: bochs-${{ runner.os }}-v4-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
+          # The literal v5 is the configure line's version, not a cache
+          # namespace: hashFiles() covers only hw/bochs/patches/**, so a change
+          # to the configure line below MUST bump this literal or the old
+          # binary would be restored and the change would never be tested.
+          # v4 added the pinned SeaBIOS to the artifact (the boot-menu arm
+          # boots the release image as a legacy-BIOS disk, so it needs it);
+          # v5 adds the UHCI/OHCI/EHCI USB models and the rest of the
+          # config.h parity flags.
+          key: bochs-${{ runner.os }}-v5-${{ env.BOCHS_SHA }}-${{ hashFiles('hw/bochs/patches/**') }}
 
       - name: Fetch the pinned Bochs baseline
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -142,16 +149,32 @@ jobs:
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
           done
 
-      # The configure line is the POSIX equivalent of hw/bochs/config-rig.h:
-      # cpu level 6 + x86-64 + VMX=2, the internal debugger (for the remote
-      # channel), no readline (the channel must own the console), and the
-      # nogui display the rig uses.  config-rig.h itself is a Windows/autotools
-      # generated file; on Linux configure regenerates config.h.
+      # The configure line is the POSIX equivalent of the committed
+      # hw/bochs/config.h (the configuration the shipped evidence build uses).
+      # Feature-for-feature parity matters: a rig whose emulated machine
+      # differs from the evidence build is not measuring the same thing.
+      #
+      #   cpu level 6, x86-64, VMX=2, SMP, the internal debugger (for the
+      #   remote channel), no readline (the channel must own the console),
+      #   monitor/mwait, PCI + CL-GD54xx for OVMF/DUET, the nogui display;
+      #   UHCI + OHCI + EHCI USB controller models (the board's boot path is
+      #   a USB stick, and the GPT/ESP USB arm boots through OHCI);
+      #   the remaining switches match config.h: busmouse + gameport are
+      #   compiled in there, CDROM / iodebug / USB debugger / assert checks
+      #   are off there.
+      #
+      # Bochs spells USB UHCI `--enable-usb` in this version; there is no
+      # `--enable-usb-uhci` (configure --help lists --enable-usb,
+      # --enable-usb-ohci, --enable-usb-ehci, --enable-usb-xhci).
+      #
+      # config.h itself is a Windows/autotools generated file and is not used
+      # on Linux; configure regenerates it here.
       - name: Configure and build Bochs (no MSVC, no vs2019 project files)
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd bochs-src/bochs
+          started=$(date +%s)
           ./configure \
             --enable-cpu-level=6 \
             --enable-x86-64 \
@@ -160,13 +183,25 @@ jobs:
             --enable-debugger \
             --disable-debugger-gui \
             --disable-readline \
+            --disable-assert-checks \
+            --disable-iodebug \
             --enable-monitor-mwait \
             --enable-pci \
             --enable-clgd54xx \
+            --enable-busmouse \
+            --enable-gameport \
+            --disable-cdrom \
+            --enable-usb \
+            --enable-usb-ohci \
+            --enable-usb-ehci \
+            --disable-usb-debugger \
             --with-nogui \
             --without-x11 --without-sdl --without-sdl2 --without-term \
             --without-rfb --without-vncsrv --without-wx
           make -j"$(nproc)"
+          elapsed=$(( $(date +%s) - started ))
+          echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 5 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -183,8 +218,62 @@ jobs:
           # the runner image instead of the pin.
           cp bochs-src/bochs/bios/SeaBIOS/bios.bin-1.16.0 bochs-bin/
           chmod +x bochs-bin/bochs
+          ls -l bochs-bin/bochs
           ( cd bochs-bin && sha256sum bochs bios.bin-1.16.0 > SHA256SUMS )
           cat bochs-bin/SHA256SUMS
+
+      # The USB arm must fail on a boot problem, never on a missing device
+      # model, so prove the model here instead of inferring it from the arm.
+      # Bochs prints its compiled-in controllers at startup ("USB support:
+      # UHCI OHCI EHCI"); a build without them reports the directive as "not
+      # understood" and prints >>PANIC<<.  Both are measured, not assumed.
+      # This runs on cache hits too: it checks the artifact that will be used.
+      - name: Prove the UHCI, OHCI and EHCI controller models are compiled in
+        run: |
+          set -euo pipefail
+          chmod +x bochs-bin/bochs
+          work="$(mktemp -d)"
+          # A minimal bootable flat disk (jmp $ + 0x55AA) so the BIOS has
+          # something to boot: without a disk Bochs reports "No bootable
+          # device." as a panic, which would make the panic check below
+          # meaningless.
+          python3 - "$work/boot.img" <<'PY'
+          import sys
+          image = bytearray(512)
+          image[0:2] = b"\xEB\xFE"
+          image[510:512] = b"\x55\xAA"
+          with open(sys.argv[1], "wb") as handle:
+              handle.write(image)
+          PY
+          cat > "$work/usb.bxrc" <<EOF
+          panic: action=report
+          error: action=report
+          log: $work/usb.log
+          megs: 32
+          romimage: file=$PWD/bochs-bin/BIOS-bochs-latest
+          vgaromimage: file=$PWD/bochs-bin/VGABIOS-lgpl-latest.bin
+          cpu: count=1, model=core2_penryn_t9600, ips=10000000
+          display_library: nogui
+          pci: enabled=1, chipset=i440fx
+          usb_uhci: enabled=1
+          usb_ohci: enabled=1
+          usb_ehci: enabled=1
+          ata0-master: type=disk, mode=flat, path=$work/boot.img
+          ata1-master: type=none
+          boot: disk
+          clock: sync=none
+          EOF
+          # The directives are parsed before the machine starts; ten seconds
+          # of emulation is plenty to capture the startup summary.
+          timeout 10 ./bochs-bin/bochs -q -f "$work/usb.bxrc" > "$work/out.txt" 2>&1 || true
+          cat "$work/out.txt" "$work/usb.log" 2>/dev/null || true
+          cat "$work/out.txt" "$work/usb.log" 2>/dev/null > "$work/all.txt" || true
+          if grep -qiE "directive 'usb_(uhci|ohci|ehci)' not understood|>>PANIC<<" "$work/all.txt"; then
+            echo "::error::this Bochs build rejected a USB controller directive; the GPT USB arm would be meaningless"
+            exit 1
+          fi
+          grep -q "USB support: UHCI OHCI EHCI" "$work/all.txt"
+          echo "USB controller models: UHCI OHCI EHCI compiled in and accepted by the bochsrc parser"
 
       # Proves the POSIX half of the remote debugger port.  The client is the
       # same file the Windows harness uses; a named pipe on Windows and a Unix
@@ -1515,6 +1604,11 @@ jobs:
   # boot sector and the installer, end to end, in Bochs/SeaBIOS.  See
   # hw/install/README.md and docs/CI.md, "The GPT/ESP install arm".
   #
+  # Phase 0 runs the same image on both transports (ATA and OHCI USB).  The
+  # `bochs` job now builds the UHCI/OHCI/EHCI models and proves them at
+  # startup, so the USB arm is a real assertion: it fails with its measured
+  # evidence if the image cannot boot as a USB disk, and it never skips.
+  #
   # EXPERIMENTAL: continue-on-error until this arm has passed once on the
   # hosted runner.  The install and uninstall arms use TEST-ONLY boot-manager
   # builds (-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2); the shipped image is
@@ -1576,13 +1670,11 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs
-          # The ATA arm is the required one.  The USB arm needs a Bochs with a
-          # USB controller model, and this job's Bochs (the `bochs` job's
-          # configure line) has none: it exits before POST with no serial
-          # output.  That is a property of the emulator, so the arm is recorded
-          # as SKIPPED with its reason (--allow-skip) rather than as a pass; the
-          # USB transport is measured on the Windows rig with the committed
-          # hw/bochs/bochs-3.1-usb-uhci-ehci-ohci.exe (hw/install/README.md).
+          # Both transports are required.  The `bochs` job now builds UHCI/
+          # OHCI/EHCI and its startup check proves the models are in this
+          # binary, so a USB failure here is a boot failure and the probe says
+          # so with the COM1 markers, the Bochs exit code and the USB/log
+          # lines it measured - it never turns a silent early exit into a pass.
           python3 hw/install/probe_gptboot.py \
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
@@ -1596,7 +1688,7 @@ jobs:
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
-            --stick rig/gpt/esp32.img --usb --allow-skip \
+            --stick rig/gpt/esp32.img --usb \
             --out-dir rig/gpt --tag phase0-usb --seconds 300 \
             --stop-on 'no bootable media' \
             --require 'SSE42HV-BOOTMENU: begin' \

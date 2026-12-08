@@ -64,6 +64,49 @@ def read_text(path: str) -> str:
     return ""
 
 
+def read_text_now(path: str) -> str:
+    """Non-blocking read for the poll loop: the log/serial file may not exist yet."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+# A Bochs built without a USB host controller does not compile in the
+# `usb_ohci` bochsrc option at all, so the parser reports it as an unknown
+# directive.  With `panic: action=report` it logs the line and keeps running,
+# which means "no serial output" alone is not evidence: the *line* is.
+USB_REJECTED_RE = re.compile(
+    r"usb_(?:uhci|ohci|ehci)[^\n]{0,120}(?:not understood|unknown|not compiled)"
+    r"|(?:unknown (?:directive|option)|not compiled in)[^\n]{0,120}usb_(?:uhci|ohci|ehci)"
+    r"|USB support:\s*no\b",
+    re.IGNORECASE,
+)
+
+
+def tail_lines(text: str, count: int = 20) -> list:
+    lines = text.rstrip("\n").splitlines()
+    return lines[-count:]
+
+
+def matching_line(regex, text: str) -> str:
+    """The full line the regex matched, for a reason that can be read verbatim."""
+    for line in text.splitlines():
+        if regex.search(line):
+            return line.strip()
+    return regex.search(text).group(0).strip()
+
+
+def usb_lines(text: str, count: int = 20) -> list:
+    """The USB-specific lines Bochs wrote, for a failure that names the cause."""
+    found = []
+    for line in text.splitlines():
+        if re.search(r"usb", line, re.IGNORECASE) and line not in found:
+            found.append(line)
+    return found[-count:]
+
+
 def bios_address(bios: str) -> str:
     """A ROM image is mapped so that it ends at 4 GiB; derive, never assume."""
     size = os.path.getsize(bios)
@@ -155,9 +198,9 @@ def main(argv=None) -> int:
     parser.add_argument("--forbid", action="append", default=[],
                         help="regex that must NOT appear in the COM1 capture")
     parser.add_argument("--allow-skip", action="store_true",
-                        help="turn 'the emulator has no USB controller model' into a SKIPPED "
-                             "result instead of a failure (the Linux rig's Bochs is built "
-                             "without one; the Windows rig's committed Bochs has OHCI)")
+                        help="turn a measured 'this Bochs has no USB controller model' result into "
+                             "SKIPPED instead of a failure (for a local host whose Bochs is built without "
+                             "one; the CI rig now builds UHCI/OHCI/EHCI and never passes this)")
     args = parser.parse_args(argv)
 
     if not args.stick and not args.target:
@@ -223,9 +266,18 @@ def main(argv=None) -> int:
                     time.sleep(1.0)
                     break
 
+                # A Bochs built without OHCI keeps running after the parser
+                # rejects the directive (panic: action=report only logs it), so
+                # stop on the measured line instead of waiting out the timeout.
+                if args.usb and USB_REJECTED_RE.search(read_text_now(args.log) + read_text_now(stderr)):
+                    stop_reason = "usb-directive-rejected"
+                    break
+
                 if (time.time() - started) > args.boot_deadline and not re.search("SSE42HV-", capture):
                     stop_reason = "boot-deadline"
                     break
+
+                time.sleep(0.25)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -237,6 +289,12 @@ def main(argv=None) -> int:
     elapsed = time.time() - started
     com1 = read_text(args.com1)
     screen = read_text(vga)
+    stdout_text = read_text(stdout)
+    stderr_text = read_text(stderr)
+    log_text = read_text(args.log)
+    bochs_exit = process.returncode
+    emulator_text = stdout_text + "\n" + stderr_text + "\n" + log_text
+    usb_rejected = USB_REJECTED_RE.search(emulator_text)
 
     problems = []
     for pattern in args.require:
@@ -245,26 +303,35 @@ def main(argv=None) -> int:
     for pattern in args.forbid:
         if re.search(pattern, com1):
             problems.append("COM1 contains forbidden %r" % pattern)
+    if usb_rejected:
+        problems.append("the emulator rejected USB: %s" % matching_line(USB_REJECTED_RE, emulator_text))
 
     #
     # A build of Bochs without a USB controller model rejects the usb_ohci
-    # directive and exits before POST, producing no serial output at all.  That
-    # is a property of the emulator, not of the image, so it is reported as
-    # SKIPPED (with the reason) instead of as a pass or a failure.
+    # directive; the line above is the measurement.  A host whose Bochs has no
+    # model can record that as SKIPPED - but only with --allow-skip, and only
+    # on that measured line.  Silence is not evidence: the CI rig builds the
+    # model and does not pass --allow-skip, so a silent early exit stays a
+    # failure with its exit code and output state.
     #
     skipped = False
     skip_reason = ""
-    if args.usb and elapsed < 15 and com1 == "" and not screen.strip():
+    no_output = args.usb and com1 == "" and not screen.strip()
+    if no_output and usb_rejected:
         skipped = True
         skip_reason = (
-            "bochs exited in %.1f s with no serial and no VGA output: this build has no "
-            "USB controller model (the Linux rig's Bochs is configured without one; the "
-            "Windows rig's hw/bochs/bochs-3.1-usb-uhci-ehci-ohci.exe has OHCI)"
-            % elapsed
+            "this Bochs build has no USB controller model: the emulator rejected the "
+            "usb_ohci directive (%s)" % matching_line(USB_REJECTED_RE, emulator_text)
         )
         problems = []
         if not args.allow_skip:
             problems.append(skip_reason + " - pass --allow-skip to record this as SKIPPED")
+    elif no_output:
+        problems.append(
+            "bochs produced no COM1 and no VGA output (stop=%s, exit code %s); there is no "
+            "measured USB-directive rejection, so this is a boot/emulator failure, not a "
+            "missing USB model" % (stop_reason, bochs_exit)
+        )
 
     result = {
         "tag": args.tag,
@@ -278,6 +345,7 @@ def main(argv=None) -> int:
         "target_sha256": sha256_of(args.target) if args.target else None,
         "seconds": round(elapsed, 1),
         "stop": stop_reason,
+        "bochs_exit": bochs_exit,
         "com1_bytes": len(com1),
         "com1_lines": com1.count("\n"),
         "skipped": skipped,
@@ -286,13 +354,17 @@ def main(argv=None) -> int:
         "problems": problems,
         "required": args.require,
         "forbidden": args.forbid,
+        "usb_evidence": usb_lines(emulator_text),
+        "log_tail": tail_lines(log_text),
+        "stderr_tail": tail_lines(stderr_text),
     }
 
     with open(result_path, "w", encoding="utf-8") as handle:
         json.dump(result, handle, indent=2)
         handle.write("\n")
 
-    print("wall=%.1fs stop=%s com1=%d bytes" % (elapsed, stop_reason, len(com1)))
+    print("wall=%.1fs stop=%s exit=%s com1=%d bytes" % (
+        elapsed, stop_reason, bochs_exit, len(com1)))
     if screen:
         with open(os.path.join(args.out_dir, "screen_%s.txt" % args.tag), "w", encoding="utf-8") as handle:
             handle.write(screen)
@@ -300,6 +372,12 @@ def main(argv=None) -> int:
     if problems:
         for problem in problems:
             print("PROBE %s: %s" % (args.tag, problem), file=sys.stderr)
+        for line in result["usb_evidence"]:
+            print("PROBE %s: usb: %s" % (args.tag, line), file=sys.stderr)
+        for line in tail_lines(log_text):
+            print("PROBE %s: bochs log: %s" % (args.tag, line), file=sys.stderr)
+        for line in tail_lines(stderr_text):
+            print("PROBE %s: bochs stderr: %s" % (args.tag, line), file=sys.stderr)
         print("PROBE %s: FAIL" % args.tag)
         return 1
 

@@ -712,12 +712,14 @@ never treated as a compile-time constant (`EmulatorKAT.c`).
   stage 1's GPT walk, the ESP boot-sector graft, the install/repair/uninstall
   write path and its read-back - was measured only in **Bochs 3.1 + SeaBIOS**
   (`gpt-ata`, `gpt-usb`, `gpt-install`, `hw/install/README.md`).  No board has
-  run it, no real Windows ESP (Windows setup or `MBR2GPT`) has been installed
-  to, and a BIOS that requires an **active MBR partition** will not boot the
-  disk (stage 1 leaves the partition table alone, as it must - SeaBIOS does not
-  have that requirement).  A 4K-native disk, a BitLocker metadata block that is
-  not at the start of a basic-data partition, and the NV-flush consequence on a
-  real shared ESP are likewise unproven; the code refuses the first two.
+  run it and no real Windows ESP (Windows setup or `MBR2GPT`) has been installed
+  to.  The active-partition convention is **not** a dependency: the firmware
+  executes the MBR code we write, and stage 1 parses the GPT itself - the
+  "active partition" check belongs to MBR *programs*, and stage 1 replaces that
+  program (`hw/install/README.md`).  A 4K-native disk, a BitLocker metadata
+  block that is not at the start of a basic-data partition, and the NV-flush
+  consequence on a real shared ESP are likewise unproven; the code refuses the
+  first two.
 * **The driver executing on the target board.**  Only two software stacks have
   ever run on the board, and neither reached an OS.  **Clover r5176** (the
   current prebuilt release) cleared the screen, printed its `7` stage marker and

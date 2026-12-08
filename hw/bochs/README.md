@@ -283,7 +283,8 @@ files, placed where the build steps below expect them.
    * `hw/bochs/config.h` - the generated configuration for the USB build
      (authoritative; `config-usb.diff` shows what it changes against
      `config.h.in`). For the **non-USB rig** build use `hw/bochs/config-rig.h`
-     instead, which differs only in the four `BX_SUPPORT_USB_*` switches.
+     instead, which differs only in the three `BX_SUPPORT_USB_{UHCI,OHCI,EHCI}`
+     switches (0 instead of 1; `BX_SUPPORT_USB_XHCI` is 0 in both).
    * `hw/bochs/bxversion.h` - the version stamp (`3.1.devel`, local MSVC build).
    * `bxversion.rc` - generated next to it; regenerate with
      `configure`/`bxversion.rc.in` if absent.
@@ -306,26 +307,68 @@ regenerate the debugger parser (the generated `bx_debug/bx_parser.cc` and
 `config-rig.h` (that file is a generated MSVC configuration, not a portable
 header).
 
-The configure line below is the POSIX equivalent of `config-rig.h`: cpu level
-6, x86-64, VMX=2, the internal debugger (needed by the remote channel), no
-readline (the channel must own the console), PCI/VBE for OVMF, and the nogui
-display used by the headless boots.
+The configure line below is the POSIX equivalent of the committed
+**`config.h`** (the USB build the evidence came from): cpu level 6, x86-64,
+VMX=2, SMP, the internal debugger (needed by the remote channel), no readline
+(the channel must own the console), PCI/VBE for OVMF, the nogui display used by
+the headless boots, and the **UHCI, OHCI and EHCI USB controller models** the
+USB boot path and the GPT/ESP USB arm need.
 
 ```sh
 cd bochs
 ./configure \
     --enable-cpu-level=6 --enable-x86-64 --enable-vmx=2 --enable-smp \
     --enable-debugger --disable-debugger-gui --disable-readline \
+    --disable-assert-checks --disable-iodebug \
     --enable-monitor-mwait --enable-pci --enable-clgd54xx \
+    --enable-busmouse --enable-gameport --disable-cdrom \
+    --enable-usb --enable-usb-ohci --enable-usb-ehci \
+    --disable-usb-debugger \
     --with-nogui \
     --without-x11 --without-sdl --without-sdl2 --without-term \
     --without-rfb --without-vncsrv --without-wx
 make -j"$(nproc)"
 ```
 
+**Bochs spells UHCI `--enable-usb`**; this version has no `--enable-usb-uhci`
+(configure offers `--enable-usb`, `--enable-usb-ohci`, `--enable-usb-ehci`,
+`--enable-usb-xhci`).  The literal `--enable-usb` line is the UHCI controller,
+not "USB in general": enabling only `--enable-usb-ohci` builds a Bochs that
+accepts `usb_ohci` but rejects `usb_uhci`.
+
 The binary is `bochs/bochs`; the BIOS/VGA option ROM images are under `bios/`
 (`bios/BIOS-bochs-latest`, `bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin`).
 `rig.yml` runs exactly these commands and caches `bochs-bin/`.
+
+#### Why the extra switches: feature parity with `config.h`
+
+The configured feature set - not the file bytes - is what has to agree between
+the MSVC evidence build and the Linux CI build.  `config.h` is a Windows
+configuration (it carries `MSVC_TARGET`, `SIZEOF_*`, `BX_HAVE_*` host values),
+so the two config files can never be byte-identical; they can and should select
+the same emulated machine.  The nine switches beyond the CPU/PCI/debugger set
+exist for that reason:
+
+| switch | `config.h` value | why it is passed |
+|---|---|---|
+| `--enable-usb` (UHCI) | `BX_SUPPORT_USB_UHCI 1` | the board's USB boot path; one of the three models the probes use |
+| `--enable-usb-ohci` | `BX_SUPPORT_USB_OHCI 1` | the GPT/ESP USB arm's controller |
+| `--enable-usb-ehci` | `BX_SUPPORT_USB_EHCI 1` | parity with the evidence build (not used by the arms) |
+| `--enable-busmouse` | `BX_SUPPORT_BUSMOUSE 1` | the evidence build has the InPort/Standard bus-mouse model |
+| `--enable-gameport` | `BX_SUPPORT_GAMEPORT 1` | the evidence build has the PC gameport |
+| `--disable-cdrom` | `BX_SUPPORT_CDROM 0` | configured out in `config.h` |
+| `--disable-assert-checks` | `BX_ASSERT_ENABLE 0` | off in `config.h`; CI matches the evidence build's assertions |
+| `--disable-iodebug` | `BX_SUPPORT_IODEBUG 0` | the debugger I/O ports are off in `config.h` |
+| `--disable-usb-debugger` | `BX_USB_DEBUGGER 0` | off in `config.h` (the remote channel uses `BX_DEBUGGER`, not the USB debugger) |
+
+`BX_SUPPORT_VMX`, `BX_SUPPORT_SMP`, `BX_CPU_LEVEL`, `BX_SUPPORT_X86_64`,
+`BX_SUPPORT_MONITOR_MWAIT`, `BX_SUPPORT_PCI`, `BX_SUPPORT_CLGD54XX`,
+`BX_WITH_NOGUI`, `BX_DEBUGGER` and the rest are already covered by the main
+line.  With these switches the only remaining `config.h` differences are host
+and toolchain values (`MSVC_TARGET`, `SIZEOF_*`, `BX_HAVE_*`, `BX_WITH_WIN32`,
+`BX_USE_*_SMF`, `BX_HAVE_INT128`, ...), which describe the compiler, not the
+emulated machine.  `config-rig.h` (the non-USB variant) is left as the record
+of the older local rig build; it is not the CI configuration any more.
 
 The remote debugger channel defaults to the Unix-domain socket
 `/tmp/bochsdbg` on POSIX (named pipe `\\.\pipe\bochsdbg` on Win32);
@@ -365,8 +408,10 @@ variants are now committed.
   nogui`, `vga: extension=vbe`, `ata0-master` flat disk, `boot: disk`,
   `com1: mode=file`, `log:`, `panic: action=report`, `error: action=report`,
   `clock: sync=none`.
-* `usb_uhci` / `usb_ohci` / `usb_ehci` device models and the CL-GD54xx VGA
-  model - compiled in by `config.h`, source unmodified.
+* `usb_uhci` / `usb_ohci` / `usb_ehci` device models (the `disk` class
+  supports `portN=disk, optionsN="path:..., proto:bbb"`) and the CL-GD54xx VGA
+  model - compiled in by `config.h` on MSVC and by the configure line above on
+  Linux, source unmodified.
 * the 0xB8000 text framebuffer and `vga_update_text` path - unmodified; the
   patch only *reads* the text buffer.
 

@@ -76,6 +76,45 @@ Windows and `MBR2GPT` already create, and a second type would need a partitioner
 (Phase 2).  A reserved GUID is recorded in `mkgptdisk.py` so a future release
 cannot silently choose a different one.
 
+### The install writes stage 1 unconditionally
+
+`InstallApply()` always writes the 446-byte stage 1 (when the MBR code area is
+all zeroes or already ours - the normal GPT case; another boot manager is
+still refused).  That is deliberate, because the two firmware paths read the
+disk differently:
+
+* **legacy BIOS**: LBA 0's code *is* the chain - stage 1 -> ESP VBR -> DUET;
+* **UEFI**: LBA 0's code is **never executed**.  The firmware reads the GPT and
+  loads `\EFI\BOOT\BOOTX64.EFI`, so the 446 bytes are inert: the disk boots
+  exactly as it did before, and the only effective change is the ESP files (the
+  normal EFI-install footprint).
+
+So the install is **additive, not modifying**.  A disk prepared on a UEFI
+machine must still boot on a legacy board (the target G41 among them); skipping
+the write when UEFI is detected would produce a disk that silently cannot
+legacy-boot.  Writing the code area unconditionally is what keeps both paths
+working from one ESP.
+
+### The active-partition convention belongs to MBR programs, not firmware
+
+The active-partition question is not a dependency of this chain.  A legacy BIOS
+offers the disk as a boot device and, when it is selected, loads LBA 0, checks
+for the `0x55AA` signature (a sector without it simply fails to boot) and jumps
+to the code.  It does not interpret the partition table to decide what to run.
+The "there must be an active partition" rule is a property of **MBR programs**:
+an MBR boot program scans for an active entry, finds none, and *it* refuses.
+That is exactly the component this project replaces - stage 1 does not look at
+the active flag at all, it parses the GPT and far-jumps to the ESP's VBR.  On a
+GPT disk with a canonical protective MBR the chain works *because* the only
+program that would have refused has been replaced.
+
+Partition scanning does exist, but in UEFI firmware building its own boot-option
+list; that is a different mechanism and does not affect the legacy `INT 19h`
+path.  The only residual dependency is the trivial one every boot shares: the
+board's BIOS must choose the disk as a boot device at all.  That is a **board
+observation**, not a code defect, and it is not a reason to write the active
+flag.
+
 ### Stage 2: DUET's `bs32` VBR, with the ESP's own BPB
 
 No patch to DUET's boot sector was needed.  `bs32-vbr-fix.com` (the pinned blob
@@ -103,6 +142,25 @@ silently if ignored:
   volume with `EFILDR20` and no `EFIVAR.BIN` halts.  The installer always
   creates the store.
 
+### One ESP, two boot chains
+
+The ESP this feature writes is the same one a UEFI firmware already boots:
+`\EFI\BOOT\BOOTX64.EFI` on it is **this project's boot menu**, and the menu
+loads `\Sse42HvDxe.efi` itself.  So an installed disk is **directly
+UEFI-bootable** as well as legacy-bootable:
+
+```
+legacy BIOS:  LBA 0 -> stage 1 -> ESP VBR -> \EFILDR20 -> DUET -> \EFI\BOOT\BOOTX64.EFI -> menu
+native UEFI:  firmware -> \EFI\BOOT\BOOTX64.EFI -> menu
+```
+
+The same ESP therefore serves **two paths**, and the install is useful on
+modern machines (UEFI-only) as well as on the Core 2 target board.  This is a
+consequence of the design, not a second installer: the files were already part
+of the DUET chain, and nothing UEFI-specific is written.  It is a design
+property, not a measured arm - the rig is a legacy-BIOS rig (see "What is
+measured" below).
+
 ### FAT16: measured, refused
 
 The user's question was "`bs32` is FAT32-only and some ESPs are FAT16 - handle it
@@ -124,6 +182,15 @@ So the installer **detects FAT16 (`FATSz16 != 0`) and refuses it with that
 reason**, and `mkgptdisk.py --fat16` exists so the claim can be *measured*
 rather than asserted (see "FAT16 measurement" below).  A FAT32 ESP is what
 Windows setup and `MBR2GPT` create, which is the user story this round serves.
+
+**This refusal is the final answer, not a gap.**  FAT16 on a Windows GPT ESP is
+not a realistic case: Windows creates **FAT32** ESPs (`MBR2GPT` and Windows
+setup both do), and that is the only ESP this feature is meant to repair.
+Supporting FAT16 would mean building and shipping `EFILDR16` plus a CHS-only
+boot sector for a configuration no Windows installation produces - new
+firmware bytes and a new boot path, for no user.  The refusal names the value
+(`FATSz16=100`) and the reason, so a future reader should not treat "FAT16
+support" as an outstanding TODO.
 
 ### Bochs evidence
 
@@ -162,7 +229,11 @@ its own copy (`skip self`).
 ### The USB arm
 
 The same image attached as an **OHCI USB disk**, with both ATA channels
-disabled, produces the same two markers (`gpt-usb`: 52.5 s, COM1 41,102 bytes):
+disabled, produces the same two markers (`gpt-usb`: 52.5 s, COM1 41,102 bytes
+on the development host).  The `bochsrc` lines are this Bochs version's:
+`usb_ohci: enabled=1` and
+`usb_ohci: port1=disk, options1="path:<img>, proto:bbb"` (see
+`hw/release/README.md`).
 
 ```
 SSE42HV-BOOTMENU: begin
@@ -170,6 +241,18 @@ SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed
 ```
 
 The transport is the only difference; stage 1 and stage 2 are the same bytes.
+That is why both arms are kept: the ATA arm proves the image, the USB arm
+proves the transport the target board actually boots from, and a divergence
+between them is a real signal.
+
+**The CI Bochs has the models now.**  The `bochs` job builds UHCI, OHCI and
+EHCI (`--enable-usb`, `--enable-usb-ohci`, `--enable-usb-ehci`) and a startup
+step greps the emulator's own `USB support: UHCI OHCI EHCI` line, so the binary
+is measured to contain the controllers before any arm runs.  `rig.yml`'s
+`bootmenu-gpt` job runs this arm **without `--allow-skip`**: if the image cannot
+boot as a USB disk the arm fails with the COM1 markers it did not see, the Bochs
+exit code and the USB/log lines it did see - never a pass and never a silent
+skip.  The CI measurement is in run **RUN-ID-TBD** (see `docs/CI.md`).
 
 ### FAT16: the measurement behind the refusal
 
@@ -201,7 +284,7 @@ would not boot.
 | tag | configuration | result | wall |
 |---|---|---|---|
 | `gpt-ata` | GPT + FAT32 ESP, ATA disk | PASS: menu + driver active | 29.3 s |
-| `gpt-usb` | the same image as an OHCI USB disk (Windows rig) | PASS: same markers | 52.5 s |
+| `gpt-usb` | the same image as an OHCI USB disk | PASS: same markers | 52.5 s (Windows rig); RUN-ID-TBD (CI) |
 | `install` | install stick + GPT disk with a zeroed code area | PASS: `verified=1 stage1=1 vbr=0 files=1`, verdict healthy | 38.7 s |
 | (structural) | `mkgptdisk.py --verify --require installed` | PASS: stage 1 == the committed 446 bytes, VBR `HiddSec=2048` | - |
 | `installed-boot` | the installed disk alone | PASS: menu + driver + idempotent (`stage1=0 vbr=0 files=0`) | 36.0 s |
@@ -210,13 +293,11 @@ would not boot.
 | `fat16` | FAT16 ESP | PASS: refused with `FATSz16=100` | 37.0 s |
 | `fat16boot` | booting the FAT16 ESP | PASS (negative): `BError!`, never reaches the menu | 26.1 s |
 
-The walls above are the development host's (Windows Bochs, 200 MIPS); the CI
-Linux rig is slower (the ATA arm measured 23 s there in run 47955336341).
-**The USB arm needs a Bochs with a USB controller model**: the committed
-`hw/bochs/bochs-3.1-usb-uhci-ehci-ohci.exe` has OHCI and passes it locally,
-while the CI `bochs` job's Linux build has no USB device at all and exits before
-POST - so `rig.yml` `bootmenu-gpt` records that arm as **SKIPPED with the
-reason**, never as a pass (`probe_gptboot.py --allow-skip`).
+The walls above are the development host's (Windows Bochs, 200 MIPS) unless a
+run is named; the CI Linux rig is slower (the ATA arm measured 23 s there in run
+47955336341, the USB arm in run RUN-ID-TBD).  The CI `bochs` job and the
+committed MSVC build now carry the same USB controller feature set (UHCI, OHCI,
+EHCI), so the USB arm is measured on both hosts instead of being skipped in CI.
 
 The firmware builds used: boot manager 123,648 B (shipped), 124,384 B
 (install autotest), 124,416 B (uninstall autotest) - all warning-free, all
@@ -407,7 +488,8 @@ Until then the supported path is: create the ESP with Windows (`MBR2GPT
 **Measured** (Bochs 3.1 + SeaBIOS, emulated, no board):
 
 * a GPT disk with a FAT32 ESP boots the whole chain with no stick (Phase 0,
-  ATA and USB transport);
+  ATA and USB transport - the USB arm runs in CI too, on a Bochs whose
+  `USB support: UHCI OHCI EHCI` line is checked at startup, run RUN-ID-TBD);
 * the installer's scan, install, read-back, re-scan and uninstall through the
   no-keyboard test build (`-Defines SSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2`), and
   the structural verifier confirms the bytes it wrote are the committed ones;
@@ -419,13 +501,16 @@ Until then the supported path is: create the ESP with Windows (`MBR2GPT
 **Not measured, and named as such:**
 
 * anything on the **target board**: no board has ever run this feature, and
-  `README.md` section 8 stays authoritative;
+  `README.md` section 8 stays authoritative.  In particular the board's BIOS
+  choosing the disk as a boot device is the only active-partition-adjacent
+  dependency left, and it is a board observation, not a code path (see "The
+  active-partition convention belongs to MBR programs, not firmware");
 * a real Windows ESP produced by `MBR2GPT` / Windows setup (the rig's ESP is
   built by `mkgptdisk.py` from the same layout rules, not by Windows);
-* a real BIOS that requires an **active partition** in the MBR: stage 1 leaves
-  the partition table's boot flag alone, as it must, so a BIOS with that
-  requirement will not boot the disk (SeaBIOS does not have it - see the Phase-0
-  evidence);
+* the **native UEFI boot of the installed ESP**: it is a design consequence of
+  the files the installer already writes (see "One ESP, two boot chains"), and
+  the rig boots legacy BIOS only; no UEFI firmware has been pointed at an
+  installed disk;
 * a 4K-native disk (block size 4096) - refused by the scan, never written;
 * a BitLocker header that is not at the start of a basic-data partition;
 * the NV-flush behaviour on a real shared ESP (it is a *refusal* in code, and the

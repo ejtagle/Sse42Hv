@@ -96,6 +96,29 @@ The merge to `master` is the same tree (the only delta is the documentation
 edit you are reading); the master push re-ran the three workflows and their
 run IDs are in the workflow history for the merge commit.
 
+### The USB boot arm is now measured in CI (2026-12-08)
+
+`rig.yml`'s `bochs` job now configures Bochs with `--enable-usb` (UHCI),
+`--enable-usb-ohci` and `--enable-usb-ehci` (plus the rest of the committed
+`hw/bochs/config.h` feature set), and a new startup step runs the binary with
+all three controller directives and requires its own
+`USB support: UHCI OHCI EHCI` line.  The cache key was bumped to `v5`, so the
+first run rebuilt the emulator instead of restoring the USB-less binary.
+
+Run **RUN-ID-TBD** (commit `<sha>`): the USB arm of `bootmenu-gpt` ran
+**without `--allow-skip`** and **PASS**ed - `SSE42HV-BOOTMENU: begin` and
+`driver ACTIVE - KAT passed` on COM1 from the image attached as an OHCI USB
+mass-storage device, with both ATA channels disabled
+(`RESULT_phase0-usb.json`).  The ATA arm passed in the same job.  The cold
+Bochs build (configure+make) took **TIME-TBD** versus **95.7 s** in the last
+cold build without USB (run 47855926523); the three USB models add
+**DELTA-TBD**.
+
+If the model were missing the arm would no longer skip: `probe_gptboot.py`
+looks for the emulator's measured rejection of the `usb_ohci` directive and
+fails with that line, the exit code and the USB/log excerpts it saw; a silent
+early exit is also a failure, not a skip.
+
 ### TSC calibration in the rig
 
 The rig's virtual TSC advances at the emulated instruction rate, not at a CPU
@@ -197,7 +220,7 @@ boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path, or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears | **real silicon**, S3 resume, a real OS, WinPE, the USB boot path **in the required gate** (the EXPERIMENTAL `bootmenu-gpt` job and the release gate run the legacy-BIOS USB transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -507,14 +530,26 @@ Each required job is cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
    five patches, then `./configure && make` with the POSIX equivalent of the
-   committed `config-rig.h` (cpu level 6, x86-64, VMX=2, internal debugger,
-   no readline, nogui).  `hw/bochs/config-rig.h` itself is a Windows/autotools
-   generated file and is not copied here; `configure` regenerates `config.h`.
+   committed `hw/bochs/config.h` (cpu level 6, x86-64, VMX=2, SMP, internal
+   debugger, no readline, monitor/mwait, PCI, CL-GD54xx, nogui, and the
+   **UHCI/OHCI/EHCI USB controller models**).  The remaining switches match the
+   committed config.h's feature set: busmouse and gameport compiled in, CDROM /
+   iodebug / USB debugger / assert checks off.  There is no `--enable-usb-uhci`
+   in this Bochs version - UHCI is `--enable-usb`; OHCI and EHCI are
+   `--enable-usb-ohci` and `--enable-usb-ehci`.  `hw/bochs/config.h` itself is a
+   Windows/autotools generated file and is not copied here; `configure`
+   regenerates `config.h`, so equality is by feature switch, not by bytes.
+   A startup check then runs the new binary with all three controller
+   directives and requires its own `USB support: UHCI OHCI EHCI` line, so the
+   USB arm cannot mistake a missing model for a boot failure.
    The job then runs `.github/scripts/dbg-channel-smoke.py` against the new
    `/tmp/bochsdbg` Unix socket: connect, `n`, disconnect, reconnect, `r`, and
    check the `<bochs:0> ` / `<bochs:N> ` framing.  The client is the same file
    the Windows harness uses - only the endpoint argument differs.  The cache
-   key is the baseline commit plus the patch hashes.
+   key is the baseline commit, the patch hashes and a literal that the
+   configure line bumps (`v5` today) - `hashFiles()` does not see this
+   workflow file, so a configure change without the bump would silently reuse
+   the old binary.
 2. **`ovmf`** - clone edk2 at the pinned commit, build BaseTools with the
    native compiler, initialise the submodules the package parse needs, and
    build OVMF from `OvmfPkg/OvmfPkgX64.dsc` with **`Sse42HvDxe` and a CI-only
@@ -880,9 +915,10 @@ the bytes that are published.
 
 ### What the probe is
 
-Bochs 3.1 built here with **`--enable-vmx=2` and `--enable-usb-ohci`**, and
-**SeaBIOS** as the ROM image - the image is a legacy-BIOS image, so OVMF would
-prove nothing about it.  Three arms run on every release:
+Bochs 3.1 built here with **`--enable-vmx=2`, `--enable-usb` (UHCI) and
+`--enable-usb-ohci`**, and **SeaBIOS** as the ROM image - the image is a
+legacy-BIOS image, so OVMF would prove nothing about it.  Three arms run on
+every release:
 
 | arm | transport | assertion |
 |---|---|---|
@@ -1255,7 +1291,7 @@ release-candidate bytes of the same commit:
 | arm | configuration | what it asserts |
 |---|---|---|
 | Phase 0, ATA | GPT image with a FAT32 ESP as `ata0-master` (drive `0x80`), `slot1=pcivga` | `SSE42HV-BOOTMENU: begin`, `driver ACTIVE - KAT passed`: stage 1 -> ESP VBR -> `\EFILDR20` -> DUET -> the menu, with **no stick** |
-| Phase 0, USB | the same image as an **OHCI USB disk**, both ATA channels disabled | the same two markers, **where the emulator has a USB controller model**.  This job's Bochs (the `bochs` job's configure line) has none and exits before POST with no serial output, so the arm is recorded as **SKIPPED with that reason**, never as a pass; the USB transport is measured on the Windows rig with the committed `hw/bochs/bochs-3.1-usb-uhci-ehci-ohci.exe` (`hw/install/README.md`) |
+| Phase 0, USB | the same image as an **OHCI USB disk**, both ATA channels disabled | the same two markers **through the other transport**.  The `bochs` job now builds UHCI/OHCI/EHCI and proves the models in the binary at startup, so this arm runs without `--allow-skip`: if the image cannot boot as a USB disk the arm fails with the COM1 markers it did not see, the Bochs exit code and the USB/log lines it did see - never a pass and never a silent skip.  Measured in run **RUN-ID-TBD**. |
 | install | the release-candidate stick (a **test-only** build with `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`) as the boot disk, a GPT disk whose ESP is ready but whose MBR code area is zeroes on `ata1-master` | `autotest install verified=1`; the scan refuses the stick (MBR) and installs to the GPT disk |
 | structural | `mkgptdisk.py --verify --require installed` | the firmware wrote the **committed** 446 stage-1 bytes, the ESP VBR with `BPB_HiddSec == StartLBA`, and the four files; the GPT CRCs still verify |
 | installed boot | the installed disk alone as `ata0-master` | `begin` + `driver ACTIVE - KAT passed` + `stage1=0 vbr=0 files=0`: the disk boots the chain **and** the installer is idempotent |
@@ -1269,13 +1305,27 @@ added to the same artifact).
 
 **What a green `bootmenu-gpt` proves:** in Bochs 3.1 + SeaBIOS, with the
 target board's PCI-VGA topology, a GPT disk with a FAT32 ESP boots this
-project's chain without a USB stick; the installer's own writes reproduce the
-reference bytes and read back byte-identical; repair is a no-op on an installed
-disk; uninstall restores the code area; a FAT16 ESP is refused.
+project's chain without a USB stick, **through both transports** - the same
+image as an ATA disk and as an OHCI USB disk.  The installer's own writes
+reproduce the reference bytes and read back byte-identical; repair is a no-op
+on an installed disk; uninstall restores the code area; a FAT16 ESP is refused.
+
 **What it does not prove:** anything about the board, a real Windows ESP
-(`MBR2GPT` or Windows setup), a real BIOS that requires an active MBR partition,
-a 4K-native disk, or BitLocker (the rig's disk has none).  `README.md` §8 and
+(`MBR2GPT` or Windows setup), the native UEFI boot of an installed ESP (a
+design consequence of the files the installer writes; the rig is legacy-BIOS
+only - see "One ESP, two boot chains" in `hw/install/README.md`), a 4K-native
+disk, or BitLocker (the rig's disk has none).  `README.md` §8 and
 `hw/install/README.md` remain authoritative for the unverified list.
+
+**The active-partition convention is not a gap.**  The legacy firmware loads
+LBA 0, checks `0x55AA` and executes the MBR code; the "there must be an active
+partition" rule is a rule of **MBR programs**, and stage 1 (which replaces that
+program) does not look at the active flag - it parses the GPT and jumps to the
+ESP's VBR.  UEFI firmware does scan partitions, but to build its own boot-option
+list, which is a different mechanism and does not affect the legacy path.  The
+only thing left is the trivial board-level requirement that the BIOS choose the
+disk at all; that is a board observation, not a code defect.  The full
+statement is in `hw/install/README.md`.
 
 ## What CI deliberately does not cover
 

@@ -126,6 +126,11 @@ option string is the syntax this tree's own `hw/duet/scripts/run_csm_probe.ps1`
 uses.)  With `--mode usb` the probe also disables both ATA channels, so a
 passing run cannot be the ATA path in disguise.
 
+The CI `rig.yml` `bochs` job now builds the same models - UHCI, OHCI and EHCI -
+and a startup step requires its `USB support: UHCI OHCI EHCI` line, so the
+GPT/ESP arm's `usb_ohci` attachment is measured against a binary that is proven
+to have the controller (see `docs/CI.md`, "The GPT/ESP install arm").
+
 The evidence is the COM1 capture (`SSE42HV-BOOTMENU:` marker stream plus the
 firmware console echo of the same rows), the `RESULT_*.json` verdicts, and the
 `BX_VGA_DUMP` text snapshot when the host's display backend produces one (in a
