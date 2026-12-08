@@ -100,6 +100,25 @@ python tools/bios/derive_vtx_bit.py C:\path\to\roms --markdown   # doc §17 tabl
   The table and schema notes live in `hw/bios/known-boards.json` and
   `hw/bios/README.md`; the human-readable evidence is doc §17.
 
+CMOS checksums and the toggle gate (doc `CMOS_TOGGLE_DESIGN.md`)
+
+* `cmos_checksum.py` — locates the two AMIBIOS8 checksums in a decoded SLAB
+  (`analyze`), and implements the **verify-before-write** check on a 256-byte
+  CMOS image (`verify`).  `--flip 0xAA:0x80` only *prints* the `0x3E/0x3F` bytes
+  that would be written; the tool never touches CMOS or a ROM.  `selftest`
+  proves the arithmetic on a synthetic image:
+
+```
+python tools/bios/cmos_checksum.py analyze tools/bios/out/decoded/1B_SLAB.bin
+python tools/bios/cmos_checksum.py verify --core ami --cmos cmos_dump.bin
+python tools/bios/cmos_checksum.py selftest
+```
+
+  The checksum itself: `0x2E/0x2F` = plain 16-bit sum of logical CMOS `0x10–0x2D`;
+  `0x3E/0x3F` = plain 16-bit sum of `0x37–0xF5` minus the 76-entry exclusion
+  table at `F000:1DD8` (effective `0x37–0xF3`), both stored big-endian.  `0xAA`
+  is covered by the second sum, not the first.
+
 Not committed: the ROM, `modules/*.bin`, `out/` (decoded modules, audit dumps), the 72 MMTool
 logs, `*.pkl`/`*.asm` listings and any `tmp/` scratch — all of it is either third-party or
 regenerable. `modules/manifest.json`, `mm/manifest.json` and `blockmap.csv` *are* committed:

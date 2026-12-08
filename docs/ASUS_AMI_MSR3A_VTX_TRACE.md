@@ -1663,12 +1663,21 @@ program) and the SMX variant at `0x12DF7` tests bit 1 (VMX+SMX ⇒ `or al,2`, el
   BDA/CMOS location at all: it is a `RUN_CSEG` byte at `0xF51BA` (SLAB `0x5EF8`), template
   `0xFF`, cleared per `CPUID.1:ECX[5]`/`[6]` at `4000:0A4F`. Bit 0 = VMX capable, bit 1 =
   VMX **and** SMX.
-* **The high-bank CMOS checksum.** The BIOS maintains `0x2E/0x2F` and `0x3E/0x3F`
-  (`F000:24AE`, sums over logical `0x10`–`0x2D` and `0x37`–`0x3D`), which do **not** cover
-  `0xAA`. If a checksum does protect the `0x80`–`0xFF` bank, an edit to `0xAA` could be
-  discarded at the next boot. Best candidates for that checksum: the ext-CMOS bytes
-  `0xB5`/`0xB6` that §7.2 lists as "scratch". **This is the one open item that affects a
-  user-facing recipe (§15, option 1).**
+* ~~**The high-bank CMOS checksum.**~~ **RESOLVED (2026-12-08, later pass).** The BIOS
+  keeps only two sums and both are in `RUN_CSEG`:
+  `0x2E/0x2F` is a plain 16-bit sum of logical `0x10`–`0x2D`, and `0x3E/0x3F` is a plain
+  16-bit sum of logical `0x37`–`0xF5` minus a 76-entry exclusion table at `F000:1DD8`
+  (effective range `0x37`–`0xF3`; `0xF4`/`0xF5` are themselves excluded). Both are
+  stored big-endian (high byte at the even address) and are written by `F000:24AE`.
+  The byte reader at `F000:A530` switches to ports `0x72`/`0x73` for logical `>= 0x80`,
+  so the second sum really reads `0xAA` as extended index `0x2A`; `0xAA` is in the range
+  and is **not** in the exclusion table. **`0xAA` is therefore covered by `0x3E/0x3F`**,
+  and an edit to it must rewrite those two bytes. There is **no separate high-bank
+  checksum**, and the `0xB5`/`0xB6` "candidates" are ordinary summed bytes, not checksum
+  storage. The POST verifier is `F000:21C8` (far entry `F000:2214`), called from
+  `4000:34C4`; a mismatch takes the defaults/rewrite path, which is why the bare
+  "write bit 7" recipe of §15 was unsafe. Full derivation, the ten-version table and the
+  safe procedure: [`CMOS_TOGGLE_DESIGN.md`](CMOS_TOGGLE_DESIGN.md) §2 and §4.
 * **The mirror's upper bound.** The flush loop's count is `gs:[0x1F77]`, a runtime variable
   that is 0 in the static image, so the mirrored range's end cannot be read statically.
 * The exact bit semantics the gate expects in `AL` at `0x12ACE` (`test al,2`) — `AL` comes
@@ -1691,23 +1700,43 @@ program) and the SMX variant at `0x12DF7` tests bit 1 (VMX+SMX ⇒ `or al,2`, el
 > changes only battery-backed CMOS and is recoverable by clearing CMOS; options 2 and 3 are
 > not.
 
-**Option 1 — flip the setup bit in CMOS (lowest risk, reversible, no flash write).**
-Write bit 7 of logical CMOS `0xAA`, i.e. **extended-CMOS index `0x2A` bit 7**, through
-ports `0x72`/`0x73`, from DOS or ring 0:
+**Option 1 — flip the setup bit in CMOS, with its checksum (lowest risk, reversible, no
+flash write).** The target is bit 7 of logical CMOS `0xAA`, i.e. **extended-CMOS index
+`0x2A` bit 7**. `0xAA` is inside the **`0x3E/0x3F`** sum (§14.7), so the write is **two
+parts**: the data bit and the recomputed checksum. Writing the bit alone is detected by
+the POST verifier (`F000:21C8`) and takes the defaults path.
+
+> **Hard precondition (do not skip):** before writing, read the whole 256-byte logical
+> CMOS, compute the *unmodified* checksums and compare them with the stored bytes:
+> `0x2E/0x2F` = sum of `0x10`–`0x2D` and `0x3E/0x3F` = sum of `0x37`–`0xF5` minus the
+> `F000:1DD8` exclusion list. If **both** match, the algorithm is proved on this machine
+> and the write may proceed. If either fails, **refuse** — do not guess a range.
+> Full procedure, refusal table and tool: [`CMOS_TOGGLE_DESIGN.md`](CMOS_TOGGLE_DESIGN.md) §4.
+
+Minimal shape (the design document is the specification; this is only the byte-level
+sketch):
 
 ```
+; 1. read + verify both sums on the unmodified image (P0)
+; 2. flip the bit
 out 0x72, 0x2A      ; select ext-CMOS 0x2A
 in  al, 0x73
 or  al, 0x80        ; bit 7 = "Intel(R) Virtualization Tech"
+out 0x72, 0x2A
 out 0x73, al
+; 3. rewrite 0x3E/0x3F with the new sum (big-endian), 0x2E/0x2F unchanged
+;    sum2 = sum(0x37..0xF3 with the exclusion list) + ((new_AA - old_AA) & 0xFFFF)
+; 4. read back 0xAA, 0x3E, 0x3F; re-verify P0; then full power cycle
 ```
 
 Then do a **full power cycle** — the setup help text itself says *"A full reset is requried
 to change the setting"* (sic), which is what a value latched into a locked MSR implies.
 Verify with `rdmsr(0x3A)`: expect `0x5` on a non-SMX CPU (or `0x3` on an SMX CPU) instead
-of `0x1`. **[inferred that the write is honoured; proved that this is the bit the gate
-reads]** *Risk:* low but not zero — if a high-bank checksum covers `0xAA` (§14.7) the BIOS
-may reload defaults and the bit reverts. Reversible by clearing CMOS either way.
+of `0x1`. **[proved that this is the bit the gate reads and that `0x3E/0x3F` covers it;
+proved that the BIOS verifies both sums at POST; the hardware write itself is the one
+remaining observation]** *Risk:* low but not zero — a wrong or missing checksum update
+makes the BIOS reload defaults and discard the user's other settings, so the P0 check is
+mandatory. Reversible from the dump, or by clearing CMOS, either way.
 
 **Option 2 — patch the ROM (high risk; needs a programmer and a full-image rebuild).**
 The edits are one instruction each, at the two token tests. Offsets are given in the
@@ -2012,9 +2041,14 @@ Multilanguage part; there is no UTF-16 duplicate.
 * **What this particular machine's CMOS contains.**  The analysis proves what the ROM
   would read and write.  One `rdmsr(0x3A)` (and, before that, a read of extended CMOS
   `0x2A`) on the real board settles the current state.
-* **That a CMOS edit survives POST.**  §14.7's open item — a possible high-bank
-  checksum over `0xAA` — is unchanged.  The ten images all read/write the byte the same
-  way, but none of them answers whether the BIOS discards it on the next boot.
+* ~~**That a CMOS edit survives POST.**~~ **RESOLVED (2026-12-08, later pass).** §14.7's
+  open item is answered for all ten images: `0xAA` is inside the `0x3E/0x3F` sum (the
+  exclusion table is identical in all ten and never lists `0xAA`). A bare flip is
+  therefore detected and takes the defaults path; a flip that also updates `0x3E/0x3F`
+  with the recomputed sum is accepted by the same algorithm the BIOS itself uses. The
+  algorithm is proved from the ROM, not inferred; the remaining unknown is one hardware
+  observation (`rdmsr(0x3A)` before/after), and the verify-before-write gate in
+  [`CMOS_TOGGLE_DESIGN.md`](CMOS_TOGGLE_DESIGN.md) §4 makes that observation safe.
 * **The `0x00000001` disabled value under arbitrary prior state.**  The writer masks
   bits 1/2, may set bit 3, and sets bit 0; it does not clear bits 4–31.  The
   value `0x1` is what a reset-value MSR (`0x0`) becomes.  If another agent left other

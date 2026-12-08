@@ -1,0 +1,602 @@
+# CMOS toggle design — flipping one NVRAM bit and proving the checksum first
+
+**Status:** analysis complete for the ASUS/AMI core, design complete, no hardware write
+performed. The Award/Phoenix core still cannot be offered (the setup byte is not
+located), see §3.2 and §6.
+**Scope:** `IA32_FEATURE_CONTROL` / "Intel(R) Virtualization Tech" on the boards already
+analysed in [`ASUS_AMI_MSR3A_VTX_TRACE.md`](ASUS_AMI_MSR3A_VTX_TRACE.md) and
+[`AWARD_PHOENIX_VTX_TRACE.md`](AWARD_PHOENIX_VTX_TRACE.md).
+**Rule:** no ROM patch, no vendor utility, no guess. A toggle is offered only when the
+CMOS checksum can be verified **on the machine, before the first byte is written**.
+
+---
+
+## 0. Answers first
+
+| core | target | checksum(s) that cover it | algorithm | storage | can the toggle be offered? |
+|---|---|---|---|---|---|
+| AMI AMIBIOS8 (P5G41T-M LX, 0304–1001 + 1101) | logical CMOS `0xAA` = extended index `0x2A`, **bit 7** | **`0x3E/0x3F`** — the second checksum. `0x2E/0x2F` covers only `0x10–0x2D` and does **not** cover `0xAA`. There is no separate high-bank checksum, and `0xB5/0xB6` are ordinary checksummed bytes, not checksum storage. | plain 16-bit byte sum, big-endian (`high` at `0x3E`, `low` at `0x3F`), over logical `0x37–0xF5` minus a 76-entry exclusion list (effective `0x37–0xF3`) | battery-backed CMOS, extended bank accessed through ports `0x72/0x73` | **Yes, for all ten versions + 1101**, *only* behind the verify-before-write gate in §4. The pre-write match is what makes it safe. |
+| Award/Phoenix 6.00PG (the two Dell samples) | VT-x setup value — **CMOS byte still unknown** | `0x2E/0x2F` exists and covers `0x10–0x2D`; whether it covers the VT-x byte depends on where that byte is, which is not known | plain 16-bit byte sum, big-endian, over `0x10–0x2D` | CMOS `0x2E/0x2F` | **No.** Without the item's CMOS byte there is no bit to flip; without the byte there is no way to know whether the sum covers it. A flip now would be a guess, and a wrong checksum means defaults on the next boot. |
+
+The user-facing consequence is the important part:
+
+> **Flipping `0xAA` without also rewriting `0x3E/0x3F` is worse than not flipping it.**
+> The BIOS verifies both sums at POST (`F000:21C8`, called from `4000:34C4`). On a
+> mismatch it sets the CMOS diagnostic bits and takes the CMOS/defaults path, which
+> **discards the user's other settings**. The old note that "`0xB5/0xB6` may be the
+> high-bank checksum" was a candidate list, not a proof; the code disproves it.
+
+---
+
+## 1. The design rule, and why the checksum was a blocker
+
+The user's rule (quoted in the assignment) is:
+
+> "We will always prefer not to patch the rom, unless there is no other way to do it,
+> because of the risks of bricking the system. We do prefer just toggling an NVRAM bit
+> and updating the checksum, because that is extremely low risk, and the user can
+> recover from it."
+
+So the product is:
+
+1. find the setup bit (`0x2A` bit 7 on these AMI boards — already proved);
+2. read the **whole** CMOS;
+3. **recompute the checksum over the unmodified bytes and compare it to the stored
+   value** — if it matches, the algorithm is proved correct *on this machine* before
+   anything is written;
+4. write one bit plus the checksum bytes;
+5. read back, cold reset, and confirm with `rdmsr(0x3A)`.
+
+Step 3 is the hard precondition. It converts "plausible" into "verified on this exact
+machine, this boot". Without it the feature is an unverified guess and must be refused.
+
+---
+
+## 2. AMI: what the checksums are (proved by decode)
+
+### 2.1 The target byte
+
+`Intel(R) Virtualization Tech` is setup question `0x1557`, decoded by the ROM's own
+`RUN_CSEG` arithmetic as:
+
+```
+byte   = (0x1557 & 0xFFF) >> 3 = 0xAA
+bit    = (0x1557 & 0xFFF) & 7  = 7
+width  =  0x1557 >> 12         = 1
+mask   =  0x80
+```
+
+`0xAA >= 0x80`, so the byte is **extended CMOS index `0x2A`**, reached through ports
+`0x72/0x73`, not standard index `0xAA`. The same token and the same field are present in
+all ten BIOS versions (`docs/ASUS_AMI_MSR3A_VTX_TRACE.md` §17). **[proved]**
+
+### 2.2 The two checksums
+
+The decoded `RUN_CSEG` contains exactly one checksum writer and one checksum verifier.
+Both compute **two independent sums**:
+
+#### Sum A — `0x2E/0x2F`, standard bank
+
+```
+F000:24AE  pushal
+F000:24B0  mov  cx, 0x1E          ; 30 bytes
+F000:24B3  mov  si, 0x10          ; start at logical 0x10
+F000:24B6  call F000:247F         ; BX = sum of CMOS[si] over CX bytes
+F000:24B9  push bx
+F000:24BA  mov  al, bh            ; high byte
+F000:24BC  mov  bx, 0x2E
+F000:24BF  call F000:063F         ; write CMOS 0x2E = BH
+F000:24C2  inc  bx
+F000:24C3  pop  ax                ; AL = BL = low byte
+F000:24C4  call F000:063F         ; write CMOS 0x2F = BL
+```
+
+* coverage: logical `0x10–0x2D` (30 bytes), **no exclusions in this range**;
+* algorithm: plain 16-bit sum, no complement;
+* storage: `0x2E` = high byte, `0x2F` = low byte (big-endian);
+* **does not cover `0xAA`**.
+
+#### Sum B — `0x3E/0x3F`, the one that covers `0xAA`
+
+```
+F000:24C7  popal                  ; restore the caller's CX = cs:[0x1F77]
+F000:24C9  pushal
+F000:24CB  sub  cx, 0x36
+F000:24CE  mov  si, 0x37
+F000:24D1  call F000:247F         ; sum, with the exclusion table
+F000:24D4  push bx
+F000:24D5  mov  al, bh
+F000:24D7  mov  bx, 0x3E
+F000:24DA  call F000:063F         ; write CMOS 0x3E = high
+F000:24DD  pop  ax
+F000:24DE  inc  bx
+F000:24DF  call F000:063F         ; write CMOS 0x3F = low
+```
+
+* coverage: logical `0x37 .. [0x1F77]`, i.e. `0x37–0xF5` in the static image;
+* exclusions: a 76-word table at `F000:1DD8` (SLAB file `0x02B16`), see §2.3;
+* algorithm: plain 16-bit sum, no complement;
+* storage: `0x3E` = high byte, `0x3F` = low byte (big-endian);
+* **covers `0xAA`** (it is in `0x37–0xF5` and it is not in the exclusion table).
+
+### 2.3 The exclusion table (identical in all ten versions + 1101)
+
+```
+2E 2F 33 34 35 36 3E 3F 54 58 59 60 6E 70 79 A3 A9
+B7 B8 B9 BA BB BC BD BE BF C0 C1 C2 C3 C4 C5 C6 C7
+C8 C9 CA CB CC CD CE CF D0 D1 D2 D3 D4 D5 D6 D7 D8
+D9 DA DB DC DD DE DF E0 E1 E2 E3 E4 E5 E6 E7 E8 E9
+EA EB EC ED EE EF F4 F5
+```
+
+76 entries. The ones inside `0x37–0xF5` are:
+
+```
+3E 3F 54 58 59 60 6E 70 79 A3 A9  B7..EF  F4 F5
+```
+
+So the effective set that is summed is:
+
+```
+{ 0x37..0xF3 } minus { 0x3E,0x3F,0x54,0x58,0x59,0x60,0x6E,0x70,0x79,
+                       0xA3,0xA9,0xB7..0xEF }
+```
+
+**121 bytes**, and **`0xAA` is one of them.** `0xF4` and `0xF5` are themselves excluded,
+which is why the writer's bound (`0xF5`) and the verifier's bound (`0xF4`) describe the
+same effective range; the one-byte difference is harmless because both bytes are in the
+table. **[proved]**
+
+### 2.4 The byte reader really reaches the extended bank
+
+The sum helper does not read ports itself: it calls the generic byte reader at
+`F000:063B` → `F000:A530`:
+
+```
+F000:A530  9c          pushf
+F000:A531  fa          cli
+F000:A532  8a c3       mov  al, bl        ; BL = logical index
+F000:A534  3c 80       cmp  al, 0x80
+F000:A536  73 05       jae  F000:A53D
+F000:A538  e8 89 e9    call F000:8EC4     ; out 0x70 / in al,0x71
+F000:A53B  eb 07       jmp  F000:A544
+F000:A53D  2c 80       sub  al, 0x80      ; 0xAA -> 0x2A
+F000:A53F  04 00       add  al, 0
+F000:A541  e8 c4 c6    call F000:6C08     ; out 0x72 / in al,0x73
+F000:A544  9d          popf
+F000:A545  c3          ret
+```
+
+and `F000:6C08` is literally `out 0x72,al` / `in al,0x73` (the write twin is
+`F000:6C15`: `out 0x72,al` / `out 0x73,al`). So when the sum loop reaches logical `0xAA`,
+the value read is **extended CMOS index `0x2A`** — the exact byte the toggle changes.
+**[proved]**
+
+### 2.5 Verification at boot, and the consequence of a bad sum
+
+`F000:21C8` is the verifier (far entry `F000:2214`); it repeats both sums and compares
+them with the stored bytes:
+
+```
+F000:21C9  mov  cx, 0x1E
+F000:21CC  mov  si, 0x10
+F000:21CF  push cs
+F000:21D0  call F000:249B          ; sum A
+F000:21D3  je   F000:2210          ; a zero sum is treated as failure
+F000:21D5  push bx
+F000:21D6  mov  bx, 0x2E
+F000:21D9  lcall F000:A546         ; read CMOS 0x2E
+F000:21DE  mov  ah, al
+F000:21E0  inc  bx
+F000:21E1  lcall F000:A546         ; read CMOS 0x2F
+F000:21E6  pop  bx
+F000:21E7  cmp  ax, bx             ; AH:AL = 2E:2F  vs  computed sum
+F000:21E9  jne  F000:2210
+F000:21EB  mov  cx, cs:[0x2156]    ; the second bound, initialised at 4000:088C
+F000:21F0  sub  cx, 0x36
+F000:21F3  mov  si, 0x37
+F000:21F6  push cs
+F000:21F7  call F000:249B          ; sum B
+F000:21FA  push bx
+F000:21FB  mov  bx, 0x3E
+F000:21FE  lcall F000:A546
+F000:2203  mov  ah, al
+F000:2205  inc  bx
+F000:2206  lcall F000:A546
+F000:220B  pop  bx
+F000:220C  cmp  ax, bx
+F000:220E  popaw
+F000:220F  ret
+F000:2210  or   al, 0xff           ; failure
+F000:2212  jmp  F000:220E
+```
+
+The second bound is a runtime variable:
+
+* `F000:1F77` (`SLAB 0x02CB5`) = `0x00F5` — static in every version, never written;
+* `F000:1CD8` (`SLAB 0x02A16`) = `0x0100` — static;
+* `4000:0870` reads both and stores `min([0x1F77],[0x1CD8]) - 1` at `F000:2156`
+  (`SLAB 0x02E94`): `min(0xF5,0x100) - 1 = 0xF4`. So the verifier's second range is
+  `0x37..0xF4`, and `0xF4` is excluded. **[proved for 1101; the 0304 initialiser at
+  `0x11593` has the same `min-1` shape with bound `0x100`, and every version has
+  `[0x1F77]=0xF5` with the same exclusion table, so the effective set is the same even
+  if a particular build's verifier bound were the raw `0xF5`: both `0xF4` and `0xF5` are
+  excluded]** The effective set is the same 121 bytes as the writer's `0x37..0xF5`.
+
+The verifier is called from POST at `4000:34C4` (`lcall F000:2214`). A non-zero result
+takes the CMOS-diagnostic path: it sets bits in the CMOS status byte
+(`or al, 0x5C` then the `F000:8EE4` write) and calls `4000:3781`, which writes the
+cached setup values back to CMOS and calls `F000:24AA` (the checksum writer). That is
+the "reload defaults / rewrite CMOS" path — exactly the outcome the user wants to avoid.
+**[proved by the call and the code shapes; the defaults themselves live in the setup
+module, not in this fragment]**
+
+### 2.6 Where the sums are updated
+
+`F000:24AA` is the far entry to the writer. It is called from six places in the decoded
+SLAB, all setup/CMOS-write paths (file offsets):
+
+```
+0x0AE04 (RUN_CSEG / F000:A0C6)   0x1449C (POST 4000:375E)
+0x144DC (POST 4000:379E)         0x147B0 (POST 4000:3A72)
+0x15951 (POST 4000:4C13)         0x1B420 (POST 4000:56E2)
+```
+
+The mirror checksum at `F000:22B4` also recomputes the same two sums over the RAM mirror
+and compares/updates the mirror's `+0x2E`/`+0x3E` words, using `F000:2156` for the second
+range. **[proved]**
+
+### 2.7 All ten versions + 1101
+
+The writer is fed by `mov cx, cs:[Vw]`; the static value is `0x00F5` in every image, and
+the exclusion table is byte-identical in all of them. Only the addresses shift:
+
+| BIOS | writer `ip` | `Vw` address | `Vw` | verifier `ip` | verifier `Vv` address | `0xAA` excluded? |
+|---|---|---|---|---|---|---|
+| 0304 | `0x27FE` | `0x22C7` | `0x00F5` | `0x2519` | `0x24A6` | no |
+| 0305 | `0x27FE` | `0x22C7` | `0x00F5` | `0x2519` | `0x24A6` | no |
+| 0403 | `0x27EE` | `0x22B7` | `0x00F5` | `0x2509` | `0x2496` | no |
+| 0503 | `0x25BE` | `0x2087` | `0x00F5` | `0x22D9` | `0x2266` | no |
+| 0602 | `0x25BE` | `0x2087` | `0x00F5` | `0x22D9` | `0x2266` | no |
+| 0604 | `0x248E` | `0x1F57` | `0x00F5` | `0x21A9` | `0x2136` | no |
+| 0802 | `0x247E` | `0x1F47` | `0x00F5` | `0x2199` | `0x2126` | no |
+| 0803 | `0x247E` | `0x1F47` | `0x00F5` | `0x2199` | `0x2126` | no |
+| 0902 | `0x247E` | `0x1F47` | `0x00F5` | `0x2199` | `0x2126` | no |
+| 1001 | `0x247E` | `0x1F47` | `0x00F5` | `0x2199` | `0x2126` | no |
+| 1101 | `0x24AE` | `0x1F77` | `0x00F5` | `0x21C8` | `0x2156` | no |
+
+`Vv`'s static value is `0` in every image; it is computed at POST from `Vw` and the
+static bound, exactly as in §2.5. The exclusion table and the token/bit are identical, so
+a single runtime algorithm serves all eleven images. **No scheme changed at a revision.**
+**[proved by the per-version decode; addresses from `tools/bios/cmos_checksum.py analyze`]**
+
+### 2.8 The "high-bank checksum" answer
+
+There is **no separate high-bank/extended checksum**. The extended bytes are covered by
+the ordinary second checksum at `0x3E/0x3F` (they are read through `0x72/0x73` by the
+generic reader). The earlier candidates `0xB5/0xB6` are *inside* the summed range and
+are not excluded — they are ordinary checksummed bytes, not checksum storage. Nothing
+in the decoded SLAB, the PE module, the CPU module or the boot block reads a 16-bit
+sum of `0x80–0xFF` and stores it at `0xB5/0xB6`. **[proved: the only sum loops are the
+two in `F000:24AE`; the only CMOS write primitive is `F000:A54A`/`F000:6C15`]**
+
+---
+
+## 3. Award/Phoenix: what exists, and why it is still not enough
+
+### 3.1 The `0x2E/0x2F` checksum **does** exist in both samples
+
+Both `713D1P53.rom` and `713D1S50.rom` contain the same routine at **`E000:EF40`**
+(ROM file offset `0x1EEF40`; the bytes are identical in both images):
+
+```
+1EEF40  33 DB           xor  bx, bx
+1EEF42  32 E4           xor  ah, ah
+1EEF44  B1 90           mov  cl, 0x90        ; index 0x10 with NMI bit set
+1EEF46  8A C1           mov  al, cl
+1EEF48  E6 70           out  0x70, al
+1EEF4A  E4 71           in   al, 0x71
+1EEF4C  03 D8           add  bx, ax          ; 16-bit sum
+1EEF4E  FE C1           inc  cl
+1EEF50  80 F9 AE        cmp  cl, 0xAE        ; continue through 0xAD
+1EEF53  75 F1           jne  1EEF46
+1EEF55  B0 AE           mov  al, 0xAE        ; CMOS 0x2E
+1EEF57  E6 70           out  0x70, al
+1EEF59  E4 71           in   al, 0x71
+1EEF5B  8A E0           mov  ah, al          ; AH = 0x2E
+1EEF5D  B0 AF           mov  al, 0xAF        ; CMOS 0x2F
+1EEF5F  E6 70           out  0x70, al
+1EEF61  E4 71           in   al, 0x71
+1EEF63  3B D8           cmp  bx, ax          ; plain sum vs stored BE word
+1EEF65  74 03           je   1EEF6A
+1EEF67  E9 72 FF        jmp  1EEEDC          ; mismatch -> CMOS-invalidate path
+1EEF6A  E9 BA F9        jmp  1EE927          ; match -> continue boot
+```
+
+* coverage: logical `0x10–0x2D` (30 bytes), **no exclusions**;
+* algorithm: plain 16-bit byte sum, no complement;
+* storage: `0x2E` = high byte, `0x2F` = low byte (big-endian);
+* the loop starts at `CL=0x90` (NMI-disable bit set + index `0x10`) and stops at
+  `CL=0xAE` (index `0x2E`), so exactly `0x10–0x2D` is read.
+
+**[proved by the bytes above in both SHA-verified ROM copies]**
+
+The mismatch path at `0x1EEEDC` is real and is not a no-op: it selects CMOS `0x51`,
+sets bits `0xC0` in it (the "CMOS bad" status), and jumps into the block at
+`0x1EEE9C–0x1EEEDA`, which walks the high standard bank from `0xFF` down to `0x93`
+writing `0x00`, walks the extended bank from `0xFF` down to `0x81` writing `0x00`, and
+writes `0xFF` to CMOS `0x2E` and `0x7D` (`0x1EEEC4`) — i.e. a CMOS-invalidate/defaults
+path, not a warning. The success path jumps straight to `0x1EE927` and continues boot.
+**[proved that the bytes are there and the jumps are as stated; which of the two paths
+the continuation actually chains to is [inferred] — see the caveat below]**
+
+### 3.2 The caveat, stated honestly
+
+* The routine is embedded in the module whose string is **`= Award Decompression
+  BIOS =`** at `0x1EEF91`, in the `E000` block (`ROM 0x1E0000–0x1EFFFF`).
+* It is **not the target of any direct near or far branch** in the image: it sits
+  between an unconditional `jmp 1EEF6A` at `0x1EEF3E` and the success target. Entry is
+  via the module's stack-based state machine (the `mov sp, …; jmp …; ret` idiom), so
+  the exact call chain is **[inferred]**.
+* Therefore the statement "the Award BIOS verifies `0x2E/0x2F` at every boot" is
+  **[inferred]**; the algorithm and the code are **[proved]**, reachability is not.
+* More importantly for the product: **the VT-x item's CMOS byte is still not located**
+  (`AWARD_PHOENIX_VTX_TRACE.md` §6). No amount of checksum work supplies the byte.
+
+### 3.3 What the checksum evidence implies about the bank layout
+
+The routine sums exactly the classic Award setup block `0x10–0x2D` and stores its sum at
+`0x2E/0x2F`. It says nothing about bytes outside that block. So:
+
+* **if** the VT-x item lives in `0x10–0x2D` (the Award convention, and the only block
+  this checksum protects), a flip must also rewrite `0x2E/0x2F` with the new sum;
+* **if** the item lives elsewhere (e.g. an OEM bank at `0x40+`), this checksum does not
+  cover it, and some other (not yet found) mechanism may;
+* because the item's byte is unknown, neither branch can be acted on. The Award core is
+  **refuse**, not "try it and see".
+
+---
+
+## 4. The feature: detection → derivation → checksum-verify → gated write → confirm
+
+### 4.1 Hard precondition P0 — verify-before-write
+
+> **No write of any kind is issued unless the checksum computed over the *unmodified*
+> CMOS image matches the stored value(s) exactly.**
+
+For AMI that means both:
+
+```
+sum1 = sum(cmos[0x10:0x2E]) & 0xFFFF
+sum2 = sum(cmos[i] for i in 0x37..0xF5 if i not in EXCLUDED) & 0xFFFF
+
+require  cmos[0x2E] == sum1 >> 8  and  cmos[0x2F] == sum1 & 0xFF
+require  cmos[0x3E] == sum2 >> 8  and  cmos[0x3F] == sum2 & 0xFF
+```
+
+If either fails, the tool **does not write**. It reports the two computed vs stored
+values and refuses. A wrong algorithm is worse than a refusal: it turns a recoverable
+setting into defaults on the next boot.
+
+The check must run on a **fresh read of the live CMOS**, not on a cached image and not on
+a default table from the ROM. That is what proves the algorithm *on this machine*.
+
+### 4.2 Detection
+
+The tool must know the core and the board/BIOS before it can choose the algorithm:
+
+1. read SMBIOS/DMI (board vendor/product/version, BIOS version/date) or the equivalent
+   from the hypervisor's platform data;
+2. match against `hw/bios/known-boards.json` (board + BIOS version keys). Unknown board,
+   unknown BIOS version, or a core we have not decoded → **refuse**;
+3. AMI core + one of the ten P5G41T-M LX versions (or 1101) → the algorithm in §4.1;
+4. Award core → **refuse today** (no item byte, and the item's location is the blocker).
+
+Never infer the core from the ROM file name; use the decoded container/core banner and
+the DMI identity.
+
+### 4.3 Derivation (dry run, no write)
+
+Given a verified CMOS image `C` and the target `(index=0xAA, mask=0x80)`:
+
+```
+old      = C[0xAA]
+new      = (old & ~0x80) | (value ? 0x80 : 0)      # value 0/1 from the user's intent
+delta    = new - old
+new_sum1 = sum1(C)                                  # unchanged: 0xAA is outside 0x10-0x2D
+new_sum2 = (sum2(C) + delta) & 0xFFFF              # 0xAA is in the second range
+plan     = { write 0xAA <- new,
+             write 0x3E <- new_sum2 >> 8,
+             write 0x3F <- new_sum2 & 0xFF }
+```
+
+Verify in the dry run that recomputing `sum2` over `C` with `C[0xAA] = new` gives the
+same `new_sum2`; if the delta arithmetic and the full recomputation disagree, refuse
+(that would mean the model is wrong). Print the plan, the old/new byte, and both
+checksums; do not write yet. The user must confirm.
+
+### 4.4 The gated write sequence
+
+1. **Dump** the whole 256-byte logical CMOS to a timestamped file (see §4.7 for how to
+   read both banks), plus `rdmsr(0x3A)`, `CPUID.1:ECX`, DMI identity, and SHA-256 of the
+   dump. This is the recovery artefact.
+2. Run P0 (§4.1) on the dump. On failure: **stop**, change nothing, print the refusal.
+3. Re-read the three target bytes (`0xAA`, `0x3E`, `0x3F`) immediately before writing and
+   confirm they still match the dump. If not, restart from 1.
+4. Write **only**:
+   * `0xAA` (extended index `0x2A`, ports `0x72/0x73`), preserving every other bit;
+   * `0x3E` and `0x3F` (standard ports `0x70/0x71`), big-endian.
+   `0x2E/0x2F` are **not** touched (sum A is unchanged). Write the checksum bytes after
+   the data byte, so the only interruption window leaves a detectable bad checksum, not
+   a silent wrong setting.
+5. **Read back** `0xAA`, `0x3E`, `0x3F`; recompute P0 on a fresh full dump. If the
+   read-back differs from the plan, attempt to restore the original three bytes from the
+   dump and report failure.
+6. **Cold reset** (power cycle). A warm reset re-runs POST too, but the MSR is volatile
+   and the setup help text says "A full reset is requried"; cold reset is the unambiguous
+   choice.
+7. After boot: `rdmsr(0x3A)`. Expected `0x5` on a non-SMX CPU (`VMXON outside SMX` +
+   LOCK), or `0x3`/`0x5` on an SMX CPU. `0x1` = the gate still sees VT-x disabled:
+   report "written and checksum-verified, but not effective" and offer to restore the
+   dump.
+
+The order is deliberate: the dump exists before the first write; the checksum is proved
+before the first write; the data byte is written before the checksum; the read-back and
+the post-boot `rdmsr` are the two confirmations.
+
+### 4.5 How to read and write the two banks
+
+The logical CMOS image is 256 bytes. For the AMI boards:
+
+```
+standard bank, logical index i in 0x00..0x7F:
+    out 0x70, i | 0x80     ; keep NMI disabled during the access
+    in  al, 0x71           ; read
+    out 0x70, i | 0x80
+    out 0x71, value        ; write
+
+extended bank, logical index i in 0x80..0xFF:
+    out 0x72, i - 0x80
+    in  al, 0x73
+    out 0x72, i - 0x80
+    out 0x73, value
+```
+
+The BIOS itself reads standard indices with the raw index (NMI enabled) in its checksum
+loop and with `0x8F`-style masked indices elsewhere; the **data byte is the same** either
+way. Using `i | 0x80` for our accesses keeps the NMI latch disabled for the duration,
+which is the safer choice for a one-shot write. The NMI bit is not part of the CMOS data.
+
+### 4.6 Refusal conditions (any one is a hard stop)
+
+| condition | why | user is told |
+|---|---|---|
+| board or BIOS version not in the known table | wrong algorithm/bit | `REFUSED_UNKNOWN` |
+| either AMI sum does not match the stored value on the live dump | we do not understand this machine's bank; a write could be discarded or defaulted | `REFUSED_CHECKSUM` (with computed/stored values) |
+| `cmos[0x0D] & 0x80` (RTC valid-RAM bit clear) | settings may not persist; battery is dying | `REFUSED_BATTERY` |
+| `CPUID.1:ECX[5] == 0` | the CPU has no VMX; the setup bit cannot enable it | `REFUSED_NO_VMX` |
+| `rdmsr(0x3A)` already `LOCK=1` with `VMXON` bits set | already enabled; no write needed | `ALREADY_ENABLED` |
+| read-back differs from the plan | write did not stick / chip aliasing | `WRITE_VERIFY_FAILED` (restore attempted) |
+| no cold reset available (VM, kexec-only, remote) | cannot prove the result | `REFUSED_NO_RESET` |
+| Award/Phoenix core | item byte unknown, checksum coverage unproved for it | `REFUSED_AWARD` |
+| user did not confirm the dry-run plan | consent | `CANCELLED` |
+
+A failed P0 is **not** retried with a guessed range. The tool may report the candidate
+ranges it tried (the exact algorithm, then the conservative `0x37–0x3D` variant) but if
+none matches it stops. Trying variants until one "looks right" would defeat the purpose
+of P0.
+
+### 4.7 Recovery
+
+* The full dump from step 1 is the recovery image. Restoring `0xAA`, `0x3E`, `0x3F`
+  (and, if the user also changed anything else, the whole dump) returns the machine to
+  the previous state; no flash write is involved.
+* Clearing CMOS (jumper/battery) is the last-resort recovery and reloads defaults — it
+  is recoverable but loses settings. The design's whole point is to never need it.
+* If the machine does not POST after the write, the same dump can be restored from DOS
+  or another OS; the CMOS chip is battery-backed and writable without the BIOS.
+
+### 4.8 What this design deliberately does not do
+
+* No ROM patch. The AMI patch point exists (`0x12AD4`/`0x12E05`), but it means rebuilding
+  the compressed AMIBIOS8 part and flashing a soldered SPI chip with no recovery. That
+  is the last resort, not the product.
+* No vendor utility (AFUDOS/MMTool/AMIBCP) is run; no undocumented SMI is invoked.
+* No "guess the checksum variant until one matches". P0 is the only gate.
+* No writes at all on the Award core until the item's CMOS byte is located.
+
+---
+
+## 5. What can be offered today
+
+| core / BIOS | target | checksum proven | offer? |
+|---|---|---|---|
+| AMI 0304, 0305, 0403, 0503, 0602, 0604, 0802, 0803, 0902, 1001, 1101 | `0x2A` bit 7 | yes: `0x2E/0x2F = sum(0x10–0x2D)`, `0x3E/0x3F = sum(0x37–0xF3 with exclusions)`, both big-endian | **yes**, gated by P0; dry-run + confirmation; dump first; cold reset; confirm `rdmsr(0x3A)` |
+| Award/Phoenix 6.00PG (713D1P53 / 713D1S50) | unknown | `0x2E/0x2F` algorithm proved, but the item's byte is unknown and the checksum's boot reachability is inferred | **no** |
+
+The AMI offer is per-machine, not per-ROM: even on a listed version, P0 must pass on that
+machine before the write. If it does not, the answer is `REFUSED_CHECKSUM`, not a guess.
+
+---
+
+## 6. Open items
+
+1. **Award item location.** Still the blocker. The checksum is no longer missing; the
+   setup item's CMOS byte/bit is. Until it is found, the Award core is refuse.
+2. **Award checksum reachability.** The `E000:EF40` routine has no direct branch target;
+   the entry is via the decompression module's stack-based state machine. A single trace
+   (or an emulator run) would settle whether it runs on every boot.
+3. **AMI hardware confirmation of the toggle.** The analysis proves what the ROM reads
+   and what the checksum is; one real `rdmsr(0x3A)` before/after a verified flip is the
+   remaining ground truth. P0 is designed to make that test safe.
+4. **Second-machine validation of P0.** On a board whose CMOS was cleared or whose
+   battery is old, the stored sum may not match because the defaults were never
+   checksummed. That is a refusal, by design; it is worth measuring how often it happens.
+
+---
+
+## 7. Reproduction
+
+* `tools/bios/cmos_checksum.py analyze out/decoded/1B_SLAB.bin` — locates the writer,
+  `Vw`, the verifier, `Vv`, and the exclusion table; prints the effective coverage and
+  whether `0xAA` is excluded. Works on every `0902`/`1001`/`0304` decoded SLAB.
+* `tools/bios/cmos_checksum.py verify --core ami --cmos <256-byte dump>` — the P0 check.
+  `--flip 0xAA:0x80` additionally prints the `0x3E/0x3F` bytes to write; it never writes.
+* `tools/bios/cmos_checksum.py selftest` — synthetic image, proves the arithmetic and
+  the delta/recompute agreement.
+* The ROM hashes and the ten-version derivation are in
+  `docs/ASUS_AMI_MSR3A_VTX_TRACE.md` §17 and `hw/bios/known-boards.json`.
+* Award: the checksum bytes are at `0x1EEF40` in both `713D1P53.rom`
+  (`C92151B7…52DE77`) and `713D1S50.rom` (`093426DC…F655C05`), byte-identical; the
+  disassembly above is the complete loop.
+
+---
+
+## Appendix A — addresses used in this document (1101 unless stated)
+
+| item | address | note |
+|---|---|---|
+| AMI checksum writer | `F000:24AE` (SLAB `0x031EC`) | writes `0x2E/0x2F` and `0x3E/0x3F` |
+| AMI checksum writer far entry | `F000:24AA` (SLAB `0x031E8`) | six call sites |
+| AMI checksum verifier | `F000:21C8` (SLAB `0x02F06`), far entry `F000:2214` | called from `4000:34C4` |
+| sum helper | `F000:247F`; exclusion search `F000:2465`; table `F000:1DD8` | SLAB `0x02B16` |
+| second-sum bound | `F000:1F77` = `0x00F5`; `F000:1CD8` = `0x0100`; `F000:2156` = `0xF4` after `4000:088C` | |
+| generic byte reader | `F000:A530`; ext primitive `F000:6C08` / write `F000:6C15` | `>= 0x80` → ports `0x72/0x73` |
+| standard byte primitive | `F000:8EC4` (read) / `F000:8ED4` (write) | ports `0x70/0x71` |
+| mirror checksum | `F000:22B4` | compares/updates the RAM mirror |
+| Award checksum | `E000:EF40` (ROM `0x1EEF40`) | both 6.00PG samples, byte-identical |
+| Award success / mismatch | `E000:EF6A` → `0x1EE927` / `E000:EF67` → `0x1EEEDC` | |
+
+## Appendix B — the reference check (Python, no I/O)
+
+```python
+EXCLUDED = set([0x2E,0x2F,0x33,0x34,0x35,0x36,0x3E,0x3F,
+                0x54,0x58,0x59,0x60,0x6E,0x70,0x79,0xA3,0xA9] +
+               list(range(0xB7, 0xF0)) + [0xF4, 0xF5])
+
+def ami_sum1(c): return sum(c[0x10:0x2E]) & 0xFFFF
+def ami_sum2(c): return sum(c[i] for i in range(0x37, 0xF6)
+                            if i not in EXCLUDED) & 0xFFFF
+
+def verify_ami(c):
+    s1, s2 = ami_sum1(c), ami_sum2(c)
+    return (c[0x2E] == s1 >> 8 and c[0x2F] == s1 & 0xFF and
+            c[0x3E] == s2 >> 8 and c[0x3F] == s2 & 0xFF)
+```
+
+The tool in `tools/bios/cmos_checksum.py` is this function plus the ROM-side locator and
+the dry-run delta/read-back helpers.
+
+## Appendix C — why the old `0xB5/0xB6` hypothesis was wrong
+
+The old note listed `0xB5/0xB6` as "scratch, best candidates for the high-bank
+checksum". The decode shows:
+
+* `0xB5`/`0xB6` are **logical indices inside `0x37–0xF5`** and are **not** in the
+  exclusion table; they are summed like any other byte;
+* the only code that writes a 16-bit checksum writes `0x2E/0x2F` and `0x3E/0x3F`
+  (`F000:24AE`), and the only code that reads a 16-bit checksum compares against the same
+  four bytes (`F000:21C8`);
+* no code computes a sum over `0x80–0xFF` and stores it at `0xB5/0xB6`.
+
+So an edit to `0xAA` invalidates `0x3E/0x3F` — not `0xB5/0xB6`, and not `0x2E/0x2F`.
