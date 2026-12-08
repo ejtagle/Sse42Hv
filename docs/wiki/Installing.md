@@ -115,18 +115,52 @@ destination are the same ESP, so identical files count as unchanged and a
 **stick**, `A`, select the disk, `V` to see what is broken, `I` to repair, `U` to
 uninstall.  `V` and `U` do not need the source volume.
 
-Two things `V` cannot see, and `I` fixes:
+`V` compares the three executable ESP files by **size and digest** against the
+volume the menu booted from - the running stick.  A `\EFI\BOOT\BOOTX64.EFI`
+replaced by a Windows loader (a feature update or `bcdboot`) is therefore **not**
+reported as healthy.  It is its own verdict, in white on red:
 
-* a `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (a feature update or
-  `bcdboot`): `V` reports `healthy` because the file is present and `V` does not
-  digest it, but the disk now boots `bootmgfw` **without** the hypervisor.  `I`
-  compares size and digest, rewrites the file and restores the menu;
+> **HYPERVISOR BYPASSED**: `\EFI\BOOT\BOOTX64.EFI` was replaced (size/digest
+> mismatch) - this disk will boot without the hypervisor; `[I]` repairs it
+
+The menu itself makes the same check on every volume it enumerates: a disk that
+carries this project's other ESP files but whose `\EFI\BOOT\BOOTX64.EFI` is not
+the running menu gets the red `HYPERVISOR BYPASSED` banner, a `!` in its table
+row, and is **not auto-booted** by the timeout.  `[I]` from the stick repairs it,
+and the second verify reports `healthy` again.
+
+`V` still cannot see two things, and `I` fixes one of them:
+
 * a differing ESP boot sector: `V` reports `healthy` with the reason line
-  `the ESP boot sector is not this build's: run repair`.
+  `the ESP boot sector is not this build's: run repair`;
+* booted from the installed disk's own menu, the source is that same ESP, so the
+  content comparison is degenerate and the reason line says so.  Boot the stick
+  for an independent check.
 
 `U` restores the pre-install bytes from `\SSE42HV\backup\` but deliberately does
 **not** restore the partition table: it may have changed legitimately, and
 restoring it is the one way this feature could destroy a partition table.
+
+## Settings travel with the medium
+
+`C` on the menu opens a settings screen for the two things the menu decides:
+the **timeout** before it boots an entry, and the **default entry** it boots.
+They are stored in a plain-text file on **the medium the menu was loaded from**:
+
+```
+\SSE42HV\BOOTMENU.CFG      # Timeout=10 / DefaultEntry=1, human-editable
+```
+
+A stick and an installed disk each have their own file, so changing the stick's
+settings does not change the disk's.  The file survives reboots; the values also
+fall back to their defaults (logged) if the file is missing or a line is wrong,
+so a broken settings file can never stop a boot.  The save path is written for a
+power cut: a verified temp file, the previous generation kept as
+`BOOTMENU.OLD`, and the reader falls back to it.  On a read-only medium the
+screen says the values apply to this session only.
+
+The full format, the exact write strategy and the measured round trip are in
+[`docs/INSTALL_FLOW.md` §9](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#9-persistent-settings-sse42hvbootmenucfg).
 
 ## Windows 11: the bypass is the user's choice
 

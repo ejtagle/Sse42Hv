@@ -1486,6 +1486,17 @@ jobs:
               -OutDir "out/gpt-autotest$mode" `
               -Defines "SSE42HV_BOOTMENU_INSTALL_AUTOTEST=$mode"
           }
+          #
+          # The configuration round-trip build: no keyboard, it writes
+          # Timeout=4/DefaultEntry=2 through the same ConfigSave() the settings
+          # screen uses on the first run and requires them back on the second.
+          # TEST-ONLY, like the installer autotests above.
+          #
+          ./.github/scripts/build-bootmenu.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir "out/gpt-config-autotest" `
+            -Defines "SSE42HV_BOOTMENU_CONFIG_AUTOTEST=1"
 
       # docs/ISA_BASELINE.md: the image assembled below must not carry an
       # instruction the target cannot execute (the driver's guest-mode probes
@@ -1534,6 +1545,7 @@ jobs:
             out/gpt-autotest1/
             out/gpt-autotest2/
             out/gpt-autotest4/
+            out/gpt-config-autotest/
           if-no-files-found: error
           retention-days: 14
 
@@ -1872,7 +1884,26 @@ jobs:
           python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
             --bootmenu rig/bootusb/gpt-autotest4/Sse42HvBootMenu.efi \
             --out rig/gpt/stick-repair.img --no-blob-check
-          sha256sum rig/gpt/*.img rig/bootusb/gpt-autotest*/Sse42HvBootMenu.efi
+          #
+          # The SHIPPED menu on a stick: the bypass arm boots this against a
+          # patched target and asserts the menu's own HYPERVISOR BYPASSED
+          # banner, and the bad-config arm boots it against a hand-broken
+          # configuration file to prove the fail-open parsing.
+          #
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
+            --bootmenu "$MENU" --out rig/gpt/stick-boot.img --no-blob-check
+          #
+          # The configuration round-trip stick: the test-only config autotest
+          # firmware, plus one extra loader so DefaultEntry=2 resolves to a real
+          # entry (`\shellx64.efi` is a candidate path; the bytes are the
+          # probe payload, not a shell).
+          #
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
+            --bootmenu rig/bootusb/gpt-config-autotest/Sse42HvBootMenu.efi \
+            --extra "shellx64.efi=rig/bootusb/bootusb/Sse42HvProbePayload.efi" \
+            --out rig/gpt/stick-config.img --no-blob-check
+          sha256sum rig/gpt/*.img rig/bootusb/gpt-autotest*/Sse42HvBootMenu.efi \
+            rig/bootusb/gpt-config-autotest/Sse42HvBootMenu.efi
 
       # ------------------------------------------------------------------
       # Arm 10+11: the boot menu's DEEP rescan after a USB backing-file swap.
@@ -2027,7 +2058,7 @@ jobs:
             --require 'stage1=0 vbr=0 files=0' \
             --require 'uefi=yes verdict=healthy'
 
-      - name: Arm 10 - a same-size ESP rewrite is ESP files differ, and repair restores it
+      - name: Arm 10 - a same-size ESP rewrite is HYPERVISOR BYPASSED, and repair restores it
         run: |
           set -euo pipefail
           # The target's menu is the mode-1 test build and the mode-4 stick
@@ -2041,7 +2072,7 @@ jobs:
             --stick rig/gpt/stick-repair.img --target rig/gpt/target.img \
             --out-dir rig/gpt --tag repair-align --seconds 300 \
             --stop-on 'SSE42HV-INSTALL: autotest done' \
-            --require 'autotest verify-before-repair verdict=ESP files differ' \
+            --require 'autotest verify-before-repair verdict=HYPERVISOR BYPASSED' \
             --require 'autotest repair verified=1 files=1' \
             --require 'autotest verify-after-repair verdict=healthy'
 
@@ -2064,8 +2095,8 @@ jobs:
             --path 'EFI/BOOT/BOOTX64.EFI' --replace-with rig/gpt/bootx64.same-size \
             --json rig/gpt/patch.json
 
-          # The pre-repair verify must report the content-mismatch state and
-          # name BOOTX64.EFI; the repair must rewrite exactly one file; the
+          # The pre-repair verify must report HYPERVISOR BYPASSED and name
+          # BOOTX64.EFI; the repair must rewrite exactly one file; the
           # post-repair verify must be healthy again.  --forbid makes "healthy"
           # before the repair a hard failure, so reverting the content compare
           # turns this arm red instead of silently passing.
@@ -2077,10 +2108,80 @@ jobs:
             --out-dir rig/gpt --tag repair-patched --seconds 300 \
             --stop-on 'SSE42HV-INSTALL: autotest done' \
             --forbid 'autotest verify-before-repair verdict=healthy' \
-            --require 'autotest verify-before-repair verdict=ESP files differ' \
-            --require 'autotest verify-before-repair .*detail=.*BOOTX64[.]EFI differs [(]boot loader replaced[?][)]' \
+            --require 'autotest verify-before-repair verdict=HYPERVISOR BYPASSED' \
+            --require 'autotest verify-before-repair .*detail=.*HYPERVISOR BYPASSED - \\EFI\\BOOT\\BOOTX64[.]EFI was replaced [(]size/digest mismatch[)]' \
             --require 'autotest repair verified=1 files=1' \
             --require 'autotest verify-after-repair verdict=healthy'
+
+      - name: Arm 12 - the menu itself reports a bypassed chain and will not auto-boot it
+        run: |
+          set -euo pipefail
+          # The SAME patch as Arm 10, but booted with the SHIPPED menu instead
+          # of the installer autotest: this is the user's scenario - the disk's
+          # ESP has our other files, its \EFI\BOOT\BOOTX64.EFI does not match
+          # the menu that is running, and the timeout must not boot it.
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-boot.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag menu-bypassed --seconds 300 \
+            --stop-on 'timeout - every entry is bypassed' \
+            --require 'HYPERVISOR BYPASSED: entry 1 volume=.* - \\EFI\\BOOT\\BOOTX64[.]EFI was replaced' \
+            --require 'HYPERVISOR BYPASSED: \\EFI\\BOOT\\BOOTX64[.]EFI was replaced [(]size/digest mismatch[)] - this disk will boot without the hypervisor' \
+            --require 'bypass check: 1 bypassed chain\(s\).*the timeout will not boot one' \
+            --require 'timeout - every entry is bypassed' \
+            --forbid 'timeout - booting entry'
+          # Put the target back so the uninstall arm starts from an installed
+          # disk whose menu is the mode-4 build it expects.
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-repair.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag bypass-repaired --seconds 300 \
+            --stop-on 'SSE42HV-INSTALL: autotest done' \
+            --require 'autotest repair verified=1' \
+            --require 'autotest verify-after-repair verdict=healthy'
+
+      - name: Arm 13 - the configuration round trip (set, power cycle, restored)
+        run: |
+          set -euo pipefail
+          # First boot: no configuration file.  The test-only firmware first
+          # plants a deliberately broken file (Timeout=banana, an empty
+          # DefaultEntry, an unknown key), requires the parser to log the
+          # fallbacks and keep the defaults, then writes Timeout=4 /
+          # DefaultEntry=2 through the same ConfigSave() the C screen uses,
+          # reads it back, and halts.  The target disk is attached so
+          # DefaultEntry=2 resolves to the extra shell entry.
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-config.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag config-write --seconds 300 \
+            --stop-on 'SSE42HV-BOOTMENU: config-autotest done' \
+            --require 'config: .*BOOTMENU[.]CFG absent - using defaults' \
+            --require "config: Timeout='banana' is not a whole number of seconds - using 10" \
+            --require 'config: DefaultEntry is empty - using entry 1' \
+            --require "config: ignoring unknown key 'Bogus'" \
+            --require 'config-autotest PASS [(]broken file ignored, defaults kept[)]' \
+            --require 'config: saved \\SSE42HV\\BOOTMENU[.]CFG .*timeout=4 default=2' \
+            --require 'config-autotest first run: wrote timeout=4 default=2 saved=1' \
+            --require 'config-autotest PASS [(]file created[)]'
+
+          # Second boot, SAME image file: the values must come back from the
+          # file, and the configured default must resolve to entry 2.
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-config.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag config-read --seconds 300 \
+            --stop-on 'SSE42HV-BOOTMENU: config-autotest done' \
+            --require 'config: loaded timeout=4 default=2 from \\SSE42HV\\BOOTMENU[.]CFG' \
+            --require 'config: DefaultEntry=2 -> entry 2' \
+            --require 'config-autotest second run: restored timeout=4 default=2 -> PASS'
 
       - name: Arm 6+7 - uninstall restores the code area, and stage 1 is gone
         run: |

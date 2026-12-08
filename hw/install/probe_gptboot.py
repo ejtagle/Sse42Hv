@@ -115,6 +115,33 @@ def bios_address(bios: str) -> str:
     return "0x%08x" % (0x100000000 - size)
 
 
+def decode_keys(text: str) -> bytes:
+    """--keys with the four escapes the hardware harness needs.
+
+    The Bochs key-injection patch types printable ASCII, Enter (LF/CR), Tab,
+    Backspace and Esc.  Anything else is ignored by the emulator, so the probe
+    rejects it here instead of a run that silently types nothing.
+    """
+    out = bytearray()
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            nxt = text[index + 1]
+            mapping = {"n": b"\n", "t": b"\t", "e": b"\x1b", "b": b"\x08", "\\": b"\\"}
+            if nxt in mapping:
+                out += mapping[nxt]
+                index += 2
+                continue
+            raise SystemExit("--keys: unknown escape \\%s" % nxt)
+        code = ord(char)
+        if not (32 <= code < 127 or char in "\n\r\t"):
+            raise SystemExit("--keys: %r cannot be typed by this emulator" % char)
+        out += char.encode("ascii")
+        index += 1
+    return bytes(out)
+
+
 def build_bochsrc(args) -> str:
     lines = [
         "megs: %d" % args.mem_mb,
@@ -201,6 +228,22 @@ def main(argv=None) -> int:
                         help="turn a measured 'this Bochs has no USB controller model' result into "
                              "SKIPPED instead of a failure (for a local host whose Bochs is built without "
                              "one; the CI rig now builds UHCI/OHCI/EHCI and never passes this)")
+    #
+    # Keyboard injection: the patched Bochs types the bytes appended to
+    # BX_KEYINJECT into the guest.  Append them only AFTER a COM1 marker, so the
+    # keystrokes land on the screen that is waiting for them (the firmware would
+    # swallow anything typed before the menu exists).  Escapes in --keys:
+    # \n Enter, \t Tab, \e Esc, \b Backspace, \\ backslash.
+    #
+    parser.add_argument("--keys", default="",
+                        help="bytes to type into the guest after --keys-after matches "
+                             "(escapes: \\n \\t \\e \\b \\\\)")
+    parser.add_argument("--keys-after", default="SSE42HV-BOOTMENU: begin",
+                        help="COM1 marker that gates the key injection")
+    parser.add_argument("--keys-delay", type=float, default=1.5,
+                        help="seconds to wait after the marker before the first key")
+    parser.add_argument("--keys-interval", type=float, default=0.7,
+                        help="seconds between injected keys (the firmware's input buffer is small)")
     args = parser.parse_args(argv)
 
     if not args.stick and not args.target:
@@ -215,12 +258,22 @@ def main(argv=None) -> int:
     stdout = os.path.join(args.out_dir, "stdout_%s.txt" % args.tag)
     stderr = os.path.join(args.out_dir, "stderr_%s.txt" % args.tag)
     result_path = os.path.join(args.out_dir, "RESULT_%s.json" % args.tag)
+    key_file = os.path.join(args.out_dir, "keys_%s.txt" % args.tag)
 
-    for path in (args.com1, args.com2, args.log, vga, stdout, stderr, result_path):
+    for path in (args.com1, args.com2, args.log, vga, stdout, stderr, result_path, key_file):
         try:
             os.remove(path)
         except OSError:
             pass
+
+    #
+    # An emulator without the key-injection patch simply ignores BX_KEYINJECT;
+    # that is not an error for a run that injects nothing.
+    #
+    keys = decode_keys(args.keys) if args.keys else b""
+    if args.keys:
+        with open(key_file, "wb") as handle:
+            handle.write(b"")
 
     # Bochs refuses to open an image that has a stale .lock next to it.
     for image in (args.stick, args.target):
@@ -236,6 +289,10 @@ def main(argv=None) -> int:
     env = dict(os.environ)
     env["BX_VGA_DUMP"] = vga
     env.pop("BX_VGA_RGB", None)
+    if keys:
+        env["BX_KEYINJECT"] = key_file
+    else:
+        env.pop("BX_KEYINJECT", None)
 
     stop = args.stop_on or args.stop_marker
     print("=== bochs %s stick=%s target=%s ===" % (
@@ -243,10 +300,16 @@ def main(argv=None) -> int:
         os.path.basename(args.stick) if args.stick else "-",
         os.path.basename(args.target) if args.target else "-",
     ))
+    if keys:
+        print("keys: %r after %r (delay %.1fs, interval %.1fs)"
+              % (keys, args.keys_after, args.keys_delay, args.keys_interval))
     print(open(cfg, "r", encoding="ascii").read())
 
     started = time.time()
     stop_reason = "timeout"
+    keys_sent = 0
+    keys_gate_at = None
+    keys_next_at = None
     with open(stdout, "w", encoding="utf-8") as out_handle, open(stderr, "w", encoding="utf-8") as err_handle:
         process = subprocess.Popen(
             [args.bochs, "-q", "-f", cfg],
@@ -261,6 +324,26 @@ def main(argv=None) -> int:
                     break
 
                 capture = read_text(args.com1)
+
+                #
+                # Type the --keys sequence one byte at a time, only after the
+                # COM1 marker and with a gap between keys: the firmware's
+                # keyboard buffer is small and a whole string appended at once
+                # loses the tail (measured with the WinPE key injection).
+                #
+                if keys and (keys_sent < len(keys)):
+                    now = time.time()
+                    if keys_gate_at is None and re.search(args.keys_after, capture):
+                        keys_gate_at = now + args.keys_delay
+                        keys_next_at = keys_gate_at
+                        print("keys: gate '%s' seen at %.1fs" % (args.keys_after, now - started))
+                    if keys_next_at is not None and now >= keys_next_at:
+                        with open(key_file, "ab") as handle:
+                            handle.write(keys[keys_sent:keys_sent + 1])
+                        keys_sent += 1
+                        keys_next_at = now + args.keys_interval
+                        print("keys: sent %r (%d/%d)" % (keys[keys_sent - 1:keys_sent], keys_sent, len(keys)))
+
                 if stop and re.search(stop, capture):
                     stop_reason = "stop-marker"
                     time.sleep(1.0)
@@ -354,6 +437,9 @@ def main(argv=None) -> int:
         "problems": problems,
         "required": args.require,
         "forbidden": args.forbid,
+        "keys": args.keys,
+        "keys_after": args.keys_after if keys else None,
+        "keys_sent": keys_sent,
         "usb_evidence": usb_lines(emulator_text),
         "log_tail": tail_lines(log_text),
         "stderr_tail": tail_lines(stderr_text),

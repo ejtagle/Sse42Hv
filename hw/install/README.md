@@ -287,8 +287,10 @@ would not boot.
 | `gpt-usb` | the same image as an OHCI USB disk | PASS: same markers | 52.5 s (Windows rig); 32.3 s (CI run 47966385377) |
 | `install` | install stick + GPT disk with a zeroed code area | PASS: `verified=1 stage1=1 vbr=0 files=1`, verdict healthy | 38.7 s |
 | `verify-content` | **before this fix**: verify-only stick + installed disk whose `\EFI\BOOT\BOOTX64.EFI` was a different test build | the defect: `verdict=healthy` although the file differed (presence-only) | 23.7 s |
-| `verify-content` | after the fix, same configuration | PASS: `verdict=ESP files differ`, reason names `\EFI\BOOT\BOOTX64.EFI (boot loader replaced?)`, 1,216,768 B / 26.1 M TSC ticks = 130 ms | 33.5 s |
-| `repair-content` | the installed disk's `\EFI\BOOT\BOOTX64.EFI` rewritten with the **same size**, one byte different; mode-4 stick | PASS: pre-verify `ESP files differ`, `I` rewrites 1 file (`verified=1 files=1`), post-verify `healthy` | 29.0 s (second run; 35.5 s including menu alignment) |
+| `verify-content` | after the fix, same configuration | PASS: `verdict=HYPERVISOR BYPASSED`, detail names `\EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch)`, 1,216,768 B / 26.1 M TSC ticks = 130 ms | 33.5 s |
+| `repair-content` | the installed disk's `\EFI\BOOT\BOOTX64.EFI` rewritten with the **same size**, one byte different; mode-4 stick | PASS: pre-verify `HYPERVISOR BYPASSED`, `I` rewrites 1 file (`verified=1 files=1`), post-verify `healthy` | 29.0 s (second run; 35.5 s including menu alignment) |
+| `menu-bypassed` | shipped menu stick + the same patched target | PASS: the menu's own red banner, `bypass check: 1 bypassed chain(s) ... the timeout will not boot one`, `timeout - every entry is bypassed`; `timeout - booting entry` forbidden | 19.5 s |
+| `config-write` / `config-read` | the same config-autotest stick image, booted twice | PASS: first boot plants a broken file (fallbacks logged, defaults kept), writes `timeout=4 default=2`, reads it back; second boot logs `config: loaded timeout=4 default=2` and `DefaultEntry=2 -> entry 2` | 36.2 s / 27.9 s |
 | (structural) | `mkgptdisk.py --verify --require installed` | PASS: stage 1 == the committed 446 bytes, VBR `HiddSec=2048` | - |
 | `installed-boot` | the installed disk alone | PASS: menu + driver + idempotent (`stage1=0 vbr=0 files=0`) | 36.0 s |
 | `uninstall` | uninstall stick + installed disk | PASS: `restored_mbr=1 restored_vbr=1 files=3` | 36.5 s |
@@ -306,7 +308,10 @@ in CI.
 The firmware builds used for the content-comparison round: boot manager
 126,880 B (shipped), 127,648 B (install autotest), 128,160 B (verify/repair
 autotest) - all warning-free, all inside the ISA baseline
-(`tools/isa_guard.py`: 16,711 instructions, 0 disallowed).
+(`tools/isa_guard.py`: 16,711 instructions, 0 disallowed).  The bypass-verdict
+round rebuilds them larger (`HYPERVISOR BYPASSED` plus the persistent-config
+code); every build variant again reports `warnings=0` and the ISA guard is run
+over the shipped menu image.
 
 
 ---
@@ -321,16 +326,23 @@ autotest) - all warning-free, all inside the ISA baseline
 | verdict | meaning |
 |---|---|
 | `healthy` | stage 1 present (446 bytes, byte-identical), all four ESP files present, the three executable files are this build's (size + digest against the running stick), and `\EFIVAR.BIN` is exactly 16 KiB |
-| `ESP files differ` | stage 1 present and all four files present, but `\EFILDR20`, `\Sse42HvDxe.efi` or `\EFI\BOOT\BOOTX64.EFI` fails the size/digest comparison (the reason names it; the boot loader says `(boot loader replaced?)`), or `\EFIVAR.BIN` is not 16 KiB |
+| `HYPERVISOR BYPASSED` | stage 1 present and all four files present, and **only** `\EFI\BOOT\BOOTX64.EFI` is not this build's: `\EFILDR20`, `\EFIVAR.BIN` and `\Sse42HvDxe.efi` match by size+digest.  The disk boots whatever replaced the menu, so the hypervisor never runs.  The reason says `\EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch): this disk will boot without the hypervisor`; the detail pane and the result screen print the full sentence with `[I] repairs it`, in white on red |
+| `ESP files differ` | stage 1 present and all four files present, but `\EFILDR20` or `\Sse42HvDxe.efi` fails the size/digest comparison (the reason names the file), or `\EFIVAR.BIN` is not 16 KiB |
 | `stage 1 missing` | the ESP is ready, the MBR code area holds no stage 1 (it is zeroes) |
 | `ESP files missing` | stage 1 present, one or more of the four files absent (the reason names which) |
 | `both missing` | neither: a fresh ESP from this feature's point of view |
 | `not installable` | refused, with a reason (see the rules below) |
 
-`healthy` and `ESP files differ` are deliberately distinct.  A replaced boot
-loader is not "missing": the disk still boots, and on a UEFI machine it boots
-`bootmgfw` without the hypervisor, so the verdict has to say the contents are
-not this build's.  The detail pane also prints an **independent**
+`healthy`, `HYPERVISOR BYPASSED` and `ESP files differ` are deliberately
+distinct.  A replaced boot loader is not "missing": the disk still boots, and on
+a UEFI machine it boots `bootmgfw` without the hypervisor, so the verdict has to
+say both **what** differs and **what that means** - the user's request was that
+sentence, not a generic "contents differ".  There is a second place the same
+verdict appears, outside the `A` screen: the boot menu compares each enumerated
+volume's `\EFI\BOOT\BOOTX64.EFI` against the file the running menu was loaded
+from (`InstallVolumeChainBypassed()`), paints its own red banner when a volume
+carries the other three files but a different loader, and refuses to auto-boot
+that entry.  The detail pane also prints an **independent**
 `UEFI: yes (ESP loader present)` / `no (no \EFI\BOOT\BOOTX64.EFI)` field: on a
 UEFI machine the firmware reads the GPT and loads `\EFI\BOOT\BOOTX64.EFI`, never
 `LBA 0`, so that is the field that decides whether the disk boots there.  It is
