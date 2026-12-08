@@ -132,7 +132,7 @@ CMOS field differs across the ROMs in the run.
   recovered.  Treat the title association as strong inference, not a separate
   proof for each version.
 * The disabled-value `0x1` assumes the MSR is at its reset value.  The gate
-  masks bits 1/2, may set/clear bit 3, and returns early if `LOCK` is already
+  masks bits 1/2, may set bit 3, and returns early if `LOCK` is already
   set; a prior agent that left other bits set would change the value.
 * `0x1` is what the ROM would write; a CPU without VT-x, or a board that is not
   this model, need not reach the writer at all.

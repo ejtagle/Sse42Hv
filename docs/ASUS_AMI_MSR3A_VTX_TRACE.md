@@ -1815,8 +1815,9 @@ both (`rom.sha256`, `rom.sha256_after`).  No ROM was modified.
 "older core, not AMI95" case in this set:
 
 * **0304–0604**: 21 part-chain entries; 14 LH5 parts and 7 stored parts; **21/21 valid**.
-  The SLAB payload moves with the build (`0x18040` for 0304/0305/0403, `0x19040` for
-  0602, `0x1C040` for 0604) but the container and codec are the same.
+  The SLAB payload moves with the build (`0x18040` for 0304/0305/0403/0503, `0x19040` for
+  0602, `0x1C040` for 0604; `0x1F840`/`0x21840`/`0x20840` for 0802/0803 and 0902/1001)
+  but the container and codec are the same.
 * **0802–1001**: 22 chain entries — the same 21 valid parts plus the **known false entry
   at `0xB9308`** first documented in §14.3/§16.  It claims `ExpSize = 51,753,006` and its
   LH5 stream fails the Kraft-sum check (`0x8C00 != 0x10000`).  It is skipped, exactly as
@@ -2015,7 +2016,7 @@ Multilanguage part; there is no UTF-16 duplicate.
   checksum over `0xAA` — is unchanged.  The ten images all read/write the byte the same
   way, but none of them answers whether the BIOS discards it on the next boot.
 * **The `0x00000001` disabled value under arbitrary prior state.**  The writer masks
-  bits 1/2, may set/clear bit 3, and sets bit 0; it does not clear bits 4–31.  The
+  bits 1/2, may set bit 3, and sets bit 0; it does not clear bits 4–31.  The
   value `0x1` is what a reset-value MSR (`0x0`) becomes.  If another agent left other
   bits set, the result differs.
 * **The 0802+ false entry is not a part.**  That is proved by its LH5 failure and its
