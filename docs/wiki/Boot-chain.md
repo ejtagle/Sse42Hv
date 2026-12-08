@@ -1,0 +1,221 @@
+# Boot chain
+
+There are two ways into the same firmware and the same boot manager: a legacy
+BIOS reading LBA 0, and native UEFI firmware reading the ESP.  Both end at
+`\EFI\BOOT\BOOTX64.EFI`, this project's boot manager, which starts the
+hypervisor and then the loader the operator selects.
+
+```
+legacy BIOS (the target board)
+  BIOS POST
+    -> LBA 0, bytes 0..445        stage 1: protective MBR, 446 bytes
+    -> the ESP's boot sector      DUET's patched FAT32 VBR (bs32) + this ESP's BPB
+    -> \EFILDR20                  the patched DUET firmware volume
+    -> DUET BDS                   \EFI\BOOT\BOOTX64.EFI
+    -> the boot manager           loads \Sse42HvDxe.efi FIRST, checks its status
+    -> the loader you select      its ExitBootServices -> deferred VMLAUNCH
+    -> the OS loader and kernel   running in VMX non-root
+
+native UEFI (OVMF, Clover in UEFI mode, a modern board)
+  firmware -> \EFI\BOOT\BOOTX64.EFI -> the boot manager -> \Sse42HvDxe.efi
+           -> the loader you select -> its ExitBootServices -> deferred VMLAUNCH
+```
+
+The two paths are not two installers.  The install feature writes the four files
+and the two boot sectors onto an ESP that UEFI firmware already boots, so the
+same ESP serves both:
+
+```
+legacy BIOS:  LBA 0 -> stage 1 -> ESP VBR -> \EFILDR20 -> DUET -> \EFI\BOOT\BOOTX64.EFI -> menu
+native UEFI:  firmware -> \EFI\BOOT\BOOTX64.EFI -> menu
+```
+
+The native-UEFI path is a **design consequence, not a measured arm**: the rig is
+a legacy-BIOS rig, and no UEFI firmware has been pointed at an installed disk
+([`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+"What is measured, and what is not").
+
+## 1. What each stage is, and where it lives
+
+| Stage | What it is | Implemented in |
+|---|---|---|
+| BIOS POST | the board's firmware, loading LBA 0 | the board |
+| stage 1 | 446 bytes of 16-bit real mode in the protective MBR's code area; reads only | [`hw/install/gptstage1.asm`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/gptstage1.asm), assembled by `mk_gptstage1.py` |
+| ESP VBR | DUET's pinned FAT32 boot sector (`bs32-vbr-fix.com`) with **this ESP's own BPB**, `BPB_HiddSec` forced to the ESP's start LBA | [`hw/install/mk_gptvbr.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/mk_gptvbr.py), written by `WriteEspVbr()` |
+| `\EFILDR20` | the DUET firmware volume, `edk2-stable201808` plus seven patches | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/patches), [`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md) |
+| boot manager | `\EFI\BOOT\BOOTX64.EFI`; not a driver, does not touch VMX, MSRs, ACPI or the memory map | [`hw/release/bootmenu/Sse42HvBootMenu.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/bootmenu/Sse42HvBootMenu.c) |
+| driver | `\Sse42HvDxe.efi`; CPU gate, KAT, VMX bring-up, S3 policy, the `gBS->ExitBootServices` wrapper | [`Sse42HvDxe.inf`](https://github.com/ejtagle/Sse42Hv/blob/master/Sse42HvDxe.inf), [`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c) |
+| the loader | whatever the operator selects (Windows Boot Manager, a Linux shim/grub, a UEFI shell) | the OS |
+
+On the **release stick** the first link is different: LBA 0 is DuetPkg's
+`Mbr.com` plus one active partition entry of type `0x0C`, not stage 1.  Stage 1
+is what the installer writes onto a **GPT disk**, where the protective MBR code
+area is otherwise zeroes
+([`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md),
+[`docs/INSTALL_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md)).
+
+## 2. Stage 1: the 446 bytes a BIOS runs first
+
+Stage 1 is the only code in the repository that a BIOS reaches before any of
+this project's firmware exists, and the only code that lives next to a partition
+table, so it is deliberately dumb
+([`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md)):
+
+1. require `INT 13h` extensions (`AH=41h`, `BX=0x55AA`);
+2. relocate its own 512-byte sector to `0x0600` and continue from the copy (the
+   VBR has to end up at `0x7C00`, where this code was loaded);
+3. read LBA 1 and require `"EFI PART"`, `SizeOfPartitionEntry == 128`,
+   `1 <= NumberOfPartitionEntries <= 128`, and a zero high dword in
+   `PartitionEntryLBA`;
+4. read the entry array one sector at a time and take the **first** entry whose
+   type GUID is the EFI System Partition
+   (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`);
+5. read that partition's `StartingLBA` to `0x7C00`, require `0x55AA` at `+510`,
+   and far-jump to it with `DL` = the BIOS boot drive.
+
+It issues **no write** to any device, ever.  Its worst failure is "the machine
+does not boot".  It is exactly 446 bytes: a `times 446 - ($ - $$)` guard stops
+the build if the code grows, `mk_gptstage1.py` refuses any other size, and bytes
+446..509 (the partition table) and 510..511 (`0x55AA`) are never part of the
+image.  It only ever reads sectors; every failure paints a ten-character code on
+VGA text row 1 and halts, with no reset and no retry:
+
+| Code | Meaning |
+|---|---|
+| `S1: NO EDD` | the BIOS has no `INT 13h` extended-read support |
+| `S1: BAD GPT` | no GPT header, bad field ranges, or a read failed |
+| `S1: NO ESP!` | no entry with the ESP type GUID in the scanned array |
+| `S1: BAD VBR` | the ESP's `StartingLBA` sector has no `0x55AA` |
+
+The **active-partition flag is not a dependency**.  A BIOS loads LBA 0, checks
+`0x55AA` and executes the code; the "there must be an active partition" rule
+belongs to MBR *programs*, and stage 1 replaces that program - it parses the
+GPT itself.  The only residual dependency is the board-level one every boot
+shares: the BIOS must choose the disk as a boot device at all
+([`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+"The active-partition convention belongs to MBR programs, not firmware").
+
+## 3. The ESP boot sector: DUET's `bs32` with this volume's BPB
+
+No patch to DUET's boot sector is needed; two fields have to be right, and both
+come from the ESP itself:
+
+* bytes **3..89** are the target volume's own BPB/EBPB, grafted in;
+* **`BPB_HiddSec` (offset 28)** is forced to the partition's `StartingLBA`,
+  because `bs32` adds it to every LBA it computes - a partition created by a
+  tool that left it zero reads the wrong sectors and fails *silently*;
+* the dword at `0x1FA` is zeroed (a second, legacy LBA offset that `bs32` adds).
+
+`bs32` reads **one cluster of the root directory** and scans it for the 8.3
+entries `EFILDR20` and `EFIVAR  BIN`, so both must be inside that window; and it
+only loads the loader **after it has seen the NV-store entry**, so a volume with
+`EFILDR20` and no `EFIVAR.BIN` halts.  The boot sector carries no error message
+we can cite - its only printable strings are `INTEL`, `FAT32`, `EFILDR20` and
+`EFIVAR  BIN` - so a failure here is a stop or a reboot, not a caption.  (The
+FAT16 variant, `bs16`, does print `BError!`; that was measured when the FAT16
+refusal was proved, see
+[Installing](Installing).)
+
+## 4. `\EFILDR20` and DUET
+
+`\EFILDR20` is the patched DUET firmware volume: `edk2-stable201808` at
+`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus seven patches
+([`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md)).
+It is the UEFI environment that a legacy BIOS does not have: it brings up DXE,
+publishes the console, enumerates block devices and runs BDS, which starts
+`\EFI\BOOT\BOOTX64.EFI`.  Three of the seven patches are on the critical path to
+reaching the menu:
+
+* **0003**, a CSM-style `BiosBlockIoDxe` that exposes the BIOS boot disk through
+  `INT 13h` so the standard `DiskIo -> Partition -> FAT` stack can mount the
+  volume the BIOS booted from - needed because the target board's AMI legacy-USB
+  support owns the controller before DXE starts, so DUET's own UHCI/EHCI stack
+  never sees the stick;
+* **0006**, the BDS EndOfDxe signal.  Without it `SecurityStubDxe`'s
+  third-party-image deferral rejects every image outside the DUET firmware volume
+  with `EFI_ACCESS_DENIED`, which includes `\Sse42HvDxe.efi` on the ESP - so the
+  menu can exist but the driver cannot be loaded;
+* **0007**, the `BiosVideoThunkDxe` `EFLAGS` fix.  On a machine whose graphics is
+  a **PCI** VGA (the target board's G41 IGD), `BiosVideo` binds and calls
+  `INT 10h` through its 16-bit thunk; the thunk's return path used to pop an
+  uninitialised `EFLAGS` with `TF=1` and triple-fault BDS.  That is the current
+  best candidate for the board's "printed `WELCOME TO EFI WORLD!` then went
+  black" symptom, and the mechanism is confirmed and fixed
+  ([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
+
+The other four are about persistence and build shape rather than reaching the
+menu: the runtime NV flush and its reset hook (0001, 0002), the launcher and the
+build configuration (0004, 0005).
+
+`WELCOME TO EFI WORLD!` is the **high-water mark** on the board.  The board has
+run two bootloader stacks and neither reached an OS
+([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status),
+"Not verified").
+
+## 5. The boot manager: driver first, fail closed
+
+The boot manager is an application, not a driver.  It does not touch VMX, MSRs,
+ACPI tables or the memory map.  Its order is fixed:
+
+1. find `\Sse42HvDxe.efi` on the running volume (or any volume that carries it),
+   `LoadImage` it, `StartImage` it, and check the returned status **and** that
+   the hypervisor protocol is now present;
+2. if any of that fails, print `DRIVER FAILED - not starting anything` and halt -
+   no menu, no guest.  A machine where the hypervisor is not live never reaches
+   a screen that looks like success;
+3. only then enumerate every `SimpleFileSystem` volume, list the known loader
+   paths (`\EFI\BOOT\BOOTX64.EFI`, Windows, the Ubuntu/Fedora/Debian/openSUSE
+   shims and grubs, rEFInd, systemd-boot, a UEFI shell) and boot the first entry
+   after a 10 s timeout; the timeout boots **entry 1**;
+4. if the list is empty it does not guess: it halts with
+   `Halted: no bootable EFI media.  Reset the machine to try again.`
+
+The status block above the menu is the driver's own report: KAT passed, VMXON
+done, the logical CPU count from the MADT, and whether S3 is armed.  The
+graphical page is drawn only after `StartHypervisor()` returned success, so a
+failed driver cannot be followed by a menu.
+
+The manager never calls `ExitBootServices`, so the hypervisor's deferred launch
+still happens exactly where it did before: inside the *selected loader's*
+`ExitBootServices` ([`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md)).
+
+## 6. The driver, and the handoff
+
+The driver entry point runs, in order: the CPU gate, the KAT battery, the
+relocated image and per-CPU arena, AP bring-up and parking, MADT truncation, the
+S3 policy, and the wrapper installed in `gBS->ExitBootServices`
+([Architecture](Architecture) §5 and §10).  Nothing after that is boot-time: the
+`VMLAUNCH` is deferred to the loader's `ExitBootServices`, and from then on the
+loader and the OS run in VMX non-root, with `#UD`, CPUID, MSR, CR, I/O and
+INIT/SIPI exits coming back into root.
+
+## 7. Failure codes, by stage
+
+The point of this table is that a failure names its stage before anyone reaches
+for a debugger.
+
+| Stage | What you can see | Where it is defined |
+|---|---|---|
+| stage 1 | `S1: NO EDD`, `S1: BAD GPT`, `S1: NO ESP!`, `S1: BAD VBR` on VGA text row 1, then a halt | `gptstage1.asm` |
+| ESP VBR | a stop or a reboot, no message; a missing `EFIVAR.BIN` entry halts | `hw/install/README.md` |
+| `\EFILDR20` / DUET | DUET's console (up to `WELCOME TO EFI WORLD!`), `SSE42HV-BDS:` debug prints, or a black screen / reset loop | `hw/duet/README.md`, patch 0006 |
+| boot manager | `DRIVER FAILED - LoadImage returned %r`, `... entry point returned %r`, `... no hypervisor protocol after entry`, `DRIVER MISSING - \Sse42HvDxe.efi is not on any volume`, then the fail-closed halt `DRIVER FAILED - not starting anything`; `Boot failed: ...` for a selected entry; `Halted: no bootable EFI media...` | `Sse42HvBootMenu.c` |
+| driver entry | `Sse42Hv: KAT PASS` / `Sse42Hv: KAT FAILED (<status>) - guest NOT launched` on the hardware console; a CPU-gate refusal returns from the entry point and the firmware continues natively | `DxeMain.c`, `CpuGate.h` |
+| any fatal driver path | the panic screen with `FATAL: <path>`, a POST code (`0xE3` fail-closed, `0xE4` a thunk that turned paging on inside the thunk, `0xEE` a guest triple fault, `0xEF` the forced panic test) and the guest/root state | `Sse42HvPanic.c`, `VmxExit.c` |
+| the loader / OS | whatever that loader prints | the OS |
+
+A frozen banner and a reappearing POST screen are **different failures** on the
+board: a reset loop points at the PCI-VGA thunk fault, a freeze at the USB path.
+[Limitations](Limitations) records that discriminator and why it is still an
+open observation.
+
+---
+
+*Sources:* [`docs/INSTALL_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md),
+[`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+[`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md),
+[`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md),
+[`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md),
+[`README.md` §4.5](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#45-boot-chain).
+
+*Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*

@@ -1,0 +1,168 @@
+# Installing
+
+This page is a summary.  The **authoritative procedure** - what each step looks
+like on screen, every refusal and its reason, the verdict matrix and the
+recovery table - is
+[`docs/INSTALL_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md);
+the design record and the per-arm evidence are
+[`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md).
+Neither is duplicated here.
+
+> **Status: verified in emulation only.**  Every measured result behind this flow
+> is Bochs 3.1 + SeaBIOS with `cpu: model=core2_penryn_t9600`.  No board has run
+> the install feature, no ESP created by Windows Setup or `MBR2GPT` has been
+> installed to, and no full Windows 11 installation has been completed on any
+> hardware.  [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)
+> stays authoritative.
+
+The goal is an installed OS that boots **from the disk** through this project's
+chain - no stick in the drive afterwards.  Two media are involved and they are
+not interchangeable: the **hypervisor stick** (the release image, written in raw
+mode) and the **OS installer**.  The installer must install in **UEFI** mode and
+create a **FAT32 ESP**.
+
+## The six steps
+
+| # | You do | What happens |
+|---|---|---|
+| 1 | boot the hypervisor stick from the BIOS boot menu | the boot manager appears: splash, the hypervisor status block (`ACTIVE - KAT passed, VMXON done`), the volume/entry table and the key line |
+| 2 | boot the OS installer from that menu | the manager loads `\Sse42HvDxe.efi` **before** starting the installer, so Setup runs under the firmware the driver has prepared |
+| 3 | install the OS normally, choosing the blank disk | the installer partitions **GPT** (ESP + MSR + OS partition) and copies the OS, then reboots |
+| 4 | let it reboot | **nothing boots.**  The disk has no legacy boot path yet - see below |
+| 5 | boot the stick again, press `A`, select the disk, press `I`, type `INSTALL` | the installer backs up, writes stage 1 into bytes 0..445 of LBA 0, writes the ESP boot sector and the four files, reads every byte back and requires the `healthy` verdict |
+| 6 | reboot and remove the stick | the disk boots on its own: stage 1 -> ESP VBR -> `\EFILDR20` -> DUET -> boot manager -> `\Sse42HvDxe.efi` -> the OS loader you select |
+
+Step 3 is only the installer's first phase: Windows Setup partitions and copies,
+reboots, and continues from the booted OS.  Steps 4-6 are what happens in that
+gap - the installer needs a bootable disk for its second phase, and providing one
+is exactly what step 5 does, so the second phase runs with the hypervisor
+already active.
+
+## Why step 4 boots nothing
+
+The installed disk is GPT/UEFI, and a legacy BIOS does not read a GPT: it loads
+LBA 0 and executes bytes 0..445, which on a UEFI-created disk are **zeroes**.  The
+ESP exists and contains a perfectly good `\EFI\BOOT\BOOTX64.EFI`, but on a legacy
+boot nothing executes it.  The missing piece is the path from LBA 0 to the ESP,
+and on this machine only this project's stage 1 provides it.  The symptom varies
+by board - "no bootable device", a hang, or the disk not being offered as a boot
+device at all - and none of them is a fault in the installer or the disk.
+
+## Attach both media at power-on
+
+The menu is a **volume browser**, not a device manager.  `R`/`Esc` re-runs
+`LocateHandleBuffer(ByProtocol, SimpleFileSystem)` over the volumes the firmware
+has **already published**; there is no USB bus rescan and no
+`ConnectController()`.  So:
+
+* the menu does not need the installer present at first paint, and a rescan can
+  pick up a volume that has appeared in the firmware's handle database since the
+  last scan;
+* the installer **does** need to be attached and enumerated by the firmware
+  before you press `Enter` on its entry - reboot with both media attached rather
+  than expecting a rescan to invent a second stick;
+* hot-plugging a medium after the menu has appeared is **not implemented and not
+  measured**.
+
+Which volumes the board's menu actually lists is one of the first things a board
+session has to write down, because it decides whether the installer can come from
+a second stick, from the ESP of the hypervisor stick itself, or from an internal
+disk.
+
+## Repair requires the stick
+
+The install screen's `I` copies the four files **from the volume the boot manager
+was loaded from**, falling back to any volume that carries `\EFILDR20` and
+`\Sse42HvDxe.efi`.  Booted from the installed disk's own menu, the source and the
+destination are the same ESP, so identical files count as unchanged and a
+*missing* file cannot be repaired (the screen says `the running volume has no
+<file> to install`).  The recovery procedure is therefore always: boot the
+**stick**, `A`, select the disk, `V` to see what is broken, `I` to repair, `U` to
+uninstall.  `V` and `U` do not need the source volume.
+
+Two things `V` cannot see, and `I` fixes:
+
+* a `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (a feature update or
+  `bcdboot`): `V` reports `healthy` because the file is present and `V` does not
+  digest it, but the disk now boots `bootmgfw` **without** the hypervisor.  `I`
+  compares size and digest, rewrites the file and restores the menu;
+* a differing ESP boot sector: `V` reports `healthy` with the reason line
+  `the ESP boot sector is not this build's: run repair`.
+
+`U` restores the pre-install bytes from `\SSE42HV\backup\` but deliberately does
+**not** restore the partition table: it may have changed legitimately, and
+restoring it is the one way this feature could destroy a partition table.
+
+## Windows 11: the bypass is the user's choice
+
+Windows 11 Setup checks three things this machine cannot satisfy: **TPM 2.0**,
+**Secure Boot** and a **supported-CPU list**.  The project does not implement a
+virtual TPM or a virtual Secure Boot, and the reason is that it would not help:
+
+* Setup reads the processor's family/model and brand string and compares them
+  with its supported list, and the driver changes neither - `Cpuid.c` patches the
+  **feature bits** and passes the brand string and the real family/model through
+  unchanged.  A Core 2 fails the CPU check whatever a virtual TPM or variable
+  store would answer, so emulating them would buy a larger attack surface and
+  nothing else.  That is a decision, not an omission;
+* the **instruction-level** requirements (POPCNT/SSE4.2, and XSAVE/OSXSAVE for the
+  loader) are the hypervisor's job and are emulated - that is why Windows can run
+  under this driver on a part that has none of them.
+
+The recommended route is an installer prepared to skip the checks (Rufus's
+*"Extended Windows 11 Installation"* option, whose wording and exact behaviour
+vary by Rufus version), or the documented `HKLM\SYSTEM\Setup\LabConfig`
+`Bypass*Check` DWORDs typed in at Setup's `Shift+F10` prompt.  Either way it is
+**your informed choice, and the project does not make it for you**: Setup is
+Microsoft's, the bypass turns its checks off, and what you get is an unsupported
+configuration that a future feature update may refuse to service.  The exact
+registry values and the caveats are in
+[`docs/INSTALL_FLOW.md` §4](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#4-windows-11-tpm-20-secure-boot-and-the-cpu-check).
+
+## What the flow will not do
+
+* **It does not partition a blank disk.**  A disk with no partitions comes back
+  `not installable` ("no EFI System Partition").  Creating a partition table,
+  formatting an ESP and deciding what to do with the rest of the disk are writes
+  whose worst failure is data loss, and they need their own safety review
+  (`hw/install/README.md`, "Phase 2 is not implemented").  The supported
+  partitioner is the **OS installer**: install in UEFI mode, then use `A`.  For an
+  existing MBR Windows disk the supported conversion is Microsoft's
+  `MBR2GPT /convert /allowFullOS`.
+* **It does not convert or repair a partition table.**  It writes bytes 0..445 of
+  LBA 0, the ESP's boot sector and four files; the partition table at 446..509 and
+  `0x55AA` are read, compared and **never written**.
+* **It does not touch another boot manager.**  It refuses a disk whose MBR code
+  area is neither all zeroes nor exactly this build's stage 1.
+* **It does not support a FAT16 ESP.**  It refuses it by name (`FATSz16=...`):
+  DUET's FAT16 boot sector loads `EFILDR16` - which this project does not build
+  or ship - and uses CHS reads.  Windows creates FAT32 ESPs, so the Windows story
+  is unaffected.
+* **It does not support a 4K-native disk, a read-only device, a hybrid MBR, a
+  dynamic disk, or BitLocker** - each is refused with the value that caused it.
+
+The last four refusals and the full list are in
+[`docs/INSTALL_FLOW.md` §7](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#7-what-is-not-available-installing-to-a-blank-disk).
+
+## The NV-store caveat on a shared ESP
+
+`\EFIVAR.BIN` is DUET's 16 KiB variable store, and the driver's runtime flush
+walks its cluster chain into a fixed 8-entry array.  On the stick the store is
+preallocated as four contiguous 4 KiB clusters, so the walk fits.  A real
+Windows ESP uses 1 KiB clusters, so 16 KiB is 16 clusters and the
+contiguous-chain check refuses **before any write**: the runtime flush safely
+disables.  That is **degraded persistence, not corruption** - variables the OS
+writes after `ExitBootServices` stay in RAM and are lost at reset, and the boot
+chain itself is unaffected.  The exact wording and the install-time rules for
+`\EFIVAR.BIN` are in
+[`docs/INSTALL_FLOW.md` §6](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#the-nv-store-caveat-on-a-shared-esp).
+
+---
+
+*Sources:* [`docs/INSTALL_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md),
+[`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+[`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md),
+[`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status),
+[`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md).
+
+*Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*

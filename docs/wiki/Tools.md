@@ -1,0 +1,224 @@
+# Tools
+
+The hypervisor is the product; everything here exists so it can be built,
+booted, observed and checked without a board.  Each tool names the file that owns
+its behaviour; the per-tool READMEs are authoritative and are linked rather than
+paraphrased.
+
+| Tool | Path | What it is for | Licence |
+|---|---|---|---|
+| `gfxpack` | [`hw/fonts/gfxpack/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/fonts/gfxpack) | imports a `.FON`, a u8glib font or an Adobe **BDF**, compresses it and emits a `.h` blob | BSD-2-Clause-Patent |
+| `gfxunpack-demo` | [`hw/fonts/gfxunpack-demo/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/fonts/gfxunpack-demo) | host reference decoder: decodes a blob with the firmware's decoder and writes a BMP | BSD-2-Clause-Patent |
+| `gfxdecode` | [`hw/fonts/gfxdecode/gfxdecode.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/fonts/gfxdecode/gfxdecode.c) | the one decoder, linked by the boot menu **and** by `gfxunpack-demo` | BSD-2-Clause-Patent |
+| Bochs patch series | [`hw/bochs/patches/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bochs/patches) | the emulator the evidence comes from: remote debugger, screen/keyboard/memory injection, S3 wake vector, VMCS instrumentation | Bochs is LGPL-2.1-or-later; the patches are offered under the same terms |
+| DUET patch series | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/duet/patches) | turns `edk2-stable201808` into the firmware that boots the board | BSD-2-Clause-Patent |
+| image builder | [`hw/release/mk_bootusb.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/mk_bootusb.py) | builds the redistributable legacy-BIOS USB image | project code |
+| structural verifier | [`hw/release/verify_bootusb.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/verify_bootusb.py) | re-parses the image independently and fails on anything unexpected | project code |
+| emulator probe | [`hw/release/probe_bootusb.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/probe_bootusb.py) | boots the image in Bochs/SeaBIOS and asserts what the operator would see | project code |
+| install-side tools | [`hw/install/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/install) | stage 1, the ESP boot sector, the GPT proof disk and the boot probe | project code |
+
+The licence column follows [`LICENSE`](https://github.com/ejtagle/Sse42Hv/blob/master/LICENSE)
+and [`docs/fonts/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/fonts/README.md)
+§8.  The hypervisor and the boot manager are under the project's disclosure
+licence; the toolchain is deliberately BSD-2-Clause-Patent so the format and the
+decoder can be reused without the emulation-disclosure condition.
+
+## 1. `gfxpack`, `gfxunpack-demo`, `gfxdecode`
+
+The boot manager draws a proportional, antialiased menu from a compressed 1-bit
+font format.  The format, the encoder, the decoder and their provenance are one
+story, and the authority for all of it is
+[`docs/FORMAT_gfxpack.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/FORMAT_gfxpack.md);
+the asset provenance and licences are
+[`docs/fonts/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/fonts/README.md).
+
+### The format in one paragraph
+
+A **monochrome font container** is a 5-byte header (flags, height, ascent, first
+code, last code), a table of 16-bit group offsets, then one record per character:
+one advance byte, a length byte (with an escape for long bitmaps) and a packed
+bitmap.  The bitmap is a box/origin pair plus one command stream **per column**,
+with four commands - literal, repeat, repeat-zero, repeat-0xFF - and no entropy
+coder.  Flags bit 7 would select an antialiased container that the decoder
+rejects by design; bit 6 is the proportional marker.  There is no magic number
+and no version field: a decoder validates by structure, which is why
+`gfxdecode.c` bounds-checks every read.  Colour and alpha containers exist in the
+encoder (RLGR-coded planes) but the firmware never decodes them, and this tree
+ships no C decoder for them - stated as "not exercised", not as tested.
+
+### The round trip
+
+`make -C hw/fonts roundtrip` (the `tools` job of `verify.yml`) re-packs each of
+the **six** supplied faces and requires the output to be **byte-identical** to
+the committed blob, then decodes the committed blob with `gfxdecode` - the same
+source the boot menu links - and requires **every glyph's advance, box, origin
+and pixels** to equal the source font, parsed independently in Python.  That is
+six faces and 1,086 glyphs (4 x 224 ISO/Marlin + 2 x 95 Helvetica).  A separate
+step compiles the decoder freestanding with `-Wall -Wextra -Werror`, because in
+the firmware it has no libc.
+
+Only the **two Helvetica faces** are linked into the boot manager, and only those
+two are covered by its runtime font KAT (2 x 95 = 190 glyphs, 5,006 bytes of
+font payload).  The split is deliberate:
+
+> host round trip = format coverage (6 faces); runtime KAT = what ships (2 faces).
+
+Removing the four legacy blobs from the executable took it from 104,384 B to
+95,456 B; the arithmetic (8,850 B of blobs plus alignment and KAT-table padding)
+is in
+[`docs/FORMAT_gfxpack.md` §7](https://github.com/ejtagle/Sse42Hv/blob/master/docs/FORMAT_gfxpack.md#7-size-accounting)
+and `docs/fonts/README.md` §6.
+
+### Not exercised
+
+The colour and alpha containers, the antialiased font container, and the optional
+FreeType importers are compiled but not covered by the round trip; the graphic
+decoder's origin and the exact list are in `docs/fonts/README.md` §6.  Two BDF
+faces are third-party Adobe/DEC data and are under the **Adobe / Digital
+Equipment Corporation X11 Bitmap Font License**, not under any licence of this
+project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
+(public domain), committed unmodified.  Both are recorded in
+[`NOTICE` §5](https://github.com/ejtagle/Sse42Hv/blob/master/NOTICE).
+
+## 2. The Bochs harness
+
+Every piece of evidence in this repository came out of a **locally patched Bochs
+3.1.devel**.  The source edits are carried as a five-patch series against a
+pinned upstream commit
+(`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
+the repository alone
+([`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md)).
+Ten source files change; the series is platform-neutral (the Win32/POSIX choice
+is made by the preprocessor inside the patched source).
+
+| Patch | What it adds | Why the harness needs it |
+|---|---|---|
+| `0001` remote debugger channel | a byte-stream console over a Win32 named pipe or a POSIX Unix-domain socket, same framing | a headless rig has no console to type into; one booted session can be probed repeatedly by throw-away clients |
+| `0002` ACPI S3 wake vector | guest-reportable wake vector, resumed on CPU reset in real mode | stock Bochs treats suspend-to-RAM as a hard reset, so S3 could not be exercised |
+| `0003` remote control | `BX_VGA_DUMP`, `BX_VGA_RGB`/`BX_VGA_GEOM`, `BX_KEYINJECT`, `BX_MEMDUMP`, `BX_LOADFILE` (guest ports `0x4F0`-`0x4F9`), `BX_LOG_RING` (ports `0x4E0`-`0x4EC`) | screenshots, key injection, framebuffer and memory dumps, loading a payload into a running guest without touching its disk |
+| `0004` OVMF S3 enablement | the fw_cfg item `etc/system-states` | without it OVMF is built without S3 and the guest never offers suspend |
+| `0005` VMCS instrumentation | both reads of the VMCS revision field, reported separately | distinguishes a different VMCS mapping from a VMCS-access-path difference |
+
+The VGA capture is what makes a screenshot from a headless run possible at all:
+`BX_VGA_RGB` reads the linear framebuffer, `BX_VGA_DUMP` the 80x25 text screen,
+and `tools/raw2png.py` converts the raw dump.  The picture published in
+[Booting under the hypervisor](Booting-under-the-hypervisor) was produced that
+way.  The remote channel is smoke-tested in CI over the POSIX socket
+(`.github/scripts/dbg-channel-smoke.py`), and the CI `bochs` job requires the
+binary to contain the UHCI/OHCI/EHCI USB models before any USB arm runs.
+
+Line endings are load bearing: `git apply` must be given
+`-c core.autocrlf=false`, because a system-wide `core.autocrlf=true` rewrites
+every patched file to CRLF and the built source no longer matches the patch
+series.  The committed binary is the one the USB rig runs; its SHA256 and the
+non-USB variant's are in `hw/bochs/README.md` §7.
+
+## 3. The DUET patch series
+
+`\EFILDR20` is `edk2-stable201808` at
+`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus **seven** patches, applied in
+`series` order
+([`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md)).
+Each one fixes a concrete failure:
+
+| Patch | What it fixes |
+|---|---|
+| `0001` FSVariable runtime NV flush | DUET has no flash and no SMM; a variable written after `ExitBootServices` only reached RAM.  Adds a runtime flush of `\EFIVAR.BIN` with raw ATA PIO at `ResetSystem()` time, plus the protocol `AcpiResetDxe` calls |
+| `0002` ACPI reset NV-flush hook | calls that flush immediately before the reset write, and re-registers the protocol pointer after `SetVirtualAddressMap` |
+| `0003` CSM block I/O | exposes the BIOS boot disk through `INT 13h` as `EFI_BLOCK_IO_PROTOCOL`, so the FAT stack can mount the volume the BIOS booted from - needed because the board's BIOS owns the USB controller before DXE |
+| `0004` launcher + NV test | the tiny `\EFI\BOOT\BOOTX64.EFI` that loads `Sse42HvDxe.efi` and lets its entry point run **before** starting the Windows boot manager; a load failure halts instead of booting Windows.  `NvTest` is built but deliberately absent from the FV |
+| `0005` build configuration | RELEASE builds, `PcdMaxVariableSize = 0x1000` for the installer's `Boot####` entries, build the new modules, drop `GraphicsConsoleDxe` |
+| `0006` BDS EndOfDxe | signals `gEfiEndOfDxeEventGroupGuid` once FV drivers are dispatched - without it `SecurityStubDxe` rejects every image outside the DUET FV with `EFI_ACCESS_DENIED` - and always re-enumerates boot options, because DUET persists `\EFIVAR.BIN` and a stick moved to another port would otherwise point at a device that is not there |
+| `0007` BiosVideo thunk EFLAGS | writes `0x0202` to the word the 16-bit handler's `IRET` pops as `EFLAGS`, before every `AsmThunk16`.  Uninitialised, that word could carry `TF=1`, and the resulting single-step trap was delivered after `mov cr0` had entered long mode with a dummy real-mode IDT loaded: `#GP -> #DF ->` triple fault.  This is the fault that black-screened the target board's PCI-VGA topology |
+
+Two details are worth knowing before rebuilding:
+
+* **the tree is CRLF everywhere** and the committed patches match it.  Rewriting
+  a patch to LF turns every context line into a mismatch, and
+  `core.autocrlf=true` hides that by rewriting the whole applied tree - so every
+  apply passes `-c core.autocrlf=false`.  That combination is what `verify.yml`
+  and `build.yml` use;
+* **the `bs32` boot sector is not an edk2 source edit.**  `mkduet.py` patches 22
+  bytes of the pinned VBR while assembling the image (the `RootEntCnt` fix);
+  original, patched and annotated disassembly are under `hw/blobs/duet/`.
+
+CI now rebuilds the firmware volume from source (`build.yml` `duet-fv`, gating):
+Python 2.7, NASM 3.02 and the runner's v142 toolset, and the job fails unless the
+rebuilt `DUETEFIMAINFV.Fv` equals the committed blob.  The `Efildr20` wrapper
+around it is not byte-stable, because PostBuild LZMA-compresses two PE images
+whose headers carry build-time state; the loader that ships is the pinned blob.
+See [Verification](Verification).
+
+## 4. The image builder and its structural verifier
+
+`mk_bootusb.py` lays out one MBR with one active partition of type `0x0C`, a
+FAT32 VBR whose `BPB_HiddSec` is the partition's real start LBA, and exactly four
+files: `\EFILDR20`, `\EFIVAR.BIN`, `\Sse42HvDxe.efi` and
+`\EFI\BOOT\BOOTX64.EFI`.  Nothing else: no WinPE, no `BOOT.WIM`, no Microsoft
+file, which is what makes the image freely redistributable
+([`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md)).
+It is written in raw/DD mode, not copied as a file, because the image carries its
+own MBR and partition table.
+
+**Why it is 257.5 MiB and not 30 MiB.**  FAT32 is defined by the cluster count: a
+volume with fewer than 65,525 clusters is a FAT16 volume, and Microsoft's own FAT
+driver classifies it that way.  The cluster size cannot shrink either, because
+the driver's runtime NV flush walks the `\EFIVAR.BIN` chain into a fixed 8-entry
+array, and a 16 KiB store is 8 clusters of 2 KiB or 4 clusters of 4 KiB.  At the
+4 KiB clusters the board-proven image uses, `65,525 x 4096 B = 268,390,400 B` of
+data area, i.e. a 257.5 MiB image.  The builder computes the smallest conformant
+volume; the arithmetic is in `hw/release/README.md`.
+
+`verify_bootusb.py` is an **independent** verifier: it re-parses the image and
+fails on a wrong MBR signature or boot flag, a missing or wrong partition type,
+misalignment, a VBR whose `BPB_HiddSec` is not the real start LBA, a cluster
+count below the FAT32 floor, differing FATs, and - the property the release
+depends on - **a file set that is not exactly the four files**, with SHA256 equal
+to the builder's inputs.  A proprietary payload cannot be added without failing
+the job.  It also checks that `\EFIVAR.BIN` is 16 KiB, contiguous and inside the
+8-cluster limit, and that the two `.efi` files are real PE images.
+
+`probe_bootusb.py` is the release gate's emulator proof: it boots the image in
+Bochs 3.1 + SeaBIOS (the only firmware the image is meant for) over OHCI USB **as
+a USB mass-storage device** and over ATA, and asserts the COM1 markers.  The USB
+arm disables both ATA channels, so a passing USB run cannot be the ATA path in
+disguise.  `mk_payload_disk.py` builds the second disk the boot-matrix arm uses,
+and encodes two failures that cost a debugging round each: the partition must end
+at the end of the image, and the boot file must be a PE/COFF x86-64 EFI image.
+
+The install-side builders - `mk_gptstage1.py` (stage 1, with `--check` to fail on
+drift), `mk_gptvbr.py`, `mkgptdisk.py` and `probe_gptboot.py` - have their own
+record in [`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+and the flow they support is [Installing](Installing).
+
+## 5. Other scripts worth knowing
+
+These are small, but each one owns a fact a page here quotes:
+
+| Script | What it does |
+|---|---|
+| [`tools/raw2png.py`](https://github.com/ejtagle/Sse42Hv/blob/master/tools/raw2png.py) | converts a raw `BX_VGA_RGB`/`BX_MEMDUMP` framebuffer dump to PNG; every screenshot in the repository went through it |
+| [`tools/mk_logo.py`](https://github.com/ejtagle/Sse42Hv/blob/master/tools/mk_logo.py) | crops and reduces the project logo for the boot manager |
+| [`tools/gen_panic_font.py`](https://github.com/ejtagle/Sse42Hv/blob/master/tools/gen_panic_font.py) | generates the 8x16 panic-screen font from EDK II's console font |
+| [`tools/isa_guard.py`](https://github.com/ejtagle/Sse42Hv/blob/master/tools/isa_guard.py) | the ISA baseline check - see [Verification](Verification) |
+| [`tools/kat_registration.py`](https://github.com/ejtagle/Sse42Hv/blob/master/tools/kat_registration.py) | proves every `Kat*()` definition has a call site |
+| [`tools/asm_abi_check.py`](https://github.com/ejtagle/Sse42Hv/blob/master/tools/asm_abi_check.py) | the build-free ASM ABI tripwire; the rule is [`docs/ASM_ABI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/ASM_ABI.md) |
+| [`tools/build_efi.ps1`](https://github.com/ejtagle/Sse42Hv/blob/master/tools/build_efi.ps1) | builds the DEBUG/RELEASE driver from a standard EDK II tree |
+| [`tools/build_hw.ps1`](https://github.com/ejtagle/Sse42Hv/blob/master/tools/build_hw.ps1) | builds the five profiles the CI `build` job also builds |
+
+The build scripts are preserved as used and hard-code the original workspace
+layout; adjust `ROOT`/`WORKSPACE`/`-Repo` or recreate it.  `README.md` §10 is the
+canonical build recipe, and `docs/CI.md` is the canonical CI description.
+
+---
+
+*Sources:* [`docs/FORMAT_gfxpack.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/FORMAT_gfxpack.md),
+[`docs/fonts/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/fonts/README.md),
+[`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md),
+[`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md),
+[`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md),
+[`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+[`LICENSE`](https://github.com/ejtagle/Sse42Hv/blob/master/LICENSE),
+[`README.md` §10](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#10-building-and-testing).
+
+*Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*

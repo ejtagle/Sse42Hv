@@ -18,6 +18,13 @@ silicon actually is.
 > condition 3 of the driver licence requires a distributor to disclose that.
 > See [Emulated features and disclosure](#9-emulated-features-and-disclosure).
 
+The **project wiki** (<https://github.com/ejtagle/Sse42Hv/wiki>) is a guided tour
+of the design and the current status: the architecture, the emulated
+instructions, the boot chain, the install flow, the tools, and what verification
+does and does not prove.  Its sources are in [`docs/wiki/`](docs/wiki/README.md)
+and are reviewed and diffed with the code; where the wiki and this file disagree,
+this file is authoritative.
+
 ## Download: the legacy-BIOS USB boot image
 
 Every green `master` publishes a **bootable USB image** for legacy-BIOS

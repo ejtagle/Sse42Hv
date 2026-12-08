@@ -1,0 +1,183 @@
+# Limitations
+
+This page is the honest one.  Most of it is
+[`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)
+("Not verified" and "Known limitations") applied to the rest of the wiki; where
+this page and §8 disagree, §8 is right.
+
+## 1. Nothing has booted on the board
+
+Only two software stacks have ever run on the target board (ASUS P5G41T-M LX,
+G41 + ICH7, AMI legacy BIOS, no serial port), and neither reached an OS:
+
+* **Clover r5176** cleared the screen, printed its `7` stage marker and reset in
+  under a second; an instrumented loader printed `Clover revision: 5176` but never
+  reached `LoadDrivers`, and no log was produced;
+* **plain DUET**, before the CSM work, reached `WELCOME TO EFI WORLD!` in text mode
+  and then went black.  That is the **high-water mark**: the board's boot chain
+  reaches DUET's DXE console, not an OS.  The black screen was once attributed to
+  DUET's EHCI stack not seeing the USB stick, but that attribution was **never
+  proven**.
+
+The current better candidate is the **PCI-VGA thunk fault**: on this board the
+graphics device is a PCI VGA (the G41 IGD), so DUET's `BiosVideoThunkDxe` binds,
+calls `INT 10h` through its 16-bit thunk, and the thunk's return path popped an
+uninitialised `EFLAGS` with `TF=1` and triple-faulted BDS.  The mechanism is
+confirmed and fixed (DUET patch 0007), the rebuilt loader is in the shipped image,
+and the `slot1=pcivga` rig now reaches the menu
+([`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md)).
+**It has not been observed on the board.**
+
+No photo of the driver-entry banner, the milestone block or the panic screen from
+the board is recorded here, and no OS boot on the board is recorded.
+
+### The board observations still outstanding
+
+These are the first things a board session has to write down, in the order the
+flow reaches them:
+
+1. **Reset loop or freeze?**  If the POST screen / `WELCOME TO EFI WORLD!`
+   **reappears** and goes black again, that is the thunk fault.  If the banner
+   stays up and nothing more happens, it is **not** that fault and points at the
+   USB path.  The same distinction is in a COM1 capture (the DUET stream
+   restarting versus stopping), but the board has no serial port, so the screen is
+   the evidence.
+2. **Which volumes does the menu list?**  One stick, the stick twice (the CSM
+   block driver can expose the same disk twice), an internal ATA disk, or nothing
+   but the boot volume.  This single observation decides whether an installer can
+   come from a second stick, from the ESP of the hypervisor stick itself, or from
+   an internal disk - and hot-plugging after the menu appears is not implemented.
+3. **Does `A` list the disk the OS installer created?**  The install screen scans
+   the block devices **the firmware** publishes; if the SATA disk is not there,
+   the firmware's storage stack does not see it and no install to it is possible
+   until it does.
+4. **Does the BIOS offer the GPT disk as a boot device at all?**  If it does not,
+   that is a boot-order/BIOS observation, not a stage-1 defect - stage 1 never
+   reads the partition table and does not care about the active flag.
+5. **If stage 1 runs and fails**, the `S1:` code on VGA text row 1 names the step.
+6. **The board's own IGD VGA BIOS return** has never been observed; if the
+   rebuilt image still black-screens, that return differs in a way the rig cannot
+   see.
+
+## 2. First-generation VT-x limits
+
+| Missing facility | What it costs |
+|---|---|
+| **EPT** | guest-physical is host-physical: there is **no memory isolation**, and a guest kernel can read or write the hypervisor.  The VM86 thunk map even grants CPL 3 write access to all of 0-4 GiB, including the hypervisor image and page tables, because the firmware's own thunks write low memory.  That is an accepted design constraint, not an accident.  A compatibility shim for a trusted single-tenant guest, not a security boundary |
+| **Unrestricted Guest** | a guest cannot run with `CR0.PG=0` or `CR0.PE=0`, so the driver needs the `CR0.PG` illusion ([Architecture](Architecture) §3) and a VM86/nested-PM model for firmware thunks (§6).  A thunk shape the model was not written for is refused loudly (POST `0xE4`) rather than guessed at |
+| **VPID** | guest translations are not tagged, so CR3 load/store exiting is requested and every address-space switch is a VM exit |
+| **APIC virtualization / APICv** | AP bring-up is a software real-mode trampoline plus INIT/SIPI exits; x2APIC is opt-in and needs a MADT rewrite |
+| **No IOMMU** | native x2APIC would make interrupt remapping mandatory for Windows' HAL, which is why the x2APIC profile is opt-in and its measured result was a `0x5C` bugcheck |
+| **No hardware XSAVE/SSE4.2/POPCNT** | every emulated instruction is a VM exit; the cost is measured under Bochs in [`docs/V35_EXIT_PROFILE.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/V35_EXIT_PROFILE.md) and is an emulator instruction-count measurement, not a silicon performance figure |
+
+## 3. What is emulated, and what is passed through
+
+| Guest-visible feature | How the guest gets it |
+|---|---|
+| POPCNT, SSE4.2 (CRC32, PCMPESTRI/M, PCMPISTRI/M, PCMPGTQ) | emulated on every accepted processor - no Core 2 has them |
+| SSE4.1 | native on 45 nm Core 2, emulated on 65 nm parts |
+| XSAVE / OSXSAVE | emulated, x87+SSE state only (XCR0 mask `0x3`, 576-byte area, XSAVEOPT); AVX and above refused |
+| x2APIC | opt-in profile only; the default is the firmware's xAPIC |
+| AES-NI, PCLMULQDQ, MOVBE, RDRAND, RDSEED | emulated but **not advertised** - a safety net for software that skips CPUID |
+| VT-x | hidden from the guest (the firmware's hypervisor is using it) |
+| MTRR, `IA32_PERF_STATUS`/`IA32_PERF_CTL` | **passed through**: a guest `WRMSR` reaches the real MSRs and changes the host's memory types or performance requests.  Documented as a host-integrity exposure in `Msr.c` and accepted on this CPU class |
+| Real family/model and brand string | **passed through unchanged** - which is why Windows 11 Setup still refuses the CPU ([Installing](Installing)) |
+
+## 4. The NV-store caveat on a shared ESP
+
+`\EFIVAR.BIN` is DUET's 16 KiB variable store.  The driver's runtime flush walks
+its cluster chain into a fixed 8-entry array, which fits the stick's four
+contiguous 4 KiB clusters.  On a real Windows ESP (1 KiB clusters, so 16 clusters)
+the contiguous-chain check refuses **before any write** and the runtime flush
+safely disables: **degraded persistence, not corruption**.  Variables the OS
+writes after `ExitBootServices` stay in RAM and are lost at reset; the boot chain
+itself is unaffected.  The full wording is in
+[`docs/INSTALL_FLOW.md` §6](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#the-nv-store-caveat-on-a-shared-esp).
+
+## 5. The PCI VGA option-ROM path
+
+DUET contains no CSM `LegacyBiosDxe`, so a legacy VGA ROM is never "executed as an
+option ROM" by the firmware; the only way a VGA BIOS runs is
+`DuetPkg/BiosVideoThunkDxe`, which binds **only to a PCI VGA device**.  That is
+why every ISA-VGA rig was blind to the thunk fault, and why the fault is specific
+to the board's topology.  The fix makes the popped `EFLAGS` deterministic;
+whether the board's own IGD VGA BIOS would have produced the same fault is
+inferred from the mechanism, **not observed**.  Removing `BiosVideoThunkDxe` from
+the firmware volume was considered and rejected: it is also the only
+`GraphicsOutput` provider on a PCI-VGA machine, and the defect is in DUET's
+buffer handling, not in having a VGA driver.
+
+## 6. FAT16 is refused, deliberately
+
+The installer detects a FAT16 ESP (`FATSz16 != 0`) and refuses it by name.  The
+reason is concrete: DUET's only FAT16 boot sector loads a file called `EFILDR16`,
+which this project does not build or ship, and it uses CHS reads with a cylinder
+limit, so it could not address an ESP above cylinder 1023 on a large disk.  The
+refusal was *measured*, not asserted: a FAT16 image reaches the VBR and stops in
+`bs16`'s own error path, and the installer refuses it with the value that caused
+it.  Windows creates FAT32 ESPs, so the Windows story is unaffected; this is the
+final answer, not an open TODO.
+
+## 7. Other known limitations
+
+* **No AVX.**  XSAVE is limited to x87+SSE; `XSETBV` of XCR0 bit 2 or 3 raises
+  `#GP`.  Software that requires AVX will not run.
+* **X64 firmware only.**  A 32-bit UEFI firmware cannot load the module.
+* **The half-armed edge if `ExitBootServices` is never called.**  The APs are in
+  VMX non-root from driver entry while the BSP is still native, so a loader that
+  never calls `ExitBootServices` leaves a split machine.  This is fail-open and
+  cannot be detected by a timer.  A *refused or failed* deferred launch is a
+  different edge and is handled: the APs are torn down and the machine POST-halts
+  (`0xE3`) instead of returning split.
+* **Graphics-mode panic is best effort.**  The VBE query describes the OS's mode
+  only when the firmware's real-mode BIOS is still callable; the GOP cache can be
+  stale if the loader changes geometry later; the active framebuffer probe is off
+  by default.  A mode that cannot be described falls through to the VGA text
+  screen and the POST toggle.
+* **The previous-run record page is best effort.**  It is validated against the
+  UEFI memory map, but no persistent storage makes the same page be chosen after
+  a cold boot, so a cold boot normally shows no previous record and a warm reset
+  usually does.
+* **A wedged VM86 device wait spins instead of parking.**  The HLT no-op policy
+  retires a thunk `HLT` so the BIOS polling loop can make progress; if the device
+  never responds the guest spins at 100% rather than sitting in a park.  This is
+  the deliberate trade for the DUET+CSM hang it fixed.
+* **Multi-vCPU S3 is not a shipped default.**  The committed DSC sets
+  `PcdSse42HvS3TestArm=FALSE`, so S3 is refused on a multi-vCPU platform; the
+  rigs and the hardware profile set it TRUE.  Real-hardware resume is unvalidated
+  either way.
+* **The USB boot path with entry-time launch under Bochs** dies inside Bochs's
+  SMM/RSM VMX-restore path, not in driver code; the same driver and image pass
+  with an ATA boot disk.  That is an A/B on the emulator, not a hardware
+  measurement.
+* **The install feature on a real disk** is unproven: `hw/install` was measured
+  only in Bochs/SeaBIOS, no real Windows-created ESP has been installed to, and a
+  4K-native disk, a BitLocker metadata block that is not at the start of a
+  basic-data partition, and the NV-flush consequence on a real shared ESP are
+  likewise unproven (the code refuses the first two).
+
+## 8. What is unproven even in emulation
+
+* **The 65 nm Core 2 SSE4.1 `#UD` path end to end** - every rig models a Penryn,
+  where SSE4.1 is native in the model, so the emulator is exercised by the KAT,
+  not by a real trap.
+* **NetBurst** - any execution at all.
+* **A full Windows 11 installation** - the furthest point is the 25H2 WinPE
+  console on the OVMF rig.
+* **The native UEFI boot of an installed ESP** - a design consequence of the
+  files the installer writes, not a measured arm; no UEFI firmware has been
+  pointed at an installed disk.
+* **The CI Linux and WinPE boot arms** - EXPERIMENTAL and currently red; a green
+  required gate is green on the launcher arm while they are red.
+
+---
+
+*Sources:* [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status),
+[`docs/INSTALL_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md),
+[`docs/EMULATED_POPCNT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/EMULATED_POPCNT.md),
+[`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md),
+[`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+[`hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md),
+[`docs/V35_EXIT_PROFILE.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/V35_EXIT_PROFILE.md).
+
+*Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*

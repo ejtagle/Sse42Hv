@@ -4,7 +4,8 @@
 
 *The project logo (AI-generated with Google Gemini, supplied by the project
 author; provenance and licensing in
-[`docs/logo/README.md`](../logo/README.md)).  It is the same emblem the boot
+[`docs/logo/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/logo/README.md)).
+It is the same emblem the boot
 manager shows on its splash screen; the picture is an asset, not a hardware or
 verification result.*
 
@@ -410,3 +411,12 @@ The panic PNG is byte-identical to the committed original
 `hw/docs/out/Sse42Hv_gfx_panic_800x600.png` and to the converted frame
 `v59_gfxproof/frame_002_21s.png`.  If an image here and its caption ever
 disagree, the image is right and the caption is the defect.
+
+---
+
+*Sources:* [`docs/screenshots/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/screenshots/README.md),
+[`docs/logs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/logs/README.md),
+[`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md),
+[`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status).
+
+*Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*

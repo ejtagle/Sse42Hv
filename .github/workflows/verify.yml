@@ -133,6 +133,18 @@ jobs:
         run: python3 tools/loader_entry_check.py
 
       # ---------------------------------------------------------------------
+      # The project wiki is generated from docs/wiki/*.md, so the pages are
+      # reviewed and diffed with the code.  A page that is not reachable from
+      # Home, a relative link that would break on the wiki, or an absolute
+      # repository link whose path or anchor no longer exists is a defect in
+      # the guided tour.  Build-free, no network: the other half of the
+      # contract (the published clone contains exactly these pages) runs in
+      # tools/wiki_publish.py before it commits.  See docs/wiki/README.md.
+      # ---------------------------------------------------------------------
+      - name: Wiki sources - one page set, reachable from Home, links resolve
+        run: python3 tools/wiki_check.py
+
+      # ---------------------------------------------------------------------
       # The driver is not under a single licence; a source file without an
       # SPDX line has no declared terms.  The two Bochs-derived KAT headers
       # are a documented open item in NOTICE (section 5); the checker accepts
@@ -182,6 +194,8 @@ jobs:
             echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
             echo "- Every KAT definition has a call site."
             echo "- Every hand-written .S declares the x86-64 ABI it is written for."
+            echo "- The loader does not offset a physical ELF e_entry again."
+            echo "- The wiki sources in docs/wiki/ are one page set: every page is reachable from Home and every link resolves."
             echo "- SPDX headers and LICENSE / LICENSE-Sse42HvDxe / NOTICE are present."
             echo "- The pushed range has no whitespace defects (CRLF tolerated)."
             echo ""

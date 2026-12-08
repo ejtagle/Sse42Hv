@@ -1,0 +1,169 @@
+# FAQ
+
+Short answers, with the file that decides each one.  If an answer here and the
+repository disagree, the repository is right.
+
+## Which CPUs does it support?
+
+The gate (`CpuGate.h`, `ShouldRunHere()`) accepts **family 6 with model < 0x25**
+and **family 0xF (NetBurst) with model <= 6** as candidates, rejects a CPU that
+already advertises SSE4.2, and then requires VT-x and the VMX controls it needs
+**at runtime**.  Family/model is only a candidate filter: the deciding evidence is
+`CPUID.VMX`, `IA32_FEATURE_CONTROL` and the capability MSRs read on the actual
+part.  In practice that means 45 nm Core 2 (Penryn/Wolfdale: SSE4.1 native, the
+target), 65 nm Core 2 (Merom/Conroe/Kentsfield: the whole SSE4.1 set emulated),
+and NetBurst as an admitted but never-run family.  Nehalem and later are skipped
+because they already have SSE4.2.  The classic false positives - a T5500/T5600, a
+P7350, a Wolfdale E5xxx, a Celeron E3xxx - pass the family/model filter but often
+have VT-x fused off, and are refused rather than installed.  Table and evidence:
+[`README.md` §6](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#6-supported-cpus).
+
+## Does it support S3?
+
+Yes, as a feature to be armed, and only under VMX.  The FADT is parsed at driver
+entry and the PM1a_CNT port is trapped; with S3 armed the driver registers a PI
+S3 boot-script dispatch entry pointing at `S3VmxReArm` in the relocated image,
+re-enables VMX and re-launches the boot-script executor before the wake vector,
+and parks the APs in a stub below 1 MiB (FACS wake-vector takeover on firmware
+without the PI S3 stack).  The reason resume has to happen under VMX is in
+[Architecture](Architecture) §9.  But: the committed DSC defaults to
+`PcdSse42HvS3Enable=FALSE`, multi-vCPU S3 is refused unless
+`PcdSse42HvS3TestArm=TRUE`, every `WAKE-OK` result is from a Bochs rig, and **no
+S3 cycle on the board is recorded**
+([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)).
+
+## Why not a virtual TPM or a virtual Secure Boot?
+
+Because it would not let Setup proceed.  Windows 11 Setup checks TPM 2.0, Secure
+Boot **and** a supported-CPU list; it reads the processor's family/model and brand
+string, and the driver patches the **feature bits** while passing the brand string
+and the real family/model through unchanged.  A Core 2 therefore fails the CPU
+check whatever a virtual TPM or variable store would answer, so emulating them
+would buy a larger attack surface and nothing else.  That is a decision, not an
+omission, and the same reasoning is why the CPU whitelist - not the TPM - is the
+disqualifier: [`docs/INSTALL_FLOW.md` §4](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#4-windows-11-tpm-20-secure-boot-and-the-cpu-check).
+The documented bypass is a **user choice** and produces an unsupported
+configuration; the project does not make that choice for you.
+
+## Why no EPT? Could you add it?
+
+The CPU has no EPT.  This is first-generation VT-x: no EPT, no VPID, no
+Unrestricted Guest, no APICv.  Without EPT there is no second-level translation,
+so **guest-physical is machine-physical** and the driver runs root on an identity
+map; a guest memory operand is translated by walking the guest's own page tables
+in software.  That is also why there is **no memory isolation** between guest and
+hypervisor: this is a compatibility shim for a trusted single-tenant guest, not a
+security boundary.  Adding EPT is not a software decision on this hardware; it
+starts with a different CPU.  See [Architecture](Architecture) §2 and
+[Limitations](Limitations) §2.
+
+## Can I install to a blank disk?
+
+Not yet.  A disk with no partitions comes back `not installable` ("no EFI System
+Partition"), and nothing on the install screen writes a partition table or a file
+system - deliberately, because the worst failure of those writes is data loss on
+a disk that had data, and that work needs its own safety review.  The supported
+route is to let the **OS installer** create the GPT layout (install in UEFI mode),
+then press `A` on the stick and install to the ESP it created.  For an existing
+MBR Windows disk the supported conversion is Microsoft's
+`MBR2GPT /convert /allowFullOS`.  The full explanation and the refusals:
+[Installing](Installing) and
+[`docs/INSTALL_FLOW.md` §7](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#7-what-is-not-available-installing-to-a-blank-disk).
+
+## What happens after a Windows update?
+
+Three things can break the chain: a feature update or `bcdboot` rewriting
+`\EFI\BOOT\BOOTX64.EFI`, a disk tool rewriting the ESP boot sector or the MBR
+code area, and partitioning tools moving or reformatting the ESP.  The first is
+the dangerous one because `V` cannot see it: the file is present, so the disk
+reports `healthy`, but it now boots `bootmgfw` **without** the hypervisor, i.e.
+Windows starts on a bare Core 2.  The recovery is always the same: boot the
+**stick**, `A`, select the disk, `V` to see what is missing, `I` to repair (it
+compares size and digest and rewrites what differs, then reads it back), or `U` to
+uninstall.  `V` alone is presence checking only.  Details:
+[`docs/INSTALL_FLOW.md` §6](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#6-recovery).
+
+## Is it safe on my disk?
+
+The install touches exactly three things: **bytes 0..445 of LBA 0** (and only
+when that area is all zeroes or already this build's stage 1), **the ESP's boot
+sector** (only while it is not already this build's), and **the four files** on
+the ESP.  Bytes 446..509 (the partition table) and 510..511 (`0x55AA`) are read,
+compared and never written; partitions are never resized, converted or formatted.
+Every write is read back and compared, and the operation only starts after the
+word `INSTALL` is typed and a screen has named every byte range.  It refuses a
+disk whose MBR code area holds another boot manager, a FAT16 ESP, a hybrid MBR, a
+dynamic disk, BitLocker, a read-only device and a 4K-native disk.  A backup is
+kept under `\SSE42HV\backup\`, and `U` restores it (not the partition table, by
+design).  Two caveats: on a real ESP the runtime NV flush safely disables
+(degraded persistence, not corruption - see [Limitations](Limitations) §4), and
+**the install feature has never run on a board or on a real Windows-created ESP**
+([`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+"What is measured, and what is not").
+
+## Does it work on a UEFI machine?
+
+The installed ESP is directly UEFI-bootable:
+`firmware -> \EFI\BOOT\BOOTX64.EFI -> menu`.  The install writes the four files
+the DUET chain already needs, and nothing UEFI-specific, so one ESP serves both a
+legacy BIOS and native UEFI.  This is a design consequence, not a measured arm -
+the rig is legacy-BIOS only, and no UEFI firmware has been pointed at an installed
+disk ([`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+"One ESP, two boot chains").
+
+## Is this a security hypervisor? Can I use it for isolation?
+
+No.  Without EPT, guest memory is host memory, and the driver makes no attempt to
+fake a boundary: a guest kernel can read or write the hypervisor, and the VM86
+thunk map grants CPL 3 write access to all of 0-4 GiB because the firmware's own
+thunks write low memory.  MTRR and performance MSR writes also reach the real
+hardware.  It is a compatibility shim for a trusted single-tenant guest; see
+[Limitations](Limitations) §2 and §3.
+
+## Why is the release image 257.5 MiB?
+
+FAT32 is defined by the cluster count: fewer than 65,525 clusters is a FAT16
+volume, and the driver's NV flush needs 4 KiB clusters for its 8-entry chain, so
+`65,525 x 4096 B` of data area is the floor.  A smaller image would be a
+non-conformant FAT32 volume with a broken NV-store chain limit.  The arithmetic
+and the exact layout are in
+[`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md).
+
+## Does it support AVX?
+
+No.  XSAVE is advertised with an x87+SSE state model only (XCR0 mask `0x3`,
+576-byte area), and `XSETBV` of XCR0 bit 2 or 3 raises `#GP`.  Software that
+requires AVX will not run
+([`Xsave.c`](https://github.com/ejtagle/Sse42Hv/blob/master/Xsave.c),
+[`README.md` §9](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#9-emulated-features-and-disclosure)).
+
+## Do I need a serial port to debug it?
+
+No, and the target board does not have one.  Every fatal path paints an 80x25
+screen into the VGA text buffer and, after `ExitBootServices`, blits it into the
+linear framebuffer with an embedded 8x16 font, then freezes with the platform
+reset disabled - the screen is designed to be photographed and decoded field by
+field ([Booting under the hypervisor](Booting-under-the-hypervisor) has the
+decoder table).  On a UEFI machine the driver also logs to COM2, and the boot
+manager mirrors every screen row to COM1 as `SSE42HV-...:` lines, which is what
+CI asserts on.
+
+## Which Windows version is actually verified?
+
+Windows **11 25H2 WinPE** reaching its console under the driver on the OVMF
+2-vCPU Bochs rig is the furthest verified Windows point.  A **full Windows 11
+installation** has not been demonstrated on any hardware, and the support page
+keeps the requested "24H2+" wording while `README.md` §8 names 25H2 WinPE - the
+two statements are reported, not silently reconciled
+([`README.md` §1](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#1-what-it-is),
+§8).
+
+---
+
+*Sources:* [`README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/README.md),
+[`docs/INSTALL_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md),
+[`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
+[`hw/release/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/README.md),
+[`docs/EMULATED_POPCNT.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/EMULATED_POPCNT.md).
+
+*Sse42Hv wiki: [Home](Home) | [Booting under the hypervisor](Booting-under-the-hypervisor) | [Architecture](Architecture) | [Emulated instructions](Emulated-instructions) | [Boot chain](Boot-chain) | [Installing](Installing) | [Tools](Tools) | [Verification](Verification) | [Limitations](Limitations) | [FAQ](FAQ)*
