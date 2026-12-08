@@ -9,11 +9,17 @@
 # Usage:
 #   .github/scripts/run-rig.sh --cpu 2 --mode linux --guest rig/guest/guest-s3.bin \
 #       --marker "GUEST: DONE" [--timeout 900] [--ips 400000000] \
-#       [--cpu-model core2_duo_merom_t7700]
+#       [--cpu-model core2_duo_merom_t7700] [--pci-vga] [--vga-geom WxHxBPP,LFB]
 #
 # --mode launcher means "no BX_LOADFILE": the embedded CiLauncher runs its own
 # CPUID workload and halts.  Any other value exports BX_LOADFILE=<guest>, which
 # the embedded harness/SelfTest loads through Bochs' 0x4F0..0x4F9 hooks.
+#
+# --pci-vga adds `slot1=pcivga' to the PCI bus.  That is what gives OVMF a GOP
+# at all (a legacy-only VGA adapter produces no Graphics Output protocol), so
+# the loader can fill boot_params.screen_info with a VESA linear framebuffer
+# and the Linux guest can paint console=tty0 into a capturable screen.  Off by
+# default: the launcher arms never had a framebuffer and do not need one.
 
 set -uo pipefail
 
@@ -29,6 +35,21 @@ MEGS=1024
 # with core2_duo_merom_t7700 (hw/bochs/README.md, "CPU models") so the same
 # driver runs on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE.
 CPU_MODEL="core2_penryn_t9600"
+# PCI VGA.  Without it Bochs exposes the VGA adapter as a legacy ISA device
+# only, OVMF's QemuVideoDxe never binds, and the firmware has no GOP at all -
+# which is why boot_params.screen_info used to describe VGA text mode and the
+# kernel had no framebuffer to paint (measured: "Console: colour dummy device
+# 80x25", no fb0, blank BX_VGA_RGB capture).  `slot1=pcivga' is the same PCI
+# VGA the pcivga boot-menu arm uses; the guest then gets the Bochs VBE adapter
+# at 00:02.0 [1234:1111].
+PCI_VGA=0
+# The geometry BX_VGA_RGB (Bochs patch 0003) reads: WxHxBPP,LFB-base.  The LFB
+# base is the PCI BAR OVMF assigns, so it is a measured value, not a guess:
+# 0x80000000 for this firmware, device set and 16 MiB VBE aperture.  The loader
+# prints the mode it actually published in boot_params.screen_info and
+# assert-rig.ps1 fails the arm if it does not match this, so a firmware that
+# moves the BAR is a named failure rather than a silently black PNG.
+VGA_GEOM="1280x800x32,0x80000000"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -40,9 +61,16 @@ while [ "$#" -gt 0 ]; do
         --ips) IPS="$2"; shift 2 ;;
         --megs) MEGS="$2"; shift 2 ;;
         --cpu-model) CPU_MODEL="$2"; shift 2 ;;
+        --pci-vga) PCI_VGA=1; shift ;;
+        --vga-geom) VGA_GEOM="$2"; shift 2 ;;
         *) echo "run-rig: unknown argument $1" >&2; exit 2 ;;
     esac
 done
+
+PCI_LINE=""
+if [ "$PCI_VGA" -eq 1 ]; then
+    PCI_LINE='pci: enabled=1, chipset=i440fx, slot1=pcivga'
+fi
 
 if [ -z "$MARKER" ]; then
     echo "run-rig: --marker is required" >&2
@@ -64,6 +92,7 @@ vgaromimage: file="$ROOT/bochs/VGABIOS-lgpl-latest.bin"
 cpu: count=$CPU, model=$CPU_MODEL, ips=$IPS
 display_library: nogui
 vga: extension=vbe
+$PCI_LINE
 fw_cfg: enabled=1
 com1: enabled=1, mode=file, dev="$ROOT/com1.out"
 com2: enabled=1, mode=file, dev="$ROOT/com2.out"
@@ -74,9 +103,10 @@ clock: sync=none, time0=local
 port_e9_hack: enabled=1
 EOF
 
-rm -f "$ROOT/com1.out" "$ROOT/com2.out" "$ROOT/bochs.log" "$ROOT/run-status.txt"
+rm -f "$ROOT/com1.out" "$ROOT/com2.out" "$ROOT/bochs.log" "$ROOT/run-status.txt" \
+      "$ROOT/vga-geom.txt"
 
-echo "run-rig: mode=$MODE cpu=$CPU model=$CPU_MODEL marker=[$MARKER] guest=[${GUEST:--}]"
+echo "run-rig: mode=$MODE cpu=$CPU model=$CPU_MODEL pci-vga=$PCI_VGA marker=[$MARKER] guest=[${GUEST:--}]"
 # BX_VGA_DUMP (patch 0003) writes the 80x25 text screen whenever it changes.
 # The Linux arms capture it as a second console: if the kernel's earlycon or
 # ttyS0 console never comes up, the VGA text screen still says where the boot
@@ -87,14 +117,18 @@ if [ "$MODE" = "launcher" ]; then
 else
     test -f "$GUEST" || { echo "run-rig: missing guest container $GUEST" >&2; exit 1; }
     # BX_VGA_RGB (patch 0003) dumps the VBE linear framebuffer; BX_VGA_GEOM
-    # gives it the geometry and the LFB base.  OVMF's GOP runs this Bochs VBE
-    # adapter at 1280x800x32 with the framebuffer at 0xC0000000 (the same
-    # geometry the WinPE captures use), and the loader fills
-    # boot_params.screen_info from that mode, so `console=tty0' can paint there.
+    # gives it the geometry and the LFB base it reads from guest physical
+    # memory.  Both must be the mode the *firmware* actually set and the loader
+    # published in boot_params.screen_info - with --pci-vga that is the Bochs
+    # VBE adapter at 00:02.0, 1280x800x32, BAR0 at 0x80000000 (measured; see
+    # VGA_GEOM above).  The geometry is recorded next to the capture so
+    # assert-rig.ps1 can compare it with the loader's own line: a mismatch means
+    # the PNG is not this boot's screen and the arm must not claim it is.
     # A guest that never reaches fbcon leaves the file blank; publishing it is
     # the assertion's business, not this script's.
+    echo "vga-geom=$VGA_GEOM" > "$ROOT/vga-geom.txt"
     BX_LOADFILE="$(realpath "$GUEST")" BX_VGA_DUMP="$ROOT/vga.txt" \
-        BX_VGA_RGB="$ROOT/vga.rgb" BX_VGA_GEOM="1280x800x32,0xC0000000" \
+        BX_VGA_RGB="$ROOT/vga.rgb" BX_VGA_GEOM="$VGA_GEOM" \
         "$ROOT/bochs/bochs" -q -unlock -f "$ROOT/bochsrc.txt" \
         > "$ROOT/bochs.stdout.txt" 2> "$ROOT/bochs.stderr.txt" &
 fi
