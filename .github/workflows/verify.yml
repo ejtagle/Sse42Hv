@@ -44,10 +44,11 @@ jobs:
       # ---------------------------------------------------------------------
       # The Bochs series is platform-neutral: patch 0001 selects the Win32
       # named pipe or the POSIX Unix-domain socket at compile time, and the
-      # other four patches are guest I/O ports, firmware state and plain C++.
-      # Applying the same five files on Linux therefore proves the POSIX
-      # branch of the series as well as the Win32 one.
-      - name: Bochs patches (5 of 5) apply to the pinned baseline 8012eb41a
+      # other five patches are guest I/O ports, firmware state, a CPU-model
+      # table and plain C++.  Applying the same six patch files on Linux
+      # therefore proves the POSIX branch of the series as well as the Win32
+      # one.
+      - name: Bochs patches (6 of 6) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
@@ -64,19 +65,24 @@ jobs:
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
 
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 5 || { echo "expected 5 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 6 || { echo "expected 6 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             # git -C changes the directory, so the patch path must be absolute.
             git -C "$work/bochs" -c core.autocrlf=false apply -p1 "$repo_root/hw/bochs/patches/$patch"
           done
 
-          # The series is expected to touch exactly the ten driver-model files
-          # hw/bochs/README.md section 2 documents.  A new file means the
-          # patch set and the documentation have diverged.
+          # The first five patches touch exactly the ten driver-model files
+          # hw/bochs/README.md section 2 documents.  Patch 0006 adds the Merom
+          # model (three new files) and edits four existing files: the model
+          # registry (cpudb.h), the POSIX object list (Makefile.in) and the two
+          # MSVC project lists.  A different count means the patch set and the
+          # documentation have diverged.
           changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
-          test "$changed" -eq 10 || { echo "patched tree changes $changed files, expected 10"; git -C "$work/bochs" diff --name-only; exit 1; }
-          echo "Bochs patch series: 5/5 applied, 10 source files changed"
+          added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
+          test "$changed" -eq 14 || { echo "patched tree changes $changed files, expected 14"; git -C "$work/bochs" diff --name-only; exit 1; }
+          test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
+          echo "Bochs patch series: 6/6 applied, 14 source files changed, 3 added"
 
       - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
         run: |
@@ -217,7 +223,7 @@ jobs:
           {
             echo "### verify (no build, no emulator)"
             echo ""
-            echo "- Bochs 5-patch series and DUET 7-patch series apply to their pinned upstream commits."
+            echo "- Bochs 6-patch series and DUET 7-patch series apply to their pinned upstream commits."
             echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
             echo "- Every KAT definition has a call site."
             echo "- Every generated KAT table has exactly the row count its macro advertises, and README.md, SSE41.md and the EmulatorKAT.c header quote that same number."

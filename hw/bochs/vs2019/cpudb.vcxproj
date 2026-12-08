@@ -230,6 +230,7 @@
     <ClCompile Include="..\cpu\cpudb\intel\atom_n270.cc" />
     <ClCompile Include="..\cpu\cpudb\intel\broadwell_ult.cc" />
     <ClCompile Include="..\cpu\cpudb\intel\core2_penryn_t9600.cc" />
+    <ClCompile Include="..\cpu\cpudb\intel\core2_duo_merom_t7700.cc" />
     <ClCompile Include="..\cpu\cpudb\intel\corei3_cnl.cc" />
     <ClCompile Include="..\cpu\cpudb\intel\corei7_icelake-u.cc" />
     <ClCompile Include="..\cpu\cpudb\intel\core_duo_t2400_yonah.cc" />
@@ -269,6 +270,7 @@
     <ClInclude Include="..\cpu\cpudb\intel\atom_n270.h" />
     <ClInclude Include="..\cpu\cpudb\intel\broadwell_ult.h" />
     <ClInclude Include="..\cpu\cpudb\intel\core2_penryn_t9600.h" />
+    <ClInclude Include="..\cpu\cpudb\intel\core2_duo_merom_t7700.h" />
     <ClInclude Include="..\cpu\cpudb\intel\core_duo_t2400_yonah.h" />
     <ClInclude Include="..\cpu\cpudb\intel\corei3_cnl.h" />
     <ClInclude Include="..\cpu\cpudb\intel\corei7_icelake-u.h" />

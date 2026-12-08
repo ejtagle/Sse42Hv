@@ -1,11 +1,21 @@
 # Continuous integration: exactly what a green check proves
 
 This repository is a hypervisor for a **specific real CPU** (45/65 nm Core 2)
-whose only verified execution environment is **Bochs 3.1 with
-`cpu: model=core2_penryn_t9600`**.  Every result in `README.md` Â§8 was measured
-there; the target board has never been recorded running the driver to a booted
-OS.  CI cannot change that, and it is not meant to.  This page is the contract
-for reading a green check.
+whose only verified execution environment is **Bochs 3.1**, with two CPU
+models that answer different questions:
+
+* `cpu: model=core2_penryn_t9600` is the **board-target** model: 45 nm Core 2,
+  SSE4.1 present.  Every historical result in `README.md` §8 was measured on
+  it.  On this model SSE4.1 executes natively, so **the SSE4.1 emulator is
+  bypassed and this model does not test it**.
+* `cpu: model=core2_duo_merom_t7700` is the **emulator-coverage** model, added
+  by `hw/bochs` patch 0006: 65 nm Core 2 with no SSE4.1, no SSE4.2, no POPCNT
+  and no XSAVE.  The `boot-merom` job runs the driver here, so every one of
+  those features has to come from the emulator.  See "The Merom arm" below.
+
+The target board has never been recorded running the driver to a booted OS.
+CI cannot change that, and it is not meant to.  This page is the contract for
+reading a green check.
 
 The short version:
 
@@ -153,7 +163,7 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 
 | job | time | result |
 |---|---|---|
-| `build Bochs 3.1 + 5 patches` | 15 s (warm cache) | baseline + five patches applied, `configure && make`, POSIX channel smoke test passes |
+| `build Bochs 3.1 + 6 patches` | 15 s (warm cache) | baseline + six patches applied, `configure && make`, POSIX channel smoke test passes |
 | `build rig OVMF` | 2 min 15 s | OVMF built from the pinned edk2 with `Sse42HvDxe` and the CI launcher in `[FV.DXEFV]` |
 | `boot in Bochs and assert` | 49 s | headless boot, assertion PASS |
 
@@ -227,9 +237,9 @@ boot result.
 
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
-| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 5-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
+| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 6-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the five patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the six patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -247,8 +257,10 @@ loader's `ExitBootServices`?**
 
 > **Every cell in this matrix is emulated hardware.**  No runner has a board
 > attached.  A green cell proves the behaviour in Bochs 3.1 with
-> `cpu: model=core2_penryn_t9600`; it proves nothing about the target board, a
-> real BIOS, or S3 on silicon.  `README.md` Â§8 remains authoritative.
+> `cpu: model=core2_penryn_t9600` (board-target arms) or
+> `cpu: model=core2_duo_merom_t7700` (the `boot-merom` coverage arm); it proves
+> nothing about the target board, a real BIOS, or S3 on silicon.
+> `README.md` §8 remains authoritative.
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
@@ -333,10 +345,10 @@ remains the COM1/COM2 text.
 1. **Bochs patches.** A fresh `git init` + `fetch --depth 1` of
    `github.com/bochs-emu/Bochs` at commit
    `8012eb41ac32fbab381307a0f2debe75a59902d9`; `sha256sum -c` on the patch
-   files; the five patches from `hw/bochs/patches/series` are applied with
+   files; the six patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
-   result must touch exactly the ten files `hw/bochs/README.md` Â§2 documents.
+   result must touch exactly fourteen existing files and add three, as `hw/bochs/README.md` section 2 documents.
 2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the seven patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,
@@ -523,6 +535,7 @@ the per-address list and what remains unchecked (DUET's 16/32-bit prefix,
 
 The required jobs are `bochs`, `kernel` (the Linux guest build), `ovmf` (the
 three firmware variants), `boot` (the original single-vCPU launcher arm),
+`boot-merom` (the same launcher plus the shipped image on the Merom model),
 `kat-profiles` (shipping vs diagnostic KAT parity), `bootmenu-image` (the
 release-candidate image from this commit, built exactly as the release gate
 builds it), `bootmenu-gpt` (the GPT/ESP install arm) and `bootmenu-pcivga` (the
@@ -537,7 +550,7 @@ is `continue-on-error` and named EXPERIMENTAL until it has passed once; see
 Each required job is cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
-   five patches, then `./configure && make` with the POSIX equivalent of the
+   six patches, then `./configure && make` with the POSIX equivalent of the
    committed `hw/bochs/config.h` (cpu level 6, x86-64, VMX=2, SMP, internal
    debugger, no readline, monitor/mwait, PCI, CL-GD54xx, nogui, and the
    **UHCI/OHCI/EHCI USB controller models**).  The remaining switches match the
@@ -631,6 +644,64 @@ Each required job is cached by the exact upstream input:
    OS loader uses.  After the handoff the launcher is a guest: it uses only
    CPU instructions and COM1 port I/O, runs a bounded CPUID/RDTSC workload and
    halts; the workflow kills Bochs after the completion marker.
+6. **`boot-merom`** - the same two-arm job structure on
+   `cpu: model=core2_duo_merom_t7700` instead of Penryn:
+   * Arm 1 downloads the `ovmf` launcher firmware and runs the same
+     `run-rig.sh --mode launcher` invocation with `--cpu-model
+     core2_duo_merom_t7700`, then asserts it with the same
+     `assert-rig.ps1 -Mode launcher` contract: KAT begin, the measured total
+     against the source floor with `0 failed`, the driver entry path, the
+     deferred VMLAUNCH, the guest CPUID vendor signature and no crash marker.
+   * Arm 2 downloads the `bootmenu-image` artifact and boots the **shipped
+     image** as an ATA disk under the same model, asserting
+     `SSE42HV-BOOTMENU: begin`, `driver ACTIVE - KAT passed`, `entries=0` and
+     `no bootable media - halting`.
+   * Both arms run even if the other fails (`if: always()`), so one run
+     reports the firmware path and the shipped-image path independently.  The
+     job is required: it has no `continue-on-error`.
+
+### The Merom arm: a CPU that lacks what the driver emulates
+
+**The gap it closes.**  On the Penryn model, `CPUID.01H:ECX[19]` is set and
+SSE4.1 instructions execute on the emulated CPU.  A Penryn arm therefore never
+takes the `#UD` -> VM-exit -> `EmulatorSse41*` -> `VMRESUME` path for SSE4.1:
+the emulator's own KAT vectors run, but the *hardware* path a 65 nm Core 2
+guest would take is never executed.  `docs/ISA_BASELINE.md` admits exactly
+those 65 nm parts, so the gap was in the evidence, not in the product.
+
+**Why a new model.**  Bochs 3.1 (and 2.5.1/2.6.11/2.7/2.8) ships no Merom
+model, and every other stock model is unusable for this driver: Yonah and Atom
+are 32-bit, Prescott Celeron has no VT-x, and every model from Lynnfield
+onwards has SSE4.1 and SSE4.2 natively.  `hw/bochs/patches/0006` therefore
+adds `core2_duo_merom_t7700` (Core 2 Duo T7700, CPUID `6.F.B`): 64-bit, VT-x,
+SSE3/SSSE3, no SSE4.1, no SSE4.2, no POPCNT, no MOVBE, no XSAVE, no RDRAND.
+`hw/bochs/README.md` §3.7 is the model table and the provenance.
+
+**What it proves, measured (local rig, 2026-12-08; the CI job runs the same
+two arms on every push).**
+
+| marker | Penryn (control) | Merom | what it means |
+|---|---|---|---|
+| `[KAT] === Summary` | 173 passed, 0 failed | **173 passed, 0 failed** | the whole battery ran and no KAT assumed a host feature |
+| `=== GUEST SELF-TEST PASSED` | 15 passed, 0 failed | **15 passed, 0 failed** | CPUID, OSXSAVE, CRC32, POPCNT, SSE4.1 `PMULLD`/`PCMPEQQ`/`PEXTRD+PINSRD`, MOVBE, XGETBV and RDRAND all work through VMX non-root |
+| guest CPUID.1 ECX | `0x84B8639D` | `0x84B8639D` | the overlay is host-independent: SSE4.1/SSE4.2/POPCNT/XSAVE set on a host that has none of them |
+| `exit-summary why=ebs` | `total=92 r0=7` | **`total=96 r0=11`** | four extra exception exits: the SSE4.1 groups the Penryn ran natively were `#UD`-emulated on Merom |
+| shipped image | `begin`, `driver ACTIVE`, `entries=0`, `no bootable media - halting` | the same four markers | the boot chain, the driver and the menu do not need a 45 nm CPU |
+
+**The sentence that changes how a green Penryn run should be read:** on
+Penryn the SSE4.1 emulator is bypassed; the Penryn arms do not test it.  A
+green `boot` or `bootmenu-*` job says the Penryn guest's SSE4.1 instructions
+worked, not that our SSE4.1 code works.  The `boot-merom` Arm 1 is the job
+that proves the emulator handles them.
+
+Both columns are the same local firmware build (a tree slightly older than the
+current tip, hence 173); the CI job builds both arms from the pushed tree and
+asserts the measured total against the source floor.
+
+**What it does not prove.**  No silicon: this is a reconstructed Bochs model,
+not a T7700 (no SMX/TXT, approximate cache/performance leaves), and the board
+is still unvalidated (`README.md` §8).  It also does not replace the Penryn
+arm: the board-target claim needs the model that matches the board.
 
 ### The Linux guest arms (experimental; not part of the required gate)
 
@@ -1024,6 +1095,14 @@ therefore **not a compile-time constant**.  The rig asserts the format,
 `0 failed`, and `N >= 170`, and prints the measured `N`; it never hard-codes
 174.  `verify.yml` separately proves that every test definition is still
 registered.
+
+The same rule applies to the Merom model.  Its measured total is the same as
+Penryn's on the same tree, and the `boot-merom` arm asserts the same floor.
+That is deliberate: a KAT that quietly skipped itself when the host lacks a
+feature (or a table row that was never reached because a probe was gated on a
+host CPUID bit) would lower the total below the floor and fail the arm.  The
+Merom run is therefore also a test of the *test harness*, not only of the
+emulator.
 
 ### KAT profile parity: the same test must give the same answer
 
@@ -1506,8 +1585,9 @@ and media attached after the menu has appeared).
 
 ## Limits and maintenance
 
-* Timeouts: `verify` 10 min, `build` 20 min, `rig` 20 min per build job and
-  15 min for the boot job (`bootmenu-image` 30 min, `bootmenu-linux` 20 min);
+* Timeouts: `verify` 10 min, `build` 20 min, `rig` 20 min per build job,
+  15 min for the boot jobs (`boot-merom` 25 min because it runs two arms),
+  `bootmenu-image` 30 min, `bootmenu-linux` 20 min;
   `winpe` 120 min because it now runs two boots (the ADK install, the WinPE
   boot and the boot-menu boot are the slow parts; the budgets default to 35 and
   25 min).  Expected warm-cache times are far below that.  A cold `rig` run has

@@ -6,7 +6,7 @@
 # the 32-bit BaseTools GenFfs.exe built by VS2022 crashes with 0xC0000005
 # while generating the firmware.  On ubuntu-latest:
 #   * Bochs builds from the upstream baseline with `configure && make` and the
-#     five harness patches;
+#     six harness patches;
 #   * EDK II's native GCC toolchain builds OVMF, so GenFfs is a 64-bit host
 #     tool and the whole VS2022/32-bit failure class disappears;
 #   * the boot is headless `bochs -q`.
@@ -14,7 +14,7 @@
 # binaries.  verify.yml stays on Linux.
 #
 # What this workflow proves:
-#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the five harness
+#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the six harness
 #     patches (verify.yml only proves the patches apply; this proves they
 #     compile and that the emulator runs).
 #   * The emulator has the UHCI, OHCI and EHCI USB controller models compiled
@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the five patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the six patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 5 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 6 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -137,13 +137,13 @@ jobs:
           git -C bochs-src checkout -q FETCH_HEAD
           test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
 
-      - name: Verify and apply the five harness patches
+      - name: Verify and apply the six harness patches
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 5 || { echo "expected 5 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 6 || { echo "expected 6 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 5 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 6 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -666,6 +666,147 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rig-output-launcher
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # BOCHS CPU-MODEL ARM: the same driver on a CPU that lacks every feature this
+  # project emulates.  The board-target Bochs model (core2_penryn_t9600) has
+  # SSE4.1 in hardware, so no other arm ever raises #UD on an SSE4.1
+  # instruction: the emulator's oracle table is replayed synthetically, but the
+  # trap -> emulate -> resume path a 65 nm Core 2 guest really takes was never
+  # exercised.  This job runs two arms on core2_duo_merom_t7700, which has no
+  # SSE4.1, no SSE4.2, no POPCNT and no XSAVE:
+  #
+  #   Arm 1 - the OVMF launcher firmware from the `boot` job: the full KAT
+  #           battery with its measured total (asserted against the source
+  #           floor, so a KAT that silently skipped on the older CPU fails
+  #           here), the guest self-test in VMX non-root, the deferred VMLAUNCH
+  #           and the post-launch guest CPUID.
+  #   Arm 2 - the shipped boot-menu image as an ATA disk: the same begin /
+  #           driver ACTIVE / no-bootable-media assertions as the Penryn arm.
+  #
+  # Both are required.  The model is hw/bochs patch 0006 (Bochs 3.1 ships no
+  # Merom model); see hw/bochs/README.md, "CPU models, and what each one
+  # provides", and docs/CI.md, "The Merom arm".
+  # ---------------------------------------------------------------------------
+  boot-merom:
+    name: boot Merom - no SSE4.1/SSE4.2/POPCNT/XSAVE in hardware (Linux)
+    needs: [bochs, ovmf, bootmenu-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the rig firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: ovmf-ci-firmware
+          path: rig/ovmf
+
+      - name: Download the release-candidate boot image
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: rig/bootusb
+
+      - name: Locate the KAT floor in the source (not a hard-coded total)
+        run: |
+          set -o pipefail
+          mkdir -p rig
+          python3 tools/kat_registration.py | tee rig/kat-audit.txt
+
+      - name: Arm 1 - run the OVMF launcher on the Merom model
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs .github/scripts/run-rig.sh
+          cp rig/ovmf/OVMF-ci-launcher.fd rig/ovmf/OVMF.fd
+          bash .github/scripts/run-rig.sh --cpu 1 --mode launcher \
+            --cpu-model core2_duo_merom_t7700 \
+            --marker "CI-LAUNCHER: guest workload done" --timeout 300 \
+            2>&1 | tee rig/run-rig-merom.log
+          mv rig/com1.out rig/com1_merom_launcher.out
+          mv rig/com2.out rig/com2_merom_launcher.out
+          mv rig/bochs.log rig/bochs_merom_launcher.log
+
+      - name: "Arm 1 - assert: KAT total/0, deferred VMLAUNCH, guest CPUID, no crash"
+        if: always()
+        shell: pwsh
+        run: |
+          ./.github/scripts/assert-rig.ps1 `
+            -Com1 rig/com1_merom_launcher.out `
+            -Com2 rig/com2_merom_launcher.out `
+            -BochsLog rig/bochs_merom_launcher.log `
+            -KatAudit rig/kat-audit.txt -Mode launcher
+
+      - name: Arm 2 - run the shipped boot-menu image on the Merom model
+        if: always()
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          rm -f rig/bootusb/Sse42Hv_BootUSB.img.lock
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/bootusb/Sse42Hv_BootUSB.img --mode ata \
+            --cpu-model core2_duo_merom_t7700 \
+            --ips 1000000000 --seconds 360 --boot-deadline 240 \
+            --out-dir rig --tag merom \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed' \
+            --require 'entries=0' \
+            --require 'no bootable media - halting' \
+            --forbid 'GUEST TRIPLE FAULT' \
+            --forbid 'DRIVER FAILED' \
+            --forbid 'DRIVER MISSING'
+
+      - name: Summarize the Merom evidence and publish the assertions
+        if: always()
+        shell: bash
+        run: |
+          for f in rig/com1_merom_launcher.out rig/com2_merom_launcher.out \
+                   rig/bochs_merom_launcher.log rig/com1_merom.out rig/com2_merom.out \
+                   rig/RESULT_merom.json; do
+            if [ -f "$f" ]; then
+              echo "::notice title=EVIDENCE $f::$(wc -c < "$f") bytes"
+            fi
+          done
+          if [ -f rig/com2_merom_launcher.out ]; then
+            echo "::notice title=MEROM KAT::$(grep -a '\[KAT\] === Summary' rig/com2_merom_launcher.out | tail -1)"
+            echo "::notice title=MEROM EXITS::$(grep -a 'exit-summary why=ebs' rig/com2_merom_launcher.out | tail -1)"
+            echo "::notice title=MEROM MODEL::$(grep -a 'CPUID.1 ->' rig/com2_merom_launcher.out | head -1)"
+          fi
+          if [ -f rig/RESULT_merom.json ]; then
+            echo "::notice title=MEROM BOOTMENU::$(tr -d '\n' < rig/RESULT_merom.json | cut -c1-1900)"
+          fi
+          if [ -s rig/assertion-errors.txt ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then echo "::error title=MEROM ASSERTION::$line"; fi
+            done < rig/assertion-errors.txt
+          elif [ -f rig/assertion-errors.txt ]; then
+            echo "::notice title=MEROM ASSERTION::clean (no missing or forbidden marker)"
+          else
+            echo "::error title=MEROM ASSERTION::assert-rig.ps1 did not write rig/assertion-errors.txt"
+          fi
+          if [ -f rig/com1_merom.out ]; then
+            echo "::notice title=MEROM MENU::$(grep -a 'SSE42HV-BOOTMENU:' rig/com1_merom.out | tail -6 | tr '\n' ' ' | cut -c1-1900)"
+          fi
+
+      - name: Upload the Merom evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rig-output-merom
           path: rig/
           if-no-files-found: warn
           retention-days: 14

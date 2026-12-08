@@ -561,21 +561,37 @@ Conroe, Kentsfield, Penryn and Wolfdale.  Other Core 2 SKUs in the same
 family/model ranges fall under the same rule but are not individually named or
 tested here.
 
-**What is tested.**  The only CPU model any rig executes is Bochs
-`core2_penryn_t9600` — family 6, model `0x17`, stepping `0xA`, with SSE4.1 and
-without SSE4.2/POPCNT/XSAVE.  The decode and classification of Merom
-(`0x000006F6`), Penryn (`0x00010676`), Nehalem (`0x000106A5`), Prescott
-(`0x00000F43`), Presler (`0x00000F62`) and Northwood (`0x00000F29`), the
-family-`0x10` rejection and the `0x24`/`0x25` boundary are exercised by the
-`CPU_GATE_CORE2`, `CPU_GATE_NETBURST` and `CPU_GATE_BOUNDARIES` KATs on every
-boot (`EmulatorKAT.c`, `hw/docs/project/CPU_COMPATIBILITY.md`).
+**What is tested.**  Two Bochs CPU models run the driver:
 
-**What is expected, not tested.**  Execution on any 65 nm Core 2: the SSE4.1
-emulator is exercised by the KAT vectors on every boot, but no rig guest ever
-raises `#UD` on an SSE4.1 instruction, so the trap → emulate → resume path for
-SSE4.1 on a part that lacks it has not run end to end.  NetBurst support is
-code-reviewed and capability-gated but has never run on any hardware or model.
-Any real silicon is in this category: see [Project status](#8-project-status).
+* **Board-target, `core2_penryn_t9600`**: family 6, model `0x17`, stepping
+  `0xA`, with SSE4.1 and without SSE4.2/POPCNT.  **SSE4.1 executes natively on
+  this model, so these arms do not exercise the SSE4.1 emulator.**  (The Bochs
+  model enables XSAVE even though a real Penryn has none; the driver keeps the
+  guest's real `CR4.OSXSAVE` clear, so the guest's XSAVE instructions still
+  `#UD` and are emulated.)
+* **Emulator-coverage, `core2_duo_merom_t7700`** (`hw/bochs` patch 0006): a
+  65 nm Core 2 model with no SSE4.1, no SSE4.2, no POPCNT and no XSAVE.  The
+  `boot-merom` job runs the same launcher firmware and the shipped image here,
+  so every one of those features comes from the emulator.  Measured
+  2026-12-08: the KAT battery reports its full total with `0 failed`, the guest
+  self-test reports `15 passed, 0 failed`, the guest CPUID overlay is identical
+  to the Penryn run (`ecx=0x84B8639D`), and the `ExitBootServices` exit summary
+  has four more exception exits than Penryn (`r0=11` vs `7`) - the SSE4.1
+  instructions Penryn executed natively.
+
+The decode and classification of Merom (`0x000006F6`), Penryn (`0x00010676`),
+Nehalem (`0x000106A5`), Prescott (`0x00000F43`), Presler (`0x00000F62`) and
+Northwood (`0x00000F29`), the family-`0x10` rejection and the `0x24`/`0x25`
+boundary are exercised by the `CPU_GATE_CORE2`, `CPU_GATE_NETBURST` and
+`CPU_GATE_BOUNDARIES` KATs on every boot (`EmulatorKAT.c`,
+`hw/docs/project/CPU_COMPATIBILITY.md`).
+
+**What is expected, not tested.**  Real 65 nm Core 2 silicon: the Merom model
+now proves the trap -> emulate -> resume path end to end **in Bochs**, but the
+model is a reconstruction (it omits SMX/TXT and is not cycle-accurate) and no
+65 nm part has run this driver.  NetBurst support is code-reviewed and
+capability-gated but has never run on any hardware or model.  Any real
+silicon is in this category: see [Project status](#8-project-status).
 
 **The classic false positives.**  Core 2 Duo T5500/T5600 (Merom) and Core 2 Duo
 P7350 (Penryn) are in the family/model range but usually have VT-x fused off;
@@ -620,13 +636,15 @@ DEBUG/RELEASE driver from a standard EDK II tree.
 
 ## 8. Project status
 
-**Every green result in this repository was measured under Bochs 3.1 with
-`cpu: model=core2_penryn_t9600`; none of the verified rows below is from real
-silicon.**  The one real board has run two bootloader stacks, but not to a
-booted OS (below).
+**Every green result in this repository was measured under Bochs 3.1, with
+`cpu: model=core2_penryn_t9600` for the board-target arms and
+`cpu: model=core2_duo_merom_t7700` for the `boot-merom` coverage arm; none of
+the verified rows below is from real silicon.**  The one real board has run
+two bootloader stacks, but not to a booted OS (below).
 
 CI (`docs/CI.md`) runs three gates on every push: repository invariants, the
-five-profile build, and an emulated OVMF/Bochs boot of the driver.  Those are
+five-profile build, and an emulated OVMF/Bochs boot of the driver on both CPU
+models (`boot`/`bootmenu-*` on Penryn, `boot-merom` on Merom).  Those are
 *emulated* results of the same kind as the table below, not board validation.
 At the time of writing all three gates are green in real runs on the merge
 tip (the run IDs are in [`docs/CI.md`](docs/CI.md)).
@@ -642,11 +660,13 @@ kind, and the board remains unvalidated for all of it.  The `rig` gate could not
 run on `windows-2022` (its 32-bit `GenFfs` built by VS2022 14.44 crashes even
 though the project pins VS2019 14.29), so it moved to `ubuntu-latest`, where
 Bochs builds with `configure && make` and the firmware with EDK II's CLANGPDB
-toolchain.  The rig boot reports `[KAT] === Summary: 174 passed, 0 failed ===`,
-the verbose guest self-test running in VMX non-root (its CPUID.0BH.1
-expectation is now derived from the published vCPU set - one vCPU means shift
-0 - instead of the hard-coded 4 that used to kill the boot), the deferred
-VMLAUNCH, the launcher's `Sse42HvDxe` CPUID vendor leaf and no crash marker.
+toolchain.  The rig boot reports `[KAT] === Summary: 174 passed, 0 failed ===`
+on Penryn and the same total on Merom, where every SSE4.1/SSE4.2/POPCNT/XSAVE
+probe is emulated.  The verbose guest self-test runs in VMX non-root (its
+CPUID.0BH.1 expectation is now derived from the published vCPU set - one vCPU
+means shift 0 - instead of the hard-coded 4 that used to kill the boot), as do
+the deferred VMLAUNCH, the launcher's `Sse42HvDxe` CPUID vendor leaf and the
+no-crash check.
 
 The root-mode busy-wait budgets (AP teardown, S3 park, ICR handshakes) no
 longer assume a 3.2 GHz TSC.  The ticks-per-millisecond figure is calibrated at
@@ -782,9 +802,10 @@ never treated as a compile-time constant (`EmulatorKAT.c`).
   cycle on the board is recorded.
 * **A full Windows 11 25H2 installation.**  The furthest Windows result is the
   25H2 kernel in WinPE reaching its command prompt, on the OVMF rig.
-* **65 nm Core 2 execution** (the SSE4.1 `#UD` path end to end) and **NetBurst**
-  (any execution at all).  Both are implemented and KAT-covered; neither has
-  run as a guest.
+* **65 nm Core 2 silicon.**  The SSE4.1 `#UD` path now runs end to end in
+  Bochs on the reconstructed Merom model (`boot-merom`), but no 65 nm part
+  has run this driver, and the model is not silicon.  **NetBurst** has had no
+  execution at all; it is implemented and KAT-covered only.
 * **The USB boot path with entry-time launch under Bochs.**  It dies inside
   Bochs's SMM/RSM VMX-restore path, not in driver code; the same driver and
   image pass with an ATA boot disk (`hw/docs/out/Sse42Hv_THUNK_NESTED_PM.md`

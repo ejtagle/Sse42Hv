@@ -60,7 +60,7 @@ def build_bochsrc(args) -> str:
         "megs: %d" % args.mem_mb,
         'romimage: file="%s", address=%s' % (args.bios, args.bios_addr),
         'vgaromimage: file="%s"' % args.vgarom,
-        "cpu: count=1, model=core2_penryn_t9600, ips=%d" % args.ips,
+        "cpu: count=1, model=%s, ips=%d" % (args.cpu_model, args.ips),
         "display_library: nogui",
         "vga: extension=vbe",
         "fw_cfg: enabled=0",
@@ -160,6 +160,11 @@ def main(argv=None) -> int:
                              "SSE42HV-BOOTMENU marker by this many seconds")
     parser.add_argument("--mem-mb", type=int, default=1024)
     parser.add_argument("--ips", type=int, default=200000000)
+    parser.add_argument("--cpu-model", default="core2_penryn_t9600",
+                        help="Bochs cpudb model.  The board-target default is "
+                             "core2_penryn_t9600; the Merom arm runs the same "
+                             "image with core2_duo_merom_t7700, which has no "
+                             "SSE4.1/SSE4.2/POPCNT/XSAVE (hw/bochs/README.md).")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--tag", default="probe")
     parser.add_argument("--stop-marker", default=r"SSE42HV-BOOTMENU: (boot returned|no bootable media)")
@@ -222,7 +227,8 @@ def main(argv=None) -> int:
     env.pop("BX_VGA_RGB", None)
     env.pop("BX_VGA_GEOM", None)
 
-    print("=== bochs %s mode=%s image=%s ===" % (args.tag, args.mode, os.path.basename(args.image)))
+    print("=== bochs %s mode=%s model=%s image=%s ===" % (
+        args.tag, args.mode, args.cpu_model, os.path.basename(args.image)))
     print(open(cfg, "r", encoding="ascii").read())
 
     started = time.time()
@@ -323,6 +329,7 @@ def main(argv=None) -> int:
     result = {
         "tag": args.tag,
         "mode": args.mode,
+        "cpu_model": args.cpu_model,
         "usb_hc": args.usb_hc if args.mode == "usb" else None,
         "image": args.image,
         "image_bytes": os.path.getsize(args.image),

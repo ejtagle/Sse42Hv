@@ -8,3 +8,4 @@
 0003-remote-control-vga-keyboard.patch
 0004-fw_cfg-ovmf-s3-system-states.patch
 0005-vmx-vmcs-instrumentation.patch
+0006-core2-duo-merom-t7700-model.patch
