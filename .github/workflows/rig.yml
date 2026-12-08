@@ -1819,27 +1819,44 @@ jobs:
           sha256sum rig/gpt/*.img rig/bootusb/gpt-autotest*/Sse42HvBootMenu.efi
 
       # ------------------------------------------------------------------
-      # Arm 10+11: the boot menu's rescan after a USB backing-file swap.
+      # Arm 10+11: the boot menu's DEEP rescan after a USB backing-file swap.
       #
-      # The menu's R/Esc rescan re-runs OpenVolumes() but does no
-      # ConnectController and no USB re-enumeration, so the documented
-      # guidance is "attach both media at power-on".  The open question was
-      # whether swapping an ALREADY ENUMERATED device's BACKING FILE is
-      # enough - the device stays present, only its contents change.  Patch
-      # 0007 adds the `usbswap` debugger command so a probe can make exactly
-      # that swap with the guest stopped, press r, and read the menu's own
-      # marker stream.
+      # The rescan used to re-run OpenVolumes() only: it re-read the block
+      # device (the volume label followed the new image) but EnhancedFatDxe's
+      # mounted FAT_VOLUME kept the root directory it read at mount, so the
+      # entry list stayed stale - and in the reverse direction the menu even
+      # offered a file the new medium no longer contained.  The menu's R/Esc is
+      # now a deep rescan, in two ordered halves:
       #
-      # The measured answer (2026-12-08, local Windows Bochs and hosted run
-      # 47980022017 on cef8a60, where this job was green): the
-      # rescan re-reads the BLOCK device (the volume label changes to the new
-      # image's) but the firmware's mounted FAT volume still serves the OLD
-      # file list.  A backing-file swap is therefore NOT equivalent to media
-      # attached at power-on, and the "attach both at power-on" guidance is
-      # not pessimistic.  These arms assert that measured behaviour in both
-      # directions; if the firmware ever starts re-reading the FAT volume the
-      # verdict becomes `new-content` and the arm goes red with the evidence
-      # instead of silently changing.
+      #   ConnectAllDrivers()  ConnectController(handle, NULL, NULL, TRUE) on
+      #                        every handle, what BDS does as "connect all".
+      #                        This is the half that can bind a driver to a
+      #                        device the firmware had not enumerated.
+      #   RemountVolumes()     DisconnectController() then ConnectController()
+      #                        on every volume, so EnhancedFatDxe's Stop()
+      #                        frees the cached volume and Start() reads the
+      #                        medium again.  This is the half that fixes
+      #                        same-device-new-contents (the emulated swap).
+      #
+      # Patch 0007 adds the `usbswap` debugger command so a probe can replace a
+      # backing file behind an already-enumerated device with the guest stopped.
+      #
+      # These arms assert the measured behaviour in both directions and name
+      # the mechanism: --expect deep requires the label AND the entry list to
+      # follow the new medium together with the menu's own `rescan connect-all`
+      # line, a `rescan remount ... disconnect=Success connect=Success` line
+      # for the swapped volume, and `rescan done ... refused=0 failed=0`.  A
+      # build that loses the mechanism goes red even if some other layer
+      # happens to refresh the list.  The OLD expectation (`--expect
+      # label-only`) now fails, which is the measured regression proof in the
+      # other direction (see docs/CI.md).
+      #
+      # What these arms do NOT measure: a real DEVICE hot-plug.  `usbswap`
+      # replaces a backing file behind an already-enumerated device - no USB
+      # disconnect/connect happens - so the re-enumeration half runs and is
+      # logged, but a NEW device can only appear if the firmware's USB stack
+      # supports hot-plug, which is unmeasured on the board.  "Attach both
+      # media at power-on" remains the reliable path.
       # ------------------------------------------------------------------
       - name: Build the two USB backing-file images (same geometry, different file set)
         run: |
@@ -1864,30 +1881,34 @@ jobs:
             --layout rig/swap/stick-payload.json --expect-extra shellx64.efi > /dev/null
           sha256sum rig/swap/*.img
 
-      - name: Arm 10+11 - rescan after a USB backing-file swap (both directions)
+      - name: Arm 10+11 - deep rescan (connect-all + FAT remount) after a USB backing-file swap
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs
-          # Direction 1: empty stick -> installer stick.  If the rescan saw the
-          # new file system, entry 1 (\shellx64.efi) would appear.
+          # Direction 1: empty stick -> installer stick.  The deep rescan must
+          # follow the new medium: entry 1 (\shellx64.efi) appears, the menu's
+          # connect-all + remount evidence is clean, and Enter then boots that
+          # entry THROUGH the volume the rescan just tore down and re-mounted -
+          # the boot-volume case, proven by the payload's own COM1 marker.
           python3 hw/bochs/probe_usbswap.py \
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --image-a rig/swap/stick-empty.img --label-a SSE42HV \
             --image-b rig/swap/stick-payload.img --label-b INSTALL \
-            --new-entry '\shellx64.efi' --expect label-only \
+            --new-entry '\shellx64.efi' --expect deep --boot-entry \
             --out-dir rig/swap --tag swap-forward --seconds 300 --boot-deadline 200
-          # Direction 2: installer stick -> empty stick.  If the rescan saw the
-          # new file system, the old \shellx64.efi entry would disappear; the
-          # measured result is that it stays, now labelled with the new volume.
+          # Direction 2: installer stick -> empty stick.  This is the stale
+          # entry bug: \shellx64.efi was listed before and must NOT be listed
+          # after the deep rescan.  The old label-only behaviour kept serving
+          # it, labelled with the new volume.
           python3 hw/bochs/probe_usbswap.py \
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --image-a rig/swap/stick-payload.img --label-a INSTALL \
             --image-b rig/swap/stick-empty.img --label-b SSE42HV \
-            --old-entry '\shellx64.efi' --expect label-only \
+            --old-entry '\shellx64.efi' --expect deep \
             --out-dir rig/swap --tag swap-reverse --seconds 300 --boot-deadline 200
 
       - name: Arm 1+2 - a GPT disk with an ESP boots with no stick (ATA and USB)

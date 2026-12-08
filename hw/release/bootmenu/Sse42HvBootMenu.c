@@ -260,6 +260,12 @@ PaintStatusRow (
 
 STATIC
 VOID
+EnumerateEntries (
+  VOID
+  );
+
+STATIC
+VOID
 ShowSplash (
   VOID
   );
@@ -881,6 +887,521 @@ CloseVolumes (
 
   mVolumeCount = 0;
 }
+
+//
+// A deep rescan is ONE bounded pass: at most this many handles are examined
+// and at most this many volumes are re-mounted.  The operator pressed a key;
+// a firmware whose driver keeps producing handles must not turn that into a
+// hang, and this menu is a volume browser, not a device manager - one pass is
+// the contract, not a loop until the handle database stops growing.
+//
+#define MENU_RESCAN_MAX_HANDLES  512
+
+/**
+  The first half of a deep rescan: let driver binding run again on every
+  handle, which is exactly what BDS does as "connect all".
+
+  This is the ONLY half that can discover a NEW device.  A device that was
+  attached after the firmware's last enumeration (a stick plugged into a port
+  the firmware never bound) only becomes visible if a driver binding binds it,
+  and that is what this call asks every driver to do.  It cannot help with a
+  device that is already bound and whose CONTENTS changed: for that the FAT
+  volume has to be torn down, which the second half does.
+
+  Status handling, because "nothing to do" and "failed" are different answers:
+
+    * EFI_SUCCESS          a driver bound (or re-bound) this handle;
+    * EFI_ALREADY_STARTED  a driver is already managing it - normal, the
+                           common answer for every handle that was already
+                           driven at boot;
+    * EFI_NOT_FOUND        no driver claims this handle - normal, e.g. the
+                           console or a protocol-only handle;
+    * anything else        reported (first one named) and counted, never
+                           swallowed.  The rescan continues: one bad handle
+                           must not stop the other volumes from being
+                           re-mounted.
+**/
+STATIC
+VOID
+ConnectAllDrivers (
+  VOID
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+  UINTN       Limit;
+  UINTN       Index;
+  UINTN       Bound;
+  UINTN       Already;
+  UINTN       NoDriver;
+  UINTN       Failed;
+  UINTN       FirstFailedHandle;
+  EFI_STATUS  FirstFailedStatus;
+
+  Handles           = NULL;
+  Count             = 0;
+  Bound             = 0;
+  Already           = 0;
+  NoDriver          = 0;
+  Failed            = 0;
+  FirstFailedHandle = 0;
+  FirstFailedStatus = EFI_SUCCESS;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (AllHandles, NULL, NULL, &Count, &Handles))) {
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan connect-all unavailable - the handle database could not be listed"
+      );
+    return;
+  }
+
+  Limit = (Count < MENU_RESCAN_MAX_HANDLES) ? Count : MENU_RESCAN_MAX_HANDLES;
+
+  for (Index = 0; Index < Limit; Index++) {
+    EFI_STATUS  Status;
+
+    Status = gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+    if (!EFI_ERROR (Status)) {
+      Bound++;
+    } else if (Status == EFI_ALREADY_STARTED) {
+      Already++;
+    } else if (Status == EFI_NOT_FOUND) {
+      NoDriver++;
+    } else {
+      if (Failed == 0) {
+        FirstFailedHandle = Index;
+        FirstFailedStatus = Status;
+      }
+
+      Failed++;
+    }
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: rescan connect-all handles=%d bound=%d already=%d nodriver=%d failed=%d",
+    (UINT32)Limit,
+    (UINT32)Bound,
+    (UINT32)Already,
+    (UINT32)NoDriver,
+    (UINT32)Failed
+    );
+
+  if (Failed != 0) {
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan connect-all first failure handle=%d status=%r",
+      (UINT32)FirstFailedHandle,
+      FirstFailedStatus
+      );
+  }
+
+  if (Count > Limit) {
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan connect-all stopped at the %d-handle bound (the firmware listed %d)",
+      (UINT32)Limit,
+      (UINT32)Count
+      );
+  }
+
+  FreePool (Handles);
+}
+
+/**
+  The second half of a deep rescan: tear down and re-create the file system on
+  every volume, so the FAT driver reads the medium again.
+
+  EnhancedFatDxe caches everything it read when it mounted a volume - the BPB,
+  the root directory entries and the cluster chains - and `OpenVolume()` hands
+  the same cached volume back for as long as the driver stays bound.  That is
+  why re-running `OpenVolumes()` alone re-read the BLOCK device (the label in
+  `VolumeInfo()` follows a backing-file swap) but kept serving the OLD root
+  directory.  `DisconnectController()` calls the driver's `Stop()`, which frees
+  the cached volume; `ConnectController()` then calls `Start()`, which allocates
+  a new one and reads the medium from scratch.
+
+  Failure cases are explicit:
+
+    * EFI_ACCESS_DENIED from DisconnectController: the driver refused to stop
+      because a file is still open on that volume.  The volume is left exactly
+      as it was, counted as `refused` and named in the log; the rescan still
+      finishes the other volumes.  This menu opens files only in FileExists(),
+      IsSelf(), LoadSelfIdentity() and the installer, and every one of them
+      closes before returning (`EnumerateEntries()` has already called
+      `CloseVolumes()` when the key is read), so the shipped path must never
+      take this branch - and the probe asserts `refused=0` on every run.
+    * DisconnectController returning EFI_NOT_FOUND: nothing was managing the
+      handle.  Not an error: ConnectController is still asked to bind a driver,
+      which is the point of the pass.
+    * any other DisconnectController error, or a ConnectController that does not
+      bring the volume back: counted as `failed` and logged with both statuses.
+      The volume drops out of the list rather than being reported as fresh.
+
+  The boot volume is NOT exempt.  The menu itself is already loaded in memory,
+  so tearing its volume down cannot remove it; what can break is a later
+  `LoadImage()` from that volume, which the swap arm proves by booting an entry
+  from the volume it just re-mounted.  If the boot volume's driver refuses to
+  stop, the refusal is logged and the menu keeps working from the old mount.
+**/
+STATIC
+VOID
+RemountVolumes (
+  VOID
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+  UINTN       Limit;
+  UINTN       Index;
+  UINTN       Remounted;
+  UINTN       Refused;
+  UINTN       Failed;
+
+  Handles   = NULL;
+  Count     = 0;
+  Remounted = 0;
+  Refused   = 0;
+  Failed    = 0;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiSimpleFileSystemProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    LogLine ("SSE42HV-BOOTMENU: rescan remount skipped - no file system handles");
+    return;
+  }
+
+  Limit = (Count < MENU_RESCAN_MAX_HANDLES) ? Count : MENU_RESCAN_MAX_HANDLES;
+
+  for (Index = 0; Index < Limit; Index++) {
+    EFI_STATUS  DisconnectStatus;
+    EFI_STATUS  ConnectStatus;
+    CHAR16      Label[24];
+    UINT64      Bytes;
+
+    //
+    // The label is read BEFORE the driver is stopped, from the block device
+    // directly, so the log names the volume and shows what the medium says now
+    // even when the file system about to be re-read is still the cached one.
+    //
+    VolumeInfo (Handles[Index], Index, Label, &Bytes);
+
+    DisconnectStatus = gBS->DisconnectController (Handles[Index], NULL, NULL);
+    if (DisconnectStatus == EFI_ACCESS_DENIED) {
+      Refused++;
+      LogLine (
+        "SSE42HV-BOOTMENU: rescan remount %d label=%s refused - a file handle is still open (disconnect=%r); volume left as it was",
+        (UINT32)Index,
+        Label,
+        DisconnectStatus
+        );
+      continue;
+    }
+
+    if (EFI_ERROR (DisconnectStatus) && (DisconnectStatus != EFI_NOT_FOUND)) {
+      Failed++;
+      LogLine (
+        "SSE42HV-BOOTMENU: rescan remount %d label=%s failed - disconnect=%r",
+        (UINT32)Index,
+        Label,
+        DisconnectStatus
+        );
+      continue;
+    }
+
+    ConnectStatus = gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+    if (EFI_ERROR (ConnectStatus)) {
+      Failed++;
+      LogLine (
+        "SSE42HV-BOOTMENU: rescan remount %d label=%s failed - disconnect=%r connect=%r; the volume did not come back",
+        (UINT32)Index,
+        Label,
+        DisconnectStatus,
+        ConnectStatus
+        );
+      continue;
+    }
+
+    Remounted++;
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan remount %d label=%s disconnect=%r connect=%r",
+      (UINT32)Index,
+      Label,
+      DisconnectStatus,
+      ConnectStatus
+      );
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: rescan done volumes=%d remounted=%d refused=%d failed=%d",
+    (UINT32)Limit,
+    (UINT32)Remounted,
+    (UINT32)Refused,
+    (UINT32)Failed
+    );
+
+  FreePool (Handles);
+}
+
+/**
+  The device/file-system half of a deep rescan, shared by the menu's R/Esc
+  handler and the installer screen's R.
+
+  Order matters and is deliberate: connect-all FIRST, because it is what can
+  create new block/partition/file-system handles; remount SECOND, so every
+  volume that exists after enumeration - the new ones included - is torn down
+  and re-read.  Doing it the other way round would re-mount the volumes that
+  were already known and then discover new devices with their file systems
+  still mounted from the driver's start, i.e. with a cache nobody invalidated.
+**/
+STATIC
+VOID
+RescanDevicesAndVolumes (
+  VOID
+  )
+{
+  ConnectAllDrivers ();
+  RemountVolumes ();
+}
+
+/**
+  R/Esc on the menu: re-enumerate devices, re-mount the volumes and rebuild the
+  entry list.  `EnumerateEntries()` opens each volume, walks the candidate
+  table, and closes every volume before it returns, so the next rescan starts
+  with no file handle of this application's own open.
+**/
+STATIC
+VOID
+DeepRescan (
+  VOID
+  )
+{
+  LogLine ("SSE42HV-BOOTMENU: deep rescan begin - connect all, then remount the volumes");
+  RescanDevicesAndVolumes ();
+  EnumerateEntries ();
+}
+
+#if defined(SSE42HV_BOOTMENU_RESCAN_PROOF)
+/**
+  Test-only proof of the deep rescan's open-handle case.  Never part of a
+  shipped image: the macro is only set by a build that asks for it.
+
+  The rescan tears a volume down with `DisconnectController()`, so a file handle
+  this application forgot to close would be torn down under it.  The two
+  firmware behaviours are both real:
+
+    * a FAT driver whose `Stop()` refuses while a file is open answers
+      `EFI_ACCESS_DENIED`; the rescan must leave that volume alone and say so;
+    * the DUET build this menu ships on (edk2-stable201808 EnhancedFatDxe)
+      answers `EFI_SUCCESS` and abandons the volume: `FatAbandonVolume()` marks
+      every open file `EFI_MEDIA_CHANGED`, so the still-open handle's next
+      `Read()` fails instead of silently using the old cache.
+
+  Both are measured here on the volume this menu was booted from:
+
+    1. open the menu's own file and keep it open;
+    2. disconnect the volume and record the answer; if the driver agreed,
+       prove the leaked handle is dead by reading through it;
+    3. close every handle;
+    4. disconnect + connect again - must succeed - and re-open the file through
+       the fresh mount, which must read the bytes back.
+
+  The point is not the marker: it is that step 4 can only pass when the menu
+  holds no file handle of its own at rescan time, which is what the shipped
+  path guarantees (EnumerateEntries() closes every volume before the key loop;
+  the installer closes every file before returning to its screen).
+**/
+STATIC
+VOID
+RescanProof (
+  VOID
+  )
+{
+  EFI_HANDLE                       *Handles;
+  UINTN                            Count;
+  UINTN                            Index;
+  EFI_HANDLE                       Volume;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_FILE_PROTOCOL                *File;
+  EFI_STATUS                       Status;
+  EFI_STATUS                       DisconnectStatus;
+  EFI_STATUS                       ConnectStatus;
+  CHAR16                           *Text;
+  UINTN                            ReadSize;
+  UINT8                            Head[512];
+  BOOLEAN                          Passed;
+
+  Handles          = NULL;
+  Count            = 0;
+  Volume           = NULL;
+  SimpleFs         = NULL;
+  Root             = NULL;
+  File             = NULL;
+  Text             = NULL;
+  Passed           = FALSE;
+  DisconnectStatus = EFI_SUCCESS;
+  ConnectStatus    = EFI_SUCCESS;
+
+  LogLine ("SSE42HV-BOOTMENU: rescan-proof begin");
+
+  if ((mSelfImage == NULL) || (mSelfImage->DeviceHandle == NULL) || (mSelfImage->FilePath == NULL)) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - no loaded-image volume or path");
+    goto Done;
+  }
+
+  Text = ConvertDevicePathToText (mSelfImage->FilePath, FALSE, FALSE);
+  if (Text == NULL) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - the loaded-image path did not convert");
+    goto Done;
+  }
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiSimpleFileSystemProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - no file system handles");
+    goto Done;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    if (Handles[Index] == mSelfImage->DeviceHandle) {
+      Volume = Handles[Index];
+      break;
+    }
+  }
+
+  FreePool (Handles);
+  Handles = NULL;
+
+  if (Volume == NULL) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - the boot volume is not in the handle database");
+    goto Done;
+  }
+
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - cannot open the boot volume");
+    goto Done;
+  }
+
+  Status = Root->Open (Root, &File, Text, EFI_FILE_MODE_READ, 0);
+  LogLine ("SSE42HV-BOOTMENU: rescan-proof open=%r file=%s", Status, Text);
+  if (EFI_ERROR (Status) || (File == NULL)) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - cannot open the menu's own file");
+    goto Done;
+  }
+
+  //
+  // 1. Ask the volume to stop with the file still open.  Record the answer.
+  //
+  DisconnectStatus = gBS->DisconnectController (Volume, NULL, NULL);
+  LogLine ("SSE42HV-BOOTMENU: rescan-proof with-open-handle disconnect=%r", DisconnectStatus);
+
+  if (DisconnectStatus == EFI_ACCESS_DENIED) {
+    //
+    // This firmware refuses to stop a volume in use - the clean answer.  The
+    // next disconnect, once every handle below is closed, must be accepted.
+    //
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof refused-with-open-handle - the driver saw the open file");
+  } else if (!EFI_ERROR (DisconnectStatus)) {
+    //
+    // This firmware tore the volume down anyway.  Prove the leaked handle is
+    // dead: a read through it must now fail (EnhancedFatDxe marks every open
+    // file EFI_MEDIA_CHANGED in FatAbandonVolume()).
+    //
+    ReadSize = sizeof (Head);
+    Status   = File->Read (File, &ReadSize, Head);
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan-proof leaked-read=%r (the open handle was invalidated by the remount)",
+      Status
+      );
+    if (!EFI_ERROR (Status)) {
+      LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - an open handle survived the remount");
+      goto Done;
+    }
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - unexpected disconnect status");
+    goto Done;
+  }
+
+  //
+  // 2. Close every handle this proof holds, then ask again.  Now no handle of
+  //    ours can pin the volume: a still-mounted volume answers EFI_SUCCESS, the
+  //    already-abandoned case has nothing left to stop (EFI_NOT_FOUND) - both
+  //    mean the same thing here - and ConnectController must bring it back.
+  //
+  if (File != NULL) {
+    File->Close (File);
+    File = NULL;
+  }
+
+  if (Root != NULL) {
+    Root->Close (Root);
+    Root = NULL;
+  }
+
+  DisconnectStatus = gBS->DisconnectController (Volume, NULL, NULL);
+  ConnectStatus    = gBS->ConnectController (Volume, NULL, NULL, TRUE);
+  LogLine (
+    "SSE42HV-BOOTMENU: rescan-proof closed disconnect=%r connect=%r",
+    DisconnectStatus,
+    ConnectStatus
+    );
+
+  SimpleFs = NULL;
+  if (((DisconnectStatus != EFI_SUCCESS) && (DisconnectStatus != EFI_NOT_FOUND)) ||
+      EFI_ERROR (ConnectStatus) ||
+      EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - the closed volume did not come back");
+    goto Done;
+  }
+
+  Status = Root->Open (Root, &File, Text, EFI_FILE_MODE_READ, 0);
+  if (!EFI_ERROR (Status) && (File != NULL)) {
+    ReadSize = sizeof (Head);
+    Status   = File->Read (File, &ReadSize, Head);
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof reopened read=%r bytes=%d", Status, (UINT32)ReadSize);
+    Passed = !EFI_ERROR (Status) && (ReadSize != 0);
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof reopened read=open %r", Status);
+  }
+
+Done:
+  if (File != NULL) {
+    File->Close (File);
+  }
+
+  if (Root != NULL) {
+    Root->Close (Root);
+  }
+
+  if (Text != NULL) {
+    FreePool (Text);
+  }
+
+  if (Passed) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof PASS");
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED");
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: rescan-proof done");
+  CpuDeadLoop ();
+}
+#endif
 
 /**
   Is this candidate this very application?  Booting ourselves from the menu
@@ -3528,6 +4049,14 @@ ShowInstall (
 
     if ((Key.UnicodeChar == L'r') || (Key.UnicodeChar == L'R')) {
       LogLine ("SSE42HV-INSTALL: rescan");
+      //
+      // The same deep rescan the menu's R does, because this screen's scan also
+      // reads file systems through EnhancedFatDxe: a backing-file swap made
+      // while this screen is up would otherwise be analysed against the cached
+      // root directory.  Every file the scan opens is closed before it returns,
+      // so the volumes are idle here.
+      //
+      RescanDevicesAndVolumes ();
       InstallScan (mInstallDisks, INSTALL_MAX_DISKS, &mInstallCount);
       if (mInstallSelected >= mInstallCount) {
         mInstallSelected = 0;
@@ -3942,7 +4471,7 @@ RunMenu (
 
     if ((Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar == L'r') || (Key.UnicodeChar == L'R')) {
       LogLine ("SSE42HV-BOOTMENU: rescan requested");
-      EnumerateEntries ();
+      DeepRescan ();
       LogLine ("SSE42HV-BOOTMENU: entries=%d after rescan", (UINT32)mEntryCount);
       Repaint = TRUE;
       continue;
@@ -4103,6 +4632,15 @@ UefiMain (
 
   EnumerateEntries ();
   LogLine ("SSE42HV-BOOTMENU: entries=%d", (UINT32)mEntryCount);
+
+#if defined(SSE42HV_BOOTMENU_RESCAN_PROOF)
+  //
+  // Test-only build: measure the open-handle case of the deep rescan on this
+  // firmware and halt.  Never part of a shipped image (the macro is only set
+  // by the build that asks for it).
+  //
+  RescanProof ();
+#endif
 
   //
   // 3. Menu.  Never returns.

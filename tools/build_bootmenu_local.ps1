@@ -35,6 +35,19 @@ New-Item -ItemType Directory -Force -Path $menuDst | Out-Null
 Get-ChildItem $menuSrc -File -Recurse | Where-Object { $_.Extension -in ".c", ".h", ".inf", ".dsc" } |
     ForEach-Object { Copy-Item $_.FullName $menuDst -Force }
 
+#
+# The installer (scan / install / verify / repair) lives in hw/install: its C
+# sources are compiled into this application, and the two generated headers
+# carry the exact stage-1 and ESP boot-sector bytes it writes.  .github/scripts/
+# build-bootmenu.ps1 stages the same tree; without it the INF lists
+# Sse42HvInstall.c and EDK II fails with "File/directory not found in
+# workspace" - which is what happened to this helper until 2026-12-08.
+#
+$installSrc = Join-Path (Join-Path $RepoRoot "hw") "install"
+if (-not (Test-Path $installSrc)) { throw "missing installer source tree: $installSrc" }
+Get-ChildItem $installSrc -File -Recurse -Include *.c, *.h |
+    ForEach-Object { Copy-Item $_.FullName $menuDst -Force }
+
 foreach ($shared in @("Sse42HvGfxProtocol.h", "Sse42HvGfxDraw.c", "Sse42HvGfxDraw.h",
                       "Sse42HvGfxVideo.c", "Sse42HvGfxVideo.h",
                       "Sse42HvGfxFont.h", "Sse42HvVersion.h")) {
