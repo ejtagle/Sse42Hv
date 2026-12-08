@@ -609,6 +609,10 @@ naturally aligned C struct; it must be read as packed bytes or with explicit off
 #define STATUS_INPUT			0x0100
 #define STATUS_TYPENUM			0x0200
 #define STATUS_TYPEHEX			0x0400
+#define STATUS_DIGIT2			0x0000
+#define STATUS_DIGIT3			0x0800
+#define STATUS_DIGIT4			0x1000
+#define STATUS_DIGIT5			0x1800
 #define STATUS_DIGIT_MASK		0x1800
 #define STATUS_HIDDEN			0x8000
 ```
@@ -639,6 +643,8 @@ settle the former.
 ```c
 uint16_t sysbiosCMOSRead(uint8_t index, uint16_t mask)
 {
+	uint16_t val;
+
 	if (mask & 0xFF00)
 	{
 		val   = (cmosTable[index] << 8) | (cmosTable[index + 1]);
