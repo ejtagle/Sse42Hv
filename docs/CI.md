@@ -359,7 +359,7 @@ remains the COM1/COM2 text.
    files; the nine patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
-   result must touch exactly twenty-eight existing files and add three, as `hw/bochs/README.md` section 2 documents (thirty-one files, 2702/7).
+   result must touch exactly twenty-eight existing files and add three, as `hw/bochs/README.md` section 2 documents (thirty-one files, 2712/7).
 2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the seven patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,
@@ -729,6 +729,13 @@ the `romimage` Bochs already loaded.
 **The arm.**  `boot-spi` (required, no `continue-on-error`) boots the shipped
 SeaBIOS image (`bios.bin-1.16.0`, the ROM the GPT/ESP arms load) as the
 romimage and a CI-only floppy whose boot sector runs `hw/bochs/spi_probe.asm`.
+The controller is enabled with `BX_ICH7_SPI=1` (patch 0009 is compiled
+unconditionally but instantiated only when asked).  That opt-in is not
+cosmetic: the first attempt made it present on every 440FX machine, and the
+extra PCI function shifted the timing of this workflow's GPT/ESP USB rescan
+arm enough that its first `usbswap` met an OHCI bulk transfer in flight
+(`rig` run 48162532358, `swap-forward` step).  Every arm other than
+`boot-spi` now runs the machine it ran before.
 The payload reads the whole flash through `RCBA + 0x3020`, relocates RCBA,
 attempts a PAGE PROGRAM cycle and an out-of-range read (both must end in
 `FCERR`), and leaves the dump at `0x50000`; `hw/bochs/spi_probe.py` captures it

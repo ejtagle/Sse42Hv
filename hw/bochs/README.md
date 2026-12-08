@@ -78,7 +78,7 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-31 files changed, 2702 insertions(+), 7 deletions(-)
+31 files changed, 2712 insertions(+), 7 deletions(-)
 ```
 
 That is 28 existing files plus 3 new ones.  The first five patches account for
@@ -90,7 +90,7 @@ them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
 already in the table above); patch 0008 (the framebuffer capture) adds the
 remaining 3 files and 144 insertions, plus another 113 lines in
 `iodev/keyboard.cc`; patch 0009 (the ICH7 SPI flash controller) adds 4 files
-and 572 insertions, all in existing files.
+and 582 insertions, all in existing files.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -107,7 +107,7 @@ and 572 insertions, all in existing files.
 | `gui/siminterface.cc` | +6/-2 | `debug_puts()` writes to the pipe when remote mode is on |
 | `gui/siminterface.h` | +4 | `bx_s3_wake_vector` global |
 | `iodev/keyboard.h` | +1 | `bx_keyb_c::remote_tick()` |
-| `iodev/pci2isa.cc` | +489 | the ICH7-style LPC bridge at 0:1f.0 and its legacy SPI flash controller: RCBA, SPIS/SPIC/SPIA/SPID, the read-only cycle engine and the write-opcode refusal |
+| `iodev/pci2isa.cc` | +499 | the ICH7-style LPC bridge at 0:1f.0 and its legacy SPI flash controller: RCBA, SPIS/SPIC/SPIA/SPID, the read-only cycle engine and the write-opcode refusal |
 | `iodev/pci2isa.h` | +59 | the `bx_ich7_spi_c` class |
 | `memory/memory-bochs.h` | +8 | `bx_mem_c::get_bios_rom_image()` |
 | `memory/misc_mem.cc` | +16 | records the `romimage` size and returns the pointer into the ROM backing store |
@@ -118,7 +118,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all nine patches is the 2702/7 above.
+ for all nine patches is the 2712/7 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -143,7 +143,7 @@ existing USB files, plus hunks in `bx_debug/dbg_main.cc`, `bx_debug/debug.h` and
 why ten edited files add seven names.  The full-series numbers above are the
 ones the committed `series` produces from the pinned baseline.
 
-Patch 0009, the ICH7 SPI flash controller, adds **4 files and 572 insertions**,
+Patch 0009, the ICH7 SPI flash controller, adds **4 files and 582 insertions**,
 all in existing files: the PCI-to-ISA module (where the PIIX3 lives) gains the
 ICH7 LPC bridge and its SPI engine, and the memory module gains a getter for
 the loaded `romimage`.  It is independent of patches 0001-0008 - none of them
@@ -518,7 +518,7 @@ with that image (the CI arm below does exactly that).
 | `RCBA` | PCI config offset `0xF0`, 32-bit; bits 31:14 are the base, bits 13:0 read 0; reset `0xFED1C000` |
 | RCBA window | 16 KiB; only `+0x3020..+0x308F` is implemented, everything else in the window reads 0 and ignores writes (documented stub) |
 | `SPIBAR` | `(RCBA & 0xFFFFC000) + 0x3020` |
-| presence | created only when `pci: chipset=i440fx`; a 440BX machine keeps its PIIX4 and does not get one |
+| presence | compiled unconditionally; instantiated only when `BX_ICH7_SPI=1` **and** `pci: chipset=i440fx`; a 440BX machine never gets one |
 
 **Register map** (offsets relative to SPIBAR = RCBA + 0x3020):
 
@@ -605,21 +605,29 @@ dereferences a null pointer.  `RCBA` itself is relocatable (the config write
 unregisters the old window and registers the new one); a base below 1 MiB is
 refused rather than allowed to shadow guest RAM.
 
-**Enabled unconditionally, present only on 440FX.**  No `BX_SUPPORT_*` switch
-is added.  A configure switch would create a way for a rig to silently lose the
-device and turn a real SPI failure into "device not present" - the exact
-false-negative this arm is meant to remove - and it would have to be mirrored
-in `config.h`, the `configure` line and the section 5.2 feature table.  The
-device is a few hundred lines with no external dependency, it is compiled
-unconditionally, and it is created only when the bochsrc selects
-`chipset=i440fx`.  The section 5.2 feature table is therefore unchanged, and a
-440BX machine is bit-for-bit the machine it was.
+**Compiled unconditionally; instantiated only when asked.**  No
+`BX_SUPPORT_*` switch is added.  A configure switch would create a way for a
+rig to silently lose the device and turn a real SPI failure into "device not
+present" - the exact false-negative this arm is meant to remove - and it would
+have to be mirrored in `config.h`, the `configure` line and the section 5.2
+feature table.  The device is a few hundred lines with no external dependency
+and is always compiled in.  Presence is a **runtime opt-in**:
+`BX_ICH7_SPI=1` (the same style as `BX_LOADFILE`), and only on
+`chipset=i440fx`.  The first attempt instantiated it on every 440FX machine;
+that extra PCI function shifted the timing of the boot-menu GPT/ESP USB rescan
+arm enough that its first `usbswap` met an OHCI bulk transfer in flight and the
+gating job went red (`rig` run 48162532358).  A harness feature must not change
+the arms it is not part of, so presence is opt-in; the `boot-spi` arm is the
+only arm that sets the variable.  The section 5.2 feature table is therefore
+unchanged, a 440BX machine never gets the device, and every existing arm runs
+the machine it ran before.
 
 **The CI arm: the dump must equal the romimage, byte for byte.**
 `rig.yml`'s `boot-spi` job boots the **shipped SeaBIOS image**
 (`bios.bin-1.16.0`, the same ROM the GPT/ESP arms load) with the SPI device
-present, from a CI-only floppy whose boot sector runs `hw/bochs/spi_probe.asm`.
-The payload performs the same register dance as the firmware's rung 1:
+present (`BX_ICH7_SPI=1`), from a CI-only floppy whose boot sector runs
+`hw/bochs/spi_probe.asm`.  The payload performs the same register dance as the
+firmware's rung 1:
 
 1. read `RCBA` from PCI `0:1f.0` config `0xF0`;
 2. program `OPMENU`/`OPTYPE` (index 2 = `0x03`), clear `SPIS`;
@@ -770,7 +778,7 @@ differ from the tree that was built. Always pass
 All nine patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 31 files (28 modified + 3 added) and the same 2702/7 as
+result is the same 31 files (28 modified + 3 added) and the same 2712/7 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
 the same twenty-eight files result on both platforms. (A *zip

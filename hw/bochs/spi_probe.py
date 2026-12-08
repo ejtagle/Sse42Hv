@@ -14,7 +14,8 @@ What the arm does
    ``spi_probe.asm``) and puts them in a 1.44 MiB floppy image.
 2. Boots the same shipped ROM image the other rig arms use (SeaBIOS
    ``bios.bin-1.16.0``) as ``romimage``, with the emulated ICH7 SPI controller
-   enabled on the 440FX machine.
+   enabled on the 440FX machine (``BX_ICH7_SPI=1``; the controller is opt-in
+   so every other arm runs the machine it ran before).
 3. The payload reads the whole flash through ``RCBA + 0x3020``, exercises the
    read-only guarantee (a PAGE PROGRAM cycle and an out-of-range read must both
    end in FCERR) and relocates RCBA; it leaves the dump at 0x50000.
@@ -174,6 +175,9 @@ def main():
           % (payload.stat().st_size, DUMP_ADDR, MEMDUMP_DELAY_TICKS))
 
     env = os.environ.copy()
+    # Patch 0009's controller is opt-in (see hw/bochs/README.md): without this
+    # the 440FX machine is byte-identical to the one every other arm runs.
+    env["BX_ICH7_SPI"] = "1"
     env["BX_MEMDUMP"] = "0x%x,%d,%s,%d" % (DUMP_ADDR, rom_size, dump, MEMDUMP_DELAY_TICKS)
     stdout = open(out_dir / "bochs.stdout.txt", "wb")
     stderr = open(out_dir / "bochs.stderr.txt", "wb")

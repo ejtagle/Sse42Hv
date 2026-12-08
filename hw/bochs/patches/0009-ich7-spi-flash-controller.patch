@@ -6,12 +6,14 @@
 # rung-1 BIOS-ROM read path can be executed in emulation.  Read-only by
 # design: only the READ opcode (0x03) is executed; every program/erase opcode
 # ends in FCERR and never reaches the backing store, which is the romimage
-# Bochs already loaded.  See hw/bochs/README.md section 3.9 for the register
-# map, the opcode matrix, the no-RCBA/no-image behaviour and the CI arm that
-# proves the readback byte-for-byte.
+# Bochs already loaded.  The device is compiled unconditionally and
+# instantiated only when the harness sets BX_ICH7_SPI=1 on a 440FX machine
+# (see hw/bochs/README.md section 3.9 for the register map, the opcode matrix,
+# the no-RCBA/no-image behaviour and the CI arm that proves the readback
+# byte-for-byte).
 #
 diff --git a/bochs/iodev/pci2isa.cc b/bochs/iodev/pci2isa.cc
-index 1269d89..a3c8c8e 100644
+index 1269d89..9ea49e9 100644
 --- a/bochs/iodev/pci2isa.cc
 +++ b/bochs/iodev/pci2isa.cc
 @@ -41,6 +41,7 @@
@@ -31,23 +33,33 @@ index 1269d89..a3c8c8e 100644
      delete thePci2IsaBridge;
    } else if (mode == PLUGIN_PROBE) {
      return (int)PLUGTYPE_CORE;
-@@ -117,6 +120,15 @@ void bx_piix3_c::init(void)
+@@ -117,6 +120,25 @@ void bx_piix3_c::init(void)
    // register device for the 'info device' command (calls debug_dump())
    bx_dbg_register_debug_info("pci2isa", this);
  #endif
 +
-+  // 440FX has no ICH7 southbridge; the harness adds the LPC/SPI slice the
++  // 440FX has no ICH7 southbridge; the harness can add the LPC/SPI slice the
 +  // BIOS-ROM read path needs as a separate device at 0:1f.0.  The 440BX map
-+  // keeps its own PIIX4 and does not get one (a second ISA bridge there would
-+  // be a different machine, not a harness addition).
-+  if ((BX_P2I_THIS s.chipset == BX_PCI_CHIPSET_I440FX) && (theIch7Spi == NULL)) {
++  // keeps its own PIIX4 and never gets one (a second ISA bridge there would be
++  // a different machine, not a harness addition).
++  //
++  // Presence is opt-in: BX_ICH7_SPI=1 instantiates it on a 440FX machine.
++  // Always-present was measured to perturb the timing-sensitive GPT/ESP USB
++  // rescan arm (its first usbswap hit an OHCI bulk transfer in flight and the
++  // gating job went red, rig run 48162532358); a harness feature must not
++  // change the arms it is not part of.  The code itself is compiled
++  // unconditionally - there is no configure switch and no config.h row - so
++  // the opt-in is a runtime variable, in the same style as BX_LOADFILE.
++  const char *ich7_spi_env = getenv("BX_ICH7_SPI");
++  if ((BX_P2I_THIS s.chipset == BX_PCI_CHIPSET_I440FX) && (theIch7Spi == NULL) &&
++      (ich7_spi_env != NULL) && (ich7_spi_env[0] == '1')) {
 +    theIch7Spi = new bx_ich7_spi_c();
 +    theIch7Spi->init();
 +  }
  }
  
  void bx_piix3_c::reset(unsigned type)
-@@ -168,6 +180,12 @@ void bx_piix3_c::reset(unsigned type)
+@@ -168,6 +190,12 @@ void bx_piix3_c::reset(unsigned type)
    BX_P2I_THIS s.pci_reset = 0x00;
    BX_P2I_THIS s.apms = 0x00;
    BX_P2I_THIS s.apmc = 0x00;
@@ -60,7 +72,7 @@ index 1269d89..a3c8c8e 100644
  }
  
  void bx_piix3_c::register_state(void)
-@@ -524,4 +542,475 @@ void bx_piix3_c::debug_dump(int argc, char **argv)
+@@ -524,4 +552,475 @@ void bx_piix3_c::debug_dump(int argc, char **argv)
  }
  #endif
  
