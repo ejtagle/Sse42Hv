@@ -371,6 +371,24 @@ STATIC UINTN  mKatPass = 0;
 STATIC UINTN  mKatFail = 0;
 
 //
+// v60 (first real-hardware boot): the FIRST failing check.  The target board
+// has no serial port, so the "[KAT] FAIL <name>" lines are invisible there;
+// the driver copies this name into its refusal record and the boot menu puts
+// it on screen.  The harness is sequential, so the first failure is the cause
+// of every later one.
+//
+STATIC CONST CHAR8  *mKatFirstFailureName = NULL;
+STATIC UINTN         mKatFirstFailureStep = 0;
+
+#define KAT_NOTE_FAILURE(name)  \
+  do { \
+    if (mKatFirstFailureName == NULL) { \
+      mKatFirstFailureName = #name; \
+      mKatFirstFailureStep = mKatPass + mKatFail + 1; \
+    } \
+  } while (0)
+
+//
 // Run one KAT entry, comparing its post-state to the expected.
 // Returns TRUE on pass, FALSE on fail.
 //
@@ -382,6 +400,7 @@ STATIC UINTN  mKatFail = 0;
   Status = EmulatorEmulateStream (mKatInsn_##name, sizeof (mKatInsn_##name)); \
   if (EFI_ERROR (Status)) { \
     DEBUG ((DEBUG_ERROR, "[KAT] FAIL %a: emulator returned %r\n", #name, Status)); \
+    KAT_NOTE_FAILURE (name); \
     mKatFail++;  return; \
   }
 
@@ -395,7 +414,7 @@ STATIC UINTN  mKatFail = 0;
 // receive it.  Use as:  KAT_FAIL (Foo, "%a: rax=0x%lx", "tag", Rax);
 //
 #define KAT_FAIL(name, fmt, ...)  \
-  do { DEBUG ((DEBUG_ERROR, "[KAT] FAIL %a: " fmt "\n", #name, ##__VA_ARGS__)); mKatFail++; } while (0)
+  do { DEBUG ((DEBUG_ERROR, "[KAT] FAIL %a: " fmt "\n", #name, ##__VA_ARGS__)); KAT_NOTE_FAILURE (name); mKatFail++; } while (0)
 
 //
 // Per-KAT procedures.  Each is a small static function so the compiler
@@ -8426,6 +8445,9 @@ EmulatorKAT (
   VOID
   )
 {
+  mKatFirstFailureName = NULL;
+  mKatFirstFailureStep = 0;
+
   DEBUG ((DEBUG_INFO, "[KAT] === Emulator KAT harness begin ===\n"));
 
   KatPopcnt32_EAX_EBX_partial ();
@@ -8659,7 +8681,49 @@ EmulatorKAT (
     DEBUG ((DEBUG_ERROR,
             "[KAT] *** %d EMULATOR DEFECT(S) DETECTED - refusing to launch guest ***\n",
             (UINT32)mKatFail));
+    DEBUG ((DEBUG_ERROR,
+            "[KAT] *** first failure: %a at check %u ***\n",
+            (mKatFirstFailureName != NULL) ? mKatFirstFailureName : "?",
+            (UINT32)mKatFirstFailureStep));
     return EFI_DEVICE_ERROR;
   }
   return EFI_SUCCESS;
+}
+
+/**
+  The first failing check (NULL when every check passed), its 1-based ordinal,
+  the number of checks the harness ran and how many failed.  Added in v60 so
+  the driver's refusal record can name the check on a board with no serial
+  port; see Sse42HvRefusal.h.
+**/
+CONST CHAR8 *
+EmulatorKatFirstFailureName (
+  VOID
+  )
+{
+  return mKatFirstFailureName;
+}
+
+UINT32
+EmulatorKatFirstFailureStep (
+  VOID
+  )
+{
+  return (UINT32)mKatFirstFailureStep;
+}
+
+UINT32
+EmulatorKatTotalChecks (
+  VOID
+  )
+{
+  return (UINT32)(mKatPass + mKatFail);
+}
+
+UINT32
+EmulatorKatFailures (
+  VOID
+  )
+{
+  return (UINT32)mKatFail;
 }

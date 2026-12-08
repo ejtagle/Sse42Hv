@@ -700,7 +700,7 @@ two arms on every push).**
 | `=== GUEST SELF-TEST PASSED` | 15 passed, 0 failed | **15 passed, 0 failed** | CPUID, OSXSAVE, CRC32, POPCNT, SSE4.1 `PMULLD`/`PCMPEQQ`/`PEXTRD+PINSRD`, MOVBE, XGETBV and RDRAND all work through VMX non-root |
 | guest CPUID.1 ECX | `0x84B8639D` | `0x84B8639D` | the overlay is host-independent: SSE4.1/SSE4.2/POPCNT/XSAVE set on a host that has none of them |
 | `exit-summary why=ebs` | `total=92 r0=7` | **`total=96 r0=11`** | four extra exception exits: the SSE4.1 groups the Penryn ran natively were `#UD`-emulated on Merom |
-| shipped image | `begin`, `driver ACTIVE`, `entries=0`, `no bootable media - halting` | the same four markers | the boot chain, the driver and the menu do not need a 45 nm CPU |
+| shipped image | `begin`, `driver ACTIVE`, `entries=0`, the three `diag ...` markers, `no bootable media - the timeout expired` | the same markers | the boot chain, the driver, the diagnostics and the non-halting empty list do not need a 45 nm CPU |
 
 **The sentence that changes how a green Penryn run should be read:** on
 Penryn the SSE4.1 emulator is bypassed; the Penryn arm does not test it.  A
@@ -1326,9 +1326,10 @@ every release:
 
 | arm | transport | assertion |
 |---|---|---|
-| `usb-release` | OHCI USB mass storage (the board's path) | the released bytes reach the boot menu, the menu lists the volume it booted from (`volume 0 label=SSE42HV hd0p1` - only possible through the INT13 block driver, which is the only block producer in the FV), the hypervisor reports `ACTIVE`, `entries=0`, `no bootable media - halting` |
+| `usb-release` | OHCI USB mass storage (the board's path) | the released bytes reach the boot menu, the menu lists the volume it booted from (`volume 0 label=SSE42HV hd0p1` - only possible through the INT13 block driver, which is the only block producer in the FV), the hypervisor reports `ACTIVE`, `entries=0`, the diagnostics print and `no bootable media - the timeout expired` proves the menu kept running |
 | `usb-payload` | OHCI USB mass storage | the menu lists `\shellx64.efi`, the 10 s timeout fires, the loader is `LoadImage`+`StartImage`d, and then that loader calls `ExitBootServices`: the deferred VMLAUNCH fires inside the call and the post-EBS `CPUID.40000000H` reports `Sse42HvDxe` (the menu-chain ordering proof) |
 | `ata-release` | plain ATA disk | the same bytes through the other transport (control), including the same `volume 0 label=SSE42HV hd0p1` assertion |
+| `diagauto` | plain ATA disk, test-only `-DSSE42HV_BOOTMENU_DIAG_AUTOTEST=1` build | the `D` screen opens with no keyboard, every line it shows is logged (`diag-screen line=...`), page 1 leads with `VERDICT: hypervisor ...` then the CPUID/MSR facts, page 2 carries `EFI_BLOCK_IO`/`SimpleFileSystem`, and `diag-autotest PASS` closes the run; `diag line too long` and `Halted` are forbidden |
 | `two-drives` | plain ATA disks, ata0 + ata1 | the image boots from ata0 (drive `0x80`) and a second copy of the probe image is ata1 (drive `0x81`): the menu must list **both** (`volume 0 label=SSE42HV hd0p1`, `volume 1 label=SSE42HV hd1p1`) and `entries=1` comes from the second disk's payload.  This is the assertion that the INT 13h enumeration is not hard-coded to drive `0x80` |
 
 The USB arms disable both ATA channels, so a passing USB run cannot be the ATA

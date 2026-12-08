@@ -30,6 +30,7 @@
 
 [Sources]
   DxeMain.c
+  Sse42HvRefusal.c
   Vmx.c
   VmxHost.c
   VmxExit.c
@@ -61,6 +62,7 @@
   Sse42HvGfxProtocol.h
   Sse42HvGfxFont.h
   Sse42HvVersion.h
+  Sse42HvRefusal.h
 # The x86-64 calling convention is a compile-time property of the source:
 # VmxAsmAbi.h selects it from the toolchain and each .S asserts its variant.
 # Never select an ABI by file name or by a macro list inside a .S file.
@@ -99,6 +101,8 @@
 
 [Protocols]
   gSse42HvProtocolGuid                           ## PRODUCES
+  gSse42HvRefusalProtocolGuid                    ## PRODUCES (why it refused; see
+                                                 ##          Sse42HvRefusal.h - the menu shows it)
   gSse42HvGfxProtocolGuid                        ## PRODUCES (graphics-mode services
                                                  ##          shared with the boot manager)
   gEfiMpServiceProtocolGuid                       ## CONSUMES

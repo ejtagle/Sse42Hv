@@ -287,7 +287,7 @@ python hw\release\probe_bootusb.py `
   --image out\Sse42Hv_BootUSB.img --mode usb --usb-hc ohci `
   --out-dir out\probe --tag usb-release `
   --require 'SSE42HV-BOOTMENU: begin' --require 'driver ACTIVE - KAT passed' `
-  --require 'entries=0' --require 'no bootable media - halting'
+  --require 'entries=0' --require 'no bootable media - the timeout expired'
 ```
 
 ## Publishing: what is attached, and how the workflow proves it

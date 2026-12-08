@@ -34,7 +34,7 @@ The sequence, and what each step should look like:
 
 | # | you do | you should see |
 |---|---|---|
-| 1 | boot the hypervisor stick (BIOS boot menu: USB-HDD) | this project's boot menu: the `Sse42Hv` splash/table, `hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied`, the volume/entry table, and the key line `[Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [A] Install  [C] Config  [R/Esc] Rescan`.  If an attached disk carries this project's `\EFILDR20`, `\EFIVAR.BIN` and `\Sse42HvDxe.efi` but its `\EFI\BOOT\BOOTX64.EFI` is not this menu, a red two-line `HYPERVISOR BYPASSED` banner says so (section 5) |
+| 1 | boot the hypervisor stick (BIOS boot menu: USB-HDD) | this project's boot menu: the `Sse42Hv` logo/splash, `hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied`, the volume/entry table, and the key line `[Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [A] Install  [C] Config  [D] Diag  [R/Esc] Rescan`.  If the hypervisor line says `NOT ACTIVE`, the red band above the table names the cause and the driver's own refusal (v60; `D` shows the full record and the CPUID/MSR facts).  If an attached disk carries this project's `\EFILDR20`, `\EFIVAR.BIN` and `\Sse42HvDxe.efi` but its `\EFI\BOOT\BOOTX64.EFI` is not this menu, a red two-line `HYPERVISOR BYPASSED` banner says so (section 5) |
 | 2 | boot the OS installer from that menu (select its entry, `Enter`) | the installer's own first screen: Windows Setup, or a Linux distro's boot menu.  The manager loads `\Sse42HvDxe.efi` **before** starting the loader, so the installer runs inside the firmware the driver has prepared, and the deferred VMLAUNCH fires in that loader's own `ExitBootServices` |
 | 3 | install the OS normally, choosing the blank disk | the installer partitions as **GPT**: ESP + MSR + OS partition (Windows also adds its recovery partition).  It copies the OS, writes its own EFI boot files, then **reboots** |
 | 4 | let it reboot | **nothing boots.**  No OS, no menu, no error attributable to this project - the disk simply has no legacy boot path yet.  This is expected; see below |
@@ -256,9 +256,29 @@ Two more facts about the menu that decide what happens when you are not looking:
   (`HYPERVISOR BYPASSED`) and either boots the next entry that is not bypassed
   or, when every entry is, keeps the menu up and waits for `Enter` - an explicit
   choice by the user, never a silent one;
-* if the entry list is empty the menu does not guess: it halts with
-  `Halted: no bootable EFI media.  Reset the machine to try again.` on screen
-  (`no bootable media - halting, nothing was started` in the log).
+* if the entry list is empty the menu does not guess and does not lock up: it
+  says `No bootable media - plug one in and press R to rescan` on the status
+  line, keeps **every key working** (`R`/`Esc` rescan, `S`, `A`, `C`, `D`) and,
+  when the 10 s countdown expires with nothing found, stays up and waits for a
+  key instead of halting (v60, first real-hardware boot: the old code printed
+  `Halted: no bootable EFI media` and stopped, which made "plug the stick in
+  and rescan" impossible).  The sentence is specific when the enumeration can
+  name the cause: `Only this menu's own loader is present`,
+  `Bootable FAT32 volume found but unbound`, `Volumes found but none carries a
+  bootable loader` or `No storage device enumerated by the firmware` - and `D`
+  shows the numbers behind it (see below).
+
+The **hypervisor** line is a diagnosis, not a verdict (v60): when it reads
+`NOT ACTIVE` it names the cause (`MSR 0x3A=0x1 LOCKED off: enable VT-x in BIOS
+setup`, `CPUID.1:ECX[5]=0`, or the driver's own refusal), the red band above
+the table quotes the driver's refusal record (stage name + its verbatim
+sentence), and `D` opens the read-only detail screen: the driver's reason
+first, then the CPU brand, `CPUID.1:ECX/EDX`, `IA32_FEATURE_CONTROL` raw and
+decoded, and page 2 with the `EFI_BLOCK_IO` versus `SimpleFileSystem` handle
+counts and the FAT32 scan the fallback performed.  Nothing on that path writes:
+`rdmsr` 0x3A, CPUID, protocol enumeration and block reads only.  If the
+hypervisor is not active the countdown will not start a guest; an explicit
+`Enter` is warned about and remembered in the log.
 
 The **install screen** has its own keys, and they are not the menu's:
 `[Up/Down]` select a disk, `[V]` verify only, `[I]` install/repair, `[U]`
@@ -638,7 +658,17 @@ For the first board session, in the order the flow reaches them:
    POST screen reappears (a reset loop - thunk) or the banner stays and nothing
    happens (frozen - USB path).  The board has **no serial port**, so the screen
    is the evidence: photograph the menu, the install screen and the result
-   screen;
+   screen.  **v60**: the first board run *did* reach the menu and showed
+   `hypervisor: NOT ACTIVE` with an empty list.  Both are now diagnoses instead
+   of dead ends: the red band quotes the driver's own refusal record (stage
+   name + verbatim sentence) and `D` page 1 has the CPUID/MSR facts, so one
+   photograph of that band pins the cause.  `D` page 2 answers "why is the list
+   empty?" with `EFI_BLOCK_IO` versus `SimpleFileSystem` handle counts, each
+   block device's table/partition/FAT status, and whether a FAT32 volume was
+   found that carries `\EFI\BOOT\BOOTX64.EFI` but no file system binding.  Take
+   that photograph **before** touching anything else; and note that an empty
+   list is now a state, not a halt - plugging the medium in and pressing `R`
+   is the intended action;
 2. **which volumes does the menu list?**  One stick, the stick twice (the CSM
    block driver can expose the same disk twice), an internal ATA disk, or
    nothing but the boot volume.  This single observation decides whether the

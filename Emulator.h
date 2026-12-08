@@ -338,6 +338,32 @@ EmulatorKAT (
   );
 
 //
+// The first failing check, for the refusal record the boot menu shows (v60,
+// first real-hardware boot).  Name is NULL when every check passed; Step is
+// the 1-based ordinal of that check, Total the number of checks the harness
+// ran, Failed the number that failed.
+//
+CONST CHAR8 *
+EmulatorKatFirstFailureName (
+  VOID
+  );
+
+UINT32
+EmulatorKatFirstFailureStep (
+  VOID
+  );
+
+UINT32
+EmulatorKatTotalChecks (
+  VOID
+  );
+
+UINT32
+EmulatorKatFailures (
+  VOID
+  );
+
+//
 // CPUID exit handler.  Patches the feature bits in CPUID.01H:ECX so the
 // guest believes SSE4.2 / SSE4.1 / POPCNT are present, and answers the
 // hypervisor leaf 0x40000000 with this driver's own vendor signature (not
