@@ -1249,7 +1249,7 @@ release-candidate bytes of the same commit:
 | arm | configuration | what it asserts |
 |---|---|---|
 | Phase 0, ATA | GPT image with a FAT32 ESP as `ata0-master` (drive `0x80`), `slot1=pcivga` | `SSE42HV-BOOTMENU: begin`, `driver ACTIVE - KAT passed`: stage 1 -> ESP VBR -> `\EFILDR20` -> DUET -> the menu, with **no stick** |
-| Phase 0, USB | the same image as an **OHCI USB disk**, both ATA channels disabled | the same two markers: the transport is the only difference |
+| Phase 0, USB | the same image as an **OHCI USB disk**, both ATA channels disabled | the same two markers, **where the emulator has a USB controller model**.  This job's Bochs (the `bochs` job's configure line) has none and exits before POST with no serial output, so the arm is recorded as **SKIPPED with that reason**, never as a pass; the USB transport is measured on the Windows rig with the committed `hw/bochs/bochs-3.1-usb-uhci-ehci-ohci.exe` (`hw/install/README.md`) |
 | install | the release-candidate stick (a **test-only** build with `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`) as the boot disk, a GPT disk whose ESP is ready but whose MBR code area is zeroes on `ata1-master` | `autotest install verified=1`; the scan refuses the stick (MBR) and installs to the GPT disk |
 | structural | `mkgptdisk.py --verify --require installed` | the firmware wrote the **committed** 446 stage-1 bytes, the ESP VBR with `BPB_HiddSec == StartLBA`, and the four files; the GPT CRCs still verify |
 | installed boot | the installed disk alone as `ata0-master` | `begin` + `driver ACTIVE - KAT passed` + `stage1=0 vbr=0 files=0`: the disk boots the chain **and** the installer is idempotent |

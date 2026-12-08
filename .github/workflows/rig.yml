@@ -1576,22 +1576,31 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs
-          for arm in ata usb; do
-            if [ "$arm" = "ata" ]; then
-              usb=""; extra=(--target rig/gpt/esp32.img)
-            else
-              usb="--usb"; extra=(--stick rig/gpt/esp32.img)
-            fi
-            python3 hw/install/probe_gptboot.py \
-              --bochs "$PWD/rig/bochs/bochs" \
-              --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
-              --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
-              $usb "${extra[@]}" \
-              --out-dir rig/gpt --tag "phase0-$arm" --seconds 300 \
-              --stop-on 'no bootable media' \
-              --require 'SSE42HV-BOOTMENU: begin' \
-              --require 'driver ACTIVE - KAT passed'
-          done
+          # The ATA arm is the required one.  The USB arm needs a Bochs with a
+          # USB controller model, and this job's Bochs (the `bochs` job's
+          # configure line) has none: it exits before POST with no serial
+          # output.  That is a property of the emulator, so the arm is recorded
+          # as SKIPPED with its reason (--allow-skip) rather than as a pass; the
+          # USB transport is measured on the Windows rig with the committed
+          # hw/bochs/bochs-3.1-usb-uhci-ehci-ohci.exe (hw/install/README.md).
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --target rig/gpt/esp32.img \
+            --out-dir rig/gpt --tag phase0-ata --seconds 300 \
+            --stop-on 'no bootable media' \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed'
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/esp32.img --usb --allow-skip \
+            --out-dir rig/gpt --tag phase0-usb --seconds 300 \
+            --stop-on 'no bootable media' \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed'
 
       - name: Arm 3+4 - install to a zeroed GPT disk, then verify the bytes structurally
         run: |

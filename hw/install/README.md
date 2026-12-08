@@ -201,7 +201,7 @@ would not boot.
 | tag | configuration | result | wall |
 |---|---|---|---|
 | `gpt-ata` | GPT + FAT32 ESP, ATA disk | PASS: menu + driver active | 29.3 s |
-| `gpt-usb` | the same image as an OHCI USB disk | PASS: same markers | 52.5 s |
+| `gpt-usb` | the same image as an OHCI USB disk (Windows rig) | PASS: same markers | 52.5 s |
 | `install` | install stick + GPT disk with a zeroed code area | PASS: `verified=1 stage1=1 vbr=0 files=1`, verdict healthy | 38.7 s |
 | (structural) | `mkgptdisk.py --verify --require installed` | PASS: stage 1 == the committed 446 bytes, VBR `HiddSec=2048` | - |
 | `installed-boot` | the installed disk alone | PASS: menu + driver + idempotent (`stage1=0 vbr=0 files=0`) | 36.0 s |
@@ -209,6 +209,14 @@ would not boot.
 | (structural) | `mkgptdisk.py --verify --require absent` | PASS: stage 1 gone | - |
 | `fat16` | FAT16 ESP | PASS: refused with `FATSz16=100` | 37.0 s |
 | `fat16boot` | booting the FAT16 ESP | PASS (negative): `BError!`, never reaches the menu | 26.1 s |
+
+The walls above are the development host's (Windows Bochs, 200 MIPS); the CI
+Linux rig is slower (the ATA arm measured 23 s there in run 47955336341).
+**The USB arm needs a Bochs with a USB controller model**: the committed
+`hw/bochs/bochs-3.1-usb-uhci-ehci-ohci.exe` has OHCI and passes it locally,
+while the CI `bochs` job's Linux build has no USB device at all and exits before
+POST - so `rig.yml` `bootmenu-gpt` records that arm as **SKIPPED with the
+reason**, never as a pass (`probe_gptboot.py --allow-skip`).
 
 The firmware builds used: boot manager 123,648 B (shipped), 124,384 B
 (install autotest), 124,416 B (uninstall autotest) - all warning-free, all

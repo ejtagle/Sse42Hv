@@ -154,6 +154,10 @@ def main(argv=None) -> int:
                         help="regex that must appear in the COM1 capture")
     parser.add_argument("--forbid", action="append", default=[],
                         help="regex that must NOT appear in the COM1 capture")
+    parser.add_argument("--allow-skip", action="store_true",
+                        help="turn 'the emulator has no USB controller model' into a SKIPPED "
+                             "result instead of a failure (the Linux rig's Bochs is built "
+                             "without one; the Windows rig's committed Bochs has OHCI)")
     args = parser.parse_args(argv)
 
     if not args.stick and not args.target:
@@ -242,11 +246,32 @@ def main(argv=None) -> int:
         if re.search(pattern, com1):
             problems.append("COM1 contains forbidden %r" % pattern)
 
+    #
+    # A build of Bochs without a USB controller model rejects the usb_ohci
+    # directive and exits before POST, producing no serial output at all.  That
+    # is a property of the emulator, not of the image, so it is reported as
+    # SKIPPED (with the reason) instead of as a pass or a failure.
+    #
+    skipped = False
+    skip_reason = ""
+    if args.usb and elapsed < 15 and com1 == "" and not screen.strip():
+        skipped = True
+        skip_reason = (
+            "bochs exited in %.1f s with no serial and no VGA output: this build has no "
+            "USB controller model (the Linux rig's Bochs is configured without one; the "
+            "Windows rig's hw/bochs/bochs-3.1-usb-uhci-ehci-ohci.exe has OHCI)"
+            % elapsed
+        )
+        problems = []
+        if not args.allow_skip:
+            problems.append(skip_reason + " - pass --allow-skip to record this as SKIPPED")
+
     result = {
         "tag": args.tag,
         "bochs": os.path.abspath(args.bochs),
         "bios": os.path.abspath(args.bios),
         "pci": args.pci,
+        "usb": bool(args.usb),
         "stick": os.path.abspath(args.stick) if args.stick else None,
         "stick_sha256": sha256_of(args.stick) if args.stick else None,
         "target": os.path.abspath(args.target) if args.target else None,
@@ -255,6 +280,8 @@ def main(argv=None) -> int:
         "stop": stop_reason,
         "com1_bytes": len(com1),
         "com1_lines": com1.count("\n"),
+        "skipped": skipped,
+        "skip_reason": skip_reason,
         "pass": not problems,
         "problems": problems,
         "required": args.require,
@@ -275,6 +302,10 @@ def main(argv=None) -> int:
             print("PROBE %s: %s" % (args.tag, problem), file=sys.stderr)
         print("PROBE %s: FAIL" % args.tag)
         return 1
+
+    if skipped:
+        print("PROBE %s: SKIPPED - %s" % (args.tag, skip_reason))
+        return 0
 
     print("PROBE %s: PASS" % args.tag)
     return 0
