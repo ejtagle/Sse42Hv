@@ -96,6 +96,23 @@ $com1 = Read-Text $com1Path
 $com2 = Read-Text $com2Path
 $log  = Read-Text $logPath
 
+# ---------------------------------------------------------------------------
+# The guest's init and the kernel share COM1 (`console=ttyS0,115200n8`), so a
+# kernel printk can land in the middle of a guest line and split a marker.  It
+# happens: run 48085999716, COM1 -
+#
+#   GUEST: entry bui[    5.844722] input: PS/2 Generic Mouse as ...
+#   ld=2cpu
+#
+# and the arm went red on "MISSING: guest banner" although the guest had
+# booted and printed it.  Guest markers are therefore matched against a copy
+# of COM1 with the kernel's timestamped spans - and the newline that belongs
+# to them - removed, which rejoins the guest's own bytes exactly as it wrote
+# them.  Kernel and loader markers are still matched against the raw capture.
+# ---------------------------------------------------------------------------
+$com1Guest = [regex]::Replace($com1, '\[\s*\d+\.\d+\][^\r\n]*\r?\n?', '')
+$com1Guest = [regex]::Replace($com1Guest, '(?m)^\s*\d+\.\d+\][^\r\n]*\r?\n?', '')
+
 # Result files read by the always-run "Publish the assertion result" step.
 # They are written unconditionally so a red job names its stop point even if
 # this process is killed or the workflow-command parsing misses a line.
@@ -215,20 +232,20 @@ if (-not $linuxMode) {
     # kernel boots and then panics 3 s later on VFS.
     Need "kernel accepted the initrd"  $com1 'RAMDISK: \[mem 0x'
     Need "kernel ran init"             $com1 'Run /init as init process'
-    Need "guest banner"                $com1 'GUEST: entry build='
-    Need "guest kernel version"        $com1 'GUEST: kver=Linux version 6\.10\.14'
-    Need "guest processor count"       $com1 'GUEST: cpuinfo processors=2'
-    Need "guest online set"            $com1 'GUEST: online=\[0-1\]'
-    Need "guest completion marker"     $com1 'GUEST: DONE'
+    Need "guest banner"                $com1Guest 'GUEST: entry build='
+    Need "guest kernel version"        $com1Guest 'GUEST: kver=Linux version 6\.10\.14'
+    Need "guest processor count"       $com1Guest 'GUEST: cpuinfo processors=2'
+    Need "guest online set"            $com1Guest 'GUEST: online=\[0-1\]'
+    Need "guest completion marker"     $com1Guest 'GUEST: DONE'
 
     Forbid "kernel panic"              $com1 'Kernel panic'
     Forbid "kernel without a root fs"  $com1 'VFS: Cannot open root device|No filesystem could mount root'
-    Forbid "guest SMP failure"         $com1 'GUEST: SMP-FAIL'
-    Forbid "guest CPU1 failure"        $com1 'CPU1 failed to report alive state'
+    Forbid "guest SMP failure"         $com1Guest 'GUEST: SMP-FAIL'
+    Forbid "guest CPU1 failure"        $com1Guest 'CPU1 failed to report alive state'
     Forbid "kernel BUG"                $com1 'BUG: unable to handle'
 
     # The guest's own SMP verdict is required for every Linux arm.
-    Need "guest SMP pass marker"       $com1 'GUEST: SMP-OK'
+    Need "guest SMP pass marker"       $com1Guest 'GUEST: SMP-OK'
     Need "kernel SMP count"            $com1 'smp: Brought up 1 node, 2 CPUs'
     Forbid "kernel counted one CPU"    $com1 'smp: Brought up 1 node, 1 CPU'
 
@@ -296,26 +313,26 @@ if (-not $linuxMode) {
     if ($Mode -eq "linux-x2apic") {
         Need "x2APIC MADT rewrite armed" $com2 'MADT-REWRITE: ARMED profile=x2apic'
         Need "x2APIC kernel evidence"    $com1 '(?i)x2apic: enabled by BIOS'
-        Need "guest APIC table"          $com1 'GUEST: madt type9=2 type0=0'
-        Need "guest x2APIC pass marker"  $com1 'GUEST: X2APIC-OK'
-        Forbid "guest x2APIC absent"     $com1 'GUEST: X2APIC-ABSENT'
+        Need "guest APIC table"          $com1Guest 'GUEST: madt type9=2 type0=0'
+        Need "guest x2APIC pass marker"  $com1Guest 'GUEST: X2APIC-OK'
+        Forbid "guest x2APIC absent"     $com1Guest 'GUEST: X2APIC-ABSENT'
     }
 
     if ($Mode -eq "linux-s3") {
         Need "S3 armed in the driver"     $com2 'S3 ARMED: dispatch hook'
         Need "S3 parked the AP"           $com2 'S3 ENTRY: parking 1 AP\(s\)'
-        Need "guest selected deep sleep"  $com1 'GUEST: mem_sleep now = \[.*\[deep\]\]'
-        Need "guest requested S3"         $com1 "S3INIT: writing 'mem' to /sys/power/state"
-        Need "guest resumed"              $com1 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
+        Need "guest selected deep sleep"  $com1Guest 'GUEST: mem_sleep now = \[.*\[deep\]\]'
+        Need "guest requested S3"         $com1Guest "S3INIT: writing 'mem' to /sys/power/state"
+        Need "guest resumed"              $com1Guest 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
         Need "firmware S3 resume dispatch" $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor'
         Need "BSP re-launched as guest"   $com2 'S3 resume: BSP re-launched into VMX non-root'
-        Need "guest cpu1 back online"     $com1 'GUEST: S3-OK cpu1_online=1'
+        Need "guest cpu1 back online"     $com1Guest 'GUEST: S3-OK cpu1_online=1'
         Forbid "S3 refused"               $com2 'S3 refused'
         Forbid "S3 wake/re-arm failure"   $com2 'S3 wake/re-arm failed'
         Forbid "S3 sleep did not take"    $com2 'S3 sleep did not take'
         Forbid "S3 not armed"             $com2 'S3 resume support not armed'
-        Forbid "guest S3 failure"         $com1 'GUEST: S3-FAIL'
-        Forbid "guest S3INIT failure"     $com1 'S3INIT: FAIL'
+        Forbid "guest S3 failure"         $com1Guest 'GUEST: S3-FAIL'
+        Forbid "guest S3INIT failure"     $com1Guest 'S3INIT: FAIL'
     }
 }
 
