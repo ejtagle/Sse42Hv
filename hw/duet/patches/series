@@ -1,11 +1,5 @@
 # Apply in this order to a clean edk2-stable201808 tree.
 #   git -C <edk2> apply ../patches/0001-....patch
-#
-# 0008 is the architectural rule: one storage path.  It adds
-# DuetPkg/Int13BlockIoDxe (every BIOS drive as an EFI_BLOCK_IO_PROTOCOL,
-# read-only, through real-mode INT 13h) and removes the native USB host
-# controllers, USB mass storage, SATA/AHCI/ATA/SCSI and ISA floppy drivers from
-# the firmware volume, so INT13 is the only producer of block devices.
 0001-duetpkg-fsvariable-runtime-nv-flush.patch
 0002-duetpkg-acpi-reset-nv-flush-hook.patch
 0003-duetpkg-bios-blockio-csm-thunk.patch
@@ -13,4 +7,3 @@
 0005-duetpkg-build-config.patch
 0006-intelframeworkmodulepkg-bds-endofdxe.patch
 0007-duetpkg-biosvideo-thunk-eflags.patch
-0008-duetpkg-int13-blockio-single-path.patch

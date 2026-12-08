@@ -16,7 +16,7 @@ hw/
 
 Start with:
 
-* [`duet/README.md`](duet/README.md) - exact upstream tag, the eight patches and
+* [`duet/README.md`](duet/README.md) - exact upstream tag, the seven patches and
   what each one fixes, the bs32 VBR patch, and the full build recipe.
 * [`bochs/README.md`](bochs/README.md) - the pinned Bochs 3.1.devel baseline
   (upstream commit `8012eb41a`), the **nine-patch series** in `bochs/patches/`

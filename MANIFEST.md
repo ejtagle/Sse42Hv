@@ -197,7 +197,7 @@ These are directories, not single artifacts; sizes are the on-disk totals on
 
 | tree | size | status |
 |---|---|---|
-| `work/duet/edk2-201808` | 776 MB, 25,500 files | upstream clone at `edk2-stable201808` (`cb5f4f45`) + our 15 modified + 20 new files. **Our diff is the eight patches in `hw/duet/patches`**; the clone itself is reproducible with `git clone` + `git apply` |
+| `work/duet/edk2-201808` | 776 MB, 25,500 files | upstream clone at `edk2-stable201808` (`cb5f4f45`) + our 15 modified + 13 new files. **Our diff is the seven patches in `hw/duet/patches`**; the clone itself is reproducible with `git clone` + `git apply` |
 | `work/duet/bt32` | 40 MB | frozen EDK2 BaseTools binaries (`GenFds.exe`, `GenFw.exe`, ...) used by `build_fv.cmd`. Upstream EDK2 BaseTools build output; replaceable by building BaseTools from the same tag |
 | `work/duet/py27` | 57 MB | Python 2.7 runtime for GenFds/PostBuild; replaceable |
 | `work/duet/vsroot` | 2.9 GB | Visual Studio 2019/2015 toolchain subset; replaceable |
