@@ -1322,7 +1322,8 @@ archive is re-uploaded rather than reported as up to date.  `publish` now
 Bochs 3.1 built here with **`--enable-vmx=2`, `--enable-usb` (UHCI) and
 `--enable-usb-ohci`**, and **SeaBIOS** as the ROM image - the image is a
 legacy-BIOS image, so OVMF would prove nothing about it.  Four arms run on
-every release:
+every release, and the per-push `bootmenu-pcivga` job adds a fifth (the
+diagnostics-screen build, `diagauto` below):
 
 | arm | transport | assertion |
 |---|---|---|
