@@ -25,6 +25,17 @@ The short version:
 > Linux guest arms added on the `ci/linux-guest` branch are experimental and
 > not yet verified end to end; see "The Linux guest arms" below.
 
+## Current status (2026-12-08)
+
+**The Linux guest boots.**  Run **48081617616** (commit `fd871d9`) is the first
+hosted run in which the real 6.10.14 kernel booted under VMX to `/init`: the
+kernel accepted the loader's `boot_params`, printed its own `RAMDISK:` line,
+unpacked the initramfs, brought 2 CPUs up, ran `/init`, and the guest printed
+`GUEST: DONE`.  `linux-2cpu` is green and gating as of that run.  The fix that
+unblocked it, and the `0x1000004D` red herring the earlier traces ended on, are
+below in "The Linux guest booted: `linux-2cpu` is green and gating".  The
+x2APIC and S3 arms are still EXPERIMENTAL/`continue-on-error`.
+
 ## Current status (2026-12-07)
 
 **The silence is now explained, and it was never the hypervisor or the
@@ -703,12 +714,15 @@ not a T7700 (no SMX/TXT, approximate cache/performance leaves), and the board
 is still unvalidated (`README.md` §8).  It also does not replace the Penryn
 arm: the board-target claim needs the model that matches the board.
 
-### The Linux guest arms (experimental; not part of the required gate)
+### The Linux guest arms (the 2-CPU arm is part of the required gate since 2026-12-08)
 
 The branch also carries a real Linux guest, because an OS is what makes S3 and
 x2APIC observable.  The guest **build** jobs are green and part of the gate;
-the three **boot** arms are `continue-on-error: true` until the blockers below
-are fixed, so they cannot turn the required `rig` gate red.
+`linux-2cpu` became **green and gating** on 2026-12-08 (run `48081617616`,
+commit `fd871d9` - see "The Linux guest booted", below, for the capture and
+what it proves).  `linux-x2apic` and `linux-s3` are still
+`continue-on-error: true` until their own claims are observed, so they cannot
+turn the required `rig` gate red.
 
 **What is built and green**
 
@@ -929,6 +943,9 @@ sequence `startup_64` performs there.  The three arms remain
 `continue-on-error` and EXPERIMENTAL, and the required gate stays green on the
 launcher arm while they are still red.
 
+> **Superseded 2026-12-08**: a CI run has now booted the kernel to `/init`.
+> See "The Linux guest booted: `linux-2cpu` is green and gating", below.
+
 **Branch gate, measured (2026-12-07).**  The required gate is green in run
 **47797032809** on `ci/linux-guest`: total **20.5 min** (warm caches), of
 which the launcher boot is **0.8 min** and reports `KAT 173/0` (static floor
@@ -947,6 +964,165 @@ arms.  Their captures are what identified blocker 4 above: COM1 ends at
 `[SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005` ...
 `jumping to the kernel entry (paging on)` and COM2 ends with the panic
 screen's `GDTR/IDTR` tail and `FATAL-HALT: code=0xEE reason=2 field=0`.
+
+### The Linux guest booted: `linux-2cpu` is green and gating (2026-12-08)
+
+Run **48081617616** (commit `fd871d9`) is the first hosted run in which the
+real 6.10.14 guest booted under VMX: the kernel accepted the loader's
+`boot_params`, unpacked the initramfs, ran `/init`, the guest printed
+`GUEST: DONE`, and the arm's assertion step exited 0 with an **empty**
+`assertion-errors.txt`.  The captures are
+[`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`](logs/rig-linux-2cpu-run-48081617616-com1.txt)
+and
+[`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`](logs/rig-linux-2cpu-run-48081617616-com2.txt).
+After that run the arm's `continue-on-error` was removed: it is now part of the
+required gate.  The first gating run is **48088907693** (commit `3ef18c8`),
+green with every step `success` and no `continue-on-error` to hide a failure;
+that run also carries the assertion fix described under "guest markers" below.
+
+**What the boot looks like, line by line** (COM1, in order):
+
+```
+[SELFTEST] boot_params=0x0000000000010000 hdr.version=0x000000000000020f hdr.type_of_loader=0x00000000000000ff ...
+[SELFTEST] screen_info: VESA LFB 1280x800x32 lfb=0x0000000080000000 pitch=5120 (GOP) - framebuffer console possible
+[    1.036201] RAMDISK: [mem 0x214f5e90-0x214f6fff]
+[    1.045281] Allocated new RAMDISK: [mem 0x3ff6f000-0x3ff6f95e]
+[    1.056828] Move RAMDISK from [mem 0x214f5e90-0x214f67ee] to [mem 0x3ff6f000-0x3ff6f95e]
+[    2.028240] Kernel command line: console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 ...
+[    3.185169] smp: Brought up 1 node, 2 CPUs
+[    3.436960] Unpacking initramfs...
+[    3.447320] Freeing initrd memory: 4K
+[    3.836951] Console: switching to colour frame buffer device 160x50
+[    3.871450] fb0: VESA VGA frame buffer device
+[    5.330413] Run /init as init process
+GUEST: entry build=2cpu
+GUEST: kver=Linux version 6.10.14 (runner@runnervm5g69j) ...
+GUEST: cmdline=console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 ... nokaslr acpi_rsdp=0000000003fb7e000
+GUEST: cpuinfo processors=2
+GUEST: online=[0-1]
+GUEST: madt type9=0 type0=0
+GUEST: X2APIC-ABSENT
+GUEST: SMP-OK
+GUEST: DONE
+```
+
+The marker wait ended at 54 s with `marker_seen=1`; COM2 carries the driver's
+`[KAT] === Summary: 174 passed, 0 failed ===` (static floor 170),
+`detected 2 logical CPU(s)`, `initialising VMX`, `launching BSP guest
+(VMLAUNCH, deferred)`, `ExitBootServices: host state is in reserved memory`
+and the post-EBS `MODE CR3w ... efer=0xD01` stream - no triple fault, no
+`FATAL-HALT`, no VM-entry failure, no launch-gate refusal.  The boot is under
+the hypervisor, not a bare-metal fallback.
+
+**What `rip=0x1000004D` was.**  The 2026-12-07 traces ended on
+`MODE CR3w cpu0 rip=0x1000004D` and it was read as "the place the boot stopped".
+It is not.  Disassembling the run's own `vmlinux` (`nm` puts `startup_64` at
+`0xffffffff90000000`, so physical `0x10000000`):
+
+```
+ffffffff90000043: 48 8d 0d b6 bf db 00   lea    0xdbbfb6(%rip),%rcx   # early_top_pgt
+ffffffff9000004a: 48 01 c8               add    %rcx,%rax
+ffffffff9000004d: 0f 22 d8               mov    %rax,%cr3     <-- 0x1000004D
+ffffffff90000050: ff 25 9a ea e1 00      jmp    *0xe1ea9a(%rip)       # common_startup_64
+```
+
+`0x1000004D` is `startup_64+0x4d`, the `mov %rax,%cr3` that installs the
+kernel's own early page tables - the 9th VM exit after `ExitBootServices`
+(`POSTEBS n=9`, a CR3 write, which is why the trace printed it at all).  The
+guest kept executing past it; the bounded trace simply stopped reporting.  On
+the pre-`CONFIG_MCORE2` kernel it then died at the first `printk` formatting
+step (`vsnprintf`/`SARX`, `cgroup_init_subsys`/`SHLX`), which is why nothing
+reached the console.  With the ISA pinned, the same instruction executes and
+the boot continues.
+
+**Why the initrd was ignored, and the fix.**  The loader had published
+`ramdisk_image=0x214f5e90` / `ramdisk_size=0x95f` all along (its own log shows
+them), but `arch/x86/kernel/setup.c` (6.10.14) throws an initrd away unless
+`boot_params.hdr.type_of_loader` is non-zero:
+
+```c
+static void __init early_reserve_initrd(void)
+{
+	...
+	if (!boot_params.hdr.type_of_loader || !ramdisk_image || !ramdisk_size)
+		return;		/* No initrd provided by bootloader */
+}
+```
+
+`reserve_initrd()` opens with the same test.  A raw `vmlinux` carries no setup
+header for a boot loader to stamp, so the field was zero: no `RAMDISK:` line at
+all, no initramfs, and three seconds later
+`VFS: Cannot open root device "" ... Kernel panic - not syncing: VFS: Unable to
+mount root fs on unknown-block(0,0)`.  `harness/SelfTest.c` now writes `0xFF`
+(the boot protocol's "undefined boot loader") in both boot paths,
+`PublishTypeOfLoader()`, and logs it, so the handoff is self-describing.  The
+kernel then relocates the ramdisk into mapped RAM itself
+(`Allocated new RAMDISK` / `Move RAMDISK`) because `0x214f5e90` is outside the
+range its early tables map - that relocation is the kernel's, not the loader's,
+and it is visible in the log above.
+
+**The screen: a GOP needs a PCI VGA.**  Until this run the guest's `console=tty0`
+had nothing to paint on: Bochs exposes its VGA adapter as a *legacy ISA* device
+unless a PCI VGA is configured, OVMF's `QemuVideoDxe` therefore never binds, the
+firmware has no Graphics Output protocol, and the loader's `screen_info` could
+only describe VGA text mode - the kernel then says `Console: colour dummy device
+80x25`, registers no `fb0`, and a capture is blank by construction.  `run-rig.sh
+--pci-vga` adds `pci: enabled=1, chipset=i440fx, slot1=pcivga` (the same device
+the `bootmenu-pcivga` arm uses); the loader then logs
+`screen_info: VESA LFB 1280x800x32 lfb=0x80000000 pitch=5120 (GOP)` and the
+kernel brings up `fb0: VESA VGA frame buffer device` + fbcon at 160x50.
+
+The **screenshot is still not published**, and this is a harness defect, not a
+guest one: Bochs patch `0003`'s `BX_VGA_RGB` hook reads the linear framebuffer
+with `DEV_MEM_READ_PHYSICAL()`, and this Bochs build answers `0xFF` for the whole
+frame.  Measured twice in this session - at the PCI BAR the loader publishes
+(`0x80000000`) and at Bochs' own legacy VBE base (`0xE0000000`) - `vga.rgb` was
+4,096,000 bytes of `0xFF` in both runs, i.e. 100 % one byte.  The capture step
+detects a flat frame, publishes no PNG and emits a `CAPTURE HOOK BROKEN`
+annotation, so a green arm never implies a screenshot.  Fixing it means teaching
+`BX_VGA_RGB` to read the VBE memory through a path that honours the VGA's MMIO
+(a Bochs change, not a kernel or hypervisor one); until then the framebuffer
+console is proven by the kernel's own `fb0`/fbcon lines and nothing is claimed
+about pixels.
+
+**What the arm now asserts** (`assert-rig.ps1`, mode `linux-2cpu`): the loader's
+container line, `hdr.type_of_loader=0xff`, the initrd image/size, the vmlinux
+entry, the jump, `Linux version 6.10.14`, the kernel's own `RAMDISK: [mem 0x...]`
+line, `Run /init as init process`, `GUEST: entry build=`, `GUEST: kver=`,
+`GUEST: cpuinfo processors=2`, `GUEST: online=[0-1]`, `GUEST: SMP-OK`,
+`GUEST: DONE`, the driver's KAT/launch/EBS lines and the fbcon lines; it forbids
+`Kernel panic`, `VFS: Cannot open root device`, `GUEST: SMP-FAIL`, the
+crash/triple-fault/VM-entry-failure/launch-refusal markers and a flat capture
+geometry.  It also cross-checks the mode the loader published against the
+geometry `BX_VGA_GEOM` read, so a firmware that moves the BAR is a named failure
+rather than a plausible-looking PNG of some other memory.
+
+**Guest markers vs. the kernel's printk (a flake the first gating run found).**
+The guest init writes to `/dev/console`, which is the same `ttyS0` the kernel
+prints to, so a kernel message can land in the middle of a guest line.  In run
+**48085999716** - the first run with `continue-on-error` removed - COM1 holds:
+
+```
+GUEST: entry bui[    5.844722] input: PS/2 Generic Mouse as ...
+ld=2cpu
+```
+
+and the arm went red on `MISSING: guest banner` although the guest had booted
+and printed it (the previous run passed only because the mouse probe happened to
+land elsewhere).  The guest markers are therefore matched against a copy of COM1
+with the kernel's timestamped spans - and the newline that belongs to them -
+removed, which rejoins the guest's own bytes exactly as it wrote them; kernel
+and loader markers still match the raw capture, so a real `Kernel panic` or a
+missing `RAMDISK:` line is still found.  Replayed against that run's own capture
+the assertion passes, and run **48088907693** is green with the fix.
+
+**Still not verified.**  The `linux-x2apic` and `linux-s3` arms remain
+`continue-on-error`/EXPERIMENTAL: the 2-CPU arm runs the xAPIC firmware, where
+the guest correctly reports `GUEST: X2APIC-ABSENT`; the x2APIC arm's own claim
+(the kernel's `x2apic: enabled by BIOS` on the x2APIC profile plus a type-9-only
+MADT) and the S3 suspend/resume cycle are unchanged and still unobserved at
+2026-12-08.  Nothing here says anything about real hardware, and no screenshot
+is claimed (see above).
 
 ## The release gate: the legacy-BIOS USB boot image
 

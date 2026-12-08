@@ -35,6 +35,22 @@ Microsoft payload: both are framebuffer dumps, and nothing in them can be turned
 back into the media they were booted from (`docs/CI.md`, "The licence
 boundary").
 
+**There is no Linux guest screenshot, and the reason is a capture defect, not a
+guest one.**  Since 2026-12-08 the CI 2-CPU Linux arm boots the real kernel to
+`/init` on a real framebuffer console: the kernel logs `fb0: VESA VGA frame
+buffer device` and `Console: switching to colour frame buffer device 160x50`
+(`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`).  The host-side capture,
+however, returns nothing: `BX_VGA_RGB` (Bochs patch `0003`) reads the VBE linear
+framebuffer with `DEV_MEM_READ_PHYSICAL()`, and this Bochs build answers `0xFF`
+for the whole frame.  Measured twice on 2026-12-08 - at the PCI BAR the loader
+publishes (`0x80000000`, run tag `pcivga2`) and at Bochs' own legacy VBE base
+(`0xE0000000`, run tag `pcivga3`) - `vga.rgb` was 4,096,000 bytes of `0xFF`,
+100 % one byte.  The CI capture step therefore detects a flat frame and
+publishes **no PNG** rather than a white one, and no screenshot is claimed for
+the Linux guest.  Fixing it is a Bochs change (read the VBE memory through a
+path that honours the VGA device's MMIO); it is not a kernel or hypervisor
+defect.
+
 ---
 
 ## 1. `windows-11-25h2-winpe-console.png`

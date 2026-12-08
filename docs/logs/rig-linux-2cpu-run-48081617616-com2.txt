@@ -1,0 +1,964 @@
+# CI run 48081617616 (pull_request), same job as the -com1 file: COM2, the
+# hypervisor driver own log (DEBUG_INFO profile).  Everything from the start of
+# the capture to the end: the driver banner, the KAT battery summary, the
+# deferred VMLAUNCH inside the loader ExitBootServices, and the post-EBS MODE
+# lines that prove the guest was executing in VMX non-root while the kernel
+# booted.
+#
+# What it supports: KAT 174 passed / 0 failed (static floor 170), 2 logical CPUs
+# detected, VMX initialised, deferred VMLAUNCH, EBS bookkeeping - and no
+# triple-fault, no FATAL-HALT, no VM-entry-failure and no launch-gate refusal
+# anywhere in the capture.  The boot is under the hypervisor, not a bare-metal
+# fallback.
+#
+# Trailing blanks were stripped so that git diff --check stays clean; no other
+# byte was changed.  Lines beginning with # are this header; the capture starts
+# at line 17.
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build unversioned | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Sse42Hv] CPU: GenuineIntel family 6 (0x6) model 0x17 stepping 0xA (Core 2 Penryn/Wolfdale), hardware SSE4.2=0
+[Sse42Hv] CPU gate: IA32_FEATURE_CONTROL=0x5 (lock=1 vmxon-outside-smx=1)
+[Sse42Hv] VMX caps: basic=0xD810000000002B true-ctrls=1 pin.allowed1=0x3F proc.allowed1=0xF7F9FFFE exit.allowed1=0x4003FFFF entry.allowed1=0x3FFF cr4.fixed0=0x2000 cr4.fixed1=0x427FF misc=0x401E0
+[Sse42Hv] VMX caps found: ia32e-guest=1 extint-exit=1 msr-bitmaps=1 io-bitmaps=1 cr3-exit=1 nmi-exit=1 hlt/mwait-exit=1/1 pause-exit=1 ptimer=0 wait-for-sipi=1
+[Sse42Hv] CPU gate: INFO - VMX preemption timer unavailable (pin bit 6); reason-52 RIP sampling disabled (diagnostic only)
+[Sse42Hv] CPU gate: ACCEPT - family 6 model 0x17 (Core 2 Penryn/Wolfdale), no SSE4.2, all required VMX controls present
+[Gfx] no GOP protocol installed at this point
+[Gfx] no legacy BIOS environment (IVT[0x10]=0x0, BDA[0x413]=0) - VBE disabled
+[Gfx] self-test PASS (mode validation, font, layout)
+[Sse42Hv] debug ring lap-crossing KAT PASS
+[Sse42Hv] debug transport: serial (PcdSse42HvDebugTransport=0)
+[Sse42Hv] raw CPUID.1: eax=0x1067A ebx=0x10800 ecx=0x408E3BD edx=0xBFEBFBFF (VMX=1 SSE4.1=1 SSE4.2=0 POPCNT=0)
+[Sse42Hv] x2APIC DFR write 0x0 ignored: read-only in x2APIC mode
+[Sse42Hv] x2APIC LDR write 0x42 ignored: read-only in x2APIC mode
+[Sse42Hv] x2APIC self-test OK: tpr=0x20 ldr=0x1 svr=0x10F isr=0x0 id=0
+[Sse42Hv] x2APIC forwarding self-test PASS (status=Success)
+[Sse42Hv] KAT AP-HLT-park ownership: PASS (6/6: state 0/1/2 parkable, state 3 and retired never)
+[Sse42Hv] KAT VM86 descriptor-table operand decode: PASS (12/12: 16-bit [disp16]/[bx+si]/[bp+di+d8]/[bp+d16], 32-bit [disp32]/[esi]/[SIB+d8]/[SIB+d32]/[ebp+d32], mod=3 rejected)
+[Sse42Hv] KAT VM86 HLT policy: PASS (12/12: IF=0/VIF=0 retires, IF=1 or VIF=1 parks, skip report 1..8/100k/1M)
+[Sse42Hv] KAT thunk nested PM: PASS (17/17: PE=1/PG=0 enters PM, PE=0 returns to VM86, the caller's own CR0 ends the thunk, paging inside the thunk is refused)
+[Sse42Hv] thunk nested protected mode: disabled (PcdSse42HvThunkNestedPm)
+[Sse42Hv] LMA derive self-test OK: PG&LME -> 1, PG=0 -> 0, LME=0 -> 0
+[Sse42Hv] KAT EFER fallback (PG=0 mask, shadow retained): PASS (6/6)
+[Sse42Hv] TSC: no usable reference (no ACPI PM timer, no CPUID.15H/16H) - keeping the conservative 3.2 GHz default (3200000 ticks/ms): every teardown wait over-runs on a slower part, which is the safe direction
+[KAT] === Emulator KAT harness begin ===
+[KAT] PASS POPCNT32_EAX_EBX
+[KAT] PASS POPCNT64_RAX_RBX
+[KAT] PASS POPCNT32_EAX_EBX_zero
+[KAT] PASS POPCNT32_EAX_EBX_allset
+[KAT] PASS POPCNT16_MEM_VM86
+[KAT] PASS POPCNT32_MEM_VM86_66
+[KAT] PASS POPCNT32_SSDI_VM86
+[KAT] PASS POPCNT64_MEM_RBX
+[KAT] PASS POPCNT32_MEM_ABS_MODE32
+[KAT] PASS POPCNT32_MEM_ABS_DSBASE_MODE32
+[KAT] PASS POPCNT64_REXB_R11
+[KAT]   17 POPCNT encodings match the per-encoding table
+[KAT] PASS POPCNT_ENCODINGS
+[KAT] PASS CRC32_byte_A
+[KAT] PASS CRC32_dword
+[KAT] PASS CRC32_word
+[KAT] PASS CRC32_byte_SIL_rex
+[KAT] PASS CRC32_byte_DIL_rex
+[KAT] PASS CRC32_byte_BPL_rex
+[KAT] PASS CRC32_byte_SPL_rex
+[KAT] PASS CRC32_byte_AH_norex
+[KAT] PASS CRC32_byte_CH_norex
+[KAT] PASS CRC32_byte_DH_norex
+[KAT] PASS CRC32_byte_BH_norex
+[KAT] PASS CRC32_byte_R8B
+[KAT] PASS CRC32_byte_R9B
+[KAT] PASS CRC32_byte_R10B
+[KAT] PASS CRC32_byte_R11B
+[KAT] PASS CRC32_byte_R12B
+[KAT] PASS CRC32_byte_R13B
+[KAT] PASS CRC32_byte_R14B
+[KAT] PASS CRC32_byte_R15B
+[KAT] PASS ALIGN_PCMPEQQ_UNALIGNED
+[KAT] PASS ALIGN_PCMPISTRI_UNALIGNED
+[KAT] PASS GUARD_NM_CR0_TS
+[KAT] PASS GUARD_UD_CR0_EM
+[KAT] PASS GUARD_UD_NO_OSFXSR
+[KAT] PASS GUARD_POPCNT_TS
+[KAT] PASS GUARD_CRC32_TS
+[KAT] PASS GUARD_MOVBE_TS
+[RNG] LocateProtocol(Rng)
+[RNG] LocateProtocol -> Not Found, Rng=0
+[KAT] PASS GUARD_RDRAND_TS
+[KAT] PASS GUARD_RDSEED_TS
+[KAT] PASS GUARD_XSAVE_TS
+[KAT] PASS GUARD_XSAVE_NO_OSXSAVE
+[KAT] PASS GUARD_XGETBV_NO_OSXSAVE
+[KAT] PASS GUARD_XGETBV_TS_OK
+[KAT] XSAVE RFBM=0x1: XSTATE_BV=0x1 x87_written=1 sse_written=0 (expected x87=1 sse=0)
+[KAT] PASS XSAVE_PARTIAL_X87
+[KAT] XSAVE RFBM=0x2: XSTATE_BV=0x2 x87_written=0 sse_written=1 (expected x87=0 sse=1)
+[KAT] PASS XSAVE_PARTIAL_SSE
+[KAT] XSAVE RFBM=0x3: XSTATE_BV=0x3 x87_written=1 sse_written=1 (expected x87=1 sse=1)
+[KAT] PASS XSAVE_PARTIAL_BOTH
+[KAT] PASS XSAVE_XCR0_CONTRACT
+[KAT] PASS XSAVE_XCR0_INIT_SURVIVAL
+[KAT] PASS XSAVE_XGETBV_XSS
+[KAT] PASS XSAVE_XSETBV_CPL3
+[KAT] PASS XSAVE_XRSTOR_HEADER_OK
+[KAT] PASS XSAVE_XRSTOR_COMPACTED
+[KAT] PASS XSAVE_XRSTOR_COMP_BV
+[KAT] PASS XSAVE_XRSTOR_RESERVED
+[KAT] PASS XSAVE_XRSTOR_XSTATE_BV
+[KAT] PASS XSAVE_XRSTOR_MXCSR
+[KAT] PASS XSAVE_MXCSR_RESERVED
+[KAT] PASS XSAVE_XRSTOR_PARTIAL_XMM
+[KAT] PASS DECODE_REDUNDANT_PREFIXES
+[KAT] PASS DECODE_OVERLONG_REJECTED
+[KAT] PASS GUESTMEM_AD_READ
+[KAT] PASS GUESTMEM_NO_A_ON_FAULT
+[KAT] PASS GUESTMEM_PREFLIGHT_NO_AD
+[KAT] PASS APIC_SELF_IPI_DECODE
+[KAT] self-IPI 0x83F: ICR 0x0 -> 0x0, decoder drops 0 -> 1
+[KAT] PASS APIC_SELF_IPI_ROUTES
+[KAT] PASS VM86_INT_IRET_ROUNDTRIP
+[KAT] PASS PCMPEQQ_eq_lane0_neq_lane1
+[KAT] PASS PCMPGTQ_signed
+[KAT] PASS PTEST_partial_overlap
+[KAT] PASS PMULLD_basic
+[KAT] PASS PBLENDW_imm55
+[KAT] PASS PINSRD_lane1
+[KAT] PASS PINSRQ_lane1
+[KAT] PASS PEXTRD_lane2
+[KAT] PASS PEXTRQ_lane1
+[KAT] PASS AESENC_KAT
+[KAT] PASS AESENCLAST_KAT
+[KAT] PASS AESDEC_KAT
+[KAT] PASS AESDECLAST_KAT
+[KAT] PASS AESIMC_KAT
+[KAT] PASS AESKEYGENASSIST_rcon01
+[KAT] PASS PCLMULQDQ_lo_lo
+[KAT] PASS PCLMULQDQ_lo_hi
+[KAT] PASS PCLMULQDQ_hi_hi
+[KAT] begin RDRAND
+[KAT] RDRAND first emulate done
+[KAT] PASS RDRAND_EAX_behavioral
+[KAT] PASS RDSEED_EAX_behavioral
+[KAT] PASS MOVBE_load32
+[KAT] PASS MOVBE_store32
+[KAT] PASS PCMPISTRI_equal_any
+[KAT] PASS PCMPISTRI_word_eqany
+[KAT] PASS PCMPISTRI_word_ranges_signed
+[KAT] PASS PCMPISTRI_byte_ranges_signed
+[KAT] PASS PCMPISTRI_word_eqordered
+[KAT] PASS PCMPISTRI_byte_ranges_signboundary
+[KAT] PASS PCMPISTRI_word_full_len
+[KAT] PASS PCMPISTRI_word_nomatch_idx
+[KAT] PASS PCMPISTRM_equal_any
+[KAT] PASS PCMPESTRI_equal_any
+[KAT] PASS PCMPISTRI_MEM_RAX
+[KAT] PASS PCMPEQQ_REXR_XMM8
+[KAT] PASS PCMPEQQ_MEM16_VM86
+[KAT]   257 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_ISTRI
+[KAT]   261 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_ISTRM
+[KAT]   266 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_ESTRI
+[KAT]   257 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_ESTRM
+[KAT]   8 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_MODE16
+[KAT]   259 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_POLARITY1
+[KAT]   259 PCMPxSTRx vectors match the oracle
+[KAT] PASS PCMPXSTR_POLARITY3
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x8C98639D
+[KAT] PASS CPUID_XSAVE_OSXSAVE
+[KAT] PASS CPUID_LEAF_0D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x8498639D
+[KAT] PASS CPUID_LEAF_0B
+[KAT] PASS CPUID_TOPOLOGY_SHIFT
+[KAT] PASS TSC_CALIBRATION
+[KAT] PASS CPUID_MAXPHYADDR
+[KAT] PASS CPU_GATE_CORE2
+[KAT] PASS CPU_GATE_NETBURST
+[KAT] PASS CPU_GATE_BOUNDARIES
+[KAT] PASS MSR_CORE2_PASSTHROUGH
+[KAT] PASS MSR_WRITE_BITMAP
+[KAT] PASS MSR_DEVIATION_ALLOWLIST
+[KAT] PASS VM86_LAUNCH_MASKS
+[Sse42Hv] FLIGHT dump cpu0 why=self-test(r8=0xff) #1000 reason=0 (oldest first; r8/r9 are the guest's values at that exit)
+[KAT] PASS FLIGHT_SELF_TRIGGER
+[KAT] 1048 SSE4.1 oracle rows
+[KAT]   1048 SSE4.1 rows match the Bochs oracle
+[KAT] PASS SSE41_KAT
+[KAT] PASS SSE41_COVERAGE
+[KAT] PASS SSE41_ALIGN_MOVNTDQA
+[KAT] PASS SSE41_ALIGN_BLENDPS
+[KAT] PASS SSE41_ALIGN_PMOVSXBW
+[KAT] PASS SSE41_PEXTRW_C5_MEM
+[KAT] PASS SSE41_NO_66_UD
+[KAT] PASS SSE41_FP_XM
+[KAT] PASS SSE41_PINSRQ_PEXTRQ
+[KAT] PASS VMX_PDPT_PREDICATE
+[KAT] PASS GUESTMEM_PAE_CR3
+[KAT] PASS GUESTMEM_PAE_PDPTE_RSVD
+[KAT] PASS GUESTMEM_AD_REPLACE_PERMS
+[KAT] PASS GUESTMEM_AD_REPLACE_P0
+[KAT] PASS GUESTMEM_AD_REPLACE_2M
+[KAT] PASS GUESTMEM_AD_REPLACE_NX
+[KAT] PASS GUESTMEM_AD_REPLACE_XPAGE
+[KAT] PASS XSAVE_LEGACY_FDP
+[KAT] PASS XSAVE_MASK_ZERO_ACCESS
+[KAT] PASS XSAVE_HEADER_PRESERVE
+[KAT] PASS DECODE_16BIT_ADDR67
+[KAT] PASS DECODE_REPEATED_REX
+[KAT] PASS S3_PARK_A20_STUB
+[KAT] PASS CR3_VALUE_POLICY
+[KAT] PASS DR6_SINGLE_STEP_BS
+[KAT] PASS CPUID_LEAF_0B_CORE_COUNT
+[KAT] PASS VM86_STRING_IO_PREDICATE
+[KAT] PASS NMI_ENTRY_INFO_ONE_SHOT
+[Sse42Hv] CPUID emulation failed (Device Error) at rip=0x1000 - injecting #UD with RIP unadvanced (the instruction did not retire)
+[KAT] PASS CPUID_FAILURE_NO_RIP_ADVANCE
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[Sse42Hv] XSETBV rejected (Device Error) at rip=0x1000 - injecting #GP(0) with RIP unadvanced, XCR0 unchanged
+[KAT] PASS XSETBV_EXIT_NO_RIP_ADVANCE
+[Sse42Hv] ACPI per-pass accounting KAT PASS (pass1 4/4, pass2 0/0)
+[KAT] PASS ACPI_SCAN_PER_PASS
+[KAT] PASS ARENA_BUDGET_ACCOUNTING
+[KAT] PASS PCLMULQDQ_carry
+[KAT] PASS PCLMULQDQ_lane01
+[KAT] PASS VM86_WINDOW_POLICY
+[KAT] PASS VM86_POPF_PREFIX_ORDER
+[KAT] PASS IO_INSN_LENGTH_DECODE
+[KAT] PASS STRING_IO_INDEX_WRAP
+[KAT] PASS SIPI_VECTOR_RANGE
+[KAT] PASS DIAG_RESET_SEMANTICS
+[KAT] PASS SLEEP_IO_FORMS
+[KAT] PASS S3_STUB_A20_ALL
+[KAT] PASS STRING_IO_PREFIX_RESUME
+[KAT] PASS STRING_IO_INDEX_STORE
+[KAT] PASS S3_WAKE_PDPT_BELOW_4G
+[KAT] PASS XGETBV_CPL
+[KAT] PASS AESKEYGENASSIST_EXPAND
+[KAT] PASS VM86_IMM8_OPERAND_OFFSET
+[KAT] PASS CR4_READ_SHADOW_VMXE
+[KAT] PASS SIPI_VM86_GP_INTERCEPT
+[KAT] === Summary: 174 passed, 0 failed ===
+[KAT] PASS SHA256_empty
+[KAT] PASS SHA256_bd
+[KAT] PASS SHA256_abc
+[KAT] PASS SHA256_fips448
+[KAT] PASS SHA256_fips896
+[KAT] PASS SHA256_len55
+[KAT] PASS SHA256_len56
+[KAT] PASS SHA256_len57
+[KAT] PASS SHA256_len63
+[KAT] PASS SHA256_len64
+[KAT] PASS SHA256_len65
+[KAT] PASS SHA256_len128
+[KAT] PASS SHA256_million_a
+[KAT] PASS AES128_FIPS197
+[KAT] PASS AESKEYGENASSIST_FIPS197
+[KAT] PASS AES128_FIPS197_DEC
+[KAT] PASS DRBG_UPDATE_NODATA
+[KAT] PASS DRBG_UPDATE_DATA
+[KAT] PASS MADT_TYPE0
+[KAT] PASS MADT_TYPE9_X2APIC_ID (id@+4, uid@+12)
+[KAT] PASS MADT_TYPE9_FLAGS_TRUNCATION (flags@+8, truncation)
+[KAT] PASS SLP_TYP classification (S3/S5/refuse/forward/found-unarmed)
+[Sse42Hv] ACPI _S3-removal self-test OK (renamed=4 [plain+root], s3typ=1, s5typ=0, checksum ok, idempotent; live scan: tables=0 found=0 renamed=0)
+[Sse42Hv] ACPI scan phase: entry
+[Sse42Hv] detected 2 logical CPU(s)
+[Sse42Hv] MADT: RSDP GUID not in config table (6 entries)
+[Sse42Hv] MADT: no ACPI table at driver entry - platform CPU list unavailable
+[Sse42Hv] VmxHost: image relocated orig=0x3EC5C000 new=0x3EB50000 size=0x10C000; arena=0x3EACB000 size=0x85000 (2 CPUs)
+[Sse42Hv] VmxHost: building identity page tables
+[Sse42Hv] VmxHost: 0 MMIO range(s) marked UC from the firmware memory map
+[Sse42Hv] VmxHost: host image/arena marked supervisor-only (U/S=0) in the identity map: image 0x3EB50000+0x10C000 arena 0x3EACB000+0x85000
+[Sse42Hv] VmxHost: identity PT ok[Sse42Hv] VmxHost: GDT/TSS ok[Sse42Hv] VmxHost: private IDT ok[Sse42Hv] VmxHost: IA32_VMX_MISC=0x401E0 bit8 (WAIT_FOR_SIPI) = 1 (real hardware value)
+[Sse42Hv] VmxHost: identity PML4=0x3EACB000 GDT=0x3EB0F000 TSS=0x3EB10000
+[RNG] DRBG state published to the relocated image (initialised=1, reseed=6)
+[Sse42Hv] initialising VMX...
+[Sse42Hv] VMX: IA32_FEATURE_CONTROL=0x5 (lock=1 vmxon=1)
+[Sse42Hv] VMX: VMXON region phys=0x3EB15000 aligned=1 RevId=0x2B (IA32_VMX_BASIC=0xD810000000002B) readback=0x2B
+[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0x604 (PCD 0x604), PM1b_CNT 0x0
+[Sse42Hv] host stacks: one 32768-byte-stride pool at 0x3EB1D000, 2 slot(s) - the VM-exit CPU index is pointer arithmetic from HOST_RSP
+[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x0 Rsp=0x0 Rflags=0x0
+[Sse42Hv] EFER: local=0x500 live_msr=0x500 write_status=Success readback=0x500 VMCS field usable
+[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS
+[Sse42Hv] VMX: pin MSR 0x48D=0x3F00000016 allowed0=0x16 allowed1=0x3F request=0x48 extint=optional (VM86-only arming) ptimer-allowed=no
+[Sse42Hv] VMX: pin-ctrls=0x1E (NMI exiting armed; external-interrupt exiting disarmed until a VM86 phase arms it)
+[Sse42Hv] VMX: pin-ctrls after mask=0x1E - preemption timer REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable
+[Sse42Hv] VMX: procbased ctrls readback=0x1601E37A (USE_MSR_BITMAPS bit 28 = 1, CR3-load bit15 = 1, CR3-store bit16 = 1, INVLPG bit9 = 1, PAUSE bit27 = 0, ACTIVATE_SECONDARY bit 31 = 0)
+[Sse42Hv] fetch cache: ENABLED - CR0/CR3/CR4 writes, INVLPG and EFER invalidate (INVLPG exiting accepted; CR3 load/store and CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)
+[Sse42Hv] VMX: TSC offsetting ARMED (proc=0x1601E37A, TSC_OFFSET=0x0) - guest WRMSR IA32_TSC is honoured through the offset
+[Sse42Hv] VMX: exception bitmap readback=0x40 (armed #UD=0x40; #GP is armed only while this CPU is in VM86, not at launch)
+[Sse42Hv] VMX: EFER+PAT via MSR-load lists (guest EFER=0x500 PAT=0x7040600070406, host EFER=0x500 PAT=0x7040600070406)
+[Sse42Hv] VMX: MSR auto-load/store lists armed and read back (2 entries)
+[Sse42Hv] VMX: IO bitmaps installed and PROC_USE_IO_BITMAPS (bit 25) set (proc=0x1601E37A, A=3EB18000 B=3EB19000)
+[Sse42Hv] CPU1: AP HLT park armed (HLT exiting set on this AP's VMCS; an IF=0 HLT becomes the WAIT_FOR_SIPI park)
+[Sse42Hv] VMX initialised on cpu1
+[Sse42Hv] VmxLaunchGuestForCpu ENTER: CpuIndex=1 GuestRip=0x3EC5E708 GuestRsp=0x3F0F7EE0 GuestRflags=0x46
+[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x3EC5E708 Rsp=0x3F0F7EE0 Rflags=0x46
+[Sse42Hv] EFER: local=0x500 live_msr=0x500 write_status=Success readback=0x500 VMCS field usable
+[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS
+[Sse42Hv] GS CR0=0x80010033
+[Sse42Hv] GS CR4=0x2660
+[Sse42Hv] GS CR3=0x3FC01000
+[Sse42Hv] GS EFER=0x500
+[Sse42Hv] GS RIP=0x3EC5E708
+[Sse42Hv] GS RSP=0x3F0F7EE0
+[Sse42Hv] GS RFLAGS=0x46
+[Sse42Hv] GS ACTIVITY=0x0
+[Sse42Hv] GS CS_SEL=0x38
+[Sse42Hv] GS CS_BASE=0x0
+[Sse42Hv] GS CS_LIMIT=0xFFFFFFFF
+[Sse42Hv] GS CS_AR=0xB09B
+[Sse42Hv] GS SS_SEL=0x30
+[Sse42Hv] GS SS_BASE=0x0
+[Sse42Hv] GS SS_LIMIT=0xFFFFFFFF
+[Sse42Hv] GS SS_AR=0xD093
+[Sse42Hv] GS TR_SEL=0x18
+[Sse42Hv] GS TR_BASE=0x3EB10180
+[Sse42Hv] GS TR_LIMIT=0x67
+[Sse42Hv] GS TR_AR=0x8B
+[Sse42Hv] GS GDTR_BASE=0x3F9EA000
+[Sse42Hv] GS GDTR_LIMIT=0x57
+[Sse42Hv] GS IDTR_BASE=0x3F0F80F0
+[Sse42Hv] GS IDTR_LIMIT=0xFFF
+[Sse42Hv] VMCS guest-state loaded; trampoline will issue vmlaunch
+[Sse42Hv] AP1 launched into VMX non-root (guest resumed)
+[Sse42Hv] index-check cpu=1 cpuid=1 rsp=0x3EB2CD00 pool=0x3EB1D000 slots=1051873280 gGuestCur=0x3EC32530 slotOff=1
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x1010800 (apicid=1) ecx=0x8498639D
+[[SSssee4422HHvv]]  aAlPl1 :A PCsR 3l aaucnccehsesd= 1i nrteog =V0M Xv anloune-=r0oxo0t
+r
+ip[S=s0ex432FH1v0]C FMFA0D
+T
+:[ SRsSeD4P2 HGvU]I DC PnUoItD .i1n  -c>o nefaixg= 0txa1b0l6e7 A( 6e bexn=t0rxi1e0s1)08
+0
+0[S s(ea4p2iHcvi]d =M1A)D Te:c xn=o0 xA8C4P9I8 6t3a9bDl
+e
+ [aSts ed4r2iHvve]r  CePnUt1r:y  I-F =p0l aHtLfTo r-m>  CWPAUI Tl_iFsOtR _uSnIaPvIa iplaarbkl e#
+1
+ ([fSisrem4w2aHrve]  AxP2 ApPaIrCk ;p ltahtef onremx tl oScIkPeId  sftoarr ttsh et hOiSs:  CAPPUI Ct_hBrAoSuEg[h1 0S]i=p1i,. cA)RC
+H
+_CAP_XAPIC_DISABLE reported (our own vendor, no KVM interface)
+[Sse42Hv] x2APIC capability: CPUID.1:ECX[21]=1, APIC_BASE[10]=1, MADT type-9 (x2APIC platform profile)
+[Sse42Hv] x2APIC-only platform profile selected at driver entry (PcdSse42HvForceX2ApicPlatform=TRUE); IO-APIC entry dropped (PcdSse42HvLinuxDropIoApic=TRUE)
+[Sse42Hv] MADT: RSDP GUID not in config table (6 entries)
+[Sse42Hv] FADT not found - cannot claim physical APIC mode
+[Sse42Hv] MADT-REWRITE: ARMED profile=x2apic linux_drop_ioapic=1
+[Sse42Hv] MADT: RSDP GUID not in config table (6 entries)
+[Sse42Hv] ACPI surface: no RSDP in the config table
+[Sse42Hv] MADT: RSDP GUID not in config table (6 entries)
+[Sse42Hv] MADT not found - cannot force x2APIC
+[Sse42Hv] MADT rewrite status=Not Found converted=0
+[Sse42Hv] S3ResumePrepare: PcdSse42HvS3Enable runtime value = 0 (expect 1 for armed)
+[Sse42Hv] S3 resume support present but DISABLED by PcdSse42HvS3Enable - S3 stays refused (v0.18.0 safe behaviour)
+[Sse42Hv] S3 resume support not armed (Unsupported) - S3 sleep stays refused
+[Sse42Hv] gBS->ExitBootServices hooked (original 0x3FE82DC5) - launch point: this ExitBootServices call (deferred)
+[Sse42Hv] runtime-map compat: NOT armed - firmware vendor "" is not CLOVER, so no firmware runtime driver calls gBS after ExitBootServices; the post-EBS repair (and its write over OS-owned memory) cannot happen
+[Sse42Hv] returning from DXE entry - VMXON/VMLAUNCH deferred to the OS loader's ExitBootServices call
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001H[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001H[Sse42Hv] ReadyToBoot: callback entered (S3 disarmed)
+[Gfx] GOP mode cached: 1280x800 stride=1280 fmt=0 base=0x80000000 size=0x3E8000
+[Sse42Hv] exit-summary why=ready-to-boot total=27 r10=20 r12=1 r28=1 r31=5 cpu-exits 0=0 1=27 fetchcache=on hit=1 miss=1 flush=1
+[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=5 size=4
+[Sse42Hv] ACPI checksum: FADT len=0x10C stored=0x40 sum=0x00
+[Sse42Hv] FADT: APIC_PHYSICAL claimed (flags 0x131 -> 0x80131, rev 5)
+[Sse42Hv] MADT-REWRITE: ARMED profile=x2apic linux_drop_ioapic=1
+[Sse42Hv] ACPI surface: rsdp=3FB7E000 RSDT=3FB7D000 entries=5
+[Sse42Hv] ACPI surface: [0] FACP @ 3FB7B000 len=0x10C
+[Sse42Hv] ACPI surface: FADT rev=5 flags=0x80131 apic_physical=1 apic_cluster=0
+[Sse42Hv] ACPI surface: [1] APIC @ 3FB7A000 len=0x62
+[Sse42Hv] ACPI surface: MADT type0=2 type9=0 ioapic=1 nmi=1 lapic_base=0xFEE00000 flags=0x1
+[Sse42Hv] ACPI surface: [2] HPET @ 3FB79000 len=0x38
+[Sse42Hv] ACPI surface: [3] SSDT @ 3FB78000 len=0x44
+[Sse42Hv] ACPI surface: [4] BGRT @ 3FB77000 len=0x38
+[Sse42Hv] ACPI surface: DMA remapping tables: DMAR=absent IVRS=absent (this platform has no IOMMU)
+[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=5 size=4
+[Sse42Hv] MADT found=3FB7A000 len=0x62
+[Sse42Hv] MP table: none found (no MPS fallback to suppress)
+[Sse42Hv] MADT: drop IO-APIC id 0x2 (Linux-only x2APIC policy)
+[Sse42Hv] MADT: advertise local APIC id 0x0 (uid 0x0) as x2APIC
+[Sse42Hv] MADT: advertise local APIC id 0x1 (uid 0x1) as x2APIC
+[Sse42Hv] ACPI checksum: MADT len=0x6C stored=0xA7 sum=0x00
+[Sse42Hv] ACPI checksum: RSDT len=0x38 stored=0x5B sum=0x00
+[Sse42Hv] MADT built: 2 type-9, 0 type-0, length 0x6C
+[Sse42Hv] MADT rewritten (x2APIC profile): 3 entries converted (type-0 APIC -> type-9, type-4 NMI -> type-10), 2 entries kept unchanged (IO-APIC/legacy), 0 local APIC entries dropped (not virtualized), 0 LAPIC NMIs dropped, 1 LAPIC-address override droppe[Sse42Hv] MADT rewrite status=Success converted=3
+[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=5 size=4
+[Sse42Hv] MADT verify: 2 local x2APIC entries, 0 local APIC entries
+[Sse42Hv] MADT verify: type9=2 type0=0
+[Sse42Hv] MADT gate: ReadyToBoot before VMX init - deferring the final-MADT check to the entry point
+[Sse42Hv] ACPI sleep scan deferred to ReadyToBoot - retrying
+[Sse42Hv] ACPI scan phase: entry
+[Sse42Hv] ACPI scan phase: SDT ok, len=0x38
+[Sse42Hv] ACPI scan phase: entry 0
+[Sse42Hv] ACPI scan phase: entry 1
+[Sse42Hv] ACPI scan phase: entry 2
+[Sse42Hv] ACPI scan phase: entry 3
+[Sse42Hv] ACPI scan phase: entry 4
+[Sse42Hv] ACPI sleep-state scan: 2 DSDT/SSDT table(s), _S3 found=1 (policy applied at Rea[Sse42Hv] MADT locate: rsdp=3FB7E000 sdt=3FB7D000 entries=5 size=4
+[Sse42Hv] MADT: firmware enumerates 2 processor(s)
+[Sse42Hv] VMX: IA32_FEATURE_CONTROL=0x5 (lock=1 vmxon=1)
+[Sse42Hv] VMX: VMXON region phys=0x3EB2D000 aligned=1 RevId=0x2B (IA32_VMX_BASIC=0xD810000000002B) readback=0x2B
+[Sse42Hv] VMX: I/O passthrough except PM1a_CNT 0xB004 (PCD 0x604), PM1b_CNT 0x0
+[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x0 Rsp=0x0 Rflags=0x0
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] EFER: local=0xD01 live_msr=0xD01 write_status=Device Error readback=0x0 VMCS field absent - shadow used, no further VMREAD
+[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS
+[Sse42Hv] VMX: pin MSR 0x48D=0x3F00000016 allowed0=0x16 allowed1=0x3F request=0x48 extint=optional (VM86-only arming) ptimer-allowed=no
+[Sse42Hv] VMX: pin-ctrls=0x1E (NMI exiting armed; external-interrupt exiting disarmed until a VM86 phase arms it)
+[Sse42Hv] VMX: pin-ctrls after mask=0x1E - preemption timer REFUSED (bit 6 not in allowed-1): reason-52 sampling unavailable
+[Sse42Hv] VMX: procbased ctrls readback=0x1601E37A (USE_MSR_BITMAPS bit 28 = 1, CR3-load bit15 = 1, CR3-store bit16 = 1, INVLPG bit9 = 1, PAUSE bit27 = 0, ACTIVATE_SECONDARY bit 31 = 0)
+[Sse42Hv] fetch cache: ENABLED - CR0/CR3/CR4 writes, INVLPG and EFER invalidate (INVLPG exiting accepted; CR3 load/store and CR0 PE/PG already exit, CR4 is in the key, EFER WRMSR is trapped)
+[Sse42Hv] VMX: TSC offsetting ARMED (proc=0x1601E37A, TSC_OFFSET=0x0) - guest WRMSR IA32_TSC is honoured through the offset
+[Sse42Hv] VMX: exception bitmap readback=0x40 (armed #UD=0x40; #GP is armed only while this CPU is in VM86, not at launch)
+[Sse42Hv] VMX: EFER+PAT via MSR-load lists (guest EFER=0xD01 PAT=0x7040600070406, host EFER=0xD01 PAT=0x7040600070406)
+[Sse42Hv] VMX: MSR auto-load/store lists armed and read back (2 entries)
+[Sse42Hv] VMX: IO bitmaps installed and PROC_USE_IO_BITMAPS (bit 25) set (proc=0x1601E37A, A=3EB30000 B=3EB31000)
+[Sse42Hv] VMX initialised on cpu0
+[KAT] PASS COPY_SYNC (44 field(s) in sync across 2 CPU(s))
+[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...
+[Sse42Hv] VmxLaunchGuestForCpu ENTER: CpuIndex=0 GuestRip=0x3EC654FD GuestRsp=0x3FE7E5E0 GuestRflags=0x46
+[Sse42Hv] VmxSetupVmcsGuest ENTER: GuestRip=0x3EC654FD Rsp=0x3FE7E5E0 Rflags=0x46
+[Sse42Hv] VMWRITE field=0x2806 err=2 insnerr=12
+[Sse42Hv] EFER: local=0xD01 live_msr=0xD01 write_status=Device Error readback=0x0 VMCS field absent - shadow used, no further VMREAD
+[Sse42Hv] VmxSetupVmcsGuest EXIT: returning EFI_SUCCESS
+[Sse42Hv] GS CR0=0x80010033
+[Sse42Hv] GS CR4=0x2668
+[Sse42Hv] GS CR3=0x3FC01000
+[Sse42Hv] GS EFER=0x3FC01000
+[Sse42Hv] GS RIP=0x3EC654FD
+[Sse42Hv] GS RSP=0x3FE7E5E0
+[Sse42Hv] GS RFLAGS=0x46
+[Sse42Hv] GS ACTIVITY=0x0
+[Sse42Hv] GS CS_SEL=0x38
+[Sse42Hv] GS CS_BASE=0x0
+[Sse42Hv] GS CS_LIMIT=0xFFFFFFFF
+[Sse42Hv] GS CS_AR=0xB09B
+[Sse42Hv] GS SS_SEL=0x30
+[Sse42Hv] GS SS_BASE=0x0
+[Sse42Hv] GS SS_LIMIT=0xFFFFFFFF
+[Sse42Hv] GS SS_AR=0xD093
+[Sse42Hv] GS TR_SEL=0x18
+[Sse42Hv] GS TR_BASE=0x3EB10080
+[Sse42Hv] GS TR_LIMIT=0x67
+[Sse42Hv] GS TR_AR=0x8B
+[Sse42Hv] GS GDTR_BASE=0x3F9EB000
+[Sse42Hv] GS GDTR_LIMIT=0x47
+[Sse42Hv] GS IDTR_BASE=0x3BF3BE58
+[Sse42Hv] GS IDTR_LIMIT=0xFFF
+[Sse42Hv] VMCS guest-state loaded; trampoline will issue vmlaunch
+[Sse42Hv] index-check cpu=0 cpuid=0 rsp=0x3EB24D00 pool=0x3EB1D000 slots=1051840512 gGuestCur=0x3EC323A0 slotOff=0
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x84B8639D
+[Sse42Hv] CPUID.1 -> eax=0x1067A ebx=0x10800 (apicid=0) ecx=0x84B8639D
+[Sse42Hv] ACPI S3 policy: UNARMED - \_S3 REMOVED (1 definition(s) renamed): S3 resume would wake the OS without the hypervisor, so it is not offered; S3-typed writes are refused
+[KAT] PASS VM86GP_HALT_POLICY (PcdSse42HvVm86GpHalt=0: unhandled VM86 #GP -> skip instruction + resume (shipped))
+[Sse42Hv] exit-summary why=ebs total=68 r10=45 r12=1 r28=7 r31=11 r32=4 cpu-exits 0=41 1=27 fetchcache=on hit=1 miss=1 flush=4
+[Sse42Hv] VmxHost: ExitBootServices seen - exit path runs from relocated image at 0x3EB50000
+[Sse42Hv] ExitBootServices: host state is in reserved memory - VM-exits remain fully operational
+[Sse42Hv] POSTEBS n=1 cpu0 basic=32 rip=0x1000001C cs=0x38 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTWALK va=0x1000001C cr3=0x3FC01000 pml4=0x3FC02023 pdpt=0x3FC03023 pd=0x100000E3 pt=0x0
+[Sse42Hv] POSTEBS n=2 cpu0 basic=10 rip=0x10027C1D cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTWALK va=0x10027C1D cr3=0x3FC01000 pml4=0x3FC02023 pdpt=0x3FC03023 pd=0x100000E3 pt=0x0
+[Sse42Hv] POSTEBS n=3 cpu0 basic=10 rip=0x10027C66 cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTWALK va=0x10027C66 cr3=0x3FC01000 pml4=0x3FC02023 pdpt=0x3FC03023 pd=0x100000E3 pt=0x0
+[Sse42Hv] POSTEBS n=4 cpu0 basic=31 rip=0x10027C8C cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTWALK va=0x10027C8C cr3=0x3FC01000 pml4=0x3FC02023 pdpt=0x3FC03023 pd=0x100000E3 pt=0x0
+[Sse42Hv] POSTEBS n=5 cpu0 basic=10 rip=0x10027C9B cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTEBS n=6 cpu0 basic=10 rip=0x10027CB0 cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTEBS n=7 cpu0 basic=10 rip=0x10027CBE cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTEBS n=8 cpu0 basic=10 rip=0x10027CD3 cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] POSTEBS n=9 cpu0 basic=28 rip=0x1000004D cs=0x10 cr0=0x80010033 cr3=0x3FC01000 efer=0xD01
+[Sse42Hv] MODE CR3w cpu0 rip=0x1000004D csb=0x0 cr0=0x80010033 sh0=0x80010033 cr3=0x10DBC000 sh3=0x0 sp=0 efer=0xD01 a=0x10DBC000 b=0x3FC01000 c=0x0
+[Sse42Hv] POSTEBS n=10 cpu0 basic=32 rip=0xFFFFFFFF90027BA8 cs=0x10 cr0=0x80010033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=11 cpu0 basic=10 rip=0xFFFFFFFF90027BB4 cs=0x10 cr0=0x80010033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=12 cpu0 basic=31 rip=0xFFFFFFFF90027BBD cs=0x10 cr0=0x80010033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=13 cpu0 basic=28 rip=0xFFFFFFFF90D68688 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=14 cpu0 basic=28 rip=0xFFFFFFFF90D6871C cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=15 cpu0 basic=10 rip=0xFFFFFFFF90D740D1 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=16 cpu0 basic=10 rip=0xFFFFFFFF90048435 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=17 cpu0 basic=10 rip=0xFFFFFFFF90D74117 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=18 cpu0 basic=10 rip=0xFFFFFFFF9003AAB1 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=19 cpu0 basic=10 rip=0xFFFFFFFF9003AAE7 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=20 cpu0 basic=31 rip=0xFFFFFFFF903502D2 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=21 cpu0 basic=10 rip=0xFFFFFFFF9003AB67 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=22 cpu0 basic=10 rip=0xFFFFFFFF9003AB7C cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=23 cpu0 basic=10 rip=0xFFFFFFFF9003AB8E cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=24 cpu0 basic=10 rip=0xFFFFFFFF9003ABB1 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=25 cpu0 basic=10 rip=0xFFFFFFFF9003ABBD cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=26 cpu0 basic=10 rip=0xFFFFFFFF9003AD69 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=27 cpu0 basic=10 rip=0xFFFFFFFF9003ABE8 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=28 cpu0 basic=10 rip=0xFFFFFFFF9003AC03 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=29 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=30 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=31 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=32 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=33 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=34 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=35 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=36 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=37 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=38 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=39 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=40 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=41 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=42 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=43 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=44 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=45 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=46 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=47 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=48 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=49 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=50 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=51 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=52 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=53 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=54 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=55 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=56 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=57 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=58 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=59 cpu0 basic=10 rip=0xFFFFFFFF90039A4B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=60 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=61 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=62 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=63 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=64 cpu0 basic=10 rip=0xFFFFFFFF90039A2A cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=65 cpu0 basic=10 rip=0xFFFFFFFF9003B530 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=66 cpu0 basic=10 rip=0xFFFFFFFF90039D22 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=67 cpu0 basic=10 rip=0xFFFFFFFF9003A02F cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=68 cpu0 basic=10 rip=0xFFFFFFFF9003A02F cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=69 cpu0 basic=10 rip=0xFFFFFFFF9003A02F cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=70 cpu0 basic=10 rip=0xFFFFFFFF9003EC8B cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=71 cpu0 basic=31 rip=0xFFFFFFFF9003ED03 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=72 cpu0 basic=31 rip=0xFFFFFFFF9003B59F cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=73 cpu0 basic=28 rip=0xFFFFFFFF90D7F6D0 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=74 cpu0 basic=28 rip=0xFFFFFFFF90D6871C cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=75 cpu0 basic=28 rip=0xFFFFFFFF90D6871C cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=76 cpu0 basic=28 rip=0xFFFFFFFF90D7F6D0 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=77 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=78 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=79 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=80 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=81 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=82 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=83 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=84 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=85 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=86 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=87 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=88 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=89 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=90 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=91 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=92 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=93 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=94 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=95 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=96 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=97 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=98 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=99 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=100 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=101 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=102 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=103 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=104 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=105 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=106 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=107 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=108 cpu0 basic=14 rip=0xFFFFFFFF9005E990 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=109 cpu0 basic=10 rip=0xFFFFFFFF90D74DA8 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=110 cpu0 basic=10 rip=0xFFFFFFFF90D75300 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=111 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=112 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=113 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=114 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=115 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=116 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=117 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=118 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=119 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=120 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=121 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=122 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=123 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=124 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=125 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=126 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=127 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=128 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=129 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=130 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=131 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=132 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=133 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=134 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=135 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=136 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=137 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=138 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=139 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=140 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=141 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=142 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=143 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=144 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=145 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=146 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=147 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=148 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=149 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=150 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=151 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=152 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=153 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=154 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=155 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=156 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=157 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=158 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=159 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] POSTEBS n=160 cpu0 basic=10 rip=0xFFFFFFFF900571D5 cs=0x10 cr0=0x80050033 cr3=0x10DBC000 efer=0xD01
+[Sse42Hv] guest PAT <- 0x0407050600070106 (applied at VM entry; PA0=0x6 PA1=0x1 PA4=0x6 PA5=0x5)
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF90D7F088 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x10DBC000 c=0x0
+[Sse42Hv] MSR-UNKNOWN-GP: RDMSR 0x00000140 is not an MSR this CPU has (#GP delivered, site #1)
+[Sse42Hv] EXC#1 cpu0 vec=6(#UD) rip=0xFFFFFFFF900356C3 err=0x0 cr2=0xFFFF88803FDFF000 cs=0x10 rflags=0x10246
+[Sse42Hv]   insn: 0F 01 D1 48 8B 05 CB 45 B2 00 A8 08 75 0A 48 83
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x3 rbx=0x292 rdx=0x0 rsp=0xFFFFFFFF90A03E68
+[Sse42Hv]   prev: 48 8B 05 4E BD 97 00 31 C9 48 89 C2 48 C1 EA 20
+[Sse42Hv] EXC#2 cpu0 vec=6(#UD) rip=0xFFFFFFFF90D6E9AD err=0x0 cr2=0xFFFF88803FDFF000 cs=0x10 rflags=0x10246
+[Sse42Hv]   insn: 48 0F AE 2F 31 C0 85 C0 74 04 90 0F 0B 90 48 0F
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x3 rbx=0x240 rdx=0x0 rsp=0xFFFFFFFF90A03E80
+[Sse42Hv]   prev: 0F C7 1F 31 C0 EB 0F 48 C7 C7 00 04 9B 90 31 D2
+[Sse42Hv] EXC#3 cpu0 vec=6(#UD) rip=0xFFFFFFFF900356C3 err=0x0 cr2=0xFFFF88803FDFF000 cs=0x10 rflags=0x10246
+[Sse42Hv]   insn: 0F 01 D1 48 8B 05 CB 45 B2 00 A8 08 75 0A 48 83
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x3 rbx=0x296 rdx=0x0 rsp=0xFFFFFFFF90A03ED8
+[Sse42Hv]   prev: 48 8B 05 4E BD 97 00 31 C9 48 89 C2 48 C1 EA 20
+[Sse42Hv] EXC#4 cpu0 vec=6(#UD) rip=0xFFFFFFFF9002EE73 err=0x0 cr2=0xFFFF88803FDFF000 cs=0x10 rflags=0x10246
+[Sse42Hv]   insn: F3 48 0F B8 C7 C3 CC CC CC CC 0F 1F 00 90 90 90
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x0 rbx=0xFFFF88803F815020 rdx=0x246 rsp=0xFFFFFFFF90A03EE0
+[Sse42Hv]   prev: 90 90 90 90 90 90 90 90 90 90 90 90 90 0F B6 3F
+[Sse42Hv] EXC#5 cpu0 vec=6(#UD) rip=0xFFFFFFFF901924E4 err=0x0 cr2=0xFFFF88803FDFF000 cs=0x10 rflags=0x10246
+[Sse42Hv]   insn: F3 48 0F B8 C7 48 89 C3 31 C0 85 DB 75 13 48 83
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x0 rbx=0xFFFF88803ECA1880 rdx=0x0 rsp=0xFFFFFFFF90A03D68
+[Sse42Hv]   prev: 92 9C 00 0F 82 1D FF FF FF 0F B6 3D 1C CC D8 00
+[Sse42Hv] FLIGHT dump cpu0 why=io-exit(bugcheck-banner) #1 reason=30 (oldest first; r8/r9 are the guest's values at that exit)
+[Sse42Hv]   F00 r=10 rip=0xFFFFFFFF9003E5AB rax=0x2 rcx=0x0 rdx=0x0 rdi=0xFFFFFFFF90B59C40 r8=0x0 r9=0x0
+[Sse42Hv]   F01 r=10 rip=0xFFFFFFFF9003E5D9 rax=0x2 rcx=0x0 rdx=0x2CB4304E rdi=0xFFFFFFFF90A03ED8 r8=0x0 r9=0x1
+[Sse42Hv]   F02 r=31 rip=0xFFFFFFFF9003B59F rax=0x0 rcx=0x10A rdx=0x20000000 rdi=0x0 r8=0x14 r9=0x9B
+[Sse42Hv]   F03 r=10 rip=0xFFFFFFFF90D6DC4A rax=0x5 rcx=0x0 rdx=0x0 rdi=0x0 r8=0x14 r9=0x9B
+[Sse42Hv]   F04 r=31 rip=0xFFFFFFFF9003B59F rax=0x0 rcx=0x10A rdx=0x20000000 rdi=0x1 r8=0xE9 r9=0x9C
+[Sse42Hv]   F05 r=10 rip=0xFFFFFFFF90D6E10E rax=0xD rcx=0x0 rdx=0x20000000200 rdi=0x200 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F06 r=10 rip=0xFFFFFFFF90D6E12A rax=0xD rcx=0x1 rdx=0x3 rdi=0x200 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F07 r=28 rip=0xFFFFFFFF9003A806 rax=0x6F0 rcx=0x13 rdx=0x40000 rdi=0x406F0 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F08 r=0 rip=0xFFFFFFFF900356C3 rax=0x3 rcx=0x0 rdx=0x0 rdi=0x406F0 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F09 r=10 rip=0xFFFFFFFF90D6E388 rax=0xD rcx=0x0 rdx=0x0 rdi=0xFFFFFFFF909B1448 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F10 r=0 rip=0xFFFFFFFF90D6E9AD rax=0x3 rcx=0x13 rdx=0x0 rdi=0xFFFFFFFF909B0400 r8=0xFFFFFFFF90AFA508 r9=0xA5
+[Sse42Hv]   F11 r=0 rip=0xFFFFFFFF900356C3 rax=0x3 rcx=0x0 rdx=0x0 rdi=0x406F0 r8=0xFFFFFFFF90AFA508 r9=0xA6
+[Sse42Hv]   F12 r=0 rip=0xFFFFFFFF9002EE73 rax=0x0 rcx=0x0 rdx=0x246 rdi=0x3 r8=0x1F r9=0x0
+[Sse42Hv]   F13 r=0 rip=0xFFFFFFFF901924E4 rax=0x0 rcx=0xFF rdx=0x0 rdi=0x0 r8=0xFFFFFFFFFFFFFFFF r9=0x0
+[Sse42Hv]   F14 r=0 rip=0xFFFFFFFF901924E4 rax=0x0 rcx=0xFF rdx=0x0 rdi=0x0 r8=0xFFFFFFFFFFFFFFFF r9=0x0
+[Sse42Hv]   F15 r=0 rip=0xFFFFFFFF901924E4 rax=0x0 rcx=0xFF rdx=0x0 rdi=0x0 r8=0xFFFFFFFFFFFFFFFF r9=0x0
+[Sse42Hv]   F16 r=0 rip=0xFFFFFFFF90D83A91 rax=0x0 rcx=0x0 rdx=0x8000 rdi=0x3 r8=0x0 r9=0x1
+[Sse42Hv]   F17 r=0 rip=0xFFFFFFFF901A2903 rax=0x6013B13B13C rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x200
+[Sse42Hv]   F18 r=0 rip=0xFFFFFFFF901A2903 rax=0xB0129E4129F rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F19 r=0 rip=0xFFFFFFFF901A2903 rax=0xB01F07C1F08 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x200
+[Sse42Hv]   F20 r=0 rip=0xFFFFFFFF901A2903 rax=0x901745D1746 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F21 r=0 rip=0xFFFFFFFF901A2903 rax=0x7019999999A rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F22 r=0 rip=0xFFFFFFFF901A2903 rax=0x5019999999A rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F23 r=0 rip=0xFFFFFFFF901A2903 rax=0x8012F684BDB rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F24 r=0 rip=0xFFFFFFFF901A2903 rax=0x901B4E81B4F rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F25 r=0 rip=0xFFFFFFFF901A2903 rax=0x70100000001 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x200
+[Sse42Hv]   F26 r=0 rip=0xFFFFFFFF901A2903 rax=0x701E1E1E1E2 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F27 r=0 rip=0xFFFFFFFF901A2903 rax=0x90168168169 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F28 r=0 rip=0xFFFFFFFF901A2903 rax=0xA0155555556 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F29 r=0 rip=0xFFFFFFFF901A2903 rax=0x60111111112 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F30 r=0 rip=0xFFFFFFFF901A2903 rax=0x90186186187 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F31 r=30 rip=0xFFFFFFFF9038D872 rax=0x0 rcx=0x0 rdx=0xB004 rdi=0xB004 r8=0xB005 r9=0x0
+[Sse42Hv] IO exit #1: port=0xB004 size=2 IN sleepPort=0xB004 bitmapA=0x3EB30000 byte=0x00 bit=0 ctxPort=0xB004
+[Sse42Hv] FLIGHT dump cpu0 why=io-exit(bugcheck-banner) #2 reason=30 (oldest first; r8/r9 are the guest's values at that exit)
+[Sse42Hv]   F00 r=10 rip=0xFFFFFFFF9003E5D9 rax=0x2 rcx=0x0 rdx=0x2CB4304E rdi=0xFFFFFFFF90A03ED8 r8=0x0 r9=0x1
+[Sse42Hv]   F01 r=31 rip=0xFFFFFFFF9003B59F rax=0x0 rcx=0x10A rdx=0x20000000 rdi=0x0 r8=0x14 r9=0x9B
+[Sse42Hv]   F02 r=10 rip=0xFFFFFFFF90D6DC4A rax=0x5 rcx=0x0 rdx=0x0 rdi=0x0 r8=0x14 r9=0x9B
+[Sse42Hv]   F03 r=31 rip=0xFFFFFFFF9003B59F rax=0x0 rcx=0x10A rdx=0x20000000 rdi=0x1 r8=0xE9 r9=0x9C
+[Sse42Hv]   F04 r=10 rip=0xFFFFFFFF90D6E10E rax=0xD rcx=0x0 rdx=0x20000000200 rdi=0x200 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F05 r=10 rip=0xFFFFFFFF90D6E12A rax=0xD rcx=0x1 rdx=0x3 rdi=0x200 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F06 r=28 rip=0xFFFFFFFF9003A806 rax=0x6F0 rcx=0x13 rdx=0x40000 rdi=0x406F0 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F07 r=0 rip=0xFFFFFFFF900356C3 rax=0x3 rcx=0x0 rdx=0x0 rdi=0x406F0 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F08 r=10 rip=0xFFFFFFFF90D6E388 rax=0xD rcx=0x0 rdx=0x0 rdi=0xFFFFFFFF909B1448 r8=0xFFFFFFFF90AFA508 r9=0xA3
+[Sse42Hv]   F09 r=0 rip=0xFFFFFFFF90D6E9AD rax=0x3 rcx=0x13 rdx=0x0 rdi=0xFFFFFFFF909B0400 r8=0xFFFFFFFF90AFA508 r9=0xA5
+[Sse42Hv]   F10 r=0 rip=0xFFFFFFFF900356C3 rax=0x3 rcx=0x0 rdx=0x0 rdi=0x406F0 r8=0xFFFFFFFF90AFA508 r9=0xA6
+[Sse42Hv]   F11 r=0 rip=0xFFFFFFFF9002EE73 rax=0x0 rcx=0x0 rdx=0x246 rdi=0x3 r8=0x1F r9=0x0
+[Sse42Hv]   F12 r=0 rip=0xFFFFFFFF901924E4 rax=0x0 rcx=0xFF rdx=0x0 rdi=0x0 r8=0xFFFFFFFFFFFFFFFF r9=0x0
+[Sse42Hv]   F13 r=0 rip=0xFFFFFFFF901924E4 rax=0x0 rcx=0xFF rdx=0x0 rdi=0x0 r8=0xFFFFFFFFFFFFFFFF r9=0x0
+[Sse42Hv]   F14 r=0 rip=0xFFFFFFFF901924E4 rax=0x0 rcx=0xFF rdx=0x0 rdi=0x0 r8=0xFFFFFFFFFFFFFFFF r9=0x0
+[Sse42Hv]   F15 r=0 rip=0xFFFFFFFF90D83A91 rax=0x0 rcx=0x0 rdx=0x8000 rdi=0x3 r8=0x0 r9=0x1
+[Sse42Hv]   F16 r=0 rip=0xFFFFFFFF901A2903 rax=0x6013B13B13C rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x200
+[Sse42Hv]   F17 r=0 rip=0xFFFFFFFF901A2903 rax=0xB0129E4129F rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F18 r=0 rip=0xFFFFFFFF901A2903 rax=0xB01F07C1F08 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x200
+[Sse42Hv]   F19 r=0 rip=0xFFFFFFFF901A2903 rax=0x901745D1746 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F20 r=0 rip=0xFFFFFFFF901A2903 rax=0x7019999999A rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F21 r=0 rip=0xFFFFFFFF901A2903 rax=0x5019999999A rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F22 r=0 rip=0xFFFFFFFF901A2903 rax=0x8012F684BDB rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F23 r=0 rip=0xFFFFFFFF901A2903 rax=0x901B4E81B4F rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F24 r=0 rip=0xFFFFFFFF901A2903 rax=0x70100000001 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x200
+[Sse42Hv]   F25 r=0 rip=0xFFFFFFFF901A2903 rax=0x701E1E1E1E2 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F26 r=0 rip=0xFFFFFFFF901A2903 rax=0x90168168169 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F27 r=0 rip=0xFFFFFFFF901A2903 rax=0xA0155555556 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F28 r=0 rip=0xFFFFFFFF901A2903 rax=0x60111111112 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F29 r=0 rip=0xFFFFFFFF901A2903 rax=0x90186186187 rcx=0x100000000 rdx=0xFFFFFFFF rdi=0x3 r8=0x0 r9=0x0
+[Sse42Hv]   F30 r=30 rip=0xFFFFFFFF9038D872 rax=0x0 rcx=0x0 rdx=0xB004 rdi=0xB004 r8=0xB005 r9=0x0
+[Sse42Hv]   F31 r=30 rip=0xFFFFFFFF9038D872 rax=0x0 rcx=0x0 rdx=0xB004 rdi=0xB004 r8=0xB005 r9=0x0
+[Sse42Hv] IO exit #2: port=0xB004 size=2 IN sleepPort=0xB004 bitmapA=0x3EB30000 byte=0x00 bit=0 ctxPort=0xB004
+[Sse42Hv] INIT: physical delivery suppressed to 1 AP(s) the driver owns - the sender-side launch starts this CPU
+[Sse42Hv] IPI: ICR=0x10000C500 mode=5 (INIT) vector=0x0 dest=0x1 sh=0 -> APs wait-sipi
+[Sse42Hv] INIT: physical delivery suppressed to 1 AP(s) the driver owns - the sender-side launch starts this CPU
+[Sse42Hv] IPI: ICR=0x100008500 mode=5 (INIT) vector=0x0 dest=0x1 sh=0 -> APs wait-sipi
+[Sse42Hv] AP 1: SIPI 0x99 claimed 1 -> 2 (vector published before the claim)
+[Sse42Hv] SIPI: physical delivery suppressed to 1 AP(s) the driver owns - the sender-side launch starts this CPU
+[[SSssee4422HHvv]]  SCIPPUI1::  CSPIUP1I  vveecct=o0rx=909x 9-9>  rleacuonrcdhe d( a-c>t iSvIiPtIy =k3i cwka ittoS iApPiI=C1  1a p(Ssteantdee=r2- ssiidpei Plaarukn=c1h),
+
+[WSAsIeT4_2FHOvR]_ SCIPPUI1 :p aArPk )H
+L
+[TS swea4t2cHhv ]R EITPIIR:E DI C(RH=L0Tx 1e0x0i0t0i0n6g9 9c lmeoadree=d6  -( StIhPiIs)  CvPeUc tiosr =o0wxn9e9d  dbeys tt=h0ex 1O Ss hf=r0o m- >n oAwP so ns)i
+p
+[iS-ssee4e2nH
+v
+][ SCsPeU412:H vS]I PSII PrIe:a lp-hmyosdiec aelm udlealtiivoenr ya ts upphpyrse s0sxe0d0 0t9o9 010 0A P((vse)c =t0hxe9 9d)r
+i
+ve[rS soew4n2sH v-]  tChPeU 1s:e nAdPe rl-asuindceh elda uinnc hV Ms8t6a ratts  0txh9i9s0 0C0P:U0
+
+(i[dSesnet4i2tHyv ]p aIgPiIn:g ,I CCRR=00.xr1e0a0l0=000x689090 0m0o0d3e1= 6v i(eSwI=P0Ix)3 0v eCcRt4o=r0=x02x09291  dVeMs8t6=V0mxe1= 1s hT=R0= 0-x>1 8A)P
+s
+ s[iSpsie-4s2eHevn]
+
+CPU1: VM86 interrupt arming ON (pin=0x1F exit=0x3EFFB) - external interrupts for this VM86 phase come through the IVT emulation
+[Sse42Hv] EXC#1 cpu1 vec=13(#GP) rip=0x1 err=0x0 cr2=0x0 cs=0x9900 rflags=0x30002
+[Sse42Hv]   insn: 0F 09 EA 08 10 00 98 8C C8 8E D8 8E C0 8E D0 66
+[Sse42Hv]   cr0=0x80000031 cr3=0x3EB0D000 cr4=0x2021 efer=0x0 err-valid=yes
+[Sse42Hv]   gpr: rax=0x1 rbx=0x3F0F7ED8 rdx=0xBFEBFBFF rsp=0xFFFE
+[Sse42Hv]   prev: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FA
+[Sse42Hv] EXC#2 cpu1 vec=13(#GP) rip=0x1054 err=0x0 cr2=0x0 cs=0x9800 rflags=0x30002
+[Sse42Hv]   insn: 66 9C 66 58 66 89 C3 66 35 00 00 20 00 66 50 66
+[Sse42Hv]   cr0=0x80000031 cr3=0x3EB0D000 cr4=0x2021 efer=0x0 err-valid=yes
+[Sse42Hv]   gpr: rax=0x9800 rbx=0x3F0F7ED8 rdx=0xBFEBFBFF rsp=0x601C
+[Sse42Hv]   prev: 66 EA D0 9F 09 00 08 00 F4 EB FD 90 9C 6A 00 9D
+[Sse42Hv] EXC#3 cpu1 vec=13(#GP) rip=0x1063 err=0x0 cr2=0x0 cs=0x9800 rflags=0x30002
+[Sse42Hv]   insn: 66 9D 66 9C 66 58 66 39 C3 0F 84 FB 00 66 B8 00
+[Sse42Hv]   cr0=0x80000031 cr3=0x3EB0D000 cr4=0x2021 efer=0x0 err-valid=yes
+[Sse42Hv]   gpr: rax=0x203002 rbx=0x3002 rdx=0xBFEBFBFF rsp=0x6018
+[Sse42Hv]   prev: 9D 66 9C 66 58 66 89 C3 66 35 00 00 20 00 66 50
+[Sse42Hv] EXC#4 cpu1 vec=13(#GP) rip=0x1065 err=0x0 cr2=0x0 cs=0x9800 rflags=0x230002
+[Sse42Hv]   insn: 66 9C 66 58 66 39 C3 0F 84 FB 00 66 B8 00 00 00
+[Sse42Hv]   cr0=0x80000031 cr3=0x3EB0D000 cr4=0x2021 efer=0x0 err-valid=yes
+[Sse42Hv]   gpr: rax=0x203002 rbx=0x3002 rdx=0xBFEBFBFF rsp=0x601C
+[Sse42Hv]   prev: 9C 66 58 66 89 C3 66 35 00 00 20 00 66 50 66 9D
+[Sse42Hv] EXC#5 cpu1 vec=13(#GP) rip=0x10F1 err=0x0 cr2=0x0 cs=0x9800 rflags=0x230016
+[Sse42Hv]   insn: 0F 32 66 0F BA F2 02 73 02 0F 30 66 B8 01 00 00
+[Sse42Hv]   cr0=0x80000031 cr3=0x3EB0D000 cr4=0x2021 efer=0x0 err-valid=yes
+[Sse42Hv]   gpr: rax=0x6 rbx=0x1010800 rdx=0xBFEBFBFF rsp=0x601C
+[Sse42Hv]   prev: 66 C1 E9 04 66 83 F9 0D 72 11 66 B9 A0 01 00 00
+[Sse42Hv] VM86 dt: SIPI guest LIDT at rip=0x102D addr32=0 ea=0x60 -> dsbase+ea=0x98060 limit=0x0 base=0x0
+[Sse42Hv] VM86 dt: SIPI guest LGDT at rip=0x1033 addr32=0 ea=0x30 -> dsbase+ea=0x98030 limit=0x1F base=0x98030
+[Sse42Hv] SIPI/VM86: shadow paging ON at the PE transition (guest PG=0, real CR3=0x3EB0D000 stays identity)
+[Sse42Hv] SIPI/VM86: CPU1 left VM86 at rip=0x1044 -> protected mode (cr0.real=0x80050033 view=0x50033 shadowPaging=1)
+[Sse42Hv] CPU1: VM86 interrupt arming OFF (pin=0x1E exit=0x36FFB) - external interrupts back to native guest delivery
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x9C000 rip=0x9A006
+[Sse42Hv] MODE CR3s cpu1 rip=0x9A006 csb=0x0 cr0=0x80050033 sh0=0x50033 cr3=0x3EB0D000 sh3=0x9C000 sp=1 efer=0x0 a=0x9C000 b=0x3EB0D000 c=0x0
+[Sse42Hv] MODE EFER cpu1 rip=0x9A02B csb=0x0 cr0=0x80050033 sh0=0x50033 cr3=0x3EB0D000 sh3=0x9C000 sp=1 efer=0x901 a=0x901 b=0x0 c=0x901
+[Sse42Hv] SPSTK POP cpu1 rip=0x9A02B rsp=0x9E020 rax=0x901 rcx=0xC0000080 rdx=0x0 sp=1 stk=00000000 00000000 00000000 00000000
+[Sse42Hv] AP1: CR0 access=0 reg=0 value=0x80050033 rip=0x9A032
+[Sse42Hv] MODE CR0w cpu1 rip=0x9A032 csb=0x0 cr0=0x80050033 sh0=0x50033 cr3=0x3EB0D000 sh3=0x9C000 sp=1 efer=0x901 a=0x80050033 b=0x50033 c=0x0
+[Sse42Hv] MODE SPof cpu1 rip=0x9A032 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x9C000 sh3=0x9C000 sp=0 efer=0x901 a=0x80050033 b=0x9C000 c=0x0
+[Sse42Hv] LMA derived from CR0.PG=1 EFER.LME=1 (real PG=1): guest EFER 0x901 -> 0xD01
+[Sse42Hv] MODE LMA cpu1 rip=0x9A032 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x9C000 sh3=0x9C000 sp=0 efer=0xD01 a=0x901 b=0xD01 c=0x80050033
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x10A2A000 rip=0xFFFFFFFF90027AB5
+[Sse42Hv] MODE CR3w cpu1 rip=0xFFFFFFFF90027AB5 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x9C000 sp=0 efer=0xD01 a=0x10A2A000 b=0x9C000 c=0x0
+[Sse42Hv] APIC_BASE <- 0x400 (x2APIC enabled)
+[Sse42Hv] AP1: CR3 access=1 reg=9 value=0x0 rip=0xFFFFFFFF9005E517
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x10A2A000 rip=0xFFFFFFFF9005E599
+[Sse42Hv] AP1: CR4 access=0 reg=7 value=0x406F0 rip=0xFFFFFFFF9003A806
+[Sse42Hv] EXC#6 cpu1 vec=6(#UD) rip=0xFFFFFFFF900356C3 err=0x0 cr2=0x0 cs=0x10 rflags=0x10046
+[Sse42Hv]   insn: 0F 01 D1 48 8B 05 CB 45 B2 00 A8 08 75 0A 48 83
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x3 rbx=0x86 rdx=0x0 rsp=0xFFFFC9000009BF30
+[Sse42Hv]   prev: 48 8B 05 4E BD 97 00 31 C9 48 89 C2 48 C1 EA 20
+[Sse42Hv] MSR-UNKNOWN-GP: RDMSR 0x00000140 is not an MSR this CPU has (#GP delivered, site #2)
+[Sse42Hv] EXC#7 cpu1 vec=6(#UD) rip=0xFFFFFFFF9004D318 err=0x0 cr2=0x0 cs=0x10 rflags=0x10046
+[Sse42Hv]   insn: F3 48 0F B8 C7 39 05 5D DB B0 00 0F 8C 84 04 00
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x15A10 rbx=0x0 rdx=0x3 rsp=0xFFFFC9000009BF00
+[Sse42Hv]   prev: 00 89 9B 90 48 C7 C0 10 5A 01 00 41 0F B6 3C 02
+[Sse42Hv] EXC#8 cpu1 vec=6(#UD) rip=0xFFFFFFFF9004E551 err=0x0 cr2=0x0 cs=0x10 rflags=0x10046
+[Sse42Hv]   insn: F3 48 0F B8 C7 83 F8 02 19 FF 83 E7 12 83 C7 02
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0x15A08 rbx=0x1 rdx=0xFFFF88803F900000 rsp=0xFFFFC9000009BF28
+[Sse42Hv]   prev: 90 48 C7 C0 08 5A 01 00 4C 89 04 24 0F B6 3C 02
+[Sse42Hv] EXC#9 cpu1 vec=6(#UD) rip=0xFFFFFFFF9009D720 err=0x0 cr2=0x0 cs=0x10 rflags=0x10046
+[Sse42Hv]   insn: F3 48 0F B8 C7 89 82 D0 03 00 00 F6 46 10 08 74
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0xFFFFFFFF9080CF50 rbx=0xFFFF88803ED48DC0 rdx=0xFFFF88803ED48DC0 rsp=0xFFFFC9000009BEB8
+[Sse42Hv]   prev: 48 8B 00 48 89 87 E8 03 00 00 48 8B 06 0F B6 38
+[Sse42Hv] EXC#10 cpu1 vec=6(#UD) rip=0xFFFFFFFF9009D720 err=0x0 cr2=0x0 cs=0x10 rflags=0x10046
+[Sse42Hv]   insn: F3 48 0F B8 C7 89 82 D0 03 00 00 F6 46 10 08 74
+[Sse42Hv]   cr0=0x80050033 cr3=0x10A2A000 cr4=0x26F0 efer=0xD01 err-valid=no
+[Sse42Hv]   gpr: rax=0xFFFFFFFF9080CF50 rbx=0xFFFF88803ED49B80 rdx=0xFFFF88803ED49B80 rsp=0xFFFFC900000ABE28
+[Sse42Hv]   prev: 48 8B 00 48 89 87 E8 03 00 00 48 8B 06 0F B6 38
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[[SSssee4422HHvv]]  AgPu1e:s tC RP0A Ta c<c-e s0sx=004 0r7e0g5=076 0v0a0l7u0e1=006x C(0a0p5p0l0i3e3d  raitp =V0Mx FeFnFtFrFyF;F FP9A000=30Ax761 6P
+A
+[1S=s0ex412 HPvA]4 =A0Px16:  PCAR53= 0axc5c)e
+s
+s=1 reg=0 value=0x0 rip=0xFFFFFFFF9005EB19
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x10A2A000 rip=0xFFFFFFFF9005EB1C
+[Sse42Hv] AP1: CR3 access=1 reg=0 value=0x0 rip=0xFFFFFFFF9005EB19
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x10A2A000 rip=0xFFFFFFFF9005EB1C
+[Sse42Hv] AP1: CR0 access=0 reg=7 value=0x80050033 rip=0xFFFFFFFF9003A716
+[Sse42Hv] guest PAT <- 0x0407050600070106 (applied at VM entry; PA0=0x6 PA1=0x1 PA4=0x6 PA5=0x5)
+[Sse42Hv] MSR-UNKNOWN-GP: RDMSR 0xC0011029 is not an MSR this CPU has (#GP delivered, site #3)
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x0 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x0 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x3ECB4000 rip=0xFFFFFFFF9005E0F6
+[Sse42Hv] MODE CR3w cpu1 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x9C000 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x10A2A000 rip=0xFFFFFFFF9005E0F6
+[Sse42Hv] MODE CR3w cpu1 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x10A2A000 sh3=0x9C000 sp=0 efer=0xD01 a=0x10A2A000 b=0x3ECB4000 c=0x0
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x3ECB4000 rip=0xFFFFFFFF9005E0F6
+[Sse42Hv] MODE CR3w cpu1 rip=0xFFFFFFFF9005E0F6 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3ECB4000 sh3=0x9C000 sp=0 efer=0xD01 a=0x3ECB4000 b=0x10A2A000 c=0x0
+[Sse42Hv] AP1: CR3 access=0 reg=0 value=0x10A2A000 rip=0xFFFFFFFF9005E0F6
+[Sse42Hv] MODE C[RS3swe 4c2pHuv1]  rMiOpD=E0 xCFRF3FwF FcFpFuF09 0r0i5pE=00Fx6F FcFsFbF=F0FxF09 0c0r50E=00Fx68 0c0s5b0=003x30  schr00==00xx8800005500003333  csrh30==00xx1800A025A0000303  schr33==00xx93CE0D0A00 0s0p0= 0s he3f=e0rx=00 xsDp0=10  ae=f0exr1=00Ax2DA0010 0a =b0=x03xE3DEAC0B040000 0b =c0=x01x00A
+2
+A000 c=0x0
+[Sse[4S2sHev4]2 HAvP]1 :M OCDRE3  CaRc3cwe scsp=u00  rreigp==00 xvFaFlFuFeF=F0FxF39E0C6B041060902  rcispb==00xxF0F FcFrF0F=F0Fx98000055E000F363
+
+[sShs0e=402xH8v0]0 5M0O0D3E3  CcRr33w= 0cxp3uE1D Ar1i0p0=00 xsFhF3F=F0FxF0F Fs9p0=005 Ee0fFe6r =c0sxbD=001x 0a =c0rx03=E0DxA810000500 0b3=30 xs3hE0D=A00x080000 5c0=003x30
+c
+[rS3s=e04x23HEvC]B 4M0O0D0E  sChR33=w0 xc9pCu000 0r ispp==00x FeFfFeFrF=F0FxFD90016 0a1=908x33 EcCsBb4=000x00  bc=r00x=100xA820A0050000 3c3= 0sxh00
+=
+[0Sxs8e04025H0v0]3 3A Pc1r:3 =C0Rx33 EaDcAc0e0s0s0= 0s hr3e=g0=x00  vsapl=u0e =e0fxe1r0=A02xAD00010  ar=i0px=30ExDFAF0F0F0F0F FbF=900x035EED0AF160
+0
+0 [Scs=e04x20H
+v
+][S sMeO4D2EH vC]R 3MwO DcEp uC1R 3rwi pc=p0ux0F FrFiFpF=F0FxFF9F0F0F5FEF0FFF69 0c6s0b1=609x20  ccsrb0==00xx08 0c0r500=003x38 0s0h500=003x38 0s0h500=003x38 0c0r530=003x31 0cAr23A=000x03 EsDhA31=000x09 Cs0h030= 0sxp0= 0s pe=f0e re=f0exrD=001x Da0=10 xa1=00Ax23AE0D0A01 0b0=00 xb3=E0CxB34E0D0A00 0c0=00 xc0=
+0
+x0
+[Sse42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF90601983 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3EDA0000 sh3=0x0 sp=0 efer=0xD01 a=0x3EDA0000 b=0x3EDA1000 c=0x0
+[[SSssee4422HHvv]]  AMPO1D:E  CCRR33 wa cccpeus0s =r0i pr=e0gx=F0F FvFaFlFuFeF=900x630E1C6B9420 0c0s br=i0px=00 xcFrF0F=F0FxF8F0F095000053E30 Fs6h
+0
+=0[xS8s0e04520H0v3]3  McOrD3E= 0CxR33EwD Ac1p0u010  rsihp3==00xxF0F FsFpF=F0F Fe9f0e0r5=E00xFD60 1c sab==00xx30E DcAr100=000x 8b0=005x030E3D3A 0s0h000= 0cx=800x005
+0
+0[3S3s ec4r23H=v0]x 3MEOCDBE4 0C0R03 ws hc3p=u00x 9rCi0p0=00 xsFpF=F0F FeFfFeFr9=006x0D10918 3a =c0sxb3=E0CxB04 0c0r00 =b0=x08x01005A020A3030 0s hc0==00xx08
+0
+[0S5s0e04323H vc]r 3A=P01x:3 ECDRA30 0a0c0c esshs3==00 xr0e gs=p0= 0v aelfueer==00xx1D00A12 Aa0=000x 3rEiDpA=000x0F0F FbF=F0FxF3FE9D0A0150E000F 6c
+=
+0x[0S
+s
+e4[2SHsve]4 2MHOvD]E  MCORD3Ew  CcRp3uw1  crpiup0= 0rxiFpF=F0FxFFFFFFFF9F0F0F5FE900F660 1c6s9b2= 0cxs0b =c0rx00= 0cxr800=005x08003035 0s0h303= 0sxh800=005x08003035 0c0r333= 0cxr130=A02xA30E0D0A 1s0h030= 0sxh93C=000x00  sspp==00  eeffeerr==00xxDD0011  aa==00xx130EAD2AA1000000  bb==00xx33EECDBA40000000  cc==00xx00
+
+[
+S[sSes4e24H2vH]v ]A PM1O:D EC RC3R 3awc ccepsus0= 0r irpe=g0=x0F FvFaFlFuFeF=F09x036E0C1B948030 0c srbi=p0=x00x FcFrF0F=F0FxF8F090050050E303F 6s
+h
+0=[0Sxs8e04025H0v0]3 3M OcDrE3 =C0Rx33wE DcAp0u010 0r isph=30=x0FxF0F FsFpF=F0F 9e0f0e5rE=00Fx6D 0c1s ba==00xx03 EcDrA00=000x08 0b0=500x033E3D As1h000=00 xc8=000x500
+0
+3[3S scer432=H0vx]3 EMCOBD4E0 0C0R 3swh 3c=p0ux09 Cr0i0p0= 0sxpF=F0F FeFfFeFrF=900x6D00116 9a2= 0cxs3bE=C0Bx400 0c0r 0b==00xx81000A520A003030  sch=00=x00x
+8
+[0S0s5e04023H3v ]c rA3P=10:x 3CERD3A 1a0c0c0e sssh=30= 0rxe0g =s0p =v0a leufee=r0=x01x0DA021A 0a0=00 xr3iEpD=A01x0F0F0F FbF=F0FxF39E0D0A50E000F06
+c
+=0[Sxs0e
+4
+[2SHsve]4 2MHOvD]E  MCORD3Ew  CcRp3uw1  crpiup0= 0rxiFpF=F0FxFFFFFFFF9F0F0F5FE900F660 1c9s8b3= 0cxs0b =c0rx00= 0cxr800=005x08003035 0s0h303= 0sxh800=005x08003035 0c0r333= 0cxr130=A02xA30E0D0A 0s0h030= 0sxh93C=000x00  sspp==00  eeffeerr==00xxDD0011  aa==00xx130EAD2AA0000000  bb==00xx33EECDBA41000000  cc==00xx00
+
+
+[Ss[eS4s2eH4v2]H vA]P 1M:O DCER 3C Ra3cwc ecspsu=00  rriepg==00x FvFaFlFuFeF=F0Fx930E6C0B14609020  crsibp==00xx0F FcFrF0F=F0FxF890000550E003F36
+s
+h0[S=s0ex4820H0v5]0 0M3O3D Ec rC3R=30wx 3cEpDuA11 0r0i0p =s0hx3F=F0FxF0F FsFpF=900 0e5fEe0rF=60 xcDs0b1= 0ax=00 xc3rE0D=A01x080000 5b0=003x33 EsDhA00=000x08 0c0=500x003
+3
+[ Scsre34=20Hxv3]E CMBO4D0E0 0C Rs3hw3 =c0pxu90C 0r0i0p =s0px=F0F FeFfFeFrF=F09x0D60011 9a8=30 xc3sEbC=B04x000 0c rb0==00xx1800A025A0000303  cs=h00x=00
+x
+[8S0s0e54020H3v3]  cArP31=:0 xC3RE3D Aa0c0c0e0s ss=h03 =r0exg0= 0s pv=a0l ueef=e0rx=100xAD20A10 0a0= 0rxi3pE=D0Ax0F0F0F0F FbF=F0Fx930E0D5AE100F060
+
+c[=S0sxe04
+2
+[HSvs]e 4M2OHDvE]  CMRO3DwE  cCpRu31w  rcippu=00 xrFiFpF=F0FxFFFFFF9F0F0F5FEF09F066 0c1s6b9=20 xc0s bc=r00x=00 xc8r000=500x083030 5s0h003=30 xs8h000=500x083030 5c0r033=30 xc1r03A=20Ax030E0D As1h030=00 xs9hC30=000x 0s ps=p0= 0e feefre=r0=x0Dx0D10 1a =a0=x01x03AE2DAA010000 0b =b0=x03xE3CEBD4A000000 0c =c0=x00x
+0
+[
+S
+[sSes4e24H2vH]v ]M OMDOED EC RC3Rw3 wc pcup1u 0r irpi=p0=x0FxFFFFFFFFFFFFFF9F090056E001F968 3c scbs=b0=x00x 0c rc0r=00=x08x08005005003033 3s hs0h=00=x08x08005005003033 3c rc3r=30=x03xE3CEBD4A000000 0s hs3h=30=x09xC00 0s0p =s0p =e0f eerf=e0rx=D00x1D 0a1= 0ax=30ExD3AE0C0B0400 0b0= 0bx=30ExD1A01A020A00 0c0= 0cx=00
+x
+0
+[
+[SSssee4422HHvv]]  MMOODDEE  CCRR33ww  ccppuu01  rriipp==00xxFFFFFFFFFFFFFFFF990060051E609F26  ccssbb==00xx00  ccrr00==00xx8800005500003333  sshh00==00xx8800005500003333  ccrr33==00xx31E0DAA21A000000  sshh33==00xx09 Cs0p0=00  sepf=e0r =e0fxeDr0=10 xaD=001x 3aE=D0Ax11000A02 Ab0=000x 3bE=D0Ax030E0C0B 4c0=000x 0c
+=
+[0Sxs0e
+4
+2Hv] MODE CR3w cpu0 rip=0xFFFFFFFF90601983 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3EDA0000 sh3=0x0 sp=0 efer=0xD01 a=0x3EDA0000 b=0x3EDA1000 c=0x0
+[[SSssee4422HHvv]]  MMOODDEE  CCRR33ww  ccppuu10  rriipp==00xxFFFFFFFFFFFFFFFF99000650E106F962  ccssbb==00xx00  ccrr00==00xx8800005500003333  sshh00==00xx8800005500003333  ccrr33==00xx33EECDBA41000000  sshh33==00xx90C 0s0p0= 0s pe=f0e re=f0exrD=001x Da0=10 xa3=E0DxA31E0C0B04 0b0=00 xb3=E0DxA1000A020A 0c0=00 xc0=
+0
+x[0S
+s
+e42Hv] MODE CR3w cpu0 rip=0xFFFFFFFF90601983 csb=0x0 cr0=0x80050033 sh0=0x80050033 cr3=0x3EDA0000 sh3=0x0 sp=0 efer=0xD01 a=0x3EDA0000 b=0x3EDA1000 c=0x0

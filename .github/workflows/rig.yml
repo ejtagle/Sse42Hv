@@ -913,19 +913,32 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # Boot: Linux 2-CPU arm.  Replaces the missing Clover /init arm: the kernel
-  # must boot under VMX and bring both vCPUs up.
+  # Boot: Linux 2-CPU arm.  Replaces the missing Clover /init arm: the loader
+  # publishes boot_params (cmdline, e820, ACPI RSDP, initrd, screen_info), the
+  # kernel boots under VMX from the initramfs and brings both vCPUs up, the
+  # guest init runs and prints GUEST: DONE, and the same boot paints tty0 into
+  # the Bochs VBE framebuffer so BX_VGA_RGB can capture it.
+  #
+  # GATING since 2026-12-08.  Hosted history, recorded in docs/CI.md:
+  #   * the 2026-12-07 runs compiled for the runner compiler's default target
+  #     (x86-64-v3/BMI2) and died on SHLX/SARX before any printk reached the
+  #     console - fixed by CONFIG_MCORE2 plus build-time assertions;
+  #   * 47998966971 (c8e7a77) booted the kernel to a VFS panic: the loader
+  #     published ramdisk_image/ramdisk_size but left
+  #     boot_params.hdr.type_of_loader zero, and the kernel discards an initrd
+  #     whose loader field is zero (arch/x86/kernel/setup.c,
+  #     early_reserve_initrd/reserve_initrd);
+  #   * 48081617616 (fd871d9) is the first run with the type_of_loader fix, the
+  #     PCI VGA and the fbcon assertions: the kernel accepted the initramfs,
+  #     ran /init, the guest printed GUEST: DONE and the assertion step exited
+  #     0 with an empty assertion-errors.txt.  continue-on-error was removed
+  #     after that run, so from now on a regression here is a red `rig` gate.
   # ---------------------------------------------------------------------------
   boot-linux-2cpu:
-    name: boot Linux 2-CPU guest - EXPERIMENTAL, not required (guest boot unverified)
+    name: boot Linux 2-CPU guest - kernel, initramfs, /init, fbcon
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The guest infrastructure builds, but no CI run has booted the real
-    # kernel end to end yet.  docs/CI.md records the loader defects that
-    # blocked it and their fix.  Keep the arm visible without turning the
-    # required rig gate red until a run's own assertions pass.
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit
@@ -963,7 +976,13 @@ jobs:
           # S3 arm), and this arm only needs SMP: run the S3-off x2APIC
           # firmware.  The x2APIC arm asserts the x2APIC evidence from it.
           cp rig/ovmf/OVMF-ci-x2.fd rig/ovmf/OVMF.fd
-          bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
+          # --pci-vga: without a PCI VGA adapter the firmware has no GOP, the
+          # loader can only describe VGA text mode, and the kernel ends up on
+          # "Console: colour dummy device" with no fb0 - the screenshot is then
+          # impossible, not just missing.  assert-rig.ps1 asserts the GOP's VESA
+          # LFB and fbcon, and cross-checks the geometry BX_VGA_GEOM reads
+          # against the mode the loader published.
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux --pci-vga \
             --guest rig/guest/guest-normal.bin \
             --marker "GUEST: DONE" --timeout 600 2>&1 | tee rig/run-rig.log
 
@@ -1023,19 +1042,56 @@ jobs:
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
-      - name: Convert the framebuffer capture if the guest painted one
+      - name: Convert the framebuffer capture, or name why there is none
         if: always()
         run: |
           set -uo pipefail
-          if [ -s rig/vga.rgb ]; then
-            # 1280x800x32 is the OVMF GOP mode run-rig.sh captures; the loader
-            # logs the geometry it actually put in screen_info, so a mismatch is
-            # visible in com1.out next to this artifact.
-            python3 tools/raw2png.py rig/vga.rgb rig/vga.png 1280 800 32 \
-              && ls -l rig/vga.png || echo "raw2png failed"
-          else
-            echo "no framebuffer capture (the guest did not reach a framebuffer console)"
+          # Measured, twice, in this session and recorded in
+          # docs/screenshots/README.md: Bochs patch 0003's BX_VGA_RGB hook reads
+          # the guest's VBE linear framebuffer through
+          # DEV_MEM_READ_PHYSICAL(), and this Bochs build answers 0xFF for the
+          # whole 4,096,000-byte frame - at the PCI BAR the loader publishes
+          # (0x80000000) and at Bochs' own legacy base (0xE0000000).  The
+          # framebuffer console itself works (the kernel's own log says
+          # "fb0: VESA VGA frame buffer device" / "Console: switching to colour
+          # frame buffer device"), so what is missing is the *host-side capture
+          # hook*, not the guest's screen.  Publishing a white PNG as "the
+          # guest's screen" would be a lie, so this step publishes nothing in
+          # that case and says so; it must not fail the arm, whose claim is
+          # carried by the serial evidence.
+          if [ ! -s rig/vga.rgb ]; then
+            echo "::warning title=NO FRAMEBUFFER CAPTURE::rig/vga.rgb is missing"
+            exit 0
           fi
+          if [ ! -s rig/vga-geom.txt ]; then
+            echo "::warning title=NO CAPTURE GEOMETRY::rig/vga-geom.txt is missing"
+            exit 0
+          fi
+          geom="$(sed -n 's/^vga-geom=\([0-9][0-9]*\)x\([0-9][0-9]*\)x\([0-9][0-9]*\),0x[0-9A-Fa-f][0-9A-Fa-f]*$/\1 \2 \3/p' rig/vga-geom.txt)"
+          if [ -z "$geom" ]; then
+            echo "::warning title=BAD CAPTURE GEOMETRY::$(cat rig/vga-geom.txt)"
+            exit 0
+          fi
+          set -- $geom
+          if python3 - "$1" "$2" "$3" <<'PY'
+          import sys
+          from collections import Counter
+          data = open('rig/vga.rgb', 'rb').read()
+          top = Counter(data).most_common(1)[0]
+          pct = 100.0 * top[1] / max(1, len(data))
+          print("vga.rgb: %d bytes; dominant byte 0x%02x covers %.2f%%" % (len(data), top[0], pct))
+          # A screen with a console on it is nowhere near uniform.  >99% one
+          # byte means the hook read an address nothing answers for.
+          sys.exit(0 if pct > 99.0 else 1)
+          PY
+          then
+            echo "::warning title=CAPTURE HOOK BROKEN::BX_VGA_RGB returned a flat frame (no screen content). Bochs patch 0003 reads the VBE LFB through DEV_MEM_READ_PHYSICAL and this build answers 0xFF; the framebuffer console itself is up (fb0 + fbcon in com1.out). No PNG is published for this run."
+            rm -f rig/vga.png
+            exit 0
+          fi
+          python3 tools/raw2png.py rig/vga.rgb rig/vga.png "$1" "$2" "$3"
+          ls -l rig/vga.rgb rig/vga.png
+          echo "::notice title=FRAMEBUFFER CAPTURE::$(stat -c%s rig/vga.png) B PNG at $1x$2x$3"
 
       - name: Upload the serial captures and Bochs log
         if: always()

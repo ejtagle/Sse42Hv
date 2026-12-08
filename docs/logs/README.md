@@ -15,6 +15,8 @@ target machine.
 
 | file | source | commit | date | what it shows |
 |---|---|---|---|---|
+| [`rig-linux-2cpu-run-48081617616-com1.txt`](rig-linux-2cpu-run-48081617616-com1.txt) | **CI**, `rig` run `48081617616`, job `boot-linux-2cpu` | `fd871d9` | 2026-12-08 | **The Linux guest boot, observed.**  COM1 from the loader's first line.  `hdr.type_of_loader=0x...ff` (the 2026-12-08 fix - without it the kernel discards the initrd), `screen_info: VESA LFB 1280x800x32 lfb=0x80000000 pitch=5120` (the firmware has a real GOP thanks to `--pci-vga`), and then the kernel's **own** log: `RAMDISK: [mem 0x214f5e90-0x214f6fff]`, `Move RAMDISK from ... to 0x3ff6f000`, `smp: Brought up 1 node, 2 CPUs`, `Unpacking initramfs...`, `Console: switching to colour frame buffer device 160x50`, `fb0: VESA VGA frame buffer device`, `Run /init as init process` - followed by the guest init: `GUEST: entry build=2cpu`, `GUEST: kver=...`, `GUEST: cmdline=...`, `GUEST: cpuinfo processors=2`, `GUEST: online=[0-1]`, `GUEST: madt type9=0 type0=0`, `GUEST: X2APIC-ABSENT` (this arm runs the xAPIC profile), `GUEST: SMP-OK`, `GUEST: DONE`.  No `Kernel panic`, no `VFS: Cannot open root device` |
+| [`rig-linux-2cpu-run-48081617616-com2.txt`](rig-linux-2cpu-run-48081617616-com2.txt) | same run/job | `fd871d9` | 2026-12-08 | COM2, the whole driver log of that same boot: `[KAT] === Summary: 174 passed, 0 failed ===` (static floor 170), `detected 2 logical CPU(s)`, `initialising VMX`, `launching BSP guest (VMLAUNCH, deferred)`, `ExitBootServices: host state is in reserved memory`, and the post-EBS `MODE CR3w` stream with `efer=0xD01` showing the kernel executing in VMX non-root.  No triple-fault marker, no `FATAL-HALT`, no VM-entry failure, no launch-gate refusal |
 | [`rig-linux-2cpu-run-47889048264-com2.txt`](rig-linux-2cpu-run-47889048264-com2.txt) | **CI**, `rig` run `47889048264`, job `boot-linux-2cpu` | `3032dd0` | 2026-12-07 | **The run that named the silence.**  COM2 with the bounded post-`ExitBootServices` handoff trace on: one line per VM exit with reason, guest RIP, CR0/CR3/EFER and a page walk.  It shows the kernel reaching `reset_early_page_tables`, `__early_make_pgtable` (the early `#PF` for `__va(boot_params)` being handled), `load_ucode_bsp`, and then `#UD` at `cgroup_init_subsys+0xca` (`C4 E2 79 F7 D2`, **SHLX**) followed by `#UD` inside `vsnprintf+0xa9` (`C4 E2 42 F7 ..`, **SARX**) until the machine dies.  BMI2 instructions in a Penryn guest: the CI kernel was built for the runner compiler's default `-march` (x86-64-v3), not for the emulated CPU |
 | [`bootmenu-linux-run-47883925461-com1.txt`](bootmenu-linux-run-47883925461-com1.txt) | **CI**, `rig` run `47883925461`, job `bootmenu-linux` | `4ded1f0` | 2026-12-07 | COM1 from the loader's first line: the loader's whole **handoff description** - `cmd_line_ptr` and the command-line bytes (`earlyprintk=serial,ttyS0,115200`, `earlycon=uart8250,io,0x3f8`, `console=tty0 console=ttyS0`), `hdr.version`/`code32_start`, the initrd image/size in `boot_params`, `acpi_rsdp`, all 35 e820 entries (base/len/type), `screen_info`, and the **native EFER programming** (`0x500 -> 0xD01`, SCE|NXE) - then `ExitBootServices` and the jump.  The real 6.10.14 kernel is entered at `0x10000000` and prints **nothing** for 600 s |
 | [`bootmenu-linux-run-47883925461-com2.txt`](bootmenu-linux-run-47883925461-com2.txt) | same run/job | `4ded1f0` | 2026-12-07 | COM2: `exit-summary why=ebs total=52` (the deferred VMLAUNCH inside the loader's `ExitBootServices`), `MODE CR3w cpu0 rip=0x1000004D ... efer=0xD01` (the kernel's first CR3 write now runs with NX enabled; the same line read `efer=0x500` in run 47861236365), **no `MODE EFER` line** (the kernel's own `Setup EFER` write is skipped because the value is already there), and `[Gfx] VBE 4F03 refused` - this chain has no VBE linear framebuffer, which is why `screen_info` describes VGA text |
@@ -26,6 +28,18 @@ target machine.
 | [`bootmenu-linux-local-com2.txt`](bootmenu-linux-local-com2.txt) | same run | same | 2026-12-07 | COM2: the driver's handoff proof for that `ExitBootServices` - `exit-summary why=ebs total=52` and the `MODE CR3w` / `MODE EFER` lines showing the guest still executing at the kernel entry.  The image ships the **prod** profile (`DEBUG_ERROR`), so the INFO banner and the KAT summary are not on the wire (the arm asserts the menu's own `driver ACTIVE - KAT passed` line instead) |
 
 The WinPE cell's framebuffer capture (`winpe-output/bootmenu-console.png`, 4,783 B) is **blank**: the boot ended before a graphics console existed, so it is published as evidence of that fact, not as a WinPE screenshot.
+
+There is **no Linux screenshot** either, and for a different reason: the guest's
+framebuffer console does come up (both `fb0: VESA VGA frame buffer device` and
+`Console: switching to colour frame buffer device` are in the COM1 log above),
+but the host-side capture hook cannot read that framebuffer.  Bochs patch `0003`
+reads it with `DEV_MEM_READ_PHYSICAL()`, and this Bochs build answers `0xFF` for
+the whole 4,096,000-byte frame - measured at the PCI BAR the loader publishes
+(`0x80000000`) and at Bochs' own legacy VBE base (`0xE0000000`), i.e. two runs
+whose `vga.rgb` was 100 % `0xFF`.  The capture step in `rig.yml` detects a flat
+frame, publishes nothing and emits a `CAPTURE HOOK BROKEN` warning; the arm's
+claim is carried by the serial evidence, which is what this directory holds.  See
+`docs/screenshots/README.md`.
 
 ## What the CI runs publish (artifact names to link)
 
