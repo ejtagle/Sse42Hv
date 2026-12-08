@@ -485,6 +485,7 @@ Read MSR `0x3A` from ring 0 and branch on it. This is one instruction and comple
 | `0x1` | locked, VT-x off | **what this board does when setup question `0x1557` is disabled.** This boot is dead; enable the item and reboot, or patch the ROM (§9.4) |
 | `0x4` | unlocked, VT-x on | already usable |
 | `0x5` | locked, VT-x on | **what this board does when `0x1557` is enabled.** Already usable |
+| `0x3` | locked, `VMXON` only inside SMX | the SMX variant at SLAB `0x12DDD`; usable only from SMX code |
 
 On this board, expect **`0x1`** with the item hidden/disabled and **`0x5`** with it enabled —
 not the `0x0` the first pass predicted. The way in is therefore the setup item itself
@@ -1226,7 +1227,7 @@ python tools/bios/audit_decoded.py   # the 0x3A / CPUID.1:ECX[5] audit of §14.5
 | Range | Size | Content | Evidence |
 |---|---|---|---|
 | `0x00030`–`0x020838` | 133 128 B | **AMI95 part `0x11` "P6 Microcode"** (stored, not compressed): 28 Intel microcode updates occupying 118 784 B, the rest 1 KiB-grid padding and one unexplained 2 KiB record (§10.7) | 28 headers with `HeaderVersion=1`, BCD date, CPUID signature, `LoaderRevision=1`, and a **dword sum of exactly 0** over `TotalSize` |
-| `0x020840`–`0x07E751` | 384 786 B | **compressed parts of the AMIBIOS8 chain**: SLAB `0x20854` (200 028 B), `0xF2` `0x515C4`, `0xF5` `0x62544`, PCI ROM `0x6ADD4`, Setup Client `0x731DC`, Multilanguage `0x78878`, ADM `0x7CF5C` | part headers + successful LH5 decode (§14.3/§14.4) |
+| `0x020840`–`0x07E751` | 384 785 B | **compressed parts of the AMIBIOS8 chain**: SLAB `0x20854` (200 028 B), `0xF2` `0x515C4`, `0xF5` `0x62544`, PCI ROM `0x6ADD4`, Setup Client `0x731DC`, Multilanguage `0x78878`, ADM `0x7CF5C` | part headers + successful LH5 decode (§14.3/§14.4) |
 
 The chain also owns parts *outside* that region (`0xB0000` Memory Sizing, `0xB9330` PCI ROM,
 `0xCB914` Interface, `0xCC0D0`… Font/LOGO/ROM-ID, `0xBFC64` SLIC, `0xC0510` ADM Font,
@@ -1522,9 +1523,9 @@ the first pass's "decorative or absent" conclusion is refuted.
 ### 14.6 What it means
 
 1. **The BIOS locks `IA32_FEATURE_CONTROL` on every boot.** With the item enabled the MSR ends
-   at `0x00000005` (locked + `VMXON outside SMX`, or `0x2`/`0x5` on the SMX path), with the
-   item disabled it ends at `0x00000001` (locked, VT-x off). A ring-0 driver arriving later
-   cannot change that.
+   at `0x00000005` (locked + `VMXON outside SMX`; the SMX path at `0x12DDD` produces `0x3` or
+   `0x5` instead), with the item disabled it ends at `0x00000001` (locked, VT-x off). A ring-0
+   driver arriving later cannot change that.
 2. **The runtime `wrmsr` recipe of §6.3 only works if the gate did not run** (MSR reads
    `0x0`/`0x4`), which on this board should not happen after POST.
 3. **The usable route is the setup item.** Enable "Intel(R) Virtualization Tech" (question
