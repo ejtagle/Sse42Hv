@@ -1,15 +1,27 @@
-# hw/bios - known-board BIOS tables
+# hw/bios - known-board BIOS tables and the runtime ROM analyser
 
-`known-boards.json` is the machine-readable result of the ten-version VT-x
-analysis for the ASUS P5G41T-M LX.  It is the table the future
-"detect and flip" feature should consult; the human-readable version and the
-evidence are in
-[`docs/ASUS_AMI_MSR3A_VTX_TRACE.md`](../../docs/ASUS_AMI_MSR3A_VTX_TRACE.md)
-section 17.
+Two things live here:
+
+* `known-boards.json` — the machine-readable result of the ten-version VT-x
+  analysis for the ASUS P5G41T-M LX.  **It is a confirmation table only**: the
+  feature's analyser (`vtx_rom_analyse.c`) never reads it, and a ROM that is not
+  in the table still gets a full answer, labelled as derived rather than
+  confirmed.  The human-readable version and the evidence are in
+  [`docs/ASUS_AMI_MSR3A_VTX_TRACE.md`](../../docs/ASUS_AMI_MSR3A_VTX_TRACE.md)
+  section 17.
+* `vtx_rom_analyse.c/.h`, `vtx_rom_read.c/.h`, `vtx_types.h` — the VT-x
+  auto-enable milestone 1: a host-testable ROM analyser that derives the CMOS
+  byte/bit and the checksum that covers it from the image itself, and a
+  read-only flash reader.  See
+  [`docs/VTX_ROM_ANALYSER.md`](../../docs/VTX_ROM_ANALYSER.md).  No CMOS or flash
+  write exists in this milestone.
 
 No ROM is committed here.  The file stores only SHA-256 hashes, offsets and
 derived fields.  The ROMs are third-party firmware; reproduce them from the
 ASUS packages and verify the hash before using a row.
+
+The section below documents `known-boards.json`; the analyser and its tests are
+documented in `docs/VTX_ROM_ANALYSER.md`.
 
 ## Schema
 

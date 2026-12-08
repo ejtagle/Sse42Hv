@@ -1,0 +1,467 @@
+/** @file
+  VT-x auto-enable, milestone 1: derive the CMOS bit that gates IA32_FEATURE_CONTROL
+  from a ROM image, and nothing else.
+
+  WHAT THIS MODULE IS
+  -------------------
+  Given a flash image in memory it answers one question:
+
+      "which CMOS byte/bit does this firmware read to decide whether to enable
+       VT-x, and which checksum covers that byte?"
+
+  ...or it refuses, with a named reason.  It never writes anything, never reads
+  a device, and never looks at a database: every fact it returns was derived
+  from the bytes it was given, and every fact carries the offset it came from.
+
+  It exists because the ROM tells the truth: the AMI POST gate loads a 16-bit
+  setup token right before it calls the setup reader, and the Award/Phoenix
+  F-segment carries the expanded setup-item records with their cmosIndex and
+  cmosMask in plain sight.  Both are facts about THIS image, so no per-version
+  table is needed and none is used - hw/bios/known-boards.json is a test-only
+  cross-check, never an input here.
+
+  THE TWO CORES, AND WHY THEY ARE NOT SYMMETRIC
+  ---------------------------------------------
+  AMI AMIBIOS8 keeps the MSR-0x3A writer in the SLAB part, which is LH5
+  compressed in the flash image.  Reaching it therefore needs an LH5 decoder
+  in C; this file carries one (a from-scratch port of tools/bios/lh5.py,
+  validated byte-for-byte against it, see tools/bios/test_vtx_analyser.py).
+
+  Award/Phoenix 6.00PG keeps the item table in _ITEM.BIN, which POST expands
+  into the F-segment (segment 0xF000, physical 0xF0000-0xFFFFF) *with
+  relocation*: the raw ROM does not contain the 25-byte records, and no
+  expander is implemented here.  What this module can do - and all it claims -
+  is parse a live F-segment dump supplied by the caller.  Without one it
+  refuses; it does not guess.
+
+  WHERE IT RUNS
+  -------------
+  The module is freestanding C: no libc, no allocation, no recursion, no
+  floating point.  The caller supplies two buffers (see VTX_WORKSPACE) and the
+  image.  The same source is compiled by the host test with VTX_HOST_BUILD and
+  by the firmware with <Uefi.h>.  VtxReadRom() - the code that actually reads
+  the flash at runtime - lives in vtx_rom_read.c and is not part of this
+  module's host build; see its header for why.
+
+  WHAT IT DOES NOT DO (milestone 1)
+  ---------------------------------
+  No CMOS read, no CMOS write, no flash write, no reset.  Those are milestone
+  2 and every one of them is gated on this module's answer plus a verify-
+  before-write check on the live CMOS (docs/CMOS_TOGGLE_DESIGN.md section 4).
+
+  Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#ifndef VTX_ROM_ANALYSE_H_
+#define VTX_ROM_ANALYSE_H_
+
+#include "vtx_types.h"
+
+//
+// Version of the answer this module produces.  Bumped when a field changes
+// meaning, so a caller that logs it can tell two runs apart.
+//
+#define VTX_ROM_ANALYSIS_VERSION  1u
+
+//
+// The largest number of ROM parts the AMIBIOS8 chain walk will follow.  The
+// measured images have 21 or 22 links (one of them the known false entry at
+// 0xB9308, see docs/ASUS_AMI_MSR3A_VTX_TRACE.md section 14.3); 64 is room to
+// grow without letting a corrupt chain spin.
+//
+#define VTX_MAX_PARTS             64u
+
+//
+// The largest number of SLAB blocks the container parse will accept.  The
+// measured images have 42; the bound keeps a corrupt header from overrunning
+// the span array.
+//
+#define VTX_MAX_BLOCKS            128u
+
+//
+// The largest exclusion table read from a decoded SLAB.  The measured table
+// has 76 entries; anything above this bound is treated as "not a table".
+//
+#define VTX_MAX_EXCLUSIONS        128u
+
+//
+// Diversity bounds.  A writer set larger than this, or a checksum set larger
+// than 2, is not a shape this module knows and is refused rather than
+// truncated.
+//
+#define VTX_MAX_WRITERS           4u
+#define VTX_MAX_CHECKSUMS         2u
+#define VTX_MAX_EVIDENCE          64u
+#define VTX_MAX_EXCLUSION_BYTES   256u
+
+//
+// LH5 (LZHUFF5) table sizes, from the codec ("-lh5-", LHA):
+//   DICBIT 13, MAXMATCH 256, THRESHOLD 3, NP 14, NT 19, NC 510.
+// 510+128+4096+256+1024+1024 UINT16 = 14 076 bytes of scratch.  It lives in
+// the caller's workspace so the decode path allocates nothing and recurses
+// nowhere.
+//
+#define VTX_LH5_C_LEN     510u
+#define VTX_LH5_PT_LEN    0x80u
+#define VTX_LH5_C_TABLE   4096u
+#define VTX_LH5_PT_TABLE  256u
+#define VTX_LH5_TREE      1024u
+#define VTX_LH5_NC        510u
+#define VTX_LH5_NP        14u
+#define VTX_LH5_NT        19u
+#define VTX_LH5_MAXMATCH  256u
+#define VTX_LH5_THRESHOLD 3u
+#define VTX_LH5_DICSIZ    0x1000u
+
+#define VTX_OFFSET_NONE   0xFFFFFFFFu
+
+/**
+  The LH5 decoder's scratch.  Opaque to callers; keep it inside VTX_WORKSPACE.
+**/
+typedef struct {
+  CONST UINT8  *Src;
+  UINT32       SrcLen;
+  UINT32       Pos;
+  UINT16       BitBuf;
+  UINT8        SubBitBuf;
+  UINT8        BitCount;
+  UINT16       CLen[VTX_LH5_C_LEN];
+  UINT16       PtLen[VTX_LH5_PT_LEN];
+  UINT16       CTable[VTX_LH5_C_TABLE];
+  UINT16       PtTable[VTX_LH5_PT_TABLE];
+  UINT16       Left[VTX_LH5_TREE];
+  UINT16       Right[VTX_LH5_TREE];
+} VTX_LH5_STATE;
+
+/**
+  Caller-supplied scratch for one analysis.
+
+  DecodeBuffer must be at least as large as the largest part the image
+  declares in its ExpSize field (384 095 bytes for the measured 1 MiB ASUS
+  images; a caller that wants a fixed size should provide 512 KiB).  When a
+  needed part is larger the analysis refuses with VTX_REFUSED_WORKSPACE_SMALL
+  instead of producing a partial decode.
+
+  Lh5 is written and read only by the decoder; the caller must not touch it.
+**/
+typedef struct {
+  UINT8  *DecodeBuffer;
+  UINTN   DecodeSize;
+  VTX_LH5_STATE  Lh5;
+} VTX_WORKSPACE;
+
+/**
+  Which firmware core produced the answer.
+**/
+typedef enum {
+  VTX_CORE_UNKNOWN = 0,
+  VTX_CORE_AMI95,                  ///< AMIBIOS8 / AMI95 part chain ("AMIBIOSC")
+  VTX_CORE_PHOENIX_AWARD_600PG     ///< Award 6.00PG container with the Phoenix banner
+} VTX_CORE;
+
+/**
+  What the analysis found, if it found anything.
+**/
+typedef enum {
+  VTX_TARGET_NONE = 0,
+  VTX_TARGET_AMI_CMOS,
+  VTX_TARGET_AWARD_CMOS
+} VTX_TARGET;
+
+/**
+  Which CMOS bank the derived index lives in.
+
+  The bank is not decoration: a logical byte >= 0x80 is reached through ports
+  0x72/0x73 as index-0x80, and the ROM's own reader proves that split (it
+  compares the logical byte with 0x80 and subtracts it).  A module that
+  ignored the bank would set the wrong bit on this board.
+**/
+typedef enum {
+  VTX_BANK_NONE = 0,
+  VTX_BANK_STANDARD,               ///< logical 0x00..0x7F, ports 0x70/0x71
+  VTX_BANK_EXTENDED                ///< logical 0x80..0xFF, ports 0x72/0x73
+} VTX_CMOS_BANK;
+
+/**
+  A checksum that covers setup bytes, as the image itself computes it.
+**/
+typedef enum {
+  VTX_CHECKSUM_NONE = 0,
+  VTX_CHECKSUM_AMI_3E3F,           ///< 0x3E/0x3F: sum of 0x37..bound minus a table
+  VTX_CHECKSUM_AMI_2E2F,           ///< 0x2E/0x2F: sum of 0x10..0x2D
+  VTX_CHECKSUM_AWARD_2E2F          ///< 0x2E/0x2F: sum of 0x10..0x2D (Award loop)
+} VTX_CHECKSUM_KIND;
+
+/**
+  One derived checksum, with the bytes it is stored in and the range it covers.
+
+  Start/End are LOGICAL CMOS byte indices, inclusive.  Storage is big-endian:
+  StorageHi holds bits 15:8 and StorageLo bits 7:0, for every checksum in this
+  family (proved from the writers' own mov/call sequences).
+**/
+typedef struct {
+  VTX_CHECKSUM_KIND Kind;
+  UINT8             StorageHi;
+  UINT8             StorageLo;
+  UINT8             Start;
+  UINT8             End;
+  UINT8             LastSummed;     ///< last byte actually summed after exclusions
+  UINT16            BytesSummed;    ///< how many bytes enter the sum
+  BOOLEAN           CoversTarget;   ///< TRUE when the derived byte is inside the sum
+  UINT32            Site;           ///< see the field comment in VTX_ROM_ANALYSIS
+  UINT16            ExclusionCount;
+  UINT8             Exclusions[VTX_MAX_EXCLUSION_BYTES];
+} VTX_CHECKSUM;
+
+/**
+  A refusal reason.  The numeric code is what tests assert on; the string is
+  what a log shows.  VTX_OK is the only non-refusal.
+**/
+typedef enum {
+  VTX_OK = 0,
+  VTX_REFUSED_ROM_TOO_SMALL,
+  VTX_REFUSED_UNKNOWN_CORE,
+  VTX_REFUSED_WORKSPACE_SMALL,
+  VTX_REFUSED_AMI_NO_ABC,
+  VTX_REFUSED_AMI_BAD_CHAIN,
+  VTX_REFUSED_AMI_LH5_FAILED,
+  VTX_REFUSED_AMI_NO_SLAB,
+  VTX_REFUSED_AMI_NO_POST_CSEG,
+  VTX_REFUSED_AMI_NO_WRITER,
+  VTX_REFUSED_AMI_AMBIGUOUS_WRITER,
+  VTX_REFUSED_AMI_WRITER_SHAPE,
+  VTX_REFUSED_AMI_NO_CROSS_CHECK,
+  VTX_REFUSED_AMI_NO_DECODER,
+  VTX_REFUSED_AMI_NO_BANK_ROUTE,
+  VTX_REFUSED_AMI_NO_CHECKSUM,
+  VTX_REFUSED_AMI_CHECKSUM_NOT_COVER,
+  VTX_REFUSED_AMI_NO_ITEM_STRING,
+  VTX_REFUSED_AWARD_NOT_AWARD,
+  VTX_REFUSED_AWARD_NO_SYSTEM_BIOS,
+  VTX_REFUSED_AWARD_NO_CHECKSUM,
+  VTX_REFUSED_AWARD_NEEDS_FSEG,
+  VTX_REFUSED_AWARD_NO_ITEM,
+  VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
+  VTX_REFUSED_AWARD_ITEM_OUTSIDE,
+  VTX_REFUSAL_MAX
+} VTX_REFUSAL;
+
+/**
+  One derived fact, with the exact byte it came from.
+
+  Three offset spaces are kept apart on purpose, because collapsing them is
+  how "the analyser found it" turns into "the analyser found something":
+
+    RomOffset      offset in the ROM image the caller passed in, or
+                   VTX_OFFSET_NONE when the fact is not a literal ROM byte
+                   (all AMI code lives LH5-compressed);
+    PartRomOffset  offset in the ROM image of the payload of the part the fact
+                   was decoded from, or VTX_OFFSET_NONE;
+    DecodedOffset  offset inside that decoded part, or VTX_OFFSET_NONE.
+
+  So an AMI fact always satisfies: it is at DecodedOffset of the part whose
+  payload starts at PartRomOffset.  An Award fact found in the raw image uses
+  RomOffset; an Award fact found in a decoded member uses PartRomOffset +
+  DecodedOffset.
+**/
+typedef struct {
+  CONST CHAR8  *Fact;              ///< static text naming the fact
+  UINT32       RomOffset;
+  UINT32       PartRomOffset;
+  UINT32       DecodedOffset;
+  UINT32       Value;
+  UINT32       Aux;
+} VTX_EVIDENCE;
+
+/**
+  The answer, or the reason there is none.
+**/
+typedef struct {
+  UINT32       Version;
+  VTX_TARGET   Target;
+  VTX_CORE     Core;
+  CHAR8        Vendor[24];
+  CHAR8        BiosVersion[40];
+
+  //
+  // --- AMI container (VTX_CORE_AMI95) ---
+  //
+  UINT32       AmiAbcRomOffset;    ///< "AMIBIOSC" header offset in the image
+  UINT16       AmiAbcVersion;      ///< the four ASCII version digits, e.g. 0x3038 for "0800"
+  UINT16       AmiPartCount;
+  UINT16       AmiPartsDecoded;
+  UINT16       AmiPartsRejected;   ///< LH5 failures that did not stop the analysis
+  UINT32       AmiSlabPartRomOffset;  ///< ROM offset of the SLAB part's payload
+  UINT32       AmiSlabSize;           ///< decoded SLAB length
+  UINT32       AmiPostCsegDecoded;    ///< decoded-SLAB offset of the POST_CSEG block
+  UINT32       AmiPostCsegSize;
+  UINT32       AmiRunCsegDecoded;     ///< decoded-SLAB offset of the RUN_CSEG block
+
+  //
+  // --- the answer ---
+  //
+  UINT16       SetupToken;         ///< the mov ax,<imm16> the writer loads
+  UINT8        FieldWidth;         ///< token width in bits (0 means 16)
+  VTX_CMOS_BANK Bank;
+  UINT8        CmosIndex;          ///< port index inside the bank
+  UINT16       CmosMask;
+  UINT8        CmosBit;            ///< lowest bit of CmosMask
+  UINT32       WriterCount;
+  UINT32       WriterSites[VTX_MAX_WRITERS];   ///< decoded-SLAB offsets (AMI)
+  UINT32       TokenSites[VTX_MAX_WRITERS];    ///< decoded-SLAB offsets (AMI)
+  UINT32       SetupReaderAddress; ///< (segment << 16) | offset of the lcall target
+  UINT16       CrossCheckToken;    ///< the second, different-width token
+  UINT32       CrossCheckSite;     ///< decoded-SLAB offset of its mov ax,<token>
+
+  //
+  // --- checksums ---
+  //
+  UINT8        ChecksumCount;
+  VTX_CHECKSUM Checksums[VTX_MAX_CHECKSUMS];
+  VTX_CHECKSUM_KIND ChecksumKind;  ///< the one that covers the target
+  UINT32       ChecksumSites[2];   ///< same space as Checksums[].Site
+  UINT8        CoverageStart;
+  UINT8        CoverageEnd;
+  BOOLEAN      CoverageCoversTarget;
+
+  //
+  // --- Award item (VTX_CORE_PHOENIX_AWARD_600PG, F-segment route) ---
+  //
+  UINT32       AwardMemberCount;       ///< LHA members the table walk accepted
+  UINT32       AwardSystemBiosRomOffset; ///< ROM offset of the 0x5000 payload
+  UINT32       AwardSystemBiosSize;    ///< its decoded size
+  UINT32       AwardChecksumRomOffset; ///< ROM offset of the 0x2E/0x2F loop
+  UINT16       AwardStatus;            ///< ItemAward.status (bit 0x8000 = hidden in awdbedit's model)
+  UINT8        AwardBiosDefault;
+  UINT8        AwardSetupDefault;
+  UINT32       AwardRecordFsegOffset;  ///< offset of the record inside the F-segment dump
+  UINT32       AwardLabelFsegOffset;   ///< offset of the resolved label string it points at
+
+  //
+  // --- provenance and verdict ---
+  //
+  UINT32       EvidenceCount;
+  VTX_EVIDENCE Evidence[VTX_MAX_EVIDENCE];
+  BOOLEAN      Refused;
+  VTX_REFUSAL  Refusal;
+  CONST CHAR8  *Reason;            ///< static text; never NULL
+  CHAR8        ReasonDetail[96];   ///< optional dynamic detail; always NUL-terminated
+} VTX_ROM_ANALYSIS;
+
+/**
+  Analyse one ROM image.
+
+  @param[in]  Rom          The image.  Never written.
+  @param[in]  RomSize      Its size in bytes.
+  @param[in]  FSegment     Optional live F-segment dump (0xF0000..0xFFFFF), or
+                           NULL when the caller has none.  Only the Award core
+                           consumes it; passing it for an AMI image is harmless.
+  @param[in]  FSegmentSize Its size (at most 64 KiB; a larger buffer is read as
+                           the first 64 KiB).
+  @param[in]  Work         Caller scratch; see VTX_WORKSPACE.
+  @param[out] Result       Filled in on every path, including refusals.
+
+  @retval TRUE   Result->Refused is FALSE and Target names the derived bit.
+  @retval FALSE  Result->Refused is TRUE and Result->Reason says why.
+**/
+BOOLEAN
+VtxRomAnalyse (
+  IN  CONST UINT8   *Rom,
+  IN  UINTN         RomSize,
+  IN  CONST UINT8   *FSegment OPTIONAL,
+  IN  UINTN         FSegmentSize,
+  IN  VTX_WORKSPACE *Work,
+  OUT VTX_ROM_ANALYSIS *Result
+  );
+
+/**
+  One AMIBIOS8 part, as the chain describes it.
+
+  Exposed because the host test harness has to decode every part of an image to
+  prove the C LH5 decoder byte-identical to tools/bios/lh5.py, and it must do so
+  through the same walk and the same decoder the analyser uses - a second
+  implementation in the test would prove nothing.
+**/
+typedef struct {
+  UINT32   Offset;        ///< part header, ROM offset
+  UINT32   DataOffset;    ///< payload, ROM offset
+  UINT32   PayloadSize;   ///< bytes of payload in the image
+  UINT32   ExpSize;       ///< decoded size (compressed parts)
+  UINT8    PartId;
+  BOOLEAN  Stored;        ///< payload is verbatim (IsComprs bit 7, or a CIM-X id)
+} VTX_AMI_PART;
+
+/**
+  Walk the AMIBIOS8 part chain of an image.
+
+  @param[out] PartCount  Number of parts stored in Parts.
+  @retval FALSE  no "AMIBIOSC" header, or the chain leaves the image or loops.
+**/
+BOOLEAN
+VtxAmiPartWalk (
+  IN  CONST UINT8   *Rom,
+  IN  UINT32        RomSize,
+  OUT VTX_AMI_PART  *Parts,
+  IN  UINT32        Capacity,
+  OUT UINT32        *PartCount
+  );
+
+/**
+  Decode one part.
+
+  A stored part is returned as a view into Rom (no copy, nothing to free).  A
+  compressed part is LH5-decoded into Work->DecodeBuffer, which must be at least
+  as large as the part's ExpSize.
+
+  @param[out] Data       Decoded bytes.
+  @param[out] DataSize   Their length (== ExpSize for compressed parts).
+  @param[out] Consumed   Packed bytes the decoder read (compressed parts only).
+  @retval FALSE  the payload leaves the image, does not fit the buffer, or the
+                 LH5 stream is not valid.
+**/
+BOOLEAN
+VtxAmiPartDecode (
+  IN  CONST UINT8        *Rom,
+  IN  UINT32             RomSize,
+  IN  CONST VTX_AMI_PART *Part,
+  IN  VTX_WORKSPACE      *Work,
+  OUT CONST UINT8        **Data,
+  OUT UINT32             *DataSize,
+  OUT UINT32             *Consumed
+  );
+
+/**
+  The static name of a refusal code (never NULL, always ASCII).
+**/
+CONST CHAR8 *
+VtxRefusalName (
+  IN VTX_REFUSAL Refusal
+  );
+
+/**
+  The static name of a core (never NULL).
+**/
+CONST CHAR8 *
+VtxCoreName (
+  IN VTX_CORE Core
+  );
+
+/**
+  The static name of a checksum kind (never NULL).
+**/
+CONST CHAR8 *
+VtxChecksumName (
+  IN VTX_CHECKSUM_KIND Kind
+  );
+
+/**
+  The static name of a CMOS bank (never NULL).
+**/
+CONST CHAR8 *
+VtxBankName (
+  IN VTX_CMOS_BANK Bank
+  );
+
+#endif // VTX_ROM_ANALYSE_H_

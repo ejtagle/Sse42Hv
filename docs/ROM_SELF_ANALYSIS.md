@@ -1,8 +1,16 @@
 # Runtime ROM self-analysis: reading the flash and deriving the VT-x CMOS bit without a database
 
-**Status: design only. Nothing in this document has been implemented in firmware, and
-nothing in it has been run on the board.** It is the written plan that a later change would
-follow. Every claim below carries a label:
+**Status (updated): milestone 1 is implemented.** The analyser and the read-only
+flash reader described here now exist as `hw/bios/vtx_rom_analyse.c` and
+`hw/bios/vtx_rom_read.c`; they are host-tested against the eleven AMI images
+(231 parts decoded byte-identically against `tools/bios/lh5.py`) and against
+generated fixtures in CI, and they write nothing. See
+[`VTX_ROM_ANALYSER.md`](VTX_ROM_ANALYSER.md) for what was implemented, the
+per-ROM verdicts, the Award F-segment gap and what remains. The design below is
+kept as written: it is what the implementation follows.
+
+**Original status: design only, written before the implementation.** Every claim
+below carries a label:
 
 * **[proved]** — established by decoding/inspecting an artefact in this workspace, with the
   evidence named (file, offset, bytes).

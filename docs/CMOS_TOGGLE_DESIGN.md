@@ -546,6 +546,13 @@ machine before the write. If it does not, the answer is `REFUSED_CHECKSUM`, not 
   the delta/recompute agreement.
 * The ROM hashes and the ten-version derivation are in
   `docs/ASUS_AMI_MSR3A_VTX_TRACE.md` §17 and `hw/bios/known-boards.json`.
+* The runtime side of this design now exists for the read/derive half:
+  `hw/bios/vtx_rom_analyse.c` derives the byte, the bit and the checksum from a
+  ROM image (and from a live F-segment for the Award core), and
+  `hw/bios/vtx_rom_read.c` is the read-only flash reader of
+  `docs/ROM_SELF_ANALYSIS.md` §2.  Both are host-tested;
+  `docs/VTX_ROM_ANALYSER.md` reports the verdicts and the CI coverage.  The
+  P0 gate, the write and the reset remain unimplemented (milestone 2).
 * Award: the checksum bytes are at `0x1EEF40` in both `713D1P53.rom`
   (`C92151B7…52DE77`) and `713D1S50.rom` (`093426DC…F655C05`), byte-identical; the
   disassembly above is the complete loop.
