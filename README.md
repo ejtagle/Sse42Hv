@@ -49,6 +49,24 @@ WinPE, no Microsoft file, freely redistributable.  It is 257.5 MiB because
 FAT32 requires at least 65525 clusters and the driver's NV store needs 4 KiB
 clusters - the arithmetic is in [`hw/release/README.md`](hw/release/README.md).
 
+## Installing: from no OS to a disk that boots without the stick
+
+The image above boots a machine that has no OS.  Getting an OS **installed** and
+then booting it **from the disk** through this project's chain - no stick in the
+drive afterwards - is a second, separate flow: the OS must install in **UEFI**
+mode (GPT plus a FAT32 ESP), and then the boot manager's `A` screen writes stage
+1 into the disk's protective MBR, DUET's boot sector into the ESP and the four
+chain files onto it, reading every byte back before it reports success.
+
+The procedure, what each step looks like, and what the feature deliberately does
+**not** do (Windows 11 Setup's TPM 2.0 / Secure Boot / CPU checks, and why this
+project does not emulate them; blank-disk partitioning) is
+[`docs/INSTALL_FLOW.md`](docs/INSTALL_FLOW.md).  It is not Windows-specific: any
+OS that installs in UEFI mode and creates a FAT32 ESP works the same way.  The
+flow is verified in **emulation only** - see
+[Project status](#8-project-status) for the authoritative list of what has and
+has not run on hardware.
+
 ## 1. What it is
 
 `Sse42HvDxe` is a single X64 UEFI driver (`Sse42HvDxe.inf`, module type

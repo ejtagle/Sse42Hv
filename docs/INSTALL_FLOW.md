@@ -1,0 +1,508 @@
+# Installing an OS on a blank disk, then booting it without a USB stick
+
+This page is the **user-facing procedure**: a machine with no OS, a blank disk,
+one Core 2 board, and the goal of an installed OS that boots **from the disk**
+through this project's boot chain - no stick in the drive afterwards.
+
+The tool is the boot manager on the hypervisor stick (`A` on its menu).  It
+writes the legacy-BIOS half of the chain into the **ESP and protective MBR of a
+GPT disk that already has a Windows-style layout**, which is exactly what an OS
+installer produces when it installs in UEFI mode.  It does not partition a blank
+disk (see [section 7](#7-what-is-not-available-installing-to-a-blank-disk)).
+
+> **Status: this flow is verified in emulation only.**  Every measured result
+> behind it is Bochs 3.1 + SeaBIOS with `cpu: model=core2_penryn_t9600`; no
+> board has run the install feature, no real Windows-created ESP has been
+> installed to, and a full Windows 11 installation has never been completed on
+> any hardware.  `README.md` §8 stays authoritative, and
+> [`hw/install/README.md`](../hw/install/README.md) is the design record with the
+> per-arm evidence.  Section [8](#8-what-is-unproven-and-what-a-first-board-attempt-should-watch)
+> lists what a first board attempt should watch for.
+
+---
+
+## 1. The flow, in order
+
+Two media are involved, and they are not interchangeable:
+
+| medium | what it is | what it is for |
+|---|---|---|
+| **the hypervisor stick** | the release image `Sse42Hv_BootUSB.img`, written in **raw/DD mode** (`README.md`, "Download") | boots the chain on a legacy BIOS; carries `\EFILDR20`, `\EFIVAR.BIN`, `\Sse42HvDxe.efi`, `\EFI\BOOT\BOOTX64.EFI` (this project's boot manager); the manager's `A` screen writes those to the disk |
+| **the OS installer** | Windows 11 media (or any UEFI OS installer) | does the partitioning and the file copy; it must install in **UEFI** mode |
+
+The sequence, and what each step should look like:
+
+| # | you do | you should see |
+|---|---|---|
+| 1 | boot the hypervisor stick (BIOS boot menu: USB-HDD) | this project's boot menu: the `Sse42Hv` splash/table, `hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied`, the volume/entry table, and the key line `[Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [A] Install  [R/Esc] Rescan` |
+| 2 | boot the OS installer from that menu (select its entry, `Enter`) | the installer's own first screen: Windows Setup, or a Linux distro's boot menu.  The manager loads `\Sse42HvDxe.efi` **before** starting the loader, so the installer runs inside the firmware the driver has prepared, and the deferred VMLAUNCH fires in that loader's own `ExitBootServices` |
+| 3 | install the OS normally, choosing the blank disk | the installer partitions as **GPT**: ESP + MSR + OS partition (Windows also adds its recovery partition).  It copies the OS, writes its own EFI boot files, then **reboots** |
+| 4 | let it reboot | **nothing boots.**  No OS, no menu, no error attributable to this project - the disk simply has no legacy boot path yet.  This is expected; see below |
+| 5 | boot the hypervisor stick again, press **`A`**, select the disk the installer just created, press **`I`**, type `INSTALL` | the install screen with the disk list and the selected disk's details; then the confirmation screen naming every byte range; then the result screen: `SUCCEEDED - every write was read back and compared` and `Verdict now: healthy` |
+| 6 | reboot, **remove the stick** | the disk boots on its own: stage 1 -> the ESP's boot sector -> `\EFILDR20` -> DUET -> the boot manager -> `\Sse42HvDxe.efi` -> the OS loader you select.  The OS finishes its own post-reboot installation/OOBE from here |
+
+Step 3 is only the installer's **first** phase.  Windows Setup partitions and
+copies the image, reboots, and continues from the booted OS (specialisation,
+then OOBE); Linux installers likewise reboot into the installed system.  Steps
+4-6 are what happens in that gap: the installer needs a bootable disk for its
+second phase, and giving it one is exactly what step 5 does.  Under the chain
+the second phase therefore runs with the hypervisor already active - the point
+of the whole exercise.
+
+A note on step 2: the **menu** does not need the installer at first paint, but
+it can only list the volumes the firmware has enumerated, and `R`/`Esc` re-reads
+that list rather than the USB bus.  If the installer is not in it, a rescan will
+not add it - see [section 2](#2-the-stick-swap-what-resc-really-does).
+
+### Why step 4 boots nothing
+
+The installed disk is **GPT/UEFI**.  A legacy BIOS does not read a GPT; it
+loads LBA 0 and executes the code in bytes 0..445 of the protective MBR.  On a
+disk a UEFI installer created, those bytes are **zeroes** - the installer writes
+the protective MBR for UEFI firmware to find, not a boot program for a BIOS (it
+is also the only state besides this feature's own bytes that the `A` screen
+accepts, which is what makes the post-install disk installable in the first
+place).  The ESP exists and contains a perfectly good
+`\EFI\BOOT\BOOTX64.EFI`, but on a legacy boot **nothing executes it**: the path
+from LBA 0 to the ESP is the piece that is missing, and on this machine only
+this project's stage 1 provides it.
+
+Depending on the board the symptom varies - "no bootable device", a hang, or the
+disk not being offered as a boot device at all - and none of them is a fault in
+the installer or in the disk.  The OS is installed; it is just unreachable.
+
+### Why step 6 boots, without the stick
+
+The `A` screen writes the missing path in three parts (the full list of written
+byte ranges is on the confirmation screen):
+
+1. **stage 1** into `LBA 0, bytes 0..445` - the MBR code area.  On a stock
+   UEFI-created GPT disk that area is zeroes, which the installer accepts; bytes
+   446..509 (the partition table) and 510..511 (`0x55AA`) are read, compared and
+   **never written**.  Stage 1 is 446 bytes of 16-bit real mode
+   (`hw/install/gptstage1.asm`): it requires `INT 13h` extensions, reads LBA 1,
+   walks the GPT entry array for the **ESP type GUID**, reads that partition's
+   `StartingLBA` and far-jumps to its boot sector.  It only ever reads sectors;
+   every failure paints a ten-character code on VGA text row 1 and halts:
+   `S1: NO EDD`, `S1: BAD GPT`, `S1: NO ESP!`, `S1: BAD VBR`;
+2. **the ESP's boot sector** (`LBA <ESP start>, sector 0`) - DUET's pinned FAT32
+   boot sector (`bs32`) with **this ESP's own BPB**, `BPB_HiddSec` forced to the
+   ESP's start LBA.  This is what loads `\EFILDR20`; a stock UEFI ESP's boot
+   sector does not (UEFI firmware ignores it, so nobody ever needed it to);
+3. **four files on the ESP** - `\EFILDR20` (DUET firmware volume),
+   `\EFIVAR.BIN` (DUET's 16 KiB NV store, created once and never rewritten),
+   `\Sse42HvDxe.efi` (the hypervisor) and `\EFI\BOOT\BOOTX64.EFI` (this
+   project's boot manager).
+
+```
+before step 5:  LBA 0 = zeroes ............ nothing to run, no legacy path
+after  step 5:  LBA 0 (446 B) -> GPT walk -> ESP VBR (bs32) -> \EFILDR20
+                -> DUET -> \EFI\BOOT\BOOTX64.EFI (the menu)
+                -> \Sse42HvDxe.efi -> the loader you select -> its
+                   ExitBootServices -> deferred VMLAUNCH
+```
+
+The installer's own safety rules are what make this safe to run on a disk that
+already has an OS: it refuses anything it cannot prove (see section 7), it
+writes **only** those ranges, and every write is read back and compared before
+the screen says OK.  On a disk that is already installed it writes nothing at
+all and reports `stage 1 unchanged, ESP boot sector unchanged, 0 written,
+4 unchanged` - the same operation is the repair path (section 6).
+
+---
+
+## 2. The stick swap: what `R`/`Esc` really does
+
+The menu is a **volume browser**, not a device manager.  Its rescan re-runs the
+same enumeration it ran at start-up:
+
+* the menu's `OpenVolumes()` calls
+  `LocateHandleBuffer(ByProtocol, SimpleFileSystem)` and opens every volume the
+  **firmware already published**;
+* `R` and `Esc` on the menu (`R` on the install screen) repeat that enumeration
+  and rebuild the entry list - nothing else.  On the menu, `Esc` does **not**
+  exit; it is a rescan, because there is nothing to exit to;
+* the menu's code contains **no USB bus rescan and no `ConnectController()`**: a
+  device the firmware's drivers never bound cannot appear because a key was
+  pressed.
+
+So the accurate statement of the "swap" is:
+
+* the **menu** does not need the installer to be present at first paint - it is
+  built from whatever is there, and a later rescan picks up a volume that has
+  appeared **in the firmware's handle database** since the last scan;
+* the installer **does** need to be attached and enumerated by the firmware at
+  some point before you press `Enter` on its entry.  If the menu lists only the
+  volume you booted from, pressing `R` will not invent a second stick: reboot
+  with both media attached, or put the installer's payload where the firmware
+  can already see it.
+
+This matters on the target board more than anywhere else.  `DuetPkg` patch 0003
+(`hw/duet/README.md`) exists because the assumption was that the board's AMI
+BIOS legacy-USB support owns the USB controller before DXE starts, so DUET's own
+UHCI/EHCI stack never sees the stick and what the menu can see is the **BIOS
+boot disk**, surfaced through a CSM `INT 13h` block-I/O driver.  `README.md` §8
+records that attribution as **never proven** (the black screen after DUET's
+console now has a better candidate, the PCI-VGA thunk fault fixed by patch
+0007).  Which volumes the board's menu actually lists is therefore one of the
+first things a board session has to write down - and it decides which of the two
+media strategies below is available:
+
+* **media visible at power-on**: what every measured arm does (the stick as the
+  boot disk, a second disk or a USB disk with the payload).  This is the
+  supported case;
+* **second stick plugged in after the menu appears**: *not implemented and not
+  measured.*  Nothing in this project re-enumerates USB, and no probe attaches a
+  medium after its boot has started (`hw/install/probe_gptboot.py`).
+
+Two more facts about the menu that decide what happens when you are not looking:
+
+* the countdown is **10 s** (`MENU_TIMEOUT_SECS`), and the timeout boots
+  **entry 1** - which is a `\EFI\BOOT\BOOTX64.EFI` on one of the volumes, i.e.
+  plausibly the OS installer's own boot file.  Any key resets the countdown, so
+  to reach `A` on a machine with an installer attached, press a key (or `A`)
+  promptly;
+* if the entry list is empty the menu does not guess: it halts with
+  `Halted: no bootable EFI media.  Reset the machine to try again.` on screen
+  (`no bootable media - halting, nothing was started` in the log).
+
+The **install screen** has its own keys, and they are not the menu's:
+`[Up/Down]` select a disk, `[V]` verify only, `[I]` install/repair, `[U]`
+uninstall, `[R]` rescan the disk list, `[Esc]` back to the menu.  `[I]` and
+`[U]` both land on a confirmation screen that proceeds only when the word
+`INSTALL` (or `UNINSTALL`) is typed and `Enter` pressed - not a `y/n`.
+The stick you booted from is listed too, with `MBR` in its `table` column and
+`not installable` as its verdict (`MBR partition table, not a GPT: ...` in the
+detail pane); the row you want is the **GPT** disk the installer created.
+
+Finally, **where the four files come from**: the volume the boot manager was
+loaded from (falling back to any other volume that carries `\EFILDR20` and
+`\Sse42HvDxe.efi`).  That is why installing and repairing are done from the
+**stick**: booted from the installed disk's own menu, the source and the
+destination are the same ESP, so identical files are counted as unchanged and a
+*missing* file cannot be repaired (the screen says `the running volume has no
+<file> to install`).  `[V]` and `[U]` do not need the source volume and work
+from either menu.
+
+---
+
+## 3. This is not Windows-specific
+
+The installer never looks at what OS the ESP belongs to.  It looks for one thing:
+
+> **the OS must have been installed in UEFI mode and created a FAT32 ESP.**
+
+Anything that satisfies that works the same way: Windows 10/11, Linux
+distributions whose installers create an ESP (`\EFI\ubuntu\shimx64.efi`,
+`\EFI\fedora\shimx64.efi`, `\EFI\debian\grubx64.efi`, ...), the BSDs, or a
+hand-made ESP - the menu knows the usual Linux/Windows loader paths and always
+lists the generic `\EFI\BOOT\BOOTX64.EFI` as well; after step 5 that generic
+path on the installed disk is **this project's menu**, and the other OS's own
+loader is reached from it as an entry.
+
+The requirement is a hard one, in both directions:
+
+* **an OS installed in legacy/CSM mode onto an MBR disk is not supported by this
+  flow, and on a legacy-only board it never will be.**  An MBR-installed OS has
+  no ESP; its boot code is a legacy boot sector that starts the OS directly, and
+  there is nothing for stage 1 to find or jump to.  The installer refuses such a
+  disk with `MBR partition table, not a GPT: convert with Windows' MBR2GPT
+  first (this feature never converts a disk)`;
+* **the ESP must be FAT32.**  A FAT16 ESP is refused by name
+  (`the ESP is FAT16 (FATSz16=...): this release installs to FAT32 ESPs only -
+  ...`), because DUET's FAT16 boot sector loads `EFILDR16`, which this project
+  does not build or ship.  Windows creates FAT32 ESPs, so the Windows story is
+  unaffected; a distro or tool that formats the ESP FAT16 will hit this refusal,
+  and the only remedy is a FAT32 ESP, which this feature will not create or
+  convert.
+
+Two smaller prerequisites come from the boot sector's own limits and are worth
+knowing before a failure surprises you:
+
+* the four entries `EFILDR20`, `EFIVAR.BIN`, `Sse42HvDxe.efi` and
+  `EFI/BOOT/BOOTX64.EFI` must be visible in the **first cluster of the ESP's
+  root directory**, because `bs32` reads exactly one cluster and scans it.  The
+  screen reports the window as `root window <used>/<slots> entries`; a crowded
+  ESP root is refused rather than half-written;
+* the ESP needs at least **4 MiB free** for the files plus the backup.
+
+---
+
+## 4. Windows 11: TPM 2.0, Secure Boot, and the CPU check
+
+Windows 11 Setup checks three things this machine cannot satisfy: **TPM 2.0**,
+**Secure Boot**, and a **supported-CPU list**.  DUET - the UEFI environment this
+project's chain runs on a legacy BIOS - provides the first two not at all, and
+no firmware can change the third.
+
+**Why the project does not implement a virtual TPM or a virtual Secure Boot.**
+Emulating those two would be a large, security-sensitive surface built for one
+purpose - getting past a check - and it would still not let Setup proceed.  The
+CPU check is the disqualifier: Setup reads the processor's family/model and
+brand string and compares them against its supported list, and the driver does
+not change either.  `Cpuid.c` patches the **feature bits** (SSE4.1, SSE4.2,
+POPCNT, XSAVE, and clears VT-x/AVX/...) and passes the extended leaves
+`0x80000000..0x80000004` - the brand string - through unchanged; the
+family/model the host reports is the real one.  A Core 2 therefore fails the CPU
+check no matter what a TPM or a Secure Boot variable store would answer, so
+emulating them would buy nothing but a bigger attack surface.  That is a
+decision, not an omission.
+
+It is worth separating two different things that both look like "the CPU":
+
+* the **instruction-level** requirements - Windows 11 24H2+ needs POPCNT/SSE4.2,
+  and its loader needs XSAVE/OSXSAVE.  Those are the hypervisor's job, they are
+  emulated, and that is why Windows can run under this driver at all on a part
+  that has none of them;
+* the **policy** check above, which is what refuses a Core 2.  No instruction
+  emulation changes it.
+
+**What to do: use an installer that is prepared to skip those checks.**  The
+recommended route is the Rufus *"Extended Windows 11 Installation"* image option
+(the parenthetical in its label names TPM, Secure Boot and RAM; the wording
+differs between Rufus versions), which prepares the media so Setup does not run
+those checks.  Whether a given Rufus build also skips the CPU check depends on
+its version, so verify at the installer's first compatibility screen: if it
+still refuses, the media was not prepared the way you expected, and the registry
+step below is the fallback.
+
+On a stock ISO the same bypass can be done by hand while Setup is running:
+
+1. at the first Setup screen press **`Shift+F10`** to open a command prompt;
+2. run `regedit`;
+3. create the key `HKLM\SYSTEM\Setup\LabConfig`;
+4. under it create the DWORD values `BypassTPMCheck`, `BypassSecureBootCheck`,
+   `BypassCPUCheck` and `BypassRAMCheck`, each `1`
+   (`BypassStorageCheck` = 1 is also read by some builds);
+5. close the prompt and retry the check ("back"/re-run Setup without leaving
+   WinPE, so the registry survives).
+
+**This is your informed choice, and the project does not make it for you.**
+Neither the driver nor the installer touches the compatibility checks: Setup is
+Microsoft's, the bypass is a documented registry switch that turns those checks
+off, and what you get is an **unsupported configuration**.  It may break on
+future feature updates (a later update may re-run the checks, refuse to service
+the machine, or the OS may start using an instruction the emulator does not
+provide), Microsoft does not support it, and nothing in this repository has
+verified a full Windows 11 installation on this hardware - the furthest verified
+point is the 25H2 WinPE console on the OVMF rig (`README.md` §8).
+
+---
+
+## 5. Verifying after install
+
+Boot the **stick**, press `A`, select the disk, press `V`.  `V` re-scans and
+writes nothing.  The disk table is one row per whole-disk block device:
+
+```
+  #  disk                          table   ESP    stage1    files  verdict
+> 0  112 GiB rw                    GPT     yes    present   yes    healthy
+```
+
+and the detail block under it is the part to read (the values below describe a
+typical installed Windows disk; yours are read from the disk):
+
+```
+  Selected : 112 GiB rw
+  Path     : PciRoot(0x0)/Pci(0x1F,0x2)/Ata(0x0)/HD(...)
+  Table    : GPT, 4 partitions, ESP is partition 1 at LBA 2048..206847
+  ESP      : FAT32, 1024 B/cluster, 60123 KiB free, root window 6/32 entries
+  State    : stage1 present, files complete (loader ok, NV store ok, driver ok, menu ok)
+  Verdict  : healthy
+```
+
+What to look for, field by field:
+
+* **`Verdict: healthy`** - stage 1 is present **byte-for-byte** and the four ESP
+  files exist.  There is no separate "UEFI-bootable" field: the
+  `\EFI\BOOT\BOOTX64.EFI` check is the `menu ok` term of the `State` row, and
+  `files complete` is all four terms together;
+* **`stage1 present`** - the 446 bytes in `LBA 0` are this build's; the same row
+  would show `other` if another boot manager's code were there instead;
+* **`loader ok` / `NV store ok` / `driver ok` / `menu ok`** - the four files,
+  in the order `\EFILDR20`, `\EFIVAR.BIN`, `\Sse42HvDxe.efi`,
+  `\EFI\BOOT\BOOTX64.EFI`.  A missing one is named in the verdict's reason line;
+* **`ESP`** - `FAT32`, its cluster size and free space, and the `root window
+  <used>/<slots>` that `bs32` will scan;
+* **`Table`** - `GPT` and the ESP's partition number and LBA range.
+
+The verdicts and what they mean:
+
+| verdict | meaning | what to do |
+|---|---|---|
+| `healthy` | stage 1 present and all four ESP files present | nothing.  If the reason line adds `installed, but the backup ... is incomplete: run repair` or `... the ESP boot sector is not this build's: run repair`, press `I` - a healthy disk can still carry that warning |
+| `stage 1 missing` | the ESP is ready but `LBA 0` bytes 0..445 do not hold stage 1 - zeroes after an OS install, or another boot manager's code (the reason line says which) | `I` installs stage 1 (this is the state right after an OS install, i.e. step 4); if the code area holds another boot manager, `I` refuses |
+| `ESP files missing` | stage 1 present, but one or more of the four files is absent (the reason names which) | `I` from the **stick** (see section 6) |
+| `both missing` | neither: a fresh ESP from this feature's point of view | `I` |
+| `not installable` | refused, with the reason that caused it | see section 7; the write path is not reachable for this disk |
+
+`[V]` is **presence** checking plus the stage-1 byte comparison and the ESP
+boot-sector check.  It does not compare the *contents* of the four ESP files:
+the size and digest comparison happens inside `[I]`, which rewrites a file only
+when it differs.  So if you suspect a boot file was replaced (section 6), run
+`[I]` - it is idempotent, and on an already-correct disk it writes nothing.
+
+---
+
+## 6. Recovery
+
+The chain survives most things, but three things can break it: a Windows feature
+update or `bcdboot` rewriting `\EFI\BOOT\BOOTX64.EFI`, a disk tool rewriting the
+boot sector or the MBR code area, and partitioning tools moving or reformatting
+the ESP.  The recovery procedure is always the same:
+
+1. boot the **stick** (the disk will not boot if the chain is broken);
+2. `A` -> select the disk -> **`V`**: the verdict names what is missing;
+3. **`I`** to repair - the same write path as the install, writing only what
+   differs, reading everything back and requiring the `healthy` verdict again;
+4. **`U`** to uninstall, if you want the disk back the way it was.
+
+What each breakage looks like and what the code does about it:
+
+| symptom | `V` says | what happens |
+|---|---|---|
+| `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (bcdboot/feature update) | `healthy` - the file is present, and `V` does not digest it | the disk now boots `bootmgfw` **without** the hypervisor, so Windows starts on a bare Core 2.  `I` from the stick compares size+digest, rewrites the file and restores the menu.  This is the one break `V` alone cannot see |
+| the ESP boot sector rewritten (partition tool) | `healthy` with `... the ESP boot sector is not this build's: run repair` | `I` rewrites the boot sector and reads it back |
+| the MBR code area rewritten by another boot manager (a BIOS-mode `grub-install`, a `bootrec /fixmbr`, some imaging tools) | `stage 1 missing` with `(it holds another boot manager)` | `I` **refuses** (`the MBR code area holds another boot manager`): the feature never overwrites a third-party MBR.  Decide which boot manager you want; `U` would restore the pre-install bytes from its backup |
+| a boot file deleted (ESP repaired/cleaned) | `ESP files missing`, the reason naming the file | `I` from the stick copies it back |
+| ESP reformatted or the disk re-partitioned | `not installable` with the reason (no ESP, not FAT32, too little free, root window too small) | re-create the ESP with the OS's own tooling, then `I` |
+
+`U` (uninstall) restores, in this order: the **code bytes 0..445** of `LBA 0`
+from `\SSE42HV\backup\sector0-33.bin`, the ESP's **original boot sector** (only
+while the current one is this build's), and the files it replaced from
+`\SSE42HV\backup\files`.  It does **not** restore the partition table, by
+design - the table may have changed legitimately since the backup, and restoring
+it is the one way this feature could destroy a partition table.  It refuses when
+there is no backup.
+
+### The NV-store caveat on a shared ESP
+
+`\EFIVAR.BIN` is DUET's 16 KiB variable store, and the driver's runtime flush
+walks its cluster chain into a fixed 8-entry array.  On the **stick** the store
+is preallocated as four contiguous 4 KiB clusters, so that walk always fits.  On
+a **shared ESP** - a real Windows ESP uses 1 KiB clusters, so 16 KiB is 16
+clusters - the contiguous-chain check refuses **before any write**:
+
+> the runtime flush **safely disables**; this is **degraded persistence, not
+> corruption**.  Variables the OS writes after `ExitBootServices` stay in RAM
+> and are lost at reset, and `\EFIVAR.BIN` keeps whatever was flushed through the
+> FAT driver during boot services.  The boot chain itself reads the store
+> through the FAT driver and is unaffected; nothing else changes.
+
+The installer also creates `\EFIVAR.BIN` only when it is absent and never
+rewrites it (its cluster chain is what the flush walks), and refuses to replace
+one whose size is not 16 KiB.
+
+---
+
+## 7. What is not available: installing to a blank disk
+
+**Blank-disk partitioning is deliberately not implemented.**  A disk with no
+partitions comes back from the scan as `not installable`, with the reason that
+caused it (`no EFI System Partition (type C12A7328-F81F-11D2-BA4B-00A0C93EC93B)`).
+Nothing on the `A` screen writes a partition table, a protective MBR or a file
+system; the confirmation screen says so explicitly:
+
+```
+  NOT written: bytes 446..509 (partition table), 510..511 (0x55AA), any
+  partition's size, type or contents, and any file system structure.
+```
+
+The reason is risk, not effort.  Creating a partition table for a BIOS that has
+never seen the disk, formatting a FAT32 ESP (which means writing a whole file
+system) and deciding what to do with the rest of the disk are all writes whose
+worst failure is data loss on a disk that had data.  That work needs its own
+safety review before it exists; `hw/install/README.md` ("Phase 2 is not
+implemented") records the design it would have to satisfy.
+
+**How to get the same outcome today: let the OS installer create the
+partitions** - that is step 3 of the flow.  The installer's own partitioning is
+the supported partitioner; this feature's job starts when the ESP exists.  For
+an existing **MBR Windows** disk the supported conversion is Microsoft's
+`MBR2GPT /convert /allowFullOS` (it is destructive and it needs free space for
+the ESP - read Microsoft's documentation first); after it, `I` has an ESP to
+install to and stage 1 makes the disk legacy-bootable.
+
+The scan's other refusals, so a "not installable" line is never a mystery - each
+one names the value that caused it:
+
+| refused because | note |
+|---|---|
+| legacy MBR partition table | "convert with Windows' MBR2GPT first"; the feature never converts a disk |
+| hybrid MBR (`0xEE` plus real entries), dynamic disk (LDM) | ambiguous layout; refused |
+| no ESP, more than one ESP | this feature needs exactly one ESP |
+| the ESP is not FAT32, its root window is too small, it has less than 4 MiB free | see section 3 |
+| the ESP is not mounted by the firmware (no `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`) | the firmware cannot read it |
+| the MBR code area holds another boot manager | refused rather than overwritten |
+| BitLocker (`-FVE-FS-` on a data partition) | refused |
+| read-only device, block size not 512 (4Kn), disk smaller than 64 MiB | refused |
+
+---
+
+## 8. What is unproven, and what a first board attempt should watch
+
+**Measured** (Bochs 3.1 + SeaBIOS, `core2_penryn_t9600`, the target board's
+PCI-VGA topology, the evidence in `hw/install/README.md` and `docs/CI.md`):
+
+* a GPT disk with a FAT32 ESP boots the chain with no stick, as an ATA disk and
+  as an OHCI USB disk;
+* the install writes the committed stage-1 bytes and the ESP boot sector, reads
+  them back byte-identical, and a structural verifier re-parses the disk and
+  confirms them; repairing an installed disk is a no-op; uninstall restores the
+  code area; a FAT16 ESP is refused;
+* the installed disk boots the chain on its own.
+
+**Not measured, and named as such:**
+
+* **anything on the target board.**  No board has run this feature.
+* **a real ESP created by Windows Setup or `MBR2GPT`.**  The rig's ESP is built
+  by `mkgptdisk.py` from the same layout rules, not by Windows.
+* **the flow as a whole**: no OS installer has ever run under this chain on real
+  hardware, so steps 2-4 - Setup partitioning the disk, Setup's second phase
+  booting from the chain - are unproven end to end.  The furthest Windows result
+  is WinPE under the driver on the OVMF rig (`README.md` §8), not an
+  installation.
+* **hot-plugging a medium after the menu appears** (section 2).
+* **the native UEFI boot of an installed ESP.**  The same ESP should boot on a
+  UEFI machine as `firmware -> \EFI\BOOT\BOOTX64.EFI -> menu`; that is a design
+  consequence of the files the installer writes, not a measured arm.
+* **S3 after an install**, and a 4K-native disk (refused), a BitLocker layout
+  other than a marker at the start of a basic-data partition, and the NV-flush
+  refusal on a real shared ESP (it is a refusal in code, not a board result).
+
+For the first board session, in the order the flow reaches them:
+
+1. **does the stick reach the menu at all?**  The board previously stopped after
+   DUET's `WELCOME TO EFI WORLD!`; the current candidate for that black screen
+   is the PCI-VGA thunk fault fixed by DUET patch 0007, and the `slot1=pcivga`
+   rig now reaches the menu.  If the screen is black again, note whether the
+   POST screen reappears (a reset loop - thunk) or the banner stays and nothing
+   happens (frozen - USB path).  The board has **no serial port**, so the screen
+   is the evidence: photograph the menu, the install screen and the result
+   screen;
+2. **which volumes does the menu list?**  One stick, the stick twice (the CSM
+   block driver can expose the same disk twice), an internal ATA disk, or
+   nothing but the boot volume.  This single observation decides whether the
+   installer can come from a second stick, from the ESP of the hypervisor stick
+   itself, or from an internal disk;
+3. **does `A` list the disk Setup created?**  The install screen scans the block
+   devices **the firmware** publishes; if the SATA disk is not there, the
+   firmware's storage stack does not see it (controller mode, driver), and no
+   install to it is possible until it does.  The rig's target is an emulated ATA
+   disk;
+4. **after `I`, does the disk boot without the stick?**  If the BIOS does not
+   offer the disk as a boot device at all, that is a boot-order/BIOS
+   observation, not a stage-1 defect - stage 1 never reads the partition table
+   and does not care about the active flag (`hw/install/README.md`, "The
+   active-partition convention belongs to MBR programs, not firmware");
+5. if stage 1 runs and fails, the **`S1:` code** on VGA text row 1 names the
+   step (`NO EDD`, `BAD GPT`, `NO ESP!`, `BAD VBR`);
+6. **Windows Setup under the hypervisor** is the least-proven part: it runs as a
+   UEFI application on DUET and crosses the deferred VMLAUNCH at its own
+   `ExitBootServices`, and its compatibility screens and disk driver behaviour on
+   this chain have never been observed on silicon.
+
+Where the truth lives: [`README.md` §8](../README.md#8-project-status)
+(verified / not verified), [`hw/install/README.md`](../hw/install/README.md)
+(the design record and the per-arm evidence), [`CI.md`](CI.md) (what a green
+check does and does not prove).

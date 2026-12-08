@@ -1327,6 +1327,12 @@ only thing left is the trivial board-level requirement that the BIOS choose the
 disk at all; that is a board observation, not a code defect.  The full
 statement is in `hw/install/README.md`.
 
+**The user-facing procedure** these arms underpin - install an OS in UEFI mode,
+then write the chain onto its ESP with `A` and boot the disk without a stick -
+is [`INSTALL_FLOW.md`](INSTALL_FLOW.md), which also states what this job does
+not cover (a real Windows-created ESP, an OS installer running under the chain,
+and media attached after the menu has appeared).
+
 ## What CI deliberately does not cover
 
 * **Real hardware.** No board is attached to any runner.  The "Not verified"
