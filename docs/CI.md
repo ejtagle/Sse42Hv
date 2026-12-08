@@ -1465,13 +1465,13 @@ and real device hot-plug).
 ## Rescan vs backing-file swap: the `usbswap` experiment (added 2026-12-08)
 
 `INSTALL_FLOW.md` section 2 carried an open question.  The menu's `R`/`Esc`
-rescan re-runs `OpenVolumes()` but does no `ConnectController` and no USB
-re-enumeration, so the documented guidance is "attach both media at power-on".
-The install flow's "unplug the hypervisor stick, plug the installer" step is
-the one case that guidance might be too pessimistic about: the **device stays
-enumerated**, only its contents change.  If the rescan re-read the file system,
-the menu would see the installer - and the "swap the stick" step would work
-even though no hot-plug happened.
+rescan used to re-run `OpenVolumes()` only - no `ConnectController`, no USB
+re-enumeration - so the documented guidance was "attach both media at
+power-on".  The install flow's "unplug the hypervisor stick, plug the
+installer" step is the one case that guidance might be too pessimistic about:
+the **device stays enumerated**, only its contents change.  If the rescan
+re-read the file system, the menu would see the installer - and the "swap the
+stick" step would work even though no hot-plug happened.
 
 Bochs could not express that experiment: the bochsrc image path is read once,
 and the UI is not scriptable.  Patch **0007** adds a remote-debugger command,
@@ -1489,66 +1489,149 @@ rebuilds the `scsi_device_t` (media state, capacity) and leaves the USB
 topology alone.  `hw/bochs/README.md` section 3 documents the syntax and the
 caveat; `hw/bochs/probe_usbswap.py` is the probe.
 
+### The rescan is now deep: two mechanisms, in this order
+
+The first measurement (below) showed the shallow rescan re-read the block
+device but kept serving the FAT driver's cached root directory.  The menu's
+`R`/`Esc` (and the installer screen's `R`) now runs `DeepRescan()`:
+
+1. **`ConnectAllDrivers()`** - `gBS->ConnectController(handle, NULL, NULL,
+   TRUE)` on every handle in the handle database (one bounded pass, at most
+   512 handles): what BDS does as "connect all".  This is the only half that
+   can bind a driver to a device the firmware has not enumerated yet - a
+   hot-plugged port, firmware permitting.
+2. **`RemountVolumes()`** - `gBS->DisconnectController(volume, NULL, NULL)`
+   then `gBS->ConnectController(volume, NULL, NULL, TRUE)` on every
+   `SimpleFileSystem` handle.  `EnhancedFatDxe`'s `Stop()` frees the
+   `FAT_VOLUME` it mounted (and the root directory it cached); `Start()`
+   allocates a new one and reads the medium again.  This is the half that
+   fixes same-device-new-contents - exactly the emulated swap.
+
+The order is deliberate: connect-all first, because it is what can create new
+block/partition/file-system handles; remount second, so every volume that
+exists afterwards - new ones included - is re-read.  The other order would
+remount the known volumes and then discover new devices still mounted from
+their driver's own start, with a cache nobody invalidated.
+
+Failure cases are explicit in the COM1 stream (one line per volume plus a
+summary), and the probe asserts them:
+
+* `DisconnectController` returning `EFI_ACCESS_DENIED` means a file handle is
+  still open on that volume: the volume is left as it was, counted as
+  `refused`, and named in the log - never reported as re-mounted.  Every file
+  the menu opens is closed before the key loop (`EnumerateEntries()` calls
+  `CloseVolumes()`), and the installer closes every file before returning to
+  its screen, so the shipped path must log `refused=0`; the arm asserts it.
+  Measured on DUET's edk2-stable201808 `EnhancedFatDxe`: with a file
+  deliberately left open, `Stop()` answers `EFI_SUCCESS` and abandons the
+  volume - `FatAbandonVolume()` marks the open file `EFI_MEDIA_CHANGED`, and
+  the still-open handle's next `Read()` fails with `Media Changed` (the
+  test-only `SSE42HV_BOOTMENU_RESCAN_PROOF` build measures exactly this).  The
+  refusal path is handled and logged for firmware whose FAT driver refuses;
+  the abandon path is why closing every handle first matters either way.
+  Reproduce the proof: build the menu with
+  `-ExtraDefines "-DSSE42HV_BOOTMENU_RESCAN_PROOF=1"`
+  (`tools/build_bootmenu_local.ps1`), put it on a stick with `mk_bootusb.py`,
+  and boot that stick with `probe_gptboot.py --usb --stop-on 'rescan-proof
+  done'`.  Measured 2026-12-08: `open=Success file=\EFI\BOOT\BOOTX64.EFI`,
+  `with-open-handle disconnect=Success`, `leaked-read=Media changed`,
+  `closed disconnect=Success connect=Success`, `reopened read=Success
+  bytes=512`, `rescan-proof PASS`.
+* `EFI_NOT_FOUND` from `DisconnectController` (nothing was managing the
+  handle) is not an error: `ConnectController` is still asked to bind.
+* Any other status, or a `ConnectController` that does not bring the volume
+  back, is counted as `failed` and logged with both statuses; the volume drops
+  out of the list instead of being shown as fresh.
+* The boot volume is **not** exempt: the menu is already in memory, so
+  re-mounting it is safe, and the forward arm proves a later `LoadImage()`
+  still works by booting the swapped-in entry from the volume it just
+  re-mounted.
+
+The mechanism is named in the log so a regression is diagnosable:
+
+```
+SSE42HV-BOOTMENU: rescan connect-all handles=118 bound=8 already=0 nodriver=110 failed=0
+SSE42HV-BOOTMENU: rescan remount 0 label=INSTALL hd0p1 disconnect=Success connect=Success
+SSE42HV-BOOTMENU: rescan done volumes=1 remounted=1 refused=0 failed=0
+```
+
+### The arms and the measured result
+
 **The arms** are added to `bootmenu-gpt` (they need the same SeaBIOS, the same
 release-candidate bytes and the same `bochs-patched` artifact):
 
 | arm | configuration | what it asserts |
 |---|---|---|
-| `swap-forward` | `stick-empty.img` (label `SSE42HV`, no root candidate: the shipped shape, `entries=0`) booted as an **OHCI USB disk**; the debugger swaps in `stick-payload.img` (label `INSTALL`, one `\shellx64.efi`) with the guest stopped; `r` is then typed through `BX_KEYINJECT` | `media replaced` in the command reply; the post-rescan volume label is `INSTALL`; the post-rescan entry list does **not** contain `\shellx64.efi`.  Verdict `label-only`. |
-| `swap-reverse` | the two images exchanged, so the old medium has `\shellx64.efi` and the new one does not | `media replaced`; post-rescan label `SSE42HV`; the old `\shellx64.efi` entry is **still listed**.  Verdict `label-only`. |
+| `swap-forward` | `stick-empty.img` (label `SSE42HV`, no root candidate: the shipped shape, `entries=0`) booted as an **OHCI USB disk**; the debugger swaps in `stick-payload.img` (label `INSTALL`, one `\shellx64.efi`) with the guest stopped; `r` is typed twice through `BX_KEYINJECT`, then Enter | `media replaced`; post-rescan label `INSTALL`; the post-rescan entry list **contains** `\shellx64.efi`; a clean `rescan connect-all` + `rescan remount ... disconnect=Success connect=Success` + `rescan done ... refused=0 failed=0`; the second rescan is identical; Enter **boots** that entry from the re-mounted volume (`SSE42HV-PROBE-PAYLOAD: started`).  Verdict `deep-rescan`. |
+| `swap-reverse` | the two images exchanged, so the old medium has `\shellx64.efi` and the new one does not | `media replaced`; post-rescan label `SSE42HV`; the old `\shellx64.efi` entry is **gone** (the stale-entry bug); the same clean mechanism evidence.  Verdict `deep-rescan`. |
 
 Both images are built by `mk_bootusb.py` to the **same geometry** (same size,
 same partition start), so the only thing changing under the guest is content;
-the arm checks that equality.  Both directions are asserted explicitly so a
-change in either layer moves a red/green boundary that is read on every push.
+the arm checks that equality.
 
-**Measured, 2026-12-08 (local Windows Bochs, and hosted `rig` run
-47980022017 on commit `cef8a60`).**  The hosted `bootmenu-gpt` job is green
-with both swap arms: the step "Arm 10+11 - rescan after a USB backing-file
-swap (both directions)" took **84 s** (03:37:49Z -> 03:39:13Z; job 5 min
-32 s total), and its public annotations say
+**Measured, 2026-12-08.**  Before the deep rescan (Windows host; hosted `rig`
+run `47980022017` on `cef8a60`): forward `volumes_before=[(0,"SSE42HV hd0p1",
+268932096)]`, `volumes_after=[(0,"INSTALL hd0p1",268932096)]`,
+`entries_before=[]`, `entries_after=[]`, verdict `label-only`; reverse kept the
+one `\shellx64.efi` entry under the new `SSE42HV` label, verdict `label-only`.
+
+After the deep rescan (Windows host, release-candidate menu, profile
+`core2_penryn_t9600`):
 
 ```
-USB SWAP swap-forward :: verdict=label-only volumes_before=1 volumes_after=1
-                          entries_before=0 entries_after=0 changed=False
-USB SWAP swap-reverse :: verdict=label-only volumes_before=1 volumes_after=1
-                          entries_before=1 entries_after=1 changed=True
+swap-forward: verdict=deep-rescan remounts=1 refused=0
+              volumes_before=1 volumes_after=1 entries_before=0 entries_after=1
+              changed=True booted=True  (wall 152.9 s)
+  volume 0 label=SSE42HV hd0p1 bytes=268932096
+  rescan remount 0 label=INSTALL hd0p1 disconnect=Success connect=Success
+  volume 0 label=INSTALL hd0p1 bytes=268932096
+  entry 1 volume=INSTALL hd0p1 path=\shellx64.efi what=UEFI Shell
+  SSE42HV-PROBE-PAYLOAD: started (the boot menu started this image)
+swap-reverse: verdict=deep-rescan remounts=1 refused=0
+              volumes_before=1 volumes_after=1 entries_before=1 entries_after=0
+              changed=True booted=False (wall 169.3 s)
+  entry 1 volume=INSTALL hd0p1 path=\shellx64.efi what=UEFI Shell
+  rescan remount 0 label=SSE42HV hd0p1 disconnect=Success connect=Success
+  volume 0 label=SSE42HV hd0p1 bytes=268932096     (no entry)
 ```
 
-with the forward run's `RESULT_swap-forward.json` recording
-`volumes_before=[(0,"SSE42HV hd0p1",268932096)]`,
-`volumes_after=[(0,"INSTALL hd0p1",268932096)]`, `entries_before=[]`,
-`entries_after=[]`, `label_updated=true`, `entries_updated=false`, and the
-command reply `usbswap: ohci port 1: media replaced: '...stick-empty.img' ->
-'...stick-payload.img' (269980672 bytes, 527306 sectors)` (wall 41.2 s).
+The **old expectation is now a failing test**: re-running the forward pair with
+`--expect label-only` exits 1 with
 
-The rescan **does** re-read the block device: the menu's
-`SSE42HV-BOOTMENU: volume` line changes to the new image's FAT label and
-size, because `VolumeInfo()` reads sector 0 straight through `BlockIo`.  The
-**entry list does not change**: `\shellx64.efi` does not appear when it is only
-on the new image, and it is still listed after the image that contains it has
-been swapped away (now labelled with the new volume).  The firmware's mounted
-FAT volume (`EnhancedFatDxe`: `Volume->RootDirEnt`/root directory cache,
-reused by `OpenVolume`) serves the file list it read at mount time.
+```
+measured 'deep-rescan' but this arm asserts 'label-only'
+(label_updated=True entries_updated=True remount_ok=True remount_of_new_medium=True
+ connect_all=True rescan_done=(1, 1, 0, 0) refused=0)
+```
 
-**So the answer is negative in the sense that matters:** a backing-file swap
-is *not* equivalent to media attached at power-on.  Pressing `R` after the
-installer's stick replaces the hypervisor stick does **not** offer the
-installer's files, even though the device never disappeared and the block
-device is re-read.  The documented "attach both media at power-on" guidance is
-the correct and only reliable one; the "maybe a rescan re-reads the file
-system" hypothesis is measured false.
+which is how the harness keeps the old stale-entry behaviour from coming back:
+if a future change reverts the rescan to `OpenVolumes()` only, the verdict goes
+back to `label-only` and the arm goes red saying so.
+
+**The honest scope** - the part that must not be over-read:
+
+* A remount fixes **same-device-new-contents**: the device stays enumerated and
+  its backing contents change.  That is exactly the emulated swap, and the
+  measured result above is about that.
+* Picking up a **NEW device** additionally needs the firmware's USB stack to
+  bind it after a connect.  `ConnectAllDrivers()` asks every driver binding,
+  and the menu logs what it did, but `usbswap` does not disconnect/connect a
+  USB device, so this experiment says nothing about whether the board's
+  firmware re-enumerates a freshly plugged port.  That remains **unmeasured on
+  the board**.
+* The reliable path is still **attach both media at power-on**.  The deep
+  rescan makes the "swap the stick's contents and press `R`" step work in the
+  emulator; it does not make the product hot-plug capable, and the board may
+  not even keep the port alive across the swap.
 
 **What these arms do not say:**
 
-* nothing about the shipped product becoming hot-plug capable - the command is
-  a test-harness capability that replaces a **backing file**;
-* nothing about a **device** hot-plug: no USB disconnect/connect is performed,
-  no `ConnectController` is run, and the firmware's enumeration behaviour on
-  the board is still an open, unmeasured question;
+* nothing about a **device** hot-plug (see above);
 * nothing about a *different* firmware or a *newer* `EnhancedFatDxe`: the
   verdict is a property of the code in this image, which is why the arms assert
-  it on every push rather than stating it in prose.
+  it on every push rather than stating it in prose;
+* nothing about the board: `bootmenu-gpt` is Bochs + SeaBIOS and an OHCI USB
+  disk.
 
 ## What CI deliberately does not cover
 

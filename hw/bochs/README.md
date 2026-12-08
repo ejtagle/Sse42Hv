@@ -334,10 +334,14 @@ arm proves and what it does not.
 
 The harness could change what a USB disk *is* only at power-on: the bochsrc
 naming `portN=disk, optionsN="path:..."` is read once, and the boot manager's
-`R`/`Esc` rescan re-reads volumes but does no `ConnectController`, so nothing
-in the rig could ask the open question in `docs/INSTALL_FLOW.md` section 2:
-*if an already-enumerated device's backing file is replaced, does the menu's
-rescan see the new contents?*
+`R`/`Esc` rescan used to re-run `OpenVolumes()` only - the mounted FAT volume
+kept the root directory it had read at mount time - so nothing in the rig could
+ask the question in `docs/INSTALL_FLOW.md` section 2: *if an already-enumerated
+device's backing file is replaced, does the menu's rescan see the new
+contents?*  The menu's rescan is now a **deep** one (`ConnectAllDrivers()` then
+`RemountVolumes()`, `hw/release/bootmenu/Sse42HvBootMenu.c`), so the command
+below is what measures whether the mechanism actually works.  This section
+documents the harness command; the measured answers are in `docs/CI.md`.
 
 Patch 7 adds a remote-debugger command for exactly that:
 
@@ -375,22 +379,43 @@ also adds **`BX_DBG_BREAK=<path>`**: one byte appended to that file requests
 one break, the same file-tailing model as `BX_KEYINJECT`, with no SIGINT and
 no console. It is inert when the variable is unset.
 
-**Measured answer** (2026-12-08, Windows host, and hosted `rig` run
-**47980022017** - `bootmenu-gpt` green with both swap arms):
-the rescan **does** re-read the block device - the menu's volume line changes
-to the new image's FAT label - but the firmware's mounted FAT volume still
-serves the **old** file list. In the reverse direction the menu keeps listing
-`\shellx64.efi` after it has been swapped for an image that does not contain
-it, now labelled with the new volume. So a backing-file swap is not
-equivalent to media attached at power-on, and the "attach both media at
-power-on" guidance is the reliable one. `hw/bochs/probe_usbswap.py` is the
-probe; `docs/CI.md` ("Rescan vs backing-file swap") and
-`docs/INSTALL_FLOW.md` section 2 carry the conclusion.
+**First measured answer, before the deep rescan** (2026-12-08, Windows host,
+and hosted `rig` run **47980022017** - `bootmenu-gpt` green with both swap arms
+on the shallow rescan of commit `cef8a60`): the shallow rescan **did** re-read
+the block device - the menu's volume line changed to the new image's FAT
+label - but the firmware's mounted FAT volume still served the **old** file
+list. In the reverse direction the menu kept listing `\shellx64.efi` after it
+had been swapped for an image that did not contain it, now labelled with the
+new volume. That is the measurement that motivated the deep rescan.
 
-> This is a test-harness capability that measures our rescan. It says nothing
-> about the shipped product becoming hot-plug capable, and a backing-file swap
-> is not a device hot-plug: real re-enumeration needs a USB disconnect/connect
-> plus `ConnectController`, which the firmware still does not do.
+**Measured answer after the deep rescan** (2026-12-08, Windows host, the
+release-candidate menu built from this tree; `R` presses `ConnectAllDrivers()`
+then `RemountVolumes()` before it re-enumerates):
+
+* forward (`SSE42HV` empty -> `INSTALL` with one `\shellx64.efi`): the volume
+  line becomes `INSTALL hd0p1` **and** entry 1 becomes `\shellx64.efi`; the
+  menu logs `rescan connect-all handles=118 bound=8 already=0 nodriver=110
+  failed=0`, `rescan remount 0 label=INSTALL hd0p1 disconnect=Success
+  connect=Success`, `rescan done volumes=1 remounted=1 refused=0 failed=0`.
+  Enter then boots that entry **through the volume the rescan just tore down
+  and re-mounted**: `SSE42HV-PROBE-PAYLOAD: started` on COM1.  The probe's
+  `--expect label-only` run now **fails** with `measured 'deep-rescan'`.
+* reverse (`INSTALL` -> `SSE42HV`): the entry list goes from one
+  `\shellx64.efi` entry to **none** - the stale entry the shallow rescan used
+  to keep is gone - with the same clean connect-all + remount evidence.
+
+Both directions report the probe verdict `deep-rescan`; `docs/CI.md` carries
+the run ids and the exact captures.
+
+> **Honest scope.**  A remount fixes **same-device-new-contents** - the
+> emulated swap, where the device never disappeared.  Picking up a **new
+> device** additionally needs the firmware's USB stack to bind it after a
+> connect; `ConnectAllDrivers()` asks every driver, but whether the board's
+> firmware re-enumerates a freshly plugged port is **unmeasured**, and
+> `usbswap` cannot express it (it changes a backing file, not the USB
+> topology).  "Attach both media at power-on" therefore remains the reliable
+> path.  This is a test-harness capability, not a claim that the product is
+> hot-plug capable.
 
 ### 3.7 - CPU models, and what each one provides
 

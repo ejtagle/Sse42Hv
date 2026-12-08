@@ -113,29 +113,49 @@ all and reports `stage 1 unchanged, ESP boot sector unchanged, 0 written,
 
 ## 2. The stick swap: what `R`/`Esc` really does
 
-The menu is a **volume browser**, not a device manager.  Its rescan re-runs the
-same enumeration it ran at start-up:
+The menu is a **volume browser** with a rescan that now does two different
+things, in this order:
 
-* the menu's `OpenVolumes()` calls
-  `LocateHandleBuffer(ByProtocol, SimpleFileSystem)` and opens every volume the
-  **firmware already published**;
-* `R` and `Esc` on the menu (`R` on the install screen) repeat that enumeration
-  and rebuild the entry list - nothing else.  On the menu, `Esc` does **not**
-  exit; it is a rescan, because there is nothing to exit to;
-* the menu's code contains **no USB bus rescan and no `ConnectController()`**: a
-  device the firmware's drivers never bound cannot appear because a key was
-  pressed.
+1. **re-enumeration**: `ConnectAllDrivers()` calls
+   `gBS->ConnectController(handle, NULL, NULL, TRUE)` on every handle - the
+   same "connect all" pass BDS runs at boot.  This is the half that can bind a
+   driver to a device the firmware had not enumerated yet.
+2. **remount**: `RemountVolumes()` calls `DisconnectController()` and then
+   `ConnectController()` on every `SimpleFileSystem` volume.  `Stop()` frees the
+   `FAT_VOLUME` `EnhancedFatDxe` mounted - including the root directory it read
+   at mount time - and `Start()` mounts the medium again.
 
-So the accurate statement of the "swap" is:
+`R` and `Esc` on the menu (`R` on the install screen) run both and then rebuild
+the entry list.  On the menu, `Esc` does **not** exit; it is a rescan, because
+there is nothing to exit to.  The pass is bounded (one pass per key, at most
+512 handles, no loop) and every step is logged.
 
-* the **menu** does not need the installer to be present at first paint - it is
-  built from whatever is there, and a later rescan picks up a volume that has
-  appeared **in the firmware's handle database** since the last scan;
-* the installer **does** need to be attached and enumerated by the firmware at
-  some point before you press `Enter` on its entry.  If the menu lists only the
-  volume you booted from, pressing `R` will not invent a second stick: reboot
-  with both media attached, or put the installer's payload where the firmware
-  can already see it.
+**What each half fixes - and what it does not.**  These are different questions
+and the distinction matters:
+
+* **same device, new contents** (the emulated experiment): the stick stays in
+  the port and its contents change.  The **remount** fixes this.  Measured
+  2026-12-08 with the harness's `usbswap` debugger command
+  (`hw/bochs/README.md` section 3, patch 0007; `hw/bochs/probe_usbswap.py`):
+  the menu was booted as an OHCI USB disk, its backing file was replaced while
+  the guest was stopped, and `R` was pressed.  Forward (`SSE42HV`, no entry ->
+  `INSTALL` with `\shellx64.efi`): the volume line becomes `INSTALL hd0p1`
+  **and** entry 1 appears, the menu logs `rescan remount 0 label=INSTALL hd0p1
+  disconnect=Success connect=Success` and `rescan done volumes=1 remounted=1
+  refused=0 failed=0`, and `Enter` boots that entry through the volume the
+  rescan just re-mounted.  Reverse (`INSTALL` -> `SSE42HV`): the
+  `\shellx64.efi` entry **disappears** - the stale entry the old rescan kept is
+  gone.  The probe's old `--expect label-only` now fails, which is the
+  regression proof in the other direction.  Before the deep rescan the same
+  arms measured the opposite: the label followed the new image, the entry list
+  did not, and the reverse direction offered a file the new medium no longer
+  contained.
+* **a new device** (a stick plugged into a port that was empty at boot): this
+  needs the firmware's USB stack to bind the port after the connect.  The
+  re-enumeration asks every driver binding, so the menu is no longer the
+  obstacle - but whether the board's firmware notices a freshly plugged port at
+  all is **unmeasured on the board**, and no emulated arm can answer it
+  (`usbswap` changes a backing file, not the USB topology).
 
 This matters on the target board more than anywhere else.  `DuetPkg` patch 0003
 (`hw/duet/README.md`) exists because the assumption was that the board's AMI
@@ -151,46 +171,26 @@ media strategies below is available:
 * **media visible at power-on**: what every measured arm does (the stick as the
   boot disk, a second disk or a USB disk with the payload).  This is the
   supported case;
-* **second stick plugged in after the menu appears**: *not implemented*.  A
-  device the firmware's USB stack never bound cannot appear in the handle
-  database because a key was pressed, and nothing in this project
-  re-enumerates USB.  The one case that used to be unmeasured - the device
-  stays enumerated and only its **backing contents** change, which is what
-  "unplug the hypervisor stick, plug the installer into the same port" would
-  look like if the firmware kept the port alive - was measured on 2026-12-08
-  with the harness's new `usbswap` debugger command (`hw/bochs/README.md`
-  section 3, patch 0007; `hw/bochs/probe_usbswap.py`).  The menu was booted as
-  an OHCI USB disk, its backing file was replaced while the guest was stopped,
-  and `R` was pressed:
-
-  * the volume line **did** change to the new image's FAT label and size -
-    `VolumeInfo()` reads sector 0 straight off the block device, so the rescan
-    really does re-read the medium;
-  * the **entry list did not**.  In the forward direction `\shellx64.efi`,
-    present only on the swapped-in installer-shaped image, never appeared; in
-    the reverse direction the menu kept listing `\shellx64.efi` after it had
-    been swapped for an image that does not contain it, now labelled with the
-    new volume.
-
-  The firmware's mounted FAT volume (DuetPkg's `EnhancedFatDxe`) keeps the
-  root directory it read when the volume was mounted; `OpenVolume()` reuses
-  that volume.  So a backing-file swap is **not** equivalent to media attached
-  at power-on: the installer's files would not be offered, and a stale entry
-  could even be selected.  That is the measured reason the guidance below is
-  the reliable one, not a guess.
+* **second stick plugged in after the menu appears**: **unmeasured on the
+  board**.  The menu now asks every driver binding to re-bind
+  (`ConnectAllDrivers()`), so if the firmware's USB stack enumerates the new
+  port the volume can appear; if it does not, no key press can invent it.
+  Nothing in this project can answer that question without the board.
 
 **Practical rule: attach both media at power-on** - the hypervisor stick and
 the OS installer, on two ports or through a hub - then select the installer
-from the menu.  Do not rely on hot-plug, and do not rely on swapping the
-stick's contents and pressing `R`: a medium the firmware did not enumerate and
-mount before the menu started will not appear because a key was pressed.
+from the menu.  The deep rescan makes "swap the stick's contents and press `R`"
+work for the same device, but it does **not** make the product hot-plug capable:
+a device the firmware never enumerated and mounted will still not appear because
+a key was pressed, and the board's behaviour on a real disconnect/connect is
+still an open question.
 
 > A backing-file swap is not a **device** hot-plug.  The emulator command
 > changes the file behind an already-enumerated device; it does not disconnect
-> and reconnect a device, and it does not make the firmware re-run
-> `ConnectController`/`OpenVolume`.  The board-side enumeration question stays
-> separate and is still unanswered; this measurement only removes the "maybe
-> the rescan re-reads the file system" hypothesis.
+> and reconnect a device.  The board-side enumeration question stays separate:
+> the re-enumeration half (`ConnectAllDrivers()`) is what a new device would
+> need, but whether the firmware's USB stack supports it is unmeasured.  The
+> measured result is limited to same-device-new-contents (the remount).
 
 Two more facts about the menu that decide what happens when you are not looking:
 
