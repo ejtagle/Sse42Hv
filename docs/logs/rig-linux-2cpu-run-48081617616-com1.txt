@@ -1,0 +1,1418 @@
+# CI run 48081617616 (pull_request), job "boot Linux 2-CPU guest - kernel, initramfs, /init, fbcon",
+# commit fd871d9, 2026-12-08.  The first hosted run in which the Linux guest booted:
+# the kernel accepted the loader boot_params, unpacked the initramfs, ran /init and
+# the guest printed GUEST: DONE.
+#
+# COM1: everything from the loader first line to the end of the capture.  The OVMF
+# firmware debug that precedes it (819 lines of PEI/DXE dispatch, the same stream
+# every rig run prints) is elided; the byte-identical full capture is the
+# rig-output-linux-2cpu artifact of that run, whose assertion step exited 0 with an
+# empty assertion-errors.txt.
+#
+# The boot, in order (all of it below):
+#   [SELFTEST] boot_params=0x... hdr.type_of_loader=0x...ff       the fix
+#   [SELFTEST] screen_info: VESA LFB 1280x800x32 lfb=0x80000000   the GOP is real
+#   [    1.036201] RAMDISK: [mem 0x214f5e90-0x214f6fff]          the kernel took the initrd
+#   [    1.056828] Move RAMDISK from ... to 0x3ff6f000            relocated into mapped RAM
+#   [    3.185169] smp: Brought up 1 node, 2 CPUs
+#   [    3.436960] Unpacking initramfs...
+#   [    3.836951] Console: switching to colour frame buffer device 160x50
+#   [    3.871450] fb0: VESA VGA frame buffer device
+#   [    5.330413] Run /init as init process
+#   GUEST: entry build=2cpu ... GUEST: SMP-OK ... GUEST: DONE
+#
+# No "Kernel panic", no "VFS: Cannot open root device", no "GUEST: SMP-FAIL".
+# The marker wait ended at 54 s with marker_seen=1.
+[SELFTEST] entry
+[SELFTEST] ELF entry translation: 0x0000000000000006/0x0000000000000006 vectors OK
+[SELFTEST] buffer -> 0x0000000020000000
+[SELFTEST] load status -> 0x0000000000000001  magic -> 0x000000005a5a5a5a  size -> 0x00000000014f67e7
+[SELFTEST] container: hv=0x0000000000000000 kernel=0x00000000014f5e78 initrd=0x000000000000095f
+[SELFTEST] kernel boot scheduled at ReadyToBoot
+[SELFTEST] kernel boot fallback timer armed (5 s, no ReadyToBoot)
+[SELFTEST] done
+Loading driver 93B80004-9FB3-11D4-9A3A-0090273FC14D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD92C0
+Loading driver at 0x0003EAB9000 EntryPoint=0x0003EABA178 PciBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD9618
+ProtectUefiImageCommon - 0x3EDD92C0
+  - 0x000000003EAB9000 - 0x0000000000012000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAC81B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAC8148
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAC8160
+InstallProtocolInterface: 19CB87AB-2CB9-4665-8360-DDCF6054F79D 3EAC8040
+Loading driver 83DD3B39-7CAF-4FAC-A542-E050B767E3A7
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD81C0
+Loading driver at 0x0003ED78000 EntryPoint=0x0003ED79178 VirtioPciDeviceDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD8B18
+ProtectUefiImageCommon - 0x3EDD81C0
+  - 0x000000003ED78000 - 0x0000000000006000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED7B040
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED7B010
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED7B028
+Loading driver 0170F60C-1D40-4651-956D-F0BD9879D527
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD8640
+Loading driver at 0x0003ED70000 EntryPoint=0x0003ED711A8 Virtio10.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD3F98
+ProtectUefiImageCommon - 0x3EDD8640
+  - 0x000000003ED70000 - 0x0000000000008000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED75040
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED75028
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED75010
+Loading driver 11D92DFB-3CA9-4F93-BA2E-4780ED3E03B5
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD30C0
+Loading driver at 0x0003ED69000 EntryPoint=0x0003ED6A178 VirtioBlkDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD3318
+ProtectUefiImageCommon - 0x3EDD30C0
+  - 0x000000003ED69000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3ED6D060
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3ED6D030
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3ED6D048
+Loading driver FAB5D4F4-83C0-4AAF-8480-442D11DF6CEA
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD5040
+Loading driver at 0x0003EAB2000 EntryPoint=0x0003EAB3178 VirtioScsiDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD3518
+ProtectUefiImageCommon - 0x3EDD5040
+  - 0x000000003EAB2000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAB6060
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAB6030
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAB6048
+Loading driver 23CACE14-EBA4-49F6-9681-C697FF0B649E
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD59C0
+Loading driver at 0x0003EAA6000 EntryPoint=0x0003EAA7178 VirtioSerialDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD5798
+ProtectUefiImageCommon - 0x3EDD59C0
+  - 0x000000003EAA6000 - 0x0000000000008000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EAAB0B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EAAB038
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EAAB020
+Loading driver F141B1E5-9C7C-44CC-AFAA-E87D7689B113
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD7040
+Loading driver at 0x0003EA98000 EntryPoint=0x0003EA99178 VirtioInputDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD7D18
+ProtectUefiImageCommon - 0x3EDD7040
+  - 0x000000003EA98000 - 0x0000000000009000
+Virtio input driver has been loaded.......................
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA9E080
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA9E028
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA9E010
+Loading driver 51CCF399-4FDF-4E55-A45B-E123F84D456A
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD7340
+Loading driver at 0x0003EA90000 EntryPoint=0x0003EA91178 ConPlatformDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD7B18
+ProtectUefiImageCommon - 0x3EDD7340
+  - 0x000000003EA90000 - 0x0000000000008000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA95080
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA95190
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA951A8
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA950B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA95190
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA951A8
+Loading driver 408EDCEC-CF6D-477C-A5A8-B4844E3DE281
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EDD6BC0
+Loading driver at 0x0003EA80000 EntryPoint=0x0003EA81178 ConSplitterDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDD6798
+ProtectUefiImageCommon - 0x3EDD6BC0
+  - 0x000000003EA80000 - 0x000000000000A000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA875D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA87408
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA87420
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA87610
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA87438
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA87450
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA87650
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA87468
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA87480
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA87690
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA87498
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA874B0
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA876D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA874C8
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA874E0
+InstallProtocolInterface: 387477C1-69C7-11D2-8E39-00A0C969723B 3EA87020
+InstallProtocolInterface: DD9E7534-7762-4698-8C14-F58517A625AA 3EA87050
+InstallProtocolInterface: 31878C87-0B75-11D5-9A4F-0090273FC14D 3EA870C0
+InstallProtocolInterface: 8D59D32B-C655-4AE9-9B15-F25904992A43 3EA87118
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3EA871C8
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3EA872A8
+Loading driver CCCB0C28-4B24-11D5-9A5A-0090273FC14D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED9C040
+Loading driver at 0x0003EA77000 EntryPoint=0x0003EA78178 GraphicsConsoleDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EDC5618
+ProtectUefiImageCommon - 0x3ED9C040
+  - 0x000000003EA77000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA7C218
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA7D7B0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA7D7C8
+Loading driver 9E863906-A40F-4875-977F-5B93FF237FC6
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED9C4C0
+Loading driver at 0x0003EA6D000 EntryPoint=0x0003EA6E178 TerminalDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED9C998
+ProtectUefiImageCommon - 0x3ED9C4C0
+  - 0x000000003EA6D000 - 0x000000000000A000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA74400
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA74398
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA743B0
+Loading driver 806040CA-DAD9-4978-A3B4-2D2AB0C8A48F
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED9BCC0
+Loading driver at 0x0003EA65000 EntryPoint=0x0003EA66298 QemuKernelLoaderFsDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED9BB18
+ProtectUefiImageCommon - 0x3ED9BCC0
+  - 0x000000003EA65000 - 0x0000000000008000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+QemuKernelLoaderFsDxeEntrypoint: igvm blobs
+QemuKernelLoaderFsDxeEntrypoint: named blobs (etc/boot/*)
+Select Item: 0x19
+QemuKernelLoaderFsDxeEntrypoint: traditional blobs
+Select Item: 0x17
+Select Item: 0x8
+Select Item: 0xB
+Select Item: 0x14
+QemuKernelLoaderFsDxeEntrypoint: no kernel and no named blobs present -> quit
+Error: Image at 0003EA65000 start failed: Not Found
+Loading driver 6B38F7B4-AD98-40E9-9093-ACA2B5A253C4
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED9BCC0
+Loading driver at 0x0003EA66000 EntryPoint=0x0003EA67178 DiskIoDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED9BA98
+ProtectUefiImageCommon - 0x3ED9BCC0
+  - 0x000000003EA66000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA6A010
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA6A0B0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA6A0C8
+Loading driver 1FA1F39E-FEFF-4AAE-BD7B-38A070A3B609
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED9B3C0
+Loading driver at 0x0003EA5D000 EntryPoint=0x0003EA5E178 PartitionDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED9B718
+ProtectUefiImageCommon - 0x3ED9B3C0
+  - 0x000000003EA5D000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA63010
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA630F8
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA63110
+Loading driver CD3BAFB6-50FB-4FE8-8E4E-AB74D2C1A600
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED9A1C0
+Loading driver at 0x0003EA8A000 EntryPoint=0x0003EA8B158 EnglishDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED9AE98
+ProtectUefiImageCommon - 0x3ED9A1C0
+  - 0x000000003EA8A000 - 0x0000000000006000
+InstallProtocolInterface: A4C751FC-23AE-4C3E-92E9-4964CF63F349 3EA8D000
+Loading driver 0167CCC4-D0F7-4F21-A3EF-9E64B7CDCE8B
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED9A6C0
+Loading driver at 0x0003EA56000 EntryPoint=0x0003EA57178 ScsiBus.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED9A418
+ProtectUefiImageCommon - 0x3ED9A6C0
+  - 0x000000003EA56000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA5A020
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA5A0C0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA5A0D8
+Loading driver 0A66E322-3740-4CCE-AD62-BD172CECCA35
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED680C0
+Loading driver at 0x0003EA41000 EntryPoint=0x0003EA42178 ScsiDisk.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3ED68A98
+ProtectUefiImageCommon - 0x3ED680C0
+  - 0x000000003EA41000 - 0x000000000000C000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA4A130
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA4A0D0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA4A0E8
+Loading driver 820C59BB-274C-43B2-83EA-DAC673035A59
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3ED68540
+Loading driver at 0x0003EA4F000 EntryPoint=0x0003EA50178 SataController.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAB1018
+ProtectUefiImageCommon - 0x3ED68540
+  - 0x000000003EA4F000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA530E0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA53060
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA53078
+Loading driver 5E523CB4-D397-4986-87BD-A6DD8B22F455
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAB1840
+Loading driver at 0x0003EA29000 EntryPoint=0x0003EA2A178 AtaAtapiPassThruDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAB1198
+ProtectUefiImageCommon - 0x3EAB1840
+  - 0x000000003EA29000 - 0x000000000000E000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA34320
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA342E0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA342F8
+Loading driver 19DF145A-B1D4-453F-8507-38816676D7F6
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAB0040
+Loading driver at 0x0003EA38000 EntryPoint=0x0003EA39178 AtaBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAB1518
+ProtectUefiImageCommon - 0x3EAB0040
+  - 0x000000003EA38000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA3E310
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA3E2D0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA3E2E8
+Loading driver 5BE3BDF4-53CF-46A3-A6A9-73C34A6E5EE3
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAB0A40
+Loading driver at 0x0003EA14000 EntryPoint=0x0003EA152CA NvmExpressDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAB0998
+ProtectUefiImageCommon - 0x3EAB0A40
+  - 0x000000003EA14000 - 0x000000000000D000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA1E1D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA1E148
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA1E160
+InstallProtocolInterface: 5C198761-16A8-4E69-972C-89D67954F81D 3EA1E040
+Loading driver 864E1CA8-85EB-4D63-9DCC-6E0FC90FFD55
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA5BC0
+Loading driver at 0x0003EA23000 EntryPoint=0x0003EA24178 SioBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA5F18
+ProtectUefiImageCommon - 0x3EAA5BC0
+  - 0x000000003EA23000 - 0x0000000000006000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA26020
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA26108
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA26120
+Loading driver E2775B47-D453-4EE3-ADA7-391A1B05AC17
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA52C0
+Loading driver at 0x0003EA06000 EntryPoint=0x0003EA07178 PciSioSerialDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA5898
+ProtectUefiImageCommon - 0x3EAA52C0
+  - 0x000000003EA06000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA0C1D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA0C170
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA0C188
+Loading driver C4D1F932-821F-4744-BF06-6D30F7730F8D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA4BC0
+Loading driver at 0x0003E9FD000 EntryPoint=0x0003E9FE178 Ps2KeyboardDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA4B18
+ProtectUefiImageCommon - 0x3EAA4BC0
+  - 0x000000003E9FD000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3EA03100
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3EA030A0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3EA030B8
+Loading driver B8E62775-BB0A-43F0-A843-5BE8B14F8CCD
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA43C0
+Loading driver at 0x0003E9F6000 EntryPoint=0x0003E9F7178 BootGraphicsResourceTableDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA4718
+ProtectUefiImageCommon - 0x3EAA43C0
+  - 0x000000003E9F6000 - 0x0000000000007000
+InstallProtocolInterface: CDEA2BD3-FC25-4C1C-B97C-B31186064990 3E9FA010
+InstallProtocolInterface: 4B5DC1DF-1EAA-48B2-A7E9-EAC489A00B5C 3E9FA018
+Loading driver 961578FE-B6B7-44C3-AF35-6BC705CD2B1F
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA30C0
+Loading driver at 0x0003E9E2000 EntryPoint=0x0003E9E3315 Fat.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA3898
+ProtectUefiImageCommon - 0x3EAA30C0
+  - 0x000000003E9E2000 - 0x000000000000C000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9EB130
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9EB0B0
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9EB0C8
+Loading driver 905F13B0-8F91-4B0A-BD76-E1E78F9422E4
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA2040
+Loading driver at 0x0003E9D9000 EntryPoint=0x0003E9DA178 UdfDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA3598
+ProtectUefiImageCommon - 0x3EAA2040
+  - 0x000000003E9D9000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9DF010
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9DF138
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9DF150
+Loading driver 7BD9DDF7-8B83-488E-AEC9-24C78610289C
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA2AC0
+Loading driver at 0x0003E9CD000 EntryPoint=0x0003E9CE178 VirtioFsDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA2998
+ProtectUefiImageCommon - 0x3EAA2AC0
+  - 0x000000003E9CD000 - 0x000000000000C000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9D7058
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9D7088
+Loading driver 63E3BDCF-2AC7-4AC0-9B92-03A7541422FF
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA1040
+Loading driver at 0x0003E9EE000 EntryPoint=0x0003E9EF178 Hash2DxeCrypto.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA2598
+ProtectUefiImageCommon - 0x3EAA1040
+  - 0x000000003E9EE000 - 0x0000000000008000
+InstallProtocolInterface: DA836F8D-217F-4CA0-99C2-1CA4E16077EA 3EAA1D28
+Loading driver A92CDB4B-82F1-4E0B-A516-8A655D371524
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EAA1440
+Loading driver at 0x0003E9C4000 EntryPoint=0x0003E9C5298 VirtioNetDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EAA1B18
+ProtectUefiImageCommon - 0x3EAA1440
+  - 0x000000003E9C4000 - 0x0000000000009000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+EntryPointFwCfgOverride: opt/org.tianocore/VirtioNetSupport = enabled (default)
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9CA0D0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9CA060
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9CA078
+Loading driver 2FB92EFA-2EE0-4BAE-9EB6-7464125E1EF7
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA4EB40
+Loading driver at 0x0003E9B4000 EntryPoint=0x0003E9B5178 UhciDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA4EE98
+ProtectUefiImageCommon - 0x3EA4EB40
+  - 0x000000003E9B4000 - 0x000000000000A000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9BB0E0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9BB080
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9BB098
+Loading driver BDFE430E-8F2A-4DB0-9991-6F856594777E
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA4E140
+Loading driver at 0x0003E9A3000 EntryPoint=0x0003E9A4178 EhciDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA4E398
+ProtectUefiImageCommon - 0x3EA4E140
+  - 0x000000003E9A3000 - 0x000000000000A000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9AA0E0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9AA080
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9AA098
+Loading driver B7F50E91-A759-412C-ADE4-DCD03E7F7C28
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA4D040
+Loading driver at 0x0003E98A000 EntryPoint=0x0003E98B178 XhciDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA4DE98
+ProtectUefiImageCommon - 0x3EA4D040
+  - 0x000000003E98A000 - 0x000000000000E000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E995160
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E995100
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E995118
+Loading driver 240612B7-A063-11D4-9A3A-0090273FC14D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA4D4C0
+Loading driver at 0x0003E97E000 EntryPoint=0x0003E97F178 UsbBusDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA4DD18
+ProtectUefiImageCommon - 0x3EA4D4C0
+  - 0x000000003E97E000 - 0x000000000000C000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E987040
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9871A8
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9871C0
+Loading driver 2D2E62CF-9ECF-43B7-8219-94E7FC713DFE
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA37040
+Loading driver at 0x0003E99B000 EntryPoint=0x0003E99C178 UsbKbDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA37298
+ProtectUefiImageCommon - 0x3EA37040
+  - 0x000000003E99B000 - 0x0000000000008000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9A0820
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9A07C8
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9A07E0
+Loading driver 9FB4B4A7-42C0-4BCD-8540-9BCC6711F83E
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA375C0
+Loading driver at 0x0003E974000 EntryPoint=0x0003E975298 UsbMassStorageDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA37D98
+ProtectUefiImageCommon - 0x3EA375C0
+  - 0x000000003E974000 - 0x000000000000A000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+EntryPointFwCfgOverride: opt/org.tianocore/UsbStorageSupport = enabled (default)
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E97B020
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E97B190
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E97B1A8
+Loading driver E3752948-B9A1-4770-90C4-DF41C38986BE
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA220C0
+Loading driver at 0x0003E96B000 EntryPoint=0x0003E96C1B4 QemuVideoDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA22A18
+ProtectUefiImageCommon - 0x3EA220C0
+  - 0x000000003E96B000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9712B0
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E971230
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E971248
+Loading driver D6099B94-CD97-4CC5-8714-7F6312701A8A
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA22440
+Loading driver at 0x0003E962000 EntryPoint=0x0003E963198 VirtioGpuDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA22898
+ProtectUefiImageCommon - 0x3EA22440
+  - 0x000000003E962000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E968030
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E967000
+Loading driver 58E26F0D-CBAC-4BBA-B70F-18221415665A
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA211C0
+Loading driver at 0x0003E9AD000 EntryPoint=0x0003E9AE178 VirtioRngDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA21B98
+ProtectUefiImageCommon - 0x3EA211C0
+  - 0x000000003E9AD000 - 0x0000000000007000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E9B1040
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E9B1028
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9B1010
+Loading driver 8E325979-3FE1-4927-AAE2-8F5C4BD2AF0D
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA21640
+Loading driver at 0x0003E949000 EntryPoint=0x0003E94A298 SdMmcPciHcDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA21918
+ProtectUefiImageCommon - 0x3EA21640
+  - 0x000000003E949000 - 0x000000000000F000
+Select Item: 0x0
+FW CFG Signature: 0x554D4551
+Select Item: 0x1
+FW CFG Revision: 0x3
+QemuFwCfg interface (DMA) is supported.
+Select Item: 0x19
+EntryPointFwCfgOverride: opt/org.tianocore/SDCardSupport = enabled (default)
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E955310
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E955290
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E9552A8
+Loading driver 430AC2F7-EEC6-4093-94F7-9F825A7C1C40
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA137C0
+Loading driver at 0x0003E959000 EntryPoint=0x0003E95A178 SdDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA13E18
+ProtectUefiImageCommon - 0x3EA137C0
+  - 0x000000003E959000 - 0x0000000000009000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E95F280
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E95F240
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E95F258
+Loading driver 2145F72F-E6F1-4440-A828-59DC9AAB5F89
+None of Tcg2Protocol/CcMeasurementProtocol is installed.
+InstallProtocolInterface: 5B1B31A1-9562-11D2-8E3F-00A0C969723B 3EA12040
+Loading driver at 0x0003E937000 EntryPoint=0x0003E938178 EmmcDxe.efi
+InstallProtocolInterface: BC62157E-3E33-4FEC-9920-2D3B36D750DF 3EA13298
+ProtectUefiImageCommon - 0x3EA12040
+  - 0x000000003E937000 - 0x000000000000B000
+InstallProtocolInterface: 18A031AB-B443-4D1A-A5C0-0C09261E9F71 3E93F240
+InstallProtocolInterface: 107A772C-D5E1-11D4-9A46-0090273FC14D 3E93F200
+InstallProtocolInterface: 6A7A5CFF-E8D9-4F70-BADA-75AB3025CE14 3E93F218
+[Bds] Entry...
+[BdsDxe] Locate Variable Policy protocol - Success
+Variable Driver Auto Update Lang, Lang:eng, PlatformLang:en Status: Success
+PlatformBootManagerBeforeConsole
+Registered NotifyDevPath Event
+PCI Bus First Scanning
+PciBus: Discovered PCI @ [00|00|00]  [VID = 0x8086, DID = 0x1237]
+
+PciBus: Discovered PCI @ [00|01|00]  [VID = 0x8086, DID = 0x7000]
+
+PciBus: Discovered PCI @ [00|01|01]  [VID = 0x8086, DID = 0x7010]
+   BAR[4]: Type =   Io32; Alignment = 0xF;	Length = 0x10;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|02]  [VID = 0x8086, DID = 0x7020]
+   BAR[4]: Type =   Io32; Alignment = 0x1F;	Length = 0x20;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|03]  [VID = 0x8086, DID = 0x7113]
+
+PciBus: Discovered PCI @ [00|02|00]  [VID = 0x1234, DID = 0x1111]
+   BAR[0]: Type = PMem32; Alignment = 0xFFFFFF;	Length = 0x1000000;	Offset = 0x10
+   BAR[2]: Type =  Mem32; Alignment = 0xFFF;	Length = 0x1000;	Offset = 0x18
+
+PCI Bus Second Scanning
+PciBus: Discovered PCI @ [00|00|00]  [VID = 0x8086, DID = 0x1237]
+
+PciBus: Discovered PCI @ [00|01|00]  [VID = 0x8086, DID = 0x7000]
+
+PciBus: Discovered PCI @ [00|01|01]  [VID = 0x8086, DID = 0x7010]
+   BAR[4]: Type =   Io32; Alignment = 0xF;	Length = 0x10;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|02]  [VID = 0x8086, DID = 0x7020]
+   BAR[4]: Type =   Io32; Alignment = 0x1F;	Length = 0x20;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|03]  [VID = 0x8086, DID = 0x7113]
+
+PciBus: Discovered PCI @ [00|02|00]  [VID = 0x1234, DID = 0x1111]
+   BAR[0]: Type = PMem32; Alignment = 0xFFFFFF;	Length = 0x1000000;	Offset = 0x10
+   BAR[2]: Type =  Mem32; Alignment = 0xFFF;	Length = 0x1000;	Offset = 0x18
+
+PciBus: Discovered PCI @ [00|00|00]  [VID = 0x8086, DID = 0x1237]
+
+PciBus: Discovered PCI @ [00|01|00]  [VID = 0x8086, DID = 0x7000]
+
+PciBus: Discovered PCI @ [00|01|01]  [VID = 0x8086, DID = 0x7010]
+   BAR[4]: Type =   Io32; Alignment = 0xF;	Length = 0x10;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|02]  [VID = 0x8086, DID = 0x7020]
+   BAR[4]: Type =   Io32; Alignment = 0x1F;	Length = 0x20;	Offset = 0x20
+
+PciBus: Discovered PCI @ [00|01|03]  [VID = 0x8086, DID = 0x7113]
+
+PciBus: Discovered PCI @ [00|02|00]  [VID = 0x1234, DID = 0x1111]
+   BAR[0]: Type = PMem32; Alignment = 0xFFFFFF;	Length = 0x1000000;	Offset = 0x10
+   BAR[2]: Type =  Mem32; Alignment = 0xFFF;	Length = 0x1000;	Offset = 0x18
+
+PciHostBridge: SubmitResources for PciRoot(0x0)
+ I/O: Granularity/SpecificFlag = 0 / 01
+      Length/Alignment = 0x1000 / 0xFFF
+ Mem: Granularity/SpecificFlag = 32 / 00
+      Length/Alignment = 0x1100000 / 0xFFFFFF
+PciBus: HostBridge->SubmitResources() - Success
+PciHostBridge: NotifyPhase (AllocateResources)
+ RootBridge: PciRoot(0x0)
+  Mem: Base/Length/Alignment = 80000000/1100000/FFFFFF - Success
+  I/O: Base/Length/Alignment = C000/1000/FFF - Success
+PciBus: HostBridge->NotifyPhase(AllocateResources) - Success
+Process Option ROM: BAR Base/Length = 81000000/8000
+PciBus: Resource Map for Root Bridge PciRoot(0x0)
+Type =   Io16; Base = 0xC000;	Length = 0x1000;	Alignment = 0xFFF
+   Base = 0xC000;	Length = 0x20;	Alignment = 0x1F;	Owner = PCI [00|01|02:20]
+   Base = 0xC020;	Length = 0x10;	Alignment = 0xF;	Owner = PCI [00|01|01:20]
+Type =  Mem32; Base = 0x80000000;	Length = 0x1100000;	Alignment = 0xFFFFFF
+   Base = 0x80000000;	Length = 0x1000000;	Alignment = 0xFFFFFF;	Owner = PCI [00|02|00:10]; Type = PMem32
+   Base = 0x81000000;	Length = 0x8000;	Alignment = 0x7FFF;	Owner = PCI [00|00|00:00]; Type =  OpRom
+   Base = 0x81008000;	Length = 0x1000;	Alignment = 0xFFF;	Owner = PCI [00|02|00:18]
+
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA11F98
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA11428
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA11C18
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA11828
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA11E18
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA10028
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA10E98
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA10428
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA10F18
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA10828
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3EA10F98
+InstallProtocolInterface: 4CF5B200-68B8-4CA5-9EEC-B23E3F50029A 3EA0F028
+InstallProtocolInterface: 30CFE3E7-3DE1-4586-BE20-DEABA1B3B793 0
+OnRootBridgesConnected: root bridges have been connected, installing ACPI tables
+Select Item: 0x19
+Select Item: 0x23
+Select Item: 0x19
+Select Item: 0x24
+Select Item: 0x19
+Select Item: 0x21
+Select Item: 0x19
+Select Item: 0x22
+InstallProtocolInterface: 928939B2-4235-462F-9580-F6A2B2C21A4F 0
+InstallQemuFwCfgTables: installed 6 tables
+DXE - Total Runtime Image Count: 0x9
+DXE - Dump Runtime Image Records:
+CapsuleRuntimeDxe.efi: 0x3FAAC000 - 0x3FAB1000
+  Code Section: 0x3FAAD000 - 0x3FAAE000
+MonotonicCounterRuntimeDxe.efi: 0x3FAB1000 - 0x3FAB7000
+  Code Section: 0x3FAB2000 - 0x3FAB4000
+PcRtc.efi: 0x3FAB7000 - 0x3FABE000
+  Code Section: 0x3FAB8000 - 0x3FABB000
+StatusCodeHandlerRuntimeDxe.efi: 0x3FABE000 - 0x3FAC3000
+  Code Section: 0x3FABF000 - 0x3FAC0000
+VariableRuntimeDxe.efi: 0x3FAC3000 - 0x3FAD2000
+  Code Section: 0x3FAC4000 - 0x3FACD000
+EmuVariableFvbRuntimeDxe.efi: 0x3FAD2000 - 0x3FAD9000
+  Code Section: 0x3FAD3000 - 0x3FAD5000
+ResetSystemRuntimeDxe.efi: 0x3FAD9000 - 0x3FAE0000
+  Code Section: 0x3FADA000 - 0x3FADC000
+RuntimeDxe.efi: 0x3FAE0000 - 0x3FAE6000
+  Code Section: 0x3FAE1000 - 0x3FAE2000
+ReportStatusCodeRouterRuntimeDxe.efi: 0x3FAE6000 - 0x3FAED000
+  Code Section: 0x3FAE7000 - 0x3FAE9000
+[Variable]END_OF_DXE is signaled
+Initialize variable error flag (FF)
+AcpiS3ContextSave!
+AcpiS3ContextSave TotalPageTableSize - 0xE pages
+AcpiS3Context: AcpiFacsTable is 0x3FBFB000
+AcpiS3Context: IdtrProfile is 0x3FB64000
+AcpiS3Context: S3NvsPageTableAddress is 0x3FB55000
+AcpiS3Context: S3DebugBufferAddress is 0x3FB4C000
+AcpiS3Context: BootScriptStackBase is 0x3FB4D000
+AcpiS3Context: BootScriptStackSize is 0x    8000
+Found LPC Bridge device
+BdsPlatform.c+567: COM1 DevPath: PciRoot(0x0)/Pci(0x1,0x0)/Serial(0x0)/Uart(115200,8,N,1)/VenMsg(AD15A0D6-8BEC-4ACF-A073-D01DE77E2D88)
+BdsPlatform.c+605: COM2 DevPath: PciRoot(0x0)/Pci(0x1,0x0)/Serial(0x1)/Uart(115200,8,N,1)/VenMsg(AD15A0D6-8BEC-4ACF-A073-D01DE77E2D88)
+Found PCI display device
+QemuVideo: QEMU Standard VGA detected
+QemuVideo: Using mmio bar @ 0x81008000
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E9C1E18
+QemuVideoBochsModeSetup: AvailableFbSize=0x1000000
+QemuVideoBochsEdid: magic check failed
+Adding Bochs Internal Mode 0: 640x480, 32-bit
+Adding Bochs Internal Mode 1: 800x480, 32-bit
+Adding Bochs Internal Mode 2: 800x600, 32-bit
+Adding Bochs Internal Mode 3: 832x624, 32-bit
+Adding Bochs Internal Mode 4: 960x640, 32-bit
+Adding Bochs Internal Mode 5: 1024x600, 32-bit
+Adding Bochs Internal Mode 6: 1024x768, 32-bit
+Adding Bochs Internal Mode 7: 1152x864, 32-bit
+Adding Bochs Internal Mode 8: 1152x870, 32-bit
+Adding Bochs Internal Mode 9: 1280x720, 32-bit
+Adding Bochs Internal Mode 10: 1280x760, 32-bit
+Adding Bochs Internal Mode 11: 1280x768, 32-bit
+Adding Bochs Internal Mode 12: 1280x800, 32-bit
+Adding Bochs Internal Mode 13: 1280x960, 32-bit
+Adding Bochs Internal Mode 14: 1280x1024, 32-bit
+Adding Bochs Internal Mode 15: 1360x768, 32-bit
+Adding Bochs Internal Mode 16: 1366x768, 32-bit
+Adding Bochs Internal Mode 17: 1400x1050, 32-bit
+Adding Bochs Internal Mode 18: 1440x900, 32-bit
+Adding Bochs Internal Mode 19: 1600x900, 32-bit
+Adding Bochs Internal Mode 20: 1600x1200, 32-bit
+Adding Bochs Internal Mode 21: 1680x1050, 32-bit
+Adding Bochs Internal Mode 22: 1920x1080, 32-bit
+Adding Bochs Internal Mode 23: 1920x1200, 32-bit
+Adding Bochs Internal Mode 24: 1920x1440, 32-bit
+Adding Bochs Internal Mode 25: 2000x2000, 32-bit
+Adding Bochs Internal Mode 26: 2048x1536, 32-bit
+Adding Bochs Internal Mode 27: 2048x2048, 32-bit
+Adding Bochs Internal Mode 28: 2560x1440, 32-bit
+Adding Bochs Internal Mode 29: 2560x1600, 32-bit
+Skipping Bochs Mode 2560x2048, 32-bit (not enough vram)
+Skipping Bochs Mode 2800x2100, 32-bit (not enough vram)
+Skipping Bochs Mode 3200x2400, 32-bit (not enough vram)
+Skipping Bochs Mode 3840x2160, 32-bit (not enough vram)
+Skipping Bochs Mode 4096x2160, 32-bit (not enough vram)
+Skipping Bochs Mode 7680x4320, 32-bit (not enough vram)
+Skipping Bochs Mode 8192x4320, 32-bit (not enough vram)
+InitializeBochsGraphicsMode: 640x480 @ 32
+PixelBlueGreenRedReserved8BitPerColor
+FrameBufferBase: 0x80000000, FrameBufferSize: 0x12C000
+0: shl:0 shr:0 mask:FF0000
+1: shl:0 shr:0 mask:FF00
+2: shl:0 shr:0 mask:FF
+Bytes per pixel: 4
+0: shl:0 shr:0 mask:FF0000
+1: shl:0 shr:0 mask:FF00
+2: shl:0 shr:0 mask:FF
+Bytes per pixel: 4
+InstallProtocolInterface: 9042A9DE-23DC-4A38-96FB-7ADED080516A 3E9C2938
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+InstallProtocolInterface: 60FF8964-E906-41D0-AFED-F241E974E08E 0
+InstallProtocolInterface: FA20568B-548B-4B2B-81EF-1BA08D4A3CEC 0
+Select Item: 0xE
+Select Item: 0x19
+[Bds]RegisterKeyNotify: 000C/0000 80000000/00 Success
+[Bds]RegisterKeyNotify: 0017/0000 80000000/00 Success
+[Bds]RegisterKeyNotify: 0000/000D 80000000/00 Success
+InstallProtocolInterface: 864E1CA8-85EB-4D63-9DCC-6E0FC90FFD55 3E9C1A18
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E9C0C18
+InstallProtocolInterface: 215FDD18-BD50-4FEB-890B-58CA0B4739E9 3E9C0B38
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E9BF698
+InstallProtocolInterface: 215FDD18-BD50-4FEB-890B-58CA0B4739E9 3EDDA838
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E9BF798
+InstallProtocolInterface: 215FDD18-BD50-4FEB-890B-58CA0B4739E9 3E9BFA38
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E9BFE98
+InstallProtocolInterface: BB25CF6F-F1D4-11D2-9A0C-0090273FC1FD 3E9BFD28
+PciSioSerial: Create SIO child serial device - Success
+Terminal - Mode 0, Column = 80, Row = 25
+Terminal - Mode 1, Column = 80, Row = 50
+Terminal - Mode 2, Column = 100, Row = 31
+Terminal - Mode 3, Column = 128, Row = 40
+Terminal - Mode 4, Column = 160, Row = 42
+Terminal - Mode 5, Column = 240, Row = 56
+[2J[001;001H[=3h[2J[001;001HInstallProtocolInterface: 387477C1-69C7-11D2-8E39-00A0C969723B 3E9BE1C0
+InstallProtocolInterface: DD9E7534-7762-4698-8C14-F58517A625AA 3E9BE2A8
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3E9BE1D8
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E9BE118
+InstallProtocolInterface: D3B36F2B-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2C-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2D-D551-11D4-9A46-0090273FC14D 0
+[2J[001;001H[8;056;240t[2J[001;001HInstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E99A518
+InstallProtocolInterface: BB25CF6F-F1D4-11D2-9A0C-0090273FC1FD 3E9989A8
+PciSioSerial: Create SIO child serial device - Success
+Terminal - Mode 0, Column = 80, Row = 25
+Terminal - Mode 1, Column = 80, Row = 50
+Terminal - Mode 2, Column = 100, Row = 31
+Terminal - Mode 3, Column = 128, Row = 40
+Terminal - Mode 4, Column = 160, Row = 42
+Terminal - Mode 5, Column = 240, Row = 56
+InstallProtocolInterface: 387477C1-69C7-11D2-8E39-00A0C969723B 3E998840
+InstallProtocolInterface: DD9E7534-7762-4698-8C14-F58517A625AA 3E998928
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3E998858
+InstallProtocolInterface: 09576E91-6D3F-11D2-8E39-00A0C969723B 3E958818
+InstallProtocolInterface: D3B36F2B-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2C-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2D-D551-11D4-9A46-0090273FC14D 0
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+InitializeBochsGraphicsMode: 1280x800 @ 32
+PixelBlueGreenRedReserved8BitPerColor
+FrameBufferBase: 0x80000000, FrameBufferSize: 0x3E8000
+0: shl:0 shr:0 mask:FF0000
+1: shl:0 shr:0 mask:FF00
+2: shl:0 shr:0 mask:FF
+Bytes per pixel: 4
+0: shl:0 shr:0 mask:FF0000
+1: shl:0 shr:0 mask:FF00
+2: shl:0 shr:0 mask:FF
+Bytes per pixel: 4
+GraphicsConsole video resolution 1280 x 800
+Graphics - Mode 0, Column = 80, Row = 25
+Graphics - Mode 1, Column = 0, Row = 0
+Graphics - Mode 2, Column = 100, Row = 31
+Graphics - Mode 3, Column = 128, Row = 40
+Graphics - Mode 4, Column = 160, Row = 42
+Graphics Console Started, Mode: 4
+InstallProtocolInterface: 387477C2-69C7-11D2-8E39-00A0C969723B 3E943028
+InstallProtocolInterface: D3B36F2C-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: D3B36F2D-D551-11D4-9A46-0090273FC14D 0
+[2J[001;001H[=3h[2J[001;001HPixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+PixelBlueGreenRedReserved8BitPerColor
+InstallProtocolInterface: 9042A9DE-23DC-4A38-96FB-7ADED080516A 3EA87230
+[2J[001;001H[8;042;160t[2J[001;001HPixelBlueGreenRedReserved8BitPerColor
+InstallProtocolInterface: 387477C1-69C7-11D2-8E39-00A0C969723B 3E900028
+InstallProtocolInterface: DD9E7534-7762-4698-8C14-F58517A625AA 3E900040
+InstallProtocolInterface: D3B36F2B-D551-11D4-9A46-0090273FC14D 0
+InstallProtocolInterface: 3E745226-9818-45B6-A2AC-D7CD0E8BA2BC 3E942E20
+InstallProtocolInterface: 240612B7-A063-11D4-9A3A-0090273FC14D 3E8EB020
+Uhci2GetCapability: 2 ports
+UsbRootHubInit: root hub 3E8EBC18 - max speed 0, 2 ports
+UsbBusStart: usb bus started on 3E9C3F18, root hub 3E8EBC18
+PlatformBootManagerAfterConsole
+Found Mass Storage device: PciRoot(0x0)/Pci(0x1,0x1)
+SataControllerStart start
+Original PCI Attributes = 0x4000
+Supported PCI Attributes = 0xE560
+Enabled PCI Attributes = 0x500
+InstallProtocolInterface: A1E37052-80D9-4E65-A317-3E9A55C43EC9 3E8FF4A0
+SataControllerStart end with Success
+==AtaAtapiPassThru Start== Controller = 3EA11D18
+InstallProtocolInterface: 1D3DE7F0-0807-424F-AA69-11A54E19A46F 3E8EA040
+InstallProtocolInterface: 143B7632-B81B-4CB7-ABD3-B625A5B9BFFE 3E8EA090
+InstallProtocolInterface: 19DF145A-B1D4-453F-8507-38816676D7F6 3E8E9E98
+InstallProtocolInterface: 0167CCC4-D0F7-4F21-A3EF-9E64B7CDCE8B 3E8E9D20
+Boot Mode:0
+Select Item: 0x19
+PlatformBdsConnectSequence
+Select Item: 0x19
+EfiBootManagerConnectAll
+Select Item: 0x19
+Select Item: 0x19
+[Bds]OsIndication: 0000000000000000
+[Bds]=============Begin Load Options Dumping ...=============
+  Driver Options:
+  SysPrep Options:
+  Boot Options:
+    Boot0000: BootManagerMenuApp 		 0x0109
+    Boot0001: EFI Firmware Setup 		 0x0101
+    Boot0002: EFI Internal Shell 		 0x0101
+  PlatformRecovery Options:
+    PlatformRecovery0000: Default PlatformRecovery 		 0x0001
+[Bds]=============End Load Options Dumping=============
+[Bds]BdsWait ...Zzzzzzzzzzzz...
+[Bds]Exit the waiting!
+VirtHstiQemuFirmwareFlashCheck: FFC84010 behaves as ROM
+[Bds]Stop Hotkey Service!
+[Bds]UnregisterKeyNotify: 000C/0000 Success
+[Bds]UnregisterKeyNotify: 0017/0000 Success
+[Bds]UnregisterKeyNotify: 0000/000D Success
+[SELFTEST] SetTimer -> 0x0000000000000000
+[SELFTEST] kernel boot deferred to a timer callback
+[SELFTEST] timer fired - booting kernel
+[SELFTEST] ReadyToBoot: booting the injected kernel
+[SELFTEST] payload is an ELF64 vmlinux
+[SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005
+[SELFTEST] vmlinux: jump -> 0x0000000010000000 (e_entry=0x0000000010000000)
+[SELFTEST] acpi rsdp -> 0x000000003fb7e000
+[SELFTEST] e820: 0x0000000000000066 entries from the EFI memory map
+[SELFTEST] boot_params=0x0000000000010000 hdr.version=0x000000000000020f hdr.type_of_loader=0x00000000000000ff hdr.code32_start=0x0000000010000000 cmd_line_ptr=0x0000000000020000
+[SELFTEST] cmdline -> console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003fb7e000
+[SELFTEST] initrd: image=0x00000000214f5e90 size=0x000000000000095f (passed in boot_params; no initrd= on the command line)
+[SELFTEST] boot_params.hdr.ramdisk_image=0x00000000214f5e90 ramdisk_size=0x000000000000095f acpi_rsdp=0x000000003fb7e000
+[SELFTEST] e820_table: 102 entries (zero-page capacity 128)
+[SELFTEST] e820[0] base=0x0000000000000000 len=0x0000000000010000 type=1
+[SELFTEST] e820[1] base=0x0000000000010000 len=0x0000000000001000 type=2
+[SELFTEST] e820[2] base=0x0000000000011000 len=0x000000000000f000 type=1
+[SELFTEST] e820[3] base=0x0000000000020000 len=0x0000000000001000 type=2
+[SELFTEST] e820[4] base=0x0000000000021000 len=0x000000000000f000 type=1
+[SELFTEST] e820[5] base=0x0000000000030000 len=0x0000000000001000 type=2
+[SELFTEST] e820[6] base=0x0000000000031000 len=0x0000000000056000 type=1
+[SELFTEST] e820[7] base=0x0000000000087000 len=0x0000000000001000 type=1
+[SELFTEST] e820[8] base=0x0000000000088000 len=0x0000000000018000 type=1
+[SELFTEST] e820[9] base=0x0000000000100000 len=0x0000000000700000 type=1
+[SELFTEST] e820[10] base=0x0000000000800000 len=0x0000000000008000 type=4
+[SELFTEST] e820[11] base=0x0000000000808000 len=0x0000000000003000 type=1
+[SELFTEST] e820[12] base=0x000000000080b000 len=0x0000000000001000 type=4
+[SELFTEST] e820[13] base=0x000000000080c000 len=0x0000000000006000 type=1
+[SELFTEST] e820[14] base=0x0000000000812000 len=0x0000000000001000 type=1
+[SELFTEST] e820[15] base=0x0000000000813000 len=0x0000000000001000 type=1
+[SELFTEST] e820[16] base=0x0000000000814000 len=0x00000000000ec000 type=4
+[SELFTEST] e820[17] base=0x0000000000900000 len=0x0000000000e80000 type=1
+[SELFTEST] e820[18] base=0x0000000001780000 len=0x000000001e880000 type=1
+[SELFTEST] e820[19] base=0x0000000020000000 len=0x000000000a000000 type=2
+[SELFTEST] e820[20] base=0x000000002a000000 len=0x0000000011f1d000 type=1
+[SELFTEST] e820[21] base=0x000000003bf1d000 len=0x0000000000020000 type=1
+[SELFTEST] e820[22] base=0x000000003bf3d000 len=0x00000000028ad000 type=1
+[SELFTEST] e820[23] base=0x000000003e7ea000 len=0x00000000000e9000 type=1
+[SELFTEST] e820[24] base=0x000000003e8d3000 len=0x0000000000010000 type=1
+[SELFTEST] e820[25] base=0x000000003e8e3000 len=0x0000000000002000 type=1
+[SELFTEST] e820[26] base=0x000000003e8e5000 len=0x0000000000052000 type=1
+[SELFTEST] e820[27] base=0x000000003e937000 len=0x000000000000b000 type=1
+[SELFTEST] e820[28] base=0x000000003e942000 len=0x0000000000007000 type=1
+[SELFTEST] e820[29] base=0x000000003e949000 len=0x000000000000f000 type=1
+[SELFTEST] e820[30] base=0x000000003e958000 len=0x0000000000001000 type=1
+[SELFTEST] e820[31] base=0x000000003e959000 len=0x000000000003f000 type=1
+[SELFTEST] e820[32] base=0x000000003e998000 len=0x0000000000003000 type=1
+[SELFTEST] e820[33] base=0x000000003e99b000 len=0x0000000000023000 type=1
+[SELFTEST] e820[34] base=0x000000003e9be000 len=0x0000000000006000 type=1
+[SELFTEST] e820[35] base=0x000000003e9c4000 len=0x000000000004b000 type=1
+[SELFTEST] e820[36] base=0x000000003ea0f000 len=0x0000000000005000 type=1
+[SELFTEST] e820[37] base=0x000000003ea14000 len=0x000000000000d000 type=1
+[SELFTEST] e820[38] base=0x000000003ea21000 len=0x0000000000002000 type=1
+[SELFTEST] e820[39] base=0x000000003ea23000 len=0x0000000000014000 type=1
+[SELFTEST] screen_info: VESA LFB 1280x800x32 lfb=0x0000000080000000 pitch=5120 (GOP) - framebuffer console possible
+[SELFTEST] EFER: 0x0000000000000500 -> 0x0000000000000d01 (SCE,NXE) - native WRMSR before ExitBootServices
+[SELFTEST] ExitBootServices done
+[SELFTEST] vmlinux: boot_params ready, jumping to the kernel entry (paging on)
+[    0.000000] Linux version 6.10.14 (runner@runnervm5g69j) (gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #1 SMP PREEMPT_DYNAMIC Mon Dec  7 20:14:32 UTC 2026
+[    0.000000] Command line: console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003fb7e000
+[    0.000000] Disabled fast string operations
+[    0.000000] BIOS-provided physical RAM map:
+[    0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000000ffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000010000-0x0000000000010fff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000011000-0x000000000001ffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000020000-0x0000000000020fff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000021000-0x000000000002ffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000030000-0x0000000000030fff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000031000-0x000000000009ffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x00000000007fffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000800000-0x0000000000807fff] ACPI NVS
+[    0.000000] BIOS-e820: [mem 0x0000000000808000-0x000000000080afff] usable
+[    0.000000] BIOS-e820: [mem 0x000000000080b000-0x000000000080bfff] ACPI NVS
+[    0.000000] BIOS-e820: [mem 0x000000000080c000-0x0000000000813fff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000814000-0x00000000008fffff] ACPI NVS
+[    0.000000] BIOS-e820: [mem 0x0000000000900000-0x000000001fffffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000020000000-0x0000000029ffffff] reserved
+[    0.000000] BIOS-e820: [mem 0x000000002a000000-0x000000003eacafff] usable
+[    0.000000] BIOS-e820: [mem 0x000000003eacb000-0x000000003ec5bfff] reserved
+[    0.000000] BIOS-e820: [mem 0x000000003ec5c000-0x000000003faecfff] usable
+[    0.000000] BIOS-e820: [mem 0x000000003faed000-0x000000003fb6cfff] reserved
+[    0.000000] BIOS-e820: [mem 0x000000003fb6d000-0x000000003fb7efff] ACPI data
+[    0.000000] BIOS-e820: [mem 0x000000003fb7f000-0x000000003fbfefff] ACPI NVS
+[    0.000000] BIOS-e820: [mem 0x000000003fbff000-0x000000003ff6ffff] usable
+[    0.000000] BIOS-e820: [mem 0x000000003ff70000-0x000000003fffffff] ACPI NVS
+[    0.000000] printk: legacy bootconsole [earlyser0] enabled
+[    0.000000] earlycon: uart8250 at I/O port 0x3f8 (options '')
+[    0.000000] printk: legacy bootconsole [uart8250] enabled
+    0.000000] Linux version 6.10.14 (runner@runnervm5g69j) (gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #1 SMP PREEMPT_DYNAMIC Mon Dec  7 20:14:32 UTC 2026
+[    0.000000] Command line: console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003fb7e000
+[    0.000000] Disabled fast string operations
+[    0.000000] BIOS-provided physical RAM map:
+[    0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000000ffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000010000-0x0000000000010fff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000011000-0x000000000001ffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000020000-0x0000000000020fff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000021000-0x000000000002ffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000030000-0x0000000000030fff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000031000-0x000000000009ffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x00000000007fffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000800000-0x0000000000807fff] ACPI NVS
+[    0.000000] BIOS-e820: [mem 0x0000000000808000-0x000000000080afff] usable
+[    0.000000] BIOS-e820: [mem 0x000000000080b000-0x000000000080bfff] ACPI NVS
+[    0.000000] BIOS-e820: [mem 0x000000000080c000-0x0000000000813fff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000000814000-0x00000000008fffff] ACPI NVS
+[    0.000000] BIOS-e820: [mem 0x0000000000900000-0x000000001fffffff] usable
+[    0.000000] BIOS-e820: [mem 0x0000000020000000-0x0000000029ffffff] reserved
+[    0.000000] BIOS-e820: [mem 0x000000002a000000-0x000000003eacafff] usable
+[    0.000000] BIOS-e820: [mem 0x000000003eacb000-0x000000003ec5bfff] reserved
+[    0.000000] BIOS-e820: [mem 0x000000003ec5c000-0x000000003faecfff] usable
+[    0.000000] BIOS-e820: [mem 0x000000003faed000-0x000000003fb6cfff] reserved
+[    0.000000] BIOS-e820: [mem 0x000000003fb6d000-0x000000003fb7efff] ACPI data
+[    0.000000] BIOS-e820: [mem 0x000000003fb7f000-0x000000003fbfefff] ACPI NVS
+[    0.000000] BIOS-e820: [mem 0x000000003fbff000-0x000000003ff6ffff] usable
+[    0.000000] BIOS-e820: [mem 0x000000003ff70000-0x000000003fffffff] ACPI NVS
+[    0.000000] printk: legacy bootconsole [earlyser0] enabled
+[    0.000000] earlycon: uart8250 at I/O port 0x3f8 (options '')
+[    0.000000] printk: legacy bootconsole [uart8250] enabled
+[    0.000000] printk: debug: ignoring loglevel setting.
+    0.000000] printk: debug: ignoring loglevel setting.
+[    0.000000] NX (Execute Disable) protection: active
+    0.000000] NX (Execute Disable) protection: active
+[    0.000000] APIC: Static calls initialized
+    0.000000] APIC: Static calls initialized
+[    0.000000] DMI not present or invalid.
+    0.000000] DMI not present or invalid.
+[    0.000000] tsc: Fast TSC calibration using PIT
+    0.000000] tsc: Fast TSC calibration using PIT
+[    0.000000] tsc: Detected 399.919 MHz processor
+    0.000000] tsc: Detected 399.919 MHz processor
+[    0.000055] e820: update [mem 0x00000000-0x00000fff] usable ==> reserved
+    0.000055] e820: update [mem 0x00000000-0x00000fff] usable ==> reserved
+[    0.013306] e820: remove [mem 0x000a0000-0x000fffff] usable
+    0.013306] e820: remove [mem 0x000a0000-0x000fffff] usable
+[    0.024405] last_pfn = 0x3ff70 max_arch_pfn = 0x400000000
+    0.024405] last_pfn = 0x3ff70 max_arch_pfn = 0x400000000
+[    0.035044] MTRR map: 4 entries (2 fixed + 2 variable; max 18), built from 8 variable MTRRs
+    0.035044] MTRR map: 4 entries (2 fixed + 2 variable; max 18), built from 8 variable MTRRs
+[    0.051561] x86/PAT: Configuration [0-7]: WB  WC  UC- UC  WB  WP  UC- WT  
+    0.051561] x86/PAT: Configuration [0-7]: WB  WC  UC- UC  WB  WP  UC- WT  
+[    0.073721] x2apic: enabled by BIOS, switching to x2apic ops
+    0.073721] x2apic: enabled by BIOS, switching to x2apic ops
+[    1.036201] RAMDISK: [mem 0x214f5e90-0x214f6fff]
+    1.036201] RAMDISK: [mem 0x214f5e90-0x214f6fff]
+[    1.045281] Allocated new RAMDISK: [mem 0x3ff6f000-0x3ff6f95e]
+    1.045281] Allocated new RAMDISK: [mem 0x3ff6f000-0x3ff6f95e]
+[    1.056828] Move RAMDISK from [mem 0x214f5e90-0x214f67ee] to [mem 0x3ff6f000-0x3ff6f95e]
+    1.056828] Move RAMDISK from [mem 0x214f5e90-0x214f67ee] to [mem 0x3ff6f000-0x3ff6f95e]
+[    1.072814] ACPI: Early table checksum verification disabled
+    1.072814] ACPI: Early table checksum verification disabled
+[    1.083974] ACPI: RSDP 0x000000003FB7E000 000014 (v00 BOCHS )
+    1.083974] ACPI: RSDP 0x000000003FB7E000 000014 (v00 BOCHS )
+[    1.095346] ACPI: RSDT 0x000000003FB7D000 000038 (v01 BOCHS  BXPC     00000001      01000013)
+    1.095346] ACPI: RSDT 0x000000003FB7D000 000038 (v01 BOCHS  BXPC     00000001      01000013)
+[    1.112289] ACPI: FACP 0x000000003FB7B000 00010C (v05 BOCHS  BXPC     00000001 BXPC 00000001)
+    1.112289] ACPI: FACP 0x000000003FB7B000 00010C (v05 BOCHS  BXPC     00000001 BXPC 00000001)
+[    1.129254] ACPI: DSDT 0x000000003FB7C000 000EC6 (v01 BXPC   BXDSDT   00000001 INTL 20250404)
+    1.129254] ACPI: DSDT 0x000000003FB7C000 000EC6 (v01 BXPC   BXDSDT   00000001 INTL 20250404)
+[    1.146182] ACPI: FACS 0x000000003FBFB000 000040
+    1.146182] ACPI: FACS 0x000000003FBFB000 000040
+[    1.155338] ACPI: APIC 0x000000003FB76000 00006C (v04 BOCHS  BXPC     00000001 BXPC 00000001)
+    1.155338] ACPI: APIC 0x000000003FB76000 00006C (v04 BOCHS  BXPC     00000001 BXPC 00000001)
+[    1.172266] ACPI: HPET 0x000000003FB79000 000038 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+    1.172266] ACPI: HPET 0x000000003FB79000 000038 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+[    1.189195] ACPI: SSDT 0x000000003FB78000 000044 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+    1.189195] ACPI: SSDT 0x000000003FB78000 000044 (v01 BOCHS  BXPC     00000001 BXPC 00000001)
+[    1.206123] ACPI: BGRT 0x000000003FB77000 000038 (v01 INTEL  EDK2     00000002      01000013)
+    1.206123] ACPI: BGRT 0x000000003FB77000 000038 (v01 INTEL  EDK2     00000002      01000013)
+[    1.223021] ACPI: Reserving FACP table memory at [mem 0x3fb7b000-0x3fb7b10b]
+    1.223021] ACPI: Reserving FACP table memory at [mem 0x3fb7b000-0x3fb7b10b]
+[    1.236930] ACPI: Reserving DSDT table memory at [mem 0x3fb7c000-0x3fb7cec5]
+    1.236930] ACPI: Reserving DSDT table memory at [mem 0x3fb7c000-0x3fb7cec5]
+[    1.250838] ACPI: Reserving FACS table memory at [mem 0x3fbfb000-0x3fbfb03f]
+    1.250838] ACPI: Reserving FACS table memory at [mem 0x3fbfb000-0x3fbfb03f]
+[    1.264746] ACPI: Reserving APIC table memory at [mem 0x3fb76000-0x3fb7606b]
+    1.264746] ACPI: Reserving APIC table memory at [mem 0x3fb76000-0x3fb7606b]
+[    1.278655] ACPI: Reserving HPET table memory at [mem 0x3fb79000-0x3fb79037]
+    1.278655] ACPI: Reserving HPET table memory at [mem 0x3fb79000-0x3fb79037]
+[    1.292563] ACPI: Reserving SSDT table memory at [mem 0x3fb78000-0x3fb78043]
+    1.292563] ACPI: Reserving SSDT table memory at [mem 0x3fb78000-0x3fb78043]
+[    1.306472] ACPI: Reserving BGRT table memory at [mem 0x3fb77000-0x3fb77037]
+    1.306472] ACPI: Reserving BGRT table memory at [mem 0x3fb77000-0x3fb77037]
+[    1.320528] System requires x2apic physical mode
+    1.320528] System requires x2apic physical mode
+[    1.329909] APIC: Switched APIC routing to: physical x2apic
+    1.329909] APIC: Switched APIC routing to: physical x2apic
+[    1.341213] No NUMA configuration found
+    1.341213] No NUMA configuration found
+[    1.348733] Faking a node at [mem 0x0000000000000000-0x000000003ff6ffff]
+    1.348733] Faking a node at [mem 0x0000000000000000-0x000000003ff6ffff]
+[    1.361976] NODE_DATA(0) allocated [mem 0x3ff6b000-0x3ff6efff]
+    1.361976] NODE_DATA(0) allocated [mem 0x3ff6b000-0x3ff6efff]
+[    1.373548] Zone ranges:
+    1.373548] Zone ranges:
+[    1.378479]   DMA      [mem 0x0000000000001000-0x0000000000ffffff]
+    1.378479]   DMA      [mem 0x0000000000001000-0x0000000000ffffff]
+[    1.390670]   DMA32    [mem 0x0000000001000000-0x000000003ff6ffff]
+    1.390670]   DMA32    [mem 0x0000000001000000-0x000000003ff6ffff]
+[    1.402862]   Normal   empty
+    1.402862]   Normal   empty
+[    1.408494] Movable zone start for each node
+    1.408494] Movable zone start for each node
+[    1.416877] Early memory node ranges
+    1.416877] Early memory node ranges
+[    1.423877]   node   0: [mem 0x0000000000001000-0x000000000000ffff]
+    1.423877]   node   0: [mem 0x0000000000001000-0x000000000000ffff]
+[    1.436233]   node   0: [mem 0x0000000000011000-0x000000000001ffff]
+    1.436233]   node   0: [mem 0x0000000000011000-0x000000000001ffff]
+[    1.448590]   node   0: [mem 0x0000000000021000-0x000000000002ffff]
+    1.448590]   node   0: [mem 0x0000000000021000-0x000000000002ffff]
+[    1.460946]   node   0: [mem 0x0000000000031000-0x000000000009ffff]
+    1.460946]   node   0: [mem 0x0000000000031000-0x000000000009ffff]
+[    1.473303]   node   0: [mem 0x0000000000100000-0x00000000007fffff]
+    1.473303]   node   0: [mem 0x0000000000100000-0x00000000007fffff]
+[    1.485660]   node   0: [mem 0x0000000000808000-0x000000000080afff]
+    1.485660]   node   0: [mem 0x0000000000808000-0x000000000080afff]
+[    1.498017]   node   0: [mem 0x000000000080c000-0x0000000000813fff]
+    1.498017]   node   0: [mem 0x000000000080c000-0x0000000000813fff]
+[    1.510373]   node   0: [mem 0x0000000000900000-0x000000001fffffff]
+    1.510373]   node   0: [mem 0x0000000000900000-0x000000001fffffff]
+[    1.522731]   node   0: [mem 0x000000002a000000-0x000000003eacafff]
+    1.522731]   node   0: [mem 0x000000002a000000-0x000000003eacafff]
+[    1.535089]   node   0: [mem 0x000000003ec5c000-0x000000003faecfff]
+    1.535089]   node   0: [mem 0x000000003ec5c000-0x000000003faecfff]
+[    1.547446]   node   0: [mem 0x000000003fbff000-0x000000003ff6ffff]
+    1.547446]   node   0: [mem 0x000000003fbff000-0x000000003ff6ffff]
+[    1.559806] Initmem setup node 0 [mem 0x0000000000001000-0x000000003ff6ffff]
+    1.559806] Initmem setup node 0 [mem 0x0000000000001000-0x000000003ff6ffff]
+[    1.573738] On node 0, zone DMA: 1 pages in unavailable ranges
+    1.573738] On node 0, zone DMA: 1 pages in unavailable ranges
+[    1.585234] On node 0, zone DMA: 1 pages in unavailable ranges
+    1.585234] On node 0, zone DMA: 1 pages in unavailable ranges
+[    1.596729] On node 0, zone DMA: 1 pages in unavailable ranges
+    1.596729] On node 0, zone DMA: 1 pages in unavailable ranges
+[    1.608248] On node 0, zone DMA: 1 pages in unavailable ranges
+    1.608248] On node 0, zone DMA: 1 pages in unavailable ranges
+[    1.620198] On node 0, zone DMA: 96 pages in unavailable ranges
+    1.620198] On node 0, zone DMA: 96 pages in unavailable ranges
+[    1.631866] On node 0, zone DMA: 8 pages in unavailable ranges
+    1.631866] On node 0, zone DMA: 8 pages in unavailable ranges
+[    1.643360] On node 0, zone DMA: 1 pages in unavailable ranges
+    1.643360] On node 0, zone DMA: 1 pages in unavailable ranges
+[    1.655362] On node 0, zone DMA: 236 pages in unavailable ranges
+    1.655362] On node 0, zone DMA: 236 pages in unavailable ranges
+[    1.720308] On node 0, zone DMA32: 8192 pages in unavailable ranges
+    1.720308] On node 0, zone DMA32: 8192 pages in unavailable ranges
+[    1.733692] On node 0, zone DMA32: 401 pages in unavailable ranges
+    1.733692] On node 0, zone DMA32: 401 pages in unavailable ranges
+[    1.746183] On node 0, zone DMA32: 274 pages in unavailable ranges
+    1.746183] On node 0, zone DMA32: 274 pages in unavailable ranges
+[    1.758418] On node 0, zone DMA32: 144 pages in unavailable ranges
+    1.758418] On node 0, zone DMA32: 144 pages in unavailable ranges
+[    1.770626] ACPI: PM-Timer IO Port: 0xb008
+    1.770626] ACPI: PM-Timer IO Port: 0xb008
+[    1.778709] System requires x2apic physical mode
+    1.778709] System requires x2apic physical mode
+[    1.787918] ACPI: X2APIC_NMI (uid[0xffffffff] dfl dfl lint[0x0])
+    1.787918] ACPI: X2APIC_NMI (uid[0xffffffff] dfl dfl lint[0x0])
+[    1.799757] ACPI: NMI not connected to LINT 1!
+    1.799757] ACPI: NMI not connected to LINT 1!
+[    1.808557] ACPI: No IOAPIC entries present
+    1.808557] ACPI: No IOAPIC entries present
+[    1.816794] ACPI: Using ACPI for processor (LAPIC) configuration information
+    1.816794] ACPI: Using ACPI for processor (LAPIC) configuration information
+[    1.830707] ACPI: HPET id: 0x8086a201 base: 0xfed00000
+    1.830707] ACPI: HPET id: 0x8086a201 base: 0xfed00000
+[    1.840984] CPU topo: Max. logical packages:   1
+    1.840984] CPU topo: Max. logical packages:   1
+[    1.850056] CPU topo: Max. logical dies:       1
+    1.850056] CPU topo: Max. logical dies:       1
+[    1.859129] CPU topo: Max. dies per package:   1
+    1.859129] CPU topo: Max. dies per package:   1
+[    1.868344] CPU topo: Max. threads per core:   1
+    1.868344] CPU topo: Max. threads per core:   1
+[    1.877417] CPU topo: Num. cores per package:     2
+    1.877417] CPU topo: Num. cores per package:     2
+[    1.887007] CPU topo: Num. threads per package:   2
+    1.887007] CPU topo: Num. threads per package:   2
+[    1.896597] CPU topo: Allowing 2 present CPUs plus 0 hotplug CPUs
+    1.896597] CPU topo: Allowing 2 present CPUs plus 0 hotplug CPUs
+[    1.908925] [mem 0x40000000-0xffffffff] available for PCI devices
+    1.908925] [mem 0x40000000-0xffffffff] available for PCI devices
+[    1.920934] Booting paravirtualized kernel on bare hardware
+    1.920934] Booting paravirtualized kernel on bare hardware
+[    1.931921] clocksource: refined-jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1910969940391419 ns
+    1.931921] clocksource: refined-jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1910969940391419 ns
+[    1.980755] setup_percpu: NR_CPUS:8 nr_cpumask_bits:2 nr_cpu_ids:2 nr_node_ids:1
+    1.980755] setup_percpu: NR_CPUS:8 nr_cpumask_bits:2 nr_cpu_ids:2 nr_node_ids:1
+[    1.996922] percpu: Embedded 45 pages/cpu s152408 r0 d31912 u1048576
+    1.996922] percpu: Embedded 45 pages/cpu s152408 r0 d31912 u1048576
+[    2.009534] pcpu-alloc: s152408 r0 d31912 u1048576 alloc=1*2097152
+    2.009534] pcpu-alloc: s152408 r0 d31912 u1048576 alloc=1*2097152
+[    2.021733] pcpu-alloc: [0] 0 1 
+    2.021733] pcpu-alloc: [0] 0 1 
+[    2.028240] Kernel command line: console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003fb7e000
+    2.028240] Kernel command line: console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003fb7e000
+[    2.065376] Unknown kernel command line parameters "nokaslr intremap=off acpi_rsdp=0000000003fb7e000", will be passed to user space.
+    2.065376] Unknown kernel command line parameters "nokaslr intremap=off acpi_rsdp=0000000003fb7e000", will be passed to user space.
+[    2.089556] Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+    2.089556] Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+[    2.105320] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+    2.105320] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+[    2.121817] Fallback order for Node 0: 0 
+    2.121817] Fallback order for Node 0: 0 
+[    2.121842] Built 1 zonelists, mobility grouping on.  Total pages: 220020
+    2.121842] Built 1 zonelists, mobility grouping on.  Total pages: 220020
+[    2.143081] Policy zone: DMA32
+    2.143081] Policy zone: DMA32
+[    2.149049] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+    2.149049] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+[    2.177308] Memory: 846480K/880080K available (8192K kernel code, 1391K rwdata, 1824K rodata, 1556K init, 1268K bss, 33344K reserved, 0K cma-reserved)
+    2.177308] Memory: 846480K/880080K available (8192K kernel code, 1391K rwdata, 1824K rodata, 1556K init, 1268K bss, 33344K reserved, 0K cma-reserved)
+[    2.204363] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+    2.204363] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+[    2.217357] Kernel/User page tables isolation: enabled
+    2.217357] Kernel/User page tables isolation: enabled
+[    2.228905] Dynamic Preempt: voluntary
+    2.228905] Dynamic Preempt: voluntary
+[    2.236427] rcu: Preemptible hierarchical RCU implementation.
+    2.236427] rcu: Preemptible hierarchical RCU implementation.
+[    2.247738] rcu: 	RCU event tracing is enabled.
+    2.247738] rcu: 	RCU event tracing is enabled.
+[    2.256635] rcu: 	RCU restricting CPUs from NR_CPUS=8 to nr_cpu_ids=2.
+    2.256635] rcu: 	RCU restricting CPUs from NR_CPUS=8 to nr_cpu_ids=2.
+[    2.269504] rcu: RCU calculated value of scheduler-enlistment delay is 100 jiffies.
+    2.269504] rcu: RCU calculated value of scheduler-enlistment delay is 100 jiffies.
+[    2.284613] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=2
+    2.284613] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=2
+[    2.297855] NR_IRQS: 4352, nr_irqs: 48, preallocated irqs: 16
+    2.297855] NR_IRQS: 4352, nr_irqs: 48, preallocated irqs: 16
+[    2.309830] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+    2.309830] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    2.323683] Console: colour dummy device 80x25
+    2.323683] Console: colour dummy device 80x25
+[    2.332424] printk: legacy console [tty0] enabled
+[    2.332424] printk: legacy console [tty0] enabled
+[    2.347787] printk: legacy console [ttyS0] enabled
+[    2.347787] printk: legacy console [ttyS0] enabled
+    2.347787] printk: legacy console [ttyS0] enabled
+[    2.361952] printk: legacy bootconsole [earlyser0] disabled
+[    2.361952] printk: legacy bootconsole [earlyser0] disabled
+    2.361952] printk: legacy bootconsole [earlyser0] disabled
+[    2.378447] printk: legacy bootconsole [uart8250] disabled
+[    2.378447] printk: legacy bootconsole [uart8250] disabled
+[    2.389436] ACPI: Core revision 20240322
+[    2.393738] ACPI: setting ELCR to 0200 (from 0000)
+[    2.398563] clocksource: hpet: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604467 ns
+[    2.407617] APIC: Switch to symmetric I/O mode setup
+[    2.412593] x2apic: IRQ remapping doesn't support X2APIC mode
+[    2.418381] Cannot disable locked x2apic, id: 00000000
+[    2.423538] System requires x2apic physical mode
+[    2.428694] clocksource: tsc-early: mask: 0xffffffffffffffff max_cycles: 0x5c3bcb7517, max_idle_ns: 440795220206 ns
+[    2.439145] Calibrating delay loop (skipped), value calculated using timer frequency.. 799.83 BogoMIPS (lpj=399919)
+[    2.442038] Disabled fast string operations
+[    2.443240] CPU0: Thermal monitoring enabled (TM1)
+[    2.444349] Last level iTLB entries: 4KB 128, 2MB 4, 4MB 4
+[    2.445181] Last level dTLB entries: 4KB 256, 2MB 0, 4MB 32, 1GB 0
+[    2.446225] process: using mwait in idle threads
+[    2.448163] Spectre V1 : Mitigation: usercopy/swapgs barriers and __user pointer sanitization
+[    2.449217] Spectre V2 : Mitigation: Retpolines
+[    2.450177] Spectre V2 : Spectre v2 / SpectreRSB mitigation: Filling RSB on context switch
+[    2.451200] Spectre V2 : Spectre v2 / SpectreRSB : Filling RSB on VMEXIT
+[    2.452187] Speculative Store Bypass: Vulnerable
+[    2.453180] MDS: Vulnerable: Clear CPU buffers attempted, no microcode
+[    2.454186] MMIO Stale Data: Unknown: No mitigations
+[    2.456157] x86/fpu: Supporting XSAVE feature 0x001: 'x87 floating point registers'
+[    2.457198] x86/fpu: Supporting XSAVE feature 0x002: 'SSE registers'
+[    2.459140] x86/fpu: Enabled xstate features 0x3, context size is 576 bytes, using 'standard' format.
+[    2.540219] Freeing SMP alternatives memory: 20K
+[    2.541248] pid_max: default: 32768 minimum: 301
+[    2.542545] Mount-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    2.544153] Mountpoint-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    2.652568] smpboot: CPU0: Intel(R) Core(TM)2 Duo CPU     T9600  @ 2.80GHz (family: 0x6, model: 0x17, stepping: 0xa)
+[    2.655245] Performance Events: unsupported p6 CPU model 23 no PMU driver, software events only.
+[    2.657362] signal: max sigframe size: 1104
+[    2.658436] rcu: Hierarchical SRCU implementation.
+[    2.659172] rcu: 	Max phase no-delay instances is 400.
+[    2.661840] smp: Bringing up secondary CPUs ...
+[    2.663564] smpboot: x86: Booting SMP configuration:
+[    2.664181] .... node  #0, CPUs:      #1
+[    0.111746] Disabled fast string operations
+[    3.185169] smp: Brought up 1 node, 2 CPUs
+[    3.186225] smpboot: Total of 2 processors activated (1599.67 BogoMIPS)
+[    3.191309] devtmpfs: initialized
+[    3.195073] ACPI: PM: Registering ACPI NVS region [mem 0x00800000-0x00807fff] (32768 bytes)
+[    3.195199] ACPI: PM: Registering ACPI NVS region [mem 0x0080b000-0x0080bfff] (4096 bytes)
+[    3.196179] ACPI: PM: Registering ACPI NVS region [mem 0x00814000-0x008fffff] (966656 bytes)
+[    3.198333] ACPI: PM: Registering ACPI NVS region [mem 0x3fb7f000-0x3fbfefff] (524288 bytes)
+[    3.199268] ACPI: PM: Registering ACPI NVS region [mem 0x3ff70000-0x3fffffff] (589824 bytes)
+[    3.200567] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1911260446275000 ns
+[    3.201234] futex hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    3.203975] thermal_sys: Registered thermal governor 'step_wise'
+[    3.203988] thermal_sys: Registered thermal governor 'user_space'
+[    3.204223] cpuidle: using governor menu
+[    3.208682] PCI: Using configuration type 1 for base access
+[    3.210359] HugeTLB: registered 2.00 MiB page size, pre-allocated 0 pages
+[    3.211169] HugeTLB: 28 KiB vmemmap can be freed for a 2.00 MiB page
+[    3.213481] Demotion targets for Node 0: null
+[    3.215512] ACPI: Added _OSI(Module Device)
+[    3.216176] ACPI: Added _OSI(Processor Device)
+[    3.217175] ACPI: Added _OSI(3.0 _SCP Extensions)
+[    3.219176] ACPI: Added _OSI(Processor Aggregator Device)
+[    3.228449] ACPI: 2 ACPI AML tables successfully acquired and loaded
+[    3.232363] ACPI: _OSC evaluated successfully for all CPUs
+[    3.234308] ACPI: Interpreter enabled
+[    3.235215] ACPI: PM: (supports S0 S5)
+[    3.236168] ACPI: Using PIC for interrupt routing
+[    3.237233] PCI: Using host bridge windows from ACPI; if necessary, use "pci=nocrs" and report a bug
+[    3.238180] PCI: Using E820 reservations for host bridge windows
+[    3.253616] ACPI: PCI Root Bridge [PCI0] (domain 0000 [bus 00-ff])
+[    3.254193] acpi PNP0A03:00: _OSC: OS supports [ASPM ClockPM Segments MSI HPX-Type3]
+[    3.255192] acpi PNP0A03:00: PCIe port services disabled; not requesting _OSC control
+[    3.256253] acpi PNP0A03:00: fail to add MMCONFIG information, can't access extended configuration space under this bridge
+[    3.257540] PCI host bridge to bus 0000:00
+[    3.258173] pci_bus 0000:00: root bus resource [io  0x0000-0x0cf7 window]
+[    3.259183] pci_bus 0000:00: root bus resource [io  0x0d00-0xffff window]
+[    3.260183] pci_bus 0000:00: root bus resource [mem 0x000a0000-0x000bffff window]
+[    3.262146] pci_bus 0000:00: root bus resource [mem 0xc0000000-0xfebfffff window]
+[    3.263192] pci_bus 0000:00: root bus resource [bus 00-ff]
+[    3.265224] pci 0000:00:00.0: [8086:1237] type 00 class 0x060000 conventional PCI endpoint
+[    3.266521] pci 0000:00:01.0: [8086:7000] type 00 class 0x060100 conventional PCI endpoint
+[    3.268774] pci 0000:00:01.1: [8086:7010] type 00 class 0x010180 conventional PCI endpoint
+[    3.270150] pci 0000:00:01.1: BAR 4 [io  0xc020-0xc02f]
+[    3.271188] pci 0000:00:01.1: BAR 0 [io  0x01f0-0x01f7]: legacy IDE quirk
+[    3.272182] pci 0000:00:01.1: BAR 1 [io  0x03f6]: legacy IDE quirk
+[    3.273180] pci 0000:00:01.1: BAR 2 [io  0x0170-0x0177]: legacy IDE quirk
+[    3.274182] pci 0000:00:01.1: BAR 3 [io  0x0376]: legacy IDE quirk
+[    3.275486] pci 0000:00:01.2: [8086:7020] type 00 class 0x0c0300 conventional PCI endpoint
+[    3.276220] pci 0000:00:01.2: BAR 4 [io  0xc000-0xc01f]
+[    3.277501] pci 0000:00:01.3: [8086:7113] type 00 class 0x068000 conventional PCI endpoint
+[    3.278243] pci 0000:00:01.3: quirk: [io  0xb000-0xb03f] claimed by PIIX4 ACPI
+[    3.279192] pci 0000:00:01.3: quirk: [io  0xb100-0xb10f] claimed by PIIX4 SMB
+[    3.280686] pci 0000:00:02.0: [1234:1111] type 00 class 0x030000 conventional PCI endpoint
+[    3.282202] pci 0000:00:02.0: BAR 0 [mem 0x80000000-0x80ffffff pref]
+[    3.283196] pci 0000:00:02.0: BAR 2 [mem 0x81008000-0x81008fff]
+[    3.284197] pci 0000:00:02.0: ROM [mem 0xffff8000-0xffffffff pref]
+[    3.285219] pci 0000:00:02.0: Video device with shadowed ROM at [mem 0x000c0000-0x000dffff]
+[    3.289596] ACPI: PCI: Interrupt link LNKA configured for IRQ 10
+[    3.290616] ACPI: PCI: Interrupt link LNKB configured for IRQ 10
+[    3.292554] ACPI: PCI: Interrupt link LNKC configured for IRQ 11
+[    3.293617] ACPI: PCI: Interrupt link LNKD configured for IRQ 11
+[    3.295457] iommu: Default domain type: Translated
+[    3.296172] iommu: DMA domain TLB invalidation policy: lazy mode
+[    3.297337] pps_core: LinuxPPS API ver. 1 registered
+[    3.298172] pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti@linux.it>
+[    3.299342] PCI: Using ACPI for IRQ routing
+[    3.300171] PCI: pci_cache_line_size set to 64 bytes
+[    3.301192] pci 0000:00:02.0: BAR 0 [mem 0x80000000-0x80ffffff pref]: can't claim; no compatible bridge window
+[    3.302203] pci 0000:00:02.0: BAR 2 [mem 0x81008000-0x81008fff]: can't claim; no compatible bridge window
+[    3.303208] e820: reserve RAM buffer [mem 0x0080b000-0x008fffff]
+[    3.304180] e820: reserve RAM buffer [mem 0x00814000-0x008fffff]
+[    3.305178] e820: reserve RAM buffer [mem 0x3eacb000-0x3fffffff]
+[    3.306186] e820: reserve RAM buffer [mem 0x3faed000-0x3fffffff]
+[    3.307184] e820: reserve RAM buffer [mem 0x3ff70000-0x3fffffff]
+[    3.308259] pci 0000:00:02.0: vgaarb: setting as boot VGA device
+[    3.309135] pci 0000:00:02.0: vgaarb: bridge control possible
+[    3.309135] pci 0000:00:02.0: vgaarb: VGA device added: decodes=io+mem,owns=io+mem,locks=none
+[    3.309143] vgaarb: loaded
+[    3.311251] hpet0: at MMIO 0xfed00000, IRQs 2, 8, 0
+[    3.312172] hpet0: 3 comparators, 64-bit 100.000000 MHz counter
+[    3.316252] clocksource: Switched to clocksource tsc-early
+[    3.322030] VFS: Disk quotas dquot_6.6.0
+[    3.326031] VFS: Dquot-cache hash table entries: 512 (order 0, 4096 bytes)
+[    3.333157] ACPI: Failed to create genetlink family for ACPI event
+[    3.339385] pnp: PnP ACPI init
+[    3.343610] pnp 00:03: [dma 2]
+[    3.348716] pnp: PnP ACPI: found 7 devices
+[    3.370961] clocksource: acpi_pm: mask: 0xffffff max_cycles: 0xffffff, max_idle_ns: 2085701024 ns
+[    3.379865] pci 0000:00:02.0: BAR 0 [mem 0xc0000000-0xc0ffffff pref]: assigned
+[    3.387123] pci 0000:00:02.0: BAR 2 [mem 0xc1000000-0xc1000fff]: assigned
+[    3.393963] pci_bus 0000:00: resource 4 [io  0x0000-0x0cf7 window]
+[    3.400169] pci_bus 0000:00: resource 5 [io  0x0d00-0xffff window]
+[    3.406375] pci_bus 0000:00: resource 6 [mem 0x000a0000-0x000bffff window]
+[    3.413273] pci_bus 0000:00: resource 7 [mem 0xc0000000-0xfebfffff window]
+[    3.420260] pci 0000:00:01.0: PIIX3: Enabling Passive Release
+[    3.426030] pci 0000:00:00.0: Limiting direct PCI/PCI transfers
+[    3.432170] PCI: CLS 0 bytes, default 64
+[    3.436960] Unpacking initramfs...
+[    3.442606] Initialise system trusted keyrings
+[    3.447320] Freeing initrd memory: 4K
+[    3.451216] workingset: timestamp_bits=56 max_order=18 bucket_order=0
+[    3.712571] Key type asymmetric registered
+[    3.716687] Asymmetric key parser 'x509' registered
+[    3.721699] io scheduler mq-deadline registered
+[    3.726248] io scheduler kyber registered
+[    3.731335] Serial: 8250/16550 driver, 4 ports, IRQ sharing enabled
+[    3.738284] 00:05: ttyS0 at I/O 0x3f8 (irq = 4, base_baud = 115200) is a 16550A
+[    3.746313] 00:06: ttyS1 at I/O 0x2f8 (irq = 3, base_baud = 115200) is a 16550A
+[    3.756300] Non-volatile memory driver v1.3
+[    3.761889] i8042: PNP: PS/2 Controller [PNP0303:KBD,PNP0f13:MOU] at 0x60,0x64 irq 1,12
+[    3.770392] serio: i8042 KBD port at 0x60,0x64 irq 1
+[    3.775398] serio: i8042 AUX port at 0x60,0x64 irq 12
+[    3.780948] intel_pstate: CPU model not supported
+[    3.785793] vesafb: cannot reserve video memory at 0x80000000
+[    3.791545] vesafb: mode is 1280x800x32, linelength=5120, pages=63
+[    3.797743] vesafb: scrolling: redraw
+[    3.801420] vesafb: Truecolor: size=8:8:8:8, shift=24:16:8:0
+[    3.807159] vesafb: framebuffer at 0x80000000, mapped to 0x(____ptrval____), using 8000k, total 2097152k
+[    3.817886] input: AT Translated Set 2 keyboard as /devices/platform/i8042/serio0/input/input0
+[    3.836951] Console: switching to colour frame buffer device 160x50
+[    3.871450] fb0: VESA VGA frame buffer device
+[    3.885175] IPI shorthand broadcast: enabled
+[    3.900548] sched_clock: Marking stable (3789184509, 110746579)->(5654220868, -1754289780)
+[    4.484403] Timer migration: 1 hierarchy levels; 8 children per group; 1 crossnode level
+[    4.492833] Loading compiled-in X.509 certificates
+[    4.509278] Demotion targets for Node 0: null
+[    4.514821] spurious 8259A interrupt: IRQ7.
+[    4.522069] Freeing unused kernel image (initmem) memory: 1556K
+[    4.528527] Write protecting the kernel read-only data: 10240k
+[    4.536529] Freeing unused kernel image (rodata/data gap) memory: 224K
+[    4.679460] clocksource: Long readout interval, skipping watchdog check: cs_nsec: 1152511971 wd_nsec: 1152278620
+[    5.062208] x86/mm: Checked W+X mappings: passed, no W+X pages found.
+[    5.068945] x86/mm: Checking user space page tables
+[    5.123884] tsc: Refined TSC clocksource calibration: 399.999 MHz
+[    5.130091] clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x5c40849784, max_idle_ns: 440795222337 ns
+[    5.318789] x86/mm: Checked W+X mappings: passed, no W+X pages found.
+[    5.325317] clocksource: Switched to clocksource tsc
+[    5.330413] Run /init as init process
+[    5.334140]   with arguments:
+[    5.341934]     /init
+[    5.349004]     nokaslr
+[    5.356176]   with environment:
+[    5.363976]     HOME=/
+[    5.370965]     TERM=linux
+[    5.378248]     intremap=off
+[    5.385691]     acpi_rsdp=0000000003fb7e000
+
+GUEST: entry build=2cpu
+GUEST: kver=Linux version 6.10.14 (runn[    5.876473] input: PS/2 Generic Mouse as /devices/platform/i8042/serio1/input/input2
+er@runnervm5g69j) (gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #1 SMP PREEMPT_DYNAMIC Mon Dec  7 20:14:32 UTC 2026
+GUEST: cmdline=console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr acpi_rsdp=0000000003fb7e000
+GUEST: cpuinfo processors=2
+GUEST: online=[0-1]
+GUEST: dmesg-x2apic=<6>[    0.073721] x2apic: enabled by BIOS, switching to x2apic ops
+GUEST: madt type9=0 type0=0
+GUEST: X2APIC-ABSENT
+GUEST: SMP-OK
+GUEST: DONE

@@ -928,19 +928,17 @@ jobs:
   #     boot_params.hdr.type_of_loader zero, and the kernel discards an initrd
   #     whose loader field is zero (arch/x86/kernel/setup.c,
   #     early_reserve_initrd/reserve_initrd);
-  #   * <PENDING> is the first run with the type_of_loader fix, the PCI VGA and
-  #     the fbcon assertions.
+  #   * 48081617616 (fd871d9) is the first run with the type_of_loader fix, the
+  #     PCI VGA and the fbcon assertions: the kernel accepted the initramfs,
+  #     ran /init, the guest printed GUEST: DONE and the assertion step exited
+  #     0 with an empty assertion-errors.txt.  continue-on-error was removed
+  #     after that run, so from now on a regression here is a red `rig` gate.
   # ---------------------------------------------------------------------------
   boot-linux-2cpu:
     name: boot Linux 2-CPU guest - kernel, initramfs, /init, fbcon
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The guest infrastructure builds, but no CI run has booted the real
-    # kernel end to end yet.  docs/CI.md records the loader defects that
-    # blocked it and their fix.  Keep the arm visible without turning the
-    # required rig gate red until a run's own assertions pass.
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit
