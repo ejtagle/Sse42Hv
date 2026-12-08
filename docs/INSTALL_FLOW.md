@@ -50,9 +50,16 @@ the second phase therefore runs with the hypervisor already active - the point
 of the whole exercise.
 
 A note on step 2: the **menu** does not need the installer at first paint, but
-it can only list the volumes the firmware has enumerated, and `R`/`Esc` re-reads
-that list rather than the USB bus.  If the installer is not in it, a rescan will
-not add it - see [section 2](#2-the-stick-swap-what-resc-really-does).
+it can only list the volumes the firmware has enumerated.  `R`/`Esc` now does a
+**connect-all** and then **re-mounts every volume**: `DisconnectController()` +
+`ConnectController()` frees the FAT driver's cached volume and root directory
+and re-reads the medium, so a same-device **contents** change is picked up
+(label and entry list) and the stale-entry case is gone - measured `deep-rescan`
+at commit `914ea23` (hosted `rig` run `47987774896`).  It is still not a device
+hot-plug - a forced remount is not a USB disconnect/connect - and a **newly
+attached** device still depends on the firmware's USB stack, which is unmeasured
+on the board; that is why **attach both media at power-on** stays the reliable
+path.  See [section 2](#2-the-stick-swap-what-resc-really-does).
 
 ### Why step 4 boots nothing
 
