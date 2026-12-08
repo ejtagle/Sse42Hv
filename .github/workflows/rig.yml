@@ -1336,6 +1336,7 @@ jobs:
             out/bootusb/
             out/gpt-autotest1/
             out/gpt-autotest2/
+            out/gpt-autotest4/
           if-no-files-found: error
           retention-days: 14
 
@@ -1618,8 +1619,8 @@ jobs:
   #     FAT16 pair - executed and passed;
   #   * green on every push run since, including 47971975014 (a35e401), which is
   #     why continue-on-error was removed.
-  # The install, uninstall, verify and content-mismatch arms use TEST-ONLY
-  # boot-manager builds (-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2|3|4); the
+  # The install, uninstall and content-mismatch arms use TEST-ONLY
+  # boot-manager builds (-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2|4); the
   # shipped image is built without the define and does not contain the autotest.
   # ---------------------------------------------------------------------------
   bootmenu-gpt:
