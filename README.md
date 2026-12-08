@@ -33,9 +33,18 @@ mass-storage device and as an ATA disk) before it is attached:
 
 **[github.com/ejtagle/Sse42Hv/releases/latest](https://github.com/ejtagle/Sse42Hv/releases/latest)**
 - asset `Sse42Hv_BootUSB.img` (+ `.sha256`), tag `usb-<date>-<short-sha>`.
+- the same image compressed, `Sse42Hv_BootUSB.img.zip` or
+  `Sse42Hv_BootUSB.img.xz` (each with its own `.sha256`), for a ~1 MiB download
+  instead of 257 MiB.  Rufus writes either archive directly in DD mode; the
+  plain `.img` stays the canonical artifact, and `.img.sha256` describes the
+  uncompressed bytes.  Both routes are spelled out in
+  [`hw/release/README.md`](hw/release/README.md) ("Compressed downloads").
 
 Write it **in raw/DD mode** (Rufus: choose the `.img`, keep *DD image*; Linux:
-`dd if=Sse42Hv_BootUSB.img of=/dev/sdX bs=4M conv=fsync`).  The chain is
+`dd if=Sse42Hv_BootUSB.img of=/dev/sdX bs=4M conv=fsync`).  Rufus also accepts
+the `.zip`/`.xz` archives directly - it decompresses them into the same DD
+write - and extracting an archive and writing the `.img` it contains is always
+safe.  The chain is
 
 ```
 BIOS -> MBR -> FAT32 boot sector -> EFILDR20 (patched DUET, our firmware) ->

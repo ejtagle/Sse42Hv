@@ -80,6 +80,15 @@ env:
   EDK2_TAG: edk2-stable202611
   BOCHS_SHA: 8012eb41ac32fbab381307a0f2debe75a59902d9
   IMAGE_NAME: Sse42Hv_BootUSB.img
+  # Beyond the plain image the release carries two compressed copies of it,
+  # `Sse42Hv_BootUSB.img.zip` and `Sse42Hv_BootUSB.img.xz`, each with its own
+  # `.sha256`.  The plain .img stays canonical (it is what is written to the
+  # stick, and its `.sha256` describes those bytes); the archives exist only to
+  # make the download smaller - the image is almost entirely empty FAT32
+  # clusters, so 257 MiB compress to under 1 MiB.  Rufus decompresses both on
+  # the fly in DD mode (`.xz` since Rufus 2.0, `.zip` since 2.3); see
+  # hw/release/README.md, "Compressed downloads".  The names are literals in
+  # the steps below, next to the `unzip`/`xz` calls that use them.
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -459,11 +468,14 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
 
-      - name: Install the Bochs, Bochs-BIOS and probe dependencies
+      - name: Install the Bochs, Bochs-BIOS, probe and archive dependencies
         run: |
           sudo apt-get update -qq
+          # zip/unzip/xz-utils are used by the compressed-artifact step below;
+          # they are installed explicitly instead of relying on what the runner
+          # image happens to ship that week.
           sudo apt-get install -y -qq --no-install-recommends \
-            build-essential flex bison pkg-config python3 seabios
+            build-essential flex bison pkg-config python3 seabios zip unzip xz-utils
           ls -l /usr/share/seabios/bios.bin
           stat -c 'seabios bytes=%s' /usr/share/seabios/bios.bin
 
@@ -749,6 +761,118 @@ jobs:
           ( cd release-artifact && sha256sum -c Sse42Hv_BootUSB.img.sha256 )
           ls -l release-artifact
 
+      # The compressed distribution copies.  The plain .img stays canonical -
+      # it is what is written to the stick and what its .sha256 describes - and
+      # the archives exist only to shorten the download: measured on the
+      # published 257 MiB image (sha256 24ea4424..., release
+      # usb-2026.12.08-c8e7a77), `zip -9` gives 1,087,866 B and `xz -9` gives
+      # 804,804 B, a 248x / 335x reduction, because the volume is almost
+      # entirely empty FAT32 clusters.
+      #
+      # Both archives are produced from `art/`, the bytes the three probe arms
+      # booted, and each one is decompressed again and compared with the
+      # image's own sha256.  That comparison is a hard failure, not a warning:
+      # Rufus writes the decompressed stream straight to the stick, so an
+      # archive that does not round-trip would silently produce a wrong stick.
+      #
+      # Determinism: `touch -t 198001010000` pins the mtime the zip stores and
+      # `xz` stores none at all, so a re-run of the same commit reproduces the
+      # same archive bytes and `publish` can tell "already attached" from "new"
+      # instead of re-uploading a different file on every release run.
+      - name: Build the compressed artifacts and prove each one round-trips
+        run: |
+          set -euo pipefail
+          rm -rf compressed
+          mkdir -p compressed
+          cd compressed
+          cp ../art/Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img
+          touch -t 198001010000 Sse42Hv_BootUSB.img
+          # -X: no uid/gid/mtime extra fields (they differ per runner and would
+          # make the archive non-reproducible); -9: maximum deflate.
+          zip -9 -X Sse42Hv_BootUSB.img.zip Sse42Hv_BootUSB.img
+          # Rufus only understands a .zip that holds ONE bootable image: an
+          # archive with the .sha256, a folder or a second file in it is a
+          # failure the user cannot diagnose.  Make that rule mechanical.
+          entries=$(unzip -Z1 Sse42Hv_BootUSB.img.zip)
+          if [ "$entries" != "Sse42Hv_BootUSB.img" ]; then
+            echo "::error title=COMPRESSED ZIP::the .zip must hold exactly one file, Sse42Hv_BootUSB.img; it holds:"
+            echo "$entries"
+            exit 1
+          fi
+          # -T1: single-threaded, so the stream is reproducible; -k: keep the
+          # .img next to the archive.
+          xz -9 -T1 -k -f Sse42Hv_BootUSB.img
+
+          image_sha=$(cut -d' ' -f1 ../art/Sse42Hv_BootUSB.img.sha256)
+          round_trip() {
+            local archive="$1" got
+            case "$archive" in
+              *.zip) got=$(unzip -p "$archive" Sse42Hv_BootUSB.img | sha256sum | cut -d' ' -f1) ;;
+              *.xz)  got=$(xz -dc "$archive" | sha256sum | cut -d' ' -f1) ;;
+              *) echo "::error title=COMPRESSED ROUND TRIP::no decompressor for $archive"; return 1 ;;
+            esac
+            if [ "$got" != "$image_sha" ]; then
+              echo "::error title=COMPRESSED ROUND TRIP::$archive decompresses to $got, but the released image is $image_sha"
+              return 1
+            fi
+            echo "round trip OK: $archive -> $image_sha (byte-identical to the probed image)"
+          }
+          round_trip Sse42Hv_BootUSB.img.zip
+          round_trip Sse42Hv_BootUSB.img.xz
+
+          # One hash per compressed file, named after the file it describes, so
+          # `sha256sum -c` on either the archive or the image is unambiguous.
+          # The image's own .sha256 keeps describing the UNCOMPRESSED image.
+          sha256sum Sse42Hv_BootUSB.img.zip > Sse42Hv_BootUSB.img.zip.sha256
+          sha256sum Sse42Hv_BootUSB.img.xz  > Sse42Hv_BootUSB.img.xz.sha256
+          sha256sum -c Sse42Hv_BootUSB.img.zip.sha256
+          sha256sum -c Sse42Hv_BootUSB.img.xz.sha256
+
+          # The compression ran on a copy: the released image is still the one
+          # the probe booted.
+          ( cd ../art && sha256sum -c Sse42Hv_BootUSB.img.sha256 )
+
+          cp Sse42Hv_BootUSB.img.zip Sse42Hv_BootUSB.img.zip.sha256 \
+             Sse42Hv_BootUSB.img.xz  Sse42Hv_BootUSB.img.xz.sha256 \
+             ../release-artifact/
+          ( cd ../release-artifact \
+              && sha256sum -c Sse42Hv_BootUSB.img.sha256 \
+              && sha256sum -c Sse42Hv_BootUSB.img.zip.sha256 \
+              && sha256sum -c Sse42Hv_BootUSB.img.xz.sha256 )
+
+          # The notes carry the measured numbers, so a reader does not have to
+          # decompress anything to know what the download is worth.
+          {
+            echo ""
+            echo "## Compressed downloads (same image, smaller download)"
+            echo ""
+            echo "The image above is the canonical artifact; these are the same bytes,"
+            echo "compressed.  Use one or the other, never both:"
+            echo ""
+            echo "| asset | bytes | sha256 |"
+            echo "|---|---|---|"
+            printf '| `%s` | %s | `%s` |\n' Sse42Hv_BootUSB.img.zip \
+              "$(stat -c%s Sse42Hv_BootUSB.img.zip)" "$(sha256sum Sse42Hv_BootUSB.img.zip | cut -d' ' -f1)"
+            printf '| `%s` | %s | `%s` |\n' Sse42Hv_BootUSB.img.xz \
+              "$(stat -c%s Sse42Hv_BootUSB.img.xz)" "$(sha256sum Sse42Hv_BootUSB.img.xz | cut -d' ' -f1)"
+            echo ""
+            echo "Both decompress to exactly the bytes of \`Sse42Hv_BootUSB.img\`, so"
+            echo "\`Sse42Hv_BootUSB.img.sha256\` remains the hash to compare with once"
+            echo "the archive has been extracted.  The \`.zip.sha256\` / \`.xz.sha256\`"
+            echo "assets hash the archives themselves."
+            echo ""
+            echo "**Writing them:** Rufus (>= 2.3 for \`.zip\`, >= 2.0 for \`.xz\`) accepts"
+            echo "either archive directly in DD mode and decompresses on the fly;"
+            echo "extracting to a file and writing that file with Rufus or \`dd\` is"
+            echo "always safe.  **Do not extract the archive onto a formatted stick**"
+            echo "- the image carries its own MBR and partition table."
+            echo ""
+            echo "See \`hw/release/README.md\` (\"Compressed downloads\") for the exact"
+            echo "commands."
+          } >> ../release-artifact/RELEASE_NOTES.md
+
+          ls -l ../release-artifact
+
       - name: Upload the probed image and the probe evidence
         uses: actions/upload-artifact@v4
         with:
@@ -807,7 +931,10 @@ jobs:
           set -euo pipefail
           cd rel
 
-          assets=(Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json)
+          assets=(Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 \
+                  Sse42Hv_BootUSB.img.zip Sse42Hv_BootUSB.img.zip.sha256 \
+                  Sse42Hv_BootUSB.img.xz Sse42Hv_BootUSB.img.xz.sha256 \
+                  RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json)
 
           #
           # Locate the payload and prove it is complete BEFORE the release is
@@ -855,6 +982,30 @@ jobs:
           test "$image_bytes" -gt 0
           echo "payload verified: $image_sha  $image_bytes bytes"
 
+          #
+          # The compressed assets are re-proved here, on the bytes this job is
+          # about to attach: each archive is decompressed and must reproduce the
+          # sha256 the `.img.sha256` asset names.  The probe job made the same
+          # check when it built them, and this one makes it impossible for the
+          # archive that reaches the release to differ from the image the probe
+          # booted - a compressed image that decompresses to something else is
+          # worse than no compressed image, because Rufus writes the
+          # decompressed stream straight to the stick.
+          #
+          for archive in Sse42Hv_BootUSB.img.zip Sse42Hv_BootUSB.img.xz; do
+            sha256sum -c "$archive.sha256"
+            case "$archive" in
+              *.zip) got=$(unzip -p "$archive" Sse42Hv_BootUSB.img | sha256sum | cut -d' ' -f1) ;;
+              *.xz)  got=$(xz -dc "$archive" | sha256sum | cut -d' ' -f1) ;;
+            esac
+            if [ "$got" != "$image_sha" ]; then
+              echo "::error title=COMPRESSED ROUND TRIP::$archive decompresses to $got, not the released image $image_sha"
+              exit 1
+            fi
+            printf 'compressed asset %s (%s bytes) -> %s\n' "$archive" \
+              "$(stat -c%s "$archive")" "$got"
+          done
+
           title="Sse42Hv legacy-BIOS USB boot image ${TAG}"
 
           #
@@ -862,19 +1013,27 @@ jobs:
           # 257 MiB image on every re-run is pointless, and `--clobber` deleting
           # it while a redundant release run reads it is exactly the
           # duplicate-asset conflict this step has to avoid.  The attached
-          # `.sha256` asset is 87 bytes: downloading it is the cheap, exact
-          # check of what the release's image claims to be.
+          # `.sha256` assets are ~87-110 bytes each: downloading them is the
+          # cheap, exact check of what the release's assets claim to be.  The
+          # image hash covers the uncompressed bytes and the two archive hashes
+          # cover the compressed files, so "already there" means all three match
+          # - a release that carries an image but a stale archive is re-uploaded
+          # rather than reported as up to date.
           #
-          has_exact_image() {
+          has_exact_assets() {
             gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1 || return 1
-            local tmp rc=0
+            local tmp rc=0 f
             tmp=$(mktemp -d)
-            if ! gh release download "$TAG" --repo "$REPO" \
-                  --pattern Sse42Hv_BootUSB.img.sha256 --dir "$tmp" --clobber > /dev/null 2>&1; then
-              rm -rf "$tmp"
-              return 1
-            fi
-            cmp -s "$tmp/Sse42Hv_BootUSB.img.sha256" Sse42Hv_BootUSB.img.sha256 || rc=1
+            for f in Sse42Hv_BootUSB.img.sha256 \
+                     Sse42Hv_BootUSB.img.zip.sha256 \
+                     Sse42Hv_BootUSB.img.xz.sha256; do
+              if ! gh release download "$TAG" --repo "$REPO" \
+                    --pattern "$f" --dir "$tmp" --clobber > /dev/null 2>&1; then
+                rc=1
+                break
+              fi
+              cmp -s "$tmp/$f" "$f" || { rc=1; break; }
+            done
             rm -rf "$tmp"
             return "$rc"
           }
@@ -939,9 +1098,10 @@ jobs:
           publish_attempt() {
             local files=("${assets[@]}")
             if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
-              if has_exact_image; then
-                echo "release $TAG already carries this image ($image_sha); refreshing notes and evidence only"
-                files=(Sse42Hv_BootUSB.img.sha256 RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json)
+              if has_exact_assets; then
+                echo "release $TAG already carries this image ($image_sha) and both archives; refreshing notes and evidence only"
+                files=(Sse42Hv_BootUSB.img.sha256 Sse42Hv_BootUSB.img.zip.sha256 Sse42Hv_BootUSB.img.xz.sha256
+                       RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json)
               else
                 echo "release $TAG exists - replacing its assets in place (--clobber: no duplicate, no tag move)"
               fi
@@ -994,8 +1154,10 @@ jobs:
             echo "|---|---|"
             echo "| tag | \`$TAG\` |"
             echo "| commit | \`$SHA\` |"
-            echo "| asset | \`Sse42Hv_BootUSB.img\` - $image_bytes bytes |"
+            echo "| asset | \`Sse42Hv_BootUSB.img\` - $image_bytes bytes (canonical, what gets written) |"
+            echo "| compressed | \`Sse42Hv_BootUSB.img.zip\` - $(stat -c%s Sse42Hv_BootUSB.img.zip) bytes; \`Sse42Hv_BootUSB.img.xz\` - $(stat -c%s Sse42Hv_BootUSB.img.xz) bytes |"
             echo "| image sha256 | \`$image_sha\` |"
-            echo "| verification | asset name, size and GitHub digest checked after upload |"
+            echo "| archives | both decompressed here and compared with the image sha256 before upload |"
+            echo "| verification | asset name, size and GitHub digest checked after upload for all ${#assets[@]} assets |"
             echo "| gate | the USB/SeaBIOS probe ran on these exact bytes (job \`probe\`) |"
           } >> "$GITHUB_STEP_SUMMARY"

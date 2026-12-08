@@ -994,9 +994,11 @@ the bytes that are published.
 
 ### What `publish` attaches, and how it checks it
 
-The `probe` job stages the five release assets into one directory and uploads
-that directory as the `bootusb-probed` artifact.  The staging is the fix for
-the defect that made this step fail on every commit: the artifact was uploaded
+The `probe` job stages exactly the nine release assets into one directory and
+uploads that directory as the `bootusb-probed` artifact: the image, its
+`.sha256`, the `.zip` and `.xz` copies with a `.sha256` each, the release
+notes, and the two JSON evidence files.  The staging is the fix for the defect
+that made this step fail on every commit: the artifact was uploaded
 with `art/...` entries listed next to `probe/`, and `upload-artifact` sets the
 artifact root to the least common ancestor of its entries - the workspace root
 - so the image arrived under `art/` inside the artifact and `publish`'s first
@@ -1013,14 +1015,27 @@ partition (`0x184052..0x1858C8`) - so `sha256sum -c` could never pass, and the
 bytes a naive upload attached would not have been the bytes the probe
 validated.  Each arm now boots a byte-identical copy under `boot/`; `art/`
 stays pristine and the staging step re-runs `sha256sum -c` after the arms, so
-a future regression is a red run, not a bad release.  `publish` now
+a future regression is a red run, not a bad release.
+
+The compressed assets are the answer to "the download is 257 MiB and 255 MiB
+of it is empty FAT32 clusters".  Measured on the published image
+(`usb-2026.12.08-c8e7a77`, sha256 `24ea4424...`): `zip -9` 1,087,866 B (248x
+smaller) and `xz -9` 804,804 B (335x smaller).  They are built from `art/`
+after the pristine check, each one is decompressed and hashed again, and the
+comparison with `.img.sha256` is a **hard failure**: Rufus writes the
+decompressed stream straight to the stick, so an archive that does not
+round-trip is worse than no archive.  `publish` repeats that proof on the
+bytes it uploads.  The archives are reproducible (the zip's stored mtime is
+pinned, `xz` stores none), so "already attached" is decided by comparing the
+attached `.sha256` files, and a release that carries the image but a stale
+archive is re-uploaded rather than reported as up to date.  `publish` now
 
 * finds the payload in the flat layout **or** under `art/`, and prints the
   file list if neither holds the image, so a different upload layout can
   never make it publish nothing;
-* asserts each of the five files exists **and is non-empty**, then re-runs
+* asserts each of the nine files exists **and is non-empty**, then re-runs
   `sha256sum -c Sse42Hv_BootUSB.img.sha256` - the same check the probe job
-  ran on the bytes it booted;
+  ran on the bytes it booted - and re-proves both archives' round trip;
 * creates the release (`gh release create --target <sha>`) or updates it in
   place: `gh release upload --clobber` replaces an existing asset instead of
   failing on the duplicate, and the tag is never moved;
@@ -1115,8 +1130,9 @@ when they publish byte-identical images.  The job therefore carries its own
 `concurrency` group with `cancel-in-progress: false` - the workflow itself has
 none (see the header of `release.yml`: a workflow-wide group cancelled the
 three triggers of one push).  A redundant run that does execute compares the
-attached `.sha256` asset with its own image and skips the 257 MiB re-upload,
-refreshing only the notes and evidence.
+three attached `.sha256` assets (image, `.zip`, `.xz`) with its own and skips
+the image re-upload, refreshing only the notes, the evidence and the hash
+files.
 
 ### What the image contains, and what it does not
 
