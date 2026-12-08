@@ -220,6 +220,30 @@ def test_fixtures(exe, fixture_dir):
                   "ami_ext_b4_bit5")
     check(num(values, "setup_token") == 0x15A5, "ami_ext_b4_bit5: token")
 
+    # 2b. Shapes the vendor corpus exercises that the ASUS-shaped fixtures did
+    #     not.  Each must still produce the SAME derived answer, so the new code
+    #     path is proved to change nothing about the result.
+    values = analyse(exe, fixture("ami_slab_stored.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_slab_stored")
+    check(num(values, "setup_token") == 0x1557, "ami_slab_stored: token")
+
+    values = analyse(exe, fixture("ami_bad_slab_first.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_bad_slab_first")
+    check(num(values, "ami_parts_rejected") == 1,
+          "ami_bad_slab_first: one rejected link, got %s" % values.get("ami_parts_rejected"))
+    check(num(values, "ami_parts_decoded") == 1,
+          "ami_bad_slab_first: the good SLAB must still decode")
+
+    values = analyse(exe, fixture("ami_std_40_width8.rom"))
+    expect_answer(values, "standard", 0x40, 0, 0x00FF, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_std_40_width8")
+    check(num(values, "setup_token") == 0x8200, "ami_std_40_width8: token")
+    check(num(values, "field_width") == 8, "ami_std_40_width8: field width 8")
+    check(values["cross_check_token"] == "0x1157",
+          "ami_std_40_width8: cross-check token %s" % values.get("cross_check_token"))
+
     # 3. Refusals.  Every one names its own reason and never guesses.
     cases = [
         ("ami_bad_lh5.rom", "REFUSED_AMI_LH5_FAILED", "Kraft"),
@@ -274,10 +298,15 @@ def test_fixtures(exe, fixture_dir):
     # 6. The fixture images' own LH5 parts, decoded by C and by Python.
     total, rejected = lh5_differential(exe, [fixture("ami_0902.rom"),
                                              fixture("ami_std_2a.rom"),
-                                             fixture("ami_ext_b4_bit5.rom")],
+                                             fixture("ami_ext_b4_bit5.rom"),
+                                             fixture("ami_slab_stored.rom"),
+                                             fixture("ami_bad_slab_first.rom"),
+                                             fixture("ami_std_40_width8.rom")],
                                        fixture_dir, label="fixtures")
-    check(total == 9 and rejected == 0,
-          "fixtures: expected 9 parts decoded (3 per image), got %d (+%d rejected)" %
+    # 3 parts per clean image (18) plus the one deliberately broken chain link
+    # in ami_bad_slab_first, which both decoders must reject.
+    check(total == 18 and rejected == 1,
+          "fixtures: expected 18 parts decoded and 1 rejected, got %d (+%d rejected)" %
           (total, rejected))
 
 

@@ -345,6 +345,12 @@ the documents say". The first board run is the experiment that turns that into
    * `ami_std_2a` (token `0x1157`) and `ami_ext_b4_bit5` (token `0x15A5`) — the
      **same binary, different tokens, correctly different answers**, which is
      the anti-hard-coding proof;
+   * `ami_slab_stored` (an **uncompressed** SLAB part), `ami_bad_slab_first`
+     (a **failed chain link before the real SLAB**, counted as rejected and
+     skipped, the 0802+ false-entry shape) and `ami_std_40_width8` (an
+     **8-bit-wide writer token**) — the three shapes the multi-vendor corpus
+     exercised that the original fixtures did not; see
+     [`VTX_ROM_CORPUS_VALIDATION.md`](VTX_ROM_CORPUS_VALIDATION.md) §5;
    * every refusal: bad LH5 (Kraft), writer shape, disagreeing writers, missing
      cross-check, missing exclusion table, a bit inside the exclusion table,
      missing item string, unknown core;
@@ -420,6 +426,8 @@ is the gated CMOS write and the observation that proves it.*
 | `hw/bios/vtx_rom_read.h` / `.c` | `VtxReadRom()`: rung 0/1, read-only, behind `VTX_ROM_READ_ENABLE` |
 | `hw/bios/vtx_types.h` | the EDK II / host type shim shared by both |
 | `tools/bios/vtx_rom_analyse_cli.c` | host harness (`analyse`, `dump-parts`) |
+| `tools/bios/corpus_vtx_analyse.py` | generic corpus driver: one row per ROM, JSON + Markdown, hashes before/after |
+| `docs/VTX_ROM_CORPUS_VALIDATION.md` | the multi-vendor corpus run: 26 real ROMs from five vendors, the verdicts, the refusal analysis, what generalises |
 | `tools/bios/vtx_rom_read_mock_test.c` | the read ladder against a mock platform |
 | `tools/bios/mk_vtx_fixture.py` | generates every CI fixture from constants |
 | `tools/bios/test_vtx_analyser.py` | the test, the differential and the report |

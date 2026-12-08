@@ -1,0 +1,508 @@
+# The VT-x ROM analyser on a broad LGA775 corpus — validation
+
+**Status:** the analyser was run, read-only, over **26 real LGA775 ROMs from five
+vendors** — the requested oldrigrevive.com corpus, recovered through the Wayback
+Machine, plus a secondary stock-vendor corpus from the Internet Archive. **Six
+answer, twenty refuse, and both halves are informative**: the method generalises
+across ASUS boards (three models, three *different* derived CMOS bits) and the
+Xeon-microcode patch changes nothing about the answer; it does not yet generalise
+to non-ASUS AMI builds or to Gigabyte's Award builds, and every refusal names the
+exact confirmation step that stopped it. Scratch "what-if" builds (never
+committed) show those steps are local: relaxing five of them moves all twelve AMI
+boards to one shared final check and all Award boards to their by-design
+F-segment refusal or one checksum shape.
+
+**The live host is down.** `oldrigrevive.com`'s listing page is a stale Cloudflare
+cache hit while its origin serves the host's "No Index … no website installed on
+this domain yet" page for every asset — including the page's own logo. That held
+for the whole observation window (§2.1). The corpus below came from the Wayback
+Machine's snapshots of those same URLs (§2.2).
+
+**Labels:** **[proved]** — measured by running the committed analyser on the named
+image (SHA-256 in §6.3). **[derived, unconfirmed]** — a value the analyser
+computed internally but refused to hand back. **[counterfactual]** — measured
+with a scratch copy of the analyser carrying a stated patch; not committed, not a
+verdict. **[inferred]** — the most likely reading of evidence.
+
+---
+
+## 0. Answers first
+
+| question | answer |
+|---|---|
+| Does the method generalise? | **Within ASUS, yes and demonstrably.** Six ASUS images from three board models answer: P5G41T-M LX2/GB 0408 and 0504 (both ORIG and 771) → extended `0x2B`, bit 7; P5K → extended `0x4E`, bit 3; P5K SE → extended `0x4B`, bit 3. Three boards, three different bits, and the original P5G41T-M LX (the board the analyser was built on) is a *fourth*, `0x2A`/7. A table keyed to ASUS would have to know all four. **Outside ASUS it does not: 0 of 20 non-ASUS images answer**, for four named reasons (§4.3). **[proved]** |
+| Did the Xeon microcode patch change anything? | **No.** Every archive carries `ORIG/` and `771/` pairs; for all five boards with both, the committed analyser produces the **identical verdict** (same answer or same refusal) on the two images. The setup/VT-x machinery really is stock in both. **[proved]** |
+| How many answer? | **6 of 26** overall; **6 of the 12 requested-corpus images** (all ASUS); **0 of the 14** secondary stock images. Refusals across the 26: `AMI_NO_DECODER` 8, `BAD_CHAIN` 4, `UNKNOWN_CORE` 7, `AWARD_NO_SYSTEM_BIOS` 1. **[proved]** |
+| Which vendors fail, and why? | **ASRock (AMI, 4 images):** `AmiCheckDecoder` needs `mov bx,8; div bx` within **0x80 bytes** of `and bx,0FFFh`; ASRock has it at **+129 bytes** — one byte outside the window → `NO_DECODER`. **Biostar (AMI):** same window (`NO_DECODER`, 2 images) and, on its 512 KiB G31 boards, a load-base bug (`BAD_CHAIN`, 3 images). **ECS (AMI):** same window (`NO_DECODER`, 2 images). **Gigabyte (Award):** seven images across six boards use an `E9` near-jump reset vector where the detector demands `EA 5B E0 00 F0` → `UNKNOWN_CORE`; the one board that passes the vector test has no "Phoenix - AwardBIOS" banner → `AWARD_NO_SYSTEM_BIOS`. **[proved]** |
+| Is the derivation itself real? | **Yes, and now with answers, not just arithmetic.** The six ASUS answers differ per board, their checksum coverage is read from each image (`0x37–0xF5` with 76 or 75 exclusions for the G41 boards, `0x37–0xE1`/`0x37–0xDD` with 46 exclusions for the P5K boards), and the P5K images have **one** MSR-0x3A writer where the G41 images have **two** — a per-ROM difference no table could paper over. Separately, ten refused boards still derive a token and a bit before the refusal (four ASRock, two Biostar, two ECS, two Gigabyte); those are recorded as *derived, unconfirmed*. **[proved / derived]** |
+| Crashes, timeouts, writes? | **None.** Every analysis finished in ≤ 42 ms, exit 0, and every ROM's SHA-256 was identical before and after. No CMOS, flash, reset or device path was touched. **[proved]** |
+| Controls still green? | **Yes.** 11/11 original ASUS P5G41T-M LX images still answer *extended `0x2A`/bit 7*, and 2/2 Dell Award images still refuse `AWARD_NEEDS_FSEG`. The full acceptance run is **926 checks, 0 failures, 231 LH5 parts byte-identical, 5 rejected by both decoders**. **[proved]** |
+| New fixtures? | **Three**, all positive (they assert answers, not refusals): a stored/uncompressed SLAB, a failed chain link that must be skipped, and an 8-bit-wide writer token. CI goes from 139 to **197 checks**. **[proved]** |
+
+---
+
+## 1. What the site actually offers
+
+The listing page is a WordPress post with one download link per board; the vendor
+is the URL directory (`/wp-content/uploads/bios/775bios/<vendor>/<board>.zip`).
+Parsed from the page itself:
+
+| vendor | download links | chipset subsections on the page | example boards |
+|---|---|---|---|
+| Asus | 174 | – (flat list) | P5Q, P5B, P5K, P5G41T-M LX, P5W DH Deluxe |
+| Gigabyte | 123 | 12 (945, 946, 965, G33, NVIDIA, P31/G31, P35, P41/G41, P43/G43, P45, Q/X/3\*/4\*, VIA) | GA-EP45-UD3R, GA-P35-DS3, GA-965P-DS3 |
+| Biostar | 81 | 10 (945, G31, G965, nForce, P31, P35, P41/G41, P43, P45, P965) | TP45-HP, P43-A7, G31-M7 |
+| ECS | 66 | 13 (945, 965P, G31, G33/P33, P35, G41/P41, G43/P43, G45/P45, X48, VIA, NVIDIA, SIS, OEM) | G41T-M2, G41T-M6, P45T-A |
+| Foxconn | 55 | 13 (945GC, 946GZ, G33, G41, G43, G45, G965, OEM, P31, P35, P965, Q965, X38/X48) | P35A, MARS, G41MX |
+| Asrock | 54 | – (flat list) | P45XE, P43DE, G41M-VS3, G31M-GS |
+| MSI | 38 | – (flat list) | P45 Platinum, P45 Neo3-FR, G41M-P28 |
+| Jetway | 20 | 7 (965, G31, G41, P31, P35, P43, P45) | I41M, MI5-G41SVMD2 |
+| Zotac | 13 | – (flat list) | G31, G41ITX-A-E, nForce 630i-ITX |
+| Abit | 13 | – (flat list) | IP35 Pro, IX48 GT3, AW9D |
+| **total** | **637** | **55** | **629 distinct vendor+board labels** (8 labels repeat: different revisions/versions of the same board) |
+
+**What the page does *not* state:**
+
+* **core** — no AMI/Award/Phoenix field exists anywhere on the page. Predicting it
+  from vendor family was wrong twice in this run: **Biostar P31/P43/G31 is AMI**
+  and **ECS G41T-M6 is AMI**, both measured **[proved]**. Vendor is not core.
+* **BIOS version** — rarely stated (65 of 637 labels carry a parenthetical, and
+  most of those are board revisions, e.g. `(V1.0)`). The version lives in the
+  archive and in the image.
+* **the archive layout** — `ORIG/` (stock) and `771/` (Xeon microcode added) is
+  exactly what the recovered archives contain **[proved, §2.2]**.
+
+So: **10 vendors, 637 files / 629 boards, 0 cores stated, 2 cores measured
+(AMI95 and Phoenix-Award 6.00PG).** The full enumeration — one row per link, with
+vendor, chipset subsection, board label and URL — is committed as
+[`vtx_lga775_offered.csv`](vtx_lga775_offered.csv) (637 rows), so the counts are
+auditable without re-fetching the page.
+
+---
+
+## 2. How the corpus was obtained
+
+### 2.1 The live host: down, not rate-limiting
+
+The listing page returns 200, but it is a **Cloudflare cache hit** of a site whose
+origin is gone (`cf-cache-status: HIT`, `Age: 513`, `server: cloudflare`), while
+every asset returns WPX's fallback page:
+
+```
+GET /wp-content/uploads/2025/12/bios-logo.jpg      -> 403, "No Index … no website installed on this domain yet"
+GET /wp-content/uploads/bios/775bios/asus/P5Q.zip  -> 403 (3574 B) or 200 (3093 B) carrying the same HTML
+```
+
+* cache-busting query strings return 403 with `cf-cache-status: MISS`, i.e. the
+  **origin** answers, not a poisoned edge cache;
+* a different User-Agent (a fresh cache variant) also gets 403 from the origin;
+* the site logo, the WP REST API and every BIOS ZIP behave identically, so it is
+  not a per-file or per-path block;
+* **21 one-request-per-minute probes over 21 minutes** (18:35–18:56) never
+  returned ZIP bytes; probing then stopped.
+
+### 2.2 The requested corpus, recovered from the Wayback Machine
+
+The Wayback CDX index lists **50 snapshots** under `/775bios/`; only **8 are real
+files** (the rest are the host's ~2 KB error page, captured by the crawler too).
+Six downloaded; two were lost to Wayback's own limits (one `429`, one `404`):
+
+| archive | board | vendor | images inside |
+|---|---|---|---|
+| `asus/P5G41T-M-LX2-GB.zip` | P5G41T-M LX2/GB (0408 and 0504) | Asus | 2 × ORIG + 2 × 771 |
+| `asus/ahci_p5k_epu1.rom` | P5K (AHCI mod) | Asus | 1 raw |
+| `asus/ahci_p5k_se_ahci_771.rom` | P5K SE (771) | Asus | 1 raw |
+| `biostar/P43-A7_Ver._6.x.zip` | P43-A7 6.x | Biostar | 1 ORIG + 1 × 771 |
+| `ecs/G41T-M6_(V1.0).zip` | G41T-M6 (V1.0) | ECS | 1 ORIG + 1 × 771 |
+| `gigabyte/GA-965P-DQ6.zip` | GA-965P-DQ6 | Gigabyte | 1 ORIG + 1 × 771 |
+
+**12 ROM images, 6 boards, 4 vendors, both cores, 965 → G41.** Every archive has
+the advertised `ORIG/` + `771/` structure **[proved]**, which gives the
+microcode-invariance control of §4.4.
+
+Two further snapshots were attempted and lost: `abit/Fatal1ty_FP-IN9_SLI.zip`
+(HTTP 429 from Wayback) and `asus/P5K_Premium_WIFI.zip` (404). They are the only
+other real files in the index, so **the remaining 629 boards were never archived
+and are unobtainable from this source** — a hard corpus limit, not a choice.
+
+### 2.3 The secondary corpus: 14 stock vendor images
+
+Because the requested corpus initially looked unobtainable, 14 stock images were
+also pulled from the Internet Archive's public firmware library. They add three
+vendors (ASRock, Gigabyte, Biostar) and the 512 KiB flash class, and they are what
+produced the 512 KiB load-base finding and the ASRock/ECS window finding:
+
+| board | vendor | chipset | image | source |
+|---|---|---|---|---|
+| P45DE (1.60) | ASRock | P45 | 1 MiB | `archive.org/details/asrock-P45DE` |
+| P43C-ME (1.00) | ASRock | P43 | 1 MiB | `asrock-P43C-ME` |
+| G41M-GS (1.30) | ASRock | G41 | 1 MiB | `asrock-G41M-GS` |
+| G41C-S (1.10) | ASRock | G41 | 1 MiB | `asrock-G41C-S` |
+| G31M-GS (1.90) | ASRock | G31 | 512 KiB | `asrock-G31M-GS` |
+| GA-EP45-DQ6 | Gigabyte | P45 | 1 MiB | `gigabyte-7a89pg06` |
+| GA-G31-S3L | Gigabyte | G31 | 1 MiB | `gigabyte-6a89og0h` |
+| GA-G31M-ES2L | Gigabyte | G31 | 512 KiB | `gigabyte-6a99og0e` |
+| GA-EP41T-USB3 | Gigabyte | G41 | 1 MiB | `gigabyte-6a79pg0b` |
+| GA-945P-S3 | Gigabyte | 945 | 512 KiB | `gigabyte-6a79tg08` |
+| GA-8I945GMBX | Gigabyte | 945 | 512 KiB | `gigabyte-6a79hg04` |
+| G31-M7 (G31CM201 / 09-25-09 / 07-31-08) | Biostar | G31 | 3 × 512 KiB | `biostar-g31-m7` |
+
+All downloads were sequential with a 2–3 s gap. No ROM left `tmp\bios\`.
+
+---
+
+## 3. Per-ROM verdicts
+
+Analyser: committed `hw/bios/vtx_rom_analyse.c`, built host-side by
+`tools/bios/corpus_vtx_analyse.py` (clang, `-std=c99 -Wall -Wextra -Werror`). No
+F-segment was supplied: Award answers are impossible by design without one, so
+the Award column reports what the ROM alone yields.
+
+### 3.1 The requested corpus (12 images, 6 boards)
+
+| board | vendor | core | verdict | derived CMOS bank/index/bit | checksum | refusal |
+|---|---|---|---|---|---|---|
+| P5G41T-M LX2/GB 0408 ORIG | Asus | AMI95 | **ANSWER** | extended `0x2B` / 7 / mask `0x0080` | `0x3E/0x3F` `0x37–0xF5`, 122 B, 75 excl. | – |
+| P5G41T-M LX2/GB 0408 771 | Asus | AMI95 | **ANSWER** | extended `0x2B` / 7 / mask `0x0080` | same | – |
+| P5G41T-M LX2/GB 0504 ORIG | Asus | AMI95 | **ANSWER** | extended `0x2B` / 7 / mask `0x0080` | same | – |
+| P5G41T-M LX2/GB 0504 771 | Asus | AMI95 | **ANSWER** | extended `0x2B` / 7 / mask `0x0080` | same | – |
+| P5K (AHCI mod) | Asus | AMI95 | **ANSWER** | extended `0x4E` / 3 / mask `0x0008` | `0x3E/0x3F` `0x37–0xE1`, 131 B, 46 excl. | – |
+| P5K SE (771) | Asus | AMI95 | **ANSWER** | extended `0x4B` / 3 / mask `0x0008` | `0x3E/0x3F` `0x37–0xDD`, 127 B, 46 excl. | – |
+| P43-A7 ORIG | Biostar | AMI95 | REFUSED | – (`0x15FD` → ext `0x3F`/5, unconfirmed) | none | `REFUSED_AMI_NO_DECODER` |
+| P43-A7 771 | Biostar | AMI95 | REFUSED | – (`0x15FD` → ext `0x3F`/5, unconfirmed) | none | `REFUSED_AMI_NO_DECODER` |
+| G41T-M6 ORIG | ECS | AMI95 | REFUSED | – (`0x15B8` → ext `0x37`/0, unconfirmed) | none | `REFUSED_AMI_NO_DECODER` |
+| G41T-M6 771 | ECS | AMI95 | REFUSED | – (`0x15B8` → ext `0x37`/0, unconfirmed) | none | `REFUSED_AMI_NO_DECODER` |
+| GA-965P-DQ6 ORIG | Gigabyte | unknown | REFUSED | – | none | `REFUSED_UNKNOWN_CORE` |
+| GA-965P-DQ6 771 | Gigabyte | unknown | REFUSED | – | none | `REFUSED_UNKNOWN_CORE` |
+
+### 3.2 The secondary corpus (14 images)
+
+| board | vendor | core | verdict | derived | checksum | refusal |
+|---|---|---|---|---|---|---|
+| P45DE (1.60) | ASRock | AMI95 | REFUSED | – (`0x16BB` → ext `0x57`/3) | none | `REFUSED_AMI_NO_DECODER` |
+| P43C-ME (1.00) | ASRock | AMI95 | REFUSED | – (`0x1644` → ext `0x48`/4) | none | `REFUSED_AMI_NO_DECODER` |
+| G41M-GS (1.30) | ASRock | AMI95 | REFUSED | – (`0x161A` → ext `0x43`/2) | none | `REFUSED_AMI_NO_DECODER` |
+| G41C-S (1.10) | ASRock | AMI95 | REFUSED | – (`0x15FC` → ext `0x3F`/4) | none | `REFUSED_AMI_NO_DECODER` |
+| G31M-GS (1.90) | ASRock | AMI95 | REFUSED | – (`0x15B3` → ext `0x36`/3, under what-if) | none | `REFUSED_AMI_BAD_CHAIN` |
+| GA-EP45-DQ6 | Gigabyte | unknown | REFUSED | – | none | `REFUSED_UNKNOWN_CORE` |
+| GA-G31-S3L | Gigabyte | unknown | REFUSED | – | none | `REFUSED_UNKNOWN_CORE` |
+| GA-G31M-ES2L | Gigabyte | unknown | REFUSED | – | none | `REFUSED_UNKNOWN_CORE` |
+| GA-EP41T-USB3 | Gigabyte | unknown | REFUSED | – | none | `REFUSED_UNKNOWN_CORE` |
+| GA-945P-S3 | Gigabyte | unknown | REFUSED | – | none | `REFUSED_UNKNOWN_CORE` |
+| GA-8I945GMBX | Gigabyte | Award 6.00PG | REFUSED | – | none | `REFUSED_AWARD_NO_SYSTEM_BIOS` |
+| G31-M7 (G31CM201) | Biostar | AMI95 | REFUSED | – | none | `REFUSED_AMI_BAD_CHAIN` |
+| G31-M7 (09/25/09) | Biostar | AMI95 | REFUSED | – | none | `REFUSED_AMI_BAD_CHAIN` |
+| G31-M7 (07/31/08) | Biostar | AMI95 | REFUSED | – | none | `REFUSED_AMI_BAD_CHAIN` |
+
+### 3.3 Controls (not part of the 26)
+
+| image | core | verdict |
+|---|---|---|
+| ASUS P5G41T-M LX, BIOS 0304–1001 (10) + 1101 (1) | AMI95 | **ANSWER**: extended `0x2A`, bit 7, mask `0x0080`, `0x3E/0x3F` `0x37–0xF5`, 121 B, 76 excl. |
+| Dell 713D1P53 / 713D1S50 | Phoenix-Award 6.00PG | `REFUSED_AWARD_NEEDS_FSEG` (by design) |
+
+---
+
+## 4. Coverage, consistency, anomalies — the actual deliverable
+
+### 4.1 Coverage and the distribution of refusals
+
+**6 answers / 26 images.** Split honestly by corpus: **6/12 of the requested
+images answer, 0/14 of the secondary ones.** The refusals are four named walls,
+not one:
+
+| refusal | count | images | last fact before refusing |
+|---|---|---|---|
+| `REFUSED_AMI_NO_DECODER` | 8 | ASRock ×4, Biostar P43-A7 ×2, ECS G41T-M6 ×2 | `ami.decoder.partial` — `and bx,0FFFh`, `shr bx,3`, `shr dx,0Ch` found; `mov bx,8; div bx` present at `AndBx+129`, past the `+128` window |
+| `REFUSED_UNKNOWN_CORE` | 7 | Gigabyte ×7 (5 secondary, GA-965P-DQ6 ORIG+771) | nothing — classification failed before any parse |
+| `REFUSED_AMI_BAD_CHAIN` | 4 | ASRock G31M-GS, Biostar G31-M7 ×3 | `ami.abc_header` — the chain link resolves outside the image |
+| `REFUSED_AWARD_NO_SYSTEM_BIOS` | 1 | Gigabyte GA-8I945GMBX | `award.system_bios_member` — 11 members walked, 0x5000 decoded, banner absent |
+
+**Stage reach [proved]: 6/26 answered; 8 more located the MSR-0x3A writers and
+their setup token (4 ASRock, 2 Biostar P43-A7, 2 ECS); 1 decoded an Award 0x5000
+member; 7 stopped at classification; the 2 GA-965P-DQ6 images derive a token
+only under the counterfactual.**
+
+### 4.2 What generalises
+
+1. **ASUS AMI builds, across models [proved].** Six images from three board models
+   answer, and each model's answer is different: `0x2B`/7 (P5G41T-M LX2/GB),
+   `0x4E`/3 (P5K), `0x4B`/3 (P5K SE) — against `0x2A`/7 for the original
+   P5G41T-M LX. Checksum coverage and exclusion tables are read per image too
+   (`0x37–0xF5`/75/76 entries for the G41 boards, `0x37–0xE1`/46 and
+   `0x37–0xDD`/46 for the P5K boards).
+2. **The writer count is derived, not assumed [proved].** The G41 images have
+   **two** MSR-0x3A writers (primary + SMX); both P5K images have **one**. The
+   analyser accepts either, and still refuses when two writers disagree.
+3. **The AMIBIOS8 container and LH5 decoder are vendor-blind [proved].** ASRock
+   P45DE walks a 19-part chain and decodes **19/19 parts with 0 failures**; the
+   one-MiB ASRock images walk 19–21 parts; Biostar, ECS and ASRock SLABs all
+   decode. Nothing in the container path is ASUS-specific.
+4. **The MSR-0x3A gate search is vendor-blind [proved].** On four ASRock, two
+   Biostar and two ECS images never seen before, the analyser found the writers,
+   the setup token through the same far-call entry, and a read-only 0x3A consumer;
+   the ten tokens are all different and all decode to plausible extended-bank
+   bits. The search itself is the strongest positive result of the run.
+5. **Award container and LHA member walk [proved].** GA-8I945GMBX passes the
+   end-marker test, walks 11 members, locates the 0x5000 member and decodes
+   131 072 bytes; GA-965P-DQ6 walks its members too under the counterfactual.
+
+### 4.3 What does not generalise — five confirmation shapes
+
+| # | the shape the analyser demands | what the corpus has instead | images affected | consequence |
+|---|---|---|---|---|
+| 1 | `AwardIsAward`: bytes at EOF-16 must be `EA 5B E0 00 F0` | `E9 <disp16>` then `*MRB*` at EOF-11 | **7** (Gigabyte ×6 boards) | `UNKNOWN_CORE`, zero parsing |
+| 2 | decoded 0x5000 must contain `"Phoenix - AwardBIOS"` | GA-8I945GMBX has no Phoenix banner | 1 | `AWARD_NO_SYSTEM_BIOS` |
+| 3 | `AmiCheckDecoder`: `mov bx,8; div bx` searched only within `AndBx+0x80` | present, but at `AndBx+0x81` | **8** (ASRock ×4, Biostar ×2, ECS ×2) | `AMI_NO_DECODER` |
+| 4 | `AmiPartOffset`: `(Hi<<4)+Lo` must be < image size | 512 KiB images store a 1 MiB-space address; `link − 0x80000` is a valid part header | 4 (ASRock ×1, Biostar ×3) | `AMI_BAD_CHAIN` |
+| 5 | item title must be `"Intel(R) Virtualization Tech"`, `"Virtualization Technology"` or `"Vanderpool"` | ASRock says `"Intel(R) Virtualization tech."`; Biostar/ECS use the exact string | ASRock (would fail after #3 is fixed) | not reached |
+
+**Shape #3 is a one-byte boundary, and it is the single biggest blocker.** In the
+decoded SLAB of ASRock P45DE (`part_05_id1B`):
+
+```
+and bx,0FFFh      at 0x0F6B8   <- anchor (AmiCheckDecoder's AndBx)
+shr bx,3          at 0x0F6BD   found
+shr dx,0Ch        at 0x0F6E6   found
+mov bx,8; div bx  at 0x0F739   = anchor + 129; the search window ends at anchor + 128
+```
+
+and the bytes around it are unmistakably the same routine the ASUS images use:
+`52 8b c3 33 d2 | bb 08 00 f7 f3 | 8a ca 5a …` =
+`push dx; mov ax,bx; xor dx,dx; mov bx,8; div bx; mov cl,dl; pop dx …` — the
+divide-by-8 whose quotient is the CMOS byte and whose remainder is the bit.
+**[proved by the bytes]**
+
+**Shape #1 is the Award detector being narrower than Award.** All seven Gigabyte
+images carry `*MRB*` at EOF-11 and the `"Award BootBlock"` text; five secondary
+images end `E9 <disp16> 2a 4d 52 42 2a …` and GA-965P-DQ6 ends
+`e9 ea fa 00 00 2a 4d 52 42 2a …`. The `EA 5B E0 00 F0` far jump is *a* legal
+reset vector, not *the* Award reset vector.
+
+**Shape #4 is a real address-space bug.** For `bio_g31m7.ROM` (512 KiB):
+
+```
+ABC header at 0x5FFEA:  BeginLo=0x000C  BeginHi=0xDF83
+link as the walker computes it:  (0xDF83<<4)+0x0C = 0x0DF83C   (> 0x80000, outside)
+link minus the 0x80000 load base:            0x05F83C
+bytes at 0x05F83C: pre=DA1B:0010 csize=0x798 id=0x08 stored romsz=0x0C0001 exp=0x13520
+```
+
+A valid part header at exactly `link − 0x80000`, in all four 512 KiB images
+(the other is `asrock_g31mgs.ROM`: `0xE783C → 0x6783C`, same part id and sizes).
+The image is mapped at `0x80000–0xFFFFF`, its ABC header sits just below the boot
+block, and `(Hi<<4)+Lo` is an absolute address the walker never rebases.
+**[proved by the header contents; the mapping base is inferred]**
+
+### 4.4 Consistency
+
+* **ORIG ≡ 771, board by board [proved].** For all five boards with both images
+  (P5G41T-M LX2/GB 0408 and 0504, P43-A7, G41T-M6, GA-965P-DQ6) the analyser's
+  verdict is identical on stock and Xeon-patched images. The microcode patch does
+  not move the setup gate, which is exactly the premise of this corpus.
+* **Within a vendor.** ASRock: 5/5 `AMI95`, four one-MiB boards refusing at
+  `NO_DECODER` with four different tokens. Biostar: 5 images, two distinct
+  refusals, consistent with flash size (1 MiB → `NO_DECODER`, 512 KiB →
+  `BAD_CHAIN`). ECS: 2/2 identical `NO_DECODER`. Gigabyte: 7/8 identical
+  `UNKNOWN_CORE`, the eighth differing only because its vector is the `EA` form.
+* **Between cores.** The core is decided purely from image content (`AMIBIOSC`
+  chain vs Award end marker). No vendor, file name or path enters the decision.
+* **Against the pre-run assumptions.** Two of three vendor-level guesses were
+  wrong: Biostar and ECS are both AMI, not Award. The page cannot tell you a
+  board's core.
+
+### 4.5 Anomalies
+
+* **No crash, no timeout, no write.** 26/26 exit 0, max 42 ms, SHA-256 unchanged
+  before/after each file.
+* **Core reported on a refusal.** GA-8I945GMBX reports `Core = Phoenix-Award
+  6.00PG` while refusing `AWARD_NO_SYSTEM_BIOS`, because `AwardAnalyse` sets
+  `Core` before it looks for the banner. Cosmetic, but a log consumer could read
+  it as identification.
+* **`CoversTarget` was never `FALSE`** — the answers all cover their bit, and no
+  refused image reaches a checksum, so the anomaly the assignment asks about does
+  not occur here.
+* **One refusal is a *late* trap.** ECS's derived byte `0xB7` (token `0x15B8`) is
+  inside the `0xB7..0xEF` run that the ASUS-family exclusion tables exclude: if
+  the decoder window were widened
+  without checking, ECS would progress and then be refused by
+  `AMI_CHECKSUM_NOT_COVER` — the analyser's checksum logic doing its job on a
+  vendor whose exclusion table differs.
+
+### 4.6 The counterfactual: what each relaxation would buy
+
+Two scratch copies of `vtx_rom_analyse.c` were built in `tmp\` (**not committed,
+not verdicts**): **A** accepts `E9` at EOF-16, accepts `"Award Modular BIOS"` and
+subtracts the AMI load base; **B** adds a 0x100-byte decoder window and ASRock's
+title spelling. **[counterfactual]**
+
+| image group | committed analyser | what-if A | what-if B |
+|---|---|---|---|
+| 3 ASUS boards (6 images) | **ANSWER** | answer | answer |
+| 5 Gigabyte `E9` boards + GA-965P-DQ6 (7 images) | `UNKNOWN_CORE` | **`AWARD_NEEDS_FSEG`** — container, banner and 0x2E/0x2F checksum all derive | unchanged |
+| GA-945P-S3, GA-8I945GMBX | `UNKNOWN_CORE` / `NO_SYSTEM_BIOS` | `AWARD_NO_CHECKSUM` — the 945-era checksum loop is another Award shape | unchanged |
+| ASRock ×4, Biostar P43-A7 ×2, ECS ×2 (8 images) | `AMI_NO_DECODER` | unchanged | **`AMI_NO_CROSS_CHECK`** — decoder passes, token and bit derive |
+| 512 KiB AMI ×4 | `AMI_BAD_CHAIN` | **`AMI_NO_CROSS_CHECK`** | unchanged |
+
+Under what-if B **all twelve non-ASUS AMI images converge on one step** —
+`AmiCrossCheck`:
+
+| board | token | derived answer (unconfirmed) |
+|---|---|---|
+| ASRock P45DE | `0x16BB` | extended `0x57`, bit 3 |
+| ASRock P43C-ME | `0x1644` | extended `0x48`, bit 4 |
+| ASRock G41M-GS | `0x161A` | extended `0x43`, bit 2 |
+| ASRock G41C-S | `0x15FC` | extended `0x3F`, bit 4 |
+| ASRock G31M-GS | `0x15B3` | extended `0x36`, bit 3 |
+| Biostar P43-A7 | `0x15FD` | extended `0x3F`, bit 5 |
+| Biostar G31-M7 | `0x1547` | extended `0x28`, bit 7 |
+| ECS G41T-M6 | `0x15B8` | extended `0x37`, bit 0 (byte is excluded from the sum) |
+
+`AmiCrossCheck` wants a second setup token of a *different width*, read through the
+*same* far-call entry, consumed with `cmp al,bl` within 14 bytes. ASRock does read
+a width-8 token (`0x8268`) in the same routine — but through entry `F000:7634`
+while the writers use `F000:7628`: the same reader entered 12 bytes later, 8 such
+sites against 203 at the writer's entry. The check looks right past it.
+**[inferred from the 203-vs-8 site counts; the consumer is not traced]**
+
+So the distance to an answer is: **already answered** for ASUS; **one literal**
+for 7 Gigabyte images (which then stop at the by-design F-segment refusal) and
+**one literal + one checksum shape** for the two 945-era Gigabyte boards; and for
+the twelve non-ASUS AMI images **three small changes** (load base, decoder window,
+title spelling) **plus the cross-check shape**.
+
+### 4.7 What this implies
+
+* **The method is real, and ASUS is not a special case of one board.** Three ASUS
+  models yield three different bit positions, the checksum coverage is read from
+  each image, and the writer count differs. That is derivation, not a database.
+  **[proved]**
+* **The analyser is an ASUS/AMI instrument with a Dell/Award reader.** It answers
+  6/6 ASUS images and 0/20 others. Its *confirmation* layer encodes four literals
+  and one 128-byte window; every non-ASUS image stops at one of them, and two of
+  the twenty (Biostar and ECS) were assumed to be Award before the run and turned
+  out to be AMI — the analyser identified them correctly as AMI95 and still could
+  not answer.
+* **Award answers were never possible from a ROM alone.** Even with every literal
+  relaxed, the Gigabyte boards stop at `AWARD_NEEDS_FSEG`, the documented correct
+  answer (§5 of `VTX_ROM_ANALYSER.md`). The corpus therefore cannot prove or
+  disprove Award *item* derivation; it shows Award *identification* is narrower
+  than the market.
+* **The 512 KiB rebase is the most valuable single fix**, because it is a real
+  address-space bug rather than a string convention: it affects a whole class of
+  G31/G41-era boards across vendors, and post-fix those images walk their chain,
+  decode their SLAB and derive their token.
+* **The one-byte decoder window is the cheapest fix**: 8 images across three
+  vendors turn from `NO_DECODER` into a derived token by changing `0x80` to
+  `0x100`.
+
+**Recommendations (not applied here — validation, not redesign):** (1) rebase AMI
+part links by the image load base; (2) accept `E9 disp16` at EOF-16; (3) accept
+`"Award Modular BIOS"` as an Award 6.00PG banner and fix the version offset; (4)
+widen the `mov bx,8; div bx` search window from `0x80` to `0x100` bytes — the
+ASRock/Biostar/ECS builds have it at +129; (5) match the item title
+case-insensitively and with the trailing period; (6) for the cross-check, allow an
+entry point a few bytes into the same setup-reader routine (ASRock's byte-wide
+read enters at +0xC). Each needs a fixture and a real-ROM re-run before it can be
+called proved; (6) is the one that needs more tracing before it is changed.
+
+---
+
+## 5. Fixtures added (CI)
+
+`tools/bios/mk_vtx_fixture.py` + `tools/bios/test_vtx_analyser.py`. All three are
+generated from constants — no vendor bytes — and all three assert an **answer**,
+so they widen what CI proves without canonising any refusal above.
+
+| fixture | shape it covers | asserted result |
+|---|---|---|
+| `ami_slab_stored.rom` | SLAB part **stored/uncompressed** (12-byte header, `IsComprs 0x80`, payload at +0x0C) | same answer as the baseline: ext `0x2A`/7/`0x0080`, `0x3E/0x3F` `0x37–0xF5` |
+| `ami_bad_slab_first.rom` | a **second 0x1B chain link whose LH5 fails the Kraft check**, walked before the real SLAB — the shape the 0802+ ASUS images carry as a false entry | answer as baseline, with `ami_parts_rejected = 1` and the good SLAB still decoded |
+| `ami_std_40_width8.rom` | an **8-bit-wide writer token** (`0x8200`), cross-check token of a *different* width (`0x1157`) | standard bank, byte `0x40`, bit 0, mask `0x00FF`, `field_width = 8`, `0x3E/0x3F` |
+
+The LH5 differential now covers 18 decoded parts plus the one deliberately broken
+link, which both the C and Python decoders must reject. Test totals: **139 → 197
+checks**, all passing; the real-ROM acceptance run is unchanged at **926 checks /
+231 parts**.
+
+---
+
+## 6. Reproduction
+
+```
+# the corpus driver (generic; prints a row per ROM and writes JSON+Markdown)
+python tools/bios/corpus_vtx_analyse.py --manifest <manifest.json> \
+    --out <results.json> --markdown <table.md>
+
+# CI (fixtures only: no ROM is committed)
+python tools/bios/test_vtx_analyser.py
+
+# the local acceptance run, with the 13 control ROMs
+python tools/bios/test_vtx_analyser.py --rom-dir tmp/bios/versions \
+    --rom-extra tmp/bios/P5G41T-M-LX-ASUS-1101.ROM \
+    --award-rom tmp/bios/awd/rom/713D1P53.rom \
+    --award-rom tmp/bios/awd/rom/713D1S50.rom
+```
+
+The analyser was only ever read: `corpus_vtx_analyse.py` hashes each file before
+and after and aborts if a ROM changed. No CMOS, flash, reset or device path was
+touched; no ROM was written, and `tmp/` is outside the repository, so no ROM can
+be committed.
+
+### 6.1 The requested corpus (Wayback recovery) — hashes
+
+| image | bytes | SHA-256 |
+|---|---|---|
+| P5G41T-M LX2/GB 0408 ORIG | 1 048 576 | `1893775073F156DAD9C2ACA9195563A1A83B07F5291CD1F8AACE2CEC82EFD144` |
+| P5G41T-M LX2/GB 0408 771 | 1 048 576 | `D378661EC7F8FA97D9CDD07040F07FCEE03F153C6720C98782CF62F675671EE5` |
+| P5G41T-M LX2/GB 0504 ORIG | 1 048 576 | `95D4715057E3D9AB8D2FDBB4226F38E5ED5E8DFC3E5897AD0EA8D1003F81107C` |
+| P5G41T-M LX2/GB 0504 771 | 1 048 576 | `7512837F90143A073A814ADB4839AC0DEB330A343B7CAEDB425DEE4656BD448C` |
+| P5K (AHCI mod) | 1 048 576 | `965AD1BF2E084B28323C00E0D7D84CC9814EA11422A4820F6C45AFD280217157` |
+| P5K SE (771) | 1 048 576 | `C2ED59A11E537E12BD9C7AB672A0CD5B2CE86451EB9891A31EE8EC80F1A83A22` |
+| P43-A7 ORIG | 1 048 576 | `A76DAB38CDE267FF9E723A439F5667F2DB57194AC06CF32C988F58BEC56E6E22` |
+| P43-A7 771 | 1 048 576 | `F921CF471447BC19CB595E469504EEEDCE4BD716161E1A5BEA5E8BB71AF5363A` |
+| G41T-M6 ORIG | 1 048 576 | `8A061E55FE466A661319F8C4C8A8F077A95951DD0E2BE6A2F8D0A58A4920DFB5` |
+| G41T-M6 771 | 1 048 576 | `065D1B092298A26D1B00CB008C70B84FF47831A21FBBF98D6E63D946970DB056` |
+| GA-965P-DQ6 ORIG | 1 048 576 | `0791265FA152F32E39E9379AD4A7AE7CFC01C8FDC9E6B8BC4E971F1633EF886F` |
+| GA-965P-DQ6 771 | 1 048 576 | `260F46862D6F988903477EA4B8A7753511D31C2DB9A24C2D3B776DC086BC6B5F` |
+
+### 6.2 The secondary corpus — hashes
+
+| board | bytes | SHA-256 |
+|---|---|---|
+| ASRock P45DE (1.60) | 1 048 576 | `7ACCFFB712B17A95AEF645795141450F8F203C586A9B65ADC86226FFE3071789` |
+| ASRock P43C-ME (1.00) | 1 048 576 | `7493E328B041BD4036AFE74448009AEA3CEDC7303564098EFFEA36BBD23E33DC` |
+| ASRock G41M-GS (1.30) | 1 048 576 | `9BE1FC5B17C737040EBFE8A96CF3BE39B1BE71A760F5FEF134386BF47E72FFC5` |
+| ASRock G31M-GS (1.90) | 524 288 | `FAFB7F74EBF008EFEFD0E19E0AAF12E46C6D88DB5D5ED5FEDFBAC9BE8F3C2E0B` |
+| ASRock G41C-S (1.10) | 1 048 576 | `F667DDB344E7C90BBA34DFFC7E8709D63482A34D22F0C6E8B4B85CC562BF2A6E` |
+| Gigabyte GA-EP45-DQ6 | 1 048 576 | `7A3133D31D4E75B54058E99D60FC8A14A490445C0B7B24DA74767E7CFAEFBFB3` |
+| Gigabyte GA-G31-S3L | 1 048 576 | `909FC1C12354A8C8F6CB4AA287CA8F7EAD5F13944D4E76E41327952AB3DAD39D` |
+| Gigabyte GA-G31M-ES2L | 524 288 | `9F2D91CE84ED8FBA0450454BA7DFA8F3396C556A6C4318D0BFD1893C64AB65B0` |
+| Gigabyte GA-EP41T-USB3 | 1 048 576 | `8B2133BFC6523B7869773F1350810891DF91E91BDA1986130AE6BD07807DB701` |
+| Gigabyte GA-945P-S3 | 524 288 | `2E06E263FA6AF69287FB90E944AAB1A3575BADBB87B1597B626DED13304B7237` |
+| Gigabyte GA-8I945GMBX | 524 288 | `9A38D48F24C2642544E2C698DF2D073522A196E3ACD2E8C97743103C94F89DDF` |
+| Biostar G31-M7 (G31CM201) | 524 288 | `C12001DCE8A8A68D795DB4FC80FEB3D19AD064AE5D0EF667DB3EBC466D70BA4C` |
+| Biostar G31-M7 (09/25/09) | 524 288 | `9C00764163F3E9E0431C72FF9FC91D5A30675A3E2D63278A5B5EA4B6C726D549` |
+| Biostar G31-M7 (07/31/08) | 524 288 | `7093586CB50633CFC24AF5CDFA06B55A8651AC276EA389F151E8A6DE502A6B18` |
+
+---
+
+## 7. Limits, stated plainly
+
+* **The live host was never reached.** The requested corpus came from the Wayback
+  Machine's snapshots of the page's own URLs, and only 8 of the 637 files were
+  ever archived. The 12 requested images are 6 boards; the other 623 remain
+  untested. Two archived files were lost to Wayback's own rate-limit/404.
+* **Five vendors of the ten.** MSI, Abit, Foxconn, Jetway and Zotac are untested. The
+  per-vendor split (ASUS answers, ASRock/Biostar/ECS stop at the window, Gigabyte
+  at the vector) must not be extrapolated to them.
+* **No F-segment, no live hardware.** Award item derivation is unproven here, as
+  it is in the design. Nothing in this run writes CMOS, flash or a reset.
+* **Derived-but-unconfirmed values** are *not* answers: they are the arithmetic
+  the analyser performed before refusing, recorded because they show the
+  derivation is real. They must not be used to flip a bit.
+* **The counterfactual builds are not the analyser.** §4.6 measures what patches
+  would unlock; the committed code does none of it.
+* **The secondary corpus is stock, not Xeon-patched.** For the analyser's question
+  the difference is immaterial (and §4.4 proves it on the pairs where both exist),
+  but it is not the corpus the page distributes.

@@ -209,8 +209,17 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                  cross_cmp=True, excluded=None, table_present=True,
                  ml_text=b"Intel(R) Virtualization Tech",
                  font_record=b"$ASUSAMI$\x0cP5G41T-M-LX\x000902\x0001/01/2011-00:00:00\x00",
-                 corrupt_lh5=False):
-    """Build one synthetic AMIBIOS8 image.  Returns the image bytes."""
+                 corrupt_lh5=False, slab_stored=False, bad_slab_first=False):
+    """Build one synthetic AMIBIOS8 image.  Returns the image bytes.
+
+    slab_stored    writes the SLAB part uncompressed (IsComprs 0x80, 12-byte
+                   header, payload at +0x0C).  Some AMI builds store the SLAB;
+                   the analyser must read it without the LH5 path.
+    bad_slab_first prepends a second 0x1B part whose LH5 stream fails the Kraft
+                   check, walked BEFORE the real SLAB.  That is the shape the
+                   0802+ ASUS images carry as a false chain entry (a link that
+                   must be counted as rejected and skipped, not fatal).
+    """
     run = _run_cseg(excluded=excluded, table_present=table_present)
     post = _post_cseg(token, token2 if token2 is not None else token,
                       and_f9=and_f9, cross_token=cross_token, cross_cmp=cross_cmp)
@@ -224,6 +233,7 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
     font_off = 0x0800
     ml_off = 0x1000
     slab_off = 0x1800
+    bad_off = 0x4000
 
     image = bytearray(b"\xff" * SLAB_IMAGE_SIZE)
     image[0x00:0x10] = b"VTX_ANALYSER_FIX"
@@ -240,12 +250,26 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                                              0x00, 0, len(ml_stream), len(ml_text) + 65)
     image[ml_off + 20:ml_off + 20 + len(ml_stream)] = ml_stream
 
-    # SLAB: LH5, carries RUN_CSEG and POST_CSEG.
-    image[slab_off:slab_off + 20] = _part_header(ml_off, len(slab_stream) + 2, 0x1B,
-                                                 0x00, 0, len(slab_stream), len(slab))
-    image[slab_off + 20:slab_off + 20 + len(slab_stream)] = slab_stream
+    # SLAB: LH5 by default, or stored (12-byte header, raw payload at +0x0C).
+    if slab_stored:
+        image[slab_off:slab_off + 12] = _part_header(ml_off, len(slab), 0x1B,
+                                                     0x80, 0, len(slab), len(slab))[:12]
+        image[slab_off + 12:slab_off + 12 + len(slab)] = slab
+    else:
+        image[slab_off:slab_off + 20] = _part_header(ml_off, len(slab_stream) + 2, 0x1B,
+                                                     0x00, 0, len(slab_stream), len(slab))
+        image[slab_off + 20:slab_off + 20 + len(slab_stream)] = slab_stream
 
-    hi, lo = (slab_off >> 4, slab_off & 0xF)
+    # An extra, undecodable 0x1B link walked before the real SLAB.
+    head_off = slab_off
+    if bad_slab_first:
+        bad_stream = _corrupt_c_len_code(lh5_encode_literals(slab))
+        image[bad_off:bad_off + 20] = _part_header(slab_off, len(bad_stream) + 2, 0x1B,
+                                                   0x00, 0, len(bad_stream), len(slab))
+        image[bad_off + 20:bad_off + 20 + len(bad_stream)] = bad_stream
+        head_off = bad_off
+
+    hi, lo = (head_off >> 4, head_off & 0xF)
     abc = struct.pack("<8s4sHIHH", b"AMIBIOSC", b"0800", 0xFFFF, 0, lo, hi)
     image[ABC_OFFSET:ABC_OFFSET + len(abc)] = abc
     return bytes(image)
@@ -372,6 +396,19 @@ def fixtures():
     # the 0xB7..0xEF run): the 0x3E/0x3F sum does not cover it, so the analyser
     # must refuse rather than hand back a bit it cannot checksum.
     items["ami_excluded_byte.rom"] = make_ami_rom(token=0x161D)
+
+    # Three shapes the vendor corpus exercises that the ASUS-shaped fixtures did
+    # not (docs/VTX_ROM_CORPUS_VALIDATION.md section 5):
+    #   * a STORED (uncompressed) SLAB part - no LH5 stream for the container;
+    #   * a chain link before the real SLAB whose LH5 fails: it must be counted
+    #     as rejected and skipped, exactly as the 0802+ images skip their false
+    #     entry;
+    #   * an 8-bit-wide token as the WRITER token (0x8200 -> standard bank, byte
+    #     0x40, bit 0, mask 0x00FF), so the width rule is proved on the answer
+    #     itself and not only on the cross-check token.
+    items["ami_slab_stored.rom"] = make_ami_rom(slab_stored=True)
+    items["ami_bad_slab_first.rom"] = make_ami_rom(bad_slab_first=True)
+    items["ami_std_40_width8.rom"] = make_ami_rom(token=0x8200, cross_token=0x1157)
 
     # Refusals.
     items["ami_bad_lh5.rom"] = make_ami_rom(corrupt_lh5=True)
