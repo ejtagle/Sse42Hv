@@ -954,8 +954,11 @@ jobs:
               # draft that is not downloadable: publish it here.  On an
               # already-published release draft=false is a no-op.  `gh release
               # edit --latest` is not in every gh release, so the REST field
-              # carries --latest too.
-              gh api -X PATCH "repos/$REPO/releases/tags/$TAG" \
+              # carries --latest too.  Update by release id: there is no
+              # `PATCH /releases/tags/<tag>` endpoint (it answers 404), which is
+              # why the id comes from the release itself.
+              release_id=$(gh release view "$TAG" --repo "$REPO" --json databaseId --jq .databaseId) || return 1
+              gh api -X PATCH "repos/$REPO/releases/$release_id" \
                 -F draft=false -f make_latest=true > /dev/null || return 1
             else
               echo "creating release $TAG for $SHA"

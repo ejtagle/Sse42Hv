@@ -1090,13 +1090,17 @@ the release is **updated in place**
 ```
 gh release upload "$TAG" <files> --clobber
 gh release edit   "$TAG" --title ... --notes-file RELEASE_NOTES.md
-gh api -X PATCH "repos/$REPO/releases/tags/$TAG" -f make_latest=true
+gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" -F draft=false -f make_latest=true
 ```
 
 and only a commit with no release yet goes through `gh release create
 --target <sha>`.  A duplicate release for the same commit cannot be created,
 and history is never rewritten.  `make_latest` keeps `/releases/latest` pointing
-at the newest published image.  `gh release create` creates the release as a
+at the newest published image, and the metadata PATCH addresses the release by
+id (`gh release view --json databaseId`): GitHub has no
+`PATCH /releases/tags/<tag>` endpoint (it answers 404), so a redundant run that
+has already replaced the assets must not fail on that last call.  `gh release
+create` creates the release as a
 draft, uploads the assets and only then publishes it; if that upload fails the
 next attempt finds the draft by tag, takes the `--clobber` update path and
 publishes the draft through `draft=false` instead of failing on the tag that
