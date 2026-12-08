@@ -992,6 +992,32 @@ created and no asset is uploaded.  The publish job also re-verifies the
 probe job downloaded, probed and re-uploaded - the bytes that were booted are
 the bytes that are published.
 
+### What `publish` attaches, and how it checks it
+
+The `probe` job stages the five release assets into one directory and uploads
+that directory as the `bootusb-probed` artifact.  The staging is the fix for
+the defect that made this step fail on every commit: the artifact was uploaded
+with `art/...` entries listed next to `probe/`, and `upload-artifact` sets the
+artifact root to the least common ancestor of its entries - the workspace root
+- so the image arrived under `art/` inside the artifact and `publish`'s first
+`test -f Sse42Hv_BootUSB.img` exited 1.  Measured on run **47986416833**
+(commit `6adead6`): the job died six seconds in, after the artifact had
+downloaded successfully, having produced no error of its own beyond
+`Process completed with exit code 1`.  `publish` now
+
+* finds the payload in the flat layout **or** under `art/`, and prints the
+  file list if neither holds the image, so a different upload layout can
+  never make it publish nothing;
+* asserts each of the five files exists **and is non-empty**, then re-runs
+  `sha256sum -c Sse42Hv_BootUSB.img.sha256` - the same check the probe job
+  ran on the bytes it booted;
+* creates the release (`gh release create --target <sha>`) or updates it in
+  place: `gh release upload --clobber` replaces an existing asset instead of
+  failing on the duplicate, and the tag is never moved;
+* re-reads the release through the API and requires every asset name and size,
+  and the asset's `sha256:` digest when GitHub reports it, to match the staged
+  file.  A publish that attaches nothing is red, not green.
+
 ### What the probe is
 
 Bochs 3.1 built here with **`--enable-vmx=2`, `--enable-usb` (UHCI) and
@@ -1053,13 +1079,30 @@ the release is **updated in place**
 
 ```
 gh release upload "$TAG" <files> --clobber
-gh release edit   "$TAG" --title ... --notes-file RELEASE_NOTES.md --latest
+gh release edit   "$TAG" --title ... --notes-file RELEASE_NOTES.md
+gh api -X PATCH "repos/$REPO/releases/tags/$TAG" -f make_latest=true
 ```
 
 and only a commit with no release yet goes through `gh release create
 --target <sha>`.  A duplicate release for the same commit cannot be created,
-and history is never rewritten.  `--latest` keeps
-`/releases/latest` pointing at the newest published image.
+and history is never rewritten.  `make_latest` keeps `/releases/latest` pointing
+at the newest published image.  `gh release create` creates the release as a
+draft, uploads the assets and only then publishes it; if that upload fails the
+next attempt finds the draft by tag, takes the `--clobber` update path and
+publishes the draft through `draft=false` instead of failing on the tag that
+already exists.  The `gate`'s already-published check only counts a **published**
+release for the same reason: a draft that carries the image is not a release
+anyone can download, so it must be finished, not skipped.
+
+The three `workflow_run` triggers of one push reach `publish` within ~15 s of
+each other (measured on `6adead6`: 04:28:49, 04:29:00, 04:29:15), and two
+overlapping `gh release create` / `--clobber` calls are not idempotent even
+when they publish byte-identical images.  The job therefore carries its own
+`concurrency` group with `cancel-in-progress: false` - the workflow itself has
+none (see the header of `release.yml`: a workflow-wide group cancelled the
+three triggers of one push).  A redundant run that does execute compares the
+attached `.sha256` asset with its own image and skips the 257 MiB re-upload,
+refreshing only the notes and evidence.
 
 ### What the image contains, and what it does not
 

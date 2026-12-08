@@ -150,6 +150,47 @@ python hw\release\probe_bootusb.py `
   --require 'entries=0' --require 'no bootable media - halting'
 ```
 
+## Publishing: what is attached, and how the workflow proves it
+
+`release.yml`'s `probe` job stages exactly the five release assets
+(`Sse42Hv_BootUSB.img`, its `.sha256`, `RELEASE_NOTES.md`,
+`bootusb_verify.json`, `bootusb_layout.json`) plus the `probe/` evidence into
+one directory and uploads that directory as the `bootusb-probed` artifact.
+The staging is not cosmetic: `actions/upload-artifact` sets the artifact root
+to the least common ancestor of its `path:` entries, so listing
+`art/Sse42Hv_BootUSB.img` next to `probe/` put the image under `art/` inside
+the artifact, and `publish` failed on its first `test -f
+Sse42Hv_BootUSB.img` (measured, run 47986416833 on commit `6adead6`, after the
+artifact download had succeeded).  The publish step still accepts either a
+flat payload or one nested under `art/`, so an artifact from either layout is
+published or refused explicitly - never silently skipped.
+
+Before it touches the release, `publish`
+
+* asserts all five files exist **and are non-empty** (a publish that uploads
+  nothing is worse than one that fails);
+* re-runs `sha256sum -c Sse42Hv_BootUSB.img.sha256`, the same check the probe
+  job ran on the bytes it booted.
+
+It then creates the release (`gh release create --target <sha>`) or updates
+the existing one in place with `gh release upload --clobber` - an asset that
+already exists is replaced, not treated as a duplicate-asset conflict.  When
+the release already carries the identical image (the attached `.sha256` is
+compared byte for byte), the 257 MiB image is not re-uploaded at all; only the
+notes and the evidence are refreshed.  Finally it reads the release back
+through the API and requires every asset name and size, and the asset's
+`sha256:` digest when GitHub reports it, to match the staged file: a publish
+that attached nothing is red, not green.
+
+The three `workflow_run` triggers of one push all reach `publish` within ~15 s
+of each other (measured on `6adead6`: 04:28:49, 04:29:00, 04:29:15), so the
+job itself is serialised by a job-level `concurrency` group with
+`cancel-in-progress: false`: two overlapping `gh release create`/`--clobber`
+calls are not idempotent even when they publish byte-identical images, and a
+queued redundant run must never kill the publisher that is already uploading.
+The workflow as a whole has no concurrency group - see the header of
+`release.yml` for the measured reason.
+
 ## The boot-menu matrix: the release image as the boot medium
 
 The release gate proves the image boots and that its menu can start a loader

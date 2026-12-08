@@ -61,14 +61,19 @@ permissions:
   contents: read
   actions: read
 
-# NO concurrency group on purpose.  A workflow_run workflow gets one event per
-# gate completion (three per push, plus any re-run), and a shared group made
-# those events cancel each other: measured on this repository, six runs of one
-# commit were cancelled while a run for an older commit held the group, and
-# nothing was ever published.  Serialisation is not needed here because the
-# pipeline is idempotent: `gate` turns a repeat run of an already-published
-# commit into a no-op, the tag is derived from the commit, and `publish` uses
-# `gh release upload --clobber` / `gh release edit` for an existing release.
+# NO workflow-level concurrency group on purpose.  A workflow_run workflow gets
+# one event per gate completion (three per push, plus any re-run), and a shared
+# workflow group made those events cancel each other: measured on this
+# repository, six runs of one commit were cancelled while a run for an older
+# commit held the group, and nothing was ever published.  The gate turns a
+# repeat run of an already-published commit into a no-op, the tag is derived
+# from the commit, and `publish` uses `gh release upload --clobber` /
+# `gh release edit` for an existing release.  The `publish` JOB does carry its
+# own group (see there): the three triggers reach it within ~15 s of each other
+# (measured on 6adead6: publish started at 04:28:49, 04:29:00 and 04:29:15),
+# and two overlapping `gh release create` / `--clobber` calls are not
+# idempotent - one of them fails on the tag or on the asset the other is
+# writing, even when both publish byte-identical images.
 
 env:
   EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
@@ -160,13 +165,20 @@ jobs:
 
           #
           # The three workflow_run triggers of one push create three release
-          # runs.  The concurrency group serialises them, and this check makes
-          # the later ones a no-op: if the release for this commit already
-          # carries the image, there is nothing left to do (a re-run of a failed
-          # run finds no release and starts over, which is what we want).
+          # runs, and this check makes the later ones a no-op: if the release
+          # for this commit already carries the image, there is nothing left to
+          # do (a re-run of a failed run finds no release and starts over, which
+          # is what we want).  It cannot serialise the three runs on its own -
+          # all of them can pass this check before the first one publishes - so
+          # the publish job additionally carries a job-level concurrency group.
           #
           done_already=false
-          if gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' 2>/dev/null \
+          # A DRAFT does not count: `gh release create` uploads the assets to a
+          # draft and only then publishes it, so a create that died in between
+          # leaves a draft that carries the image but that nobody can download.
+          # Treating it as "done" would skip the job that could finish it.
+          if gh release view "$tag" --repo "$repo" --json isDraft,assets \
+               --jq 'select(.isDraft == false) | .assets[].name' 2>/dev/null \
                | grep -qx "Sse42Hv_BootUSB.img"; then
             done_already=true
           fi
@@ -682,17 +694,41 @@ jobs:
             echo "Image sha256: \`${{ steps.bytes.outputs.sha256 }}\` (${{ steps.bytes.outputs.bytes }} bytes)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # `publish` must receive a FLAT artifact.  A single upload path makes that
+      # directory the artifact root, so the image lands at the artifact root and
+      # `download-artifact` writes it to `rel/Sse42Hv_BootUSB.img`.  Listing
+      # `art/...` files next to `probe/` instead makes upload-artifact choose
+      # their least common ancestor - the workspace root - as the artifact root
+      # (run 47986416833: "The least common ancestor is .../Sse42Hv"), so the
+      # image arrived under `art/` and the publish step's `test -f` exited 1
+      # without publishing anything.  Stage explicitly, then upload one tree.
+      - name: Stage the probed payload and the probe evidence for publishing
+        run: |
+          set -euo pipefail
+          rm -rf release-artifact
+          mkdir -p release-artifact
+          cp art/Sse42Hv_BootUSB.img \
+             art/Sse42Hv_BootUSB.img.sha256 \
+             art/RELEASE_NOTES.md \
+             art/bootusb_verify.json \
+             art/bootusb_layout.json \
+             release-artifact/
+          cp -r probe release-artifact/probe
+          for f in Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 \
+                   RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json; do
+            test -s "release-artifact/$f" || {
+              echo "::error title=RELEASE STAGE::staging lost $f"
+              exit 1
+            }
+          done
+          ( cd release-artifact && sha256sum -c Sse42Hv_BootUSB.img.sha256 )
+          ls -l release-artifact
+
       - name: Upload the probed image and the probe evidence
         uses: actions/upload-artifact@v4
         with:
           name: bootusb-probed
-          path: |
-            art/Sse42Hv_BootUSB.img
-            art/Sse42Hv_BootUSB.img.sha256
-            art/RELEASE_NOTES.md
-            art/bootusb_verify.json
-            art/bootusb_layout.json
-            probe/
+          path: release-artifact/
           if-no-files-found: error
           retention-days: 14
 
@@ -717,6 +753,17 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+    # The three workflow_run triggers of one push each reach this job, within
+    # ~15 s of each other (measured on 6adead6: publish started at 04:28:49,
+    # 04:29:00 and 04:29:15).  Two overlapping `gh release create` or
+    # `gh release upload --clobber` calls are not idempotent even when both
+    # publish byte-identical images: one fails on the tag that now exists, or
+    # on an asset the other run is deleting/re-uploading.  Serialise this job
+    # only.  cancel-in-progress is false: a queued redundant release run must
+    # never kill the publisher that is already uploading the image.
+    concurrency:
+      group: release-publish-${{ github.repository }}
+      cancel-in-progress: false
 
     steps:
       - name: Download the probed image and its evidence
@@ -734,25 +781,179 @@ jobs:
         run: |
           set -euo pipefail
           cd rel
-          test -f Sse42Hv_BootUSB.img
-          test -f Sse42Hv_BootUSB.img.sha256
-          test -f RELEASE_NOTES.md
+
+          assets=(Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json)
+
+          #
+          # Locate the payload and prove it is complete BEFORE the release is
+          # touched.  The probe job stages a flat artifact root, but `art/` is
+          # still accepted so an artifact produced by an older upload layout
+          # cannot turn into "publish nothing": on 6adead6 (run 47986416833)
+          # upload-artifact chose the workspace root as the artifact root, the
+          # image arrived under `art/`, and this step's `test -f
+          # Sse42Hv_BootUSB.img` exited 1 six seconds into the job.
+          #
+          root=""
+          for candidate in . art; do
+            if [ -f "$candidate/Sse42Hv_BootUSB.img" ]; then
+              root="$candidate"
+              break
+            fi
+          done
+          if [ -z "$root" ]; then
+            echo "::error title=RELEASE PAYLOAD::no Sse42Hv_BootUSB.img in $(pwd) or $(pwd)/art"
+            find . -maxdepth 3 -type f -printf '  %p (%s bytes)\n' | sort
+            exit 1
+          fi
+          echo "release payload directory: $root"
+
+          stage="$PWD/publish-payload"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          for f in "${assets[@]}"; do
+            if [ ! -f "$root/$f" ]; then
+              echo "::error title=RELEASE PAYLOAD::missing $f under $root"
+              exit 1
+            fi
+            if [ ! -s "$root/$f" ]; then
+              echo "::error title=RELEASE PAYLOAD::$f under $root is empty"
+              exit 1
+            fi
+            cp "$root/$f" "$stage/$f"
+          done
+          cd "$stage"
+
+          # The same check the probe job ran on these exact bytes.
           sha256sum -c Sse42Hv_BootUSB.img.sha256
+          image_sha=$(cut -d' ' -f1 Sse42Hv_BootUSB.img.sha256)
+          image_bytes=$(stat -c%s Sse42Hv_BootUSB.img)
+          test "$image_bytes" -gt 0
+          echo "payload verified: $image_sha  $image_bytes bytes"
 
           title="Sse42Hv legacy-BIOS USB boot image ${TAG}"
-          files="Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json"
 
-          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
-            echo "release $TAG already exists - updating it in place (no duplicate, no tag move)"
-            gh release upload "$TAG" $files --clobber --repo "$REPO"
-            gh release edit "$TAG" --repo "$REPO" \
-              --title "$title" --notes-file RELEASE_NOTES.md --latest
-          else
-            echo "creating release $TAG for $SHA"
-            gh release create "$TAG" --repo "$REPO" \
-              --target "$SHA" --title "$title" --notes-file RELEASE_NOTES.md --latest \
-              $files
-          fi
+          #
+          # Does the release already carry these exact bytes?  Re-uploading the
+          # 257 MiB image on every re-run is pointless, and `--clobber` deleting
+          # it while a redundant release run reads it is exactly the
+          # duplicate-asset conflict this step has to avoid.  The attached
+          # `.sha256` asset is 87 bytes: downloading it is the cheap, exact
+          # check of what the release's image claims to be.
+          #
+          has_exact_image() {
+            gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1 || return 1
+            local tmp rc=0
+            tmp=$(mktemp -d)
+            if ! gh release download "$TAG" --repo "$REPO" \
+                  --pattern Sse42Hv_BootUSB.img.sha256 --dir "$tmp" --clobber > /dev/null 2>&1; then
+              rm -rf "$tmp"
+              return 1
+            fi
+            cmp -s "$tmp/Sse42Hv_BootUSB.img.sha256" Sse42Hv_BootUSB.img.sha256 || rc=1
+            rm -rf "$tmp"
+            return "$rc"
+          }
+
+          #
+          # Do not report success unless the release really carries every
+          # asset: name, non-zero size, and - when the API exposes it, which it
+          # does for release assets - GitHub's own SHA256 digest of the uploaded
+          # bytes.  A publish step that attaches nothing must be red, not green.
+          #
+          verify_release() {
+            local try=1 line got digest local_sha ok draft
+            while [ "$try" -le 3 ]; do
+              if gh release view "$TAG" --repo "$REPO" --json assets \
+                   --jq '.assets[] | "\(.name) \(.size) \(.digest // "")"' > assets.txt; then
+                ok=true
+                for f in "${assets[@]}"; do
+                  line=$(awk -v n="$f" '$1 == n { print; exit }' assets.txt)
+                  if [ -z "$line" ]; then
+                    echo "release has no asset named $f"
+                    ok=false
+                    break
+                  fi
+                  got=$(printf '%s\n' "$line" | awk '{ print $2 }')
+                  if [ "$got" != "$(stat -c%s "$f")" ]; then
+                    echo "asset $f is $got bytes on the release, expected $(stat -c%s "$f")"
+                    ok=false
+                    break
+                  fi
+                  digest=$(printf '%s\n' "$line" | awk '{ print $3 }')
+                  if [ -n "$digest" ]; then
+                    local_sha=$(sha256sum "$f" | awk '{ print $1 }')
+                    if [ "$digest" != "sha256:$local_sha" ]; then
+                      echo "asset $f digest is $digest on the release, expected sha256:$local_sha"
+                      ok=false
+                      break
+                    fi
+                  fi
+                done
+                # A draft is not downloadable, and a release that an earlier
+                # failed create left as a draft would otherwise verify green
+                # while nobody could fetch the image.
+                draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || echo "unknown")
+                if [ "$draft" != "false" ]; then
+                  echo "release $TAG is not published (isDraft=$draft) - it is not downloadable"
+                  ok=false
+                fi
+                if [ "$ok" = true ]; then
+                  echo "release $TAG verified: ${#assets[@]} assets, sizes and digests match the payload"
+                  cat assets.txt
+                  return 0
+                fi
+              fi
+              echo "release verification attempt $try/3 not satisfied yet; retrying in $((try * 5)) s"
+              sleep $((try * 5))
+              try=$((try + 1))
+            done
+            echo "::error title=RELEASE VERIFY::release $TAG does not carry the published payload"
+            return 1
+          }
+
+          publish_attempt() {
+            local files=("${assets[@]}")
+            if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+              if has_exact_image; then
+                echo "release $TAG already carries this image ($image_sha); refreshing notes and evidence only"
+                files=(Sse42Hv_BootUSB.img.sha256 RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json)
+              else
+                echo "release $TAG exists - replacing its assets in place (--clobber: no duplicate, no tag move)"
+              fi
+              gh release upload "$TAG" "${files[@]}" --clobber --repo "$REPO" || return 1
+              gh release edit "$TAG" --repo "$REPO" \
+                --title "$title" --notes-file RELEASE_NOTES.md || return 1
+              # `gh release create` creates a DRAFT release, uploads the assets
+              # and only then publishes it (separate API calls).  If an earlier
+              # attempt died between those calls, the tag is left pointing at a
+              # draft that is not downloadable: publish it here.  On an
+              # already-published release draft=false is a no-op.  `gh release
+              # edit --latest` is not in every gh release, so the REST field
+              # carries --latest too.
+              gh api -X PATCH "repos/$REPO/releases/tags/$TAG" \
+                -F draft=false -f make_latest=true > /dev/null || return 1
+            else
+              echo "creating release $TAG for $SHA"
+              gh release create "$TAG" --repo "$REPO" \
+                --target "$SHA" --title "$title" --notes-file RELEASE_NOTES.md --latest \
+                "${assets[@]}" || return 1
+            fi
+            verify_release
+          }
+
+          # A `gh release create` that loses the create race fails on the tag
+          # that now exists; retry and take the update path instead of turning
+          # a successful publish into a red run.
+          attempt=1
+          until publish_attempt; do
+            if [ "$attempt" -ge 4 ]; then
+              echo "::error title=RELEASE PUBLISH::publishing $TAG failed after $attempt attempts"
+              exit 1
+            fi
+            echo "publish attempt $attempt failed; retrying in $((attempt * 10)) s"
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
 
           url=$(gh release view "$TAG" --repo "$REPO" --json url --jq .url)
           echo "release: $url"
@@ -765,7 +966,8 @@ jobs:
             echo "|---|---|"
             echo "| tag | \`$TAG\` |"
             echo "| commit | \`$SHA\` |"
-            echo "| image sha256 | \`$(cut -d' ' -f1 Sse42Hv_BootUSB.img.sha256)\` |"
-            echo "| image bytes | $(stat -c%s Sse42Hv_BootUSB.img) |"
+            echo "| asset | \`Sse42Hv_BootUSB.img\` - $image_bytes bytes |"
+            echo "| image sha256 | \`$image_sha\` |"
+            echo "| verification | asset name, size and GitHub digest checked after upload |"
             echo "| gate | the USB/SeaBIOS probe ran on these exact bytes (job \`probe\`) |"
           } >> "$GITHUB_STEP_SUMMARY"
