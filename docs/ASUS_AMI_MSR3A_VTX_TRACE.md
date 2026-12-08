@@ -1779,3 +1779,258 @@ whose expanded size exceeds a few times its `CSize`; validate every PCI part wit
 `55 AA` / size-byte / `PCIR` triple before parsing it; and do not run this tool on Linux
 without bounding `ExpSize` or guarding the `mmap`.
 
+---
+
+## 17. All ten BIOS versions: one token, one CMOS bit (2026-12-08)
+
+This section is the ten-version follow-up to §14.  It asks the same question of every
+public ASUS P5G41T-M LX BIOS image from 0304 to 1001, using the method and tooling of
+§14, and it adds the machine-readable table the future "detect and flip" feature needs.
+Nothing above is rewritten: §14.5.G remains the worked 1101 example, and §17 extends it.
+
+### 17.1 Inputs, decode and method
+
+The ten ASUS packages were extracted, read-only, under
+`tmp\bios\versions\<version>\`:
+
+| version | package |
+|---|---|
+| 0304 | `P5G41T-M-LX-0304.zip` |
+| 0305 | `P5G41T-M-LX-0305.zip` |
+| 0403 | `P5G41T-M-LX-0403.zip` |
+| 0503 | `P5G41T-M-LX-0503.zip` |
+| 0602 | `P5G41T-M-LX-0602.zip` |
+| 0604 | `P5G41T-M-LX-ASUS-0604.zip` |
+| 0802 | `P5G41T-M-LX-ASUS-0802.zip` |
+| 0803 | `P5G41T-M-LX-ASUS-0803.zip` |
+| 0902 | `P5G41T-M-LX-ASUS-0902.zip` |
+| 1001 | `P5G41T-M-LX-ASUS-1001.zip` |
+
+Every image is exactly **1,048,576 bytes**.  Each SHA-256 was taken before the
+analysis and re-taken after it; all twenty values are identical, and the JSON stores
+both (`rom.sha256`, `rom.sha256_after`).  No ROM was modified.
+
+**All ten decode with the same pipeline.**  Each image has the `AMIBIOSC` ABC header at
+`0x0CFFEA` (`version "0800"`) and the backwards AMI95 part chain of §14.3.  There is no
+"older core, not AMI95" case in this set:
+
+* **0304–0604**: 21 part-chain entries; 14 LH5 parts and 7 stored parts; **21/21 valid**.
+  The SLAB payload moves with the build (`0x18040` for 0304/0305/0403, `0x19040` for
+  0602, `0x1C040` for 0604) but the container and codec are the same.
+* **0802–1001**: 22 chain entries — the same 21 valid parts plus the **known false entry
+  at `0xB9308`** first documented in §14.3/§16.  It claims `ExpSize = 51,753,006` and its
+  LH5 stream fails the Kraft-sum check (`0x8C00 != 0x10000`).  It is skipped, exactly as
+  `decode_parts.py` and the bounded `bios_extract` fork do; the 21 real parts decode.
+
+Thus **no version failed to decode**.  The only difference worth naming is the 0802+
+false chain entry, which is a container artefact, not a decoder failure.  The other
+differences are ordinary code-layout shifts: the POST gate and the `RUN_CSEG` decoder
+move by a few dozen bytes between build generations (§17.3).
+
+The derivation is automated in `tools/bios/derive_vtx_bit.py`; the table below is its
+output on these ten ROMs.  The script finds the `mov ecx,0x3A` sites in the decoded
+SLAB, extracts the `mov ax,<token>` each writer loads, decodes the token with the
+`RUN_CSEG` arithmetic, and checks the language string, the second token and the LOCK
+path.  It has no per-version token or offset table.
+
+### 17.2 The per-version table
+
+Every ROM is exactly **1,048,576 bytes** (1 MiB); the SHA-256 below is the exact image
+whose size is also stored as `rom.size` in the JSON.
+
+| BIOS | ROM SHA-256 | Decoded | Token | CMOS bank / index / bit / mask | "Intel(R) Virtualization Tech" | Writer sites (decoded SLAB -> `wrmsr`) | LOCK on disabled path |
+|---|---|---|---|---|---|---|---|
+| 0304 | `C89914C3317DBA9F8859BE8F03B34B1C118673B9324222DC0F8CE96D111CD212` | yes, 21/21 | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x722C` | `0x12A7D -> 0x12AB6` (primary)<br>`0x12DBD -> 0x12DE7` (SMX) | yes, `0x1` |
+| 0305 | `913EF4EB56648572595B65E4D2FD52C0F15D510F0E6BD47C502F2F837DBE988E` | yes, 21/21 | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x722C` | `0x12A7D -> 0x12AB6` (primary)<br>`0x12DBD -> 0x12DE7` (SMX) | yes, `0x1` |
+| 0403 | `FD9F6E14C3876190CE81FDB9A0606ED6CDBBC9813C0BB849F19CA47179E54DAA` | yes, 21/21 | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x722C` | `0x12A7D -> 0x12AB6` (primary)<br>`0x12DBD -> 0x12DE7` (SMX) | yes, `0x1` |
+| 0503 | `64B1B3CF634640E274E833B69BD068A1B2028FD9D094064E0350E2D4215F9EF2` | yes, 21/21 | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x7234` | `0x12A8D -> 0x12AC6` (primary)<br>`0x12DCD -> 0x12DF7` (SMX) | yes, `0x1` |
+| 0602 | `58FA2857A47352A551DD518814E5DE5D9AF5668CB92CD40D6390674058ED0D6E` | yes, 21/21 | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x7236` | `0x12A8D -> 0x12AC6` (primary)<br>`0x12DCD -> 0x12DF7` (SMX) | yes, `0x1` |
+| 0604 | `2337676A08337864E21A965987C30EC990FC79A910F5CC031DBA126F5E9245BC` | yes, 21/21 | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x7236` | `0x12A9D -> 0x12AD6` (primary)<br>`0x12DDD -> 0x12E07` (SMX) | yes, `0x1` |
+| 0802 | `5638E50766ACE26D6CA21286AE98CEA02DB037EC7570C3A3A93A7763196D1932` | yes, 21 valid + 1 false entry | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x7236` | `0x12A9D -> 0x12AD6` (primary)<br>`0x12DDD -> 0x12E07` (SMX) | yes, `0x1` |
+| 0803 | `6F4F44B4AB15043E5EF996CCFA5486D17B08193FCEC0F5E187986A1C0F753EEC` | yes, 21 valid + 1 false entry | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x7236` | `0x12A9D -> 0x12AD6` (primary)<br>`0x12DDD -> 0x12E07` (SMX) | yes, `0x1` |
+| 0902 | `A31A9A0702163669C1EB7F4683EBCE54C67BD5AA62C5B758CBE183F3A168FBAB` | yes, 21 valid + 1 false entry | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x7236` | `0x12A9D -> 0x12AD6` (primary)<br>`0x12DDD -> 0x12E07` (SMX) | yes, `0x1` |
+| 1001 | `18CCF312CA4E4A5CE7645A53E5F882331B7F10E3D262E8019E302EBCFDC3BB26` | yes, 21 valid + 1 false entry | `0x1557` | extended / `0x2A` / 7 / `0x0080` | present @ `0x7236` | `0x12A9D -> 0x12AD6` (primary)<br>`0x12DDD -> 0x12E07` (SMX) | yes, `0x1` |
+
+Columns are decoded-SLAB offsets.  The corresponding real-mode addresses are
+`4000:1D4F` / `4000:208F` for 0304–0403 and `4000:1D5F` / `4000:209F` for 0503–1001.
+The JSON also stores `segment_offset` and `rom_mapping_reference` (the byte in the
+compressed flash image, for verification only; it is not patchable code).
+
+**The token is the same in all ten versions: `0x1557`.**  It is `0x1557` in *both*
+writers (20 writer sites total), and it is also the setup question re-read by the
+setup-server cross-check.  Decoding it:
+
+```
+byte  = (0x1557 & 0xFFF) >> 3 = 0x557 >> 3 = 0xAA
+bit   = (0x1557 & 0xFFF) & 7  = 0x557 & 7  = 7
+width =  0x1557 >> 12         = 1
+mask  = ((1 << 1) - 1) << 7   = 0x80
+```
+
+Because `0xAA >= 0x80`, the storage is **extended CMOS index `0x2A`** (logical byte
+`0xAA` minus `0x80`), bit 7, mask `0x80`, through ports `0x72`/`0x73`.  This is the same
+field §14.5.G derived for 1101; the ten-version run reproduces it for every release.
+
+### 17.3 What is identical and what shifts
+
+* **Identical across all ten:** the setup token `0x1557`; the decoded field
+  (extended CMOS `0x2A`, bit 7, width 1, mask `0x80`); the two-writer shape (primary
+  POST gate + SMX variant); the unconditional `LOCK` (`or al,1` immediately before
+  `wrmsr`); and the exact language title and help text.
+* **Code layout shifts, the bit does not.**  The writers occupy three address families:
+  `0x12A7D/0x12AB6` and `0x12DBD/0x12DE7` (0304, 0305, 0403); `0x12A8D/0x12AC6` and
+  `0x12DCD/0x12DF7` (0503, 0602); `0x12A9D/0x12AD6` and `0x12DDD/0x12E07`
+  (0604, 0802, 0803, 0902, 1001).  The `RUN_CSEG` decoder shifts too (§17.4), but its
+  arithmetic is unchanged.
+* **Read-only 0x3A sites, per family:** SENTER read at `0x12490` (0304–0403),
+  `0x124A0` (0503, 0602) or `0x124B0` (0604–1001); setup-server cross-check at
+  `0x35B0F` (0304–0403), `0x35F0F`/`0x35F2F` (0503/0602), `0x35F9F` (0604) or
+  `0x35FCF` (0802–1001).
+* **1101, already analysed in §14, matches this table:** the script run on
+  `P5G41T-M-LX-ASUS-1101.ROM` returns the same token, the same
+  `0x12A9D/0x12AD6` + `0x12DDD/0x12E07` writers, and the same extended-CMOS field.
+  The ten rows above are the new evidence; 1101 is a consistency check, not an
+  eleventh row.
+
+**The caution in the assignment is not triggered: no two versions disagree on the token
+or the bank.**  A single hard-coded `0x2A`/bit-7 flip would serve all ten images *if* the
+board and version are matched reliably.  The table is still keyed by board + BIOS
+version because the guard has to reject a different board, and because a future BIOS
+revision can move the token even when the code shape looks familiar.  The script fails
+the run if the tokens or CMOS fields disagree.
+
+### 17.4 Cross-check evidence: the second token in every ROM
+
+The token formula is not accepted on a single example.  Every image also reads setup
+question **`0x8300`** through the same setup primitive, and immediately after the read
+executes `cmp al,bl` — a byte-wide comparison, not a bit test.  Decoding `0x8300`
+gives `byte 0x60`, `bit 0`, `width 8`, `mask 0x00FF`: a different width class from
+`0x1557`, and exactly the class the code treats byte-wise.
+
+The decoder itself is in `RUN_CSEG` in every image.  For 0304 it is:
+
+```
+F000:2885  81 E3 FF 0F   and  bx,0x0FFF      ; T & 0xFFF
+F000:288A  C1 EB 03      shr  bx,3           ; byte
+F000:28A8  C1 EA 0C      shr  dx,0x0C        ; width = T >> 12
+F000:28AB  0B D2         or   dx,dx
+F000:28AD  75 03         jne  +3
+F000:28AF  BA 10 00      mov  dx,0x10        ; width 0 means 16
+F000:28FC  BB 08 00      mov  bx,8
+F000:28FF  F7 F3         div  bx             ; byte and bit; mask follows
+```
+
+The same `and`/`shr`/`div` pattern occurs in every ROM, at the offsets below.  The
+field-width branch (`dx=0 -> 0x10`) is the one that matters for a non-1-bit token;
+`0x8300` with width 8 and a byte compare is the independent confirmation.
+
+| BIOS | `and bx,0FFFh` | `shr bx,3` | `shr dx,0Ch` | `mov bx,8; div bx` | `0x8300` site | `cmp al,bl` | `0x8300` decode | language help @ | bank wrapper | ext ports |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0304 | `F000:2885` | `F000:288A` | `F000:28A8` | `F000:28FC` | `0x140C4` | `0x140CC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7249` | `F000:A514`, `F000:A531` | `F000:6F58`, `F000:6F65` |
+| 0305 | `F000:2885` | `F000:288A` | `F000:28A8` | `F000:28FC` | `0x140C4` | `0x140CC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7249` | `F000:A514`, `F000:A531` | `F000:6F58`, `F000:6F65` |
+| 0403 | `F000:2875` | `F000:287A` | `F000:2898` | `F000:28EC` | `0x140C4` | `0x140CC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7249` | `F000:A514`, `F000:A531` | `F000:6F48`, `F000:6F55` |
+| 0503 | `F000:2645` | `F000:264A` | `F000:2668` | `F000:26BC` | `0x141A4` | `0x141AC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7251` | `F000:A514`, `F000:A531` | `F000:6D18`, `F000:6D25` |
+| 0602 | `F000:2645` | `F000:264A` | `F000:2668` | `F000:26BC` | `0x141A4` | `0x141AC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7253` | `F000:A514`, `F000:A531` | `F000:6D18`, `F000:6D25` |
+| 0604 | `F000:2515` | `F000:251A` | `F000:2538` | `F000:258C` | `0x141B4` | `0x141BC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7253` | `F000:A514`, `F000:A531` | `F000:6BE8`, `F000:6BF5` |
+| 0802 | `F000:2505` | `F000:250A` | `F000:2528` | `F000:257C` | `0x141B4` | `0x141BC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7253` | `F000:A504`, `F000:A521` | `F000:6BD8`, `F000:6BE5` |
+| 0803 | `F000:2505` | `F000:250A` | `F000:2528` | `F000:257C` | `0x141B4` | `0x141BC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7253` | `F000:A504`, `F000:A521` | `F000:6BD8`, `F000:6BE5` |
+| 0902 | `F000:2505` | `F000:250A` | `F000:2528` | `F000:257C` | `0x141B4` | `0x141BC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7253` | `F000:A504`, `F000:A521` | `F000:6BD8`, `F000:6BE5` |
+| 1001 | `F000:2505` | `F000:250A` | `F000:2528` | `F000:257C` | `0x141B4` | `0x141BC` | byte `0x60`, bit 0, w8, mask `0x00FF` | `0x7253` | `F000:A504`, `F000:A521` | `F000:6BD8`, `F000:6BE5` |
+
+**Bank evidence.**  For 0304 the read wrapper is:
+
+```
+F000:A512  8A C3         mov  al,bl
+F000:A514  3C 80         cmp  al,0x80
+F000:A516  73 05         jae  0xA51D
+F000:A518  E8 29 EC      call 0x9144        ; out 0x70 / in 0x71 (standard)
+F000:A51B  EB 07         jmp  0xA524
+F000:A51D  2C 80         sub  al,0x80       ; 0xAA -> 0x2A
+F000:A521  E8 34 CA      call 0x6F58        ; out 0x72 / in 0x73 (extended)
+```
+
+`F000:6F58` is literally `out 0x72,al` / `in al,0x73`; the write twin at `F000:6F65`
+is `out 0x72,al` / `out 0x73,al`.  The wrapper and primitive offsets for all versions
+are in the table; every image has the same `cmp al,0x80` / `sub al,0x80` pair.  So
+`0xAA` genuinely becomes extended index `0x2A`, not standard index `0xAA`.
+
+**LOCK evidence.**  In every writer, the instruction immediately before `wrmsr` is
+`or al,1`; the item-disabled `jz` branches land on that instruction, and `and al,0xF9`
+clears the two VMXON bits earlier.  The `wrmsr` is therefore reached with bit 0 set on
+both the enabled and disabled paths, and the disabled value is `0x00000001`.  There is
+one early-out at the top (`test al,1; jnz`): if POST already sees `LOCK`, it does not
+write at all.  That is not a different lock policy; it is the "someone else locked it
+first" path.  The complete per-writer evidence is in the JSON
+(`vtx.writers[].lock`).  No version differs.
+
+**The setup item is the MSR control, by the ROM's own code.**  The read-only
+`SETSVR_CSEG` site reads MSR `0x3A`, counts how many of bits 1/2 are set, compares that
+count to the current value of question `0x1557`, and reports "reset required" on a
+mismatch.  That is the ROM tying the question to this MSR, independent of the menu
+string.  The exact title and help text are present in every image:
+
+```
+"Intel(R) Virtualization Tech"
+"When enabled, a VMM can utilize the additional HW Caps. provided by
+ Intel(R) Virtualization Tech. Note: A full reset is requried to change
+ the setting."                                    (sic: "requried")
+```
+
+Offsets: title at `0x722C` (0304–0403), `0x7234` (0503), `0x7236` (0602–1001); help
+text starts at the offsets in the table.  The string is ASCII in the decoded
+Multilanguage part; there is no UTF-16 duplicate.
+
+### 17.5 What this proves, and what it does not
+
+**Proved by decode, for all ten images:**
+
+1. Each image is an AMIBIOS8/AMI95 part chain and decodes; 21 valid parts per image
+   (14 LH5 + 7 stored).  The 0802+ false entry at `0xB9308` is skipped, not decoded.
+2. The MSR-0x3A gate exists in every image with **two writers** (primary and SMX
+   variant) plus the SENTER read and the setup-server cross-check.
+3. Both writers load **token `0x1557`**; the token decodes to **extended CMOS index
+   `0x2A`, bit 7, width 1, mask `0x80`**; the `RUN_CSEG` decoder implements
+   `(T&0xFFF)>>3`, `(T&0xFFF)&7`, `T>>12` and the `0`-means-16 rule.
+4. `0x1557` is a different width class from `0x8300`; the same ROM consumes `0x8300`
+   byte-wise (`cmp al,bl`), so the width rule is checked on two tokens per image.
+5. Every writer puts `or al,1` immediately before `wrmsr` and every disabled branch
+   reaches it: a disabled item yields **`0x00000001`**, not an unlocked MSR.
+6. The exact title and help text are present in the decoded Multilanguage part of
+   every image.
+7. The token and the CMOS field are **identical in all ten versions**; no version
+   disagrees on token or bank.
+
+**Inferred, or not proved here:**
+
+* **The title is the question's title.**  The 1101 analysis (§14.5.G) established the
+  question-`0x1557` ↔ "Intel(R) Virtualization Tech" link from the setup code.  For
+  the other nine the ROM proves the gate reads `0x1557` and the setup server compares
+  the MSR to `0x1557`, and the exact title/help string is present, but a per-version
+  setup-record-to-string table was not recovered.  The association is strong
+  inference, not a separate proof per version.
+* **What this particular machine's CMOS contains.**  The analysis proves what the ROM
+  would read and write.  One `rdmsr(0x3A)` (and, before that, a read of extended CMOS
+  `0x2A`) on the real board settles the current state.
+* **That a CMOS edit survives POST.**  §14.7's open item — a possible high-bank
+  checksum over `0xAA` — is unchanged.  The ten images all read/write the byte the same
+  way, but none of them answers whether the BIOS discards it on the next boot.
+* **The `0x00000001` disabled value under arbitrary prior state.**  The writer masks
+  bits 1/2, may set/clear bit 3, and sets bit 0; it does not clear bits 4–31.  The
+  value `0x1` is what a reset-value MSR (`0x0`) becomes.  If another agent left other
+  bits set, the result differs.
+* **The 0802+ false entry is not a part.**  That is proved by its LH5 failure and its
+  `ExpSize`, but the exact provenance of the stray 20 bytes is still a tool artefact
+  (§16), not a BIOS feature.
+
+### 17.6 Artefacts
+
+* `tools/bios/derive_vtx_bit.py` — reproduces this whole table from a ROM directory:
+  `python tools/bios/derive_vtx_bit.py <dir> --json hw/bios/known-boards.json`.
+  It verifies SHA-256 before/after, refuses to call a run consistent if tokens or CMOS
+  fields disagree, and has no per-version table.
+* `hw/bios/known-boards.json` — the machine-readable table, schema
+  `sse42hv.bios.known-boards/1`, keyed by board + BIOS version.  The companion
+  `hw/bios/README.md` documents the schema, the offset spaces and the limitations.
+* This section — the human-readable table and the evidence.  The ROMs and decoded
+  modules are **not** committed; only hashes, offsets and the derived table are.
+
