@@ -1336,6 +1336,28 @@ carries both the `SSE42HV-BOOTMENU:` marker stream and the firmware console
 echo of the same screen rows (in a headless run the VGA snapshot hook can stay
 blank - that is a property of the display backend, not of the image).
 
+### The hypervisor-required gate arm
+
+Every arm above boots with a driver that installed.  `rig.yml`'s
+`bootmenu-gate` job is the negative case: `bootmenu-image` builds the same prod
+driver with `PcdSse42HvCpuGateFault=1` (TEST ONLY, never shipped), so the entry
+point returns `EFI_UNSUPPORTED` after publishing its refusal record; the
+release-candidate menu is assembled with that driver and with the probe payload
+at `\shellx64.efi`, so there is a real entry the gate must refuse.  The arms:
+
+| arm | input | assertion |
+|---|---|---|
+| `gate-timeout` | gate-fail driver, shipped menu, at least one entry | the countdown expires and the gate logs `GATE: timeout entry 1 - HYPERVISOR REFUSED: CPU gate` and `the timer will not boot a guest natively`; `timeout - booting entry` and `SSE42HV-PROBE-PAYLOAD: started` are forbidden |
+| `gate-enter` | same image, injected Enter after the timeout | Enter is refused (`GATE: refused entry 1 - HYPERVISOR REFUSED: CPU gate`) and the payload is never started |
+| `gate-override` | same image, injected `o` then `y` | the deliberate override is armed, states the cost (`WITHOUT SSE4.2/POPCNT/XSAVE emulation`) and only then boots the payload natively; the timeout-boot marker is forbidden |
+| `gate-diag` | gate-fail driver + `-DSSE42HV_BOOTMENU_DIAG_AUTOTEST=1` menu | the `D` page carries `REFUSED by the driver: CPU gate`, `VERDICT: hypervisor NOT ACTIVE`, `CPUID.1:ECX=0x...` and `MSR 3Ah=0x...`; `diag line too long` and `Halted` are forbidden |
+
+The first two arms are the regression guard for the board's first boot: a
+driver that fails must never leave a timer or an Enter able to start a guest.
+The third proves the escape hatch is deliberate and honestly labelled, not an
+accidental fallback.  The fourth proves the driver's own refusal record reaches
+the screen.
+
 **Run 47810115178: the USB arm never reached the image (2026-12-07).**
 `gate` âœ“, `image` âœ“, `probe` âœ— (`PROBE (USB, gate)`, exit code 1), `publish`
 skipped; the second run of the same commit (`47813117051`) failed the same

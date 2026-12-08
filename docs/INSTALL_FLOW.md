@@ -277,8 +277,11 @@ first, then the CPU brand, `CPUID.1:ECX/EDX`, `IA32_FEATURE_CONTROL` raw and
 decoded, and page 2 with the `EFI_BLOCK_IO` versus `SimpleFileSystem` handle
 counts and the FAT32 scan the fallback performed.  Nothing on that path writes:
 `rdmsr` 0x3A, CPUID, protocol enumeration and block reads only.  If the
-hypervisor is not active the countdown will not start a guest; an explicit
-`Enter` is warned about and remembered in the log.
+hypervisor is not active the countdown will not start a guest and `Enter`
+refuses too: the only way past the gate is the deliberate `O` then `Y`
+override, which says on screen and in the log that the guest boots natively,
+without SSE4.2/POPCNT/XSAVE emulation, and the armed state is never persisted
+and is cancelled by any other key.
 
 The **install screen** has its own keys, and they are not the menu's:
 `[Up/Down]` select a disk, `[V]` verify only, `[I]` install/repair, `[U]`

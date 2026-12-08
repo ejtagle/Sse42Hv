@@ -11,12 +11,14 @@
        the CPU gate, VMXON, the MADT work and the S3 policy pass, and returns
        an error if any of that fails.  When that happens the menu STAYS UP and
        the read-only diagnostics explain it: the status block names the cause
-       (the CPUID VT-x bit, IA32_FEATURE_CONTROL read with rdmsr, and the
-       driver's own returned status) and `D` opens the detail screen.  The
-       countdown will not boot a guest under a hypervisor that is not there;
-       an explicit Enter is warned about.  (v60, first real-hardware boot: the
-       old code halted with `DRIVER FAILED`, which is the opposite of
-       diagnosable.)
+       (the driver's own refusal record when it published one, the CPUID VT-x
+       bit, IA32_FEATURE_CONTROL read with rdmsr, and the driver's own returned
+       status) and `D` opens the detail screen.  The countdown will NEVER boot a
+       guest under a hypervisor that is not there, and Enter refuses too; the
+       only way past the gate is the deliberate `O` then `Y` override, which
+       says on screen and in the log that the guest runs natively, without
+       SSE4.2/POPCNT/XSAVE emulation.  (v60, first real-hardware boot: the old
+       code halted with `DRIVER FAILED`, which is the opposite of diagnosable.)
     3. It enumerates bootable EFI media on every
        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL volume, paints the menu, and lets the
        user choose (or boot the first entry after a timeout).  An empty list
@@ -449,6 +451,14 @@ STATIC UINT8              mDiagSector[4096];
 STATIC CHAR8              mDiagLines[MENU_DIAG_LINE_MAX][MENU_COLS + 1];
 STATIC UINT8              mDiagLineStyle[MENU_DIAG_LINE_MAX];
 STATIC UINTN              mDiagLineCount;
+
+//
+// The hypervisor-required gate (v60): a guest is never started while the
+// driver has not installed its protocol.  `O` then `Y` is the deliberate
+// override; it is per-menu-session state, never persisted, and it is cleared
+// by any other key, by a rescan and by the timeout path.
+//
+STATIC BOOLEAN            mGateOverrideArmed;
 
 //
 // Persistent configuration (C on the menu).  Loaded from the volume this
@@ -3991,8 +4001,8 @@ StartHypervisor (
           sizeof (mDiagDriver.Reason),
           "%a",
           (Status == EFI_UNSUPPORTED)
-          ? "the driver's CPU gate refused before VMXON (its serial log names the gate line)"
-          : "the driver's entry point returned this status (its serial log names the reason)"
+          ? "the CPU gate refused before VMXON (its serial log names it)"
+          : "the entry point returned this status (its serial log names the reason)"
           );
         break;
       }
@@ -4306,6 +4316,15 @@ FormatGfxMenu (
 
   if (mEntryCount == 0) {
     AsciiSPrint (mGfxStatus, sizeof (mGfxStatus), "%a", DiagEmptyStatus ());
+  } else if (!HypervisorActive ()) {
+    if (mGateOverrideArmed) {
+      AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                   "OVERRIDE ARMED: [Y] boots entry %d natively - no SSE4.2/POPCNT/XSAVE",
+                   (UINT32)(mSelected + 1));
+    } else {
+      AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                   "HYPERVISOR REFUSED - [O] to override, [D] for the facts");
+    }
   } else if ((mBypassCount != 0) && (AutoBootEntry () == MENU_MAX_ENTRIES)) {
     AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
                  "Every entry is bypassed - press Enter to boot one anyway");
@@ -5260,6 +5279,28 @@ PaintStatusRow (
 
   if (mEntryCount == 0) {
     PaintCenteredRow (ROW_STATUS, DiagEmptyStatus (), MENU_TEXT_ATTR);
+  } else if (!HypervisorActive ()) {
+    //
+    // The boot policy, not the diagnosis: the refusal band above already names
+    // the driver's reason and [D] has the facts.  This row is the one that says
+    // what Enter will NOT do and what the deliberate override is.
+    //
+    if (mGateOverrideArmed) {
+      CHAR8  Buffer[MENU_COLS + 1];
+
+      AsciiSPrint (
+        Buffer, sizeof (Buffer),
+        "OVERRIDE ARMED: [Y] boots entry %d natively - no SSE4.2/POPCNT/XSAVE",
+        (UINT32)(mSelected + 1)
+        );
+      PaintCenteredRow (ROW_STATUS, Buffer, MENU_ALERT_ATTR);
+    } else {
+      PaintCenteredRow (
+        ROW_STATUS,
+        "HYPERVISOR REFUSED - [O] to override, [D] for the facts",
+        MENU_ALERT_ATTR
+        );
+    }
   } else if ((mBypassCount != 0) && (AutoBootEntry () == MENU_MAX_ENTRIES)) {
     PaintCenteredRow (
       ROW_STATUS,
@@ -8565,6 +8606,62 @@ BootSelected (
 }
 
 /**
+  The cause the gate quotes: the driver's own StageName when it published a
+  refusal record, the CPU/MSR sentence otherwise.  The record is the deliverable
+  on a board with no serial port, so it wins over every generic form.
+**/
+STATIC
+CONST CHAR8 *
+GateRefusalCause (
+  VOID
+  )
+{
+  if (mDiagRefusalSeen && (mDiagRefusal != NULL) &&
+      (mDiagRefusal->StageName[0] != '\0'))
+  {
+    return mDiagRefusal->StageName;
+  }
+
+  if (mDiagCauseText[0] != '\0') {
+    return mDiagCauseText;
+  }
+
+  return "the hypervisor did not install";
+}
+
+/**
+  Log one gate refusal with the action that replaces it.  Deliberately one
+  line for the cause and one for the driver's sentence: the DEBUG transport is
+  bounded, and truncating the reason would defeat the point of the record.
+**/
+STATIC
+VOID
+GateLogRefusal (
+  IN CONST CHAR8  *What,
+  IN UINTN        EntryIndex
+  )
+{
+  LogLine (
+    "SSE42HV-BOOTMENU: GATE: %a entry %d - HYPERVISOR REFUSED: %a",
+    What,
+    (UINT32)(EntryIndex + 1),
+    GateRefusalCause ()
+    );
+
+  if (mDiagRefusalSeen && (mDiagRefusal != NULL)) {
+    LogLine (
+      "SSE42HV-BOOTMENU: GATE: the driver's reason: %a",
+      mDiagRefusal->Detail
+      );
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: GATE: a guest is only started after a deliberate "
+    "override - press [O] to arm it, then [Y] to confirm"
+    );
+}
+
+/**
   The menu loop.  Returns only after the firmware's console is gone; normally a
   loader takes the machine over.  An empty media list, an expired countdown and
   a hypervisor that refused all leave the loop RUNNING: v60 removed the last
@@ -8646,16 +8743,20 @@ RunMenu (
       }
 
       //
-      // A guest must never be started silently under a hypervisor that is not
-      // there: the countdown stops and the menu waits for an explicit choice.
+      // The timed auto-boot is behind the gate too.  It stops, names the
+      // cause, and hands control back to the key loop: the timer can never
+      // start a guest under a hypervisor that is not there.  Only [O] then [Y]
+      // replaces the refusal, and that is a person's decision, not a timeout.
       //
       if (!HypervisorActive ()) {
+        GateLogRefusal ("timeout", mSelected);
         LogLine (
-          "SSE42HV-BOOTMENU: timeout - the hypervisor is NOT active; the timer will "
-          "not boot a guest natively (press Enter to choose one explicitly)"
+          "SSE42HV-BOOTMENU: GATE: the timer will not boot a guest natively; "
+          "the menu stays up (R rescans, D shows the facts, O then Y overrides)"
           );
-        mCountdown = 0;
-        Repaint    = TRUE;
+        mGateOverrideArmed = FALSE;
+        mCountdown         = 0;
+        Repaint            = TRUE;
         continue;
       }
 
@@ -8698,6 +8799,20 @@ RunMenu (
     }
 
     mCountdown = mConfigTimeout;
+
+    //
+    // An armed override never survives another command: moving the selection,
+    // opening a screen or a rescan all cancel it, so the only way to boot
+    // natively is O followed immediately by Y.
+    //
+    if (mGateOverrideArmed &&
+        (Key.UnicodeChar != L'y') && (Key.UnicodeChar != L'Y') &&
+        (Key.UnicodeChar != L'o') && (Key.UnicodeChar != L'O'))
+    {
+      mGateOverrideArmed = FALSE;
+      LogLine ("SSE42HV-BOOTMENU: GATE: override cancelled by another key");
+      Repaint = TRUE;
+    }
 
     if ((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_PAGE_UP) ||
         ((Key.UnicodeChar == L'+') && (Key.ScanCode == 0)))
@@ -8772,32 +8887,90 @@ RunMenu (
       continue;
     }
 
+    //
+    // [O] arms the only way past the gate.  It is a separate key from Enter on
+    // purpose: Enter is the ordinary boot key and must not be able to start a
+    // natively booted guest by itself.
+    //
+    if ((Key.UnicodeChar == L'o') || (Key.UnicodeChar == L'O')) {
+      if (HypervisorActive ()) {
+        LogLine ("SSE42HV-BOOTMENU: GATE: override ignored - the hypervisor is active");
+        continue;
+      }
+
+      if (mEntryCount == 0) {
+        LogLine ("SSE42HV-BOOTMENU: GATE: override ignored - there is no entry to boot");
+        continue;
+      }
+
+      mGateOverrideArmed = TRUE;
+      mCountdown         = 0;
+      LogLine (
+        "SSE42HV-BOOTMENU: GATE OVERRIDE ARMED: entry %d - HYPERVISOR REFUSED: %a; "
+        "[Y] boots it NATIVELY, without SSE4.2/POPCNT/XSAVE emulation and without "
+        "the hypervisor; any other key cancels",
+        (UINT32)(mSelected + 1),
+        GateRefusalCause ()
+        );
+      Repaint = TRUE;
+      continue;
+    }
+
+    //
+    // [Y] confirms the armed override.  This is the deliberate step the gate
+    // requires; it states the cost in the log before the loader is started, so
+    // a later failure cannot be blamed on the hypervisor.
+    //
+    if ((Key.UnicodeChar == L'y') || (Key.UnicodeChar == L'Y')) {
+      if (!mGateOverrideArmed) {
+        LogLine ("SSE42HV-BOOTMENU: GATE: [Y] ignored - no override is armed");
+        continue;
+      }
+
+      if (HypervisorActive () || (mEntryCount == 0)) {
+        mGateOverrideArmed = FALSE;
+        LogLine ("SSE42HV-BOOTMENU: GATE: [Y] ignored - the hypervisor is active or no entry exists");
+        continue;
+      }
+
+      mGateOverrideArmed = FALSE;
+      mCountdown         = 0;
+      LogLine (
+        "SSE42HV-BOOTMENU: GATE OVERRIDE: booting entry %d NATIVELY - the guest "
+        "runs WITHOUT the hypervisor and WITHOUT SSE4.2/POPCNT/XSAVE emulation; "
+        "this boot is not virtualized",
+        (UINT32)(mSelected + 1)
+        );
+      BootSelected (&mEntries[mSelected]);
+      EnumerateEntries ();
+      ScanForBypass ();
+      mCountdown = 0;
+      Repaint    = TRUE;
+      continue;
+    }
+
     if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN) {
       if (mEntryCount == 0) {
         LogLine ("SSE42HV-BOOTMENU: Enter with no entries - ignored");
         continue;
       }
 
+      //
+      // A hard refusal: Enter is the ordinary boot key, and it must never start
+      // a guest while the hypervisor is not active.  The status row says the
+      // same thing and [D] carries the reason; [O] then [Y] is the override.
+      //
+      if (!HypervisorActive ()) {
+        GateLogRefusal ("refused", mSelected);
+        mGateOverrideArmed = FALSE;
+        mCountdown         = 0;
+        Repaint            = TRUE;
+        continue;
+      }
+
       if (mEntryBypassed[mSelected]) {
         LogLine (
           "SSE42HV-BOOTMENU: user chose entry %d despite HYPERVISOR BYPASSED - booting it",
-          (UINT32)(mSelected + 1)
-          );
-      }
-
-      if (!HypervisorActive ()) {
-        //
-        // Explicit choice, explicit warning: the menu stays usable (the
-        // operator may want the installer, or a native boot to fix the
-        // firmware), but nothing about this boot claims to be virtualized.
-        //
-        LogLine (
-          "SSE42HV-BOOTMENU: user chose entry %d while the hypervisor is NOT active - "
-          "booting it natively (no SSE4.2/POPCNT/XSAVE emulation)",
-          (UINT32)(mSelected + 1)
-          );
-        SetMessage (
-          "No hypervisor: booting entry %d natively",
           (UINT32)(mSelected + 1)
           );
       }
@@ -8922,7 +9095,8 @@ UefiMain (
   //    the menu stays up so the read-only diagnosis can say WHY, and so the
   //    operator can still rescan, install/repair, read the support page and
   //    open the detail screen.  The timer will not boot a guest under a
-  //    hypervisor that is not there; an explicit Enter is warned about.
+  //    hypervisor that is not there, and Enter refuses; a guest is only started
+  //    after the deliberate [O] then [Y] override, which costs the emulation.
   //
   PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - loading the hypervisor first");
   Status = StartHypervisor ();

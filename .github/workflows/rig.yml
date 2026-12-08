@@ -1585,6 +1585,24 @@ jobs:
             -RepoRoot (Resolve-Path .).Path `
             -OutDir out/release-efi -Profiles prod
 
+      # ------------------------------------------------------------------
+      # TEST ONLY: the same prod profile with PcdSse42HvCpuGateFault=1, which
+      # forces the CPU-gate refusal.  The driver returns EFI_UNSUPPORTED after
+      # publishing its refusal record, exactly as it does on a CPU it cannot
+      # virtualize, so the boot manager really meets a failed driver.  This is
+      # the run configuration the hypervisor-required-gate arm needs; it is
+      # never a shipped image.
+      # ------------------------------------------------------------------
+      - name: Build the CPU-gate-fault driver (TEST ONLY, inactive-hypervisor arm)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/gate-fail-efi -Profiles prod `
+            -OutputDirName Sse42HvGateFail -CpuGateFault 1
+
       - name: Build the boot manager
         shell: pwsh
         run: |
@@ -1648,8 +1666,8 @@ jobs:
         run: |
           $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
           ./.github/scripts/assert-isa.ps1 `
-            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi" `
-            -MapRoot "out/release-efi","out/bootusb" `
+            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi","out/gate-fail-efi/Sse42HvDxe_prod.efi" `
+            -MapRoot "out/release-efi","out/bootusb","out/gate-fail-efi" `
             -GuestProbes
 
       - name: Assemble and verify the release-candidate image
@@ -1675,6 +1693,29 @@ jobs:
             --json out/bootusb_diag_layout.json
           python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB_diag.img `
             --layout out/bootusb_diag_layout.json
+          #
+          # TEST-ONLY images for the hypervisor-required-gate arm: the same
+          # shipping boot manager, but the driver built with
+          # PcdSse42HvCpuGateFault=1, so its entry point really returns an error
+          # and publishes its refusal record.  The probe payload at
+          # \shellx64.efi is an entry the gate must refuse to boot (and the
+          # deliberate [O] then [Y] override must be able to boot).
+          #
+          python hw/release/mk_bootusb.py `
+            --driver out/gate-fail-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootusb/Sse42HvBootMenu.efi `
+            --extra "\shellx64.efi=out/bootusb/Sse42HvProbePayload.efi" `
+            --out out/Sse42Hv_BootUSB_gatefail.img `
+            --json out/bootusb_gatefail_layout.json
+          python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB_gatefail.img `
+            --layout out/bootusb_gatefail_layout.json --expect-extra shellx64.efi
+          python hw/release/mk_bootusb.py `
+            --driver out/gate-fail-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootmenu-diag-autotest/Sse42HvBootMenu.efi `
+            --out out/Sse42Hv_BootUSB_gatefail_diag.img `
+            --json out/bootusb_gatefail_diag_layout.json
+          python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB_gatefail_diag.img `
+            --layout out/bootusb_gatefail_diag_layout.json
           $hash = (Get-FileHash out/Sse42Hv_BootUSB.img -Algorithm SHA256).Hash.ToLower()
           "$hash  Sse42Hv_BootUSB.img" | Set-Content out/Sse42Hv_BootUSB.img.sha256 -Encoding ASCII
           Write-Output "boot-menu image: $((Get-Item out/Sse42Hv_BootUSB.img).Length) bytes sha256=$hash"
@@ -1693,10 +1734,15 @@ jobs:
             out/Sse42Hv_BootUSB.img
             out/Sse42Hv_BootUSB.img.sha256
             out/Sse42Hv_BootUSB_diag.img
+            out/Sse42Hv_BootUSB_gatefail.img
+            out/Sse42Hv_BootUSB_gatefail_diag.img
+            out/bootusb_gatefail_layout.json
+            out/bootusb_gatefail_diag_layout.json
             out/bootusb_diag_layout.json
             out/bootusb_layout.json
             out/bootusb_verify.json
             out/release-efi/
+            out/gate-fail-efi/
             out/bootusb/
             out/gpt-autotest1/
             out/gpt-autotest2/
@@ -1996,6 +2042,157 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bootmenu-pcivga-output
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # HYPERVISOR-REQUIRED GATE (v60).  Every other boot-menu arm proves the menu
+  # works when the driver installs.  This one proves the opposite: the driver
+  # really fails (PcdSse42HvCpuGateFault=1 makes its entry point return
+  # EFI_UNSUPPORTED after publishing its refusal record), the menu stays up and
+  # names the reason, and NO entry boots - not the timed auto-boot, not Enter.
+  # The only way past it is the deliberate [O] then [Y] override, which is the
+  # arm that proves the escape hatch exists and states its cost.
+  #
+  # This is the arm that would have caught the board's first boot: the old code
+  # halted on a failed driver and the countdown could still boot a guest.
+  # ---------------------------------------------------------------------------
+  bootmenu-gate:
+    name: hypervisor-required gate - failed driver must not boot
+    needs: [bochs, bootmenu-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs (with the pinned SeaBIOS)
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the release-candidate and gate images
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: rig/bootusb
+
+      - name: Prepare the emulator
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          rm -f rig/bootusb/*.img.lock
+
+      # Arm 1: the timed auto-boot.  The countdown expires, the gate names the
+      # driver's own cause, and nothing starts.  The stop marker is the line
+      # printed exactly where the timer used to call BootSelected(); the two
+      # forbids are the proof that the payload was never started.
+      - name: Arm 1 - the timeout refuses instead of booting
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/bootusb/Sse42Hv_BootUSB_gatefail.img --mode ata \
+            --seconds 240 --boot-deadline 180 --out-dir rig --tag gate-timeout \
+            --stop-marker 'GATE: the timer will not boot a guest natively' \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'SSE42HV-BOOTMENU: entries=[1-9][0-9]*' \
+            --require 'GATE: timeout entry 1 - HYPERVISOR REFUSED: CPU gate' \
+            --require 'GATE: the driver.s reason: .*' \
+            --require 'GATE: the timer will not boot a guest natively' \
+            --forbid 'GATE OVERRIDE' \
+            --forbid 'timeout - booting entry' \
+            --forbid 'SSE42HV-PROBE-PAYLOAD: started' \
+            --forbid 'Halted'
+
+      # Arm 2: Enter, the ordinary boot key, is refused.  The injected Enter
+      # must produce the refusal marker and not the payload.
+      - name: Arm 2 - Enter is refused while the hypervisor is not active
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/bootusb/Sse42Hv_BootUSB_gatefail.img \
+            --pci "pci: enabled=1, chipset=i440fx" \
+            --seconds 240 --boot-deadline 9999 --out-dir rig --tag gate-enter \
+            --keys '\n' --keys-after 'GATE: the timer will not boot a guest natively' \
+            --keys-delay 1.5 --keys-interval 0.7 \
+            --stop-marker 'GATE: refused entry 1' \
+            --require 'GATE: refused entry 1 - HYPERVISOR REFUSED: CPU gate' \
+            --forbid 'SSE42HV-PROBE-PAYLOAD: started' \
+            --forbid 'Halted'
+
+      # Arm 3: the deliberate override.  Two distinct keys, [O] then [Y]; the
+      # log states the cost before the loader starts, and the payload boots
+      # natively - which is exactly what the gate is allowing, not accidentally
+      # doing.
+      - name: Arm 3 - [O] then [Y] boots natively and states the cost
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/bootusb/Sse42Hv_BootUSB_gatefail.img \
+            --pci "pci: enabled=1, chipset=i440fx" \
+            --seconds 300 --boot-deadline 9999 --out-dir rig --tag gate-override \
+            --keys 'oy' --keys-after 'GATE: the timer will not boot a guest natively' \
+            --keys-delay 1.5 --keys-interval 0.7 \
+            --stop-marker 'SSE42HV-PROBE-PAYLOAD: started' \
+            --require 'GATE OVERRIDE ARMED: entry 1' \
+            --require 'GATE OVERRIDE: booting entry 1 NATIVELY' \
+            --require 'WITHOUT SSE4.2/POPCNT/XSAVE emulation' \
+            --require 'SSE42HV-PROBE-PAYLOAD: started' \
+            --forbid 'timeout - booting entry' \
+            --forbid 'Halted'
+
+      # Arm 4: [D] carries the driver's own refusal and the CPU/MSR facts.
+      # The test-only build opens the page with no keyboard and logs every line
+      # it shows, so this asserts the screen content, not a photograph.
+      - name: Arm 4 - [D] shows the driver's refusal and the raw facts
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/bootusb/Sse42Hv_BootUSB_gatefail_diag.img --mode ata \
+            --seconds 300 --boot-deadline 180 --out-dir rig --tag gate-diag \
+            --stop-marker 'diag-autotest PASS' \
+            --require 'REFUSED by the driver: CPU gate' \
+            --require 'VERDICT: hypervisor NOT ACTIVE' \
+            --require 'CPUID.1:ECX=0x' \
+            --require 'MSR 3Ah=0x' \
+            --require 'driver: .* stage=' \
+            --require 'diag-autotest PASS' \
+            --forbid 'diag line too long' \
+            --forbid 'Halted'
+
+      - name: Publish the gate evidence as annotations
+        if: always()
+        shell: bash
+        run: |
+          for tag in gate-timeout gate-enter gate-override gate-diag; do
+            if [ -f "rig/RESULT_${tag}.json" ]; then
+              echo "::notice title=GATE ${tag}::$(tr -d '\n' < "rig/RESULT_${tag}.json" | cut -c1-1900)"
+            fi
+            if [ -f "rig/com1_${tag}.out" ]; then
+              echo "::notice title=GATE ${tag} COM1::$(grep -aE 'GATE|HYPERVISOR|REFUSED|diag-autotest' "rig/com1_${tag}.out" | tail -8 | tr '\n' ' ' | cut -c1-1900)"
+            fi
+          done
+
+      - name: Upload the gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootmenu-gate-output
           path: rig/
           if-no-files-found: warn
           retention-days: 14

@@ -27,7 +27,14 @@ param(
     # the shipping one, and passes "-Profiles prod" so it does not spend the
     # gate's time again; the default keeps build.yml's behaviour unchanged.
     #
-    [string[]]$Profiles = @("prod", "lin", "diag", "x2", "s3test")
+    [string[]]$Profiles = @("prod", "lin", "diag", "x2", "s3test"),
+    #
+    # TEST ONLY (the inactive-hypervisor arm): force a CPU-gate refusal
+    # (PcdSse42HvCpuGateFault = 1..4) so the boot manager meets a driver whose
+    # entry point returns EFI_UNSUPPORTED and publishes a refusal record.  The
+    # five shipped profiles, and the release build, always pass the default 0.
+    #
+    [ValidateRange(0, 4)][int]$CpuGateFault = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -175,7 +182,7 @@ function Get-ProfileDsc {
     $txt = [regex]::Replace($txt, "(PcdSse42HvHideSse41\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvTestTriggerS3\|)(TRUE|FALSE)", '${1}FALSE')
     $txt = [regex]::Replace($txt, "(PcdSse42HvKvmCompat\|)(TRUE|FALSE)", '${1}FALSE')
-    $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)(0|1)", '${1}0')
+    $txt = [regex]::Replace($txt, "(PcdSse42HvCpuGateFault\|)\d+", ('${1}' + $CpuGateFault))
     $txt = [regex]::Replace($txt, "(PcdSse42HvForceX2ApicPlatform\|)(TRUE|FALSE)", ('${1}' + (& $bool $x2)))
     $txt = [regex]::Replace($txt, "(PcdSse42HvS3TestArm\|)(TRUE|FALSE)", ('${1}' + (& $bool $s3)))
     $txt = [regex]::Replace($txt, "(PcdSse42HvS3Enable\|)(TRUE|FALSE)", ('${1}' + (& $bool $s3)))
