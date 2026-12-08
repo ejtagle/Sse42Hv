@@ -1595,6 +1595,18 @@ swap-reverse: verdict=deep-rescan remounts=1 refused=0
   volume 0 label=SSE42HV hd0p1 bytes=268932096     (no entry)
 ```
 
+The hosted `rig` run for this change, **47987774896** (job `GPT/ESP install`
+**147213263942**, commit `914ea23`), is green with both arms: `swap-forward`
+**80.6 s** (`stop=booted-entry`) and `swap-reverse` **79.7 s**, and its public
+annotations read
+
+```
+verdict=deep-rescan mechanism=connect-all+remount remounts=1 refused=0
+volumes_before=1 volumes_after=1 entries_before=0 entries_after=1 changed=True booted=True
+verdict=deep-rescan mechanism=connect-all+remount remounts=1 refused=0
+volumes_before=1 volumes_after=1 entries_before=1 entries_after=0 changed=True booted=False
+```
+
 The **old expectation is now a failing test**: re-running the forward pair with
 `--expect label-only` exits 1 with
 
