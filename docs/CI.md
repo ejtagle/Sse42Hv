@@ -2,7 +2,7 @@
 
 This repository is a hypervisor for a **specific real CPU** (45/65 nm Core 2)
 whose only verified execution environment is **Bochs 3.1 with
-`cpu: model=core2_penryn_t9600`**.  Every result in `README.md` §8 was measured
+`cpu: model=core2_penryn_t9600`**.  Every result in `README.md` Â§8 was measured
 there; the target board has never been recorded running the driver to a booted
 OS.  CI cannot change that, and it is not meant to.  This page is the contract
 for reading a green check.
@@ -105,19 +105,28 @@ all three controller directives and requires its own
 `USB support: UHCI OHCI EHCI` line.  The cache key was bumped to `v5`, so the
 first run rebuilt the emulator instead of restoring the USB-less binary.
 
-Run **RUN-ID-TBD** (commit `<sha>`): the USB arm of `bootmenu-gpt` ran
+Run **47966385377** (commit `64a4613`): the USB arm of `bootmenu-gpt` ran
 **without `--allow-skip`** and **PASS**ed - `SSE42HV-BOOTMENU: begin` and
-`driver ACTIVE - KAT passed` on COM1 from the image attached as an OHCI USB
-mass-storage device, with both ATA channels disabled
-(`RESULT_phase0-usb.json`).  The ATA arm passed in the same job.  The cold
-Bochs build (configure+make) took **TIME-TBD** versus **95.7 s** in the last
-cold build without USB (run 47855926523); the three USB models add
-**DELTA-TBD**.
+`driver ACTIVE - KAT passed` on COM1 (41,104 bytes) from the image attached as
+an OHCI USB mass-storage device, with both ATA channels disabled
+(`RESULT_phase0-usb.json`, stick sha256
+`3b7f5ebc04a9ad7b4f78cd32e36e78cddcb656bf08dec526cc473f5257580aad`).  The ATA
+arm passed in the same job (25.6 s, 42,158 bytes) and the USB arm took 32.3 s;
+the whole `bootmenu-gpt` job was 3 min 45 s.  The cold Bochs build
+(configure+make) took **39 s** on the runner (41 s in the preceding run, same
+source); the five USB controller objects compile in **4.4 s** of the build
+(first `usb_uhci.cc` at 01:50:28.9, `ar libusb.a` at 01:50:33.4 in run
+47965856322).
 
 If the model were missing the arm would no longer skip: `probe_gptboot.py`
 looks for the emulator's measured rejection of the `usb_ohci` directive and
 fails with that line, the exit code and the USB/log excerpts it saw; a silent
 early exit is also a failure, not a skip.
+
+The same commit's other gates are green: `verify` run **47966385257** and
+`build` run **47966385452**; the overall `rig` run **47966385377** is green,
+with only the known EXPERIMENTAL Linux guest arms failing (they are
+`continue-on-error`).
 
 ### TSC calibration in the rig
 
@@ -239,11 +248,11 @@ loader's `ExitBootServices`?**
 > **Every cell in this matrix is emulated hardware.**  No runner has a board
 > attached.  A green cell proves the behaviour in Bochs 3.1 with
 > `cpu: model=core2_penryn_t9600`; it proves nothing about the target board, a
-> real BIOS, or S3 on silicon.  `README.md` §8 remains authoritative.
+> real BIOS, or S3 on silicon.  `README.md` Â§8 remains authoritative.
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
-| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
+| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` Â§8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
 | **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step failed on a workflow splatting bug, not on a marker: the committed assertion script passes on the run's own captures (`assert-bootmenu.ps1 -Mode winpe`), and the fix is in this tree.
 
@@ -327,7 +336,7 @@ remains the COM1/COM2 text.
    files; the five patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
-   result must touch exactly the ten files `hw/bochs/README.md` §2 documents.
+   result must touch exactly the ten files `hw/bochs/README.md` Â§2 documents.
 2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the seven patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,
@@ -343,7 +352,7 @@ remains the COM1/COM2 text.
 5. **SPDX / licence.** `LICENSE`, `LICENSE-Sse42HvDxe` and `NOTICE` must
    exist; every C / assembly / header file in the driver must carry an
    `SPDX-License-Identifier`.  The two generated Bochs-derived KAT headers are
-   accepted **only** while `NOTICE` §5 still records them as an open item.
+   accepted **only** while `NOTICE` Â§5 still records them as an open item.
 6. **ASM ABI.** `tools/asm_abi_check.py` reports, per `.S`, which x86-64
    calling convention it is written for and which ABI argument registers it
    uses, and fails on a wrong-ABI register (the audit L-7 shape).  It is
@@ -449,7 +458,7 @@ machine image:
   the modules and runs GenFds + PostBuild.
 
 The job then **fails unless the rebuilt `DUETEFIMAINFV.Fv` is byte-identical**
-to the committed blob (`E64FBF2E…`).  That is the property the release needs:
+to the committed blob (`E64FBF2Eâ€¦`).  That is the property the release needs:
 the shipped loader `Efildr20` is a PostBuild wrapper around that volume, and
 the wrapper is not byte-stable because PostBuild LZMA-compresses the standalone
 `DxeCore.efi`/`DxeIpl.efi`, whose PE headers carry build-time state.  The job
@@ -746,7 +755,7 @@ What the run actually shows:
    publishes its last five lines, which is the panic screen's `GDTR/IDTR`
    tail).  A Linux x86-64 vmlinux is linked with `ENTRY(phys_startup_64)` and
    `phys_startup_64 = ABSOLUTE(startup_64 - __START_KERNEL_map)`, so its ELF
-   `e_entry` is **physical** — `0x10000000` for
+   `e_entry` is **physical** â€” `0x10000000` for
    `CONFIG_PHYSICAL_START=0x10000000`, exactly what the loader printed.
    `BootVmlinux()` then subtracted the kernel-map base from it, so the jump
    went to `0x90000000`: outside the guest's 1 GiB of RAM and covered by no
@@ -934,7 +943,7 @@ echo of the same screen rows (in a headless run the VGA snapshot hook can stay
 blank - that is a property of the display backend, not of the image).
 
 **Run 47810115178: the USB arm never reached the image (2026-12-07).**
-`gate` ✓, `image` ✓, `probe` ✗ (`PROBE (USB, gate)`, exit code 1), `publish`
+`gate` âœ“, `image` âœ“, `probe` âœ— (`PROBE (USB, gate)`, exit code 1), `publish`
 skipped; the second run of the same commit (`47813117051`) failed the same
 way.  The probe job ran 11:46:18-11:51:39: checkout, the `apt` install, the
 cached Bochs restore and the 25 s OHCI smoke test account for roughly a
@@ -1003,7 +1012,7 @@ from any keystore and no secret is stored.
 
 ## The KAT total: why it is measured, not hard-coded
 
-`README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
+`README.md` Â§8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
 `fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
 topology for 1/2/4 vCPUs and the TSC-calibration KAT) and the per-encoding
 POPCNT table, so `EmulatorKAT.c` contains 174 `Kat*()` definitions, 169 of
@@ -1278,7 +1287,7 @@ the day a Windows-guest question comes up.
 
 Same rule as everywhere else in this file: a green `winpe` run is an
 **emulated** result.  It does not say the target board boots Windows, that the
-driver is correct on silicon, or that S3 works.  `README.md` §8 remains the
+driver is correct on silicon, or that S3 works.  `README.md` Â§8 remains the
 authoritative list of what is and is not verified.
 
 ## The GPT/ESP install arm (added 2026-12-07)
@@ -1291,7 +1300,7 @@ release-candidate bytes of the same commit:
 | arm | configuration | what it asserts |
 |---|---|---|
 | Phase 0, ATA | GPT image with a FAT32 ESP as `ata0-master` (drive `0x80`), `slot1=pcivga` | `SSE42HV-BOOTMENU: begin`, `driver ACTIVE - KAT passed`: stage 1 -> ESP VBR -> `\EFILDR20` -> DUET -> the menu, with **no stick** |
-| Phase 0, USB | the same image as an **OHCI USB disk**, both ATA channels disabled | the same two markers **through the other transport**.  The `bochs` job now builds UHCI/OHCI/EHCI and proves the models in the binary at startup, so this arm runs without `--allow-skip`: if the image cannot boot as a USB disk the arm fails with the COM1 markers it did not see, the Bochs exit code and the USB/log lines it did see - never a pass and never a silent skip.  Measured in run **RUN-ID-TBD**. |
+| Phase 0, USB | the same image as an **OHCI USB disk**, both ATA channels disabled | the same two markers **through the other transport**.  The `bochs` job now builds UHCI/OHCI/EHCI and proves the models in the binary at startup, so this arm runs without `--allow-skip`: if the image cannot boot as a USB disk the arm fails with the COM1 markers it did not see, the Bochs exit code and the USB/log lines it did see - never a pass and never a silent skip.  Measured in run **47966385377**. |
 | install | the release-candidate stick (a **test-only** build with `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`) as the boot disk, a GPT disk whose ESP is ready but whose MBR code area is zeroes on `ata1-master` | `autotest install verified=1`; the scan refuses the stick (MBR) and installs to the GPT disk |
 | structural | `mkgptdisk.py --verify --require installed` | the firmware wrote the **committed** 446 stage-1 bytes, the ESP VBR with `BPB_HiddSec == StartLBA`, and the four files; the GPT CRCs still verify |
 | installed boot | the installed disk alone as `ata0-master` | `begin` + `driver ACTIVE - KAT passed` + `stage1=0 vbr=0 files=0`: the disk boots the chain **and** the installer is idempotent |
@@ -1314,7 +1323,7 @@ on an installed disk; uninstall restores the code area; a FAT16 ESP is refused.
 (`MBR2GPT` or Windows setup), the native UEFI boot of an installed ESP (a
 design consequence of the files the installer writes; the rig is legacy-BIOS
 only - see "One ESP, two boot chains" in `hw/install/README.md`), a 4K-native
-disk, or BitLocker (the rig's disk has none).  `README.md` §8 and
+disk, or BitLocker (the rig's disk has none).  `README.md` Â§8 and
 `hw/install/README.md` remain authoritative for the unverified list.
 
 **The active-partition convention is not a gap.**  The legacy firmware loads
@@ -1336,7 +1345,7 @@ and media attached after the menu has appeared).
 ## What CI deliberately does not cover
 
 * **Real hardware.** No board is attached to any runner.  The "Not verified"
-  rows in `README.md` §8 (driver on the target board, S3 on silicon, a full
+  rows in `README.md` Â§8 (driver on the target board, S3 on silicon, a full
   Windows 11 installation, 65 nm Core 2 execution, NetBurst, the USB boot
   path) remain exactly as they are.  CI adds emulated evidence only.
 * **Every boot-matrix cell is emulated.**  Including the release-candidate
@@ -1454,9 +1463,12 @@ and media attached after the menu has appeared).
   `winpe` 120 min because it now runs two boots (the ADK install, the WinPE
   boot and the boot-menu boot are the slow parts; the budgets default to 35 and
   25 min).  Expected warm-cache times are far below that.  A cold `rig` run has
-  to build Bochs and OVMF once; both caches are keyed by the pinned upstream
-  commits and the patch hashes, so later runs only rebuild the
-  driver/launcher.
+  to build Bochs and OVMF once; a cold Bochs configure+make with the USB models
+  measured **39 s** on the 2026-12-08 runner.  Both caches are keyed by the
+  pinned upstream commits and the patch hashes; the Bochs key additionally
+  carries the configure-line literal (`v5` today), which must be bumped when
+  the configure line changes because `hashFiles()` does not cover the workflow
+  file.  Later runs only rebuild the driver/launcher.
 * No secrets are needed; `permissions: contents: read` is set on every
   workflow.
 * The profile PCD table lives in `.github/scripts/build-profiles.ps1`; change
@@ -1518,6 +1530,6 @@ driver's COM2 log is what the assertions parse.  That switch is what made
 the loader failure in this file visible: without it, a kernel that never
 booted looked exactly like a loader that never dispatched.
 
-`README.md` §8 remains the authoritative list of what is and is not verified.
+`README.md` Â§8 remains the authoritative list of what is and is not verified.
 If a CI result ever appears to contradict it, the README is right and the CI
 claim is wrong.

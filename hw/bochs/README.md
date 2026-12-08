@@ -433,11 +433,18 @@ build inputs on both platforms:
   `obj-release\bochs.exe`, 2,462,208 bytes for baseline + this series.  The
   executable embeds a build timestamp, so its SHA256 changes between builds;
   the build is reproducible in function, not byte-for-byte.
-* **Linux / configure && make** (CI `rig.yml`): `bochs/bochs`,
-  13,735,752 bytes, SHA256
-  `24b6d0d32ea482d877e37ed869cef144a9086942880dde6e0a8b53ea64917b89` in run
-  47741223648.  The same run's `dbg-channel-smoke.py` connected to
-  `/tmp/bochsdbg`, ran a command, disconnected, reconnected and saw the same
+* **Linux / configure && make** (CI `rig.yml`): `bochs/bochs`, **14,710,920
+  bytes** in run 47966385377, SHA256
+  `01c2c727fe287581bc6678003f5ede98c45da60afec1078b10840d76e583aeec`.  The
+  executable embeds a build stamp, so the hash differs between builds (the
+  preceding run's binary, same size and feature set, was
+  `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
+  size and the feature set are the reproducible part.  The cold
+  configure+make took **39 s** on that runner, and the five USB controller
+  objects (`usb_uhci`, `usb_ohci`, `usb_ehci`, `uhci_core`, `ohci_core`)
+  compile in **4.4 s** of it (run 47965856322).  The run's startup check
+  printed `USB support: UHCI OHCI EHCI`, and `dbg-channel-smoke.py` connected
+  to `/tmp/bochsdbg`, ran a command, disconnected, reconnected and saw the same
   `<bochs:0> ` framing as the Windows pipe.
 
 

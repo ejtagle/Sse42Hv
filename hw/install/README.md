@@ -252,7 +252,7 @@ is measured to contain the controllers before any arm runs.  `rig.yml`'s
 `bootmenu-gpt` job runs this arm **without `--allow-skip`**: if the image cannot
 boot as a USB disk the arm fails with the COM1 markers it did not see, the Bochs
 exit code and the USB/log lines it did see - never a pass and never a silent
-skip.  The CI measurement is in run **RUN-ID-TBD** (see `docs/CI.md`).
+skip.  The CI measurement is in run **47966385377** (see `docs/CI.md`).
 
 ### FAT16: the measurement behind the refusal
 
@@ -284,7 +284,7 @@ would not boot.
 | tag | configuration | result | wall |
 |---|---|---|---|
 | `gpt-ata` | GPT + FAT32 ESP, ATA disk | PASS: menu + driver active | 29.3 s |
-| `gpt-usb` | the same image as an OHCI USB disk | PASS: same markers | 52.5 s (Windows rig); RUN-ID-TBD (CI) |
+| `gpt-usb` | the same image as an OHCI USB disk | PASS: same markers | 52.5 s (Windows rig); 32.3 s (CI run 47966385377) |
 | `install` | install stick + GPT disk with a zeroed code area | PASS: `verified=1 stage1=1 vbr=0 files=1`, verdict healthy | 38.7 s |
 | (structural) | `mkgptdisk.py --verify --require installed` | PASS: stage 1 == the committed 446 bytes, VBR `HiddSec=2048` | - |
 | `installed-boot` | the installed disk alone | PASS: menu + driver + idempotent (`stage1=0 vbr=0 files=0`) | 36.0 s |
@@ -295,9 +295,10 @@ would not boot.
 
 The walls above are the development host's (Windows Bochs, 200 MIPS) unless a
 run is named; the CI Linux rig is slower (the ATA arm measured 23 s there in run
-47955336341, the USB arm in run RUN-ID-TBD).  The CI `bochs` job and the
-committed MSVC build now carry the same USB controller feature set (UHCI, OHCI,
-EHCI), so the USB arm is measured on both hosts instead of being skipped in CI.
+47955336341 and the USB arm 32.3 s in run 47966385377).  The CI `bochs` job and
+the committed MSVC build now carry the same USB controller feature set (UHCI,
+OHCI, EHCI), so the USB arm is measured on both hosts instead of being skipped
+in CI.
 
 The firmware builds used: boot manager 123,648 B (shipped), 124,384 B
 (install autotest), 124,416 B (uninstall autotest) - all warning-free, all
@@ -489,7 +490,7 @@ Until then the supported path is: create the ESP with Windows (`MBR2GPT
 
 * a GPT disk with a FAT32 ESP boots the whole chain with no stick (Phase 0,
   ATA and USB transport - the USB arm runs in CI too, on a Bochs whose
-  `USB support: UHCI OHCI EHCI` line is checked at startup, run RUN-ID-TBD);
+  `USB support: UHCI OHCI EHCI` line is checked at startup, run 47966385377);
 * the installer's scan, install, read-back, re-scan and uninstall through the
   no-keyboard test build (`-Defines SSE42HV_BOOTMENU_INSTALL_AUTOTEST=1|2`), and
   the structural verifier confirms the bytes it wrote are the committed ones;
