@@ -326,6 +326,23 @@ Sse42HvBootGfxPresent (
   VOID
   );
 
+#ifdef SSE42HV_BOOTMENU_SCREENSHOT
+/**
+  TEST ONLY: what the last screenshot copy saw and where it went.  Used by the
+  capture build's COM1 diagnostics; a shipped build has no such function.
+**/
+VOID
+Sse42HvBootGfxScreenshotInfo (
+  OUT UINTN  *Bytes,
+  OUT UINTN  *Pages,
+  OUT UINTN  *Buffer,
+  OUT UINTN  *Height,
+  OUT UINTN  *Stride,
+  OUT UINTN  *BytesPerPixel,
+  OUT UINTN  *Base
+  );
+#endif
+
 /**
   Which faces the last Sse42HvBootGfxFontKat() found bad, as a bit mask
   (bit 0 HelvB14 body, 1 HelvB24 title).

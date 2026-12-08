@@ -282,6 +282,11 @@ SHA256, and its raw source `raw/frame_002_21s.bin` is what the rig dumped.
 
 ### What the images show
 
+> **Current at `23318bd`, captured 2026-12-08 through the fixed framebuffer
+> hook (Bochs patch `0008`).**  The key line includes `[A] Install` and
+> `[C] Config`; the build's version line reads `build 23318bd`.  The
+> `HYPERVISOR BYPASSED` banner is `bypass-banner-1024x768x32.png` below.
+
 The **boot manager's one-screen menu** from the build this page documents: the
 circular
 identity logo at the left, the title, the version/build line, the hypervisor
@@ -296,10 +301,11 @@ layout is the font's own design, not a fallback.
 
 The three things the user asked for in this round, visible in both frames:
 
-1. **The supported-keys line is styled per run.**  The exact line is
+1. **The supported-keys line is styled per run.**  The exact line in these
+   frames is
 
    ```
-   [Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [R/Esc] Rescan
+   [Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [A] Install  [C] Config  [R/Esc] Rescan
    ```
 
    Each `[...]` run (brackets included) is **white `#FFFFFF` on blue
@@ -370,7 +376,7 @@ in the two captured runs:
 | label column width | 128 | 98 |
 | size column x / width | 495 / 37 | 384 / 28 |
 | boot target x / remaining | 541 / 451 | 419 / 356 |
-| key runs width | 474 of 672 | 367 of 525 |
+| key runs width (12 runs, incl. `[C] Config`) | 637 of 672 | 493 of 525 |
 | `PAYLOAD hd2p1` row width | 475 of 672 | 368 of 525 |
 | `LINPAY hd0p1` row width | 455 | 352 |
 | `CLOVER hd0p1` row width | 463 | 359 |
@@ -399,113 +405,87 @@ exactly, as the firmware log states: copyright 290 px -> x=367 and support
 
 ### How they were captured
 
-The camera is the repository's **test-only RAM-copy build**, the same one the
-`banner-*` captures documented: `-DSSE42HV_BOOTMENU_SCREENSHOT=1` makes the
-boot manager copy its finished framebuffer to physical `0x20000000`, and
-`-DSSE42HV_BOOTMENU_SCREENSHOT_HOLD=1` stops it after the page is painted so
-`BX_MEMDUMP` can read the copy at leisure.  (This round the hold waits for the
-*painted-with-entries* page instead of the pre-enumeration splash, so the
-captured page is the one with the PAYLOAD row.)  **The shipped build does not
-contain the copy or the hold.**
-
-Why the RAM copy this time: the committed previous round's frames were LFB
-reads, but the hook of that build returned `0xFF` for the whole 3 MiB after the
-menu paints (measured: the dump file was 3,145,728 bytes of `0xFF`, and the
-1024x768 mode line reported `base=0xE0000000`).  The RAM-copy path reads the
-pixels the menu actually drew and does not depend on the LFB being mappable by
-the hook.  The copy is a plain `CopyMem` of the framebuffer; nothing is
-retouched.
-
-Since Bochs patch `0008` the LFB hook works on this rig too, and it was verified
-against this camera: the 1024x768 page captured through `BX_VGA_RGB` /
-`BX_VGA_GEOM` at `0xE0000000` is **byte-identical** to the camera frame
-(SHA256 `2D4F01909050A0333720117726C8BB3DB40281CDA3E2B26B4854E5DDDF0D1D04`) -
-37,905 distinct RGB colours, page-background mean luminance 0.3 against 66.3 in
-the title band (max 255).  The camera build is kept for the committed frames
-because it is the build they were made with, not because the hook needs it.
+The frames are **real adapter pixels**, read through the fixed framebuffer hook
+(Bochs patch `0008`): `BX_VGA_RGB` + `BX_VGA_GEOM` asks the VGA device for the
+window it currently serves and reads it through the adapter's own `mem_read()`,
+substituting the live window when the geometry's base is stale.  The menu is
+still the **hold** build (`-DSSE42HV_BOOTMENU_SCREENSHOT=1
+-DSSE42HV_BOOTMENU_SCREENSHOT_HOLD=1`) only so the page stays on screen after
+`entries=`; the hold build's RAM copy is not used by these frames any more.  The
+shipped build contains neither define.
 
 | | |
 |---|---|
-| **Rig** | Bochs 3.1, the project's five-patch build (`bochs.exe` SHA256 `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`), `cpu: count=1, model=core2_penryn_t9600, ips=400000000`, `megs: 1024`, `display_library: nogui`, `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA), `vga: extension=vbe`, `fw_cfg: enabled=0` |
+| **Rig** | Bochs 3.1, **baseline + all eight patches** (the new build: 2,464,256 B, `bochs.exe` SHA256 `E567D63D26DD22AFB06FA78761E9E3A2481EC1317B9D3EBC7ABB654D7B860302`; patch `0008` is the capture fix), `cpu: count=1, model=core2_penryn_t9600, ips=400000000`, `megs: 1024`, `display_library: nogui`, `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA), `vga: extension=vbe` |
 | **BIOS** | `bios/BIOS-bochs-latest` at `0xfffe0000` + `VGABIOS-lgpl-latest.bin` |
-| **Media** | the menu image built by `hw/release/mk_bootusb.py` from the **camera** build (`95,712 B`, the test-only screenshot/hold defines) and the prod driver `Sse42HvDxe_hw_prod.efi` 605,888 B; a second ATA disk (the `PAYLOAD` disk, SHA256 `89140E34...`) supplies the one real entry |
-| **Camera build** | the same sources with `-DSSE42HV_BOOTMENU_SCREENSHOT=1 -DSSE42HV_BOOTMENU_SCREENSHOT_HOLD=1` (plus the 800x600 caps for the second frame): **95,712 B**, SHA256 `899A4EF0545237DE84D28CF686850412E613DD41E4B6DA4B93F1AC0F7624DA46` (1024x768) and `90519078A7F3E81F173970F6224DE963B73A7EA37A31AA60AA12AF3FA303E771` (800x600-capped).  The build id on screen is `c7b69ce`: the camera bakes that commit string so the re-capture is byte-comparable with the previous round's frame.  The sources are the font-unlink tree (the four legacy ISO/Marlin blobs are not linked; the runtime KAT covers 2 faces) |
-| **Shipped build** | the same tree with no test defines: **95,456 B** (was 104,384 B before the legacy-font unlink; `docs/fonts/README.md` §6) |
-| **Capture path** | `BX_MEMDUMP=0x20000000,<W*H*4>,<raw>,4000` (one shot at 80 s, after the hold), geometry recorded by the run's `vga-*.txt`; raw frames converted with `tools/raw2png.py` |
-| **Run tags** | `bootmenu-1024x768x32` and `bootmenu-800x600x32`, 2026-12-07, both stopped by the hold (no reset, no boot of the payload) |
+| **Driver** | the prod profile built at `23318bd`: 608,832 B, SHA256 `830B245F365D308AB659F196FFB5572842CF913CF8517C52A0D76DEB42FCA4AA` |
+| **Menu (1024)** | the camera/hold build at `23318bd`: 143,584 B, SHA256 `FF9106F9D18F1BB89ABFEDECA61D3DEED791C20F5073362E43EAD1D034FCBE5F` |
+| **Menu (800)** | the same sources with the test-only layout cap (`-DSSE42HV_BOOTMENU_MAX_WIDTH=800u -DSSE42HV_BOOTMENU_MAX_HEIGHT=600u`): 143,200 B, SHA256 `4658005A81C2D6CED2A545B3FF499163A9423911D854C5A9FF1D6AA3D5F7D7E6` |
+| **Shipped build** | no test defines: 142,912 B, SHA256 `2DAC02A3866B3B8584D683EC3D40D5E55B94A0570D77C564541E4222160E22AE` |
+| **Media** | the stick built by `hw/release/mk_bootusb.py`; the `PAYLOAD` disk by `hw/release/mk_payload_disk.py` (SHA256 `89140E3487A7FEA0E9EEAE5E55E57CD68F572A8EDF7E24904CC1393F34230A50`) |
+| **Capture path** | `BX_VGA_RGB=<raw>` + `BX_VGA_GEOM=<W>x<H>x32,0xE0000000` - patch `0008` reads the adapter's live LFB window (the 1024 frame logs `frame 0xe0000000 1024x768x32 = 3145728 bytes, 256 distinct byte values`); raw frames converted with `tools/raw2png.py` |
+| **Run tags** | `bootmenu-1024x768x32`, `bootmenu-800x600x32` and `bypass-banner-1024x768x32`, 2026-12-08, all stopped by the hold (no reset, no boot of the payload) |
 
 | image | mode (menu's own marker) | raw dump | PNG |
 |---|---|---|---|
-| `bootmenu-1024x768x32.png` | `gfx menu begin mode=1024x768x32 vbe=0x144 base=0xE0000000` | `frame-bootmenu-1024x768x32.bin`, 3,145,728 B, SHA256 `1878EA5E2C0F77E02E11F2B15475D44A854D2061783ECD84473EEC78CFCB4D9C` | 194,359 B, 1024x768, SHA256 `EB8A82FC4259E48F7571E69042B64D0369A37821612269EA57CC506402B10DB9` |
-| `bootmenu-800x600x32.png` | `gfx menu begin mode=800x600x32 vbe=0x143 base=0xE0000000` | `frame-bootmenu-800x600x32.bin`, 1,920,000 B, SHA256 `1B16B8415FA11F774D44C2EC93C107ADD4429B599E97299B83B9AA715D7ABFD4` | 123,926 B, 800x600, SHA256 `AF3283B6431FED27EC8E995B962D1332B9A58E18ADF193D61566F0FDE9EB4901` |
+| `bootmenu-1024x768x32.png` | `gfx menu begin mode=1024x768x32 vbe=0x144 base=0xE0000000` | `frame.bin`, 3,145,728 B, SHA256 `C846BF5FB7ECD387416E865042EAD820F90A201C24EF51079784C239F5B9D2F1` | 195,121 B, 1024x768, SHA256 `E15582FF0D7477048464E046D5D0476563813550812726CE8A5DFB623BCBDD33` |
+| `bootmenu-800x600x32.png` | `gfx menu begin mode=800x600x32 vbe=0x143 base=0xE0000000` | `frame.bin`, 1,920,000 B, SHA256 `87048379E3233C1E4E415EABFF30369503F92426BB115F1D633C54FBFC4AB89E` | 124,530 B, 800x600, SHA256 `8AFA742CECD0543C5F87AF51D1DC1F56669FD1069F163AE0BE565FD6C23013BB` |
+| `bypass-banner-1024x768x32.png` | same mode as the 1024 frame, with a bypassed entry | `frame.bin`, 3,145,728 B, SHA256 `2340187CCA328B9B803D0640A6E16F44D4953683D818B2627AFF22CCAB9FBA71` | 199,906 B, 1024x768, SHA256 `B0481B3B3204D7565C5EACF4BD6A390B0377F74450CA5FAC12CA0FE08EACEA21` |
 
-The menu images themselves (both 269,980,672 B): SHA256
-`73D5DEE7938829D5C4D75F863641A11C1B69089644C849D9F29296B2B0560DF6` (1024x768)
-and `6B669EF2D934D8B09EB217F3B76D55EE74235C1F2C49B62F2716F4CD11FC4055`
-(800x600).  The payload disk is `89140E3487A7FEA0E9EEAE5E55E57CD68F572A8EDF7E24904CC1393F34230A50`
-(the same PAYLOAD disk the previous round used).
+`bypass-banner-1024x768x32.png` is the same page with a GPT/ESP target attached
+whose `\EFI\BOOT\BOOTX64.EFI` is this menu with one byte changed in its PE DOS
+stub (same size, still loadable, different digest; `hw/install/patch_espfile.py`
+rewrites only that file's data bytes).  The menu's own check flags the volume:
+the entry row starts `!` in warning red, the two-line red band reads
+`HYPERVISOR BYPASSED: \EFI\BOOT\BOOTX64.EFI was replaced (size/digest
+mismatch)` / `this disk will boot without the hypervisor - [A] then [I]
+repairs it`, and the status line says `Every entry is bypassed - press Enter to
+boot one anyway`.  It is a real screen from the same hold run; the target's
+boot files were never executed.
 
-The 800x600 build is the **test-only** layout cap the boot menu documents
-(`-DSSE42HV_BOOTMENU_MAX_WIDTH=800u -DSSE42HV_BOOTMENU_MAX_HEIGHT=600u`
-applied to the staged sources); the shipped build picks the largest mode up to
-1024x768.  The layout code is the same in both.
+The eight-patch `bochs.exe` used for these three frames was built with the
+recipe in [`hw/bochs/README.md`](../hw/bochs/README.md) §5.1 (baseline + the
+committed patches in `patches/series`, including `0008-vga-lfb-capture-through-
+the-adapter.patch`, MSVC x64 Release); the capture tool takes its path with
+`--bochs`.
 
 ### Verification status
 
-**Emulated evidence for this round's menu, from a real RAM copy of the
-framebuffer it drew.**  It is not a hardware result: no board is attached, and
-the framebuffer camera is test-only.  The same run's COM1 markers record
-`font KAT passed - 2 faces, 190 glyphs decoded`, the layout KAT
-(`iiii=20 px WWWW=68 px @1.0x`), the measured column geometry, the key-run
-widths and the centring positions quoted above.  The driver is the prod profile
-(its own KAT passed in the chain: `driver entry point returned success`,
-`driver ACTIVE - KAT passed, VMXON done, protocol installed`).
+**Emulated evidence from the adapter's own framebuffer, at `23318bd`.**  It is
+not a hardware result: no board is attached.  The run's COM1 stream records
+`gfx menu begin mode=...`, `entries=1`, the font KAT (`font KAT passed - 2
+faces, 190 glyphs decoded`), the layout KAT (`iiii=20 px WWWW=68 px @1.0x`), the
+measured column geometry, the key-run widths and the centring positions quoted
+above; the driver is the prod profile (`driver ACTIVE - KAT passed, VMXON done,
+protocol installed`).  The new Bochs' patch `0008` reads the adapter window
+through `mem_read()`, so the bytes are what the device served, not a RAM copy
+written by the menu; patch `0008`'s own measurement records the 1024 page as
+byte-identical (`2D4F0190...`) to the same page captured through the old RAM
+copy on the previous build.
 
-**Re-captured after the legacy-font unlink, and pixel-identical.**  The four
-legacy GfxPack faces were removed from the boot menu executable and from its
-runtime font KAT (104,384 B -> 95,456 B, 8,928 B reclaimed;
-`docs/fonts/README.md` §6).  Both frames were then re-captured from the new
-build with the same rig, the same driver, the same `PAYLOAD` disk and the same
-camera defines (build id `c7b69ce` forced so the version line is comparable):
-the raw frames and the PNGs are **byte-identical** to the committed ones -
-1024x768 frame `1878EA5E...`, PNG `EB8A82FC...`; 800x600 frame `1B16B841...`,
-PNG `AF3283B6...`.  The only COM1 differences are the intended ones:
-`self image ... size=95712` and `font KAT passed - 2 faces, 190 glyphs
-decoded`.  The layout KAT is unchanged (`iiii=20 px WWWW=68 px @1.0x`), which
-is the point: the menu draws with the same two faces, so the removed blobs were
-never visible.
+**What it does not prove.**  Emulation only; no board, no USB transport, no
+real-hardware VBE.  The 800x600 build is the test-only layout cap; the shipped
+build picks the largest mode up to 1024x768 and the layout code is the same.
 
-### File provenance
-
-Both PNGs were produced by `tools/raw2png.py` from the raw RAM dumps whose
-SHA256 are in the table above; the PNG SHA256 are in the same table.  Nothing
-was retouched.  The menu `.efi` hashes: camera build 95,712 B
-`899A4EF0545237DE84D28CF686850412E613DD41E4B6DA4B93F1AC0F7624DA46`
-(1024x768) and `90519078A7F3E81F173970F6224DE963B73A7EA37A31AA60AA12AF3FA303E771`
-(800x600-capped).  The shipped build (no test defines) is 95,456 B: SHA256
-`FEBDF70D711E49AA10DC956131950A68BDE2D377A88F3F3C12FFA9B506BCFB39` (1024x768)
-and `A08E1DC5A093BEABE51D35D245F3119F2BC9C6EFC318491F4A31C219A69A67F6`
-(800x600-capped); the 1024x768 one is the binary the text-mode run in §4
-booted.
 
 ## 4. `bootmenu-text-fallback.txt` - the same menu with no VBE at all
 
 **Provenance note:** this capture is from the **previous** shipped menu
 (104,384 B, build `c7b69ce`).  The legacy-font unlink changed neither the
 text-mode strings nor this code path, so it was deliberately not re-run; the
-current shipped menu is **95,456 B** and logs
-`font KAT passed - 2 faces, 190 glyphs decoded` (the numbers quoted inside the
-capture's COM1 stream are that build's own).  The graphics captures in this
-directory are the re-captured ones (§3).
+current shipped menu at `23318bd` is **142,912 B** and its text-mode key line
+is `[Up/Down] Select [Enter] Boot  [S] Support [A] Install [C] Config [R/Esc]`
+(the bracketed runs white-on-blue, the words grey-on-black).  The current
+80x25 screen is captured as `bootmenu-text-fallback-80x25.png` in §5; this
+`.txt` remains the `c7b69ce` raw dump with its COM1 stream and the row-by-row
+attribute evidence.
 
 The current shipped menu was nonetheless booted in the same
-`vga: extension=none` rig - 95,456 B, SHA256
-`FEBDF70D711E49AA10DC956131950A68BDE2D377A88F3F3C12FFA9B506BCFB39` - and its
-COM1 stream records `self image ... size=95456`,
-`font KAT passed - 2 faces, 190 glyphs decoded`, the unchanged layout KAT
-(`iiii=20 px WWWW=68 px @1.0x`) and `entries=1`.  So the text path still
-works; the raw dump and attribute evidence below remain the previous build's
-capture, and the attribute code was not touched.
+`vga: extension=none` rig at `23318bd` and its COM1 stream records
+`self image ... size=142912`, `font KAT passed - 2 faces, 190 glyphs decoded`,
+the unchanged layout KAT (`iiii=20 px WWWW=68 px @1.0x`) and `entries=1`.  So
+the text path still works; the raw dump and attribute evidence below remain the
+previous build's capture, and the attribute code was not touched.
 
 With `vga: extension=none` the menu logs
 `gfx menu skipped - no GOP/VBE graphics mode, text console kept` and paints the
@@ -538,7 +518,104 @@ round's `banner-text-fallback.txt` had the same constraint.
 
 ---
 
-## How to reproduce the captures
+## 5. The install / verify / settings screens (2026-12-08, commit `23318bd`)
+
+These five are the **current** install-flow screens and the 80x25 menu, captured
+at commit `23318bd` (`feat(bootmenu): name the bypassed hypervisor, and keep
+settings on the media`).  They are **text-mode** screens, because the boot
+manager's install, verify and settings pages deliberately leave the graphics
+mode and paint the 80x25 console (the same rows on a text-only board and on a
+graphics one).  There is no framebuffer to photograph: the capture is the live
+`0xB8000` character+attribute buffer, decoded by `tools/text_screen_png.py`
+with the emulator's own `bx_vgafont` 8x16 face and the standard VGA palette,
+on 9x16 cells (720x400 scaled 2x to 1440x800).
+
+| file | bytes | pixels | SHA256 |
+|---|---|---|---|
+| [`install-disks-80x25.png`](install-disks-80x25.png) | 32,368 | 1440x800 (80x25 text) | `E5F46105E1BCE975EC59F4E80206249395A15223ED449518F17AA792E1342873` |
+| [`install-bypassed-80x25.png`](install-bypassed-80x25.png) | 32,444 | 1440x800 (80x25 text) | `B9306BE4DB5D97F9BFD56F5DCD80FFCBB3399B9FAFC5DD7D267FC6D7AE1E7E37` |
+| [`verify-healthy-80x25.png`](verify-healthy-80x25.png) | 25,949 | 1440x800 (80x25 text) | `0228962E307B473C5065818072245C9E2DF8341026E41B8B7AD9253DFD913A40` |
+| [`settings-80x25.png`](settings-80x25.png) | 26,793 | 1440x800 (80x25 text) | `2EA425D1324CC98A2E3F224247B33D9C044759FC06ECED739FAE296BE7ADBF0C` |
+| [`bootmenu-text-fallback-80x25.png`](bootmenu-text-fallback-80x25.png) | 47,029 | 1440x800 (80x25 text) | `C7FE86A8CBD6CF7B32D1B29141BA03D3AA1F79F71B60A617530C375648A0A6AF` |
+
+### What each image shows
+
+* **`install-disks-80x25.png`** - the `[A]` screen on the stick with the GPT
+  disk the installer created attached.  Rows 0 and 1 are the stick itself (DUET
+  exposes the boot disk through both its CSM block driver and its ATA driver),
+  `MBR`, `not installable`; row 2 is the GPT/ESP disk, `stage1 present`,
+  `files match`, **`healthy`**.  The selected row is the stick (row 0), so the
+  detail pane shows that refusal; the row the operator wants is row 2 - press
+  `Down` twice, then `I` (or `V`).  The key row is the install screen's own
+  (`[Up/Down] select  [V] verify only  [I] install/repair  [U] uninstall  [R]`
+  and, clipped at 80 columns, `Esc` back).
+* **`install-bypassed-80x25.png`** - the same screen with the target's
+  `\EFI\BOOT\BOOTX64.EFI` replaced in place by one byte-different, same-size
+  copy (the Windows feature-update / `bcdboot` case).  Row 2 now reads
+  `differ  BYPASSED`; that is the new `HYPERVISOR BYPASSED` verdict in the
+  table.  The file was rewritten with `hw/install/patch_espfile.py`, which
+  touches only that file's data bytes - the disk's stage 1, GPT and FAT are
+  unchanged.
+* **`verify-healthy-80x25.png`** - `V` on the installed disk's own menu:
+  `VERIFY ONLY (no write was performed)`, `Verdict now: healthy`, and the
+  reason line `installed, but the backup in \SSE42HV\backup is incomplete: run
+  repair` (the target was built by `mkgptdisk.py`, which writes the files but
+  not the installer's backup).  This capture booted the **installed disk**
+  (so its row 0 is selected without a keyboard and the comparison is against
+  the same ESP); booting the stick for the independent comparison produces the
+  same verdict with the file contents compared.
+* **`settings-80x25.png`** - the `[C]` settings page in the 80x25 build:
+  `Timeout (seconds) 10 before the default entry boots`, `Default entry (1) 1
+  entry 1: PAYLOAD hd2p1`, the status line, and the keys.  This is a
+  **test-only proof build** (`-DSSE42HV_BOOTMENU_SETTINGS_PROOF=1
+  -DSSE42HV_BOOTMENU_TEXT_ONLY=1`) so the page is painted without a keyboard;
+  the screen, strings and save path are the shipped code, only the key loop is
+  skipped.  The values are the defaults (10 s / entry 1) - no
+  `\SSE42HV\BOOTMENU.CFG` was seeded.
+* **`bootmenu-text-fallback-80x25.png`** - the current menu with
+  `vga: extension=none`: the same page on the 80x25 console, including the
+  white-on-blue `[Up/Down]`/`[Enter]`/`[S]`/`[A]`/`[C]`/`[R/Esc]` runs and the
+  yellow/brown two-line footer.  The image carries the same DUET+CSM trace that
+  the old `bootmenu-text-fallback.txt` does: the CSM's `Primary Secondary
+  Floppy HD(...)` debug lines overwrite rows 0/2/6/9-20 of the *same* `0xB8000`
+  buffer, so the table and the top of the page are not legible; the key row
+  (21), countdown (22) and footer (23/24) are this application's and are
+  legible.  It is kept because it is the only current capture of the attribute
+  split; the graphics page (§3) is the clean full-page evidence.
+
+### How they were captured
+
+| | |
+|---|---|
+| **Rig** | Bochs 3.1, the project's five-patch build (`bochs.exe` SHA256 `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`), `cpu: count=1, model=core2_penryn_t9600, ips=400000000`, `megs: 1024`, `display_library: nogui`, `pci: enabled=1, chipset=i440fx` (Bochs ISA VGA), `vga: extension=vbe` (or `none` for the fallback) |
+| **BIOS** | `bios/BIOS-bochs-latest` at `0xfffe0000` + `VGABIOS-lgpl-latest.bin` |
+| **Driver** | the prod profile built at `23318bd`: 608,832 B, SHA256 `830B245F365D308AB659F196FFB5572842CF913CF8517C52A0D76DEB42FCA4AA` |
+| **Menu** | the shipped build at `23318bd`: 142,912 B, SHA256 `2DAC02A3866B3B8584D683EC3D40D5E55B94A0570D77C564541E4222160E22AE`; settings proof: 143,008 B, SHA256 `9CDAB2F5C7E3CBA1FC1E8A0FE6D487103A02533B849FABA8E3C51AFE65898932` |
+| **Media** | stick built by `hw/release/mk_bootusb.py` (SHA256 of the four images in `out/screen-capture/manifest.json`); GPT target built by `hw/install/mkgptdisk.py`; payload disk by `hw/release/mk_payload_disk.py` |
+| **Camera** | `BX_VGA_RGB` + `BX_VGA_GEOM=80x25x16,0xB8000` - the patched Bochs' physical-memory read of the 4,000-byte text buffer, rewritten every ~1 s; `tools/capture_screens.py` waits on `SSE42HV-BOOTMENU:` / `SSE42HV-INSTALL:` markers and on the expected text before copying |
+| **Raw dumps** | `install-disks` 4,000 B `51457C7BAF3806729E996089AF127B6C1EBFA35ADE42D8709C6FBBD7A42FF8DC`; `install-bypassed` `10270F90408F1D422A731252E7667645122FB6DFC52A95B5EECDE1F3C89BAA4E`; `verify-healthy` `25C8052FE3E999F62FB803CB16026A30F50D51177D6DA165B9EC3591218CB994`; `settings` `17D8060D2E51CBA6E96075E4CE6B876DAB2547EABA5B8CA54E6B7EEED95F9DB0`; `text-fallback` `D34008E513A4EB512DCE813A0170360A85F4C607F8954D008EE5BDABA1B214E0` |
+| **Run tags** | `install-disks-80x25`, `install-bypassed-80x25`, `verify-healthy-80x25`, `settings-80x25`, all 2026-12-08 |
+
+### What these images prove, and what they do not
+
+They prove that **these bytes were on the emulated VGA text screen** in a real
+Bochs run of the shipping binaries at `23318bd`: the install table and its
+verdict column, the `BYPASSED` verdict for a replaced loader, the verify
+result's `Verdict now: healthy`, and the settings page's values.  They do not
+prove anything about a board, and they are not a framebuffer photograph - the
+font and colours are the adapter's text-mode font and attributes decoded, not a
+VBE image.
+
+**The graphics page is current too.**  `bootmenu-1024x768x32.png`,
+`bootmenu-800x600x32.png` and `bypass-banner-1024x768x32.png` in §3 are
+the `23318bd` pages, captured 2026-12-08 through the fixed framebuffer hook
+(Bochs patch `0008`); they show the same `[A] Install`/`[C] Config` key line as
+these text screens.  `tools/capture_screens.py --lfb-capture` is the one
+command that re-runs both sets.
+
+---
+
+
 
 The gates and the rig commands are in [`docs/CI.md`](../CI.md): the three
 per-push workflows (`verify`, `build`, `rig`), the manual/nightly `winpe` arm,

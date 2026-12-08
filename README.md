@@ -9,6 +9,17 @@ author; provenance and the licensing caveat are in
 [`docs/logo/README.md`](docs/logo/README.md).  It is an asset, not a
 verification result.*
 
+![The Sse42Hv boot manager at 1024x768: the logo, the hypervisor status block, the volume/entry table, the styled key line and the centred countdown](docs/screenshots/bootmenu-1024x768x32.png)
+
+*What the boot manager looks like on a legacy-BIOS machine: one screen, the
+two Helvetica faces, the volume/entry table, the countdown and the two-line
+footer, with the `[A] Install` / `[C] Config` key runs of the current build
+(`23318bd`).  Captured through Bochs patch `0008`; provenance and the
+`HYPERVISOR BYPASSED` banner are in
+[`docs/screenshots/README.md`](docs/screenshots/README.md), and the install,
+verify and settings screens are embedded in
+[`docs/INSTALL_FLOW.md`](docs/INSTALL_FLOW.md).*
+
 A hypervisor that runs as a UEFI DXE driver on first-generation Intel VT-x
 hardware and uses virtualization to present a CPU that looks newer than the
 silicon actually is.

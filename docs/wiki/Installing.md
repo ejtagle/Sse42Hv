@@ -32,6 +32,37 @@ create a **FAT32 ESP**.
 | 5 | boot the stick again, press `A`, select the disk, press `I`, type `INSTALL` | the installer backs up, writes stage 1 into bytes 0..445 of LBA 0, writes the ESP boot sector and the four files, reads every byte back and requires the `healthy` verdict |
 | 6 | reboot and remove the stick | the disk boots on its own: stage 1 -> ESP VBR -> `\EFILDR20` -> DUET -> boot manager -> `\Sse42HvDxe.efi` -> the OS loader you select |
 
+![Step 1: the boot menu at 1024x768 - logo, hypervisor status block, volume/entry table and key line](../screenshots/bootmenu-1024x768x32.png)
+
+*Step 1.*  The current menu at `23318bd`, captured through Bochs patch `0008`
+(the same `[A] Install` / `[C] Config` key line as the screens below).
+
+![Step 1 bypass: the red HYPERVISOR BYPASSED band above the key line and the warning-red entry row](../screenshots/bypass-banner-1024x768x32.png)
+
+*Step 1, the bypass warning.*  An attached disk with this project's chain but
+a replaced `\EFI\BOOT\BOOTX64.EFI` gets the `!` row and the red band; the menu
+will not make it the silent timeout choice.
+
+![Step 5: the install screen - rows 0/1 are the stick, row 2 is the GPT disk with verdict healthy](../screenshots/install-disks-80x25.png)
+
+*Step 5, the disk list.*  Rows 0 and 1 are the stick itself (`MBR`, `not
+installable`); row 2 is the GPT/ESP disk the installer created (`stage1
+present`, `files match`, **`healthy`**).  Press `Down` to row 2, then `I` to
+install/repair or `V` to verify.
+
+![Step 5: the same table with a replaced \EFI\BOOT\BOOTX64.EFI - row 2 reads differ BYPASSED](../screenshots/install-bypassed-80x25.png)
+
+*Step 5, a bypassed loader.*  Same screen after `\EFI\BOOT\BOOTX64.EFI` was
+replaced with a same-size, one-byte-different file (the Windows feature-update
+case).  Row 2 reads `differ  BYPASSED` - the `HYPERVISOR BYPASSED` verdict;
+`I` from the stick repairs it.
+
+![Step 5 verify: VERIFY ONLY, Verdict now: healthy](../screenshots/verify-healthy-80x25.png)
+
+*Step 5, verify.*  `V` on the installed disk's own menu.  The independent
+check is the same operation from the stick (the reason line then names the
+comparison rather than the incomplete backup).
+
 Step 3 is only the installer's first phase: Windows Setup partitions and copies,
 reboots, and continues from the booted OS.  Steps 4-6 are what happens in that
 gap - the installer needs a bootable disk for its second phase, and providing one
@@ -150,6 +181,12 @@ They are stored in a plain-text file on **the medium the menu was loaded from**:
 ```
 \SSE42HV\BOOTMENU.CFG      # Timeout=10 / DefaultEntry=1, human-editable
 ```
+
+![The settings screen in the 80x25 build: Timeout (seconds) 10, Default entry (1) 1](../screenshots/settings-80x25.png)
+
+*The `[C]` page, captured at `23318bd` from a test-only proof build that paints
+it without a keyboard; the screen, strings and save path are the shipped code,
+and the values shown are the defaults.*
 
 A stick and an installed disk each have their own file, so changing the stick's
 settings does not change the disk's.  The file survives reboots; the values also

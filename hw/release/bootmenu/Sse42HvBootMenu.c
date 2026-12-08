@@ -3171,7 +3171,31 @@ PaintGfxMenu (
     }
   }
 
+#ifdef SSE42HV_BOOTMENU_SCREENSHOT
+  LogLine ("SSE42HV-BOOTMENU: screenshot present begin");
+#endif
   Sse42HvBootGfxPresent ();
+#ifdef SSE42HV_BOOTMENU_SCREENSHOT
+  {
+    UINTN  ShotBytes;
+    UINTN  ShotPages;
+    UINTN  ShotBuffer;
+    UINTN  ShotHeight;
+    UINTN   ShotStride;
+    UINTN   ShotBpp;
+    UINTN   ShotBase;
+
+    Sse42HvBootGfxScreenshotInfo (&ShotBytes, &ShotPages, &ShotBuffer,
+                                  &ShotHeight, &ShotStride, &ShotBpp,
+                                  &ShotBase);
+    LogLine (
+      "SSE42HV-BOOTMENU: screenshot present end bytes=%d pages=%d buffer=0x%lx h=%d stride=%d bpp=%d base=0x%lx",
+      (UINT32)ShotBytes, (UINT32)ShotPages, (UINT64)ShotBuffer,
+      (UINT32)ShotHeight, (UINT32)ShotStride, (UINT32)ShotBpp,
+      (UINT64)ShotBase
+      );
+  }
+#endif
 
 #ifdef SSE42HV_BOOTMENU_SCREENSHOT_HOLD
   //

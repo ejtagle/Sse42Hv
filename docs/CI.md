@@ -275,7 +275,7 @@ loader's `ExitBootServices`?**
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
-| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` Â§8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
+| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
 | **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step failed on a workflow splatting bug, not on a marker: the committed assertion script passes on the run's own captures (`assert-bootmenu.ps1 -Mode winpe`), and the fix is in this tree.
 
@@ -375,7 +375,7 @@ remains the COM1/COM2 text.
 5. **SPDX / licence.** `LICENSE`, `LICENSE-Sse42HvDxe` and `NOTICE` must
    exist; every C / assembly / header file in the driver must carry an
    `SPDX-License-Identifier`.  The two generated Bochs-derived KAT headers are
-   accepted **only** while `NOTICE` Â§5 still records them as an open item.
+   accepted **only** while `NOTICE` §5 still records them as an open item.
 6. **ASM ABI.** `tools/asm_abi_check.py` reports, per `.S`, which x86-64
    calling convention it is written for and which ABI argument registers it
    uses, and fails on a wrong-ABI register (the audit L-7 shape).  It is
@@ -1361,7 +1361,7 @@ from any keystore and no secret is stored.
 
 ## The KAT total: why it is measured, not hard-coded
 
-`README.md` Â§8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
+`README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
 `fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
 topology for 1/2/4 vCPUs and the TSC-calibration KAT) and the per-encoding
 POPCNT table, so `EmulatorKAT.c` contains 174 `Kat*()` definitions, 169 of
@@ -1644,7 +1644,7 @@ the day a Windows-guest question comes up.
 
 Same rule as everywhere else in this file: a green `winpe` run is an
 **emulated** result.  It does not say the target board boots Windows, that the
-driver is correct on silicon, or that S3 works.  `README.md` Â§8 remains the
+driver is correct on silicon, or that S3 works.  `README.md` §8 remains the
 authoritative list of what is and is not verified.
 
 ## The GPT/ESP install arm (added 2026-12-07)
@@ -1733,7 +1733,7 @@ the replacement bytes are generated from the image's own file.
 (`MBR2GPT` or Windows setup), the native UEFI boot of an installed ESP (a
 design consequence of the files the installer writes; the rig is legacy-BIOS
 only - see "One ESP, two boot chains" in `hw/install/README.md`), a 4K-native
-disk, or BitLocker (the rig's disk has none).  `README.md` Â§8 and
+disk, or BitLocker (the rig's disk has none).  `README.md` §8 and
 `hw/install/README.md` remain authoritative for the unverified list.
 
 **The active-partition convention is not a gap.**  The legacy firmware loads
@@ -1938,7 +1938,7 @@ back to `label-only` and the arm goes red saying so.
 ## What CI deliberately does not cover
 
 * **Real hardware.** No board is attached to any runner.  The "Not verified"
-  rows in `README.md` Â§8 (driver on the target board, S3 on silicon, a full
+  rows in `README.md` §8 (driver on the target board, S3 on silicon, a full
   Windows 11 installation, 65 nm Core 2 execution, NetBurst, the USB boot
   path) remain exactly as they are.  CI adds emulated evidence only.
 * **Every boot-matrix cell is emulated.**  Including the release-candidate
@@ -2131,6 +2131,6 @@ driver's COM2 log is what the assertions parse.  That switch is what made
 the loader failure in this file visible: without it, a kernel that never
 booted looked exactly like a loader that never dispatched.
 
-`README.md` Â§8 remains the authoritative list of what is and is not verified.
+`README.md` §8 remains the authoritative list of what is and is not verified.
 If a CI result ever appears to contradict it, the README is right and the CI
 claim is wrong.

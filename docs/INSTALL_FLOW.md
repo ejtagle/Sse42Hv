@@ -1,4 +1,4 @@
-﻿# Installing an OS on a blank disk, then booting it without a USB stick
+# Installing an OS on a blank disk, then booting it without a USB stick
 
 This page is the **user-facing procedure**: a machine with no OS, a blank disk,
 one Core 2 board, and the goal of an installed OS that boots **from the disk**
@@ -14,7 +14,7 @@ disk (see [section 7](#7-what-is-not-available-installing-to-a-blank-disk)).
 > behind it is Bochs 3.1 + SeaBIOS with `cpu: model=core2_penryn_t9600`; no
 > board has run the install feature, no real Windows-created ESP has been
 > installed to, and a full Windows 11 installation has never been completed on
-> any hardware.  `README.md` Â§8 stays authoritative, and
+> any hardware.  `README.md` §8 stays authoritative, and
 > [`hw/install/README.md`](../hw/install/README.md) is the design record with the
 > per-arm evidence.  Section [8](#8-what-is-unproven-and-what-a-first-board-attempt-should-watch)
 > lists what a first board attempt should watch for.
@@ -40,6 +40,49 @@ The sequence, and what each step should look like:
 | 4 | let it reboot | **nothing boots.**  No OS, no menu, no error attributable to this project - the disk simply has no legacy boot path yet.  This is expected; see below |
 | 5 | boot the hypervisor stick again, press **`A`**, select the disk the installer just created, press **`I`**, type `INSTALL` | the install screen with the disk list and the selected disk's details; then the confirmation screen naming every byte range; then the result screen: `SUCCEEDED - every write was read back and compared` and `Verdict now: healthy` |
 | 6 | reboot, **remove the stick** | the disk boots on its own: stage 1 -> the ESP's boot sector -> `\EFILDR20` -> DUET -> the boot manager -> `\Sse42HvDxe.efi` -> the OS loader you select.  The OS finishes its own post-reboot installation/OOBE from here |
+
+**The screens, step by step.**  Step 1 is the graphics menu; the install and
+verify screens deliberately run on the 80x25 console, so those captures are the
+text-mode screen the operator sees.
+
+![Step 1: the boot menu at 1024x768 - the logo, the hypervisor status block, the volume/entry table, the key line and the centred countdown](screenshots/bootmenu-1024x768x32.png)
+
+*Step 1.*  The current menu at `23318bd` (graphics capture through Bochs patch
+`0008`; the red `HYPERVISOR BYPASSED` banner is below and in
+[`docs/screenshots/README.md`](screenshots/README.md)).  What to look at: the
+`hypervisor: ACTIVE` line, the table row you are about to boot, and the key
+line.
+
+![The menu when an attached disk's \EFI\BOOT\BOOTX64.EFI was replaced: a red HYPERVISOR BYPASSED band and a warning-red entry row](screenshots/bypass-banner-1024x768x32.png)
+
+*Step 1, the bypass warning.*  If an attached disk carries this project's
+chain but its `\EFI\BOOT\BOOTX64.EFI` is not this menu, the menu flags the
+entry (`!`), prints the two-line red band, and refuses to make it the silent
+timeout choice.
+
+![Step 5: the install screen with the disk list and the verdict column; rows 0 and 1 are the stick, row 2 is the GPT disk (healthy)](screenshots/install-disks-80x25.png)
+
+*Step 5, the list.*  The `[A]` screen as it appears on the stick with the GPT
+disk attached: rows 0 and 1 are the stick itself (`MBR`, `not installable`),
+row 2 is the disk the installer created (`GPT`, `stage1 present`,
+`files match`, **`healthy`**).  Move `Down` to row 2 before pressing `I`/`V` -
+the detail pane in this capture shows the stick, because that is where the
+selection starts.
+
+![Step 5: the same table when the target's \EFI\BOOT\BOOTX64.EFI has been replaced - row 2 reads differ BYPASSED](screenshots/install-bypassed-80x25.png)
+
+*Step 5, the replaced loader.*  The same screen after the target's
+`\EFI\BOOT\BOOTX64.EFI` was replaced in place (same size, one byte different -
+the Windows feature-update / `bcdboot` case).  Row 2 now reads
+`differ  BYPASSED`: that is the `HYPERVISOR BYPASSED` verdict the table is
+meant to surface, and pressing `I` is the repair.
+
+![Step 5 verify: VERIFY ONLY, Verdict now: healthy](screenshots/verify-healthy-80x25.png)
+
+*Step 5, verify.*  `V` on the installed disk's own menu: `VERIFY ONLY (no write
+was performed)`, `Verdict now: healthy`, and the reason line for the incomplete
+backup.  The independent check is the same operation run from the stick (see
+section 5).
 
 Step 3 is only the installer's **first** phase.  Windows Setup partitions and
 copies the image, reboots, and continues from the booted OS (specialisation,
@@ -168,7 +211,7 @@ This matters on the target board more than anywhere else.  `DuetPkg` patch 0003
 (`hw/duet/README.md`) exists because the assumption was that the board's AMI
 BIOS legacy-USB support owns the USB controller before DXE starts, so DUET's own
 UHCI/EHCI stack never sees the stick and what the menu can see is the **BIOS
-boot disk**, surfaced through a CSM `INT 13h` block-I/O driver.  `README.md` Â§8
+boot disk**, surfaced through a CSM `INT 13h` block-I/O driver.  `README.md` §8
 records that attribution as **never proven** (the black screen after DUET's
 console now has a better candidate, the PCI-VGA thunk fault fixed by patch
 0007).  Which volumes the board's menu actually lists is therefore one of the
@@ -345,7 +388,7 @@ future feature updates (a later update may re-run the checks, refuse to service
 the machine, or the OS may start using an instruction the emulator does not
 provide), Microsoft does not support it, and nothing in this repository has
 verified a full Windows 11 installation on this hardware - the furthest verified
-point is the 25H2 WinPE console on the OVMF rig (`README.md` Â§8).
+point is the 25H2 WinPE console on the OVMF rig (`README.md` §8).
 
 ---
 
@@ -576,7 +619,7 @@ PCI-VGA topology, the evidence in `hw/install/README.md` and `docs/CI.md`):
 * **the flow as a whole**: no OS installer has ever run under this chain on real
   hardware, so steps 2-4 - Setup partitioning the disk, Setup's second phase
   booting from the chain - are unproven end to end.  The furthest Windows result
-  is WinPE under the driver on the OVMF rig (`README.md` Â§8), not an
+  is WinPE under the driver on the OVMF rig (`README.md` §8), not an
   installation.
 * **hot-plugging a medium after the menu appears** (section 2).
 * **the native UEFI boot of an installed ESP.**  The same ESP should boot on a
@@ -618,7 +661,7 @@ For the first board session, in the order the flow reaches them:
    `ExitBootServices`, and its compatibility screens and disk driver behaviour on
    this chain have never been observed on silicon.
 
-Where the truth lives: [`README.md` Â§8](../README.md#8-project-status)
+Where the truth lives: [`README.md` §8](../README.md#8-project-status)
 (verified / not verified), [`hw/install/README.md`](../hw/install/README.md)
 (the design record and the per-arm evidence), [`CI.md`](CI.md) (what a green
 check does and does not prove).
@@ -715,6 +758,13 @@ COULD NOT SAVE (Device Error) - read-only medium? These values apply to this ses
 It never fails the boot, never reports "saved", and the log records the status.
 
 ### The settings screen (`C`)
+
+![The settings screen in the 80x25 build: Timeout 10 before the default entry boots, Default entry (1) 1, status line and keys](screenshots/settings-80x25.png)
+
+*The `[C]` page, captured at `23318bd` from a test-only proof build that paints
+it without a keyboard (`-DSSE42HV_BOOTMENU_SETTINGS_PROOF=1`); the screen,
+strings and save path are the shipped code.  The values shown are the defaults
+(10 s / entry 1).  The full row model and what survives what are below.*
 
 ```
 Sse42Hv SETTINGS - stored on the boot medium, not in NVRAM
