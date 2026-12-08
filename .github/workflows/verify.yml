@@ -422,9 +422,7 @@ jobs:
 
       - name: Toolchain
         shell: cmd
-        run: |
-          python --version
-          where cl || echo "cl is not on PATH yet; build.bat loads vcvars itself"
+        run: python --version
 
       - name: Build with MSVC
         shell: cmd
