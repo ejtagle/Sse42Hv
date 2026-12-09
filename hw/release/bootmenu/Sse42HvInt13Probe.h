@@ -48,6 +48,7 @@ typedef struct {
 } INT13_PROBE_DRIVE;
 
 VOID                    Int13ProbeRun (VOID);
+BOOLEAN                 Int13ProbeDone (VOID);
 UINTN                   Int13ProbeCount (VOID);
 CONST INT13_PROBE_DRIVE *Int13ProbeAt (IN UINTN Index);
 CONST CHAR8             *Int13ProbeStatus (VOID);

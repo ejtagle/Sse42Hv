@@ -8329,14 +8329,12 @@ DiagAddInt13Probe (
   CHAR8                    Line[MENU_COLS + 1];
   UINTN                    Index;
 
-  Int13ProbeRun ();
-
   DiagAddLine (
     INSTALL_STYLE_HEADER,
     "BIOS INT13 - live per-drive probe (read-only: LBA 0 reads, no writes)"
     );
 
-  if (Int13ProbeCount () == 0) {
+  if (!Int13ProbeDone () || (Int13ProbeCount () == 0)) {
     DiagAddLine (INSTALL_STYLE_WARN, "  probe did not run: %a", Int13ProbeStatus ());
     return;
   }
@@ -10981,6 +10979,20 @@ UefiMain (
       (UINT32)WwwwWidth
       );
   }
+
+  //
+  // 0c. The live BIOS INT 13h probe MUST run before StartHypervisor(): the
+  //     driver's entry point executes VMXON, and while the CPU is in VMX
+  //     operation CR0.PE must stay set, so AsmThunk16 (which enters real mode
+  //     by clearing CR0.PE) cannot be used afterwards.  The probe is a
+  //     boot-services, pre-VMX measurement; the [D] screen only displays the
+  //     stored table.
+  //
+  Int13ProbeRun ();
+  LogLine ("SSE42HV-BOOTMENU: int13 probe done=%d rows=%d %a",
+           Int13ProbeDone () ? 1 : 0,
+           (UINT32) Int13ProbeCount (),
+           Int13ProbeStatus ());
 
   //
   // 1. Hypervisor first, exactly like the launcher this replaces.  A driver

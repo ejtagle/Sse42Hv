@@ -91,6 +91,7 @@ STATIC UINT8                    *mBounce;
 STATIC IA32_REGISTER_SET        mRealModeState;
 STATIC BOOLEAN                  mThunkReady;
 STATIC BOOLEAN                  mAttempted;
+STATIC BOOLEAN                  mDone;
 STATIC CHAR8                    mStatus[64];
 STATIC INT13_PROBE_DRIVE        mDrives[INT13_PROBE_DRIVES];
 STATIC UINTN                    mDriveCount;
@@ -404,6 +405,18 @@ Int13ProbeReadZero (
   *Kind  = 0;
   ZeroMem (mBounce, 512);
 
+  //
+  // Do not read a drive number the BIOS does not even claim: AH=02h on an
+  // absent floppy can spin for its timeout, and four of those turn the menu's
+  // start-up into a multi-second wait.  A silent number is reported as
+  // "r=--/--", which is the truthful answer.
+  //
+  if (!Result->EddAnswered &&
+      !(Result->TypeKnown && (Result->Type != 0)))
+  {
+    return;
+  }
+
   if (Result->EddSignature && Result->Extended) {
     ZeroMem (mPacket, sizeof (*mPacket));
     mPacket->Size      = (UINT8) sizeof (*mPacket);
@@ -515,6 +528,11 @@ Int13ProbeRun (
   UINTN  Index;
   UINT8  Drive;
 
+  if (mDone) {
+    return;
+  }
+  mDone = TRUE;
+
   mDriveCount = 0;
   ZeroMem (mDrives, sizeof (mDrives));
 
@@ -539,7 +557,17 @@ Int13ProbeRun (
   }
 
   for (Index = 0; Index < mDriveCount; Index++) {
-    if (mDrives[Index].ReadKind == 0) {
+    //
+    // Reset only a drive the BIOS actually claims (a type or an EDD answer)
+    // but cannot read.  A completely silent drive number is not going to
+    // re-appear because of a reset, and probing 16 absent numbers with four
+    // INT 13h calls each is what turns a diagnostic into a long boot on a
+    // real BIOS.
+    //
+    if ((mDrives[Index].ReadKind == 0) &&
+        (mDrives[Index].EddAnswered ||
+         (mDrives[Index].TypeKnown && (mDrives[Index].Type != 0))))
+    {
       Int13ProbeReset (mDrives[Index].Drive, &mDrives[Index]);
     }
   }
@@ -633,6 +661,18 @@ Int13ProbeAt (
     return NULL;
   }
   return &mDrives[Index];
+}
+
+/**
+  TRUE once Int13ProbeRun() has filled the table (even if the thunk failed);
+  the [D] screen only displays, it never calls INT 13h after VMXON.
+**/
+BOOLEAN
+Int13ProbeDone (
+  VOID
+  )
+{
+  return mDone;
 }
 
 /**

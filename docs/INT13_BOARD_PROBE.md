@@ -123,12 +123,16 @@ Then two summary lines:
 
 ### 3.1 Re-enumeration, measured rather than assumed
 
-On the drives that were **not** readable in the first pass, the probe issues
+On the drives that were **not** readable in the first pass **and that the BIOS
+still claims** (a non-zero `AH=15h` type or an EDD answer), the probe issues
 the BIOS's own re-scan primitives: `AH=00h` (reset disk system), `AH=11h`
 (recalibrate), `AH=0Dh` (reset fixed disk, `0x80+` only) and `AH=15h` (get
-drive type).  It then reads sector 0 again on every drive and reports the two
-readable sets.  The boot volume is deliberately **never reset**: a diagnostic
-must not take away the medium that booted the machine.
+drive type).  A completely silent drive number is not reset: four INT 13h
+calls on each absent drive is what turns a diagnostic into a long boot on a
+real BIOS, and a silent number is not going to re-appear.  It then reads
+sector 0 again on every drive and reports the two readable sets.  The boot
+volume is deliberately **never reset**: a diagnostic must not take away the
+medium that booted the machine.
 
 * Sets identical (`unchanged`): this BIOS does not re-enumerate on a reset.
   A newly plugged medium is invisible until the machine is rebooted.  That is
@@ -137,8 +141,11 @@ must not take away the medium that booted the machine.
 * The after set gains a number (`RE-ENUMERATED`): this firmware re-scans on
   one of those calls, and `[R]` can find a newly inserted medium.
 
-The screen is reached with `D`, then `[Any key]` through the pages.  It is
-read-only and can be opened even when the hypervisor refused to start.
+The probe runs **once at menu startup, before the hypervisor's entry point**,
+because that entry point executes `VMXON` and VMX operation forbids clearing
+CR0.PE - the transition `AsmThunk16` needs to enter real mode.  The `[D]`
+screen only displays the stored table; it never calls INT 13h after VMXON.  It
+is read-only and can be opened even when the hypervisor refused to start.
 
 ## 4. The UI now tells the truth
 
