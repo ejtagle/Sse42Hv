@@ -19,8 +19,8 @@ Two things live here:
   and analyser as a whole, and
   [`docs/SPI_ROM_BACKENDS.md`](../../docs/SPI_ROM_BACKENDS.md) for the three
   register sequences, their flashrom/coreboot citations, the safety
-  constraints and what Bochs cannot test.  No CMOS or flash write exists in
-  this milestone.
+  constraints, and what Bochs can and cannot test.  No CMOS or flash write
+  exists in this milestone.
 
 No ROM is committed here.  The file stores only SHA-256 hashes, offsets and
 derived fields.  The ROMs are third-party firmware; reproduce them from the
