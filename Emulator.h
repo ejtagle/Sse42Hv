@@ -36,6 +36,7 @@
 
 #include <Uefi.h>
 #include "X86.h"
+#include "GuestMemory.h"
 
 //
 // Saved guest GPR state.  Filled in by the VM-exit trampoline in
@@ -81,9 +82,49 @@ VmxGetCurrentGuestState (
 #define EMULATOR_STATUS_NM   EFIERR (0x2E02)
 #define EMULATOR_STATUS_XM   EFIERR (0x2E03)
 
+//
+// Backend-supplied guest paging state.
+//
+// The emulator translates guest-linear addresses, so it must know the guest's
+// CR0/CR3/CR4/EFER and CPL.  It consumes a *value*: the backend that owns the
+// guest state registers a provider, and the emulator calls it.  This is the
+// boundary that keeps the emulator backend-agnostic - it never asks whether the
+// caller is VMX or SVM, and no vendor flag exists in Emulator.c.
+//
+//   * The Intel backend keeps its historical behaviour: it registers nothing,
+//     and EmulatorGetPagingState() below runs exactly the code it always ran
+//     (VMCS guest fields while in VMX operation, live registers otherwise).
+//   * The AMD backend registers SvmGetGuestPagingState(), which reads the
+//     VMCB save area.  Without it, the emulator would translate a guest linear
+//     address through the *host's* CR3 in SVM root - the silent-corruption bug
+//     the SVM design names before phase 3 (docs/SVM_DESIGN.md 11.6 item 1).
+//   * The KAT harness registers nothing and therefore keeps the synthetic
+//     live-register path it has always used.
+//
+// Registration is per logical CPU and applies to the CPU that calls it.
+//
+typedef
+EFI_STATUS
+(EFIAPI *EMULATOR_PAGING_STATE_PROVIDER)(
+  IN  VOID                 *Context,
+  OUT GUEST_PAGING_STATE   *State
+  );
+
+VOID
+EmulatorSetPagingStateProvider (
+  IN EMULATOR_PAGING_STATE_PROVIDER  Provider,
+  IN VOID                           *Context
+  );
+
+VOID
+EmulatorClearPagingStateProvider (
+  VOID
+  );
+
 // Guest-linear memory accessors used by all instruction emulators.  These
-// translate with the active VMCS paging state and access guest physical
-// memory through the private VMX-root identity map.
+// translate with the paging state the backend supplies (or, with no provider
+// registered, the historical VMCS/live-register state) and access guest
+// physical memory through the private VMX-root identity map.
 EFI_STATUS
 EmulatorReadGuestMemory (
   IN UINT64 Address, OUT VOID *Buffer, IN UINTN Length

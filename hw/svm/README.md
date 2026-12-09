@@ -8,8 +8,11 @@ this file is only the build/run recipe.
 | file | purpose |
 |---|---|
 | `Svm.h` | packed VMCB control/save structures with every used offset `STATIC_ASSERT`ed; intercept bits; `EXITCODE` values; `SVM_HOST_INFO`, verdict enum, public API |
-| `Svm.c` | `SvmProbeHost` / `SvmClassifyHost` / `SvmVerdictName` / `SvmCpuClassName`, `SvmEnable` / `SvmDisable`, and the minimal VMRUN test (`SSE42HV_SVM_LAUNCH`) |
+| `Svm.c` | `SvmProbeHost` / `SvmClassifyHost` / `SvmVerdictName` / `SvmCpuClassName`, `SvmEnable` / `SvmDisable`, the minimal VMRUN test (`SSE42HV_SVM_LAUNCH`), the per-CPU context/trampoline dispatcher (M2), the backend-supplied paging state, M3a and the EVENTINJ test |
+| `SvmDecode.c`, `SvmDecode.h` | instruction-length decoder for intercepts the emulator does not own (CR/DR, MSR, INVD/WBINVD, INVLPG, CPUID, I/O, HLT, IRET, ...), bounds-checked through the guest's paging; fail-closed on encodings it does not cover |
+| `SvmDecodeTests.h` | generated table of 100 NASM-assembled encodings consumed by the decoder self-test (`tools/svm_decode_corpus.py`) |
 | `SvmAsm_sysv.S`, `SvmAsm_ms.S` | `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` wrappers; exactly one ABI variant emits symbols, selected by `VmxAsmAbi.h` (a root source, staged next to these files) |
+| `SvmExitAsm.S` | the GPR/XMM trampoline around `vmrun` and the C dispatcher |
 | `SvmBuildFlags.h` | committed build policy: `SSE42HV_SVM_LAUNCH 0`, `SSE42HV_SVM_BACKEND 0` |
 
 ## Why the files are not compiled in place
@@ -78,10 +81,32 @@ Measured 2026-12-08 on both (COM2, driver serial):
 
 The full K8 log is committed as `docs/logs/svm-k8-launch-com2.txt` (the raw run also leaves it in `out/svm-k8-launch-evidence.txt`).
 
+Phase 3 rerun (the log in `docs/logs/svm-k8-m3a-com2.txt`):
+
+```powershell
+# 1. the driver, with the bring-up code, into out/svm-p3
+.\.github\scripts\build-profiles.ps1 -EdkRoot <edk2> -RepoRoot . `
+    -OutDir out\svm-p3 -Profiles prod -SvmLaunch
+# 2. an OVMF rig with that driver embedded, into out/svm-p3-rig
+.\.github\scripts\prepare-ovmf.ps1 -EdkRoot <edk2> -RepoRoot . `
+    -OutDir out\svm-p3-rig -Variant launcher -SvmLaunch
+# 3. boot it: cpu: count=2, model=turion64_tyler, COM2 to a file
+```
+
+The harness needs GNU make 3.81 (not 3.80/3.76: their `cmd.exe` quoting mangles
+`-DEFIAPI=__attribute__((ms_abi))`), NASM 3.02 and an `iasl` on `PATH`, and a
+writable `%TEMP%` (the make batch files live there).  Both facts cost a build
+cycle here; they are not special to the SVM code.
+
 ## What this is not
 
 It is not a working AMD-V backend.  `SSE42HV_SVM_BACKEND` is 0, the gate
-refuses on a usable K8/K10 by name, and the minimal guest has no GPR/XMM swap,
-no shadow paging, no dispatch, no instruction-length decoder and no per-CPU
-VMCB/HSAVE.  See `docs/SVM_DESIGN.md` sections 6 and 9 for the exact boundary
-and the next milestone.
+refuses on a usable K8/K10 by name, and the backend still has no shadow paging
+(no `CR0`/`CR3` intercepts), no `VMLOAD`/`VMSAVE`, no guest-launch path after
+`ExitBootServices` and no `M3` (booting the CI launcher).  Phase 3 added the
+pieces those need: a backend-supplied paging state (so the emulator no longer
+translates guest addresses with the host's CR3), `EVENTINJ` (an unemulated
+`#UD` reaches the guest's own IDT handler instead of stopping the run), and the
+instruction-length decoder for intercepts the emulator does not own.  See
+`docs/SVM_DESIGN.md` §11 (phase 2), §12 (phase 3) and §12.6 (the phase-4
+order).

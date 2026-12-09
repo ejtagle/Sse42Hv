@@ -80,6 +80,9 @@
   #
   Svm.c
   Svm.h
+  SvmDecode.c
+  SvmDecode.h
+  SvmDecodeTests.h
   SvmAsm_ms.S
   SvmAsm_sysv.S
   SvmExitAsm.S

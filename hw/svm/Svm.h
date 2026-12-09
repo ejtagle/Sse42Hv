@@ -602,6 +602,16 @@ typedef struct {
   UINT64        SecondExitRip;
   UINT64        UnexpectedExitCode;
   UINT64        GuestRaxAtFirstExit;
+  //
+  // Phase 3 diagnostics: the CPUID length decode (now done by the real
+  // decoder) and a direct one-byte fetch through the same guest-paging path,
+  // so a failure names which of the two broke.
+  //
+  EFI_STATUS    ProbeStatus;
+  UINT8         ProbeByte;
+  EFI_STATUS    DecodeStatus;
+  UINT8         DecodeLength;
+  UINT8         DecodeBytes[2];
 } SVM_LAUNCH_RESULT;
 
 //
@@ -616,7 +626,7 @@ typedef struct {
 // to the 36-bit physical-address limit this CPU generation supports.
 //
 #define SVM_MAX_VCPU             64
-#define SVM_VCPU_BLOCK_PAGES     12
+#define SVM_VCPU_BLOCK_PAGES     16
 #define SVM_VCPU_VMCB_PAGE       0
 #define SVM_VCPU_HSAVE_PAGE      1
 #define SVM_VCPU_IOPM_PAGE       2   ///< 3 pages (12 KiB + 3 bits)
@@ -624,6 +634,18 @@ typedef struct {
 #define SVM_VCPU_CODE_PAGE       7
 #define SVM_VCPU_DATA_PAGE       8
 #define SVM_VCPU_STACK_PAGE      9
+//
+// Phase 3 additions.  The M3a guest runs with 32-bit PAE paging on, so the
+// guest's own page tables (PDPT -> PD -> PT) live in pages it can be pointed
+// at, and two more pages hold a deliberately non-identity-mapped frame and a
+// guest IDT.
+//
+#define SVM_VCPU_PDPT_PAGE       10  ///< 32-byte PAE PDPT (CR3 points here)
+#define SVM_VCPU_PD_PAGE         11  ///< one page-directory page
+#define SVM_VCPU_PT_PAGE         12  ///< one page table (512 x 4 KiB)
+#define SVM_VCPU_DECOY_PAGE      13  ///< X's frame if the host CR3 were used
+#define SVM_VCPU_IDT_PAGE        14  ///< the injection guest's own IDT (2 KiB)
+#define SVM_VCPU_SPARE_PAGE      15
 
 //
 // M2 guest: the values and the encoding.
@@ -682,6 +704,9 @@ typedef struct {
   UINT8               *Hsaved;     ///< VA of Published.HsavedPhysical
   UINT8               *Code;
   UINT8               *Data;
+  UINT8               *Idt;        ///< phase 3: the injection guest's IDT page
+  UINT8               *Decoy;      ///< phase 3: the non-identity frame's VA
+  UINT64              BlockPhysical;
   UINT64              HsavedRipExpected;
 } SVM_VCPU;
 
@@ -714,6 +739,130 @@ typedef struct {
   BOOLEAN     HsavedRspMatches;  ///< HsavedRsp == the host RSP at VMRUN
   BOOLEAN     HsavedRaxMatches;  ///< HsavedRax == the VMCB physical address
 } SVM_M2_RESULT;
+
+//
+// ---------------------------------------------------------------------------
+// Phase 3: guest memory operands (M3a), EVENTINJ, and the length decoder.
+// ---------------------------------------------------------------------------
+//
+// The M3a guest runs with 32-bit PAE paging on.  It reads its POPCNT and CRC32
+// *sources* through a guest virtual address X that its own page tables map to a
+// different guest physical frame Y (the non-identity mapping), while the native
+// stores and the self-check use identity-mapped addresses.  X is chosen to be
+// the physical address of a driver-owned decoy page, so a control run with the
+// backend hook removed - where the emulator would translate X through the
+// host's CR3 - reads a known different value instead of Y.
+//
+//   guest virtual X  = the physical address of the decoy page
+//   guest physical Y = the data page (holds the real POPCNT/CRC32 sources)
+//
+// Both are below 4 GiB so the 32-bit guest can name them.
+//
+#define SVM_M3A_DATA_POPCNT_SRC   0   ///< 0x12345678, read through guest paging
+#define SVM_M3A_DATA_CRC32_SRC    4   ///< 0x11223344, read through guest paging
+#define SVM_M3A_DATA_POPCNT_RES   8   ///< native store of the emulated result
+#define SVM_M3A_DATA_CRC32_RES    12
+#define SVM_M3A_DATA_VERDICT      16  ///< 1 = both correct (guest's own compare)
+#define SVM_M3A_DATA_DECODE_LEN   20  ///< decoder length at virtual X (from the driver)
+#define SVM_M3A_DATA_DECODE_OK    24  ///< 1 = decoder returned success
+
+//
+// The decoy page's contents: values whose architectural answers differ from the
+// real sources, so a host-CR3 translation is visible as a wrong value rather
+// than as "probably wrong".
+//
+#define SVM_M3A_DECOY_POPCNT      0xFFFFFFFFu  ///< popcount 32, not 13
+#define SVM_M3A_DECOY_CRC32       0x00000000u  ///< not 0x11223344
+
+//
+// Injection guest: the guest installs its own IDT (LIDT from guest memory),
+// executes UD2, and the driver injects the #UD through VMCB.EVENTINJ.  The
+// handler writes the marker below into the data page, advances the saved EIP
+// past the two-byte UD2 and IRETs; the guest then writes the continue marker.
+//
+#define SVM_INJ_DATA_UD_MARK      0   ///< handler ran
+#define SVM_INJ_DATA_CONTINUE     4   ///< guest resumed after IRET
+#define SVM_INJ_DATA_IDTR         8   ///< 6-byte LIDT operand: limit, base
+#define SVM_INJ_DATA_GDT          0x200 ///< 3 descriptors: null, code 0x08, data 0x10
+#define SVM_INJ_UD_MARK_VALUE     0x5EED1234u
+#define SVM_INJ_CONTINUE_VALUE    0xC0DE5678u
+#define SVM_INJ_UD2_OFFSET        0x40  ///< code offset of the UD2 instruction
+#define SVM_INJ_HANDLER_OFFSET    0x50  ///< code offset of the #UD handler
+#define SVM_INJ_IDT_VECTOR        6
+
+typedef struct {
+  BOOLEAN     Attempted;
+  EFI_STATUS  Status;
+  UINT32      CpuIndex;
+  UINT64      VmcbPhysical;
+  UINT64      HsavedPhysical;
+  UINT64      Cr3Guest;          ///< the PAE PDPT physical address in the VMCB
+  UINT64      GuestVirtual;      ///< X: the non-identity guest virtual address
+  UINT64      GuestPhysical;     ///< Y: the frame X must resolve to
+  UINT64      DecoyPhysical;     ///< the frame X resolves to through host CR3
+  UINT32      Exits;
+  UINT32      UdExits;
+  UINT32      HltExits;
+  UINT32      OtherExits;
+  UINT32      Emulated;
+  UINT64      FirstUdRip;
+  UINT64      SecondUdRip;
+  UINT64      GuestPopcnt;       ///< as the guest read it back
+  UINT64      GuestCrc32;
+  UINT64      GuestVerdict;
+  UINT8       DecodeLength;      ///< decoder result for virtual address X
+  BOOLEAN     DecodeOk;
+  //
+  // The control run: same guest, same bytes, backend hook NOT registered.  A
+  // wrong value or a fault here is what makes the hook load-bearing.
+  //
+  BOOLEAN     ControlRan;
+  EFI_STATUS  ControlStatus;
+  UINT32      ControlExits;
+  UINT32      ControlUdExits;
+  UINT32      ControlHltExits;
+  UINT32      ControlOtherExits;
+  UINT32      ControlEmulated;
+  UINT64      ControlPopcnt;
+  UINT64      ControlCrc32;
+  UINT64      ControlVerdict;
+  BOOLEAN     ControlFaulted;
+  UINT64      ControlFaultVector;
+  UINT64      ControlFaultCr2;
+} SVM_M3A_RESULT;
+
+typedef struct {
+  BOOLEAN     Attempted;
+  EFI_STATUS  Status;
+  UINT32      CpuIndex;
+  UINT64      VmcbPhysical;
+  UINT64      HsavedPhysical;
+  UINT32      Exits;
+  UINT32      UdExits;
+  UINT32      HltExits;
+  UINT32      OtherExits;
+  UINT32      Emulated;
+  UINT32      Injected;          ///< events the dispatcher injected into the guest
+  UINT64      FirstExitCode;
+  UINT64      IdtBase;           ///< as the guest's LIDT left it in the VMCB
+  UINT32      IdtLimit;
+  UINT64      HandlerMarker;     ///< written by the guest's own #UD handler
+  UINT64      ContinueMarker;    ///< written by the guest after IRET
+  UINT64      UdRip;             ///< RIP of the intercepted UD2
+} SVM_INJECT_RESULT;
+
+typedef struct {
+  UINT32      Cases;
+  UINT32      Passed;
+  UINT32      Failed;
+  BOOLEAN     Ran;
+  CHAR8       FirstFailure[32];
+  UINT8       FirstFailureMode;
+  UINT8       FirstFailureExpected;
+  UINT8       FirstFailureActual;
+  EFI_STATUS  FirstFailureStatus;
+  BOOLEAN     BoundsCheckOk;    ///< a truncated fetch must fault, not decode
+} SVM_DECODE_RESULT;
 
 extern SVM_VCPU  gSvmVcpu[SVM_MAX_VCPU];
 
@@ -753,6 +902,58 @@ EFI_STATUS
 SvmRunEmulationTestAllCpus (
   OUT SVM_M2_RESULT  *Results,
   OUT UINTN          *CpuCount
+  );
+
+/**
+  M3a: run the POPCNT/CRC32 memory-operand guest (32-bit PAE paging on, the
+  sources behind a non-identity mapping) with the SVM paging-state provider
+  registered, then run the same guest again with the provider cleared as a
+  control.  The first run must produce the architectural values; the control
+  must produce a different value or a fault - otherwise the hook is not what
+  makes the translation correct.
+
+  @param[out] Result  Filled on return (Attempted is set even on failure).
+**/
+EFI_STATUS
+SvmRunMemoryOperandTest (
+  OUT SVM_M3A_RESULT  *Result
+  );
+
+/**
+  The M3a two-CPU proof: this CPU first, then every AP when EFI_MP_SERVICES is
+  available.  Each CPU has its own VMCB, page tables and decoy page.
+**/
+EFI_STATUS
+SvmRunMemoryOperandTestAllCpus (
+  OUT SVM_M3A_RESULT  *Results,
+  OUT UINTN           *CpuCount
+  );
+
+/**
+  EVENTINJ: run the injection guest.  The guest installs its own IDT, executes
+  UD2; the dispatcher finds no emulation for it, sets VMCB.EVENTINJ and resumes.
+  The guest's #UD handler must run, record a marker, skip the UD2 and IRET, and
+  the guest must record the continue marker before HLT.
+**/
+EFI_STATUS
+SvmRunInjectionTest (
+  OUT SVM_INJECT_RESULT  *Result
+  );
+
+EFI_STATUS
+SvmRunInjectionTestAllCpus (
+  OUT SVM_INJECT_RESULT  *Results,
+  OUT UINTN              *CpuCount
+  );
+
+/**
+  Decoder self-test: decode the NASM-assembled encodings in SvmDecodeTests.h
+  through a flat fetch callback, then decode one encoding through the M3a
+  guest's own page tables.  Pure software; no VMRUN.
+**/
+VOID
+SvmRunDecoderSelfTest (
+  OUT SVM_DECODE_RESULT  *Result
   );
 
 /**
