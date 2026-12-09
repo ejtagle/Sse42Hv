@@ -224,6 +224,13 @@ Int13ProbeInit (
   mThunk.RealModeBufferSize = EFI_PAGES_TO_SIZE (INT13_PROBE_PAGES);
   mThunk.ThunkAttributes    = 0;
   AsmPrepareThunk16 (&mThunk);
+  //
+  // AsmThunk16() reads the register set from RealModeState; AsmPrepareThunk16()
+  // does not initialise the pointer, so leaving it NULL makes the first call
+  // read address 0 - the hang this probe originally caused on the first CI
+  // arm.  It is set once; Int13ProbeCall() overwrites the structure per call.
+  //
+  mThunk.RealModeState = &mRealModeState;
 
   mStub   = mLowBuffer + INT13_PROBE_STUB_OFFSET;
   mPacket = (INT13_PROBE_EDD_PACKET *) (mLowBuffer + INT13_PROBE_PACKET_OFFSET);
