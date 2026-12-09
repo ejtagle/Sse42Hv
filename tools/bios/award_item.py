@@ -222,9 +222,36 @@ VTX_TITLES = (
     "vanderpool",
 )
 
+# AMD's vocabulary, measured on the ASUS K8/K10 boards: Award writes
+# "AMD Virtualization", AMI writes "Secure Virtual Machine Mode" (and the
+# short "SVM Mode"/"SVM").  Whole-string only, so the help sentences that
+# contain those words are not titles.
+AMD_TITLES = (
+    "virtualization",
+    "virtualization technology",
+    "svm mode",
+    "svm",
+)
+AMD_BARE_TITLES = (
+    "secure virtual machine mode",
+    "secure virtual machine",
+    "svm mode",
+    "svm",
+)
+
+
+def title_is_amd(text):
+    body = text.strip().rstrip(" .,:;")
+    low = body.lower()
+    if low.startswith("amd "):
+        return low[4:] in AMD_TITLES
+    return low in AMD_BARE_TITLES
+
 
 def title_is_vtx(text):
     """The title grammar, minus the localisation variants the C analyser lacks."""
+    if title_is_amd(text):
+        return True
     body = text.strip().rstrip(" .,:;")
     low = body.lower()
     for prefix in ("intel(r) ", "intel "):

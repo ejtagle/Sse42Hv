@@ -355,6 +355,173 @@ VtxTitleIsVtx (
   if ((Body == 2) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"VT", 2)) {
     return TRUE;
   }
+
+  //
+  // AMD's vocabulary.  Three spellings are measured in the K8/K10 corpus:
+  //
+  //   `AMD Virtualization`           Award 6.00PG on the ASUS M2A-VM and
+  //                                  Crosshair (the string precedes the help
+  //                                  sentence "Enabling processor
+  //                                  virtualization ...");
+  //   `Secure Virtual Machine Mode`  AMI on the ASUS M3A32-MVP Deluxe (its help
+  //                                  string is "Enable/Disable\rSecure Virtual
+  //                                  Machine\rMode (SVM)", a different string);
+  //   `SVM Mode` / `SVM`             the short form some AMI AMD builds use.
+  //
+  // The AMD title is not "Virtualization Technology": on these boards that
+  // phrase belongs to the Intel item (or to the help text), so it is not
+  // accepted bare.  Whole-string matching is what keeps the help sentence out.
+  //
+  if ((At == 0) && (Len >= 4) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"AMD ", 4))
+  {
+    UINT32  AmdBody;
+
+    AmdBody = Len - 4;
+    if ((AmdBody == 14) &&
+        VtxEqualsNoCase (Text + 4, (CONST UINT8 *)"Virtualization", 14))
+    {
+      return TRUE;
+    }
+    if ((AmdBody == 29) &&
+        VtxEqualsNoCase (Text + 4, (CONST UINT8 *)"Virtualization Technology", 25))
+    {
+      return TRUE;
+    }
+    if (((AmdBody == 8) && VtxEqualsNoCase (Text + 4, (CONST UINT8 *)"SVM Mode", 8)) ||
+        ((AmdBody == 3) && VtxEqualsNoCase (Text + 4, (CONST UINT8 *)"SVM", 3)))
+    {
+      return TRUE;
+    }
+  }
+  if ((Body == 27) &&
+      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Secure Virtual Machine Mode", 27))
+  {
+    return TRUE;
+  }
+  if ((Body == 22) &&
+      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Secure Virtual Machine", 22))
+  {
+    return TRUE;
+  }
+  if ((Body == 8) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"SVM Mode", 8)) {
+    return TRUE;
+  }
+  if ((Body == 3) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"SVM", 3)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  Does one complete string name an AMD SVM setup item?
+
+  The measured spellings are `AMD Virtualization` (Award 6.00PG on the ASUS
+  M2A-VM and Crosshair), `Secure Virtual Machine Mode` (AMI on the M3A32-MVP
+  Deluxe) and the short `SVM Mode` / `SVM`.  The grammar is whole-string, so
+  the help sentences that contain these words are not titles.
+**/
+STATIC
+BOOLEAN
+VtxTitleIsAmd (
+  IN CONST UINT8  *Text,
+  IN UINT32       Len
+  )
+{
+  UINT32  At;
+  UINT32  Body;
+
+  while (Len != 0) {
+    UINT8  Last;
+
+    Last = Text[Len - 1];
+    if ((Last == ' ') || (Last == '\t') || (Last == '.') || (Last == ',') ||
+        (Last == ':') || (Last == ';'))
+    {
+      Len--;
+    } else {
+      break;
+    }
+  }
+  if (Len == 0) {
+    return FALSE;
+  }
+
+  At = 0;
+  if ((Len >= 4) && VtxEqualsNoCase (Text, (CONST UINT8 *)"AMD ", 4)) {
+    At   = 4;
+    Body = Len - 4;
+    if ((Body == 14) &&
+        VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Virtualization", 14))
+    {
+      return TRUE;
+    }
+    if ((Body == 29) &&
+        VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Virtualization Technology", 25))
+    {
+      return TRUE;
+    }
+    if (((Body == 8) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"SVM Mode", 8)) ||
+        ((Body == 3) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"SVM", 3)))
+    {
+      return TRUE;
+    }
+    return FALSE;
+  }
+  Body = Len;
+  if ((Body == 27) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"Secure Virtual Machine Mode", 27))
+  {
+    return TRUE;
+  }
+  if ((Body == 22) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"Secure Virtual Machine", 22))
+  {
+    return TRUE;
+  }
+  if ((Body == 8) && VtxEqualsNoCase (Text, (CONST UINT8 *)"SVM Mode", 8)) {
+    return TRUE;
+  }
+  if ((Body == 3) && VtxEqualsNoCase (Text, (CONST UINT8 *)"SVM", 3)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  Find the next complete, NUL-terminated string that is an AMD SVM item title.
+**/
+STATIC
+BOOLEAN
+VtxFindAmdTitleString (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  IN  UINT32       From,
+  OUT UINT32       *FoundAt
+  )
+{
+  UINT32  At;
+  UINT32  End;
+
+  At = From;
+  while (At < Size) {
+    if ((At != 0) && (Data[At - 1] != 0)) {
+      At++;
+      continue;
+    }
+    End = At;
+    while ((End < Size) && (Data[End] != 0)) {
+      End++;
+    }
+    if (End >= Size) {
+      return FALSE;
+    }
+    if ((End > At) && VtxTitleIsAmd (Data + At, End - At)) {
+      *FoundAt = At;
+      return TRUE;
+    }
+    At = End + 1;
+  }
   return FALSE;
 }
 
@@ -2052,6 +2219,21 @@ MapAddClaim (
   }
 
   //
+  // The AMD direct gate is one item read by the code; a setup token that
+  // decodes to exactly the same bit is the same item read through the token
+  // API, not a second claimant.  It corroborates the gate instead of
+  // colliding with it.
+  //
+  if (Result->MapGateKnown &&
+      (StartBit == Result->MapGateStartBit) &&
+      (Width == Result->MapGateWidth))
+  {
+    AddEvidence (Result, "amd.bitmap.token_agrees", VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, Site, Token, StartBit);
+    return;
+  }
+
+  //
   // The fifth check: does this item claim the derived bit?  The comparison is
   // on bank-absolute bit intervals, so a field that spans two bytes is tested
   // over both and a standard-bank byte never collides with the same relative
@@ -2183,7 +2365,10 @@ STATIC
 VOID
 AmiBuildMap (
   IN  CONST VTX_SLAB       *Slab,
-  IN  OUT VTX_ROM_ANALYSIS *Result
+  IN  OUT VTX_ROM_ANALYSIS *Result,
+  IN  BOOLEAN              GateKnown,
+  IN  UINT16               GateStartBit,
+  IN  UINT8                GateWidth
   )
 {
   UINT32  Scan;
@@ -2193,6 +2378,14 @@ AmiBuildMap (
   UINT32  ReaderAddress;
 
   MapReset (Result, FALSE);
+
+  //
+  // Register the AMD direct gate before the token walk, so a token that reads
+  // the same item is treated as agreement rather than as a collision.
+  //
+  Result->MapGateKnown    = GateKnown;
+  Result->MapGateStartBit = GateStartBit;
+  Result->MapGateWidth    = GateWidth;
 
   if (Result->SetupReaderAddress == 0) {
     return;
@@ -2221,9 +2414,18 @@ AmiBuildMap (
   //
   // The writer's own token is a claim too - it is the item being derived.  It
   // is added explicitly even when the scan did not see the writer's own site
-  // (it always does, but the map must not depend on scan order).
+  // (it always does, but the map must not depend on scan order).  A direct
+  // AMD gate has no token (0), and a synthetic claim at byte 0 would be a
+  // phantom item, so it is skipped.
   //
-  MapAddToken (Result, Result->SetupToken, Result->TokenSites[0]);
+  if (Result->SetupToken != 0) {
+    MapAddToken (Result, Result->SetupToken, Result->TokenSites[0]);
+  }
+
+  if (GateKnown) {
+    MapAddClaim (Result, 0, (UINT8)VTX_CLAIM_AMD_CMOS, Result->SvmGateSite,
+                 GateStartBit, GateWidth, TRUE);
+  }
 
   MapResolve (Result);
 }
@@ -3517,9 +3719,1375 @@ AmiFindChecksums (
 
 //
 // ---------------------------------------------------------------------------
-// 7. AMI: the whole path
+// 6b. AMD SVM: the VM_CR writer (MSR 0xC0010114) and its setup gate
 // ---------------------------------------------------------------------------
 //
+// The Intel gate is MSR 0x3A; the AMD gate is VM_CR, MSR 0xC0010114:
+//
+//   bit 4  SVMDIS  1 = SVM disabled
+//   bit 3  LOCK    1 = SVMDIS cannot be changed until reset
+//
+// A BIOS that "disables AMD-V" sets SVMDIS and LOCK.  A BIOS that leaves VM_CR
+// alone lets software set EFER.SVME itself, which is the better outcome and is
+// reported as NO_GATE.  The writer shapes in the measured K8/K10 corpus are:
+//
+//   * bts/btr on AX (M3A32-MVP Deluxe): `mov ecx,0xC0010114; rdmsr; btr ax,4;
+//     ... bts ax,4; bts ax,3; wrmsr` - a conditional writer whose path follows
+//     a setup bit;
+//   * bts on AX, unconditional once the setup bit is set (M2A-VM, Crosshair):
+//     `mov ecx,VM_CR; rdmsr; bts eax,4; bts eax,3; wrmsr`, reached from a
+//     caller that tests the item first;
+//   * or/and immediate forms (`or eax,0x18`, `and eax,~0x10`, `or eax,0x08`)
+//     which the task names; they are accepted by the same bit parser.
+//
+// The setup gate itself is read in one of three ways, all measured or named:
+//   * the AMI token shape (`mov ax,<token>; lcall <setup reader>`) - the same
+//     arithmetic and the same four gates as the Intel path;
+//   * a direct call gate (`mov ax,(mask << 8) | index; call <CMOS helper>`) -
+//     the Award 6.00PG shape on the ASUS AMD boards;
+//   * an inline read (`mov al,<index>; out 0x70; in al,0x71; bt ax,<bit>`).
+//
+// The bit map and the checksum are properties of the image, not of the gate,
+// so they run unchanged on every AMD answer that has a CMOS byte.
+//
+
+#define VTX_AMD_WINDOW  0x100u
+
+typedef struct {
+  UINT32   Site;          ///< first `mov ecx,0xC0010114` of the routine
+  UINT32   Sites[VTX_MAX_WRITERS];  ///< all VM_CR sites that reach the same wrmsr
+  UINT32   SiteCount;
+  UINT32   Wrmsr;         ///< the `wrmsr` every site reaches
+  UINT32   GateSite;      ///< the `mov ax,<imm>` / `mov al,<imm>` of the gate
+  UINT32   GateReader;    ///< token shape: the setup-reader entry
+  UINT32   TestSite;      ///< the instruction whose flag the gate branch tests
+  UINT16   Token;         ///< token shape: the setup token
+  UINT8    Index;         ///< direct shape: the logical CMOS byte
+  UINT16   Mask;          ///< direct shape: the mask at that byte
+  UINT8    GateValue;     ///< gate value that selects the SVMDIS-setting path
+  UINT8    Source;        ///< VTX_AMD_GATE_SOURCE
+  UINT32   ValueMax;      ///< expected VM_CR value on the SVMDIS path
+  UINT32   ValueMin;      ///< expected value on the other path (0 if it skips)
+  BOOLEAN  HasOther;
+} VTX_AMD_WRITER;
+
+/**
+  Is the instruction at At preceded by an operand-size override (0x66)?
+**/
+STATIC
+BOOLEAN
+AmdOperand32 (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32  Cursor;
+
+  Cursor = At;
+  while ((Cursor < CodeSize) && VtxInsnPrefix (Code[Cursor])) {
+    if (Code[Cursor] == 0x66) {
+      return TRUE;
+    }
+    Cursor++;
+  }
+  return FALSE;
+}
+
+/**
+  Is Mask a contiguous field?  On success *Bit is its lowest bit and *Width its
+  bit count.  A non-contiguous mask is not a setup item.
+**/
+STATIC
+BOOLEAN
+AmdMaskField (
+  IN  UINT16  Mask,
+  OUT UINT8   *Bit,
+  OUT UINT8   *Width
+  )
+{
+  UINT8  Low;
+  UINT8  Wide;
+
+  if (Mask == 0) {
+    return FALSE;
+  }
+  Low  = VtxLowestBit (Mask);
+  Wide = VtxFieldWidth (Mask, Low);
+  if ((Wide == 0) ||
+      (((UINT16)(((1u << Wide) - 1u) << Low)) != Mask))
+  {
+    return FALSE;
+  }
+  *Bit   = Low;
+  *Width = Wide;
+  return TRUE;
+}
+
+/**
+  Does the code at Addr look like a CMOS read helper?
+
+  The measured Award helper (raw 0xE2B80 / 0xE6F40) starts with the standard
+  bank pair and continues into the extended pair, so either pair is evidence.
+  A `ret` close by keeps a random byte pair from qualifying.
+**/
+STATIC
+BOOLEAN
+AmdCmosHelperAt (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       Addr
+  )
+{
+  UINT32  At;
+  UINT32  Limit;
+  BOOLEAN SawOut70;
+  BOOLEAN SawIn71;
+  BOOLEAN SawOut72;
+  BOOLEAN SawIn73;
+  BOOLEAN SawRet;
+
+  if ((Addr >= CodeSize) || ((Addr + 0x40u) > CodeSize)) {
+    return FALSE;
+  }
+  SawOut70 = FALSE;
+  SawIn71  = FALSE;
+  SawOut72 = FALSE;
+  SawIn73  = FALSE;
+  SawRet   = FALSE;
+  Limit    = Addr + 0x40u;
+  for (At = Addr; (At + 1) < Limit; At++) {
+    if ((Code[At] == 0xE6) && (Code[At + 1] == 0x70)) {
+      SawOut70 = TRUE;
+    }
+    if ((Code[At] == 0xE4) && (Code[At + 1] == 0x71)) {
+      SawIn71 = TRUE;
+    }
+    if ((Code[At] == 0xE6) && (Code[At + 1] == 0x72)) {
+      SawOut72 = TRUE;
+    }
+    if ((Code[At] == 0xE4) && (Code[At + 1] == 0x73)) {
+      SawIn73 = TRUE;
+    }
+    if (Code[At] == 0xC3) {
+      SawRet = TRUE;
+    }
+  }
+  if (!SawRet) {
+    return FALSE;
+  }
+  return (BOOLEAN)((SawOut70 && SawIn71) || (SawOut72 && SawIn73));
+}
+
+/**
+  Resolve a near or far call to a CMOS helper.
+
+  A near call is a 16-bit segment-relative transfer, so its target is
+  `(call + 3 + rel16) & 0xFFFF` inside whatever segment the code is mapped at.
+  The segment base is not stored in the call; the four bases Award and AMI
+  images use (0xE0000, 0xF0000, 0xD0000 and 0xC0000) are tried, and the helper
+  content decides.  The absolute file offset is tried too, for callers that
+  pass a flat buffer.
+**/
+STATIC
+BOOLEAN
+AmdResolveCall (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       CallAt,
+  OUT UINT32       *Target
+  )
+{
+  UINT32   Rel;
+  UINT32   Raw;
+  UINT32   Addr;
+  UINT32   Bases[5];
+  UINT32   Index;
+  UINT16   Off;
+  UINT16   Seg;
+
+  if ((CallAt + 3) > CodeSize) {
+    return FALSE;
+  }
+  if (Code[CallAt] == 0xE8) {
+    Rel = (UINT32)Code[CallAt + 1] | ((UINT32)Code[CallAt + 2] << 8);
+    Raw = (CallAt + 3 + Rel) & 0xFFFFu;
+    Bases[0] = 0xE0000u;
+    Bases[1] = 0xF0000u;
+    Bases[2] = 0xD0000u;
+    Bases[3] = 0xC0000u;
+    Bases[4] = 0;
+    for (Index = 0; Index < 5; Index++) {
+      Addr = Bases[Index] + Raw;
+      if ((Addr < CodeSize) && AmdCmosHelperAt (Code, CodeSize, Addr)) {
+        *Target = Addr;
+        return TRUE;
+      }
+    }
+    Addr = CallAt + 3 + Rel;
+    if ((Addr < CodeSize) && AmdCmosHelperAt (Code, CodeSize, Addr)) {
+      *Target = Addr;
+      return TRUE;
+    }
+    return FALSE;
+  }
+  if (Code[CallAt] == 0x9A) {
+    if ((CallAt + 5) > CodeSize) {
+      return FALSE;
+    }
+    Off = VtxLe16 (Code + CallAt + 1);
+    Seg = VtxLe16 (Code + CallAt + 3);
+    Addr = ((UINT32)Seg << 4) + Off;
+    if ((Addr < CodeSize) && AmdCmosHelperAt (Code, CodeSize, Addr)) {
+      *Target = Addr;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
+  Find a bit test/compare that consumes a byte-wide setup answer.
+
+  `bt ax,<n>` (0F BA E0 n), `test al,<mask>` (A8 n / F6 C0 n) and
+  `and al,<mask>` (24 n) are the shapes the corpus uses.  The mask is returned
+  as a contiguous field; the caller rejects a non-contiguous one.
+**/
+STATIC
+BOOLEAN
+AmdFindBitTest (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       From,
+  IN  UINT32       To,
+  OUT UINT32       *TestAt,
+  OUT UINT16       *Mask
+  )
+{
+  UINT32  At;
+  UINT32  Limit;
+  UINT8   Op;
+
+  Limit = To;
+  if (Limit > (From + 0x18u)) {
+    Limit = From + 0x18u;
+  }
+  if (Limit > CodeSize) {
+    Limit = CodeSize;
+  }
+  for (At = From; (At + 1) < Limit; At++) {
+    Op = Code[At];
+    if ((Op == 0x0F) && ((At + 3) < Limit) && (Code[At + 1] == 0xBA) &&
+        ((Code[At + 2] == 0xE0) || (Code[At + 2] == 0xE8)))
+    {
+      if (Code[At + 3] < 16) {
+        *TestAt = At;
+        *Mask   = (UINT16)(1u << Code[At + 3]);
+        return TRUE;
+      }
+    }
+    if ((Op == 0xA8) || ((Op == 0x24) && ((At + 1) < Limit)) ||
+        ((Op == 0xF6) && ((At + 2) < Limit) && (Code[At + 1] == 0xC0)))
+    {
+      UINT32  ImmAt;
+
+      ImmAt = At + 1;
+      if (Op == 0xF6) {
+        ImmAt = At + 2;
+      }
+      if ((Code[ImmAt] != 0) && (Code[ImmAt] != 0xFF)) {
+        *TestAt = At;
+        *Mask   = Code[ImmAt];
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+/**
+  Walk the bit operations that touch VM_CR bits 3/4 between two offsets.
+
+  The set/clear masks are reconstructed from every accepted operation, not
+  from one encoding: `bts`/`btr` on AX or EAX, `or`/`and` with an 8-, 16- or
+  32-bit immediate.  Only bits 3 and 4 are kept; the rest of VM_CR is not this
+  gate.
+**/
+STATIC
+BOOLEAN
+AmdBitsBetween (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       From,
+  IN  UINT32       To,
+  OUT UINT32       *SetMask,
+  OUT UINT32       *ClearMask,
+  OUT UINT32       *OpCount
+  )
+{
+  UINT32   At;
+  UINT32   Length;
+  UINT32   OpAt;
+  UINT8    Op;
+  UINT8    Op2;
+  UINT8    ModRm;
+  UINT8    Reg;
+  UINT8    Rm;
+  UINT8    Mod;
+  UINT32   Value;
+  UINT32   Bit;
+  BOOLEAN  Operand32;
+
+  *SetMask   = 0;
+  *ClearMask = 0;
+  *OpCount   = 0;
+  At = From;
+  while (At < To) {
+    Length = VtxInsnLength (Code, CodeSize, At);
+    if (Length == 0) {
+      break;
+    }
+    OpAt = VtxOpcodeAt (Code, CodeSize, At);
+    if (OpAt == VTX_OFFSET_NONE) {
+      break;
+    }
+    Op       = Code[OpAt];
+    Operand32 = AmdOperand32 (Code, CodeSize, At);
+
+    if ((Op == 0x0F) && ((OpAt + 1) < CodeSize) && (Code[OpAt + 1] == 0xBA) &&
+        ((OpAt + 3) < CodeSize))
+    {
+      ModRm = Code[OpAt + 2];
+      Mod   = (UINT8)(ModRm >> 6);
+      Reg   = (UINT8)((ModRm >> 3) & 7);
+      Rm    = (UINT8)(ModRm & 7);
+      if ((Mod == 3) && (Rm == 0) && ((Reg == 5) || (Reg == 6))) {
+        Bit = Code[OpAt + 3];
+        if (Bit < 32) {
+          if (Reg == 5) {
+            *SetMask |= (1u << Bit);
+          } else {
+            *ClearMask |= (1u << Bit);
+          }
+          (*OpCount)++;
+        }
+      }
+    } else if ((Op == 0x0D) || (Op == 0x25)) {         // or/and ax/eax,imm
+      if (Operand32) {
+        if ((OpAt + 5) <= CodeSize) {
+          Value = VtxLe32 (Code + OpAt + 1);
+          if (Op == 0x0D) {
+            *SetMask |= Value;
+          } else {
+            *ClearMask |= Value;
+          }
+          (*OpCount)++;
+        }
+      } else {
+        if ((OpAt + 3) <= CodeSize) {
+          Value = VtxLe16 (Code + OpAt + 1);
+          if (Op == 0x0D) {
+            *SetMask |= Value;
+          } else {
+            *ClearMask |= Value;
+          }
+          (*OpCount)++;
+        }
+      }
+    } else if ((Op == 0x0C) || (Op == 0x24)) {         // or/and al,imm8
+      if ((OpAt + 2) <= CodeSize) {
+        Value = Code[OpAt + 1];
+        if (Op == 0x0C) {
+          *SetMask |= Value;
+        } else {
+          *ClearMask |= Value;
+        }
+        (*OpCount)++;
+      }
+    } else if ((Op == 0x80) || (Op == 0x83)) {         // or/and r/m8/r/m16,imm8
+      if ((OpAt + 3) <= CodeSize) {
+        ModRm = Code[OpAt + 1];
+        Mod   = (UINT8)(ModRm >> 6);
+        Reg   = (UINT8)((ModRm >> 3) & 7);
+        Rm    = (UINT8)(ModRm & 7);
+        if ((Mod == 3) && (Rm == 0) && ((Reg == 1) || (Reg == 4))) {
+          Op2   = Code[OpAt + 2];
+          Value = Op2;
+          if ((Op == 0x83) && Operand32 && ((Op2 & 0x80u) != 0)) {
+            Value |= 0xFFFFFF00u;
+          }
+          if (Reg == 1) {
+            *SetMask |= Value;
+          } else {
+            *ClearMask |= Value;
+          }
+          (*OpCount)++;
+        }
+      }
+    }
+    At += Length;
+  }
+
+  *SetMask   &= 0x18u;
+  *ClearMask &= 0x18u;
+  return (BOOLEAN)(*SetMask != 0 || *ClearMask != 0);
+}
+
+/**
+  The first `wrmsr` at an instruction boundary after Site.
+**/
+STATIC
+UINT32
+AmdFindWrmsr (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       Site
+  )
+{
+  UINT32  At;
+  UINT32  Limit;
+  UINT32  Length;
+  UINT32  OpAt;
+
+  Limit = Site + VTX_AMD_WINDOW;
+  if (Limit > CodeSize) {
+    Limit = CodeSize;
+  }
+  At = Site;
+  while (At < Limit) {
+    Length = VtxInsnLength (Code, CodeSize, At);
+    if (Length == 0) {
+      break;
+    }
+    OpAt = VtxOpcodeAt (Code, CodeSize, At);
+    if ((OpAt != VTX_OFFSET_NONE) && ((OpAt + 1) < CodeSize) &&
+        (Code[OpAt] == 0x0F) && (Code[OpAt + 1] == 0x30))
+    {
+      return OpAt;
+    }
+    At += Length;
+  }
+  return VTX_OFFSET_NONE;
+}
+
+/**
+  Is the instruction at At `mov ecx,0xC0010114`?  Both encodings occur: a
+  32-bit `mov ecx,imm32` without a prefix in 32-bit code, and the same with the
+  0x66 operand-size override in 16-bit code.
+**/
+STATIC
+BOOLEAN
+AmdVmCrAt (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       At,
+  OUT UINT32       *Length
+  )
+{
+  if (((At + 6) <= CodeSize) &&
+      (Code[At] == 0x66) && (Code[At + 1] == 0xB9) &&
+      (Code[At + 2] == 0x14) && (Code[At + 3] == 0x01) &&
+      (Code[At + 4] == 0x01) && (Code[At + 5] == 0xC0))
+  {
+    *Length = 6;
+    return TRUE;
+  }
+  if (((At + 5) <= CodeSize) &&
+      (Code[At] == 0xB9) && (Code[At + 1] == 0x14) && (Code[At + 2] == 0x01) &&
+      (Code[At + 3] == 0x01) && (Code[At + 4] == 0xC0))
+  {
+    *Length = 5;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  Does the CPUID block at At test CPUID.80000001H:ECX[2]?  Also recognises the
+  CPUID.80000008H feature test the Award AMD builds put in front of the gate,
+  and records it separately (it is not the architectural SVM bit).
+**/
+STATIC
+BOOLEAN
+AmdCpuidTest (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       At,
+  OUT UINT32       *TestAt,
+  OUT BOOLEAN      *SvmBit
+  )
+{
+  UINT32  Scan;
+  UINT32  Limit;
+  UINT8   Op;
+
+  *TestAt = VTX_OFFSET_NONE;
+  *SvmBit = FALSE;
+  Scan    = At + 7;                 // after mov eax,imm32 ; cpuid
+  Limit   = Scan + 0x18u;
+  if (Limit > CodeSize) {
+    Limit = CodeSize;
+  }
+  for (; Scan < Limit; Scan++) {
+    Op = Code[Scan];
+    if ((Op == 0x0F) && ((Scan + 3) < CodeSize) && (Code[Scan + 1] == 0xBA) &&
+        (Code[Scan + 2] == 0xE1) && (Code[Scan + 3] == 0x02))
+    {
+      *TestAt = Scan;
+      *SvmBit = TRUE;
+      return TRUE;
+    }
+    if ((Op == 0xF6) && ((Scan + 2) < CodeSize) && (Code[Scan + 1] == 0xC1) &&
+        ((Code[Scan + 2] & 0x04u) != 0))
+    {
+      *TestAt = Scan;
+      *SvmBit = TRUE;
+      return TRUE;
+    }
+    if ((Op == 0x83) && ((Scan + 2) < CodeSize) && (Code[Scan + 1] == 0xE1) &&
+        (Code[Scan + 2] == 0x04))
+    {
+      *TestAt = Scan;
+      *SvmBit = TRUE;
+      return TRUE;
+    }
+    if ((Op == 0xF7) && ((Scan + 4) < CodeSize) && (Code[Scan + 1] == 0xC1) &&
+        (Code[Scan + 2] == 0x04) && (Code[Scan + 3] == 0x00))
+    {
+      *TestAt = Scan;
+      *SvmBit = TRUE;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
+  Find the CPUID capability tests in a window.  The architectural SVM bit is
+  CPUID.80000001H:ECX[2]; the Award builds also test CPUID.80000008H before
+  reading the setup item, which is recorded as supporting evidence only.
+**/
+STATIC
+VOID
+AmdFindCpuid (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       From,
+  IN  UINT32       To,
+  OUT UINT32       *SvmSite,
+  OUT UINT32       *OtherSite
+  )
+{
+  UINT32   At;
+  UINT32   TestAt;
+  BOOLEAN  SvmBit;
+
+  for (At = From; ((At + 7) <= To) && ((At + 7) <= CodeSize); At++) {
+    if ((Code[At] != 0xB8) || (Code[At + 1] != 0x01) || (Code[At + 2] != 0x00) ||
+        (Code[At + 3] != 0x00) || (Code[At + 4] != 0x80) ||
+        (Code[At + 5] != 0x0F) || (Code[At + 6] != 0xA2))
+    {
+      continue;
+    }
+    if (AmdCpuidTest (Code, CodeSize, At, &TestAt, &SvmBit) && SvmBit &&
+        (*SvmSite == VTX_OFFSET_NONE))
+    {
+      *SvmSite = At;
+    }
+  }
+  for (At = From; ((At + 7) <= To) && ((At + 7) <= CodeSize); At++) {
+    if ((Code[At] != 0xB8) || (Code[At + 1] != 0x08) || (Code[At + 2] != 0x00) ||
+        (Code[At + 3] != 0x00) || (Code[At + 4] != 0x80) ||
+        (Code[At + 5] != 0x0F) || (Code[At + 6] != 0xA2))
+    {
+      continue;
+    }
+    if (*OtherSite == VTX_OFFSET_NONE) {
+      *OtherSite = At;
+    }
+  }
+}
+
+/**
+  Resolve a short-branch target to a file offset.
+
+  A 16-bit branch carries a segment-relative displacement, so the raw target
+  must be rebased by the segment the code is mapped at.  The four bases the
+  measured Award/AMI tails use are tried, and the one closest to the branch is
+  taken: the target of a setup gate is in the same routine, not four segments
+  away.  This is what stops 0xCF39 (a plausible offset elsewhere in a 1 MiB
+  file) from being mistaken for the target of a branch at 0xECF14.
+**/
+STATIC
+UINT32
+AmdBranchTarget (
+  IN UINT32  BranchAt,
+  IN UINT8   Rel,
+  IN UINT32  CodeSize
+  )
+{
+  UINT32  Raw;
+  UINT32  Bases[5];
+  UINT32  Index;
+  UINT32  Addr;
+  UINT32  Best;
+  UINT32  BestDistance;
+  UINT32  Distance;
+
+  Raw        = (BranchAt + 2 + (UINT32)Rel) & 0xFFFFu;
+  Bases[0]   = 0xE0000u;
+  Bases[1]   = 0xF0000u;
+  Bases[2]   = 0xD0000u;
+  Bases[3]   = 0xC0000u;
+  Bases[4]   = 0;
+  Best       = 0xFFFFFFFFu;
+  BestDistance = 0xFFFFFFFFu;
+  for (Index = 0; Index < 5; Index++) {
+    Addr = Bases[Index] + Raw;
+    if (Addr >= CodeSize) {
+      continue;
+    }
+    Distance = (Addr > BranchAt) ? (Addr - BranchAt) : (BranchAt - Addr);
+    if (Distance < BestDistance) {
+      BestDistance = Distance;
+      Best         = Addr;
+    }
+  }
+  if (Best == 0xFFFFFFFFu) {
+    return (BranchAt + 2 + (UINT32)Rel);
+  }
+  return Best;
+}
+
+/**
+  Does control starting at Target reach a `bts`/`or` that sets SVMDIS before
+  the writer's `wrmsr`?  This is how the gate branch's direction is decided:
+  the branch target is either the SVMDIS-setting path or the skip.
+**/
+STATIC
+BOOLEAN
+AmdPathSetsSvmd (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       Target,
+  IN UINT32       Wrmsr
+  )
+{
+  UINT32   Limit;
+  UINT32   SetMask;
+  UINT32   ClearMask;
+  UINT32   Ops;
+
+  if ((Target >= Wrmsr) || (Target >= CodeSize)) {
+    return FALSE;
+  }
+  Limit = Wrmsr + 4u;
+  if (Limit > CodeSize) {
+    Limit = CodeSize;
+  }
+  //
+  // Walk the path once with the bit parser: any set of bit 4 before the wrmsr
+  // means this target is the SVMDIS-setting path.  The parser stops at a byte
+  // it cannot measure, which is the safe failure for a shape check.
+  //
+  SetMask   = 0;
+  ClearMask = 0;
+  Ops       = 0;
+  (VOID)AmdBitsBetween (Code, CodeSize, Target, Limit, &SetMask, &ClearMask, &Ops);
+  return (BOOLEAN)((SetMask & 0x10u) != 0);
+}
+
+/**
+  Decode the conditional branch that follows a gate test.
+
+  *TrueValue is the tested value that takes the branch.  Only the equality and
+  carry forms are accepted: a magnitude branch is not a setup gate.
+**/
+STATIC
+BOOLEAN
+AmdBranchAfterTest (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       TestAt,
+  OUT UINT32       *BranchAt,
+  OUT UINT8        *TrueValue
+  )
+{
+  UINT32  At;
+  UINT32  Length;
+  UINT32  Limit;
+  UINT8   Op;
+
+  Length = VtxInsnLength (Code, CodeSize, TestAt);
+  if (Length == 0) {
+    return FALSE;
+  }
+  At    = TestAt + Length;
+  Limit = At + 8u;
+  if (Limit > CodeSize) {
+    Limit = CodeSize;
+  }
+  for (; (At + 1) < Limit; At++) {
+    Op = Code[At];
+    if ((Op < 0x70) || (Op > 0x7F)) {
+      continue;
+    }
+    if ((Op == 0x70) || (Op == 0x71) || (Op == 0x72) || (Op == 0x73)) {
+      //
+      // JO/JNO/JB/JAE.  Only JB (0x72) and JAE (0x73) are meaningful after a
+      // bit test; 0x70/0x71 are accepted for the same solved flag (a bit test
+      // sets CF and clears OF, so they are degenerate but harmless).
+      //
+      *BranchAt  = At;
+      *TrueValue = (UINT8)((Op == 0x72) ? 1 : 0);
+      return TRUE;
+    }
+    if ((Op == 0x74) || (Op == 0x75)) {
+      *BranchAt  = At;
+      *TrueValue = (UINT8)((Op == 0x75) ? 1 : 0);
+      return TRUE;
+    }
+    return FALSE;
+  }
+  return FALSE;
+}
+
+/**
+  Locate the setup gate near one VM_CR writer.
+
+  Candidates are scored by distance to the writer's first `mov ecx` site; the
+  nearest one wins.  A call gate's target must contain the CMOS port pairs, and
+  an inline gate's index/mask are the instruction immediates.  A `mov ax,imm16`
+  whose callee is not a CMOS helper is the AMI token shape, and its token is
+  kept for the existing arithmetic.
+**/
+STATIC
+BOOLEAN
+AmdFindGate (
+  IN  CONST UINT8   *Code,
+  IN  UINT32        CodeSize,
+  IN  UINT32        Site,
+  IN  UINT32        Wrmsr,
+  IN  OUT VTX_AMD_WRITER *Writer
+  )
+{
+  UINT32   From;
+  UINT32   To;
+  UINT32   At;
+  UINT32   Scan;
+  UINT32   Imm;
+  UINT32   CallAt;
+  UINT32   Target;
+  UINT32   BestDistance;
+  UINT32   Distance;
+  UINT32   TestAt;
+  UINT16   Mask;
+  UINT8    Bit;
+  UINT8    Width;
+  UINT8    Index;
+  UINT8    Port70;
+  UINT8    Port72;
+  UINT8    In71;
+  UINT8    In73;
+  BOOLEAN  Found;
+
+  From = (Site > VTX_AMD_WINDOW) ? (Site - VTX_AMD_WINDOW) : 0;
+  To   = Wrmsr + 0x40u;
+  if (To > CodeSize) {
+    To = CodeSize;
+  }
+  BestDistance = 0xFFFFFFFFu;
+  Found        = FALSE;
+
+  //
+  // 1. Inline read: mov al,<index>; out 0x70/0x72; in al,0x71/0x73; test/bt.
+  //
+  for (At = From; (At + 3) < To; At++) {
+    if (Code[At] != 0xB0) {
+      continue;
+    }
+    Index = Code[At + 1];
+    Port70 = 0;
+    Port72 = 0;
+    In71   = 0;
+    In73   = 0;
+    for (Scan = At + 2; ((Scan + 1) < To) && (Scan < (At + 0x20u)); Scan++) {
+      if ((Code[Scan] == 0xE6) && (Code[Scan + 1] == 0x70)) {
+        Port70 = 1;
+      }
+      if ((Code[Scan] == 0xE6) && (Code[Scan + 1] == 0x72)) {
+        Port72 = 1;
+      }
+      if ((Code[Scan] == 0xE4) && (Code[Scan + 1] == 0x71)) {
+        In71 = 1;
+      }
+      if ((Code[Scan] == 0xE4) && (Code[Scan + 1] == 0x73)) {
+        In73 = 1;
+      }
+    }
+    if ((Index < 0x80) && !(Port70 && In71)) {
+      continue;
+    }
+    if ((Index >= 0x80) && !(Port72 && In73)) {
+      continue;
+    }
+    if (!AmdFindBitTest (Code, CodeSize, At + 2, To, &TestAt, &Mask)) {
+      continue;
+    }
+    if (!AmdMaskField (Mask, &Bit, &Width)) {
+      continue;
+    }
+    Distance = (At > Site) ? (At - Site) : (Site - At);
+    if (Distance < BestDistance) {
+      BestDistance       = Distance;
+      Writer->GateSite   = At;
+      Writer->TestSite   = TestAt;
+      Writer->Index      = Index;
+      Writer->Mask       = Mask;
+      Writer->Source     = (UINT8)VTX_AMD_GATE_CMOS_INLINE;
+      Found              = TRUE;
+    }
+  }
+
+  //
+  // 2. Call gate: mov ax,(mask << 8) | index; call <CMOS helper>, or the AMI
+  //    token shape `mov ax,<token>; lcall F000:<setup reader>`.
+  //
+  for (At = From; (At + 8) <= To; At++) {
+    if (Code[At] != 0xB8) {
+      continue;
+    }
+    if ((At + 1) >= CodeSize) {
+      continue;
+    }
+    CallAt  = At + 3;
+    Imm     = (UINT32)Code[At + 1] | ((UINT32)Code[At + 2] << 8);
+    if ((Code[CallAt] != 0xE8) && (Code[CallAt] != 0x9A)) {
+      continue;
+    }
+    if (AmdResolveCall (Code, CodeSize, CallAt, &Target)) {
+      Index = (UINT8)(Imm & 0xFFu);
+      Mask  = (UINT16)(Imm >> 8);
+      if (!AmdMaskField (Mask, &Bit, &Width)) {
+        continue;
+      }
+      Distance = (At > Site) ? (At - Site) : (Site - At);
+      if (Distance < BestDistance) {
+        BestDistance     = Distance;
+        Writer->GateSite = At;
+        Writer->TestSite = CallAt + 3u;
+        Writer->Index    = Index;
+        Writer->Mask     = Mask;
+        Writer->Source   = (UINT8)VTX_AMD_GATE_CMOS_IMM;
+        Writer->GateReader = Target;
+        Found            = TRUE;
+      }
+      continue;
+    }
+    //
+    // No CMOS helper: a far call into F000 is the AMI setup reader, and the
+    // immediate is a setup token.  (The measured AMD token shape is the far
+    // call AMI uses; a near call whose target is a setup reader would need the
+    // decoder arithmetic proved at the target, and no image uses it.)
+    //
+    if (Code[CallAt] == 0x9A) {
+      UINT16  Seg;
+      UINT16  Off;
+
+      Off = VtxLe16 (Code + CallAt + 1);
+      Seg = VtxLe16 (Code + CallAt + 3);
+      if (Seg != 0xF000) {
+        continue;
+      }
+      Distance = (At > Site) ? (At - Site) : (Site - At);
+      if (Distance < BestDistance) {
+        BestDistance     = Distance;
+        Writer->GateSite = At;
+        Writer->TestSite = CallAt + 5u;
+        Writer->Token    = (UINT16)Imm;
+        Writer->GateReader = 0xF0000000u | Off;
+        Writer->Source   = (UINT8)VTX_AMD_GATE_TOKEN;
+        Found            = TRUE;
+      }
+    }
+  }
+
+  if (!Found) {
+    return FALSE;
+  }
+
+  //
+  // The gate value that selects the SVMDIS-setting path.  The branch target is
+  // the SVMDIS path when it sets bit 4 before the wrmsr; otherwise the branch
+  // skips the writer and the fall-through is the SVMDIS path.
+  //
+  if (Writer->TestSite != VTX_OFFSET_NONE) {
+    UINT32  BranchAt;
+    UINT8   TrueValue;
+
+    if (AmdBranchAfterTest (Code, CodeSize, Writer->TestSite, &BranchAt, &TrueValue)) {
+      UINT32  TargetOffset;
+
+      TargetOffset = AmdBranchTarget (BranchAt, Code[BranchAt + 1], CodeSize);
+      if (AmdPathSetsSvmd (Code, CodeSize, TargetOffset, Wrmsr)) {
+        Writer->GateValue = TrueValue;
+      } else {
+        Writer->GateValue = (UINT8)(1u - TrueValue);
+      }
+    } else {
+      Writer->GateValue = 1;
+    }
+  } else {
+    Writer->GateValue = 1;
+  }
+  return TRUE;
+}
+
+
+
+/**
+  Guess the AMI setup-reader entry without an MSR-0x3A writer.
+
+  The AMD direct-gate images still carry a setup token inventory: `mov
+  ax,<token>; lcall F000:<reader>` appears once per question.  The reader is
+  the target that appears most often, by a wide margin (165 sites versus 16 for
+  the runner-up on the M3A32-MVP Deluxe).  This is only used to enumerate the
+  setup-item map, never to derive the AMD gate itself: the gate's byte and mask
+  are the instruction immediates.  A weak majority is refused (the map stays
+  UNKNOWN), so a mis-guess cannot manufacture a collision.
+**/
+STATIC
+UINT32
+AmiGuessSetupReader (
+  IN  CONST VTX_SLAB  *Slab,
+  OUT UINT32          *Sites
+  )
+{
+  UINT16   Targets[32];
+  UINT32   Counts[32];
+  UINT32   Count;
+  UINT32   At;
+  UINT16   Target;
+  UINT32   Index;
+  UINT32   Best;
+  UINT16   BestTarget;
+
+  Count      = 0;
+  *Sites     = 0;
+  Best       = 0;
+  BestTarget = 0;
+  for (At = 0; (At + 7) < Slab->Size; At++) {
+    if ((Slab->Data[At] != 0xB8) || (Slab->Data[At + 3] != 0x9A) ||
+        (Slab->Data[At + 6] != 0x00) || (Slab->Data[At + 7] != 0xF0))
+    {
+      continue;
+    }
+    Target = VtxLe16 (Slab->Data + At + 4);
+    for (Index = 0; Index < Count; Index++) {
+      if (Targets[Index] == Target) {
+        Counts[Index]++;
+        break;
+      }
+    }
+    if ((Index == Count) && (Count < 32)) {
+      Targets[Count] = Target;
+      Counts[Count]  = 1;
+      Count++;
+    }
+    (*Sites)++;
+  }
+  for (Index = 0; Index < Count; Index++) {
+    if (Counts[Index] > Best) {
+      Best       = Counts[Index];
+      BestTarget = Targets[Index];
+    }
+  }
+  //
+  // A single call is not an inventory; eight is the measured gap between the
+  // reader (165) and the second target (16), halved.
+  //
+  if (Best < 8) {
+    return 0;
+  }
+  return 0xF0000000u | (UINT32)BestTarget;
+}
+
+/**
+  Scan one code buffer for VM_CR writers.
+
+  Every `mov ecx,0xC0010114` site is followed to the first `wrmsr` at an
+  instruction boundary; sites that reach the same `wrmsr` are one conditional
+  writer (M3A32 has two: the `btr` path and the `bts` path).  A site that never
+  reaches a `wrmsr` is a read-only site and is counted, not used.  A `wrmsr`
+  that does not touch LOCK or SVMDIS is not this gate.
+**/
+STATIC
+BOOLEAN
+AmdScanWriters (
+  IN  CONST UINT8          *Code,
+  IN  UINT32               CodeSize,
+  IN  OUT VTX_ROM_ANALYSIS *Result,
+  OUT VTX_AMD_WRITER       *Writers,
+  IN  UINT32               Capacity,
+  OUT UINT32               *WriterCount,
+  OUT UINT32               *ReadSites,
+  OUT BOOLEAN              *SawVmCr,
+  OUT BOOLEAN              *SawShape
+  )
+{
+  UINT32          Sites[32];
+  UINT32          SiteCount;
+  UINT32          At;
+  UINT32          Length;
+  UINT32          Wrmsr;
+  UINT32          GroupWrmsr[16];
+  UINT32          GroupFirst[16];
+  UINT32          GroupSites[16][VTX_MAX_WRITERS];
+  UINT32          GroupSiteCount[16];
+  UINT32          GroupCount;
+  UINT32          Group;
+  UINT32          Index;
+  UINT32          SetMask;
+  UINT32          ClearMask;
+  UINT32          OpCount;
+  UINT32          CpuidSite;
+  UINT32          CpuidOther;
+  VTX_AMD_WRITER  *Writer;
+
+  *WriterCount = 0;
+  *ReadSites   = 0;
+  *SawVmCr     = FALSE;
+  *SawShape    = FALSE;
+  SiteCount    = 0;
+  GroupCount   = 0;
+
+  At = 0;
+  while ((At + 5) <= CodeSize) {
+    if (AmdVmCrAt (Code, CodeSize, At, &Length)) {
+      *SawVmCr = TRUE;
+      if (SiteCount < 32) {
+        Sites[SiteCount] = At;
+        SiteCount++;
+      }
+      At += Length;
+      continue;
+    }
+    At++;
+  }
+
+  for (Index = 0; Index < SiteCount; Index++) {
+    Wrmsr = AmdFindWrmsr (Code, CodeSize, Sites[Index]);
+    if (Wrmsr == VTX_OFFSET_NONE) {
+      (*ReadSites)++;
+      continue;
+    }
+    for (Group = 0; Group < GroupCount; Group++) {
+      if (GroupWrmsr[Group] == Wrmsr) {
+        break;
+      }
+    }
+    if (Group == GroupCount) {
+      if (GroupCount >= 16) {
+        *SawShape = TRUE;
+        break;
+      }
+      GroupWrmsr[Group]     = Wrmsr;
+      GroupFirst[Group]     = Sites[Index];
+      GroupSiteCount[Group] = 0;
+      GroupCount++;
+    }
+    if (Sites[Index] < GroupFirst[Group]) {
+      GroupFirst[Group] = Sites[Index];
+    }
+    if (GroupSiteCount[Group] < VTX_MAX_WRITERS) {
+      GroupSites[Group][GroupSiteCount[Group]] = Sites[Index];
+      GroupSiteCount[Group]++;
+    }
+  }
+
+  for (Group = 0; Group < GroupCount; Group++) {
+    SetMask   = 0;
+    ClearMask = 0;
+    OpCount   = 0;
+    if (!AmdBitsBetween (Code, CodeSize, GroupFirst[Group], GroupWrmsr[Group],
+                         &SetMask, &ClearMask, &OpCount))
+    {
+      //
+      // It writes VM_CR but not LOCK/SVMDIS: a different VM_CR field, not the
+      // SVM gate.
+      //
+      (*ReadSites)++;
+      continue;
+    }
+    if (*WriterCount >= Capacity) {
+      *SawShape = TRUE;
+      break;
+    }
+    Writer = &Writers[*WriterCount];
+    VtxZero (Writer, sizeof (*Writer));
+    Writer->Site      = GroupFirst[Group];
+    Writer->Wrmsr     = GroupWrmsr[Group];
+    Writer->SiteCount = GroupSiteCount[Group];
+    for (Index = 0; Index < GroupSiteCount[Group]; Index++) {
+      Writer->Sites[Index] = GroupSites[Group][Index];
+    }
+    Writer->ValueMax = SetMask & 0x18u;
+    Writer->ValueMin = (SetMask & ~ClearMask) & 0x18u;
+    Writer->HasOther = (BOOLEAN)(Writer->ValueMin != Writer->ValueMax);
+
+    if (!AmdFindGate (Code, CodeSize, Writer->Site, Writer->Wrmsr, Writer)) {
+      Writer->Source = (UINT8)VTX_AMD_GATE_NONE;
+      *SawShape      = TRUE;
+    } else if ((Writer->Source == (UINT8)VTX_AMD_GATE_CMOS_IMM) ||
+               (Writer->Source == (UINT8)VTX_AMD_GATE_CMOS_INLINE))
+    {
+      UINT32  BranchAt;
+      UINT8   TrueValue;
+
+      if (AmdBranchAfterTest (Code, CodeSize, Writer->TestSite, &BranchAt,
+                              &TrueValue))
+      {
+        UINT32  TargetOffset;
+
+        TargetOffset = AmdBranchTarget (BranchAt, Code[BranchAt + 1], CodeSize);
+        if (!AmdPathSetsSvmd (Code, CodeSize, TargetOffset, Writer->Wrmsr)) {
+          //
+          // The branch skips the writer: the other path writes nothing.
+          //
+          Writer->ValueMin = 0;
+          Writer->HasOther = TRUE;
+        }
+      }
+    }
+
+    CpuidSite  = VTX_OFFSET_NONE;
+    CpuidOther = VTX_OFFSET_NONE;
+    AmdFindCpuid (Code, CodeSize,
+                  (Writer->Site > VTX_AMD_WINDOW) ? (Writer->Site - VTX_AMD_WINDOW) : 0,
+                  Writer->Wrmsr + 0x20u, &CpuidSite, &CpuidOther);
+    if ((CpuidSite != VTX_OFFSET_NONE) && (Result->SvmCpuidSite == 0)) {
+      Result->SvmCpuidCheck = TRUE;
+      Result->SvmCpuidSite  = CpuidSite;
+    }
+    if ((CpuidOther != VTX_OFFSET_NONE) && (Result->SvmCpuidOtherSite == 0)) {
+      Result->SvmCpuidOtherCheck = TRUE;
+      Result->SvmCpuidOtherSite  = CpuidOther;
+    }
+
+    AddEvidence (Result, "amd.vm_cr.writer", GroupFirst[Group], VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, Writer->Site,
+                 ((Writer->ValueMax << 8) | Writer->ValueMin));
+    AddEvidence (Result, "amd.vm_cr.bits", GroupFirst[Group], VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, SetMask, ClearMask);
+    (*WriterCount)++;
+  }
+  if (*ReadSites > Result->SvmReadSites) {
+    Result->SvmReadSites = *ReadSites;
+  }
+  return (BOOLEAN)(*WriterCount != 0);
+}
+
+/**
+  The positive NO_GATE answer: the image tests CPUID.80000001H:ECX[2] and
+  never writes VM_CR, so software can set EFER.SVME with no CMOS change.
+**/
+STATIC
+BOOLEAN
+AmdNoGate (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN UINT32                CpuidSite
+  )
+{
+  Result->Target    = VTX_TARGET_AMD_SVM;
+  Result->SvmNoGate = TRUE;
+  Result->Presence  = VTX_ITEM_ABSENT;
+  Result->Refused   = FALSE;
+  Result->Refusal   = VTX_OK;
+  Result->Reason    = VtxRefusalName (VTX_OK);
+  AddEvidence (Result, "amd.no_vm_cr_writer", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, 0, 0);
+  AddEvidence (Result, "amd.cpuid.svm", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, CpuidSite, 0);
+  return TRUE;
+}
+
+/**
+  Apply one AMD writer on the AMI core.
+
+  The token gate runs the same four gates as the Intel path (token decoder,
+  bank route, cross-check, checksum) and the same map.  The direct gates have
+  no token arithmetic to prove, so the byte and mask are the instruction's own
+  immediates; the checksum and the map still run, and the map's collision test
+  treats a token that decodes to the gate's bit as the same item.
+**/
+STATIC
+BOOLEAN
+AmdApplyAmi (
+  IN  CONST UINT8          *Rom,
+  IN  UINT32               RomSize,
+  IN  CONST VTX_SLAB       *Slab,
+  IN  UINT32               RunStart,
+  IN  UINT32               RunEnd,
+  IN  CONST VTX_AMI_PART   *Parts,
+  IN  UINT32               PartCount,
+  IN  VTX_WORKSPACE        *Work,
+  IN  OUT VTX_ROM_ANALYSIS *Result,
+  IN  CONST VTX_AMD_WRITER *Writer
+  )
+{
+  UINT32         Index;
+  UINT32         PartDataSize;
+  UINT32         Consumed;
+  CONST UINT8    *PartData;
+  VTX_LH5_STATUS Lh5Status;
+  BOOLEAN        StringFound;
+  UINT16         CrossToken;
+  UINT32         CrossSite;
+  UINT32         GateStartBit;
+  UINT8          Bit;
+
+  Result->SvmWriterCount     = 1;
+  Result->SvmWriterSites[0]  = Writer->Site;
+  Result->SvmWrmsrSites[0]   = Writer->Wrmsr;
+  Result->SvmCrValueExpected = Writer->ValueMax;
+  Result->SvmCrValueOther    = Writer->ValueMin;
+  Result->SvmCrValueHasOther = Writer->HasOther;
+  Result->SvmGateSource      = (VTX_AMD_GATE_SOURCE)Writer->Source;
+  Result->SvmGateSite        = Writer->GateSite;
+  Result->SvmGateValue       = Writer->GateValue;
+
+  if (Writer->Source == (UINT8)VTX_AMD_GATE_TOKEN) {
+    TokenToCmos (Writer->Token, &Result->Bank, &Result->CmosIndex,
+                 &Result->CmosBit, &Result->FieldWidth, &Result->CmosMask);
+    Result->SetupToken         = Writer->Token;
+    Result->SetupReaderAddress = Writer->GateReader;
+    Result->TokenSites[0]      = Writer->GateSite;
+    AddEvidence (Result, "amd.token", Writer->GateSite, VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, Writer->Token, Writer->GateReader);
+    if (!AmiCheckDecoder (Slab, RunStart, RunEnd, Result)) {
+      Refuse (Result, VTX_REFUSED_AMD_GATE_SHAPE,
+              "the AMD token gate's setup arithmetic was not located");
+      return FALSE;
+    }
+    if ((Result->Bank == VTX_BANK_EXTENDED) &&
+        !AmiCheckBankRoute (Slab, RunStart, RunEnd, Result))
+    {
+      Refuse (Result, VTX_REFUSED_AMD_GATE_SHAPE,
+              "the AMD token gate maps to the extended bank but the 0x72/0x73 route was not located");
+      return FALSE;
+    }
+    AmiBuildMap (Slab, Result, FALSE, 0, 0);
+    if (!AmiCrossCheck (Slab, Result, Writer->Token, Result->FieldWidth,
+                        Writer->GateReader, Writer->SiteCount, Writer->Sites,
+                        &CrossToken, &CrossSite))
+    {
+      Refuse (Result, VTX_REFUSED_AMD_GATE_SHAPE,
+              "no second setup token of a different width corroborates the AMD token gate");
+      return FALSE;
+    }
+    Result->CrossCheckToken = CrossToken;
+    Result->CrossCheckSite  = CrossSite;
+  } else {
+    Bit = VtxLowestBit (Writer->Mask);
+    Result->CmosMask   = Writer->Mask;
+    Result->CmosBit    = Bit;
+    Result->FieldWidth = VtxFieldWidth (Writer->Mask, Bit);
+    Result->Bank       = (VTX_CMOS_BANK)(
+      (Writer->Index >= 0x80) ? VTX_BANK_EXTENDED : VTX_BANK_STANDARD);
+    //
+    // The byte in the instruction is the logical byte; the extended arm stores
+    // index-0x80 and is reached through 0x72/0x73 by the same helper.
+    //
+    Result->CmosIndex = (Result->Bank == VTX_BANK_EXTENDED) ?
+                        (UINT8)(Writer->Index - 0x80u) : Writer->Index;
+    GateStartBit = (UINT32)Writer->Index * 8u + Bit;
+    Result->SetupReaderAddress = AmiGuessSetupReader (Slab, &Index);
+    if (Result->SetupReaderAddress != 0) {
+      AddEvidence (Result, "amd.setup_reader.guessed", VTX_OFFSET_NONE,
+                   VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+                   Result->SetupReaderAddress, Index);
+    }
+    AmiBuildMap (Slab, Result, TRUE, (UINT16)GateStartBit, Result->FieldWidth);
+  }
+
+  AddEvidence (Result, "amd.gate", Writer->GateSite, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, Writer->Source,
+               ((UINT32)Result->CmosIndex << 16) | Result->CmosMask);
+  AddEvidence (Result, "amd.gate.value", Writer->GateSite, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, Writer->GateValue, Writer->ValueMax);
+
+  if (!AmiFindChecksums (Slab, RunStart, RunEnd, Result)) {
+    Refuse (Result, VTX_REFUSED_AMD_CHECKSUM_NOT_COVER,
+            "the AMD gate byte's checksum writer or exclusion table was not located");
+    return FALSE;
+  }
+  if (Result->Refused) {
+    if ((Result->Refusal == VTX_REFUSED_AMI_NO_CHECKSUM) ||
+        (Result->Refusal == VTX_REFUSED_AMI_CHECKSUM_NOT_COVER))
+    {
+      Refuse (Result, VTX_REFUSED_AMD_CHECKSUM_NOT_COVER,
+              "the AMD gate byte is outside the image's checksum coverage or excluded from it");
+    }
+    return FALSE;
+  }
+
+  //
+  // The item title, from the image's own string table.  The AMD vocabulary is
+  // "Secure Virtual Machine Mode" (AMI) and "AMD Virtualization" (Award); both
+  // are in VtxTitleIsVtx.
+  //
+  StringFound = FALSE;
+  for (Index = 0; Index < PartCount; Index++) {
+    if (Parts[Index].PartId != 0x21) {
+      continue;
+    }
+    if (!AmiDecodePartEx (Rom, RomSize, &Parts[Index], Work, &PartData,
+                          &PartDataSize, &Consumed, &Lh5Status))
+    {
+      continue;
+    }
+    if (VtxFindAmdTitleString (PartData, PartDataSize, 0, &CrossSite)) {
+      AddEvidence (Result, "amd.item_string", VTX_OFFSET_NONE,
+                   Parts[Index].DataOffset, CrossSite, 0, PartDataSize);
+      StringFound = TRUE;
+      break;
+    }
+  }
+  if (!StringFound) {
+    if (Result->MapVerdict == VTX_MAP_FREE) {
+      Result->Presence = VTX_ITEM_HIDDEN;
+      AddEvidence (Result, "amd.item.hidden", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, Writer->GateSite,
+                   ((UINT32)Result->CmosIndex << 16) | Result->CmosMask, 0);
+    } else {
+      Result->Presence = VTX_ITEM_UNKNOWN;
+    }
+    Refuse (Result, VTX_REFUSED_AMD_NO_ITEM_STRING,
+            "no decoded string table carries an AMD SVM item title");
+    return FALSE;
+  }
+  Result->Presence = VTX_ITEM_VISIBLE;
+
+  if (Result->MapVerdict == VTX_MAP_COLLIDES) {
+    CHAR8  Detail[96];
+
+    Detail[0] = 0;
+    VtxAppendText (Detail, sizeof (Detail), "AMD gate at CMOS ");
+    VtxAppendHex (Detail, sizeof (Detail), Result->CmosIndex, 2);
+    VtxAppendText (Detail, sizeof (Detail), "/");
+    VtxAppendHex (Detail, sizeof (Detail), Result->CmosBit, 1);
+    VtxAppendText (Detail, sizeof (Detail), " is also claimed by token ");
+    VtxAppendHex (Detail, sizeof (Detail), Result->MapCollisionToken, 4);
+    Refuse (Result, VTX_REFUSED_AMD_MAP_COLLIDES, Detail);
+    return FALSE;
+  }
+
+  Result->Target  = VTX_TARGET_AMD_SVM;
+  Result->Refused = FALSE;
+  Result->Refusal = VTX_OK;
+  Result->Reason  = VtxRefusalName (VTX_OK);
+  return TRUE;
+}
 
 STATIC
 BOOLEAN
@@ -3665,6 +5233,103 @@ AmiAnalyse (
   //
   AmiFindWriters (&Slab, Result, Writers, VTX_MAX_WRITERS, &WriterCount, &ShapeFailure);
   if (WriterCount == 0) {
+    //
+    // No MSR 0x3A writer.  Before refusing, try the AMD gate: the K8/K10
+    // images gate SVM through VM_CR (MSR 0xC0010114), and their writer lives
+    // either in the raw boot block (measured) or in the decoded SLAB (future
+    // builds).  The raw image is scanned first, because the measured M3A32
+    // writer is not in the compressed SLAB at all.
+    //
+    VTX_AMD_WRITER  AmdWriters[VTX_MAX_WRITERS];
+    UINT32          AmdCount;
+    UINT32          AmdReadSites;
+    BOOLEAN         AmdSawVmCr;
+    BOOLEAN         AmdSawVmCrSlab;
+    BOOLEAN         AmdShape;
+    UINT32          NoGateSite;
+    UINT32          NoGateOther;
+
+    VtxZero (AmdWriters, sizeof (AmdWriters));
+    AmdCount = 0;
+    (VOID)AmdScanWriters (Rom, RomSize, Result, AmdWriters, VTX_MAX_WRITERS,
+                          &AmdCount, &AmdReadSites, &AmdSawVmCr, &AmdShape);
+    if (AmdCount == 0) {
+      AmdSawVmCrSlab = FALSE;
+      (VOID)AmdScanWriters (Slab.Data, Slab.Size, Result, AmdWriters,
+                            VTX_MAX_WRITERS, &AmdCount, &AmdReadSites,
+                            &AmdSawVmCrSlab, &AmdShape);
+      if (AmdSawVmCrSlab) {
+        AmdSawVmCr = TRUE;
+      }
+    }
+
+    if (AmdCount != 0) {
+      UINT32  AmdIndex;
+
+      for (AmdIndex = 1; AmdIndex < AmdCount; AmdIndex++) {
+        if ((AmdWriters[AmdIndex].Index != AmdWriters[0].Index) ||
+            (AmdWriters[AmdIndex].Mask != AmdWriters[0].Mask) ||
+            (AmdWriters[AmdIndex].Token != AmdWriters[0].Token) ||
+            (AmdWriters[AmdIndex].Source != AmdWriters[0].Source) ||
+            (AmdWriters[AmdIndex].GateValue != AmdWriters[0].GateValue))
+        {
+          Refuse (Result, VTX_REFUSED_AMD_AMBIGUOUS_WRITER,
+                  "two VM_CR writers disagree on the setup gate");
+          return FALSE;
+        }
+      }
+      if (AmdWriters[0].Source == (UINT8)VTX_AMD_GATE_NONE) {
+        Result->SvmWriterCount     = AmdCount;
+        Result->SvmWriterSites[0]  = AmdWriters[0].Site;
+        Result->SvmWrmsrSites[0]   = AmdWriters[0].Wrmsr;
+        Result->SvmCrValueExpected = AmdWriters[0].ValueMax;
+        Result->SvmCrValueOther    = AmdWriters[0].ValueMin;
+        Result->SvmCrValueHasOther = AmdWriters[0].HasOther;
+        Result->SvmGateSource      = VTX_AMD_GATE_NONE;
+        Refuse (Result, VTX_REFUSED_AMD_GATE_SHAPE,
+                "a VM_CR writer sets LOCK/SVMDIS but no setup-item gate is in its shape");
+        return FALSE;
+      }
+      return AmdApplyAmi (Rom, RomSize, &Slab, Slab.Spans[RunIdx].Start,
+                          Slab.Spans[RunIdx].End, Parts, PartCount, Work,
+                          Result, &AmdWriters[0]);
+    }
+
+    //
+    // No VM_CR writer.  If the image also tests the architectural SVM bit
+    // (CPUID.80000001H:ECX[2]) and looks like an AMD image, the positive
+    // NO_GATE answer applies: the BIOS never locks SVMDIS, so software can set
+    // EFER.SVME with no CMOS change.  A VM_CR read with no CPUID proof is a
+    // named refusal, not a guess.
+    //
+    NoGateSite  = VTX_OFFSET_NONE;
+    NoGateOther = VTX_OFFSET_NONE;
+    AmdFindCpuid (Rom, RomSize, 0, RomSize, &NoGateSite, &NoGateOther);
+    if (NoGateSite == VTX_OFFSET_NONE) {
+      AmdFindCpuid (Slab.Data, Slab.Size, 0, Slab.Size, &NoGateSite, &NoGateOther);
+    }
+    if (NoGateSite != VTX_OFFSET_NONE) {
+      Result->SvmCpuidCheck = TRUE;
+      Result->SvmCpuidSite  = NoGateSite;
+      if (VtxHasText (Rom, RomSize, "AuthenticAMD") ||
+          VtxHasText (Slab.Data, Slab.Size, "AuthenticAMD"))
+      {
+        return AmdNoGate (Result, NoGateSite);
+      }
+    }
+    if (AmdSawVmCr) {
+      Refuse (Result, VTX_REFUSED_AMD_NO_VM_CR_WRITER,
+              "VM_CR is read but never written, and no CPUID SVM test proves the CPU capability");
+      return FALSE;
+    }
+    if (VtxHasText (Rom, RomSize, "AuthenticAMD") ||
+        VtxHasText (Slab.Data, Slab.Size, "AuthenticAMD"))
+    {
+      Refuse (Result, VTX_REFUSED_AMD_NO_SVM_CPUID,
+              "the image names an AMD CPU but carries no CPUID.80000001H:ECX[2] test");
+      return FALSE;
+    }
+
     if (ShapeFailure) {
       Result->Presence = VTX_ITEM_UNKNOWN;
       Refuse (Result, VTX_REFUSED_AMI_WRITER_SHAPE,
@@ -3731,7 +5396,7 @@ AmiAnalyse (
   // veto at the end of this routine, so the four existing gates keep their
   // precedence.
   //
-  AmiBuildMap (&Slab, Result);
+  AmiBuildMap (&Slab, Result, FALSE, 0, 0);
 
   //
   // The second token of a different width, read through the same setup reader
@@ -3901,6 +5566,214 @@ typedef struct {
   UINT16   TypeId;
   BOOLEAN  Lh5;
 } VTX_AWARD_MEMBER;
+
+/**
+  Classify the item titles an Award string pool carries.
+
+  This is what keeps an AMD-only image from being answered by the Intel Award
+  item route: `VtxTitleIsVtx` knows both vocabularies, so without this check the
+  AMD item would be handed back as `VTX_TARGET_AWARD_CMOS`, which is the wrong
+  mechanism (VM_CR, not MSR 0x3A).  An image that carries an Intel title is
+  still answered by the Intel route; only an AMD-only pool reaches the AMD
+  refusal.
+**/
+STATIC
+BOOLEAN
+AwardHasOnlyAmdTitle (
+  IN  CONST UINT8           *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                MemberCount,
+  IN  VTX_WORKSPACE         *Work,
+  OUT UINT32                *LabelOffset
+  )
+{
+  UINT32         Index;
+  UINT32         At;
+  UINT32         End;
+  UINT32         Consumed;
+  CONST UINT8    *Data;
+  VTX_LH5_STATUS Lh5Status;
+  BOOLEAN        Amd;
+  BOOLEAN        Intel;
+
+  *LabelOffset = VTX_OFFSET_NONE;
+  Amd          = FALSE;
+  Intel        = FALSE;
+  for (Index = 0; Index < MemberCount; Index++) {
+    if ((Members[Index].TypeId != 0x4029) || !Members[Index].Lh5 ||
+        (Members[Index].OriginalSize > Work->DecodeSize))
+    {
+      continue;
+    }
+    Lh5Status = Lh5Decode (Rom + Members[Index].DataOffset,
+                           Members[Index].PackedSize, Work->DecodeBuffer,
+                           Members[Index].OriginalSize, &Work->Lh5, &Consumed);
+    if (Lh5Status != VTX_LH5_OK) {
+      continue;
+    }
+    Data = Work->DecodeBuffer;
+    At   = 0;
+    while (At < Members[Index].OriginalSize) {
+      End = At;
+      while ((End < Members[Index].OriginalSize) && (Data[End] != 0)) {
+        End++;
+      }
+      if (End >= Members[Index].OriginalSize) {
+        break;
+      }
+      if (End > At) {
+        if (VtxTitleIsAmd (Data + At, End - At)) {
+          Amd = TRUE;
+          if (*LabelOffset == VTX_OFFSET_NONE) {
+            *LabelOffset = At;
+          }
+        } else if (VtxTitleIsVtx (Data + At, End - At)) {
+          Intel = TRUE;
+        }
+      }
+      At = End + 1;
+    }
+  }
+  return (BOOLEAN)(Amd && !Intel);
+}
+
+/**
+  Apply one AMD writer on the Award core.
+
+  The Award gate is the direct call shape (`mov ax,(mask << 8) | index; call
+  <CMOS helper>`), measured on the ASUS M2A-VM and Crosshair: the byte and the
+  mask are immediates, so there is no token arithmetic to prove.  The Award
+  checksum loops already located by AwardFindChecksum are reused for coverage.
+  The item-record map is not available on these builds (no _ITEM.BIN and no
+  page table the analyser can follow), so the collision verdict is UNKNOWN and
+  says so rather than claiming FREE.
+**/
+STATIC
+BOOLEAN
+AmdApplyAward (
+  IN  CONST UINT8           *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                MemberCount,
+  IN  VTX_WORKSPACE         *Work,
+  IN  OUT VTX_ROM_ANALYSIS  *Result,
+  IN  CONST VTX_AMD_WRITER  *Writer
+  )
+{
+  UINT32         Index;
+  CONST UINT8    *Data;
+  UINT32         Consumed;
+  VTX_LH5_STATUS Lh5Status;
+  UINT8          Bit;
+  BOOLEAN        StringFound;
+  BOOLEAN        Covered;
+
+  Result->SvmWriterCount     = 1;
+  Result->SvmWriterSites[0]  = Writer->Site;
+  Result->SvmWrmsrSites[0]   = Writer->Wrmsr;
+  Result->SvmCrValueExpected = Writer->ValueMax;
+  Result->SvmCrValueOther    = Writer->ValueMin;
+  Result->SvmCrValueHasOther = Writer->HasOther;
+  Result->SvmGateSource      = (VTX_AMD_GATE_SOURCE)Writer->Source;
+  Result->SvmGateSite        = Writer->GateSite;
+  Result->SvmGateValue       = Writer->GateValue;
+
+  Bit = VtxLowestBit (Writer->Mask);
+  Result->CmosIndex  = (Writer->Index >= 0x80) ?
+                       (UINT8)(Writer->Index - 0x80u) : Writer->Index;
+  Result->CmosMask   = Writer->Mask;
+  Result->CmosBit    = Bit;
+  Result->FieldWidth = VtxFieldWidth (Writer->Mask, Bit);
+  Result->Bank       = (VTX_CMOS_BANK)(
+    (Writer->Index >= 0x80) ? VTX_BANK_EXTENDED : VTX_BANK_STANDARD);
+  AddEvidence (Result, "amd.gate", Writer->GateSite, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, Writer->Source,
+               ((UINT32)Result->CmosIndex << 16) | Result->CmosMask);
+  AddEvidence (Result, "amd.gate.value", Writer->GateSite, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, Writer->GateValue, Writer->ValueMax);
+
+  //
+  // Checksum coverage: the Award loops are the image's own.  A byte outside
+  // every located window has no checksum to rewrite, which is the better
+  // outcome (a checksum-free flip), exactly as on the Award Intel path.
+  //
+  Covered = FALSE;
+  for (Index = 0; Index < Result->ChecksumCount; Index++) {
+    Result->Checksums[Index].CoversTarget = FALSE;
+    if ((Writer->Index >= Result->Checksums[Index].Start) &&
+        (Writer->Index <= Result->Checksums[Index].End))
+    {
+      Result->Checksums[Index].CoversTarget = TRUE;
+      Result->ChecksumKind                 = Result->Checksums[Index].Kind;
+      Result->CoverageStart                = Result->Checksums[Index].Start;
+      Result->CoverageEnd                  = Result->Checksums[Index].End;
+      Result->CoverageCoversTarget         = TRUE;
+      Result->ChecksumSites[0]             = Result->Checksums[Index].Site;
+      Covered                              = TRUE;
+      AddEvidence (Result, "amd.item.covered_by_checksum",
+                   Result->Checksums[Index].Site, VTX_OFFSET_NONE,
+                   Writer->Index, Result->Checksums[Index].Start,
+                   Result->Checksums[Index].End);
+      break;
+    }
+  }
+  if (!Covered) {
+    Result->ChecksumKind         = VTX_CHECKSUM_NONE;
+    Result->CoverageCoversTarget = FALSE;
+    Result->CoverageStart        = Result->Checksums[0].Start;
+    Result->CoverageEnd          = Result->Checksums[0].End;
+    Result->ChecksumSites[0]     = Result->Checksums[0].Site;
+    AddEvidence (Result, "amd.item.outside_checksum", Result->Checksums[0].Site,
+                 VTX_OFFSET_NONE, Writer->Index, Result->Checksums[0].Start,
+                 Result->Checksums[0].End);
+  }
+
+  //
+  // The AMD item title lives in _EN_CODE.BIN.  Without a title the item has no
+  // menu entry to point at; the derived bit is still not handed back.
+  //
+  StringFound = FALSE;
+  for (Index = 0; Index < MemberCount; Index++) {
+    if (Members[Index].TypeId != 0x4029) {
+      continue;
+    }
+    if (!Members[Index].Lh5 ||
+        (Members[Index].OriginalSize > Work->DecodeSize))
+    {
+      continue;
+    }
+    Lh5Status = Lh5Decode (Rom + Members[Index].DataOffset,
+                           Members[Index].PackedSize, Work->DecodeBuffer,
+                           Members[Index].OriginalSize, &Work->Lh5, &Consumed);
+    if (Lh5Status != VTX_LH5_OK) {
+      continue;
+    }
+    Data = Work->DecodeBuffer;
+    if (VtxFindAmdTitleString (Data, Members[Index].OriginalSize, 0, &Consumed)) {
+      AddEvidence (Result, "amd.item_string", VTX_OFFSET_NONE,
+                   Members[Index].DataOffset, Consumed, 0,
+                   Members[Index].OriginalSize);
+      StringFound = TRUE;
+      break;
+    }
+  }
+  Result->MapVerdict  = VTX_MAP_UNKNOWN;
+  Result->MapComplete = FALSE;
+  AddEvidence (Result, "amd.bitmap.unavailable", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, Writer->GateSite, 0);
+  if (!StringFound) {
+    Result->Presence = VTX_ITEM_UNKNOWN;
+    Refuse (Result, VTX_REFUSED_AMD_NO_ITEM_STRING,
+            "no decoded string table carries an AMD SVM item title");
+    return FALSE;
+  }
+  Result->Presence = VTX_ITEM_VISIBLE;
+
+  Result->Target  = VTX_TARGET_AMD_SVM;
+  Result->Refused = FALSE;
+  Result->Refusal = VTX_OK;
+  Result->Reason  = VtxRefusalName (VTX_OK);
+  return TRUE;
+}
 
 /**
   Is the 16-byte cell at physical 0xFFFF0 (the reset vector) a transfer out of
@@ -5762,6 +7635,75 @@ AwardAnalyse (
   }
 
   //
+  // AMD SVM: before the Award item route (which needs _ITEM.BIN or a page
+  // table these ASUS builds do not carry), try the VM_CR gate.  The measured
+  // shape is a direct call: `mov ax,(mask << 8) | index; call <CMOS helper>`,
+  // then `or al,al; je skip`, then set SVMDIS and LOCK.  That derives the
+  // setup byte and mask from the image's own code, not from a vendor table.
+  //
+  {
+    VTX_AMD_WRITER  AmdWriters[VTX_MAX_WRITERS];
+    UINT32          AmdCount;
+    UINT32          AmdReadSites;
+    UINT32          AmdIndex;
+    BOOLEAN         AmdSawVmCr;
+    BOOLEAN         AmdShape;
+    UINT32          NoGateSite;
+    UINT32          NoGateOther;
+
+    VtxZero (AmdWriters, sizeof (AmdWriters));
+    AmdCount = 0;
+    (VOID)AmdScanWriters (Rom, RomSize, Result, AmdWriters, VTX_MAX_WRITERS,
+                          &AmdCount, &AmdReadSites, &AmdSawVmCr, &AmdShape);
+    if (AmdCount != 0) {
+      for (AmdIndex = 1; AmdIndex < AmdCount; AmdIndex++) {
+        if ((AmdWriters[AmdIndex].Index != AmdWriters[0].Index) ||
+            (AmdWriters[AmdIndex].Mask != AmdWriters[0].Mask) ||
+            (AmdWriters[AmdIndex].Token != AmdWriters[0].Token) ||
+            (AmdWriters[AmdIndex].Source != AmdWriters[0].Source) ||
+            (AmdWriters[AmdIndex].GateValue != AmdWriters[0].GateValue))
+        {
+          Refuse (Result, VTX_REFUSED_AMD_AMBIGUOUS_WRITER,
+                  "two VM_CR writers disagree on the setup gate");
+          return FALSE;
+        }
+      }
+      if (AmdWriters[0].Source == (UINT8)VTX_AMD_GATE_NONE) {
+        Refuse (Result, VTX_REFUSED_AMD_GATE_SHAPE,
+                "a VM_CR writer sets LOCK/SVMDIS but no setup-item gate is in its shape");
+        return FALSE;
+      }
+      return AmdApplyAward (Rom, Members, MemberCount, Work, Result,
+                            &AmdWriters[0]);
+    }
+    NoGateSite  = VTX_OFFSET_NONE;
+    NoGateOther = VTX_OFFSET_NONE;
+    AmdFindCpuid (Rom, RomSize, 0, RomSize, &NoGateSite, &NoGateOther);
+    {
+      UINT32  AmdLabel;
+
+      if (AwardHasOnlyAmdTitle (Rom, Members, MemberCount, Work, &AmdLabel)) {
+        if (NoGateSite != VTX_OFFSET_NONE) {
+          Result->SvmCpuidCheck = TRUE;
+          Result->SvmCpuidSite  = NoGateSite;
+          return AmdNoGate (Result, NoGateSite);
+        }
+        AddEvidence (Result, "amd.item_string", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+                     AmdLabel, 0, 0);
+        Result->Presence = VTX_ITEM_VISIBLE;
+        Refuse (Result, VTX_REFUSED_AMD_NO_SVM_CPUID,
+                "the image carries an AMD SVM item title but no CPUID.80000001H:ECX[2] test and no VM_CR writer in the clear");
+        return FALSE;
+      }
+    }
+    if (AmdSawVmCr) {
+      Refuse (Result, VTX_REFUSED_AMD_NO_VM_CR_WRITER,
+              "VM_CR is read but never written, and no CPUID SVM test proves the CPU capability");
+      return FALSE;
+    }
+  }
+
+  //
   // The item records live in `_ITEM.BIN`, which POST expands into a RAM copy
   // that the setup engine walks.  Two routes reach them:
   //
@@ -6092,6 +8034,20 @@ VtxRefusalName (
       return "REFUSED_AWARD_ITEM_OUTSIDE";
     case VTX_REFUSED_AMI_MAP_COLLIDES:
       return "REFUSED_AMI_MAP_COLLIDES";
+    case VTX_REFUSED_AMD_NO_VM_CR_WRITER:
+      return "REFUSED_AMD_NO_VM_CR_WRITER";
+    case VTX_REFUSED_AMD_NO_SVM_CPUID:
+      return "REFUSED_AMD_NO_SVM_CPUID";
+    case VTX_REFUSED_AMD_GATE_SHAPE:
+      return "REFUSED_AMD_GATE_SHAPE";
+    case VTX_REFUSED_AMD_AMBIGUOUS_WRITER:
+      return "REFUSED_AMD_AMBIGUOUS_WRITER";
+    case VTX_REFUSED_AMD_NO_ITEM_STRING:
+      return "REFUSED_AMD_NO_ITEM_STRING";
+    case VTX_REFUSED_AMD_CHECKSUM_NOT_COVER:
+      return "REFUSED_AMD_CHECKSUM_NOT_COVER";
+    case VTX_REFUSED_AMD_MAP_COLLIDES:
+      return "REFUSED_AMD_MAP_COLLIDES";
     default:
       return "REFUSED_UNKNOWN";
   }
@@ -6189,6 +8145,23 @@ VtxProvenanceName (
   }
 }
 
+CONST CHAR8 *
+VtxAmdGateName (
+  IN VTX_AMD_GATE_SOURCE Source
+  )
+{
+  switch (Source) {
+    case VTX_AMD_GATE_TOKEN:
+      return "token";
+    case VTX_AMD_GATE_CMOS_IMM:
+      return "cmos-imm";
+    case VTX_AMD_GATE_CMOS_INLINE:
+      return "cmos-inline";
+    default:
+      return "none";
+  }
+}
+
 /**
   The one owner of the offer/menu wording for an answer's provenance.
 
@@ -6235,6 +8208,21 @@ VtxProvenanceWording (
     return;
   }
   if ((Result->Target != VTX_TARGET_NONE) && (!Result->Refused)) {
+    if (Result->Target == VTX_TARGET_AMD_SVM) {
+      if (Result->SvmNoGate) {
+        VtxAppendText (Buffer, Size,
+                       "NO GATE: this BIOS never writes VM_CR (MSR 0xC0010114), so software can enable SVM with no CMOS change");
+        return;
+      }
+      VtxAppendText (Buffer, Size, "DERIVED FROM THIS IMAGE: CMOS ");
+      VtxAppendHex (Buffer, Size, Result->CmosIndex, 2);
+      VtxAppendText (Buffer, Size, " bit ");
+      VtxAppendDec (Buffer, Size, Result->CmosBit);
+      VtxAppendText (Buffer, Size, " (mask ");
+      VtxAppendHex (Buffer, Size, Result->CmosMask, 4);
+      VtxAppendText (Buffer, Size, ") gates VM_CR (MSR 0xC0010114)");
+      return;
+    }
     VtxAppendText (Buffer, Size, "DERIVED FROM THIS IMAGE: CMOS ");
     VtxAppendHex (Buffer, Size, Result->CmosIndex, 2);
     VtxAppendText (Buffer, Size, " bit ");

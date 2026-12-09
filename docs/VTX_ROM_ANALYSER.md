@@ -26,6 +26,7 @@ measured here.
 | Why is Award cheap and AMI expensive? | **Verified.** The 25-byte records are not in the raw ROM *as plain bytes* — they are inside the LH5 `_ITEM.BIN` member, whose label references are `(index, group)` selectors into the LH5 `_EN_CODE.BIN` pool — so Award needs the same C decoder AMI does, applied twice. The old "Award needs no expander" reading was wrong about where the records live. §2 and §5. |
 | Can the reader be tested? | **The protocol can, the silicon cannot.** Rung 0/1 logic, the marker validation, every refusal and the read-only property are proven against a mock platform; the first execution on real hardware is on the board (Bochs has no ICH7 SPI controller) (§6). |
 | What does CI cover? | The analyser's whole path on **generated fixtures**, every refusal, the C-vs-Python LH5 differential, and the read ladder against the mock. It cannot cover the real ROMs (not redistributable) or silicon (§7). |
+| Does it handle AMD-V (SVM) too? | **Yes, since version 4.** The second target is **`VM_CR`, MSR `0xC0010114`** (bit 4 `SVMDIS`, bit 3 `LOCK`), its setup gate and that item's CMOS byte/bit. Real K8/K10 images answer: M2A-VM 5001/2302 extended `0x18`/0, M3A32-MVP Deluxe `0x4D`/1, Crosshair 1207 `0x43`/0. A BIOS that never writes `VM_CR` is the positive **`NO_GATE`** answer, not a refusal. See [`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md). |
 
 ---
 
@@ -67,6 +68,7 @@ checkable:
 |---|---|
 | identity | `Target` (`NONE`/`AMI_CMOS`/`AWARD_CMOS`), `Core` (`AMI95`/`Phoenix-Award 6.00PG`/unknown), `Vendor`, `BiosVersion` |
 | the answer | `Bank`, `CmosIndex`, `CmosMask`, `CmosBit`, `FieldWidth`, `SetupToken` |
+| AMD SVM | `SvmWriterCount`, `SvmWriterSites[]`, `SvmWrmsrSites[]`, `SvmReadSites`, `SvmCrValueExpected`, `SvmCrValueOther`, `SvmCrValueHasOther`, `SvmCpuidCheck`, `SvmCpuidSite`, `SvmCpuidOther*`, `SvmGateSource`, `SvmGateSite`, `SvmGateValue`, `SvmNoGate`; target `VTX_TARGET_AMD_SVM` |
 | AMI container | `AmiAbcRomOffset`, `AmiPartCount`, `AmiSlabPartRomOffset`, `AmiSlabSize`, `AmiPostCsegDecoded`, `AmiRunCsegDecoded` |
 | writers | `WriterCount`, `WriterSites[]`, `TokenSites[]`, `SetupReaderAddress`, `CrossCheckToken`, `CrossCheckSite` |
 | checksums | up to two `VTX_CHECKSUM` records (kind, logical storage bytes, start/end, `LastSummed`, `BytesSummed`, `CoversTarget`, 0–128 exclusions, site), plus the selected `ChecksumKind`, `CoverageStart/End`, `ChecksumSites[2]`; the Award loop's raw immediates are in evidence |
@@ -473,10 +475,16 @@ the documents say". The first board run is the experiment that turns that into
      range), `award_both_routes` / `award_both_routes_empty` (both item routes
      always tried, and the negative), `container_two_cores` / `ami_4mib_container`
      (two cores in one file; one 4 MiB core);
+   * the AMD SVM matrix (version 4): the AMI token shape and the M3A32 inline
+     shape, the Award direct call gate, `NO_GATE` on both cores, the no-CPUID,
+     read-only and gate-shape refusals, the AMD map collision/free controls and
+     the `AMD Virtualization` / `Secure Virtual Machine Mode` / `SVM Mode`
+     titles.  The fixture matrix is now **791 checks, 0 failures**, and the
+     LH5 differential is **111 parts** byte-identical (from 75) because every
+     new AMI fixture is decoded by both implementations;
    * every refusal: bad LH5 (Kraft), writer shape, disagreeing writers, missing
      cross-check, missing exclusion table, a bit inside the exclusion table,
-     missing item string, unknown core;
-   * the Award container (banner from the `0x5000` member, the CMOS checksum
+     missing item string, unknown core;   * the Award container (banner from the `0x5000` member, the CMOS checksum
      loop's derived coverage), the `REFUSED_AWARD_NEEDS_FSEG` fallback when the
      table members are absent, the **ROM route** (`award_item_table.rom`: two
      decoys rejected, `cmosIndex 0x44`/mask `0x0010` at `_ITEM.BIN+0x42`,
@@ -730,3 +738,35 @@ width-gate refusals are still refusals, for the same reason and with the same
 argument (`docs/VTX_ROM_CORPUS_VALIDATION.md` §14.3), and the 11 MSI images are
 still refused for want of a title — they are now *called* hidden rather than
 absent, which is what MSI's own statement says.
+
+---
+
+## 13. AMD-V (SVM): `VM_CR`, not `IA32_FEATURE_CONTROL`
+
+Version 4 adds the second target.  The gate is **`VM_CR`, MSR `0xC0010114`**
+(bit 4 `SVMDIS`, bit 3 `LOCK`); `EFER.SVME` is set later by software, so the
+BIOS's job is only not to lock `SVMDIS`.  The full report, the real K8/K10
+images and the vendor/forum corroboration are in
+[`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md); the short form:
+
+* **Shapes accepted.**  The AMI token shape (reusing the same arithmetic and
+  the same four gates as Intel), Award's direct call gate
+  (`mov ax,(mask << 8) | index; call <CMOS helper>`), and an inline read
+  (`mov al,index; out 0x70; in 0x71; bt ax,bit`).  The bit operations may be
+  `bts`/`btr` or `or`/`and` immediates; the rule is the LOCK/SVMDIS bit
+  positions, not one encoding.
+* **The answers.**  M2A-VM 5001/2302: extended `0x18`/0; M3A32-MVP Deluxe:
+  standard `0x4D`/1 (covered by `0x3E/0x3F`); Crosshair 1207: standard
+  `0x43`/0.  The predicted `VM_CR` value is `0x18` on the disabled path; M3A32
+  writes `0x08` on the enabled path.
+* **`NO_GATE` is a positive answer**, not a refusal: a BIOS that tests
+  `CPUID.80000001H:ECX[2]` and never writes `VM_CR` leaves software free to
+  enable SVM with no CMOS change.
+* **The Intel side is untouched.**  The 1229 round-9 answers were re-run and
+  compared field by field: identical, including evidence offsets and wording;
+  only the result `version` moved 3 → 4.
+* **What it does not prove.**  No bit was flipped on hardware; the HP
+  Phoenix/TrustedCore WPH is an unsupported core and its reported `SVMDIS` +
+  `LOCK` is not visible in the clear image; the Award AMD item-table map is
+  `UNKNOWN`, so the collision check is blinder there than on Intel.
+

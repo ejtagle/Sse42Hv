@@ -681,3 +681,47 @@ token, the map shows the bit unclaimed, and no title exists — and the v1.7E be
 cores where all three conditions hold; 39 other revision pairs are skipped, 28
 of them because the older image *has* a VT item (the width-gate group, whose bits
 are revision-specific and must never be transferred).
+
+---
+
+## 9. AMD SVM: a different MSR, and a different meaning for the bit
+
+The AMD gate is **`VM_CR`, MSR `0xC0010114`**:
+
+```
+bit 4  SVMDIS   1 = SVM disabled
+bit 3  LOCK     1 = SVMDIS cannot be changed until the next reset
+```
+
+`EFER.SVME` (bit 12) is the actual enable and is set by software.  The BIOS
+disables AMD-V by setting **both** bits (`VM_CR = 0x18`); a BIOS that never
+writes `VM_CR` leaves software free to enable SVM.  The analyser's AMD answer
+therefore has a different shape from the Intel one:
+
+| field | meaning |
+|---|---|
+| `SvmCrValueExpected` | the value the writer produces on the path that sets SVMDIS: `0x18` locked-off, `0x08` lock-only, `0x10` SVMDIS-only, `0x00` neither |
+| `SvmCrValueOther` | the other branch's value (`0x08` on the M3A32 enable path; `0x00` when the gate skips the writer) |
+| `SvmGateSource` | `token` (AMI token read), `cmos-imm` (`mov ax,(mask<<8)\|index; call helper`), or `cmos-inline` (`out 0x70/in 0x71; bt`) |
+| `SvmNoGate` | positive answer: the BIOS never writes `VM_CR`, so no CMOS change is needed |
+
+**The real K8/K10 answers** (hashes and evidence in
+[`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md)):
+
+| board | gate | CMOS byte/bit | `VM_CR` predicted | checksum |
+|---|---|---|---|---|
+| ASUS M2A-VM 5001/2302 (Award 6.00PG) | `mov ax,0198h; call helper` | extended `0x18`/0 (`0x0001`) | `0x18` (gate bit 1 → lock) | **outside** the 0x10–0x2D loop → checksum-free flip |
+| ASUS Crosshair 1207 (Award 6.00PG) | `mov ax,0143h; call helper` | standard `0x43`/0 (`0x0001`) | `0x18` (gate bit 1 → lock) | outside, checksum-free |
+| ASUS M3A32-MVP Deluxe 2301 (AMI) | `mov al,4Dh; out 70h; in 71h; bt ax,1` | standard `0x4D`/1 (`0x0002`) | `0x18` disabled path; `0x08` enabled path | **covered** by `0x3E/0x3F` |
+
+The AMD gate polarity is **not** always "bit 1 = enable".  On M2A-VM/Crosshair
+the gate bit **set** takes the lock path; on M3A32 the gate bit **clear** takes
+the SVMDIS path.  The analyser reports `SvmGateValue` (the value that selects
+the SVMDIS path) so a future toggle cannot invert it, and a dry run must use the
+reported polarity rather than the item's name.
+
+**What P0 means for AMD.**  The same verify-before-write rule applies, but the
+checksum story differs per board: M3A32's `0x4D` is inside the `0x3E/0x3F` sum,
+so a flip must rewrite `0x3E/0x3F`; the two Award boards' bytes are outside the
+`0x10–0x2D` loop, so their flip is checksum-free.  No flip has been performed.
+

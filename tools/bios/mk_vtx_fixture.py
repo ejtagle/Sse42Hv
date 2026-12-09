@@ -179,7 +179,7 @@ def _cross_seq(reader, token, reg=None, prefix=b"", branch=b"\x74\x00"):
 
 def _post_cseg(token1, token2, reader=0xF0001000, and_f9=True, cross_token=0x8300,
                cross_cmp=True, cross_sites=None, and_mask=None,
-               window_immediate=False, ret_before_wrmsr=False):
+               window_immediate=False, ret_before_wrmsr=False, amd=None):
     """A synthetic POST_CSEG with two MSR-0x3A writers and cross-check reads.
 
     cross_sites overrides the single default site.  Each entry is a dict with
@@ -193,6 +193,14 @@ def _post_cseg(token1, token2, reader=0xF0001000, and_f9=True, cross_token=0x830
                       must not stop there.
     ret_before_wrmsr  puts a real `retf` before the `wrmsr`, so the routine
                       genuinely ends: the writer must not be found.
+
+    amd               builds an AMD fixture instead of the two Intel writers.
+                      ``{"kind": "token", "token": ..., "reader": ...}`` emits
+                      the VM_CR gate written as a setup-token read;
+                      ``{"kind": "inventory", ...}`` emits no writer, only the
+                      setup-token inventory the AMD map needs (used by the
+                      NO_GATE and NO_SVM_CPUID controls, whose raw code is
+                      injected by make_ami_rom).
     """
     code = bytearray(b"\x90" * 0x300)
 
@@ -220,21 +228,54 @@ def _post_cseg(token1, token2, reader=0xF0001000, and_f9=True, cross_token=0x830
         seq += b"\xcb"                                 # retf
         code[offset:offset + len(seq)] = seq
 
-    writer(0x00, token1)
-    writer(0x40, token2)
+    def inventory(offset, extra_token=None):
+        # Ten setup reads through the same reader: enough for the AMD map's
+        # majority-vote reader guess (it requires at least eight), and their
+        # bits are away from the gate byte so the map stays free.
+        for index in range(10):
+            seq = b"\xb8" + struct.pack("<H", 0x1100 + index * 0x10)
+            seq += b"\x9a" + struct.pack("<HH", reader & 0xFFFF, reader >> 16)
+            code[offset + index * 8:offset + index * 8 + len(seq)] = seq
+        if extra_token is not None:
+            seq = b"\xb8" + struct.pack("<H", extra_token)
+            seq += b"\x9a" + struct.pack("<HH", reader & 0xFFFF, reader >> 16)
+            code[offset + 10 * 8:offset + 10 * 8 + len(seq)] = seq
 
-    if cross_sites is None:
-        if cross_cmp:
-            # The default site keeps the original fixture shape: four NOPs and
-            # `cmp al,bl ; je`.  It is the ASUS answer's cross-check.
-            cross_sites = [dict(offset=0x100, token=cross_token, reg=CMP_AL["bl"],
-                                prefix=b"\x90" * 4, branch=b"\x74\x00")]
-        else:
-            cross_sites = [dict(offset=0x100, token=cross_token, reg=None)]
-    for site in cross_sites:
-        seq = _cross_seq(reader, site["token"], site.get("reg"),
-                         site.get("prefix", b""), site.get("branch", b"\x74\x00"))
-        code[site["offset"]:site["offset"] + len(seq)] = seq
+    if amd is None:
+        writer(0x00, token1)
+        writer(0x40, token2)
+    else:
+        inventory(0x180, amd.get("extra_token"))
+        if amd.get("kind") == "token":
+            amd_reader = amd.get("reader", reader)
+            seq = bytearray()
+            seq += bytes.fromhex("66b9140101c0")       # mov ecx,VM_CR
+            seq += b"\x0f\x32"                         # rdmsr
+            seq += b"\xb8" + struct.pack("<H", amd["token"])
+            seq += b"\x9a" + struct.pack("<HH", amd_reader & 0xFFFF,
+                                         amd_reader >> 16)
+            seq += b"\x0a\xc0"                         # or al,al
+            seq += b"\x74\x0d"                         # je skip (past both bts + wrmsr)
+            seq += bytes.fromhex("660fbae804")         # bts eax,4
+            seq += bytes.fromhex("660fbae803")         # bts eax,3
+            seq += b"\x0f\x30"                         # wrmsr
+            seq += b"\xcb"                             # retf
+            seq += b"\xcb"                             # skip: retf
+            code[0x00:0x00 + len(seq)] = seq
+
+    if amd is None or amd.get("kind") == "token":
+        if cross_sites is None:
+            if cross_cmp:
+                # The default site keeps the original fixture shape: four NOPs and
+                # `cmp al,bl ; je`.  It is the ASUS answer's cross-check.
+                cross_sites = [dict(offset=0x100, token=cross_token, reg=CMP_AL["bl"],
+                                    prefix=b"\x90" * 4, branch=b"\x74\x00")]
+            else:
+                cross_sites = [dict(offset=0x100, token=cross_token, reg=None)]
+        for site in cross_sites:
+            seq = _cross_seq(reader, site["token"], site.get("reg"),
+                             site.get("prefix", b""), site.get("branch", b"\x74\x00"))
+            code[site["offset"]:site["offset"] + len(seq)] = seq
     return bytes(code)
 
 
@@ -283,7 +324,7 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                  corrupt_lh5=False, slab_stored=False, bad_slab_first=False,
                  decoder_gap=0, image_size=SLAB_IMAGE_SIZE, load_base=0,
                  abc_offset=ABC_OFFSET, and_mask=None, window_immediate=False,
-                 ret_before_wrmsr=False):
+                 ret_before_wrmsr=False, amd=None, raw_blob=None, raw_text=None):
     """Build one synthetic AMIBIOS8 image.  Returns the image bytes.
 
     slab_stored    writes the SLAB part uncompressed (IsComprs 0x80, 12-byte
@@ -299,6 +340,10 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
     load_base      links are physical addresses and every link is stored with
                    load_base added; the analyser must derive that base from the
                    image size and subtract it.
+    amd            see _post_cseg: an AMD writer/gate instead of the Intel one.
+    raw_blob       code bytes injected at 0x3000 (the AMD inline gate or the
+                   CPUID test lives in the raw image, as it does in M3A32).
+    raw_text       a NUL-terminated string injected at 0x3F00 ("AuthenticAMD").
     """
     run = _run_cseg(excluded=excluded, table_present=table_present,
                     decoder_gap=decoder_gap)
@@ -306,7 +351,7 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                       and_f9=and_f9, cross_token=cross_token, cross_cmp=cross_cmp,
                       cross_sites=cross_sites, and_mask=and_mask,
                       window_immediate=window_immediate,
-                      ret_before_wrmsr=ret_before_wrmsr)
+                      ret_before_wrmsr=ret_before_wrmsr, amd=amd)
     slab = _slab_container(run, post)
     flat_links = image_size > 0x100000
 
@@ -355,6 +400,10 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
         head_off = bad_off
 
     begin = load_base + head_off
+    if raw_blob is not None:
+        image[0x3000:0x3000 + len(raw_blob)] = raw_blob
+    if raw_text is not None:
+        image[0x3F00:0x3F00 + len(raw_text) + 1] = raw_text + b"\x00"
     if flat_links:
         hi, lo = ((begin >> 16) & 0xFFFF, begin & 0xFFFF)
     else:
@@ -494,12 +543,12 @@ AWARD_ITEM_CMOS = 0x44
 AWARD_ITEM_MASK = 0x0010
 
 
-def award_en_code_blob():
+def award_en_code_blob(title=b"Virtualization Technology"):
     """The synthetic string pool: group 0 = option words, group 1 = labels."""
     strings = {
         0: [b"Disabled", b"Enabled ", b"Auto", b"Manual"],
         1: [b"CPU Feature",
-            b"Virtualization Technology",
+            title,
             b"When enabled, a VMM can utilize the additional hardware capabilities "
             b"provided by Vanderpool Technology",
             b"Execute Disable Bit"],
@@ -640,7 +689,8 @@ def make_award_embedded_item_rom(with_item_decoy=False, embedded_vt=True,
 
 def make_award_item_rom(with_item=True, with_en=True, cmos_index=AWARD_ITEM_CMOS,
                         cmos_mask=AWARD_ITEM_MASK, with_vt=True, checksum=None,
-                        defaults=(0, 0), collide_index=None, collide_mask=0):
+                        defaults=(0, 0), collide_index=None, collide_mask=0,
+                        title=b"Virtualization Technology"):
     """A synthetic Award image carrying _ITEM.BIN/_EN_CODE.BIN as LH5 members.
 
     ``with_item=False`` / ``with_en=False`` drop one member, which is how the
@@ -654,7 +704,7 @@ def make_award_item_rom(with_item=True, with_en=True, cmos_index=AWARD_ITEM_CMOS
     system = _lha_member(b"SYSTEM.BIN", 0x5000, 0x200, lh5_encode_literals(b"\x00" * 0x100 + banner + b"\x00" * 0x100))
     members = bytearray(system)
     if with_en:
-        en, _tables = award_en_code_blob()
+        en, _tables = award_en_code_blob(title)
         members += _lha_member(b"_EN_CODE.BIN", 0x4029, len(en), lh5_encode_literals(en))
     if with_item:
         item = award_item_blob(cmos_index=cmos_index, cmos_mask=cmos_mask,
@@ -666,8 +716,123 @@ def make_award_item_rom(with_item=True, with_en=True, cmos_index=AWARD_ITEM_CMOS
 
 
 # ---------------------------------------------------------------------------
-# F-segment fixtures
+# AMD SVM fixtures: VM_CR (MSR 0xC0010114), both measured gate shapes
 # ---------------------------------------------------------------------------
+def amd_inline_code(index=0x4D):
+    """The M3A32-MVP shape: CPUID SVM test, inline CMOS read, bts/btr on EAX.
+
+    Two conditional VM_CR writers reach the same wrmsr (the btr path clears
+    SVMDIS, the bts path sets it), and LOCK is set on both.  The setup item is
+    `index` bit 1: bit clear selects the SVMDIS path, bit set the enabled path.
+    """
+    body = bytearray.fromhex(
+        "66b801000080"          # mov eax,0x80000001
+        "0fa2"                 # cpuid
+        "0fbae102"             # bt cx,2
+        "732c"                 # jae done
+    )
+    body += bytes([0xB0, index])  # mov al,<index>
+    body += bytes.fromhex(
+        "e670"                 # out 0x70,al
+        "e471"                 # in al,0x71
+        "0fbae001"             # bt ax,1
+        "730e"                 # jae lock
+        "66b9140101c0"         # mov ecx,VM_CR
+        "0f32"                 # rdmsr
+        "0fbaf004"             # btr eax,4
+        "eb0c"                 # jmp setlock
+        "66b9140101c0"         # lock: mov ecx,VM_CR
+        "0f32"                 # rdmsr
+        "0fbae804"             # bts eax,4
+        "0fbae803"             # setlock: bts eax,3
+        "0f30"                 # wrmsr
+        "c3"                   # done: ret
+    )
+    return bytes(body)
+
+
+def amd_ambiguous_bytes():
+    """Two VM_CR writers with different gates: the ambiguity refusal."""
+    return amd_inline_code(0x4D) + b"\x90" * 8 + amd_inline_code(0x4E)
+
+
+def amd_cpuid_code():
+    """A CPUID.80000001H:ECX[2] test with no VM_CR write (the NO_GATE shape)."""
+    return bytes.fromhex(
+        "66b801000080"          # mov eax,0x80000001
+        "0fa2"                 # cpuid
+        "0fbae102"             # bt cx,2
+        "7300"                 # jae +0 (to ret)
+        "c3"                   # ret
+    )
+
+
+def amd_unconditional_bytes():
+    """A VM_CR writer with LOCK/SVMDIS but no setup-item gate (GATE_SHAPE)."""
+    return bytes.fromhex(
+        "66b9140101c0"          # mov ecx,VM_CR
+        "0f32"                 # rdmsr
+        "660fbae804"           # bts eax,4
+        "660fbae803"           # bts eax,3
+        "0f30"                 # wrmsr
+        "c3"                   # ret
+    )
+
+
+def award_amd_code(index, mask, with_writer=True, cpuid_svm=False):
+    """The M2A-VM/Crosshair shape: CPUID test, direct call gate, VM_CR write.
+
+    ``with_writer=False`` removes the VM_CR write; with ``cpuid_svm=True`` the
+    result is the NO_GATE shape (the architectural CPUID.80000001H:ECX[2] test,
+    no VM_CR access).  With ``cpuid_svm=False`` the measured CPUID.80000008H
+    feature test precedes the gate.
+    """
+    if cpuid_svm and not with_writer:
+        return bytes.fromhex("66b8010000800fa20fbae1027300c3")
+    if cpuid_svm:
+        cpuid = bytes.fromhex("66b8010000800fa20fbae102")
+    else:
+        cpuid = bytes.fromhex(
+            "66b808000080"      # mov eax,0x80000008
+            "0fa2"             # cpuid
+            "c0ed04"           # shr ch,4
+            "0aed"             # or ch,ch
+        )
+    code = bytearray(cpuid)
+    if not cpuid_svm:
+        code += b"\x74\x1e"                                  # je done
+        code += b"\xb8" + struct.pack("<H", (mask << 8) | index)
+        code += b"\xe8" + struct.pack("<H", 0x19)             # call helper
+        code += b"\x0a\xc0"                                   # or al,al
+        code += b"\x74\x14"                                   # je done
+    if with_writer:
+        code += bytes.fromhex("66b9140101c0")                 # mov ecx,VM_CR
+        code += b"\x0f\x32"                                   # rdmsr
+        code += bytes.fromhex("660fbae804")                   # bts eax,4
+        code += bytes.fromhex("660fbae803")                   # bts eax,3
+        code += b"\x0f\x30"                                   # wrmsr
+    code += b"\xc3"                                           # done/ret
+    code += bytes.fromhex(
+        "b040" "e670" "e471" "b040" "e672" "e473" "c3")       # helper
+    return bytes(code)
+
+
+def make_award_amd_rom(index=0x98, mask=0x0001, with_writer=True,
+                       cpuid_svm=False, title=b"AMD Virtualization"):
+    """An Award image whose SVM gate is code, not an item table.
+
+    The _EN_CODE member carries the AMD title, so the AMD title search is
+    exercised; the gate's byte/mask are the call instruction's immediate, so
+    no _ITEM.BIN is needed (and none is written).
+    """
+    image = bytearray(make_award_item_rom(with_item=False, with_en=True,
+                                          with_vt=False, title=title))
+    code = award_amd_code(index, mask, with_writer=with_writer,
+                          cpuid_svm=cpuid_svm)
+    image[0x1800:0x1800 + len(code)] = code
+    return bytes(image)
+
+
 FSEG_SIZE = 0x10000
 FSEG_LABEL = 0x1000
 FSEG_HELP = 0x1100
@@ -966,6 +1131,66 @@ def fixtures():
     # 6. Gigabyte's layout: no _ITEM.BIN; the records and their page table are
     #    embedded in the F-segment half of the 0x5000 System BIOS member.
     items["award_embedded_item.rom"] = make_award_embedded_item_rom()
+
+    # ------------------------------------------------------------------
+    # AMD SVM: VM_CR (MSR 0xC0010114) and its setup gate.  Both measured
+    # shapes and their negative controls.
+    # ------------------------------------------------------------------
+    items["ami_amd_token.rom"] = make_ami_rom(
+        amd={"kind": "token", "token": 0x1557, "reader": 0xF0001000},
+        ml_text=b"Secure Virtual Machine Mode")
+    items["ami_amd_inline.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Secure Virtual Machine Mode",
+        raw_blob=amd_inline_code())
+    # The collision check: a width-8 token that claims the whole gate byte
+    # (0x4D) overlaps the gate bit; one at 0x4E does not.
+    items["ami_amd_map_collides.rom"] = make_ami_rom(
+        amd={"kind": "inventory", "extra_token": 0x8269},
+        ml_text=b"Secure Virtual Machine Mode", raw_blob=amd_inline_code())
+    items["ami_amd_map_free_wide.rom"] = make_ami_rom(
+        amd={"kind": "inventory", "extra_token": 0x8271},
+        ml_text=b"Secure Virtual Machine Mode", raw_blob=amd_inline_code())
+    # NO_GATE is positive: the architectural SVM CPUID test is present and
+    # VM_CR is never written.  Without that test the image is a named refusal,
+    # not a positive answer.
+    items["ami_amd_no_gate.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Secure Virtual Machine Mode",
+        raw_blob=amd_cpuid_code(), raw_text=b"AuthenticAMD")
+    items["ami_amd_no_cpuid.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Nothing to see here",
+        raw_text=b"AuthenticAMD")
+    # A VM_CR writer with LOCK/SVMDIS but no setup-item gate: shape refusal.
+    items["ami_amd_gate_shape.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Secure Virtual Machine Mode",
+        raw_blob=amd_unconditional_bytes())
+    items["ami_amd_read_only.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Secure Virtual Machine Mode",
+        raw_blob=bytes.fromhex("66b9140101c00f32c3"))
+    items["ami_amd_checksum_not_cover.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Secure Virtual Machine Mode",
+        raw_blob=amd_inline_code(0x60))
+    items["ami_amd_ambiguous.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Secure Virtual Machine Mode",
+        raw_blob=amd_ambiguous_bytes())
+    # AMD title spellings: the short AMI form is accepted; the help sentence
+    # is not a title (the hidden/unknown refusal control).
+    items["ami_amd_title_svm.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"SVM Mode",
+        raw_blob=amd_inline_code())
+    items["ami_amd_help_only.rom"] = make_ami_rom(
+        amd={"kind": "inventory"},
+        ml_text=b"Enable/Disable\rSecure Virtual Machine\rMode (SVM)",
+        raw_blob=amd_inline_code())
+    # Award's measured AMD shape: the byte/mask are call immediates.  The
+    # 0x98 is the extended bank (index 0x18), 0x43 is standard.
+    items["award_amd.rom"] = make_award_amd_rom()
+    items["award_amd_std.rom"] = make_award_amd_rom(index=0x43, mask=0x0001)
+    items["award_amd_no_gate.rom"] = make_award_amd_rom(with_writer=False,
+                                                        cpuid_svm=True)
+    items["award_amd_no_cpuid.rom"] = make_award_amd_rom(with_writer=False,
+                                                         cpuid_svm=False)
+    items["award_amd_title_secure.rom"] = make_award_amd_rom(
+        title=b"Secure Virtual Machine Mode")
     items["fseg_ok.bin"] = make_fseg("ok")
     items["fseg_outside.bin"] = make_fseg("outside")
     items["fseg_ambiguous.bin"] = make_fseg("ambiguous")

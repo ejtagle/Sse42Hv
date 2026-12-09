@@ -2575,3 +2575,25 @@ items, which is the materially better answer.
   is right for every family in this corpus but is not a clock.  A board whose
   file names do not carry an orderable version is skipped, not guessed — and a
   transfer is only ever a label on a refused image, never an answer.
+
+---
+
+## 15. Round 10 — the AMD SVM target (VM_CR), and the Intel corpus re-run
+
+The analyser gained a second target in version 4: the writer of **`VM_CR`, MSR
+`0xC0010114`** (bit 4 `SVMDIS`, bit 3 `LOCK`), its setup gate and that item's
+CMOS byte/bit.  The full report is
+[`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md).  For this corpus the
+relevant fact is a negative one, and it is the regression proof:
+
+* the 1287-image / 1288-core round-9 corpus was re-run with the AMD analyser;
+* **all 1229 answers are byte-identical**, including the evidence offsets,
+  checksum fields, map fields and wording; only the result `version` moved
+  3 → 4;
+* **no refusal changed reason**; no image selected the AMD path, because no
+  image in this Intel-era archive has an AMD `VM_CR` access.
+
+The archive search for AMD-chipset boards found none: the 32 "nForce" hits are
+LGA775 nForce 610/630/7050/7100/7150 boards, not AM2/AM3 690/770/780/790
+boards.  The real AMD images are the four ASUS K8/K10 downloads plus the HP
+SoftPaq documented in the AMD report.
