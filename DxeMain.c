@@ -34,6 +34,7 @@
 
 #include "Internal.h"
 #include "CpuGate.h"
+#include "Svm.h"
 #include "Apic.h"
 #include "MadtX2Apic.h"
 #include "Emulator.h"
@@ -450,6 +451,252 @@ Sse42HvRequireVmxCapability (
 }
 
 /**
+  AMD-V (SVM) counterpart of ShouldRunHere().
+
+  The scaffold has no installable AMD-V backend yet, so this function always
+  refuses.  It exists to make that refusal *specific*: a K8/K10 machine must
+  be told "AMD-V is present but not implemented yet", "the firmware disabled
+  AMD-V", or "this CPU has no AMD-V", and never be dropped into the Intel
+  path or a crash.  The one exception is the bring-up build
+  (SSE42HV_SVM_LAUNCH), which also runs the minimal VMRUN test and reports
+  the two exit codes it observed before refusing.
+
+  In the shipped build, refusals happen here - before any allocation,
+  EFER.SVME write or VMRUN - so a refused machine is left exactly as the
+  firmware left it.  The bring-up build is the deliberate exception: it
+  allocates its test block, executes VMRUN, restores the saved EFER and frees
+  everything before it returns.  It is never part of a shipped profile.
+
+  @retval TRUE   Never, until SSE42HV_SVM_BACKEND exists.
+  @retval FALSE  Always, with a named reason in the refusal record.
+**/
+STATIC
+BOOLEAN
+ShouldRunHereAmd (
+  VOID
+  )
+{
+  SVM_HOST_INFO        Info;
+  SVM_SUPPORT_VERDICT  Verdict;
+  EFI_STATUS           Status;
+
+  Status = SvmProbeHost (&Info);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: REFUSE - the AMD-V probe failed: %r\n",
+            Status));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageSvmProbe,
+      "CPU gate: AMD-V probe",
+      EFI_UNSUPPORTED,
+      "the AMD-V CPUID/MSR probe failed: %r",
+      Status
+      );
+    return FALSE;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: AMD %a, family %u (0x%x) model 0x%x stepping "
+          "0x%x, 64-bit=%u, hardware SSE4.2=%u\n",
+          SvmCpuClassName (&Info), Info.Family, Info.Family, Info.Model,
+          Info.Stepping, Info.LongMode ? 1 : 0, Info.HasSse42 ? 1 : 0));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: AMD-V CPUID.80000001H:ECX[2]=%u; "
+          "CPUID.8000000AH rev=%u NASID=%u EDX=0x%x (NPT=%u LBR=%u SVMLock=%u "
+          "NRIP=%u VMCBClean=%u FlushByASID=%u DecodeAssist=%u)\n",
+          Info.Svm ? 1 : 0, Info.SvmRevision, Info.Nasid, Info.SvmFeaturesEdx,
+          Info.HasNpt ? 1 : 0, Info.HasLbrVirt ? 1 : 0,
+          Info.HasSvmLock ? 1 : 0, Info.HasNripSave ? 1 : 0,
+          Info.HasVmcbCleanBits ? 1 : 0, Info.HasFlushByAsid ? 1 : 0,
+          Info.HasDecodeAssists ? 1 : 0));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: AMD-V VM_CR=0x%Lx (SVMDIS=%u LOCK=%u) "
+          "EFER=0x%Lx (SVME=%u)\n",
+          Info.VmCr, Info.VmCrSvmdIs ? 1 : 0, Info.VmCrLocked ? 1 : 0,
+          Info.Efer, Info.EferSvme ? 1 : 0));
+
+  //
+  // The driver exists to emulate what the CPU lacks.  An AMD part that
+  // already advertises SSE4.2 (Bulldozer and later) does not need it.
+  //
+  if (Info.HasSse42) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: SKIP - this AMD CPU already advertises "
+            "SSE4.2 (CPUID.1H:ECX bit 20); the driver exists to emulate it "
+            "and is not needed. Not installed.\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageCpuGate,
+      "CPU gate: not needed",
+      EFI_UNSUPPORTED,
+      "the CPU already advertises SSE4.2 (CPUID.1:ECX[20]); this driver exists "
+      "to emulate it and is not needed"
+      );
+    return FALSE;
+  }
+
+  Verdict = SvmClassifyHost (&Info);
+  switch (Verdict) {
+    case SvmSupportNotAmd:
+    default:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - AMD path reached without an AMD "
+              "vendor string\n"));
+      Sse42HvRefuse (
+        Sse42HvRefusalStageSvmProbe,
+        "CPU gate: AMD-V vendor",
+        EFI_UNSUPPORTED,
+        "the AMD-V path was reached on a non-AMD CPU"
+        );
+      return FALSE;
+
+    case SvmSupportNoLongMode:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - AMD CPU without 64-bit mode "
+              "(CPUID.80000001H:EDX[29]=0); this driver is x86-64 only\n"));
+      Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuse (
+        Sse42HvRefusalStageSvmProbe,
+        "CPU gate: AMD no 64-bit",
+        EFI_UNSUPPORTED,
+        "AMD family %u model 0x%x has no 64-bit mode; this driver is x86-64 "
+        "only",
+        Info.Family, Info.Model
+        );
+      return FALSE;
+
+    case SvmSupportNoSvmCpuid:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - AMD CPU with no AMD-V: "
+              "CPUID.80000001H:ECX[2]=0 (family %u model 0x%x, %a)\n",
+              Info.Family, Info.Model, SvmCpuClassName (&Info)));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: the part has no SVM, or firmware hides "
+              "it; check the BIOS 'Virtualization'/'SVM' setting\n"));
+      Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageSvmProbe,
+        "CPU gate: AMD no SVM",
+        EFI_UNSUPPORTED,
+        ((UINT64)Info.Family << 32) | Info.Model,
+        Info.VmCr,
+        Info.Efer,
+        0,
+        0, 0, 0,
+        "AMD-V is not advertised: CPUID.80000001H:ECX[2]=0 on %a (family %u "
+        "model 0x%x); no virtualization at all, or firmware hides it",
+        SvmCpuClassName (&Info), Info.Family, Info.Model
+        );
+      return FALSE;
+
+    case SvmSupportFirmwareDisabled:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - AMD-V is present but firmware "
+              "disabled it: VM_CR=0x%Lx has SVMDIS=1 (LOCK=%u)\n",
+              Info.VmCr, Info.VmCrLocked ? 1 : 0));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: enable 'Virtualization'/'SVM' in firmware "
+              "setup; a driver cannot clear a locked SVMDIS\n"));
+      Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageSvmProbe,
+        "CPU gate: AMD-V disabled",
+        EFI_UNSUPPORTED,
+        Info.VmCr,
+        ((UINT64)Info.Family << 32) | Info.Model,
+        Info.Efer,
+        0,
+        0, 0, 0,
+        "AMD-V is present but firmware disabled it: VM_CR=0x%Lx SVMDIS=1 "
+        "(LOCK=%u); enable Virtualization/SVM in firmware setup",
+        Info.VmCr, (UINT32)(Info.VmCrLocked ? 1 : 0)
+        );
+      return FALSE;
+
+    case SvmSupportUsable:
+      break;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: AMD-V hardware is usable (%a, NPT=%u, "
+          "NRIP=%u, decode-assist=%u), but this build has no installable "
+          "AMD-V backend: SSE42HV_SVM_BACKEND=%u, SSE42HV_SVM_LAUNCH=%u. "
+          "Refusing rather than installing the Intel-only path.\n",
+          SvmCpuClassName (&Info), Info.HasNpt ? 1 : 0,
+          Info.HasNripSave ? 1 : 0, Info.HasDecodeAssists ? 1 : 0,
+          (UINT32)SSE42HV_SVM_BACKEND, (UINT32)SSE42HV_SVM_LAUNCH));
+
+#if SSE42HV_SVM_LAUNCH
+  {
+    SVM_LAUNCH_RESULT  Launch;
+
+    Status = SvmRunMinimalLaunchTest (&Launch);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM launch test: FAILED (%r) exits=%u "
+              "first=0x%Lx@0x%Lx second=0x%Lx@0x%Lx unexpected=0x%Lx "
+              "guestRAX=0x%Lx\n",
+              Status, Launch.ExitCount,
+              Launch.FirstExitCode, Launch.FirstExitRip,
+              Launch.SecondExitCode, Launch.SecondExitRip,
+              Launch.UnexpectedExitCode, Launch.GuestRaxAtFirstExit));
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageSvmLaunch,
+        "SVM launch test",
+        Status,
+        Launch.FirstExitCode,
+        Launch.SecondExitCode,
+        Launch.GuestRaxAtFirstExit,
+        Launch.ExitCount,
+        0, 0, 0,
+        "the minimal VMRUN test failed (%r): first EXITCODE=0x%Lx, second "
+        "EXITCODE=0x%Lx (expected 0x72 then 0x78)",
+        Status, Launch.FirstExitCode, Launch.SecondExitCode
+        );
+      return FALSE;
+    }
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM launch test: PASS - VMRUN #1 EXITCODE=0x%Lx at "
+            "RIP=0x%Lx (CPUID, guest RAX=0x%Lx); VMRUN #2 EXITCODE=0x%Lx at "
+            "RIP=0x%Lx (HLT); %u exits total\n",
+            Launch.FirstExitCode, Launch.FirstExitRip,
+            Launch.GuestRaxAtFirstExit,
+            Launch.SecondExitCode, Launch.SecondExitRip,
+            Launch.ExitCount));
+    Sse42HvRefuseEx (
+      Sse42HvRefusalStageSvmLaunch,
+      "SVM launch test",
+      EFI_UNSUPPORTED,
+      Launch.FirstExitCode,
+      Launch.SecondExitCode,
+      Launch.GuestRaxAtFirstExit,
+      Launch.ExitCount,
+      0, 0, 0,
+      "AMD-V works: VMRUN produced EXITCODE 0x%Lx (CPUID) then 0x%Lx (HLT), "
+      "but this build has no installable AMD-V backend",
+      Launch.FirstExitCode, Launch.SecondExitCode
+      );
+    return FALSE;
+  }
+#else
+  Sse42HvRefuseEx (
+    Sse42HvRefusalStageSvmProbe,
+    "CPU gate: AMD-V not implemented",
+    EFI_UNSUPPORTED,
+    Info.SvmRevision,
+    Info.SvmFeaturesEdx,
+    Info.VmCr,
+    Info.Efer,
+    0, 0, 0,
+    "AMD-V (SVM rev %u, EDX=0x%x, VM_CR=0x%Lx) is present but this build has "
+    "no AMD-V backend yet; refusing instead of installing an Intel-only path",
+    Info.SvmRevision, Info.SvmFeaturesEdx, Info.VmCr
+    );
+  return FALSE;
+#endif
+}
+
+/**
   Decide whether this driver can install on the current host CPU.
 
   The family/model policy only says which CPUs are *candidates*.  Whether
@@ -491,18 +738,26 @@ ShouldRunHere (
   // CPU says is out of range.
   //
   AsmCpuid (0, &MaxLeaf, &Ebx, &Ecx, &Edx);
+  //
+  // AMD-V (SVM) is a separate backend, not a variant of the Intel path.  It
+  // has its own gate so a K8/K10 machine gets a named refusal instead of the
+  // Intel vendor message; see ShouldRunHereAmd().
+  //
+  if ((Ebx == 0x68747541u) && (Edx == 0x69746E65u) && (Ecx == 0x444D4163u)) {
+    return ShouldRunHereAmd ();
+  }
   if (!(Ebx == 0x756E6547 && Edx == 0x49656E69 && Ecx == 0x6C65746E)) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] CPU gate: REFUSE - not a GenuineIntel CPU "
-            "(vendor 0x%x 0x%x 0x%x); this driver only runs on Intel "
-            "VT-x parts. The driver was NOT installed.\n",
+            "[Sse42Hv] CPU gate: REFUSE - not a GenuineIntel or AuthenticAMD "
+            "CPU (vendor 0x%x 0x%x 0x%x); this driver only runs on Intel VT-x "
+            "or AMD-V parts. The driver was NOT installed.\n",
             Ebx, Edx, Ecx));
     Sse42HvRefuse (
       Sse42HvRefusalStageCpuGate,
       "CPU gate: vendor",
       EFI_UNSUPPORTED,
-      "not a GenuineIntel CPU (vendor 0x%x 0x%x 0x%x); the driver only runs on "
-      "Intel VT-x parts",
+      "not a GenuineIntel or AuthenticAMD CPU (vendor 0x%x 0x%x 0x%x); the "
+      "driver only runs on Intel VT-x or AMD-V parts",
       Ebx, Edx, Ecx
       );
     return FALSE;

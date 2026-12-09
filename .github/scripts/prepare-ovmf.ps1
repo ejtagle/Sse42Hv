@@ -46,6 +46,13 @@ param(
     [switch]$BuildBaseTools,
     [switch]$SkipSubmodules,
     #
+    # AMD-V bring-up builds: assemble the SVM instruction wrappers and run the
+    # minimal VMRUN test from the AMD branch of the CPU gate (see
+    # docs/SVM_DESIGN.md).  Off in every rig profile: the test executes VMRUN
+    # and is only for the SVM harness, not for the Intel boot matrix.
+    #
+    [switch]$SvmLaunch,
+    #
     # Build the driver with the DIAGNOSTIC PCD set (PcdDebugPropertyMask=0x7,
     # ERROR|INFO printing, ExitStats/HotPathTrace/ExitDiag, and
     # -DSSE42HV_DEBUG_CHECKS=1) while keeping every platform PCD of the
@@ -157,6 +164,24 @@ foreach ($ext in $exts) {
     Get-ChildItem (Join-Path $RepoRoot $ext) -File | ForEach-Object {
         Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
     }
+}
+#
+# The AMD-V backend lives in the repository's hw/svm/ tree (the task's layout),
+# but EDK II modules are flat: stage its files next to the root sources.  The
+# INF lists them by bare name, so a build without this copy fails loudly.
+#
+$svmSrc = Join-Path (Join-Path $RepoRoot "hw") "svm"
+if (Test-Path $svmSrc) {
+    Get-ChildItem $svmSrc -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
+    }
+}
+if ($SvmLaunch) {
+    $driverFlags = Join-Path (Join-Path $pkg "Sse42HvDxe") "SvmBuildFlags.h"
+    $flags = [System.IO.File]::ReadAllText($driverFlags)
+    $flags = $flags.Replace("#define SSE42HV_SVM_LAUNCH   0", "#define SSE42HV_SVM_LAUNCH   1")
+    [System.IO.File]::WriteAllText($driverFlags, $flags)
+    Write-Output "AMD-V bring-up build: SSE42HV_SVM_LAUNCH=1 (VMRUN test enabled)"
 }
 Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "Sse42HvSerialLib") -Force

@@ -1,0 +1,736 @@
+/** @file
+  AMD-V (SVM) backend scaffold: VMCB layout, instruction wrappers, feature
+  detection and the fail-closed host gate.
+
+  WHY THIS FILE EXISTS
+  ====================
+  The product of this driver is the instruction emulator (SSE4.1, SSE4.2,
+  POPCNT, CRC32, XSAVE, ...), which runs on spilled guest GPR/XMM state and
+  knows nothing about VMCS or VMCB.  What is Intel-specific is the *container*
+  around it: VMXON/VMLAUNCH, VMCS field access, the exit trampoline and the
+  exit-reason dispatch.  This header starts the AMD twin of that container.
+
+  The target parts are K8 rev F (Athlon 64 X2, 2006-2007; AMD-V, no POPCNT,
+  no SSE4.x, no NPT, no NRIP, no decode assists) and K10 (Phenom; POPCNT,
+  NPT from the first K10 revision that advertises it, still no SSE4.x).
+
+  DESIGN RULES
+  ============
+    * 4 KiB VMCB at APM Vol. 2 Appendix B offsets.  Every offset this driver
+      uses is pinned by a STATIC_ASSERT against the packed structure, so a
+      compiler that inserts padding or a future edit that moves a field fails
+      the build instead of failing on silicon.
+    * The VMCB is ordinary WB memory: field access is a load/store, not an
+      instruction.  That is the single biggest structural difference from the
+      VMCS and the reason the accessor layer is cheap.
+    * The *host* state is not in the VMCB.  VMRUN saves host state into the
+      4 KiB page named by MSR VM_HSAVE_PA (0xC0010117) and #VMEXIT reloads it
+      from there.  VMCB save-state fields are guest state only.
+    * The guest GPRs other than RAX/RSP/RIP are NOT saved by hardware.  The
+      exit trampoline must software-swap them; the first-launch scaffold below
+      deliberately uses a guest that only touches RAX so it can omit that.
+    * SVM has no NRIP and no decode assists on K8/K10.  The VMM must decode
+      the intercepted instruction to advance RIP; there is no architectural
+      "instruction length" field to read (the VT-x path reads one).
+    * The release profiles compile all of this out: SSE42HV_SVM_LAUNCH is 0 by
+      default and the assembly bodies are #if'd on it, so the Wolfdale image
+      contains no SVM instruction.
+
+  Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: LicenseRef-Sse42Hv-Disclosure-1.0
+**/
+
+#ifndef __SSE42HV_SVM_H__
+#define __SSE42HV_SVM_H__
+
+#include <Uefi.h>
+#include <Library/BaseLib.h>
+
+//
+// Build policy (SSE42HV_SVM_LAUNCH / SSE42HV_SVM_BACKEND) lives in one small
+// header so the bring-up scripts can rewrite the staged copy instead of
+// passing a global -D that would warn in every translation unit that does not
+// use it.  See SvmBuildFlags.h.
+//
+#include "SvmBuildFlags.h"
+
+//
+// ---------------------------------------------------------------------------
+// Architectural MSRs and bits
+// ---------------------------------------------------------------------------
+//
+#define SVM_MSR_EFER                 0x00000000C0000080ULL
+#define SVM_MSR_VM_CR                0x00000000C0010114ULL
+#define SVM_MSR_VM_HSAVE_PA          0x00000000C0010117ULL
+
+#define SVM_EFER_SVME                BIT12
+
+#define SVM_VM_CR_LOCK               BIT3
+#define SVM_VM_CR_SVMDIS             BIT4
+
+//
+// CPUID.80000001H:ECX[2] - SVM present.
+// CPUID.8000000AH       - SVM revision/features.  EAX = revision,
+//                         EBX = number of address space IDs (NASID),
+//                         ECX = reserved on K8/K10, EDX = feature bits.
+//
+#define SVM_CPUID_EXT1_ECX_SVM       BIT2
+#define SVM_CPUID_SVM_REVISION       0x8000000AULL
+
+#define SVM_CPUID_SVM_NPT            BIT0    ///< nested paging
+#define SVM_CPUID_SVM_LBR_VIRT       BIT1    ///< LBR virtualization
+#define SVM_CPUID_SVM_SVM_LOCK       BIT2    ///< SVM lock (VM_CR.LOCK honoured)
+#define SVM_CPUID_SVM_NRIP_SAVE      BIT3    ///< next-RIP saved on VMEXIT
+#define SVM_CPUID_SVM_TSC_RATE       BIT4    ///< TSC ratio MSR
+#define SVM_CPUID_SVM_VMCB_CLEAN     BIT5    ///< VMCB clean bits
+#define SVM_CPUID_SVM_FLUSH_BY_ASID  BIT6    ///< INVLPGA by ASID / flush-by-ASID
+#define SVM_CPUID_SVM_DECODE_ASSIST  BIT7    ///< decode assists (NRIPS required)
+#define SVM_CPUID_SVM_PAUSE_FILTER   BIT10
+#define SVM_CPUID_SVM_PAUSE_THRESH   BIT12
+#define SVM_CPUID_SVM_AVIC           BIT13
+
+//
+// ---------------------------------------------------------------------------
+// VMCB control area (APM Vol. 2, Appendix B).  Offsets are byte offsets in the
+// 4 KiB VMCB page.  The first 1 KiB is the control area.
+// ---------------------------------------------------------------------------
+//
+#define SVM_VMCB_CTRL_CR_READ          0x000
+#define SVM_VMCB_CTRL_CR_WRITE         0x002
+#define SVM_VMCB_CTRL_DR_READ          0x004
+#define SVM_VMCB_CTRL_DR_WRITE         0x006
+#define SVM_VMCB_CTRL_EXCEPTIONS       0x008
+#define SVM_VMCB_CTRL_INTERCEPT        0x00C
+#define SVM_VMCB_CTRL_PAUSE_THRESHOLD  0x03C
+#define SVM_VMCB_CTRL_PAUSE_COUNT      0x03E
+#define SVM_VMCB_CTRL_IOPM_BASE        0x040
+#define SVM_VMCB_CTRL_MSRPM_BASE       0x048
+#define SVM_VMCB_CTRL_TSC_OFFSET       0x050
+#define SVM_VMCB_CTRL_GUEST_ASID       0x058
+#define SVM_VMCB_CTRL_TLB_CONTROL      0x05C
+#define SVM_VMCB_CTRL_INT_CTL          0x060
+#define SVM_VMCB_CTRL_INT_VECTOR       0x064
+#define SVM_VMCB_CTRL_INT_STATE        0x068
+#define SVM_VMCB_CTRL_EXITCODE         0x070
+#define SVM_VMCB_CTRL_EXITINFO1        0x078
+#define SVM_VMCB_CTRL_EXITINFO2        0x080
+#define SVM_VMCB_CTRL_EXITINTINFO      0x088
+#define SVM_VMCB_CTRL_EXITINTINFO_ERR  0x08C
+#define SVM_VMCB_CTRL_NESTED_CTL       0x090
+#define SVM_VMCB_CTRL_EVENTINJ         0x0A8
+#define SVM_VMCB_CTRL_EVENTINJ_ERR     0x0AC
+#define SVM_VMCB_CTRL_NESTED_CR3       0x0B0
+#define SVM_VMCB_CTRL_LBR_CTL          0x0B8
+#define SVM_VMCB_CTRL_VMCB_CLEAN       0x0C0
+
+//
+// Save-state area: segment block at 0x400, then control registers.  Each
+// segment is 16 bytes: selector(2), attributes(2), limit(4), base(8).  GDTR,
+// LDTR, IDTR and TR use the same record even where selector/attributes are
+// architecturally reserved.
+//
+#define SVM_VMCB_SAVE_ES               0x400
+#define SVM_VMCB_SAVE_CS               0x410
+#define SVM_VMCB_SAVE_SS               0x420
+#define SVM_VMCB_SAVE_DS               0x430
+#define SVM_VMCB_SAVE_FS               0x440
+#define SVM_VMCB_SAVE_GS               0x450
+#define SVM_VMCB_SAVE_GDTR             0x460
+#define SVM_VMCB_SAVE_LDTR             0x470
+#define SVM_VMCB_SAVE_IDTR             0x480
+#define SVM_VMCB_SAVE_TR               0x490
+#define SVM_VMCB_SAVE_CPL              0x4CB
+#define SVM_VMCB_SAVE_EFER             0x4D0
+#define SVM_VMCB_SAVE_CR4              0x548
+#define SVM_VMCB_SAVE_CR3              0x550
+#define SVM_VMCB_SAVE_CR0              0x558
+#define SVM_VMCB_SAVE_DR7              0x560
+#define SVM_VMCB_SAVE_DR6              0x568
+#define SVM_VMCB_SAVE_RFLAGS           0x570
+#define SVM_VMCB_SAVE_RIP              0x578
+#define SVM_VMCB_SAVE_RSP              0x5D8
+#define SVM_VMCB_SAVE_RAX              0x5F8
+#define SVM_VMCB_SAVE_STAR             0x600
+#define SVM_VMCB_SAVE_LSTAR            0x608
+#define SVM_VMCB_SAVE_CSTAR            0x610
+#define SVM_VMCB_SAVE_FMASK            0x618
+#define SVM_VMCB_SAVE_KERNEL_GS_BASE   0x620
+#define SVM_VMCB_SAVE_SYSENTER_CS      0x628
+#define SVM_VMCB_SAVE_SYSENTER_ESP     0x630
+#define SVM_VMCB_SAVE_SYSENTER_EIP     0x638
+#define SVM_VMCB_SAVE_CR2              0x640
+#define SVM_VMCB_SAVE_PAT              0x668
+#define SVM_VMCB_SAVE_DBGCTL           0x670
+
+//
+// Guest GPR slots in the save area.  Only RAX is saved/loaded by VMRUN; the
+// others are written by the exit trampoline (software GPR swap).  K8/K10 use
+// the low 32-bit guest GPRs, but the VMCB reserves 64 bits each.
+//
+#define SVM_VMCB_SAVE_RCX              0x708
+#define SVM_VMCB_SAVE_RDX              0x710
+#define SVM_VMCB_SAVE_RBX              0x718
+#define SVM_VMCB_SAVE_RBP              0x728
+#define SVM_VMCB_SAVE_RSI              0x730
+#define SVM_VMCB_SAVE_RDI              0x738
+#define SVM_VMCB_SAVE_R8               0x740
+#define SVM_VMCB_SAVE_R9               0x748
+#define SVM_VMCB_SAVE_R10              0x750
+#define SVM_VMCB_SAVE_R11              0x758
+#define SVM_VMCB_SAVE_R12              0x760
+#define SVM_VMCB_SAVE_R13              0x768
+#define SVM_VMCB_SAVE_R14              0x770
+#define SVM_VMCB_SAVE_R15              0x778
+
+#define SVM_VMCB_SIZE                  0x1000
+
+//
+// ---------------------------------------------------------------------------
+// VMCB structures.  Packed so the architectural offsets are the field
+// offsets; every offset used by the driver is then STATIC_ASSERTed.  The
+// trailing reserved arrays are not decoration: the VMCB is one 4 KiB page and
+// the type must describe exactly that page.
+// ---------------------------------------------------------------------------
+//
+#pragma pack(1)
+
+typedef struct {
+  UINT16  Selector;
+  UINT16  Attrib;
+  UINT32  Limit;
+  UINT64  Base;
+} SVM_SEGMENT;
+
+typedef struct {
+  UINT16  InterceptCrRead;          ///< 0x000 CR0-CR15 read intercepts
+  UINT16  InterceptCrWrite;         ///< 0x002 CR0-CR15 write intercepts
+  UINT16  InterceptDrRead;          ///< 0x004 DR0-DR15 read intercepts
+  UINT16  InterceptDrWrite;         ///< 0x006 DR0-DR15 write intercepts
+  UINT32  InterceptExceptions;      ///< 0x008 exception-vector intercepts
+  UINT64  Intercept;                ///< 0x00C instruction intercepts (bits 0-63)
+  UINT8   Reserved1[0x28];          ///< 0x014-0x03B
+  UINT16  PauseFilterThreshold;     ///< 0x03C
+  UINT16  PauseFilterCount;         ///< 0x03E
+  UINT64  IopmBasePa;               ///< 0x040 physical address of the I/O bitmap
+  UINT64  MsrpmBasePa;              ///< 0x048 physical address of the MSR bitmap
+  UINT64  TscOffset;                ///< 0x050
+  UINT32  GuestAsid;                ///< 0x058 (0 = host ASID, illegal for a guest)
+  UINT8   TlbControl;               ///< 0x05C
+  UINT8   Reserved2[3];             ///< 0x05D-0x05F
+  UINT32  IntCtl;                   ///< 0x060 V_TPR/V_IRQ/V_INTR_PRIO/V_IGN_TPR/V_INTR_MASKING
+  UINT32  IntVector;                ///< 0x064
+  UINT32  IntState;                 ///< 0x068 interrupt shadow
+  UINT8   Reserved3[4];             ///< 0x06C-0x06F
+  UINT64  ExitCode;                 ///< 0x070 SVM EXITCODE (written by hardware)
+  UINT64  ExitInfo1;                ///< 0x078
+  UINT64  ExitInfo2;                ///< 0x080
+  UINT32  ExitIntInfo;              ///< 0x088
+  UINT32  ExitIntInfoErrorCode;     ///< 0x08C
+  UINT64  NestedCtl;                ///< 0x090 bit 0 = nested paging enable
+  UINT8   Reserved4[0x10];          ///< 0x098-0x0A7
+  UINT32  EventInj;                 ///< 0x0A8
+  UINT32  EventInjErrorCode;        ///< 0x0AC
+  UINT64  NestedCr3;                ///< 0x0B0
+  UINT64  LbrCtl;                   ///< 0x0B8
+  UINT32  VmcbCleanBits;            ///< 0x0C0
+  UINT8   Reserved5[0x400 - 0x0C4]; ///< 0x0C4-0x3FF
+} SVM_VMCB_CONTROL_AREA;
+
+typedef struct {
+  SVM_SEGMENT Es;                   ///< 0x400
+  SVM_SEGMENT Cs;                   ///< 0x410
+  SVM_SEGMENT Ss;                   ///< 0x420
+  SVM_SEGMENT Ds;                   ///< 0x430
+  SVM_SEGMENT Fs;                   ///< 0x440
+  SVM_SEGMENT Gs;                   ///< 0x450
+  SVM_SEGMENT Gdtr;                 ///< 0x460 (selector/attrib reserved)
+  SVM_SEGMENT Ldtr;                 ///< 0x470
+  SVM_SEGMENT Idtr;                 ///< 0x480 (selector/attrib reserved)
+  SVM_SEGMENT Tr;                   ///< 0x490
+  UINT8   Reserved1[0x2B];          ///< 0x4A0-0x4CA
+  UINT8   Cpl;                      ///< 0x4CB
+  UINT8   Reserved2[4];             ///< 0x4CC-0x4CF
+  UINT64  Efer;                     ///< 0x4D0
+  UINT8   Reserved3[0x70];          ///< 0x4D8-0x547
+  UINT64  Cr4;                      ///< 0x548
+  UINT64  Cr3;                      ///< 0x550
+  UINT64  Cr0;                      ///< 0x558
+  UINT64  Dr7;                      ///< 0x560
+  UINT64  Dr6;                      ///< 0x568
+  UINT64  Rflags;                   ///< 0x570
+  UINT64  Rip;                      ///< 0x578
+  UINT8   Reserved4[0x58];          ///< 0x580-0x5D7
+  UINT64  Rsp;                      ///< 0x5D8
+  UINT8   Reserved5[0x18];          ///< 0x5E0-0x5F7
+  UINT64  Rax;                      ///< 0x5F8
+  UINT64  Star;                     ///< 0x600
+  UINT64  Lstar;                    ///< 0x608
+  UINT64  Cstar;                    ///< 0x610
+  UINT64  Fmask;                    ///< 0x618
+  UINT64  KernelGsBase;             ///< 0x620
+  UINT64  SysenterCs;               ///< 0x628
+  UINT64  SysenterEsp;              ///< 0x630
+  UINT64  SysenterEip;              ///< 0x638
+  UINT64  Cr2;                      ///< 0x640
+  UINT8   Reserved6[0x20];          ///< 0x648-0x667
+  UINT64  Pat;                      ///< 0x668
+  UINT64  DbgCtl;                   ///< 0x670
+  UINT64  BrFrom;                   ///< 0x678
+  UINT64  BrTo;                     ///< 0x680
+  UINT64  LastExcepFrom;            ///< 0x688
+  UINT64  LastExcepTo;              ///< 0x690
+  UINT8   Reserved7[0x708 - 0x698]; ///< 0x698-0x707
+  UINT64  Rcx;                      ///< 0x708 (software GPR swap slot)
+  UINT64  Rdx;                      ///< 0x710
+  UINT64  Rbx;                      ///< 0x718
+  UINT8   Reserved8[0x728 - 0x720]; ///< 0x720-0x727
+  UINT64  Rbp;                      ///< 0x728
+  UINT64  Rsi;                      ///< 0x730
+  UINT64  Rdi;                      ///< 0x738
+  UINT64  R8;                       ///< 0x740
+  UINT64  R9;                       ///< 0x748
+  UINT64  R10;                      ///< 0x750
+  UINT64  R11;                      ///< 0x758
+  UINT64  R12;                      ///< 0x760
+  UINT64  R13;                      ///< 0x768
+  UINT64  R14;                      ///< 0x770
+  UINT64  R15;                      ///< 0x778
+  UINT8   Reserved9[0x800 - 0x780]; ///< 0x780-0x7FF
+} SVM_VMCB_SAVE_AREA;
+
+typedef struct {
+  SVM_VMCB_CONTROL_AREA Control;    ///< 0x000-0x3FF
+  SVM_VMCB_SAVE_AREA    Save;       ///< 0x400-0x7FF
+  UINT8                 Reserved[0x800]; ///< 0x800-0xFFF (rest of the page)
+} SVM_VMCB;
+
+#pragma pack()
+
+//
+// C11 static_assert requires a message; this wrapper stringifies the expression
+// so the diagnostic names the offset that moved.
+//
+#define SVM_STATIC_ASSERT(Expr)  STATIC_ASSERT (Expr, #Expr)
+
+//
+// The offsets above are the contract.  Every field this driver touches is
+// pinned; a layout mistake fails here, not on a K8.
+//
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.InterceptCrRead)       == SVM_VMCB_CTRL_CR_READ);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.InterceptCrWrite)      == SVM_VMCB_CTRL_CR_WRITE);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.InterceptDrRead)       == SVM_VMCB_CTRL_DR_READ);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.InterceptDrWrite)      == SVM_VMCB_CTRL_DR_WRITE);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.InterceptExceptions)   == SVM_VMCB_CTRL_EXCEPTIONS);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.Intercept)             == SVM_VMCB_CTRL_INTERCEPT);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.PauseFilterThreshold)  == SVM_VMCB_CTRL_PAUSE_THRESHOLD);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.PauseFilterCount)      == SVM_VMCB_CTRL_PAUSE_COUNT);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.IopmBasePa)            == SVM_VMCB_CTRL_IOPM_BASE);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.MsrpmBasePa)           == SVM_VMCB_CTRL_MSRPM_BASE);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.TscOffset)             == SVM_VMCB_CTRL_TSC_OFFSET);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.GuestAsid)             == SVM_VMCB_CTRL_GUEST_ASID);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.TlbControl)            == SVM_VMCB_CTRL_TLB_CONTROL);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.IntCtl)                == SVM_VMCB_CTRL_INT_CTL);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.IntVector)             == SVM_VMCB_CTRL_INT_VECTOR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.IntState)              == SVM_VMCB_CTRL_INT_STATE);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.ExitCode)              == SVM_VMCB_CTRL_EXITCODE);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.ExitInfo1)             == SVM_VMCB_CTRL_EXITINFO1);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.ExitInfo2)             == SVM_VMCB_CTRL_EXITINFO2);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.ExitIntInfo)           == SVM_VMCB_CTRL_EXITINTINFO);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.ExitIntInfoErrorCode)  == SVM_VMCB_CTRL_EXITINTINFO_ERR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.NestedCtl)             == SVM_VMCB_CTRL_NESTED_CTL);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.EventInj)              == SVM_VMCB_CTRL_EVENTINJ);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.EventInjErrorCode)     == SVM_VMCB_CTRL_EVENTINJ_ERR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.NestedCr3)             == SVM_VMCB_CTRL_NESTED_CR3);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.LbrCtl)                == SVM_VMCB_CTRL_LBR_CTL);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Control.VmcbCleanBits)         == SVM_VMCB_CTRL_VMCB_CLEAN);
+SVM_STATIC_ASSERT (sizeof (SVM_VMCB_CONTROL_AREA)                      == 0x400);
+
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Es)                       == SVM_VMCB_SAVE_ES);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Cs)                       == SVM_VMCB_SAVE_CS);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Ss)                       == SVM_VMCB_SAVE_SS);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Ds)                       == SVM_VMCB_SAVE_DS);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Fs)                       == SVM_VMCB_SAVE_FS);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Gs)                       == SVM_VMCB_SAVE_GS);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Gdtr)                     == SVM_VMCB_SAVE_GDTR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Ldtr)                     == SVM_VMCB_SAVE_LDTR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Idtr)                     == SVM_VMCB_SAVE_IDTR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Tr)                       == SVM_VMCB_SAVE_TR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Cpl)                      == SVM_VMCB_SAVE_CPL);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Efer)                     == SVM_VMCB_SAVE_EFER);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Cr4)                      == SVM_VMCB_SAVE_CR4);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Cr3)                      == SVM_VMCB_SAVE_CR3);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Cr0)                      == SVM_VMCB_SAVE_CR0);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Dr7)                      == SVM_VMCB_SAVE_DR7);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Dr6)                      == SVM_VMCB_SAVE_DR6);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rflags)                   == SVM_VMCB_SAVE_RFLAGS);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rip)                      == SVM_VMCB_SAVE_RIP);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rsp)                      == SVM_VMCB_SAVE_RSP);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rax)                      == SVM_VMCB_SAVE_RAX);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Star)                     == SVM_VMCB_SAVE_STAR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Lstar)                    == SVM_VMCB_SAVE_LSTAR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Cstar)                    == SVM_VMCB_SAVE_CSTAR);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Fmask)                    == SVM_VMCB_SAVE_FMASK);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.KernelGsBase)             == SVM_VMCB_SAVE_KERNEL_GS_BASE);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.SysenterCs)               == SVM_VMCB_SAVE_SYSENTER_CS);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.SysenterEsp)              == SVM_VMCB_SAVE_SYSENTER_ESP);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.SysenterEip)              == SVM_VMCB_SAVE_SYSENTER_EIP);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Cr2)                      == SVM_VMCB_SAVE_CR2);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Pat)                      == SVM_VMCB_SAVE_PAT);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.DbgCtl)                   == SVM_VMCB_SAVE_DBGCTL);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rcx)                      == SVM_VMCB_SAVE_RCX);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rdx)                      == SVM_VMCB_SAVE_RDX);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rbx)                      == SVM_VMCB_SAVE_RBX);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rbp)                      == SVM_VMCB_SAVE_RBP);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rsi)                      == SVM_VMCB_SAVE_RSI);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.Rdi)                      == SVM_VMCB_SAVE_RDI);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.R8)                       == SVM_VMCB_SAVE_R8);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.R9)                       == SVM_VMCB_SAVE_R9);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.R10)                      == SVM_VMCB_SAVE_R10);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.R11)                      == SVM_VMCB_SAVE_R11);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.R12)                      == SVM_VMCB_SAVE_R12);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.R13)                      == SVM_VMCB_SAVE_R13);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.R14)                      == SVM_VMCB_SAVE_R14);
+SVM_STATIC_ASSERT (OFFSET_OF (SVM_VMCB, Save.R15)                      == SVM_VMCB_SAVE_R15);
+SVM_STATIC_ASSERT (sizeof (SVM_VMCB_SAVE_AREA)                         == 0x400);
+SVM_STATIC_ASSERT (sizeof (SVM_VMCB)                                   == SVM_VMCB_SIZE);
+
+//
+// ---------------------------------------------------------------------------
+// Intercept bits.  The 64-bit Intercept field is two 32-bit vectors: bits
+// 0-31 = intercept vector 1 (same numbering as APM Table B-4), bits 32-63 =
+// vector 2.  Arithmetic intercept bits are named SVM_INTERCEPT_* directly.
+// ---------------------------------------------------------------------------
+//
+#define SVM_INTERCEPT_INTR            BIT0
+#define SVM_INTERCEPT_NMI             BIT1
+#define SVM_INTERCEPT_SMI             BIT2
+#define SVM_INTERCEPT_INIT            BIT3
+#define SVM_INTERCEPT_VINTR           BIT4
+#define SVM_INTERCEPT_CR0_SEL_WRITE   BIT5
+#define SVM_INTERCEPT_IDTR_READ       BIT6
+#define SVM_INTERCEPT_GDTR_READ       BIT7
+#define SVM_INTERCEPT_LDTR_READ       BIT8
+#define SVM_INTERCEPT_TR_READ         BIT9
+#define SVM_INTERCEPT_IDTR_WRITE      BIT10
+#define SVM_INTERCEPT_GDTR_WRITE      BIT11
+#define SVM_INTERCEPT_LDTR_WRITE      BIT12
+#define SVM_INTERCEPT_TR_WRITE        BIT13
+#define SVM_INTERCEPT_RDTSC           BIT14
+#define SVM_INTERCEPT_RDPMC           BIT15
+#define SVM_INTERCEPT_PUSHF           BIT16
+#define SVM_INTERCEPT_POPF            BIT17
+#define SVM_INTERCEPT_CPUID           BIT18
+#define SVM_INTERCEPT_RSM             BIT19
+#define SVM_INTERCEPT_IRET            BIT20
+#define SVM_INTERCEPT_SOFTINT         BIT21
+#define SVM_INTERCEPT_INVD            BIT22
+#define SVM_INTERCEPT_PAUSE           BIT23
+#define SVM_INTERCEPT_HLT             BIT24
+#define SVM_INTERCEPT_INVLPG          BIT25
+#define SVM_INTERCEPT_INVLPGA         BIT26
+#define SVM_INTERCEPT_IO              BIT27
+#define SVM_INTERCEPT_MSR             BIT28
+#define SVM_INTERCEPT_TASK_SWITCH     BIT29
+#define SVM_INTERCEPT_FERR_FREEZE     BIT30
+#define SVM_INTERCEPT_SHUTDOWN        BIT31
+#define SVM_INTERCEPT_VMRUN           BIT32
+#define SVM_INTERCEPT_VMMCALL         BIT33
+#define SVM_INTERCEPT_VMLOAD          BIT34
+#define SVM_INTERCEPT_VMSAVE          BIT35
+#define SVM_INTERCEPT_STGI            BIT36
+#define SVM_INTERCEPT_CLGI            BIT37
+#define SVM_INTERCEPT_SKINIT          BIT38
+#define SVM_INTERCEPT_RDTSCP          BIT39
+#define SVM_INTERCEPT_ICEBP           BIT40
+#define SVM_INTERCEPT_WBINVD          BIT41
+#define SVM_INTERCEPT_MONITOR         BIT42
+#define SVM_INTERCEPT_MWAIT           BIT43
+#define SVM_INTERCEPT_MWAIT_ARMED     BIT44
+#define SVM_INTERCEPT_XSETBV          BIT45
+#define SVM_INTERCEPT_RDPRU           BIT46
+
+//
+// ---------------------------------------------------------------------------
+// EXITCODE values (APM Vol. 2 Appendix C).  These are not VMX exit reasons:
+// the numbering is different and the set is different, so the dispatcher
+// table is rewritten rather than translated.
+// ---------------------------------------------------------------------------
+//
+#define SVM_EXIT_CR0_READ             0x000
+#define SVM_EXIT_CR3_READ             0x003
+#define SVM_EXIT_CR4_READ             0x004
+#define SVM_EXIT_CR8_READ             0x008
+#define SVM_EXIT_CR0_WRITE            0x010
+#define SVM_EXIT_CR3_WRITE            0x013
+#define SVM_EXIT_CR4_WRITE            0x014
+#define SVM_EXIT_CR8_WRITE            0x018
+#define SVM_EXIT_DR0_READ             0x020
+#define SVM_EXIT_DR7_READ             0x027
+#define SVM_EXIT_DR0_WRITE            0x030
+#define SVM_EXIT_DR7_WRITE            0x037
+#define SVM_EXIT_EXCEPTION_BASE       0x040
+#define SVM_EXIT_INTR                 0x060
+#define SVM_EXIT_NMI                  0x061
+#define SVM_EXIT_SMI                  0x062
+#define SVM_EXIT_INIT                 0x063
+#define SVM_EXIT_VINTR                0x064
+#define SVM_EXIT_CR0_SEL_WRITE        0x065
+#define SVM_EXIT_RDTSC                0x06E
+#define SVM_EXIT_RDPMC                0x06F
+#define SVM_EXIT_PUSHF                0x070
+#define SVM_EXIT_POPF                 0x071
+#define SVM_EXIT_CPUID                0x072
+#define SVM_EXIT_RSM                  0x073
+#define SVM_EXIT_IRET                 0x074
+#define SVM_EXIT_SWINT                0x075
+#define SVM_EXIT_INVD                 0x076
+#define SVM_EXIT_PAUSE                0x077
+#define SVM_EXIT_HLT                  0x078
+#define SVM_EXIT_INVLPG               0x079
+#define SVM_EXIT_INVLPGA              0x07A
+#define SVM_EXIT_IOIO                 0x07B
+#define SVM_EXIT_MSR                  0x07C
+#define SVM_EXIT_TASK_SWITCH          0x07D
+#define SVM_EXIT_SHUTDOWN             0x07F
+#define SVM_EXIT_VMRUN                0x080
+#define SVM_EXIT_VMMCALL              0x081
+#define SVM_EXIT_VMLOAD               0x082
+#define SVM_EXIT_VMSAVE               0x083
+#define SVM_EXIT_STGI                 0x084
+#define SVM_EXIT_CLGI                 0x085
+#define SVM_EXIT_SKINIT               0x086
+#define SVM_EXIT_RDTSCP               0x087
+#define SVM_EXIT_WBINVD               0x089
+#define SVM_EXIT_MONITOR              0x08A
+#define SVM_EXIT_MWAIT                0x08B
+#define SVM_EXIT_XSETBV               0x08D
+#define SVM_EXIT_NPF                  0x400
+#define SVM_EXIT_INVALID              ((UINT64)(INT64)-1)
+
+//
+// ---------------------------------------------------------------------------
+// Segment attributes.  The 16-bit VMCB attribute word is the x86 descriptor
+// access byte in bits 7:0 and the flags nibble (G/D/B/L/AVL) in bits 11:8.
+// The values below are the flat 32-bit and 64-bit protected-mode segments the
+// first launch and (later) the boot trampoline use.
+// ---------------------------------------------------------------------------
+//
+#define SVM_SEG_ATTR_ACCESS(TypeSdplpe)   ((UINT16)(TypeSdplpe))
+#define SVM_SEG_ATTR_FLAGS(G, D, L, Avl)  \
+  ((UINT16)(((G) ? 0x800 : 0) | ((D) ? 0x400 : 0) | ((L) ? 0x200 : 0) | ((Avl) ? 0x100 : 0)))
+
+#define SVM_SEG_ATTR_CODE32               (0x009B | 0x0400 | 0x0800)  /* P,S,code,ER,A; D=1,G=1 */
+#define SVM_SEG_ATTR_DATA32               (0x0093 | 0x0400 | 0x0800)  /* P,S,data,RW,A; D=1,G=1 */
+#define SVM_SEG_ATTR_CODE64               (0x009B | 0x0200)           /* P,S,code,ER,A; L=1 */
+
+//
+// ---------------------------------------------------------------------------
+// Feature detection and the fail-closed gate
+// ---------------------------------------------------------------------------
+//
+typedef struct {
+  //
+  // Raw CPUID.0 vendor and CPUID.1 signature.
+  //
+  BOOLEAN   AmdVendor;
+  UINT32    MaxBasicLeaf;
+  UINT32    MaxExtLeaf;
+  UINT32    Family;
+  UINT32    Model;
+  UINT32    Stepping;
+  BOOLEAN   LongMode;             ///< CPUID.80000001H:EDX[29]
+  BOOLEAN   HasSse42;             ///< CPUID.1H:ECX[20]
+
+  //
+  // CPUID.80000001H:ECX[2] and CPUID.8000000AH.
+  //
+  BOOLEAN   Svm;                  ///< CPUID.80000001H:ECX[2]
+  UINT32    SvmRevision;          ///< CPUID.8000000AH:EAX
+  UINT32    Nasid;                ///< CPUID.8000000AH:EBX
+  UINT32    SvmFeaturesEcx;       ///< CPUID.8000000AH:ECX
+  UINT32    SvmFeaturesEdx;       ///< CPUID.8000000AH:EDX
+  BOOLEAN   HasNpt;               ///< EDX[0]
+  BOOLEAN   HasLbrVirt;           ///< EDX[1]
+  BOOLEAN   HasSvmLock;           ///< EDX[2]
+  BOOLEAN   HasNripSave;          ///< EDX[3]
+  BOOLEAN   HasTscRateMsr;        ///< EDX[4]
+  BOOLEAN   HasVmcbCleanBits;     ///< EDX[5]
+  BOOLEAN   HasFlushByAsid;       ///< EDX[6]
+  BOOLEAN   HasDecodeAssists;     ///< EDX[7]
+  BOOLEAN   HasPauseFilter;       ///< EDX[10]
+  BOOLEAN   HasAvic;              ///< EDX[13]
+
+  //
+  // Architectural state that decides whether SVM can be turned on at all.
+  //
+  UINT64    VmCr;                 ///< MSR 0xC0010114
+  BOOLEAN   VmCrSvmdIs;           ///< VM_CR.SVMDIS: firmware disabled AMD-V
+  BOOLEAN   VmCrLocked;           ///< VM_CR.LOCK
+  UINT64    Efer;                 ///< MSR 0xC0000080 as read
+  BOOLEAN   EferSvme;             ///< EFER.SVME already set
+} SVM_HOST_INFO;
+
+//
+// Why the gate will not use this CPU.  Ordered from "not this vendor" to
+// "usable hardware"; each reason has a distinct name in the boot log and in
+// the refusal record, because "no virtualization at all" and "SVM present but
+// this build has no backend" are completely different support calls.
+//
+typedef enum {
+  SvmSupportNotAmd = 0,           ///< vendor is not AuthenticAMD
+  SvmSupportNoLongMode,           ///< no x86-64: cannot run the root code
+  SvmSupportNoSvmCpuid,           ///< CPUID.80000001H:ECX[2] = 0
+  SvmSupportFirmwareDisabled,     ///< SVM bit set, but VM_CR.SVMDIS = 1
+  SvmSupportUsable                ///< architecturally usable
+} SVM_SUPPORT_VERDICT;
+
+//
+// Result of the minimal VMRUN bring-up test (SSE42HV_SVM_LAUNCH only).  It is
+// deliberately a value record: the caller logs it and the refusal record can
+// carry the same numbers.
+//
+typedef struct {
+  BOOLEAN       Attempted;
+  EFI_STATUS    Status;
+  BOOLEAN       SvmEnabled;
+  UINT64        SavedEfer;
+  UINT32        ExitCount;
+  UINT64        FirstExitCode;
+  UINT64        FirstExitRip;
+  UINT64        SecondExitCode;
+  UINT64        SecondExitRip;
+  UINT64        UnexpectedExitCode;
+  UINT64        GuestRaxAtFirstExit;
+} SVM_LAUNCH_RESULT;
+
+/**
+  Probe the host CPU for AMD-V.  Never writes architectural state and never
+  dereferences a physical address: CPUID and two RDMSRs only.  Safe to call
+  before any allocation and before the CPU gate has accepted anything.
+
+  @param[out] Info  Filled on return; zeroed first.
+
+  @retval EFI_SUCCESS        The probe completed (the verdict is in the Info).
+  @retval EFI_INVALID_PARAMETER  Info is NULL.
+**/
+EFI_STATUS
+SvmProbeHost (
+  OUT SVM_HOST_INFO  *Info
+  );
+
+/**
+  Classify a completed probe.  This is the only place the policy lives, so a
+  unit test can exercise the same decode the runtime gate uses.
+**/
+SVM_SUPPORT_VERDICT
+SvmClassifyHost (
+  IN CONST SVM_HOST_INFO  *Info
+  );
+
+/**
+  Constant ASCII name for a verdict, for the serial log and the refusal record.
+**/
+CONST CHAR8 *
+SvmVerdictName (
+  IN SVM_SUPPORT_VERDICT  Verdict
+  );
+
+/**
+  Short human-readable description of the CPU class ("K8 rev F", "K10", ...)
+  for the boot log.  Never returns NULL.
+**/
+CONST CHAR8 *
+SvmCpuClassName (
+  IN CONST SVM_HOST_INFO  *Info
+  );
+
+/**
+  Turn SVM on for the current CPU: set EFER.SVME and program VM_HSAVE_PA.
+
+  The caller owns the 4 KiB HSAVE page and its physical address.  On return
+  the CPU is in SVM host mode: VMRUN/VMLOAD/VMSAVE/VMMCALL/STGI/CLGI are now
+  legal, and the next #VMEXIT would load host state from the HSAVE page (so
+  nothing may run between this call and a launch that violates that state).
+
+  @param[in]  HsavedPa  Physical address of the 4 KiB-aligned HSAVE page.
+  @param[out] SavedEfer EFER as read before the write (for SvmDisable).
+
+  @retval EFI_SUCCESS            EFER.SVME is set and reads back set.
+  @retval EFI_UNSUPPORTED        VM_CR.SVMDIS is set: firmware disabled SVM.
+  @retval EFI_DEVICE_ERROR       SVME did not stick (locked or unsupported).
+  @retval EFI_INVALID_PARAMETER  HsavedPa is not 4 KiB aligned.
+**/
+EFI_STATUS
+SvmEnable (
+  IN  UINT64  HsavedPa,
+  OUT UINT64  *SavedEfer
+  );
+
+/**
+  Turn SVM off again and restore the EFER the caller saved.  Must run on the
+  same CPU as SvmEnable and only while not in a guest.
+**/
+EFI_STATUS
+SvmDisable (
+  IN UINT64  SavedEfer
+  );
+
+#if SSE42HV_SVM_LAUNCH
+/**
+  Minimal bring-up test: build a VMCB whose guest is a flat 32-bit protected
+  mode context that executes `mov eax, imm32; cpuid; hlt`, intercept CPUID and
+  HLT, take both #VMEXITs, and report the EXITCODE and RIP of each.
+
+  It is the SVM equivalent of the VT-x path's first VMLAUNCH: proof that the
+  instruction executes, the VMCB is accepted, and EXITCODE is written where
+  this driver reads it.  It is NOT the backend: no shadow paging, no GPR swap,
+  no dispatch table, no per-CPU state.
+
+  On return every resource is freed and EFER.SVME is restored.
+
+  @param[out] Result  Filled on return (Attempted set even on failure).
+**/
+EFI_STATUS
+SvmRunMinimalLaunchTest (
+  OUT SVM_LAUNCH_RESULT  *Result
+  );
+#endif
+
+//
+// Assembly wrappers (hw/svm/SvmAsm_sysv.S and SvmAsm_ms.S, exactly one emits
+// symbols per build; see VmxAsmAbi.h for the ABI selection).
+//
+#if SSE42HV_SVM_LAUNCH
+VOID
+AsmSvmVmrun (
+  IN UINT64  VmcbPhys
+  );
+
+VOID
+AsmSvmVmmcall (
+  VOID
+  );
+
+VOID
+AsmSvmVmload (
+  IN UINT64  VmcbPhys
+  );
+
+VOID
+AsmSvmVmsave (
+  IN UINT64  VmcbPhys
+  );
+
+VOID
+AsmSvmStgi (
+  VOID
+  );
+
+VOID
+AsmSvmClgi (
+  VOID
+  );
+#endif
+
+#endif // __SSE42HV_SVM_H__
