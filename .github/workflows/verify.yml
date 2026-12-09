@@ -44,12 +44,13 @@ jobs:
       # ---------------------------------------------------------------------
       # The Bochs series is platform-neutral: patch 0001 selects the Win32
       # named pipe or the POSIX Unix-domain socket at compile time, and the
-      # other ten patches are guest I/O ports, firmware state, a CPU-model
+      # other eleven patches are guest I/O ports, firmware state, a CPU-model
       # table, a debugger command, plain C++, the ICH7 SPI controller model,
-      # the AMD SB/nVidia MCP SPI models and the SVM host-state/intercept fix.
-      # Applying the same eleven patch files on Linux therefore proves the POSIX
+      # the AMD SB/nVidia MCP SPI models, the SVM host-state/intercept fix
+      # and the FEATURE_CONTROL POST model.
+      # Applying the same twelve patch files on Linux therefore proves the POSIX
       # branch of the series as well as the Win32 one.
-      - name: Bochs patches (11 of 11) apply to the pinned baseline 8012eb41a
+      - name: Bochs patches (12 of 12) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
@@ -66,7 +67,7 @@ jobs:
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
 
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 11 || { echo "expected 11 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 12 || { echo "expected 12 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             # git -C changes the directory, so the patch path must be absolute.
@@ -87,15 +88,17 @@ jobs:
           # memory/memory-bochs.h, memory/misc_mem.cc); patch 0010 edits the
           # same two pci2isa files again, so it adds no new names; patch 0011
           # edits the two SVM files (cpu/svm.cc, cpu/svm.h) that no earlier
-          # patch touches, so it contributes two.  The two counts are asserted
-          # separately because `git diff` does not list untracked files: a
-          # patch that silently stops adding, or stops modifying, a file must
-          # fail here rather than in a boot 20 minutes later.
+          # patch touches, so it contributes two; patch 0012 edits cpu/init.cc
+          # (already modified by 0002) and cpu/msr.cc (new), so it contributes one.  The two
+          # counts are asserted separately because `git diff` does not list
+          # untracked files: a patch that silently stops adding, or stops
+          # modifying, a file must fail here rather than in a boot 20 minutes
+          # later.
           changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
           added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
-          test "$changed" -eq 30 || { echo "patched tree changes $changed files, expected 30"; git -C "$work/bochs" diff --name-only; exit 1; }
+          test "$changed" -eq 31 || { echo "patched tree changes $changed files, expected 31"; git -C "$work/bochs" diff --name-only; exit 1; }
           test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
-          echo "Bochs patch series: 11/11 applied, 30 source files changed, 3 added (33 files, README section 2)"
+          echo "Bochs patch series: 12/12 applied, 31 source files changed, 3 added (34 files, README section 2)"
 
       - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
         run: |
@@ -417,6 +420,59 @@ jobs:
             echo "The separate rig job boot-spi runs the unmodified reader through the ICH7 (patch 0009), AMD SB (patch 0010)"
             echo "and nVidia MCP (patch 0010) models and asserts the dump hashes equal the backing flash; a green run there"
             echo "still proves the models, not the boards."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # The boot manager's enable-virtualization flow (hw/release/bootmenu/
+  # Sse42HvVtxEnable.c).  The firmware module is compiled UNCHANGED here with
+  # the real ROM analyser, a synthetic AMI fixture and a CMOS array behind the
+  # same VTX_ENABLE_CMOS_IO the firmware implements over IoLib.
+  #
+  # What this proves: the three-branch order (active > no capability > not
+  # locked > locked > offer), the three ROM outcomes (derived / NO_GATE /
+  # refusal), verify-before-write (checksum mismatch, battery, already-set),
+  # the one-bit-plus-checksum plan with data byte first, the injected write
+  # and read-back, and that the text is derived from the image.
+  #
+  # It does NOT prove real NVRAM or real flash: the full flow in Bochs is the
+  # `bootmenu-vtx` arm in rig.yml, and the first real write is the board.
+  # ---------------------------------------------------------------------------
+  vtx-enable-flow:
+    name: enable-virtualization flow - decision, checksum verify, plan, text
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          gcc --version
+          python3 --version
+
+      - name: Host test - every branch, the checksum gate and the write
+        run: |
+          set -euo pipefail
+          python3 tools/bios/test_vtx_enable.py
+
+      - name: Summary - what this job just proved, and what it did not
+        if: always()
+        run: |
+          {
+            echo "### enable-virtualization flow (host)"
+            echo ""
+            echo "- The firmware decision module builds freestanding with -Wall -Wextra -Werror and the real analyser linked in."
+            echo "- Synthetic AMI fixture: the derived extended CMOS 0x2A/bit 7/mask 0x80 and its covering checksum are used, not constants."
+            echo "- Decision order: active hypervisor, no capability, not-locked (no BIOS change), already-enabled, locked offer."
+            echo "- Distinct ROM outcomes: derived bit, NO_GATE, refusal."
+            echo "- Verify-before-write: a changed summed byte is REFUSED_CHECKSUM, a clear valid-RAM bit is REFUSED_BATTERY, an already-set bit is ALREADY_ATTEMPTED (no offer loop)."
+            echo "- Plan: one data bit plus the covered checksum bytes, data byte first, delta == full recomputation; the injected write reads back and re-verifies."
+            echo "- Text: names the derived CMOS byte/bit and contains the required 'hopefully virtualization will be enabled' / 'best-effort' wording."
+            echo ""
+            echo "Not exercised: real NVRAM, real flash, and AMD's VM_CR write (the pinned Bochs has BX_SUPPORT_SVM=0)."
+            echo "The Bochs end-to-end arm is rig.yml 'bootmenu-vtx'; the first real write is the board."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------

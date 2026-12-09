@@ -74,6 +74,19 @@ Get-ChildItem $menuSrc -File -Include *.c, *.h, *.inf, *.dsc -Recurse | ForEach-
 # sources are compiled into this application, and the two generated headers are
 # the exact stage-1 and ESP boot-sector bytes it writes.  One copy in git.
 #
+#
+# The VT-x/AMD-V auto-enable reader and analyser live in hw/bios and are
+# compiled into the menu: the [V] flow reads the flash through VtxReadRom() and
+# derives the NVRAM bit with VtxRomAnalyse().  One copy in git, staged flat.
+#
+$biosSrc = Join-Path (Join-Path $RepoRoot "hw") "bios"
+foreach ($name in @("vtx_types.h", "vtx_rom_read.c", "vtx_rom_read.h",
+                    "vtx_rom_analyse.c", "vtx_rom_analyse.h")) {
+    $src = Join-Path $biosSrc $name
+    if (-not (Test-Path $src)) { throw "missing ROM reader/analyser source: $src" }
+    Copy-Item $src $menuDst -Force
+}
+
 $installSrc = Join-Path (Join-Path $RepoRoot "hw") "install"
 if (-not (Test-Path $installSrc)) { throw "missing installer source tree: $installSrc" }
 Get-ChildItem $installSrc -File -Recurse -Include *.c, *.h | ForEach-Object {

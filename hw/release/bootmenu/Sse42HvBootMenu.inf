@@ -89,6 +89,19 @@
   Sse42HvGfxFont.h
   Sse42HvVersion.h
   Sse42HvRefusal.h
+  #
+  # The enable-virtualization flow: the pure decision/plan/text module (also
+  # compiled by the host test) and the read-only flash reader it feeds.  The
+  # hw/bios sources are staged flat by build-bootmenu.ps1; VTX_ROM_READ_ENABLE
+  # is what makes VtxReadRom() a real unit instead of an empty one.
+  #
+  Sse42HvVtxEnable.c
+  Sse42HvVtxEnable.h
+  vtx_rom_read.c
+  vtx_rom_read.h
+  vtx_rom_analyse.c
+  vtx_rom_analyse.h
+  vtx_types.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -107,6 +120,7 @@
   MemoryAllocationLib
   DevicePathLib
   IoLib
+  UefiRuntimeServicesTableLib
   SynchronizationLib
   DebugLib
   PcdLib
@@ -139,4 +153,4 @@
   # upstream, so the two warnings are silenced for THIS application only (the
   # driver's profile keeps them enabled).
   #
-  GCC:*_*_*_CC_FLAGS = -Wno-unused-but-set-variable -Wno-unsequenced -Wno-unused-function
+  GCC:*_*_*_CC_FLAGS = -Wno-unused-but-set-variable -Wno-unsequenced -Wno-unused-function -DVTX_ROM_READ_ENABLE=1

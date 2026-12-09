@@ -534,6 +534,78 @@ ShouldRunHereAmd (
     return FALSE;
   }
 
+  //
+  // The firmware's SVM veto is VM_CR.SVMDIS.  If it is set but LOCK is clear,
+  // software may lift it, and this driver does: sending the user to a BIOS
+  // screen for a bit the APM lets us clear would be a support call, not a
+  // security boundary.  If LOCK is set, only firmware can change it - that is
+  // the one case the boot menu may offer to fix in NVRAM.
+  //
+  // The write is allowed only when this build could actually use SVM; the
+  // shipped build has no backend, so it reports the state without changing a
+  // machine it will refuse.
+  //
+  {
+    SVM_SELF_ENABLE  Self;
+    BOOLEAN          AllowWrite;
+
+    AllowWrite = (BOOLEAN)((SSE42HV_SVM_BACKEND != 0) ||
+                           (SSE42HV_SVM_LAUNCH != 0));
+    Self = SvmSelfEnableVmcr (&Info, AllowWrite);
+    switch (Self) {
+      case SvmSelfEnableEnabled:
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] CPU gate: AMD-V SELF-ENABLED - VM_CR.SVMDIS was "
+                "clearable, so it was cleared and EFER.SVME set; both were "
+                "read back. VM_CR=0x%Lx EFER=0x%Lx\n",
+                Info.VmCr, Info.Efer));
+        break;
+      case SvmSelfEnableAlreadyOn:
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] CPU gate: AMD-V already enabled by firmware: "
+                "VM_CR.SVMDIS=0, EFER.SVME=%u\n", Info.EferSvme ? 1 : 0));
+        break;
+      case SvmSelfEnableUnlockable:
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] CPU gate: AMD-V is NOT locked: VM_CR=0x%Lx has "
+                "SVMDIS=1 but LOCK=0, so software could clear it; this build "
+                "has no installable AMD-V backend, so it was left alone\n",
+                Info.VmCr));
+        break;
+      case SvmSelfEnableLocked:
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CPU gate: AMD-V is LOCKED off by firmware: "
+                "VM_CR=0x%Lx has SVMDIS=1 and LOCK=1; no wrmsr can change it\n",
+                Info.VmCr));
+        break;
+      case SvmSelfEnableFailed:
+      default:
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CPU gate: REFUSE - the AMD-V self-enable did not "
+                "stick: VM_CR=0x%Lx (SVMDIS=%u) EFER=0x%Lx (SVME=%u)\n",
+                Info.VmCr, Info.VmCrSvmdIs ? 1 : 0, Info.Efer,
+                Info.EferSvme ? 1 : 0));
+        Sse42HvLogGateNotInstalled ();
+        Sse42HvRefuseEx (
+          Sse42HvRefusalStageSvmEnable,
+          "CPU gate: AMD-V self-enable",
+          EFI_DEVICE_ERROR,
+          Info.VmCr,
+          Info.Efer,
+          (UINT64)(Info.VmCrLocked ? 1 : 0),
+          (UINT64)(Info.VmCrSvmdIs ? 1 : 0),
+          0, 0, 0,
+          "VM_CR=0x%lx was writable (SVMDIS=%u LOCK=%u) but clearing SVMDIS "
+          "or setting EFER.SVME did not stick (EFER=0x%lx SVME=%u); refusing "
+          "rather than attempting VMRUN",
+          Info.VmCr, (UINT32)(Info.VmCrSvmdIs ? 1 : 0),
+          (UINT32)(Info.VmCrLocked ? 1 : 0), Info.Efer,
+          (UINT32)(Info.EferSvme ? 1 : 0)
+          );
+        return FALSE;
+    }
+  }
+
   Verdict = SvmClassifyHost (&Info);
   switch (Verdict) {
     case SvmSupportNotAmd:
@@ -589,13 +661,20 @@ ShouldRunHereAmd (
       return FALSE;
 
     case SvmSupportFirmwareDisabled:
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] CPU gate: REFUSE - AMD-V is present but firmware "
-              "disabled it: VM_CR=0x%Lx has SVMDIS=1 (LOCK=%u)\n",
-              Info.VmCr, Info.VmCrLocked ? 1 : 0));
-      DEBUG ((DEBUG_ERROR,
-              "[Sse42Hv] CPU gate: enable 'Virtualization'/'SVM' in firmware "
-              "setup; a driver cannot clear a locked SVMDIS\n"));
+      if (Info.VmCrLocked) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CPU gate: REFUSE - AMD-V is present but firmware "
+                "disabled AND locked it: VM_CR=0x%Lx has SVMDIS=1 LOCK=1\n",
+                Info.VmCr));
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CPU gate: a wrmsr cannot clear a locked SVMDIS; "
+                "enable 'Virtualization'/'SVM' in firmware setup\n"));
+      } else {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] CPU gate: REFUSE - AMD-V is present and the veto "
+                "is clearable (VM_CR=0x%Lx SVMDIS=1 LOCK=0), but this build "
+                "has no AMD-V backend to use it\n", Info.VmCr));
+      }
       Sse42HvLogGateNotInstalled ();
       Sse42HvRefuseEx (
         Sse42HvRefusalStageSvmProbe,
@@ -604,11 +683,15 @@ ShouldRunHereAmd (
         Info.VmCr,
         ((UINT64)Info.Family << 32) | Info.Model,
         Info.Efer,
-        0,
+        (UINT64)(Info.VmCrLocked ? 1 : 0),
         0, 0, 0,
         "AMD-V is present but firmware disabled it: VM_CR=0x%Lx SVMDIS=1 "
-        "(LOCK=%u); enable Virtualization/SVM in firmware setup",
-        Info.VmCr, (UINT32)(Info.VmCrLocked ? 1 : 0)
+        "(LOCK=%u); %a",
+        Info.VmCr, (UINT32)(Info.VmCrLocked ? 1 : 0),
+        Info.VmCrLocked
+          ? "the lock makes it firmware-only: enable Virtualization/SVM in "
+            "firmware setup"
+          : "the veto is writable, but this build has no AMD-V backend"
         );
       return FALSE;
 
@@ -1414,42 +1497,89 @@ ShouldRunHere (
   }
 
   //
-  // IA32_FEATURE_CONTROL: a locked MSR with VMXON-outside-SMX clear means
-  // the firmware has disabled VT-x for this boot and we cannot re-enable
-  // it.  The existing VmxSupported() check still runs per CPU for the
-  // unlocked case and locks the MSR itself; this early check turns the
-  // later, less specific failure into an actionable one.
+  // IA32_FEATURE_CONTROL: three states, and only one of them is a refusal.
+  //
+  //   LOCK=1 VMXON=1  already enabled by firmware.  Nothing to do.
+  //   LOCK=0          *we* enable it.  The firmware left the MSR writable,
+  //                   which means software is expected to set VMXON-outside-
+  //                   SMX; the MSR is write-once, so set LOCK as well (the
+  //                   same sequence EDK II's VmxLib and this project's
+  //                   VmxSupported() use).  LOCK is a one-way door until the
+  //                   next reset and that is deliberate: the gate has decided
+  //                   this driver owns VT-x for this boot.
+  //   LOCK=1 VMXON=0  firmware disabled VT-x and only firmware can undo it.
+  //                   Refuse here with the actionable record; the boot menu
+  //                   can then offer the NVRAM one-bit change (the ROM-derived
+  //                   path in hw/release/bootmenu).
+  //
+  // The read-back is the point: an MSR write that does not stick must not be
+  // reported as "enabled" and then fail later as an anonymous VMXON error.
   //
   FeatureControl = AsmReadMsr64 (MSR_IA32_FEATURE_CONTROL);
-  if (((FeatureControl & BIT0) != 0) && ((FeatureControl & BIT2) == 0)) {
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] CPU gate: REFUSE - IA32_FEATURE_CONTROL=0x%Lx is "
-            "locked with VMXON-outside-SMX clear\n", FeatureControl));
-    DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] CPU gate: firmware disabled VT-x and the MSR cannot "
-            "be changed; enable 'Virtualization Technology' in firmware "
-            "setup\n"));
-    Sse42HvLogGateNotInstalled ();
-    Sse42HvRefuseEx (
-      Sse42HvRefusalStageCpuGate,
-      "CPU gate: VT-x disabled",
-      EFI_UNSUPPORTED,
-      FeatureControl,
-      0,
-      0,
-      0,
-      0, 0, 0,
-      "IA32_FEATURE_CONTROL=0x%lx is LOCKED with VMXON-outside-SMX clear: the "
-      "firmware disabled VT-x and a wrmsr cannot change it",
-      FeatureControl
-      );
-    return FALSE;
+  if ((FeatureControl & BIT0) != 0) {
+    if ((FeatureControl & BIT2) == 0) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - IA32_FEATURE_CONTROL=0x%Lx is "
+              "locked with VMXON-outside-SMX clear\n", FeatureControl));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: firmware disabled VT-x and the MSR cannot "
+              "be changed; enable 'Virtualization Technology' in firmware "
+              "setup\n"));
+      Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageCpuGate,
+        "CPU gate: VT-x disabled",
+        EFI_UNSUPPORTED,
+        FeatureControl,
+        0,
+        0,
+        0,
+        0, 0, 0,
+        "IA32_FEATURE_CONTROL=0x%lx is LOCKED with VMXON-outside-SMX clear: the "
+        "firmware disabled VT-x and a wrmsr cannot change it",
+        FeatureControl
+        );
+      return FALSE;
+    }
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: VT-x already enabled by firmware: "
+            "IA32_FEATURE_CONTROL=0x%Lx (lock=1 vmxon-outside-smx=1)\n",
+            FeatureControl));
+  } else {
+    UINT64  Requested;
+
+    Requested = FeatureControl | BIT2 | BIT0;
+    AsmWriteMsr64 (MSR_IA32_FEATURE_CONTROL, Requested);
+    FeatureControl = AsmReadMsr64 (MSR_IA32_FEATURE_CONTROL);
+    if ((FeatureControl & (BIT2 | BIT0)) != (BIT2 | BIT0)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - the VT-x self-enable did not "
+              "stick: wrote 0x%Lx, read back 0x%Lx\n", Requested,
+              FeatureControl));
+      Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageCpuGate,
+        "CPU gate: VT-x self-enable",
+        EFI_DEVICE_ERROR,
+        Requested,
+        FeatureControl,
+        0,
+        0,
+        0, 0, 0,
+        "IA32_FEATURE_CONTROL was writable (LOCK=0) but the write 0x%lx did "
+        "not stick (read back 0x%lx); refusing rather than attempting VMXON",
+        Requested, FeatureControl
+        );
+      return FALSE;
+    }
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: VT-x SELF-ENABLED: IA32_FEATURE_CONTROL "
+            "0x%Lx -> 0x%Lx (VMXON-outside-SMX | LOCK), read back and "
+            "verified; LOCK stays set until the next reset by design\n",
+            Requested & ~(BIT2 | BIT0), FeatureControl));
   }
-  DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] CPU gate: IA32_FEATURE_CONTROL=0x%Lx (lock=%u "
-          "vmxon-outside-smx=%u)\n",
-          FeatureControl, (UINT32)(FeatureControl & BIT0),
-          (UINT32)((FeatureControl & BIT2) >> 2)));
 
   //
   // Read and log the complete capability set before deciding.  Everything

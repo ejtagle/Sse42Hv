@@ -271,6 +271,70 @@ SvmClassifyHost (
   return SvmSupportUsable;
 }
 
+/**
+  Clear VM_CR.SVMDIS when firmware left it writable, then set EFER.SVME.
+  See the header for the contract; every write is verified by re-reading the
+  MSR, and a failed read-back is a refusal (SvmSelfEnableFailed), never a
+  retry with a different value.
+**/
+SVM_SELF_ENABLE
+SvmSelfEnableVmcr (
+  IN OUT SVM_HOST_INFO  *Info,
+  IN     BOOLEAN         AllowWrite
+  )
+{
+  UINT64  RequestedVmCr;
+  UINT64  Efer;
+
+  if ((Info == NULL) || !Info->AmdVendor || !Info->Svm) {
+    return SvmSelfEnableNotApplicable;
+  }
+
+  if (!Info->VmCrSvmdIs) {
+    return SvmSelfEnableAlreadyOn;
+  }
+
+  if (Info->VmCrLocked) {
+    return SvmSelfEnableLocked;
+  }
+
+  if (!AllowWrite) {
+    //
+    // The decision, not the action: the shipped build has no AMD-V backend,
+    // so lifting the veto would change a machine this build refuses anyway.
+    // The boot menu treats this as "no firmware change is needed".
+    //
+    return SvmSelfEnableUnlockable;
+  }
+
+  //
+  // VM_CR is not volatile: clear SVMDIS, preserve everything else (LOCK is
+  // not set here - this driver does not need to lock the firmware's veto).
+  //
+  RequestedVmCr = Info->VmCr & ~(UINT64)SVM_VM_CR_SVMDIS;
+  AsmWriteMsr64 (SVM_MSR_VM_CR, RequestedVmCr);
+  Info->VmCr       = AsmReadMsr64 (SVM_MSR_VM_CR);
+  Info->VmCrSvmdIs = (BOOLEAN)((Info->VmCr & SVM_VM_CR_SVMDIS) != 0);
+  Info->VmCrLocked = (BOOLEAN)((Info->VmCr & SVM_VM_CR_LOCK) != 0);
+  if (Info->VmCrSvmdIs) {
+    return SvmSelfEnableFailed;
+  }
+
+  //
+  // SVMDIS is clear, so EFER.SVME is legal now.  Set it and verify, rather
+  // than letting the first VMRUN discover a write that did not land.
+  //
+  Efer = AsmReadMsr64 (SVM_MSR_EFER);
+  AsmWriteMsr64 (SVM_MSR_EFER, Efer | SVM_EFER_SVME);
+  Info->Efer = AsmReadMsr64 (SVM_MSR_EFER);
+  Info->EferSvme = (BOOLEAN)((Info->Efer & SVM_EFER_SVME) != 0);
+  if (!Info->EferSvme) {
+    return SvmSelfEnableFailed;
+  }
+
+  return SvmSelfEnableEnabled;
+}
+
 CONST CHAR8 *
 SvmVerdictName (
   IN SVM_SUPPORT_VERDICT  Verdict

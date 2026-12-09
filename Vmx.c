@@ -229,7 +229,11 @@ VmxSupported (
             (UINT64)Fc.Uint64, Fc.Bits.Lock, Fc.Bits.EnableVmxOutsideSmx));
     if (Fc.Bits.Lock == 0) {
       //
-      // Unlockable: write the value we want and lock it.
+      // Unlockable: write the value we want and lock it, then require the
+      // read-back to show both bits.  The CPU gate already does this before
+      // any allocation (and reports the outcome); this is the per-CPU last
+      // line of defence, so its failure must be named as an enable failure,
+      // not left to surface later as VMXON's less specific error.
       //
       Fc.Bits.EnableVmxOutsideSmx = 1;
       Fc.Bits.Lock                = 1;
@@ -237,6 +241,27 @@ VmxSupported (
       Fc.Uint64 = AsmReadMsr64 (MSR_IA32_FEATURE_CONTROL);
       DEBUG ((DEBUG_INFO, "[Sse42Hv] VMX: after write, IA32_FEATURE_CONTROL=0x%Lx\n",
               (UINT64)Fc.Uint64));
+      if ((Fc.Bits.Lock == 0) || (Fc.Bits.EnableVmxOutsideSmx == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] IA32_FEATURE_CONTROL self-enable did not stick: "
+                "0x%Lx\n", (UINT64)Fc.Uint64));
+        Sse42HvRefuseEx (
+          Sse42HvRefusalStageVmxEnable,
+          "VMX enable",
+          EFI_DEVICE_ERROR,
+          Fc.Uint64,
+          0,
+          AsmReadCr4 (),
+          0,
+          0,
+          0,
+          0,
+          "IA32_FEATURE_CONTROL was writable but the write did not stick "
+          "(read back 0x%lx); VMXON was not attempted",
+          (UINT64)Fc.Uint64
+          );
+        return FALSE;
+      }
     } else if (Fc.Bits.EnableVmxOutsideSmx == 0) {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] IA32_FEATURE_CONTROL locked without VMXON bit\n"));
       Sse42HvRefuseEx (

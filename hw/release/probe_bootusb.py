@@ -63,7 +63,7 @@ def build_bochsrc(args) -> str:
         "cpu: count=1, model=%s, ips=%d" % (args.cpu_model, args.ips),
         "display_library: nogui",
         "vga: extension=vbe",
-        "fw_cfg: enabled=0",
+        "fw_cfg: enabled=%d" % (1 if getattr(args, "fw_cfg", False) else 0),
         "port_e9_hack: enabled=1",
     ]
     #
@@ -122,6 +122,13 @@ def build_bochsrc(args) -> str:
         else:
             raise SystemExit("unknown --usb-hc %r" % args.usb_hc)
 
+    #
+    # The enable-virtualization arms need a persistent CMOS and the env-gated
+    # FEATURE_CONTROL POST model.  Both are opt-in so every existing arm's
+    # machine is unchanged.
+    #
+    if getattr(args, "cmos_image", ""):
+        lines.append('cmosimage: file="%s", rtc_init=image' % args.cmos_image)
     lines += [
         "boot: cdrom, disk, floppy",
         'com1: enabled=1, mode=file, dev="%s"' % args.com1,
@@ -167,6 +174,17 @@ def main(argv=None) -> int:
                              "SSE4.1/SSE4.2/POPCNT/XSAVE (hw/bochs/README.md).")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--tag", default="probe")
+    parser.add_argument("--cmos-image", default="",
+                        help="cmosimage path: a 256-byte NVRAM image Bochs "
+                             "loads and writes back (the [V] arms)")
+    parser.add_argument("--fw-cfg", action="store_true",
+                        help="enable fw_cfg: SeaBIOS then calls Bochs' "
+                             "allowVmxForFirmware(), which is where the "
+                             "BX_FEATURE_CONTROL POST model lives")
+    parser.add_argument("--env", action="append", default=[],
+                        help="KEY=VALUE exported to the Bochs process "
+                             "(BX_ICH7_SPI=1, BX_ICH7_SPI_FLASH=..., "
+                             "BX_FEATURE_CONTROL=locked|unlocked)")
     parser.add_argument("--stop-marker", default=r"SSE42HV-BOOTMENU: (boot returned|no bootable media)")
     parser.add_argument("--require", action="append", default=[],
                         help="regex that must appear in the COM1 capture")
@@ -223,6 +241,11 @@ def main(argv=None) -> int:
             pass
 
     env = dict(os.environ)
+    for assignment in getattr(args, "env", []):
+        if "=" not in assignment:
+            raise SystemExit("--env needs KEY=VALUE, got %r" % assignment)
+        key, value = assignment.split("=", 1)
+        env[key] = value
     env["BX_VGA_DUMP"] = vga
     env.pop("BX_VGA_RGB", None)
     env.pop("BX_VGA_GEOM", None)

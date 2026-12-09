@@ -58,6 +58,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
 
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
@@ -75,6 +76,14 @@
 #include "Sse42HvInstall.h"
 #include "Sse42HvRefusal.h"
 #include "Sse42HvVersion.h"
+
+//
+// The enable-virtualization flow: the pure decision/plan/text module and
+// the read-only flash reader it feeds.  Both are also compiled by the host
+// test (tools/bios/test_vtx_enable.py); this file is only the UEFI adapter.
+//
+#include "Sse42HvVtxEnable.h"
+#include "vtx_rom_read.h"
 
 //
 // The hypervisor's presence-only protocol.  Declared by Sse42HvDxe.dec, which
@@ -208,6 +217,36 @@ extern EFI_GUID  gSse42HvRefusalProtocolGuid;
 #define ROW_STATUS           (ROW_KEYS + 2)                             // 22
 #define ROW_COPYRIGHT        (ROW_KEYS + 3)                             // 23
 #define ROW_SUPPORT          (ROW_KEYS + 4)                             // 24
+
+//
+// The enable-virtualization flow's state and entry points.  The functions live
+// at the end of this file (they need the file/config helpers above); the state
+// is declared here because the menu, the status row and [D] all read it.
+//
+STATIC VTX_ENABLE_CPU       mVtxCpu;
+STATIC VTX_ENABLE_RESULT    mVtxResult;
+STATIC VTX_ROM_ANALYSIS     mVtxAnalysis;
+STATIC VTX_ROM_READ_RESULT  mVtxRead;
+STATIC UINT8                mVtxCmos[VTX_ENABLE_CMOS_BYTES];
+STATIC VTX_WORKSPACE        mVtxWork;
+STATIC UINT8               *mVtxRom;
+STATIC UINT8               *mVtxDecode;
+STATIC BOOLEAN              mVtxPrepared;
+STATIC BOOLEAN              mVtxSuppressOffer;   // a previous attempt is on the medium
+STATIC CHAR8                mVtxHeadline[96];
+STATIC CHAR8                mVtxExplain[1400];
+STATIC CHAR8                mVtxReport[MENU_COLS + 1];
+STATIC CHAR8                mVtxDumpName[32];
+STATIC CHAR16               mVtxDumpPath[64];
+
+#define VTX_ATTEMPT_PATH  L"\\SSE42HV\\VTX_ATTEMPT.TXT"
+#define VTX_ROM_MAX       (8u * 1024u * 1024u)
+#define VTX_DECODE_MAX    (512u * 1024u)
+
+STATIC VOID     VtxPrepare (VOID);
+STATIC BOOLEAN  VtxOfferAvailable (VOID);
+STATIC VOID     ShowVtxEnable (VOID);
+
 
 //
 // ACPI FADT field offsets (ACPI 6.x, the same numbers the driver's AML pass
@@ -4324,7 +4363,12 @@ FormatGfxMenu (
   if (mEntryCount == 0) {
     AsciiSPrint (mGfxStatus, sizeof (mGfxStatus), "%a", DiagEmptyStatus ());
   } else if (!HypervisorActive ()) {
-    if (mGateOverrideArmed) {
+    if (VtxOfferAvailable ()) {
+      AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                   "virtualization locked off - [V] for the one-bit NVRAM change");
+    } else if (mVtxReport[0] != 0) {
+      AsciiSPrint (mGfxStatus, sizeof (mGfxStatus), "%a", mVtxReport);
+    } else if (mGateOverrideArmed) {
       AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
                    "OVERRIDE ARMED: [Y] boots entry %d natively - no SSE4.2/POPCNT/XSAVE",
                    (UINT32)(mSelected + 1));
@@ -5288,11 +5332,20 @@ PaintStatusRow (
     PaintCenteredRow (ROW_STATUS, DiagEmptyStatus (), MENU_TEXT_ATTR);
   } else if (!HypervisorActive ()) {
     //
-    // The boot policy, not the diagnosis: the refusal band above already names
-    // the driver's reason and [D] has the facts.  This row is the one that says
-    // what Enter will NOT do and what the deliberate override is.
+    // The offer, when (and only when) the precondition set holds: the ROM was
+    // read, the bit derived, the checksum verified on this machine, and the
+    // firmware locked the feature off.  A previous attempt being present on
+    // the medium suppresses the offer and shows what happened instead.
     //
-    if (mGateOverrideArmed) {
+    if (VtxOfferAvailable ()) {
+      PaintCenteredRow (
+        ROW_STATUS,
+        "virtualization locked off - [V] for the one-bit NVRAM change",
+        MENU_ALERT_ATTR
+        );
+    } else if (mVtxReport[0] != 0) {
+      PaintCenteredRow (ROW_STATUS, mVtxReport, MENU_ALERT_ATTR);
+    } else if (mGateOverrideArmed) {
       CHAR8  Buffer[MENU_COLS + 1];
 
       AsciiSPrint (
@@ -8129,6 +8182,35 @@ DiagBuildLines (
                  "  MSR 3Ah - not read: CPUID.1:ECX[5]=0, so the MSR does not exist");
   }
 
+  //
+  // The virtualization NVRAM flow: the decision is a distinct outcome, so a
+  // user reading [D] can tell "no BIOS change needed" from "locked, offer
+  // available" from "locked and refused".
+  //
+  VtxPrepare ();
+  DiagAddLine (INSTALL_STYLE_HEADER, "VIRTUALIZATION NVRAM (the [V] flow)");
+  DiagAddLine (
+    INSTALL_STYLE_NORMAL,
+    "  decision: %a (%a)",
+    VtxEnableDecisionName (mVtxResult.Decision),
+    mVtxResult.ReasonCode
+    );
+  if (mVtxResult.HasTarget) {
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  derived: CMOS 0x%02x bit %u mask 0x%02x  sum=0x%04x verified=%d covered=%d",
+      (UINT32)mVtxResult.CmosLogical, (UINT32)mVtxResult.CmosBit,
+      (UINT32)mVtxResult.CmosMask,
+      (UINT32)((mVtxResult.ChecksumCount != 0) ? mVtxResult.Computed[0] : 0),
+      mVtxResult.ChecksumVerified ? 1 : 0,
+      mVtxResult.CoversTarget ? 1 : 0
+      );
+  }
+  DiagAddWrapped (INSTALL_STYLE_NORMAL, "  ", mVtxHeadline);
+  if (mVtxReport[0] != 0) {
+    DiagAddLine (INSTALL_STYLE_WARN, "  %a", mVtxReport);
+  }
+
   DiagAddLine (INSTALL_STYLE_NORMAL, "  driver: %a 0x%lx stage=%a",
                StatusName, (UINT64)mDiagDriver.Status, mDiagDriver.Stage);
   DiagAddLine (INSTALL_STYLE_NORMAL, "  %a", mDiagDriver.Reason);
@@ -8877,6 +8959,14 @@ RunMenu (
       continue;
     }
 
+    if ((Key.UnicodeChar == L'v') || (Key.UnicodeChar == L'V')) {
+      LogLine ("SSE42HV-BOOTMENU: vtx-enable requested");
+      ShowVtxEnable ();
+      mCountdown = mConfigTimeout;
+      Repaint    = TRUE;
+      continue;
+    }
+
     if ((Key.UnicodeChar == L'd') || (Key.UnicodeChar == L'D')) {
       LogLine ("SSE42HV-BOOTMENU: diagnostics requested");
       ShowDiagnostics ();
@@ -8991,6 +9081,932 @@ RunMenu (
     }
   }
 }
+
+// ===========================================================================
+// The enable-virtualization flow
+// ===========================================================================
+//
+// Branch A (software can enable it) belongs to the driver's CPU gate, which
+// writes IA32_FEATURE_CONTROL / clears VM_CR.SVMDIS before VMXON/VMRUN.  What
+// is left for the menu is the one state software cannot fix: the firmware
+// LOCKED the feature off.  Then the only path is the board's NVRAM setup bit,
+// and this flow derives that bit from the ROM, proves the checksum on this
+// machine, explains, asks, writes one bit plus the covered checksum bytes,
+// cold-resets, and reports on the next boot.
+//
+// Everything here is read-only until the user's [Y]: the decision runs at
+// boot (so the offer / the "no BIOS change needed" / the refusal can be shown)
+// but VtxEnableApplyPlan() - the only writer - is reached solely from the
+// confirmation screen or the test-only autotest build.
+//
+// The pure decision/plan/text code is hw/release/bootmenu/Sse42HvVtxEnable.c,
+// compiled unchanged by tools/bios/test_vtx_enable.py.  This section is the
+// UEFI adapter: CPU facts, CMOS ports, the ROM read ladder, the dump file, the
+// reset, and the screen.
+
+
+STATIC
+UINT8
+VtxCmosReadByte (
+  IN VOID   *Context,
+  IN UINT8   Index
+  )
+{
+  (VOID)Context;
+  if (Index < 0x80) {
+    //
+    // Keep NMI disabled for the access; the NMI bit is not part of the data.
+    //
+    IoWrite8 (0x70, (UINT8)(Index | 0x80));
+    return IoRead8 (0x71);
+  }
+
+  IoWrite8 (0x72, (UINT8)(Index - 0x80));
+  return IoRead8 (0x73);
+}
+
+STATIC
+BOOLEAN
+VtxCmosWriteByte (
+  IN VOID   *Context,
+  IN UINT8   Index,
+  IN UINT8   Value
+  )
+{
+  (VOID)Context;
+  if (Index < 0x80) {
+    IoWrite8 (0x70, (UINT8)(Index | 0x80));
+    IoWrite8 (0x71, Value);
+  } else {
+    IoWrite8 (0x72, (UINT8)(Index - 0x80));
+    IoWrite8 (0x73, Value);
+  }
+
+  return (BOOLEAN)(VtxCmosReadByte (NULL, Index) == Value);
+}
+
+STATIC
+BOOLEAN
+VtxCmosReadAll (
+  IN  VOID   *Context,
+  OUT UINT8  *Cmos,
+  IN  UINTN   Size
+  )
+{
+  UINTN  Index;
+
+  (VOID)Context;
+  if (Size < VTX_ENABLE_CMOS_BYTES) {
+    return FALSE;
+  }
+  for (Index = 0; Index < VTX_ENABLE_CMOS_BYTES; Index++) {
+    Cmos[Index] = VtxCmosReadByte (NULL, (UINT8)Index);
+  }
+  return TRUE;
+}
+
+STATIC VTX_ENABLE_CMOS_IO  mVtxCmosIo = {
+  NULL, VtxCmosReadAll, VtxCmosReadByte, VtxCmosWriteByte
+};
+
+//
+// The VtxReadRom platform, over IoLib only: PCI config through 0xCF8/0xCFC,
+// MMIO through the identity-mapped physical window, and byte I/O for the
+// backends whose register file is I/O-mapped.  Read-only in effect: the only
+// writes are the SPI controller's own cycle registers, inside the reader.
+//
+STATIC
+UINT32
+VtxPciAddress (
+  IN UINT8  Bus,
+  IN UINT8  Device,
+  IN UINT8  Function,
+  IN UINT8  Register
+  )
+{
+  return (UINT32)(0x80000000u |
+                  ((UINT32)Bus << 16) |
+                  ((UINT32)(Device & 0x1Fu) << 11) |
+                  ((UINT32)(Function & 7u) << 8) |
+                  (Register & 0xFCu));
+}
+
+STATIC
+UINT8
+VtxPciRead8 (
+  IN UINT8  Bus,
+  IN UINT8  Device,
+  IN UINT8  Function,
+  IN UINT8  Register
+  )
+{
+  IoWrite32 (0xCF8, VtxPciAddress (Bus, Device, Function, Register));
+  return IoRead8 ((UINT16)(0xCFC + (Register & 3u)));
+}
+
+STATIC
+UINT32
+VtxPciRead32 (
+  IN UINT8  Bus,
+  IN UINT8  Device,
+  IN UINT8  Function,
+  IN UINT8  Register
+  )
+{
+  IoWrite32 (0xCF8, VtxPciAddress (Bus, Device, Function, Register));
+  return IoRead32 (0xCFC);
+}
+
+STATIC UINT16
+VtxMemRead16 (
+  IN UINT32  Address
+  )
+{
+  return MmioRead16 ((UINTN)Address);
+}
+
+STATIC UINT32
+VtxMemRead32 (
+  IN UINT32  Address
+  )
+{
+  return MmioRead32 ((UINTN)Address);
+}
+
+STATIC
+VOID
+VtxMemWrite16 (
+  IN UINT32  Address,
+  IN UINT16  Value
+  )
+{
+  MmioWrite16 ((UINTN)Address, Value);
+}
+
+STATIC
+VOID
+VtxMemWrite32 (
+  IN UINT32  Address,
+  IN UINT32  Value
+  )
+{
+  MmioWrite32 ((UINTN)Address, Value);
+}
+
+STATIC
+VOID
+VtxIoWrite8 (
+  IN UINT16  Port,
+  IN UINT8   Value
+  )
+{
+  IoWrite8 (Port, Value);
+}
+
+STATIC
+UINT8
+VtxIoRead8 (
+  IN UINT16  Port
+  )
+{
+  return IoRead8 (Port);
+}
+
+STATIC
+UINT8
+VtxMemRead8 (
+  IN UINT32  Address
+  )
+{
+  return MmioRead8 ((UINTN)Address);
+}
+
+STATIC
+VOID
+VtxMemWrite8 (
+  IN UINT32  Address,
+  IN UINT8   Value
+  )
+{
+  MmioWrite8 ((UINTN)Address, Value);
+}
+
+STATIC VTX_ROM_READ_IO  mVtxRomIo = {
+  VtxPciRead8, VtxPciRead32,
+  VtxMemRead16, VtxMemRead32,
+  VtxMemWrite16, VtxMemWrite32,
+  VtxIoWrite8, VtxIoRead8,
+  VtxMemRead8, VtxMemWrite8
+};
+
+/**
+  Read the CPU facts the decision needs.  Every MSR read is gated on the CPUID
+  bit that says the MSR exists, so a CPU without the feature cannot fault the
+  menu.
+**/
+STATIC
+VOID
+VtxReadCpuFacts (
+  OUT VTX_ENABLE_CPU  *Cpu
+  )
+{
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  UINT32  MaxLeaf;
+  UINT32  VendorEbx;
+  UINT32  VendorEcx;
+  UINT32  VendorEdx;
+  BOOLEAN IsIntel;
+  BOOLEAN IsAmd;
+
+  ZeroMem (Cpu, sizeof (*Cpu));
+  Cpu->HypervisorActive = HypervisorActive ();
+  Cpu->CpuName          = "unknown CPU";
+
+  //
+  // CPUID.0 returns the vendor in EBX:EDX:ECX.  It must be captured here:
+  // CPUID.1 overwrites those registers with the brand/feature words, and
+  // reading the vendor after that call is how the first version of this
+  // function classified every Intel part as AMD (measured in the Bochs arm).
+  //
+  AsmCpuid (0, &MaxLeaf, &VendorEbx, &VendorEcx, &VendorEdx);
+  IsIntel = (BOOLEAN)((VendorEbx == 0x756E6547u) &&
+                      (VendorEdx == 0x49656E69u) &&
+                      (VendorEcx == 0x6C65746Eu));
+  IsAmd   = (BOOLEAN)((VendorEbx == 0x68747541u) &&
+                      (VendorEdx == 0x69746E65u) &&
+                      (VendorEcx == 0x444D4163u));
+
+  if ((MaxLeaf < 1) || (!IsIntel && !IsAmd)) {
+    Cpu->Vendor = VtxCpuVendorOther;
+    return;
+  }
+
+  AsmCpuid (1, &Eax, &Ebx, &Ecx, &Edx);
+
+  if (IsIntel) {
+    Cpu->Vendor        = VtxCpuVendorIntel;
+    Cpu->CpuName       = "Intel";
+    Cpu->CpuHasFeature = (BOOLEAN)((Ecx & BIT5) != 0);
+    if (Cpu->CpuHasFeature) {
+      Cpu->FeatureControl = AsmReadMsr64 (0x3A);
+    }
+    return;
+  }
+
+  Cpu->Vendor  = VtxCpuVendorAmd;
+  Cpu->CpuName = "AMD";
+  AsmCpuid (0x80000000u, &Eax, &Ebx, &Ecx, &Edx);
+  MaxLeaf = Eax;
+  if (MaxLeaf >= 0x80000001u) {
+    AsmCpuid (0x80000001u, &Eax, &Ebx, &Ecx, &Edx);
+    Cpu->CpuHasFeature = (BOOLEAN)((Ecx & BIT2) != 0);
+  }
+  if (Cpu->CpuHasFeature) {
+    Cpu->VmCr = AsmReadMsr64 (0xC0010114);
+    Cpu->Efer = AsmReadMsr64 (0xC0000080);
+  }
+}
+
+STATIC
+VOID
+VtxBuildText (
+  VOID
+  )
+{
+  VtxEnableDescribe (
+    &mVtxResult,
+    mVtxHeadline,
+    sizeof (mVtxHeadline),
+    mVtxExplain,
+    sizeof (mVtxExplain)
+    );
+}
+
+/**
+  Decide once per boot.  Read-only: the ROM is read and the analysis run, but
+  no CMOS byte, no flash byte and no file is written here.
+**/
+STATIC
+VOID
+VtxPrepare (
+  VOID
+  )
+{
+  CONST CHAR8  *RomReason;
+  UINTN         RomSize;
+  BOOLEAN       CmosValid;
+
+  if (mVtxPrepared) {
+    return;
+  }
+  mVtxPrepared = TRUE;
+
+  VtxReadCpuFacts (&mVtxCpu);
+
+  CmosValid = VtxCmosReadAll (NULL, mVtxCmos, sizeof (mVtxCmos));
+  RomReason = NULL;
+  RomSize   = 0;
+
+  ZeroMem (&mVtxAnalysis, sizeof (mVtxAnalysis));
+  ZeroMem (&mVtxRead, sizeof (mVtxRead));
+
+  //
+  // Only the locked state needs the ROM.  Reading it for every boot would
+  // delay the menu (and touch the flash) for a machine that has nothing to
+  // derive.
+  //
+  if (!mVtxCpu.HypervisorActive && mVtxCpu.CpuHasFeature) {
+    BOOLEAN  Locked;
+
+    Locked = FALSE;
+    if (mVtxCpu.Vendor == VtxCpuVendorIntel) {
+      Locked = (BOOLEAN)(((mVtxCpu.FeatureControl & BIT0) != 0) &&
+                         ((mVtxCpu.FeatureControl & BIT2) == 0));
+    } else if (mVtxCpu.Vendor == VtxCpuVendorAmd) {
+      Locked = (BOOLEAN)(((mVtxCpu.VmCr & 0x10u) != 0) &&
+                         ((mVtxCpu.VmCr & 0x08u) != 0));
+    }
+
+    if (Locked) {
+      mVtxRom    = AllocatePool (VTX_ROM_MAX);
+      mVtxDecode = AllocatePool (VTX_DECODE_MAX);
+      if ((mVtxRom == NULL) || (mVtxDecode == NULL)) {
+        RomReason = "the ROM/decode buffers could not be allocated";
+      } else {
+        if (!VtxReadRom (&mVtxRomIo, mVtxRom, VTX_ROM_MAX, &mVtxRead)) {
+          RomReason = mVtxRead.Reason;
+        } else {
+          RomSize = mVtxRead.RomSize;
+          ZeroMem (&mVtxWork, sizeof (mVtxWork));
+          mVtxWork.DecodeBuffer = mVtxDecode;
+          mVtxWork.DecodeSize   = VTX_DECODE_MAX;
+          (VOID)VtxRomAnalyse (
+                  mVtxRom, RomSize, NULL, 0,
+                  &mVtxWork, &mVtxAnalysis
+                  );
+        }
+      }
+
+      if (mVtxRom != NULL) {
+        FreePool (mVtxRom);
+        mVtxRom = NULL;
+      }
+      if (mVtxDecode != NULL) {
+        FreePool (mVtxDecode);
+        mVtxDecode = NULL;
+      }
+    }
+  }
+
+  (VOID)VtxEnableDecide (
+          &mVtxCpu,
+          (RomSize != 0) ? &mVtxAnalysis : NULL,
+          RomReason,
+          mVtxCmos,
+          CmosValid,
+          &mVtxResult
+          );
+  VtxBuildText ();
+
+  LogLine (
+    "SSE42HV-BOOTMENU: vtx-enable decision=%a code=%a cpu=%a feature=%d "
+    "hypervisor=%d",
+    VtxEnableDecisionName (mVtxResult.Decision),
+    mVtxResult.ReasonCode,
+    mVtxCpu.CpuName,
+    mVtxCpu.CpuHasFeature ? 1 : 0,
+    mVtxCpu.HypervisorActive ? 1 : 0
+    );
+  if (RomSize != 0) {
+    LogLine (
+      "SSE42HV-BOOTMENU: vtx-enable rom=%lu bytes rung=%u target=%u core=%a "
+      "cmos=0x%02x bit=%u mask=0x%02x sum=0x%04x verified=%d",
+      (UINT64)RomSize,
+      (UINT32)mVtxRead.Rung,
+      (UINT32)mVtxAnalysis.Target,
+      (mVtxResult.CoreName != NULL) ? mVtxResult.CoreName : "unknown",
+      (UINT32)mVtxResult.CmosLogical,
+      (UINT32)mVtxResult.CmosBit,
+      (UINT32)mVtxResult.CmosMask,
+      (UINT32)((mVtxResult.ChecksumCount != 0) ? mVtxResult.Computed[0] : 0),
+      mVtxResult.ChecksumVerified ? 1 : 0
+      );
+  } else if (RomReason != NULL) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-enable rom not read: %a", RomReason);
+  }
+  LogLine ("SSE42HV-BOOTMENU: vtx-enable headline=%a", mVtxHeadline);
+
+  if (mVtxResult.Decision == VtxEnableOffer) {
+    LogLine (
+      "SSE42HV-BOOTMENU: vtx-enable PLAN byte 0x%02x 0x%02x->0x%02x "
+      "sum 0x%04x->0x%04x writes=%u covered=%d (awaiting [V] and [Y])",
+      (UINT32)mVtxResult.Plan.Index[0],
+      (UINT32)mVtxResult.Plan.Old[0],
+      (UINT32)mVtxResult.Plan.New[0],
+      (UINT32)mVtxResult.OldChecksum,
+      (UINT32)mVtxResult.NewChecksum,
+      (UINT32)mVtxResult.Plan.Count,
+      mVtxResult.CoversTarget ? 1 : 0
+      );
+  }
+}
+
+STATIC
+BOOLEAN
+VtxOfferAvailable (
+  VOID
+  )
+{
+  return (BOOLEAN)((mVtxResult.Decision == VtxEnableOffer) && !mVtxSuppressOffer);
+}
+
+/**
+  Store one file on the medium this menu was loaded from, through the same
+  verified path the settings screen uses.
+**/
+STATIC
+EFI_STATUS
+VtxStoreFile (
+  IN CONST CHAR16  *Path,
+  IN CONST VOID    *Data,
+  IN UINTN          Length
+  )
+{
+  EFI_HANDLE                       Volume;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_STATUS                       Status;
+
+  Volume   = (mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL;
+  SimpleFs = NULL;
+  Root     = NULL;
+  if (Volume == NULL) {
+    return EFI_NOT_FOUND;
+  }
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    return EFI_NOT_FOUND;
+  }
+
+  Status = ConfigEnsureDir (Root);
+  if (!EFI_ERROR (Status)) {
+    Status = ConfigWriteVerified (Root, Path, (CONST CHAR8 *)Data, Length);
+  }
+  Root->Close (Root);
+  return Status;
+}
+
+/**
+  Write the recovery artefact: the whole 256-byte CMOS image, plus a text
+  sidecar naming the CPU, the derived target, the verified checksum and the
+  plan.  This happens before the first write, always.
+**/
+STATIC
+BOOLEAN
+VtxDumpCmos (
+  IN CONST UINT8  *Cmos
+  )
+{
+  EFI_TIME  Time;
+  CHAR8     Text[640];
+  UINTN     Used;
+  UINTN     Length;
+
+  ZeroMem (&Time, sizeof (Time));
+  (VOID)gRT->GetTime (&Time, NULL);
+  AsciiSPrint (
+    mVtxDumpName, sizeof (mVtxDumpName),
+    "CMOS_%04d%02d%02d_%02d%02d%02d.BIN",
+    (UINT32)Time.Year, (UINT32)Time.Month, (UINT32)Time.Day,
+    (UINT32)Time.Hour, (UINT32)Time.Minute, (UINT32)Time.Second
+    );
+  UnicodeSPrint (mVtxDumpPath, sizeof (mVtxDumpPath), L"\\SSE42HV\\%a", mVtxDumpName);
+
+  if (EFI_ERROR (VtxStoreFile (mVtxDumpPath, Cmos, VTX_ENABLE_CMOS_BYTES))) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-enable dump FAILED for %s - refusing to write", mVtxDumpPath);
+    return FALSE;
+  }
+  LogLine (
+    "SSE42HV-BOOTMENU: vtx-enable dump %s (%u bytes, the recovery image)",
+    mVtxDumpPath, (UINT32)VTX_ENABLE_CMOS_BYTES
+    );
+
+  Used = AsciiSPrint (
+           Text, sizeof (Text),
+           "# Sse42Hv virtualization NVRAM attempt\r\n"
+           "# The BIN next to this file is the whole CMOS before the write.\r\n"
+           "cpu=%a feature=%d\r\n"
+           "decision=%a\r\n"
+           "target=CMOS 0x%02x bit %u mask 0x%02x bank=%u\r\n"
+           "old=0x%02x new=0x%02x\r\n"
+           "sum_old=0x%04x sum_new=0x%04x covered=%d\r\n"
+           "core=%a bios=%a\r\n",
+           mVtxCpu.CpuName, mVtxCpu.CpuHasFeature ? 1 : 0,
+           VtxEnableDecisionName (mVtxResult.Decision),
+           (UINT32)mVtxResult.CmosLogical, (UINT32)mVtxResult.CmosBit,
+           (UINT32)mVtxResult.CmosMask, (UINT32)mVtxResult.Bank,
+           (UINT32)mVtxResult.OldValue, (UINT32)mVtxResult.NewValue,
+           (UINT32)mVtxResult.OldChecksum, (UINT32)mVtxResult.NewChecksum,
+           mVtxResult.CoversTarget ? 1 : 0,
+           (mVtxResult.CoreName != NULL) ? mVtxResult.CoreName : "unknown",
+           (mVtxResult.BiosVersion != NULL) ? mVtxResult.BiosVersion : "unknown"
+           );
+  Length = Used;
+  if ((Length > 0) && (Length < sizeof (Text) - 5)) {
+    CHAR16        *Dot;
+    CHAR16        TxtPath[64];
+    UINTN         Base;
+
+    CopyMem (TxtPath, mVtxDumpPath, sizeof (TxtPath));
+    Dot = NULL;
+    for (Base = 0; TxtPath[Base] != 0; Base++) {
+      if (TxtPath[Base] == L'.') {
+        Dot = &TxtPath[Base];
+      }
+    }
+    if (Dot != NULL) {
+      UnicodeSPrint (Dot, 8 * sizeof (CHAR16), L".TXT");
+      if (EFI_ERROR (VtxStoreFile (TxtPath, Text, Length))) {
+        LogLine ("SSE42HV-BOOTMENU: vtx-enable sidecar write failed (the BIN is the artifact)");
+      }
+    }
+  }
+  return TRUE;
+}
+
+/**
+  Write the attempt marker that the next boot reads to report the outcome.
+  Best-effort: a failure does not block the write the user confirmed, but it
+  is logged (the BIN dump remains the recovery artefact).
+**/
+STATIC
+VOID
+VtxWriteAttempt (
+  IN CONST UINT8  *Cmos
+  )
+{
+  CHAR8  Text[512];
+  UINTN  Length;
+
+  (VOID)Cmos;
+  Length = AsciiSPrint (
+             Text, sizeof (Text),
+             "attempt=1\r\n"
+             "dump=%a\r\n"
+             "target=0x%02x bit=%u mask=0x%02x\r\n"
+             "old=0x%02x new=0x%02x\r\n"
+             "sum=0x%04x\r\n"
+             "cold-reset=1\r\n",
+             mVtxDumpName,
+             (UINT32)mVtxResult.CmosLogical, (UINT32)mVtxResult.CmosBit,
+             (UINT32)mVtxResult.CmosMask,
+             (UINT32)mVtxResult.OldValue, (UINT32)mVtxResult.NewValue,
+             (UINT32)mVtxResult.NewChecksum
+             );
+  if (EFI_ERROR (VtxStoreFile (VTX_ATTEMPT_PATH, Text, Length))) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-enable attempt marker write failed (the dump still identifies the change)");
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: vtx-enable attempt marker written to %s", VTX_ATTEMPT_PATH);
+  }
+}
+
+/**
+  Read the attempt marker (if any) and state what this boot observed.  This is
+  the after-reboot report: the MSR is read again by VtxPrepare(), so the
+  sentence is about the real state, not a promise.
+**/
+STATIC
+VOID
+VtxBootReport (
+  VOID
+  )
+{
+  EFI_HANDLE                       Volume;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
+  EFI_FILE_PROTOCOL                *Root;
+  CHAR8                            Text[256];
+  UINTN                            Length;
+
+  Volume   = (mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL;
+  SimpleFs = NULL;
+  Root     = NULL;
+  Length   = 0;
+
+  if (Volume != NULL) {
+    if (!EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) &&
+        (SimpleFs != NULL) &&
+        !EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) &&
+        (Root != NULL))
+    {
+      Length = ConfigReadFile (Root, VTX_ATTEMPT_PATH, Text, sizeof (Text));
+      Root->Close (Root);
+    }
+  }
+
+  if (Length == 0) {
+    return;
+  }
+
+  mVtxSuppressOffer = TRUE;
+  if (HypervisorActive ()) {
+    AsciiSPrint (mVtxReport, sizeof (mVtxReport),
+                 "virtualization: the NVRAM change took effect - hypervisor ACTIVE");
+  } else if (mVtxResult.Decision == VtxEnableAlreadyAttempted) {
+    AsciiSPrint (mVtxReport, sizeof (mVtxReport),
+                 "virtualization: the firmware reverted the change - this NVRAM does not accept it this way");
+  } else if (mVtxResult.Decision == VtxEnableOffer) {
+    AsciiSPrint (mVtxReport, sizeof (mVtxReport),
+                 "virtualization: the firmware cleared the bit and reloaded its defaults");
+  } else if (mVtxResult.Decision == VtxEnableAlreadyEnabled) {
+    AsciiSPrint (mVtxReport, sizeof (mVtxReport),
+                 "virtualization: the CPU setting took effect, but the hypervisor failed later - [D]");
+  } else {
+    AsciiSPrint (mVtxReport, sizeof (mVtxReport),
+                 "virtualization: written and checksummed; this boot reports %a - [D]",
+                 VtxEnableDecisionName (mVtxResult.Decision));
+  }
+  LogLine ("SSE42HV-BOOTMENU: vtx-enable report: %a", mVtxReport);
+  LogLine ("SSE42HV-BOOTMENU: vtx-enable report state=%a attempt-bytes=%u",
+           VtxEnableDecisionName (mVtxResult.Decision), (UINT32)Length);
+}
+
+/**
+  Confirm and write.  This is the only path to a CMOS write besides the
+  test-only autotest, and it re-reads and re-decides before touching anything:
+  the dump, the checksum verify and the plan are all recomputed on the fresh
+  image, so a value that changed since the dry run is a refusal, not a write.
+**/
+STATIC
+BOOLEAN
+VtxConfirmAndWrite (
+  VOID
+  )
+{
+  UINT8              Fresh[VTX_ENABLE_CMOS_BYTES];
+  UINT8              ReadBack[VTX_ENABLE_CMOS_BYTES];
+  VTX_ENABLE_RESULT  Again;
+  UINTN              Index;
+
+  if (!VtxCmosReadAll (NULL, Fresh, sizeof (Fresh))) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-enable: the fresh CMOS read failed - refusing");
+    SetMessage ("CMOS read failed - nothing was written");
+    return FALSE;
+  }
+  (VOID)VtxEnableDecide (&mVtxCpu, &mVtxAnalysis, NULL, Fresh, TRUE, &Again);
+  if (Again.Decision != VtxEnableOffer) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-enable: the fresh decision is %a - refusing",
+             VtxEnableDecisionName (Again.Decision));
+    SetMessage ("NVRAM state changed - the write is no longer offered (%a)",
+                VtxEnableDecisionName (Again.Decision));
+    return FALSE;
+  }
+  for (Index = 0; Index < Again.Plan.Count; Index++) {
+    if (Fresh[Again.Plan.Index[Index]] != Again.Plan.Old[Index]) {
+      LogLine (
+        "SSE42HV-BOOTMENU: vtx-enable: byte 0x%02x changed 0x%02x->0x%02x since the dry run - refusing",
+        (UINT32)Again.Plan.Index[Index],
+        (UINT32)Again.Plan.Old[Index],
+        (UINT32)Fresh[Again.Plan.Index[Index]]
+        );
+      SetMessage ("NVRAM byte 0x%02x changed since the dry run - nothing was written",
+                  (UINT32)Again.Plan.Index[Index]);
+      return FALSE;
+    }
+  }
+
+  //
+  // The dump is the recovery artefact and must exist before the first write.
+  //
+  if (!VtxDumpCmos (Fresh)) {
+    SetMessage ("Could not write the CMOS dump - nothing was written");
+    return FALSE;
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: vtx-enable: WRITE byte 0x%02x 0x%02x->0x%02x, sum 0x%02x/0x%02x -> 0x%04x (checksum verified)",
+    (UINT32)Again.Plan.Index[0],
+    (UINT32)Again.Plan.Old[0], (UINT32)Again.Plan.New[0],
+    (UINT32)Again.Plan.Old[1], (UINT32)Again.Plan.Old[2],
+    (UINT32)Again.NewChecksum
+    );
+
+  if (!VtxEnableApplyPlan (&mVtxCmosIo, &Again, ReadBack, sizeof (ReadBack))) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-enable: READ-BACK VERIFY FAILED - restoring the dumped bytes");
+    //
+    // Restore the three bytes from the plan's old values.  The dump has the
+    // whole image; this restores only what this flow touched, which is the
+    // part it can prove.
+    //
+    for (Index = 0; Index < Again.Plan.Count; Index++) {
+      (VOID)VtxCmosWriteByte (NULL, Again.Plan.Index[Index], Again.Plan.Old[Index]);
+    }
+    SetMessage ("Write verification failed - the original bytes were restored");
+    return FALSE;
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: vtx-enable: read-back verified; writing the attempt marker and cold-resetting");
+  VtxWriteAttempt (ReadBack);
+  LogLine ("SSE42HV-BOOTMENU: vtx-enable: COLD RESET now (a warm reset can leave the MSR as it was)");
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  LogLine ("SSE42HV-BOOTMENU: vtx-enable: ResetSystem returned - the cold reset did not happen");
+  SetMessage ("Cold reset was refused by the firmware - power-cycle to apply the change");
+  return FALSE;
+}
+
+/**
+  The confirmation screen: the derived explanation, the dry-run plan, and the
+  explicit [Y].  [Esc] or any other key cancels without writing.
+**/
+STATIC
+VOID
+ShowVtxEnable (
+  VOID
+  )
+{
+  EFI_INPUT_KEY  Key;
+  BOOLEAN        Got;
+  BOOLEAN        WasGraphical;
+  UINTN          Row;
+  UINTN          LineStart;
+  UINTN          Length;
+  CHAR8          Line[MENU_COLS + 1];
+  CHAR8          Plan[3][MENU_COLS + 1];
+
+  VtxPrepare ();
+  if (!VtxOfferAvailable ()) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-enable requested without an offer: %a",
+             mVtxResult.ReasonCode);
+    SetMessage ("%a", mVtxHeadline);
+    return;
+  }
+
+  WasGraphical = Sse42HvBootGfxActive ();
+  if (WasGraphical) {
+    Sse42HvBootGfxEnd ();
+    ClearScreenBoth ();
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: vtx-enable screen begin decision=%a", mVtxResult.ReasonCode);
+  InstallScreenReset ();
+  InstallLine (0, INSTALL_STYLE_HEADER, "Sse42Hv ENABLE VIRTUALIZATION - one NVRAM bit, verified");
+
+  Row = 1;
+  Length = 0;
+  while (mVtxExplain[Length] != 0) {
+    Length++;
+  }
+  LineStart = 0;
+  while ((LineStart < Length) && (Row < 20)) {
+    UINTN  End;
+    UINTN  LastSpace;
+    UINTN  Take;
+
+    End = LineStart;
+    LastSpace = 0;
+    while ((End < Length) && ((End - LineStart) < (MENU_COLS - 2))) {
+      if (mVtxExplain[End] == ' ') {
+        LastSpace = End;
+      }
+      End++;
+    }
+    if (End >= Length) {
+      Take = Length - LineStart;
+    } else if (LastSpace > LineStart) {
+      Take = LastSpace - LineStart;
+    } else {
+      Take = End - LineStart;
+    }
+    if (Take > MENU_COLS) {
+      Take = MENU_COLS;
+    }
+    CopyMem (Line, mVtxExplain + LineStart, Take);
+    Line[Take] = 0;
+    InstallLine (Row, INSTALL_STYLE_NORMAL, "%a", Line);
+    Row++;
+    LineStart += Take;
+    while ((LineStart < Length) && (mVtxExplain[LineStart] == ' ')) {
+      LineStart++;
+    }
+  }
+
+  AsciiSPrint (Plan[0], sizeof (Plan[0]),
+               "PLAN: byte 0x%02x 0x%02x -> 0x%02x",
+               (UINT32)mVtxResult.Plan.Index[0],
+               (UINT32)mVtxResult.Plan.Old[0],
+               (UINT32)mVtxResult.Plan.New[0]);
+  if (mVtxResult.Plan.Count == 3) {
+    AsciiSPrint (Plan[1], sizeof (Plan[1]),
+                 "      checksum 0x%02x/0x%02x -> 0x%04x (recomputed over the unmodified image and matched)",
+                 (UINT32)mVtxResult.Plan.Index[1],
+                 (UINT32)mVtxResult.Plan.Index[2],
+                 (UINT32)mVtxResult.NewChecksum);
+  } else {
+    AsciiSPrint (Plan[1], sizeof (Plan[1]),
+                 "      this byte is outside the checksum's coverage - only the bit is written");
+  }
+  AsciiSPrint (Plan[2], sizeof (Plan[2]),
+               "      dump first: %s (the recovery image)", mVtxDumpPath);
+  InstallLine (Row++, INSTALL_STYLE_KEY, "%a", Plan[0]);
+  InstallLine (Row++, INSTALL_STYLE_NORMAL, "%a", Plan[1]);
+  InstallLine (Row++, INSTALL_STYLE_DIM, "%a", Plan[2]);
+  InstallLine (ROW_STATUS, INSTALL_STYLE_KEY, "  [Y] write and cold-reboot    [Esc] cancel (nothing is written)");
+  InstallLine (ROW_COPYRIGHT, INSTALL_STYLE_DIM,
+               "  Best-effort: if the firmware rejects it, it loads defaults and the setting reverts - no data loss.");
+  InstallCentered (ROW_SUPPORT, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
+  InstallPaint ();
+
+  for ( ; ; ) {
+    do {
+      Got = WaitForKey (1000, &Key);
+    } while (!Got);
+
+    if ((Key.UnicodeChar == L'y') || (Key.UnicodeChar == L'Y')) {
+      LogLine ("SSE42HV-BOOTMENU: vtx-enable CONFIRMED by the user");
+      (VOID)VtxConfirmAndWrite ();
+      break;
+    }
+
+    if ((Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar != 0)) {
+      LogLine ("SSE42HV-BOOTMENU: vtx-enable CANCELLED - nothing was written");
+      SetMessage ("Virtualization change cancelled - nothing was written");
+      break;
+    }
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: vtx-enable screen end");
+
+  if (WasGraphical) {
+    if (!Sse42HvBootGfxBegin ()) {
+      ClearScreenBoth ();
+    }
+  }
+}
+
+#if defined(SSE42HV_BOOTMENU_VTX_AUTOTEST)
+/**
+  Test-only: run the flow with no keyboard, so a Bochs arm can assert the
+  decision, the derived text, the checksum verify, the write, the cold reset
+  and the next boot's report.
+
+    mode 1: if the decision is OFFER, dump -> verify -> write -> cold reset;
+            otherwise log the refusal and halt without writing.
+    mode 2: log the decision and text, then decline (no write) and halt.
+
+  Never part of a shipped image: the macro is only set by the test build, and
+  the release probe asserts the shipped menu has no autotest.
+**/
+STATIC
+VOID
+VtxAutotest (
+  VOID
+  )
+{
+  VtxPrepare ();
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest begin mode=%d decision=%a code=%a",
+           (UINT32)SSE42HV_BOOTMENU_VTX_AUTOTEST,
+           VtxEnableDecisionName (mVtxResult.Decision),
+           mVtxResult.ReasonCode);
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest headline=%a", mVtxHeadline);
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest explain=%a", mVtxExplain);
+  if (mVtxResult.HasTarget) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest derived cmos=0x%02x bit=%u mask=0x%02x "
+             "sums=%u verified=%d covered=%d plan=%u",
+             (UINT32)mVtxResult.CmosLogical, (UINT32)mVtxResult.CmosBit,
+             (UINT32)mVtxResult.CmosMask, (UINT32)mVtxResult.ChecksumCount,
+             mVtxResult.ChecksumVerified ? 1 : 0,
+             mVtxResult.CoversTarget ? 1 : 0,
+             (UINT32)mVtxResult.Plan.Count);
+  }
+
+#if SSE42HV_BOOTMENU_VTX_AUTOTEST == 2
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest DECLINED (mode 2) - nothing written");
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
+  CpuDeadLoop ();
+#else
+  if (!VtxOfferAvailable ()) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest not offered (%a) - nothing written",
+             mVtxResult.ReasonCode);
+    if (mVtxReport[0] != 0) {
+      LogLine ("SSE42HV-BOOTMENU: vtx-autotest report=%a", mVtxReport);
+    }
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
+    CpuDeadLoop ();
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest CONFIRM (mode 1)");
+  (VOID)VtxConfirmAndWrite ();
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest FAILED - the confirmation path returned");
+  CpuDeadLoop ();
+#endif
+}
+#endif
+
 
 /**
   Entry point.
@@ -9120,6 +10136,15 @@ UefiMain (
   DiagGatherDriverRefusal ();
   DiagBuildVerdict ();
 
+  //
+  // The virtualization offer is decided here, after the gate's verdict is
+  // known and before the first paint.  VtxPrepare() is read-only (CPUID, the
+  // two MSRs, the CMOS read, the ROM read + analysis); VtxBootReport() reads
+  // the attempt marker a previous boot left and states the outcome.
+  //
+  VtxPrepare ();
+  VtxBootReport ();
+
   if (EFI_ERROR (Status)) {
     LogLine (
       "SSE42HV-BOOTMENU: hypervisor NOT ACTIVE (%r, 0x%lx) stage=%a cause=%a - "
@@ -9222,6 +10247,15 @@ UefiMain (
   // halt.  Never part of a shipped image (the macro is only set by the probe).
   //
   ConfigAutotest ();
+#endif
+
+#if defined(SSE42HV_BOOTMENU_VTX_AUTOTEST)
+  //
+  // Test-only build: run the enable-virtualization flow with no keyboard so a
+  // Bochs arm can assert the decision, the derived text, the checksum verify,
+  // the write and the cold reset.  Never part of a shipped image.
+  //
+  VtxAutotest ();
 #endif
 
 #if defined(SSE42HV_BOOTMENU_RESCAN_PROOF)

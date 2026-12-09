@@ -1,0 +1,25 @@
+# Enable-virtualization flow - Bochs evidence, 2026-12-09
+#
+# Host: local MSVC x64 Bochs 3.1.devel built from the patched tree at
+# tmp/integrate-bochs (baseline 8012eb41a + patches 0001-0012) with
+# BX_SUPPORT_VMX=2 and BX_SUPPORT_SVM=0.  Note: that local tree does NOT
+# carry patch 0009 (ICH7 SPI), so rung 1 has no controller there; the
+# locked-state runs below therefore stop at REFUSED_ROM_READ.  The CI
+# boot-spi arm runs the same reader against the full series.
+#
+# Run A - decision tree, unlocked firmware (BX_FEATURE_CONTROL unset on a
+# SeaBIOS boot: IA32_FEATURE_CONTROL reads 0x0, so software can enable it):
+SSE42HV-BOOTMENU: vtx-enable decision=NOT_LOCKED code=NOT_LOCKED cpu=Intel feature=1 hypervisor=0
+SSE42HV-BOOTMENU: vtx-enable headline=Virtualization is not locked off - no BIOS change is needed.
+SSE42HV-BOOTMENU: vtx-autotest begin mode=1 decision=NOT_LOCKED code=NOT_LOCKED
+SSE42HV-BOOTMENU: vtx-autotest not offered (NOT_LOCKED) - nothing written
+SSE42HV-BOOTMENU: vtx-autotest done
+
+# Run B - BX_FEATURE_CONTROL=locked (patch 0012 model): the MSR now reads
+# 0x1, so the flow reaches the ROM; the local Bochs has no ICH7 model, so
+# the reader refuses and NOTHING is written (the refusal path):
+SSE42HV-BOOTMENU: vtx-enable decision=REFUSED code=REFUSED_ROM_READ cpu=Intel feature=1 hypervisor=0
+SSE42HV-BOOTMENU: vtx-enable rom not read: REFUSED_NO_KNOWN_SPI_CHIPSET
+SSE42HV-BOOTMENU: vtx-autotest begin mode=1 decision=REFUSED code=REFUSED_ROM_READ
+SSE42HV-BOOTMENU: vtx-autotest not offered (REFUSED_ROM_READ) - nothing written
+SSE42HV-BOOTMENU: vtx-autotest done

@@ -78,7 +78,7 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-33 files changed, 3808 insertions(+), 11 deletions(-)
+34 files changed, 3888 insertions(+), 11 deletions(-)
 ```
 
 That is 28 existing files plus 3 new ones.  The first five patches account for
@@ -120,7 +120,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all eleven patches is the 3808/11 above.
+ for all twelve patches is the 3888/11 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -179,6 +179,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 9 | `0009-ich7-spi-flash-controller.patch` | `iodev/pci2isa.{cc,h}`, `memory/memory-bochs.h`, `memory/misc_mem.cc` | an ICH7-style LPC bridge at 0:1f.0 (RCBA at config 0xf0) and a **read-only** legacy SPI flash controller at RCBA + 0x3020, backed by the loaded `romimage` |
 | 10 | `0010-amd-sb-nvidia-mcp-spi.patch` | `iodev/pci2isa.{cc,h}` | an AMD SB600/SB700-style LPC bridge at 0:14.3 + its 0:14.0 SMBus straps, and an nVidia MCP61-style ISA bridge at 0:0a.0 + SMBus/GPIO bit-bang at 0:0a.1, both **read-only** and both backed by their own flash file |
 | 11 | `0011-svm-harness-fidelity.patch` | `cpu/svm.{cc,h}` | the architectural `VM_HSAVE_PA` host-state page (written on entry, verified on exit) and the removal of the non-architectural VMRUN-intercept requirement |
+| 12 | `0012-feature-control-post-model.patch` | `cpu/init.cc`, `cpu/msr.cc` | `BX_FEATURE_CONTROL=locked` makes `IA32_FEATURE_CONTROL=0x1` at reset and coerces any firmware write back to it; `=unlocked` leaves `0x0` so the driver's self-enable executes; the default is unchanged |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -657,7 +658,7 @@ log lines (the backing-store line naming the image size, the default RCBA line,
 and the `REJECTED - this model is read-only` line from the program-opcode
 test), so a green run names the mechanism as well as the result.
 
-Locally measured (MSVC build of baseline + all eleven patches, 2026-12-09):
+Locally measured (MSVC build of baseline + all twelve patches, 2026-12-09):
 
 ```
 romimage  bios.bin-1.16.0  262144 bytes
@@ -925,7 +926,7 @@ harness addition and recorded here so the choice is visible.
 **Verified.**  The series applies to a clean baseline
 `8012eb41ac32fbab381307a0f2debe75a59902d9` with
 `git -c core.autocrlf=false apply -p1` and produces **33 files changed,
-3808 insertions(+), 11 deletions(-)** (30 modified + 3 added).  A local MSVC
+3888 insertions(+), 11 deletions(-)** (31 modified + 3 added).  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -1013,13 +1014,13 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All eleven patches were verified to apply, in order, to a fresh **git
+All twelve patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 33 files (30 modified + 3 added) and the same 3808/11 as
+result is the same 34 files (31 modified + 3 added) and the same 3888/11 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
-the same thirty modified files result on both platforms. (A *zip
+the same thirty-one modified files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)

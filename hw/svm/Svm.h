@@ -1369,6 +1369,48 @@ SvmVerdictName (
   );
 
 /**
+  What the driver did about VM_CR.SVMDIS.  "Firmware disabled it" and
+  "firmware *locked* it" are different machines: the first can be undone in
+  software (and must be, so a usable K8 does not need a BIOS change), the
+  second cannot and is the only state the boot menu may offer to fix in NVRAM.
+**/
+typedef enum {
+  SvmSelfEnableNotApplicable = 0, ///< not AMD, or no SVM CPUID bit
+  SvmSelfEnableAlreadyOn,         ///< SVMDIS=0: usable with no write
+  SvmSelfEnableUnlockable,        ///< SVMDIS=1, LOCK=0: software may clear it
+  SvmSelfEnableEnabled,           ///< SVMDIS cleared and EFER.SVME set, verified
+  SvmSelfEnableLocked,            ///< SVMDIS=1, LOCK=1: firmware must change it
+  SvmSelfEnableFailed             ///< a write did not stick (refuse, do not guess)
+} SVM_SELF_ENABLE;
+
+/**
+  Clear VM_CR.SVMDIS when the firmware left it writable, then set EFER.SVME.
+
+  The APM makes VM_CR.SVMDIS the firmware's veto.  When LOCK is clear that
+  veto is writable by software, and a hypervisor that needs SVM should lift
+  it itself rather than send the user to the BIOS: this is the AMD half of
+  the "enable it if the firmware did not lock it" rule.
+
+  The write is verified by re-reading VM_CR, then EFER is written and
+  re-read.  A failed read-back is reported as SvmSelfEnableFailed; the caller
+  must refuse, not retry.
+
+  @param[in,out] Info        A completed SvmProbeHost() result; the VM_CR and
+                             EFER fields are refreshed after a write.
+  @param[in]     AllowWrite  FALSE runs the decision without touching an MSR
+                             (the shipped build has no backend to use SVM, so
+                             it reports SvmSelfEnableUnlockable instead of
+                             changing a machine it will refuse anyway).
+
+  @return the outcome; see SVM_SELF_ENABLE.
+**/
+SVM_SELF_ENABLE
+SvmSelfEnableVmcr (
+  IN OUT SVM_HOST_INFO  *Info,
+  IN     BOOLEAN         AllowWrite
+  );
+
+/**
   Short human-readable description of the CPU class ("K8 rev F", "K10", ...)
   for the boot log.  Never returns NULL.
 **/

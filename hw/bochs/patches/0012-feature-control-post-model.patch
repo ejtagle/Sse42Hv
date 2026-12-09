@@ -1,0 +1,81 @@
+diff --git a/bochs/cpu/init.cc b/bochs/cpu/init.cc
+--- a/bochs/cpu/init.cc
++++ b/bochs/cpu/init.cc
+@@ -1393,6 +1393,20 @@
+   set_VMCSPTR(BX_CPU_THIS_PTR vmcsptr);
+   if (source == BX_RESET_HARDWARE) {
+     BX_CPU_THIS_PTR msr.ia32_feature_ctrl = 0;
++#if BX_SUPPORT_VMX
++  //
++  // Harness POST model (patch 0012): the locked-off state must exist before
++  // firmware runs, because SeaBIOS with fw_cfg disabled never calls
++  // allowVmxForFirmware().  The WRMSR hook below coerces any firmware write
++  // back to this state.
++  //
++  {
++    const char *fc_mode = getenv("BX_FEATURE_CONTROL");
++    if ((fc_mode != NULL) && (fc_mode[0] == 'l') && (fc_mode[1] == 'o')) {
++      BX_CPU_THIS_PTR msr.ia32_feature_ctrl |= BX_IA32_FEATURE_CONTROL_LOCK_BIT;
++    }
++  }
++#endif
+   }
+ #endif
+ 
+@@ -1449,6 +1463,32 @@
+     return;
+   }
+ 
++  //
++  // Harness POST model (patch 0012): the pinned Bochs unconditionally enables
++  // VT-x for firmware, so the "firmware locked it off" state - the only state
++  // in which the boot menu may offer the NVRAM change - cannot be reached.
++  // BX_FEATURE_CONTROL=locked leaves LOCK set and VMXON-outside-SMX clear
++  // (IA32_FEATURE_CONTROL=0x1); =unlocked leaves the MSR at its reset value
++  // (0x0) so the driver's self-enable path executes and can be verified.
++  // The default is the old behaviour (0x5), so every other arm is unchanged.
++  //
++  {
++    const char *fc_mode = getenv("BX_FEATURE_CONTROL");
++    if ((fc_mode != NULL) && (fc_mode[0] == 'l') && (fc_mode[1] == 'o')) {
++      BX_CPU_THIS_PTR msr.ia32_feature_ctrl &= ~BX_IA32_FEATURE_CONTROL_BITS;
++      BX_CPU_THIS_PTR msr.ia32_feature_ctrl |= BX_IA32_FEATURE_CONTROL_LOCK_BIT;
++      BX_INFO(("FEATURE_CONTROL POST model: locked off (IA32_FEATURE_CONTROL=0x%08x)",
++               BX_CPU_THIS_PTR msr.ia32_feature_ctrl));
++      return;
++    }
++    if ((fc_mode != NULL) && (fc_mode[0] == 'u') && (fc_mode[1] == 'n')) {
++      BX_CPU_THIS_PTR msr.ia32_feature_ctrl &= ~BX_IA32_FEATURE_CONTROL_BITS;
++      BX_INFO(("FEATURE_CONTROL POST model: unlocked (IA32_FEATURE_CONTROL=0x%08x)",
++               BX_CPU_THIS_PTR msr.ia32_feature_ctrl));
++      return;
++    }
++  }
++
+   BX_CPU_THIS_PTR msr.ia32_feature_ctrl |= BX_IA32_FEATURE_CONTROL_BITS;
+ }
+ #endif
+diff --git a/bochs/cpu/msr.cc b/bochs/cpu/msr.cc
+--- a/bochs/cpu/msr.cc
++++ b/bochs/cpu/msr.cc
+@@ -887,6 +887,20 @@
+ #endif
+ #if BX_SUPPORT_VMX
+   if (index == BX_MSR_IA32_FEATURE_CONTROL) {
++    // Harness POST model (patch 0012): coerce the value a firmware write lands,
++    // so the locked-off state exists without fw_cfg (the DUET image boots with
++    // fw_cfg disabled and therefore never reaches allowVmxForFirmware()).
++    // BX_FEATURE_CONTROL=locked -> LOCK=1, VMXON-outside-SMX=0;
++    // =unlocked -> 0x0, so the driver's self-enable executes.
++    const char *fc_mode = getenv("BX_FEATURE_CONTROL");
++    if (fc_mode != NULL) {
++      if ((fc_mode[0] == 'l') && (fc_mode[1] == 'o')) {
++        BX_CPU_THIS_PTR msr.ia32_feature_ctrl &= ~BX_IA32_FEATURE_CONTROL_BITS;
++        BX_CPU_THIS_PTR msr.ia32_feature_ctrl |= BX_IA32_FEATURE_CONTROL_LOCK_BIT;
++      } else if ((fc_mode[0] == 'u') && (fc_mode[1] == 'n')) {
++        BX_CPU_THIS_PTR msr.ia32_feature_ctrl &= ~BX_IA32_FEATURE_CONTROL_BITS;
++      }
++    }
+     // once the lock bit is set the MSR becomes read only until hardware reset
+     if (BX_CPU_THIS_PTR msr.ia32_feature_ctrl & BX_IA32_FEATURE_CONTROL_LOCK_BIT)
+       msr_desciptor->set_read_only();
