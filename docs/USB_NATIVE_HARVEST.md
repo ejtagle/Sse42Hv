@@ -427,6 +427,55 @@ mass-storage class driver does not publish a mountable volume on this model.
 That is the next thing to fix or to attribute to the emulator, and the board
 is where the `[D]` page and `[U]` action have to answer it.
 
+#### The `[USBMSD]` line is a warning, not the failure (2026-12-09)
+
+The raw log line
+`[USBMSD] The first request after an initial reset must be the Device Descriptor request...`
+comes from `iodev/usb/usb_common.cc:381-403`, not from `usb_msd.cc`'s BOT
+state machine.  It is a `BX_INFO` printed when the first SETUP after a port
+reset is not `GET_DESCRIPTOR(Device)` with `wLength` equal to the endpoint-0
+max packet size; the code then sets `d.first8 = 1` and **handles the request
+normally**.  It does not stall, fail or reorder anything.  The same block calls
+the sequence it recommends "non-USB compliant" - the canonical USB 2.0
+enumeration uses `GET_DESCRIPTOR` first, while EDK2 201808 sends `SET_ADDRESS`
+first (`UsbEnumer.c:789`, then `UsbDesc.c:539` requests only 8 bytes).  Upstream
+EDK2 later reordered that for real Innostor sticks (edk2-devel patch
+*MdeModulePkg/UsbBusDxe: some USB PenDisk fails enumeration*), so the order is
+worth fixing for real hardware, but the Bochs message is not what removes the
+volume.
+
+An instrumented rebuild of the shipped platform (five USB drivers `[Depex]`
+stripped, `IoWrite8(0xE9)` markers) measured what actually happens in Bochs
+with a full-speed BOT disk on UHCI:
+
+* `UsbMassStorageDxe`'s entry point runs (`ENTRY=00`);
+* `USBMassDriverBindingSupported` is called repeatedly but every call ends at
+  `OpenProtocol(gEfiUsbIoProtocolGuid)` with `EFI_UNSUPPORTED` (`SUP1=03`);
+* the mass-storage driver is never offered the `UsbIo` interface, no
+  `ConnectController` on that interface is reached (`CN` markers absent), and
+  **no BOT command is ever sent** (no CBW/CSW, no `usb_msd` debug traffic);
+* the platform reaches BDS (`WELCOME TO EFI WORLD!`) and INT 13h serves the ATA
+  disk, so the boot itself is healthy.
+
+The plumbing gap is ours: `BdsLibConnectAllEfi()` snapshots the handle database
+once and `gBS->ConnectController(..., recursive=TRUE)` on the host controller
+creates the `UsbIo` child handles *after* that snapshot; the repeat loop in
+`BdsLibConnectAllDriversToAllControllers()` only repeats when `gDS->Dispatch()`
+dispatches a new driver, so a platform whose drivers are already dispatched
+never offers the new `UsbIo` handles to `UsbMassStorageDxe`.  `UsbBusDxe`'s own
+`UsbConnectDriver()` would connect them, but only through
+`UsbBusIsWantedUsbIO()`; in this boot it did not.  The boot menu's `[U]` path
+does an explicit `ConnectController`/rescan *after* enumeration, which is why
+the on-request path is still the right place to prove this - a plain boot with
+no `[U]` has no reason to bind USB at all.  What the diag-WORLD-5 screen
+measured was the no-menu diagnostic volume, not the `[U]` action.
+
+Consequently: **no Bochs model patch is warranted for the reset-order line**.
+The harness defect class here is the misleading `[USBMSD]` message (it states a
+"must" that neither the spec nor the model enforces); the functional gap is the
+post-enumeration connect path, which `[U]` exercises and the diagnostic volume
+does not.
+
 ### 9.3 Build status of the two deliverables
 
 * **DUET FV with `0009`: built.**  Hash and contents in 9.1 (5 policy-GUID
