@@ -46,8 +46,10 @@ designed around: **the default boot is unchanged**.
    `BIOS_Owned`, force-clear it if it refuses, disable the SMI sources again.
    If `BIOS_Owned` survives that, the driver **fails the binding and leaves the
    controller to the BIOS** rather than half-taking it;
-4. reconnects the controllers twice, rescans devices, remounts volumes and
-   rebuilds the boot entries.
+4. reconnects the controllers twice, then re-walks the `UsbIo` handles and the
+   whole handle database until a pass adds no handle (bounded; a bound hit is
+   reported as `EFI_TIMEOUT` with the counts, never a loop), rescans devices,
+   remounts volumes and rebuilds the boot entries.
 
 The first `[U]` on a board whose BIOS owns the controller **stops the BIOS's
 legacy USB emulation for the rest of that boot**.  That includes the BIOS's

@@ -335,6 +335,12 @@ Sequence on `[U]` → `[Y]`:
 2. installs the policy protocol; `gDS->Dispatch()` starts the five gated
    drivers; `ConnectController(..., recursive=TRUE)` is called on every USB
    host controller, twice (host controllers first, bus/mass-storage second).
+   Because the host-controller bind creates its `UsbIo` children *during* that
+   call, the claim then runs `Sse42HvUsbConnectUntilStable()`: it re-walks the
+   `UsbIo` handles and the whole handle database until a pass adds no handle
+   (bounded at 8 passes; `EFI_TIMEOUT` with the counts is the named failure).
+   That is what offers the new `UsbIo` handles to `UsbMassStorageDxe`, and the
+   `BlockIo`/partition/`SimpleFileSystem` children to their drivers.
 3. `RescanDevicesAndVolumes()` connects all handles and remounts every volume;
    `EnumerateEntries()` rebuilds the boot list; `DiagGatherMedia()` refreshes
    the `[D]` counters.
@@ -476,17 +482,96 @@ The harness defect class here is the misleading `[USBMSD]` message (it states a
 post-enumeration connect path, which `[U]` exercises and the diagnostic volume
 does not.
 
+> **Correction, recorded so it is not re-derived.**  An earlier brief
+> hypothesised that this emulated device *enforces* a reset order the USB spec
+> does not require.  The code says the opposite, and that hypothesis is **wrong**:
+> `usb_common.cc` prints the `[USBMSD]` line as a `BX_INFO` **warning**, sets
+> `d.first8` and then handles the request normally; it never stalls, fails or
+> reorders anything.  The model was exonerated by reading it, not by patching
+> it.  **Do not add a Bochs patch for this line.**
+
+#### The connect ordering fix: connect until the handle set is stable (2026-12-09)
+
+The gap above is now fixed in the only path that asks for native USB.  After
+the five drivers are dispatched and the host controller has been connected,
+`Sse42HvUsbConnectUntilStable()` (`Sse42HvUsbProbe.c`, called from
+`Sse42HvUsbNativeClaim()`) walks the `UsbIo` handles, then the whole handle
+database, and repeats until a whole pass adds no handle.  That is what offers
+`UsbMassStorageDxe` the `UsbIo` children the host-controller bind created, and
+what then lets `DiskIo`/`Partition`/`Fat` bind the `BlockIo` and partition
+children the previous pass created.  The loop is bounded at
+`SSE42HV_USB_CONNECT_MAX_PASSES` (8); a bound hit is a named failure
+(`EFI_TIMEOUT`) logged with the pass and handle counts, never a spin:
+
+```
+SSE42HV-BOOTMENU: USB connect-until-stable ok passes=3 usbio=1 blockio=2
+```
+
+Nothing binds at boot with the shipped FV: the five drivers stay
+`[Depex]`-gated on `gSse42HvUsbNativePolicyProtocolGuid`, so no `UsbIo` handle
+exists until `[U]` installs it.  A built-to-measure firmware volume with those
+five `[Depex]` sections stripped is used to exercise the same loop without a
+keyboard (the `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` test build).
+
+#### Why the boot menu did not start: the menu, not the firmware volume
+
+The PR's boot-menu arms were red from the first run after the merge.  The
+release candidate boots DUET to `WELCOME TO EFI WORLD!`, loads the menu, prints
+`begin`, the config lines, `font KAT passed`, `layout KAT passed`, and then the
+machine resets - the next serial text is another `Enter DUET Loader...`.  The
+Bochs log of the failing boot ends with:
+
+```
+read_virtual_checks(): read beyond limit
+CPU is in real mode
+SS:f000 ... EIP=00000003 ... F053
+exception(): 3rd (12) exception with no resolution, shutdown status is 00h, resetting
+```
+
+A real-mode triple fault in the live INT 13h probe, between the layout KAT and
+the `int13 probe done` line.
+
+**Root cause.**  The probe's `THUNK_CONTEXT.RealModeState` pointer was never
+initialised: `AsmPrepareThunk16()` leaves it NULL, and `AsmThunk16()` then reads
+the register set from address 0, so it enters real mode with `CS:EIP = 0000:0000`
+and executes the interrupt vector table.  The branch had merged the probe at
+`309e0a8`, before the fix.  `volumes/int13-board-probe` carries it as
+`752023c` (`mThunk.RealModeState = &mRealModeState;`) plus the follow-ups
+`0a75c47`/`69dc27b`/`e8a6e7a` (never read a floppy-type drive, no AH=08h when
+EDD already answered, the driver's exact one-page thunk layout).  Merging that
+branch into `feat/usb-native-harvest` (`9353e51`) is the boot-menu fix.
+
+**The firmware volume is exonerated; the bisect.**  The same release image was
+booted with only `EFILDR20` replaced:
+
+| firmware volume | size / blocks | menu | result |
+|---|---|---|---|
+| `0009`, `90EC6656...` | 917,504 B / 14 | branch menu (probe unfixed) | reset loop at the probe, no `int13 probe done` |
+| nine-patch master, `585DFC37...` | 851,968 B / 13 | branch menu (probe unfixed) | **identical** reset loop |
+| `0009`, `90EC6656...` | 917,504 B / 14 | menu with the probe fixes | completes: `int13 probe done=1`, `driver ACTIVE`, `entries=0`, `no bootable media - the timeout expired` |
+
+So none of the candidates (the five depex-gated drivers, the depex sections,
+`DuetPkg.dec`, the extra 64 KiB block, the tighter loader envelope) is involved:
+the crash happens in the menu's real-mode thunk, before any USB code runs, and
+the master FV with a different block count and driver set fails identically.
+The earlier "the new FV does not start the boot menu" reading is corrected: the
+new FV is unchanged (`90EC6656...`) and boots once the menu carries the probe
+fix.  The bootstrap block is the menu, not the volume.
+
 ### 9.3 Build status of the two deliverables
 
 * **DUET FV with `0009`: built.**  Hash and contents in 9.1 (5 policy-GUID
   depex sections, one per gated driver; FFS order `UhciDxe` -> `EhciDxe` ->
   `UsbBusDxe` -> `UsbKbDxe` -> `UsbMassStorageDxe`).
-* **Boot-menu `[D]`/`[U]` changes: compile-clean, not booted.**  The EDK II
-  build produced `Sse42HvUsbProbe.obj` and `Sse42HvBootMenu.obj` (so the new
-  code compiles), but the final PE was not produced on this host: the local
-  EDK II build repeatedly stalled in library rebuilds after the objects were
-  made.  The `[U]` path is source-complete and compile-clean, **not
-  measured**; do not describe it as verified until the first board run.
+* **Boot-menu `[D]`/`[U]` changes: compile-clean and booted (2026-12-09).**
+  The earlier "final PE was not produced on this host" note is stale.  The
+  menu now builds with `tools/build_bootmenu_local.ps1` against the local
+  `edkenv` EDK II tree and boots in Bochs: `begin`, both KATs, `int13 probe
+  done=1`, `driver ACTIVE`, `entries=0` and `no bootable media - the timeout
+  expired`.  The `[U]` path is source-complete; the connect-until-stable loop
+  is exercised by the `SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST` test build (see
+  section 9.2), not by the shipped image, because the shipped drivers stay
+  gated.
 
 
 ## 10. BIOS settings to test the SMM hypothesis cheaply
