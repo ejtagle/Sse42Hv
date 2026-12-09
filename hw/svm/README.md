@@ -114,3 +114,16 @@ its own tables, with two controls that each remove half of the mechanism), and
 the measured list of what an OS boot still needs.  See `docs/SVM_DESIGN.md`
 §11 (phase 2), §12 (phase 3), §13 (phase 4) and §13.7 (the ordered parity
 plan).
+
+Phase 5 added the OS-facing maps and the launch: the MSRPM (two bits per MSR,
+from a policy table whose rows are Msr.c's decisions), the 12 KiB IOPM (the UART
+blocks intercepted and emulated, every other port native), the MSR and I/O
+handlers with their guest test M3c, and the deferred launch - an
+EfiReservedMemoryType copy of the image below 4 GiB with the PE/COFF
+relocations applied, this backend's own identity page tables installed as the
+host CR3 (the piece VT-x does not need), and a capture-and-launch of the
+caller's context at ExitBootServices.  M3 (a marker from a payload) is still
+not reached; docs/SVM_DESIGN.md section 14 names the next gap - the harness
+consults the IOPM only from allow_io(), so the I/O intercept is not
+observable on a CPL-0 guest, and that is the gate before the launch. See
+section 14 and the trimmed parity list in 14.7.
