@@ -407,8 +407,21 @@ Int13ProbeReadZero (
   ZeroMem (mBounce, 512);
 
   //
+  // Never read a floppy-type drive (AH=15h type 1/2): with no medium in the
+  // drive, SeaBIOS's floppy handler can spin for its motor timeout and the
+  // menu's start-up would wait for it.  A USB stick the BIOS calls a floppy is
+  // reported by its AH=15h/41h/48h facts; the block driver's own enumeration
+  // is the place that decides whether it is usable.
+  //
+  if (Result->TypeKnown &&
+      ((Result->Type == 0x01) || (Result->Type == 0x02)))
+  {
+    return;
+  }
+
+  //
   // Do not read a drive number the BIOS does not even claim.  AH=02h on an
-  // absent floppy can spin for its timeout, and four of those turn the menu's
+  // absent drive can spin for its timeout, and four of those turn the menu's
   // start-up into a multi-second wait.  A silent number is reported as
   // "r=--/--", which is the truthful answer.  A real fixed disk (type 3/4)
   // without EDD still gets the CHS read, exactly the population
