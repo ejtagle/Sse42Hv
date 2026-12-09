@@ -1162,6 +1162,371 @@ and is named, instead of resetting the emulated machine.
 
 ---
 
+## 13. Phase 4: CR intercepts, the `CR0.PG` illusion, and a guest that pages
+
+Phase 3 ended with three deferrals that all pointed at the same thing: the
+guest had never touched a control register.  `SvmParseM3a` filled `CR3` in the
+VMCB, the guest ran with the driver's page tables, and the emulator's paging
+hook was the only translation path that had been exercised
+(§11.6 item 3, §12.6 item 1).  This round gives the guest its own paging: it
+writes `CR4.PAE`, loads its own `CR3`, sets `CR0.PG` itself, and reads a memory
+operand that only resolves through the tables it installed.  All three writes
+and five reads are intercepts; two controls remove one half of the mechanism
+each and must produce a different answer.
+
+M3 proper is still not reachable, and §13.6 says exactly what it lacks.
+
+### 13.1 The CR intercept policy, case by case
+
+The VT-x twin is `HandleCrAccess()`'s CR block plus the named decision
+`VmxThunkCr0Action()` (17 cases, `docs/V45_S3_WAKE_AP_AND_X2APIC.md`).  The **policy cannot be a port**, and
+the reason is architectural:
+
+| | VT-x | SVM |
+|---|---|---|
+| where the host's paging state is | VMCS host fields (`HOST_CR0/3/4`) | the **HSAVE page**, written by `VMRUN` and reloaded by `#VMEXIT` |
+| can the guest's `CR0.PG` be 0 while the guest runs? | **no** - `CR0_FIXED0` has PG, so the VMM forces PG=1 and reports PG=0 through the read shadow | **yes** - `VMCB.Save.Cr0` is loaded literally, so `linear == physical` for real |
+| how a PG=0 guest reaches memory | the identity map (`gVmxHostBlock.Pdpt32Phys`), installed as the live CR3 | the CPU's own unpaged translation; no identity map needed |
+| host-owned CR bits | `CR0::PE,P G,CD,NW` and `CR4::OSXSAVE,VMXE` | **none** - no guest bit can reach the host's translation |
+
+So the SVM table answers a different question: not "which bit must the VMM
+keep", but "which transition is *the guest's* to make, which one is the VMM's
+to validate, and which one can the VMM not back".  The classifiers are pure
+functions (`SvmCr0Action`, `SvmCr3Action`, `SvmCr4Action` in `hw/svm/Svm.c`)
+so a boot KAT pins every row without a `VMRUN` - the same reason
+`VmxThunkNestedPmSelfTest` exists.
+
+**CR0 (`SvmCr0Action`, 11 rows).** Order matters: rejections first (the
+instruction does not retire), then PE, then the PG edge, then the ordinary
+update.
+
+| row | input | action | what it means / VT-x twin |
+|---|---|---|---|
+| `RejectReserved` | a bit outside the K8's implemented set, or `NW=1 && CD=0` | `#GP(0)`, RIP unadvanced, nothing changes | the architecture's own rejection; VT-x never sees it because its mask owns CD/NW. Bochs raises the `#GP` before the intercept, silicon takes the intercept first - same guest-visible result (§13.5) |
+| `PagedRealMode` | `PG=1 && PE=0` | `#GP(0)` | the SDM rule; Bochs's "paged real mode" emulation is a harness convenience, not the architecture |
+| `RejectLongModePe` | `PE 1->0` while `EFER.LME=1` | refused **by name**, run stops | needs the CS/segment rebuild VT-x gets from its VM86 thunk; SVM can run real mode natively but not *this* transition |
+| `ClearPe` | `PE 1->0`, `PG=0` | applied literally; if PG was on, the illusion arms | **the row with no VT-x counterpart at all**: SVM needs no VM86 thunk, no `VmxThunkVm86ReentryOk` representability check, no `ThunkCallerCr0` |
+| `EnterPaging` | `PG 0->1`, `PAE=1`, CR3 usable | **the commit**: `ShadowPaging=FALSE`, the guest's recorded CR3 installed, `TLB_CONTROL=1` | VT-x's `VmxThunkCr0EndPaging` / the `SPof` branch; the cf7a3da commit point |
+| `EnterPagingNoPae` | `PG 0->1`, `CR4.PAE=0` | refused **by name**, run stops | VT-x *masks* PAE on and hands over the identity map; the walker here has no 32-bit non-PAE format (`GuestMemory.c` returns `EFI_UNSUPPORTED`), and a silent mask would make the emulator translate with a different format than the CPU uses |
+| `EnterPagingNoCr3` | `PG 0->1`, CR3 base = physical 0 | refused **by name** | a #PF-on-first-fetch is the architecture's answer; the VMM cannot back it, so it says so |
+| `LeavePaging` | `PG 1->0`, `LME=0` | the illusion arms: save the live CR3, `PG=0` live, guest sees its own value | VT-x's `SPon`; on SVM the live CR3 stays the guest's (the CPU ignores it while PG=0), so there is no identity-CR3 install step - see §13.2 |
+| `LeavePagingLong` | `PG 1->0` while `EFER.LME=1` | same, and this is the row the **64->32-bit bootmgr thunk** needs | natively this `mov cr0` is a `#GP` (LMA=1 cannot lose PG); the intercept is the *only* thing that makes the illusion possible - the exact transition `cf7a3da` made coherent |
+| `NotPaging` | no PG change (incl. `PG=1 -> PG=1`) | ordinary update, sanitized live value | VT-x's normal merge; the `(value|FIXED0)&FIXED1` formula has `FIXED0 = ET` only |
+| (`SetPe`) | `PE 0->1`, `PG=0` | folded into `NotPaging` | named in the enum because the VT-x table has a row for it; the apply step is identical |
+
+Pinned deliberately, because they are the *differences* from VT-x:
+`SVM_CR0_HOST_OWNED_MASK == 0`, `SVM_CR4_HOST_OWNED_MASK == 0`, and
+`SVM_CR0_FIXED0_MASK & (PG|PE) == 0`.  If a future change decides the VMM must
+own a CR0 bit (as VT-x owns `CD|NW` so its identity map keeps caching on), it
+has to appear in that mask, in this table and in the KAT.
+
+**CR3 (`SvmCr3Action`, 4 rows).**
+
+| row | input | action |
+|---|---|---|
+| `RejectAddress` | a bit above `MAXPHYADDR` (36 on a K8) | `#GP(0)`, RIP unadvanced - the twin of `VmxCr3ValueIsLegal` + `VmxInjectGuestGp0` |
+| `Remember` | the guest's view has `PG=0` | **recorded, not switched**: the value goes into the VMCB (ignored while PG=0) and into `ShadowCr3`; the switch is the `mov cr0`, never this write |
+| `Install` | paged, value already aligned | the live base changes, `TLB_CONTROL=1` |
+| `LowBitsMasked` | paged, low bits set | live value masked (`31:5` PAE, `63:12` IA-32e), the **view keeps the exact value the guest wrote** - the read-back is the illusion |
+
+**CR4 (`SvmCr4Action`, 3 rows).** `Accept` (every bit inside the K8's
+`VME..OSXMMEXCPT` set), `RejectReserved` (`#GP(0)` for `VMXE` and anything
+above bit 10 - the opposite of VT-x's deliberate liberality with `OSXSAVE`,
+because the SVM VMM advertises nothing it cannot load), and `RejectClearPae`
+(clearing `PAE` while paged is a `#GP`, SDM Vol. 3A 4.4.1).
+
+**CR reads.** One rule, and it is an enum so the KAT can pin it:
+`SvmCrReadSoftwareView`.  Every CR read is answered from `GuestCr0View` /
+`GuestCr3View` / `GuestCr4View` - never from the VMCB field, never from a live
+register, never from a stale shadow.  That single line is the
+"the host's paging is never observable to the guest" guarantee: the VMCB field
+is what the *hardware* uses, the view is what the *guest wrote*, and the two are
+allowed to differ exactly where the intercept sanitized the live value.
+
+**The intercept bitmap.** `CR_READ = CR_WRITE = BIT0|BIT3|BIT4` (CR0, CR3,
+CR4 - APM Vol. 2 Appendix B).  The CR0 "selected write" bit (bit 5) is left
+**clear** on purpose: it would exit on every `TS`/`MP` write (FPU lazy
+switching), which is a hot path the policy has no opinion about.
+
+**The KAT caught its own test vectors.**  The first boot run of the 35-case
+table failed 2/35 and named the rows: two vectors asked for `PE=0` by clearing
+bit 0 of a value that still had `PG=1`, so the classifier correctly answered
+`PagedRealMode`/`LeavePaging` instead of `ClearPe`/`RejectLongModePe`.  The
+classifier was right; the vectors were wrong.  That is the KAT doing its job,
+and it is reported rather than quietly fixed because it is the evidence that
+the table is pinned against real decisions.
+
+### 13.2 The `CR0.PG` illusion and the CR3 switch
+
+**The switch is architectural, not software.**  On SVM the CPU does what VT-x's
+VMM has to fake:
+
+```
+  root:  CR3 = host (firmware)            VMCB.Save.Cr3 = guest's tables
+  VMRUN: host CR0/CR3/CR4/EFER -> HSAVE    guest CR0/CR3/CR4/EFER <- VMCB
+  guest: CR3 = guest's tables, CR0.PG = whatever the guest wrote
+  #VMEXIT: guest state -> VMCB             host CR0/CR3/CR4/EFER <- HSAVE
+  root:  CR3 = host again -> the dispatcher dereferences the VMCB by host VA
+```
+
+Therefore **only the host address space maps the exit path**.  The guest's page
+tables are never used by the exit path, by the C dispatcher, or by the
+emulator's *code* - the emulator's *data* access goes through the software
+walker with `GUEST_PAGING_STATE` taken from the VMCB (phase 3).  The VT-x
+"two-image" design is sometimes described as "the exit path must be mapped in
+both address spaces"; on both architectures the real constraint is different
+and worth stating precisely:
+
+* the **exit path** needs one mapping (the host's), and it needs its **lifetime**
+  to outlive `ExitBootServices` - that is why VT-x relocates the image into
+  `EfiReservedMemoryType` and why SVM will have to do the same, not because of
+  a second address space;
+* the **guest entry path** (the trampoline up to `VMRUN`) runs before the guest's
+  CR3 is loaded, so it too needs only the host mapping.
+
+**What "illusion" means on SVM.**  VT-x's illusion substitutes a live state
+(PG=1 + identity CR3) for the state the guest asked for and lies about it
+through the read shadow.  SVM's illusion is the *same guest-visible contract*
+delivered by *not lying*: the guest's `CR0.PG=0` is real, the guest's CR3 is
+whatever it wrote (just unused), and the read-back agrees because the view is
+its own.  What still needs a decision is the pair of edges:
+
+* **arming** (`mov cr0` clearing PG): remember `ShadowCr3 = Save.Cr3`, set the
+  live PG=0.  The guest's `CR3` writes that follow are `Remember` rows - **a CR3
+  write is not an exit from the illusion**, which is the invariant the M3b
+  evidence checks with `cr3-while-armed=1`.
+* **leaving** (`mov cr0` setting PG): the commit.  Validate (`PAE=1`, CR3 base
+  non-zero), install `SvmCr3ForLive(GuestCr3View)`, clear the armed flag, flush
+  the TLB on the next entry.  **Nothing else may commit it** - not a `WRMSR
+  EFER`, not an `#VMEXIT`, not the VMM's own bookkeeping.  That is `cf7a3da`'s
+  rule, restated for the SVM side: the guest's own `mov cr0` is the only exit.
+
+**The one transition SVM has to catch rather than deliver.**  `PG 1->0` while
+`EFER.LMA=1` is a `#GP` on silicon.  A 64-bit guest that clears PG (Windows'
+`bootmgfw.efi` 64->32-bit thunk does) therefore *cannot* get there natively, and
+this is the row (`LeavePagingLong`) where the VMM must intercept and provide the
+state.  SVM then runs the guest in legacy protected mode with `LME=1` (legal:
+`LMA = LME & PG = 0`), which is exactly the VT-x identity-map state from the
+guest's point of view.  **Not exercised by a guest this round** (M3b is 32-bit,
+where clearing PG is legal natively); it is pinned by the KAT and named as the
+first thing a 64-bit guest will use.
+
+**The software paging state must track the live state, not the view.**  A
+`CR0` write intercept changes `VMCB.Save.Cr0` while the VMCB's `EFER.LMA` bit is
+still the value the *last* `#VMEXIT` left there - hardware recomputes
+`LMA = LME & PG` only at the next `VMRUN`.  The emulator walks *during* that
+window, so `SvmPagingStateFromVmcb()` now re-derives LMA instead of trusting the
+field.  This was found by writing the paging guest, not by a failure: on Bochs
+the stale bit is invisible because `VMRUN` recomputes it.
+
+### 13.3 Relocation: needed or not, and why
+
+**Not needed this round, and the counterpart already exists.**  `SvmPublishVcpu()`
+is the publish point (`VmxHostSyncScalar` on `gSvmVcpu[cpu].Published`, the six
+absolute physical addresses) and it is called from `SvmVcpuPrepare()`.  It is a
+**no-op today** for a structural reason worth recording: the relocated copy of
+the PE image is built by `VmxHostPrepare()`, which runs from `VmxInitialize()` -
+i.e. only on the Intel path.  On a K8/K10 the copy does not exist at all, so
+there is nothing to publish into and nothing to run the exit path from.  Every
+SVM test so far, including M3b, runs from the DXE image on the firmware's
+identity map, before `ExitBootServices`.
+
+**What an `ExitBootServices` launch needs, and the new part.**  Two
+requirements, the second of which is SVM-specific and was not visible before
+this round:
+
+1. **Lifetime** - the trampoline and the exit path must live in memory the OS
+   will not recycle: the same `EfiReservedMemoryType` relocation VT-x uses, with
+   the copy-sync manifest (`docs/V48_AUDIT_FIXES.md` M-03) extended to whatever SVM scalars the
+   exit path reads.  `AsmSvmRunLoop` sets `HSAVE.RIP` implicitly (the CPU saves
+   the live RIP), so a call into the relocated copy is self-consistent; what
+   must be published is the `SVM_VCPU` block and the `gGuest[]` slot the
+   dispatcher will use - the phase-2 design already passes `VmcbVirtual` and
+   `GuestState` in the trampoline's frame, so the copy's dispatcher would use
+   the copy's `gGuest` and the copy's published block.
+2. **A host identity map** - SVM's host CR3 at `VMRUN` is whatever CR3 is live.
+   Before `ExitBootServices` that is the firmware's identity map, which maps the
+   driver image and every physical address the exit path touches.  After it, the
+   live CR3 is the OS's, and the OS does not map the driver's linear addresses.
+   The SVM backend must therefore install its **own** identity page tables as the
+   host CR3 before `VMRUN` (the twin of `gVmxHostBlock.Pml4Phys`), which also
+   makes `VmxHostVaToPa()`'s 1:1 invariant explicit instead of inherited.  That
+   is a new item for the deferred-launch work, not a phase-4 defect.
+
+### 13.4 M3b: the guest that pages
+
+The guest starts **unpaged** (`CR0=PE|ET`, `CR3=0`, `CR4=0`, `EFER=SVME`) - the
+state VT-x can only fake - and does this:
+
+```
+  mov eax, cr0            ; 0F 20 C0  -> CR0 read intercept (0x00)
+  mov [D+0x100], eax      ; what did the guest see at entry?
+  mov eax, cr3            ; 0F 20 D8  -> CR3 read intercept (0x03)
+  mov [D+0x104], eax
+  mov eax, 0x20
+  mov cr4, eax            ; 0F 22 E0  -> CR4 write intercept (0x14)
+  mov eax, T2             ; the page tables the guest installs itself
+  mov cr3, eax            ; 0F 22 D8  -> CR3 write intercept (0x13), while unpaged
+  mov [D+0x11C], eax
+  mov eax, 0x80000011
+  mov cr0, eax            ; 0F 22 C0  -> CR0 write intercept (0x10): THE commit
+  popcnt eax, [V]         ; F3 0F B8 05 -> #UD, emulator walks T2, V -> Y
+  mov [D+0x114], eax
+  mov eax, cr0            ; 0x00 -> 0x108
+  mov eax, cr3            ; 0x03 -> 0x10C
+  mov eax, cr4            ; 0x04 -> 0x110
+  <branch-free 4-way compare>  -> D+0x118 (verdict)
+  hlt                     ; 0x78 -> ends the run
+```
+
+`T2` is the PDPT the driver builds for the guest (identity for the whole
+16-page block plus one non-identity PTE), `V` is the physical address of a decoy
+page, and `Y` is the data page: **the guest's own tables are what send `V` to
+`Y`**, and the POPCNT source at `Y+0` is `0x12345678` (popcount 13) while the
+decoy holds `0xFFFFFFFF` (popcount 32).  The guest's records live at `D+0x100`
+and above precisely so they cannot overwrite the source at `Y+0` before the
+operand is fetched - the first version of this test did exactly that, and the
+layout comment in `Svm.h` records why the offsets are what they are.
+
+Measured on `turion64_tyler` (`cpu: count=2`, COM2, `docs/logs/svm-k8-m3b-com2.txt`):
+
+```
+[Sse42Hv] SVM M3b: CPU0 (PASS) vmcb=0x0 hostCr3=0x3FC01000 guestCr3=0x3F956000
+          V=0x3F959000->Y=0x3F954000 exits=10 (ud=1 hlt=1 cr=5+3 other=0)
+[Sse42Hv] SVM M3b: CPU0 intercepts cr0w=1 cr3w=1 cr4w=1 cr3-while-armed=1
+          pg@0x3F95302A gp=0 entry(cr0=0x11 cr3=0x0)
+          back(cr0=0x80000011 cr3=0x3F956000 cr4=0x20) popcnt=13 verdict=1
+[Sse42Hv] SVM M3b: CPU0 controls A(crw=0 cr0=0x11 cr3=0x0 verdict=0)
+          B(cr3Entry=0x3FC01000 leakedHostCr3=1 verdict=1)
+```
+
+(`vmcb=0x0` is the one field the record did not carry when this log was
+captured - `SVM_M3B_RESULT.VmcbPhysical` is now filled and a later image prints
+it; the VMCB in that run is the `0x3F94C000` the M2 and M3a lines on the same
+CPU report.  Nothing in the M3b claim depends on it.)
+
+| observation | what it proves |
+|---|---|
+| `exits=10 (ud=1 hlt=1 cr=5+3 other=0)` | three write intercepts (CR4, CR3, CR0) and five read intercepts (CR0/CR3 at entry, CR0/CR3/CR4 after the commit) actually fired; nothing else exited |
+| `cr0w=1 cr3w=1 cr4w=1` | each write is a *distinct* exit code - the claim is about three registers, not one total |
+| `entry(cr0=0x11 cr3=0x0)` | the guest read its own launch state, not the host's: `hostCr3=0x3FC01000` is a different value, and no CR the guest could read ever held it |
+| `back(cr0=0x80000011 cr3=0x3F956000 cr4=0x20)` | the values the guest read back are **exactly what it wrote** - the illusion, verified by the guest's own compare (`verdict=1`) |
+| `popcnt=13` (not 32) | the operand was translated through the guest's `T2`, not the host's identity map |
+| `pg@0x3F95302A` and `cr3-while-armed=1` | the commit happened at the guest's `mov cr0`, and the earlier `mov cr3` did *not* exit the illusion - the cf7a3da invariant, observed |
+| control A `crw=0 cr0=0x11 cr3=0x0 verdict=0` | with the **write** intercepts cleared the writes execute natively and the read shadow is never updated, so the guest reads back the launch values it did not write: the write intercept is load-bearing |
+| control B `cr3Entry=0x3FC01000 leakedHostCr3=1` | with the **read** intercepts cleared and the VMCB seeded with the host's live CR3, the guest reads the **host's page-table base**.  The production run of the identical VMCB would still have shown `0x0`, so the read intercept is what keeps the host's paging invisible |
+
+**What this does *not* prove.**  It is emulation, not silicon.  The guest is
+32-bit PAE; the 64-bit `LeavePagingLong` path is KAT-pinned only.  The guest
+never takes a `#GP` from the policy (`gp=0`), so the `#GP`-with-RIP-unadvanced
+plumbing is exercised only by the KAT's classification, not by a guest
+handler.  The `TLB_CONTROL` flush is set on every transition but Bochs does not
+implement it (§13.5), so its *effect* is unproven until hardware.  And the
+whole run is pre-`ExitBootServices`, from the DXE image (§13.3).
+
+### 13.5 Bochs-versus-silicon, measured in this phase
+
+Phase 3 listed five divergences (§12.5).  This round adds four, all found by
+building on the CR path:
+
+1. **`TLB_CONTROL` is not implemented by Bochs.**  Every CR3/CR0.PG/CR4 write
+   handler sets `VMCB.TLB_CONTROL = 1` ("flush all on the next `VMRUN`"), which
+   is what the architecture requires after an *emulated* CR write - the hardware
+   did not perform the invalidation the instruction implies.  Bochs ignores the
+   field (`svm.cc` has no `tlb_control` use), and the test does not notice
+   because the mappings never change.  **On silicon this is load-bearing**; an
+   untested flush is the classic "works until the guest reloads CR3" bug.
+2. **Bochs raises the CR0 `#GP` checks before the CR0-write intercept.**  In
+   `crregs.cc` the illegal-value checks run first and the intercept fires only
+   for a value that passed them, so the VMM's own `RejectReserved` /
+   `PagedRealMode` rows never execute in the harness.  Silicon checks intercepts
+   before the instruction starts (the reading KVM's `svm.c` relies on: it
+   validates CR0 itself), so a real K8 *will* deliver those exits to us.  The
+   guest-visible result is the same either way - which is why the KAT, not the
+   run, is the evidence for those rows.
+3. **Bochs forces `CR0.PE` on when it reloads the host state** (`cr0 |= PE` on
+   `#VMEXIT`); silicon loads the HSAVE page exactly.  Harmless here (the host
+   always runs PE=1), but a VMM that launched from real mode would see the
+   difference.
+4. **The CR exit carries no value and no register without decode assists**
+   (`EXITINFO1 = 0` on this model).  Bochs *does* pass `src`/`dst` when
+   `SVM_DECODE_ASSIST` is advertised; a K8 never does.  The decoder makes the
+   difference invisible to us, but it is the reason the CR handler must fetch
+   and parse the ModR/M itself - and a VMM written against a decode-assist part
+   would be wrong on the target.
+
+One harness note, not architectural: the COM2 debug stream interleaves long
+`DEBUG()` lines (a ~200-character line is cut where the next one begins - the
+same artefact appears in the phase-3 log).  The M3b PASS line was split in two
+so the evidence reads cleanly; the per-CPU lines were always short enough.
+
+### 13.6 M3: the checkpoint, and exactly what it lacks
+
+**M3 is not reached in this round, and it is not close.**  "Boot the CI launcher
+and reach a marker" means: the OVMF launcher boots a *payload under the VMM*,
+with the VMM installed at `ExitBootServices` - the OS/kernel-level marker, not
+the driver's own serial output.  The driver already runs inside
+`OVMF-ci-launcher.fd` for every test in this document; that is the *host*, not
+the guest.
+
+The gap is not the CR policy (done) or the emulator (done since M2) but the
+whole OS-facing surface:
+
+* **`VMLOAD`/`VMSAVE`** - `VMRUN` does **not** load FS/GS bases,
+  `KernelGSBase`, `STAR`/`LSTAR`/`CSTAR`/`FMASK`, `SYSENTER_*` or `PAT`; those
+  are the `VMLOAD` fields.  Without them a 64-bit OS enters with the host's
+  `SYSCALL` MSRs and its own `FS` base lost.
+* **MSRPM and IOPM** - an OS writes MSRs (`EFER`, `PAT`, `MTRR`, `APIC`,
+  `SYSENTER`) at boot and writes I/O ports (the serial port the marker itself
+  uses, PCI config, the ACPI PM port).  Our VMCB intercepts neither (the
+  bitmaps exist and are zeroed, and the intercept bits are clear), so those
+  instructions execute natively - wrong values for an OS that expects a
+  virtualized machine, and the serial marker would never appear because the
+  guest would own the real UART.
+* **CPUID overlay** - `Cpuid.c`'s overlay (the product's whole reason to exist
+  on Intel) has a VMCS state-fetch prologue, not a VMCB one.
+* **The deferred launch itself** - install at `ExitBootServices`, with the
+  relocation *and* the host identity map of §13.3.
+* **AP park + SIPI and the MADT** - the OS brings up the other CPUs; SVM has no
+  SIPI intercept, so the AP protocol must be redesigned (INIT intercept +
+  host-side launch) and the MADT must describe the vCPUs.
+
+The checkpoint this round does reach is the one that matters for a real OS: a
+guest with its own page tables, its own `CR3` and its own `CR0.PG`, whose CR
+writes are intercepted, whose read-backs are its own, and whose memory access
+resolves through its tables - with both halves of the mechanism shown to be
+load-bearing by controls.  The remaining work is enumerated, ordered and
+estimated in §13.7.
+
+### 13.7 The remaining parity list, in order
+
+Effort is engineer-days for the work as scoped, including its evidence; the
+order is dependency order, not priority order.  "(M3 gate)" marks the items an
+OS boot needs before a marker can be reached.
+
+| # | item | effort | depends on | notes |
+|---|---|---|---|---|
+| 1 | `VMLOAD`/`VMSAVE` + `STGI`/`CLGI` | 2-3 | - | wrappers already assembled; the work is the *sequencing*: host state saved once per root entry (the VMCB fields are guest state, so the host's FS/GS/KernelGS/PAT/STAR must survive in a trampoline-owned VMCB page), `VMSAVE` on entry / `VMLOAD` on exit, and `CLGI`/`STGI` around root windows that must not take an interrupt.  A register-canary KAT is part of it.  (M3 gate) |
+| 2 | MSRPM + IOPM policy and handlers | 4-6 | 1 | 2 bits/MSR over three ranges and 1 bit/port; the encoders are not the VT-x bitmaps.  The handlers are the `Msr.c`/`VmxExit.c` ports: EFER, APIC, PAT/MTRR, SYSENTER, and the FADT `PM1a_CNT` S3 trap.  (M3 gate) |
+| 3 | CPUID overlay reuse | 2-3 | - | `Cpuid.c`'s 1 VMCS read becomes a VMCB read; the CPUID intercept becomes a dispatch entry using the phase-3 decoder for the length (M1's `+2` is already retired).  (M3 gate) |
+| 4 | Deferred launch at `ExitBootServices` | 6-9 | 1,2,3,5,6 | the largest item: relocation + copy-sync manifest + publication, the **host identity map** (§13.3), the EBS notification hook, and the launch/teardown state machine.  (M3 gate) |
+| 5 | AP park + SIPI | 5-8 | 1 | SVM has no `WAIT_FOR_SIPI` and no SIPI intercept: the APs must be parked in a VMCB and released by an INIT intercept plus a host-side `VMRUN`, then handed to the OS.  A redesign, not a port of `Sipi.c`.  (M3 gate) |
+| 6 | MADT | 2-3 | 5 | the vCPU list/APIC IDs the OS uses to start the APs (`MadtX2Apic.c` reuse).  (M3 gate) |
+| 7 | S3 re-arm | 4-6 | 4 | an SVM wake stub (restore `EFER.SVME`, rebuild HSAVE/VMCB) replacing the VMXON/VMPTRLD/VMLAUNCH byte stream. |
+| 8 | Guest self-test | 2-3 | 2,3 | the product's KAT as a guest-visible self-test, so an OS boot has a canary that does not depend on the VMM's own serial log. |
+| 9 | KAT parity | 3-4 | 1,2 | the VMX-path boot KATs that are pure policy: the CR policy table exists now (35 cases); add the mask/entry-state KAT, the GPR/XMM register-file canary (§11.6 item 7), and the AP-park KAT. |
+| 10 | A gating CI arm `boot-svm-k8` | 2-3 | 4 | a `rig.yml` job: build the SVM launch rig, run Bochs `turion64_tyler` with 2 CPUs, assert the M1/M2/M3a/M3b/EVENTINJ markers and the CR policy PASS, fail on any `FAIL`/`REFUSAL`.  The rig recipe exists (§hw/svm/README.md); this makes it a gate instead of a manual run. |
+| 11 | Flip `SSE42HV_SVM_BACKEND=1` | 1-2 | all | `ShouldRunHereAmd` returns TRUE, the backend installs its exit path, the refusal goes away, and the ISA guard needs a per-vendor arm (a shipped AMD image *will* contain SVM instructions, which is the point). |
+| 12 | Hardware: first silicon K8 rev F | 5-10 (unknown) | 11 | the phase-2 caveat becomes live: silicon loads the host from the HSAVE **page**, so the driver's HSAVE discipline stops being merely observable (§11.7); the VMCB is validated more strictly; `TLB_CONTROL` matters (§13.5 item 1); there is no decode assist, so every length is software's. |
+
+Total: **~40-58 engineer-days**, consistent with §8's 32-49 for "parity" plus
+the CI/evidence items that estimate did not include.  The honest shape of the
+list is that the CR policy was the *small* half of the remaining work: items
+1-3 are mechanical ports, items 4-6 are the OS boot path, and item 5 is the one
+with real design risk.
+
+---
+
 ## Appendix A: evidence collected in this round
 
 Phase 1 (the scaffold) rows first, then the phase-2 rows, then the phase-3
@@ -1199,6 +1564,18 @@ rows; every number is from a run of the image named beside it.
 | **SVM instructions in the phase-3 prod image** | **0** in 80,131 disassembled lines; the launch image contains exactly **7** (`vmrun`/`vmload`/`vmsave`/`vmmcall`/`stgi`/`clgi` wrappers plus the trampoline's `vmrun`) - the same positive/negative pair as phase 2 |
 | VT-x regression (phase 3) | **not re-run locally.**  The shared-code diff is the additive seam: 64 added lines in `Emulator.c` and 45 in `Emulator.h`, no existing line changed, no Intel path or VMX assembly touched.  With no provider registered the Intel backend's paging-state code is the same code it always ran.  The prod build and the ISA guard are green; `rig.yml` remains the authoritative gate |
 | Phase-3 log | `docs/logs/svm-k8-m3a-com2.txt` (COM2 of the run above) |
+| **Prod build (phase 4, shipping profile)** | `out/svm-p4-prod/Sse42HvDxe_prod.efi`, **628,320 bytes**, SHA256 `F75D757AFDC9F2AEF921EB18B4FB21E535B0EAD0B08535353B122C70AE163D76`, 0 warnings, 89.4 s, built at the phase-4 tip with no `-SvmLaunch`.  **The same size as phase 3's prod image**: every phase-4 addition is inside `#if SSE42HV_SVM_LAUNCH`, so the shipped binary carries no CR policy, no M3b guest and no new instruction |
+| **Launch build (phase 4)** | `out/svm-p4/Sse42HvDxe_prod.efi`, **664,480 bytes**, SHA256 `79DEE3CB4692EEFF76B949C1E7A6B9F06840F3C013AA6C49DFE9A7FE254CA4A3`, 0 warnings, 79.5 s (`-SvmLaunch`): +9,408 bytes over phase 3's 655,072 for the CR policy, its 35-case KAT, the CR handlers and the M3b guest |
+| **OVMF arm (phase 4)** | `out/svm-p4-rig/OVMF-ci-launcher.fd`, 4,194,304 bytes, SHA256 `2C38EF9DFC13AF221DC88999C2033BDC233714E1010EDA31FA3101B65B6CB714` - the firmware the evidence run below used.  One source-level fix landed after it (the M3b record now carries the VMCB physical address, so the captured line prints `vmcb=0x0`; the VMCB is the same `0x3F94C000` the M2/M3a lines on that CPU report).  The fix is compiled out of a shipped build |
+| **ISA guard (prod, phase 4)** | 79,761 instructions, **0 disallowed**, 13 allowed guest probe(s): "every instruction is inside the Wolfdale baseline" |
+| **SVM instructions in the phase-4 prod image** | **0** in 80,131 disassembled lines; the launch image contains exactly **7** in 86,340 (`vmrun`/`vmload`/`vmsave`/`vmmcall`/`stgi`/`clgi` wrappers plus the trampoline's `vmrun`) - the same positive/negative pair as phases 2 and 3 |
+| **CR policy KAT** | `SVM CR policy: PASS - 35/35 cases`.  The **first** boot run of the same table failed **2/35** and named the rows: two vectors cleared `PE` on a value that still had `PG=1`, so the classifier correctly answered `PagedRealMode`/`LeavePaging` instead of `ClearPe`/`RejectLongModePe`.  The vectors were wrong, the classifier was right; the fix is a test-data fix and the failure is kept in this record because it is the evidence the table is pinned |
+| **M3b (the guest that pages)** | `SVM M3b: CPU0 (PASS) vmcb=0x0 hostCr3=0x3FC01000 guestCr3=0x3F956000 V=0x3F959000->Y=0x3F954000 exits=10 (ud=1 hlt=1 cr=5+3 other=0)`, then `intercepts cr0w=1 cr3w=1 cr4w=1 cr3-while-armed=1 pg@0x3F95302A gp=0 entry(cr0=0x11 cr3=0x0) back(cr0=0x80000011 cr3=0x3F956000 cr4=0x20) popcnt=13 verdict=1`.  Three write intercepts and five read intercepts fired; the guest read back exactly what it wrote; its POPCNT operand resolved through its own tables (13, not the decoy's 32); the commit happened at its `mov cr0` and the earlier `mov cr3` did not leave the illusion |
+| **M3b control A (write intercepts cleared)** | `A(crw=0 cr0=0x11 cr3=0x0 verdict=0)`: the writes execute natively and the read shadow is never updated, so the guest reads back the **launch** values it did not write - the write intercept is load-bearing |
+| **M3b control B (read intercepts cleared, VMCB seeded with the host CR3)** | `B(cr3Entry=0x3FC01000 leakedHostCr3=1)`: the guest's first `mov eax, cr3` returns the **host's** page-table base.  The identical VMCB with the read intercept on returns the guest's own `0x0`, so the read intercept is what keeps the host's paging invisible |
+| **M2/M3a/EVENTINJ/decoder regression (phase 4)** | all PASS on the same image and run: `M2: PASS on 2 CPU(s)`, `M3a: PASS on 1 CPU(s)` (X through the guest CR3, control reads the decoy), `EVENTINJ: PASS on 1 CPU(s)` (`0x5EED1234`/`0xC0DE5678`), `decode: PASS - 100/100` |
+| New Bochs-vs-silicon divergences (phase 4) | four, §13.5: `TLB_CONTROL` unimplemented (the flush is set and unproven until hardware), the CR0 `#GP` checks run before the intercept (our `#GP` rows are KAT-only evidence), the host `CR0.PE` is forced on `#VMEXIT`, and CR exits carry no value/register without decode assists |
+| Phase-4 log | `docs/logs/svm-k8-m3b-com2.txt` (COM2 of the run above) |
 
 ## Appendix B: references
 
