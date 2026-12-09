@@ -78,7 +78,7 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-35 files changed, 3425 insertions(+), 11 deletions(-)
+35 files changed, 3949 insertions(+), 11 deletions(-)
 ```
 
 That is 32 existing files plus 3 new ones.  The first five patches account for
@@ -120,7 +120,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all fourteen patches is the 3425/11 above.
+ for all fourteen patches is the 3949/11 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -928,7 +928,7 @@ harness addition and recorded here so the choice is visible.
 **Verified.**  The series applies to a clean baseline
 `8012eb41ac32fbab381307a0f2debe75a59902d9` with
 `git -c core.autocrlf=false apply -p1` and produces **35 files changed,
-3425 insertions(+), 11 deletions(-)** (32 modified + 3 added).  A local MSVC
+3949 insertions(+), 11 deletions(-)** (32 modified + 3 added).  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -1092,7 +1092,7 @@ differ from the tree that was built. Always pass
 All fourteen patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 35 files (32 modified + 3 added) and the same 3425/11 as
+result is the same 35 files (32 modified + 3 added) and the same 3949/11 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
 the same thirty-one modified files result on both platforms. (A *zip

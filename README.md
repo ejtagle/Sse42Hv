@@ -819,7 +819,7 @@ hardware**, and the right-hand column is empty for every row:
 |---|---|---|
 | Intel VT-x boot: driver entry, KAT, deferred VMLAUNCH, guest CPUID | **yes** - Bochs/OVMF and Bochs/SeaBIOS, Penryn and Merom models | **no** |
 | Instruction emulation: SSE4.1/SSE4.2/POPCNT/XSAVE and their KATs | **yes** - 174 passed / 0 failed, floor 170; guest self-test 15/0 in VMX non-root | **no** |
-| Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs and CI runs (the CI Linux arms are EXPERIMENTAL; see below) | **no** |
+| Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs; the CI 2-CPU arm first reached `/init` in run 48081617616 and is now gating but red at the framebuffer assertion (see below) | **no** |
 | GPT/ESP installer: install, verify, repair, uninstall, FAT16 refusal | **yes** - Bochs/SeaBIOS, ATA and OHCI USB | **no** |
 | VT-enable flow: offer, one-bit write, cold reset, both reports | **yes** - Bochs with the ICH7 SPI, FEATURE_CONTROL and NVRAM models (run 48290850820) | **no** - no CMOS write, no `rdmsr` |
 | BIOS analyser: derived bit on real ROM images | **yes** - 1228/1287 Intel images, 33/34 AMD ROMs | **no** - the bit has never been compared with a live menu |
@@ -872,10 +872,12 @@ tarball plus `hw/ci/guest/x86_64_ci.config`, with a libc-free initramfs built
 from `hw/ci/guest/init.c`.  The **first green** 2-CPU run was
 **48081617616** (commit `fd871d9`, 2026-12-08): the real kernel booted under
 VMX to `/init`, brought both vCPUs up and the guest printed `GUEST: DONE`.
-Since the framebuffer-capture assertion was added the CI arm is **red and
-EXPERIMENTAL** again (run **48290850820**, job `148278155824`, step 11: the
-capture is a flat frame on the boot-menu chain), so it is **not** part of the
-required gate.  The 2026-12-08 captures are
+Since the framebuffer-capture assertion was added the arm is **red** at step 11
+(the capture is a flat frame) and it is **gating**: `continue-on-error` was
+removed after run 48081617616, so a regression here is a red `rig` gate.  At
+this commit it is the **only** remaining blocker of the release gate (run
+**48311132498**, job `148332809471`; the release gate run **48316322826**
+refused because `rig` was red).  The 2026-12-08 captures are
 [`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com1.txt)
 and
 [`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com2.txt).

@@ -90,7 +90,7 @@ a pinned upstream commit
 (`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
 the repository alone
 ([`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md)).
-**32 existing files change and 3 are added (35 files, 3425 insertions, 11
+**32 existing files change and 3 are added (35 files, 3949 insertions, 11
 deletions)**; the series is platform-neutral (the Win32/POSIX choice is made by
 the preprocessor inside the patched source).
 

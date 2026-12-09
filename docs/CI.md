@@ -54,10 +54,27 @@ This batch fixes both causes in the harness, not in the arm:
   (`tools/wiki_publish.py --push`), so the live wiki is the byte-exact render of
   `docs/wiki/` again.
 
-The run IDs for this batch are in the workflow history; a `release` run is green
-only when `verify`, `build` and `rig` are green for the same commit, and it
-publishes only after its own Bochs probe passes.  Nothing in this section changes
-the rule that a green check is emulated evidence, never a board result.
+The measured result at commit **`071d015`** (the first batch carrying patch 0014
+and the republished wiki) is:
+
+| gate | run | result |
+|---|---|---|
+| `verify` | **48311132535** | **green** - the 14-patch series applies, the wiki check passes, all analyser/extractor/fixture jobs pass |
+| `build` | **48311132297** | **green** - five profiles and the DUET volume |
+| `rig` | **48311132498** | **red**, and **not** on the swap arms: `bootmenu-gpt` step 8 (deep rescan) is green; the only failure is the gating `boot-linux-2cpu` arm, step 11 "Convert the framebuffer capture, and assert it is not a flat frame" (job `148332809471`) |
+| `release` | **48316322826** | refused at the gate: `rig` was red for the same commit; nothing published |
+
+The `usbswap` failure is therefore fixed and measured (the deep-rescan step ran
+2 min 21 s and passed), and the wiki gate is fixed.  The **release gate remains
+blocked by the `boot-linux-2cpu` framebuffer capture**, which is a separate,
+pre-existing failure: the arm first passed in run 48081617616 and was made
+gating by removing `continue-on-error`; it is red again on the flat-frame
+assertion.  A `release` run can only go green after that arm does, or after a
+deliberate decision to make it non-gating again - this batch does neither, and
+says so rather than hiding it.
+
+Nothing in this section changes the rule that a green check is emulated
+evidence, never a board result.
 
 ## Current status (2026-12-08)
 
@@ -393,7 +410,7 @@ remains the COM1/COM2 text.
    files; the fourteen patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
-   result must touch exactly thirty-two existing files and add three, as `hw/bochs/README.md` section 2 documents (thirty-five files, 3425/11).
+   result must touch exactly thirty-two existing files and add three, as `hw/bochs/README.md` section 2 documents (thirty-five files, 3949/11).
 2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the seven patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,

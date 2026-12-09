@@ -29,7 +29,8 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 | `rig.yml` `bootmenu-vtx` | per push, **required** | the `[V]` flow in Bochs: offer, one-bit + checksum write, read-back, cold reset, both report branches and every refusal/restore arm | **no CMOS write and no `rdmsr` on a board** |
 | `verify.yml` `bios-vtx-analyser` | every push + PR | the analyser fixture matrix (885 checks), every refusal, the C-vs-Python LH5 differential (123 parts) and the read-ladder mock | the real ROMs (not committed) and silicon |
 | `verify.yml` `vtx-enable-flow` | every push + PR | the pure decision/plan/text host test over a synthetic AMI image and a CMOS array | the adapter path on a real firmware |
-| `rig.yml` Linux arms | per push, **EXPERIMENTAL** | the 2-CPU, x2APIC and 2-vCPU S3 Linux boot arms | they are **not green** and are not part of the required gate; the 2-CPU arm first reached `/init` in run 48081617616 and is red again on the framebuffer-capture assertion (run 48290850820) |
+| `rig.yml` `boot-linux-2cpu` | per push, **gating** (the name does not say EXPERIMENTAL) | the real 6.10.14 kernel boots under VMX, brings 2 CPUs up, runs `/init`, and paints tty0 into the Bochs VBE framebuffer | currently **red** at step 11 (flat frame, run 48311132498); it is the only blocker of the `rig` gate and therefore of `release` |
+| `rig.yml` x2APIC/S3 arms | per push, **EXPERIMENTAL** | the x2APIC and 2-vCPU S3 Linux boot arms | `continue-on-error`; they are not part of the required gate |
 
 Job and step names deliberately say "emulated" and "compiled, not booted", so a
 green check cannot be mistaken for a board result.
@@ -141,13 +142,14 @@ way - that has never been observed.  See [Limitations](Limitations).
   row in
   [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)
   stays exactly as it is; CI adds emulated evidence only.
-* **A booted OS in the required gate.**  `verify`, `build` and `rig` have no
-  guest OS: the rig's "guest" is a CI-only launcher.  A real OS appears only in
-  the experimental Linux arms and in the manual/nightly `winpe` arm.
-* **The experimental arms.**  The Linux 2-CPU, x2APIC and S3 boot arms, and the
-  boot-matrix cells, are `continue-on-error` and currently red or unproven; the
-  required gate is green on the launcher arm while they are red.  A green
-  `bootmenu-linux` cell would prove the *chain and ordering*, not a kernel boot.
+* **A booted OS in the required gate.**  `verify` and `build` have no guest OS.
+  `rig` does include the gating `boot-linux-2cpu` arm, but that arm is currently
+  red at the framebuffer assertion; a real OS also appears in the experimental
+  arms and in the manual/nightly `winpe` arm.
+* **The Linux arms.**  `boot-linux-2cpu` is **gating** and currently red on the
+  flat-frame assertion; the x2APIC and S3 arms and the boot-matrix cells are
+  `continue-on-error` and also red or unproven.  A green `bootmenu-linux` cell
+  would prove the *chain and ordering*, not a kernel boot.
 * **S3 on silicon**, and S3 in the boot-menu cells: the boot-menu image is a
   one-vCPU configuration, and the project's rule is that an S3 arm must be the
   2-vCPU configuration, so S3 stays the (experimental) OVMF arm's business.

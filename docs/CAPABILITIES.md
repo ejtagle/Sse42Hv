@@ -74,11 +74,18 @@ Unproven on hardware.  **No row is proven on hardware.**
   Source: [`docs/SPI_ROM_BACKENDS.md`](SPI_ROM_BACKENDS.md) §5.
 * **The `usbswap` race:** the deep-rescan arm used to fail with
   `usbswap: ohci port 1: a bulk transfer is in flight` when the debugger stopped
-  the guest during a USB read.  Since Bochs patch 0014 the command queues the
-  request instead of failing, and the arm retries after the guest finishes its
-  scan; the bounded retry and each result are recorded in
-  `RESULT_swap-forward.json` / `RESULT_swap-reverse.json` from the `rig`
-  `bootmenu-gpt` job.  The patch is in `hw/bochs/patches/0014`.
+  the guest during a USB read (reproduced on the rerun of `240d005`, `rig` run
+  `48290850820`).  Since Bochs patch 0014 the command queues the request instead
+  of failing, and the arm retries after the guest finishes its scan; the bounded
+  retry and each result are recorded in `RESULT_swap-forward.json` /
+  `RESULT_swap-reverse.json` from the `rig` `bootmenu-gpt` job.  The patch is in
+  `hw/bochs/patches/0014`.  At commit `071d015` the deep-rescan step is green
+  (`rig` run `48311132498`, step 8).
+* **The release gate at 2026-12-09:** `verify` (run `48311132535`) and `build`
+  (run `48311132297`) are green; `rig` (run `48311132498`) is red only on the
+  **gating** `boot-linux-2cpu` arm's framebuffer assertion (step 11), so the
+  `release` gate (`48316322826`) refused and published nothing.  That is a
+  separate pre-existing failure, not the wiki or the `usbswap` race.
 
 ## 4. What "emulation-proven" does not mean
 
