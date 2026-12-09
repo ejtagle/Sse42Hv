@@ -288,6 +288,14 @@ OpenDuetPkg UoL path.  The patch changes 11 files and adds the header;
 duplicate it.  The default boot path is unchanged: the BIOS keeps the
 controllers and serves INT 13h until someone asks for `[U]`.
 
+**Reachability in this series.**  This is the patch side only: nothing here
+installs `gSse42HvUsbNativePolicyProtocolGuid`, so the five drivers stay
+undispatched and the native USB path is unreachable at boot.  The boot-menu
+`[U]` action that claims the controllers (with its connect-until-stable fix)
+is on `feat/usb-native-harvest` (PR #5), not in this branch; folding it in is a
+follow-up.  The FV/loader proof and the USB-stick arm do not depend on it -
+that stick is served by INT 13h.
+
 ### `0011-duetpkg-ata-scsi-nvme-block-drivers.patch`
 
 Re-adds the native internal-disk stack and adds the dedup rule:
