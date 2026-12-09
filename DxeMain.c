@@ -956,17 +956,19 @@ ShouldRunHereAmd (
 
           DEBUG ((DEBUG_INFO,
                   "[Sse42Hv] SVM M3b: PASS on %lu CPU(s) - the guest's "
-                  "`mov cr4`/`mov cr3`/`mov cr0` were intercepted (%u/%u/%u), "
-                  "it read back cr0=0x%Lx cr3=0x%Lx cr4=0x%Lx == what it "
-                  "wrote, its POPCNT operand resolved through its own tables "
-                  "(%u) and no CR it could see ever held the host's CR3 "
-                  "(0x%Lx); control A read back cr3=0x%Lx verdict=%u and "
-                  "control B read the host CR3 (leak=%u), so both halves of "
-                  "the mechanism are load-bearing\n",
+                  "`mov cr4`/`mov cr3`/`mov cr0` were intercepted (%u/%u/%u) "
+                  "and it read back exactly what it wrote "
+                  "(cr0=0x%Lx cr3=0x%Lx cr4=0x%Lx)\n",
                   (UINT64)Present3b,
                   M3b[0].Cr0WriteExits, M3b[0].Cr3WriteExits,
                   M3b[0].Cr4WriteExits,
-                  M3b[0].Cr0Back, M3b[0].Cr3Back, M3b[0].Cr4Back,
+                  M3b[0].Cr0Back, M3b[0].Cr3Back, M3b[0].Cr4Back));
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SVM M3b: PASS - its POPCNT operand resolved "
+                  "through its own tables (%u), no CR it could see ever held "
+                  "the host's CR3 (0x%Lx), control A read back cr3=0x%Lx "
+                  "verdict=%u and control B read the host CR3 (leak=%u), so "
+                  "both halves of the mechanism are load-bearing\n",
                   (UINT32)M3b[0].GuestPopcnt, M3b[0].HostCr3,
                   M3b[0].ControlACr3Back, (UINT32)M3b[0].ControlAVerdict,
                   M3b[0].ControlBLeakedHostCr3 ? 1 : 0));
@@ -985,10 +987,9 @@ ShouldRunHereAmd (
           SvmRunCrPolicySelfTest (&Crp);
           if ((Crp.Failed == 0) && Crp.Ran) {
             DEBUG ((DEBUG_INFO,
-                    "[Sse42Hv] SVM CR policy: PASS - %u/%u cases; no "
-                    "host-owned CR0/CR4 bits on SVM (the HSAVE page owns the "
-                    "host's paging), PG is not in FIXED0, and every refused "
-                    "transition is refused by name\n",
+                    "[Sse42Hv] SVM CR policy: PASS - %u/%u cases; no host-owned "
+                    "CR0/CR4 bits on SVM, PG is not in FIXED0, every refused "
+                    "transition is named\n",
                     Crp.Passed, Crp.Cases));
           } else {
             DEBUG ((DEBUG_ERROR,

@@ -1585,13 +1585,16 @@ SvmRunCrPolicySelfTest (
                SvmCr0RejectReserved);                 // NW without CD
   SVM_CR_CASE (SvmCr0Action (BIT31, Cr0Unpaged, Cr4Pae, Cr3Base, EferNone),
                SvmCr0PagedRealMode);                  // PG with PE=0
-  SVM_CR_CASE (SvmCr0Action (Cr0Paged & ~(UINT64)BIT0, Cr0Paged, Cr4Pae, Cr3Base, EferLme),
-               SvmCr0RejectLongModePe);               // PE=0 while LME=1
-
   //
-  // --- CR0: PE edges -------------------------------------------------------
+  // The two vectors below must ask for PE=0 *and* PG=0: a value with PG=1 is
+  // the PagedRealMode row above, and a value with PE=1 is a normal update.
+  // (The first version of this KAT passed Cr0Paged with PE cleared, which is
+  // still PG=1 - the boot KAT failed 2 of 35 and named exactly that, which is
+  // the whole reason the table is pinned.)
   //
-  SVM_CR_CASE (SvmCr0Action (Cr0Unpaged, Cr0Paged, Cr4Pae, Cr3Base, EferNone),
+  SVM_CR_CASE (SvmCr0Action (BIT4, Cr0Paged, Cr4Pae, Cr3Base, EferLme),
+               SvmCr0RejectLongModePe);               // PE=0, PG=0, LME=1
+  SVM_CR_CASE (SvmCr0Action (BIT4, Cr0Paged, Cr4Pae, Cr3Base, EferNone),
                SvmCr0ClearPe);                        // paged -> real mode
   SVM_CR_CASE (SvmCr0Action (BIT4, 0, 0, Cr3Base, EferNone),
                SvmCr0ClearPe);                        // already real mode, PE stays 0
@@ -3665,6 +3668,8 @@ SvmRunPagingGuestTest (
   //
   SvmM3aBuildPageTables (Vcpu);
 
+  Result->VmcbPhysical   = Vcpu->Published.VmcbPhysical;
+  Result->HsavedPhysical = Vcpu->Published.HsavedPhysical;
   Result->HostCr3      = AsmReadCr3 ();
   Result->LaunchCr3    = 0;
   Result->GuestT2      = T2;
