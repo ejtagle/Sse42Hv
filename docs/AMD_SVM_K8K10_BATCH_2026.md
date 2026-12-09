@@ -1,0 +1,583 @@
+# AMD SVM on a K8/K10 batch: 33 packages, 34 ROMs, and two parser gaps
+
+**Status:** run on branch **`bios/amd-v-enable`** at `2988469` (feature commit
+`4f62ecc`), analyser result version 4, 2026-12-09.  Every input was copied to
+`tmp/amd_batch/inputs/` and read only; every extracted ROM was hashed before and
+after its analysis.  No ROM, archive or decoded image is committed: this file
+carries sizes and SHA-256 only.
+
+**Labels:** **[proved]** — the committed analyser's output on the named, hashed
+image.  **[derived]** — a field the analyser prints.  **[inferred]** — the best
+reading of bytes not yet run through the analyser.  **[proposal]** — a gap and
+the change that would close it; not applied here.
+
+---
+
+## 0. Answers first
+
+| question | answer |
+|---|---|
+| How many inputs? | **33**, not 35: the brief lists 9 ALiveNF6G and 11 MA78GM revisions, but `C:\Users\ejtagle\Downloads` holds **8** and **10**.  No file matching the missing names exists (case-insensitive scan of the whole directory). |
+| How many ROMs? | **34**: the P965 package carries a Biostar `ORIG`/`771` pair, so one zip yields two ROMs.  All 34 extracted; 0 extraction failures. |
+| Which extraction shapes? | 15 ASRock AMI ROMs (8 bare inside the zip, 7 inside an AMI UCP `@UAF` container in a DOS self-extractor), **17 Gigabyte PE + appended 7z**, 2 Biostar Award ROMs in a zip.  The documented `$_BIN_FILE_$` Award/Phoenix shape is **absent from all 17 Gigabyte files**; a different shape was handled explicitly (§2). |
+| Verdicts | **9 answers** (7 x ASRock 880GM-LE, 2 x Biostar P965) and **25 refusals** (8 x ALiveNF6G-DVI, 17 x Gigabyte). |
+| The one AMD answer | 880GM-LE, all 7 revisions: **standard CMOS `0x4D`, bit 1, mask `0x0002`**, `VM_CR = 0x18` on the disabled path and `0x08` on the enabled path, checksum **covered** by the AMI `0x3E/0x3F` loop.  Identical gate and writer bytes on all seven. |
+| Revision consistency | 880GM-LE: **complete agreement** (§4.1).  Gigabyte: **operand drift on every revision and a gate-shape change** (§4.2-4.3); ALive: the CPUID test and the item title appear at 1.60 (§4.4). |
+| Refusals that look like our gap | **Two**, both named with bytes and proposals: the ALive `NO_GATE` identity gate (§5.1) and the Award scanner's raw-only VM_CR search plus the Intel-spelled item title (§5.2). |
+| Intel control | **No regression.** 1287 images / 1288 cores / 1229 answers before and after; **0** summary-field and **0** common-value differences; the 13 new AMD fields are the only additions (§6). |
+
+---
+
+## 1. Inputs, and what they actually are
+
+| board | inputs | archive | what is inside |
+|---|---:|---|---|
+| ASRock 880GM-LE | 7 | `.zip` | one DOS `.EXE` each; ROM in an AMI UCP `@UAF`/`@ROM` module |
+| ASRock ALiveNF6G-DVI | 8 | `.zip` | a bare 512 KiB AMI ROM (`ALiveN6...`) plus `ASRflash.exe` |
+| Gigabyte GA-MA790XT-UD4P | 7 | `.exe` | Win32 PE with a 7z archive appended at the end of `.rsrc` |
+| Gigabyte GA-MA78GM-S2H | 10 | `.exe` | same PE + 7z shape |
+| Biostar P965 775 Ver. 5.x | 1 | `.zip` | `ORIG/` and `771/` copies of a 512 KiB Award ROM |
+| **total** | **33** | | **34 ROMs** |
+
+All 33 inputs were copied byte-for-byte to `tmp/amd_batch/inputs/`; SHA-256 of
+the copy and of the file in `Downloads` were compared before and after the run
+and every pair is equal (`extract_report.json.input_recheck`).  No input was
+written by any tool.
+
+**Files that are not quite what the brief says**
+
+* the counts, above: 33, not 35.  The brief's ALive list names 9 revisions but
+  supplies 8; the MA78GM list names 11 but supplies 10;
+* `P965_775_Ver._5.x (1).zip` is a **Biostar** board (`P965 775 Ver. 5.x`), and
+  both of its ROMs are already entries in the 1287-image Intel corpus
+  (`biostar/P965_775_Ver._5.x/...`).  It is a legitimate Intel control, but not
+  an independent one;
+* in the 880GM-LE set, **1.50 is a different wrapper** (plain MZ, not PMW1) and
+  its UCP identifies flash-utility version 3 rather than 2.  Its ROM still says
+  `880GM-LE BIOS P1.50`, so it is the claimed revision (§2.1);
+* the ALive file for 1.40 is named `ALiveN61.40` and the 880GM EXE is
+  `88GMLE10.EXE` for 1.00 but `880GMLE1.60.EXE` for 1.60 — file names are not
+  the revision authority; the in-ROM BIOS ID is (§2.2).
+
+### 1.1 Identity check inside each ROM
+
+The AMI ROMs carry their board and revision in the decoded SLAB:
+
+```
+880GM-LE 1.00   "880GM-LE BIOS P1.00"        ...
+880GM-LE 1.70   "880GM-LE BIOS P1.70"
+ALiveNF6G 1.40  "ALiveNF6G-DVI BIOS P1.40"
+ALiveNF6G 2.20  "ALiveNF6G-DVI BIOS P2.20"
+```
+
+The Gigabyte ROMs carry their 7z member name (`M79XTUD4.F4`, `MA78GS2H.F12b`)
+and the Biostar ROMs carry `P965A917`; all match the input they came from.
+
+---
+
+## 2. Extraction
+
+### 2.1 ASRock 880GM-LE: zip -> DOS EXE -> AMI UCP -> EFI decompression
+
+The zip holds one DOS flash EXE.  Six of seven are **PMW1** (PMODE/W 1.33,
+`e_lfanew` -> `PMW1`, two objects); **1.50 is a plain MZ DOS self-extractor**
+(no PE/PMW1 image at `e_lfanew`).  The wrapper does not matter, because the ROM
+is in the same container in both:
+
+```
+last @UAF module, ending exactly at EOF
+  module header: tag[4], size u32, checksum u16, unk, unk, reserved[4]
+  sub-modules: @UII (utility info), @CMD, @ROM
+  @ROM: CompressSize/OriginalSize, then an EFI 1.1 compressed section
+        8-byte {compressed size, original size} header + stream
+```
+
+`TianoCompress -d <section> -o <rom> --uefi` (EDK2 BaseTools, the same tool
+BIOSUtilities' `AMI_UCP_Extract` uses) inflates the 1 MiB image.  In every one
+of these packages the declared compressed size runs **6 bytes past** the module
+end; the documented tolerant zero-pad was applied (the exact tolerance
+BIOSUtilities implements).  Result:
+
+```
+880GM-LE 1.00: @ROM comp 721,774  orig 1,048,576 -> 1,048,576 bytes
+               reset vector EA AA FF 00 F0, AMIBIOSC x2
+```
+
+All seven produced 1 MiB images with an `AMIBIOSC` ABC header, the AMI95 part
+chain (14 parts) and the expected `880GM-LE BIOS P1.xx` string.  The 7z/zip CRCs
+were checked with `zipfile.testzip()`: no archive failed.
+
+### 2.2 ASRock ALiveNF6G-DVI: bare ROM in the zip
+
+Each zip carries a 512 KiB image (e.g. `ALiveN61.40`) plus `ASRflash.exe`; the
+image is copied and structurally checked (`AMIBIOSC`, 14 parts, reset vector,
+`ALiveNF6G-DVI BIOS P1.xx`).
+
+### 2.3 Gigabyte: PE + appended 7z (not the `$_BIN_FILE_$` shape)
+
+The established Award/Phoenix method was tried first on all 17 files:
+`award_se.py` found **no `$_BIN_FILE_$` candidate with a valid zlib header** in
+any of them.  The actual shape is:
+
+```
+Win32 PE, sections end at 0x20400 or 0x22400
+7z signature 37 7A BC AF 27 1C at that offset, archive runs to EOF
+entries: autoexec.bat (20-21 B), <board>.<rev> (1,048,576 B), FLASHSPI.EXE
+```
+
+`py7zr` extracted each archive; the 1 MiB ROM has the Award reset vector
+`EA 5B E0 00 F0`, `*MRB*` at EOF-11, `Award`/`Phoenix` banners and 25 `-lh5-`
+members.  This is a **different self-extractor shape**, handled explicitly;
+nothing about the `$_BIN_FILE_$` layout was assumed.
+
+### 2.4 Biostar P965: the ORIG/771 pair
+
+Both files are 512 KiB Award ROMs; `ORIG` and `771` differ (different SHA-256),
+and both are already in the Intel corpus.  They are run as the Intel reference
+control separately (§6) and appear in the per-board table.
+
+---
+
+## 3. Per-board results (analyser v4, no F-segment)
+
+| board | rev | core | verdict | CMOS byte/bit (mask) | `VM_CR` expected / other | checksum |
+|---|---|---|---|---|---|---|
+| 880GM-LE | 1.00 | AMI95 | **ANSWER** | standard 0x4D/1 (0x0002) | 0x18 / 0x08 | AMI 0x3E/0x3F, covered 0x37-0xDA |
+| 880GM-LE | 1.10 | AMI95 | **ANSWER** | standard 0x4D/1 (0x0002) | 0x18 / 0x08 | AMI 0x3E/0x3F, covered 0x37-0xDA |
+| 880GM-LE | 1.20 | AMI95 | **ANSWER** | standard 0x4D/1 (0x0002) | 0x18 / 0x08 | AMI 0x3E/0x3F, covered 0x37-0xDF |
+| 880GM-LE | 1.40 | AMI95 | **ANSWER** | standard 0x4D/1 (0x0002) | 0x18 / 0x08 | AMI 0x3E/0x3F, covered 0x37-0xDF |
+| 880GM-LE | 1.50 | AMI95 | **ANSWER** | standard 0x4D/1 (0x0002) | 0x18 / 0x08 | AMI 0x3E/0x3F, covered 0x37-0xDF |
+| 880GM-LE | 1.60 | AMI95 | **ANSWER** | standard 0x4D/1 (0x0002) | 0x18 / 0x08 | AMI 0x3E/0x3F, covered 0x37-0xDF |
+| 880GM-LE | 1.70 | AMI95 | **ANSWER** | standard 0x4D/1 (0x0002) | 0x18 / 0x08 | AMI 0x3E/0x3F, covered 0x37-0xDF |
+| ALiveNF6G-DVI | 1.40 | AMI95 | REFUSED `REFUSED_AMI_NO_WRITER` | - | - | - |
+| ALiveNF6G-DVI | 1.60 | AMI95 | REFUSED `REFUSED_AMI_NO_WRITER` | - | - | - |
+| ALiveNF6G-DVI | 1.70 | AMI95 | REFUSED `REFUSED_AMI_NO_WRITER` | - | - | - |
+| ALiveNF6G-DVI | 1.80 | AMI95 | REFUSED `REFUSED_AMI_NO_WRITER` | - | - | - |
+| ALiveNF6G-DVI | 1.90 | AMI95 | REFUSED `REFUSED_AMI_NO_WRITER` | - | - | - |
+| ALiveNF6G-DVI | 2.00 | AMI95 | REFUSED `REFUSED_AMI_NO_WRITER` | - | - | - |
+| ALiveNF6G-DVI | 2.10 | AMI95 | REFUSED `REFUSED_AMI_NO_WRITER` | - | - | - |
+| ALiveNF6G-DVI | 2.20 | AMI95 | REFUSED `REFUSED_AMI_NO_WRITER` | - | - | - |
+| GA-MA790XT-UD4P | F4 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA790XT-UD4P | F4i | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA790XT-UD4P | F5 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA790XT-UD4P | F6 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA790XT-UD4P | F7 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA790XT-UD4P | F8 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA790XT-UD4P | F9b | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F1 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F10 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F11 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F12b | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F2 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F3 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F4 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F5 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F7 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| GA-MA78GM-S2H | F8 | Phoenix-Award 6.00PG | REFUSED `REFUSED_AWARD_NEEDS_FSEG` | - | - | - |
+| P965_775 | ORIG | Phoenix-Award 6.00PG | **ANSWER** | standard 0x44/4 (0x0010) | - | Award CMOS loop, covered 0x44-0x7C |
+| P965_775 | 771 | Phoenix-Award 6.00PG | **ANSWER** | standard 0x44/4 (0x0010) | - | Award CMOS loop, covered 0x44-0x7C |
+
+**Reading the table.**  `ANSWER` is the analyser's own verdict; `REFUSED` names
+the static refusal code.  `VM_CR expected / other` is
+`SvmCrValueExpected / SvmCrValueOther`; the "other" path exists only when the
+writer has two paths.  `checksum` is the located kind and whether the derived
+gate byte is inside its window.  The two P965 rows are Award (Intel) answers,
+not AMD.
+
+The 880GM answer is identical in every derived field to the ASUS
+M3A32-MVP Deluxe answer in `AMD_SVM_ROM_ANALYSIS.md` (§4.1): **standard CMOS
+`0x4D`, bit 1, `0x0002`, `0x18`/`0x08`, covered by `0x3E/0x3F`** — but this
+image's title is `Secure Virtual Machine` (22 characters), not
+`Secure Virtual Machine Mode` (27), and its gate is the inline shape, not
+M3A32's `mov ax` call gate.
+
+---
+
+## 4. Revision consistency, board by board
+
+### 4.1 ASRock 880GM-LE: agreement, byte-identical gate
+
+| rev | gate site | writer site | bank/byte/bit | mask | `VM_CR` | checksum window | map |
+|---|---|---|---|---|---|---|---|
+| 1.00 | 995076 | 995088 | standard 0x4D/1 | 0x0002 | 0x18 | 0x37-0xDA | free (108 claims) |
+| 1.10 | 995076 | 995088 | standard 0x4D/1 | 0x0002 | 0x18 | 0x37-0xDA | free (106 claims) |
+| 1.20 | 995145 | 995157 | standard 0x4D/1 | 0x0002 | 0x18 | 0x37-0xDF | free (106 claims) |
+| 1.40 | 995204 | 995216 | standard 0x4D/1 | 0x0002 | 0x18 | 0x37-0xDF | free (106 claims) |
+| 1.50 | 995972 | 995984 | standard 0x4D/1 | 0x0002 | 0x18 | 0x37-0xDF | free (106 claims) |
+| 1.60 | 995972 | 995984 | standard 0x4D/1 | 0x0002 | 0x18 | 0x37-0xDF | free (106 claims) |
+| 1.70 | 995988 | 996000 | standard 0x4D/1 | 0x0002 | 0x18 | 0x37-0xDF | free (106 claims) |
+
+The gate and writer **bytes are identical on all seven revisions**; only their
+file offsets move (all seven ROMs are 1 MiB; between 1.00/1.10 and 1.20 the
+build shifted the site by 69 bytes, and between 1.40 and 1.50 by 768).  The byte
+sequence is the M3A32 inline shape:
+
+```
+66 b8 01 00 00 80        mov eax,80000001h
+0f a2                    cpuid
+0f ba e1 02              bt  ecx,2          ; SVM capable?
+73 2c                    jae done
+b0 4d                    mov al,4Dh        ; CMOS 0x4D
+e6 70 e4 71              out 70h / in 71h
+0f ba e0 01              bt  ax,1
+73 0e                    jae disable
+... btr eax,4 / bts eax,3 / wrmsr   -> VM_CR = 0x08 (enabled)
+... bts eax,4 / bts eax,3 / wrmsr   -> VM_CR = 0x18 (disabled)
+```
+
+**Two derived-metadata drifts, no answer drift:** the AMI checksum window end
+moves `0xDA -> 0xDF` at 1.20 (`coverage_end 218 -> 223`), and the item-map claim
+count moves 108 -> 106 at 1.10 and stays there.  The bit, mask, bank, `VM_CR`
+values, gate source (`cmos-inline`) and gate value (0) do not move.  That is
+**corroboration**, not a transfer: seven independent revisions derive the same
+bit from the same bytes.
+
+### 4.2 Gigabyte GA-MA790XT-UD4P: the writer is there, the scanner does not look
+
+All seven revisions refuse `REFUSED_AWARD_NEEDS_FSEG`, and the analyser's AMD
+fields are all zero.  That is **not** because the image has no SVM code.  The
+raw 1 MiB image has **0** `mov ecx,0C0010114h` bytes; the decoded `0x5000`
+System BIOS member (`M79XTUD4.BIN`, 131,072 bytes, `-lh5-`) has **2**.  The
+Award AMD scanner only searches the raw image, so it sees nothing.  The member
+offsets and operands below are **[inferred]**: they come from decoding the
+`0x5000` member with the committed Python decoders (`award_parts.py` +
+`lh5.py`), not from the analyser.
+
+| rev | writer sites (member offsets) | gate operand | shape |
+|---|---|---|---|
+| F4 | 2 (`0x44EA`, `0x451E`) | `mov si,0x1246` | clear -> 0x18; set -> 0x08 |
+| F4i | 2 (`0x45BA`, `0x45DF`) | `mov si,0x11C9` | same |
+| F5 | 2 (`0x45EA`, `0x460F`) | `mov si,0x11CD` | same |
+| F6 | 2 (`0x45EA`, `0x460F`) | `mov si,0x11CD` | same |
+| F7 | 2 (`0x45EA`, `0x460F`) | `mov si,0x11E1` | same |
+| F8 | 2 (`0x4571`, `0x4596`) | `mov si,0x1163` | same |
+| F9b | 2 (`0x4571`, `0x4596`) | `mov si,0x1163` | same |
+
+The operand is not stable across revisions: `0x1246 -> 0x11C9 -> 0x11CD ->
+0x11E1 -> 0x1163`.  It is a 16-bit setup operand whose encoding has not been
+decoded here (it is neither a plain `(mask<<8)|index` pair — `0x12/0x46` and
+`0x46/0x12` both have multi-bit masks — nor the AMI token arithmetic).  Whatever
+the encoding, **the value the gate reads changes between releases**, so a bit
+derived from one revision must not be transferred to another.  The same routine
+shape (two `VM_CR` writes, `btr`/`bts` on bits 4 and 3) is present in all seven.
+
+### 4.3 Gigabyte GA-MA78GM-S2H: operand drift and a gate-shape change
+
+*[inferred]* — same decoded-member evidence as §4.2.
+
+| rev | member | writer sites | gate operand | shape |
+|---|---|---|---|---|
+| F1 | `MA78GS2H.BIN` | 2 | `0x155F / 0x155F` | 2: enable 0x08 / disable 0x18 |
+| F2 | `MA78GS2H.BIN` | 2 | `0x157F / 0x157F` | 2: enable 0x08 / disable 0x18 |
+| F3 | `ma78gs2h.BIN` | 1 | `0x163F` | 1: disable 0x18 only; enable path leaves VM_CR alone |
+| F4 | `MA78GS2H.BIN` | 1 | `0x15D8` | 1: disable 0x18 only; enable path leaves VM_CR alone |
+| F5 | `ma78gs2h.BIN` | 1 | `0x15E6` | 1: disable 0x18 only; enable path leaves VM_CR alone |
+| F7 | `MA78GS2H.BIN` | 1 | `0x163D` | 1: disable 0x18 only; enable path leaves VM_CR alone |
+| F8 | `MA78GS2H.BIN` | 2 | `0x145A / 0x145A` | 2: enable 0x08 / disable 0x18 |
+| F10 | `MA78GS2H.BIN` | 2 | `0x12FD / 0x12FD` | 2: enable 0x08 / disable 0x18 |
+| F11 | `MA78GS2H.BIN` | 2 | `0x12FD / 0x12FD` | 2: enable 0x08 / disable 0x18 |
+| F12b | `MA78GS2H.BIN` | 2 | `0x12E9 / 0x12E9` | 2: enable 0x08 / disable 0x18 |
+
+The ten revisions split into two shapes:
+
+* **two writers** (F1, F2, F8, F10, F11, F12b): enable path `btr4 / bts3`
+  (`VM_CR = 0x08`, sets `EFER.SVME`) and disable path `bts4 / bts3`
+  (`VM_CR = 0x18`, clears `EFER.SVME`).  Gate value 0 selects the disable path,
+  the same polarity as M3A32;
+* **one writer only** (F3, F4, F5, F7): the disable path still writes
+  `0x18`, but the enable path **does not touch `VM_CR` at all** — it only
+  clears `EFER.SVME`.  This is not a polarity flip: item-clear still means
+  "set SVMDIS and LOCK".  It is a **gate/handler change inside one board's
+  lifetime**, and it is exactly the kind of change that makes cross-revision
+  transfer unsafe.
+
+The operands also drift: `0x155F -> 0x157F -> 0x163F -> 0x15D8 -> 0x15E6 ->
+0x163D -> 0x145A -> 0x12FD -> 0x12E9`.  F10 and F11 share `0x12FD`; every
+other revision differs.  No CMOS byte/bit can be claimed from the analyser,
+because it never reaches the writer.
+
+### 4.4 ASRock ALiveNF6G-DVI: capability and title appear at 1.60
+
+| rev | AMD title in part 0x21 | CPUID.80000001H:ECX[2] | `VM_CR` writer | verdict |
+|---|---|---|---|---|
+| 1.40 | absent | no | none anywhere | `REFUSED_AMI_NO_WRITER` |
+| 1.60 | `Secure Virtual Machine` | yes @ 469050 | none anywhere | `REFUSED_AMI_NO_WRITER` |
+| 1.70 | `Secure Virtual Machine` | yes @ 469129 | none anywhere | `REFUSED_AMI_NO_WRITER` |
+| 1.80 | `Secure Virtual Machine` | yes @ 469117 | none anywhere | `REFUSED_AMI_NO_WRITER` |
+| 1.90 | `Secure Virtual Machine` | yes @ 469117 | none anywhere | `REFUSED_AMI_NO_WRITER` |
+| 2.00 | `Secure Virtual Machine` | yes @ 469117 | none anywhere | `REFUSED_AMI_NO_WRITER` |
+| 2.10 | `Secure Virtual Machine` | yes @ 469197 | none anywhere | `REFUSED_AMI_NO_WRITER` |
+| 2.20 | `Secure Virtual Machine` | yes @ 469197 | none anywhere | `REFUSED_AMI_NO_WRITER` |
+
+1.40 has no AMD title, no CPUID test and no writer: the item is genuinely
+**absent**.  Every later revision adds the architectural SVM capability test
+(`66 b8 01 00 00 80 0f a2 f7 c1 04 00` in the decoded SLAB, at `+0x31977` in
+2.20) and the title `Secure Virtual Machine` in the decoded Multilanguage part
+(`0x21`, at `+0x301A` in 2.20), and still never writes `VM_CR` anywhere (raw,
+SLAB or any other decoded part: 0 sites).  Under the analyser's own definition
+that is the positive **`NO_GATE`** case, but the run refuses it (§5.1).
+
+### 4.5 Two cores in the batch, but not within one board
+
+The batch contains both cores: **AMI95** (15 ASRock ROMs) and
+**Phoenix-Award 6.00PG** (17 Gigabyte + 2 Biostar).  Unlike the ASUS pair in
+`AMD_SVM_ROM_ANALYSIS.md` (M2A-VM Award vs M3A32 AMI), no single board here
+changes core across its revisions; the 880GM-LE stays AMI95 from 1.00 to 1.70,
+and both Gigabyte boards stay Award.  So the "two cores in one board's life"
+warning does not fire in this batch, but the cross-vendor difference does: the
+same revision series that answers on ASRock AMI refuses on Gigabyte Award,
+because of the scanner gap in §5.2, not because the gate is absent.
+
+---
+
+## 5. Refusals, and the two that look like our gap
+
+| refusal | count | what the image really contains |
+|---|---:|---|
+| `REFUSED_AMI_NO_WRITER` (ALive) | 8 | 1.40: nothing; 1.60+: SVM CPUID test + title, no `VM_CR` writer anywhere |
+| `REFUSED_AWARD_NEEDS_FSEG` (Gigabyte) | 17 | `VM_CR` writer inside the decoded `0x5000` member; raw image has none |
+| — (880GM, P965) | 0 | answered |
+
+Neither refusal is caused by a weakened or widened gate; the four Intel gates
+are untouched.  Both are **coverage** gaps: the image contains the evidence,
+the scan does not reach it.
+
+### 5.1 ALive `NO_GATE` identity gate — [proposal]
+
+The analyser's `NO_GATE` decision on AMI requires the literal string
+`AuthenticAMD` in the raw image or the decoded SLAB.  The ALive images do not
+carry it (their CPU vendor string is not in the clear), so the CPUID test is
+recorded (`svm_cpuid_check=1`) but the result falls through to the Intel
+"no MSR 0x3A writer" refusal.  Yet the same image carries, in the decoded
+`0x21` part, the exact AMD title the AMI answer path already accepts:
+
+```
+2.20, decoded part 0x21, +0x301A: "Secure Virtual Machine\0"
+2.20, decoded SLAB,      +0x31977: 66 b8 01 00 00 80 0f a2 f7 c1 04 00
+                                    mov eax,80000001h; cpuid; test cx,4
+```
+
+**Proposal:** in the AMI `NO_GATE` branch, accept a decoded `0x21` AMD title as
+AMD identity in addition to `AuthenticAMD` (the same evidence `AmdApplyAmi`
+uses at line 5040).  Required: a fixture with title + CPUID + no writer
+(answers `NO_GATE`) and a negative control with the title in the help sentence
+only (refuses), plus the existing `AmiNoGate` positive.  Not applied here.
+
+### 5.2 Gigabyte Award writer in a decoded member — [proposal]
+
+`AmdScanWriters` is called with `Rom, RomSize` in the Award path
+(`vtx_rom_analyse.c`, line 7656), after the Award checksum is located and
+before the Award item route.  The Gigabyte writer is not in the raw image; it
+is in the decoded `0x5000` System BIOS member that the same function already
+decodes for the banner and checksum:
+
+```
+GA-MA790XT-UD4P F4, M79XTUD4.BIN +0x44EA:
+  66 b9 14 01 01 c0   mov ecx,0C0010114h
+  0f 32               rdmsr
+  66 0f ba f0 04      btr eax,4
+  ...
+GA-MA790XT-UD4P F4, M79XTUD4.BIN +0x451E:
+  66 b9 14 01 01 c0   mov ecx,0C0010114h
+  0f 32               rdmsr
+  66 0f ba e8 04      bts eax,4
+  66 0f ba e8 03      bts eax,3
+  0f 30               wrmsr
+```
+
+**Proposal (a):** scan the decoded System BIOS member for `VM_CR` writers, not
+only the raw ROM, and let the existing gate reader run on it.  There is already
+a decoded-buffer workspace in the Award path.  Required: a fixture whose writer
+is only in a compressed `0x5000` member (answers) and a negative where the
+member has a `VM_CR` read but no write (refuses `AMD_NO_VM_CR_WRITER`).
+
+**Proposal (b), independent:** the Gigabyte `_EN_CODE.BIN` names the item
+**`Virtualization Technology`** (the Intel spelling), not an AMD spelling:
+
+```
+_EN_CODE.BIN +0x5748 (F4): "... Virtualization Technology which help improve p..."
+```
+
+`AmdApplyAward` requires an AMD title (line 5735-5768) and would refuse
+`AMD_NO_ITEM_STRING` even after (a).  On an image whose writer is provably
+`VM_CR` (MSR `0xC0010114`), the generic `Virtualization Technology` title is
+the AMD item too.  **Proposal:** accept the generic title as the AMD item
+**only when a `VM_CR` writer has already been proved**, and keep the current
+strict grammar for the entry decision.  Required: a fixture with a `VM_CR`
+writer + generic title (answers, `Presence=visible`) and a negative with the
+generic title but no `VM_CR` writer (does not become an AMD answer).
+
+Neither proposal is a gate weakening: both only add evidence to a decision that
+is already conditional on a proved `VM_CR` writer or a proved CPUID test.
+
+---
+
+## 6. Intel control: 1287 images, 1288 cores, byte-identical answers
+
+The round-9 corpus manifest (`tmp/fc/manifest_all.json`, 1287 rows) was re-run
+with the same analyser source at `2988469`:
+
+```
+1287 rows in, 1287 rows out; 1288 cores in, 1288 cores out
+1229 answers before, 1229 after
+0 summary-field differences (verdict, reason, core, target, bank, index,
+  bit, mask, token, checksum, coverage, presence, map, award, writer)
+0 common value-field differences
+13 new svm_* value keys, present on all 1288 cores (the version-4 fields)
+```
+
+The old result is version 3 and therefore has no `svm_*` keys; the only
+differences are those new keys (default `0`/`none` on every Intel image).  That
+is the "do not weaken Intel" proof for this batch: no Intel image selects the
+AMD path and no old answer moved.
+
+Method note: the host has no `gcc`/`cc`, so the corpus driver's build step was
+replaced by the MSVC build of the same branch commit (the driver copy is
+`tmp/amd_batch/corpus_run.py`; the CLI source and analyser are unchanged).  The
+comparison script is `tmp/amd_batch/compare_corpus3.py`.
+
+The Biostar P965 pair is part of that corpus and answers **standard `0x44`,
+bit 4, mask `0x0010`, Award CMOS loop covered** — the same as its corpus row,
+and ORIG/771 agree with each other.  It is an Intel reference, not an AMD
+sample.
+
+---
+
+## 7. What remains unproven
+
+1. **No bit was flipped on hardware.**  Every AMD answer is a derived gate;
+   the confirmation remains a CMOS flip, cold boot and
+   `rdmsr(0xC0010114)`/`EFER.SVME`.
+2. **The Gigabyte bit is not derived.**  The writer and its gate operand are
+   visible in the decoded member, but the operand encoding is not decoded, so
+   no CMOS byte/bit is claimed for those 17 images.
+3. **The ALive `NO_GATE`.**  The image has the CPUID test and the title and no
+   writer; the analyser refuses it.  The proposal in §5.1 is not applied and
+   not fixture-proven.
+4. **The Award decoded-member scan.**  Proposal §5.2(a) is not applied; the
+   current analyser's AMD answer for an Award image is still raw-only.
+5. **The generic title on AMD.**  Proposal §5.2(b) is a policy question as much
+   as a parser one; no fixture proves that accepting `Virtualization
+   Technology` on a `VM_CR` image is safe outside this batch.
+6. **The `VM_CR` reset value.**  `SvmCrValueExpected` reconstructs the value
+   from the bits the writer touches; the untouched bits are assumed to reset
+   to 0 as the AMD APM says.  It is a prediction, not a measured MSR.
+7. **The CPU in the box.**  These are firmware facts.  A board shipped with a
+   Sempron/Athlon without SVM can hide the item even when the ROM has it; the
+   analyser's `svm_cpuid_check` records the ROM's own test, not the installed
+   CPU.
+8. **Why the 880GM checksum window moved at 1.20.**  The analyser derives the
+   window from the image's own checksum routine; the routine changed between
+   1.10 and 1.20, so the end moved `0xDA -> 0xDF`.  The gate byte stays inside
+   it in both cases.
+
+---
+
+## 8. Reproduction
+
+All work is under `tmp/amd_batch/` (not committed):
+
+```
+python tmp/amd_batch/extract_batch.py     # hashes, 33 inputs -> 34 ROMs
+python tmp/amd_batch/run_batch.py         # analyser over every ROM, hash before/after
+python tmp/amd_batch/compare_corpus3.py   # Intel control vs tmp/fc9/results_r9.json
+```
+
+The analyser was built with MSVC from
+`work/Sse42HvDxe_amd/hw/bios/vtx_rom_analyse.c` at `2988469`:
+
+```
+build/vtx_rom_analyse_cli.exe analyse <rom>        # no --fseg
+```
+
+`doc_data.json` holds the fields used to render this report; the full SHA-256
+of every input and ROM is in the appendices.
+
+---
+
+## Appendix A — every input (SHA-256 + size)
+
+| vendor | board | rev | input | bytes | SHA-256 |
+|---|---|---|---|---:|---|
+| ASRock | 880GM-LE | 1.00 | `880GM-LE(1.00)DOS.zip` | 866553 | `426CA6832132A1EE18D3C89574034CB54B648BD239532BBFA391392C996636C9` |
+| ASRock | 880GM-LE | 1.10 | `880GM-LE(1.10)DOS.zip` | 836548 | `AD6F6A75350A92E95FDCD5885DB1D4F32F0F57FDACD3CF3662CE9DF8507DBDA9` |
+| ASRock | 880GM-LE | 1.20 | `880GM-LE(1.20)DOS.zip` | 837471 | `DF1D56AD05C790445DD910DDD060094076369D49C45ED37D86815C86A55462CF` |
+| ASRock | 880GM-LE | 1.40 | `880GM-LE(1.40)DOS.zip` | 848947 | `68E6543EA4D7D267A2ADF377E19E7320816DFEA84352552375D5B318EB98D860` |
+| ASRock | 880GM-LE | 1.50 | `880GM-LE(1.50)DOS.zip` | 769004 | `E28514136DAA47853DCFB54D0F3833708EC1431A1E2DDDAF27CCFBDE880E6ADE` |
+| ASRock | 880GM-LE | 1.60 | `880GM-LE(1.60)DOS.zip` | 849791 | `2BBD55A9EEE61A809674142C1C69839648CAC02A742B2A4DD122D7A2618F0AAA` |
+| ASRock | 880GM-LE | 1.70 | `880GM-LE(1.70)DOS.zip` | 849814 | `FD6FA5832F9EB0A154542950A3DAA378CA1B76FC7623F4CB49A1925F7C3B6CF3` |
+| ASRock | ALiveNF6G-DVI | 1.40 | `ALiveNF6G-DVI(1.40).zip` | 563116 | `587952C86D13AF3FC943C778C0C2DB0C2A29F76E47D7BEDB0DA43016786A08F8` |
+| ASRock | ALiveNF6G-DVI | 1.60 | `ALiveNF6G-DVI(1.60).zip` | 571015 | `6AB5E40C51C6C3C4E88D24DC022C0FB8730625D91E33E3D122EF5D3A8477A246` |
+| ASRock | ALiveNF6G-DVI | 1.70 | `ALiveNF6G-DVI(1.70).zip` | 571586 | `DA5CC850B863F7A77D94828CBC3F796E41426BD04DF2CA398FB2F641A6B5D8C9` |
+| ASRock | ALiveNF6G-DVI | 1.80 | `ALiveNF6G-DVI(1.80).zip` | 572007 | `0D0B733CE9DBA8A26AE0681CA3F80E77ABD3DFAD0E72EC46B09DDD78007CF231` |
+| ASRock | ALiveNF6G-DVI | 1.90 | `ALiveNF6G-DVI(1.90).zip` | 572020 | `DAAA0C0D8E5CD5CC5662DCE4280E143F6176761397338397268E4972E1B3F4BB` |
+| ASRock | ALiveNF6G-DVI | 2.00 | `ALiveNF6G-DVI(2.00).zip` | 572029 | `6B6D6D5548747DF120E69E6AA7728F07A14D1BF633C46BDBF9FED65F345E2EF8` |
+| ASRock | ALiveNF6G-DVI | 2.10 | `ALiveNF6G-DVI(2.10).zip` | 572108 | `781F609C95F91B7D8A2EB2AC3E07FE45379EAC412E291E149C13B028EBCC541E` |
+| ASRock | ALiveNF6G-DVI | 2.20 | `ALiveNF6G-DVI(2.20).zip` | 572194 | `63C706EE596B38A495795B1065C5927867533FF2F25459735B8BD5D6640943FC` |
+| Gigabyte | GA-MA790XT-UD4P | F4 | `motherboard_bios_ga-ma790xt-ud4p_f4.exe` | 651940 | `4BE50848005794D3F8E30AA439520DFFC84598A1DBBBEB74BD54E09F30890EFD` |
+| Gigabyte | GA-MA790XT-UD4P | F4i | `motherboard_bios_ga-ma790xt-ud4p_f4i.exe` | 658238 | `7BEEE38B32D513B3F87886F76C9EFECF7C7F9E7FC3624601CC214CC1AAB90E34` |
+| Gigabyte | GA-MA790XT-UD4P | F5 | `mb_bios_ga-ma790xt-ud4p_f5.exe` | 657885 | `7BD6148BAAB5B10B0C47E124E31CF6B87FF2695D3E2444223CDAB739E45CDE61` |
+| Gigabyte | GA-MA790XT-UD4P | F6 | `mb_bios_ga-ma790xt-ud4p_f6.exe` | 658540 | `EF4F049AA1A4FA0593EA52A73166F50310C155C17F76E01922744A575028854E` |
+| Gigabyte | GA-MA790XT-UD4P | F7 | `mb_bios_ga-ma790xt-ud4p_f7.exe` | 683253 | `56AE6F10F25B08A0868A33F6BCFB05C4E1895A0CAECAA8554D86C96971858F63` |
+| Gigabyte | GA-MA790XT-UD4P | F8 | `mb_bios_ga-ma790xt-ud4p_f8.exe` | 696592 | `F0ABE76D999C493F181837F1B1180A3CDB5946D32B1DFB3DFC236ABB7E748D21` |
+| Gigabyte | GA-MA790XT-UD4P | F9b | `mb_bios_ga-ma790xt-ud4p_f9b.exe` | 680065 | `C3E240C9A21781632CD9ECFF7070057285BC9D1EDA24F98132935D3741A76030` |
+| Gigabyte | GA-MA78GM-S2H | F1 | `motherboard_bios_ga-ma78gm-s2h_f1.exe` | 757635 | `E420FA1091594634F383DC3C0ECC17ACB17E65863EED7FAA4C5422A1EFD1D58F` |
+| Gigabyte | GA-MA78GM-S2H | F2 | `motherboard_bios_ga-ma78gm-s2h_f2.exe` | 758800 | `E5666D267CC51E9F54FDE2F4505B2CB5C79827F900AE5CE2EAFC2D49B056DD70` |
+| Gigabyte | GA-MA78GM-S2H | F3 | `motherboard_bios_ga-ma78gm-s2h_f3.exe` | 754639 | `81DCB4CBC0575FA73D1B1AB36E770B48A2AF26D0AC5C0F45DC74CB267FC9A653` |
+| Gigabyte | GA-MA78GM-S2H | F4 | `motherboard_bios_ga-ma78gm-s2h_f4.exe` | 763224 | `4FB5A12110EE39D8A787F7D0B11FDD641760E878621AA76D440CA7260C3E4E35` |
+| Gigabyte | GA-MA78GM-S2H | F5 | `motherboard_bios_ga-ma78gm-s2h_f5.exe` | 633643 | `86F232B594D0FAD76D78A5FDC2572055FDB093B12C7ABDBD3B878A476CD91C9C` |
+| Gigabyte | GA-MA78GM-S2H | F7 | `motherboard_bios_ga-ma78gm-s2h_f7.exe` | 641333 | `BF3A0CC75F3BD2EF2D3F1F39520B6968F115AA78A6727BF34AD3F10E84579310` |
+| Gigabyte | GA-MA78GM-S2H | F8 | `motherboard_bios_ga-ma78gm-s2h_f8.exe` | 651757 | `D8FDCA4CCF1567A108F5D038F21D086CABB21ADD0A85CCC0435A39375984B5D0` |
+| Gigabyte | GA-MA78GM-S2H | F10 | `mb_bios_ga-ma78gm-s2h_f10.exe` | 653944 | `5ED23B855B3B55779EED7061D9A1DBE451700111271B096C36C9CBEC4C8649CA` |
+| Gigabyte | GA-MA78GM-S2H | F11 | `mb_bios_ga-ma78gm-s2h_f11.exe` | 654325 | `920D2EEE47D5B759CA648475DDDF065B0492E0DCDE8880E9A75C6AA035BDB910` |
+| Gigabyte | GA-MA78GM-S2H | F12b | `mb_bios_ga-ma78gm-s2h_f12b.exe` | 691589 | `992BCEDFEAE11458CDFE3AC1E8EBD9CA97C922BC42E46C409E11E04038953C9E` |
+| Intel | P965_775 | 5.x-ORIG | `P965_775_Ver._5.x (1).zip` | 709236 | `9DE383EEE64A58FB5B2F4BB753A82B35CDB8B5DCE6A5A73C69CBE66BC10441E5` |
+
+## Appendix B — every extracted ROM (SHA-256 + size)
+
+| board | rev | source | bytes | SHA-256 |
+|---|---|---|---:|---|
+| 880GM-LE | 1.00 | `ucp-@ROM` | 1048576 | `E46CC049E2691A7157A09AC23AC014D89FC1215D2B5CAE43895F3330CD0B6C5E` |
+| 880GM-LE | 1.10 | `ucp-@ROM` | 1048576 | `A3F2049CECED0CDB0921083C0349EFE806A012EE3A31CA2F0DD35E7C2C4D3B10` |
+| 880GM-LE | 1.20 | `ucp-@ROM` | 1048576 | `EACF57C1D801021A64E4776AB863EC1A99B7372BA873E10A4F85ABC3358E6FD9` |
+| 880GM-LE | 1.40 | `ucp-@ROM` | 1048576 | `69F50BDD482279B6F14A0732CD3D534415B6D1125C3703E42132F12DDE2A0881` |
+| 880GM-LE | 1.50 | `ucp-@ROM` | 1048576 | `C74579E2F56ECCF4E3F6FA799EA709CCCCEE49930774D066BA034174453902A3` |
+| 880GM-LE | 1.60 | `ucp-@ROM` | 1048576 | `EA18EFDB4B4AC04BB94BD702192E91FDED7EAB1AC8210BC3564786ABBA8709AD` |
+| 880GM-LE | 1.70 | `ucp-@ROM` | 1048576 | `6ADD255B8C97EC55104DA4E12FB1F320DC567185F878867F22939605AC8574BC` |
+| ALiveNF6G-DVI | 1.40 | `ALiveN61.40` | 524288 | `7F31A5D4E4BB6F0441D67A4C23ECDC422A9F13FF235C608A254A07193C11449A` |
+| ALiveNF6G-DVI | 1.60 | `ALiveN61.60` | 524288 | `222710579A7D241C963692F6BBA6AF8FEC1852D44D0BA9E28BE3631936B1CF69` |
+| ALiveNF6G-DVI | 1.70 | `ALiveN61.70` | 524288 | `0B69109345190C70175947E341035823F5E4D8ECE6B0162AAFCF5F0CDB218C75` |
+| ALiveNF6G-DVI | 1.80 | `ALiveN61.80` | 524288 | `FA1C3E826286FDEEFAD23A67AC932292A1C384841BB49E24F5196B5BF1387D2D` |
+| ALiveNF6G-DVI | 1.90 | `ALiveN61.90` | 524288 | `E91B6A0F7CA83E60E9963B924BAB067FC4573C36D1F2F439D28812602E989EAA` |
+| ALiveNF6G-DVI | 2.00 | `ALiveN62.00` | 524288 | `350875CC52345877F33527C6A20ADC6D2104586556EAC7BB0085A1A4F4A73F7C` |
+| ALiveNF6G-DVI | 2.10 | `ALiveN62.10` | 524288 | `BB66452ED992014687029295046D588ED56A578FB8C37E7E4A5B6C649608CC4D` |
+| ALiveNF6G-DVI | 2.20 | `ALiveN62.20` | 524288 | `2D3B8F0ECDF68295163F8E69137529905887B95B38AD868A70BC5DD6678E8F09` |
+| GA-MA790XT-UD4P | F4 | `M79XTUD4.F4` | 1048576 | `CF8B15B21CC5F1B346C8C43E3947A97342BC6030476C116F4343428588DE4E27` |
+| GA-MA790XT-UD4P | F4i | `M79XTUD4.F4I` | 1048576 | `DA180C7B6C738FD8813D1BD30F484E32152B631874D136FD9C83D436EC5C4045` |
+| GA-MA790XT-UD4P | F5 | `M79XTUD4.F5` | 1048576 | `72C876511B839E7E950C99E2A35BB80C4389DA2D1D018A7031F1534ECC62625B` |
+| GA-MA790XT-UD4P | F6 | `M79XTUD4.F6` | 1048576 | `BF47AD33C3BA9FA050C1A51FA311DF1513AF09BD86786C92C1700067927957AF` |
+| GA-MA790XT-UD4P | F7 | `M79XTUD4.F7` | 1048576 | `8104816C3ECEC8C0A11A6395C93CE937E3DF5BE76B946EB081B902257AC473F2` |
+| GA-MA790XT-UD4P | F8 | `M79XTUD4.F8` | 1048576 | `8F0C5DDBE7A07916972A87FCFE5998F1B69F943C23616DD84C1790AD401D4AC0` |
+| GA-MA790XT-UD4P | F9b | `M79XTUD4.F9b` | 1048576 | `70527D13D38A6BCB2D3E3A1CB4E21027C11BCF4F88485B09E7B59E10C73C2CE8` |
+| GA-MA78GM-S2H | F1 | `ma78gs2h.f1` | 1048576 | `0A9D2A3C562373B99ECF809E27998AD0900CF963CC1E6BA9B2407C80A6529C22` |
+| GA-MA78GM-S2H | F2 | `ma78gs2h.f2` | 1048576 | `175017510E7A881EEFA0DC09B01D728406B5E372A97D81A1CAE554014A313BA6` |
+| GA-MA78GM-S2H | F3 | `ma78gs2h.f3` | 1048576 | `83849AD79EDB64AF38EED02CD769A8D861817283C0DB785D6E64BB2DDED8F676` |
+| GA-MA78GM-S2H | F4 | `ma78gs2h.f4` | 1048576 | `697A1F89D655DCE37FFC90D669FF935E5CC816BB7CFEC4E35E2A3071370073E2` |
+| GA-MA78GM-S2H | F5 | `ma78gs2h.f5` | 1048576 | `3CAE659290223E06281DF824E57C84C0DA0981BAC313D07BA432236451F0C556` |
+| GA-MA78GM-S2H | F7 | `ma78gs2h.f7` | 1048576 | `251CB1CACC6B0956DE62A8DC94EE2B6003FE989D75A01A4C3AF3E460145EB0CC` |
+| GA-MA78GM-S2H | F8 | `MA78GS2H.F8` | 1048576 | `BF516CC0090F30456A350A7AE77E025786C48A93629DB79A87A5F204AAA50EDE` |
+| GA-MA78GM-S2H | F10 | `MA78GS2H.F10` | 1048576 | `A13831D49DF379902BF111BC224411E88A2507DD2DD483F936260B37F1967B9D` |
+| GA-MA78GM-S2H | F11 | `MA78GS2H.F11` | 1048576 | `F278D1293C00774C96114D5A97EF187321A90BDC7D97AF95BED31444A75A84F6` |
+| GA-MA78GM-S2H | F12b | `MA78GS2H.12b` | 1048576 | `3B92AC2782713F37938C0D67BC62F1B9E918E821ECD61F99BE8B631958CF17FB` |
+| P965_775 | ORIG | `P965a917.bs` | 524288 | `E9368BA22F62F571715CA4B44D0F74777009F828DED3FBA01F7F52AA21E0C043` |
+| P965_775 | 771 | `P965a917.bs` | 524288 | `ADA6873C7C1F997BF13FA384902356DC13A731B592F2B6940A87FD121141B209` |
+
+---
+
+## Appendix C — hashes of the packages inside the containers
+
+The Gigabyte `.exe` files are PE + 7z; the archive payload is the `source`
+column above.  The ASRock 880GM ROMs are the `@ROM` EFI section after
+decompression; the UCP module table (offsets, declared sizes, checksums) is in
+`tmp/amd_batch/extract_report.json`.  No archive, ROM, decoded module or
+F-segment dump is committed.

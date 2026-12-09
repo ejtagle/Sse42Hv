@@ -37,6 +37,15 @@ writer, the value it writes, and the setup item that selects it.
 | Are the Intel answers unchanged? | **Yes, byte for byte.** 1229 answers in the round-9 corpus, all 1229 still answer, and every compared field (including evidence offsets and wording) is identical; only `version` moved 3 → 4.  Fixture matrix: **791 checks, 0 failures**, up from 647; LH5 differential 75 → **111 parts**. |
 | Is the collision check less blind on AMD? | **No.** It inherits the same blindness and is blinder on Award AMD: M3A32's map is built (119 claims, 165 call sites, free), but the two Award AMD images have no item-table map, so their collision verdict is `UNKNOWN`.  A correct-looking wrong bit would still be free. |
 
+**Batch follow-up (2026-12-09).**  A 33-package K8/K10 batch (34 ROMs: ASRock
+880GM-LE, ASRock ALiveNF6G-DVI, Gigabyte GA-MA790XT-UD4P, Gigabyte
+GA-MA78GM-S2H, Biostar P965) is reported in
+[`AMD_SVM_K8K10_BATCH_2026.md`](AMD_SVM_K8K10_BATCH_2026.md).  The seven
+880GM-LE revisions answer standard `0x4D`/1 (`0x18`/`0x08`) like M3A32; the 17
+Gigabyte images refuse because their `VM_CR` writer is in a decoded Award
+member the AMD scanner does not read; the eight ALive images are a `NO_GATE`
+case refused by the `AuthenticAMD` identity gate.
+
 ---
 
 ## 1. The mechanism, and where it differs from Intel
