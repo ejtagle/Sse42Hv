@@ -50,6 +50,7 @@ import ami_parts          # noqa: E402
 import cmos_checksum      # noqa: E402
 import lh5                # noqa: E402
 import mk_vtx_fixture     # noqa: E402
+import award_item         # noqa: E402
 
 FAILURES = []
 CHECKS = [0]
@@ -421,8 +422,7 @@ def test_fixtures(exe, fixture_dir):
     check(values["award_status"] == "0x8000", "award+fseg: status %s" % values["award_status"])
     check(values["coverage_covers_target"] == "1", "award+fseg: coverage must cover the bit")
 
-    for name, reason in (("fseg_outside.bin", "REFUSED_AWARD_ITEM_OUTSIDE"),
-                         ("fseg_ambiguous.bin", "REFUSED_AWARD_AMBIGUOUS_ITEM"),
+    for name, reason in (("fseg_ambiguous.bin", "REFUSED_AWARD_AMBIGUOUS_ITEM"),
                          ("fseg_empty.bin", "REFUSED_AWARD_NO_ITEM"),
                          # Gap 5 negative controls: the phrase only as a Help
                          # string, and a translated title, are not item titles.
@@ -431,6 +431,66 @@ def test_fixtures(exe, fixture_dir):
         values = analyse(exe, fixture("award_600pg.rom"), fixture(name))
         check(values["refused"] == "1", "%s: must refuse" % name)
         check(values["reason"] == reason, "%s: reason %s, got %s" % (name, reason, values["reason"]))
+
+    # 5b. A record whose CMOS byte is outside the 0x2E/0x2F coverage.  Since
+    #     the sum covers 0x10-0x2D, such a byte has no checksum to rewrite, so
+    #     the answer stands and says so instead of refusing the item.  (It was
+    #     a refusal before the ROM route made an uncovered byte the *better*
+    #     outcome.)
+    values = analyse(exe, fixture("award_600pg.rom"), fixture("fseg_outside.bin"))
+    check(values["refused"] == "0",
+          "fseg_outside: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "2", "fseg_outside: target Award CMOS")
+    check(values["coverage_covers_target"] == "0",
+          "fseg_outside: coverage must not cover the bit")
+    check(values["checksum_kind"] == "none",
+          "fseg_outside: checksum kind %r" % values["checksum_kind"])
+
+    # 5c. The ROM route: the 25-byte records and the string pool travel inside
+    #     ordinary LH5 members, so the analyser answers with only the image.
+    #     Two decoys (a wrong help selector, an empty cmosMask) must be
+    #     rejected by the record shape, not merely by the label selector.
+    values = analyse(exe, fixture("award_item_table.rom"))
+    check(values["refused"] == "0", "rom route: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "2", "rom route: target must be Award CMOS")
+    check(values["award_item_source"] == "2", "rom route: source %s" % values["award_item_source"])
+    check(num(values, "cmos_index") == 0x44, "rom route: index %s" % values["cmos_index"])
+    check(num(values, "cmos_bit") == 4, "rom route: bit %s" % values["cmos_bit"])
+    check(num(values, "cmos_mask") == 0x0010, "rom route: mask %s" % values["cmos_mask"])
+    check(values["award_status"] == "0x0000", "rom route: status %s" % values["award_status"])
+    check(num(values, "award_bios_default") == 0 and num(values, "award_setup_default") == 0,
+          "rom route: defaults %s/%s" % (values["award_bios_default"],
+                                         values["award_setup_default"]))
+    check(num(values, "award_item_module_offset") == 0x42,
+          "rom route: record offset %s" % values["award_item_module_offset"])
+    check(num(values, "award_item_min") == 0 and num(values, "award_item_max") == 1,
+          "rom route: option range %s..%s" % (values["award_item_min"],
+                                              values["award_item_max"]))
+    check(values["coverage_covers_target"] == "0",
+          "rom route: the item's byte is outside the 0x2E/0x2F coverage")
+    check(values["checksum_kind"] == "none", "rom route: checksum kind %r" % values["checksum_kind"])
+
+    for name in ("award_item_no_en.rom", "award_item_no_item.rom"):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse" % name)
+        check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
+              "%s: reason %s" % (name, values["reason"]))
+
+    # 5d. The decompressed record table itself (never a ROM byte): parse the
+    #     synthetic _ITEM.BIN against the synthetic _EN_CODE.BIN with the
+    #     Python implementation of the same route.
+    en_blob, _en_tables = mk_vtx_fixture.award_en_code_blob()
+    item_blob = mk_vtx_fixture.award_item_blob()
+    selector, candidates = award_item.find_item_in_module(item_blob, en_blob)
+    check(selector is not None and selector["group"] == 1 and selector["index"] == 1,
+          "record table: selector %r" % (selector,))
+    check(len(candidates) == 1 and candidates[0]["offset"] == 0x42,
+          "record table: candidates %r" % ([c["offset"] for c in candidates],))
+    check(candidates[0]["cmos_index"] == 0x44 and candidates[0]["cmos_mask"] == 0x0010,
+          "record table: cmos %02X/%04X" % (candidates[0]["cmos_index"],
+                                            candidates[0]["cmos_mask"]))
+    check(candidates[0]["item_min"] == 0 and candidates[0]["item_max"] == 1,
+          "record table: option range")
 
     # 6. The fixture images' own LH5 parts, decoded by C and by Python.
     total, rejected = lh5_differential(exe, [fixture("ami_0902.rom"),
@@ -651,18 +711,44 @@ def test_real_roms(exe, roms, award_roms, work_dir):
             print("  MISSING %s (noted, not run)" % name)
             continue
         values = analyse(exe, rom)
-        check(values["refused"] == "1", "%s: must refuse without an F-segment" % name)
-        check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
-              "%s: reason %s" % (name, values["reason"]))
+        #
+        # Both Dell builds answer from the image alone: the 25-byte records are
+        # inside the LH5 _ITEM.BIN member and the label reference is a
+        # (index, group) selector into _EN_CODE.BIN, so no F-segment is needed.
+        # The two builds agree on the item and differ only in where the record
+        # and the title sit.
+        #
+        check(values["refused"] == "0", "%s: must answer from the ROM (reason %s)"
+              % (name, values["reason"]))
         check(values["core"] == "Phoenix-Award 6.00PG", "%s: core %s" % (name, values["core"]))
+        check(values["target"] == "2", "%s: target Award CMOS" % name)
+        check(values["award_item_source"] == "2", "%s: ROM route, not F-segment" % name)
+        check(num(values, "cmos_index") == 0x44, "%s: cmos index %s" % (name, values["cmos_index"]))
+        check(num(values, "cmos_bit") == 4, "%s: cmos bit %s" % (name, values["cmos_bit"]))
+        check(num(values, "cmos_mask") == 0x0010, "%s: cmos mask %s" % (name, values["cmos_mask"]))
+        check(values["award_status"] == "0x0000", "%s: status %s" % (name, values["award_status"]))
+        check(num(values, "award_bios_default") == 0 and num(values, "award_setup_default") == 0,
+              "%s: defaults" % name)
+        check(values["coverage_covers_target"] == "0",
+              "%s: the item's byte is outside the 0x2E/0x2F coverage" % name)
+        check(values["checksum_kind"] == "none", "%s: checksum kind %r"
+              % (name, values["checksum_kind"]))
         check(values["checksum_0_kind"] == "Award 0x2E/0x2F",
               "%s: checksum kind %s" % (name, values["checksum_0_kind"]))
         check(num(values, "checksum_0_start") == 0x10 and num(values, "checksum_0_end") == 0x2D,
               "%s: coverage 0x10-0x2D" % name)
         check(num(values, "award_member_count") >= 16, "%s: member count" % name)
-        print("  %-20s %s, banner %r, %d members, %s" %
-              (name, values["core"], values["bios_version"],
-               num(values, "award_member_count"), values["reason"]))
+        check(num(values, "award_item_max") == 1 and num(values, "award_item_min") == 0,
+              "%s: two options" % name)
+        print("  %-20s %s, banner %r, %d members, cmos 0x%02X/0x%04X bit %d, "
+              "record _ITEM.BIN+0x%04X, label _EN_CODE+0x%04X, %s"
+              % (name, values["core"], values["bios_version"],
+                 num(values, "award_member_count"), num(values, "cmos_index"),
+                 num(values, "cmos_mask"), num(values, "cmos_bit"),
+                 num(values, "award_item_module_offset"),
+                 num(values, "award_label_module_offset"),
+                 "no checksum covers it" if values["coverage_covers_target"] == "0"
+                 else "checksum covered"))
 
     total, rejected = lh5_differential(exe, roms, work_dir, label="the real AMI ROMs")
     check(total >= 140, "expected at least 140 LH5 parts decoded across the ROMs, got %d" % total)

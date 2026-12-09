@@ -16,7 +16,7 @@ CMOS checksum can be verified **on the machine, before the first byte is written
 | core | target | checksum(s) that cover it | algorithm | storage | can the toggle be offered? |
 |---|---|---|---|---|---|
 | AMI AMIBIOS8 (P5G41T-M LX, 0304–1001 + 1101) | logical CMOS `0xAA` = extended index `0x2A`, **bit 7** | **`0x3E/0x3F`** — the second checksum. `0x2E/0x2F` covers only `0x10–0x2D` and does **not** cover `0xAA`. There is no separate high-bank checksum, and `0xB5/0xB6` are ordinary checksummed bytes, not checksum storage. | plain 16-bit byte sum, big-endian (`high` at `0x3E`, `low` at `0x3F`), over logical `0x37–0xF5` minus a 76-entry exclusion list (effective `0x37–0xF3`) | battery-backed CMOS, extended bank accessed through ports `0x72/0x73` | **Yes, for all ten versions + 1101**, *only* behind the verify-before-write gate in §4. The pre-write match is what makes it safe. |
-| Award/Phoenix 6.00PG (the two Dell samples) | VT-x setup value — **CMOS byte still unknown** | `0x2E/0x2F` exists and covers `0x10–0x2D`; whether it covers the VT-x byte depends on where that byte is, which is not known | plain 16-bit byte sum, big-endian, over `0x10–0x2D` | CMOS `0x2E/0x2F` | **No.** Without the item's CMOS byte there is no bit to flip; without the byte there is no way to know whether the sum covers it. A flip now would be a guess, and a wrong checksum means defaults on the next boot. |
+| Award/Phoenix 6.00PG (the two Dell samples) | logical CMOS **`0x44`, bit 4** (mask `0x0010`) — derived from the `_ITEM.BIN` record at `+0x14BF`/`+0x14DF` (`AWARD_PHOENIX_VTX_TRACE.md` §6.2); the same record address the MSR `0x3A` gate loads into `SI` | `0x2E/0x2F` exists and covers `0x10–0x2D`; the item's byte **`0x44` is outside** the coverage, so **no checksum has to be rewritten** for a flip | plain 16-bit byte sum, big-endian, over `0x10–0x2D` | CMOS `0x2E/0x2F` — not touched by this byte | **Yes, the bit is known and the flip is checksum-free** (analyser: `coverage_covers_target=0`). Still gated on the hardware `rdmsr(0x3A)` confirmation, as §4/Award requires. |
 
 The user-facing consequence is the important part:
 
@@ -340,20 +340,25 @@ the continuation actually chains to is [inferred] — see the caveat below]**
   the exact call chain is **[inferred]**.
 * Therefore the statement "the Award BIOS verifies `0x2E/0x2F` at every boot" is
   **[inferred]**; the algorithm and the code are **[proved]**, reachability is not.
-* More importantly for the product: **the VT-x item's CMOS byte is still not located**
-  (`AWARD_PHOENIX_VTX_TRACE.md` §6). No amount of checksum work supplies the byte.
+* More importantly for the product: **the VT-x item's CMOS byte is now located** —
+  logical CMOS **`0x44`, bit 4** — from the `_ITEM.BIN` record
+  (`AWARD_PHOENIX_VTX_TRACE.md` §6.2). The byte is outside `0x10–0x2D`, so the
+  `0x2E/0x2F` sum is *not* involved in flipping it.
 
 ### 3.3 What the checksum evidence implies about the bank layout
 
 The routine sums exactly the classic Award setup block `0x10–0x2D` and stores its sum at
-`0x2E/0x2F`. It says nothing about bytes outside that block. So:
+`0x2E/0x2F`. It says nothing about bytes outside that block. The item's byte is now known
+to be **outside** it:
 
-* **if** the VT-x item lives in `0x10–0x2D` (the Award convention, and the only block
-  this checksum protects), a flip must also rewrite `0x2E/0x2F` with the new sum;
-* **if** the item lives elsewhere (e.g. an OEM bank at `0x40+`), this checksum does not
-  cover it, and some other (not yet found) mechanism may;
-* because the item's byte is unknown, neither branch can be acted on. The Award core is
-  **refuse**, not "try it and see".
+* the VT-x bit is logical CMOS **`0x44`, bit 4** (mask `0x0010`), so a flip does **not**
+  touch `0x2E/0x2F` — the analyser reports `coverage_covers_target=0` and
+  `checksum_kind=none`;
+* that removes the "wrong checksum means defaults on the next boot" risk for this board,
+  and it is why the Award core went from `REFUSED_AWARD_ITEM_OUTSIDE` to an answer;
+* the routine's reachability is still **[inferred]** (no direct branch), which matters for
+  the *Award-verifies-its-CMOS* claim but not for this byte, because this byte is not in
+  the sum.
 
 ---
 

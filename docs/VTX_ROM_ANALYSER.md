@@ -22,8 +22,8 @@ measured here.
 |---|---|
 | Does the analyser exist and answer? | **Yes.** Eleven ASUS/AMI images: all eleven answer *extended CMOS index `0x2A`, bit 7, mask `0x0080`, checksum `0x3E/0x3F` over `0x37–0xF5` (121 bytes summed, 76 exclusions)*. Ten are independently confirmed by `known-boards.json`; 1101 is not in the table and is labelled *derived, not confirmed* (§3). |
 | Is the C LH5 decoder a port or a re-implementation? | **A port, proved byte-identical**: 231 parts across the eleven images decode to identical bytes under `hw/bios/vtx_rom_analyse.c` and `tools/bios/lh5.py`, and both reject the same 5 chain entries (§4). |
-| Award/Phoenix: is the item derivable from the ROM alone? | **No, and the design says so.** The ROM is identified (banner decoded from the LH5 `0x5000` member) and its `0x2E/0x2F` checksum coverage derives, but the 25-byte item records exist only after POST has expanded `_ITEM.BIN` into the F-segment. Without an F-segment dump the analyser returns `REFUSED_AWARD_NEEDS_FSEG` — never a guess (§5). |
-| Why is Award cheap and AMI expensive? | **Verified, and it is the other way round from the intuition.** Award's raw ROM has *no* 25-byte records anywhere, but at runtime the F-segment holds them **in place**, so parsing needs no expander. AMI's writer is only inside the **LH5-compressed SLAB**, so AMI needs a decoder in C. The two facts are proved in §2. |
+| Award/Phoenix: is the item derivable from the ROM alone? | **Yes, since the ROM route landed.** The analyser decodes `_ITEM.BIN` (type `0x40B5`) and `_EN_CODE.BIN` (type `0x4029`) with its own LH5 decoder, walks the 25-byte records in the page ranges the setup engine's own page table gives, and matches the record's `(index, group)` selector against the pool. Both Dell images answer: `cmosIndex 0x44`, mask `0x0010`, bit 4, status `0x0000`, defaults `0/0`, outside the `0x2E/0x2F` coverage. An F-segment dump is still preferred when supplied (§5). |
+| Why is Award cheap and AMI expensive? | **Verified.** The 25-byte records are not in the raw ROM *as plain bytes* — they are inside the LH5 `_ITEM.BIN` member, whose label references are `(index, group)` selectors into the LH5 `_EN_CODE.BIN` pool — so Award needs the same C decoder AMI does, applied twice. The old "Award needs no expander" reading was wrong about where the records live. §2 and §5. |
 | Can the reader be tested? | **The protocol can, the silicon cannot.** Rung 0/1 logic, the marker validation, every refusal and the read-only property are proven against a mock platform; the first execution on real hardware is on the board (Bochs has no ICH7 SPI controller) (§6). |
 | What does CI cover? | The analyser's whole path on **generated fixtures**, every refusal, the C-vs-Python LH5 differential, and the read ladder against the mock. It cannot cover the real ROMs (not redistributable) or silicon (§7). |
 
@@ -91,22 +91,23 @@ The user's realisation was that we run **after POST**, so both cores have their
 setup tables expanded into memory. The analyser's design depends on that being
 true in different ways for the two cores. It was checked, not assumed.
 
-### 2.1 Award: cheap at runtime, absent from the ROM — both proved
+### 2.1 Award: the records are in the ROM, inside an LH5 member
 
-* **In the raw ROM there are no 25-byte records.** `tools/bios/award_item.py
-  --item` measured it before this milestone: byte entropy 4.01, and **no 25-byte
-  alignment in either `_ITEM.BIN` module yields even three consecutive records
-  whose `pointerToHeader`/`pointerToHelp` resolve** (longest valid run: 0). The
-  seductive 25-byte block at `_ITEM.BIN + 0x14B3` is byte-identical in both
-  builds while pointing at two different string offsets, so its pointers cannot
-  be file offsets. **[proved, unchanged by this milestone]**
-* **At runtime the records are in place.** `_ITEM.BIN` (module id `0x40B5`) is,
-  in the Award documentation's own words, unpacked "right into the very
-  beginning of Fseg" — the F-segment is shadow RAM at `0xF0000–0xFFFFF`, which
-  stays mapped. So a live F-segment dump is a *plain array plus relocated
-  strings*, and the analyser parses it with **no expander and no decompression**.
-  **[inferred from the documented expander + the fact that POST must materialise
-  the menu; one F-segment dump settles it — see §5]**
+* **The raw ROM has no plain 25-byte record array.** `_ITEM.BIN` is an `-lh5-`
+  member (3,117 / 3,126 bytes stored), so a scan of the ROM's bytes cannot see a
+  record. The earlier `award_item.py --item` measurement that reported "longest
+  valid run 0" was run on the **decoded** module — entropy 4.01, and no 25-byte
+  alignment yields three consecutive records whose
+  `pointerToHeader`/`pointerToHelp` resolve *as offsets* — but the resolution
+  test was the wrong one for this core: the fields are `(index, group)`
+  selectors into the `_EN_CODE.BIN` string pool, so no offset test can pass.
+  **[corrected by §6.2 of the Award document; the table is 25 bytes and
+  resolves 308/308]**
+* **So the analyser decodes the member, then reads the records.** `_ITEM.BIN`
+  (module id `0x40B5`) decodes to 7,840 / 7,872 bytes; the setup engine's own
+  page-boundary table (`F000:0AB3` in the decoded `0x5000` component) gives the
+  14 page ranges, and every range is a multiple of 25. That is the ROM route
+  implemented in `AwardFindItemInRom` and proved on both images. **[proved]**
 * Consequence implemented: `VtxRomAnalyse(..., FSegment = NULL, ...)` refuses with
   `REFUSED_AWARD_NEEDS_FSEG`; with a dump it parses and returns the record.
 
@@ -237,7 +238,7 @@ bounded by the Kraft check plus the fact that the decoded SLAB must parse as a
 
 ---
 
-## 5. Award/Phoenix: what the analyser answers, and what it will not
+## 5. Award/Phoenix: what the analyser answers, from the ROM or from a dump
 
 Both images are identified from the **decoded** `0x5000` component, never from a
 file name:
@@ -251,34 +252,57 @@ file name:
   checksum    Award 0x2E/0x2F, plain 16-bit sum over logical 0x10–0x2D,
               stored big-endian; derived from the E000:EF40 loop's own
               immediates (start 0x90&0x7F, stop 0xAE&0x7F, storage 0x2E/0x2F)
-  verdict     REFUSED_AWARD_NEEDS_FSEG
 ```
 
-**The refusal is the correct answer here, not a limitation to paper over.** The
-raw image contains no item records (§2.1), so there is nothing to derive the
-byte from; the `0x2E/0x2F` coverage is proved but says nothing about *which* byte
-the item occupies. Guessing would be the one thing the design forbids.
+**Two routes, and the dump is preferred when the caller has one.**
 
-**The F-segment route removes the need for an expander — if the dump is real.**
-The parser is implemented and tested on a *synthetic* 64 KiB F-segment (25-byte
-records, relocated label pointers) with three variants: a valid item (answer:
-status `0x8000`, `cmosIndex 0x1A`, bit 2, mask `0x0004`, covered by `0x2E/0x2F`),
-an item outside the checksum coverage (`REFUSED_AWARD_ITEM_OUTSIDE`), and two
-records pointing at the same label (`REFUSED_AWARD_AMBIGUOUS_ITEM`). What that
-proves is the parser; what it does **not** prove is the Dell builds' item
-record, because no expanded F-segment of those two ROMs exists in this workspace
-and none can be produced without either the Award `_ITEM.BIN` expander or a live
-POST run.
+| route | when | what it parses | `award_item_source` |
+|---|---|---|---|
+| F-segment dump | `--fseg` supplied | the 25-byte records in the caller's expanded image; label found by scanning the dump | `1` |
+| **ROM alone** | no dump | decodes `_ITEM.BIN` (type `0x40B5`) and `_EN_CODE.BIN` (type `0x4029`) with the analyser's own LH5 decoder, then matches the record's `(index, group)` selector against the title in the string pool | `2` |
 
-**What would settle it, cheapest first:**
+The ROM route is not a heuristic bolt-on: the setup engine in the decoded
+`0x5000` component walks the records with `add bx,0x19` and reads
+`[bx+8]`/`[bx+9]` exactly as `awdbedit`'s struct says, and `_EN_CODE.BIN`
+starts with a group directory (`u16` group count `0x11` at `+0x10`, 17 table
+offsets at `+0x12`).  `AWARD_PHOENIX_VTX_TRACE.md` §6.2 has the derivation and
+the evidence.  Both Dell builds answer:
 
-1. one `fseg.bin` dumped from a live POST of either board (`0xF0000..0xFFFFF`,
-   64 KiB) — then `--fseg fseg.bin` gives the record and the whole Award answer
-   becomes derived, with no expander and no ROM patch;
-2. a visibility-diff pair of builds (item hidden vs shown) to locate the record
-   in the expanded image without a dump;
-3. the `_ITEM.BIN` expander (the only route that works offline, and the one this
-   milestone deliberately does **not** attempt).
+```
+713D1P53.rom  award_item_source=2  record _ITEM.BIN+0x14BF  status=0x0000
+              cmosIndex=0x44 (68)  cmosMask=0x0010  bit 4  defaults 0/0
+713D1S50.rom  award_item_source=2  record _ITEM.BIN+0x14DF  status=0x0000
+              cmosIndex=0x44 (68)  cmosMask=0x0010  bit 4  defaults 0/0
+coverage      0x10–0x2D does NOT cover 0x44, so coverage_covers_target=0:
+              a flip needs no checksum rewrite
+```
+
+The record's address is the same `0x14BF` the MSR `0x3A` gate loads into `SI`
+(`E000:4437`), which is the strongest cross-check available without hardware.
+
+**Uncovered bytes answer, they do not refuse.** The old Award code refused with
+`REFUSED_AWARD_ITEM_OUTSIDE` when the item's byte fell outside `0x10–0x2D`.
+That was over-conservative: a byte the sum does not cover needs no repair, so
+the answer is *better*, not unknown. The analyser now returns success with
+`coverage_covers_target=0` and `checksum_kind=none`; a byte inside the window
+still names `Award 0x2E/0x2F` and sets the flag. (The enum and its name remain
+for older evidence; nothing emits it.)
+
+**The F-segment parser is still tested and still the runtime truth.** The
+synthetic 64 KiB dumps exercise it: a valid item (status `0x8000`,
+`cmosIndex 0x1A`, bit 2, mask `0x0004`, covered by `0x2E/0x2F`), two records
+pointing at the same label (`REFUSED_AWARD_AMBIGUOUS_ITEM`), and the
+help-only/translated negatives.  A real Dell dump, if it existed, would report
+`award_item_source=1`.
+
+**Fixtures.** `award_item_table.rom` carries a synthetic `_ITEM.BIN` +
+`_EN_CODE.BIN` as ordinary LH5 members (never a vendor byte): two decoy records
+(wrong help selector, empty `cmosMask`) must be rejected and the third must
+answer `cmosIndex 0x44`/mask `0x0010` at `_ITEM.BIN+0x42` with
+`coverage_covers_target=0`. `award_item_no_en.rom` / `award_item_no_item.rom`
+drop one member and must fall back to `REFUSED_AWARD_NEEDS_FSEG` instead of
+inventing an item.  The decompressed table itself is also parsed by
+`award_item.py --item … --strings …` in the same test.
 
 ---
 
@@ -376,13 +400,17 @@ the documents say". The first board run is the experiment that turns that into
      `ami_cross_after_branch`), two agreeing width-8 tokens plus a genuine
      width disagreement (`ami_cross_double_token`, `ami_cross_width_disagree`),
      and the P5K clamp trap (`ami_cross_p5k_trap`). The fixture matrix is
-     **423 checks**, up from 197;
+     **445 checks**, up from 423 (the three `award_item_*` images, the new
+     ROM-route assertions and the decompressed-record-table test);
    * every refusal: bad LH5 (Kraft), writer shape, disagreeing writers, missing
      cross-check, missing exclusion table, a bit inside the exclusion table,
      missing item string, unknown core;
    * the Award container (banner from the `0x5000` member, `0x2E/0x2F`
-     coverage), the `REFUSED_AWARD_NEEDS_FSEG` answer, and the F-segment parser
-     on the synthetic dumps (answer / outside coverage / ambiguous / help-only /
+     coverage), the `REFUSED_AWARD_NEEDS_FSEG` fallback when the table members
+     are absent, the **ROM route** (`award_item_table.rom`: two decoys rejected,
+     `cmosIndex 0x44`/mask `0x0010` at `_ITEM.BIN+0x42`,
+     `coverage_covers_target=0`), and the F-segment parser on the synthetic
+     dumps (answer / an uncovered byte answers / ambiguous / help-only /
      translated title);
 3. runs the **C-vs-Python LH5 differential** on the fixtures' parts;
 4. builds `vtx_rom_read.c` with and without `VTX_ROM_READ_ENABLE` (empty unit
@@ -439,9 +467,13 @@ supplies exactly its inputs:
 6. **confirm by observation**: `rdmsr(0x3A)` → `0x5` expected, `0x1` means "the
    bit did not take", and the original dump is the restore path.
 
-Award stays refused until an F-segment dump exists (§5). The one-line summary of
-milestone 2: *the analyser now knows which bit and which checksum; milestone 2
-is the gated CMOS write and the observation that proves it.*
+Award answers from the ROM alone now (§5): the write path for those two boards is
+**CMOS byte `0x44`, bit 4**, with **no checksum to rewrite** (`0x44` is outside
+`0x10–0x2D`).  That is the narrowest, gated edit in the whole project — one bit in
+one CMOS byte, restore the original value to undo — and the analyser provides it
+without a dump.  The one-line summary of milestone 2: *the analyser now knows
+which bit and which checksum (or that there is none); milestone 2 is the gated
+CMOS write and the observation that proves it.*
 
 ---
 

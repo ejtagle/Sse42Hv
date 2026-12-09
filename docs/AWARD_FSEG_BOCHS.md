@@ -1,14 +1,22 @@
 # Booting the Dell Award/Phoenix 6.00PG ROM in Bochs — the F-segment attempt
 
-**Status: negative.** The two 2 MiB Dell/Phoenix-Award 6.00PG images boot in
-Bochs, and the F-segment can be dumped from the live machine, but the Dell
-build does not reach the point where `_ITEM.BIN` is expanded. The dump is the
-**unexpanded boot block**, byte-for-byte the ROM's own `F000` block plus a
-118-byte boot shim. It contains no `ItemAward` records and no
-`Virtualization Technology` string, so the VT-x item's `status`/CMOS location
-still cannot be read. This document records exactly what was configured, what
-the dump contains, and which assumptions of the "just boot it in Bochs" plan
-did not survive contact with the Dell 965/ICH7 firmware.
+**Status: negative for the dump — and no longer the only route.** The two 2 MiB
+Dell/Phoenix-Award 6.00PG images boot in Bochs, and the F-segment can be dumped
+from the live machine, but the Dell build does not reach the point where
+`_ITEM.BIN` is expanded. The dump is the **unexpanded boot block**, byte-for-byte
+the ROM's own `F000` block plus a 118-byte boot shim. It contains no
+`ItemAward` records and no `Virtualization Technology` string.
+
+**Superseded for the answer.** The item does not need the dump any more: the
+25-byte records and the string pool are inside ordinary `-lh5-` members, and
+`docs/AWARD_PHOENIX_VTX_TRACE.md` §6.2 decodes them from the ROM alone
+(`cmosIndex 0x44`, `cmosMask 0x0010`, bit 4, status `0x0000`, defaults `0`/`0`).
+This document still matters because the F-segment is the runtime truth: when a
+caller supplies a dump, the analyser prefers it over the ROM route, and the
+Bochs harness here is how such a dump is produced on a machine that boots.
+This document records exactly what was configured, what the dump contains, and
+which assumptions of the "just boot it in Bochs" plan did not survive contact
+with the Dell 965/ICH7 firmware.
 
 The ROMs and dumps are **not committed**; every hash below is of a file under
 `tmp/`.
@@ -213,7 +221,7 @@ So the Award path is wired and the parser is not the problem: a real expanded
 F-segment would answer. The synthetic fixture proves the parse; the Dell
 build's F-segment is simply not expanded.
 
-## 8. Why this is the honest stopping point, and what to dump next
+## 8. Why this was the honest stopping point for the dump, and what to dump next
 
 The plan "boot the Award ROM, let POST expand `_ITEM.BIN`, dump `0xF0000`"
 requires POST to reach the setup engine. On a 440FX Bochs machine the Dell
@@ -222,16 +230,18 @@ when that is skipped, in self-IPI resets or a beep loop. The F-segment is
 mapped and dumpable — the harness capability is real — but it contains the
 boot block, not the expanded table.
 
-The next attempt should supply the platform the ROM was built for, not more
-patching of the ROM:
+The item itself no longer waits on this dump: the offline route was found and
+implemented (`AWARD_PHOENIX_VTX_TRACE.md` §6.2), so the analyser answers from
+the image alone and the dump is the *confirmation*, not the source. A dump is
+still worth taking, and the next attempt should supply the platform the ROM was
+built for, not more patching of the ROM:
 
 1. a Bochs model of the Dell's 965/ICH7 (MCH + LPC + SPI) rather than the
    440FX — the missing pieces are the MCH's chipset registers and the
    ICH7's APIC/SMBus behaviour, not the BIOS image;
 2. or a dump from real hardware of the same board, after entering setup once
-   (`0xF0000-0xFFFFF`, 64 KiB; the E-segment too if the image maps there);
-3. or the `_ITEM.BIN` expander, which remains the only offline route and is
-   the piece this milestone deliberately did not attempt.
+   (`0xF0000-0xFFFFF`, 64 KiB; the E-segment too if the image maps there) — the
+   analyser will prefer it over the ROM route and report `award_item_source=1`.
 
 The dump and the shim ROM are in `tmp/bios/awd/run/`; neither is committed.
 

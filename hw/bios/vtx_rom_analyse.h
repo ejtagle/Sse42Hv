@@ -188,6 +188,21 @@ typedef enum {
 } VTX_CMOS_BANK;
 
 /**
+  Where the Award item record was read from.
+
+  The F-segment dump is the runtime truth and is preferred when the caller has
+  one.  Since 6.00PG keeps the 25-byte records inside an LH5 member that POST
+  expands, the same records can also be recovered from the ROM alone by
+  decoding `_ITEM.BIN` and `_EN_CODE.BIN` - that is the ROM route, and it is
+  what makes the analyser answer without a dump.
+**/
+typedef enum {
+  VTX_AWARD_ITEM_NONE = 0,
+  VTX_AWARD_ITEM_FSEG,             ///< a caller-supplied expanded F-segment dump
+  VTX_AWARD_ITEM_ROM               ///< the decompressed _ITEM.BIN member itself
+} VTX_AWARD_ITEM_SOURCE;
+
+/**
   A checksum that covers setup bytes, as the image itself computes it.
 **/
 typedef enum {
@@ -339,8 +354,17 @@ typedef struct {
   UINT16       AwardStatus;            ///< ItemAward.status (bit 0x8000 = hidden in awdbedit's model)
   UINT8        AwardBiosDefault;
   UINT8        AwardSetupDefault;
-  UINT32       AwardRecordFsegOffset;  ///< offset of the record inside the F-segment dump
-  UINT32       AwardLabelFsegOffset;   ///< offset of the resolved label string it points at
+  UINT32       AwardRecordFsegOffset;  ///< record offset in the answering image (dump or decoded _ITEM.BIN)
+  UINT32       AwardLabelFsegOffset;   ///< label string offset in the answering image
+
+  //
+  // --- Award item, ROM route (no F-segment dump needed) ---
+  //
+  VTX_AWARD_ITEM_SOURCE AwardItemSource; ///< which route answered (FSEG is preferred)
+  UINT32       AwardItemModuleOffset;  ///< ROM route: record offset inside decoded _ITEM.BIN
+  UINT32       AwardLabelModuleOffset; ///< ROM route: label string offset inside decoded _EN_CODE.BIN
+  UINT16       AwardItemMin;           ///< ROM route: itemMinIndex (first option index)
+  UINT16       AwardItemMax;           ///< ROM route: itemMaxIndex (last option index)
 
   //
   // --- provenance and verdict ---

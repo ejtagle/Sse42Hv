@@ -21,9 +21,9 @@ already in force for the ASUS ROM.
 | Does the BIOS write `IA32_FEATURE_CONTROL`? | **Yes — 6 `mov ecx,0x3A` sites per ROM, 4 of them `wrmsr`, and every writer sets `LOCK` (bit 0).** This is the single biggest difference from the AMI sample *before* its container was decoded: here the code is plaintext inside one LH5 component and needs no container archaeology. |
 | The gate | CPUID.1:ECX[5] (`VT-x`) **and** a setup-variable read decide a RAM flag (`ES:[0xD85C]` bit 5, module-relative); the flag is then applied at MSR-lock time: set → `wrmsr(0x3A, msr\|4\|1)` = `0x5`, clear → `wrmsr(0x3A, msr\|1)` = `0x1`. **[proved by decode]** |
 | Setup item | the string **`Virtualization Technology`** exists in the setup string module `_EN_CODE.BIN` (component type `0x4029`), with its help text, as entry 9 of a 23-entry `CPU Feature` string block. **[proved]** |
-| Its attribute byte / CMOS bit | **Not recovered for these ROMs**, but the record layout is now known from `awdbedit`'s source (§6.1): a 25-byte `ItemAward` with `status`, `cmosIndex`/`cmosMask`, defaults and Fseg string pointers. The ROM stores it packed/relocated in `_ITEM.BIN`, so the values are not readable without unpacking it (a POST/Fseg dump or an expander). The bit awdbedit calls hidden is `0x8000`; the APPEND/HIDDEN caveat is in §6.1. |
+| Its attribute byte / CMOS bit | **Recovered (§6.2): `status = 0x0000`, `cmosIndex = 0x44`, `cmosMask = 0x0010` → bit 4, BIOS and Setup defaults both `0`, option range 0..1.** The record is at `_ITEM.BIN + 0x14BF` (`713D1P53`) / `+ 0x14DF` (`713D1S50`) — the same `0x14BF` the gate passes in `SI`, which is the record's address, not a RAM flag. `0x44` is **outside** the `0x2E/0x2F` sum's `0x10–0x2D` coverage, so a flip needs **no checksum rewrite**. **[proved from the ROM alone, §6.2]** |
 | Case | **Case A** for both ROMs (item present, and the writer consults a setup value). |
-| Safe route | Setup value, not a ROM patch — *and only if the polarity in §5.4 is confirmed on hardware first*, because the branch as decoded is counter-intuitive. |
+| Safe route | Setup value, not a ROM patch — **clear bit 4 of CMOS byte `0x44` to enable VT-x, set it to disable** (§5.4), then power-cycle and read `rdmsr(0x3A)`. No checksum is invalidated by the flip. |
 
 ---
 
@@ -318,15 +318,15 @@ E000:4416  66B801000000    mov  eax, 1
 E000:441C  0FA2            cpuid
 E000:441E  F6C120          test cl, 0x20          ; CPUID.1:ECX[5] = VT-x
 E000:4421  7508            jne  0x442B
-E000:4423  BE BF14         mov  si, 0x14BF        ; CPU feature-flags word
-E000:4426  830C08          or   word [si], 8      ; flag "no VT-x"
+E000:4423  BE BF14         mov  si, 0x14BF        ; the VT-x item record (§6.2)
+E000:4426  830C08          or   word [si], 8      ; status |= ITEMDISABLE
 E000:4429  EB3B            jmp  0x4466
 E000:442B  66B93A000000    mov  ecx, 0x3A
 E000:4431  0F32            rdmsr
 E000:4433  A801            test al, 1             ; already LOCKed?
 E000:4435  752F            jne  0x4466            ; yes -> leave it alone
-E000:4437  BE BF14         mov  si, 0x14BF
-E000:443A  E84F1E          call 0x628C            ; CPU feature-policy call
+E000:4437  BE BF14         mov  si, 0x14BF        ; the same record
+E000:443A  E84F1E          call 0x628C            ; AL = ([items[0x44]] & 0x10) >> 4
 E000:443D  3C01            cmp  al, 1
 E000:443F  7434            je   0x4475            ; AL == 1  -> LOCK only
 E000:4441  66B93A000000    mov  ecx, 0x3A         ; otherwise -> ENABLE
@@ -391,72 +391,85 @@ That is the same shape as the AMI gate (§6.1 of the ASUS document: `0x1` vs `0x
 locked) — different code, same failure mode, and the same conclusion: *a ring-0 driver that
 arrives after POST cannot fix `0x1`.*
 
-### 5.4 The polarity, and why it must be confirmed before anyone flips a bit
+### 5.4 The polarity — resolved by §6.2
 
 Read literally, routine A takes the **`AL == 1`** branch to "LOCK only" (VT-x off) and the
-**`AL != 1`** branch to "enable".  `AL` is the return value of `call 0x628C`, which resolves
-to module offset `0x10E30` (`push 0xEC31 / push 0x0E30 / ljmp F000:EC30`, where `F000:EC30`
-is a one-byte `ret` at the image's `0x1EC30`, so the target is `F000:0E30` = module
-`0x10E30`).  That routine tests bits in the flags word at `[si]`:
+**`AL != 1`** branch to "enable" (`or al,4` = VMX outside SMX, then `or al,1` = LOCK, giving
+`wrmsr(0x3A, 0x5)`).  `AL` is the return value of `call 0x628C`, which resolves to module
+offset `0x10E30`, and that routine reads the item whose address arrives in `SI`:
 
 ```
-10E30  ...  f7040800      test word [si], 8
-10E5A  ...  f7040040      test word [si], 0x4000
-10E68  ...  f7042000      test word [si], 0x20
-10E75  ffd6              call si
+E000:4437  be bf 14     mov  si, 0x14BF     ; the VT-x item record
+E000:443A  e8 4f 1e     call 0x628C         ; -> F000:0E30: read [si+8] & [si+9]
+E000:443D  3c 01        cmp  al, 1
+E000:443F  74 34        je   0x4475         ; value 1 -> wrmsr(0x3A, msr|1) = LOCK only
+E000:4447  0c 04        or   al, 4          ; value 0 -> VMX outside SMX ...
+E000:4449  0f 30        wrmsr
+E000:444B  0c 01        or   al, 1          ; ... then LOCK
 ```
 
-i.e. it is a feature-policy dispatcher, and `AL == 1` is most plausibly "the setup says this
-feature is disabled".  Under that reading the logic is sensible: *disabled → leave VT-x off
-and lock it; enabled (or no usable setup data) → turn VT-x on and lock it.*
+`sI = 0x14BF` is not "a pointer to a RAM flags word": §6.2 proves it is **the VT-x record's
+offset inside `_ITEM.BIN`** (and the BIOS copies that module to `0x2000:0000`, which is the
+segment the routine runs with).  `F000:0E30` is the item *getter*: it tests
+`test word [si], 8` (`STATUS_ITEMDISABLE`) and `0x4000`, then calls `F000:0E0C`, which
+returns `([bp + cmosIndex] & cmosMask) >> bit` — i.e. the item's stored value.
 
-**But that is an inference, not a proof.**  Nothing in these two images ties the returned
-code to the `Virtualization Technology` item's stored value; the item id passed to the
-policy call (`SI = 0x14BF`, a pointer to a RAM flags word, not an id) is not a setup
-question number like the AMI `0x1557`.  The honest statement is:
+So the branch and the value are now tied together, and the item's own record says
+`cmosIndex = 0x44`, `cmosMask = 0x0010` (bit 4), defaults `0`/`0`:
 
-> the code path and both possible MSR outcomes are **[proved]**; which menu value lands in
-> which branch is **[inferred]**.
+| CMOS `0x44` bit 4 | MSR `0x3A` written | meaning |
+|---|---|---|
+| `0` | `0x5` (VMX-outside-SMX + LOCK) | **VT-x enabled and locked** |
+| `1` | `0x1` (LOCK only) | VT-x left off and locked |
 
-Anyone about to change a stored setup value should settle it with one `rdmsr(0x3A)` before
+That is **[proved from the code + the record]**: the instruction sequence is unambiguous
+once `SI` is known to be the item.  What is still **[inferred]** is only the *label* of each
+option: the option list lives in the `_EN_CODE.BIN` common-string group (`"Disabled"`,
+`"Enabled "`) and the record's option selector is `+0x0B = 0x0002`, so the mapping
+"0 = Enabled, 1 = Disabled" is inferred from the selector, not read.
+
+Two consequences:
+
+* the earlier worry that the branch was "counter-intuitive" is resolved: **value 0 enables**,
+  and the BIOS default is 0, so a cleared CMOS `0x44` bit 4 is the enabling state;
+* a second site (`E000:A7B6`) re-reads the same item at boot, compares it with a saved byte
+  and, if it changed, writes `0x0E` to port `0xCF9` to reset the machine — the value is
+  latched at POST, so a change needs a power-cycle, not just a setup exit.
+
+Anyone about to change the stored value should still settle it with one `rdmsr(0x3A)` before
 and after — see §7.
 
 ---
 
-## 6. What I could **not** prove — attribute byte, CMOS bit, checksum
+## 6. The attribute byte, the CMOS bit and the checksum — resolved in §6.2
 
 The assignment asks for the item's attribute byte with the hidden/disabled bit, its CMOS
-location, and the `0x2E/0x2F` checksum over `0x10–0x2D`.  **The attribute byte and the CMOS
-location were not established; the checksum was, in a later pass (§6(d)).**  The record
-*layout* is no longer unknown: §6.1 recovers the 25-byte `ItemAward` from `awdbedit`'s
-source, including the `status` bits, `cmosIndex`/`cmosMask` and both defaults.  What is
-still missing is the **expanded Fseg image**: the BIOS stores the records
-packed/relocated in `_ITEM.BIN`, so the 25-byte records are not visible in the ROM.  Here
-is exactly what was tried and what the evidence does and does not support.
+location, and the `0x2E/0x2F` checksum over `0x10–0x2D`.  **All three are answered in
+§6.2**: `status = 0x0000`, `cmosIndex = 0x44`, `cmosMask = 0x0010` (bit 4), both defaults
+`0`, and `0x44` is *outside* the sum's coverage, so a flip invalidates no checksum.  This
+section keeps the record of the earlier negative, because **why** it was reached matters:
+the data was decompressed all along, and the test applied to it was wrong.
 
-**(a) No classic item table with attribute bytes was located in the ROM.**  The 6.00PG
-setup data is split across modules (`_EN_CODE.BIN` strings, `_ITEM.BIN`, `EXTFGRP.BIN`,
-`awardext.rom` code) rather than concentrated in the single 4.51PG-style item table that
-`modbin` edits.  §6.1 now supplies the record layout from `awdbedit`'s source, and the
-reason this census failed is that `_ITEM.BIN` is the packed/relocated image the BIOS expands
-into Fseg, not the 25-byte array itself.  The old 25-byte observation is reproduced and
-explained there: `_ITEM.BIN` is 7,840 bytes and *looks* structured (the first records show a
-25-byte regularity with an index byte running `00, 01, 02, 03` at `0x12, 0x2B, 0x44, 0x5D`,
-and one-hot values that look like a CMOS bit allocation), but **it does not survive a
-census**.  Testing the stride across the whole file, `_ITEM.BIN[0x12 + 25k] == k & 0xFF`
-holds for only **7 of 312** records, and a strict `ItemAward` scan finds **no run of even
-three** valid records in either module.  So the 25-byte regularity is a local property of a
-few leading bytes, not the file's record structure.
+**(a) The earlier "no 25-byte records" census ran on decompressed bytes, and failed for a
+different reason.**  `tools/bios/award_parts.py` decodes every `-lh5-` member with the
+repo's own LH5 decoder and verifies the LHA CRC-16 before writing it, so the `_ITEM.BIN`
+the old scan read (7,840 bytes, `984EE39E…BE9789`) is the **decompressed** module; the
+member as stored in the ROM is 3,117 bytes and decodes to those 7,840.  The scan then asked
+whether the record's `pointerToHeader` resolved as a *file offset into `_EN_CODE.BIN`*.
+6.00PG does not store an offset there: the field is a **byte-pair selector** — `index` at
+`+2`, `group` at `+3` — into the string pool's group directory (§6.2).  A selector can
+never pass an offset test, so that census was guaranteed to fail on correct data.  The
+"25-byte regularity in the first few records" it distrusted was real: those are the first
+five records of a page.  **[proved by §6.2]**
 
-**(b) The strings are not referenced by raw offset from outside `_EN_CODE.BIN`.**  The u16
-`0x3FD3` (the VT-x string's offset in `713D1P53`) occurs **exactly once** in that image's 18
-decoded components: at `_EN_CODE.BIN + 0x4254`, inside its own block table.  It does not
-occur at all in `713D1S50`, whose VT-x string is at `0x4043` instead — which is itself the
-point: the offset moved between two builds of the same board, so nothing outside the string
-module could have held it as a constant.  §6.1 explains why: `ItemAward.pointerToHeader` is
-a **load-relative offset** added after the module is expanded/relocated, so a raw `0x3FD3`
-can only appear in an expanded Fseg image, not in the packed `_ITEM.BIN` bytes.  There is no
-direct `string → item record` edge to follow in the ROM without first expanding it.
+**(b) The strings are not referenced by raw offset — correct, and now with the exact
+mechanism.**  The u16 `0x3FD3` (the VT-x string's offset in `713D1P53`) occurs **exactly
+once** in that image's decoded components: at `_EN_CODE.BIN + 0x4254`, inside the pool's own
+group table.  It does not occur at all in `713D1S50`, whose VT-x string is at `0x4043`.
+That is consistent with a record that does *not* hold an offset at all: both builds carry
+the same selector `0x0A09` = (index 9, group 10) in the VT-x record, and the pool's
+directory turns that pair into `0x3FD3` or `0x4043` depending on the build.  §6.2 uses
+exactly that to find the item.  **[proved]**
 
 **(c) The one setup accessor that *was* found operates on RAM, not CMOS.**
 In the `0x5000` component at offset `0x14BA`:
@@ -733,34 +746,174 @@ item or write the item table back.
 * The `awdbeBIOSVer60` branch that *does* look for a separate setup component
   (`awdbeSearchForID(myID, 0x6000)`) is never taken: these are 6.00PG, and the images
   contain no `0x6000` component.
-* Most importantly, the 25-byte `ItemAward` records are **not present uncompressed in
-  `_ITEM.BIN`**.  `_ITEM.BIN` (module ID `0x40B5`) is the packed image that the BIOS expands
-  into the start of Fseg, with relocation (`Award Inside`: "if the BIOS finds a module with
-  ID = 40B5:0000 it unpacks it right into the very beginning of Fseg"; *BIOS Disassembly
-  Ninjutsu Uncovered* lists `_ITEM.BIN and _EN_CODE.BIN` under "decompression (with
-  relocation)").  Measured (`tools/bios/award_item.py`): byte entropy 4.010/4.007, and **no
-  25-byte alignment in either module yields even three consecutive records whose
-  `pointerToHeader`/`pointerToHelp` resolve to a string start in `_EN_CODE`** — the longest
-  valid run is 0.  A plain `ItemAward` array would yield hundreds.
-* The one seductive hit is `713D1S50` `_ITEM.BIN + 0x14B3`: the 25-byte block there contains
-  `0x4043`, the VT title offset in S50, and parses as `status=0x0004`, `cmos=0x00/0x0001`,
-  `itemMin/itemMax=0/0`, `biosDefault/setupDefault=0x0000/0x0A07`, `help=0xFFFF`.  But the
-  **same 25 bytes occur at `713D1P53` `_ITEM.BIN + 0x1493`**, and in P53 `0x4043` is
-  *inside* "Vanderpool Technology" (the VT title is at `0x3FD3`), not a string start.  A
-  block that is identical in two builds cannot hold a direct pointer to two different
-  string offsets; the value must be relocated at load time.  Its fields also do not describe
-  a coherent VT item: `cmosIndex=0`, `cmosMask=0x0001` would put it at bit 0 of CMOS byte 0
-  (the seconds field), and `setupDefault=0x0A07` is outside the 0/1 range of an
-  Enable/Disable item.  It is **not** the VT record.  [proved by the two-ROM comparison]
+* Most importantly — and this bullet was **wrong** — the 25-byte `ItemAward` records **are**
+  present in the decompressed `_ITEM.BIN`; §6.2 decodes them.  `_ITEM.BIN` (module ID
+  `0x40B5`) is the image the BIOS copies to `0x2000:0000` for the setup engine, and the
+  engine walks it with `add bx,0x19` (`F000:0CF6`).  What defeated the earlier census is
+  that the records are grouped in 16-byte-aligned page arrays, so their offsets are **not**
+  one 25-byte phase across the file: a single-phase scan (or the `0x12 + 25k` alignment
+  test) finds at most a few records even though the table is there.  The old measurement was
+  therefore true and irrelevant: entropy 4.010, "longest valid run 0", because the run was
+  required at one phase and the label test was an offset test.  **[proved by §6.2]**
+* The seductive `713D1S50` `_ITEM.BIN + 0x14B3` hit is a misaligned read: the real VT-x
+  record is at `0x14DF` in S50 and `0x14BF` in P53, and the bytes at `0x14B3` are a
+  straddle of the record before it.  The valid record's selector `0x0A09` and help selector
+  `0x0A0A` are identical in both builds — which is exactly why the *string offset* moved
+  (`0x3FD3` → `0x4043`) while the record did not.
 
-**What that leaves.**  The layout is no longer the unknown; the missing piece is the
-expanded Fseg image.  Three routes, in increasing cost: (1) a **visibility-diff pair** —
-one build with the item visible, one without, diff the expanded `_ITEM.BIN`/Fseg; (2) a
-**setup-engine trace or emulator run** that lets POST expand `_ITEM.BIN` and then dumps Fseg;
-(3) find/port the `_ITEM.BIN` expander itself.  `tools/bios/award_item.py --fseg` is written
-for the first two: give it a dump and a label, and it reports `status` (with the `0x8000`
-and `0x0008` bits), `cmosIndex`, `cmosMask`, the bit number and both defaults.
+**What that leaves.**  Nothing on the item itself: §6.2 answers it from the ROM.  The
+F-segment route stays in the tool as the runtime confirmation (a live dump is POST's own
+copy), and the ROM route is the fallback when no dump exists.  `tools/bios/award_item.py`
+now implements the ROM route (`--item … --strings …`); `--fseg` is unchanged.
 
+
+---
+
+## 6.2 The record table and the VT-x item, from the ROM alone
+
+Everything in this section is derived from the two images and their decoded members; no
+F-segment dump, no emulator and no vendor tool.  It applies to `713D1P53` and `713D1S50`
+(both 2,097,152 bytes, SHA-256 `C92151B7…52DE77` / `093426DC…655C05`, unchanged before and
+after this work).
+
+### (a) Extraction and the per-module 8-bit checksum
+
+`award_parts.py` walks the LHA table at `0x120000` with the gap rule (2, then 1 filler
+bytes) and decodes each `-lh5-` member with `tools/bios/lh5.py`; the two checks that make
+the extraction provable are Pinczakko's **header 8-bit sum** (the guide's table 5.2: header
+length = filename length + 25, and byte 1 is the sum of the header bytes *excluding* the
+first two) and the **LHA CRC-16** of the decoded data.  Both pass on every member:
+
+| member | type | stored | decoded | SHA-256 of decoded | LHA CRC-16 | header sum |
+|---|---|---|---|---|---|---|
+| `713D1P53` `_ITEM.BIN` | `0x40B5` | 3,117 | 7,840 | `984EE39E46F62E4B34686A2114F56F88AB048FDC14CDA4B0B4DB674BD2BE9789` | `0x15D8` ok | ok |
+| `713D1P53` `_EN_CODE.BIN` | `0x4029` | 9,448 | 21,696 | `61436F4F35A796A5F7E13A9016DD4220E2EED9146F59458C8669D0C87ACDDA8C` | `0xE4B6` ok | ok |
+| `713D1S50` `_ITEM.BIN` | `0x40B5` | 3,126 | 7,872 | `0B1ADCC1EA24CCFE2F56E5E6696F2BD87E5FFD399A43F3FAE80A202CBA49FB3E` | `0xBE1E` ok | ok |
+| `713D1S50` `_EN_CODE.BIN` | `0x4029` | 9,496 | 21,808 | `08E2DB66C5F2A1632679A2F8E5EB3DB8D6585F18D716EA6340D98CB7F37410A9` | `0x2228` ok | ok |
+
+18 members in `713D1P53` and 16 in `713D1S50` were walked; every `-lh5-` member decodes and
+matches its CRC.  **Proof that the decompression is real**, not a plausible-looking copy:
+the decoded `_EN_CODE.BIN` is NUL-terminated text (`"Disabled"`, `"Enabled "`, …) and
+contains **`Virtualization Technology`** at `0x3FD3` (P53) / `0x4043` (S50) followed by its
+help text `When enabled, a VMM can utilize the additional hardware capabilities provided by
+Vanderpool Technology`, which is what a correct decode of that member must produce.
+
+### (b) The table: 25-byte records, grouped in pages
+
+The `0x5000` component (type `0x5000`, 131,072 decoded bytes = `original.tmp`) is the
+F-segment image, and its setup engine says what the record is:
+
+```
+F000:0C44  f7 07 40 80        test word ptr [bx], 0x8040      ; status
+F000:0C5C  8a 47 08           mov  al, byte ptr [bx+8]        ; cmosIndex
+F000:0C79  f7 47 09 00 ff     test word ptr [bx+9], 0xFF00    ; cmosMask, 16-bit field?
+F000:0C9C  23 57 09           and  dx, word ptr [bx+9]        ; mask (unaligned!)
+F000:0CF6  83 c3 19           add  bx, 0x19                   ; stride 25
+F000:0F24  8b 47 13           mov  ax, word ptr [bx+0x13]     ; BIOS default
+F000:0FCE  8b 57 15           mov  dx, word ptr [bx+0x15]     ; Setup default
+```
+
+So the record is **25 bytes**, and its field offsets are exactly `awdbedit`'s
+`sysbiosMenuStruct` (§6.1): `status`@0, selector@2, chipset index/mask@4/@6,
+`cmosIndex`@8, `cmosMask`@9, option selector@0xB, option range@0xD/@0xF, defaults
+@0x13/@0x15, help selector@0x17.  The record table is not one flat array: a **page
+boundary table** at `F000:0AB3` (14 six-byte entries `start, end, 0`, terminated by
+`0xFFFF`; the pointer to it is the `0x0AB3` that `awdbedit` would have read at
+`0x5000 + 0x1F85D`) gives the ranges:
+
+```
+page  0 0190-039D  21    page  7 1410-1523  11
+page  1 16E0-1CA3  59    page  8 1530-16D9  17
+page  2 0AB0-0C59  17    page  9 1CB0-1CE2   2
+page  3 0C60-0F03  27    page 10 0010-0187  15
+page  4 0F10-1181  25    page 11 03A0-09AE  62
+page  5 1190-1307  15    page 12 09B0-0AAA  10
+page  6 1310-140A  10    page 13 1CF0-1E99  17
+```
+
+Every range is an exact multiple of 25; together they hold **308 records** (P53) / **309**
+(S50) from `0x0010` to `0x1E99`.  Every page start is 16-byte aligned, so the records are
+**not** at a single 25-byte phase across the file — which is why a one-phase scan failed.
+
+### (c) The 25-vs-32-vs-40 disagreement, resolved
+
+`awdbedit`'s packed struct (25 bytes) and the "generally 32 or 40 bytes" recollection are
+both about *a* core: 25 is the 4.51PG **and** the 6.00PG record here; 32/40 are not this
+build.  Three independent measurements:
+
+1. **The ROM's own parser** uses `add bx,0x19` (`F000:0CF6`, `F000:0F6B`) and a table
+   whose every page length is a multiple of 25.  That is decisive on its own.
+2. **Pointer resolution** — the test the earlier pass used — resolves **nothing** at any
+   stride, because the field is a selector, not an offset.  Best scalar result per stride
+   with the old (wrong) test: 25 → 95/313 (30%), 32 → 40/244 (16%), 40 → 39/196 (20%);
+   all are noise-level and stride-invariant by construction.
+3. **Selector resolution at page starts** (the right test): on the page that holds the
+   VT-x record (`0x1410-0x1523`), stride 25 yields 11/11 records with a nonzero
+   `cmosMask` and a selector that resolves to a string, against 5/8 for stride 32 and
+   4/6 for stride 40 (the records no longer align).  Across all 14 pages, **308/308**
+   (P53) and **309/309** (S50) records resolve their label selector, and **all** have a
+   nonzero `cmosMask`; the old *offset* test passes only 1/11 even on the correct page.
+
+So the answer to the disagreement is: **25 bytes**, and the `pointerToHeader` /
+`pointerToHelp` names in the 4.51PG struct are *byte-pair selectors* in 6.00PG, not
+relocated offsets.
+
+### (d) The VT-x item's record
+
+The label reference is a byte pair: `index` at +2, `group` at +3.  `_EN_CODE.BIN` starts
+with the matching directory: `u16 group count` = `0x11` (17) at +0x10, then 17 `u16` group
+table offsets at +0x12; each group table is `u16 string count` plus that many string
+offsets.  Group 10 index 9 is `Virtualization Technology` in both builds — the same group
+that holds `CPU Feature`, `Execute Disable Bit`, `C1E Function`, `Thermal Management`.
+
+| field | `713D1P53` | `713D1S50` |
+|---|---|---|
+| record offset in `_ITEM.BIN` | **`0x14BF`** | **`0x14DF`** |
+| `status` | `0x0000` | `0x0000` |
+| label selector | `0x0A09` (index 9, group 10) | same |
+| label string | `_EN_CODE.BIN+0x3FD3` | `_EN_CODE.BIN+0x4043` |
+| help selector (+0x17) | `0x0A0A` | `0x0A0A` |
+| help string | `_EN_CODE.BIN+0x3FED` | `_EN_CODE.BIN+0x405D` |
+| `chipRegIndex`/`chipRegMask` | `0xFFFF`/`0x0010` | same |
+| **`cmosIndex`** | **`0x44`** | **`0x44`** |
+| **`cmosMask`** | **`0x0010` → bit 4** | **`0x0010` → bit 4** |
+| `itemMin`/`itemMax` | `0`/`1` (two options) | same |
+| `biosDefault`/`setupDefault` | `0`/`0` | `0`/`0` |
+
+The `0x14BF` is the address the MSR `0x3A` gate loads into `SI` (§5.4), so the record and
+the gate are the same object — the strongest cross-check available without hardware.
+
+### (e) Status bits, and what the BIOS does with them
+
+`status = 0x0000`: active, not hidden, not disabled, not show-only **[read]**.  `0x0008`
+is proved to mean *disabled* by the ROM itself, not only by `awdbedit`: when CPUID.1:ECX[5]
+reports no VT-x, the gate executes `mov si,0x14BF; or word ptr [si],8`
+(`E000:4423-4426`), i.e. it marks the item disabled at runtime.  `0x8000` is not exercised
+for this item, so the APPEND-vs-HIDDEN reading remains **[inferred]** — no record here has
+it set.
+
+### (f) The checksum
+
+`0x2E/0x2F` is Award's plain 16-bit sum over logical CMOS `0x10–0x2D` (§6(d)): the item's
+byte `0x44` is **outside** that window, so **no checksum has to be recomputed for a flip**.
+That is the good outcome, and it is why the analyser now reports `coverage_covers_target=0`
+instead of refusing an uncovered byte (an uncovered byte needs no repair).  If a future
+Award build puts the item inside `0x10–0x2D`, the same code path names the sum and reports
+`coverage_covers_target=1`.
+
+### (g) Proved vs inferred
+
+| claim | status |
+|---|---|
+| `_ITEM.BIN` / `_EN_CODE.BIN` are LH5 members, decoded by our decoder, CRC-16 + header sum verified | **[proved]** |
+| the table is 25-byte records in 14 pages of `0x0010–0x1E99`; 308/309 of them | **[proved]** (page table + `add bx,0x19` + full selector resolution) |
+| the label is a byte-pair selector into the `_EN_CODE.BIN` group directory | **[proved]** (308/308 resolve; the VT record's pair resolves to the VT title and its neighbour to the VT help) |
+| the VT item is at `_ITEM.BIN+0x14BF`/`+0x14DF`, `cmosIndex=0x44`, `cmosMask=0x0010` | **[proved]** |
+| status `0x0000` in the ROM; `0x0008` set at runtime when the CPU lacks VMX | **[proved]** |
+| `0x44` outside the `0x2E/0x2F` coverage → no checksum fix | **[proved]** |
+| option 0 = Enabled, option 1 = Disabled (from the option selector `+0x0B = 0x0002`) | **[inferred]** |
+| `0x8000` means HIDDEN (awdbedit) rather than APPEND (rom.by) on this core | **[inferred]** — unused by this item |
+| the `CPU Feature` page is reachable in this Dell build's menu | **[inferred]** — not needed to read the record, only to change it through setup |
 
 ---
 
@@ -858,7 +1011,7 @@ scope.  Say so and stop.
 | **core detection** | the same `mov ecx,0x3A` idiom means different things in AMI95/Award/Phoenix; §3 shows the version lives in a decoded component at a core-specific offset |
 | **container unpacking per core** | Award 6.00PG is an LZH member table with 1–2 byte gaps and `-lh5-`/`-lh0-` members; AMI95 is a backwards part chain; a "one decompressor" design fails on the gap bytes alone |
 | **setup-item lookup by string** | the only reliable anchor: the item's title text.  It survives layout shifts (`0x3FD3` → `0x4043` between two builds of the *same* board) |
-| **attribute/CMOS derivation** | this is the part that is **not solved**: needs either a per-core item-table decoder or an emulator-driven trace.  A tool that hard-codes a bit offset would be wrong on the next build |
+| **attribute/CMOS derivation** | solved for this core (§6.2): the 25-byte records are in the decoded `_ITEM.BIN`, the label is a byte-pair selector into the decoded `_EN_CODE.BIN`, and the setup engine's own `add bx,0x19` gives the stride.  A tool that hard-codes the byte instead of deriving it would be wrong on the next build |
 | **checksum handling** | any write path must recompute the structure it invalidates: LHA `headerSum` + CRC-16 for Award members, AMI part CRCs, and the CMOS `0x10–0x2D`/`0x2E–0x2F` sum if the value route is used |
 | **a per-core knowledge table** | *where* the strings live, *what* a writer looks like, *what* the lock idiom is, and *which* container holds the setup code.  Everything else can be derived |
 
@@ -879,16 +1032,18 @@ That shared layer is small and worth building; the backends are where the work i
   single OEM (`Dell System 200`, copyright 2007) and are two builds of the same board.  They
   are *one data point about the era*, not a survey.  Nothing here proves that other
   6.00PG builds, other OEMs, 4.51PG, PhoenixBIOS 4.0 or Insyde gate VT-x the same way.
-* **The decisive derivation failed on both.**  The attribute byte and the CMOS bit were not
-  found (§6).  The `0x2E/0x2F` checksum *was* found in the later pass (§6(d)), but it does
-  not supply the item location: it protects `0x10–0x2D` and says nothing about which byte
-  the item occupies.  A method that cannot produce the item byte on its two calibration
-  samples has not earned the right to claim it works "across the era".
-* **The polarity is inferred.**  Everything downstream of §5.4 — including the advice about
-  which way to flip the value — inherits that.
+* **The decisive derivation now succeeds on both samples** (§6.2): the record, the status,
+  the CMOS byte and bit, the defaults and the checksum coverage are read from the image
+  alone, and the record's address matches the `SI` the MSR gate uses.  What that still does
+  **not** prove is that the same record layout or selector scheme holds on another OEM's
+  6.00PG build: both samples share one board and one OEM, so "the ROM route works" is a
+  method, not yet a survey.
+* **The polarity's option names are inferred.**  The branch that `cmosIndex 0x44`/bit 4
+  drives is now proved (§5.4: value 0 → `wrmsr(0x3A, 0x5)`), but whether that stored value
+  is displayed as "Enabled" or "Disabled" rests on the option selector, not on a read of the
+  menu.  The recommendation therefore stays "read `rdmsr(0x3A)` before and after".
 * **No hardware.**  Not one `rdmsr(0x3A)` was executed.  The AMI document is explicit that
-  its `0x1`/`0x5` prediction needs one hardware read to become fact; the same applies here,
-  and more so because the branch is ambiguous.
+  its `0x1`/`0x5` prediction needs one hardware read to become fact; the same applies here.
 * **What would strengthen it:**
   1. **more ROMs** — at least one per (core × vendor × year) cell: another 6.00PG from a
      different OEM, a 4.51PG, a PhoenixBIOS 4.0, and a 2009-2011 6.00PG.  Ten images would
@@ -912,7 +1067,7 @@ Scripts (committed, no firmware):
 | `tools/bios/award_se.py` | unpacks the self-extracting `.EXE`: marker, compressed length, zlib/raw-deflate fallback, 0x130-byte package split, structural checks on the ROM |
 | `tools/bios/award_parts.py` | walks the Award LZH member table (gap-aware), decodes `-lh5-` members with the repo's `lh5.py`, verifies LHA CRC-16 and header sums |
 | `tools/bios/award_vtx.py` | end-to-end: core/version detect, component inventory, VT-x string locate, every `mov ecx,0x3A` site with a write/lock/setup-read classification, and the A/B/C verdict |
-| `tools/bios/award_item.py` | implements the 25-byte `ItemAward` from §6.1; `--item` proves the raw `_ITEM.BIN` is not a plain array, `--fseg` recovers `status`/`cmosIndex`/`cmosMask`/defaults from a POST/Fseg dump |
+| `tools/bios/award_item.py` | implements the 25-byte `ItemAward` from §6.1; with `--strings` it resolves the record through the `_EN_CODE.BIN` group directory (the ROM route, §6.2) and prints `status`/`cmosIndex`/`cmosMask`/bit/defaults; `--fseg` does the same on a POST/Fseg dump |
 
 ```
 python tools/bios/award_se.py     200-1016.exe 530_1018.EXE --rom-dir OUT

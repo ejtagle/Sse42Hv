@@ -149,6 +149,11 @@ PrintAnalysis (
   printf ("award_setup_default=%u\n", (unsigned)Result->AwardSetupDefault);
   printf ("award_record_fseg_offset=%u\n", (unsigned)Result->AwardRecordFsegOffset);
   printf ("award_label_fseg_offset=%u\n", (unsigned)Result->AwardLabelFsegOffset);
+  printf ("award_item_source=%u\n", (unsigned)Result->AwardItemSource);
+  printf ("award_item_module_offset=%u\n", (unsigned)Result->AwardItemModuleOffset);
+  printf ("award_label_module_offset=%u\n", (unsigned)Result->AwardLabelModuleOffset);
+  printf ("award_item_min=%u\n", (unsigned)Result->AwardItemMin);
+  printf ("award_item_max=%u\n", (unsigned)Result->AwardItemMax);
 
   printf ("evidence_count=%u\n", (unsigned)Result->EvidenceCount);
   for (Index = 0; Index < Result->EvidenceCount; Index++) {

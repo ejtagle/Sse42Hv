@@ -36,7 +36,7 @@ verdict. **[inferred]** — the most likely reading of evidence.
 | Which vendors fail, and why? | **ASRock (AMI, 4 images):** `AmiCheckDecoder` needs `mov bx,8; div bx` within **0x80 bytes** of `and bx,0FFFh`; ASRock has it at **+129 bytes** — one byte outside the window → `NO_DECODER`. **Biostar (AMI):** same window (`NO_DECODER`, 2 images) and, on its 512 KiB G31 boards, a load-base bug (`BAD_CHAIN`, 3 images). **ECS (AMI):** same window (`NO_DECODER`, 2 images). **Gigabyte (Award):** seven images across six boards use an `E9` near-jump reset vector where the detector demands `EA 5B E0 00 F0` → `UNKNOWN_CORE`; the one board that passes the vector test has no "Phoenix - AwardBIOS" banner → `AWARD_NO_SYSTEM_BIOS`. **[proved]** |
 | Is the derivation itself real? | **Yes, and now with answers, not just arithmetic.** The six ASUS answers differ per board, their checksum coverage is read from each image (`0x37–0xF5` with 76 or 75 exclusions for the G41 boards, `0x37–0xE1`/`0x37–0xDD` with 46 exclusions for the P5K boards), and the P5K images have **one** MSR-0x3A writer where the G41 images have **two** — a per-ROM difference no table could paper over. Separately, ten refused boards still derive a token and a bit before the refusal (four ASRock, two Biostar, two ECS, two Gigabyte); those are recorded as *derived, unconfirmed*. **[proved / derived]** |
 | Crashes, timeouts, writes? | **None.** Every analysis finished in ≤ 42 ms, exit 0, and every ROM's SHA-256 was identical before and after. No CMOS, flash, reset or device path was touched. **[proved]** |
-| Controls still green? | **Yes.** 11/11 original ASUS P5G41T-M LX images still answer *extended `0x2A`/bit 7*, and 2/2 Dell Award images still refuse `AWARD_NEEDS_FSEG`. The full acceptance run is **926 checks, 0 failures, 231 LH5 parts byte-identical, 5 rejected by both decoders**. **[proved]** |
+| Controls still green? | **Yes.** 11/11 original ASUS P5G41T-M LX images still answer *extended `0x2A`/bit 7*, and 2/2 Dell Award images still refuse `AWARD_NEEDS_FSEG` (**superseded in round 4**: they now answer from the ROM, §9). The full acceptance run is **926 checks, 0 failures, 231 LH5 parts byte-identical, 5 rejected by both decoders**. **[proved]** |
 | New fixtures? | **Three**, all positive (they assert answers, not refusals): a stored/uncompressed SLAB, a failed chain link that must be skipped, and an 8-bit-wide writer token. CI goes from 139 to **197 checks**. **[proved]** |
 
 ---
@@ -155,8 +155,9 @@ All downloads were sequential with a 2–3 s gap. No ROM left `tmp\bios\`.
 
 Analyser: committed `hw/bios/vtx_rom_analyse.c`, built host-side by
 `tools/bios/corpus_vtx_analyse.py` (clang, `-std=c99 -Wall -Wextra -Werror`). No
-F-segment was supplied: Award answers are impossible by design without one, so
-the Award column reports what the ROM alone yields.
+F-segment was supplied.  This section describes the round-2/3 runs, when Award answers
+were believed impossible without one; **round 4 (§9) supersedes that**: the two Dell
+images answer from the ROM alone.
 
 ### 3.1 The requested corpus (12 images, 6 boards)
 
@@ -199,7 +200,7 @@ the Award column reports what the ROM alone yields.
 | image | core | verdict |
 |---|---|---|
 | ASUS P5G41T-M LX, BIOS 0304–1001 (10) + 1101 (1) | AMI95 | **ANSWER**: extended `0x2A`, bit 7, mask `0x0080`, `0x3E/0x3F` `0x37–0xF5`, 121 B, 76 excl. |
-| Dell 713D1P53 / 713D1S50 | Phoenix-Award 6.00PG | `REFUSED_AWARD_NEEDS_FSEG` (by design) |
+| Dell 713D1P53 / 713D1S50 | Phoenix-Award 6.00PG | `REFUSED_AWARD_NEEDS_FSEG` (**superseded in round 4**: both answer from the ROM, §9) |
 
 ---
 
@@ -383,11 +384,12 @@ title spelling) **plus the cross-check shape**.
   the twenty (Biostar and ECS) were assumed to be Award before the run and turned
   out to be AMI — the analyser identified them correctly as AMI95 and still could
   not answer.
-* **Award answers were never possible from a ROM alone.** Even with every literal
-  relaxed, the Gigabyte boards stop at `AWARD_NEEDS_FSEG`, the documented correct
-  answer (§5 of `VTX_ROM_ANALYSER.md`). The corpus therefore cannot prove or
-  disprove Award *item* derivation; it shows Award *identification* is narrower
-  than the market.
+* **Award answers were never possible from a ROM alone** — *as of rounds 2/3*.
+  Round 4 (§9) disproves this for the 6.00PG builds that carry an `_ITEM.BIN`
+  member: the Dell pair answers `cmosIndex 0x44`/bit 4 from the image alone.  The
+  Gigabyte boards still stop at `AWARD_NEEDS_FSEG` because they carry **no**
+  `_ITEM.BIN` member, so what the corpus shows is narrower and more useful: the
+  ROM route is proved, and it is not universal.
 * **The 512 KiB rebase is the most valuable single fix**, because it is a real
   address-space bug rather than a string convention: it affects a whole class of
   G31/G41-era boards across vendors, and post-fix those images walk their chain,
@@ -496,8 +498,9 @@ be committed.
 * **Five vendors of the ten.** MSI, Abit, Foxconn, Jetway and Zotac are untested. The
   per-vendor split (ASUS answers, ASRock/Biostar/ECS stop at the window, Gigabyte
   at the vector) must not be extrapolated to them.
-* **No F-segment, no live hardware.** Award item derivation is unproven here, as
-  it is in the design. Nothing in this run writes CMOS, flash or a reset.
+* **No F-segment, no live hardware.** Award item derivation was unproven in this
+  run; round 4 (§9) proves it from the ROM for the two Dell builds. Nothing in
+  any run writes CMOS, flash or a reset.
 * **Derived-but-unconfirmed values** are *not* answers: they are the arithmetic
   the analyser performed before refusing, recorded because they show the
   derivation is real. They must not be used to flip a bit.
@@ -517,7 +520,9 @@ analyser, and the same 26-image corpus was re-run. The six ASUS answers are
 were stuck on**, and none became an answer, because the next gate is a real
 one: the twelve non-ASUS AMI images now stop at `AMI_NO_CROSS_CHECK` (the check
 was deliberately not weakened, §8.5) and the Award images stop at their
-by-design `AWARD_NEEDS_FSEG` or at the 945-era checksum shape (§8.6).
+by-design `AWARD_NEEDS_FSEG` or at the 945-era checksum shape (§8.6).  Round 4
+(§9) then takes the two Dell Award images from refusal to answer, because they
+carry `_ITEM.BIN` and the Gigabyte boards do not.
 **Labels:** **[proved]** measured with the committed analyser on the named image
 or fixture; **[inferred]** the reading stated.
 
@@ -900,3 +905,40 @@ coverage (§8.4), including the four LX2/GB `0x2B`/7 and the two P5K-family
 All 26 ROM SHA-256 values are identical before and after the round-3 runs, and
 the driver checks each file's hash before and after analysis; all 26
 `rom_unchanged` flags are true. No ROM is committed; the corpus stays in `tmp/`.
+
+---
+
+## 9. Round 4: the Award `_ITEM.BIN` route
+
+The earlier rounds concluded that Award item derivation needs an F-segment dump.
+That conclusion was wrong for the two Dell builds and is corrected here: the
+25-byte records are inside the `-lh5-` `_ITEM.BIN` member (type `0x40B5`) and
+the label reference is an `(index, group)` selector into the `-lh5-`
+`_EN_CODE.BIN` member (type `0x4029`), so the analyser can derive the item from
+the image alone.  See
+[`AWARD_PHOENIX_VTX_TRACE.md`](AWARD_PHOENIX_VTX_TRACE.md) §6.2 for the
+derivation and the proof, and [`VTX_ROM_ANALYSER.md`](VTX_ROM_ANALYSER.md) §5
+for the two-route design.
+
+The corpus re-run (`corpus_vtx_analyse.py` over the 14 local corpus images plus
+the two Dell images; manifest and result under `tmp/bios/corpus/round4_*`):
+
+| group | images | before | after |
+|---|---|---|---|
+| ASUS/ASRock/Biostar/ECS (AMI95) | 14 | unchanged by this change | 8 ANSWER, 6 refuse as before — the Award route does not touch AMI |
+| Gigabyte Award 6.00PG | 6 | 2 `AWARD_NO_CHECKSUM`, 4 `AWARD_NEEDS_FSEG` | **unchanged**: these builds carry `_EN_CODE.BIN` but **no `_ITEM.BIN` member**, so the ROM route cannot run and the analyser still asks for an F-segment |
+| **Dell 713D1P53 / 713D1S50** | 2 | 2 `AWARD_NEEDS_FSEG` | **2 ANSWER** — standard bank, `cmosIndex 0x44`, bit 4, mask `0x0010`, status `0x0000`, defaults `0/0`, `coverage_covers_target=0` (no checksum covers `0x44`) |
+
+So the Award-answer count on the available images goes **0 → 2**, and the six
+Gigabyte boards are a *clean, evidenced negative*: their `_EN_CODE.BIN` does
+contain `Virtualization Technology` (e.g. `giga_g31s3l.ROM` at `0x24CF`), but
+there is no `0x40B5` member to hold the records, so the table lives somewhere
+this pass did not identify.  The route is proved, not universal.
+
+**CI counts:** the fixture matrix goes from **423 to 445 checks**, all passing
+(the three `award_item_*` images, the ROM-route assertions and the decompressed
+record-table test).  The local acceptance run goes to **1132 checks / 0
+failures**; the LH5 differential is unchanged (231 real parts byte-identical in
+the eleven ASUS images, 57 fixture parts, 5 real parts rejected by both).
+Every input hash is identical before and after; no ROM or decoded module is
+committed.

@@ -377,7 +377,10 @@ def make_award_rom(banner=b"Phoenix - AwardBIOS v6.00PG\x00", vector="ea"):
             b"\x00" * 0x100)
     member = _lha_member(b"SYSTEM.BIN", 0x5000, len(blob),
                          lh5_encode_literals(blob))
+    return _award_image(member, vector)
 
+
+def _award_image(member, vector="ea"):
     image = bytearray(b"\xff" * AWARD_IMAGE_SIZE)
     image[AWARD_CHECKSUM_OFFSET:AWARD_CHECKSUM_OFFSET + len(_award_checksum_loop())] = \
         _award_checksum_loop()
@@ -398,6 +401,99 @@ def make_award_rom(banner=b"Phoenix - AwardBIOS v6.00PG\x00", vector="ea"):
         image[AWARD_IMAGE_SIZE - 13:AWARD_IMAGE_SIZE - 11] = b"\x00\x00"
     image[AWARD_IMAGE_SIZE - 11:AWARD_IMAGE_SIZE - 6] = b"*MRB*"
     return bytes(image)
+
+
+# ---------------------------------------------------------------------------
+# The ROM route: synthetic _EN_CODE.BIN + _ITEM.BIN members
+#
+# These fixtures carry a *decompressed record table* inside ordinary LH5
+# members - never a vendor ROM and never a byte copied from one.  The shapes
+# are the two structures the analyser's ROM route parses:
+#
+#   _EN_CODE.BIN  +0x10 u16 group count, +0x12 group table offsets;
+#                 each group table is u16 count + count u16 string offsets.
+#   _ITEM.BIN     25-byte records, label selector = (index, group) bytes at
+#                 +2/+3, help selector at +0x17, cmosIndex at +8, cmosMask
+#                 (unaligned) at +9, defaults at +0x13/+0x15.
+# ---------------------------------------------------------------------------
+AWARD_ITEM_FIRST_RECORD = 0x10
+AWARD_ITEM_GROUP = 1          # group that holds the labels
+AWARD_ITEM_INDEX = 1          # index of "Virtualization Technology"
+AWARD_ITEM_HELP = 2
+AWARD_ITEM_CMOS = 0x44
+AWARD_ITEM_MASK = 0x0010
+
+
+def award_en_code_blob():
+    """The synthetic string pool: group 0 = option words, group 1 = labels."""
+    strings = {
+        0: [b"Disabled", b"Enabled ", b"Auto", b"Manual"],
+        1: [b"CPU Feature",
+            b"Virtualization Technology",
+            b"When enabled, a VMM can utilize the additional hardware capabilities "
+            b"provided by Vanderpool Technology",
+            b"Execute Disable Bit"],
+    }
+    blob = bytearray(b"\x00" * 0x100)
+    blob[0:12] = b"_EN_CODE.BIN"
+    tables_at = 0x20
+    strings_at = 0x80
+    offsets = []
+    cursor = strings_at
+    for group in (0, 1):
+        table = bytearray()
+        table += struct.pack("<H", len(strings[group]))
+        for text in strings[group]:
+            table += struct.pack("<H", cursor)
+            blob[cursor:cursor + len(text) + 1] = text + b"\x00"
+            cursor += len(text) + 1
+        blob[tables_at:tables_at + len(table)] = table
+        offsets.append(tables_at)
+        tables_at += 0x20
+    blob[0x10:0x12] = struct.pack("<H", len(offsets))
+    for index, table in enumerate(offsets):
+        blob[0x12 + 2 * index:0x14 + 2 * index] = struct.pack("<H", table)
+    return bytes(blob[:cursor]), offsets
+
+
+def award_item_blob():
+    """The synthetic 25-byte record table, with two decoys before the answer."""
+    def record(status, index, group, cmos, mask, imin, imax, bd, sd, help_index, help_group):
+        return struct.pack("<HBBHHBHHHHBBHHH", status, index, group, 0xFFFF, 0x0010,
+                           cmos, mask, 0, imin, imax, 0, 0, bd, sd,
+                           (help_group << 8) | help_index)
+
+    blob = bytearray(b"\x00" * AWARD_ITEM_FIRST_RECORD)
+    # Decoy 1: the right label selector, a help selector that is not the help.
+    blob += record(0x8000, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP, 0x2A, 0x0004, 0, 1, 1, 1,
+                   3, AWARD_ITEM_GROUP)
+    # Decoy 2: the right label selector, an empty cmosMask.
+    blob += record(0x0000, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP, 0x2A, 0x0000, 0, 1, 1, 1,
+                   AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
+    # The VT-x item.
+    blob += record(0x0000, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP, AWARD_ITEM_CMOS,
+                   AWARD_ITEM_MASK, 0, 1, 0, 0, AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
+    # A trailing record with an unrelated selector.
+    blob += record(0x0008, 3, AWARD_ITEM_GROUP, 0x43, 0x0040, 0, 1, 0, 0, 0, 0)
+    return bytes(blob)
+
+
+def make_award_item_rom(with_item=True, with_en=True):
+    """A synthetic Award image carrying _ITEM.BIN/_EN_CODE.BIN as LH5 members.
+
+    ``with_item=False`` / ``with_en=False`` drop one member, which is how the
+    "the image has no table at all" refusal is exercised.
+    """
+    banner = b"Phoenix - AwardBIOS v6.00PG\x00"
+    system = _lha_member(b"SYSTEM.BIN", 0x5000, 0x200, lh5_encode_literals(b"\x00" * 0x100 + banner + b"\x00" * 0x100))
+    members = bytearray(system)
+    if with_en:
+        en, _tables = award_en_code_blob()
+        members += _lha_member(b"_EN_CODE.BIN", 0x4029, len(en), lh5_encode_literals(en))
+    if with_item:
+        item = award_item_blob()
+        members += _lha_member(b"_ITEM.BIN", 0x40B5, len(item), lh5_encode_literals(item))
+    return _award_image(bytes(members))
 
 
 # ---------------------------------------------------------------------------
@@ -604,8 +700,14 @@ def fixtures():
         banner=b"Award Modular BIOS v6.00PG\x00")
     items["award_banner_no_version.rom"] = make_award_rom(
         banner=b"Award Modular BIOS\x00")
-    items["award_451pg.rom"] = make_award_rom(
-        banner=b"Award Modular BIOS v4.51PG\x00")
+    items["award_451pg.rom"] = make_award_rom(banner=b"Award Modular BIOS v4.51PG\x00")
+    # 5. The ROM route: the 25-byte records and the string pool travel inside
+    #    ordinary LH5 members, so the analyser answers with no F-segment.  One
+    #    variant drops a member, which must fall back to the F-segment refusal
+    #    rather than invent an item.
+    items["award_item_table.rom"] = make_award_item_rom()
+    items["award_item_no_en.rom"] = make_award_item_rom(with_en=False)
+    items["award_item_no_item.rom"] = make_award_item_rom(with_item=False)
     items["fseg_ok.bin"] = make_fseg("ok")
     items["fseg_outside.bin"] = make_fseg("outside")
     items["fseg_ambiguous.bin"] = make_fseg("ambiguous")

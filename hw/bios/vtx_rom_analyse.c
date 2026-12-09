@@ -3793,6 +3793,373 @@ AwardFindItem (
   return TRUE;
 }
 
+#define VTX_AWARD_MAX_GROUPS  32
+
+/**
+  Find one LHA member by its type id.
+**/
+STATIC
+BOOLEAN
+AwardMemberByType (
+  IN  CONST VTX_AWARD_MEMBER  *Members,
+  IN  UINT32                  MemberCount,
+  IN  UINT16                  TypeId,
+  OUT UINT32                  *Index
+  )
+{
+  UINT32  At;
+
+  for (At = 0; At < MemberCount; At++) {
+    if (Members[At].TypeId == TypeId) {
+      *Index = At;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
+  Parse the `_EN_CODE.BIN` group directory.
+
+  `_EN_CODE.BIN` is a string pool split into groups; the directory is at the
+  start of the decoded member (proved on both Dell builds, and on the guide's
+  LZH module layout - the first bytes of a decoded Award string module are a
+  count and a table, not text):
+
+    +0x10 u16  group count            (0x11 = 17 in both Dell builds)
+    +0x12 u16  groupCount table offsets, each relative to the member start
+
+  Each group table is ``u16 string count`` followed by ``count`` u16 string
+  offsets.  A string is NUL-terminated.
+
+  This is the index space the item records use: a record's label selector is
+  ``(index, group)``, a byte pair, not a relocated pointer.  That is why a
+  25-byte scan for record-shaped bytes can find the table at all - and why the
+  old "pointers do not resolve" test was the wrong test on this core.
+**/
+STATIC
+BOOLEAN
+AwardEnGroupDirectory (
+  IN  CONST UINT8  *En,
+  IN  UINT32       EnSize,
+  OUT UINT32       *Tables,
+  OUT UINT32       *GroupCount
+  )
+{
+  UINT32  Count;
+  UINT32  At;
+
+  if (EnSize < 0x12) {
+    return FALSE;
+  }
+  Count = VtxLe16 (En + 0x10);
+  if ((Count == 0) || (Count > VTX_AWARD_MAX_GROUPS)) {
+    return FALSE;
+  }
+  if ((0x12u + Count * 2u) > EnSize) {
+    return FALSE;
+  }
+  for (At = 0; At < Count; At++) {
+    UINT32  Table;
+
+    Table = VtxLe16 (En + 0x12 + At * 2);
+    if ((Table + 2) > EnSize) {
+      return FALSE;
+    }
+    Tables[At] = Table;
+  }
+  *GroupCount = Count;
+  return TRUE;
+}
+
+/**
+  Return one string of one `_EN_CODE.BIN` group, as (offset, length).
+**/
+STATIC
+BOOLEAN
+AwardGroupString (
+  IN  CONST UINT8  *En,
+  IN  UINT32       EnSize,
+  IN  UINT32       Table,
+  IN  UINT32       Index,
+  OUT UINT32       *Offset,
+  OUT UINT32       *Length
+  )
+{
+  UINT32  Count;
+  UINT32  Start;
+  UINT32  End;
+
+  if ((Table + 2) > EnSize) {
+    return FALSE;
+  }
+  Count = VtxLe16 (En + Table);
+  if (Index >= Count) {
+    return FALSE;
+  }
+  if ((Table + 2 + (Index + 1) * 2) > EnSize) {
+    return FALSE;
+  }
+  Start = VtxLe16 (En + Table + 2 + Index * 2);
+  if (Start >= EnSize) {
+    return FALSE;
+  }
+  End = Start;
+  while ((End < EnSize) && (En[End] != 0)) {
+    End++;
+  }
+  if (End >= EnSize) {
+    return FALSE;
+  }
+  *Offset = Start;
+  *Length = End - Start;
+  return TRUE;
+}
+
+/**
+  Find the VT-x item's label selector in `_EN_CODE.BIN`.
+
+  The label is the title, so it must satisfy the same title grammar the
+  F-segment route uses (VtxTitleIsVtx) - that is what rejects the help
+  sentence, which is the next string in the same group and contains
+  "Vanderpool Technology".
+
+  On success ``*Group``/``*Index`` is the selector a record must carry, and
+  the help selector is the following string in the same group when it exists
+  (``*HelpFound``).
+**/
+STATIC
+BOOLEAN
+AwardFindVtSelector (
+  IN  CONST UINT8  *En,
+  IN  UINT32       EnSize,
+  OUT UINT8        *Group,
+  OUT UINT8        *Index,
+  OUT UINT32       *StringOffset,
+  OUT UINT8        *HelpGroup,
+  OUT UINT8        *HelpIndex,
+  OUT UINT32       *HelpOffset,
+  OUT BOOLEAN      *HelpFound,
+  OUT BOOLEAN      *Ambiguous
+  )
+{
+  UINT32   Tables[VTX_AWARD_MAX_GROUPS];
+  UINT32   GroupCount;
+  UINT32   At;
+  UINT32   Item;
+  UINT32   Offset;
+  UINT32   Length;
+  BOOLEAN  Found;
+
+  *HelpFound = FALSE;
+  *Ambiguous = FALSE;
+  Found      = FALSE;
+
+  if (!AwardEnGroupDirectory (En, EnSize, Tables, &GroupCount)) {
+    return FALSE;
+  }
+  for (At = 0; At < GroupCount; At++) {
+    UINT32  Count;
+
+    Count = VtxLe16 (En + Tables[At]);
+    for (Item = 0; Item < Count; Item++) {
+      if (!AwardGroupString (En, EnSize, Tables[At], Item, &Offset, &Length)) {
+        continue;
+      }
+      if (!VtxTitleIsVtx (En + Offset, Length)) {
+        continue;
+      }
+      if (Found) {
+        *Ambiguous = TRUE;
+        return FALSE;
+      }
+      Found          = TRUE;
+      *Group         = (UINT8)At;
+      *Index         = (UINT8)Item;
+      *StringOffset  = Offset;
+      if (AwardGroupString (En, EnSize, Tables[At], Item + 1, &Offset, &Length)) {
+        *HelpFound  = TRUE;
+        *HelpGroup  = (UINT8)At;
+        *HelpIndex  = (UINT8)(Item + 1);
+        *HelpOffset = Offset;
+      }
+    }
+  }
+  return Found;
+}
+
+/**
+  The ROM route: recover the VT-x item from the image alone.
+
+  The 25-byte records live in `_ITEM.BIN` (type 0x40B5), which POST expands;
+  the label and help strings live in `_EN_CODE.BIN` (type 0x4029).  Decoding
+  both with the image's own LH5 codec and matching a record's byte-pair
+  selector against the title found in the string pool needs no F-segment.
+
+  Record layout (same 25 bytes the setup code walks with `add bx,0x19`):
+
+    +0x00 u16 status            +0x02 u8 index  +0x03 u8 group  (label selector)
+    +0x04 u16 chipRegIndex      +0x06 u16 chipRegMask
+    +0x08 u8  cmosIndex         +0x09 u16 cmosMask (unaligned, as awdbedit has it)
+    +0x0B u16 option selector   +0x0D u16 itemMinIndex  +0x0F u16 itemMaxIndex
+    +0x13 u16 biosDefaultIdx    +0x15 u16 setupDefaultIdx
+    +0x17 u16 help selector (index, group)
+
+  Records are 16-byte aligned within a page, and pages are 16-byte aligned,
+  so the phase is recovered by trying every 25-byte phase, not assumed.
+**/
+STATIC
+BOOLEAN
+AwardFindItemInRom (
+  IN  CONST UINT8            *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                 MemberCount,
+  IN  VTX_WORKSPACE          *Work,
+  OUT UINT32                 *RecordOffset,
+  OUT UINT32                 *LabelOffset,
+  OUT UINT16                 *Status,
+  OUT UINT8                  *CmosIndex,
+  OUT UINT16                 *CmosMask,
+  OUT UINT8                  *BiosDefault,
+  OUT UINT8                  *SetupDefault,
+  OUT UINT16                 *ItemMin,
+  OUT UINT16                 *ItemMax,
+  OUT BOOLEAN                *Ambiguous,
+  IN  OUT VTX_ROM_ANALYSIS   *Result
+  )
+{
+  UINT32         ItemMember;
+  UINT32         EnMember;
+  UINT32         ItemSize;
+  UINT32         EnSize;
+  UINT32         Consumed;
+  UINT8          Group;
+  UINT8          Index;
+  UINT8          HelpGroup;
+  UINT8          HelpIndex;
+  UINT32         StringOffset;
+  UINT32         HelpOffset;
+  BOOLEAN        HelpFound;
+  BOOLEAN        SelectorAmbiguous;
+  UINT16         WantLabel;
+  UINT16         WantHelp;
+  UINT32         Phase;
+  UINT32         At;
+  UINT32         Hits;
+  UINT32         HitOffset;
+  VTX_LH5_STATUS Lh5Status;
+  CONST UINT8    *Item;
+
+  *Ambiguous = FALSE;
+
+  if (!AwardMemberByType (Members, MemberCount, 0x4029, &EnMember)) {
+    return FALSE;
+  }
+  if (!AwardMemberByType (Members, MemberCount, 0x40B5, &ItemMember)) {
+    return FALSE;
+  }
+  if ((!Members[EnMember].Lh5) || (!Members[ItemMember].Lh5)) {
+    return FALSE;
+  }
+  EnSize   = Members[EnMember].OriginalSize;
+  ItemSize = Members[ItemMember].OriginalSize;
+  if ((EnSize > Work->DecodeSize) || (ItemSize > Work->DecodeSize)) {
+    Refuse (Result, VTX_REFUSED_WORKSPACE_SMALL,
+            "the Award string/item member does not fit the decode buffer");
+    return FALSE;
+  }
+
+  //
+  // The string pool first: it yields the selector, then the buffer is reused
+  // for the item module.
+  //
+  Lh5Status = Lh5Decode (Rom + Members[EnMember].DataOffset,
+                         Members[EnMember].PackedSize,
+                         Work->DecodeBuffer, EnSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  if (!AwardFindVtSelector (Work->DecodeBuffer, EnSize, &Group, &Index,
+                            &StringOffset, &HelpGroup, &HelpIndex, &HelpOffset,
+                            &HelpFound, &SelectorAmbiguous))
+  {
+    *Ambiguous = SelectorAmbiguous;
+    return FALSE;
+  }
+  WantLabel = (UINT16)(((UINT16)Group << 8) | Index);
+  WantHelp  = (UINT16)(((UINT16)HelpGroup << 8) | HelpIndex);
+
+  Lh5Status = Lh5Decode (Rom + Members[ItemMember].DataOffset,
+                         Members[ItemMember].PackedSize,
+                         Work->DecodeBuffer, ItemSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  Item = Work->DecodeBuffer;
+
+  Hits      = 0;
+  HitOffset = 0;
+  for (Phase = 0; Phase < 25; Phase++) {
+    for (At = Phase; (At + 25) <= ItemSize; At += 25) {
+      UINT16  Mask;
+      UINT16  Min;
+      UINT16  Max;
+      UINT16  BiosDef;
+      UINT16  SetupDef;
+
+      if (VtxLe16 (Item + At + 2) != WantLabel) {
+        continue;
+      }
+      Mask = VtxLe16 (Item + At + 9);
+      if (Mask == 0) {
+        continue;
+      }
+      Min      = VtxLe16 (Item + At + 0x0D);
+      Max      = VtxLe16 (Item + At + 0x0F);
+      BiosDef  = VtxLe16 (Item + At + 0x13);
+      SetupDef = VtxLe16 (Item + At + 0x15);
+      if ((Max != 0xFFFF) && ((Min > Max) || (BiosDef > Max) || (SetupDef > Max))) {
+        continue;
+      }
+      //
+      // The help selector is the second half of the identity when the pool
+      // gives us one; requiring it turns a 1-in-65536 selector match into a
+      // two-field match.
+      //
+      if (HelpFound && (VtxLe16 (Item + At + 0x17) != WantHelp)) {
+        continue;
+      }
+      Hits++;
+      HitOffset = At;
+    }
+  }
+
+  if (Hits == 0) {
+    return FALSE;
+  }
+  if (Hits > 1) {
+    *Ambiguous = TRUE;
+    return FALSE;
+  }
+
+  *RecordOffset = HitOffset;
+  *LabelOffset  = StringOffset;
+  *Status       = VtxLe16 (Item + HitOffset);
+  *CmosIndex    = Item[HitOffset + 8];
+  *CmosMask     = VtxLe16 (Item + HitOffset + 9);
+  *BiosDefault  = (UINT8)VtxLe16 (Item + HitOffset + 0x13);
+  *SetupDefault = (UINT8)VtxLe16 (Item + HitOffset + 0x15);
+  *ItemMin      = VtxLe16 (Item + HitOffset + 0x0D);
+  *ItemMax      = VtxLe16 (Item + HitOffset + 0x0F);
+  Result->AwardItemModuleOffset  = HitOffset;
+  Result->AwardLabelModuleOffset = StringOffset;
+  AddEvidence (Result, "award.item.rom_record", Members[ItemMember].HeaderOffset,
+               VTX_OFFSET_NONE, HitOffset, *Status, *CmosIndex);
+  AddEvidence (Result, "award.item.rom_selector", Members[EnMember].HeaderOffset,
+               VTX_OFFSET_NONE, StringOffset, WantLabel, WantHelp);
+  return TRUE;
+}
+
 /**
   Locate the core banner and its optional version suffix.
 
@@ -3867,6 +4234,8 @@ AwardAnalyse (
   UINT16            CmosMask;
   UINT8             BiosDefault;
   UINT8             SetupDefault;
+  UINT16            ItemMin;
+  UINT16            ItemMax;
   UINT32            TargetByte;
   UINT8             Bit;
   UINT8             Width;
@@ -3874,6 +4243,8 @@ AwardAnalyse (
 
   Result->Core = VTX_CORE_PHOENIX_AWARD_600PG;
   VtxSetText (Result->Vendor, sizeof (Result->Vendor), (CONST UINT8 *)"Phoenix-Award", 14);
+  ItemMin = 0;
+  ItemMax = 0;
 
   //
   // The end markers were already checked by the caller's classification, but
@@ -3998,30 +4369,63 @@ AwardAnalyse (
   }
 
   //
-  // The item table only exists after POST.  Without an F-segment dump there is
-  // nothing to parse and the answer is "refuse", not "guess".
+  // The item records live in `_ITEM.BIN`, which POST expands into a RAM copy
+  // that the setup engine walks.  Two routes reach them:
   //
-  if ((FSegment == NULL) || (FSegmentSize == 0)) {
-    Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
-            "the 25-byte item records exist only in the expanded F-segment; supply a "
-            "live F-segment dump (0xF0000..0xFFFFF)");
-    return FALSE;
-  }
-  if (FSegmentSize > 0x10000u) {
-    FSegmentSize = 0x10000u;
-  }
+  //   * a live F-segment dump is the runtime truth and is preferred;
+  //   * failing that, the records are recoverable from the ROM alone, because
+  //     `_ITEM.BIN` and `_EN_CODE.BIN` are ordinary `-lh5-` members and the
+  //     record's label reference is a byte-pair selector into the string
+  //     pool, not a relocated pointer.  This is the route that lets the
+  //     analyser answer with only the image.
+  //
+  Result->AwardItemSource = VTX_AWARD_ITEM_NONE;
 
-  if (!AwardFindItem (FSegment, (UINT32)FSegmentSize, &RecOffset, &LabelOffset, &Status,
-                      &CmosIndex, &CmosMask, &BiosDefault, &SetupDefault, &Ambiguous, Result))
-  {
-    if (Ambiguous) {
-      Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
-              "more than one ItemAward record points at the VT-x label");
-    } else {
-      Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
-              "no ItemAward record points at the VT-x label in this F-segment");
+  if ((FSegment != NULL) && (FSegmentSize != 0)) {
+    if (FSegmentSize > 0x10000u) {
+      FSegmentSize = 0x10000u;
     }
-    return FALSE;
+
+    if (!AwardFindItem (FSegment, (UINT32)FSegmentSize, &RecOffset, &LabelOffset, &Status,
+                        &CmosIndex, &CmosMask, &BiosDefault, &SetupDefault, &Ambiguous, Result))
+    {
+      if (Ambiguous) {
+        Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
+                "more than one ItemAward record points at the VT-x label");
+      } else {
+        Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
+                "no ItemAward record points at the VT-x label in this F-segment");
+      }
+      return FALSE;
+    }
+    Result->AwardItemSource = VTX_AWARD_ITEM_FSEG;
+    ItemMin = VtxLe16 (FSegment + RecOffset + 0x0D);
+    ItemMax = VtxLe16 (FSegment + RecOffset + 0x0F);
+  } else {
+    BOOLEAN  HaveEn;
+    BOOLEAN  HaveItem;
+    UINT32   Unused;
+
+    HaveEn   = AwardMemberByType (Members, MemberCount, 0x4029, &Unused);
+    HaveItem = AwardMemberByType (Members, MemberCount, 0x40B5, &Unused);
+    if (!AwardFindItemInRom (Rom, Members, MemberCount, Work, &RecOffset, &LabelOffset,
+                             &Status, &CmosIndex, &CmosMask, &BiosDefault, &SetupDefault,
+                             &ItemMin, &ItemMax, &Ambiguous, Result))
+    {
+      if (Ambiguous) {
+        Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
+                "more than one 25-byte record carries the VT-x label selector");
+      } else if (HaveEn && HaveItem) {
+        Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
+                "no 25-byte record carries the VT-x label selector in _ITEM.BIN");
+      } else {
+        Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
+                "the image has no _ITEM.BIN/_EN_CODE.BIN members; supply a live "
+                "F-segment dump (0xF0000..0xFFFFF)");
+      }
+      return FALSE;
+    }
+    Result->AwardItemSource = VTX_AWARD_ITEM_ROM;
   }
   if (CmosMask == 0) {
     Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM, "the item record has an empty cmosMask");
@@ -4035,6 +4439,8 @@ AwardAnalyse (
   Result->AwardSetupDefault     = SetupDefault;
   Result->AwardRecordFsegOffset = RecOffset;
   Result->AwardLabelFsegOffset  = LabelOffset;
+  Result->AwardItemMin          = ItemMin;
+  Result->AwardItemMax          = ItemMax;
   Result->CmosIndex             = CmosIndex;
   Result->CmosMask              = CmosMask;
   Result->CmosBit               = Bit;
@@ -4044,20 +4450,33 @@ AwardAnalyse (
                RecOffset, CmosIndex, CmosMask);
 
   //
-  // Does the 0x2E/0x2F sum cover the item's byte?  If not, the checksum that
-  // must be rewritten for a flip is unknown, and this module does not guess
-  // (docs/CMOS_TOGGLE_DESIGN.md section 3.3).
+  // Does the 0x2E/0x2F sum cover the item's byte?  The Award loop sums logical
+  // CMOS 0x10..0x2D, so a byte outside that window has *no* checksum to
+  // rewrite - the flip is self-contained, which is the better outcome, not a
+  // reason to withhold the answer.  A byte inside the window names the sum
+  // that must be recomputed.  (The old policy refused everything outside the
+  // window; that was over-conservative: it withheld a complete answer.)
+  //
+  // The comparison is in logical byte numbers.  Note the old code added 0x80
+  // to an extended byte before comparing; that wrapped in a UINT8 and could
+  // map an extended byte onto 0x08, i.e. *inside* the sum.  Fixed here.
   //
   TargetByte = CmosIndex;
-  if (Result->Bank == VTX_BANK_EXTENDED) {
-    TargetByte = 0x80u + CmosIndex;
-  }
+  Result->Checksums[0].CoversTarget = FALSE;
   if ((TargetByte < Result->Checksums[0].Start) ||
       (TargetByte > Result->Checksums[0].End))
   {
-    Refuse (Result, VTX_REFUSED_AWARD_ITEM_OUTSIDE,
-            "the item's CMOS byte is outside the 0x2E/0x2F coverage");
-    return FALSE;
+    Result->CoverageStart         = Result->Checksums[0].Start;
+    Result->CoverageEnd           = Result->Checksums[0].End;
+    Result->CoverageCoversTarget  = FALSE;
+    Result->ChecksumKind          = VTX_CHECKSUM_NONE;
+    Result->ChecksumSites[0]      = VTX_OFFSET_NONE;
+    Result->ChecksumSites[1]      = VTX_OFFSET_NONE;
+    AddEvidence (Result, "award.item.outside_checksum", Result->Checksums[0].Site,
+                 VTX_OFFSET_NONE, TargetByte, Result->Checksums[0].Start,
+                 Result->Checksums[0].End);
+    Result->Target = VTX_TARGET_AWARD_CMOS;
+    return TRUE;
   }
   Result->Checksums[0].CoversTarget = TRUE;
   Result->ChecksumKind              = VTX_CHECKSUM_AWARD_2E2F;

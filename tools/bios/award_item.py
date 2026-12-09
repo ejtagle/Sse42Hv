@@ -16,22 +16,31 @@ The 25-byte record (all little-endian)::
   0x11 u8  xPosition         0x12 u8  yPosition         0x13 u16 biosDefaultIdx
   0x15 u16 setupDefaultIdx   0x17 u16 pointerToHelp     = 0x19 (25) bytes
 
-``pointerToHeader``/``pointerToHelp`` are *offsets added to the setup module's
-load base*, not file offsets and not string indices.  A one-hot ``cmosMask``
-selects a bit of ``cmosIndex`` (``0x0004`` = bit 2); a mask with a high byte
-selects the 16-bit field at ``cmosIndex``/``cmosIndex+1``.
+6.00PG reads the two "pointer" fields differently
+--------------------------------------------------
+On these 6.00PG builds the record is still 25 bytes and the setup code walks it
+with ``add bx,0x19`` (``0x5000`` component, ``F000:0C3D``-``F000:0CE3``: it
+tests ``[bx]`` against 0x8040, reads ``[bx+8]`` as the CMOS index and
+``[bx+9]`` as the mask with the 0xFF00 two-byte rule).  What changes is the
+*reference*: ``pointerToHeader`` is a byte pair, ``index`` at +2 and ``group``
+at +3, into the `_EN_CODE.BIN` string pool - not a relocated offset.  The same
+holds for ``pointerToHelp`` at +0x17.  `_EN_CODE.BIN` starts with a group
+directory: ``u16 group count`` at +0x10 and ``count`` group-table offsets at
++0x12; each group table is ``u16 string count`` plus that many string offsets.
+
+That is why the earlier "no 25-byte records in ``_ITEM.BIN``" scan failed: it
+tested whether the pointer fields resolved as *file offsets into
+_EN_CODE.BIN*, which a byte-pair selector never can.  The scan itself ran on
+the decompressed module (the extractor decodes LH5 and verifies the LHA
+CRC-16); the module was not the problem, the resolution test was.
 
 What this script is for
 -----------------------
-* ``--item`` scans a raw ``_ITEM.BIN`` module and reports whether it is a plain
-  ItemAward array.  It is not: Award 6.00PG stores ``_ITEM.BIN`` as the
-  packed/relocated image that the BIOS expands into Fseg, so the record
-  table only exists after POST.  The scan is the evidence for that statement.
-* ``--fseg`` parses an **unpacked Fseg image** (for example a POST memory dump,
-  or the output of a working ``_ITEM.BIN`` expander) and searches for a menu
-  label.  This is the mode that can actually recover ``status``, ``cmosIndex``,
-  ``cmosMask`` and the defaults for an item such as
-  ``Virtualization Technology``.
+* ``--item`` with ``--strings``: resolve a record in a decompressed
+  ``_ITEM.BIN`` through the ``_EN_CODE.BIN`` group pool - the ROM-only route.
+* ``--fseg``: parse an **unpacked F-segment image** (for example a POST
+  memory dump) and search for a menu label; the label is found by scanning the
+  dump, exactly as before.
 
 Nothing here writes to an input file.  The ROMs themselves are never opened in
 write mode.
@@ -206,6 +215,121 @@ def find_strings(data, needle):
         start = at + 1
 
 
+VTX_TITLES = (
+    "virtualization technology",
+    "virtualization tech",
+    "vanderpool technology",
+    "vanderpool",
+)
+
+
+def title_is_vtx(text):
+    """The title grammar, minus the localisation variants the C analyser lacks."""
+    body = text.strip().rstrip(" .,:;")
+    low = body.lower()
+    for prefix in ("intel(r) ", "intel "):
+        if low.startswith(prefix):
+            low = low[len(prefix):]
+    return low in VTX_TITLES
+
+
+def en_group_tables(en):
+    """Offsets of the `_EN_CODE.BIN` group tables, or None if the header is absent."""
+    if len(en) < 0x12:
+        return None
+    count = u16(en, 0x10)
+    if not (1 <= count <= 64):
+        return None
+    if 0x12 + 2 * count > len(en):
+        return None
+    tables = [u16(en, 0x12 + 2 * i) for i in range(count)]
+    if any(tab + 2 > len(en) for tab in tables):
+        return None
+    return tables
+
+
+def en_group_string(en, table, index):
+    """Return (bytes, offset) for one string of one group, or (None, None)."""
+    if table + 2 > len(en):
+        return None, None
+    count = u16(en, table)
+    if index >= count or table + 2 + 2 * index + 2 > len(en):
+        return None, None
+    off = u16(en, table + 2 + 2 * index)
+    if off >= len(en):
+        return None, None
+    end = en.find(b"\0", off)
+    if end < 0:
+        return None, None
+    return en[off:end], off
+
+
+def find_vt_selector(en):
+    """Locate the VT-x title in the pool: (group, index, offset, help tuple).
+
+    The help string is the next string in the same group, when it exists - the
+    record's +0x17 field carries that selector, which makes a selector match a
+    two-field match.
+    """
+    tables = en_group_tables(en)
+    if tables is None:
+        return None
+    found = []
+    for group, table in enumerate(tables):
+        count = u16(en, table)
+        for index in range(count):
+            text, off = en_group_string(en, table, index)
+            if text is not None and title_is_vtx(text.decode("latin-1")):
+                found.append((group, index, off))
+    if len(found) != 1:
+        return None
+    group, index, off = found[0]
+    help_text, help_off = en_group_string(en, tables[group], index + 1)
+    return {
+        "group": group,
+        "index": index,
+        "offset": off,
+        "title": en[off:en.find(b"\0", off)].decode("latin-1"),
+        "help": None if help_text is None else {
+            "group": group,
+            "index": index + 1,
+            "offset": help_off,
+            "text": help_text.decode("latin-1"),
+        },
+    }
+
+
+def find_item_in_module(item, en):
+    """Resolve the VT-x record in a *decompressed* ``_ITEM.BIN``.
+
+    Returns (selector, candidates) where each candidate is the parsed record
+    plus the sanity fields the selector match alone does not cover.
+    """
+    selector = find_vt_selector(en)
+    if selector is None:
+        return None, []
+    want = (selector["group"] << 8) | selector["index"]
+    want_help = None
+    if selector["help"] is not None:
+        want_help = (selector["help"]["group"] << 8) | selector["help"]["index"]
+    candidates = []
+    for phase in range(RECORD_SIZE):
+        for off in range(phase, len(item) - RECORD_SIZE + 1, RECORD_SIZE):
+            r = parse_record(item, off)
+            if u16(item, off + 2) != want:
+                continue
+            if r["cmos_mask"] == 0:
+                continue
+            if r["item_max"] != 0xFFFF and (r["item_min"] > r["item_max"] or
+                                            r["bios_default"] > r["item_max"] or
+                                            r["setup_default"] > r["item_max"]):
+                continue
+            if want_help is not None and u16(item, off + 0x17) != want_help:
+                continue
+            candidates.append(r)
+    return selector, candidates
+
+
 def merged_image(data, strings=None, strings_base=0):
     """Return a view in which *strings* sits at *strings_base* over *data*."""
     if strings is None:
@@ -309,33 +433,55 @@ def main(argv=None):
             counts = Counter(data)
             entropy = -sum((n / len(data)) * math.log2(n / len(data))
                            for n in counts.values())
-        run_len, run_start, run_phase = longest_run(data)
-        phases = scan_phases(data, strings)
         result["item_module"] = {
             "path": args.item,
             "size": len(data),
             "entropy": round(entropy, 3),
             "record_size": RECORD_SIZE,
-            "longest_valid_run": run_len,
-            "longest_run_start": "0x%04X" % run_start,
-            "longest_run_phase": run_phase,
-            "best_phases": phases[:5],
-            "plain_itemaward_array": run_len >= 3,
         }
         print("%s: %d bytes, entropy %.3f" % (args.item, len(data), entropy))
-        print("longest run of valid 25-byte ItemAward records: %d (start 0x%04X, phase %d)"
-              % (run_len, run_start, run_phase))
-        print("best phases by generic field score: %s"
-              % ", ".join("phase %d=%.2f" % (p["phase"], p["score_per_record"])
-                          for p in phases[:3]))
-        if run_len >= 3:
-            print("=> the module contains a plain ItemAward array; scan it with --fseg")
+
+        if strings is not None:
+            #
+            # The 6.00PG route: the record's label reference is a (index, group)
+            # byte pair into the _EN_CODE.BIN pool, not a relocated pointer.
+            #
+            selector, candidates = find_item_in_module(data, strings)
+            result["item_module"]["selector"] = selector
+            result["item_module"]["candidates"] = [
+                {k: ("0x%04X" % v if k in ("status", "chip_reg", "chip_mask", "cmos_mask",
+                                           "item_table", "item_max", "help", "name")
+                     else v) for k, v in r.items()} for r in candidates]
+            if selector is None:
+                print("no unique VT-x title in the string pool: cannot resolve a selector")
+            else:
+                print("VT-x label: group %d index %d at _EN_CODE+0x%04X %r"
+                      % (selector["group"], selector["index"], selector["offset"],
+                         selector["title"]))
+                if selector["help"] is not None:
+                    print("VT-x help:  group %d index %d at _EN_CODE+0x%04X %r"
+                          % (selector["help"]["group"], selector["help"]["index"],
+                             selector["help"]["offset"], selector["help"]["text"][:60]))
+            if len(candidates) == 1:
+                r = candidates[0]
+                print("VT-x record at _ITEM.BIN+0x%04X" % r["offset"])
+                print("  status=0x%04X cmosIndex=0x%02X cmosMask=0x%04X bit=%d"
+                      % (r["status"], r["cmos_index"], r["cmos_mask"],
+                         r["cmos_mask"].bit_length() - 1))
+                print("  itemMin=%d itemMax=%d biosDefault=%d setupDefault=%d"
+                      % (r["item_min"], r["item_max"], r["bios_default"], r["setup_default"]))
+                if r["help"] is not None:
+                    print("  help selector=0x%04X" % r["help"])
+            elif len(candidates) > 1:
+                print("=> ambiguous: %d records carry the selector" % len(candidates))
+            else:
+                print("=> no record carries the selector in this module")
         else:
-            print("=> NOT a plain ItemAward array: no 25-byte alignment yields even three")
-            print("   consecutive records whose name/help resolve in the string module.")
-            print("   Award 6.00PG stores _ITEM.BIN as the packed/relocated image that the")
-            print("   BIOS expands into Fseg; the 25-byte records exist only after POST.")
-            print("   Use a POST/Fseg dump with --fseg.")
+            run_len, run_start, run_phase = longest_run(data)
+            result["item_module"]["longest_valid_run"] = run_len
+            print("longest run of 25-byte records by the *generic* field test: %d" % run_len)
+            print("(that test cannot resolve the label on 6.00PG: pass --strings for the")
+            print(" real resolution, which uses the (index, group) byte pair at +2)")
 
     if args.fseg:
         data = open(args.fseg, "rb").read()
