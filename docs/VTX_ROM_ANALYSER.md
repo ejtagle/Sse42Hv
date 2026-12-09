@@ -769,4 +769,3 @@ images and the vendor/forum corroboration are in
   Phoenix/TrustedCore WPH is an unsupported core and its reported `SVMDIS` +
   `LOCK` is not visible in the clear image; the Award AMD item-table map is
   `UNKNOWN`, so the collision check is blinder there than on Intel.
-

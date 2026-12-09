@@ -724,4 +724,3 @@ reported polarity rather than the item's name.
 checksum story differs per board: M3A32's `0x4D` is inside the `0x3E/0x3F` sum,
 so a flip must rewrite `0x3E/0x3F`; the two Award boards' bytes are outside the
 `0x10–0x2D` loop, so their flip is checksum-free.  No flip has been performed.
-
