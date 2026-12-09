@@ -9486,7 +9486,8 @@ TcAnalyse (
     At    += 12;
     Length = 0;
     while (((At + Length) < ImageSize) && (Length < 39) &&
-           (Rom[At + Length] != 0) && (Rom[At + Length] != 0x0D))
+           (Rom[At + Length] != 0) && (Rom[At + Length] != 0x0D) &&
+           (Rom[At + Length] >= 0x20) && (Rom[At + Length] <= 0x7E))
     {
       Length++;
     }
