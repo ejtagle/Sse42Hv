@@ -41,12 +41,12 @@
 #   02646863280i[SER   ] com1: FIFO enabled
 #   03110700754i[P2ISA ] write: ELCR2 = 0x00
 # (or `com2: FIFO enabled` / `Switched to scancode set 2`), and no menu marker
-# follows in a 900 s run.  The same image without a SPI device gets further
-# (device log to > 41e9 ticks), so the stall is correlated with the SPI
-# controller's PCI function, not with the flash contents or the menu code.
-# Attempts with the ICH7 backend, the AMD SB backend, a 64/128/256-byte
-# cmosimage, a BX_CMOS_SEED variant, max-ips, and a stock OVMF.fd all stopped
-# before `SSE42HV-BOOTMENU: begin`.  The old pre-0009 log in
+# follows in a 900 s run.  A no-SPI control of the same image reached only
+# ~11e9 ticks in 180 s (no menu); a fresh no-SPI image reached ~41e9 in a 240 s
+# warm-up (no menu).  The SPI runs stall at ~26.5e9 ticks.  Attempts with the
+# ICH7 backend, the AMD SB backend, a 64/128/256-byte cmosimage, a
+# BX_CMOS_SEED variant, max-ips, and a stock OVMF.fd all stopped before
+# `SSE42HV-BOOTMENU: begin`.  The old pre-0009 log in
 # docs/logs/vtx-enable-bochs.txt reached the menu and logged NOT_LOCKED, which
 # is the control showing the menu itself still runs on that tree.
 #

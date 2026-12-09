@@ -170,8 +170,10 @@ series applied with `git apply`, 0010 after 0009, no conflict):
 * **what the full menu did not do:** with `BX_ICH7_SPI=1` (and equally with
   `BX_AMD_SPI=1`) the release image boots SeaBIOS and DUET but stalls before
   the first `SSE42HV-BOOTMENU: begin` line; the last device log is
-  `com1: FIFO enabled` / `ELCR2 = 0x00`.  Without a SPI device the same image
-  gets further.  Attempts with 64/128/256-byte `cmosimage`, a seeded-CMOS
+  `com1: FIFO enabled` / `ELCR2 = 0x00`.  A no-SPI control of the same image
+  also did not reach the menu in 180 s; the SPI runs stall at ~26.5e9 ticks,
+  and a fresh no-SPI image reached ~41e9 in a 240 s warm-up run, also without a
+  menu.  Attempts with 64/128/256-byte `cmosimage`, a seeded-CMOS
   variant, 2–4 G instructions/s and a stock `OVMF.fd` all stopped before the
   menu.  This is an emulator/firmware-boot interaction, not a menu-code
   failure: the old pre-0009 log in `docs/logs/vtx-enable-bochs.txt` reached the
