@@ -1,0 +1,35 @@
+# SVM deferred launch with a dedicated host stack: final local run
+#
+# bochs-patched.exe (BX_SUPPORT_SVM 1), BX_SVM_IOPM_ALL_CPL=1,
+# cpu: count=2, model=turion64_tyler, OVMF out/final/OVMF-ci-launcher.fd.
+# Branch feat/svm-phase5b + this round's working tree.
+#
+# The launch frame is now on the per-CPU host stack.  The first #VMEXIT is a
+# real SVM exit code (0x72 CPUID) whose exit path and HSAVE RIP are inside the
+# relocated copy, and the old caller-stack frame range is measured as fully
+# overwritten by the guest's own stack while the host frame is untouched.
+#
+# After that exit the guest runs the firmware's post-EBS path but does not
+# reach the launcher's COM1 write; see docs/SVM_DESIGN.md section 15.11.
+
+## COM2: the launch
+[Sse42Hv] SVM: launch copy orig=0x3EC2C000 new=0x3EB12000 size=0x11A000, identity PML4=0x3FB60000 (both EfiReservedMemoryType, below 4 GiB)
+[Sse42Hv] SVM: relocated call PASS - probe ran at 0x3EB242FB, copy 0x3EB12000..0x3EC2C000, original 0x3EC3E2F0; SvmDeferredLaunch 0x3EC3E478 relocates to 0x3EB24478
+[Sse42Hv] SVM: deferred launch ARMED (Success) - relocated copy 0x3EB12000, identity PML4 0x3FB60000, ExitBootServices hook Success
+[Sse42Hv] SVM: TEST marker protocol published (Success) so the CI launcher can reach ExitBootServices on an AMD machine
+[Sse42Hv] SVM identity map: PASS - host CR3 0x3FC01000 -> 0x3FB60000 (identity PML4), guest installed CR3 0x3F94E000, cpuid=1 hlt=1 other=0, guest marker=0xC3D1D0A5, exit-path rip=0x3EC69B57 (in copy=0)
+[Sse42Hv] SVM: staying resident - the armed deferred launch and its ExitBootServices wrapper live in this image
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001H[Sse42Hv] SVM: ExitBootServices handoff - copy-sync drift=0, calling SvmDeferredLaunch through the relocated address 0x3EB24478 (DXE image 0x3EC3E478, copy base 0x3EB12000)
+[Sse42Hv] SVM: deferred launch - entry rip=0x3EB24499 (in copy=1), guest rip=0x0 cr3=0x3FC01000, host identity CR3=0x3FB60000, VMCB=0x3F944000, exit path copy=0x3EB12000..0x3EC2C000
+[Sse42Hv] SVM: launch prepare - guest rip=0x3EB245BA rsp=0x3FE7F5A0 rflags=0x46 cr0=0x80010033 cr3=0x3FC01000 cr4=0x668 efer=0x1500 tpr=0
+[Sse42Hv] SVM: launch frame DIAG - guest rsp at exit=0x3FE7EE90, guest rip at exit=0x3F07A005; caller-stack frame would be 0x3FE7F510..0x3FE7F598, overwritten bytes=0x708; host frame 0x3F95BE78..0x3F95BF00, overlap=0x0; canonical exitcode=0x72 recorded=0x[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x72 - exit path rip=0x3EB4FB57 (in copy=1, copy 0x3EB12000..0x3EC2C000), HSAVE rip=0x3EB13463, host CR3=0x3FB60000, guest CR3=0x3FC01000
+[Sse42Hv] SVM: CPU0 I/O #10 IN port=0x3FE size=1 value=0x30 len=1 rip=0x3EA64CAA exitinfo1=0x3FE0211
+[Sse42Hv] SVM: CPU0 I/O #11 IN port=0x3FC size=1 value=0x3 len=1 rip=0x3EA64CAA exitinfo1=0x3FC0211
+[Sse42Hv] SVM: CPU0 I/O #12 IN port=0x3FD size=1 value=0x60 len=1 rip=0x3EA64CAA exitinfo1=0x3FD0211
+[Sse42Hv] SVM: CPU0 I/O #13 IN port=0x2FE size=1 value=0x30 len=1 rip=0x3EA64CAA exitinfo1=0x2FE0211
+
+[The guest then repeats PciSioSerialDxe's serial-port probe at RIP=0x3EA64CAA:
+ IN 0x3FE/0x3FC/0x3FD/0x2FE/0x2FC/0x2FD, ~6 exits per iteration.  The full
+ capture is 335,177 bytes and 3210 COM2 lines; it contains no CI-LAUNCHER
+ post-EBS line and no COM1 write.  See docs/SVM_DESIGN.md section 15.11.]
+

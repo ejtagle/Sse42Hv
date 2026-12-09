@@ -32,11 +32,34 @@
 #  AsmSvmLaunchGuest() is the deferred launch (SvmHost.c).  Its guest is the
 #  context that CALLED it - the firmware and the payload that reached
 #  ExitBootServices - so it must NOT load registers from GuestState: it captures
-#  the caller's RIP/RSP/RFLAGS, has SvmLaunchGuestPrepare() fill the VMCB from
-#  the LIVE CPU state, restores the caller's non-volatile registers and VMRUNs.
-#  The guest's first instruction is then the instruction after the `call`, in
-#  guest mode, with the caller's register file - exactly what the VT-x
-#  AsmVmxLaunchTrampoline does with a VMCS.
+#  the caller's RIP/RSP/RFLAGS, switches RSP to the per-CPU HOST stack,
+#  has SvmLaunchGuestPrepare() fill the VMCB from the LIVE CPU state, restores
+#  the caller's non-volatile registers and VMRUNs.  The guest's first
+#  instruction is then the instruction after the `call`, in guest mode, with the
+#  caller's register file - exactly what the VT-x AsmVmxLaunchTrampoline does
+#  with a VMCS.
+#
+#  WHY THE STACK SWITCH IS PART OF THE TRAMPOLINE
+#  ==============================================
+#  VT-x saves and restores HOST_RSP from the VMCS, so the VMM names its host
+#  stack in a field.  SVM has no such field: VMRUN saves the *current* RSP to
+#  VM_HSAVE_PA and #VMEXIT restores exactly that RSP.  A resume frame left on
+#  the caller's stack is therefore under the guest's stack - the guest's RSP is
+#  the caller's - and the guest's own calls overwrite it before the first exit.
+#  This trampoline arranges the host stack BEFORE `vmrun`: it switches to the
+#  dedicated per-CPU stack, builds the frame there, and every #VMEXIT returns to
+#  that frame.  The guest's RSP is still captured from the caller and is never
+#  changed by the switch.
+#
+#  FRAME ALIGNMENT
+#  ===============
+#  HostStackTop is 16-byte aligned (page-aligned block + 0x8000 - 0x100; pinned
+#  by SvmVcpuPrepare).  The 0x88-byte prologue leaves RSP at 8 mod 16, the ABI's
+#  function-entry alignment, so a `sub` of 8 mod 16 before each `call` puts the
+#  call site at 0 mod 16 and the callee at 8 mod 16.  The same sub/add brackets
+#  every call, and the two entry frames (run loop and launch) end at the same
+#  8-mod-16 alignment so the shared .Lspill block's `sub $0x28` is correct for
+#  both.
 #
 #  Both entry points keep their four argument slots at the same frame offsets
 #  (0x00 VmcbPhysical, 0x08 VmcbVirtual, 0x10 GuestState, 0x18 CpuIndex) and a
@@ -206,27 +229,37 @@ ASM_PFX(AsmSvmVmrunReturnPc):
 
 # -----------------------------------------------------------------------------
 # UINTN AsmSvmLaunchGuest(UINT64 VmcbPhysical, VOID *VmcbVirtual,
-#                         VOID *GuestState, UINTN CpuIndex)
+#                         VOID *GuestState, UINTN CpuIndex, UINTN HostStackTop)
 #
-# Frame (RSP-relative; 0x88 bytes plus the return address):
+# Frame (RSP-relative on the HOST stack; 0x88 bytes, no return address):
 #   0x00 VmcbPhysical   0x08 VmcbVirtual   0x10 GuestState   0x18 CpuIndex
-#   0x20 stop kind (=1) 0x28 pad
+#   0x20 stop kind (=1) 0x28 scratch (the shared spill block's guest R11 slot)
 #   0x30 captured RFLAGS  0x38 captured RSP  0x40 captured RIP
 #   0x48 saved R15  0x50 R14  0x58 R13  0x60 R12
 #   0x68 saved RDI  0x70 RSI  0x78 RBX  0x80 RBP
-#   0x88 return address
 # -----------------------------------------------------------------------------
 ASM_GLOBAL ASM_PFX(AsmSvmLaunchGuest)
 ASM_PFX(AsmSvmLaunchGuest):
     #
     # Capture the caller's context BEFORE touching any register the guest will
     # continue with: [RSP] is the return address - the guest's first
-    # instruction - and RSP+8 is the stack the continuation expects.
+    # instruction - and RSP+8 is the stack the continuation expects.  Only
+    # volatile registers are used, so the caller's callee-saved file is still
+    # intact when it is pushed to the host stack below.
     #
     mov    (%rsp), %rax            # captured RIP
     lea    0x8(%rsp), %r10         # captured RSP
     pushfq
     pop    %r11                    # captured RFLAGS
+
+    #
+    # Switch to this CPU's dedicated host stack BEFORE the frame is built.  The
+    # fifth argument is at [RSP+0x28] in the Microsoft x64 convention (32-byte
+    # shadow space, then one 8-byte argument).  The load reads the OLD RSP's
+    # memory and writes RSP, and x86 evaluates the effective address before the
+    # destination register is written.
+    #
+    mov    0x28(%rsp), %rsp        # RSP = HostStackTop (16-byte aligned)
 
     push   %rbp
     push   %rbx
@@ -248,6 +281,8 @@ ASM_PFX(AsmSvmLaunchGuest):
 
     #
     # Record the host RSP at the VMRUN instruction (same evidence as the loop's).
+    # With this frame that is the dedicated host stack, which is exactly the
+    # value SVM_HSAVE.RSP must hold.
     #
     lea    ASM_PFX(gSvmVmrunRsp)(%rip), %rax
     mov    %r9, %rcx
@@ -257,29 +292,32 @@ ASM_PFX(AsmSvmLaunchGuest):
     # SvmLaunchGuestPrepare(VmcbPhysical, VmcbVirtual, GuestState, CpuIndex,
     #                       GuestRip, GuestRsp, GuestRflags)
     # MS x64: RCX, RDX, R8, R9 then three stack arguments; the caller reserves
-    # 32 bytes of home space and RSP must be 16-byte aligned before the call.
+    # 32 bytes of home space.  Frame RSP is 8 mod 16, so subtract 0x48 (8 mod
+    # 16) to put the call site at 0 mod 16: the callee enters at 8 mod 16, the
+    # ABI's requirement on both sides.
     #
-    sub    $0x40, %rsp
-    mov    0x40+F_VMCB_PA(%rsp),     %rcx
-    mov    0x40+F_VMCB_VA(%rsp),     %rdx
-    mov    0x40+F_GUEST_STATE(%rsp), %r8
-    mov    0x40+F_CPU_INDEX(%rsp),   %r9
-    mov    0x40+0x40(%rsp), %rax           # captured RIP
+    sub    $0x48, %rsp
+    mov    0x48+F_VMCB_PA(%rsp),     %rcx
+    mov    0x48+F_VMCB_VA(%rsp),     %rdx
+    mov    0x48+F_GUEST_STATE(%rsp), %r8
+    mov    0x48+F_CPU_INDEX(%rsp),   %r9
+    mov    0x48+0x40(%rsp), %rax           # captured RIP
     mov    %rax, 0x20(%rsp)
-    mov    0x40+0x38(%rsp), %rax           # captured RSP
+    mov    0x48+0x38(%rsp), %rax           # captured RSP
     mov    %rax, 0x28(%rsp)
-    mov    0x40+0x30(%rsp), %rax           # captured RFLAGS
+    mov    0x48+0x30(%rsp), %rax           # captured RFLAGS
     mov    %rax, 0x30(%rsp)
     call   ASM_PFX(SvmLaunchGuestPrepare)
-    add    $0x40, %rsp
+    add    $0x48, %rsp
     test   %eax, %eax
     jnz    .Llaunch_return
 
     #
     # Restore the caller's non-volatile registers (the C call preserved them by
-    # ABI, and this frame saved them at entry), then VMRUN.  The guest continues
-    # at the captured RIP with this register file: the launch is a capture of
-    # the caller, not a synthetic context.
+    # ABI, and this frame saved them at entry), then VMRUN with RSP still on the
+    # host stack.  The guest continues at the captured RIP with the captured RSP
+    # and this register file: the launch is a capture of the caller, not a
+    # synthetic context.
     #
     mov    0x48(%rsp), %r15
     mov    0x50(%rsp), %r14
@@ -391,10 +429,14 @@ ASM_PFX(AsmSvmLaunchReturnPc):
 
 # -----------------------------------------------------------------------------
 # The launch unwind (also the prepare-failure path, where RAX already holds the
-# status).  RAX is preserved across the restore in R11D, which is volatile.
+# status).  The frame, the saved callee registers and the caller's RSP/RIP all
+# live on the host stack; return to the caller's stack with the exact state a
+# normal `ret` would produce.  The guest may have overwritten the original
+# return-address slot below its RSP, so the slot is rewritten from the frame
+# before `ret`; RAX (the status) is never touched.
 # -----------------------------------------------------------------------------
 .Llaunch_return:
-    mov    %eax, %r11d
+    mov    %eax, %eax               # zero-extend the status in RAX
     mov    0x48(%rsp), %r15
     mov    0x50(%rsp), %r14
     mov    0x58(%rsp), %r13
@@ -403,8 +445,11 @@ ASM_PFX(AsmSvmLaunchReturnPc):
     mov    0x70(%rsp), %rsi
     mov    0x78(%rsp), %rbx
     mov    0x80(%rsp), %rbp
-    add    $0x88, %rsp
-    mov    %r11d, %eax
-    ret
+    mov    0x38(%rsp), %r10         # caller RSP (the guest's RSP)
+    mov    0x40(%rsp), %r11         # caller RIP (the guest's first instruction)
+    mov    %r10, %rsp               # back to the caller's stack
+    sub    $8, %rsp
+    mov    %r11, (%rsp)             # restore the return address slot
+    ret                             # RAX = status, RSP = caller RSP
 
 #endif // SSE42HV_SVM_LAUNCH

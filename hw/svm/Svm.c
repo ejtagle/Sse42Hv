@@ -1069,6 +1069,15 @@ SvmVcpuPrepare (
   Vcpu->Data   = (UINT8 *)Vcpu->Block + SVM_VCPU_DATA_PAGE  * EFI_PAGE_SIZE;
   Vcpu->Idt    = (UINT8 *)Vcpu->Block + SVM_VCPU_IDT_PAGE   * EFI_PAGE_SIZE;
   Vcpu->Decoy  = (UINT8 *)Vcpu->Block + SVM_VCPU_DECOY_PAGE * EFI_PAGE_SIZE;
+  //
+  // Phase 5c: the launch host stack, in this CPU's runtime block so it is
+  // identity-mapped by construction (the block is below 4 GiB) and survives
+  // ExitBootServices.  HostStackTop is the RSP VMRUN runs on; the top 0x100
+  // bytes are the VT-x-style guard and are never used by a frame.
+  //
+  Vcpu->HostStack    = (UINT8 *)Vcpu->Block +
+                       SVM_VCPU_HOST_STACK_PAGE * EFI_PAGE_SIZE;
+  Vcpu->HostStackTop = Vcpu->HostStack + SVM_VCPU_HOST_STACK_TOP;
 
   BlockPa = VmxHostVaToPa (Vcpu->Block);
   Vcpu->BlockPhysical          = BlockPa;
@@ -1089,6 +1098,23 @@ SvmVcpuPrepare (
             "(vmcb=0x%Lx hsave=0x%Lx code=0x%Lx)\n",
             (UINT64)CpuIndex, Vcpu->Published.VmcbPhysical,
             Vcpu->Published.HsavedPhysical, Vcpu->Published.CodePhysical));
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // The host stack must be exactly where the identity map says it is, and its
+  // top must be 16-byte aligned: the trampoline switches RSP to HostStackTop
+  // and then builds a frame whose every call site is ABI aligned.  A mismatch
+  // here is a refusal, not a stack that "probably works".
+  //
+  if ((VmxHostVaToPa (Vcpu->HostStack) !=
+       (Vcpu->BlockPhysical + SVM_VCPU_HOST_STACK_PAGE * EFI_PAGE_SIZE)) ||
+      (((UINTN)Vcpu->HostStackTop & 0xF) != 0)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%lu host stack is not identity mapped or not "
+            "16-byte aligned (va=0x%Lx pa=0x%Lx top=0x%Lx)\n",
+            (UINT64)CpuIndex, (UINT64)(UINTN)Vcpu->HostStack,
+            VmxHostVaToPa (Vcpu->HostStack), (UINT64)(UINTN)Vcpu->HostStackTop));
     return EFI_DEVICE_ERROR;
   }
 
@@ -3163,12 +3189,16 @@ SvmHandleMsrExit (
 
   if (!IsWrite) {
     Vcpu->MsrLastReadValue = Value;
-    if (SvmGuestIs64Bit (Vmcb)) {
-      X86SetGpr64 (REG_RAX, Value);
-    } else {
-      X86SetGpr32 (REG_RAX, (UINT32)Value);
-      X86SetGpr32 (REG_RDX, (UINT32)(Value >> 32));
-    }
+    //
+    // RDMSR always writes EDX:EAX, in 64-bit mode too.  Writing the full
+    // 64-bit value to RAX and leaving RDX untouched is wrong: the guest's
+    // EDX keeps whatever it held before (a CPUID vendor word, in the run
+    // that found this), and a timer/APIC path that composes EDX:EAX gets a
+    // non-canonical base address.  Both 32-bit halves are written so the
+    // architectural zero-extension to RDX:RAX happens on every guest width.
+    //
+    X86SetGpr32 (REG_RAX, (UINT32)Value);
+    X86SetGpr32 (REG_RDX, (UINT32)(Value >> 32));
   }
 
   Guest->OrigRip += Length;
@@ -4020,7 +4050,7 @@ SvmM3aBuildGuest (
   per 2-MiB region the block occupies -> PT, identity entries for everything,
   and one PTE overridden so that virtual DecoyVa resolves to the data page.
 
-  Two PT pages (12 and the spare page) cover the case where the 16-page block
+  Two PT pages (12 and the spare page) cover the case where the per-CPU block
   straddles a 2-MiB boundary, which AllocatePages does not prevent.
 **/
 STATIC

@@ -2145,6 +2145,143 @@ contains exactly **8** SVM instructions (three `vmrun`, plus `vmmcall`,
 `vmload`, `vmsave`, `stgi`, `clgi`) - the positive/negative pair is intact.
 `svm-profiles.yml` re-measures both builds in CI.
 
+
+## 15.11 The host stack, the RDMSR width, and the next gate
+
+The previous round ended at the first #VMEXIT of the deferred launch: the
+trampoline read the copy base (`0x3EB12000`) as the exit code, then resumed the
+guest from that corrupted frame and the firmware took a canonical fault.  This
+round proves the mechanism, gives the SVM launch the host stack VT-x has always
+had, fixes the next gate the launch exposed, and records where it stops now.
+
+### 15.11.1 The mechanism, measured
+
+`AsmSvmLaunchGuest` used to build its resume frame on the caller's stack at
+`[caller RSP - 0x88, caller RSP)`, while the guest's RSP is the caller's
+`RSP + 8`.  The two ranges overlap by construction.  The final run measures it
+with the canonical VMCB (the page `VMRUN` was actually given in RAX, so its save
+area is the CPU's own record, not something the exit path read back):
+
+```
+[Sse42Hv] SVM: launch prepare - guest rip=0x3EB245BA rsp=0x3FE7F5A0 ...
+[Sse42Hv] SVM: launch frame DIAG - guest rsp at exit=0x3FE7EE90, guest
+          rip at exit=0x3F07A005; caller-stack frame would be
+          0x3FE7F510..0x3FE7F598, overwritten bytes=0x708; host frame
+          0x3F95BE78..0x3F95BF00, overlap=0x0; canonical exitcode=0x72
+[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x72 - exit path
+          rip=0x3EB4FB57 (in copy=1), HSAVE rip=0x3EB13463, host
+          CR3=0x3FB60000, guest CR3=0x3FC01000
+```
+
+The guest's RSP at the first exit is `0x708` below the old frame's top, so its
+own pushes had overwritten the whole 0x88-byte frame (and 0x680 bytes below
+it).  The same measurement shows the new host frame untouched: the guest RSP is
+not in `[0x3F95BE78, 0x3F95BF00)`.  The first exit code is now a real SVM exit
+code (`0x72`, CPUID), the exit path and HSAVE RIP are inside the relocated
+copy, and the host CR3 is the identity map while the guest CR3 is the
+firmware's.  This is the confirmation the previous round lacked; the fix was
+not built on a guess.
+
+The architectural asymmetry is worth stating in the design: **VT-x saves and
+restores `HOST_RSP` from the VMCS, so the host stack is a field the VMM names;
+SVM's `VMRUN` uses whatever RSP is, and `#VMEXIT` returns to it.**  On VT-x the
+stack switch is described to the CPU; on SVM it has to be arranged before the
+instruction.  That is why the SVM fix is a trampoline change, not a VMCB field.
+
+### 15.11.2 The host stack
+
+One host stack per CPU, in the same `EfiRuntimeServicesData` VCPU block as the
+VMCB and HSAVE page:
+
+* **location**: `SVM_VCPU_HOST_STACK_PAGE` (16) of the per-CPU block; the block
+  grows from 16 to 24 pages, so pages 16..23 are the stack and page 15 remains
+  the M3a spare page table;
+* **size**: 8 pages = **32 KiB**, the same `VMX_HOST_STACK_SIZE` the VT-x twin
+  uses.  The exit path is C (CPUID, I/O, MSR and HLT handlers, including
+  `DEBUG` printing), not a handful of instructions; a 4 KiB page would be a
+  guess.  The top `0x100` bytes are the VT-x-style guard, so `RSP` starts at
+  `base + 0x8000 - 0x100` and never at the top edge;
+* **mapping**: the block is allocated below 4 GiB, and `SvmVcpuPrepare()`
+  checks `VmxHostVaToPa(HostStack)` equals the block's physical address, so the
+  identity PML4 (0..4 GiB) maps it.  A mismatch is a refusal;
+* **alignment**: the block is page aligned and the top is 16-byte aligned
+  (`0x8000 - 0x100`).  The trampoline's 0x88-byte prologue leaves RSP at
+  8 mod 16, the ABI's function-entry alignment; every call site subtracts
+  8 mod 16 before `call`, so the callee enters at 8 mod 16.  The run-loop frame
+  ends at the same alignment, so the shared spill/dispatch block is correct for
+  both entry points;
+* **the switch**: `SvmDeferredLaunch()` passes `HostStackTop` as the fifth
+  argument.  The trampoline captures the caller's RIP/RSP/RFLAGS, loads RSP
+  from that argument, builds the frame on the host stack, calls
+  `SvmLaunchGuestPrepare()`, restores the caller's non-volatile registers and
+  `VMRUN`s with RSP still on the host stack.  The guest's RSP is the captured
+  caller's RSP and is never changed.  On the host unwind the trampoline writes
+  the caller's return address back at `[caller RSP - 8]` (the guest may have
+  overwritten it) and `ret`s, so the caller's stack is exactly as a normal
+  return would leave it.
+
+### 15.11.3 The next gate the launch exposed: RDMSR width
+
+With the frame intact the launch entered the guest and its first exit was a
+CPUID.  The next fault was precise: a #GP at `LocalApicTimerDxe`'s
+`WriteLocalApicReg` (`rip=0x3F079D76`) with
+`RAX=0x69746E65FEE00000` - the low half was the correct APIC base, the high
+half was the CPUID vendor word left in RDX.  `SvmHandleMsrExit()` wrote the full
+64-bit value to RAX for a 64-bit guest and never wrote RDX; `RDMSR` always
+writes `EDX:EAX`, so the APIC-base read produced a non-canonical address.  The
+fix writes both 32-bit halves on every guest width.  The same pass also
+inherits the live FS/GS bases into the VMCB segment records and the live CR8
+into `IntCtl.V_TPR`; the latter is 0 on this firmware (EDK II implements
+TPL_HIGH by disabling interrupts) but is the architecture's guest TPR.
+
+### 15.11.4 Where it stops now, and the single next gate
+
+After the RDMSR fix the guest runs; the first exit is still `0x72` and no
+exception exit occurs.  What the VMM sees next is a repeat of **PciSioSerialDxe's
+serial-port probe** at `rip=0x3EA64CAA`:
+
+```
+[Sse42Hv] SVM: CPU0 I/O #10 IN port=0x3FE size=1 value=0x30 ...
+[Sse42Hv] SVM: CPU0 I/O #11 IN port=0x3FC size=1 value=0x3  ...
+[Sse42Hv] SVM: CPU0 I/O #12 IN port=0x3FD size=1 value=0x60 ...
+[Sse42Hv] SVM: CPU0 I/O #13 IN port=0x2FE size=1 value=0x30 ...
+[Sse42Hv] SVM: CPU0 I/O #14 IN port=0x2FC size=1 value=0x3  ...
+[Sse42Hv] SVM: CPU0 I/O #15 IN port=0x2FD size=1 value=0x20 ...
+```
+
+and no COM1 write: the launcher never regains control, so there is still no
+`CI-LAUNCHER: guest CPUID.40000000H` line.  The VMM is not corrupting the
+first exit; the guest is stuck in a firmware serial-port path after the launch.
+
+**The single next gate: the guest does not return from the firmware's
+post-`VMRUN` `gBS->RestoreTPL`/`ExitBootServices` path to the launcher; it
+repeats PciSioSerialDxe's serial-port probe instead.**  The next measurement
+must name why that firmware driver runs in a loop (its timer event being
+dispatched while the firmware is still tearing down, or a UART status the
+handler returns that keeps it polling); only then can M3's payload marker be
+reached.
+
+### 15.11.5 VT-x regression and the shipped profile
+
+**VT-x regression.**  The same launcher rebuilt without `-SvmLaunch` was run
+on `core2_penryn_t9600` (2 CPUs).  The deferred `VMLAUNCH` fired from the
+launcher's `ExitBootServices`: `launching BSP guest (VMLAUNCH, deferred)`,
+`guest cpuid(1) raw: eax=0x1067A ...`, `guest CPUID hypervisor leaf OK`,
+`ExitBootServices callback FIRED (launched=1)`, `exit-summary why=ebs
+total=146 ... cpu-exits 0=119 1=27`, and `ExitBootServices: host state is in
+reserved memory - VM-exits remain fully operational`.  COM1 captured two
+post-EBS bytes (`IR`) after the `calling ExitBootServices` line: the output
+path is alive, but the full launcher string is still not captured locally, so
+the hosted `boot` arm remains the authority for that string.  The launch itself
+is not regressed.
+
+**The shipped profile.**  `build-profiles.ps1 -Profiles prod` built it
+warning-free at **631,104 B** with **0** `vmrun`/`vmload`/`vmsave`/`vmmcall`/
+`stgi`/`clgi`; the same build with `-SvmLaunch` is **695,712 B** and contains
+exactly **8** SVM instructions (three `vmrun`, plus `vmmcall`, `vmload`,
+`vmsave`, `stgi`, `clgi`).  The positive/negative pair is intact; the CI
+`svm-profiles` arm re-measures both.
+
 ## Appendix A: evidence collected in this round
 
 Phase 1 (the scaffold) rows first, then the phase-2 rows, then the phase-3

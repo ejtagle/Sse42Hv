@@ -63,6 +63,14 @@
 #define SVM_MSR_EFER                 0x00000000C0000080ULL
 #define SVM_MSR_VM_CR                0x00000000C0010114ULL
 #define SVM_MSR_VM_HSAVE_PA          0x00000000C0010117ULL
+//
+// FS/GS bases are architectural guest state that the VMCB holds in the segment
+// records; VMRUN does not preserve the live MSRs for the guest.  A
+// capture-and-launch guest must inherit them, or a firmware that uses a
+// non-zero base continues on the wrong address.
+//
+#define SVM_MSR_FS_BASE              0x00000000C0000100ULL
+#define SVM_MSR_GS_BASE              0x00000000C0000101ULL
 
 //
 // The rest of the MSR surface this backend takes a position on.  The numbers
@@ -708,7 +716,7 @@ typedef struct {
 // to the 36-bit physical-address limit this CPU generation supports.
 //
 #define SVM_MAX_VCPU             64
-#define SVM_VCPU_BLOCK_PAGES     16
+#define SVM_VCPU_BLOCK_PAGES     24
 #define SVM_VCPU_VMCB_PAGE       0
 #define SVM_VCPU_HSAVE_PAGE      1
 #define SVM_VCPU_IOPM_PAGE       2   ///< 3 pages (12 KiB + 3 bits)
@@ -728,6 +736,29 @@ typedef struct {
 #define SVM_VCPU_DECOY_PAGE      13  ///< X's frame if the host CR3 were used
 #define SVM_VCPU_IDT_PAGE        14  ///< the injection guest's own IDT (2 KiB)
 #define SVM_VCPU_SPARE_PAGE      15
+//
+// Phase 5c: the deferred launch's HOST stack.  VMRUN does not take a host RSP
+// operand and #VMEXIT does not switch stacks: the host stack is simply
+// whatever RSP is when VMRUN executes, and the exit returns to it.  VT-x has
+// VMCS_HOST_RSP, so its host stack is a field; SVM has to arrange the stack
+// *before* the instruction.  The launch trampoline therefore switches to this
+// per-CPU range before it builds its resume frame, so the guest - whose RSP is
+// the caller's - can never overwrite that frame.
+//
+// 32 KiB per CPU, the VT-x host-stack size (VMX_HOST_STACK_SIZE): the exit
+// path runs C (CPUID, I/O, MSR and HLT handlers, including DEBUG printing), not
+// a handful of instructions, and the observed UEFI call depth is several KiB.
+// 8 pages are cheap in a block that is already runtime-typed and below 4 GiB.
+// The top 0x100 bytes are left unused, like the VT-x slot: RSP starts at
+// top - 0x100, so a frame can never sit exactly at the top edge.  The range is
+// page aligned inside the block, and the block is forced below 4 GiB, so the
+// identity PML4 (0..4 GiB) maps it.
+//
+#define SVM_VCPU_HOST_STACK_PAGE  16
+#define SVM_VCPU_HOST_STACK_PAGES 8
+#define SVM_VCPU_HOST_STACK_SIZE  (SVM_VCPU_HOST_STACK_PAGES * EFI_PAGE_SIZE)
+#define SVM_VCPU_HOST_STACK_GUARD 0x100
+#define SVM_VCPU_HOST_STACK_TOP   (SVM_VCPU_HOST_STACK_SIZE - SVM_VCPU_HOST_STACK_GUARD)
 
 //
 // M2 guest: the values and the encoding.
@@ -782,6 +813,8 @@ typedef struct {
 typedef struct {
   SVM_VCPU_PUBLISHED  Published;   ///< mirrored by SvmPublishVcpu()
   VOID                *Block;
+  UINT8               *HostStack;    ///< phase 5c: per-CPU launch host stack VA
+  UINT8               *HostStackTop; ///< RSP the launch trampoline switches to
   SVM_VMCB            *Vmcb;       ///< VA of Published.VmcbPhysical
   UINT8               *Hsaved;     ///< VA of Published.HsavedPhysical
   UINT8               *Code;
@@ -1751,13 +1784,18 @@ SvmLaunchGuestPrepare (
   @param[in] VmcbVirtual   Host VA of the same page (identity mapped).
   @param[in] GuestState    This CPU's GUEST_CPU_STATE slot.
   @param[in] CpuIndex      Logical CPU index.
+  @param[in] HostStackTop  This CPU's launch host stack top (16-byte aligned,
+                           identity mapped).  VMRUN runs with RSP here; the
+                           resume frame lives on that stack, never on the
+                           caller's, so the guest cannot overwrite it.
 **/
 UINTN
 AsmSvmLaunchGuest (
   IN UINT64  VmcbPhysical,
   IN UINT64  VmcbVirtual,
   IN VOID    *GuestState,
-  IN UINTN   CpuIndex
+  IN UINTN   CpuIndex,
+  IN UINTN   HostStackTop
   );
 
 /**

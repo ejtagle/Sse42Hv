@@ -180,6 +180,26 @@ SvmCurrentRip (
 }
 
 /**
+  The live task-priority register (CR8).  VMCS has no counterpart: on VT-x the
+  guest's TPR is a guest-state field, while on SVM it is the VMCB Control
+  Area's V_TPR (IntCtl bits 0..7).  A capture launch must inherit it: the
+  caller raises TPL to HIGH around the launch, and a guest started with
+  V_TPR=0 would take the timer interrupt inside that critical section and
+  storm (measured before this fix).
+**/
+STATIC
+UINT8
+SvmReadTpr (
+  VOID
+  )
+{
+  UINT64  Cr8;
+
+  __asm__ __volatile__ ("mov %%cr8, %0" : "=r" (Cr8));
+  return (UINT8)(Cr8 & 0xF);
+}
+
+/**
   Return the RIP this function is executing at, as a value.  Called through
   SvmHostRelocated() it answers from the relocated copy; called directly it
   answers from the DXE image.  No data is touched, so the copy needs no sync.
@@ -639,10 +659,12 @@ SvmLaunchGuestPrepare (
   Vmcb->Control.Intercept = SVM_INTERCEPT_HLT | SVM_INTERCEPT_SHUTDOWN |
                             SVM_INTERCEPT_IO | SVM_INTERCEPT_MSR |
                             SVM_INTERCEPT_CPUID;
+  Vmcb->Control.InterceptExceptions = 0;
   Vmcb->Control.IopmBasePa  = Vcpu->Published.IopmPhysical;
   Vmcb->Control.MsrpmBasePa = Vcpu->Published.MsrpmPhysical;
   Vmcb->Control.GuestAsid   = Vcpu->Published.CpuIndex + 1;
   Vmcb->Control.TlbControl  = 1;           // the guest's CR3 is its own
+  Vmcb->Control.IntCtl      = SvmReadTpr(); // V_TPR = the caller's CR8
   Vmcb->Control.ExitCode    = SVM_EXIT_INVALID;
 
   //
@@ -656,6 +678,15 @@ SvmLaunchGuestPrepare (
   SvmFillFlatSegment (&Vmcb->Save.Ds, AsmReadDs (), SVM_SEG_ATTR_DATA32);
   SvmFillFlatSegment (&Vmcb->Save.Fs, AsmReadFs (), SVM_SEG_ATTR_DATA32);
   SvmFillFlatSegment (&Vmcb->Save.Gs, AsmReadGs (), SVM_SEG_ATTR_DATA32);
+  //
+  // The flat record above sets Base = 0, which is right for the six test
+  // guests but wrong for a capture launch: FS/GS bases are live MSRs the guest
+  // inherits from the caller.  The firmware's ExceptionHandler or CPU-local
+  // state may use a non-zero base, and a guest running with it cleared faults
+  // on an address the host had mapped.
+  //
+  Vmcb->Save.Fs.Base = AsmReadMsr64 (SVM_MSR_FS_BASE);
+  Vmcb->Save.Gs.Base = AsmReadMsr64 (SVM_MSR_GS_BASE);
 
   //
   // GDTR/IDTR come from BaseLib's intrinsics.  The TR is different: BaseLib
@@ -728,6 +759,12 @@ SvmLaunchGuestPrepare (
   mSvmLaunchGuestRip = GuestRip;
   mSvmLaunchGuestRsp = GuestRsp;
   mSvmLaunchGuestCr3 = mSvmGuestCr3;
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] SVM: launch prepare - guest rip=0x%Lx rsp=0x%Lx "
+          "rflags=0x%Lx cr0=0x%Lx cr3=0x%Lx cr4=0x%Lx efer=0x%Lx tpr=%u\n",
+          GuestRip, GuestRsp, GuestRflags, Vmcb->Save.Cr0, Vmcb->Save.Cr3,
+          Vmcb->Save.Cr4, Vmcb->Save.Efer,
+          (UINT32)(Vmcb->Control.IntCtl & 0xFF)));
   return EFI_SUCCESS;
 }
 
@@ -809,13 +846,26 @@ SvmDeferredLaunch (
 
   //
   // The capture is in the trampoline: it records the caller's RIP/RSP/RFLAGS,
-  // calls SvmLaunchGuestPrepare() (which fills the VMCB) and VMRUNs.  On
-  // success this does NOT return as the host: the instruction after the call is
-  // the guest's first instruction, with the firmware's register file and the
-  // firmware's CR3, so the code below runs in guest mode and must do nothing.
+  // switches to this CPU's dedicated host stack, calls
+  // SvmLaunchGuestPrepare() (which fills the VMCB) and VMRUNs from there.  The
+  // guest's RSP stays the caller's; the resume frame is on the host stack, so
+  // the guest cannot overwrite it.  On success this does NOT return as the
+  // host: the instruction after the call is the guest's first instruction,
+  // with the firmware's register file and the firmware's CR3, so the code below
+  // runs in guest mode and must do nothing.
   //
+  if (Vcpu->HostStackTop == NULL) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: deferred launch has no host stack for CPU0 - "
+            "refusing rather than VMRUN on the guest's stack\n"));
+    SvmDisable (SavedEfer);
+    AsmWriteCr3 ((UINTN)HostCr3);
+    return EFI_NOT_READY;
+  }
+
   Result = AsmSvmLaunchGuest (Vcpu->Published.VmcbPhysical,
-                              (UINT64)(UINTN)Vmcb, Guest, CpuIndex);
+                              (UINT64)(UINTN)Vmcb, Guest, CpuIndex,
+                              (UINTN)Vcpu->HostStackTop);
 
   //
   // Which mode is this?  The host runs with the identity map installed above;
@@ -876,8 +926,52 @@ SvmLaunchNoteExit (
   }
   mSvmLaunchExitCount++;
   if (mSvmLaunchExitCount == 1) {
+    SVM_VMCB  *CanonicalVmcb;
+    UINT64    GuestRspAtExit;
+    UINT64    GuestRipAtExit;
+    UINT64    OldFrameBase;
+    UINT64    OldFrameTop;
+    UINT64    OldFrameOverlap;
+    UINT64    HostFrameBase;
+    UINT64    HostFrameTop;
+    UINT64    HostFrameOverlap;
+
     mSvmLaunchHsavedRip = *(volatile UINT64 *)(gSvmVcpu[0].Hsaved +
                                               SVM_VMCB_SAVE_RIP);
+
+    //
+    // DIAGNOSTIC (round 5c), and the measurement that justifies the host
+    // stack.  mSvmLaunchGuestRsp is the caller's RSP + 8, captured before the
+    // switch.  Had the frame stayed on the caller's stack it would occupy
+    // [caller RSP - 0x88, caller RSP) = [GuestRsp - 0x90, GuestRsp - 8).  The
+    // canonical VMCB is the page VMRUN was actually given (RAX), so its save
+    // area is the CPU's own record of the guest's RSP/RIP at this exit -
+    // independent of anything the exit path reads from its frame.  The host
+    // stack range is printed beside it; if the guest RSP is below the old
+    // frame and outside the host stack, the guest's own pushes covered the
+    // frame the old trampoline would have used, while the new frame is intact.
+    //
+    CanonicalVmcb  = gSvmVcpu[0].Vmcb;
+    GuestRspAtExit = CanonicalVmcb->Save.Rsp;
+    GuestRipAtExit = CanonicalVmcb->Save.Rip;
+    OldFrameTop    = mSvmLaunchGuestRsp - 8;      // caller RSP at the `call`
+    OldFrameBase   = OldFrameTop - 0x88;
+    OldFrameOverlap = (OldFrameTop > GuestRspAtExit) ?
+                      (OldFrameTop - GuestRspAtExit) : 0;
+    HostFrameTop    = (UINT64)(UINTN)gSvmVcpu[0].HostStackTop;
+    HostFrameBase   = HostFrameTop - 0x88;
+    HostFrameOverlap = ((GuestRspAtExit >= HostFrameBase) &&
+                        (GuestRspAtExit < HostFrameTop)) ?
+                       (HostFrameTop - GuestRspAtExit) : 0;
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM: launch frame DIAG - guest rsp at exit=0x%Lx, guest "
+            "rip at exit=0x%Lx; caller-stack frame would be 0x%Lx..0x%Lx, "
+            "overwritten bytes=0x%Lx; host frame 0x%Lx..0x%Lx, overlap=0x%Lx; "
+            "canonical exitcode=0x%x recorded=0x%x\n",
+            GuestRspAtExit, GuestRipAtExit, OldFrameBase, OldFrameTop,
+            OldFrameOverlap, HostFrameBase, HostFrameTop, HostFrameOverlap,
+            (UINT32)CanonicalVmcb->Control.ExitCode, ExitCode));
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x%x - exit path "
             "rip=0x%Lx (in copy=%u, copy 0x%Lx..0x%Lx), HSAVE rip=0x%Lx, host "
