@@ -32,4 +32,3 @@
  IN 0x3FE/0x3FC/0x3FD/0x2FE/0x2FC/0x2FD, ~6 exits per iteration.  The full
  capture is 335,177 bytes and 3210 COM2 lines; it contains no CI-LAUNCHER
  post-EBS line and no COM1 write.  See docs/SVM_DESIGN.md section 15.11.]
-
