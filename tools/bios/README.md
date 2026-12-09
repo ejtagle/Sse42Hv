@@ -126,3 +126,35 @@ Not committed: the ROM, `modules/*.bin`, `out/` (decoded modules, audit dumps), 
 logs, `*.pkl`/`*.asm` listings and any `tmp/` scratch — all of it is either third-party or
 regenerable. `modules/manifest.json`, `mm/manifest.json` and `blockmap.csv` *are* committed:
 they are metadata, not payloads.
+
+The VT-x analyser over a corpus, the bit map and labelled transfer (rounds 8–9)
+
+* `corpus_vtx_analyse.py` — runs `vtx_analyse scan` over a manifest of ROMs,
+  hashes every image before/after (and fails if one changes), and writes the
+  JSON, the Markdown table and the committed per-core CSV.  `--csv` produces
+  `docs/VTX_ROM_CORPUS_ROUND9.csv` (round 8's columns plus the bit-map and
+  provenance columns):
+
+```
+python tools/bios/corpus_vtx_analyse.py --manifest tmp/fc/manifest_all.json \
+    --out tmp/fc9/results_r9.json --csv docs/VTX_ROM_CORPUS_ROUND9.csv
+```
+
+* `vtx_revision_transfer.py` — the *only* producer of `inferred_from_revision`
+  records.  It pairs revisions of the same board by vendor + board + BIOS model
+  prefix, orders them by the vendor's own version token, and applies the three
+  conditions (newer answers; same bit unclaimed in the older image's map; older
+  image has no VT item).  The label itself is written by the analyser's
+  `transfer` command, never by this script:
+
+```
+python tools/bios/vtx_revision_transfer.py --results tmp/fc9/results_r9.json \
+    --out tmp/fc9/transfers_r9.json --csv docs/VTX_REVISION_TRANSFERS_ROUND9.csv
+```
+
+* `test_vtx_analyser.py` — the fixture matrix CI runs (bit-map collisions,
+  hidden items, the transfer label and its three conditions), plus the local
+  real-ROM differential.
+* `vtx_rom_analyse_cli.c` — the host harness behind those scripts.  Besides
+  `analyse`/`scan`/`dump-parts` it has `bitmap` (every claim, item by item) and
+  `transfer` (apply a labelled inference to a refused image).

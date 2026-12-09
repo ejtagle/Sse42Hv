@@ -156,6 +156,52 @@ PrintAnalysis (
   printf ("award_item_max=%u\n", (unsigned)Result->AwardItemMax);
   printf ("award_defaults_outside_options=%d\n", (int)Result->AwardDefaultsOutsideOptions);
 
+  //
+  // The setup-item bit map and the hidden/absent classification.
+  //
+  printf ("map_verdict=%s\n", VtxMapVerdictName (Result->MapVerdict));
+  printf ("map_claims=%u\n", (unsigned)Result->MapClaimCount);
+  printf ("map_claims_seen=%u\n", (unsigned)Result->MapClaimsSeen);
+  printf ("map_call_sites=%u\n", (unsigned)Result->MapCallSites);
+  printf ("map_complete=%d\n", (int)Result->MapComplete);
+  printf ("map_truncated=%d\n", (int)Result->MapTruncated);
+  printf ("map_collision_count=%u\n", (unsigned)Result->MapCollisionCount);
+  printf ("map_collision_token=0x%04X\n", (unsigned)Result->MapCollisionToken);
+  printf ("map_collision_bank=%s\n", VtxBankName (Result->MapCollisionBank));
+  printf ("map_collision_index=%u\n", (unsigned)Result->MapCollisionIndex);
+  printf ("map_collision_mask=0x%04X\n", (unsigned)Result->MapCollisionMask);
+  printf ("map_collision_site=%u\n", (unsigned)Result->MapCollisionSite);
+  printf ("presence=%s\n", VtxPresenceName (Result->Presence));
+
+  //
+  // Provenance: derived, or a labelled revision transfer.  The wording is the
+  // one VtxProvenanceWording composes, i.e. exactly what the offer/menu shows.
+  //
+  printf ("provenance=%s\n", VtxProvenanceName (Result->Provenance));
+  printf ("inferred=%d\n", (int)Result->Inferred);
+  printf ("inferred_bank=%s\n", VtxBankName (Result->InferredBank));
+  printf ("inferred_index=%u\n", (unsigned)Result->InferredIndex);
+  printf ("inferred_bit=%u\n", (unsigned)Result->InferredBit);
+  printf ("inferred_mask=0x%04X\n", (unsigned)Result->InferredMask);
+  printf ("inferred_field_width=%u\n", (unsigned)Result->InferredFieldWidth);
+  printf ("inferred_agrees_with_own_token=%d\n", (int)Result->InferredAgreesWithOwnToken);
+  printf ("inferred_source_version=%s\n", Result->InferredSourceVersion);
+  {
+    unsigned int  At;
+
+    printf ("inferred_source_sha256=");
+    for (At = 0; At < 32; At++) {
+      printf ("%02X", (unsigned)Result->InferredSourceSha256[At]);
+    }
+    printf ("\n");
+  }
+  {
+    char  Wording[320];
+
+    VtxProvenanceWording (Result, Wording, sizeof (Wording));
+    printf ("wording=%s\n", Wording);
+  }
+
   printf ("evidence_count=%u\n", (unsigned)Result->EvidenceCount);
   for (Index = 0; Index < Result->EvidenceCount; Index++) {
     const VTX_EVIDENCE *Item = &Result->Evidence[Index];
@@ -300,6 +346,187 @@ CommandDumpParts (
 }
 
 static int
+CommandBitmap (
+  const char  *RomPath
+  )
+{
+  unsigned char     *Rom;
+  size_t            RomSize;
+  VTX_WORKSPACE     Work;
+  VTX_ROM_ANALYSIS  Result;
+  UINT32            Index;
+
+  Rom = ReadFile (RomPath, &RomSize);
+  if (Rom == NULL) {
+    fprintf (stderr, "cannot read %s\n", RomPath);
+    return 2;
+  }
+  memset (&Work, 0, sizeof (Work));
+  Work.DecodeBuffer = (UINT8 *)malloc (CLI_DECODE_BYTES);
+  Work.DecodeSize   = CLI_DECODE_BYTES;
+  if (Work.DecodeBuffer == NULL) {
+    fprintf (stderr, "out of memory\n");
+    free (Rom);
+    return 2;
+  }
+  (void)VtxRomAnalyse ((const UINT8 *)Rom, (UINTN)RomSize, NULL, 0, &Work, &Result);
+
+  printf ("rom=%s\n", RomPath);
+  printf ("core=%s\n", VtxCoreName (Result.Core));
+  printf ("map_verdict=%s\n", VtxMapVerdictName (Result.MapVerdict));
+  printf ("map_claims=%u\n", (unsigned)Result.MapClaimCount);
+  printf ("map_claims_seen=%u\n", (unsigned)Result.MapClaimsSeen);
+  printf ("map_call_sites=%u\n", (unsigned)Result.MapCallSites);
+  printf ("map_complete=%d\n", (int)Result.MapComplete);
+  printf ("map_truncated=%d\n", (int)Result.MapTruncated);
+  printf ("target_bank=%s\n", VtxBankName (Result.Bank));
+  printf ("target_index=%u\n", (unsigned)Result.CmosIndex);
+  printf ("target_bit=%u\n", (unsigned)Result.CmosBit);
+  printf ("target_mask=0x%04X\n", (unsigned)Result.CmosMask);
+  printf ("presence=%s\n", VtxPresenceName (Result.Presence));
+  printf ("claim_count=%u\n", (unsigned)Result.MapClaimCount);
+  for (Index = 0; Index < Result.MapClaimCount; Index++) {
+    const VTX_SETUP_CLAIM *Claim = &Result.MapClaims[Index];
+
+    printf ("claim_%u_token=0x%04X\n", (unsigned)Index, (unsigned)Claim->Token);
+    printf ("claim_%u_source=%u\n", (unsigned)Index, (unsigned)Claim->Source);
+    printf ("claim_%u_index=%u\n", (unsigned)Index,
+            (unsigned)(Claim->StartBit / 8u));
+    printf ("claim_%u_bit=%u\n", (unsigned)Index, (unsigned)(Claim->StartBit % 8u));
+    printf ("claim_%u_width=%u\n", (unsigned)Index, (unsigned)Claim->Width);
+    printf ("claim_%u_site=%u\n", (unsigned)Index, (unsigned)Claim->Site);
+  }
+
+  free (Work.DecodeBuffer);
+  free (Rom);
+  return 0;
+}
+
+static int
+ParseHexBytes (
+  const char  *Text,
+  unsigned char *Out,
+  size_t      OutSize
+  )
+{
+  size_t        At;
+  unsigned int  Value;
+
+  if (strlen (Text) != (OutSize * 2)) {
+    return 0;
+  }
+  for (At = 0; At < OutSize; At++) {
+    if (sscanf (Text + (At * 2), "%2x", &Value) != 1) {
+      return 0;
+    }
+    Out[At] = (unsigned char)Value;
+  }
+  return 1;
+}
+
+/**
+  Analyse a refused image, then label a revision transfer into it.
+
+  The transfer is a separate command on purpose: the analysis itself never
+  invents a bit, and this command can only succeed on a refused result (the
+  analyser's VtxResultMarkInferred enforces it).  Exit codes:
+    0  the inference was applied; the printed result carries inferred_*
+    1  the analysis answered (or already carries an inference): nothing applied
+    2  bad arguments or unreadable file
+**/
+static int
+CommandTransfer (
+  int          argc,
+  char         **argv
+  )
+{
+  const char        *RomPath;
+  const char        *SourceVersion;
+  const char        *SourceSha;
+  unsigned char     *Rom;
+  size_t            RomSize;
+  VTX_WORKSPACE     Work;
+  VTX_ROM_ANALYSIS  Result;
+  VTX_CMOS_BANK     Bank;
+  unsigned int      Index;
+  unsigned int      Mask;
+  unsigned char     Sha[32];
+  int               Ok;
+
+  RomPath       = NULL;
+  SourceVersion = NULL;
+  SourceSha     = NULL;
+  Bank          = VTX_BANK_NONE;
+  Index         = 0;
+  Mask          = 0;
+  for (Ok = 3; Ok < argc; Ok++) {
+    if ((strcmp (argv[Ok], "--source-sha") == 0) && ((Ok + 1) < argc)) {
+      SourceSha = argv[++Ok];
+    } else if ((strcmp (argv[Ok], "--source-version") == 0) && ((Ok + 1) < argc)) {
+      SourceVersion = argv[++Ok];
+    } else if ((strcmp (argv[Ok], "--bank") == 0) && ((Ok + 1) < argc)) {
+      Ok++;
+      Bank = (strcmp (argv[Ok], "extended") == 0) ? VTX_BANK_EXTENDED :
+             ((strcmp (argv[Ok], "standard") == 0) ? VTX_BANK_STANDARD : VTX_BANK_NONE);
+    } else if ((strcmp (argv[Ok], "--index") == 0) && ((Ok + 1) < argc)) {
+      Index = (unsigned int)strtoul (argv[++Ok], NULL, 0);
+    } else if ((strcmp (argv[Ok], "--mask") == 0) && ((Ok + 1) < argc)) {
+      Mask = (unsigned int)strtoul (argv[++Ok], NULL, 0);
+    } else {
+      return 2;
+    }
+  }
+  RomPath = argv[2];
+  if ((SourceSha == NULL) || (Bank == VTX_BANK_NONE) || (Mask == 0) ||
+      (!ParseHexBytes (SourceSha, Sha, 32)))
+  {
+    fprintf (stderr, "transfer needs --source-sha <64 hex> --bank standard|extended "
+                     "--index <n> --mask <hex> [--source-version <text>]\n");
+    return 2;
+  }
+
+  Rom = ReadFile (RomPath, &RomSize);
+  if (Rom == NULL) {
+    fprintf (stderr, "cannot read %s\n", RomPath);
+    return 2;
+  }
+  memset (&Work, 0, sizeof (Work));
+  Work.DecodeBuffer = (UINT8 *)malloc (CLI_DECODE_BYTES);
+  Work.DecodeSize   = CLI_DECODE_BYTES;
+  if (Work.DecodeBuffer == NULL) {
+    fprintf (stderr, "out of memory\n");
+    free (Rom);
+    return 2;
+  }
+
+  Ok = (int)VtxRomAnalyse ((const UINT8 *)Rom, (UINTN)RomSize, NULL, 0, &Work, &Result);
+  printf ("rom=%s\n", RomPath);
+  printf ("analysis_verdict=%s\n", Ok ? "ANSWER" : "REFUSED");
+  if (!VtxResultMarkInferred (&Result, SourceVersion, Sha, Bank, (UINT8)Index,
+                              (UINT16)Mask))
+  {
+    printf ("transfer_applied=0\n");
+    PrintAnalysis (&Result);
+    free (Work.DecodeBuffer);
+    free (Rom);
+    return 1;
+  }
+  printf ("transfer_applied=1\n");
+  //
+  // A second inference must be impossible: one source per result, and the first
+  // one is already a labelled inference.  Printing the answer lets the fixture
+  // assert the rule instead of trusting the comment.
+  //
+  printf ("second_transfer_applied=%d\n",
+          (int)VtxResultMarkInferred (&Result, "SECOND", Sha, VTX_BANK_STANDARD, 1, 0x0002));
+  PrintAnalysis (&Result);
+  printf ("verdict=INFERRED\n");
+  free (Work.DecodeBuffer);
+  free (Rom);
+  return 0;
+}
+
+static int
 CommandScan (
   const char  *RomPath,
   const char  *FSegPath
@@ -399,8 +626,11 @@ main (
     fprintf (stderr,
              "usage: %s analyse <rom> [--fseg <fseg.bin>]\n"
              "       %s scan <rom> [--fseg <fseg.bin>]\n"
+             "       %s bitmap <rom>\n"
+             "       %s transfer <rom> --source-sha <64 hex> --bank standard|extended"
+             " --index <n> --mask <hex> [--source-version <text>]\n"
              "       %s dump-parts <rom> <outdir>\n",
-             argv[0], argv[0], argv[0]);
+             argv[0], argv[0], argv[0], argv[0], argv[0]);
     return 2;
   }
   if (strcmp (argv[1], "analyse") == 0) {
@@ -411,6 +641,12 @@ main (
       FSegPath = argv[4];
     }
     return CommandAnalyse (argv[2], FSegPath);
+  }
+  if (strcmp (argv[1], "bitmap") == 0) {
+    return CommandBitmap (argv[2]);
+  }
+  if (strcmp (argv[1], "transfer") == 0) {
+    return CommandTransfer (argc, argv);
   }
   if (strcmp (argv[1], "scan") == 0) {
     const char  *FSegPath;

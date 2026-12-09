@@ -527,13 +527,19 @@ def award_en_code_blob():
 
 
 def award_item_blob(cmos_index=AWARD_ITEM_CMOS, cmos_mask=AWARD_ITEM_MASK,
-                    bios_default=0, setup_default=0, with_vt=True):
+                    bios_default=0, setup_default=0, with_vt=True,
+                    collide_index=None, collide_mask=0):
     """The synthetic 25-byte record table, with two decoys before the answer.
 
     ``bios_default``/``setup_default`` can be written outside the option range
     (the Zotac G31MAT/G43 shape writes 16/16 with a 0..1 range).  ``with_vt``
     drops the real VT record, leaving only decoys; that is the negative control
     for the selector route and the positive control for the embedded fallback.
+
+    ``collide_index``/``collide_mask`` append one more record with a different
+    label selector that claims those CMOS bits.  It is the bit map's negative
+    control: a record that overlaps the VT item's field must refuse, and one at
+    another byte must not.
     """
     def record(status, index, group, cmos, mask, imin, imax, bd, sd, help_index, help_group):
         return struct.pack("<HBBHHBHHHHBBHHH", status, index, group, 0xFFFF, 0x0010,
@@ -555,6 +561,10 @@ def award_item_blob(cmos_index=AWARD_ITEM_CMOS, cmos_mask=AWARD_ITEM_MASK,
                        AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
     # A trailing record with an unrelated selector.
     blob += record(0x0008, 3, AWARD_ITEM_GROUP, 0x43, 0x0040, 0, 1, 0, 0, 0, 0)
+    if collide_index is not None:
+        # Another item that claims the same CMOS bits (or a different byte).
+        blob += record(0x0000, 4, AWARD_ITEM_GROUP, collide_index, collide_mask,
+                       0, 1, 0, 0, 0, 0)
     return bytes(blob)
 
 
@@ -630,13 +640,15 @@ def make_award_embedded_item_rom(with_item_decoy=False, embedded_vt=True,
 
 def make_award_item_rom(with_item=True, with_en=True, cmos_index=AWARD_ITEM_CMOS,
                         cmos_mask=AWARD_ITEM_MASK, with_vt=True, checksum=None,
-                        defaults=(0, 0)):
+                        defaults=(0, 0), collide_index=None, collide_mask=0):
     """A synthetic Award image carrying _ITEM.BIN/_EN_CODE.BIN as LH5 members.
 
     ``with_item=False`` / ``with_en=False`` drop one member, which is how the
     "the image has no table at all" refusal is exercised.  ``with_vt=False``
     leaves the member present but without the VT record; that is what makes the
-    embedded route the only one that can answer.
+    embedded route the only one that can answer.  ``collide_index`` /
+    ``collide_mask`` append one unrelated record claiming those bits, the bit
+    map's positive and negative control.
     """
     banner = b"Phoenix - AwardBIOS v6.00PG\x00"
     system = _lha_member(b"SYSTEM.BIN", 0x5000, 0x200, lh5_encode_literals(b"\x00" * 0x100 + banner + b"\x00" * 0x100))
@@ -647,7 +659,8 @@ def make_award_item_rom(with_item=True, with_en=True, cmos_index=AWARD_ITEM_CMOS
     if with_item:
         item = award_item_blob(cmos_index=cmos_index, cmos_mask=cmos_mask,
                                bios_default=defaults[0], setup_default=defaults[1],
-                               with_vt=with_vt)
+                               with_vt=with_vt,
+                               collide_index=collide_index, collide_mask=collide_mask)
         members += _lha_member(b"_ITEM.BIN", 0x40B5, len(item), lh5_encode_literals(item))
     return _award_image(bytes(members), checksum=checksum)
 
@@ -847,6 +860,23 @@ def fixtures():
     items["ami_and_fb.rom"] = make_ami_rom(and_mask=0xFB)
     items["ami_and_fd.rom"] = make_ami_rom(and_mask=0xFD)
 
+    # 6. The setup-item bit map and its collision check.
+    #
+    #    The baseline answer's token is 0x1557: extended index 0x2A, bit 7, i.e.
+    #    bits 0xAA*8+7 of the packed 2048-bit space.  A second setup read of
+    #    token 0x8550 claims byte 0xAA as a whole (width 8), so it overlaps the
+    #    derived bit and the image must refuse, naming both items.  The negative
+    #    control reads 0x8560 - the same width, the next byte - so a wide read
+    #    is not by itself a collision.
+    items["ami_bitmap_collides.rom"] = make_ami_rom(cross_sites=[
+        dict(offset=0x100, token=0x8300, reg=CMP_AL["bl"], prefix=b"\x90" * 4,
+             branch=b"\x74\x00"),
+        dict(offset=0x2D0, token=0x8550, reg=None)])
+    items["ami_bitmap_free_wide.rom"] = make_ami_rom(cross_sites=[
+        dict(offset=0x100, token=0x8300, reg=CMP_AL["bl"], prefix=b"\x90" * 4,
+             branch=b"\x74\x00"),
+        dict(offset=0x2D0, token=0x8560, reg=None)])
+
     # 4c. The routine window ends at a ret *instruction*.  A 0xCB inside a
     #     `test byte [imm16],imm8` operand is data, not a retf; a real retf
     #     before the wrmsr (negative control) genuinely ends the routine.
@@ -913,6 +943,13 @@ def fixtures():
     # the image's item; the selector identity is not weakened, the defaults are
     # reported instead of used as a second identity.
     items["award_item_defaults16.rom"] = make_award_item_rom(defaults=(16, 16))
+    # The Award bit map's own controls: an unrelated record that claims the VT
+    # item's bits (0x44 / 0x0030 overlaps 0x44 / 0x0010) must refuse; the same
+    # record one byte over (0x45) must not.
+    items["award_item_bitmap_collides.rom"] = make_award_item_rom(
+        collide_index=0x44, collide_mask=0x0030)
+    items["award_item_bitmap_free.rom"] = make_award_item_rom(
+        collide_index=0x45, collide_mask=0x0030)
     # Round 7: both item routes in one image.  The first has _ITEM.BIN but no
     # VT record and a valid embedded table (must answer from the second route);
     # the second has neither (must refuse with NO_ITEM, not invent one).

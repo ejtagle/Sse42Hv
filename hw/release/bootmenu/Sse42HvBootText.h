@@ -53,6 +53,23 @@ typedef struct {
 #define SSE42HV_BOOT_SPLASH_HINT       "Press S for the support page  -  any key to continue"
 
 //
+// The two words the VT-x toggle offer may use about where the bit came from.
+//
+// This is the boot menu's half of a contract whose other half is
+// hw/bios/vtx_rom_analyse.h: the analyser derives a bit from *this* image's own
+// code (provenance "derived"), and only when this image has no VT item at all
+// may a later BIOS of the same board supply a bit instead - and then it is
+// labelled "inferred_from_revision", with the source image's SHA-256, never
+// "derived" (see docs/CMOS_TOGGLE_DESIGN.md section 8).  The driver composes
+// the full sentence with VtxProvenanceWording() and publishes it in the refusal
+// record's Detail, which this menu prints as-is (Sse42HvRefusal.h); these
+// constants are the fixed words the menu itself shows, and they are
+// deliberately different so a photograph of the screen cannot confuse the two.
+//
+#define SSE42HV_BOOT_VTX_DERIVED_WORD   "derived from this ROM"
+#define SSE42HV_BOOT_VTX_INFERRED_WORD  "INFERRED from a later BIOS, not this ROM"
+
+//
 // Support page.  The wording is the user's, ASCII-adapted (see the file
 // comment).  Windows 11 24H2+ is kept exactly as the user wrote it; README
 // section 8's verified target says 25H2 - the discrepancy is reported, not
