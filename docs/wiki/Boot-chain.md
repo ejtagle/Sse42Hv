@@ -42,7 +42,7 @@ a legacy-BIOS rig, and no UEFI firmware has been pointed at an installed disk
 | BIOS POST | the board's firmware, loading LBA 0 | the board |
 | stage 1 | 446 bytes of 16-bit real mode in the protective MBR's code area; reads only | [`hw/install/gptstage1.asm`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/gptstage1.asm), assembled by `mk_gptstage1.py` |
 | ESP VBR | DUET's pinned FAT32 boot sector (`bs32-vbr-fix.com`) with **this ESP's own BPB**, `BPB_HiddSec` forced to the ESP's start LBA | [`hw/install/mk_gptvbr.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/mk_gptvbr.py), written by `WriteEspVbr()` |
-| `\EFILDR20` | the DUET firmware volume, `edk2-stable201808` plus seven patches | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/patches), [`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md) |
+| `\EFILDR20` | the DUET firmware volume, `edk2-stable201808` plus eight patches | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/patches), [`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md) |
 | boot manager | `\EFI\BOOT\BOOTX64.EFI`; not a driver, does not touch VMX, MSRs, ACPI or the memory map | [`hw/release/bootmenu/Sse42HvBootMenu.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/bootmenu/Sse42HvBootMenu.c) |
 | driver | `\Sse42HvDxe.efi`; CPU gate, KAT, VMX bring-up, S3 policy, the `gBS->ExitBootServices` wrapper | [`Sse42HvDxe.inf`](https://github.com/ejtagle/Sse42Hv/blob/master/Sse42HvDxe.inf), [`DxeMain.c`](https://github.com/ejtagle/Sse42Hv/blob/master/DxeMain.c) |
 | the loader | whatever the operator selects (Windows Boot Manager, a Linux shim/grub, a UEFI shell) | the OS |
@@ -119,18 +119,22 @@ refusal was proved, see
 ## 4. `\EFILDR20` and DUET
 
 `\EFILDR20` is the patched DUET firmware volume: `edk2-stable201808` at
-`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus seven patches
+`cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` plus eight patches
 ([`hw/duet/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/duet/README.md)).
 It is the UEFI environment that a legacy BIOS does not have: it brings up DXE,
 publishes the console, enumerates block devices and runs BDS, which starts
-`\EFI\BOOT\BOOTX64.EFI`.  Three of the seven patches are on the critical path to
+`\EFI\BOOT\BOOTX64.EFI`.  Three of the eight patches are on the critical path to
 reaching the menu:
 
-* **0003**, a CSM-style `BiosBlockIoDxe` that exposes the BIOS boot disk through
-  `INT 13h` so the standard `DiskIo -> Partition -> FAT` stack can mount the
-  volume the BIOS booted from - needed because the target board's AMI legacy-USB
-  support owns the controller before DXE starts, so DUET's own UHCI/EHCI stack
-  never sees the stick;
+* **0008**, `Int13BlockIoDxe`: every drive the firmware reports is exposed as a
+  read-write `EFI_BLOCK_IO_PROTOCOL` through `INT 13h` (EDD `AH=41h`/`48h`/
+  `42h`/`43h`, CHS `AH=08h`/`02h`/`03h` fallback), and the native USB host
+  controllers, USB mass storage, SATA/AHCI/ATA/SCSI and ISA floppy drivers are
+  removed from the FV.  The standard `DiskIo -> Partition -> FAT` stack
+  therefore mounts the volume the BIOS booted from through the only path the
+  board has ever proved, with no native stack to disagree about it; 0003's
+  single-drive `BiosBlockIoDxe` is retained in the series for provenance but is
+  no longer in the FV;
 * **0006**, the BDS EndOfDxe signal.  Without it `SecurityStubDxe`'s
   third-party-image deferral rejects every image outside the DUET firmware volume
   with `EFI_ACCESS_DENIED`, which includes `\Sse42HvDxe.efi` on the ESP - so the
@@ -154,13 +158,26 @@ run two bootloader stacks and neither reached an OS
 
 ### 4.1 The single INT 13h path
 
-DUET has exactly **one** BIOS disk path: patch 0003's CSM-style
-`BiosBlockIoDxe` exposes the disk the BIOS booted through `INT 13h`, and the
-standard `DiskIo -> Partition -> FAT` stack mounts it.  There is no second
-UHCI/EHCI stack and no per-controller path in the firmware the board boots; the
-menu, the installer and the selected loader all read through that one path.
-That is deliberate on this board: the AMI legacy-USB support owns the controller
-before DXE starts, so a native DUET USB stack would not see the stick anyway.
+DUET has exactly **one** BIOS disk path: patch 0008's `Int13BlockIoDxe`
+enumerates every drive the BIOS reports and exposes it as a read-write
+`EFI_BLOCK_IO_PROTOCOL` through `INT 13h` (`AH=42h/43h` EDD, `AH=02h/03h` CHS,
+geometry from `AH=08h`), and the standard `DiskIo -> Partition -> FAT` stack
+mounts it.  The native USB host controllers, USB mass storage, SATA/AHCI/ATA/
+SCSI and ISA floppy stacks are **not in the firmware volume**, so there is no
+second producer and no per-controller path.  The menu, the installer, the
+configuration file and the selected loader all read and write through that one
+path.  That is deliberate on this board: the AMI legacy-USB support owns the
+controller before DXE starts, so a native DUET USB stack would not see the
+stick anyway.
+
+The first version of that driver was read-only and was reverted: a read-only
+block device made the menu's configuration save, the GPT/ESP installer and
+FSVariable's `\EFIVAR.BIN` discovery read-only too (`NVF: flush ... raw=0`).
+The re-land is read-write from the start, latches `Media.ReadOnly` only when
+the BIOS itself reports write protection, and resets the drive after a write
+so a later read cannot come from the BIOS's cache.  The `NVF` arm in `rig.yml`
+is the permanent gate for the part that regressed.
+
 The practical consequence for the harness is that a USB backing-file swap is
 seen by **the same** block device and FAT mount, which is exactly what the deep
 rescan (`R`/`Esc`) re-enumerates and remounts.

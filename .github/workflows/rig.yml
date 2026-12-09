@@ -1773,6 +1773,19 @@ jobs:
             -OutDir "out/gpt-config-autotest" `
             -Defines "SSE42HV_BOOTMENU_CONFIG_AUTOTEST=1"
           #
+          # The NV-persistence gate: the same boot manager with
+          # -DSSE42HV_BOOTMENU_NVF_AUTOTEST=2.  It runs the NvTest runtime-flush
+          # sequence (boot-services counter, ExitBootServices, runtime counter,
+          # ResetSystem) before its first paint and halts after PROVEN, so the
+          # `bootmenu-gpt` job boots it three times in one Bochs run and
+          # requires `NVF: flush ... raw!=0`.  TEST-ONLY, never shipped.
+          #
+          ./.github/scripts/build-bootmenu.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir "out/bootmenu-nvf-autotest" `
+            -Defines "SSE42HV_BOOTMENU_NVF_AUTOTEST=2"
+          #
           # v60 (first real-hardware boot): the diagnostics-screen build.  It
           # opens the `D` page with no keyboard, logs every line the page shows
           # and halts, so the screen's content and its 79-column fit are proved
@@ -1919,6 +1932,7 @@ jobs:
             out/gpt-autotest2/
             out/gpt-autotest4/
             out/gpt-config-autotest/
+            out/bootmenu-nvf-autotest/
             out/vtx-autotest1/
             out/vtx-autotest2/
             out/vtx-autotest3/
@@ -2817,8 +2831,18 @@ jobs:
             --bootmenu rig/bootusb/gpt-config-autotest/Sse42HvBootMenu.efi \
             --extra "shellx64.efi=rig/bootusb/bootusb/Sse42HvProbePayload.efi" \
             --out rig/gpt/stick-config.img --no-blob-check
+          #
+          # The NVF persistence stick: the test-only NVF autotest boot manager.
+          # It is booted three times (two cold resets) by the arm below; the
+          # image file is the same one throughout, so the counters can only
+          # survive by reaching the medium.
+          #
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
+            --bootmenu rig/bootusb/bootmenu-nvf-autotest/Sse42HvBootMenu.efi \
+            --out rig/gpt/stick-nvf.img --no-blob-check
           sha256sum rig/gpt/*.img rig/bootusb/gpt-autotest*/Sse42HvBootMenu.efi \
-            rig/bootusb/gpt-config-autotest/Sse42HvBootMenu.efi
+            rig/bootusb/gpt-config-autotest/Sse42HvBootMenu.efi \
+            rig/bootusb/bootmenu-nvf-autotest/Sse42HvBootMenu.efi
 
       # ------------------------------------------------------------------
       # Arm 10+11: the boot menu's DEEP rescan after a USB backing-file swap.
@@ -3098,6 +3122,40 @@ jobs:
             --require 'config: DefaultEntry=2 -> entry 2' \
             --require 'config-autotest second run: restored timeout=4 default=2 -> PASS'
 
+      - name: Arm 14 - \EFIVAR.BIN persists across cold resets (NVF gate)
+        run: |
+          set -euo pipefail
+          # The test-only NVF boot manager mirrors NvTest: it writes NvRtBoots
+          # at boot services, leaves boot services, writes NvRtCount at runtime
+          # and calls ResetSystem(EfiResetCold).  Three boots in one Bochs run
+          # (1 -> 2 -> PROVEN) can only pass if both the FAT write-through and
+          # the ResetSystem raw-ATA flush reach the medium.  A read-only
+          # BlockIo stops FSVariable's discovery at
+          # `if (!MediaPresent || Media->ReadOnly) return`, so raw stays 0 and
+          # this arm cannot reach PROVEN - exactly the regression that reverted
+          # the first INT13 attempt.  The INT13 line is required to say RW.
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/gpt/stick-nvf.img --mode ata --seconds 300 \
+            --out-dir rig/gpt --tag nvf \
+            --stop-marker 'NVTEST: PROVEN' \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'INT13: disk 0x80 EDD[0-9.]+ 512B .* RW' \
+            --require 'NVTEST: boot [(]boot-services write[)] number = 1' \
+            --require 'NVTEST: boot [(]boot-services write[)] number = 2' \
+            --require 'NVTEST: boot [(]boot-services write[)] number = 3' \
+            --require 'NVTEST: NvRtCount FOUND from a previous runtime write = 1' \
+            --require 'NVTEST: PROVEN' \
+            --require 'NVF: flush called rt=1' \
+            --require 'NVF: flush dirty=1 raw=[1-9]' \
+            --forbid 'NVTEST: ExitBootServices FAILED' \
+            --forbid 'NVTEST: ResetSystem returned' \
+            --forbid 'NVTEST: NvRtCount GetVariable FAILED' \
+            --forbid 'NVTEST: store signature mismatch' \
+            --forbid 'INT13: write .* REFUSED'
+
       - name: Arm 6+7 - uninstall restores the code area, and stage 1 is gone
         run: |
           set -euo pipefail
@@ -3140,7 +3198,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for tag in phase0-ata phase0-usb install installed-boot repair-align repair-patched uninstall fat16 fat16boot; do
+          for tag in phase0-ata phase0-usb install installed-boot repair-align repair-patched uninstall fat16 fat16boot nvf; do
             if [ -f "rig/gpt/RESULT_$tag.json" ]; then
               echo "::notice title=GPT $tag::$(tr -d '\n' < rig/gpt/RESULT_$tag.json | cut -c1-1600)"
             fi

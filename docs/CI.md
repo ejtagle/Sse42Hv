@@ -344,8 +344,8 @@ boot result.
 
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
-| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 15-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
-| `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
+| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 15-patch and DUET 8-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
+| `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the eight-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
 | `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the fifteen patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through the modelled controllers: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) against a synthetic 1 MiB AMI flash, each dump byte-identical to that file (the rungs were untestable before patches 0009/0010); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
@@ -457,7 +457,7 @@ remains the COM1/COM2 text.
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
    result must touch exactly thirty-five existing files and add three, as
    `hw/bochs/README.md` section 2 documents (thirty-eight files, 3550/14).
-2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the seven patches from
+2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the eight patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,
    and every entry that *is* present in the checkout is SHA256-verified.  The
@@ -578,23 +578,31 @@ machine image:
   the modules and runs GenFds + PostBuild.
 
 The job then **fails unless the rebuilt `DUETEFIMAINFV.Fv` is byte-identical**
-to the committed blob (`E64FBF2Eâ€¦`).  That is the property the release needs:
-the shipped loader `Efildr20` is a PostBuild wrapper around that volume, and
-the wrapper is not byte-stable because PostBuild LZMA-compresses the standalone
+to the committed blob.  After the read-write INT13 re-land the pinned volume is
+`585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892`
+(851,968 B), with `Efildr20`
+`B34861E1FA325C6601E70DFD3AA8517EE9A3F77B232A9F1E4ABB560B854F31C9` and
+`Efildr20Pure`
+`7D7DD2010800074F3C24ACFCE5360E0FAD9190E8B42908061D8D1C872FF51D18`
+(398,794 B).  That is the property the release needs: the shipped loader
+`Efildr20` is a PostBuild wrapper around that volume, and the wrapper is not
+byte-stable because PostBuild LZMA-compresses the standalone
 `DxeCore.efi`/`DxeIpl.efi`, whose PE headers carry build-time state.  The job
 uploads the FV, the loader and the build log as the `duet-fv` artifact.
 
 It is a **gating** job.  Hosted run **47943729662** (commit `cf838a2`,
 2026-12-07) passed every step and reproduced the volume on `windows-2022`
 (`DUETEFIMAINFV.Fv` sha256 `E64FBF2E...`), so `continue-on-error` was removed
-after that run.  Locally the same script reproduced the FV with VS2019 14.29.
+after that run.  Patch 0008 changes the volume: the same script reproduced
+`585DFC37...` byte-for-byte on the development host (VS2019 14.29) after a
+clean rebuild, and the hosted job must confirm the new pin on its next run.
 A failure here means the patch series, the toolchain paths or the pinned blob
 has drifted - the job prints the rebuilt hash and the log tail in its
 annotations.
 
 **The first hosted attempt failed before the build, on line endings.**  Run
 **47939482899** (commit `ebd858e`) failed step 5, "Fetch edk2-stable201808 and
-apply the seven DUET patches": patch `0001` was rejected on all six of its files
+apply the eight DUET patches": patch `0001` was rejected on all six of its files
 with `patch does not apply`, so the build step never ran.  The patches were not
 at fault.  `edk2-stable201808` stores the `DuetPkg` / `IntelFrameworkModulePkg`
 files with CRLF *in the objects* (`DuetPkg/FSVariable/FSVariable.c`: 67,033
@@ -1483,23 +1491,26 @@ archive is re-uploaded rather than reported as up to date.  `publish` now
 
 Bochs 3.1 built here with **`--enable-vmx=2`, `--enable-usb` (UHCI) and
 `--enable-usb-ohci`**, and **SeaBIOS** as the ROM image - the image is a
-legacy-BIOS image, so OVMF would prove nothing about it.  Three arms run on
-every release, and the per-push `bootmenu-pcivga` job adds a fourth (the
+legacy-BIOS image, so OVMF would prove nothing about it.  Four arms run on
+every release, and the per-push `bootmenu-pcivga` job adds a fifth (the
 diagnostics-screen build, `diagauto` below):
 
 | arm | transport | assertion |
 |---|---|---|
-| `usb-release` | OHCI USB mass storage (the board's path) | the released bytes reach the boot menu, the menu lists the volume it booted from (`volume 0 label=SSE42HV hd0p1`), the hypervisor reports `ACTIVE`, `entries=0`, the diagnostics print and `no bootable media - the timeout expired` proves the menu kept running |
+| `usb-release` | OHCI USB mass storage (the board's path) | the released bytes reach the boot menu, the menu lists the volume it booted from (`volume 0 label=SSE42HV hd0p1` - only possible through the read-write INT13 block driver, which is the only block producer in the FV), the hypervisor reports `ACTIVE`, `entries=0`, the diagnostics print and `no bootable media - the timeout expired` proves the menu kept running |
 | `usb-payload` | OHCI USB mass storage | the menu lists `\shellx64.efi`, the 10 s timeout fires, the loader is `LoadImage`+`StartImage`d, and then that loader calls `ExitBootServices`: the deferred VMLAUNCH fires inside the call and the post-EBS `CPUID.40000000H` reports `Sse42HvDxe` (the menu-chain ordering proof) |
-| `ata-release` | plain ATA disk | the same bytes through the other transport (control) |
+| `ata-release` | plain ATA disk | the same bytes through the other transport (control), including the same `volume 0 label=SSE42HV hd0p1` assertion |
+| `two-drives` | plain ATA disks, ata0 + ata1 | the image boots from ata0 (drive `0x80`) and a second copy of the probe image is ata1 (drive `0x81`): the menu must list **both** (`volume 0 label=SSE42HV hd0p1`, `volume 1 label=SSE42HV hd1p1`) and `entries=1` comes from the second disk's payload.  This is the assertion that the INT 13h enumeration is not hard-coded to drive `0x80` |
 | `diagauto` | plain ATA disk, test-only `-DSSE42HV_BOOTMENU_DIAG_AUTOTEST=1` build | the `D` screen opens with no keyboard, every line it shows is logged (`diag-screen line=...`), page 1 leads with `VERDICT: hypervisor ...` then the CPUID/MSR facts, page 2 carries `EFI_BLOCK_IO`/`SimpleFileSystem`, and `diag-autotest PASS` closes the run; `diag line too long` and `Halted` are forbidden |
 
 The USB arms disable both ATA channels, so a passing USB run cannot be the ATA
-path in disguise.  `BX_VGA_DUMP` text snapshots are attached when the host's
-display backend produces them; the assertions read the COM1 capture, which
-carries both the `SSE42HV-BOOTMENU:` marker stream and the firmware console
-echo of the same screen rows (in a headless run the VGA snapshot hook can stay
-blank - that is a property of the display backend, not of the image).
+path in disguise; the two-drive arm is the only arm that populates both ATA
+channels.  `BX_VGA_DUMP` text snapshots are attached when the host's display
+backend produces them; the assertions read the COM1 capture, which carries both
+the `SSE42HV-BOOTMENU:` marker stream, the firmware console echo of the same
+screen rows and the INT13 driver's own `INT13: disk 0x80 ... RW` line (in a
+headless run the VGA snapshot hook can stay blank - that is a property of the
+display backend, not of the image).
 
 ### The hypervisor-required gate arm
 
@@ -1918,13 +1929,27 @@ on ATA and then through an OHCI USB disk:
 | content mismatch | a `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=4` stick (test-only) plus the installed disk.  First a verify/repair/verify run aligns the target with that stick's menu.  Then `hw/install/patch_espfile.py` rewrites `\EFI\BOOT\BOOTX64.EFI` with **different content of the same size** (one byte of the image's own file flipped - generated bytes, no proprietary payload) | the pre-repair `[V]` reports `verdict=HYPERVISOR BYPASSED` with the detail `HYPERVISOR BYPASSED - \EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch)` and is **forbidden** from reporting `healthy`; `[I]` repairs it (`verified=1 files=1`); the post-repair `[V]` reports `verdict=healthy`.  This is the negative case that catches a verifier which only checks presence or size |
 | menu bypass (Arm 12) | the **shipped** menu stick plus the same patched target, booted to the menu | the menu's own check reports `HYPERVISOR BYPASSED: entry 1 ... \EFI\BOOT\BOOTX64.EFI was replaced`, paints the red banner (`bypass banner drawn`), logs `the timeout will not boot one`, and the timeout ends at `timeout - every entry is bypassed`; `timeout - booting entry` is **forbidden**, so a regression to silent auto-boot fails the arm |
 | config round trip (Arm 13) | a `-DSSE42HV_BOOTMENU_CONFIG_AUTOTEST=1` stick (test-only) with one extra `\shellx64.efi` loader, booted **twice on the same image file**, target attached so `DefaultEntry=2` resolves | boot 1 plants a deliberately broken file (`Timeout=banana`, empty `DefaultEntry`, unknown key), requires the logged fallbacks and `defaults kept`, then writes `Timeout=4`/`DefaultEntry=2`, reads it back and halts; boot 2 logs `config: loaded timeout=4 default=2 from \SSE42HV\BOOTMENU.CFG` and `DefaultEntry=2 -> entry 2` and asserts `restored ... -> PASS`.  This is the persistent-configuration proof, including the fail-open parse |
+| NVF persistence (Arm 14) | a `-DSSE42HV_BOOTMENU_NVF_AUTOTEST=2` stick (test-only), booted **three times in one Bochs run on the same image** | boot 1 writes `NvRtBoots` at boot services, leaves boot services, writes `NvRtCount` at runtime and cold-resets; boot 2 reads `NvRtCount=1` and increments both; boot 3 reports `NVTEST: PROVEN = 2`.  The arm requires `NVF: flush called rt=1` and `NVF: flush dirty=1 raw=[1-9]`, the `NvRtBoots` values 1/2/3 and `NVTEST: PROVEN`, and forbids `ExitBootServices FAILED`, `ResetSystem returned`, `store signature mismatch` and any `INT13: write ... REFUSED`.  `raw` non-zero is the proof that FSVariable's boot-time discovery found the store through the INT13-backed volume and that the ResetSystem raw-ATA flush ran |
 | uninstall | a `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=2` stick plus the installed disk | `restored_mbr=1`, then `mkgptdisk.py --verify --require absent` |
 | FAT16 | a FAT16 ESP | the installer refuses it with the `FATSz16` reason and lists no installable disk |
 
+**The NVF gate and the INT13 re-land (2026-12-09).**  The first INT13
+`BlockIo` was reverted because it was **read-only**: every consumer downstream
+became read-only, so the menu could not save its configuration, the installer
+could not write MBR/VBR/ESP, and FSVariable never discovered the store
+(`NVF: flush ... raw=0`, `NVTEST: boot number = 1` forever).  The re-land is
+read-write from the start (`AH=43h`, CHS `AH=03h` fallback, `AH=0Dh`/`AH=00h`
+after every write), and the acceptance tests that failed the first attempt are
+now arms: Arm 13 (configuration save and reload), the install/installed-boot
+arms (MBR/VBR/ESP), and **Arm 14**, the permanent `NVF` gate this section
+describes.  A regression to a read-only device turns Arm 14 red at
+`raw=[1-9]`, which is exactly the measurement the revert brief asked for and
+master did not have.
+
 The autotest builds are **test-only**: the release image is built without
-`-Defines`, so it does not contain `InstallAutotest()`, and the job's
-`bootmenu-image` half is unchanged by them (the extra `.efi` files are added to
-the same artifact).
+`-Defines`, so it does not contain `InstallAutotest()`, `ConfigAutotest()` or
+`NvfAutotest()`, and the job's `bootmenu-image` half is unchanged by them (the
+extra `.efi` files are added to the same artifact).
 
 **First failure, first green, and the gate.**  The first hosted run,
 **47955336341** (commit `bec5098`, 2026-12-08), failed at Arm 1+2: `phase0-ata`
@@ -1966,13 +1991,17 @@ on an installed disk; **verify compares the ESP files' size and digest**, so a
 same-size rewrite of `\EFI\BOOT\BOOTX64.EFI` is reported as
 `HYPERVISOR BYPASSED` (not `healthy`) and repair restores it; the **shipped**
 menu reports the same bypass itself and refuses to auto-boot that entry; the
-**configuration file survives a power cycle** (write, reboot, restored) and a
-deliberately broken file falls back to the defaults; uninstall restores the code
-area; a FAT16 ESP is refused.  Since 2026-12-08 this is a required `rig` job, so
-a green `rig` check now means this ran and passed.  The bypass and
-configuration arms (12 and 13) were added in the same change that introduced the
-verdict and the file; their first hosted run is the one this commit's `rig`
-check reports, and the run IDs are recorded with that evidence.
+**configuration file survives a power cycle** (write, reboot, restored),
+`\EFIVAR.BIN` survives two cold resets through the runtime raw-ATA flush
+(`NVF: flush ... raw=1`, `NVTEST: PROVEN`), and a deliberately broken file
+falls back to the defaults; uninstall restores the code area; a FAT16 ESP is
+refused.  The boot volume itself is listed (`volume 0 label=SSE42HV hd0p1`)
+and the INT13 device reports `RW`, so the volume really came through the
+read-write INT13 path.  Since 2026-12-08 this is a required `rig` job, so
+a green `rig` check now means this ran and passed.  The bypass, configuration
+and NVF arms (12, 13 and 14) were added with the changes that introduced the
+verdict/file and the INT13 re-land; their first hosted run is the one this
+commit's `rig` check reports, and the run IDs are recorded with that evidence.
 
 
 The content comparison's cost is recorded in every `[V]` line
@@ -2216,7 +2245,7 @@ back to `label-only` and the arm goes red saying so.
   the ADK at run time and deletes it with the job - no Microsoft payload is in
   the repository, in the Actions cache or in any artifact (see "The licence
   boundary" above).  A full Windows installation is still not covered anywhere.
-* **The DUET/CSM firmware build.** The seven DUET patches are verified against
+* **The DUET/CSM firmware build.** The eight DUET patches are verified against
   `edk2-stable201808` on every push, and the `duet-fv` job in
   `build.yml` now rebuilds the firmware volume from source with Python 2.7,
   NASM 3.02 and the runner's v142 toolset, requiring it to equal the committed
@@ -2254,9 +2283,9 @@ back to `label-only` and the arm goes red saying so.
   **Fix and shipped bytes.**  DUET patch
   `hw/duet/patches/0007-duetpkg-biosvideo-thunk-eflags.patch` writes `0x0202`
   (bit 1 + `IF`; `TF=0`, `NT=0`) to that word before every `AsmThunk16`.  The
-  seven-patch series still applies to the pinned `edk2-stable201808`
+  eight-patch series still applies to the pinned `edk2-stable201808`
   (`cb5f4f45`); the FV was rebuilt with Python 2.7 + GenFds + VS2019 (the
-  documented local path) and `Efildr20` is now
+  documented local path) and for the patch-0007 build `Efildr20` was
   `D26888A4D7D3676D95761917D151056579AC2546C76A06EC2EC25140CF923EEE`
   (`DUETEFIMAINFV.Fv`
   `E64FBF2E64000D11ADE393FA69398A2B6BC68509C1B1DC7B4CB917DA146F02E3`).
@@ -2272,6 +2301,25 @@ back to `label-only` and the arm goes red saying so.
   `HYPERVISOR GUEST CONFIRMED`.  The ISA-VGA release-gate configuration is
   unchanged (same markers, 126.1 s, no fault markers).
 
+  **Patch 0008 (single storage path, now read-write) rebuilt the FV again.**
+  The native USB, ATA/SCSI and ISA-floppy block drivers are gone from the FV,
+  so GenFds emits a smaller volume: `DUETEFIMAINFV.Fv`
+  `585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892`
+  (851,968 B) with `Efildr20`
+  `B34861E1FA325C6601E70DFD3AA8517EE9A3F77B232A9F1E4ABB560B854F31C9`
+  (483,328 B) and `Efildr20Pure`
+  `7D7DD2010800074F3C24ACFCE5360E0FAD9190E8B42908061D8D1C872FF51D18`
+  (398,794 B).  The documented `build_fv_ci.ps1` run reproduced that FV
+  byte-for-byte after a clean rebuild.  The first INT13 attempt had a
+  **read-only** `BlockIo` and was reverted; this one implements `AH=43h` with
+  a CHS `AH=03h` fallback, latches `Media.ReadOnly` only when the BIOS reports
+  write protection, and resets the drive after every write.  The Bochs/SeaBIOS
+  probes with only the INT13 block driver boot the image as an ATA disk and as
+  an OHCI USB disk, list `volume 0 label=SSE42HV hd0p1`, list two volumes
+  (`hd0p1` and `hd1p1`) when a second disk is attached, and the `NVF` arm
+  persists `\EFIVAR.BIN` across two cold resets.  The release gate rebuilds its
+  driver and menu from source, so its image hash is recorded per release.
+
   **CI coverage.**  `rig.yml` has `bootmenu-pcivga`: it boots the
   release-candidate image from this commit with
   `pci: enabled=1, chipset=i440fx, slot1=pcivga`, checks that the image's
@@ -2285,7 +2333,7 @@ back to `label-only` and the arm goes red saying so.
   **47971975014** (`a35e401`, job **147160880523**).  The triple fault itself
   was reproduced and fixed locally before this job existed - that history is in
   "Confirmed mechanism" above, not in a run.  The ISA release gate
-  (`usb-release`/`usb-payload`/`ata-release`) remains the release coverage.
+  (`usb-release`/`usb-payload`/`ata-release`/`two-drives`) remains the release coverage.
   The DUET *firmware build* is now in CI (`build.yml` `duet-fv`, gating since
   run **47943729662**), so a DUET source change that stops reproducing the
   committed FV fails `build.yml`; the committed `Efildr20` remains the artefact

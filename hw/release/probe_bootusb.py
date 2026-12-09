@@ -89,12 +89,14 @@ def build_bochsrc(args) -> str:
         lines += [
             "ata0-master: type=disk, mode=flat, path=\"%s\"" % args.image,
             "ata0-slave: type=none",
-            "ata1-master: type=none",
+            "ata1-master: %s" % (
+                "type=disk, mode=flat, path=\"%s\"" % args.second_image
+                if args.second_image else "type=none"),
             "ata1-slave: type=none",
         ]
     else:
-        # No ATA disk at all: the only bootable device is the emulated stick,
-        # so a passing run cannot be the ATA path in disguise.
+        # No ATA disk at all: the only bootable devices are the emulated
+        # sticks, so a passing run cannot be the ATA path in disguise.
         lines += [
             "ata0-master: type=none",
             "ata0-slave: type=none",
@@ -107,18 +109,33 @@ def build_bochsrc(args) -> str:
                 'usb_ohci: port%d=disk, options%d="path:%s, proto:bbb"'
                 % (args.usb_port, args.usb_port, args.image),
             ]
+            if args.second_image:
+                lines += [
+                    'usb_ohci: port%d=disk, options%d="path:%s, proto:bbb"'
+                    % (args.usb_port + 1, args.usb_port + 1, args.second_image),
+                ]
         elif args.usb_hc == "uhci":
             lines += [
                 "usb_uhci: enabled=1",
                 'usb_uhci: port%d=disk, options%d="path:%s, proto:bbb, speed:full"'
                 % (args.usb_port, args.usb_port, args.image),
             ]
+            if args.second_image:
+                lines += [
+                    'usb_uhci: port%d=disk, options%d="path:%s, proto:bbb, speed:full"'
+                    % (args.usb_port + 1, args.usb_port + 1, args.second_image),
+                ]
         elif args.usb_hc == "ehci":
             lines += [
                 "usb_ehci: enabled=1",
                 'usb_ehci: port%d=disk, options%d="path:%s, proto:bbb, speed:high"'
                 % (args.usb_port, args.usb_port, args.image),
             ]
+            if args.second_image:
+                lines += [
+                    'usb_ehci: port%d=disk, options%d="path:%s, proto:bbb, speed:high"'
+                    % (args.usb_port + 1, args.usb_port + 1, args.second_image),
+                ]
         else:
             raise SystemExit("unknown --usb-hc %r" % args.usb_hc)
 
@@ -158,6 +175,12 @@ def main(argv=None) -> int:
                              "hw/docs/out/Sse42Hv_PCI_VGA_THUNK_FAULT.md).  "
                              "Default: no line, the release gate's config.")
     parser.add_argument("--image", required=True, help="the .img to boot (never modified)")
+    parser.add_argument("--second-image", default="",
+                        help="second disk for the two-drive arm: ata1-master in "
+                             "--mode ata, the next OHCI/UHCI/EHCI port in --mode usb.  "
+                             "The menu must list a volume from both disks, which is "
+                             "what proves the INT13 enumeration is not hard-coded to "
+                             "drive 0x80.")
     parser.add_argument("--mode", choices=("usb", "ata"), default="usb")
     parser.add_argument("--usb-hc", choices=("ohci", "uhci", "ehci"), default="ohci")
     parser.add_argument("--usb-port", type=int, default=1)
@@ -214,6 +237,10 @@ def main(argv=None) -> int:
     args.bios_addr = bios_addr
 
     args.image = os.path.abspath(args.image)
+    if args.second_image:
+        args.second_image = os.path.abspath(args.second_image)
+        if not os.path.isfile(args.second_image):
+            raise SystemExit("--second-image %r does not exist" % args.second_image)
 
     os.makedirs(args.out_dir, exist_ok=True)
     args.com1 = os.path.join(args.out_dir, "com1_%s.out" % args.tag)
@@ -237,6 +264,11 @@ def main(argv=None) -> int:
     for suffix in ("", ".lock"):
         try:
             os.remove(args.image + suffix if suffix else args.image + ".lock")
+        except OSError:
+            pass
+    if args.second_image:
+        try:
+            os.remove(args.second_image + ".lock")
         except OSError:
             pass
 

@@ -8621,6 +8621,217 @@ ConfigAutotest (
 }
 #endif
 
+#if defined(SSE42HV_BOOTMENU_NVF_AUTOTEST)
+//
+// Test-only: DUET's \EFIVAR.BIN persistence, exercised exactly as
+// DuetPkg/NvTest does it (a boot-services counter plus a counter written after
+// ExitBootServices and flushed by the ResetSystem() hook).  This is the arm
+// the revert brief asked for and master did not have: it fails when the
+// block device under FSVariable is read-only, because the boot-time discovery
+// stops before it can find the store.
+//
+// Three boots on the same image, target 2:
+//   1. NvRtBoots=1 by boot services; NvRtCount absent; EBS; runtime writes 1;
+//      ResetSystem -> the raw ATA flush.
+//   2. NvRtCount FOUND=1; NvRtBoots=2; EBS; runtime writes 2; reset.
+//   3. NvRtCount=2 -> PROVEN, then halt.
+//
+// Never part of a shipped image (the macro is only set by the NVF gate).
+//
+STATIC EFI_GUID  mNvfTestGuid = {
+  0x5A7E118B, 0x1234, 0x4E56, { 0x9A, 0x00, 0x00, 0x00, 0x5E, 0x42, 0xA0, 0x01 }
+};
+
+STATIC UINT64
+NvfParseDec (
+  IN CONST UINT8  *Data,
+  IN UINTN        Size
+  )
+{
+  UINT64  Value;
+  UINTN   Index;
+
+  Value = 0;
+  for (Index = 0; Index < Size && Data[Index] >= '0' && Data[Index] <= '9'; Index++) {
+    Value = Value * 10 + (Data[Index] - '0');
+  }
+  return Value;
+}
+
+STATIC UINTN
+NvfFormatDec (
+  IN  UINT64  Value,
+  OUT UINT8   *Buffer,
+  IN  UINTN   BufferSize
+  )
+{
+  CHAR8  Tmp[24];
+  UINTN  Count;
+  UINTN  Size;
+
+  Count = 0;
+  if (Value == 0) {
+    Tmp[Count++] = '0';
+  }
+  while (Value != 0 && Count < sizeof (Tmp)) {
+    Tmp[Count++] = (CHAR8)('0' + (Value % 10));
+    Value /= 10;
+  }
+  Size = 0;
+  while (Count != 0 && Size < BufferSize) {
+    Buffer[Size++] = (UINT8)Tmp[--Count];
+  }
+  return Size;
+}
+
+STATIC
+VOID
+NvfAutotest (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Buffer[16];
+  UINTN       Size;
+  UINT64      Boots;
+  UINT64      Count;
+  UINT32      Attributes;
+  UINTN       Target;
+  UINTN       MapSize;
+  UINTN       MapKey;
+  UINTN       DescriptorSize;
+  UINT32      DescriptorVersion;
+  UINTN       Retry;
+  VOID        *Map;
+
+  Target = (UINTN)(SSE42HV_BOOTMENU_NVF_AUTOTEST);
+  if (Target < 2) {
+    Target = 2;
+  }
+
+  LogLine ("NVTEST: ===== NVTest start =====");
+  LogLine ("NVTEST: mode = runtime flush test, target count = %d", (UINT32)Target);
+
+  //
+  // Boot-services counter: the ordinary FSVariable write-through path.
+  //
+  Size = sizeof (Buffer);
+  ZeroMem (Buffer, sizeof (Buffer));
+  Status = gRT->GetVariable (L"NvRtBoots", &mNvfTestGuid, &Attributes, &Size, Buffer);
+  Boots  = (Status == EFI_SUCCESS) ? NvfParseDec (Buffer, Size) : 0;
+  Boots++;
+  Size   = NvfFormatDec (Boots, Buffer, sizeof (Buffer));
+  Status = gRT->SetVariable (
+                   L"NvRtBoots",
+                   &mNvfTestGuid,
+                   EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                   EFI_VARIABLE_RUNTIME_ACCESS,
+                   Size,
+                   Buffer
+                   );
+  LogLine ("NVTEST: boot (boot-services write) number = %d", (UINT32)Boots);
+  LogLine ("NVTEST: SetVariable(NvRtBoots) at boot services status = %d", (UINT32)Status);
+
+  //
+  // Runtime counter: only ever written after ExitBootServices().
+  //
+  Size = sizeof (Buffer);
+  ZeroMem (Buffer, sizeof (Buffer));
+  Status = gRT->GetVariable (L"NvRtCount", &mNvfTestGuid, &Attributes, &Size, Buffer);
+  if (Status == EFI_NOT_FOUND) {
+    Count = 0;
+    LogLine ("NVTEST: NvRtCount ABSENT (no runtime flush has persisted yet)");
+  } else if (EFI_ERROR (Status)) {
+    Count = 0;
+    LogLine ("NVTEST: NvRtCount GetVariable FAILED status=%d", (UINT32)Status);
+  } else {
+    Count = NvfParseDec (Buffer, Size);
+    LogLine ("NVTEST: NvRtCount FOUND from a previous runtime write = %d", (UINT32)Count);
+  }
+
+  if (Count >= Target) {
+    LogLine (
+      "NVTEST: PROVEN: a variable written after ExitBootServices survived a cold reset = %d",
+      (UINT32)Count
+      );
+    LogLine ("NVTEST: ===== NVTest runtime-flush done =====");
+    CpuDeadLoop ();
+  }
+
+  LogLine (
+    "NVTEST: will ExitBootServices, write NvRtCount at runtime, then ResetSystem(EfiResetCold) = %d",
+    (UINT32)(Count + 1)
+    );
+
+  //
+  // Leave boot services.  The memory map can change between GetMemoryMap()
+  // and ExitBootServices(), so retry as the specification requires.
+  //
+  MapSize = 0;
+  Map     = NULL;
+  Status  = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescriptorSize, &DescriptorVersion);
+  if (Status != EFI_BUFFER_TOO_SMALL) {
+    LogLine ("NVTEST: GetMemoryMap FAILED status=%d", (UINT32)Status);
+    CpuDeadLoop ();
+  }
+  MapSize += 8 * DescriptorSize;
+  Map      = AllocatePool (MapSize);
+  if (Map == NULL) {
+    LogLine ("NVTEST: memory map allocation FAILED");
+    CpuDeadLoop ();
+  }
+  for (Retry = 0; Retry < 8; Retry++) {
+    Status = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescriptorSize, &DescriptorVersion);
+    if (EFI_ERROR (Status)) {
+      break;
+    }
+    Status = gBS->ExitBootServices (gImageHandle, MapKey);
+    if (!EFI_ERROR (Status)) {
+      break;
+    }
+  }
+  if (EFI_ERROR (Status)) {
+    LogLine ("NVTEST: ExitBootServices FAILED status=%d", (UINT32)Status);
+    CpuDeadLoop ();
+  }
+
+  //
+  // Runtime phase.  LogLine() is COM1 only (raw port I/O), so it is legal
+  // here; the console is gone and nothing in this path touches boot services.
+  //
+  LogLine ("NVTEST: at runtime (boot services gone), SetVariable(NvRtCount) next");
+  Size = sizeof (Buffer);
+  ZeroMem (Buffer, sizeof (Buffer));
+  Status = gRT->GetVariable (L"NvRtCount", &mNvfTestGuid, &Attributes, &Size, Buffer);
+  Count  = (Status == EFI_SUCCESS) ? NvfParseDec (Buffer, Size) : 0;
+
+  Size   = NvfFormatDec (Count + 1, Buffer, sizeof (Buffer));
+  Status = gRT->SetVariable (
+                   L"NvRtCount",
+                   &mNvfTestGuid,
+                   EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                   EFI_VARIABLE_RUNTIME_ACCESS,
+                   Size,
+                   Buffer
+                   );
+  LogLine ("NVTEST: runtime SetVariable(NvRtCount) status = %d", (UINT32)Status);
+
+  Size = sizeof (Buffer);
+  ZeroMem (Buffer, sizeof (Buffer));
+  Status = gRT->GetVariable (L"NvRtCount", &mNvfTestGuid, &Attributes, &Size, Buffer);
+  LogLine (
+    "NVTEST: runtime readback status = %d, value = %d (RAM copy; set, not written)",
+    (UINT32)Status, (UINT32)NvfParseDec (Buffer, Size)
+    );
+
+  LogLine ("NVTEST: runtime calling ResetSystem(EfiResetCold)");
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+
+  LogLine ("NVTEST: ResetSystem returned - reset service unavailable?");
+  CpuDeadLoop ();
+}
+#endif
+
 /**
   Load and start one entry.  A loader that takes the machine over never
   returns here: it calls ExitBootServices, which fires the hypervisor's
@@ -10263,6 +10474,15 @@ UefiMain (
   }
 
   LogLine ("SSE42HV-BOOTMENU: begin");
+
+#if defined(SSE42HV_BOOTMENU_NVF_AUTOTEST)
+  //
+  // Test-only: prove \EFIVAR.BIN persistence (boot-services and runtime
+  // writes) before anything else, so the storage path is the only variable in
+  // the measurement.  Never part of a shipped image.
+  //
+  NvfAutotest ();
+#endif
 
   gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&mSelfImage);
   LoadSelfIdentity ();

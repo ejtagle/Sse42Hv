@@ -646,8 +646,10 @@ jobs:
           mkdir -p boot
           cp art/Sse42Hv_BootUSB.img boot/Sse42Hv_BootUSB.img
           cp art/Sse42Hv_BootUSB_probe.img boot/Sse42Hv_BootUSB_probe.img
+          cp art/Sse42Hv_BootUSB_probe.img boot/Sse42Hv_BootUSB_second.img
           cmp art/Sse42Hv_BootUSB.img boot/Sse42Hv_BootUSB.img
           cmp art/Sse42Hv_BootUSB_probe.img boot/Sse42Hv_BootUSB_probe.img
+          cmp art/Sse42Hv_BootUSB_probe.img boot/Sse42Hv_BootUSB_second.img
           echo "the probe boots byte-identical copies; art/ stays the released image"
 
       # Arm 1: the released bytes as a USB mass-storage device on OHCI, which
@@ -664,6 +666,7 @@ jobs:
             --stop-marker 'no bootable media - the timeout expired' \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
+            --require 'volume 0 label=SSE42HV hd0p1' \
             --require 'entries=0' \
             --require 'diag cpuid1 ecx=' \
             --require 'diag feature-control' \
@@ -714,6 +717,7 @@ jobs:
             --stop-marker 'no bootable media - the timeout expired' \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
+            --require 'volume 0 label=SSE42HV hd0p1' \
             --require 'entries=0' \
             --require 'diag cpuid1 ecx=' \
             --require 'diag feature-control' \
@@ -722,6 +726,32 @@ jobs:
             --forbid 'Halted' \
             --forbid 'diag line too long' \
             --forbid 'DRIVER FAILED' \
+            --forbid 'GUEST TRIPLE FAULT'
+
+      # Arm 4: two drives.  The same bytes boot from ata0 (drive 0x80) and a
+      # second copy of the probe image is ata1 (drive 0x81).  Both volumes must
+      # be listed - volume 0 is hd0p1 and volume 1 is hd1p1 - which is the
+      # proof that the INT 13h enumeration is not hard-coded to drive 0x80.
+      # The payload lives on the second disk, so entries=1 is read from a
+      # volume that only exists because drive 0x81 was enumerated.
+      - name: "PROBE (two drives): INT13 enumerates 0x80 and 0x81"
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/bochs-bin/bochs" \
+            --bios "$PROBE_BIOS" \
+            --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
+            --image boot/Sse42Hv_BootUSB.img \
+            --second-image boot/Sse42Hv_BootUSB_second.img \
+            --mode ata --seconds 240 --out-dir probe --tag two-drives \
+            --stop-marker 'SSE42HV-BOOTMENU: volume [0-9]+ label=SSE42HV hd1p1' \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'driver ACTIVE - KAT passed' \
+            --require 'volume 0 label=SSE42HV hd0p1' \
+            --require 'volume 1 label=SSE42HV hd1p1' \
+            --require 'entries=[1-9][0-9]*' \
+            --forbid 'DRIVER FAILED' \
+            --forbid 'DRIVER MISSING' \
             --forbid 'GUEST TRIPLE FAULT'
 
       - name: Record the probe evidence in the job summary

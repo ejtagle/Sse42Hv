@@ -1,5 +1,5 @@
 diff --git a/DuetPkg/FSVariable/FSVariable.c b/DuetPkg/FSVariable/FSVariable.c
-index 5feeade10d2f6f0ac5dc7fdf11dec92734940beb..4da2adf951457506619d64f69ae555768fb1ebad 100644
+index 5feeade..4da2adf 100644
 --- a/DuetPkg/FSVariable/FSVariable.c
 +++ b/DuetPkg/FSVariable/FSVariable.c
 @@ -26,6 +26,7 @@ Abstract:
@@ -101,7 +101,7 @@ index 5feeade10d2f6f0ac5dc7fdf11dec92734940beb..4da2adf951457506619d64f69ae55576
  
  VOID
 diff --git a/DuetPkg/FSVariable/FSVariable.h b/DuetPkg/FSVariable/FSVariable.h
-index cb37c29cc2a5819c5cd16010f7f8ad44bb5c2d37..5ad7eb7af236363eb184b7ed964949b1a554735a 100644
+index cb37c29..5ad7eb7 100644
 --- a/DuetPkg/FSVariable/FSVariable.h
 +++ b/DuetPkg/FSVariable/FSVariable.h
 @@ -104,6 +104,17 @@ typedef struct {
@@ -123,7 +123,7 @@ index cb37c29cc2a5819c5cd16010f7f8ad44bb5c2d37..5ad7eb7af236363eb184b7ed964949b1
  // Functions
  //
 diff --git a/DuetPkg/FSVariable/FSVariable.inf b/DuetPkg/FSVariable/FSVariable.inf
-index ad9037a8582aadfa5de394679ff632983b5e7217..ec6e30e881d66e1565bb4ff026e7209a0781b609 100644
+index ad9037a..ec6e30e 100644
 --- a/DuetPkg/FSVariable/FSVariable.inf
 +++ b/DuetPkg/FSVariable/FSVariable.inf
 @@ -43,12 +43,14 @@
@@ -158,7 +158,7 @@ index ad9037a8582aadfa5de394679ff632983b5e7217..ec6e30e881d66e1565bb4ff026e7209a
  [Pcd]
    gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize
 diff --git a/DuetPkg/FSVariable/FileStorage.c b/DuetPkg/FSVariable/FileStorage.c
-index d07c0bb25c6d2b6775538184611b629b7f1f38d1..fbea9ef08c4ec1cceffbfcf76a93c15f67566d10 100644
+index d07c0bb..fbea9ef 100644
 --- a/DuetPkg/FSVariable/FileStorage.c
 +++ b/DuetPkg/FSVariable/FileStorage.c
 @@ -64,6 +64,33 @@ OpenStore (
@@ -572,10 +572,10 @@ index d07c0bb25c6d2b6775538184611b629b7f1f38d1..fbea9ef08c4ec1cceffbfcf76a93c15f
  OnVirtualAddressChangeFs (
 diff --git a/DuetPkg/FSVariable/NvRuntimeFlush.c b/DuetPkg/FSVariable/NvRuntimeFlush.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388c5a412bd
+index 0000000..9a8409e
 --- /dev/null
 +++ b/DuetPkg/FSVariable/NvRuntimeFlush.c
-@@ -0,0 +1,1058 @@
+@@ -0,0 +1,1300 @@
 +/** @file
 +  Runtime write-back of DUET's NV variable store.
 +
@@ -606,9 +606,19 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +    (0x1F0/0x3F6 primary, 0x170/0x376 secondary).  It does not use a single
 +    boot-services pointer, so it is legal at runtime.  Before writing, the
 +    device is identified (IDENTIFY DEVICE), its LBA capacity is checked
-+    against the target range, and any error, timeout or unexpected status
++    against the target range, and the store's first sector is read back and
++    required to carry the variable-store signature - the verify-before-write
++    rule the rest of this project follows.  Any error, timeout or mismatch
 +    aborts the flush.  The reset then proceeds regardless; a failure here
 +    can delay the reset by at most a few seconds and cannot hang it.
++
++  * Under the INT13 single-storage-path firmware the volume's device path has
++    no ATAPI node (the block driver publishes a vendor node carrying the BIOS
++    drive number).  The channel is then found by content, not by guessing from
++    drive 0x80: the first store sector is read through the INT13 block device
++    and compared byte-for-byte with what each legacy-IDE channel holds at the
++    same absolute LBA.  A full-sector mismatch means the store is not on these
++    ports and the runtime flush stays unsupported.
 +
 +  If the store is not on such an IDE channel (AHCI/SATA in AHCI mode, SCSI,
 +  USB, or any non-contiguous file), the boot-time discovery publishes
@@ -652,6 +662,7 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +#define ATA_STATUS_ERR        0x01
 +
 +#define ATA_COMMAND_IDENTIFY        0xEC
++#define ATA_COMMAND_READ_SECTORS    0x20
 +#define ATA_COMMAND_WRITE_SECTORS   0x30
 +#define ATA_COMMAND_FLUSH_CACHE     0xE7
 +
@@ -669,6 +680,16 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +
 +#define NV_FAT32_EOC          0x0FFFFFF8
 +#define NV_MAX_CHAIN          8
++
++//
++// The vendor device-path node DuetPkg/Int13BlockIoDxe puts in front of every
++// drive it publishes.  It carries the BIOS drive number as one byte after the
++// VENDOR_DEVICE_PATH.  Keep this in sync with Int13BlockIo.c; the other
++// BlockIo producers (native ATA/USB) use their own message nodes instead.
++//
++STATIC CONST EFI_GUID  mInt13VendorGuid = {
++  0x6f2a9c14, 0x3b7d, 0x4e58, { 0x9a, 0x61, 0x2c, 0x84, 0x7f, 0x05, 0xd3, 0x11 }
++};
 +
 +//
 +// Diagnostic trace on the legacy COM1 port (0x3F8).
@@ -763,6 +784,18 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +
 +STATIC DUET_NV_FLUSH_PROTOCOL  *mNvFlushProtocol = NULL;
 +STATIC EFI_EVENT               mNvFlushVirtualEvent = NULL;
++
++STATIC
++BOOLEAN
++NvAtaFindStore (
++  IN  EFI_BLOCK_IO_PROTOCOL  *BlkIo,
++  IN  UINT64                 VolumeLba,
++  IN  UINT64                 AbsoluteLba,
++  IN  UINT32                 Sectors,
++  OUT UINT16                 *Base,
++  OUT UINT16                 *AltBase,
++  OUT UINT8                  *Drive
++  );
 +
 +/**
 +  Read one or more 512-byte blocks through a block I/O instance.
@@ -887,6 +920,9 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +  UINT8                     AtaDrive;
 +  BOOLEAN                   HavePartition;
 +  BOOLEAN                   FoundAta;
++  BOOLEAN                   HaveInt13;
++  UINT8                     Int13Drive;
++  UINT64                    VolumeLba;
 +  BOOLEAN                   EndOfDir;
 +
 +  Dev->Info.FileInfo.RawState   = NV_RAW_STATE_UNSUPPORTED;
@@ -1048,6 +1084,8 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +  HavePartition = FALSE;
 +  PartitionStart = 0;
 +  FoundAta      = FALSE;
++  HaveInt13     = FALSE;
++  Int13Drive    = 0;
 +  AtaBase       = 0;
 +  AtaAltBase    = 0;
 +  AtaDrive      = 0;
@@ -1058,6 +1096,17 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +          DevicePathNodeLength (Node) >= sizeof (HARDDRIVE_DEVICE_PATH)) {
 +        PartitionStart = ((HARDDRIVE_DEVICE_PATH *) Node)->PartitionStart;
 +        HavePartition  = TRUE;
++      } else if (DevicePathType (Node) == HARDWARE_DEVICE_PATH &&
++                 DevicePathSubType (Node) == HW_VENDOR_DP &&
++                 DevicePathNodeLength (Node) >= sizeof (VENDOR_DEVICE_PATH) + sizeof (UINT8) &&
++                 CompareMem (&((VENDOR_DEVICE_PATH *) Node)->Guid, &mInt13VendorGuid, sizeof (EFI_GUID)) == 0) {
++        //
++        // The volume is on the INT13 block driver.  Remember the BIOS drive
++        // number for the trace; the channel itself is found by content below,
++        // because the BIOS number does not identify a legacy-IDE port.
++        //
++        HaveInt13  = TRUE;
++        Int13Drive = ((UINT8 *) Node)[sizeof (VENDOR_DEVICE_PATH)];
 +      } else if (DevicePathType (Node) == MESSAGING_DEVICE_PATH &&
 +                 DevicePathSubType (Node) == MSG_ATAPI_DP &&
 +                 DevicePathNodeLength (Node) >= sizeof (ATAPI_DEVICE_PATH)) {
@@ -1089,17 +1138,50 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +  NV_DBG_DEC (HavePartition);
 +  NV_DBG (" ata=");
 +  NV_DBG_DEC (FoundAta);
++  NV_DBG (" int13=");
++  NV_DBG_DEC (HaveInt13);
++  NV_DBG (" drv=0x");
++  NV_DBG_HEX (Int13Drive, 2);
 +  NV_DBG (" base=");
 +  NV_DBG_HEX (AtaBase, 4);
 +  NV_DBG (" drv=");
 +  NV_DBG_DEC (AtaDrive);
 +  NV_DBG ("\n");
++
++  Dev->Info.FileInfo.RawLba     = PartitionStart + DataStart + (UINT64) (Chain[0] - 2) * Spc;
++  Dev->Info.FileInfo.RawSectors = (UINT32) (Dev->Size / 512);
++  VolumeLba                     = Dev->Info.FileInfo.RawLba - PartitionStart;
++
++  if (!FoundAta && HaveInt13) {
++    //
++    // The volume is served by the INT13 block driver, whose device path has no
++    // ATAPI node.  Find the legacy-IDE channel that holds the very same first
++    // sector; a byte-identical 512-byte read through the BIOS and through the
++    // ports is the identity proof.  No match (USB, AHCI, SCSI) leaves the
++    // runtime flush unsupported, exactly as before.
++    //
++    NV_DBG ("NVF: int13 volume - probing legacy ATA for the same sector\n");
++    FoundAta = NvAtaFindStore (
++                 BlkIo,
++                 VolumeLba,
++                 Dev->Info.FileInfo.RawLba,
++                 Dev->Info.FileInfo.RawSectors,
++                 &AtaBase,
++                 &AtaAltBase,
++                 &AtaDrive
++                 );
++    NV_DBG ("NVF: int13 ata match=");
++    NV_DBG_DEC (FoundAta);
++    NV_DBG (" base=");
++    NV_DBG_HEX (AtaBase, 4);
++    NV_DBG (" drv=");
++    NV_DBG_DEC (AtaDrive);
++    NV_DBG ("\n");
++  }
 +  if (!FoundAta) {
 +    return;
 +  }
 +
-+  Dev->Info.FileInfo.RawLba     = PartitionStart + DataStart + (UINT64) (Chain[0] - 2) * Spc;
-+  Dev->Info.FileInfo.RawSectors = (UINT32) (Dev->Size / 512);
 +  Dev->Info.FileInfo.AtaBase    = AtaBase;
 +  Dev->Info.FileInfo.AtaAltBase = AtaAltBase;
 +  Dev->Info.FileInfo.AtaDrive   = AtaDrive;
@@ -1335,6 +1417,147 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +}
 +
 +/**
++  Read one 512-byte sector with ATA PIO.
++
++  Used twice: at boot to prove that a legacy-IDE device really is the medium
++  the BIOS served through INT 13h, and at runtime to prove the variable-store
++  signature is still where the boot-time discovery found it, before the first
++  byte is written.
++**/
++STATIC
++EFI_STATUS
++NvAtaReadSector (
++  IN  UINT16  Base,
++  IN  UINT16  AltBase,
++  IN  UINT8   Drive,
++  IN  UINT32  Lba,
++  OUT UINT8   *Buffer
++  )
++{
++  UINT32  Word;
++  UINT8   Sr;
++
++  if (EFI_ERROR (NvAtaSelect (Base, AltBase, Drive))) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  IoWrite8 ((UINTN) Base + ATA_REG_SECCOUNT, 1);
++  IoWrite8 ((UINTN) Base + ATA_REG_LBA0, (UINT8) (Lba & 0xFF));
++  IoWrite8 ((UINTN) Base + ATA_REG_LBA1, (UINT8) ((Lba >> 8) & 0xFF));
++  IoWrite8 ((UINTN) Base + ATA_REG_LBA2, (UINT8) ((Lba >> 16) & 0xFF));
++  IoWrite8 (
++    (UINTN) Base + ATA_REG_DEVSEL,
++    (UINT8) (0xE0 | ((Drive != 0) ? 0x10 : 0x00) | ((Lba >> 24) & 0x0F))
++    );
++  NvAtaDelay400 (Base, AltBase);
++  IoWrite8 ((UINTN) Base + ATA_REG_COMMAND, ATA_COMMAND_READ_SECTORS);
++  NvAtaDelay400 (Base, AltBase);
++
++  if (EFI_ERROR (NvAtaWaitDrq (Base, &Sr))) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  for (Word = 0; Word < 256; Word++) {
++    UINT16  Data;
++
++    Data = IoRead16 ((UINTN) Base + ATA_REG_DATA);
++    Buffer[Word * 2]     = (UINT8) (Data & 0xFF);
++    Buffer[Word * 2 + 1] = (UINT8) (Data >> 8);
++  }
++
++  if (EFI_ERROR (NvAtaWaitNotBusy (Base, &Sr))) {
++    return EFI_DEVICE_ERROR;
++  }
++  if ((Sr & (ATA_STATUS_ERR | ATA_STATUS_DF)) != 0) {
++    return EFI_DEVICE_ERROR;
++  }
++  return EFI_SUCCESS;
++}
++
++/**
++  Find the legacy-IDE channel that serves the same medium INT 13h served.
++
++  The INT13 block driver's device path has no ATAPI node, so the old
++  device-path mapping cannot name the ATA channel.  Instead of guessing from
++  the BIOS drive number (0x80 is not always the primary master, and a USB
++  stick is 0x80 on the target board), read the store's first sector through
++  the BIOS and compare it byte-for-byte with what each ATA channel holds at
++  the same absolute LBA.  A full 512-byte match - the variable store header
++  and its first variables - is the identity proof.  No match means the store
++  is not on these ports (USB, AHCI, SCSI) and the runtime flush stays a clean
++  no-op, exactly as before.
++
++  @param[in]  BlkIo        The partition's block I/O (the INT13-backed one).
++  @param[in]  VolumeLba    Store's first sector, relative to the partition.
++  @param[in]  AbsoluteLba  The same sector's absolute disk LBA.
++  @param[in]  Sectors      Store size in 512-byte sectors.
++  @param[out] Base         Command block base port of the match.
++  @param[out] AltBase      Alternate status port of the match.
++  @param[out] Drive        Master (0) or slave (1) of the match.
++
++  @retval TRUE   A channel holding byte-identical data was found.
++  @retval FALSE  No legacy-IDE device holds that sector.
++**/
++STATIC
++BOOLEAN
++NvAtaFindStore (
++  IN  EFI_BLOCK_IO_PROTOCOL  *BlkIo,
++  IN  UINT64                 VolumeLba,
++  IN  UINT64                 AbsoluteLba,
++  IN  UINT32                 Sectors,
++  OUT UINT16                 *Base,
++  OUT UINT16                 *AltBase,
++  OUT UINT8                  *Drive
++  )
++{
++  STATIC CONST struct {
++    UINT16  Base;
++    UINT16  AltBase;
++    UINT8   Drive;
++  } Channels[4] = {
++    { ATA_PRIMARY_BASE,   ATA_PRIMARY_ALT,   0 },
++    { ATA_PRIMARY_BASE,   ATA_PRIMARY_ALT,   1 },
++    { ATA_SECONDARY_BASE, ATA_SECONDARY_ALT, 0 },
++    { ATA_SECONDARY_BASE, ATA_SECONDARY_ALT, 1 }
++  };
++  UINT8   Expected[512];
++  UINT8   Actual[512];
++  UINT16  Identify[256];
++  UINT64  Capacity;
++  UINTN   Index;
++
++  if ((VolumeLba > BlkIo->Media->LastBlock) || (AbsoluteLba > 0x0FFFFFFF)) {
++    return FALSE;
++  }
++  if (EFI_ERROR (NvReadBlocks (BlkIo, VolumeLba, 1, Expected))) {
++    return FALSE;
++  }
++
++  for (Index = 0; Index < 4; Index++) {
++    if (EFI_ERROR (NvAtaIdentify (Channels[Index].Base, Channels[Index].AltBase, Channels[Index].Drive, Identify))) {
++      continue;
++    }
++    if (EFI_ERROR (NvAtaGetCapacity (Identify, &Capacity))) {
++      continue;
++    }
++    if ((AbsoluteLba >= Capacity) || ((UINT64) Sectors > Capacity - AbsoluteLba)) {
++      continue;
++    }
++    if (EFI_ERROR (NvAtaReadSector (Channels[Index].Base, Channels[Index].AltBase, Channels[Index].Drive, (UINT32) AbsoluteLba, Actual))) {
++      continue;
++    }
++    if (CompareMem (Expected, Actual, sizeof (Expected)) == 0) {
++      *Base    = Channels[Index].Base;
++      *AltBase = Channels[Index].AltBase;
++      *Drive   = Channels[Index].Drive;
++      return TRUE;
++    }
++  }
++
++  return FALSE;
++}
++
++/**
 +  Write Count 512-byte sectors at Lba with ATA PIO, one sector per command.
 +
 +  One command per sector keeps the state machine simple and the error
@@ -1431,6 +1654,7 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +  UINT16                  Base;
 +  UINT16                  AltBase;
 +  UINT8                   Drive;
++  UINT8                   OnDisk[512];
 +
 +  if (Dev == NULL || Dev->Info.FileInfo.RawState != NV_RAW_STATE_READY) {
 +    return EFI_UNSUPPORTED;
@@ -1484,6 +1708,24 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +    NV_DBG ("NVF: lba outside capacity\n");
 +    return EFI_UNSUPPORTED;
 +  }
++
++  //
++  // Verify before write (the same discipline the boot manager's configuration
++  // and the CMOS toggle use): read the first sector and require the variable
++  // store signature, size and format to be exactly what the RAM store has.
++  // If the mapping between the BIOS drive and this IDE channel changed under
++  // us, the read does not match and NOTHING is written.
++  //
++  Status = NvAtaReadSector (Base, AltBase, Drive, (UINT32) Lba, OnDisk);
++  if (EFI_ERROR (Status)) {
++    NV_DBG ("NVF: pre-write read fail\n");
++    return Status;
++  }
++  if (CompareMem (OnDisk, StoreHeader, 21) != 0) {
++    NV_DBG ("NVF: store signature mismatch at lba - refusing to write\n");
++    return EFI_VOLUME_CORRUPTED;
++  }
++  NV_DBG ("NVF: pre-write verify ok\n");
 +
 +  NV_DBG ("NVF: writing\n");
 +  Status = NvAtaWriteSectors (
@@ -1635,7 +1877,7 @@ index 0000000000000000000000000000000000000000..0b3b47e7d5587a2bb3547e5b37e18388
 +  return Status;
 +}
 diff --git a/DuetPkg/FSVariable/VariableStorage.h b/DuetPkg/FSVariable/VariableStorage.h
-index 48cbd5d8056a4376ea4d264ecc8bb15b52fca34c..020340075415565d522a7abacb12f6936b026444 100644
+index 48cbd5d..0203400 100644
 --- a/DuetPkg/FSVariable/VariableStorage.h
 +++ b/DuetPkg/FSVariable/VariableStorage.h
 @@ -68,6 +68,16 @@ EFI_STATUS
@@ -1726,7 +1968,7 @@ index 48cbd5d8056a4376ea4d264ecc8bb15b52fca34c..020340075415565d522a7abacb12f693
  
  #endif
 diff --git a/DuetPkg/Include/FlashLayout.h b/DuetPkg/Include/FlashLayout.h
-index 777adea93626a6b710a3b0323d4bc0ee42a97497..b63acc9854f3481781c41f5c615ddeab0bc008ea 100644
+index 777adea..b63acc9 100644
 --- a/DuetPkg/Include/FlashLayout.h
 +++ b/DuetPkg/Include/FlashLayout.h
 @@ -40,5 +40,19 @@ Abstract:
@@ -1752,7 +1994,7 @@ index 777adea93626a6b710a3b0323d4bc0ee42a97497..b63acc9854f3481781c41f5c615ddeab
  #endif // _EFI_FLASH_LAYOUT
 diff --git a/DuetPkg/Include/Protocol/DuetNvFlush.h b/DuetPkg/Include/Protocol/DuetNvFlush.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..89c8da2320db4ec285223c8fb4e9124797b49fa8
+index 0000000..89c8da2
 --- /dev/null
 +++ b/DuetPkg/Include/Protocol/DuetNvFlush.h
 @@ -0,0 +1,81 @@

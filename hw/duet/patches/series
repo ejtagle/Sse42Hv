@@ -7,3 +7,4 @@
 0005-duetpkg-build-config.patch
 0006-intelframeworkmodulepkg-bds-endofdxe.patch
 0007-duetpkg-biosvideo-thunk-eflags.patch
+0008-duetpkg-int13-blockio-single-path.patch
