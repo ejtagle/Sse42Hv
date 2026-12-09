@@ -37,21 +37,24 @@
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
+
+
 //
-// Enough for the real-mode thunk, the 3-byte INT stub, the 0x42-byte EDD
-// parameter block, a 512-byte bounce buffer and a stack, all in ONE below-1MB
-// allocation that is itself inside one 64 KB block.  Two pages cannot straddle
-// a 64 KB boundary below 1 MB (an allocation ending at 1 MB has at most
-// 0xE000 offset when its base is page-aligned), which is what the SS:SP
-// computation below relies on.
+// The real-mode thunk gets the same one-page layout Int13BlockIoDxe uses:
+// AsmPrepareThunk16's code at the base, the 3-byte INT stub at 0xF00 and the
+// stack at the page end, so code and stack are in the same 64 KB block.  The
+// EDD packet, parameter block and bounce buffer live in a separate below-1MB
+// allocation; keeping them out of the thunk page is what makes the SS:SP
+// arithmetic identical to the proven driver.
 //
-#define INT13_PROBE_PAGES       2
-#define INT13_PROBE_DRIVES      20
-#define INT13_PROBE_STUB_OFFSET 0x130
-#define INT13_PROBE_PACKET_OFFSET 0x140
-#define INT13_PROBE_PARAM_OFFSET 0x160
-#define INT13_PROBE_BOUNCE_OFFSET 0x1B0
-#define INT13_PROBE_STACK_OFFSET 0x1FF0
+#define INT13_PROBE_PAGES        1
+#define INT13_PROBE_DATA_PAGES   2
+#define INT13_PROBE_DRIVES       20
+#define INT13_PROBE_STUB_OFFSET  0xF00
+#define INT13_PROBE_PACKET_OFFSET 0x000
+#define INT13_PROBE_PARAM_OFFSET 0x020
+#define INT13_PROBE_BOUNCE_OFFSET 0x080
+#define INT13_PROBE_STACK_OFFSET 0xFFE
 
 #pragma pack(1)
 typedef struct {
@@ -84,6 +87,7 @@ STATIC CONST UINT8  mProbeDrives[INT13_PROBE_DRIVES] = {
 
 STATIC THUNK_CONTEXT            mThunk;
 STATIC UINT8                    *mLowBuffer;
+STATIC UINT8                    *mDataBuffer;
 STATIC UINT8                    *mStub;
 STATIC INT13_PROBE_EDD_PACKET   *mPacket;
 STATIC INT13_PROBE_EDD_PARAMS   *mParams;
@@ -93,6 +97,7 @@ STATIC BOOLEAN                  mThunkReady;
 STATIC BOOLEAN                  mAttempted;
 STATIC BOOLEAN                  mDone;
 STATIC BOOLEAN                  mReenumerated;
+
 STATIC CHAR8                    mStatus[64];
 STATIC INT13_PROBE_DRIVE        mDrives[INT13_PROBE_DRIVES];
 STATIC UINTN                    mDriveCount;
@@ -196,6 +201,7 @@ Int13ProbeInit (
   mAttempted = TRUE;
   Size       = EFI_PAGES_TO_SIZE (INT13_PROBE_PAGES);
 
+
   if (mLowBuffer == NULL) {
     Base = 0x100000;
     Status = gBS->AllocatePages (
@@ -205,12 +211,29 @@ Int13ProbeInit (
                     &Base
                     );
     if (EFI_ERROR (Status)) {
-      AsciiSPrint (mStatus, sizeof (mStatus), "no memory below 1 MB (%r)", Status);
+      AsciiSPrint (mStatus, sizeof (mStatus), "no thunk memory below 1 MB (%r)", Status);
       return FALSE;
     }
 
     mLowBuffer = (UINT8 *) (UINTN) Base;
     ZeroMem (mLowBuffer, Size);
+  }
+
+  if (mDataBuffer == NULL) {
+    Base = 0x100000;
+    Status = gBS->AllocatePages (
+                    AllocateMaxAddress,
+                    EfiBootServicesData,
+                    INT13_PROBE_DATA_PAGES,
+                    &Base
+                    );
+    if (EFI_ERROR (Status)) {
+      AsciiSPrint (mStatus, sizeof (mStatus), "no data memory below 1 MB (%r)", Status);
+      return FALSE;
+    }
+
+    mDataBuffer = (UINT8 *) (UINTN) Base;
+    ZeroMem (mDataBuffer, EFI_PAGES_TO_SIZE (INT13_PROBE_DATA_PAGES));
   }
 
   AsmGetThunk16Properties (&RealModeBufferSize, &ExtraStackSize);
@@ -233,9 +256,9 @@ Int13ProbeInit (
   mThunk.RealModeState = &mRealModeState;
 
   mStub   = mLowBuffer + INT13_PROBE_STUB_OFFSET;
-  mPacket = (INT13_PROBE_EDD_PACKET *) (mLowBuffer + INT13_PROBE_PACKET_OFFSET);
-  mParams = (INT13_PROBE_EDD_PARAMS *) (mLowBuffer + INT13_PROBE_PARAM_OFFSET);
-  mBounce = mLowBuffer + INT13_PROBE_BOUNCE_OFFSET;
+  mPacket = (INT13_PROBE_EDD_PACKET *) (mDataBuffer + INT13_PROBE_PACKET_OFFSET);
+  mParams = (INT13_PROBE_EDD_PARAMS *) (mDataBuffer + INT13_PROBE_PARAM_OFFSET);
+  mBounce = mDataBuffer + INT13_PROBE_BOUNCE_OFFSET;
 
   //
   // Two useful constants for the reader: the stub is an INT instruction plus
