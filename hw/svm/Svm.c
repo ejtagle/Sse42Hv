@@ -26,6 +26,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/DebugLib.h>
+#include <Library/PrintLib.h>
 #include <Protocol/MpService.h>
 
 #include "Svm.h"
@@ -1051,6 +1052,18 @@ SvmPagingStateFromVmcb (
   State->Efer = Vmcb->Save.Efer;
   State->Cpl  = (UINT8)(Vmcb->Save.Cpl & 3);
   //
+  // EFER.LMA is read-only and the CPU derives it as LME & CR0.PG on every
+  // VMRUN; the VMCB field therefore holds the value from the *last* #VMEXIT and
+  // is stale the moment a CR0 write intercept changes PG in between.  The
+  // walker must translate the same way the hardware will on the next entry, so
+  // LMA is re-derived here from the live CR0/EFER pair rather than trusted.
+  //
+  if (((State->Cr0 & BIT31) != 0) && ((State->Efer & SVM_EFER_LME) != 0)) {
+    State->Efer |= SVM_EFER_LMA;
+  } else {
+    State->Efer &= ~(UINT64)SVM_EFER_LMA;
+  }
+  //
   // K8/K10 expose a 36-bit guest physical-address width; the walker's reserved
   // bit checks must use the same limit the hardware does.
   //
@@ -1232,6 +1245,435 @@ SvmDecodeAtLinear (
                                       LinearAddress, Insn);
 }
 
+// ===========================================================================
+// Phase 4: the CR intercept policy
+// ===========================================================================
+//
+// The VT-x twin of this section is VmxThunkCr0Action() + HandleCrAccess()'s CR0
+// block.  The question is the same - "is this `mov crN` a mode transition the
+// VMM must own, or an ordinary write?" - but the answer cannot be copied,
+// because the two architectures put the *host's* paging state in different
+// places:
+//
+//   VT-x: the host's CR3 is a VMCS host field; the guest's CR3 is a VMCS guest
+//         field; CR0.PG must stay 1 in the guest (CR0_FIXED0) so the "guest has
+//         paging off" state is faked with the identity map and a read shadow.
+//   SVM:  the host's CR0/CR3/CR4 live in the HSAVE page while the guest runs and
+//         are reloaded by #VMEXIT, so the guest's CR0.PG can be *literally* 0.
+//         The guest's page tables are the real page tables - there is no second
+//         set to switch to and nothing to fake.
+//
+// Hence: no host-owned CR bits on the SVM side, and the "illusion" is the
+// read-back agreement rather than a substituted live state.  What still has to
+// be owned is the *commit*: the guest's `mov cr0` that sets PG is the only event
+// that may take the vCPU from "its paging is its own business" to "the emulator
+// will now walk these tables", exactly the cf7a3da rule (no deferred commit on
+// an unrelated exit, and no commit on a CR3 write while unpaged).
+//
+// The functions below are pure so SvmRunCrPolicySelfTest pins every row without
+// a VMRUN - the same reason VmxThunkNestedPmSelfTest exists.
+
+/**
+  Classify a guest `mov cr0`.  See SVM_CR0_ACTION for the case list.
+
+  Order matters and is deliberate:
+    1. values the architecture rejects (#GP) are classified first, because the
+       instruction does not retire and nothing may change;
+    2. PE transitions next, because PE=0 makes the PG bit meaningless (PG=1 with
+       PE=0 is the architectural #GP);
+    3. then the PG edge, which is the commit/arm point;
+    4. then "no PG change", the ordinary update.
+
+  @param[in] RequestedCr0  What the guest asked for.
+  @param[in] ViewCr0       The guest's current CR0 view.
+  @param[in] ViewCr4       The guest's current CR4 view.
+  @param[in] ViewCr3       The guest's current CR3 view.
+  @param[in] ViewEfer      The guest's current EFER view.
+
+  @return the transition class.
+**/
+SVM_CR0_ACTION
+SvmCr0Action (
+  IN UINT64  RequestedCr0,
+  IN UINT64  ViewCr0,
+  IN UINT64  ViewCr4,
+  IN UINT64  ViewCr3,
+  IN UINT64  ViewEfer
+  )
+{
+  BOOLEAN  ReqPe;
+  BOOLEAN  ReqPg;
+  BOOLEAN  CurPg;
+  BOOLEAN  Lme;
+
+  //
+  // (1) The architecture's own rejections.
+  //
+  //  * a bit this part does not implement (CR0 bits 31:30 are the only ones a
+  //    K8 lacks; everything in SVM_CR0_SUPPORTED_MASK is real);
+  //  * CR0.NW=1 with CR0.CD=0 (SDM Vol. 3A 2.5: #GP(0)).
+  //
+  if ((RequestedCr0 & ~(UINT64)SVM_CR0_SUPPORTED_MASK) != 0) {
+    return SvmCr0RejectReserved;
+  }
+  if (((RequestedCr0 & BIT29) != 0) && ((RequestedCr0 & BIT30) == 0)) {
+    //
+    // NW (bit 29) set while CD (bit 30) clear.
+    //
+    return SvmCr0RejectReserved;
+  }
+
+  ReqPe = (BOOLEAN)((RequestedCr0 & BIT0) != 0);
+  ReqPg = (BOOLEAN)((RequestedCr0 & BIT31) != 0);
+  CurPg = (BOOLEAN)((ViewCr0 & BIT31) != 0);
+  Lme   = (BOOLEAN)((ViewEfer & SVM_EFER_LME) != 0);
+
+  //
+  // (2) PE.
+  //
+  if (!ReqPe) {
+    if (ReqPg) {
+      //
+      // PG=1 with PE=0: paging requires protected mode (SDM Vol. 3A 4.1.1).
+      // Bochs calls the PE=0/PG=1 combination "paged real mode" and emulates it;
+      // silicon raises #GP(0), and so does this policy.
+      //
+      return SvmCr0PagedRealMode;
+    }
+    if (Lme) {
+      //
+      // Clearing PE while EFER.LME=1.  Architecturally LMA is LME&PG, and
+      // LMA=1 implies PE=1, so a K8 raises #GP(0) here.  Modelling the real
+      // mode that would follow needs the CS/segment rebuild VT-x does with its
+      // VM86 thunk; SVM can run real mode natively but not *this* transition,
+      // so it is refused by name rather than silently mangled.
+      //
+      return SvmCr0RejectLongModePe;
+    }
+    //
+    // PE 1->0 (with PG already 0 through the #GP above): true real mode.  SVM
+    // runs it natively, so this is the row where the VT-x table's whole
+    // VmxThunkCr0ToVm86/ReentryOk machinery has no SVM counterpart.
+    //
+    return SvmCr0ClearPe;
+  }
+
+  //
+  // (3) The PG edge: the only two events that may change the vCPU's paging
+  //     commitment.
+  //
+  if (!ReqPg) {
+    if (!CurPg) {
+      return SvmCr0NotPaging;
+    }
+    //
+    // PG 1->0.  The guest is turning paging off.  In long mode the native
+    // instruction is a #GP (LMA=1 cannot lose PG); that is precisely the write
+    // the illusion exists to accept, so it gets its own row - and it is the row
+    // the 64->32-bit Windows thunk depends on (cf7a3da).
+    //
+    return Lme ? SvmCr0LeavePagingLong : SvmCr0LeavePaging;
+  }
+  if (!CurPg) {
+    //
+    // PG 0->1: the commit.  Two states the architecture allows but this VMM
+    // cannot back, both refused by name:
+    //  * CR4.PAE=0 - 32-bit non-PAE paging.  GuestMemory.c models IA-32e and
+    //    legacy PAE only, so the emulator would translate with the wrong table
+    //    format.  VT-x *masks* PAE on and hands the guest the identity map
+    //    instead; that liar's version is not available here because the real
+    //    hardware tables are the guest's own, so the honest answer is a named
+    //    refusal (fail-closed) rather than a translation the guest cannot see.
+    //  * a CR3 whose page-table base is physical 0 - the first fetch would read
+    //    the real-mode IVT as a page table.
+    //
+    if ((ViewCr4 & BIT5) == 0) {
+      return SvmCr0EnterPagingNoPae;
+    }
+    if ((ViewCr3 & ~(UINT64)0x1F) == 0) {
+      return SvmCr0EnterPagingNoCr3;
+    }
+    return SvmCr0EnterPaging;
+  }
+
+  //
+  // (4) PG unchanged: an ordinary CR0 update (WP, NE, TS, MP, AM, ...).  This
+  //     includes the "PG=1 to PG=1" case a guest hits when it rewrites the same
+  //     value.
+  //
+  return SvmCr0NotPaging;
+}
+
+/**
+  Classify a guest `mov cr3`.
+
+  @param[in] RequestedCr3  What the guest asked for.
+  @param[in] ShadowArmed   TRUE while the guest's view has PG=0.
+  @param[in] LongMode      TRUE when the guest is in IA-32e (CS.L=1).
+
+  @return the transition class.
+**/
+SVM_CR3_ACTION
+SvmCr3Action (
+  IN UINT64   RequestedCr3,
+  IN BOOLEAN  ShadowArmed,
+  IN BOOLEAN  LongMode
+  )
+{
+  UINT64  Live;
+  UINT64  PhysMask;
+
+  //
+  // Bits above the part's physical-address width are reserved in CR3, and a
+  // `mov cr3` that sets one raises #GP(0) *at the instruction* (SDM Vol. 3A
+  // 4.5.1).  VT-x has the same rule (VmxCr3ValueIsLegal / VmxInjectGuestGp0);
+  // the intercept has to reproduce it, because the hardware would have raised
+  // it before the write landed and we are the ones doing the write.
+  //
+  PhysMask = ((UINT64)1 << SVM_GUEST_PHY_ADDR_BITS) - 1;
+  if ((RequestedCr3 & ~PhysMask) != 0) {
+    return SvmCr3RejectAddress;
+  }
+
+  if (ShadowArmed) {
+    //
+    // The guest is unpaged.  The value is recorded (and put in the live VMCB,
+    // where the CPU ignores it until PG=1), but nothing is committed: the write
+    // that leaves the illusion is the guest's `mov cr0`, never this one.
+    //
+    return SvmCr3Remember;
+  }
+
+  Live = SvmCr3ForLive (RequestedCr3, LongMode);
+  return (Live == RequestedCr3) ? SvmCr3Install : SvmCr3LowBitsMasked;
+}
+
+/**
+  Classify a guest `mov cr4`.
+
+  @param[in] RequestedCr4    What the guest asked for.
+  @param[in] PagingEnabled   TRUE when the LIVE guest has CR0.PG=1.
+
+  @return the transition class.
+**/
+SVM_CR4_ACTION
+SvmCr4Action (
+  IN UINT64   RequestedCr4,
+  IN BOOLEAN  PagingEnabled
+  )
+{
+  //
+  // Every bit outside the part's implemented set is reserved: VMXE (bit 13) is
+  // Intel's, LA57/SMEP/SMAP/PKE are K10+ or later, and a K8 raises #GP(0) for
+  // all of them.  The intercept must raise the same #GP the silicon would,
+  // which is the opposite of the VT-x decision there (it masks CR4_FIXED1 and
+  // deliberately accepts OSXSAVE into the read shadow because it advertises it
+  // in CPUID).  On SVM the VMM advertises nothing it cannot load, so there is
+  // nothing to be liberal about.
+  //
+  if ((RequestedCr4 & ~(UINT64)SVM_CR4_SUPPORTED_MASK) != 0) {
+    return SvmCr4RejectReserved;
+  }
+  //
+  // Clearing CR4.PAE while paging is a #GP(0) (SDM Vol. 3A 4.4.1).
+  //
+  if (PagingEnabled && ((RequestedCr4 & BIT5) == 0)) {
+    return SvmCr4RejectClearPae;
+  }
+  return SvmCr4Accept;
+}
+
+/**
+  The value the hardware will use for a CR3 the guest wrote.
+
+  Legacy PAE reads bits 31:5 as the PDPT base (bits 4:0 are ignored, not
+  reserved); IA-32e reads 63:12.  The guest's *view* keeps the exact value it
+  wrote, which is why the read has to come from the view and not from this.
+**/
+UINT64
+SvmCr3ForLive (
+  IN UINT64   RequestedCr3,
+  IN BOOLEAN  LongMode
+  )
+{
+  if (LongMode) {
+    return RequestedCr3 & ~(UINT64)0xFFF;
+  }
+  return RequestedCr3 & (UINT64)0xFFFFFFE0u;
+}
+
+/**
+  Constant name for a CR0 action, for the boot log and the KAT's failure line.
+**/
+CONST CHAR8 *
+SvmCr0ActionName (
+  IN SVM_CR0_ACTION  Action
+  )
+{
+  switch (Action) {
+  case SvmCr0NotPaging:          return "NotPaging";
+  case SvmCr0EnterPaging:        return "EnterPaging";
+  case SvmCr0EnterPagingNoPae:   return "EnterPagingNoPae";
+  case SvmCr0EnterPagingNoCr3:   return "EnterPagingNoCr3";
+  case SvmCr0LeavePaging:        return "LeavePaging";
+  case SvmCr0LeavePagingLong:    return "LeavePagingLong";
+  case SvmCr0ClearPe:            return "ClearPe";
+  case SvmCr0SetPe:              return "SetPe";
+  case SvmCr0PagedRealMode:      return "PagedRealMode";
+  case SvmCr0RejectReserved:     return "RejectReserved";
+  case SvmCr0RejectLongModePe:   return "RejectLongModePe";
+  default:                       return "?";
+  }
+}
+
+/**
+  Pin the CR policy table.
+
+  The VT-x twin is VmxThunkNestedPmSelfTest (17 cases); this table is the SVM
+  answer and covers a different set because the VM86/thunk rows have no SVM
+  counterpart and the paging rows do.  Every case below is a decision this
+  backend will take at a real #VMEXIT, so an edit to any classifier row has to
+  change a case here too.
+**/
+VOID
+SvmRunCrPolicySelfTest (
+  OUT SVM_CR_POLICY_RESULT  *Result
+  )
+{
+  UINTN         Cases;
+  UINTN         Fails;
+  UINT64        Cr0Unpaged;
+  UINT64        Cr0Paged;
+  UINT64        Cr4Pae;
+  UINT64        EferNone;
+  UINT64        EferLme;
+  UINT64        Cr3Base;
+  SVM_CR0_ACTION  A0;
+
+  if (Result == NULL) {
+    return;
+  }
+  ZeroMem (Result, sizeof (*Result));
+  Result->Ran = TRUE;
+  Cases = 0;
+  Fails = 0;
+  Cr0Unpaged = SVM_M3B_CR0_UNPAGED;              // PE|ET
+  Cr0Paged   = SVM_M3B_CR0_PAGED;                // PG|PE|ET
+  Cr4Pae     = BIT5;
+  EferNone   = SVM_EFER_SVME;                    // what a 32-bit guest carries
+  EferLme    = SVM_EFER_SVME | SVM_EFER_LME;
+  Cr3Base    = 0x3F956000ULL;
+
+#define SVM_CR_CASE(Expression, Expected)                              \
+  do {                                                                 \
+    Cases++;                                                           \
+    if ((Expression) != (Expected)) {                                  \
+      Fails++;                                                         \
+      if (Result->Failed == 0) {                                       \
+        AsciiSPrint (Result->FirstFailure,                             \
+                     sizeof (Result->FirstFailure), "%a", #Expression);\
+      }                                                                \
+    }                                                                  \
+  } while (FALSE)
+
+  //
+  // --- CR0: the rejections come first (the instruction does not retire) -----
+  //
+  SVM_CR_CASE (SvmCr0Action (Cr0Paged | BIT19, Cr0Unpaged, Cr4Pae, Cr3Base, EferNone),
+               SvmCr0RejectReserved);
+  SVM_CR_CASE (SvmCr0Action (BIT29, Cr0Unpaged, 0, Cr3Base, EferNone),
+               SvmCr0RejectReserved);                 // NW without CD
+  SVM_CR_CASE (SvmCr0Action (BIT31, Cr0Unpaged, Cr4Pae, Cr3Base, EferNone),
+               SvmCr0PagedRealMode);                  // PG with PE=0
+  SVM_CR_CASE (SvmCr0Action (Cr0Paged & ~(UINT64)BIT0, Cr0Paged, Cr4Pae, Cr3Base, EferLme),
+               SvmCr0RejectLongModePe);               // PE=0 while LME=1
+
+  //
+  // --- CR0: PE edges -------------------------------------------------------
+  //
+  SVM_CR_CASE (SvmCr0Action (Cr0Unpaged, Cr0Paged, Cr4Pae, Cr3Base, EferNone),
+               SvmCr0ClearPe);                        // paged -> real mode
+  SVM_CR_CASE (SvmCr0Action (BIT4, 0, 0, Cr3Base, EferNone),
+               SvmCr0ClearPe);                        // already real mode, PE stays 0
+  SVM_CR_CASE (SvmCr0Action (Cr0Unpaged, BIT4, 0, Cr3Base, EferNone),
+               SvmCr0NotPaging);                      // PE 0->1 and PG=0: ordinary
+  //
+  // --- CR0: the PG edge, both directions --------------------------------
+  //
+  SVM_CR_CASE (SvmCr0Action (Cr0Paged, Cr0Unpaged, Cr4Pae, Cr3Base, EferNone),
+               SvmCr0EnterPaging);                    // THE commit
+  SVM_CR_CASE (SvmCr0Action (Cr0Paged, Cr0Unpaged, 0, Cr3Base, EferNone),
+               SvmCr0EnterPagingNoPae);               // 32-bit non-PAE: refused
+  SVM_CR_CASE (SvmCr0Action (Cr0Paged, Cr0Unpaged, Cr4Pae, 0, EferNone),
+               SvmCr0EnterPagingNoCr3);               // no page-table base
+  SVM_CR_CASE (SvmCr0Action (Cr0Unpaged, Cr0Paged, Cr4Pae, Cr3Base, EferNone),
+               SvmCr0LeavePaging);                    // the illusion arms
+  SVM_CR_CASE (SvmCr0Action (Cr0Unpaged, Cr0Paged, Cr4Pae, Cr3Base, EferLme),
+               SvmCr0LeavePagingLong);                // ... and the window bootmgr needs
+  SVM_CR_CASE (SvmCr0Action (Cr0Paged, Cr0Paged, Cr4Pae, Cr3Base, EferNone),
+               SvmCr0NotPaging);                      // PG=1 -> PG=1
+  SVM_CR_CASE (SvmCr0Action (SVM_M3B_CR0_PAGED | BIT16, Cr0Paged, Cr4Pae, Cr3Base, EferNone),
+               SvmCr0NotPaging);                      // an ordinary bit (WP)
+
+  //
+  // --- The row VT-x has and SVM does not: no host-owned CR0/CR4 bits --------
+  //
+  SVM_CR_CASE (SVM_CR0_HOST_OWNED_MASK, 0);
+  SVM_CR_CASE (SVM_CR4_HOST_OWNED_MASK, 0);
+  //
+  // ... and the row SVM has and VT-x does not: CR0.PG is *not* in FIXED0, so the
+  // literal PG=0 state is representable.  If someone ever adds PG here, the
+  // whole "no identity map needed" argument collapses - hence the pin.
+  //
+  SVM_CR_CASE (SVM_CR0_FIXED0_MASK & BIT31, 0);
+  SVM_CR_CASE (SVM_CR0_FIXED0_MASK & BIT0, 0);
+  SVM_CR_CASE (SVM_CR0_FIXED0_MASK & BIT4, BIT4);   // ET is forced on
+
+  //
+  // --- CR3 ----------------------------------------------------------------
+  //
+  SVM_CR_CASE (SvmCr3Action (Cr3Base, FALSE, FALSE), SvmCr3Install);
+  SVM_CR_CASE (SvmCr3Action (Cr3Base, TRUE, FALSE), SvmCr3Remember);
+  SVM_CR_CASE (SvmCr3Action (Cr3Base | 0x1F, FALSE, FALSE), SvmCr3LowBitsMasked);
+  SVM_CR_CASE (SvmCr3Action (Cr3Base | 0x1F, TRUE, FALSE), SvmCr3Remember);
+  SVM_CR_CASE (SvmCr3Action ((UINT64)1 << 40, FALSE, FALSE), SvmCr3RejectAddress);
+  SVM_CR_CASE (SvmCr3ForLive (Cr3Base | 0x1F, FALSE), Cr3Base);
+  SVM_CR_CASE (SvmCr3ForLive (Cr3Base | 0xFFF, TRUE), Cr3Base);
+
+  //
+  // --- CR4 ----------------------------------------------------------------
+  //
+  SVM_CR_CASE (SvmCr4Action (BIT5, FALSE), SvmCr4Accept);
+  SVM_CR_CASE (SvmCr4Action (BIT5, TRUE), SvmCr4Accept);
+  SVM_CR_CASE (SvmCr4Action (BIT13, FALSE), SvmCr4RejectReserved);   // VMXE is Intel's
+  SVM_CR_CASE (SvmCr4Action (0, TRUE), SvmCr4RejectClearPae);
+  SVM_CR_CASE (SvmCr4Action (0, FALSE), SvmCr4Accept);
+
+  //
+  // --- CR0.SETPE row exists as a distinct decision even though the current
+  //     implementation folds it into NotPaging: pin that the enum is reachable
+  //     by name, so the documentation table and the code cannot drift apart.
+  //
+  SVM_CR_CASE (SvmCr0Action (BIT0 | BIT4, 0, 0, Cr3Base, EferNone), SvmCr0NotPaging);
+  SVM_CR_CASE (SvmCr0Action (Cr0Unpaged, Cr0Unpaged, 0, Cr3Base, EferNone), SvmCr0NotPaging);
+
+  //
+  // --- A CR read is answered from the software view, always.  The value is an
+  //     enum so the KAT can pin it; a future "read the VMCB field when they
+  //     agree" shortcut would break the guarantee the moment they do not.
+  //
+  SVM_CR_CASE ((UINTN)SvmCrReadSoftwareView, 0);
+
+  A0 = SvmCr0Action (Cr0Paged, Cr0Unpaged, Cr4Pae, Cr3Base, EferNone);
+  SVM_CR_CASE (SvmCr0ActionName (A0)[0], 'E');       // and the name table is total
+
+#undef SVM_CR_CASE
+
+  Result->Cases  = (UINT32)Cases;
+  Result->Passed = (UINT32)(Cases - Fails);
+  Result->Failed = (UINT32)Fails;
+}
+
 /**
   Program VMCB.EVENTINJ for the next VMRUN.
 
@@ -1290,10 +1732,598 @@ typedef struct {
   UINT64      FaultVector;
   UINT64      FaultCr2;
   EFI_STATUS  Status;
+
+  //
+  // Phase 4: the CR intercept evidence.  Counted separately per register
+  // because "CR0/CR3/CR4 writes are intercepted" is a claim about three
+  // distinct exit codes, and a single total cannot tell them apart.
+  //
+  UINT32      CrReadExits;       ///< EXITCODE 0x00 / 0x03 / 0x04
+  UINT32      CrWriteExits;      ///< EXITCODE 0x10 / 0x13 / 0x14
+  UINT32      Cr0WriteExits;
+  UINT32      Cr3WriteExits;
+  UINT32      Cr4WriteExits;
+  UINT32      CrGpInjected;      ///< architectural #GP(0) raised by the policy
+  UINT32      CrStops;           ///< transitions the policy refused by name
+  UINT64      LastCrExitRip;
 } SVM_EXIT_STATS;
 
 STATIC SVM_EXIT_STATS  mSvmExitStats[SVM_MAX_VCPU];
 
+// ===========================================================================
+// Phase 4: the CR intercept handlers
+// ===========================================================================
+
+/**
+  Turn the CR0/CR3/CR4 read and write intercepts on or off for one VMCB.
+
+  The bitmap bits are the CR number: bit 0 = CR0, bit 3 = CR3, bit 4 = CR4, in
+  both the 16-bit read and write fields at VMCB 0x000/0x002 (APM Vol. 2
+  Appendix B).  The two controls of the M3b test are exactly this function with
+  one half cleared, which is why it is a parameter and not two constants.
+**/
+STATIC
+VOID
+SvmSetCrIntercepts (
+  IN OUT SVM_VMCB  *Vmcb,
+  IN     BOOLEAN    Reads,
+  IN     BOOLEAN    Writes
+  )
+{
+  UINT16  Bits;
+
+  Bits = (UINT16)(BIT0 | BIT3 | BIT4);
+  Vmcb->Control.InterceptCrRead  = Reads ? Bits : 0;
+  Vmcb->Control.InterceptCrWrite = Writes ? Bits : 0;
+}
+
+/**
+  Seed the guest's CR view.  Called when a VMCB is filled, so the view starts
+  from the guest's intended launch state - never from whatever the VMCB field
+  happens to hold, and never from a live host register.
+
+  @param[in,out] Vcpu      The vCPU whose view is set.
+  @param[in]     Cr0       The CR0 the guest is launched with.
+  @param[in]     Cr3       The CR3 the guest is launched with.
+  @param[in]     Cr4       The CR4 the guest is launched with.
+**/
+STATIC
+VOID
+SvmCrViewInit (
+  IN OUT SVM_VCPU  *Vcpu,
+  IN     UINT64     Cr0,
+  IN     UINT64     Cr3,
+  IN     UINT64     Cr4
+  )
+{
+  Vcpu->GuestCr0View = Cr0;
+  Vcpu->GuestCr3View = Cr3;
+  Vcpu->GuestCr4View = Cr4;
+  Vcpu->LastCr0Write = Cr0;
+  Vcpu->LastCr3Write = Cr3;
+  Vcpu->LastCr4Write = Cr4;
+  Vcpu->LastCr0Read  = Cr0;
+  Vcpu->LastCr3Read  = Cr3;
+  Vcpu->ShadowCr3    = Cr3;
+  //
+  // The launch state is the paging state the guest is in.  A vCPU launched
+  // unpaged is *already* inside the illusion, and a vCPU launched paged has
+  // already left it - either way the flag follows the guest's own CR0, so no
+  // other code has to guess.
+  //
+  Vcpu->ShadowPaging = (BOOLEAN)((Cr0 & BIT31) == 0);
+}
+
+/**
+  Decode the `mov crN` / CLTS at the guest's RIP.
+
+  On a K8 there is no NRIP and no decode assist, so the VMM is the one that has
+  to know both the length (to advance RIP) and the ModR/M (to find the GPR the
+  guest meant).  SvmDecode.c already validates the length and hands back the
+  bytes and the ModR/M, so this only adds the interpretation.
+
+  @param[in]  Vmcb     The VMCB (for CS and the fetch).
+  @param[in]  Rip      The guest RIP the #VMEXIT saved.
+  @param[out] Insn     The decoded instruction.
+  @param[out] CrNum    The control register the instruction names.
+  @param[out] Gpr      The GPR it reads or writes (index into X86_GPR).
+  @param[out] IsWrite  TRUE for `mov crN, r`.
+  @param[out] IsClts   TRUE for CLTS (a CR0 write with no ModR/M).
+
+  @retval EFI_SUCCESS        Decoded; no field is out of range.
+  @retval EFI_UNSUPPORTED    Not a CR access this handler owns (fail closed).
+**/
+STATIC
+EFI_STATUS
+SvmDecodeCrAccess (
+  IN  SVM_VMCB           *Vmcb,
+  IN  UINT64              Rip,
+  OUT SVM_DECODED_INSN   *Insn,
+  OUT UINT8              *CrNum,
+  OUT UINT8              *Gpr,
+  OUT BOOLEAN            *IsWrite,
+  OUT BOOLEAN            *IsClts
+  )
+{
+  UINT64  Linear;
+  UINT8   Rex;
+  UINT8   ModRm;
+  EFI_STATUS  Status;
+
+  Linear = Vmcb->Save.Cs.Base + Rip;
+  if (!SvmGuestIs64Bit (Vmcb)) {
+    Linear &= 0xFFFFFFFFULL;
+  }
+  Status = SvmDecodeAtLinear (Vmcb, Linear, Insn);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  if ((Insn->Map != 2) || (Insn->Length == 0)) {
+    return EFI_UNSUPPORTED;
+  }
+
+  Rex = 0;
+  if ((Insn->PrefixBytes > 0) &&
+      ((Insn->Bytes[Insn->PrefixBytes - 1] & 0xF0) == 0x40)) {
+    Rex = Insn->Bytes[Insn->PrefixBytes - 1];
+  }
+
+  if (Insn->Opcode == 0x06) {
+    //
+    // CLTS: no ModR/M, two bytes.  It is a CR0 write (clears CR0.TS) and the
+    // CR0 write intercept catches it, so it must be classified like one.
+    //
+    *IsClts  = TRUE;
+    *IsWrite = TRUE;
+    *CrNum   = 0;
+    *Gpr     = 0;
+    return EFI_SUCCESS;
+  }
+
+  if ((Insn->Opcode != 0x20) && (Insn->Opcode != 0x22)) {
+    return EFI_UNSUPPORTED;
+  }
+  if (!Insn->HasModRm || (Insn->ModRm < 0xC0)) {
+    //
+    // MOV CRn only has the register form; a memory ModR/M here is #UD, which
+    // this backend does not emulate (there is no #UD injection path for a
+    // decode bug, by design: it would hide the bug).
+    //
+    return EFI_UNSUPPORTED;
+  }
+  ModRm    = Insn->ModRm;
+  *IsClts  = FALSE;
+  *IsWrite = (BOOLEAN)(Insn->Opcode == 0x22);
+  *CrNum   = (UINT8)(((ModRm >> 3) & 7) | ((Rex & REX_R) ? 8 : 0));
+  *Gpr     = (UINT8)((ModRm & 7) | ((Rex & REX_B) ? 8 : 0));
+  return EFI_SUCCESS;
+}
+
+/**
+  One CR read intercept: hand the guest the value from its own view, then step
+  over the instruction.
+
+  The read is answered *only* from the software view.  That is the whole
+  "the host's paging is never observable" guarantee in one line: the VMCB field
+  is the state the hardware uses, the view is the state the guest wrote, and no
+  CR read in this backend can return anything else - not a VMCB field, not a
+  live register, not a stale shadow.
+**/
+STATIC
+EFI_STATUS
+SvmHandleCrRead (
+  IN OUT SVM_VCPU         *Vcpu,
+  IN OUT GUEST_CPU_STATE  *Guest,
+  IN     UINT8             CrNum,
+  IN     UINT8             Gpr,
+  IN     UINTN             InsnLen
+  )
+{
+  UINT64  Value;
+  UINT64  Rip;
+
+  Rip = Guest->OrigRip;
+  switch (CrNum) {
+  case 0:
+    Value = Vcpu->GuestCr0View;
+    Vcpu->Cr0Reads++;
+    Vcpu->LastCr0Read = Value;
+    break;
+  case 3:
+    Value = Vcpu->GuestCr3View;
+    Vcpu->Cr3Reads++;
+    Vcpu->LastCr3Read = Value;
+    break;
+  case 4:
+    Value = Vcpu->GuestCr4View;
+    Vcpu->Cr4Reads++;
+    break;
+  default:
+    //
+    // A CR this backend does not model.  Fail closed rather than hand back a
+    // value that may be the host's.
+    //
+    return EFI_UNSUPPORTED;
+  }
+
+  if (!SvmGuestIs64Bit (Vcpu->Vmcb)) {
+    X86SetGpr64 ((X86_GPR)Gpr, Value & 0xFFFFFFFFULL);
+  } else {
+    X86SetGpr64 ((X86_GPR)Gpr, Value);
+  }
+
+  Guest->OrigRip = Rip + InsnLen;
+  return EFI_SUCCESS;
+}
+
+/**
+  One CR0 write intercept: classify, then apply, then step over - or raise the
+  architectural #GP with RIP unadvanced.
+
+  The two rules from the design come together here:
+   * a write the architecture rejects changes nothing (the instruction faults);
+   * the guest's `mov cr0` is the only event that may arm or leave the illusion
+     - and leaving it is a *commit*: the CR3 the guest recorded while unpaged
+     becomes the live paging base, with a TLB flush on the next entry.
+**/
+STATIC
+EFI_STATUS
+SvmHandleCr0Write (
+  IN OUT SVM_VCPU         *Vcpu,
+  IN OUT GUEST_CPU_STATE  *Guest,
+  IN     UINT64            Requested,
+  IN     UINTN             InsnLen,
+  OUT    BOOLEAN          *RaiseGp
+  )
+{
+  SVM_VMCB       *Vmcb;
+  SVM_CR0_ACTION  Action;
+  UINT64          Rip;
+  UINT64          Live;
+  BOOLEAN         OldPg;
+  BOOLEAN         NewPg;
+
+  Vmcb = Vcpu->Vmcb;
+  Rip  = Guest->OrigRip;
+  OldPg = (BOOLEAN)((Vcpu->GuestCr0View & BIT31) != 0);
+  NewPg = (BOOLEAN)((Requested & BIT31) != 0);
+
+  Action = SvmCr0Action (Requested, Vcpu->GuestCr0View, Vcpu->GuestCr4View,
+                         Vcpu->GuestCr3View, Vmcb->Save.Efer);
+  Vcpu->Cr0Writes++;
+  Vcpu->LastCr0Write = Requested;
+
+  switch (Action) {
+  case SvmCr0RejectReserved:
+  case SvmCr0PagedRealMode:
+  case SvmCr0RejectLongModePe:
+    //
+    // The architecture raises #GP(0) before the write retires.  Nothing changes,
+    // and RIP does not advance: the guest's handler resolves it and re-executes
+    // the instruction, exactly as on the hardware.
+    //
+    Vcpu->CrGpInjected++;
+    *RaiseGp = TRUE;
+    return EFI_SUCCESS;
+
+  case SvmCr0EnterPagingNoPae:
+  case SvmCr0EnterPagingNoCr3:
+    //
+    // A state the architecture allows but this walker cannot back.  Do not fake
+    // a #GP (the guest would be told a lie about its own page tables) and do not
+    // let it through (the emulator would translate with the wrong format):
+    // stop the run and let the caller name it.
+    //
+    Vcpu->CrStops++;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u refuses `mov cr0` 0x%Lx at RIP=0x%Lx (%a): "
+            "cr4=0x%Lx cr3=0x%Lx; the guest's paging mode is not one this "
+            "walker can back\n",
+            Vcpu->Published.CpuIndex, Requested, Rip, SvmCr0ActionName (Action),
+            Vcpu->GuestCr4View, Vcpu->GuestCr3View));
+    return EFI_UNSUPPORTED;
+
+  case SvmCr0LeavePaging:
+  case SvmCr0LeavePagingLong:
+    //
+    // The illusion arms.  The guest's view keeps PG=0 - literally true here,
+    // because the VMCB's CR0 will also carry PG=0 and the CPU then translates
+    // linear == physical.  The CR3 the guest has installed is remembered; it is
+    // ignored by the CPU while PG=0 and becomes effective only at the next
+    // PG=1 write, which is the commit point.
+    //
+    if (OldPg) {
+      Vcpu->ShadowCr3    = Vmcb->Save.Cr3;
+      Vcpu->ShadowPaging = TRUE;
+      Vcpu->Cr0PgOffRip  = Rip;
+    }
+    Live = (Requested | SVM_CR0_FIXED0_MASK) & SVM_CR0_SUPPORTED_MASK;
+    Live &= ~(UINT64)BIT31;                       // PG=0 for real
+    Vmcb->Save.Cr0 = Live;
+    Vcpu->GuestCr0View = Requested;
+    Vmcb->Control.TlbControl = 1;                 // flush on the next VMRUN
+    break;
+
+  case SvmCr0ClearPe:
+    //
+    // Real mode, natively.  PG must already be 0 (the classifier rejected
+    // PG=1), so the illusion arms here too if it was on, and the live state
+    // loses PE.
+    //
+    if (OldPg) {
+      Vcpu->ShadowCr3    = Vmcb->Save.Cr3;
+      Vcpu->ShadowPaging = TRUE;
+      Vcpu->Cr0PgOffRip  = Rip;
+    }
+    Live = (Requested | SVM_CR0_FIXED0_MASK) & SVM_CR0_SUPPORTED_MASK;
+    Live &= ~(UINT64)BIT31;
+    Vmcb->Save.Cr0 = Live;
+    Vcpu->GuestCr0View = Requested;
+    Vmcb->Control.TlbControl = 1;
+    break;
+
+  case SvmCr0EnterPaging:
+    //
+    // THE commit.  Only a guest `mov cr0` that sets PG may do this; there is no
+    // deferred commit on any other exit (cf7a3da's rule, and the reason the
+    // EFER/LME path in VmxExit.c no longer commits CR3 either).
+    //
+    Vcpu->ShadowPaging = FALSE;
+    Vcpu->ShadowCr3    = Vcpu->GuestCr3View;
+    //
+    // Install the base the guest recorded while it was unpaged, masked to the
+    // bits PAE actually uses.  If the guest wrote CR3 and PG=1 in the same
+    // "unpaged" window, this is the write that makes the page tables live.
+    //
+    Vmcb->Save.Cr3 = SvmCr3ForLive (Vcpu->GuestCr3View, SvmGuestIs64Bit (Vmcb));
+    Live = (Requested | SVM_CR0_FIXED0_MASK) & SVM_CR0_SUPPORTED_MASK;
+    Vmcb->Save.Cr0 = Live;
+    Vcpu->GuestCr0View = Requested;
+    Vcpu->Cr0PgOnRip   = Rip;
+    Vmcb->Control.TlbControl = 1;
+    break;
+
+  case SvmCr0SetPe:
+  case SvmCr0NotPaging:
+  default:
+    //
+    // An ordinary update.  The live value is sanitized (fixed bits, and PG is
+    // carried through exactly as asked); the view keeps the guest's value.
+    //
+    Live = (Requested | SVM_CR0_FIXED0_MASK) & SVM_CR0_SUPPORTED_MASK;
+    if (!NewPg) {
+      Live &= ~(UINT64)BIT31;
+    }
+    Vmcb->Save.Cr0 = Live;
+    Vcpu->GuestCr0View = Requested;
+    break;
+  }
+
+  Guest->OrigRip = Rip + InsnLen;
+  return EFI_SUCCESS;
+}
+
+/**
+  One CR3 write intercept.  See SvmCr3Action for the classification.
+**/
+STATIC
+EFI_STATUS
+SvmHandleCr3Write (
+  IN OUT SVM_VCPU         *Vcpu,
+  IN OUT GUEST_CPU_STATE  *Guest,
+  IN     UINT64            Requested,
+  IN     UINTN             InsnLen,
+  OUT    BOOLEAN          *RaiseGp
+  )
+{
+  SVM_VMCB       *Vmcb;
+  SVM_CR3_ACTION  Action;
+  UINT64          Rip;
+  BOOLEAN         LongMode;
+  UINT64          Live;
+
+  Vmcb     = Vcpu->Vmcb;
+  Rip      = Guest->OrigRip;
+  LongMode = SvmGuestIs64Bit (Vmcb);
+  Action   = SvmCr3Action (Requested, Vcpu->ShadowPaging, LongMode);
+
+  Vcpu->Cr3Writes++;
+  Vcpu->LastCr3Write = Requested;
+
+  if (Action == SvmCr3RejectAddress) {
+    Vcpu->CrGpInjected++;
+    *RaiseGp = TRUE;
+    return EFI_SUCCESS;
+  }
+
+  //
+  // The guest's view always keeps the exact value it wrote - that is what makes
+  // the CR3 read-back test the illusion rather than a coincidence.
+  //
+  Vcpu->GuestCr3View = Requested;
+  Live = SvmCr3ForLive (Requested, LongMode);
+  if (Vcpu->ShadowPaging) {
+    //
+    // Recording, not switching.  The invariant this line protects: a CR3 write
+    // is *not* an exit from the illusion.  The guest may install as many page
+    // tables as it likes while unpaged; only its `mov cr0` that sets PG makes
+    // one of them effective.
+    //
+    Vcpu->Cr3WriteWhileArmed = TRUE;
+    Vcpu->ShadowCr3 = Live;
+  }
+  //
+  // The value goes into the VMCB either way: while PG=0 the CPU ignores it, and
+  // keeping the live field equal to the guest's last request means the commit
+  // at the PG=1 write has nothing stale to re-install.
+  //
+  Vmcb->Save.Cr3 = Live;
+  Vmcb->Control.TlbControl = 1;
+  Guest->OrigRip = Rip + InsnLen;
+  return EFI_SUCCESS;
+}
+
+/**
+  One CR4 write intercept.
+**/
+STATIC
+EFI_STATUS
+SvmHandleCr4Write (
+  IN OUT SVM_VCPU         *Vcpu,
+  IN OUT GUEST_CPU_STATE  *Guest,
+  IN     UINT64            Requested,
+  IN     UINTN             InsnLen,
+  OUT    BOOLEAN          *RaiseGp
+  )
+{
+  SVM_VMCB       *Vmcb;
+  SVM_CR4_ACTION  Action;
+  UINT64          Rip;
+  UINT64          Live;
+
+  Vmcb = Vcpu->Vmcb;
+  Rip  = Guest->OrigRip;
+  Action = SvmCr4Action (Requested,
+                         (BOOLEAN)((Vmcb->Save.Cr0 & BIT31) != 0));
+  Vcpu->Cr4Writes++;
+  Vcpu->LastCr4Write = Requested;
+
+  if ((Action == SvmCr4RejectReserved) || (Action == SvmCr4RejectClearPae)) {
+    Vcpu->CrGpInjected++;
+    *RaiseGp = TRUE;
+    return EFI_SUCCESS;
+  }
+
+  Live = Requested & SVM_CR4_SUPPORTED_MASK;
+  Vmcb->Save.Cr4 = Live;
+  Vcpu->GuestCr4View = Requested;
+  Vmcb->Control.TlbControl = 1;
+  Guest->OrigRip = Rip + InsnLen;
+  return EFI_SUCCESS;
+}
+
+/**
+  The CR half of the dispatcher.  Returns EFI_SUCCESS to resume the guest, or an
+  error to stop the run; *RaiseGp asks for EVENTINJ(#GP, 0) with RIP untouched.
+
+  The instruction length comes from the same decoder every other non-emulated
+  intercept uses, and the source/destination GPR from the ModR/M it hands back -
+  on a K8 that is the only way to know which register `mov cr3, rax` meant.
+**/
+STATIC
+EFI_STATUS
+SvmHandleCrExit (
+  IN OUT SVM_VCPU         *Vcpu,
+  IN OUT GUEST_CPU_STATE  *Guest,
+  IN     UINT64            ExitCode,
+  OUT    BOOLEAN          *RaiseGp
+  )
+{
+  SVM_VMCB         *Vmcb;
+  SVM_DECODED_INSN  Insn;
+  UINT8             CrNum;
+  UINT8             Gpr;
+  BOOLEAN           IsWrite;
+  BOOLEAN           IsClts;
+  BOOLEAN           LongMode;
+  BOOLEAN           Wide;
+  UINT64            Requested;
+  EFI_STATUS        Status;
+  UINT8             ExpectedCr;
+
+  Vmcb = Vcpu->Vmcb;
+  *RaiseGp = FALSE;
+
+  switch (ExitCode) {
+  case SVM_EXIT_CR0_READ:   ExpectedCr = 0; break;
+  case SVM_EXIT_CR3_READ:   ExpectedCr = 3; break;
+  case SVM_EXIT_CR4_READ:   ExpectedCr = 4; break;
+  case SVM_EXIT_CR0_WRITE:  ExpectedCr = 0; break;
+  case SVM_EXIT_CR3_WRITE:  ExpectedCr = 3; break;
+  case SVM_EXIT_CR4_WRITE:  ExpectedCr = 4; break;
+  default:
+    return EFI_UNSUPPORTED;
+  }
+
+  ZeroMem (&Insn, sizeof (Insn));
+  Status = SvmDecodeCrAccess (Vmcb, Guest->OrigRip, &Insn, &CrNum, &Gpr,
+                              &IsWrite, &IsClts);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u cannot decode the CR access at RIP=0x%Lx "
+            "(EXITCODE=0x%Lx): %r\n",
+            Vcpu->Published.CpuIndex, Guest->OrigRip, ExitCode, Status));
+    return EFI_UNSUPPORTED;
+  }
+  if ((!IsClts) && (CrNum != ExpectedCr)) {
+    //
+    // The ModR/M and the EXITCODE disagree about which register was accessed.
+    // That is either a decoder bug or a harness quirk; either way advancing RIP
+    // would be a guess, so stop and name both values.
+    //
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CR access mismatch at RIP=0x%Lx: EXITCODE=0x%Lx "
+            "says CR%u, the instruction says CR%u\n",
+            Guest->OrigRip, ExitCode, (UINT32)ExpectedCr, (UINT32)CrNum));
+    return EFI_DEVICE_ERROR;
+  }
+
+  if (IsClts) {
+    //
+    // CLTS: clear CR0.TS in the view and the live state, two-byte instruction.
+    //
+    Vcpu->GuestCr0View &= ~(UINT64)BIT3;
+    Vmcb->Save.Cr0     &= ~(UINT64)BIT3;
+    Vcpu->Cr0Writes++;
+    Guest->OrigRip += Insn.Length;
+    return EFI_SUCCESS;
+  }
+
+  if (!IsWrite) {
+    return SvmHandleCrRead (Vcpu, Guest, CrNum, Gpr, Insn.Length);
+  }
+
+  LongMode = SvmGuestIs64Bit (Vmcb);
+  Wide     = (BOOLEAN)(LongMode &&
+                       ((Insn.PrefixBytes > 0) &&
+                        ((Insn.Bytes[Insn.PrefixBytes - 1] & 0x08) != 0)));
+  Requested = Wide ? X86GetGpr64 ((X86_GPR)Gpr)
+                   : (UINT64)X86GetGpr32 ((X86_GPR)Gpr);
+
+  switch (CrNum) {
+  case 0:
+    return SvmHandleCr0Write (Vcpu, Guest, Requested, Insn.Length, RaiseGp);
+  case 3:
+    return SvmHandleCr3Write (Vcpu, Guest, Requested, Insn.Length, RaiseGp);
+  case 4:
+    return SvmHandleCr4Write (Vcpu, Guest, Requested, Insn.Length, RaiseGp);
+  default:
+    return EFI_UNSUPPORTED;
+  }
+}
+
+
+/**
+  Is this EXITCODE one of the six CR intercepts this backend owns?
+
+  Written as an exact match rather than a range: the ranges 0x00-0x0F and
+  0x10-0x1F also contain CR1/CR2/CR5..CR15, which no VMCB here intercepts.  A
+  future code that intercepts one of those must add its own handler rather than
+  fall into this one.
+**/
+STATIC
+BOOLEAN
+SvmIsCrExitCode (
+  IN UINT64  ExitCode
+  )
+{
+  return (BOOLEAN)((ExitCode == SVM_EXIT_CR0_READ)  ||
+                   (ExitCode == SVM_EXIT_CR3_READ)  ||
+                   (ExitCode == SVM_EXIT_CR4_READ)  ||
+                   (ExitCode == SVM_EXIT_CR0_WRITE) ||
+                   (ExitCode == SVM_EXIT_CR3_WRITE) ||
+                   (ExitCode == SVM_EXIT_CR4_WRITE));
+}
 
 /**
   Fetch the intercepted instruction's bytes and hand them to the product's own
@@ -1440,6 +2470,62 @@ SvmExitDispatch (
 
   if (ExitCode == SVM_EXIT_HLT) {
     Stats->HltExits++;
+    SvmWriteBackGuest (Vmcb, Guest);
+    return 1;
+  }
+
+  //
+  // Phase 4: the CR intercepts.  Six exit codes, one handler: the policy lives
+  // in the classifiers, this block only routes and counts.
+  //
+  if (SvmIsCrExitCode (ExitCode)) {
+    BOOLEAN  RaiseGp;
+    BOOLEAN  IsWrite;
+
+    IsWrite = (BOOLEAN)((ExitCode == SVM_EXIT_CR0_WRITE) ||
+                        (ExitCode == SVM_EXIT_CR3_WRITE) ||
+                        (ExitCode == SVM_EXIT_CR4_WRITE));
+    if (IsWrite) {
+      Stats->CrWriteExits++;
+      switch (ExitCode) {
+      case SVM_EXIT_CR0_WRITE: Stats->Cr0WriteExits++; break;
+      case SVM_EXIT_CR3_WRITE: Stats->Cr3WriteExits++; break;
+      case SVM_EXIT_CR4_WRITE: Stats->Cr4WriteExits++; break;
+      default: break;
+      }
+    } else {
+      Stats->CrReadExits++;
+    }
+    Stats->LastCrExitRip = Guest->OrigRip;
+
+    RaiseGp = FALSE;
+    Status  = SvmHandleCrExit (&gSvmVcpu[CpuIndex], Guest, ExitCode, &RaiseGp);
+    if (!EFI_ERROR (Status) && RaiseGp) {
+      //
+      // The architecture's own #GP(0): the instruction did not retire, so RIP
+      // is untouched and the guest sees the fault exactly where the hardware
+      // would have raised it.
+      //
+      Stats->CrGpInjected++;
+      if (SvmGuestHasIdt (Vmcb)) {
+        SvmInjectEvent (Vmcb, 13, 0, TRUE);
+        Stats->Injected++;
+        SvmWriteBackGuest (Vmcb, Guest);
+        return 0;
+      }
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM: CPU%u CR policy raised #GP(0) at RIP=0x%Lx but "
+              "the guest has no IDT - stopping\n",
+              (UINT64)CpuIndex, Guest->OrigRip));
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 1;
+    }
+    if (!EFI_ERROR (Status)) {
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 0;
+    }
+    Stats->CrStops++;
+    Stats->Status = Status;
     SvmWriteBackGuest (Vmcb, Guest);
     return 1;
   }
@@ -2220,6 +3306,512 @@ SvmRunMemoryOperandTestAllCpus (
   }
 
   CopyMem (Results, mSvmM3aAllResults, sizeof (mSvmM3aAllResults));
+  return Status;
+}
+
+// ===========================================================================
+// Phase 4: M3b - the guest that pages
+// ===========================================================================
+//
+// M3a proved the *emulator* can translate a guest operand through the guest's
+// page tables.  It could not prove the guest owned those tables: the driver
+// filled CR3 in the VMCB and the guest never touched a control register.  M3b
+// is the missing half - the guest starts unpaged, installs its own page tables
+// with a `mov cr3`, enables paging itself with `mov cr0`, and the operand it
+// then reads is only reachable through the tables it installed.
+//
+// The three write intercepts are the whole point:
+//
+//   mov cr4, PAE      EXITCODE 0x14   the policy sees PAE turn on
+//   mov cr3, T2       EXITCODE 0x13   recorded while the guest is unpaged
+//   mov cr0, PG|PE    EXITCODE 0x10   THE commit: T2 becomes the live base
+//
+// ... and the five read intercepts prove the guest sees its own values, not the
+// host's: CR0/CR3 at entry (the launch state) and CR0/CR3/CR4 after the commit.
+
+/**
+  Emit "and eax, (reg == imm32)" - the branch-free comparison M3b's verdict is
+  built from.  eax must already hold 1 (or a previous result) on entry.
+**/
+STATIC
+VOID
+SvmEmitCheckEqual (
+  IN OUT UINT8  *Code,
+  IN OUT UINTN  *Offset,
+  IN     UINT32  DataPa,
+  IN     UINT32  DataOff,
+  IN     UINT32  Expected
+  )
+{
+  Code[(*Offset)++] = 0x8B;             // mov ecx, [Data+DataOff]
+  Code[(*Offset)++] = 0x0D;
+  SvmPut32 (Code, Offset, DataPa + DataOff);
+  Code[(*Offset)++] = 0x81;             // cmp ecx, imm32
+  Code[(*Offset)++] = 0xF9;
+  SvmPut32 (Code, Offset, Expected);
+  Code[(*Offset)++] = 0x0F;             // sete dl
+  Code[(*Offset)++] = 0x94;
+  Code[(*Offset)++] = 0xC2;
+  Code[(*Offset)++] = 0x0F;             // movzx edx, dl
+  Code[(*Offset)++] = 0xB6;
+  Code[(*Offset)++] = 0xD2;
+  Code[(*Offset)++] = 0x21;             // and eax, edx
+  Code[(*Offset)++] = 0xD0;
+}
+
+/**
+  Build the M3b guest.
+
+    mov eax, cr0          ; 0F 20 C0 -> CR0 read intercept (0x00)
+    mov [Data+0x00], eax
+    mov eax, cr3          ; 0F 20 D8 -> CR3 read intercept (0x03)
+    mov [Data+0x04], eax
+    mov eax, 0x20         ; CR4.PAE
+    mov cr4, eax          ; 0F 22 E0 -> CR4 write intercept (0x14)
+    mov eax, T2           ; the page tables this guest installs itself
+    mov cr3, eax          ; 0F 22 D8 -> CR3 write intercept (0x13), while unpaged
+    mov [Data+0x1C], eax  ; (native: still unpaged)
+    mov eax, 0x80000011   ; PG|PE|ET
+    mov cr0, eax          ; 0F 22 C0 -> CR0 write intercept (0x10): THE commit
+    popcnt eax, [V]       ; F3 0F B8 05 -> #UD, emulator walks T2, V -> Y
+    mov [Data+0x14], eax
+    mov eax, cr0          ; three read intercepts: what does the guest see now?
+    mov [Data+0x08], eax
+    mov eax, cr3
+    mov [Data+0x0C], eax
+    mov eax, cr4
+    mov [Data+0x10], eax
+    <branch-free 4-way compare into Data+0x18>
+    hlt
+
+  V is the physical address of the driver's decoy page, which the guest's own
+  tables map to the data page Y.  A translation that ignored the guest's CR3
+  (the host's identity map) would read the decoy's 0xFFFFFFFF and produce 32
+  instead of 13, so the value in Data+0x14 is itself the proof that the operand
+  went through the guest's tables.
+**/
+STATIC
+VOID
+SvmM3bBuildGuest (
+  IN SVM_VCPU  *Vcpu
+  )
+{
+  UINT8   *Code;
+  UINT8   *Data;
+  UINT8   *Decoy;
+  UINTN   i;
+  UINT32  DataPa;
+  UINT32  DecoyVa;
+  UINT32  T2;
+
+  Code    = Vcpu->Code;
+  Data    = Vcpu->Data;
+  Decoy   = Vcpu->Decoy;
+  DataPa  = (UINT32)Vcpu->Published.DataPhysical;
+  DecoyVa = (UINT32)(Vcpu->BlockPhysical + SVM_VCPU_DECOY_PAGE * EFI_PAGE_SIZE);
+  T2      = (UINT32)(Vcpu->BlockPhysical + SVM_VCPU_PDPT_PAGE * EFI_PAGE_SIZE);
+
+  ZeroMem (Code, EFI_PAGE_SIZE);
+  ZeroMem (Data, EFI_PAGE_SIZE);
+  ZeroMem (Decoy, EFI_PAGE_SIZE);
+
+  *(volatile UINT32 *)(Data + SVM_M3B_DATA_POPCNT_RES) = 0;
+  *(volatile UINT32 *)(Data + SVM_M3B_DATA_VERDICT)    = 0;
+  *(volatile UINT32 *)(Data + SVM_M3B_DATA_CR3_WRITTEN) = 0;
+  //
+  // The real source sits at Y+0 (the frame V maps to); the decoy page holds the
+  // value a host-CR3 translation would produce.  The guest's records live at
+  // Y+0x100 and above so they cannot clobber the source before the operand is
+  // fetched.
+  //
+  *(volatile UINT32 *)(Data + SVM_M3A_DATA_POPCNT_SRC) = SVM_M2_POPCNT_SOURCE;
+  *(volatile UINT32 *)(Decoy + 0) = SVM_M3A_DECOY_POPCNT;
+
+  i = 0;
+  Code[i++] = 0x0F;                     // mov eax, cr0
+  Code[i++] = 0x20;
+  Code[i++] = 0xC0;
+  Code[i++] = 0xA3;                     // mov [Data+CR0_ENTRY], eax
+  SvmPut32 (Code, &i, DataPa + SVM_M3B_DATA_CR0_ENTRY);
+
+  Code[i++] = 0x0F;                     // mov eax, cr3
+  Code[i++] = 0x20;
+  Code[i++] = 0xD8;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M3B_DATA_CR3_ENTRY);
+
+  Code[i++] = 0xB8;                     // mov eax, CR4.PAE
+  SvmPut32 (Code, &i, SVM_M3B_CR4_PAE);
+  Code[i++] = 0x0F;                     // mov cr4, eax
+  Code[i++] = 0x22;
+  Code[i++] = 0xE0;
+
+  Code[i++] = 0xB8;                     // mov eax, T2 (its own page tables)
+  SvmPut32 (Code, &i, T2);
+  Code[i++] = 0x0F;                     // mov cr3, eax
+  Code[i++] = 0x22;
+  Code[i++] = 0xD8;
+  Code[i++] = 0xA3;                     // mov [Data+CR3_WRITTEN], eax
+  SvmPut32 (Code, &i, DataPa + SVM_M3B_DATA_CR3_WRITTEN);
+
+  Code[i++] = 0xB8;                     // mov eax, PG|PE|ET
+  SvmPut32 (Code, &i, SVM_M3B_CR0_PAGED);
+  Code[i++] = 0x0F;                     // mov cr0, eax  <- the commit
+  Code[i++] = 0x22;
+  Code[i++] = 0xC0;
+
+  Code[i++] = 0xF3;                     // popcnt eax, [V]  <- through T2
+  Code[i++] = 0x0F;
+  Code[i++] = 0xB8;
+  Code[i++] = 0x05;
+  SvmPut32 (Code, &i, DecoyVa);
+  Code[i++] = 0xA3;                     // mov [Data+POPCNT_RES], eax
+  SvmPut32 (Code, &i, DataPa + SVM_M3B_DATA_POPCNT_RES);
+
+  Code[i++] = 0x0F;                     // mov eax, cr0
+  Code[i++] = 0x20;
+  Code[i++] = 0xC0;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M3B_DATA_CR0_BACK);
+
+  Code[i++] = 0x0F;                     // mov eax, cr3
+  Code[i++] = 0x20;
+  Code[i++] = 0xD8;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M3B_DATA_CR3_BACK);
+
+  Code[i++] = 0x0F;                     // mov eax, cr4
+  Code[i++] = 0x20;
+  Code[i++] = 0xE0;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M3B_DATA_CR4_BACK);
+
+  Code[i++] = 0xB8;                     // mov eax, 1
+  SvmPut32 (Code, &i, 1);
+  SvmEmitCheckEqual (Code, &i, DataPa, SVM_M3B_DATA_CR0_BACK,
+                     (UINT32)SVM_M3B_CR0_PAGED);
+  SvmEmitCheckEqual (Code, &i, DataPa, SVM_M3B_DATA_CR3_BACK, T2);
+  SvmEmitCheckEqual (Code, &i, DataPa, SVM_M3B_DATA_CR4_BACK,
+                     (UINT32)SVM_M3B_CR4_PAE);
+  SvmEmitCheckEqual (Code, &i, DataPa, SVM_M3B_DATA_POPCNT_RES,
+                     (UINT32)SVM_M2_POPCNT_EXPECTED);
+  Code[i++] = 0xA3;                     // mov [Data+VERDICT], eax
+  SvmPut32 (Code, &i, DataPa + SVM_M3B_DATA_VERDICT);
+
+  Code[i++] = 0xF4;                     // hlt (intercepted: ends the run)
+}
+
+/**
+  Fill the M3b VMCB.
+
+  The guest is launched **unpaged**: CR0 = PE|ET, CR3 = 0, CR4 = 0, EFER = SVME.
+  That is the state the VT-x side can only *pretend* to give a guest (it forces
+  PG=1 and maps identity); here the CPU really runs with PG=0, so linear ==
+  physical for the guest's first instructions and nothing has to be faked.
+
+  @param[in,out] Vcpu        The vCPU.
+  @param[in]     ReadOn      Program the CR0/CR3/CR4 read intercepts.
+  @param[in]     WriteOn     Program the CR0/CR3/CR4 write intercepts.
+  @param[in]     LaunchCr3   The CR3 the guest starts with (0 in the production
+                             run; the host's live CR3 in control B, deliberately).
+**/
+STATIC
+VOID
+SvmM3bFillVmcb (
+  IN OUT SVM_VCPU  *Vcpu,
+  IN     BOOLEAN    ReadOn,
+  IN     BOOLEAN    WriteOn,
+  IN     UINT64     LaunchCr3
+  )
+{
+  SVM_VMCB  *Vmcb;
+
+  Vmcb = Vcpu->Vmcb;
+  ZeroMem (Vmcb, SVM_VMCB_SIZE);
+
+  Vmcb->Control.Intercept           = SVM_INTERCEPT_HLT | SVM_INTERCEPT_SHUTDOWN;
+  Vmcb->Control.InterceptExceptions = BIT6;      // vector 6 = #UD
+  SvmSetCrIntercepts (Vmcb, ReadOn, WriteOn);
+  Vmcb->Control.IopmBasePa          = Vcpu->Published.IopmPhysical;
+  Vmcb->Control.MsrpmBasePa         = Vcpu->Published.MsrpmPhysical;
+  Vmcb->Control.GuestAsid           = Vcpu->Published.CpuIndex + 1;
+  Vmcb->Control.TlbControl          = 1;         // flush on every entry
+  Vmcb->Control.ExitCode            = SVM_EXIT_INVALID;
+
+  SvmFillFlatSegment (&Vmcb->Save.Es, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Cs, 0x08, SVM_SEG_ATTR_CODE32);
+  SvmFillFlatSegment (&Vmcb->Save.Ss, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Ds, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Fs, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Gs, 0x10, SVM_SEG_ATTR_DATA32);
+
+  Vmcb->Save.Tr.Attrib = 0x008Bu;
+  Vmcb->Save.Tr.Limit  = 0x0067u;
+  Vmcb->Save.Cpl       = 0;
+
+  Vmcb->Save.Cr0  = SVM_M3B_CR0_UNPAGED;   // PE=1, ET=1, PG=0 (literally)
+  Vmcb->Save.Cr3  = LaunchCr3;
+  Vmcb->Save.Cr4  = 0;
+  Vmcb->Save.Efer = SVM_EFER_SVME;         // LME=0: 32-bit PAE once PG=1
+  Vmcb->Save.Rflags = 0x00000002u;         // IF=0
+  Vmcb->Save.Rip    = Vcpu->Published.CodePhysical;
+  Vmcb->Save.Rsp    = (Vcpu->Published.CodePhysical +
+                       (SVM_VCPU_STACK_PAGE - SVM_VCPU_CODE_PAGE) * EFI_PAGE_SIZE +
+                       EFI_PAGE_SIZE);
+  Vmcb->Save.Rax    = 0;
+  Vmcb->Save.Dr6    = 0xFFFF0FF0u;
+  Vmcb->Save.Dr7    = 0x00000400u;
+  Vmcb->Save.Idtr.Limit = 0;               // no handler: a fault stops the run
+
+  Vcpu->CrInterceptsOn     = TRUE;
+  Vcpu->CrReadInterceptsOn = ReadOn;
+  SvmCrViewInit (Vcpu, Vmcb->Save.Cr0, Vmcb->Save.Cr3, Vmcb->Save.Cr4);
+}
+
+/**
+  Collect one M3b run's dispatcher record and the guest's own data page.
+**/
+STATIC
+VOID
+SvmM3bCollect (
+  IN  UINTN          CpuIndex,
+  IN  SVM_VCPU      *Vcpu,
+  OUT SVM_M3B_RESULT *Result
+  )
+{
+  SVM_EXIT_STATS  *Stats;
+
+  Stats = &mSvmExitStats[CpuIndex];
+  Result->Exits         = Stats->Exits;
+  Result->UdExits       = Stats->UdExits;
+  Result->HltExits      = Stats->HltExits;
+  Result->OtherExits    = Stats->OtherExits;
+  Result->Emulated      = Stats->Emulated;
+  Result->CrReadExits   = Stats->CrReadExits;
+  Result->CrWriteExits  = Stats->CrWriteExits;
+  Result->Cr0WriteExits = Stats->Cr0WriteExits;
+  Result->Cr3WriteExits = Stats->Cr3WriteExits;
+  Result->Cr4WriteExits = Stats->Cr4WriteExits;
+  Result->CrGpInjected  = Stats->CrGpInjected;
+  Result->Cr0PgOffRip   = Vcpu->Cr0PgOffRip;
+  Result->Cr0PgOnRip    = Vcpu->Cr0PgOnRip;
+  Result->Cr3SwitchObserved = Vcpu->Cr3WriteWhileArmed;
+  Result->Cr0Entry  = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR0_ENTRY);
+  Result->Cr3Entry  = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR3_ENTRY);
+  Result->Cr0Back   = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR0_BACK);
+  Result->Cr3Back   = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR3_BACK);
+  Result->Cr4Back   = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR4_BACK);
+  Result->GuestPopcnt = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_POPCNT_RES);
+  Result->GuestVerdict = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_VERDICT);
+}
+
+/**
+  Run M3b on the calling CPU: the paging guest with the full policy, then the
+  two controls that each remove one half of the CR mechanism.
+
+  Control A (write intercepts cleared, read intercepts kept): the guest's
+  CR4/CR3/CR0 writes execute natively, so the read shadow is never updated and
+  the guest reads back the *launch* values it did not write.  The verdict must
+  fail - that is what makes the write intercept load-bearing.
+
+  Control B (read intercepts cleared, VMCB deliberately seeded with the host's
+  live CR3): the guest's first `mov eax, cr3` reads the real hardware register
+  and therefore returns the **host's** page-table base.  The leak is recorded as
+  a boolean - that is what makes the read intercept load-bearing.
+**/
+EFI_STATUS
+SvmRunPagingGuestTest (
+  OUT SVM_M3B_RESULT  *Result
+  )
+{
+  SVM_VCPU         *Vcpu;
+  SVM_VMCB         *Vmcb;
+  GUEST_CPU_STATE  *Guest;
+  UINTN             CpuIndex;
+  UINT64            SavedEfer;
+  EFI_STATUS        Status;
+  UINT64            T2;
+  UINT64            DecoyVa;
+
+  if (Result == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem (Result, sizeof (*Result));
+  Result->Attempted = TRUE;
+  Result->Status    = EFI_DEVICE_ERROR;
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  Result->CpuIndex = (UINT32)CpuIndex;
+  if (CpuIndex >= SVM_MAX_VCPU) {
+    Result->Status = EFI_UNSUPPORTED;
+    return Result->Status;
+  }
+  Status = SvmVcpuPrepare (CpuIndex);
+  if (EFI_ERROR (Status)) {
+    Result->Status = Status;
+    return Status;
+  }
+
+  Vcpu    = &gSvmVcpu[CpuIndex];
+  Vmcb    = Vcpu->Vmcb;
+  Guest   = &gGuest[CpuIndex];
+  T2      = Vcpu->BlockPhysical + SVM_VCPU_PDPT_PAGE * EFI_PAGE_SIZE;
+  DecoyVa = Vcpu->BlockPhysical + SVM_VCPU_DECOY_PAGE * EFI_PAGE_SIZE;
+
+  //
+  // The guest's own page tables: identity for the whole block plus the one
+  // non-identity PTE that sends V to Y.  SvmM3aBuildPageTables also writes the
+  // PDPT base into Save.Cr3, so the VMCB is filled *after* it.
+  //
+  SvmM3aBuildPageTables (Vcpu);
+
+  Result->HostCr3      = AsmReadCr3 ();
+  Result->LaunchCr3    = 0;
+  Result->GuestT2      = T2;
+  Result->GuestVirtual = DecoyVa;
+  Result->GuestPhysical = Vcpu->Published.DataPhysical;
+
+  Status = SvmEnable (Vcpu->Published.HsavedPhysical, &SavedEfer);
+  if (EFI_ERROR (Status)) {
+    Result->Status = Status;
+    return Status;
+  }
+
+  //
+  // ---- production run: the full CR policy -------------------------------
+  //
+  SvmM3bBuildGuest (Vcpu);
+  SvmM3bFillVmcb (Vcpu, TRUE, TRUE, Result->LaunchCr3);
+  ZeroMem (&mSvmExitStats[CpuIndex], sizeof (SVM_EXIT_STATS));
+  ZeroMem (Guest, sizeof (*Guest));
+
+  EmulatorSetPagingStateProvider (SvmGetGuestPagingState, Vcpu);
+  (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
+  EmulatorClearPagingStateProvider ();
+
+  SvmM3bCollect (CpuIndex, Vcpu, Result);
+
+  Result->IllusionVerified =
+    (BOOLEAN)((Result->Cr0Back == SVM_M3B_CR0_PAGED) &&
+              (Result->Cr3Back == T2) &&
+              (Result->Cr4Back == SVM_M3B_CR4_PAE) &&
+              (Result->GuestVerdict == 1));
+  Result->MemoryResolved =
+    (BOOLEAN)(Result->GuestPopcnt == SVM_M2_POPCNT_EXPECTED);
+  Result->HostPagingInvisible =
+    (BOOLEAN)((Result->HostCr3 != 0) &&
+              (Result->Cr3Entry != Result->HostCr3) &&
+              (Result->Cr3Back != Result->HostCr3));
+
+  //
+  // ---- control A: write intercepts cleared ------------------------------
+  //
+  SvmM3bBuildGuest (Vcpu);
+  SvmM3bFillVmcb (Vcpu, TRUE, FALSE, 0);
+  ZeroMem (&mSvmExitStats[CpuIndex], sizeof (SVM_EXIT_STATS));
+  ZeroMem (Guest, sizeof (*Guest));
+
+  EmulatorSetPagingStateProvider (SvmGetGuestPagingState, Vcpu);
+  (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
+  EmulatorClearPagingStateProvider ();
+
+  Result->ControlARan         = TRUE;
+  Result->ControlACrWriteExits = mSvmExitStats[CpuIndex].CrWriteExits;
+  Result->ControlACr0Back      = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR0_BACK);
+  Result->ControlACr3Back      = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR3_BACK);
+  Result->ControlAVerdict      = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_VERDICT);
+
+  //
+  // ---- control B: read intercepts cleared, VMCB seeded with the host CR3 --
+  //
+  SvmM3bBuildGuest (Vcpu);
+  SvmM3bFillVmcb (Vcpu, FALSE, TRUE, Result->HostCr3);
+  ZeroMem (&mSvmExitStats[CpuIndex], sizeof (SVM_EXIT_STATS));
+  ZeroMem (Guest, sizeof (*Guest));
+
+  EmulatorSetPagingStateProvider (SvmGetGuestPagingState, Vcpu);
+  (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
+  EmulatorClearPagingStateProvider ();
+
+  Result->ControlBRan        = TRUE;
+  Result->ControlBCr3Entry   = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR3_ENTRY);
+  Result->ControlBLeakedHostCr3 =
+    (BOOLEAN)(Result->HostCr3 != 0 &&
+              Result->ControlBCr3Entry ==
+                (UINT32)(Result->HostCr3 & 0xFFFFFFFFULL));
+  Result->ControlBCr0Back = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_CR0_BACK);
+  Result->ControlBVerdict = *(volatile UINT32 *)(Vcpu->Data + SVM_M3B_DATA_VERDICT);
+
+  SvmDisable (SavedEfer);
+
+  //
+  // ---- the verdict ------------------------------------------------------
+  //
+  // The production run must show all three write intercepts, all five read
+  // intercepts, the guest's own values read back, the operand resolved through
+  // the guest's tables, no host CR3 anywhere the guest could see it, and the
+  // commit happening at the guest's `mov cr0` (and only there).
+  //
+  Result->Status = EFI_DEVICE_ERROR;
+  if ((Result->Cr0WriteExits == 1) && (Result->Cr3WriteExits == 1) &&
+      (Result->Cr4WriteExits == 1) && (Result->CrReadExits == 5) &&
+      (Result->UdExits == 1) && (Result->HltExits == 1) &&
+      (Result->OtherExits == 0) && (Result->Emulated == 1) &&
+      (Result->Cr0Entry == SVM_M3B_CR0_UNPAGED) &&
+      (Result->Cr3Entry == 0) &&
+      Result->IllusionVerified && Result->MemoryResolved &&
+      Result->HostPagingInvisible &&
+      Result->Cr3SwitchObserved &&
+      (Result->Cr0PgOnRip != 0) &&
+      (Result->Cr0PgOffRip == 0) &&
+      Result->ControlARan && (Result->ControlACrWriteExits == 0) &&
+      (Result->ControlAVerdict == 0) &&
+      (Result->ControlACr3Back == 0) &&
+      Result->ControlBRan && Result->ControlBLeakedHostCr3) {
+    Result->Status = EFI_SUCCESS;
+  }
+  return Result->Status;
+}
+
+STATIC SVM_M3B_RESULT  mSvmM3bAllResults[SVM_MAX_VCPU];
+
+/**
+  M3b on this CPU.  Like M3a it stays on the BSP: this harness does not deliver
+  a second StartupThisAP round to an AP that is no longer parked, and a guest
+  fault here must not be able to reset the machine before the evidence is out.
+  The per-CPU machinery is M2's proof.
+**/
+EFI_STATUS
+SvmRunPagingGuestTestAllCpus (
+  OUT SVM_M3B_RESULT  *Results,
+  OUT UINTN           *CpuCount
+  )
+{
+  EFI_STATUS      Status;
+  UINTN           Cpu;
+  SVM_M3B_RESULT  Result;
+
+  if ((Results == NULL) || (CpuCount == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem (mSvmM3bAllResults, sizeof (mSvmM3bAllResults));
+  *CpuCount = 0;
+
+  if (VmxGetCurrentCpuIndex () >= SVM_MAX_VCPU) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  Status = SvmRunPagingGuestTest (&Result);
+  if (Result.CpuIndex < SVM_MAX_VCPU) {
+    CopyMem (&mSvmM3bAllResults[Result.CpuIndex], &Result, sizeof (Result));
+  }
+  for (Cpu = 0; Cpu < SVM_MAX_VCPU; Cpu++) {
+    if (mSvmM3bAllResults[Cpu].Attempted) {
+      (*CpuCount)++;
+    }
+  }
+
+  CopyMem (Results, mSvmM3bAllResults, sizeof (mSvmM3bAllResults));
   return Status;
 }
 

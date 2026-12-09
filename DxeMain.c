@@ -859,6 +859,157 @@ ShouldRunHereAmd (
                 M3a[0].ControlFaulted ? 1 : 0));
 
         //
+        // M3b: the guest that pages.  Launched unpaged, it installs its own page
+        // tables with `mov cr3`, turns CR0.PG on with `mov cr0`, reads a
+        // POPCNT operand that only resolves through those tables, and reads
+        // CR0/CR3/CR4 back to compare with what it wrote.  The three write
+        // intercepts and the five read intercepts are the evidence; the two
+        // controls remove one half each and must produce the wrong answer.
+        //
+        {
+          SVM_M3B_RESULT  *M3b;
+          UINTN            Cpus3b;
+          UINTN            Cpu3b;
+          UINTN            Present3b;
+          EFI_STATUS       M3bStatus;
+
+          M3b = AllocateZeroPool (SVM_MAX_VCPU * sizeof (SVM_M3B_RESULT));
+          if (M3b == NULL) {
+            Sse42HvRefuse (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM M3b test",
+              EFI_OUT_OF_RESOURCES,
+              "the M3b evidence record could not be allocated"
+              );
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+
+          M3bStatus = SvmRunPagingGuestTestAllCpus (M3b, &Cpus3b);
+          Present3b = 0;
+          for (Cpu3b = 0; Cpu3b < SVM_MAX_VCPU; Cpu3b++) {
+            if (!M3b[Cpu3b].Attempted) {
+              continue;
+            }
+            Present3b++;
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM M3b: CPU%u (%a) vmcb=0x%Lx hostCr3=0x%Lx "
+                    "guestCr3=0x%Lx V=0x%Lx->Y=0x%Lx exits=%u "
+                    "(ud=%u hlt=%u cr=%u+%u other=%u)\n",
+                    Cpu3b, EFI_ERROR (M3b[Cpu3b].Status) ? "FAIL" : "PASS",
+                    M3b[Cpu3b].VmcbPhysical, M3b[Cpu3b].HostCr3,
+                    M3b[Cpu3b].GuestT2, M3b[Cpu3b].GuestVirtual,
+                    M3b[Cpu3b].GuestPhysical,
+                    M3b[Cpu3b].Exits, M3b[Cpu3b].UdExits,
+                    M3b[Cpu3b].HltExits, M3b[Cpu3b].CrReadExits,
+                    M3b[Cpu3b].CrWriteExits, M3b[Cpu3b].OtherExits));
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM M3b: CPU%u intercepts cr0w=%u cr3w=%u "
+                    "cr4w=%u cr3-while-armed=%u pg@0x%Lx gp=%u "
+                    "entry(cr0=0x%Lx cr3=0x%Lx) back(cr0=0x%Lx cr3=0x%Lx "
+                    "cr4=0x%Lx) popcnt=%u verdict=%u\n",
+                    Cpu3b,
+                    M3b[Cpu3b].Cr0WriteExits, M3b[Cpu3b].Cr3WriteExits,
+                    M3b[Cpu3b].Cr4WriteExits,
+                    M3b[Cpu3b].Cr3SwitchObserved ? 1 : 0,
+                    M3b[Cpu3b].Cr0PgOnRip, M3b[Cpu3b].CrGpInjected,
+                    M3b[Cpu3b].Cr0Entry, M3b[Cpu3b].Cr3Entry,
+                    M3b[Cpu3b].Cr0Back, M3b[Cpu3b].Cr3Back,
+                    M3b[Cpu3b].Cr4Back, (UINT32)M3b[Cpu3b].GuestPopcnt,
+                    (UINT32)M3b[Cpu3b].GuestVerdict));
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM M3b: CPU%u controls A(crw=%u cr0=0x%Lx "
+                    "cr3=0x%Lx verdict=%u) B(cr3Entry=0x%Lx leakedHostCr3=%u "
+                    "verdict=%u)\n",
+                    Cpu3b, M3b[Cpu3b].ControlACrWriteExits,
+                    M3b[Cpu3b].ControlACr0Back, M3b[Cpu3b].ControlACr3Back,
+                    (UINT32)M3b[Cpu3b].ControlAVerdict,
+                    M3b[Cpu3b].ControlBCr3Entry,
+                    M3b[Cpu3b].ControlBLeakedHostCr3 ? 1 : 0,
+                    (UINT32)M3b[Cpu3b].ControlBVerdict));
+          }
+
+          if (EFI_ERROR (M3bStatus) || (Present3b == 0)) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SVM M3b: FAILED (%r) cpus=%lu - see the per-CPU "
+                    "lines above\n", M3bStatus, (UINT64)Present3b));
+            Sse42HvRefuseEx (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM M3b test",
+              EFI_ERROR (M3bStatus) ? M3bStatus : EFI_DEVICE_ERROR,
+              (Present3b != 0) ? M3b[0].CrWriteExits : 0,
+              (Present3b != 0) ? M3b[0].CrReadExits : 0,
+              (Present3b != 0) ? M3b[0].GuestVerdict : 0,
+              (Present3b != 0) ? M3b[0].Cr3Back : 0,
+              (UINT32)Present3b, (UINT32)Present3b, 1,
+              "M3b (the guest owns its paging) failed on %lu CPU(s); the "
+              "per-CPU log lines name the intercept counts, the read-back "
+              "values and both controls",
+              (UINT64)Present3b
+              );
+            FreePool (M3b);
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SVM M3b: PASS on %lu CPU(s) - the guest's "
+                  "`mov cr4`/`mov cr3`/`mov cr0` were intercepted (%u/%u/%u), "
+                  "it read back cr0=0x%Lx cr3=0x%Lx cr4=0x%Lx == what it "
+                  "wrote, its POPCNT operand resolved through its own tables "
+                  "(%u) and no CR it could see ever held the host's CR3 "
+                  "(0x%Lx); control A read back cr3=0x%Lx verdict=%u and "
+                  "control B read the host CR3 (leak=%u), so both halves of "
+                  "the mechanism are load-bearing\n",
+                  (UINT64)Present3b,
+                  M3b[0].Cr0WriteExits, M3b[0].Cr3WriteExits,
+                  M3b[0].Cr4WriteExits,
+                  M3b[0].Cr0Back, M3b[0].Cr3Back, M3b[0].Cr4Back,
+                  (UINT32)M3b[0].GuestPopcnt, M3b[0].HostCr3,
+                  M3b[0].ControlACr3Back, (UINT32)M3b[0].ControlAVerdict,
+                  M3b[0].ControlBLeakedHostCr3 ? 1 : 0));
+          FreePool (M3b);
+        }
+
+        //
+        // The CR policy table.  Pure functions, no VMRUN: every classification
+        // the two handlers above can take is pinned here, so a change to a row
+        // is a deliberate change to this list (the VmxThunkNestedPmSelfTest
+        // model).
+        //
+        {
+          SVM_CR_POLICY_RESULT  Crp;
+
+          SvmRunCrPolicySelfTest (&Crp);
+          if ((Crp.Failed == 0) && Crp.Ran) {
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM CR policy: PASS - %u/%u cases; no "
+                    "host-owned CR0/CR4 bits on SVM (the HSAVE page owns the "
+                    "host's paging), PG is not in FIXED0, and every refused "
+                    "transition is refused by name\n",
+                    Crp.Passed, Crp.Cases));
+          } else {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SVM CR policy: FAIL - %u/%u cases, first "
+                    "failure %a\n", Crp.Passed, Crp.Cases, Crp.FirstFailure));
+            Sse42HvRefuseEx (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM CR policy test",
+              EFI_DEVICE_ERROR,
+              Crp.Cases, Crp.Passed, Crp.Failed,
+              0, 1, 1, 1,
+              "the CR intercept policy table failed %u of %u cases (first: %a)",
+              Crp.Failed, Crp.Cases, Crp.FirstFailure
+              );
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+        }
+
+        //
         // EVENTINJ: the guest installs its own IDT, executes UD2 (an
         // instruction no emulator owns) and the dispatcher delivers the #UD
         // through VMCB.EVENTINJ.  The marker is written by the guest's own
