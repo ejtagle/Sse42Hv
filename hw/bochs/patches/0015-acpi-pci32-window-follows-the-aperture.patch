@@ -1,0 +1,156 @@
+diff --git a/bochs/bios/acpi-dsdt.dsl b/bochs/bios/acpi-dsdt.dsl
+index ec25acd..a9f9ae7 100644
+--- a/bochs/bios/acpi-dsdt.dsl
++++ b/bochs/bios/acpi-dsdt.dsl
+@@ -127,6 +127,12 @@ DefinitionBlock (
+                     0x00000000,         // Address Translation Offset
+                     0x00020000,         // Address Length
+                     ,, , AddressRangeMemory, TypeStatic)
++                // The 32-bit PCI MMIO window.  acpi_tables.cc rewrites this
++                // descriptor at run time from the RAM size: 0xC0000000 is
++                // only the aperture OVMF uses when RAM ends there (3 GB).
++                // With 1 GB RAM OVMF's aperture starts at 0x80000000, and a
++                // window that excludes it makes Linux re-assign the VGA BAR
++                // away from the base the firmware published in screen_info.
+                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                     0x00000000,         // Address Space Granularity
+                     0xC0000000,         // Address Range Minimum
+diff --git a/bochs/iodev/acpi_tables.cc b/bochs/iodev/acpi_tables.cc
+index 8d2b4bf..e9b39a6 100644
+--- a/bochs/iodev/acpi_tables.cc
++++ b/bochs/iodev/acpi_tables.cc
+@@ -25,6 +25,11 @@
+ // - S3/S4/S5 sleep states
+ #include "acpi_dsdt_aml.h"
+ 
++// This file is a helper, not a device: log through Bochs' generic logger.
++#ifndef LOG_THIS
++#  define LOG_THIS SAFE_GET_GENLOG()->
++#endif
++
+ bx_acpi_tables_c::bx_acpi_tables_c()
+ {
+     tables_blob = NULL;
+@@ -56,11 +61,99 @@ Bit8u bx_acpi_tables_c::calculate_checksum(Bit8u* data, Bit32u len)
+     return (Bit8u)(0 - sum);
+ }
+ 
++// The 32-bit PCI MMIO aperture this machine exposes.  OVMF derives it from the
++// RAM below 4 GB (PlatformQemuUc32BaseInitialization in OvmfPkg): the aperture
++// is the largest power-of-two-sized window ending at 4 GB that starts above
++// RAM, so 1 GB RAM gives [0x80000000, 0xFC000000) and 3 GB RAM gives
++// [0xC0000000, 0xFC000000).  The pre-compiled DSDT below hard-codes the
++// 3 GB case in its PCI0 _CRS (0xC0000000); with less RAM that window does not
++// contain the BARs OVMF itself assigned, so Linux re-assigns the VGA BAR and
++// the kernel's framebuffer writes stop landing in the device.  Rewrite the
++// descriptor to the aperture the firmware actually used.
++static Bit32u acpi_pci32_base(Bit64u ram_size)
++{
++    Bit64u below_4g = (ram_size >= 0xE0000000ULL) ? 0xC0000000ULL : ram_size;
++    Bit64u span = 0x100000000ULL - below_4g;
++    Bit64u size = 1;
++
++    while ((size << 1) <= span) {
++        size <<= 1;
++    }
++    return (Bit32u)(0x100000000ULL - size);
++}
++
++// The DSDT's PCI0 _CRS DWordMemory descriptor, as compiled from
++// bios/acpi-dsdt.dsl.  A DWord Address Space descriptor carries the tag 0x87,
++// then a 2-byte length, the resource/general/type flags, then the 32-bit
++// _GRA, _MIN, _MAX, _TRA and _LEN fields (ACPI 6.4, 6.4.3.5.2).  Find the
++// descriptor whose _MIN/_MAX are the 3 GB values upstream hard-codes, rewrite
++// _MIN/_LEN for this machine's aperture and repair the DSDT checksum.  If the
++// descriptor is not there the DSDT is not the one this code expects: leave the
++// table alone and say so (the Linux arm's own capture assertion then names the
++// stale window).
++static void acpi_dsdt_set_pci32_window(Bit8u *dsdt, Bit32u length, Bit64u ram_size)
++{
++    Bit32u base = acpi_pci32_base(ram_size);
++    Bit32u span = 0xFEC00000u - base;   // _MAX - _MIN + 1
++    Bit32u table_len, i, j;
++    Bit8u sum;
++    int found = 0;
++
++    if (base == 0xC0000000) {
++        return;   // the compiled window already is this machine's aperture
++    }
++    if (length < 40) {
++        return;
++    }
++    table_len = (Bit32u)dsdt[4] | ((Bit32u)dsdt[5] << 8) |
++                ((Bit32u)dsdt[6] << 16) | ((Bit32u)dsdt[7] << 24);
++    if ((table_len < 40) || (table_len > length)) {
++        return;
++    }
++
++    for (i = 0; i + 26 <= table_len; i++) {
++        Bit32u min, max, len;
++        if (dsdt[i] != 0x87) {   // DWord Address Space Descriptor
++            continue;
++        }
++        min = (Bit32u)dsdt[i + 10] | ((Bit32u)dsdt[i + 11] << 8) |
++              ((Bit32u)dsdt[i + 12] << 16) | ((Bit32u)dsdt[i + 13] << 24);
++        max = (Bit32u)dsdt[i + 14] | ((Bit32u)dsdt[i + 15] << 8) |
++              ((Bit32u)dsdt[i + 16] << 16) | ((Bit32u)dsdt[i + 17] << 24);
++        len = (Bit32u)dsdt[i + 22] | ((Bit32u)dsdt[i + 23] << 8) |
++              ((Bit32u)dsdt[i + 24] << 16) | ((Bit32u)dsdt[i + 25] << 24);
++        if ((min != 0xC0000000) || (max != 0xFEBFFFFF) || (len != 0x3EC00000)) {
++            continue;
++        }
++        for (j = 0; j < 4; j++) {
++            dsdt[i + 10 + j] = (Bit8u)(base >> (8 * j));
++            dsdt[i + 22 + j] = (Bit8u)(span >> (8 * j));
++        }
++        // The DSDT header's checksum is at offset 9; it is part of the sum.
++        dsdt[9] = 0;
++        sum = 0;
++        for (j = 0; j < table_len; j++) {
++            sum += dsdt[j];
++        }
++        dsdt[9] = (Bit8u)(0 - sum);
++        found = 1;
++        BX_INFO(("ACPI: DSDT PCI0 _CRS 32-bit window 0x%08x-0xFEBFFFFF "
++                 "(%u MB of RAM); the compiled 0xC0000000 is the 3 GB case",
++                 base, (unsigned)(ram_size >> 20)));
++        break;
++    }
++    if (!found) {
++        BX_ERROR(("ACPI: the DSDT has no 0xC0000000/0xFEBFFFFF PCI0 _CRS window; "
++                  "the ACPI window may not contain this machine's PCI aperture"));
++    }
++}
++
+ // Use pre-compiled DSDT from Bochs BIOS
+-Bit32u bx_acpi_tables_c::build_dsdt(Bit8u* buffer)
++Bit32u bx_acpi_tables_c::build_dsdt(Bit8u* buffer, Bit64u ram_size)
+ {
+     // Copy the pre-compiled DSDT
+     memcpy(buffer, AmlCode, sizeof(AmlCode));
++    acpi_dsdt_set_pci32_window(buffer, sizeof(AmlCode), ram_size);
+     return sizeof(AmlCode);
+ }
+ 
+@@ -496,7 +589,7 @@ void bx_acpi_tables_c::generate_tables(Bit64u ram_size, Bit32u num_cpus)
+     
+     // 1. DSDT (Definition Block - required) - using pre-compiled from Bochs BIOS
+     Bit32u dsdt_offset = offset;
+-    Bit32u dsdt_size = build_dsdt(tables_blob + offset);
++    Bit32u dsdt_size = build_dsdt(tables_blob + offset, ram_size);
+     offset += dsdt_size;
+     offset = (offset + 7) & ~7;  // Align to 8 bytes
+     
+diff --git a/bochs/iodev/acpi_tables.h b/bochs/iodev/acpi_tables.h
+index 211bac8..527120c 100644
+--- a/bochs/iodev/acpi_tables.h
++++ b/bochs/iodev/acpi_tables.h
+@@ -268,7 +268,7 @@ private:
+     Bit8u calculate_checksum(Bit8u* data, Bit32u len);
+     
+     // Build individual tables
+-    Bit32u build_dsdt(Bit8u* buffer);
++    Bit32u build_dsdt(Bit8u* buffer, Bit64u ram_size);
+     Bit32u build_facs(Bit8u* buffer);
+     Bit32u build_fadt(Bit8u* buffer, Bit32u facs_offset, Bit32u dsdt_offset);
+     Bit32u build_madt(Bit8u* buffer, Bit32u num_cpus);

@@ -274,6 +274,19 @@ if (-not $linuxMode) {
         #   [2.287] Console: colour dummy device 80x25
         #   [3.793] Console: switching to colour frame buffer device 160x50
         # Forbidding it would fail the arm on the normal boot path.
+        #
+        # The ACPI host-bridge window (Bochs patch 0015) must describe the
+        # aperture OVMF used for this RAM size, and the guest must then leave
+        # the firmware's VGA BAR where boot_params.screen_info points.  This is
+        # the condition the framebuffer capture depends on: when it failed (run
+        # 48311132498) Linux said "BAR 0 ... can't claim; no compatible bridge
+        # window" and then re-assigned it to 0xC0000000, and vesafb kept writing
+        # 0x80000000, which decoded nothing.  These are named failures, not a
+        # silent black PNG.
+        Need "ACPI PCI window for this RAM size" $log 'ACPI: DSDT PCI0 _CRS 32-bit window 0x80000000-0xFEBFFFFF'
+        Forbid "kernel re-assigned the VGA BAR" $com1 'pci 0000:00:02\.0: BAR 0 \[mem 0x[0-9A-Fa-f]+-0x[0-9A-Fa-f]+ pref\]: assigned'
+        Forbid "kernel could not claim the VGA BAR" $com1 'pci 0000:00:02\.0: BAR 0 .*can.t claim; no compatible bridge window'
+        Forbid "VGA adapter window moved from screen_info" $log 'Memory access handlers unregistered: 0x0*80000000'
 
         $geomPath = Join-Path $resultDir "vga-geom.txt"
         $screenMatch = [regex]::Match($com1,

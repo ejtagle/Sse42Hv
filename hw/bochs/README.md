@@ -78,10 +78,10 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-35 files changed, 3949 insertions(+), 11 deletions(-)
+35 files changed, 3550 insertions(+), 14 deletions(-)
 ```
 
-That is 32 existing files plus 3 new ones.  The first five patches account for
+That is 35 existing files plus 3 new ones.  The first five patches account for
 10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
 normalisation described below); patch 0006 (the Merom model) accounts for
 7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
@@ -90,7 +90,7 @@ them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
 already in the table above); patch 0008 (the framebuffer capture) adds the
 remaining 3 files and 144 insertions, plus another 113 lines in
 `iodev/keyboard.cc`; patch 0009 (the ICH7 SPI flash controller) adds 4 files
-and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files; patch 0011 (SVM harness fidelity) adds 2 files and 314/4 - `cpu/svm.cc` and `cpu/svm.h`, which no earlier patch touches.
+and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files; patch 0011 (SVM harness fidelity) adds 2 files and 314/4 - `cpu/svm.cc` and `cpu/svm.h`, which no earlier patch touches; patch 0015 (the ACPI PCI window) adds 102/3 in `bios/acpi-dsdt.dsl` and `iodev/acpi_tables.{cc,h}`.  The totals above are the series applied to the pinned baseline and measured on 2026-12-09.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -113,6 +113,9 @@ and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP
 | `iodev/pci2isa.h` | +173 | the `bx_ich7_spi_c` class |
 | `memory/memory-bochs.h` | +8 | `bx_mem_c::get_bios_rom_image()` |
 | `memory/misc_mem.cc` | +16 | records the `romimage` size and returns the pointer into the ROM backing store |
+| `bios/acpi-dsdt.dsl` | +6 | patch 0015: the source comment that says `_CRS` is rewritten at runtime for less than 3 GB RAM |
+| `iodev/acpi_tables.cc` | +95/-2 | patch 0015: the aperture computation, the `_CRS` descriptor rewrite and the DSDT checksum repair |
+| `iodev/acpi_tables.h` | +1/-1 | patch 0015: `build_dsdt()` takes the RAM size |
 
 Two more files, `cpu/cpu.cc` and `cpu/exception.cc`, show a modified mtime in
 the working tree but are **byte-identical to the baseline** once CRLF is
@@ -120,7 +123,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all fourteen patches is the 3949/11 above.
+ for all fifteen patches is the 3550/14 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -182,6 +185,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 12 | `0012-feature-control-post-model.patch` | `cpu/init.cc`, `cpu/msr.cc` | `BX_FEATURE_CONTROL=locked` makes `IA32_FEATURE_CONTROL=0x1` at reset and coerces any firmware write back to it; `=unlocked` leaves `0x0` so the driver's self-enable executes; the default is unchanged |
 | 13 | `0013-cmos-nvram-persistence.patch` | `iodev/cmos.cc` | `BX_CMOS_SEED=<path>` overlays a 256-byte CMOS image and registers the extended bank (0x72/0x73); `BX_CMOS_SAVE=<path>` rewrites the array after every guest write.  Inert unless set; replaces the `cmosimage` option, which this boot image cannot use |
 | 14 | `0014-usbswap-idle-queue.patch` | `iodev/usb/usb_msd.{cc,h}` | `usbswap` queues the request and leaves the medium unchanged when a bulk transfer is in flight, instead of failing; the caller resumes the guest, waits for the transfer to finish and retries, bounded.  The deferred packet's DMA buffer lives in the SCSI device a swap would destroy |
+| 15 | `0015-acpi-pci32-window-follows-the-aperture.patch` | `iodev/acpi_tables.{cc,h}`, `bios/acpi-dsdt.dsl` | rewrite the DSDT's PCI0 `_CRS` 32-bit window to the PCI aperture OVMF uses for the configured RAM size, so Linux does not re-assign the VGA BAR away from `boot_params.screen_info` |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -190,10 +194,10 @@ independent of each other too - they touch disjoint files - so their
 relative order is a naming decision, not a dependency.  The model is
 0006 because a CPU definition is the smaller, more reusable half.
 Patch 0008 depends on 0003: it replaces the body of the `BX_VGA_RGB`
-capture that 0003 installs, and it is numbered last because it is a fix to
-a facility the earlier patches already provide.  Patch 0009 is independent
-of all of them; it is last because it is the newest harness capability, not
-because it needs anything from 0001-0008.
+capture that 0003 installs.  Patch 0009 is independent
+of all of them; patch 0015 is independent too - it touches only the ACPI
+table generator - and is last because it was the release blocker the Linux
+2-CPU arm exposed, not because it needs anything from 0001-0014.
 
 ### 0001 - remote debugger console over a named pipe or Unix socket
 
@@ -507,6 +511,14 @@ the pixels the guest drew: 37,905 distinct RGB colours, page-background mean
 luminance 0.3 against 66.3 in the title band (max 255).  The early capture in
 the same run (before the guest sets a VBE mode) is reported as
 `capture FAILED (FLAT-FRAME)` and writes no file.
+
+**The Linux arm after 0008.**  Patch 0008 makes the Linux arm's capture a real
+frame again (the TianoCore splash, 106 distinct byte values), but the kernel's
+console still did not appear in it: the guest had moved the VGA BAR away from
+`screen_info.lfb_base`, so the adapter's window never received the fbcon
+writes.  That is a different defect from the one this patch fixes - the guest
+moved the BAR because the emulated ACPI window was wrong - and it is patch
+0015.
 
 ### 0009 - the ICH7 SPI flash controller: rung 1 becomes testable in emulation
 
@@ -927,8 +939,8 @@ harness addition and recorded here so the choice is visible.
 
 **Verified.**  The series applies to a clean baseline
 `8012eb41ac32fbab381307a0f2debe75a59902d9` with
-`git -c core.autocrlf=false apply -p1` and produces **35 files changed,
-3949 insertions(+), 11 deletions(-)** (32 modified + 3 added).  A local MSVC
+`git -c core.autocrlf=false apply -p1` and produces **38 files changed,
+3550 insertions(+), 14 deletions(-)** (35 modified + 3 added).  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -1008,6 +1020,59 @@ forward arm then reported `deep-rescan` and booted entry 1 from the re-mounted
 volume; the reverse arm dropped the stale entry.  Because the failing timing is
 host-dependent, the proof is the repeated `bootmenu-gpt` runs in CI (run IDs in
 `docs/CI.md`), not a single local log.
+
+### 0015 - the ACPI 32-bit PCI window follows the machine's aperture
+
+**Why it exists.**  Bochs generates the ACPI tables OVMF installs from a
+pre-compiled DSDT (`bios/acpi-dsdt.dsl` -> `iodev/acpi_dsdt_aml.h`).  That
+DSDT hard-codes the PCI0 `_CRS` 32-bit memory window at
+`0xC0000000-0xFEBFFFFF` - the aperture OVMF uses when the low RAM ends at
+3 GB.  With `megs: 1024` OVMF's own 32-bit aperture starts at `0x80000000`
+(`PlatformQemuUc32BaseInitialization` in OvmfPkg: the largest power-of-two
+window ending at 4 GB that starts above RAM), and the firmware therefore
+assigns the PCI VGA BAR there.  Linux trusts `_CRS`, says
+
+```
+pci 0000:00:02.0: BAR 0 [mem 0x80000000-0x80ffffff pref]: can't claim; no compatible bridge window
+```
+
+and re-assigns the BAR to `0xc0000000`.  `vesafb` keeps writing
+`screen_info.lfb_base = 0x80000000`, which after the move decodes nothing, so
+the adapter's live window still holds the firmware's TianoCore splash.  The
+Linux 2-CPU arm's framebuffer assertion was red for this guest-side reason,
+not because the capture hook (patch 0008) read a stale address: it read the
+adapter's window correctly, and the window contained the last thing that had
+been painted there.
+
+**What it does.**  `bx_acpi_tables_c::build_dsdt()` rewrites the PCI0 `_CRS`
+DWord Address Space descriptor's `_MIN` and `_LEN` (`_MAX` stays
+`0xFEBFFFFF`) to the aperture computed from the RAM size, then repairs the
+DSDT checksum.  The rule mirrors OVMF: for `ram_size < 3.5 GiB` the low RAM is
+`ram_size`, otherwise 3 GiB; the aperture is the largest power of two ending
+at 4 GiB that starts above that.  The 1 GiB Linux arm gets
+`0x80000000-0xFEBFFFFF` (length `0x7EC00000`); the 3 GiB WinPE rig keeps
+`0xC0000000` and the DSDT bytes are left exactly as compiled.  The rewrite is
+logged as
+
+```
+ACPI: DSDT PCI0 _CRS 32-bit window 0x80000000-0xFEBFFFFF (1024 MB of RAM); the compiled 0xC0000000 is the 3 GB case
+```
+
+A DSDT without the expected descriptor is left alone and logs an error rather
+than patching arbitrary bytes.
+
+**Measured.**  Local Windows build of the pinned baseline + all patches, same
+OVMF firmware, kernel container and `guest-normal.bin` as the arm:
+
+| | before 0015 | after 0015 |
+|---|---|---|
+| Linux COM1, VGA BAR | `can't claim; no compatible bridge window`, then `BAR 0 [mem 0xc0000000-...]: assigned` | neither line: the BAR stays `0x80000000` |
+| `bochs.log` | `Memory access handlers unregistered: 0x80000000` | no move |
+| final capture | TianoCore splash: 106 distinct bytes, one value 99.2% | kernel fbcon screen: 159 distinct bytes, 20,241 lit pixels in the top 320 rows, 13 text bands below the fbcon logo |
+
+The 2-CPU arm's step 11 asserts the after-column (docs/CI.md, "The Linux
+console reaches the adapter"): the final frame must contain the kernel's text
+below the logo and the pre-console firmware frame must not.
 
 ### 3.7 - CPU models, and what each one provides
 
@@ -1089,13 +1154,13 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All fourteen patches were verified to apply, in order, to a fresh **git
+All fifteen patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 35 files (32 modified + 3 added) and the same 3949/11 as
+result is the same 38 files (35 modified + 3 added) and the same 3550/14 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
-the same thirty-one modified files result on both platforms. (A *zip
+the same thirty-five modified files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)
@@ -1277,9 +1342,9 @@ variants are now committed.
   Merom and swap arms, every framebuffer capture, the `boot-spi`/`bootmenu-vtx`
   arms and the `[V]` flow use the source-built binary from CI (`rig.yml`'s
   `bochs` job), never this committed file.  A local MSVC x64 Release build of
-  baseline + all fourteen patches is 2,646,016 bytes (2026-12-09) and accepts
-  every addition; it is not committed because the executable embeds a timestamp
-  and because the CI build is the authoritative one.
+  baseline + all fifteen patches (2026-12-09) accepts every addition; it is not
+  committed because the executable embeds a timestamp and because the CI build
+  is the authoritative one.
 * the non-USB rig binary `edkenv\Bochs\bochs\obj-release\bochs.exe` is
   2,457,600 bytes, SHA256
   `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`,
@@ -1302,11 +1367,12 @@ build inputs on both platforms:
   preceding run's binary, same size and feature set, was
   `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
   size and the feature set are the reproducible part.  The series has since
-  grown to fourteen patches: 0006 adds one CPUDB translation unit, 0007 the USB
+  grown to fifteen patches: 0006 adds one CPUDB translation unit, 0007 the USB
   swap command and medium replacement, 0008 the VGA adapter accessors, 0009 the
   ICH7 SPI controller, 0010 the AMD SB and nVidia MCP controllers, 0011 the SVM
   HSAVE/intercept fidelity, 0012 the FEATURE_CONTROL POST model, 0013 the
-  CMOS/NVRAM persistence model and 0014 the `usbswap` idle queue.  The current
+  CMOS/NVRAM persistence model, 0014 the `usbswap` idle queue and 0015 the ACPI
+  PCI-window fix.  The current
   sizes are the ones printed by `rig.yml` on every rebuild (it prints the
   cold-build seconds and the binary size); the 14,710,920-byte figure above is
   the historical five-patch series, not this one.

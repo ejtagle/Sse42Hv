@@ -104,7 +104,7 @@ port_e9_hack: enabled=1
 EOF
 
 rm -f "$ROOT/com1.out" "$ROOT/com2.out" "$ROOT/bochs.log" "$ROOT/run-status.txt" \
-      "$ROOT/vga-geom.txt"
+      "$ROOT/vga-geom.txt" "$ROOT/vga-before.rgb" "$ROOT/vga-before.rgb.tmp"
 
 echo "run-rig: mode=$MODE cpu=$CPU model=$CPU_MODEL pci-vga=$PCI_VGA marker=[$MARKER] guest=[${GUEST:--}]"
 # BX_VGA_DUMP (patch 0003) writes the 80x25 text screen whenever it changes.
@@ -136,9 +136,46 @@ pid=$!
 
 hit=0
 elapsed=0
+
+# The framebuffer capture is rewritten every ~1 s by Bochs patch 0008.  Keep a
+# copy of the *first* complete frame as the pre-console reference: with
+# --pci-vga the firmware's GOP screen is already up when the loader runs, so
+# this is the screen the kernel is about to replace.  The capture step compares
+# the final frame against it and asserts the kernel's console text is in the
+# final frame and absent from this one (rig.yml step 11).
+FRAME_BYTES=0
+if [ "$MODE" != "launcher" ]; then
+    fw=${VGA_GEOM%%x*}; rest=${VGA_GEOM#*x}
+    fh=${rest%%x*}; rest=${rest#*x}
+    fbpp=${rest%%,*}
+    FRAME_BYTES=$(( fw * fh * fbpp / 8 ))
+fi
+
+copy_stable() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || return 1
+    [ "$(stat -c%s "$src" 2>/dev/null)" = "$FRAME_BYTES" ] || return 1
+    a="$(sha256sum "$src" | cut -d' ' -f1)"
+    sleep 0.2
+    b="$(sha256sum "$src" | cut -d' ' -f1)"
+    [ "$a" = "$b" ] || return 1
+    # Only publish the destination once the copy has hashed back to the same
+    # frame: a torn pre-console reference would make step 11's comparison
+    # meaningless, and an interrupted copy must not block a retry.
+    cp "$src" "$dst.tmp" 2>/dev/null || { rm -f "$dst.tmp"; return 1; }
+    c="$(sha256sum "$dst.tmp" | cut -d' ' -f1)"
+    [ "$a" = "$c" ] || { rm -f "$dst.tmp"; return 1; }
+    mv "$dst.tmp" "$dst"
+}
+
 while [ "$elapsed" -lt "$TIMEOUT" ]; do
     sleep 2
     elapsed=$((elapsed + 2))
+
+    # Snapshot the firmware screen once, before the guest paints over it.
+    if [ "$MODE" != "launcher" ] && [ ! -s "$ROOT/vga-before.rgb" ]; then
+        copy_stable "$ROOT/vga.rgb" "$ROOT/vga-before.rgb" || true
+    fi
 
     if [ -f "$ROOT/com1.out" ] && grep -qF -- "$MARKER" "$ROOT/com1.out"; then
         hit=1
@@ -177,6 +214,13 @@ for f in com1.out com2.out bochs.log; do
         echo "$f bytes: $(wc -c < "$ROOT/$f")"
     fi
 done
+if [ "$MODE" != "launcher" ]; then
+    if [ -s "$ROOT/vga-before.rgb" ]; then
+        echo "vga-before.rgb bytes: $(wc -c < "$ROOT/vga-before.rgb") (pre-console frame)"
+    else
+        echo "vga-before.rgb: MISSING (no complete firmware frame was captured)"
+    fi
+fi
 
 if [ "$hit" -ne 1 ]; then
     echo "--- bochs stderr tail ---"

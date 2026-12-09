@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the fourteen patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the fifteen patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 14 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 15 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -143,7 +143,7 @@ jobs:
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 14 || { echo "expected 14 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 15 || { echo "expected 15 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 14 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 15 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -1101,7 +1101,19 @@ jobs:
   #     PCI VGA and the fbcon assertions: the kernel accepted the initramfs,
   #     ran /init, the guest printed GUEST: DONE and the assertion step exited
   #     0 with an empty assertion-errors.txt.  continue-on-error was removed
-  #     after that run, so from now on a regression here is a red `rig` gate.
+  #     after that run, so from now on a regression here is a red `rig` gate;
+  #   * 48088907693 (3ef18c8) passed the gating arm, but 48311132498 (071d015)
+  #     was red at step 11: the captured frame was the firmware's TianoCore
+  #     splash (99.2% one byte).  The measured cause was NOT the capture hook
+  #     (patch 0008 reads the adapter's live window correctly): Bochs' ACPI
+  #     DSDT hard-codes the 32-bit PCI window at 0xC0000000, while OVMF with
+  #     1 GB RAM puts its aperture - and the VGA BAR - at 0x80000000.  Linux
+  #     trusts _CRS, re-assigns the BAR to 0xC0000000, and vesafb keeps writing
+  #     screen_info.lfb_base=0x80000000, which then decodes nothing.  Bochs
+  #     patch 0015 rewrites the _CRS descriptor from the RAM size; the arm now
+  #     asserts that the kernel's console text is in the captured frame and
+  #     that the adapter's window did not move (docs/CI.md, "The actual cause
+  #     was the emulated ACPI window").
   # ---------------------------------------------------------------------------
   boot-linux-2cpu:
     name: boot Linux 2-CPU guest - kernel, initramfs, /init, fbcon
@@ -1211,28 +1223,35 @@ jobs:
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
-      - name: Convert the framebuffer capture, and assert it is not a flat frame
+      - name: Convert the framebuffer captures and assert the kernel console is in the frame
         if: always()
         run: |
           set -uo pipefail
-          # Bochs patch 0008 makes BX_VGA_RGB read the frame through the VGA
-          # adapter's own mem_read() and its *live* LFB window (get_lfb_base())
-          # instead of a generic physical read of the base the geometry names.
-          # Measured before that patch (rig run 48081617616, 2026-12-08): the
-          # Linux guest re-assigns the VGA's PCI BAR from 0x80000000 to
-          # 0xC0000000 while it enumerates the bus, so the geometry's base was
-          # decoded by nothing and the whole 4,096,000-byte frame read 0xFF.
-          # A flat frame is now a *failure* with a name in bochs.log
-          # ("capture FAILED (FLAT-FRAME)"), not a white PNG and not a warning:
-          # with the hook fixed, a flat capture means the arm has no screen and
-          # its evidence must not be reported as one.
+          # Two captures, both read through Bochs patch 0008's adapter path:
+          #   rig/vga-before.rgb  the first frame the adapter serves - the
+          #                       firmware's screen before the kernel paints;
+          #   rig/vga.rgb         the final frame, at the guest's GUEST: DONE
+          #                       marker, after fbcon has taken over tty0.
+          # The arm failed from 2026-12-08 to 2026-12-09 because the Linux
+          # guest moved the VGA BAR away from the address the firmware
+          # published, so the final frame was the firmware's TianoCore splash
+          # and the kernel painted into an address nothing decoded.  The cause
+          # was the emulated ACPI host-bridge window, not this hook: bochs
+          # patch 0015 makes the DSDT's PCI0 _CRS describe the aperture OVMF
+          # actually uses for the configured RAM (docs/CI.md).  This step now
+          # asserts the console is *in* the final frame, not merely that the
+          # frame is not one byte: the kernel's text must be visible below the
+          # fbcon logo area, it must be absent from the pre-console frame, and
+          # the two frames must differ there.
           fail() {
             echo "::error title=$1::$2"
             exit 1
           }
-          if [ ! -s rig/vga.rgb ]; then
-            fail "NO FRAMEBUFFER CAPTURE" "rig/vga.rgb is missing; BX_VGA_RGB (Bochs patch 0008) writes it every second, so a missing frame means the hook did not run or refused to publish a flat frame (see the FLAT-FRAME line in rig/bochs.log)"
-          fi
+          for f in rig/vga.rgb rig/vga-before.rgb; do
+            if [ ! -s "$f" ]; then
+              fail "NO FRAMEBUFFER CAPTURE" "$f is missing. BX_VGA_RGB (Bochs patch 0008) rewrites rig/vga.rgb every second, and run-rig.sh snapshots the first frame to rig/vga-before.rgb; a missing frame means the hook did not run or refused to publish a flat frame (see the FLAT-FRAME line in rig/bochs.log)"
+            fi
+          done
           if [ ! -s rig/vga-geom.txt ]; then
             fail "NO CAPTURE GEOMETRY" "rig/vga-geom.txt is missing"
           fi
@@ -1241,26 +1260,95 @@ jobs:
             fail "BAD CAPTURE GEOMETRY" "$(cat rig/vga-geom.txt)"
           fi
           set -- $geom
-          if python3 - "$1" "$2" "$3" <<'PY'
+          if ! python3 - "$1" "$2" "$3" > rig/vga-console-check.txt 2>&1 <<'PY'
           import sys
           from collections import Counter
-          data = open('rig/vga.rgb', 'rb').read()
-          top = Counter(data).most_common(1)[0]
-          pct = 100.0 * top[1] / max(1, len(data))
-          print("vga.rgb: %d bytes; dominant byte 0x%02x covers %.2f%%" % (len(data), top[0], pct))
-          # A screen with a console on it is nowhere near uniform.  >99% one
-          # byte means the hook read an address nothing answers for, and patch
-          # 0008 makes that case write no file at all.
-          sys.exit(1 if pct > 99.0 else 0)
+
+          w, h, bpp = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          if bpp != 32:
+              print("FAIL: this arm captures 32 bpp, not %d" % bpp)
+              sys.exit(1)
+          top = min(320, h)
+          below0 = min(80, top)          # skip the fbcon Tux logo
+          stride = w * 4
+          before = open('rig/vga-before.rgb', 'rb').read()
+          after = open('rig/vga.rgb', 'rb').read()
+          expected = w * h * 4
+          if len(before) != expected or len(after) != expected:
+              print("FAIL: capture size before=%d after=%d, expected %d for %dx%dx32"
+                    % (len(before), len(after), expected, w, h))
+              sys.exit(1)
+
+
+          def metrics(data, y0, y1):
+              lit = 0
+              bands = 0
+              for y in range(y0, y1):
+                  off = y * stride
+                  for x in range(w):
+                      i = off + x * 4
+                      if data[i] >= 0x80 and data[i + 1] >= 0x80 and data[i + 2] >= 0x80:
+                          lit += 1
+              for by in range(y0, y1, 16):
+                  c = 0
+                  for y in range(by, min(by + 16, y1)):
+                      off = y * stride
+                      for x in range(w):
+                          i = off + x * 4
+                          if data[i] >= 0x80 and data[i + 1] >= 0x80 and data[i + 2] >= 0x80:
+                              c += 1
+                  if c >= 100:
+                      bands += 1
+              return lit, bands
+
+          b_all_lit, b_all_bands = metrics(before, 0, top)
+          a_all_lit, a_all_bands = metrics(after, 0, top)
+          b_lit, b_bands = metrics(before, below0, top)
+          a_lit, a_bands = metrics(after, below0, top)
+          diff = sum(1 for x, y in zip(after[:top * stride], before[:top * stride]) if x != y)
+          dom_b = Counter(before[:top * stride]).most_common(1)[0]
+          dom_a = Counter(after[:top * stride]).most_common(1)[0]
+          print("top region %dx%d, %d bytes" % (w, top, top * stride))
+          print("before: %d distinct bytes, dominant 0x%02x %.2f%%, lit=%d bands=%d; below the logo lit=%d bands=%d"
+                % (len(set(before)), dom_b[0], 100.0 * dom_b[1] / (top * stride),
+                   b_all_lit, b_all_bands, b_lit, b_bands))
+          print("after:  %d distinct bytes, dominant 0x%02x %.2f%%, lit=%d bands=%d; below the logo lit=%d bands=%d"
+                % (len(set(after)), dom_a[0], 100.0 * dom_a[1] / (top * stride),
+                   a_all_lit, a_all_bands, a_lit, a_bands))
+          print("changed bytes between the two frames in the top region: %d" % diff)
+
+          reasons = []
+          if len(set(before)) < 16:
+              reasons.append("the pre-console frame is flat (%d distinct bytes): the capture hook did not read a screen" % len(set(before)))
+          if len(set(after)) < 16:
+              reasons.append("the final frame is flat (%d distinct bytes): the capture hook did not read a screen" % len(set(after)))
+          if b_lit >= 200:
+              reasons.append("the pre-console frame already has console-like text below the logo (lit=%d): it was snapshotted too late" % b_lit)
+          if a_lit < 2000:
+              reasons.append("the final frame has no console text below the logo (lit=%d, need >= 2000)" % a_lit)
+          if a_bands < 4:
+              reasons.append("the final frame has too few text rows below the logo (bands=%d, need >= 4)" % a_bands)
+          if diff < 2000:
+              reasons.append("the two frames differ in only %d bytes in the top region (need >= 2000): the final screen is still the pre-console firmware screen" % diff)
+          if reasons:
+              for r in reasons:
+                  print("FAIL: " + r)
+              sys.exit(1)
+          print("RESULT: PASS - the kernel's console text is in the final frame "
+                "(%d lit pixels, %d text bands below the fbcon logo) and the "
+                "pre-console firmware frame does not have it" % (a_lit, a_bands))
           PY
           then
-            python3 tools/raw2png.py rig/vga.rgb rig/vga.png "$1" "$2" "$3"
-            ls -l rig/vga.rgb rig/vga.png
-            echo "::notice title=FRAMEBUFFER CAPTURE::$(stat -c%s rig/vga.png) B PNG at $1x$2x$3"
-          else
-            rm -f rig/vga.png
-            fail "FLAT FRAME" "BX_VGA_RGB returned a frame that is one byte value everywhere (see the dominant-byte line above and the FLAT-FRAME line in rig/bochs.log). No PNG is published: a flat frame is not a screen."
+            cat rig/vga-console-check.txt
+            fail "KERNEL CONSOLE NOT IN THE CAPTURED FRAME" "$(tr '\n' ' ' < rig/vga-console-check.txt | cut -c1-900)"
           fi
+          cat rig/vga-console-check.txt
+          python3 tools/raw2png.py rig/vga-before.rgb rig/vga-before.png "$1" "$2" "$3" \
+            || fail "PNG CONVERSION" "raw2png failed for the pre-console capture"
+          python3 tools/raw2png.py rig/vga.rgb rig/vga.png "$1" "$2" "$3" \
+            || fail "PNG CONVERSION" "raw2png failed for the final capture"
+          ls -l rig/vga-before.rgb rig/vga.rgb rig/vga-before.png rig/vga.png
+          echo "::notice title=FRAMEBUFFER CAPTURE::$1x$2x$3, final $(stat -c%s rig/vga.png) B PNG and pre-console $(stat -c%s rig/vga-before.png) B PNG; the console assertion above is the evidence"
 
       - name: Upload the serial captures and Bochs log
         if: always()

@@ -35,43 +35,52 @@ Microsoft payload: both are framebuffer dumps, and nothing in them can be turned
 back into the media they were booted from (`docs/CI.md`, "The licence
 boundary").
 
-**There is no Linux guest screenshot, and the reason is now measured.**  The
-guest side works: since 2026-12-08 the CI 2-CPU Linux arm boots the real kernel
-to `/init` on a real framebuffer console - the kernel logs `fb0: VESA VGA frame
-buffer device` and `Console: switching to colour frame buffer device 160x50`
+**There is no *committed* Linux guest screenshot yet - but the CI arm now
+captures one, and its content is asserted.**  The guest side has worked since
+2026-12-08: the CI 2-CPU Linux arm boots the real kernel to `/init` on a real
+framebuffer console - the kernel logs `fb0: VESA VGA frame buffer device` and
+`Console: switching to colour frame buffer device 160x50`
 (`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`) - so the screen exists.
 
 The **host-side capture hook** used to return `0xFF` for the whole frame, and
 that was Bochs patch `0003` reading a **stale address**: `BX_VGA_RGB` read the
 VBE linear framebuffer with `DEV_MEM_READ_PHYSICAL()`, which walks the
 memory-handler chain and answers `0xFF` when nothing decodes the address.  On
-this arm the guest moves the address: at tick 85,422,258,804 Linux re-assigns the
-VGA's PCI BAR, and `bochs.log` (rig run **48081617616**) records
-`Memory access handlers unregistered: 0x80000000 - 0x80ffffff`, then
+this arm the guest moves the address, and `bochs.log` (rig run **48081617616**)
+recorded `Memory access handlers unregistered: 0x80000000 - 0x80ffffff`, then
 `Register memory access handlers: 0xc0000000 - 0xc0ffffff` /
-`BAR #0: mem base address = 0xc0000000`.  The geometry carried the base the
-loader published before the move (`0x80000000`), so the read answered `0xFF` for
-all 4,096,000 bytes - at that base and, in a PCI configuration, at Bochs'
-legacy `0xE0000000` as well (nothing decodes it there).
+`BAR #0: mem base address = 0xc0000000`.
 
-**Bochs patch `0008` fixes the hook** (`hw/bochs/README.md` section 3): it reads
+**Bochs patch `0008` fixed the hook** (`hw/bochs/README.md` section 3): it reads
 through the adapter's own `mem_read()`, asks the adapter for its live LFB window
-(`get_lfb_base()`), follows the window when the geometry's base is stale
-(`BX_VGA_RGB: 0x80000000 is not served by the VGA adapter ... read the adapter's
-live window 0xc0000000-0xc0ffffff instead`), and **fails by name** on a flat
-frame (`capture FAILED (FLAT-FRAME)`, no file written) rather than publishing a
-plausible-looking picture of nothing.  Measured on the run's own firmware and
-guest container: the frame after the move is no longer `0xFF` (4,096,000 bytes,
-**106 distinct byte values**).
+(`get_lfb_base()`), follows the window when the geometry's base is stale, and
+**fails by name** on a flat frame (`capture FAILED (FLAT-FRAME)`, no file
+written).  The frame after the move was no longer `0xFF` (4,096,000 bytes,
+**106 distinct byte values**) - but it was the firmware's TianoCore splash,
+because the kernel's `fbcon` output was not reaching the emulated adapter.
 
-That frame is **not** the Linux console, though: it is the firmware's TianoCore
-splash, and it never changes (a checksum over the frame changes once, early, and
-never again), so the kernel's `fbcon` output is not reaching the emulated
-adapter after the BAR re-assignment.  The capture step therefore publishes the
-frame only as "the adapter's framebuffer", never as "the guest's console", and no
-Linux-guest screenshot is claimed.  The remaining defect is guest-side (the
-kernel's framebuffer writes stop landing in the device), not in the hook, and it
-needs its own arm.
+**The remaining cause was the emulated ACPI window, and patch `0015` fixes it.**
+Bochs' pre-compiled DSDT hard-coded the PCI0 `_CRS` 32-bit window at
+`0xC0000000-0xFEBFFFFF` - the 3 GB aperture - while this arm runs 1 GB of RAM,
+for which OVMF's aperture (and therefore the VGA BAR it assigns) starts at
+`0x80000000`.  Linux trusted `_CRS`, logged `BAR 0 ... can't claim; no
+compatible bridge window`, re-assigned the BAR to `0xC0000000`, and `vesafb`
+kept painting `screen_info.lfb_base = 0x80000000`, which then decoded nothing.
+Patch `0015` rewrites the DSDT's `_CRS` window from the RAM size (3 GB keeps
+`0xC0000000`); the kernel now leaves the BAR where the firmware put it and its
+console text lands in the captured frame.  `docs/CI.md` ("The actual cause was
+the emulated ACPI window") has the log lines and the both-directions
+measurement.
+
+The 2-CPU arm now publishes two real frames per run in its `rig-output-linux-2cpu`
+artifact: `vga-before.png` (the firmware screen) and `vga.png` (the kernel's
+fbcon screen at `GUEST: DONE`), and step 11 asserts that the kernel's text is
+in the final frame and absent from the pre-console one.  No image is committed
+here yet: these frames are run artifacts, and this directory keeps its existing
+standard (a committed image names the run that produced it, its capture path and
+its SHA256).  The next capture round can add `linux-fbcon-<mode>.png` with that
+provenance; until then the artifact is the evidence and this page does not
+claim a shipped screenshot.
 
 ---
 

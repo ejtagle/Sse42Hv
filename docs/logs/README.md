@@ -35,17 +35,20 @@ target machine.
 
 The WinPE cell's framebuffer capture (`winpe-output/bootmenu-console.png`, 4,783 B) is **blank**: the boot ended before a graphics console existed, so it is published as evidence of that fact, not as a WinPE screenshot.
 
-There is **no Linux screenshot** either, and for a different reason: the guest's
-framebuffer console does come up (both `fb0: VESA VGA frame buffer device` and
-`Console: switching to colour frame buffer device` are in the COM1 log above),
-but the host-side capture hook cannot read that framebuffer.  Bochs patch `0003`
-reads it with `DEV_MEM_READ_PHYSICAL()`, and this Bochs build answers `0xFF` for
-the whole 4,096,000-byte frame - measured at the PCI BAR the loader publishes
-(`0x80000000`) and at Bochs' own legacy VBE base (`0xE0000000`), i.e. two runs
-whose `vga.rgb` was 100 % `0xFF`.  The capture step in `rig.yml` detects a flat
-frame, publishes nothing and emits a `CAPTURE HOOK BROKEN` warning; the arm's
-claim is carried by the serial evidence, which is what this directory holds.  See
-`docs/screenshots/README.md`.
+There is **no committed Linux screenshot** here, but the 2-CPU arm now
+captures one, and the history matters: the guest's framebuffer console comes up
+(both `fb0: VESA VGA frame buffer device` and `Console: switching to colour
+frame buffer device` are in the COM1 log above), yet the old host-side hook
+(`BX_VGA_RGB`, Bochs patch `0003`) read the frame with
+`DEV_MEM_READ_PHYSICAL()` and answered `0xFF` for all 4,096,000 bytes after
+Linux moved the VGA BAR.  Patch `0008` fixed the hook (it reads the adapter's
+live window), and patch `0015` fixed the reason the guest moved the BAR: the
+emulated ACPI `_CRS` window contradicted the aperture OVMF had used.  The arm's
+artifact now carries `vga-before.png` (the firmware screen) and `vga.png` (the
+kernel's fbcon screen), and step 11 asserts the kernel's console text is in the
+latter and absent from the former.  The log excerpts in this directory remain
+the serial record; the screen is in the run artifact, not committed here.  See
+`docs/CI.md` and `docs/screenshots/README.md`.
 
 ## What the CI runs publish (artifact names to link)
 
@@ -76,16 +79,15 @@ not media.
 
 ## What is not here
 
-* **A Linux screenshot.**  The configuration half of that is fixed (the guest
-  kernel builds `CONFIG_FB`/`CONFIG_FB_VESA`/`CONFIG_FRAMEBUFFER_CONSOLE` and
-  the loader fills `boot_params.screen_info`); what is missing is a linear
-  framebuffer to paint on.  The loader's own `screen_info:` line says which
-  chain has one, and both CI chains report `VGA text 80x25 (no GOP linear
-  framebuffer)` - the boot-menu chain's VGA BIOS refuses the VBE query
-  (`[Gfx] VBE 4F03 refused`).  A `BX_VGA_RGB` frame there is blank, so none is
-  published.  The OVMF Linux arm's runner captures and converts the
-  framebuffer (`rig/vga.png` in its artifact) for a firmware that does have a
-  graphics console; that path is wired, not yet observed.
+* **A committed Linux screenshot.**  The 2-CPU OVMF arm captures
+  `rig/vga.png` and the pre-console `rig/vga-before.png` in its run artifact,
+  and step 11 asserts the kernel's console text is in the final frame; the
+  frames are not copied into this directory because they belong to a specific
+  run (see `docs/screenshots/README.md` for the provenance rule).  The
+  boot-menu chain still has no linear framebuffer to capture: its VGA BIOS
+  refuses the VBE query (`[Gfx] VBE 4F03 refused`), so a `BX_VGA_RGB` frame
+  there is blank and none is published.  The Linux arm's path is wired **and
+  observed**; `docs/CI.md` records the assertion and the measured pixels.
 * **A CI run ID for the local files above.**  They were produced before the
   push that added the jobs, to tune the assertions and to prove the chain
   locally; the CI run IDs for the same arms are recorded in `docs/CI.md` and in

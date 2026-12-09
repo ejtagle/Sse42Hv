@@ -872,12 +872,18 @@ tarball plus `hw/ci/guest/x86_64_ci.config`, with a libc-free initramfs built
 from `hw/ci/guest/init.c`.  The **first green** 2-CPU run was
 **48081617616** (commit `fd871d9`, 2026-12-08): the real kernel booted under
 VMX to `/init`, brought both vCPUs up and the guest printed `GUEST: DONE`.
-Since the framebuffer-capture assertion was added the arm is **red** at step 11
-(the capture is a flat frame) and it is **gating**: `continue-on-error` was
-removed after run 48081617616, so a regression here is a red `rig` gate.  At
-this commit it is the **only** remaining blocker of the release gate (run
-**48311132498**, job `148332809471`; the release gate run **48316322826**
-refused because `rig` was red).  The 2026-12-08 captures are
+The arm is **gating** (`continue-on-error` was removed after that run).  From
+2026-12-08 it was red at step 11 because the captured frame was the firmware's
+TianoCore splash, not the kernel console; the measured cause was the emulated
+ACPI host-bridge window (Bochs patch **0015**), not the capture hook and not
+the kernel boot - the kernel's `fb0`/fbcon lines were present throughout.
+Patch `0015` gives the DSDT the aperture OVMF actually uses for the machine's
+RAM, and the arm now asserts the console text is *in* the captured frame
+(`docs/CI.md`, "The actual cause was the emulated ACPI window" and "The frame
+the arm publishes").  The red run that blocked the release was **48311132498**
+(job `148332809471`; release gate **48316322826** refused because `rig` was
+red); the hosted run that carries the fix is the `rig` run for the commit with
+patch `0015`.  The 2026-12-08 captures are
 [`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com1.txt)
 and
 [`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com2.txt).
@@ -904,15 +910,18 @@ functions that run before a console exists.
 VGA (`run-rig.sh --pci-vga`), which is what makes OVMF produce a Graphics
 Output protocol at all; the loader publishes `screen_info` from that mode and
 the kernel reports `fb0: VESA VGA frame buffer device` and `Console: switching
-to colour frame buffer device`.  A screenshot still is not published for the
-boot-menu chain: that firmware offers only **VGA text**, so the adapter reports
-no linear framebuffer and the capture hook fails by name (`FLAT-FRAME`) instead
-of writing a blank PNG.  Patch 0008 fixed the capture itself - it now reads the
-adapter's **live** LFB window through `mem_read()` rather than a physical
-address the guest may have moved - and the 1024x768 menu capture is
-byte-identical to the pixels the guest drew.  The remaining gap is the
-firmware's mode, not the hook; `docs/CI.md`, "The Linux guest booted", records
-the measured `screen_info` line for each chain.
+to colour frame buffer device`.  On the Linux 2-CPU arm the capture now *is*
+that console: patch `0015` keeps the VGA BAR at the base the loader published,
+and the arm asserts the kernel's text is in the final frame (docs/CI.md).
+A screenshot still is not published for the boot-menu chain: that firmware
+offers only **VGA text**, so the adapter reports no linear framebuffer and the
+capture hook fails by name (`FLAT-FRAME`) instead of writing a blank PNG.
+Patch 0008 fixed the capture itself - it now reads the adapter's **live** LFB
+window through `mem_read()` rather than a physical address the guest may have
+moved - and the 1024x768 menu capture is byte-identical to the pixels the guest
+drew.  The remaining gap there is the firmware's mode, not the hook;
+`docs/CI.md`, "The Linux guest booted", records the measured `screen_info` line
+for each chain.
 
 The CI rig does not test S3, a real OS or any hardware, and it does not change
 any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green
