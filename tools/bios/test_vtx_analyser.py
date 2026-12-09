@@ -290,19 +290,40 @@ def test_fixtures(exe, fixture_dir):
 
     #     Gap 5: ASRock's lower-case "tech." and the P5K "Vanderpool Technology"
     #     are titles; the same phrase inside a help sentence and a translated
-    #     title are not.
+    #     title are not.  ECS/ACER title the item "Intel VT"; the adjacent
+    #     "Intel VT-d" item is a different MSR and must not be accepted.
     for name, text in (("ami_title_asrock.rom", "ASRock spelling"),
-                       ("ami_title_vanderpool.rom", "Vanderpool Technology")):
+                       ("ami_title_vanderpool.rom", "Vanderpool Technology"),
+                       ("ami_title_intel_vt.rom", "Intel VT")):
         values = analyse(exe, fixture(name))
         expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
                       name)
         check(num(values, "setup_token") == 0x1557, "%s: token (%s)" % (name, text))
 
-    for name in ("ami_help_only.rom", "ami_other_language.rom"):
+    for name in ("ami_help_only.rom", "ami_other_language.rom",
+                 "ami_title_intel_vt_d.rom"):
         values = analyse(exe, fixture(name))
         check(values["refused"] == "1", "%s: must refuse" % name)
         check(values["reason"] == "REFUSED_AMI_NO_ITEM_STRING",
               "%s: reason %s" % (name, values["reason"]))
+
+    # 2c. The writer's AND mask is a bit rule (clear VMX, keep the lock), and
+    #     its window ends at a ret *instruction*, not at any 0xCB byte.  Both
+    #     are corpus shapes; both have their negative control.
+    for name in ("ami_and_fb.rom", "ami_window_immediate.rom"):
+        values = analyse(exe, fixture(name))
+        expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                      name)
+        check(num(values, "setup_token") == 0x1557, "%s: token" % name)
+
+    values = analyse(exe, fixture("ami_and_fd.rom"))
+    check(values["refused"] == "1", "ami_and_fd: must refuse")
+    check(values["reason"] == "REFUSED_AMI_WRITER_SHAPE",
+          "ami_and_fd: reason %s" % values["reason"])
+    values = analyse(exe, fixture("ami_window_real_ret.rom"))
+    check(values["refused"] == "1", "ami_window_real_ret: must refuse")
+    check(values["reason"] == "REFUSED_AMI_NO_WRITER",
+          "ami_window_real_ret: reason %s" % values["reason"])
 
     # 2d. Round 3: the cross-check's three structural tolerances and the P5K
     #     trap.  Every fixture here is a shape the old check refused or
@@ -724,8 +745,14 @@ def test_fixtures(exe, fixture_dir):
                                              fixture("ami_decoder_0x180.rom"),
                                              fixture("ami_title_asrock.rom"),
                                              fixture("ami_title_vanderpool.rom"),
+                                             fixture("ami_title_intel_vt.rom"),
+                                             fixture("ami_title_intel_vt_d.rom"),
                                              fixture("ami_help_only.rom"),
                                              fixture("ami_other_language.rom"),
+                                             fixture("ami_and_fb.rom"),
+                                             fixture("ami_and_fd.rom"),
+                                             fixture("ami_window_immediate.rom"),
+                                             fixture("ami_window_real_ret.rom"),
                                              fixture("ami_cross_ah.rom"),
                                              fixture("ami_cross_block_window.rom"),
                                              fixture("ami_cross_after_branch.rom"),
@@ -733,10 +760,10 @@ def test_fixtures(exe, fixture_dir):
                                              fixture("ami_cross_width_disagree.rom"),
                                              fixture("ami_cross_p5k_trap.rom")],
                                        fixture_dir, label="fixtures")
-    # 3 parts per clean image (57) plus the one deliberately broken chain link
+    # 3 parts per clean image (75) plus the one deliberately broken chain link
     # in ami_bad_slab_first, which both decoders must reject.
-    check(total == 57 and rejected == 1,
-          "fixtures: expected 57 parts decoded and 1 rejected, got %d (+%d rejected)" %
+    check(total == 75 and rejected == 1,
+          "fixtures: expected 75 parts decoded and 1 rejected, got %d (+%d rejected)" %
           (total, rejected))
 
 

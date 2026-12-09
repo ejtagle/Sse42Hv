@@ -178,25 +178,43 @@ def _cross_seq(reader, token, reg=None, prefix=b"", branch=b"\x74\x00"):
 
 
 def _post_cseg(token1, token2, reader=0xF0001000, and_f9=True, cross_token=0x8300,
-               cross_cmp=True, cross_sites=None):
+               cross_cmp=True, cross_sites=None, and_mask=None,
+               window_immediate=False, ret_before_wrmsr=False):
     """A synthetic POST_CSEG with two MSR-0x3A writers and cross-check reads.
 
     cross_sites overrides the single default site.  Each entry is a dict with
     offset, token, and optional reg/prefix/branch (see _cross_seq).  The
     fixtures use it to pin the three widened tolerances and the P5K clamp.
+
+    and_mask          overrides the `and al,imm8` byte (0xF9, 0xFB, ...); None
+                      means the writer has no AND at all.
+    window_immediate  puts a 0xCB byte inside a `test byte [imm16],imm8`
+                      operand before the `wrmsr` - an instruction-aware window
+                      must not stop there.
+    ret_before_wrmsr  puts a real `retf` before the `wrmsr`, so the routine
+                      genuinely ends: the writer must not be found.
     """
     code = bytearray(b"\x90" * 0x300)
+
+    if and_mask is None:
+        and_mask = 0xF9 if and_f9 else None
 
     def writer(offset, token):
         seq = bytearray()
         seq += bytes.fromhex("66b93a000000")           # mov ecx,0x3A
         seq += b"\x0f\x32"                             # rdmsr
-        if and_f9:
-            seq += b"\x24\xf9"                         # and al,0xF9
+        if and_mask is not None:
+            seq += b"\x24" + bytes([and_mask])         # and al,<mask>
         seq += b"\x50"                                 # push ax
         seq += b"\xb8" + struct.pack("<H", token)      # mov ax,<token>
         seq += b"\x9a" + struct.pack("<HH", reader & 0xFFFF, reader >> 16)  # lcall
         seq += b"\x58"                                 # pop ax
+        if window_immediate:
+            # `test byte [0x6DCB],1`: the 0xCB is an immediate/address byte,
+            # not a retf.  The real ASUS P5KPL/P5W writer carries exactly this.
+            seq += bytes.fromhex("26f606cb6d01")
+        if ret_before_wrmsr:
+            seq += b"\xcb"                             # retf: the routine ends here
         seq += b"\x0c\x01"                             # or al,1  (LOCK)
         seq += b"\x0f\x30"                             # wrmsr
         seq += b"\xcb"                                 # retf
@@ -264,7 +282,8 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                  font_record=b"$ASUSAMI$\x0cP5G41T-M-LX\x000902\x0001/01/2011-00:00:00\x00",
                  corrupt_lh5=False, slab_stored=False, bad_slab_first=False,
                  decoder_gap=0, image_size=SLAB_IMAGE_SIZE, load_base=0,
-                 abc_offset=ABC_OFFSET):
+                 abc_offset=ABC_OFFSET, and_mask=None, window_immediate=False,
+                 ret_before_wrmsr=False):
     """Build one synthetic AMIBIOS8 image.  Returns the image bytes.
 
     slab_stored    writes the SLAB part uncompressed (IsComprs 0x80, 12-byte
@@ -285,7 +304,9 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                     decoder_gap=decoder_gap)
     post = _post_cseg(token, token2 if token2 is not None else token,
                       and_f9=and_f9, cross_token=cross_token, cross_cmp=cross_cmp,
-                      cross_sites=cross_sites)
+                      cross_sites=cross_sites, and_mask=and_mask,
+                      window_immediate=window_immediate,
+                      ret_before_wrmsr=ret_before_wrmsr)
     slab = _slab_container(run, post)
     flat_links = image_size > 0x100000
 
@@ -749,6 +770,11 @@ def fixtures():
     #    not item titles.
     items["ami_title_asrock.rom"] = make_ami_rom(ml_text=b"Intel(R) Virtualization tech.")
     items["ami_title_vanderpool.rom"] = make_ami_rom(ml_text=b"Vanderpool Technology")
+    # ECS/ACER's AMI builds title the item with Intel's own abbreviation.  The
+    # whole-title match is what keeps the adjacent `Intel VT-d` item (directed
+    # I/O, another MSR) out; the second fixture is its negative control.
+    items["ami_title_intel_vt.rom"] = make_ami_rom(ml_text=b"Intel VT")
+    items["ami_title_intel_vt_d.rom"] = make_ami_rom(ml_text=b"Intel VT-d")
     items["ami_help_only.rom"] = make_ami_rom(
         ml_text=(b"When enabled, a VMM can utilize the additional hardware "
                  b"capabilities provided by Intel(R) Virtualization Tech."))
@@ -814,6 +840,18 @@ def fixtures():
             dict(offset=0x280, token=0x62D1,
                  prefix=b"\x24\x38\xC0\xE8\x03\x5B\xCB", reg=None),
         ])
+
+    # 4b. The writer's AND mask is a bit rule, not the byte 0xF9.  The P5W
+    #     builds clear only VMX-outside-SMX (0xFB); 0xFD clears bit 1 and keeps
+    #     bit 2, so it must still refuse (negative control).
+    items["ami_and_fb.rom"] = make_ami_rom(and_mask=0xFB)
+    items["ami_and_fd.rom"] = make_ami_rom(and_mask=0xFD)
+
+    # 4c. The routine window ends at a ret *instruction*.  A 0xCB inside a
+    #     `test byte [imm16],imm8` operand is data, not a retf; a real retf
+    #     before the wrmsr (negative control) genuinely ends the routine.
+    items["ami_window_immediate.rom"] = make_ami_rom(window_immediate=True)
+    items["ami_window_real_ret.rom"] = make_ami_rom(ret_before_wrmsr=True)
 
     # Refusals.
     items["ami_bad_lh5.rom"] = make_ami_rom(corrupt_lh5=True)
