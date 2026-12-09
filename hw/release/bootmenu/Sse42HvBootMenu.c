@@ -77,6 +77,7 @@
 #include "Sse42HvInstall.h"
 #include "Sse42HvInt13Probe.h"
 #include "Sse42HvRefusal.h"
+#include "Sse42HvUsbProbe.h"
 #include "Sse42HvVersion.h"
 
 //
@@ -8244,6 +8245,89 @@ DiagFallbackVerdict (
 }
 
 /**
+  Page 4 of [D]: the USB host controllers and their legacy-ownership state.
+
+  Read-only.  Reading USBLEGSUP (EHCI config space, offset from HCCPARAMS.EECP)
+  and USB_LEGKEY (UHCI config 0xC0) does not take ownership, so this page can
+  answer "is the BIOS's SMM currently driving these controllers?" without
+  touching the INT 13h path the menu booted through.  It is the pre-flight the
+  [U] screen is based on.
+**/
+STATIC
+VOID
+DiagAddUsbProbe (
+  VOID
+  )
+{
+  SSE42HV_USB_CONTROLLER  List[SSE42HV_USB_MAX_CONTROLLERS];
+  UINTN                   Count;
+  UINTN                   Index;
+  CONST CHAR8             *Kind;
+
+  Count = Sse42HvUsbProbeCollect (List, SSE42HV_USB_MAX_CONTROLLERS);
+
+  DiagAddLine (INSTALL_STYLE_HEADER, "USB CONTROLLERS - PCI config reads only, nothing bound");
+  if (Count == 0) {
+    DiagAddLine (INSTALL_STYLE_WARN, "  no USB host controller (class 0C03xx) found on PCI");
+    return;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    switch (List[Index].ProgInterface) {
+      case 0x00: Kind = "UHCI"; break;
+      case 0x10: Kind = "OHCI"; break;
+      case 0x20: Kind = "EHCI"; break;
+      case 0x30: Kind = "XHCI"; break;
+      default:   Kind = "USB "; break;
+    }
+
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  %d %04x:%04x %a %02x:%02x.%x bar=0x%08x",
+      (UINT32)Index,
+      (UINT32)List[Index].VendorId,
+      (UINT32)List[Index].DeviceId,
+      Kind,
+      (UINT32)List[Index].Bus,
+      (UINT32)List[Index].Device,
+      (UINT32)List[Index].Function,
+      (UINT32)List[Index].Bar
+      );
+
+    if ((List[Index].ProgInterface == 0x20) && List[Index].HasEhciLegSup) {
+      DiagAddLine (
+        INSTALL_STYLE_NORMAL,
+        "      USBLEGSUP@%02x=0x%08x BIOS-owned=%d OS-owned=%d",
+        (UINT32)List[Index].EhciLegSupOffset,
+        (UINT32)List[Index].EhciLegSup,
+        (UINT32)((List[Index].EhciLegSup >> 16) & 1),
+        (UINT32)((List[Index].EhciLegSup >> 24) & 1)
+        );
+      DiagAddLine (
+        INSTALL_STYLE_DIM,
+        "      USBLEGCTLSTS=0x%08x SMI-enables=0x%04x",
+        (UINT32)List[Index].EhciLegCtl,
+        (UINT32)(List[Index].EhciLegCtl & 0xFFFF)
+        );
+    }
+
+    if ((List[Index].ProgInterface == 0x00) && List[Index].HasUhciLegKey) {
+      DiagAddLine (
+        INSTALL_STYLE_NORMAL,
+        "      USBLEGKEY@0xC0=0x%04x legacy-support=%d",
+        (UINT32)List[Index].UhciLegKey,
+        (UINT32)((List[Index].UhciLegKey >> 15) & 1)
+        );
+    }
+  }
+
+  DiagAddLine (
+    INSTALL_STYLE_DIM,
+    "  [U] claims these for the native stack; that stops INT13 USB until reboot"
+    );
+}
+
+/**
   Add Text as up to four wrapped lines, each prefixed with Indent.  Used for
   the driver's verbatim refusal sentence, which is longer than one row and too
   important to truncate (the [D] screen is the only channel on this board).
@@ -8699,6 +8783,145 @@ DiagBuildLines (
   // BIOS does not serve this drive through INT13 at all".
   //
   DiagAddInt13Probe ();
+  DiagAddUsbProbe ();
+}
+
+/**
+  Ask before opening the one-way door.  Nothing is touched until [Y].
+**/
+STATIC
+BOOLEAN
+ConfirmUsbNative (
+  VOID
+  )
+{
+  EFI_INPUT_KEY  Key;
+  BOOLEAN        Yes;
+
+  InstallScreenReset ();
+  InstallLine (0, INSTALL_STYLE_HEADER, "NATIVE USB - one-way door for this boot");
+  InstallLine (2, INSTALL_STYLE_WARN,
+               "This takes the USB controllers from the BIOS and stops its USB emulation.");
+  InstallLine (3, INSTALL_STYLE_WARN,
+               "INT 13h USB reads stop at that moment; that is how the emulation works.");
+  InstallLine (5, INSTALL_STYLE_NORMAL,
+               "Use it to enumerate a volume the BIOS did not expose (e.g. an ICH7 UHCI stick).");
+  InstallLine (6, INSTALL_STYLE_NORMAL,
+               "Recovery is a REBOOT: POST restores the BIOS emulation. There is no runtime undo.");
+  InstallLine (8, INSTALL_STYLE_KEY,
+               "Press [Y] to claim the controllers, any other key cancels.");
+  InstallPaint ();
+
+  Yes = FALSE;
+  if (WaitForKey (30000, &Key) &&
+      ((Key.UnicodeChar == L'y') || (Key.UnicodeChar == L'Y')))
+  {
+    Yes = TRUE;
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: USB native confirmation %a", Yes ? "accepted" : "cancelled");
+  return Yes;
+}
+
+/**
+  The native attempt itself.  Everything the operator needs to know is logged
+  before the first write, because after the EHCI ownership handoff the BIOS's
+  INT 13h USB path is dead: if no volume appears the only recovery is a reboot,
+  and the message says exactly that.
+**/
+STATIC
+VOID
+UsbNativeClaimAndRescan (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Controllers;
+  UINTN       BeforeBlocks;
+  UINTN       BeforeVolumes;
+  UINTN       AfterBlocks;
+  UINTN       AfterVolumes;
+  UINTN       NewBlocks;
+  EFI_HANDLE  BeforeBlockIo[32];
+  UINTN       BeforeBlockCount;
+
+  Controllers      = 0;
+  BeforeBlocks     = 0;
+  BeforeVolumes    = 0;
+  AfterBlocks      = 0;
+  AfterVolumes     = 0;
+  NewBlocks        = 0;
+  BeforeBlockCount = 0;
+
+  DiagGatherMedia ();
+  BeforeBlocks  = (UINTN)mDiagMedia.BlockHandles;
+  BeforeVolumes = (UINTN)mDiagMedia.OpenedCount;
+  //
+  // The INT 13h block driver's handles are not removed when the BIOS
+  // emulation stops, so a plain "is there a block device" test after the
+  // claim would pass on the stale handle.  Snapshot them and count the ones
+  // that appear afterwards: only those are the native stack's.
+  //
+  BeforeBlockCount = Sse42HvUsbSnapshotBlockIo (BeforeBlockIo, ARRAY_SIZE (BeforeBlockIo));
+
+  LogLine (
+    "SSE42HV-BOOTMENU: USB native begin - claiming the controllers; the BIOS USB emulation (and INT13 USB) stops now"
+    );
+
+  Status = Sse42HvUsbNativeClaim (&Controllers);
+  LogLine (
+    "SSE42HV-BOOTMENU: USB native claim status=%r controllers=%d",
+    Status,
+    (UINT32)Controllers
+    );
+
+  if (EFI_ERROR (Status)) {
+    if (Status == EFI_NOT_FOUND) {
+      LogLine ("SSE42HV-BOOTMENU: USB native FAILED - no USB host controller on PCI");
+      SetMessage ("Native USB: no USB host controller on PCI - nothing to claim.");
+    } else {
+      LogLine ("SSE42HV-BOOTMENU: USB native FAILED - policy install returned %r", Status);
+      SetMessage ("Native USB: policy install failed (%r). Nothing was changed.", Status);
+    }
+
+    return;
+  }
+
+  RescanDevicesAndVolumes ();
+  EnumerateEntries ();
+  DiagGatherMedia ();
+
+  AfterBlocks  = (UINTN)mDiagMedia.BlockHandles;
+  AfterVolumes = (UINTN)mDiagMedia.OpenedCount;
+  NewBlocks    = Sse42HvUsbCountNewBlockIo (BeforeBlockIo, BeforeBlockCount);
+
+  LogLine (
+    "SSE42HV-BOOTMENU: USB native result blocks %d->%d new_blocks=%d volumes %d->%d entries=%d",
+    (UINT32)BeforeBlocks,
+    (UINT32)AfterBlocks,
+    (UINT32)NewBlocks,
+    (UINT32)BeforeVolumes,
+    (UINT32)AfterVolumes,
+    (UINT32)mEntryCount
+    );
+
+  if ((NewBlocks == 0) || (AfterVolumes == 0)) {
+    LogLine (
+      "SSE42HV-BOOTMENU: USB native FAILED - the native stack published no volume; "
+      "the BIOS USB emulation is gone for this boot - REBOOT to restore it"
+      );
+    SetMessage ("Native USB found no volume. REBOOT to restore the BIOS USB emulation.");
+  } else {
+    LogLine (
+      "SSE42HV-BOOTMENU: USB native OK - native mass storage published %d block(s), %d volume(s)",
+      (UINT32)AfterBlocks,
+      (UINT32)AfterVolumes
+      );
+    SetMessage (
+      "Native USB active: %d volume(s); BIOS USB emulation OFF for this boot.",
+      (UINT32)AfterVolumes
+      );
+  }
 }
 
 /**
@@ -9615,6 +9838,22 @@ RunMenu (
       LogLine ("SSE42HV-BOOTMENU: diagnostics requested");
       ShowDiagnostics ();
       LogLine ("SSE42HV-BOOTMENU: diagnostics closed");
+      mCountdown = mConfigTimeout;
+      Repaint    = TRUE;
+      continue;
+    }
+
+    //
+    // [U] opens the one-way door: claim the USB controllers for the native
+    // stack.  Separate from [R] on purpose - [R] only re-walks what the BIOS
+    // already exposes, [U] changes who owns the hardware (and stops INT13 USB).
+    //
+    if ((Key.UnicodeChar == L'u') || (Key.UnicodeChar == L'U')) {
+      LogLine ("SSE42HV-BOOTMENU: USB native requested");
+      if (ConfirmUsbNative ()) {
+        UsbNativeClaimAndRescan ();
+      }
+
       mCountdown = mConfigTimeout;
       Repaint    = TRUE;
       continue;
@@ -11100,6 +11339,18 @@ UefiMain (
 
   ConfigResolveDefault ();
   ScanForBypass ();
+
+#if defined(SSE42HV_BOOTMENU_USB_NATIVE_AUTOTEST)
+  //
+  // Test-only build: run the [U] path with no keyboard and halt, so a Bochs
+  // arm can assert both the claim and the volume that appears afterwards.
+  // Never part of a shipped image.
+  //
+  LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST begin (test-only build)");
+  UsbNativeClaimAndRescan ();
+  LogLine ("SSE42HV-BOOTMENU: USB native AUTOTEST end entries=%d", (UINT32)mEntryCount);
+  CpuDeadLoop ();
+#endif
 
 #if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
   //

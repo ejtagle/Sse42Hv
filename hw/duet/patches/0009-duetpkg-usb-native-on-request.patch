@@ -1,0 +1,446 @@
+diff --git a/DuetPkg/DuetPkg.dec b/DuetPkg/DuetPkg.dec
+--- a/DuetPkg/DuetPkg.dec
++++ b/DuetPkg/DuetPkg.dec
+@@ -46,3 +46,9 @@
+   ## Runtime commit of DUET's file-backed NV variable store (FSVariable ->
+   ## AcpiResetDxe).  DUET specific; not part of the UEFI/PI specifications.
+   gDuetNvFlushProtocolGuid      = { 0x9D2C5A41, 0x7E3B, 0x4F60, { 0xB2, 0x1A, 0x6C, 0x44, 0x8E, 0x91, 0x0D, 0x77 }}
++
++  ## Include/Protocol/Sse42HvUsbPolicy.h
++  ## Presence of this protocol lets the native UHCI/EHCI drivers dispatch.
++  ## The boot manager installs it only when the operator asks for the native
++  ## USB stack; until then the BIOS keeps the controllers and serves INT 13h.
++  gSse42HvUsbNativePolicyProtocolGuid = { 0x5E42A7C1, 0x1B3D, 0x4E8F, { 0x9A, 0x26, 0x7C, 0xD1, 0x44, 0x0B, 0x83, 0x52 }}
+diff --git a/DuetPkg/DuetPkg.fdf b/DuetPkg/DuetPkg.fdf
+--- a/DuetPkg/DuetPkg.fdf
++++ b/DuetPkg/DuetPkg.fdf
+@@ -81,6 +81,18 @@
+ INF  IntelFrameworkModulePkg/Universal/Console/VgaClassDxe/VgaClassDxe.inf
+ 
+   #
++  # Native USB, depex-gated: the drivers are in the volume but DXE Core
++  # leaves them undispatched until the boot manager installs
++  # gSse42HvUsbNativePolicyProtocolGuid.  The BIOS keeps owning the
++  # controllers (and serving INT 13h) until that happens.
++  #
++INF  MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
++INF  MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
++INF  MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
++INF  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
++INF  MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
++
++  #
+   # Storage: one path only - the firmware's INT13 (DuetPkg/Int13BlockIoDxe).
+   # The native USB host controllers (UHCI/EHCI), USB bus/mass-storage/keyboard
+   # drivers, the SATA/AHCI/ATA/SCSI stack and the ISA floppy driver are not in
+diff --git a/DuetPkg/DuetPkgX64.dsc b/DuetPkg/DuetPkgX64.dsc
+--- a/DuetPkg/DuetPkgX64.dsc
++++ b/DuetPkg/DuetPkgX64.dsc
+@@ -134,6 +134,16 @@
+ # Pcd Section - list of all EDK II PCD Entries defined by this Platform
+ #
+ ################################################################################
++[PcdsFeatureFlag]
++  #
++  # TRUE: the native EHCI/UHCI drivers perform the PCI USB legacy
++  # ownership handoff when they bind.  They are depex-gated on
++  # gSse42HvUsbNativePolicyProtocolGuid, so this runs only after the
++  # boot manager asks for the native stack; until then the BIOS keeps
++  # the controllers and serves INT 13h.
++  #
++  gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport|TRUE
++
+ [PcdsFixedAtBuild]
+   gEfiMdePkgTokenSpaceGuid.PcdReportStatusCodePropertyMask|0x0
+   gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x0
+@@ -243,6 +253,22 @@
+   IntelFrameworkModulePkg/Universal/Console/VgaClassDxe/VgaClassDxe.inf
+ 
+   #
++  # Native USB: present but NOT dispatched at boot.  Their [Depex] names
++  # gSse42HvUsbNativePolicyProtocolGuid, which the boot manager installs
++  # only when the operator asks for the native stack.  That is deliberate:
++  # taking ownership of the controller stops the BIOS's legacy USB
++  # emulation and therefore the INT 13h the menu booted through.
++  #
++  # Order: host controllers, bus, keyboard, mass storage.  DiskIo/
++  # Partition/Fat below bind to the BlockIo that mass storage publishes.
++  #
++  MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
++  MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
++  MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
++  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
++  MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
++
++  #
+   # Storage: exactly one producer of block devices - the firmware's INT13.
+   # The native USB host controllers (UHCI/EHCI), USB bus/mass-storage and
+   # USB keyboard drivers, the SATA/AHCI/ATA/SCSI stack and the ISA floppy
+diff --git a/DuetPkg/Include/Protocol/Sse42HvUsbPolicy.h b/DuetPkg/Include/Protocol/Sse42HvUsbPolicy.h
+new file mode 100644
+--- /dev/null
++++ b/DuetPkg/Include/Protocol/Sse42HvUsbPolicy.h
+@@ -0,0 +1,39 @@
++## @file
++#  The gate the boot manager opens when the operator asks for the native USB
++#  stack.
++#
++#  The BIOS's legacy USB emulation owns the USB host controllers before DXE
++#  starts, and that ownership is what serves INT 13h.  A native EDK II host
++#  controller driver takes the ownership away (EHCI USBLEGSUP.OS_Owned, UHCI
++#  USB_LEGKEY), which stops the emulation: the two cannot coexist.  The native
++#  drivers are therefore in the firmware volume but their [Depex] names this
++#  protocol, so DXE Core leaves them undispatched and the BIOS keeps serving
++#  INT 13h for as long as the menu has not asked for them.
++#
++#  The boot manager installs this protocol and calls the DXE Services
++#  Dispatch() service only after the operator explicitly selects the native
++#  attempt; that is the point of no return for the current boot, and a reboot
++#  restores the emulation because POST re-establishes it.
++#
++#  Copyright (c) 2026 Eduardo Jose Tagle. All rights reserved.<BR>
++#  This program and the accompanying materials are licensed and made available
++#  under the terms and conditions of the BSD License which accompanies this
++#  distribution.
++#
++##
++
++#ifndef __SSE42HV_USB_POLICY_PROTOCOL_H__
++#define __SSE42HV_USB_POLICY_PROTOCOL_H__
++
++#include <Uefi.h>
++
++///
++/// Installed by the boot manager immediately before gDS->Dispatch() to let the
++/// native UHCI/EHCI drivers dispatch.  The protocol has no interface: its
++/// presence is the whole contract.
++///
++#define SSE42HV_USB_NATIVE_POLICY_PROTOCOL_GUID \
++  { 0x5E42A7C1, 0x1B3D, 0x4E8F, { 0x9A, 0x26, 0x7C, 0xD1, 0x44, 0x0B, 0x83, 0x52 } }
++
++extern EFI_GUID gSse42HvUsbNativePolicyProtocolGuid;
++
+diff --git a/MdeModulePkg/Bus/Pci/EhciDxe/Ehci.c b/MdeModulePkg/Bus/Pci/EhciDxe/Ehci.c
+--- a/MdeModulePkg/Bus/Pci/EhciDxe/Ehci.c
++++ b/MdeModulePkg/Bus/Pci/EhciDxe/Ehci.c
+@@ -1915,7 +1915,17 @@
+   // Default is not required.
+   //
+   if (FeaturePcdGet (PcdTurnOffUsbLegacySupport)) {
+-    EhcClearLegacySupport (Ehc);
++    Status = EhcClearLegacySupport (Ehc);
++    if (EFI_ERROR (Status)) {
++      //
++      // The BIOS still owns the controller.  Do NOT reset it and do NOT
++      // set CONFIGFLAG: that breaks the BIOS's legacy USB emulation (and
++      // therefore INT 13h) without giving this driver a working
++      // controller.  Leave it to the BIOS and fail the binding.
++      //
++      DEBUG ((EFI_D_ERROR, "EhcDriverBindingStart: BIOS still owns the controller (%r) - not taking it\n", Status));
++      goto UNINSTALL_USBHC;
++    }
+   }
+ 
+   if (Ehc->DebugPortNum != 0) {
+diff --git a/MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf b/MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
+--- a/MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
++++ b/MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
+@@ -60,6 +60,7 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
++  DuetPkg/DuetPkg.dec
+ 
+ [FeaturePcd]
+   gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport  ## CONSUMES
+@@ -88,3 +89,12 @@
+ 
+ [UserExtensions.TianoCore."ExtraFiles"]
+   EhciDxeExtra.uni
++
++#
++# Gated: the boot manager installs gSse42HvUsbNativePolicyProtocolGuid
++# immediately before gDS->Dispatch() when the operator asks for the native
++# USB stack.  Until then this driver is not dispatched and the BIOS keeps
++# owning the controller, which is what serves INT 13h.
++#
++[Depex]
++  gSse42HvUsbNativePolicyProtocolGuid
+diff --git a/MdeModulePkg/Bus/Pci/EhciDxe/EhciReg.c b/MdeModulePkg/Bus/Pci/EhciDxe/EhciReg.c
+--- a/MdeModulePkg/Bus/Pci/EhciDxe/EhciReg.c
++++ b/MdeModulePkg/Bus/Pci/EhciDxe/EhciReg.c
+@@ -253,41 +253,148 @@
+   @param  Ehc          The EHCI device.
+ 
+ **/
+-VOID
++/**
++  Take ownership of the EHCI controller from the BIOS's legacy USB support.
++
++  This is the sequence Clover ships as FixOwnership() for the same ICH-family
++  controllers, and it is a superset of the stock UEFI-over-Legacy (UoL) path:
++
++    1. disable the legacy SMI sources in USBLEGCTLSTS;
++    2. if a stale OS-owned bit is set (a previous OS claimed the controller and
++       did not release it), clear it and wait for the controller to drop it;
++    3. set USBLEGSUP.OS_Owned and wait for the BIOS to clear
++       USBLEGSUP.BIOS_Owned;
++    4. if the BIOS does not release the semaphore, force BIOS_Owned clear with
++       the byte write the EHCI spec defines for a controller reset, wait again,
++       and disable the SMI sources a second time.
++
++  USBLEGSUP.BIOS_Owned is the reason the native stack and INT 13h cannot
++  coexist: once step 3 succeeds the SMM handler stops emulating the controller,
++  so the INT 13h USB path dies at that instant.
++
++  @param  Ehc          The EHCI device.
++
++  @retval EFI_SUCCESS        the OS owns the controller, or the controller has
++                             no legacy support and needs no handoff.
++  @retval EFI_ACCESS_DENIED  the BIOS still owns the semaphore.  The caller
++                             must NOT reset the controller or set CONFIGFLAG:
++                             that would break the emulation (and therefore
++                             INT 13h) without producing a working native
++                             controller.
++**/
++EFI_STATUS
+ EhcClearLegacySupport (
+   IN USB2_HC_DEV          *Ehc
+   )
+ {
++  EFI_PCI_IO_PROTOCOL       *PciIo;
+   UINT32                    ExtendCap;
+-  EFI_PCI_IO_PROTOCOL       *PciIo;
+   UINT32                    Value;
+   UINT32                    TimeOut;
+-
+-  DEBUG ((EFI_D_INFO, "EhcClearLegacySupport: called to clear legacy support\n"));
++  UINT8                     Zero;
+ 
+   PciIo     = Ehc->PciIo;
+   ExtendCap = (Ehc->HcCapParams >> 8) & 0xFF;
+ 
++  //
++  // A zero EHCI extended-capability pointer means there is no USBLEGSUP at
++  // all: nothing to hand off.
++  //
++  if (ExtendCap == 0) {
++    return EFI_SUCCESS;
++  }
++
+   PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap, 1, &Value);
++  if (Value == 0xFFFFFFFF) {
++    //
++    // No config space behind the pointer (or the controller does not decode
++    // it).  Nothing to hand off.
++    //
++    return EFI_SUCCESS;
++  }
++
++  DEBUG ((EFI_D_INFO, "EhcClearLegacySupport: USBLEGSUP@0x%02x=0x%08x\n", ExtendCap, Value));
++
++  //
++  // 1. Disable every legacy SMI source first (USBLEGCTLSTS low half is the
++  //    write-clean enable/status field), so the SMM handler cannot keep
++  //    touching the controller while ownership changes.
++  //
+   PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap + 0x4, 1, &Value);
+-
++  Value &= 0xFFFF0000;
++  PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, ExtendCap + 0x4, 1, &Value);
++  gBS->Stall (500);
++
++  //
++  // 2. A stale OS-owned bit means a previous OS wrote it and the BIOS never
++  //    saw the release.  Clear it (byte 3 is the OS-owned semaphore byte) and
++  //    wait for the controller to drop it before claiming again.
++  //
+   PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap, 1, &Value);
+-  Value |= (0x1 << 24);
++  if ((Value & BIT24) != 0) {
++    Zero = 0;
++    PciIo->Pci.Write (PciIo, EfiPciIoWidthUint8, ExtendCap + 3, 1, &Zero);
++    for (TimeOut = 0; TimeOut < 40; TimeOut++) {
++      gBS->Stall (500);
++      PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap, 1, &Value);
++      if ((Value & BIT24) == 0) {
++        break;
++      }
++    }
++  }
++
++  //
++  // 3. Claim OS ownership and wait for the BIOS to release BIOS_Owned.
++  //
++  PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap, 1, &Value);
++  Value |= BIT24;
+   PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, ExtendCap, 1, &Value);
+ 
+-  TimeOut = 40;
+-  while (TimeOut-- != 0) {
++  for (TimeOut = 0; TimeOut < 40; TimeOut++) {
+     gBS->Stall (500);
+-
+     PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap, 1, &Value);
+-
++    //
++    // OS_Owned set and BIOS_Owned clear is the completed handoff.  The BIOS
++    // clears its own bit from SMM after it sees OS_Owned.
++    //
+     if ((Value & 0x01010000) == 0x01000000) {
+       break;
+     }
+   }
+ 
+-  PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap, 1, &Value);
+-  PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap + 0x4, 1, &Value);
++  if ((Value & BIT16) != 0) {
++    //
++    // 4. The BIOS did not release the semaphore.  Force BIOS_Owned clear with
++    //    the byte write the EHCI spec documents for a controller reset and
++    //    give it another 20 ms.  This is the last resort Clover calls the
++    //    "hard reset"; after it the SMM handler has definitely stopped.
++    //
++    DEBUG ((EFI_D_WARN, "EhcClearLegacySupport: BIOS did not release (0x%08x) - forcing BIOS_Owned clear\n", Value));
++    Zero = 0;
++    PciIo->Pci.Write (PciIo, EfiPciIoWidthUint8, ExtendCap + 2, 1, &Zero);
++    for (TimeOut = 0; TimeOut < 40; TimeOut++) {
++      gBS->Stall (500);
++      PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap, 1, &Value);
++      if ((Value & BIT16) == 0) {
++        break;
++      }
++    }
++
++    //
++    // The force may have re-armed the SMI sources; disable them again.
++    //
++    PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, ExtendCap + 0x4, 1, &Value);
++    Value &= 0xFFFF0000;
++    PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, ExtendCap + 0x4, 1, &Value);
++  }
++
++  if ((Value & BIT16) != 0) {
++    DEBUG ((EFI_D_ERROR, "EhcClearLegacySupport: BIOS still owns the controller (0x%08x)\n", Value));
++    return EFI_ACCESS_DENIED;
++  }
++
++  DEBUG ((EFI_D_INFO, "EhcClearLegacySupport: OS owns the controller (0x%08x)\n", Value));
++  return EFI_SUCCESS;
+ }
+ 
+ 
+diff --git a/MdeModulePkg/Bus/Pci/EhciDxe/EhciReg.h b/MdeModulePkg/Bus/Pci/EhciDxe/EhciReg.h
+--- a/MdeModulePkg/Bus/Pci/EhciDxe/EhciReg.h
++++ b/MdeModulePkg/Bus/Pci/EhciDxe/EhciReg.h
+@@ -219,8 +219,12 @@
+ 
+   @param  Ehc      The EHCI device.
+ 
+-**/
+-VOID
++  @retval EFI_SUCCESS        the OS owns the controller.
++  @retval EFI_ACCESS_DENIED  the BIOS refused to release it; the caller
++                             must leave the controller alone.
++
++**/
++EFI_STATUS
+ EhcClearLegacySupport (
+   IN USB2_HC_DEV          *Ehc
+   );
+diff --git a/MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf b/MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
+--- a/MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
++++ b/MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
+@@ -56,6 +56,7 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
++  DuetPkg/DuetPkg.dec
+ 
+ [FeaturePcd]
+   gEfiMdeModulePkgTokenSpaceGuid.PcdTurnOffUsbLegacySupport  ## CONSUMES
+@@ -84,3 +85,12 @@
+ 
+ [UserExtensions.TianoCore."ExtraFiles"]
+   UhciDxeExtra.uni
++
++#
++# Gated: the boot manager installs gSse42HvUsbNativePolicyProtocolGuid
++# immediately before gDS->Dispatch() when the operator asks for the native
++# USB stack.  Until then this driver is not dispatched and the BIOS keeps
++# owning the controller, which is what serves INT 13h.
++#
++[Depex]
++  gSse42HvUsbNativePolicyProtocolGuid
+diff --git a/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf b/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+--- a/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
++++ b/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+@@ -48,6 +48,7 @@
+   UsbBus.h
+ 
+ [Packages]
++  DuetPkg/DuetPkg.dec
+   MdePkg/MdePkg.dec
+ 
+ 
+@@ -77,3 +78,12 @@
+ 
+ [UserExtensions.TianoCore."ExtraFiles"]
+   UsbBusDxeExtra.uni
++
++#
++# Gated: the boot manager installs gSse42HvUsbNativePolicyProtocolGuid
++# immediately before gDS->Dispatch() when the operator asks for the native
++# USB stack.  Until then this driver is not dispatched and the BIOS keeps
++# owning the controller, which is what serves INT 13h.
++#
++[Depex]
++  gSse42HvUsbNativePolicyProtocolGuid
+diff --git a/MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf b/MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+--- a/MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
++++ b/MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+@@ -52,6 +52,7 @@
+   KeyBoard.h
+ 
+ [Packages]
++  DuetPkg/DuetPkg.dec
+   MdePkg/MdePkg.dec
+   MdeModulePkg/MdeModulePkg.dec
+ 
+@@ -97,3 +98,12 @@
+ 
+ [UserExtensions.TianoCore."ExtraFiles"]
+   UsbKbDxeExtra.uni
++
++#
++# Gated: the boot manager installs gSse42HvUsbNativePolicyProtocolGuid
++# immediately before gDS->Dispatch() when the operator asks for the native
++# USB stack.  Until then this driver is not dispatched and the BIOS keeps
++# owning the controller, which is what serves INT 13h.
++#
++[Depex]
++  gSse42HvUsbNativePolicyProtocolGuid
+diff --git a/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf b/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+--- a/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
++++ b/MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+@@ -60,6 +60,7 @@
+   UsbMassDiskInfo.c
+ 
+ [Packages]
++  DuetPkg/DuetPkg.dec
+   MdePkg/MdePkg.dec
+ 
+ [LibraryClasses]
+@@ -85,3 +86,12 @@
+ 
+ [UserExtensions.TianoCore."ExtraFiles"]
+   UsbMassStorageDxeExtra.uni
++
++#
++# Gated: the boot manager installs gSse42HvUsbNativePolicyProtocolGuid
++# immediately before gDS->Dispatch() when the operator asks for the native
++# USB stack.  Until then this driver is not dispatched and the BIOS keeps
++# owning the controller, which is what serves INT 13h.
++#
++[Depex]
++  gSse42HvUsbNativePolicyProtocolGuid

@@ -253,6 +253,42 @@ issued for exactly that case, but SeaBIOS is cache-coherent in the test rig).
 Writes themselves **are** measured: the configuration save/reload, the
 MBR/VBR/ESP install and the `NVF` arm all write through this driver.
 
+### `0009-duetpkg-usb-native-on-request.patch` - native USB, on request only
+
+Patch 0008 removed the native stacks because an unpreconditioned driver binding
+took the controllers away from the BIOS and killed the INT 13h the image had
+just booted through.  Patch 0009 puts the same five drivers back **depex-gated**
+on `gSse42HvUsbNativePolicyProtocolGuid`:
+
+* `UhciDxe`, `EhciDxe`, `UsbBusDxe`, `UsbKbDxe`, `UsbMassStorageDxe` are in the
+  volume, but DXE Core leaves them undispatched at boot; the BIOS keeps the
+  controllers and serves INT 13h exactly as with 0008.
+* the boot manager installs the policy protocol and calls `gDS->Dispatch()`
+  only after the operator selects `[U]` and confirms.  That is the point where
+  the EHCI ownership handoff runs, so a reboot is the only undo and the menu
+  says so.
+* `PcdTurnOffUsbLegacySupport` is back to TRUE (the OpenDuetPkg setting), and
+  `EhcClearLegacySupport()` is the Clover `FixOwnership()` sequence (SMI
+  disable, stale-OS clear, OS claim/wait, force-clear, SMI disable again)
+  instead of the stock set-bit-and-hope path.  If the BIOS refuses to release
+  the semaphore the binding fails **before** `CONFIGFLAG` is set, so the
+  controller is left to the BIOS rather than half-taken.
+* the index/order of the drivers in the FV is the pre-0008 one: `UhciDxe`,
+  `EhciDxe`, `UsbBusDxe`, `UsbKbDxe`, `UsbMassStorageDxe`.
+
+**This patch changes the firmware volume**, so the `duet-fv` job's pinned
+`DUETEFIMAINFV.Fv` hash and the committed `hw/blobs/duet/fv` loader are stale
+until the release owner rebuilds and repins them.  The new volume measured on
+this host is `90EC6656FB90CC0976859DFFF88FF3A2E548F5D2488FA345DBE0E45A218E19AA`
+(917,504 B) with `Efildr20`
+`697DF75033DA2BA94D3ED6B4EB2808BA5715377F2501E39CBEB116C9AC6483EB`
+(483,328 B).  The patch is deliberately unconditional: gating it behind a
+build switch would leave the shipped menu's `[U]` action without drivers.
+
+The harvest, the Clover/OpenDuetPkg comparison, the 32-bit DMA facts and the
+on-request failure path are in
+[`../../docs/USB_NATIVE_HARVEST.md`](../../docs/USB_NATIVE_HARVEST.md).
+
 ## What each patch changes and why
 
 ### `0001-duetpkg-fsvariable-runtime-nv-flush.patch`
