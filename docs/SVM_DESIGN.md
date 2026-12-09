@@ -1,8 +1,12 @@
 # AMD-V (SVM): the second backend
 
 Status: **branch started, scaffold landed, and the minimal VMRUN test runs
-in Bochs on both a K8-class (no NPT) and a K10-class model. No OS has booted
-on it yet, and it has not run on real hardware.**
+in Bochs on both a K8-class (no NPT) and a K10-class model.  Phase 2 is in:
+per-CPU VMCB/HSAVE, the GPR/XMM exit trampoline, and M2 - a guest `POPCNT`
+and `CRC32` take `#UD` (`EXITCODE 0x46`), the existing
+`EmulatorEmulateStream()` produces the architectural answer, and the guest
+reads it back correctly on one and on two CPUs.  No OS has booted on it yet,
+and it has not run on real hardware.**
 Branch `feat/svm-amd-v`, based on `origin/master` `fda9ea2` (2026-12-08,
 which already carries the DUET BlockIo revert `f5eec94`).  The remote advanced
 to `7c97e52` (one unrelated `docs(bios)` commit) while this branch was being
@@ -366,23 +370,37 @@ VMCB whose VMRUN-intercept bit is clear (`cpu/svm.cc`, "VMRUN: VMRUN intercept
 bit is not set!"). The APM only uses that bit once a *guest* executes VMRUN.
 Setting it is harmless on real hardware for this guest (which never executes
 VMRUN) and makes the same test binary work in Bochs. This is a harness
-deviation, recorded in §7.
+deviation, recorded in §7; **phase 2 removed it (harness patch 0010)** and the
+M1 VMCB no longer sets the bit - see §11.
 
 ### 6.4 What will go wrong on real hardware (and why the scaffold is honest)
+
+> Phase 2 (section 11) addressed three of these; the bullets are kept as the
+> phase-1 record, with the outcome appended.
 
 * **HSAVE state.** On real hardware VMRUN writes the host state to the HSAVE
   page; if `VM_HSAVE_PA` is wrong or the page is freed, the first exit lands
   in garbage. The test allocates and programs it, and restores EFER, but it
   does not yet prove the host-state round trip beyond `EXITCODE`/`RIP`.
+  *Phase 2: the harness now writes the page and the driver checks
+  `HSAVE.RIP/.RSP/.RAX` exactly on every CPU (§11.5); what remains true is
+  that Bochs verifies the page rather than loading the host state from it
+  (§11.7).*
 * **VMCB validity.** A real K8 validates more guest state than Bochs (TR/LDTR
   attributes, segment bases, reserved CR bits). The scaffold gives valid-looking
   values, but only silicon will tell whether "valid-looking" is enough.
+  *Still open; phase 2 uses the same flat 32-bit guest state.*
 * **No instruction-length decode.** The test hard-codes `RIP += 2` for CPUID.
   The real backend must decode every intercepted instruction; that is the next
   large piece of C.
+  *Phase 2 found the scope smaller: an instruction the emulator handles brings
+  its own length, so the decoder is only needed for the non-emulated
+  intercepts (§11.1, §11.6 item 2).*
 * **No GPR/XMM swap.** Deliberate, as above.
+  *Phase 2: implemented - `SvmExitAsm.S`, §11.3.*
 * **No shadow paging.** A real guest that enables paging and runs an OS is not
   this test.
+  *Still open; it is phase 3's first milestone (§11.6).*
 
 ---
 
@@ -391,7 +409,7 @@ deviation, recorded in §7.
 ### 7.1 What the pinned Bochs actually implements
 
 The harness is a locally patched **Bochs 3.1.devel**, upstream commit
-`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the nine-patch series
+`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the ten-patch series
 in `hw/bochs/patches/`. Its `config.h` (the authoritative build
 configuration) contains:
 
@@ -437,9 +455,17 @@ bits (the K8/K10 models leave them off, which is exactly the target's shape).
 
 ### 7.3 Where Bochs deviates from the APM (measured in the source, not assumed)
 
+> **After phase 2:** item 1 is fixed by harness patch 0010, item 3 is fixed by
+> the same patch (with the deviation that the page is *verified* rather than
+> *loaded*), and item 4 turned out to be a phase-1 misreading - `VM_CR.SVMDIS`
+> **is** enforced, just in `SetEFER()` rather than in `VMRUN()`.  Items 2 and 5
+> still stand.  The list is kept as the phase-1 finding.
+
 1. **VMRUN intercept required.** `SvmEnterLoadCheckControls` rejects a VMCB
    whose VMRUN-intercept bit is clear. The APM only defines that bit for a
    guest that executes VMRUN. The scaffold sets it.
+   ***Fixed in 0010**: the check is removed; the M1 VMCB no longer sets the
+   bit and the test passes (§11.5).*
 2. **IOPM/MSRPM base always validated.** Even with no I/O or MSR intercept
    enabled, Bochs requires both base addresses to be valid and page-aligned.
    The scaffold allocates both (and zeroes them).
@@ -447,38 +473,60 @@ bits (the K8/K10 models leave them off, which is exactly the target's shape).
    `SVM_HOST_STATE`; `VM_HSAVE_PA` is recorded by WRMSR but the page is never
    written or read. The scaffold programs the MSR anyway because real
    hardware requires it. A Bochs test cannot catch a wrong HSAVE address.
+   ***Fixed in 0010**: VMRUN writes the APM host subset into the page and
+   refuses an unusable MSR; `#VMEXIT` verifies it by name.  The phase-2 driver
+   now catches a wrong HSAVE address - it checks `RIP`/`RSP`/`RAX` on every
+   CPU.  What is still not modelled is *loading* the host from the page
+   (§11.7).*
 4. **`VM_CR.SVMDIS` is not enforced.** The MSR and its bits exist, but VMRUN
    checks only `EFER.SVME`; a firmware-disabled SVM is not modelled. The
    gate's "AMD-V disabled by firmware" refusal therefore needs a harness
    patch (or real hardware) to exercise.
+   ***Corrected in phase 2**: `SetEFER()` refuses a write that sets
+   `EFER.SVME` while `VM_CR.SVMDIS=1` (the WRMSR faults), so `SVME` can never
+   be 1 on a firmware-disabled part and `VMRUN`'s `EFER.SVME` check is
+   sufficient.  No hunk was needed (§11.1).*
 5. **No SVM debugger commands** beyond the existing `BX_DEBUG`/`BX_ERROR`
    logging; the remote channel still works (it is guest-memory/VGA/keyboard
    oriented).
 
 ### 7.4 The harness patch a real SVM arm needs
 
-A `0010-svm-amd-model.patch` in the same style as the existing nine:
+A `0010-svm-amd-model.patch` in the same style as the existing nine.  **What
+landed in phase 2 is item 2 (done) and item 3 (done, as a written-and-verified
+page rather than a loaded one); item 4 needed no hunk and item 5 was confirmed
+unnecessary - see §11.1 and `hw/bochs/README.md` §0010.  The list is kept as the
+phase-1 plan so the decisions are legible:**
 
 1. **Build switch.** A dedicated `config-svm.h` (or `BX_SUPPORT_SVM 1` in a
    second configuration) and a build/CI artifact; the default config stays
    `BX_SUPPORT_SVM 0` so the existing VMX evidence is unchanged. `configure
    --enable-svm` already exists for the POSIX build.
+   *Phase 2: done by keeping `BX_SUPPORT_SVM 0` in the committed `config.h` and
+   flipping it only in the local SVM tree; every 0010 hunk is inside
+   `#if BX_SUPPORT_SVM`, so a shipped build cannot change.*
 2. **Drop the VMRUN-intercept requirement** (or apply it only when
-   `in_svm_guest`), matching the APM.
+   `in_svm_guest`), matching the APM.  *Done: the check is removed.*
 3. **Model `VM_HSAVE_PA`**: write host state to the HSAVE page on VMRUN and
    reload from it on `#VMEXIT`; at minimum, reject an unprogrammed or
-   unaligned HSAVE address like hardware does.
+   unaligned HSAVE address like hardware does.  *Done as: refuse an unusable
+   MSR, write the page on VMRUN, verify it by name on `#VMEXIT`, restore from
+   the internal copy (§11.7 states the deviation).*
 4. **Model `VM_CR.SVMDIS`**: when set, ignore `EFER.SVME` writes / `#UD` on
-   VMRUN, so the gate's refusal path is testable.
+   VMRUN, so the gate's refusal path is testable.  *No hunk needed: Bochs
+   already refuses the `EFER.SVME` write when `SVMDIS=1`, and `VMRUN` requires
+   `EFER.SVME` (§11.1).*
 5. **Add a K8 rev F model** (`athlon64_x2_windsor` or similar): family `0xF`,
    model `0x4B`, SVM, **no** NPT/NRIP/decode assist/LBR, NASID 0x40; and keep
    a K10 rev C model with NPT. The existing `turion64_tyler` remains the
-   rev G/close-enough model.
+   rev G/close-enough model.  *Confirmed close enough; not added (§11.1).*
 6. **Optional**: an `BX_SVM_LOG` diagnostic that dumps the VMCB control area
    on `VMEXIT_INVALID`, which is the SVM equivalent of the VT-x
-   "VM-entry failure" dump the project already relies on.
+   "VM-entry failure" dump the project already relies on.  *Not done; the M2
+   dispatcher names an unexpected `EXITCODE` instead, which is the same
+   diagnostic for the exits this milestone can produce.*
 
-The nine-patch precedent matters: every one of these is the same kind of
+The ten-patch precedent matters: every one of these is the same kind of
 change the project already makes to Bochs (remote debugger, S3, Merom model,
 `usbswap`, framebuffer, SPI). The series is the proven way to extend the
 harness; it is not a new risk category.
@@ -572,20 +620,31 @@ debugging is not discounted, which is why the estimate is not "two weeks".
 
 ## 9. What the next phase is, in order
 
+> **State after phase 2:** steps 1-3 are done (M1 and M2 pass in Bochs on the
+> K8 model, on one and on two CPUs); the harness patch is 0010 and it is
+> applied; the exit trampoline and per-CPU state exist.  Steps 4-9 remain, and
+> section 11.6 restates what step 4 needs in the terms phase 2 measured.
+
 1. **Boot the scaffold under the SVM-enabled Bochs** (Turion/K8 model) with an
    OVMF that embeds the `-SvmLaunch` driver. Acceptance: the COM2 line
    `SVM launch test: PASS - VMRUN #1 EXITCODE=0x72 ... VMRUN #2
    EXITCODE=0x78`. If this fails, fix the VMCB/guest state against Bochs's
    validations and record the failure modes; do not proceed to M2 on a
-   partial pass.
+   partial pass.  **Done in phase 1; re-proven in phase 2 with the VMRUN
+   intercept bit clear, which is only legal because of patch 0010.**
 2. **Patch the harness** (`0010`): drop the VMRUN-intercept requirement,
    model the HSAVE page and `VM_CR.SVMDIS`, add a K8 rev F model. Re-run M1.
+   **Done, with two documented decisions:** `VM_CR.SVMDIS` needed no hunk
+   (Bochs already enforces it where the architecture does - §11.1), and
+   `turion64_tyler` was *confirmed* close enough instead of adding a rev F
+   model (same SVM interface: revision 1, NASID 64, `EDX = 0`, no
+   NPT/NRIP/decode assists/LBR, no POPCNT/SSE4.x).
 3. **Exit trampoline + per-CPU state**: full GPR/XMM swap, relocated HSAVE
    `RIP`, one VMCB/HSAVE per CPU, host-state round-trip test. M2: a guest
    `POPCNT` (or `CRC32`) takes `#UD` (`EXITCODE 0x46`), the existing
    `EmulatorEmulate` handles it, `VMRUN` resumes, and the guest observes the
    architectural result. This is the first proof that the *product* runs on
-   the new backend.
+   the new backend.  **Done: §11.**
 4. **Shadow paging port**: VMCB CR intercepts, deferred CR3, EFER/PG illusion,
    then boot the existing CI launcher on the K8 model (no NPT). M3.
 5. **CPUID/MSR/IO overlay port + MSRPM/IOPM**: guest self-test and CPUID
@@ -626,19 +685,302 @@ Open questions to answer with the harness before hardware:
 
 ---
 
+## 11. Phase 2: the exit trampoline, per-CPU state, and M2
+
+Phase 1 proved that `VMRUN` enters a guest and that `EXITCODE` is where this
+driver reads it.  Phase 2 proves the thing the backend exists for: a guest
+instruction this CPU cannot execute reaches the product's own emulator and the
+guest continues with the architectural answer.  Three pieces were needed - a
+per-CPU context, the GPR/XMM trampoline, and a dispatcher that hands bytes to
+`EmulatorEmulateStream()` - and one harness change made the VMCB rules match
+the APM.
+
+### 11.1 What changed against the plan
+
+| plan (§9) | what landed | why it differs |
+|---|---|---|
+| harness `0010`: drop the VMRUN-intercept requirement, model the HSAVE page, enforce `VM_CR.SVMDIS`, add a K8 rev F model | **`0010` landed** with the first two; `VM_CR.SVMDIS` needed no hunk; the rev F model was **confirmed unnecessary** and not added | Bochs already enforces `SVMDIS` where silicon does: `SetEFER()` refuses to set `EFER.SVME` while `VM_CR.SVMDIS=1` (the write faults), and `VMRUN()` requires `EFER.SVME`.  `turion64_tyler` has the target's SVM interface exactly (rev 1, NASID 64, `SVMFeaturesEdx = 0`: no NPT, no NRIP, no decode assists, no LBR) and no POPCNT/SSE4.x, so a rev F model would change a CPUID model number, not a code path.  Both decisions are recorded in `hw/bochs/README.md` §0010. |
+| per-CPU VMCB/HSAVE "published through the host-sync mechanism, 44 fields on the VT-x side" | **8 published fields per CPU**: `VmcbPhysical`, `HsavedPhysical`, `IopmPhysical`, `MsrpmPhysical`, `CodePhysical`, `DataPhysical`, `Active`, `CpuIndex` | The VT-x block carries 44 fields because VMX host state is *written by software* into the VMCS: segment descriptors, CRs, `HOST_RSP/RIP`, `IA32_EFER`, `EPTP`.  SVM's host state is written **by the CPU** into the HSAVE page, so the software block shrinks to what no in-copy code can derive: the six *absolute physical* addresses of the pages the CPU must be pointed at.  Everything else in the per-CPU context (the `gGuest[]` GPR/XMM file, the trace counters) is image-relative and therefore already present in both image copies at the same offset - publishing a pointer to it would be a bug, not a safeguard. |
+| "~300-400 lines of assembly" for the trampoline | **259 lines** including the documented prologue and the offset tables | The shape is the VT-x one with the VMCB replacing the VMCS; the careful parts are the three registers SVM *does* save and the fact that `RAX` at `#VMEXIT` is the **host's** `RAX` (the VMCB physical address), not the guest's. |
+| the instruction-length decoder is "the largest new C surface" | **not needed for M2 at all** - the emulator's own decode advances RIP (`Insn.Length`) | The decoder is only needed for the intercepts the *emulator does not handle* (CPUID, MSR, I/O, CR, HLT-after-handling...).  M1 still hard-codes `RIP += 2` for CPUID; the generic decoder remains phase-3 work, but it is smaller than §2.2 assumed because every emulated instruction brings its own length. |
+| `Emulator.c`'s 23 `VmxRead` sites need a state adapter before the emulator can run on SVM | **none of them were needed for M2**, and `Emulator.c` is unmodified | Register-form POPCNT/CRC32 never reach the paging-state adapter: `EmulatorCheckXmmGuards` returns early for non-XMM instructions, and a register operand reads `gGuestCurrent`.  The moment an instruction takes a *memory* operand (or the dispatcher has to decode a non-emulated intercept), the adapter is required - that is phase 3's first item (§11.6). |
+
+### 11.2 The per-CPU context
+
+`hw/svm/Svm.h` defines `SVM_VCPU` and `gSvmVcpu[SVM_MAX_VCPU]`; `Svm.c`
+allocates **one 12-page, below-4-GiB, `EfiRuntimeServicesData` block per CPU**:
+
+| page | contents |
+|---|---|
+| 0 | the 4 KiB VMCB (control area + save area) |
+| 1 | the 4 KiB HSAVE page (`VM_HSAVE_PA`) |
+| 2-4 | IOPM (12 KiB + 3 bits; Bochs validates `base + 0x2000`, real hardware wants it page-aligned) |
+| 5-6 | MSRPM (8 KiB, 2 bits per MSR) |
+| 7 | guest code |
+| 8 | guest data (the results the guest itself stores) |
+| 9 | guest stack |
+| 10-11 | spare (alignment/headroom) |
+
+Runtime-typed on purpose: a later phase's `ExitBootServices` launch must find
+the same physical addresses, and a guest's `#VMEXIT` must not return into a page
+the OS has recycled.  The M2 test does **not** free them.
+
+The block is published with `VmxHostSyncScalar(&gSvmVcpu[Cpu].Published, ...)`
+exactly like a VT-x context field.  At driver entry the relocated image copy
+does not exist yet (`VmxHostPrepare` runs on the first `VmxInitialize`), so the
+call is a no-op there and `SvmPublishVcpu()` exists as the explicit phase-3
+re-publish point after `VmxHostPrepare`; the function is idempotent and cheap.
+
+### 11.3 The trampoline (`hw/svm/SvmExitAsm.S`)
+
+```
+  AsmSvmRunLoop(VmcbPhysical, VmcbVirtual, GuestState, CpuIndex):
+      push rbx,rbp,rsi,rdi,r12..r15          ; the host's callee-saved set: at
+      sub  rsp, 0x40                         ; #VMEXIT they hold GUEST values
+      frame = { VmcbPhysical, VmcbVirtual, GuestState, CpuIndex, guest R11 }
+      gSvmVmrunRsp[CpuIndex] = rsp           ; the RSP the HSAVE page must hold
+
+  .Lenter:                                   ; resume path
+      load XMM0..15 and the 14 GPRs from GuestState
+      rax = VmcbPhysical ; vmrun
+  AsmSvmVmrunReturnPc:                        ; <-- #VMEXIT lands here
+      spill the 14 GPRs, then XMM0..15, into GuestState
+      GuestState->{Rax,Rsp,Rip,Rflags} = VMCB save area 0x5F8/0x5D8/0x578/0x570
+      SvmExitDispatch(VmcbVirtual, GuestState, CpuIndex)   ; EFIAPI
+      if 0 -> .Lenter (restore from GuestState, VMRUN again)
+      else -> pop the host's callee-saved set, return
+```
+
+Four details are the whole risk of this file, so they are stated rather than
+implied:
+
+* **`RAX` at `#VMEXIT` is the host's `RAX`**, which is the VMCB physical
+  address `VMRUN` was given - the guest's `RAX` is in the VMCB.  VMX is the
+  other way round (the CPU never touches `RAX`), which is why this file cannot
+  be a copy of `VmxExitAsm.S`.
+* **`RSP` at `#VMEXIT` is the host's**, restored from the HSAVE page, so the
+  frame address is stable across every exit in the loop.  That is also what
+  makes `gSvmVmrunRsp[]` a *checkable* value: `VM_HSAVE_PA.RSP` must equal it.
+* **The guest's `R11` is spilled through a frame slot**, never through the
+  register that is the spill pointer.
+* **The host's callee-saved registers are saved once**, before the first
+  `VMRUN`: after an exit they contain the guest's values, so returning without
+  putting them back would hand the C caller guest registers.
+
+The dispatcher writes `RAX/RSP/RIP/RFLAGS` back into the VMCB save area after
+every exit (`SvmWriteBackGuest`), because `VMRUN` reads those from the VMCB and
+not from the registers - that is how an emulated instruction's result and its
+advanced `RIP` reach the guest.
+
+The file is ABI-neutral (it only calls `EFIAPI` functions, and asserts that
+`EFIAPI` is the Microsoft x64 convention at assembly time), so there is no
+per-ABI twin, exactly like `VmxExitAsm.S`.  `SvmAsm_ms.S`/`SvmAsm_sysv.S` keep
+their one-instruction wrappers.
+
+### 11.4 The dispatcher and the emulator hand-off
+
+`SvmExitDispatch(VmcbVirtual, GuestState, CpuIndex)` is one call per `#VMEXIT`:
+
+| `EXITCODE` | action |
+|---|---|
+| `0x78` (HLT) | write the guest state back, return 1 (stop) |
+| `0x46` (`#UD`, vector 6) | fetch the instruction bytes, call the emulator, write back, return 0 (resume) |
+| anything else | record it, write back, return 1 (stop and be named) |
+
+The `#UD` path is the one that matters:
+
+1. **Decode mode** from the guest's `CS.Attrib` (`L` bit 13 -> 64, `D` bit 14
+   -> 32, neither -> 16), then `EmulatorSetDecodeMode()`.
+2. **Fetch** up to 15 bytes from `CS.Base + RIP` with
+   `VmxHostReadGuestPhysical()`.  This milestone's guest has paging off, so
+   that linear address *is* the physical address; the fetch is the SVM
+   backend's own code, not the emulator's walker.
+3. **`EmulatorEmulateStream(bytes, 16)`** - the product's existing test hook,
+   unmodified.  It decodes, executes and advances `gGuestCurrent->OrigRip` by
+   the instruction's own length.
+4. **Fail closed** if the returned slot is not the one the trampoline spilled
+   into (`VmxGetCurrentGuestState() != GuestState`), rather than emulating
+   against another CPU's registers.
+5. `EFI_UNSUPPORTED` means the instruction is not one this product emulates: a
+   complete backend re-injects `#UD` through `EVENTINJ`.  M2 does not implement
+   event injection, so it **stops and says so** rather than resuming a guest
+   that would `#UD` forever.
+
+### 11.5 M2: the guest, the numbers, and what they prove
+
+The guest is deliberately tiny and branch-free after the two probes:
+
+```
+  mov  ecx, 0x12345678          ; B9 ...
+  popcnt eax, ecx               ; F3 0F B8 C1   -> not in a K8: #UD
+  mov  [Data+0], eax            ; A3 ...
+  mov  eax, 0x9ABCDEF0          ; the CRC32 seed
+  mov  edx, 0x11223344          ; the CRC32 data
+  crc32 eax, edx                ; F2 0F 38 F1 C2 -> also absent: #UD
+  mov  [Data+4], eax
+  mov  ecx, [Data+0]            ; the guest re-reads its own results
+  cmp  ecx, 13                  ; and compares them with the architectural
+  sete al                       ; answers, without a branch
+  movzx eax, al
+  mov  ecx, [Data+4]
+  cmp  ecx, 0x92A950E4
+  sete dl
+  movzx edx, dl
+  and  eax, edx
+  mov  [Data+8], eax            ; 1 = both correct
+  hlt
+```
+
+The expected values are **independent of the emulator**: the bit count of
+`0x12345678` is 13, and CRC32C (Castagnoli, reflected polynomial `0x82F63B78`)
+over the four little-endian bytes of `0x11223344` starting from the seed
+`0x9ABCDEF0` is `0x92A950E4` (two independent reference implementations agree;
+the driver carries both constants and the KAT battery already pins the
+emulator's CRC32 family).  The VMCB intercepts **only** HLT and exception
+vector 6 - no CPUID, no MSR, no I/O, and **no VMRUN intercept bit**, which is
+legal only because harness patch `0010` removed Bochs's non-architectural
+requirement for it.
+
+Measured on `turion64_tyler` (K8 rev G, NPT=0, NRIP=0, decode-assist=0), from
+`docs/logs/svm-k8-m2-com2.txt`, `cpu: count=2`:
+
+```
+[Sse42Hv] SVM launch test: PASS - VMRUN #1 EXITCODE=0x72 ... #2 EXITCODE=0x78 (HLT); 2 exits total
+[Sse42Hv] SVM M2: CPU0 (PASS) vmcb=0x3F950000 hsave=0x3F951000 exits=3 (ud=2 hlt=1 other=0) emulated=2
+          UD1=0x46@0x3F957005 UD2=0x46@0x3F957018 popcnt=13 crc32=0x92A950E4 verdict=1
+          hsave(rip=0x3EC688E7 rsp=0x3FE7F4A8 rax=0x3F950000 -> 1/1/1)
+[Sse42Hv] SVM M2: CPU1 (PASS) vmcb=0x3F944000 hsave=0x3F945000 exits=3 (ud=2 hlt=1 other=0) emulated=2
+          UD1=0x46@0x3F94B005 UD2=0x46@0x3F94B018 popcnt=13 crc32=0x92A950E4 verdict=1
+          hsave(rip=0x3EC688E7 rsp=0x3F0F7D38 rax=0x3F944000 -> 1/1/1)
+[Sse42Hv] SVM M2: PASS on 2 CPU(s) - 2 #UD intercept(s) per CPU handed to EmulatorEmulateStream, guest read POPCNT=13 and CRC32=0x92A950E4 as architecturally correct, HSAVE RIP/RSP/RAX match on every CPU
+```
+
+Read line by line, that is the milestone:
+
+| observation | what it proves |
+|---|---|
+| `exits=3 (ud=2 hlt=1 other=0)` per CPU | the guest ran; the two instructions a K8 lacks produced `#UD`, the HLT produced the terminal exit, and nothing else exited |
+| `UD1=0x46@0x3F957005`, `UD2=0x46@0x3F957018` | the **`EXITCODE` is `0x46`** (0x40 + vector 6) and the saved `RIP` is the *faulting* instruction's address, i.e. no NRIP is needed to hand the bytes to a decoder |
+| `emulated=2` | two instructions completed in `EmulatorEmulateStream()` and the guest resumed after each |
+| `popcnt=13`, `crc32=0x92A950E4` | the values the **guest** read back out of its own memory |
+| `verdict=1` | the guest's own compare of both results against the architectural answers passed |
+| `hsave(rip=0x3EC688E7 rsp=0x3FE7F4A8 rax=0x3F950000 -> 1/1/1)` | `VM_HSAVE_PA.RIP` equals the instruction after the trampoline's `vmrun` (`AsmSvmVmrunReturnPc`), `.RSP` equals the host RSP the trampoline recorded, and `.RAX` equals the VMCB physical address - three exact, independent checks that the page the **CPU** wrote is the page the **driver** programmed |
+| `vmcb=0x3F950000 hsave=0x3F951000` vs `vmcb=0x3F944000 hsave=0x3F945000` | two CPUs, **distinct** VMCB and HSAVE pages; the different `rsp` values (`0x3FE7F4A8` vs `0x3F0F7D38`) show two real host stacks, so this is not the BSP run twice |
+| `SVM launch test: PASS ... #1 EXITCODE=0x72 ... #2 EXITCODE=0x78` with the VMRUN intercept bit **clear** | the harness now accepts an APM-clean VMCB: patch `0010`'s core hunk is exercised by the same run |
+
+The single-CPU run of the same firmware
+(`tmp/svm-rig-p10/m2-k8-1cpu`) reports the same numbers with one `M2: CPU0`
+line, so the per-CPU machinery is not required to make M2 pass - it is
+independently proven.
+
+**What was reused unmodified.**  `Emulator.c`, `Emulator.h`, `EmulatorKAT.*`,
+`X86.*`, `GuestMemory.c` and the KAT tables are untouched by this phase.  The
+SVM backend calls exactly two public functions of the product -
+`EmulatorSetDecodeMode()` and `EmulatorEmulateStream()` - plus
+`VmxGetCurrentGuestState()` to check which CPU's register file it is looking
+at.  Nothing in the emulator asks which backend called it.
+
+**What this does *not* prove.**  It is emulation, not silicon; the guest is
+register-form only (a memory operand would need the paging adapter of §11.6);
+`x87`/`MXCSR` are not preserved across an exit (VT-x has
+`XsaveGuestFpuSave/Restore` for that; SVM needs its own snapshot, and this
+guest never touches the FPU); a `#UD` the product does not emulate is not
+re-injected (`EVENTINJ` is phase 3); and the emulator's page walker is never
+reached, so the second page-table implementation of the mapping table is still
+unproven on SVM.
+
+### 11.6 What phase 3 (shadow paging / M3) now needs
+
+In the order the next agent should take them, with the reason each is now
+visible:
+
+1. **A backend-neutral guest-memory adapter for the emulator.**  This is the
+   one change the *product* will need.  `EmulatorGetPagingState()` falls back
+   to the live `CR0/CR3/CR4/EFER` when this CPU is not in VMX operation, and in
+   SVM root the live CRs are the **host's**; the guest's are in the VMCB.  For
+   M2 that fallback is never reached (register operands).  For a memory
+   operand it would translate with the wrong `CR3`.  The clean shape is a
+   `GUEST_PAGING_STATE` supplied by the *backend* (VMX reads the VMCS, SVM
+   reads the VMCB save area, the KAT supplies a synthetic one) - the emulator
+   stays backend-agnostic because it consumes a value structure, not a
+   backend.
+2. **The generic instruction-length decoder for non-emulated intercepts.**
+   M1 hard-codes `RIP += 2` for CPUID; MSR (`0F 30/32`), I/O (`EC/EE`,
+   `E4..E7`, string forms), `INVD`, `WBINVD`, `PAUSE`, `MONITOR/MWAIT`,
+   `RDTSC(P)` and `IRET` all need real lengths once they are intercepted.
+   Every *emulated* instruction already brings its own length, which is why
+   this is smaller than §2.2 estimated.
+3. **Shadow paging on the VMCB CR intercepts.**  The existing
+   `ShadowPaging`/`ShadowCr3` state machine moves behind
+   `InterceptCrRead`/`InterceptCrWrite` + `EXITCODE 0x10/0x13/0x14`, and the
+   EFER/PG illusion behind the `#GP`/`#UD` exception intercepts.  K8 rev F has
+   no NPT, so this is the isolation boundary and the M3 gate, not an option.
+   The per-CPU VMCB of §11.2 is what it needs; nothing in this phase has to be
+   undone.
+4. **`EVENTINJ`/`EXITINTINFO`** so an unemulated `#UD` (and every fault the
+   emulator raises) is re-injected instead of stopping the run, and so the
+   interrupt state machine of `VmxExit.c` has an SVM twin.
+5. **`VMLOAD`/`VMSAVE`** for the FS/GS/KernelGS subset (the M2 guest does not
+   use them; a real guest does), plus `STGI`/`CLGI` around the root windows
+   that must not take a physical interrupt.
+6. **The relocation story for the trampoline.**  `AsmSvmRunLoop` runs from the
+   image, so an `ExitBootServices` launch must either run from the relocated
+   copy (published scalars, §11.2) or be copied into the arena.  M2 runs before
+   EBS and does not settle this; the publication point (`SvmPublishVcpu`) is
+   in place for whichever answer phase 3 chooses.
+7. **A KAT canary for the register file.**  The trampoline is proven here by
+   exact `HSAVE` fields and by the guest's own results, not by a
+   both-directions register canary.  Adding one (seed all 14 GPRs and 16 XMM
+   with a pattern, run one emulated instruction, compare) is cheap and belongs
+   in the phase-3 KAT, because a leaked register is silent.
+
+### 11.7 Bochs-versus-silicon, as measured in this phase
+
+* **Fixed by patch 0010:** the VMRUN-intercept requirement (Bochs demanded a
+  bit the APM does not), and the HSAVE page (Bochs never wrote it).
+* **Remaining, and it matters:** Bochs's `#VMEXIT` restores the host from its
+  **internal copy** and only *verifies* the page (§0010).  Real silicon loads
+  the host from the page.  That makes a clobbered HSAVE page a `BX_ERROR` here
+  and a wild jump on a board, and it means the driver's HSAVE discipline is
+  proven *observable*, not *load-bearing*.  The phase-3 shadow-paging work is
+  exactly what keeps a guest from being able to clobber that page, so the two
+  are consistent - but the divergence must not be forgotten when this backend
+  first runs on a K8.
+* **Bochs is stricter in one direction:** it validates the IOPM/MSRPM base
+  addresses even with no I/O or MSR intercept enabled (real hardware only
+  requires them page-aligned when the intercepts are enabled).  The driver
+  allocates both, so this costs nothing, but a smaller VMM would notice.
+* **Bochs accepts what silicon might not:** the flat 32-bit guest state (TR
+  attribute, segment limits, `CR0`/`CR4` reserved bits) is validated more
+  strictly by a real K8.  M2's VMCB is the same shape as M1's, so the M1
+  hardware caveat still stands: the first silicon run is the real gate.
+
+---
+
 ## Appendix A: evidence collected in this round
+
+Phase 1 (the scaffold) rows first, then the phase-2 rows; every number is from
+a run of the image named beside it.
 
 | item | result |
 |---|---|
 | Branch | `feat/svm-amd-v`, based on `origin/master` `fda9ea2` |
-| Prod build | `out/svm-prod-tip/Sse42HvDxe_prod.efi`, 628,192 bytes, SHA256 `FA3294CC...EC5E3B`, 0 warnings, 57.6 s, built at code tip `68987cb` (later commits on the branch are docs-only) |
-| ISA guard (prod) | 79,733 instructions, 0 disallowed, 13 reviewed guest probes; "every instruction is inside the Wolfdale baseline" |
-| SVM instructions in prod image | none (`vmrun`/`vmmcall`/`vmload`/`vmsave`/`stgi`/`clgi` absent from the disassembly) |
-| Launch build | `out/svm-launch2/` (`-SvmLaunch`), 630,560 bytes, SHA256 `A3EBF949...13DF157`, 0 warnings, 57 s; all six SVM instructions present (`vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) |
-| OVMF arm | `out/svm-rig/OVMF-ci-launcher.fd`, 4,194,304 bytes, SHA256 `C8990E63...D725E0`, CI launcher + the `-SvmLaunch` driver embedded |
-| Bochs SVM build | scratch tree `tmp/svm-bochs`, `BX_SUPPORT_SVM 1`, `bochs.exe` built (MSVC v143, Release x64) |
-| VMRUN observed | **yes, twice**: K8 (`turion64_tyler`, NPT=0) and K10 (`phenom_8650_toliman`, NPT=1) models, `EXITCODE 0x72` then `0x78`, guest `RAX=0x80000001`, RIP `0x3EDF4005` then `0x3EDF4007`; see `docs/logs/svm-k8-launch-com2.txt` and §7.5 |
-| VT-x regression | **not re-run locally in this round.** The branch is additive (one vendor branch before the Intel gate; no Intel handler changed) and the prod build + ISA guard are green, but the local OVMF rebuild for the Intel arm stalled inside EDK2's `Trim` step and was abandoned rather than left half-built. The existing CI arms (`rig.yml` launcher/Linux arms) remain the authoritative gate for "VT-x still green". |
+| Prod build (phase 1) | `out/svm-prod-tip/Sse42HvDxe_prod.efi`, 628,192 bytes, SHA256 `FA3294CC...EC5E3B`, 0 warnings, built at code tip `68987cb` |
+| OVMF arm (phase 1) | `out/svm-rig/OVMF-ci-launcher.fd`, 4,194,304 bytes, SHA256 `C8990E63...D725E0`, CI launcher + the `-SvmLaunch` driver embedded |
+| VMRUN observed (phase 1) | **yes, twice**: K8 (`turion64_tyler`, NPT=0) and K10 (`phenom_8650_toliman`, NPT=1) models, `EXITCODE 0x72` then `0x78`, guest `RAX=0x80000001`, RIP `0x3EDF4005` then `0x3EDF4007`; see `docs/logs/svm-k8-launch-com2.txt` and §7.5 |
+| Harness patch 0010 | `hw/bochs/patches/0010-svm-harness-fidelity.patch`, 16,751 bytes, SHA256 `F4CAC4A4...4B879696`; applies to a clean `8012eb41a` after 0001-0009 with `git -c core.autocrlf=false apply -p1`, producing **33 files changed, 3080 insertions(+), 11 deletions(-)** (30 modified + 3 added); the patched tree compiles (MSVC v143, Release x64) |
+| Bochs SVM build (phase 2) | `tmp/svm-bochs`, `BX_SUPPORT_SVM 1`, `bochs.exe` 2,673,664 bytes, rebuilt with 0010 applied - the binary every M1/M2 run below used |
+| Launch build (phase 2) | `out/svm-p2/Sse42HvDxe_prod.efi`, 636,864 bytes, SHA256 `464DC710...FED6B1`, 0 warnings, 62.0 s (`-SvmLaunch`) |
+| OVMF arm (phase 2) | `out/svm-p2-rig/OVMF-ci-launcher.fd`, 4,194,304 bytes, SHA256 `85007518DE57F7328331BCE435338752CC1B01E6DCF0201036328BD1AEB4F51A` |
+| **M1 re-proven with the VMRUN-intercept bit clear** | `SVM launch test: PASS - VMRUN #1 EXITCODE=0x72 ... #2 EXITCODE=0x78`; the VMCB no longer sets `SVM_INTERCEPT_VMRUN`, so this line is only reachable with patch 0010 applied |
+| **M2, one CPU** | `SVM M2: CPU0 (PASS) vmcb=0x3F952000 hsave=0x3F953000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F959005 UD2=0x46@0x3F959018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(... -> 1/1/1)` |
+| **M2, two CPUs** | `docs/logs/svm-k8-m2-com2.txt`: CPU0 `vmcb=0x3F950000 hsave=0x3F951000`, CPU1 `vmcb=0x3F944000 hsave=0x3F945000`, each `exits=3 (ud=2 hlt=1 other=0) emulated=2`, both `popcnt=13 crc32=0x92A950E4 verdict=1`, each HSAVE `rip/rsp/rax` matching `1/1/1`; `SVM M2: PASS on 2 CPU(s)` |
+| Guest-visible results | `POPCNT(0x12345678) = 13`, `CRC32C(seed 0x9ABCDEF0, 0x11223344) = 0x92A950E4`, both read back by the **guest** from its own memory and both compared **in the guest** (`verdict=1`) |
+| Emulator reuse | `Emulator.c` / `Emulator.h` / `EmulatorKAT.*` / `X86.*` / `GuestMemory.c` **unmodified** in this phase; the SVM backend calls `EmulatorSetDecodeMode()` and `EmulatorEmulateStream()` only |
+| Prod build (phase 2, shipping profile) | `out/svm-p2-prod/Sse42HvDxe_prod.efi`, 628,192 bytes, SHA256 `7D13082B...A3E9C6B`, 0 warnings, 62.1 s (no `-SvmLaunch`): **the same size as phase 1's prod image**, i.e. the phase-2 code is compiled out of a shipped build |
+| ISA guard (prod, phase 2) | 79,733 instructions, 0 disallowed, 13 reviewed guest probes; "every instruction is inside the Wolfdale baseline" (unchanged from phase 1) |
+| SVM instructions in the phase-2 prod image | **0** in 80,103 disassembled lines (`vmrun`/`vmload`/`vmsave`/`vmmcall`/`stgi`/`clgi`); the launch build contains exactly 7 (the six wrappers plus the trampoline's `vmrun`), so the check is a real positive/negative pair |
+| VT-x regression | **not re-run locally in phase 2 either.** The phase-2 diff touches `hw/svm/*`, `Sse42HvDxe.inf` (+1 `.S`), the AMD branch of `DxeMain.c`, `docs/` and `hw/bochs/patches/` - no Intel handler, no VMX assembly, no shared emulator file. The prod build and the ISA guard are green; the CI arms (`rig.yml`) remain the authoritative "VT-x still green" gate. |
 
 ## Appendix B: references
 
@@ -649,7 +991,7 @@ Open questions to answer with the harness before hardware:
   cross-check: <https://raw.githubusercontent.com/qemu/qemu/master/target/i386/svm.h>.
 * KVM unit test for nested SVM `EFER.SVME` on VMRUN:
   <https://kernel.googlesource.com/pub/scm/virt/kvm/kvm-unit-tests/+/refs/heads/svm%5e%21>.
-* `hw/bochs/README.md` for the pinned Bochs baseline and the nine-patch
+* `hw/bochs/README.md` for the pinned Bochs baseline and the ten-patch
   series.
 * `docs/ISA_BASELINE.md` for the root-code ISA contract (AMD targets are
   covered in the new AMD section).

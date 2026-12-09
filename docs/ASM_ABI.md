@@ -16,6 +16,8 @@ carried by a file name and a hand-maintained macro list - was still present.
 | `VmxAsm_sysv.S` | same | System V AMD64 for the same routines | the exact complement of the list above, duplicated in the twin | yes - `VmxAsm_ms.S` |
 | `VmxExitAsm.S` | same | Microsoft x64 **only** - but it only calls EFIAPI functions, and EDK II defines `EFIAPI` as `__attribute__((ms_abi))` for GCC and clang, so the convention does not depend on the compiler default | no ABI guard needed; the header comment said so | not applicable (no default-ABI callee) |
 | `harness/BootProtocolAsm.S` | `harness/SelfTest.inf` (out-of-tree test loader; `SelfTest` is **not** in the shipped DSC) | Microsoft x64, because `AsmJumpKernel64` is declared `EFIAPI` | none - it hardcoded `%ecx/%edx/%r8d` with no statement of *why* those registers are correct | not applicable |
+| `hw/svm/SvmExitAsm.S` | `Sse42HvDxe.inf` (main driver, X64), staged from `hw/svm/` like `Svm.c`; assembled only when `SSE42HV_SVM_LAUNCH` is 1 | Microsoft x64 **only** - the SVM exit trampoline calls `SvmExitDispatch()` (EFIAPI), so the same argument as `VmxExitAsm.S` applies | new file (phase 2): it includes `VmxAsmAbi.h` and `#error`s unless `SSE42HV_ASM_EFIAPI_IS_MS`, so an unknown toolchain fails at assembly time | not applicable (no default-ABI callee) |
+| `hw/svm/SvmAsm_ms.S`, `hw/svm/SvmAsm_sysv.S` | same | the one-instruction SVM wrappers (`VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI`), the same MS/SysV twin pair as the VMX intrinsics | the same `SSE42HV_ASM_ABI` guard as their VMX twins | yes - each is the other's twin |
 | `tools/bootprobe.asm`, `tools/lba_probe.asm` | not built by EDK II | 16/32-bit bare-metal probe payloads (NASM) | not a C ABI; out of scope | not applicable |
 
 The exposure is therefore the two VMX twins, plus a documentation hazard in
@@ -101,9 +103,11 @@ used, and fails when:
   ELF/PIE link rejects or relocates as a text relocation - use a RIP-relative
   `leaq ASM_PFX(name)(%rip)` instead;
 * a C function called from a `.S` file does not have the ABI the assembly
-  assumes: every `call ASM_PFX(Name)` in `VmxExitAsm.S` must resolve to an
-  EFIAPI declaration/definition, while `VmxLaunchGuestForCpu` (called from the
-  ABI twins) must deliberately not be EFIAPI.
+  assumes: every `call ASM_PFX(Name)` in `VmxExitAsm.S` or
+  `hw/svm/SvmExitAsm.S` must resolve to an EFIAPI declaration/definition,
+  while `VmxLaunchGuestForCpu` (called from the ABI twins) must deliberately
+  not be EFIAPI.  The SVM trampoline was added to this table in phase 2, which
+  is also what catches `SvmExitDispatch` losing its `EFIAPI`.
 
 It is a heuristic, not a proof: scratch-register use is legal and ignored,
 and a wrong register in a function outside the table would not be caught.

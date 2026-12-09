@@ -629,6 +629,11 @@ ShouldRunHereAmd (
   {
     SVM_LAUNCH_RESULT  Launch;
 
+    //
+    // M1, kept as the regression arm: a CPUID intercept and a HLT intercept
+    // with the APM-clean VMCB (no VMRUN intercept bit - harness patch 0010 made
+    // that legal, and this VMCB proves it).
+    //
     Status = SvmRunMinimalLaunchTest (&Launch);
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR,
@@ -663,20 +668,109 @@ ShouldRunHereAmd (
             Launch.GuestRaxAtFirstExit,
             Launch.SecondExitCode, Launch.SecondExitRip,
             Launch.ExitCount));
-    Sse42HvRefuseEx (
-      Sse42HvRefusalStageSvmLaunch,
-      "SVM launch test",
-      EFI_UNSUPPORTED,
-      Launch.FirstExitCode,
-      Launch.SecondExitCode,
-      Launch.GuestRaxAtFirstExit,
-      Launch.ExitCount,
-      0, 0, 0,
-      "AMD-V works: VMRUN produced EXITCODE 0x%Lx (CPUID) then 0x%Lx (HLT), "
-      "but this build has no installable AMD-V backend",
-      Launch.FirstExitCode, Launch.SecondExitCode
-      );
-    return FALSE;
+
+    //
+    // M2: the product path.  Register-form POPCNT and CRC32 do not exist on a
+    // K8, so the guest takes #UD twice (EXITCODE 0x46); the bytes go to the
+    // unmodified EmulatorEmulateStream(), its result is written back into the
+    // VMCB save area, and VMRUN resumes the guest - which then reads the
+    // architectural answer out of its own registers and memory.  Run once per
+    // logical CPU, each with its own VMCB and HSAVE page.
+    //
+    {
+      SVM_M2_RESULT  *M2;
+      UINTN          CpuCount;
+      UINTN          Cpu;
+      UINTN          Cpus;
+      EFI_STATUS     M2Status;
+
+      M2 = AllocateZeroPool (SVM_MAX_VCPU * sizeof (SVM_M2_RESULT));
+      if (M2 == NULL) {
+        Sse42HvRefuse (
+          Sse42HvRefusalStageSvmLaunch,
+          "SVM M2 test",
+          EFI_OUT_OF_RESOURCES,
+          "the M2 evidence record could not be allocated"
+          );
+        return FALSE;
+      }
+
+      M2Status = SvmRunEmulationTestAllCpus (M2, &CpuCount);
+      Cpus     = 0;
+      for (Cpu = 0; Cpu < SVM_MAX_VCPU; Cpu++) {
+        if (!M2[Cpu].Attempted) {
+          continue;
+        }
+        Cpus++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] SVM M2: CPU%u (%a) vmcb=0x%Lx hsave=0x%Lx "
+                "exits=%u (ud=%u hlt=%u other=%u) emulated=%u "
+                "UD1=0x%Lx@0x%Lx UD2=0x%Lx@0x%Lx popcnt=%u crc32=0x%x "
+                "verdict=%u hsave(rip=0x%Lx rsp=0x%Lx rax=0x%Lx -> %u/%u/%u)\n",
+                Cpu, EFI_ERROR (M2[Cpu].Status) ? "FAIL" : "PASS",
+                M2[Cpu].VmcbPhysical, M2[Cpu].HsavedPhysical,
+                M2[Cpu].Exits, M2[Cpu].UdExits, M2[Cpu].HltExits,
+                M2[Cpu].OtherExits, M2[Cpu].Emulated,
+                M2[Cpu].FirstUdExitCode, M2[Cpu].FirstUdRip,
+                M2[Cpu].SecondUdExitCode, M2[Cpu].SecondUdRip,
+                (UINT32)M2[Cpu].GuestPopcnt, (UINT32)M2[Cpu].GuestCrc32,
+                (UINT32)M2[Cpu].GuestVerdict,
+                M2[Cpu].HsavedRip, M2[Cpu].HsavedRsp, M2[Cpu].HsavedRax,
+                M2[Cpu].HsavedRipMatches ? 1 : 0,
+                M2[Cpu].HsavedRspMatches ? 1 : 0,
+                M2[Cpu].HsavedRaxMatches ? 1 : 0));
+      }
+
+      if (EFI_ERROR (M2Status) || (Cpus == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM M2: FAILED (%r) cpus=%lu - see the per-CPU "
+                "lines above\n", M2Status, (UINT64)Cpus));
+        Sse42HvRefuseEx (
+          Sse42HvRefusalStageSvmLaunch,
+          "SVM M2 test",
+          EFI_ERROR (M2Status) ? M2Status : EFI_DEVICE_ERROR,
+          (Cpus != 0) ? M2[0].Exits : 0,
+          (Cpus != 0) ? M2[0].UdExits : 0,
+          (Cpus != 0) ? M2[0].GuestPopcnt : 0,
+          (Cpus != 0) ? M2[0].GuestCrc32 : 0,
+          (UINT32)Cpus, (UINT32)Cpus, 1,
+          "the M2 POPCNT/CRC32 arm failed on %lu CPU(s); the per-CPU lines "
+          "name the exit counts, the guest-visible results and which HSAVE "
+          "field did not match",
+          (UINT64)Cpus
+          );
+        FreePool (M2);
+        return FALSE;
+      }
+
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] SVM M2: PASS on %lu CPU(s) - %u #UD intercept(s) "
+              "per CPU handed to EmulatorEmulateStream, guest read POPCNT=%u "
+              "and CRC32=0x%x as architecturally correct, HSAVE RIP/RSP/RAX "
+              "match on every CPU\n",
+              (UINT64)Cpus, M2[0].UdExits, (UINT32)M2[0].GuestPopcnt,
+              (UINT32)M2[0].GuestCrc32));
+
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageSvmLaunch,
+        "SVM M2 test",
+        EFI_UNSUPPORTED,
+        M2[0].Exits,
+        M2[0].UdExits,
+        M2[0].GuestPopcnt,
+        M2[0].GuestCrc32,
+        (UINT32)Cpus, (UINT32)Cpus, 0,
+        "AMD-V works: M2 emulated POPCNT and CRC32 on %lu CPU(s) - the guest "
+        "read POPCNT=%u and CRC32=0x%x (both architecturally correct) after %u "
+        "#UD intercept(s) and %u exits per CPU - but this build has no "
+        "installable AMD-V backend",
+        (UINT64)Cpus, (UINT32)M2[0].GuestPopcnt,
+        (UINT32)M2[0].GuestCrc32, M2[0].UdExits, M2[0].Exits
+        );
+
+      FreePool (M2);
+      return FALSE;
+    }
   }
 #else
   Sse42HvRefuseEx (

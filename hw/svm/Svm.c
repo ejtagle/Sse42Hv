@@ -26,9 +26,17 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/DebugLib.h>
+#include <Protocol/MpService.h>
 
 #include "Svm.h"
 #include "CpuGate.h"
+//
+// The emulator's public API: the phase-2 dispatcher hands it the intercepted
+// bytes and the spilled guest state, and the emulator does not know (and must
+// not know) that an SVM backend called it.  Emulator.h also carries the
+// GUEST_CPU_STATE layout and the decode-mode constants.
+//
+#include "Emulator.h"
 
 //
 // Physical-address translation for a page this driver just allocated.  The
@@ -440,12 +448,15 @@ SvmRunMinimalLaunchTest (
 
   //
   // Intercepts: CPUID and HLT are the two observations the test reports.
-  // VMRUN is set too: on Bochs 3.1 VMRUN refuses to enter a VMCB whose VMRUN
-  // intercept is clear (a harness deviation from the APM, where the bit only
-  // matters once a guest executes VMRUN).  On real hardware the bit is
-  // harmless because this guest never executes VMRUN.
   //
-  Vmcb->Control.Intercept = SVM_INTERCEPT_CPUID | SVM_INTERCEPT_HLT | SVM_INTERCEPT_VMRUN;
+  // VMRUN is deliberately NOT intercepted.  Upstream Bochs used to reject a
+  // VMCB whose VMRUN-intercept bit was clear - a requirement the APM does not
+  // have (the bit only matters once a *guest* executes VMRUN).  Harness patch
+  // 0010 removes it, so this VMCB is now APM-clean and the test proves the
+  // harness matches the architecture: if the old check were still in place,
+  // this launch would fail with EXITCODE 0xFFFFFFFF (VMEXIT_INVALID).
+  //
+  Vmcb->Control.Intercept = SVM_INTERCEPT_CPUID | SVM_INTERCEPT_HLT;
   Vmcb->Control.IopmBasePa  = IopmPa;
   Vmcb->Control.MsrpmBasePa = MsrpmPa;
   Vmcb->Control.GuestAsid   = 1;         // 0 is the host ASID and is illegal
@@ -561,6 +572,748 @@ SvmRunMinimalLaunchTest (
     Result->Status = EFI_DEVICE_ERROR;
   }
   return Result->Status;
+}
+
+// ===========================================================================
+// Phase 2: per-CPU VMCB/HSAVE, the exit trampoline, and M2.
+// ===========================================================================
+
+//
+// The per-CPU context and the trampoline's recorded host RSP.  Both are
+// image-relative arrays: a future launch from the relocated image copy finds
+// them at the same offset, which is why only the *physical addresses* inside
+// SVM_VCPU_PUBLISHED are published with VmxHostSyncScalar.
+//
+SVM_VCPU  gSvmVcpu[SVM_MAX_VCPU];
+UINT64    gSvmVmrunRsp[SVM_MAX_VCPU];
+
+//
+// What the exit dispatcher records for the CPU it is running on; the test
+// function merges this into the SVM_M2_RESULT it returns.
+//
+STATIC SVM_M2_RESULT  mSvmM2[SVM_MAX_VCPU];
+
+//
+// Results of the two-CPU proof, one slot per logical CPU, filled by the BSP run
+// and by each AP's procedure.
+//
+STATIC SVM_M2_RESULT  mSvmAllResults[SVM_MAX_VCPU];
+
+//
+// externs into the VMX-side host services.  Declared here, as VmxHostVaToPa
+// above is, so this backend can be read without the VMX type graph.
+//
+extern UINT64
+VmxHostVaToPa (
+  IN VOID  *Va
+  );
+
+extern EFI_STATUS
+EFIAPI
+VmxHostReadGuestPhysical (
+  IN VOID    *Context,
+  IN UINT64  PhysicalAddress,
+  OUT VOID   *Buffer,
+  IN UINTN   Length
+  );
+
+extern VOID
+VmxHostSyncScalar (
+  IN VOID   *Variable,
+  IN UINTN  Size
+  );
+
+extern UINTN
+VmxInitApicIdMap (
+  IN EFI_MP_SERVICES_PROTOCOL  *MpServices
+  );
+
+extern UINTN
+VmxGetCurrentCpuIndex (
+  VOID
+  );
+
+STATIC_ASSERT (SVM_MAX_VCPU == SSE42HV_MAX_VCPU_EMITOR,
+  "SVM_MAX_VCPU must match the emulator's per-CPU array (Emulator.h)");
+
+/**
+  Mirror this CPU's absolute physical addresses into the relocated image copy.
+  A no-op while the copy does not exist yet, which is the normal case at driver
+  entry: phase 3's ExitBootServices launch path must call it again after
+  VmxHostPrepare.
+**/
+VOID
+SvmPublishVcpu (
+  IN UINTN  CpuIndex
+  )
+{
+  if (CpuIndex >= SVM_MAX_VCPU) {
+    return;
+  }
+  VmxHostSyncScalar (&gSvmVcpu[CpuIndex].Published, sizeof (SVM_VCPU_PUBLISHED));
+}
+
+/**
+  Little-endian 32-bit store into the guest payload being built.
+**/
+STATIC
+VOID
+SvmPut32 (
+  IN OUT UINT8   *Code,
+  IN OUT UINTN   *Offset,
+  IN     UINT32  Value
+  )
+{
+  Code[(*Offset)++] = (UINT8)(Value & 0xFF);
+  Code[(*Offset)++] = (UINT8)((Value >> 8) & 0xFF);
+  Code[(*Offset)++] = (UINT8)((Value >> 16) & 0xFF);
+  Code[(*Offset)++] = (UINT8)((Value >> 24) & 0xFF);
+}
+
+/**
+  Build the M2 guest: register-form POPCNT and CRC32 (the two instructions a K8
+  does not have), each followed by a native store of the result into the
+  guest's own data page, then a branch-free self-check and HLT.
+
+  Register forms are deliberate: the emulator's memory-operand path resolves
+  the guest's paging state through the VMX adapter, and the SVM backend does not
+  have that adapter yet (phase 3).  A register-form instruction exercises the
+  decoder, the operand fetch, the computation and the result write-back without
+  needing it - and proves the part of the product this milestone is about.
+**/
+STATIC
+VOID
+SvmM2BuildGuest (
+  IN SVM_VCPU  *Vcpu
+  )
+{
+  UINT8   *Code;
+  UINTN   i;
+  UINT32  DataPa;
+
+  Code   = Vcpu->Code;
+  DataPa = (UINT32)Vcpu->Published.DataPhysical;
+  ZeroMem (Vcpu->Data, EFI_PAGE_SIZE);
+  ZeroMem (Code, EFI_PAGE_SIZE);
+  i = 0;
+
+  //
+  // mov ecx, SVM_M2_POPCNT_SOURCE
+  // popcnt eax, ecx                     F3 0F B8 C1   -> #UD on this CPU
+  // mov [Data + RESULT0], eax           A3 disp32
+  //
+  Code[i++] = 0xB9;
+  SvmPut32 (Code, &i, (UINT32)SVM_M2_POPCNT_SOURCE);
+  Code[i++] = 0xF3;
+  Code[i++] = 0x0F;
+  Code[i++] = 0xB8;
+  Code[i++] = 0xC1;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M2_DATA_RESULT0);
+
+  //
+  // mov eax, SVM_M2_CRC32_SEED
+  // mov edx, SVM_M2_CRC32_DATA
+  // crc32 eax, edx                      F2 0F 38 F1 C2 -> #UD on this CPU
+  // mov [Data + RESULT1], eax           A3 disp32
+  //
+  Code[i++] = 0xB8;
+  SvmPut32 (Code, &i, (UINT32)SVM_M2_CRC32_SEED);
+  Code[i++] = 0xBA;
+  SvmPut32 (Code, &i, (UINT32)SVM_M2_CRC32_DATA);
+  Code[i++] = 0xF2;
+  Code[i++] = 0x0F;
+  Code[i++] = 0x38;
+  Code[i++] = 0xF1;
+  Code[i++] = 0xC2;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M2_DATA_RESULT1);
+
+  //
+  // The guest checks its own results against the architectural values and
+  // stores a 1 verdict, without a branch (so a wrong result is a value, never a
+  // wild jump):
+  //
+  //   mov ecx, [Data + RESULT0]
+  //   cmp ecx, SVM_M2_POPCNT_EXPECTED
+  //   sete al
+  //   movzx eax, al
+  //   mov ecx, [Data + RESULT1]
+  //   cmp ecx, SVM_M2_CRC32_EXPECTED
+  //   sete dl
+  //   movzx edx, dl
+  //   and eax, edx
+  //   mov [Data + VERDICT], eax
+  //   hlt
+  //
+  Code[i++] = 0x8B;
+  Code[i++] = 0x0D;
+  SvmPut32 (Code, &i, DataPa + SVM_M2_DATA_RESULT0);
+  Code[i++] = 0x81;
+  Code[i++] = 0xF9;
+  SvmPut32 (Code, &i, (UINT32)SVM_M2_POPCNT_EXPECTED);
+  Code[i++] = 0x0F;
+  Code[i++] = 0x94;
+  Code[i++] = 0xC0;
+  Code[i++] = 0x0F;
+  Code[i++] = 0xB6;
+  Code[i++] = 0xC0;
+  Code[i++] = 0x8B;
+  Code[i++] = 0x0D;
+  SvmPut32 (Code, &i, DataPa + SVM_M2_DATA_RESULT1);
+  Code[i++] = 0x81;
+  Code[i++] = 0xF9;
+  SvmPut32 (Code, &i, (UINT32)SVM_M2_CRC32_EXPECTED);
+  Code[i++] = 0x0F;
+  Code[i++] = 0x94;
+  Code[i++] = 0xC2;
+  Code[i++] = 0x0F;
+  Code[i++] = 0xB6;
+  Code[i++] = 0xD2;
+  Code[i++] = 0x21;
+  Code[i++] = 0xD0;
+  Code[i++] = 0xA3;
+  SvmPut32 (Code, &i, DataPa + SVM_M2_DATA_VERDICT);
+
+  Code[i++] = 0xF4;                     // hlt (intercepted: ends the run)
+
+  STATIC_ASSERT (sizeof (SVM_VCPU_PUBLISHED) == 0x38,
+    "SVM_VCPU_PUBLISHED is published as one scalar block; keep it packed and sized");
+}
+
+/**
+  Fill one CPU's VMCB for the M2 guest: flat 32-bit protected mode, paging off,
+  interrupts off, only HLT and the #UD exception vector intercepted.
+
+  The VMRUN intercept bit is deliberately left CLEAR: harness patch 0010 removed
+  Bochs's non-architectural requirement for it, so this VMCB is now exactly what
+  the APM allows (the bit only matters once a *guest* executes VMRUN).
+**/
+STATIC
+VOID
+SvmM2FillVmcb (
+  IN SVM_VCPU  *Vcpu
+  )
+{
+  SVM_VMCB  *Vmcb;
+
+  Vmcb = Vcpu->Vmcb;
+  ZeroMem (Vmcb, SVM_VMCB_SIZE);
+
+  Vmcb->Control.Intercept           = SVM_INTERCEPT_HLT;
+  Vmcb->Control.InterceptExceptions = BIT6;      // vector 6 = #UD
+  Vmcb->Control.IopmBasePa          = Vcpu->Published.IopmPhysical;
+  Vmcb->Control.MsrpmBasePa         = Vcpu->Published.MsrpmPhysical;
+  Vmcb->Control.GuestAsid           = Vcpu->Published.CpuIndex + 1;  // 0 = host
+  Vmcb->Control.TlbControl          = 0;
+  Vmcb->Control.ExitCode            = SVM_EXIT_INVALID;
+
+  SvmFillFlatSegment (&Vmcb->Save.Es, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Cs, 0x08, SVM_SEG_ATTR_CODE32);
+  SvmFillFlatSegment (&Vmcb->Save.Ss, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Ds, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Fs, 0x10, SVM_SEG_ATTR_DATA32);
+  SvmFillFlatSegment (&Vmcb->Save.Gs, 0x10, SVM_SEG_ATTR_DATA32);
+
+  Vmcb->Save.Tr.Attrib = 0x008Bu;                // busy 32-bit TSS
+  Vmcb->Save.Tr.Limit  = 0x0067u;
+  Vmcb->Save.Cpl       = 0;
+  Vmcb->Save.Cr0       = 0x00000011u;            // PE=1, ET=1, PG=0
+  Vmcb->Save.Cr3       = 0;
+  Vmcb->Save.Cr4       = 0;
+  Vmcb->Save.Efer      = SVM_EFER_SVME;          // required in a guest VMCB
+  Vmcb->Save.Rflags    = 0x00000002u;            // IF=0
+  Vmcb->Save.Rip       = Vcpu->Published.CodePhysical;
+  Vmcb->Save.Rsp       = (Vcpu->Published.CodePhysical +
+                          (SVM_VCPU_STACK_PAGE - SVM_VCPU_CODE_PAGE) * EFI_PAGE_SIZE +
+                          EFI_PAGE_SIZE);
+  Vmcb->Save.Rax       = 0;
+  Vmcb->Save.Dr6       = 0xFFFF0FF0u;
+  Vmcb->Save.Dr7       = 0x00000400u;
+}
+
+/**
+  Give this CPU its own VMCB, HSAVE, IOPM and MSRPM pages plus the guest
+  payload, and publish the physical addresses.  Idempotent: a second call on the
+  same CPU reuses the block.
+
+  Runtime-typed pages on purpose: they survive ExitBootServices, which is what a
+  later phase's deferred launch needs, and the address a guest's #VMEXIT returns
+  to must not be recycled underneath it.
+**/
+STATIC
+EFI_STATUS
+SvmVcpuPrepare (
+  IN UINTN  CpuIndex
+  )
+{
+  SVM_VCPU              *Vcpu;
+  EFI_PHYSICAL_ADDRESS  MaxAddress;
+  EFI_STATUS            Status;
+  UINTN                 Pages;
+  UINT64                BlockPa;
+
+  if (CpuIndex >= SVM_MAX_VCPU) {
+    return EFI_UNSUPPORTED;
+  }
+
+  Vcpu = &gSvmVcpu[CpuIndex];
+  if (Vcpu->Block != NULL) {
+    return EFI_SUCCESS;
+  }
+
+  Pages      = SVM_VCPU_BLOCK_PAGES;
+  MaxAddress = 0x00000000FFFFFFFFULL;
+  Status = gBS->AllocatePages (
+                  AllocateMaxAddress,
+                  EfiRuntimeServicesData,
+                  Pages,
+                  &MaxAddress
+                  );
+  if (EFI_ERROR (Status) ||
+      (MaxAddress + (UINT64)Pages * EFI_PAGE_SIZE) > 0x100000000ULL) {
+    if (!EFI_ERROR (Status)) {
+      gBS->FreePages (MaxAddress, Pages);
+    }
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%lu cannot allocate %u pages below 4 GiB: %r\n",
+            (UINT64)CpuIndex, (UINT32)Pages, Status));
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Vcpu->Block = (VOID *)(UINTN)MaxAddress;
+  ZeroMem (Vcpu->Block, (UINTN)Pages * EFI_PAGE_SIZE);
+
+  Vcpu->Vmcb   = (SVM_VMCB *)((UINT8 *)Vcpu->Block + SVM_VCPU_VMCB_PAGE  * EFI_PAGE_SIZE);
+  Vcpu->Hsaved = (UINT8 *)Vcpu->Block + SVM_VCPU_HSAVE_PAGE * EFI_PAGE_SIZE;
+  Vcpu->Code   = (UINT8 *)Vcpu->Block + SVM_VCPU_CODE_PAGE  * EFI_PAGE_SIZE;
+  Vcpu->Data   = (UINT8 *)Vcpu->Block + SVM_VCPU_DATA_PAGE  * EFI_PAGE_SIZE;
+
+  BlockPa = VmxHostVaToPa (Vcpu->Block);
+  Vcpu->Published.VmcbPhysical   = BlockPa + SVM_VCPU_VMCB_PAGE  * EFI_PAGE_SIZE;
+  Vcpu->Published.HsavedPhysical = BlockPa + SVM_VCPU_HSAVE_PAGE * EFI_PAGE_SIZE;
+  Vcpu->Published.IopmPhysical   = BlockPa + SVM_VCPU_IOPM_PAGE  * EFI_PAGE_SIZE;
+  Vcpu->Published.MsrpmPhysical  = BlockPa + SVM_VCPU_MSRPM_PAGE * EFI_PAGE_SIZE;
+  Vcpu->Published.CodePhysical   = BlockPa + SVM_VCPU_CODE_PAGE  * EFI_PAGE_SIZE;
+  Vcpu->Published.DataPhysical   = BlockPa + SVM_VCPU_DATA_PAGE  * EFI_PAGE_SIZE;
+  Vcpu->Published.CpuIndex       = (UINT32)CpuIndex;
+  Vcpu->Published.Active         = 1;
+
+  if (((Vcpu->Published.VmcbPhysical | Vcpu->Published.HsavedPhysical |
+        Vcpu->Published.IopmPhysical | Vcpu->Published.MsrpmPhysical |
+        Vcpu->Published.CodePhysical | Vcpu->Published.DataPhysical) & 0xFFFu) != 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%lu context is not page aligned "
+            "(vmcb=0x%Lx hsave=0x%Lx code=0x%Lx)\n",
+            (UINT64)CpuIndex, Vcpu->Published.VmcbPhysical,
+            Vcpu->Published.HsavedPhysical, Vcpu->Published.CodePhysical));
+    return EFI_DEVICE_ERROR;
+  }
+
+  //
+  // Publish the absolute physical addresses.  Before VmxHostPrepare has built
+  // the relocated image copy this is a no-op; phase 3 calls SvmPublishVcpu()
+  // again after it, and the copy then holds the same six addresses.
+  //
+  SvmPublishVcpu (CpuIndex);
+  return EFI_SUCCESS;
+}
+
+/**
+  Write the software guest state back into the VMCB save area.  VMRUN reads
+  RAX/RSP/RIP/RFLAGS from there, not from the registers, so this is what carries
+  an emulated instruction's result (and the advanced RIP) into the guest.
+**/
+STATIC
+VOID
+SvmWriteBackGuest (
+  IN SVM_VMCB              *Vmcb,
+  IN CONST GUEST_CPU_STATE  *Guest
+  )
+{
+  Vmcb->Save.Rax    = Guest->Rax;
+  Vmcb->Save.Rsp    = Guest->OrigRsp;
+  Vmcb->Save.Rip    = Guest->OrigRip;
+  Vmcb->Save.Rflags = Guest->OrigRflags;
+}
+
+/**
+  Fetch the intercepted instruction's bytes and hand them to the product's own
+  EmulatorEmulateStream().  The emulator is not modified and does not know which
+  backend called it: the SVM side supplies the bytes and the spilled guest
+  state, exactly as the VMX side supplies them through its page walker.
+
+  Guest paging is off in this milestone, so CS.base + RIP *is* the physical
+  address (and CS.base is 0 here).  Phase 3 replaces this with the guest paging
+  state, the same way the VMX side does.
+**/
+STATIC
+EFI_STATUS
+SvmEmulateAtRip (
+  IN OUT SVM_VMCB        *Vmcb,
+  IN OUT GUEST_CPU_STATE  *Guest
+  )
+{
+  UINT8             Bytes[16];
+  UINT64            Linear;
+  UINTN             i;
+  EFI_STATUS        Status;
+  GUEST_CPU_STATE  *Current;
+
+  //
+  // Decoder mode from the guest's CS attributes: L (bit 13) = long mode,
+  // D (bit 14) = 32-bit protected mode, neither = 16-bit.
+  //
+  if ((Vmcb->Save.Cs.Attrib & 0x0200u) != 0) {
+    EmulatorSetDecodeMode (X86_DECODE_MODE_64);
+  } else if ((Vmcb->Save.Cs.Attrib & 0x0400u) != 0) {
+    EmulatorSetDecodeMode (X86_DECODE_MODE_32);
+  } else {
+    EmulatorSetDecodeMode (X86_DECODE_MODE_16);
+  }
+
+  Linear = Vmcb->Save.Cs.Base + Guest->OrigRip;
+  ZeroMem (Bytes, sizeof (Bytes));
+  for (i = 0; i < 15; i++) {
+    Status = VmxHostReadGuestPhysical (NULL, Linear + i, &Bytes[i], 1);
+    if (EFI_ERROR (Status)) {
+      //
+      // A short fetch is acceptable: the decoder zero-pads and rejects an
+      // instruction longer than the bytes we have.  A fault on the first byte
+      // is not: there is nothing to decode at all.
+      //
+      if (i == 0) {
+        return Status;
+      }
+      break;
+    }
+  }
+
+  //
+  // The emulator works on gGuestCurrent; on this CPU that must be the slot the
+  // trampoline spilled into.  A mismatch would emulate against another CPU's
+  // registers, so it is a hard failure, not a warning.
+  //
+  Current = VmxGetCurrentGuestState ();
+  if (Current != Guest) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: guest state slot mismatch at RIP=0x%Lx "
+            "(trampoline=0x%Lx emulator=0x%Lx)\n",
+            Guest->OrigRip, (UINT64)(UINTN)Guest, (UINT64)(UINTN)Current));
+    return EFI_DEVICE_ERROR;
+  }
+
+  return EmulatorEmulateStream (Bytes, sizeof (Bytes));
+}
+
+/**
+  One #VMEXIT.  Called by the trampoline with the guest's GPR/XMM file already
+  spilled.  Returns 0 to resume the guest, non-zero to stop the run.
+**/
+UINTN
+EFIAPI
+SvmExitDispatch (
+  IN UINT64  VmcbVirtual,
+  IN VOID    *GuestState,
+  IN UINTN   CpuIndex
+  )
+{
+  SVM_VMCB         *Vmcb;
+  GUEST_CPU_STATE  *Guest;
+  SVM_M2_RESULT    *Result;
+  UINT64            ExitCode;
+  EFI_STATUS        Status;
+
+  if ((VmcbVirtual == 0) || (GuestState == NULL) || (CpuIndex >= SVM_MAX_VCPU)) {
+    return 1;
+  }
+
+  Vmcb   = (SVM_VMCB *)(UINTN)VmcbVirtual;
+  Guest  = (GUEST_CPU_STATE *)GuestState;
+  Result = &mSvmM2[CpuIndex];
+  ExitCode = Vmcb->Control.ExitCode;
+  Result->Exits++;
+
+  if (ExitCode == SVM_EXIT_HLT) {
+    Result->HltExits++;
+    SvmWriteBackGuest (Vmcb, Guest);
+    return 1;
+  }
+
+  if (ExitCode == (UINT64)(SVM_EXIT_EXCEPTION_BASE + 6)) {
+    //
+    // The guest executed an instruction this CPU does not implement: #UD.  This
+    // is the product path - the bytes go to the emulator, its result is written
+    // back, and VMRUN resumes the guest at the advanced RIP.
+    //
+    Result->UdExits++;
+    if (Result->UdExits == 1) {
+      Result->FirstUdExitCode = ExitCode;
+      Result->FirstUdRip      = Guest->OrigRip;
+    } else if (Result->UdExits == 2) {
+      Result->SecondUdExitCode = ExitCode;
+      Result->SecondUdRip      = Guest->OrigRip;
+    }
+
+    Status = SvmEmulateAtRip (Vmcb, Guest);
+    if (EFI_ERROR (Status)) {
+      //
+      // EFI_UNSUPPORTED means the instruction is not one this product
+      // emulates: a complete backend reinjects the #UD (EVENTINJ).  This
+      // milestone does not implement event injection yet, so it stops and says
+      // so rather than resuming a guest that would #UD again forever.
+      //
+      Result->Status = Status;
+      SvmWriteBackGuest (Vmcb, Guest);
+      return 1;
+    }
+
+    Result->Emulated++;
+    SvmWriteBackGuest (Vmcb, Guest);
+    return 0;
+  }
+
+  Result->OtherExits++;
+  if (Result->OtherExits == 1) {
+    Result->OtherExitCode = ExitCode;
+  }
+  SvmWriteBackGuest (Vmcb, Guest);
+  return 1;
+}
+
+/**
+  Run the M2 guest on the calling CPU.
+**/
+EFI_STATUS
+SvmRunEmulationTest (
+  OUT SVM_M2_RESULT  *Result
+  )
+{
+  SVM_VCPU         *Vcpu;
+  SVM_VMCB         *Vmcb;
+  GUEST_CPU_STATE  *Guest;
+  UINTN             CpuIndex;
+  UINT64            SavedEfer;
+  EFI_STATUS        Status;
+  UINT64            HsavedRip;
+  UINT64            HsavedRsp;
+  UINT64            HsavedRax;
+
+  if (Result == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem (Result, sizeof (*Result));
+  Result->Attempted = TRUE;
+  Result->Status    = EFI_DEVICE_ERROR;
+
+  CpuIndex = VmxGetCurrentCpuIndex ();
+  Result->CpuIndex = (UINT32)CpuIndex;
+  if (CpuIndex >= SVM_MAX_VCPU) {
+    Result->Status = EFI_UNSUPPORTED;
+    return Result->Status;
+  }
+
+  Status = SvmVcpuPrepare (CpuIndex);
+  if (EFI_ERROR (Status)) {
+    Result->Status = Status;
+    return Status;
+  }
+
+  Vcpu  = &gSvmVcpu[CpuIndex];
+  Vmcb  = Vcpu->Vmcb;
+  Guest = &gGuest[CpuIndex];
+
+  ZeroMem (&mSvmM2[CpuIndex], sizeof (SVM_M2_RESULT));
+  SvmM2BuildGuest (Vcpu);
+  SvmM2FillVmcb (Vcpu);
+  ZeroMem (Guest, sizeof (*Guest));
+
+  Result->VmcbPhysical   = Vcpu->Published.VmcbPhysical;
+  Result->HsavedPhysical = Vcpu->Published.HsavedPhysical;
+
+  Status = SvmEnable (Vcpu->Published.HsavedPhysical, &SavedEfer);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%lu cannot enable SVM for M2: %r (VM_CR=0x%Lx)\n",
+            (UINT64)CpuIndex, Status, AsmReadMsr64 (SVM_MSR_VM_CR)));
+    Result->Status = Status;
+    return Status;
+  }
+
+  (VOID)AsmSvmRunLoop (Vcpu->Published.VmcbPhysical, Vmcb, Guest, CpuIndex);
+
+  SvmDisable (SavedEfer);
+
+  //
+  // What the guest itself read back from its own memory: the architectural
+  // answer, not the host's assumption about it.
+  //
+  Result->GuestPopcnt  = *(volatile UINT32 *)(Vcpu->Data + SVM_M2_DATA_RESULT0);
+  Result->GuestCrc32   = *(volatile UINT32 *)(Vcpu->Data + SVM_M2_DATA_RESULT1);
+  Result->GuestVerdict = *(volatile UINT32 *)(Vcpu->Data + SVM_M2_DATA_VERDICT);
+
+  //
+  // What the CPU wrote into the HSAVE page at the VMRUN.  Three fields are
+  // exact and comparable:
+  //   RIP  -> the instruction after the trampoline's `vmrun`
+  //   RSP  -> the host RSP the trampoline recorded at that same moment
+  //   RAX  -> the VMCB physical address VMRUN was given
+  // A driver that programmed the wrong page, or a CPU that did not write it,
+  // fails these; nothing else in this milestone checks the host round trip.
+  //
+  HsavedRip = *(volatile UINT64 *)(Vcpu->Hsaved + SVM_VMCB_SAVE_RIP);
+  HsavedRsp = *(volatile UINT64 *)(Vcpu->Hsaved + SVM_VMCB_SAVE_RSP);
+  HsavedRax = *(volatile UINT64 *)(Vcpu->Hsaved + SVM_VMCB_SAVE_RAX);
+  Result->HsavedRip = HsavedRip;
+  Result->HsavedRsp = HsavedRsp;
+  Result->HsavedRax = HsavedRax;
+  Result->HsavedRipMatches = (BOOLEAN)(HsavedRip == (UINT64)(UINTN)AsmSvmVmrunReturnPc);
+  Result->HsavedRspMatches = (BOOLEAN)(HsavedRsp == gSvmVmrunRsp[CpuIndex]);
+  Result->HsavedRaxMatches = (BOOLEAN)(HsavedRax == Vcpu->Published.VmcbPhysical);
+
+  //
+  // The dispatcher's record of the run.
+  //
+  Result->Exits      = mSvmM2[CpuIndex].Exits;
+  Result->UdExits    = mSvmM2[CpuIndex].UdExits;
+  Result->HltExits   = mSvmM2[CpuIndex].HltExits;
+  Result->OtherExits = mSvmM2[CpuIndex].OtherExits;
+  Result->Emulated   = mSvmM2[CpuIndex].Emulated;
+  Result->FirstUdExitCode  = mSvmM2[CpuIndex].FirstUdExitCode;
+  Result->FirstUdRip       = mSvmM2[CpuIndex].FirstUdRip;
+  Result->SecondUdExitCode = mSvmM2[CpuIndex].SecondUdExitCode;
+  Result->SecondUdRip      = mSvmM2[CpuIndex].SecondUdRip;
+  Result->OtherExitCode    = mSvmM2[CpuIndex].OtherExitCode;
+  Result->Status           = mSvmM2[CpuIndex].Status;
+
+  if ((Result->UdExits == 2) && (Result->HltExits == 1) &&
+      (Result->OtherExits == 0) && (Result->Emulated == 2) &&
+      (Result->GuestPopcnt == SVM_M2_POPCNT_EXPECTED) &&
+      (Result->GuestCrc32 == SVM_M2_CRC32_EXPECTED) &&
+      (Result->GuestVerdict == 1) &&
+      Result->HsavedRipMatches && Result->HsavedRspMatches &&
+      Result->HsavedRaxMatches) {
+    Result->Status = EFI_SUCCESS;
+  } else if (!EFI_ERROR (Result->Status)) {
+    Result->Status = EFI_DEVICE_ERROR;
+  }
+
+  return Result->Status;
+}
+
+/**
+  AP procedure for the two-CPU proof: run M2 on this AP with its own VMCB and
+  HSAVE page.
+**/
+STATIC
+VOID
+EFIAPI
+SvmM2ApEntry (
+  IN OUT VOID  *Buffer
+  )
+{
+  SVM_M2_RESULT  Result;
+  UINTN          CpuIndex;
+
+  (VOID)Buffer;
+  (VOID)SvmRunEmulationTest (&Result);
+  CpuIndex = Result.CpuIndex;
+  if (CpuIndex < SVM_MAX_VCPU) {
+    CopyMem (&mSvmAllResults[CpuIndex], &Result, sizeof (Result));
+  }
+}
+
+/**
+  Run M2 on this CPU and, when EFI_MP_SERVICES is available, on every AP - each
+  with its own VMCB and HSAVE page.  Returns a per-CPU record array.
+**/
+EFI_STATUS
+SvmRunEmulationTestAllCpus (
+  OUT SVM_M2_RESULT  *Results,
+  OUT UINTN          *CpuCount
+  )
+{
+  EFI_MP_SERVICES_PROTOCOL  *MpServices;
+  EFI_STATUS                Status;
+  EFI_STATUS                FirstStatus;
+  UINTN                     NumCpus;
+  UINTN                     Cpu;
+  UINTN                     Here;
+  SVM_M2_RESULT             Result;
+  EFI_PROCESSOR_INFORMATION  Info;
+
+  if ((Results == NULL) || (CpuCount == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  ZeroMem (mSvmAllResults, sizeof (mSvmAllResults));
+  *CpuCount = 0;
+
+  //
+  // The per-CPU lookups (VmxGetCurrentCpuIndex, and through it the emulator's
+  // gGuestCurrent) need the APIC-ID -> index table.  On the AMD path this is
+  // the first thing that needs it, so build it here; the driver entry path
+  // builds it again later (the function is idempotent).
+  //
+  Status = gBS->LocateProtocol (
+                  &gEfiMpServiceProtocolGuid,
+                  NULL,
+                  (VOID **)&MpServices
+                  );
+  if (EFI_ERROR (Status)) {
+    MpServices = NULL;
+    DEBUG ((DEBUG_WARN,
+            "[Sse42Hv] SVM: MP services not available (%r); the two-CPU proof "
+            "is limited to this CPU\n", Status));
+  }
+  NumCpus = VmxInitApicIdMap (MpServices);
+  Here    = VmxGetCurrentCpuIndex ();
+  if (Here >= SVM_MAX_VCPU) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: the current CPU has no APIC-ID map entry\n"));
+    return EFI_DEVICE_ERROR;
+  }
+
+  FirstStatus = EFI_SUCCESS;
+
+  Status = SvmRunEmulationTest (&Result);
+  if (EFI_ERROR (Status)) {
+    FirstStatus = Status;
+  }
+  CopyMem (&mSvmAllResults[Result.CpuIndex], &Result, sizeof (Result));
+  *CpuCount = 1;
+
+  if ((MpServices != NULL) && (NumCpus > 1)) {
+    for (Cpu = 0; Cpu < NumCpus; Cpu++) {
+      if (Cpu == Here) {
+        continue;
+      }
+      if (EFI_ERROR (MpServices->GetProcessorInfo (MpServices, Cpu, &Info))) {
+        continue;
+      }
+      Status = MpServices->StartupThisAP (
+                             MpServices,
+                             SvmM2ApEntry,
+                             Cpu,
+                             NULL,             // wait until the AP is done
+                             5000000,          // 5 s, in microseconds
+                             NULL,
+                             NULL
+                             );
+      if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM: CPU%lu could not run M2: %r\n",
+                (UINT64)Cpu, Status));
+        if (!EFI_ERROR (FirstStatus)) {
+          FirstStatus = Status;
+        }
+        continue;
+      }
+      (*CpuCount)++;
+    }
+  }
+
+  CopyMem (Results, mSvmAllResults, sizeof (mSvmAllResults));
+  return FirstStatus;
 }
 
 #endif // SSE42HV_SVM_LAUNCH

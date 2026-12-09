@@ -82,6 +82,7 @@
   Svm.h
   SvmAsm_ms.S
   SvmAsm_sysv.S
+  SvmExitAsm.S
   SvmBuildFlags.h
 
 [Sources.IA32]

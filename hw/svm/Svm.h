@@ -604,6 +604,206 @@ typedef struct {
   UINT64        GuestRaxAtFirstExit;
 } SVM_LAUNCH_RESULT;
 
+//
+// ---------------------------------------------------------------------------
+// Phase 2: the per-CPU context, the exit trampoline, and M2 (the first
+// emulated instruction on the AMD backend).
+// ---------------------------------------------------------------------------
+//
+// One below-4-GiB block per logical CPU, laid out in pages.  Below 4 GiB
+// matters twice: the M2 guest runs 32-bit protected mode with CS.base = 0, so
+// its RIP *is* a physical address, and the IOPM/MSRPM base fields are subject
+// to the 36-bit physical-address limit this CPU generation supports.
+//
+#define SVM_MAX_VCPU             64
+#define SVM_VCPU_BLOCK_PAGES     12
+#define SVM_VCPU_VMCB_PAGE       0
+#define SVM_VCPU_HSAVE_PAGE      1
+#define SVM_VCPU_IOPM_PAGE       2   ///< 3 pages (12 KiB + 3 bits)
+#define SVM_VCPU_MSRPM_PAGE      5   ///< 2 pages (8 KiB, 2 bits per MSR)
+#define SVM_VCPU_CODE_PAGE       7
+#define SVM_VCPU_DATA_PAGE       8
+#define SVM_VCPU_STACK_PAGE      9
+
+//
+// M2 guest: the values and the encoding.
+//
+//   mov ecx, 0x12345678          ; the POPCNT source
+//   popcnt eax, ecx              ; F3 0F B8 C1 - not in a K8's CPUID -> #UD
+//   mov [Data+0], eax            ; the guest's own record of the result
+//   mov eax, 0x9ABCDEF0          ; the CRC32 seed
+//   mov edx, 0x11223344          ; the CRC32 data
+//   crc32 eax, edx               ; F2 0F 38 F1 C2 - also absent -> #UD
+//   mov [Data+4], eax
+//   ... compare both results in the guest itself, no branches ...
+//   mov [Data+8], verdict        ; 1 = both architecturally correct
+//   hlt                          ; intercepted, ends the run
+//
+// The expected values are independent of the emulator: the bit count of
+// 0x12345678 is 13, and CRC32C (Castagnoli, reflected 0x82F63B78) over the
+// four little-endian bytes of 0x11223344 starting from the seed 0x9ABCDEF0 is
+// 0x92A950E4 (computed with a reference implementation; see
+// docs/SVM_DESIGN.md section 11).
+//
+#define SVM_M2_POPCNT_SOURCE     0x12345678u
+#define SVM_M2_POPCNT_EXPECTED   13u
+#define SVM_M2_CRC32_SEED        0x9ABCDEF0u
+#define SVM_M2_CRC32_DATA        0x11223344u
+#define SVM_M2_CRC32_EXPECTED    0x92A950E4u
+
+#define SVM_M2_DATA_RESULT0      0   ///< POPCNT result, guest-visible
+#define SVM_M2_DATA_RESULT1      4   ///< CRC32 result, guest-visible
+#define SVM_M2_DATA_VERDICT      8   ///< 1 = both correct, 0 = the guest disagreed
+#define SVM_M2_DATA_SCRATCH      12
+
+//
+// What the trampoline publishes into the relocated image copy.  Everything the
+// exit path needs that is *not* an image-relative address: the VMCB and HSAVE
+// pages live in the runtime arena, so only their physical addresses are
+// absolute.  The software GPR/XMM file (gGuest[]) and this array are ordinary
+// image data and are therefore present in both copies at the same offset - a
+// scalar published here must never be re-derived from a pointer.
+//
+typedef struct {
+  UINT64  VmcbPhysical;
+  UINT64  HsavedPhysical;
+  UINT64  IopmPhysical;
+  UINT64  MsrpmPhysical;
+  UINT64  CodePhysical;
+  UINT64  DataPhysical;
+  UINT32  Active;
+  UINT32  CpuIndex;
+} SVM_VCPU_PUBLISHED;
+
+typedef struct {
+  SVM_VCPU_PUBLISHED  Published;   ///< mirrored by SvmPublishVcpu()
+  VOID                *Block;
+  SVM_VMCB            *Vmcb;       ///< VA of Published.VmcbPhysical
+  UINT8               *Hsaved;     ///< VA of Published.HsavedPhysical
+  UINT8               *Code;
+  UINT8               *Data;
+  UINT64              HsavedRipExpected;
+} SVM_VCPU;
+
+//
+// M2 evidence, one record per CPU that ran the guest.
+//
+typedef struct {
+  BOOLEAN     Attempted;
+  EFI_STATUS  Status;
+  UINT32      CpuIndex;
+  UINT64      VmcbPhysical;
+  UINT64      HsavedPhysical;
+  UINT32      Exits;             ///< VMRUN entries that produced a #VMEXIT
+  UINT32      UdExits;           ///< EXITCODE 0x46 (#UD)
+  UINT32      HltExits;          ///< EXITCODE 0x78 (HLT)
+  UINT32      OtherExits;        ///< anything else (a failure to name)
+  UINT32      Emulated;          ///< instructions EmulatorEmulateStream completed
+  UINT64      FirstUdExitCode;
+  UINT64      FirstUdRip;
+  UINT64      SecondUdExitCode;
+  UINT64      SecondUdRip;
+  UINT64      OtherExitCode;
+  UINT64      GuestPopcnt;       ///< as the guest read it, from its own memory
+  UINT64      GuestCrc32;
+  UINT64      GuestVerdict;      ///< 1 = the guest's own compare passed
+  UINT64      HsavedRip;         ///< the page's RIP field (host, after VMRUN)
+  UINT64      HsavedRsp;
+  UINT64      HsavedRax;
+  BOOLEAN     HsavedRipMatches;  ///< HsavedRip == the trampoline's return label
+  BOOLEAN     HsavedRspMatches;  ///< HsavedRsp == the host RSP at VMRUN
+  BOOLEAN     HsavedRaxMatches;  ///< HsavedRax == the VMCB physical address
+} SVM_M2_RESULT;
+
+extern SVM_VCPU  gSvmVcpu[SVM_MAX_VCPU];
+
+/**
+  Publish this CPU's absolute physical addresses into the relocated image copy.
+  A no-op before VmxHostPrepare has built the copy (which is the normal case for
+  the bring-up test at driver entry); phase 3's ExitBootServices launch path
+  must call this again after VmxHostPrepare.
+**/
+VOID
+SvmPublishVcpu (
+  IN UINTN  CpuIndex
+  );
+
+#if SSE42HV_SVM_LAUNCH
+/**
+  M2: run the POPCNT/CRC32 guest on this CPU, take its #UD exits, hand the
+  instruction bytes to the existing EmulatorEmulateStream(), write the result
+  back into the guest's saved state and VMRUN again.
+
+  @param[out] Result  Filled on return (Attempted is set even on failure).
+**/
+EFI_STATUS
+SvmRunEmulationTest (
+  OUT SVM_M2_RESULT  *Result
+  );
+
+/**
+  The two-CPU proof: run M2 on this CPU, then (when EFI_MP_SERVICES is
+  available) on every AP, each with its own VMCB and HSAVE page, and report
+  the per-CPU records.
+
+  @param[out] Results   Array of SVM_MAX_VCPU records, filled per CPU.
+  @param[out] CpuCount  Number of CPUs that produced a record.
+**/
+EFI_STATUS
+SvmRunEmulationTestAllCpus (
+  OUT SVM_M2_RESULT  *Results,
+  OUT UINTN          *CpuCount
+  );
+
+/**
+  The trampoline.  Spills the guest GPR/XMM file, calls SvmExitDispatch(), and
+  VMRUNs again until the dispatcher says stop.  Returns the dispatcher's last
+  value (0 = the guest halted cleanly, non-zero = stop/failure).
+
+  @param[in] VmcbPhysical  The value VMRUN takes in RAX.
+  @param[in] VmcbVirtual   Host VA of the same page (1:1 mapped).
+  @param[in] GuestState    This CPU's GUEST_CPU_STATE slot (&gGuest[CpuIndex]).
+  @param[in] CpuIndex      Logical CPU index (also selects gSvmVmrunRsp[]).
+**/
+UINTN
+AsmSvmRunLoop (
+  IN UINT64  VmcbPhysical,
+  IN VOID    *VmcbVirtual,
+  IN VOID    *GuestState,
+  IN UINTN    CpuIndex
+  );
+
+/**
+  The C half of the exit path: one call per #VMEXIT with the guest's spilled
+  state already in GuestState.  EFIAPI: the trampoline hardcodes the Microsoft
+  x64 convention, like VmxExitAsm.S.
+
+  @retval 0  resume the guest (state written back into the VMCB)
+  @retval 1  stop: the guest halted, or the exit could not be handled
+**/
+UINTN
+EFIAPI
+SvmExitDispatch (
+  IN UINT64  VmcbVirtual,
+  IN VOID    *GuestState,
+  IN UINTN   CpuIndex
+  );
+
+/**
+  The host RSP at the VMRUN instruction, per CPU, recorded by the trampoline.
+  It is one of the three fields the M2 evidence compares against the HSAVE
+  page the CPU wrote.
+**/
+extern UINT64  gSvmVmrunRsp[SVM_MAX_VCPU];
+
+/**
+  The instruction after the trampoline's `vmrun`.  VM_HSAVE_PA.RIP must equal
+  it: that is the CPU-vs-driver proof that the host save page is the one the
+  CPU actually used.
+**/
+extern UINT8  AsmSvmVmrunReturnPc[];
+#endif // SSE42HV_SVM_LAUNCH
+
 /**
   Probe the host CPU for AMD-V.  Never writes architectural state and never
   dereferences a physical address: CPUID and two RDMSRs only.  Safe to call
