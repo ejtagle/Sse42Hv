@@ -371,10 +371,9 @@ jobs:
           set -euo pipefail
           for s in "ICH7 SPI: flash backing store" \
                    "ICH7 SPI: RCBA = 0x%08x" \
-                   "AMD SB SPI: flash backing store" \
                    "AMD SB SPI: BAR = 0x%08x" \
-                   "MCP SPI: flash backing store" \
                    "MCP SPI: SMBus BAR = 0x%08x" \
+                   "flash backing store is the %u-byte %s file" \
                    "REJECTED - this model is read-only" \
                    "BX_ICH7_SPI_FLASH" \
                    "BX_AMD_SPI_FLASH" \
