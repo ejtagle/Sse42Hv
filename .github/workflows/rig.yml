@@ -1798,7 +1798,7 @@ jobs:
             -EdkRoot (Resolve-Path edk2).Path `
             -RepoRoot (Resolve-Path .).Path `
             -OutDir "out/bootmenu-diag-autotest" `
-            -Defines "SSE42HV_BOOTMENU_DIAG_AUTOTEST=1"
+            -Defines "SSE42HV_BOOTMENU_DIAG_AUTOTEST=1 SSE42HV_BOOTMENU_INT13_PROBE=1"
 
       # ------------------------------------------------------------------
       # TEST-ONLY builds for the enable-virtualization arm below: the same
@@ -2201,7 +2201,9 @@ jobs:
             --require 'diag-screen line=.*EFI_BLOCK_IO' \
             --require 'diag-screen line=.*BIOS INT13 - live per-drive probe' \
             --require 'diag-screen line=.*VOLDIAG: BlockIo=' \
+            --require 'int13 .*d80' \
             --require 'int13 readable before=' \
+            --require 'int13 readable after=' \
             --forbid 'probe did not run' \
             --forbid 'diag line too long' \
             --forbid 'Halted' \

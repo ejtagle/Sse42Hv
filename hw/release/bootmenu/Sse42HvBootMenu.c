@@ -10981,17 +10981,27 @@ UefiMain (
   }
 
   //
-  // 0c. The live BIOS INT 13h probe MUST run before StartHypervisor(): the
-  //     driver's entry point executes VMXON, and while the CPU is in VMX
+  // 0c. The live BIOS INT 13h first pass MUST run before StartHypervisor():
+  //     the driver's entry point executes VMXON, and while the CPU is in VMX
   //     operation CR0.PE must stay set, so AsmThunk16 (which enters real mode
-  //     by clearing CR0.PE) cannot be used afterwards.  The probe is a
-  //     boot-services, pre-VMX measurement; the [D] screen only displays the
-  //     stored table.
+  //     by clearing CR0.PE) cannot be used afterwards.  This pass only asks
+  //     AH=15h/41h/48h/08h and reads LBA 0 from a drive the BIOS claims; the
+  //     re-enumeration resets are run from [D] and only while the hypervisor
+  //     is not active.
   //
   Int13ProbeRun ();
-  LogLine ("SSE42HV-BOOTMENU: int13 probe done=%d rows=%d %a",
+#if defined(SSE42HV_BOOTMENU_INT13_PROBE)
+  //
+  // TEST BUILD ONLY: the reset/re-enumeration half.  It is safe here (before
+  // VMXON) and is what the board photograph needs; the shipped build leaves
+  // it out so no diagnostic can slow or disturb a production boot.
+  //
+  Int13ProbeReenumerate ();
+#endif
+  LogLine ("SSE42HV-BOOTMENU: int13 probe done=%d rows=%d reenum=%d %a",
            Int13ProbeDone () ? 1 : 0,
            (UINT32) Int13ProbeCount (),
+           Int13ProbeReenumerated () ? 1 : 0,
            Int13ProbeStatus ());
 
   //

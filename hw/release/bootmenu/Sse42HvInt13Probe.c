@@ -92,6 +92,7 @@ STATIC IA32_REGISTER_SET        mRealModeState;
 STATIC BOOLEAN                  mThunkReady;
 STATIC BOOLEAN                  mAttempted;
 STATIC BOOLEAN                  mDone;
+STATIC BOOLEAN                  mReenumerated;
 STATIC CHAR8                    mStatus[64];
 STATIC INT13_PROBE_DRIVE        mDrives[INT13_PROBE_DRIVES];
 STATIC UINTN                    mDriveCount;
@@ -406,13 +407,15 @@ Int13ProbeReadZero (
   ZeroMem (mBounce, 512);
 
   //
-  // Do not read a drive number the BIOS does not even claim: AH=02h on an
+  // Do not read a drive number the BIOS does not even claim.  AH=02h on an
   // absent floppy can spin for its timeout, and four of those turn the menu's
   // start-up into a multi-second wait.  A silent number is reported as
-  // "r=--/--", which is the truthful answer.
+  // "r=--/--", which is the truthful answer.  A real fixed disk (type 3/4)
+  // without EDD still gets the CHS read, exactly the population
+  // Int13BlockIoDxe serves on its CHS path.
   //
-  if (!Result->EddAnswered &&
-      !(Result->TypeKnown && (Result->Type != 0)))
+  if (!Result->ParamsOk &&
+      !(Result->TypeKnown && (Result->Type >= 0x03)))
   {
     return;
   }
@@ -556,6 +559,28 @@ Int13ProbeRun (
     mDriveCount++;
   }
 
+}
+
+/**
+  The re-enumeration half, kept separate from the first pass because it is only
+  safe before VMXON: it issues AH=00h/11h/0Dh/15h on the drives the BIOS claims
+  but could not read, then reads sector 0 again on every drive.  It must not be
+  called after the hypervisor's entry point executed VMXON (real-mode
+  transitions are not available in VMX operation), so the menu gates it on
+  !HypervisorActive().
+**/
+VOID
+Int13ProbeReenumerate (
+  VOID
+  )
+{
+  UINTN  Index;
+
+  if (mReenumerated || !mDone) {
+    return;
+  }
+  mReenumerated = TRUE;
+
   for (Index = 0; Index < mDriveCount; Index++) {
     //
     // Reset only a drive the BIOS actually claims (a type or an EDD answer)
@@ -575,6 +600,17 @@ Int13ProbeRun (
   for (Index = 0; Index < mDriveCount; Index++) {
     Int13ProbeReadZero (mDrives[Index].Drive, &mDrives[Index], TRUE);
   }
+}
+
+/**
+  TRUE once the reset/second-read pass has run.
+**/
+BOOLEAN
+Int13ProbeReenumerated (
+  VOID
+  )
+{
+  return mReenumerated;
 }
 
 /**
@@ -612,6 +648,11 @@ Int13ProbeReadableText (
 
   Text[0] = '\0';
   Used    = 0;
+
+  if (After && !mReenumerated) {
+    AsciiSPrint (Text, Size, "not run");
+    return;
+  }
 
   for (Index = 0; Index < mDriveCount; Index++) {
     if ((After ? mDrives[Index].AfterKind : mDrives[Index].ReadKind) == 0) {

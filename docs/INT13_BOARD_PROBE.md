@@ -124,15 +124,16 @@ Then two summary lines:
 ### 3.1 Re-enumeration, measured rather than assumed
 
 On the drives that were **not** readable in the first pass **and that the BIOS
-still claims** (a non-zero `AH=15h` type or an EDD answer), the probe issues
-the BIOS's own re-scan primitives: `AH=00h` (reset disk system), `AH=11h`
-(recalibrate), `AH=0Dh` (reset fixed disk, `0x80+` only) and `AH=15h` (get
-drive type).  A completely silent drive number is not reset: four INT 13h
+still claims** (a non-zero `AH=15h` type or an EDD answer), the test build
+issues the BIOS's own re-scan primitives: `AH=00h` (reset disk system),
+`AH=11h` (recalibrate), `AH=0Dh` (reset fixed disk, `0x80+` only) and `AH=15h`
+(get drive type).  A completely silent drive number is not reset: four INT 13h
 calls on each absent drive is what turns a diagnostic into a long boot on a
 real BIOS, and a silent number is not going to re-appear.  It then reads
 sector 0 again on every drive and reports the two readable sets.  The boot
 volume is deliberately **never reset**: a diagnostic must not take away the
-medium that booted the machine.
+medium that booted the machine.  The shipped build does not compile this half
+in at all.
 
 * Sets identical (`unchanged`): this BIOS does not re-enumerate on a reset.
   A newly plugged medium is invisible until the machine is rebooted.  That is
@@ -141,11 +142,15 @@ medium that booted the machine.
 * The after set gains a number (`RE-ENUMERATED`): this firmware re-scans on
   one of those calls, and `[R]` can find a newly inserted medium.
 
-The probe runs **once at menu startup, before the hypervisor's entry point**,
-because that entry point executes `VMXON` and VMX operation forbids clearing
-CR0.PE - the transition `AsmThunk16` needs to enter real mode.  The `[D]`
-screen only displays the stored table; it never calls INT 13h after VMXON.  It
-is read-only and can be opened even when the hypervisor refused to start.
+The first pass runs **once at menu startup, before the hypervisor's entry
+point**, because that entry point executes `VMXON` and VMX operation forbids
+clearing CR0.PE - the transition `AsmThunk16` needs to enter real mode.  The
+`[D]` screen only displays the stored table; it never calls INT 13h after
+VMXON.  The reset/re-enumeration half is compiled in only for the test build
+(`-DSSE42HV_BOOTMENU_INT13_PROBE=1`), where it also runs before VMXON; the
+shipped build leaves it out so a diagnostic cannot slow or disturb a
+production boot.  The screen is read-only and can be opened even when the
+hypervisor refused to start.
 
 ## 4. The UI now tells the truth
 
