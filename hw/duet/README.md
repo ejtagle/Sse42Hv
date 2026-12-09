@@ -18,7 +18,7 @@ megabyte images are **not** committed; see [`../../MANIFEST.md`](../../MANIFEST.
 | commit | `cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea` |
 | commit subject | `MdePkg Cper.h: Add generic error macros for ARM platform` |
 | local clone used | `work\duet\edk2-201808` (776 MB, detached at the tag) |
-| local state captured | 15 modified files + 20 new files, as the eight patches below |
+| local state captured | 25 modified files + 21 new files, as the nine patches below |
 
 Apply the patches to a clean checkout, in `series` order:
 
@@ -48,9 +48,9 @@ are CRLF as well. Two things follow:
   LF before comparing, but it rewrites the whole applied tree, so every apply
   must pass `-c core.autocrlf=false` (the same invocation `verify.yml` uses).
 
-The patch series was checked against a clean `cb5f4f45` worktree: all eight
-apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (35 paths:
-15 modified, 20 added), and the resulting paths were compared with the patched
+The patch series was checked against a clean `cb5f4f45` worktree: all nine
+apply to its CRLF files with `git -c core.autocrlf=false apply -p1` (46 paths:
+25 modified, 21 added), and the resulting paths were compared with the patched
 build tree.  The only differences are pre-existing line endings in four added
 files that never enter the firmware volume (0003's `Edd.h`/`LegacyThunk.c` are
 in the removed `BiosBlockIoDxe`, and 0004's `Launcher.inf`/`SetEnv_X64.bat` are
@@ -276,14 +276,19 @@ on `gSse42HvUsbNativePolicyProtocolGuid`:
 * the index/order of the drivers in the FV is the pre-0008 one: `UhciDxe`,
   `EhciDxe`, `UsbBusDxe`, `UsbKbDxe`, `UsbMassStorageDxe`.
 
-**This patch changes the firmware volume**, so the `duet-fv` job's pinned
-`DUETEFIMAINFV.Fv` hash and the committed `hw/blobs/duet/fv` loader are stale
-until the release owner rebuilds and repins them.  The new volume measured on
-this host is `90EC6656FB90CC0976859DFFF88FF3A2E548F5D2488FA345DBE0E45A218E19AA`
-(917,504 B) with `Efildr20`
-`697DF75033DA2BA94D3ED6B4EB2808BA5715377F2501E39CBEB116C9AC6483EB`
-(483,328 B).  The patch is deliberately unconditional: gating it behind a
-build switch would leave the shipped menu's `[U]` action without drivers.
+**This patch changes the firmware volume**, so the release commit that carries
+it also rebuilds and repins the blob: `DUETEFIMAINFV.Fv`
+`90EC6656FB90CC0976859DFFF88FF3A2E548F5D2488FA345DBE0E45A218E19AA` (917,504 B),
+`Efildr20`
+`697DF75033DA2BA94D3ED6B4EB2808BA5715377F2501E39CBEB116C9AC6483EB` (483,328 B)
+and `Efildr20Pure`
+`1A4981F48D901BEC6DFAEE66D22794A1C02332000C5A3EDBD94709545BF704C9` (427,525 B).
+The FV hash is the reproducibility contract (built twice from the same sources,
+on two hosts, with `DUETEFIMAINFV.z` byte-identical); the loaders are not
+byte-reproducible because PostBuild LZMA-compresses the build-time
+`DxeCore.efi`/`DxeIpl.efi`.  The patch is deliberately unconditional: gating it
+behind a build switch would leave the shipped menu's `[U]` action without
+drivers.
 
 The harvest, the Clover/OpenDuetPkg comparison, the 32-bit DMA facts and the
 on-request failure path are in
@@ -425,23 +430,31 @@ Scripts, in order:
 4. `build_csm.cmd` - rebuilds only the patch-0003 `BiosBlockIoDxe` module
    (kept for provenance; it is no longer in the firmware volume).
 
-Rebuilt for the read-write single-storage-path change (patch 0008) on
-2026-12-09 with exactly this recipe (VS2019 14.29.30133, Python 2.7.18, NASM
-3.02): `build_duet_rel.cmd` compiled the modules and exited 1 at its own GenFds
-step as documented, then `build_fv.cmd` produced
+Rebuilt for the native-USB change (patch 0009) on 2026-12-09 with exactly this
+recipe (VS2019 14.29.30133, Python 2.7.18, NASM 3.02, `build_fv_ci.ps1` on a
+clean `cb5f4f45` + `0001..0009`): the build produced
 `Build\DuetPkgX64\RELEASE_VS2015x86\FV\Efildr20`, SHA256
-`B34861E1FA325C6601E70DFD3AA8517EE9A3F77B232A9F1E4ABB560B854F31C9`
+`697DF75033DA2BA94D3ED6B4EB2808BA5715377F2501E39CBEB116C9AC6483EB`
 (`DUETEFIMAINFV.Fv`
-`585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892`,
-851,968 bytes; `Efildr20Pure`
-`7D7DD2010800074F3C24ACFCE5360E0FAD9190E8B42908061D8D1C872FF51D18`,
-398,794 bytes).  The volume is 192 KiB smaller than the patch-0007 one because
-the native block stacks left it; GenFds emits the smallest whole number of
-64 KiB blocks, the loader is still 483,328 bytes, and `mkduet.py`/
-`mk_bootusb.py` are unchanged.  That loader is what is committed in
-`hw/blobs/duet/fv`; the release image is assembled from it by the release gate,
-and this host booted the assembled image through SeaBIOS as both an ATA disk
-and an OHCI USB disk to the menu (see the Bochs proof above).
+`90EC6656FB90CC0976859DFFF88FF3A2E548F5D2488FA345DBE0E45A218E19AA`,
+917,504 bytes; `Efildr20Pure`
+`1A4981F48D901BEC6DFAEE66D22794A1C02332000C5A3EDBD94709545BF704C9`,
+427,525 bytes).  The five depex-gated USB drivers add one 64 KiB FV block;
+GenFds emits the smallest whole number of 64 KiB blocks, the loader is still
+483,328 bytes, and `mkduet.py`/`mk_bootusb.py` are unchanged.  That loader is
+what is committed in `hw/blobs/duet/fv`; the release image is assembled from it
+by the release gate.
+
+**What is reproducible and what is not.**  The firmware volume is: two clean
+builds of the same patch series on this host, in different trees (`C:\tmp\
+usb-harvest` at 17:22 and `E:\dsh-usb-native-land` at 18:23), both produced
+`90EC6656...` and both produced a byte-identical `DUETEFIMAINFV.z` (the
+compressed FV payload, 331,155 bytes).  The loader is not: `Efildr20` differed
+(`697DF750...` vs `D1434C54...`) because `DxeMain.z` differed (59,400 vs 59,334
+bytes) - PostBuild LZMA-compresses the standalone `DxeCore.efi`, whose PE
+header carries a build timestamp.  The committed `Efildr20` is the 17:22 build;
+its embedded compressed FV stream is the same one this recipe regenerates, and
+the CI job pins the FV, not the wrapper.
 
 ## Building the FV in CI, and proving the blob
 
@@ -455,15 +468,15 @@ frozen BaseTools would have provided, and runs
 
 The `build.yml` job `duet-fv` (windows-2022; gating since its first hosted green
 run, **47943729662**) installs Python 2.7.18 and NASM 3.02, fetches
-`edk2-stable201808` at `cb5f4f45`, applies the eight patches, runs the script
+`edk2-stable201808` at `cb5f4f45`, applies the nine patches, runs the script
 and **fails unless `DUETEFIMAINFV.Fv` equals
-`585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892`**.  The same
+`90EC6656FB90CC0976859DFFF88FF3A2E548F5D2488FA345DBE0E45A218E19AA`**.  The same
 script reproduced that volume byte-for-byte on the development host (VS2019
 14.29) after a clean rebuild.  `Efildr20` is uploaded with the FV, but its hash
 is not the reproducibility contract: PostBuild LZMA-compresses the standalone
 `DxeCore.efi`/`DxeIpl.efi`, whose PE headers are build-time dependent, so the
 wrapper differs even when the volume is identical.  The shipped loader remains
-the locally built `B34861E1...` blob; the CI job proves the FV inside it.
+the locally built `697DF750...` blob; the CI job proves the FV inside it.
 
 
 
@@ -502,8 +515,8 @@ needed for the build themselves. They are not build inputs.
 
 [`../blobs/duet`](../blobs/duet) contains the irreplaceable small outputs:
 
-* `fv/DUETEFIMAINFV.Fv` (851,968 B), `fv/Efildr20` (483,328 B),
-  `fv/Efildr20Pure` (454,299 B);
+* `fv/DUETEFIMAINFV.Fv` (917,504 B), `fv/Efildr20` (483,328 B),
+  `fv/Efildr20Pure` (427,525 B);
 * `launcher/Sse42HvLauncher.efi` (9,152 B) and `launcher/NvTest_pad.efi`
   (9,152 B);
 * `bootsector/` - `Mbr.com`, upstream `bs32.com`, the patched

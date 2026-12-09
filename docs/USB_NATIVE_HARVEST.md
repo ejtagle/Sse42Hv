@@ -392,7 +392,8 @@ must be tested with `[U]` at hand.
 | item | value |
 |---|---|
 | nine-patch series applies to clean `cb5f4f45` | **yes**, `git -c core.autocrlf=false apply -p1` for 0001-0009, no rejects |
-| DUET FV rebuild with `build_fv_ci.ps1` (VS2019 14.29, Python 2.7.18, NASM 3.02) | **succeeds**; FV SHA256 `90EC6656FB90CC0976859DFFF88FF3A2E548F5D2488FA345DBE0E45A218E19AA` (917,504 B), `Efildr20` `697DF75033DA2BA94D3ED6B4EB2808BA5715377F2501E39CBEB116C9AC6483EB` (483,328 B) |
+| DUET FV rebuild with `build_fv_ci.ps1` (VS2019 14.29, Python 2.7.18, NASM 3.02) | **succeeds**; FV SHA256 `90EC6656FB90CC0976859DFFF88FF3A2E548F5D2488FA345DBE0E45A218E19AA` (917,504 B), `Efildr20` `697DF75033DA2BA94D3ED6B4EB2808BA5715377F2501E39CBEB116C9AC6483EB` (483,328 B), `Efildr20Pure` `1A4981F48D901BEC6DFAEE66D22794A1C02332000C5A3EDBD94709545BF704C9` (427,525 B) |
+| FV reproducibility (the contracted artifact) | **proved twice**: clean builds in two different trees produced `90EC6656...` and a byte-identical `DUETEFIMAINFV.z` (331,155 B). The loader is **not** byte-reproducible: `DxeMain.z` differed (59,400 vs 59,334 B, a PE build timestamp), so `Efildr20` differed even though the FV payload was the same |
 | policy GUID occurrences in the FV | **5** (one DXE_DEPEX section per gated driver) |
 | FFS order in the FV (USB part) | `UhciDxe` (0xA4B48) → `EhciDxe` (0xA8C58) → `UsbBusDxe` (0xAD9E8) → `UsbKbDxe` (0xB28F8) → `UsbMassStorageDxe` (0xB6548) |
 | provenance check of the workspace OpenCorePkg/Clover sources | six OpenCore files and Clover `usbfix.cpp` byte-identical to the pinned commits; Clover `Clover.fdf/.dsc` differ (older snapshot), so the manifest was re-read from `f9e97c8` |
@@ -486,10 +487,13 @@ change, not a rewrite.
 ## 12. Cautions
 
 * The `0009` FV adds 64 KiB to the volume (917,504 B vs 851,968 B); the
-  loader stays 483,328 B because PostBuild compresses the FV, but the release
-  gate's pinned FV SHA256 must be updated to
-  `90EC6656...` when this lands.  That update belongs in the commit that
-  carries `0009`, and the release `Efildr20` must be rebuilt from it.
+  loader stays 483,328 B because PostBuild compresses the FV.  The release
+  landing commit rebuilds and repins the blob: FV `90EC6656...` (the CI
+  contract), `Efildr20` `697DF750...` and `Efildr20Pure` `1A4981F4...`, with
+  the matching `hw/blobs/SHA256SUMS`, `hw/blobs/duet/fv/*`,
+  `build_fv_ci.ps1`'s default and the `duet-fv` job's nine-patch count.  The
+  loader is not byte-reproducible (`DxeMain.efi`'s PE timestamp changes
+  `DxeMain.z`); the FV inside it is.
 * `SSE42HV_SVM_BACKEND=0` and every other build gate are untouched: `0009`
   only changes DUET platform files and the boot menu.
 * No ROM and no credential is committed.  The new files are source and one
