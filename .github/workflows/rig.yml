@@ -2244,7 +2244,7 @@ jobs:
             --require 'vtx-autotest begin mode=1 decision=OFFER' \
             --require 'vtx-autotest explain=.*CMOS 0xAA bit 7 \(mask 0x80\)' \
             --require 'vtx-autotest derived cmos=0xAA bit=7 mask=0x80 sums=2 verified=1 covered=1 plan=3' \
-            --require 'vtx-autotest plan byte 0xAA 0x00->0x80 sum 0x[0-9a-f]{4}->0x[0-9a-f]{4} writes=3 covered=1' \
+            --require 'vtx-autotest plan byte 0xAA 0x00->0x80 sum 0x[0-9a-fA-F]{4}->0x[0-9a-fA-F]{4} writes=3 covered=1' \
             --require 'vtx-enable: WRITE byte 0xAA 0x00->0x80' \
             --require 'vtx-enable: read-back verified; writing the attempt marker and cold-resetting' \
             --require 'vtx-enable attempt marker written to ' \
