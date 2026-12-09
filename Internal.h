@@ -174,7 +174,7 @@
 // normal boot is unaffected.  OFF by default: the Linux rigs also call
 // ExitBootServices and their logs are compared line by line.
 //
-#define SSE42HV_POST_EBS_TRACE        0
+#define SSE42HV_POST_EBS_TRACE        1
 #define SSE42HV_POST_EBS_TRACE_LINES  160
 
 //

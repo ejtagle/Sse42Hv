@@ -32,6 +32,7 @@
 #include <Protocol/LoadFile2.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/DevicePath.h>
+#include <Protocol/GraphicsOutput.h>
 
 #define LOADER_BUFFER_SIZE   (160U * 1024U * 1024U)   // a stripped vmlinux is ~72 MB
 
@@ -50,13 +51,30 @@ STATIC EFI_GUID  mInitrdMediaGuid = LINUX_EFI_INITRD_MEDIA_GUID;
 // Kernel command line, passed through either the EFI stub's LoadOptions or the
 // boot protocol's cmd_line_ptr.
 //
-// CI rig command line: COM1 is the guest console (the driver owns COM2), the
-// early console must be up before the real 8250 driver binds so a boot that
-// dies in early setup is still visible, and loglevel=7 keeps the kernel's
-// own KERN_INFO evidence (smp, x2apic, PM) on the wire.  The
-// `acpi_rsdp=0x...` parameter is appended by BootBzImage below.
+// CI rig command line.  Every option here is load-bearing:
 //
-STATIC CHAR8  mCmdLine[] = "console=ttyS0,115200n8 loglevel=7 earlycon=uart8250,io,0x3f8 intremap=off nokaslr";
+//   earlyprintk=serial,ttyS0,115200  CONFIG_EARLY_PRINTK's own early console.
+//       It is registered by the `earlyprintk' early_param in
+//       arch/x86/kernel/early_printk.c, i.e. from parse_early_param() inside
+//       setup_arch(), and it dumps the printk ring that was buffered before it
+//       (the `Linux version' banner, `Command line:', e820/memblock output), so
+//       a boot that dies inside setup_arch is still readable.
+//   earlycon=uart8250,io,0x3f8  the SERIAL_EARLYCON path
+//       (CONFIG_SERIAL_EARLYCON).  Two early consoles on purpose: they are
+//       registered by different early_params and either one alone can be
+//       compiled out of a future fragment.
+//   console=tty0 + console=ttyS0  the VGA/fbcon console AND the serial one;
+//       the LAST console= wins for /dev/console, so ttyS0 stays last.
+//   loglevel=7 ignore_loglevel  keep KERN_INFO on the wire and print even
+//       early messages regardless of the level.
+//   nokaslr  the loader places the image at a physical address it controls.
+//   intremap=off  this rig has no interrupt remapper.
+//
+// The `acpi_rsdp=0x...' parameter is appended by BootVmlinux/BootBzImage below.
+//
+STATIC CHAR8  mCmdLine[] =
+  "console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 "
+  "earlycon=uart8250,io,0x3f8 loglevel=7 ignore_loglevel intremap=off nokaslr";
 
 //
 // EFI_LOADED_IMAGE_PROTOCOL.LoadOptions is CHAR16* per the UEFI spec, and the
@@ -145,6 +163,29 @@ SerialHex (
   }
   Buffer[18] = 0;
   Serial (Buffer);
+}
+
+/**
+  Print an unsigned decimal integer (no library, COM1 only).  Used by the
+  hardware-description log lines, where a decimal reads better than a hex dump
+  (entry counts, widths, pitches).
+**/
+STATIC
+VOID
+SerialDec (
+  IN UINTN  Value
+  )
+{
+  CHAR8  Buffer[24];
+  UINTN  Pos;
+
+  Pos = sizeof (Buffer) - 1;
+  Buffer[Pos] = 0;
+  do {
+    Buffer[--Pos] = (CHAR8)('0' + (Value % 10));
+    Value /= 10;
+  } while ((Value != 0) && (Pos != 0));
+  Serial (&Buffer[Pos]);
 }
 
 /**
@@ -393,6 +434,303 @@ STATIC VOID    ExitBootServicesNow (VOID);
 //
 #define MAX_LOAD_SEGMENTS   16
 
+//
+// boot_params.screen_info offsets (struct screen_info,
+// include/uapi/linux/screen_info.h; the structure is packed and 0x40 bytes).
+//
+#define SI_ORIG_VIDEO_MODE    0x06
+#define SI_ORIG_VIDEO_COLS    0x07
+#define SI_ORIG_VIDEO_EGA_BX  0x0A
+#define SI_ORIG_VIDEO_LINES   0x0E
+#define SI_ORIG_VIDEO_ISVGA   0x0F
+#define SI_ORIG_VIDEO_POINTS  0x10
+#define SI_LFB_WIDTH          0x12
+#define SI_LFB_HEIGHT         0x14
+#define SI_LFB_DEPTH          0x16
+#define SI_LFB_BASE           0x18
+#define SI_LFB_SIZE           0x1C
+#define SI_LFB_LINELENGTH     0x24
+#define SI_RED_SIZE           0x26
+#define SI_RED_POS            0x27
+#define SI_GREEN_SIZE         0x28
+#define SI_GREEN_POS          0x29
+#define SI_BLUE_SIZE          0x2A
+#define SI_BLUE_POS           0x2B
+#define SI_RSVD_SIZE          0x2C
+#define SI_RSVD_POS           0x2D
+#define SI_PAGES              0x32
+#define SI_VESA_ATTRIBUTES    0x34
+#define SI_CAPABILITIES       0x36
+
+// include/uapi/linux/screen_info.h
+#define VIDEO_TYPE_VGAC       0x01
+#define VIDEO_TYPE_VLFB       0x23
+
+#define SELFTEST_MSR_IA32_EFER  0xC0000080ULL
+#define SELFTEST_EFER_SCE       0x0001ULL
+#define SELFTEST_EFER_LME       0x0100ULL
+#define SELFTEST_EFER_LMA       0x0400ULL
+#define SELFTEST_EFER_NXE       0x0800ULL
+
+//
+// boot_params.e820_table layout: 20-byte entries at 0x2D0, the count byte at
+// 0x1E8 (struct boot_params, arch/x86/include/uapi/asm/bootparam.h).  Modern
+// kernels size the zero-page array at E820_MAX_ENTRIES_ZEROPAGE = 128.
+//
+#define BP_E820_ENTRIES   0x1E8
+#define BP_E820_TABLE     0x2D0
+#define BP_E820_MAX       128
+
+/**
+  Give boot_params.screen_info a mode the kernel's console can actually use.
+
+  Two configurations are supported, because the two boot environments this
+  loader runs in differ:
+
+  * a UEFI Graphics Output protocol instance in a linear-framebuffer pixel
+    mode: fill the VESA ("VIDEO_TYPE_VLFB") fields, which is what
+    CONFIG_FB_VESA consumes.  This is the OVMF rig (its GOP runs at
+    1280x800x32 on the Bochs VBE adapter) and it is what makes a framebuffer
+    console - and therefore a real screen capture - possible at all.
+  * otherwise the firmware console is VGA text mode: describe mode 3 (80x25)
+    as VIDEO_TYPE_VGAC so CONFIG_VGA_CONSOLE can take the screen.
+
+  A zeroed screen_info is not neutral: the kernel then registers no VT console
+  at all, which is why a `console=tty0' boot on this rig used to paint nothing.
+**/
+STATIC
+VOID
+FillScreenInfo (
+  IN UINT8  *BootParams
+  )
+{
+  EFI_STATUS                        Status;
+  EFI_HANDLE                        *Handles = NULL;
+  UINTN                             Count = 0;
+  UINTN                             Index;
+  EFI_GRAPHICS_OUTPUT_PROTOCOL      *Gop = NULL;
+  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *Info;
+
+  *(UINT8 *)(BootParams + SI_ORIG_VIDEO_ISVGA) = 0;
+
+  Status = gBS->LocateHandleBuffer (
+                  ByProtocol,
+                  &gEfiGraphicsOutputProtocolGuid,
+                  NULL,
+                  &Count,
+                  &Handles
+                  );
+  if (!EFI_ERROR (Status)) {
+    for (Index = 0; Index < Count; Index++) {
+      if (!EFI_ERROR (gBS->HandleProtocol (
+                            Handles[Index],
+                            &gEfiGraphicsOutputProtocolGuid,
+                            (VOID **)&Gop
+                            )))
+      {
+        break;
+      }
+      Gop = NULL;
+    }
+    gBS->FreePool (Handles);
+  }
+
+  if ((Gop != NULL) && (Gop->Mode != NULL) && (Gop->Mode->Info != NULL) &&
+      (Gop->Mode->FrameBufferBase != 0) &&
+      (Gop->Mode->Info->PixelFormat != PixelBltOnly) &&
+      (Gop->Mode->Info->HorizontalResolution != 0) &&
+      (Gop->Mode->Info->VerticalResolution != 0))
+  {
+    UINT32  LineLength;
+    UINT32  Size;
+
+    Info       = Gop->Mode->Info;
+    LineLength = Info->PixelsPerScanLine * 4u;
+    Size       = LineLength * Info->VerticalResolution;
+
+    *(UINT8  *)(BootParams + SI_ORIG_VIDEO_MODE)   = 0x13;   // "graphics"
+    *(UINT8  *)(BootParams + SI_ORIG_VIDEO_COLS)   = 0;
+    *(UINT16 *)(BootParams + SI_ORIG_VIDEO_EGA_BX) = 3;
+    *(UINT8  *)(BootParams + SI_ORIG_VIDEO_LINES)  = 0;
+    *(UINT8  *)(BootParams + SI_ORIG_VIDEO_ISVGA)  = (UINT8)VIDEO_TYPE_VLFB;
+    *(UINT16 *)(BootParams + SI_ORIG_VIDEO_POINTS) = 32;
+    *(UINT16 *)(BootParams + SI_LFB_WIDTH)         = (UINT16)Info->HorizontalResolution;
+    *(UINT16 *)(BootParams + SI_LFB_HEIGHT)        = (UINT16)Info->VerticalResolution;
+    *(UINT16 *)(BootParams + SI_LFB_DEPTH)         = 32;
+    *(UINT32 *)(BootParams + SI_LFB_BASE)          = (UINT32)Gop->Mode->FrameBufferBase;
+    *(UINT32 *)(BootParams + SI_LFB_SIZE)          = Size;
+    *(UINT16 *)(BootParams + SI_LFB_LINELENGTH)    = (UINT16)LineLength;
+    //
+    // The colour layout is the GOP pixel format, not a guess: one of the two
+    // byte orders is what every framebuffer console driver needs to paint.
+    //
+    if (Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor) {
+      *(UINT8 *)(BootParams + SI_RED_SIZE)   = 8;  *(UINT8 *)(BootParams + SI_RED_POS)   = 16;
+      *(UINT8 *)(BootParams + SI_GREEN_SIZE) = 8;  *(UINT8 *)(BootParams + SI_GREEN_POS) = 8;
+      *(UINT8 *)(BootParams + SI_BLUE_SIZE)  = 8;  *(UINT8 *)(BootParams + SI_BLUE_POS)  = 0;
+    } else {
+      *(UINT8 *)(BootParams + SI_RED_SIZE)   = 8;  *(UINT8 *)(BootParams + SI_RED_POS)   = 0;
+      *(UINT8 *)(BootParams + SI_GREEN_SIZE) = 8;  *(UINT8 *)(BootParams + SI_GREEN_POS) = 8;
+      *(UINT8 *)(BootParams + SI_BLUE_SIZE)  = 8;  *(UINT8 *)(BootParams + SI_BLUE_POS)  = 16;
+    }
+    *(UINT8 *)(BootParams + SI_RSVD_SIZE) = 8;
+    *(UINT8 *)(BootParams + SI_RSVD_POS)  = 24;
+    *(UINT16 *)(BootParams + SI_PAGES)    = (UINT16)((Size + 0xFFFFu) >> 16);
+    *(UINT16 *)(BootParams + SI_VESA_ATTRIBUTES) = 0x0007;   // 8/16/32 bpp, graphics
+    Serial ("[SELFTEST] screen_info: VESA LFB ");
+    SerialDec ((UINTN)Info->HorizontalResolution);
+    Serial ("x");
+    SerialDec ((UINTN)Info->VerticalResolution);
+    Serial ("x32 lfb=");
+    SerialHex ((UINT64)Gop->Mode->FrameBufferBase);
+    Serial (" pitch=");
+    SerialDec ((UINTN)LineLength);
+    Serial (" (GOP) - framebuffer console possible\r\n");
+    return;
+  }
+
+  //
+  // VGA text mode 3: the release-candidate/DUET chain leaves the display here.
+  //
+  *(UINT8  *)(BootParams + SI_ORIG_VIDEO_MODE)   = 3;
+  *(UINT8  *)(BootParams + SI_ORIG_VIDEO_COLS)   = 80;
+  *(UINT16 *)(BootParams + SI_ORIG_VIDEO_EGA_BX) = 3;
+  *(UINT8  *)(BootParams + SI_ORIG_VIDEO_LINES)  = 25;
+  *(UINT8  *)(BootParams + SI_ORIG_VIDEO_ISVGA)  = (UINT8)VIDEO_TYPE_VGAC;
+  *(UINT16 *)(BootParams + SI_ORIG_VIDEO_POINTS) = 16;
+  Serial ("[SELFTEST] screen_info: VGA text 80x25 (no GOP linear framebuffer) - "
+          "the kernel's console is ttyS0 only\r\n");
+}
+
+/**
+  Make sure the CPU's EFER already carries the bits Linux's early boot sets.
+
+  Why this is a loader job and not the kernel's: a Linux x86-64 vmlinux enables
+  EFER.SCE and EFER.NXE in `common_startup_64' (arch/x86/kernel/head_64.S,
+  "Setup EFER"), and *in the same instruction sequence* it sets
+  `early_pmd_flags |= _PAGE_NX'.  The very next page the kernel maps - the
+  boot_params it reads through __va() in copy_bootdata() - is mapped by the
+  early #PF handler with those flags.  If the WRMSR has not really taken effect
+  in the processor when that mapping is installed, PTE bit 63 is a *reserved
+  bit* and the retried access faults forever: the guest loops in
+  early_idt_handler_common/do_early_exception with no console, no triple fault
+  and no VM exit, which is indistinguishable from a hang.
+
+  A bzImage boot never depends on that WRMSR: the decompressor has already set
+  NXE natively (arch/x86/boot/compressed/head_64.S set_efer).  A raw vmlinux
+  boot has no decompressor, and the firmware's EFER here is 0x500 (LME|LMA) -
+  measured: the driver logs `MODE EFER ... b=0x500' for this handoff - so the
+  kernel's own WRMSR is the first time NXE is ever requested, and under VMX
+  that WRMSR is intercepted and emulated rather than executed.
+
+  Setting the bits here is free and exact: it is the same value the kernel is
+  about to write, while the CPU is still native (this runs before
+  ExitBootServices, hence before the driver's deferred VMLAUNCH).  The kernel's
+  `cmpl %edx,%eax; je' then skips its own WRMSR instead of depending on the
+  emulation path.
+**/
+STATIC
+VOID
+PrepareEferForHandoff (
+  VOID
+  )
+{
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  UINT64  Efer;
+  UINT64  NewEfer;
+
+  Efer = AsmReadMsr64 (SELFTEST_MSR_IA32_EFER);
+  AsmCpuid (0x80000001, &Eax, &Ebx, &Ecx, &Edx);
+
+  NewEfer = Efer | SELFTEST_EFER_SCE;
+  if ((Edx & BIT20) != 0) {
+    NewEfer |= SELFTEST_EFER_NXE;
+  }
+
+  Serial ("[SELFTEST] EFER: 0x");
+  SerialHex (Efer);
+  Serial (" -> 0x");
+  SerialHex (NewEfer);
+  if (NewEfer == Efer) {
+    Serial (" (already SCE|NXE)");
+  } else {
+    AsmWriteMsr64 (SELFTEST_MSR_IA32_EFER, NewEfer);
+    Serial (" (SCE");
+    if ((Edx & BIT20) != 0) {
+      Serial (",NXE");
+    } else {
+      Serial (" - CPUID says no NX support, NXE not set");
+    }
+    Serial (") - native WRMSR before ExitBootServices");
+  }
+  Serial ("\r\n");
+}
+
+/**
+  Print the handoff description the kernel is about to receive.
+
+  Every line here is the loader proving what it passed, because the kernel
+  cannot be asked until it prints: the command line pointer and its exact bytes,
+  the initrd image/size, the e820 entry count with each entry, and screen_info.
+**/
+STATIC
+VOID
+LogBootParams (
+  IN UINT8   *BootParams,
+  IN UINT32   CmdLinePhys,
+  IN UINT32   RamdiskImage,
+  IN UINT32   RamdiskSize
+  )
+{
+  UINTN  Index;
+  UINT8  Entries;
+
+  Serial ("[SELFTEST] boot_params=0x");
+  SerialHex ((UINT64)(UINTN)BootParams);
+  Serial (" hdr.version=0x");
+  SerialHex ((UINT64)*(UINT16 *)(BootParams + 0x206));
+  Serial (" hdr.code32_start=0x");
+  SerialHex ((UINT64)*(UINT32 *)(BootParams + 0x214));
+  Serial (" cmd_line_ptr=0x");
+  SerialHex ((UINT64)CmdLinePhys);
+  Serial ("\r\n");
+  Serial ("[SELFTEST] cmdline -> ");
+  Serial ((CHAR8 *)(UINTN)CmdLinePhys);
+  Serial ("\r\n");
+  Serial ("[SELFTEST] initrd: image=0x");
+  SerialHex ((UINT64)RamdiskImage);
+  Serial (" size=0x");
+  SerialHex ((UINT64)RamdiskSize);
+  Serial (" (passed in boot_params; no initrd= on the command line)\r\n");
+  Serial ("[SELFTEST] boot_params.hdr.ramdisk_image=0x");
+  SerialHex ((UINT64)*(UINT32 *)(BootParams + 0x218));
+  Serial (" ramdisk_size=0x");
+  SerialHex ((UINT64)*(UINT32 *)(BootParams + 0x21C));
+  Serial (" acpi_rsdp=0x");
+  SerialHex (*(UINT64 *)(BootParams + 0x70));
+  Serial ("\r\n");
+
+  Entries = *(UINT8 *)(BootParams + BP_E820_ENTRIES);
+  Serial ("[SELFTEST] e820_table: ");
+  SerialDec ((UINTN)Entries);
+  Serial (" entries (zero-page capacity 128)\r\n");
+  for (Index = 0; Index < Entries && Index < 40; Index++) {
+    UINT8  *E = BootParams + BP_E820_TABLE + Index * 20;
+    Serial ("[SELFTEST] e820[");
+    SerialDec (Index);
+    Serial ("] base=0x");
+    SerialHex (*(UINT64 *)(E + 0));
+    Serial (" len=0x");
+    SerialHex (*(UINT64 *)(E + 8));
+    Serial (" type=");
+    SerialDec ((UINTN)*(UINT32 *)(E + 16));
+    Serial ("\r\n");
+  }
+}
+
 /**
   Translate an ELF64 e_entry into the physical address the CPU must jump to.
 
@@ -583,9 +921,9 @@ BootVmlinux (
     Serial (" is not covered by any PT_LOAD segment - refusing to jump\r\n");
     return FALSE;
   }
-  Serial ("[SELFTEST] vmlinux: jump -> 0x");
+  Serial ("[SELFTEST] vmlinux: jump -> ");
   SerialHex (PhysEntry);
-  Serial (" (e_entry=0x");
+  Serial (" (e_entry=");
   SerialHex (Entry);
   Serial (")\r\n");
   //
@@ -703,6 +1041,23 @@ BootVmlinux (
   *(UINT32 *)(BootParams + BP_RAMDISK_SIZE)  = (UINT32)mInitrdSize;
   BuildE820 (BootParams);
   //
+  // Observable handoff.  Everything below this point runs with interrupts and
+  // boot services gone, so the loader cannot ask the kernel anything: these
+  // lines are the loader's proof of exactly what the kernel was handed
+  // (command line bytes, initrd image/size, every e820 entry, screen_info) and
+  // they are the first 50 COM1 lines of the Linux arms' capture.
+  //
+  LogBootParams (BootParams, (UINT32)CmdLinePhys,
+                 (UINT32)(UINTN)mInitrd, (UINT32)mInitrdSize);
+  FillScreenInfo (BootParams);
+  //
+  // Native EFER programming: a raw vmlinux boot has no decompressor to have set
+  // EFER.NXE before the kernel's own WRMSR, and that WRMSR is intercepted under
+  // VMX.  See PrepareEferForHandoff().  Must stay before ExitBootServicesNow():
+  // the deferred VMLAUNCH inside it makes everything after a guest.
+  //
+  PrepareEferForHandoff ();
+  //
   // Leave boot services before jumping, exactly as the bzImage path does.
   // This is what triggers the driver's deferred VMLAUNCH: its gBS->
   // ExitBootServices wrapper runs inside this call, VMLAUNCHes the BSP and
@@ -736,15 +1091,6 @@ IsElf64 (
 //
 // Fill boot_params.e820_table from the EFI memory map.
 //
-// The kernel cannot query the BIOS from long mode, so without this it starts with
-// no usable memory description and its page-table allocator wanders into nonsense
-// physical addresses (we saw init_mem_mapping allocating near 4 TB, which stalls
-// the boot).  e820_table starts at offset 0x2D0 with 20-byte entries and
-// e820_entries at 0x1E8.
-//
-#define BP_E820_ENTRIES   0x1E8
-#define BP_E820_TABLE     0x2D0
-#define BP_E820_MAX       128
 STATIC
 UINT32
 EfiTypeToE820 (

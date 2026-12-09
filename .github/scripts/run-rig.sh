@@ -80,7 +80,15 @@ if [ "$MODE" = "launcher" ]; then
         > "$ROOT/bochs.stdout.txt" 2> "$ROOT/bochs.stderr.txt" &
 else
     test -f "$GUEST" || { echo "run-rig: missing guest container $GUEST" >&2; exit 1; }
+    # BX_VGA_RGB (patch 0003) dumps the VBE linear framebuffer; BX_VGA_GEOM
+    # gives it the geometry and the LFB base.  OVMF's GOP runs this Bochs VBE
+    # adapter at 1280x800x32 with the framebuffer at 0xC0000000 (the same
+    # geometry the WinPE captures use), and the loader fills
+    # boot_params.screen_info from that mode, so `console=tty0' can paint there.
+    # A guest that never reaches fbcon leaves the file blank; publishing it is
+    # the assertion's business, not this script's.
     BX_LOADFILE="$(realpath "$GUEST")" BX_VGA_DUMP="$ROOT/vga.txt" \
+        BX_VGA_RGB="$ROOT/vga.rgb" BX_VGA_GEOM="1280x800x32,0xC0000000" \
         "$ROOT/bochs/bochs" -q -unlock -f "$ROOT/bochsrc.txt" \
         > "$ROOT/bochs.stdout.txt" 2> "$ROOT/bochs.stderr.txt" &
 fi
