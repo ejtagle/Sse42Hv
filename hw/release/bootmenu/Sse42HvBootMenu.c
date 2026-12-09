@@ -327,7 +327,7 @@ typedef struct {
   EFI_STATUS  OpenStatus;
   BOOLEAN     Opened;
 } MENU_DIAG_SFS;
-#define MENU_DIAG_LINE_MAX        96
+#define MENU_DIAG_LINE_MAX        128
 #define MENU_DIAG_PAGE_ROWS       21
 
 typedef struct {
