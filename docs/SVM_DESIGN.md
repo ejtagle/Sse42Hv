@@ -631,7 +631,7 @@ Open questions to answer with the harness before hardware:
 | item | result |
 |---|---|
 | Branch | `feat/svm-amd-v`, based on `origin/master` `fda9ea2` |
-| Prod build | `out/svm-prod/Sse42HvDxe_prod.efi`, 628,192 bytes, SHA256 `B370A625...A3B307`, 0 warnings, 61.8 s |
+| Prod build | `out/svm-prod-tip/Sse42HvDxe_prod.efi`, 628,192 bytes, SHA256 `FA3294CC...EC5E3B`, 0 warnings, 57.6 s, built at code tip `68987cb` (later commits on the branch are docs-only) |
 | ISA guard (prod) | 79,733 instructions, 0 disallowed, 13 reviewed guest probes; "every instruction is inside the Wolfdale baseline" |
 | SVM instructions in prod image | none (`vmrun`/`vmmcall`/`vmload`/`vmsave`/`stgi`/`clgi` absent from the disassembly) |
 | Launch build | `out/svm-launch2/` (`-SvmLaunch`), 630,560 bytes, SHA256 `A3EBF949...13DF157`, 0 warnings, 57 s; all six SVM instructions present (`vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) |
