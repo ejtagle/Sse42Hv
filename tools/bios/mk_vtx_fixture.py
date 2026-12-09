@@ -858,11 +858,195 @@ def make_award_amd_rom(index=0x98, mask=0x0001, with_writer=True,
     return bytes(image)
 
 
+# ---------------------------------------------------------------------------
+# AMD SVM fixtures: the fourth gate shape - an Award item-RECORD selector
+# ---------------------------------------------------------------------------
+#
+# The Gigabyte K8/K10 Award builds do not load a setup token into AX.  They load
+# the *byte offset of a 25-byte sysbiosMenuStruct record* into SI and call the
+# setup engine's item getter:
+#
+#     mov si,<record offset>      BE imm16
+#     call <item getter>          E8 rel16
+#     or al,al / je <disable>     0A C0 / 74 rel
+#
+# The getter reads cmosIndex at record+8 and cmosMask at record+9, reads the
+# 16-bit CMOS word at that index and returns (word & mask) >> lowest_set_bit.
+# The operand is therefore a record offset, NOT a token: the AMI arithmetic
+# would turn 0x1246 into byte 0x48 / bit 6, which is a plausible lie.
+#
+# The synthetic image below reproduces every fact that proof rests on, so each
+# one has its own negative:
+#
+#   * the operand is inside a page the image's own page table names, at the
+#     25-byte phase (a misaligned operand is refused by name);
+#   * the getter is present in a decoded member - `ggroup.bin` in the real
+#     builds - recognised by its arithmetic, not by name (a missing getter is
+#     refused by name);
+#   * the record's own label selector resolves to a virtualization title
+#     through `_EN_CODE.BIN`'s group directory;
+#   * no other record of the table claims the same CMOS bit.
+
+AWARD_AMD_RECORD_PAGE_POINTER = 0x1883
+AWARD_AMD_RECORD_PAGE_START = 0x335
+AWARD_AMD_RECORD_CMOS = 0x60
+AWARD_AMD_RECORD_MASK = 0x0080
+
+
+def award_amd_item_getter():
+    """The item getter, byte for byte the arithmetic the real builds use.
+
+    The call displacements are decorative: the analyser reads this code, it
+    never runs it.  What matters is the four facts the recogniser requires -
+    `mov al,[si+8]`, `mov cx,[si+9]`, `and ax,cx` / `shr cx,1`, and a `ret`.
+    """
+    return bytes.fromhex(
+        "1e"                   # push ds
+        "6800f0"               # push 0xf000
+        "1f"                   # pop ds
+        "8b4413"               # mov ax,[si+0x13]   ; the BIOS default
+        "f7040800"             # test word [si],8   ; STATUS_ITEMDISABLE
+        "7510"                 # jne  -> the default
+        "8a4408"               # mov al,[si+8]      ; cmosIndex
+        "fec0"                 # inc al
+        "e80000"               # call <next>
+        "8ae0"                 # mov ah,al
+        "8a4408"               # mov al,[si+8]
+        "e80000"               # call <next>
+        "e80000"               # call 0x3219
+        "1f"                   # pop ds
+        "c3"                   # ret
+        "51"                   # push cx
+        "8b4c09"               # mov cx,[si+9]      ; cmosMask
+        "e30a"                 # jcxz done
+        "23c1"                 # and ax,cx
+        "d1e9"                 # shr cx,1
+        "7204"                 # jb  done
+        "d1e8"                 # shr ax,1
+        "ebf8"                 # jmp shift
+        "59"                   # pop cx
+        "c3"                   # ret
+    )
+
+
+def award_amd_record_code(record_offset, with_writer=True):
+    """The fourth gate shape: `mov si,<record>; call <getter>` and its writers.
+
+    Two conditional VM_CR writers, one per path, exactly like the measured
+    GA-MA790XT-UD4P: the item value 0 takes the SVMDIS-setting path (0x18), any
+    other value takes the enable path (0x08) and also sets EFER.SVME.
+    """
+    enable = bytes.fromhex(
+        "66b9140101c0"         # mov ecx,VM_CR
+        "0f32"                 # rdmsr
+        "660fbaf004"           # btr eax,4
+        "660fbae803"           # bts eax,3
+        "0f30"                 # wrmsr
+        "66b9800000c0"         # mov ecx,EFER
+        "0f32"                 # rdmsr
+        "660fbae80c"           # bts eax,12         ; EFER.SVME
+        "0f30"                 # wrmsr
+        "eb00"                 # jmp done
+    )
+    disable = bytes.fromhex(
+        "66b9800000c0"         # mov ecx,EFER
+        "0f32"
+        "660fbaf00c"           # btr eax,12
+        "0f30"
+        "66b9140101c0"         # mov ecx,VM_CR
+        "0f32"
+        "660fbae804"           # bts eax,4
+        "660fbae803"           # bts eax,3
+        "0f30"
+        "c3"                   # done: ret
+    )
+    code = bytearray()
+    code += b"\xbe" + struct.pack("<H", record_offset)   # mov si,<record>
+    code += b"\xe8" + struct.pack("<H", 0)               # call getter
+    code += b"\x0a\xc0"                                  # or al,al
+    if with_writer:
+        code += b"\x74" + bytes([len(enable)])           # je disable
+        code += enable
+        code += disable
+    else:
+        code += b"\x74\x01\xc3"                          # je ret; ret
+    return bytes(code)
+
+
+def make_award_amd_record_rom(record_offset=None, with_writer=True,
+                              getter=True, aligned=True, collide=False,
+                              title=b"Virtualization", writer_member="system"):
+    """A Gigabyte-shaped Award image whose gate is an item-record selector.
+
+    ``record_offset`` defaults to the second record of the page.  The four
+    negatives are:
+
+      with_writer=False   the shape with no VM_CR writer at all;
+      getter=False        the shape and the record, but no member carries the
+                          item getter, so the arithmetic is not proved;
+      aligned=False       the operand is inside the page but not at the 25-byte
+                          phase, so it is not a record;
+      collide=True        a second record claims the same CMOS bits.
+    """
+    system = bytearray(0x20000)
+    banner = b"Phoenix - AwardBIOS v6.00PG\x00"
+    system[0x100:0x100 + len(banner)] = banner
+
+    page_start = AWARD_AMD_RECORD_PAGE_START
+    page_end = page_start + 25 * 6
+    struct.pack_into("<H", system, 0x1F85D, AWARD_AMD_RECORD_PAGE_POINTER)
+    struct.pack_into("<HHH", system, 0x10000 + AWARD_AMD_RECORD_PAGE_POINTER,
+                     page_start, page_end, 0)
+    struct.pack_into("<H", system,
+                     0x10000 + AWARD_AMD_RECORD_PAGE_POINTER + 6, 0xFFFF)
+
+    def record(status, index, group, cmos, mask, imin=0, imax=1, bd=0, sd=0,
+               help_index=0, help_group=0):
+        return struct.pack("<HBBHHBHHHHBBHHH", status, index, group, 0xFFFF,
+                           0x0010, cmos, mask, 0, imin, imax, 0, 0, bd, sd,
+                           (help_group << 8) | help_index)
+
+    first = 0x10000 + page_start
+    # An unrelated item first, so the answer is not "the record at the page
+    # start" and the operand has to be read out of the instruction.
+    system[first:first + 25] = record(0x0008, 3, AWARD_ITEM_GROUP,
+                                      0x43, 0x0040)
+    if record_offset is None:
+        record_offset = page_start + 25
+    # `aligned=False` keeps the record where the page phase says it is but
+    # loads its offset plus three into SI, so the operand lands inside the page
+    # and off the 25-byte phase: it is not a record, and the only honest answer
+    # is the named refusal.
+    operand = record_offset if aligned else record_offset + 3
+    phase_slot = 0x10000 + page_start + 25
+    system[phase_slot:phase_slot + 25] = record(
+        0, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP, AWARD_AMD_RECORD_CMOS,
+        AWARD_AMD_RECORD_MASK)
+    if collide:
+        third = 0x10000 + page_start + 50
+        system[third:third + 25] = record(
+            0, 4, AWARD_ITEM_GROUP, AWARD_AMD_RECORD_CMOS,
+            AWARD_AMD_RECORD_MASK)
+
+    code = award_amd_record_code(operand, with_writer=with_writer)
+    system[0x400:0x400 + len(code)] = code
+
+    members = bytearray(_lha_member(b"SYSTEM.BIN", 0x5000, len(system),
+                                    lh5_encode_literals(bytes(system))))
+    if getter:
+        blob = award_amd_item_getter()
+        members += _lha_member(b"ggroup.bin", 0x403B, len(blob),
+                               lh5_encode_literals(blob))
+    en, _tables = award_en_code_blob(title)
+    members += _lha_member(b"_EN_CODE.BIN", 0x4029, len(en),
+                           lh5_encode_literals(en))
+    return _award_image(bytes(members), vector="e9", size=0x80000)
+
+
 FSEG_SIZE = 0x10000
 FSEG_LABEL = 0x1000
 FSEG_HELP = 0x1100
 FSEG_FIRST_RECORD = 0x2000
-
 
 def _item_record(status, name, help_at, cmos_index, cmos_mask, x=42, y=12,
                  bios_default=1, setup_default=1, item_min=0, item_max=1):
@@ -1247,6 +1431,21 @@ def fixtures():
         title=b"Virtualization Technology", writer_member="en_code")
     items["award_amd_generic_no_writer.rom"] = make_award_amd_rom(
         with_writer=False, cpuid_svm=True, title=b"Virtualization Technology")
+    # The fourth shape: `mov si,<record offset>; call <item getter>`.  The
+    # positive carries a page-table-proved record, the getter in a decoded
+    # member, and the record's own label selector.  The negatives separate the
+    # three facts: no writer at all, no getter (arithmetic not proved), an
+    # operand that is inside the page but off the 25-byte phase (not a record),
+    # and a second record claiming the same CMOS bits.
+    items["award_amd_record.rom"] = make_award_amd_record_rom()
+    items["award_amd_record_no_writer.rom"] = make_award_amd_record_rom(
+        with_writer=False)
+    items["award_amd_record_no_getter.rom"] = make_award_amd_record_rom(
+        getter=False)
+    items["award_amd_record_bad_operand.rom"] = make_award_amd_record_rom(
+        aligned=False)
+    items["award_amd_record_collides.rom"] = make_award_amd_record_rom(
+        collide=True)
     items["fseg_ok.bin"] = make_fseg("ok")
     items["fseg_outside.bin"] = make_fseg("outside")
     items["fseg_ambiguous.bin"] = make_fseg("ambiguous")
