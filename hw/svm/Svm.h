@@ -64,6 +64,86 @@
 #define SVM_MSR_VM_CR                0x00000000C0010114ULL
 #define SVM_MSR_VM_HSAVE_PA          0x00000000C0010117ULL
 
+//
+// The rest of the MSR surface this backend takes a position on.  The numbers
+// are the architecture's, not Intel's: the SVM-only ones below
+// (0xC0010114/0xC0010116/0xC0010117) are AMD machine-control MSRs, and they are
+// the ones a guest must never touch - VM_HSAVE_PA names the page the CPU writes
+// the HOST state into at VMRUN.
+//
+#define SVM_MSR_SYSENTER_CS          0x0000000000000174ULL
+#define SVM_MSR_SYSENTER_ESP         0x0000000000000175ULL
+#define SVM_MSR_SYSENTER_EIP         0x0000000000000176ULL
+#define SVM_MSR_TSC                  0x0000000000000010ULL
+#define SVM_MSR_APIC_BASE            0x000000000000001BULL
+#define SVM_MSR_MTRRCAP              0x00000000000000FEULL
+#define SVM_MSR_PAT                  0x0000000000000277ULL
+#define SVM_MSR_MTRR_PHYSBASE0       0x0000000000000200ULL
+#define SVM_MSR_MTRR_FIX64K          0x0000000000000250ULL
+#define SVM_MSR_MTRR_FIX16K          0x0000000000000258ULL
+#define SVM_MSR_MTRR_FIX4K           0x0000000000000268ULL
+#define SVM_MSR_MTRR_DEF_TYPE        0x00000000000002FFULL
+#define SVM_MSR_STAR                 0x00000000C0000081ULL
+#define SVM_MSR_LSTAR                0x00000000C0000082ULL
+#define SVM_MSR_CSTAR                0x00000000C0000083ULL
+#define SVM_MSR_FMASK                0x00000000C0000084ULL
+#define SVM_MSR_SMM_CTL              0x00000000C0010116ULL
+#define SVM_MSR_IGNNE                0x00000000C0010115ULL
+
+//
+// MSRPM geometry (APM Vol. 2 Appendix B, "MSR Permissions Map").  The map is
+// 8 KiB - two VMCB "pages" worth of table, which is why a VMCB names a base and
+// the hardware reads [base, base+0x2000).  Each MSR owns TWO bits: bit 0 = the
+// read permission, bit 1 = the write permission, and a SET bit means "intercept
+// this access".  The MSR space the map covers is cut into four 2 KiB blocks:
+//
+//   0x0000 .. 0x07FF   MSRs 0x0000_0000 .. 0x0000_0FFF
+//   0x0800 .. 0x0FFF   MSRs 0xC000_0000 .. 0xC000_0FFF
+//   0x1000 .. 0x17FF   MSRs 0x0000_1000 .. 0x0000_1FFF
+//   0x1800 .. 0x1FFF   MSRs 0xC001_0000 .. 0xC001_0FFF
+//
+// Anything outside those ranges cannot be intercepted at all: the access
+// executes natively.  That is an architectural limit, not a policy choice, and
+// it is why every MSR this backend cares about is inside one of the four blocks.
+//
+#define SVM_MSRPM_SIZE               0x2000
+#define SVM_MSRPM_READ               0x1
+#define SVM_MSRPM_WRITE              0x2
+
+//
+// Verify with the harness's real decoder.  The Bochs tree this project patches
+// (cpu/svm.cc, SvmInterceptMSR) maps the ranges LINEARLY - 0x0000..0x1FFF to
+// block 0, 0xC000_0000..0xC000_1FFF to block 1, 0xC001_0000..0xC001_1FFF to
+// block 2 - which is not the APM's four-block layout: the 0x1000..0x1FFF range
+// and the 0xC001_0000 range sit 0x800 bytes earlier in the table, and
+// 0xC000_1000..0xC000_1FFF would share the second block on the harness.  The
+// encoder therefore programs BOTH placements for the two affected ranges; on
+// silicon the harness-shaped bit is a stray intercept on an MSR the part does
+// not implement (the handler answers it exactly as the hardware would: #GP(0)),
+// and on the harness the APM-shaped bit is inert.  See docs/SVM_DESIGN.md
+// section 14.5.
+//
+#define SVM_MSRPM_BOCHS_SHIFT        0x800
+
+//
+// IOPM geometry (APM 15.10.1).  One bit per port, 64 Ki ports = 8 KiB, plus one
+// more page so a multi-byte access at the very top of the space stays inside a
+// table the hardware is allowed to read: 12 KiB (3 pages).
+//
+#define SVM_IOPM_SIZE                0x3000
+#define SVM_IOPM_PORTS               0x10000
+#define SVM_IOPM_BIT_LAST            0x2000
+
+//
+// The UART register blocks this backend intercepts and emulates.  Both, not just
+// the one the marker uses: a guest that is offered a serial console must get the
+// same treatment on either port, and the policy has to be a function of the port,
+// not of which test happens to run today.
+//
+#define SVM_IO_COM1_BASE             0x03F8
+#define SVM_IO_COM2_BASE             0x02F8
+#define SVM_IO_UART_PORTS            8
+
 #define SVM_EFER_SVME                BIT12
 #define SVM_EFER_LME                 BIT8    ///< long mode enable (guest-writable)
 #define SVM_EFER_LMA                 BIT10   ///< long mode active (read-only, = LME & CR0.PG)
@@ -741,6 +821,42 @@ typedef struct {
   UINT64              LastCr4Write;
   UINT64              LastCr0Read;    ///< the last value handed to the guest
   UINT64              LastCr3Read;
+
+  //
+  // Phase 5: the MSR intercept shadows and the counters the M3c evidence reads.
+  // A shadow is the GUEST's architectural value; it is never the host's MSR
+  // value, and the handler that answers a read is the only writer of the last
+  // field it reports.  The VMCB save area is the hardware's copy of the same
+  // state for the MSRs that have a VMCB field (EFER, PAT, SYSENTER_*,
+  // STAR/LSTAR/CSTAR/FMASK) - both are updated together, and a mismatch is a
+  // bug the KAT cannot see, so the collect step compares them.
+  //
+  UINT64              MsrEferView;
+  UINT64              MsrPatView;
+  UINT64              MsrStarView;
+  UINT64              MsrLstarView;
+  UINT64              MsrCstarView;
+  UINT64              MsrFmaskView;
+  UINT64              MsrSysenterCsView;
+  UINT64              MsrSysenterEspView;
+  UINT64              MsrSysenterEipView;
+  UINT64              MsrApicBaseView;
+  UINT64              MsrLastReadValue;
+  UINT32              MsrLastRead;
+  UINT32              MsrReads;        ///< MSR read intercepts taken
+  UINT32              MsrWrites;       ///< MSR write intercepts taken
+  UINT32              MsrRefusals;     ///< SVM-control MSRs refused (#GP(0))
+  UINT32              MsrUnknown;      ///< accesses the policy cannot name
+  UINT32              MsrLastRefused;
+  BOOLEAN             MsrInterceptsOn; ///< this VMCB carries MSRPM intercepts
+  UINT32              IoExits;         ///< I/O intercepts taken
+  UINT32              IoWrites;
+  UINT32              IoReads;
+  UINT32              IoUnknown;       ///< ports the policy does not emulate
+  UINT16              IoLastPort;
+  UINT32              IoLastSize;
+  UINT32              IoBytes;         ///< bytes the emulation moved
+  BOOLEAN             IoInterceptsOn;
 } SVM_VCPU;
 
 //
@@ -1105,7 +1221,513 @@ typedef struct {
   CHAR8       FirstFailure[40];
 } SVM_CR_POLICY_RESULT;
 
+//
+// M3c: the MSR/I-O guest.  Data-page layout (dwords; the guest is 32-bit and
+// unpaged, so a data-page offset plus the page's physical address is a complete
+// address for it).  The IDT lives at 0x800 (256 gates, 2 KiB) and the LIDT
+// operand at 0x120, deliberately clear of the records.
+//
+#define SVM_M3C_DATA_EFER_ENTRY   0x100  ///< RDMSR EFER before anything else
+#define SVM_M3C_DATA_EFER_BACK    0x104  ///< RDMSR EFER after the WRMSR
+#define SVM_M3C_DATA_PAT_BACK     0x108  ///< RDMSR PAT after the WRMSR
+#define SVM_M3C_DATA_GP_COUNT     0x10C  ///< the guest's own #GP handler count
+#define SVM_M3C_DATA_CONTINUE     0x110  ///< written after the second refusal
+#define SVM_M3C_DATA_LSR          0x114  ///< the IN from the UART's LSR
+#define SVM_M3C_DATA_IO_SENT      0x118  ///< bytes the guest OUTed
+#define SVM_M3C_DATA_IDTR         0x120  ///< 6-byte LIDT operand (limit, base)
+#define SVM_M3C_DATA_GDT          0x400  ///< 3 descriptors: null, code 0x08, data 0x10
+#define SVM_M3C_DATA_IDT          0x800  ///< 256 interrupt gates
+
+#define SVM_M3C_CODE_ENTRY        0x00
+#define SVM_M3C_CODE_HANDLER      0x400  ///< the #GP(0) handler (well clear of the main code)
+
+//
+// The I/O half of M3c runs the marker at CPL 3, and that is not a stylistic
+// choice.  This harness consults the IOPM only from its legacy `allow_io()`
+// permission path, which the I/O instructions reach when
+// `CR0.PE && (VM86 || CPL > IOPL)` (cpu/io.cc).  A CPL-0 guest with IOPL=0
+// therefore never reaches the map and its I/O executes natively - measured:
+// zero I/O exits, marker on COM1, `HVM_IO` counter 0.  Silicon consults the
+// IOPM for every I/O instruction in a guest regardless of CPL/IOPL, so the
+// production run must drive the ring-3 path to exercise the intercept on both.
+// The CPL-0 variant is kept as the control (no map, no exits, bytes still
+// reach the UART).
+//
+#define SVM_M3C_RING3_CODE        0x200  ///< the ring-3 marker code
+#define SVM_M3C_GDT_LIMIT         0x0027 ///< 5 descriptors
+#define SVM_M3C_SEL_CODE0         0x0008
+#define SVM_M3C_SEL_DATA0         0x0010
+#define SVM_M3C_SEL_CODE3         0x001B
+#define SVM_M3C_SEL_DATA3         0x0023
+
+#define SVM_M3C_EFER_WRITTEN      0x00000801u  ///< SCE|NXE - writable on a K8
+#define SVM_M3C_PAT_WRITTEN       0x00070406u  ///< PA0=6 (UC-), PA4=7 (WB), ...
+#define SVM_M3C_HSAVE_BOGUS       0x12345000u  ///< a page a guest would love to own
+#define SVM_M3C_CONTINUE_VALUE    0xC0DE5678u
+#define SVM_M3C_IO_MARKER         "M3C-IO-OK\n"
+#define SVM_M3C_IO_MARKER_LEN     10
+#define SVM_M3C_GP_VECTOR         13
+#define SVM_M3C_IDT_LIMIT         0x07FFu
+
+typedef struct {
+  BOOLEAN     Attempted;
+  EFI_STATUS  Status;
+  UINT32      CpuIndex;
+  UINT64      VmcbPhysical;
+  UINT64      HsavedPhysical;
+  //
+  // The production run.
+  //
+  UINT64      HostEferAtEntry;   ///< what the HOST's EFER was (never the guest's view)
+  UINT64      HostPatAtEntry;
+  UINT64      HostPatAfter;      ///< must be unchanged: the handler never wrote it
+  UINT64      EferEntry;         ///< the guest's first RDMSR EFER
+  UINT64      EferBack;          ///< after its WRMSR EFER
+  UINT64      PatBack;
+  UINT64      GpCount;           ///< the guest's own #GP handler ran twice
+  UINT64      ContinueMarker;
+  UINT64      Lsr;               ///< the value the IN returned
+  UINT64      IoSent;
+  UINT32      Exits;
+  UINT32      HltExits;
+  UINT32      OtherExits;
+  UINT32      MsrExits;
+  UINT32      MsrReadExits;      ///< counted by the vCPU (reads)
+  UINT32      MsrWriteExits;
+  UINT32      MsrRefusals;
+  UINT32      MsrUnknown;
+  UINT32      IoExits;
+  UINT32      IoReadExits;
+  UINT32      IoWriteExits;
+  UINT32      IoBytes;
+  BOOLEAN     EferShadowed;      ///< the guest read back what it wrote, not the host's
+  BOOLEAN     MsrRefused;        ///< both SVM-control accesses became #GP(0)
+  BOOLEAN     IoEmulated;        ///< every marker byte went through the handler
+  //
+  // Control A: the MSRPM is all zero.  The guest's MSR accesses execute natively,
+  // so it reads the HOST's EFER (SVME set) and VM_CR does not fault.
+  //
+  BOOLEAN     ControlARan;
+  UINT64      ControlAEferEntry;
+  UINT64      ControlAGpCount;
+  UINT32      ControlAMsrExits;
+  //
+  // Control B: the IOPM's serial bits are clear.  The bytes still reach the
+  // UART natively, but no I/O exit is taken.
+  //
+  BOOLEAN     ControlBRan;
+  UINT32      ControlBIoExits;
+  UINT64      ControlBIoSent;
+} SVM_M3C_RESULT;
+
 extern SVM_VCPU  gSvmVcpu[SVM_MAX_VCPU];
+
+// ---------------------------------------------------------------------------
+// Phase 5: the MSRPM and IOPM policies, and the deferred launch.
+// ---------------------------------------------------------------------------
+//
+// WHY A POLICY FUNCTION AND NOT A TABLE OF BYTES
+// ==============================================
+// The VT-x backend states its MSR policy twice: as `mWolfdalePassthroughMsrs[]`
+// (bits cleared -> the access executes natively) and as `mInterceptMsrs[]`
+// (bits set -> the access becomes a VM exit and `HandleMsrRead`/`HandleMsrWrite`
+// answer it from a per-CPU shadow).  The bitmap bytes in between are an
+// *encoding* detail of VMX: 4 KiB, one bit per MSR, four quadrants.
+//
+// The SVM MSRPM is a different encoding of the same decisions - 8 KiB, two bits
+// per MSR (read/write), four 2 KiB blocks - and the IOPM is a third (12 KiB, one
+// bit per port).  Porting bytes would port the encoding, so this backend states
+// the same policy as a table of *rows* (MSR -> intercept read? intercept write?
+// what does the handler do?) and derives both bitmaps from it.  The RX/refusal
+// classes are the VMX handler's classes, named for what they do:
+//
+//   PassThrough   the VT-x bitmap leaves the bits CLEAR: the MSR exists on the
+//                 target and the guest's access must reach the real hardware
+//                 (MTRRs: there is no EPT on a K8, so the guest's memory types
+//                 ARE the machine's).
+//   Shadow        the VT-x bitmap sets the bits and HandleMsrRead/Write answer
+//                 from VMX_CPU_CONTEXT.  Here the shadow lives in SVM_VCPU and,
+//                 for the MSRs the VMCB can carry, in the VMCB save area too.
+//   RefuseSvm    no VT-x twin: an AMD machine-control MSR (VM_CR, SMM_CTL,
+//                 VM_HSAVE_PA).  The access is intercepted on both directions
+//                 and answered with #GP(0), RIP unadvanced - the architectural
+//                 "this register is not yours", which is also what the part
+//                 would do if the guest were running natively and the BIOS had
+//                 locked it.
+//
+// A read-only MSR is a Shadow row with the write bit set and FaultOnWrite, the
+// same distinction `INTERCEPT_MSR.ReadOnly/FaultOnWrite` carries on the VT-x
+// side (MCG_CAP).
+//
+typedef enum {
+  SvmMsrPassThrough = 0,   ///< no intercept: the guest's access is the hardware's
+  SvmMsrShadow,            ///< intercept both directions, answer from the shadow
+  SvmMsrRefuseSvm,         ///< intercept both directions, answer #GP(0)
+  SvmMsrActionCount
+} SVM_MSR_ACTION;
+
+typedef struct {
+  UINT32        Msr;
+  CONST CHAR8   *Name;
+  UINT8         Bits;       ///< SVM_MSRPM_READ | SVM_MSRPM_WRITE
+  SVM_MSR_ACTION Action;
+} SVM_MSR_POLICY_ROW;
+
+typedef struct {
+  UINT32      Msr;
+  UINTN       Offset;       ///< byte offset in the 8 KiB map (APM block)
+  UINTN       HarnessOffset;///< the same bit under the harness's linear layout
+  UINT8       Bits;
+  BOOLEAN     InTable;
+  SVM_MSR_ACTION Action;
+  CONST CHAR8 *Name;
+} SVM_MSR_POLICY_LOOKUP;
+
+//
+// The KAT: both encoders plus every row of both policies, pinned.
+//
+typedef struct {
+  UINT32      Cases;
+  UINT32      Passed;
+  UINT32      Failed;
+  BOOLEAN     Ran;
+  CHAR8       FirstFailure[48];
+  UINT32      MsrRows;
+  UINT32      MsrIntercepted;
+  UINT32      MsrPassThrough;
+  UINT32      IoInterceptedPorts;
+} SVM_MSR_IO_POLICY_RESULT;
+
+#if SSE42HV_SVM_LAUNCH
+/**
+  Classify one MSR the way the VT-x bitmap does, and say where its two bits go
+  in the SVM map.  Pure: no VMCB, no MSR access, no allocation - which is what
+  lets the boot KAT pin every row without a VMRUN.
+**/
+VOID
+SvmMsrPolicyLookup (
+  IN  UINT32                  Msr,
+  OUT SVM_MSR_POLICY_LOOKUP   *Lookup
+  );
+
+/**
+  Write one MSR's permission bits into an 8 KiB MSRPM (APM block AND the
+  harness's block, when they differ - see SVM_MSRPM_BOCHS_SHIFT).
+**/
+VOID
+SvmMsrpmWrite (
+  IN OUT UINT8   *Msrpm,
+  IN     UINT32   Msr,
+  IN     UINT8    Bits
+  );
+
+/**
+  Program the whole MSR map from the policy table.  Everything not in the table
+  is zero: the access executes natively.
+**/
+VOID
+SvmMsrpmEncode (
+  OUT UINT8    *Msrpm,
+  IN  UINTN     Size
+  );
+
+/**
+  Is this port intercepted?  The UART blocks are, everything else is not; see
+  the policy table for why (it is a decision, not an accident).
+**/
+BOOLEAN
+SvmIoPolicyIntercepts (
+  IN UINT16  Port
+  );
+
+/**
+  Program the 12 KiB I/O permissions map.  Bit set = intercept.
+**/
+VOID
+SvmIopmEncode (
+  OUT UINT8   *Iopm,
+  IN  UINTN    Size
+  );
+
+/**
+  Name for a policy row's action, for the log and the KAT.
+**/
+CONST CHAR8 *
+SvmMsrActionName (
+  IN SVM_MSR_ACTION  Action
+  );
+
+/**
+  Pin the MSR and I/O policies and both encoders.  Pure; runs in the launch
+  build with the other self-tests so a policy change has to be a deliberate
+  change here too.
+**/
+VOID
+SvmRunMsrIoPolicySelfTest (
+  OUT SVM_MSR_IO_POLICY_RESULT  *Result
+  );
+
+/**
+  M3c: a guest that reads and writes intercepted MSRs and intercepted I/O
+  ports.  It proves four things at once, each with a control:
+
+    1. RDMSR EFER/WRDSR EFER are intercepts and the guest reads back exactly
+       what it wrote (the shadow), never the host's EFER.
+    2. RDMSR VM_CR and WRMSR VM_HSAVE_PA are intercepted and REFUSED with
+       #GP(0); the guest's own #GP handler runs and the guest continues.
+    3. OUT to the intercepted serial port reaches the real UART through the
+       VMM's emulation (the bytes appear on COM1, from the guest, with the
+       exit count to prove they went through the handler), and IN from the
+       same block is answered by the handler.
+    4. Control A: with the MSRPM programmed as all-pass-through the guest reads
+       the HOST's EFER (SVME set, LME whatever the firmware had) and the VM_CR
+       read does not fault - the map, not the handler, is load-bearing.
+       Control B: with the IOPM serial bit cleared the guest's bytes still reach
+       the UART but no I/O exit is taken.
+
+  The run happens from the DXE image (before ExitBootServices), like every
+  test before it; the deferred launch is what changes that (SvmRunDeferredLaunch).
+**/
+EFI_STATUS
+SvmRunMsrIoGuestTest (
+  OUT SVM_M3C_RESULT  *Result
+  );
+
+EFI_STATUS
+SvmRunMsrIoGuestTestAllCpus (
+  OUT SVM_M3C_RESULT  *Results,
+  OUT UINTN           *CpuCount
+  );
+#endif // SSE42HV_SVM_LAUNCH
+
+//
+// The deferred launch (phase 5, task 2).  All of it is bring-up code: a shipped
+// image has no relocation, no identity map and no SVM instruction.
+//
+#if SSE42HV_SVM_LAUNCH
+/**
+  Build the runtime-surviving copy of this image (the SVM twin of
+  VmxHostPrepare's relocation): allocate EfiReservedMemoryType below 4 GiB,
+  byte-copy, apply the PE/COFF base relocations so the copy's absolute addresses
+  point at the copy, build this backend's own identity page tables from
+  EfiReservedMemoryType, and publish the copy base and the PML4 physical address
+  into the copy.  Called at driver entry, before any guest can run that late.
+
+  The differences from the VT-x twin, both load-bearing:
+    * the identity map is mapped 0..4 GiB with 2 MiB pages and the top 512 MiB of
+      that as UC, and the relocated image is FORCED below 4 GiB - the SVM host
+      CR3 is whatever the driver installs (VMX's is a VMCS host field), so the
+      map has to be built and installed by this backend rather than inherited;
+    * nothing here touches a VMX MSR or the VMX arena: on a K8 those are #GP.
+
+  @param[in] ImageHandle  The driver's own image handle.
+
+  @retval EFI_SUCCESS  The copy exists and its physical addresses are published.
+  @retval other       Nothing was published; the deferred launch must refuse.
+**/
+EFI_STATUS
+SvmHostPrepare (
+  IN EFI_HANDLE  ImageHandle
+  );
+
+/**
+  TRUE when SvmHostPrepare succeeded: a relocated copy exists, so the exit path
+  can outlive ExitBootServices.
+**/
+BOOLEAN
+SvmHostReady (
+  VOID
+);
+
+/**
+  Physical address of this backend's identity PML4, or 0 when it was not built.
+  This is the value the backend loads into CR3 before the first post-EBS VMRUN.
+**/
+UINT64
+SvmHostPml4Physical (
+  VOID
+  );
+
+/**
+  Physical base of the relocated copy, or 0.
+**/
+UINT64
+SvmHostImagePhysical (
+  VOID
+  );
+
+/**
+  Translate an address in the ORIGINAL image into the relocated copy (which is
+  what the exit path runs from).  Returns the original address unchanged when no
+  copy exists or the address is outside the image.
+**/
+UINTN
+SvmHostRelocated (
+  IN UINTN  Address
+  );
+
+/**
+  Publish one scalar into the relocated copy.  A no-op when no copy exists.
+**/
+VOID
+SvmHostSyncScalar (
+  IN VOID   *Variable,
+  IN UINTN  Size
+  );
+
+/**
+  Number of copy-sync fields that differ between the original image and the
+  copy.  Zero is the only acceptable answer before a launch: a drifted field is
+  a forgotten publish, and the exit path would read a stale value.
+**/
+UINTN
+SvmHostCheckCopySync (
+  VOID
+  );
+
+/**
+  Arm the deferred launch: prepare the BSP's VMCB/HSAVE/bitmaps and remember
+  that ExitBootServices must launch.  Allocation happens HERE (at driver entry),
+  never at ExitBootServices.
+**/
+EFI_STATUS
+SvmArmDeferredLaunch (
+  IN EFI_HANDLE  ImageHandle
+  );
+
+/**
+  TRUE when SvmArmDeferredLaunch succeeded.
+**/
+BOOLEAN
+SvmDeferredLaunchArmed (
+  VOID
+  );
+
+/**
+  The launch itself, from the gBS->ExitBootServices wrapper: allocation-free,
+  boot services untouched, TPL raised by the caller.  Captures the calling
+  context as the guest (the firmware and the payload that called
+  ExitBootServices become the guest), installs this backend's identity map as
+  the host CR3, enables SVM, and VMRUNs.  It returns only when the guest stops
+  (HLT or an exit the dispatcher cannot handle) or when the launch failed, so a
+  successful launch turns the caller into a guest and the EBS wrapper below it
+  keeps running in non-root.
+
+  @param[in] BootServicesIntact  TRUE from the EBS wrapper (boot services are
+                                 still usable by the caller), FALSE from the
+                                 notification fallback.
+**/
+EFI_STATUS
+SvmDeferredLaunch (
+  IN BOOLEAN  BootServicesIntact
+  );
+
+/**
+  The signature the ExitBootServices wrapper calls through a relocated address.
+**/
+typedef
+EFI_STATUS
+(*SVM_DEFERRED_LAUNCH_FN) (
+  IN BOOLEAN  BootServicesIntact
+  );
+
+/**
+  Fill the BSP guest VMCB from the LIVE firmware state.  Called by the launch
+  trampoline with the caller's RIP/RSP/RFLAGS, so the guest's first instruction
+  is the instruction after the `call` - the VT-x capture-and-launch design,
+  expressed as a VMCB instead of a VMCS.
+**/
+EFI_STATUS
+SvmLaunchGuestPrepare (
+  IN UINT64  VmcbPhysical,
+  IN UINT64  VmcbVirtual,
+  IN VOID    *GuestState,
+  IN UINTN   CpuIndex,
+  IN UINT64  GuestRip,
+  IN UINT64  GuestRsp,
+  IN UINT64  GuestRflags
+  );
+
+/**
+  The deferred launch's trampoline: capture the caller's context, ask
+  SvmLaunchGuestPrepare() to build the VMCB, then VMRUN.  Returns only on
+  failure or when the guest stops; the return value is the dispatcher's
+  decision (0 = the guest halted cleanly).
+
+  @param[in] VmcbPhysical  Physical address of the prepared VMCB.
+  @param[in] VmcbVirtual   Host VA of the same page (identity mapped).
+  @param[in] GuestState    This CPU's GUEST_CPU_STATE slot.
+  @param[in] CpuIndex      Logical CPU index.
+**/
+UINTN
+AsmSvmLaunchGuest (
+  IN UINT64  VmcbPhysical,
+  IN UINT64  VmcbVirtual,
+  IN VOID    *GuestState,
+  IN UINTN   CpuIndex
+  );
+
+/**
+  The instruction after the launch trampoline's `vmrun`: VM_HSAVE_PA.RIP at the
+  first #VMEXIT of a deferred launch, and the twin of AsmSvmVmrunReturnPc.
+**/
+extern UINT8  AsmSvmLaunchReturnPc[];
+
+/**
+  Give this CPU its per-CPU block (VMCB, HSAVE, IOPM, MSRPM, guest pages) and
+  publish the six physical addresses.  Public wrapper over the static
+  SvmVcpuPrepare() so the deferred-launch arming path in SvmHost.c can call it.
+**/
+EFI_STATUS
+SvmVcpuPrepareForLaunch (
+  IN UINTN  CpuIndex
+  );
+
+/**
+  Re-seed the guest-visible CR and MSR views from the VMCB.  Called after a VMCB
+  is filled from live state, so every value the exit path answers a read from
+  starts as the guest's launch state.
+**/
+VOID
+SvmVcpuViewsFromVmcb (
+  IN OUT SVM_VCPU  *Vcpu
+  );
+
+/**
+  Fill one flat segment record (selector, attributes, 4 GiB limit, base 0).
+  Shared by every VMCB builder in this backend and by the launch path.
+**/
+VOID
+SvmFillFlatSegment (
+  IN OUT SVM_SEGMENT  *Segment,
+  IN     UINT16        Selector,
+  IN     UINT16        Attrib
+  );
+
+/**
+  Note one #VMEXIT of a DEFERRED-LAUNCH guest.  A no-op for every pre-EBS test
+  run (the launch is not armed then), so the dispatcher can call it
+  unconditionally.
+**/
+VOID
+SvmLaunchNoteExit (
+  IN UINT32  ExitCode
+  );
+
+/**
+  The deferred launch's record, for the log line the launch prints before it
+  hands over: the guest's entry RIP and CR3, the host CR3 installed for the exit
+  path, and the exits observed so far.
+**/
+VOID
+SvmLaunchEvidence (
+  OUT UINT64  *GuestRip,
+  OUT UINT64  *GuestCr3,
+  OUT UINT64  *HostIdentityCr3,
+  OUT UINT64  *Exits
+  );
+#endif // SSE42HV_SVM_LAUNCH
+
 
 #if SSE42HV_SVM_LAUNCH
 /**

@@ -1,5 +1,6 @@
 #/// @file
-#  SVM (AMD-V) exit trampoline: the GPR/XMM spill-restore around VMRUN.
+#  SVM (AMD-V) exit trampoline: the GPR/XMM spill-restore around VMRUN, and the
+#  capture-and-launch entry the deferred launch uses.
 #
 #  WHY THIS FILE EXISTS
 #  ====================
@@ -23,9 +24,26 @@
 #/      returns 0 -> restore the GPR/XMM file from GuestState and VMRUN again
 #/      otherwise -> return (the guest halted, or the exit could not run)
 #
-#  The dispatcher writes the (possibly emulator-updated) RAX/RSP/RIP/RFLAGS back
-#  into the VMCB, which is where VMRUN reads them from - that is how an emulated
-#  POPCNT's result reaches the guest.
+#  TWO ENTRY POINTS, ONE EXIT PATH
+#  ==============================
+#  AsmSvmRunLoop() launches a guest whose state was built by the test code: it
+#  loads the GPR/XMM file from GuestState and VMRUNs.
+#
+#  AsmSvmLaunchGuest() is the deferred launch (SvmHost.c).  Its guest is the
+#  context that CALLED it - the firmware and the payload that reached
+#  ExitBootServices - so it must NOT load registers from GuestState: it captures
+#  the caller's RIP/RSP/RFLAGS, has SvmLaunchGuestPrepare() fill the VMCB from
+#  the LIVE CPU state, restores the caller's non-volatile registers and VMRUNs.
+#  The guest's first instruction is then the instruction after the `call`, in
+#  guest mode, with the caller's register file - exactly what the VT-x
+#  AsmVmxLaunchTrampoline does with a VMCS.
+#
+#  Both entry points keep their four argument slots at the same frame offsets
+#  (0x00 VmcbPhysical, 0x08 VmcbVirtual, 0x10 GuestState, 0x18 CpuIndex) and a
+#  stop-kind slot at 0x20, so ONE spill/dispatch block serves both and each has
+#  its own unwind (the frames differ in size).  The first #VMEXIT of a launch
+#  lands at AsmSvmLaunchReturnPc; every later one lands at AsmSvmVmrunReturnPc,
+#  because the resume path VMRUNs from the loop's own instruction.
 #
 #  ABI: every C function this file calls is EFIAPI, which EDK II defines as the
 #  Microsoft x64 convention on GCC and clang alike (first argument in RCX).  The
@@ -89,6 +107,13 @@
 .set VMCB_RSP,    0x5D8
 .set VMCB_RAX,    0x5F8
 
+# Shared frame slots (both entry points).
+.set F_VMCB_PA,    0x00
+.set F_VMCB_VA,    0x08
+.set F_GUEST_STATE, 0x10
+.set F_CPU_INDEX,  0x18
+.set F_STOP_KIND,  0x20
+
 # -----------------------------------------------------------------------------
 # UINTN AsmSvmRunLoop(UINT64 VmcbPhysical, VOID *VmcbVirtual,
 #                     VOID *GuestState, UINTN CpuIndex)
@@ -111,10 +136,12 @@ ASM_PFX(AsmSvmRunLoop):
     push   %r14
     push   %r15
     sub    $0x40, %rsp
-    mov    %rcx, 0x00(%rsp)        # VmcbPhysical (VMRUN's RAX operand)
-    mov    %rdx, 0x08(%rsp)        # VmcbVirtual (host VA, 1:1 mapped)
-    mov    %r8,  0x10(%rsp)        # GuestState (&gGuest[CpuIndex])
-    mov    %r9,  0x18(%rsp)        # CpuIndex
+    mov    %rcx, F_VMCB_PA(%rsp)     # VmcbPhysical (VMRUN's RAX operand)
+    mov    %rdx, F_VMCB_VA(%rsp)     # VmcbVirtual (host VA, 1:1 mapped)
+    mov    %r8,  F_GUEST_STATE(%rsp) # GuestState (&gGuest[CpuIndex])
+    mov    %r9,  F_CPU_INDEX(%rsp)   # CpuIndex
+    movq   $0,   F_STOP_KIND(%rsp)   # 0 = a test guest (loop unwind)
+
     #
     # Record the host RSP at the VMRUN instruction.  VM_HSAVE_PA.RSP must equal
     # it, which is one of the three checks the driver's evidence compares - it
@@ -122,7 +149,8 @@ ASM_PFX(AsmSvmRunLoop):
     # driver programmed.  RSP is constant from here to the `vmrun`.
     #
     lea    ASM_PFX(gSvmVmrunRsp)(%rip), %rax
-    mov    %rsp, (%rax,%r9,8)
+    mov    %r9, %rcx
+    mov    %rsp, (%rax,%rcx,8)
 
     jmp    .Lenter
 
@@ -132,7 +160,7 @@ ASM_PFX(AsmSvmRunLoop):
 # registers (RAX at the `vmrun` is the VMCB physical address).
 # -----------------------------------------------------------------------------
 .Lenter:
-    mov    0x10(%rsp), %r11        # GuestState
+    mov    F_GUEST_STATE(%rsp), %r11
     movdqu G_XMM0 + 0*16(%r11), %xmm0
     movdqu G_XMM0 + 1*16(%r11), %xmm1
     movdqu G_XMM0 + 2*16(%r11), %xmm2
@@ -164,18 +192,123 @@ ASM_PFX(AsmSvmRunLoop):
     mov    G_R14(%r11), %r14
     mov    G_R15(%r11), %r15
     mov    G_R11(%r11), %r11       # last: R11 is the pointer until here
-    mov    0x00(%rsp), %rax        # VMRUN takes the VMCB physical address in RAX
+    mov    F_VMCB_PA(%rsp), %rax   # VMRUN takes the VMCB physical address in RAX
     vmrun
 
 # -----------------------------------------------------------------------------
-# #VMEXIT lands here.  HSAVE.RIP is the address of this instruction, so the
-# label is exported: the driver compares the page's RIP field against it.
-# RSP is the frame again; the other GPRs hold the guest's values.
+# #VMEXIT from the loop's VMRUN lands here.  HSAVE.RIP is the address of this
+# instruction, so the label is exported: the driver compares the page's RIP
+# field against it.
 # -----------------------------------------------------------------------------
 ASM_GLOBAL ASM_PFX(AsmSvmVmrunReturnPc)
 ASM_PFX(AsmSvmVmrunReturnPc):
-    mov    %r11, 0x20(%rsp)        # guest R11 (R11 becomes our scratch pointer)
-    mov    0x10(%rsp), %r11        # GuestState
+    jmp    .Lspill
+
+# -----------------------------------------------------------------------------
+# UINTN AsmSvmLaunchGuest(UINT64 VmcbPhysical, VOID *VmcbVirtual,
+#                         VOID *GuestState, UINTN CpuIndex)
+#
+# Frame (RSP-relative; 0x88 bytes plus the return address):
+#   0x00 VmcbPhysical   0x08 VmcbVirtual   0x10 GuestState   0x18 CpuIndex
+#   0x20 stop kind (=1) 0x28 pad
+#   0x30 captured RFLAGS  0x38 captured RSP  0x40 captured RIP
+#   0x48 saved R15  0x50 R14  0x58 R13  0x60 R12
+#   0x68 saved RDI  0x70 RSI  0x78 RBX  0x80 RBP
+#   0x88 return address
+# -----------------------------------------------------------------------------
+ASM_GLOBAL ASM_PFX(AsmSvmLaunchGuest)
+ASM_PFX(AsmSvmLaunchGuest):
+    #
+    # Capture the caller's context BEFORE touching any register the guest will
+    # continue with: [RSP] is the return address - the guest's first
+    # instruction - and RSP+8 is the stack the continuation expects.
+    #
+    mov    (%rsp), %rax            # captured RIP
+    lea    0x8(%rsp), %r10         # captured RSP
+    pushfq
+    pop    %r11                    # captured RFLAGS
+
+    push   %rbp
+    push   %rbx
+    push   %rsi
+    push   %rdi
+    push   %r12
+    push   %r13
+    push   %r14
+    push   %r15
+    push   %rax                    # 0x40 captured RIP
+    push   %r10                    # 0x38 captured RSP
+    push   %r11                    # 0x30 captured RFLAGS
+    sub    $0x30, %rsp
+    mov    %rcx, F_VMCB_PA(%rsp)
+    mov    %rdx, F_VMCB_VA(%rsp)
+    mov    %r8,  F_GUEST_STATE(%rsp)
+    mov    %r9,  F_CPU_INDEX(%rsp)
+    movq   $1,   F_STOP_KIND(%rsp) # 1 = a launch guest (launch unwind)
+
+    #
+    # Record the host RSP at the VMRUN instruction (same evidence as the loop's).
+    #
+    lea    ASM_PFX(gSvmVmrunRsp)(%rip), %rax
+    mov    %r9, %rcx
+    mov    %rsp, (%rax,%rcx,8)
+
+    #
+    # SvmLaunchGuestPrepare(VmcbPhysical, VmcbVirtual, GuestState, CpuIndex,
+    #                       GuestRip, GuestRsp, GuestRflags)
+    # MS x64: RCX, RDX, R8, R9 then three stack arguments; the caller reserves
+    # 32 bytes of home space and RSP must be 16-byte aligned before the call.
+    #
+    sub    $0x40, %rsp
+    mov    0x40+F_VMCB_PA(%rsp),     %rcx
+    mov    0x40+F_VMCB_VA(%rsp),     %rdx
+    mov    0x40+F_GUEST_STATE(%rsp), %r8
+    mov    0x40+F_CPU_INDEX(%rsp),   %r9
+    mov    0x40+0x40(%rsp), %rax           # captured RIP
+    mov    %rax, 0x20(%rsp)
+    mov    0x40+0x38(%rsp), %rax           # captured RSP
+    mov    %rax, 0x28(%rsp)
+    mov    0x40+0x30(%rsp), %rax           # captured RFLAGS
+    mov    %rax, 0x30(%rsp)
+    call   ASM_PFX(SvmLaunchGuestPrepare)
+    add    $0x40, %rsp
+    test   %eax, %eax
+    jnz    .Llaunch_return
+
+    #
+    # Restore the caller's non-volatile registers (the C call preserved them by
+    # ABI, and this frame saved them at entry), then VMRUN.  The guest continues
+    # at the captured RIP with this register file: the launch is a capture of
+    # the caller, not a synthetic context.
+    #
+    mov    0x48(%rsp), %r15
+    mov    0x50(%rsp), %r14
+    mov    0x58(%rsp), %r13
+    mov    0x60(%rsp), %r12
+    mov    0x68(%rsp), %rdi
+    mov    0x70(%rsp), %rsi
+    mov    0x78(%rsp), %rbx
+    mov    0x80(%rsp), %rbp
+    mov    F_VMCB_PA(%rsp), %rax
+    vmrun
+
+# -----------------------------------------------------------------------------
+# The launch guest's FIRST #VMEXIT lands here (HSAVE.RIP); later ones land at
+# AsmSvmVmrunReturnPc, because the resume path VMRUNs from the loop's own
+# instruction.  Both spill into the shared block below.
+# -----------------------------------------------------------------------------
+ASM_GLOBAL ASM_PFX(AsmSvmLaunchReturnPc)
+ASM_PFX(AsmSvmLaunchReturnPc):
+    jmp    .Lspill
+
+# -----------------------------------------------------------------------------
+# The shared spill/dispatch block.  Reached with RSP on one of the two frames
+# (whose first four slots are identical) and every GPR holding the GUEST's
+# value.
+# -----------------------------------------------------------------------------
+.Lspill:
+    mov    %r11, 0x28(%rsp)        # guest R11 (R11 becomes our scratch pointer)
+    mov    F_GUEST_STATE(%rsp), %r11
 
     mov    %rbx, G_RBX(%r11)
     mov    %rcx, G_RCX(%r11)
@@ -190,14 +323,14 @@ ASM_PFX(AsmSvmVmrunReturnPc):
     mov    %r13, G_R13(%r11)
     mov    %r14, G_R14(%r11)
     mov    %r15, G_R15(%r11)
-    mov    0x20(%rsp), %rax
+    mov    0x28(%rsp), %rax
     mov    %rax, G_R11(%r11)
 
     #
     # The three registers the CPU saved for us.  RAX at this point is the HOST
     # RAX (the VMCB physical address VMRUN was given), not the guest's.
     #
-    mov    0x08(%rsp), %rcx        # VmcbVirtual
+    mov    F_VMCB_VA(%rsp), %rcx
     mov    VMCB_RAX(%rcx), %rax
     mov    %rax, G_RAX(%r11)
     mov    VMCB_RSP(%rcx), %rax
@@ -229,21 +362,21 @@ ASM_PFX(AsmSvmVmrunReturnPc):
     # 0x28 of stack: the 32-byte Microsoft x64 home area plus the 8 bytes that
     # take RSP from 8-mod-16 to the 16-byte alignment a call site needs.
     #
-    mov    0x08(%rsp), %rcx
-    mov    0x10(%rsp), %rdx
-    mov    0x18(%rsp), %r8
+    mov    F_VMCB_VA(%rsp), %rcx
+    mov    F_GUEST_STATE(%rsp), %rdx
+    mov    F_CPU_INDEX(%rsp), %r8
     sub    $0x28, %rsp
     call   ASM_PFX(SvmExitDispatch)
     add    $0x28, %rsp
     test   %eax, %eax
-    jnz    .Lstop
-    jmp    .Lenter
+    jz     .Lenter
+    cmpq   $1, F_STOP_KIND(%rsp)
+    je     .Llaunch_return
 
-.Lstop:
     #
-    # The dispatcher's return value stays in RAX: the C caller reads it.  The
-    # host registers it saved in the prologue are put back here, because at this
-    # point they hold the guest's values.
+    # The test-guest unwind.  The dispatcher's return value stays in RAX: the C
+    # caller reads it.  The host registers saved in the prologue are put back
+    # here, because at this point they hold the guest's values.
     #
     add    $0x40, %rsp
     pop    %r15
@@ -254,6 +387,24 @@ ASM_PFX(AsmSvmVmrunReturnPc):
     pop    %rsi
     pop    %rbp
     pop    %rbx
+    ret
+
+# -----------------------------------------------------------------------------
+# The launch unwind (also the prepare-failure path, where RAX already holds the
+# status).  RAX is preserved across the restore in R11D, which is volatile.
+# -----------------------------------------------------------------------------
+.Llaunch_return:
+    mov    %eax, %r11d
+    mov    0x48(%rsp), %r15
+    mov    0x50(%rsp), %r14
+    mov    0x58(%rsp), %r13
+    mov    0x60(%rsp), %r12
+    mov    0x68(%rsp), %rdi
+    mov    0x70(%rsp), %rsi
+    mov    0x78(%rsp), %rbx
+    mov    0x80(%rsp), %rbp
+    add    $0x88, %rsp
+    mov    %r11d, %eax
     ret
 
 #endif // SSE42HV_SVM_LAUNCH

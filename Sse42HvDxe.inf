@@ -79,6 +79,7 @@
   # to 0, so the shipped profiles contain no SVM instruction.
   #
   Svm.c
+  SvmHost.c
   Svm.h
   SvmDecode.c
   SvmDecode.h
