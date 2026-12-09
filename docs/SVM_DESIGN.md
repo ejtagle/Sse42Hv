@@ -4,8 +4,9 @@ Status: **branch started, scaffold landed, and the minimal VMRUN test runs
 in Bochs on both a K8-class (no NPT) and a K10-class model. No OS has booted
 on it yet, and it has not run on real hardware.**
 Branch `feat/svm-amd-v`, based on `origin/master` `fda9ea2` (2026-12-08,
-which already carries the DUET BlockIo revert `f5eec94`; master was at
-`fe199e5` when this work was scoped).
+which already carries the DUET BlockIo revert `f5eec94`).  The remote advanced
+to `7c97e52` (one unrelated `docs(bios)` commit) while this branch was being
+written; the branch deliberately stays on the earlier tip it was cut from.
 
 This document is the design and the honest plan, not a claim of support.
 It answers four questions:
@@ -636,7 +637,8 @@ Open questions to answer with the harness before hardware:
 | Launch build | `out/svm-launch2/` (`-SvmLaunch`), 630,560 bytes, SHA256 `A3EBF949...13DF157`, 0 warnings, 57 s; all six SVM instructions present (`vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) |
 | OVMF arm | `out/svm-rig/OVMF-ci-launcher.fd`, 4,194,304 bytes, SHA256 `C8990E63...D725E0`, CI launcher + the `-SvmLaunch` driver embedded |
 | Bochs SVM build | scratch tree `tmp/svm-bochs`, `BX_SUPPORT_SVM 1`, `bochs.exe` built (MSVC v143, Release x64) |
-| VMRUN observed | **yes, twice**: K8 (`turion64_tyler`, NPT=0) and K10 (`phenom_8650_toliman`, NPT=1) models, `EXITCODE 0x72` then `0x78`, guest `RAX=0x80000001`, RIP `0x3EDF4005` then `0x3EDF4007`; see `out/svm-k8-launch-evidence.txt` and §7.5 |
+| VMRUN observed | **yes, twice**: K8 (`turion64_tyler`, NPT=0) and K10 (`phenom_8650_toliman`, NPT=1) models, `EXITCODE 0x72` then `0x78`, guest `RAX=0x80000001`, RIP `0x3EDF4005` then `0x3EDF4007`; see `docs/logs/svm-k8-launch-com2.txt` and §7.5 |
+| VT-x regression | **not re-run locally in this round.** The branch is additive (one vendor branch before the Intel gate; no Intel handler changed) and the prod build + ISA guard are green, but the local OVMF rebuild for the Intel arm stalled inside EDK2's `Trim` step and was abandoned rather than left half-built. The existing CI arms (`rig.yml` launcher/Linux arms) remain the authoritative gate for "VT-x still green". |
 
 ## Appendix B: references
 
