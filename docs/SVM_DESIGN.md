@@ -1953,8 +1953,9 @@ and `83/83` after it; the boot KAT then measured the same in Bochs:
 ### 15.8 Past the KAT: armed, relocated, identity-mapped, and the new gate
 
 With 83/83 the entry path continues into the arming step phase 5b listed as
-unexercised.  The same run measured (full COM2 in
-`docs/logs/svm-k8-m3c-policy-com2.txt`):
+unexercised.  The same run measured (full COM2, the driver log, in
+`docs/logs/svm-k8-m3c-policy-com2.txt`; the launcher's COM1 in
+`docs/logs/svm-k8-m3c-policy-com1.txt`):
 
 ```
 [Sse42Hv] SVM: launch copy orig=0x3EC2C000 new=0x3EB12000 size=0x11A000,
