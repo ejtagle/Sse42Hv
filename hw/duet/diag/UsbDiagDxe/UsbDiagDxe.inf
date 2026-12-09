@@ -1,0 +1,67 @@
+## @file
+#  DUET USB enumeration diagnostic (DIAGNOSTIC BUILD ONLY).
+#
+#  This driver exists to answer one question on a machine where the firmware
+#  enumerated no volume: which of the five worlds is it?
+#
+#    1. no PCI USB controller found           -> PCI/driver, not USB
+#    2. controller present, driver not bound  -> dispatch/depex/FV contents
+#    3. driver bound, no port connected       -> controller init / port routing
+#    4. port connected, no UsbIo handle       -> UsbBus / descriptor / set-address
+#    5. UsbIo present, no BlockIo/volume      -> mass storage / partition / FAT
+#
+#  It is NOT part of the shipped firmware volume and must not be added to
+#  DuetPkg.fdf.  hw/duet/build_usb_diag.ps1 adds it to a diagnostic-only
+#  variant of the volume.
+#
+#  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+#
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = UsbDiagDxe
+  FILE_GUID                      = 8E4C1A72-5B3D-4F06-9C2E-71D0A5B8E643
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UsbDiagEntry
+
+[Sources]
+  UsbDiagDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  IntelFrameworkPkg/IntelFrameworkPkg.dec
+  DuetPkg/DuetPkg.dec
+
+[LibraryClasses]
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiDriverEntryPoint
+  BaseLib
+  BaseMemoryLib
+  PrintLib
+  DebugLib
+  MemoryAllocationLib
+  IoLib
+  TimerLib
+
+[Protocols]
+  gEfiPciIoProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiDiskIoProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiUsb2HcProtocolGuid
+  gEfiUsbIoProtocolGuid
+  gEfiSimpleTextInputExProtocolGuid
+  gEfiSimplePointerProtocolGuid
+  gEfiUsbHcProtocolGuid
+
+[Guids]
+  gEfiGlobalVariableGuid
+
+[Depex]
+  TRUE

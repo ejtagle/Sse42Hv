@@ -100,11 +100,12 @@ same stick had just booted the machine.  A driver that had published a block
 device but recorded zero reads was not the path the firmware volume was being
 read through; the native USB stack was.  Two independent storage stacks on a
 board whose legacy USB emulation owns the controller before DXE can disagree
-about the same disk (and DUET's EHCI driver, while bound, sets the EHCI
-"turn off legacy support" bit - the PCD that did it,
-`PcdTurnOffUsbLegacySupport`, is gone with its only consumers).  The native
-stacks are therefore pruned, not merely disabled: whatever the firmware's
-INT 13h reports is the only thing DUET can see.
+about the same disk.  The native stacks are therefore pruned, not merely
+disabled: whatever the firmware's INT 13h reports is the only thing DUET can
+see.  Pruning is a shipped-path decision, not a verdict on the drivers:
+patch 0009 restores the `PcdTurnOffUsbLegacySupport` handoff so a later
+re-add can take the controllers, and `hw/duet/diag` is the instrument that
+names which world a board is in.
 
 ### `0008-duetpkg-int13-blockio-single-path.patch`
 
@@ -273,6 +274,20 @@ on `gSse42HvUsbNativePolicyProtocolGuid`:
   instead of the stock set-bit-and-hope path.  If the BIOS refuses to release
   the semaphore the binding fails **before** `CONFIGFLAG` is set, so the
   controller is left to the BIOS rather than half-taken.
+  The PCD section is load bearing: `EhciDxe`'s `EhcClearLegacySupport()`
+  (`Ehci.c:1917`) and `UhciDxe`'s `UhciTurnOffUsbEmulation()` (`Uhci.c:1692`)
+  are both compiled in only when this FeaturePcd is TRUE, and
+  `MdeModulePkg.dec` defaults it to **FALSE**.  Without it a re-added native
+  stack never performs the handoff, the UEFI driver resets a controller it
+  does not own and no USB volume appears - silently, because every non-DxeMain
+  module links `BaseDebugLibNull`.  That is why the DSC section carries a
+  **DO NOT DELETE** comment and `build_usb_diag.ps1` fails if it is missing.
+  `-LegacyPcdOff` exists only for the A/B measurement.  The handoff is one
+  global flag: "clear EHCI, leave UHCI's emulation alone" needs a per-controller
+  code change, documented as a known limitation.  The separate
+  `0009-duetpkg-restore-usb-legacy-handoff-pcd.patch` that landed on master
+  before this branch merged is therefore superseded by this patch and is not
+  in `series`.
 * the index/order of the drivers in the FV is the pre-0008 one: `UhciDxe`,
   `EhciDxe`, `UsbBusDxe`, `UsbKbDxe`, `UsbMassStorageDxe`.
 

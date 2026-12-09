@@ -307,7 +307,7 @@ jobs:
       # alter them (verified by hashing the extracted blob against the commit).
       # Every native command's output is echoed and a failure throws with the
       # exit code, so the next failure names its own cause instead of vanishing.
-      - name: Fetch edk2-stable201808 and apply the eight DUET patches
+      - name: Fetch edk2-stable201808 and apply the nine DUET patches
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"

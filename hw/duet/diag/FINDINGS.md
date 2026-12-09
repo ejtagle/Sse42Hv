@@ -1,0 +1,253 @@
+# Native USB on DUET: what the artefacts say, and the instrument that settles it
+
+Round 2026-12-09.  Scope: **diagnosis**, not a re-land.  The brief that opened
+the round assumed the native USB stack had been removed because binding EHCI
+clears the BIOS's legacy bit; the record says otherwise, and the user's field
+observation ("with the USB stack present on the EDK, no volumes were
+enumerated at all") is the fact to explain.
+
+Everything below is either **measured** (byte counts, hashes, Bochs screens,
+run ids) or **read** (source/DEC/FDF/PCD values).  Nothing is inferred about
+the board: no board was available in this round.
+
+## 1. Was the stack in the firmware volume at all?  Yes — measured
+
+The pre-removal volume is still in git (`hw/blobs/duet/fv/DUETEFIMAINFV.Fv` at
+`ffa4d29`, 1,048,576 B, sha256 `999D54D8…F0699`).  Enumerating its FFS files
+(`/opt` none; the tree's `.inf` FILE_GUIDs were used to name each file):
+
+```
+0x0B88C8  UhciDxe.inf               16,412
+0x0BC8E8  EhciDxe.inf               19,292
+0x0C1448  UsbBusDxe.inf             19,996
+0x0C6268  UsbKbDxe.inf              15,196
+0x0C9DC8  UsbMassStorageDxe.inf     13,948
+0x0B1B28  ScsiDisk.inf              28,060   (+ ScsiBus, AtaBus, AtaAtapiPassThru)
+0x0E3628  BiosBlockIoDxe.inf        12,308   (the CSM INT13 thunk of that round)
+0x0E6640  Fat.inf                   28,604
+0x0D8D48  DiskIoDxe.inf              8,188
+0x0DB9C8  PartitionDxe.inf          15,388
+```
+
+So the "no volumes" observation was **not** made on an image without USB
+drivers.  The same stack, in Bochs, enumerated a USB-HDD, installed four
+`BlockIo` handles (two disks: whole disk + partition), mounted two FAT32
+volumes and booted DUET from the stick
+(`hw/docs/out/Sse42_HV_DUET_USBDIAG.md` §2-§3, image sha `FA936598…`).
+
+Consequences for the four mechanisms on the checklist:
+
+| # | mechanism | verdict |
+|---|---|---|
+| 1 | companion driver missing from the FV | **not this image**: UHCI and EHCI are both present.  Note: `edk2-stable201808` has **no `OhciDxe` at all** (only `UhciDxe`, `EhciDxe`, `XhciDxe`), so an OHCI board would genuinely have no native driver — irrelevant to an ICH7 board. |
+| 2 | BDS asked too early | **not a race**: `UsbBusDxe` (201808) enumerates *synchronously* inside `UsbBusStart()`, with `gBS->Stall()` delays and no timer event, so by the time `ConnectController` returns the device is there or it is not. |
+| 2b | BDS never connects the controller (`BootOrder` gate) | **measured and rejected**: patch 0006 made `BdsLibConnectAll()` unconditional in `BdsEntry.c:202`, and a rebuilt volume with that hunk reverted (`-PreFixedBds`) produced the *same* screen — a `UsbIo` appeared at 17.0 s in both.  DUET's console device path list also contains `gUsbClassKeyboardDevicePath` (`DuetPkg/Library/DuetBdsLib/PlatformData.c:48`), so `BdsLibConnectAllDefaultConsoles()` connects the host controllers on its own. |
+| 3 | SMM / legacy-support handoff | **was a live defect in the tree this round found**; fixed in patch 0009, see §3. |
+| 4 | controller not visible / device elsewhere | the instrument answers this per port, see §2. |
+
+## 2. The instrument: `DuetPkg/UsbDiagDxe` (diagnostic build only)
+
+`hw/duet/diag/UsbDiagDxe` + `hw/duet/build_usb_diag.ps1`.  It paints an 80×25
+report at `0xB8000` (photograph it), mirrors it to COM1 (polled, bounded), and
+freezes the CPU at t=25 s so nothing repaints over the evidence.  Per PCI USB
+controller it prints location, id, prog-if, BAR0 (with `?:` = unprogrammed
+BAR), **whether `EFI_USB2_HC_PROTOCOL` is installed** (= a host-controller
+driver bound), and the firmware's own root-hub view
+(`GetCapability`/`GetRootHubPortStatus`: connected/enabled/speed/owner/change);
+then the `UsbIo` list with each interface's **class/subclass/protocol**, the
+`BlockIo`/`SimpleFileSystem`/`DiskIo`/`SimpleTextInputEx` counts, the sample at
+which each count first became non-zero, and a single verdict line naming the
+world:
+
+| verdict | evidence on screen |
+|---|---|
+| `WORLD 1` | `CTRL=0` |
+| `WORLD 2` | controllers, `NO-DRIVER` |
+| `WORLD 3` | `bound`, `conn=0` on every port |
+| `WORLD 4` | `conn≥1`, `USBIO=0` |
+| `WORLD 5` | `USBIO≥1`, `SFS=0` |
+| `OK` | a volume exists |
+
+### Measured in Bochs 3.1 (USB-enabled build, SeaBIOS), volume image F
+
+`Efildr20` built from the diagnostic volume (917,504 B FV, free 18,096 B):
+
+```
+SSE42HV USB DIAG v1  DUET FV  t=25.0s samples=50  FINAL
+CTRL=1 bound=1 connected-ports=1 | USBIO=2 BLOCKIO=0(part=0) SFS=0 DISKIO=0
+C0 00:01.2 UHCI 8086:7020 bound ports=2 conn=1
+    P1 C1 E1 s:full ONR chg:00
+FIRST-SEEN usbio=17.0s blkio=never sfs=never
+u0 cls=3/1/1 vid=04B4 pid=0101 2.1/Pci(1,2)/USB(0,0)/
+u1 cls=8/6/80 vid=0000 pid=0000 2.1/Pci(1,2)/USB(1,0)/
+INPUT ConIn-devices=4 pointer=1 (ConSplitter is 1 of them)
+WORLD 5: UsbIo present, NO SimpleFileSystem volume
+```
+
+and the EHCI machine (5 controllers: four UHCI + one EHCI):
+
+```
+CTRL=5 bound=5 connected-ports=0 | USBIO=1 BLOCKIO=0 ...
+C4 00:02.7 EHCI 8086:24CD bound ports=6 conn=0
+FIRST-SEEN usbio=18.5s blkio=never sfs=never
+INPUT ConIn-devices=3 pointer=1
+WORLD 3: driver bound, NO root-hub port reports a connection
+```
+
+Both screens are the instrument working: it names the controller, the bound
+driver, the port state and the missing producer.
+
+**CORRECTION (2026-12-09, release round): `cls=8/6/80` was decimal 80 = 0x50,
+not UAS.**  The row printed the protocol with `%d`, and the Bochs disk model
+reports the Bulk-Only interface, protocol **0x50**; decimal 80 is that same
+value.  The earlier reading of this screen ("the model gave 8/6/80, UAS, and
+the driver skipped it") was wrong, and so was the inference that a UAS stick
+would explain the board's `No media found`.  The instrument now prints class,
+subclass and protocol in **hex** (`cls=08/06/50`) and prints the two
+mass-storage verdicts in words (non-BOT protocol vs BOT-present-but-no-volume),
+so this misreading cannot recur.  The `WORLD 5` in the run above is a BOT
+interface on a **UHCI full-speed** model that produced no BlockIo: the
+protocol is the one the driver wants, so the failure is in `Start()`, the BOT
+reset/media state, the partition table or FAT - not a protocol mismatch.  On
+the EHCI model the same device enumerated and then the model dropped the port
+(`WORLD 3`); the 2026-12-05 probe with `speed:high, proto:bbb` bound it (four
+`BlockIo`, two volumes), so neither screen is evidence about the board.
+
+The 2026-12-05 probe with the same Bochs build and `speed:high, proto:bbb` did
+bind (four `BlockIo`, two volumes, booted from the stick), so the UHCI
+full-speed result is a harness limitation of *this* configuration, not a
+firmware finding - it is recorded as such, not as evidence about the board.
+
+## 3. The legacy-support handoff is PCD-gated, and the current tree disables it
+
+`MdeModulePkg/Bus/Pci/EhciDxe/Ehci.c:1917`:
+
+```c
+if (FeaturePcdGet (PcdTurnOffUsbLegacySupport)) {
+  EhcClearLegacySupport (Ehc);      // clear BIOS Owned Semaphore in USBLEGSUP
+}
+```
+
+and the same gate on UHCI (`MdeModulePkg/Bus/Pci/UhciDxe/Uhci.c:1692` →
+`UhciTurnOffUsbEmulation()` → clear `USB_LEGKEY` at PCI 0xC0).
+
+`MdeModulePkg.dec` defaults `PcdTurnOffUsbLegacySupport` to **FALSE**.
+Patch `0005` set it TRUE in `DuetPkgX64.dsc`; patch `0008` **deleted the
+`[PcdsFeatureFlag]` section**.  So any re-add of the USB drivers into the
+current tree without restoring that PCD keeps the BIOS's SMM owner in place and
+never performs the handoff.
+
+**Fixed in the merged tree.**  Patch `0009-duetpkg-usb-native-on-request.patch`
+restores the section with a "DO NOT DELETE" comment (the separate
+`0009-...-restore-usb-legacy-handoff-pcd.patch` that master landed first is
+superseded by that patch and is not in `series`); `build_usb_diag.ps1` does not
+add the PCD itself and instead *fails* if the platform DSC does not set it, and
+it can remove it only with `-LegacyPcdOff` (a labelled A/B fixture).
+Measured in Bochs with the diagnostic volume built twice from the same source
+and the `-ClearLegacy` A/B fixture (it erases an unbound controller's legacy
+register, because Bochs's SeaBIOS claims EHCI itself and would otherwise mask
+the driver's handoff): with the PCD the EHCI controller reads back
+`leg=01000000:OS` (the OS-owned semaphore, bit 24, written by
+`EhcClearLegacySupport`); with `-LegacyPcdOff` it reads `leg=00000000`.  The
+UHCI controller writes its emulation register to zero in both builds (the
+register starts zero on this emulated chipset), so the EHCI line is the
+observable half in Bochs.
+
+**The handoff is one global FeaturePcd, consumed by both drivers.**  The hybrid
+the checklist asks for — clear EHCI's semaphore but leave UHCI's `USB_LEGKEY`
+alone so the SMM keyboard emulation survives — is **not expressible** with this
+PCD; it needs a per-controller decision (a new PCD/attribute or a platform hook
+that gates `UhciTurnOffUsbEmulation` separately).  That is a design change, not
+a build flag.
+
+## 4. Keyboard: measured, and it survives the handoff *if `UsbKbDxe` is present*
+
+Run f1 had a USB HID keyboard and the USB disk on the same UHCI controller:
+
+* `u0 cls=3/1/1 vid=04B4 pid=0101` — the `UsbIo` interface class of a HID boot
+  keyboard, which is exactly what `UsbKbDxe` binds (3/1/1).
+* `INPUT ConIn-devices=4` versus `3` on the identical machine without the USB
+  keyboard (run f2) — the extra console input device is the USB keyboard that
+  `UsbKbDxe` produced and `ConSplitter` aggregated.
+
+So: with `UsbKbDxe` in the volume, a USB keyboard becomes a `ConIn` device, and
+clearing the legacy bit does not cost the menu its input.  Without `UsbKbDxe`
+(and without a real PS/2 keyboard) the handoff would leave `ConIn` with only
+the BIOS-emulated i8042 path and the serial terminal.
+
+Both volumes in these runs also contain `IsaSerialDxe` and `TerminalDxe`, and
+`SimpleTextInputEx` reports 3 input devices on the machine *without* a USB
+keyboard — i.e. the serial terminal is a console input device in this build.
+A serial *input* test (bytes into COM1) was not run; the count is the evidence
+available here.
+
+## 5. FV budget: measured, and it is not the blocker the brief feared
+
+The FV is not a fixed 852 KiB region: GenFds sizes it by content, rounded up to
+its `BlockSize` (0x10000).  Measured:
+
+| volume | files | FV size | free | Efildr20 | Efildr20Pure |
+|---|---|---|---|---|---|
+| shipped (INT13 only) | 42 | 851,968 (0xD0000) | 40,426 | 483,328 | 398,794 |
+| + UHCI, EHCI, UsbBus, UsbKb, UsbMassStorage, UsbDiag, no INT13 | 48 | 917,504 (0xE0000) | 18,096 | 483,328 | 427,607 |
+| + the same, INT13 kept (earlier measurement) | 48 | 917,504 | 2,650 | 483,328 | 431,398 |
+
+The USB stack's files measure 84,844 B (UHCI 16,412 + EHCI 19,292 + UsbBus
+19,996 + UsbKb 15,196 + UsbMassStorage 13,948); `UsbDiagDxe` is 18,468 B.
+Cost: **one 64 KiB FV block**, and +28,813 B in `Efildr20Pure` (the compressed
+payload that Efildr20 carries; Efildr20 itself stays at 483,328 B because
+GenPage pads it).  Nothing has to be traded: OHCI does not exist in this tree
+to trade away, xHCI was not added, and the INT13 fallback stays.
+
+The pre-removal 1 MiB volume was 1,048,576 B with 984,490 B of files and
+Efildr20Pure 454,299 B, so the shipped 483,328-byte loader envelope has already
+carried a 1 MiB FV; the diagnostic build uses less of it (427,607 B).
+
+## 6. What the board diagnostic is expected to show, per world
+
+Flash `duet-F.img` (or rebuild it), boot it, photograph the frozen screen:
+
+* `WORLD 1` → the chipset's USB is not visible to the PCI bus driver at all.
+* `WORLD 2` → a controller with `NO-DRIVER`: the driver is absent, refused by
+  `Supported()`, or `DriverBindingStart()` failed (reset/MMIO/legacy handshake).
+* `WORLD 3` with `conn≥1` on one controller and `conn=0` on another is the
+  EHCI-claims-the-port / companion-routing case: the port's `OWNER` bit and the
+  speed decide who should drive it.
+* `WORLD 4` → the port saw the device, `UsbBus` did not finish enumeration.
+* `WORLD 5` → print `u%d cls=X/Y/Z`: if the interface is not `8/6/50` the
+  mass-storage driver will never bind it; if it is, `Start()` failed (BOT
+  reset/CBW) and the trace says so.
+
+## 7. BIOS settings to ask for (experiments, not fixes)
+
+On the target board's AMI setup, one boot each, with the same stick:
+
+1. **EHCI Hand-off** (sometimes "EHCI Hand-Off" / "USB 2.0 Hand-Off") →
+   **Enabled** — takes the port routing out of the SMM legacy path.
+2. **Legacy USB Support** → **Disabled** — removes the SMM owner entirely, the
+   cleanest test of mechanism 3 (the trade is the BIOS keyboard until
+   `UsbKbDxe` binds).
+3. **Port 60/64 Emulation** → **Disabled** — removes the i8042 trap; with
+   `UsbKbDxe` present input should survive, without it the menu loses input.
+4. **Intel VT-d / IOMMU** → **Disabled** if present — isolates the
+   above-4-GiB DMA half of mechanism 2 (EDK2's `UhciDxe` does enforce a 4 GiB
+   pool: `UsbHcMem.c` carries `Check4G`/`Which4G` and unmaps + retries when the
+   mapped PCI address leaves the required 4 GiB window).
+
+Record which change moves the screen from `WORLD 3/5` to `OK`; that names the
+mechanism without a debugger.
+
+## 8. What was *not* done in this round
+
+* No shipped FV, blob, workflow or boot-menu change: the diagnostic is a
+  separate platform variant (`DuetPkgUsbDiag.fdf` / `DuetPkgX64UsbDiag.dsc`)
+  generated into a scratch tree; the shipped volume and its hash are untouched.
+  The three regressions (config save/reload, install MBR/VBR/ESP + installed
+  boot, NVF persistence) therefore run against unchanged shipped bytes; no CI
+  run was triggered from this host (no push credentials, see the round report).
+* `NVF` over a native USB medium: patch 0001 discovers the store by matching
+  the first sector against the four legacy-IDE channels.  A native USB volume's
+  device path has no `Ata()` node, so the discovery would not match and the
+  runtime flush would report `raw=0`.  The diagnostic volume re-adds USB *in
+  addition to* INT13, so NVF keeps working through INT13; extending the probe to
+  a USB-backed `BlockIo` is a patch-0001 change and is not in this round.
