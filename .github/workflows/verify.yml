@@ -46,9 +46,9 @@ jobs:
       # named pipe or the POSIX Unix-domain socket at compile time, and the
       # other eight patches are guest I/O ports, firmware state, a CPU-model
       # table, a debugger command, plain C++ and an ICH7 SPI controller model.
-      # Applying the same nine patch files on Linux therefore proves the POSIX
+      # Applying the same ten patch files on Linux therefore proves the POSIX
       # branch of the series as well as the Win32 one.
-      - name: Bochs patches (9 of 9) apply to the pinned baseline 8012eb41a
+      - name: Bochs patches (10 of 10) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
@@ -65,7 +65,7 @@ jobs:
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
 
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 9 || { echo "expected 9 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 10 || { echo "expected 10 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             # git -C changes the directory, so the patch path must be absolute.
@@ -83,15 +83,16 @@ jobs:
           # three more existing files (iodev.h, display/vga.h, display/vga.cc)
           # plus keyboard.cc, which is already modified; patch 0009 edits four
           # more existing files (iodev/pci2isa.cc, iodev/pci2isa.h,
-          # memory/memory-bochs.h, memory/misc_mem.cc).  The two counts are
-          # asserted separately because `git diff` does not list untracked
+          # memory/memory-bochs.h, memory/misc_mem.cc); patch 0010 edits the
+          # same two pci2isa files again, so it adds no new names.  The counts
+          # are asserted separately because `git diff` does not list untracked
           # files: a patch that silently stops adding, or stops modifying, a
           # file must fail here rather than in a boot 20 minutes later.
           changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
           added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
           test "$changed" -eq 28 || { echo "patched tree changes $changed files, expected 28"; git -C "$work/bochs" diff --name-only; exit 1; }
           test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
-          echo "Bochs patch series: 9/9 applied, 28 source files changed, 3 added (31 files, README section 2)"
+          echo "Bochs patch series: 10/10 applied, 28 source files changed, 3 added (31 files, README section 2)"
 
       - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
         run: |
@@ -345,12 +346,14 @@ jobs:
   # parts) is the local acceptance run; it is not in CI because the ROMs are
   # not committed.
   #
-  # VtxReadRom() contains the only hardware-touching code in the feature.  It
-  # cannot run under Bochs (no ICH7 SPI model), so this job only proves that it
+  # VtxReadRom() contains the only hardware-touching code in the feature.  The
+  # Bochs models (patch 0009 for ICH7, patch 0010 for AMD SB and nVidia MCP)
+  # are exercised by the rig job boot-spi; this job proves that the module
   # compiles behind its build flag, compiles to an empty unit without it, and
   # behaves against a mock platform - including the mechanical read-only checks
-  # (every register write inside SPIBAR, every SPI opcode 0x03).  Its first
-  # execution against silicon is on the board.
+  # (every register write inside the controller window, every command byte
+  # 0x03, no 32-bit AMD SPI_Cntrl0 write, no OPMENU/BBAR/PBR write).  The
+  # silicon claims remain unproven until the first board run.
   # ---------------------------------------------------------------------------
   bios-vtx-analyser:
     name: VT-x analyser - fixtures, refusals, LH5 differential, read ladder mock
@@ -404,12 +407,13 @@ jobs:
             echo "- The setup-item bit map (result version 3): every AMI token the image reads through the writer's own setup reader and every Award record in the table is enumerated, and the derived bit must be unclaimed by any other item - a synthetic second token and a synthetic second record that claim the bit both refuse REFUSED_AMI_MAP_COLLIDES naming both claimants, and the same wide read one byte over answers. A token with no title is reported as hidden, not absent."
             echo "- Revision transfer is labelled only: VtxResultMarkInferred() applies to a refused result with no target and refuses a second inference, the source image's SHA-256 travels with the record, and the two provenance sentences ('DERIVED FROM THIS IMAGE' / 'INFERRED, NOT DERIVED FROM THIS IMAGE') cannot be confused. The transfer tool's three conditions are asserted, including that it skips a row whose map is incomplete and one whose image has a VT item."
             echo "- The C LH5 decoder is byte-identical to tools/bios/lh5.py on every fixture part."
-            echo "- VtxReadRom(): compiles behind VTX_ROM_READ_ENABLE, is an empty unit without it, reads a mock 1 MiB image on rung 0 with zero register writes, reads it byte-identically through a mock ICH7 SPI port on rung 1, and names each failure (FCERR, timeout, no chipset, no image, small buffer)."
+            echo "- VtxReadRom(): compiles behind VTX_ROM_READ_ENABLE, is an empty unit without it, reads a mock 1 MiB image on rung 0 with zero register writes, reads it byte-identically through a mock ICH7 SPI port on rung 1 (selecting the OPMENU slot that holds 0x03, including a moved-slot case), a mock AMD SB800 port on rung 2 (512 KiB rejected before 1 MiB, 8-byte FIFO, no 32-bit SPI_Cntrl0 write) and a mock nVidia MCP61 bit-bang on rung 3 (512 KiB and 1 MiB rejected before 2 MiB), and names each failure (unknown chipset with its PCI ID, bad BAR, disabled controller, missing SMBus, LPC boot, no bus grant, timeout, controller error, no image, small buffer)."
             echo ""
             echo "Not exercised here: the eleven real ASUS ROMs and the two Dell Award ROMs (not redistributable; the local"
-            echo "acceptance run decodes 231 parts byte-identically against the Python decoder), and the real flash hardware:"
-            echo "Bochs has no ICH7 SPI controller, so rung 1's first real execution is on the board. A green run here proves"
-            echo "the code, not the silicon."
+            echo "acceptance run decodes 231 parts byte-identically against the Python decoder), and the real silicon."
+            echo "The separate rig job boot-spi runs the unmodified reader through the ICH7 (patch 0009), AMD SB (patch 0010)"
+            echo "and nVidia MCP (patch 0010) models and asserts the dump hashes equal the backing flash; a green run there"
+            echo "still proves the models, not the boards."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------

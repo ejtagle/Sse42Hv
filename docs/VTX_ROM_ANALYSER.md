@@ -24,7 +24,7 @@ measured here.
 | Is the C LH5 decoder a port or a re-implementation? | **A port, proved byte-identical**: 231 parts across the eleven images decode to identical bytes under `hw/bios/vtx_rom_analyse.c` and `tools/bios/lh5.py`, and both reject the same 5 chain entries (§4). |
 | Award/Phoenix: is the item derivable from the ROM alone? | **Yes, on two layouts.** The analyser decodes `_EN_CODE.BIN` (type `0x4029`) with its own LH5 decoder and turns the VT title into an `(index, group)` selector. It then finds the 25-byte records either in `_ITEM.BIN` (type `0x40B5`, the Dell layout) **or** in the F-segment half of the `0x5000` System BIOS member (the Gigabyte layout), following that image's own page table: the pointer is at member offset `0x1F85D` (F000:F85D). Both Dell images answer `cmosIndex 0x44`/mask `0x0010`/bit 4; the Gigabyte builds answer `0x1B`/`0x0004`/bit 2 from an embedded record whose covering loop is the logical `0x10–0x2D` window. An F-segment dump is still preferred when supplied (§5). |
 | Why is Award cheap and AMI expensive? | **Verified.** The 25-byte records are not in the raw ROM *as plain bytes* — they are inside the LH5 `_ITEM.BIN` member, whose label references are `(index, group)` selectors into the LH5 `_EN_CODE.BIN` pool — so Award needs the same C decoder AMI does, applied twice. The old "Award needs no expander" reading was wrong about where the records live. §2 and §5. |
-| Can the reader be tested? | **The protocol can, the silicon cannot.** Rung 0/1 logic, the marker validation, every refusal and the read-only property are proven against a mock platform; the first execution on real hardware is on the board (Bochs has no ICH7 SPI controller) (§6). |
+| Can the reader be tested? | **The protocols can, the silicon cannot.** Rung 0-3 logic, the marker validation, every refusal and the read-only property are proven against a mock platform; all three SPI rungs have also been executed in Bochs (patch 0009 for ICH7, patch 0010 for AMD SB and nVidia MCP) and the unmodified reader's 1 MiB dump hashes equal the backing flash.  The first execution on real hardware is still on the board (§6). |
 | What does CI cover? | The analyser's whole path on **generated fixtures**, every refusal, the C-vs-Python LH5 differential, and the read ladder against the mock. It cannot cover the real ROMs (not redistributable) or silicon (§7). |
 | Does it handle AMD-V (SVM) too? | **Yes, since version 4.** The second target is **`VM_CR`, MSR `0xC0010114`** (bit 4 `SVMDIS`, bit 3 `LOCK`), its setup gate and that item's CMOS byte/bit. Real K8/K10 images answer: M2A-VM 5001/2302 extended `0x18`/0, M3A32-MVP Deluxe `0x4D`/1, Crosshair 1207 `0x43`/0. A BIOS that never writes `VM_CR` is the positive **`NO_GATE`** answer, not a refusal. See [`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md). |
 
@@ -379,49 +379,81 @@ it is an empty translation unit, so it is on no default build path).
 rung 0  memory alias at 4 GiB - size:  probe 1/2/4/8 MiB at size-0x20,
         accept only if the AMIBIOSC marker sits at size-0x16 (or the Award
         reset vector at size-16), then copy.  NO register writes.
-rung 1  ICH7 legacy SPI at RCBA + 0x3020 (SPIS/SPIC/SPIA/SPID), opcode 0x03,
+rung 1  ICH7 legacy SPI at RCBA + 0x3020 (SPIS/SPIC/SPIA/SPID), READ taken
+        from the OPMENU slot that holds 0x03, SPIA address, DS set,
         <= 64 bytes per cycle, status polling with a bounded timeout.
+rung 2  AMD SB SPI at PCI 0:14.3, BAR from config 0xA0 masked 0xFFFFFFE0,
+        legacy 8-byte FIFO (opcode 0x03 at BAR+0, counts at +1, execute at +2,
+        data/address at +0x0C, pointer at +0x0D).
+rung 3  nVidia MCP SPI: SMBus device of class 0x0c05, BAR from config 0x74
+        masked 0xFFFF0000, five GPIO bits at BAR+0x530, mode-0 bit-bang.
 never   the SMI path AFUDOS uses.
 ```
 
-Rung 1's only writes are SPIS (write-1-to-clear our own status bits), SPIC (the
-cycle command) and SPIA (the cycle address). It never writes `BIOS_CNTL`
-(0:1F.0 offset `0xDC`), `BBAR` or `PBR0-2`, and never emits a write/erase
-opcode. A failure is a hang or an `FCERR` bit, not a modified flash.
+Rung 0 runs first.  If no alias candidate validates, the PCI IDs select
+**exactly one** SPI backend; an unrecognised ID returns
+`REFUSED_NO_KNOWN_SPI_CHIPSET` with `1F.0=` and `14.3=` in `Result.Detail` and
+issues no MMIO write.  The full register sequences, citations and safety
+analysis are in [`SPI_ROM_BACKENDS.md`](SPI_ROM_BACKENDS.md).
 
-Every failure returns a named status: `REFUSED_BUFFER`,
-`REFUSED_RUNG0_NO_ALIAS`, `REFUSED_RUNG1_NO_ICH7_SPI`,
-`REFUSED_RUNG1_SPI_TIMEOUT`, `REFUSED_RUNG1_SPI_FCERR`,
-`REFUSED_RUNG1_NO_IMAGE`.
+The only writes in the SPI rungs are cycle registers: ICH7 `SPIS` (write-1-to-
+clear our own status), `SPIC` (cycle command) and `SPIA` (address); AMD the
+opcode byte at `BAR+0x00` (literal `0x03`), the count byte at `BAR+0x01`, the
+execute/FIFO-reset byte at `BAR+0x02`, and the address bytes at `BAR+0x0C`;
+nVidia only the GPIO byte at `BAR+0x530` bits 0-3.  They never write
+`BIOS_CNTL` (0:1F.0 offset `0xDC`), `BBAR`, `PBR0-2`, `OPMENU`, the AMD
+`SpiAccessMacRomEn`/`SpiHostAccessRomEn` bits or the AMD restricted-command
+registers, and never emit a program/erase/write-status opcode.  A failure is a
+timeout or a refusal, not a modified flash.
+
+Every failure returns a named status, for example `REFUSED_BUFFER`,
+`REFUSED_RUNG0_NO_ALIAS`, `REFUSED_NO_KNOWN_SPI_CHIPSET`,
+`REFUSED_SPI_BAR_INVALID`, `REFUSED_SPI_CONTROLLER_DISABLED`,
+`REFUSED_RUNG2_AMD_NO_SMBUS`, `REFUSED_UNSUPPORTED_SPI_GENERATION`,
+`REFUSED_SPI_TIMEOUT`, `REFUSED_SPI_ERROR`, `REFUSED_RUNG3_NV_NO_SMBUS`,
+`REFUSED_RUNG3_NV_LPC_BOOT`, `REFUSED_RUNG3_NV_NO_BUS_GRANT`,
+`REFUSED_RUNG1_NO_IMAGE`, `REFUSED_RUNG2_NO_IMAGE`, `REFUSED_RUNG3_NO_IMAGE`.
 
 **What is proved off-board** (`tools/bios/vtx_rom_read_mock_test.c`, run by the
-test and by CI):
+test and by CI; 115 checks):
 
 | check | result |
 |---|---|
 | rung 0 reads a mock 1 MiB image at `0xFFF00000` | 1 048 576 bytes byte-identical, **0 register writes** |
-| rung 1 reads the same image through a mock ICH7 SPI port | 16 385 cycles, byte-identical |
-| every register write is inside `RCBA+0x3020..+0x3080` | **65 540 / 65 540** |
-| every SPI pre-op opcode is `0x03` (READ) | **0 violations** |
-| FCERR / timeout / RCBA zero / RCBA misaligned / no marker / small buffer | each returns its own named status, and the no-chipset cases write nothing |
+| rung 1 reads the same image through a mock ICH7 SPI port | 16 385 cycles, byte-identical, opcode from `OPMENU` slot 2 |
+| rung 1 still works when `0x03` is moved to `OPMENU` slot 5 | succeeds and reports `opmenu#5` |
+| rung 2 reads a mock 1 MiB AMD image after rejecting 512 KiB | 131 080 bus cycles, byte-identical, no 32-bit `SPI_Cntrl0` write |
+| rung 3 reads a mock 2 MiB MCP image after rejecting 512 KiB and 1 MiB | 515 transactions, byte-identical, first byte `0x03` only |
+| every register write is inside the selected controller window | **0 outside**, **0 forbidden** (OPMENU/BBAR/PBR, AMD protection, GPIO neighbours) |
+| FCERR / timeout / bad BAR / disabled controller / missing SMBus / LPC strap / no grant / no marker / small buffer | each returns its own named status, and every pre-write refusal writes nothing |
 
 **What is NOT testable here, stated plainly:**
 
-* **the real flash controller**: Bochs has no ICH7 SPI model, no RCBA, no
-  `SPIBAR`; a write to `RCBA+0x3020` there lands in low DRAM. Rung 1's first
-  real execution is **on the board**;
+* **the real silicon**: the three controllers are modelled in Bochs (patch
+  `0009` for ICH7, patch `0010` for AMD SB and nVidia MCP), and the
+  unmodified reader reads a synthetic 1 MiB flash byte-identically through
+  each (`spi_probe.py --mode reader`, `reader-amd`, `reader-nv`).  A model
+  is not a board: real SB700/MCP register corners, ROM Armor, GPIO routing and
+  read timing are still unproven.  The first board run remains the experiment;
 * **the real alias**: rung 0 *appears* to work under Bochs because the ROM image
   is mapped as memory, which proves the parser, not the reader;
-* **the real register values** (`RCBA` mask, `SPIBAR` offset, `SPIS`/`SPIC` bit
-  positions, the opcode-menu slot): taken from coreboot/u-boot, **[unverified]**
-  on this board. That is why the rung is second, why the timeout exists, and why
-  a wrong sequence can only hang or error;
-* **the flash size**: no ICH7 register this code trusts reports it, so the size
-  is tried and validated by the marker (a wrong guess costs one cycle).
+* **the real register values** (`RCBA`/BAR masks, `SPIS`/`SPIC`/`SPI_Cntrl0`
+  bit positions, the OPMENU slot, the GPIO bit assignment): taken from flashrom
+  and coreboot, **[unverified]** on any particular board.  That is why every
+  backend validates its BAR and access bits before a write, why every poll has a
+  timeout, and why a wrong sequence can only hang, error, or produce bytes that
+  fail the marker;
+* **the flash size**: none of the three controllers exposes a size this code
+  trusts, so 512 KiB/1/2/4 MiB (AMD, nVidia) or 1/2/4/8 MiB (ICH7) is tried and
+  validated by the marker (a wrong guess costs one probe).  The Bochs arms run
+  the 1 MiB case; the 512 KiB and 2/4 MiB paths are exercised by the mock.
 
-The mock implements the *documentation*, so a green run means "the code does what
-the documents say". The first board run is the experiment that turns that into
-"the ICH7 does what the documents say".
+The mock implements the *documentation*, and the Bochs models implement the
+same sources, so a green run means "the code does what those sources say".  The
+first board run is the experiment that turns that into "the controller does
+what the documents say".  The models were added by `hw/bochs/patches/0010`; see
+[`SPI_ROM_BACKENDS.md`](SPI_ROM_BACKENDS.md) §5 for the arm table and for what
+the emulator still cannot cover.
 
 ---
 
@@ -566,7 +598,7 @@ proves it.*
 | file | role |
 |---|---|
 | `hw/bios/vtx_rom_analyse.h` / `.c` | the analyser and the LH5 decoder in C |
-| `hw/bios/vtx_rom_read.h` / `.c` | `VtxReadRom()`: rung 0/1, read-only, behind `VTX_ROM_READ_ENABLE` |
+| `hw/bios/vtx_rom_read.h` / `.c` | `VtxReadRom()`: rungs 0-3 (alias, ICH7, AMD SB, nVidia MCP), read-only, behind `VTX_ROM_READ_ENABLE` |
 | `hw/bios/vtx_types.h` | the EDK II / host type shim shared by both |
 | `tools/bios/vtx_rom_analyse_cli.c` | host harness (`analyse`, `scan`, `dump-parts`) |
 | `tools/bios/corpus_vtx_analyse.py` | generic corpus driver: one row per ROM, JSON + Markdown, hashes before/after |

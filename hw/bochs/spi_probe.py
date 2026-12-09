@@ -61,6 +61,46 @@ READER_MEMDUMP_DELAY_TICKS = 700
 # performs exactly one such cycle on purpose.
 REJECT_MARKER = "REJECTED - this model is read-only"
 
+# The three reader arms.  Each names the environment switch that instantiates
+# its Bochs device and the exact PCI identity/BAR the unmodified reader must
+# report.  The same synthetic 1 MiB AMI-marked flash and the same dump buffer
+# are used for all three, so the byte-equality proof is identical.
+BACKENDS = {
+    "ich7": {
+        "mode_env": "BX_ICH7_SPI",
+        "flash_env": "BX_ICH7_SPI_FLASH",
+        "rung": 1,
+        "vendor": 0x8086,
+        "device": 0x27B8,
+        "bar": None,
+        "log_model": "ICH7 SPI: RCBA = ",
+        "log_flash": "ICH7 SPI: flash backing store is the %d-byte BX_ICH7_SPI_FLASH file",
+        "verdict": "rung1-byte-identical",
+    },
+    "amd": {
+        "mode_env": "BX_AMD_SPI",
+        "flash_env": "BX_AMD_SPI_FLASH",
+        "rung": 2,
+        "vendor": 0x1002,
+        "device": 0x439D,
+        "bar": 0xFEC10000,
+        "log_model": "AMD SB SPI: BAR = 0xfec10000",
+        "log_flash": "AMD SB SPI: flash backing store is the %d-byte BX_AMD_SPI_FLASH file",
+        "verdict": "rung2-byte-identical",
+    },
+    "nv": {
+        "mode_env": "BX_MCP_SPI",
+        "flash_env": "BX_MCP_SPI_FLASH",
+        "rung": 3,
+        "vendor": 0x10DE,
+        "device": 0x03E0,
+        "bar": 0xFEBF0000,
+        "log_model": "MCP SPI: SMBus BAR = 0xfebf0000",
+        "log_flash": "MCP SPI: flash backing store is the %d-byte BX_MCP_SPI_FLASH file",
+        "verdict": "rung3-byte-identical",
+    },
+}
+
 
 def sha256_file(path):
     digest = hashlib.sha256()
@@ -317,7 +357,7 @@ def build_synthetic_flash(out_dir):
     return flash, fixture
 
 
-def build_reader_payload(out_dir, args):
+def build_reader_payload(out_dir, args, backend_key):
     repo = Path(__file__).resolve().parent.parent.parent
     cc = require_tool(args.cc)
     ld = require_tool(args.ld)
@@ -329,6 +369,7 @@ def build_reader_payload(out_dir, args):
         "-ffreestanding", "-nostdlib", "-fno-pic", "-fno-stack-protector",
         "-fno-builtin", "-fno-zero-initialized-in-bss", "-O2",
         "-Wall", "-Wextra", "-DVTX_HOST_BUILD", "-DVTX_ROM_READ_ENABLE",
+        "-DPROBE_BACKEND_%s" % backend_key.upper(),
         "-I%s" % (repo / "hw" / "bios"),
     ]
     reader_obj = out_dir / "vtx_rom_read.o"
@@ -369,9 +410,10 @@ def build_reader_payload(out_dir, args):
     return floppy, payload
 
 
-def run_reader(args, out_dir, bochs, bios, vgarom):
+def run_reader(args, out_dir, bochs, bios, vgarom, backend_key):
+    backend = BACKENDS[backend_key]
     flash, fixture = build_synthetic_flash(out_dir)
-    floppy, payload = build_reader_payload(out_dir, args)
+    floppy, payload = build_reader_payload(out_dir, args, backend_key)
     flash_hash = sha256_file(flash)
 
     com1 = out_dir / "vtx_com1.out"
@@ -384,18 +426,22 @@ def run_reader(args, out_dir, bochs, bios, vgarom):
             pass
     bochsrc = write_bochsrc(out_dir, bios, vgarom, floppy, com1, log)
 
-    print("spi_probe[reader]: cpu rom %s (%d bytes)" % (bios.name, bios.stat().st_size))
-    print("spi_probe[reader]: synthetic AMI flash %d bytes sha256=%s (part chain %d bytes)"
-          % (flash.stat().st_size, flash_hash, len(fixture)))
-    print("spi_probe[reader]: payload %d bytes, dump at 0x%08x"
-          % (payload.stat().st_size, READER_DUMP_ADDR))
+    print("spi_probe[%s]: cpu rom %s (%d bytes)"
+          % (backend_key, bios.name, bios.stat().st_size))
+    print("spi_probe[%s]: synthetic AMI flash %d bytes sha256=%s (part chain %d bytes)"
+          % (backend_key, flash.stat().st_size, flash_hash, len(fixture)))
+    print("spi_probe[%s]: payload %d bytes, dump at 0x%08x"
+          % (backend_key, payload.stat().st_size, READER_DUMP_ADDR))
 
     env = os.environ.copy()
-    env["BX_ICH7_SPI"] = "1"
-    env["BX_ICH7_SPI_FLASH"] = str(flash)
+    for name in ("BX_ICH7_SPI", "BX_ICH7_SPI_FLASH", "BX_AMD_SPI",
+                 "BX_AMD_SPI_FLASH", "BX_MCP_SPI", "BX_MCP_SPI_FLASH"):
+        env.pop(name, None)
+    env[backend["mode_env"]] = "1"
+    env[backend["flash_env"]] = str(flash)
     env["BX_MEMDUMP"] = "0x%x,%d,%s,%d" % (
         READER_DUMP_ADDR, flash.stat().st_size, dump, READER_MEMDUMP_DELAY_TICKS)
-    proc, stdout, stderr = start_bochs(bochs, bochsrc, env, out_dir, "reader")
+    proc, stdout, stderr = start_bochs(bochs, bochsrc, env, out_dir, backend_key)
     try:
         finished = wait_for(lambda: "VTX-PROBE: end" in read_text(com1), args.seconds)
         if finished:
@@ -410,15 +456,27 @@ def run_reader(args, out_dir, bochs, bios, vgarom):
     log_text = read_text(log)
     errors = []
 
-    for marker in ("VTX-PROBE: begin", "VTX-PROBE: PASS rung1", "VTX-PROBE: end"):
+    for marker in ("VTX-PROBE: begin", "VTX-PROBE: PASS", "VTX-PROBE: end"):
         if marker not in text:
             errors.append("missing serial marker: %r" % marker)
     if "VTX-PROBE: FAIL" in text:
         errors.append("the reader reported a FAIL line")
 
+    reject_expected = {
+        "ich7": "VTX-PROBE: reject=ich7 spis=002e",
+        "amd": "VTX-PROBE: reject=amd ptr=00000005",
+        "nv": "VTX-PROBE: reject=nv data=000000ff",
+    }[backend_key]
+    if reject_expected not in text:
+        errors.append("the program-opcode rejection did not report %r" % reject_expected)
+    if REJECT_MARKER not in log_text:
+        errors.append("Bochs log has no rejected-program-opcode line: the read-only "
+                      "guarantee was not exercised")
+
     status_match = re.search(r"VTX-PROBE: status=([A-Z_]+) rung=([0-9a-fA-F]{8}) "
                              r"size=([0-9a-fA-F]{8}) cycles=([0-9a-fA-F]{8}) "
                              r"rcba=([0-9a-fA-F]{8}) spibar=([0-9a-fA-F]{8}) "
+                             r"bar=([0-9a-fA-F]{8}) tried=([0-9a-fA-F]{8}) "
                              r"vendor=([0-9a-fA-F]{4}) device=([0-9a-fA-F]{4})", text)
     reader = {}
     if not status_match:
@@ -431,27 +489,37 @@ def run_reader(args, out_dir, bochs, bios, vgarom):
             "cycles": int(status_match.group(4), 16),
             "rcba": int(status_match.group(5), 16),
             "spibar": int(status_match.group(6), 16),
-            "vendor": int(status_match.group(7), 16),
-            "device": int(status_match.group(8), 16),
+            "bar": int(status_match.group(7), 16),
+            "tried": int(status_match.group(8), 16),
+            "vendor": int(status_match.group(9), 16),
+            "device": int(status_match.group(10), 16),
         }
         if reader["status"] != "OK":
             errors.append("VtxReadRom status is %s, not OK" % reader["status"])
-        if reader["rung"] != 1:
-            errors.append("VtxReadRom used rung %d, not rung 1" % reader["rung"])
+        if reader["rung"] != backend["rung"]:
+            errors.append("VtxReadRom used rung %d, not rung %d"
+                          % (reader["rung"], backend["rung"]))
         if reader["size"] != flash.stat().st_size:
             errors.append("VtxReadRom size 0x%x != flash size 0x%x"
                           % (reader["size"], flash.stat().st_size))
-        if reader["vendor"] != 0x8086 or reader["device"] != 0x27B8:
-            errors.append("PCI ids are %04x:%04x, not 8086:27b8"
-                          % (reader["vendor"], reader["device"]))
-        if reader["spibar"] != (reader["rcba"] & 0xFFFFC000) + 0x3020:
-            errors.append("spibar 0x%08x is not (rcba & 0xffffc000) + 0x3020"
-                          % reader["spibar"])
+        if reader["vendor"] != backend["vendor"] or reader["device"] != backend["device"]:
+            errors.append("PCI ids are %04x:%04x, not %04x:%04x"
+                          % (reader["vendor"], reader["device"],
+                             backend["vendor"], backend["device"]))
+        if backend["bar"] is None:
+            if reader["spibar"] != (reader["rcba"] & 0xFFFFC000) + 0x3020:
+                errors.append("spibar 0x%08x is not (rcba & 0xffffc000) + 0x3020"
+                              % reader["spibar"])
+        else:
+            if reader["bar"] != backend["bar"]:
+                errors.append("reported BAR 0x%08x, expected 0x%08x"
+                              % (reader["bar"], backend["bar"]))
 
-    if ("ICH7 SPI: flash backing store is the %d-byte BX_ICH7_SPI_FLASH file"
-            % flash.stat().st_size) not in log_text:
-        errors.append("Bochs log does not name the %d-byte BX_ICH7_SPI_FLASH file"
-                      % flash.stat().st_size)
+    if backend["log_model"] not in log_text:
+        errors.append("Bochs log does not name the model (%r)" % backend["log_model"])
+    if (backend["log_flash"] % flash.stat().st_size) not in log_text:
+        errors.append("Bochs log does not name the %d-byte %s file"
+                      % (flash.stat().st_size, backend["flash_env"]))
 
     dump_hash = None
     if not dump.is_file():
@@ -465,9 +533,11 @@ def run_reader(args, out_dir, bochs, bios, vgarom):
             errors.append("dump sha256 %s != flash sha256 %s" % (dump_hash, flash_hash))
 
     result = {
-        "verdict": "rung1-byte-identical"
-        if (dump_hash == flash_hash and dump_hash and reader.get("rung") == 1)
+        "verdict": backend["verdict"]
+        if (dump_hash == flash_hash and dump_hash and
+            reader.get("rung") == backend["rung"])
         else "FAILED",
+        "backend": backend_key,
         "reader": "hw/bios/vtx_rom_read.c (unmodified, VTX_ROM_READ_ENABLE)",
         "platform": "hw/bochs/vtx_probe_adapter.c + vtx_probe_boot.asm",
         "cpu_rom": {"path": bios.name, "size": bios.stat().st_size},
@@ -480,16 +550,17 @@ def run_reader(args, out_dir, bochs, bios, vgarom):
     }
     (out_dir / "RESULT_vtx_reader.json").write_text(json.dumps(result, indent=2) + "\n")
 
-    print("spi_probe[reader]: %s" % (
-        "status=%s rung=%d size=0x%x cycles=0x%x rcba=0x%08x spibar=0x%08x"
+    print("spi_probe[%s]: %s" % (backend_key,
+        "status=%s rung=%d size=0x%x cycles=0x%x rcba=0x%08x spibar=0x%08x bar=0x%08x"
         % (reader.get("status"), reader.get("rung", -1), reader.get("size", 0),
-           reader.get("cycles", 0), reader.get("rcba", 0), reader.get("spibar", 0))
+           reader.get("cycles", 0), reader.get("rcba", 0), reader.get("spibar", 0),
+           reader.get("bar", 0))
         if reader else "no result"))
-    print("spi_probe[reader]: flash sha256=%s" % flash_hash)
-    print("spi_probe[reader]: dump  sha256=%s  (%s)" % (
-        dump_hash, dump.stat().st_size if dump.is_file() else 0))
+    print("spi_probe[%s]: flash sha256=%s" % (backend_key, flash_hash))
+    print("spi_probe[%s]: dump  sha256=%s  (%s)" % (
+        backend_key, dump_hash, dump.stat().st_size if dump.is_file() else 0))
     if errors:
-        print("spi_probe[reader]: FAILED", file=sys.stderr)
+        print("spi_probe[%s]: FAILED" % backend_key, file=sys.stderr)
         for error in errors:
             print("  - %s" % error, file=sys.stderr)
         print("--- com1 ---", file=sys.stderr)
@@ -497,14 +568,18 @@ def run_reader(args, out_dir, bochs, bios, vgarom):
         print("--- bochs log tail ---", file=sys.stderr)
         print("\n".join(log_text.splitlines()[-20:]), file=sys.stderr)
         return 1
-    print("spi_probe[reader]: PASS - the unmodified VtxReadRom read the flash "
-          "through rung 1 and the dump is byte-identical")
+    print("spi_probe[%s]: PASS - the unmodified VtxReadRom read the flash "
+          "through rung %d and the dump is byte-identical"
+          % (backend_key, backend["rung"]))
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("raw", "reader"), default="raw")
+    parser.add_argument("--mode", choices=("raw", "reader", "reader-amd", "reader-nv"),
+                        default="raw")
+    parser.add_argument("--backend", choices=tuple(BACKENDS), default=None,
+                        help="reader arm: which emulated controller (default ich7)")
     parser.add_argument("--bochs", required=True)
     parser.add_argument("--bios", required=True)
     parser.add_argument("--vgarom", required=True)
@@ -533,7 +608,11 @@ def main():
     try:
         if args.mode == "raw":
             return run_raw(args, out_dir, bochs, bios, vgarom)
-        return run_reader(args, out_dir, bochs, bios, vgarom)
+        backend_key = args.backend
+        if backend_key is None:
+            backend_key = {"reader": "ich7", "reader-amd": "amd",
+                           "reader-nv": "nv"}[args.mode]
+        return run_reader(args, out_dir, bochs, bios, vgarom, backend_key)
     except RuntimeError as error:
         print("spi_probe: %s" % error, file=sys.stderr)
         return 2

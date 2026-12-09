@@ -1146,9 +1146,10 @@ def test_read_path(work_dir):
     What this does prove: the module compiles warning-clean with its build flag
     and no firmware headers, compiles to an empty translation unit without the
     flag (so it is not on any default build path), and the ladder + register
-    protocol behave as documented against a mock - including the mechanical
-    read-only checks (every register write inside SPIBAR, every SPI opcode
-    0x03).
+    protocols behave as documented against a mock - including the mechanical
+    read-only checks (every register write inside the controller window, the
+    ICH7 opcode is the OPMENU slot that holds 0x03, the AMD opcode byte is only
+    0x03, and the nVidia first byte is only 0x03).
     """
     print("\n== runtime read path (VtxReadRom, mock platform) ==")
     cc = find_cc()
@@ -1182,10 +1183,16 @@ def test_read_path(work_dir):
     check(result.returncode == 0, "the mock test must pass")
     check("rung 0: alias at 0xFFF00000" in result.stdout,
           "the mock test must exercise rung 0")
-    check("all inside SPIBAR" in result.stdout,
-          "the mock test must prove every register write stays inside SPIBAR")
-    check("all opcode 0x03" in result.stdout,
-          "the mock test must prove the SPI opcode is always READ")
+    check("rung 1: " in result.stdout and "opcode 0x03 only" in result.stdout,
+          "the mock test must prove the ICH7 opcode comes from the 0x03 OPMENU slot")
+    check("rung 2: " in result.stdout and "tried 512K then 1M" in result.stdout,
+          "the mock test must exercise the AMD backend and its 512K/1M probing")
+    check("rung 3: " in result.stdout and "tried 512K, 1M, 2M" in result.stdout,
+          "the mock test must exercise the nVidia backend and its 512K/1M/2M probing")
+    check("REFUSED_NO_KNOWN_SPI_CHIPSET" in result.stdout and "8086:2918" in result.stdout,
+          "the mock test must prove the unknown-chipset refusal carries the ID")
+    check("REFUSED_RUNG3_NV_NO_BUS_GRANT" in result.stdout,
+          "the mock test must prove the nVidia no-grant refusal")
 
 
 # ---------------------------------------------------------------------------

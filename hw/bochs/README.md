@@ -78,7 +78,7 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-31 files changed, 2766 insertions(+), 7 deletions(-)
+31 files changed, 3494 insertions(+), 7 deletions(-)
 ```
 
 That is 28 existing files plus 3 new ones.  The first five patches account for
@@ -90,7 +90,7 @@ them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
 already in the table above); patch 0008 (the framebuffer capture) adds the
 remaining 3 files and 144 insertions, plus another 113 lines in
 `iodev/keyboard.cc`; patch 0009 (the ICH7 SPI flash controller) adds 4 files
-and 636 insertions, all in existing files.
+and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -107,8 +107,8 @@ and 636 insertions, all in existing files.
 | `gui/siminterface.cc` | +6/-2 | `debug_puts()` writes to the pipe when remote mode is on |
 | `gui/siminterface.h` | +4 | `bx_s3_wake_vector` global |
 | `iodev/keyboard.h` | +1 | `bx_keyb_c::remote_tick()` |
-| `iodev/pci2isa.cc` | +552 | the ICH7-style LPC bridge at 0:1f.0 and its legacy SPI flash controller: RCBA, SPIS/SPIC/SPIA/SPID, the read-only cycle engine, the write-opcode refusal, and the optional `BX_ICH7_SPI_FLASH` backing file |
-| `iodev/pci2isa.h` | +60 | the `bx_ich7_spi_c` class |
+| `iodev/pci2isa.cc` | +1167 | the ICH7-style LPC bridge at 0:1f.0 and its legacy SPI flash controller: RCBA, SPIS/SPIC/SPIA/SPID, the read-only cycle engine, the write-opcode refusal, and the optional `BX_ICH7_SPI_FLASH` backing file |
+| `iodev/pci2isa.h` | +173 | the `bx_ich7_spi_c` class |
 | `memory/memory-bochs.h` | +8 | `bx_mem_c::get_bios_rom_image()` |
 | `memory/misc_mem.cc` | +16 | records the `romimage` size and returns the pointer into the ROM backing store |
 
@@ -118,7 +118,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all nine patches is the 2766/7 above.
+ for all ten patches is the 3494/7 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -148,7 +148,11 @@ all in existing files: the PCI-to-ISA module (where the PIIX3 lives) gains the
 ICH7 LPC bridge and its SPI engine, and the memory module gains a getter for
 the loaded `romimage`.  It is independent of patches 0001-0008 - none of them
 touches `iodev/pci2isa.cc`, `iodev/pci2isa.h`, `memory/memory-bochs.h` or
-`memory/misc_mem.cc` - so it is numbered last only because it is the newest.
+`memory/misc_mem.cc`.  Patch 0010 adds **728 insertions in the same two
+`iodev/pci2isa` files** for the AMD SB and nVidia MCP controllers; it depends
+on 0009 for the shared flash-loader helper and the `get_bios_rom_image()`
+getter, so it is numbered after it.  Both are harness capabilities, not
+upstream fixes.
 
 ---
 
@@ -168,6 +172,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 7 | `0007-usb-backing-image-swap.patch` | `iodev/usb/usb_common.{cc,h}`, `iodev/usb/usb_msd.{cc,h}`, `iodev/usb/usb_{ohci,uhci,ehci}.cc`, `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` | the `usbswap` debugger command and the `BX_DBG_BREAK` file trigger it is driven with |
 | 8 | `0008-vga-lfb-capture-through-the-adapter.patch` | `iodev/keyboard.cc`, `iodev/iodev.h`, `iodev/display/vga.{h,cc}` | `BX_VGA_RGB` reads the frame through the adapter's own `mem_read()` and its live LFB window, and a flat frame fails by name |
 | 9 | `0009-ich7-spi-flash-controller.patch` | `iodev/pci2isa.{cc,h}`, `memory/memory-bochs.h`, `memory/misc_mem.cc` | an ICH7-style LPC bridge at 0:1f.0 (RCBA at config 0xf0) and a **read-only** legacy SPI flash controller at RCBA + 0x3020, backed by the loaded `romimage` |
+| 10 | `0010-amd-sb-nvidia-mcp-spi.patch` | `iodev/pci2isa.{cc,h}` | an AMD SB600/SB700-style LPC bridge at 0:14.3 + its 0:14.0 SMBus straps, and an nVidia MCP61-style ISA bridge at 0:0a.0 + SMBus/GPIO bit-bang at 0:0a.1, both **read-only** and both backed by their own flash file |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -646,7 +651,7 @@ log lines (the backing-store line naming the image size, the default RCBA line,
 and the `REJECTED - this model is read-only` line from the program-opcode
 test), so a green run names the mechanism as well as the result.
 
-Locally measured (MSVC build of baseline + all nine patches, 2026-12-08):
+Locally measured (MSVC build of baseline + all ten patches, 2026-12-08):
 
 ```
 romimage  bios.bin-1.16.0  262144 bytes
@@ -758,19 +763,91 @@ READ (`0x03`) at reset, and `SPID0..` returns `n` bytes.  `SPIC.DS` is not
 required.  Everything else (`PREOP`, `BBAR`, `PBR*`, `OPTYPE`, `SME`) is
 stored but does not gate a read.
 
-This contract was checked against the C side that landed on master during this
-work (`hw/bios/vtx_rom_read.c`, commit `ef22a6d`): its constants are exactly
-these - `SPIS` SCIP `0x0001` / CDS `0x0004` / FCERR `0x0008`, `SPIC` SCGO
-`0x0002`, opcode slot 2, DBC in bits 13:8, `DS` deliberately clear, `SPIA`
-24-bit, a 16-bit `SPIC` store, and a pre-op header written to `SPID` that the
-read cycle overwrites - so the reader's register sequence is executable
-against this model.  The round-trip arm above runs that reader **unmodified**
-against it: its own fixed 1/2/4/8 MiB candidate list and marker validation are
-untouched and no size parameter is passed; `BX_ICH7_SPI_FLASH` supplies the
+This contract was first checked against the C side that landed on master
+(`hw/bios/vtx_rom_read.c`, commit `ef22a6d`), which used opcode slot 2, left
+`SPIC.DS` clear and wrote a `0x03 + address` pre-op header into `SPID`.  Patch
+0009's model accepted that sequence, which is why the round-trip arm passed
+before the reader was corrected.  The reader was then corrected against
+`flashrom/ichspi.c:ich7_run_opcode()`: it reads `OPMENU` and uses the slot
+that contains `0x03` (slot 2 in this model's reset table, slot 1 after
+flashrom's `O_ST_M25P` is programmed), sets `SPIC.DS` for the read data cycle,
+puts the address in `SPIA`, and writes no pre-op header into the data buffer.
+The model accepts the corrected sequence as well; the round-trip arm runs the
+reader **unmodified** against it.  Its own 1/2/4/8 MiB candidate list and
+marker validation are untouched and no size parameter is passed;
+`BX_ICH7_SPI_FLASH` supplies the
 1 MiB AMI-marked flash while the CPU boots SeaBIOS, so rung 0 refuses and rung
 1 reads the whole part.  The only contract the reader must keep is the register
 sequence above (including the single 16-bit `SPIC` store) and the marker at the
 flash top.
+
+### 0010 - AMD SB and nVidia MCP SPI controllers: rungs 2 and 3 become testable
+
+Patch 0009 removed the excuse "Bochs cannot run the ICH7 rung"; patch 0010
+removes the same excuse for the two backends the K8/K10 population actually
+uses.  It is a `pci2isa.cc/.h`-only patch (no new files, no build-system
+change) and it stays opt-in per device.
+
+**Why these two interfaces are modelled differently.**  They are different in
+the open-source implementations, not because the model chose to be different:
+
+| | AMD SB600/SB700 | nVidia MCP61 |
+|---|---|---|
+| PCI identity | LPC bridge `1002:439d` at `0:14.3`; SMBus `1002:4385` at `0:14.0` | ISA bridge `10de:03e0` at `0:0a.0`; SMBus `10de:03eb` at `0:0a.1` |
+| BAR | config dword `0xA0`, mask `0xFFFFFFE0` (bit 1 `SpiRomEnable`) | SMBus config dword `0x74`, mask `0xFFFF0000` |
+| register file | `+0x00` opcode, `+0x01` Rx/Tx counts, `+0x02` Execute/FifoPtrClr, `+0x0C` 8-byte FIFO, `+0x0D` FIFO pointer | five GPIO bits at `+0x530`: REQUEST bit 0, CS# bit 1, SCK bit 2, MOSI bit 3, MISO bit 4, GRANT bit 8 |
+| transaction | one 8-byte FIFO cycle, opcode `0x03`, three address bytes | bit-bang, mode 0, MSB first, one CS# per block |
+| source | `flashrom/sb600spi.c:sb600_spi_send_command()`, coreboot `src/southbridge/amd/sb700/spi.c:spi_ctrlr_xfer()` | `flashrom/mcp6x_spi.c` + `bitbang_spi.c` |
+
+The model puts the MCP **ISA bridge** at `0:0a.0` (the device the harness brief
+named) and the **SMBus/GPIO** function at `0:0a.1`.  That is not an arbitrary
+choice: flashrom finds the MCP SPI interface by PCI class `0x0c05` on the
+SMBus device, and on real boards that is normally `00:01.1`; the reader scans
+bus 0 for the class, so it finds `0:0a.1` without a fixed device number.  The
+`0:0a.0` ISA bridge carries config `0x8a = 0x40` (bits 6:5 = `0b10`: flash on
+SPI), which is the strap `enable_flash_mcp6x_7x()` reads.
+
+**Read-only by design.**  The AMD model executes only opcode `0x03`; a program,
+erase, write-enable or status-write opcode is refused, the FIFO pointer is left
+inconsistent with the count the guest wrote, and the backing store is never
+touched.  The MCP model shifts out only a first byte `0x03`; any other opcode
+sets a refuse flag, drives MISO high for every data bit (this interface has no
+error status to raise) and never touches the backing store.  The comments in
+the implementation say why this must not be "completed": a writable harness
+flash would make the model destroyable and would stop the rig proving the
+reader only reads.  A future writable-flash test must be a separate device with
+its own switch.
+
+**Opt-in.**  `BX_AMD_SPI=1` instantiates the AMD pair, `BX_MCP_SPI=1` the MCP
+pair; each is a no-op otherwise.  The backing file is `BX_AMD_SPI_FLASH` /
+`BX_MCP_SPI_FLASH`, falling back to `romimage`.  The separation is the same one
+that made the ICH7 round-trip meaningful: the CPU can boot SeaBIOS (rung 0
+refuses) while the controller reads a synthetic 1 MiB AMI-marked flash.
+
+**Acceptance run, 2026-12-09 (MSVC x64 Release, `spi_probe.py`):**
+
+```
+reader      status=OK rung=1 size=0x100000 cycles=0x4001 bar=0xfed1c000
+            dump sha256 = flash sha256 = 41fc069c235ce57e0a0db6b6d20a81d828adb5e25baecaf65060015541defddf
+reader-amd  status=OK rung=2 size=0x100000 cycles=0x20004 bar=0xfec10000
+            dump sha256 = flash sha256 = 41fc069c...
+reader-nv   status=OK rung=3 size=0x100000 cycles=0x101 bar=0xfebf0000
+            dump sha256 = flash sha256 = 41fc069c...
+```
+
+Each arm also issues one program opcode directly before running the reader and
+asserts the model refused it: ICH7 `spis=0x002e` (FCERR), AMD FIFO pointer
+`0x5` instead of the read pointer `0x4`, MCP data `0x000000ff`.  The reader
+itself never sends one; the mock test and these probes are what prove the
+reader's opcode discipline and the model's refusal separately.
+
+**What it does not prove.**  That an SB700 or MCP61 behaves like this model.
+The register maps are from flashrom and coreboot; the first board run is still
+the experiment.  It does prove that the *reader's* sequence is executable and
+byte-exact against a controller that follows those sources - which is exactly
+the class of wrong-offset bug the mock cannot catch, because the model and the
+reader would share the same mistake only if both were written from the same
+misreading.
 
 ### 3.7 - CPU models, and what each one provides
 
@@ -852,10 +929,10 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All nine patches were verified to apply, in order, to a fresh **git
+All ten patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 31 files (28 modified + 3 added) and the same 2766/7 as
+result is the same 31 files (28 modified + 3 added) and the same 3494/7 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
 the same twenty-eight files result on both platforms. (A *zip
