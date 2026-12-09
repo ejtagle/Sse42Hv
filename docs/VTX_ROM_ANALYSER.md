@@ -851,3 +851,37 @@ images and the vendor/forum corroboration are in
   walks the image's own page table, so it does run a collision check and
   refuses with `REFUSED_AMD_MAP_COLLIDES`).  Which option value (0 or 1)
   means "enabled" is read from the branch, never from the option strings.
+
+---
+
+## 14. Phoenix/TrustedCore: the fourth core (version 5)
+
+Version 5 adds `VTX_CORE_PHOENIX_TRUSTEDCORE`, the firmware family the first
+three cores did not cover: HP's dv6000/dv9000-era **PhoenixBIOS 4.0 / TrustedCore**
+laptops.  The full report is
+[`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md); the shape, in one
+paragraph:
+
+* the `.WPH` file is **a 1 MiB Phoenix flash image followed by the WinPhlash
+  flasher's PE payload**, so the image is the file's largest power-of-two
+  prefix;
+* inside the image, `BCPSEGMENT` names a `BCPSYS` block; `BCPSYS+0x77` is the
+  first BCP module and each 27-byte header's `Prev` links backwards to the
+  previous one.  A packed module (`isPacked=5`) is **LZINT**, LHA `-lh5-` with
+  an 8 KiB dictionary pre-filled with spaces (the one difference from the AMI
+  decoder, now a `FillByte` parameter);
+* the setup item is a **Phoenix TEMPLAT code chain**, not an AMI token and not
+  an Award record: `[mode][len][title call][description call][jump table]
+  [token][option calls]`, with the title resolved through the `STRINGS` module's
+  `0x1C` header and 2-byte pointer table;
+* **the measured HP images do not write `VM_CR`.**  Their
+  `Virtualization Technology` item (token `0x0120`) is consumed by code that
+  writes **MSR `0xC0011000` bit 12**, so the analyser returns the named refusal
+  **`REFUSED_TC_GATE_NOT_VM_CR`** with the structure and the MSR it found,
+  rather than `UNKNOWN_CORE` or a guessed bit.
+
+The new refusals (`TC_NOT_PHOENIX`, `TC_NO_CHAIN`, `TC_BAD_MODULE`,
+`TC_COMPRESSION`, `TC_LZINT_FAILED`, `TC_NO_ITEM`, `TC_ITEM_NO_CONSUMER`,
+`TC_GATE_NOT_VM_CR`, `TC_GATE_SHAPE`, `TC_TOKEN_UNRESOLVED`) each name the
+structure that was decoded.  The Intel corpus is unchanged: the 1287-image
+archive still answers **1229 cores** with byte-identical derived fields.

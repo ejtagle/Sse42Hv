@@ -1229,11 +1229,12 @@ Lh5DecodeP (
 **/
 STATIC
 VTX_LH5_STATUS
-Lh5Decode (
+Lh5DecodeFill (
   IN  CONST UINT8   *Src,
   IN  UINT32        SrcLen,
   OUT UINT8         *Dst,
   IN  UINT32        DstSize,
+  IN  UINT8         FillByte,
   IN  VTX_LH5_STATE *S,
   OUT UINT32        *Consumed
   )
@@ -1295,7 +1296,7 @@ Lh5Decode (
     }
     for (Index = 0; (Index < Length) && (Produced < DstSize); Index++) {
       if (Produced < Distance) {
-        Dst[Produced] = 0;
+        Dst[Produced] = FillByte;
       } else {
         Dst[Produced] = Dst[Produced - Distance];
       }
@@ -1307,6 +1308,26 @@ Lh5Decode (
     *Consumed = S->Pos;
   }
   return VTX_LH5_OK;
+}
+
+//
+// The AMIBIOS8/Award dictionary is initialised to zero.  The Phoenix LZINT
+// decoder initialises its 8 KiB ring to spaces, so a match in the first
+// 8 KiB of a Phoenix module can legitimately reach "before the start"; that
+// is the only difference, and it is a parameter so the AMI path cannot move.
+//
+STATIC
+VTX_LH5_STATUS
+Lh5Decode (
+  IN  CONST UINT8   *Src,
+  IN  UINT32        SrcLen,
+  OUT UINT8         *Dst,
+  IN  UINT32        DstSize,
+  IN  VTX_LH5_STATE *S,
+  OUT UINT32        *Consumed
+  )
+{
+  return Lh5DecodeFill (Src, SrcLen, Dst, DstSize, 0, S, Consumed);
 }
 
 //
@@ -8898,6 +8919,787 @@ AwardAnalyse (
 
 //
 // ---------------------------------------------------------------------------
+// 9. Phoenix/TrustedCore: the BCP module chain, LZINT and the TEMPLAT item
+// ---------------------------------------------------------------------------
+//
+// A TrustedCore image is a PhoenixBIOS 4.0 / FirstBIOS flash image.  Three
+// facts are structural and are read from the bytes:
+//
+//   * the BCPSEGMENT table names a BCPSYS block; BCPSYS+0x77 is the first
+//     module's 0xFFF00000-based address, and each module header's Prev field
+//     links to the previous one (a backwards chain that ends at Prev == 0);
+//   * a module is `[Prev dword][00 '1' '1'][ID_HI][ID_LO][HeadLen][isPacked]
+//     [Offset word][Segment word][ExpLen dword][PackedLen dword][Packed2
+//     dword]` followed by a payload at HeadLen.  A packed module (isPacked=5)
+//     repeats ExpLen as a dword and then carries an LHA -lh5- stream whose
+//     dictionary is pre-filled with 0x20 (the Phoenix decompressor's memset);
+//   * the setup item is a TEMPLAT "code chain", not an AMI token and not an
+//     Award record: `[mode][len][item-string call][description call][jump
+//     table (4 words)][token][option calls]`, with the item string resolved
+//     through the STRINGS module's 2-byte pointer table (the module's first
+//     0x1C bytes are a header; a call is a trimmed offset into that table).
+//
+// The gate is the code that reads the item's token.  On the measured HP
+// dv6000/dv9000 images it is `mov ax,<token>; lcall <setup reader>` followed
+// by a writer of MSR 0xC0011000, not VM_CR (0xC0010114).  That is reported
+// with the structure that was decoded, never guessed.
+//
+
+#define VTX_TC_MAX_MODULES      64u
+#define VTX_TC_HEADER_MIN       0x1Bu
+#define VTX_TC_HEADER_MAX       0x40u
+#define VTX_TC_MAX_MODULE       0x80000u
+#define VTX_TC_TABLE_LIMIT      0x4000u
+#define VTX_TC_CONSUMER_WINDOW  0x60u
+#define VTX_TC_MSR_VM_CR        0xC0010114u
+
+//
+// One decoded BCP module header.  Header is a ROM offset; ExpLen/PackedLen are
+// the image's own fields.  LoadOffset/LoadSegment are carried as evidence only.
+//
+typedef struct {
+  UINT32  Header;
+  UINT32  Prev;
+  UINT8   IdHi;
+  UINT8   IdLo;
+  UINT8   HeadLen;
+  UINT8   IsPacked;
+  UINT16  LoadOffset;
+  UINT16  LoadSegment;
+  UINT32  ExpLen;
+  UINT32  PackedLen;
+} VTX_TC_MODULE;
+
+STATIC
+UINT16
+TcRead16 (
+  IN CONST UINT8  *P
+  )
+{
+  return (UINT16)((UINT16)P[0] | ((UINT16)P[1] << 8));
+}
+
+STATIC
+UINT32
+TcRead32 (
+  IN CONST UINT8  *P
+  )
+{
+  return (UINT32)P[0] | ((UINT32)P[1] << 8) | ((UINT32)P[2] << 16) |
+         ((UINT32)P[3] << 24);
+}
+
+//
+// Is Header a plausible BCP module header inside Rom[0..Size)?  The fields are
+// the image's own; nothing here is a magic signature, because the module type
+// letters are the vendor's, not a fixed tag.
+//
+STATIC
+BOOLEAN
+TcModuleAt (
+  IN  CONST UINT8   *Rom,
+  IN  UINT32        Size,
+  IN  UINT32        Header,
+  OUT VTX_TC_MODULE *Module
+  )
+{
+  UINT32  Prev;
+
+  if ((Header > Size) || ((Size - Header) < VTX_TC_HEADER_MIN)) {
+    return FALSE;
+  }
+  Prev = TcRead32 (Rom + Header);
+  if ((Prev != 0) && ((Prev & 0xFFF00000u) != 0xFFF00000u)) {
+    return FALSE;
+  }
+  Module->Header      = Header;
+  Module->Prev        = Prev;
+  Module->IdHi        = Rom[Header + 7];
+  Module->IdLo        = Rom[Header + 8];
+  Module->HeadLen     = Rom[Header + 9];
+  Module->IsPacked    = Rom[Header + 10];
+  Module->LoadOffset  = TcRead16 (Rom + Header + 11);
+  Module->LoadSegment = TcRead16 (Rom + Header + 13);
+  Module->ExpLen      = TcRead32 (Rom + Header + 15);
+  Module->PackedLen   = TcRead32 (Rom + Header + 19);
+
+  if ((Module->HeadLen < VTX_TC_HEADER_MIN) ||
+      (Module->HeadLen > VTX_TC_HEADER_MAX))
+  {
+    return FALSE;
+  }
+  if (Module->IdLo < 0x20) {
+    return FALSE;
+  }
+  if ((Module->ExpLen == 0) || (Module->ExpLen > VTX_TC_MAX_MODULE)) {
+    return FALSE;
+  }
+  if ((Module->PackedLen == 0) ||
+      (Module->PackedLen > (Size - Header - Module->HeadLen)))
+  {
+    return FALSE;
+  }
+  return TRUE;
+}
+
+//
+// Walk the backwards Prev chain from the address BCPSYS names.  A chain that
+// does not decrease, leaves the image, or does not end at Prev == 0 is not a
+// chain this module will analyse half-way.
+//
+STATIC
+BOOLEAN
+TcWalkChain (
+  IN  CONST UINT8    *Rom,
+  IN  UINT32         Size,
+  IN  UINT32         First,
+  OUT VTX_TC_MODULE  *Modules,
+  IN  UINT32         Capacity,
+  OUT UINT32         *Count
+  )
+{
+  UINT32         Header;
+  UINT32         Index;
+  VTX_TC_MODULE  Module;
+
+  *Count = 0;
+  if ((First & 0xFFF00000u) != 0xFFF00000u) {
+    return FALSE;
+  }
+  Header = First - 0xFFF00000u;
+  for (Index = 0; Index < Capacity; Index++) {
+    if (!TcModuleAt (Rom, Size, Header, &Module)) {
+      return FALSE;
+    }
+    Modules[Index] = Module;
+    (*Count)++;
+    if (Module.Prev == 0) {
+      return (BOOLEAN)(*Count >= 2);
+    }
+    if ((Module.Prev & 0xFFF00000u) != 0xFFF00000u) {
+      return FALSE;
+    }
+    if ((Module.Prev - 0xFFF00000u) >= Header) {
+      return FALSE;
+    }
+    Header = Module.Prev - 0xFFF00000u;
+  }
+  return FALSE;
+}
+
+//
+// Locate the flash image and its BCPSYS block.  The image is the largest
+// power-of-two prefix of the file: a WinPhlash .WPH is that image followed by
+// the flasher's own PE payload, so the flash half is stated by the file's
+// size class, not by a file name.
+//
+STATIC
+BOOLEAN
+TcLocate (
+  IN  CONST UINT8  *Rom,
+  IN  UINT32       Size,
+  OUT UINT32       *ImageSize,
+  OUT UINT32       *Bcpsys
+  )
+{
+  UINT32  Image;
+  UINT32  At;
+  UINT32  Top;
+
+  if ((Rom == NULL) || (Size < 0x10000u)) {
+    return FALSE;
+  }
+  Image = 0x10000u;
+  while ((Image <= (Size / 2)) && (Image < 0x1000000u)) {
+    Image <<= 1;
+  }
+  At = VtxFind (Rom, Image, (CONST UINT8 *)"BCPSYS", 6, 0, Image);
+  if (At == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  Top = Image - 0x10000u;
+  if (At < Top) {
+    return FALSE;
+  }
+  if (VtxFind (Rom, Image, (CONST UINT8 *)"BCPSEGMENT", 10, 0, Image) ==
+      VTX_OFFSET_NONE)
+  {
+    return FALSE;
+  }
+  if ((VtxFind (Rom, Image, (CONST UINT8 *)"PhoenixBIOS 4.0", 15, Top, Image) ==
+       VTX_OFFSET_NONE) &&
+      (VtxFind (Rom, Image, (CONST UINT8 *)"Phoenix FirstBIOS", 17, Top, Image) ==
+       VTX_OFFSET_NONE))
+  {
+    return FALSE;
+  }
+  *ImageSize = Image;
+  *Bcpsys    = At;
+  return TRUE;
+}
+
+//
+// The cheap predicate the container scan uses.  It never decodes a payload.
+//
+STATIC
+BOOLEAN
+TcDetect (
+  IN CONST UINT8  *Rom,
+  IN UINT32       Size
+  )
+{
+  UINT32         Image;
+  UINT32         Bcpsys;
+  UINT32         First;
+  VTX_TC_MODULE  Module;
+
+  if (!TcLocate (Rom, Size, &Image, &Bcpsys)) {
+    return FALSE;
+  }
+  First = TcRead32 (Rom + Bcpsys + 0x77);
+  if ((First & 0xFFF00000u) != 0xFFF00000u) {
+    return FALSE;
+  }
+  //
+  // Detection stops at the first module.  A broken Prev link is a TrustedCore
+  // image with a named refusal, not an unknown core; TcAnalyse walks the whole
+  // chain and says so.
+  //
+  return TcModuleAt (Rom, Image, First - 0xFFF00000u, &Module);
+}
+
+//
+// Decode one module into Work->DecodeBuffer.  Raw modules copy; packed ones
+// are LZINT (LHA -lh5-) with the Phoenix decoder's 0x20-filled dictionary.
+//
+STATIC
+BOOLEAN
+TcDecodeModule (
+  IN  CONST UINT8       *Rom,
+  IN  UINT32            ImageSize,
+  IN  CONST VTX_TC_MODULE *Module,
+  IN  VTX_WORKSPACE     *Work,
+  OUT VTX_REFUSAL       *Refusal
+  )
+{
+  UINT32          Payload;
+  UINT32          Index;
+  VTX_LH5_STATUS  Status;
+
+  *Refusal = VTX_OK;
+  Payload  = Module->Header + Module->HeadLen;
+  if (Module->ExpLen > Work->DecodeSize) {
+    *Refusal = VTX_REFUSED_WORKSPACE_SMALL;
+    return FALSE;
+  }
+  if (Module->IsPacked == 0) {
+    if ((Module->ExpLen > Module->PackedLen) ||
+        ((Payload + Module->ExpLen) > ImageSize))
+    {
+      *Refusal = VTX_REFUSED_TC_BAD_MODULE;
+      return FALSE;
+    }
+    for (Index = 0; Index < Module->ExpLen; Index++) {
+      Work->DecodeBuffer[Index] = Rom[Payload + Index];
+    }
+    return TRUE;
+  }
+  if (Module->IsPacked == 5) {
+    if ((Module->PackedLen < 4) || ((Payload + Module->PackedLen) > ImageSize)) {
+      *Refusal = VTX_REFUSED_TC_BAD_MODULE;
+      return FALSE;
+    }
+    //
+    // The packed payload repeats ExpLen as a dword, then the stream.
+    //
+    Status = Lh5DecodeFill (Rom + Payload + 4, Module->PackedLen - 4,
+                            Work->DecodeBuffer, Module->ExpLen, 0x20,
+                            &Work->Lh5, NULL);
+    if (Status != VTX_LH5_OK) {
+      *Refusal = VTX_REFUSED_TC_LZINT_FAILED;
+      return FALSE;
+    }
+    return TRUE;
+  }
+  *Refusal = VTX_REFUSED_TC_COMPRESSION;
+  return FALSE;
+}
+
+//
+// A literal `mov ecx,0xC0010114` in decoded module data (both encodings).
+//
+STATIC
+BOOLEAN
+TcHasVmCrLiteral (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  OUT UINT32       *At
+  )
+{
+  UINT32  Index;
+
+  for (Index = 0; (Index + 6) <= Size; Index++) {
+    UINT32  MsrAt;
+    UINT32  MsrLen;
+    UINT32  Probe;
+    UINT32  End;
+
+    if ((Data[Index] == 0x66) && (Data[Index + 1] == 0xB9) &&
+        (TcRead32 (Data + Index + 2) == VTX_TC_MSR_VM_CR))
+    {
+      MsrAt  = Index + 6;
+      MsrLen = 5;
+    } else if ((Data[Index] == 0xB9) && ((Index + 5) <= Size) &&
+               (TcRead32 (Data + Index + 1) == VTX_TC_MSR_VM_CR))
+    {
+      MsrAt  = Index + 5;
+      MsrLen = 4;
+    } else {
+      continue;
+    }
+    (VOID)MsrLen;
+    End = MsrAt + 0x20;
+    if (End > Size) {
+      End = Size;
+    }
+    for (Probe = MsrAt; (Probe + 2) <= End; Probe++) {
+      if ((Data[Probe] == 0x0F) &&
+          ((Data[Probe + 1] == 0x30) || (Data[Probe + 1] == 0x32)))
+      {
+        *At = Index;
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+//
+// Find the title in a decoded STRINGS module.  The module starts with a 0x1C
+// header; a string call is a 2-byte pointer-table offset (the table starts at
+// trimmed 0, i.e. module+0x1C) whose value is the trimmed offset of the text.
+//
+STATIC
+BOOLEAN
+TcFindTitle (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  OUT UINT32       *TitleOffset,
+  OUT UINT32       *StringCall
+  )
+{
+  CONST CHAR8  *Needles[2] = { "Virtualization", "Virtualisation" };
+  UINT32       Needle;
+  UINT32       Index;
+  UINT32       Trim;
+  UINT32       Table;
+  UINT32       Limit;
+
+  if (Size <= 0x1Cu) {
+    return FALSE;
+  }
+  Limit = ((Size < VTX_TC_TABLE_LIMIT) ? Size : VTX_TC_TABLE_LIMIT);
+  for (Needle = 0; Needle < 2; Needle++) {
+    for (Index = 0; (Index + 14) <= Size; Index++) {
+      UINT32  P;
+      UINT32  Q;
+
+      if (Data[Index] != (UINT8)Needles[Needle][0]) {
+        continue;
+      }
+      for (P = 1; (P < 13) && (Index + P < Size); P++) {
+        if (Data[Index + P] != (UINT8)Needles[Needle][P]) {
+          break;
+        }
+      }
+      if (P != 13) {
+        continue;
+      }
+      if (Index < 0x1Cu) {
+        continue;
+      }
+      Trim = Index - 0x1Cu;
+      //
+      // The pointer table is 2-byte aligned and every string call is even.
+      //
+      for (Table = 0; (Table + 2) <= Limit; Table += 2) {
+        Q = 0x1Cu + Table;
+        if ((Q + 2) > Size) {
+          break;
+        }
+        if (TcRead16 (Data + Q) == Trim) {
+          *TitleOffset = Index;
+          *StringCall  = Table;
+          return TRUE;
+        }
+      }
+    }
+  }
+  return FALSE;
+}
+
+//
+// Find the TEMPLAT record whose item-string call is StringCall.  The record is
+// the image's own code chain; the token is at +14 and the first two options at
+// +16 and +18.
+//
+STATIC
+BOOLEAN
+TcFindItem (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  IN  UINT32       StringCall,
+  OUT UINT32       *RecordAt,
+  OUT UINT16       *Token,
+  OUT UINT16       *Option0,
+  OUT UINT16       *Option1
+  )
+{
+  UINT32  Index;
+
+  for (Index = 0; (Index + 0x14) <= Size; Index++) {
+    UINT8  Mode;
+    UINT8  Len;
+
+    Mode = Data[Index];
+    Len  = Data[Index + 1];
+    if ((Mode != 0x00) && (Mode != 0x01)) {
+      continue;
+    }
+    if ((Len < 0x14) || ((Index + Len) > Size)) {
+      continue;
+    }
+    if (TcRead16 (Data + Index + 2) != (UINT16)StringCall) {
+      continue;
+    }
+    *RecordAt = Index;
+    *Token    = TcRead16 (Data + Index + 14);
+    *Option0  = TcRead16 (Data + Index + 16);
+    *Option1  = TcRead16 (Data + Index + 18);
+    return (BOOLEAN)(*Token != 0);
+  }
+  return FALSE;
+}
+
+//
+// Find the code that reads Token: `mov ax,<token>` immediately followed by an
+// lcall, then a `mov ecx,<msr>` and a wrmsr in the same window.  That is the
+// measured TrustedCore gate shape; the MSR is the answer to "what does this
+// item actually control?".
+//
+STATIC
+BOOLEAN
+TcFindConsumer (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  IN  UINT16       Token,
+  OUT UINT32       *Site,
+  OUT UINT32       *Msr
+  )
+{
+  UINT32  Index;
+  UINT32  Probe;
+  UINT32  End;
+
+  for (Index = 0; (Index + 4) <= Size; Index++) {
+    if (Data[Index] != 0xB8) {
+      continue;
+    }
+    if (TcRead16 (Data + Index + 1) != Token) {
+      continue;
+    }
+    if (Data[Index + 3] != 0x9A) {
+      continue;
+    }
+    End = Index + 4 + VTX_TC_CONSUMER_WINDOW;
+    if (End > Size) {
+      End = Size;
+    }
+    for (Probe = Index + 4; (Probe + 6) <= End; Probe++) {
+      UINT32  MsrValue;
+      UINT32  Scan;
+
+      if (Data[Probe] != 0xB9) {
+        continue;
+      }
+      MsrValue = TcRead32 (Data + Probe + 1);
+      for (Scan = Probe + 5; (Scan + 2) <= End; Scan++) {
+        if ((Data[Scan] == 0x0F) && (Data[Scan + 1] == 0x30)) {
+          *Site = Index;
+          *Msr  = MsrValue;
+          return TRUE;
+        }
+      }
+    }
+  }
+  return FALSE;
+}
+
+//
+// The analysis proper.
+//
+STATIC
+BOOLEAN
+TcAnalyse (
+  IN  CONST UINT8       *Rom,
+  IN  UINT32            RomSize,
+  IN  VTX_WORKSPACE     *Work,
+  OUT VTX_ROM_ANALYSIS  *Result
+  )
+{
+  VTX_TC_MODULE  Modules[VTX_TC_MAX_MODULES];
+  UINT32         Count;
+  UINT32         ImageSize;
+  UINT32         Bcpsys;
+  UINT32         First;
+  UINT32         Index;
+  UINT32         At;
+  UINT32         TitleOffset;
+  UINT32         StringCall;
+  UINT32         RecordAt;
+  UINT32         Site;
+  UINT32         Msr;
+  UINT16         Token;
+  UINT16         Option0;
+  UINT16         Option1;
+  BOOLEAN        TitleFound;
+  BOOLEAN        ItemFound;
+  BOOLEAN        ConsumerFound;
+  VTX_REFUSAL    Refusal;
+
+  Result->Core       = VTX_CORE_PHOENIX_TRUSTEDCORE;
+  Result->TcImageSize = 0;
+  if (!TcLocate (Rom, RomSize, &ImageSize, &Bcpsys)) {
+    Refuse (Result, VTX_REFUSED_TC_NOT_PHOENIX,
+            "no BCPSYS/BCPSEGMENT block in the top 64 KiB of the image");
+    return FALSE;
+  }
+
+  VtxSetText (Result->Vendor, sizeof (Result->Vendor),
+              (CONST UINT8 *)"Phoenix", 7);
+  At = VtxFind (Rom, ImageSize, (CONST UINT8 *)"PhoenixBIOS 4.0", 15,
+                ImageSize - 0x10000u, ImageSize);
+  if (At != VTX_OFFSET_NONE) {
+    UINT32  Length;
+    UINT32  Out;
+
+    At    += 12;
+    Length = 0;
+    while (((At + Length) < ImageSize) && (Length < 39) &&
+           (Rom[At + Length] != 0) && (Rom[At + Length] != 0x0D))
+    {
+      Length++;
+    }
+    Out = 0;
+    while ((Out < Length) && (Out < (sizeof (Result->BiosVersion) - 1))) {
+      Result->BiosVersion[Out] = (CHAR8)Rom[At + Out];
+      Out++;
+    }
+    while ((Out > 0) && (Result->BiosVersion[Out - 1] == ' ')) {
+      Out--;
+    }
+    Result->BiosVersion[Out] = 0;
+  }
+
+  First = TcRead32 (Rom + Bcpsys + 0x77);
+  Count = 0;
+  if (!TcWalkChain (Rom, ImageSize, First, Modules, VTX_TC_MAX_MODULES, &Count)) {
+    Refuse (Result, VTX_REFUSED_TC_NO_CHAIN,
+            "BCPSYS+0x77 does not name a walkable, strictly decreasing module chain");
+    return FALSE;
+  }
+  Result->TcImageSize  = ImageSize;
+  Result->TcBcpsysOffset = Bcpsys;
+  Result->TcModuleCount  = Count;
+  AddEvidence (Result, "tc.container.image", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, ImageSize, Count);
+  AddEvidence (Result, "tc.container.bcpsys", Bcpsys, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, Bcpsys, 0);
+
+  //
+  // Pass 1: decode every module once.  This is where a bad module or a failed
+  // LZINT stream is named, and where the STRINGS title is found.
+  //
+  TitleFound    = FALSE;
+  TitleOffset   = 0;
+  StringCall    = 0;
+  Result->TcStringModuleOffset   = VTX_OFFSET_NONE;
+  Result->TcTemplateModuleOffset = VTX_OFFSET_NONE;
+  Result->TcVmCrWriterSite       = VTX_OFFSET_NONE;
+  Result->TcVmCrWriterModule     = VTX_OFFSET_NONE;
+
+  for (Index = 0; Index < Count; Index++) {
+    Refusal = VTX_OK;
+    if (!TcDecodeModule (Rom, ImageSize, &Modules[Index], Work, &Refusal)) {
+      if (Refusal == VTX_REFUSED_TC_BAD_MODULE) {
+        Refuse (Result, Refusal, "a module header or payload is outside the image");
+      } else if (Refusal == VTX_REFUSED_TC_LZINT_FAILED) {
+        Refuse (Result, Refusal, "an isPacked=5 module is not a decodable LZINT stream");
+      } else if (Refusal == VTX_REFUSED_WORKSPACE_SMALL) {
+        Refuse (Result, Refusal, "the decode workspace is smaller than a module's ExpLen");
+      } else {
+        Refuse (Result, VTX_REFUSED_TC_COMPRESSION,
+                "a module declares a compression method this analyser does not decode");
+      }
+      return FALSE;
+    }
+    Result->TcModulesDecoded++;
+    if (Modules[Index].IsPacked == 5) {
+      Result->TcLzintModules++;
+    }
+    if (!Result->TcVmCrWriterFound &&
+        TcHasVmCrLiteral (Work->DecodeBuffer, Modules[Index].ExpLen, &At))
+    {
+      Result->TcVmCrWriterFound  = TRUE;
+      Result->TcVmCrWriterSite   = At;
+      Result->TcVmCrWriterModule = Modules[Index].Header;
+      AddEvidence (Result, "tc.vmcr.writer", VTX_OFFSET_NONE,
+                   Modules[Index].Header, At, VTX_TC_MSR_VM_CR, 0);
+    }
+    if (!TitleFound && (Modules[Index].IdLo == 'S')) {
+      if (TcFindTitle (Work->DecodeBuffer, Modules[Index].ExpLen,
+                       &TitleOffset, &StringCall))
+      {
+        TitleFound                      = TRUE;
+        Result->TcItemTitleOffset       = TitleOffset;
+        Result->TcItemStringCall        = StringCall;
+        Result->TcStringModuleOffset    = Modules[Index].Header;
+        AddEvidence (Result, "tc.strings.title", VTX_OFFSET_NONE,
+                     Modules[Index].Header, TitleOffset, StringCall, 0);
+      }
+    }
+  }
+
+  //
+  // A writer may live in a raw (isPacked=0) module that the image does not
+  // put in the BCP chain; scan the flash image too, and name that offset.
+  //
+  if (!Result->TcVmCrWriterFound &&
+      TcHasVmCrLiteral (Rom, ImageSize, &At))
+  {
+    Result->TcVmCrWriterFound = TRUE;
+    Result->TcVmCrWriterSite  = At;
+    AddEvidence (Result, "tc.vmcr.writer.raw", At, VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, VTX_TC_MSR_VM_CR, 0);
+  }
+
+  AddEvidence (Result, "tc.chain.modules", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, Count, Result->TcModulesDecoded);
+  AddEvidence (Result, "tc.chain.lzint", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, Result->TcLzintModules, 0);
+
+  //
+  // The item: TEMPLAT record -> token.  The TEMPLAT module can be decoded on
+  // its own; the title's call is the language-independent selector.
+  //
+  ItemFound = FALSE;
+  Token     = 0;
+  Option0   = 0;
+  Option1   = 0;
+  RecordAt  = 0;
+  if (TitleFound) {
+    for (Index = 0; Index < Count; Index++) {
+      if (Modules[Index].IdLo != 'T') {
+        continue;
+      }
+      Refusal = VTX_OK;
+      if (!TcDecodeModule (Rom, ImageSize, &Modules[Index], Work, &Refusal)) {
+        continue;
+      }
+      if (TcFindItem (Work->DecodeBuffer, Modules[Index].ExpLen,
+                      StringCall, &RecordAt, &Token, &Option0, &Option1))
+      {
+        ItemFound                        = TRUE;
+        Result->TcTemplateModuleOffset  = Modules[Index].Header;
+        Result->TcItemTemplateOffset    = RecordAt;
+        Result->TcItemToken             = Token;
+        Result->TcItemOptionEnabled     = Option1;
+        AddEvidence (Result, "tc.templat.item", VTX_OFFSET_NONE,
+                     Modules[Index].Header, RecordAt, StringCall, Token);
+        break;
+      }
+    }
+  }
+  (VOID)Option0;
+  Result->TcItemFound = ItemFound;
+
+  //
+  // The consumer: the code that reads this token and writes an MSR.  Pass 2
+  // only runs when a token is known, so a title without a consumer is its own
+  // named refusal rather than a fabricated gate.
+  //
+  ConsumerFound = FALSE;
+  Site          = 0;
+  Msr           = 0;
+  Result->TcConsumerModuleOffset = VTX_OFFSET_NONE;
+  Result->TcConsumerSite         = VTX_OFFSET_NONE;
+  if (ItemFound) {
+    for (Index = 0; Index < Count; Index++) {
+      Refusal = VTX_OK;
+      if (!TcDecodeModule (Rom, ImageSize, &Modules[Index], Work, &Refusal)) {
+        continue;
+      }
+      if (TcFindConsumer (Work->DecodeBuffer, Modules[Index].ExpLen, Token,
+                          &Site, &Msr))
+      {
+        ConsumerFound                 = TRUE;
+        Result->TcConsumerModuleOffset = Modules[Index].Header;
+        Result->TcConsumerSite         = Site;
+        Result->TcGateMsr              = Msr;
+        AddEvidence (Result, "tc.consumer.token", VTX_OFFSET_NONE,
+                     Modules[Index].Header, Site, Token, Msr);
+        break;
+      }
+    }
+  }
+
+  //
+  // The verdict.
+  //
+  if (Result->TcVmCrWriterFound) {
+    if (ConsumerFound && (Msr == VTX_TC_MSR_VM_CR)) {
+      CHAR8  Detail[96];
+
+      Detail[0] = 0;
+      VtxAppendText (Detail, sizeof (Detail), "token ");
+      VtxAppendHex (Detail, sizeof (Detail), Token, 4);
+      VtxAppendText (Detail, sizeof (Detail),
+                     " gates a VM_CR writer, but the image states no token-to-CMOS map");
+      Refuse (Result, VTX_REFUSED_TC_TOKEN_UNRESOLVED, Detail);
+    } else {
+      Refuse (Result, VTX_REFUSED_TC_GATE_SHAPE,
+              "a literal VM_CR access exists but no setup-token consumer writes it");
+    }
+    return FALSE;
+  }
+
+  if (!ItemFound) {
+    Refuse (Result, VTX_REFUSED_TC_NO_ITEM,
+            "no TEMPLAT item title resolves to a virtualization string");
+    return FALSE;
+  }
+  if (!ConsumerFound) {
+    Refuse (Result, VTX_REFUSED_TC_ITEM_NO_CONSUMER,
+            "the item's token is never read by a mov ax,<token>; lcall site");
+    return FALSE;
+  }
+
+  {
+    CHAR8  Detail[96];
+
+    Detail[0] = 0;
+    VtxAppendText (Detail, sizeof (Detail), "token ");
+    VtxAppendHex (Detail, sizeof (Detail), Token, 4);
+    VtxAppendText (Detail, sizeof (Detail), " -> MSR ");
+    VtxAppendHex (Detail, sizeof (Detail), Msr, 8);
+    VtxAppendText (Detail, sizeof (Detail), ", not VM_CR 0xC0010114");
+    Refuse (Result, VTX_REFUSED_TC_GATE_NOT_VM_CR, Detail);
+  }
+  return FALSE;
+}
+
+//
+// ---------------------------------------------------------------------------
 // 9. Entry point and name tables
 // ---------------------------------------------------------------------------
 //
@@ -8978,6 +9780,26 @@ VtxRefusalName (
       return "REFUSED_AMD_MAP_COLLIDES";
     case VTX_REFUSED_AMD_RECORD_SHAPE:
       return "REFUSED_AMD_RECORD_SHAPE";
+    case VTX_REFUSED_TC_NOT_PHOENIX:
+      return "REFUSED_TC_NOT_PHOENIX";
+    case VTX_REFUSED_TC_NO_CHAIN:
+      return "REFUSED_TC_NO_CHAIN";
+    case VTX_REFUSED_TC_BAD_MODULE:
+      return "REFUSED_TC_BAD_MODULE";
+    case VTX_REFUSED_TC_COMPRESSION:
+      return "REFUSED_TC_COMPRESSION";
+    case VTX_REFUSED_TC_LZINT_FAILED:
+      return "REFUSED_TC_LZINT_FAILED";
+    case VTX_REFUSED_TC_NO_ITEM:
+      return "REFUSED_TC_NO_ITEM";
+    case VTX_REFUSED_TC_ITEM_NO_CONSUMER:
+      return "REFUSED_TC_ITEM_NO_CONSUMER";
+    case VTX_REFUSED_TC_GATE_NOT_VM_CR:
+      return "REFUSED_TC_GATE_NOT_VM_CR";
+    case VTX_REFUSED_TC_GATE_SHAPE:
+      return "REFUSED_TC_GATE_SHAPE";
+    case VTX_REFUSED_TC_TOKEN_UNRESOLVED:
+      return "REFUSED_TC_TOKEN_UNRESOLVED";
     default:
       return "REFUSED_UNKNOWN";
   }
@@ -8993,6 +9815,8 @@ VtxCoreName (
       return "AMI95";
     case VTX_CORE_PHOENIX_AWARD_600PG:
       return "Phoenix-Award 6.00PG";
+    case VTX_CORE_PHOENIX_TRUSTEDCORE:
+      return "Phoenix-TrustedCore";
     default:
       return "unknown";
   }
@@ -9290,8 +10114,25 @@ VtxRomAnalyse (
     return FALSE;
   }
 
+  //
+  // Phoenix/TrustedCore last: its BCPSEGMENT/BCPSYS structure is a strong
+  // signature, but the earlier cores are cheaper to rule out and their
+  // signatures cannot occur inside a valid BCP chain.
+  //
+  if (TcDetect (Rom, (UINT32)RomSize)) {
+    if (TcAnalyse (Rom, (UINT32)RomSize, Work, Result) && !Result->Refused) {
+      Result->Reason = VtxRefusalName (VTX_OK);
+      return TRUE;
+    }
+    if (!Result->Refused) {
+      Refuse (Result, VTX_REFUSED_UNKNOWN_CORE,
+              "the TrustedCore analysis produced no verdict");
+    }
+    return FALSE;
+  }
+
   Refuse (Result, VTX_REFUSED_UNKNOWN_CORE,
-          "neither an AMIBIOSC part chain nor an Award end marker");
+          "neither an AMIBIOSC part chain, an Award end marker, nor a TrustedCore BCP chain");
   return FALSE;
 }
 
@@ -9396,6 +10237,10 @@ VtxScanValid (
       }
     }
     return HaveSystemBios;
+  }
+
+  if (Candidate->Core == VTX_CORE_PHOENIX_TRUSTEDCORE) {
+    return TcDetect (File + Candidate->Start, Candidate->Size);
   }
   return FALSE;
 }
@@ -9559,6 +10404,29 @@ VtxRomScan (
             }
           }
         }
+      }
+    }
+    At++;
+  }
+
+  //
+  // TrustedCore BCPSEGMENT/BCPSYS.  The BCPSYS block is in the image's top
+  // 64 KiB, so only a size class whose top 64 KiB contains it can be the
+  // flash image; the module chain is then walked by TcDetect and rejects the
+  // smaller classes whose relative module offsets do not fit.
+  //
+  At = 0;
+  for (;;) {
+    At = VtxFind (File, FileSize, (CONST UINT8 *)"BCPSYS", 6, At, FileSize);
+    if (At == VTX_OFFSET_NONE) {
+      break;
+    }
+    for (Size = 0x10000u; Size <= 0x1000000u; Size <<= 1) {
+      Start = At & ~(Size - 1u);
+      if (((Start + Size) <= FileSize) && ((At - Start) >= (Size - 0x10000u))) {
+        VtxScanAdd (Candidates, &CandidateCount, VTX_SCAN_CANDIDATES,
+                    Start, Size, At, VTX_CORE_PHOENIX_TRUSTEDCORE,
+                    "BCPSYS structure");
       }
     }
     At++;

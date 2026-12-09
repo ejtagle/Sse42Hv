@@ -1103,6 +1103,133 @@ def make_fseg(variant="ok"):
 # ---------------------------------------------------------------------------
 # The fixture set
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Phoenix/TrustedCore: BCP module chain + TEMPLAT item
+# ---------------------------------------------------------------------------
+#
+# A TrustedCore image is a 1 MiB flash image (the WinPhlash .WPH file is that
+# image followed by the flasher's own PE payload).  The fixtures put the F-segment
+# structures where the measured HP images put them: a PhoenixBIOS 4.0 banner,
+# a BCPSEGMENT/BCPSYS pair, and a backwards module chain whose last module has
+# Prev == 0.  The item is the TEMPLAT code chain: `00 14 <title call> <help
+# call> <4-word jump table> <token> <disabled call> <enabled call>`, with the
+# title resolved through the STRINGS module's 2-byte pointer table.
+#
+TC_IMAGE_SIZE = 0x100000
+TC_BANNER = 0xF6D00
+TC_BCPSEGMENT = 0xF8C00
+TC_BCPSYS = 0xF8C10
+TC_S_HEADER = 0xFA000
+TC_T_HEADER = 0xF9800
+TC_B_HEADER = 0xF9000
+TC_TOKEN = 0x0120
+
+
+def _tc_module(image, header, prev, id_hi, id_lo, payload, packed=False):
+    """Write one BCP module header and its payload at `header`."""
+    if packed:
+        body = struct.pack("<I", len(payload)) + lh5_encode_literals(payload)
+        is_packed = 5
+    else:
+        body = payload
+        is_packed = 0
+    header_bytes = (
+        struct.pack("<I", prev) +
+        b"\x00\x31\x31" +
+        bytes([id_hi, ord(id_lo), 0x1B, is_packed]) +
+        struct.pack("<HH", 0, 0) +
+        struct.pack("<III", len(payload), len(body), len(body))
+    )
+    assert len(header_bytes) == 0x1B
+    image[header:header + 0x1B] = header_bytes
+    image[header + 0x1B:header + 0x1B + len(body)] = body
+
+
+def _tc_strings(with_title=True):
+    """A STRINGS module: 0x1C header, pointer table, then the texts."""
+    table = bytearray(0x100)
+    texts = bytearray()
+
+    def add(text, call):
+        offset = 0x100 + len(texts)
+        texts.extend(text + b"\x00")
+        struct.pack_into("<H", table, call, offset)
+
+    add(b"Virtualization Technology" if with_title else b"Processor Type", 0x40)
+    add(b"Hardware VT enables a processor feature.", 0x42)
+    add(b"Disabled", 0x44)
+    add(b"Enabled", 0x46)
+    return bytes(b"\x00" * 0x1C + table + texts)
+
+
+def _tc_template(token=TC_TOKEN, title_call=0x40):
+    """A TEMPLAT module with the one 20-byte "Pick Field" code chain."""
+    record = (
+        b"\x00\x14" +
+        struct.pack("<HH", title_call, 0x42) +
+        struct.pack("<HHHH", 0, 0, 0, 0) +
+        struct.pack("<H", token) +
+        struct.pack("<HH", 0x44, 0x46)
+    )
+    assert len(record) == 0x14
+    return bytes(b"\x00" * 0x100 + record)
+
+
+def _tc_consumer(token=TC_TOKEN, msr=0xC0011000, with_token_read=True):
+    """The token consumer: mov ax,token; lcall; mov ecx,msr; rdmsr; bts; wrmsr."""
+    code = bytearray()
+    if with_token_read:
+        code += b"\xB8" + struct.pack("<H", token)
+        code += b"\x9A\x34\x12\x00\xF0"
+    code += b"\x90" * 0x10
+    code += b"\x66\xB9" + struct.pack("<I", msr)
+    code += b"\x0F\x32"
+    code += b"\x66\x0F\xBA\xE8\x0C"
+    code += b"\x0F\x30"
+    code += b"\xCB"
+    return bytes(code)
+
+
+def make_tc_rom(variant="ok"):
+    """A synthetic TrustedCore image whose gate is the chosen MSR.
+
+    Variants:
+      ok          title + token 0x0120 + consumer writes 0xC0011000 (the HP case)
+      vmcr        the same, but the consumer writes VM_CR (0xC0010114)
+      no_item     no "Virtualization" title anywhere -> TC_NO_ITEM
+      no_consumer the title and token exist, but no code reads the token
+      bad_chain   the first module's Prev points upwards -> TC_NO_CHAIN
+      bad_lzint   the B module is marked packed with a corrupt stream
+      no_bcpsys   a Phoenix banner but no BCPSYS block -> not TrustedCore
+    """
+    image = bytearray(b"\xFF" * TC_IMAGE_SIZE)
+    banner = b"PhoenixBIOS 4.0 Release 6.1"
+    image[TC_BANNER:TC_BANNER + len(banner)] = banner
+    image[TC_BCPSEGMENT:TC_BCPSEGMENT + 10] = b"BCPSEGMENT"
+    if variant != "no_bcpsys":
+        image[TC_BCPSYS:TC_BCPSYS + 6] = b"BCPSYS"
+        struct.pack_into("<I", image, TC_BCPSYS + 0x77, 0xFFF00000 + TC_S_HEADER)
+
+    with_title = variant != "no_item"
+    _tc_module(image, TC_S_HEADER,
+               0xFFF00000 + TC_T_HEADER, 0, "S", _tc_strings(with_title))
+    _tc_module(image, TC_T_HEADER,
+               0xFFF00000 + TC_B_HEADER, 0, "T", _tc_template())
+    msr = 0xC0010114 if variant == "vmcr" else 0xC0011000
+    code = _tc_consumer(msr=msr, with_token_read=(variant != "no_consumer"))
+    _tc_module(image, TC_B_HEADER, 0, 0, "B", code,
+               packed=(variant not in ("bad_lzint", "no_consumer")))
+
+    if variant == "bad_chain":
+        struct.pack_into("<I", image, TC_S_HEADER, 0xFFF00000 + 0xFB000)
+    if variant == "bad_lzint":
+        image[TC_B_HEADER + 10] = 5
+        struct.pack_into("<I", image, TC_B_HEADER + 19, 20)
+        image[TC_B_HEADER + 0x1B:TC_B_HEADER + 0x1B + 20] = (
+            struct.pack("<I", len(code)) + b"\xFF" * 16)
+    return bytes(image)
+
+
 def fixtures():
     """Return an ordered dict name -> bytes."""
     items = {}
@@ -1452,6 +1579,21 @@ def fixtures():
     items["fseg_empty.bin"] = make_fseg("empty")
     items["fseg_help_only.bin"] = make_fseg("help_only")
     items["fseg_translated.bin"] = make_fseg("translated")
+
+    #
+    # Phoenix/TrustedCore: the container (a 1 MiB flash image with a BCP module
+    # chain) and the gate (the TEMPLAT item's token, consumed by an MSR writer).
+    # `tc_ok` is the measured HP shape: the item is real and its consumer writes
+    # 0xC0011000, not VM_CR, so the analyser must name that mismatch instead of
+    # returning UNKNOWN_CORE.  Each negative is one fact short of that shape.
+    #
+    items["tc_ok.rom"] = make_tc_rom("ok")
+    items["tc_vmcr.rom"] = make_tc_rom("vmcr")
+    items["tc_no_item.rom"] = make_tc_rom("no_item")
+    items["tc_no_consumer.rom"] = make_tc_rom("no_consumer")
+    items["tc_bad_chain.rom"] = make_tc_rom("bad_chain")
+    items["tc_bad_lzint.rom"] = make_tc_rom("bad_lzint")
+    items["tc_no_bcpsys.rom"] = make_tc_rom("no_bcpsys")
 
     items["unknown.rom"] = b"\x00" * 0x8000
     return items

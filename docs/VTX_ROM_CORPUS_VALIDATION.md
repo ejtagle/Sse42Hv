@@ -2597,3 +2597,12 @@ The archive search for AMD-chipset boards found none: the 32 "nForce" hits are
 LGA775 nForce 610/630/7050/7100/7150 boards, not AM2/AM3 690/770/780/790
 boards.  The real AMD images are the four ASUS K8/K10 downloads plus the HP
 SoftPaq documented in the AMD report.
+
+### 15.1 Version 5 does not intersect this archive
+
+Version 5 added `VTX_CORE_PHOENIX_TRUSTEDCORE`
+([`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md)).  No image in
+this archive carries a `BCPSYS`/`BCPSEGMENT` chain, so the version-5 re-run is
+unchanged: **1287 images, 1288 cores, 1229 answers, 59 refusals**, and **0
+differences** across every common field against the version-4 run
+(`243ddec`).  The 19 new `tc_*` fields are zero/default on all 1288 cores.

@@ -1245,6 +1245,71 @@ def test_fixtures(exe, fixture_dir):
     check(values["bank"] == "none",
           "award amd record collides: no bit may be claimed")
 
+    # 5b. Phoenix/TrustedCore: the BCP module chain and the TEMPLAT item.
+    #
+    # tc_ok is the measured HP shape: the gate item is real (title, token
+    # 0x0120, Disabled/Enabled), its consumer writes MSR 0xC0011000, not VM_CR.
+    # The analyser must return the specific refusal, not UNKNOWN_CORE.
+    values = analyse(exe, fixture("tc_ok.rom"))
+    check(values["refused"] == "1", "tc_ok: must refuse (the gate is not VM_CR)")
+    check(values["core"] == "Phoenix-TrustedCore", "tc_ok: core %s" % values["core"])
+    check(values["target"] == "0", "tc_ok: no target on a refusal")
+    check(values["reason"] == "REFUSED_TC_GATE_NOT_VM_CR",
+          "tc_ok: reason %s" % values["reason"])
+    check("0xC0011000" in values["reason_detail"] and
+          "0xC0010114" in values["reason_detail"],
+          "tc_ok: detail must name both MSRs, got %r" % values["reason_detail"])
+    check(num(values, "tc_image_size") == 0x100000, "tc_ok: image size")
+    check(num(values, "tc_module_count") == 3, "tc_ok: three modules")
+    check(num(values, "tc_modules_decoded") == 3, "tc_ok: three modules decoded")
+    check(num(values, "tc_lzint_modules") == 1, "tc_ok: one LZINT module")
+    check(num(values, "tc_item_found") == 1, "tc_ok: item found")
+    check(values["tc_item_token"] == "0x0120",
+          "tc_ok: token %s" % values["tc_item_token"])
+    check(values["tc_gate_msr"] == "0xC0011000",
+          "tc_ok: gate MSR %s" % values["tc_gate_msr"])
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    for required in ("tc.container.image", "tc.container.bcpsys", "tc.strings.title",
+                     "tc.chain.modules", "tc.chain.lzint", "tc.templat.item",
+                     "tc.consumer.token"):
+        check(required in facts, "tc_ok: evidence %r missing" % required)
+
+    # The negative control for the "not VM_CR" refusal: when the consumer
+    # writes VM_CR the reason must change, and no bit is guessed.
+    values = analyse(exe, fixture("tc_vmcr.rom"))
+    check(values["reason"] == "REFUSED_TC_TOKEN_UNRESOLVED",
+          "tc_vmcr: reason %s" % values["reason"])
+    check(num(values, "tc_vmcr_writer_found") == 1, "tc_vmcr: writer must be found")
+    check(values["tc_vmcr_writer_site"] != "4294967295", "tc_vmcr: writer site")
+    check(values["tc_gate_msr"] == "0xC0010114",
+          "tc_vmcr: gate MSR %s" % values["tc_gate_msr"])
+
+    for name, reason in (("tc_no_item.rom", "REFUSED_TC_NO_ITEM"),
+                         ("tc_no_consumer.rom", "REFUSED_TC_ITEM_NO_CONSUMER"),
+                         ("tc_bad_chain.rom", "REFUSED_TC_NO_CHAIN"),
+                         ("tc_bad_lzint.rom", "REFUSED_TC_LZINT_FAILED")):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse" % name)
+        check(values["reason"] == reason,
+              "%s: reason %s" % (name, values["reason"]))
+        check(values["core"] == "Phoenix-TrustedCore",
+              "%s: core %s" % (name, values["core"]))
+        check(values["target"] == "0", "%s: no target" % name)
+
+    # A Phoenix banner without a BCP chain is not a TrustedCore image; it stays
+    # UNKNOWN_CORE rather than being claimed by the new path.
+    values = analyse(exe, fixture("tc_no_bcpsys.rom"))
+    check(values["reason"] == "REFUSED_UNKNOWN_CORE",
+          "tc_no_bcpsys: reason %s" % values["reason"])
+
+    blocks = scan(exe, fixture("tc_ok.rom"))
+    check(len(blocks) == 1, "tc_ok scan: one core, got %d" % len(blocks))
+    if blocks:
+        check(blocks[0].get("core") == "Phoenix-TrustedCore",
+              "tc_ok scan: core %s" % blocks[0].get("core"))
+        check(num(blocks[0], "core_size") == 0x100000,
+              "tc_ok scan: size %s" % blocks[0].get("core_size"))
+
     # 6. The fixture images' own LH5 parts, decoded by C and by Python.
     total, rejected = lh5_differential(exe, [fixture("ami_0902.rom"),
                                              fixture("ami_std_2a.rom"),

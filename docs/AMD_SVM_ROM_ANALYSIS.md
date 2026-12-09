@@ -253,9 +253,9 @@ Canonical run: `python tmp/amd/run_amd.py` → `tmp/amd/results_amd.json`,
 | M3A32-MVP Deluxe 2301 | AMI95 | **ANSWER, AMD_SVM** | standard `0x4D` / 1 | `0x0002` | `0x18` lock path; `0x08` enable path | **covered** by `0x3E/0x3F`, coverage `0x37–0xF3`, 121 bytes |
 | Crosshair 1207 | Award 6.00PG | **ANSWER, AMD_SVM** | standard `0x43` / 0 | `0x0001` | `0x18` (other `0x00`) | outside the 0x10–0x2D loop → checksum-free flip |
 | Crosshair 1103 | Award 6.00PG | **REFUSED `AMD_NO_SVM_CPUID`** | — | — | not in the clear | — |
-| HP `30B7F43.WPH` | unknown | **REFUSED `UNKNOWN_CORE`** | — | — | not found | — |
-| HP `SWinFlash/BIOS.WPH` | unknown | **REFUSED `UNKNOWN_CORE`** | — | — | not found | — |
-| HP first 1 MiB | unknown | **REFUSED `UNKNOWN_CORE`** | — | — | not found | — |
+| HP `30B7F43.WPH` | Phoenix-TrustedCore | **REFUSED `TC_GATE_NOT_VM_CR`** | — | — | no `VM_CR` access; item token `0x0120` writes MSR `0xC0011000` | §8.1 |
+| HP `SWinFlash/BIOS.WPH` | Phoenix-TrustedCore | **REFUSED `TC_GATE_NOT_VM_CR`** | — | — | same item, same MSR, its own offsets | §8.1 |
+| HP first 1 MiB | Phoenix-TrustedCore | **REFUSED `TC_GATE_NOT_VM_CR`** | — | — | the 1 MiB image of `30B7F43.WPH` | §8.1 |
 
 ### 4.1 M3A32-MVP Deluxe 2301 (AMI)
 
@@ -423,7 +423,8 @@ and `svm_cpuid_other_*` for the Award 80000008 test) and leaves `Presence` at
   * M3A32 has one release in this set; no pair.
 * **Duplicate content.**  The two HP WPH files are **not** duplicates (645 224
   differing bytes in the first 1 MiB); neither is used as a duplicate check.
-  Both refuse `UNKNOWN_CORE`.
+  Both decode to the same 34-module TrustedCore chain and both refuse
+  `TC_GATE_NOT_VM_CR` (§8.1).
 * **The archive we already own.**  `tmp/bios_all/` (1287 in-scope images) was
   searched for AMD-chipset boards: the 32 hits are nForce 610/630/7050/7100/
   7150 **LGA775** boards and unrelated name matches; there is **no** AMD
@@ -453,26 +454,47 @@ and `svm_cpuid_other_*` for the Award 80000008 test) and leaves `Presence` at
 
 ---
 
-## 8. The HP case: genuinely locked, or unverified?
+## 8. The HP case: decoded, and not a `VM_CR` lock
 
 The brief says HP reportedly sets **SVMDIS + LOCK**, making it the "genuinely
-locked" case.  What the bytes show:
+locked" case.  The images now decode, so the answer is no longer "the core is
+unsupported".  Version 5 added `VTX_CORE_PHOENIX_TRUSTEDCORE`; the full report
+is [`TRUSTEDCORE_VTX_ANALYSIS.md`](TRUSTEDCORE_VTX_ANALYSIS.md).  What the
+decoded bytes show on all three images (`30B7F43.WPH`, `SWinFlash/BIOS.WPH`,
+the carved 1 MiB prefix):
 
-* the SoftPaq downloaded (no HP block), and the WPHs extract;
-* the image is **Phoenix/TrustedCore**, not AMI and not Award; the analyser has
-  no container for it and refuses `REFUSED_UNKNOWN_CORE` before any AMD scan;
-* a raw search of the whole WPH and of the first 1 MiB finds **no**
-  `mov ecx,0xC0010114` in either the 5-byte or 6-byte encoding, and no
-  `14 01 01 C0` immediate at all;
-* the clear-code `rdmsr`/`wrmsr` sites (188 `wrmsr` in the WPH) do not include a
-  `VM_CR` access.
+* the `.WPH` is **a 1 MiB PhoenixBIOS 4.0 Release 6.1 flash image followed by
+  the WinPhlash flasher's PE payload**; inside the image is a **34-module BCP
+  chain** (`BCPSEGMENT`/`BCPSYS`, `BCPSYS+0x77` → `0xF9BA5`, `Prev` links),
+  **21 modules LZINT** (`isPacked=5`, LHA `-lh5-` with an 8 KiB dictionary
+  pre-filled with spaces) and 13 raw; all 21 decode;
+* the setup item is a **Phoenix TEMPLAT code chain** (20-byte `Pick Field` at
+  `T.00:0xBAD`), **not** an AMI setup token and **not** an Award 25-byte
+  record; its title `Virtualization Technology` resolves through the `STRINGS`
+  module's `0x1C` header and 2-byte pointer table, and its token is `0x0120`;
+* the token's consumer is `B.01` decoded `0x1039`: `mov ax,0x0120;
+  lcall F000:6B42; ... test eax,0xE00; mov ecx,0xC0011000; rdmsr;
+  bts eax,12; wrmsr`.  The MSR is **`0xC0011000`**, the K7-era "microcode
+  control" MSR, not `VM_CR`;
+* a search of all 34 decoded modules **and** the raw 1 MiB finds **no**
+  `mov ecx,0xC0010114` (5- or 6-byte encoding), **no** `14 01 01 C0` immediate,
+  and no `0xC0010118` (`SVM_KEY`).
 
-So the HP lock is **not confirmed here**.  It may live in a compressed module
-the analyser does not decode; that is an absence of evidence in the clear, not
-a proof of absence.  The correct label is **[unverified]**, and the brief's
-"genuinely locked" claim is not used as a result.  This is the one requested
-image that did not produce an analyser verdict, and the reason is the core, not
-the network.
+So the HP lock is **not merely unverified; these bytes do not contain it**.  The
+`Virtualization Technology` item is real and its consumer is a CPU-feature
+enable gated on a model/stepping whitelist, but it is not the `VM_CR` lock the
+brief describes.  The analyser returns
+**`REFUSED_TC_GATE_NOT_VM_CR`** with `token 0x0120 -> MSR 0xC0011000, not
+VM_CR 0xC0010114`: a named structure, not a guess.  Whether some other HP
+SoftPaq or a later build locks `SVMDIS` is **[not proved]** either way; these
+three do not.
+
+### 8.1 The new refusal, in one sentence
+
+`REFUSED_TC_GATE_NOT_VM_CR` means: the TrustedCore container, its module chain
+and its `Virtualization Technology` setup item were decoded, the item's token
+was followed to the code that reads it, and that code writes an MSR that is not
+`VM_CR` — so no `SVMDIS`/`LOCK` bit can be derived honestly from this image.
 
 ---
 
@@ -551,7 +573,11 @@ analyser use the same AMD spellings.
 1. **The flip.**  No CMOS bit was written on any board.  Every AMD answer is a
    derived gate, not a confirmation.  The confirmation is still the flip plus a
    cold boot and `rdmsr(0xC0010114)` / `EFER.SVME`.
-2. **The HP lock.**  Not visible in the clear image; the core is unsupported.
+2. **The HP lock.**  Not in these three images: the TrustedCore container and
+   its `Virtualization Technology` item decode, but the item writes MSR
+   `0xC0011000` bit 12, not `VM_CR` (`docs/TRUSTEDCORE_VTX_ANALYSIS.md` §6).
+   The item's token→CMOS map is not decoded, so even a `VM_CR`-writing
+   TrustedCore image would stop at `REFUSED_TC_TOKEN_UNRESOLVED`.
 3. **The Award AMD map.**  `UNKNOWN` for M2A-VM and Crosshair because the
    analyser does not follow their item-table page layout; the collision check is
    therefore blind there.

@@ -39,7 +39,7 @@
   table is needed and none is used - hw/bios/known-boards.json is a test-only
   cross-check, never an input here.
 
-  THE TWO CORES, AND WHY THEY ARE NOT SYMMETRIC
+  THE CORES, AND WHY THEY ARE NOT SYMMETRIC
   ---------------------------------------------
   AMI AMIBIOS8 keeps the MSR-0x3A writer in the SLAB part, which is LH5
   compressed in the flash image.  Reaching it therefore needs an LH5 decoder
@@ -52,6 +52,13 @@
   from the ROM itself; the label reference is an `(index, group)` selector into
   `_EN_CODE.BIN`, not a relocated pointer, which is why no expander is needed.
   A live F-segment dump supplied by the caller is still preferred when present.
+
+  Phoenix/TrustedCore is the third container (version 5): the WinPhlash .WPH is
+  a 1 MiB flash image plus the flasher's PE payload, the image has a BCP module
+  chain (BCPSEGMENT/BCPSYS, Prev-linked headers, LZINT payloads), and the setup
+  item is a TEMPLAT code chain with an NVRAM token.  The measured HP images do
+  not write VM_CR, so this core's evidence-rich answer is usually a named
+  refusal; see docs/TRUSTEDCORE_VTX_ANALYSIS.md.
 
   A FILE IS NOT A CORE
   --------------------
@@ -93,8 +100,11 @@
 //      the labelled revision-transfer fields (Provenance/Inferred*).
 //   4  the AMD SVM target (VM_CR/MSR 0xC0010114): Svm* fields, the AMD gate
 //      sources, and the NO_GATE positive answer.
+//   5  the Phoenix/TrustedCore core: the BCP module chain, the LZINT decoder's
+//      space-filled dictionary, the TEMPLAT/STRINGS setup item, and the Tc*
+//      fields that name the MSR the item's consumer writes.
 //
-#define VTX_ROM_ANALYSIS_VERSION  4u
+#define VTX_ROM_ANALYSIS_VERSION  5u
 
 //
 // The largest number of ROM parts the AMIBIOS8 chain walk will follow.  The
@@ -333,7 +343,8 @@ typedef struct {
 typedef enum {
   VTX_CORE_UNKNOWN = 0,
   VTX_CORE_AMI95,                  ///< AMIBIOS8 / AMI95 part chain ("AMIBIOSC")
-  VTX_CORE_PHOENIX_AWARD_600PG     ///< Award 6.00PG container with the Phoenix banner
+  VTX_CORE_PHOENIX_AWARD_600PG,    ///< Award 6.00PG container with the Phoenix banner
+  VTX_CORE_PHOENIX_TRUSTEDCORE     ///< Phoenix FirstBIOS/TrustedCore BCP module chain
 } VTX_CORE;
 
 /**
@@ -455,6 +466,16 @@ typedef enum {
   VTX_REFUSED_AMD_NO_ITEM_STRING,      ///< the AMD item title is absent from the image's strings
   VTX_REFUSED_AMD_CHECKSUM_NOT_COVER,  ///< the gate byte is inside the image's exclusion table
   VTX_REFUSED_AMD_MAP_COLLIDES,        ///< another setup item claims the AMD gate bit
+  VTX_REFUSED_TC_NOT_PHOENIX,          ///< no BCPSEGMENT/BCPSYS structure: not TrustedCore
+  VTX_REFUSED_TC_NO_CHAIN,             ///< BCPSYS names no walkable module chain
+  VTX_REFUSED_TC_BAD_MODULE,           ///< a module header or payload is outside the image
+  VTX_REFUSED_TC_COMPRESSION,          ///< a module uses a codec this module does not decode
+  VTX_REFUSED_TC_LZINT_FAILED,         ///< an LZINT (packed=5) module did not decode
+  VTX_REFUSED_TC_NO_ITEM,              ///< no virtualization item in the TEMPLAT records
+  VTX_REFUSED_TC_ITEM_NO_CONSUMER,     ///< the item's token is never read by any module
+  VTX_REFUSED_TC_GATE_NOT_VM_CR,       ///< the token's consumer writes an MSR that is not VM_CR
+  VTX_REFUSED_TC_GATE_SHAPE,           ///< a VM_CR access exists but no setup-token gate is in its shape
+  VTX_REFUSED_TC_TOKEN_UNRESOLVED,     ///< a token-gated VM_CR writer exists, but no token->CMOS map
   VTX_REFUSAL_MAX
 } VTX_REFUSAL;
 
@@ -597,6 +618,42 @@ typedef struct {
   UINT16       AwardItemMin;           ///< ROM route: itemMinIndex (first option index)
   UINT16       AwardItemMax;           ///< ROM route: itemMaxIndex (last option index)
   BOOLEAN      AwardDefaultsOutsideOptions; ///< the record's default indices are not option indices; selector identity stands
+
+  //
+  // --- Phoenix/TrustedCore (VTX_CORE_PHOENIX_TRUSTEDCORE) ---
+  //
+  // The image is the flash half of a WinPhlash `.WPH` file (a 1 MiB Phoenix
+  // image followed by the Windows flasher's PE payload).  Inside it, the BCP
+  // module chain starts at BCPSYS+0x77 and each module's Prev field links to
+  // the previous one; each payload is either raw (isPacked=0) or LZINT
+  // (isPacked=5, LHA -lh5- with an 8 KiB dictionary pre-filled with spaces).
+  //
+  // The setup item is a Phoenix TEMPLAT "code chain", not an AMI token and not
+  // an Award 25-byte record: `[mode][len][item-string call][description call]
+  // [jump table][token][option calls]`.  The item string is resolved through
+  // the STRINGS module's 2-byte pointer table (header 0x1C).  The token is an
+  // NVRAM token; the code that reads it is the gate.  These fields name that
+  // chain and the MSR the consumer actually writes.
+  //
+  UINT32       TcImageSize;            ///< the flash image inside the file (power-of-two prefix)
+  UINT32       TcBcpsysOffset;         ///< ROM offset of the "BCPSYS" name
+  UINT32       TcModuleCount;          ///< modules the Prev chain walked
+  UINT32       TcModulesDecoded;       ///< modules copied/LZINT-decoded
+  UINT32       TcLzintModules;         ///< modules decoded with isPacked=5
+  UINT32       TcStringModuleOffset;   ///< ROM offset of the STRPACK module's header
+  UINT32       TcTemplateModuleOffset; ///< ROM offset of the TEMPLAT module's header
+  UINT32       TcItemTemplateOffset;   ///< decoded TEMPLAT offset of the code-chain record
+  UINT32       TcItemStringCall;       ///< the record's item-string call (trimmed STRINGS offset)
+  UINT32       TcItemTitleOffset;      ///< decoded STRINGS offset of the title text
+  UINT16       TcItemToken;            ///< the record's NVRAM token
+  UINT16       TcItemOptionEnabled;    ///< the "Enabled" option string call (evidence)
+  UINT32       TcConsumerModuleOffset; ///< ROM offset of the module holding the token read
+  UINT32       TcConsumerSite;         ///< decoded offset of the `mov ax,<token>` in that module
+  UINT32       TcGateMsr;              ///< the MSR the token's consumer writes (0 if unknown)
+  UINT32       TcVmCrWriterSite;       ///< decoded offset of a literal VM_CR access, or NONE
+  UINT32       TcVmCrWriterModule;     ///< ROM offset of the module holding it, or NONE
+  BOOLEAN      TcItemFound;            ///< a virtualization item was decoded from TEMPLAT/STRINGS
+  BOOLEAN      TcVmCrWriterFound;      ///< a literal `mov ecx,0xC0010114` exists in the decoded image
 
   //
   // --- the setup-item bit map, and the collision check it enables ---

@@ -178,6 +178,26 @@ PrintAnalysis (
   printf ("award_item_max=%u\n", (unsigned)Result->AwardItemMax);
   printf ("award_defaults_outside_options=%d\n", (int)Result->AwardDefaultsOutsideOptions);
 
+  printf ("tc_image_size=%u\n", (unsigned)Result->TcImageSize);
+  printf ("tc_bcpsys_offset=%u\n", (unsigned)Result->TcBcpsysOffset);
+  printf ("tc_module_count=%u\n", (unsigned)Result->TcModuleCount);
+  printf ("tc_modules_decoded=%u\n", (unsigned)Result->TcModulesDecoded);
+  printf ("tc_lzint_modules=%u\n", (unsigned)Result->TcLzintModules);
+  printf ("tc_string_module_offset=%u\n", (unsigned)Result->TcStringModuleOffset);
+  printf ("tc_template_module_offset=%u\n", (unsigned)Result->TcTemplateModuleOffset);
+  printf ("tc_item_template_offset=%u\n", (unsigned)Result->TcItemTemplateOffset);
+  printf ("tc_item_string_call=%u\n", (unsigned)Result->TcItemStringCall);
+  printf ("tc_item_title_offset=%u\n", (unsigned)Result->TcItemTitleOffset);
+  printf ("tc_item_token=0x%04X\n", (unsigned)Result->TcItemToken);
+  printf ("tc_item_option_enabled=%u\n", (unsigned)Result->TcItemOptionEnabled);
+  printf ("tc_consumer_module_offset=%u\n", (unsigned)Result->TcConsumerModuleOffset);
+  printf ("tc_consumer_site=%u\n", (unsigned)Result->TcConsumerSite);
+  printf ("tc_gate_msr=0x%08X\n", (unsigned)Result->TcGateMsr);
+  printf ("tc_vmcr_writer_site=%u\n", (unsigned)Result->TcVmCrWriterSite);
+  printf ("tc_vmcr_writer_module=%u\n", (unsigned)Result->TcVmCrWriterModule);
+  printf ("tc_item_found=%d\n", (int)Result->TcItemFound);
+  printf ("tc_vmcr_writer_found=%d\n", (int)Result->TcVmCrWriterFound);
+
   //
   // The setup-item bit map and the hidden/absent classification.
   //
