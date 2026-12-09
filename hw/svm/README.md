@@ -8,7 +8,7 @@ this file is only the build/run recipe.
 | file | purpose |
 |---|---|
 | `Svm.h` | packed VMCB control/save structures with every used offset `STATIC_ASSERT`ed; intercept bits; `EXITCODE` values; `SVM_HOST_INFO`, verdict enum, public API |
-| `Svm.c` | `SvmProbeHost` / `SvmClassifyHost` / `SvmVerdictName` / `SvmCpuClassName`, `SvmEnable` / `SvmDisable`, the minimal VMRUN test (`SSE42HV_SVM_LAUNCH`), the per-CPU context/trampoline dispatcher (M2), the backend-supplied paging state, M3a and the EVENTINJ test |
+| `Svm.c` | `SvmProbeHost` / `SvmClassifyHost` / `SvmVerdictName` / `SvmCpuClassName`, `SvmEnable` / `SvmDisable`, the minimal VMRUN test (`SSE42HV_SVM_LAUNCH`), the per-CPU context/trampoline dispatcher (M2), the backend-supplied paging state, M3a, the CR intercept policy with its boot KAT (`SvmCr0Action`/`SvmCr3Action`/`SvmCr4Action`, `SvmRunCrPolicySelfTest`), M3b (the guest that pages, with its two controls) and the EVENTINJ test |
 | `SvmDecode.c`, `SvmDecode.h` | instruction-length decoder for intercepts the emulator does not own (CR/DR, MSR, INVD/WBINVD, INVLPG, CPUID, I/O, HLT, IRET, ...), bounds-checked through the guest's paging; fail-closed on encodings it does not cover |
 | `SvmDecodeTests.h` | generated table of 100 NASM-assembled encodings consumed by the decoder self-test (`tools/svm_decode_corpus.py`) |
 | `SvmAsm_sysv.S`, `SvmAsm_ms.S` | `VMRUN`, `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` wrappers; exactly one ABI variant emits symbols, selected by `VmxAsmAbi.h` (a root source, staged next to these files) |
@@ -101,12 +101,16 @@ cycle here; they are not special to the SVM code.
 ## What this is not
 
 It is not a working AMD-V backend.  `SSE42HV_SVM_BACKEND` is 0, the gate
-refuses on a usable K8/K10 by name, and the backend still has no shadow paging
-(no `CR0`/`CR3` intercepts), no `VMLOAD`/`VMSAVE`, no guest-launch path after
-`ExitBootServices` and no `M3` (booting the CI launcher).  Phase 3 added the
-pieces those need: a backend-supplied paging state (so the emulator no longer
-translates guest addresses with the host's CR3), `EVENTINJ` (an unemulated
-`#UD` reaches the guest's own IDT handler instead of stopping the run), and the
-instruction-length decoder for intercepts the emulator does not own.  See
-`docs/SVM_DESIGN.md` §11 (phase 2), §12 (phase 3) and §12.6 (the phase-4
-order).
+refuses on a usable K8/K10 by name, and the backend still has no
+`VMLOAD`/`VMSAVE`, no MSR/I/O intercepts, and no guest-launch path after
+`ExitBootServices`, so it has no M3 (booting an OS under the VMM).  Phase 3
+added the pieces the emulator needed for guest memory: a backend-supplied
+paging state, `EVENTINJ` and the instruction-length decoder.  Phase 4 gave the
+guest its own paging: `CR0`/`CR3`/`CR4` read and write intercepts, the CR
+policy table with its boot KAT, the `CR0.PG` illusion delivered literally (SVM
+runs an unpaged guest natively, so no identity map is needed), M3b (the guest
+loads its own `CR3`, enables `CR0.PG` itself and reads a memory operand through
+its own tables, with two controls that each remove half of the mechanism), and
+the measured list of what an OS boot still needs.  See `docs/SVM_DESIGN.md`
+§11 (phase 2), §12 (phase 3), §13 (phase 4) and §13.7 (the ordered parity
+plan).
