@@ -44,11 +44,12 @@ jobs:
       # ---------------------------------------------------------------------
       # The Bochs series is platform-neutral: patch 0001 selects the Win32
       # named pipe or the POSIX Unix-domain socket at compile time, and the
-      # other eight patches are guest I/O ports, firmware state, a CPU-model
-      # table, a debugger command, plain C++ and an ICH7 SPI controller model.
-      # Applying the same ten patch files on Linux therefore proves the POSIX
+      # other ten patches are guest I/O ports, firmware state, a CPU-model
+      # table, a debugger command, plain C++, the ICH7 SPI controller model,
+      # the AMD SB/nVidia MCP SPI models and the SVM host-state/intercept fix.
+      # Applying the same eleven patch files on Linux therefore proves the POSIX
       # branch of the series as well as the Win32 one.
-      - name: Bochs patches (10 of 10) apply to the pinned baseline 8012eb41a
+      - name: Bochs patches (11 of 11) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
@@ -65,7 +66,7 @@ jobs:
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
 
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 10 || { echo "expected 10 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 11 || { echo "expected 11 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             # git -C changes the directory, so the patch path must be absolute.
@@ -84,15 +85,17 @@ jobs:
           # plus keyboard.cc, which is already modified; patch 0009 edits four
           # more existing files (iodev/pci2isa.cc, iodev/pci2isa.h,
           # memory/memory-bochs.h, memory/misc_mem.cc); patch 0010 edits the
-          # same two pci2isa files again, so it adds no new names.  The counts
-          # are asserted separately because `git diff` does not list untracked
-          # files: a patch that silently stops adding, or stops modifying, a
-          # file must fail here rather than in a boot 20 minutes later.
+          # same two pci2isa files again, so it adds no new names; patch 0011
+          # edits the two SVM files (cpu/svm.cc, cpu/svm.h) that no earlier
+          # patch touches, so it contributes two.  The two counts are asserted
+          # separately because `git diff` does not list untracked files: a
+          # patch that silently stops adding, or stops modifying, a file must
+          # fail here rather than in a boot 20 minutes later.
           changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
           added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
-          test "$changed" -eq 28 || { echo "patched tree changes $changed files, expected 28"; git -C "$work/bochs" diff --name-only; exit 1; }
+          test "$changed" -eq 30 || { echo "patched tree changes $changed files, expected 30"; git -C "$work/bochs" diff --name-only; exit 1; }
           test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
-          echo "Bochs patch series: 10/10 applied, 28 source files changed, 3 added (31 files, README section 2)"
+          echo "Bochs patch series: 11/11 applied, 30 source files changed, 3 added (33 files, README section 2)"
 
       - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
         run: |

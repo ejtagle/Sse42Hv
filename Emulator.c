@@ -198,6 +198,47 @@ STATIC EMULATOR_PENDING_FAULT mPendingFault[SSE42HV_MAX_VCPU];
 STATIC UINT8  mDecodeModePerCpu[SSE42HV_MAX_VCPU + 1];
 
 //
+// Backend-supplied guest paging state, per CPU (the +1 sentinel slot matches
+// EmulatorCurrentCpuIndex()).  NULL means "no backend registered one": the
+// emulator then runs its historical VMCS/live-register path, which is what the
+// Intel backend and the KAT harness rely on.  A backend registers a provider;
+// the emulator never learns which backend it is.
+//
+STATIC EMULATOR_PAGING_STATE_PROVIDER  mPagingStateProvider[SSE42HV_MAX_VCPU + 1];
+STATIC VOID                           *mPagingStateContext[SSE42HV_MAX_VCPU + 1];
+
+VOID
+EmulatorSetPagingStateProvider (
+  IN EMULATOR_PAGING_STATE_PROVIDER  Provider,
+  IN VOID                           *Context
+  )
+{
+  UINTN  CpuIndex;
+
+  CpuIndex = EmulatorCurrentCpuIndex ();
+  //
+  // Publish the context before the function pointer: an exit can never observe
+  // a non-NULL provider with a stale context on the same CPU (the backend calls
+  // this with interrupts/exit delivery quiesced, before VMRUN).
+  //
+  mPagingStateContext[CpuIndex]  = Context;
+  mPagingStateProvider[CpuIndex] = Provider;
+}
+
+VOID
+EmulatorClearPagingStateProvider (
+  VOID
+  )
+{
+  UINTN  CpuIndex;
+
+  CpuIndex = EmulatorCurrentCpuIndex ();
+  mPagingStateProvider[CpuIndex] = NULL;
+  mPagingStateContext[CpuIndex]  = NULL;
+}
+
+
+//
 // Segment bases for the synthetic (KAT) path; only used while VMX is off,
 // because then no VMCS is available to read the real ones from.  `Valid`
 // records which entries were set explicitly: the 16/32-bit path always
@@ -374,6 +415,19 @@ EmulatorGuestCpl (
   if (mTestCplValid) {
     return mTestCpl;
   }
+  //
+  // A registered backend also owns the guest's privilege level: it is part of
+  // the same value structure the paging state comes from.  With no provider
+  // (the Intel backend, the KAT harness) the historical path below is used
+  // unchanged.
+  //
+  if (mPagingStateProvider[EmulatorCurrentCpuIndex ()] != NULL) {
+    GUEST_PAGING_STATE  State;
+    if (!EFI_ERROR (mPagingStateProvider[EmulatorCurrentCpuIndex ()] (
+                      mPagingStateContext[EmulatorCurrentCpuIndex ()], &State))) {
+      return (UINT8)(State.Cpl & 3);
+    }
+  }
   Cpu = VmxGetCurrentCpuIndex ();
   if (Cpu >= SSE42HV_MAX_VCPU || !gVmxContext[Cpu].VmxOn) {
     return 0;
@@ -443,6 +497,16 @@ EmulatorGetPagingState (OUT GUEST_PAGING_STATE *State)
   Cpu = VmxGetCurrentCpuIndex ();
   if (Cpu >= SSE42HV_MAX_VCPU) return EFI_DEVICE_ERROR;
   ZeroMem (State, sizeof (*State));
+  //
+  // The backend that owns the guest state supplies it.  This is the whole
+  // interface: the emulator does not know (and must not ask) whether the value
+  // came from a VMCS, a VMCB or a synthetic harness.  SVM needs it because in
+  // SVM root the live CRs belong to the host, not to the guest.
+  //
+  if (mPagingStateProvider[EmulatorCurrentCpuIndex ()] != NULL) {
+    return mPagingStateProvider[EmulatorCurrentCpuIndex ()] (
+             mPagingStateContext[EmulatorCurrentCpuIndex ()], State);
+  }
   //
   // v0.25.11: when this CPU is not in VMX operation there is no loaded VMCS
   // to read, and VMREAD would raise #UD (it is only defined while CR4.VMXE=1

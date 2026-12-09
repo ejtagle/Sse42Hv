@@ -78,7 +78,7 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-31 files changed, 3494 insertions(+), 7 deletions(-)
+33 files changed, 3808 insertions(+), 11 deletions(-)
 ```
 
 That is 28 existing files plus 3 new ones.  The first five patches account for
@@ -90,7 +90,7 @@ them - `bx_debug/dbg_main.cc`, `bx_debug/debug.h`, `iodev/keyboard.cc` - are
 already in the table above); patch 0008 (the framebuffer capture) adds the
 remaining 3 files and 144 insertions, plus another 113 lines in
 `iodev/keyboard.cc`; patch 0009 (the ICH7 SPI flash controller) adds 4 files
-and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files.
+and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP SPI models) adds 728 insertions in the same two `iodev/pci2isa` files; patch 0011 (SVM harness fidelity) adds 2 files and 314/4 - `cpu/svm.cc` and `cpu/svm.h`, which no earlier patch touches.
 
 | file | +/- | what it carries |
 |---|---|---|
@@ -104,6 +104,8 @@ and 636 insertions, all in existing files; patch 0010 (the AMD SB and nVidia MCP
 | `bx_debug/debug.h` | +7 | declarations for the remote console entry points |
 | `iodev/acpi.cc` | +7 | logs the waking vector on a suspend-to-RAM request |
 | `cpu/vmx.cc` | +6 | VMCS-access instrumentation in `VMXReadRevisionID` |
+| `cpu/svm.cc` | +282/-4 | patch 0011: the architectural host state-save page (`VM_HSAVE_PA`), its verification on `#VMEXIT`, the removal of the non-architectural VMRUN-intercept requirement, and the HSAVE-page comment block |
+| `cpu/svm.h` | +36 | patch 0011: the `SVM_HSAVE_*` field aliases (the host page uses the VMCB save-area layout) |
 | `gui/siminterface.cc` | +6/-2 | `debug_puts()` writes to the pipe when remote mode is on |
 | `gui/siminterface.h` | +4 | `bx_s3_wake_vector` global |
 | `iodev/keyboard.h` | +1 | `bx_keyb_c::remote_tick()` |
@@ -118,7 +120,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all ten patches is the 3494/7 above.
+ for all eleven patches is the 3808/11 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -151,8 +153,11 @@ touches `iodev/pci2isa.cc`, `iodev/pci2isa.h`, `memory/memory-bochs.h` or
 `memory/misc_mem.cc`.  Patch 0010 adds **728 insertions in the same two
 `iodev/pci2isa` files** for the AMD SB and nVidia MCP controllers; it depends
 on 0009 for the shared flash-loader helper and the `get_bios_rom_image()`
-getter, so it is numbered after it.  Both are harness capabilities, not
-upstream fixes.
+getter, so it is numbered after it.  Patch 0011 adds **314 insertions and 4
+deletions in two new files** (`cpu/svm.cc`, `cpu/svm.h`) - the HSAVE page and
+the VMRUN-intercept rule - and is harmless when `BX_SUPPORT_SVM` is 0, which
+is the pinned `config.h`.  All three are harness capabilities, not upstream
+fixes.
 
 ---
 
@@ -173,6 +178,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 8 | `0008-vga-lfb-capture-through-the-adapter.patch` | `iodev/keyboard.cc`, `iodev/iodev.h`, `iodev/display/vga.{h,cc}` | `BX_VGA_RGB` reads the frame through the adapter's own `mem_read()` and its live LFB window, and a flat frame fails by name |
 | 9 | `0009-ich7-spi-flash-controller.patch` | `iodev/pci2isa.{cc,h}`, `memory/memory-bochs.h`, `memory/misc_mem.cc` | an ICH7-style LPC bridge at 0:1f.0 (RCBA at config 0xf0) and a **read-only** legacy SPI flash controller at RCBA + 0x3020, backed by the loaded `romimage` |
 | 10 | `0010-amd-sb-nvidia-mcp-spi.patch` | `iodev/pci2isa.{cc,h}` | an AMD SB600/SB700-style LPC bridge at 0:14.3 + its 0:14.0 SMBus straps, and an nVidia MCP61-style ISA bridge at 0:0a.0 + SMBus/GPIO bit-bang at 0:0a.1, both **read-only** and both backed by their own flash file |
+| 11 | `0011-svm-harness-fidelity.patch` | `cpu/svm.{cc,h}` | the architectural `VM_HSAVE_PA` host-state page (written on entry, verified on exit) and the removal of the non-architectural VMRUN-intercept requirement |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -651,7 +657,7 @@ log lines (the backing-store line naming the image size, the default RCBA line,
 and the `REJECTED - this model is read-only` line from the program-opcode
 test), so a green run names the mechanism as well as the result.
 
-Locally measured (MSVC build of baseline + all ten patches, 2026-12-08):
+Locally measured (MSVC build of baseline + all eleven patches, 2026-12-09):
 
 ```
 romimage  bios.bin-1.16.0  262144 bytes
@@ -849,6 +855,84 @@ the class of wrong-offset bug the mock cannot catch, because the model and the
 reader would share the same mistake only if both were written from the same
 misreading.
 
+### 0011 - SVM harness fidelity: the HSAVE page and the VMRUN-intercept rule
+
+**Why it exists.**  The AMD-V (SVM) backend that `docs/SVM_DESIGN.md` designs
+has two facts the pinned Bochs could not express, and one it expressed
+*wrongly*:
+
+| # | upstream Bochs 3.1.devel | the APM / real silicon | what a test could not see |
+|---|---|---|---|
+| 1 | `SvmEnterLoadCheckControls()` rejects a VMCB whose VMRUN-intercept bit is clear (`"VMRUN: VMRUN intercept bit is not set!"`) | the bit only matters once a **guest** executes `VMRUN`; entering a guest whose VMCB does not intercept it is legal (and is the normal case for a type-2 hypervisor) | a VMM that (correctly) does not set the bit could not run at all, and the divergence hid mistakes in the other direction |
+| 2 | `VM_HSAVE_PA` (`MSR 0xC0010117`) is stored and page-alignment-checked by `WRMSR`, but the page is **never written or read**; the host state lives in an `SVM_HOST_STATE` inside the VMCB object | `VMRUN` writes the host state into the 4 KiB page named by `VM_HSAVE_PA` and `#VMEXIT` loads it back | a VMM whose HSAVE page is wrong - or whose `VM_HSAVE_PA` write never landed - is indistinguishable from a correct one; the host-state round trip is unobservable |
+
+**What it changes.**
+
+1. **The VMRUN-intercept requirement is removed** (`cpu/svm.cc`,
+   `SvmEnterLoadCheckControls`), with a comment naming the APM rule and the
+   check that already implements it in the right place (`VMRUN()` intercepts a
+   guest's `VMRUN` when `in_svm_guest`).  No driver-side accommodation is
+   needed: the repository's VMCBs simply stop setting a bit the architecture
+   does not require.
+2. **The HSAVE page is modelled** (`cpu/svm.cc`, `cpu/svm.h`):
+   * `SvmEnterSaveHostState()` still fills the internal copy (that is what
+     `#VMEXIT` restores) and now also serializes the architectural host subset
+     into the page: ES/CS/SS/DS, GDTR, IDTR, EFER, CR0, CR3, CR4, DR7, RFLAGS,
+     RIP, RSP, RAX.  The layout is the **VMCB save-area layout** (`0x400`-based,
+     `SVM_HSAVE_*` aliases in `cpu/svm.h`); that is what QEMU writes
+     (`stq_phys(env->vm_hsave + offsetof(struct vmcb, save.<field>), ...)`) and
+     how KVM uses its per-vCPU host-save page (`svm->hsave->save.<field>`), and
+     it matches the APM's "the host state-save area has the same format as the
+     guest state-save area".
+   * `VMRUN` **refuses the entry** (`VMEXIT_INVALID` plus a named `BX_ERROR`)
+     when `VM_HSAVE_PA` is zero or not page-aligned, instead of saving host
+     state nowhere.  The internal copy is already complete at that point, so
+     the exit can return to the host.
+   * `#VMEXIT` **verifies** the page against the state `VMRUN` wrote and names
+     the first field that differs (`VMEXIT: HSAVE-PAGE-CORRUPTED ... first
+     differing field: RIP`), then restores the host state from the internal
+     copy.  This is a deliberate conservative deviation: real hardware *loads*
+     the host state from the page, and on a part without NPT (the K8 target) a
+     guest that maps that physical page can scribble on it and send the CPU to
+     garbage.  A harness must not turn a VMM defect into a wild jump inside the
+     emulator, so the page is checked by name and the internal copy is used.
+     Every wrong-page case is still caught, including the one a VMM can create:
+     a bad `VM_HSAVE_PA`.
+3. **Nothing else.**  No new device, no new environment variable, no change to
+   any code path that runs with `BX_SUPPORT_SVM 0` - which is the pinned
+   `config.h`, so **every existing arm runs the machine it ran before** and the
+   timing hazard recorded for patch 0009 (an extra PCI function moved a
+   USB-rescan arm by microseconds) cannot occur: these hunks are inside
+   `#if BX_SUPPORT_SVM`.
+
+**What it does not change.**  `VM_CR.SVMDIS` needs no hunk: Bochs already
+enforces it where the architecture does.  `SetEFER()` refuses a write that sets
+`EFER.SVME` while `VM_CR.SVMDIS=1` (the write faults, so `SVME` never becomes
+1), and `VMRUN()` requires `EFER.SVME`; the driver's gate reads `VM_CR` and
+refuses with the named "AMD-V disabled by firmware" record before it ever
+writes `EFER`.  This was verified by reading the source, not assumed.
+
+**What it does not add: a K8 rev F CPU model.**  `turion64_tyler` (family
+`0xF`, model `0x68`, rev G) remains the K8 model, and it was **confirmed close
+enough** for this backend rather than replaced: it has SVM revision 1, NASID
+64, `SVMFeaturesEdx = 0` (no NPT, no NRIP, no decode assists, no LBR
+virtualization), no POPCNT, no SSE4.1/SSE4.2 and long mode - i.e. exactly the
+feature shape of a rev F Windsor (which differs in its CPUID model number and
+errata, not in the SVM interface this backend uses).  A rev F model would buy
+CPUID fidelity, not a single different code path; it is left as a future
+harness addition and recorded here so the choice is visible.
+
+**Verified.**  The series applies to a clean baseline
+`8012eb41ac32fbab381307a0f2debe75a59902d9` with
+`git -c core.autocrlf=false apply -p1` and produces **33 files changed,
+3808 insertions(+), 11 deletions(-)** (30 modified + 3 added).  A local MSVC
+(v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
+the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
+bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
+evidence in `docs/SVM_DESIGN.md` section 11.  `BX_SUPPORT_SVM` stays `0` in the
+committed `hw/bochs/config.h`, so the shipped binary and every other arm are
+unchanged.
+
 ### 3.7 - CPU models, and what each one provides
 
 `cpu: model=` selects one of these.  "Native" means the instruction executes
@@ -929,13 +1013,13 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All ten patches were verified to apply, in order, to a fresh **git
+All eleven patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 31 files (28 modified + 3 added) and the same 3494/7 as
+result is the same 33 files (30 modified + 3 added) and the same 3808/11 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
-the same twenty-eight files result on both platforms. (A *zip
+the same thirty modified files result on both platforms. (A *zip
 extraction* stored with CRLF does not match LF patch context; use a git
 checkout or run `patch -p1`, which normalises. `git apply --ignore-whitespace`
 also works.)

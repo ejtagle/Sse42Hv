@@ -19,9 +19,12 @@ docs/ISA_BASELINE.md:
     mnemonic (which is what a compiler-default change would produce) still
     fails.
 
-  * VMX* instructions are allowed unconditionally: VT-x is a hardware
-    requirement of the product (README.md section 5), checked at runtime
-    against CPUID and IA32_FEATURE_CONTROL.
+  * VMX* and SVM* instructions are allowed unconditionally: each is a hardware
+    requirement of its backend (VT-x is the Intel product requirement, AMD-V
+    the AMD one), checked at runtime against CPUID / EFER before it can run.
+    The SVM wrappers are additionally only assembled in a bring-up build
+    (SSE42HV_SVM_LAUNCH), so a shipped image contains none of them; see
+    docs/SVM_DESIGN.md.
 
 Usage:
   python tools/isa_guard.py --map Sse42HvDxe.map --guest-probes \
@@ -66,10 +69,14 @@ DENY = {
 }
 DENY_PREFIX = ('fma',)          # all FMA3/FMA4 forms are VEX-encoded
 VEX_MNEMONIC_PREFIX = 'v'       # AVX/AVX2/F16C/...; VMX is excluded below
+# VMX and SVM privileged instructions.  Both are gated at runtime by their own
+# CPUID feature word; the SVM wrappers are additionally only assembled in a
+# bring-up build.  mrun, mload, msave and mmcall are shared spellings.
 VMX = {
     'vmcall', 'vmclear', 'vmfunc', 'vmgexit', 'vmlaunch', 'vmload', 'vmmcall',
     'vmptrld', 'vmptrst', 'vmread', 'vmresume', 'vmrun', 'vmsave', 'vmwrite',
     'vmxoff', 'vmxon',
+    'stgi', 'clgi',
 }
 # Not AVX despite the leading 'v': protected-mode segment checks.
 LEGACY_V = {'verr', 'verw'}

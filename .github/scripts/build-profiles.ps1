@@ -34,7 +34,13 @@ param(
     # entry point returns EFI_UNSUPPORTED and publishes a refusal record.  The
     # five shipped profiles, and the release build, always pass the default 0.
     #
-    [ValidateRange(0, 4)][int]$CpuGateFault = 0
+    [ValidateRange(0, 4)][int]$CpuGateFault = 0,
+    #
+    # AMD-V bring-up build: assemble the SVM instruction wrappers and let the
+    # AMD branch of the CPU gate run the minimal VMRUN test.  Off by default:
+    # the five shipped profiles must contain no SVM instruction at all.
+    #
+    [switch]$SvmLaunch
 )
 
 $ErrorActionPreference = "Stop"
@@ -68,6 +74,18 @@ foreach ($ext in $exts) {
 Get-ChildItem (Join-Path $RepoRoot "Sse42HvSerialLib") -File | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $pkg "Sse42HvSerialLib") -Force
     $synced++
+}
+#
+# The AMD-V backend lives in the repository's hw/svm/ tree.  EDK II modules
+# are flat, so stage those files next to the root sources; the INF lists them
+# by bare name and fails loudly if this copy is missing.
+#
+$svmSrc = Join-Path (Join-Path $RepoRoot "hw") "svm"
+if (Test-Path $svmSrc) {
+    Get-ChildItem $svmSrc -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $pkg "Sse42HvDxe") -Force
+        $synced++
+    }
 }
 # CI stages the package as "Sse42Hv", which is what the committed INF/DSC
 # already say.  The rewrite exists so the same script can build a private
@@ -111,6 +129,22 @@ Write-Output "build identity: commit=$commit"
 
 $dscPath = Join-Path $pkg "Sse42HvDxe\Sse42HvDxe.dsc"
 $dscPristine = [System.IO.File]::ReadAllText($dscPath)
+
+#
+# AMD-V bring-up switch.  SvmBuildFlags.h carries the committed default
+# (SSE42HV_SVM_LAUNCH 0 and SSE42HV_SVM_BACKEND 0); a bring-up build rewrites
+# the *staged* copy to 1 so the SVM wrappers are assembled and
+# SvmRunMinimalLaunchTest() is called from the AMD gate.  Every shipped
+# profile stays at 0, so the ISA guard can assert that no SVM instruction is
+# present.
+#
+$svmFlags = Join-Path $pkg "Sse42HvDxe\SvmBuildFlags.h"
+if ($SvmLaunch) {
+    $flags = [System.IO.File]::ReadAllText($svmFlags)
+    $flags = $flags.Replace("#define SSE42HV_SVM_LAUNCH   0", "#define SSE42HV_SVM_LAUNCH   1")
+    [System.IO.File]::WriteAllText($svmFlags, $flags)
+    Write-Output "AMD-V bring-up build: SSE42HV_SVM_LAUNCH=1 (VMRUN test enabled)"
+}
 
 # ---------------------------------------------------------------------------
 # 2) EDK II build environment.

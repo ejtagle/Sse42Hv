@@ -71,6 +71,22 @@
   VmxAsm_ms.S
   VmxAsm_sysv.S
   VmxExitAsm.S
+  #
+  # AMD-V (SVM) backend scaffold.  The repository keeps these under hw/svm/;
+  # .github/scripts/build-profiles.ps1 and prepare-ovmf.ps1 flatten that
+  # directory into this module directory at staging time, exactly as they
+  # flatten the repository root.  SvmBuildFlags.h defaults SSE42HV_SVM_LAUNCH
+  # to 0, so the shipped profiles contain no SVM instruction.
+  #
+  Svm.c
+  Svm.h
+  SvmDecode.c
+  SvmDecode.h
+  SvmDecodeTests.h
+  SvmAsm_ms.S
+  SvmAsm_sysv.S
+  SvmExitAsm.S
+  SvmBuildFlags.h
 
 [Sources.IA32]
   # Not supported --- Core 2 Duo is x86-64 capable and Windows 11 25H2 is
@@ -212,6 +228,7 @@ gEfiCpuArchProtocolGuid
   #
   CLANGPDB:*_*_X64_CC_FLAGS = -mno-sse -mno-mmx -mno-red-zone
   GCC:*_*_X64_CC_FLAGS      = -mno-sse -mno-mmx -mno-red-zone
+  GCC:*_*_X64_ASM_FLAGS     = -m64
   #
   # These two are module-level, not platform-level, for a reason: the CI
   # rig builds this module from OvmfPkg/OvmfPkgX64.dsc, whose
@@ -220,5 +237,4 @@ gEfiCpuArchProtocolGuid
   # driver DSC documents the same failure).  They are GCC-only; CLANGPDB
   # is linked by lld-link.
   #
-  GCC:*_*_X64_ASM_FLAGS     = -m64
   GCC:*_*_X64_DLINK_FLAGS   = -Wl,--no-eh-frame-hdr,--no-ld-generated-unwind-info,--gc-sections -fno-lto

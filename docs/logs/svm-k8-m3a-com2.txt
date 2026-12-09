@@ -1,0 +1,18 @@
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build unversioned | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Sse42Hv] CPU gate: AMD K8 rev G (Turion 64 X2 / Athlon 64 X2), family 15 (0xF) model 0x68 stepping 0x2, 64-bit=1, hardware SSE4.2=0
+[Sse42Hv] CPU gate: AMD-V CPUID.80000001H:ECX[2]=1; CPUID.8000000AH rev=1 NASID=64 EDX=0x0 (NPT=0 LBR=0 SVMLock=0 NRIP=0 VMCBClean=0 FlushByASID=0 DecodeAssist=0)
+[Sse42Hv] CPU gate: AMD-V VM_CR=0x0 (SVMDIS=0 LOCK=0) EFER=0x500 (SVME=0)
+[Sse42Hv] CPU gate: AMD-V hardware is usable (K8 rev G (Turion 64 X2 / Athlon 64 X2), NPT=0, NRIP=0, decode-assist=0), but this build has no installable AMD-V backend: SSE42HV_SVM_BACKEND=0, SSE42HV_SVM_LAUNCH=1. Refusing rather than installing the Intel-[Sse42Hv] SVM launch test: PASS - VMRUN #1 EXITCODE=0x72 at RIP=0x3EDE0005 (CPUID, guest RAX=0x80000001); VMRUN #2 EXITCODE=0x78 at RIP=0x3EDE0007 (HLT); 2 exits total
+[Sse42Hv] SVM M2: CPU0 (PASS) vmcb=0x3F94C000 hsave=0x3F94D000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F953005 UD2=0x46@0x3F953018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(rip=0x3EC538E7 rsp=0x3FE7F468 rax=0x3F94C000 -> 1/1/1)
+[Sse42Hv] SVM M2: CPU1 (PASS) vmcb=0x3F93C000 hsave=0x3F93D000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F943005 UD2=0x46@0x3F943018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(rip=0x3EC538E7 rsp=0x3F0F7D28 rax=0x3F93C000 -> 1/1/1)
+[Sse42Hv] SVM M2: PASS on 2 CPU(s) - 2 #UD intercept(s) per CPU handed to EmulatorEmulateStream, guest read POPCNT=13 and CRC32=0x92A950E4 as architecturally correct, HSAVE RIP/RSP/RAX match on every CPU
+[Sse42Hv] SVM M3a: CPU0 (PASS) vmcb=0x3F94C000 cr3=0x3F956000 X=0x3F959000 -> Y=0x3F954000 (host-CR3: 0x3F959000) exits=3 (ud=2 hlt=1 other=0) emulated=2
+[Sse42Hv] SVM M3a: CPU0 ud1@0x3F953000 ud2@0x3F953012 popcnt=13 crc32=0x92A950E4 verdict=1 decode=1/3
+[Sse42Hv] SVM M3a: CPU0 control exits=3 (ud=2 hlt=1 other=0) emulated=2 popcnt=32 crc32=0x831EEF9D verdict=0 fault=0 vec=0x0 cr2=0x0
+[Sse42Hv] SVM M3a: PASS on 1 CPU(s) - X resolved through the guest's CR3 0x3F956000 to a different frame; guest read 13/0x92A950E4 verdict=1; control read 32/0x831EEF9D verdict=0 fault=0, so the hook is load-bearing
+[Sse42Hv] SVM EVENTINJ: CPU0 (PASS) vmcb=0x3F94C000 exits=2 (ud=1 hlt=1 other=0) emulated=0 injected=1 ud2@0x3F953040 idt=0x3F95A000/0x7FF handler=0x5EED1234 continued=0xC0DE5678
+[Sse42Hv] SVM EVENTINJ: PASS on 1 CPU(s) - the guest's own IDT handler ran (0x5EED1234) and the guest continued after IRET (0xC0DE5678) after 1 injected event(s)
+[Sse42Hv] SVM decode: PASS - 100/100 real encodings, bounds-check=PASS; the decoder read INVLPG through the M3a guest's own paging at X+0x100 and returned 3 bytes (decode=1)
+[Sse42Hv] REFUSAL: stage=SVM M2 test step=2/2 failed=0 status=Unsupported v0=0x3 v1=0x2 v2=0xD v3=0x92A950E4: AMD-V works: M2 emulated POPCNT+CRC32 on 2 CPU(s); guest read 13/0x92A950E4 correctly after 2 #UDs, 3 exits; M3a resolved a guest memory operand [Sse42Hv] refusal record published (stage 13) - the boot menu can now name the reason
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: No bootable option or device was found.
+BdsDxe: Press any key to enter the Boot Manager Menu.

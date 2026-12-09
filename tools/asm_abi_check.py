@@ -41,6 +41,13 @@ FILES = {
     "VmxAsm_sysv.S": ("SYSV", "#if SSE42HV_ASM_ABI == SSE42HV_ASM_ABI_SYSV", False),
     "VmxExitAsm.S": ("MS", None, True),
     "harness/BootProtocolAsm.S": ("MS", None, True),
+    #
+    # SVM (AMD-V) phase 2: the exit trampoline calls only EFIAPI functions, so
+    # it asserts SSE42HV_ASM_EFIAPI_IS_MS exactly like VmxExitAsm.S.  The
+    # one-instruction SVM wrappers (hw/svm/SvmAsm_{ms,sysv}.S) are the twin pair
+    # and are covered by the build's own ABI selection instead.
+    #
+    "hw/svm/SvmExitAsm.S": ("MS", None, True),
 }
 
 ARG_RE = re.compile(
@@ -144,13 +151,14 @@ ASM_CALLEES = {
     },
     "VmxAsm_ms.S": {"VmxLaunchGuestForCpu": False},
     "VmxAsm_sysv.S": {"VmxLaunchGuestForCpu": False},
+    "hw/svm/SvmExitAsm.S": {"SvmExitDispatch": True},
 }
 
 
 def check_asm_callees(errors):
     """Every C callee of an .S file must have the ABI the .S assumes."""
     sources = {}
-    for name in ("Internal.h", "Sse42HvPanic.h"):
+    for name in ("Internal.h", "Sse42HvPanic.h", "hw/svm/Svm.h"):
         path = ROOT / name
         if path.exists():
             sources[name] = path.read_text(encoding="utf-8", errors="replace")

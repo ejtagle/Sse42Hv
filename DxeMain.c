@@ -34,6 +34,7 @@
 
 #include "Internal.h"
 #include "CpuGate.h"
+#include "Svm.h"
 #include "Apic.h"
 #include "MadtX2Apic.h"
 #include "Emulator.h"
@@ -450,6 +451,740 @@ Sse42HvRequireVmxCapability (
 }
 
 /**
+  AMD-V (SVM) counterpart of ShouldRunHere().
+
+  The scaffold has no installable AMD-V backend yet, so this function always
+  refuses.  It exists to make that refusal *specific*: a K8/K10 machine must
+  be told "AMD-V is present but not implemented yet", "the firmware disabled
+  AMD-V", or "this CPU has no AMD-V", and never be dropped into the Intel
+  path or a crash.  The one exception is the bring-up build
+  (SSE42HV_SVM_LAUNCH), which also runs the minimal VMRUN test and reports
+  the two exit codes it observed before refusing.
+
+  In the shipped build, refusals happen here - before any allocation,
+  EFER.SVME write or VMRUN - so a refused machine is left exactly as the
+  firmware left it.  The bring-up build is the deliberate exception: it
+  allocates its test block, executes VMRUN, restores the saved EFER and frees
+  everything before it returns.  It is never part of a shipped profile.
+
+  @retval TRUE   Never, until SSE42HV_SVM_BACKEND exists.
+  @retval FALSE  Always, with a named reason in the refusal record.
+**/
+STATIC
+BOOLEAN
+ShouldRunHereAmd (
+  VOID
+  )
+{
+  SVM_HOST_INFO        Info;
+  SVM_SUPPORT_VERDICT  Verdict;
+  EFI_STATUS           Status;
+
+  Status = SvmProbeHost (&Info);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] CPU gate: REFUSE - the AMD-V probe failed: %r\n",
+            Status));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageSvmProbe,
+      "CPU gate: AMD-V probe",
+      EFI_UNSUPPORTED,
+      "the AMD-V CPUID/MSR probe failed: %r",
+      Status
+      );
+    return FALSE;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: AMD %a, family %u (0x%x) model 0x%x stepping "
+          "0x%x, 64-bit=%u, hardware SSE4.2=%u\n",
+          SvmCpuClassName (&Info), Info.Family, Info.Family, Info.Model,
+          Info.Stepping, Info.LongMode ? 1 : 0, Info.HasSse42 ? 1 : 0));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: AMD-V CPUID.80000001H:ECX[2]=%u; "
+          "CPUID.8000000AH rev=%u NASID=%u EDX=0x%x (NPT=%u LBR=%u SVMLock=%u "
+          "NRIP=%u VMCBClean=%u FlushByASID=%u DecodeAssist=%u)\n",
+          Info.Svm ? 1 : 0, Info.SvmRevision, Info.Nasid, Info.SvmFeaturesEdx,
+          Info.HasNpt ? 1 : 0, Info.HasLbrVirt ? 1 : 0,
+          Info.HasSvmLock ? 1 : 0, Info.HasNripSave ? 1 : 0,
+          Info.HasVmcbCleanBits ? 1 : 0, Info.HasFlushByAsid ? 1 : 0,
+          Info.HasDecodeAssists ? 1 : 0));
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: AMD-V VM_CR=0x%Lx (SVMDIS=%u LOCK=%u) "
+          "EFER=0x%Lx (SVME=%u)\n",
+          Info.VmCr, Info.VmCrSvmdIs ? 1 : 0, Info.VmCrLocked ? 1 : 0,
+          Info.Efer, Info.EferSvme ? 1 : 0));
+
+  //
+  // The driver exists to emulate what the CPU lacks.  An AMD part that
+  // already advertises SSE4.2 (Bulldozer and later) does not need it.
+  //
+  if (Info.HasSse42) {
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] CPU gate: SKIP - this AMD CPU already advertises "
+            "SSE4.2 (CPUID.1H:ECX bit 20); the driver exists to emulate it "
+            "and is not needed. Not installed.\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageCpuGate,
+      "CPU gate: not needed",
+      EFI_UNSUPPORTED,
+      "the CPU already advertises SSE4.2 (CPUID.1:ECX[20]); this driver exists "
+      "to emulate it and is not needed"
+      );
+    return FALSE;
+  }
+
+  Verdict = SvmClassifyHost (&Info);
+  switch (Verdict) {
+    case SvmSupportNotAmd:
+    default:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - AMD path reached without an AMD "
+              "vendor string\n"));
+      Sse42HvRefuse (
+        Sse42HvRefusalStageSvmProbe,
+        "CPU gate: AMD-V vendor",
+        EFI_UNSUPPORTED,
+        "the AMD-V path was reached on a non-AMD CPU"
+        );
+      return FALSE;
+
+    case SvmSupportNoLongMode:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - AMD CPU without 64-bit mode "
+              "(CPUID.80000001H:EDX[29]=0); this driver is x86-64 only\n"));
+      Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuse (
+        Sse42HvRefusalStageSvmProbe,
+        "CPU gate: AMD no 64-bit",
+        EFI_UNSUPPORTED,
+        "AMD family %u model 0x%x has no 64-bit mode; this driver is x86-64 "
+        "only",
+        Info.Family, Info.Model
+        );
+      return FALSE;
+
+    case SvmSupportNoSvmCpuid:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - AMD CPU with no AMD-V: "
+              "CPUID.80000001H:ECX[2]=0 (family %u model 0x%x, %a)\n",
+              Info.Family, Info.Model, SvmCpuClassName (&Info)));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: the part has no SVM, or firmware hides "
+              "it; check the BIOS 'Virtualization'/'SVM' setting\n"));
+      Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageSvmProbe,
+        "CPU gate: AMD no SVM",
+        EFI_UNSUPPORTED,
+        ((UINT64)Info.Family << 32) | Info.Model,
+        Info.VmCr,
+        Info.Efer,
+        0,
+        0, 0, 0,
+        "AMD-V is not advertised: CPUID.80000001H:ECX[2]=0 on %a (family %u "
+        "model 0x%x); no virtualization at all, or firmware hides it",
+        SvmCpuClassName (&Info), Info.Family, Info.Model
+        );
+      return FALSE;
+
+    case SvmSupportFirmwareDisabled:
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: REFUSE - AMD-V is present but firmware "
+              "disabled it: VM_CR=0x%Lx has SVMDIS=1 (LOCK=%u)\n",
+              Info.VmCr, Info.VmCrLocked ? 1 : 0));
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] CPU gate: enable 'Virtualization'/'SVM' in firmware "
+              "setup; a driver cannot clear a locked SVMDIS\n"));
+      Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageSvmProbe,
+        "CPU gate: AMD-V disabled",
+        EFI_UNSUPPORTED,
+        Info.VmCr,
+        ((UINT64)Info.Family << 32) | Info.Model,
+        Info.Efer,
+        0,
+        0, 0, 0,
+        "AMD-V is present but firmware disabled it: VM_CR=0x%Lx SVMDIS=1 "
+        "(LOCK=%u); enable Virtualization/SVM in firmware setup",
+        Info.VmCr, (UINT32)(Info.VmCrLocked ? 1 : 0)
+        );
+      return FALSE;
+
+    case SvmSupportUsable:
+      break;
+  }
+
+  DEBUG ((DEBUG_INFO,
+          "[Sse42Hv] CPU gate: AMD-V hardware is usable (%a, NPT=%u, "
+          "NRIP=%u, decode-assist=%u), but this build has no installable "
+          "AMD-V backend: SSE42HV_SVM_BACKEND=%u, SSE42HV_SVM_LAUNCH=%u. "
+          "Refusing rather than installing the Intel-only path.\n",
+          SvmCpuClassName (&Info), Info.HasNpt ? 1 : 0,
+          Info.HasNripSave ? 1 : 0, Info.HasDecodeAssists ? 1 : 0,
+          (UINT32)SSE42HV_SVM_BACKEND, (UINT32)SSE42HV_SVM_LAUNCH));
+
+#if SSE42HV_SVM_LAUNCH
+  {
+    SVM_LAUNCH_RESULT  Launch;
+
+    //
+    // M1, kept as the regression arm: a CPUID intercept and a HLT intercept
+    // with the APM-clean VMCB (no VMRUN intercept bit - harness patch 0010 made
+    // that legal, and this VMCB proves it).
+    //
+    Status = SvmRunMinimalLaunchTest (&Launch);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR,
+              "[Sse42Hv] SVM launch test: FAILED (%r) exits=%u "
+              "first=0x%Lx@0x%Lx second=0x%Lx@0x%Lx unexpected=0x%Lx "
+              "guestRAX=0x%Lx probe=%r/0x%02x decode=%r len=%u "
+              "bytes=%02x%02x\n",
+              Status, Launch.ExitCount,
+              Launch.FirstExitCode, Launch.FirstExitRip,
+              Launch.SecondExitCode, Launch.SecondExitRip,
+              Launch.UnexpectedExitCode, Launch.GuestRaxAtFirstExit,
+              Launch.ProbeStatus, Launch.ProbeByte,
+              Launch.DecodeStatus, Launch.DecodeLength,
+              Launch.DecodeBytes[0], Launch.DecodeBytes[1]));
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageSvmLaunch,
+        "SVM launch test",
+        Status,
+        Launch.FirstExitCode,
+        Launch.SecondExitCode,
+        Launch.GuestRaxAtFirstExit,
+        Launch.ExitCount,
+        0, 0, 0,
+        "the minimal VMRUN test failed (%r): first EXITCODE=0x%Lx, second "
+        "EXITCODE=0x%Lx (expected 0x72 then 0x78)",
+        Status, Launch.FirstExitCode, Launch.SecondExitCode
+        );
+      return FALSE;
+    }
+
+    DEBUG ((DEBUG_INFO,
+            "[Sse42Hv] SVM launch test: PASS - VMRUN #1 EXITCODE=0x%Lx at "
+            "RIP=0x%Lx (CPUID, guest RAX=0x%Lx); VMRUN #2 EXITCODE=0x%Lx at "
+            "RIP=0x%Lx (HLT); %u exits total\n",
+            Launch.FirstExitCode, Launch.FirstExitRip,
+            Launch.GuestRaxAtFirstExit,
+            Launch.SecondExitCode, Launch.SecondExitRip,
+            Launch.ExitCount));
+
+    //
+    // M2: the product path.  Register-form POPCNT and CRC32 do not exist on a
+    // K8, so the guest takes #UD twice (EXITCODE 0x46); the bytes go to the
+    // unmodified EmulatorEmulateStream(), its result is written back into the
+    // VMCB save area, and VMRUN resumes the guest - which then reads the
+    // architectural answer out of its own registers and memory.  Run once per
+    // logical CPU, each with its own VMCB and HSAVE page.
+    //
+    {
+      SVM_M2_RESULT  *M2;
+      UINTN          CpuCount;
+      UINTN          Cpu;
+      UINTN          Cpus;
+      EFI_STATUS     M2Status;
+
+      M2 = AllocateZeroPool (SVM_MAX_VCPU * sizeof (SVM_M2_RESULT));
+      if (M2 == NULL) {
+        Sse42HvRefuse (
+          Sse42HvRefusalStageSvmLaunch,
+          "SVM M2 test",
+          EFI_OUT_OF_RESOURCES,
+          "the M2 evidence record could not be allocated"
+          );
+        return FALSE;
+      }
+
+      M2Status = SvmRunEmulationTestAllCpus (M2, &CpuCount);
+      Cpus     = 0;
+      for (Cpu = 0; Cpu < SVM_MAX_VCPU; Cpu++) {
+        if (!M2[Cpu].Attempted) {
+          continue;
+        }
+        Cpus++;
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] SVM M2: CPU%u (%a) vmcb=0x%Lx hsave=0x%Lx "
+                "exits=%u (ud=%u hlt=%u other=%u) emulated=%u "
+                "UD1=0x%Lx@0x%Lx UD2=0x%Lx@0x%Lx popcnt=%u crc32=0x%x "
+                "verdict=%u hsave(rip=0x%Lx rsp=0x%Lx rax=0x%Lx -> %u/%u/%u)\n",
+                Cpu, EFI_ERROR (M2[Cpu].Status) ? "FAIL" : "PASS",
+                M2[Cpu].VmcbPhysical, M2[Cpu].HsavedPhysical,
+                M2[Cpu].Exits, M2[Cpu].UdExits, M2[Cpu].HltExits,
+                M2[Cpu].OtherExits, M2[Cpu].Emulated,
+                M2[Cpu].FirstUdExitCode, M2[Cpu].FirstUdRip,
+                M2[Cpu].SecondUdExitCode, M2[Cpu].SecondUdRip,
+                (UINT32)M2[Cpu].GuestPopcnt, (UINT32)M2[Cpu].GuestCrc32,
+                (UINT32)M2[Cpu].GuestVerdict,
+                M2[Cpu].HsavedRip, M2[Cpu].HsavedRsp, M2[Cpu].HsavedRax,
+                M2[Cpu].HsavedRipMatches ? 1 : 0,
+                M2[Cpu].HsavedRspMatches ? 1 : 0,
+                M2[Cpu].HsavedRaxMatches ? 1 : 0));
+      }
+
+      if (EFI_ERROR (M2Status) || (Cpus == 0)) {
+        DEBUG ((DEBUG_ERROR,
+                "[Sse42Hv] SVM M2: FAILED (%r) cpus=%lu - see the per-CPU "
+                "lines above\n", M2Status, (UINT64)Cpus));
+        Sse42HvRefuseEx (
+          Sse42HvRefusalStageSvmLaunch,
+          "SVM M2 test",
+          EFI_ERROR (M2Status) ? M2Status : EFI_DEVICE_ERROR,
+          (Cpus != 0) ? M2[0].Exits : 0,
+          (Cpus != 0) ? M2[0].UdExits : 0,
+          (Cpus != 0) ? M2[0].GuestPopcnt : 0,
+          (Cpus != 0) ? M2[0].GuestCrc32 : 0,
+          (UINT32)Cpus, (UINT32)Cpus, 1,
+          "M2 POPCNT/CRC32 failed on %lu CPU(s); the per-CPU log lines name "
+          "the exits, the guest results and the mismatched HSAVE field",
+          (UINT64)Cpus
+          );
+        FreePool (M2);
+        return FALSE;
+      }
+
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] SVM M2: PASS on %lu CPU(s) - %u #UD intercept(s) "
+              "per CPU handed to EmulatorEmulateStream, guest read POPCNT=%u "
+              "and CRC32=0x%x as architecturally correct, HSAVE RIP/RSP/RAX "
+              "match on every CPU\n",
+              (UINT64)Cpus, M2[0].UdExits, (UINT32)M2[0].GuestPopcnt,
+              (UINT32)M2[0].GuestCrc32));
+
+      //
+      // M3a: guest memory operands.  The same guest, but with 32-bit PAE
+      // paging on and POPCNT/CRC32 reading their sources through a guest
+      // virtual address X that the guest's own page tables map to a different
+      // physical frame Y.  The emulator can only produce the architectural
+      // values by walking the *guest's* tables.  The control run repeats the
+      // guest with the backend paging-state provider cleared: the emulator then
+      // translates X with the host's CR3, lands on the decoy frame, and the
+      // guest's own verdict must fail.  That is what makes the hook load-bearing.
+      //
+      {
+        SVM_M3A_RESULT  *M3a;
+        UINTN            M3aCpus;
+        UINTN            Cpu3;
+        UINTN            Cpus3;
+        EFI_STATUS       M3aStatus;
+
+        M3a = AllocateZeroPool (SVM_MAX_VCPU * sizeof (SVM_M3A_RESULT));
+        if (M3a == NULL) {
+          Sse42HvRefuse (
+            Sse42HvRefusalStageSvmLaunch,
+            "SVM M3a test",
+            EFI_OUT_OF_RESOURCES,
+            "the M3a evidence record could not be allocated"
+            );
+          FreePool (M2);
+          return FALSE;
+        }
+
+        M3aStatus = SvmRunMemoryOperandTestAllCpus (M3a, &M3aCpus);
+        Cpus3     = 0;
+        for (Cpu3 = 0; Cpu3 < SVM_MAX_VCPU; Cpu3++) {
+          if (!M3a[Cpu3].Attempted) {
+            continue;
+          }
+          Cpus3++;
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SVM M3a: CPU%u (%a) vmcb=0x%Lx cr3=0x%Lx "
+                  "X=0x%Lx -> Y=0x%Lx (host-CR3: 0x%Lx) exits=%u "
+                  "(ud=%u hlt=%u other=%u) emulated=%u\n",
+                  Cpu3, EFI_ERROR (M3a[Cpu3].Status) ? "FAIL" : "PASS",
+                  M3a[Cpu3].VmcbPhysical, M3a[Cpu3].Cr3Guest,
+                  M3a[Cpu3].GuestVirtual, M3a[Cpu3].GuestPhysical,
+                  M3a[Cpu3].DecoyPhysical,
+                  M3a[Cpu3].Exits, M3a[Cpu3].UdExits, M3a[Cpu3].HltExits,
+                  M3a[Cpu3].OtherExits, M3a[Cpu3].Emulated));
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SVM M3a: CPU%u ud1@0x%Lx ud2@0x%Lx popcnt=%u "
+                  "crc32=0x%x verdict=%u decode=%u/%u\n",
+                  Cpu3, M3a[Cpu3].FirstUdRip, M3a[Cpu3].SecondUdRip,
+                  (UINT32)M3a[Cpu3].GuestPopcnt,
+                  (UINT32)M3a[Cpu3].GuestCrc32,
+                  (UINT32)M3a[Cpu3].GuestVerdict,
+                  M3a[Cpu3].DecodeOk ? 1 : 0, M3a[Cpu3].DecodeLength));
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SVM M3a: CPU%u control exits=%u (ud=%u hlt=%u "
+                  "other=%u) emulated=%u popcnt=%u crc32=0x%x verdict=%u "
+                  "fault=%u vec=0x%Lx cr2=0x%Lx\n",
+                  Cpu3, M3a[Cpu3].ControlExits, M3a[Cpu3].ControlUdExits,
+                  M3a[Cpu3].ControlHltExits, M3a[Cpu3].ControlOtherExits,
+                  M3a[Cpu3].ControlEmulated,
+                  (UINT32)M3a[Cpu3].ControlPopcnt,
+                  (UINT32)M3a[Cpu3].ControlCrc32,
+                  (UINT32)M3a[Cpu3].ControlVerdict,
+                  M3a[Cpu3].ControlFaulted ? 1 : 0,
+                  M3a[Cpu3].ControlFaultVector,
+                  M3a[Cpu3].ControlFaultCr2));
+        }
+
+        if (EFI_ERROR (M3aStatus) || (Cpus3 == 0)) {
+          DEBUG ((DEBUG_ERROR,
+                  "[Sse42Hv] SVM M3a: FAILED (%r) cpus=%lu - see the per-CPU "
+                  "lines above\n", M3aStatus, (UINT64)Cpus3));
+          Sse42HvRefuseEx (
+            Sse42HvRefusalStageSvmLaunch,
+            "SVM M3a test",
+            EFI_ERROR (M3aStatus) ? M3aStatus : EFI_DEVICE_ERROR,
+            (Cpus3 != 0) ? M3a[0].UdExits : 0,
+            (Cpus3 != 0) ? M3a[0].DecoyPhysical : 0,
+            (Cpus3 != 0) ? M3a[0].GuestPopcnt : 0,
+            (Cpus3 != 0) ? M3a[0].GuestCrc32 : 0,
+            (UINT32)Cpus3, (UINT32)Cpus3, 1,
+            "M3a memory-operand POPCNT/CRC32 failed on %lu CPU(s); the "
+            "per-CPU lines name the mapping, the exits, the guest values and "
+            "the control run",
+            (UINT64)Cpus3
+            );
+          FreePool (M3a);
+          FreePool (M2);
+          return FALSE;
+        }
+
+        DEBUG ((DEBUG_INFO,
+                "[Sse42Hv] SVM M3a: PASS on %lu CPU(s) - X resolved through "
+                "the guest's CR3 0x%Lx to a different frame; guest read "
+                "%u/0x%x verdict=%u; control read %u/0x%x verdict=%u "
+                "fault=%u, so the hook is load-bearing\n",
+                (UINT64)Cpus3, M3a[0].Cr3Guest,
+                (UINT32)M3a[0].GuestPopcnt, (UINT32)M3a[0].GuestCrc32,
+                (UINT32)M3a[0].GuestVerdict,
+                (UINT32)M3a[0].ControlPopcnt, (UINT32)M3a[0].ControlCrc32,
+                (UINT32)M3a[0].ControlVerdict,
+                M3a[0].ControlFaulted ? 1 : 0));
+
+        //
+        // M3b: the guest that pages.  Launched unpaged, it installs its own page
+        // tables with `mov cr3`, turns CR0.PG on with `mov cr0`, reads a
+        // POPCNT operand that only resolves through those tables, and reads
+        // CR0/CR3/CR4 back to compare with what it wrote.  The three write
+        // intercepts and the five read intercepts are the evidence; the two
+        // controls remove one half each and must produce the wrong answer.
+        //
+        {
+          SVM_M3B_RESULT  *M3b;
+          UINTN            Cpus3b;
+          UINTN            Cpu3b;
+          UINTN            Present3b;
+          EFI_STATUS       M3bStatus;
+
+          M3b = AllocateZeroPool (SVM_MAX_VCPU * sizeof (SVM_M3B_RESULT));
+          if (M3b == NULL) {
+            Sse42HvRefuse (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM M3b test",
+              EFI_OUT_OF_RESOURCES,
+              "the M3b evidence record could not be allocated"
+              );
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+
+          M3bStatus = SvmRunPagingGuestTestAllCpus (M3b, &Cpus3b);
+          Present3b = 0;
+          for (Cpu3b = 0; Cpu3b < SVM_MAX_VCPU; Cpu3b++) {
+            if (!M3b[Cpu3b].Attempted) {
+              continue;
+            }
+            Present3b++;
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM M3b: CPU%u (%a) vmcb=0x%Lx hostCr3=0x%Lx "
+                    "guestCr3=0x%Lx V=0x%Lx->Y=0x%Lx exits=%u "
+                    "(ud=%u hlt=%u cr=%u+%u other=%u)\n",
+                    Cpu3b, EFI_ERROR (M3b[Cpu3b].Status) ? "FAIL" : "PASS",
+                    M3b[Cpu3b].VmcbPhysical, M3b[Cpu3b].HostCr3,
+                    M3b[Cpu3b].GuestT2, M3b[Cpu3b].GuestVirtual,
+                    M3b[Cpu3b].GuestPhysical,
+                    M3b[Cpu3b].Exits, M3b[Cpu3b].UdExits,
+                    M3b[Cpu3b].HltExits, M3b[Cpu3b].CrReadExits,
+                    M3b[Cpu3b].CrWriteExits, M3b[Cpu3b].OtherExits));
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM M3b: CPU%u intercepts cr0w=%u cr3w=%u "
+                    "cr4w=%u cr3-while-armed=%u pg@0x%Lx gp=%u "
+                    "entry(cr0=0x%Lx cr3=0x%Lx) back(cr0=0x%Lx cr3=0x%Lx "
+                    "cr4=0x%Lx) popcnt=%u verdict=%u\n",
+                    Cpu3b,
+                    M3b[Cpu3b].Cr0WriteExits, M3b[Cpu3b].Cr3WriteExits,
+                    M3b[Cpu3b].Cr4WriteExits,
+                    M3b[Cpu3b].Cr3SwitchObserved ? 1 : 0,
+                    M3b[Cpu3b].Cr0PgOnRip, M3b[Cpu3b].CrGpInjected,
+                    M3b[Cpu3b].Cr0Entry, M3b[Cpu3b].Cr3Entry,
+                    M3b[Cpu3b].Cr0Back, M3b[Cpu3b].Cr3Back,
+                    M3b[Cpu3b].Cr4Back, (UINT32)M3b[Cpu3b].GuestPopcnt,
+                    (UINT32)M3b[Cpu3b].GuestVerdict));
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM M3b: CPU%u controls A(crw=%u cr0=0x%Lx "
+                    "cr3=0x%Lx verdict=%u) B(cr3Entry=0x%Lx leakedHostCr3=%u "
+                    "verdict=%u)\n",
+                    Cpu3b, M3b[Cpu3b].ControlACrWriteExits,
+                    M3b[Cpu3b].ControlACr0Back, M3b[Cpu3b].ControlACr3Back,
+                    (UINT32)M3b[Cpu3b].ControlAVerdict,
+                    M3b[Cpu3b].ControlBCr3Entry,
+                    M3b[Cpu3b].ControlBLeakedHostCr3 ? 1 : 0,
+                    (UINT32)M3b[Cpu3b].ControlBVerdict));
+          }
+
+          if (EFI_ERROR (M3bStatus) || (Present3b == 0)) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SVM M3b: FAILED (%r) cpus=%lu - see the per-CPU "
+                    "lines above\n", M3bStatus, (UINT64)Present3b));
+            Sse42HvRefuseEx (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM M3b test",
+              EFI_ERROR (M3bStatus) ? M3bStatus : EFI_DEVICE_ERROR,
+              (Present3b != 0) ? M3b[0].CrWriteExits : 0,
+              (Present3b != 0) ? M3b[0].CrReadExits : 0,
+              (Present3b != 0) ? M3b[0].GuestVerdict : 0,
+              (Present3b != 0) ? M3b[0].Cr3Back : 0,
+              (UINT32)Present3b, (UINT32)Present3b, 1,
+              "M3b (the guest owns its paging) failed on %lu CPU(s); the "
+              "per-CPU log lines name the intercept counts, the read-back "
+              "values and both controls",
+              (UINT64)Present3b
+              );
+            FreePool (M3b);
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SVM M3b: PASS on %lu CPU(s) - the guest's "
+                  "`mov cr4`/`mov cr3`/`mov cr0` were intercepted (%u/%u/%u), "
+                  "it read back cr0=0x%Lx cr3=0x%Lx cr4=0x%Lx == what it "
+                  "wrote, its POPCNT operand resolved through its own tables "
+                  "(%u) and no CR it could see ever held the host's CR3 "
+                  "(0x%Lx); control A read back cr3=0x%Lx verdict=%u and "
+                  "control B read the host CR3 (leak=%u), so both halves of "
+                  "the mechanism are load-bearing\n",
+                  (UINT64)Present3b,
+                  M3b[0].Cr0WriteExits, M3b[0].Cr3WriteExits,
+                  M3b[0].Cr4WriteExits,
+                  M3b[0].Cr0Back, M3b[0].Cr3Back, M3b[0].Cr4Back,
+                  (UINT32)M3b[0].GuestPopcnt, M3b[0].HostCr3,
+                  M3b[0].ControlACr3Back, (UINT32)M3b[0].ControlAVerdict,
+                  M3b[0].ControlBLeakedHostCr3 ? 1 : 0));
+          FreePool (M3b);
+        }
+
+        //
+        // The CR policy table.  Pure functions, no VMRUN: every classification
+        // the two handlers above can take is pinned here, so a change to a row
+        // is a deliberate change to this list (the VmxThunkNestedPmSelfTest
+        // model).
+        //
+        {
+          SVM_CR_POLICY_RESULT  Crp;
+
+          SvmRunCrPolicySelfTest (&Crp);
+          if ((Crp.Failed == 0) && Crp.Ran) {
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM CR policy: PASS - %u/%u cases; no "
+                    "host-owned CR0/CR4 bits on SVM (the HSAVE page owns the "
+                    "host's paging), PG is not in FIXED0, and every refused "
+                    "transition is refused by name\n",
+                    Crp.Passed, Crp.Cases));
+          } else {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SVM CR policy: FAIL - %u/%u cases, first "
+                    "failure %a\n", Crp.Passed, Crp.Cases, Crp.FirstFailure));
+            Sse42HvRefuseEx (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM CR policy test",
+              EFI_DEVICE_ERROR,
+              Crp.Cases, Crp.Passed, Crp.Failed,
+              0, 1, 1, 1,
+              "the CR intercept policy table failed %u of %u cases (first: %a)",
+              Crp.Failed, Crp.Cases, Crp.FirstFailure
+              );
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+        }
+
+        //
+        // EVENTINJ: the guest installs its own IDT, executes UD2 (an
+        // instruction no emulator owns) and the dispatcher delivers the #UD
+        // through VMCB.EVENTINJ.  The marker is written by the guest's own
+        // handler; the continue marker is written after its IRET.
+        //
+        {
+          SVM_INJECT_RESULT  *Inj;
+          UINTN               InjCpus;
+          UINTN               CpuI;
+          UINTN               CpusI;
+          EFI_STATUS          InjStatus;
+
+          Inj = AllocateZeroPool (SVM_MAX_VCPU * sizeof (SVM_INJECT_RESULT));
+          if (Inj == NULL) {
+            Sse42HvRefuse (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM EVENTINJ test",
+              EFI_OUT_OF_RESOURCES,
+              "the EVENTINJ evidence record could not be allocated"
+              );
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+
+          InjStatus = SvmRunInjectionTestAllCpus (Inj, &InjCpus);
+          CpusI     = 0;
+          for (CpuI = 0; CpuI < SVM_MAX_VCPU; CpuI++) {
+            if (!Inj[CpuI].Attempted) {
+              continue;
+            }
+            CpusI++;
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM EVENTINJ: CPU%u (%a) vmcb=0x%Lx "
+                    "exits=%u (ud=%u hlt=%u other=%u) emulated=%u injected=%u "
+                    "ud2@0x%Lx idt=0x%Lx/0x%x handler=0x%x continued=0x%x\n",
+                    CpuI, EFI_ERROR (Inj[CpuI].Status) ? "FAIL" : "PASS",
+                    Inj[CpuI].VmcbPhysical,
+                    Inj[CpuI].Exits, Inj[CpuI].UdExits, Inj[CpuI].HltExits,
+                    Inj[CpuI].OtherExits, Inj[CpuI].Emulated, Inj[CpuI].Injected,
+                    Inj[CpuI].UdRip, Inj[CpuI].IdtBase, Inj[CpuI].IdtLimit,
+                    (UINT32)Inj[CpuI].HandlerMarker,
+                    (UINT32)Inj[CpuI].ContinueMarker));
+          }
+
+          if (EFI_ERROR (InjStatus) || (CpusI == 0)) {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SVM EVENTINJ: FAILED (%r) cpus=%lu\n",
+                    InjStatus, (UINT64)CpusI));
+            Sse42HvRefuseEx (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM EVENTINJ test",
+              EFI_ERROR (InjStatus) ? InjStatus : EFI_DEVICE_ERROR,
+              (CpusI != 0) ? Inj[0].Injected : 0,
+              (CpusI != 0) ? Inj[0].HandlerMarker : 0,
+              (CpusI != 0) ? Inj[0].ContinueMarker : 0,
+              (CpusI != 0) ? Inj[0].IdtBase : 0,
+              (UINT32)CpusI, (UINT32)CpusI, 1,
+              "EVENTINJ failed on %lu CPU(s): the guest's own #UD handler did "
+              "not run or the guest did not continue",
+              (UINT64)CpusI
+              );
+            FreePool (Inj);
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+
+          DEBUG ((DEBUG_INFO,
+                  "[Sse42Hv] SVM EVENTINJ: PASS on %lu CPU(s) - the guest's "
+                  "own IDT handler ran (0x%x) and the guest continued after "
+                  "IRET (0x%x) after %u injected event(s)\n",
+                  (UINT64)CpusI, (UINT32)Inj[0].HandlerMarker,
+                  (UINT32)Inj[0].ContinueMarker, Inj[0].Injected));
+          FreePool (Inj);
+        }
+
+        //
+        // The instruction-length decoder for non-emulated intercepts.  Every
+        // case is a real NASM-assembled encoding; the decoder is also proven
+        // against the M3a guest's own paging above (decode=1/3).
+        //
+        {
+          SVM_DECODE_RESULT  Dec;
+
+          SvmRunDecoderSelfTest (&Dec);
+          if ((Dec.Failed == 0) && Dec.BoundsCheckOk) {
+            DEBUG ((DEBUG_INFO,
+                    "[Sse42Hv] SVM decode: PASS - %u/%u real encodings, "
+                    "bounds-check=%a; the decoder read INVLPG through the M3a "
+                    "guest's own paging at X+0x100 and returned %u bytes "
+                    "(decode=%u)\n",
+                    Dec.Passed, Dec.Cases, "PASS",
+                    M3a[0].DecodeLength, M3a[0].DecodeOk ? 1 : 0));
+          } else {
+            DEBUG ((DEBUG_ERROR,
+                    "[Sse42Hv] SVM decode: FAIL - %u/%u encodings, first "
+                    "failure %a mode=%u expected=%u actual=%u status=%r; "
+                    "bounds-check=%a\n",
+                    Dec.Passed, Dec.Cases, Dec.FirstFailure,
+                    Dec.FirstFailureMode, Dec.FirstFailureExpected,
+                    Dec.FirstFailureActual, Dec.FirstFailureStatus,
+                    Dec.BoundsCheckOk ? "PASS" : "FAIL"));
+          }
+          if ((Dec.Failed != 0) || !Dec.BoundsCheckOk) {
+            Sse42HvRefuseEx (
+              Sse42HvRefusalStageSvmLaunch,
+              "SVM decoder test",
+              EFI_DEVICE_ERROR,
+              Dec.Cases, Dec.Passed, Dec.Failed,
+              ((UINT32)Dec.FirstFailureMode << 16) |
+                ((UINT32)Dec.FirstFailureExpected << 8) |
+                Dec.FirstFailureActual,
+              Dec.BoundsCheckOk ? 1 : 0, 1, 1,
+              "the instruction-length decoder failed (%u of %u encodings, "
+              "first failure %a mode=%u expected=%u actual=%u)",
+              Dec.Failed, Dec.Cases, Dec.FirstFailure,
+              Dec.FirstFailureMode, Dec.FirstFailureExpected,
+              Dec.FirstFailureActual
+              );
+            FreePool (M3a);
+            FreePool (M2);
+            return FALSE;
+          }
+        }
+
+        FreePool (M3a);
+      }
+
+      //
+      // Everything phase 3 can prove without shadow paging has now run on this
+      // firmware.  The backend is still not installable - the fail-closed
+      // refusal stays, and its record now names the phase-3 outcome.
+      //
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageSvmLaunch,
+        "SVM M2 test",
+        EFI_UNSUPPORTED,
+        M2[0].Exits,
+        M2[0].UdExits,
+        M2[0].GuestPopcnt,
+        M2[0].GuestCrc32,
+        (UINT32)Cpus, (UINT32)Cpus, 0,
+        "AMD-V works: M2 emulated POPCNT+CRC32 on %lu CPU(s); guest read "
+        "%u/0x%x correctly after %u #UDs, %u exits; M3a resolved a guest "
+        "memory operand through the guest's own page tables and the control "
+        "without the hook failed; EVENTINJ delivered #UD to the guest's own "
+        "handler; no installable backend",
+        (UINT64)Cpus, (UINT32)M2[0].GuestPopcnt,
+        (UINT32)M2[0].GuestCrc32, M2[0].UdExits, M2[0].Exits
+        );
+
+      FreePool (M2);
+      return FALSE;
+    }
+  }
+#else
+  Sse42HvRefuseEx (
+    Sse42HvRefusalStageSvmProbe,
+    "CPU gate: AMD-V not implemented",
+    EFI_UNSUPPORTED,
+    Info.SvmRevision,
+    Info.SvmFeaturesEdx,
+    Info.VmCr,
+    Info.Efer,
+    0, 0, 0,
+    "AMD-V (SVM rev %u, EDX=0x%x, VM_CR=0x%Lx) is present but this build has "
+    "no AMD-V backend yet; refusing instead of installing an Intel-only path",
+    Info.SvmRevision, Info.SvmFeaturesEdx, Info.VmCr
+    );
+  return FALSE;
+#endif
+}
+
+/**
   Decide whether this driver can install on the current host CPU.
 
   The family/model policy only says which CPUs are *candidates*.  Whether
@@ -491,18 +1226,26 @@ ShouldRunHere (
   // CPU says is out of range.
   //
   AsmCpuid (0, &MaxLeaf, &Ebx, &Ecx, &Edx);
+  //
+  // AMD-V (SVM) is a separate backend, not a variant of the Intel path.  It
+  // has its own gate so a K8/K10 machine gets a named refusal instead of the
+  // Intel vendor message; see ShouldRunHereAmd().
+  //
+  if ((Ebx == 0x68747541u) && (Edx == 0x69746E65u) && (Ecx == 0x444D4163u)) {
+    return ShouldRunHereAmd ();
+  }
   if (!(Ebx == 0x756E6547 && Edx == 0x49656E69 && Ecx == 0x6C65746E)) {
     DEBUG ((DEBUG_ERROR,
-            "[Sse42Hv] CPU gate: REFUSE - not a GenuineIntel CPU "
-            "(vendor 0x%x 0x%x 0x%x); this driver only runs on Intel "
-            "VT-x parts. The driver was NOT installed.\n",
+            "[Sse42Hv] CPU gate: REFUSE - not a GenuineIntel or AuthenticAMD "
+            "CPU (vendor 0x%x 0x%x 0x%x); this driver only runs on Intel VT-x "
+            "or AMD-V parts. The driver was NOT installed.\n",
             Ebx, Edx, Ecx));
     Sse42HvRefuse (
       Sse42HvRefusalStageCpuGate,
       "CPU gate: vendor",
       EFI_UNSUPPORTED,
-      "not a GenuineIntel CPU (vendor 0x%x 0x%x 0x%x); the driver only runs on "
-      "Intel VT-x parts",
+      "not a GenuineIntel or AuthenticAMD CPU (vendor 0x%x 0x%x 0x%x); the "
+      "driver only runs on Intel VT-x or AMD-V parts",
       Ebx, Edx, Ecx
       );
     return FALSE;

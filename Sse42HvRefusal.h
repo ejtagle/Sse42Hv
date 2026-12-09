@@ -57,6 +57,8 @@ typedef enum {
   Sse42HvRefusalStageAcpi,          ///< MADT rewrite / S3 policy / ACPI scanner
   Sse42HvRefusalStageDeferred,      ///< the ExitBootServices launch gate
   Sse42HvRefusalStageProtocol,      ///< the presence protocol install
+  Sse42HvRefusalStageSvmProbe,      ///< AMD-V detection: vendor, CPUID.80000001H, VM_CR
+  Sse42HvRefusalStageSvmLaunch,     ///< the AMD-V minimal VMRUN bring-up test
   Sse42HvRefusalStageMax
 } SSE42HV_REFUSAL_STAGE;
 

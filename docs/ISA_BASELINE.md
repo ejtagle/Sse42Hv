@@ -58,6 +58,44 @@ the **root code** as well: the firmware, the driver and the boot menu all ran
 on a CPU with none of those instructions.  It is still emulated hardware, not
 the board.
 
+### 1.1 The AMD targets (K8 rev F and K10)
+
+The AMD-V backend (`feat/svm-amd-v`, see `docs/SVM_DESIGN.md`) adds two target
+classes, and they are subject to the same root-code contract, not a weaker
+one:
+
+| | K8 rev F (Windsor/Orleans/Brisbane/Tyler) | K10 (Phenom/Athlon II) |
+|---|---|---|
+| long mode + SSE2 | yes | yes |
+| SSSE3 / SSE4.1 / SSE4.2 | no / no / no | no / no / no |
+| POPCNT | **no** | yes |
+| AVX / XSAVE / BMI / F16C / AES | no | no (AVX arrives with Bulldozer, family 0x15) |
+| AMD-V (`CPUID.80000001H:ECX[2]`) | yes | yes |
+| NPT / NRIP / decode assists | no / no / no | yes on K10 revisions that advertise it / no / no |
+
+Three consequences:
+
+* **The compiler target is unchanged.** The intersection of Intel and AMD
+  targets is still x86-64 (SSE2) with no SSSE3/SSE4.x/POPCNT/AVX. K10's
+  POPCNT does **not** license root-mode POPCNT, because the same image must
+  run on K8 rev F. `-march=x86-64 -mtune=generic` and the existing
+  `tools/isa_guard.py` deny-list apply to the AMD build byte-for-byte.
+* **SVM instructions are a new allowed group, not a new baseline.** `VMRUN`,
+  `VMMCALL`, `VMLOAD`, `VMSAVE`, `STGI` and `CLGI` are privileged
+  instructions gated by `EFER.SVME` and the SVM CPUID bit. They are allowed
+  by the guard for the same reason VMX instructions are allowed: the product
+  is a hypervisor and the gate proves the CPU's virtualization extension is
+  present before the instruction can run. The SVM wrappers are additionally
+  assembled **only** when `SSE42HV_SVM_LAUNCH=1`; the shipped profiles set 0,
+  and the ISA guard's prod run is expected to find no SVM mnemonic at all
+  (measured: 0 in `out/svm-prod/Sse42HvDxe_prod.efi`, all six present in the
+  `-SvmLaunch` image).
+* **AMD is fail-closed today.** There is no installable AMD-V backend yet, so
+  the AMD branch of `ShouldRunHere()` refuses with a named record
+  ("AMD-V not implemented" / "AMD-V disabled by firmware" / "AMD no SVM") and
+  never falls through to the Intel path. A K8/K10 machine gets a clear
+  message, not a crash.
+
 ## 2. Feature table for the Wolfdale target (and the driver floor)
 
 "Gate" is the architectural CPUID bit that makes the instruction `#UD` when it
