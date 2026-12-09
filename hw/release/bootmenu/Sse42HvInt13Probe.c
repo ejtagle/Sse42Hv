@@ -573,7 +573,17 @@ Int13ProbeRun (
     if (mDrives[mDriveCount].EddSignature && mDrives[mDriveCount].Extended) {
       Int13ProbeParameters (Drive, &mDrives[mDriveCount]);
     }
-    Int13ProbeGeometry (Drive, &mDrives[mDriveCount]);
+    //
+    // AH=08h is asked only when EDD did not already describe the drive, and
+    // never for a floppy-type number: SeaBIOS's AH=08h on an absent floppy can
+    // spin waiting for the controller, which is exactly the hang the first
+    // CI arm hit.  The driver's own enumeration makes the same distinction.
+    //
+    if (!mDrives[mDriveCount].ParamsOk &&
+        !(mDrives[mDriveCount].TypeKnown && (mDrives[mDriveCount].Type <= 0x02)))
+    {
+      Int13ProbeGeometry (Drive, &mDrives[mDriveCount]);
+    }
     Int13ProbeReadZero (Drive, &mDrives[mDriveCount], FALSE);
 
     mDriveCount++;
