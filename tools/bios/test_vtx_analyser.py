@@ -882,6 +882,154 @@ def test_fixtures(exe, fixture_dir):
     check(values["wording"].startswith("DERIVED FROM THIS IMAGE"),
           "transfer on an answer: wording %r" % values.get("wording"))
 
+    # 5h. AMD SVM: VM_CR (MSR 0xC0010114) and its setup gate.  Both measured
+    #     gate shapes, the NO_GATE positive answer, and the named refusals.
+    #
+    #     Token shape: the same four gates and map as the Intel path, but the
+    #     writer is VM_CR and the expected value is 0x18 (SVMDIS+LOCK).
+    values = analyse(exe, fixture("ami_amd_token.rom"))
+    check(values["refused"] == "0",
+          "amd token: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "3", "amd token: target must be AMD_SVM")
+    check(values["bank"] == "extended" and num(values, "cmos_index") == 0x2A and
+          num(values, "cmos_bit") == 7 and num(values, "cmos_mask") == 0x0080,
+          "amd token: bit %s/%s/%s" % (values.get("bank"), values.get("cmos_index"),
+                                       values.get("cmos_bit")))
+    check(values["svm_gate_source"] == "token",
+          "amd token: gate source %r" % values.get("svm_gate_source"))
+    check(num(values, "svm_cr_value_expected") == 0x18,
+          "amd token: VM_CR value %s" % values.get("svm_cr_value_expected"))
+    check(values["coverage_covers_target"] == "1",
+          "amd token: the 0x3E/0x3F sum must cover the AMD byte")
+    check(values["map_verdict"] == "free", "amd token: map %s" % values.get("map_verdict"))
+    check(values["presence"] == "visible", "amd token: presence %s" % values.get("presence"))
+    check("VM_CR" in values["wording"], "amd token: wording %r" % values.get("wording"))
+
+    #     Inline shape (the M3A32-MVP Deluxe): CPUID.80000001H:ECX[2], direct
+    #     CMOS read of 0x4D bit 1, two conditional VM_CR writers.  The lock
+    #     path writes 0x18, the enabled path 0x08; bit clear selects the lock.
+    values = analyse(exe, fixture("ami_amd_inline.rom"))
+    check(values["refused"] == "0",
+          "amd inline: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "3", "amd inline: target must be AMD_SVM")
+    check(values["bank"] == "standard" and num(values, "cmos_index") == 0x4D and
+          num(values, "cmos_bit") == 1 and num(values, "cmos_mask") == 0x0002,
+          "amd inline: bit %s/%s/%s" % (values.get("bank"), values.get("cmos_index"),
+                                        values.get("cmos_bit")))
+    check(values["svm_gate_source"] == "cmos-inline",
+          "amd inline: gate source %r" % values.get("svm_gate_source"))
+    check(values["svm_gate_value"] == "0",
+          "amd inline: lock path must be the bit-clear path (%s)"
+          % values.get("svm_gate_value"))
+    check(num(values, "svm_cr_value_expected") == 0x18 and
+          num(values, "svm_cr_value_other") == 0x08 and
+          values["svm_cr_value_has_other"] == "1",
+          "amd inline: values %s/%s/%s" % (values.get("svm_cr_value_expected"),
+                                           values.get("svm_cr_value_other"),
+                                           values.get("svm_cr_value_has_other")))
+    check(values["svm_cpuid_check"] == "1",
+          "amd inline: the architectural SVM CPUID test must be recorded")
+    check(values["map_verdict"] == "free", "amd inline: map %s" % values.get("map_verdict"))
+    check(values["coverage_covers_target"] == "1",
+          "amd inline: the 0x3E/0x3F sum must cover 0x4D")
+
+    #     The collision check runs on AMD too: a width-8 token that claims the
+    #     whole gate byte overlaps the gate bit and must refuse; one byte over
+    #     must not.
+    values = analyse(exe, fixture("ami_amd_map_collides.rom"))
+    check(values["refused"] == "1", "amd collides: must refuse")
+    check(values["reason"] == "REFUSED_AMD_MAP_COLLIDES",
+          "amd collides: reason %s" % values["reason"])
+    check(values["map_verdict"] == "collides",
+          "amd collides: map %s" % values.get("map_verdict"))
+    check("0x8269" in values["reason_detail"] and "0x4D" in values["reason_detail"],
+          "amd collides: both claimants must be named, detail %r"
+          % values.get("reason_detail"))
+    values = analyse(exe, fixture("ami_amd_map_free_wide.rom"))
+    check(values["refused"] == "0",
+          "amd free wide: must answer (reason %s)" % values["reason"])
+    check(values["map_verdict"] == "free",
+          "amd free wide: map %s" % values.get("map_verdict"))
+
+    #     NO_GATE is a distinct positive answer: no CMOS change is needed
+    #     because the BIOS never writes VM_CR.
+    values = analyse(exe, fixture("ami_amd_no_gate.rom"))
+    check(values["refused"] == "0",
+          "amd no_gate: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "3", "amd no_gate: target must be AMD_SVM")
+    check(values["svm_no_gate"] == "1", "amd no_gate: flag")
+    check(num(values, "cmos_mask") == 0 and values["bank"] == "none",
+          "amd no_gate: there must be no CMOS bit")
+    check(values["presence"] == "absent", "amd no_gate: presence %s" % values.get("presence"))
+    check(values["wording"].startswith("NO GATE"),
+          "amd no_gate: wording %r" % values.get("wording"))
+
+    #     Named refusals: no CPUID proof, a writer with no gate, and a VM_CR
+    #     read that never writes.  Each has its own code.
+    for name, reason in (
+            ("ami_amd_no_cpuid.rom", "REFUSED_AMD_NO_SVM_CPUID"),
+            ("ami_amd_gate_shape.rom", "REFUSED_AMD_GATE_SHAPE"),
+            ("ami_amd_read_only.rom", "REFUSED_AMD_NO_VM_CR_WRITER"),
+            ("ami_amd_checksum_not_cover.rom", "REFUSED_AMD_CHECKSUM_NOT_COVER"),
+            ("ami_amd_ambiguous.rom", "REFUSED_AMD_AMBIGUOUS_WRITER")):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse" % name)
+        check(values["reason"] == reason, "%s: reason %s, got %s" %
+              (name, reason, values["reason"]))
+        check(values["target"] == "0", "%s: no target on a refusal" % name)
+    values = analyse(exe, fixture("ami_amd_gate_shape.rom"))
+    check(num(values, "svm_cr_value_expected") == 0x18,
+          "amd gate_shape: the predicted value must still be reported")
+
+    #     AMD titles: `SVM Mode` is accepted; the help sentence is not.
+    values = analyse(exe, fixture("ami_amd_title_svm.rom"))
+    check(values["refused"] == "0" and values["presence"] == "visible",
+          "amd title svm: %s/%s" % (values["refused"], values.get("presence")))
+    values = analyse(exe, fixture("ami_amd_help_only.rom"))
+    check(values["refused"] == "1" and
+          values["reason"] == "REFUSED_AMD_NO_ITEM_STRING",
+          "amd help only: %s/%s" % (values["refused"], values["reason"]))
+
+    #     Award's measured AMD shape: `mov ax,(mask << 8) | index; call helper`
+    #     with the 0x98 extended byte (the real M2A-VM) and 0x43 standard
+    #     (the real Crosshair).  The Award checksum loop does not cover them,
+    #     so the flip is checksum-free.
+    values = analyse(exe, fixture("award_amd.rom"))
+    check(values["refused"] == "0",
+          "award amd: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "3", "award amd: target must be AMD_SVM")
+    check(values["bank"] == "extended" and num(values, "cmos_index") == 0x18 and
+          num(values, "cmos_bit") == 0 and num(values, "cmos_mask") == 0x0001,
+          "award amd: bit %s/%s/%s" % (values.get("bank"), values.get("cmos_index"),
+                                       values.get("cmos_bit")))
+    check(values["svm_gate_source"] == "cmos-imm",
+          "award amd: gate source %r" % values.get("svm_gate_source"))
+    check(values["svm_gate_value"] == "1", "award amd: gate value %s"
+          % values.get("svm_gate_value"))
+    check(num(values, "svm_cr_value_expected") == 0x18 and
+          num(values, "svm_cr_value_other") == 0x00,
+          "award amd: values %s/%s" % (values.get("svm_cr_value_expected"),
+                                       values.get("svm_cr_value_other")))
+    check(values["coverage_covers_target"] == "0" and
+          values["checksum_kind"] == "none",
+          "award amd: the 0x10-0x2D loop does not cover 0x98")
+    check(values["presence"] == "visible", "award amd: presence %s" % values.get("presence"))
+    values = analyse(exe, fixture("award_amd_std.rom"))
+    check(values["refused"] == "0" and values["bank"] == "standard" and
+          num(values, "cmos_index") == 0x43 and num(values, "cmos_mask") == 0x0001,
+          "award amd std: %s/%s/%s" % (values.get("bank"), values.get("cmos_index"),
+                                        values.get("cmos_mask")))
+    values = analyse(exe, fixture("award_amd_title_secure.rom"))
+    check(values["refused"] == "0" and values["presence"] == "visible",
+          "award amd title secure: %s/%s" % (values["refused"], values.get("presence")))
+    values = analyse(exe, fixture("award_amd_no_gate.rom"))
+    check(values["refused"] == "0" and values["svm_no_gate"] == "1",
+          "award amd no_gate: %s/%s" % (values["refused"], values.get("svm_no_gate")))
+    values = analyse(exe, fixture("award_amd_no_cpuid.rom"))
+    check(values["refused"] == "1" and
+          values["reason"] == "REFUSED_AMD_NO_SVM_CPUID",
+          "award amd no_cpuid: %s/%s" % (values["refused"], values["reason"]))
+
     # 6. The fixture images' own LH5 parts, decoded by C and by Python.
     total, rejected = lh5_differential(exe, [fixture("ami_0902.rom"),
                                              fixture("ami_std_2a.rom"),
@@ -907,12 +1055,24 @@ def test_fixtures(exe, fixture_dir):
                                              fixture("ami_cross_after_branch.rom"),
                                              fixture("ami_cross_double_token.rom"),
                                              fixture("ami_cross_width_disagree.rom"),
-                                             fixture("ami_cross_p5k_trap.rom")],
+                                             fixture("ami_cross_p5k_trap.rom"),
+                                             fixture("ami_amd_token.rom"),
+                                             fixture("ami_amd_inline.rom"),
+                                             fixture("ami_amd_map_collides.rom"),
+                                             fixture("ami_amd_map_free_wide.rom"),
+                                             fixture("ami_amd_no_gate.rom"),
+                                             fixture("ami_amd_no_cpuid.rom"),
+                                             fixture("ami_amd_gate_shape.rom"),
+                                             fixture("ami_amd_read_only.rom"),
+                                             fixture("ami_amd_checksum_not_cover.rom"),
+                                             fixture("ami_amd_ambiguous.rom"),
+                                             fixture("ami_amd_title_svm.rom"),
+                                             fixture("ami_amd_help_only.rom")],
                                        fixture_dir, label="fixtures")
-    # 3 parts per clean image (75) plus the one deliberately broken chain link
+    # 3 parts per clean image (111) plus the one deliberately broken chain link
     # in ami_bad_slab_first, which both decoders must reject.
-    check(total == 75 and rejected == 1,
-          "fixtures: expected 75 parts decoded and 1 rejected, got %d (+%d rejected)" %
+    check(total == 111 and rejected == 1,
+          "fixtures: expected 111 parts decoded and 1 rejected, got %d (+%d rejected)" %
           (total, rejected))
 
 
@@ -986,9 +1146,10 @@ def test_read_path(work_dir):
     What this does prove: the module compiles warning-clean with its build flag
     and no firmware headers, compiles to an empty translation unit without the
     flag (so it is not on any default build path), and the ladder + register
-    protocol behave as documented against a mock - including the mechanical
-    read-only checks (every register write inside SPIBAR, every SPI opcode
-    0x03).
+    protocols behave as documented against a mock - including the mechanical
+    read-only checks (every register write inside the controller window, the
+    ICH7 opcode is the OPMENU slot that holds 0x03, the AMD opcode byte is only
+    0x03, and the nVidia first byte is only 0x03).
     """
     print("\n== runtime read path (VtxReadRom, mock platform) ==")
     cc = find_cc()
@@ -1022,10 +1183,16 @@ def test_read_path(work_dir):
     check(result.returncode == 0, "the mock test must pass")
     check("rung 0: alias at 0xFFF00000" in result.stdout,
           "the mock test must exercise rung 0")
-    check("all inside SPIBAR" in result.stdout,
-          "the mock test must prove every register write stays inside SPIBAR")
-    check("all opcode 0x03" in result.stdout,
-          "the mock test must prove the SPI opcode is always READ")
+    check("rung 1: " in result.stdout and "opcode 0x03 only" in result.stdout,
+          "the mock test must prove the ICH7 opcode comes from the 0x03 OPMENU slot")
+    check("rung 2: " in result.stdout and "tried 512K then 1M" in result.stdout,
+          "the mock test must exercise the AMD backend and its 512K/1M probing")
+    check("rung 3: " in result.stdout and "tried 512K, 1M, 2M" in result.stdout,
+          "the mock test must exercise the nVidia backend and its 512K/1M/2M probing")
+    check("REFUSED_NO_KNOWN_SPI_CHIPSET" in result.stdout and "8086:2918" in result.stdout,
+          "the mock test must prove the unknown-chipset refusal carries the ID")
+    check("REFUSED_RUNG3_NV_NO_BUS_GRANT" in result.stdout,
+          "the mock test must prove the nVidia no-grant refusal")
 
 
 # ---------------------------------------------------------------------------

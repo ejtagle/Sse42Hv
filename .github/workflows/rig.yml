@@ -6,7 +6,7 @@
 # the 32-bit BaseTools GenFfs.exe built by VS2022 crashes with 0xC0000005
 # while generating the firmware.  On ubuntu-latest:
 #   * Bochs builds from the upstream baseline with `configure && make` and the
-#     nine harness patches;
+#     ten harness patches;
 #   * EDK II's native GCC toolchain builds OVMF, so GenFfs is a 64-bit host
 #     tool and the whole VS2022/32-bit failure class disappears;
 #   * the boot is headless `bochs -q`.
@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the nine patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the ten patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 9 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 10 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -137,13 +137,13 @@ jobs:
           git -C bochs-src checkout -q FETCH_HEAD
           test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
 
-      - name: Verify and apply the nine harness patches
+      - name: Verify and apply the ten harness patches
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 9 || { echo "expected 9 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 10 || { echo "expected 10 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 9 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 10 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -307,30 +307,40 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # ICH7 SPI flash readback: rung 1 of the BIOS-ROM read path, in emulation.
+  # SPI flash readback: rungs 1, 2 and 3 of the BIOS-ROM read path, in
+  # emulation.
   #
-  # Until hw/bochs patch 0009 the 440FX/PIIX3 machine had no device at 0:1f.0,
-  # no RCBA register and no SPI controller, so `RCBA + 0x3020` could not be
-  # executed at all (docs/ROM_SELF_ANALYSIS.md section 6).  Two arms:
+  # Patch 0009 added the ICH7 controller; patch 0010 adds an AMD SB600/SB700
+  # legacy-FIFO controller (0:14.3 + its 0:14.0 SMBus straps) and an nVidia
+  # MCP61 SMBus/GPIO bit-bang (0:0a.0 ISA bridge + 0:0a.1 SMBus), each backed
+  # by its own read-only flash file.  Four arms:
   #
-  #   raw    - hw/bochs/spi_probe.asm performs the reference register dance
-  #            against the shipped SeaBIOS romimage; the dump must equal it.
-  #   reader - hw/bios/vtx_rom_read.c, compiled unchanged, runs its real
-  #            1/2/4/8 MiB ladder inside the guest.  Rung 0 always aliases the
-  #            CPU ROM, so the arm boots SeaBIOS as the CPU ROM and gives the
-  #            controller a separate synthetic 1 MiB AMI-marked flash
-  #            (BX_ICH7_SPI_FLASH): rung 0 refuses, rung 1 reads the part, and
-  #            the dump must equal that flash.  No size parameter is passed.
+  #   raw         - hw/bochs/spi_probe.asm performs the reference ICH7 register
+  #                 dance against the shipped SeaBIOS romimage; the dump must
+  #                 equal it.
+  #   reader      - hw/bios/vtx_rom_read.c, compiled unchanged, runs its real
+  #                 1/2/4/8 MiB ladder inside the guest.  Rung 0 always aliases
+  #                 the CPU ROM, so the arm boots SeaBIOS as the CPU ROM and
+  #                 gives the controller a separate synthetic 1 MiB AMI-marked
+  #                 flash (BX_ICH7_SPI_FLASH): rung 0 refuses, rung 1 reads the
+  #                 part, and the dump must equal that flash.
+  #   reader-amd  - the same unmodified ladder against the AMD model
+  #                 (BX_AMD_SPI_FLASH); it must report rung 2 and the dump must
+  #                 equal the flash.
+  #   reader-nv   - the same unmodified ladder against the MCP model
+  #                 (BX_MCP_SPI_FLASH); it must report rung 3 and the dump must
+  #                 equal the flash.
   #
-  # Byte equality is the proof in both arms.  The raw payload also attempts a
-  # PAGE PROGRAM cycle and an out-of-range read (both must end in FCERR), so
-  # the read-only guarantee is measured, not just claimed.  The device is
-  # opt-in (BX_ICH7_SPI=1): an always-present extra PCI function perturbed the
-  # timing-sensitive GPT/ESP USB-rescan arm (rig run 48162532358); every other
-  # arm runs the machine it ran before.
+  # Each reader arm also issues one program opcode before the ladder and
+  # asserts the model refused it (ICH7 FCERR, AMD pointer mismatch, MCP
+  # all-ones data), so the read-only guarantee is measured, not just claimed.
+  # The devices are opt-in (BX_ICH7_SPI / BX_AMD_SPI / BX_MCP_SPI): an
+  # always-present extra PCI function perturbed the timing-sensitive GPT/ESP
+  # USB-rescan arm (rig run 48162532358); every other arm runs the machine it
+  # ran before.
   # ---------------------------------------------------------------------------
   boot-spi:
-    name: ICH7 SPI flash readback - controller + reader, dumps == images (Linux)
+    name: SPI flash readback - ICH7 + AMD SB + nVidia MCP, dumps == images (Linux)
     needs: [bochs]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -361,14 +371,20 @@ jobs:
           set -euo pipefail
           for s in "ICH7 SPI: flash backing store" \
                    "ICH7 SPI: RCBA = 0x%08x" \
+                   "AMD SB SPI: flash backing store" \
+                   "AMD SB SPI: BAR = 0x%08x" \
+                   "MCP SPI: flash backing store" \
+                   "MCP SPI: SMBus BAR = 0x%08x" \
                    "REJECTED - this model is read-only" \
-                   "BX_ICH7_SPI_FLASH"; do
+                   "BX_ICH7_SPI_FLASH" \
+                   "BX_AMD_SPI_FLASH" \
+                   "BX_MCP_SPI_FLASH"; do
             if ! grep -a -qF -- "$s" rig/bochs/bochs; then
               echo "::error title=SPI CONTROLLER MISSING::this Bochs binary does not contain '$s'"
               exit 1
             fi
           done
-          echo "the patched Bochs contains the ICH7 SPI model, its refusal and the flash override"
+          echo "the patched Bochs contains all three SPI models, their refusal and the flash overrides"
 
       - name: Arm 1 - reference register dance, dump must equal the romimage
         run: |
@@ -390,6 +406,26 @@ jobs:
             --cc clang --ld ld --objcopy objcopy \
             --out-dir rig/spi/reader --seconds 180
 
+      - name: Arm 3 - the unmodified ladder through the AMD SB700 model
+        run: |
+          set -euo pipefail
+          python3 hw/bochs/spi_probe.py --mode reader-amd \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --cc clang --ld ld --objcopy objcopy \
+            --out-dir rig/spi/amd --seconds 180
+
+      - name: Arm 4 - the unmodified ladder through the nVidia MCP61 model
+        run: |
+          set -euo pipefail
+          python3 hw/bochs/spi_probe.py --mode reader-nv \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --cc clang --ld ld --objcopy objcopy \
+            --out-dir rig/spi/nv --seconds 180
+
       - name: Publish the hashes and the read-only evidence
         if: always()
         shell: bash
@@ -397,7 +433,9 @@ jobs:
           python3 - <<'PY'
           import json, os
           for path, tag in (("rig/spi/raw/RESULT_spi.json", "SPI RAW"),
-                            ("rig/spi/reader/RESULT_vtx_reader.json", "SPI READER")):
+                            ("rig/spi/reader/RESULT_vtx_reader.json", "SPI READER ICH7"),
+                            ("rig/spi/amd/RESULT_vtx_reader.json", "SPI READER AMD"),
+                            ("rig/spi/nv/RESULT_vtx_reader.json", "SPI READER NV")):
               if not os.path.isfile(path):
                   print("::error title=%s::missing %s" % (tag, path))
                   continue
@@ -407,18 +445,20 @@ jobs:
                   print("::notice title=SPI RAW HASHES::rom=%s dump=%s size=%s verdict=%s" % (
                       r["rom"]["sha256"], r["dump"]["sha256"], r["dump"]["size"], r["verdict"]))
               else:
-                  print("::notice title=SPI READER HASHES::flash=%s dump=%s size=%s rung=%s verdict=%s" % (
-                      r["flash"]["sha256"], r["dump"]["sha256"], r["dump"]["size"],
-                      r["vtx_read_rom"].get("rung"), r["verdict"]))
+                  print("::notice title=%s HASHES::backend=%s flash=%s dump=%s size=%s rung=%s verdict=%s" % (
+                      tag, r.get("backend"), r["flash"]["sha256"], r["dump"]["sha256"],
+                      r["dump"]["size"], r["vtx_read_rom"].get("rung"), r["verdict"]))
           PY
-          for f in rig/spi/raw/com1.out rig/spi/reader/vtx_com1.out; do
+          for f in rig/spi/raw/com1.out rig/spi/reader/vtx_com1.out \
+                   rig/spi/amd/vtx_com1.out rig/spi/nv/vtx_com1.out; do
             if [ -f "$f" ]; then
-              echo "::notice title=SPI SERIAL $(basename "$f")::$(tr '\r\n' '  ' < "$f" | cut -c1-1600)"
+              echo "::notice title=SPI SERIAL $(basename $(dirname "$f"))::$(tr '\r\n' '  ' < "$f" | cut -c1-1600)"
             fi
           done
-          for f in rig/spi/raw/bochs.log rig/spi/reader/vtx_bochs.log; do
+          for f in rig/spi/raw/bochs.log rig/spi/reader/vtx_bochs.log \
+                   rig/spi/amd/vtx_bochs.log rig/spi/nv/vtx_bochs.log; do
             if [ -f "$f" ]; then
-              echo "::notice title=SPI CONTROLLER $(basename "$f")::$(grep -a 'ICH7 SPI:' "$f" | tail -6 | tr '\n' ' ' | cut -c1-1600)"
+              echo "::notice title=SPI CONTROLLER $(basename $(dirname "$f"))::$(grep -a -E 'ICH7 SPI:|AMD SB SPI:|MCP SPI:' "$f" | tail -6 | tr '\n' ' ' | cut -c1-1600)"
             fi
           done
 
@@ -2121,7 +2161,7 @@ jobs:
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --stick rig/bootusb/Sse42Hv_BootUSB_gatefail.img \
             --pci "pci: enabled=1, chipset=i440fx" \
-            --ips 1000000000 --seconds 240 --boot-deadline 9999 --out-dir rig --tag gate-enter \
+            --ips 1000000000 --seconds 240 --boot-deadline 10999 --out-dir rig --tag gate-enter \
             --keys '\n' --keys-after 'GATE: the timer will not boot a guest natively' \
             --keys-delay 1.5 --keys-interval 0.7 \
             --stop-marker 'GATE: refused entry 1' \
@@ -2142,7 +2182,7 @@ jobs:
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --stick rig/bootusb/Sse42Hv_BootUSB_gatefail.img \
             --pci "pci: enabled=1, chipset=i440fx" \
-            --ips 1000000000 --seconds 300 --boot-deadline 9999 --out-dir rig --tag gate-override \
+            --ips 1000000000 --seconds 300 --boot-deadline 10999 --out-dir rig --tag gate-override \
             --keys 'oy' --keys-after 'GATE: the timer will not boot a guest natively' \
             --keys-delay 1.5 --keys-interval 0.7 \
             --stop-marker 'SSE42HV-PROBE-PAYLOAD: started' \

@@ -12,9 +12,15 @@ Two things live here:
 * `vtx_rom_analyse.c/.h`, `vtx_rom_read.c/.h`, `vtx_types.h` — the VT-x
   auto-enable milestone 1: a host-testable ROM analyser that derives the CMOS
   byte/bit and the checksum that covers it from the image itself, and a
-  read-only flash reader.  See
-  [`docs/VTX_ROM_ANALYSER.md`](../../docs/VTX_ROM_ANALYSER.md).  No CMOS or flash
-  write exists in this milestone.
+  read-only flash reader.  The reader's ladder is rung 0 (4 GiB alias), rung 1
+  (Intel ICH7 SPI), rung 2 (AMD SB600/SB700/710/750/SB800/810/850) and rung 3
+  (nVidia MCP55/61/65/67/68/MCP78/MCP79/MCP89), selected by PCI ID.  See
+  [`docs/VTX_ROM_ANALYSER.md`](../../docs/VTX_ROM_ANALYSER.md) for the reader
+  and analyser as a whole, and
+  [`docs/SPI_ROM_BACKENDS.md`](../../docs/SPI_ROM_BACKENDS.md) for the three
+  register sequences, their flashrom/coreboot citations, the safety
+  constraints and what Bochs cannot test.  No CMOS or flash write exists in
+  this milestone.
 
 No ROM is committed here.  The file stores only SHA-256 hashes, offsets and
 derived fields.  The ROMs are third-party firmware; reproduce them from the

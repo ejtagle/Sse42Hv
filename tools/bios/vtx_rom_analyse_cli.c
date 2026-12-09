@@ -118,6 +118,28 @@ PrintAnalysis (
   printf ("cross_check_token=0x%04X\n", (unsigned)Result->CrossCheckToken);
   printf ("cross_check_site=%u\n", (unsigned)Result->CrossCheckSite);
 
+  //
+  // The AMD SVM target: VM_CR (MSR 0xC0010114), its setup gate, and the
+  // predicted value.  NO_GATE is a positive answer, not a refusal.
+  //
+  printf ("svm_writer_count=%u\n", (unsigned)Result->SvmWriterCount);
+  for (Index = 0; Index < Result->SvmWriterCount && Index < VTX_MAX_WRITERS; Index++) {
+    printf ("svm_writer_%u_site=%u\n", Index, (unsigned)Result->SvmWriterSites[Index]);
+    printf ("svm_writer_%u_wrmsr=%u\n", Index, (unsigned)Result->SvmWrmsrSites[Index]);
+  }
+  printf ("svm_read_sites=%u\n", (unsigned)Result->SvmReadSites);
+  printf ("svm_cr_value_expected=0x%X\n", (unsigned)Result->SvmCrValueExpected);
+  printf ("svm_cr_value_other=0x%X\n", (unsigned)Result->SvmCrValueOther);
+  printf ("svm_cr_value_has_other=%d\n", (int)Result->SvmCrValueHasOther);
+  printf ("svm_cpuid_check=%d\n", (int)Result->SvmCpuidCheck);
+  printf ("svm_cpuid_site=%u\n", (unsigned)Result->SvmCpuidSite);
+  printf ("svm_cpuid_other_check=%d\n", (int)Result->SvmCpuidOtherCheck);
+  printf ("svm_cpuid_other_site=%u\n", (unsigned)Result->SvmCpuidOtherSite);
+  printf ("svm_gate_source=%s\n", VtxAmdGateName (Result->SvmGateSource));
+  printf ("svm_gate_site=%u\n", (unsigned)Result->SvmGateSite);
+  printf ("svm_gate_value=%u\n", (unsigned)Result->SvmGateValue);
+  printf ("svm_no_gate=%d\n", (int)Result->SvmNoGate);
+
   printf ("checksum_kind=%s\n", VtxChecksumName (Result->ChecksumKind));
   printf ("checksum_count=%u\n", (unsigned)Result->ChecksumCount);
   for (Index = 0; Index < Result->ChecksumCount && Index < VTX_MAX_CHECKSUMS; Index++) {
@@ -383,6 +405,12 @@ CommandBitmap (
   printf ("target_index=%u\n", (unsigned)Result.CmosIndex);
   printf ("target_bit=%u\n", (unsigned)Result.CmosBit);
   printf ("target_mask=0x%04X\n", (unsigned)Result.CmosMask);
+  printf ("target=%d\n", (int)Result.Target);
+  printf ("svm_gate_source=%s\n", VtxAmdGateName (Result.SvmGateSource));
+  printf ("svm_gate_site=%u\n", (unsigned)Result.SvmGateSite);
+  printf ("svm_gate_value=%u\n", (unsigned)Result.SvmGateValue);
+  printf ("svm_cr_value_expected=0x%X\n", (unsigned)Result.SvmCrValueExpected);
+  printf ("svm_no_gate=%d\n", (int)Result.SvmNoGate);
   printf ("presence=%s\n", VtxPresenceName (Result.Presence));
   printf ("claim_count=%u\n", (unsigned)Result.MapClaimCount);
   for (Index = 0; Index < Result.MapClaimCount; Index++) {

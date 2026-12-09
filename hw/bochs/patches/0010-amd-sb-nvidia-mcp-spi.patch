@@ -1,0 +1,774 @@
+diff --git a/bochs/iodev/pci2isa.cc b/bochs/iodev/pci2isa.cc
+index 9ece6f5..ea2b69a 100644
+--- a/bochs/iodev/pci2isa.cc
++++ b/bochs/iodev/pci2isa.cc
+@@ -42,6 +42,10 @@
+ 
+ bx_piix3_c *thePci2IsaBridge = NULL;
+ bx_ich7_spi_c *theIch7Spi = NULL;
++bx_amd_sb_spi_c *theAmdSbSpi = NULL;
++bx_amd_smbus_c *theAmdSmbus = NULL;
++bx_mcp_isa_c *theMcpIsa = NULL;
++bx_mcp_smbus_c *theMcpSmbus = NULL;
+ 
+ PLUGIN_ENTRY_FOR_MODULE(pci2isa)
+ {
+@@ -52,6 +56,14 @@ PLUGIN_ENTRY_FOR_MODULE(pci2isa)
+   } else if (mode == PLUGIN_FINI) {
+     delete theIch7Spi;
+     theIch7Spi = NULL;
++    delete theAmdSbSpi;
++    theAmdSbSpi = NULL;
++    delete theAmdSmbus;
++    theAmdSmbus = NULL;
++    delete theMcpIsa;
++    theMcpIsa = NULL;
++    delete theMcpSmbus;
++    theMcpSmbus = NULL;
+     delete thePci2IsaBridge;
+   } else if (mode == PLUGIN_PROBE) {
+     return (int)PLUGTYPE_CORE;
+@@ -139,6 +151,26 @@ void bx_piix3_c::init(void)
+     theIch7Spi = new bx_ich7_spi_c();
+     theIch7Spi->init();
+   }
++
++  // AMD SB and nVidia MCP models are separate opt-ins for the same reason.
++  // Each device adds PCI functions and its own memory decode; a run that does
++  // not name it must see exactly the machine it saw before.
++  const char *amd_spi_env = getenv("BX_AMD_SPI");
++  if ((BX_P2I_THIS s.chipset == BX_PCI_CHIPSET_I440FX) && (theAmdSbSpi == NULL) &&
++      (amd_spi_env != NULL) && (amd_spi_env[0] == '1')) {
++    theAmdSmbus = new bx_amd_smbus_c();
++    theAmdSmbus->init();
++    theAmdSbSpi = new bx_amd_sb_spi_c();
++    theAmdSbSpi->init();
++  }
++  const char *mcp_spi_env = getenv("BX_MCP_SPI");
++  if ((BX_P2I_THIS s.chipset == BX_PCI_CHIPSET_I440FX) && (theMcpIsa == NULL) &&
++      (mcp_spi_env != NULL) && (mcp_spi_env[0] == '1')) {
++    theMcpIsa = new bx_mcp_isa_c();
++    theMcpIsa->init();
++    theMcpSmbus = new bx_mcp_smbus_c();
++    theMcpSmbus->init();
++  }
+ }
+ 
+ void bx_piix3_c::reset(unsigned type)
+@@ -196,6 +228,12 @@ void bx_piix3_c::reset(unsigned type)
+   if (theIch7Spi != NULL) {
+     theIch7Spi->reset(type);
+   }
++  if (theAmdSbSpi != NULL) {
++    theAmdSbSpi->reset(type);
++  }
++  if (theMcpSmbus != NULL) {
++    theMcpSmbus->reset(type);
++  }
+ }
+ 
+ void bx_piix3_c::register_state(void)
+@@ -1076,4 +1114,581 @@ void bx_ich7_spi_c::pci_write_handler(Bit8u address, Bit32u value, unsigned io_l
+     }
+   }
+ }
++// ===========================================================================
++// AMD SB600/SB700-style LPC bridge + legacy SPI flash controller
++// ===========================================================================
++//
++// Why this exists
++// ---------------
++// The firmware's rung 2 speaks the controller flashrom/sb600spi.c drives: PCI
++// 0:14.3, BAR in config dword 0xA0 (bits 31:5, low bits are flags), opcode at
++// BAR+0x00, Tx/Rx counts at BAR+0x01, Execute/FifoPtrClr at BAR+0x02, the
++// 8-byte FIFO at BAR+0x0C and the FIFO pointer at BAR+0x0D.  The 1002:4385
++// SMBus companion at 0:14.0 supplies the GPIO strap bytes the reader checks
++// (0xAB, 0x83, 0xA7) and the revision byte the reader decodes (0x08).
++//
++// READ-ONLY BY DESIGN - DO NOT ADD WRITE SUPPORT
++// ----------------------------------------------
++// Only opcode 0x03 (READ) is executed.  Page program (0x02), write enable
++// (0x06), write disable (0x04), write status (0x01), sector/block erase (0x20,
++// 0x52, 0xD8) and chip erase (0xC7) are REFUSED: the cycle ends with the FIFO
++// pointer deliberately left inconsistent with the count the reader wrote, so
++// the reader's own pointer check reports a controller error, and the backing
++// store is never touched.  Wiring those opcodes to the buffer would make the
++// harness flash destroyable and would stop this rig proving the reader only
++// reads.  A future writable-flash test must be a different device with its own
++// switch, not a "completion" of this one.
++//
++// Backing store
++// -------------
++// BX_AMD_SPI_FLASH, or the system BIOS image ('romimage') when the variable is
++// absent.  The file is read-only; this model has no path that writes it.
++// ===========================================================================
++#define BX_AMD_SB_PCI_DEVFN    BX_PCI_DEVICE(0x14, 3)
++#define BX_AMD_SMBUS_PCI_DEVFN BX_PCI_DEVICE(0x14, 0)
++#define BX_AMD_SB_BAR_DEFAULT  0xfec10000
++#define BX_AMD_SB_BAR_SIZE     0x100
++#define BX_AMD_SB_OPCODE_READ  0x03
++
++#define BX_MCP_ISA_PCI_DEVFN   BX_PCI_DEVICE(0x0a, 0)
++#define BX_MCP_SMBUS_PCI_DEVFN BX_PCI_DEVICE(0x0a, 1)
++#define BX_MCP_BAR_DEFAULT     0xfebf0000
++#define BX_MCP_BAR_SIZE        0x10000
++#define BX_MCP_GPIO_OFFSET     0x530
++#define BX_MCP_GPIO_REQUEST    0x01
++#define BX_MCP_GPIO_CS         0x02
++#define BX_MCP_GPIO_SCK        0x04
++#define BX_MCP_GPIO_MOSI       0x08
++#define BX_MCP_GPIO_MISO       0x10
++#define BX_MCP_GPIO_GRANT      0x0100
++#define BX_MCP_OPCODE_READ     0x03
++
++static bool bx_harness_spi_load_flash(const char *env_name, const char *tag,
++                                      Bit8u **rom, Bit32u *rom_size,
++                                      bool *owned)
++{
++  const char *path = getenv(env_name);
++
++  *rom = NULL;
++  *rom_size = 0;
++  *owned = false;
++
++  if ((path != NULL) && (path[0] != '\0')) {
++    FILE *fp = fopen(path, "rb");
++    if (fp == NULL) {
++      BX_ERROR(("%s: cannot open %s='%s'; every read is refused",
++                tag, env_name, path));
++      return false;
++    }
++    long len = -1;
++    if ((fseek(fp, 0, SEEK_END) == 0) && ((len = ftell(fp)) > 0) &&
++        (fseek(fp, 0, SEEK_SET) == 0)) {
++      Bit8u *buf = (Bit8u *)malloc((size_t)len);
++      if ((buf != NULL) && (fread(buf, 1, (size_t)len, fp) == (size_t)len)) {
++        *rom = buf;
++        *rom_size = (Bit32u)len;
++        *owned = true;
++        fclose(fp);
++        BX_INFO(("%s: flash backing store is the %u-byte %s file (read-only)",
++                 tag, (unsigned)*rom_size, env_name));
++        return true;
++      }
++      free(buf);
++    }
++    fclose(fp);
++    BX_ERROR(("%s: could not read %s='%s'; every read is refused",
++              tag, env_name, path));
++    return false;
++  }
++
++  *rom = BX_MEM_THIS get_bios_rom_image(rom_size);
++  if (*rom != NULL) {
++    BX_INFO(("%s: flash backing store is the %u-byte system BIOS image (read-only)",
++             tag, (unsigned)*rom_size));
++    return true;
++  }
++  BX_ERROR(("%s: no flash image (neither 'romimage' nor %s); every read is refused",
++            tag, env_name));
++  return false;
++}
++
++bx_amd_sb_spi_c::bx_amd_sb_spi_c()
++{
++  put("amd_sb_spi", "AMDSB");
++  memset(&s, 0, sizeof(s));
++}
++
++bx_amd_sb_spi_c::~bx_amd_sb_spi_c()
++{
++  if (s.rom_owned && (s.rom != NULL)) {
++    free(s.rom);
++    s.rom = NULL;
++    s.rom_owned = false;
++  }
++}
++
++void bx_amd_sb_spi_c::init(void)
++{
++  if (SIM->get_param_enum(BXPN_PCI_CHIPSET)->get() != BX_PCI_CHIPSET_I440FX) {
++    BX_INFO(("AMD SB SPI: not instantiated on this chipset (440FX only)"));
++    return;
++  }
++
++  s.devfunc = BX_AMD_SB_PCI_DEVFN;
++  init_pci_conf(0x1002, 0x439d, 0x40, 0x060100, 0x00, 0);
++  pci_conf[0x04] = 0x02;  // memory decode
++
++  // SPI Base_Addr (config 0xA0): bits 31:5 are the address, bit 1 is
++  // SpiRomEnable.  The reader masks 0xFFFFFFE0 and requires bit 1.
++  {
++    Bit32u bar_cfg = BX_AMD_SB_BAR_DEFAULT | 0x02;
++    pci_conf[0xa0] = bar_cfg & 0xff;
++    pci_conf[0xa1] = (bar_cfg >> 8) & 0xff;
++    pci_conf[0xa2] = (bar_cfg >> 16) & 0xff;
++    pci_conf[0xa3] = (bar_cfg >> 24) & 0xff;
++    s.bar = bar_cfg & 0xffffffe0;
++  }
++
++  s.rom_ok = bx_harness_spi_load_flash("BX_AMD_SPI_FLASH", "AMD SB SPI",
++                                       &s.rom, &s.rom_size, &s.rom_owned);
++  reset(0);
++
++  if (!DEV_register_pci_handlers(this, &s.devfunc, BX_PLUGIN_PCI2ISA,
++                                 "AMD SB600/SB700 LPC bridge (harness SPI model)")) {
++    BX_ERROR(("AMD SB SPI: PCI device 0:14.3 could not be registered"));
++    return;
++  }
++  if (!DEV_register_memory_handlers(this, mem_read, mem_write, s.bar,
++                                    s.bar + BX_AMD_SB_BAR_SIZE - 1)) {
++    BX_ERROR(("AMD SB SPI: could not decode BAR 0x%08x", (unsigned)s.bar));
++    return;
++  }
++  s.handlers_registered = true;
++  BX_INFO(("AMD SB SPI: BAR = 0x%08x, FIFO at +0x0c, config 0xa0=0x%08x",
++           (unsigned)s.bar, (unsigned)BX_AMD_SB_BAR_DEFAULT | 0x02));
++}
++
++void bx_amd_sb_spi_c::reset(unsigned type)
++{
++  UNUSED(type);
++  s.opcode = 0;
++  s.rwcount = 0;
++  s.ptr = 0;
++  memset(s.fifo, 0, sizeof(s.fifo));
++  s.refused = false;
++}
++
++Bit8u bx_amd_sb_spi_c::read_reg_byte(Bit32u offset)
++{
++  switch (offset) {
++    case 0x00:
++      return s.opcode;
++    case 0x01:
++      return s.rwcount;
++    case 0x02:
++      // bits 6:7 are SpiAccessMacRomEn / SpiHostAccessRomEn: the reader
++      // requires both set; ExecuteOpCode (bit 0) is synchronous, so it reads 0.
++      return 0xc0;
++    case 0x03:
++      return 0;
++    case 0x0c: {
++      Bit8u value = s.fifo[s.ptr & 0x07];
++      s.ptr = (s.ptr + 1) & 0x07;
++      return value;
++    }
++    case 0x0d:
++      return (Bit8u)((s.ptr & 0x07) | 0x30);  // NormSpeed = 16.5 MHz
++    default:
++      return 0;
++  }
++}
++
++void bx_amd_sb_spi_c::write_reg_byte(Bit32u offset, Bit8u value)
++{
++  switch (offset) {
++    case 0x00:
++      s.opcode = value;
++      break;
++    case 0x01:
++      s.rwcount = value;
++      break;
++    case 0x02:
++      if ((value & 0x10) != 0) {
++        s.ptr = 0;
++      }
++      if ((value & 0x20) != 0) {
++        s.ptr = (s.ptr + 1) & 0x07;
++      }
++      // ExecuteOpCode (bit 0) is handled after the whole access has landed,
++      // so a multi-byte write that covers the address bytes starts the cycle
++      // only once they are all in the FIFO.
++      break;
++    case 0x0c:
++      s.fifo[s.ptr & 0x07] = value;
++      s.ptr = (s.ptr + 1) & 0x07;
++      break;
++    default:
++      // RestrictedCmd, CmdValue, FakeID and the other configuration registers
++      // are stored by nothing: this model has no bridge/MAC side, and a
++      // reader must not need them.
++      break;
++  }
++}
++
++void bx_amd_sb_spi_c::finish_cycle(void)
++{
++  Bit32u len = (s.rwcount >> 4) & 0x0f;
++  Bit32u tx = s.rwcount & 0x0f;
++  Bit32u expected = (3 + len) & 0x07;
++  Bit32u addr;
++  Bit32u i;
++
++  if (s.opcode != BX_AMD_SB_OPCODE_READ) {
++    BX_ERROR(("AMD SB SPI: opcode 0x%02x REJECTED - this model is read-only and "
++              "never programs or erases the flash", (unsigned)s.opcode));
++    s.ptr = (expected + 1) & 0x07;
++    s.refused = true;
++    return;
++  }
++  if ((tx != 3) || (len == 0) || (len > 8)) {
++    BX_ERROR(("AMD SB SPI: invalid READ tx=%u rx=%u REJECTED",
++              (unsigned)tx, (unsigned)len));
++    s.ptr = (expected + 1) & 0x07;
++    s.refused = true;
++    return;
++  }
++
++  addr = ((Bit32u)s.fifo[0] << 16) | ((Bit32u)s.fifo[1] << 8) | (Bit32u)s.fifo[2];
++  if (!s.rom_ok || (((Bit64u)addr + len) > (Bit64u)s.rom_size)) {
++    BX_ERROR(("AMD SB SPI: READ 0x%06x+%u is outside the %u-byte flash; refused",
++              (unsigned)addr, (unsigned)len, (unsigned)s.rom_size));
++    s.ptr = (expected + 1) & 0x07;
++    s.refused = true;
++    return;
++  }
++
++  for (i = 0; i < len; i++) {
++    s.fifo[(3 + i) & 0x07] = s.rom[addr + i];
++  }
++  s.ptr = expected;
++  s.refused = false;
++  BX_DEBUG(("AMD SB SPI: READ 0x%06x, %u bytes", (unsigned)addr, (unsigned)len));
++}
++
++bool bx_amd_sb_spi_c::mem_read(bx_phy_address addr, unsigned len, void *data,
++                               void *param)
++{
++  bx_amd_sb_spi_c *dev = (bx_amd_sb_spi_c *)param;
++  Bit8u *buf = (Bit8u *)data;
++  Bit32u off;
++
++  if ((addr < dev->s.bar) ||
++      ((Bit32u)(addr - dev->s.bar) >= BX_AMD_SB_BAR_SIZE)) {
++    return false;
++  }
++  off = (Bit32u)(addr - dev->s.bar);
++  for (unsigned i = 0; i < len; i++) {
++    buf[i] = dev->read_reg_byte(off + i);
++  }
++  return true;
++}
++
++bool bx_amd_sb_spi_c::mem_write(bx_phy_address addr, unsigned len, void *data,
++                                void *param)
++{
++  bx_amd_sb_spi_c *dev = (bx_amd_sb_spi_c *)param;
++  const Bit8u *buf = (const Bit8u *)data;
++  Bit32u off;
++  bool execute = false;
++
++  if ((addr < dev->s.bar) ||
++      ((Bit32u)(addr - dev->s.bar) >= BX_AMD_SB_BAR_SIZE)) {
++    return false;
++  }
++  off = (Bit32u)(addr - dev->s.bar);
++  for (unsigned i = 0; i < len; i++) {
++    dev->write_reg_byte(off + i, buf[i]);
++    if (((off + i) == 0x02) && ((buf[i] & 0x01) != 0)) {
++      execute = true;
++    }
++  }
++  if (execute) {
++    dev->finish_cycle();
++  }
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// The 1002:4385 SMBus companion at 0:14.0: config straps and revision only.
++// ---------------------------------------------------------------------------
++bx_amd_smbus_c::bx_amd_smbus_c()
++{
++  put("amd_smbus", "AMDSM");
++  s.devfunc = 0;
++}
++
++bx_amd_smbus_c::~bx_amd_smbus_c()
++{
++}
++
++void bx_amd_smbus_c::init(void)
++{
++  if (SIM->get_param_enum(BXPN_PCI_CHIPSET)->get() != BX_PCI_CHIPSET_I440FX) {
++    return;
++  }
++  s.devfunc = BX_AMD_SMBUS_PCI_DEVFN;
++  init_pci_conf(0x1002, 0x4385, 0x40, 0x0c0500, 0x00, 0);
++  pci_conf[0x04] = 0x00;
++  // flashrom treats a set bit as "this pin is GPIO, so the SPI ROM is not
++  // reachable"; the model straps all three to SPI (zero).
++  pci_conf[0xab] = 0x00;  // GPIO11/SPI_DO, GPIO12/SPI_DI
++  pci_conf[0x83] = 0x00;  // GPIO32/SPI_CS (bit 7)
++  pci_conf[0xa7] = 0x00;  // GPIO47/SPI_CLK (bit 6)
++  if (!DEV_register_pci_handlers(this, &s.devfunc, BX_PLUGIN_PCI2ISA,
++                                 "AMD SB SMBus companion (harness straps)")) {
++    BX_ERROR(("AMD SB SPI: SMBus companion 0:14.0 could not be registered"));
++    return;
++  }
++  BX_INFO(("AMD SB SPI: SMBus 1002:4385 at 0:14.0, revision 0x40, SPI straps clear"));
++}
++
++// ===========================================================================
++// nVidia MCP6x-style ISA bridge + SMBus/GPIO SPI bit-bang
++// ===========================================================================
++//
++// Why this exists
++// ---------------
++// flashrom/mcp6x_spi.c drives the MCP SPI bus through five GPIO bits in the
++// SMBus device's 64 KiB MMIO BAR: REQUEST (bit 0), CS# (bit 1), SCK (bit 2),
++// MOSI (bit 3), MISO (bit 4), with GRANT in bit 8 of the same 16-bit value at
++// +0x530.  The ISA bridge decides whether the flash is on SPI: config 0x8A
++// bits 6:5 = 0b10.  flashrom finds the SMBus device by PCI class 0x0c05, not
++// by a fixed device number; the model puts the ISA bridge at 0:0a.0 and the
++// SMBus function at 0:0a.1, so the reader's bus-0 scan finds both.
++//
++// READ-ONLY BY DESIGN - DO NOT ADD WRITE SUPPORT
++// ----------------------------------------------
++// Only the first byte 0x03 (READ) is shifted out.  Any other opcode is
++// REFUSED: the model logs the rejection and drives MISO high for every data
++// bit, so the read cannot produce a plausible image, and the backing store is
++// never touched.  This interface has no status register to raise an error in;
++// that is a property of the hardware, not a shortcut in the model.  A future
++// writable-flash test must be a different device with its own switch.
++// ===========================================================================
++bx_mcp_isa_c::bx_mcp_isa_c()
++{
++  put("mcp_isa", "MCPIS");
++  s.devfunc = 0;
++}
++
++bx_mcp_isa_c::~bx_mcp_isa_c()
++{
++}
++
++void bx_mcp_isa_c::init(void)
++{
++  if (SIM->get_param_enum(BXPN_PCI_CHIPSET)->get() != BX_PCI_CHIPSET_I440FX) {
++    return;
++  }
++  s.devfunc = BX_MCP_ISA_PCI_DEVFN;
++  init_pci_conf(0x10de, 0x03e0, 0x01, 0x060100, 0x00, 0);
++  pci_conf[0x04] = 0x00;
++  pci_conf[0x8a] = 0x40;  // bits 6:5 = 0b10: the flash is on SPI
++  if (!DEV_register_pci_handlers(this, &s.devfunc, BX_PLUGIN_PCI2ISA,
++                                 "nVidia MCP61 ISA bridge (harness SPI strap)")) {
++    BX_ERROR(("MCP SPI: ISA bridge 0:0a.0 could not be registered"));
++    return;
++  }
++  BX_INFO(("MCP SPI: ISA bridge 10de:03e0 at 0:0a.0, config 0x8a=0x40 (SPI boot)"));
++}
++
++bx_mcp_smbus_c::bx_mcp_smbus_c()
++{
++  put("mcp_smbus", "MCPGP");
++  memset(&s, 0, sizeof(s));
++}
++
++bx_mcp_smbus_c::~bx_mcp_smbus_c()
++{
++  if (s.rom_owned && (s.rom != NULL)) {
++    free(s.rom);
++    s.rom = NULL;
++    s.rom_owned = false;
++  }
++}
++
++void bx_mcp_smbus_c::init(void)
++{
++  if (SIM->get_param_enum(BXPN_PCI_CHIPSET)->get() != BX_PCI_CHIPSET_I440FX) {
++    return;
++  }
++  s.devfunc = BX_MCP_SMBUS_PCI_DEVFN;
++  init_pci_conf(0x10de, 0x03eb, 0x10, 0x0c0500, 0x00, 0);
++  pci_conf[0x04] = 0x02;  // memory decode
++
++  {
++    Bit32u bar_cfg = BX_MCP_BAR_DEFAULT | 0x04;  // low bits are BAR flags
++    pci_conf[0x74] = bar_cfg & 0xff;
++    pci_conf[0x75] = (bar_cfg >> 8) & 0xff;
++    pci_conf[0x76] = (bar_cfg >> 16) & 0xff;
++    pci_conf[0x77] = (bar_cfg >> 24) & 0xff;
++    s.bar = bar_cfg & 0xffff0000;
++  }
++
++  s.rom_ok = bx_harness_spi_load_flash("BX_MCP_SPI_FLASH", "MCP SPI",
++                                       &s.rom, &s.rom_size, &s.rom_owned);
++  reset(0);
++
++  if (!DEV_register_pci_handlers(this, &s.devfunc, BX_PLUGIN_PCI2ISA,
++                                 "nVidia MCP61 SMBus/GPIO (harness SPI model)")) {
++    BX_ERROR(("MCP SPI: SMBus 0:0a.1 could not be registered"));
++    return;
++  }
++  if (!DEV_register_memory_handlers(this, mem_read, mem_write, s.bar,
++                                    s.bar + BX_MCP_BAR_SIZE - 1)) {
++    BX_ERROR(("MCP SPI: could not decode BAR 0x%08x", (unsigned)s.bar));
++    return;
++  }
++  s.handlers_registered = true;
++  BX_INFO(("MCP SPI: SMBus BAR = 0x%08x, GPIO at +0x530 (read-only)",
++           (unsigned)s.bar));
++}
++
++void bx_mcp_smbus_c::reset(unsigned type)
++{
++  UNUSED(type);
++  s.gpio = BX_MCP_GPIO_CS;  // CS# deasserted, SCK/MOSI/REQUEST low
++  s.grant = false;
++  s.cs = false;
++  s.bit_index = 0;
++  s.cmd_shift = 0;
++  s.cmd_index = 0;
++  s.addr = 0;
++  s.opcode_ok = false;
++}
++
++Bit8u bx_mcp_smbus_c::read_byte(Bit32u offset)
++{
++  if (offset == BX_MCP_GPIO_OFFSET) {
++    Bit8u miso = 0;
++    if (s.cs && ((s.gpio & BX_MCP_GPIO_SCK) != 0) && (s.bit_index >= 33)) {
++      if (!s.opcode_ok) {
++        // A refused opcode must not look like a successful read.  This bus has
++        // no error status, so every data bit is driven high.
++        miso = 1;
++      } else {
++        Bit32u data_bit = s.bit_index - 33;
++        Bit32u byte_index = data_bit / 8;
++        Bit32u bit = 7 - (data_bit % 8);
++        Bit32u addr = s.addr + byte_index;
++        if (s.rom_ok && (addr < s.rom_size)) {
++          miso = (Bit8u)((s.rom[addr] >> bit) & 1);
++        } else {
++          miso = 1;
++        }
++      }
++    }
++    return (Bit8u)((s.gpio & 0xef) | (Bit8u)(miso << 4));
++  }
++  if (offset == (BX_MCP_GPIO_OFFSET + 1)) {
++    return s.grant ? 1 : 0;
++  }
++  return 0;
++}
++
++void bx_mcp_smbus_c::write_byte(Bit32u offset, Bit8u value)
++{
++  Bit8u previous;
++  bool new_cs;
++  bool new_sck;
++
++  if (offset != BX_MCP_GPIO_OFFSET) {
++    return;
++  }
++  previous = s.gpio;
++  new_cs = (value & BX_MCP_GPIO_CS) != 0;
++  new_sck = (value & BX_MCP_GPIO_SCK) != 0;
++
++  if ((value & BX_MCP_GPIO_REQUEST) != 0) {
++    s.grant = true;
++  } else {
++    s.grant = false;
++  }
++
++  if (!new_cs && ((previous & BX_MCP_GPIO_CS) != 0)) {
++    // falling CS#: a transaction begins
++    s.cs = true;
++    s.bit_index = 0;
++    s.cmd_shift = 0;
++    s.cmd_index = 0;
++    s.addr = 0;
++    s.opcode_ok = false;
++  } else if (new_cs && ((previous & BX_MCP_GPIO_CS) == 0)) {
++    s.cs = false;
++  }
++
++  if (new_sck && ((previous & BX_MCP_GPIO_SCK) == 0) && s.cs) {
++    if (s.bit_index < 32) {
++      s.cmd_shift = (s.cmd_shift << 1) | ((value >> 3) & 1);
++      s.bit_index++;
++      if ((s.bit_index & 7) == 0) {
++        Bit8u byte = (Bit8u)s.cmd_shift;
++        if (s.cmd_index == 0) {
++          s.addr = 0;
++          if (byte == BX_MCP_OPCODE_READ) {
++            s.opcode_ok = true;
++          } else {
++            s.opcode_ok = false;
++            BX_ERROR(("MCP SPI: opcode 0x%02x REJECTED - this model is read-only "
++                      "and never programs or erases the flash", (unsigned)byte));
++          }
++        } else if (s.cmd_index <= 3) {
++          s.addr = (s.addr << 8) | byte;
++        }
++        s.cmd_index++;
++      }
++    } else {
++      s.bit_index++;
++    }
++  }
++
++  s.gpio = (Bit8u)(value & 0xef);
++}
++
++bool bx_mcp_smbus_c::mem_read(bx_phy_address addr, unsigned len, void *data,
++                              void *param)
++{
++  bx_mcp_smbus_c *dev = (bx_mcp_smbus_c *)param;
++  Bit8u *buf = (Bit8u *)data;
++  Bit32u off;
++
++  if ((addr < dev->s.bar) ||
++      ((Bit32u)(addr - dev->s.bar) >= BX_MCP_BAR_SIZE)) {
++    return false;
++  }
++  off = (Bit32u)(addr - dev->s.bar);
++  for (unsigned i = 0; i < len; i++) {
++    buf[i] = dev->read_byte(off + i);
++  }
++  return true;
++}
++
++bool bx_mcp_smbus_c::mem_write(bx_phy_address addr, unsigned len, void *data,
++                               void *param)
++{
++  bx_mcp_smbus_c *dev = (bx_mcp_smbus_c *)param;
++  const Bit8u *buf = (const Bit8u *)data;
++  Bit32u off;
++
++  if ((addr < dev->s.bar) ||
++      ((Bit32u)(addr - dev->s.bar) >= BX_MCP_BAR_SIZE)) {
++    return false;
++  }
++  off = (Bit32u)(addr - dev->s.bar);
++  for (unsigned i = 0; i < len; i++) {
++    dev->write_byte(off + i, buf[i]);
++  }
++  return true;
++}
++
+ #endif /* BX_SUPPORT_PCI */
+diff --git a/bochs/iodev/pci2isa.h b/bochs/iodev/pci2isa.h
+index 15d7fa6..e6b27c2 100644
+--- a/bochs/iodev/pci2isa.h
++++ b/bochs/iodev/pci2isa.h
+@@ -128,4 +128,117 @@ private:
+ 
+ extern bx_ich7_spi_c *theIch7Spi;
+ 
++// ---------------------------------------------------------------------------
++// AMD SB600/SB700-style LPC bridge + legacy SPI flash controller.
++//
++// PCI 0:14.3, BAR in config dword 0xA0 (bits 31:5, low bits are flags), the
++// legacy 8-byte FIFO at BAR+0x0C and the opcode/count/execute bytes at BAR+0,
++// +1 and +2.  The companion 1002:4385 SMBus function at 0:14.0 supplies the
++// GPIO strap bytes the reader checks.  READ-ONLY: only opcode 0x03 executes;
++// every other opcode is refused and never reaches the backing store.
++// Opt-in with BX_AMD_SPI=1; the backing file is BX_AMD_SPI_FLASH.
++// ---------------------------------------------------------------------------
++class bx_amd_sb_spi_c : public bx_pci_device_c {
++public:
++  bx_amd_sb_spi_c();
++  virtual ~bx_amd_sb_spi_c();
++  virtual void init(void);
++  virtual void reset(unsigned type);
++
++  static bool mem_read(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool mem_write(bx_phy_address addr, unsigned len, void *data, void *param);
++
++private:
++  Bit8u read_reg_byte(Bit32u offset);
++  void  write_reg_byte(Bit32u offset, Bit8u value);
++  void  finish_cycle(void);
++
++  struct {
++    Bit8u  devfunc;
++    bx_phy_address bar;
++    bool   handlers_registered;
++    Bit8u  opcode;
++    Bit8u  rwcount;
++    Bit8u  ptr;
++    Bit8u  fifo[8];
++    Bit8u  *rom;
++    Bit32u rom_size;
++    bool   rom_ok;
++    bool   rom_owned;
++    bool   refused;
++  } s;
++};
++
++class bx_amd_smbus_c : public bx_pci_device_c {
++public:
++  bx_amd_smbus_c();
++  virtual ~bx_amd_smbus_c();
++  virtual void init(void);
++
++private:
++  struct {
++    Bit8u devfunc;
++  } s;
++};
++
++// ---------------------------------------------------------------------------
++// nVidia MCP6x-style ISA bridge + SMBus/GPIO SPI bit-bang.
++//
++// flashrom's MCP driver is a bit-bang on the SMBus device's 64 KiB BAR: five
++// GPIO bits at BAR+0x530 (REQUEST, CS#, SCK, MOSI, MISO) and GRANT in bit 8
++// of the same 16-bit register.  The ISA bridge at 0:0A.0 carries the SPI boot
++// strap (config 0x8A bits 6:5 = 0b10).  READ-ONLY: only opcode 0x03 is
++// shifted out; any other first byte is refused and MISO reads all ones.
++// Opt-in with BX_MCP_SPI=1; the backing file is BX_MCP_SPI_FLASH.
++// ---------------------------------------------------------------------------
++class bx_mcp_isa_c : public bx_pci_device_c {
++public:
++  bx_mcp_isa_c();
++  virtual ~bx_mcp_isa_c();
++  virtual void init(void);
++
++private:
++  struct {
++    Bit8u devfunc;
++  } s;
++};
++
++class bx_mcp_smbus_c : public bx_pci_device_c {
++public:
++  bx_mcp_smbus_c();
++  virtual ~bx_mcp_smbus_c();
++  virtual void init(void);
++  virtual void reset(unsigned type);
++
++  static bool mem_read(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool mem_write(bx_phy_address addr, unsigned len, void *data, void *param);
++
++private:
++  Bit8u read_byte(Bit32u offset);
++  void  write_byte(Bit32u offset, Bit8u value);
++
++  struct {
++    Bit8u  devfunc;
++    bx_phy_address bar;
++    bool   handlers_registered;
++    Bit8u  gpio;
++    bool   grant;
++    bool   cs;
++    Bit32u bit_index;
++    Bit32u cmd_shift;
++    Bit8u  cmd_index;
++    Bit32u addr;
++    bool   opcode_ok;
++    Bit8u  *rom;
++    Bit32u rom_size;
++    bool   rom_ok;
++    bool   rom_owned;
++  } s;
++};
++
++extern bx_amd_sb_spi_c *theAmdSbSpi;
++extern bx_amd_smbus_c  *theAmdSmbus;
++extern bx_mcp_isa_c    *theMcpIsa;
++extern bx_mcp_smbus_c  *theMcpSmbus;
++
+ #endif

@@ -1,17 +1,35 @@
 /** @file
-  VT-x auto-enable, milestone 1: derive the CMOS bit that gates IA32_FEATURE_CONTROL
-  from a ROM image, and nothing else.
+  VT-x / AMD-V auto-enable, milestone 1: derive the CMOS bit that gates the
+  firmware's virtualization lock from a ROM image, and nothing else.
 
   WHAT THIS MODULE IS
   -------------------
   Given a flash image in memory it answers one question:
 
       "which CMOS byte/bit does this firmware read to decide whether to enable
-       VT-x, and which checksum covers that byte?"
+       virtualization, and which checksum covers that byte?"
 
   ...or it refuses, with a named reason.  It never writes anything, never reads
   a device, and never looks at a database: every fact it returns was derived
   from the bytes it was given, and every fact carries the offset it came from.
+
+  Two targets share the answer shape:
+
+    * Intel VT-x: the BIOS locks IA32_FEATURE_CONTROL (MSR 0x3A); the result is
+      VTX_TARGET_AMI_CMOS or VTX_TARGET_AWARD_CMOS.
+    * AMD SVM: the gate is VM_CR (MSR 0xC0010114), bit 4 SVMDIS and bit 3 LOCK.
+      A BIOS that disables AMD-V sets both; a BIOS that never writes VM_CR is
+      the positive NO_GATE answer, because software can set EFER.SVME itself.
+      The result is VTX_TARGET_AMD_SVM.
+
+  The AMI token arithmetic, the Award item records, the CMOS checksum locator,
+  the bank route and the setup-item map are properties of the image, so both
+  targets reuse them.  The AMD gate reader is new: a token read, a direct
+  `mov ax,(mask << 8) | index; call <CMOS helper>`, or an inline
+  `mov al,index; out 0x70; in 0x71; bt`.
+
+  IMPLEMENTED AS VERSION 4.  See docs/AMD_SVM_ROM_ANALYSIS.md for the real
+  K8/K10 images and docs/VTX_ROM_ANALYSER.md for the Intel milestone.
 
   It exists because the ROM tells the truth: the AMI POST gate loads a 16-bit
   setup token right before it calls the setup reader, and the Award/Phoenix
@@ -72,8 +90,10 @@
 //
 //   3  the setup-item bit map (MapClaims/MapVerdict/MapCollision*/Presence) and
 //      the labelled revision-transfer fields (Provenance/Inferred*).
+//   4  the AMD SVM target (VM_CR/MSR 0xC0010114): Svm* fields, the AMD gate
+//      sources, and the NO_GATE positive answer.
 //
-#define VTX_ROM_ANALYSIS_VERSION  3u
+#define VTX_ROM_ANALYSIS_VERSION  4u
 
 //
 // The largest number of ROM parts the AMIBIOS8 chain walk will follow.  The
@@ -182,8 +202,35 @@ typedef enum {
 **/
 typedef enum {
   VTX_CLAIM_AMI_TOKEN = 0,   ///< a `mov ax,<token>`; `lcall <setup reader>` site
-  VTX_CLAIM_AWARD_RECORD     ///< a 25-byte ItemAward record in the table
+  VTX_CLAIM_AWARD_RECORD,    ///< a 25-byte ItemAward record in the table
+  VTX_CLAIM_AMD_CMOS         ///< an AMD direct-CMOS read (`out 0x70/0x72` + bit test)
 } VTX_CLAIM_SOURCE;
+
+/**
+  How the AMD SVM gate reads the setup item.
+
+  The mechanism differs from Intel's MSR 0x3A in two ways, and both are measured
+  in the real K8/K10 corpus:
+
+    TOKEN       the writer reads a 16-bit AMI setup token through the image's
+                own setup reader (`mov ax,<token>; lcall <reader>`) and consumes
+                the byte - the same arithmetic the Intel path uses;
+    CMOS_IMM    a BIOS reads the item directly, with the byte in AL and the mask
+                in AH: `mov ax,(mask << 8) | index; call <CMOS helper>`;
+    CMOS_INLINE the read is inline: `mov al,<index>; out 0x70; in al,0x71;
+                bt ax,<bit>` (or `test al,<mask>`).
+
+  CMOS_IMM and CMOS_INLINE are not token reads, so there is no token arithmetic
+  to prove; the byte and mask are the instruction's own immediates.  The
+  checksum locator and the setup-item map still run unchanged, because those
+  are properties of the image, not of the gate.
+**/
+typedef enum {
+  VTX_AMD_GATE_NONE = 0,
+  VTX_AMD_GATE_TOKEN,
+  VTX_AMD_GATE_CMOS_IMM,
+  VTX_AMD_GATE_CMOS_INLINE
+} VTX_AMD_GATE_SOURCE;
 
 /**
   One setup item, reduced to the CMOS bits it claims.
@@ -282,7 +329,8 @@ typedef enum {
 typedef enum {
   VTX_TARGET_NONE = 0,
   VTX_TARGET_AMI_CMOS,
-  VTX_TARGET_AWARD_CMOS
+  VTX_TARGET_AWARD_CMOS,
+  VTX_TARGET_AMD_SVM             ///< the gate is VM_CR (MSR 0xC0010114), not MSR 0x3A
 } VTX_TARGET;
 
 /**
@@ -386,6 +434,13 @@ typedef enum {
   VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
   VTX_REFUSED_AWARD_ITEM_OUTSIDE,
   VTX_REFUSED_AMI_MAP_COLLIDES,        ///< another setup item claims the derived bit
+  VTX_REFUSED_AMD_NO_VM_CR_WRITER,     ///< VM_CR is read but never written, and no SVM CPUID test
+  VTX_REFUSED_AMD_NO_SVM_CPUID,        ///< no CPUID.80000001H:ECX[2] test proves CPU capability
+  VTX_REFUSED_AMD_GATE_SHAPE,          ///< a VM_CR writer exists but no setup-item gate is in its shape
+  VTX_REFUSED_AMD_AMBIGUOUS_WRITER,    ///< two VM_CR writers disagree on the gate bit
+  VTX_REFUSED_AMD_NO_ITEM_STRING,      ///< the AMD item title is absent from the image's strings
+  VTX_REFUSED_AMD_CHECKSUM_NOT_COVER,  ///< the gate byte is inside the image's exclusion table
+  VTX_REFUSED_AMD_MAP_COLLIDES,        ///< another setup item claims the AMD gate bit
   VTX_REFUSAL_MAX
 } VTX_REFUSAL;
 
@@ -457,6 +512,43 @@ typedef struct {
   UINT32       CrossCheckSite;     ///< decoded-SLAB offset of its mov ax,<token>
 
   //
+  // --- the AMD SVM target (VTX_TARGET_AMD_SVM) ---
+  //
+  // The gate is VM_CR, MSR 0xC0010114: bit 4 SVMDIS (1 = SVM disabled), bit 3
+  // LOCK (1 = SVMDIS cannot change until reset).  The BIOS's job is only not to
+  // lock SVMDIS; EFER.SVME is set later by software.
+  //
+  // SvmCrValueExpected is the value the writer produces on the path that sets
+  // SVMDIS (0x18 = SVMDIS+LOCK, "locked off"; 0x08 = LOCK only, "lock-only";
+  // 0x10 = SVMDIS only; 0x00 = neither bit touched).  It is reconstructed from
+  // the manipulated immediates, not read from the MSR: the reset value of the
+  // bits the writer does not touch is assumed zero, which is the documented
+  // reset state.  SvmCrValueOther is the value on the other branch of a
+  // conditional writer (0x08 for M3A32's enable path, 0x00 when the gate skips
+  // the writer entirely); SvmCrValueHasOther says whether that branch exists.
+  //
+  // SvmNoGate is the distinct positive answer: the image has an SVM capability
+  // test (CPUID.80000001H:ECX[2]) and never writes VM_CR at all, so software
+  // can set EFER.SVME with no CMOS change.  It is a non-refused result with no
+  // CMOS bit; it is not the same thing as "the analyser found nothing".
+  //
+  UINT32       SvmWriterCount;
+  UINT32       SvmWriterSites[VTX_MAX_WRITERS];   ///< the mov ecx,0xC0010114 sites
+  UINT32       SvmWrmsrSites[VTX_MAX_WRITERS];    ///< the wrmsr each site reaches
+  UINT32       SvmReadSites;       ///< VM_CR accesses that never write
+  UINT32       SvmCrValueExpected;
+  UINT32       SvmCrValueOther;
+  BOOLEAN      SvmCrValueHasOther;
+  BOOLEAN      SvmCpuidCheck;      ///< an architectural CPUID.80000001H:ECX[2] test exists
+  UINT32       SvmCpuidSite;
+  BOOLEAN      SvmCpuidOtherCheck; ///< a CPUID.80000008H feature test precedes the gate
+  UINT32       SvmCpuidOtherSite;
+  VTX_AMD_GATE_SOURCE SvmGateSource;
+  UINT32       SvmGateSite;        ///< the mov ax,<imm16> or mov al,<imm8> of the gate
+  UINT8        SvmGateValue;       ///< the gate-bit value that selects the SVMDIS-setting path
+  BOOLEAN      SvmNoGate;          ///< positive NO_GATE answer; Target is AMD_SVM, not refused
+
+  //
   // --- checksums ---
   //
   UINT8        ChecksumCount;
@@ -523,6 +615,9 @@ typedef struct {
   UINT16       MapCollisionMask;   ///< its mask at that byte
   UINT32       MapCollisionSite;   ///< its call site / record offset
   VTX_ITEM_PRESENCE Presence;      ///< hidden versus absent (see the enum)
+  UINT16       MapGateStartBit;    ///< AMD direct gate: the item being derived, as a bit address
+  UINT8        MapGateWidth;
+  BOOLEAN      MapGateKnown;       ///< the AMD gate has been added as a self claim
   VTX_SETUP_CLAIM MapClaims[VTX_MAX_MAP_CLAIMS];
 
   //
@@ -742,6 +837,15 @@ VtxPresenceName (
 CONST CHAR8 *
 VtxProvenanceName (
   IN VTX_PROVENANCE Provenance
+  );
+
+/**
+  The static name of an AMD gate source (never NULL):
+  "none", "token", "cmos-imm", "cmos-inline".
+**/
+CONST CHAR8 *
+VtxAmdGateName (
+  IN VTX_AMD_GATE_SOURCE Source
   );
 
 /**

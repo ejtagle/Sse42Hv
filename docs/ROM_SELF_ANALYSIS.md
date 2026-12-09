@@ -251,12 +251,18 @@ list:
 ```
 rung 0   memory alias        4 GiB - flash_size, plain loads        no register writes
 rung 1   ICH7 legacy SPI     RCBA + 0x3020, SPIS/SPIC/SPIA/SPID      register writes, read-only
-rung 2   (never) SMI         AFUDOS's route                        requires SMM cooperation
+rung 2   AMD SB SPI          0:14.3 config 0xA0 BAR, 8-byte FIFO     register writes, read-only
+rung 3   nVidia MCP SPI      SMBus 0x0c05 config 0x74 BAR, GPIO      register writes, read-only
+never    SMI                 AFUDOS's route                        requires SMM cooperation
 ```
 
-We try rung 0, validate, and only if validation fails try rung 1, validate again, and
-otherwise refuse. "Validate" is §2.4 — not a checksum of the transport, but **does the
-image parse**.
+We try rung 0, validate, and if no candidate alias validates we read the PCI
+IDs and select **exactly one** SPI backend (rung 1, 2 or 3); an unrecognised
+chipset refuses with the ID in the message instead of trying every controller
+blindly. "Validate" is §2.4 — not a checksum of the transport, but **does the
+image parse**.  The three register sequences, their citations in flashrom and
+coreboot, and the safety constraints are in
+[`SPI_ROM_BACKENDS.md`](SPI_ROM_BACKENDS.md).
 
 ### 2.2 Rung 0 — the memory alias (preferred)
 
@@ -520,16 +526,21 @@ sse42hv.bochsrc` loads a ROM *image* at `0xffe00000`, it does not model a flash 
 is no RCBA, no `SPIBAR`, no `SPIS/SPIC/SPIA`, no `BBAR`, and no firmware SMM handler that
 would answer an SMI. Therefore:
 
-* rung 1 **cannot be executed at all** under Bochs — a write to `RCBA+0x3020` with
-  `RCBA = 0` lands in low DRAM, and the poll would time out (a refusal, which at least
-  exercises the timeout path);
+* rungs 1, 2 and 3 **can now be executed in Bochs**, by harness patches
+  `0009` (ICH7) and `0010` (AMD SB and nVidia MCP).  The unmodified reader
+  reads a synthetic 1 MiB flash byte-identically through each; see
+  [`SPI_ROM_BACKENDS.md`](SPI_ROM_BACKENDS.md) §5.  A model is not a board,
+  so the silicon claims in this section still stand: the real BAR values, the
+  real ROM-Armor/strap state and the real flash timing are unproven until the
+  first board run;
 * rung 0 **can appear to work** under Bochs only because the ROM image is mapped as memory —
   which is exactly the trap: a green emulator run would prove the *parser*, not the reader;
-* nothing about the real flash controller, the real `BBAR`, the real alias or the real SMM
-  can be learned from the emulator.
+* the emulator now proves the *protocol* against the models built from the same
+  flashrom/coreboot sources, but nothing about the real controller's silicon, the real
+  `BBAR`, the real alias decode or the real SMM can be learned from it.
 
-So this is the first part of the project that must be written defensively and **first
-exercised on the board**. What makes that acceptable:
+So this is the first part of the project that must be written defensively and is still
+**first exercised on real silicon** after the emulator stage. What makes that acceptable:
 
 * it only **reads** — the worst case of a wrong rung 1 sequence is a hang or a
   `FCERR`, not a modified flash;
@@ -543,7 +554,8 @@ exercised on the board**. What makes that acceptable:
 
 What will be proven by the first board run, if anything: whether rung 0 works. That is a
 single read of 8 bytes at `size-0x16` for each candidate size, and it is the cheapest
-possible experiment.
+possible experiment.  If rung 0 is unavailable, the same run tests one of rungs 1-3,
+chosen by the board's own PCI IDs, and every failure names the rung and the reason.
 
 ---
 

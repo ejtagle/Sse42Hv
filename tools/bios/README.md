@@ -153,8 +153,10 @@ python tools/bios/vtx_revision_transfer.py --results tmp/fc9/results_r9.json \
 ```
 
 * `test_vtx_analyser.py` — the fixture matrix CI runs (bit-map collisions,
-  hidden items, the transfer label and its three conditions), plus the local
-  real-ROM differential.
+  hidden items, the transfer label and its three conditions, and the AMD SVM
+  target: token/inline/Award gate shapes, `NO_GATE`, the AMD refusals and the
+  AMD map collision controls), plus the local real-ROM differential.
 * `vtx_rom_analyse_cli.c` — the host harness behind those scripts.  Besides
   `analyse`/`scan`/`dump-parts` it has `bitmap` (every claim, item by item) and
-  `transfer` (apply a labelled inference to a refused image).
+  `transfer` (apply a labelled inference to a refused image).  `analyse` prints
+  the AMD fields (`svm_*`) beside the Intel ones.
