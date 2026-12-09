@@ -734,9 +734,8 @@ ShouldRunHereAmd (
           (Cpus != 0) ? M2[0].GuestPopcnt : 0,
           (Cpus != 0) ? M2[0].GuestCrc32 : 0,
           (UINT32)Cpus, (UINT32)Cpus, 1,
-          "the M2 POPCNT/CRC32 arm failed on %lu CPU(s); the per-CPU lines "
-          "name the exit counts, the guest-visible results and which HSAVE "
-          "field did not match",
+          "M2 POPCNT/CRC32 failed on %lu CPU(s); the per-CPU log lines name "
+          "the exits, the guest results and the mismatched HSAVE field",
           (UINT64)Cpus
           );
         FreePool (M2);
@@ -760,10 +759,8 @@ ShouldRunHereAmd (
         M2[0].GuestPopcnt,
         M2[0].GuestCrc32,
         (UINT32)Cpus, (UINT32)Cpus, 0,
-        "AMD-V works: M2 emulated POPCNT and CRC32 on %lu CPU(s) - the guest "
-        "read POPCNT=%u and CRC32=0x%x (both architecturally correct) after %u "
-        "#UD intercept(s) and %u exits per CPU - but this build has no "
-        "installable AMD-V backend",
+        "AMD-V works: M2 emulated POPCNT+CRC32 on %lu CPU(s); guest read "
+        "%u/0x%x correctly after %u #UDs, %u exits; no installable backend",
         (UINT64)Cpus, (UINT32)M2[0].GuestPopcnt,
         (UINT32)M2[0].GuestCrc32, M2[0].UdExits, M2[0].Exits
         );

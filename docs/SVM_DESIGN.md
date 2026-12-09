@@ -970,8 +970,8 @@ a run of the image named beside it.
 | VMRUN observed (phase 1) | **yes, twice**: K8 (`turion64_tyler`, NPT=0) and K10 (`phenom_8650_toliman`, NPT=1) models, `EXITCODE 0x72` then `0x78`, guest `RAX=0x80000001`, RIP `0x3EDF4005` then `0x3EDF4007`; see `docs/logs/svm-k8-launch-com2.txt` and §7.5 |
 | Harness patch 0010 | `hw/bochs/patches/0010-svm-harness-fidelity.patch`, 16,751 bytes, SHA256 `F4CAC4A4...4B879696`; applies to a clean `8012eb41a` after 0001-0009 with `git -c core.autocrlf=false apply -p1`, producing **33 files changed, 3080 insertions(+), 11 deletions(-)** (30 modified + 3 added); the patched tree compiles (MSVC v143, Release x64) |
 | Bochs SVM build (phase 2) | `tmp/svm-bochs`, `BX_SUPPORT_SVM 1`, `bochs.exe` 2,673,664 bytes, rebuilt with 0010 applied - the binary every M1/M2 run below used |
-| Launch build (phase 2) | `out/svm-p2/Sse42HvDxe_prod.efi`, 636,864 bytes, SHA256 `464DC710...FED6B1`, 0 warnings, 62.0 s (`-SvmLaunch`) |
-| OVMF arm (phase 2) | `out/svm-p2-rig/OVMF-ci-launcher.fd`, 4,194,304 bytes, SHA256 `85007518DE57F7328331BCE435338752CC1B01E6DCF0201036328BD1AEB4F51A` |
+| Launch build (phase 2) | `out/svm-p2/Sse42HvDxe_prod.efi`, 636,768 bytes, SHA256 `EF5D4AF3...1CA2BB`, 0 warnings, 56.8 s (`-SvmLaunch`) |
+| OVMF arm (phase 2) | `out/svm-p2-rig/OVMF-ci-launcher.fd`, 4,194,304 bytes, SHA256 `13998B6F37E0CFEE28085794BA35FA247CD8E4FABA8A1D21CC13D9ECE5F8478F` |
 | **M1 re-proven with the VMRUN-intercept bit clear** | `SVM launch test: PASS - VMRUN #1 EXITCODE=0x72 ... #2 EXITCODE=0x78`; the VMCB no longer sets `SVM_INTERCEPT_VMRUN`, so this line is only reachable with patch 0010 applied |
 | **M2, one CPU** | `SVM M2: CPU0 (PASS) vmcb=0x3F952000 hsave=0x3F953000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F959005 UD2=0x46@0x3F959018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(... -> 1/1/1)` |
 | **M2, two CPUs** | `docs/logs/svm-k8-m2-com2.txt`: CPU0 `vmcb=0x3F950000 hsave=0x3F951000`, CPU1 `vmcb=0x3F944000 hsave=0x3F945000`, each `exits=3 (ud=2 hlt=1 other=0) emulated=2`, both `popcnt=13 crc32=0x92A950E4 verdict=1`, each HSAVE `rip/rsp/rax` matching `1/1/1`; `SVM M2: PASS on 2 CPU(s)` |

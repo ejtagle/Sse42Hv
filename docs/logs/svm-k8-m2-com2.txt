@@ -6,5 +6,6 @@
 [Sse42Hv] SVM M2: CPU0 (PASS) vmcb=0x3F950000 hsave=0x3F951000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F957005 UD2=0x46@0x3F957018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(rip=0x3EC688E7 rsp=0x3FE7F4A8 rax=0x3F950000 -> 1/1/1)
 [Sse42Hv] SVM M2: CPU1 (PASS) vmcb=0x3F944000 hsave=0x3F945000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F94B005 UD2=0x46@0x3F94B018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(rip=0x3EC688E7 rsp=0x3F0F7D38 rax=0x3F944000 -> 1/1/1)
 [Sse42Hv] SVM M2: PASS on 2 CPU(s) - 2 #UD intercept(s) per CPU handed to EmulatorEmulateStream, guest read POPCNT=13 and CRC32=0x92A950E4 as architecturally correct, HSAVE RIP/RSP/RAX match on every CPU
-[Sse42Hv] REFUSAL: stage=SVM M2 test step=2/2 failed=0 status=Unsupported v0=0x3 v1=0x2 v2=0xD v3=0x92A950E4: AMD-V works: M2 emulated POPCNT and CRC32 on 2 CPU(s) - the guest read POPCNT=13 and CRC32=0x92A950E4 (both architecturally correct) after 2 #UD [Sse42Hv] refusal record published (stage 13) - the boot menu can now name the reason
+[Sse42Hv] REFUSAL: stage=SVM M2 test step=2/2 failed=0 status=Unsupported v0=0x3 v1=0x2 v2=0xD v3=0x92A950E4: AMD-V works: M2 emulated POPCNT+CRC32 on 2 CPU(s); guest read 13/0x92A950E4 correctly after 2 #UDs, 3 exits; no installable backend
+[Sse42Hv] refusal record published (stage 13) - the boot menu can now name the reason
 BdsDxe: Press any key to enter the Boot Manager Menu.
