@@ -16,7 +16,7 @@ models the two new controllers, and the unmodified reader reads a synthetic
 * **[inferred]** - the most likely reading when the source has a gap.
 * **[mock]** - proved by `tools/bios/vtx_rom_read_mock_test.c` against a
   synthetic register file, i.e. the code follows the source.
-* **[untested]** - needs the board; no emulator in this tree can run it.
+* **[untested]** - needs the board; a Bochs model can run the code, not the silicon.
 
 The task brief contained five factual assumptions that the sources do not
 support.  They are corrected here, before the sequences, because a backend
@@ -42,8 +42,8 @@ written to the brief instead of to flashrom would be dangerous:
 | AMD transaction size? | **8 bytes** per cycle (`FIFO_SIZE_OLD`), address included in the three Tx bytes.  1 MiB is 131 072 cycles. |
 | nVidia transaction size? | No FIFO: one CS# per block, unlimited bytes.  The reader uses 4 KiB blocks. |
 | Flash size? | No trusted size register on any of the three; probe the top marker at 512 KiB/1/2/4 MiB (AMD, nVidia) or 1/2/4/8 MiB (ICH7, alias). |
-| Testable in Bochs? | **Not for AMD or nVidia.**  Patch `0009` models ICH7; there is no SB600/SB700 or MCP SPI model and no MCP SMBus/GPIO model.  See section 5. |
-| First real execution? | The board, for all three SPI rungs (rung 1 has only run against patch 0009's model). |
+| Testable in Bochs? | **Yes, all three.**  Patch `0009` models ICH7; patch `0010` models AMD SB and nVidia MCP.  The unmodified reader reads 1 MiB byte-identically through each (section 5). |
+| First real execution? | The board, for all three SPI rungs; a model is not a board. |
 
 ---
 
