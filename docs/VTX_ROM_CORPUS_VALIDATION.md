@@ -1049,3 +1049,447 @@ decoded module is committed.
   a live `rdmsr(0x3A)`/CMOS flip, as with Dell;
 * whether status `0x0000` is enough for the item to be drawn on every board -
   no Gigabyte menu trace exists here.
+
+---
+
+---
+
+## 11. Round 6 — the live archive: 29 boards, five untested vendors
+
+**Status:** the archive was fetched again with a **plain client** and this time it
+answered.  **29 of 29** requested archives downloaded (HTTP 200,
+`application/zip`, PK magic), yielding **78 images** from **29 boards across the
+five vendors no earlier round had sampled** (MSI, Abit, Foxconn, Jetway, Zotac),
+both cores and both flash classes.  **65 of the 78 answer**; **13 refuse** for
+**three** reasons, one of which is a new structural shape.  Re-running the 28
+existing corpus images with the same binary reproduces the round-5 state exactly
+(26 answers, 2 `AWARD_NO_CHECKSUM`).  Across the combined **106 images**: **91
+answer, 15 refuse**, no crash, no timeout, every SHA-256 unchanged.
+
+### 11.1 The host was not down. What a plain client actually saw
+
+This supersedes §2.1's "the live host is down" for the asset path.  Every request
+below used a normal desktop Chrome `User-Agent`, the listing page as `Referer`,
+one connection at a time, **1.2 s** between assets, no retries, no cookies, no
+browser automation:
+
+| step | request | answer |
+|---|---|---|
+| listing | `GET /lga775/modified-bios-lga771-775-xeon/` | 200, 257,938 B, `text/html`, **640** `775bios/...zip` links |
+| one asset | `GET .../zotac/G31MAT-A-E.zip` | 200, 1,955,292 B, `application/zip`, starts `50 4B 03 04` |
+| the sample | 29 sequential `GET`s | **29 × 200**, `application/zip`, 48,108,480 B total |
+| one asset | `HEAD` on the same file | 200, `server: cloudflare`, **`cf-cache-status: HIT`**, `Age: 663` |
+
+No challenge page, no 403 and no 429 occurred in this run.  The `cf-cache-status:
+HIT` matters for the honest reading: these bytes came from **Cloudflare's edge
+cache**, so the run proves the *URLs are obtainable by a normal client*, not that
+the origin is alive, and it says nothing about the 608 archives that were not
+requested.  The earlier round's 403s were on a cache `MISS` (§2.1); this round
+never saw one.  Pacing was fixed rather than adaptive, and the sample size was
+fixed in advance, so no decision here depended on the server's behaviour.
+
+### 11.2 The sample: what was asked for, and why
+
+Chosen for coverage, not volume — the point being to find shapes the analyser has
+not met, not to accumulate ASUS/Gigabyte variants of families already covered:
+
+* **the five never-sampled vendors** — MSI (7 boards), Abit (6), Foxconn (6),
+  Jetway (5), Zotac (5);
+* **both cores** — 26 AMI95 images and 52 Phoenix-Award 6.00PG images;
+* **both flash classes** — 15 × 512 KiB, 61 × 1 MiB, and 2 × 4 MiB (a size class
+  the corpus had never contained);
+* **the era** — 945/945GC/946GZ/965/975X, G31/G33/G41/G43/G45, P31/P35/P43/P45,
+  X38/X48, plus one nForce 630i;
+* **skipped by design** — more ASUS P5G41T-M LX and more Gigabyte G31/G41.
+
+Every archive carried the now-familiar `ORIG/` + `771/` (or two BIOS versions, or
+both) structure, so the microcode-invariance control of §4.4 extends to four more
+vendors: in **every** board with an `ORIG`/`771` pair the verdict, bank, index,
+bit and mask are identical between the two images.
+
+### 11.3 Per-board verdicts
+
+`corpus_vtx_analyse.py` over the combined 106-image manifest
+(`tmp/bios2/manifest_all.json`), committed analyser, no F-segment.  `images` is
+the number of images of that board in the sample; where a board carries several
+BIOS versions or an `ORIG`/`771` pair they all agree unless shown otherwise.
+
+| board | vendor | chipset | images | size | core | verdict | derived CMOS |
+|---|---|---|---|---|---|---|---|
+| 945GZM5 | MSI | 945GZ | 2 | 512K | AMI | **ANSWER** | extended 0x3C/bit 1 (0x0002) |
+| 975X Platinum PowerUp Edition | MSI | 975X | 2 | 1024K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| P35NEO3-F | MSI | P35 | 2 | 1024K | AMI | **ANSWER** | extended 0x44/bit 3 (0x0008) |
+| P45 Platinum | MSI | P45 | 2 | 4096K | AMI | REFUSED_AMI_NO_ITEM_STRING | - |
+| G41M-P28 | MSI | G41 | 2 | 1024K | AMI | **ANSWER** | extended 0x3E/bit 3 (0x0008) |
+| X38 Platinum | MSI | X38 | 2 | 1024K | AMI | **ANSWER** | extended 0x66/bit 6 (0x0040) |
+| MSI G31M3-L V2 / G31M3-LS V2 | MSI | G31 | 3 | 512K | AMI | REFUSED_AMI_NO_ITEM_STRING | - |
+| AW9D | Abit | 975X | 4 | 1024K | Award | **ANSWER** | standard 0x44/bit 7 (0x0080) |
+| IP35 Pro | Abit | P35 | 6 | 1024K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| IP35P | Abit | P35 | 6 | 1024K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| IX38 GT3 | Abit | X38 | 5 | 1024K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| IX48 GT3 | Abit | X48 | 5 | 1024K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| IB9 | Abit | P965 | 2 | 512K | Award | **ANSWER** | standard 0x62/bit 7 (0x0080) |
+| 45CM | Foxconn | 945GC | 2 | 512K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| P35A | Foxconn | P35 | 2 | 1024K | AMI | **ANSWER** | extended 0x5B/bit 5 (0x0020) |
+| P9657AA-8EKRS2H | Foxconn | P965 | 2 | 512K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| G41MX | Foxconn | G41 | 1 | 1024K | AMI | **ANSWER** | extended 0x3D/bit 4 (0x0010) |
+| X38A | Foxconn | X38/X48 | 2 | 1024K | AMI | **ANSWER** | extended 0x6B/bit 6 (0x0040) |
+| G9657MA-8KS2H | Foxconn | G965 | 2 | 512K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| 966PDAG | Jetway | 965 | 2 | 512K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| XBLUE-P31 | Jetway | P31 | 2 | 1024K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| BI-100 | Jetway | P35 | 2 | 1024K | Award | **ANSWER** | standard 0x44/bit 4 (0x0010) |
+| I41M | Jetway | G41 | 2 | 1024K | AMI | **ANSWER** | extended 0x34/bit 5 (0x0020) |
+| BI-500 | Jetway | P45 | 4 | 1024K | AMI + Award | **ANSWER** | extended 0x43/bit 5 (0x0020), standard 0x44/bit 4 (0x0010) |
+| G31 | Zotac | G31 | 2 | 1024K | Award | REFUSED_AWARD_NO_ITEM | - |
+| G41ITX-A-E | Zotac | G41 | 2 | 1024K | AMI | **ANSWER** | extended 0x1A/bit 2 (0x0004) |
+| G43-ITX | Zotac | G43 | 2 | 1024K | Award | REFUSED_AWARD_NO_ITEM | - |
+| G45-ITX-WiFi | Zotac | G45 | 2 | 1024K | AMI | **ANSWER** | extended 0x26/bit 0 (0x0001) |
+| nForce 630i-ITX | Zotac | nForce 630i | 4 | 1024K | Award | REFUSED_AWARD_NO_CHECKSUM | - |
+
+**The 28 existing images are unchanged.**  The same binary reproduces §8.8/§10.3
+exactly: ASUS `0x2B`/7, `0x4E`/3, `0x4B`/3; ASRock `0x57`/3, `0x48`/4, `0x43`/2,
+`0x3F`/4, `0x36`/3; Biostar `0x3F`/5, `0x28`/7 ×2, `0x26`/6; ECS `0x37`/0;
+Gigabyte four answers at `0x1B`/2 and two `AWARD_NO_CHECKSUM`; Dell `0x44`/4.
+That is the regression baseline for this round, and it holds.
+
+### 11.4 The refusal taxonomy, ranked
+
+13 of the 78 new images refuse.  Ranked by how many images each shape blocks,
+with the existing corpus counted where it shares the reason (106 images total):
+
+| # | reason | blocks (new) | blocks (all 106) | shape | status |
+|---|---|---|---|---|---|
+| 1 | `REFUSED_AWARD_NO_CHECKSUM` | 4 | **6** | the 0x2E/0x2F loop cannot be located | **new sub-shape** (§11.5) |
+| 2 | `REFUSED_AMI_NO_ITEM_STRING` | 5 | **5** | the decoded Multilanguage part carries no VT title | true negative (§11.7) |
+| 3 | `REFUSED_AWARD_NO_ITEM` | 4 | **4** | `_ITEM.BIN` and the 0x5000 page table exist, no record matches the VT selector | **new shape** (§11.6) |
+
+Of the shapes the earlier rounds fixed, only the title-string one recurred.
+`REFUSED_AMI_NO_DECODER`, `REFUSED_AMI_BAD_CHAIN`, `REFUSED_UNKNOWN_CORE`,
+`REFUSED_AWARD_NO_SYSTEM_BIOS`, `REFUSED_AWARD_NEEDS_FSEG` and
+`REFUSED_AMI_NO_CROSS_CHECK` — the §4.3 five plus round 2's by-design F-segment
+refusal and round 3's cross-check — **did not occur once** in 78 new images.  The
+one §4.3 shape that did recur, `AMI_NO_ITEM_STRING`, recurs as a **true
+negative** (§11.7), which is the outcome the §8.1 gap-5 rule was built for.
+
+### 11.5 New shape 1 — the Award checksum loop that exits with `jbe`
+
+`AwardFindChecksum` matches a **21-byte exact pattern** (the 20-byte loop plus the
+fixed `F1` displacement):
+
+```
+33 DB  32 E4  B1 10  8A C1  E6 70  E4 71  03 D8  FE C1  80 F9 2E  75 F1
+xor bx,bx ; xor ah,ah ; mov cl,0x10 ; mov al,cl ; out 0x70 ; in al,0x71 ;
+add bx,ax ; inc cl ; cmp cl,0x2E ; jne -15
+```
+
+On all four Zotac nForce 630i images the loop is present **at the same length and
+with the same displacement**, differing in exactly one byte:
+
+```
+REFUSED_AWARD_NO_CHECKSUM  nForce 630i-ITX  Zotac  1024K  Award
+  expected  ... 80 F9 2E 75 F1     (cmp cl,0x2E ; jne)
+  found     ... 80 F9 AD 76 F1     (cmp cl,0xAD ; jbe)   @0x0FCDE4
+  bytes     33 DB 32 E4 B1 90 8A C1 E6 70 E4 71 03 D8 FE C1 80 F9 AD 76 F1 B0
+  store     @0x0FCDF9  B0 AE E6 70 E4 71 8A E0 B0 AF   (mov al,0xAE ... mov al,0xAF)
+```
+
+Two independent differences, and both matter:
+
+1. **the exit branch is `76` (`jbe`), not `75` (`jne`)**, at pattern byte 19.  The
+   displacement is the same `F1`, and because `cl` only increments the two
+   branches are equivalent here (`loop while cl <= 0xAD` vs `loop until cl ==
+   0xAD`).  The detector is an exact-byte test, so one opcode byte defeats it.
+2. **the window is not 0x10–0x2D.**  The found loops are `mov cl,0x90 …
+   cmp cl,0xAD` with storage `0xAE/0xAF`, and a second one at `0x0FCE0B` is
+   0xC0–0xF9 — i.e. these are **extended-CMOS bank** sums, and the standard
+   `0x10–0x2D` sum is genuinely absent from the image.  A relaxation that only
+   accepted `0x76` would make the analyser report coverage `0x90–0xAD`, which is
+   a different claim than "the standard Award sum does not cover this byte".
+
+The store-sequence test the code applies next would **pass** on this image
+(`B0 AE … B0 AF`, `hi+1 == lo`), so the branch opcode is the only byte between
+these four ROMs and the item route.  This is *not* the 945-era shape of §8.6: the
+two Gigabyte 945 boards fail much earlier, where the bytes after `8A C1` are
+`BC 26 4E E9 22 B3 28 4E` — not an `out 0x70`/`in 0x71` loop at all.  Same
+refusal name, **different cause**, which is why the taxonomy now separates them.
+
+Not fixed in this round, per the brief.  The reading worth carrying forward: the
+gate should be "a CMOS-indexed sum loop whose exit branch leaves the loop, over a
+window the image itself states", not one 21-byte constant.
+
+### 11.6 New shape 2 — `_ITEM.BIN` present, page table present, no VT record
+
+The two Zotac Award G31MAT/A/E images and the two G43-ITX images refuse with
+`REFUSED_AWARD_NO_ITEM`, whose detail line reads *"no 25-byte record carries the
+VT-x label selector in `_ITEM.BIN`"*.  The members say the message is too
+specific:
+
+| member | G31MAT/A/E | G43-ITX |
+|---|---|---|
+| `_EN_CODE.BIN` (0x4029) | present, 20,896 B decoded | present, 20,368 B |
+| VT title inside it | `Virtualization Technology` at `0x3CFF` | at `0x3C0C` |
+| `_ITEM.BIN` (0x40B5) | present, 7,200 B decoded | present, 6,992 B |
+| 0x5000 System BIOS | present, 131,072 B | present, 131,072 B |
+| embedded page table | parses, pointer `0x0983`, 6-byte rows | parses |
+
+What the analyser expected: a 25-byte record whose label selector at `+2`
+(`index, group`) equals the selector the title occupies in `_EN_CODE.BIN`, **and**
+whose `+0x17` help selector resolves to the VT help string.  What was found: **no
+such record in `_ITEM.BIN`** — and, separately in this round, **no such record in
+the 0x5000 page-ranged table either**, which the committed code never looks at
+here: `AwardFindItemInEmbeddedTable` is only entered when there is **no** 0x40B5
+member (`vtx_rom_analyse.c` §`AwardFindItemInRom`'s `HaveEn && !HaveItem` guard).
+Running the repo's independent locator by hand
+(`tools/bios/award_embedded_item.py`) on both boards returns
+`"error": "no record carries the selector"` with a plausible page table, so the
+negative is not an artefact of the route being skipped.
+
+Two readings remain open, and the evidence does not choose between them:
+
+* **true negative** — these boards' setup genuinely has no VT-x item (the title
+  string can exist in the shared language dictionary without any menu record
+  using it); or
+* **a selector-encoding variant** — the record is there under a pair that the
+  (index, group) rule does not produce, in which case the string lookup and the
+  record search are wrong together and neither can detect it.
+
+What is *proved* is narrower and still worth having: an image can carry **both**
+record modules, **and** the VT title, and still yield no record under this rule.
+That case did not exist in §8–§10, where the dichotomy was "`_ITEM.BIN` present
+and matched (Dell/round 4)" or "`_ITEM.BIN` absent, table in 0x5000
+(Gigabyte/round 5)".
+
+### 11.7 A refusal that looks like a true negative — no title in the language part
+
+Five MSI images refuse `REFUSED_AMI_NO_ITEM_STRING`:
+
+| board | images | size | language part (0x21) | VT substring |
+|---|---|---|---|---|
+| MSI G31M3-L V2 / G31M3-LS V2 | 3 | 512 KiB | decodes, 27,481 B | **none** |
+| MSI P45 Platinum | 2 | 4 MiB | decodes, 38,484 B | **none** |
+
+The 0x21 Multilanguage part is the one part the rule inspects
+(`vtx_rom_analyse.c`, `PartId != 0x21 → continue`), and on these five images it
+**decodes cleanly** — the failure is not a decode gap.  Its text contains
+`C1E Support`, `System Thermal` and the thermal help sentence, i.e. the same CPU
+feature page the VT item lives on elsewhere, but no `Virtualization`,
+`Virtualisation`, `Vanderpool`, `VT-x` or `Virtual Technology` substring in any
+case.  On a *working* MSI image the same part decodes to 36,696 B and carries
+`Virtualization` at `+6822` (`G41M-P28`).  So the refusal is the analyser doing
+its job: the image's own string table has no such item.
+
+Two caveats, stated rather than papered over:
+
+* an image could name the item in words none of those patterns match; the search
+  is a fixed pattern list, not a semantic one;
+* **MSI P45 Platinum is a 4 MiB container**, a size class the corpus never had.
+  The AMI image sits in its **top 1 MiB** (ABC header at `0x3CFFEA`); quarters
+  0–2 of the file analyse as `REFUSED_UNKNOWN_CORE`, and the top quarter alone as
+  `AMI_BAD_CHAIN` because its part links are 32-bit addresses beyond 1 MiB.  The
+  analyser's one-image model still reaches the right BIOS, but what the leading
+  3 MiB are is **not identified** in this round.
+
+### 11.8 Cross-check: vendor conventions, and the vendor whose bits scatter
+
+Known answers first.  **Gigabyte `0x1B`/2** holds on every Gigabyte image that
+answers — six of the eight in the combined corpus (the four §10 boards plus
+`GA-965P-DQ6` ORIG/771); the two 945-era Gigabyte boards still refuse
+`AWARD_NO_CHECKSUM`.  **Dell `0x44`/4** holds on both Dell builds.  Neither
+derived bit moved.
+
+The Award ABI in this sample is otherwise remarkably uniform — and that is the
+interesting part, because it means a *vendor* table would be right for the wrong
+reason:
+
+| Award family | derived byte | boards |
+|---|---|---|
+| `0x44`/bit 4, mask `0x0010` | standard 0x44 | Dell ×2, MSI 975X Platinum, Foxconn 45CM / P9657AA-8EKRS2H / G9657MA-8KS2H, Jetway 966PDAG / XBLUE-P31 / BI-100 / BI-500, Abit IP35 Pro / IP35P / IX38 GT3 / IX48 GT3 |
+| `0x1B`/bit 2, mask `0x0004` | standard 0x1B | Gigabyte ×8 |
+| `0x44`/**bit 7**, mask `0x0080` | standard 0x44 | **Abit AW9D** ×4 |
+| `0x62`/**bit 7**, mask `0x0080` | standard 0x62 | **Abit IB9** ×2 |
+
+**Abit scatters, and it is not the analyser guessing.**  The records are byte
+level identical except in the two bytes that carry the answer:
+
+```
+Abit AW9D   _ITEM.BIN+0x1238  00 00 09 0A FF FF 80 00 44 80 00 02 ...
+                               label 0x0A09  help 0x0A0A  cmosIndex 0x44  cmosMask 0x0080
+Abit IP35 Pro _ITEM.BIN+0x1118 00 00 09 0A FF FF 10 00 44 10 00 02 ...
+                               label 0x0A09  help 0x0A0A  cmosIndex 0x44  cmosMask 0x0010
+Dell 713D1P53 _ITEM.BIN+0x14BF  ... status 0x0000 cmosIndex 0x44 cmosMask 0x0010
+```
+
+Same label selector, same help selector, same status `0x0000`, same option range
+`0/1` — a different `cmosMask` byte in the record.  IB9 goes further and moves the
+byte to `0x62`.  And the split is **stable per board across versions**: AW9D 13
+and 17 agree, IP35P v10/v11/v16_beta agree, IX38 v10–v13 and IX48 v10–v12 agree.
+So the scatter is *model*-level, not version noise.
+
+The reading to carry forward: **a vendor convention is really a codebase
+convention.**  Abit's IP35/IX family shares one Award codebase (`0x44`/4, the same
+layout Dell, MSI's 975X, Foxconn and Jetway use); AW9D and IB9 are different
+codebases and legitimately differ.  A table keyed on vendor would be wrong twice
+inside one vendor here.  What *is* a vendor constant is the **bit-4 / `0x0010`**
+form on the Award 6.00PG reference layout — **40 images on 14 board labels across
+five vendors** (Abit, Dell, Foxconn, Jetway, MSI) — which is evidence the
+derivation is reading the same object everywhere else.
+
+Two more cross-checks from the sample:
+
+* **Core is a property of the file, not the vendor or the board.**  Jetway BI-500
+  ships **both** an Award image (`BI5X0KA5.BIN`, `0x44`/4) and an AMI image
+  (`BI5X0KA5.ROM`, extended `0x43`/5) under one board name, and both answer.
+  Foxconn's 945/P965/G965 boards are Award while its G41/P35/X38 boards are AMI.
+* **AMI's extended-bank index is per board** (0x1A, 0x26, 0x34, 0x3C, 0x3D, 0x3E,
+  0x44, 0x43, 0x5B, 0x66, 0x6B in this sample) — no vendor constant exists there,
+  exactly as §8.8's per-image exclusion tables implied.
+
+### 11.9 What was not obtained, and why
+
+* **608 of the 637 archives were not requested.**  The brief bounds the sample at
+  20–30 ROMs to stay polite; 29 archives / 78 images is that bound.
+* **Nothing was blocked.**  There was no 403/429 to stop on, so no statement is
+  made here about the rest of the archive beyond "the URLs this run touched were
+  served".
+* **These bytes came from a cache** (`cf-cache-status: HIT`), so they prove
+  obtainability, not origin liveness.
+* **Two questions the sample cannot settle:** whether the `jbe` loop recurs on
+  other nForce Award builds (one board family only), and whether Zotac's
+  no-record shape is a true negative (needs a board whose manual documents a
+  VT-x setup item, or a live menu trace).
+
+### 11.10 Hashes, reproduction, and the no-write proof
+
+29 archives, 48,108,480 B total; 78 images, 80,216,064 B.  Every archive's
+SHA-256 and size:
+
+| # | archive | board | bytes | sha256 |
+|---|---|---|---|---|
+| 1 | `945GZM5.zip` | 945GZM5 | 782412 | `8F3CD1727FBF7ECC0425424EF8C700EE5CB7DD6FB0369E65850C3348A262809D` |
+| 2 | `MS-7246.zip` | 975X Platinum PowerUp Edition | 983025 | `8D4670F49DE4A998328CF98165A4D1BB4DBC62555D3534858E92C0ED4A3795E1` |
+| 3 | `P35NEO3-F.zip` | P35NEO3-F | 1170659 | `82D34BA5E0AC527741D08E50257A39A35B5ECB58BAE87FED944385AD58AD15A8` |
+| 4 | `MSI-P45Platinum.zip` | P45 Platinum | 1241261 | `09D4A9BABCDA0CAC2D157AAD59EC5CC1ADA4834C431C8F0F76BE40B19154BEEE` |
+| 5 | `G41M-P28.zip` | G41M-P28 | 1332687 | `B8185CBD13F4160B6566A6AC66DF3AF812EB05C642A8BF8F95108ED860423DE7` |
+| 6 | `x38_Platinum.zip` | X38 Platinum | 1230133 | `0FEC9A24C2F842B1163DF0DDCA117AF4FCB986560E835FDC6E9FE3E1D515F6D0` |
+| 7 | `G31M3-L_V2.zip` | MSI G31M3-L V2 / G31M3-LS V2 | 1217062 | `4B8050DEA87582F5FB0983B1A0CD40DE762264F9BBD6491B14DA5E20C1EB3DDA` |
+| 8 | `AW9D.zip` | AW9D | 1887341 | `6EDD5D0D453CD58176168AE996E470CDA7DCB2AF5F6B392C148342ECEA91D916` |
+| 9 | `IP35-Pro.zip` | IP35 Pro | 3298351 | `783AA5561D8396DB6B4C54597EDE744545F0C29829ABC4C55FBE7DCD65563988` |
+| 10 | `IP35P.zip` | IP35P | 2262906 | `AF867C2DEF08793C60A1F617EBD7E42C3CEC65DFA7F17E5D6B8C2360C3365EC3` |
+| 11 | `IX38_GT3.zip` | IX38 GT3 | 4748378 | `EC8E2704CAF0732CC9CA837BAD63CC5FFABB18D5888BB7F47E3B245C9CFB0B87` |
+| 12 | `IX48_GT3.zip` | IX48 GT3 | 4789614 | `BA27FCDAF5E8DECC639839C1233EFE0EB625BE13EF1E7E7FC6AD28BED655E748` |
+| 13 | `IB9.zip` | IB9 | 681776 | `DB36D9E3E44FB750F3600059B548FB741AFB20602E944BE8298B31014B51989E` |
+| 14 | `45CM.zip` | 45CM | 787820 | `D404C85079C1C4CDD53318B2A6649038DB81B1C87AD8857A1A20D2117EEC257D` |
+| 15 | `P35A.zip` | P35A | 990976 | `CCE360EFE0ACC43571FB0919ACA7948175FF5B2B46C4EAA946625BAC68A1509C` |
+| 16 | `P9657AA-8EKRS2H.zip` | P9657AA-8EKRS2H | 803718 | `7C42B200FB1636F9D81E644E3738DA8BEF6C62513666F6D5B6B5872779508187` |
+| 17 | `G41MX.zip` | G41MX | 970553 | `D7548E0ABC5204E57DA1FE9AA32BF3C34BA8A13E350BF8F3CA41452CE22DA75F` |
+| 18 | `X38A.zip` | X38A | 1154656 | `2CB69C51FFC1B0FCDF45E9D34E6E6E6FE7C141280A0039C09011CE0C9C00D59F` |
+| 19 | `G9657MA-8KS2H.zip` | G9657MA-8KS2H | 818944 | `F1E5C05C03FFF47EF885C6BE0548BB69614C9E2B9EE381FD7741F16F61EF8D54` |
+| 20 | `966PDAG.zip` | 966PDAG | 697721 | `05B7563237D0BE48F80FE747E445391CCC08B4B22FAB07D8CA8BE0F5AC2CC0D1` |
+| 21 | `XBLUE-P31.zip` | XBLUE-P31 | 905605 | `679F8C0F4F177D31E2009CC578D6EDE01269DF0888B0919D7CD3AC5669E14C1F` |
+| 22 | `BI-100.zip` | BI-100 | 741148 | `EAA9542F20E0B521C5B57D73A12C2E8329A1C8F6598C3D1726275209B41838B7` |
+| 23 | `I41M.zip` | I41M | 992729 | `8CFE4DC14A2170994D7ECD432AAB6A52005FA4E0483CB031D8A5034BE3320E75` |
+| 24 | `BI-500.zip` | BI-500 | 2157762 | `9E37324E0C333D523F56AFEB0073A8EC079B0EEB4C2DCE7C48ACC18319C10D3E` |
+| 25 | `G31MAT-A-E.zip` | G31 | 1955292 | `735C0AD507BF8B7B5FFFF926BA61619095D5C328F48933F6BC9FB6FBCF620A0D` |
+| 26 | `G41ITX-A-E.zip` | G41ITX-A-E | 1069476 | `72CFC81A4F9D85AC1894403CC6E7D9531088B2C770EB48D31E8993939D23946F` |
+| 27 | `G43-ITX.zip` | G43-ITX | 1177762 | `C1E211FFD8C5A240E98DD0A79467A3D56B9C85F8D1122E5B6AFCEB0F520218B2` |
+| 28 | `G45ITX-B-E.zip` | G45-ITX-WiFi | 2590456 | `35869EF5D536C6E3D819CC97EF24D9A75A95BA0560CE5372DA25745E4A294496` |
+| 29 | `NF630I-D-E.zip` | nForce 630i-ITX | 4668257 | `077B2F1A024E3446D3EB61FD4D307B762457968C7B64FC018EC073FA35A913E1` |
+
+Every extracted image's SHA-256 and size:
+
+| image | bytes | sha256 |
+|---|---|---|
+| `01_msi_945GZM5__ALT__v0__A7267IMS.930` | 524288 | `AA1C8B6F6ED63B9190297F9751EBA5B43FFA0E759A7F2E6F64270EEC45B5A6D5` |
+| `01_msi_945GZM5__ORIG__v0__A7267IMS.930` | 524288 | `6970435F14D422AB1DE6F43C74F3C7DF5E7E63AA1C27D13B4FDB4A2090020931` |
+| `02_msi_MS-7246__771__v0__W7246IMS.790` | 1048576 | `75321AF6F4DFD97466EF6BCB003F4F393C89699D6689C509F9A6065C7C985121` |
+| `02_msi_MS-7246__ORIG__v0__W7246IMS.790` | 1048576 | `9A5563261F7CF63549B773E794DAE8732BA9BFACCB9FCB15237E8BCA8FFBE846` |
+| `03_msi_P35NEO3-F__771__v0__bios1.bin` | 1048576 | `ED5D3C7EF669ABBB9C0C5506F17EE20177DAB29657C111EE5E7BAD22F027E007` |
+| `03_msi_P35NEO3-F__ORIG__v0__bios1.bin` | 1048576 | `82EFD4F0972672E9156270C6486EB35157BD1DA41C404EA00E9076A3BF9EE77C` |
+| `04_msi_MSI-P45Platinum__771__v0__A7512IMS.160` | 4194304 | `FB0AD051CFF2927186591A5567A837759FFB7069417C8AE46EAB96384A5F02CC` |
+| `04_msi_MSI-P45Platinum__ORIG__v0__A7512IMS.160` | 4194304 | `4000AF90F27121743034F549FF85D9E13581303324FBAA4936DC8D1B1173F2E0` |
+| `05_msi_G41M-P28__771__v0__A7592IMS.QB0` | 1048576 | `FAADC978789D5F640F22163C92F839A0C492CACDE42380B5963E3EBC638E0061` |
+| `05_msi_G41M-P28__ORIG__v0__A7592IMS.QB0` | 1048576 | `2530CB75AC5F57A007B993781A3CE07EE94ED118C6B0CAA0384A60293C2DB86E` |
+| `06_msi_x38_Platinum__771__v0__A7353IMS.150` | 1048576 | `A68F75B00AD738D8A2053B225F5F9320AD8227B2A16CB2A35291BE4C1A6EF011` |
+| `06_msi_x38_Platinum__ORIG__v0__A7353IMS.150` | 1048576 | `1D715992FBA7FF5AA72978D0AAABAEE27633B9FDA59753242024E4E42E24FA73` |
+| `07_msi_G31M3-L_V2__771__v0__A7529IMS.280-45nm` | 524288 | `CDFB27BD2FC6D6A605EFC896B3BA0490FE5847C514E12BE94F99FD556F667E76` |
+| `07_msi_G31M3-L_V2__771__v0__A7529IMS.280-65nm` | 524288 | `3B5316658961AEDA1B245885C31DCBCF4BDEBD2AFCA9D2566C9A86DEAA8F54C4` |
+| `07_msi_G31M3-L_V2__ORIG__v0__A7529IMS.280` | 524288 | `501BD47B0628C8C9908737A4F0CA97AAA3B5567C23CFC76769B5489DAC488F34` |
+| `08_abit_AW9D__771__13__AW9D_13.BIN` | 1048576 | `A225ADA218EB75027A9CFBBA7E8BFD00A85A542700531273892352866A4F4E66` |
+| `08_abit_AW9D__ORIG__13__AW9D_13.BIN` | 1048576 | `D7757A5359B71C36A40B6799FFDC05B92EE852F70AEBBE488D29866B176389A0` |
+| `08_abit_AW9D__771__17__AW9D_17.BIN` | 1048576 | `DB85897DF9C6DDE63E1CF3D8CE6D6F1653B553381FC344A014F967CA649F8E2D` |
+| `08_abit_AW9D__ORIG__17__AW9D_17.BIN` | 1048576 | `20B16B9A3453B082DA268DBB8EBB0F8E34501D75F4397B29BDA047410C11C0BE` |
+| `09_abit_IP35-Pro__771__ID14__M629B_14.BIN` | 1048576 | `069F96A7D74E93988DFE666562D3851900C18D8B8CE670E001DD76E287061693` |
+| `09_abit_IP35-Pro__ORIG__ID14__M629B_14.BIN` | 1048576 | `CC6053EF20C94A27F228F9A11B2F15241C3ADDBBFDAFDE97BBC46A1CEA7A66CB` |
+| `09_abit_IP35-Pro__771__ID17__M629B_17.BIN` | 1048576 | `14AC32436FEED379727656C41948F7DD1E09F968EE3487C3A6EE2EC32D734FCA` |
+| `09_abit_IP35-Pro__ORIG__ID17__M629B_17.BIN` | 1048576 | `84642137BD311EC5B945C83A78CF0577517DC567E3974DECB54DF2C04912625D` |
+| `09_abit_IP35-Pro__771__ID18__M629B_18.bin` | 1048576 | `C0C5FFFFB00010A980F80DD9EE5490944F5FB0038E24597693EC0D55BA646ED6` |
+| `09_abit_IP35-Pro__ORIG__ID18__M629B_18.bin` | 1048576 | `C5DCB007900235ED5618BEFF7D1C1E0572CF69DAA94E65ABB64373FBE352D13D` |
+| `10_abit_IP35P__771__v10__M724L_10.BIN` | 1048576 | `0F902D7E89403A24622EC1A0A5E4D0039C72B1562439AF8052FD3B2E56818199` |
+| `10_abit_IP35P__ORIG__v10__M724L_10.BIN` | 1048576 | `D564ECC4E61CB6E0F24780D348246A5156EE7CF8D64E6511417E39963B152EB8` |
+| `10_abit_IP35P__771__v11__M724L_11.BIN` | 1048576 | `4D81FFB50E9B60AFD1B1579D01C3B2A7653A639D89688D5E042AD391D192EA85` |
+| `10_abit_IP35P__ORIG__v11__M724L_11.BIN` | 1048576 | `42641CCBD986568B5B2031029F8950E74042ECCE11EA5EE5CD30C6681108F33B` |
+| `10_abit_IP35P__771__v16_beta__IP35P_16_Beta.bin` | 1048576 | `A852AA0EAECC277D110EFF0835F720E68D1958B25BC94789C3C8A2C9F8A7D54A` |
+| `10_abit_IP35P__ORIG__v16_beta__IP35P_16_Beta.bin` | 1048576 | `07637AFDE6D4C1E406650883A597C08B4CF7488BB20F39ABDD8A4EAF849E964C` |
+| `11_abit_IX38_GT3__771__IX38_GT3-E0_SUPPORT__M703A.bin` | 1048576 | `5F9E48D79930D6C2612D3D227BA19AD7C5ED060788F12A5BBF5C68A9770EAE9B` |
+| `11_abit_IX38_GT3__771__IX38_GT3-V10__M703A_10.BIN` | 1048576 | `07AE45A743BCE9074A69399BE3E8AA5BCF93FBFA5ADD15250DE41BFCB7ED3793` |
+| `11_abit_IX38_GT3__771__IX38_GT3-V12__M703A_12.BIN` | 1048576 | `5C7024E05D71DA616149F2500F815BC343016E2293835CB6FDD2F2CF75E0E4F9` |
+| `11_abit_IX38_GT3__771__IX38_GT3-V13__M703A_13.bin` | 1048576 | `E5216A1ADB0C195FA9ACF8569A5C822786C3CAF5BBF9802272CCFAEB6E826E4F` |
+| `11_abit_IX38_GT3__ORIG__IX38_GT3-V13__M703A_13.bin` | 1048576 | `52D540377E11E5E6A10C8F9B81E7D071FA833C09209EE890371BA21163687FF9` |
+| `12_abit_IX48_GT3__771__IX48_GT3-E0_SUPPORT__M703D.bin` | 1048576 | `ED5B4351372DD40A20878B2AF342733F04F9399D4D2B5B6EBE128AA23278AF44` |
+| `12_abit_IX48_GT3__771__IX48_GT3-V10__M703D_10.BIN` | 1048576 | `D9485FD70F6A05F1E335027BEF079EA8FBC3228FBAC23027F67D74FD56116A4C` |
+| `12_abit_IX48_GT3__771__IX48_GT3-V11__M703D_11.BIN` | 1048576 | `54900B681CFBB13A8A2FA94A84AD6267A8A82B4F8A14589FB172DD54C73B9448` |
+| `12_abit_IX48_GT3__771__IX48_GT3-V12__M703D_12.bin` | 1048576 | `EA6DD5DF9ACBD87D5EFA6944AF149B170E782307D41D90CF16159B385212281C` |
+| `12_abit_IX48_GT3__ORIG__IX48_GT3-V12__M703D_12.bin` | 1048576 | `D5B1E12A0BF478E28F790E6EE5EBE5CDBB51A41B767212C08C0EF1F75821D9D4` |
+| `13_abit_IB9__771__v0__M615B_15.BIN` | 524288 | `779D7BD2492DFD1B4E93BB3BD59C8058938C4FE62DAAF8D67A03125C18C4DDC8` |
+| `13_abit_IB9__ORIG__v0__M615B_15.BIN` | 524288 | `760106E5F644FE003CDC3460A07B232A55A9C7256620CDCB14A6E3D4BFA80C65` |
+| `14_foxconn_45CM__771__45CM__731F1P27.BIN` | 524288 | `30A005A07C860611BECF6BEAAFA0C7C84E511E05C12122AE07539E4185D77CB0` |
+| `14_foxconn_45CM__ORIG__45CM__731F1P27.BIN` | 524288 | `2A3C24CA76F1EAB5899E9662A32FB1F04B8178BD465B50155D2D73F35EE3E5B9` |
+| `15_foxconn_P35A__771__v0__6B3F1P43.ROM` | 1048576 | `40237D923E5CE870F9154A91D8B32FA27486943D046DA65721F039CCA786F1DD` |
+| `15_foxconn_P35A__ORIG__v0__6B3F1P43.ROM` | 1048576 | `3B3F12CE0656B950A5771DD7D479FC90B76B9EB9AFC34D5B2F02714413D0B65B` |
+| `16_foxconn_P9657AA-8EKRS2H__771__P9657AA-8EKRS2H__638F1P51.BIN` | 524288 | `F018329D0C4F4226B718283266F98C35F4E052B27473A357F444B2A4FBD47437` |
+| `16_foxconn_P9657AA-8EKRS2H__ORIG__P9657AA-8EKRS2H__638F1P51.BIN` | 524288 | `F2614BC8264614D403B16BDA5D09E4F2BC2247A36C90B4793D58A6DD1C6D2F3D` |
+| `17_foxconn_G41MX__771__G41MX__875F1P06.ROM` | 1048576 | `AAA11ED5F155AD0340CBC27CF109DB8C6D87472FD28BEA1E4F9029D589907AC1` |
+| `18_foxconn_X38A__771__v0__723F1P14.ROM` | 1048576 | `3D72A1AF521FC77844C9C8FF36DF7CACA1A7CBD9BD83F6EFE256D5C6B65E718A` |
+| `18_foxconn_X38A__ORIG__v0__723F1P14.ROM` | 1048576 | `EF5285B06351ABB65661BE50F492F22AA4927D57AECF08DD640FE4EE5B6F7712` |
+| `19_foxconn_G9657MA-8KS2H__771__G9657MA-8KS2H__631F1P61.BIN` | 524288 | `5D87D4AC2EDE2B04C4D81E4442D61A04990554D1A2FBFA32E0348184E4DB7012` |
+| `19_foxconn_G9657MA-8KS2H__ORIG__G9657MA-8KS2H__631F1P61.BIN` | 524288 | `23B6EB7A4E5E343459B590FEAAA7ABD515F5CEC5C0415D4D9F7B2DDF6A07DBDF` |
+| `20_jetway_966PDAG__771__v0__966PDAA6.BIN` | 524288 | `69D649CC47E2B0CE976E38111010234DEABD088D56065B47B1B066944546D84A` |
+| `20_jetway_966PDAG__ORIG__v0__966PDAA6.BIN` | 524288 | `ABFF30B588C9953437A7F03E79155B52BDC563B91DED37EC91926E5367F2E7C3` |
+| `21_jetway_XBLUE-P31__771__v0__XBP31A02.BIN` | 1048576 | `C9E36B588B3A41C6B158BC4686F1218A30BD8643B8FF405A42177185ADCB15D6` |
+| `21_jetway_XBLUE-P31__ORIG__v0__XBP31A02.BIN` | 1048576 | `0E1EE58D09109570885F3C4ACF44C23287F6E765DB0EDE726C277758D20DCCF1` |
+| `22_jetway_BI-100__771__BI-100__B100KUJ2.BIN` | 1048576 | `6D63C896565BF6EAAD261535040A3C0A4DDA53B6DAA6411FF8A5033FEED28EB1` |
+| `22_jetway_BI-100__ORIG__BI-100__B100KUJ2.BIN` | 1048576 | `201C7B1876D585496A21E619DA7DB958CCC6601C02553272601B3C80B180104D` |
+| `23_jetway_I41M__771__I41M__HTI4MA04.ROM` | 1048576 | `7DFCEAB9DFA8AEA130E55372F3A0A809BFAEEF3524944804C5F3018DF6282D89` |
+| `23_jetway_I41M__ORIG__I41M__HTI4MA04.ROM` | 1048576 | `E6B138D3B32A2DBA0E50DE9F610B9BC98B5586EEA109580EFD6169D94E48E25C` |
+| `24_jetway_BI-500__771__v0__BI5X0KA5.BIN` | 1048576 | `282A480AE82F3A2A5D96A40749E1396944B0F8F7521292CDFC15BCFA044D5D4E` |
+| `24_jetway_BI-500__771__v0__BI5X0KA5.ROM` | 1048576 | `2FAFB28BAB7517F8DE86654E00FD5AE67811420747C1CA2B706B0A6BF9174884` |
+| `24_jetway_BI-500__ORIG__v0__BI5X0KA5.BIN` | 1048576 | `A4BB422DEAAE5512E416A6BA0569B050B7B6ACFB6448777E04BE1FD5E4FC5C11` |
+| `24_jetway_BI-500__ORIG__v0__BI5X0KA5.ROM` | 1048576 | `E32468BEDC73F66113D6D9AB77E1D632196AFEF0A764FEA19C1125CB824B587C` |
+| `25_zotac_G31MAT-A-E__771__G31MAT-A-E__I0424FZT.BIN` | 1048576 | `407EE448060532F78D8E4BE6A545145B4167593F5843EB9DDCB9C02252B54020` |
+| `25_zotac_G31MAT-A-E__ALT__G31MAT-A-E-ae4__I0424FZT.BIN` | 1048576 | `4D80A9F190156223CC257D1CABE5F04A7CE1576D11D6F8DB6FF2D3DFF03D824A` |
+| `26_zotac_G41ITX-A-E__771__v0__I0222FZT.rom` | 1048576 | `9F96C642047021A7F0536457D3A96003718CBE37709308F27B863AD65B3C4FFB` |
+| `26_zotac_G41ITX-A-E__ORIG__v0__I0222FZT.rom` | 1048576 | `CC46E160FAFEF36F8DFDF7C7BF31DCD92D8F487247BA47959F621508766738D4` |
+| `27_zotac_G43-ITX__771__v0__I1218FZT.BIN` | 1048576 | `D500FCD6BC5E77F192797C398326F562F5EE94381A14A7568BE1DD7055783DF9` |
+| `27_zotac_G43-ITX__ORIG__v0__I1218FZT.BIN` | 1048576 | `49EAFB86628F50EAC2A072418548D184AC66EEDD936C177D00C0FC3BAAB537A0` |
+| `28_zotac_G45ITX-B-E__771__G45ITX-B-E__I1101FZT.rom` | 1048576 | `3BDA92290A46695AEA9DE69F33A60135BAC6AB7B26E13B0B990F11870AEC7F37` |
+| `28_zotac_G45ITX-B-E__ALT__G45ITX-B-E-A135_(G45)_1011__I1101FZT.rom` | 1048576 | `BEA8E7E429658B14D2F98A1FB3CAF24B115CB76586FB71E7F595B0B51E9F5897` |
+| `29_zotac_NF630I-D-E__771__NF630I-D-E__N1217_Zb.BIN` | 1048576 | `A1564D0CCF27862F57D572D0415EE4444C9A41095D4264E40AD1B2DEFA8DC28A` |
+| `29_zotac_NF630I-D-E__771__NF630I-D-E__N1217_Zc.BIN` | 1048576 | `7AF5E0F52CB94FC12DFDA7EE98188086201B97C956140148C0883428EED1D4A2` |
+| `29_zotac_NF630I-D-E__ALT__NF630I-D-E-AF3__N1217_Zb.BIN` | 1048576 | `454671B6E8412E8089C385A3851C04AADBE65D1920B8B780295CB1E3133CC3BA` |
+| `29_zotac_NF630I-D-E__ALT__NF630I-D-E-AF3__N1217_Zc.BIN` | 1048576 | `5988B4185E1A30885CDE712FA782A4B4A4D7641A66E08E436787FDF71B64E66F` |
+
+No ROM left `tmp/`; nothing in this section is committed except this text and the
+hash tables.  The analysis is read-only: `corpus_vtx_analyse.py` hashes every
+image before and after the run and fails if a hash changes — **all 106
+`rom_unchanged` flags are true**, every verdict exited 0, and the slowest image
+took well under a second.  Reproduction:
+
+```
+python tools/bios/corpus_vtx_analyse.py --manifest tmp/bios2/manifest_all.json \
+    --out tmp/bios2/results_all.json --markdown tmp/bios2/results_all.md
+```
+
+The sample was fetched with a plain `curl` client at 1.2 s intervals
+(`tmp/fetch_sample.py`); the archive list is `vtx_lga775_offered.csv` rows, and
+the eight columns of §11.3 come from the analyser's own `analyse` output.
+
