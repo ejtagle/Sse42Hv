@@ -603,12 +603,13 @@ sample.
    the confirmation remains a CMOS flip, cold boot and
    `rdmsr(0xC0010114)`/`EFER.SVME`.  The ALive answer claims there is **no**
    CMOS byte to flip; confirming that is the same measurement.
-2. **The Gigabyte bit is not derived.**  The writer is now found and attributed
-   (2 paths on the UD4P and six S2H revisions, 1 on F3/F4/F5/F7), but its gate
-   operand is `BE imm16` (`mov si,<setup operand>`) and its encoding is still
-   not decoded, so no CMOS byte/bit is claimed for those 17 images.  This is now
-   a named parser gap (`REFUSED_AMD_GATE_SHAPE`), not a scan gap: the first-run
-   `REFUSED_AWARD_NEEDS_FSEG` is gone.
+2. **The Gigabyte bit is derived, and it is one bit for all 17.**  The gate
+   operand is the offset of a 25-byte Award item record, not a setup token;
+   section 9 decodes the callee and derives **standard CMOS 0x60, bit 7,
+   mask 0x0080** on every one of the 17 ROMs, outside the 0x2E/0x2F sum.
+   What is still *inferred* is the option polarity: the branch is proved,
+   but the label of each option value is not read out of the menu strings.
+   And, as item 1 says, no bit has been flipped on hardware.
 3. **The ALive `NO_GATE` is firmware-proved, not silicon-proved.**  The image
    tests `CPUID.80000001H:ECX[2]`, titles the item and never writes `VM_CR`;
    the answer now derives from those three facts.  What remains is the cold
@@ -659,6 +660,260 @@ The Intel control run is
 
 `doc_data.json` holds the fields used to render this report; the full SHA-256
 of every input and ROM is in the appendices.
+
+---
+
+## 9. The fourth gate shape: an Award item-record selector
+
+**Status:** branch `bios/amd-v-enable`, analyser result version 4 (the answer
+shape is unchanged; only a new gate source and a new refusal code were added).
+Every number below is the committed analyser's output on the named, hashed ROM
+from `tmp/amd_batch/roms/`.
+
+### 9.1 The operand is not a token. It is a record offset.
+
+§4.2/§4.3 called the operand a "16-bit setup operand whose encoding has not been
+decoded". It is decoded now, and the reading in those sections was wrong in one
+respect: **the operand drift is not operand drift at all.** The operand is the
+**byte offset of the 25-byte `sysbiosMenuStruct` record** for the AMD item
+inside the image's own F-segment item table, and it moves between releases
+because the table is re-laid-out, not because the item or its bit changed.
+
+The proof is structural and holds on all 17 ROMs: every operand lands exactly on
+a 25-byte phase inside a page range that the image's **own** page table names
+(the pointer is the u16 at member offset `0x1F85D`, F000:F85D), and every
+resolved record carries the same, sane contents:
+
+```
+record +0x00 status   0x0000     (neither STATUS_ITEMDISABLE 0x0008 nor STATUS_HIDDEN 0x8000)
+record +0x02 label index,  +0x03 label group   -> "Virtualization"
+record +0x08 cmosIndex 0x60
+record +0x09 cmosMask  0x0080     (bit 7)
+record +0x0D/+0x0F itemMin/itemMax  0/1
+```
+
+A 16-bit setup token has no reason to land on a 25-byte phase of a page table,
+17 times out of 17, with identical record contents.
+
+### 9.2 The callee, decoded
+
+The gate, from the decoded `0x5000` member of GA-MA790XT-UD4P F4
+(`M79XTUD4.BIN`, 131,072 bytes):
+
+```
+E000:44DD  74 52                je   0x4531            ; CPUID.1 feature test
+E000:44DF  BE 46 12             mov  si,0x1246         ; <- the operand
+E000:44E2  E8 4C 45             call 0x8A31            ; the far-call thunk
+E000:44E5  0A C0                or   al,al
+E000:44E7  74 25                je   0x450E             ; item 0 -> SVMDIS path
+E000:44E9  66 B9 14 01 01 C0    mov  ecx,0xC0010114    ; writer 0: btr4/bts3 -> 0x08
+E000:44EF  0F 32                rdmsr
+E000:44F1  66 0F BA F0 04       btr  eax,4
+E000:44F6  66 0F BA E8 03       bts  eax,3
+E000:44FB  0F 30                wrmsr
+...
+E000:451D  66 B9 14 01 01 C0    mov  ecx,0xC0010114    ; writer 1: bts4/bts3 -> 0x18
+E000:4523  0F 32                rdmsr
+E000:4525  66 0F BA E8 04       bts  eax,4
+E000:452A  66 0F BA E8 03       bts  eax,3
+E000:452F  0F 30                wrmsr
+```
+
+`E000:8A31` is a stub in the E-segment's call table:
+
+```
+E000:8A31  68 24 18             push 0x1824
+E000:8A34  E8 15 4C             call 0xD64C
+E000:8A37  C3                   ret
+E000:D64C  68 31 73 0E 68 00 F0 68 30 73   push 0x7331; push cs; push 0xF000; push 0x7330
+E000:D656  EB 0E                jmp  0xD666
+E000:D666  50 9C FA             push ax; pushf; cli
+E000:D669  87 EC                xchg sp,bp
+E000:D66B  8B 46 08             mov  ax,[bp+8]          ; the caller's cs
+E000:D66E  87 46 0E             xchg [bp+0xE],ax        ; swap in the pushed offset
+E000:D671  89 46 08             mov  [bp+8],ax
+E000:D674  87 EC 9D 58 CB       xchg sp,bp; popf; pop ax; retf
+```
+
+which far-transfers to `F000:7330` — a bare `C3` whose `ret` **pops the pushed
+0x1824 as the target**, leaving `F000:7331` (`CB`) as the procedure's far
+return. So the real callee of the gate is `F000:1824`, and it is another stub:
+
+```
+F000:1824  68 6A 30             push 0x306A
+F000:1827  E8 1B 5B             call 0x17345
+F000:182A  C3                   ret
+F000:7345  EA 01 41 00 20       ljmp 0x2000:0x4101
+```
+
+**Segment 0x2000 is not in the flash image.** It is the setup engine's RAM
+segment: installed Award 6.00PG copies the module that holds the item table
+there and runs it with `DS = 0x2000` and with `SI` as an offset into it. The
+image proves that itself, inside `ggroup.bin` (type `0x403B`), whose item getter
+is the routine the `mov si,<record>` calling convention feeds:
+
+```
+031F6  1E                push ds
+031F7  68 00 F0          push 0xF000
+031FA  1F                pop  ds                 ; DS = F000: the item table
+031FB  8B 44 13          mov  ax,[si+0x13]       ; biosDefaultIdx
+031FE  F7 04 08 00       test word [si],8        ; STATUS_ITEMDISABLE
+03202  75 10             jne  0x3214             ; disabled -> the default
+03204  8A 44 08          mov  al,[si+8]          ; cmosIndex
+03207  FE C0             inc  al
+03209  E8 14 FC          call 0x2E20             ; read CMOS[index+1]
+0320C  8A E0             mov  ah,al
+0320E  8A 44 08          mov  al,[si+8]          ; cmosIndex
+03211  E8 0C FC          call 0x2E20             ; read CMOS[index]
+03214  E8 02 00          call 0x3219
+03217  1F                pop  ds
+03218  C3                ret
+03219  51                push cx
+0321A  8B 4C 09          mov  cx,[si+9]          ; cmosMask
+0321D  E3 0A             jcxz 0x3229
+0321F  23 C1             and  ax,cx              ; value &= mask
+03221  D1 E9             shr  cx,1
+03223  72 04             jb   0x3229
+03225  D1 E8             shr  ax,1               ; value >>= lowest_set_bit
+03227  EB F8             jmp  0x3221
+03229  59                pop  cx
+0322A  C3                ret
+```
+
+So the arithmetic is a **record lookup**, not the AMI token arithmetic:
+
+```
+byte   = record[+8]                        (cmosIndex, 0..0xFF flat table)
+mask   = u16 at record[+9]                 (cmosMask)
+value  = (CMOS[byte+1] << 8 | CMOS[byte]) & mask
+value >>= lowest_set_bit(mask)
+if (record[+0] & 0x0008) value = record[+0x0D]   (STATUS_ITEMDISABLE)
+```
+
+The same calling convention is used by the setup engine itself: `ggroup.bin`
+0x2E07 is `mov si,0x1246; lcall 0x2000,0x34E0` — **the same 0x1246 record
+offset, into the same 0x2000 segment.** That is the independent corroboration
+that `SI` is a record offset and that the getter above is the routine family.
+
+**Is this Gigabyte-specific?** No. The record layout, the page table, the
+`add bx,0x19` stride and the getter arithmetic are the Award 6.00PG setup-item
+format — the same format this project already reads for the Intel VT-x item
+(`docs/AWARD_PHOENIX_VTX_TRACE.md` §6, where the ASUS Award build's getter is
+`F000:0E30`/`F000:0E0C` with exactly this `([cmosIndex] & cmosMask) >> bit`
+arithmetic and the same `STATUS_ITEMDISABLE` override). What is specific to
+these images is only **where** the record selector appears (in the `0x5000`
+member's AMD gate) and the RAM-segment indirection in the callee chain.
+
+### 9.3 The shape, as implemented
+
+`VTX_AMD_GATE_AWARD_RECORD` (`"award-record"`) is a fourth `VTX_AMD_GATE_SOURCE`.
+`AmdFindGate` recognises it as `BE imm16` (a `mov si,<imm16>`, i.e. a setup
+operand in a register **narrower than AX**) followed at +3 by `E8 rel16` or
+`9A`, with the immediate below `0x10000` (only an F-segment offset can be a
+record), scored by distance to the writer exactly like the other three shapes.
+
+The conversion is a **distinct converter**, not the AMI one, and it is applied
+in `AmdApplyAward` because that is where the page table and the decoded members
+live. All four legs must hold, and each has a named failure:
+
+| leg | what must be true | refusal if not |
+|---|---|---|
+| record | the operand is a 25-byte phase inside a page the image's own table names | `REFUSED_AMD_RECORD_SHAPE` |
+| record | the record is not `STATUS_ITEMDISABLE` and its mask is non-zero, one byte wide | `REFUSED_AMD_RECORD_SHAPE` |
+| getter | a decoded member carries the getter's arithmetic (`mov al,[si+8]`, `mov cx,[si+9]`, `and ax,cx`/`shr cx,1`, `ret`) | `REFUSED_AMD_RECORD_SHAPE` |
+| claim | no other record of the table claims the same CMOS bit | `REFUSED_AMD_MAP_COLLIDES` |
+
+The getter is searched by **shape, not by member name and not by offset**,
+because the carrier differs between releases (F8/F9b have no `awardext.rom` at
+all). The AMI token converter is never consulted for this shape: it would decode
+`0x1246` as byte `0x48`/bit 6, which is a plausible lie.
+
+The item's label is not taken from a pool-wide scan either. The record carries
+its own `(index, group)` selector at +2/+3, and that selector is resolved
+through `_EN_CODE.BIN`'s group directory — the same index space the Intel item
+route uses. This matters on the real pools: F4i/F10 write the label as
+`... 0x01 "Virtualization" 0x00`, so a scan that requires a NUL before the
+string misses it, while the selector reaches it exactly.
+
+**Polarity.** The two VM_CR writers of a shared gate sit one per path, so the
+`je` target of the first writer is past *its own* `wrmsr`. `AmdFindGate` now
+walks an `award-record` branch target forward to the next VM_CR site before
+deciding which path sets SVMDIS; without that the first writer would call its
+sibling path "no writer" and the ambiguity gate would refuse valid boards. The
+direction is unchanged for the other three shapes.
+
+### 9.4 The 17 boards
+
+Uniform result: **standard CMOS byte `0x60`, bit 7, mask `0x0080`, one bit.**
+The operand (record offset) and the writer count are what move.
+
+| board | rev | operand = record | writers | `VM_CR` | gate value 0 selects |
+|---|---|---:|---:|---|---|
+| GA-MA790XT-UD4P | F4 | `0x1246` | 2 | `0x08` / `0x18` | SVMDIS (`0x18`) |
+| GA-MA790XT-UD4P | F4i | `0x11C9` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA790XT-UD4P | F5 | `0x11CD` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA790XT-UD4P | F6 | `0x11CD` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA790XT-UD4P | F7 | `0x11E1` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA790XT-UD4P | F8 | `0x1163` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA790XT-UD4P | F9b | `0x1163` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA78GM-S2H | F1 | `0x155F` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA78GM-S2H | F2 | `0x157F` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA78GM-S2H | F3 | `0x163F` | 1 | `0x18` (only) | SVMDIS |
+| GA-MA78GM-S2H | F4 | `0x15D8` | 1 | `0x18` (only) | SVMDIS |
+| GA-MA78GM-S2H | F5 | `0x15E6` | 1 | `0x18` (only) | SVMDIS |
+| GA-MA78GM-S2H | F7 | `0x163D` | 1 | `0x18` (only) | SVMDIS |
+| GA-MA78GM-S2H | F8 | `0x145A` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA78GM-S2H | F10 | `0x12FD` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA78GM-S2H | F11 | `0x12FD` | 2 | `0x08` / `0x18` | SVMDIS |
+| GA-MA78GM-S2H | F12b | `0x12E9` | 2 | `0x08` / `0x18` | SVMDIS |
+
+`0x18` = SVMDIS (bit 4) + LOCK (bit 3), the locked-off state; `0x08` = LOCK only.
+The four one-writer revisions (F3/F4/F5/F7 of the S2H) keep the disable path and
+drop the enable path's `VM_CR` write entirely — recorded, not smoothed over.
+
+**Checksum coverage.** The Award `0x2E/0x2F` shape matcher (`AwardFindChecksum`)
+locates one loop per image: window **`0x10..0x2C`**, storage `0x2E`/`0x2F`,
+29 bytes summed, no exclusions. The derived byte `0x60` is **outside** that
+window, so `coverage_covers_target = 0` and **the flip needs no checksum
+update** — the same outcome as the Intel Award route's `0x44` item, and for the
+same reason: Award's `0x2E/0x2F` sum only covers the packed setup area.
+
+### 9.5 Fixtures and the delta
+
+Five synthetic fixtures (`tools/bios/mk_vtx_fixture.py`), each isolating one leg:
+
+| fixture | what it is | expected |
+|---|---|---|
+| `award_amd_record.rom` | page-table record + getter + label selector + 2 writers | **ANSWER** `0x60`/bit 7/`0x0080`, `award-record` |
+| `award_amd_record_no_writer.rom` | the same shape, no `VM_CR` write | refuses, no AMD target |
+| `award_amd_record_no_getter.rom` | record + writers, no member carries the getter | `REFUSED_AMD_RECORD_SHAPE` |
+| `award_amd_record_bad_operand.rom` | operand inside the page but 3 bytes off the 25-byte phase | `REFUSED_AMD_RECORD_SHAPE` |
+| `award_amd_record_collides.rom` | a second record claims `0x60`/`0x0080` | `REFUSED_AMD_MAP_COLLIDES` |
+
+**Fixture matrix:** 882 checks, 0 failures (was 856/0 before this change).
+
+**34-ROM batch** (same hashes in and out, all 34 ROMs unchanged):
+
+| | before this change | after |
+|---|---:|---:|
+| answers | 16 | **33** |
+| `REFUSED_AMD_GATE_SHAPE` | 17 | 0 |
+| `REFUSED_AMI_NO_WRITER` | 1 | 1 |
+
+Only the 17 Gigabyte rows moved. 880GM-LE ×7, ALiveNF6G-DVI ×7 and P965 ×2 are
+byte-identical to their previous rows.
+
+**Intel control** (`tmp/fc/manifest_all.json`, 1287 rows, 1288 cores):
+
+```
+1287 rows in, 1287 rows out; 1288 cores in, 1288 cores out
+1229 answers before, 1229 after
+0 summary-field differences; 0 value-field differences
+0 new value keys; 0 dropped value keys; 0 rows whose ROM hash changed
+```
+
+`docs/VTX_ROM_ANALYSER.md` lists the gate shapes; it gains `award-record`.
+
 
 ---
 

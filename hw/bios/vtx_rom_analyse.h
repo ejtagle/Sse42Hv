@@ -25,8 +25,9 @@
   The AMI token arithmetic, the Award item records, the CMOS checksum locator,
   the bank route and the setup-item map are properties of the image, so both
   targets reuse them.  The AMD gate reader is new: a token read, a direct
-  `mov ax,(mask << 8) | index; call <CMOS helper>`, or an inline
-  `mov al,index; out 0x70; in 0x71; bt`.
+  `mov ax,(mask << 8) | index; call <CMOS helper>`, an inline
+  `mov al,index; out 0x70; in 0x71; bt`, or an Award item-record selector
+  (`mov si,<record offset>; call <item getter>`).
 
   IMPLEMENTED AS VERSION 4.  See docs/AMD_SVM_ROM_ANALYSIS.md for the real
   K8/K10 images and docs/VTX_ROM_ANALYSER.md for the Intel milestone.
@@ -218,10 +219,21 @@ typedef enum {
     CMOS_IMM    a BIOS reads the item directly, with the byte in AL and the mask
                 in AH: `mov ax,(mask << 8) | index; call <CMOS helper>`;
     CMOS_INLINE the read is inline: `mov al,<index>; out 0x70; in al,0x71;
-                bt ax,<bit>` (or `test al,<mask>`).
+                bt ax,<bit>` (or `test al,<mask>`);
+    AWARD_RECORD
+                a BIOS loads the **byte offset of a 25-byte Award
+                `sysbiosMenuStruct` record** into SI (`mov si,<imm16>`) and
+                calls the setup engine's item getter.  This is the fourth
+                measured shape and it is a *record lookup*, not token
+                arithmetic: the getter reads `cmosIndex` at record +8 and
+                `cmosMask` at +9, reads the 16-bit CMOS word at that index and
+                returns `(word & mask) >> lowest_set_bit(mask)`; when
+                `status & 8` (ITEMDISABLE) it returns `biosDefaultIdx` at
+                +0x13 instead of the CMOS value.
 
-  CMOS_IMM and CMOS_INLINE are not token reads, so there is no token arithmetic
-  to prove; the byte and mask are the instruction's own immediates.  The
+  CMOS_IMM, CMOS_INLINE and AWARD_RECORD are not token reads, so there is no
+  token arithmetic to prove; the byte and mask are the instruction's own
+  immediates (CMOS_IMM), or the record's own fields (AWARD_RECORD).  The
   checksum locator and the setup-item map still run unchanged, because those
   are properties of the image, not of the gate.
 **/
@@ -229,7 +241,8 @@ typedef enum {
   VTX_AMD_GATE_NONE = 0,
   VTX_AMD_GATE_TOKEN,
   VTX_AMD_GATE_CMOS_IMM,
-  VTX_AMD_GATE_CMOS_INLINE
+  VTX_AMD_GATE_CMOS_INLINE,
+  VTX_AMD_GATE_AWARD_RECORD
 } VTX_AMD_GATE_SOURCE;
 
 /**
@@ -437,6 +450,7 @@ typedef enum {
   VTX_REFUSED_AMD_NO_VM_CR_WRITER,     ///< VM_CR is read but never written, and no SVM CPUID test
   VTX_REFUSED_AMD_NO_SVM_CPUID,        ///< no CPUID.80000001H:ECX[2] test proves CPU capability
   VTX_REFUSED_AMD_GATE_SHAPE,          ///< a VM_CR writer exists but no setup-item gate is in its shape
+  VTX_REFUSED_AMD_RECORD_SHAPE,        ///< an award-record gate: the operand is not a proven item record, or the image's item getter is absent
   VTX_REFUSED_AMD_AMBIGUOUS_WRITER,    ///< two VM_CR writers disagree on the gate bit
   VTX_REFUSED_AMD_NO_ITEM_STRING,      ///< the AMD item title is absent from the image's strings
   VTX_REFUSED_AMD_CHECKSUM_NOT_COVER,  ///< the gate byte is inside the image's exclusion table
@@ -498,7 +512,7 @@ typedef struct {
   //
   // --- the answer ---
   //
-  UINT16       SetupToken;         ///< the mov ax,<imm16> the writer loads
+  UINT16       SetupToken;         ///< the imm16 the gate loads (AMI token, or the award-record offset)
   UINT8        FieldWidth;         ///< token width in bits (0 means 16)
   VTX_CMOS_BANK Bank;
   UINT8        CmosIndex;          ///< port index inside the bank
@@ -843,7 +857,7 @@ VtxProvenanceName (
 
 /**
   The static name of an AMD gate source (never NULL):
-  "none", "token", "cmos-imm", "cmos-inline".
+  "none", "token", "cmos-imm", "cmos-inline", "award-record".
 **/
 CONST CHAR8 *
 VtxAmdGateName (

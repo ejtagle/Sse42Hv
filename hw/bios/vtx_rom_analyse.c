@@ -601,10 +601,11 @@ VtxFindTitleString (
   already been proved from the image's own code.  The writer is the evidence;
   this title is corroboration.
 
-  Only the two `Virtualization Tech*` bodies qualify, unprefixed.  The short
-  forms ("VT", "Vanderpool") and the vendor-prefixed spellings are not this
-  rule: a two-letter string is too weak to corroborate a field that decides
-  whether the item is reported visible.
+  Only the two `Virtualization Tech*` bodies and the single-word
+  `Virtualization` label qualify, unprefixed.  The short forms ("VT",
+  "Vanderpool") and the vendor-prefixed spellings are not this rule: a
+  two-letter string is too weak to corroborate a field that decides whether the
+  item is reported visible.
 **/
 STATIC
 BOOLEAN
@@ -632,6 +633,19 @@ VtxTitleIsGenericVtx (
   }
   if ((Len == 19) &&
       VtxEqualsNoCase (Text, (CONST UINT8 *)"Virtualization Tech", 19))
+  {
+    return TRUE;
+  }
+  //
+  // The Gigabyte K8/K10 builds title the AMD item with the single word
+  // `Virtualization`, and put `Hardware assisted Virtualization Technology
+  // which help improve...` in the *help* string.  The label is a complete,
+  // NUL-terminated string and the help sentence is a different one, so
+  // whole-string equality keeps them apart; the help sentence is 120+ bytes
+  // and can never match a 14-byte comparison.
+  //
+  if ((Len == 14) &&
+      VtxEqualsNoCase (Text, (CONST UINT8 *)"Virtualization", 14))
   {
     return TRUE;
   }
@@ -4721,6 +4735,46 @@ AmdFindGate (
     }
   }
 
+  //
+  // 3. Award item-record gate: `mov si,<imm16>; call <item getter>`.
+  //
+  // The operand is neither a token nor a `(mask << 8) | index` pair: it is the
+  // byte offset of a 25-byte sysbiosMenuStruct inside the image's own item
+  // table, and the callee is the setup engine's item getter, which reads
+  // cmosIndex at record +8 and cmosMask at +9.  The shape is recognised here
+  // and proved in AmdApplyAward, where the page table and the decoded members
+  // are available: the offset must land on a record of a page the image itself
+  // names, and the getter's arithmetic must be present in the image.  Only an
+  // F-segment offset can be a record, so anything >= 0x10000 is not this shape.
+  //
+  for (At = From; (At + 6) <= To; At++) {
+    if (Code[At] != 0xBE) {
+      continue;
+    }
+    CallAt = At + 3;
+    if ((Code[CallAt] != 0xE8) && (Code[CallAt] != 0x9A)) {
+      continue;
+    }
+    Imm = (UINT32)Code[At + 1] | ((UINT32)Code[At + 2] << 8);
+    if (Imm >= 0x10000u) {
+      continue;
+    }
+    Distance = (At > Site) ? (At - Site) : (Site - At);
+    if (Distance < BestDistance) {
+      BestDistance       = Distance;
+      Writer->GateSite   = At;
+      Writer->TestSite   = (Code[CallAt] == 0xE8) ? (CallAt + 3u) : (CallAt + 5u);
+      Writer->Token      = (UINT16)Imm;
+      Writer->GateReader = 0;
+      if (Code[CallAt] == 0x9A) {
+        Writer->GateReader = ((UINT32)VtxLe16 (Code + CallAt + 3) << 4) |
+                             (UINT32)VtxLe16 (Code + CallAt + 1);
+      }
+      Writer->Source     = (UINT8)VTX_AMD_GATE_AWARD_RECORD;
+      Found              = TRUE;
+    }
+  }
+
   if (!Found) {
     return FALSE;
   }
@@ -4740,6 +4794,36 @@ AmdFindGate (
       TargetOffset = AmdBranchTarget (BranchAt, Code[BranchAt + 1], CodeSize);
       if (AmdPathSetsSvmd (Code, CodeSize, TargetOffset, Wrmsr)) {
         Writer->GateValue = TrueValue;
+      } else if (Writer->Source == (UINT8)VTX_AMD_GATE_AWARD_RECORD) {
+        //
+        // The award-record gate is one two-path construct whose two VM_CR
+        // writers sit one per path, so a branch target past *this* writer's
+        // wrmsr still names this gate's other path.  Walk that path to the
+        // next VM_CR site at or after it before deciding the direction; the
+        // first `wrmsr` after the target is the wrong bound, because the other
+        // path writes EFER (0xC0000080) before it writes VM_CR.
+        //
+        UINT32  Scan;
+        UINT32  NextSite;
+        UINT32  Bound;
+        UINT32  Length;
+
+        NextSite = VTX_OFFSET_NONE;
+        for (Scan = TargetOffset; (Scan + 5) <= CodeSize; Scan++) {
+          if (AmdVmCrAt (Code, CodeSize, Scan, &Length)) {
+            NextSite = Scan;
+            break;
+          }
+        }
+        Bound = (NextSite == VTX_OFFSET_NONE) ? VTX_OFFSET_NONE :
+                AmdFindWrmsr (Code, CodeSize, NextSite);
+        if ((Bound != VTX_OFFSET_NONE) && (Bound > TargetOffset) &&
+            AmdPathSetsSvmd (Code, CodeSize, TargetOffset, Bound))
+        {
+          Writer->GateValue = TrueValue;
+        } else {
+          Writer->GateValue = (UINT8)(1u - TrueValue);
+        }
       } else {
         Writer->GateValue = (UINT8)(1u - TrueValue);
       }
@@ -5765,6 +5849,56 @@ typedef struct {
   BOOLEAN  Lh5;
 } VTX_AWARD_MEMBER;
 
+//
+// Gigabyte's 6.00PG builds do not carry a 0x40B5 `_ITEM.BIN` member.  They
+// embed the 25-byte records and their page table in the F-segment half of the
+// 0x5000 System BIOS member: the 131072-byte component is E000:0000..E000:FFFF
+// followed by F000:0000..F000:FFFF, the page-table pointer is the u16 at member
+// offset 0x1F85D (F000:F85D), and the 6-byte page entries address records at
+// F000:start.  Both the Intel item route and the AMD item-record gate use these
+// two constants, so they are defined before either of them.
+//
+#define VTX_AWARD_FSEG_BASE       0x10000u
+#define VTX_AWARD_FSEG_PAGE_PTR   0x1F85Du
+#define VTX_AWARD_FSEG_RECORD     25u
+#define VTX_AWARD_MAX_PAGES       64u
+#define VTX_AWARD_MAX_GROUPS      32u
+
+//
+// The `_EN_CODE.BIN` group directory is the index space the item records use
+// (a record's label selector is `(index, group)`, a byte pair).  Its parsers sit
+// further down, next to the Intel item route; the AMD item-record gate resolves
+// the same selector, so they are forward-declared here.
+//
+STATIC
+BOOLEAN
+AwardMemberByType (
+  IN  CONST VTX_AWARD_MEMBER  *Members,
+  IN  UINT32                  MemberCount,
+  IN  UINT16                  TypeId,
+  OUT UINT32                  *Index
+  );
+
+STATIC
+BOOLEAN
+AwardEnGroupDirectory (
+  IN  CONST UINT8  *En,
+  IN  UINT32       EnSize,
+  OUT UINT32       *Tables,
+  OUT UINT32       *GroupCount
+  );
+
+STATIC
+BOOLEAN
+AwardGroupString (
+  IN  CONST UINT8  *En,
+  IN  UINT32       EnSize,
+  IN  UINT32       Table,
+  IN  UINT32       Index,
+  OUT UINT32       *Offset,
+  OUT UINT32       *Length
+  );
+
 /**
   Classify the item titles an Award string pool carries.
 
@@ -5836,6 +5970,389 @@ AwardHasOnlyAmdTitle (
 }
 
 /**
+  Resolve one F-segment offset to a 25-byte setup-item record, using the image's
+  own page table.
+
+  This is the AMD twin of AwardFindItemInEmbeddedTable's record walk, and the
+  difference is deliberate: the Intel route *searches* for the record whose
+  label selector resolves to the VT-x title, while the AMD gate is *handed* a
+  record offset by the code (`mov si,<imm16>`).  So the question here is not
+  "which record is the VT item" but "is this offset a record of a page this
+  image names at all" - which is the property that makes the operand a record
+  selector rather than a setup token.
+
+  The page table is not assumed: the pointer and every row come from the image.
+  A record is inside a page only when `(offset - start) % 25 == 0`, which is the
+  stride the image's own walker uses (`add bx,0x19`).
+
+  @param[out] Start   F-segment offset of the page the record lives in (inclusive)
+  @param[out] End     its end (exclusive)
+  @retval TRUE        the offset is a record of this image's table
+**/
+STATIC
+BOOLEAN
+AwardFsegRecordAt (
+  IN  CONST UINT8  *Sys,
+  IN  UINT32       SysSize,
+  IN  UINT32       RecordOffset,
+  OUT UINT8        *CmosIndex,
+  OUT UINT16       *CmosMask,
+  OUT UINT16       *Status,
+  OUT UINT16       *ItemMin,
+  OUT UINT16       *ItemMax,
+  OUT UINT8        *LabelIndex,
+  OUT UINT8        *LabelGroup,
+  OUT UINT32       *PageStart,
+  OUT UINT32       *PageEnd
+  )
+{
+  UINT32  Pointer;
+  UINT32  Row;
+  UINT32  At;
+  UINT32  Start;
+  UINT32  End;
+  UINT32  Record;
+
+  if ((Sys == NULL) || (SysSize < (VTX_AWARD_FSEG_PAGE_PTR + 2)) ||
+      (RecordOffset >= 0x10000u))
+  {
+    return FALSE;
+  }
+  Pointer = VtxLe16 (Sys + VTX_AWARD_FSEG_PAGE_PTR);
+  if ((Pointer == 0) || (Pointer >= 0xFFF0u)) {
+    return FALSE;
+  }
+  At    = VTX_AWARD_FSEG_BASE + Pointer;
+  *PageStart = VTX_OFFSET_NONE;
+  *PageEnd   = VTX_OFFSET_NONE;
+  for (Row = 0; Row < VTX_AWARD_MAX_PAGES; Row++) {
+    if ((At + 6) > SysSize) {
+      return FALSE;
+    }
+    Start = VtxLe16 (Sys + At);
+    End   = VtxLe16 (Sys + At + 2);
+    if (Start == 0xFFFFu) {
+      break;
+    }
+    if ((End < Start) || (((End - Start) % VTX_AWARD_FSEG_RECORD) != 0) ||
+        (End > 0x10000u))
+    {
+      return FALSE;
+    }
+    if ((VTX_AWARD_FSEG_BASE + End) > SysSize) {
+      return FALSE;
+    }
+    if ((RecordOffset >= Start) && (RecordOffset < End) &&
+        (((RecordOffset - Start) % VTX_AWARD_FSEG_RECORD) == 0))
+    {
+      *PageStart = Start;
+      *PageEnd   = End;
+      Record     = VTX_AWARD_FSEG_BASE + RecordOffset;
+      if ((Record + VTX_AWARD_FSEG_RECORD) > SysSize) {
+        return FALSE;
+      }
+      *Status    = VtxLe16 (Sys + Record);
+      *CmosIndex = Sys[Record + 8];
+      *CmosMask  = VtxLe16 (Sys + Record + 9);
+      *ItemMin   = VtxLe16 (Sys + Record + 0x0D);
+      *ItemMax   = VtxLe16 (Sys + Record + 0x0F);
+      *LabelIndex = Sys[Record + 2];
+      *LabelGroup = Sys[Record + 3];
+      return TRUE;
+    }
+    At += 6;
+  }
+  return FALSE;
+}
+
+/**
+  Count the other records of the same table that claim the derived CMOS field.
+
+  The Award twin of the AMI setup-item map's collision test: every 25-byte
+  record the page table names is examined, and a second record whose
+  (cmosIndex, cmosMask) covers the same bit means the offset the gate loaded is
+  not the item the gate is asking about.  Only examined records count, so the
+  verdict does not depend on the reporting array's size.
+
+  @param[in]  Self   F-segment offset of the record being derived (skipped)
+  @param[out] Other  F-segment offset of the first other claimant
+  @retval The number of other claimants (0 = free).
+**/
+STATIC
+UINT32
+AwardCountRecordClaims (
+  IN  CONST UINT8  *Sys,
+  IN  UINT32       SysSize,
+  IN  UINT32       Self,
+  IN  UINT8        CmosIndex,
+  IN  UINT16       CmosMask,
+  OUT UINT32       *Other,
+  OUT BOOLEAN      *Complete
+  )
+{
+  UINT32  Pointer;
+  UINT32  Row;
+  UINT32  At;
+  UINT32  Start;
+  UINT32  End;
+  UINT32  Record;
+  UINT8   SelfLow;
+  UINT8   SelfWidth;
+  UINT8   Low2;
+  UINT8   Width2;
+  UINT32  Count;
+
+  *Other    = VTX_OFFSET_NONE;
+  *Complete = FALSE;
+  Count     = 0;
+  if ((Sys == NULL) || (SysSize < (VTX_AWARD_FSEG_PAGE_PTR + 2))) {
+    return 0;
+  }
+  if (!AmdMaskField (CmosMask, &SelfLow, &SelfWidth)) {
+    return 0;
+  }
+  Pointer   = VtxLe16 (Sys + VTX_AWARD_FSEG_PAGE_PTR);
+  if ((Pointer == 0) || (Pointer >= 0xFFF0u)) {
+    return 0;
+  }
+  At = VTX_AWARD_FSEG_BASE + Pointer;
+  for (Row = 0; Row < VTX_AWARD_MAX_PAGES; Row++) {
+    if ((At + 6) > SysSize) {
+      return Count;
+    }
+    Start = VtxLe16 (Sys + At);
+    End   = VtxLe16 (Sys + At + 2);
+    if (Start == 0xFFFFu) {
+      *Complete = TRUE;
+      return Count;
+    }
+    if ((End < Start) || (((End - Start) % VTX_AWARD_FSEG_RECORD) != 0) ||
+        (End > 0x10000u) || ((VTX_AWARD_FSEG_BASE + End) > SysSize))
+    {
+      return Count;
+    }
+    for (Record = Start; Record < End; Record += VTX_AWARD_FSEG_RECORD) {
+      UINT8   Index;
+      UINT16  Mask;
+
+      if (Record == Self) {
+        continue;
+      }
+      Index = Sys[VTX_AWARD_FSEG_BASE + Record + 8];
+      Mask  = VtxLe16 (Sys + VTX_AWARD_FSEG_BASE + Record + 9);
+      if (!AmdMaskField (Mask, &Low2, &Width2)) {
+        continue;
+      }
+      if (Index != CmosIndex) {
+        continue;
+      }
+      if ((Low2 < (SelfLow + SelfWidth)) && (SelfLow < (Low2 + Width2))) {
+        Count++;
+        if (*Other == VTX_OFFSET_NONE) {
+          *Other = Record;
+        }
+      }
+    }
+    At += 6;
+  }
+  return Count;
+}
+
+/**
+  Find the Award setup engine's item getter in the image's own decoded members.
+
+  The getter is the routine the `mov si,<record>` gate calls.  It is recognised
+  by its arithmetic, not by a member name and not by a fixed offset, because the
+  member that carries it differs between releases:
+
+      mov  al, byte [si+8]     ; cmosIndex            (8A 44 08)
+      ...                      ; read CMOS[al] and CMOS[al+1]
+      mov  cx, word [si+9]     ; cmosMask             (8B 4C 09)
+      and  ax, cx              ; value &= mask        (23 C1)
+      shr  cx, 1
+      jb   done
+      shr  ax, 1               ; value >>= lowest_bit(mask)
+      ...
+      ret
+
+  Requiring all four facts keeps a random `mov cx,[si+9]` out: the byte read at
+  +8 is the field the record layout defines, the word read at +9 is the mask,
+  the `and`/`shr` pair is the shift-by-lowest-bit, and a `ret` closes the
+  routine.  A member without all four is not the getter, and the caller refuses
+  by name rather than guessing a different member's arithmetic.
+
+  @param[out] PartRomOffset  ROM offset of the payload of the member that carries it
+  @param[out] GetterOffset   decoded offset of its `mov al,[si+8]`
+  @param[out] MaskSite       decoded offset of its `mov cx,[si+9]`
+  @retval TRUE  one decoded member carries the getter
+**/
+STATIC
+BOOLEAN
+AwardFindItemGetter (
+  IN  CONST UINT8            *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                 MemberCount,
+  IN  VTX_WORKSPACE          *Work,
+  OUT UINT32                 *PartRomOffset,
+  OUT UINT32                 *GetterOffset,
+  OUT UINT32                 *MaskSite
+  )
+{
+  UINT32         Index;
+  UINT32         At;
+  UINT32         Consumed;
+  CONST UINT8    *Data;
+  VTX_LH5_STATUS Lh5Status;
+
+  for (Index = 0; Index < MemberCount; Index++) {
+    Data = NULL;
+    if (Members[Index].Lh5) {
+      if (Members[Index].OriginalSize > Work->DecodeSize) {
+        continue;
+      }
+      Lh5Status = Lh5Decode (Rom + Members[Index].DataOffset,
+                             Members[Index].PackedSize, Work->DecodeBuffer,
+                             Members[Index].OriginalSize, &Work->Lh5, &Consumed);
+      if (Lh5Status != VTX_LH5_OK) {
+        continue;
+      }
+      Data = Work->DecodeBuffer;
+    } else if (Members[Index].OriginalSize <= Work->DecodeSize) {
+      Data = Rom + Members[Index].DataOffset;
+    }
+    if ((Data == NULL) || (Members[Index].OriginalSize < 0x20)) {
+      continue;
+    }
+    for (At = 0; (At + 3) < Members[Index].OriginalSize; At++) {
+      UINT32  ByteRead;
+      UINT32  Ret;
+      UINT32  Back;
+
+      if ((Data[At] != 0x8B) || (Data[At + 1] != 0x4C) || (Data[At + 2] != 0x09)) {
+        continue;
+      }
+      //
+      // `mov al,[si+8]` must precede the mask read: it is the cmosIndex field
+      // the 25-byte record layout defines, and it is what proves this routine
+      // is reading that record rather than some other +9 field.  The nearest
+      // one is taken, since the getter reads the byte twice.
+      //
+      ByteRead = VTX_OFFSET_NONE;
+      {
+        UINT32  From;
+
+        From = (At > 0x20u) ? (At - 0x20u) : 0;
+        for (Back = At; Back > From; Back--) {
+          if (((Back + 3) <= At) && (Data[Back] == 0x8A) &&
+              (Data[Back + 1] == 0x44) && (Data[Back + 2] == 0x08))
+          {
+            ByteRead = Back;
+            break;
+          }
+        }
+      }
+      if (ByteRead == VTX_OFFSET_NONE) {
+        continue;
+      }
+      if (VtxFind (Data, Members[Index].OriginalSize,
+                   (CONST UINT8 *)"\x23\xC1\xD1\xE9", 4, At, At + 0x10u) == VTX_OFFSET_NONE)
+      {
+        continue;
+      }
+      Ret = VtxFind (Data, Members[Index].OriginalSize, (CONST UINT8 *)"\xC3", 1,
+                     At, At + 0x20u);
+      if (Ret == VTX_OFFSET_NONE) {
+        continue;
+      }
+      *PartRomOffset = Members[Index].DataOffset;
+      *GetterOffset  = ByteRead;
+      *MaskSite      = At;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
+  Resolve one item record's own label selector to its string.
+
+  A record's label is not a pointer: it is a byte pair - `index` at +2 and
+  `group` at +3 - into `_EN_CODE.BIN`'s group directory.  This is the same
+  `(index, group)` index space the Intel item route resolves its VT-x title
+  through, reused unchanged: the difference is only which selector is asked
+  about (the one the record carries, not the one the VT-x title resolves to).
+
+  The title grammar is applied here, while the decoded pool is still in
+  `Work->DecodeBuffer`, and only the verdict and the offsets are returned.  A
+  linear scan for the bare label is not a substitute: measured Gigabyte pools
+  prefix some labels with a one-byte marker (`... 0x01 "Virtualization" 0x00`),
+  so a scan that requires a NUL before the string misses them, while the
+  selector reaches the string exactly.
+
+  @retval TRUE  the record's own selector names a string, and *IsVtx says
+                whether that string is a virtualization item title.
+**/
+STATIC
+BOOLEAN
+AwardResolveRecordLabel (
+  IN  CONST UINT8            *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                 MemberCount,
+  IN  VTX_WORKSPACE          *Work,
+  IN  UINT8                  Group,
+  IN  UINT8                  Index,
+  OUT UINT32                 *PartRomOffset,
+  OUT UINT32                 *StringOffset,
+  OUT UINT32                 *StringLength,
+  OUT BOOLEAN                *IsVtx
+  )
+{
+  UINT32         EnMember;
+  UINT32         EnSize;
+  UINT32         Consumed;
+  UINT32         Tables[VTX_AWARD_MAX_GROUPS];
+  UINT32         GroupCount;
+  UINT32         Offset;
+  UINT32         Length;
+  VTX_LH5_STATUS Lh5Status;
+
+  *IsVtx = FALSE;
+  if (!AwardMemberByType (Members, MemberCount, 0x4029, &EnMember)) {
+    return FALSE;
+  }
+  if (!Members[EnMember].Lh5) {
+    return FALSE;
+  }
+  EnSize = Members[EnMember].OriginalSize;
+  if (EnSize > Work->DecodeSize) {
+    return FALSE;
+  }
+  Lh5Status = Lh5Decode (Rom + Members[EnMember].DataOffset,
+                         Members[EnMember].PackedSize, Work->DecodeBuffer,
+                         EnSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  if (!AwardEnGroupDirectory (Work->DecodeBuffer, EnSize, Tables, &GroupCount)) {
+    return FALSE;
+  }
+  if (Group >= GroupCount) {
+    return FALSE;
+  }
+  if (!AwardGroupString (Work->DecodeBuffer, EnSize, Tables[Group], Index,
+                         &Offset, &Length))
+  {
+    return FALSE;
+  }
+  *PartRomOffset = Members[EnMember].DataOffset;
+  *StringOffset  = Offset;
+  *StringLength  = Length;
+  *IsVtx = (BOOLEAN)(VtxTitleIsVtx (Work->DecodeBuffer + Offset, Length) ||
+                     VtxTitleIsGenericVtx (Work->DecodeBuffer + Offset, Length));
+  return TRUE;
+}
+
+/**
   Apply one AMD writer on the Award core.
 
   The Award gate is the direct call shape (`mov ax,(mask << 8) | index; call
@@ -5852,45 +6369,197 @@ AmdApplyAward (
   IN  CONST UINT8           *Rom,
   IN  CONST VTX_AWARD_MEMBER *Members,
   IN  UINT32                MemberCount,
+  IN  CONST UINT8           *Sys,
+  IN  UINT32                SysSize,
+  IN  UINT32                SysPartRomOffset,
   IN  VTX_WORKSPACE         *Work,
   IN  OUT VTX_ROM_ANALYSIS  *Result,
-  IN  CONST VTX_AMD_WRITER  *Writer
+  IN  CONST VTX_AMD_WRITER  *Writer,
+  IN  CONST VTX_AMD_WRITER  *Writers,
+  IN  UINT32                WriterCount
   )
 {
   UINT32         Index;
+  UINT32         Site;
   CONST UINT8    *Data;
   UINT32         Consumed;
   VTX_LH5_STATUS Lh5Status;
   UINT8          Bit;
+  UINT8          Width;
   BOOLEAN        StringFound;
   BOOLEAN        Covered;
   UINT32         GenericPart;
   UINT32         GenericSite;
   UINT32         GenericSize;
+  BOOLEAN        RecordLabel;
 
-  Result->SvmWriterCount     = 1;
-  Result->SvmWriterSites[0]  = Writer->Site;
-  Result->SvmWrmsrSites[0]   = Writer->Wrmsr;
+  RecordLabel = FALSE;
+  Result->SvmWriterCount = WriterCount;
+  for (Site = 0; (Site < WriterCount) && (Site < VTX_MAX_WRITERS); Site++) {
+    Result->SvmWriterSites[Site] = Writers[Site].Site;
+    Result->SvmWrmsrSites[Site]  = Writers[Site].Wrmsr;
+  }
+  //
+  // A two-writer gate has one writer per path, and the two paths produce two
+  // different VM_CR values (0x08 on the enable path, 0x18 on the disable one).
+  // The first writer's own ValueMax is the value on *its* path; the second
+  // writer is the other path, so its value is the "other" one.  A single
+  // writer with two internal paths reports its own ValueMin instead.
+  //
   Result->SvmCrValueExpected = Writer->ValueMax;
-  Result->SvmCrValueOther    = Writer->ValueMin;
-  Result->SvmCrValueHasOther = Writer->HasOther;
+  Result->SvmCrValueOther    = (WriterCount >= 2) ? Writers[1].ValueMax
+                                                  : Writer->ValueMin;
+  Result->SvmCrValueHasOther = (BOOLEAN)((WriterCount >= 2) || Writer->HasOther);
   Result->SvmGateSource      = (VTX_AMD_GATE_SOURCE)Writer->Source;
   Result->SvmGateSite        = Writer->GateSite;
   Result->SvmGateValue       = Writer->GateValue;
 
-  Bit = VtxLowestBit (Writer->Mask);
-  Result->CmosIndex  = (Writer->Index >= 0x80) ?
-                       (UINT8)(Writer->Index - 0x80u) : Writer->Index;
-  Result->CmosMask   = Writer->Mask;
-  Result->CmosBit    = Bit;
-  Result->FieldWidth = VtxFieldWidth (Writer->Mask, Bit);
-  Result->Bank       = (VTX_CMOS_BANK)(
-    (Writer->Index >= 0x80) ? VTX_BANK_EXTENDED : VTX_BANK_STANDARD);
-  AddEvidence (Result, "amd.gate", Writer->GateSite, VTX_OFFSET_NONE,
-               VTX_OFFSET_NONE, Writer->Source,
-               ((UINT32)Result->CmosIndex << 16) | Result->CmosMask);
-  AddEvidence (Result, "amd.gate.value", Writer->GateSite, VTX_OFFSET_NONE,
-               VTX_OFFSET_NONE, Writer->GateValue, Writer->ValueMax);
+  if (Writer->Source == (UINT8)VTX_AMD_GATE_AWARD_RECORD) {
+    //
+    // The fourth shape: the operand is the F-segment offset of a 25-byte Award
+    // item record, and the gate's byte and mask are that record's own
+    // cmosIndex/cmosMask.  Nothing is taken on trust here - the offset must be
+    // a record of a page the image's own table names, the image's own getter
+    // must be present in a decoded member, and no other record of the same
+    // table may claim the bit.  Any of the three failing is a named refusal,
+    // never a fallback to the AMI token converter: that converter would turn
+    // 0x1246 into a plausible-looking byte 0x48/bit 6 and be wrong.
+    //
+    UINT32  PageStart;
+    UINT32  PageEnd;
+    UINT32  GetterPart;
+    UINT32  GetterSite;
+    UINT32  MaskSite;
+    UINT32  Other;
+    BOOLEAN Complete;
+    UINT16  Status;
+    UINT16  ItemMin;
+    UINT16  ItemMax;
+    UINT16  Mask;
+    UINT8   RecordIndex;
+    UINT8   LabelIndex;
+    UINT8   LabelGroup;
+    UINT32  Claims;
+    UINT32  LabelPart;
+    UINT32  LabelOffset;
+    UINT32  LabelLength;
+    BOOLEAN LabelIsVtx;
+
+    if (!AwardFsegRecordAt (Sys, SysSize, Writer->Token, &RecordIndex, &Mask,
+                            &Status, &ItemMin, &ItemMax, &LabelIndex, &LabelGroup,
+                            &PageStart, &PageEnd))
+    {
+      Refuse (Result, VTX_REFUSED_AMD_RECORD_SHAPE,
+              "the gate's operand is not a 25-byte item record inside the image's own page table");
+      return FALSE;
+    }
+    if (((Status & 0x0008u) != 0) || (Mask == 0)) {
+      Refuse (Result, VTX_REFUSED_AMD_RECORD_SHAPE,
+              "the selected item record is disabled or carries no CMOS mask");
+      return FALSE;
+    }
+    if ((Mask & 0xFF00u) != 0) {
+      Refuse (Result, VTX_REFUSED_AMD_RECORD_SHAPE,
+              "the selected item record's mask spans two CMOS bytes, which this result shape cannot express");
+      return FALSE;
+    }
+    if (!AwardFindItemGetter (Rom, Members, MemberCount, Work, &GetterPart,
+                              &GetterSite, &MaskSite))
+    {
+      Refuse (Result, VTX_REFUSED_AMD_RECORD_SHAPE,
+              "no decoded member carries the item getter that reads cmosIndex/cmosMask from the record");
+      return FALSE;
+    }
+    Claims = AwardCountRecordClaims (Sys, SysSize, Writer->Token, RecordIndex,
+                                     Mask, &Other, &Complete);
+    if (!Complete) {
+      Refuse (Result, VTX_REFUSED_AMD_RECORD_SHAPE,
+              "the image's page table did not terminate, so the record's claim cannot be checked");
+      return FALSE;
+    }
+
+    AddEvidence (Result, "amd.record", VTX_OFFSET_NONE,
+                 SysPartRomOffset, Writer->Token, PageStart, PageEnd);
+    AddEvidence (Result, "amd.record.fields", VTX_OFFSET_NONE,
+                 SysPartRomOffset, Writer->Token,
+                 ((UINT32)RecordIndex << 16) | Mask, Status);
+    AddEvidence (Result, "amd.record.getter", VTX_OFFSET_NONE, GetterPart,
+                 GetterSite, MaskSite, 0);
+
+    //
+    // The item's own label selector, resolved through the image's group
+    // directory.  This is the identity proof that stands in for the linear
+    // title scan: the record the gate reads says which menu item it is, and
+    // that item's title must be a virtualization title.
+    //
+    RecordLabel = FALSE;
+    if (AwardResolveRecordLabel (Rom, Members, MemberCount, Work, LabelGroup,
+                                 LabelIndex, &LabelPart, &LabelOffset,
+                                 &LabelLength, &LabelIsVtx))
+    {
+      AddEvidence (Result, "amd.record.label", VTX_OFFSET_NONE, LabelPart,
+                   LabelOffset, ((UINT32)LabelGroup << 8) | LabelIndex,
+                   LabelLength);
+      RecordLabel = LabelIsVtx;
+    }
+
+    if (Claims != 0) {
+      CHAR8  Detail[96];
+
+      Detail[0] = 0;
+      VtxAppendText (Detail, sizeof (Detail), "record ");
+      VtxAppendHex (Detail, sizeof (Detail), Writer->Token, 4);
+      VtxAppendText (Detail, sizeof (Detail), " shares CMOS ");
+      VtxAppendHex (Detail, sizeof (Detail), RecordIndex, 2);
+      VtxAppendText (Detail, sizeof (Detail), "/");
+      VtxAppendHex (Detail, sizeof (Detail), VtxLowestBit (Mask), 1);
+      VtxAppendText (Detail, sizeof (Detail), " with record ");
+      VtxAppendHex (Detail, sizeof (Detail), Other, 4);
+      Refuse (Result, VTX_REFUSED_AMD_MAP_COLLIDES, Detail);
+      return FALSE;
+    }
+
+    Result->SetupToken    = Writer->Token;
+    Result->AwardStatus   = Status;
+    Result->AwardItemMin  = ItemMin;
+    Result->AwardItemMax  = ItemMax;
+    Result->AwardRecordFsegOffset = Writer->Token;
+    Result->CmosIndex     = RecordIndex;
+    Result->CmosMask      = Mask;
+    Bit                   = VtxLowestBit (Mask);
+    Width                 = VtxFieldWidth (Mask, Bit);
+    Result->CmosBit       = Bit;
+    Result->FieldWidth    = Width;
+    Result->Bank          = (VTX_CMOS_BANK)(
+      (RecordIndex >= 0x80) ? VTX_BANK_EXTENDED : VTX_BANK_STANDARD);
+    if (Result->Bank == VTX_BANK_EXTENDED) {
+      //
+      // The getter indexes a flat 256-byte CMOS table, so a record byte in
+      // 0x80..0xFF is the extended bank and the port index is the offset past
+      // 0x80 - the same split the rest of this module uses.
+      //
+      Result->CmosIndex = (UINT8)(RecordIndex - 0x80u);
+    }
+    AddEvidence (Result, "amd.gate", Writer->GateSite, VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, Writer->Source,
+                 ((UINT32)Result->CmosIndex << 16) | Result->CmosMask);
+    AddEvidence (Result, "amd.gate.value", Writer->GateSite, VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, Writer->GateValue, Writer->ValueMax);
+  } else {
+    Bit = VtxLowestBit (Writer->Mask);
+    Result->CmosIndex  = (Writer->Index >= 0x80) ?
+                         (UINT8)(Writer->Index - 0x80u) : Writer->Index;
+    Result->CmosMask   = Writer->Mask;
+    Result->CmosBit    = Bit;
+    Result->FieldWidth = VtxFieldWidth (Writer->Mask, Bit);
+    Result->Bank       = (VTX_CMOS_BANK)(
+      (Writer->Index >= 0x80) ? VTX_BANK_EXTENDED : VTX_BANK_STANDARD);
+    AddEvidence (Result, "amd.gate", Writer->GateSite, VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, Writer->Source,
+                 ((UINT32)Result->CmosIndex << 16) | Result->CmosMask);
+    AddEvidence (Result, "amd.gate.value", Writer->GateSite, VTX_OFFSET_NONE,
+                 VTX_OFFSET_NONE, Writer->GateValue, Writer->ValueMax);
+  }
 
   //
   // Checksum coverage: the Award loops are the image's own.  A byte outside
@@ -5978,6 +6647,14 @@ AmdApplyAward (
   if (!StringFound && (GenericSite != VTX_OFFSET_NONE)) {
     AddEvidence (Result, "amd.item_string.generic", VTX_OFFSET_NONE,
                  GenericPart, GenericSite, 0, GenericSize);
+    StringFound = TRUE;
+  }
+  if (!StringFound && RecordLabel) {
+    //
+    // The item-record gate resolved the record's own label selector to a
+    // virtualization title.  That is stronger evidence than a pool-wide scan,
+    // not weaker: it names the item the gate actually reads.
+    //
     StringFound = TRUE;
   }
   Result->MapVerdict  = VTX_MAP_UNKNOWN;
@@ -6738,8 +7415,6 @@ AwardFindItem (
   return TRUE;
 }
 
-#define VTX_AWARD_MAX_GROUPS  32
-
 /**
   Find one LHA member by its type id.
 **/
@@ -7134,10 +7809,8 @@ AwardFindItemInRom (
 // member offset 0x1F85D (F000:F85D), and the 6-byte page entries address
 // records at F000:start.  The walker itself is the `add bx,0x19` loop at
 // F000:0CF6/0F6B (or the equivalent in awardext.rom) - the record shape is
-// unchanged.
+// unchanged.  The two constants live above, before the AMD gate section.
 //
-#define VTX_AWARD_FSEG_BASE       0x10000u
-#define VTX_AWARD_FSEG_PAGE_PTR   0x1F85Du
 
 STATIC
 CONST UINT8 *
@@ -7927,8 +8600,9 @@ AwardAnalyse (
                 "a VM_CR writer sets LOCK/SVMDIS but no setup-item gate is in its shape");
         return FALSE;
       }
-      return AmdApplyAward (Rom, Members, MemberCount, Work, Result,
-                            &AmdWriters[0]);
+      return AmdApplyAward (Rom, Members, MemberCount, Data, DataSize,
+                            Members[SystemBios].DataOffset, Work, Result,
+                            &AmdWriters[0], AmdWriters, AmdCount);
     }
     NoGateSite  = VTX_OFFSET_NONE;
     NoGateOther = VTX_OFFSET_NONE;
@@ -8302,6 +8976,8 @@ VtxRefusalName (
       return "REFUSED_AMD_CHECKSUM_NOT_COVER";
     case VTX_REFUSED_AMD_MAP_COLLIDES:
       return "REFUSED_AMD_MAP_COLLIDES";
+    case VTX_REFUSED_AMD_RECORD_SHAPE:
+      return "REFUSED_AMD_RECORD_SHAPE";
     default:
       return "REFUSED_UNKNOWN";
   }
@@ -8411,6 +9087,8 @@ VtxAmdGateName (
       return "cmos-imm";
     case VTX_AMD_GATE_CMOS_INLINE:
       return "cmos-inline";
+    case VTX_AMD_GATE_AWARD_RECORD:
+      return "award-record";
     default:
       return "none";
   }

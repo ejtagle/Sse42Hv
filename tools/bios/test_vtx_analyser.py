@@ -1155,6 +1155,96 @@ def test_fixtures(exe, fixture_dir):
     check(values["svm_no_gate"] == "0",
           "award amd generic no_writer: a generic title is not AMD identity")
 
+    #     The FOURTH gate shape: `mov si,<record offset>; call <item getter>`.
+    #     The operand is not a setup token - it is the byte offset of a 25-byte
+    #     sysbiosMenuStruct inside the image's own page table, and the getter
+    #     reads cmosIndex at +8 / cmosMask at +9.  The AMI token arithmetic
+    #     would decode 0x034E into a plausible wrong bit, so the shape must
+    #     answer from the record and refuse by name when any leg of the proof
+    #     is missing.
+    values = analyse(exe, fixture("award_amd_record.rom"))
+    check(values["refused"] == "0",
+          "award amd record: must answer (reason %s / %s)"
+          % (values["reason"], values.get("reason_detail")))
+    check(values["target"] == "3", "award amd record: target must be AMD_SVM")
+    check(values["svm_gate_source"] == "award-record",
+          "award amd record: gate source %r" % values.get("svm_gate_source"))
+    check(num(values, "setup_token") == 0x034E,
+          "award amd record: the operand is the record offset, got %s"
+          % values.get("setup_token"))
+    check(values["bank"] == "standard" and num(values, "cmos_index") == 0x60 and
+          num(values, "cmos_bit") == 7 and num(values, "cmos_mask") == 0x0080,
+          "award amd record: bit %s/%s/%s"
+          % (values.get("bank"), values.get("cmos_index"), values.get("cmos_mask")))
+    check(num(values, "field_width") == 1,
+          "award amd record: field width %s" % values.get("field_width"))
+    check(num(values, "award_item_min") == 0 and num(values, "award_item_max") == 1,
+          "award amd record: the record's option range must be reported")
+    check(num(values, "coverage_start") == 0x10 and num(values, "coverage_end") == 0x2D,
+          "award amd record: checksum window %s..%s"
+          % (values.get("coverage_start"), values.get("coverage_end")))
+    check(values["coverage_covers_target"] == "0",
+          "award amd record: CMOS 0x60 is outside the Award sum, so the flip needs no checksum")
+    check(values["presence"] == "visible",
+          "award amd record: presence %s" % values.get("presence"))
+    rec = evidence(values, "amd.record")
+    check(rec is not None, "award amd record: record evidence missing")
+    if rec is not None:
+        check(num(rec, "decoded") == 0x034E,
+              "award amd record: the record offset must be the operand")
+    got = evidence(values, "amd.record.getter")
+    check(got is not None, "award amd record: getter evidence missing")
+    if got is not None:
+        check(num(got, "part") != 0xFFFFFFFF,
+              "award amd record: the getter must be attributed to a decoded member")
+    check(evidence(values, "amd.record.label") is not None,
+          "award amd record: the record's own label selector must be resolved")
+    #
+    # The pool-wide scan may also see the bare label (in this synthetic pool it
+    # can), and that is fine: two independent routes agreeing is corroboration.
+    # What must NOT happen is the record route being skipped, which is what the
+    # `amd.record.label` evidence above proves did not happen.
+    #
+
+    #     The shape with no writer at all is not an AMD answer.  It must refuse
+    #     without claiming a target and without inventing a gate.
+    values = analyse(exe, fixture("award_amd_record_no_writer.rom"))
+    check(values["refused"] == "1" and values["target"] == "0",
+          "award amd record no_writer: must refuse (%s)" % values["reason"])
+    check(num(values, "svm_writer_count") == 0,
+          "award amd record no_writer: no writer may be claimed")
+
+    #     The record and the writer, but no member carries the item getter: the
+    #     arithmetic is not proved, so this is a NAMED refusal - never a
+    #     fallback to the AMI token converter.
+    values = analyse(exe, fixture("award_amd_record_no_getter.rom"))
+    check(values["refused"] == "1",
+          "award amd record no_getter: must refuse (%s)" % values["reason"])
+    check(values["reason"] == "REFUSED_AMD_RECORD_SHAPE",
+          "award amd record no_getter: reason %s" % values["reason"])
+    check(values["bank"] == "none" and num(values, "cmos_mask") == 0,
+          "award amd record no_getter: no bit may be claimed")
+    check(values["svm_gate_source"] == "award-record",
+          "award amd record no_getter: the shape itself must still be recognised")
+
+    #     The operand is inside the page but three bytes off the 25-byte phase:
+    #     it is not a record, so the same named refusal, for the other leg.
+    values = analyse(exe, fixture("award_amd_record_bad_operand.rom"))
+    check(values["refused"] == "1" and values["reason"] == "REFUSED_AMD_RECORD_SHAPE",
+          "award amd record bad_operand: must refuse RECORD_SHAPE (%s)" % values["reason"])
+    check("not a 25-byte item record" in values.get("reason_detail", ""),
+          "award amd record bad_operand: detail %r" % values.get("reason_detail"))
+    check(values["bank"] == "none",
+          "award amd record bad_operand: no bit may be claimed")
+
+    #     A second record of the same table claims the same CMOS bit: the
+    #     collision refusal, which is what catches a wrong operand.
+    values = analyse(exe, fixture("award_amd_record_collides.rom"))
+    check(values["refused"] == "1" and values["reason"] == "REFUSED_AMD_MAP_COLLIDES",
+          "award amd record collides: must refuse MAP_COLLIDES (%s)" % values["reason"])
+    check(values["bank"] == "none",
+          "award amd record collides: no bit may be claimed")
+
     # 6. The fixture images' own LH5 parts, decoded by C and by Python.
     total, rejected = lh5_differential(exe, [fixture("ami_0902.rom"),
                                              fixture("ami_std_2a.rom"),

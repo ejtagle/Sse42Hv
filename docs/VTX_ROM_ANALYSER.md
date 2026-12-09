@@ -757,12 +757,23 @@ BIOS's job is only not to lock `SVMDIS`.  The full report, the real K8/K10
 images and the vendor/forum corroboration are in
 [`AMD_SVM_ROM_ANALYSIS.md`](AMD_SVM_ROM_ANALYSIS.md); the short form:
 
-* **Shapes accepted.**  The AMI token shape (reusing the same arithmetic and
-  the same four gates as Intel), Award's direct call gate
-  (`mov ax,(mask << 8) | index; call <CMOS helper>`), and an inline read
-  (`mov al,index; out 0x70; in 0x71; bt ax,bit`).  The bit operations may be
-  `bts`/`btr` or `or`/`and` immediates; the rule is the LOCK/SVMDIS bit
-  positions, not one encoding.
+* **Shapes accepted.**  Four, each named by `svm_gate_source`:
+  * `token` - the AMI setup token (`mov ax,<token>; lcall <reader>`),
+    reusing the same arithmetic and the same four gates as Intel;
+  * `cmos-imm` - Award's direct call gate
+    (`mov ax,(mask << 8) | index; call <CMOS helper>`);
+  * `cmos-inline` - an inline read
+    (`mov al,index; out 0x70; in 0x71; bt ax,bit`);
+  * `award-record` - an Award **item-record selector**: `mov si,<imm16>`
+    followed by a call to the setup engine's item getter.  The operand is
+    not a token but the offset of a 25-byte `sysbiosMenuStruct` inside the
+    image's own page-table-named item table, and the getter (found by its
+    arithmetic, in whichever decoded member carries it) returns
+    `(CMOS[rec[+8]] & rec[+9]) >> lowest_set_bit`, or `rec[+0x13]` when
+    `STATUS_ITEMDISABLE` is set.  The AMI converter is never applied to this
+    shape: it would decode e.g. `0x1246` into a plausible wrong bit.
+  The bit operations may be `bts`/`btr` or `or`/`and` immediates; the rule
+  is the LOCK/SVMDIS bit positions, not one encoding.
 * **The answers.**  M2A-VM 5001/2302: extended `0x18`/0; M3A32-MVP Deluxe:
   standard `0x4D`/1 (covered by `0x3E/0x3F`); Crosshair 1207: standard
   `0x43`/0.  The predicted `VM_CR` value is `0x18` on the disabled path; M3A32
@@ -781,11 +792,18 @@ images and the vendor/forum corroboration are in
   came from, so a member hit is `PartRomOffset + DecodedOffset`, never a raw
   offset.
 * **The item title.**  `AmdApplyAward` prefers an AMD spelling and otherwise
-  accepts the unprefixed `Virtualization Technology` / `Virtualization Tech`,
-  but only because that function is reached after a `VM_CR` writer and its
+  accepts the unprefixed `Virtualization Technology` / `Virtualization Tech`
+  and the single word `Virtualization` the Gigabyte K8/K10 pools use, but
+  only because that function is reached after a `VM_CR` writer and its
   setup gate are proved.  The writer is the evidence; the title corroborates
   `Presence=visible`.  A generic title alone cannot answer, and the
-  `NO_GATE`/entry grammar is unchanged.
+  `NO_GATE`/entry grammar is unchanged.  On the `award-record` shape the
+  label is not searched for at all: the record carries its own
+  `(index, group)` selector at +2/+3, which is resolved through
+  `_EN_CODE.BIN`'s group directory - the same index space the Intel item
+  route uses.  That matters because some pools prefix the label with a
+  one-byte marker (`... 0x01 "Virtualization" 0x00`), which a
+  NUL-boundary scan misses and the selector does not.
 * **The Intel side is untouched.**  The 1229 round-9 answers were re-run and
   compared field by field, before and after the gap fixes: identical, including
   evidence offsets and wording; only the result `version` moved 3 → 4.  The
@@ -793,5 +811,9 @@ images and the vendor/forum corroboration are in
   **0** common-value and **0** new-key differences on all 1288 cores.
 * **What it does not prove.**  No bit was flipped on hardware; the HP
   Phoenix/TrustedCore WPH is an unsupported core and its reported `SVMDIS` +
-  `LOCK` is not visible in the clear image; the Award AMD item-table map is
-  `UNKNOWN`, so the collision check is blinder there than on Intel.
+  `LOCK` is not visible in the clear image; on the `cmos-imm`/`cmos-inline`
+  Award shapes the item-table map is `UNKNOWN`, so the collision check is
+  blinder there than on Intel (the `award-record` shape is different: it
+  walks the image's own page table, so it does run a collision check and
+  refuses with `REFUSED_AMD_MAP_COLLIDES`).  Which option value (0 or 1)
+  means "enabled" is read from the branch, never from the option strings.
