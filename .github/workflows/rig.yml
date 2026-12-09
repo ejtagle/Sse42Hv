@@ -6,7 +6,7 @@
 # the 32-bit BaseTools GenFfs.exe built by VS2022 crashes with 0xC0000005
 # while generating the firmware.  On ubuntu-latest:
 #   * Bochs builds from the upstream baseline with `configure && make` and the
-#     seven harness patches;
+#     nine harness patches;
 #   * EDK II's native GCC toolchain builds OVMF, so GenFfs is a 64-bit host
 #     tool and the whole VS2022/32-bit failure class disappears;
 #   * the boot is headless `bochs -q`.
@@ -14,7 +14,7 @@
 # binaries.  verify.yml stays on Linux.
 #
 # What this workflow proves:
-#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the seven harness
+#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the nine harness
 #     patches (verify.yml only proves the patches apply; this proves they
 #     compile and that the emulator runs).
 #   * The emulator has the UHCI, OHCI and EHCI USB controller models compiled
@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the eight patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the nine patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 8 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 9 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -137,13 +137,13 @@ jobs:
           git -C bochs-src checkout -q FETCH_HEAD
           test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
 
-      - name: Verify and apply the seven harness patches
+      - name: Verify and apply the nine harness patches
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 8 || { echo "expected 8 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 9 || { echo "expected 9 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 8 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 9 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -306,6 +306,130 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # ---------------------------------------------------------------------------
+  # ICH7 SPI flash readback: rung 1 of the BIOS-ROM read path, in emulation.
+  #
+  # Until hw/bochs patch 0009 the 440FX/PIIX3 machine had no device at 0:1f.0,
+  # no RCBA register and no SPI controller, so `RCBA + 0x3020` could not be
+  # executed at all (docs/ROM_SELF_ANALYSIS.md section 6).  Two arms:
+  #
+  #   raw    - hw/bochs/spi_probe.asm performs the reference register dance
+  #            against the shipped SeaBIOS romimage; the dump must equal it.
+  #   reader - hw/bios/vtx_rom_read.c, compiled unchanged, runs its real
+  #            1/2/4/8 MiB ladder inside the guest.  Rung 0 always aliases the
+  #            CPU ROM, so the arm boots SeaBIOS as the CPU ROM and gives the
+  #            controller a separate synthetic 1 MiB AMI-marked flash
+  #            (BX_ICH7_SPI_FLASH): rung 0 refuses, rung 1 reads the part, and
+  #            the dump must equal that flash.  No size parameter is passed.
+  #
+  # Byte equality is the proof in both arms.  The raw payload also attempts a
+  # PAGE PROGRAM cycle and an out-of-range read (both must end in FCERR), so
+  # the read-only guarantee is measured, not just claimed.  The device is
+  # opt-in (BX_ICH7_SPI=1): an always-present extra PCI function perturbed the
+  # timing-sensitive GPT/ESP USB-rescan arm (rig run 48162532358); every other
+  # arm runs the machine it ran before.
+  # ---------------------------------------------------------------------------
+  boot-spi:
+    name: ICH7 SPI flash readback - controller + reader, dumps == images (Linux)
+    needs: [bochs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Install NASM and the i386 freestanding toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends nasm clang binutils
+          nasm -v
+          clang --version | head -1
+          ld --version | head -1
+          objcopy --version | head -1
+
+      # A build that silently lost the device must fail here, by name, not in
+      # the boot.  The strings are the model's own.
+      - name: Prove the SPI controller is compiled into this Bochs
+        run: |
+          set -euo pipefail
+          for s in "ICH7 SPI: flash backing store" \
+                   "ICH7 SPI: RCBA = 0x%08x" \
+                   "REJECTED - this model is read-only" \
+                   "BX_ICH7_SPI_FLASH"; do
+            if ! grep -a -qF -- "$s" rig/bochs/bochs; then
+              echo "::error title=SPI CONTROLLER MISSING::this Bochs binary does not contain '$s'"
+              exit 1
+            fi
+          done
+          echo "the patched Bochs contains the ICH7 SPI model, its refusal and the flash override"
+
+      - name: Arm 1 - reference register dance, dump must equal the romimage
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          python3 hw/bochs/spi_probe.py --mode raw \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --out-dir rig/spi/raw --seconds 180
+
+      - name: Arm 2 - the unmodified VtxReadRom ladder, dump must equal the flash
+        run: |
+          set -euo pipefail
+          python3 hw/bochs/spi_probe.py --mode reader \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --cc clang --ld ld --objcopy objcopy \
+            --out-dir rig/spi/reader --seconds 180
+
+      - name: Publish the hashes and the read-only evidence
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          for path, tag in (("rig/spi/raw/RESULT_spi.json", "SPI RAW"),
+                            ("rig/spi/reader/RESULT_vtx_reader.json", "SPI READER")):
+              if not os.path.isfile(path):
+                  print("::error title=%s::missing %s" % (tag, path))
+                  continue
+              r = json.load(open(path))
+              print("::notice title=%s::%s" % (tag, json.dumps(r)[:1800]))
+              if tag == "SPI RAW":
+                  print("::notice title=SPI RAW HASHES::rom=%s dump=%s size=%s verdict=%s" % (
+                      r["rom"]["sha256"], r["dump"]["sha256"], r["dump"]["size"], r["verdict"]))
+              else:
+                  print("::notice title=SPI READER HASHES::flash=%s dump=%s size=%s rung=%s verdict=%s" % (
+                      r["flash"]["sha256"], r["dump"]["sha256"], r["dump"]["size"],
+                      r["vtx_read_rom"].get("rung"), r["verdict"]))
+          PY
+          for f in rig/spi/raw/com1.out rig/spi/reader/vtx_com1.out; do
+            if [ -f "$f" ]; then
+              echo "::notice title=SPI SERIAL $(basename "$f")::$(tr '\r\n' '  ' < "$f" | cut -c1-1600)"
+            fi
+          done
+          for f in rig/spi/raw/bochs.log rig/spi/reader/vtx_bochs.log; do
+            if [ -f "$f" ]; then
+              echo "::notice title=SPI CONTROLLER $(basename "$f")::$(grep -a 'ICH7 SPI:' "$f" | tail -6 | tr '\n' ' ' | cut -c1-1600)"
+            fi
+          done
+
+      - name: Upload the SPI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spi-flash-output
+          path: rig/spi/
+          if-no-files-found: warn
+          retention-days: 14
   # ---------------------------------------------------------------------------
   # Linux guest: the kernel is built here from the pinned upstream tarball +
   # hw/ci/guest/x86_64_ci.config, and the initramfs/containers are built from
@@ -762,10 +886,16 @@ jobs:
             --cpu-model core2_duo_merom_t7700 \
             --ips 1000000000 --seconds 360 --boot-deadline 240 \
             --out-dir rig --tag merom \
+            --stop-marker 'no bootable media - the timeout expired' \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
             --require 'entries=0' \
-            --require 'no bootable media - halting' \
+            --require 'diag cpuid1 ecx=' \
+            --require 'diag feature-control' \
+            --require 'diag media sfs_handles=' \
+            --require 'no bootable media - the timeout expired' \
+            --forbid 'Halted' \
+            --forbid 'diag line too long' \
             --forbid 'GUEST TRIPLE FAULT' \
             --forbid 'DRIVER FAILED' \
             --forbid 'DRIVER MISSING'
@@ -1455,6 +1585,24 @@ jobs:
             -RepoRoot (Resolve-Path .).Path `
             -OutDir out/release-efi -Profiles prod
 
+      # ------------------------------------------------------------------
+      # TEST ONLY: the same prod profile with PcdSse42HvCpuGateFault=1, which
+      # forces the CPU-gate refusal.  The driver returns EFI_UNSUPPORTED after
+      # publishing its refusal record, exactly as it does on a CPU it cannot
+      # virtualize, so the boot manager really meets a failed driver.  This is
+      # the run configuration the hypervisor-required-gate arm needs; it is
+      # never a shipped image.
+      # ------------------------------------------------------------------
+      - name: Build the CPU-gate-fault driver (TEST ONLY, inactive-hypervisor arm)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          ./.github/scripts/build-profiles.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir out/gate-fail-efi -Profiles prod `
+            -OutputDirName Sse42HvGateFail -CpuGateFault 1
+
       - name: Build the boot manager
         shell: pwsh
         run: |
@@ -1497,6 +1645,18 @@ jobs:
             -RepoRoot (Resolve-Path .).Path `
             -OutDir "out/gpt-config-autotest" `
             -Defines "SSE42HV_BOOTMENU_CONFIG_AUTOTEST=1"
+          #
+          # v60 (first real-hardware boot): the diagnostics-screen build.  It
+          # opens the `D` page with no keyboard, logs every line the page shows
+          # and halts, so the screen's content and its 79-column fit are proved
+          # on a firmware whose console does not accept injected keys.
+          # TEST-ONLY, like the installer and config autotests above.
+          #
+          ./.github/scripts/build-bootmenu.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir "out/bootmenu-diag-autotest" `
+            -Defines "SSE42HV_BOOTMENU_DIAG_AUTOTEST=1"
 
       # docs/ISA_BASELINE.md: the image assembled below must not carry an
       # instruction the target cannot execute (the driver's guest-mode probes
@@ -1506,8 +1666,8 @@ jobs:
         run: |
           $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
           ./.github/scripts/assert-isa.ps1 `
-            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi" `
-            -MapRoot "out/release-efi","out/bootusb" `
+            -Pe "out/release-efi/Sse42HvDxe_prod.efi","out/bootusb/Sse42HvBootMenu.efi","out/gate-fail-efi/Sse42HvDxe_prod.efi" `
+            -MapRoot "out/release-efi","out/bootusb","out/gate-fail-efi" `
             -GuestProbes
 
       - name: Assemble and verify the release-candidate image
@@ -1521,6 +1681,41 @@ jobs:
             --json out/bootusb_layout.json
           python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB.img `
             --layout out/bootusb_layout.json --json out/bootusb_verify.json
+          #
+          # The diagnostics-screen stick (test-only build): same driver, the
+          # boot manager with -DSSE42HV_BOOTMENU_DIAG_AUTOTEST=1.  The
+          # `bootmenu-pcivga` job boots it and requires the full D page on COM1.
+          #
+          python hw/release/mk_bootusb.py `
+            --driver out/release-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootmenu-diag-autotest/Sse42HvBootMenu.efi `
+            --out out/Sse42Hv_BootUSB_diag.img `
+            --json out/bootusb_diag_layout.json
+          python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB_diag.img `
+            --layout out/bootusb_diag_layout.json
+          #
+          # TEST-ONLY images for the hypervisor-required-gate arm: the same
+          # shipping boot manager, but the driver built with
+          # PcdSse42HvCpuGateFault=1, so its entry point really returns an error
+          # and publishes its refusal record.  The probe payload at
+          # \shellx64.efi is an entry the gate must refuse to boot (and the
+          # deliberate [O] then [Y] override must be able to boot).
+          #
+          python hw/release/mk_bootusb.py `
+            --driver out/gate-fail-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootusb/Sse42HvBootMenu.efi `
+            --extra "\shellx64.efi=out/bootusb/Sse42HvProbePayload.efi" `
+            --out out/Sse42Hv_BootUSB_gatefail.img `
+            --json out/bootusb_gatefail_layout.json
+          python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB_gatefail.img `
+            --layout out/bootusb_gatefail_layout.json --expect-extra shellx64.efi
+          python hw/release/mk_bootusb.py `
+            --driver out/gate-fail-efi/Sse42HvDxe_prod.efi `
+            --bootmenu out/bootmenu-diag-autotest/Sse42HvBootMenu.efi `
+            --out out/Sse42Hv_BootUSB_gatefail_diag.img `
+            --json out/bootusb_gatefail_diag_layout.json
+          python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB_gatefail_diag.img `
+            --layout out/bootusb_gatefail_diag_layout.json
           $hash = (Get-FileHash out/Sse42Hv_BootUSB.img -Algorithm SHA256).Hash.ToLower()
           "$hash  Sse42Hv_BootUSB.img" | Set-Content out/Sse42Hv_BootUSB.img.sha256 -Encoding ASCII
           Write-Output "boot-menu image: $((Get-Item out/Sse42Hv_BootUSB.img).Length) bytes sha256=$hash"
@@ -1538,14 +1733,22 @@ jobs:
           path: |
             out/Sse42Hv_BootUSB.img
             out/Sse42Hv_BootUSB.img.sha256
+            out/Sse42Hv_BootUSB_diag.img
+            out/Sse42Hv_BootUSB_gatefail.img
+            out/Sse42Hv_BootUSB_gatefail_diag.img
+            out/bootusb_gatefail_layout.json
+            out/bootusb_gatefail_diag_layout.json
+            out/bootusb_diag_layout.json
             out/bootusb_layout.json
             out/bootusb_verify.json
             out/release-efi/
+            out/gate-fail-efi/
             out/bootusb/
             out/gpt-autotest1/
             out/gpt-autotest2/
             out/gpt-autotest4/
             out/gpt-config-autotest/
+            out/bootmenu-diag-autotest/
           if-no-files-found: error
           retention-days: 14
 
@@ -1763,13 +1966,49 @@ jobs:
             --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
             --ips 1000000000 --seconds 600 --boot-deadline 300 \
             --out-dir rig --tag pcivga \
+            --stop-marker 'no bootable media - the timeout expired' \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
             --require 'entries=0' \
-            --require 'no bootable media - halting' \
+            --require 'diag cpuid1 ecx=' \
+            --require 'diag feature-control' \
+            --require 'diag media sfs_handles=' \
+            --require 'no bootable media - the timeout expired' \
+            --forbid 'Halted' \
+            --forbid 'diag line too long' \
             --forbid 'GUEST TRIPLE FAULT' \
             --forbid 'DRIVER FAILED' \
             --forbid 'DRIVER MISSING'
+
+      # v60 (first real-hardware boot): the empty list was the board's second
+      # symptom, and the old code HALTED on it.  This arm boots the shipped
+      # image (no OS payload) and requires the line printed exactly where the
+      # halt used to be: the countdown expired with nothing found and the menu
+      # kept running.  `Halted` is forbidden so a regression cannot pass.
+      #
+      # The second arm boots a TEST-ONLY build that opens the `D` screen with no
+      # keyboard and logs every line it shows, proving the diagnostics screen
+      # (reason first, then CPUID/MSR/media facts) headlessly.
+      - name: Arm 2 - the diagnostics screen, no keyboard (test-only build)
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/bootusb/Sse42Hv_BootUSB_diag.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 600 --boot-deadline 300 \
+            --out-dir rig --tag diagauto \
+            --stop-marker 'diag-autotest PASS' \
+            --require 'SSE42HV-BOOTMENU: diag-autotest PASS' \
+            --require 'SSE42HV-BOOTMENU: diag-screen line=VERDICT: hypervisor' \
+            --require 'diag-screen line=.*CPUID.1:ECX=0x' \
+            --require 'diag-screen line=.*MSR 3Ah' \
+            --require 'diag-screen line=.*EFI_BLOCK_IO' \
+            --forbid 'diag line too long' \
+            --forbid 'Halted' \
+            --forbid 'GUEST TRIPLE FAULT'
 
       - name: Summarize the captures for the public annotations
         if: always()
@@ -1803,6 +2042,157 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bootmenu-pcivga-output
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # HYPERVISOR-REQUIRED GATE (v60).  Every other boot-menu arm proves the menu
+  # works when the driver installs.  This one proves the opposite: the driver
+  # really fails (PcdSse42HvCpuGateFault=1 makes its entry point return
+  # EFI_UNSUPPORTED after publishing its refusal record), the menu stays up and
+  # names the reason, and NO entry boots - not the timed auto-boot, not Enter.
+  # The only way past it is the deliberate [O] then [Y] override, which is the
+  # arm that proves the escape hatch exists and states its cost.
+  #
+  # This is the arm that would have caught the board's first boot: the old code
+  # halted on a failed driver and the countdown could still boot a guest.
+  # ---------------------------------------------------------------------------
+  bootmenu-gate:
+    name: hypervisor-required gate - failed driver must not boot
+    needs: [bochs, bootmenu-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs (with the pinned SeaBIOS)
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the release-candidate and gate images
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: rig/bootusb
+
+      - name: Prepare the emulator
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          rm -f rig/bootusb/*.img.lock
+
+      # Arm 1: the timed auto-boot.  The countdown expires, the gate names the
+      # driver's own cause, and nothing starts.  The stop marker is the line
+      # printed exactly where the timer used to call BootSelected(); the two
+      # forbids are the proof that the payload was never started.
+      - name: Arm 1 - the timeout refuses instead of booting
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/bootusb/Sse42Hv_BootUSB_gatefail.img --mode ata \
+            --ips 1000000000 --seconds 240 --boot-deadline 180 --out-dir rig --tag gate-timeout \
+            --stop-marker 'GATE: the timer will not boot a guest natively' \
+            --require 'SSE42HV-BOOTMENU: begin' \
+            --require 'SSE42HV-BOOTMENU: entries=[1-9][0-9]*' \
+            --require 'GATE: timeout entry 1 - HYPERVISOR REFUSED: CPU gate' \
+            --require 'GATE: the driver.s reason: .*' \
+            --require 'GATE: the timer will not boot a guest natively' \
+            --forbid 'GATE OVERRIDE' \
+            --forbid 'timeout - booting entry' \
+            --forbid 'SSE42HV-PROBE-PAYLOAD: started' \
+            --forbid 'Halted'
+
+      # Arm 2: Enter, the ordinary boot key, is refused.  The injected Enter
+      # must produce the refusal marker and not the payload.
+      - name: Arm 2 - Enter is refused while the hypervisor is not active
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/bootusb/Sse42Hv_BootUSB_gatefail.img \
+            --pci "pci: enabled=1, chipset=i440fx" \
+            --ips 1000000000 --seconds 240 --boot-deadline 9999 --out-dir rig --tag gate-enter \
+            --keys '\n' --keys-after 'GATE: the timer will not boot a guest natively' \
+            --keys-delay 1.5 --keys-interval 0.7 \
+            --stop-marker 'GATE: refused entry 1' \
+            --require 'GATE: refused entry 1 - HYPERVISOR REFUSED: CPU gate' \
+            --forbid 'SSE42HV-PROBE-PAYLOAD: started' \
+            --forbid 'Halted'
+
+      # Arm 3: the deliberate override.  Two distinct keys, [O] then [Y]; the
+      # log states the cost before the loader starts, and the payload boots
+      # natively - which is exactly what the gate is allowing, not accidentally
+      # doing.
+      - name: Arm 3 - [O] then [Y] boots natively and states the cost
+        run: |
+          set -euo pipefail
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/bootusb/Sse42Hv_BootUSB_gatefail.img \
+            --pci "pci: enabled=1, chipset=i440fx" \
+            --ips 1000000000 --seconds 300 --boot-deadline 9999 --out-dir rig --tag gate-override \
+            --keys 'oy' --keys-after 'GATE: the timer will not boot a guest natively' \
+            --keys-delay 1.5 --keys-interval 0.7 \
+            --stop-marker 'SSE42HV-PROBE-PAYLOAD: started' \
+            --require 'GATE OVERRIDE ARMED: entry 1' \
+            --require 'GATE OVERRIDE: booting entry 1 NATIVELY' \
+            --require 'WITHOUT SSE4.2/POPCNT/XSAVE emulation' \
+            --require 'SSE42HV-PROBE-PAYLOAD: started' \
+            --forbid 'timeout - booting entry' \
+            --forbid 'Halted'
+
+      # Arm 4: [D] carries the driver's own refusal and the CPU/MSR facts.
+      # The test-only build opens the page with no keyboard and logs every line
+      # it shows, so this asserts the screen content, not a photograph.
+      - name: Arm 4 - [D] shows the driver's refusal and the raw facts
+        run: |
+          set -euo pipefail
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --image rig/bootusb/Sse42Hv_BootUSB_gatefail_diag.img --mode ata \
+            --ips 1000000000 --seconds 300 --boot-deadline 180 --out-dir rig --tag gate-diag \
+            --stop-marker 'diag-autotest PASS' \
+            --require 'REFUSED by the driver: CPU gate' \
+            --require 'VERDICT: hypervisor NOT ACTIVE' \
+            --require 'CPUID.1:ECX=0x' \
+            --require 'MSR 3Ah=0x' \
+            --require 'driver: .* stage=' \
+            --require 'diag-autotest PASS' \
+            --forbid 'diag line too long' \
+            --forbid 'Halted'
+
+      - name: Publish the gate evidence as annotations
+        if: always()
+        shell: bash
+        run: |
+          for tag in gate-timeout gate-enter gate-override gate-diag; do
+            if [ -f "rig/RESULT_${tag}.json" ]; then
+              echo "::notice title=GATE ${tag}::$(tr -d '\n' < "rig/RESULT_${tag}.json" | cut -c1-1900)"
+            fi
+            if [ -f "rig/com1_${tag}.out" ]; then
+              echo "::notice title=GATE ${tag} COM1::$(grep -aE 'GATE|HYPERVISOR|REFUSED|diag-autotest' "rig/com1_${tag}.out" | tail -8 | tr '\n' ' ' | cut -c1-1900)"
+            fi
+          done
+
+      - name: Upload the gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootmenu-gate-output
           path: rig/
           if-no-files-found: warn
           retention-days: 14

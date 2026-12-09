@@ -212,5 +212,18 @@ their own terms:
   if it is ever built, it is used under the **FreeType Project License**
   (BSD-style, attribution required): Copyright (c) The FreeType Project
   (www.freetype.org).  It is a development-time tool only, never shipped.
+* **coreboot/bios_extract** -- **GNU GPL-2.0-or-later**
+  (`hw/bios_extract/COPYING`, and the licence header of every `src/*.c`;
+  upstream <https://github.com/coreboot/bios_extract>).  The complete upstream
+  source tree is vendored at commit
+  `0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0` and carries a three-patch series
+  of our own (`hw/bios_extract/patches/`, offered under the same terms) that
+  bounds the AMI95 part chain.  It is a **host-side analysis tool**: it is not
+  linked into or shipped with the driver, and nothing in the build or boot path
+  invokes it.  The ROM it was used on, and the modules it extracted, are not in
+  this repository (`hw/bios_extract/README.md` section 7).  The MSVC shim in
+  `hw/bios_extract/msvc/` and the synthetic fixtures/self-test in
+  `hw/bios_extract/tests/` are first-party work distributed under the same
+  licence.
 * **Clover, ACPICA, NASM, Perl/Cygwin, the Linux and Windows test payloads** --
   their own licences; used as build inputs or test material.

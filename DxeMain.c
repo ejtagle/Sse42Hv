@@ -42,6 +42,7 @@
 #include "Sipi.h"
 #include "Sse42HvPanic.h"
 #include "Sse42HvGfxPanic.h"
+#include "Sse42HvRefusal.h"
 #include "../Sse42HvSerialLib/Sse42HvDebugTransport.h"
 
 //
@@ -437,6 +438,14 @@ Sse42HvRequireVmxCapability (
     "[Sse42Hv] CPU gate: why it is fatal: %a\n",
     Consequence));
   Sse42HvLogGateNotInstalled ();
+  Sse42HvRefuse (
+    Sse42HvRefusalStageCpuGate,
+    "CPU gate: VMX capability",
+    EFI_UNSUPPORTED,
+    "required VMX capability missing: %a (%a)",
+    Capability,
+    Consequence
+    );
   return FALSE;
 }
 
@@ -488,6 +497,14 @@ ShouldRunHere (
             "(vendor 0x%x 0x%x 0x%x); this driver only runs on Intel "
             "VT-x parts. The driver was NOT installed.\n",
             Ebx, Edx, Ecx));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageCpuGate,
+      "CPU gate: vendor",
+      EFI_UNSUPPORTED,
+      "not a GenuineIntel CPU (vendor 0x%x 0x%x 0x%x); the driver only runs on "
+      "Intel VT-x parts",
+      Ebx, Edx, Ecx
+      );
     return FALSE;
   }
   if (MaxLeaf < 1) {
@@ -495,6 +512,14 @@ ShouldRunHere (
             "[Sse42Hv] CPU gate: REFUSE - CPUID max basic leaf is %u, so "
             "CPUID.1H (VT-x feature bit) does not exist. The driver was NOT "
             "installed.\n", MaxLeaf));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageCpuGate,
+      "CPU gate: CPUID.1",
+      EFI_UNSUPPORTED,
+      "CPUID max basic leaf is %u, so CPUID.1H (the VT-x feature word) does "
+      "not exist",
+      (UINT32)MaxLeaf
+      );
     return FALSE;
   }
 
@@ -552,6 +577,13 @@ ShouldRunHere (
               "[Sse42Hv] CPU gate: SKIP - this CPU already advertises SSE4.2 "
               "(CPUID.1H:ECX bit 20); the driver exists to emulate it and is "
               "not needed. Not installed.\n"));
+      Sse42HvRefuse (
+        Sse42HvRefusalStageCpuGate,
+        "CPU gate: not needed",
+        EFI_UNSUPPORTED,
+        "the CPU already advertises SSE4.2 (CPUID.1:ECX[20]); this driver exists "
+        "to emulate it and is not needed"
+        );
       return FALSE;
 
     case Sse42HvCpuSkipModel:
@@ -559,6 +591,14 @@ ShouldRunHere (
               "[Sse42Hv] CPU gate: SKIP - family 6 model 0x%x is at/after "
               "Sandy Bridge (>= 0x25) and has SSE4.2 by definition; the "
               "driver is not needed. Not installed.\n", Model));
+      Sse42HvRefuse (
+        Sse42HvRefusalStageCpuGate,
+        "CPU gate: not needed",
+        EFI_UNSUPPORTED,
+        "family 6 model 0x%x is at/after Sandy Bridge and has SSE4.2; the "
+        "driver is not needed",
+        Model
+        );
       return FALSE;
 
     case Sse42HvCpuRejectModel:
@@ -569,6 +609,13 @@ ShouldRunHere (
               "[Sse42Hv] CPU gate: supported NetBurst models are 0x0-0x6 "
               "(Presler/Cedar Mill/Dempsey are the newest)\n"));
       Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuse (
+        Sse42HvRefusalStageCpuGate,
+        "CPU gate: model",
+        EFI_UNSUPPORTED,
+        "unsupported NetBurst model 0x%x (supported: 0x0-0x6)",
+        Model
+        );
       return FALSE;
 
     case Sse42HvCpuRejectFamily:
@@ -581,6 +628,13 @@ ShouldRunHere (
               "[Sse42Hv] CPU gate: supported: Intel family 6 model < 0x25 "
               "or family 15 (NetBurst) model <= 0x6, without SSE4.2\n"));
       Sse42HvLogGateNotInstalled ();
+      Sse42HvRefuse (
+        Sse42HvRefusalStageCpuGate,
+        "CPU gate: family/model",
+        EFI_UNSUPPORTED,
+        "unsupported CPU family %u model 0x%x stepping 0x%x (%a)",
+        Family, Model, Stepping, Sse42HvCpuClassName (Family, Model)
+        );
       return FALSE;
   }
 
@@ -600,6 +654,19 @@ ShouldRunHere (
             "toggle; T5500, non-Apple P7350 and some E5xxx/Celeron S-Specs "
             "are fused off\n"));
     Sse42HvLogGateNotInstalled ();
+    Sse42HvRefuseEx (
+      Sse42HvRefusalStageCpuGate,
+      "CPU gate: no VT-x",
+      EFI_UNSUPPORTED,
+      Ecx,
+      Edx,
+      0,
+      0,
+      0, 0, 0,
+      "CPUID.1:ECX[5]=0: the CPU/firmware exposes no Intel VT-x "
+      "(ECX=0x%08x EDX=0x%08x)",
+      Ecx, Edx
+      );
     return FALSE;
   }
 
@@ -620,6 +687,19 @@ ShouldRunHere (
             "be changed; enable 'Virtualization Technology' in firmware "
             "setup\n"));
     Sse42HvLogGateNotInstalled ();
+    Sse42HvRefuseEx (
+      Sse42HvRefusalStageCpuGate,
+      "CPU gate: VT-x disabled",
+      EFI_UNSUPPORTED,
+      FeatureControl,
+      0,
+      0,
+      0,
+      0, 0, 0,
+      "IA32_FEATURE_CONTROL=0x%lx is LOCKED with VMXON-outside-SMX clear: the "
+      "firmware disabled VT-x and a wrmsr cannot change it",
+      FeatureControl
+      );
     return FALSE;
   }
   DEBUG ((DEBUG_INFO,
@@ -3558,6 +3638,14 @@ Sse42HvDxeEntry (
   EFI_EVENT                 ReadyToBootEvent;
 
   //
+  // v60: allocate the refusal record BEFORE any decision.  It is runtime pool
+  // on purpose: StartImage() unloads this image when the entry point returns an
+  // error, and the record the boot menu reads must outlive the image.  A
+  // failure to allocate only costs the menu the reason, never the boot.
+  //
+  Sse42HvRefusalInit ();
+
+  //
   // HARDWARE PROFILE, FIRST INSTRUCTION OF THE DRIVER: before the CPU gate,
   // before any VMX work, before any boot-service call.  If a photograph of the
   // board shows this banner, our code executed; if it shows only Clover's "7"
@@ -3890,6 +3978,12 @@ Sse42HvDxeEntry (
               "[Sse42Hv] *** x2APIC forwarding self-test failed (status=%r, "
               "%lu check(s)) - refusing to launch the guest ***\n",
               ApicStatus, (UINT64)ApicFails));
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageKat, "KAT: x2APIC forwarding", ApicStatus,
+        (UINT64)ApicFails, 0, 0, 0, 0, 0, (UINT32)ApicFails,
+        "%lu check(s) failed in the x2APIC forwarding self-test",
+        (UINT64)ApicFails
+        );
       return EFI_DEVICE_ERROR;
     }
     DEBUG ((DEBUG_INFO,
@@ -3918,6 +4012,10 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** AP lifecycle KAT failed - refusing to launch the "
             "guest ***\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageKat, "KAT: AP lifecycle", EFI_DEVICE_ERROR,
+      "the AP lifecycle decision table failed: an OS-owned AP would be parked"
+      );
     return EFI_DEVICE_ERROR;
   }
 
@@ -3932,6 +4030,10 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** VM86 descriptor-table operand KAT failed - refusing "
             "to launch the guest ***\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageKat, "KAT: VM86 descriptor operand", EFI_DEVICE_ERROR,
+      "the VM86 LGDT/LIDT operand decoder returned the wrong pseudo-descriptor"
+      );
     return EFI_DEVICE_ERROR;
   }
 
@@ -3946,6 +4048,10 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** VM86 HLT policy KAT failed - refusing to launch the "
             "guest ***\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageKat, "KAT: VM86 HLT policy", EFI_DEVICE_ERROR,
+      "the VM86 HLT policy test failed: a thunk HLT would hang or spin"
+      );
     return EFI_DEVICE_ERROR;
   }
 
@@ -3961,6 +4067,11 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** thunk nested-PM KAT failed - refusing to launch the "
             "guest ***\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageKat, "KAT: thunk nested protected mode", EFI_DEVICE_ERROR,
+      "the nested-protected-mode transition table failed (a thunk mov cr0 would "
+      "be misread)"
+      );
     return EFI_DEVICE_ERROR;
   }
   DEBUG ((DEBUG_ERROR,
@@ -4011,6 +4122,11 @@ Sse42HvDxeEntry (
   if (!VmxEferFallbackSelfTest ()) {
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** EFER fallback KAT failed - refusing to launch the guest ***\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageKat, "KAT: EFER fallback", EFI_DEVICE_ERROR,
+      "the GUEST_IA32_EFER shadow/fallback test failed (a reason-34 VM-entry "
+      "failure would follow)"
+      );
     return EFI_DEVICE_ERROR;
   }
 
@@ -4028,6 +4144,24 @@ Sse42HvDxeEntry (
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] *** Emulator KAT failed (status=%r) - refusing to launch guest ***\n",
               KatStatus));
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageKat,
+        "KAT: emulator",
+        KatStatus,
+        (UINT64)EmulatorKatFailures (),
+        (UINT64)EmulatorKatTotalChecks (),
+        0,
+        0,
+        EmulatorKatFirstFailureStep (),
+        EmulatorKatTotalChecks (),
+        EmulatorKatFailures (),
+        "the emulator KAT failed: %u of %u checks, first was %a",
+        EmulatorKatFailures (),
+        EmulatorKatTotalChecks (),
+        (EmulatorKatFirstFailureName () != NULL)
+          ? EmulatorKatFirstFailureName ()
+          : "?"
+        );
       //
       // Hardware profile: the refusal is the single most important thing the
       // screen can say.  The control flow is unchanged (return, no halt).
@@ -4059,6 +4193,10 @@ Sse42HvDxeEntry (
       DEBUG ((DEBUG_ERROR,
               "[Sse42Hv] *** crypto KAT failed (status=%r) - refusing to launch "
               "guest ***\n", CryptoStatus));
+      Sse42HvRefuse (
+        Sse42HvRefusalStageKat, "KAT: crypto (SHA-256/AES)", CryptoStatus,
+        "the SHA-256/AES known-answer test failed"
+        );
       Sse42HvHwConsole (
         L"Sse42Hv: crypto KAT FAILED (%r) - guest NOT launched\r\n", CryptoStatus);
       Sse42HvHwConsoleHold ();
@@ -4077,6 +4215,11 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** MADT processor-entry KAT failed (type-9 +4/+8) - "
             "refusing to launch guest ***\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageKat, "KAT: MADT type-9 layout", EFI_DEVICE_ERROR,
+      "the MADT type-9 processor-entry layout test failed (UID at +4, APIC ID "
+      "at +8)"
+      );
     return EFI_DEVICE_ERROR;
   }
 
@@ -4090,6 +4233,11 @@ Sse42HvDxeEntry (
     DEBUG ((DEBUG_ERROR,
             "[Sse42Hv] *** SLP_TYP classifier KAT failed - refusing to launch "
             "guest ***\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageKat, "KAT: SLP_TYP classifier", EFI_DEVICE_ERROR,
+      "the SLP_TYP classifier test failed: an S3-typed write could reach the "
+      "chipset"
+      );
     return EFI_DEVICE_ERROR;
   }
 
@@ -4108,6 +4256,11 @@ Sse42HvDxeEntry (
             "[Sse42Hv] *** ACPI scanner self-test FAILED - \\_S3 removal / "
             "SLP_TYP parsing is not trustworthy - refusing to launch the "
             "guest ***\n"));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageKat, "KAT: ACPI scanner", EFI_DEVICE_ERROR,
+      "the ACPI sleep-state scanner test failed: \\_S3 removal and SLP_TYP "
+      "parsing are not trustworthy"
+      );
     return EFI_DEVICE_ERROR;
   }
 
@@ -4256,6 +4409,11 @@ Sse42HvDxeEntry (
   Status = VmxHostPrepare (ImageHandle, NumCpus);
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] host block prepare failed: %r\n", Status));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageHostPrepare, "VmxHostPrepare", Status,
+      "the host block could not be prepared (relocated image, GDT/TSS/IDT, "
+      "page tables or the VMX arena)"
+      );
     return Status;
   }
 
@@ -4906,6 +5064,14 @@ Sse42HvDeferredLaunch (
   UINTN       NumCpus;
   UINTN       NumFwCpus;
   UINTN       Drift;
+
+  //
+  // v60: from here on boot services may already be unusable (this callback is
+  // the ExitBootServices wrapper, and the launch is allocation-free on
+  // purpose), so the refusal record must not install a protocol interface.
+  // It is still filled and logged if VmxInitialize fails.
+  //
+  Sse42HvRefusalDisarm ();
 
   if (mDeferredLaunchAttempted) {
     return mDeferredLaunchSucceeded ? EFI_SUCCESS : EFI_DEVICE_ERROR;

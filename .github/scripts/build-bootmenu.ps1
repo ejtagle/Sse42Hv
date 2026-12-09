@@ -103,7 +103,8 @@ if ($Defines -ne "") {
 #
 foreach ($shared in @("Sse42HvGfxProtocol.h", "Sse42HvGfxDraw.c", "Sse42HvGfxDraw.h",
                       "Sse42HvGfxVideo.c", "Sse42HvGfxVideo.h",
-                      "Sse42HvGfxFont.h", "Sse42HvVersion.h")) {
+                      "Sse42HvGfxFont.h", "Sse42HvVersion.h",
+                      "Sse42HvRefusal.h")) {
     $src = Join-Path $RepoRoot $shared
     if (-not (Test-Path $src)) { throw "missing shared source: $src" }
     Copy-Item $src $menuDst -Force

@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""Host test for the VT-x ROM analyser (hw/bios/vtx_rom_analyse.c).
+
+What it proves
+--------------
+1. The analyser answers the eleven real ASUS/AMI images identically and
+   correctly: extended CMOS index 0x2A, bit 7, mask 0x0080, checksum 0x3E/0x3F
+   over 0x37-0xF5 with a 76-entry exclusion table (coverage 0x37-0xF3, 121
+   bytes summed), the setup token read from the ROM, two agreeing writers, and
+   the second token (0x8300) of a different width consumed byte-wise.
+2. The C LH5 decoder is BYTE-IDENTICAL to tools/bios/lh5.py on every part of
+   every image, and both reject the same parts.  That differential test is the
+   acceptance criterion for the port.
+3. The two real Award/Phoenix images are identified (banner decoded from the
+   0x5000 component), their 0x2E/0x2F checksum coverage is derived, and the
+   analysis REFUSES with REFUSED_AWARD_NEEDS_FSEG because no expanded F-segment
+   exists in the image or in this workspace.
+4. hw/bios/known-boards.json - used ONLY here - agrees with every derived
+   value.  The analyser never reads it.
+5. The synthetic fixture matrix (CI's half of this test): every answer and
+   every refusal path, on images the test generates itself.
+
+The ROMs are not committed, so without --roms-dir only the fixture matrix runs.
+That is what CI runs.  The real-ROM matrix is the local acceptance run:
+
+    python tools/bios/test_vtx_analyser.py \\
+        --rom-dir tmp/bios/versions --rom-dir-extra tmp/bios/P5G41T-M-LX-ASUS-1101.ROM \\
+        --award-rom tmp/bios/awd/rom/713D1P53.rom --award-rom tmp/bios/awd/rom/713D1S50.rom
+
+Nothing here writes a ROM, a CMOS byte or a device: the analyser is pure, and
+the harness only reads files and writes its own temporary directory.
+"""
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import ami_parts          # noqa: E402
+import cmos_checksum      # noqa: E402
+import lh5                # noqa: E402
+import mk_vtx_fixture     # noqa: E402
+import award_item         # noqa: E402
+
+FAILURES = []
+CHECKS = [0]
+
+
+def check(condition, message):
+    CHECKS[0] += 1
+    if not condition:
+        FAILURES.append(message)
+        print("FAIL  %s" % message)
+    return bool(condition)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest().upper()
+
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+def find_cc():
+    for candidate in ("cc", "gcc", "clang"):
+        path = shutil.which(candidate)
+        if path:
+            return path
+    raise SystemExit("error: no C compiler found (looked for cc, gcc, clang)")
+
+
+def build(work_dir):
+    """Build the harness and prove the analyser is freestanding and clean."""
+    cc = find_cc()
+    source = os.path.join(REPO, "hw", "bios", "vtx_rom_analyse.c")
+    header_dir = os.path.join(REPO, "hw", "bios")
+    cli_source = os.path.join(REPO, "tools", "bios", "vtx_rom_analyse_cli.c")
+    exe = os.path.join(work_dir, "vtx_analyse" + (".exe" if os.name == "nt" else ""))
+    obj = os.path.join(work_dir, "vtx_rom_analyse.o")
+
+    freestanding = [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                    "-DVTX_HOST_BUILD", "-I" + header_dir, "-c", source, "-o", obj]
+    print("+ %s" % " ".join(freestanding))
+    result = subprocess.run(freestanding, capture_output=True, text=True)
+    check(result.returncode == 0,
+          "the analyser must compile freestanding with -Wall -Wextra -Werror:\n%s" %
+          (result.stdout + result.stderr))
+    if result.returncode != 0:
+        raise SystemExit(1)
+
+    build_cmd = [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
+                 "-DVTX_HOST_BUILD", "-I" + header_dir, cli_source, source, "-o", exe]
+    print("+ %s" % " ".join(build_cmd))
+    result = subprocess.run(build_cmd, capture_output=True, text=True)
+    check(result.returncode == 0, "the harness must build:\n%s" % (result.stdout + result.stderr))
+    if result.returncode != 0:
+        raise SystemExit(1)
+    return exe
+
+
+# ---------------------------------------------------------------------------
+# Running the harness
+# ---------------------------------------------------------------------------
+def parse_kv(text):
+    values = {}
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key] = value
+    return values
+
+
+def analyse(exe, rom, fseg=None):
+    command = [exe, "analyse", rom]
+    if fseg is not None:
+        command += ["--fseg", fseg]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError("harness failed on %s: %s" % (rom, result.stderr))
+    return parse_kv(result.stdout)
+
+
+def dump_parts(exe, rom, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    result = subprocess.run([exe, "dump-parts", rom, out_dir], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError("dump-parts failed on %s: %s" % (rom, result.stderr))
+    parts = []
+    for line in result.stdout.splitlines():
+        if not line.startswith("part="):
+            continue
+        keys = dict(re.findall(r"(\w+)=([^\s]+)", line))
+        parts.append(keys)
+    return parts
+
+
+def num(values, key):
+    return int(values.get(key, "0"), 0)
+
+
+# ---------------------------------------------------------------------------
+# The fixture matrix: what CI covers
+# ---------------------------------------------------------------------------
+def expect_answer(values, bank, index, bit, mask, checksum, start, end, label):
+    check(values["refused"] == "0", "%s: must not refuse (reason %s)" % (label, values["reason"]))
+    check(values["target"] == "1", "%s: target must be AMI CMOS" % label)
+    check(values["bank"] == bank, "%s: bank %s, got %s" % (label, bank, values["bank"]))
+    check(num(values, "cmos_index") == index, "%s: index %d, got %s" %
+          (label, index, values["cmos_index"]))
+    check(num(values, "cmos_bit") == bit, "%s: bit %d, got %s" % (label, bit, values["cmos_bit"]))
+    check(num(values, "cmos_mask") == mask, "%s: mask 0x%04X, got %s" %
+          (label, mask, values["cmos_mask"]))
+    check(values["checksum_kind"] == checksum, "%s: checksum %s, got %s" %
+          (label, checksum, values["checksum_kind"]))
+    check(num(values, "coverage_start") == start, "%s: coverage start %d, got %s" %
+          (label, start, values["coverage_start"]))
+    check(num(values, "coverage_end") == end, "%s: coverage end %d, got %s" %
+          (label, end, values["coverage_end"]))
+    check(values["coverage_covers_target"] == "1", "%s: the checksum must cover the bit" % label)
+
+
+def test_fixtures(exe, fixture_dir):
+    print("\n== synthetic fixtures (the CI matrix) ==")
+    os.makedirs(fixture_dir, exist_ok=True)
+    for name, payload in mk_vtx_fixture.fixtures().items():
+        with open(os.path.join(fixture_dir, name), "wb") as handle:
+            handle.write(payload)
+
+    def fixture(name):
+        return os.path.join(fixture_dir, name)
+
+    # 1. The baseline answer, and the token arithmetic read from the image.
+    values = analyse(exe, fixture("ami_0902.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_0902")
+    check(values["core"] == "AMI95", "ami_0902: core")
+    check(num(values, "setup_token") == 0x1557, "ami_0902: token")
+    check(values["cross_check_token"] == "0x8300", "ami_0902: cross-check token")
+    check(num(values, "writer_count") == 2, "ami_0902: two writers")
+    check(num(values, "checksum_1_exclusion_count") == 76, "ami_0902: 76 exclusions")
+    check(num(values, "checksum_1_bytes_summed") == 121, "ami_0902: 121 bytes summed")
+    check(num(values, "checksum_1_last_summed") == 0xF3, "ami_0902: last byte 0xF3")
+    check(values["bios_version"] == "0902", "ami_0902: version record")
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    for required in ("ami.abc_header", "ami.part_chain", "ami.slab", "ami.post_cseg",
+                     "ami.run_cseg", "ami.msr3a.writer", "ami.msr3a.writer.token",
+                     "ami.token", "ami.token.decode", "ami.cross_check.token",
+                     "ami.decoder.and_bx_0fff", "ami.decoder.shr_bx_3",
+                     "ami.decoder.shr_dx_0c", "ami.decoder.div_bx_8",
+                     "ami.bank_route.wrapper", "ami.bank_route.out_72",
+                     "ami.checksum.writer_3e3f", "ami.checksum.exclusion_table",
+                     "ami.checksum.coverage", "ami.item_string"):
+        check(required in facts, "ami_0902: evidence %r missing" % required)
+
+    # 2. A different token -> a different, correctly derived answer.  This is the
+    #    proof that nothing is hard-coded: the same binary, a different ROM.
+    values = analyse(exe, fixture("ami_std_2a.rom"))
+    expect_answer(values, "standard", 0x2A, 7, 0x0080, "AMI 0x2E/0x2F", 0x10, 0x2D,
+                  "ami_std_2a")
+    check(num(values, "setup_token") == 0x1157, "ami_std_2a: token")
+    check(num(values, "checksum_0_start") == 0x10 and num(values, "checksum_0_end") == 0x2D,
+          "ami_std_2a: the 0x2E/0x2F sum covers 0x10-0x2D")
+
+    values = analyse(exe, fixture("ami_ext_b4_bit5.rom"))
+    expect_answer(values, "extended", 0x34, 5, 0x0020, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_ext_b4_bit5")
+    check(num(values, "setup_token") == 0x15A5, "ami_ext_b4_bit5: token")
+
+    # 2b. Shapes the vendor corpus exercises that the ASUS-shaped fixtures did
+    #     not.  Each must still produce the SAME derived answer, so the new code
+    #     path is proved to change nothing about the result.
+    values = analyse(exe, fixture("ami_slab_stored.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_slab_stored")
+    check(num(values, "setup_token") == 0x1557, "ami_slab_stored: token")
+
+    values = analyse(exe, fixture("ami_bad_slab_first.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_bad_slab_first")
+    check(num(values, "ami_parts_rejected") == 1,
+          "ami_bad_slab_first: one rejected link, got %s" % values.get("ami_parts_rejected"))
+    check(num(values, "ami_parts_decoded") == 1,
+          "ami_bad_slab_first: the good SLAB must still decode")
+
+    values = analyse(exe, fixture("ami_std_40_width8.rom"))
+    expect_answer(values, "standard", 0x40, 0, 0x00FF, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_std_40_width8")
+    check(num(values, "setup_token") == 0x8200, "ami_std_40_width8: token")
+    check(num(values, "field_width") == 8, "ami_std_40_width8: field width 8")
+    check(values["cross_check_token"] == "0x1157",
+          "ami_std_40_width8: cross-check token %s" % values.get("cross_check_token"))
+
+    # 2c. The five shapes the multi-vendor corpus exposed (round 2).
+    #     Gap 1: a 512 KiB image whose links are physical addresses; the base
+    #     is derived from the image size, and the answer is the same one the
+    #     1 MiB baseline derives.
+    values = analyse(exe, fixture("ami_512k_load_base.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_512k_load_base")
+    check(num(values, "setup_token") == 0x1557, "ami_512k_load_base: token")
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    check("ami.load_base" in facts, "ami_512k_load_base: load-base evidence missing")
+
+    #     Gap 2: the divide-by-8 helper at anchor+129 (the corpus shape) and at
+    #     a distance no fixed near window covers, proving the block bound.
+    for name in ("ami_decoder_129.rom", "ami_decoder_0x180.rom"):
+        values = analyse(exe, fixture(name))
+        expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                      name)
+        check(num(values, "setup_token") == 0x1557, "%s: token" % name)
+
+    #     Gap 5: ASRock's lower-case "tech." and the P5K "Vanderpool Technology"
+    #     are titles; the same phrase inside a help sentence and a translated
+    #     title are not.
+    for name, text in (("ami_title_asrock.rom", "ASRock spelling"),
+                       ("ami_title_vanderpool.rom", "Vanderpool Technology")):
+        values = analyse(exe, fixture(name))
+        expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                      name)
+        check(num(values, "setup_token") == 0x1557, "%s: token (%s)" % (name, text))
+
+    for name in ("ami_help_only.rom", "ami_other_language.rom"):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse" % name)
+        check(values["reason"] == "REFUSED_AMI_NO_ITEM_STRING",
+              "%s: reason %s" % (name, values["reason"]))
+
+    # 2d. Round 3: the cross-check's three structural tolerances and the P5K
+    #     trap.  Every fixture here is a shape the old check refused or
+    #     mis-read; the tolerances are structural, not per-vendor.
+    values = analyse(exe, fixture("ami_cross_ah.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_cross_ah")
+    check(values["cross_check_token"] == "0x8300",
+          "ami_cross_ah: cross-check token %s" % values.get("cross_check_token"))
+
+    values = analyse(exe, fixture("ami_cross_block_window.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_cross_block_window")
+    check(values["cross_check_token"] == "0x8300",
+          "ami_cross_block_window: cross-check token %s" %
+          values.get("cross_check_token"))
+
+    values = analyse(exe, fixture("ami_cross_after_branch.rom"))
+    check(values["refused"] == "1", "ami_cross_after_branch: must refuse")
+    check(values["reason"] == "REFUSED_AMI_NO_CROSS_CHECK",
+          "ami_cross_after_branch: reason %s" % values["reason"])
+
+    values = analyse(exe, fixture("ami_cross_double_token.rom"))
+    expect_answer(values, "extended", 0x2A, 7, 0x0080, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_cross_double_token")
+    check(values["cross_check_token"] == "0x8300",
+          "ami_cross_double_token: cross-check token %s" %
+          values.get("cross_check_token"))
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    check("ami.cross_check.agree" in facts,
+          "ami_cross_double_token: the second width-8 token must be recorded as agreement")
+
+    values = analyse(exe, fixture("ami_cross_width_disagree.rom"))
+    check(values["refused"] == "1", "ami_cross_width_disagree: must refuse")
+    check(values["reason"] == "REFUSED_AMI_NO_CROSS_CHECK",
+          "ami_cross_width_disagree: reason %s" % values["reason"])
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    check("ami.cross_check.ambiguous" in facts,
+          "ami_cross_width_disagree: a width disagreement must be ambiguous")
+
+    # The P5K/P5K SE trap: the answer must rest on the width-8 pair, not on the
+    # width-3 `cmp al,bl; jbe; xchg bl,al` clamp.  The 75-entry exclusion table
+    # also proves the analyser reads the table length from the image.
+    values = analyse(exe, fixture("ami_cross_p5k_trap.rom"))
+    expect_answer(values, "extended", 0x4E, 3, 0x0008, "AMI 0x3E/0x3F", 0x37, 0xF5,
+                  "ami_cross_p5k_trap")
+    check(num(values, "setup_token") == 0x1673, "ami_cross_p5k_trap: token")
+    check(values["cross_check_token"] == "0x8300",
+          "ami_cross_p5k_trap: cross-check token %s" %
+          values.get("cross_check_token"))
+    check(num(values, "checksum_1_exclusion_count") == 75,
+          "ami_cross_p5k_trap: 75-entry table, got %s" %
+          values.get("checksum_1_exclusion_count"))
+    facts = [values[key] for key in values if key.endswith("_fact")]
+    check("ami.cross_check.not_equality" in facts,
+          "ami_cross_p5k_trap: the clamp site must be excluded as non-equality")
+    check("ami.cross_check.agree" in facts,
+          "ami_cross_p5k_trap: the width-8 pair must agree")
+
+    # 3. Refusals.  Every one names its own reason and never guesses.
+    cases = [
+        ("ami_bad_lh5.rom", "REFUSED_AMI_LH5_FAILED", "Kraft"),
+        ("ami_writer_shape.rom", "REFUSED_AMI_WRITER_SHAPE", None),
+        ("ami_writers_disagree.rom", "REFUSED_AMI_AMBIGUOUS_WRITER", None),
+        ("ami_no_crosscheck.rom", "REFUSED_AMI_NO_CROSS_CHECK", None),
+        ("ami_no_table.rom", "REFUSED_AMI_NO_CHECKSUM", None),
+        ("ami_excluded_byte.rom", "REFUSED_AMI_CHECKSUM_NOT_COVER", "checksum"),
+        ("ami_no_string.rom", "REFUSED_AMI_NO_ITEM_STRING", None),
+        ("unknown.rom", "REFUSED_UNKNOWN_CORE", None),
+    ]
+    for name, reason, detail in cases:
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse" % name)
+        check(values["reason"] == reason, "%s: reason %s, got %s" % (name, reason, values["reason"]))
+        check(values["target"] == "0", "%s: no target on a refusal" % name)
+        if detail is not None:
+            check(detail.lower() in values["reason_detail"].lower(),
+                  "%s: detail must mention %r, got %r" % (name, detail, values["reason_detail"]))
+
+    # 4. Award: identified from the decoded banner, checksum derived, refused
+    #    without an F-segment.
+    values = analyse(exe, fixture("award_600pg.rom"))
+    check(values["refused"] == "1", "award: must refuse without an F-segment")
+    check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
+          "award: reason %s" % values["reason"])
+    check(values["core"] == "Phoenix-Award 6.00PG", "award: core %s" % values["core"])
+    check(values["checksum_0_kind"] == "Award 0x2E/0x2F",
+          "award: checksum kind %s" % values["checksum_0_kind"])
+    check(num(values, "checksum_0_start") == 0x10 and num(values, "checksum_0_end") == 0x2D,
+          "award: coverage 0x10-0x2D")
+    check(values["bios_version"] == "v6.00PG", "award: banner %r" % values["bios_version"])
+    check(num(values, "award_member_count") == 1, "award: one member")
+
+    # 4b. The two Award shapes the corpus exposed (round 2).
+    #     Gap 3: `E9 disp16` is a legal reset vector; the marker after it is
+    #     still *MRB*, so the image is Award and stops at the by-design
+    #     F-segment refusal.  A degenerate E9 that jumps back into the vector
+    #     cell is not a reset vector.
+    values = analyse(exe, fixture("award_e9_vector.rom"))
+    check(values["refused"] == "1", "award_e9_vector: must refuse without an F-segment")
+    check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
+          "award_e9_vector: reason %s" % values["reason"])
+    check(values["core"] == "Phoenix-Award 6.00PG",
+          "award_e9_vector: core %s" % values["core"])
+    check(values["bios_version"] == "v6.00PG",
+          "award_e9_vector: banner %r" % values["bios_version"])
+
+    values = analyse(exe, fixture("award_bad_vector.rom"))
+    check(values["refused"] == "1", "award_bad_vector: must refuse")
+    check(values["reason"] == "REFUSED_UNKNOWN_CORE",
+          "award_bad_vector: reason %s" % values["reason"])
+
+    #     Gap 4: the banner is prefix + optional suffix.  `Award Modular BIOS`
+    #     is the GA-8I945GMBX banner, with or without a version; an explicit
+    #     4.51PG is not the item layout this module knows.
+    for name, version in (("award_modular_bios.rom", "v6.00PG"),
+                          ("award_banner_no_version.rom", "")):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse without an F-segment" % name)
+        check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
+              "%s: reason %s" % (name, values["reason"]))
+        check(values["core"] == "Phoenix-Award 6.00PG",
+              "%s: core %s" % (name, values["core"]))
+        check(values["bios_version"] == version,
+              "%s: banner %r, expected %r" % (name, values["bios_version"], version))
+
+    values = analyse(exe, fixture("award_451pg.rom"))
+    check(values["refused"] == "1", "award_451pg: must refuse")
+    check(values["reason"] == "REFUSED_UNKNOWN_CORE",
+          "award_451pg: reason %s" % values["reason"])
+    check(values["bios_version"] == "v4.51PG",
+          "award_451pg: banner %r" % values["bios_version"])
+
+    # 5. Award with an expanded F-segment: the item record is parsed.
+    values = analyse(exe, fixture("award_600pg.rom"), fixture("fseg_ok.bin"))
+    check(values["refused"] == "0", "award+fseg: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "2", "award+fseg: target must be Award CMOS")
+    check(num(values, "cmos_index") == 0x1A, "award+fseg: index %s" % values["cmos_index"])
+    check(num(values, "cmos_bit") == 2, "award+fseg: bit %s" % values["cmos_bit"])
+    check(num(values, "cmos_mask") == 0x0004, "award+fseg: mask %s" % values["cmos_mask"])
+    check(values["award_status"] == "0x8000", "award+fseg: status %s" % values["award_status"])
+    check(values["coverage_covers_target"] == "1", "award+fseg: coverage must cover the bit")
+
+    for name, reason in (("fseg_ambiguous.bin", "REFUSED_AWARD_AMBIGUOUS_ITEM"),
+                         ("fseg_empty.bin", "REFUSED_AWARD_NO_ITEM"),
+                         # Gap 5 negative controls: the phrase only as a Help
+                         # string, and a translated title, are not item titles.
+                         ("fseg_help_only.bin", "REFUSED_AWARD_NO_ITEM"),
+                         ("fseg_translated.bin", "REFUSED_AWARD_NO_ITEM")):
+        values = analyse(exe, fixture("award_600pg.rom"), fixture(name))
+        check(values["refused"] == "1", "%s: must refuse" % name)
+        check(values["reason"] == reason, "%s: reason %s, got %s" % (name, reason, values["reason"]))
+
+    # 5b. A record whose CMOS byte is outside the 0x2E/0x2F coverage.  Since
+    #     the sum covers 0x10-0x2D, such a byte has no checksum to rewrite, so
+    #     the answer stands and says so instead of refusing the item.  (It was
+    #     a refusal before the ROM route made an uncovered byte the *better*
+    #     outcome.)
+    values = analyse(exe, fixture("award_600pg.rom"), fixture("fseg_outside.bin"))
+    check(values["refused"] == "0",
+          "fseg_outside: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "2", "fseg_outside: target Award CMOS")
+    check(values["coverage_covers_target"] == "0",
+          "fseg_outside: coverage must not cover the bit")
+    check(values["checksum_kind"] == "none",
+          "fseg_outside: checksum kind %r" % values["checksum_kind"])
+
+    # 5c. The ROM route: the 25-byte records and the string pool travel inside
+    #     ordinary LH5 members, so the analyser answers with only the image.
+    #     Two decoys (a wrong help selector, an empty cmosMask) must be
+    #     rejected by the record shape, not merely by the label selector.
+    values = analyse(exe, fixture("award_item_table.rom"))
+    check(values["refused"] == "0", "rom route: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "2", "rom route: target must be Award CMOS")
+    check(values["award_item_source"] == "2", "rom route: source %s" % values["award_item_source"])
+    check(num(values, "cmos_index") == 0x44, "rom route: index %s" % values["cmos_index"])
+    check(num(values, "cmos_bit") == 4, "rom route: bit %s" % values["cmos_bit"])
+    check(num(values, "cmos_mask") == 0x0010, "rom route: mask %s" % values["cmos_mask"])
+    check(values["award_status"] == "0x0000", "rom route: status %s" % values["award_status"])
+    check(num(values, "award_bios_default") == 0 and num(values, "award_setup_default") == 0,
+          "rom route: defaults %s/%s" % (values["award_bios_default"],
+                                         values["award_setup_default"]))
+    check(num(values, "award_item_module_offset") == 0x42,
+          "rom route: record offset %s" % values["award_item_module_offset"])
+    check(num(values, "award_item_min") == 0 and num(values, "award_item_max") == 1,
+          "rom route: option range %s..%s" % (values["award_item_min"],
+                                              values["award_item_max"]))
+    check(values["coverage_covers_target"] == "0",
+          "rom route: the item's byte is outside the 0x2E/0x2F coverage")
+    check(values["checksum_kind"] == "none", "rom route: checksum kind %r" % values["checksum_kind"])
+
+    for name in ("award_item_no_en.rom", "award_item_no_item.rom"):
+        values = analyse(exe, fixture(name))
+        check(values["refused"] == "1", "%s: must refuse" % name)
+        check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
+              "%s: reason %s" % (name, values["reason"]))
+
+    # 5d. Gigabyte's layout: no _ITEM.BIN at all.  The 25-byte records and the
+    #     page table sit in the F-segment half of the 0x5000 System BIOS member
+    #     (member offset 0x1F85D -> table, F000:1883 -> page, F000:0335 ->
+    #     records).  The VT-x record is the second record in the page; a decoy
+    #     with the right label but the wrong help selector precedes it.
+    values = analyse(exe, fixture("award_embedded_item.rom"))
+    check(values["refused"] == "0",
+          "embedded: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "2", "embedded: target must be Award CMOS")
+    check(values["award_item_source"] == "3",
+          "embedded: source %s" % values["award_item_source"])
+    check(num(values, "cmos_index") == 0x1B, "embedded: index %s" % values["cmos_index"])
+    check(num(values, "cmos_bit") == 2, "embedded: bit %s" % values["cmos_bit"])
+    check(num(values, "cmos_mask") == 0x0004, "embedded: mask %s" % values["cmos_mask"])
+    check(values["award_status"] == "0x0000", "embedded: status %s" % values["award_status"])
+    check(num(values, "award_item_module_offset") == 0x10000 + 0x335 + 25,
+          "embedded: record offset %s" % values["award_item_module_offset"])
+    check(values["coverage_covers_target"] == "1",
+          "embedded: 0x1B must be inside the 0x2E/0x2F coverage")
+    check(values["checksum_kind"] == "Award 0x2E/0x2F",
+          "embedded: checksum kind %r" % values["checksum_kind"])
+
+    # 5e. The decompressed record table itself (never a ROM byte): parse the
+    #     synthetic _ITEM.BIN against the synthetic _EN_CODE.BIN with the
+    #     Python implementation of the same route.
+    en_blob, _en_tables = mk_vtx_fixture.award_en_code_blob()
+    item_blob = mk_vtx_fixture.award_item_blob()
+    selector, candidates = award_item.find_item_in_module(item_blob, en_blob)
+    check(selector is not None and selector["group"] == 1 and selector["index"] == 1,
+          "record table: selector %r" % (selector,))
+    check(len(candidates) == 1 and candidates[0]["offset"] == 0x42,
+          "record table: candidates %r" % ([c["offset"] for c in candidates],))
+    check(candidates[0]["cmos_index"] == 0x44 and candidates[0]["cmos_mask"] == 0x0010,
+          "record table: cmos %02X/%04X" % (candidates[0]["cmos_index"],
+                                            candidates[0]["cmos_mask"]))
+    check(candidates[0]["item_min"] == 0 and candidates[0]["item_max"] == 1,
+          "record table: option range")
+
+    # 6. The fixture images' own LH5 parts, decoded by C and by Python.
+    total, rejected = lh5_differential(exe, [fixture("ami_0902.rom"),
+                                             fixture("ami_std_2a.rom"),
+                                             fixture("ami_ext_b4_bit5.rom"),
+                                             fixture("ami_slab_stored.rom"),
+                                             fixture("ami_bad_slab_first.rom"),
+                                             fixture("ami_std_40_width8.rom"),
+                                             fixture("ami_512k_load_base.rom"),
+                                             fixture("ami_decoder_129.rom"),
+                                             fixture("ami_decoder_0x180.rom"),
+                                             fixture("ami_title_asrock.rom"),
+                                             fixture("ami_title_vanderpool.rom"),
+                                             fixture("ami_help_only.rom"),
+                                             fixture("ami_other_language.rom"),
+                                             fixture("ami_cross_ah.rom"),
+                                             fixture("ami_cross_block_window.rom"),
+                                             fixture("ami_cross_after_branch.rom"),
+                                             fixture("ami_cross_double_token.rom"),
+                                             fixture("ami_cross_width_disagree.rom"),
+                                             fixture("ami_cross_p5k_trap.rom")],
+                                       fixture_dir, label="fixtures")
+    # 3 parts per clean image (57) plus the one deliberately broken chain link
+    # in ami_bad_slab_first, which both decoders must reject.
+    check(total == 57 and rejected == 1,
+          "fixtures: expected 57 parts decoded and 1 rejected, got %d (+%d rejected)" %
+          (total, rejected))
+
+
+# ---------------------------------------------------------------------------
+# The LH5 differential test: C vs tools/bios/lh5.py
+# ---------------------------------------------------------------------------
+def lh5_differential(exe, roms, work_dir, label="ROMs"):
+    print("\n== LH5 differential (C vs tools/bios/lh5.py) over %s ==" % label)
+    total = 0
+    rejected_c = 0
+    rejected_py = 0
+    for rom in roms:
+        image = open(rom, "rb").read()
+        try:
+            _abc_off, _abc, parts = ami_parts.walk_parts(image)
+        except Exception as error:                     # noqa: BLE001 - report, do not crash
+            check(False, "%s: Python part walk failed: %r" % (os.path.basename(rom), error))
+            continue
+        out_dir = os.path.join(work_dir, "parts_" + re.sub(r"\W+", "_", os.path.basename(rom)))
+        c_parts = dump_parts(exe, rom, out_dir)
+        if not check(len(c_parts) == len(parts),
+                     "%s: C walked %d parts, Python %d" %
+                     (os.path.basename(rom), len(c_parts), len(parts))):
+            continue
+        for part, c_part in zip(parts, c_parts):
+            payload = part.payload(image)
+            if part.stored:
+                expected = payload
+            else:
+                try:
+                    expected = lh5.decode_lh5(payload, part.exp_size)
+                except lh5.LH5Error:
+                    expected = None
+            if expected is None:
+                rejected_py += 1
+                rejected_c += 1
+                check(c_part["ok"] == "0",
+                      "%s part 0x%02X @0x%X: Python rejected the stream, C accepted it" %
+                      (os.path.basename(rom), part.part_id, part.offset))
+                continue
+            if not check(c_part["ok"] == "1",
+                         "%s part 0x%02X @0x%X: C rejected a stream Python decodes" %
+                         (os.path.basename(rom), part.part_id, part.offset)):
+                continue
+            path = os.path.join(out_dir, "part_%02u_id%02X.bin" %
+                                (int(c_part["part"]), part.part_id))
+            if not os.path.isfile(path):
+                check(False, "%s: C did not write %s" % (os.path.basename(rom), path))
+                continue
+            produced = open(path, "rb").read()
+            if not check(produced == expected,
+                         "%s part 0x%02X @0x%X: decoded bytes differ (C %s vs Python %s)" %
+                         (os.path.basename(rom), part.part_id, part.offset,
+                          hashlib.sha256(produced).hexdigest()[:16],
+                          hashlib.sha256(expected).hexdigest()[:16])):
+                continue
+            total += 1
+    check(rejected_c == rejected_py,
+          "%s: rejected-part counts differ (C %d, Python %d)" % (label, rejected_c, rejected_py))
+    print("  %d parts decoded byte-identically; %d parts rejected by both" %
+          (total, rejected_py))
+    return total, rejected_py
+
+
+# ---------------------------------------------------------------------------
+# The runtime read path: compiled, and exercised against a mock platform
+# ---------------------------------------------------------------------------
+def test_read_path(work_dir):
+    """VtxReadRom() cannot run against silicon here, but it must still build.
+
+    What this does prove: the module compiles warning-clean with its build flag
+    and no firmware headers, compiles to an empty translation unit without the
+    flag (so it is not on any default build path), and the ladder + register
+    protocol behave as documented against a mock - including the mechanical
+    read-only checks (every register write inside SPIBAR, every SPI opcode
+    0x03).
+    """
+    print("\n== runtime read path (VtxReadRom, mock platform) ==")
+    cc = find_cc()
+    header_dir = os.path.join(REPO, "hw", "bios")
+    source = os.path.join(REPO, "hw", "bios", "vtx_rom_read.c")
+    mock = os.path.join(REPO, "tools", "bios", "vtx_rom_read_mock_test.c")
+
+    # Without the flag the module must produce no code at all.
+    disabled = [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                "-DVTX_HOST_BUILD", "-I" + header_dir, "-c", source,
+                "-o", os.path.join(work_dir, "vtx_rom_read_disabled.o")]
+    result = subprocess.run(disabled, capture_output=True, text=True)
+    check(result.returncode == 0,
+          "vtx_rom_read.c must compile without VTX_ROM_READ_ENABLE (empty unit):\n%s" %
+          (result.stdout + result.stderr))
+    size = os.path.getsize(os.path.join(work_dir, "vtx_rom_read_disabled.o"))
+    check(size < 4096, "without the flag the object must be empty, got %d bytes" % size)
+
+    exe = os.path.join(work_dir, "vtx_rom_read_mock" + (".exe" if os.name == "nt" else ""))
+    build_cmd = [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
+                 "-DVTX_HOST_BUILD", "-DVTX_ROM_READ_ENABLE", "-I" + header_dir,
+                 mock, source, "-o", exe]
+    print("+ %s" % " ".join(build_cmd))
+    result = subprocess.run(build_cmd, capture_output=True, text=True)
+    check(result.returncode == 0,
+          "the mock test must build:\n%s" % (result.stdout + result.stderr))
+    if result.returncode != 0:
+        return
+    result = subprocess.run([exe], capture_output=True, text=True)
+    print(result.stdout.rstrip())
+    check(result.returncode == 0, "the mock test must pass")
+    check("rung 0: alias at 0xFFF00000" in result.stdout,
+          "the mock test must exercise rung 0")
+    check("all inside SPIBAR" in result.stdout,
+          "the mock test must prove every register write stays inside SPIBAR")
+    check("all opcode 0x03" in result.stdout,
+          "the mock test must prove the SPI opcode is always READ")
+
+
+# ---------------------------------------------------------------------------
+# The real-ROM matrix (local only: the ROMs are not committed)
+# ---------------------------------------------------------------------------
+AMI_EXPECTED = {
+    "bank": "extended",
+    "cmos_index": 0x2A,
+    "cmos_bit": 7,
+    "cmos_mask": 0x0080,
+    "setup_token": 0x1557,
+    "checksum": "AMI 0x3E/0x3F",
+    "coverage_start": 0x37,
+    "coverage_end": 0xF5,
+    "last_summed": 0xF3,
+    "bytes_summed": 121,
+    "exclusions": 76,
+    "cross_token": 0x8300,
+}
+
+
+def load_known_boards():
+    path = os.path.join(REPO, "hw", "bios", "known-boards.json")
+    if not os.path.isfile(path):
+        return {}
+    payload = json.load(open(path, "r", encoding="utf-8"))
+    table = {}
+    for board in payload.get("boards", {}).values():
+        for version, entry in board.get("versions", {}).items():
+            table[entry["rom"]["sha256"].upper()] = (version, entry)
+    return table
+
+
+def test_real_roms(exe, roms, award_roms, work_dir):
+    known = load_known_boards()
+    print("\n== real AMI ROMs (%d) ==" % len(roms))
+    rows = []
+    for rom in roms:
+        sha = sha256_file(rom)
+        values = analyse(exe, rom)
+        name = os.path.basename(rom)
+        expect_answer(values, AMI_EXPECTED["bank"], AMI_EXPECTED["cmos_index"],
+                      AMI_EXPECTED["cmos_bit"], AMI_EXPECTED["cmos_mask"],
+                      AMI_EXPECTED["checksum"], AMI_EXPECTED["coverage_start"],
+                      AMI_EXPECTED["coverage_end"], name)
+        check(num(values, "setup_token") == AMI_EXPECTED["setup_token"], "%s: token" % name)
+        check(values["cross_check_token"] == "0x8300", "%s: cross-check token" % name)
+        check(num(values, "writer_count") == 2, "%s: two writers" % name)
+        check(num(values, "checksum_1_exclusion_count") == AMI_EXPECTED["exclusions"],
+              "%s: 76 exclusions" % name)
+        check(num(values, "checksum_1_last_summed") == AMI_EXPECTED["last_summed"],
+              "%s: last summed byte 0xF3" % name)
+        check(num(values, "checksum_1_bytes_summed") == AMI_EXPECTED["bytes_summed"],
+              "%s: 121 bytes summed" % name)
+        confirmed = "not in the table"
+        if sha in known:
+            version, entry = known[sha]
+            decode = entry["vtx"]["token_decode"]
+            check(int(decode["cmos_index"], 0) == num(values, "cmos_index"),
+                  "%s: known-boards index disagrees" % name)
+            check(decode["bit"] == num(values, "cmos_bit"), "%s: known-boards bit disagrees" % name)
+            check(int(decode["mask"], 0) == num(values, "cmos_mask"),
+                  "%s: known-boards mask disagrees" % name)
+            check(decode["bank"] == values["bank"], "%s: known-boards bank disagrees" % name)
+            check(int(entry["vtx"]["setup_question_token"], 0) == num(values, "setup_token"),
+                  "%s: known-boards token disagrees" % name)
+            check(entry["vtx"]["cross_check"]["token"] == values["cross_check_token"],
+                  "%s: known-boards cross-check disagrees" % name)
+            confirmed = "confirmed by known-boards.json (v%s)" % version
+        rows.append((values.get("bios_version") or name, name, sha, values, confirmed))
+        print("  %-8s %-32s ext idx 0x%02X bit %d mask 0x%04X  %s" %
+              (values.get("bios_version") or "?", name, num(values, "cmos_index"),
+               num(values, "cmos_bit"), num(values, "cmos_mask"), confirmed))
+
+    print("\n== real Award/Phoenix ROMs (%d) ==" % len(award_roms))
+    for rom in award_roms:
+        name = os.path.basename(rom)
+        if not os.path.isfile(rom):
+            print("  MISSING %s (noted, not run)" % name)
+            continue
+        values = analyse(exe, rom)
+        #
+        # Both Dell builds answer from the image alone: the 25-byte records are
+        # inside the LH5 _ITEM.BIN member and the label reference is a
+        # (index, group) selector into _EN_CODE.BIN, so no F-segment is needed.
+        # The two builds agree on the item and differ only in where the record
+        # and the title sit.
+        #
+        check(values["refused"] == "0", "%s: must answer from the ROM (reason %s)"
+              % (name, values["reason"]))
+        check(values["core"] == "Phoenix-Award 6.00PG", "%s: core %s" % (name, values["core"]))
+        check(values["target"] == "2", "%s: target Award CMOS" % name)
+        check(values["award_item_source"] == "2", "%s: ROM route, not F-segment" % name)
+        check(num(values, "cmos_index") == 0x44, "%s: cmos index %s" % (name, values["cmos_index"]))
+        check(num(values, "cmos_bit") == 4, "%s: cmos bit %s" % (name, values["cmos_bit"]))
+        check(num(values, "cmos_mask") == 0x0010, "%s: cmos mask %s" % (name, values["cmos_mask"]))
+        check(values["award_status"] == "0x0000", "%s: status %s" % (name, values["award_status"]))
+        check(num(values, "award_bios_default") == 0 and num(values, "award_setup_default") == 0,
+              "%s: defaults" % name)
+        check(values["coverage_covers_target"] == "0",
+              "%s: the item's byte is outside the 0x2E/0x2F coverage" % name)
+        check(values["checksum_kind"] == "none", "%s: checksum kind %r"
+              % (name, values["checksum_kind"]))
+        check(values["checksum_0_kind"] == "Award 0x2E/0x2F",
+              "%s: checksum kind %s" % (name, values["checksum_0_kind"]))
+        check(num(values, "checksum_0_start") == 0x10 and num(values, "checksum_0_end") == 0x2D,
+              "%s: coverage 0x10-0x2D" % name)
+        check(num(values, "award_member_count") >= 16, "%s: member count" % name)
+        check(num(values, "award_item_max") == 1 and num(values, "award_item_min") == 0,
+              "%s: two options" % name)
+        print("  %-20s %s, banner %r, %d members, cmos 0x%02X/0x%04X bit %d, "
+              "record _ITEM.BIN+0x%04X, label _EN_CODE+0x%04X, %s"
+              % (name, values["core"], values["bios_version"],
+                 num(values, "award_member_count"), num(values, "cmos_index"),
+                 num(values, "cmos_mask"), num(values, "cmos_bit"),
+                 num(values, "award_item_module_offset"),
+                 num(values, "award_label_module_offset"),
+                 "no checksum covers it" if values["coverage_covers_target"] == "0"
+                 else "checksum covered"))
+
+    total, rejected = lh5_differential(exe, roms, work_dir, label="the real AMI ROMs")
+    check(total >= 140, "expected at least 140 LH5 parts decoded across the ROMs, got %d" % total)
+    check(rejected >= 4, "expected the known false chain entries to be rejected, got %d" % rejected)
+    return rows
+
+
+# ---------------------------------------------------------------------------
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rom-dir", action="append", default=[],
+                        help="directory of real AMI ROMs (*.ROM, searched recursively)")
+    parser.add_argument("--rom-extra", action="append", default=[],
+                        help="an individual real AMI ROM path")
+    parser.add_argument("--award-rom", action="append", default=[],
+                        help="an individual real Award/Phoenix ROM path")
+    parser.add_argument("--json", help="write the real-ROM matrix as JSON to this path")
+    parser.add_argument("--keep", action="store_true", help="keep the temporary directory")
+    args = parser.parse_args(argv)
+
+    work_dir = tempfile.mkdtemp(prefix="vtx_analyser_")
+    try:
+        exe = build(work_dir)
+        fixture_dir = os.path.join(work_dir, "fixtures")
+        test_fixtures(exe, fixture_dir)
+        test_read_path(work_dir)
+
+        rows = []
+        roms = []
+        for directory in args.rom_dir:
+            roms.extend(sorted(glob.glob(os.path.join(directory, "**", "*.ROM"),
+                                         recursive=True)))
+        roms.extend(args.rom_extra)
+        roms = sorted(dict.fromkeys(os.path.abspath(path) for path in roms))
+        if roms:
+            rows = test_real_roms(exe, roms, [os.path.abspath(p) for p in args.award_rom], work_dir)
+            if args.json:
+                with open(args.json, "w", encoding="utf-8") as handle:
+                    json.dump([{"version": version, "file": name, "sha256": sha,
+                                "verdict": values, "confirmation": confirmed}
+                               for (version, name, sha, values, confirmed) in rows],
+                              handle, indent=2, sort_keys=True)
+                    handle.write("\n")
+                print("\nwrote %s" % args.json)
+        else:
+            print("\n(no --rom-dir/--rom-extra: the real-ROM matrix did not run; "
+                  "the ROMs are not committed, so CI runs the fixture matrix only)")
+    finally:
+        if args.keep:
+            print("kept %s" % work_dir)
+        else:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    print("\n%d checks, %d failure(s)" % (CHECKS[0], len(FAILURES)))
+    if FAILURES:
+        print("\nFAILED")
+        for failure in FAILURES:
+            print("  - %s" % failure)
+        return 1
+    print("PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

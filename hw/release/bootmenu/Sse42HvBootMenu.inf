@@ -88,6 +88,7 @@
   Sse42HvGfxProtocol.h
   Sse42HvGfxFont.h
   Sse42HvVersion.h
+  Sse42HvRefusal.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -115,6 +116,8 @@
   gEfiBlockIoProtocolGuid                         ## CONSUMES (volume label and size)
   gEfiLoadedImageProtocolGuid                     ## CONSUMES (own volume and path)
   gSse42HvProtocolGuid                            ## CONSUMES (hypervisor is live)
+  gSse42HvRefusalProtocolGuid                     ## CONSUMES (WHY the hypervisor refused:
+                                                  ##          Sse42HvRefusal.h, shown by [D])
   gSse42HvGfxProtocolGuid                         ## CONSUMES (the driver's VBE thunk and
                                                   ##          mode services, so the splash does
                                                   ##          not reserve a second low-memory thunk)

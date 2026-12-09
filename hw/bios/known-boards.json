@@ -1,0 +1,2911 @@
+{
+  "schema": "sse42hv.bios.known-boards/1",
+  "generated_by": "tools/bios/derive_vtx_bit.py",
+  "note": "Derived statically from the named ROM images. The ROMs are not committed, only their SHA-256. CMOS writes are battery-backed and reversible by clearing CMOS; the flash image must not be edited unless a verified full dump exists.",
+  "summary": {
+    "rom_count": 10,
+    "setup_question_tokens": [
+      "0x1557"
+    ],
+    "cmos_fields": [
+      {
+        "bank": "extended",
+        "index": "0x2A",
+        "bit": 7,
+        "mask": "0x0080"
+      }
+    ],
+    "token_identical_across_versions": true,
+    "cmos_field_identical_across_versions": true
+  },
+  "boards": {
+    "ASUS P5G41T-M LX": {
+      "vendor": "ASUSTeK Computer INC.",
+      "board": "P5G41T-M LX",
+      "versions": {
+        "0304": {
+          "rom": {
+            "file": "P5G41T-M-LX-0304.ROM",
+            "size": 1048576,
+            "sha256": "C89914C3317DBA9F8859BE8F03B34B1C118673B9324222DC0F8CE96D111CD212",
+            "sha256_after": "C89914C3317DBA9F8859BE8F03B34B1C118673B9324222DC0F8CE96D111CD212",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0304",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0304",
+            "bios_id": "64-0304-000001-00101111-111609-Eaglelake",
+            "bios_date": "11/16/2009",
+            "build_timestamp": "11/16/2009-09:24:15",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 21,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x722C",
+              "help_text_present": true,
+              "help_text_offset": "0x7249",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A7D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D4F",
+                "rom_mapping_reference": "0x2AAD1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12A9B",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AB6",
+                "and_f9": [
+                  "0x12A98"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AB4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AA4",
+                      "mnemonic": "je",
+                      "target": "0x12AB4"
+                    },
+                    {
+                      "offset": "0x12AAC",
+                      "mnemonic": "je",
+                      "target": "0x12AB4"
+                    },
+                    {
+                      "offset": "0x12AB0",
+                      "mnemonic": "jne",
+                      "target": "0x12AB4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DBD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:208F",
+                "rom_mapping_reference": "0x2AE11",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DCC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12DE7",
+                "and_f9": [
+                  "0x12DC9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12DE5",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DD5",
+                      "mnemonic": "je",
+                      "target": "0x12DE5"
+                    },
+                    {
+                      "offset": "0x12DE1",
+                      "mnemonic": "jmp",
+                      "target": "0x12DE5"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x12490",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1762",
+                "rom_mapping_reference": "0x2A4E4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35B0F",
+                "load_address": "0x4E2E0",
+                "segment_offset": "4E2E:556C",
+                "rom_mapping_reference": "0x4DB63",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35B36",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3379",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x140C4",
+              "segment_offset": "4000:3396",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x140CC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2885",
+              "shr_bx_3": "0x288A",
+              "shr_dx_0xc": "0x28A8",
+              "div_bx_by_8": "0x28FC",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA514",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9e72",
+                    "0x7c86"
+                  ]
+                },
+                {
+                  "offset": "0xA531",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9e82",
+                    "0x7c93"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6F58",
+                "0x6F65"
+              ],
+              "out_0x73_sites": [
+                "0x6F6B"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 380939,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x18054",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x12490",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1762",
+                "rom_mapping_reference": "0x2A4E4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A7D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D4F",
+                "rom_mapping_reference": "0x2AAD1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AB6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12A9B",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DBD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:208F",
+                "rom_mapping_reference": "0x2AE11",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12DE7",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DCC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35B0F",
+                "load_address": "0x4E2E0",
+                "segment_offset": "4E2E:556C",
+                "rom_mapping_reference": "0x4DB63",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35B36",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3379",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "0305": {
+          "rom": {
+            "file": "P5G41T-M-LX-0305.ROM",
+            "size": 1048576,
+            "sha256": "913EF4EB56648572595B65E4D2FD52C0F15D510F0E6BD47C502F2F837DBE988E",
+            "sha256_after": "913EF4EB56648572595B65E4D2FD52C0F15D510F0E6BD47C502F2F837DBE988E",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0305",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0305",
+            "bios_id": "64-0305-000001-00101111-121809-Eaglelake",
+            "bios_date": "12/18/2009",
+            "build_timestamp": "12/18/2009-10:23:51",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 21,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x722C",
+              "help_text_present": true,
+              "help_text_offset": "0x7249",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A7D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D4F",
+                "rom_mapping_reference": "0x2AAD1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12A9B",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AB6",
+                "and_f9": [
+                  "0x12A98"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AB4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AA4",
+                      "mnemonic": "je",
+                      "target": "0x12AB4"
+                    },
+                    {
+                      "offset": "0x12AAC",
+                      "mnemonic": "je",
+                      "target": "0x12AB4"
+                    },
+                    {
+                      "offset": "0x12AB0",
+                      "mnemonic": "jne",
+                      "target": "0x12AB4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DBD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:208F",
+                "rom_mapping_reference": "0x2AE11",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DCC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12DE7",
+                "and_f9": [
+                  "0x12DC9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12DE5",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DD5",
+                      "mnemonic": "je",
+                      "target": "0x12DE5"
+                    },
+                    {
+                      "offset": "0x12DE1",
+                      "mnemonic": "jmp",
+                      "target": "0x12DE5"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x12490",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1762",
+                "rom_mapping_reference": "0x2A4E4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35B0F",
+                "load_address": "0x4E2E0",
+                "segment_offset": "4E2E:556C",
+                "rom_mapping_reference": "0x4DB63",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35B36",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3379",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x140C4",
+              "segment_offset": "4000:3396",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x140CC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2885",
+              "shr_bx_3": "0x288A",
+              "shr_dx_0xc": "0x28A8",
+              "div_bx_by_8": "0x28FC",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA514",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9e72",
+                    "0x7c86"
+                  ]
+                },
+                {
+                  "offset": "0xA531",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9e82",
+                    "0x7c93"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6F58",
+                "0x6F65"
+              ],
+              "out_0x73_sites": [
+                "0x6F6B"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 380939,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x18054",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x12490",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1762",
+                "rom_mapping_reference": "0x2A4E4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A7D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D4F",
+                "rom_mapping_reference": "0x2AAD1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AB6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12A9B",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DBD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:208F",
+                "rom_mapping_reference": "0x2AE11",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12DE7",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DCC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35B0F",
+                "load_address": "0x4E2E0",
+                "segment_offset": "4E2E:556C",
+                "rom_mapping_reference": "0x4DB63",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35B36",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3379",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "0403": {
+          "rom": {
+            "file": "P5G41T-M-LX-0403.ROM",
+            "size": 1048576,
+            "sha256": "FD9F6E14C3876190CE81FDB9A0606ED6CDBBC9813C0BB849F19CA47179E54DAA",
+            "sha256_after": "FD9F6E14C3876190CE81FDB9A0606ED6CDBBC9813C0BB849F19CA47179E54DAA",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0403",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0403",
+            "bios_id": "64-0403-000001-00101111-010510-Eaglelake",
+            "bios_date": "01/05/2010",
+            "build_timestamp": "01/05/2010-21:54:05",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 21,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x722C",
+              "help_text_present": true,
+              "help_text_offset": "0x7249",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A7D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D4F",
+                "rom_mapping_reference": "0x2AAD1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12A9B",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AB6",
+                "and_f9": [
+                  "0x12A98"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AB4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AA4",
+                      "mnemonic": "je",
+                      "target": "0x12AB4"
+                    },
+                    {
+                      "offset": "0x12AAC",
+                      "mnemonic": "je",
+                      "target": "0x12AB4"
+                    },
+                    {
+                      "offset": "0x12AB0",
+                      "mnemonic": "jne",
+                      "target": "0x12AB4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DBD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:208F",
+                "rom_mapping_reference": "0x2AE11",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DCC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12DE7",
+                "and_f9": [
+                  "0x12DC9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12DE5",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DD5",
+                      "mnemonic": "je",
+                      "target": "0x12DE5"
+                    },
+                    {
+                      "offset": "0x12DE1",
+                      "mnemonic": "jmp",
+                      "target": "0x12DE5"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x12490",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1762",
+                "rom_mapping_reference": "0x2A4E4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35B0F",
+                "load_address": "0x4E2E0",
+                "segment_offset": "4E2E:556C",
+                "rom_mapping_reference": "0x4DB63",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35B36",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3379",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x140C4",
+              "segment_offset": "4000:3396",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x140CC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2875",
+              "shr_bx_3": "0x287A",
+              "shr_dx_0xc": "0x2898",
+              "div_bx_by_8": "0x28EC",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA514",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9e72",
+                    "0x7c76"
+                  ]
+                },
+                {
+                  "offset": "0xA531",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9e82",
+                    "0x7c83"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6F48",
+                "0x6F55"
+              ],
+              "out_0x73_sites": [
+                "0x6F5B"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 380939,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x18054",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x12490",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1762",
+                "rom_mapping_reference": "0x2A4E4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A7D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D4F",
+                "rom_mapping_reference": "0x2AAD1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AB6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12A9B",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DBD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:208F",
+                "rom_mapping_reference": "0x2AE11",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12DE7",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DCC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9188",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35B0F",
+                "load_address": "0x4E2E0",
+                "segment_offset": "4E2E:556C",
+                "rom_mapping_reference": "0x4DB63",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35B36",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3379",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "0503": {
+          "rom": {
+            "file": "P5G41T-M-LX-0503.ROM",
+            "size": 1048576,
+            "sha256": "64B1B3CF634640E274E833B69BD068A1B2028FD9D094064E0350E2D4215F9EF2",
+            "sha256_after": "64B1B3CF634640E274E833B69BD068A1B2028FD9D094064E0350E2D4215F9EF2",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0503",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0503",
+            "bios_id": "64-0503-000001-00101111-012910-Eaglelake",
+            "bios_date": "01/29/2010",
+            "build_timestamp": "01/29/2010-09:48:33",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 21,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x7234",
+              "help_text_present": true,
+              "help_text_offset": "0x7251",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A8D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x2AAE1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12AAB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9018",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AC6",
+                "and_f9": [
+                  "0x12AA8"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AC4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AB4",
+                      "mnemonic": "je",
+                      "target": "0x12AC4"
+                    },
+                    {
+                      "offset": "0x12ABC",
+                      "mnemonic": "je",
+                      "target": "0x12AC4"
+                    },
+                    {
+                      "offset": "0x12AC0",
+                      "mnemonic": "jne",
+                      "target": "0x12AC4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DCD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x2AE21",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DDC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9018",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12DF7",
+                "and_f9": [
+                  "0x12DD9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12DF5",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DE5",
+                      "mnemonic": "je",
+                      "target": "0x12DF5"
+                    },
+                    {
+                      "offset": "0x12DF1",
+                      "mnemonic": "jmp",
+                      "target": "0x12DF5"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x124A0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x2A4F4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35F0F",
+                "load_address": "0x4E6A0",
+                "segment_offset": "4E6A:556C",
+                "rom_mapping_reference": "0x4DF63",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35F36",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x141A4",
+              "segment_offset": "4000:3476",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x141AC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2645",
+              "shr_bx_3": "0x264A",
+              "shr_dx_0xc": "0x2668",
+              "div_bx_by_8": "0x26BC",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA514",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9d02",
+                    "0x7a46"
+                  ]
+                },
+                {
+                  "offset": "0xA531",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9d12",
+                    "0x7a53"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6D18",
+                "0x6D25"
+              ],
+              "out_0x73_sites": [
+                "0x6D2B"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 383499,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x18054",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x124A0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x2A4F4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A8D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x2AAE1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AC6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12AAB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9018",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DCD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x2AE21",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12DF7",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DDC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9018",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35F0F",
+                "load_address": "0x4E6A0",
+                "segment_offset": "4E6A:556C",
+                "rom_mapping_reference": "0x4DF63",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35F36",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "0602": {
+          "rom": {
+            "file": "P5G41T-M-LX-0602.ROM",
+            "size": 1048576,
+            "sha256": "58FA2857A47352A551DD518814E5DE5D9AF5668CB92CD40D6390674058ED0D6E",
+            "sha256_after": "58FA2857A47352A551DD518814E5DE5D9AF5668CB92CD40D6390674058ED0D6E",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0602",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0602",
+            "bios_id": "64-0602-000001-00101111-062210-Eaglelake",
+            "bios_date": "06/22/2010",
+            "build_timestamp": "06/22/2010-09:27:18",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 21,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x7236",
+              "help_text_present": true,
+              "help_text_offset": "0x7253",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A8D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x2BAE1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12AAB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9018",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AC6",
+                "and_f9": [
+                  "0x12AA8"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AC4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AB4",
+                      "mnemonic": "je",
+                      "target": "0x12AC4"
+                    },
+                    {
+                      "offset": "0x12ABC",
+                      "mnemonic": "je",
+                      "target": "0x12AC4"
+                    },
+                    {
+                      "offset": "0x12AC0",
+                      "mnemonic": "jne",
+                      "target": "0x12AC4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DCD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x2BE21",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DDC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9018",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12DF7",
+                "and_f9": [
+                  "0x12DD9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12DF5",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DE5",
+                      "mnemonic": "je",
+                      "target": "0x12DF5"
+                    },
+                    {
+                      "offset": "0x12DF1",
+                      "mnemonic": "jmp",
+                      "target": "0x12DF5"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x124A0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x2B4F4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35F2F",
+                "load_address": "0x4E6A0",
+                "segment_offset": "4E6A:556C",
+                "rom_mapping_reference": "0x4EF83",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35F56",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x141A4",
+              "segment_offset": "4000:3476",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x141AC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2645",
+              "shr_bx_3": "0x264A",
+              "shr_dx_0xc": "0x2668",
+              "div_bx_by_8": "0x26BC",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA514",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9d02",
+                    "0x7a46"
+                  ]
+                },
+                {
+                  "offset": "0xA531",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9d12",
+                    "0x7a53"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6D18",
+                "0x6D25"
+              ],
+              "out_0x73_sites": [
+                "0x6D2B"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 383275,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x19054",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x124A0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x2B4F4",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A8D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x2BAE1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AC6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12AAB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9018",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DCD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x2BE21",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12DF7",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DDC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x9018",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35F2F",
+                "load_address": "0x4E6A0",
+                "segment_offset": "4E6A:556C",
+                "rom_mapping_reference": "0x4EF83",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35F56",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "0604": {
+          "rom": {
+            "file": "P5G41T-M-LX-ASUS-0604.ROM",
+            "size": 1048576,
+            "sha256": "2337676A08337864E21A965987C30EC990FC79A910F5CC031DBA126F5E9245BC",
+            "sha256_after": "2337676A08337864E21A965987C30EC990FC79A910F5CC031DBA126F5E9245BC",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0604",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0604",
+            "bios_id": "64-0604-000001-00101111-072210-Eaglelake",
+            "bios_date": "07/22/2010",
+            "build_timestamp": "07/22/2010-16:02:56",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 21,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x7236",
+              "help_text_present": true,
+              "help_text_offset": "0x7253",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x2EAF1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ee8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AD6",
+                "and_f9": [
+                  "0x12AB8"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AD4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AC4",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12ACC",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12AD0",
+                      "mnemonic": "jne",
+                      "target": "0x12AD4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x2EE31",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ee8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12E07",
+                "and_f9": [
+                  "0x12DE9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12E05",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DF5",
+                      "mnemonic": "je",
+                      "target": "0x12E05"
+                    },
+                    {
+                      "offset": "0x12E01",
+                      "mnemonic": "jmp",
+                      "target": "0x12E05"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x2E504",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35F9F",
+                "load_address": "0x4E700",
+                "segment_offset": "4E70:556C",
+                "rom_mapping_reference": "0x51FF3",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FC6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x141B4",
+              "segment_offset": "4000:3476",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x141BC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2515",
+              "shr_bx_3": "0x251A",
+              "shr_dx_0xc": "0x2538",
+              "div_bx_by_8": "0x258C",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA514",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9be2",
+                    "0x7926"
+                  ]
+                },
+                {
+                  "offset": "0xA531",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9bf2",
+                    "0x7933"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6BE8",
+                "0x6BF5"
+              ],
+              "out_0x73_sites": [
+                "0x6BFB"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 383531,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x1C054",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x2E504",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x2EAF1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AD6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ee8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x2EE31",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12E07",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ee8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35F9F",
+                "load_address": "0x4E700",
+                "segment_offset": "4E70:556C",
+                "rom_mapping_reference": "0x51FF3",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FC6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "0802": {
+          "rom": {
+            "file": "P5G41T-M-LX-ASUS-0802.ROM",
+            "size": 1048576,
+            "sha256": "5638E50766ACE26D6CA21286AE98CEA02DB037EC7570C3A3A93A7763196D1932",
+            "sha256_after": "5638E50766ACE26D6CA21286AE98CEA02DB037EC7570C3A3A93A7763196D1932",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0802",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0802",
+            "bios_id": "64-0802-000001-00101111-050611-Eaglelake",
+            "bios_date": "05/06/2011",
+            "build_timestamp": "05/06/2011-17:24:01",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 22,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [
+              {
+                "part_id": "0x20",
+                "offset": "0xB9308",
+                "packed_size": 26912,
+                "expanded_size": 51753006,
+                "reason": "LH5: bad table (case b): Kraft sum 0x8C00 != 0x10000"
+              }
+            ],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x7236",
+              "help_text_present": true,
+              "help_text_offset": "0x7253",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x322F1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AD6",
+                "and_f9": [
+                  "0x12AB8"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AD4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AC4",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12ACC",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12AD0",
+                      "mnemonic": "jne",
+                      "target": "0x12AD4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x32631",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12E07",
+                "and_f9": [
+                  "0x12DE9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12E05",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DF5",
+                      "mnemonic": "je",
+                      "target": "0x12E05"
+                    },
+                    {
+                      "offset": "0x12E01",
+                      "mnemonic": "jmp",
+                      "target": "0x12E05"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x31D04",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35FCF",
+                "load_address": "0x4E730",
+                "segment_offset": "4E73:556C",
+                "rom_mapping_reference": "0x55823",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FF6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x141B4",
+              "segment_offset": "4000:3476",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x141BC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2505",
+              "shr_bx_3": "0x250A",
+              "shr_dx_0xc": "0x2528",
+              "div_bx_by_8": "0x257C",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA504",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9bd2",
+                    "0x7916"
+                  ]
+                },
+                {
+                  "offset": "0xA521",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9be2",
+                    "0x7923"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6BD8",
+                "0x6BE5"
+              ],
+              "out_0x73_sites": [
+                "0x6BEB"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 383583,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x1F854",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x31D04",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x322F1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AD6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x32631",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12E07",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35FCF",
+                "load_address": "0x4E730",
+                "segment_offset": "4E73:556C",
+                "rom_mapping_reference": "0x55823",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FF6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "0803": {
+          "rom": {
+            "file": "P5G41T-M-LX-ASUS-0803.ROM",
+            "size": 1048576,
+            "sha256": "6F4F44B4AB15043E5EF996CCFA5486D17B08193FCEC0F5E187986A1C0F753EEC",
+            "sha256_after": "6F4F44B4AB15043E5EF996CCFA5486D17B08193FCEC0F5E187986A1C0F753EEC",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0803",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0803",
+            "bios_id": "64-0803-000001-00101111-051611-Eaglelake",
+            "bios_date": "05/16/2011",
+            "build_timestamp": "05/16/2011-14:24:22",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 22,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [
+              {
+                "part_id": "0x20",
+                "offset": "0xB9308",
+                "packed_size": 26912,
+                "expanded_size": 51753006,
+                "reason": "LH5: bad table (case b): Kraft sum 0x8C00 != 0x10000"
+              }
+            ],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x7236",
+              "help_text_present": true,
+              "help_text_offset": "0x7253",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x342F1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AD6",
+                "and_f9": [
+                  "0x12AB8"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AD4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AC4",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12ACC",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12AD0",
+                      "mnemonic": "jne",
+                      "target": "0x12AD4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x34631",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12E07",
+                "and_f9": [
+                  "0x12DE9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12E05",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DF5",
+                      "mnemonic": "je",
+                      "target": "0x12E05"
+                    },
+                    {
+                      "offset": "0x12E01",
+                      "mnemonic": "jmp",
+                      "target": "0x12E05"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x33D04",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35FCF",
+                "load_address": "0x4E730",
+                "segment_offset": "4E73:556C",
+                "rom_mapping_reference": "0x57823",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FF6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x141B4",
+              "segment_offset": "4000:3476",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x141BC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2505",
+              "shr_bx_3": "0x250A",
+              "shr_dx_0xc": "0x2528",
+              "div_bx_by_8": "0x257C",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA504",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9bd2",
+                    "0x7916"
+                  ]
+                },
+                {
+                  "offset": "0xA521",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9be2",
+                    "0x7923"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6BD8",
+                "0x6BE5"
+              ],
+              "out_0x73_sites": [
+                "0x6BEB"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 383583,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x21854",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x33D04",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x342F1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AD6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x34631",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12E07",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35FCF",
+                "load_address": "0x4E730",
+                "segment_offset": "4E73:556C",
+                "rom_mapping_reference": "0x57823",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FF6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "0902": {
+          "rom": {
+            "file": "P5G41T-M-LX-ASUS-0902.ROM",
+            "size": 1048576,
+            "sha256": "A31A9A0702163669C1EB7F4683EBCE54C67BD5AA62C5B758CBE183F3A168FBAB",
+            "sha256_after": "A31A9A0702163669C1EB7F4683EBCE54C67BD5AA62C5B758CBE183F3A168FBAB",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "0902",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 0902",
+            "bios_id": "64-0902-000001-00101111-072711-Eaglelake",
+            "bios_date": "07/27/2011",
+            "build_timestamp": "07/27/2011-09:44:55",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 22,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [
+              {
+                "part_id": "0x20",
+                "offset": "0xB9308",
+                "packed_size": 26912,
+                "expanded_size": 51753006,
+                "reason": "LH5: bad table (case b): Kraft sum 0x8C00 != 0x10000"
+              }
+            ],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x7236",
+              "help_text_present": true,
+              "help_text_offset": "0x7253",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x332F1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AD6",
+                "and_f9": [
+                  "0x12AB8"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AD4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AC4",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12ACC",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12AD0",
+                      "mnemonic": "jne",
+                      "target": "0x12AD4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x33631",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12E07",
+                "and_f9": [
+                  "0x12DE9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12E05",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DF5",
+                      "mnemonic": "je",
+                      "target": "0x12E05"
+                    },
+                    {
+                      "offset": "0x12E01",
+                      "mnemonic": "jmp",
+                      "target": "0x12E05"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x32D04",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35FCF",
+                "load_address": "0x4E730",
+                "segment_offset": "4E73:556C",
+                "rom_mapping_reference": "0x56823",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FF6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x141B4",
+              "segment_offset": "4000:3476",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x141BC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2505",
+              "shr_bx_3": "0x250A",
+              "shr_dx_0xc": "0x2528",
+              "div_bx_by_8": "0x257C",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA504",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9bd2",
+                    "0x7916"
+                  ]
+                },
+                {
+                  "offset": "0xA521",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9be2",
+                    "0x7923"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6BD8",
+                "0x6BE5"
+              ],
+              "out_0x73_sites": [
+                "0x6BEB"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 384095,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x20854",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x32D04",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x332F1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AD6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x33631",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12E07",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35FCF",
+                "load_address": "0x4E730",
+                "segment_offset": "4E73:556C",
+                "rom_mapping_reference": "0x56823",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FF6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        },
+        "1001": {
+          "rom": {
+            "file": "P5G41T-M-LX-ASUS-1001.ROM",
+            "size": 1048576,
+            "sha256": "18CCF312CA4E4A5CE7645A53E5F882331B7F10E3D262E8019E302EBCFDC3BB26",
+            "sha256_after": "18CCF312CA4E4A5CE7645A53E5F882331B7F10E3D262E8019E302EBCFDC3BB26",
+            "stable": true
+          },
+          "smbios": {
+            "vendor_string": "ASUSTeK Computer INC.",
+            "board_name": "P5G41T-M LX",
+            "bios_version": "1001",
+            "bios_version_string": "ASUS P5G41T-M LX ACPI BIOS Revision 1001",
+            "bios_id": "64-1001-000001-00101111-081011-Eaglelake",
+            "bios_date": "08/10/2011",
+            "build_timestamp": "08/10/2011-17:25:03",
+            "source": "vendor/board from the decoded DMI Data part (0x06); version/date from the $ASUSAMI$ Font Database record (0x30) and the BIOS ID string in the decoded SLAB; version_string from the Multilanguage part's ACPI BIOS Revision string"
+          },
+          "decode": {
+            "format": "AMIBIOS8/AMI95",
+            "abc_offset": "0xCFFEA",
+            "abc_version": "0800",
+            "parts_total": 22,
+            "lh5_ok": 14,
+            "stored": 7,
+            "rejected": [
+              {
+                "part_id": "0x20",
+                "offset": "0xB9308",
+                "packed_size": 26912,
+                "expanded_size": 51753006,
+                "reason": "LH5: bad table (case b): Kraft sum 0x8C00 != 0x10000"
+              }
+            ],
+            "ok": true,
+            "error": null
+          },
+          "vtx": {
+            "setup_question_token": "0x1557",
+            "token_decode": {
+              "token": "0x1557",
+              "byte": "0xAA",
+              "bit": 7,
+              "width": 1,
+              "mask": "0x0080",
+              "bank": "extended",
+              "cmos_index": "0x2A",
+              "port_index": "0x72",
+              "port_data": "0x73",
+              "logic_byte": "0xAA"
+            },
+            "language": {
+              "part": "Multilanguage (0x21)",
+              "text": "Intel(R) Virtualization Tech",
+              "present": true,
+              "offset": "0x7236",
+              "help_text_present": true,
+              "help_text_offset": "0x7253",
+              "help_text": "When enabled, a VMM\rcan utilize the\radditional HW Caps.\rprovided by Intel(R)\rVirtualization Tech.\rNote: A full reset is\rrequried to change\rthe setting."
+            },
+            "writers": [
+              {
+                "kind": "write",
+                "variant": "primary",
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x332F1",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12AD6",
+                "and_f9": [
+                  "0x12AB8"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12AD4",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12AC4",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12ACC",
+                      "mnemonic": "je",
+                      "target": "0x12AD4"
+                    },
+                    {
+                      "offset": "0x12AD0",
+                      "mnemonic": "jne",
+                      "target": "0x12AD4"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              },
+              {
+                "kind": "write",
+                "variant": "smx",
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x33631",
+                "block": "POST_CSEG",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                },
+                "wrmsr": "0x12E07",
+                "and_f9": [
+                  "0x12DE9"
+                ],
+                "lock": {
+                  "bit": 0,
+                  "mask": "0x1",
+                  "instruction": "0x12E05",
+                  "immediately_before_wrmsr": true,
+                  "disabled_branch_targets_lock": [
+                    {
+                      "offset": "0x12DF5",
+                      "mnemonic": "je",
+                      "target": "0x12E05"
+                    },
+                    {
+                      "offset": "0x12E01",
+                      "mnemonic": "jmp",
+                      "target": "0x12E05"
+                    }
+                  ]
+                },
+                "disabled_value": "0x00000001"
+              }
+            ],
+            "reads": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x32D04",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x35FCF",
+                "load_address": "0x4E730",
+                "segment_offset": "4E73:556C",
+                "rom_mapping_reference": "0x56823",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FF6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "cross_check": {
+              "token": "0x8300",
+              "site": "0x141B4",
+              "segment_offset": "4000:3476",
+              "evidence": "lcall setup-read then cmp al,bl (byte-wide) at 0x141BC",
+              "decoded": {
+                "token": "0x8300",
+                "byte": "0x60",
+                "bit": 0,
+                "width": 8,
+                "mask": "0x00FF",
+                "bank": "standard",
+                "cmos_index": "0x60",
+                "port_index": "0x70",
+                "port_data": "0x71"
+              }
+            },
+            "decoder": {
+              "and_bx_0fff": "0x2505",
+              "shr_bx_3": "0x250A",
+              "shr_dx_0xc": "0x2528",
+              "div_bx_by_8": "0x257C",
+              "note": "and bx,0FFFh; shr bx,3 -> byte; shr dx,0Ch -> width (0 -> 16); div bx by 8 -> byte/bit and the field mask; addresses are F000: offsets in the decoded RUN_CSEG"
+            },
+            "bank_rule": {
+              "rule": "byte >= 0x80 -> extended CMOS index byte-0x80 through ports 0x72/0x73; else standard CMOS through 0x70/0x71",
+              "wrappers": [
+                {
+                  "offset": "0xA504",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9bd2",
+                    "0x7916"
+                  ]
+                },
+                {
+                  "offset": "0xA521",
+                  "sub_0x80": true,
+                  "calls": [
+                    "0x9be2",
+                    "0x7923"
+                  ]
+                }
+              ],
+              "out_0x72_sites": [
+                "0x6BD8",
+                "0x6BE5"
+              ],
+              "out_0x73_sites": [
+                "0x6BEB"
+              ]
+            },
+            "token_consistent_across_writers": true
+          },
+          "evidence": {
+            "slab_size": 384095,
+            "slab_blocks": 28,
+            "slab_rom_payload_offset": "0x20854",
+            "rom_mapping_note": "the flash-image offset is the LH5-compressed payload byte; it is for verification only and is not patchable code",
+            "sites": [
+              {
+                "slab_offset": "0x124B0",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1772",
+                "rom_mapping_reference": "0x32D04",
+                "block": "POST_CSEG",
+                "wrmsr": [],
+                "kind": "senter-read",
+                "note": "reads MSR 0x3A and tests bit 3 (SENTER); no wrmsr"
+              },
+              {
+                "slab_offset": "0x12A9D",
+                "load_address": "0x40000",
+                "segment_offset": "4000:1D5F",
+                "rom_mapping_reference": "0x332F1",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12AD6",
+                "kind": "write",
+                "variant": "primary",
+                "token": {
+                  "offset": "0x12ABB",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x12DDD",
+                "load_address": "0x40000",
+                "segment_offset": "4000:209F",
+                "rom_mapping_reference": "0x33631",
+                "block": "POST_CSEG",
+                "wrmsr": "0x12E07",
+                "kind": "write",
+                "variant": "smx",
+                "token": {
+                  "offset": "0x12DEC",
+                  "value": 5463,
+                  "lcall": "0xf000, 0x8ed8",
+                  "value_hex": "0x1557"
+                }
+              },
+              {
+                "slab_offset": "0x35FCF",
+                "load_address": "0x4E730",
+                "segment_offset": "4E73:556C",
+                "rom_mapping_reference": "0x56823",
+                "block": "SETSVR_CSEG",
+                "wrmsr": [],
+                "kind": "setsvr-read",
+                "note": "reads MSR 0x3A, counts the VMX enable bits (1/2) and compares them with the current setup value, then re-reads setup question 0x1557; a mismatch asks for a reset. This is the ROM itself tying that question to MSR 0x3A",
+                "token": {
+                  "offset": "0x35FF6",
+                  "value": 5463,
+                  "lcall": "0x4000, 0x3459",
+                  "value_hex": "0x1557"
+                }
+              }
+            ],
+            "identity_note": "board and vendor strings are stored in the decoded DMI part; the BIOS version is carried by the $ASUSAMI$ record and the BIOS ID string (SMBIOS Type 0 is built at runtime, so it is not a stored field)"
+          }
+        }
+      }
+    }
+  }
+}

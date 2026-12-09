@@ -1,7 +1,8 @@
-# tools/bios — static analysis of the ASUS P5G41T-M LX BIOS 1101
+# tools/bios — static analysis of the ASUS P5G41T-M LX BIOS
 
-Scripts that produced [`docs/ASUS_AMI_MSR3A_VTX_TRACE.md`](../../docs/ASUS_AMI_MSR3A_VTX_TRACE.md)
-(the MSR 0x3A / VT-x trace over the ASUS P5G41T-M LX, BIOS 1101, ROM `P5G41T-M-LX-ASUS-1101.ROM`).
+Scripts that produced [`docs/ASUS_AMI_MSR3A_VTX_TRACE.md`](../../docs/ASUS_AMI_MSR3A_VTX_TRACE.md):
+the MSR 0x3A / VT-x trace over BIOS 1101 (ROM `P5G41T-M-LX-ASUS-1101.ROM`) and the
+ten-version table of §17 (0304–1001).
 
 ## The ROM is not here
 
@@ -80,6 +81,46 @@ python blockmap.py          # what the container really is
 python decode_parts.py      # 14 LH5 modules + 7 stored, byte-verified
 python audit_decoded.py     # 4 MSR 0x3A sites, 2 of them writes
 ```
+
+Multi-version derivation (doc §17)
+
+* `derive_vtx_bit.py` — the one-command ten-version table.  It scans a directory
+  of `*.ROM` files, verifies each SHA-256 before/after, decodes the AMI95 chain,
+  extracts the MSR-0x3A writers and their setup token, decodes the token to
+  CMOS, checks the second (`0x8300`) token and the LOCK path, and writes the
+  machine-readable `hw/bios/known-boards.json`.  It has no per-version token or
+  offset table and fails the run if the token or CMOS field differs across the
+  ROMs:
+
+```
+python tools/bios/derive_vtx_bit.py C:\path\to\roms --json hw/bios/known-boards.json
+python tools/bios/derive_vtx_bit.py C:\path\to\roms --markdown   # doc §17 tables
+```
+
+  The table and schema notes live in `hw/bios/known-boards.json` and
+  `hw/bios/README.md`; the human-readable evidence is doc §17.
+
+CMOS checksums and the toggle gate (doc `CMOS_TOGGLE_DESIGN.md`)
+
+* `cmos_checksum.py` — locates the two AMIBIOS8 checksums in a decoded SLAB
+  (`analyze`), and implements the **verify-before-write** check on a 256-byte
+  CMOS image (`verify`).  `--flip 0xAA:0x80` only *prints* the `0x3E/0x3F` bytes
+  that would be written; the tool never touches CMOS or a ROM.  `selftest`
+  proves the arithmetic on a synthetic image:
+
+```
+python tools/bios/cmos_checksum.py analyze tools/bios/out/decoded/1B_SLAB.bin
+python tools/bios/cmos_checksum.py verify --core ami --cmos cmos_dump.bin
+python tools/bios/cmos_checksum.py selftest
+```
+
+  The checksum itself: `0x2E/0x2F` = plain 16-bit sum of logical CMOS `0x10–0x2D`;
+  `0x3E/0x3F` = plain 16-bit sum of `0x37–0xF5` minus the 76-entry exclusion
+  table at `F000:1DD8` (effective `0x37–0xF3`), both stored big-endian.  `0xAA`
+  is covered by the second sum, not the first.  The 76 entries are this board's
+  table, not a rule: `vtx_rom_analyse.c` reads the count from the image (the
+  26-image corpus ranges from 32 to 84 entries) and every derived byte is
+  covered by its own image's table.
 
 Not committed: the ROM, `modules/*.bin`, `out/` (decoded modules, audit dumps), the 72 MMTool
 logs, `*.pkl`/`*.asm` listings and any `tmp/` scratch — all of it is either third-party or

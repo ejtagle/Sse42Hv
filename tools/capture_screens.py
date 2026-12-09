@@ -21,7 +21,7 @@ It drives the same rig the committed captures used:
 
 Cameras (both are reads of emulated machine state, never a redraw):
 
-  * graphics pages: with a Bochs built from all eight patches (patch `0008`
+  * graphics pages: with a Bochs built from patches 0001-0008 (patch `0008`
     is the capture fix) pass `--lfb-capture`; `BX_VGA_RGB` + `BX_VGA_GEOM` then
     reads the window the VGA adapter currently serves, through the adapter's
     own `mem_read()`, and substitutes the live window if the geometry's base

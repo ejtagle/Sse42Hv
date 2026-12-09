@@ -1,0 +1,156 @@
+diff --git a/src/ami.c b/src/ami.c
+index f917c4c..22fc031 100644
+--- a/src/ami.c
++++ b/src/ami.c
+@@ -227,7 +227,7 @@ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 	for (i = 0; i < 0x80; i++) {
+ 		char filename[64], *ModuleName;
+ 		unsigned char *Buffer;
+-		int BufferSize, ROMSize;
++		int BufferSize, ROMSize, Result;
+ 
+ 		part = (struct part *)(BIOSImage + (Offset - BIOSOffset));
+ 
+@@ -290,15 +290,23 @@ AMI95Extract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 		if (!Buffer)
+ 			return FALSE;
+ 
++		Result = 0;
+ 		if (Compressed)
+-			LH5Decode(BIOSImage + (Offset - BIOSOffset) + 0x14,
+-				  ROMSize, Buffer, BufferSize);
++			Result = LH5Decode(BIOSImage + (Offset - BIOSOffset) + 0x14,
++					   ROMSize, Buffer, BufferSize);
+ 		else
+ 			memcpy(Buffer, BIOSImage + (Offset - BIOSOffset) + 0x0C,
+ 			       BufferSize);
+ 
+ 		munmap(Buffer, BufferSize);
+ 
++		if (Result) {
++			fprintf(stderr,
++				"Error: failed to decode %s (%d packed bytes into %d bytes); not extracted\n",
++				filename, ROMSize, BufferSize);
++			remove(filename);
++		}
++
+ 		if ((le16toh(part->PrePartHi) == 0xFFFF)
+ 		    || (le16toh(part->PrePartLo) == 0xFFFF))
+ 			break;
+diff --git a/src/award.c b/src/award.c
+index 2c32aed..13d30ca 100644
+--- a/src/award.c
++++ b/src/award.c
+@@ -62,7 +62,15 @@ AwardExtract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
+ 		if (!Buffer)
+ 			return FALSE;
+ 
+-		LH5Decode(p + HeaderSize, PackedSize, Buffer, BufferSize);
++		if (LH5Decode(p + HeaderSize, PackedSize, Buffer, BufferSize)) {
++			fprintf(stderr,
++				"Error: failed to decode \"%s\" (0x%05X, %u packed bytes); not extracted\n",
++				filename, (unsigned int)(p - BIOSImage) + HeaderSize,
++				PackedSize);
++			munmap(Buffer, BufferSize);
++			remove(filename);
++			return FALSE;
++		}
+ 
+ 		munmap(Buffer, BufferSize);
+ 
+diff --git a/src/lh5_extract.c b/src/lh5_extract.c
+index 2f6fa85..fef1a52 100644
+--- a/src/lh5_extract.c
++++ b/src/lh5_extract.c
+@@ -200,6 +200,14 @@ static int CompressedOffset;
+ static unsigned short bitbuf;
+ static unsigned char subbitbuf, bitcount;
+ 
++/*
++ * Bytes the bit reader had to fake past the end of the packed stream.  A
++ * decoder that keeps producing output once its input is exhausted is not
++ * decoding, it is inventing: the last block of a valid stream only needs the
++ * 16 bits of lookahead that are already in bitbuf, so a handful is tolerable.
++ */
++static unsigned int ZeroFillBytes;
++
+ static void BitBufInit(unsigned char *Buffer, int BufferSize)
+ {
+ 	CompressedBuffer = Buffer;
+@@ -209,6 +217,7 @@ static void BitBufInit(unsigned char *Buffer, int BufferSize)
+ 	bitbuf = 0;
+ 	subbitbuf = 0;
+ 	bitcount = 0;
++	ZeroFillBytes = 0;
+ }
+ 
+ static void fillbuf(unsigned char n)
+@@ -220,8 +229,10 @@ static void fillbuf(unsigned char n)
+ 		if (CompressedOffset < CompressedSize) {
+ 			subbitbuf = CompressedBuffer[CompressedOffset];
+ 			CompressedOffset++;
+-		} else
++		} else {
+ 			subbitbuf = 0;
++			ZeroFillBytes++;
++		}
+ 
+ 		bitcount = 8;
+ 	}
+@@ -349,8 +360,8 @@ make_table(short nchar, unsigned char bitlen[], short tablebits,
+ 			i = start[k];
+ 			if ((i >> m) > 4096) {
+ 				/* CVE-2006-4337 */
+-				fprintf(stderr, "Error: Bad table (case c)");
+-				exit(1);
++				fprintf(stderr, "Error: Bad table (case c)\n");
++				return -1;
+ 			}
+ 			p = &table[i >> m];
+ 			i <<= tablebits;
+@@ -543,11 +554,23 @@ LH5Decode(unsigned char *PackedBuffer, int PackedBufferSize,
+ 			if (offset > n)
+ 				return -1;
+ 
++			/* The match may not write past the expanded size. */
++			if (length > OutputBufferSize - n)
++				return -1;
++
+ 			for (i = 0; i < length; i++) {
+ 				OutputBuffer[n] = OutputBuffer[n - offset];
+ 				n++;
+ 			}
+ 		}
+ 	}
++
++	if (ZeroFillBytes > 2) {
++		fprintf(stderr,
++			"Error: LH5 stream is short: read %u zero bytes past its end before the output was complete.\n",
++			ZeroFillBytes);
++		return -1;
++	}
++
+ 	return 0;
+ }
+diff --git a/src/phoenix.c b/src/phoenix.c
+index 6598dcf..f6f6cce 100644
+--- a/src/phoenix.c
++++ b/src/phoenix.c
+@@ -396,8 +396,15 @@ static int PhoenixModule(unsigned char *BIOSImage, int BIOSLength, int Offset)
+ 
+ 		/* The first 4 bytes of the LH5 packing method is just the total
+ 		 *      expanded length; skip them */
+-		LH5Decode(ModuleData + 4, Packed - 4, Buffer,
+-			  le32toh(Module->ExpLen));
++		if (LH5Decode(ModuleData + 4, Packed - 4, Buffer,
++			      le32toh(Module->ExpLen))) {
++			fprintf(stderr,
++				"Error: failed to decompress \"%s\" with LHA5; not extracted\n",
++				filename);
++			munmap(Buffer, le32toh(Module->ExpLen));
++			remove(filename);
++			break;
++		}
+ 		munmap(Buffer, le32toh(Module->ExpLen));
+ 		break;
+ 

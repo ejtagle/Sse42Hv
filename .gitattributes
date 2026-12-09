@@ -8,3 +8,13 @@
 # whitespace.  Disable only that check for these two paths; every other file is
 # still gated.
 hw/fonts/gfxpack/fonts/*.bdf whitespace=-trailing-space
+
+# hw/bios_extract is a vendored fork of coreboot/bios_extract: its sources are
+# committed byte-for-byte at the pinned commit plus the three-patch series (the
+# CI job proves that by applying the series to a fresh upstream clone and
+# diffing the result against this directory), so their whitespace is upstream's
+# and must not be "fixed" here.  The patch files are unified diffs, where a blank
+# context line is a single space by protocol.  The whitespace gate is therefore
+# off for that directory; the fork's own README, MSVC shim and self-test are
+# reviewed and CI runs them.
+hw/bios_extract/** whitespace=-trailing-space,-space-before-tab,-blank-at-eof

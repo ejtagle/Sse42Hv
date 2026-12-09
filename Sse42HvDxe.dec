@@ -39,6 +39,21 @@
   ##
   gSse42HvGfxProtocolGuid = { 0x8B7C21D4, 0x3A56, 0x4F19, { 0xA2, 0x6E, 0x5D, 0x44, 0x91, 0x0B, 0xC7, 0x38 } }
 
+  ##
+  # REFUSAL RECORD (v60, first real-hardware boot).  Installed by the driver
+  # ONLY when it refuses to install, and only once, on a handle of its own,
+  # pointing at a SSE42HV_REFUSAL record allocated from runtime pool so it
+  # survives the image unload that StartImage() performs on a failed entry
+  # point.  The interface is Sse42HvRefusal.h at the repository root; the boot
+  # menu reads it to put the driver's own reason on screen, because the target
+  # board has no serial port for DEBUG().
+  #
+  # Absence means "the driver did not install a refusal record" (not "it
+  # succeeded"): the menu only consults it after the entry point returned an
+  # error.
+  ##
+  gSse42HvRefusalProtocolGuid = { 0x9A4E6C21, 0x3F7D, 0x4B58, { 0x8E, 0x12, 0x7A, 0xC5, 0x31, 0x20, 0xD4, 0x69 } }
+
 [PcdsFeatureFlag]
   #
   # Whether to print one line per emulated instruction to the UEFI

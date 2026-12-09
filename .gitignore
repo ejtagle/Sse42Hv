@@ -41,6 +41,11 @@
 *.tlog
 *.cod
 *.SBR
+
+# hw/bios_extract: the MSVC recipe's outputs (the sources and patches are
+# committed; the POSIX outputs are covered by hw/bios_extract/.gitignore).
+/hw/bios_extract/msvc/obj/
+/hw/bios_extract/msvc/bios_extract.exe
 Build/
 **/Build/
 Conf/

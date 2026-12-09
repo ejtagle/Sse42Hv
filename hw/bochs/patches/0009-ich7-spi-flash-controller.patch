@@ -1,0 +1,744 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Copyright (c) 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+#
+# Harness feature, not upstream Bochs: an ICH7-style LPC bridge (PCI 0:1f.0)
+# and the legacy SPI flash controller at RCBA + 0x3020, so the firmware's
+# rung-1 BIOS-ROM read path can be executed in emulation.  Read-only by
+# design: only the READ opcode (0x03) is executed; every program/erase opcode
+# ends in FCERR and never reaches the backing store.  The flash is the
+# 'romimage' Bochs already loaded, or an explicit read-only file selected with
+# BX_ICH7_SPI_FLASH (needed to run the firmware's own reader: rung 0 always
+# aliases the CPU ROM, so one image cannot play both roles).  The device is
+# compiled unconditionally and instantiated only when the harness sets
+# BX_ICH7_SPI=1 on a 440FX machine (see hw/bochs/README.md section 3.9 for the
+# register map, the opcode matrix, the no-image behaviour and the two CI arms).
+#
+diff --git a/bochs/iodev/pci2isa.cc b/bochs/iodev/pci2isa.cc
+index 1269d89..9ece6f5 100644
+--- a/bochs/iodev/pci2isa.cc
++++ b/bochs/iodev/pci2isa.cc
+@@ -41,6 +41,7 @@
+ #define LOG_THIS thePci2IsaBridge->
+ 
+ bx_piix3_c *thePci2IsaBridge = NULL;
++bx_ich7_spi_c *theIch7Spi = NULL;
+ 
+ PLUGIN_ENTRY_FOR_MODULE(pci2isa)
+ {
+@@ -49,6 +50,8 @@ PLUGIN_ENTRY_FOR_MODULE(pci2isa)
+     bx_devices.pluginPci2IsaBridge = thePci2IsaBridge;
+     BX_REGISTER_DEVICE_DEVMODEL(plugin, type, thePci2IsaBridge, BX_PLUGIN_PCI2ISA);
+   } else if (mode == PLUGIN_FINI) {
++    delete theIch7Spi;
++    theIch7Spi = NULL;
+     delete thePci2IsaBridge;
+   } else if (mode == PLUGIN_PROBE) {
+     return (int)PLUGTYPE_CORE;
+@@ -117,6 +120,25 @@ void bx_piix3_c::init(void)
+   // register device for the 'info device' command (calls debug_dump())
+   bx_dbg_register_debug_info("pci2isa", this);
+ #endif
++
++  // 440FX has no ICH7 southbridge; the harness can add the LPC/SPI slice the
++  // BIOS-ROM read path needs as a separate device at 0:1f.0.  The 440BX map
++  // keeps its own PIIX4 and never gets one (a second ISA bridge there would be
++  // a different machine, not a harness addition).
++  //
++  // Presence is opt-in: BX_ICH7_SPI=1 instantiates it on a 440FX machine.
++  // Always-present was measured to perturb the timing-sensitive GPT/ESP USB
++  // rescan arm (its first usbswap hit an OHCI bulk transfer in flight and the
++  // gating job went red, rig run 48162532358); a harness feature must not
++  // change the arms it is not part of.  The code itself is compiled
++  // unconditionally - there is no configure switch and no config.h row - so
++  // the opt-in is a runtime variable, in the same style as BX_LOADFILE.
++  const char *ich7_spi_env = getenv("BX_ICH7_SPI");
++  if ((BX_P2I_THIS s.chipset == BX_PCI_CHIPSET_I440FX) && (theIch7Spi == NULL) &&
++      (ich7_spi_env != NULL) && (ich7_spi_env[0] == '1')) {
++    theIch7Spi = new bx_ich7_spi_c();
++    theIch7Spi->init();
++  }
+ }
+ 
+ void bx_piix3_c::reset(unsigned type)
+@@ -168,6 +190,12 @@ void bx_piix3_c::reset(unsigned type)
+   BX_P2I_THIS s.pci_reset = 0x00;
+   BX_P2I_THIS s.apms = 0x00;
+   BX_P2I_THIS s.apmc = 0x00;
++
++  // The ICH7 LPC/SPI model is a sibling device of the PIIX3 (0:1f.0, not
++  // 0:01.0), created once on the 440FX machine; it follows platform resets.
++  if (theIch7Spi != NULL) {
++    theIch7Spi->reset(type);
++  }
+ }
+ 
+ void bx_piix3_c::register_state(void)
+@@ -524,4 +552,528 @@ void bx_piix3_c::debug_dump(int argc, char **argv)
+ }
+ #endif
+ 
++// ===========================================================================
++// ICH7-style LPC bridge and legacy SPI flash controller (harness feature)
++// ===========================================================================
++//
++// Why this exists
++// ---------------
++// The target board is an ICH7 (G41/P45) machine.  The firmware's BIOS-ROM read
++// path has two rungs (docs/ROM_SELF_ANALYSIS.md section 2.1): the 4 GiB - size
++// memory alias (rung 0) and the legacy ICH7 SPI controller at RCBA + 0x3020
++// (rung 1).  Rung 1 was the only part of this project that could not be
++// executed under Bochs: a 440FX/PIIX3 machine has no device at 0:1f.0, no RCBA
++// register and no SPI controller, so a write to "RCBA + 0x3020" with RCBA = 0
++// landed in low DRAM and the poll timed out.  This model removes that excuse:
++// it is a real controller answering the protocol the reader speaks, backed by
++// the ROM image Bochs already loaded, so a read can be compared byte-for-byte
++// with that image.
++//
++// READ-ONLY BY DESIGN - DO NOT ADD WRITE SUPPORT
++// ----------------------------------------------
++// This device exists to test a reader.  It deliberately implements exactly one
++// SPI opcode, READ (0x03).  Program (0x02), sector/block erase (0x20, 0x52,
++// 0xD8), chip erase (0xC7), write enable/disable (0x06, 0x04) and write/read
++// status (0x01, 0x05) are *rejected*: the cycle ends with FCERR, the data
++// registers keep their previous contents and the backing store is never
++// written.  Wiring those opcodes to the ROM buffer would turn the harness
++// flash into a device that can destroy the image under test, and would stop
++// this rig from proving that the reader only reads.  If a future test needs a
++// writable flash, that is a different device with its own bochsrc switch - not
++// a "completion" of this one.
++//
++// Register map (SPIBAR = RCBA + 0x3020; offsets below are SPIBAR-relative)
++// -----------------------------------------------------------------------
++//   0x00  SPIS   16  status           R/W1C for CDS/FCERR/AEL
++//   0x02  SPIC   16  control          R/W; SCGO starts a cycle (self-clearing)
++//   0x04  SPIA   32  flash address    R/W, bits 23:0
++//   0x08  SPID0  64  data FIFO        R/W, 64 bytes
++//   0x50  BBAR   32  BIOS base        R/W, stored; no decode effect here
++//   0x54  PREOP  16  prefix opcodes   R/W, stored; READ does not use it
++//   0x56  OPTYPE 16  opcode types     R/W, stored; READ does not enforce it
++//   0x58  OPMENU 64  8 opcodes        R/W; reset menu has 0x03 at index 2
++//   0x60  PBR0   32  protected range  R/W, stored; the read path does not use it
++//   0x64  PBR1   32  protected range  R/W, stored; the read path does not use it
++//   0x68  PBR2   32  protected range  R/W, stored; the read path does not use it
++//
++// Everything else in the 16 KiB RCBA window reads as zero and ignores writes
++// (documented stub: GCS/GPIO/SMBus/etc. are not modelled).
++//
++// A cycle
++// -------
++//   * write SPIC with SCGO (bit 1) and the opcode index in bits 6:4;
++//   * DBC (bits 13:8) is "byte count - 1", 1..64 bytes per cycle;
++//   * SPIA supplies the 24-bit flash address; SPID0.. receive the data;
++//   * CDS is set when the cycle completes, FCERR when it is refused.
++// Cycles complete synchronously inside the SPIC write, so SCIP is never seen
++// set: a reader's "wait for SCIP == 0" step succeeds immediately and its
++// "wait for CDS | FCERR" step sees the completed cycle on the next read.
++// SPIC must therefore be written as one 16-bit access (or high byte first,
++// then low), as the ICH7 datasheet recommends: the low byte starts the cycle,
++// so writing it before DBC would request a one-byte cycle.
++//
++// Status positions
++// ----------------
++// The Intel ICH7 SPIS places CDS at bit 2 and FCERR at bit 3.  The harness
++// brief that requested this model names CDS at bit 1 and FCERR at bit 5, so
++// the model reports one internal state at both positions, and a write-1-to-
++// clear of either position clears it.  Bits 1 and 5 are not defined as these
++// flags by ICH7 (bit 1 is SPI Access Grant, bit 5 is reserved); the alias is a
++// documented harness compatibility that lets a reader written to either
++// convention complete, and it changes nothing about what the model executes.
++// AEL (bit 4) exists but is never set: this model has no access-error source.
++//
++// Backing store
++// -------------
++// BX_MEM_C::get_bios_rom_image() returns the pointer into the ROM buffer that
++// 'romimage' was loaded into - the same bytes the CPU sees at the top of
++// memory - plus the image size.  SPI address 0 is image byte 0.  If no system
++// BIOS image was loaded, every cycle ends with FCERR and one error is logged;
++// the model never invents contents and never dereferences a NULL pointer.
++// ===========================================================================
++
++#define BX_ICH7_SPI_PCI_DEVFN    BX_PCI_DEVICE(0x1f, 0)
++#define BX_ICH7_SPI_VENDOR_ID    0x8086
++#define BX_ICH7_SPI_DEVICE_ID    0x27b8  // 82801GB/GR (ICH7) LPC interface
++#define BX_ICH7_SPI_RCBA_DEFAULT 0xfed1c000
++#define BX_ICH7_SPI_RCBA_SIZE    0x4000
++#define BX_ICH7_SPI_BAR          0x3020
++#define BX_ICH7_SPI_BAR_SIZE     0x70
++#define BX_ICH7_SPI_DATA_SIZE    64
++
++// SPIS: one CDS and one FCERR state, reported at the ICH7 positions and at
++// the positions named by the harness brief (see the block comment above).
++#define BX_SPIS_SCIP       0x0001
++#define BX_SPIS_CDS_ALT    0x0002  // brief position (ICH7: SPI Access Grant)
++#define BX_SPIS_CDS        0x0004  // ICH7 position
++#define BX_SPIS_FCERR      0x0008  // ICH7 position
++#define BX_SPIS_AEL        0x0010
++#define BX_SPIS_FCERR_ALT  0x0020  // brief position (ICH7: reserved)
++
++// SPIC: start, opcode index, byte count and the stored option bits.
++#define BX_SPIC_SCGO       0x0002
++#define BX_SPIC_OPCODE_IDX 0x0070  // bits 6:4 select the OPMENU entry
++#define BX_SPIC_DBC        0x3f00  // bits 13:8, byte count - 1
++
++// The only opcode this model executes.
++#define BX_SPI_OPCODE_READ 0x03
++
++static const Bit8u bx_ich7_spi_opmenu_default[8] = {
++  0x01, 0x02, 0x03, 0x05, 0x20, 0x9f, 0xd8, 0x0b
++};
++// OPTYPE: 2 bits per opcode, 0=read w/o address, 1=write w/o address,
++// 2=read with address, 3=write with address.  Index 2 (0x03) is a read with
++// address; the erase/program entries are write-with-address and are refused
++// when executed.
++static const Bit16u bx_ich7_spi_optype_default = 0xb32d;
++
++bx_ich7_spi_c::bx_ich7_spi_c()
++{
++  put("ich7_spi", "ICH7S");
++  s.devfunc = 0;
++  s.rcba = 0;
++  s.handlers_registered = false;
++  s.cds = false;
++  s.fcerr = false;
++  s.ael = false;
++  s.spic = 0;
++  s.spia = 0;
++  memset(s.spid, 0, sizeof(s.spid));
++  s.bbar = 0;
++  s.preop = 0;
++  s.optype = bx_ich7_spi_optype_default;
++  memcpy(s.opmenu, bx_ich7_spi_opmenu_default, sizeof(s.opmenu));
++  memset(s.pbr, 0, sizeof(s.pbr));
++  s.rom = NULL;
++  s.rom_size = 0;
++  s.rom_ok = false;
++  s.rom_owned = false;
++}
++
++bx_ich7_spi_c::~bx_ich7_spi_c()
++{
++  if (s.rom_owned && (s.rom != NULL)) {
++    free(s.rom);
++    s.rom = NULL;
++    s.rom_owned = false;
++  }
++  BX_DEBUG(("Exit"));
++}
++
++void bx_ich7_spi_c::init(void)
++{
++  if (SIM->get_param_enum(BXPN_PCI_CHIPSET)->get() != BX_PCI_CHIPSET_I440FX) {
++    BX_INFO(("ICH7 SPI: not instantiated on this chipset (440FX only)"));
++    return;
++  }
++
++  s.devfunc = BX_ICH7_SPI_PCI_DEVFN;
++  init_pci_conf(BX_ICH7_SPI_VENDOR_ID, BX_ICH7_SPI_DEVICE_ID, 0x01,
++                0x060100, 0x80, 0);
++  pci_conf[0x04] = 0x07;  // I/O + memory + bus master, as a real LPC bridge
++
++  s.rom = BX_MEM_THIS get_bios_rom_image(&s.rom_size);
++  s.rom_ok = (s.rom != NULL);
++
++  // Optional explicit flash file.  The default backing store is the system
++  // BIOS image ('romimage'), which is what a real board's flash contains.  The
++  // override exists so a test can run the firmware's actual read ladder against
++  // a flash image of a standard size without replacing the boot firmware: the
++  // ladder's rung 0 aliases the CPU's ROM at the top of 4 GiB, so with both
++  // roles played by one file rung 0 always wins and rung 1 is never reached.
++  // This file is read-only and is never written by this model.
++  {
++    const char *flash_path = getenv("BX_ICH7_SPI_FLASH");
++    if ((flash_path != NULL) && (flash_path[0] != '\0')) {
++      s.rom = NULL;
++      s.rom_size = 0;
++      s.rom_ok = false;
++      {
++        FILE *fp = fopen(flash_path, "rb");
++        if (fp == NULL) {
++          BX_ERROR(("ICH7 SPI: cannot open BX_ICH7_SPI_FLASH='%s'; every cycle will fail with FCERR",
++                    flash_path));
++        } else {
++          long len = -1;
++          if ((fseek(fp, 0, SEEK_END) == 0) && ((len = ftell(fp)) > 0) &&
++              (fseek(fp, 0, SEEK_SET) == 0)) {
++            Bit8u *buf = (Bit8u *)malloc((size_t)len);
++            if ((buf != NULL) && (fread(buf, 1, (size_t)len, fp) == (size_t)len)) {
++              s.rom = buf;
++              s.rom_size = (Bit32u)len;
++              s.rom_ok = true;
++              s.rom_owned = true;
++            } else {
++              free(buf);
++              BX_ERROR(("ICH7 SPI: could not read %ld bytes from BX_ICH7_SPI_FLASH='%s'",
++                        len, flash_path));
++            }
++          } else {
++            BX_ERROR(("ICH7 SPI: could not size BX_ICH7_SPI_FLASH='%s'", flash_path));
++          }
++          fclose(fp);
++        }
++      }
++    }
++  }
++
++  reset(0);
++
++  if (!DEV_register_pci_handlers(this, &s.devfunc, BX_PLUGIN_PCI2ISA,
++                                 "ICH7 LPC bridge (harness SPI model)")) {
++    BX_ERROR(("ICH7 SPI: PCI device 0:1f.0 could not be registered"));
++    return;
++  }
++
++  if (s.rom_ok) {
++    if (s.rom_owned) {
++      BX_INFO(("ICH7 SPI: flash backing store is the %u-byte BX_ICH7_SPI_FLASH file (read-only)",
++               (unsigned)s.rom_size));
++    } else {
++      BX_INFO(("ICH7 SPI: flash backing store is the %u-byte system BIOS image (read-only)",
++               (unsigned)s.rom_size));
++    }
++  } else {
++    BX_ERROR(("ICH7 SPI: no flash image; every SPI cycle will fail with FCERR"));
++  }
++}
++
++void bx_ich7_spi_c::reset(unsigned type)
++{
++  UNUSED(type);
++  s.cds = false;
++  s.fcerr = false;
++  s.ael = false;
++  s.spic = 0;
++  s.spia = 0;
++  memset(s.spid, 0, sizeof(s.spid));
++  s.bbar = 0;
++  s.preop = 0;
++  s.optype = bx_ich7_spi_optype_default;
++  memcpy(s.opmenu, bx_ich7_spi_opmenu_default, sizeof(s.opmenu));
++  memset(s.pbr, 0, sizeof(s.pbr));
++  set_rcba(BX_ICH7_SPI_RCBA_DEFAULT);
++}
++
++Bit16u bx_ich7_spi_c::get_spis(void)
++{
++  Bit16u status = 0;
++  if (s.cds) {
++    status |= BX_SPIS_CDS | BX_SPIS_CDS_ALT;
++  }
++  if (s.fcerr) {
++    status |= BX_SPIS_FCERR | BX_SPIS_FCERR_ALT;
++  }
++  if (s.ael) {
++    status |= BX_SPIS_AEL;
++  }
++  return status;
++}
++
++Bit8u bx_ich7_spi_c::read_reg_byte(Bit32u offset)
++{
++  Bit32u r = offset;
++  Bit16u status;
++
++  if ((r >= 0x08) && (r < 0x48)) {
++    return s.spid[r - 0x08];
++  }
++  if (r < 0x02) {
++    status = get_spis();
++    return (status >> (8 * r)) & 0xff;
++  }
++  if (r < 0x04) {
++    // SCGO reads 0: a cycle completes inside the write that starts it.
++    return (s.spic >> (8 * (r - 0x02))) & 0xff;
++  }
++  if (r < 0x08) {
++    return (s.spia >> (8 * (r - 0x04))) & 0xff;
++  }
++  if (r < 0x54) {
++    return (s.bbar >> (8 * (r - 0x50))) & 0xff;
++  }
++  if (r < 0x56) {
++    return (s.preop >> (8 * (r - 0x54))) & 0xff;
++  }
++  if (r < 0x58) {
++    return (s.optype >> (8 * (r - 0x56))) & 0xff;
++  }
++  if (r < 0x60) {
++    return s.opmenu[r - 0x58];
++  }
++  if (r < 0x6c) {
++    return (s.pbr[(r - 0x60) >> 2] >> (8 * ((r - 0x60) & 3))) & 0xff;
++  }
++  return 0;
++}
++
++void bx_ich7_spi_c::write_reg_byte(Bit32u offset, Bit8u value)
++{
++  Bit32u r = offset;
++  unsigned shift;
++
++  if ((r >= 0x08) && (r < 0x48)) {
++    s.spid[r - 0x08] = value;
++    return;
++  }
++  if (r < 0x02) {
++    Bit16u w = (Bit16u)value << (8 * r);
++    // SPIS is write-1-to-clear on the status flags; every other bit is RO.
++    if (w & (BX_SPIS_CDS | BX_SPIS_CDS_ALT)) {
++      s.cds = false;
++    }
++    if (w & (BX_SPIS_FCERR | BX_SPIS_FCERR_ALT)) {
++      s.fcerr = false;
++    }
++    if (w & BX_SPIS_AEL) {
++      s.ael = false;
++    }
++    return;
++  }
++  if (r < 0x04) {
++    shift = 8 * (r - 0x02);
++    s.spic = (Bit16u)((s.spic & ~(0xff << shift)) | ((Bit16u)value << shift));
++    return;
++  }
++  if (r < 0x08) {
++    shift = 8 * (r - 0x04);
++    s.spia = (s.spia & ~(0xffu << shift)) | ((Bit32u)value << shift);
++    return;
++  }
++  if (r < 0x54) {
++    shift = 8 * (r - 0x50);
++    s.bbar = (s.bbar & ~(0xffu << shift)) | ((Bit32u)value << shift);
++    return;
++  }
++  if (r < 0x56) {
++    shift = 8 * (r - 0x54);
++    s.preop = (Bit16u)((s.preop & ~(0xff << shift)) | ((Bit16u)value << shift));
++    return;
++  }
++  if (r < 0x58) {
++    shift = 8 * (r - 0x56);
++    s.optype = (Bit16u)((s.optype & ~(0xff << shift)) | ((Bit16u)value << shift));
++    return;
++  }
++  if (r < 0x60) {
++    s.opmenu[r - 0x58] = value;
++    return;
++  }
++  if (r < 0x6c) {
++    shift = 8 * ((r - 0x60) & 3);
++    s.pbr[(r - 0x60) >> 2] = (s.pbr[(r - 0x60) >> 2] & ~(0xffu << shift)) |
++                             ((Bit32u)value << shift);
++    return;
++  }
++  // 0x48..0x4f and 0x6c..0x6f: documented stubs, writes ignored.
++}
++
++void bx_ich7_spi_c::finish_spi_cycle(void)
++{
++  Bit16u control = s.spic;
++  unsigned index = (control & BX_SPIC_OPCODE_IDX) >> 4;
++  unsigned count = ((control & BX_SPIC_DBC) >> 8) + 1;
++  Bit32u addr = s.spia & 0x00ffffff;
++  Bit8u opcode = s.opmenu[index];
++
++  s.spic &= ~BX_SPIC_SCGO;  // the start bit is self-clearing
++  s.cds = false;
++  s.fcerr = false;
++  s.ael = false;
++
++  if (opcode != BX_SPI_OPCODE_READ) {
++    s.fcerr = true;
++    s.cds = true;
++    BX_ERROR(("ICH7 SPI: opcode 0x%02x (OPMENU index %u) REJECTED - this model is "
++              "read-only and never programs or erases the flash", opcode, index));
++    return;
++  }
++  if (!s.rom_ok) {
++    s.fcerr = true;
++    s.cds = true;
++    BX_ERROR(("ICH7 SPI: READ refused - no flash image is loaded (neither 'romimage' nor BX_ICH7_SPI_FLASH)"));
++    return;
++  }
++  if (((Bit64u)addr + count) > (Bit64u)s.rom_size) {
++    s.fcerr = true;
++    s.cds = true;
++    BX_ERROR(("ICH7 SPI: READ 0x%06x+%u is outside the %u-byte flash; FCERR",
++              (unsigned)addr, count, (unsigned)s.rom_size));
++    return;
++  }
++
++  memcpy(s.spid, s.rom + addr, count);
++  if (count < BX_ICH7_SPI_DATA_SIZE) {
++    memset(s.spid + count, 0, BX_ICH7_SPI_DATA_SIZE - count);
++  }
++  s.cds = true;
++  BX_DEBUG(("ICH7 SPI: READ 0x%06x, %u bytes", (unsigned)addr, count));
++}
++
++bool bx_ich7_spi_c::mem_read(bx_phy_address addr, unsigned len, void *data, void *param)
++{
++  bx_ich7_spi_c *spi = (bx_ich7_spi_c *)param;
++  Bit8u *buf = (Bit8u *)data;
++  Bit32u off;
++
++  if ((addr < spi->s.rcba) || ((Bit32u)(addr - spi->s.rcba) >= BX_ICH7_SPI_RCBA_SIZE)) {
++    return false;
++  }
++  off = (Bit32u)(addr - spi->s.rcba);
++  for (unsigned i = 0; i < len; i++) {
++    Bit32u o = off + i;
++    if ((o >= BX_ICH7_SPI_BAR) && (o < BX_ICH7_SPI_BAR + BX_ICH7_SPI_BAR_SIZE)) {
++      buf[i] = spi->read_reg_byte(o - BX_ICH7_SPI_BAR);
++    } else {
++      buf[i] = 0;
++    }
++  }
++  return true;
++}
++
++bool bx_ich7_spi_c::mem_write(bx_phy_address addr, unsigned len, void *data, void *param)
++{
++  bx_ich7_spi_c *spi = (bx_ich7_spi_c *)param;
++  const Bit8u *buf = (const Bit8u *)data;
++  Bit32u off;
++  bool spic_written = false;
++
++  if ((addr < spi->s.rcba) || ((Bit32u)(addr - spi->s.rcba) >= BX_ICH7_SPI_RCBA_SIZE)) {
++    return false;
++  }
++  off = (Bit32u)(addr - spi->s.rcba);
++  for (unsigned i = 0; i < len; i++) {
++    Bit32u o = off + i;
++    if ((o >= BX_ICH7_SPI_BAR) && (o < BX_ICH7_SPI_BAR + BX_ICH7_SPI_BAR_SIZE)) {
++      Bit32u r = o - BX_ICH7_SPI_BAR;
++      spi->write_reg_byte(r, buf[i]);
++      if ((r == 0x02) || (r == 0x03)) {
++        spic_written = true;
++      }
++    }
++  }
++  // Deferred so a multi-byte access that covers SPIC (and perhaps SPIA) is
++  // applied completely before the cycle starts, regardless of byte order.
++  if (spic_written && (spi->s.spic & BX_SPIC_SCGO)) {
++    spi->finish_spi_cycle();
++  }
++  return true;
++}
++
++bool bx_ich7_spi_c::register_handlers(bx_phy_address base)
++{
++  if (!DEV_register_memory_handlers(this, mem_read, mem_write, base,
++                                    base + BX_ICH7_SPI_RCBA_SIZE - 1)) {
++    return false;
++  }
++  s.handlers_registered = true;
++  BX_INFO(("ICH7 SPI: RCBA = 0x%08x, SPIBAR = 0x%08x",
++           (unsigned)base, (unsigned)(base + BX_ICH7_SPI_BAR)));
++  return true;
++}
++
++void bx_ich7_spi_c::set_rcba(Bit32u value)
++{
++  Bit32u base = value & 0xffffc000;
++
++  pci_conf[0xf0] = base & 0xff;
++  pci_conf[0xf1] = (base >> 8) & 0xff;
++  pci_conf[0xf2] = (base >> 16) & 0xff;
++  pci_conf[0xf3] = (base >> 24) & 0xff;
++
++  if (s.handlers_registered && (base == (Bit32u)s.rcba)) {
++    return;
++  }
++  if (s.handlers_registered) {
++    DEV_unregister_memory_handlers(this, s.rcba, s.rcba + BX_ICH7_SPI_RCBA_SIZE - 1);
++    s.handlers_registered = false;
++  }
++  s.rcba = base;
++  if (base >= 0x100000) {
++    if (!register_handlers(base)) {
++      BX_ERROR(("ICH7 SPI: could not decode RCBA 0x%08x", base));
++    }
++  } else if (base != 0) {
++    // A base below 1 MiB would shadow guest RAM.  ICH7 firmware never selects
++    // one; refuse the decode rather than register a handler over low memory.
++    BX_ERROR(("ICH7 SPI: RCBA 0x%08x is below 1 MiB; SPI decode disabled", base));
++  }
++}
++
++void bx_ich7_spi_c::pci_write_handler(Bit8u address, Bit32u value, unsigned io_len)
++{
++  if ((address < 4) || ((address >= 8) && (address <= 0x0b)) || (address == 0x0e)) {
++    return;  // vendor/device, class/revision and header type are read-only
++  }
++  if ((io_len + (address & 3)) > 4) {
++    io_len = 4 - (address & 3);
++  }
++  if ((address & 0xfc) == 0xf0) {
++    for (unsigned i = 0; (i < io_len) && ((address + i) < 0xf4); i++) {
++      pci_conf[address + i] = (value >> (8 * i)) & 0xff;
++    }
++    set_rcba((Bit32u)pci_conf[0xf0] | ((Bit32u)pci_conf[0xf1] << 8) |
++             ((Bit32u)pci_conf[0xf2] << 16) | ((Bit32u)pci_conf[0xf3] << 24));
++    return;
++  }
++  for (unsigned i = 0; i < io_len; i++) {
++    Bit8u v = (value >> (8 * i)) & 0xff;
++    switch (address + i) {
++      case 0x04:
++        pci_conf[0x04] = v & 0x07;
++        break;
++      case 0x05:
++      case 0x06:
++      case 0x07:
++        break;  // status: write-1-to-clear bits are not modelled
++      case 0x3c:
++        pci_conf[0x3c] = v;
++        break;
++      default:
++        if ((address + i) >= 0x10) {
++          pci_conf[address + i] = v;
++        }
++    }
++  }
++}
+ #endif /* BX_SUPPORT_PCI */
+diff --git a/bochs/iodev/pci2isa.h b/bochs/iodev/pci2isa.h
+index 76ff6d8..15d7fa6 100644
+--- a/bochs/iodev/pci2isa.h
++++ b/bochs/iodev/pci2isa.h
+@@ -68,4 +68,64 @@ private:
+ #endif
+ };
+ 
++// ---------------------------------------------------------------------------
++// ICH7-style LPC bridge + its legacy SPI flash controller (harness feature).
++//
++// A 440FX/PIIX3 machine has no device at 0:1f.0, no RCBA register and no SPI
++// controller, so the firmware's ICH7 rung of the BIOS-ROM read path could not
++// be executed under Bochs at all (docs/ROM_SELF_ANALYSIS.md section 2.3).  This
++// model supplies the minimum of the ICH7 LPC bridge that path touches: RCBA in
++// PCI config space and the legacy SPI register file at RCBA + 0x3020.
++//
++// It is READ-ONLY BY DESIGN.  The flash backing store is the ROM image Bochs
++// already loaded through 'romimage'; only the READ opcode (0x03) is executed.
++// Every program/erase/status-write opcode terminates with FCERR and never
++// reaches the backing store.  See the implementation block for the guarantee
++// and for why it must not be "completed" with write support.
++// ---------------------------------------------------------------------------
++class bx_ich7_spi_c : public bx_pci_device_c {
++public:
++  bx_ich7_spi_c();
++  virtual ~bx_ich7_spi_c();
++  virtual void init(void);
++  virtual void reset(unsigned type);
++  virtual void pci_write_handler(Bit8u address, Bit32u value, unsigned io_len);
++
++  static bool mem_read(bx_phy_address addr, unsigned len, void *data, void *param);
++  static bool mem_write(bx_phy_address addr, unsigned len, void *data, void *param);
++
++private:
++  Bit16u get_spis(void);
++  Bit8u  read_reg_byte(Bit32u offset);
++  void   write_reg_byte(Bit32u offset, Bit8u value);
++  void   finish_spi_cycle(void);
++  bool   register_handlers(bx_phy_address base);
++  void   set_rcba(Bit32u value);
++
++  struct {
++    Bit8u  devfunc;
++    bx_phy_address rcba;
++    bool   handlers_registered;
++    // One CDS and one FCERR state, reported at both the ICH7 positions and
++    // the positions named by the harness brief (see get_spis()).
++    bool   cds;
++    bool   fcerr;
++    bool   ael;
++    Bit16u spic;
++    Bit32u spia;
++    Bit8u  spid[64];
++    Bit32u bbar;
++    Bit16u preop;
++    Bit16u optype;
++    Bit8u  opmenu[8];
++    Bit32u pbr[3];
++    Bit8u  *rom;
++    Bit32u rom_size;
++    bool   rom_ok;
++    bool   rom_owned;   // rom points at a BX_ICH7_SPI_FLASH buffer (free it)
++  } s;
++};
++
++extern bx_ich7_spi_c *theIch7Spi;
++
+ #endif
+diff --git a/bochs/memory/memory-bochs.h b/bochs/memory/memory-bochs.h
+index 88f40cf..bbde0b4 100644
+--- a/bochs/memory/memory-bochs.h
++++ b/bochs/memory/memory-bochs.h
+@@ -189,6 +189,7 @@ private:
+   bool    rom_present[65];
+   bool    memory_type[13][2];
+   Bit32u  bios_rom_addr;
++  Bit32u  bios_rom_size;
+   Bit8u   bios_rom_access;
+   Bit8u   flash_type;
+   Bit8u   flash_status;
+@@ -235,6 +236,13 @@ public:
+   BX_MEM_SMF void    load_RAM(const char *path, bx_phy_address romaddress);
+   BX_MEM_SMF void    reset(void);  // Reset memory state (reload ROM for UEFI support)
+ 
++  // The system BIOS image as loaded by the 'romimage' option: a pointer to the
++  // image in the ROM backing store (the same bytes the CPU sees at the top of
++  // memory) and its size in bytes.  Returns NULL when no system BIOS image was
++  // loaded; devices that model the platform flash must refuse their cycles in
++  // that case instead of inventing contents.  Added for the ICH7 SPI model.
++  BX_MEM_SMF Bit8u*  get_bios_rom_image(Bit32u *size);
++
+   BX_MEM_SMF bool dbg_fetch_mem(BX_CPU_C *cpu, bx_phy_address addr, unsigned len, Bit8u *buf);
+ #if (BX_DEBUGGER || BX_GDBSTUB)
+   BX_MEM_SMF bool dbg_set_mem(BX_CPU_C *cpu, bx_phy_address addr, unsigned len, Bit8u *buf);
+diff --git a/bochs/memory/misc_mem.cc b/bochs/memory/misc_mem.cc
+index bbcf7c5..d84a163 100644
+--- a/bochs/memory/misc_mem.cc
++++ b/bochs/memory/misc_mem.cc
+@@ -45,6 +45,7 @@
+ BX_MEM_C::BX_MEM_C() : BX_MEMORY_STUB_C()
+ {
+   memory_handlers = NULL;
++  bios_rom_size = 0;
+ }
+ 
+ BX_MEM_C::~BX_MEM_C()
+@@ -74,6 +75,7 @@ void BX_MEM_C::init_memory(Bit64u guest, Bit64u host, Bit32u block_size)
+   BX_MEM_THIS pci_enabled = SIM->get_param_bool(BXPN_PCI_ENABLED)->get();
+   BX_MEM_THIS bios_write_enabled = false;
+   BX_MEM_THIS bios_rom_addr = 0xffff0000;
++  BX_MEM_THIS bios_rom_size = 0;
+   BX_MEM_THIS bios_rom_access = 0;
+   BX_MEM_THIS flash_type = 0;
+   BX_MEM_THIS flash_status = 0x80;
+@@ -380,6 +382,7 @@ void BX_MEM_C::load_ROM(const char *path, bx_phy_address romaddress, Bit8u type)
+       BX_MEM_THIS rom_present[64] = true;
+     }
+     BX_MEM_THIS bios_rom_addr = (Bit32u)romaddress;
++    BX_MEM_THIS bios_rom_size = (Bit32u)stat_buf.st_size;
+     is_bochs_bios = ((strstr(path, "BIOS-bochs-latest") != NULL) ||
+                      (strstr(path, "BIOS-bochs-legacy") != NULL));
+     if (size == 0x40000) {
+@@ -1097,3 +1100,16 @@ void BX_MEM_C::flash_write(Bit32u addr, Bit8u data)
+     }
+   }
+ }
++
++// The system BIOS image as loaded by the 'romimage' option.  This is the
++// ICH7 SPI flash model's backing store: a flash read must return the bytes the
++// CPU sees at the top of memory, not a second copy of the file.
++Bit8u *BX_MEM_C::get_bios_rom_image(Bit32u *size)
++{
++  if (BX_MEM_THIS bios_rom_size == 0) {
++    if (size != NULL) *size = 0;
++    return NULL;
++  }
++  if (size != NULL) *size = BX_MEM_THIS bios_rom_size;
++  return &BX_MEM_THIS rom[BX_MEM_THIS bios_rom_addr & BIOS_MASK];
++}

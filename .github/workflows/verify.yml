@@ -44,11 +44,11 @@ jobs:
       # ---------------------------------------------------------------------
       # The Bochs series is platform-neutral: patch 0001 selects the Win32
       # named pipe or the POSIX Unix-domain socket at compile time, and the
-      # other seven patches are guest I/O ports, firmware state, a CPU-model
-      # table, a debugger command and plain C++.  Applying the same eight patch
-      # files on Linux therefore proves the POSIX branch of the series as well
-      # as the Win32 one.
-      - name: Bochs patches (8 of 8) apply to the pinned baseline 8012eb41a
+      # other eight patches are guest I/O ports, firmware state, a CPU-model
+      # table, a debugger command, plain C++ and an ICH7 SPI controller model.
+      # Applying the same nine patch files on Linux therefore proves the POSIX
+      # branch of the series as well as the Win32 one.
+      - name: Bochs patches (9 of 9) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
@@ -65,15 +65,15 @@ jobs:
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
 
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 8 || { echo "expected 8 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 9 || { echo "expected 9 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             # git -C changes the directory, so the patch path must be absolute.
             git -C "$work/bochs" -c core.autocrlf=false apply -p1 "$repo_root/hw/bochs/patches/$patch"
           done
 
-          # hw/bochs/README.md section 2 documents the whole series as 27
-          # files: 24 existing files modified and 3 files added.  The first
+          # hw/bochs/README.md section 2 documents the whole series as 31
+          # files: 28 existing files modified and 3 files added.  The first
           # five patches touch 10 modified files and add nothing.  Patch 0006
           # adds the Merom model (three new files: .cc/.h/.txt) and edits four
           # existing files (cpudb.h, cpu/cpudb/Makefile.in, both MSVC project
@@ -81,15 +81,17 @@ jobs:
           # earlier patches already modify (dbg_main.cc, debug.h,
           # keyboard.cc), so it contributes seven new names; patch 0008 edits
           # three more existing files (iodev.h, display/vga.h, display/vga.cc)
-          # plus keyboard.cc, which is already modified.  The two counts are
+          # plus keyboard.cc, which is already modified; patch 0009 edits four
+          # more existing files (iodev/pci2isa.cc, iodev/pci2isa.h,
+          # memory/memory-bochs.h, memory/misc_mem.cc).  The two counts are
           # asserted separately because `git diff` does not list untracked
           # files: a patch that silently stops adding, or stops modifying, a
           # file must fail here rather than in a boot 20 minutes later.
           changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
           added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
-          test "$changed" -eq 24 || { echo "patched tree changes $changed files, expected 24"; git -C "$work/bochs" diff --name-only; exit 1; }
+          test "$changed" -eq 28 || { echo "patched tree changes $changed files, expected 28"; git -C "$work/bochs" diff --name-only; exit 1; }
           test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
-          echo "Bochs patch series: 8/8 applied, 24 source files changed, 3 added (27 files, README section 2)"
+          echo "Bochs patch series: 9/9 applied, 28 source files changed, 3 added (31 files, README section 2)"
 
       - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
         run: |
@@ -230,7 +232,7 @@ jobs:
           {
             echo "### verify (no build, no emulator)"
             echo ""
-            echo "- Bochs 8-patch series and DUET 7-patch series apply to their pinned upstream commits."
+            echo "- Bochs 9-patch series and DUET 7-patch series apply to their pinned upstream commits."
             echo "- MANIFEST.sha256 parses with no duplicate paths; present artifacts match their hashes."
             echo "- Every KAT definition has a call site."
             echo "- Every generated KAT table has exactly the row count its macro advertises, and README.md, SSE41.md and the EmulatorKAT.c header quote that same number."
@@ -328,3 +330,184 @@ jobs:
             echo "Not exercised: the colour and alpha containers (no C decoder in this tree, unused by the firmware),"
             echo "the antialiased font container (rejected by design) and the FreeType importers (opt-in, see docs/fonts/README.md)."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # The VT-x ROM analyser (hw/bios/vtx_rom_analyse.c) and the runtime read
+  # ladder (hw/bios/vtx_rom_read.c).  This is milestone 1 of the auto-enable:
+  # a host-testable analyser and a read-only flash reader, no writes.
+  #
+  # The real ROMs are not redistributable, so this job runs on fixtures that
+  # tools/bios/mk_vtx_fixture.py generates from scratch: a synthetic AMIBIOS8
+  # image (LH5-compressed SLAB part included), a synthetic Award container and
+  # synthetic expanded F-segments.  It asserts every answer AND every refusal
+  # path, and it runs the C LH5 decoder against tools/bios/lh5.py on those
+  # fixtures.  The byte-identical differential over the eleven real ROMs (231
+  # parts) is the local acceptance run; it is not in CI because the ROMs are
+  # not committed.
+  #
+  # VtxReadRom() contains the only hardware-touching code in the feature.  It
+  # cannot run under Bochs (no ICH7 SPI model), so this job only proves that it
+  # compiles behind its build flag, compiles to an empty unit without it, and
+  # behaves against a mock platform - including the mechanical read-only checks
+  # (every register write inside SPIBAR, every SPI opcode 0x03).  Its first
+  # execution against silicon is on the board.
+  # ---------------------------------------------------------------------------
+  bios-vtx-analyser:
+    name: VT-x analyser - fixtures, refusals, LH5 differential, read ladder mock
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          gcc --version
+          python3 --version
+
+      # The analyser is freestanding: no libc, no allocation, no recursion.
+      # test_vtx_analyser.py builds it that way with -Werror, then builds the
+      # harness, then runs the fixture matrix and the read-path mock.
+      - name: Analyser, fixtures and read ladder
+        run: |
+          set -euo pipefail
+          python3 tools/bios/test_vtx_analyser.py
+
+      - name: Fixtures are generated, never committed
+        run: |
+          set -euo pipefail
+          # hw/bios holds the analyser, its header and the derived table - never
+          # a firmware byte.  (The hw/bios_extract/tests/fixtures/*.rom files are
+          # a different thing: they are synthetic images generated by
+          # hw/bios_extract/tests/mk_fixture.py, not vendor firmware.)
+          unexpected="$(git ls-files 'hw/bios/*' | grep -Ev '\.(c|h|md|json)$' || true)"
+          if [ -n "$unexpected" ]; then
+            echo "hw/bios must only contain source, headers, docs and the JSON table:"
+            echo "$unexpected"
+            exit 1
+          fi
+          echo "hw/bios contains only source, headers, docs and the JSON table"
+
+      - name: Summary - what this job just proved, and what it did not
+        if: always()
+        run: |
+          {
+            echo "### VT-x ROM analyser (milestone 1)"
+            echo ""
+            echo "- The analyser builds freestanding with -Wall -Wextra -Werror (gcc, no firmware headers)."
+            echo "- Synthetic AMIBIOS8 fixture: AMIBIOSC chain, LH5 SLAB, POST_CSEG writers, setup token, second-token cross-check, exclusion table and coverage all derive, and the answer follows a changed token (0x1557 -> 0x1157 -> 0x15A5) instead of a constant."
+            echo "- Synthetic Award fixture: the banner is decoded from the 0x5000 member, the 0x2E/0x2F coverage derives, the analysis refuses without an F-segment when the table members are absent, and the 25-byte ItemAward record is parsed from a synthetic F-segment."
+            echo "- Synthetic Award ROM route: _ITEM.BIN and _EN_CODE.BIN as ordinary LH5 members, two decoy records rejected, and the VT-x record derived from the image alone (cmosIndex 0x44, mask 0x0010, bit 4, outside the checksum coverage)."
+            echo "- Every refusal path runs: bad LH5 (Kraft sum), writer shape, disagreeing writers, missing cross-check, missing exclusion table, a bit outside the checksum, missing item string, unknown core, no item table, ambiguous item. A byte outside the 0x2E/0x2F coverage answers (no checksum to rewrite) instead of refusing."
+            echo "- The C LH5 decoder is byte-identical to tools/bios/lh5.py on every fixture part."
+            echo "- VtxReadRom(): compiles behind VTX_ROM_READ_ENABLE, is an empty unit without it, reads a mock 1 MiB image on rung 0 with zero register writes, reads it byte-identically through a mock ICH7 SPI port on rung 1, and names each failure (FCERR, timeout, no chipset, no image, small buffer)."
+            echo ""
+            echo "Not exercised here: the eleven real ASUS ROMs and the two Dell Award ROMs (not redistributable; the local"
+            echo "acceptance run decodes 231 parts byte-identically against the Python decoder), and the real flash hardware:"
+            echo "Bochs has no ICH7 SPI controller, so rung 1's first real execution is on the board. A green run here proves"
+            echo "the code, not the silicon."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # The bios_extract fork (hw/bios_extract).  The ROM it was written for is not
+  # redistributable, so the behaviour is pinned by the synthetic AMI95 images
+  # in hw/bios_extract/tests/fixtures: two valid LH5 parts around the measured
+  # 51,753,006-byte ExpSize, a part whose stream is not LH5, a chain link into
+  # padding and a link outside the image.  What this job proves is that the
+  # committed tree really is upstream + the three patches, that it builds on
+  # POSIX, and that the patched tool rejects the bad parts and still expands the
+  # good ones byte-for-byte.  It says nothing about the real ROM (one-off, see
+  # hw/bios_extract/README.md section 7).
+  # ---------------------------------------------------------------------------
+  bios-extract:
+    name: bios_extract - series applies, POSIX build, corrupt AMI95 part rejected
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      # Same discipline as the Bochs and DUET series: the patch bytes are
+      # pinned, the series count is fixed, and the series is applied to the
+      # exact upstream commit it was generated against.
+      - name: The series is pinned (SHA256SUMS) and lists three patches
+        run: |
+          set -euo pipefail
+          ( cd hw/bios_extract/patches && sha256sum -c SHA256SUMS )
+          mapfile -t patches < <(grep -v '^\s*#' hw/bios_extract/patches/series | grep -v '^\s*$' | tr -d '\r')
+          test "${#patches[@]}" -eq 3 || { echo "expected 3 patches, series lists ${#patches[@]}"; exit 1; }
+          echo "series: ${patches[*]}"
+
+      - name: Fork == coreboot/bios_extract 0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0 + the series
+        run: |
+          set -euo pipefail
+          BIOS_EXTRACT_SHA=0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0
+          repo_root="$PWD"
+          work="$(mktemp -d)"
+          git init -q "$work/upstream"
+          git -C "$work/upstream" remote add origin https://github.com/coreboot/bios_extract
+          git -C "$work/upstream" fetch -q --depth 1 origin "$BIOS_EXTRACT_SHA"
+          git -C "$work/upstream" checkout -q FETCH_HEAD
+          test "$(git -C "$work/upstream" rev-parse HEAD)" = "$BIOS_EXTRACT_SHA"
+
+          mapfile -t patches < <(grep -v '^\s*#' hw/bios_extract/patches/series | grep -v '^\s*$' | tr -d '\r')
+          for patch in "${patches[@]}"; do
+            echo "applying $patch"
+            git -C "$work/upstream" -c core.autocrlf=false apply -p1 "$repo_root/hw/bios_extract/patches/$patch"
+          done
+
+          # The committed tree is the fork.  Compare every upstream file byte
+          # for byte; the repo-only material (the series itself, the MSVC
+          # recipe, the tests, our README.md) is not part of the fork.
+          diff -r -x .git -x patches -x msvc -x tests -x README.md "$work/upstream" hw/bios_extract
+          echo "fork == coreboot/bios_extract $BIOS_EXTRACT_SHA + ${#patches[@]} patches"
+          echo "work=$work" >> "$GITHUB_ENV"
+
+      - name: POSIX build, then the corrupt-part self-test
+        run: |
+          set -euo pipefail
+          make -C "$work/upstream" bios_extract
+          python3 hw/bios_extract/tests/selftest.py --tool "$work/upstream/bios_extract"
+
+      - name: Summary - what this job just proved, and what it did not
+        if: always()
+        run: |
+          {
+            echo "### bios_extract (fork of coreboot/bios_extract)"
+            echo ""
+            echo "- The three patches are byte-pinned by SHA256SUMS and apply to upstream 0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0 in order."
+            echo "- The committed tree equals that upstream commit + the series (38 upstream files, 4 changed by the 3 patches)."
+            echo "- The patched tool builds with the upstream Makefile on Linux."
+            echo "- The synthetic AMI95 fixtures: the 51,753,006-byte ExpSize part and the non-LH5 part are rejected with their named diagnostics and no output file, while the valid LH5 parts decode byte-for-byte and the run exits non-zero."
+            echo "- A chain link into padding and a link outside the image are stopped with a named error."
+            echo ""
+            echo "Not exercised: the real ROM (not redistributable; one-off analysis), and the award/phoenix call sites (compile-checked only)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # The MSVC recipe is not the CI build (POSIX is), but it is the build the
+  # original measurement used, and an unmaintained Windows path is how a
+  # platform-specific shim rots.  Same fixture test as the Linux job.
+  # ---------------------------------------------------------------------------
+  bios-extract-msvc:
+    name: bios_extract - MSVC build and the same corrupt-part self-test
+    runs-on: windows-2022
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: cmd
+        run: python --version
+
+      - name: Build with MSVC
+        shell: cmd
+        run: call hw\bios_extract\msvc\build.bat
+
+      - name: The corrupt AMI95 part is rejected and the good parts decode
+        run: python hw/bios_extract/tests/selftest.py --tool hw/bios_extract/msvc/bios_extract.exe

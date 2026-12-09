@@ -1,0 +1,4890 @@
+/** @file
+  VT-x auto-enable, milestone 1: the ROM analyser.  See vtx_rom_analyse.h.
+
+  This file is the whole analysis: AMIBIOS8 container + part chain + LH5, the
+  MSR-0x3A writer/token derivation, the CMOS checksum derivation, and the
+  Award/Phoenix 6.00PG container + F-segment item parser.  It is freestanding:
+  no libc, no allocation, no recursion.
+
+  EVERYTHING BELOW IS A PATTERN, NOT A TABLE
+  ------------------------------------------
+  There is no per-version token, no per-version offset and no per-board
+  constant in this file.  What is matched is *code shape*:
+
+    * "AMIBIOSC" + a backwards part chain (docs/ASUS_AMI_MSR3A_VTX_TRACE.md
+      section 14.3);
+    * in the decoded SLAB: `mov ecx,0x3A` ... `and al,0xF9` ...
+      `mov ax,<imm16>` `lcall <setup reader>` ... `or al,1` `wrmsr`
+      (section 14.5 B/C).  Neither the token nor the setup-reader entry is
+      hard-coded: the token is the immediate in front of the call, and the
+      callee is whatever that call targets (it moves between builds: 0x8F08 in
+      1101, 0x8EE8 in 0604-1001, 0x9018 in 0503/0602, 0x9188 in 0304-0403);
+    * a second, wider token read through the SAME setup-reader entry and
+      consumed byte-wise (`cmp al,r8` then an equality branch) in its basic
+      block - the width cross-check of section 17.4;
+    * the RUN_CSEG decoder arithmetic `and bx,0FFFh` / `shr bx,3` /
+      `shr dx,0Ch` / `div bx` (section 17.4);
+    * the extended-bank reader `cmp al,0x80` / `jae` / `sub al,0x80` and the
+      `out 0x72` / `out 0x73` primitives (section 17.4 "Bank evidence");
+    * the checksum writer `pushal; mov cx,0x1E; mov si,0x10` whose bound comes
+      from `mov cx,cs:[Vw]`, plus the exclusion table at the located site
+      (docs/CMOS_TOGGLE_DESIGN.md sections 2.2-2.3);
+    * Award: the LZH member table (section 4), the `E000:EF40` 0x2E/0x2F loop
+      and its store sequence (docs/CMOS_TOGGLE_DESIGN.md section 3.1), and the
+      25-byte ItemAward records in an expanded F-segment
+      (docs/AWARD_PHOENIX_VTX_TRACE.md section 6.1).
+
+  The one thing this module may NOT do is read hw/bios/known-boards.json; that
+  file is a test-only cross-check, so a ROM not in it still gets a full answer
+  (labelled as derived, not confirmed) and a disagreement is a test failure.
+
+  Copyright (c) 2026, Eduardo Jose Tagle <ejtagle@hotmail.com>. All rights reserved.
+  SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include "vtx_rom_analyse.h"
+
+//
+// ---------------------------------------------------------------------------
+// 0. Small freestanding helpers
+// ---------------------------------------------------------------------------
+//
+
+STATIC
+VOID
+VtxZero (
+  OUT VOID   *Buffer,
+  IN  UINTN  Size
+  )
+{
+  UINT8  *Bytes;
+  UINTN  Index;
+
+  Bytes = (UINT8 *)Buffer;
+  for (Index = 0; Index < Size; Index++) {
+    Bytes[Index] = 0;
+  }
+}
+
+STATIC
+VOID
+VtxCopy (
+  OUT VOID        *Dst,
+  IN  CONST VOID  *Src,
+  IN  UINTN       Size
+  )
+{
+  UINT8        *D;
+  CONST UINT8  *S;
+  UINTN        Index;
+
+  D = (UINT8 *)Dst;
+  S = (CONST UINT8 *)Src;
+  for (Index = 0; Index < Size; Index++) {
+    D[Index] = S[Index];
+  }
+}
+
+STATIC
+BOOLEAN
+VtxEqual (
+  IN CONST UINT8  *A,
+  IN CONST UINT8  *B,
+  IN UINTN        Size
+  )
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < Size; Index++) {
+    if (A[Index] != B[Index]) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+STATIC
+UINT32
+VtxTextLen (
+  IN CONST CHAR8  *Text
+  )
+{
+  UINT32  Len;
+
+  Len = 0;
+  while (Text[Len] != 0) {
+    Len++;
+  }
+  return Len;
+}
+
+STATIC
+UINT16
+VtxLe16 (
+  IN CONST UINT8  *P
+  )
+{
+  return (UINT16)((UINT16)P[0] | ((UINT16)P[1] << 8));
+}
+
+STATIC
+UINT32
+VtxLe32 (
+  IN CONST UINT8  *P
+  )
+{
+  return (UINT32)P[0] |
+         ((UINT32)P[1] << 8) |
+         ((UINT32)P[2] << 16) |
+         ((UINT32)P[3] << 24);
+}
+
+//
+// First occurrence of Needle in Hay[From..To), or VTX_OFFSET_NONE.
+//
+STATIC
+UINT32
+VtxFind (
+  IN CONST UINT8  *Hay,
+  IN UINT32       HayLen,
+  IN CONST UINT8  *Needle,
+  IN UINT32       NeedleLen,
+  IN UINT32       From,
+  IN UINT32       To
+  )
+{
+  UINT32  Index;
+
+  if (To > HayLen) {
+    To = HayLen;
+  }
+  if ((NeedleLen == 0) || (From > To) || (NeedleLen > (To - From))) {
+    return VTX_OFFSET_NONE;
+  }
+  for (Index = From; (Index + NeedleLen) <= To; Index++) {
+    if ((Hay[Index] == Needle[0]) && VtxEqual (Hay + Index, Needle, NeedleLen)) {
+      return Index;
+    }
+  }
+  return VTX_OFFSET_NONE;
+}
+
+//
+// Last occurrence of Needle starting in Hay[From..To), or VTX_OFFSET_NONE.
+//
+STATIC
+UINT32
+VtxRFind (
+  IN CONST UINT8  *Hay,
+  IN UINT32       From,
+  IN UINT32       To,
+  IN CONST UINT8  *Needle,
+  IN UINT32       NeedleLen
+  )
+{
+  UINT32  Index;
+
+  if ((NeedleLen == 0) || (To < NeedleLen)) {
+    return VTX_OFFSET_NONE;
+  }
+  Index = To - NeedleLen;
+  for (;;) {
+    if (Index < From) {
+      return VTX_OFFSET_NONE;
+    }
+    if ((Hay[Index] == Needle[0]) && VtxEqual (Hay + Index, Needle, NeedleLen)) {
+      return Index;
+    }
+    if (Index == 0) {
+      return VTX_OFFSET_NONE;
+    }
+    Index--;
+  }
+}
+
+STATIC
+CONST UINT8 *
+VtxFindText (
+  IN CONST UINT8  *Hay,
+  IN UINT32       HayLen,
+  IN CONST CHAR8  *Needle
+  )
+{
+  UINT32  At;
+
+  At = VtxFind (Hay, HayLen, (CONST UINT8 *)Needle, VtxTextLen (Needle), 0, HayLen);
+  if (At == VTX_OFFSET_NONE) {
+    return NULL;
+  }
+  return Hay + At;
+}
+
+STATIC
+BOOLEAN
+VtxHasText (
+  IN CONST UINT8  *Hay,
+  IN UINT32       HayLen,
+  IN CONST CHAR8  *Needle
+  )
+{
+  return (BOOLEAN)(VtxFindText (Hay, HayLen, Needle) != NULL);
+}
+
+//
+// Copy a byte run into a fixed NUL-terminated field, truncating.
+//
+STATIC
+VOID
+VtxSetText (
+  OUT CHAR8        *Dst,
+  IN  UINTN        DstSize,
+  IN  CONST UINT8  *Src,
+  IN  UINTN        SrcLen
+  )
+{
+  UINTN  Index;
+
+  if (DstSize == 0) {
+    return;
+  }
+  for (Index = 0; ((Index + 1) < DstSize) && (Index < SrcLen) && (Src[Index] != 0); Index++) {
+    Dst[Index] = (CHAR8)Src[Index];
+  }
+  Dst[Index] = 0;
+}
+
+/**
+  Case-insensitive equality for the item-title grammar (ASCII only; no locale).
+**/
+STATIC
+BOOLEAN
+VtxEqualsNoCase (
+  IN CONST UINT8  *A,
+  IN CONST UINT8  *B,
+  IN UINT32       Len
+  )
+{
+  UINT32  Index;
+  UINT8   Ca;
+  UINT8   Cb;
+
+  for (Index = 0; Index < Len; Index++) {
+    Ca = A[Index];
+    Cb = B[Index];
+    if ((Ca >= 'A') && (Ca <= 'Z')) {
+      Ca = (UINT8)(Ca - 'A' + 'a');
+    }
+    if ((Cb >= 'A') && (Cb <= 'Z')) {
+      Cb = (UINT8)(Cb - 'A' + 'a');
+    }
+    if (Ca != Cb) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+/**
+  Does one complete string name the VT-x setup item?
+
+  The grammar, read from what the corpus actually carries, is:
+
+    [ "Intel(R) " | "Intel " ] ( "Virtualization Technology"
+                               | "Virtualization Tech"
+                               | "Vanderpool Technology"
+                               | "Vanderpool" )
+    optionally followed by trailing spaces and sentence punctuation (. , : ;)
+
+  ...compared case-insensitively.  The corpus spellings this accepts are
+  `Intel(R) Virtualization Tech` (ASUS/Biostar), `Intel(R) Virtualization tech.`
+  (ASRock), `Intel Virtualization Technology` (ECS) and `Vanderpool Technology`
+  (P5K).
+
+  Why this cannot match help text or another language:
+    * the whole NUL-terminated string must match: the help strings in the same
+      parts start "When enabled, a VMM..." and only contain the phrase in the
+      middle, so they fail;
+    * the body is English and exact after the optional vendor prefix; a
+      translated title (`Virtualisierungstechnik`, `Virtualisation`, ...) does
+      not contain these words and fails;
+    * a bare "Virtualization" is not a title: the Technology/Tech word is
+      required.
+  A match is therefore an item title, not a substring of a sentence.
+**/
+STATIC
+BOOLEAN
+VtxTitleIsVtx (
+  IN CONST UINT8  *Text,
+  IN UINT32       Len
+  )
+{
+  UINT32  Body;
+  UINT32  At;
+
+  //
+  // Trim trailing spaces and sentence punctuation.  ASRock writes
+  // "Intel(R) Virtualization tech." - the period belongs to the label, not to
+  // the item name.
+  //
+  while (Len != 0) {
+    UINT8  Last;
+
+    Last = Text[Len - 1];
+    if ((Last == ' ') || (Last == '\t') || (Last == '.') || (Last == ',') ||
+        (Last == ':') || (Last == ';'))
+    {
+      Len--;
+    } else {
+      break;
+    }
+  }
+  if (Len == 0) {
+    return FALSE;
+  }
+
+  At = 0;
+  if ((Len >= 9) && VtxEqualsNoCase (Text, (CONST UINT8 *)"Intel(R) ", 9)) {
+    At = 9;
+  } else if ((Len >= 6) && VtxEqualsNoCase (Text, (CONST UINT8 *)"Intel ", 6)) {
+    At = 6;
+  }
+  Body = Len - At;
+  if ((Body == 25) &&
+      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Virtualization Technology", 25))
+  {
+    return TRUE;
+  }
+  if ((Body == 19) &&
+      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Virtualization Tech", 19))
+  {
+    return TRUE;
+  }
+  if ((Body == 21) &&
+      VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Vanderpool Technology", 21))
+  {
+    return TRUE;
+  }
+  if ((Body == 10) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Vanderpool", 10)) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  Find the next complete, NUL-terminated string that is the VT-x item title.
+
+  The string boundary is the structure that does the filtering: a title starts
+  at offset 0 or after a NUL and ends at the next NUL, and the whole of it must
+  satisfy VtxTitleIsVtx.  A phrase inside a longer help string is therefore
+  never a candidate.
+**/
+STATIC
+BOOLEAN
+VtxFindTitleString (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  IN  UINT32       From,
+  OUT UINT32       *FoundAt
+  )
+{
+  UINT32  At;
+  UINT32  End;
+
+  At = From;
+  while (At < Size) {
+    if ((At != 0) && (Data[At - 1] != 0)) {
+      At++;
+      continue;
+    }
+    End = At;
+    while ((End < Size) && (Data[End] != 0)) {
+      End++;
+    }
+    if (End >= Size) {
+      return FALSE;                // an unterminated run cannot be a title
+    }
+    if ((End > At) && VtxTitleIsVtx (Data + At, End - At)) {
+      *FoundAt = At;
+      return TRUE;
+    }
+    At = End;
+    At++;                          // continue after this string's NUL
+  }
+  return FALSE;
+}
+
+STATIC
+UINT8
+VtxLowestBit (
+  IN UINT16  Mask
+  )
+{
+  UINT8  Bit;
+
+  if (Mask == 0) {
+    return 0;
+  }
+  for (Bit = 0; Bit < 16; Bit++) {
+    if ((Mask & (UINT16)(1u << Bit)) != 0) {
+      return Bit;
+    }
+  }
+  return 0;
+}
+
+//
+// Number of contiguous one bits starting at Bit (0 when the mask is not a
+// contiguous field, e.g. 0x0005).
+//
+STATIC
+UINT8
+VtxFieldWidth (
+  IN UINT16  Mask,
+  IN UINT8   Bit
+  )
+{
+  UINT8  Width;
+
+  Width = 0;
+  while ((Bit + Width) < 16) {
+    if ((Mask & (UINT16)(1u << (Bit + Width))) == 0) {
+      break;
+    }
+    Width++;
+  }
+  return Width;
+}
+
+STATIC
+BOOLEAN
+VtxIsPrint (
+  IN UINT8  C
+  )
+{
+  return (BOOLEAN)((C >= 0x20) && (C < 0x7F));
+}
+
+//
+// ---------------------------------------------------------------------------
+// 1. LH5 ("-lh5-", LZHUFF5) decoder
+//
+// A from-scratch C port of tools/bios/lh5.py, which is itself a from-scratch
+// Python port of LHA's decoder.  The two pitfalls that make a naive port
+// silently wrong are carried across deliberately:
+//
+//   * the bit buffer is a 16-bit LEFT-shifting register fed MSB-first from the
+//     next input byte (Lh5FillBuf), not a conventional LSB-first reader;
+//   * Lh5MakeTable's walk starts in the first-level table and continues into
+//     the Left[]/Right[] tree arrays - writing the leaf into Table[]
+//     unconditionally corrupts the first entry exactly as the Python note says.
+//
+// The Kraft sum test (total & 0xFFFF) != 0 is the only reliable "not LH5"
+// signal and is what rejects the known false part entry at 0xB9308 in the
+// 0802+ images.
+//
+// tools/bios/test_vtx_analyser.py decodes every part of every ROM with both
+// implementations and requires the bytes to be identical; that differential
+// test, not this comment, is why the port is trusted.
+// ---------------------------------------------------------------------------
+//
+
+typedef enum {
+  VTX_LH5_OK = 0,
+  VTX_LH5_ERR_KRAFT,          ///< table lengths are not a valid prefix code
+  VTX_LH5_ERR_BITLEN,         ///< a code length > 16
+  VTX_LH5_ERR_TABLE_INDEX,    ///< a table index outside the table
+  VTX_LH5_ERR_TREE,           ///< the Left[]/Right[] pool overflowed
+  VTX_LH5_ERR_SYMBOL,         ///< a c_len run overran the array
+  VTX_LH5_ERR_WINDOW,         ///< a match offset outside the 8 KiB window
+  VTX_LH5_ERR_NO_SPACE,       ///< the decoded size does not fit the caller buffer
+  VTX_LH5_ERR_STALLED         ///< a zero block-length cannot make progress
+} VTX_LH5_STATUS;
+
+//
+// Fill the 16-bit bit buffer with N more bits (N <= 16).  Reading past the end
+// of the stream yields zero bits, exactly as the Python decoder does: the
+// dictionary is zero-initialised, so a stream may legitimately reference
+// "negative" output positions.
+//
+STATIC
+VOID
+Lh5FillBuf (
+  IN OUT VTX_LH5_STATE  *S,
+  IN UINT32             N
+  )
+{
+  UINT32  Feed;
+
+  while (N > S->BitCount) {
+    N          -= S->BitCount;
+    Feed        = (UINT32)S->SubBitBuf >> (8 - S->BitCount);
+    S->BitBuf   = (UINT16)(((UINT32)S->BitBuf << S->BitCount) + Feed);
+    if (S->Pos < S->SrcLen) {
+      S->SubBitBuf = S->Src[S->Pos];
+      S->Pos++;
+    } else {
+      S->SubBitBuf = 0;
+    }
+    S->BitCount = 8;
+  }
+  S->BitCount -= (UINT8)N;
+  Feed         = (UINT32)S->SubBitBuf >> (8 - N);
+  S->BitBuf    = (UINT16)(((UINT32)S->BitBuf << N) + Feed);
+  S->SubBitBuf = (UINT8)(((UINT32)S->SubBitBuf << N) & 0xFFu);
+}
+
+STATIC
+UINT32
+Lh5GetBits (
+  IN OUT VTX_LH5_STATE  *S,
+  IN UINT32             N
+  )
+{
+  UINT32  Value;
+
+  Value = (UINT32)S->BitBuf >> (16 - N);
+  Lh5FillBuf (S, N);
+  return Value;
+}
+
+STATIC
+UINT32
+Lh5PeekBits (
+  IN CONST VTX_LH5_STATE  *S,
+  IN UINT32               N
+  )
+{
+  return (UINT32)S->BitBuf >> (16 - N);
+}
+
+STATIC
+VOID
+Lh5Fill (
+  OUT UINT16  *Table,
+  IN UINT32   Entries,
+  IN UINT16   Value
+  )
+{
+  UINT32  Index;
+
+  for (Index = 0; Index < Entries; Index++) {
+    Table[Index] = Value;
+  }
+}
+
+//
+// Build a decode table from a canonical code-length array.
+//
+STATIC
+VTX_LH5_STATUS
+Lh5MakeTable (
+  IN  UINT32        NChar,
+  IN  CONST UINT16  *BitLen,
+  IN  UINT32        TableBits,
+  OUT UINT16        *Table,
+  IN  UINT32        TableLen,
+  IN OUT UINT16     *Left,
+  IN OUT UINT16     *Right
+  )
+{
+  UINT32  Count[17];
+  UINT32  Weight[17];
+  UINT32  Start[17];
+  UINT32  Avail;
+  UINT32  Total;
+  UINT32  Index;
+  UINT32  Symbol;
+  UINT32  Len;
+  UINT32  M;
+  UINT32  Limit;
+  UINT32  Length;
+  UINT32  SlotKind;   // 0 = Table, 1 = Left, 2 = Right
+  UINT32  Slot;
+  UINT32  Step;
+
+  if ((TableBits == 0) || (TableBits > 15) || (NChar == 0)) {
+    return VTX_LH5_ERR_TABLE_INDEX;
+  }
+
+  for (Index = 0; Index < 17; Index++) {
+    Count[Index]  = 0;
+    Weight[Index] = (Index == 0) ? 0 : (1u << (16 - Index));
+  }
+  for (Index = 0; Index < NChar; Index++) {
+    if (BitLen[Index] > 16) {
+      return VTX_LH5_ERR_BITLEN;
+    }
+    Count[BitLen[Index]]++;
+  }
+
+  Total = 0;
+  for (Index = 1; Index <= 16; Index++) {
+    Start[Index] = Total;
+    Total       += Weight[Index] * Count[Index];
+  }
+  if ((Total & 0xFFFFu) != 0) {
+    return VTX_LH5_ERR_KRAFT;
+  }
+
+  M = 16 - TableBits;
+  for (Index = 1; Index <= TableBits; Index++) {
+    Start[Index]  >>= M;
+    Weight[Index] >>= M;
+  }
+
+  Limit = Start[TableBits + 1] >> M;
+  if (Limit != 0) {
+    for (Index = Limit; Index < TableLen; Index++) {
+      Table[Index] = 0;
+    }
+  }
+
+  Avail = NChar;
+  for (Symbol = 0; Symbol < NChar; Symbol++) {
+    Len = BitLen[Symbol];
+    if (Len == 0) {
+      continue;
+    }
+    Length = Start[Len] + Weight[Len];
+    if (Len <= TableBits) {
+      if (Length > TableLen) {
+        Length = TableLen;
+      }
+      if (Start[Len] > TableLen) {
+        return VTX_LH5_ERR_TABLE_INDEX;
+      }
+      for (Index = Start[Len]; Index < Length; Index++) {
+        Table[Index] = (UINT16)Symbol;
+      }
+    } else {
+      Index = Start[Len];
+      if ((Index >> M) >= TableLen) {
+        return VTX_LH5_ERR_TABLE_INDEX;
+      }
+      SlotKind = 0;
+      Slot     = Index >> M;
+      Index  <<= TableBits;
+      //
+      // Python's loop is `n = k - tablebits; while True: n -= 1; if n < 0
+      // break; ...` - exactly (k - tablebits) iterations.
+      //
+      for (Step = 0; Step < (Len - TableBits); Step++) {
+        if (SlotKind == 0) {
+          if (Slot >= TableLen) {
+            return VTX_LH5_ERR_TABLE_INDEX;
+          }
+          if (Table[Slot] == 0) {
+            if (Avail >= VTX_LH5_TREE) {
+              return VTX_LH5_ERR_TREE;
+            }
+            Left[Avail]  = 0;
+            Right[Avail] = 0;
+            Table[Slot]  = (UINT16)Avail;
+            Avail++;
+          }
+          Slot = Table[Slot];
+        } else if (SlotKind == 1) {
+          if (Left[Slot] == 0) {
+            if (Avail >= VTX_LH5_TREE) {
+              return VTX_LH5_ERR_TREE;
+            }
+            Left[Avail]  = 0;
+            Right[Avail] = 0;
+            Left[Slot]   = (UINT16)Avail;
+            Avail++;
+          }
+          Slot = Left[Slot];
+        } else {
+          if (Right[Slot] == 0) {
+            if (Avail >= VTX_LH5_TREE) {
+              return VTX_LH5_ERR_TREE;
+            }
+            Left[Avail]  = 0;
+            Right[Avail] = 0;
+            Right[Slot]  = (UINT16)Avail;
+            Avail++;
+          }
+          Slot = Right[Slot];
+        }
+        SlotKind = ((Index & 0x8000u) != 0) ? 2 : 1;
+        Index    = (Index << 1) & 0xFFFFu;
+      }
+      if (SlotKind == 0) {
+        if (Slot >= TableLen) {
+          return VTX_LH5_ERR_TABLE_INDEX;
+        }
+        Table[Slot] = (UINT16)Symbol;
+      } else if (SlotKind == 1) {
+        Left[Slot] = (UINT16)Symbol;
+      } else {
+        Right[Slot] = (UINT16)Symbol;
+      }
+    }
+    Start[Len] = Length;
+  }
+
+  return VTX_LH5_OK;
+}
+
+//
+// read_pt_len(nn, nbit, i_special)
+//
+STATIC
+VTX_LH5_STATUS
+Lh5ReadPtLen (
+  IN OUT VTX_LH5_STATE  *S,
+  IN UINT32             Nn,
+  IN UINT32             NBit,
+  IN INT32              ISpecial
+  )
+{
+  UINT32  N;
+  UINT32  I;
+  UINT32  C;
+  UINT32  Mask;
+  UINT32  Special;
+
+  Special = (UINT32)ISpecial;
+  N       = Lh5GetBits (S, NBit);
+  if (N == 0) {
+    C = Lh5GetBits (S, NBit);
+    Lh5Fill (S->PtLen, Nn, 0);
+    Lh5Fill (S->PtTable, VTX_LH5_PT_TABLE, (UINT16)C);
+    return VTX_LH5_OK;
+  }
+
+  I = 0;
+  while (I < ((N < VTX_LH5_PT_LEN) ? N : VTX_LH5_PT_LEN)) {
+    C = Lh5PeekBits (S, 3);
+    if (C != 7) {
+      Lh5FillBuf (S, 3);
+    } else {
+      Mask = 1u << (16 - 4);
+      while (((S->BitBuf & Mask) != 0) && (Mask != 0)) {
+        Mask >>= 1;
+        C++;
+      }
+      Lh5FillBuf (S, C - 3);
+    }
+    S->PtLen[I] = (UINT16)C;
+    I++;
+    if (I == Special) {
+      C = Lh5GetBits (S, 2);
+      while ((C > 0) && (I < VTX_LH5_PT_LEN)) {
+        S->PtLen[I] = 0;
+        I++;
+        C--;
+      }
+    }
+  }
+  while (I < Nn) {
+    S->PtLen[I] = 0;
+    I++;
+  }
+  return Lh5MakeTable (Nn, S->PtLen, 8, S->PtTable, VTX_LH5_PT_TABLE, S->Left, S->Right);
+}
+
+//
+// read_c_len()
+//
+STATIC
+VTX_LH5_STATUS
+Lh5ReadCLen (
+  IN OUT VTX_LH5_STATE  *S
+  )
+{
+  UINT32  N;
+  UINT32  I;
+  UINT32  C;
+  UINT32  Mask;
+
+  N = Lh5GetBits (S, 9);
+  if (N == 0) {
+    C = Lh5GetBits (S, 9);
+    Lh5Fill (S->CLen, VTX_LH5_C_LEN, 0);
+    Lh5Fill (S->CTable, VTX_LH5_C_TABLE, (UINT16)C);
+    return VTX_LH5_OK;
+  }
+
+  I = 0;
+  while (I < ((N < VTX_LH5_NC) ? N : VTX_LH5_NC)) {
+    C = S->PtTable[Lh5PeekBits (S, 8)];
+    if (C >= VTX_LH5_NT) {
+      Mask = 1u << (16 - 9);
+      for (;;) {
+        if (C >= VTX_LH5_TREE) {
+          return VTX_LH5_ERR_TABLE_INDEX;
+        }
+        if ((S->BitBuf & Mask) != 0) {
+          C = S->Right[C];
+        } else {
+          C = S->Left[C];
+        }
+        Mask >>= 1;
+        if (!((C >= VTX_LH5_NT) && ((Mask != 0) || (C != S->Left[C])))) {
+          break;
+        }
+      }
+    }
+    Lh5FillBuf (S, S->PtLen[C]);
+    if (C <= 2) {
+      if (C == 0) {
+        C = 1;
+      } else if (C == 1) {
+        C = Lh5GetBits (S, 4) + 3;
+      } else {
+        C = Lh5GetBits (S, 9) + 20;
+      }
+      while (C > 0) {
+        if (I >= VTX_LH5_C_LEN) {
+          return VTX_LH5_ERR_SYMBOL;
+        }
+        S->CLen[I] = 0;
+        I++;
+        C--;
+      }
+    } else {
+      if (I >= VTX_LH5_C_LEN) {
+        return VTX_LH5_ERR_SYMBOL;
+      }
+      S->CLen[I] = (UINT16)(C - 2);
+      I++;
+    }
+  }
+  while (I < VTX_LH5_NC) {
+    S->CLen[I] = 0;
+    I++;
+  }
+
+  return Lh5MakeTable (VTX_LH5_NC, S->CLen, 12, S->CTable, VTX_LH5_C_TABLE,
+                       S->Left, S->Right);
+}
+
+STATIC
+VTX_LH5_STATUS
+Lh5DecodeC (
+  IN OUT VTX_LH5_STATE  *S,
+  OUT UINT32            *Symbol
+  )
+{
+  UINT32  J;
+  UINT32  Mask;
+
+  J = S->CTable[Lh5PeekBits (S, 12)];
+  if (J < VTX_LH5_NC) {
+    Lh5FillBuf (S, S->CLen[J]);
+    *Symbol = J;
+    return VTX_LH5_OK;
+  }
+  Lh5FillBuf (S, 12);
+  Mask = 1u << 15;
+  for (;;) {
+    if (J >= VTX_LH5_TREE) {
+      return VTX_LH5_ERR_TABLE_INDEX;
+    }
+    if ((S->BitBuf & Mask) != 0) {
+      J = S->Right[J];
+    } else {
+      J = S->Left[J];
+    }
+    Mask >>= 1;
+    if (!((J >= VTX_LH5_NC) && ((Mask != 0) || (J != S->Left[J])))) {
+      break;
+    }
+  }
+  if (J >= VTX_LH5_C_LEN) {
+    return VTX_LH5_ERR_TABLE_INDEX;
+  }
+  Lh5FillBuf (S, S->CLen[J] - 12);
+  *Symbol = J;
+  return VTX_LH5_OK;
+}
+
+STATIC
+VTX_LH5_STATUS
+Lh5DecodeP (
+  IN OUT VTX_LH5_STATE  *S,
+  OUT UINT32            *Distance
+  )
+{
+  UINT32  J;
+  UINT32  Mask;
+
+  J = S->PtTable[Lh5PeekBits (S, 8)];
+  if (J < VTX_LH5_NP) {
+    Lh5FillBuf (S, S->PtLen[J]);
+  } else {
+    Lh5FillBuf (S, 8);
+    Mask = 1u << 15;
+    for (;;) {
+      if (J >= VTX_LH5_TREE) {
+        return VTX_LH5_ERR_TABLE_INDEX;
+      }
+      if ((S->BitBuf & Mask) != 0) {
+        J = S->Right[J];
+      } else {
+        J = S->Left[J];
+      }
+      Mask >>= 1;
+      if (!((J >= VTX_LH5_NP) && ((Mask != 0) || (J != S->Left[J])))) {
+        break;
+      }
+    }
+    if (J >= VTX_LH5_PT_LEN) {
+      return VTX_LH5_ERR_TABLE_INDEX;
+    }
+    Lh5FillBuf (S, S->PtLen[J] - 8);
+  }
+  if (J != 0) {
+    J = (1u << (J - 1)) + Lh5GetBits (S, J - 1);
+  }
+  *Distance = J;
+  return VTX_LH5_OK;
+}
+
+/**
+  Decode Src into Dst, producing exactly DstSize bytes.
+
+  @param[out] Consumed  Packed bytes the decoder read.  Evidence only: the
+                        measured parts leave a 7-byte trailer unread, so this
+                        is not required to equal SrcLen.
+**/
+STATIC
+VTX_LH5_STATUS
+Lh5Decode (
+  IN  CONST UINT8   *Src,
+  IN  UINT32        SrcLen,
+  OUT UINT8         *Dst,
+  IN  UINT32        DstSize,
+  IN  VTX_LH5_STATE *S,
+  OUT UINT32        *Consumed
+  )
+{
+  UINT32          Blocksize;
+  UINT32          Produced;
+  UINT32          Symbol;
+  UINT32          Length;
+  UINT32          Distance;
+  UINT32          Index;
+  VTX_LH5_STATUS  Status;
+
+  VtxZero (S, sizeof (*S));
+  S->Src    = Src;
+  S->SrcLen = SrcLen;
+
+  Lh5FillBuf (S, 16);
+  Blocksize = 0;
+  Produced  = 0;
+  while (Produced < DstSize) {
+    if (Blocksize == 0) {
+      Blocksize = Lh5GetBits (S, 16);
+      Status    = Lh5ReadPtLen (S, VTX_LH5_NT, 5, 3);
+      if (Status != VTX_LH5_OK) {
+        return Status;
+      }
+      Status = Lh5ReadCLen (S);
+      if (Status != VTX_LH5_OK) {
+        return Status;
+      }
+      Status = Lh5ReadPtLen (S, VTX_LH5_NP, 4, -1);
+      if (Status != VTX_LH5_OK) {
+        return Status;
+      }
+      if (Blocksize == 0) {
+        return VTX_LH5_ERR_STALLED;
+      }
+    }
+    Blocksize--;
+
+    Status = Lh5DecodeC (S, &Symbol);
+    if (Status != VTX_LH5_OK) {
+      return Status;
+    }
+    if (Symbol < 256) {
+      Dst[Produced] = (UINT8)Symbol;
+      Produced++;
+      continue;
+    }
+
+    Length = Symbol - 256 + VTX_LH5_THRESHOLD;
+    Status = Lh5DecodeP (S, &Distance);
+    if (Status != VTX_LH5_OK) {
+      return Status;
+    }
+    Distance++;
+    if (Distance > (Produced + VTX_LH5_DICSIZ)) {
+      return VTX_LH5_ERR_WINDOW;
+    }
+    for (Index = 0; (Index < Length) && (Produced < DstSize); Index++) {
+      if (Produced < Distance) {
+        Dst[Produced] = 0;
+      } else {
+        Dst[Produced] = Dst[Produced - Distance];
+      }
+      Produced++;
+    }
+  }
+
+  if (Consumed != NULL) {
+    *Consumed = S->Pos;
+  }
+  return VTX_LH5_OK;
+}
+
+//
+// ---------------------------------------------------------------------------
+// 2. AMIBIOS8: ABC header and part chain
+// ---------------------------------------------------------------------------
+//
+
+//
+// seg:off -> ROM offset.  AMI95 uses 16-byte paragraphs for images up to 1 MiB
+// and a 64 KiB bank above that; this mirrors tools/bios/ami_parts.py, which was
+// verified against the ten 1 MiB images and 1101.
+//
+// The combination is an ADD, not an OR: the low half is a bias inside the
+// paragraph (0x14 for the measured images), so (hi << 4) | lo would truncate
+// 0xAFFE:0x0014 to 0xAFFF4 only by luck and then mis-walk the next link as
+// 0x14 instead of 0x24.
+//
+// AMI95 part links are not file offsets: they are real-mode seg:off pointers
+// into the 1 MiB address space the flash is mapped in at reset.  A 1 MiB image
+// fills that space (base 0); a 512 KiB image is mapped at its top
+// (0x80000-0xFFFFF), so every link needs that load base subtracted.  The base
+// is derived from the image size and the convention (physical vs already
+// image-relative) from the ABC header's own first link; see AmiLoadBase.
+//
+STATIC
+UINT32
+AmiPartOffset (
+  IN UINT16  Lo,
+  IN UINT16  Hi,
+  IN UINT32  ImageSize,
+  IN UINT32  LoadBase
+  )
+{
+  UINT32  Raw;
+
+  if (ImageSize > 0x100000u) {
+    return ((UINT32)Hi << 16) + Lo;
+  }
+  Raw = ((UINT32)Hi << 4) + Lo;
+  if (Raw < LoadBase) {
+    return VTX_OFFSET_NONE;      // below the mapped window: not a part of this image
+  }
+  Raw -= LoadBase;
+  if (Raw >= ImageSize) {
+    return VTX_OFFSET_NONE;      // link leaves the image
+  }
+  return Raw;
+}
+
+/**
+  Where an AMIBIOS8 image is mapped in the 1 MiB real-mode address space.
+
+  The image occupies the top of that space, so the load base is
+  0x100000 - ImageSize: 0 for a 1 MiB image, 0x80000 for the 512 KiB G31/G41
+  builds, 0xF8000 for a 32 KiB fixture.  Deriving it from the image size is the
+  rule; the remaining question is whether this image's links are physical
+  addresses or already image-relative.  The ABC header's own first link answers
+  that without a vendor or a board constant:
+
+    * link inside the image          -> image-relative chain, base 0;
+    * link in the top-mapped window  -> physical chain, subtract the base.
+
+  Evidence for the top-mapped case (docs/VTX_ROM_CORPUS_VALIDATION.md section
+  4.3 shape 4): bio_g31m7.ROM (512 KiB) has its ABC header at 0x5FFEA and its
+  first link is 0xDF83C; the part header it names is at file offset 0x5F83C,
+  exactly 0xDF83C - 0x80000.  The four 512 KiB images all carry a valid part
+  header there, and the 1 MiB images cannot be affected because their links are
+  always < 0x100000 = ImageSize, so their base is 0.
+**/
+STATIC
+UINT32
+AmiLoadBase (
+  IN CONST UINT8  *Rom,
+  IN UINT32       AbcOffset,
+  IN UINT32       ImageSize
+  )
+{
+  UINT32  Base;
+  UINT32  First;
+
+  if (ImageSize > 0x100000u) {
+    return 0;
+  }
+  Base  = 0x100000u - ImageSize;
+  First = ((UINT32)VtxLe16 (Rom + AbcOffset + 0x14) << 4) +
+          VtxLe16 (Rom + AbcOffset + 0x12);
+  if (First < ImageSize) {
+    return 0;                    // the chain is already image-relative
+  }
+  if ((First >= Base) && ((First - Base) < ImageSize)) {
+    return Base;                 // a physical address in the top-mapped window
+  }
+  return 0;                      // no valid reading; the walk will refuse the link
+}
+
+STATIC
+BOOLEAN
+AmiFindAbc (
+  IN  CONST UINT8  *Rom,
+  IN  UINT32       RomSize,
+  OUT UINT32       *AbcOffset
+  )
+{
+  UINT32  At;
+  UINT32  Index;
+  UINT8   C;
+
+  At = 0;
+  for (;;) {
+    At = VtxFind (Rom, RomSize, (CONST UINT8 *)"AMIBIOSC", 8, At, RomSize);
+    if (At == VTX_OFFSET_NONE) {
+      return FALSE;
+    }
+    if ((At + 0x18) <= RomSize) {
+      //
+      // The four version bytes after the marker are printable ASCII ("0800"),
+      // or the string itself starts with "AMI".  This keeps an "AMIBIOSC"
+      // inside a compressed stream from being taken as the header.
+      //
+      for (Index = 0; Index < 4; Index++) {
+        C = Rom[At + 8 + Index];
+        if (!VtxIsPrint (C)) {
+          break;
+        }
+      }
+      if ((Index == 4) ||
+          ((Rom[At + 8] == 'A') && (Rom[At + 9] == 'M') && (Rom[At + 10] == 'I')))
+      {
+        *AbcOffset = At;
+        return TRUE;
+      }
+    }
+    At++;
+  }
+}
+
+BOOLEAN
+VtxAmiPartWalk (
+  IN  CONST UINT8   *Rom,
+  IN  UINT32        RomSize,
+  OUT VTX_AMI_PART  *Parts,
+  IN  UINT32        Capacity,
+  OUT UINT32        *PartCount
+  )
+{
+  UINT32   AbcOffset;
+  UINT32   LoadBase;
+  UINT32   Offset;
+  UINT32   Index;
+  UINT32   Seen[VTX_MAX_PARTS];
+  UINT16   PreLo;
+  UINT16   PreHi;
+  UINT16   CSize;
+  UINT8    PartId;
+  UINT8    IsComprs;
+  UINT32   RomPartSize;
+  UINT32   ExpSize;
+  UINT32   DataOffset;
+  UINT32   PayloadSize;
+
+  *PartCount = 0;
+  if ((Parts == NULL) || (Capacity == 0) || (Capacity > VTX_MAX_PARTS)) {
+    return FALSE;
+  }
+  if (!AmiFindAbc (Rom, RomSize, &AbcOffset)) {
+    return FALSE;
+  }
+  LoadBase = AmiLoadBase (Rom, AbcOffset, RomSize);
+  Offset = AmiPartOffset (VtxLe16 (Rom + AbcOffset + 0x12),
+                          VtxLe16 (Rom + AbcOffset + 0x14), RomSize, LoadBase);
+  for (Index = 0; Index < Capacity; Index++) {
+    UINT32  J;
+
+    if ((Offset == VTX_OFFSET_NONE) || (Offset + 0x14) > RomSize) {
+      return FALSE;
+    }
+    for (J = 0; J < Index; J++) {
+      if (Seen[J] == Offset) {
+        return FALSE;   // chain loop
+      }
+    }
+    Seen[Index] = Offset;
+
+    PreLo       = VtxLe16 (Rom + Offset + 0x00);
+    PreHi       = VtxLe16 (Rom + Offset + 0x02);
+    CSize       = VtxLe16 (Rom + Offset + 0x04);
+    PartId      = Rom[Offset + 0x06];
+    IsComprs    = Rom[Offset + 0x07];
+    RomPartSize = VtxLe32 (Rom + Offset + 0x0C);
+    ExpSize     = VtxLe32 (Rom + Offset + 0x10);
+
+    Parts[Index].PartId  = PartId;
+    Parts[Index].Offset  = Offset;
+    Parts[Index].ExpSize = ExpSize;
+    //
+    // The stored flag is inverted (0x80 = stored), and the two AMD CIM-X
+    // binaries are stored whatever the flag says.  Provenance:
+    // hw/bios_extract/src/ami.c and tools/bios/ami_parts.py.
+    //
+    Parts[Index].Stored = (BOOLEAN)(((IsComprs & 0x80) != 0) ||
+                                    (PartId == 0x40) || (PartId == 0x60));
+    if (Parts[Index].Stored) {
+      PayloadSize = CSize;
+      if ((PayloadSize == 0) || (PayloadSize == 0xFFFF)) {
+        if (Offset < 8) {
+          *PartCount = Index + 1;
+          return FALSE;
+        }
+        PayloadSize = VtxLe32 (Rom + Offset - 8);
+      }
+      DataOffset = Offset + 0x0C;
+    } else {
+      PayloadSize = RomPartSize;
+      DataOffset  = Offset + 0x14;
+    }
+    Parts[Index].DataOffset  = DataOffset;
+    Parts[Index].PayloadSize = 0;
+    *PartCount = Index + 1;
+    if ((DataOffset > RomSize) || (PayloadSize > (RomSize - DataOffset))) {
+      return FALSE;
+    }
+    Parts[Index].PayloadSize = PayloadSize;
+
+    if ((PreLo == 0xFFFF) || (PreHi == 0xFFFF)) {
+      return TRUE;
+    }
+    Offset = AmiPartOffset (PreLo, PreHi, RomSize, LoadBase);
+  }
+  return TRUE;
+}
+
+/**
+  Make one part's decoded bytes available.
+
+  A stored part is a view into the image (no copy).  A compressed part is
+  LH5-decoded into Work->DecodeBuffer.
+**/
+STATIC
+BOOLEAN
+AmiDecodePartEx (
+  IN  CONST UINT8        *Rom,
+  IN  UINT32             RomSize,
+  IN  CONST VTX_AMI_PART *Part,
+  IN  VTX_WORKSPACE      *Work,
+  OUT CONST UINT8        **Data,
+  OUT UINT32             *DataSize,
+  OUT UINT32             *Consumed,
+  OUT VTX_LH5_STATUS     *Status OPTIONAL
+  )
+{
+  VTX_LH5_STATUS  Local;
+
+  if (Consumed != NULL) {
+    *Consumed = 0;
+  }
+  Local = VTX_LH5_OK;
+  if (Part->Stored) {
+    if ((Part->DataOffset > RomSize) || (Part->PayloadSize > (RomSize - Part->DataOffset))) {
+      if (Status != NULL) {
+        *Status = VTX_LH5_ERR_STALLED;
+      }
+      return FALSE;
+    }
+    *Data     = Rom + Part->DataOffset;
+    *DataSize = Part->PayloadSize;
+    if (Status != NULL) {
+      *Status = VTX_LH5_OK;
+    }
+    return TRUE;
+  }
+  if (Part->ExpSize == 0) {
+    if (Status != NULL) {
+      *Status = VTX_LH5_ERR_STALLED;
+    }
+    return FALSE;
+  }
+  if (Part->ExpSize > Work->DecodeSize) {
+    if (Status != NULL) {
+      *Status = VTX_LH5_ERR_NO_SPACE;
+    }
+    return FALSE;
+  }
+  Local = Lh5Decode (Rom + Part->DataOffset, Part->PayloadSize,
+                     Work->DecodeBuffer, Part->ExpSize, &Work->Lh5, Consumed);
+  if (Status != NULL) {
+    *Status = Local;
+  }
+  if (Local != VTX_LH5_OK) {
+    return FALSE;
+  }
+  *Data     = Work->DecodeBuffer;
+  *DataSize = Part->ExpSize;
+  return TRUE;
+}
+
+BOOLEAN
+VtxAmiPartDecode (
+  IN  CONST UINT8        *Rom,
+  IN  UINT32             RomSize,
+  IN  CONST VTX_AMI_PART *Part,
+  IN  VTX_WORKSPACE      *Work,
+  OUT CONST UINT8        **Data,
+  OUT UINT32             *DataSize,
+  OUT UINT32             *Consumed
+  )
+{
+  return AmiDecodePartEx (Rom, RomSize, Part, Work, Data, DataSize, Consumed, NULL);
+}
+
+STATIC
+CONST CHAR8 *
+Lh5StatusName (
+  IN VTX_LH5_STATUS Status
+  )
+{
+  switch (Status) {
+    case VTX_LH5_OK:
+      return "ok";
+    case VTX_LH5_ERR_KRAFT:
+      return "LH5 Kraft sum is not 0x10000 (not an LH5 table)";
+    case VTX_LH5_ERR_BITLEN:
+      return "LH5 code length > 16";
+    case VTX_LH5_ERR_TABLE_INDEX:
+      return "LH5 table index out of range";
+    case VTX_LH5_ERR_TREE:
+      return "LH5 tree pool overflowed";
+    case VTX_LH5_ERR_SYMBOL:
+      return "LH5 literal run overran the table";
+    case VTX_LH5_ERR_WINDOW:
+      return "LH5 match offset outside the 8 KiB window";
+    case VTX_LH5_ERR_NO_SPACE:
+      return "the decoded size does not fit the workspace";
+    case VTX_LH5_ERR_STALLED:
+      return "the LH5 stream ended before ExpSize bytes";
+    default:
+      return "unknown LH5 failure";
+  }
+}
+
+//
+// ---------------------------------------------------------------------------
+// 3. Decoded SLAB container
+// ---------------------------------------------------------------------------
+//
+
+typedef struct {
+  UINT32   Start;      ///< decoded offset of the block's data
+  UINT32   End;
+  UINT32   Load;       ///< destination (flat load address)
+  UINT32   NameAt;     ///< decoded offset of the block name, or VTX_OFFSET_NONE
+  UINT32   NameLen;
+  BOOLEAN  HasData;
+} VTX_SLAB_SPAN;
+
+typedef struct {
+  UINT32        BlockCount;
+  UINT32        HeaderSize;
+  UINT32        SpanCount;
+  VTX_SLAB_SPAN Spans[VTX_MAX_BLOCKS];
+  CONST UINT8   *Data;
+  UINT32        Size;
+} VTX_SLAB;
+
+STATIC
+BOOLEAN
+SlabNameEquals (
+  IN CONST VTX_SLAB  *Slab,
+  IN UINT32          SpanIndex,
+  IN CONST CHAR8     *Name
+  )
+{
+  if (Slab->Spans[SpanIndex].NameAt == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  if ((UINT32)VtxTextLen (Name) != Slab->Spans[SpanIndex].NameLen) {
+    return FALSE;
+  }
+  return VtxEqual (Slab->Data + Slab->Spans[SpanIndex].NameAt,
+                   (CONST UINT8 *)Name, Slab->Spans[SpanIndex].NameLen);
+}
+
+/**
+  Parse the decoded SLAB header: entry count, header size, the block table and
+  the block-name pool, then turn the table into decoded-offset spans.
+
+  Provenance: docs/ASUS_AMI_MSR3A_VTX_TRACE.md section 14.4 (the SLAB parses as
+  entries=42, headersize=0x3D2, 42 named segments).
+**/
+STATIC
+BOOLEAN
+SlabParse (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       Size,
+  OUT VTX_SLAB     *Slab
+  )
+{
+  UINT32  Entries;
+  UINT32  HeaderSize;
+  UINT32  Index;
+  UINT32  Offset;
+  UINT32  Cursor;
+  UINT32  NameLimit;
+  UINT32  NameCount;
+
+  VtxZero (Slab, sizeof (*Slab));
+  if (Size < 8) {
+    return FALSE;
+  }
+  Entries    = VtxLe16 (Data);
+  HeaderSize = VtxLe16 (Data + 2);
+  if ((Entries == 0) || (Entries > VTX_MAX_BLOCKS) || (HeaderSize > Size) ||
+      ((4 + (8 * Entries)) > HeaderSize))
+  {
+    return FALSE;
+  }
+  Slab->Data       = Data;
+  Slab->Size       = Size;
+  Slab->BlockCount = Entries;
+  Slab->HeaderSize = HeaderSize;
+
+  //
+  // Name pool: NUL-terminated strings from 8*Entries+37 up to HeaderSize, one
+  // per table entry, in table order.
+  //
+  NameLimit = (8 * Entries) + 37;
+  if (NameLimit > HeaderSize) {
+    return FALSE;
+  }
+  Cursor    = NameLimit;
+  NameCount = 0;
+  while ((Cursor + 4) < HeaderSize) {
+    UINT32  End;
+
+    End = Cursor + 3;
+    while ((End < HeaderSize) && (Data[End] != 0)) {
+      End++;
+    }
+    if ((End >= HeaderSize) || (End == (Cursor + 3))) {
+      break;
+    }
+    NameCount++;
+    Cursor = End + 1;
+  }
+
+  Cursor    = NameLimit;
+  Offset    = HeaderSize;
+  for (Index = 0; Index < Entries; Index++) {
+    UINT32   BlockDest;
+    UINT32   BlockLen;
+    BOOLEAN  BlockHasData;
+    UINT32   NameAt;
+    UINT32   NameLen;
+
+    if (Slab->SpanCount >= VTX_MAX_BLOCKS) {
+      return FALSE;
+    }
+    BlockDest    = VtxLe32 (Data + 4 + (8 * Index));
+    BlockLen     = VtxLe32 (Data + 8 + (8 * Index));
+    BlockHasData = (BOOLEAN)((BlockLen & 0x80000000u) != 0);
+    BlockLen    &= 0x7FFFFFFFu;
+
+    NameAt  = VTX_OFFSET_NONE;
+    NameLen = 0;
+    if (Index < NameCount) {
+      UINT32  End;
+
+      End = Cursor + 3;
+      while ((End < HeaderSize) && (Data[End] != 0)) {
+        End++;
+      }
+      if ((End < HeaderSize) && (End > (Cursor + 3))) {
+        NameAt  = Cursor + 3;
+        NameLen = End - (Cursor + 3);
+      }
+      Cursor = End + 1;
+    }
+
+    Slab->Spans[Slab->SpanCount].Load    = BlockDest;
+    Slab->Spans[Slab->SpanCount].HasData = BlockHasData;
+    Slab->Spans[Slab->SpanCount].Start   = Offset;
+    Slab->Spans[Slab->SpanCount].End     = Offset;
+    Slab->Spans[Slab->SpanCount].NameAt  = NameAt;
+    Slab->Spans[Slab->SpanCount].NameLen = NameLen;
+    if (BlockHasData) {
+      if ((Offset > Size) || (BlockLen > (Size - Offset))) {
+        return FALSE;
+      }
+      Slab->Spans[Slab->SpanCount].End = Offset + BlockLen;
+      Offset += BlockLen;
+    }
+    Slab->SpanCount++;
+  }
+  return TRUE;
+}
+
+STATIC
+UINT32
+SlabFindBlock (
+  IN CONST VTX_SLAB  *Slab,
+  IN CONST CHAR8     *Name
+  )
+{
+  UINT32  Index;
+
+  for (Index = 0; Index < Slab->SpanCount; Index++) {
+    if (Slab->Spans[Index].HasData && SlabNameEquals (Slab, Index, Name)) {
+      return Index;
+    }
+  }
+  return VTX_OFFSET_NONE;
+}
+
+//
+// ---------------------------------------------------------------------------
+// 4. Evidence and refusal
+// ---------------------------------------------------------------------------
+//
+
+STATIC
+VOID
+AddEvidence (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN CONST CHAR8           *Fact,
+  IN UINT32                RomOffset,
+  IN UINT32                PartRomOffset,
+  IN UINT32                DecodedOffset,
+  IN UINT32                Value,
+  IN UINT32                Aux
+  )
+{
+  VTX_EVIDENCE  *Item;
+
+  if (Result->EvidenceCount >= VTX_MAX_EVIDENCE) {
+    return;
+  }
+  Item                = &Result->Evidence[Result->EvidenceCount];
+  Item->Fact          = Fact;
+  Item->RomOffset     = RomOffset;
+  Item->PartRomOffset = PartRomOffset;
+  Item->DecodedOffset = DecodedOffset;
+  Item->Value         = Value;
+  Item->Aux           = Aux;
+  Result->EvidenceCount++;
+}
+
+STATIC
+VOID
+Refuse (
+  IN OUT VTX_ROM_ANALYSIS  *Result,
+  IN VTX_REFUSAL           Refusal,
+  IN CONST CHAR8           *Detail OPTIONAL
+  )
+{
+  UINT32  Index;
+
+  Result->Refused = TRUE;
+  Result->Refusal = Refusal;
+  Result->Reason  = VtxRefusalName (Refusal);
+  Result->Target  = VTX_TARGET_NONE;
+  if (Detail != NULL) {
+    for (Index = 0; ((Index + 1) < sizeof (Result->ReasonDetail)) && (Detail[Index] != 0); Index++) {
+      Result->ReasonDetail[Index] = Detail[Index];
+    }
+    Result->ReasonDetail[Index] = 0;
+  }
+}
+
+/**
+  Compose "A: B" into Dst, truncating.  Used only to build a refusal detail.
+**/
+STATIC
+VOID
+VtxDetail (
+  OUT CHAR8        *Dst,
+  IN  UINTN        DstSize,
+  IN  CONST CHAR8  *A,
+  IN  CONST CHAR8  *B
+  )
+{
+  UINTN  Out;
+
+  Out = 0;
+  if (DstSize == 0) {
+    return;
+  }
+  while ((A != NULL) && (*A != 0) && ((Out + 1) < DstSize)) {
+    Dst[Out] = *A;
+    Out++;
+    A++;
+  }
+  if (((Out + 1) < DstSize) && (B != NULL)) {
+    Dst[Out] = ':';
+    Out++;
+    Dst[Out] = ' ';
+    Out++;
+    while ((*B != 0) && ((Out + 1) < DstSize)) {
+      Dst[Out] = *B;
+      Out++;
+      B++;
+    }
+  }
+  Dst[Out] = 0;
+}
+
+//
+// ---------------------------------------------------------------------------
+// 5. AMI: the MSR-0x3A writer and its setup token
+// ---------------------------------------------------------------------------
+//
+
+//
+// End of the routine that starts at Site: the first ret/retf/iret, plus one.
+// The Python reference stops disassembling at the same mnemonics, so both
+// implementations look at the same byte range.
+//
+STATIC
+UINT32
+WindowEnd (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       Site,
+  IN UINT32       Limit
+  )
+{
+  UINT32  Index;
+  UINT32  End;
+
+  End = Site + Limit;
+  if (End > CodeSize) {
+    End = CodeSize;
+  }
+  for (Index = Site; Index < End; Index++) {
+    if ((Code[Index] == 0xCB) ||   // retf
+        (Code[Index] == 0xC3) ||   // ret
+        (Code[Index] == 0xCF))     // iret
+    {
+      return Index + 1;
+    }
+  }
+  return End;
+}
+
+//
+// Decode the setup token: byte = (T & 0xFFF) >> 3, bit = (T & 0xFFF) & 7,
+// width = T >> 12 (0 means 16), mask = ((1 << width) - 1) << bit.  A logical
+// byte >= 0x80 is the extended bank, index byte-0x80.
+//
+// This arithmetic is not assumed: it is read out of the image's own RUN_CSEG
+// decoder (AmiCheckDecoder) before it is applied.
+//
+STATIC
+VOID
+TokenToCmos (
+  IN  UINT16          Token,
+  OUT VTX_CMOS_BANK   *Bank,
+  OUT UINT8           *Index,
+  OUT UINT8           *Bit,
+  OUT UINT8           *Width,
+  OUT UINT16          *Mask
+  )
+{
+  UINT32  Low;
+  UINT32  Byte;
+  UINT32  WidthBits;
+  UINT32  MaskValue;
+
+  Low       = Token & 0x0FFFu;
+  Byte      = Low >> 3;
+  *Bit      = (UINT8)(Low & 7u);
+  WidthBits = (UINT32)(Token >> 12);
+  if (WidthBits == 0) {
+    WidthBits = 16;
+  }
+  *Width    = (UINT8)WidthBits;
+  MaskValue = ((1u << WidthBits) - 1u) << (*Bit);
+  *Mask     = (UINT16)(MaskValue & 0xFFFFu);
+  if (Byte >= 0x80) {
+    *Bank  = VTX_BANK_EXTENDED;
+    *Index = (UINT8)(Byte - 0x80);
+  } else {
+    *Bank  = VTX_BANK_STANDARD;
+    *Index = (UINT8)Byte;
+  }
+}
+
+typedef struct {
+  UINT32   Site;          ///< decoded-SLAB offset of `mov ecx,0x3A`
+  UINT32   Wrmsr;         ///< decoded-SLAB offset of the last wrmsr
+  UINT32   TokenSite;     ///< decoded-SLAB offset of `mov ax,<token>`
+  UINT16   Token;
+  UINT32   ReaderAddress; ///< lcall target as (segment << 16) | offset
+  BOOLEAN  AndF9;
+  BOOLEAN  LockImmediate;
+} VTX_AMI_WRITER;
+
+/**
+  Locate every `mov ecx,0x3A` site and classify it.
+
+  A writer is exactly the shape of docs/ASUS_AMI_MSR3A_VTX_TRACE.md section
+  14.5 B/C: `mov ecx,0x3A`; `rdmsr`; a LOCK test with an early-out;
+  `and al,0xF9`; `mov ax,<token>`; `lcall <setup reader>`; then `or al,1`
+  immediately before `wrmsr`.  A site that reads the MSR but never writes it is
+  a read site and is recorded, not used.
+**/
+STATIC
+VOID
+AmiFindWriters (
+  IN  CONST VTX_SLAB       *Slab,
+  IN  OUT VTX_ROM_ANALYSIS *Result,
+  OUT VTX_AMI_WRITER       *Writers,
+  IN  UINT32               WriterCapacity,
+  OUT UINT32               *WriterCount,
+  OUT BOOLEAN              *ShapeFailure
+  )
+{
+  CONST UINT8  *Code;
+  UINT32       CodeSize;
+  UINT32       Site;
+  UINT32       End;
+  UINT32       Scan;
+  UINT32       LastWrmsr;
+  UINT32       TokenSite;
+  UINT16       Token;
+  UINT32       Reader;
+  BOOLEAN      AnyWrmsr;
+  BOOLEAN      AndF9;
+  UINT32       ReadSites;
+
+  Code          = Slab->Data;
+  CodeSize      = Slab->Size;
+  *WriterCount  = 0;
+  *ShapeFailure = FALSE;
+  ReadSites     = 0;
+
+  Site = 0;
+  for (;;) {
+    Site = VtxFind (Code, CodeSize, (CONST UINT8 *)"\x66\xB9\x3A\x00\x00\x00", 6,
+                    Site, CodeSize);
+    if (Site == VTX_OFFSET_NONE) {
+      break;
+    }
+    End = WindowEnd (Code, CodeSize, Site, 200);
+
+    //
+    // The last wrmsr in the routine is the one that programs MSR 0x3A; the
+    // earlier instructions are the rdmsr and the masking.
+    //
+    AnyWrmsr  = FALSE;
+    LastWrmsr = VTX_OFFSET_NONE;
+    for (Scan = Site; (Scan + 1) < End; Scan++) {
+      if ((Code[Scan] == 0x0F) && (Code[Scan + 1] == 0x30)) {
+        AnyWrmsr  = TRUE;
+        LastWrmsr = Scan;
+      }
+    }
+
+    if (!AnyWrmsr) {
+      ReadSites++;
+      AddEvidence (Result, "ami.msr3a.read_only", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, Site, 0, 0);
+      Site++;
+      continue;
+    }
+
+    //
+    // The setup token: mov ax,<imm16> ; lcall far <seg>:<off>.  Scanning for
+    // "9A" and looking back three bytes for "B8" is exactly the shape the ROM
+    // uses; neither the token nor the callee is hard-coded.
+    //
+    TokenSite = VTX_OFFSET_NONE;
+    Token     = 0;
+    Reader    = 0;
+    for (Scan = Site; (Scan + 5) < End; Scan++) {
+      if (Code[Scan] != 0x9A) {
+        continue;
+      }
+      if ((Scan < 3) || (Code[Scan - 3] != 0xB8)) {
+        continue;
+      }
+      if ((Code[Scan + 3] != 0x00) || (Code[Scan + 4] != 0xF0)) {
+        //
+        // Only a call into the F000 segment can be the setup reader; this is a
+        // cheap pre-filter, not an address assumption (the offset is derived).
+        //
+        continue;
+      }
+      TokenSite = Scan - 3;
+      Token     = VtxLe16 (Code + Scan - 2);
+      Reader    = ((UINT32)VtxLe16 (Code + Scan + 3) << 16) | VtxLe16 (Code + Scan + 1);
+      break;
+    }
+
+    AndF9 = (BOOLEAN)(VtxFind (Code, CodeSize, (CONST UINT8 *)"\x24\xF9", 2, Site, End) !=
+                      VTX_OFFSET_NONE);
+
+    if ((TokenSite == VTX_OFFSET_NONE) || !AndF9 || (LastWrmsr < 2) ||
+        (Code[LastWrmsr - 2] != 0x0C) || (Code[LastWrmsr - 1] != 0x01))
+    {
+      //
+      // Something writes the MSR but does not have the analysed shape.  That is
+      // a different ROM generation; refuse rather than guess.
+      //
+      *ShapeFailure = TRUE;
+      AddEvidence (Result, "ami.msr3a.shape_mismatch", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, Site,
+                   (UINT32)((TokenSite == VTX_OFFSET_NONE) ? 0u : 1u) |
+                   ((UINT32)AndF9 << 1), LastWrmsr);
+      Site++;
+      continue;
+    }
+
+    if (*WriterCount >= WriterCapacity) {
+      *ShapeFailure = TRUE;
+      break;
+    }
+    Writers[*WriterCount].Site          = Site;
+    Writers[*WriterCount].Wrmsr         = LastWrmsr;
+    Writers[*WriterCount].TokenSite     = TokenSite;
+    Writers[*WriterCount].Token         = Token;
+    Writers[*WriterCount].ReaderAddress = Reader;
+    Writers[*WriterCount].AndF9         = AndF9;
+    Writers[*WriterCount].LockImmediate = TRUE;
+
+    AddEvidence (Result, "ami.msr3a.writer", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, Site, Token, Reader);
+    AddEvidence (Result, "ami.msr3a.writer.token", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, TokenSite, Token, Reader);
+    (*WriterCount)++;
+    Site++;
+  }
+
+  if ((*WriterCount == 0) && (ReadSites != 0)) {
+    AddEvidence (Result, "ami.msr3a.read_sites_only", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, ReadSites, 0, 0);
+  }
+}
+
+//
+// ---------------------------------------------------------------------------
+// Instruction-boundary helpers for the AMI cross-check.
+// ---------------------------------------------------------------------------
+//
+// This is a length decoder, not an emulator.  The cross-check needs instruction
+// boundaries for two structural reasons:
+//
+//   * the compare may sit at +18 because a ten-byte DS load precedes it, so a
+//     fixed byte window is the wrong bound.  The right bound is the end of the
+//     enclosing basic block: the first branch or return after the `lcall`;
+//   * a raw byte search for `38 C0` finds the immediate of `and al,0x38`
+//     immediately followed by the opcode C0 (`shr al,3`), and calls that
+//     `cmp al,al`.  It is not an instruction, and comparing AL with AL is not
+//     byte-wise corroboration of anything.
+//
+// Only the legacy 16/32-bit forms that occur in AMI setup code are decoded.  An
+// unknown opcode returns 0; the caller then refuses rather than guessing.
+//
+STATIC
+BOOLEAN
+VtxInsnPrefix (
+  IN UINT8  Byte
+  )
+{
+  return (BOOLEAN)((Byte == 0x26) || (Byte == 0x2E) || (Byte == 0x36) ||
+                   (Byte == 0x3E) || (Byte == 0x64) || (Byte == 0x65) ||
+                   (Byte == 0x66) || (Byte == 0x67) ||
+                   (Byte == 0xF0) || (Byte == 0xF2) || (Byte == 0xF3));
+}
+
+//
+// Offset of the first opcode byte at or after At (prefixes skipped), or
+// VTX_OFFSET_NONE if the prefix run is implausible or runs off the code.
+//
+STATIC
+UINT32
+VtxOpcodeAt (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32  Cursor;
+  UINT32  Count;
+
+  Cursor = At;
+  for (Count = 0; Count < 8; Count++) {
+    if (Cursor >= CodeSize) {
+      return VTX_OFFSET_NONE;
+    }
+    if (!VtxInsnPrefix (Code[Cursor])) {
+      return Cursor;
+    }
+    Cursor++;
+  }
+  return VTX_OFFSET_NONE;
+}
+
+/**
+  Length in bytes of the ModR/M operand at At, or 0 if it runs off the code.
+
+  Address32 is the 0x67 state: 16-bit addressing is the 8086 form the AMI setup
+  code uses, and the 32-bit form is decoded only so a stray prefix cannot make
+  the walker desynchronise.
+**/
+STATIC
+UINT32
+VtxModRmLength (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At,
+  IN BOOLEAN      Address32
+  )
+{
+  UINT8   ModRm;
+  UINT8   Mod;
+  UINT8   Rm;
+  UINT32  Length;
+
+  if (At >= CodeSize) {
+    return 0;
+  }
+  ModRm  = Code[At];
+  Mod    = (UINT8)(ModRm >> 6);
+  Rm     = (UINT8)(ModRm & 7);
+  Length = 1;
+  if (Mod == 3) {
+    return Length;
+  }
+  if (!Address32) {
+    if (Mod == 0) {
+      if (Rm == 6) {
+        Length += 2;
+      }
+    } else if (Mod == 1) {
+      Length += 1;
+    } else {
+      Length += 2;
+    }
+    return Length;
+  }
+  if ((Mod == 0) && (Rm == 5)) {
+    Length += 4;
+  } else if (Rm == 4) {
+    UINT8  Sib;
+
+    if ((At + 1) >= CodeSize) {
+      return 0;
+    }
+    Sib = Code[At + 1];
+    Length += 1;
+    if ((Mod == 0) && ((Sib & 7) == 5)) {
+      Length += 4;
+    } else if (Mod == 1) {
+      Length += 1;
+    } else if (Mod == 2) {
+      Length += 4;
+    }
+  } else if (Mod == 1) {
+    Length += 1;
+  } else if (Mod == 2) {
+    Length += 4;
+  }
+  return Length;
+}
+
+/**
+  Length in bytes of the instruction at At, or 0 if it cannot be decoded.
+
+  The operand and address sizes follow the 0x66/0x67 prefixes.  The immediate
+  sizes therefore follow the CPU's mode, not a per-ROM constant.
+**/
+STATIC
+UINT32
+VtxInsnLength (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32   Cursor;
+  UINT32   Prefix;
+  UINT8    Opcode;
+  BOOLEAN  Operand32;
+  BOOLEAN  Address32;
+  BOOLEAN  HasModRm;
+  UINT32   Immediate;
+  UINT32   ModRmLength;
+
+  if (At >= CodeSize) {
+    return 0;
+  }
+  Cursor    = At;
+  Operand32 = FALSE;
+  Address32 = FALSE;
+  for (Prefix = 0; Prefix < 8; Prefix++) {
+    if (Cursor >= CodeSize) {
+      return 0;
+    }
+    Opcode = Code[Cursor];
+    if (!VtxInsnPrefix (Opcode)) {
+      break;
+    }
+    if (Opcode == 0x66) {
+      Operand32 = TRUE;
+    } else if (Opcode == 0x67) {
+      Address32 = TRUE;
+    }
+    Cursor++;
+  }
+  if (Prefix == 8) {
+    return 0;
+  }
+  if (Cursor >= CodeSize) {
+    return 0;
+  }
+  Opcode = Code[Cursor++];
+  HasModRm  = FALSE;
+  Immediate = 0;
+
+  if (Opcode == 0x0F) {
+    if (Cursor >= CodeSize) {
+      return 0;
+    }
+    Opcode = Code[Cursor++];
+    if ((Opcode >= 0x80) && (Opcode <= 0x8F)) {
+      Immediate = Operand32 ? 4u : 2u;
+    } else {
+      switch (Opcode) {
+        case 0x05: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0B:
+        case 0x0E: case 0x30: case 0x31: case 0x32: case 0x33:
+        case 0x34: case 0x35: case 0x77: case 0xA0: case 0xA1: case 0xA2:
+        case 0xA8: case 0xA9: case 0xAA:
+          break;
+        case 0x1F: case 0xA3: case 0xAB: case 0xAF: case 0xB0: case 0xB1:
+        case 0xB3: case 0xB6: case 0xB7: case 0xBB: case 0xBE: case 0xBF:
+        case 0xC7:
+          HasModRm = TRUE;
+          break;
+        case 0xBA:
+          HasModRm  = TRUE;
+          Immediate = 1;
+          break;
+        default:
+          return 0;
+      }
+    }
+  } else if (Opcode < 0x40) {
+    switch (Opcode) {
+      case 0x00: case 0x01: case 0x02: case 0x03:
+      case 0x08: case 0x09: case 0x0A: case 0x0B:
+      case 0x10: case 0x11: case 0x12: case 0x13:
+      case 0x18: case 0x19: case 0x1A: case 0x1B:
+      case 0x20: case 0x21: case 0x22: case 0x23:
+      case 0x28: case 0x29: case 0x2A: case 0x2B:
+      case 0x30: case 0x31: case 0x32: case 0x33:
+      case 0x38: case 0x39: case 0x3A: case 0x3B:
+        HasModRm = TRUE;
+        break;
+      case 0x04: case 0x0C: case 0x14: case 0x1C:
+      case 0x24: case 0x2C: case 0x34: case 0x3C:
+        Immediate = 1;
+        break;
+      case 0x05: case 0x0D: case 0x15: case 0x1D:
+      case 0x25: case 0x2D: case 0x35: case 0x3D:
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0x06: case 0x07: case 0x0E: case 0x16: case 0x17:
+      case 0x1E: case 0x1F: case 0x27: case 0x2F: case 0x37: case 0x3F:
+        break;
+      default:
+        return 0;
+    }
+  } else if (Opcode < 0x50) {
+    // inc/dec reg16/32
+  } else if (Opcode < 0x60) {
+    // push/pop reg16/32
+  } else if (Opcode < 0x70) {
+    switch (Opcode) {
+      case 0x60: case 0x61: case 0x6C: case 0x6D: case 0x6E: case 0x6F:
+        break;
+      case 0x62: case 0x63:
+        HasModRm = TRUE;
+        break;
+      case 0x68:
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0x69:
+        HasModRm  = TRUE;
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0x6A:
+        Immediate = 1;
+        break;
+      case 0x6B:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      default:
+        return 0;
+    }
+  } else if (Opcode < 0x80) {
+    Immediate = 1;                           // jcc rel8
+  } else if (Opcode < 0x90) {
+    switch (Opcode) {
+      case 0x80: case 0x82:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      case 0x81:
+        HasModRm  = TRUE;
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0x83:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      default:                               // 84-8F are ModR/M forms
+        HasModRm = TRUE;
+        break;
+    }
+  } else if (Opcode < 0xA0) {
+    switch (Opcode) {
+      case 0x9A:
+        Immediate = Operand32 ? 6u : 4u;
+        break;
+      case 0x98: case 0x99: case 0x9B: case 0x9C: case 0x9D:
+      case 0x9E: case 0x9F:
+        break;
+      default:
+        break;                               // nop/xchg/pushf/popf/sahf/lahf
+    }
+  } else if (Opcode < 0xB0) {
+    switch (Opcode) {
+      case 0xA0: case 0xA1: case 0xA2: case 0xA3:
+        Immediate = Address32 ? 4u : 2u;
+        break;
+      case 0xA8:
+        Immediate = 1;
+        break;
+      case 0xA9:
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      default:
+        break;                               // string ops
+    }
+  } else if (Opcode < 0xC0) {
+    if (Opcode < 0xB8) {
+      Immediate = 1;
+    } else {
+      Immediate = Operand32 ? 4u : 2u;
+    }
+  } else if (Opcode < 0xD0) {
+    switch (Opcode) {
+      case 0xC0: case 0xC1:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      case 0xC2:
+        Immediate = 2;
+        break;
+      case 0xC3:
+        break;
+      case 0xC4: case 0xC5:
+        HasModRm = TRUE;
+        break;
+      case 0xC6:
+        HasModRm  = TRUE;
+        Immediate = 1;
+        break;
+      case 0xC7:
+        HasModRm  = TRUE;
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0xC8:
+        Immediate = 3;                       // enter imm16, imm8
+        break;
+      case 0xC9: case 0xCB: case 0xCC: case 0xCE: case 0xCF:
+        break;
+      case 0xCA:
+        Immediate = 2;
+        break;
+      case 0xCD:
+        Immediate = 1;
+        break;
+      default:
+        return 0;
+    }
+  } else if (Opcode < 0xE0) {
+    switch (Opcode) {
+      case 0xD0: case 0xD1: case 0xD2: case 0xD3:
+        HasModRm = TRUE;
+        break;
+      case 0xD4: case 0xD5:
+        Immediate = 1;
+        break;
+      case 0xD6: case 0xD7:
+        break;
+      default:                               // D8-DF x87
+        HasModRm = TRUE;
+        break;
+    }
+  } else if (Opcode < 0xF0) {
+    switch (Opcode) {
+      case 0xE0: case 0xE1: case 0xE2: case 0xE3:
+        Immediate = 1;
+        break;
+      case 0xE4: case 0xE5: case 0xE6: case 0xE7:
+        Immediate = 1;
+        break;
+      case 0xE8: case 0xE9:
+        Immediate = Operand32 ? 4u : 2u;
+        break;
+      case 0xEA:
+        Immediate = Operand32 ? 6u : 4u;
+        break;
+      case 0xEB:
+        Immediate = 1;
+        break;
+      case 0xEC: case 0xED: case 0xEE: case 0xEF:
+        break;
+      default:
+        return 0;
+    }
+  } else {
+    switch (Opcode) {
+      case 0xF1: case 0xF4: case 0xF5:
+      case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD:
+        break;
+      case 0xF6:
+      case 0xF7:
+        HasModRm = TRUE;
+        if ((Cursor < CodeSize) && (((Code[Cursor] >> 3) & 7) < 2)) {
+          Immediate = (Opcode == 0xF6) ? 1u : (Operand32 ? 4u : 2u);
+        }
+        break;
+      case 0xFE: case 0xFF:
+        HasModRm = TRUE;
+        break;
+      default:
+        return 0;
+    }
+  }
+
+  if (HasModRm) {
+    ModRmLength = VtxModRmLength (Code, CodeSize, Cursor, Address32);
+    if (ModRmLength == 0) {
+      return 0;
+    }
+    Cursor += ModRmLength;
+  }
+  if ((Cursor + Immediate) > CodeSize) {
+    return 0;
+  }
+  return (Cursor + Immediate) - At;
+}
+
+//
+// True if the instruction at At is a conditional branch that tests equality:
+// short JZ/JNZ (74/75) or near JZ/JNZ (0F 84/85).  A magnitude branch (JBE and
+// friends) is deliberately not equality: P5K's 3700 site is
+// `cmp al,bl; jbe; xchg bl,al`, a min/clamp helper, not the setup reader's
+// cross-check.
+//
+STATIC
+BOOLEAN
+VtxInsnIsEqualityBranch (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32  OpcodeAt;
+
+  OpcodeAt = VtxOpcodeAt (Code, CodeSize, At);
+  if (OpcodeAt == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  if ((Code[OpcodeAt] == 0x74) || (Code[OpcodeAt] == 0x75)) {
+    return TRUE;
+  }
+  if (((OpcodeAt + 1) < CodeSize) && (Code[OpcodeAt] == 0x0F) &&
+      ((Code[OpcodeAt + 1] == 0x84) || (Code[OpcodeAt + 1] == 0x85)))
+  {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+//
+// True if the instruction at At ends a basic block: branch, return, interrupt
+// or halt.  A call is not a block end - it returns to the next instruction.
+//
+STATIC
+BOOLEAN
+VtxInsnEndsBlock (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  )
+{
+  UINT32  OpcodeAt;
+  UINT8   Opcode;
+
+  OpcodeAt = VtxOpcodeAt (Code, CodeSize, At);
+  if (OpcodeAt == VTX_OFFSET_NONE) {
+    return TRUE;
+  }
+  Opcode = Code[OpcodeAt];
+  if (((Opcode >= 0x70) && (Opcode <= 0x7F)) ||
+      ((Opcode >= 0xE0) && (Opcode <= 0xE3)) ||
+      (Opcode == 0xE9) || (Opcode == 0xEA) || (Opcode == 0xEB) ||
+      (Opcode == 0xC2) || (Opcode == 0xC3) || (Opcode == 0xCA) ||
+      (Opcode == 0xCB) || (Opcode == 0xCC) || (Opcode == 0xCD) ||
+      (Opcode == 0xCE) || (Opcode == 0xCF) || (Opcode == 0xF4))
+  {
+    return TRUE;
+  }
+  if (((OpcodeAt + 1) < CodeSize) && (Opcode == 0x0F) &&
+      (Code[OpcodeAt + 1] >= 0x80) && (Code[OpcodeAt + 1] <= 0x8F))
+  {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+  If the instruction at At is `cmp al, r8` with r8 != AL, return r8's encoding
+  (0..7, where AH is 4) and the compare's opcode offset; else return 0xFF.
+
+  38 /r is `cmp r/m8,r8` with rm == AL (`cmp al,r8`); 3A /r is `cmp r8,r/m8`
+  with reg == AL, the same comparison written the other way round.  Both are
+  accepted because equality is symmetric; the corpus uses 38 E0 (AH), 38 F8
+  (BH) and 38 D8 (BL).  AL against AL is rejected: it compares the value with
+  itself and corroborates nothing.
+**/
+STATIC
+UINT8
+VtxCmpAlOther (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       At,
+  OUT UINT32       *CmpAt
+  )
+{
+  UINT32  OpcodeAt;
+  UINT8   ModRm;
+  UINT8   Mod;
+  UINT8   Reg;
+  UINT8   Rm;
+
+  OpcodeAt = VtxOpcodeAt (Code, CodeSize, At);
+  if ((OpcodeAt == VTX_OFFSET_NONE) || ((OpcodeAt + 1) >= CodeSize)) {
+    return 0xFF;
+  }
+  if ((Code[OpcodeAt] != 0x38) && (Code[OpcodeAt] != 0x3A)) {
+    return 0xFF;
+  }
+  ModRm = Code[OpcodeAt + 1];
+  Mod   = (UINT8)(ModRm >> 6);
+  Reg   = (UINT8)((ModRm >> 3) & 7);
+  Rm    = (UINT8)(ModRm & 7);
+  if (Mod != 3) {
+    return 0xFF;
+  }
+  if ((Code[OpcodeAt] == 0x38) && (Rm == 0) && (Reg != 0)) {
+    *CmpAt = OpcodeAt;
+    return Reg;
+  }
+  if ((Code[OpcodeAt] == 0x3A) && (Reg == 0) && (Rm != 0)) {
+    *CmpAt = OpcodeAt;
+    return Rm;
+  }
+  return 0xFF;
+}
+
+/**
+  Find the byte-wide consumer of the setup token read at TokenSite.
+
+  The `mov ax,<token>` and its `lcall <reader>` are 8 bytes.  From there the
+  walker decodes instructions until the compare is found or the basic block
+  ends.  The bound is the first branch or return, not a byte count: the corpus
+  inserts a ten-byte DS/segment load before `cmp al,ah`, which puts the compare
+  at +18, and any fixed 14- or 128-byte window is a guess about that prologue.
+
+  A compare counts only when its flags are consumed by the immediately following
+  equality branch.  That is the cross-check shape (`cmp al,ah; je`) and it is
+  what separates it from P5K's `cmp al,bl; jbe; xchg bl,al` clamp helper.
+**/
+STATIC
+BOOLEAN
+AmiCrossConsumer (
+  IN  CONST UINT8  *Code,
+  IN  UINT32       CodeSize,
+  IN  UINT32       TokenSite,
+  OUT UINT32       *CmpSite,
+  OUT UINT8        *CmpReg,
+  OUT BOOLEAN      *SawNonEquality
+  )
+{
+  UINT32  At;
+  UINT32  Length;
+  UINT32  CompareAt;
+  UINT8   Other;
+
+  *CmpSite        = VTX_OFFSET_NONE;
+  *CmpReg         = 0;
+  *SawNonEquality = FALSE;
+
+  //
+  // B8 imm16 (3) + 9A ptr16:16 (5).
+  //
+  At = TokenSite + 8;
+  while (At < CodeSize) {
+    Length = VtxInsnLength (Code, CodeSize, At);
+    if (Length == 0) {
+      return FALSE;
+    }
+
+    Other = VtxCmpAlOther (Code, CodeSize, At, &CompareAt);
+    if (Other != 0xFF) {
+      UINT32  Next;
+
+      Next = At + Length;
+      if (VtxInsnIsEqualityBranch (Code, CodeSize, Next)) {
+        *CmpSite = CompareAt;
+        *CmpReg  = Other;
+        return TRUE;
+      }
+      if (VtxInsnEndsBlock (Code, CodeSize, Next)) {
+        *CmpSite        = CompareAt;
+        *CmpReg         = Other;
+        *SawNonEquality = TRUE;
+        return FALSE;
+      }
+    }
+
+    if (VtxInsnEndsBlock (Code, CodeSize, At)) {
+      return FALSE;
+    }
+    At += Length;
+  }
+  return FALSE;
+}
+
+/**
+  The second-token cross-check (ROM_SELF_ANALYSIS section 3.5 C1).
+
+  The same ROM reads a second setup question through the SAME setup reader and
+  consumes it byte-wise.  That token must decode to a different width class; a
+  decoder with the width rule wrong cannot pass both.
+
+  Three structural tolerances are applied, and only these three:
+
+    1. the compare register is not fixed - `cmp al,ah`, `cmp al,bh` and
+       `cmp al,bl` all compare the returned byte with another 8-bit value;
+    2. the consumer is bounded by its basic block, not by 14 (or 128) bytes;
+    3. several wide tokens may match.  Two different width-8 tokens agree on
+       the width class, so they corroborate it.  Different widths would be a
+       genuine disagreement and are ambiguous.
+
+  P5K / P5K SE are the trap: their 0x3700/0x36E0 width-3 reads end in
+  `cmp al,bl; jbe; xchg bl,al`, a clamp helper, and the old code used them only
+  because it wanted any `38 D8`.  That is not the setup reader's cross-check:
+  it never tests equality.  The width-8 pair (`0x8300`/`cmp al,ah` and
+  `0x82C0`/`cmp al,bh`) is the real cross-check, and it is accepted here.
+**/
+STATIC
+BOOLEAN
+AmiCrossCheck (
+  IN  CONST VTX_SLAB       *Slab,
+  IN  OUT VTX_ROM_ANALYSIS *Result,
+  IN  UINT16               WriterToken,
+  IN  UINT8                WriterWidth,
+  IN  UINT32               ReaderAddress,
+  IN  UINT32               WriterCount,
+  IN  CONST UINT32         *WriterTokenSites,
+  OUT UINT16               *CrossToken,
+  OUT UINT32               *CrossSite
+  )
+{
+  CONST UINT8  *Code;
+  UINT32       CodeSize;
+  UINT32       Scan;
+  UINT32       TokenSite;
+  UINT16       Token;
+  UINT8        Width;
+  UINT32       MatchCount;
+  UINT16       MatchToken;
+  UINT32       MatchSite;
+  UINT8        MatchWidth;
+  UINT32       CmpSite;
+  UINT8        CmpReg;
+  BOOLEAN      SawNonEquality;
+  UINT32       Index;
+
+  Code       = Slab->Data;
+  CodeSize   = Slab->Size;
+  MatchCount = 0;
+  MatchToken = 0;
+  MatchSite  = VTX_OFFSET_NONE;
+  MatchWidth = 0;
+
+  for (Scan = 0; (Scan + 5) < CodeSize; Scan++) {
+    if (Code[Scan] != 0x9A) {
+      continue;
+    }
+    if ((Scan < 3) || (Code[Scan - 3] != 0xB8)) {
+      continue;
+    }
+    TokenSite = Scan - 3;
+    if ((((UINT32)VtxLe16 (Code + Scan + 3) << 16) | VtxLe16 (Code + Scan + 1)) !=
+        ReaderAddress)
+    {
+      continue;
+    }
+    Token = VtxLe16 (Code + Scan - 2);
+    if (Token == WriterToken) {
+      continue;
+    }
+    for (Index = 0; Index < WriterCount; Index++) {
+      if (WriterTokenSites[Index] == TokenSite) {
+        break;
+      }
+    }
+    if (Index < WriterCount) {
+      continue;
+    }
+
+    Width = (UINT8)(((Token >> 12) == 0) ? 16 : (Token >> 12));
+    if (Width == WriterWidth) {
+      continue;
+    }
+
+    if (!AmiCrossConsumer (Code, CodeSize, TokenSite, &CmpSite, &CmpReg,
+                           &SawNonEquality))
+    {
+      if (SawNonEquality) {
+        AddEvidence (Result, "ami.cross_check.not_equality", VTX_OFFSET_NONE,
+                     Result->AmiSlabPartRomOffset, TokenSite, Token, CmpSite);
+      }
+      continue;
+    }
+
+    if (MatchCount == 0) {
+      MatchToken = Token;
+      MatchSite  = TokenSite;
+      MatchWidth = Width;
+      MatchCount = 1;
+    } else if (Width != MatchWidth) {
+      AddEvidence (Result, "ami.cross_check.ambiguous", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, TokenSite, Token, MatchToken);
+      return FALSE;
+    } else {
+      //
+      // A second token of the same width class.  The token values are
+      // different setup questions, so their bank/index/bit payloads are
+      // expected to differ; the width is the derivation the cross-check tests.
+      //
+      MatchCount++;
+      AddEvidence (Result, "ami.cross_check.agree", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, TokenSite, Token, Width);
+    }
+  }
+
+  if (MatchCount == 0) {
+    return FALSE;
+  }
+  *CrossToken = MatchToken;
+  *CrossSite  = MatchSite;
+  AddEvidence (Result, "ami.cross_check.token", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, MatchSite, MatchToken, WriterWidth);
+  return TRUE;
+}
+
+/**
+  Locate the RUN_CSEG token decoder arithmetic: `and bx,0FFFh` / `shr bx,3` /
+  `shr dx,0Ch` / `mov bx,8; div bx`.  This is what makes the token arithmetic a
+  fact read from the image instead of an assumption (section 17.4).
+**/
+STATIC
+BOOLEAN
+AmiCheckDecoder (
+  IN  CONST VTX_SLAB       *Slab,
+  IN  UINT32               RunStart,
+  IN  UINT32               RunEnd,
+  IN  OUT VTX_ROM_ANALYSIS *Result
+  )
+{
+  CONST UINT8  *Code;
+  UINT32       AndBx;
+  UINT32       ShrBx;
+  UINT32       ShrDx;
+  UINT32       DivBx;
+  UINT32       Scan;
+
+  Code  = Slab->Data;
+  AndBx = VtxFind (Code, Slab->Size, (CONST UINT8 *)"\x81\xE3\xFF\x0F", 4, RunStart, RunEnd);
+  if (AndBx == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  ShrBx = VtxFind (Code, Slab->Size, (CONST UINT8 *)"\xC1\xEB\x03", 3, AndBx, AndBx + 0x20);
+  ShrDx = VTX_OFFSET_NONE;
+  for (Scan = (AndBx > 0x40) ? (AndBx - 0x40) : 0;
+       (Scan + 2) < (AndBx + 0x40) && (Scan + 2) < Slab->Size;
+       Scan++)
+  {
+    if ((Code[Scan] == 0xC1) && (Code[Scan + 1] == 0xEA) && (Code[Scan + 2] == 0x0C)) {
+      ShrDx = Scan;
+      break;
+    }
+  }
+  //
+  // The divide-by-8 helper.  It is NOT part of the function that carries the
+  // anchor: in the ASUS images themselves there are five ret/retf instructions
+  // between `and bx,0FFFh` and this helper, and in the ASRock/Biostar/ECS
+  // builds the helper sits at anchor+129.  A "stop at the next function end"
+  // bound would therefore cut off the instruction in the images that already
+  // answer.  The structural bound is the enclosing RUN_CSEG code block (its
+  // start and end are read from the SLAB container, not from a constant), and
+  // the match is the complete arithmetic idiom
+  //
+  //   mov ax,bx ; xor dx,dx ; mov bx,8 ; div bx ; mov cl,dl
+  //
+  // which is the divide-by-8 whose quotient is the CMOS byte and whose
+  // remainder is the bit.  It occurs exactly once per measured RUN_CSEG
+  // (6 ASUS controls + 12 non-ASUS images that reach this point), so the
+  // block-wide scan is more specific than the old 0x80 window, not less.
+  //
+  DivBx = VtxFind (Code, Slab->Size,
+                   (CONST UINT8 *)"\x8B\xC3\x33\xD2\xBB\x08\x00\xF7\xF3\x8A\xCA", 11,
+                   AndBx, RunEnd);
+  if (DivBx != VTX_OFFSET_NONE) {
+    DivBx += 4;                  // point at `mov bx,8`, as the evidence records it
+  }
+  if ((ShrBx == VTX_OFFSET_NONE) || (ShrDx == VTX_OFFSET_NONE) || (DivBx == VTX_OFFSET_NONE)) {
+    AddEvidence (Result, "ami.decoder.partial", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, AndBx, ShrBx, ShrDx);
+    return FALSE;
+  }
+  AddEvidence (Result, "ami.decoder.and_bx_0fff", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, AndBx, 0, 0);
+  AddEvidence (Result, "ami.decoder.shr_bx_3", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, ShrBx, 0, 0);
+  AddEvidence (Result, "ami.decoder.shr_dx_0c", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, ShrDx, 0, 0);
+  AddEvidence (Result, "ami.decoder.div_bx_8", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, DivBx, 0, 0);
+  return TRUE;
+}
+
+/**
+  The extended-bank route: `cmp al,0x80` / `jae` / `sub al,0x80` and the
+  `out 0x72` / `out 0x73` primitives.
+
+  Required whenever the derived logical byte is >= 0x80, because then the answer
+  is only correct if this image really routes that byte through ports 0x72/0x73
+  (section 17.4 "Bank evidence").
+**/
+STATIC
+BOOLEAN
+AmiCheckBankRoute (
+  IN  CONST VTX_SLAB       *Slab,
+  IN  UINT32               RunStart,
+  IN  UINT32               RunEnd,
+  IN  OUT VTX_ROM_ANALYSIS *Result
+  )
+{
+  CONST UINT8  *Code;
+  UINT32       Wrapper;
+  UINT32       Out72;
+  UINT32       Out73;
+  UINT32       Sub80;
+
+  Code    = Slab->Data;
+  Wrapper = VtxFind (Code, Slab->Size, (CONST UINT8 *)"\x3C\x80\x73\x05", 4, RunStart, RunEnd);
+  Out72   = VtxFind (Code, Slab->Size, (CONST UINT8 *)"\xE6\x72", 2, 0, Slab->Size);
+  Out73   = VtxFind (Code, Slab->Size, (CONST UINT8 *)"\xE6\x73", 2, 0, Slab->Size);
+  Sub80   = VTX_OFFSET_NONE;
+  if (Wrapper != VTX_OFFSET_NONE) {
+    Sub80 = VtxFind (Code, Slab->Size, (CONST UINT8 *)"\x2C\x80", 2, Wrapper, Wrapper + 0x20);
+  }
+  if ((Wrapper == VTX_OFFSET_NONE) || (Out72 == VTX_OFFSET_NONE) ||
+      (Out73 == VTX_OFFSET_NONE) || (Sub80 == VTX_OFFSET_NONE))
+  {
+    AddEvidence (Result, "ami.bank_route.missing", VTX_OFFSET_NONE,
+                 Result->AmiSlabPartRomOffset, Wrapper, Out72, Out73);
+    return FALSE;
+  }
+  AddEvidence (Result, "ami.bank_route.wrapper", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, Wrapper, 0, 0);
+  AddEvidence (Result, "ami.bank_route.sub_80", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, Sub80, 0, 0);
+  AddEvidence (Result, "ami.bank_route.out_72", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, Out72, 0, 0);
+  AddEvidence (Result, "ami.bank_route.out_73", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, Out73, 0, 0);
+  return TRUE;
+}
+
+//
+// ---------------------------------------------------------------------------
+// 6. AMI: the CMOS checksums
+// ---------------------------------------------------------------------------
+//
+
+/**
+  Locate the two AMIBIOS8 checksum writers and the exclusion table.
+
+  The writer is `pushal; mov cx,0x1E; mov si,0x10` followed, after the first
+  sum, by `sub cx,0x36; mov si,0x37`.  The second sum's upper bound is the
+  variable loaded by `mov cx,cs:[Vw]` just before the routine; Vw's static value
+  is 0x00F5 in every measured image, so the second range is 0x37..0xF5.
+
+  The table at the located site is the exclusion list of
+  docs/CMOS_TOGGLE_DESIGN.md section 2.3; its length is read from the image, not
+  assumed.  The located table must list the four checksum bytes themselves,
+  which is what distinguishes the real table from a coincidence.
+**/
+STATIC
+BOOLEAN
+AmiFindChecksums (
+  IN  CONST VTX_SLAB       *Slab,
+  IN  UINT32               RunStart,
+  IN  UINT32               RunEnd,
+  IN  OUT VTX_ROM_ANALYSIS *Result
+  )
+{
+  CONST UINT8  *Code;
+  UINT32       CodeSize;
+  UINT32       Writer;
+  UINT32       Writer2;
+  UINT32       VarSeq;
+  UINT32       Var;
+  UINT32       VarValue;
+  UINT32       TableAt;
+  UINT32       Count;
+  UINT32       Index;
+  UINT8        Exclusions[VTX_MAX_EXCLUSIONS];
+  UINT32       CoverageStart;
+  UINT32       CoverageEnd;
+  UINT32       TargetByte;
+  UINT32       LastSummed;
+  UINT32       BytesSummed;
+  BOOLEAN      Covers;
+  BOOLEAN      Has2E;
+  BOOLEAN      Has2F;
+  BOOLEAN      Has3E;
+  BOOLEAN      Has3F;
+
+  Code     = Slab->Data;
+  CodeSize = Slab->Size;
+
+  //
+  // The first sum's shape: pushal (optionally with the 0x66 operand prefix),
+  // mov cx,0x1E, mov si,0x10.
+  //
+  Writer = VtxFind (Code, CodeSize, (CONST UINT8 *)"\x66\x60\xB9\x1E\x00\xBE\x10\x00",
+                    8, RunStart, RunEnd);
+  if (Writer == VTX_OFFSET_NONE) {
+    Writer = VtxFind (Code, CodeSize, (CONST UINT8 *)"\x60\xB9\x1E\x00\xBE\x10\x00",
+                      7, RunStart, RunEnd);
+  }
+  if (Writer == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+
+  //
+  // Vw: `mov cx,cs:[disp16]` (2E 8B 0E) within the 0x20 bytes before the
+  // writer.  Vw is an offset inside RUN_CSEG (which loads at 0xF000), so the
+  // value is read from RunStart + Vw.
+  //
+  VarSeq = VtxRFind (Code, (Writer > 0x20) ? (Writer - 0x20) : 0, Writer,
+                     (CONST UINT8 *)"\x2E\x8B\x0E", 3);
+  if (VarSeq == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  Var = VtxLe16 (Code + VarSeq + 3);
+  if ((RunStart + Var + 2) > CodeSize) {
+    return FALSE;
+  }
+  VarValue = VtxLe16 (Code + RunStart + Var);
+  if ((VarValue <= 0x37) || (VarValue > 0xFF)) {
+    return FALSE;
+  }
+
+  //
+  // The second sum: `sub cx,0x36 ; mov si,0x37`, then `mov bx,0x2E` for the
+  // first storage byte and `mov bx,0x3E` for the second.
+  //
+  Writer2 = VtxFind (Code, CodeSize, (CONST UINT8 *)"\x83\xE9\x36\xBE\x37\x00", 6,
+                     Writer, Writer + 0x100);
+  if (Writer2 == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  if ((VtxFind (Code, CodeSize, (CONST UINT8 *)"\xBB\x2E\x00", 3, Writer, Writer + 0x80) ==
+       VTX_OFFSET_NONE) ||
+      (VtxFind (Code, CodeSize, (CONST UINT8 *)"\xBB\x3E\x00", 3, Writer2, Writer2 + 0x80) ==
+       VTX_OFFSET_NONE))
+  {
+    return FALSE;
+  }
+
+  //
+  // The exclusion table: consecutive u16 entries, 0-terminated, starting with
+  // 0x2E 0x2F 0x33 0x34 0x35 0x36 0x3E 0x3F.
+  //
+  TableAt = VtxFind (Code, CodeSize,
+                     (CONST UINT8 *)"\x2E\x00\x2F\x00\x33\x00\x34\x00\x35\x00\x36\x00\x3E\x00\x3F\x00",
+                     16, 0, CodeSize);
+  if (TableAt == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  Count = 0;
+  while ((Count < VTX_MAX_EXCLUSIONS) && ((TableAt + (2 * Count) + 2) <= CodeSize)) {
+    UINT16  Value;
+
+    Value = VtxLe16 (Code + TableAt + (2 * Count));
+    if (Value == 0) {
+      break;
+    }
+    if (Value > 0xFF) {
+      return FALSE;
+    }
+    Exclusions[Count] = (UINT8)Value;
+    Count++;
+  }
+  if (Count < 8) {
+    return FALSE;
+  }
+
+  Has2E = FALSE;
+  Has2F = FALSE;
+  Has3E = FALSE;
+  Has3F = FALSE;
+  for (Index = 0; Index < Count; Index++) {
+    if (Exclusions[Index] == 0x2E) {
+      Has2E = TRUE;
+    }
+    if (Exclusions[Index] == 0x2F) {
+      Has2F = TRUE;
+    }
+    if (Exclusions[Index] == 0x3E) {
+      Has3E = TRUE;
+    }
+    if (Exclusions[Index] == 0x3F) {
+      Has3F = TRUE;
+    }
+  }
+  if (!(Has2E && Has2F && Has3E && Has3F)) {
+    return FALSE;
+  }
+
+  //
+  // Build the two checksums.
+  //
+  VtxZero (&Result->Checksums[0], sizeof (Result->Checksums[0]));
+  Result->Checksums[0].Kind      = VTX_CHECKSUM_AMI_2E2F;
+  Result->Checksums[0].StorageHi = 0x2E;
+  Result->Checksums[0].StorageLo = 0x2F;
+  Result->Checksums[0].Start     = 0x10;
+  Result->Checksums[0].End       = 0x2D;
+  Result->Checksums[0].Site      = Writer;
+
+  VtxZero (&Result->Checksums[1], sizeof (Result->Checksums[1]));
+  Result->Checksums[1].Kind           = VTX_CHECKSUM_AMI_3E3F;
+  Result->Checksums[1].StorageHi      = 0x3E;
+  Result->Checksums[1].StorageLo      = 0x3F;
+  Result->Checksums[1].Start          = 0x37;
+  Result->Checksums[1].End            = (UINT8)VarValue;
+  Result->Checksums[1].Site           = Writer2;
+  Result->Checksums[1].ExclusionCount = (UINT16)Count;
+  for (Index = 0; Index < Count; Index++) {
+    Result->Checksums[1].Exclusions[Index] = Exclusions[Index];
+  }
+
+  //
+  // Effective coverage of the second sum, and whether it includes the target.
+  //
+  CoverageStart = Result->Checksums[1].Start;
+  CoverageEnd   = Result->Checksums[1].End;
+  TargetByte    = Result->CmosIndex;
+  if (Result->Bank == VTX_BANK_EXTENDED) {
+    TargetByte = 0x80u + Result->CmosIndex;
+  }
+  LastSummed  = 0;
+  BytesSummed = 0;
+  Covers      = FALSE;
+  for (Index = CoverageStart; Index <= CoverageEnd; Index++) {
+    BOOLEAN  Excluded;
+    UINT32   J;
+
+    Excluded = FALSE;
+    for (J = 0; J < Count; J++) {
+      if (Exclusions[J] == Index) {
+        Excluded = TRUE;
+        break;
+      }
+    }
+    if (Excluded) {
+      continue;
+    }
+    LastSummed = Index;
+    BytesSummed++;
+    if (Index == TargetByte) {
+      Covers = TRUE;
+    }
+  }
+  Result->Checksums[1].LastSummed   = (UINT8)LastSummed;
+  Result->Checksums[1].BytesSummed  = (UINT16)BytesSummed;
+  Result->Checksums[1].CoversTarget = Covers;
+
+  //
+  // The first sum: 0x10..0x2D, no exclusions.
+  //
+  LastSummed  = 0;
+  BytesSummed = 0;
+  Covers      = FALSE;
+  for (Index = 0x10; Index <= 0x2D; Index++) {
+    LastSummed = Index;
+    BytesSummed++;
+    if (Index == TargetByte) {
+      Covers = TRUE;
+    }
+  }
+  Result->Checksums[0].LastSummed   = (UINT8)LastSummed;
+  Result->Checksums[0].BytesSummed  = (UINT16)BytesSummed;
+  Result->Checksums[0].CoversTarget = Covers;
+
+  Result->ChecksumCount = 2;
+  AddEvidence (Result, "ami.checksum.writer_2e2f", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, Writer, 0x2E, 0x10);
+  AddEvidence (Result, "ami.checksum.writer_3e3f", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, Writer2, 0x3E, 0x37);
+  AddEvidence (Result, "ami.checksum.bound_var", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, RunStart + Var, Var, VarValue);
+  AddEvidence (Result, "ami.checksum.exclusion_table", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, TableAt, Count, 0U);
+  AddEvidence (Result, "ami.checksum.coverage", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, CoverageStart, CoverageEnd, BytesSummed);
+  AddEvidence (Result, "ami.checksum.last_summed", VTX_OFFSET_NONE,
+               Result->AmiSlabPartRomOffset, LastSummed, 0, 0);
+
+  //
+  // Select the checksum that covers the derived byte.  If neither does, the
+  // byte is not protected by a sum this module understands - refuse.
+  //
+  for (Index = 0; Index < 2; Index++) {
+    if (Result->Checksums[Index].CoversTarget) {
+      Result->ChecksumKind         = Result->Checksums[Index].Kind;
+      Result->CoverageStart        = Result->Checksums[Index].Start;
+      Result->CoverageEnd          = Result->Checksums[Index].End;
+      Result->CoverageCoversTarget = TRUE;
+      Result->ChecksumSites[0]     = Result->Checksums[Index].Site;
+      Result->ChecksumSites[1]     = Result->Checksums[Index ^ 1].Site;
+      AddEvidence (Result, "ami.checksum.selected", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, (UINT32)Result->ChecksumKind,
+                   Result->Checksums[Index].Start, Result->Checksums[Index].End);
+      break;
+    }
+  }
+  if (Index == 2) {
+    Refuse (Result, VTX_REFUSED_AMI_CHECKSUM_NOT_COVER,
+            "the derived CMOS byte is outside both checksum ranges or excluded from them");
+    return TRUE;
+  }
+  return TRUE;
+}
+
+//
+// ---------------------------------------------------------------------------
+// 7. AMI: the whole path
+// ---------------------------------------------------------------------------
+//
+
+STATIC
+BOOLEAN
+AmiAnalyse (
+  IN  CONST UINT8       *Rom,
+  IN  UINT32            RomSize,
+  IN  VTX_WORKSPACE     *Work,
+  OUT VTX_ROM_ANALYSIS  *Result
+  )
+{
+  UINT32          AbcOffset;
+  UINT32          LoadBase;
+  VTX_AMI_PART    Parts[VTX_MAX_PARTS];
+  UINT32          PartCount;
+  UINT32          Index;
+  CONST UINT8     *SlabData;
+  UINT32          SlabSize;
+  UINT32          Consumed;
+  VTX_LH5_STATUS  Lh5Status;
+  VTX_SLAB        Slab;
+  UINT32          PostIdx;
+  UINT32          RunIdx;
+  VTX_AMI_WRITER  Writers[VTX_MAX_WRITERS];
+  UINT32          WriterCount;
+  BOOLEAN         ShapeFailure;
+  UINT16          Token;
+  UINT32          Reader;
+  UINT16          CrossToken;
+  UINT32          CrossSite;
+  CONST UINT8     *PartData;
+  UINT32          PartSize;
+  UINT32          FontPartIndex;
+  BOOLEAN         StringFound;
+
+  Result->Core = VTX_CORE_AMI95;
+  VtxSetText (Result->Vendor, sizeof (Result->Vendor), (CONST UINT8 *)"AMI", 3);
+
+  if (!AmiFindAbc (Rom, RomSize, &AbcOffset)) {
+    Refuse (Result, VTX_REFUSED_AMI_NO_ABC, "no AMIBIOSC header");
+    return FALSE;
+  }
+  Result->AmiAbcRomOffset = AbcOffset;
+  Result->AmiAbcVersion   = (UINT16)(((UINT16)Rom[AbcOffset + 8] << 8) | Rom[AbcOffset + 9]);
+  AddEvidence (Result, "ami.abc_header", AbcOffset, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               (UINT32)Result->AmiAbcVersion, RomSize);
+  LoadBase = AmiLoadBase (Rom, AbcOffset, RomSize);
+  AddEvidence (Result, "ami.load_base", VTX_OFFSET_NONE, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               LoadBase,
+               ((UINT32)VtxLe16 (Rom + AbcOffset + 0x14) << 4) +
+               VtxLe16 (Rom + AbcOffset + 0x12));
+
+  if (!VtxAmiPartWalk (Rom, RomSize, Parts, VTX_MAX_PARTS, &PartCount)) {
+    Refuse (Result, VTX_REFUSED_AMI_BAD_CHAIN,
+            "the part chain leaves the image or loops");
+    return FALSE;
+  }
+  Result->AmiPartCount = (UINT16)PartCount;
+  AddEvidence (Result, "ami.part_chain", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               VTX_OFFSET_NONE, PartCount, Parts[0].Offset);
+
+  //
+  // The SLAB part (0x1B) carries POST_CSEG and RUN_CSEG.  Decode it first; a
+  // part that fails LH5 is recorded and the chain continues, because the
+  // measured 0802+ images carry a known false 0x20 entry.
+  //
+  SlabData = NULL;
+  SlabSize = 0;
+  Lh5Status = VTX_LH5_OK;
+  for (Index = 0; Index < PartCount; Index++) {
+    if (Parts[Index].PartId != 0x1B) {
+      continue;
+    }
+    if (AmiDecodePartEx (Rom, RomSize, &Parts[Index], Work, &PartData, &PartSize,
+                         &Consumed, &Lh5Status))
+    {
+      SlabData                     = PartData;
+      SlabSize                     = PartSize;
+      Result->AmiSlabPartRomOffset = Parts[Index].DataOffset;
+      Result->AmiSlabSize          = PartSize;
+      AddEvidence (Result, "ami.slab", VTX_OFFSET_NONE, Parts[Index].DataOffset,
+                   VTX_OFFSET_NONE, PartSize, Consumed);
+      break;
+    }
+    Result->AmiPartsRejected++;
+    AddEvidence (Result, "ami.slab.rejected", VTX_OFFSET_NONE, Parts[Index].DataOffset,
+                 VTX_OFFSET_NONE, (UINT32)Lh5Status, Parts[Index].ExpSize);
+  }
+  if (SlabData == NULL) {
+    CHAR8  Detail[96];
+
+    VtxDetail (Detail, sizeof (Detail), "the SLAB part did not decode", Lh5StatusName (Lh5Status));
+    Refuse (Result, VTX_REFUSED_AMI_LH5_FAILED, Detail);
+    return FALSE;
+  }
+  Result->AmiPartsDecoded++;
+
+  if (!SlabParse (SlabData, SlabSize, &Slab)) {
+    Refuse (Result, VTX_REFUSED_AMI_NO_SLAB, "the decoded SLAB header does not parse");
+    return FALSE;
+  }
+
+  PostIdx = SlabFindBlock (&Slab, "POST_CSEG");
+  if (PostIdx == VTX_OFFSET_NONE) {
+    //
+    // Structural fallback: POST_CSEG loads at 0x40000.  This keeps the
+    // analyser working if a future image drops the block-name pool, while the
+    // name match stays the primary evidence.
+    //
+    for (Index = 0; Index < Slab.SpanCount; Index++) {
+      if (Slab.Spans[Index].HasData && (Slab.Spans[Index].Load == 0x40000u)) {
+        PostIdx = Index;
+        AddEvidence (Result, "ami.post_cseg.by_load_address", VTX_OFFSET_NONE,
+                     Result->AmiSlabPartRomOffset, Slab.Spans[Index].Start,
+                     Slab.Spans[Index].Load, 0);
+        break;
+      }
+    }
+  }
+  if (PostIdx == VTX_OFFSET_NONE) {
+    Refuse (Result, VTX_REFUSED_AMI_NO_POST_CSEG,
+            "the decoded SLAB has no POST_CSEG block");
+    return FALSE;
+  }
+  Result->AmiPostCsegDecoded = Slab.Spans[PostIdx].Start;
+  Result->AmiPostCsegSize    = Slab.Spans[PostIdx].End - Slab.Spans[PostIdx].Start;
+  AddEvidence (Result, "ami.post_cseg", VTX_OFFSET_NONE, Result->AmiSlabPartRomOffset,
+               Slab.Spans[PostIdx].Start, Slab.Spans[PostIdx].Load,
+               Result->AmiPostCsegSize);
+
+  RunIdx = SlabFindBlock (&Slab, "RUN_CSEG");
+  if (RunIdx == VTX_OFFSET_NONE) {
+    Refuse (Result, VTX_REFUSED_AMI_NO_POST_CSEG,
+            "the decoded SLAB has no RUN_CSEG block");
+    return FALSE;
+  }
+  Result->AmiRunCsegDecoded = Slab.Spans[RunIdx].Start;
+  AddEvidence (Result, "ami.run_cseg", VTX_OFFSET_NONE, Result->AmiSlabPartRomOffset,
+               Slab.Spans[RunIdx].Start, Slab.Spans[RunIdx].Load,
+               Slab.Spans[RunIdx].End - Slab.Spans[RunIdx].Start);
+
+  //
+  // The writer(s), their token, and the token's arithmetic.
+  //
+  AmiFindWriters (&Slab, Result, Writers, VTX_MAX_WRITERS, &WriterCount, &ShapeFailure);
+  if (WriterCount == 0) {
+    if (ShapeFailure) {
+      Refuse (Result, VTX_REFUSED_AMI_WRITER_SHAPE,
+              "an MSR 0x3A writer is present but its shape is not the analysed one");
+    } else {
+      Refuse (Result, VTX_REFUSED_AMI_NO_WRITER,
+              "no MSR 0x3A writer was found in the decoded SLAB");
+    }
+    return FALSE;
+  }
+
+  Token  = Writers[0].Token;
+  Reader = Writers[0].ReaderAddress;
+  for (Index = 1; Index < WriterCount; Index++) {
+    if ((Writers[Index].Token != Token) || (Writers[Index].ReaderAddress != Reader)) {
+      AddEvidence (Result, "ami.writers.disagree", VTX_OFFSET_NONE,
+                   Result->AmiSlabPartRomOffset, Writers[Index].TokenSite,
+                   Writers[Index].Token, Token);
+      Refuse (Result, VTX_REFUSED_AMI_AMBIGUOUS_WRITER,
+              "the writers disagree on the setup token or the setup-reader entry");
+      return FALSE;
+    }
+  }
+
+  TokenToCmos (Token, &Result->Bank, &Result->CmosIndex, &Result->CmosBit,
+               &Result->FieldWidth, &Result->CmosMask);
+  Result->SetupToken         = Token;
+  Result->SetupReaderAddress = Reader;
+  Result->WriterCount        = WriterCount;
+  for (Index = 0; Index < WriterCount; Index++) {
+    Result->WriterSites[Index] = Writers[Index].Site;
+    Result->TokenSites[Index]  = Writers[Index].TokenSite;
+  }
+  AddEvidence (Result, "ami.token", VTX_OFFSET_NONE, Result->AmiSlabPartRomOffset,
+               Writers[0].TokenSite, Token, Reader);
+  AddEvidence (Result, "ami.token.decode", VTX_OFFSET_NONE, Result->AmiSlabPartRomOffset,
+               Writers[0].TokenSite,
+               ((UINT32)Result->CmosIndex << 16) | Result->CmosMask,
+               ((UINT32)Result->FieldWidth << 8) | Result->CmosBit);
+
+  if (!AmiCheckDecoder (&Slab, Slab.Spans[RunIdx].Start, Slab.Spans[RunIdx].End, Result)) {
+    Refuse (Result, VTX_REFUSED_AMI_NO_DECODER,
+            "the RUN_CSEG token decoder arithmetic was not located");
+    return FALSE;
+  }
+
+  if (Result->Bank == VTX_BANK_EXTENDED) {
+    if (!AmiCheckBankRoute (&Slab, Slab.Spans[RunIdx].Start, Slab.Spans[RunIdx].End, Result)) {
+      Refuse (Result, VTX_REFUSED_AMI_NO_BANK_ROUTE,
+              "the token maps to the extended bank but the 0x72/0x73 route was not located");
+      return FALSE;
+    }
+  }
+
+  //
+  // The second token of a different width, read through the same setup reader
+  // and consumed by a byte-wise equality compare inside its basic block: the
+  // width-rule cross-check.
+  //
+  if (!AmiCrossCheck (&Slab, Result, Token, Result->FieldWidth, Reader,
+                      WriterCount, Result->TokenSites, &CrossToken, &CrossSite))
+  {
+    Refuse (Result, VTX_REFUSED_AMI_NO_CROSS_CHECK,
+            "no second setup token of a different width was confirmed by a byte-wise equality compare");
+    return FALSE;
+  }
+  Result->CrossCheckToken = CrossToken;
+  Result->CrossCheckSite  = CrossSite;
+
+  //
+  // The checksums.  AmiFindChecksums sets the refusal itself when neither sum
+  // covers the derived byte.
+  //
+  if (!AmiFindChecksums (&Slab, Slab.Spans[RunIdx].Start, Slab.Spans[RunIdx].End, Result)) {
+    Refuse (Result, VTX_REFUSED_AMI_NO_CHECKSUM,
+            "the checksum writer or its exclusion table was not located");
+    return FALSE;
+  }
+  if (Result->Refused) {
+    return FALSE;
+  }
+
+  //
+  // The option's own language string (ROM_SELF_ANALYSIS section 3.5 C3): the
+  // decoded Multilanguage part must contain the item's title.  Done after the
+  // SLAB analysis because the decode buffer is reused.
+  //
+  StringFound = FALSE;
+  for (Index = 0; Index < PartCount; Index++) {
+    UINT32  Label;
+
+    if (Parts[Index].PartId != 0x21) {
+      continue;
+    }
+    if (!AmiDecodePartEx (Rom, RomSize, &Parts[Index], Work, &PartData, &PartSize,
+                        &Consumed, &Lh5Status))
+    {
+      continue;
+    }
+    if (VtxFindTitleString (PartData, PartSize, 0, &Label)) {
+      AddEvidence (Result, "ami.item_string", VTX_OFFSET_NONE, Parts[Index].DataOffset,
+                   Label, 0, PartSize);
+      StringFound = TRUE;
+      break;
+    }
+  }
+  if (!StringFound) {
+    Refuse (Result, VTX_REFUSED_AMI_NO_ITEM_STRING,
+            "no decoded Multilanguage part carries the VT-x item title");
+    return FALSE;
+  }
+
+  //
+  // Informational identity: the $ASUSAMI$ record in the Font Database part.
+  // Nothing depends on it; an image without the record reports an empty
+  // version string.
+  //
+  FontPartIndex = VTX_OFFSET_NONE;
+  for (Index = 0; Index < PartCount; Index++) {
+    if (Parts[Index].PartId == 0x30) {
+      FontPartIndex = Index;
+      break;
+    }
+  }
+  if (FontPartIndex != VTX_OFFSET_NONE) {
+    if (AmiDecodePartEx (Rom, RomSize, &Parts[FontPartIndex], Work, &PartData, &PartSize,
+                       &Consumed, &Lh5Status))
+    {
+      UINT32  At;
+
+      At = VtxFind (PartData, PartSize, (CONST UINT8 *)"$ASUSAMI$", 9, 0, PartSize);
+      if (At != VTX_OFFSET_NONE) {
+        UINT32  Cursor;
+        UINT32  Field;
+        UINT32  FieldStart;
+
+        Cursor = At + 9;
+        Field  = 0;
+        while ((Cursor < PartSize) && (Field < 2)) {
+          FieldStart = Cursor;
+          while ((Cursor < PartSize) && (PartData[Cursor] != 0)) {
+            Cursor++;
+          }
+          if (Cursor > FieldStart) {
+            if (Field == 1) {
+              VtxSetText (Result->BiosVersion, sizeof (Result->BiosVersion),
+                          PartData + FieldStart, Cursor - FieldStart);
+              AddEvidence (Result, "ami.version_record", VTX_OFFSET_NONE,
+                           Parts[FontPartIndex].DataOffset, FieldStart,
+                           Cursor - FieldStart, Field);
+            }
+            Field++;
+          }
+          Cursor++;
+        }
+      }
+    }
+  }
+
+  //
+  // Last: the informational identity.  It is inferred from the same record the
+  // version came from, so it is recorded as evidence, not as a decision input.
+  //
+  Result->Target = VTX_TARGET_AMI_CMOS;
+  return TRUE;
+}
+
+//
+// ---------------------------------------------------------------------------
+// 8. Award / Phoenix 6.00PG
+// ---------------------------------------------------------------------------
+//
+
+typedef struct {
+  UINT32   HeaderOffset;   ///< ROM offset of the LHA member header
+  UINT32   DataOffset;     ///< ROM offset of the member payload
+  UINT32   PackedSize;
+  UINT32   OriginalSize;
+  UINT16   TypeId;
+  BOOLEAN  Lh5;
+} VTX_AWARD_MEMBER;
+
+/**
+  Is the 16-byte cell at physical 0xFFFF0 (the reset vector) a transfer out of
+  itself and into the F-segment?
+
+  The CPU starts at F000:FFF0, so this cell holds the first instruction the
+  firmware executes.  It is a jump, not a fixed byte pattern:
+
+    EA <off16> <seg16>  far jump; the target must stay in the F-segment and
+                        leave the 16-byte cell.  The Dell/Phoenix images use
+                        EA 5B E0 00 F0 (F000:E05B); this is one instance.
+    E9 <rel16>          near jump; the target is (0xFFF3 + rel) & 0xFFFF, and
+                        must leave the cell.  The Gigabyte Award images use
+                        this form, e.g. E9 BA FA 00 (target 0xFAAD).
+
+  Other real-mode transfers are plausible reset vectors (EB rel8, E8 rel16, an
+  EA to another segment), but no image in the corpus exhibits them; they are
+  refused rather than guessed.  The marker that follows is validated
+  separately: `*MRB*` at EOF-11 and the "Award BootBlock" text.
+**/
+STATIC
+BOOLEAN
+AwardResetVectorOk (
+  IN CONST UINT8  *Rom,
+  IN UINT32       RomSize
+  )
+{
+  CONST UINT8  *Vector;
+  UINT32       Target;
+
+  if (RomSize < 0x10000) {
+    return FALSE;
+  }
+  Vector = Rom + RomSize - 16;
+  if (Vector[0] == 0xEA) {
+    //
+    // Far jump: ptr16:16 stores offset first, then segment.  The reset context
+    // is the F-segment; a jump elsewhere is not the Award boot-block transfer
+    // this signature is about.
+    //
+    if ((Vector[3] != 0x00) || (Vector[4] != 0xF0)) {
+      return FALSE;
+    }
+    Target = (UINT32)Vector[1] | ((UINT32)Vector[2] << 8);
+    return (BOOLEAN)(Target < 0xFFF0);
+  }
+  if (Vector[0] == 0xE9) {
+    Target = (0xFFF3u + (UINT32)Vector[1] + ((UINT32)Vector[2] << 8)) & 0xFFFFu;
+    return (BOOLEAN)(Target < 0xFFF0);
+  }
+  return FALSE;
+}
+
+/**
+  The Award end-marker signature: a reset-vector transfer at EOF-16 (either the
+  `EA 5B E0 00 F0` far jump or an `E9 disp16` near jump), `*MRB*` 11 bytes from
+  the end, and the boot-block banner in plain text.  These are structural: they
+  are where an Award flash image keeps them, which is the point of a signature.
+  Evidence: docs/VTX_ROM_CORPUS_VALIDATION.md section 4.3 shape 1 - seven
+  Gigabyte images carry `E9 disp16` and `*MRB*`, and the old EA-only test
+  classified all seven as not-Award.
+**/
+STATIC
+BOOLEAN
+AwardIsAward (
+  IN CONST UINT8  *Rom,
+  IN UINT32       RomSize
+  )
+{
+  if (!AwardResetVectorOk (Rom, RomSize)) {
+    return FALSE;
+  }
+  if (!VtxEqual (Rom + RomSize - 11, (CONST UINT8 *)"*MRB*", 5)) {
+    return FALSE;
+  }
+  return VtxHasText (Rom, RomSize, "Award BootBlock");
+}
+
+/**
+  Walk the Award LHA member table.
+
+  A member header starts where bytes +2..+6 are "-lh5-" or "-lh0-", and the
+  header's own 8-bit sum (over headerSize bytes from +2) validates the guess.
+  Members are separated by one or two filler bytes; the gap is not assumed: the
+  next member is whichever candidate offset in {end, end+1, end+2, end+3} first
+  carries a valid header.  This is the rule of tools/bios/award_parts.py, minus
+  its fixed gap constants.
+**/
+STATIC
+BOOLEAN
+AwardWalkMembers (
+  IN  CONST UINT8       *Rom,
+  IN  UINT32            RomSize,
+  OUT VTX_AWARD_MEMBER  *Members,
+  IN  UINT32            MemberCapacity,
+  OUT UINT32            *MemberCount,
+  OUT UINT32            *TableOffset
+  )
+{
+  UINT32  At;
+  UINT32  Header;
+  UINT32  Index;
+  UINT32  Cursor;
+  UINT32  HSize;
+  UINT32  HSum;
+  UINT32  Calc;
+  UINT32  Packed;
+  UINT32  Original;
+  UINT16  TypeId;
+  UINT32  Gap;
+  BOOLEAN Method;
+
+  *MemberCount = 0;
+  *TableOffset = VTX_OFFSET_NONE;
+
+  //
+  // Find the table: the first offset whose +2 is an LHA method, whose header
+  // checksum validates, and whose name looks like a file name.
+  //
+  At = 0;
+  for (;;) {
+    At = VtxFind (Rom, RomSize, (CONST UINT8 *)"-lh", 3, At, RomSize);
+    if (At == VTX_OFFSET_NONE) {
+      return FALSE;
+    }
+    if ((At >= 2) && ((At + 8) < RomSize)) {
+      Header = At - 2;
+      HSize  = Rom[Header];
+      HSum   = Rom[Header + 1];
+      Method = VtxEqual (Rom + At, (CONST UINT8 *)"-lh5-", 5) ||
+               VtxEqual (Rom + At, (CONST UINT8 *)"-lh0-", 5);
+      if (Method && (HSize >= 24) && ((Header + 2 + HSize) <= RomSize)) {
+        Calc = 0;
+        for (Index = 0; Index < HSize; Index++) {
+          Calc += Rom[Header + 2 + Index];
+        }
+        if ((Calc & 0xFFu) == HSum) {
+          UINT32  NameLen;
+
+          NameLen = Rom[Header + 21];
+          if ((NameLen > 0) && (NameLen < 32) && ((Header + 22 + NameLen) <= RomSize)) {
+            *TableOffset = Header;
+            break;
+          }
+        }
+      }
+    }
+    At++;
+  }
+
+  Cursor = *TableOffset;
+  for (;;) {
+    if ((Cursor + 24) > RomSize) {
+      return TRUE;
+    }
+    HSize = Rom[Cursor];
+    if (HSize == 0) {
+      return TRUE;
+    }
+    HSum = Rom[Cursor + 1];
+    if ((HSize < 24) || ((Cursor + 2 + HSize) > RomSize)) {
+      return FALSE;
+    }
+    Calc = 0;
+    for (Index = 0; Index < HSize; Index++) {
+      Calc += Rom[Cursor + 2 + Index];
+    }
+    if ((Calc & 0xFFu) != HSum) {
+      return FALSE;
+    }
+    Packed   = VtxLe32 (Rom + Cursor + 7);
+    Original = VtxLe32 (Rom + Cursor + 11);
+    TypeId   = VtxLe16 (Rom + Cursor + 17);
+    if ((Cursor + 2 + HSize + Packed) > RomSize) {
+      return FALSE;
+    }
+    if (*MemberCount < MemberCapacity) {
+      Members[*MemberCount].HeaderOffset = Cursor;
+      Members[*MemberCount].DataOffset   = Cursor + 2 + HSize;
+      Members[*MemberCount].PackedSize   = Packed;
+      Members[*MemberCount].OriginalSize = Original;
+      Members[*MemberCount].TypeId       = TypeId;
+      Members[*MemberCount].Lh5          = VtxEqual (Rom + Cursor + 2,
+                                                     (CONST UINT8 *)"-lh5-", 5);
+      (*MemberCount)++;
+    }
+
+    //
+    // Next header: the first candidate after the payload whose marker and
+    // header sum both validate.  A zero byte right after a payload is filler,
+    // not necessarily the end of the table, so it is not treated as a
+    // terminator here: the loop above stops when it reaches a header whose
+    // headerSize is zero, and this walk stops when no candidate validates.
+    //
+    {
+      UINT32  End;
+      UINT32  Next;
+
+      End  = Cursor + 2 + HSize + Packed;
+      Next = VTX_OFFSET_NONE;
+      for (Gap = 0; Gap <= 3; Gap++) {
+        UINT32  Candidate;
+        UINT32  Sum;
+
+        Candidate = End + Gap;
+        if ((Candidate + 24) > RomSize) {
+          continue;
+        }
+        if (!VtxEqual (Rom + Candidate + 2, (CONST UINT8 *)"-lh5-", 5) &&
+            !VtxEqual (Rom + Candidate + 2, (CONST UINT8 *)"-lh0-", 5))
+        {
+          continue;
+        }
+        Sum = 0;
+        for (Index = 0; Index < Rom[Candidate]; Index++) {
+          Sum += Rom[Candidate + 2 + Index];
+        }
+        if ((Sum & 0xFFu) == Rom[Candidate + 1]) {
+          Next = Candidate;
+          break;
+        }
+      }
+      if (Next == VTX_OFFSET_NONE) {
+        return TRUE;
+      }
+      Cursor = Next;
+    }
+  }
+}
+
+/**
+  The Award 0x2E/0x2F checksum.
+
+  The loop is `xor bx,bx; xor ah,ah; mov cl,<start>` ... `cmp cl,<stop>; jne`
+  summing `CMOS[cl & 0x7F]`, followed by the store sequence
+  `mov al,<hi>; out 0x70,al; in al,0x71; mov ah,al; mov al,<lo>`.
+
+  Both measured ROMs carry it byte-for-byte at E000:EF40 (ROM 0x1EEF40); it is
+  the routine docs/CMOS_TOGGLE_DESIGN.md section 3.1 decodes.  The coverage
+  comes from the loop's own immediates: start = start & 0x7F, last =
+  (stop & 0x7F) - 1, storage = the two `mov al,<imm8>` immediates & 0x7F.
+**/
+STATIC
+BOOLEAN
+AwardFindChecksum (
+  IN  CONST UINT8       *Rom,
+  IN  UINT32            RomSize,
+  OUT VTX_ROM_ANALYSIS  *Result
+  )
+{
+  static CONST UINT8  Loop[] = {
+    0x33, 0xDB,             // xor bx,bx
+    0x32, 0xE4,             // xor ah,ah
+    0xB1, 0x00,             // mov cl,<start>
+    0x8A, 0xC1,             // mov al,cl
+    0xE6, 0x70,             // out 0x70,al
+    0xE4, 0x71,             // in  al,0x71
+    0x03, 0xD8,             // add bx,ax
+    0xFE, 0xC1,             // inc cl
+    0x80, 0xF9, 0x00,       // cmp cl,<stop>
+    0x75, 0xF1              // jne
+  };
+  UINT32   At;
+  UINT32   Index;
+  UINT32   Start;
+  UINT32   Stop;
+  UINT32   StoreAt;
+  UINT32   Hi;
+  UINT32   Lo;
+  UINT8    Pattern[sizeof (Loop)];
+
+  At = 0;
+  for (;;) {
+    At = VtxFind (Rom, RomSize, (CONST UINT8 *)"\x33\xDB\x32\xE4\xB1", 5, At, RomSize);
+    if (At == VTX_OFFSET_NONE) {
+      return FALSE;
+    }
+    if ((At + sizeof (Loop)) > RomSize) {
+      return FALSE;
+    }
+    VtxCopy (Pattern, Loop, sizeof (Loop));
+    Pattern[5]  = Rom[At + 5];
+    Pattern[18] = Rom[At + 18];
+    if (VtxEqual (Rom + At, Pattern, sizeof (Pattern))) {
+      break;
+    }
+    At++;
+  }
+
+  Start = (UINT32)(Rom[At + 5] & 0x7Fu);
+  Stop  = (UINT32)(Rom[At + 18] & 0x7Fu);
+  if ((Stop <= Start) || (Stop > 0xFF)) {
+    return FALSE;
+  }
+
+  //
+  // The store sequence immediately after the loop.  Only a checksum routine
+  // has `mov al,<hi>; out 0x70; in al,0x71; mov ah,al; mov al,<hi+1>` there.
+  //
+  StoreAt = VTX_OFFSET_NONE;
+  for (Index = (UINT32)(At + sizeof (Loop)); (Index + 9) < RomSize; Index++) {
+    if ((Rom[Index] == 0xB0) && (Rom[Index + 2] == 0xE6) && (Rom[Index + 3] == 0x70) &&
+        (Rom[Index + 4] == 0xE4) && (Rom[Index + 5] == 0x71) && (Rom[Index + 6] == 0x8A) &&
+        (Rom[Index + 7] == 0xE0) && (Rom[Index + 8] == 0xB0))
+    {
+      StoreAt = Index;
+      break;
+    }
+  }
+  if (StoreAt == VTX_OFFSET_NONE) {
+    return FALSE;
+  }
+  Hi = (UINT32)(Rom[StoreAt + 1] & 0x7Fu);
+  Lo = (UINT32)(Rom[StoreAt + 9] & 0x7Fu);
+  if ((Hi + 1 != Lo) || (Hi > 0xFE)) {
+    return FALSE;
+  }
+
+  VtxZero (&Result->Checksums[0], sizeof (Result->Checksums[0]));
+  Result->Checksums[0].Kind        = VTX_CHECKSUM_AWARD_2E2F;
+  Result->Checksums[0].StorageHi   = (UINT8)Hi;
+  Result->Checksums[0].StorageLo   = (UINT8)Lo;
+  Result->Checksums[0].Start       = (UINT8)Start;
+  Result->Checksums[0].End         = (UINT8)(Stop - 1);
+  Result->Checksums[0].Site        = At;
+  Result->Checksums[0].LastSummed  = (UINT8)(Stop - 1);
+  Result->Checksums[0].BytesSummed = (UINT16)(Stop - Start);
+  Result->ChecksumCount            = 1;
+  Result->AwardChecksumRomOffset   = At;
+  AddEvidence (Result, "award.checksum.loop", At, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               Start, Stop - 1);
+  AddEvidence (Result, "award.checksum.store", StoreAt, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               Hi, Lo);
+  return TRUE;
+}
+
+/**
+  Parse the caller's F-segment dump for the 25-byte ItemAward record whose label
+  is the VT-x item.
+
+  Record layout (docs/AWARD_PHOENIX_VTX_TRACE.md section 6.1, recovered from
+  awdbedit's source; the layout is a fact, this parser is ours):
+
+    +0x00 u16 status          +0x02 u16 pointerToHeader  +0x08 u8  cmosIndex
+    +0x09 u16 cmosMask        +0x0D u16 itemMinIndex     +0x0F u16 itemMaxIndex
+    +0x11 u8  x               +0x12 u8  y                 +0x13 u16 biosDefaultIdx
+    +0x15 u16 setupDefaultIdx +0x17 u16 pointerToHelp     = 25 bytes, packed
+
+  The two string pointers are offsets from the F-segment base, which is why
+  they only resolve in an expanded image: the raw ROM stores the table
+  relocated.
+**/
+STATIC
+BOOLEAN
+AwardFindItem (
+  IN  CONST UINT8          *FSegment,
+  IN  UINT32               FSegSize,
+  OUT UINT32               *RecordOffset,
+  OUT UINT32               *LabelOffset,
+  OUT UINT16               *Status,
+  OUT UINT8                *CmosIndex,
+  OUT UINT16               *CmosMask,
+  OUT UINT8                *BiosDefault,
+  OUT UINT8                *SetupDefault,
+  OUT BOOLEAN              *Ambiguous,
+  IN  OUT VTX_ROM_ANALYSIS *Result
+  )
+{
+  UINT32  HitCount;
+  UINT32  HitRecord;
+  UINT32  HitLabel;
+  UINT32  SearchFrom;
+  UINT32  At;
+
+  *Ambiguous = FALSE;
+  HitCount   = 0;
+  HitRecord  = VTX_OFFSET_NONE;
+  HitLabel   = VTX_OFFSET_NONE;
+
+  //
+  // Candidate labels are complete strings that satisfy the title grammar
+  // (VtxFindTitleString).  That is what rejects the help text: the help string
+  // is one long "When enabled, ..." sentence, not a title.  A record only
+  // counts when its *Name* pointer is the label; a record whose Help pointer
+  // happens to aim at the same word is not evidence for the item.
+  //
+  SearchFrom = 0;
+  while (VtxFindTitleString (FSegment, FSegSize, SearchFrom, &At)) {
+    UINT32  Phase;
+
+    //
+    // Every 25-byte phase is tried: the table start is not assumed, and the
+    // record shape below is what rejects a random byte triple.
+    //
+    for (Phase = 0; Phase < 25; Phase++) {
+      UINT32  Offset;
+
+      for (Offset = Phase; (Offset + 25) <= FSegSize; Offset += 25) {
+        UINT16  Name;
+        UINT16  Help;
+        UINT16  ItemMin;
+        UINT16  ItemMax;
+        UINT16  BiosDef;
+        UINT16  SetupDef;
+        UINT8   X;
+        UINT8   Y;
+
+        Name = VtxLe16 (FSegment + Offset + 0x02);
+        if (Name != At) {
+          continue;
+        }
+        if ((Name == 0) || (Name == 0xFFFF)) {
+          continue;
+        }
+        Help     = VtxLe16 (FSegment + Offset + 0x17);
+        ItemMin  = VtxLe16 (FSegment + Offset + 0x0D);
+        ItemMax  = VtxLe16 (FSegment + Offset + 0x0F);
+        BiosDef  = VtxLe16 (FSegment + Offset + 0x13);
+        SetupDef = VtxLe16 (FSegment + Offset + 0x15);
+        X        = FSegment[Offset + 0x11];
+        Y        = FSegment[Offset + 0x12];
+        if ((X >= 80) || (Y >= 25)) {
+          continue;
+        }
+        if ((BiosDef > 0x100) || (SetupDef > 0x100)) {
+          continue;
+        }
+        if ((ItemMax != 0xFFFF) && (ItemMin > ItemMax)) {
+          continue;
+        }
+        if ((Help != 0xFFFF) && (Help >= FSegSize)) {
+          continue;
+        }
+        if (HitCount == 0) {
+          HitRecord = Offset;
+          HitLabel  = At;
+          HitCount  = 1;
+        } else if (HitRecord != Offset) {
+          AddEvidence (Result, "award.item.ambiguous", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+                       Offset, HitRecord, 0);
+          *Ambiguous = TRUE;
+          return FALSE;
+        }
+      }
+    }
+    SearchFrom = At + 1;
+  }
+
+  if (HitCount == 0) {
+    return FALSE;
+  }
+  *RecordOffset = HitRecord;
+  *LabelOffset  = HitLabel;
+  *Status       = VtxLe16 (FSegment + HitRecord + 0x00);
+  *CmosIndex    = FSegment[HitRecord + 0x08];
+  *CmosMask     = VtxLe16 (FSegment + HitRecord + 0x09);
+  *BiosDefault  = (UINT8)VtxLe16 (FSegment + HitRecord + 0x13);
+  *SetupDefault = (UINT8)VtxLe16 (FSegment + HitRecord + 0x15);
+  AddEvidence (Result, "award.item.record", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               HitRecord, *Status, *CmosIndex);
+  AddEvidence (Result, "award.item.label", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               HitLabel, 0, 0);
+  return TRUE;
+}
+
+#define VTX_AWARD_MAX_GROUPS  32
+
+/**
+  Find one LHA member by its type id.
+**/
+STATIC
+BOOLEAN
+AwardMemberByType (
+  IN  CONST VTX_AWARD_MEMBER  *Members,
+  IN  UINT32                  MemberCount,
+  IN  UINT16                  TypeId,
+  OUT UINT32                  *Index
+  )
+{
+  UINT32  At;
+
+  for (At = 0; At < MemberCount; At++) {
+    if (Members[At].TypeId == TypeId) {
+      *Index = At;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
+  Parse the `_EN_CODE.BIN` group directory.
+
+  `_EN_CODE.BIN` is a string pool split into groups; the directory is at the
+  start of the decoded member (proved on both Dell builds, and on the guide's
+  LZH module layout - the first bytes of a decoded Award string module are a
+  count and a table, not text):
+
+    +0x10 u16  group count            (0x11 = 17 in both Dell builds)
+    +0x12 u16  groupCount table offsets, each relative to the member start
+
+  Each group table is ``u16 string count`` followed by ``count`` u16 string
+  offsets.  A string is NUL-terminated.
+
+  This is the index space the item records use: a record's label selector is
+  ``(index, group)``, a byte pair, not a relocated pointer.  That is why a
+  25-byte scan for record-shaped bytes can find the table at all - and why the
+  old "pointers do not resolve" test was the wrong test on this core.
+**/
+STATIC
+BOOLEAN
+AwardEnGroupDirectory (
+  IN  CONST UINT8  *En,
+  IN  UINT32       EnSize,
+  OUT UINT32       *Tables,
+  OUT UINT32       *GroupCount
+  )
+{
+  UINT32  Count;
+  UINT32  At;
+
+  if (EnSize < 0x12) {
+    return FALSE;
+  }
+  Count = VtxLe16 (En + 0x10);
+  if ((Count == 0) || (Count > VTX_AWARD_MAX_GROUPS)) {
+    return FALSE;
+  }
+  if ((0x12u + Count * 2u) > EnSize) {
+    return FALSE;
+  }
+  for (At = 0; At < Count; At++) {
+    UINT32  Table;
+
+    Table = VtxLe16 (En + 0x12 + At * 2);
+    if ((Table + 2) > EnSize) {
+      return FALSE;
+    }
+    Tables[At] = Table;
+  }
+  *GroupCount = Count;
+  return TRUE;
+}
+
+/**
+  Return one string of one `_EN_CODE.BIN` group, as (offset, length).
+**/
+STATIC
+BOOLEAN
+AwardGroupString (
+  IN  CONST UINT8  *En,
+  IN  UINT32       EnSize,
+  IN  UINT32       Table,
+  IN  UINT32       Index,
+  OUT UINT32       *Offset,
+  OUT UINT32       *Length
+  )
+{
+  UINT32  Count;
+  UINT32  Start;
+  UINT32  End;
+
+  if ((Table + 2) > EnSize) {
+    return FALSE;
+  }
+  Count = VtxLe16 (En + Table);
+  if (Index >= Count) {
+    return FALSE;
+  }
+  if ((Table + 2 + (Index + 1) * 2) > EnSize) {
+    return FALSE;
+  }
+  Start = VtxLe16 (En + Table + 2 + Index * 2);
+  if (Start >= EnSize) {
+    return FALSE;
+  }
+  End = Start;
+  while ((End < EnSize) && (En[End] != 0)) {
+    End++;
+  }
+  if (End >= EnSize) {
+    return FALSE;
+  }
+  *Offset = Start;
+  *Length = End - Start;
+  return TRUE;
+}
+
+/**
+  Find the VT-x item's label selector in `_EN_CODE.BIN`.
+
+  The label is the title, so it must satisfy the same title grammar the
+  F-segment route uses (VtxTitleIsVtx) - that is what rejects the help
+  sentence, which is the next string in the same group and contains
+  "Vanderpool Technology".
+
+  On success ``*Group``/``*Index`` is the selector a record must carry, and
+  the help selector is the following string in the same group when it exists
+  (``*HelpFound``).
+**/
+STATIC
+BOOLEAN
+AwardFindVtSelector (
+  IN  CONST UINT8  *En,
+  IN  UINT32       EnSize,
+  OUT UINT8        *Group,
+  OUT UINT8        *Index,
+  OUT UINT32       *StringOffset,
+  OUT UINT8        *HelpGroup,
+  OUT UINT8        *HelpIndex,
+  OUT UINT32       *HelpOffset,
+  OUT BOOLEAN      *HelpFound,
+  OUT BOOLEAN      *Ambiguous
+  )
+{
+  UINT32   Tables[VTX_AWARD_MAX_GROUPS];
+  UINT32   GroupCount;
+  UINT32   At;
+  UINT32   Item;
+  UINT32   Offset;
+  UINT32   Length;
+  BOOLEAN  Found;
+
+  *HelpFound = FALSE;
+  *Ambiguous = FALSE;
+  Found      = FALSE;
+
+  if (!AwardEnGroupDirectory (En, EnSize, Tables, &GroupCount)) {
+    return FALSE;
+  }
+  for (At = 0; At < GroupCount; At++) {
+    UINT32  Count;
+
+    Count = VtxLe16 (En + Tables[At]);
+    for (Item = 0; Item < Count; Item++) {
+      if (!AwardGroupString (En, EnSize, Tables[At], Item, &Offset, &Length)) {
+        continue;
+      }
+      if (!VtxTitleIsVtx (En + Offset, Length)) {
+        continue;
+      }
+      if (Found) {
+        *Ambiguous = TRUE;
+        return FALSE;
+      }
+      Found          = TRUE;
+      *Group         = (UINT8)At;
+      *Index         = (UINT8)Item;
+      *StringOffset  = Offset;
+      if (AwardGroupString (En, EnSize, Tables[At], Item + 1, &Offset, &Length)) {
+        *HelpFound  = TRUE;
+        *HelpGroup  = (UINT8)At;
+        *HelpIndex  = (UINT8)(Item + 1);
+        *HelpOffset = Offset;
+      }
+    }
+  }
+  return Found;
+}
+
+/**
+  The ROM route: recover the VT-x item from the image alone.
+
+  The 25-byte records live in `_ITEM.BIN` (type 0x40B5), which POST expands;
+  the label and help strings live in `_EN_CODE.BIN` (type 0x4029).  Decoding
+  both with the image's own LH5 codec and matching a record's byte-pair
+  selector against the title found in the string pool needs no F-segment.
+
+  Record layout (same 25 bytes the setup code walks with `add bx,0x19`):
+
+    +0x00 u16 status            +0x02 u8 index  +0x03 u8 group  (label selector)
+    +0x04 u16 chipRegIndex      +0x06 u16 chipRegMask
+    +0x08 u8  cmosIndex         +0x09 u16 cmosMask (unaligned, as awdbedit has it)
+    +0x0B u16 option selector   +0x0D u16 itemMinIndex  +0x0F u16 itemMaxIndex
+    +0x13 u16 biosDefaultIdx    +0x15 u16 setupDefaultIdx
+    +0x17 u16 help selector (index, group)
+
+  Records are 16-byte aligned within a page, and pages are 16-byte aligned,
+  so the phase is recovered by trying every 25-byte phase, not assumed.
+**/
+STATIC
+BOOLEAN
+AwardFindItemInRom (
+  IN  CONST UINT8            *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                 MemberCount,
+  IN  VTX_WORKSPACE          *Work,
+  OUT UINT32                 *RecordOffset,
+  OUT UINT32                 *LabelOffset,
+  OUT UINT16                 *Status,
+  OUT UINT8                  *CmosIndex,
+  OUT UINT16                 *CmosMask,
+  OUT UINT8                  *BiosDefault,
+  OUT UINT8                  *SetupDefault,
+  OUT UINT16                 *ItemMin,
+  OUT UINT16                 *ItemMax,
+  OUT BOOLEAN                *Ambiguous,
+  IN  OUT VTX_ROM_ANALYSIS   *Result
+  )
+{
+  UINT32         ItemMember;
+  UINT32         EnMember;
+  UINT32         ItemSize;
+  UINT32         EnSize;
+  UINT32         Consumed;
+  UINT8          Group;
+  UINT8          Index;
+  UINT8          HelpGroup;
+  UINT8          HelpIndex;
+  UINT32         StringOffset;
+  UINT32         HelpOffset;
+  BOOLEAN        HelpFound;
+  BOOLEAN        SelectorAmbiguous;
+  UINT16         WantLabel;
+  UINT16         WantHelp;
+  UINT32         Phase;
+  UINT32         At;
+  UINT32         Hits;
+  UINT32         HitOffset;
+  VTX_LH5_STATUS Lh5Status;
+  CONST UINT8    *Item;
+
+  *Ambiguous = FALSE;
+
+  if (!AwardMemberByType (Members, MemberCount, 0x4029, &EnMember)) {
+    return FALSE;
+  }
+  if (!AwardMemberByType (Members, MemberCount, 0x40B5, &ItemMember)) {
+    return FALSE;
+  }
+  if ((!Members[EnMember].Lh5) || (!Members[ItemMember].Lh5)) {
+    return FALSE;
+  }
+  EnSize   = Members[EnMember].OriginalSize;
+  ItemSize = Members[ItemMember].OriginalSize;
+  if ((EnSize > Work->DecodeSize) || (ItemSize > Work->DecodeSize)) {
+    Refuse (Result, VTX_REFUSED_WORKSPACE_SMALL,
+            "the Award string/item member does not fit the decode buffer");
+    return FALSE;
+  }
+
+  //
+  // The string pool first: it yields the selector, then the buffer is reused
+  // for the item module.
+  //
+  Lh5Status = Lh5Decode (Rom + Members[EnMember].DataOffset,
+                         Members[EnMember].PackedSize,
+                         Work->DecodeBuffer, EnSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  if (!AwardFindVtSelector (Work->DecodeBuffer, EnSize, &Group, &Index,
+                            &StringOffset, &HelpGroup, &HelpIndex, &HelpOffset,
+                            &HelpFound, &SelectorAmbiguous))
+  {
+    *Ambiguous = SelectorAmbiguous;
+    return FALSE;
+  }
+  WantLabel = (UINT16)(((UINT16)Group << 8) | Index);
+  WantHelp  = (UINT16)(((UINT16)HelpGroup << 8) | HelpIndex);
+
+  Lh5Status = Lh5Decode (Rom + Members[ItemMember].DataOffset,
+                         Members[ItemMember].PackedSize,
+                         Work->DecodeBuffer, ItemSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  Item = Work->DecodeBuffer;
+
+  Hits      = 0;
+  HitOffset = 0;
+  for (Phase = 0; Phase < 25; Phase++) {
+    for (At = Phase; (At + 25) <= ItemSize; At += 25) {
+      UINT16  Mask;
+      UINT16  Min;
+      UINT16  Max;
+      UINT16  BiosDef;
+      UINT16  SetupDef;
+
+      if (VtxLe16 (Item + At + 2) != WantLabel) {
+        continue;
+      }
+      Mask = VtxLe16 (Item + At + 9);
+      if (Mask == 0) {
+        continue;
+      }
+      Min      = VtxLe16 (Item + At + 0x0D);
+      Max      = VtxLe16 (Item + At + 0x0F);
+      BiosDef  = VtxLe16 (Item + At + 0x13);
+      SetupDef = VtxLe16 (Item + At + 0x15);
+      if ((Max != 0xFFFF) && ((Min > Max) || (BiosDef > Max) || (SetupDef > Max))) {
+        continue;
+      }
+      //
+      // The help selector is the second half of the identity when the pool
+      // gives us one; requiring it turns a 1-in-65536 selector match into a
+      // two-field match.
+      //
+      if (HelpFound && (VtxLe16 (Item + At + 0x17) != WantHelp)) {
+        continue;
+      }
+      Hits++;
+      HitOffset = At;
+    }
+  }
+
+  if (Hits == 0) {
+    return FALSE;
+  }
+  if (Hits > 1) {
+    *Ambiguous = TRUE;
+    return FALSE;
+  }
+
+  *RecordOffset = HitOffset;
+  *LabelOffset  = StringOffset;
+  *Status       = VtxLe16 (Item + HitOffset);
+  *CmosIndex    = Item[HitOffset + 8];
+  *CmosMask     = VtxLe16 (Item + HitOffset + 9);
+  *BiosDefault  = (UINT8)VtxLe16 (Item + HitOffset + 0x13);
+  *SetupDefault = (UINT8)VtxLe16 (Item + HitOffset + 0x15);
+  *ItemMin      = VtxLe16 (Item + HitOffset + 0x0D);
+  *ItemMax      = VtxLe16 (Item + HitOffset + 0x0F);
+  Result->AwardItemModuleOffset  = HitOffset;
+  Result->AwardLabelModuleOffset = StringOffset;
+  AddEvidence (Result, "award.item.rom_record", Members[ItemMember].HeaderOffset,
+               VTX_OFFSET_NONE, HitOffset, *Status, *CmosIndex);
+  AddEvidence (Result, "award.item.rom_selector", Members[EnMember].HeaderOffset,
+               VTX_OFFSET_NONE, StringOffset, WantLabel, WantHelp);
+  return TRUE;
+}
+
+//
+// Gigabyte's 6.00PG builds do not carry a 0x40B5 `_ITEM.BIN` member.  They
+// embed the 25-byte records and their page table in the F-segment half of the
+// 0x5000 System BIOS member: the 131072-byte component is E000:0000..E000:FFFF
+// followed by F000:0000..F000:FFFF, the page-table pointer is the u16 at
+// member offset 0x1F85D (F000:F85D), and the 6-byte page entries address
+// records at F000:start.  The walker itself is the `add bx,0x19` loop at
+// F000:0CF6/0F6B (or the equivalent in awardext.rom) - the record shape is
+// unchanged.
+//
+#define VTX_AWARD_FSEG_BASE       0x10000u
+#define VTX_AWARD_FSEG_PAGE_PTR   0x1F85Du
+
+/**
+  The embedded-table ROM route: find the VT-x record in the 0x5000 F-segment
+  half, following the image's own page table.
+
+  This is not a heuristic on record shape.  The selector in `_EN_CODE.BIN`
+  (the same byte pair the `_ITEM.BIN` route uses) must match at +2 and the help
+  selector at +0x17, and the record must sit inside a page the table names.
+**/
+STATIC
+BOOLEAN
+AwardFindItemInEmbeddedTable (
+  IN  CONST UINT8            *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                 MemberCount,
+  IN  UINT32                 SystemBios,
+  IN  VTX_WORKSPACE          *Work,
+  OUT UINT32                 *RecordOffset,
+  OUT UINT32                 *LabelOffset,
+  OUT UINT16                 *Status,
+  OUT UINT8                  *CmosIndex,
+  OUT UINT16                 *CmosMask,
+  OUT UINT8                  *BiosDefault,
+  OUT UINT8                  *SetupDefault,
+  OUT UINT16                 *ItemMin,
+  OUT UINT16                 *ItemMax,
+  OUT BOOLEAN                *Ambiguous,
+  IN  OUT VTX_ROM_ANALYSIS   *Result
+  )
+{
+  UINT32         EnMember;
+  UINT32         EnSize;
+  UINT32         SysSize;
+  UINT32         Consumed;
+  UINT32         Ptr;
+  UINT32         At;
+  UINT32         Row;
+  UINT32         Hit;
+  UINT32         Hits;
+  UINT32         HitOffset;
+  UINT32         Start;
+  UINT32         End;
+  UINT8          Group;
+  UINT8          Index;
+  UINT8          HelpGroup;
+  UINT8          HelpIndex;
+  UINT32         StringOffset;
+  UINT32         HelpOffset;
+  BOOLEAN        HelpFound;
+  BOOLEAN        SelectorAmbiguous;
+  UINT16         WantLabel;
+  UINT16         WantHelp;
+  VTX_LH5_STATUS Lh5Status;
+  CONST UINT8    *Sys;
+
+  *Ambiguous = FALSE;
+
+  if (!AwardMemberByType (Members, MemberCount, 0x4029, &EnMember)) {
+    return FALSE;
+  }
+  if (!Members[EnMember].Lh5) {
+    return FALSE;
+  }
+  EnSize = Members[EnMember].OriginalSize;
+  if (EnSize > Work->DecodeSize) {
+    Refuse (Result, VTX_REFUSED_WORKSPACE_SMALL,
+            "the Award string member does not fit the decode buffer");
+    return FALSE;
+  }
+
+  Lh5Status = Lh5Decode (Rom + Members[EnMember].DataOffset,
+                         Members[EnMember].PackedSize,
+                         Work->DecodeBuffer, EnSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  if (!AwardFindVtSelector (Work->DecodeBuffer, EnSize, &Group, &Index,
+                            &StringOffset, &HelpGroup, &HelpIndex, &HelpOffset,
+                            &HelpFound, &SelectorAmbiguous))
+  {
+    *Ambiguous = SelectorAmbiguous;
+    return FALSE;
+  }
+  WantLabel = (UINT16)(((UINT16)Group << 8) | Index);
+  WantHelp  = (UINT16)(((UINT16)HelpGroup << 8) | HelpIndex);
+
+  SysSize = Members[SystemBios].OriginalSize;
+  if ((SysSize < (VTX_AWARD_FSEG_PAGE_PTR + 2)) ||
+      (SysSize > Work->DecodeSize)) {
+    return FALSE;
+  }
+  Lh5Status = Lh5Decode (Rom + Members[SystemBios].DataOffset,
+                         Members[SystemBios].PackedSize,
+                         Work->DecodeBuffer, SysSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  Sys = Work->DecodeBuffer;
+
+  Ptr = VtxLe16 (Sys + VTX_AWARD_FSEG_PAGE_PTR);
+  if ((Ptr == 0) || (Ptr >= 0xFFF0u)) {
+    return FALSE;
+  }
+  At = VTX_AWARD_FSEG_BASE + Ptr;
+  if ((At + 6) > SysSize) {
+    return FALSE;
+  }
+
+  Hits      = 0;
+  HitOffset = 0;
+  for (Row = 0; Row < 64; Row++) {
+    if ((At + 6) > SysSize) {
+      return FALSE;
+    }
+    Start = VtxLe16 (Sys + At);
+    End   = VtxLe16 (Sys + At + 2);
+    if (Start == 0xFFFF) {
+      break;
+    }
+    //
+    // A page range is [start, end) in F-segment offsets, and the ROM's own
+    // walker steps it with `add bx,0x19`; anything else is not this table.
+    //
+    if ((End < Start) || (((End - Start) % 25u) != 0) || (End > 0x10000u)) {
+      return FALSE;
+    }
+    if ((End != Start) && ((VTX_AWARD_FSEG_BASE + End) > SysSize)) {
+      return FALSE;
+    }
+    if (End != Start) {
+      for (Hit = (VTX_AWARD_FSEG_BASE + Start);
+           (Hit + 25) <= (VTX_AWARD_FSEG_BASE + End);
+           Hit += 25) {
+        UINT16  Mask;
+        UINT16  Min;
+        UINT16  Max;
+        UINT16  BiosDef;
+        UINT16  SetupDef;
+
+        if (VtxLe16 (Sys + Hit + 2) != WantLabel) {
+          continue;
+        }
+        Mask = VtxLe16 (Sys + Hit + 9);
+        if (Mask == 0) {
+          continue;
+        }
+        Min      = VtxLe16 (Sys + Hit + 0x0D);
+        Max      = VtxLe16 (Sys + Hit + 0x0F);
+        BiosDef  = VtxLe16 (Sys + Hit + 0x13);
+        SetupDef = VtxLe16 (Sys + Hit + 0x15);
+        if ((Max != 0xFFFF) &&
+            ((Min > Max) || (BiosDef > Max) || (SetupDef > Max))) {
+          continue;
+        }
+        if (HelpFound && (VtxLe16 (Sys + Hit + 0x17) != WantHelp)) {
+          continue;
+        }
+        Hits++;
+        HitOffset = Hit;
+      }
+    }
+    At += 6;
+  }
+
+  if (Hits == 0) {
+    return FALSE;
+  }
+  if (Hits > 1) {
+    *Ambiguous = TRUE;
+    return FALSE;
+  }
+
+  *RecordOffset = HitOffset;
+  *LabelOffset  = StringOffset;
+  *Status       = VtxLe16 (Sys + HitOffset);
+  *CmosIndex    = Sys[HitOffset + 8];
+  *CmosMask     = VtxLe16 (Sys + HitOffset + 9);
+  *BiosDefault  = (UINT8)VtxLe16 (Sys + HitOffset + 0x13);
+  *SetupDefault = (UINT8)VtxLe16 (Sys + HitOffset + 0x15);
+  *ItemMin      = VtxLe16 (Sys + HitOffset + 0x0D);
+  *ItemMax      = VtxLe16 (Sys + HitOffset + 0x0F);
+  Result->AwardItemModuleOffset  = HitOffset;
+  Result->AwardLabelModuleOffset = StringOffset;
+  AddEvidence (Result, "award.item.embedded_record", Members[SystemBios].HeaderOffset,
+               Members[SystemBios].DataOffset, HitOffset, *Status, *CmosIndex);
+  AddEvidence (Result, "award.item.rom_selector", Members[EnMember].HeaderOffset,
+               VTX_OFFSET_NONE, StringOffset, WantLabel, WantHelp);
+  return TRUE;
+}
+
+/**
+  Locate the core banner and its optional version suffix.
+
+  The banner is a prefix plus an optional suffix, not one exact string: the
+  Phoenix-Award builds print `Phoenix - AwardBIOS v6.00PG`, while Gigabyte's
+  945-era Award build prints `Award Modular BIOS v6.00PG`.  Both prefixes
+  identify the same Award 6.00PG family, and whatever suffix follows the
+  prefix is reported verbatim in BiosVersion.
+
+  The suffix is optional.  A build that carries the prefix and no version is
+  still Award - its container, end marker and 0x2E/0x2F checksum are the
+  structural evidence - so the version string is left empty rather than
+  invented, and the analysis continues to the same refusal gates as any other
+  Award image.
+
+  Returns NULL when neither prefix is present, or the prefix length when one is.
+**/
+STATIC
+CONST UINT8 *
+AwardFindBanner (
+  IN  CONST UINT8  *Data,
+  IN  UINT32       DataSize,
+  OUT UINT32       *PrefixLen
+  )
+{
+  static CONST CHAR8 *Prefixes[2] = {
+    "Phoenix - AwardBIOS",
+    "Award Modular BIOS"
+  };
+  UINT32       Index;
+  CONST UINT8  *Banner;
+
+  *PrefixLen = 0;
+  for (Index = 0; Index < 2; Index++) {
+    Banner = VtxFindText (Data, DataSize, Prefixes[Index]);
+    if (Banner != NULL) {
+      *PrefixLen = VtxTextLen (Prefixes[Index]);
+      return Banner;
+    }
+  }
+  return NULL;
+}
+
+STATIC
+BOOLEAN
+AwardAnalyse (
+  IN  CONST UINT8       *Rom,
+  IN  UINT32            RomSize,
+  IN  CONST UINT8       *FSegment,
+  IN  UINTN             FSegmentSize,
+  IN  VTX_WORKSPACE     *Work,
+  OUT VTX_ROM_ANALYSIS  *Result
+  )
+{
+  VTX_AWARD_MEMBER  Members[64];
+  UINT32            MemberCount;
+  UINT32            TableOffset;
+  UINT32            Index;
+  UINT32            SystemBios;
+  CONST UINT8       *Banner;
+  UINT32            PrefixLen;
+  UINT32            Suffix;
+  UINT32            VersionLen;
+  CONST UINT8       *Data;
+  UINT32            DataSize;
+  UINT32            Consumed;
+  VTX_LH5_STATUS    Lh5Status;
+  UINT32            RecOffset;
+  UINT32            LabelOffset;
+  UINT16            Status;
+  UINT8             CmosIndex;
+  UINT16            CmosMask;
+  UINT8             BiosDefault;
+  UINT8             SetupDefault;
+  UINT16            ItemMin;
+  UINT16            ItemMax;
+  UINT32            TargetByte;
+  UINT8             Bit;
+  UINT8             Width;
+  BOOLEAN           Ambiguous;
+
+  Result->Core = VTX_CORE_PHOENIX_AWARD_600PG;
+  VtxSetText (Result->Vendor, sizeof (Result->Vendor), (CONST UINT8 *)"Phoenix-Award", 14);
+  ItemMin = 0;
+  ItemMax = 0;
+
+  //
+  // The end markers were already checked by the caller's classification, but
+  // re-check here so this routine is safe on its own.
+  //
+  if (!AwardIsAward (Rom, RomSize)) {
+    Refuse (Result, VTX_REFUSED_AWARD_NOT_AWARD,
+            "the image does not carry the Award end-marker signature");
+    return FALSE;
+  }
+  AddEvidence (Result, "award.end_marker", RomSize - 16, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               RomSize, 0);
+
+  if (!AwardWalkMembers (Rom, RomSize, Members, 64, &MemberCount, &TableOffset)) {
+    Refuse (Result, VTX_REFUSED_AWARD_NO_SYSTEM_BIOS,
+            "the LHA member table does not walk");
+    return FALSE;
+  }
+  Result->AwardMemberCount = MemberCount;
+  AddEvidence (Result, "award.member_table", TableOffset, VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               MemberCount, 0);
+
+  //
+  // The System BIOS component (type 0x5000) carries the core banner.  The core
+  // is identified from the decoded banner, never from a file name.
+  //
+  SystemBios = VTX_OFFSET_NONE;
+  for (Index = 0; Index < MemberCount; Index++) {
+    if (Members[Index].TypeId == 0x5000) {
+      SystemBios = Index;
+      break;
+    }
+  }
+  if (SystemBios == VTX_OFFSET_NONE) {
+    Refuse (Result, VTX_REFUSED_AWARD_NO_SYSTEM_BIOS,
+            "no 0x5000 System BIOS component in the member table");
+    return FALSE;
+  }
+  if (!Members[SystemBios].Lh5) {
+    Refuse (Result, VTX_REFUSED_AWARD_NO_SYSTEM_BIOS,
+            "the 0x5000 component is not an -lh5- member");
+    return FALSE;
+  }
+  if (Members[SystemBios].OriginalSize > Work->DecodeSize) {
+    Refuse (Result, VTX_REFUSED_WORKSPACE_SMALL,
+            "the 0x5000 component does not fit the decode buffer");
+    return FALSE;
+  }
+  Lh5Status = Lh5Decode (Rom + Members[SystemBios].DataOffset,
+                         Members[SystemBios].PackedSize,
+                         Work->DecodeBuffer, Members[SystemBios].OriginalSize,
+                         &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    Refuse (Result, VTX_REFUSED_AWARD_NO_SYSTEM_BIOS,
+            "the 0x5000 component failed to decode (LH5)");
+    return FALSE;
+  }
+  Result->AwardSystemBiosRomOffset = Members[SystemBios].DataOffset;
+  Result->AwardSystemBiosSize      = Members[SystemBios].OriginalSize;
+  AddEvidence (Result, "award.system_bios_member", Members[SystemBios].HeaderOffset,
+               Members[SystemBios].DataOffset, VTX_OFFSET_NONE,
+               Members[SystemBios].OriginalSize, Consumed);
+  Data     = Work->DecodeBuffer;
+  DataSize = Members[SystemBios].OriginalSize;
+
+  Banner = AwardFindBanner (Data, DataSize, &PrefixLen);
+  if (Banner == NULL) {
+    Refuse (Result, VTX_REFUSED_AWARD_NO_SYSTEM_BIOS,
+            "the decoded 0x5000 component has no Phoenix/Award banner");
+    return FALSE;
+  }
+  AddEvidence (Result, "award.core_banner", VTX_OFFSET_NONE,
+               Members[SystemBios].DataOffset,
+               (UINT32)(Banner - Data), PrefixLen, 0);
+
+  //
+  // The suffix runs from the byte after the prefix to the NUL the record
+  // carries.  Skip the separating spaces, trim trailing spaces, and report what
+  // is actually there.  A missing suffix is not an error; an explicit
+  // different version is, because the item record layout this module knows is
+  // the 6.00PG one.
+  //
+  Suffix = PrefixLen;
+  while (((Banner + Suffix) < (Data + DataSize)) &&
+         ((Banner[Suffix] == ' ') || (Banner[Suffix] == '\t')))
+  {
+    Suffix++;
+  }
+  VersionLen = 0;
+  while (((Banner + Suffix + VersionLen) < (Data + DataSize)) &&
+         (VersionLen < (sizeof (Result->BiosVersion) - 1)) &&
+         (Banner[Suffix + VersionLen] != 0) && (Banner[Suffix + VersionLen] != 0xFF))
+  {
+    VersionLen++;
+  }
+  while ((VersionLen != 0) &&
+         ((Banner[Suffix + VersionLen - 1] == ' ') ||
+          (Banner[Suffix + VersionLen - 1] == '\t')))
+  {
+    VersionLen--;
+  }
+  if (VersionLen != 0) {
+    VtxSetText (Result->BiosVersion, sizeof (Result->BiosVersion),
+                Banner + Suffix, VersionLen);
+    AddEvidence (Result, "award.banner.version", VTX_OFFSET_NONE,
+                 Members[SystemBios].DataOffset, Suffix, VersionLen, 0);
+    if (!VtxHasText (Banner + Suffix, VersionLen, "6.00PG")) {
+      Refuse (Result, VTX_REFUSED_UNKNOWN_CORE,
+              "the banner names an Award version this module does not know "
+              "(only 6.00PG item records are parsed)");
+      return FALSE;
+    }
+  } else {
+    AddEvidence (Result, "award.banner.version_absent", VTX_OFFSET_NONE,
+                 Members[SystemBios].DataOffset, Suffix, 0, 0);
+  }
+
+  if (!AwardFindChecksum (Rom, RomSize, Result)) {
+    Refuse (Result, VTX_REFUSED_AWARD_NO_CHECKSUM,
+            "the 0x2E/0x2F checksum routine was not located");
+    return FALSE;
+  }
+
+  //
+  // The item records live in `_ITEM.BIN`, which POST expands into a RAM copy
+  // that the setup engine walks.  Two routes reach them:
+  //
+  //   * a live F-segment dump is the runtime truth and is preferred;
+  //   * failing that, the records are recoverable from the ROM alone, because
+  //     `_ITEM.BIN` and `_EN_CODE.BIN` are ordinary `-lh5-` members and the
+  //     record's label reference is a byte-pair selector into the string
+  //     pool, not a relocated pointer.  This is the route that lets the
+  //     analyser answer with only the image.
+  //
+  Result->AwardItemSource = VTX_AWARD_ITEM_NONE;
+
+  if ((FSegment != NULL) && (FSegmentSize != 0)) {
+    if (FSegmentSize > 0x10000u) {
+      FSegmentSize = 0x10000u;
+    }
+
+    if (!AwardFindItem (FSegment, (UINT32)FSegmentSize, &RecOffset, &LabelOffset, &Status,
+                        &CmosIndex, &CmosMask, &BiosDefault, &SetupDefault, &Ambiguous, Result))
+    {
+      if (Ambiguous) {
+        Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
+                "more than one ItemAward record points at the VT-x label");
+      } else {
+        Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
+                "no ItemAward record points at the VT-x label in this F-segment");
+      }
+      return FALSE;
+    }
+    Result->AwardItemSource = VTX_AWARD_ITEM_FSEG;
+    ItemMin = VtxLe16 (FSegment + RecOffset + 0x0D);
+    ItemMax = VtxLe16 (FSegment + RecOffset + 0x0F);
+  } else {
+    BOOLEAN  HaveEn;
+    BOOLEAN  HaveItem;
+    UINT32   Unused;
+
+    HaveEn   = AwardMemberByType (Members, MemberCount, 0x4029, &Unused);
+    HaveItem = AwardMemberByType (Members, MemberCount, 0x40B5, &Unused);
+    if (!AwardFindItemInRom (Rom, Members, MemberCount, Work, &RecOffset, &LabelOffset,
+                             &Status, &CmosIndex, &CmosMask, &BiosDefault, &SetupDefault,
+                             &ItemMin, &ItemMax, &Ambiguous, Result))
+    {
+      //
+      // Gigabyte's layout: no 0x40B5 member; the records live in the 0x5000
+      // F-segment half and are found through that image's page table.  Try it
+      // only when that member exists and the image carries the string pool.
+      //
+      if (!Ambiguous && HaveEn && !HaveItem &&
+          AwardFindItemInEmbeddedTable (Rom, Members, MemberCount, SystemBios, Work,
+                                        &RecOffset, &LabelOffset, &Status, &CmosIndex,
+                                        &CmosMask, &BiosDefault, &SetupDefault,
+                                        &ItemMin, &ItemMax, &Ambiguous, Result))
+      {
+        Result->AwardItemSource = VTX_AWARD_ITEM_ROM_EMBEDDED;
+      } else {
+        if (Ambiguous) {
+          Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
+                  "more than one 25-byte record carries the VT-x label selector");
+        } else if (HaveEn && HaveItem) {
+          Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
+                  "no 25-byte record carries the VT-x label selector in _ITEM.BIN");
+        } else if (!HaveEn) {
+          Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
+                  "the image has no _EN_CODE.BIN string member; supply a live "
+                  "F-segment dump (0xF0000..0xFFFFF)");
+        } else {
+          Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
+                  "no _ITEM.BIN member and no embedded page-table record carries "
+                  "the VT-x label selector; supply a live F-segment dump");
+        }
+        return FALSE;
+      }
+    } else {
+      Result->AwardItemSource = VTX_AWARD_ITEM_ROM;
+    }
+  }
+  if (CmosMask == 0) {
+    Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM, "the item record has an empty cmosMask");
+    return FALSE;
+  }
+  Bit   = VtxLowestBit (CmosMask);
+  Width = VtxFieldWidth (CmosMask, Bit);
+
+  Result->AwardStatus           = Status;
+  Result->AwardBiosDefault      = BiosDefault;
+  Result->AwardSetupDefault     = SetupDefault;
+  Result->AwardRecordFsegOffset = RecOffset;
+  Result->AwardLabelFsegOffset  = LabelOffset;
+  Result->AwardItemMin          = ItemMin;
+  Result->AwardItemMax          = ItemMax;
+  Result->CmosIndex             = CmosIndex;
+  Result->CmosMask              = CmosMask;
+  Result->CmosBit               = Bit;
+  Result->FieldWidth            = Width;
+  Result->Bank                  = (CmosIndex >= 0x80) ? VTX_BANK_EXTENDED : VTX_BANK_STANDARD;
+  AddEvidence (Result, "award.item.cmos", VTX_OFFSET_NONE, VTX_OFFSET_NONE,
+               RecOffset, CmosIndex, CmosMask);
+
+  //
+  // Does the 0x2E/0x2F sum cover the item's byte?  The Award loop sums logical
+  // CMOS 0x10..0x2D, so a byte outside that window has *no* checksum to
+  // rewrite - the flip is self-contained, which is the better outcome, not a
+  // reason to withhold the answer.  A byte inside the window names the sum
+  // that must be recomputed.  (The old policy refused everything outside the
+  // window; that was over-conservative: it withheld a complete answer.)
+  //
+  // The comparison is in logical byte numbers.  Note the old code added 0x80
+  // to an extended byte before comparing; that wrapped in a UINT8 and could
+  // map an extended byte onto 0x08, i.e. *inside* the sum.  Fixed here.
+  //
+  TargetByte = CmosIndex;
+  Result->Checksums[0].CoversTarget = FALSE;
+  if ((TargetByte < Result->Checksums[0].Start) ||
+      (TargetByte > Result->Checksums[0].End))
+  {
+    Result->CoverageStart         = Result->Checksums[0].Start;
+    Result->CoverageEnd           = Result->Checksums[0].End;
+    Result->CoverageCoversTarget  = FALSE;
+    Result->ChecksumKind          = VTX_CHECKSUM_NONE;
+    Result->ChecksumSites[0]      = VTX_OFFSET_NONE;
+    Result->ChecksumSites[1]      = VTX_OFFSET_NONE;
+    AddEvidence (Result, "award.item.outside_checksum", Result->Checksums[0].Site,
+                 VTX_OFFSET_NONE, TargetByte, Result->Checksums[0].Start,
+                 Result->Checksums[0].End);
+    Result->Target = VTX_TARGET_AWARD_CMOS;
+    return TRUE;
+  }
+  Result->Checksums[0].CoversTarget = TRUE;
+  Result->ChecksumKind              = VTX_CHECKSUM_AWARD_2E2F;
+  Result->CoverageStart             = Result->Checksums[0].Start;
+  Result->CoverageEnd               = Result->Checksums[0].End;
+  Result->CoverageCoversTarget      = TRUE;
+  Result->ChecksumSites[0]          = Result->Checksums[0].Site;
+  Result->ChecksumSites[1]          = VTX_OFFSET_NONE;
+
+  Result->Target = VTX_TARGET_AWARD_CMOS;
+  return TRUE;
+}
+
+//
+// ---------------------------------------------------------------------------
+// 9. Entry point and name tables
+// ---------------------------------------------------------------------------
+//
+
+CONST CHAR8 *
+VtxRefusalName (
+  IN VTX_REFUSAL Refusal
+  )
+{
+  switch (Refusal) {
+    case VTX_OK:
+      return "OK";
+    case VTX_REFUSED_ROM_TOO_SMALL:
+      return "REFUSED_ROM_TOO_SMALL";
+    case VTX_REFUSED_UNKNOWN_CORE:
+      return "REFUSED_UNKNOWN_CORE";
+    case VTX_REFUSED_WORKSPACE_SMALL:
+      return "REFUSED_WORKSPACE_SMALL";
+    case VTX_REFUSED_AMI_NO_ABC:
+      return "REFUSED_AMI_NO_ABC";
+    case VTX_REFUSED_AMI_BAD_CHAIN:
+      return "REFUSED_AMI_BAD_CHAIN";
+    case VTX_REFUSED_AMI_LH5_FAILED:
+      return "REFUSED_AMI_LH5_FAILED";
+    case VTX_REFUSED_AMI_NO_SLAB:
+      return "REFUSED_AMI_NO_SLAB";
+    case VTX_REFUSED_AMI_NO_POST_CSEG:
+      return "REFUSED_AMI_NO_POST_CSEG";
+    case VTX_REFUSED_AMI_NO_WRITER:
+      return "REFUSED_AMI_NO_WRITER";
+    case VTX_REFUSED_AMI_AMBIGUOUS_WRITER:
+      return "REFUSED_AMI_AMBIGUOUS_WRITER";
+    case VTX_REFUSED_AMI_WRITER_SHAPE:
+      return "REFUSED_AMI_WRITER_SHAPE";
+    case VTX_REFUSED_AMI_NO_CROSS_CHECK:
+      return "REFUSED_AMI_NO_CROSS_CHECK";
+    case VTX_REFUSED_AMI_NO_DECODER:
+      return "REFUSED_AMI_NO_DECODER";
+    case VTX_REFUSED_AMI_NO_BANK_ROUTE:
+      return "REFUSED_AMI_NO_BANK_ROUTE";
+    case VTX_REFUSED_AMI_NO_CHECKSUM:
+      return "REFUSED_AMI_NO_CHECKSUM";
+    case VTX_REFUSED_AMI_CHECKSUM_NOT_COVER:
+      return "REFUSED_AMI_CHECKSUM_NOT_COVER";
+    case VTX_REFUSED_AMI_NO_ITEM_STRING:
+      return "REFUSED_AMI_NO_ITEM_STRING";
+    case VTX_REFUSED_AWARD_NOT_AWARD:
+      return "REFUSED_AWARD_NOT_AWARD";
+    case VTX_REFUSED_AWARD_NO_SYSTEM_BIOS:
+      return "REFUSED_AWARD_NO_SYSTEM_BIOS";
+    case VTX_REFUSED_AWARD_NO_CHECKSUM:
+      return "REFUSED_AWARD_NO_CHECKSUM";
+    case VTX_REFUSED_AWARD_NEEDS_FSEG:
+      return "REFUSED_AWARD_NEEDS_FSEG";
+    case VTX_REFUSED_AWARD_NO_ITEM:
+      return "REFUSED_AWARD_NO_ITEM";
+    case VTX_REFUSED_AWARD_AMBIGUOUS_ITEM:
+      return "REFUSED_AWARD_AMBIGUOUS_ITEM";
+    case VTX_REFUSED_AWARD_ITEM_OUTSIDE:
+      return "REFUSED_AWARD_ITEM_OUTSIDE";
+    default:
+      return "REFUSED_UNKNOWN";
+  }
+}
+
+CONST CHAR8 *
+VtxCoreName (
+  IN VTX_CORE Core
+  )
+{
+  switch (Core) {
+    case VTX_CORE_AMI95:
+      return "AMI95";
+    case VTX_CORE_PHOENIX_AWARD_600PG:
+      return "Phoenix-Award 6.00PG";
+    default:
+      return "unknown";
+  }
+}
+
+CONST CHAR8 *
+VtxChecksumName (
+  IN VTX_CHECKSUM_KIND Kind
+  )
+{
+  switch (Kind) {
+    case VTX_CHECKSUM_AMI_3E3F:
+      return "AMI 0x3E/0x3F";
+    case VTX_CHECKSUM_AMI_2E2F:
+      return "AMI 0x2E/0x2F";
+    case VTX_CHECKSUM_AWARD_2E2F:
+      return "Award 0x2E/0x2F";
+    default:
+      return "none";
+  }
+}
+
+CONST CHAR8 *
+VtxBankName (
+  IN VTX_CMOS_BANK Bank
+  )
+{
+  switch (Bank) {
+    case VTX_BANK_STANDARD:
+      return "standard";
+    case VTX_BANK_EXTENDED:
+      return "extended";
+    default:
+      return "none";
+  }
+}
+
+BOOLEAN
+VtxRomAnalyse (
+  IN  CONST UINT8       *Rom,
+  IN  UINTN             RomSize,
+  IN  CONST UINT8       *FSegment OPTIONAL,
+  IN  UINTN             FSegmentSize,
+  IN  VTX_WORKSPACE     *Work,
+  OUT VTX_ROM_ANALYSIS  *Result
+  )
+{
+  UINT32  AbcAt;
+
+  if (Result == NULL) {
+    return FALSE;
+  }
+  VtxZero (Result, sizeof (*Result));
+  Result->Version = VTX_ROM_ANALYSIS_VERSION;
+  Result->Refusal = VTX_OK;
+  Result->Reason  = VtxRefusalName (VTX_OK);
+
+  if ((Rom == NULL) || (RomSize < 0x4000) || (RomSize > 0xFFFFFFFFu)) {
+    Refuse (Result, VTX_REFUSED_ROM_TOO_SMALL, "the image is missing or smaller than 16 KiB");
+    return FALSE;
+  }
+  if ((Work == NULL) || (Work->DecodeBuffer == NULL) || (Work->DecodeSize < 0x1000)) {
+    Refuse (Result, VTX_REFUSED_WORKSPACE_SMALL, "no decode workspace");
+    return FALSE;
+  }
+
+  //
+  // Classification: an AMIBIOSC part chain first, then the Award end-marker
+  // signature.  Nothing else is analysed; an unknown image is refused rather
+  // than parsed hopefully.
+  //
+  AbcAt = VtxFind (Rom, (UINT32)RomSize, (CONST UINT8 *)"AMIBIOSC", 8, 0, (UINT32)RomSize);
+  if (AbcAt != VTX_OFFSET_NONE) {
+    if (AmiAnalyse (Rom, (UINT32)RomSize, Work, Result) && !Result->Refused) {
+      Result->Reason = VtxRefusalName (VTX_OK);
+      return TRUE;
+    }
+    if (!Result->Refused) {
+      Refuse (Result, VTX_REFUSED_UNKNOWN_CORE, "the AMI analysis produced no verdict");
+    }
+    return FALSE;
+  }
+
+  if (AwardIsAward (Rom, (UINT32)RomSize)) {
+    if (AwardAnalyse (Rom, (UINT32)RomSize, FSegment, FSegmentSize, Work, Result) &&
+        !Result->Refused)
+    {
+      Result->Reason = VtxRefusalName (VTX_OK);
+      return TRUE;
+    }
+    if (!Result->Refused) {
+      Refuse (Result, VTX_REFUSED_UNKNOWN_CORE, "the Award analysis produced no verdict");
+    }
+    return FALSE;
+  }
+
+  Refuse (Result, VTX_REFUSED_UNKNOWN_CORE,
+          "neither an AMIBIOSC part chain nor an Award end marker");
+  return FALSE;
+}

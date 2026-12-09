@@ -37,8 +37,20 @@
 #include "Emulator.h"   // gGuest / gGuestCurrent declarations
 #include "Msr.h"         // MsrBitmapSetup()
 #include "VmxExit.h"     // VmxTraceModeEvent()
+#include "Sse42HvRefusal.h"
 
 VMX_CPU_CONTEXT  gVmxContext[SSE42HV_MAX_VCPU];
+
+//
+// v60 (E7500/Wolfdale board): the five facts that decide a VMXON failure, kept
+// where the refusal record can copy them.  The menu prints them on the `D`
+// screen, because the board has no serial port for the DEBUG() lines that used
+// to be the only place these values appeared.
+//
+STATIC UINT64  mVmxBasic;       // IA32_VMX_BASIC as read
+STATIC UINT32  mVmxRevId;       // revision ID written into the VMXON region
+STATIC UINT64  mVmxCr4Before;   // CR4 before CR4.VMXE was set
+STATIC UINT64  mVmxCr4After;    // CR4 after  CR4.VMXE was set
 
 //
 // Forward declarations for the static VMCS setup helpers - they are
@@ -227,6 +239,21 @@ VmxSupported (
               (UINT64)Fc.Uint64));
     } else if (Fc.Bits.EnableVmxOutsideSmx == 0) {
       DEBUG ((DEBUG_ERROR, "[Sse42Hv] IA32_FEATURE_CONTROL locked without VMXON bit\n"));
+      Sse42HvRefuseEx (
+        Sse42HvRefusalStageVmxEnable,
+        "VMX enable",
+        EFI_DEVICE_ERROR,
+        Fc.Uint64,
+        0,
+        AsmReadCr4 (),
+        0,
+        0,
+        0,
+        0,
+        "IA32_FEATURE_CONTROL=0x%lx is locked with the VMXON-outside-SMX bit "
+        "clear: VMX cannot be enabled in software",
+        (UINT64)Fc.Uint64
+        );
       return FALSE;
     }
   }
@@ -245,14 +272,17 @@ VmxEnableCr4 (
 {
   UINTN  Cr4;
 
-  Cr4 = AsmReadCr4 ();
+  mVmxCr4Before = AsmReadCr4 ();
+  Cr4 = mVmxCr4Before;
   if ((Cr4 & CR4_VMXE) != 0) {
     DEBUG ((DEBUG_WARN, "[Sse42Hv] CR4.VMXE already set by firmware\n"));
+    mVmxCr4After = mVmxCr4Before;
     return EFI_SUCCESS;
   }
 
   Cr4 |= CR4_VMXE;
   AsmWriteCr4 (Cr4);
+  mVmxCr4After = AsmReadCr4 ();
   return EFI_SUCCESS;
 }
 
@@ -595,6 +625,14 @@ VmxAllocateVmxonRegion (
   ZeroMem (Ctx->VmxonRegion, VMCS_ALIGNMENT);
   RevId = VmxReadRevisionId ();
   *(volatile UINT32 *)Ctx->VmxonRegion = RevId;
+
+  //
+  // Keep the two values a VMXON failure has to explain: the capability word
+  // and the revision ID actually written.  See the refusal record in
+  // Sse42HvRefusal.h.
+  //
+  mVmxBasic = AsmReadMsr64 (MSR_IA32_VMX_BASIC);
+  mVmxRevId = RevId;
 
   Ctx->VmxonRegionPhys = VmxHostVaToPa (Ctx->VmxonRegion);
   DEBUG ((DEBUG_INFO,
@@ -1712,6 +1750,14 @@ VmxInitializeForCpu (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMXON region alloc failed (cpu%lu): %r\n",
             CpuIndex, Status));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageVmxOn,
+      "VMXON region",
+      Status,
+      "the 4 KiB VMXON region for cpu%lu could not be allocated (alignment %u)",
+      CpuIndex,
+      (UINT32)VMCS_ALIGNMENT
+      );
     VmxInitializeFailure (Ctx);
     return Status;
   }
@@ -1743,6 +1789,32 @@ VmxInitializeForCpu (
   Err = AsmVmxon (Ctx->VmxonRegionPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMXON err=%u (cpu%lu)\n", Err, CpuIndex));
+    //
+    // v60 (E7500/Wolfdale board): the board has no serial port, so these five
+    // facts go into the refusal record the boot menu prints: the capability
+    // word, the revision ID written into the region, CR4 before/after VMXE and
+    // the VMXON instruction's own error code.
+    //
+    Sse42HvRefuseEx (
+      Sse42HvRefusalStageVmxOn,
+      "VMXON",
+      EFI_DEVICE_ERROR,
+      mVmxBasic,
+      (UINT64)mVmxRevId,
+      mVmxCr4Before,
+      mVmxCr4After,
+      (UINT32)Err,
+      0,
+      0,
+      "VMXON failed on cpu%lu: IA32_VMX_BASIC=0x%lx RevId=0x%x err=%u "
+      "CR4 before=0x%lx after=0x%lx",
+      CpuIndex,
+      mVmxBasic,
+      (UINT32)mVmxRevId,
+      (UINT32)Err,
+      mVmxCr4Before,
+      mVmxCr4After
+      );
     VmxInitializeFailure (Ctx);
     return EFI_DEVICE_ERROR;
   }
@@ -1752,6 +1824,13 @@ VmxInitializeForCpu (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMCS alloc failed (cpu%lu): %r\n",
             CpuIndex, Status));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageVmcs,
+      "VMCS allocation",
+      Status,
+      "the 4 KiB VMCS for cpu%lu could not be allocated",
+      CpuIndex
+      );
     VmxInitializeFailure (Ctx);
     return Status;
   }
@@ -1763,6 +1842,14 @@ VmxInitializeForCpu (
   Err = AsmVmclear (Ctx->VmcsPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMCLEAR err=%u (cpu%lu)\n", Err, CpuIndex));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageVmcs,
+      "VMCLEAR",
+      EFI_DEVICE_ERROR,
+      "VMCLEAR returned VMX error %u on cpu%lu",
+      (UINT32)Err,
+      CpuIndex
+      );
     VmxInitializeFailure (Ctx);
     return EFI_DEVICE_ERROR;
   }
@@ -1770,6 +1857,14 @@ VmxInitializeForCpu (
   Err = AsmVmptrld (Ctx->VmcsPhys);
   if (Err != 0) {
     DEBUG ((DEBUG_ERROR, "[Sse42Hv] VMPTRLD err=%u (cpu%lu)\n", Err, CpuIndex));
+    Sse42HvRefuse (
+      Sse42HvRefusalStageVmcs,
+      "VMPTRLD",
+      EFI_DEVICE_ERROR,
+      "VMPTRLD returned VMX error %u on cpu%lu (the VMCS was not loaded)",
+      (UINT32)Err,
+      CpuIndex
+      );
     VmxInitializeFailure (Ctx);
     return EFI_DEVICE_ERROR;
   }

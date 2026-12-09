@@ -9,20 +9,34 @@
     2. This application loads and starts \Sse42HvDxe.efi and CHECKS the
        returned status.  The hypervisor's entry point runs the emulator KAT,
        the CPU gate, VMXON, the MADT work and the S3 policy pass, and returns
-       an error if any of that fails.  If the status is an error, or the
-       driver file is on no volume, this application prints
-       "DRIVER FAILED - not starting anything" and halts: no menu, no guest.
-       That is the fail-closed property of the old launcher, preserved.
-    3. Only then does it enumerate bootable EFI media on every
-       EFI_SIMPLE_FILE_SYSTEM_PROTOCOL volume, paint the menu, and let the
-       user choose (or boot the first entry after a timeout).
+       an error if any of that fails.  When that happens the menu STAYS UP and
+       the read-only diagnostics explain it: the status block names the cause
+       (the driver's own refusal record when it published one, the CPUID VT-x
+       bit, IA32_FEATURE_CONTROL read with rdmsr, and the driver's own returned
+       status) and `D` opens the detail screen.  The countdown will NEVER boot a
+       guest under a hypervisor that is not there, and Enter refuses too; the
+       only way past the gate is the deliberate `O` then `Y` override, which
+       says on screen and in the log that the guest runs natively, without
+       SSE4.2/POPCNT/XSAVE emulation.  (v60, first real-hardware boot: the old
+       code halted with `DRIVER FAILED`, which is the opposite of diagnosable.)
+    3. It enumerates bootable EFI media on every
+       EFI_SIMPLE_FILE_SYSTEM_PROTOCOL volume, paints the menu, and lets the
+       user choose (or boot the first entry after a timeout).  An empty list
+       is an INSTRUCTION, not a terminal state: `no bootable media - plug one
+       in and press R`, and the key loop keeps running so a medium can
+       actually be plugged in.  Every enumeration also reports what it saw
+       (EFI_BLOCK_IO versus SimpleFileSystem handles) and, when no file system
+       is bound, scans the block device directly for an MBR/GPT partition
+       carrying a FAT32 volume with \EFI\BOOT\BOOTX64.EFI.  Nothing on that
+       path writes: no disk write, no CMOS, no flash.
     4. The selection is LoadImage()d and StartImage()d.  This application
        never calls ExitBootServices: the booted loader does, which is what
        fires the hypervisor's deferred VMLAUNCH.  The ordering of the old
        launcher is therefore unchanged for a menu-driven chain.
 
-  Nothing here is a driver: it does not touch VMX, MSRs, ACPI tables or the
-  memory map, and it does not change driver behaviour.
+  Nothing here is a driver: it does not touch VMX, does not write any MSR,
+  does not write ACPI tables or the memory map, and does not change driver
+  behaviour.  The one MSR it touches is read-only: IA32_FEATURE_CONTROL.
 
   Console: DUET runs in VGA text mode.  Every screen row is written to ConOut
   when it is usable, painted directly into the 0xB8000 text framebuffer when
@@ -59,6 +73,7 @@
 #include "Sse42HvBootGfx.h"
 #include "Sse42HvBootText.h"
 #include "Sse42HvInstall.h"
+#include "Sse42HvRefusal.h"
 #include "Sse42HvVersion.h"
 
 //
@@ -67,6 +82,14 @@
 // definition of the value.
 //
 extern EFI_GUID  gSse42HvProtocolGuid;
+
+//
+// The hypervisor's refusal record (Sse42HvRefusal.h), also declared by the
+// package DEC.  Installed by the driver only when it refused, on a handle of
+// its own and pointing at runtime-pool memory, precisely so it survives the
+// image unload StartImage() performs after a failed entry point.
+//
+extern EFI_GUID  gSse42HvRefusalProtocolGuid;
 
 //
 // Screen geometry.  Rows are 79 characters wide, not 80: a text console that
@@ -165,6 +188,14 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 // The message row moved to the free blank line above the table so the footers
 // keep rows 23 and 24.
 //
+// v60 (first real-hardware boot): the 80x25 page carries TWO key rows.  The
+// single-row key line was already 82 columns for its 79-column row, so the
+// capture showed it cut mid-word (`[R/Esc] Res`), and the diagnostics key
+// would have made that worse.  One table row (13 -> 12) buys the second key
+// row; the graphics page keeps all 13 table rows and one measured key line,
+// because its width is computed from the same renderer that draws it.
+//
+#define MENU_TEXT_TABLE_ROWS 12
 #define ROW_TITLE            1
 #define ROW_HYPERVISOR       3
 #define ROW_CPUS             4
@@ -172,10 +203,11 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 #define ROW_MESSAGE          6
 #define ROW_TABLE_HEADER     7
 #define ROW_TABLE_FIRST      8
-#define ROW_KEYS             (ROW_TABLE_FIRST + MENU_TABLE_ROWS)      // 21
-#define ROW_STATUS           (ROW_KEYS + 1)                            // 22
-#define ROW_COPYRIGHT        (ROW_KEYS + 2)                            // 23
-#define ROW_SUPPORT          (ROW_KEYS + 3)                            // 24
+#define ROW_KEYS             (ROW_TABLE_FIRST + MENU_TEXT_TABLE_ROWS)  // 20
+#define ROW_KEYS_2           (ROW_KEYS + 1)                             // 21
+#define ROW_STATUS           (ROW_KEYS + 2)                             // 22
+#define ROW_COPYRIGHT        (ROW_KEYS + 3)                             // 23
+#define ROW_SUPPORT          (ROW_KEYS + 4)                             // 24
 
 //
 // ACPI FADT field offsets (ACPI 6.x, the same numbers the driver's AML pass
@@ -206,6 +238,131 @@ typedef struct {
   UINT64        VolumeBytes;
   BOOLEAN       IsShell;
 } MENU_ENTRY;
+
+//
+// ---------------------------------------------------------------------------
+// READ-ONLY DIAGNOSTICS (v60, first real-hardware boot).
+// ---------------------------------------------------------------------------
+//
+// The board's first boot produced two verdicts without the facts behind them:
+// `hypervisor: NOT ACTIVE` and `no bootable EFI media`.  Both are decided
+// before this application has any UI, so the state below is gathered once and
+// then shown in three places, all read-only:
+//
+//   * the status block's hypervisor line (the cause, and what to do about it);
+//   * the `D` detail screen (every fact, two pages);
+//   * COM1, prefixed `SSE42HV-BOOTMENU: diag`, the machine-readable copy.
+//
+// Nothing here writes: CPUID, a guarded rdmsr of IA32_FEATURE_CONTROL, the
+// handle database, and block reads.
+//
+// The MSR read is guarded by CPUID.1:ECX[5] because IA32_FEATURE_CONTROL only
+// exists on a CPU that reports VMX (SDM Vol. 3, 2.2.1); an unguarded rdmsr on
+// hardware without it raises #GP, which this application cannot catch.
+//
+#define MENU_MSR_FEATURE_CONTROL  0x0000003Au
+#define MENU_DIAG_BLOCK_MAX       8
+#define MENU_DIAG_VOL_MAX         8
+#define MENU_DIAG_LINE_MAX        48
+#define MENU_DIAG_PAGE_ROWS       21
+
+typedef struct {
+  UINT32        Bit;
+  CONST CHAR8   *Name;
+} MENU_DIAG_BIT;
+
+typedef struct {
+  UINTN    Handle;
+  BOOLEAN  Present;
+  BOOLEAN  HasSfs;
+  BOOLEAN  ReadOnly;
+  BOOLEAN  LogicalPartition;
+  BOOLEAN  MediaPresent;
+  UINT32   BlockSize;
+  UINT64   LastBlock;
+  UINT8    Table;                      // 0 none, 1 MBR, 2 GPT, 3 whole-volume FAT
+  UINTN    Partitions;
+  UINTN    Volumes;
+  UINTN    Loaders;
+  CHAR8    Note[40];
+} MENU_DIAG_BLOCK;
+
+typedef struct {
+  UINTN    BlockIndex;
+  UINT32   Partition;
+  BOOLEAN  Fat32;
+  BOOLEAN  Fat16;
+  BOOLEAN  EfiDir;
+  BOOLEAN  BootDir;
+  BOOLEAN  Loader;
+  BOOLEAN  EspType;                    // GPT type GUID is the EFI System Partition
+  CHAR8    Label[12];
+  UINT64   Bytes;
+  CHAR8    Note[40];
+} MENU_DIAG_VOL;
+
+typedef struct {
+  BOOLEAN  Cpuid1;
+  UINT32   MaxLeaf;
+  UINT32   Ecx;
+  UINT32   Edx;
+  UINT32   Family;
+  UINT32   Model;
+  UINT32   Stepping;
+  BOOLEAN  Vmx;
+  BOOLEAN  FeatureControlRead;
+  UINT64   FeatureControl;
+  CHAR8    Brand[52];
+} MENU_DIAG_CPU;
+
+typedef struct {
+  UINTN            SfsHandles;
+  UINTN            BlockHandles;
+  UINTN            OpenedCount;
+  UINTN            Entries;
+  UINTN            Blocks;
+  UINTN            Volumes;
+  UINTN            Fat32;
+  UINTN            Fat16;
+  UINTN            LoaderVolumes;
+  UINTN            UnboundLoaders;
+  MENU_DIAG_BLOCK  Block[MENU_DIAG_BLOCK_MAX];
+  MENU_DIAG_VOL    Vol[MENU_DIAG_VOL_MAX];
+  CHAR8            Verdict[32];
+  CHAR8            EmptyStatus[MENU_COLS + 1];
+} MENU_DIAG_MEDIA;
+
+typedef struct {
+  BOOLEAN     Attempted;
+  BOOLEAN     Loaded;
+  EFI_STATUS  Status;
+  CHAR8       Stage[24];
+  CHAR8       Reason[96];
+} MENU_DIAG_DRIVER;
+
+//
+// A parsed FAT32/FAT16 boot sector, with the device it came from.  Every field
+// is validated in DiagFatParse() before a directory read uses it, so a
+// non-FAT sector cannot turn into an out-of-range LBA.
+//
+typedef struct {
+  EFI_BLOCK_IO_PROTOCOL  *Bio;
+  UINT64                 BaseLba;
+  BOOLEAN                Valid;
+  BOOLEAN                Fat32;
+  BOOLEAN                Fat16;
+  UINT32                 BytesPerSector;
+  UINT32                 SectorsPerCluster;
+  UINT32                 ReservedSectors;
+  UINT32                 NumFats;
+  UINT32                 SectorsPerFat;
+  UINT32                 TotalSectors;
+  UINT32                 RootCluster;
+  UINT32                 ClusterCount;
+  UINT64                 DataStart;
+  CHAR8                  Label[12];
+  CHAR8                  Invalid[40];
+} MENU_DIAG_FAT;
 
 //
 // Candidate loaders, in priority order.  The generic removable-media path
@@ -265,6 +422,43 @@ STATIC UINT64       mSelfSize;
 //
 STATIC BOOLEAN      mGfxTableLogged;
 STATIC UINT8        mSelfHead[512];
+
+//
+// The read-only diagnosis of this boot.  One instance of each: the CPU facts
+// cannot change, the media facts are refreshed by every enumeration/rescan, and
+// the driver status is the answer StartHypervisor() got.
+//
+STATIC MENU_DIAG_CPU      mDiagCpu;
+STATIC MENU_DIAG_MEDIA    mDiagMedia;
+STATIC MENU_DIAG_DRIVER   mDiagDriver;
+//
+// The driver's own refusal record, when it published one.  Read-only; the
+// record lives in runtime pool the driver allocated, so it is still valid
+// after StartImage() unloaded the driver image.
+//
+STATIC CONST SSE42HV_REFUSAL  *mDiagRefusal;
+STATIC BOOLEAN                 mDiagRefusalSeen;
+STATIC CHAR8                   mDiagRefusalLine1[96];
+STATIC CHAR8                   mDiagRefusalLine2[96];
+STATIC CHAR8              mDiagBannerGfx[96];
+STATIC CHAR8              mDiagBannerShort[MENU_COLS + 1];
+STATIC CHAR8              mDiagCause[48];
+STATIC CHAR8              mDiagCauseText[96];
+STATIC CHAR8              mDiagMsrText[MENU_COLS + 1];
+STATIC CHAR8              mDiagAction1[MENU_COLS + 1];
+STATIC CHAR8              mDiagAction2[MENU_COLS + 1];
+STATIC UINT8              mDiagSector[4096];
+STATIC CHAR8              mDiagLines[MENU_DIAG_LINE_MAX][MENU_COLS + 1];
+STATIC UINT8              mDiagLineStyle[MENU_DIAG_LINE_MAX];
+STATIC UINTN              mDiagLineCount;
+
+//
+// The hypervisor-required gate (v60): a guest is never started while the
+// driver has not installed its protocol.  `O` then `Y` is the deliberate
+// override; it is per-menu-session state, never persisted, and it is cleared
+// by any other key, by a rescan and by the timeout path.
+//
+STATIC BOOLEAN            mGateOverrideArmed;
 
 //
 // Persistent configuration (C on the menu).  Loaded from the volume this
@@ -375,6 +569,42 @@ ScanForBypass (
 STATIC
 VOID
 ShowSettings (
+  VOID
+  );
+
+STATIC
+VOID
+ShowDiagnostics (
+  VOID
+  );
+
+STATIC
+VOID
+DiagGatherCpu (
+  VOID
+  );
+
+STATIC
+VOID
+DiagGatherMedia (
+  VOID
+  );
+
+STATIC
+VOID
+DiagGatherDriverRefusal (
+  VOID
+  );
+
+STATIC
+VOID
+DiagBuildVerdict (
+  VOID
+  );
+
+STATIC
+CONST CHAR8 *
+DiagEmptyStatus (
   VOID
   );
 
@@ -944,8 +1174,18 @@ OpenVolumes (
                         &Handles
                         )))
   {
+    mDiagMedia.SfsHandles  = 0;
+    mDiagMedia.OpenedCount = 0;
     return;
   }
+
+  //
+  // The diagnostics compare these two numbers with the EFI_BLOCK_IO handle
+  // count: "the firmware has block devices but published no file system" is a
+  // different answer from "it published file systems and the list is empty".
+  //
+  mDiagMedia.SfsHandles  = Count;
+  mDiagMedia.OpenedCount = 0;
 
   for (Index = 0; (Index < Count) && (mVolumeCount < MENU_MAX_VOLUMES); Index++) {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
@@ -973,6 +1213,8 @@ OpenVolumes (
       );
     mVolumeCount++;
   }
+
+  mDiagMedia.OpenedCount = mVolumeCount;
 
   FreePool (Handles);
 }
@@ -1699,6 +1941,12 @@ EnumerateEntries (
   OpenVolumes ();
   if (mVolumeCount == 0) {
     CloseVolumes ();
+    //
+    // v60: even with no volume to walk, name what the firmware did publish -
+    // this is the log the empty-list diagnosis is made from, and it must exist
+    // on the no-media path as well as on the normal one.
+    //
+    DiagGatherMedia ();
     return;
   }
 
@@ -1744,6 +1992,8 @@ EnumerateEntries (
   }
 
   CloseVolumes ();
+
+  DiagGatherMedia ();
 }
 
 /**
@@ -2115,11 +2365,1518 @@ AcpiScan (
   }
 }
 
+//
+// ---------------------------------------------------------------------------
+// READ-ONLY DIAGNOSTICS: the facts behind the two verdicts.
+// ---------------------------------------------------------------------------
+//
+
+//
+// The CPUID.1:ECX bits that decide whether this driver can run, and the ones a
+// guest will see.  Names are short because the whole decoded set has to fit on
+// one 79-column row.
+//
+STATIC CONST MENU_DIAG_BIT  mDiagEcxBits[] = {
+  {  0, "SSE3"        },
+  {  1, "PCLMULQDQ"   },
+  {  5, "VMX"         },
+  {  9, "SSSE3"       },
+  { 12, "FMA"         },
+  { 13, "CMPXCHG16B"  },
+  { 19, "SSE4.1"      },
+  { 20, "SSE4.2"      },
+  { 21, "x2APIC"      },
+  { 22, "MOVBE"       },
+  { 23, "POPCNT"      },
+  { 25, "AES-NI"      },
+  { 26, "XSAVE"       },
+  { 27, "OSXSAVE"     },
+  { 28, "AVX"         },
+  { 29, "F16C"        },
+  { 30, "RDRAND"      },
+  { 31, "HYPERVISOR"  }
+};
+
+STATIC CONST MENU_DIAG_BIT  mDiagEdxBits[] = {
+  {  0, "FPU"   },
+  {  4, "TSC"   },
+  {  5, "MSR"   },
+  {  6, "PAE"   },
+  {  8, "CX8"   },
+  {  9, "APIC"  },
+  { 11, "SEP"   },
+  { 13, "PGE"   },
+  { 15, "CMOV"  },
+  { 23, "MMX"   },
+  { 24, "FXSR"  },
+  { 25, "SSE"   },
+  { 26, "SSE2"  },
+  { 28, "HTT"   }
+};
+
+//
+// The subset the detail page prints on its 79-column rows: the bits the driver
+// gates on and the bits the emulator's guest policy touches.  The full decoded
+// set is on COM1 (`diag cpuid1`), where the line has no width limit.
+//
+STATIC CONST MENU_DIAG_BIT  mDiagEcxKeyBits[] = {
+  {  5, "VMX"         },
+  { 19, "SSE4.1"      },
+  { 20, "SSE4.2"      },
+  { 21, "x2APIC"      },
+  { 23, "POPCNT"      },
+  { 26, "XSAVE"       },
+  { 27, "OSXSAVE"     },
+  { 31, "HYPERVISOR"  }
+};
+
+STATIC CONST MENU_DIAG_BIT  mDiagEdxKeyBits[] = {
+  {  9, "APIC"  },
+  { 25, "SSE"   },
+  { 26, "SSE2"  },
+  { 28, "HTT"   }
+};
+
+/**
+  Read a little-endian integer out of a sector, explicitly: the scanner parses
+  on-disk structures, and a packed C struct would make the compiler's alignment
+  rules part of the on-disk format.
+**/
+STATIC
+UINT16
+DiagLe16 (
+  IN CONST UINT8  *Data
+  )
+{
+  return (UINT16)((UINT16)Data[0] | ((UINT16)Data[1] << 8));
+}
+
+STATIC
+UINT32
+DiagLe32 (
+  IN CONST UINT8  *Data
+  )
+{
+  return (UINT32)Data[0] |
+         ((UINT32)Data[1] << 8) |
+         ((UINT32)Data[2] << 16) |
+         ((UINT32)Data[3] << 24);
+}
+
+STATIC
+UINT64
+DiagLe64 (
+  IN CONST UINT8  *Data
+  )
+{
+  return (UINT64)DiagLe32 (Data) | ((UINT64)DiagLe32 (Data + 4) << 32);
+}
+
+/**
+  Render the set bits of Value as space-separated names, bounded by OutSize.
+  An empty string means no known bit is set.
+**/
+STATIC
+VOID
+DiagFormatBits (
+  IN  UINT32               Value,
+  IN  CONST MENU_DIAG_BIT  *Bits,
+  IN  UINTN                Count,
+  OUT CHAR8                *Out,
+  IN  UINTN                OutSize
+  )
+{
+  UINTN  Index;
+  UINTN  Used;
+  UINTN  Length;
+
+  if ((Out == NULL) || (OutSize == 0)) {
+    return;
+  }
+
+  Out[0] = '\0';
+  Used   = 0;
+
+  for (Index = 0; Index < Count; Index++) {
+    if ((Value & Bits[Index].Bit) == 0) {
+      continue;
+    }
+
+    Length = AsciiStrLen (Bits[Index].Name);
+    if ((Used + Length + 2) >= OutSize) {
+      break;
+    }
+
+    if (Used != 0) {
+      Out[Used++] = ' ';
+    }
+
+    CopyMem (&Out[Used], Bits[Index].Name, Length);
+    Used           += Length;
+    Out[Used]       = '\0';
+  }
+}
+
+/**
+  Case-insensitive compare of an on-disk 8.3 name (11 bytes, not NUL
+  terminated) with a NUL-terminated literal of exactly 11 characters.
+**/
+STATIC
+BOOLEAN
+DiagNameEquals (
+  IN CONST UINT8  *Entry,
+  IN CONST CHAR8  *Name11
+  )
+{
+  UINTN  Index;
+  CHAR8  A;
+  CHAR8  B;
+
+  for (Index = 0; Index < 11; Index++) {
+    A = (CHAR8)Entry[Index];
+    B = Name11[Index];
+
+    if ((A >= 'a') && (A <= 'z')) {
+      A = (CHAR8)(A - 'a' + 'A');
+    }
+
+    if ((B >= 'a') && (B <= 'z')) {
+      B = (CHAR8)(B - 'a' + 'A');
+    }
+
+    if (A != B) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+/**
+  Read Count blocks at Lba into the diagnostics buffer.  Read-only, bounded by
+  the buffer and by the device's own block size, so the same code runs on 512 B
+  and 4 KiB media.
+**/
+STATIC
+BOOLEAN
+DiagReadBlocks (
+  IN EFI_BLOCK_IO_PROTOCOL  *Bio,
+  IN UINT64                 Lba,
+  IN UINTN                  Count
+  )
+{
+  UINT32  BlockSize;
+  UINTN   Bytes;
+
+  if ((Bio == NULL) || (Bio->Media == NULL)) {
+    return FALSE;
+  }
+
+  BlockSize = Bio->Media->BlockSize;
+  if ((BlockSize == 0) || (BlockSize > sizeof (mDiagSector)) || (Count == 0)) {
+    return FALSE;
+  }
+
+  Bytes = Count * BlockSize;
+  if (Bytes > sizeof (mDiagSector)) {
+    return FALSE;
+  }
+
+  ZeroMem (mDiagSector, Bytes);
+
+  return (BOOLEAN)!EFI_ERROR (
+                    Bio->ReadBlocks (Bio, Bio->Media->MediaId, Lba, Bytes, mDiagSector)
+                    );
+}
+
+/**
+  Parse and validate a FAT boot sector.  Every field a directory read depends
+  on is checked here, so an arbitrary sector cannot become an out-of-range LBA;
+  an invalid sector is reported by name, never guessed at.
+**/
+STATIC
+VOID
+DiagFatParse (
+  IN  EFI_BLOCK_IO_PROTOCOL  *Bio,
+  IN  UINT64                 BaseLba,
+  IN  CONST UINT8            *Vbr,
+  OUT MENU_DIAG_FAT          *Fat
+  )
+{
+  UINT32  FatSize32;
+  UINT32  RootEntries;
+  UINT32  TotalSectors16;
+  UINTN   Cell;
+
+  ZeroMem (Fat, sizeof (*Fat));
+  Fat->Bio     = Bio;
+  Fat->BaseLba = BaseLba;
+
+  Fat->BytesPerSector    = DiagLe16 (Vbr + 11);
+  Fat->SectorsPerCluster = Vbr[13];
+  Fat->ReservedSectors   = DiagLe16 (Vbr + 14);
+  Fat->NumFats           = Vbr[16];
+  RootEntries            = DiagLe16 (Vbr + 17);
+  TotalSectors16         = DiagLe16 (Vbr + 19);
+  FatSize32              = DiagLe32 (Vbr + 36);
+  Fat->TotalSectors      = DiagLe32 (Vbr + 32);
+  if (Fat->TotalSectors == 0) {
+    Fat->TotalSectors = TotalSectors16;
+  }
+
+  if ((CompareMem (Vbr + 82, "FAT32   ", 8) == 0) && (FatSize32 != 0)) {
+    Fat->Fat32       = TRUE;
+    Fat->SectorsPerFat = FatSize32;
+    Fat->RootCluster = DiagLe32 (Vbr + 44) & 0x0FFFFFFFu;
+  } else if ((CompareMem (Vbr + 54, "FAT16   ", 8) == 0) ||
+             (CompareMem (Vbr + 54, "FAT12   ", 8) == 0))
+  {
+    Fat->Fat16         = TRUE;
+    Fat->SectorsPerFat = DiagLe16 (Vbr + 22);
+  } else {
+    AsciiSPrint (Fat->Invalid, sizeof (Fat->Invalid), "no FAT signature");
+    return;
+  }
+
+  //
+  // BPB sanity.  Each failure is a named answer, because "the volume is not
+  // FAT" and "the volume is FAT but its BPB is impossible" are different facts.
+  //
+  if ((Fat->BytesPerSector < 512) || (Fat->BytesPerSector > 4096) ||
+      ((Fat->BytesPerSector & (Fat->BytesPerSector - 1)) != 0))
+  {
+    AsciiSPrint (Fat->Invalid, sizeof (Fat->Invalid), "bytes/sector=%d", Fat->BytesPerSector);
+    return;
+  }
+
+  if ((Fat->SectorsPerCluster == 0) || (Fat->SectorsPerCluster > 128) ||
+      ((Fat->SectorsPerCluster & (Fat->SectorsPerCluster - 1)) != 0))
+  {
+    AsciiSPrint (Fat->Invalid, sizeof (Fat->Invalid), "sectors/cluster=%d", Fat->SectorsPerCluster);
+    return;
+  }
+
+  if ((Fat->BytesPerSector * Fat->SectorsPerCluster) > 65536) {
+    AsciiSPrint (Fat->Invalid, sizeof (Fat->Invalid), "cluster=%d B", Fat->BytesPerSector * Fat->SectorsPerCluster);
+    return;
+  }
+
+  if ((Fat->NumFats == 0) || (Fat->NumFats > 2) || (Fat->ReservedSectors == 0) ||
+      (Fat->SectorsPerFat == 0) || (Fat->TotalSectors == 0))
+  {
+    AsciiSPrint (Fat->Invalid, sizeof (Fat->Invalid), "BPB fields zero");
+    return;
+  }
+
+  if (Fat->Fat32 && (Fat->RootCluster < 2)) {
+    AsciiSPrint (Fat->Invalid, sizeof (Fat->Invalid), "root cluster=%d", Fat->RootCluster);
+    return;
+  }
+
+  Fat->DataStart = (UINT64)Fat->ReservedSectors +
+                   ((UINT64)Fat->NumFats * (UINT64)Fat->SectorsPerFat);
+  if (Fat->DataStart >= Fat->TotalSectors) {
+    AsciiSPrint (Fat->Invalid, sizeof (Fat->Invalid), "data start past the volume");
+    return;
+  }
+
+  Fat->ClusterCount = (Fat->TotalSectors - (UINT32)Fat->DataStart) / Fat->SectorsPerCluster;
+  if (Fat->ClusterCount < 1) {
+    AsciiSPrint (Fat->Invalid, sizeof (Fat->Invalid), "zero clusters");
+    return;
+  }
+
+  //
+  // The label lives in the boot sector for both FAT16 and FAT32.
+  //
+  for (Cell = 0; Cell < 11; Cell++) {
+    Fat->Label[Cell] = (CHAR8)Vbr[(Fat->Fat32 ? 71 : 43) + Cell];
+  }
+
+  Fat->Label[11] = '\0';
+  while ((Cell > 0) && (Fat->Label[Cell - 1] == ' ')) {
+    Fat->Label[--Cell] = '\0';
+  }
+
+  if (Cell == 0) {
+    AsciiSPrint (Fat->Label, sizeof (Fat->Label), "NO NAME");
+  }
+
+  Fat->Valid = TRUE;
+}
+
+/**
+  Follow one FAT cluster link.  Bounded by the cluster count the BPB implies,
+  so a corrupted chain cannot walk off the volume.
+**/
+STATIC
+BOOLEAN
+DiagFatNextCluster (
+  IN  MENU_DIAG_FAT  *Fat,
+  IN  UINT32         Cluster,
+  OUT UINT32         *Next
+  )
+{
+  UINT64  Offset;
+  UINT64  Lba;
+  UINT32  Entry;
+
+  Offset = (UINT64)Cluster * 4;
+  Lba    = Fat->BaseLba + Fat->ReservedSectors + (Offset / Fat->BytesPerSector);
+  if (!DiagReadBlocks (Fat->Bio, Lba, 1)) {
+    return FALSE;
+  }
+
+  Entry = DiagLe32 (&mDiagSector[Offset % Fat->BytesPerSector]) & 0x0FFFFFFFu;
+  if ((Entry < 2) || (Entry >= 0x0FFFFFF8u)) {
+    return FALSE;
+  }
+
+  if (Entry >= (Fat->ClusterCount + 2)) {
+    return FALSE;
+  }
+
+  *Next = Entry;
+  return TRUE;
+}
+
+/**
+  Look one 8.3 name up in a FAT32 directory, following at most eight clusters
+  of the chain.  The ESP's \EFI and \EFI\BOOT directories are one cluster each
+  on every real medium; the bound is there so a corrupt chain cannot loop.
+**/
+STATIC
+BOOLEAN
+DiagFatDirLookup (
+  IN  MENU_DIAG_FAT  *Fat,
+  IN  UINT32         DirCluster,
+  IN  CONST CHAR8    *Name11,
+  OUT UINT32         *FoundCluster,
+  OUT UINT32         *FoundBytes,
+  OUT UINT8          *FoundAttr
+  )
+{
+  UINT32       Cluster;
+  UINT64       Lba;
+  UINTN        Hop;
+  UINTN        Sector;
+  UINTN        Entry;
+  CONST UINT8  *Dir;
+
+  Cluster = DirCluster;
+  for (Hop = 0; Hop < 8; Hop++) {
+    Lba = Fat->BaseLba + Fat->DataStart +
+          ((UINT64)(Cluster - 2) * (UINT64)Fat->SectorsPerCluster);
+
+    for (Sector = 0; Sector < Fat->SectorsPerCluster; Sector++) {
+      if (!DiagReadBlocks (Fat->Bio, Lba + Sector, 1)) {
+        return FALSE;
+      }
+
+      for (Entry = 0; Entry < (Fat->BytesPerSector / 32); Entry++) {
+        Dir = &mDiagSector[Entry * 32];
+
+        if (Dir[0] == 0x00) {
+          return FALSE;                 // end of directory
+        }
+
+        if (Dir[0] == 0xE5) {
+          continue;                     // deleted
+        }
+
+        if (Dir[11] == 0x0F) {
+          continue;                     // long file name
+        }
+
+        if ((Dir[11] & 0x08) != 0) {
+          continue;                     // volume label
+        }
+
+        if (!DiagNameEquals (Dir, Name11)) {
+          continue;
+        }
+
+        *FoundCluster = (UINT32)DiagLe16 (Dir + 26) |
+                        ((UINT32)DiagLe16 (Dir + 20) << 16);
+        *FoundBytes   = DiagLe32 (Dir + 28);
+        *FoundAttr    = Dir[11];
+        return TRUE;
+      }
+    }
+
+    if (!DiagFatNextCluster (Fat, Cluster, &Cluster)) {
+      return FALSE;
+    }
+  }
+
+  return FALSE;
+}
+
+/**
+  Record one FAT volume the block-device scan found and, for FAT32, answer the
+  question the whole fallback exists for: does \EFI\BOOT\BOOTX64.EFI exist on
+  it?  Three states are kept separate on purpose - no EFI directory, an EFI
+  directory with no loader, and the loader present - because the caller reports
+  them differently.
+**/
+STATIC
+VOID
+DiagProbeFat (
+  IN EFI_BLOCK_IO_PROTOCOL  *Bio,
+  IN UINTN                  BlockIndex,
+  IN UINT32                 Partition,
+  IN BOOLEAN                EspType,
+  IN UINT64                 BaseLba,
+  IN CONST UINT8            *Vbr
+  )
+{
+  MENU_DIAG_FAT  Fat;
+  MENU_DIAG_VOL  *Vol;
+  UINT32         Cluster;
+  UINT32         Bytes;
+  UINT8          Attr;
+  UINT32         BootCluster;
+  UINT32         BootBytes;
+  UINT8          BootAttr;
+  UINT32         FileCluster;
+  UINT32         FileBytes;
+  UINT8          FileAttr;
+
+  DiagFatParse (Bio, BaseLba, Vbr, &Fat);
+  if (!Fat.Valid) {
+    LogLine (
+      "SSE42HV-BOOTMENU: diag volume block=%d part=%d invalid=%a",
+      (UINT32)BlockIndex, (UINT32)Partition, Fat.Invalid
+      );
+    return;
+  }
+
+  if (mDiagMedia.Volumes >= MENU_DIAG_VOL_MAX) {
+    return;
+  }
+
+  Vol = &mDiagMedia.Vol[mDiagMedia.Volumes];
+  ZeroMem (Vol, sizeof (*Vol));
+
+  Vol->BlockIndex = BlockIndex;
+  Vol->Partition  = Partition;
+  Vol->Fat32      = Fat.Fat32;
+  Vol->Fat16      = Fat.Fat16;
+  Vol->EspType    = EspType;
+  CopyMem (Vol->Label, Fat.Label, sizeof (Vol->Label));
+  Vol->Bytes = MultU64x64 ((UINT64)Fat.TotalSectors, (UINT64)Fat.BytesPerSector);
+
+  if (Fat.Fat32) {
+    mDiagMedia.Fat32++;
+
+    if (Fat.BytesPerSector != Bio->Media->BlockSize) {
+      AsciiSPrint (
+        Vol->Note,
+        sizeof (Vol->Note),
+        "BPB sector %d != device %d",
+        Fat.BytesPerSector,
+        Bio->Media->BlockSize
+        );
+    } else if (DiagFatDirLookup (&Fat, Fat.RootCluster, "EFI        ", &Cluster, &Bytes, &Attr) &&
+               ((Attr & 0x10) != 0))
+    {
+      Vol->EfiDir = TRUE;
+
+      if (DiagFatDirLookup (&Fat, Cluster, "BOOT       ", &BootCluster, &BootBytes, &BootAttr) &&
+          ((BootAttr & 0x10) != 0))
+      {
+        Vol->BootDir = TRUE;
+
+        if (DiagFatDirLookup (&Fat, BootCluster, "BOOTX64 EFI", &FileCluster, &FileBytes, &FileAttr)) {
+          Vol->Loader = TRUE;
+          mDiagMedia.LoaderVolumes++;
+          //
+          // The precise "the volume is there and simply unbound" case: this
+          // volume came from a partition handle (so a file system COULD have
+          // been bound to exactly this handle) and none is.  A whole-disk scan
+          // cannot answer the question - its partitions may have their own
+          // bound handles - so it does not claim to.
+          //
+          if (mDiagMedia.Block[BlockIndex].LogicalPartition &&
+              !mDiagMedia.Block[BlockIndex].HasSfs)
+          {
+            mDiagMedia.UnboundLoaders++;
+          }
+
+          AsciiSPrint (Vol->Note, sizeof (Vol->Note), "loader %d B", FileBytes);
+        }
+      }
+    }
+  } else {
+    mDiagMedia.Fat16++;
+    AsciiSPrint (Vol->Note, sizeof (Vol->Note), "FAT16 - not scanned");
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: diag volume block=%d part=%d fs=%a label=%a bytes=%d "
+    "esp=%d efidir=%d bootdir=%d loader=%d note=%a",
+    (UINT32)BlockIndex,
+    (UINT32)Partition,
+    Vol->Fat32 ? "FAT32" : "FAT16",
+    Vol->Label,
+    Vol->Bytes,
+    Vol->EspType ? 1 : 0,
+    Vol->EfiDir ? 1 : 0,
+    Vol->BootDir ? 1 : 0,
+    Vol->Loader ? 1 : 0,
+    Vol->Note
+    );
+
+  mDiagMedia.Volumes++;
+}
+
+/**
+  Read the volume boot record at Lba and, when it is FAT, record and scan it.
+  A non-FAT sector is silently skipped: the MBR entries of a Linux disk are full
+  of non-FAT partitions and naming each one would drown the interesting lines.
+**/
+STATIC
+VOID
+DiagProbeAt (
+  IN EFI_BLOCK_IO_PROTOCOL  *Bio,
+  IN UINTN                  BlockIndex,
+  IN UINT32                 Partition,
+  IN BOOLEAN                EspType,
+  IN UINT64                 Lba
+  )
+{
+  if (mDiagMedia.Volumes >= MENU_DIAG_VOL_MAX) {
+    return;
+  }
+
+  if (!DiagReadBlocks (Bio, Lba, 1)) {
+    return;
+  }
+
+  if ((mDiagSector[510] != 0x55) || (mDiagSector[511] != 0xAA)) {
+    return;
+  }
+
+  if ((CompareMem (&mDiagSector[82], "FAT32   ", 8) != 0) &&
+      (CompareMem (&mDiagSector[54], "FAT16   ", 8) != 0) &&
+      (CompareMem (&mDiagSector[54], "FAT12   ", 8) != 0))
+  {
+    return;
+  }
+
+  DiagProbeFat (Bio, BlockIndex, Partition, EspType, Lba, mDiagSector);
+}
+
+/**
+  Scan one EFI_BLOCK_IO handle the way the fallback needs it: is it a partition
+  or a whole disk, does it carry an MBR, a GPT or a FAT boot sector, and which
+  FAT32 volumes (and loaders) are on it.
+
+  Every read is read-only and bounded; the note field names whatever made the
+  scan stop, so "no volume" and "the device could not be read" cannot be
+  confused in the log.
+**/
+STATIC
+VOID
+DiagScanBlock (
+  IN UINTN                  HandleIndex,
+  IN EFI_BLOCK_IO_PROTOCOL  *Bio,
+  IN BOOLEAN                HasSfs
+  )
+{
+  MENU_DIAG_BLOCK  *Block;
+  UINT8            Mbr[64];
+  UINT32           BlockSize;
+  UINTN            Part;
+  UINT64           FirstLba;
+  UINT64           LastLba;
+  UINT64           EntriesLba;
+  UINT64           EntryLba;
+  UINT32           EntrySize;
+  UINT32           EntryCount;
+  UINTN            InBlock;
+  BOOLEAN          Gpt;
+  UINTN            VolumesBefore;
+  UINTN            LoadersBefore;
+
+  if (mDiagMedia.Blocks >= MENU_DIAG_BLOCK_MAX) {
+    return;
+  }
+
+  Block = &mDiagMedia.Block[mDiagMedia.Blocks];
+  ZeroMem (Block, sizeof (*Block));
+
+  Block->Handle           = HandleIndex;
+  Block->Present          = Bio->Media->MediaPresent;
+  Block->HasSfs           = HasSfs;
+  Block->ReadOnly         = Bio->Media->ReadOnly;
+  Block->LogicalPartition = Bio->Media->LogicalPartition;
+  Block->BlockSize        = Bio->Media->BlockSize;
+  Block->LastBlock        = Bio->Media->LastBlock;
+  VolumesBefore           = mDiagMedia.Volumes;
+  LoadersBefore           = mDiagMedia.LoaderVolumes;
+
+  if (!Block->Present) {
+    AsciiSPrint (Block->Note, sizeof (Block->Note), "no media");
+    goto Done;
+  }
+
+  BlockSize = Block->BlockSize;
+  if ((BlockSize < 512) || (BlockSize > sizeof (mDiagSector))) {
+    AsciiSPrint (Block->Note, sizeof (Block->Note), "block size %d unsupported", BlockSize);
+    goto Done;
+  }
+
+  if (!DiagReadBlocks (Bio, 0, 1)) {
+    AsciiSPrint (Block->Note, sizeof (Block->Note), "read of LBA 0 failed");
+    goto Done;
+  }
+
+  if (Block->LogicalPartition) {
+    //
+    // A partition handle: LBA 0 is the volume's own boot record.
+    //
+    Block->Table = 3;
+    DiagProbeAt (Bio, mDiagMedia.Blocks, 1, FALSE, 0);
+    goto Done;
+  }
+
+  if ((mDiagSector[510] == 0x55) && (mDiagSector[511] == 0xAA)) {
+    Gpt = (BOOLEAN)(mDiagSector[446 + 4] == 0xEE);
+
+    if (Gpt) {
+      Block->Table = 2;
+      if (!DiagReadBlocks (Bio, 1, 1) || (CompareMem (mDiagSector, "EFI PART", 8) != 0)) {
+        AsciiSPrint (Block->Note, sizeof (Block->Note), "GPT header not at LBA 1");
+        goto Done;
+      }
+
+      EntriesLba = DiagLe64 (&mDiagSector[72]);
+      EntryCount = DiagLe32 (&mDiagSector[80]);
+      EntrySize  = DiagLe32 (&mDiagSector[84]);
+      if ((EntrySize < 128) || (EntrySize > 4096) || (EntryCount == 0)) {
+        AsciiSPrint (Block->Note, sizeof (Block->Note), "GPT entry size %d count %d", EntrySize, EntryCount);
+        goto Done;
+      }
+
+      //
+      // The entries live in their own block (LBA 2 on every real disk, but the
+      // header is authoritative).  One entry per read at a time would need a
+      // 4 KiB buffer; instead each read is one device block and an entry that
+      // would straddle a block is skipped, which cannot happen for the 128-byte
+      // entries the specification defines.
+      //
+      EntriesLba = EntriesLba & 0x00000000FFFFFFFFULL;
+      if ((EntrySize & (EntrySize - 1)) != 0) {
+        AsciiSPrint (Block->Note, sizeof (Block->Note), "GPT entry size %d not a power of two", EntrySize);
+        goto Done;
+      }
+
+      for (Part = 0; (Part < EntryCount) && (Part < 8) && (mDiagMedia.Volumes < MENU_DIAG_VOL_MAX); Part++) {
+        UINT64  Offset;
+        UINTN   Index;
+        BOOLEAN AllZero;
+        BOOLEAN Esp;
+
+        Offset = (UINT64)Part * EntrySize;
+        if (((Offset % BlockSize) + EntrySize) > BlockSize) {
+          continue;
+        }
+
+        EntryLba = EntriesLba + (Offset / BlockSize);
+        if (!DiagReadBlocks (Bio, EntryLba, 1)) {
+          AsciiSPrint (Block->Note, sizeof (Block->Note), "GPT entry block read failed");
+          break;
+        }
+
+        InBlock = (UINTN)(Offset % BlockSize);
+        AllZero = TRUE;
+        for (Index = 0; Index < 16; Index++) {
+          if (mDiagSector[InBlock + Index] != 0) {
+            AllZero = FALSE;
+            break;
+          }
+        }
+
+        if (AllZero) {
+          continue;                     // unused entry
+        }
+
+        FirstLba = DiagLe64 (&mDiagSector[InBlock + 32]) & 0x00000000FFFFFFFFULL;
+        LastLba  = DiagLe64 (&mDiagSector[InBlock + 40]) & 0x00000000FFFFFFFFULL;
+        Esp      = (BOOLEAN)(CompareMem (
+                               &mDiagSector[InBlock],
+                               "\x28\x73\x2A\xC1\x1F\xF8\xD2\x11\xBA\x4B\x00\xA0\xC9\x3E\xC9\x3B",
+                               16
+                               ) == 0);
+
+        if ((FirstLba == 0) || (LastLba < FirstLba) || (LastLba > Block->LastBlock)) {
+          continue;
+        }
+
+        Block->Partitions++;
+        DiagProbeAt (Bio, mDiagMedia.Blocks, (UINT32)(Part + 1), Esp, FirstLba);
+      }
+
+      goto Done;
+    }
+
+    //
+    // A classic MBR.  Copy the four entries out before any read can overwrite
+    // the sector buffer.
+    //
+    Block->Table = 1;
+    CopyMem (Mbr, &mDiagSector[446], sizeof (Mbr));
+
+    for (Part = 0; (Part < 4) && (mDiagMedia.Volumes < MENU_DIAG_VOL_MAX); Part++) {
+      UINT8   Type;
+      UINT32  Start;
+      UINT32  Count;
+
+      Type  = Mbr[Part * 16 + 4];
+      Start = DiagLe32 (&Mbr[Part * 16 + 8]);
+      Count = DiagLe32 (&Mbr[Part * 16 + 12]);
+
+      if ((Type == 0) || (Start == 0) || (Count == 0)) {
+        continue;
+      }
+
+      Block->Partitions++;
+      DiagProbeAt (Bio, mDiagMedia.Blocks, (UINT32)(Part + 1), FALSE, (UINT64)Start);
+    }
+
+    goto Done;
+  }
+
+  //
+  // No MBR signature: a superfloppy, i.e. the FAT volume starts at LBA 0.
+  //
+  Block->Table = 3;
+  DiagProbeAt (Bio, mDiagMedia.Blocks, 0, FALSE, 0);
+
+Done:
+  Block->Volumes = mDiagMedia.Volumes - VolumesBefore;
+  Block->Loaders = mDiagMedia.LoaderVolumes - LoadersBefore;
+
+  LogLine (
+    "SSE42HV-BOOTMENU: diag blockio %d blocksize=%d lastblock=%d bytes=%d "
+    "sfs=%d partition=%d table=%a parts=%d fat-volumes=%d loaders=%d note=%a",
+    (UINT32)HandleIndex,
+    Block->BlockSize,
+    Block->LastBlock,
+    MultU64x64 (Block->LastBlock + 1, (UINT64)Block->BlockSize),
+    Block->HasSfs ? 1 : 0,
+    Block->LogicalPartition ? 1 : 0,
+    (Block->Table == 1) ? "MBR" :
+    ((Block->Table == 2) ? "GPT" : ((Block->Table == 3) ? "FAT@LBA0" : "none")),
+    (UINT32)Block->Partitions,
+    (UINT32)Block->Volumes,
+    (UINT32)Block->Loaders,
+    Block->Note
+    );
+
+  mDiagMedia.Blocks++;
+}
+
+/**
+  Refresh the media half of the diagnosis: how many SimpleFileSystem handles
+  the firmware published, how many EFI_BLOCK_IO handles, and what the block
+  devices carry.  Called from EnumerateEntries(), so every rescan refreshes it,
+  and again when the detail screen is opened.
+**/
+STATIC
+VOID
+DiagGatherMedia (
+  VOID
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+  UINTN       Index;
+
+  mDiagMedia.BlockHandles  = 0;
+  mDiagMedia.Blocks        = 0;
+  mDiagMedia.Volumes       = 0;
+  mDiagMedia.Fat32         = 0;
+  mDiagMedia.Fat16         = 0;
+  mDiagMedia.LoaderVolumes = 0;
+  mDiagMedia.UnboundLoaders = 0;
+  mDiagMedia.Entries       = mEntryCount;
+
+  ZeroMem (mDiagMedia.Block, sizeof (mDiagMedia.Block));
+  ZeroMem (mDiagMedia.Vol, sizeof (mDiagMedia.Vol));
+
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiSimpleFileSystemProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    mDiagMedia.SfsHandles = Count;
+    FreePool (Handles);
+  }
+
+  Handles = NULL;
+  Count   = 0;
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiBlockIoProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    mDiagMedia.BlockHandles = Count;
+
+    for (Index = 0; (Index < Count) && (mDiagMedia.Blocks < MENU_DIAG_BLOCK_MAX); Index++) {
+      EFI_BLOCK_IO_PROTOCOL           *Bio;
+      EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *SimpleFs;
+      BOOLEAN                         HasSfs;
+
+      Bio     = NULL;
+      SimpleFs = NULL;
+      HasSfs  = FALSE;
+
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) ||
+          (Bio == NULL))
+      {
+        continue;
+      }
+
+      if (!EFI_ERROR (gBS->HandleProtocol (
+                            Handles[Index],
+                            &gEfiSimpleFileSystemProtocolGuid,
+                            (VOID **)&SimpleFs
+                            )))
+      {
+        HasSfs = TRUE;
+      }
+
+      DiagScanBlock (Index, Bio, HasSfs);
+    }
+
+    FreePool (Handles);
+  }
+
+  //
+  // The verdict, in the order that makes the difference visible: a loader on a
+  // volume nobody bound is NOT the same failure as a firmware that enumerated
+  // no filesystem at all, and neither is the same as a volume that simply does
+  // not carry a loader.  The last case ("self-only") is the CI image: the only
+  // BOOTX64.EFI on the medium is this menu itself, which the list skips.
+  //
+  if ((mDiagMedia.SfsHandles == 0) && (mDiagMedia.BlockHandles == 0)) {
+    AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "no-storage");
+    AsciiSPrint (
+      mDiagMedia.EmptyStatus,
+      sizeof (mDiagMedia.EmptyStatus),
+      "No storage device enumerated by the firmware - press [D] for details"
+      );
+  } else if (mDiagMedia.UnboundLoaders != 0) {
+    AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "unbound-loader");
+    AsciiSPrint (
+      mDiagMedia.EmptyStatus,
+      sizeof (mDiagMedia.EmptyStatus),
+      "Bootable FAT32 volume found but unbound - press [D] for details"
+      );
+  } else if (mDiagMedia.LoaderVolumes == 0) {
+    AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "no-loader");
+    AsciiSPrint (
+      mDiagMedia.EmptyStatus,
+      sizeof (mDiagMedia.EmptyStatus),
+      "Volumes found but none carries a bootable loader - press [D] for details"
+      );
+  } else if (mDiagMedia.Entries == 0) {
+    AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "self-only");
+    AsciiSPrint (
+      mDiagMedia.EmptyStatus,
+      sizeof (mDiagMedia.EmptyStatus),
+      "Only this menu's own loader is present - plug in another medium"
+      );
+  } else {
+    AsciiSPrint (mDiagMedia.Verdict, sizeof (mDiagMedia.Verdict), "media");
+    AsciiSPrint (
+      mDiagMedia.EmptyStatus,
+      sizeof (mDiagMedia.EmptyStatus),
+      "No bootable media - plug one in and press R to rescan"
+      );
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: diag media sfs_handles=%d block_handles=%d volumes_opened=%d "
+    "entries=%d fat32=%d fat16=%d loader=%d unbound=%d verdict=%a",
+    (UINT32)mDiagMedia.SfsHandles,
+    (UINT32)mDiagMedia.BlockHandles,
+    (UINT32)mDiagMedia.OpenedCount,
+    (UINT32)mDiagMedia.Entries,
+    (UINT32)mDiagMedia.Fat32,
+    (UINT32)mDiagMedia.Fat16,
+    (UINT32)mDiagMedia.LoaderVolumes,
+    (UINT32)mDiagMedia.UnboundLoaders,
+    mDiagMedia.Verdict
+    );
+}
+
+/**
+  The status line's "nothing found" sentence: the specific one when the media
+  scan can name the cause, the plain instruction otherwise.
+**/
+STATIC
+CONST CHAR8 *
+DiagEmptyStatus (
+  VOID
+  )
+{
+  if (mDiagMedia.EmptyStatus[0] == '\0') {
+    return "No bootable media - plug one in and press R to rescan";
+  }
+
+  return mDiagMedia.EmptyStatus;
+}
+
+/**
+  The CPU half: CPUID, the brand string, and IA32_FEATURE_CONTROL.  Read-only;
+  the MSR read is guarded by the VMX bit because the MSR does not exist
+  without it (SDM Vol. 3, 2.2.1) and an unguarded rdmsr would #GP.
+**/
+STATIC
+VOID
+DiagGatherCpu (
+  VOID
+  )
+{
+  UINT32  MaxLeaf;
+  UINT32  MaxExt;
+  UINT32  Eax;
+  UINT32  Ebx;
+  UINT32  Ecx;
+  UINT32  Edx;
+  UINT32  BaseFamily;
+  UINT32  BaseModel;
+  UINTN   Index;
+  UINTN   Cell;
+  CHAR8   Bits[96];
+  CHAR8   EdxBits[64];
+
+  ZeroMem (&mDiagCpu, sizeof (mDiagCpu));
+
+  AsmCpuid (0, &MaxLeaf, &Ebx, &Ecx, &Edx);
+  mDiagCpu.MaxLeaf = MaxLeaf;
+  mDiagCpu.Cpuid1  = (BOOLEAN)(MaxLeaf >= 1);
+
+  if (!mDiagCpu.Cpuid1) {
+    LogLine ("SSE42HV-BOOTMENU: diag cpu max-basic-leaf=%d - CPUID.1 is absent", (UINT32)MaxLeaf);
+    return;
+  }
+
+  AsmCpuid (1, &Eax, &Ebx, &mDiagCpu.Ecx, &mDiagCpu.Edx);
+
+  BaseFamily = (Eax >> 8) & 0xF;
+  BaseModel  = (Eax >> 4) & 0xF;
+  mDiagCpu.Family = BaseFamily;
+  mDiagCpu.Model  = BaseModel;
+  if (BaseFamily == 0xF) {
+    mDiagCpu.Family += (Eax >> 20) & 0xFF;
+  }
+
+  if ((mDiagCpu.Family == 6) || (mDiagCpu.Family == 0xF)) {
+    mDiagCpu.Model += ((Eax >> 16) & 0xF) << 4;
+  }
+
+  mDiagCpu.Stepping = Eax & 0xF;
+  mDiagCpu.Vmx      = (BOOLEAN)((mDiagCpu.Ecx & BIT5) != 0);
+
+  AsmCpuid (0x80000000, &MaxExt, &Ebx, &Ecx, &Edx);
+  if (MaxExt >= 0x80000004) {
+    for (Index = 0; Index < 3; Index++) {
+      AsmCpuid ((UINT32)(0x80000002 + Index), &Eax, &Ebx, &Ecx, &Edx);
+      CopyMem (&mDiagCpu.Brand[Index * 16 + 0],  &Eax, 4);
+      CopyMem (&mDiagCpu.Brand[Index * 16 + 4],  &Ebx, 4);
+      CopyMem (&mDiagCpu.Brand[Index * 16 + 8],  &Ecx, 4);
+      CopyMem (&mDiagCpu.Brand[Index * 16 + 12], &Edx, 4);
+    }
+
+    mDiagCpu.Brand[48] = '\0';
+
+    //
+    // The brand string is space-padded and often has runs of spaces; keep it
+    // verbatim (it is the CPU's own answer) but drop trailing blanks.
+    //
+    Cell = AsciiStrLen (mDiagCpu.Brand);
+    while ((Cell > 0) && (mDiagCpu.Brand[Cell - 1] == ' ')) {
+      mDiagCpu.Brand[--Cell] = '\0';
+    }
+  } else {
+    AsciiSPrint (mDiagCpu.Brand, sizeof (mDiagCpu.Brand), "unknown (no leaf 0x80000004)");
+  }
+
+  if (mDiagCpu.Vmx) {
+    mDiagCpu.FeatureControl     = AsmReadMsr64 (MENU_MSR_FEATURE_CONTROL);
+    mDiagCpu.FeatureControlRead = TRUE;
+  }
+
+  DiagFormatBits (mDiagCpu.Ecx, mDiagEcxBits, ARRAY_SIZE (mDiagEcxBits), Bits, sizeof (Bits));
+  DiagFormatBits (mDiagCpu.Edx, mDiagEdxBits, ARRAY_SIZE (mDiagEdxBits), EdxBits, sizeof (EdxBits));
+
+  LogLine (
+    "SSE42HV-BOOTMENU: diag cpu family=%d model=0x%x stepping=0x%x brand=%a",
+    mDiagCpu.Family, mDiagCpu.Model, mDiagCpu.Stepping, mDiagCpu.Brand
+    );
+  LogLine (
+    "SSE42HV-BOOTMENU: diag cpuid1 ecx=0x%08x edx=0x%08x bits=%a",
+    mDiagCpu.Ecx, mDiagCpu.Edx, Bits
+    );
+  LogLine (
+    "SSE42HV-BOOTMENU: diag cpuid1-edx bits=%a",
+    EdxBits
+    );
+
+  if (mDiagCpu.FeatureControlRead) {
+    LogLine (
+      "SSE42HV-BOOTMENU: diag feature-control msr=0x3a value=0x%lx lock=%d "
+      "vmx-inside-smx=%d vmx-outside-smx=%d",
+      mDiagCpu.FeatureControl,
+      (UINT32)(mDiagCpu.FeatureControl & BIT0),
+      (UINT32)((mDiagCpu.FeatureControl & BIT1) >> 1),
+      (UINT32)((mDiagCpu.FeatureControl & BIT2) >> 2)
+      );
+  } else {
+    LogLine (
+      "SSE42HV-BOOTMENU: diag feature-control msr=0x3a not-read - CPUID.1:ECX[5]=0, "
+      "so IA32_FEATURE_CONTROL does not exist on this CPU"
+      );
+  }
+
+  //
+  // What the emulator promises a guest (Cpuid.c's CPUID.01H policy), stated
+  // next to the host's own feature word: the two lines together are what makes
+  // a mismatch visible instead of a guess.
+  //
+  LogLine (
+    "SSE42HV-BOOTMENU: diag emulator-guest-policy vmx=hidden pdcm=hidden "
+    "sse41=1 sse42=1 popcnt=1 xsave=1 osxsave=1 x2apic=faked hypervisor-bit=1"
+    );
+}
+
+/**
+  Decide why the hypervisor is not active, in the order that separates the
+  causes, and write the sentence the status block shows plus the two lines the
+  detail page shows.  Every branch names a fact that was measured, never an
+  inference from the family/model.
+**/
+STATIC
+VOID
+DiagBuildVerdict (
+  VOID
+  )
+{
+  UINT64  FeatureControl;
+  UINT64  Locked;
+  UINT64  InsideSmx;
+  UINT64  OutsideSmx;
+  CHAR8   StatusName[24];
+
+  mDiagBannerGfx[0]   = '\0';
+  mDiagBannerShort[0] = '\0';
+  mDiagCause[0]       = '\0';
+  mDiagCauseText[0]   = '\0';
+  mDiagMsrText[0]     = '\0';
+  mDiagAction1[0]     = '\0';
+  mDiagAction2[0]     = '\0';
+
+  AsciiSPrint (StatusName, sizeof (StatusName), "%r", mDiagDriver.Status);
+
+  if (HypervisorActive ()) {
+    AsciiSPrint (mDiagCause, sizeof (mDiagCause), "active");
+    AsciiSPrint (
+      mDiagBannerGfx,
+      sizeof (mDiagBannerGfx),
+      "hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied"
+      );
+    AsciiSPrint (
+      mDiagBannerShort,
+      sizeof (mDiagBannerShort),
+      "ACTIVE - KAT passed, VMXON done, S3 policy applied"
+      );
+    AsciiSPrint (
+      mDiagCauseText,
+      sizeof (mDiagCauseText),
+      "the driver's protocol is installed"
+      );
+    AsciiSPrint (
+      mDiagAction1,
+      sizeof (mDiagAction1),
+      "nothing to do: the driver's protocol is installed"
+      );
+    LogLine ("SSE42HV-BOOTMENU: diag hypervisor active=1 cause=active");
+    return;
+  }
+
+  FeatureControl = mDiagCpu.FeatureControl;
+  Locked         = FeatureControl & BIT0;
+  InsideSmx      = (FeatureControl & BIT1) >> 1;
+  OutsideSmx     = (FeatureControl & BIT2) >> 2;
+
+  if (mDiagRefusalSeen) {
+    //
+    // The driver published its own reason: that beats every inference this
+    // application could make from CPUID or the MSR.  The stage name is short
+    // enough for the status row; the verbatim sentence goes on the alert band
+    // and on page 1 of [D].
+    //
+    AsciiSPrint (mDiagCause, sizeof (mDiagCause), "driver-refused");
+    AsciiSPrint (
+      mDiagBannerGfx,
+      sizeof (mDiagBannerGfx),
+      "hypervisor: NOT ACTIVE - driver refused: %a ([D])",
+      mDiagRefusal->StageName
+      );
+    AsciiSPrint (
+      mDiagBannerShort,
+      sizeof (mDiagBannerShort),
+      "driver refused: %a - press [D]",
+      mDiagRefusal->StageName
+      );
+    AsciiSPrint (mDiagCauseText, sizeof (mDiagCauseText), "%a", mDiagRefusal->StageName);
+    AsciiSPrint (
+      mDiagAction1,
+      sizeof (mDiagAction1),
+      "the driver refused before installing its protocol"
+      );
+    AsciiSPrint (
+      mDiagAction2,
+      sizeof (mDiagAction2),
+      "press [D] for its sentence and the raw values"
+      );
+    LogLine (
+      "SSE42HV-BOOTMENU: diag hypervisor active=0 cause=driver-refused stage=%a",
+      mDiagRefusal->StageName
+      );
+    return;
+  }
+
+  if (!mDiagCpu.Cpuid1) {
+    AsciiSPrint (mDiagCause, sizeof (mDiagCause), "no-cpuid1");
+    AsciiSPrint (
+      mDiagBannerGfx,
+      sizeof (mDiagBannerGfx),
+      "hypervisor: NOT ACTIVE - CPUID.1 is absent on this CPU ([D] for the facts)"
+      );
+    AsciiSPrint (
+      mDiagBannerShort,
+      sizeof (mDiagBannerShort),
+      "no CPUID.1 on this CPU - [D] for details"
+      );
+    AsciiSPrint (
+      mDiagCauseText,
+      sizeof (mDiagCauseText),
+      "this CPU does not implement CPUID.1, so it cannot claim VT-x"
+      );
+    AsciiSPrint (
+      mDiagAction1,
+      sizeof (mDiagAction1),
+      "this CPU does not implement CPUID.1, so the driver has no VT-x bit to gate on"
+      );
+    AsciiSPrint (
+      mDiagAction2,
+      sizeof (mDiagAction2),
+      "the driver only installs on a GenuineIntel VT-x part"
+      );
+  } else if (!mDiagCpu.Vmx) {
+    AsciiSPrint (mDiagCause, sizeof (mDiagCause), "no-vmx");
+    AsciiSPrint (
+      mDiagBannerGfx,
+      sizeof (mDiagBannerGfx),
+      "hypervisor: NOT ACTIVE - CPUID.1:ECX[5]=0: this CPU/firmware exposes no VT-x ([D])"
+      );
+    AsciiSPrint (
+      mDiagBannerShort,
+      sizeof (mDiagBannerShort),
+      "CPUID.1:ECX[5]=0: no Intel VT-x - [D] for details"
+      );
+    AsciiSPrint (
+      mDiagCauseText,
+      sizeof (mDiagCauseText),
+      "CPUID.1:ECX[5]=0: the CPU/firmware claims no Intel VT-x"
+      );
+    AsciiSPrint (
+      mDiagAction1,
+      sizeof (mDiagAction1),
+      "the CPU does not claim Intel VT-x, so the driver refuses before VMXON"
+      );
+    AsciiSPrint (
+      mDiagAction2,
+      sizeof (mDiagAction2),
+      "on mobile parts check the BIOS VT-x toggle; the driver's log names the gate"
+      );
+  } else if (mDiagCpu.FeatureControlRead && (Locked != 0) && (OutsideSmx == 0)) {
+    AsciiSPrint (mDiagCause, sizeof (mDiagCause), "msr-locked");
+    AsciiSPrint (
+      mDiagBannerGfx,
+      sizeof (mDiagBannerGfx),
+      "hypervisor: NOT ACTIVE - MSR 0x3A=0x%lx LOCKED off: enable VT-x in BIOS setup ([D])",
+      FeatureControl
+      );
+    AsciiSPrint (
+      mDiagBannerShort,
+      sizeof (mDiagBannerShort),
+      "MSR 0x3A=0x%lx LOCKED off: enable VT-x in BIOS setup",
+      FeatureControl
+      );
+    AsciiSPrint (
+      mDiagCauseText,
+      sizeof (mDiagCauseText),
+      "IA32_FEATURE_CONTROL is locked with VMX-outside-SMX clear (VT-x off)"
+      );
+    AsciiSPrint (
+      mDiagMsrText,
+      sizeof (mDiagMsrText),
+      "locked, VT-x off: a wrmsr cannot change it"
+      );
+    AsciiSPrint (
+      mDiagAction1,
+      sizeof (mDiagAction1),
+      "enable \"Intel(R) Virtualization Technology\" in the BIOS setup, then reboot"
+      );
+    AsciiSPrint (
+      mDiagAction2,
+      sizeof (mDiagAction2),
+      "a wrmsr cannot help - CMOS bit 7 of 0xAA is the same toggle"
+      );
+  } else if (mDiagCpu.FeatureControlRead && (Locked == 0)) {
+    AsciiSPrint (mDiagCause, sizeof (mDiagCause), "msr-unlocked");
+    AsciiSPrint (
+      mDiagBannerGfx,
+      sizeof (mDiagBannerGfx),
+      "hypervisor: NOT ACTIVE - MSR 0x3A=0x%lx unlocked, driver returned %a ([D])",
+      FeatureControl,
+      StatusName
+      );
+    AsciiSPrint (
+      mDiagBannerShort,
+      sizeof (mDiagBannerShort),
+      "MSR 0x3A=0x%lx unlocked but the driver refused - [D]",
+      FeatureControl
+      );
+    AsciiSPrint (
+      mDiagCauseText,
+      sizeof (mDiagCauseText),
+      "IA32_FEATURE_CONTROL is unlocked (0x%lx), yet the driver refused",
+      FeatureControl
+      );
+    AsciiSPrint (
+      mDiagMsrText,
+      sizeof (mDiagMsrText),
+      "unlocked, never programmed: VT-x can still be enabled by a wrmsr"
+      );
+    AsciiSPrint (
+      mDiagAction1,
+      sizeof (mDiagAction1),
+      "IA32_FEATURE_CONTROL is unlocked, so the driver could enable VT-x itself"
+      );
+    AsciiSPrint (
+      mDiagAction2,
+      sizeof (mDiagAction2),
+      "it refused for another reason: its serial log names the exact gate"
+      );
+  } else {
+    AsciiSPrint (mDiagCause, sizeof (mDiagCause), "driver-refused");
+    AsciiSPrint (
+      mDiagBannerGfx,
+      sizeof (mDiagBannerGfx),
+      "hypervisor: NOT ACTIVE - MSR 0x3A=0x%lx OK (inside-SMX=%ld), driver returned %a ([D])",
+      FeatureControl,
+      InsideSmx,
+      StatusName
+      );
+    AsciiSPrint (
+      mDiagBannerShort,
+      sizeof (mDiagBannerShort),
+      "driver returned %a with VT-x available - [D]",
+      StatusName
+      );
+    AsciiSPrint (
+      mDiagCauseText,
+      sizeof (mDiagCauseText),
+      "the VT-x gate is open (MSR 0x%lx), yet the driver returned %a",
+      FeatureControl,
+      StatusName
+      );
+    AsciiSPrint (
+      mDiagMsrText,
+      sizeof (mDiagMsrText),
+      "VMX outside SMX is available: the VT-x gate itself is open"
+      );
+    AsciiSPrint (
+      mDiagAction1,
+      sizeof (mDiagAction1),
+      "the VT-x gate is open, so the refusal came from a later gate"
+      );
+    AsciiSPrint (
+      mDiagAction2,
+      sizeof (mDiagAction2),
+      "the driver's own serial log names it; this menu only sees its status"
+      );
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: diag hypervisor active=0 cause=%a driver=%a loaded=%d "
+    "reason=%a",
+    mDiagCause,
+    StatusName,
+    mDiagDriver.Loaded ? 1 : 0,
+    mDiagDriver.Reason
+    );
+  LogLine ("SSE42HV-BOOTMENU: diag action \"%a\" / \"%a\"", mDiagAction1, mDiagAction2);
+}
+
+/**
+  Copy Text into Out, shortened with a trailing "..." at a word boundary when it
+  does not fit.  Used for the one-line alert band; the detail screen wraps the
+  full sentence instead of shortening it.
+**/
+STATIC
+VOID
+DiagFitText (
+  IN  CONST CHAR8  *Text,
+  OUT CHAR8        *Out,
+  IN  UINTN        OutSize
+  )
+{
+  UINTN  Length;
+  UINTN  Keep;
+
+  if ((Out == NULL) || (OutSize < 5)) {
+    return;
+  }
+
+  Length = AsciiStrLen (Text);
+  if (Length < OutSize) {
+    AsciiSPrint (Out, OutSize, "%a", Text);
+    return;
+  }
+
+  Keep = OutSize - 4;                   // room for "..."
+  while ((Keep > 0) && (Text[Keep] != ' ') && (Text[Keep] != '\0')) {
+    Keep--;
+  }
+
+  if (Keep == 0) {
+    Keep = OutSize - 4;
+  }
+
+  CopyMem (Out, Text, Keep);
+  CopyMem (&Out[Keep], "...", 4);
+}
+
+/**
+  Read the driver's own refusal record after a failed StartHypervisor().
+
+  The driver installs it on a handle of its own, pointing at runtime-pool
+  memory, exactly because EDK II unloads the driver image when its entry point
+  returns an error.  This function is therefore the one place that turns "the
+  driver returned EFI_DEVICE_ERROR" into "the emulator KAT failed: 3 of 174
+  checks, first was POPCNT32_EAX_EBX" on a board with no serial port.
+**/
+STATIC
+VOID
+DiagGatherDriverRefusal (
+  VOID
+  )
+{
+  VOID                   *Instance;
+  CONST SSE42HV_REFUSAL  *Refusal;
+
+  Instance         = NULL;
+  mDiagRefusal     = NULL;
+  mDiagRefusalSeen = FALSE;
+  mDiagRefusalLine1[0] = '\0';
+  mDiagRefusalLine2[0] = '\0';
+
+  if (!EFI_ERROR (mDiagDriver.Status)) {
+    return;                           // there was no refusal to explain
+  }
+
+  if (EFI_ERROR (gBS->LocateProtocol (&gSse42HvRefusalProtocolGuid, NULL, &Instance)) ||
+      (Instance == NULL))
+  {
+    LogLine (
+      "SSE42HV-BOOTMENU: diag refusal record absent - the driver published none "
+      "(the status above is all there is)"
+      );
+    return;
+  }
+
+  Refusal = (CONST SSE42HV_REFUSAL *)Instance;
+  if ((Refusal->Signature != SSE42HV_REFUSAL_SIGNATURE) ||
+      (Refusal->Version != SSE42HV_REFUSAL_VERSION) ||
+      (Refusal->StageName[0] == '\0'))
+  {
+    LogLine (
+      "SSE42HV-BOOTMENU: diag refusal record rejected - signature=0x%x version=%u",
+      Refusal->Signature,
+      Refusal->Version
+      );
+    return;
+  }
+
+  mDiagRefusal     = Refusal;
+  mDiagRefusalSeen = TRUE;
+
+  AsciiSPrint (mDiagRefusalLine1, sizeof (mDiagRefusalLine1),
+               "HYPERVISOR REFUSED: %a", Refusal->StageName);
+  DiagFitText (Refusal->Detail, mDiagRefusalLine2, MENU_COLS - 3);
+
+  LogLine (
+    "SSE42HV-BOOTMENU: diag refusal stage=%a step=%d/%d failed=%d status=%r "
+    "v0=0x%lx v1=0x%lx v2=0x%lx v3=0x%lx detail=%a",
+    Refusal->StageName,
+    (UINT32)Refusal->Step,
+    (UINT32)Refusal->StepCount,
+    (UINT32)Refusal->Failed,
+    Refusal->Status,
+    Refusal->Value0,
+    Refusal->Value1,
+    Refusal->Value2,
+    Refusal->Value3,
+    Refusal->Detail
+    );
+}
+
+/**
+  The short sentence the status block and the detail page's first line use.
+  Falls back to the CPU/MSR cause when the driver published no record.
+**/
+STATIC
+CONST CHAR8 *
+DiagRefusalText (
+  VOID
+  )
+{
+  if (mDiagRefusalSeen) {
+    return mDiagRefusal->StageName;
+  }
+
+  return mDiagCauseText;
+}
+
 /**
   Load \Sse42HvDxe.efi from the volume this application was loaded from (and,
   as a fallback, from any other volume) and let its entry point run.  The
   returned status is StartImage's: an error means the hypervisor refused to
-  come up, and the menu must not appear.
+  come up.
+
+  v60 (first real-hardware boot): the returned status is now RECORDED in
+  mDiagDriver and returned unchanged.  The application used to print a message
+  and fall through to `return EFI_SUCCESS` after a failed entry point, so the
+  menu came up with a bare `NOT ACTIVE` verdict and no reason - which is
+  exactly what the board photographed.  The caller keeps the menu up and the
+  diagnostic screen explains it; what must never happen is booting a guest
+  silently under a hypervisor that is not there.
 **/
 STATIC
 EFI_STATUS
@@ -2132,8 +3889,18 @@ StartHypervisor (
   UINTN       Pass;
   UINTN       Loaded;
 
+  mDiagDriver.Attempted = TRUE;
+  mDiagDriver.Loaded    = FALSE;
+  mDiagDriver.Status    = EFI_SUCCESS;
+  AsciiSPrint (mDiagDriver.Stage, sizeof (mDiagDriver.Stage), "%a", "not-started");
+  AsciiSPrint (mDiagDriver.Reason, sizeof (mDiagDriver.Reason), "%a",
+               "the driver was not started");
+
   if (HypervisorActive ()) {
     LogLine ("SSE42HV-BOOTMENU: driver already active (protocol present) - not starting it twice");
+    AsciiSPrint (mDiagDriver.Stage, sizeof (mDiagDriver.Stage), "%a", "already-active");
+    AsciiSPrint (mDiagDriver.Reason, sizeof (mDiagDriver.Reason), "%a",
+                 "the protocol was already installed by an earlier load");
     return EFI_SUCCESS;
   }
 
@@ -2212,15 +3979,31 @@ StartHypervisor (
       if (EFI_ERROR (Status)) {
         LogLine ("SSE42HV-BOOTMENU: LoadImage(Sse42HvDxe.efi) failed: %r", Status);
         ScreenRowFormat (ROW_MESSAGE, "  DRIVER FAILED - LoadImage returned %r", Status);
+        mDiagDriver.Status = Status;
+        AsciiSPrint (mDiagDriver.Stage, sizeof (mDiagDriver.Stage), "%a", "load-image");
+        AsciiSPrint (mDiagDriver.Reason, sizeof (mDiagDriver.Reason), "%a",
+                     "LoadImage(\\Sse42HvDxe.efi) returned this status");
         continue;
       }
 
-      Loaded = 1;
+      Loaded             = 1;
+      mDiagDriver.Loaded = TRUE;
       LogLine ("SSE42HV-BOOTMENU: driver image loaded - starting the entry point (KAT, VMXON, S3 policy)");
       Status = gBS->StartImage (Image, NULL, NULL);
+      mDiagDriver.Status = Status;
+      AsciiSPrint (mDiagDriver.Stage, sizeof (mDiagDriver.Stage), "%a", "start-image");
+
       if (EFI_ERROR (Status)) {
         LogLine ("SSE42HV-BOOTMENU: driver entry point FAILED: %r", Status);
         ScreenRowFormat (ROW_MESSAGE, "  DRIVER FAILED - entry point returned %r", Status);
+        AsciiSPrint (
+          mDiagDriver.Reason,
+          sizeof (mDiagDriver.Reason),
+          "%a",
+          (Status == EFI_UNSUPPORTED)
+          ? "the CPU gate refused before VMXON (its serial log names it)"
+          : "the entry point returned this status (its serial log names the reason)"
+          );
         break;
       }
 
@@ -2234,9 +4017,16 @@ StartHypervisor (
         //
         LogLine ("SSE42HV-BOOTMENU: driver returned success but the protocol is absent - fail closed");
         PaintRow (ROW_MESSAGE, "  DRIVER FAILED - no hypervisor protocol after entry");
+        mDiagDriver.Status = EFI_DEVICE_ERROR;
+        AsciiSPrint (mDiagDriver.Stage, sizeof (mDiagDriver.Stage), "%a", "no-protocol");
+        AsciiSPrint (mDiagDriver.Reason, sizeof (mDiagDriver.Reason), "%a",
+                     "the entry point returned success but installed no protocol");
         return EFI_DEVICE_ERROR;
       }
 
+      AsciiSPrint (mDiagDriver.Stage, sizeof (mDiagDriver.Stage), "%a", "active");
+      AsciiSPrint (mDiagDriver.Reason, sizeof (mDiagDriver.Reason), "%a",
+                   "the driver's entry point ran the KAT and installed its protocol");
       break;
     }
 
@@ -2246,12 +4036,16 @@ StartHypervisor (
   }
 
   if (Loaded == 0) {
-    LogLine ("SSE42HV-BOOTMENU: Sse42HvDxe.efi not found on any volume - fail closed");
+    LogLine ("SSE42HV-BOOTMENU: Sse42HvDxe.efi not found on any volume - the menu stays up");
     PaintRow (ROW_MESSAGE, "  DRIVER MISSING - \\Sse42HvDxe.efi is not on any volume");
+    mDiagDriver.Status = EFI_NOT_FOUND;
+    AsciiSPrint (mDiagDriver.Stage, sizeof (mDiagDriver.Stage), "%a", "missing");
+    AsciiSPrint (mDiagDriver.Reason, sizeof (mDiagDriver.Reason), "%a",
+                 "\\Sse42HvDxe.efi is on no volume this firmware enumerated");
     return EFI_NOT_FOUND;
   }
 
-  return EFI_SUCCESS;
+  return Status;
 }
 
 /**
@@ -2383,6 +4177,9 @@ STATIC CHAR8  mGfxBypass2[128];
 // general run primitive, so the same words and the same colours are used by
 // the graphics page and (as VGA attributes) by the text fallback.
 //
+// v60: `[D] Diag` is the read-only diagnostics page.  D does not collide with
+// any existing key (S support, A install, C config, R/Esc rescan, Enter boot).
+//
 STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
   { "[Up/Down/+/-]", GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { ": Select  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
@@ -2394,28 +4191,40 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
   { " Install  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[C]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Config  ",     GFX_MENU_HINT_FG, GFX_MENU_BG    },
+  { "[D]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { " Diag  ",       GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[R/Esc]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Rescan",       GFX_MENU_HINT_FG, GFX_MENU_BG    }
 };
 
 //
-// The same line as text-mode runs: the 80x25 path has one attribute byte per
+// The same keys as text-mode runs: the 80x25 path has one attribute byte per
 // cell, so it can express the exact same white-on-blue / grey-on-black split.
-// The separators are single spaces here because the added `[C] Config` would
-// otherwise push the row past 79 columns.
+//
+// There are TWO rows here, not one.  The single row this replaces was 82
+// characters for a 79-column screen (measured in the 80x25 capture: it ended
+// `[R/Esc] Res`), and adding `[D] Diag` would have cut two more words.  The
+// text page gives up one table row for the second key row; the graphics page
+// keeps all thirteen and its single measured line.
 //
 STATIC CONST MENU_TEXT_RUN  mTextKeysRuns[] = {
   { "  ",             MENU_TEXT_ATTR   },
   { "[Up/Down]",      MENU_KEY_ATTR    },
-  { " Select ",       MENU_TEXT_ATTR   },
+  { " Select  ",      MENU_TEXT_ATTR   },
   { "[Enter]",        MENU_KEY_ATTR    },
   { " Boot  ",        MENU_TEXT_ATTR   },
   { "[S]",            MENU_KEY_ATTR    },
-  { " Support ",      MENU_TEXT_ATTR   },
+  { " Support",       MENU_TEXT_ATTR   }
+};
+
+STATIC CONST MENU_TEXT_RUN  mTextKeysRuns2[] = {
+  { "  ",             MENU_TEXT_ATTR   },
   { "[A]",            MENU_KEY_ATTR    },
-  { " Install ",      MENU_TEXT_ATTR   },
+  { " Install  ",     MENU_TEXT_ATTR   },
   { "[C]",            MENU_KEY_ATTR    },
-  { " Config ",       MENU_TEXT_ATTR   },
+  { " Config  ",      MENU_TEXT_ATTR   },
+  { "[D]",            MENU_KEY_ATTR    },
+  { " Diag  ",        MENU_TEXT_ATTR   },
   { "[R/Esc]",        MENU_KEY_ATTR    },
   { " Rescan",        MENU_TEXT_ATTR   }
 };
@@ -2437,8 +4246,11 @@ FormatGfxMenu (
     AsciiSPrint (mGfxLineHypervisor, sizeof (mGfxLineHypervisor),
                  "hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied");
   } else {
-    AsciiSPrint (mGfxLineHypervisor, sizeof (mGfxLineHypervisor),
-                 "hypervisor: NOT ACTIVE");
+    //
+    // v60: the bare verdict is replaced by the cause DiagBuildVerdict() found,
+    // which is what turns `NOT ACTIVE` into something the operator can act on.
+    //
+    AsciiSPrint (mGfxLineHypervisor, sizeof (mGfxLineHypervisor), "%a", mDiagBannerGfx);
   }
 
   AsciiSPrint (mGfxLineCpus, sizeof (mGfxLineCpus),
@@ -2503,8 +4315,16 @@ FormatGfxMenu (
   }
 
   if (mEntryCount == 0) {
-    AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
-                 "No bootable EFI media found - put a bootable disk in and press R");
+    AsciiSPrint (mGfxStatus, sizeof (mGfxStatus), "%a", DiagEmptyStatus ());
+  } else if (!HypervisorActive ()) {
+    if (mGateOverrideArmed) {
+      AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                   "OVERRIDE ARMED: [Y] boots entry %d natively - no SSE4.2/POPCNT/XSAVE",
+                   (UINT32)(mSelected + 1));
+    } else {
+      AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                   "HYPERVISOR REFUSED - [O] to override, [D] for the facts");
+    }
   } else if ((mBypassCount != 0) && (AutoBootEntry () == MENU_MAX_ENTRIES)) {
     AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
                  "Every entry is bypassed - press Enter to boot one anyway");
@@ -2540,11 +4360,12 @@ SetMessage (
   VA_END (Marker);
 
   //
-  // While a bypassed chain is enumerated, row 6 is one of the two alert rows
-  // and a transient message must not erase it: the warning stays on screen and
-  // the message is still in the COM1 stream through the caller's LogLine().
+  // While a bypassed chain is enumerated or the driver's refusal is up, row 6
+  // is an alert row and a transient message must not erase it: the warning
+  // stays on screen and the message is still in the COM1 stream through the
+  // caller's LogLine().
   //
-  if (mBypassCount == 0) {
+  if ((mBypassCount == 0) && !mDiagRefusalSeen) {
     ScreenRowFormat (ROW_MESSAGE, "  %a", mGfxMessage);
   }
 
@@ -2865,7 +4686,29 @@ PaintGfxMenu (
       );
   }
 
-  if (mBypassCount != 0) {
+  if (mDiagRefusalSeen) {
+    UINT32  BandY;
+    UINT32  BandHeight;
+
+    //
+    // The driver-refusal band (v60): the same red strip the text fallback puts
+    // on rows 2 and 6, with the same two lines.  It wins the band over the
+    // bypass banner because it is the sentence that explains NOT ACTIVE.
+    //
+    BandHeight = 2u * BodyLine + 8u;
+    BandY      = (KeysY > BandHeight + 8u) ? (KeysY - BandHeight - 8u) : 0u;
+    Sse42HvBootGfxFill (Margin, BandY, Width - 2u * Margin, BandHeight, 0x8B1A1A);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                  Margin + 6u, BandY + 3u,
+                                  mDiagRefusalLine1, 0xFFFFFF);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                  Margin + 6u, BandY + 3u + BodyLine,
+                                  mDiagRefusalLine2, 0xFFFFFF);
+    LogLine (
+      "SSE42HV-BOOTMENU: refusal banner drawn bandY=%d height=%d stage=%a",
+      BandY, BandHeight, mDiagRefusal->StageName
+      );
+  } else if (mBypassCount != 0) {
     UINT32  BandY;
     UINT32  BandHeight;
 
@@ -2892,7 +4735,9 @@ PaintGfxMenu (
   if (mGfxMessage[0] != '\0') {
     (VOID)Sse42HvBootGfxDrawText (
              SSE42HV_BOOT_FACE_BODY, BodyScale, Margin,
-             (mBypassCount != 0) ? (KeysY - 3u * BodyLine - 20u) : (KeysY - BodyLine - 6u),
+             ((mBypassCount != 0) || mDiagRefusalSeen)
+               ? (KeysY - 3u * BodyLine - 20u)
+               : (KeysY - BodyLine - 6u),
              mGfxMessage, GFX_MENU_ACCENT
              );
   }
@@ -2943,7 +4788,7 @@ PaintGfxMenu (
     // can never paint over the one message that must stay readable.
     //
     Available = (KeysY > 12u) ? (KeysY - 12u) : 0u;
-    if (mBypassCount != 0) {
+    if ((mBypassCount != 0) || mDiagRefusalSeen) {
       UINT32  BandHeight;
 
       BandHeight = 2u * BodyLine + 16u;
@@ -3294,12 +5139,18 @@ PaintMenu (
   PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - generic legacy-BIOS USB boot image");
 
   //
-  // The bypass banner's two rows: row 2 above the status block and row 6 below
-  // it, both as white-on-red bands so the fallback cannot be mistaken for the
-  // ordinary light-grey page.  Row 6 is also the message row; SetMessage()
-  // leaves it alone while this banner is up.
+  // The alert rows: row 2 above the status block and row 6 below it, both as
+  // white-on-red bands.  The driver's own refusal (v60) takes the band when
+  // there is one - it is the sentence that turns `NOT ACTIVE` into a bug
+  // report; the HYPERVISOR BYPASSED banner uses it otherwise.  Row 6 is also
+  // the message row; SetMessage() leaves it alone while either banner is up.
   //
-  if (mBypassCount != 0) {
+  if (mDiagRefusalSeen) {
+    CHAR8  Alert[MENU_COLS + 1];
+
+    AsciiSPrint (Alert, sizeof (Alert), "  %a", mDiagRefusalLine1);
+    ScreenRowAttr (2, Alert, MENU_ALERT_ATTR);
+  } else if (mBypassCount != 0) {
     ScreenRowAttr (
       2,
       "  HYPERVISOR BYPASSED: \\EFI\\BOOT\\BOOTX64.EFI was replaced",
@@ -3312,7 +5163,13 @@ PaintMenu (
   if (HypervisorActive ()) {
     PaintRow (ROW_HYPERVISOR, "  hypervisor : ACTIVE - KAT passed, VMXON done, S3 policy applied");
   } else {
-    PaintRow (ROW_HYPERVISOR, "  hypervisor : NOT ACTIVE");
+    //
+    // v60: name the cause on the status block itself.  The sentence is bounded
+    // to fit the 79-column row (DiagBuildVerdict composes it), and [D] carries
+    // the whole story.  The old line was `NOT ACTIVE` and nothing else, which
+    // is what made the board a guessing game.
+    //
+    ScreenRowFormat (ROW_HYPERVISOR, "  hypervisor : NOT ACTIVE - %a", mDiagBannerShort);
   }
 
   ScreenRowFormat (ROW_CPUS, "  CPUs       : %d logical (ACPI MADT)", (UINT32)mEnabledCpus);
@@ -3323,7 +5180,12 @@ PaintMenu (
     ScreenRowFormat (ROW_S3, "  S3         : refused or absent (ACPI rev %d, no \\_S3 in the DSDT)", (UINT32)mAcpiRevision);
   }
 
-  if (mBypassCount != 0) {
+  if (mDiagRefusalSeen) {
+    CHAR8  Detail[MENU_COLS + 1];
+
+    AsciiSPrint (Detail, sizeof (Detail), "  %a", mDiagRefusalLine2);
+    ScreenRowAttr (ROW_MESSAGE, Detail, MENU_ALERT_ATTR);
+  } else if (mBypassCount != 0) {
     ScreenRowAttr (
       ROW_MESSAGE,
       "  (size/digest) boots without the hypervisor; [A] [I] repairs",
@@ -3339,11 +5201,11 @@ PaintMenu (
     mFirstVisible = mSelected;
   }
 
-  if ((mEntryCount > 0) && (mSelected >= mFirstVisible + MENU_TABLE_ROWS)) {
-    mFirstVisible = mSelected - MENU_TABLE_ROWS + 1;
+  if ((mEntryCount > 0) && (mSelected >= mFirstVisible + MENU_TEXT_TABLE_ROWS)) {
+    mFirstVisible = mSelected - MENU_TEXT_TABLE_ROWS + 1;
   }
 
-  for (Row = 0; Row < MENU_TABLE_ROWS; Row++) {
+  for (Row = 0; Row < MENU_TEXT_TABLE_ROWS; Row++) {
     CHAR8  RowText[MENU_COLS + 1];
 
     Index = mFirstVisible + Row;
@@ -3376,11 +5238,13 @@ PaintMenu (
   // Supported keys, as attribute runs: the bracketed key names are white on
   // blue, the words around them the console's light grey on black.  The 80x25
   // path has one attribute per cell, so this is the same split the graphics
-  // page draws - not a whole-row band.
+  // page draws - not a whole-row band.  Two rows: the shipped one-row line was
+  // longer than the screen (see mTextKeysRuns).
   //
   ScreenRowRuns (ROW_KEYS, mTextKeysRuns, ARRAY_SIZE (mTextKeysRuns));
+  ScreenRowRuns (ROW_KEYS_2, mTextKeysRuns2, ARRAY_SIZE (mTextKeysRuns2));
   PaintStatusRow ();
-  if (mBypassCount == 0) {
+  if ((mBypassCount == 0) && !mDiagRefusalSeen) {
     PaintRow (ROW_MESSAGE, "");
   }
 
@@ -3414,11 +5278,29 @@ PaintStatusRow (
   }
 
   if (mEntryCount == 0) {
-    PaintCenteredRow (
-      ROW_STATUS,
-      "No bootable EFI media found - put a bootable disk in and press R",
-      MENU_TEXT_ATTR
-      );
+    PaintCenteredRow (ROW_STATUS, DiagEmptyStatus (), MENU_TEXT_ATTR);
+  } else if (!HypervisorActive ()) {
+    //
+    // The boot policy, not the diagnosis: the refusal band above already names
+    // the driver's reason and [D] has the facts.  This row is the one that says
+    // what Enter will NOT do and what the deliberate override is.
+    //
+    if (mGateOverrideArmed) {
+      CHAR8  Buffer[MENU_COLS + 1];
+
+      AsciiSPrint (
+        Buffer, sizeof (Buffer),
+        "OVERRIDE ARMED: [Y] boots entry %d natively - no SSE4.2/POPCNT/XSAVE",
+        (UINT32)(mSelected + 1)
+        );
+      PaintCenteredRow (ROW_STATUS, Buffer, MENU_ALERT_ATTR);
+    } else {
+      PaintCenteredRow (
+        ROW_STATUS,
+        "HYPERVISOR REFUSED - [O] to override, [D] for the facts",
+        MENU_ALERT_ATTR
+        );
+    }
   } else if ((mBypassCount != 0) && (AutoBootEntry () == MENU_MAX_ENTRIES)) {
     PaintCenteredRow (
       ROW_STATUS,
@@ -5982,6 +7864,458 @@ ShowSettings (
   }
 }
 
+//
+// ---------------------------------------------------------------------------
+// Diagnostics screen (D on the menu).  Read-only, and the only place where the
+// whole story is in one view:
+//
+//   page 1 - why the hypervisor is (or is not) active: CPUID, the brand
+//            string, IA32_FEATURE_CONTROL and the driver's own status;
+//   page 2 - what media enumeration produced: EFI_BLOCK_IO versus
+//            SimpleFileSystem, and the block-device fallback's FAT32 scan.
+//
+// It reuses the installer's row model and painters, like the settings screen,
+// so the 80x25 console and a GOP/VBE mode show the same words.
+//
+// ---------------------------------------------------------------------------
+//
+
+STATIC
+VOID
+DiagAddLine (
+  IN UINT8        Style,
+  IN CONST CHAR8  *Format,
+  ...
+  )
+{
+  VA_LIST  Marker;
+  CHAR8    Full[160];
+  UINTN    Length;
+
+  if (mDiagLineCount >= MENU_DIAG_LINE_MAX) {
+    return;
+  }
+
+  VA_START (Marker, Format);
+  AsciiVSPrint (Full, sizeof (Full), Format, Marker);
+  VA_END (Marker);
+
+  //
+  // The row model is 79 columns and InstallLine() would truncate silently.
+  // A line that does not fit is a defect in this file, not a user-facing fact,
+  // so it is named in the marker stream where a headless run can see it.
+  //
+  Length = AsciiStrLen (Full);
+  if (Length > MENU_COLS) {
+    LogLine (
+      "SSE42HV-BOOTMENU: diag line too long (%d > %d): %a",
+      (UINT32)Length, (UINT32)MENU_COLS, Full
+      );
+  }
+
+  AsciiSPrint (mDiagLines[mDiagLineCount], MENU_COLS + 1, "%a", Full);
+  mDiagLineStyle[mDiagLineCount] = Style;
+  mDiagLineCount++;
+}
+
+/**
+  The "what does the fallback say" sentence: the four states the block scan can
+  distinguish, kept apart because they lead to different next steps.
+**/
+STATIC
+CONST CHAR8 *
+DiagFallbackVerdict (
+  VOID
+  )
+{
+  if ((mDiagMedia.SfsHandles == 0) && (mDiagMedia.BlockHandles == 0)) {
+    return "no block device and no file system: the firmware withheld its storage";
+  }
+
+  if (mDiagMedia.UnboundLoaders != 0) {
+    return "the loader is on a FAT32 volume, but no SimpleFileSystem is bound";
+  }
+
+  if (mDiagMedia.LoaderVolumes != 0) {
+    if (mDiagMedia.Entries == 0) {
+      return "the only \\EFI\\BOOT\\BOOTX64.EFI found is this menu's own file";
+    }
+
+    return "a FAT32 volume carries \\EFI\\BOOT\\BOOTX64.EFI";
+  }
+
+  if ((mDiagMedia.SfsHandles != 0) || (mDiagMedia.Fat32 != 0)) {
+    return "volumes exist, none carries \\EFI\\BOOT\\BOOTX64.EFI";
+  }
+
+  return "no FAT32 volume was found on any block device";
+}
+
+/**
+  Add Text as up to four wrapped lines, each prefixed with Indent.  Used for
+  the driver's verbatim refusal sentence, which is longer than one row and too
+  important to truncate (the [D] screen is the only channel on this board).
+**/
+STATIC
+VOID
+DiagAddWrapped (
+  IN UINT8        Style,
+  IN CONST CHAR8  *Indent,
+  IN CONST CHAR8  *Text
+  )
+{
+  CHAR8  Line[MENU_COLS + 1];
+  CHAR8  Chunk[MENU_COLS + 1];
+  UINTN  IndentLength;
+  UINTN  Room;
+  UINTN  Used;
+  UINTN  Length;
+  UINTN  Take;
+  UINTN  BreakAt;
+
+  IndentLength = AsciiStrLen (Indent);
+  if (IndentLength >= MENU_COLS) {
+    return;
+  }
+
+  Room = MENU_COLS - IndentLength;
+  Used = 0;
+
+  while ((*Text != '\0') && (Used < 4)) {
+    Length = AsciiStrLen (Text);
+    if (Length <= Room) {
+      Take = Length;
+    } else {
+      BreakAt = Room;
+      while ((BreakAt > 0) && (Text[BreakAt] != ' ')) {
+        BreakAt--;
+      }
+
+      Take = (BreakAt != 0) ? BreakAt : Room;
+    }
+
+    CopyMem (Chunk, Text, Take);
+    Chunk[Take] = '\0';
+
+    AsciiSPrint (Line, sizeof (Line), "%a%a", Indent, Chunk);
+    DiagAddLine (Style, "%a", Line);
+
+    Text += Take;
+    while (*Text == ' ') {
+      Text++;
+    }
+
+    Used++;
+  }
+
+  if (*Text != '\0') {
+    DiagAddLine (Style, "%a...", Indent);
+  }
+}
+
+/**
+  Build the diagnostic text: one line per fact, in reading order.  The pager
+  below shows 21 of these per page, so nothing is truncated away unread.
+**/
+STATIC
+VOID
+DiagBuildLines (
+  VOID
+  )
+{
+  CHAR8            EcxBits[64];
+  CHAR8            EdxBits[32];
+  CHAR8            StatusName[24];
+  UINTN            Index;
+  MENU_DIAG_BLOCK  *Block;
+  MENU_DIAG_VOL    *Vol;
+
+  mDiagLineCount = 0;
+
+  AsciiSPrint (StatusName, sizeof (StatusName), "%r", mDiagDriver.Status);
+  DiagFormatBits (mDiagCpu.Ecx, mDiagEcxKeyBits, ARRAY_SIZE (mDiagEcxKeyBits),
+                  EcxBits, sizeof (EcxBits));
+  DiagFormatBits (mDiagCpu.Edx, mDiagEdxKeyBits, ARRAY_SIZE (mDiagEdxKeyBits),
+                  EdxBits, sizeof (EdxBits));
+
+  //
+  // Page 1: the hypervisor.  The driver's own refusal comes FIRST (v60): on a
+  // board with no serial port this page is the only place its sentence and its
+  // raw values are visible, and the rest of the page is the context that makes
+  // them actionable.
+  //
+  if (HypervisorActive ()) {
+    DiagAddLine (INSTALL_STYLE_NORMAL, "VERDICT: hypervisor ACTIVE - the driver's protocol is installed");
+  } else {
+    if (mDiagRefusalSeen) {
+      DiagAddLine (INSTALL_STYLE_WARN, "REFUSED by the driver: %a", mDiagRefusal->StageName);
+      DiagAddWrapped (INSTALL_STYLE_NORMAL, "  ", mDiagRefusal->Detail);
+
+      if ((mDiagRefusal->Step != 0) || (mDiagRefusal->StepCount != 0) ||
+          (mDiagRefusal->Failed != 0))
+      {
+        DiagAddLine (
+          INSTALL_STYLE_NORMAL,
+          "  check %d of %d, %d failed",
+          (UINT32)mDiagRefusal->Step,
+          (UINT32)mDiagRefusal->StepCount,
+          (UINT32)mDiagRefusal->Failed
+          );
+      }
+
+      if ((mDiagRefusal->Value0 | mDiagRefusal->Value1 |
+           mDiagRefusal->Value2 | mDiagRefusal->Value3) != 0)
+      {
+        DiagAddLine (INSTALL_STYLE_NORMAL, "  v0=0x%016lx  v1=0x%016lx",
+                     mDiagRefusal->Value0, mDiagRefusal->Value1);
+        DiagAddLine (INSTALL_STYLE_NORMAL, "  v2=0x%016lx  v3=0x%016lx",
+                     mDiagRefusal->Value2, mDiagRefusal->Value3);
+      }
+    }
+
+    DiagAddLine (INSTALL_STYLE_WARN, "VERDICT: hypervisor NOT ACTIVE (driver %a, 0x%lx)",
+                 StatusName, (UINT64)mDiagDriver.Status);
+    DiagAddLine (INSTALL_STYLE_NORMAL, "  cause: %a", DiagRefusalText ());
+    DiagAddLine (INSTALL_STYLE_KEY, "  ACTION: %a", mDiagAction1);
+    DiagAddLine (INSTALL_STYLE_KEY, "          %a", mDiagAction2);
+    if (CompareMem (mDiagCause, "msr-locked", 11) == 0) {
+      //
+      // The board-specific names: the expected finding on this AMI board is
+      // FEATURE_CONTROL=0x1, and the setup item/CMOS bit are the two ways an
+      // operator can turn VT-x back on.  Named, never guessed: if the MSR does
+      // not read 0x1 this branch does not print.
+      //
+      DiagAddLine (INSTALL_STYLE_DIM, "  AMI ROM setup item 0x1557 is \"Intel(R) Virtualization Tech\"");
+      DiagAddLine (INSTALL_STYLE_DIM, "  CMOS toggle: bit 7 of 0xAA (the same setting, no setup screen)");
+    }
+  }
+
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  CPU: family %d model 0x%x stepping 0x%x",
+               mDiagCpu.Family, mDiagCpu.Model, mDiagCpu.Stepping);
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  brand: %a", mDiagCpu.Brand);
+
+  if (mDiagCpu.Cpuid1) {
+    DiagAddLine (INSTALL_STYLE_NORMAL, "  CPUID.1:ECX=0x%08x", mDiagCpu.Ecx);
+    DiagAddLine (INSTALL_STYLE_NORMAL, "    %a", EcxBits);
+    DiagAddLine (INSTALL_STYLE_NORMAL, "  CPUID.1:EDX=0x%08x  %a", mDiagCpu.Edx, EdxBits);
+    DiagAddLine (INSTALL_STYLE_DIM,
+                 "  guest CPUID: VMX hidden; SSE4.1/4.2/POPCNT/XSAVE advertised");
+  } else {
+    DiagAddLine (INSTALL_STYLE_WARN, "  CPUID.1:ECX - not available (max basic leaf %d)",
+                 mDiagCpu.MaxLeaf);
+  }
+
+  if (mDiagCpu.FeatureControlRead) {
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  MSR 3Ah=0x%016lx LOCK=%d SMX-in=%d SMX-out=%d",
+      mDiagCpu.FeatureControl,
+      (UINT32)(mDiagCpu.FeatureControl & BIT0),
+      (UINT32)((mDiagCpu.FeatureControl & BIT1) >> 1),
+      (UINT32)((mDiagCpu.FeatureControl & BIT2) >> 2)
+      );
+    if (mDiagMsrText[0] != '\0') {
+      DiagAddLine (INSTALL_STYLE_NORMAL, "  -> %a", mDiagMsrText);
+    }
+  } else {
+    DiagAddLine (INSTALL_STYLE_NORMAL,
+                 "  MSR 3Ah - not read: CPUID.1:ECX[5]=0, so the MSR does not exist");
+  }
+
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  driver: %a 0x%lx stage=%a",
+               StatusName, (UINT64)mDiagDriver.Status, mDiagDriver.Stage);
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  %a", mDiagDriver.Reason);
+  if (!HypervisorActive () && !mDiagRefusalSeen) {
+    DiagAddLine (INSTALL_STYLE_DIM,
+                 "  no refusal record: the driver's named refusal is only on its serial log");
+  }
+
+  DiagAddLine (INSTALL_STYLE_DIM, "");
+  DiagAddLine (INSTALL_STYLE_NORMAL,
+               "  media: EFI_BLOCK_IO=%d SimpleFileSystem=%d opened=%d entries=%d",
+               (UINT32)mDiagMedia.BlockHandles,
+               (UINT32)mDiagMedia.SfsHandles,
+               (UINT32)mDiagMedia.OpenedCount,
+               (UINT32)mDiagMedia.Entries);
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  fallback: %a", DiagFallbackVerdict ());
+
+  //
+  // Page 2: the media enumeration, one line per device and per volume.
+  //
+  DiagAddLine (INSTALL_STYLE_HEADER, "MEDIA - EFI_BLOCK_IO versus SimpleFileSystem");
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  EFI_BLOCK_IO handles=%d  SimpleFileSystem handles=%d",
+               (UINT32)mDiagMedia.BlockHandles, (UINT32)mDiagMedia.SfsHandles);
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  volumes opened=%d  menu entries=%d  FAT32=%d FAT16=%d",
+               (UINT32)mDiagMedia.OpenedCount, (UINT32)mDiagMedia.Entries,
+               (UINT32)mDiagMedia.Fat32, (UINT32)mDiagMedia.Fat16);
+  DiagAddLine (INSTALL_STYLE_DIM, "");
+
+  if (mDiagMedia.Blocks == 0) {
+    DiagAddLine (INSTALL_STYLE_WARN, "  no EFI_BLOCK_IO handle to read: nothing to scan");
+  }
+
+  for (Index = 0; Index < mDiagMedia.Blocks; Index++) {
+    Block = &mDiagMedia.Block[Index];
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  blk%d %dB x %ld = %dMiB %a parts=%d fat=%d load=%d sfs=%d",
+      (UINT32)Index,
+      Block->BlockSize,
+      Block->LastBlock,
+      MultU64x64 (Block->LastBlock + 1, (UINT64)Block->BlockSize) >> 20,
+      (Block->Table == 1) ? "MBR" :
+      ((Block->Table == 2) ? "GPT" : ((Block->Table == 3) ? "FAT@0" : "-")),
+      (UINT32)Block->Partitions,
+      (UINT32)Block->Volumes,
+      (UINT32)Block->Loaders,
+      Block->HasSfs ? 1 : 0
+      );
+    if (Block->Note[0] != '\0') {
+      DiagAddLine (INSTALL_STYLE_DIM, "    note: %a", Block->Note);
+    }
+  }
+
+  for (Index = 0; Index < mDiagMedia.Volumes; Index++) {
+    Vol = &mDiagMedia.Vol[Index];
+    DiagAddLine (
+      INSTALL_STYLE_NORMAL,
+      "  vol%d.%d %a \"%a\" %dMiB esp=%d efi=%d boot=%d load=%d",
+      (UINT32)Vol->BlockIndex,
+      (UINT32)Vol->Partition,
+      Vol->Fat32 ? "FAT32" : "FAT16",
+      Vol->Label,
+      Vol->Bytes >> 20,
+      Vol->EspType ? 1 : 0,
+      Vol->EfiDir ? 1 : 0,
+      Vol->BootDir ? 1 : 0,
+      Vol->Loader ? 1 : 0
+      );
+    if (Vol->Note[0] != '\0') {
+      DiagAddLine (INSTALL_STYLE_DIM, "    note: %a", Vol->Note);
+    }
+  }
+
+  DiagAddLine (INSTALL_STYLE_NORMAL, "  verdict: %a", DiagFallbackVerdict ());
+  DiagAddLine (INSTALL_STYLE_DIM,
+               "  the fallback only READS: no write, no CMOS, no flash");
+}
+
+/**
+  The detail screen: D on the menu.  Read-only, paged, and usable while the
+  hypervisor is not active or the media list is empty - which is exactly when
+  the two verdicts need explaining.
+**/
+STATIC
+VOID
+ShowDiagnostics (
+  VOID
+  )
+{
+  EFI_INPUT_KEY  Key;
+  BOOLEAN        Got;
+  BOOLEAN        WasGraphical;
+  UINTN          Page;
+  UINTN          Pages;
+  UINTN          Row;
+  UINTN          Index;
+
+  WasGraphical = Sse42HvBootGfxActive ();
+  if (WasGraphical) {
+    Sse42HvBootGfxEnd ();
+    ClearScreenBoth ();
+  }
+
+  //
+  // Refresh the media half: a rescan may have happened since the menu was
+  // painted, and the point of the screen is to show what the firmware has now.
+  // The CPU/MSR facts cannot change; they were read once at boot.  The
+  // driver's refusal record is re-read too (it lives in runtime pool the
+  // driver allocated, so it is still there after the image unload).
+  //
+  DiagGatherDriverRefusal ();
+  DiagGatherMedia ();
+  DiagBuildLines ();
+
+  Pages = (mDiagLineCount + (MENU_DIAG_PAGE_ROWS - 1)) / MENU_DIAG_PAGE_ROWS;
+  if (Pages == 0) {
+    Pages = 1;
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: diag screen begin pages=%d lines=%d",
+    (UINT32)Pages, (UINT32)mDiagLineCount
+    );
+
+  for (Page = 0; Page < Pages; Page++) {
+    InstallScreenReset ();
+    InstallLine (0, INSTALL_STYLE_HEADER,
+                 "Sse42Hv DIAGNOSTICS  page %d of %d  -  read-only",
+                 (UINT32)(Page + 1), (UINT32)Pages);
+
+    for (Row = 0; Row < MENU_DIAG_PAGE_ROWS; Row++) {
+      Index = Page * MENU_DIAG_PAGE_ROWS + Row;
+      if (Index >= mDiagLineCount) {
+        break;
+      }
+
+      InstallLine (1 + Row, mDiagLineStyle[Index], "%a", mDiagLines[Index]);
+    }
+
+    InstallLine (ROW_STATUS, INSTALL_STYLE_KEY,
+                 "  [Any key] next page   [Esc] back to the menu");
+    InstallLine (ROW_COPYRIGHT, INSTALL_STYLE_DIM,
+                 "  rdmsr 0x3A, CPUID, handles, block reads - no writes, no CMOS, no flash");
+    InstallCentered (ROW_SUPPORT, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
+    InstallPaint ();
+
+    LogLine (
+      "SSE42HV-BOOTMENU: diag screen page=%d of=%d",
+      (UINT32)(Page + 1), (UINT32)Pages
+      );
+
+#if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
+    //
+    // TEST ONLY: this firmware's console does not accept injected keys, so the
+    // screen is photographed from the marker stream instead.  Every line the
+    // page shows is logged verbatim, which is also how a headless arm checks
+    // that no row was truncated by the 79-column model.
+    //
+    for (Index = 0; Index < mDiagLineCount; Index++) {
+      LogLine ("SSE42HV-BOOTMENU: diag-screen line=%a", mDiagLines[Index]);
+    }
+
+    Got = TRUE;
+    (VOID)Got;
+    Key.ScanCode    = 0;
+    Key.UnicodeChar = 0;
+#else
+    do {
+      Got = WaitForKey (1000, &Key);
+    } while (!Got);
+#endif
+
+    if (Key.ScanCode == SCAN_ESC) {
+      break;
+    }
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: diag screen end");
+
+#if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
+  LogLine (
+    "SSE42HV-BOOTMENU: diag-autotest PASS pages=%d lines=%d",
+    (UINT32)Pages, (UINT32)mDiagLineCount
+    );
+  CpuDeadLoop ();
+#endif
+
+  if (WasGraphical) {
+    if (!Sse42HvBootGfxBegin ()) {
+      ClearScreenBoth ();
+    }
+  }
+}
+
 #if defined(SSE42HV_BOOTMENU_INSTALL_AUTOTEST)
 /**
   Test-only: run the install (or the uninstall) with no keyboard at all, so a
@@ -6272,8 +8606,68 @@ BootSelected (
 }
 
 /**
-  The menu loop.  Never returns: either a loader takes the machine over, or
-  the no-media case halts with the message on screen.
+  The cause the gate quotes: the driver's own StageName when it published a
+  refusal record, the CPU/MSR sentence otherwise.  The record is the deliverable
+  on a board with no serial port, so it wins over every generic form.
+**/
+STATIC
+CONST CHAR8 *
+GateRefusalCause (
+  VOID
+  )
+{
+  if (mDiagRefusalSeen && (mDiagRefusal != NULL) &&
+      (mDiagRefusal->StageName[0] != '\0'))
+  {
+    return mDiagRefusal->StageName;
+  }
+
+  if (mDiagCauseText[0] != '\0') {
+    return mDiagCauseText;
+  }
+
+  return "the hypervisor did not install";
+}
+
+/**
+  Log one gate refusal with the action that replaces it.  Deliberately one
+  line for the cause and one for the driver's sentence: the DEBUG transport is
+  bounded, and truncating the reason would defeat the point of the record.
+**/
+STATIC
+VOID
+GateLogRefusal (
+  IN CONST CHAR8  *What,
+  IN UINTN        EntryIndex
+  )
+{
+  LogLine (
+    "SSE42HV-BOOTMENU: GATE: %a entry %d - HYPERVISOR REFUSED: %a",
+    What,
+    (UINT32)(EntryIndex + 1),
+    GateRefusalCause ()
+    );
+
+  if (mDiagRefusalSeen && (mDiagRefusal != NULL)) {
+    LogLine (
+      "SSE42HV-BOOTMENU: GATE: the driver's reason: %a",
+      mDiagRefusal->Detail
+      );
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: GATE: a guest is only started after a deliberate "
+    "override - press [O] to arm it, then [Y] to confirm"
+    );
+}
+
+/**
+  The menu loop.  Returns only after the firmware's console is gone; normally a
+  loader takes the machine over.  An empty media list, an expired countdown and
+  a hypervisor that refused all leave the loop RUNNING: v60 removed the last
+  terminal state, because every one of those conditions can be changed by the
+  operator (plug a medium in, press R, fix the BIOS setting and reboot) and a
+  dead-loop cannot see the change.
 
   The full screen is painted only when its content changes (first entry, a
   selection move, a rescan); the one-second countdown repaints the status row
@@ -6326,9 +8720,44 @@ RunMenu (
       }
 
       if (mEntryCount == 0) {
-        LogLine ("SSE42HV-BOOTMENU: no bootable media - halting, nothing was started");
-        SetMessage ("Halted: no bootable EFI media.  Reset the machine to try again.");
-        CpuDeadLoop ();
+        //
+        // v60 (first real-hardware boot): an empty list is NOT a terminal
+        // state.  The board showed `Halted: no bootable EFI media` and needed
+        // a reset to try the stick again, which is exactly backwards: the
+        // whole point of the rescan (R/Esc) is to let the operator plug a
+        // medium in and look again.  The old code dead-looped here, so the
+        // one branch that could still help - the key loop - was unreachable.
+        //
+        // The instruction is on screen (the status line) and this line is the
+        // marker a headless arm asserts on: it is printed exactly where the
+        // halt used to be, so a regression to a halt cannot pass.
+        //
+        LogLine (
+          "SSE42HV-BOOTMENU: no bootable media - the timeout expired with nothing found; "
+          "the menu stays up and waits for a key (R rescans, S/A/D still work)"
+          );
+        SetMessage ("No media found - plug one in and press R (the menu stays up)");
+        mCountdown = 0;
+        Repaint    = TRUE;
+        continue;
+      }
+
+      //
+      // The timed auto-boot is behind the gate too.  It stops, names the
+      // cause, and hands control back to the key loop: the timer can never
+      // start a guest under a hypervisor that is not there.  Only [O] then [Y]
+      // replaces the refusal, and that is a person's decision, not a timeout.
+      //
+      if (!HypervisorActive ()) {
+        GateLogRefusal ("timeout", mSelected);
+        LogLine (
+          "SSE42HV-BOOTMENU: GATE: the timer will not boot a guest natively; "
+          "the menu stays up (R rescans, D shows the facts, O then Y overrides)"
+          );
+        mGateOverrideArmed = FALSE;
+        mCountdown         = 0;
+        Repaint            = TRUE;
+        continue;
       }
 
       //
@@ -6370,6 +8799,20 @@ RunMenu (
     }
 
     mCountdown = mConfigTimeout;
+
+    //
+    // An armed override never survives another command: moving the selection,
+    // opening a screen or a rescan all cancel it, so the only way to boot
+    // natively is O followed immediately by Y.
+    //
+    if (mGateOverrideArmed &&
+        (Key.UnicodeChar != L'y') && (Key.UnicodeChar != L'Y') &&
+        (Key.UnicodeChar != L'o') && (Key.UnicodeChar != L'O'))
+    {
+      mGateOverrideArmed = FALSE;
+      LogLine ("SSE42HV-BOOTMENU: GATE: override cancelled by another key");
+      Repaint = TRUE;
+    }
 
     if ((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_PAGE_UP) ||
         ((Key.UnicodeChar == L'+') && (Key.ScanCode == 0)))
@@ -6427,6 +8870,15 @@ RunMenu (
       continue;
     }
 
+    if ((Key.UnicodeChar == L'd') || (Key.UnicodeChar == L'D')) {
+      LogLine ("SSE42HV-BOOTMENU: diagnostics requested");
+      ShowDiagnostics ();
+      LogLine ("SSE42HV-BOOTMENU: diagnostics closed");
+      mCountdown = mConfigTimeout;
+      Repaint    = TRUE;
+      continue;
+    }
+
     if ((Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar == L'r') || (Key.UnicodeChar == L'R')) {
       LogLine ("SSE42HV-BOOTMENU: rescan requested");
       DeepRescan ();
@@ -6435,9 +8887,84 @@ RunMenu (
       continue;
     }
 
+    //
+    // [O] arms the only way past the gate.  It is a separate key from Enter on
+    // purpose: Enter is the ordinary boot key and must not be able to start a
+    // natively booted guest by itself.
+    //
+    if ((Key.UnicodeChar == L'o') || (Key.UnicodeChar == L'O')) {
+      if (HypervisorActive ()) {
+        LogLine ("SSE42HV-BOOTMENU: GATE: override ignored - the hypervisor is active");
+        continue;
+      }
+
+      if (mEntryCount == 0) {
+        LogLine ("SSE42HV-BOOTMENU: GATE: override ignored - there is no entry to boot");
+        continue;
+      }
+
+      mGateOverrideArmed = TRUE;
+      mCountdown         = 0;
+      LogLine (
+        "SSE42HV-BOOTMENU: GATE OVERRIDE ARMED: entry %d - HYPERVISOR REFUSED: %a; "
+        "[Y] boots it NATIVELY, without SSE4.2/POPCNT/XSAVE emulation and without "
+        "the hypervisor; any other key cancels",
+        (UINT32)(mSelected + 1),
+        GateRefusalCause ()
+        );
+      Repaint = TRUE;
+      continue;
+    }
+
+    //
+    // [Y] confirms the armed override.  This is the deliberate step the gate
+    // requires; it states the cost in the log before the loader is started, so
+    // a later failure cannot be blamed on the hypervisor.
+    //
+    if ((Key.UnicodeChar == L'y') || (Key.UnicodeChar == L'Y')) {
+      if (!mGateOverrideArmed) {
+        LogLine ("SSE42HV-BOOTMENU: GATE: [Y] ignored - no override is armed");
+        continue;
+      }
+
+      if (HypervisorActive () || (mEntryCount == 0)) {
+        mGateOverrideArmed = FALSE;
+        LogLine ("SSE42HV-BOOTMENU: GATE: [Y] ignored - the hypervisor is active or no entry exists");
+        continue;
+      }
+
+      mGateOverrideArmed = FALSE;
+      mCountdown         = 0;
+      LogLine (
+        "SSE42HV-BOOTMENU: GATE OVERRIDE: booting entry %d NATIVELY - the guest "
+        "runs WITHOUT the hypervisor and WITHOUT SSE4.2/POPCNT/XSAVE emulation; "
+        "this boot is not virtualized",
+        (UINT32)(mSelected + 1)
+        );
+      BootSelected (&mEntries[mSelected]);
+      EnumerateEntries ();
+      ScanForBypass ();
+      mCountdown = 0;
+      Repaint    = TRUE;
+      continue;
+    }
+
     if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN) {
       if (mEntryCount == 0) {
         LogLine ("SSE42HV-BOOTMENU: Enter with no entries - ignored");
+        continue;
+      }
+
+      //
+      // A hard refusal: Enter is the ordinary boot key, and it must never start
+      // a guest while the hypervisor is not active.  The status row says the
+      // same thing and [D] carries the reason; [O] then [Y] is the override.
+      //
+      if (!HypervisorActive ()) {
+        GateLogRefusal ("refused", mSelected);
+        mGateOverrideArmed = FALSE;
+        mCountdown         = 0;
+        Repaint            = TRUE;
         continue;
       }
 
@@ -6564,15 +9091,40 @@ UefiMain (
   //
   // 1. Hypervisor first, exactly like the launcher this replaces.  A driver
   //    that is absent, cannot be loaded, or whose entry point returns an
-  //    error stops the boot here with a message on the console.  No menu.
+  //    error does NOT stop the boot any more (v60, first real-hardware boot):
+  //    the menu stays up so the read-only diagnosis can say WHY, and so the
+  //    operator can still rescan, install/repair, read the support page and
+  //    open the detail screen.  The timer will not boot a guest under a
+  //    hypervisor that is not there, and Enter refuses; a guest is only started
+  //    after the deliberate [O] then [Y] override, which costs the emulation.
   //
   PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - loading the hypervisor first");
   Status = StartHypervisor ();
+
+  //
+  // The read-only diagnosis, gathered whatever the driver did: the driver's
+  // own refusal record (when it published one), CPUID, the guarded
+  // IA32_FEATURE_CONTROL read, and the sentence the status block and the detail
+  // screen show.  Before the first paint, so no screen can be photographed
+  // without it.  (The media half is gathered by EnumerateEntries(), after the
+  // list it describes exists.)
+  //
+  DiagGatherCpu ();
+  DiagGatherDriverRefusal ();
+  DiagBuildVerdict ();
+
   if (EFI_ERROR (Status)) {
-    PaintRow (ROW_MESSAGE, "  DRIVER FAILED - not starting anything");
-    LogLine ("SSE42HV-BOOTMENU: fail closed - DRIVER FAILED - not starting anything");
-    PaintStatusRow ();
-    CpuDeadLoop ();
+    LogLine (
+      "SSE42HV-BOOTMENU: hypervisor NOT ACTIVE (%r, 0x%lx) stage=%a cause=%a - "
+      "the menu stays up so [D] can explain it",
+      Status,
+      (UINT64)Status,
+      mDiagDriver.Stage,
+      mDiagCause
+      );
+    PaintRow (ROW_MESSAGE, "  HYPERVISOR NOT ACTIVE - press [D] for the facts");
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed");
   }
 
   //
@@ -6582,8 +9134,6 @@ UefiMain (
   mEnabledCpus = 0;
   AcpiScan (&mAcpiRevision, &mS3Armed, &mEnabledCpus);
   mTotalCpus = mEnabledCpus;
-
-  LogLine ("SSE42HV-BOOTMENU: driver ACTIVE - KAT passed, VMXON done, protocol installed");
 
 #if defined(SSE42HV_BOOTMENU_INSTALL_AUTOTEST)
   //
@@ -6610,9 +9160,30 @@ UefiMain (
 
   EnumerateEntries ();
   LogLine ("SSE42HV-BOOTMENU: entries=%d", (UINT32)mEntryCount);
+  if (mEntryCount == 0) {
+    //
+    // The informational counterpart of the old fatal line.  It names the two
+    // things the operator can still do, and the fact that nothing was started.
+    // (`[D]` has the enumeration facts: EFI_BLOCK_IO versus SimpleFileSystem,
+    // and what the block-device fallback scanner found.)
+    //
+    LogLine (
+      "SSE42HV-BOOTMENU: no bootable media - nothing was started; the menu stays "
+      "interactive (plug one in and press R); [D] shows what enumeration produced"
+      );
+  }
 
   ConfigResolveDefault ();
   ScanForBypass ();
+
+#if defined(SSE42HV_BOOTMENU_DIAG_AUTOTEST)
+  //
+  // Test-only build: open the `D` screen with no keyboard, log every line it
+  // shows, and halt.  Proves the screen model, the paging and the 79-column
+  // fit headlessly.  Never part of a shipped image.
+  //
+  ShowDiagnostics ();
+#endif
 
 #if defined(SSE42HV_BOOTMENU_SETTINGS_PROOF)
   //
@@ -6656,7 +9227,9 @@ UefiMain (
 #endif
 
   //
-  // 3. Menu.  Never returns.
+  // 3. Menu.  It keeps running: the only ways out are a loader taking the
+  //    machine over, or the operator switching the machine off.  There is no
+  //    `Halted` state any more.
   //
   RunMenu ();
 

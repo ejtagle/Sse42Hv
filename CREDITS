@@ -51,6 +51,19 @@ Everything else under `hw/fonts/` -- the packer, the BDF parser, the decoder,
 the host reference decoder and the generated blobs as generated data -- is the
 author's first-party work.
 
+## Analysis tools in the tree
+
+`hw/bios_extract/` is a fork of **coreboot/bios_extract** by Luc Verhaegen and
+the coreboot contributors, licensed **GPL-2.0-or-later**.  The upstream source
+is vendored at commit `0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0`; the three
+patches in `hw/bios_extract/patches/` are our fix (they bound the AMI95 part
+chain) and are offered back under the same licence.  The MSVC compatibility
+shim (`hw/bios_extract/msvc/shim/`) and the synthetic AMI95 fixtures and
+self-test (`hw/bios_extract/tests/`) are first-party work of this project,
+distributed under GPL-2.0-or-later so the directory stays a single-licence
+unit.  The tool is analysis material only: it is not part of the driver, the
+firmware image or the boot path, and the ROM it was used on is not committed.
+
 ## Project assets
 
 The project logo under `docs/logo/` is an **AI-generated image (Google
