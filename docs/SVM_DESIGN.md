@@ -1537,8 +1537,14 @@ gate M3 and records exactly how far each got.
 8 KiB, **two bits per MSR** (`0` read, `1` write; set = intercept) over the
 APM's four 2 KiB blocks: `0x0000_0000`-`0x0FFF` at `0x0000`,
 `0xC000_0000`-`0xC000_0FFF` at `0x0800`, `0x1000`-`0x1FFF` at `0x1000`,
-`0xC001_0000`-`0xC001_0FFF` at `0x1800`.  An MSR outside those ranges cannot be
-intercepted at all.  Offset `base + (Msr & 0xFFF) >> 2`, bit `(Msr & 3) * 2`.
+`0xC001_0000`-`0xC001_0FFF` at `0x1800`.  Offset `base + (Msr & 0xFFF) >> 2`,
+bit `(Msr & 3) * 2`.  The four blocks are the *encodable* range; outside them
+there is no permission bit.  That does **not** mean the access passes through:
+APM 15.11 says that with `MSR_PROT` active an access to an MSR "not covered by
+the MSRPM" is intercepted unconditionally, so the backend answers it with
+`#GP(0)` - the hardware's own answer for an MSR this part does not implement.
+The three outcomes (row decision, in-range with a clear bit = native, out of
+range = always intercepted) are distinct and the KAT pins all three.
 
 The policy is stated as a table of rows (`mSvmMsrPolicy[]`) whose decisions are
 Msr.c's, and both maps are derived from it:
@@ -1551,7 +1557,7 @@ Msr.c's, and both maps are derived from it:
 | `10` | TSC | R+W | Shadow (write absorbed, no TSC_OFFSET) | TSC/TSC_ADJUST via offset |
 | `1B` | APIC_BASE | R+W | Shadow | routed through `ApicSetBaseMsr` |
 | `277` | PAT | R+W | Shadow (also `VMCB.Save.Pat`) | PAT shadow |
-| `FE`, `200..20F`, `250/258/259`, `268..26F`, `2FF` | MTRR | none | PassThrough | `mWolfdalePassthroughMsrs[]` |
+| `FE`, `200..20F`, `250..25F`, `268..26F`, `2FF` | MTRR | none | PassThrough | `mWolfdalePassthroughMsrs[]` |
 | `C0010114` | VM_CR | R+W | **RefuseSvm** | none |
 | `C0010116` | SMM_CTL | R+W | **RefuseSvm** | none |
 | `C0010117` | VM_HSAVE_PA | R+W | **RefuseSvm** | none |
@@ -1562,6 +1568,15 @@ veto, `SMM_CTL` gates SMM, and `VM_HSAVE_PA` names the page the CPU writes the
 and answered with `#GP(0)`, RIP unadvanced, delivered through `VMCB.EVENTINJ` so
 the guest's own handler runs.  MTRRs pass through for the same reason VT-x
 leaves them clear: with no EPT/NPT, the guest's memory types are the machine's.
+
+The table names the MTRR ranges by representative rows (`FE`, `200`, `201`,
+`250`, `258`, `268`, `2FF`); every other address in those ranges is absent from
+the table and therefore has its MSRPM bits clear - the same PassThrough
+decision, reached by the default rather than by a row.  PAT (`277`) is **not**
+an MTRR: it lives at an address inside the `200..2FF` range but it is the
+`VMCB.Save.Pat` field's MSR (APM Appendix B, state-save offset `268h`), so it is
+shadowed while the MTRRs are not.  A range-wide "MTRR untouched" check is
+therefore wrong; the KAT checks the MTRR addresses themselves.
 
 ### 14.2 The I/O permissions map
 
@@ -1806,7 +1821,12 @@ the guest's marker shows nine of its ten bytes.  The same effect is visible in
 control A (`msrExits=1 gp=0` where �14.4 claimed `2/2`: the first intercepted MSR
 access of that run is the missing one).  It is recorded as an open item, not
 inferred away; the gate requires the attributable evidence above and the log
-names the counts it saw.
+names the counts it saw.  This round's run narrows the shape: the guest's
+`in al, dx` (0x3F953003) and the first `out dx, al` (0x3F953011, marker byte
+`M`) are the two accesses that do not exit; the exit log's `#1` is the
+*second* OUT at 0x3F95301D (`3`).  Every later I/O instruction exits, and the
+MSR half of the same run lost none of its seven accesses, so the loss is not a
+per-opcode or per-MSR-class rule.  It stays an open harness question.
 
 ### 15.3 The arming step: not reached, and why
 
@@ -1846,6 +1866,9 @@ hooks, none of them exercised yet:
 table test (no VMRUN, no hardware), so it is the cheapest possible next step; the
 arming step, the identity-map test and M3 all sit behind it.
 
+> **This round:** the three cases were test defects (section 15.7), the KAT now
+> measures 83/83, and the arming step ran and passed (section 15.8).
+
 ### 15.4 M3
 
 **Not reached.**  The marker is still not from the payload.  The CI launcher's
@@ -1878,15 +1901,134 @@ the *order* relative to the legacy path, and that is what 0016 fixes.
 | 1 | `VMLOAD`/`VMSAVE` + `STGI`/`CLGI` sequencing | open - the next OS-facing gap |
 | 2 | MSRPM + IOPM policy and handlers | **done**; the I/O exit is proved and the harness ordering is fixed; the TSC offset and the PM1_CNT row remain |
 | 3 | CPUID overlay reuse | open (the intercept exists and forwards to hardware) |
-| 4 | Deferred launch at EBS | built and hooked; **blocked by the MSR/I/O policy KAT** (3/83), which is the single next gap |
+| 4 | Deferred launch at EBS | built, hooked and **armed**; the relocated-call check, the identity-map test and the launcher's ReadyToBoot handoff are measured (section 15.8).  The launch itself waits on the launcher's 10 ms handoff timer, which did not signal in the run - the new gate |
 | 5 | AP park + SIPI | open (design risk) |
 | 6 | MADT for the vCPUs | open |
 | 7 | S3 re-arm | open; the PM1_CNT row belongs here |
 | 8 | Guest self-test | open |
-| 9 | KAT parity | the MSR/I/O policy KAT is 80/83 and is the gate that matters now; CR table (35) green; register canary and AP-park KAT open |
+| 9 | KAT parity | the MSR/I/O policy KAT is **83/83** (the three failures were test defects, section 15.7); CR table (35) green; register canary and AP-park KAT open |
 | 10 | `boot-svm-k8` CI arm | open, and cheap once 4 is exercised |
 | 11 | Flip `SSE42HV_SVM_BACKEND=1` | open by design |
 | 12 | First silicon K8 rev F | open |
+
+### 15.7 The three MSR-policy cases: the test was wrong, the table was right
+
+At 80/83 the first failure was `msr-row`, and all three failures were
+expectations, not `mSvmMsrPolicy[]`.  APM vol. 2 section 15.11 (MSR Intercepts)
+and Table 15-8 (the four ranges the MSRPM covers) settle each case:
+
+1. **`msr-row`, MSR `0000_0000`.**  The test required `Lookup.InTable` for
+   every case, but this case exists to pin an *absence*.  The MSR is inside
+   the first MSRPM block; its bits are clear, so the access is not intercepted
+   (PassThrough).  On a K8 a native `RDMSR 0` faults because the MSR is not
+   implemented - the hardware's answer, not the VMM's.
+2. **`msr-row`, MSR `1234_5678`.**  Outside all four blocks there is no MSRPM
+   bit at all.  Section 15.11 says that with `MSR_PROT` active an access to an
+   MSR "not covered by the MSRPM" is intercepted anyway, so the access can
+   neither pass through nor be shadowed.  The old expectation (PassThrough)
+   and the old lookup were both wrong; the correct answer is an explicit
+   refusal.  `SvmMsrPolicyLookup()` now reports `SvmMsrRefuseUnmapped` (a new
+   named action) and `SvmHandleMsrExit()` answers `#GP(0)` with RIP
+   unadvanced, which is what the part raises natively for an unimplemented
+   MSR.  No row was invented: the MSR cannot be represented in the map.
+3. **`mtrr-untouched`.**  The check scanned MSRPM bytes `0x80..0xBF`, i.e. the
+   whole `0x200..0x2FF` block, so it flagged byte `0x9D` - MSR `0277`, PAT -
+   as an MTRR failure.  PAT is not an MTRR: it is shadowed through
+   `VMCB.Save.Pat` (APM Appendix B, state-save offset `268h`).  The MSRPM is
+   per MSR (section 15.11, Table 15-8), so the test now names the 41 MTRR
+   addresses themselves (`FE`, `200..20F`, `250..25F`, `268..26F`, `2FF`) and
+   checks only their bits.
+
+The case count is unchanged at **83**: 33 MSR row/encode cases (19 rows; the
+14 with bits add one encode case each), 10 offset/encode cases, 38 I/O cases,
+one MSRPM-shape and one EFER-view case.  A host replica built from the exact
+functions in `Svm.c` reproduced `80/83, first failure msr-row` before the change
+and `83/83` after it; the boot KAT then measured the same in Bochs:
+
+```
+[Sse42Hv] SVM MSR/IO policy: PASS - 83/83 cases; 21 MSR rows (14 intercepted,
+          7 pass-through), 8 UART ports intercepted, both MSRPM layouts programmed
+```
+
+### 15.8 Past the KAT: armed, relocated, identity-mapped, and the new gate
+
+With 83/83 the entry path continues into the arming step phase 5b listed as
+unexercised.  The same run measured (full COM2 in
+`docs/logs/svm-k8-m3c-policy-com2.txt`):
+
+```
+[Sse42Hv] SVM: launch copy orig=0x3EC2C000 new=0x3EB12000 size=0x11A000,
+          identity PML4=0x3FB60000 (both EfiReservedMemoryType, below 4 GiB)
+[Sse42Hv] SVM: relocated call PASS - probe ran at 0x3EB52ED4, copy
+          0x3EB12000..0x3EC2C000, original 0x3EC6CEC9; SvmDeferredLaunch
+          0x3EC6D051 relocates to 0x3EB53051
+[Sse42Hv] gBS->ExitBootServices hooked (original 0x3FE82DC4)
+[Sse42Hv] SVM: deferred launch ARMED (Success) - relocated copy 0x3EB12000,
+          identity PML4 0x3FB60000, ExitBootServices hook Success
+[Sse42Hv] SVM: TEST marker protocol published (Success)
+[Sse42Hv] SVM identity map: PASS - host CR3 0x3FC01000 -> 0x3FB60000
+          (identity PML4), guest installed CR3 0x3F956000, cpuid=1 hlt=1
+          other=0, guest marker=0xC3D1D0A5, exit-path rip=0x3EC692E7 (in copy=0)
+```
+
+| 5b's unexercised item | measured | status |
+|---|---|---|
+| `SvmHostCheckRelocatedCall()` | probe ran at `0x3EB52ED4` inside the copy `0x3EB12000..0x3EC2C000`; `SvmDeferredLaunch` `0x3EC6D051` relocates to `0x3EB53051` | **proved** |
+| entry/exit RIP and copy membership | the identity-map run's exit path is `0x3EC692E7`, `in copy=0` - correct for a pre-EBS run whose exit path is the DXE image; the deferred-launch entry RIP is recorded but the launch itself did not happen | **partial** |
+| copy-sync `drift=0` before the relocated call | not reached: the check lives in the `ExitBootServices` wrapper, and `ExitBootServices` was never called | **open** |
+| `SvmRunIdentityMapTest()` | PASS: host CR3 `0x3FC01000` -> `0x3FB60000`, guest CR3 `0x3F956000`, 1 CPUID + 1 HLT exit, guest marker `0xC3D1D0A5` | **proved** |
+
+The launcher then ran - the test-only protocol publish satisfies its Depex -
+and reached ReadyToBoot:
+
+```
+CI-LAUNCHER: DXE driver entry reached (driver protocol is installed)
+CI-LAUNCHER: ReadyToBoot notification armed
+CI-LAUNCHER: ReadyToBoot - arming the deferred handoff (one timer tick)
+```
+
+and nothing after it.  The 10 ms handoff timer did not signal before BDS gave
+up (`BdsDxe: No bootable option or device was found`, then the Boot Manager
+prompt), so `ExitBootServices` - and with it the launcher marker, the copy-sync
+drift check and the deferred `VMRUN` - was **not reached**.  This is the new
+gate, one step later than phase 5b's and in the launcher's
+ReadyToBoot-to-timer seam, not in the SVM policy: the driver is armed and the
+hook is installed, but nothing calls it.  M3 is still not reached (no
+`CI-LAUNCHER: guest CPUID` line exists in the run).  The 240 s run was killed
+with the handoff still pending: a 10 ms timer had 240 s to fire, so this is not
+"slow", it is "not delivered" in this rig.
+
+### 15.9 The shipped profile, re-measured (a phase-5 claim corrected)
+
+At `70e0b52` the shipped profile **did not compile**.  The phase-5 M3c code sat
+outside the `#if SSE42HV_SVM_LAUNCH` block and called encoders that exist only
+inside it, so `SSE42HV_SVM_LAUNCH=0` had undefined references.  Phase 5's
+"prod image unchanged, 0 SVM instructions" therefore cannot have been a
+measurement of that tree: it described a build in which the phase-5 code
+happened to be excluded.  The number was right and the reason was wrong - the
+class of claim this project records as a defect, not as a result.  Phase 5b
+moved the `#endif` to the end of `Svm.c`; this round re-measured both profiles
+from the rebased tree with `build-profiles.ps1` (warning-gated):
+
+| profile | bytes | SHA256 (prefix) | SVM instructions | disassembly |
+|---|---|---|---|---|
+| shipped, `SSE42HV_SVM_LAUNCH=0` | **631,104** | `D114921B0CB705FC` | **0** | 80,392 non-blank lines |
+| launch, `SSE42HV_SVM_LAUNCH=1` | 694,336 | `685A5B8B49EA3981` | **8** (three `vmrun`; `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`) | - |
+
+The eighth instruction relative to phase 4's seven is `AsmSvmLaunchGuest`'s
+`vmrun` in `SvmExitAsm.S`, added for the deferred launch; the shipped image's
+zero is the negative half of the pair.  The shipped image is 2,784 bytes larger
+than phase 4's 628,320 - the delta is not SVM instructions, which is exactly
+what the zero asserts.  The load-bearing half is that zero, and it is asserted,
+not assumed.
+
+That assertion now has a CI arm of its own:
+`.github/workflows/svm-profiles.yml`, triggered on any push or pull request
+touching `hw/svm/**` (plus `Sse42HvDxe.inf`, `DxeMain.c`, `VmxHost.c` and the
+build script).  It builds **both** profiles and fails if either does not
+compile, if the shipped image contains one `vmrun`/`vmload`/`vmsave`/
+`vmmcall`/`stgi`/`clgi`, or if the launch image contains no `VMRUN`.  That is
+the check that would have caught `70e0b52` at its push; run ID: PENDING.
 
 ---
 
@@ -1939,6 +2081,11 @@ rows; every number is from a run of the image named beside it.
 | **M2/M3a/EVENTINJ/decoder regression (phase 4)** | all PASS on the same image and run: `M2: PASS on 2 CPU(s)`, `M3a: PASS on 1 CPU(s)` (X through the guest CR3, control reads the decoy), `EVENTINJ: PASS on 1 CPU(s)` (`0x5EED1234`/`0xC0DE5678`), `decode: PASS - 100/100` |
 | New Bochs-vs-silicon divergences (phase 4) | four, Â§13.5: `TLB_CONTROL` unimplemented (the flush is set and unproven until hardware), the CR0 `#GP` checks run before the intercept (our `#GP` rows are KAT-only evidence), the host `CR0.PE` is forced on `#VMEXIT`, and CR exits carry no value/register without decode assists |
 | Phase-4 log | `docs/logs/svm-k8-m3b-com2.txt` (COM2 of the run above) |
+
+| **Policy KAT (phase 5c)** | `SVM MSR/IO policy: PASS - 83/83 cases`; before the fix a host replica of the same functions measured `80/83, first failure msr-row`.  The three failures were test defects, not table rows (section 15.7). |
+| **Shipped profile (phase 5c, re-measured)** | `out/p5c-prod2/Sse42HvDxe_prod.efi`, **631,104 bytes**, SHA256 `D114921B0CB705FC11B074AB89EA61A4D2FC04A2CFC143165D1EF1174C5F4BB5`, 0 warnings, **0** SVM instructions in 80,392 non-blank disassembly lines.  The launch profile is 694,336 bytes with 8 SVM instructions (three `vmrun`).  Phase 5's "unchanged prod" was measured on a build that excluded the code by accident (section 15.9). |
+| **Arming (phase 5c)** | `SVM: deferred launch ARMED`; `SVM: relocated call PASS - probe ran at 0x3EB52ED4 ...`; `SVM identity map: PASS ... guest marker=0xC3D1D0A5`; full COM2 in `docs/logs/svm-k8-m3c-policy-com2.txt`. |
+| **M3 (phase 5c)** | not reached: the launcher reached `ReadyToBoot - arming the deferred handoff (one timer tick)` and no later line; `ExitBootServices` was never called (section 15.8). |
 
 ## Appendix B: references
 

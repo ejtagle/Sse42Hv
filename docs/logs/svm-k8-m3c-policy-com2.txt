@@ -1,0 +1,47 @@
+[Sse42Hv] banner: Sse42HvDxe - software-emulated SSE4.2/POPCNT/XSAVE for Intel Core 2 | Version 0.59 build unversioned | Copyright (c) 2026 Eduardo Jose Tagle | https://ko-fi.com/ejtagle
+[Sse42Hv] CPU gate: AMD K8 rev G (Turion 64 X2 / Athlon 64 X2), family 15 (0xF) model 0x68 stepping 0x2, 64-bit=1, hardware SSE4.2=0
+[Sse42Hv] CPU gate: AMD-V CPUID.80000001H:ECX[2]=1; CPUID.8000000AH rev=1 NASID=64 EDX=0x0 (NPT=0 LBR=0 SVMLock=0 NRIP=0 VMCBClean=0 FlushByASID=0 DecodeAssist=0)
+[Sse42Hv] CPU gate: AMD-V VM_CR=0x0 (SVMDIS=0 LOCK=0) EFER=0x500 (SVME=0)
+[Sse42Hv] CPU gate: AMD-V already enabled by firmware: VM_CR.SVMDIS=0, EFER.SVME=0
+[Sse42Hv] CPU gate: AMD-V hardware is usable (K8 rev G (Turion 64 X2 / Athlon 64 X2), NPT=0, NRIP=0, decode-assist=0), but this build has no installable AMD-V backend: SSE42HV_SVM_BACKEND=0, SSE42HV_SVM_LAUNCH=1. Refusing rather than installing the Intel-[Sse42Hv] SVM launch test: PASS - VMRUN #1 EXITCODE=0x72 at RIP=0x3F00A005 (CPUID, guest RAX=0x80000001); VMRUN #2 EXITCODE=0x78 at RIP=0x3F00A007 (HLT); 2 exits total
+[Sse42Hv] SVM M2: CPU0 (PASS) vmcb=0x3F94C000 hsave=0x3F94D000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F953005 UD2=0x46@0x3F953018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(rip=0x3EC2D8F3 rsp=0x3FE781F8 rax=0x3F94C000 -> 1/1/1)
+[Sse42Hv] SVM M2: CPU1 (PASS) vmcb=0x3F93C000 hsave=0x3F93D000 exits=3 (ud=2 hlt=1 other=0) emulated=2 UD1=0x46@0x3F943005 UD2=0x46@0x3F943018 popcnt=13 crc32=0x92A950E4 verdict=1 hsave(rip=0x3EC2D8F3 rsp=0x3F0E7D28 rax=0x3F93C000 -> 1/1/1)
+[Sse42Hv] SVM M2: PASS on 2 CPU(s) - 2 #UD intercept(s) per CPU handed to EmulatorEmulateStream, guest read POPCNT=13 and CRC32=0x92A950E4 as architecturally correct, HSAVE RIP/RSP/RAX match on every CPU
+[Sse42Hv] SVM M3a: CPU0 (PASS) vmcb=0x3F94C000 cr3=0x3F956000 X=0x3F959000 -> Y=0x3F954000 (host-CR3: 0x3F959000) exits=3 (ud=2 hlt=1 other=0) emulated=2
+[Sse42Hv] SVM M3a: CPU0 ud1@0x3F953000 ud2@0x3F953012 popcnt=13 crc32=0x92A950E4 verdict=1 decode=1/3
+[Sse42Hv] SVM M3a: CPU0 control exits=3 (ud=2 hlt=1 other=0) emulated=2 popcnt=32 crc32=0x831EEF9D verdict=0 fault=0 vec=0x0 cr2=0x0
+[Sse42Hv] SVM M3a: PASS on 1 CPU(s) - X resolved through the guest's CR3 0x3F956000 to a different frame; guest read 13/0x92A950E4 verdict=1; control read 32/0x831EEF9D verdict=0 fault=0, so the hook is load-bearing
+[Sse42Hv] SVM M3b: CPU0 (PASS) vmcb=0x3F94C000 hostCr3=0x3FC01000 guestCr3=0x3F956000 V=0x3F959000->Y=0x3F954000 exits=10 (ud=1 hlt=1 cr=5+3 other=0)
+[Sse42Hv] SVM M3b: CPU0 intercepts cr0w=1 cr3w=1 cr4w=1 cr3-while-armed=1 pg@0x3F95302A gp=0 entry(cr0=0x11 cr3=0x0) back(cr0=0x80000011 cr3=0x3F956000 cr4=0x20) popcnt=13 verdict=1
+[Sse42Hv] SVM M3b: CPU0 controls A(crw=0 cr0=0x11 cr3=0x0 verdict=0) B(cr3Entry=0x3FC01000 leakedHostCr3=1 verdict=1)
+[Sse42Hv] SVM M3b: PASS on 1 CPU(s) - the guest's `mov cr4`/`mov cr3`/`mov cr0` were intercepted (1/1/1) and it read back exactly what it wrote (cr0=0x80000011 cr3=0x3F956000 cr4=0x20)
+[Sse42Hv] SVM M3b: PASS - its POPCNT operand resolved through its own tables (13), no CR it could see ever held the host's CR3 (0x3FC01000), control A read back cr3=0x0 verdict=0 and control B read the host CR3 (leak=1), so both halves of the mechanism ar[Sse42Hv] SVM CR policy: PASS - 35/35 cases; no host-owned CR0/CR4 bits on SVM, PG is not in FIXED0, every refused transition is named
+[Sse42Hv] SVM M3c: probe intercept=0x99040000 iopm[0x7F]=0xFF msrpm[0x820]=0xFF code=0000F430 00000000 00000000 00000000
+[Sse42Hv] SVM: CPU0 MSR VM_CR (0xC0010114) read REFUSED at RIP=0x3F953053 - the guest may not touch an SVM control MSR
+[Sse42Hv] SVM: CPU0 MSR VM_HSAVE_PA (0xC0010117) write REFUSED at RIP=0x3F95306B - the guest may not touch an SVM control MSR
+[Sse42Hv] SVM: CPU0 MSR VM_CR (0xC0010114) read REFUSED at RIP=0x3F953053 - the guest may not touch an SVM control MSR
+[Sse42Hv] SVM M3c I/O: rip=0x3F953000 code=BA FD 03 EC A2 14 41 95 3F BA F8 03 B8 4D 00 00
+[Sse42Hv] SVM: CPU0 I/O #1 OUT port=0x3F8 size=1 value=0x33 len=1 rip=0x3F95301D exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #2 OUT port=0x3F8 size=1 value=0x43 len=1 rip=0x3F953029 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #3 OUT port=0x3F8 size=1 value=0x2D len=1 rip=0x3F953035 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #4 OUT port=0x3F8 size=1 value=0x49 len=1 rip=0x3F953041 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #5 OUT port=0x3F8 size=1 value=0x4F len=1 rip=0x3F95304D exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #6 OUT port=0x3F8 size=1 value=0x2D len=1 rip=0x3F953059 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #7 OUT port=0x3F8 size=1 value=0x4F len=1 rip=0x3F953065 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #8 OUT port=0x3F8 size=1 value=0x4B len=1 rip=0x3F953071 exitinfo1=0x3F80110
+[Sse42Hv] SVM: CPU0 I/O #9 OUT port=0x3F8 size=1 value=0xA len=1 rip=0x3F95307D exitinfo1=0x3F80110
+[Sse42Hv] SVM M3c: CPU0 (PASS) vmcb=0x3F94C000 hsave=0x3F94D000 exits=8 (msr=7 io=9 hlt=1 other=0) msr(r=4 w=3 refused=2 unknown=0) io(r=0 w=9 bytes=9 exit=0x7B run=10 hlt=1 other=0/0x0 rip=0x3F95301D..0x3F95307D) efer(entry=0x0 back=0x801) pat=0x70406 gp[Sse42Hv] SVM M3c: CPU0 controls A(msrExits=1 eferEntry=0x1000 gp=0) B(ioExits=0 sent=10 lsr=0x0); host PAT 0x7040600070406 -> 0x7040600070406 (the guest's PAT write never reached it)
+[Sse42Hv] SVM M3c: PASS on 1 CPU(s) - the guest's RDMSR EFER/PAT and OUT/IN were intercepted (7 MSR, 9 I/O exits), it read back exactly what it wrote (efer=0x801 pat=0x70406), RDMSR VM_CR and WRMSR VM_HSAVE_PA were REFUSED with #GP(0) and its own handler [Sse42Hv] SVM MSR/IO policy: PASS - 83/83 cases; 21 MSR rows (14 intercepted, 7 pass-through), 8 UART ports intercepted, both MSRPM layouts programmed
+[Sse42Hv] SVM EVENTINJ: CPU0 (PASS) vmcb=0x3F94C000 exits=2 (ud=1 hlt=1 other=0) emulated=0 injected=1 ud2@0x3F953040 idt=0x3F95A000/0x7FF handler=0x5EED1234 continued=0xC0DE5678
+[Sse42Hv] SVM EVENTINJ: PASS on 1 CPU(s) - the guest's own IDT handler ran (0x5EED1234) and the guest continued after IRET (0xC0DE5678) after 1 injected event(s)
+[Sse42Hv] SVM decode: PASS - 100/100 real encodings, bounds-check=PASS; the decoder read INVLPG through the M3a guest's own paging at X+0x100 and returned 3 bytes (decode=1)
+[Sse42Hv] SVM: identity map at 0x3FB60000 (0..4 GiB, 2 MiB pages, 4 tables)
+[Sse42Hv] SVM: launch copy orig=0x3EC2C000 new=0x3EB12000 size=0x11A000, identity PML4=0x3FB60000 (both EfiReservedMemoryType, below 4 GiB)
+[Sse42Hv] SVM: relocated call PASS - probe ran at 0x3EB52ED4, copy 0x3EB12000..0x3EC2C000, original 0x3EC6CEC9; SvmDeferredLaunch 0x3EC6D051 relocates to 0x3EB53051
+[Sse42Hv] gBS->ExitBootServices hooked (original 0x3FE82DC4) - launch point: this ExitBootServices call (deferred)
+[Sse42Hv] SVM: deferred launch ARMED (Success) - relocated copy 0x3EB12000, identity PML4 0x3FB60000, ExitBootServices hook Success
+[Sse42Hv] SVM: TEST marker protocol published (Success) so the CI launcher can reach ExitBootServices on an AMD machine
+[Sse42Hv] SVM identity map: PASS - host CR3 0x3FC01000 -> 0x3FB60000 (identity PML4), guest installed CR3 0x3F956000, cpuid=1 hlt=1 other=0, guest marker=0xC3D1D0A5, exit-path rip=0x3EC692E7 (in copy=0)
+[Sse42Hv] REFUSAL: stage=SVM M2 test step=2/2 failed=0 status=Unsupported v0=0x3 v1=0x2 v2=0xD v3=0x92A950E4: AMD-V works: M2 emulated POPCNT+CRC32 on 2 CPU(s); guest read 13/0x92A950E4 correctly after 2 #UDs, 3 exits; M3a resolved a guest memory operand [Sse42Hv] refusal record published (stage 14) - the boot menu can now name the reason
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: No bootable option or device was found.
+BdsDxe: Press any key to enter the Boot Manager Menu.
