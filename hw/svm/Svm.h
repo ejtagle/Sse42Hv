@@ -1371,6 +1371,15 @@ typedef enum {
   SvmMsrPassThrough = 0,   ///< no intercept: the guest's access is the hardware's
   SvmMsrShadow,            ///< intercept both directions, answer from the shadow
   SvmMsrRefuseSvm,         ///< intercept both directions, answer #GP(0)
+  //
+  // Outside the MSRPM's four blocks there are no permission bits at all.  With
+  // MSR_PROT active the processor intercepts such an access unconditionally
+  // (APM 15.11), so it is neither shadowable nor passable: the only answer is
+  // the hardware's own #GP(0) for an MSR this part does not implement.  Named
+  // rather than folded into PassThrough so the KAT can pin the difference
+  // between "in range, bit clear" and "not encodable at all".
+  //
+  SvmMsrRefuseUnmapped,    ///< outside the MSRPM: always intercepted, answer #GP(0)
   SvmMsrActionCount
 } SVM_MSR_ACTION;
 
@@ -1387,6 +1396,7 @@ typedef struct {
   UINTN       HarnessOffset;///< the same bit under the harness's linear layout
   UINT8       Bits;
   BOOLEAN     InTable;
+  BOOLEAN     InMsrpm;      ///< inside one of the APM's four 2 KiB blocks
   SVM_MSR_ACTION Action;
   CONST CHAR8 *Name;
 } SVM_MSR_POLICY_LOOKUP;

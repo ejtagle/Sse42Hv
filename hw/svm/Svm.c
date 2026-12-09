@@ -2098,6 +2098,7 @@ SvmMsrActionName (
   case SvmMsrPassThrough: return "PassThrough";
   case SvmMsrShadow:      return "Shadow";
   case SvmMsrRefuseSvm:   return "RefuseSvm";
+  case SvmMsrRefuseUnmapped: return "RefuseUnmapped";
   default:                return "?";
   }
 }
@@ -2105,6 +2106,16 @@ SvmMsrActionName (
 /**
   `msr_to_offset`, architectural edition.  Also reports the harness's offset for
   the two ranges the two layouts disagree about, so the KAT can pin both.
+
+  Three outcomes, and the APM keeps them distinct (15.11 and Table 15-8):
+
+   * in a row: that row's decision;
+   * in one of the four blocks but no row: the MSRPM bit is clear, so the access
+     executes natively (PassThrough);
+   * outside all four blocks: the MSRPM has no bit to clear.  With MSR_PROT
+     active the processor intercepts such an access unconditionally, so the
+     backend answers it explicitly (#GP(0)) rather than pretending it passed
+     through.
 **/
 VOID
 SvmMsrPolicyLookup (
@@ -2144,8 +2155,13 @@ SvmMsrPolicyLookup (
     Lookup->Offset        = 0;
     Lookup->HarnessOffset = 0;
     Lookup->Bits          = 0;
+    Lookup->InMsrpm       = FALSE;
+    if (!Lookup->InTable) {
+      Lookup->Action = SvmMsrRefuseUnmapped;
+    }
     return;
   }
+  Lookup->InMsrpm       = TRUE;
   Lookup->Offset        = Base + ((UINTN)(Msr & 0xFFFu) >> 2);
   Lookup->HarnessOffset = Lookup->Offset;
   if ((Base == 0x1000) || (Base == 0x1800)) {
@@ -2988,12 +3004,31 @@ SvmHandleMsrExit (
     return EFI_SUCCESS;
   }
 
+  if (Lookup.Action == SvmMsrRefuseUnmapped) {
+    //
+    // Outside all four MSRPM blocks.  There is no permission bit to set, and
+    // the architecture intercepts the access anyway (APM 15.11: with MSR_PROT
+    // active, an MSR "not covered by the MSRPM" always exits).  It therefore
+    // cannot be passed through; answer #GP(0) with RIP unadvanced, exactly the
+    // hardware's answer for an MSR this part does not implement.
+    //
+    Vcpu->MsrRefusals++;
+    Vcpu->MsrLastRefused = Msr;
+    *RaiseGp = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[Sse42Hv] SVM: CPU%u MSR 0x%x is outside the MSRPM's four blocks "
+            "and is always intercepted - answering #GP(0) at RIP=0x%Lx\n",
+            Vcpu->Published.CpuIndex, (UINT32)Msr, Guest->OrigRip));
+    return EFI_SUCCESS;
+  }
+
   if (Lookup.Action == SvmMsrPassThrough) {
     //
-    // Not in the table: this VMCB does not intercept it.  Reaching here means
-    // the map and the table disagree (a stray harness-layout bit), and the
-    // hardware's own answer is #GP(0) because the MSR does not exist on this
-    // part.
+    // In one of the four blocks with a clear bit: this VMCB should not have
+    // intercepted the access.  Reaching here means the map and the table
+    // disagree (the harness-only extra placement of the two shifted ranges),
+    // and the hardware's own answer for an MSR the part does not implement is
+    // #GP(0).
     //
     Vcpu->MsrUnknown++;
     *RaiseGp = TRUE;
@@ -6156,14 +6191,16 @@ SvmRunMsrIoPolicySelfTest (
   Intercepted = 0;
   Ports       = 0;
 
-#define SVM_KAT_MSR(Msr, ExpectedBits, ExpectedAction)                          \
+#define SVM_KAT_MSR(Msr, ExpectedBits, ExpectedAction, ExpectedInTable,         \
+                    ExpectedInMsrpm)                                            \
   do {                                                                          \
     Cases++;                                                                    \
     SvmMsrPolicyLookup ((Msr), &Lookup);                                        \
     SvmKatCheck (Result,                                                        \
                  (Lookup.Bits == (ExpectedBits)) &&                             \
                  (Lookup.Action == (ExpectedAction)) &&                         \
-                 Lookup.InTable,                                                \
+                 (Lookup.InTable == (ExpectedInTable)) &&                       \
+                 (Lookup.InMsrpm == (ExpectedInMsrpm)),                         \
                  "msr-row");                                                    \
     if ((ExpectedBits) != 0) {                                                  \
       Cases++;                                                                  \
@@ -6175,25 +6212,37 @@ SvmRunMsrIoPolicySelfTest (
     }                                                                           \
   } while (FALSE)
 
-  SVM_KAT_MSR (0xC0000080u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // EFER
-  SVM_KAT_MSR (0xC0000081u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // STAR
-  SVM_KAT_MSR (0xC0000082u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // LSTAR
-  SVM_KAT_MSR (0xC0000083u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // CSTAR
-  SVM_KAT_MSR (0xC0000084u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // FMASK
-  SVM_KAT_MSR (0x00000174u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // SYSENTER_CS
-  SVM_KAT_MSR (0x00000175u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // SYSENTER_ESP
-  SVM_KAT_MSR (0x00000176u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // SYSENTER_EIP
-  SVM_KAT_MSR (0x00000010u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // TSC
-  SVM_KAT_MSR (0x0000001Bu, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // APIC_BASE
-  SVM_KAT_MSR (0x00000277u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow); // PAT
-  SVM_KAT_MSR (0x00000200u, 0, SvmMsrPassThrough);                           // MTRR_PHYSBASE0
-  SVM_KAT_MSR (0x000002FFu, 0, SvmMsrPassThrough);                           // MTRR_DEF_TYPE
-  SVM_KAT_MSR (0x000000FEu, 0, SvmMsrPassThrough);                           // MTRRCAP
-  SVM_KAT_MSR (0xC0010114u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm); // VM_CR
-  SVM_KAT_MSR (0xC0010116u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm); // SMM_CTL
-  SVM_KAT_MSR (0xC0010117u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm); // VM_HSAVE_PA
-  SVM_KAT_MSR (0x00000000u, 0, SvmMsrPassThrough);                           // unknown
-  SVM_KAT_MSR (0x12345678u, 0, SvmMsrPassThrough);                           // out of range
+  //
+  // The 17 rows the table names, then the two absences that are decisions too:
+  //
+  //   0x00000000 is inside the first MSRPM block with its bit clear, so it is
+  //   not intercepted (PassThrough; on a K8 the native RDMSR faults because
+  //   the MSR is not implemented).
+  //
+  //   0x12345678 is outside all four blocks.  APM 15.11 is explicit that with
+  //   MSR_PROT active an MSR not covered by the MSRPM causes an intercept
+  //   anyway, so there is no bit that could make it pass through: the decision
+  //   is an explicit refusal, not a table row.
+  //
+  SVM_KAT_MSR (0xC0000080u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // EFER
+  SVM_KAT_MSR (0xC0000081u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // STAR
+  SVM_KAT_MSR (0xC0000082u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // LSTAR
+  SVM_KAT_MSR (0xC0000083u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // CSTAR
+  SVM_KAT_MSR (0xC0000084u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // FMASK
+  SVM_KAT_MSR (0x00000174u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // SYSENTER_CS
+  SVM_KAT_MSR (0x00000175u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // SYSENTER_ESP
+  SVM_KAT_MSR (0x00000176u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // SYSENTER_EIP
+  SVM_KAT_MSR (0x00000010u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // TSC
+  SVM_KAT_MSR (0x0000001Bu, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // APIC_BASE
+  SVM_KAT_MSR (0x00000277u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrShadow, TRUE, TRUE); // PAT
+  SVM_KAT_MSR (0x00000200u, 0, SvmMsrPassThrough, TRUE, TRUE);                           // MTRR_PHYSBASE0
+  SVM_KAT_MSR (0x000002FFu, 0, SvmMsrPassThrough, TRUE, TRUE);                           // MTRR_DEF_TYPE
+  SVM_KAT_MSR (0x000000FEu, 0, SvmMsrPassThrough, TRUE, TRUE);                           // MTRRCAP
+  SVM_KAT_MSR (0xC0010114u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm, TRUE, TRUE); // VM_CR
+  SVM_KAT_MSR (0xC0010116u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm, TRUE, TRUE); // SMM_CTL
+  SVM_KAT_MSR (0xC0010117u, SVM_MSRPM_READ | SVM_MSRPM_WRITE, SvmMsrRefuseSvm, TRUE, TRUE); // VM_HSAVE_PA
+  SVM_KAT_MSR (0x00000000u, 0, SvmMsrPassThrough, FALSE, TRUE);                          // in range, bit clear
+  SVM_KAT_MSR (0x12345678u, 0, SvmMsrRefuseUnmapped, FALSE, FALSE);                      // outside the MSRPM
 
   Result->MsrRows = (UINT32)ARRAY_SIZE (mSvmMsrPolicy);
   for (i = 0; i < ARRAY_SIZE (mSvmMsrPolicy); i++) {
@@ -6252,15 +6301,35 @@ SvmRunMsrIoPolicySelfTest (
                "apic-base-encode");
 
   //
-  // The MTRR bytes must be untouched: the policy row is PassThrough, so no bit
-  // in the 0x200..0x2FF block may be set by the encoder.
+  // The MTRRs must be untouched: every MTRR row is PassThrough, so no bit for
+  // an MTRR address may be set by the encoder.  Check the MTRR MSRs themselves,
+  // not "the 0x200..0x2FF block": PAT (0x277) lives inside that block and is
+  // shadowed on purpose (VMCB.Save.Pat), so a block-wide check would report the
+  // correct PAT bit as an MTRR failure.  The MSRPM addresses one MSR at a time
+  // (APM 15.11, Table 15-8); there is no MTRR range in it.
   //
   Cases++;
   {
+    STATIC CONST UINT32  MtrrMsrs[] = {
+      0x000000FEu,                                     // MTRRCAP
+      0x00000200u, 0x00000201u, 0x00000202u, 0x00000203u,
+      0x00000204u, 0x00000205u, 0x00000206u, 0x00000207u,
+      0x00000208u, 0x00000209u, 0x0000020Au, 0x0000020Bu,
+      0x0000020Cu, 0x0000020Du, 0x0000020Eu, 0x0000020Fu,
+      0x00000250u, 0x00000251u, 0x00000252u, 0x00000253u,
+      0x00000254u, 0x00000255u, 0x00000256u, 0x00000257u,
+      0x00000258u, 0x00000259u, 0x0000025Au, 0x0000025Bu,
+      0x0000025Cu, 0x0000025Du, 0x0000025Eu, 0x0000025Fu,
+      0x00000268u, 0x00000269u, 0x0000026Au, 0x0000026Bu,
+      0x0000026Cu, 0x0000026Du, 0x0000026Eu, 0x0000026Fu,
+      0x000002FFu                                     // MTRR_DEF_TYPE
+    };
     BOOLEAN  AnyMtrr = FALSE;
 
-    for (i = 0x80; i <= 0xBF; i++) {
-      if (Msrpm[i] != 0) {
+    for (i = 0; i < ARRAY_SIZE (MtrrMsrs); i++) {
+      SvmMsrPolicyLookup (MtrrMsrs[i], &Lookup);
+      if ((Msrpm[Lookup.Offset] &
+           (UINT8)(0x03u << ((MtrrMsrs[i] & 3u) * 2u))) != 0) {
         AnyMtrr = TRUE;
       }
     }
