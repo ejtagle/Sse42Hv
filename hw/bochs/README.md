@@ -78,10 +78,10 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-35 files changed, 3924 insertions(+), 11 deletions(-)
+35 files changed, 3425 insertions(+), 11 deletions(-)
 ```
 
-That is 28 existing files plus 3 new ones.  The first five patches account for
+That is 32 existing files plus 3 new ones.  The first five patches account for
 10 files and 1050/7 of the lines (the same 913/4 net of the CRLF/BOM
 normalisation described below); patch 0006 (the Merom model) accounts for
 7 files and 517 insertions; patch 0007 (the USB backing-image swap) accounts
@@ -120,7 +120,7 @@ normalised - they were opened and saved by the editor, not edited. Five of the
 patched files carried a CRLF+BOM save artefact from Visual Studio; the patch
 series is normalised to LF and without BOM.  The per-file counts in the first
 table are from the original working-tree diff; the patch series' own git stat
- for all twelve patches is the 3888/11 above.
+ for all fourteen patches is the 3425/11 above.
 
 Patch 0006, the Merom model, adds or edits:
 
@@ -181,6 +181,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 11 | `0011-svm-harness-fidelity.patch` | `cpu/svm.{cc,h}` | the architectural `VM_HSAVE_PA` host-state page (written on entry, verified on exit) and the removal of the non-architectural VMRUN-intercept requirement |
 | 12 | `0012-feature-control-post-model.patch` | `cpu/init.cc`, `cpu/msr.cc` | `BX_FEATURE_CONTROL=locked` makes `IA32_FEATURE_CONTROL=0x1` at reset and coerces any firmware write back to it; `=unlocked` leaves `0x0` so the driver's self-enable executes; the default is unchanged |
 | 13 | `0013-cmos-nvram-persistence.patch` | `iodev/cmos.cc` | `BX_CMOS_SEED=<path>` overlays a 256-byte CMOS image and registers the extended bank (0x72/0x73); `BX_CMOS_SAVE=<path>` rewrites the array after every guest write.  Inert unless set; replaces the `cmosimage` option, which this boot image cannot use |
+| 14 | `0014-usbswap-idle-queue.patch` | `iodev/usb/usb_msd.{cc,h}` | `usbswap` queues the request and leaves the medium unchanged when a bulk transfer is in flight, instead of failing; the caller resumes the guest, waits for the transfer to finish and retries, bounded.  The deferred packet's DMA buffer lives in the SCSI device a swap would destroy |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -659,7 +660,7 @@ log lines (the backing-store line naming the image size, the default RCBA line,
 and the `REJECTED - this model is read-only` line from the program-opcode
 test), so a green run names the mechanism as well as the result.
 
-Locally measured (MSVC build of baseline + all twelve patches, 2026-12-09):
+Locally measured (MSVC build of baseline + the twelve patches the series ended at on 2026-12-09):
 
 ```
 romimage  bios.bin-1.16.0  262144 bytes
@@ -926,8 +927,8 @@ harness addition and recorded here so the choice is visible.
 
 **Verified.**  The series applies to a clean baseline
 `8012eb41ac32fbab381307a0f2debe75a59902d9` with
-`git -c core.autocrlf=false apply -p1` and produces **33 files changed,
-3888 insertions(+), 11 deletions(-)** (31 modified + 3 added).  A local MSVC
+`git -c core.autocrlf=false apply -p1` and produces **35 files changed,
+3425 insertions(+), 11 deletions(-)** (32 modified + 3 added).  A local MSVC
 (v143, Release x64) rebuild of `baseline + 0001..0011` succeeded, and with it
 the phase-1 M1 VMRUN test (whose VMCB **no longer sets the VMRUN intercept
 bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
@@ -968,6 +969,45 @@ variables is set, so every existing arm runs the machine it ran before.
 that analysis (bit clear, both checksums recomputed) is accepted, the flow
 writes the data byte and the covering checksum, reads the image back, cold
 resets, and the next boot reports.  The `bootmenu-vtx` arm is the CI consumer.
+
+### 0014 - `usbswap` waits for an idle controller instead of failing
+
+**Why it exists.**  Patch 0007's `usbswap` refused to replace the medium when a
+bulk transfer was in flight:
+
+```
+usbswap: ohci port 1: a bulk transfer is in flight; retry when the guest is idle
+```
+
+That is correct about the hazard - the deferred packet's DMA buffer lives in the
+`scsi_device_t` the swap destroys - but it is not a usable harness contract:
+the deep-rescan arm stops the guest with `BX_DBG_BREAK`, and when the break
+lands during a USB read the command always fails, so the arm is red for a
+timing reason.  The transfer cannot be completed inside the debugger command
+either: the command runs with the CPU stopped, so the emulated seek timer that
+would complete it never fires, and a wall-clock wait can only time out.
+
+**What it does.**  `swap_media()` now **queues** the request and leaves the
+medium untouched when `s.packet != NULL`; the reply says `queued` and names the
+retry contract.  A later `usbswap` call with the controller idle clears the
+queue and performs the swap.  The request is one slot in `usb_msd_state`
+(`pending_swap`/`pending_swap_valid`); nothing acts on it automatically, and a
+cleared slot never changes the medium by itself.
+
+The arm's side is `hw/bochs/probe_usbswap.py`: on `queued` it resumes the guest,
+waits for the menu's own bypass scan to finish (`bypass check` in COM1), breaks
+again and retries, at most `--usbswap-retries` times (default 8).  Every retry is
+printed and recorded in `RESULT_*.json` (`swap_attempts`, `swap_wait_s`).  This
+is a bounded wait that reports itself, not a fixed sleep, and it keeps the
+hazard rule: the medium is never swapped under a live transfer.
+
+**Measured.**  On a run that stopped the guest mid-read, the first attempt
+replied `queued`, the arm resumed, the menu finished its scan, and attempt 2
+replaced the medium with the queue idle and no transfer in flight.  The
+forward arm then reported `deep-rescan` and booted entry 1 from the re-mounted
+volume; the reverse arm dropped the stale entry.  Because the failing timing is
+host-dependent, the proof is the repeated `bootmenu-gpt` runs in CI (run IDs in
+`docs/CI.md`), not a single local log.
 
 ### 3.7 - CPU models, and what each one provides
 
@@ -1049,10 +1089,10 @@ Apply them in the order listed by `patches/series`; patch 3 uses
 differ from the tree that was built. Always pass
 `-c core.autocrlf=false`. `patch -p1` also works and does not convert.
 
-All twelve patches were verified to apply, in order, to a fresh **git
+All fourteen patches were verified to apply, in order, to a fresh **git
 checkout** of the baseline with `git -c core.autocrlf=false apply -p1` - the
 exact command `verify.yml` and `rig.yml` use - on Windows and Linux, and the
-result is the same 34 files (31 modified + 3 added) and the same 3888/11 as
+result is the same 35 files (32 modified + 3 added) and the same 3425/11 as
 the tree that was built. The series is platform-neutral: patch 0001's
 Win32/POSIX choice is made by the preprocessor inside the patched source, so
 the same thirty-one modified files result on both platforms. (A *zip
@@ -1230,15 +1270,16 @@ variants are now committed.
 * committed binary: `bochs-3.1-usb-uhci-ehci-ohci.exe`, 2,621,440 bytes,
   SHA256 `2F03B8D8C2885265C36FAC9967972CB4986B09E8E75029DC42C79662C41E5321`
   - identical to `work\duet\bochs_usb\obj-release\bochs.exe`, i.e. the file the
-  USB rig actually runs.  **That binary predates patches 0006, 0007, 0008 and
-  0009 and therefore has neither the `core2_duo_merom_t7700` model, nor the
-  `usbswap` command, nor the device-side framebuffer read, nor the ICH7 SPI
-  controller**; the Merom and swap arms, every framebuffer capture and the
-  `boot-spi` arm use the source-built binary from CI (`rig.yml`'s `bochs` job),
-  never this committed file.  A local MSVC x64 Release build of baseline + all
-  nine patches is 2,631,680 bytes and accepts all four additions; it is not
-  committed because the executable embeds a timestamp and because the CI build
-  is the authoritative one.
+  USB rig actually runs.  **That binary predates patches 0006-0014 and therefore
+  has neither the `core2_duo_merom_t7700` model, nor the `usbswap` command, nor
+  the device-side framebuffer read, nor the ICH7/AMD/nVidia SPI models, the SVM
+  fidelity fix, the FEATURE_CONTROL/CMOS models or the idle-queue fix**; the
+  Merom and swap arms, every framebuffer capture, the `boot-spi`/`bootmenu-vtx`
+  arms and the `[V]` flow use the source-built binary from CI (`rig.yml`'s
+  `bochs` job), never this committed file.  A local MSVC x64 Release build of
+  baseline + all fourteen patches is 2,646,016 bytes (2026-12-09) and accepts
+  every addition; it is not committed because the executable embeds a timestamp
+  and because the CI build is the authoritative one.
 * the non-USB rig binary `edkenv\Bochs\bochs\obj-release\bochs.exe` is
   2,457,600 bytes, SHA256
   `899EC09DDB3BB826A70046353CE86C43442FB206DE6DF01427A95F763CE3AE30`,
@@ -1261,13 +1302,14 @@ build inputs on both platforms:
   preceding run's binary, same size and feature set, was
   `8c4a9e6e67c5e56a4d402ee25b2a60af066d75f930372c0fc2a92e1ebf1d7fee`); the
   size and the feature set are the reproducible part.  The series has since
-  grown to nine patches: patch 0006 adds one CPUDB translation unit,
-  patch 0007 adds the USB swap command plus the device-side medium
-  replacement, patch 0008 adds the VGA adapter accessors the capture
-  reads through, and patch 0009 adds the ICH7 SPI controller (two edited
-  files in `iodev/`, two in `memory/`, no build-system change), so the current
-  sizes are the ones measured for this series (section 5.4); `rig.yml` prints
-  the cold-build seconds and the binary size on every rebuild.
+  grown to fourteen patches: 0006 adds one CPUDB translation unit, 0007 the USB
+  swap command and medium replacement, 0008 the VGA adapter accessors, 0009 the
+  ICH7 SPI controller, 0010 the AMD SB and nVidia MCP controllers, 0011 the SVM
+  HSAVE/intercept fidelity, 0012 the FEATURE_CONTROL POST model, 0013 the
+  CMOS/NVRAM persistence model and 0014 the `usbswap` idle queue.  The current
+  sizes are the ones printed by `rig.yml` on every rebuild (it prints the
+  cold-build seconds and the binary size); the 14,710,920-byte figure above is
+  the historical five-patch series, not this one.
   The cold configure+make took **39 s** on that runner, and the five USB
   controller objects (`usb_uhci`, `usb_ohci`, `usb_ehci`, `uhci_core`,
   `ohci_core`) compile in **4.4 s** of it (run 47965856322).  The run's

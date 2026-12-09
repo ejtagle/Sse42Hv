@@ -31,7 +31,13 @@ The probe:
      portable (it needs neither SIGINT nor a console);
   3. sends ``usbswap <port> <other image>`` over the remote debugger channel
      and requires the reply to say the medium was replaced, so a failed swap
-     cannot be mistaken for a rescan result;
+     cannot be mistaken for a rescan result.  If the controller has a bulk
+     transfer in flight the command *queues* the request instead of swapping
+     (the deferred packet's DMA buffer lives in the SCSI device a swap would
+     destroy, and the debugger owns the CPU so the transfer cannot finish
+     here): the probe then resumes the guest, waits for the menu's bypass scan
+     to finish, breaks again and retries, at most ``--usbswap-retries`` times.
+     That bound is the wait, and every retry is reported;
   4. resumes, presses ``r`` through ``BX_KEYINJECT`` and splits the COM1 marker
      stream at each ``rescan requested``.  By default it presses ``r`` twice:
      one pass is the contract, and the second pass shows it is bounded and
@@ -90,6 +96,12 @@ import time
 
 BOOTMENU = "SSE42HV-BOOTMENU:"
 PROMPT = re.compile(r"<bochs:\d+> ")
+
+#: How many usbswap attempts the arm makes when the command reports that the
+#: controller has a bulk transfer in flight.  Each attempt resumes the guest,
+#: waits for the menu's own bypass scan to finish, and breaks again; the bound
+#: is what turns "retry when the guest is idle" into a terminating arm.
+USB_SWAP_RETRIES = 8
 
 # The initial enumeration marker (no " after rescan" suffix): EnumerateEntries()
 # has finished and RunMenu() is about to start its countdown.  At this point
@@ -337,6 +349,9 @@ def main(argv=None):
     parser.add_argument("--boot-marker", default="SSE42HV-PROBE-PAYLOAD: started",
                         help="marker the entry booted after the rescan must print")
     parser.add_argument("--port", type=int, default=1)
+    parser.add_argument("--usbswap-retries", type=int, default=USB_SWAP_RETRIES,
+                        help="bounded attempts when usbswap reports an in-flight "
+                             "bulk transfer (default %(default)s)")
     parser.add_argument("--pci", default="pci: enabled=1, chipset=i440fx, slot1=pcivga",
                         help="verbatim PCI line (the bootmenu-gpt USB arm's topology)")
     parser.add_argument("--seconds", type=int, default=300, help="hard timeout")
@@ -347,6 +362,8 @@ def main(argv=None):
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--tag", default="usbswap")
     args = parser.parse_args(argv)
+    if args.usbswap_retries < 1:
+        parser.error("--usbswap-retries must be at least 1")
 
     for name in ("bochs", "bios", "vgarom", "image_a", "image_b"):
         path = getattr(args, name)
@@ -485,18 +502,54 @@ def main(argv=None):
             say("guest stopped in the debugger (BX_DBG_BREAK)")
 
             # 3. Swap the medium.  The reply is the proof the command ran.
+            #    If the controller has a bulk transfer in flight, usbswap
+            #    queues the request and leaves the medium unchanged: it must,
+            #    because the deferred packet's DMA buffer lives in the SCSI
+            #    device a swap would destroy, and the debugger owns the CPU so
+            #    the emulated seek timer that would finish it cannot fire.
+            #    Resume, let the menu finish its current scan, break again and
+            #    retry.  USB_SWAP_RETRIES bounds the wait; every retry is
+            #    reported, and the last queued reply is what fails the arm if
+            #    the bound is exhausted.
             swap_command = "usbswap %d %s" % (args.port, args.image_b)
-            channel.send(swap_command)
-            commands.append(swap_command)
-            match, swap_text = channel.read_until(PROMPT, 30.0, killer=process.kill)
-            if match is None:
-                raise RuntimeError("no reply to the usbswap command: %r" % swap_text)
-            swap_reply = swap_text[:match.start()].strip()
-            if "media replaced" not in swap_reply:
-                raise RuntimeError("usbswap did not replace the medium: %r" % swap_reply)
+            swap_reply = ""
+            swap_started = time.time()
+            for attempt in range(1, args.usbswap_retries + 1):
+                channel.send(swap_command)
+                commands.append(swap_command)
+                match, swap_text = channel.read_until(PROMPT, 30.0, killer=process.kill)
+                if match is None:
+                    raise RuntimeError("no reply to the usbswap command: %r" % swap_text)
+                swap_reply = swap_text[:match.start()].strip()
+                if "media replaced" in swap_reply:
+                    break
+                if "queued" not in swap_reply:
+                    raise RuntimeError("usbswap did not replace the medium: %r" % swap_reply)
+                bypass_before = read_text(args.com1).count("bypass check")
+                say("usbswap queued behind an in-flight bulk transfer "
+                    "(attempt %d/%d); resuming the guest until the menu is idle"
+                    % (attempt, args.usbswap_retries))
+                channel.send("c")
+                deadline = time.time() + 20.0
+                while time.time() < deadline:
+                    if process.poll() is not None:
+                        break
+                    if read_text(args.com1).count("bypass check") > bypass_before:
+                        break
+                    time.sleep(0.05)
+                append_bytes(breakfile, b"1")
+                match, _ = channel.read_until(PROMPT, 30.0, killer=process.kill)
+                if match is None:
+                    raise RuntimeError("the guest never stopped for usbswap retry %d"
+                                       % attempt)
+            else:
+                raise RuntimeError("usbswap stayed queued for %d attempts: %r"
+                                   % (args.usbswap_retries, swap_reply))
+            swap_wait_s = round(time.time() - swap_started, 1)
             say(swap_reply)
             # 4. Resume and press r: the rescan the operator would press.
             channel.send("c")
+            time.sleep(0.5)
             append_bytes(keyfile, b"r")
             stop_reason = "rescan-requested"
 
@@ -768,6 +821,8 @@ def main(argv=None):
         "com2_bytes": len(com2),
         "debugger_commands": commands,
         "swap_reply": swap_reply.strip(),
+        "swap_attempts": attempt,
+        "swap_wait_s": swap_wait_s,
         "rescans": args.rescans,
         "initial_entries_marker": int(readys[-1]) if readys else None,
         "rescan_entries_marker": int(after_entries_marker.group(1))

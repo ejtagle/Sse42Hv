@@ -55,6 +55,20 @@ The KAT total is measured per run and deliberately not repeated here; see
 [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md), "The
 KAT total".
 
+### KAT parity per backend
+
+The **Intel VT-x** backend runs the full battery on every boot: the CI rig
+measures **174 passed, 0 failed** (static floor 170) on Penryn and the same
+total on Merom, and a mismatch refuses the launch.  The **AMD-V (SVM)** backend
+runs the same emulator battery before its gate and adds the SVM-specific checks
+that exist today: the CR-policy table **35/35**, the length decoder **100/100**
+real encodings, and the M2/M3a/M3b, `EVENTINJ` and HSAVE checks.  It does **not**
+yet have full parity - the mask/entry-state KAT, the GPR/XMM register-file
+canary and the AP-park KAT are listed as open in
+[`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) §13.7 -
+and the backend is not shipping (`SSE42HV_SVM_BACKEND=0`).  A green SVM
+bring-up run is not a KAT-parity claim.
+
 ## 2. POPCNT - 17 encodings, one table
 
 `F3 0F B8 /r`.  Operand size: `66` selects 16 bits, `REX.W` selects 64, otherwise
@@ -274,13 +288,15 @@ and [`NOTICE`](https://github.com/ejtagle/Sse42Hv/blob/master/NOTICE).
 The gaps are the interesting part of an emulation claim, so they are listed
 rather than implied:
 
-* **The 65 nm `#UD` path has never run end to end.**  Every rig models a Penryn
-  (`core2_penryn_t9600`), where SSE4.1 is native *in the model*, so the emulator
-  is never entered through a real SSE4.1 `#UD`; correctness rests on the oracle
-  KATs and the differential harness, and the trap → emulate → resume path on a
-  part that lacks SSE4.1 is expected, not measured.  The same is true of
-  NetBurst, which has never run at all
-  ([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)).
+* **The 65 nm `#UD` path now runs end to end in Bochs.**  The `boot-merom` arm
+  boots the launcher and the shipped image on `core2_duo_merom_t7700`, where
+  SSE4.1 raises `#UD` and the emulator handles it: the measured difference is
+  four extra exception exits at `ExitBootServices` (`r0=11` vs `7` on Penryn).
+  That is a model and a trap path, not silicon; the Merom model is a
+  reconstruction and no 65 nm part has run the driver.  NetBurst has had no
+  execution at all; it is implemented and KAT-covered only
+  ([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status),
+  [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) §3.7).
 * **POPCNT forms not in the long-mode table** - RIP-relative, `REX.B`/`REX.X`
   addressing extensions, 16/32-bit mode (separate KATs) - see §2.
 * **The fault paths a live guest can take**: a POPCNT memory operand that

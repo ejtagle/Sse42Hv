@@ -32,6 +32,38 @@ without the PI S3 stack).  The reason resume has to happen under VMX is in
 S3 cycle on the board is recorded**
 ([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status)).
 
+## Will it enable VT-x for me?
+
+It tries, in three branches, and never pretends a branch succeeded:
+
+1. **The firmware left virtualization unlocked.**  The driver enables it itself
+   in the CPU gate: Intel writes `IA32_FEATURE_CONTROL` with
+   `VMXON-outside-SMX` and `LOCK` and **requires the read-back to show both
+   bits**; AMD clears `VM_CR.SVMDIS` when the build has an SVM backend and
+   verifies it.  No user interaction and no reboot.  A write that does not stick
+   is a refusal at the gate, not an anonymous `VMXON` failure.
+2. **The firmware locked it off.**  The boot menu's `[V]` flow reads the BIOS
+   ROM through the read-only ladder, derives the setup bit from the image (AMI
+   setup token, Award item record, or AMD `VM_CR` writer), dumps and verifies the
+   256-byte CMOS, prints the dry-run plan, and only after `[Y]` writes **one
+   derived CMOS bit plus the checksum bytes that cover it**.  It then cold-resets
+   and reports the outcome on the next boot: took effect, reverted, or defaults
+   reloaded.  This is **best-effort** - firmware that rejects the change reverts
+   it, and the offer says so.  `ALREADY_ATTEMPTED` suppresses a loop.
+3. **The CPU has no hardware virtualization.**  No firmware change can help; the
+   gate refuses and says so.
+
+`[O]` then `[Y]` is a **different** pair: the hypervisor-bypass override, which
+boots the selected entry natively when the driver refused.  It is not the
+VT-enable flow and it deliberately costs the emulation.  The full decision table
+is [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md)
+§0-§3; the capability states are
+[`docs/CAPABILITIES.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CAPABILITIES.md).
+
+**Has it ever written a real CMOS byte?**  No.  The flow is proven in Bochs with
+the FEATURE_CONTROL, ICH7 SPI and NVRAM models, including both report branches
+and every refusal; the first board run is still the experiment.
+
 ## Why not a virtual TPM or a virtual Secure Boot?
 
 Because it would not let Setup proceed.  Windows 11 Setup checks TPM 2.0, Secure

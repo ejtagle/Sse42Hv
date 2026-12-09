@@ -1,0 +1,66 @@
+diff --git a/bochs/iodev/usb/usb_msd.cc b/bochs/iodev/usb/usb_msd.cc
+index 71ba8b9..db29f80 100644
+--- a/bochs/iodev/usb/usb_msd.cc
++++ b/bochs/iodev/usb/usb_msd.cc
+@@ -808,6 +808,8 @@ const char* usb_msd_device_c::get_info()
+ // media state: READ CAPACITY, the block size and the request queue all come
+ // from the new image, exactly as if the disk had been inserted.
+ //
++// Upper bound on queued usbswap retries is the host's business; the device
++// only remembers one pending request.  It is cleared on the next swap attempt.
+ int usb_msd_device_c::swap_media(const char *path, char *reply, int reply_len)
+ {
+   device_image_t *image;
+@@ -827,14 +829,30 @@ int usb_msd_device_c::swap_media(const char *path, char *reply, int reply_len)
+     return -1;
+   }
+   //
+-  // A deferred bulk packet means a SCSI transfer is half way through: its DMA
+-  // buffer lives in the scsi_device_t we would destroy.  The debugger command
+-  // runs with the CPU stopped, so this is a real state, not a race; do nothing
+-  // rather than corrupt the in-flight transfer.
++  // Sse42Hv test rig: never destroy the scsi_device_t under a deferred bulk
++  // packet - its DMA buffer lives there.  The debugger command runs with the
++  // CPU stopped, so waiting here cannot advance the emulated seek timer that
++  // will complete the transfer; a wall-clock wait would be a bounded sleep
++  // that can only time out.  Queue the request instead: the medium is left
++  // untouched, the request is remembered, and a later usbswap call (the host
++  // resumes the guest, waits for it to go idle, and breaks again) performs the
++  // swap when the controller has nothing in flight.  The caller owns the bound
++  // and reports it; this function never lies about having swapped.
+   //
+   if (s.packet != NULL) {
+-    snprintf(reply, reply_len, "a bulk transfer is in flight; retry when the guest is idle");
+-    return -1;
++    if (!s.pending_swap_valid) {
++      strcpy(s.pending_swap, path);
++      s.pending_swap_valid = true;
++    }
++    snprintf(reply, reply_len,
++             "queued: the controller has a bulk transfer in flight; the medium "
++             "is unchanged (the request is remembered - resume the guest, wait "
++             "for it to go idle, and call usbswap again)");
++    return 1;
++  }
++  if (s.pending_swap_valid) {
++    s.pending_swap_valid = false;
++    s.pending_swap[0] = 0;
+   }
+ 
+   image = DEV_hdimage_init_image(s.image_mode, 0, s.journal);
+diff --git a/bochs/iodev/usb/usb_msd.h b/bochs/iodev/usb/usb_msd.h
+index a0a684e..88badc9 100644
+--- a/bochs/iodev/usb/usb_msd.h
++++ b/bochs/iodev/usb/usb_msd.h
+@@ -100,6 +100,11 @@ private:
+     scsi_device_t *scsi_dev;
+     bx_list_c *sr_list;
+     char fname[BX_PATHNAME_LEN];
++    // Sse42Hv test rig: a usbswap request that met a bulk transfer in flight.
++    // It is kept here (not acted on) until a later usbswap call finds the
++    // controller idle; clearing it never changes the medium by itself.
++    char pending_swap[BX_PATHNAME_LEN];
++    bool pending_swap_valid;
+     bx_list_c *config;
+     char info_txt[BX_PATHNAME_LEN + 38];
+     char journal[BX_PATHNAME_LEN]; // undoable / volatile disk only

@@ -25,6 +25,40 @@ The short version:
 > Linux guest arms added on the `ci/linux-guest` branch are experimental and
 > not yet verified end to end; see "The Linux guest arms" below.
 
+## Current status (2026-12-09)
+
+At commit **`240d005`** the required gates were **not** all green:
+
+* `build` was green (run **48290851006**);
+* `verify` was red on the wiki-publish check: `docs/wiki/Tools.md` had changed
+  without a republish (`verify` run **48290850743**, step 11);
+* `rig` was red on `bootmenu-gpt`'s deep-rescan arms with
+  `usbswap: ohci port 1: a bulk transfer is in flight; retry when the guest is
+  idle`, reproduced on the rerun (`rig` run **48290850820**, attempt 2, job
+  `148278154922`);
+* the `release` gate therefore failed at its first step ("the three CI gates
+  must be green for the same commit", run **48299472526**) and published
+  nothing.
+
+This batch fixes both causes in the harness, not in the arm:
+
+* **Bochs patch 0014** makes `usbswap` queue the request instead of failing
+  when a bulk transfer is in flight; the deferred packet's DMA buffer lives in
+  the SCSI device a swap would destroy, and the debugger owns the CPU so the
+  seek timer that would finish it cannot fire.  `probe_usbswap.py` resumes the
+  guest, waits for the menu's bypass scan (`bypass check`), breaks again and
+  retries, bounded (`--usbswap-retries`, default 8), recording every attempt in
+  `RESULT_*.json`.  The arm still requires the swap and the `deep-rescan`
+  verdict; it does not skip or weaken either.
+* **The wiki sources were refreshed and republished** from the same tree
+  (`tools/wiki_publish.py --push`), so the live wiki is the byte-exact render of
+  `docs/wiki/` again.
+
+The run IDs for this batch are in the workflow history; a `release` run is green
+only when `verify`, `build` and `rig` are green for the same commit, and it
+publishes only after its own Bochs probe passes.  Nothing in this section changes
+the rule that a green check is emulated evidence, never a board result.
+
 ## Current status (2026-12-08)
 
 **The Linux guest boots.**  Run **48081617616** (commit `fd871d9`) is the first
@@ -174,7 +208,7 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 
 | job | time | result |
 |---|---|---|
-| `build Bochs 3.1 + 13 patches` | 15 s (warm cache) | baseline + thirteen patches applied, `configure && make`, POSIX channel smoke test passes |
+| `build Bochs 3.1 + 14 patches` | 15 s (warm cache) | baseline + fourteen patches applied, `configure && make`, POSIX channel smoke test passes |
 | `build rig OVMF` | 2 min 15 s | OVMF built from the pinned edk2 with `Sse42HvDxe` and the CI launcher in `[FV.DXEFV]` |
 | `boot in Bochs and assert` | 49 s | headless boot, assertion PASS |
 
@@ -248,9 +282,9 @@ boot result.
 
 | workflow | runner | trigger | target | what a green check proves | what it does **not** prove |
 |---|---|---|---|---|---|
-| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 13-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
+| `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 14-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the ten patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through RCBA + 0x3020: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder runs rung 1 against a synthetic 1 MiB AMI flash, its dump byte-identical to that file (rung 1 of the BIOS-ROM read path, untestable before patch 0009); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the fourteen patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models and the ICH7 SPI model; the boot-spi arms read the whole flash through the modelled controllers: the raw arm dump must be byte-identical to the shipped SeaBIOS romimage, and the unmodified VtxReadRom() ladder reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) against a synthetic 1 MiB AMI flash, each dump byte-identical to that file (the rungs were untestable before patches 0009/0010); the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -356,10 +390,10 @@ remains the COM1/COM2 text.
 1. **Bochs patches.** A fresh `git init` + `fetch --depth 1` of
    `github.com/bochs-emu/Bochs` at commit
    `8012eb41ac32fbab381307a0f2debe75a59902d9`; `sha256sum -c` on the patch
-   files; the ten patches from `hw/bochs/patches/series` are applied with
+   files; the fourteen patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
-   result must touch exactly thirty existing files and add three, as `hw/bochs/README.md` section 2 documents (thirty-three files, 3080/11).
+   result must touch exactly thirty-two existing files and add three, as `hw/bochs/README.md` section 2 documents (thirty-five files, 3425/11).
 2. **DUET patches.** `edk2-stable201808` at `cb5f4f45`; the seven patches from
    `hw/duet/patches/series` are applied the same way.
 3. **`MANIFEST.sha256`.** Every line is parsed, duplicate paths are rejected,
@@ -561,7 +595,7 @@ is `continue-on-error` and named EXPERIMENTAL until it has passed once; see
 Each required job is cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
-   ten patches, then `./configure && make` with the POSIX equivalent of the
+   fourteen patches, then `./configure && make` with the POSIX equivalent of the
    committed `hw/bochs/config.h` (cpu level 6, x86-64, VMX=2, SMP, internal
    debugger, no readline, monitor/mwait, PCI, CL-GD54xx, nogui, and the
    **UHCI/OHCI/EHCI USB controller models**).  The remaining switches match the
@@ -759,7 +793,7 @@ arm enough that its first `usbswap` met an OHCI bulk transfer in flight
 (`rig` run 48162532358, `swap-forward` step).  Every arm other than
 `boot-spi` now runs the machine it ran before.
 
-Locally measured (2026-12-08, MSVC build of baseline + all ten patches):
+Locally measured (2026-12-08, MSVC build of the then-thirteen-patch series):
 
 | arm | measurement |
 |---|---|

@@ -20,14 +20,27 @@ footer, with the `[A] Install` / `[C] Config` key runs of the current build
 verify and settings screens are embedded in
 [`docs/INSTALL_FLOW.md`](docs/INSTALL_FLOW.md).*
 
-A hypervisor that runs as a UEFI DXE driver on first-generation Intel VT-x
-hardware and uses virtualization to present a CPU that looks newer than the
-silicon actually is.
+A hypervisor that runs as a UEFI DXE driver and uses virtualization to present a
+CPU that looks newer than the silicon actually is.  There are **two backends**:
+the **Intel VT-x** backend is the shipping one (Core 2, 45/65 nm, and the
+NetBurst family the gate admits); the **AMD-V (SVM)** backend for K8/K10 is
+**in progress and not shipping** (`SSE42HV_SVM_BACKEND=0`, so the shipped driver
+detects AMD-V and refuses to install a backend it does not have yet).
 
 > The processor features this driver advertises are provided by **software
 > emulation, not by the hardware**.  `NOTICE` lists them one by one, and
 > condition 3 of the driver licence requires a distributor to disclose that.
 > See [Emulated features and disclosure](#9-emulated-features-and-disclosure).
+
+**[`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) is the single current answer to
+"what does this do today"**: every component by the three states *shipping ·
+emulation-proven · unproven-on-hardware*.  This README is the front page; where
+it and the capability page disagree on a component's state, the capability page
+and the evidence it links win.
+
+> **Nothing in this repository has run on hardware: no CMOS write, no `rdmsr`
+> confirmation and no real flash read has been performed.**  Every green result
+> is Bochs 3.1, and the target board has never reached an OS.
 
 The **project wiki** (<https://github.com/ejtagle/Sse42Hv/wiki>) is a guided tour
 of the design and the current status: the architecture, the emulated
@@ -76,6 +89,26 @@ WinPE, no Microsoft file, freely redistributable.  It is 257.5 MiB because
 FAT32 requires at least 65525 clusters and the driver's NV store needs 4 KiB
 clusters - the arithmetic is in [`hw/release/README.md`](hw/release/README.md).
 
+## What works today
+
+The one-page answer is [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md).  The
+short version separates what ships from what has only been proven in the
+emulator, and from what no board has ever done:
+
+| Component | Shipping | Emulation-proven | Unproven on hardware |
+|---|---|---|---|
+| Intel VT-x backend | **yes** (all five profiles) | KAT `174/0`, deferred VMLAUNCH, BIOS/UEFI boots, Linux and WinPE guests, install/repair/uninstall | **everything on the board** |
+| AMD-V (SVM) backend | **no**: `SSE42HV_SVM_BACKEND=0`; merged scaffold only | minimal `VMRUN`, M2/M3a/M3b, `EVENTINJ`, decoder and CR policy in Bochs | no OS boot, no K8/K10 board |
+| Instruction emulation | **yes** | per-encoding KATs and the VMX guest self-test; POPCNT/CRC32 through the SVM path | never executed on the silicon |
+| Installer and boot menu | **yes** | GPT/ESP install, repair, uninstall, FAT16 refusal, deep rescan | no real ESP, no board |
+| VT-enable flow (`[V]`, then `[Y]`) | **yes** | offer, one-bit write, cold reset, both `reverted` and `took effect` reports | **no CMOS write, no `rdmsr` confirmation** |
+| BIOS analyser | **yes** (inside the boot menu) | 1228/1287 Intel images, 33/34 AMD ROMs, refusal taxonomy | the derived bit has never been compared with a live menu |
+| SPI reader (rungs 0-3) | **yes** (inside the `[V]` flow) | ICH7, AMD SB and nVidia MCP each read a synthetic flash byte-identically | **no real flash read** |
+| Release image | **yes**, from a green `master` | built from the commit, structurally verified, booted over OHCI USB and ATA | no physical stick has been written by CI |
+
+> **Nothing here has run on hardware: no CMOS write, no `rdmsr` confirmation and
+> no real flash read has been performed.**
+
 ## Installing: from no OS to a disk that boots without the stick
 
 The image above boots a machine that has no OS.  Getting an OS **installed** and
@@ -107,6 +140,94 @@ result is a guest-visible CPU with POPCNT, SSE4.2, XSAVE/OSXSAVE and (on parts
 that lack it) SSE4.1, while the host is a 2008-era Core 2.  The driver hides
 VT-x from the guest, sets the hypervisor-present bit, and identifies itself as
 `Sse42HvDxe` (`Cpuid.c`, `Internal.h`).
+
+### The two backends
+
+The product is the instruction emulator and the policy around it; the backend is
+the container that enters a guest, saves its state, dispatches exits and restores
+the host.  There are two containers:
+
+* **Intel VT-x (shipping).**  VMCS, `VMXON`/`VMLAUNCH`, EPT-less shadow paging,
+  the `CR0.PG` illusion, INIT/SIPI handling and the relocated host image.  This
+  is what the five shipping profiles build and what every release image boots.
+* **AMD-V / SVM (in progress, not shipping).**  `VMCB`, `VMRUN`, the
+  architectural `VM_HSAVE_PA` host-state page, `EVENTINJ`, the instruction-length
+  decoder and the CR intercept policy.  The work is merged on `master`
+  (`feat/svm-amd-v`, phases 1-4, `docs/SVM_DESIGN.md`) but
+  `hw/svm/SvmBuildFlags.h` sets `SSE42HV_SVM_BACKEND=0`: the shipped driver
+  detects usable AMD-V, logs that the hardware is usable, and **refuses** rather
+  than install an Intel-shaped backend on an AMD part.  A `SSE42HV_SVM_LAUNCH=1`
+  build runs the minimal `VMRUN` test on the Bochs K8/K10 models; no OS has
+  booted on it and no K8/K10 board has run it.
+
+The emulator, the KAT battery, the CPUID/MSR overlays, the guest page-table
+walker, the APIC/MADT/S3 policy, the panic screen and the whole boot/install
+toolchain are CPU-agnostic and reused by both backends.  The honest split, with
+line counts, is [`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md) §3.
+
+### The installer and the boot menu
+
+The release image boots to a **boot manager**, not directly to an OS.  The menu
+loads `\Sse42HvDxe.efi` first, checks that the hypervisor is live, and refuses to
+start anything if it is not (`DRIVER FAILED - not starting anything`).  Only then
+does it list the volumes and loaders it can find and boot the selected entry
+after a 10 s timeout.  Its keys are:
+
+| Key | What it does |
+|---|---|
+| `A` | **Install**: scan the GPT disks, refuse anything it cannot prove safe, write stage 1 (446 bytes of the protective MBR), the ESP's boot sector and the four chain files, reading every byte back. |
+| `V` | **Verify only** on the install screen; install/repair never writes without the operator's confirmation. |
+| `I` / `U` | **Install/repair** and **uninstall** from the stick; repair is a no-op when nothing differs. |
+| `R` / `Esc` | **Deep rescan**: `ConnectAllDrivers()` then `RemountVolumes()`, so a medium whose contents changed under a live device is re-read. |
+| `C` | **Settings**: timeout and default entry in `\SSE42HV\BOOTMENU.CFG` on the menu's own medium. |
+| `D` | **Diagnostics**: the enumeration facts (block devices, simple-file-system handles, FAT32/FAT16, loaders, bypass verdict). |
+| `[V]` then `[Y]` | **Enable virtualization**: show the derived NVRAM bit and plan; `[Y]` writes, `[Esc]` cancels.  See below. |
+| `[O]` then `[Y]` | **Hypervisor-bypass override**: a separate, deliberate pair that boots the selected entry *natively* when the driver refused.  It is not the VT-enable flow, and its status line says the emulation is not active. |
+
+The **enable-virtualization flow** exists for the branch where the CPU has
+hardware virtualization but the firmware has locked it off.  It reads the BIOS
+ROM through the read-only ladder, derives the setup bit from the image (AMI's
+setup token → MSR-`0x3A` writer, Award's item record, or AMD's `VM_CR` writer),
+dumps the 256-byte CMOS to `\SSE42HV\CMOS_<date>_<time>.BIN`, verifies every
+checksum it will rewrite, re-reads the target bytes, prints the dry-run plan and
+writes **one derived CMOS bit plus the checksum bytes that cover it** only after
+`[Y]`.  It then reads back, re-verifies, writes an attempt record and performs a
+**cold reset**, never a warm one.  The next boot reports one of three outcomes:
+the NVRAM change took effect, the firmware reverted it, or the firmware cleared
+the bit and reloaded defaults.  The offer text says this is **best-effort** and
+that a firmware that rejects the change will load its defaults and revert it
+without harming data.  The full contract is
+[`docs/VTX_ENABLE_FLOW.md`](docs/VTX_ENABLE_FLOW.md); the decisions and refusals
+are in [`docs/CMOS_TOGGLE_DESIGN.md`](docs/CMOS_TOGGLE_DESIGN.md).
+
+> **The flow has never written a real CMOS byte.**  Its evidence is Bochs, with
+> `BX_FEATURE_CONTROL=locked` and patch 0013's `BX_CMOS_SEED`/`BX_CMOS_SAVE`
+> NVRAM model: the offer, write, read-back, cold reset and both `reverted` and
+> `took effect` reports are measured, but on a model, not on the board.
+
+### The BIOS analyser
+
+The `[V]` flow is driven by a pure C analyser
+([`hw/bios/vtx_rom_analyse.c`](hw/bios/vtx_rom_analyse.c)) fed by a read-only
+flash reader with four rungs
+([`hw/bios/vtx_rom_read.c`](hw/bios/vtx_rom_read.c)):
+rung 0 the `4 GiB - size` memory alias, rung 1 Intel ICH7 (`RCBA + 0x3020`),
+rung 2 AMD SB (`0:14.3` FIFO) and rung 3 nVidia MCP (SMBus/GPIO bit-bang).
+Rung 0 is preferred; if no alias candidate validates, the PCI IDs select
+**exactly one** SPI backend, and an unknown chipset is a named refusal with no
+MMIO write.  The analyser turns the image into `(CMOS bank, index, bit, mask)`
+and a checksum status, or refuses by name; it never guesses.
+
+The measured corpus is **1287 in-scope legacy BIOS images (1288 cores) from 10
+vendors**: **1228 images (95.4%) answer**, **59 refuse** — 13 evidenced true
+negatives, 2 defective ORIG images and 44 named gaps, 28 of them one
+conservative AMI width gate.  The K8/K10 AMD batch answers **33 of 34** ROMs.  No
+ROM, decoded module or F-segment dump is committed, and the hardware comparison
+(the live menu, a CMOS dump, `rdmsr(0x3A)` or `rdmsr(0xC0010114)`) has not been
+made on any board.  The numbers and every refusal:
+[`docs/VTX_ROM_CORPUS_VALIDATION.md`](docs/VTX_ROM_CORPUS_VALIDATION.md) §13-§15,
+[`docs/VTX_ROM_ANALYSER.md`](docs/VTX_ROM_ANALYSER.md),
+[`docs/AMD_SVM_ROM_ANALYSIS.md`](docs/AMD_SVM_ROM_ANALYSIS.md).
 
 ### Startup banner, splash and support page
 
@@ -166,6 +287,15 @@ advertises.  A bare Wolfdale cannot boot Windows 11 25H2; under this driver the
 25H2 kernel has reached a WinPE command prompt, which is the furthest verified
 point (see [Project status](#8-project-status)).  A full Windows 11 installation
 has not been demonstrated on any hardware.
+
+The same problem exists on the AMD side.  A K8 rev F (Windsor/Orleans/Brisbane/
+Tyler) or an early K10 has AMD-V but no POPCNT on K8, and no SSE4.1/SSE4.2 on
+either; K10 adds POPCNT but still no SSE4.1/SSE4.2.  The instruction emulator and
+the CPUID/MSR policy are exactly the same; only the container changes from a
+VMCS to a VMCB.  That is why the AMD-V backend is being built as a twin rather
+than a second product: [`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md) is the design
+and the honest status.  It is **not shipping**; the release driver refuses on
+AMD-V and names the reason.
 
 The AVX-class register file is deliberately *not* part of the claim: XSAVE is
 advertised with an x87+SSE state model only (XCR0 mask `0x3`, 576-byte area,
@@ -534,6 +664,12 @@ HLT/MWAIT exiting and the VMX preemption timer are optional: the driver reads
 their allowed-1 bits and degrades or disables the dependent diagnostic
 (`hw/docs/project/CPU_COMPATIBILITY.md`).
 
+These requirements describe the **shipping Intel VT-x backend**.  An AMD K8/K10
+part with AMD-V is detected by the gate, but `SSE42HV_SVM_BACKEND=0` means the
+driver refuses instead of installing a backend it does not ship; the AMD-V
+container and its Bochs bring-up tests are described in §6 and
+[`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md).
+
 ### Chipset, board, RAM and firmware notes
 
 * **Tested board:** ASUS P5G41T-M LX, G41 + ICH7, AMI legacy BIOS, **no UEFI**,
@@ -543,7 +679,10 @@ their allowed-1 bits and degrades or disables the dependent diagnostic
   with `cpu: model=core2_penryn_t9600`, 2 vCPUs (or 1 for the S3 runs),
   3072 MB of guest RAM, and either OVMF or Clover/SeaBIOS as firmware.  A Linux
   test guest has also run with 1 GB (`hw/docs/project/BOCHS_TEST_RIG.md`,
-  `hw/docs/project/LINUX_BOOTS_TO_USERSPACE.md`).
+  `hw/docs/project/LINUX_BOOTS_TO_USERSPACE.md`).  The AMD-V work uses the
+  stock `turion64_tyler` K8 model (and the K10 model for the NPT-capable
+  checks) with the SVM harness patch 0011; those arms run only the backend's
+  bring-up tests, not an OS.
 * **Firmware:** legacy BIOS needs a UEFI environment on top of it — CloverEFI
   (boot0af/boot1f32/boot7) or DUET (`edk2-stable201808` plus the seven patches in
   `hw/duet/patches`).  UEFI firmware works directly.  A 32-bit UEFI firmware
@@ -580,6 +719,17 @@ The gate decodes family/model, not marketing names; the repository names Merom,
 Conroe, Kentsfield, Penryn and Wolfdale.  Other Core 2 SKUs in the same
 family/model ranges fall under the same rule but are not individually named or
 tested here.
+
+**AMD-V (SVM) parts.**  The second backend targets K8 rev F (family `0xF`,
+models `0x40`-`0x6F`) and K10 (family `0x10`, models `0x00`-`0x0A`): AMD-V via
+`CPUID.80000001H:ECX[2]`, `VM_CR.SVMDIS` clearable or already clear, and long
+mode.  K8 has no POPCNT and neither K8 nor K10 has SSE4.1/SSE4.2, so the same
+emulator and KAT battery apply.  This backend is **not shipping**
+(`SSE42HV_SVM_BACKEND=0`): the current gate detects a usable AMD-V part, reports
+that the build has no installable AMD-V backend, and refuses.  The Bochs K8/K10
+arms use `turion64_tyler` and run the phases documented in
+[`docs/SVM_DESIGN.md`](docs/SVM_DESIGN.md); no AMD board and no OS boot is
+claimed.
 
 **What is tested.**  Two Bochs CPU models run the driver:
 
@@ -662,12 +812,30 @@ DEBUG/RELEASE driver from a standard EDK II tree.
 the verified rows below is from real silicon.**  The one real board has run
 two bootloader stacks, but not to a booted OS (below).
 
-CI (`docs/CI.md`) runs three gates on every push: repository invariants, the
-five-profile build, and an emulated OVMF/Bochs boot of the driver on both CPU
+The distinction that matters is **proven in emulation** versus **proven on
+hardware**, and the right-hand column is empty for every row:
+
+| What | Proven in emulation | Proven on hardware |
+|---|---|---|
+| Intel VT-x boot: driver entry, KAT, deferred VMLAUNCH, guest CPUID | **yes** - Bochs/OVMF and Bochs/SeaBIOS, Penryn and Merom models | **no** |
+| Instruction emulation: SSE4.1/SSE4.2/POPCNT/XSAVE and their KATs | **yes** - 174 passed / 0 failed, floor 170; guest self-test 15/0 in VMX non-root | **no** |
+| Linux 6.10 guest to `/init`; WinPE 25H2 console | **yes** - local rigs and CI runs (the CI Linux arms are EXPERIMENTAL; see below) | **no** |
+| GPT/ESP installer: install, verify, repair, uninstall, FAT16 refusal | **yes** - Bochs/SeaBIOS, ATA and OHCI USB | **no** |
+| VT-enable flow: offer, one-bit write, cold reset, both reports | **yes** - Bochs with the ICH7 SPI, FEATURE_CONTROL and NVRAM models (run 48290850820) | **no** - no CMOS write, no `rdmsr` |
+| BIOS analyser: derived bit on real ROM images | **yes** - 1228/1287 Intel images, 33/34 AMD ROMs | **no** - the bit has never been compared with a live menu |
+| SPI reader: rungs 0-3 on a modelled controller | **yes** - ICH7, AMD SB, nVidia MCP dumps byte-identical to the synthetic flash | **no** - no real flash read |
+| S3 resume, a full Windows installation, 65 nm silicon, NetBurst | local rigs cover S3 and the Merom model; **no full Windows install** | **no** |
+
+> **Nothing here has run on hardware: no CMOS write, no `rdmsr` confirmation and
+> no real flash read has been performed.**
+
+CI (`docs/CI.md`) runs three required gates on every push: repository invariants,
+the five-profile build, and an emulated OVMF/Bochs boot of the driver on both CPU
 models (`boot`/`bootmenu-*` on Penryn, `boot-merom` on Merom).  Those are
-*emulated* results of the same kind as the table below, not board validation.
-At the time of writing all three gates are green in real runs on the merge
-tip (the run IDs are in [`docs/CI.md`](docs/CI.md)).
+*emulated* results of the same kind as the table above, not board validation.
+The current run IDs, and which of the three is red at any moment, are in
+[`docs/CI.md`](docs/CI.md); a release is published only when all three are green
+for the same commit.
 
 A fourth, **manual/nightly** arm (`winpe.yml`, `docs/CI.md`) is not on the
 push path: it installs the Windows ADK on a `windows-2025` runner, builds a
@@ -701,15 +869,17 @@ which the band rejects, so the rig keeps the conservative constant by design.
 
 The CI rig also builds a real Linux 6.10.14 guest from the pinned kernel.org
 tarball plus `hw/ci/guest/x86_64_ci.config`, with a libc-free initramfs built
-from `hw/ci/guest/init.c`.  The 2-CPU arm is **green and gating since
-2026-12-08** (run `48081617616`, commit `fd871d9`): the loader hands the kernel
-a complete `boot_params`, the kernel boots under VMX, accepts the initramfs,
-brings both vCPUs up, runs `/init`, and the guest prints `GUEST: DONE`.  The
-captures are
+from `hw/ci/guest/init.c`.  The **first green** 2-CPU run was
+**48081617616** (commit `fd871d9`, 2026-12-08): the real kernel booted under
+VMX to `/init`, brought both vCPUs up and the guest printed `GUEST: DONE`.
+Since the framebuffer-capture assertion was added the CI arm is **red and
+EXPERIMENTAL** again (run **48290850820**, job `148278155824`, step 11: the
+capture is a flat frame on the boot-menu chain), so it is **not** part of the
+required gate.  The 2026-12-08 captures are
 [`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com1.txt)
 and
 [`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com2.txt).
-The x2APIC and S3 arms are still `continue-on-error`/EXPERIMENTAL.
+The x2APIC and S3 arms are also `continue-on-error`/EXPERIMENTAL.
 
 Three harness defects had to be found and fixed on the way, all of them in the
 loader or the rig - none in the hypervisor and none in the kernel: `IsElf64()`
@@ -732,12 +902,15 @@ functions that run before a console exists.
 VGA (`run-rig.sh --pci-vga`), which is what makes OVMF produce a Graphics
 Output protocol at all; the loader publishes `screen_info` from that mode and
 the kernel reports `fb0: VESA VGA frame buffer device` and `Console: switching
-to colour frame buffer device`.  No screenshot is published: the host-side
-capture hook (`BX_VGA_RGB`, Bochs patch `0003`) reads the linear framebuffer
-through `DEV_MEM_READ_PHYSICAL()` and this Bochs build answers `0xFF` for the
-whole frame - measured at both the PCI BAR and Bochs' legacy VBE base - so the
-arm publishes no PNG rather than a white one.  See `docs/CI.md`, "The Linux
-guest booted".
+to colour frame buffer device`.  A screenshot still is not published for the
+boot-menu chain: that firmware offers only **VGA text**, so the adapter reports
+no linear framebuffer and the capture hook fails by name (`FLAT-FRAME`) instead
+of writing a blank PNG.  Patch 0008 fixed the capture itself - it now reads the
+adapter's **live** LFB window through `mem_read()` rather than a physical
+address the guest may have moved - and the 1024x768 menu capture is
+byte-identical to the pixels the guest drew.  The remaining gap is the
+firmware's mode, not the hook; `docs/CI.md`, "The Linux guest booted", records
+the measured `screen_info` line for each chain.
 
 The CI rig does not test S3, a real OS or any hardware, and it does not change
 any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green
@@ -752,7 +925,11 @@ check as a hardware result.
 | Clover/SeaBIOS 1-vCPU S3 rig (`fin_s3c1`, `v57d_s3c1c`) | `S3 ARMED`; `S3INIT: WAKE-OK (0x3)`; KAT `171/0` |
 | Clover/SeaBIOS 2-vCPU S3 rig, test-arm build (`fin_s3c2`, `v57d_s3c2c`) | `S3INIT: WAKE-OK`; `CPU1 is up`; KAT `171/0` |
 | OVMF 2-vCPU x2APIC-profile rig, Linux (`fin_x2`, `v57d_x2b`) | reaches `/init`; the x2APIC-only platform profile (`PcdSse42HvForceX2ApicPlatform=TRUE`) is active, with the MSR-path APIC and the type-9 MADT rewrite |
-| OVMF 2-vCPU **CI** rig, Linux 6.10 guest (CI run `48081617616`, commit `fd871d9`) | the real kernel boots under VMX from the loader's `boot_params` + initramfs, brings 2 CPUs up, runs `/init` and the guest prints `GUEST: DONE`; COM2 reports KAT `174/0`, the deferred VMLAUNCH inside `ExitBootServices` and no triple fault/VM-entry failure.  The `linux-2cpu` arm is gating |
+| OVMF 2-vCPU **CI** rig, Linux 6.10 guest (CI run `48081617616`, commit `fd871d9`) | the real kernel boots under VMX from the loader's `boot_params` + initramfs, brings 2 CPUs up, runs `/init` and the guest prints `GUEST: DONE`; COM2 reports KAT `174/0`, the deferred VMLAUNCH inside `ExitBootServices` and no triple fault/VM-entry failure.  The arm is **EXPERIMENTAL** again since the framebuffer-capture assertion was added (run 48290850820) |
+| **VT-enable flow**, Bochs (CI run `48290850820`, job `148278215299`, commit `240d005`) | offer with the derived bit, one-bit + checksum write, read-back, cold reset, `reverted` report; second process seeded with the persisted NVRAM reports `took effect`; checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back all refuse or restore with zero writes.  Eight arms, all steps green |
+| **BIOS analyser corpus**, local acceptance (`240d005`) | 1287 Intel-legacy images / 1288 cores: 1228 images (95.4%) answer, 59 refuse (13 true negatives, 2 defective ORIG images, 44 named gaps); K8/K10 batch 33/34 AMD ROMs answer.  No ROM committed; every hash unchanged (`docs/VTX_ROM_CORPUS_VALIDATION.md` §13, `docs/AMD_SVM_K8K10_BATCH_2026.md` §0.1) |
+| **SPI reader**, Bochs `boot-spi` (`patch 0009`/`0010`) | the unmodified `VtxReadRom()` reaches rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP); each 1 MiB dump is byte-identical to the synthetic flash (`sha256 41fc069c...fdddf`); a deliberate program opcode is refused (`docs/SPI_ROM_BACKENDS.md` §5) |
+| **AMD-V (SVM) bring-up**, Bochs K8/K10 models | minimal `VMRUN`, M2 POPCNT+CRC32 on 1 and 2 CPUs, M3a guest page-table resolution, `EVENTINJ`, decoder 100/100, M3b CR intercepts and `CR0.PG` illusion; the backend is **not shipping** (`SSE42HV_SVM_BACKEND=0`) and no OS booted |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
 | Bochs/SeaBIOS GPT+ESP rig (`gpt-ata`, `gpt-usb`, `gpt-install`) | a GPT disk with a FAT32 ESP boots the whole chain through stage 1 (446 B of the protective MBR) with **no USB stick**, as an ATA disk and as an OHCI USB disk; the installer writes the committed stage-1 bytes and the ESP VBR, its read-back verifies, repair is a no-op (`stage1=0 vbr=0 files=0`), uninstall restores the code area, and a FAT16 ESP is refused (`hw/install/README.md`) |
 | DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |
@@ -760,12 +937,15 @@ check as a hardware result.
 | Forced panic (`PcdSse42HvPanicTest=1`) | the panic screen paints and the machine freezes with no reset |
 | Deferred-gate failtest (`PcdSse42HvTestForceRefuse=TRUE`, OVMF 2-vCPU) | the deferred final gate runs the fail-stop: `FAIL-CLOSED (deferred launch gate refused (final machine description))`, AP1 `leaving VMX operation (VMXOFF)`, `every launched AP left VMX`, BSP `POST 0xE3`; the launcher never gets control back (audit N-3) |
 
-The `171/0` figure is the last recorded full-battery `[KAT] === Summary: 171
-passed, 0 failed ===` from the `fin`/`v57` runs.  The current tree adds two
-tests (the derived CPUID.0BH topology for 1/2/4 vCPUs and the TSC-calibration
-KAT with its rejection cases), so the CI rig now measures **173**; the harness
-prints its own total and the pass count includes table-driven vectors, so it is
-never treated as a compile-time constant (`EmulatorKAT.c`).
+The `171/0` rows are the last recorded full-battery figures from the
+`fin`/`v57` runs; they are kept as history.  The current tree measures
+**174 passed, 0 failed**, and the CI rig asserts the measured total against the
+source floor of **170** rather than a pinned figure; the count includes
+table-driven vectors, so it is never treated as a compile-time constant
+(`EmulatorKAT.c`, `docs/CI.md` "The KAT total").  The same battery runs on the
+Merom model; the SVM build runs it before the AMD gate and adds its own
+CR-policy (35/35), decoder (100/100) and M2/M3b checks, but the full VT-x
+parity list in `docs/SVM_DESIGN.md` §13.7 is still open.
 
 ### Not verified
 
@@ -826,9 +1006,34 @@ never treated as a compile-time constant (`EmulatorKAT.c`).
   §5).  That attribution is an A/B on the emulator, not a hardware measurement.
 * **Real-hardware validation of anything.**  The project's rule is that an
   unverified claim is named as unverified; this section is that rule applied.
+* **The VT-enable flow on a board.**  No CMOS write and no `rdmsr` confirmation
+  has been made.  The flow's evidence is Bochs with the FEATURE_CONTROL, ICH7 SPI
+  and NVRAM models; the board's firmware may accept the bit, revert it, or clear
+  it, and the offer says so.  The first board run is the experiment.
+* **The BIOS analyser against a live setup menu.**  The derived bit is read from
+  the image's own token, item record and checksum loops.  For the 1228 answering
+  Intel images (and 33/34 AMD ROMs) that is **[proved from the image]**, not a
+  menu trace, a CMOS dump, `rdmsr(0x3A)` or `rdmsr(0xC0010114)` on the board.
+  The 44 named gaps are refusals, not guesses, and closing them is parser work,
+  not a tolerance.
+* **Real flash.**  The ICH7, AMD SB and nVidia MCP readers have only run against
+  Bochs models.  Real ROM Armor/IMC state, GPIO routing, part size and read
+  timing are unproven; the reader refuses rather than guessing when it can.
+* **AMD-V.**  The SVM backend has not run on a K8/K10 board and no OS has booted
+  on it.  `SSE42HV_SVM_BACKEND=0` is the shipped state: the driver detects the
+  hardware and refuses rather than installing a backend it does not have.
 
 ### Known limitations
 
+* **The VT-enable flow is best-effort, not a promise.**  It writes one derived
+  CMOS bit plus the checksum bytes that cover it, then cold-resets.  A firmware
+  that rejects the change loads its defaults and reverts it; the next boot says
+  so, and `ALREADY_ATTEMPTED` suppresses a second offer so the menu cannot loop.
+  It never writes when the image's checksums do not verify, when the battery bit
+  is clear, or when `[Y]` is not pressed.
+* **AMD-V is not shipping.**  `SSE42HV_SVM_BACKEND=0`; the driver detects usable
+  AMD-V and refuses.  The merged scaffold and its Bochs bring-up tests are not a
+  supported backend, and the AMD CI arm is not part of the release gate.
 * **No EPT isolation.**  Guest-physical memory is host-physical memory, and a
   guest kernel can read or write the hypervisor.  This is a compatibility shim
   for a trusted single-tenant guest, not a security boundary

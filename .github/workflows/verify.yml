@@ -44,13 +44,14 @@ jobs:
       # ---------------------------------------------------------------------
       # The Bochs series is platform-neutral: patch 0001 selects the Win32
       # named pipe or the POSIX Unix-domain socket at compile time, and the
-      # other eleven patches are guest I/O ports, firmware state, a CPU-model
+      # other thirteen patches are guest I/O ports, firmware state, a CPU-model
       # table, a debugger command, plain C++, the ICH7 SPI controller model,
-      # the AMD SB/nVidia MCP SPI models, the SVM host-state/intercept fix
-      # and the FEATURE_CONTROL POST model.
-      # Applying the same twelve patch files on Linux therefore proves the POSIX
+      # the AMD SB/nVidia MCP SPI models, the SVM host-state/intercept fix,
+      # the FEATURE_CONTROL POST model, the CMOS/NVRAM persistence model and
+      # the usbswap idle-queue fix.
+      # Applying the same fourteen patch files on Linux therefore proves the POSIX
       # branch of the series as well as the Win32 one.
-      - name: Bochs patches (13 of 13) apply to the pinned baseline 8012eb41a
+      - name: Bochs patches (14 of 14) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
@@ -67,7 +68,7 @@ jobs:
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
 
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 13 || { echo "expected 13 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 14 || { echo "expected 14 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             # git -C changes the directory, so the patch path must be absolute.
@@ -98,7 +99,7 @@ jobs:
           added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
           test "$changed" -eq 32 || { echo "patched tree changes $changed files, expected 32"; git -C "$work/bochs" diff --name-only; exit 1; }
           test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
-          echo "Bochs patch series: 13/13 applied, 32 source files changed, 3 added (35 files, README section 2)"
+          echo "Bochs patch series: 14/14 applied, 32 source files changed, 3 added (35 files, README section 2)"
 
       - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
         run: |

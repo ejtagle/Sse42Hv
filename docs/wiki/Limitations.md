@@ -162,17 +162,31 @@ final answer, not an open TODO.
 
 ## 8. What is unproven even in emulation
 
-* **The 65 nm Core 2 SSE4.1 `#UD` path end to end** - every rig models a Penryn,
-  where SSE4.1 is native in the model, so the emulator is exercised by the KAT,
-  not by a real trap.
+* **The 65 nm Core 2 SSE4.1 `#UD` path on silicon** - the Merom model now runs
+  the trap -> emulate -> resume path end to end in Bochs, so the emulator is no
+  longer exercised only by its KAT; but the model is a reconstruction and no
+  65 nm part has run the driver.
 * **NetBurst** - any execution at all.
 * **A full Windows 11 installation** - the furthest point is the 25H2 WinPE
   console on the OVMF rig.
 * **The native UEFI boot of an installed ESP** - a design consequence of the
   files the installer writes, not a measured arm; no UEFI firmware has been
   pointed at an installed disk.
-* **The CI Linux and WinPE boot arms** - EXPERIMENTAL and currently red; a green
-  required gate is green on the launcher arm while they are red.
+* **The CI Linux and WinPE boot arms** - EXPERIMENTAL; the 2-CPU Linux arm first
+  reached `/init` in run 48081617616 and is red again on the framebuffer-capture
+  assertion (run 48290850820).  A green required gate is green on the launcher
+  arm while they are red.
+* **The VT-enable flow on a board** - no CMOS write and no `rdmsr(0x3A)` or
+  `rdmsr(0xC0010114)` confirmation has been made.  The flow is best-effort by
+  design: a firmware that rejects the bit reverts it, and the next boot says so.
+* **The BIOS analyser against a live menu** - the derived bit is proved from the
+  image, not from a board.  For 1228 Intel images and 33/34 AMD ROMs that is a
+  statement about the firmware's own bytes; the on-hardware mechanism (live CMOS
+  dump, menu trace, MSR read) is unproven for all of them.
+* **Real flash** - the ICH7/AMD SB/nVidia MCP readers have only run against Bochs
+  models; real ROM Armor, GPIO routing, part size and timing are unproven.
+* **The AMD-V backend** - not shipping (`SSE42HV_SVM_BACKEND=0`); no OS boot and
+  no K8/K10 board.  The merged scaffold runs its bring-up tests in Bochs only.
 
 ---
 

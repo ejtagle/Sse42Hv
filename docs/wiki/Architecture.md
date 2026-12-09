@@ -4,9 +4,9 @@ This page describes how the hypervisor works, for a reader who knows x86.  It is
 a summary of the design as implemented; the authoritative description, with the
 reasoning for each decision, is
 [`README.md` §3](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#3-what-it-does)
-and §4 ("How it works").  Nothing here is a hardware result: every behaviour
-described below has been exercised under Bochs 3.1 with
-`cpu: model=core2_penryn_t9600`, not on the target board.
+and §4 ("How it works").  Nothing here is a hardware result: every behaviour described below has been
+exercised under Bochs 3.1 with `cpu: model=core2_penryn_t9600` (and, where
+stated, the Merom or K8/K10 models), not on the target board.
 
 ## 1. The machine: VMX root and non-root, first generation
 
@@ -305,7 +305,43 @@ The KAT total is measured, not hard-coded: the harness prints its own count and
 the current number and the static floor derived from the `KAT_PASS` call sites.
 This wiki deliberately does not repeat it.
 
-## 11. The panic screen
+## 11. The AMD-V (SVM) twin: VMCB, HSAVE, and what is reused
+
+The second backend is a **twin of the container, not of the product**.  The
+instruction emulator, the KAT battery, the guest page-table walker, the
+CPUID/MSR overlays, the APIC/MADT/S3 policy, the panic screen and the whole
+boot/install toolchain are CPU-agnostic; they do not read a VMCS field except
+through a small state adapter.  The measured split in
+[`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md)
+§3 is **~66,000 of 85,099 root lines (77.6%) reusable**, of which the
+~29,500-line emulator+KAT block is semantically 100% reusable.
+
+| VT-x (shipping) | SVM (in progress) | Consequence |
+|---|---|---|
+| VMCS via `vmread`/`vmwrite` | **VMCB**, one 4 KiB page: control area `0x000-0x3FF`, save area `0x400-0x7FF`, laid out as `STATIC_ASSERT`ed C structs in `hw/svm/Svm.h` | the 709 `VmxRead`/`VmxWrite` sites become typed loads/stores, not instructions |
+| `CR4.VMXE` + `VMXON`/`VMXOFF` | `EFER.SVME` (MSR `0xC0000080` bit 12) + `VM_CR.SVMDIS` (MSR `0xC0010114` bit 4) | enable is one MSR pair; firmware can veto with `SVMDIS`, and the gate names that refusal |
+| `VMLAUNCH`/`VMRESUME` | **`VMRUN`** (VMCB physical address in RAX) | no launch-vs-resume state; a bad VMCB becomes `VMEXIT_INVALID` |
+| VMCS host fields + exit MSR lists | **HSAVE page** named by `VM_HSAVE_PA` (`0xC0010117`), written by `VMRUN` and reloaded by `#VMEXIT` | `VmxHostPrepare`/relocation survives; the host block is hardware-written |
+| exit reason (VMCS read-only) | **`EXITCODE`** at VMCB `0x070`: CPUID `0x72`, HLT `0x78`, `#UD` `0x46`, I/O `0x7B`, NPF `0x400` | the dispatcher is rewritten, not translated |
+| MSR/I/O bitmaps | **MSRPM** (8 KiB, two bits per MSR) and **IOPM** (8 KiB) | the policy survives; the encoders do not |
+| EPT | **NPT** (K10 only; absent on K8 rev F) | K8 keeps the shadow-paging architecture unchanged; NPT is not a dependency |
+| VPID | **ASID** (0 is the host) | allocate a nonzero ASID per vCPU; no VPID capability MSR |
+| VM-exit instruction length (`VMCS_RO_EXIT_INSTR_LENGTH`) | **no NRIP and no decode assists on K8/K10** | a new instruction-length decoder in the dispatch path - the largest new C surface |
+
+Two architectural differences help: SVM runs real mode and `CR0.PG=0` natively,
+so the SIPI interpreter and the VM86 thunk are not architecturally required for
+this backend (they stay until the SVM equivalents are proven), and `EFER.SVME`
+switches automatically on entry/exit, so the VT-x MSR load-list machinery
+disappears.
+
+**Status.**  Phases 1-4 are merged (`feat/svm-amd-v`, minimal `VMRUN`, M2
+POPCNT/CRC32 on 1 and 2 CPUs, M3a paging, `EVENTINJ`, the 100/100 length decoder,
+M3b CR intercepts and the `CR0.PG` illusion) and run on Bochs's K8/K10 models.
+It is **not shipping**: `SSE42HV_SVM_BACKEND=0`, so the release driver detects
+usable AMD-V and refuses; no OS has booted on the backend and no AMD board has
+run it.  The full parity list is §13.7 of the design document.
+
+## 12. The panic screen
 
 Every fatal route paints an 80x25 text screen into the VGA text buffer at
 `0xB8000` with the failing path, POST code, CPU, VMCS/shadow RIP,

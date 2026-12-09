@@ -17,7 +17,7 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 
 | Workflow | Trigger | The risk it covers | What it does **not** prove |
 |---|---|---|---|
-| `verify.yml` | every push + PR | the repository is internally consistent: the Bochs 5-patch and DUET 7-patch series still apply to their pinned upstream commits, `MANIFEST.sha256` parses with no duplicates, every KAT definition has a call site, every hand-written `.S` declares its x86-64 ABI, the loader does not offset a physical ELF entry again, SPDX headers and licence files are present, the pushed range has no whitespace defects | nothing is compiled or executed |
+| `verify.yml` | every push + PR | the repository is internally consistent: the Bochs 14-patch and DUET 7-patch series still apply to their pinned upstream commits, `MANIFEST.sha256` parses with no duplicates, every KAT definition has a call site, every hand-written `.S` declares its x86-64 ABI, the loader does not offset a physical ELF entry again, SPDX headers and licence files are present, the pushed range has no whitespace defects | nothing is compiled or executed |
 | `verify.yml` `tools` | every push + PR | the GfxPack round trip (six faces, blob-exact and pixel-exact), the freestanding decoder, the logo aspect and the proportional layout | the colour/alpha containers, the antialiased container and the FreeType importers, which are not exercised |
 | `build.yml` | pushes to `master` + PRs | the driver compiles **warning-free** as five profiles (`prod`, `lin`, `diag`, `x2`, `s3test`), the identity banner is present in every `.efi`, the ISA guard passes, and the DUET firmware volume rebuilds to the committed blob | the images are never booted; no PCD combination is exercised |
 | `rig.yml` | pushes to `master` + PRs | Bochs and OVMF build from pinned sources, the driver loads as a DXE driver, the KAT reports **0 failed**, the verbose guest self-test passes **in VMX non-root**, the deferred `VMLAUNCH` fires inside `ExitBootServices`, and a post-launch guest CPUID returns this hypervisor's own `Sse42HvDxe` signature, with no triple fault, VM-entry failure or reset; the GPT/ESP chain boots over ATA and OHCI USB, installs, reboots, uninstalls and refuses a FAT16 ESP, and the release image boots on the target board's PCI-VGA topology | real silicon, S3, a real OS, the DUET/CSM image, or a 2-vCPU launch |
@@ -25,7 +25,11 @@ SSE4.2/POPCNT/XSAVE, which is the point of the driver.
 | `release.yml` | `workflow_run` of the three gates | the distribution gate: `gate -> image -> probe -> publish`, where `publish` needs a **passing probe**, and the probe boots the image over OHCI USB and ATA with the USB arm's ATA channels disabled | anything about a stick made from the image on a real machine |
 | `rig.yml` `bootmenu-gpt` | per push, **required** | the GPT/ESP install path: the disk boots the chain with no stick (ATA and USB), the installer writes the committed bytes and reads them back, repair is a no-op, uninstall restores the code area, FAT16 is refused | a real Windows-created ESP, a 4K-native disk, BitLocker, or the board |
 | `rig.yml` `bootmenu-pcivga` | per push, **required** since 2026-12-08 | the target board's **PCI-VGA** topology, where the DUET thunk used to triple-fault at BDS | the board's own IGD VGA BIOS, or a reset-loop observation on silicon |
-| `rig.yml` Linux arms | per push, **EXPERIMENTAL** | the 2-CPU, x2APIC and 2-vCPU S3 Linux boot arms | they are **not green** and are not part of the required gate |
+| `rig.yml` `boot-spi` | per push, **required** | the unmodified `VtxReadRom()` reads a synthetic 1 MiB flash through ICH7, AMD SB and nVidia MCP; each dump is byte-identical and a program opcode is refused | real SPI silicon, ROM Armor, GPIO routing or part size |
+| `rig.yml` `bootmenu-vtx` | per push, **required** | the `[V]` flow in Bochs: offer, one-bit + checksum write, read-back, cold reset, both report branches and every refusal/restore arm | **no CMOS write and no `rdmsr` on a board** |
+| `verify.yml` `bios-vtx-analyser` | every push + PR | the analyser fixture matrix (885 checks), every refusal, the C-vs-Python LH5 differential (123 parts) and the read-ladder mock | the real ROMs (not committed) and silicon |
+| `verify.yml` `vtx-enable-flow` | every push + PR | the pure decision/plan/text host test over a synthetic AMI image and a CMOS array | the adapter path on a real firmware |
+| `rig.yml` Linux arms | per push, **EXPERIMENTAL** | the 2-CPU, x2APIC and 2-vCPU S3 Linux boot arms | they are **not green** and are not part of the required gate; the 2-CPU arm first reached `/init` in run 48081617616 and is red again on the framebuffer-capture assertion (run 48290850820) |
 
 Job and step names deliberately say "emulated" and "compiled, not booted", so a
 green check cannot be mistaken for a board result.
@@ -164,6 +168,59 @@ way - that has never been observed.  See [Limitations](Limitations).
 If a CI result ever appears to contradict
 [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status),
 the README is right and the CI claim is wrong.
+
+## 8. The BIOS analyser corpus
+
+The corpus is a **local acceptance run**, not a CI job, because the ROM images
+are vendor firmware and are not redistributable.  The analyser itself is
+compiled and tested on every push on committed synthetic fixtures; the corpus
+measures what it does on the real images.
+
+| Measurement | Result | Source |
+|---|---|---|
+| Intel-legacy coverage | **1228 of 1287 images (95.4%)** answer; 1229 of 1288 cores; 10 vendors | [`docs/VTX_ROM_CORPUS_VALIDATION.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_VALIDATION.md) §13 |
+| Refusals | **59**: 13 evidenced true negatives, 2 defective ORIG images, 44 named gaps (28 are one conservative AMI width gate) | same §13.3 |
+| Checksum status | AMI 740/740 covered; Award 399 covered, 90 checksum-free | same §13.2 |
+| Hidden item | 11 MSI images reclassified `Presence=hidden` (verdict unchanged) | same §14.4 |
+| AMD K8/K10 | **33 of 34 ROMs answer**; 1 true absence; 17 Gigabyte images refuse `REFUSED_AMD_GATE_SHAPE` (no bit claimed) | [`docs/AMD_SVM_K8K10_BATCH_2026.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_K8K10_BATCH_2026.md) §0.1/§9.5 |
+| AMD ASUS set | 4 answer, Crosshair 1103 refuses `AMD_NO_SVM_CPUID`, 3 HP WPH refuse `UNKNOWN_CORE` | [`docs/AMD_SVM_ROM_ANALYSIS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_ROM_ANALYSIS.md) §4 |
+| No write | every image hashed before and after; all unchanged and re-hashed after the run (0 mismatches) | corpus report §13.1 |
+
+What this does **not** show: that the derived bit matches a live setup menu.  The
+evidence is the image's own token/record and checksum loops.  A refusal is a
+successful named outcome, not a missing answer; the target is 0 wrong answers,
+not 100% coverage.
+
+## 9. The SPI arms
+
+`rig.yml` `boot-spi` runs the raw controller arm and the **unmodified reader**
+arm.  Rung 1 (ICH7), rung 2 (AMD SB) and rung 3 (nVidia MCP) each read a
+synthetic 1 MiB flash, and the dump must equal the backing file byte for byte
+(`sha256 41fc069c235ce57e0a0db6b6d20a81d828adb5e25baecaf65060015541defddf`).
+The raw arm also proves the ICH7 controller returns the loaded SeaBIOS ROM
+exactly, relocates its RCBA window, and refuses a program opcode and an
+out-of-range cycle.  A model is not a board: real ROM Armor, GPIO routing, part
+size and timing remain unproven
+([`docs/SPI_ROM_BACKENDS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SPI_ROM_BACKENDS.md) §5-§6).
+
+## 10. The VT-enable arm
+
+`rig.yml` `bootmenu-vtx` (test-only autotest builds; never in the shipped image)
+and `verify.yml` `vtx-enable-flow` cover the flow at two levels:
+
+* the CI job **`enable-virtualization flow - offer, write, cold reset, next-boot
+  report`** at run **48290850820** (job `148278215299`, commit `240d005`) passed
+  all eight arms: offer, write, read-back, cold reset and the `reverted` report;
+  a second process seeded with the persisted NVRAM reporting `took effect`;
+  checksum mismatch, `ALREADY_ATTEMPTED`, decline, TOCTOU and failed-read-back
+  restore, each leaving the CMOS bytes `0x10..0xFF` identical;
+* the host test asserts the decision order, the derived target, the plan (data
+  byte first, then the covering checksum), the text and the injected write path
+  over a synthetic AMI image.
+
+Both are emulation.  The first board write is the missing observation, and the
+flow's offer says it is best-effort
+([`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) §4/§6).
 
 ---
 

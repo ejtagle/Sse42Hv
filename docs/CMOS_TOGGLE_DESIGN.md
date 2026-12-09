@@ -1,8 +1,12 @@
 # CMOS toggle design — flipping one NVRAM bit and proving the checksum first
 
-**Status:** analysis complete for the ASUS/AMI core, design complete, no hardware write
-performed. The Award/Phoenix core still cannot be offered (the setup byte is not
-located), see §3.2 and §6.
+**Status (2026-12-09):** the design is implemented in
+`hw/release/bootmenu/Sse42HvVtxEnable.c` and the boot menu's `[V]` flow, and
+exercised end to end in Bochs (`docs/VTX_ENABLE_FLOW.md` §4); **no hardware
+write has been performed**.  The Award/Phoenix item is now derivable from the
+ROM alone (`docs/VTX_ROM_ANALYSER.md` §5), and the AMD `VM_CR` target has its own
+analysis (`docs/AMD_SVM_ROM_ANALYSIS.md`); §3.2 and §6 below keep the historical
+blocker text where it is still relevant.
 **Scope:** `IA32_FEATURE_CONTROL` / "Intel(R) Virtualization Tech" on the boards already
 analysed in [`ASUS_AMI_MSR3A_VTX_TRACE.md`](ASUS_AMI_MSR3A_VTX_TRACE.md) and
 [`AWARD_PHOENIX_VTX_TRACE.md`](AWARD_PHOENIX_VTX_TRACE.md).
@@ -517,7 +521,7 @@ of P0.
 | core / BIOS | target | checksum proven | offer? |
 |---|---|---|---|
 | AMI 0304, 0305, 0403, 0503, 0602, 0604, 0802, 0803, 0902, 1001, 1101 | `0x2A` bit 7 | yes: `0x2E/0x2F = sum(0x10–0x2D)`, `0x3E/0x3F = sum(0x37–0xF3 with exclusions)`, both big-endian | **yes**, gated by P0; dry-run + confirmation; dump first; cold reset; confirm `rdmsr(0x3A)` |
-| Award/Phoenix 6.00PG (713D1P53 / 713D1S50) | unknown | `0x2E/0x2F` algorithm proved, but the item's byte is unknown and the checksum's boot reachability is inferred | **no** |
+| Award/Phoenix 6.00PG (713D1P53 / 713D1S50) | standard `0x44`, bit 4 (mask `0x0010`), derived from the `_ITEM.BIN` record; `0x44` is outside `0x10–0x2D`, so a flip is checksum-free | `0x2E/0x2F` algorithm proved, and the analyser reports the item byte plus whether a loop covers it | **yes**, when the analyser answers; otherwise `REFUSED` |
 
 The AMI offer is per-machine, not per-ROM: even on a listed version, P0 must pass on that
 machine before the write. If it does not, the answer is `REFUSED_CHECKSUM`, not a guess.
@@ -526,11 +530,15 @@ machine before the write. If it does not, the answer is `REFUSED_CHECKSUM`, not 
 
 ## 6. Open items
 
-1. **Award item location.** Still the blocker. The checksum is no longer missing; the
-   setup item's CMOS byte/bit is. Until it is found, the Award core is refuse.
-2. **Award checksum reachability.** The `E000:EF40` routine has no direct branch target;
-   the entry is via the decompression module's stack-based state machine. A single trace
-   (or an emulator run) would settle whether it runs on every boot.
+1. **Award item location - resolved.** The `_ITEM.BIN` route (Dell) and the
+   embedded F-segment page table (Gigabyte) derive the byte/bit from the ROM
+   alone; see `docs/VTX_ROM_ANALYSER.md` §5.  The 6 `AWARD_AMBIGUOUS_ITEM`
+   images still refuse because two titles exist and the current identity rule
+   does not consult the record table - a named gap, not the old blocker.
+2. **Award checksum reachability - still inferred.** The `E000:EF40` routine has
+   no direct branch target; the entry is via the decompression module's
+   stack-based state machine.  A single trace (or an emulator run) would settle
+   whether it runs on every boot.
 3. **AMI hardware confirmation of the toggle.** The analysis proves what the ROM reads
    and what the checksum is; one real `rdmsr(0x3A)` before/after a verified flip is the
    remaining ground truth. P0 is designed to make that test safe.
@@ -556,8 +564,10 @@ machine before the write. If it does not, the answer is `REFUSED_CHECKSUM`, not 
   ROM image (and from a live F-segment for the Award core), and
   `hw/bios/vtx_rom_read.c` is the read-only flash reader of
   `docs/ROM_SELF_ANALYSIS.md` §2.  Both are host-tested;
-  `docs/VTX_ROM_ANALYSER.md` reports the verdicts and the CI coverage.  The
-  P0 gate, the write and the reset remain unimplemented (milestone 2).
+  `docs/VTX_ROM_ANALYSER.md` reports the verdicts and the CI coverage.  The P0
+  gate, the write, the read-back and the cold reset are now implemented in the
+  `[V]` flow and proven in Bochs (`docs/VTX_ENABLE_FLOW.md` §3-§4); they have
+  not run on a board.
 * Award: the checksum bytes are at `0x1EEF40` in both `713D1P53.rom`
   (`C92151B7…52DE77`) and `713D1S50.rom` (`093426DC…F655C05`), byte-identical; the
   disassembly above is the complete loop.
@@ -654,7 +664,7 @@ the one thing that matters.  The boot menu's own vocabulary is
 (`hw/release/bootmenu/Sse42HvBootText.h`), and its static VT-x advice line no
 longer names a bit at all: it used to print "CMOS bit 7 of 0xAA" on every board,
 a derived claim for one board printed everywhere.  The bit, and its provenance,
-now come from the driver (milestone 2) through the refusal record.
+now come from the analyser through the `[V]` flow and the refusal record.
 
 ### 8.3 What an inference may and may not do here
 

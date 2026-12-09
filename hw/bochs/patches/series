@@ -16,3 +16,4 @@
 0011-svm-harness-fidelity.patch
 0012-feature-control-post-model.patch
 0013-cmos-nvram-persistence.patch
+0014-usbswap-idle-queue.patch

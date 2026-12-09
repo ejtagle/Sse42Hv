@@ -1,9 +1,11 @@
 # The VT-x ROM analyser — milestone 1 implemented
 
-**Status:** milestone 1 of the VT-x auto-enable is **implemented and host-tested**:
-the ROM analyser (`hw/bios/vtx_rom_analyse.c`) and the read-only flash reader
-(`hw/bios/vtx_rom_read.c`). No CMOS write, no flash write, no reset exists in
-this milestone; the write path is milestone 2 (§9).
+**Status:** milestone 1 (the analyser and the read-only reader) is
+**implemented and host-tested**; milestone 2 (the gated CMOS write, read-back
+and cold reset) is implemented in the boot menu's `[V]` flow and
+**emulation-proven** (`docs/VTX_ENABLE_FLOW.md`), but **no board has been
+written**.  The analyser itself never writes: its contract is §9, and the
+write path is the caller's.
 
 **What it replaces:** the database. The analyser derives the setup bit from the
 ROM it is given and refuses when it cannot. `hw/bios/known-boards.json` is used

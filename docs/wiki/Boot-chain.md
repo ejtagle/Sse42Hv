@@ -152,6 +152,47 @@ run two bootloader stacks and neither reached an OS
 ([`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status),
 "Not verified").
 
+### 4.1 The single INT 13h path
+
+DUET has exactly **one** BIOS disk path: patch 0003's CSM-style
+`BiosBlockIoDxe` exposes the disk the BIOS booted through `INT 13h`, and the
+standard `DiskIo -> Partition -> FAT` stack mounts it.  There is no second
+UHCI/EHCI stack and no per-controller path in the firmware the board boots; the
+menu, the installer and the selected loader all read through that one path.
+That is deliberate on this board: the AMI legacy-USB support owns the controller
+before DXE starts, so a native DUET USB stack would not see the stick anyway.
+The practical consequence for the harness is that a USB backing-file swap is
+seen by **the same** block device and FAT mount, which is exactly what the deep
+rescan (`R`/`Esc`) re-enumerates and remounts.
+
+The one INT 13h path is also why the USB-boot arm must work with both ATA
+channels disabled: a passing run cannot be the ATA path in disguise.
+
+### 4.2 The SPI reader rungs, used only by `[V]`
+
+The enable-virtualization flow is the only caller of the flash reader.  It tries
+four rungs, in order, and **refuses rather than guesses**:
+
+| Rung | Interface | What it does |
+|---|---|---|
+| 0 | the `4 GiB - flash size` memory alias | probes 1/2/4/8 MiB, requires the `AMIBIOSC` marker (AMI) or the Award reset vector at the top; **no register write** |
+| 1 | Intel ICH7 legacy SPI at `RCBA + 0x3020` | `SPIS`/`SPIC`/`SPIA`/`SPID`, READ from the `OPMENU` slot holding `0x03`, 64-byte cycles |
+| 2 | AMD SB600/SB700 at PCI `0:14.3`, BAR config `0xA0` | 8-byte FIFO, opcode `0x03`, three address bytes |
+| 3 | nVidia MCP SMBus/GPIO at class `0x0c05`, BAR config `0x74` | five GPIO bits at `BAR+0x530`, mode-0 bit-bang, one CS# per block |
+
+Rung 0 is preferred; if no alias candidate validates, the PCI IDs select
+**exactly one** of rungs 1-3.  An unknown chipset is
+`REFUSED_NO_KNOWN_SPI_CHIPSET` with both candidate IDs and **no MMIO write**.
+The only writes in the SPI rungs are the cycle registers; the reader never
+touches `BIOS_CNTL`, `BBAR`, `PBR*`, `OPMENU`, the AMD protection bits or a
+program/erase opcode.
+
+All three controllers are modelled in Bochs (patches 0009 and 0010) and the
+**unmodified** `VtxReadRom()` reads a synthetic 1 MiB flash byte-identically
+through each.  That is a model, not a board: real ROM Armor, GPIO routing, part
+size and read timing are unproven, and the first real flash read is the board
+experiment ([`docs/SPI_ROM_BACKENDS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SPI_ROM_BACKENDS.md) §5-§6).
+
 ## 5. The boot manager: driver first, fail closed
 
 The boot manager is an application, not a driver.  It does not touch VMX, MSRs,

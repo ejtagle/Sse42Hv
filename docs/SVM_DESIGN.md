@@ -409,7 +409,7 @@ M1 VMCB no longer sets the bit - see §11.
 ### 7.1 What the pinned Bochs actually implements
 
 The harness is a locally patched **Bochs 3.1.devel**, upstream commit
-`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the ten-patch series
+`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the fourteen-patch series
 in `hw/bochs/patches/`. Its `config.h` (the authoritative build
 configuration) contains:
 
@@ -526,7 +526,7 @@ phase-1 plan so the decisions are legible:**
    dispatcher names an unexpected `EXITCODE` instead, which is the same
    diagnostic for the exits this milestone can produce.*
 
-The ten-patch precedent matters: every one of these is the same kind of
+The fourteen-patch precedent matters: every one of these is the same kind of
 change the project already makes to Bochs (remote debugger, S3, Merom model,
 `usbswap`, framebuffer, SPI). The series is the proven way to extend the
 harness; it is not a new risk category.
@@ -1586,7 +1586,7 @@ rows; every number is from a run of the image named beside it.
   cross-check: <https://raw.githubusercontent.com/qemu/qemu/master/target/i386/svm.h>.
 * KVM unit test for nested SVM `EFER.SVME` on VMRUN:
   <https://kernel.googlesource.com/pub/scm/virt/kvm/kvm-unit-tests/+/refs/heads/svm%5e%21>.
-* `hw/bochs/README.md` for the pinned Bochs baseline and the ten-patch
+* `hw/bochs/README.md` for the pinned Bochs baseline and the fourteen-patch
   series.
 * `docs/ISA_BASELINE.md` for the root-code ISA contract (AMD targets are
   covered in the new AMD section).

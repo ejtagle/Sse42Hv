@@ -10,8 +10,10 @@ paraphrased.
 | `gfxpack` | [`hw/fonts/gfxpack/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/fonts/gfxpack) | imports a `.FON`, a u8glib font or an Adobe **BDF**, compresses it and emits a `.h` blob | BSD-2-Clause-Patent |
 | `gfxunpack-demo` | [`hw/fonts/gfxunpack-demo/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/fonts/gfxunpack-demo) | host reference decoder: decodes a blob with the firmware's decoder and writes a BMP | BSD-2-Clause-Patent |
 | `gfxdecode` | [`hw/fonts/gfxdecode/gfxdecode.c`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/fonts/gfxdecode/gfxdecode.c) | the one decoder, linked by the boot menu **and** by `gfxunpack-demo` | BSD-2-Clause-Patent |
-| Bochs patch series | [`hw/bochs/patches/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bochs/patches) | the emulator the evidence comes from: remote debugger, screen/keyboard/memory injection, S3 wake vector, VMCS instrumentation | Bochs is LGPL-2.1-or-later; the patches are offered under the same terms |
+| Bochs patch series | [`hw/bochs/patches/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bochs/patches) | the emulator the evidence comes from: remote debugger, screen/keyboard/memory injection, S3 wake vector, VMCS instrumentation, the Merom model, `usbswap`, the ICH7/AMD/nVidia SPI models, SVM fidelity, FEATURE_CONTROL and CMOS/NVRAM models | Bochs is LGPL-2.1-or-later; the patches are offered under the same terms |
 | DUET patch series | [`hw/duet/patches/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/duet/patches) | turns `edk2-stable201808` into the firmware that boots the board | BSD-2-Clause-Patent |
+| `bios_extract` | [`hw/bios_extract/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bios_extract) | the pinned fork of coreboot's extractor (upstream `0a7bc1d`) used to split AMI/Award firmware containers; three patches, POSIX and MSVC builds, corrupt-part self-test in CI | BSD-2-Clause-Patent |
+| analyser and corpus | [`hw/bios/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bios), [`tools/bios/`](https://github.com/ejtagle/Sse42Hv/tree/master/tools/bios) | the VT-x/AMD-V ROM analyser, the read ladder, fixture generator and the corpus driver: 1287 Intel-legacy images and 33/34 AMD ROMs measured | BSD-2-Clause-Patent |
 | image builder | [`hw/release/mk_bootusb.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/mk_bootusb.py) | builds the redistributable legacy-BIOS USB image | project code |
 | structural verifier | [`hw/release/verify_bootusb.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/verify_bootusb.py) | re-parses the image independently and fails on anything unexpected | project code |
 | emulator probe | [`hw/release/probe_bootusb.py`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/release/probe_bootusb.py) | boots the image in Bochs/SeaBIOS and asserts what the operator would see | project code |
@@ -83,14 +85,14 @@ project; the JPEG decoder used for the logo is Rich Geldreich's **picojpeg**
 ## 2. The Bochs harness
 
 Every piece of evidence in this repository came out of a **locally patched Bochs
-3.1.devel**.  The source edits are carried as a ten-patch series against a
-pinned upstream commit
+3.1.devel**.  The source edits are carried as a **fourteen-patch series** against
+a pinned upstream commit
 (`8012eb41ac32fbab381307a0f2debe75a59902d9`), so the emulator can be rebuilt from
 the repository alone
 ([`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md)).
-Twenty-eight source files change and three are added; the series is
-platform-neutral (the Win32/POSIX choice is made by the preprocessor inside the
-patched source).
+**32 existing files change and 3 are added (35 files, 3425 insertions, 11
+deletions)**; the series is platform-neutral (the Win32/POSIX choice is made by
+the preprocessor inside the patched source).
 
 | Patch | What it adds | Why the harness needs it |
 |---|---|---|
@@ -103,6 +105,11 @@ patched source).
 | `0007` USB backing-image swap | the `usbswap <port> <path>` debugger command and the `BX_DBG_BREAK` file trigger | the deep-rescan experiment needs a USB disk's backing file replaced while the guest is stopped |
 | `0008` VGA capture through the adapter | `BX_VGA_RGB` reads the frame through the adapter's own `mem_read()` and its live LFB window; a flat frame fails by name | Linux re-assigns the VGA BAR, so a generic physical read of the old address returned `0xFF` for the whole frame |
 | `0009` ICH7 SPI flash controller | an ICH7-style LPC bridge at `0:1f.0` (RCBA at config `0xf0`) and a read-only legacy SPI controller at `RCBA + 0x3020`, backed by the `romimage` | rung 1 of the BIOS-ROM read path (`RCBA + 0x3020`) could not be executed under Bochs at all; the `boot-spi` arm now proves the readback is byte-identical to the ROM |
+| `0010` AMD SB and nVidia MCP SPI | an AMD SB600/SB700 LPC bridge at `0:14.3` + SMBus straps, and an nVidia MCP61 ISA bridge at `0:0a.0` + SMBus/GPIO at `0:0a.1`, both read-only and opt-in | rungs 2 and 3 of the reader had no controller to run against; each now reads a synthetic 1 MiB flash byte-identically |
+| `0011` SVM harness fidelity | the architectural `VM_HSAVE_PA` host-state page (written on entry, verified on exit) and removal of the non-architectural VMRUN-intercept requirement | without it a correct type-2 VMM could not run on the model, and a wrong HSAVE page was invisible |
+| `0012` FEATURE_CONTROL POST model | `BX_FEATURE_CONTROL=locked` makes `IA32_FEATURE_CONTROL=0x1` at reset and coerces firmware writes; `=unlocked` leaves `0x0` | the "firmware locked virtualization off" state - the only state in which the `[V]` offer exists - could not be modelled |
+| `0013` CMOS/NVRAM persistence | `BX_CMOS_SEED=<path>` overlays a 256-byte CMOS image and registers the extended bank (`0x72/0x73`); `BX_CMOS_SAVE=<path>` rewrites it after every guest write | the VT-enable flow's write must survive a cold reset and be readable by the next process; Bochs's own `cmosimage:` changes DUET's memory map and broke the boot |
+| `0014` `usbswap` idle queue | when a bulk transfer is in flight, `usbswap` queues the request and leaves the medium unchanged instead of failing; the arm resumes, waits for the menu's scan to finish and retries, bounded | the deep-rescan arm failed with `a bulk transfer is in flight` when the debugger stopped the guest mid-USB-read; the deferred packet's DMA buffer lives in the SCSI device a swap would destroy, and the debugger owns the CPU so the seek timer cannot complete it |
 
 The VGA capture is what makes a screenshot from a headless run possible at all:
 `BX_VGA_RGB` reads the linear framebuffer, `BX_VGA_DUMP` the 80x25 text screen,
@@ -197,7 +204,49 @@ drift), `mk_gptvbr.py`, `mkgptdisk.py` and `probe_gptboot.py` - have their own
 record in [`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md),
 and the flow they support is [Installing](Installing).
 
-## 5. Other scripts worth knowing
+## 5. `bios_extract`
+
+[`hw/bios_extract/`](https://github.com/ejtagle/Sse42Hv/tree/master/hw/bios_extract)
+is a pinned fork of coreboot's `bios_extract` at
+`0a7bc1d71735ef97b00dfec0fd54a02fcc5d1bb0` plus **three committed patches**, and
+it is the tool that turns a vendor update package into the ROM images the
+analyser consumes.  The patch bytes are pinned by `SHA256SUMS`, the series is
+applied to the pinned upstream commit in `verify.yml`, the POSIX build is
+exercised, and a deliberately corrupt AMI95 part must be rejected.  It is not a
+new extractor: the value is that the *same* bytes are produced on every run, so a
+corpus verdict can be reproduced.
+
+The MSVC build is also checked, because the vendor packages are extracted on
+Windows as often as on Linux.  What it does not do: decrypt a vendor container
+the upstream project cannot parse, or invent parts from a truncated download -
+those are named failures, not silent output.
+
+## 6. The analyser corpus and its fixtures
+
+The analyser is tested at two levels, and the split matters:
+
+* **CI, committed fixtures.**  `tools/bios/mk_vtx_fixture.py` generates every
+  AMI/Award/AMD fixture from constants in the file, so **no vendor ROM is
+  committed**.  `tools/bios/test_vtx_analyser.py` runs the fixture matrix (885 checks, 0 failures), the C-vs-Python LH5 differential (123 parts
+  byte-identical), every refusal, the container scan, the F-segment parser and
+  the read-ladder mock.  `verify.yml` jobs `bios-vtx-analyser`, `bios_extract`
+  and `vtx-enable-flow` are the CI form.
+* **Local acceptance, real ROMs.**  `tools/bios/corpus_vtx_analyse.py` drives one
+  `analyse` per image, hashes before and after, and refuses to run if a file
+  changes.  The canonical results are
+  [`docs/VTX_ROM_CORPUS_ROUND8.csv`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_ROUND8.csv)
+  and the reports
+  [`docs/VTX_ROM_CORPUS_VALIDATION.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_VALIDATION.md)
+  (1287 Intel images) and
+  [`docs/AMD_SVM_K8K10_BATCH_2026.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/AMD_SVM_K8K10_BATCH_2026.md)
+  (34 AMD ROMs).  The ROMs themselves are not redistributable and are not
+  committed; the CI fixtures are what a clean checkout can rebuild.
+
+That is why the corpus number is always stated with its source: it is a
+**local acceptance run**, reproducible from the same images and hashes, not a CI
+job that runs on every push.
+
+## 7. Other scripts worth knowing
 
 These are small, but each one owns a fact a page here quotes:
 

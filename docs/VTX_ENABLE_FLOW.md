@@ -1,8 +1,9 @@
 # The enable-virtualization flow: three branches, one verified NVRAM bit
 
 **Status:** implemented, host-tested, and exercised end to end in Bochs.  The
-full thirteen-patch Bochs build carries the ICH7 SPI controller, the
-`IA32_FEATURE_CONTROL` POST model and the NVRAM persistence model; the ICH7
+full fourteen-patch Bochs build carries the ICH7 SPI controller, the
+`IA32_FEATURE_CONTROL` POST model, the NVRAM persistence model and the
+`usbswap` idle-queue fix; the ICH7
 controller + the unmodified `VtxReadRom()` agree byte-for-byte in the raw and
 reader arms, and the `bootmenu-vtx` arm now drives offer -> verify -> write ->
 cold reset -> next-boot report in both directions (section 4 and
@@ -172,7 +173,7 @@ The extended-bank registration matters on its own: stock Bochs registers
 0x72/0x73 only for a 256-byte `cmosimage`, so without patch 0013 the logical
 bytes 0x80..0xFF this flow addresses read 0xFF.
 
-**Measured with the full thirteen-patch build** (local MSVC x64:
+**Measured with the then-current thirteen-patch build** (local MSVC x64:
 `baseline 8012eb41a + 0001-0013`, `BX_SUPPORT_VMX=2`, `BX_SUPPORT_SVM=0`; the
 series applied with `git apply`, 0010 after 0009, no conflict):
 
@@ -226,8 +227,8 @@ after the dry run: the plan comparison must refuse) and mode 4 (drop the first
 checksum write: the read-back must fail and the restore must put the original
 bytes back), plus full 256-byte before/after CMOS logging in every mode.
 These modes are compiled only into the `-DSSE42HV_BOOTMENU_VTX_AUTOTEST`
-build; the Bochs arm that would drive them is the one section 6 says is not
-green.
+build; the CI `bootmenu-vtx` arm drives them and is green at commit `240d005`
+(run `48290850820`, job `148278215299`).
 
 ## 5. The host test
 
@@ -281,7 +282,7 @@ and two Award images are a local acceptance run, like the analyser's.
 | decision/plan/text host test | `tools/bios/test_vtx_enable.py` (CI job `vtx-enable-flow`) |
 | the ICH7 controller, byte-for-byte | `hw/bochs/spi_probe.py --mode raw` (`boot-spi`) |
 | the unmodified `VtxReadRom()` over ICH7, byte-for-byte | `hw/bochs/spi_probe.py --mode reader` (`boot-spi`) |
-| the thirteen-patch build, the menu with SPI, the happy path and every refusal | `docs/logs/vtx-enable-bochs-local.txt` (CI job `bootmenu-vtx`) |
+| the fourteen-patch build, the menu with SPI, the happy path and every refusal | `docs/logs/vtx-enable-bochs-local.txt` (CI job `bootmenu-vtx`) |
 | the previous round's build and controller/reader arms | `docs/logs/vtx-enable-bochs-12patch.txt` |
 | the earlier menu log (pre-0009 tree) | `docs/logs/vtx-enable-bochs.txt` |
 | the driver's self-enable log lines | `docs/logs/` (Bochs `BX_FEATURE_CONTROL=unlocked`) |

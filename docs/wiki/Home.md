@@ -1,18 +1,28 @@
 # Sse42HvDxe
 
-`Sse42HvDxe` is a single X64 UEFI DXE driver that turns a 2008-era Intel Core 2
-into a machine that can run a guest which requires instructions the silicon does
-not have.  It enters VMX root before the operating system loader starts, keeps
-the booting CPU there through the whole firmware boot, and launches the OS as a
-VMX guest on hardware with **no EPT, no VPID and no Unrestricted Guest**.  The
+`Sse42HvDxe` is a single X64 UEFI DXE driver that turns a 2008-era machine into
+one that can run a guest requiring instructions its silicon does not have.  It
+enters virtualization root before the operating system loader starts, keeps the
+booting CPU there through the whole firmware boot, and launches the OS as a
+guest on hardware with **no EPT, no VPID and no Unrestricted Guest**.  The
 instructions the real CPU raises `#UD` for are intercepted and emulated, and the
 CPUID leaves and MSRs the guest reads are synthesised, so the guest sees POPCNT,
 SSE4.2 and XSAVE/OSXSAVE (and, on 65 nm parts, the whole SSE4.1 set) with the
-real host still a 2008 Core 2.  The reason is concrete: Windows 11 25H2 treats
+real host still a 2008 CPU.  The reason is concrete: Windows 11 25H2 treats
 POPCNT and SSE4.2 as hard requirements and its loader needs XSAVE/OSXSAVE, and a
 Wolfdale has none of them
 ([`README.md` §2](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#2-why-it-exists),
 [`README.md` §3](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#3-what-it-does)).
+
+There are **two backends**.  The **Intel VT-x** backend is the shipping one:
+VMCS, `VMXON`/`VMLAUNCH`, shadow paging with the `CR0.PG` illusion, the deferred
+launch and the whole boot/install chain.  The **AMD-V (SVM)** backend for K8/K10
+is **in progress and not shipping**: `SSE42HV_SVM_BACKEND=0`, so the shipped
+driver detects usable AMD-V, says so, and refuses.  The VMCB/`VMRUN` scaffold,
+the HSAVE page, the exit trampoline and M2/M3a/M3b are merged and run in Bochs;
+no OS has booted on them and no AMD board has run them.  The contrast and the
+reuse inventory are [Architecture](Architecture) §11 and
+[`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md).
 
 Getting there drives the architecture.  Because the CPU cannot run a guest with
 `CR0.PG=0`, the driver keeps real paging on and fakes the guest's view with
@@ -28,12 +38,17 @@ legacy-BIOS board is [Boot chain](Boot-chain), the instruction contract is
 is [Installing](Installing).
 
 What the project has actually demonstrated is narrower than what it implements.
-**Every green result in this repository was measured under Bochs 3.1 with
-`cpu: model=core2_penryn_t9600`; nothing has booted on real hardware, and the
-target board has never reached an OS.**  `README.md` §8 is the authoritative
-statement of what is and is not verified; this wiki restates it and adds no
-claim beyond it.  If a page here and the repository ever disagree, the
-repository is right.
+**Every green result in this repository was measured under Bochs 3.1; nothing
+has booted on real hardware, and the target board has never reached an OS.**
+The single current answer to "what does this do today", with the three states
+*shipping · emulation-proven · unproven-on-hardware* for every component, is
+[`docs/CAPABILITIES.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CAPABILITIES.md).
+`README.md` §8 is the authoritative statement of what is and is not verified;
+this wiki restates it and adds no claim beyond it.  If a page here and the
+repository ever disagree, the repository is right.
+
+> **Nothing here has run on hardware: no CMOS write, no `rdmsr` confirmation and
+> no real flash read has been performed.**
 
 ## Status
 
@@ -43,30 +58,33 @@ decide it; none of them is a hardware result.
 | What | Status | Authority |
 |---|---|---|
 | The driver compiles as five profiles, warning-free, on Windows | green in CI (`build.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| The driver boots under OVMF/Bochs, KAT with 0 failures, deferred VMLAUNCH fires | green in CI (`rig.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| Repository invariants: patch series apply, KATs registered, ASM ABI, ISA baseline, gfxpack round trip | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
-| Linux 6.10 guests reach `/init` under the driver | verified on local Bochs rigs (OVMF and Clover 2-vCPU) | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
-| Windows 11 25H2 WinPE reaches its console under the driver | verified on the OVMF 2-vCPU Bochs rig | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
+| The driver boots under OVMF/Bochs, KAT `174/0`, deferred VMLAUNCH fires | green in CI (`rig.yml`); the KAT total is measured, floor 170 | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| Repository invariants: 14-patch Bochs series, 7-patch DUET series, KAT registration, ASM ABI, ISA baseline, gfxpack round trip, bios_extract, analyser fixtures | green in CI (`verify.yml`) | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| Intel VT-x: Linux 6.10 to `/init`, WinPE 25H2 console | verified on local Bochs rigs; the CI Linux arms are EXPERIMENTAL | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
+| AMD-V (SVM) | **not shipping** (`SSE42HV_SVM_BACKEND=0`); the merged scaffold runs M2/M3a/M3b in Bochs, no OS boot | [`docs/SVM_DESIGN.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SVM_DESIGN.md) |
+| VT-enable flow: offer, one-bit write, cold reset, both reports | verified in Bochs (CI run 48290850820); **no board has been written** | [`docs/VTX_ENABLE_FLOW.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ENABLE_FLOW.md) |
+| BIOS analyser: 1228/1287 Intel images, 33/34 AMD ROMs answer | verified locally (corpus not committed); the bit has not been compared with a live menu | [`docs/VTX_ROM_CORPUS_VALIDATION.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/VTX_ROM_CORPUS_VALIDATION.md) §13 |
+| SPI reader rungs 0-3 | verified in Bochs byte-for-byte; no real flash read | [`docs/SPI_ROM_BACKENDS.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/SPI_ROM_BACKENDS.md) §5 |
 | S3 resume (`S3 ARMED`, `WAKE-OK`) | verified on Bochs S3 rigs only | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | A GPT disk with a FAT32 ESP boots the chain with no USB stick | verified in Bochs/SeaBIOS, as ATA and as OHCI USB | [`hw/install/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/install/README.md) |
-| The driver, S3, or the install flow on the target board | **not verified** - no board has reached an OS | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
+| The driver, S3, the installer or the VT-enable flow on the target board | **not verified** - no board has reached an OS, no CMOS byte has been written | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
 | A full Windows 11 installation | **not verified anywhere**; the furthest point is the 25H2 WinPE console | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
-| 65 nm Core 2 SSE4.1 `#UD` path end to end, and NetBurst execution | implemented and KAT-covered, never run as a guest | [`README.md` §8](https://github.com/ejtagle/Sse42Hv/blob/master/README.md#8-project-status) |
-| The experimental Linux 2-CPU/x2APIC/S3 boot arms, and the boot-matrix Linux and Windows cells | EXPERIMENTAL: red or unproven; none is part of the required gate | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
+| 65 nm Core 2 SSE4.1 `#UD` path, and NetBurst execution | the Merom model now runs the trap path end to end in Bochs; NetBurst has never run as a guest | [`hw/bochs/README.md`](https://github.com/ejtagle/Sse42Hv/blob/master/hw/bochs/README.md) |
+| The experimental Linux x2APIC/S3 and boot-matrix cells | EXPERIMENTAL: red or unproven; none is part of the required gate | [`docs/CI.md`](https://github.com/ejtagle/Sse42Hv/blob/master/docs/CI.md) |
 
 ## Pages
 
 | Page | What it covers |
 |---|---|
 | [Booting under the hypervisor](Booting-under-the-hypervisor) | the boot screenshots, each with its rig, run tag and a "what this proves" caption |
-| [Architecture](Architecture) | how the hypervisor works: first-gen VT-x, shadow paging, the two images, the deferred launch, the thunk model, the KAT gates |
-| [Emulated instructions](Emulated-instructions) | the instruction set as a table by encoding, what the KAT pins and what it does not |
-| [Boot chain](Boot-chain) | BIOS to OS loader, stage by stage, including the native-UEFI path and each stage's failure codes |
+| [Architecture](Architecture) | how the hypervisor works: first-gen VT-x, shadow paging, the two images, the deferred launch, the thunk model, the KAT gates, and the SVM/VMCB contrast |
+| [Emulated instructions](Emulated-instructions) | the instruction set as a table by encoding, what the KAT pins, and the KAT parity status per backend |
+| [Boot chain](Boot-chain) | BIOS to OS loader, stage by stage, the single INT 13h path and the SPI reader rungs |
 | [Installing](Installing) | the install flow summarised, with a link to the authoritative procedure |
-| [Tools](Tools) | `gfxpack`/`gfxdecode`, the Bochs harness patches, the DUET patch series, the image builder and verifier |
-| [Verification](Verification) | what CI proves, which job covers which risk, and the known gaps |
+| [Tools](Tools) | `gfxpack`/`gfxdecode`, the 14-patch Bochs harness, the DUET series, `bios_extract`, the analyser corpus, the image builder and verifier |
+| [Verification](Verification) | what CI proves, which job covers which risk, the corpus and SPI results, and the known gaps |
 | [Limitations](Limitations) | the honest list: what has not run, what is emulated, and what the design cannot do |
-| [FAQ](FAQ) | CPUs, S3, virtual TPM/Secure Boot, EPT, blank disks, Windows updates, disk safety |
+| [FAQ](FAQ) | CPUs, S3, VT-enable, virtual TPM/Secure Boot, EPT, blank disks, Windows updates, disk safety |
 
 ## How to read a claim here
 
