@@ -274,13 +274,16 @@ VtxEqualsNoCase (
     [ "Intel(R) " | "Intel " ] ( "Virtualization Technology"
                                | "Virtualization Tech"
                                | "Vanderpool Technology"
-                               | "Vanderpool" )
+                               | "Vanderpool"
+                               | "VT" )
     optionally followed by trailing spaces and sentence punctuation (. , : ;)
 
   ...compared case-insensitively.  The corpus spellings this accepts are
   `Intel(R) Virtualization Tech` (ASUS/Biostar), `Intel(R) Virtualization tech.`
   (ASRock), `Intel Virtualization Technology` (ECS) and `Vanderpool Technology`
-  (P5K).
+  (P5K).  `Intel VT` is Intel's own abbreviation for the same feature and is the
+  title ECS/ACER's AMI builds carry; it is matched as a whole title, so the
+  adjacent `Intel VT-d` item (directed I/O, a different MSR) does not match.
 
   Why this cannot match help text or another language:
     * the whole NUL-terminated string must match: the help strings in the same
@@ -347,6 +350,9 @@ VtxTitleIsVtx (
     return TRUE;
   }
   if ((Body == 10) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"Vanderpool", 10)) {
+    return TRUE;
+  }
+  if ((Body == 2) && VtxEqualsNoCase (Text + At, (CONST UINT8 *)"VT", 2)) {
     return TRUE;
   }
   return FALSE;
@@ -1627,6 +1633,38 @@ VtxDetail (
 // The Python reference stops disassembling at the same mnemonics, so both
 // implementations look at the same byte range.
 //
+//
+// The instruction-boundary helpers are defined after the writer scanner; the
+// scanner's window bound needs them first.
+//
+STATIC
+UINT32
+VtxOpcodeAt (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  );
+
+STATIC
+UINT32
+VtxInsnLength (
+  IN CONST UINT8  *Code,
+  IN UINT32       CodeSize,
+  IN UINT32       At
+  );
+
+/**
+  End of the routine that contains Site, at an instruction boundary.
+
+  The decoded SLAB is code, so a routine ends at a `ret`/`retf`/`iret`
+  *instruction*, not at the first byte that happens to hold one of those
+  values: an immediate or a ModR/M byte can carry 0xCB.  The ASUS P5KPL/P5W
+  writer's `test byte [0x6DCB],1` is the measured case - a raw byte scan stops
+  twelve bytes into the routine, before the routine's own `wrmsr`, and the
+  image is then misread as a read-only 0x3A path.  The length decoder decides
+  the boundary.  If it meets an opcode it cannot measure, the old byte scan
+  bounds the window from there, so an unknown encoding cannot widen the window.
+**/
 STATIC
 UINT32
 WindowEnd (
@@ -1638,20 +1676,54 @@ WindowEnd (
 {
   UINT32  Index;
   UINT32  End;
+  UINT32  Cursor;
+  UINT32  Length;
+  UINT32  OpcodeAt;
 
   End = Site + Limit;
   if (End > CodeSize) {
     End = CodeSize;
   }
-  for (Index = Site; Index < End; Index++) {
-    if ((Code[Index] == 0xCB) ||   // retf
-        (Code[Index] == 0xC3) ||   // ret
-        (Code[Index] == 0xCF))     // iret
-    {
+  Cursor = Site;
+  while (Cursor < End) {
+    Length = VtxInsnLength (Code, CodeSize, Cursor);
+    if (Length == 0) {
+      break;
+    }
+    OpcodeAt = VtxOpcodeAt (Code, CodeSize, Cursor);
+    if (OpcodeAt != VTX_OFFSET_NONE) {
+      if ((Code[OpcodeAt] == 0xCB) ||   // retf
+          (Code[OpcodeAt] == 0xC3) ||   // ret
+          (Code[OpcodeAt] == 0xCF))     // iret
+      {
+        return Cursor + Length;
+      }
+    }
+    Cursor += Length;
+  }
+  for (Index = Cursor; Index < End; Index++) {
+    if ((Code[Index] == 0xCB) || (Code[Index] == 0xC3) || (Code[Index] == 0xCF)) {
       return Index + 1;
     }
   }
   return End;
+}
+
+/**
+  Does this `and al,imm8` immediate clear the VMX-enable bit and keep the lock?
+
+  MSR 0x3A (IA32_FEATURE_CONTROL) bit 0 is the lock and bit 2 is VMX-outside-
+  SMX.  The writer clears the enable bit, then ORs bit 0 back in before `wrmsr`;
+  the measured masks are 0xF9 (clears bits 1-2) and 0xFB (clears bit 2).  The
+  rule is the two bit positions, not one constant byte.
+**/
+STATIC
+BOOLEAN
+AmiAndClearsVmx (
+  IN UINT8  Mask
+  )
+{
+  return (BOOLEAN)(((Mask & 0x01u) != 0) && ((Mask & 0x04u) == 0));
 }
 
 //
@@ -1703,7 +1775,7 @@ typedef struct {
   UINT32   TokenSite;     ///< decoded-SLAB offset of `mov ax,<token>`
   UINT16   Token;
   UINT32   ReaderAddress; ///< lcall target as (segment << 16) | offset
-  BOOLEAN  AndF9;
+  UINT8    AndMask;       ///< the `and al,imm8` byte that clears VMX, 0 if absent
   BOOLEAN  LockImmediate;
 } VTX_AMI_WRITER;
 
@@ -1737,7 +1809,7 @@ AmiFindWriters (
   UINT16       Token;
   UINT32       Reader;
   BOOLEAN      AnyWrmsr;
-  BOOLEAN      AndF9;
+  UINT8        AndMask;
   UINT32       ReadSites;
 
   Code          = Slab->Data;
@@ -1804,10 +1876,20 @@ AmiFindWriters (
       break;
     }
 
-    AndF9 = (BOOLEAN)(VtxFind (Code, CodeSize, (CONST UINT8 *)"\x24\xF9", 2, Site, End) !=
-                      VTX_OFFSET_NONE);
+    //
+    // The `and al,imm8` that clears the VMX-enable bit.  The corpus carries
+    // 0xF9 (ASUS P5K/P5KPL reader/writer block) and 0xFB (P5W); both clear
+    // bit 2 and keep the lock bit, which is the operation, not the constant.
+    //
+    AndMask = 0;
+    for (Scan = Site; (Scan + 1) < End; Scan++) {
+      if ((Code[Scan] == 0x24) && AmiAndClearsVmx (Code[Scan + 1])) {
+        AndMask = Code[Scan + 1];
+        break;
+      }
+    }
 
-    if ((TokenSite == VTX_OFFSET_NONE) || !AndF9 || (LastWrmsr < 2) ||
+    if ((TokenSite == VTX_OFFSET_NONE) || (AndMask == 0) || (LastWrmsr < 2) ||
         (Code[LastWrmsr - 2] != 0x0C) || (Code[LastWrmsr - 1] != 0x01))
     {
       //
@@ -1818,7 +1900,7 @@ AmiFindWriters (
       AddEvidence (Result, "ami.msr3a.shape_mismatch", VTX_OFFSET_NONE,
                    Result->AmiSlabPartRomOffset, Site,
                    (UINT32)((TokenSite == VTX_OFFSET_NONE) ? 0u : 1u) |
-                   ((UINT32)AndF9 << 1), LastWrmsr);
+                   ((UINT32)(AndMask != 0) << 1), LastWrmsr);
       Site++;
       continue;
     }
@@ -1832,7 +1914,7 @@ AmiFindWriters (
     Writers[*WriterCount].TokenSite     = TokenSite;
     Writers[*WriterCount].Token         = Token;
     Writers[*WriterCount].ReaderAddress = Reader;
-    Writers[*WriterCount].AndF9         = AndF9;
+    Writers[*WriterCount].AndMask       = AndMask;
     Writers[*WriterCount].LockImmediate = TRUE;
 
     AddEvidence (Result, "ami.msr3a.writer", VTX_OFFSET_NONE,

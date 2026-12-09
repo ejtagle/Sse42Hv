@@ -581,8 +581,10 @@ the setup item in the image: an `ItemAward` record and a string pool, or an AMI
 setup token and the MSR-0x3A writer.  The item selects a CMOS byte/bit, and the
 image's own checksum loop covers it or it does not.  Every fact is in the bytes,
 so a refusal can be *proved* (no item record; no checksum loop) rather than
-guessed.  The 106-image corpus ends at **101 answers and 5 evidenced true
-negatives**; the target is **0 wrong answers**, not 100% answers.
+guessed.  The whole-archive run ends at **1287 in-scope images, 1228 answers and
+59 refusals — 13 evidenced true negatives, 2 defective ORIG images and 44
+named gaps**; the target is
+**0 wrong answers**, not 100% answers (`docs/VTX_ROM_CORPUS_VALIDATION.md` §13).
 
 ### 11.2 UEFI firmware (Aptio, InsydeH2O, Phoenix UEFI) — not a parser gap
 
@@ -610,7 +612,15 @@ Within the legacy-BIOS target, the remaining unknowns are:
   (`REFUSED_AWARD_CHECKSUM_SHAPE` is exactly that bucket, and it is kept
   distinct from `REFUSED_AWARD_NO_CHECKSUM` so the two are not confused);
 * a vendor layout that stores the item outside the three routes implemented
-  here (`_ITEM.BIN`, an embedded F-segment page table, a live F-segment dump).
+  here (`_ITEM.BIN`, an embedded F-segment page table, a live F-segment dump);
+* an AMI build whose second-token width witness conflicts instead of agreeing
+  (28 corpus images refuse `REFUSED_AMI_NO_CROSS_CHECK` with a fully derived
+  bit, rather than pick a width the image does not corroborate);
+* an AMI build whose checksum bound is loaded inside the routine and whose
+  exclusion table sits outside the SLAB (10 Biostar images);
+* an Award string pool carrying two VT titles where only one has a record
+  (6 ECS/MSI images; the record table is the discriminator the current
+  selector rule does not consult).
 
 Those are parser gaps and are named as such.  A refusal whose reason is true is
 a successful outcome; a guessed answer is not.

@@ -12,6 +12,11 @@ committed) show those steps are local: relaxing five of them moves all twelve AM
 boards to one shared final check and all Award boards to their by-design
 F-segment refusal or one checksum shape.
 
+**Definitive run:** §13 is the whole-archive run — **1287 in-scope images,
+1228 answer, 59 refuse**, with the ranked refusal taxonomy, the gap /
+true-negative split and the four cross-checks.  The earlier sections record how
+the analyser got there; §13 is the coverage statement.
+
 **The live host is down.** `oldrigrevive.com`'s listing page is a stale Cloudflare
 cache hit while its origin serves the host's "No Index … no website installed on
 this domain yet" page for every asset — including the page's own logo. That held
@@ -1744,3 +1749,460 @@ What this does **not** prove: that every answer matches a live menu.  The
 evidence is the image's own record and checksum loops; the five refusals are
 evidenced absences under the definitions above.  The ceiling of the whole
 exercise is written in `docs/VTX_ROM_ANALYSER.md` §11.
+
+---
+
+## 13. Round 8 — the whole archive: 1228 of 1287 answer, 59 refuse
+
+**Status:** the analyser was run over **every in-scope image in the downloaded
+archive** — **1287 images, 1288 firmware cores** (one ECS file carries two AMI
+images), 10 vendors, both cores — with **no F-segment**.  **1228 images (1229
+cores, 95.4%) answer** with a derived CMOS bank/index/bit/mask and a checksum
+status; **59 images refuse for six named reasons**.  **13 of the 59 are
+evidenced true negatives, 2 are defective ORIG images (their part chain points
+into data), and 44 are named gaps** — 28 of them a single conservative AMI
+width-check.  No crash, no timeout: **29.8 s** of analyser time for the
+whole corpus, slowest image **70 ms**.  Every image's SHA-256 was unchanged
+before/after every run and **re-hashed independently after it: 0 mismatches**.
+
+Two structural fixes were made in this round (a title spelling the corpus
+carries, and the MSR-0x3A writer's window/mask).  They move **64 images from
+refusal to answer**, and **not one of the 1165 answers that already existed
+changed any derived field**.  The per-image result table is
+`docs/VTX_ROM_CORPUS_ROUND8.csv`; the canonical run is local
+(`tmp/fc/results_p1.json`, not committed because the corpus is not).
+
+### 13.1 The run, the corpus, and the no-write proof
+
+* **Input.** `tmp/bios_all/image_list_in_scope.json`: 1287 entries, the rule
+  `core in AMI/Award/multi-core and era != 32-bit-era` (`INVENTORY.md` §8).
+  Each entry carries vendor, board label, chipset section, size, SHA-256, core
+  and era; the manifest adds the absolute image path.
+* **Analysis.** `tools/bios/corpus_vtx_analyse.py` over a generated manifest
+  (`tmp/fc/manifest_all.json`), one `scan <rom>` per file, per-image timeout
+  60 s, **no `--fseg`**.  `scan` is the container-aware entry point: one result
+  row per firmware core inside a file.
+* **One file, two cores.** `ecs/MCP73VT-PM/ORIG/mcp73vt-pm.rom` contains two
+  AMI cores; both answer extended `0x45`/bit 7 (`0x0080`), so the image count is
+  1287 and the core count 1288.
+* **Runtime.** Serial sum of the analyser subprocesses **29,828 ms**; the
+  slowest image **70 ms**; 0 timeouts; 0 non-zero exits other than the
+  documented refusal exit 1.  Nothing was run unbounded.
+* **No write.** Every file is hashed before and after its own analysis by the
+  driver; all **1287 `rom_unchanged` flags are true**.  After the run, all 1287
+  files were hashed again against the manifest: **0 mismatches in 4.9 s**.  No
+  ROM, decoded module or F-segment dump is committed.
+
+### 13.2 The answers
+
+Counts are per firmware core (1288); image-level totals are in the vendor table.
+
+| core | cores | answer | refuse | answer rate |
+|---|---:|---:|---:|---:|
+| AMIBIOS8 (AMI95) | 791 | **740** | 51 | 93.6% |
+| Phoenix-Award 6.00PG | 497 | **489** | 8 | 98.4% |
+| **total** | **1288** | **1229** | **59** | **95.4%** |
+
+Image level: **1228 of 1287 (95.4%) answer**, 59 refuse (the two-core file is
+one image with two answering cores).
+
+| vendor | answer | refuse | total |
+|---|---:|---:|---:|
+| Abit | 58 | 0 | 58 |
+| ASRock | 102 | 0 | 102 |
+| Asus | 328 | 26 | 354 |
+| Biostar | 110 | 12 | 122 |
+| ECS | 122 | 6 | 128 |
+| Foxconn | 65 | 0 | 65 |
+| Gigabyte | 305 | 0 | 305 |
+| Jetway | 46 | 0 | 46 |
+| MSI | 63 | 13 | 76 |
+| Zotac | 29 | 2 | 31 |
+| **total** | **1228** | **59** | **1287** |
+
+By era (cores): `core2-era` **1185 / 1240**; `unknown` **44 / 48**.  The
+`unknown` tag is the CSV's coarse era label, not a gate; four of its 48 cores
+refuse (MSI P6N SLI, MSI MS-7525), through the same gates as core2-era images.
+
+**Checksum status, per answer:**
+
+| core | answers | checksum covering the item byte | checksum located, not covering |
+|---|---:|---:|---:|
+| AMI | 740 | **740** (`0x3E/0x3F`, logical `0x37–0xF5` minus the image's exclusion table) | 0 |
+| Award | 489 | **399** (a located loop whose window includes the byte) | **90** (the only located loop is `0x10–0x2D`; the item byte is outside it, so a flip is checksum-free) |
+
+The Award windows that answer are `0x10–0x2D` (389 images), `0x40–0x78`
+(41), `0x44–0x7C` (29), `0x40–0x79` (22), `0x10–0x2C` (6) and `0x62–0x7C` (2);
+393 images carry two loops, 96 carry one.  The selection rule is the one from
+§12.2.1: keep up to two distinct loops and name the one whose logical window
+covers the item's CMOS byte; if none does, report the loop and
+`coverage_covers_target=0` rather than inventing coverage.
+
+### 13.3 The refusal taxonomy, ranked
+
+| # | reason | images | boards | vendors | core | class |
+|---|---|---:|---:|---:|---|---|
+| 1 | `REFUSED_AMI_NO_CROSS_CHECK` | **28** | 10 | 3 | AMI | **our gap** — the width gate has conflicting witnesses |
+| 2 | `REFUSED_AMI_NO_ITEM_STRING` | **11** | 5 | 1 | AMI | **true negative** — no VT title in a clean 0x21 decode |
+| 3 | `REFUSED_AMI_NO_CHECKSUM` | **10** | 5 | 1 | AMI | **our gap** — bound and table outside the SLAB |
+| 4 | `REFUSED_AWARD_AMBIGUOUS_ITEM` | **6** | 3 | 2 | Award | **our gap** — two titles, one record |
+| 5 | `REFUSED_AMI_BAD_CHAIN` | **2** | 2 | 1 | AMI | **image defect** — the part link points into data; not a VT-x absence |
+| 6 | `REFUSED_AWARD_NO_ITEM` | **2** | 1 | 1 | Award | **true negative** — title in the pool, no record |
+
+The split is **13 evidenced true negatives** (rows 2, 6), **2 defective images**
+(row 5) and **44 named gaps** (rows 1, 3, 4).  No refusal is a guess: every gap either derives the bit and
+stops at a confidence gate, or stops before claiming one.  The earlier round's
+refusal names `AMI_NO_DECODER`, `AMI_NO_WRITER`, `AMI_WRITER_SHAPE`,
+`AMI_NO_BANK_ROUTE`, `AMI_CHECKSUM_NOT_COVER`, `AMI_LH5_FAILED`,
+`AMI_NO_SLAB`, `AMI_NO_POST_CSEG`, `AMI_NO_ABC`, `AWARD_NO_CHECKSUM`,
+`AWARD_CHECKSUM_SHAPE`, `AWARD_NEEDS_FSEG`, `AWARD_NOT_AWARD` and
+`UNKNOWN_CORE` **do not occur once** in the 1287 images.  Two reasons were
+*retired by this round's fixes*: `AMI_NO_WRITER` and `AMI_WRITER_SHAPE`.
+
+Per vendor: Asus **26** (24 width-check + 2 broken chain), Biostar **12**
+(10 checksum + 2 width-check), MSI **13** (11 title + 2 ambiguous), ECS **6**
+(4 ambiguous + 2 no record), Zotac **2** (width-check).
+
+#### 13.3.1 `AMI_NO_CROSS_CHECK` — 28 images, 10 boards, 3 vendors — **our gap**
+
+Every one of these images already derives a complete answer before the gate:
+
+| board | images | writer token | derived (not handed back) |
+|---|---:|---|---|
+| Asus P5W DH Deluxe | 8 | `0x15BC` | extended `0x37` / bit 4 / `0x0010` |
+| Asus P5W_DH | 4 | `0x16BD` | extended `0x57` / bit 5 / `0x0020` |
+| Asus P5W | 2 | `0x15BC` | extended `0x37` / bit 4 / `0x0010` |
+| Asus P5B-VM (V-5G965) | 2 | `0x157D` | extended `0x2F` / bit 5 / `0x0020` |
+| Asus P5KC | 2 | `0x1676` | extended `0x4E` / bit 6 / `0x0040` |
+| Asus P5N32-SLI SE Deluxe | 2 | `0x1663` | extended `0x4C` / bit 3 / `0x0008` |
+| Asus P5N7A-VM | 2 | `0x15A7` | extended `0x34` / bit 7 / `0x0080` |
+| Asus P5Q | 2 | `0x157E` | extended `0x2F` / bit 6 / `0x0040` |
+| Biostar GF7050V-M7 SE 6.x | 2 | `0x1539` | extended `0x27` / bit 1 / `0x0002` |
+| Zotac GeForce 9300-ITX-WiFi | 2 | `0x1541` | extended `0x28` / bit 1 / `0x0002` |
+
+**The gate is failing on too many witnesses, not on none.**  All 28 carry
+`ami.cross_check.ambiguous`: the same setup-reader entry is called with tokens
+of *different width classes*, and both calls are consumed by a byte-wise
+equality compare.  P5KC is the clearest:
+
+```
+writer  0x1676 (width 1)   @ decoded 0x5CC5, reader F000:A058
+width-8 0x8300 (first match) vs width-3 0x3481 @ decoded 0x3CB80   (conflict)
+width-8 0x8368             @ decoded 0x1950C                        (agrees with 0x8300)
+```
+
+P5W: writer token `0x15BC`; the gate sees width-8 token `0x8300` at decoded
+`0x133FF` and width-2 token `0x253A` through the same reader.  The rule from
+§12.2.3 treats different width classes as a genuine disagreement, and it is
+right to refuse rather than pick one — the width rule is exactly what the
+cross-check exists to corroborate.  Distinguishing a *setup* consumer from a
+clamp helper here needs a semantic test the analyser does not have; loosening
+the gate to make these 28 answer would be the one thing this exercise must not
+do.  They stay refused, with their derived bits recorded as
+**[derived, unconfirmed]**.
+
+#### 13.3.2 `AMI_NO_ITEM_STRING` — 11 images, 5 boards, 1 vendor — **true negative**
+
+| board | images | 0x21 part (ROM) | decoded | `virtual` / `vanderpool` / `vt-x` / `vt technology` | CPU-feature page present |
+|---|---:|---|---:|---|---|
+| MSI G31M3-L V2 / G31M3-LS V2 | 3 | `0x448DC` | 27,481 B | 0 / 0 / 0 / 0 | `C1E Support`, `System Thermal`, `Intel EIST` |
+| MSI P45 Platinum | 2 | `0x7BD9C` | 38,484 B | 0 / 0 / 0 / 0 | same page |
+| MSI P45 diamond | 2 | `0x7AB9C` | 35,197 B | 0 / 0 / 0 / 0 | same page |
+| MSI P45 Neo2 | 2 | `0x69CDC` | 37,945 B | 0 / 0 / 0 / 0 | same page |
+| MSI P6N SLI | 2 | `0x24D54` | 24,482 B | 0 / 0 / 0 / 0 | `System Thermal`, `Intel EIST` |
+
+The 0x21 part **decodes cleanly** (LH5 OK, no rejected part), contains the same
+CPU-feature page the VT item lives on in a working MSI image, and contains none
+of the title spellings the grammar knows — no `virtual`, `vanderpool`, `VT-x`,
+`vt technology`, `Intel VT` or `Intel VT-d` substring in any case.  A working
+MSI `G41M-P28` image decodes the same part to 36,696 B and carries
+`Virtualization` at +6822 (the §11.7 control); these five do not.  Under the
+definition used throughout — *the image's own string table has no such item* —
+this is a **true negative**.  Caveat: the search is a fixed English grammar, so
+a title in words none of the patterns cover would look the same; that residual
+is stated, not papered over.
+
+#### 13.3.3 `AMI_NO_CHECKSUM` — 10 images, 5 boards, 1 vendor — **our gap**
+
+| board | images | derived (not handed back) |
+|---|---:|---|
+| Biostar G41-M7 V6.x | 2 | extended `0x34` / bit 3 / `0x0008` |
+| Biostar G41-M7 V7.x | 2 | extended `0x36` / bit 0 / `0x0001` |
+| Biostar G41D3C Ver. 7.x | 2 | extended `0x34` / bit 5 / `0x0020` |
+| Biostar T41 HD Ver. 6.x | 2 | extended `0x35` / bit 1 / `0x0002` |
+| Biostar T41-A7 Ver. 6.x | 2 | extended `0x34` / bit 7 / `0x0080` |
+
+The two sums exist; the locator misses this codebase's spelling of them.  On
+`G41-M7 V6.x` (decoded SLAB 385,419 B):
+
+```
+60 B9 1E 00 BE 10 00         first sum anchor              decoded 0xDA45
+66 60 B9 1E 00 BE 10 00      second anchor (decoy)         decoded 0xDD66
+2E 8B 0E EC 07               mov cx,cs:[0x07EC]            decoded 0xDA63
+                             (inside the routine, after the first sum)
+83 E9 36 BE 37 00            sub cx,0x36 / mov si,0x37     decoded 0xDA68
+```
+
+The matcher tests the `66 60` anchor first (0xDD66) and looks for `mov
+cx,cs:[...]` in the 0x20 bytes *before* it; the only one there is
+`2E 8B 0E 01 06`, whose value is `0x5387` (>0xFF), so it gives up — while the
+valid routine at 0xDA45 carries the bound load *inside* the routine.  Separately,
+the exclusion-table prefix
+`2E 00 2F 00 33 00 34 00 35 00 36 00 3E 00 3F 00` is **absent from the SLAB**;
+the only `2E 00 2F 00` in the image is at ROM `0xF3F1C`, in the F-segment tail
+outside the part chain.  Both are structural differences from the ASUS-shaped
+routine, not vendor noise: the same two facts repeat on all five boards.
+
+Fixing this needs two new rules (accept a bound load anywhere inside the
+routine; find the table outside the SLAB), and the second is a new scan rather
+than a tolerance.  Per the round's brief this is *not* chased; the 10 images
+stay refused with their derived bits labelled unconfirmed.
+
+#### 13.3.4 `AWARD_AMBIGUOUS_ITEM` — 6 images, 3 boards, 2 vendors — **our gap**
+
+The pool carries two VT titles; the record table uses exactly one of them:
+
+| board | `_EN_CODE.BIN` (ROM/decoded) | `_ITEM.BIN` (ROM/decoded) | title A → records | title B → record |
+|---|---|---|---|---|
+| ECS P965T-A(V1.x) | `0x344B4` / 20,704 | `0x36877` / 7,504 | g10 i9 `Virtualization Technology`, +0x3E9F → **0** | g15 i14 `Vanderpool Technology`, +0x3A54 → **1** at `+0x142F`, `0x44`/`0x0010` |
+| ECS PX1(V1.0B) | `0x342B1` / 21,008 | `0x366E9` / 7,648 | g10 i9, +0x3FCF → **0** | g15 i13 `Vanderpool Technology`, +0x3B71 → **1** at `+0x14BF`, `0x44`/`0x0010` |
+| MSI MS-7525 (BOSTON) | `0x385D0` / 28,896 | `0x47E60` / 9,184 | g10 i9, +0x51EF → **0** | g16 i135 `Virtualization Technology`, +0x41C5 → **1** at `+0x18A8`, `0x44`/`0x0010` |
+
+The one record in each case has a non-zero mask, status `0x0000`, option range
+0..1, and a help selector that resolves to the VT help sentence (`0x0A0A` =
+group 10 index 10 on the two ECS boards; `0x1022` = group 16 index 34 on
+MS-7525), so the record itself corroborates the identity.  The current rule
+refuses as soon as two titles satisfy the grammar; the record table is the
+discriminator it does not consult.  All three would answer standard `0x44` /
+bit 4 / `0x0010`.
+
+**Not fixed this round:** trying each title selector and accepting the unique
+record changes the identity rule for *all* 489 Award answers (the help selector
+is currently the second identity field), so it needs more than a tolerance.  It
+is a named gap, not vendor behaviour, and the evidence above is enough to
+implement it deliberately.
+
+#### 13.3.5 `AMI_BAD_CHAIN` — 2 images, 2 boards, 1 vendor — **image defect, not a VT-x negative**
+
+Both are `ORIG` copies; their `771` counterparts answer.
+
+```
+P5B-MX/WiFi-AP ORIG  512 KiB  part 0 @0x4FFF4  pre=0014:8000 → next @0x14
+   ... chain reaches @0x58EC4:  10 00 B5 EB FF FF 21 20 53 55 04 00 2D 45 DA EF ...
+   RomPartSize = 0xEFDA452D, far beyond the 0x80000 image: the link points
+   into data, not a part header.
+
+P5B-VM ORIG          1 MiB   same shape at @0xCFABC:
+   RomPartSize = 0x8296264D.
+```
+
+The chain's own links are the evidence; no analyser assumption is involved in
+the failure.  The 771 copies are *different builds* (382,870 and 304,693 bytes
+differ) whose chains are intact; they answer (`P5B-MX/WiFi-AP` `0x47`/bit 2
+`0x0004`, `P5B-VM` `0x2F`/bit 4 `0x0010`).  These are the only two pair
+disagreements in §13.5, and they are an image defect, not a derivation
+difference.  They are **not** counted as VT-x true negatives: the 771 copy of
+the same BIOS answers, so the board's firmware does carry the item; the defect
+is in the ORIG file's own chain.
+
+#### 13.3.6 `AWARD_NO_ITEM` — 2 images, 1 board, 1 vendor — **true negative**
+
+ECS NF650iSLIT-A(V1.0): the pool carries `Virtualization Technology` (group 10
+index 9, decoded `_EN_CODE.BIN` +0x4ECF); `_ITEM.BIN` is 7,952 B decoded and
+contains **0** records carrying that label with a non-zero mask; the 0x5000
+System BIOS (131,072 B, banner and page table present) contains **0** as well;
+the both-routes scan is negative, and the independent locator
+(`tools/bios/award_item.py`) also returns 0 candidates.  The string survives in
+the shared pool; no setup item uses it.  **True negative.**
+
+### 13.4 The two fixes, their fixtures, and their effect
+
+Both are rules, not vendor cases; both have a positive fixture and a negative
+control; neither weakens a gate.
+
+#### 13.4.1 The title grammar accepts `Intel VT`
+
+`VtxTitleIsVtx` now accepts the whole title `Intel VT` (optional `Intel(R) `
+or `Intel ` prefix), because that is the string ECS/ACER's AMI builds carry:
+`ACER G41T-AM` 0x21 part at ROM `0x87704` (packed 11,937 B, decoded 26,129 B)
+has `Intel VT` at decoded `+0xB72`, bytes `49 6E 74 65 6C 20 56 54`.  The
+matching is **whole-string**, so the adjacent `Intel VT-d` item (directed I/O,
+a different MSR) is not accepted.
+
+* Effect: **48 images answer** (46 ECS/ACER, 2 MSI MG43M; 20 boards, 2
+  vendors) that refused `AMI_NO_ITEM_STRING` before.  The group drops 59 → 11,
+  and all 11 remaining are the MSI true negatives above.
+* Fixtures: `ami_title_intel_vt.rom` (answers) and
+  `ami_title_intel_vt_d.rom` (still `AMI_NO_ITEM_STRING`); the existing
+  `ami_help_only.rom` and `ami_other_language.rom` remain negative controls.
+
+#### 13.4.2 The writer window ends at an instruction, and the AND mask is a bit rule
+
+Two independent shape assumptions in `AmiFindWriters` were constants:
+
+1. **Window end.**  The routine was bounded by the first raw `0xCB`/`0xC3`/
+   `0xCF` byte.  In the decoding, those bytes can be operands.  `P5KPL-AM-GB-0505`
+   is the measured case:
+   `66 B9 3A…` at decoded `0x6DEE`, then `26 F6 06 CB 6D 01` (a `test byte
+   [0x6DCB],1`) puts `0xCB` at `0x6E0B`; the raw window ended at `0x6E0C`, 16
+   bytes before the routine's own `0F 30` at `0x6E1C`.  The window now walks
+   instruction boundaries with the existing length decoder; if it meets an
+   opcode it cannot measure, the old byte scan bounds it from there.
+2. **AND mask.**  The code required the exact `24 F9` (`and al,0xF9`).  The
+   operation is "clear the VMX-enable bit (bit 2) and keep the lock bit (bit
+   0)"; `0xF9` and `0xFB` both do it, `0xFD` does not.  `P5W-0501` carries
+   `24 FB` at decoded `0x5AD2` and its `wrmsr` at `0x5AE7`; the old test
+   rejected it.  The rule is now the two bit positions, not the byte.
+
+* Effect: **32 images move**.  16 answer (`P5E-VM DO` 2, `P5KPL-AM IN/GB` 4,
+  `P5KPL-AM IN/GB/SI` 2, `P5KPL-SE` 2, `P31 NEO V2` 2, `P35NEO2-FR` 2,
+  `P5QL-E` 2); 16 reach the width gate and refuse there (`P5W` 2, `P5W DH
+  Deluxe` 8, `P5W_DH` 4, `P5N32-SLI SE Deluxe` 2).  `AMI_NO_WRITER` and
+  `AMI_WRITER_SHAPE` are retired from the corpus.
+* Fixtures: `ami_and_fb.rom` and `ami_window_immediate.rom` (answer);
+  `ami_and_fd.rom` still refuses `AMI_WRITER_SHAPE` (mask keeps bit 2), and
+  `ami_window_real_ret.rom` still refuses `AMI_NO_WRITER` (a real `retf`
+  genuinely ends the routine before the `wrmsr`).
+
+**Regression.**  Of the 1165 cores that answered before this round, **all 1165
+still answer with byte-identical** bank/index/bit/mask/token/checksum fields.
+The fixture matrix is **585 checks, 0 failures**; the LH5 differential is **75
+parts byte-identical, 1 rejected by both decoders**.
+
+### 13.5 The four cross-checks
+
+**(a) ORIG/771 pairs.**  Pairing is strict: same archive, same member basename
+(other than the `ORIG`/`771` directory), one image each.  **594 pairs in 521
+archives** (532 archives carry both an ORIG and a 771 member; 545 in-scope
+archives are multi-image).  **592 of 594 agree on every one of 15 compared
+fields** (verdict, reason, core, bank, index, bit, mask, token, checksum kind,
+coverage start/end/covers, Award status, item source).  The **2 exceptions are
+the broken-chain ORIG files of §13.3.5**: the ORIG's own part link points into
+data and the 771 build's chain is intact.  A derivation difference would show
+up as a pair that agrees on structure but not on a bit; none does.
+
+**(b) Duplicate SHA-256.**  1287 images contain **1245 unique contents**; 81
+images fall in 39 duplicate groups (42 extra copies; the 1288-core count adds
+one group and one record from the two-core file).  **All duplicates give
+identical verdicts and identical derived fields** — 0 differences.  This is a
+driver/join check as much as an analyser one: same bytes must not depend on the
+archive they came from.
+
+**(c) Per-codebase Award consistency.**  The check is: *same codebase
+fingerprint ⇒ same mask*.  Fingerprint = item source, label selector, help
+selector, status, option min/max, record offset in the module, label offset in
+the string module, and version.  **132 fingerprints, 0 scatter** in index or
+mask; the weaker board + selector + status grouping gives **198 groups, 0
+scatter**.  Abit, the hardest vendor, splits exactly as §12.4 predicted:
+
+| codebase | images | label / help | record | answer | loops |
+|---|---:|---|---|---|---|
+| AW9D | 4 | `0x0A09` / `0x0A0A` | `0x1238` | `0x44` / `0x0080` | `0x44–0x7C` |
+| IP35 Pro, IP35/IP35-E, IP35P, IP35PRO XE, IP35V, IX38 GT3, IX38 QuadGT, IX48 GT3 | 44 | `0x0A09` / `0x0A0A` | `0x10F1–0x1598` | `0x44` / `0x0010` | `0x10–0x2D` |
+| IB9 | 2 | `0x0A09` / `0x0A0A` | `0x148F` | `0x62` / `0x0080` | `0x62–0x7C` |
+| Fatal1ty FP-IN9 SLI, I-N73H | 6 | `0x0A08` / `0x0A09` | `0x1541–0x16E1` | `0x44` / `0x0010` | `0x10–0x2D` |
+| IN9 32X-MAX | 2 | `0x0A08` / `0x0A09` | `0x1451` | `0x50` / `0x0010` | `0x10–0x2D` |
+
+Same label, same help, same status `0x0000` and three different masks — and the
+split is stable inside each record-offset codebase across every version.  A
+vendor table would scatter; the record does not.
+
+**(d) Boundary sanity.**  **0 implausible derived values** in 1229 answers:
+every bit is 0–7; every mask is non-zero and contiguous; every mask equals
+`((1 << popcount(mask)) - 1) << bit` and the bit is its lowest set bit; no
+standard or extended index exceeds `0x7F`.  The one class the brief asks to
+list — *extended index inside the classic range* — occurs **411 times on 206
+boards** (extended indices `0x1A–0x3F`; the full extended range is
+`0x1A–0x6B`, standard `0x1B–0x62`).  It is **not** an error: the extended bank
+is selected by ports `0x72/0x73` and the index is `logical_byte - 0x80`
+(`docs/CMOS_TOGGLE_DESIGN.md` §2.4, proved by the reader at `F000:A53D`), so
+extended index `0x1A` is a legitimate byte of the second bank, not a collision
+with standard `0x1A`.  The values are listed here for audit rather than
+suppressed; the analyser already requires the `cmp al,0x80`/`out 0x72`/`out
+0x73` route in RUN_CSEG before it will hand back an extended answer.
+
+### 13.6 The definitive statement
+
+> **Coverage.**  Of the **1287** in-scope legacy BIOS images in the archive
+> (**1288** firmware cores) from **10** vendors, the VT-x ROM analyser answers
+> **1228 images / 1229 cores (95.4%)** with a derived CMOS bank/index/bit/mask
+> and an explicit checksum status: all **740** AMI answers are covered by the
+> image's own `0x3E/0x3F` sum; **399** of the **489** Award answers are covered
+> by a located checksum loop and **90** lie outside the loop the image carries
+> (a flip is checksum-free).  **59 images refuse** for six named reasons:
+> **28** AMI width-cross-check ambiguity, **11** AMI absent item title, **10**
+> AMI checksum locator, **6** Award multi-selector ambiguity, **2** AMI broken
+> part chain, **2** Award absent item record.  **13 refusals are evidenced true
+> negatives** (no item title / no item record); **2 are defective ORIG images**
+> whose part chain points into data (their 771 copies answer); **44 are named
+> gaps, not guesses**, and 28 of those are one conservative AMI gate that is
+> deliberately not weakened.  No crash, no timeout; **29.8 s** for the whole
+> corpus, slowest image **70 ms**; every image's SHA-256 was unchanged and
+> re-verified after the run.  ORIG/771 pairs agree on every derived field in
+> **592 of 594** pairs (the two exceptions are defective ORIG images); duplicate
+> contents agree in all **39** groups; Award codebases do not scatter (**132**
+> fingerprints, **0** scatter).  What is **not** proved: that the derived bit
+> matches a live setup menu on these 1228 images — the evidence is the image's
+> own token, record and checksum loops; the on-hardware mechanism (a live CMOS
+> dump, a menu trace, `rdmsr(0x3A)`) is unproven for all of them.
+
+A shorter README form:
+
+> **The VT-x analyser on the downloaded archive:** 1287 in-scope legacy BIOS
+> images, 1288 cores, 10 vendors.  **1228 images (95.4%) answer** with a
+> derived CMOS byte/bit and a checksum status (AMI 740/740 covered by
+> `0x3E/0x3F`; Award 399 covered, 90 checksum-free).  **59 refuse for six
+> named reasons: 13 evidenced true negatives, 2 defective ORIG images and 44
+> named gaps**, 28 of them a single conservative AMI width gate.  No crashes or
+> timeouts; 29.8 s and a 70 ms slowest image; every SHA-256 unchanged and
+> re-verified.  ORIG/771 pairs agree in 592/594 (the two exceptions are
+> broken-chain ORIG images), duplicate contents agree in all 39 groups, and
+> Award codebases do not scatter.
+
+### 13.7 Reproduction
+
+```
+# manifest: 1287 entries, absolute image paths, every field of
+# tmp/bios_all/image_list_in_scope.json
+python tmp/fc/make_manifest.py
+
+# the run (cwd = the repo worktree; no --fseg, 60 s per image)
+python tools/bios/corpus_vtx_analyse.py \
+    --manifest tmp/fc/manifest_all.json \
+    --out tmp/fc/results_p1.json --markdown tmp/fc/results_p1.md \
+    --timeout 60
+
+# per-image rows (the committed CSV is docs/VTX_ROM_CORPUS_ROUND8.csv)
+python tmp/fc/summary.py
+```
+
+The driver hashes each image before and after its analysis and fails if it
+changes; all 1287 `rom_unchanged` flags are true.  The independent post-run
+re-hash is `python tmp/fc/rehash.py` — 1287 files, 0 mismatches, 4.9 s.  The
+fixture matrix is `python tools/bios/test_vtx_analyser.py` — **585 checks, 0
+failures**.  The corpus itself is the `tmp/bios_all/` junction to `E:`; it was
+not moved, copied or written, and no ROM is committed.
+
+### 13.8 What remains unproven
+
+* **The on-hardware mechanism.**  For these 1228 answers the derived bit is
+  read from the image's token → MSR-0x3A writer (AMI) or ItemAward record
+  (Award) and its checksum status from the image's own loop.  That is not a
+  live menu trace, a CMOS dump, or an `rdmsr(0x3A)` on each board.  The write
+  design (`docs/CMOS_TOGGLE_DESIGN.md`) is deliberately gated on exactly that
+  live confirmation, and no board in this corpus has it; the derivation is
+  **[proved from the image]**, the hardware mechanism is **[unproven]** here.
+* **The 44 gap images.**  They are named and evidenced above; none is a
+  guessed answer.  Closing them needs a new gate witness (28), a table scan
+  outside the SLAB (10), or a selector enumeration in the Award identity rule
+  (6) — not a tolerance, and not a reason to weaken a gate to hit 100%.
+* **The 11 MSI true negatives.**  The search is a fixed English title grammar;
+  a title in words none of its spellings covers would be indistinguishable from
+  absence.  The same part decodes cleanly, so this is not a decoder gap.
+* **The two broken ORIG images.**  Their intended content is not claimed; the
+  771 copies of the same BIOS answer.
+* **Out of scope by the mechanism, not by difficulty:** 2 UEFI-flagged images
+  and 155 32-bit-era images (the `INVENTORY.md` scope rule), as stated in
+  `docs/VTX_ROM_ANALYSER.md` §11.
+
+
