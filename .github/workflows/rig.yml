@@ -73,13 +73,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Bochs: baseline + the seven patches, built with the host's GCC.  Cached by
+  # Bochs: baseline + the eight patches, built with the host's GCC.  Cached by
   # the exact baseline commit + patch hashes + the configure-line version
   # literal.  This is the slow part on a cold cache (about 3-6 minutes); a warm
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 7 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 8 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -143,7 +143,7 @@ jobs:
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 7 || { echo "expected 7 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 8 || { echo "expected 8 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 7 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 8 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -913,19 +913,32 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # Boot: Linux 2-CPU arm.  Replaces the missing Clover /init arm: the kernel
-  # must boot under VMX and bring both vCPUs up.
+  # Boot: Linux 2-CPU arm.  Replaces the missing Clover /init arm: the loader
+  # publishes boot_params (cmdline, e820, ACPI RSDP, initrd, screen_info), the
+  # kernel boots under VMX from the initramfs and brings both vCPUs up, the
+  # guest init runs and prints GUEST: DONE, and the same boot paints tty0 into
+  # the Bochs VBE framebuffer so BX_VGA_RGB can capture it.
+  #
+  # GATING since 2026-12-08.  Hosted history, recorded in docs/CI.md:
+  #   * the 2026-12-07 runs compiled for the runner compiler's default target
+  #     (x86-64-v3/BMI2) and died on SHLX/SARX before any printk reached the
+  #     console - fixed by CONFIG_MCORE2 plus build-time assertions;
+  #   * 47998966971 (c8e7a77) booted the kernel to a VFS panic: the loader
+  #     published ramdisk_image/ramdisk_size but left
+  #     boot_params.hdr.type_of_loader zero, and the kernel discards an initrd
+  #     whose loader field is zero (arch/x86/kernel/setup.c,
+  #     early_reserve_initrd/reserve_initrd);
+  #   * 48081617616 (fd871d9) is the first run with the type_of_loader fix, the
+  #     PCI VGA and the fbcon assertions: the kernel accepted the initramfs,
+  #     ran /init, the guest printed GUEST: DONE and the assertion step exited
+  #     0 with an empty assertion-errors.txt.  continue-on-error was removed
+  #     after that run, so from now on a regression here is a red `rig` gate.
   # ---------------------------------------------------------------------------
   boot-linux-2cpu:
-    name: boot Linux 2-CPU guest - EXPERIMENTAL, not required (guest boot unverified)
+    name: boot Linux 2-CPU guest - kernel, initramfs, /init, fbcon
     needs: [bochs, ovmf, kernel]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The guest infrastructure builds, but no CI run has booted the real
-    # kernel end to end yet.  docs/CI.md records the loader defects that
-    # blocked it and their fix.  Keep the arm visible without turning the
-    # required rig gate red until a run's own assertions pass.
-    continue-on-error: true
 
     steps:
       - name: Check out the pushed commit
@@ -963,7 +976,13 @@ jobs:
           # S3 arm), and this arm only needs SMP: run the S3-off x2APIC
           # firmware.  The x2APIC arm asserts the x2APIC evidence from it.
           cp rig/ovmf/OVMF-ci-x2.fd rig/ovmf/OVMF.fd
-          bash .github/scripts/run-rig.sh --cpu 2 --mode linux \
+          # --pci-vga: without a PCI VGA adapter the firmware has no GOP, the
+          # loader can only describe VGA text mode, and the kernel ends up on
+          # "Console: colour dummy device" with no fb0 - the screenshot is then
+          # impossible, not just missing.  assert-rig.ps1 asserts the GOP's VESA
+          # LFB and fbcon, and cross-checks the geometry BX_VGA_GEOM reads
+          # against the mode the loader published.
+          bash .github/scripts/run-rig.sh --cpu 2 --mode linux --pci-vga \
             --guest rig/guest/guest-normal.bin \
             --marker "GUEST: DONE" --timeout 600 2>&1 | tee rig/run-rig.log
 
@@ -1023,18 +1042,55 @@ jobs:
           if [ -s rig/assertion-evidence.txt ]; then
             echo "::notice title=RIG EVIDENCE::$(tr '\n' ' ' < rig/assertion-evidence.txt | cut -c1-1900)"
           fi
-      - name: Convert the framebuffer capture if the guest painted one
+      - name: Convert the framebuffer capture, and assert it is not a flat frame
         if: always()
         run: |
           set -uo pipefail
-          if [ -s rig/vga.rgb ]; then
-            # 1280x800x32 is the OVMF GOP mode run-rig.sh captures; the loader
-            # logs the geometry it actually put in screen_info, so a mismatch is
-            # visible in com1.out next to this artifact.
-            python3 tools/raw2png.py rig/vga.rgb rig/vga.png 1280 800 32 \
-              && ls -l rig/vga.png || echo "raw2png failed"
+          # Bochs patch 0008 makes BX_VGA_RGB read the frame through the VGA
+          # adapter's own mem_read() and its *live* LFB window (get_lfb_base())
+          # instead of a generic physical read of the base the geometry names.
+          # Measured before that patch (rig run 48081617616, 2026-12-08): the
+          # Linux guest re-assigns the VGA's PCI BAR from 0x80000000 to
+          # 0xC0000000 while it enumerates the bus, so the geometry's base was
+          # decoded by nothing and the whole 4,096,000-byte frame read 0xFF.
+          # A flat frame is now a *failure* with a name in bochs.log
+          # ("capture FAILED (FLAT-FRAME)"), not a white PNG and not a warning:
+          # with the hook fixed, a flat capture means the arm has no screen and
+          # its evidence must not be reported as one.
+          fail() {
+            echo "::error title=$1::$2"
+            exit 1
+          }
+          if [ ! -s rig/vga.rgb ]; then
+            fail "NO FRAMEBUFFER CAPTURE" "rig/vga.rgb is missing; BX_VGA_RGB (Bochs patch 0008) writes it every second, so a missing frame means the hook did not run or refused to publish a flat frame (see the FLAT-FRAME line in rig/bochs.log)"
+          fi
+          if [ ! -s rig/vga-geom.txt ]; then
+            fail "NO CAPTURE GEOMETRY" "rig/vga-geom.txt is missing"
+          fi
+          geom="$(sed -n 's/^vga-geom=\([0-9][0-9]*\)x\([0-9][0-9]*\)x\([0-9][0-9]*\),0x[0-9A-Fa-f][0-9A-Fa-f]*$/\1 \2 \3/p' rig/vga-geom.txt)"
+          if [ -z "$geom" ]; then
+            fail "BAD CAPTURE GEOMETRY" "$(cat rig/vga-geom.txt)"
+          fi
+          set -- $geom
+          if python3 - "$1" "$2" "$3" <<'PY'
+          import sys
+          from collections import Counter
+          data = open('rig/vga.rgb', 'rb').read()
+          top = Counter(data).most_common(1)[0]
+          pct = 100.0 * top[1] / max(1, len(data))
+          print("vga.rgb: %d bytes; dominant byte 0x%02x covers %.2f%%" % (len(data), top[0], pct))
+          # A screen with a console on it is nowhere near uniform.  >99% one
+          # byte means the hook read an address nothing answers for, and patch
+          # 0008 makes that case write no file at all.
+          sys.exit(1 if pct > 99.0 else 0)
+          PY
+          then
+            python3 tools/raw2png.py rig/vga.rgb rig/vga.png "$1" "$2" "$3"
+            ls -l rig/vga.rgb rig/vga.png
+            echo "::notice title=FRAMEBUFFER CAPTURE::$(stat -c%s rig/vga.png) B PNG at $1x$2x$3"
           else
-            echo "no framebuffer capture (the guest did not reach a framebuffer console)"
+            rm -f rig/vga.png
+            fail "FLAT FRAME" "BX_VGA_RGB returned a frame that is one byte value everywhere (see the dominant-byte line above and the FLAT-FRAME line in rig/bochs.log). No PNG is published: a flat frame is not a screen."
           fi
 
       - name: Upload the serial captures and Bochs log
@@ -1430,6 +1486,17 @@ jobs:
               -OutDir "out/gpt-autotest$mode" `
               -Defines "SSE42HV_BOOTMENU_INSTALL_AUTOTEST=$mode"
           }
+          #
+          # The configuration round-trip build: no keyboard, it writes
+          # Timeout=4/DefaultEntry=2 through the same ConfigSave() the settings
+          # screen uses on the first run and requires them back on the second.
+          # TEST-ONLY, like the installer autotests above.
+          #
+          ./.github/scripts/build-bootmenu.ps1 `
+            -EdkRoot (Resolve-Path edk2).Path `
+            -RepoRoot (Resolve-Path .).Path `
+            -OutDir "out/gpt-config-autotest" `
+            -Defines "SSE42HV_BOOTMENU_CONFIG_AUTOTEST=1"
 
       # docs/ISA_BASELINE.md: the image assembled below must not carry an
       # instruction the target cannot execute (the driver's guest-mode probes
@@ -1478,6 +1545,7 @@ jobs:
             out/gpt-autotest1/
             out/gpt-autotest2/
             out/gpt-autotest4/
+            out/gpt-config-autotest/
           if-no-files-found: error
           retention-days: 14
 
@@ -1816,30 +1884,66 @@ jobs:
           python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
             --bootmenu rig/bootusb/gpt-autotest4/Sse42HvBootMenu.efi \
             --out rig/gpt/stick-repair.img --no-blob-check
-          sha256sum rig/gpt/*.img rig/bootusb/gpt-autotest*/Sse42HvBootMenu.efi
+          #
+          # The SHIPPED menu on a stick: the bypass arm boots this against a
+          # patched target and asserts the menu's own HYPERVISOR BYPASSED
+          # banner, and the bad-config arm boots it against a hand-broken
+          # configuration file to prove the fail-open parsing.
+          #
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
+            --bootmenu "$MENU" --out rig/gpt/stick-boot.img --no-blob-check
+          #
+          # The configuration round-trip stick: the test-only config autotest
+          # firmware, plus one extra loader so DefaultEntry=2 resolves to a real
+          # entry (`\shellx64.efi` is a candidate path; the bytes are the
+          # probe payload, not a shell).
+          #
+          python3 hw/release/mk_bootusb.py --driver "$DRIVER" \
+            --bootmenu rig/bootusb/gpt-config-autotest/Sse42HvBootMenu.efi \
+            --extra "shellx64.efi=rig/bootusb/bootusb/Sse42HvProbePayload.efi" \
+            --out rig/gpt/stick-config.img --no-blob-check
+          sha256sum rig/gpt/*.img rig/bootusb/gpt-autotest*/Sse42HvBootMenu.efi \
+            rig/bootusb/gpt-config-autotest/Sse42HvBootMenu.efi
 
       # ------------------------------------------------------------------
-      # Arm 10+11: the boot menu's rescan after a USB backing-file swap.
+      # Arm 10+11: the boot menu's DEEP rescan after a USB backing-file swap.
       #
-      # The menu's R/Esc rescan re-runs OpenVolumes() but does no
-      # ConnectController and no USB re-enumeration, so the documented
-      # guidance is "attach both media at power-on".  The open question was
-      # whether swapping an ALREADY ENUMERATED device's BACKING FILE is
-      # enough - the device stays present, only its contents change.  Patch
-      # 0007 adds the `usbswap` debugger command so a probe can make exactly
-      # that swap with the guest stopped, press r, and read the menu's own
-      # marker stream.
+      # The rescan used to re-run OpenVolumes() only: it re-read the block
+      # device (the volume label followed the new image) but EnhancedFatDxe's
+      # mounted FAT_VOLUME kept the root directory it read at mount, so the
+      # entry list stayed stale - and in the reverse direction the menu even
+      # offered a file the new medium no longer contained.  The menu's R/Esc is
+      # now a deep rescan, in two ordered halves:
       #
-      # The measured answer (2026-12-08, local Windows Bochs and hosted run
-      # 47980022017 on cef8a60, where this job was green): the
-      # rescan re-reads the BLOCK device (the volume label changes to the new
-      # image's) but the firmware's mounted FAT volume still serves the OLD
-      # file list.  A backing-file swap is therefore NOT equivalent to media
-      # attached at power-on, and the "attach both at power-on" guidance is
-      # not pessimistic.  These arms assert that measured behaviour in both
-      # directions; if the firmware ever starts re-reading the FAT volume the
-      # verdict becomes `new-content` and the arm goes red with the evidence
-      # instead of silently changing.
+      #   ConnectAllDrivers()  ConnectController(handle, NULL, NULL, TRUE) on
+      #                        every handle, what BDS does as "connect all".
+      #                        This is the half that can bind a driver to a
+      #                        device the firmware had not enumerated.
+      #   RemountVolumes()     DisconnectController() then ConnectController()
+      #                        on every volume, so EnhancedFatDxe's Stop()
+      #                        frees the cached volume and Start() reads the
+      #                        medium again.  This is the half that fixes
+      #                        same-device-new-contents (the emulated swap).
+      #
+      # Patch 0007 adds the `usbswap` debugger command so a probe can replace a
+      # backing file behind an already-enumerated device with the guest stopped.
+      #
+      # These arms assert the measured behaviour in both directions and name
+      # the mechanism: --expect deep requires the label AND the entry list to
+      # follow the new medium together with the menu's own `rescan connect-all`
+      # line, a `rescan remount ... disconnect=Success connect=Success` line
+      # for the swapped volume, and `rescan done ... refused=0 failed=0`.  A
+      # build that loses the mechanism goes red even if some other layer
+      # happens to refresh the list.  The OLD expectation (`--expect
+      # label-only`) now fails, which is the measured regression proof in the
+      # other direction (see docs/CI.md).
+      #
+      # What these arms do NOT measure: a real DEVICE hot-plug.  `usbswap`
+      # replaces a backing file behind an already-enumerated device - no USB
+      # disconnect/connect happens - so the re-enumeration half runs and is
+      # logged, but a NEW device can only appear if the firmware's USB stack
+      # supports hot-plug, which is unmeasured on the board.  "Attach both
+      # media at power-on" remains the reliable path.
       # ------------------------------------------------------------------
       - name: Build the two USB backing-file images (same geometry, different file set)
         run: |
@@ -1864,30 +1968,34 @@ jobs:
             --layout rig/swap/stick-payload.json --expect-extra shellx64.efi > /dev/null
           sha256sum rig/swap/*.img
 
-      - name: Arm 10+11 - rescan after a USB backing-file swap (both directions)
+      - name: Arm 10+11 - deep rescan (connect-all + FAT remount) after a USB backing-file swap
         run: |
           set -euo pipefail
           chmod +x rig/bochs/bochs
-          # Direction 1: empty stick -> installer stick.  If the rescan saw the
-          # new file system, entry 1 (\shellx64.efi) would appear.
+          # Direction 1: empty stick -> installer stick.  The deep rescan must
+          # follow the new medium: entry 1 (\shellx64.efi) appears, the menu's
+          # connect-all + remount evidence is clean, and Enter then boots that
+          # entry THROUGH the volume the rescan just tore down and re-mounted -
+          # the boot-volume case, proven by the payload's own COM1 marker.
           python3 hw/bochs/probe_usbswap.py \
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --image-a rig/swap/stick-empty.img --label-a SSE42HV \
             --image-b rig/swap/stick-payload.img --label-b INSTALL \
-            --new-entry '\shellx64.efi' --expect label-only \
+            --new-entry '\shellx64.efi' --expect deep --boot-entry \
             --out-dir rig/swap --tag swap-forward --seconds 300 --boot-deadline 200
-          # Direction 2: installer stick -> empty stick.  If the rescan saw the
-          # new file system, the old \shellx64.efi entry would disappear; the
-          # measured result is that it stays, now labelled with the new volume.
+          # Direction 2: installer stick -> empty stick.  This is the stale
+          # entry bug: \shellx64.efi was listed before and must NOT be listed
+          # after the deep rescan.  The old label-only behaviour kept serving
+          # it, labelled with the new volume.
           python3 hw/bochs/probe_usbswap.py \
             --bochs "$PWD/rig/bochs/bochs" \
             --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
             --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
             --image-a rig/swap/stick-payload.img --label-a INSTALL \
             --image-b rig/swap/stick-empty.img --label-b SSE42HV \
-            --old-entry '\shellx64.efi' --expect label-only \
+            --old-entry '\shellx64.efi' --expect deep \
             --out-dir rig/swap --tag swap-reverse --seconds 300 --boot-deadline 200
 
       - name: Arm 1+2 - a GPT disk with an ESP boots with no stick (ATA and USB)
@@ -1950,7 +2058,7 @@ jobs:
             --require 'stage1=0 vbr=0 files=0' \
             --require 'uefi=yes verdict=healthy'
 
-      - name: Arm 10 - a same-size ESP rewrite is ESP files differ, and repair restores it
+      - name: Arm 10 - a same-size ESP rewrite is HYPERVISOR BYPASSED, and repair restores it
         run: |
           set -euo pipefail
           # The target's menu is the mode-1 test build and the mode-4 stick
@@ -1964,7 +2072,7 @@ jobs:
             --stick rig/gpt/stick-repair.img --target rig/gpt/target.img \
             --out-dir rig/gpt --tag repair-align --seconds 300 \
             --stop-on 'SSE42HV-INSTALL: autotest done' \
-            --require 'autotest verify-before-repair verdict=ESP files differ' \
+            --require 'autotest verify-before-repair verdict=HYPERVISOR BYPASSED' \
             --require 'autotest repair verified=1 files=1' \
             --require 'autotest verify-after-repair verdict=healthy'
 
@@ -1987,8 +2095,8 @@ jobs:
             --path 'EFI/BOOT/BOOTX64.EFI' --replace-with rig/gpt/bootx64.same-size \
             --json rig/gpt/patch.json
 
-          # The pre-repair verify must report the content-mismatch state and
-          # name BOOTX64.EFI; the repair must rewrite exactly one file; the
+          # The pre-repair verify must report HYPERVISOR BYPASSED and name
+          # BOOTX64.EFI; the repair must rewrite exactly one file; the
           # post-repair verify must be healthy again.  --forbid makes "healthy"
           # before the repair a hard failure, so reverting the content compare
           # turns this arm red instead of silently passing.
@@ -2000,10 +2108,80 @@ jobs:
             --out-dir rig/gpt --tag repair-patched --seconds 300 \
             --stop-on 'SSE42HV-INSTALL: autotest done' \
             --forbid 'autotest verify-before-repair verdict=healthy' \
-            --require 'autotest verify-before-repair verdict=ESP files differ' \
-            --require 'autotest verify-before-repair .*detail=.*BOOTX64[.]EFI differs [(]boot loader replaced[?][)]' \
+            --require 'autotest verify-before-repair verdict=HYPERVISOR BYPASSED' \
+            --require 'autotest verify-before-repair .*detail=.*HYPERVISOR BYPASSED - \\EFI\\BOOT\\BOOTX64[.]EFI was replaced [(]size/digest mismatch[)]' \
             --require 'autotest repair verified=1 files=1' \
             --require 'autotest verify-after-repair verdict=healthy'
+
+      - name: Arm 12 - the menu itself reports a bypassed chain and will not auto-boot it
+        run: |
+          set -euo pipefail
+          # The SAME patch as Arm 10, but booted with the SHIPPED menu instead
+          # of the installer autotest: this is the user's scenario - the disk's
+          # ESP has our other files, its \EFI\BOOT\BOOTX64.EFI does not match
+          # the menu that is running, and the timeout must not boot it.
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-boot.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag menu-bypassed --seconds 300 \
+            --stop-on 'timeout - every entry is bypassed' \
+            --require 'HYPERVISOR BYPASSED: entry 1 volume=.* - \\EFI\\BOOT\\BOOTX64[.]EFI was replaced' \
+            --require 'HYPERVISOR BYPASSED: \\EFI\\BOOT\\BOOTX64[.]EFI was replaced [(]size/digest mismatch[)] - this disk will boot without the hypervisor' \
+            --require 'bypass check: 1 bypassed chain\(s\).*the timeout will not boot one' \
+            --require 'timeout - every entry is bypassed' \
+            --forbid 'timeout - booting entry'
+          # Put the target back so the uninstall arm starts from an installed
+          # disk whose menu is the mode-4 build it expects.
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-repair.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag bypass-repaired --seconds 300 \
+            --stop-on 'SSE42HV-INSTALL: autotest done' \
+            --require 'autotest repair verified=1' \
+            --require 'autotest verify-after-repair verdict=healthy'
+
+      - name: Arm 13 - the configuration round trip (set, power cycle, restored)
+        run: |
+          set -euo pipefail
+          # First boot: no configuration file.  The test-only firmware first
+          # plants a deliberately broken file (Timeout=banana, an empty
+          # DefaultEntry, an unknown key), requires the parser to log the
+          # fallbacks and keep the defaults, then writes Timeout=4 /
+          # DefaultEntry=2 through the same ConfigSave() the C screen uses,
+          # reads it back, and halts.  The target disk is attached so
+          # DefaultEntry=2 resolves to the extra shell entry.
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-config.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag config-write --seconds 300 \
+            --stop-on 'SSE42HV-BOOTMENU: config-autotest done' \
+            --require 'config: .*BOOTMENU[.]CFG absent - using defaults' \
+            --require "config: Timeout='banana' is not a whole number of seconds - using 10" \
+            --require 'config: DefaultEntry is empty - using entry 1' \
+            --require "config: ignoring unknown key 'Bogus'" \
+            --require 'config-autotest PASS [(]broken file ignored, defaults kept[)]' \
+            --require 'config: saved \\SSE42HV\\BOOTMENU[.]CFG .*timeout=4 default=2' \
+            --require 'config-autotest first run: wrote timeout=4 default=2 saved=1' \
+            --require 'config-autotest PASS [(]file created[)]'
+
+          # Second boot, SAME image file: the values must come back from the
+          # file, and the configured default must resolve to entry 2.
+          python3 hw/install/probe_gptboot.py \
+            --bochs "$PWD/rig/bochs/bochs" \
+            --bios "$PWD/rig/bochs/bios.bin-1.16.0" \
+            --vgarom "$PWD/rig/bochs/VGABIOS-lgpl-latest.bin" \
+            --stick rig/gpt/stick-config.img --target rig/gpt/target.img \
+            --out-dir rig/gpt --tag config-read --seconds 300 \
+            --stop-on 'SSE42HV-BOOTMENU: config-autotest done' \
+            --require 'config: loaded timeout=4 default=2 from \\SSE42HV\\BOOTMENU[.]CFG' \
+            --require 'config: DefaultEntry=2 -> entry 2' \
+            --require 'config-autotest second run: restored timeout=4 default=2 -> PASS'
 
       - name: Arm 6+7 - uninstall restores the code area, and stage 1 is gone
         run: |

@@ -9,6 +9,17 @@ author; provenance and the licensing caveat are in
 [`docs/logo/README.md`](docs/logo/README.md).  It is an asset, not a
 verification result.*
 
+![The Sse42Hv boot manager at 1024x768: the logo, the hypervisor status block, the volume/entry table, the styled key line and the centred countdown](docs/screenshots/bootmenu-1024x768x32.png)
+
+*What the boot manager looks like on a legacy-BIOS machine: one screen, the
+two Helvetica faces, the volume/entry table, the countdown and the two-line
+footer, with the `[A] Install` / `[C] Config` key runs of the current build
+(`23318bd`).  Captured through Bochs patch `0008`; provenance and the
+`HYPERVISOR BYPASSED` banner are in
+[`docs/screenshots/README.md`](docs/screenshots/README.md), and the install,
+verify and settings screens are embedded in
+[`docs/INSTALL_FLOW.md`](docs/INSTALL_FLOW.md).*
+
 A hypervisor that runs as a UEFI DXE driver on first-generation Intel VT-x
 hardware and uses virtualization to present a CPU that looks newer than the
 silicon actually is.
@@ -33,9 +44,18 @@ mass-storage device and as an ATA disk) before it is attached:
 
 **[github.com/ejtagle/Sse42Hv/releases/latest](https://github.com/ejtagle/Sse42Hv/releases/latest)**
 - asset `Sse42Hv_BootUSB.img` (+ `.sha256`), tag `usb-<date>-<short-sha>`.
+- the same image compressed, `Sse42Hv_BootUSB.img.zip` or
+  `Sse42Hv_BootUSB.img.xz` (each with its own `.sha256`), for a ~1 MiB download
+  instead of 257 MiB.  Rufus writes either archive directly in DD mode; the
+  plain `.img` stays the canonical artifact, and `.img.sha256` describes the
+  uncompressed bytes.  Both routes are spelled out in
+  [`hw/release/README.md`](hw/release/README.md) ("Compressed downloads").
 
 Write it **in raw/DD mode** (Rufus: choose the `.img`, keep *DD image*; Linux:
-`dd if=Sse42Hv_BootUSB.img of=/dev/sdX bs=4M conv=fsync`).  The chain is
+`dd if=Sse42Hv_BootUSB.img of=/dev/sdX bs=4M conv=fsync`).  Rufus also accepts
+the `.zip`/`.xz` archives directly - it decompresses them into the same DD
+write - and extracting an archive and writing the `.img` it contains is always
+safe.  The chain is
 
 ```
 BIOS -> MBR -> FAT32 boot sector -> EFILDR20 (patched DUET, our firmware) ->
@@ -681,50 +701,43 @@ which the band rejects, so the rig keeps the conservative constant by design.
 
 The CI rig also builds a real Linux 6.10.14 guest from the pinned kernel.org
 tarball plus `hw/ci/guest/x86_64_ci.config`, with a libc-free initramfs built
-from `hw/ci/guest/init.c`, and carries experimental 2-CPU, x2APIC and 2-vCPU
-S3 boot arms.  Those three arms are **not green and are not part of the
-required gate**.  Their two recorded blockers were re-read against the run's
-own annotations and both attributions were wrong: the loader *does* dispatch
-(the COM1 capture contains `[SELFTEST]` lines), and the kernel never booted
-because `IsElf64()` read `e_machine` at the wrong ELF offset while
-`BootVmlinux()` never called `ExitBootServices`.  With both fixed, the
-2-vCPU S3-armed firmware reaches the deferred gate, passes it (no refusal, no
-POST `0xE3`), VMLAUNCHes the BSP and reports `S3 ARMED`; the copy-sync
-refusal recorded earlier is traced to a real missing publish of the AP park
-addresses on the PI S3 path, also fixed.
+from `hw/ci/guest/init.c`.  The 2-CPU arm is **green and gating since
+2026-12-08** (run `48081617616`, commit `fd871d9`): the loader hands the kernel
+a complete `boot_params`, the kernel boots under VMX, accepts the initramfs,
+brings both vCPUs up, runs `/init`, and the guest prints `GUEST: DONE`.  The
+captures are
+[`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com1.txt)
+and
+[`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`](docs/logs/rig-linux-2cpu-run-48081617616-com2.txt).
+The x2APIC and S3 arms are still `continue-on-error`/EXPERIMENTAL.
 
-A third blocker then surfaced in run `47809771183`, and its recorded
-diagnosis is corrected here: the kernel did **not** execute a single
-instruction.  A Linux x86-64 vmlinux is linked with
-`ENTRY(phys_startup_64)`, so its ELF `e_entry` is **physical** (`0x10000000`
-for `CONFIG_PHYSICAL_START=0x10000000`, which is what the loader logged);
-`BootVmlinux()` subtracted the kernel-map base from it once more and jumped
-to `0x90000000`, an address outside the guest's RAM and covered by no
-PT_LOAD segment.  The guest executed exactly what it was told to execute, so
-the defect is in the harness, not in the hypervisor and not in the kernel.
-It was reproduced locally with the same OVMF variant, the same driver and the
-same Bochs model using an ELF64 with the CI kernel's metadata (physical
-`e_entry`, `phnum=5`): `*** GUEST TRIPLE FAULT *** rip=0x90000000
-rsp=0x30FF0 cr0=0x80010033 cr3=0x3FC01000 cr4=0x2668`, `VMCS rip=0x90000000
-cs=38 ar=A09B`, `phys @0x90000000: FF ...`, ending in the same
-`FATAL-HALT: code=0xEE reason=2 field=0` line the CI capture's COM2 tail
-shows.  The fix translates the entry in one place (`ElfEntryToPhysical()`),
-refuses to jump unless the result is inside a PT_LOAD segment that was just
-loaded, uses that address for the jump and for `boot_params.code32_start`,
-self-tests the translation on every boot, and is enforced by
-`tools/loader_entry_check.py` in the required `verify` gate.  With the fix,
-the rebuilt firmware reports `[SELFTEST] ELF entry translation: 6/6 vectors
-OK`, `[SELFTEST] vmlinux: jump -> 0x0000000010000000
-(e_entry=0x0000000010000000)` and the image prints its marker at the entry;
-a `startup_64`-shaped image prints `ABCDEFGH` - entry fetch, `wrmsr
-MSR_GS_BASE`, its own CR3, a jump to the kernel-map virtual alias, CR4, EFER,
-CR0 and a CPUID - with no `GUEST TRIPLE FAULT`, no `FATAL-HALT` and no
-`VM-entry failed` on COM2.  In other words the hypervisor's CR/MSR handling
-is not what stopped the boot.  No row in the verified table below comes from
-those arms: the real kernel is still not built on the development host, no CI
-run has booted it yet, and the arms remain
-`continue-on-error`/EXPERIMENTAL.  The required gate on `master` is green in
-run `47809771183` (KAT `173/0`), with those arms red.
+Three harness defects had to be found and fixed on the way, all of them in the
+loader or the rig - none in the hypervisor and none in the kernel: `IsElf64()`
+read `e_machine` at the wrong ELF offset while `BootVmlinux()` never called
+`ExitBootServices`; the loader subtracted the kernel-map base from an `e_entry`
+that is already physical (`0x10000000` -> `0x90000000`); and the loader
+published `boot_params.hdr.ramdisk_image`/`ramdisk_size` but left
+`boot_params.hdr.type_of_loader` zero, which makes Linux throw the initrd away
+(`arch/x86/kernel/setup.c`, `early_reserve_initrd()`/`reserve_initrd()`), so the
+kernel booted to a VFS panic with no `/init`.  The `rip=0x1000004D` that the
+2026-12-07 traces ended on was never the stop point: it is `startup_64+0x4d`,
+the `mov %rax,%cr3` that installs the kernel's early page tables - an ordinary
+intercept of a CR3 write.  The boot died later, in the first `printk`
+formatting step, because the kernel had been built for the runner compiler's
+default `-march` and `SHLX`/`SARX` are not Penryn instructions; `CONFIG_MCORE2`
+pins the target now and the build fails if a BMI2 mnemonic survives in the two
+functions that run before a console exists.
+
+`console=tty0` now paints on a real framebuffer too: the rig gives Bochs a PCI
+VGA (`run-rig.sh --pci-vga`), which is what makes OVMF produce a Graphics
+Output protocol at all; the loader publishes `screen_info` from that mode and
+the kernel reports `fb0: VESA VGA frame buffer device` and `Console: switching
+to colour frame buffer device`.  No screenshot is published: the host-side
+capture hook (`BX_VGA_RGB`, Bochs patch `0003`) reads the linear framebuffer
+through `DEV_MEM_READ_PHYSICAL()` and this Bochs build answers `0xFF` for the
+whole frame - measured at both the PCI BAR and Bochs' legacy VBE base - so the
+arm publishes no PNG rather than a white one.  See `docs/CI.md`, "The Linux
+guest booted".
 
 The CI rig does not test S3, a real OS or any hardware, and it does not change
 any row in this section; see [`docs/CI.md`](docs/CI.md) before reading a green
@@ -739,6 +752,7 @@ check as a hardware result.
 | Clover/SeaBIOS 1-vCPU S3 rig (`fin_s3c1`, `v57d_s3c1c`) | `S3 ARMED`; `S3INIT: WAKE-OK (0x3)`; KAT `171/0` |
 | Clover/SeaBIOS 2-vCPU S3 rig, test-arm build (`fin_s3c2`, `v57d_s3c2c`) | `S3INIT: WAKE-OK`; `CPU1 is up`; KAT `171/0` |
 | OVMF 2-vCPU x2APIC-profile rig, Linux (`fin_x2`, `v57d_x2b`) | reaches `/init`; the x2APIC-only platform profile (`PcdSse42HvForceX2ApicPlatform=TRUE`) is active, with the MSR-path APIC and the type-9 MADT rewrite |
+| OVMF 2-vCPU **CI** rig, Linux 6.10 guest (CI run `48081617616`, commit `fd871d9`) | the real kernel boots under VMX from the loader's `boot_params` + initramfs, brings 2 CPUs up, runs `/init` and the guest prints `GUEST: DONE`; COM2 reports KAT `174/0`, the deferred VMLAUNCH inside `ExitBootServices` and no triple fault/VM-entry failure.  The `linux-2cpu` arm is gating |
 | OVMF 2-vCPU rig, Windows 11 25H2 WinPE (`v56g_shell`, `v56g_kd`) | WinPE console at `X:\Windows\System32>`; KD probe reads `KeNumberProcessors=2`, `KeActiveProcessors bitmap0=0x3`, `KiBugCheckData=0` |
 | Bochs/SeaBIOS GPT+ESP rig (`gpt-ata`, `gpt-usb`, `gpt-install`) | a GPT disk with a FAT32 ESP boots the whole chain through stage 1 (446 B of the protective MBR) with **no USB stick**, as an ATA disk and as an OHCI USB disk; the installer writes the committed stage-1 bytes and the ESP VBR, its read-back verifies, repair is a no-op (`stage1=0 vbr=0 files=0`), uninstall restores the code area, and a FAT16 ESP is refused (`hw/install/README.md`) |
 | DUET+CSM ATA probe with `-EntryLaunch -NestedPm` (opt-in) | `bootmgfw.efi` prints `Loading files...`; 1024+ thunk round trips; no refusals |

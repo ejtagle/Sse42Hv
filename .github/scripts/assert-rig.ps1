@@ -96,6 +96,23 @@ $com1 = Read-Text $com1Path
 $com2 = Read-Text $com2Path
 $log  = Read-Text $logPath
 
+# ---------------------------------------------------------------------------
+# The guest's init and the kernel share COM1 (`console=ttyS0,115200n8`), so a
+# kernel printk can land in the middle of a guest line and split a marker.  It
+# happens: run 48085999716, COM1 -
+#
+#   GUEST: entry bui[    5.844722] input: PS/2 Generic Mouse as ...
+#   ld=2cpu
+#
+# and the arm went red on "MISSING: guest banner" although the guest had
+# booted and printed it.  Guest markers are therefore matched against a copy
+# of COM1 with the kernel's timestamped spans - and the newline that belongs
+# to them - removed, which rejoins the guest's own bytes exactly as it wrote
+# them.  Kernel and loader markers are still matched against the raw capture.
+# ---------------------------------------------------------------------------
+$com1Guest = [regex]::Replace($com1, '\[\s*\d+\.\d+\][^\r\n]*\r?\n?', '')
+$com1Guest = [regex]::Replace($com1Guest, '(?m)^\s*\d+\.\d+\][^\r\n]*\r?\n?', '')
+
 # Result files read by the always-run "Publish the assertion result" step.
 # They are written unconditionally so a red job names its stop point even if
 # this process is killed or the workflow-command parsing misses a line.
@@ -201,52 +218,121 @@ if (-not $linuxMode) {
     # is the guest init's own completion marker.
     # -----------------------------------------------------------------------
     Need "loader entry"                $com1 '\[SELFTEST\] entry'
-    Need "loader container"            $com1 '\[SELFTEST\] container: hv=0x0 kernel=0x[0-9A-Fa-f]+ initrd=0x[0-9A-Fa-f]+'
+    Need "loader container"            $com1 '\[SELFTEST\] container: hv=0x0+ kernel=0x[0-9A-Fa-f]+ initrd=0x[0-9A-Fa-f]+'
     Need "loader kernel scheduled"     $com1 '\[SELFTEST\] kernel boot scheduled at ReadyToBoot'
-    Need "loader payload"              $com1 '\[SELFTEST\] (container: hv=0x0|payload is an ELF64 vmlinux)'
+    Need "loader payload"              $com1 '\[SELFTEST\] (container: hv=0x0+|payload is an ELF64 vmlinux)'
     Need "loader vmlinux entry"        $com1 '\[SELFTEST\] vmlinux: entry=0x[0-9A-Fa-f]+'
+    Need "loader published the initrd" $com1 '\[SELFTEST\] initrd: image=0x[0-9A-Fa-fx]+ size=0x[0-9A-Fa-fx]+'
+    Need "loader set type_of_loader"   $com1 '\[SELFTEST\] boot_params=0x[0-9A-Fa-f]+ hdr\.version=0x[0-9A-Fa-f]+ hdr\.type_of_loader=0x0*ff'
     Need "loader kernel jump"          $com1 '\[SELFTEST\] vmlinux: boot_params ready, jumping to the kernel entry'
     Need "kernel version"              $com1 'Linux version 6\.10\.14'
+    # The kernel's own log, not the loader's: reserve_initrd() only prints this
+    # line after it has accepted boot_params.hdr.ramdisk_image/size, so it is
+    # the proof that type_of_loader made the handoff real.  Without it the
+    # kernel boots and then panics 3 s later on VFS.
+    Need "kernel accepted the initrd"  $com1 'RAMDISK: \[mem 0x'
     Need "kernel ran init"             $com1 'Run /init as init process'
-    Need "guest banner"                $com1 'GUEST: entry build='
-    Need "guest kernel version"        $com1 'GUEST: kver=Linux version 6\.10\.14'
-    Need "guest processor count"       $com1 'GUEST: cpuinfo processors=2'
-    Need "guest online set"            $com1 'GUEST: online=\[0-1\]'
-    Need "guest completion marker"     $com1 'GUEST: DONE'
+    Need "guest banner"                $com1Guest 'GUEST: entry build='
+    Need "guest kernel version"        $com1Guest 'GUEST: kver=Linux version 6\.10\.14'
+    Need "guest processor count"       $com1Guest 'GUEST: cpuinfo processors=2'
+    Need "guest online set"            $com1Guest 'GUEST: online=\[0-1\]'
+    Need "guest completion marker"     $com1Guest 'GUEST: DONE'
 
     Forbid "kernel panic"              $com1 'Kernel panic'
-    Forbid "guest SMP failure"         $com1 'GUEST: SMP-FAIL'
-    Forbid "guest CPU1 failure"        $com1 'CPU1 failed to report alive state'
+    Forbid "kernel without a root fs"  $com1 'VFS: Cannot open root device|No filesystem could mount root'
+    Forbid "guest SMP failure"         $com1Guest 'GUEST: SMP-FAIL'
+    Forbid "guest CPU1 failure"        $com1Guest 'CPU1 failed to report alive state'
     Forbid "kernel BUG"                $com1 'BUG: unable to handle'
 
     # The guest's own SMP verdict is required for every Linux arm.
-    Need "guest SMP pass marker"       $com1 'GUEST: SMP-OK'
+    Need "guest SMP pass marker"       $com1Guest 'GUEST: SMP-OK'
     Need "kernel SMP count"            $com1 'smp: Brought up 1 node, 2 CPUs'
     Forbid "kernel counted one CPU"    $com1 'smp: Brought up 1 node, 1 CPU'
+
+    if ($Mode -eq "linux-2cpu") {
+        # -------------------------------------------------------------------
+        # The screen (docs/CI.md, "The guest's screen").  This arm runs the rig
+        # with --pci-vga, so the firmware has a GOP, the loader publishes a
+        # VESA linear framebuffer in boot_params.screen_info and fbcon paints
+        # console=tty0 into it; BX_VGA_RGB captures that framebuffer.  Both
+        # halves are asserted, because the failure modes are different and both
+        # were measured here:
+        #   * no GOP  -> the kernel prints "Console: colour dummy device 80x25",
+        #                never opens fb0, and the capture is a blank screen;
+        #   * GOP but a stale capture geometry -> the PNG is some other memory
+        #                range than the screen, which must be a named failure
+        #                rather than a plausible-looking file.
+        # The loader's own line is the authority for what the kernel was told;
+        # run-rig.sh records the geometry it handed Bochs in vga-geom.txt.
+        # -------------------------------------------------------------------
+        Need "loader published a VESA LFB" $com1 '\[SELFTEST\] screen_info: VESA LFB \d+x\d+x32 lfb=0x[0-9A-Fa-f]+ pitch=\d+'
+        Need "kernel VESA frame buffer"    $com1 'fb0: VESA VGA frame buffer device'
+        Need "kernel framebuffer console"  $com1 'Console: switching to colour frame buffer device'
+        # NOT forbidden: "Console: colour dummy device 80x25".  That line is
+        # printed while console_init() registers the dummy console, *before*
+        # fbcon attaches to fb0 - measured in every run that reaches fbcon:
+        #   [2.287] Console: colour dummy device 80x25
+        #   [3.793] Console: switching to colour frame buffer device 160x50
+        # Forbidding it would fail the arm on the normal boot path.
+
+        $geomPath = Join-Path $resultDir "vga-geom.txt"
+        $screenMatch = [regex]::Match($com1,
+            '\[SELFTEST\] screen_info: VESA LFB (\d+)x(\d+)x(\d+) lfb=0x([0-9A-Fa-f]+) pitch=(\d+)')
+        if (-not [System.IO.File]::Exists($geomPath)) {
+            $errors.Add("capture geometry: vga-geom.txt missing - the framebuffer capture is unproven")
+        } elseif (-not $screenMatch.Success) {
+            $errors.Add("capture geometry: no 'screen_info: VESA LFB' line to compare with the capture")
+        } else {
+            $geomText = [System.IO.File]::ReadAllText($geomPath)
+            $gm = [regex]::Match($geomText, 'vga-geom=(\d+)x(\d+)x(\d+),0x([0-9A-Fa-f]+)')
+            if (-not $gm.Success) {
+                $errors.Add("capture geometry: vga-geom.txt unreadable ($($geomText.Trim()))")
+            } else {
+                $gw = $gm.Groups[1].Value
+                $gh = $gm.Groups[2].Value
+                $gb = $gm.Groups[3].Value
+                # SerialHex prints 16 zero-padded lowercase digits; the geometry
+                # file carries the same value without padding.  Normalise both
+                # to "no leading zeros, lowercase" and compare as text.
+                $glfb = ($gm.Groups[4].Value -replace '^0+', '').ToLower()
+                $sw = $screenMatch.Groups[1].Value
+                $sh = $screenMatch.Groups[2].Value
+                $sb = $screenMatch.Groups[3].Value
+                $slfb = ($screenMatch.Groups[4].Value -replace '^0+', '').ToLower()
+                $spitch = [int]$screenMatch.Groups[5].Value
+                if (($gw -ne $sw) -or ($gh -ne $sh) -or ($gb -ne $sb) -or ($glfb -ne $slfb)) {
+                    $errors.Add("capture geometry MISMATCH: BX_VGA_GEOM=$($gw)x$($gh)x$($gb),0x$($glfb) but the loader published $($sw)x$($sh)x$($sb),0x$($slfb) - the PNG would not be this boot's screen")
+                }
+                if ($spitch -ne ([int]$sw * 4)) {
+                    $errors.Add("capture geometry: screen_info pitch=$spitch is not $sw*4; BX_VGA_RGB reads w*4 bytes per row")
+                }
+            }
+        }
+    }
 
     if ($Mode -eq "linux-x2apic") {
         Need "x2APIC MADT rewrite armed" $com2 'MADT-REWRITE: ARMED profile=x2apic'
         Need "x2APIC kernel evidence"    $com1 '(?i)x2apic: enabled by BIOS'
-        Need "guest APIC table"          $com1 'GUEST: madt type9=2 type0=0'
-        Need "guest x2APIC pass marker"  $com1 'GUEST: X2APIC-OK'
-        Forbid "guest x2APIC absent"     $com1 'GUEST: X2APIC-ABSENT'
+        Need "guest APIC table"          $com1Guest 'GUEST: madt type9=2 type0=0'
+        Need "guest x2APIC pass marker"  $com1Guest 'GUEST: X2APIC-OK'
+        Forbid "guest x2APIC absent"     $com1Guest 'GUEST: X2APIC-ABSENT'
     }
 
     if ($Mode -eq "linux-s3") {
         Need "S3 armed in the driver"     $com2 'S3 ARMED: dispatch hook'
         Need "S3 parked the AP"           $com2 'S3 ENTRY: parking 1 AP\(s\)'
-        Need "guest selected deep sleep"  $com1 'GUEST: mem_sleep now = \[.*\[deep\]\]'
-        Need "guest requested S3"         $com1 "S3INIT: writing 'mem' to /sys/power/state"
-        Need "guest resumed"              $com1 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
+        Need "guest selected deep sleep"  $com1Guest 'GUEST: mem_sleep now = \[.*\[deep\]\]'
+        Need "guest requested S3"         $com1Guest "S3INIT: writing 'mem' to /sys/power/state"
+        Need "guest resumed"              $com1Guest 'S3INIT: WAKE-OK \(suspend returned 0x[0-9a-f]+\)'
         Need "firmware S3 resume dispatch" $com2 'S3 RESUME: boot-script dispatch - re-arming the hypervisor'
         Need "BSP re-launched as guest"   $com2 'S3 resume: BSP re-launched into VMX non-root'
-        Need "guest cpu1 back online"     $com1 'GUEST: S3-OK cpu1_online=1'
+        Need "guest cpu1 back online"     $com1Guest 'GUEST: S3-OK cpu1_online=1'
         Forbid "S3 refused"               $com2 'S3 refused'
         Forbid "S3 wake/re-arm failure"   $com2 'S3 wake/re-arm failed'
         Forbid "S3 sleep did not take"    $com2 'S3 sleep did not take'
         Forbid "S3 not armed"             $com2 'S3 resume support not armed'
-        Forbid "guest S3 failure"         $com1 'GUEST: S3-FAIL'
-        Forbid "guest S3INIT failure"     $com1 'S3INIT: FAIL'
+        Forbid "guest S3 failure"         $com1Guest 'GUEST: S3-FAIL'
+        Forbid "guest S3INIT failure"     $com1Guest 'S3INIT: FAIL'
     }
 }
 
@@ -308,7 +394,7 @@ if ($errors.Count -gt 0) {
 $claim = if ($Mode -eq "launcher") {
     "KAT $katTotal/0, driver entry path, deferred VMLAUNCH, guest CPUID under VMX, no crash markers"
 } elseif ($Mode -eq "linux-2cpu") {
-    "KAT $katTotal/0, Linux 6.10 guest booted under VMX, 2 CPUs online, no crash markers"
+    "KAT $katTotal/0, Linux 6.10 guest booted under VMX from the loader's initramfs (kernel accepted boot_params, RAMDISK, Run /init), 2 CPUs online, framebuffer console on the VESA LFB, no crash markers"
 } elseif ($Mode -eq "linux-x2apic") {
     "KAT $katTotal/0, Linux 6.10 guest under VMX on the x2APIC platform profile (kernel uses x2APIC, MADT type-9 only), 2 CPUs online, no crash markers"
 } else {
@@ -323,6 +409,7 @@ $evidence = @()
 if ($linuxMode) {
     foreach ($pattern in @(
         'smp: Brought up 1 node, \d+ CPUs',
+        'GUEST: entry build=\S+',
         'GUEST: dmesg-x2apic=[^\r\n]*',
         'GUEST: madt type9=\d+ type0=\d+',
         'GUEST: SMP-OK',
@@ -332,6 +419,12 @@ if ($linuxMode) {
         $m = [regex]::Match($com1, $pattern)
         if ($m.Success) { $evidence += $m.Value }
     }
+    $runInit = [regex]::Match($com1, 'Run /init as init process')
+    if ($runInit.Success) { $evidence += $runInit.Value }
+    $fbcon = [regex]::Match($com1, 'Console: switching to colour frame buffer device[^\r\n]*')
+    if ($fbcon.Success) { $evidence += $fbcon.Value }
+    $rd = [regex]::Match($com1, 'RAMDISK: \[mem[^\r\n]*')
+    if ($rd.Success) { $evidence += $rd.Value }
 }
 $notice = ("KAT " + $katTotal + "/0 " + (($evidence | ForEach-Object { "| " + $_ }) -join " "))
 Write-Output ("::notice title=RIG PASS (" + $Mode + ")::" + $notice)

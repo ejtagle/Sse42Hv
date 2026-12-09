@@ -16,7 +16,11 @@
       volume (the running stick), by size + digest for the three executable
       files and by size for the live NV store.  A file that is present but not
       this build's is its own verdict - `ESP files differ`, naming the file -
-      never `healthy`.  The scan also reports whether the disk is UEFI-bootable
+      never `healthy`.  When the file that differs is the generic loader
+      `\EFI\BOOT\BOOTX64.EFI` while the other three ESP files are this build's,
+      the verdict is the distinct, louder `HYPERVISOR BYPASSED`: that disk
+      boots - but straight to whatever replaced the menu, without this
+      hypervisor.  The scan also reports whether the disk is UEFI-bootable
       (the generic ESP loader exists), a field independent of the legacy
       verdict because UEFI firmware never executes LBA 0;
     * uninstall: restore the backed-up sector-0 code bytes, the ESP's original
@@ -105,14 +109,23 @@ typedef enum {
   but one of them is not this build's" is a different break from "a file is
   missing", because the repair is the same but the cause - a boot loader a
   Windows feature update replaced, for instance - is worth naming.
+
+  HypervisorBypassed is the sharpest of the content mismatches and is kept
+  separate from FilesDiffer on purpose: stage 1, `\EFILDR20`, `\EFIVAR.BIN` and
+  `\Sse42HvDxe.efi` are this build's, but `\EFI\BOOT\BOOTX64.EFI` - the file the
+  legacy chain loads last - is not.  The disk therefore still boots, but it
+  boots *something else* instead of this menu, so the hypervisor never runs.
+  That is a different sentence from "one of the files differs", and the user
+  asked for exactly that sentence: HYPERVISOR BYPASSED.
 **/
 typedef enum {
   InstallVerdictNotInstallable = 0,
-  InstallVerdictHealthy,        ///< stage 1 + four files present, contents match
-  InstallVerdictFilesDiffer,    ///< all four present, contents not this build's
-  InstallVerdictStage1Missing,  ///< ESP files present, MBR code area is zeroes
-  InstallVerdictFilesMissing,   ///< stage 1 present, one or more ESP files absent
-  InstallVerdictBothMissing     ///< neither: a fresh ESP from this feature's view
+  InstallVerdictHealthy,            ///< stage 1 + four files present, contents match
+  InstallVerdictFilesDiffer,        ///< another ESP file's contents are not this build's
+  InstallVerdictHypervisorBypassed, ///< only the menu (\EFI\BOOT\BOOTX64.EFI) differs
+  InstallVerdictStage1Missing,      ///< ESP files present, MBR code area is zeroes
+  InstallVerdictFilesMissing,       ///< stage 1 present, one or more ESP files absent
+  InstallVerdictBothMissing         ///< neither: a fresh ESP from this feature's view
 } INSTALL_VERDICT;
 
 /**
@@ -284,10 +297,11 @@ InstallApply (
 
   The re-scan compares the three executable ESP files' size AND digest (and
   the NV store's size) against the volume this boot manager was loaded from,
-  so a replaced boot loader is a distinct verdict - ESP files differ - and not
-  healthy.  When that source volume is the disk's own ESP the comparison is
-  degenerate and the reason line says so; boot the stick for an independent
-  check.
+  so a replaced boot loader is a distinct verdict - `ESP files differ`, or
+  `HYPERVISOR BYPASSED` when the replaced file is the loader itself and the
+  other three are this build's - never `healthy`.  When that source volume is
+  the disk's own ESP the comparison is degenerate and the reason line says so;
+  boot the stick for an independent check.
 
   @param[in,out] Disk    The disk; its Verdict is refreshed.
   @param[out]    Result  Result->Verified is TRUE only for a healthy disk;
@@ -322,10 +336,49 @@ InstallVerdictName (
   );
 
 /**
+  The verdict as a name that fits the fixed-width disk table (17 characters at
+  MENU_COLS).  `HYPERVISOR BYPASSED` does not fit there, so the table uses
+  `BYPASSED` while the log, the detail pane and the result screen keep the full
+  name - the table is a summary, not the statement.
+**/
+CONST CHAR8 *
+InstallVerdictShortName (
+  IN INSTALL_VERDICT  Verdict
+  );
+
+/**
+  Is Volume's boot chain bypassed relative to the bytes the menu is running
+  from?
+
+  The exact user-visible case: Volume carries this project's `\EFILDR20`,
+  `\EFIVAR.BIN` and `\Sse42HvDxe.efi`, and `\EFI\BOOT\BOOTX64.EFI` exists, but
+  that loader's SIZE or CONTENT differs from ReferencePath on ReferenceVolume -
+  the file the running boot manager was loaded from, i.e. this build's menu.
+  Such a volume still boots through stage 1 and DUET, but the last step loads
+  something that is not this menu, so no hypervisor.
+
+  Read-only.  Detail (when non-NULL) receives one ASCII line naming the file and
+  which of size/digest mismatched, for the COM1 log.
+
+  @retval TRUE   the chain is bypassed; FALSE otherwise (including when any of
+                 the four files is absent: a missing file is its own verdict).
+**/
+BOOLEAN
+InstallVolumeChainBypassed (
+  IN  EFI_HANDLE  Volume,
+  IN  EFI_HANDLE  ReferenceVolume,
+  IN  CONST CHAR16 *ReferencePath,
+  OUT CHAR8       *Detail  OPTIONAL,
+  IN  UINTN       DetailSize
+  );
+
+/**
   The verdict as the one line the detail pane and the result screen show.  For
   ESP files differ it names the file that is not this build's, so the operator
   reads "\\EFI\\BOOT\\BOOTX64.EFI (boot loader replaced?)" instead of a generic
-  "contents differ".
+  "contents differ".  For HYPERVISOR BYPASSED it is the full sentence: the file
+  that was replaced, how it was detected, the consequence, and the key that
+  repairs it.
 **/
 VOID
 InstallVerdictSummary (

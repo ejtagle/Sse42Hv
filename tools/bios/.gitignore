@@ -1,0 +1,16 @@
+# Derived artefacts only.  Everything here is regenerated from the ROM, and the
+# ROM itself is not committed (third-party firmware, see README.md).
+
+# Carved regions + the manifests' binary payloads
+modules/*.bin
+modules/out/
+out/
+
+# Disassembly / census dumps and capstone caches
+*.asm
+*.pkl
+*.txt
+
+# MMTool run logs and its (empty) extract dir
+mm/logs/
+mm/extracted/

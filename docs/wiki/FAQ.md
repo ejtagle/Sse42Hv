@@ -75,13 +75,32 @@ MBR Windows disk the supported conversion is Microsoft's
 Three things can break the chain: a feature update or `bcdboot` rewriting
 `\EFI\BOOT\BOOTX64.EFI`, a disk tool rewriting the ESP boot sector or the MBR
 code area, and partitioning tools moving or reformatting the ESP.  The first is
-the dangerous one because `V` cannot see it: the file is present, so the disk
-reports `healthy`, but it now boots `bootmgfw` **without** the hypervisor, i.e.
-Windows starts on a bare Core 2.  The recovery is always the same: boot the
-**stick**, `A`, select the disk, `V` to see what is missing, `I` to repair (it
-compares size and digest and rewrites what differs, then reads it back), or `U` to
-uninstall.  `V` alone is presence checking only.  Details:
-[`docs/INSTALL_FLOW.md` §6](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#6-recovery).
+the dangerous one, and it is no longer invisible:
+
+* `V` compares the ESP files by **size and digest** against the running stick.
+  When the file that differs is `\EFI\BOOT\BOOTX64.EFI` while `\EFILDR20`,
+  `\EFIVAR.BIN` and `\Sse42HvDxe.efi` are this build's, the verdict is
+  **`HYPERVISOR BYPASSED`**, in white on red, saying that the disk will boot
+  without the hypervisor and that `[I]` repairs it;
+* the boot menu's own scan reports the same thing for every enumerated volume: a
+  red `HYPERVISOR BYPASSED` banner, a `!` in the table row, and the timeout
+  **will not auto-boot** that entry - press `Enter` if you really want it;
+* `[I]` from the stick rewrites what differs and re-verifies.  The recovery is
+  always the same: boot the **stick**, `A`, select the disk, `V` to see what is
+  broken, `I` to repair, or `U` to uninstall.  Details:
+  [`docs/INSTALL_FLOW.md` §6](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#6-recovery).
+
+## Where do the timeout and default-entry settings live?
+
+In `\SSE42HV\BOOTMENU.CFG` **on the medium the menu was loaded from** - the
+stick or the installed ESP, never the target OS volume and never UEFI variables.
+`C` on the menu edits them; the file is plain text (`Timeout=10`,
+`DefaultEntry=1`), survives reboots, and an invalid or missing line falls back to
+its default with a log line instead of stopping the boot.  A stick and an
+installed disk each have their own copy.  Format, write strategy and the tested
+round trip:
+[`docs/INSTALL_FLOW.md` §9](https://github.com/ejtagle/Sse42Hv/blob/master/docs/INSTALL_FLOW.md#9-persistent-settings-sse42hvbootmenucfg)
+and [Installing](Installing).
 
 ## Is it safe on my disk?
 

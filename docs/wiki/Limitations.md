@@ -46,7 +46,11 @@ flow reaches them:
    block driver can expose the same disk twice), an internal ATA disk, or nothing
    but the boot volume.  This single observation decides whether an installer can
    come from a second stick, from the ESP of the hypervisor stick itself, or from
-   an internal disk - and hot-plugging after the menu appears is not implemented.
+   an internal disk.  The menu's rescan now performs a connect-all and a volume
+   remount, so a device whose **contents** change in place is seen; whether a
+   device **attached after power-on** appears still depends on the firmware's USB
+   stack, which is unmeasured on the board ([Installing](Installing) draws the
+   line).
 3. **Does `A` list the disk the OS installer created?**  The install screen scans
    the block devices **the firmware** publishes; if the SATA disk is not there,
    the firmware's storage stack does not see it and no install to it is possible

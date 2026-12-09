@@ -1,0 +1,201 @@
+diff --git a/bochs/iodev/keyboard.cc b/bochs/iodev/keyboard.cc
+index 494c6de..bdf9ed0 100644
+--- a/bochs/iodev/keyboard.cc
++++ b/bochs/iodev/keyboard.cc
+@@ -531,6 +531,117 @@ static void remote_timer_handler(void *this_ptr)
+   ((bx_keyb_c *)this_ptr)->remote_tick();
+ }
+ 
++// ---------------------------------------------------------------------------
++// BX_VGA_RGB: the framebuffer capture, read through the VGA adapter itself.
++//
++// The capture used to be DEV_MEM_READ_PHYSICAL(), a generic physical read: it
++// only reaches the adapter when the memory-handler table happens to route the
++// address to it, and it answers 0xFF for any address nothing decodes.  A guest
++// may move the VGA's PCI BAR at run time (Linux re-assigns it during boot), and
++// the geometry's LFB base is then stale: the guest renders at the new window
++// while the address the geometry names answers 0xFF for the whole frame.  The
++// adapter is the authority on where its window is, so ask it and read through
++// its own mem_read() - the entry the emulated CPU uses for this range - instead
++// of a generic physical read.  A frame with no content is a capture failure
++// with a name, never a plausible-looking picture of nothing.
++//
++// This block precedes the file's own `#define LOG_THIS theKeyboard->`, so the
++// logging target is declared here (the definition and the identical macro are
++// further down, as upstream has them).
++// ---------------------------------------------------------------------------
++extern bx_keyb_c *theKeyboard;
++#ifndef LOG_THIS
++#  define LOG_THIS theKeyboard->
++#endif
++
++static int remote_rgb_distinct(const Bit8u *buf, Bit32u bytes)
++{
++  Bit8u seen[256];
++  Bit32u i;
++  int n = 0;
++
++  memset(seen, 0, sizeof(seen));
++  for (i = 0; i < bytes; i++) {
++    if (!seen[buf[i]]) {
++      seen[buf[i]] = 1;
++      n++;
++    }
++  }
++  return n;
++}
++
++static void remote_rgb_read(Bit8u *buf, Bit32u base, Bit32u bytes)
++{
++  Bit32u i;
++
++  if (bx_devices.pluginVgaDevice != NULL) {
++    for (i = 0; i < bytes; i++) {
++      buf[i] = bx_devices.pluginVgaDevice->mem_read((bx_phy_address)(base + i));
++    }
++  } else {
++    DEV_MEM_READ_PHYSICAL(base, bytes, buf);
++  }
++}
++
++// Fill remote_rgb_buf with the frame and say whether it is worth publishing.
++// Returns 1 (and reports the base actually read in *used_base) when the frame
++// has content, 0 when every byte is identical - in that case the named failure
++// has been logged and the caller must not write a frame file.
++static int remote_rgb_capture(Bit32u bytes, Bit32u *used_base)
++{
++  static int last_result = -1;   // -1 unknown, 0 flat, 1 usable
++  Bit32u base = remote_rgb_lfb;
++  Bit32u vga_base = 0, vga_size = 0;
++  Bit32u distinct;
++
++  if (bx_devices.pluginVgaDevice != NULL) {
++    vga_base = bx_devices.pluginVgaDevice->get_lfb_base();
++    vga_size = bx_devices.pluginVgaDevice->get_lfb_size();
++  }
++
++  remote_rgb_read(remote_rgb_buf, base, bytes);
++  distinct = remote_rgb_distinct(remote_rgb_buf, bytes);
++
++  //
++  // A flat frame means the geometry's base is not serving pixels.  When the
++  // adapter has a window somewhere else - the guest moved its BAR - read that
++  // window: it is the same framebuffer and it is where the guest renders now.
++  //
++  if ((distinct == 1) && (vga_base != 0) && (vga_size >= bytes) && (vga_base != base)) {
++    Bit32u old = base;
++    remote_rgb_read(remote_rgb_buf, vga_base, bytes);
++    distinct = remote_rgb_distinct(remote_rgb_buf, bytes);
++    base = vga_base;
++    BX_INFO(("BX_VGA_RGB: 0x%08x is not served by the VGA adapter (the geometry's "
++             "LFB base); read the adapter's live window 0x%08x-0x%08x instead",
++             old, vga_base, vga_base + vga_size - 1));
++  }
++
++  *used_base = base;
++
++  if (distinct == 1) {
++    if (last_result != 0) {
++      BX_ERROR(("BX_VGA_RGB: capture FAILED (FLAT-FRAME) - all %u bytes read 0x%02x at 0x%08x; "
++                "the VGA adapter reports its LFB window as 0x%08x size 0x%08x (%s). "
++                "A flat frame is not a screen, so no frame file is written.",
++                bytes, remote_rgb_buf[0], base, vga_base, vga_size,
++                (vga_base != 0) ? "VBE graphics mode" : "no VBE graphics mode"));
++      // A frame file left behind by an earlier good capture must not be
++      // mistaken for this one.
++      remove(remote_rgb_path);
++    }
++    last_result = 0;
++    return 0;
++  }
++
++  if (last_result != 1) {
++    BX_INFO(("BX_VGA_RGB: frame 0x%08x %ux%ux%u = %u bytes, %u distinct byte values",
++             base, remote_rgb_w, remote_rgb_h, remote_rgb_bpp, bytes, distinct));
++  }
++  last_result = 1;
++  return 1;
++}
++
+ void bx_keyb_c::remote_tick(void)
+ {
+   if ((remote_loadfile != NULL) && !remote_loadfile_done && (++remote_loadfile_ticks > 50)) {
+@@ -612,9 +723,11 @@ void bx_keyb_c::remote_tick(void)
+       remote_rgb_ticks = 0;
+       if (remote_rgb_buf == NULL) remote_rgb_buf = (Bit8u *)malloc(bytes);
+       if (remote_rgb_buf != NULL) {
+-        DEV_MEM_READ_PHYSICAL(remote_rgb_lfb, bytes, remote_rgb_buf);
+-        f = fopen(remote_rgb_path, "wb");
+-        if (f != NULL) { fwrite(remote_rgb_buf, 1, bytes, f); fclose(f); }
++        Bit32u used_base = remote_rgb_lfb;
++        if (remote_rgb_capture(bytes, &used_base)) {
++          f = fopen(remote_rgb_path, "wb");
++          if (f != NULL) { fwrite(remote_rgb_buf, 1, bytes, f); fclose(f); }
++        }
+       }
+     }
+   }
+diff --git a/bochs/iodev/iodev.h b/bochs/iodev/iodev.h
+index fe9b745..47aaf6c 100644
+--- a/bochs/iodev/iodev.h
++++ b/bochs/iodev/iodev.h
+@@ -304,6 +304,16 @@ public:
+   virtual Bit8u mem_read(bx_phy_address addr) {
+     STUBFUNC(vga, mem_read);  return 0;
+   }
++  // The window where the adapter currently serves linear-framebuffer pixels:
++  // the PCI BAR (which a guest may re-assign at run time) or the legacy VBE
++  // base.  Zero when the adapter is not in a VBE graphics mode, so a capture
++  // tool can tell "no window" from "window at zero".
++  virtual Bit32u get_lfb_base(void) {
++    STUBFUNC(vga, get_lfb_base);  return 0;
++  }
++  virtual Bit32u get_lfb_size(void) {
++    STUBFUNC(vga, get_lfb_size);  return 0;
++  }
+   virtual void mem_write(bx_phy_address addr, Bit8u value) {
+     STUBFUNC(vga, mem_write);
+   }
+diff --git a/bochs/iodev/display/vga.h b/bochs/iodev/display/vga.h
+index 177cf9e..708ad5d 100644
+--- a/bochs/iodev/display/vga.h
++++ b/bochs/iodev/display/vga.h
+@@ -102,6 +102,8 @@ public:
+   static  bool mem_write_handler(bx_phy_address addr, unsigned len, void *data, void *param);
+   virtual Bit8u  mem_read(bx_phy_address addr);
+   virtual void   mem_write(bx_phy_address addr, Bit8u value);
++  virtual Bit32u get_lfb_base(void);
++  virtual Bit32u get_lfb_size(void);
+   virtual void   register_state(void);
+   virtual void   after_restore_state(void);
+ 
+diff --git a/bochs/iodev/display/vga.cc b/bochs/iodev/display/vga.cc
+index 24c164f..e2f6b1f 100644
+--- a/bochs/iodev/display/vga.cc
++++ b/bochs/iodev/display/vga.cc
+@@ -747,6 +747,25 @@ Bit8u bx_vga_c::mem_read(bx_phy_address addr)
+   return bx_vgacore_c::mem_read(addr);
+ }
+ 
++// The window the adapter currently serves linear-framebuffer pixels from.
++// vbe.base_address tracks the PCI BAR (pci_bar_change_notify() updates it), so
++// a guest that re-assigns the BAR moves the window and this follows it.  Only
++// a VBE graphics mode serves pixels: with the mode disabled the window reads
++// 0xFF, which is why "no window" is reported instead of a base that answers
++// nothing.
++Bit32u bx_vga_c::get_lfb_base(void)
++{
++  if ((BX_VGA_THIS vbe.enabled) && (BX_VGA_THIS vbe.bpp != VBE_DISPI_BPP_4)) {
++    return BX_VGA_THIS vbe.base_address;
++  }
++  return 0;
++}
++
++Bit32u bx_vga_c::get_lfb_size(void)
++{
++  return (BX_VGA_THIS get_lfb_base() != 0) ? BX_VGA_THIS s.memsize : 0;
++}
++
+ bool bx_vga_c::mem_write_handler(bx_phy_address addr, unsigned len, void *data, void *param)
+ {
+   bx_vga_c *class_ptr = (bx_vga_c *) param;

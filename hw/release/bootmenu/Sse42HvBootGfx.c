@@ -93,6 +93,13 @@
 #define BOOTGFX_SHOT_ADDRESS  0x20000000u
 STATIC UINT8  *mShotBuffer;
 STATIC UINTN   mShotPages;
+STATIC UINTN   mShotLastBytes;
+STATIC UINTN   mShotLastBuffer;
+STATIC UINTN   mShotLastPages;
+STATIC UINTN   mShotLastHeight;
+STATIC UINTN   mShotLastStride;
+STATIC UINTN   mShotLastBpp;
+STATIC UINTN   mShotLastBase;
 #endif
 
 STATIC BOOLEAN            mGfxActive;
@@ -291,23 +298,52 @@ BootGfxScreenshotCopy (
   if (!mGfxActive) {
     return;
   }
+  mShotLastHeight = mGfxMode.Height;
+  mShotLastStride = mGfxMode.Stride;
+  mShotLastBpp    = mGfxMode.BytesPerPixel;
+  mShotLastBase   = (UINTN)mGfxMode.Base;
   Bytes = (UINTN)mGfxMode.Height * mGfxMode.Stride * mGfxMode.BytesPerPixel;
+  mShotLastBytes  = Bytes;
   if (Bytes == 0) {
     return;
   }
   Pages = (Bytes + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE;
   if (mShotBuffer == NULL) {
-    Address = BOOTGFX_SHOT_ADDRESS;
-    if (EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiLoaderData, Pages,
-                                       &Address))) {
+    //
+    // TEST ONLY: reserve the copy buffer.  The first candidate is the address
+    // every previous capture used.  It can be taken on a given revision (the
+    // hypervisor's own allocations move), and AllocatePages at a fixed
+    // address has to be *successful*: a bare write through an unmapped
+    // virtual address is not the physical page the host reads.  Try a short
+    // list and report which one succeeded; the capture tool reads that from
+    // COM1 and points BX_VGA_GEOM at it.
+    //
+    STATIC CONST UINTN  Candidates[] = {
+      0x20000000u, 0x10000000u, 0x30000000u, 0x08000000u, 0x18000000u
+    };
+    UINTN  Index;
+
+    for (Index = 0; Index < ARRAY_SIZE (Candidates); Index++) {
+      Address = Candidates[Index];
+      if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiLoaderData, Pages,
+                                          &Address))) {
+        mShotBuffer = (UINT8 *)(UINTN)Address;
+        mShotPages  = Pages;
+        break;
+      }
+    }
+    if (mShotBuffer == NULL) {
+      // No candidate was free: do not write through a possibly unmapped
+      // virtual address; leave the camera empty and say so.
+      mShotLastBytes = 0;
       return;
     }
-    mShotBuffer = (UINT8 *)(UINTN)Address;
-    mShotPages  = Pages;
   }
   if (Pages > mShotPages) {
     return;
   }
+  mShotLastBuffer = (UINTN)mShotBuffer;
+  mShotLastPages  = Pages;
   CopyMem (mShotBuffer, (VOID *)(UINTN)mGfxMode.Base, Bytes);
 }
 #else
@@ -331,6 +367,28 @@ Sse42HvBootGfxPresent (
 {
   BootGfxScreenshotCopy ();
 }
+
+#ifdef SSE42HV_BOOTMENU_SCREENSHOT
+VOID
+Sse42HvBootGfxScreenshotInfo (
+  OUT UINTN  *Bytes,
+  OUT UINTN  *Pages,
+  OUT UINTN  *Buffer,
+  OUT UINTN  *Height,
+  OUT UINTN  *Stride,
+  OUT UINTN  *BytesPerPixel,
+  OUT UINTN  *Base
+  )
+{
+  *Bytes         = mShotLastBytes;
+  *Pages         = mShotLastPages;
+  *Buffer        = mShotLastBuffer;
+  *Height        = mShotLastHeight;
+  *Stride        = mShotLastStride;
+  *BytesPerPixel = mShotLastBpp;
+  *Base          = mShotLastBase;
+}
+#endif
 
 //
 // ---------------------------------------------------------------------------

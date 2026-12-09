@@ -25,6 +25,17 @@ The short version:
 > Linux guest arms added on the `ci/linux-guest` branch are experimental and
 > not yet verified end to end; see "The Linux guest arms" below.
 
+## Current status (2026-12-08)
+
+**The Linux guest boots.**  Run **48081617616** (commit `fd871d9`) is the first
+hosted run in which the real 6.10.14 kernel booted under VMX to `/init`: the
+kernel accepted the loader's `boot_params`, printed its own `RAMDISK:` line,
+unpacked the initramfs, brought 2 CPUs up, ran `/init`, and the guest printed
+`GUEST: DONE`.  `linux-2cpu` is green and gating as of that run.  The fix that
+unblocked it, and the `0x1000004D` red herring the earlier traces ended on, are
+below in "The Linux guest booted: `linux-2cpu` is green and gating".  The
+x2APIC and S3 arms are still EXPERIMENTAL/`continue-on-error`.
+
 ## Current status (2026-12-07)
 
 **The silence is now explained, and it was never the hypervisor or the
@@ -163,7 +174,7 @@ Run 47741223648 (workflow `rig`, PR #1), total **3 min 09 s**:
 
 | job | time | result |
 |---|---|---|
-| `build Bochs 3.1 + 7 patches` | 15 s (warm cache) | baseline + seven patches applied, `configure && make`, POSIX channel smoke test passes |
+| `build Bochs 3.1 + 8 patches` | 15 s (warm cache) | baseline + eight patches applied, `configure && make`, POSIX channel smoke test passes |
 | `build rig OVMF` | 2 min 15 s | OVMF built from the pinned edk2 with `Sse42HvDxe` and the CI launcher in `[FV.DXEFV]` |
 | `boot in Bochs and assert` | 49 s | headless boot, assertion PASS |
 
@@ -239,7 +250,7 @@ boot result.
 |---|---|---|---|---|---|
 | `verify.yml` | `ubuntu-latest` | every push + PR | < 2 min | Bochs 6-patch and DUET 7-patch series still apply to their pinned upstream commits; `MANIFEST.sha256` parses with no duplicate paths; every KAT definition has a call site; every hand-written `.S` declares the x86-64 ABI it is written for; SPDX/licence files are present; the pushed range has no whitespace defects; the wiki sources are one page set and, on a push to `master`, the live wiki clone is the byte-exact render of `docs/wiki/` (a source-only edit that was never republished fails) | nothing is compiled or executed |
 | `build.yml` | `windows-2022` | pushes to `master` + PRs | < 20 min | the driver compiles warning-free as **prod, lin, diag, x2, s3test**; every built `.efi` is grepped for the identity-banner strings (project name, Ko-fi URL, copyright holder, ASCII or UTF-16LE); the five `.efi` files and their SHA256s are archived; the DUET firmware volume is rebuilt from the seven-patch series with Python 2.7 + MSVC 14.29 + NASM 3.02 and must equal the committed blob (gating since run **47943729662**; it was EXPERIMENTAL/`continue-on-error` before that) | the images are never booted; no PCD combination is exercised; the DUET *image* (EFILDR20 + FAT32 + boot sectors) is not assembled here |
-| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the seven patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, measure that a rescan after a USB backing-file swap does **not** see the new file system (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
+| `rig.yml` | `ubuntu-latest` | pushes to `master` + PRs | < 20 min (warm cache) | Bochs is built from the pinned baseline + the eight patches with `configure && make`, and the binary is proven to contain the UHCI/OHCI/EHCI USB controller models; the remote debugger channel is smoke-tested over the POSIX Unix socket; OVMF (built here, CLANGPDB) loads the driver as a DXE driver; the KAT battery reports its total with **0 failed**; the verbose guest self-test passes in VMX non-root; the driver reaches its deferred launch; the `ExitBootServices` handoff VMLAUNCHes the BSP; a post-VMLAUNCH guest CPUID returns this hypervisor's own `Sse42HvDxe` signature; no triple fault / VM-entry failure / reset marker appears; the `bootmenu-gpt` arms boot the GPT/ESP chain with no stick over ATA **and** OHCI USB, write and structurally verify the installer's bytes, reboot the installed disk, refuse a FAT16 ESP, show that the rescan's connect-all + volume remount re-reads a swapped USB backing file - the label **and** the FAT entry list follow the new medium, forward booting the swapped-in entry and reverse dropping the stale one - measured `deep-rescan` at commit `914ea23`, hosted `rig` run `47987774896` (patch 0007), and the `bootmenu-pcivga` arm boots the release image on the target board's PCI-VGA topology; the `boot-merom` arm boots the launcher and the shipped image on a CPU that has no SSE4.1/SSE4.2/POPCNT/XSAVE, so those emulators are exercised instead of bypassed | **real silicon**, S3 resume, a real OS, WinPE, the release gate's own USB arms (`usb-release`/`usb-payload`; the required `rig` gate boots the GPT/ESP chain over OHCI USB, but that is not the release-gate transport), or the DUET/CSM image |
 | `winpe.yml` | `windows-2025` | **`workflow_dispatch` + nightly** | ~15 min when it stops at the boot manager, up to the 120 min cap | the Windows ADK and its WinPE add-on are installed **at run time**, `copype` builds a WinPE image on the runner, a COM2 `startnet.cmd` is injected, the FAT32 boot disk is assembled and booted headless in Bochs with an OVMF that embeds the driver and **no launcher**; the driver KAT runs with 0 failures, OVMF's BDS starts the Windows Boot Manager from the emulated ATA disk, and - when the budget allows - the Windows OS loader reaches `ExitBootServices` under the hypervisor and WinPE user mode reports its processor count on COM2. The same job then boots the **release-candidate boot image** as the legacy-BIOS boot disk with that same WinPE disk as a second disk (`bootmenu-winpe`, see "The boot matrix") | real silicon, S3 or a full Windows installation; it is **emulated**, and the image is deleted with the job |
 
 Job and step names deliberately say "emulated" and "compiled, not booted" so a
@@ -264,7 +275,7 @@ loader's `ExitBootServices`?**
 
 | boot environment | Linux payload | WinPE payload |
 |---|---|---|
-| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` Â§8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
+| **OVMF (UEFI)** | **status: red** (EXPERIMENTAL).  `rig.yml` `boot-linux-2cpu` / `-x2apic` / `-s3`.  The arms boot the real 6.10.14 kernel from the pinned tarball through `harness/SelfTest.c`.  The CI path never entered the kernel: the loader double-offset the kernel's physical `e_entry` and jumped to `0x90000000` (run 47809771183, fixed in `e83edd7`).  The arms re-ran red in run 47861236365 for the same reason this file records: the CI vmlinux path never reached `Linux version`/`GUEST: DONE` (the boot-menu arm below shows the same kernel entered but silent).  The local rig *has* booted 6.10 to `/init` (`README.md` §8) - that is not this cell's evidence | **status: green to stage 2** (nightly).  `winpe.yml` `winpe`. (driver KAT 0 failed, OVMF BDS starts the Windows Boot Manager from the emulated ATA disk); stage 3 (`ExitBootServices under the hypervisor`) and stage 4 (WinPE console) are recorded per run and only claimed when observed. See "The Windows guest" |
 | **Clover legacy BIOS** | **status: not run.**  The Clover S3/`boot7` work exists only as local rig evidence (`hw/duet`, `hw/docs`); no CI cell boots Clover.  It was left out of this round: its only benefit over the cell below is a different legacy chain, and it is not the release candidate | **not run** (no Clover WinPE arm has ever existed) |
 | **boot-menu image (patched DUET legacy BIOS, release candidate) as the boot medium** | **status: red** (EXPERIMENTAL; run **47861236365**, commit `646c598`, 2026-12-07).  `rig.yml` `bootmenu-linux`.  The image built (the `bootusb-image` artifact), SeaBIOS booted it, the menu loaded `Sse42HvDxe.efi` (`driver ACTIVE - KAT passed`), **enumerated the second volume** (`volume 2 label=LINPAY`), `entries=1`, the 10 s timeout selected entry 1, `LoadImage`+`StartImage` started `harness/SelfTest.efi` from that disk, the loader called `ExitBootServices`, and the driver's `exit-summary why=ebs total=52` (the only handoff line the prod profile prints) proves the deferred VMLAUNCH fired inside it.  The **real 6.10.14 kernel was entered** at its physical entry `0x10000000`; the last guest RIP the hypervisor recorded was `0xffffffff90027c9e` (an EFER write in early CPU setup) and it printed **nothing** on COM1 for 600 s - no `Linux version`, no `Run /init`, no `GUEST: DONE`.  So the release-candidate chain and the handoff ordering are proven in CI; **the kernel boot itself is the open item**, not the menu.  **Updated in run 47883925461** (commit `4ded1f0`): the loader's new handoff log proves the command line (`earlyprintk=serial,ttyS0,115200` + `earlycon=uart8250,io,0x3f8` + `console=tty0 console=ttyS0`), the initrd (`ramdisk_image`/`ramdisk_size`, 0x95e bytes, no `initrd=` needed), 35 sane e820 entries (base/len/type; `boot_params` reserved at `0x3F8F6000`), and that the kernel is entered with `EFER=0xD01` (the loader programs it natively first, and the kernel's own `Setup EFER` write is then skipped).  The kernel still printed nothing for 600 s and produced no crash marker, so the silence survives the NX fix - see "Current status" and `docs/logs/` for the extract. | **status: red** (EXPERIMENTAL; run **47867737029**, commit `2f5001c`, 2026-12-07).  `winpe.yml` `bootmenu-winpe`.  The release image's menu enumerated the WinPE disk (`volume 2 label=CLOVER hd2p1 512M`), listed **two** entries (`\EFI\BOOT\BOOTX64.EFI` generic and `\EFI\Microsoft\Boot\bootmgfw.efi` Windows), the 10 s timeout selected entry 1 and started the **Windows Boot Manager** from it (`Loading driver ... bootmgfw.efi`); Windows printed its own `Loading files...` progress.  COM2 recorded the driver's `exit-summary why=ebs total=2` - the **Windows OS loader's own `ExitBootServices`** inside the hypervisor, and the only component in that chain that can call it.  The WinPE console was **not** reached: the guest wrote the ACPI PM1a control (port `0xB004`, SLP_TYP=0) and the boot ended there.  The `BX_VGA_RGB` frame is blank (`bootmenu-console.png`, 4,783 B), so **no WinPE console screenshot is claimed**.  The job's assert step failed on a workflow splatting bug, not on a marker: the committed assertion script passes on the run's own captures (`assert-bootmenu.ps1 -Mode winpe`), and the fix is in this tree.
 
@@ -345,7 +356,7 @@ remains the COM1/COM2 text.
 1. **Bochs patches.** A fresh `git init` + `fetch --depth 1` of
    `github.com/bochs-emu/Bochs` at commit
    `8012eb41ac32fbab381307a0f2debe75a59902d9`; `sha256sum -c` on the patch
-   files; the seven patches from `hw/bochs/patches/series` are applied with
+   files; the eight patches from `hw/bochs/patches/series` are applied with
    `git -c core.autocrlf=false apply -p1` (the README records that
    `core.autocrlf=true` silently rewrites the patched files to CRLF); the
    result must touch exactly twenty-one existing files and add three, as `hw/bochs/README.md` section 2 documents (twenty-four files, 1986/7).
@@ -364,7 +375,7 @@ remains the COM1/COM2 text.
 5. **SPDX / licence.** `LICENSE`, `LICENSE-Sse42HvDxe` and `NOTICE` must
    exist; every C / assembly / header file in the driver must carry an
    `SPDX-License-Identifier`.  The two generated Bochs-derived KAT headers are
-   accepted **only** while `NOTICE` Â§5 still records them as an open item.
+   accepted **only** while `NOTICE` §5 still records them as an open item.
 6. **ASM ABI.** `tools/asm_abi_check.py` reports, per `.S`, which x86-64
    calling convention it is written for and which ABI argument registers it
    uses, and fails on a wrong-ABI register (the audit L-7 shape).  It is
@@ -550,7 +561,7 @@ is `continue-on-error` and named EXPERIMENTAL until it has passed once; see
 Each required job is cached by the exact upstream input:
 
 1. **`bochs`** - fetch the same pinned Bochs baseline, verify and apply the
-   seven patches, then `./configure && make` with the POSIX equivalent of the
+   eight patches, then `./configure && make` with the POSIX equivalent of the
    committed `hw/bochs/config.h` (cpu level 6, x86-64, VMX=2, SMP, internal
    debugger, no readline, monitor/mwait, PCI, CL-GD54xx, nogui, and the
    **UHCI/OHCI/EHCI USB controller models**).  The remaining switches match the
@@ -703,12 +714,15 @@ not a T7700 (no SMX/TXT, approximate cache/performance leaves), and the board
 is still unvalidated (`README.md` §8).  It also does not replace the Penryn
 arm: the board-target claim needs the model that matches the board.
 
-### The Linux guest arms (experimental; not part of the required gate)
+### The Linux guest arms (the 2-CPU arm is part of the required gate since 2026-12-08)
 
 The branch also carries a real Linux guest, because an OS is what makes S3 and
 x2APIC observable.  The guest **build** jobs are green and part of the gate;
-the three **boot** arms are `continue-on-error: true` until the blockers below
-are fixed, so they cannot turn the required `rig` gate red.
+`linux-2cpu` became **green and gating** on 2026-12-08 (run `48081617616`,
+commit `fd871d9` - see "The Linux guest booted", below, for the capture and
+what it proves).  `linux-x2apic` and `linux-s3` are still
+`continue-on-error: true` until their own claims are observed, so they cannot
+turn the required `rig` gate red.
 
 **What is built and green**
 
@@ -929,6 +943,9 @@ sequence `startup_64` performs there.  The three arms remain
 `continue-on-error` and EXPERIMENTAL, and the required gate stays green on the
 launcher arm while they are still red.
 
+> **Superseded 2026-12-08**: a CI run has now booted the kernel to `/init`.
+> See "The Linux guest booted: `linux-2cpu` is green and gating", below.
+
 **Branch gate, measured (2026-12-07).**  The required gate is green in run
 **47797032809** on `ci/linux-guest`: total **20.5 min** (warm caches), of
 which the launcher boot is **0.8 min** and reports `KAT 173/0` (static floor
@@ -947,6 +964,195 @@ arms.  Their captures are what identified blocker 4 above: COM1 ends at
 `[SELFTEST] vmlinux: entry=0x0000000010000000 phnum=0x0000000000000005` ...
 `jumping to the kernel entry (paging on)` and COM2 ends with the panic
 screen's `GDTR/IDTR` tail and `FATAL-HALT: code=0xEE reason=2 field=0`.
+
+### The Linux guest booted: `linux-2cpu` is green and gating (2026-12-08)
+
+Run **48081617616** (commit `fd871d9`) is the first hosted run in which the
+real 6.10.14 guest booted under VMX: the kernel accepted the loader's
+`boot_params`, unpacked the initramfs, ran `/init`, the guest printed
+`GUEST: DONE`, and the arm's assertion step exited 0 with an **empty**
+`assertion-errors.txt`.  The captures are
+[`docs/logs/rig-linux-2cpu-run-48081617616-com1.txt`](logs/rig-linux-2cpu-run-48081617616-com1.txt)
+and
+[`docs/logs/rig-linux-2cpu-run-48081617616-com2.txt`](logs/rig-linux-2cpu-run-48081617616-com2.txt).
+After that run the arm's `continue-on-error` was removed: it is now part of the
+required gate.  The first gating run is **48088907693** (commit `3ef18c8`),
+green with every step `success` and no `continue-on-error` to hide a failure;
+that run also carries the assertion fix described under "guest markers" below.
+
+**What the boot looks like, line by line** (COM1, in order):
+
+```
+[SELFTEST] boot_params=0x0000000000010000 hdr.version=0x000000000000020f hdr.type_of_loader=0x00000000000000ff ...
+[SELFTEST] screen_info: VESA LFB 1280x800x32 lfb=0x0000000080000000 pitch=5120 (GOP) - framebuffer console possible
+[    1.036201] RAMDISK: [mem 0x214f5e90-0x214f6fff]
+[    1.045281] Allocated new RAMDISK: [mem 0x3ff6f000-0x3ff6f95e]
+[    1.056828] Move RAMDISK from [mem 0x214f5e90-0x214f67ee] to [mem 0x3ff6f000-0x3ff6f95e]
+[    2.028240] Kernel command line: console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 earlycon=uart8250,io,0x3f8 ...
+[    3.185169] smp: Brought up 1 node, 2 CPUs
+[    3.436960] Unpacking initramfs...
+[    3.447320] Freeing initrd memory: 4K
+[    3.836951] Console: switching to colour frame buffer device 160x50
+[    3.871450] fb0: VESA VGA frame buffer device
+[    5.330413] Run /init as init process
+GUEST: entry build=2cpu
+GUEST: kver=Linux version 6.10.14 (runner@runnervm5g69j) ...
+GUEST: cmdline=console=tty0 console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 ... nokaslr acpi_rsdp=0000000003fb7e000
+GUEST: cpuinfo processors=2
+GUEST: online=[0-1]
+GUEST: madt type9=0 type0=0
+GUEST: X2APIC-ABSENT
+GUEST: SMP-OK
+GUEST: DONE
+```
+
+The marker wait ended at 54 s with `marker_seen=1`; COM2 carries the driver's
+`[KAT] === Summary: 174 passed, 0 failed ===` (static floor 170),
+`detected 2 logical CPU(s)`, `initialising VMX`, `launching BSP guest
+(VMLAUNCH, deferred)`, `ExitBootServices: host state is in reserved memory`
+and the post-EBS `MODE CR3w ... efer=0xD01` stream - no triple fault, no
+`FATAL-HALT`, no VM-entry failure, no launch-gate refusal.  The boot is under
+the hypervisor, not a bare-metal fallback.
+
+**What `rip=0x1000004D` was.**  The 2026-12-07 traces ended on
+`MODE CR3w cpu0 rip=0x1000004D` and it was read as "the place the boot stopped".
+It is not.  Disassembling the run's own `vmlinux` (`nm` puts `startup_64` at
+`0xffffffff90000000`, so physical `0x10000000`):
+
+```
+ffffffff90000043: 48 8d 0d b6 bf db 00   lea    0xdbbfb6(%rip),%rcx   # early_top_pgt
+ffffffff9000004a: 48 01 c8               add    %rcx,%rax
+ffffffff9000004d: 0f 22 d8               mov    %rax,%cr3     <-- 0x1000004D
+ffffffff90000050: ff 25 9a ea e1 00      jmp    *0xe1ea9a(%rip)       # common_startup_64
+```
+
+`0x1000004D` is `startup_64+0x4d`, the `mov %rax,%cr3` that installs the
+kernel's own early page tables - the 9th VM exit after `ExitBootServices`
+(`POSTEBS n=9`, a CR3 write, which is why the trace printed it at all).  The
+guest kept executing past it; the bounded trace simply stopped reporting.  On
+the pre-`CONFIG_MCORE2` kernel it then died at the first `printk` formatting
+step (`vsnprintf`/`SARX`, `cgroup_init_subsys`/`SHLX`), which is why nothing
+reached the console.  With the ISA pinned, the same instruction executes and
+the boot continues.
+
+**Why the initrd was ignored, and the fix.**  The loader had published
+`ramdisk_image=0x214f5e90` / `ramdisk_size=0x95f` all along (its own log shows
+them), but `arch/x86/kernel/setup.c` (6.10.14) throws an initrd away unless
+`boot_params.hdr.type_of_loader` is non-zero:
+
+```c
+static void __init early_reserve_initrd(void)
+{
+	...
+	if (!boot_params.hdr.type_of_loader || !ramdisk_image || !ramdisk_size)
+		return;		/* No initrd provided by bootloader */
+}
+```
+
+`reserve_initrd()` opens with the same test.  A raw `vmlinux` carries no setup
+header for a boot loader to stamp, so the field was zero: no `RAMDISK:` line at
+all, no initramfs, and three seconds later
+`VFS: Cannot open root device "" ... Kernel panic - not syncing: VFS: Unable to
+mount root fs on unknown-block(0,0)`.  `harness/SelfTest.c` now writes `0xFF`
+(the boot protocol's "undefined boot loader") in both boot paths,
+`PublishTypeOfLoader()`, and logs it, so the handoff is self-describing.  The
+kernel then relocates the ramdisk into mapped RAM itself
+(`Allocated new RAMDISK` / `Move RAMDISK`) because `0x214f5e90` is outside the
+range its early tables map - that relocation is the kernel's, not the loader's,
+and it is visible in the log above.
+
+**The screen: a GOP needs a PCI VGA.**  Until this run the guest's `console=tty0`
+had nothing to paint on: Bochs exposes its VGA adapter as a *legacy ISA* device
+unless a PCI VGA is configured, OVMF's `QemuVideoDxe` therefore never binds, the
+firmware has no Graphics Output protocol, and the loader's `screen_info` could
+only describe VGA text mode - the kernel then says `Console: colour dummy device
+80x25`, registers no `fb0`, and a capture is blank by construction.  `run-rig.sh
+--pci-vga` adds `pci: enabled=1, chipset=i440fx, slot1=pcivga` (the same device
+the `bootmenu-pcivga` arm uses); the loader then logs
+`screen_info: VESA LFB 1280x800x32 lfb=0x80000000 pitch=5120 (GOP)` and the
+kernel brings up `fb0: VESA VGA frame buffer device` + fbcon at 160x50.
+
+**The capture hook is fixed; the Linux console is still not on the screen.**  The
+`0xFF` frame had a measured cause, and it was not a raw RAM read.  Bochs patch
+`0003`'s `BX_VGA_RGB` read the frame with `DEV_MEM_READ_PHYSICAL()`, which *does*
+walk the memory-handler chain (`BX_MEM_C::readPhysicalPage()`); it answers `0xFF`
+through that chain's "bogus memory" branch when **nothing decodes the address**.
+On this arm the guest moves the address: at tick 85,422,258,804 Linux re-assigns
+the VGA's PCI BAR and the run's `bochs.log` records it in two adjacent lines -
+`Memory access handlers unregistered: 0x80000000 - 0x80ffffff` then
+`Register memory access handlers: 0xc0000000 - 0xc0ffffff` /
+`BAR #0: mem base address = 0xc0000000`.  The geometry `BX_VGA_GEOM` carries the
+base the *loader* published (`0x80000000`, from `boot_params.screen_info`), so
+from that tick on the frame read an address the adapter no longer serves and the
+whole 4,096,000 bytes were `0xFF`.  The adapter had moved its window; the hook
+was reading a stale address, which is why the same `0xFF` came back at the old
+BAR and at Bochs' legacy base `0xE0000000` (never decoded in this PCI
+configuration).
+
+Patch **0008** fixes the hook: it asks the adapter where its window is
+(`get_lfb_base()`/`get_lfb_size()`), reads through
+`bx_devices.pluginVgaDevice->mem_read()` - the entry the emulated CPU uses for
+that range - follows the window when the geometry's base is stale (logged
+`BX_VGA_RGB: 0x80000000 is not served by the VGA adapter ... read the adapter's
+live window 0xc0000000-0xc0ffffff instead`), and **fails by name** on a flat
+frame (`capture FAILED (FLAT-FRAME)`, no file written) instead of publishing
+garbage.  Measured locally on the run's own firmware and guest container: the
+frame after the move is no longer `0xFF` - 4,096,000 bytes with **106 distinct
+byte values** - so the hook works.
+
+What that frame *contains* is a different, guest-side fact, and it is **not** the
+Linux console: the captured pixels are the firmware's TianoCore splash, and the
+frame content does not change after the first capture (a checksum over the frame
+changes once, at tick 52,000,000,000, and never again).  The kernel's `fbcon`
+output is therefore **not reaching the emulated adapter** in this configuration,
+so the arm still publishes no Linux console screenshot and the `fb0`/fbcon lines
+remain the only claim about the guest's screen.  The capture step is now a real
+assertion (missing or flat frame = job failure) rather than a warning, and the
+new open item is named: the guest's framebuffer writes do not land in the device
+after the BAR is re-assigned, which needs its own arm.
+
+**What the arm now asserts** (`assert-rig.ps1`, mode `linux-2cpu`): the loader's
+container line, `hdr.type_of_loader=0xff`, the initrd image/size, the vmlinux
+entry, the jump, `Linux version 6.10.14`, the kernel's own `RAMDISK: [mem 0x...]`
+line, `Run /init as init process`, `GUEST: entry build=`, `GUEST: kver=`,
+`GUEST: cpuinfo processors=2`, `GUEST: online=[0-1]`, `GUEST: SMP-OK`,
+`GUEST: DONE`, the driver's KAT/launch/EBS lines and the fbcon lines; it forbids
+`Kernel panic`, `VFS: Cannot open root device`, `GUEST: SMP-FAIL`, the
+crash/triple-fault/VM-entry-failure/launch-refusal markers and a flat capture
+geometry.  It also cross-checks the mode the loader published against the
+geometry `BX_VGA_GEOM` read, so a firmware that publishes one base and sets
+another is a named failure rather than a plausible-looking PNG of some other
+memory.  (A **guest** that moves the BAR *after* the loader published - which is
+exactly what Linux does here - is handled by patch `0008`, which reads the
+adapter's live window and logs the substitution; the geometry check still passes
+because the geometry is what the loader published.)
+
+**Guest markers vs. the kernel's printk (a flake the first gating run found).**
+The guest init writes to `/dev/console`, which is the same `ttyS0` the kernel
+prints to, so a kernel message can land in the middle of a guest line.  In run
+**48085999716** - the first run with `continue-on-error` removed - COM1 holds:
+
+```
+GUEST: entry bui[    5.844722] input: PS/2 Generic Mouse as ...
+ld=2cpu
+```
+
+and the arm went red on `MISSING: guest banner` although the guest had booted
+and printed it (the previous run passed only because the mouse probe happened to
+land elsewhere).  The guest markers are therefore matched against a copy of COM1
+with the kernel's timestamped spans - and the newline that belongs to them -
+removed, which rejoins the guest's own bytes exactly as it wrote them; kernel
+and loader markers still match the raw capture, so a real `Kernel panic` or a
+missing `RAMDISK:` line is still found.  Replayed against that run's own capture
+the assertion passes, and run **48088907693** is green with the fix.
+
+**Still not verified.**  The `linux-x2apic` and `linux-s3` arms remain
+`continue-on-error`/EXPERIMENTAL: the 2-CPU arm runs the xAPIC firmware, where
+the guest correctly reports `GUEST: X2APIC-ABSENT`; the x2APIC arm's own claim
+(the kernel's `x2apic: enabled by BIOS` on the x2APIC profile plus a type-9-only
+MADT) and the S3 suspend/resume cycle are unchanged and still unobserved at
+2026-12-08.  Nothing here says anything about real hardware, and no screenshot
+is claimed (see above).
 
 ## The release gate: the legacy-BIOS USB boot image
 
@@ -991,6 +1197,57 @@ created and no asset is uploaded.  The publish job also re-verifies the
 `sha256` of the image it is about to attach, and that image is the artifact the
 probe job downloaded, probed and re-uploaded - the bytes that were booted are
 the bytes that are published.
+
+### What `publish` attaches, and how it checks it
+
+The `probe` job stages exactly the nine release assets into one directory and
+uploads that directory as the `bootusb-probed` artifact: the image, its
+`.sha256`, the `.zip` and `.xz` copies with a `.sha256` each, the release
+notes, and the two JSON evidence files.  The staging is the fix for the defect
+that made this step fail on every commit: the artifact was uploaded
+with `art/...` entries listed next to `probe/`, and `upload-artifact` sets the
+artifact root to the least common ancestor of its entries - the workspace root
+- so the image arrived under `art/` inside the artifact and `publish`'s first
+`test -f Sse42Hv_BootUSB.img` exited 1.  Measured on run **47986416833**
+(commit `6adead6`): the job died six seconds in, after the artifact had
+downloaded successfully, having produced no error of its own beyond
+`Process completed with exit code 1`.  The same step had a second, independent
+failure waiting behind the first: the probe used to boot the downloaded image
+in place, and Bochs opens a flat image read-write while DUET writes its NV
+variables (`\EFIVAR.BIN`) back into the FAT volume during boot.  On the
+artifact of run 47986416833 the image that had been confirmed as `91f4f35d...`
+hashed `6a3af264...` after the three arms - 2,213 bytes rewritten inside the
+partition (`0x184052..0x1858C8`) - so `sha256sum -c` could never pass, and the
+bytes a naive upload attached would not have been the bytes the probe
+validated.  Each arm now boots a byte-identical copy under `boot/`; `art/`
+stays pristine and the staging step re-runs `sha256sum -c` after the arms, so
+a future regression is a red run, not a bad release.
+
+The compressed assets are the answer to "the download is 257 MiB and 255 MiB
+of it is empty FAT32 clusters".  Measured on the published image
+(`usb-2026.12.08-c8e7a77`, sha256 `24ea4424...`): `zip -9` 1,087,866 B (248x
+smaller) and `xz -9` 804,804 B (335x smaller).  They are built from `art/`
+after the pristine check, each one is decompressed and hashed again, and the
+comparison with `.img.sha256` is a **hard failure**: Rufus writes the
+decompressed stream straight to the stick, so an archive that does not
+round-trip is worse than no archive.  `publish` repeats that proof on the
+bytes it uploads.  The archives are reproducible (the zip's stored mtime is
+pinned, `xz` stores none), so "already attached" is decided by comparing the
+attached `.sha256` files, and a release that carries the image but a stale
+archive is re-uploaded rather than reported as up to date.  `publish` now
+
+* finds the payload in the flat layout **or** under `art/`, and prints the
+  file list if neither holds the image, so a different upload layout can
+  never make it publish nothing;
+* asserts each of the nine files exists **and is non-empty**, then re-runs
+  `sha256sum -c Sse42Hv_BootUSB.img.sha256` - the same check the probe job
+  ran on the bytes it booted - and re-proves both archives' round trip;
+* creates the release (`gh release create --target <sha>`) or updates it in
+  place: `gh release upload --clobber` replaces an existing asset instead of
+  failing on the duplicate, and the tag is never moved;
+* re-reads the release through the API and requires every asset name and size,
+  and the asset's `sha256:` digest when GitHub reports it, to match the staged
+  file.  A publish that attaches nothing is red, not green.
 
 ### What the probe is
 
@@ -1053,13 +1310,35 @@ the release is **updated in place**
 
 ```
 gh release upload "$TAG" <files> --clobber
-gh release edit   "$TAG" --title ... --notes-file RELEASE_NOTES.md --latest
+gh release edit   "$TAG" --title ... --notes-file RELEASE_NOTES.md
+gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" -F draft=false -f make_latest=true
 ```
 
 and only a commit with no release yet goes through `gh release create
 --target <sha>`.  A duplicate release for the same commit cannot be created,
-and history is never rewritten.  `--latest` keeps
-`/releases/latest` pointing at the newest published image.
+and history is never rewritten.  `make_latest` keeps `/releases/latest` pointing
+at the newest published image, and the metadata PATCH addresses the release by
+id (`gh release view --json databaseId`): GitHub has no
+`PATCH /releases/tags/<tag>` endpoint (it answers 404), so a redundant run that
+has already replaced the assets must not fail on that last call.  `gh release
+create` creates the release as a
+draft, uploads the assets and only then publishes it; if that upload fails the
+next attempt finds the draft by tag, takes the `--clobber` update path and
+publishes the draft through `draft=false` instead of failing on the tag that
+already exists.  The `gate`'s already-published check only counts a **published**
+release for the same reason: a draft that carries the image is not a release
+anyone can download, so it must be finished, not skipped.
+
+The three `workflow_run` triggers of one push reach `publish` within ~15 s of
+each other (measured on `6adead6`: 04:28:49, 04:29:00, 04:29:15), and two
+overlapping `gh release create` / `--clobber` calls are not idempotent even
+when they publish byte-identical images.  The job therefore carries its own
+`concurrency` group with `cancel-in-progress: false` - the workflow itself has
+none (see the header of `release.yml`: a workflow-wide group cancelled the
+three triggers of one push).  A redundant run that does execute compares the
+three attached `.sha256` assets (image, `.zip`, `.xz`) with its own and skips
+the image re-upload, refreshing only the notes, the evidence and the hash
+files.
 
 ### What the image contains, and what it does not
 
@@ -1082,7 +1361,7 @@ from any keystore and no secret is stored.
 
 ## The KAT total: why it is measured, not hard-coded
 
-`README.md` Â§8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
+`README.md` §8 records `[KAT] === Summary: 171 passed, 0 failed ===` from the
 `fin`/`v57` runs.  The current tree adds two tests (the derived CPUID.0BH
 topology for 1/2/4 vCPUs and the TSC-calibration KAT) and the per-encoding
 POPCNT table, so `EmulatorKAT.c` contains 174 `Kat*()` definitions, 169 of
@@ -1365,7 +1644,7 @@ the day a Windows-guest question comes up.
 
 Same rule as everywhere else in this file: a green `winpe` run is an
 **emulated** result.  It does not say the target board boots Windows, that the
-driver is correct on silicon, or that S3 works.  `README.md` Â§8 remains the
+driver is correct on silicon, or that S3 works.  `README.md` §8 remains the
 authoritative list of what is and is not verified.
 
 ## The GPT/ESP install arm (added 2026-12-07)
@@ -1382,7 +1661,9 @@ on ATA and then through an OHCI USB disk:
 | install | the release-candidate stick (a **test-only** build with `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=1`) as the boot disk, a GPT disk whose ESP is ready but whose MBR code area is zeroes on `ata1-master` | `autotest install verified=1`; the scan refuses the stick (MBR) and installs to the GPT disk |
 | structural | `mkgptdisk.py --verify --require installed` | the firmware wrote the **committed** 446 stage-1 bytes, the ESP VBR with `BPB_HiddSec == StartLBA`, and the four files; the GPT CRCs still verify |
 | installed boot | the installed disk alone as `ata0-master` | `begin` + `driver ACTIVE - KAT passed` + `stage1=0 vbr=0 files=0`: the disk boots the chain **and** the installer is idempotent |
-| content mismatch | a `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=4` stick (test-only) plus the installed disk.  First a verify/repair/verify run aligns the target with that stick's menu.  Then `hw/install/patch_espfile.py` rewrites `\EFI\BOOT\BOOTX64.EFI` with **different content of the same size** (one byte of the image's own file flipped - generated bytes, no proprietary payload) | the pre-repair `[V]` reports `verdict=ESP files differ` naming `\EFI\BOOT\BOOTX64.EFI (boot loader replaced?)` and is **forbidden** from reporting `healthy`; `[I]` repairs it (`verified=1 files=1`); the post-repair `[V]` reports `verdict=healthy`.  This is the negative case that catches a verifier which only checks presence or size |
+| content mismatch | a `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=4` stick (test-only) plus the installed disk.  First a verify/repair/verify run aligns the target with that stick's menu.  Then `hw/install/patch_espfile.py` rewrites `\EFI\BOOT\BOOTX64.EFI` with **different content of the same size** (one byte of the image's own file flipped - generated bytes, no proprietary payload) | the pre-repair `[V]` reports `verdict=HYPERVISOR BYPASSED` with the detail `HYPERVISOR BYPASSED - \EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch)` and is **forbidden** from reporting `healthy`; `[I]` repairs it (`verified=1 files=1`); the post-repair `[V]` reports `verdict=healthy`.  This is the negative case that catches a verifier which only checks presence or size |
+| menu bypass (Arm 12) | the **shipped** menu stick plus the same patched target, booted to the menu | the menu's own check reports `HYPERVISOR BYPASSED: entry 1 ... \EFI\BOOT\BOOTX64.EFI was replaced`, paints the red banner (`bypass banner drawn`), logs `the timeout will not boot one`, and the timeout ends at `timeout - every entry is bypassed`; `timeout - booting entry` is **forbidden**, so a regression to silent auto-boot fails the arm |
+| config round trip (Arm 13) | a `-DSSE42HV_BOOTMENU_CONFIG_AUTOTEST=1` stick (test-only) with one extra `\shellx64.efi` loader, booted **twice on the same image file**, target attached so `DefaultEntry=2` resolves | boot 1 plants a deliberately broken file (`Timeout=banana`, empty `DefaultEntry`, unknown key), requires the logged fallbacks and `defaults kept`, then writes `Timeout=4`/`DefaultEntry=2`, reads it back and halts; boot 2 logs `config: loaded timeout=4 default=2 from \SSE42HV\BOOTMENU.CFG` and `DefaultEntry=2 -> entry 2` and asserts `restored ... -> PASS`.  This is the persistent-configuration proof, including the fail-open parse |
 | uninstall | a `-DSSE42HV_BOOTMENU_INSTALL_AUTOTEST=2` stick plus the installed disk | `restored_mbr=1`, then `mkgptdisk.py --verify --require absent` |
 | FAT16 | a FAT16 ESP | the installer refuses it with the `FATSz16` reason and lists no installable disk |
 
@@ -1410,14 +1691,17 @@ and **47971975014** have been green since.  On the tip **`a35e401`** (run
 therefore removed and the job renamed from "GPT/ESP install - EXPERIMENTAL, not
 required" to "GPT/ESP install"; a failure now fails the required `rig` gate.
 
-**Added and awaiting CI evidence.**  A further arm - a same-size rewrite of
-`\EFI\BOOT\BOOTX64.EFI` that must be reported as `verdict=ESP files differ`
-before repair, repaired with `verified=1 files=1`, and `healthy` again after
-it - plus `uefi=yes` in the install/installed-boot requirements are being added
-to this job.  They are green in the local Windows Bochs rig but had not run on
-the hosted runner when this promotion landed, so they gate the moment they are
-committed; if either fails there, it names a repair-path defect, not a reason
-to re-add the job-level `continue-on-error`.
+**The bypass verdict and the persistent configuration (2026-12-08).**  Two
+further arms were added with the change that made the replaced-loader case its
+own verdict and gave the menu a settings file.  Arm 12 boots the **shipped**
+menu against the same patched target and requires the menu's own red
+`HYPERVISOR BYPASSED` banner plus `timeout - every entry is bypassed`, with
+`timeout - booting entry` forbidden - a regression to silent auto-boot fails
+it.  Arm 13 boots one config-autotest image twice: the first boot proves the
+fail-open parse (a planted broken file is logged and ignored), writes
+`Timeout=4`/`DefaultEntry=2` and reads it back; the second boot must restore
+both from `\SSE42HV\BOOTMENU.CFG`.  Both are green in the local Windows Bochs
+rig before being committed; they gate with the same job as the arms above.
 
 **What a green `bootmenu-gpt` proves:** in Bochs 3.1 + SeaBIOS, with the
 target board's PCI-VGA topology, a GPT disk with a FAT32 ESP boots this
@@ -1425,10 +1709,16 @@ project's chain without a USB stick, **through both transports** - the same
 image as an ATA disk and as an OHCI USB disk.  The installer's own writes
 reproduce the reference bytes and read back byte-identical; repair is a no-op
 on an installed disk; **verify compares the ESP files' size and digest**, so a
-same-size rewrite of `\EFI\BOOT\BOOTX64.EFI` is reported as `ESP files differ`
-(not `healthy`) and repair restores it; uninstall restores the code area; a
-FAT16 ESP is refused.  Since 2026-12-08 this is a required `rig` job, so a
-green `rig` check now means this ran and passed.
+same-size rewrite of `\EFI\BOOT\BOOTX64.EFI` is reported as
+`HYPERVISOR BYPASSED` (not `healthy`) and repair restores it; the **shipped**
+menu reports the same bypass itself and refuses to auto-boot that entry; the
+**configuration file survives a power cycle** (write, reboot, restored) and a
+deliberately broken file falls back to the defaults; uninstall restores the code
+area; a FAT16 ESP is refused.  Since 2026-12-08 this is a required `rig` job, so
+a green `rig` check now means this ran and passed.  The bypass and
+configuration arms (12 and 13) were added in the same change that introduced the
+verdict and the file; their first hosted run is the one this commit's `rig`
+check reports, and the run IDs are recorded with that evidence.
 
 
 The content comparison's cost is recorded in every `[V]` line
@@ -1443,7 +1733,7 @@ the replacement bytes are generated from the image's own file.
 (`MBR2GPT` or Windows setup), the native UEFI boot of an installed ESP (a
 design consequence of the files the installer writes; the rig is legacy-BIOS
 only - see "One ESP, two boot chains" in `hw/install/README.md`), a 4K-native
-disk, or BitLocker (the rig's disk has none).  `README.md` Â§8 and
+disk, or BitLocker (the rig's disk has none).  `README.md` §8 and
 `hw/install/README.md` remain authoritative for the unverified list.
 
 **The active-partition convention is not a gap.**  The legacy firmware loads
@@ -1465,13 +1755,13 @@ and real device hot-plug).
 ## Rescan vs backing-file swap: the `usbswap` experiment (added 2026-12-08)
 
 `INSTALL_FLOW.md` section 2 carried an open question.  The menu's `R`/`Esc`
-rescan re-runs `OpenVolumes()` but does no `ConnectController` and no USB
-re-enumeration, so the documented guidance is "attach both media at power-on".
-The install flow's "unplug the hypervisor stick, plug the installer" step is
-the one case that guidance might be too pessimistic about: the **device stays
-enumerated**, only its contents change.  If the rescan re-read the file system,
-the menu would see the installer - and the "swap the stick" step would work
-even though no hot-plug happened.
+rescan used to re-run `OpenVolumes()` only - no `ConnectController`, no USB
+re-enumeration - so the documented guidance was "attach both media at
+power-on".  The install flow's "unplug the hypervisor stick, plug the
+installer" step is the one case that guidance might be too pessimistic about:
+the **device stays enumerated**, only its contents change.  If the rescan
+re-read the file system, the menu would see the installer - and the "swap the
+stick" step would work even though no hot-plug happened.
 
 Bochs could not express that experiment: the bochsrc image path is read once,
 and the UI is not scriptable.  Patch **0007** adds a remote-debugger command,
@@ -1489,71 +1779,166 @@ rebuilds the `scsi_device_t` (media state, capacity) and leaves the USB
 topology alone.  `hw/bochs/README.md` section 3 documents the syntax and the
 caveat; `hw/bochs/probe_usbswap.py` is the probe.
 
+### The rescan is now deep: two mechanisms, in this order
+
+The first measurement (below) showed the shallow rescan re-read the block
+device but kept serving the FAT driver's cached root directory.  The menu's
+`R`/`Esc` (and the installer screen's `R`) now runs `DeepRescan()`:
+
+1. **`ConnectAllDrivers()`** - `gBS->ConnectController(handle, NULL, NULL,
+   TRUE)` on every handle in the handle database (one bounded pass, at most
+   512 handles): what BDS does as "connect all".  This is the only half that
+   can bind a driver to a device the firmware has not enumerated yet - a
+   hot-plugged port, firmware permitting.
+2. **`RemountVolumes()`** - `gBS->DisconnectController(volume, NULL, NULL)`
+   then `gBS->ConnectController(volume, NULL, NULL, TRUE)` on every
+   `SimpleFileSystem` handle.  `EnhancedFatDxe`'s `Stop()` frees the
+   `FAT_VOLUME` it mounted (and the root directory it cached); `Start()`
+   allocates a new one and reads the medium again.  This is the half that
+   fixes same-device-new-contents - exactly the emulated swap.
+
+The order is deliberate: connect-all first, because it is what can create new
+block/partition/file-system handles; remount second, so every volume that
+exists afterwards - new ones included - is re-read.  The other order would
+remount the known volumes and then discover new devices still mounted from
+their driver's own start, with a cache nobody invalidated.
+
+Failure cases are explicit in the COM1 stream (one line per volume plus a
+summary), and the probe asserts them:
+
+* `DisconnectController` returning `EFI_ACCESS_DENIED` means a file handle is
+  still open on that volume: the volume is left as it was, counted as
+  `refused`, and named in the log - never reported as re-mounted.  Every file
+  the menu opens is closed before the key loop (`EnumerateEntries()` calls
+  `CloseVolumes()`), and the installer closes every file before returning to
+  its screen, so the shipped path must log `refused=0`; the arm asserts it.
+  Measured on DUET's edk2-stable201808 `EnhancedFatDxe`: with a file
+  deliberately left open, `Stop()` answers `EFI_SUCCESS` and abandons the
+  volume - `FatAbandonVolume()` marks the open file `EFI_MEDIA_CHANGED`, and
+  the still-open handle's next `Read()` fails with `Media Changed` (the
+  test-only `SSE42HV_BOOTMENU_RESCAN_PROOF` build measures exactly this).  The
+  refusal path is handled and logged for firmware whose FAT driver refuses;
+  the abandon path is why closing every handle first matters either way.
+  Reproduce the proof: build the menu with
+  `-ExtraDefines "-DSSE42HV_BOOTMENU_RESCAN_PROOF=1"`
+  (`tools/build_bootmenu_local.ps1`), put it on a stick with `mk_bootusb.py`,
+  and boot that stick with `probe_gptboot.py --usb --stop-on 'rescan-proof
+  done'`.  Measured 2026-12-08: `open=Success file=\EFI\BOOT\BOOTX64.EFI`,
+  `with-open-handle disconnect=Success`, `leaked-read=Media changed`,
+  `closed disconnect=Success connect=Success`, `reopened read=Success
+  bytes=512`, `rescan-proof PASS`.
+* `EFI_NOT_FOUND` from `DisconnectController` (nothing was managing the
+  handle) is not an error: `ConnectController` is still asked to bind.
+* Any other status, or a `ConnectController` that does not bring the volume
+  back, is counted as `failed` and logged with both statuses; the volume drops
+  out of the list instead of being shown as fresh.
+* The boot volume is **not** exempt: the menu is already in memory, so
+  re-mounting it is safe, and the forward arm proves a later `LoadImage()`
+  still works by booting the swapped-in entry from the volume it just
+  re-mounted.
+
+The mechanism is named in the log so a regression is diagnosable:
+
+```
+SSE42HV-BOOTMENU: rescan connect-all handles=118 bound=8 already=0 nodriver=110 failed=0
+SSE42HV-BOOTMENU: rescan remount 0 label=INSTALL hd0p1 disconnect=Success connect=Success
+SSE42HV-BOOTMENU: rescan done volumes=1 remounted=1 refused=0 failed=0
+```
+
+### The arms and the measured result
+
 **The arms** are added to `bootmenu-gpt` (they need the same SeaBIOS, the same
 release-candidate bytes and the same `bochs-patched` artifact):
 
 | arm | configuration | what it asserts |
 |---|---|---|
-| `swap-forward` | `stick-empty.img` (label `SSE42HV`, no root candidate: the shipped shape, `entries=0`) booted as an **OHCI USB disk**; the debugger swaps in `stick-payload.img` (label `INSTALL`, one `\shellx64.efi`) with the guest stopped; `r` is then typed through `BX_KEYINJECT` | `media replaced` in the command reply; the post-rescan volume label is `INSTALL`; the post-rescan entry list does **not** contain `\shellx64.efi`.  Verdict `label-only`. |
-| `swap-reverse` | the two images exchanged, so the old medium has `\shellx64.efi` and the new one does not | `media replaced`; post-rescan label `SSE42HV`; the old `\shellx64.efi` entry is **still listed**.  Verdict `label-only`. |
+| `swap-forward` | `stick-empty.img` (label `SSE42HV`, no root candidate: the shipped shape, `entries=0`) booted as an **OHCI USB disk**; the debugger swaps in `stick-payload.img` (label `INSTALL`, one `\shellx64.efi`) with the guest stopped; `r` is typed twice through `BX_KEYINJECT`, then Enter | `media replaced`; post-rescan label `INSTALL`; the post-rescan entry list **contains** `\shellx64.efi`; a clean `rescan connect-all` + `rescan remount ... disconnect=Success connect=Success` + `rescan done ... refused=0 failed=0`; the second rescan is identical; Enter **boots** that entry from the re-mounted volume (`SSE42HV-PROBE-PAYLOAD: started`).  Verdict `deep-rescan`. |
+| `swap-reverse` | the two images exchanged, so the old medium has `\shellx64.efi` and the new one does not | `media replaced`; post-rescan label `SSE42HV`; the old `\shellx64.efi` entry is **gone** (the stale-entry bug); the same clean mechanism evidence.  Verdict `deep-rescan`. |
 
 Both images are built by `mk_bootusb.py` to the **same geometry** (same size,
 same partition start), so the only thing changing under the guest is content;
-the arm checks that equality.  Both directions are asserted explicitly so a
-change in either layer moves a red/green boundary that is read on every push.
+the arm checks that equality.
 
-**Measured, 2026-12-08 (local Windows Bochs, and hosted `rig` run
-47980022017 on commit `cef8a60`).**  The hosted `bootmenu-gpt` job is green
-with both swap arms: the step "Arm 10+11 - rescan after a USB backing-file
-swap (both directions)" took **84 s** (03:37:49Z -> 03:39:13Z; job 5 min
-32 s total), and its public annotations say
+**Measured, 2026-12-08.**  Before the deep rescan (Windows host; hosted `rig`
+run `47980022017` on `cef8a60`): forward `volumes_before=[(0,"SSE42HV hd0p1",
+268932096)]`, `volumes_after=[(0,"INSTALL hd0p1",268932096)]`,
+`entries_before=[]`, `entries_after=[]`, verdict `label-only`; reverse kept the
+one `\shellx64.efi` entry under the new `SSE42HV` label, verdict `label-only`.
+
+After the deep rescan (Windows host, release-candidate menu, profile
+`core2_penryn_t9600`):
 
 ```
-USB SWAP swap-forward :: verdict=label-only volumes_before=1 volumes_after=1
-                          entries_before=0 entries_after=0 changed=False
-USB SWAP swap-reverse :: verdict=label-only volumes_before=1 volumes_after=1
-                          entries_before=1 entries_after=1 changed=True
+swap-forward: verdict=deep-rescan remounts=1 refused=0
+              volumes_before=1 volumes_after=1 entries_before=0 entries_after=1
+              changed=True booted=True  (wall 152.9 s)
+  volume 0 label=SSE42HV hd0p1 bytes=268932096
+  rescan remount 0 label=INSTALL hd0p1 disconnect=Success connect=Success
+  volume 0 label=INSTALL hd0p1 bytes=268932096
+  entry 1 volume=INSTALL hd0p1 path=\shellx64.efi what=UEFI Shell
+  SSE42HV-PROBE-PAYLOAD: started (the boot menu started this image)
+swap-reverse: verdict=deep-rescan remounts=1 refused=0
+              volumes_before=1 volumes_after=1 entries_before=1 entries_after=0
+              changed=True booted=False (wall 169.3 s)
+  entry 1 volume=INSTALL hd0p1 path=\shellx64.efi what=UEFI Shell
+  rescan remount 0 label=SSE42HV hd0p1 disconnect=Success connect=Success
+  volume 0 label=SSE42HV hd0p1 bytes=268932096     (no entry)
 ```
 
-with the forward run's `RESULT_swap-forward.json` recording
-`volumes_before=[(0,"SSE42HV hd0p1",268932096)]`,
-`volumes_after=[(0,"INSTALL hd0p1",268932096)]`, `entries_before=[]`,
-`entries_after=[]`, `label_updated=true`, `entries_updated=false`, and the
-command reply `usbswap: ohci port 1: media replaced: '...stick-empty.img' ->
-'...stick-payload.img' (269980672 bytes, 527306 sectors)` (wall 41.2 s).
+The hosted `rig` run for this change, **47987774896** (job `GPT/ESP install`
+**147213263942**, commit `914ea23`), is green with both arms: `swap-forward`
+**80.6 s** (`stop=booted-entry`) and `swap-reverse` **79.7 s**, and its public
+annotations read
 
-The rescan **does** re-read the block device: the menu's
-`SSE42HV-BOOTMENU: volume` line changes to the new image's FAT label and
-size, because `VolumeInfo()` reads sector 0 straight through `BlockIo`.  The
-**entry list does not change**: `\shellx64.efi` does not appear when it is only
-on the new image, and it is still listed after the image that contains it has
-been swapped away (now labelled with the new volume).  The firmware's mounted
-FAT volume (`EnhancedFatDxe`: `Volume->RootDirEnt`/root directory cache,
-reused by `OpenVolume`) serves the file list it read at mount time.
+```
+verdict=deep-rescan mechanism=connect-all+remount remounts=1 refused=0
+volumes_before=1 volumes_after=1 entries_before=0 entries_after=1 changed=True booted=True
+verdict=deep-rescan mechanism=connect-all+remount remounts=1 refused=0
+volumes_before=1 volumes_after=1 entries_before=1 entries_after=0 changed=True booted=False
+```
 
-**So the answer is negative in the sense that matters:** a backing-file swap
-is *not* equivalent to media attached at power-on.  Pressing `R` after the
-installer's stick replaces the hypervisor stick does **not** offer the
-installer's files, even though the device never disappeared and the block
-device is re-read.  The documented "attach both media at power-on" guidance is
-the correct and only reliable one; the "maybe a rescan re-reads the file
-system" hypothesis is measured false.
+The **old expectation is now a failing test**: re-running the forward pair with
+`--expect label-only` exits 1 with
+
+```
+measured 'deep-rescan' but this arm asserts 'label-only'
+(label_updated=True entries_updated=True remount_ok=True remount_of_new_medium=True
+ connect_all=True rescan_done=(1, 1, 0, 0) refused=0)
+```
+
+which is how the harness keeps the old stale-entry behaviour from coming back:
+if a future change reverts the rescan to `OpenVolumes()` only, the verdict goes
+back to `label-only` and the arm goes red saying so.
+
+**The honest scope** - the part that must not be over-read:
+
+* A remount fixes **same-device-new-contents**: the device stays enumerated and
+  its backing contents change.  That is exactly the emulated swap, and the
+  measured result above is about that.
+* Picking up a **NEW device** additionally needs the firmware's USB stack to
+  bind it after a connect.  `ConnectAllDrivers()` asks every driver binding,
+  and the menu logs what it did, but `usbswap` does not disconnect/connect a
+  USB device, so this experiment says nothing about whether the board's
+  firmware re-enumerates a freshly plugged port.  That remains **unmeasured on
+  the board**.
+* The reliable path is still **attach both media at power-on**.  The deep
+  rescan makes the "swap the stick's contents and press `R`" step work in the
+  emulator; it does not make the product hot-plug capable, and the board may
+  not even keep the port alive across the swap.
 
 **What these arms do not say:**
 
-* nothing about the shipped product becoming hot-plug capable - the command is
-  a test-harness capability that replaces a **backing file**;
-* nothing about a **device** hot-plug: no USB disconnect/connect is performed,
-  no `ConnectController` is run, and the firmware's enumeration behaviour on
-  the board is still an open, unmeasured question;
+* nothing about a **device** hot-plug (see above);
 * nothing about a *different* firmware or a *newer* `EnhancedFatDxe`: the
   verdict is a property of the code in this image, which is why the arms assert
-  it on every push rather than stating it in prose.
+  it on every push rather than stating it in prose;
+* nothing about the board: `bootmenu-gpt` is Bochs + SeaBIOS and an OHCI USB
+  disk.
 
 ## What CI deliberately does not cover
 
 * **Real hardware.** No board is attached to any runner.  The "Not verified"
-  rows in `README.md` Â§8 (driver on the target board, S3 on silicon, a full
+  rows in `README.md` §8 (driver on the target board, S3 on silicon, a full
   Windows 11 installation, 65 nm Core 2 execution, NetBurst, the USB boot
   path) remain exactly as they are.  CI adds emulated evidence only.
 * **Every boot-matrix cell is emulated.**  Including the release-candidate
@@ -1746,6 +2131,6 @@ driver's COM2 log is what the assertions parse.  That switch is what made
 the loader failure in this file visible: without it, a kernel that never
 booted looked exactly like a loader that never dispatched.
 
-`README.md` Â§8 remains the authoritative list of what is and is not verified.
+`README.md` §8 remains the authoritative list of what is and is not verified.
 If a CI result ever appears to contradict it, the README is right and the CI
 claim is wrong.

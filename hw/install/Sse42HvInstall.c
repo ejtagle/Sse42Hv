@@ -1217,6 +1217,24 @@ AnalyseDisk (
     CompareEspContents (Disk);
 
     if (Disk->FilesDiffer) {
+      if (Disk->NvStoreOk && Disk->LoaderOk && Disk->DriverOk && !Disk->MenuOk) {
+        //
+        // The sharpest content break, and its own verdict: everything else on
+        // the ESP is this build's, and only \EFI\BOOT\BOOTX64.EFI - the file
+        // the legacy chain loads last - is something else.  The disk boots,
+        // but not through this menu, so the hypervisor never runs.  Say that,
+        // in those words; the user asked for this sentence, not "contents
+        // differ".
+        //
+        Disk->Verdict = InstallVerdictHypervisorBypassed;
+        Reason (
+          Disk,
+          "\\EFI\\BOOT\\BOOTX64.EFI was replaced (size/digest mismatch): this disk will "
+          "boot without the hypervisor"
+          );
+        return;
+      }
+
       Disk->Verdict = InstallVerdictFilesDiffer;
       if (!Disk->NvStoreOk) {
         Reason (
@@ -1645,6 +1663,119 @@ CompareEspContents (
 
   SourceRoot->Close (SourceRoot);
   DestRoot->Close (DestRoot);
+}
+
+/**
+  Open a volume's root by handle; NULL when the volume has no file system.
+**/
+STATIC
+EFI_FILE_PROTOCOL *
+RootOf (
+  IN EFI_HANDLE  Volume
+  )
+{
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
+  EFI_FILE_PROTOCOL                *Root;
+
+  SimpleFs = NULL;
+  Root     = NULL;
+
+  if (Volume == NULL) {
+    return NULL;
+  }
+
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    return NULL;
+  }
+
+  return Root;
+}
+
+BOOLEAN
+InstallVolumeChainBypassed (
+  IN  EFI_HANDLE    Volume,
+  IN  EFI_HANDLE    ReferenceVolume,
+  IN  CONST CHAR16  *ReferencePath,
+  OUT CHAR8         *Detail  OPTIONAL,
+  IN  UINTN         DetailSize
+  )
+{
+  EFI_FILE_PROTOCOL  *Root;
+  EFI_FILE_PROTOCOL  *ReferenceRoot;
+  UINT32             ReferenceDigest;
+  UINT64             ReferenceSize;
+  UINT32             Digest;
+  UINT64             Size;
+  BOOLEAN            Bypassed;
+
+  Bypassed = FALSE;
+
+  if (Detail != NULL) {
+    Detail[0] = '\0';
+  }
+
+  if ((ReferencePath == NULL) || (ReferenceVolume == NULL)) {
+    return FALSE;
+  }
+
+  Root = RootOf (Volume);
+  if (Root == NULL) {
+    return FALSE;
+  }
+
+  //
+  // The signature of "this disk was installed by this feature": every file of
+  // the legacy chain is there.  One missing file is its own verdict (ESP files
+  // missing), not a bypass: nothing replaced the loader, it is gone.
+  //
+  if (!EspFileExists (Root, INSTALL_LOADER_NAME, NULL) ||
+      !EspFileExists (Root, INSTALL_NVSTORE_NAME, NULL) ||
+      !EspFileExists (Root, INSTALL_DRIVER_NAME, NULL) ||
+      !EspFileExists (Root, INSTALL_MENU_NAME, NULL))
+  {
+    Root->Close (Root);
+    return FALSE;
+  }
+
+  ReferenceRoot = RootOf (ReferenceVolume);
+  if (ReferenceRoot == NULL) {
+    Root->Close (Root);
+    return FALSE;
+  }
+
+  if (!EFI_ERROR (FileDigest (ReferenceRoot, ReferencePath, &ReferenceDigest, &ReferenceSize)) &&
+      !EFI_ERROR (FileDigest (Root, INSTALL_MENU_NAME, &Digest, &Size)))
+  {
+    if ((Size != ReferenceSize) || (Digest != ReferenceDigest)) {
+      Bypassed = TRUE;
+      if (Detail != NULL) {
+        if (Size != ReferenceSize) {
+          AsciiSPrint (
+            Detail,
+            DetailSize,
+            "\\EFI\\BOOT\\BOOTX64.EFI was replaced: size %ld, this build's is %ld",
+            Size,
+            ReferenceSize
+            );
+        } else {
+          AsciiSPrint (
+            Detail,
+            DetailSize,
+            "\\EFI\\BOOT\\BOOTX64.EFI was replaced: same size (%ld bytes), digest differs",
+            Size
+            );
+        }
+      }
+    }
+  }
+
+  ReferenceRoot->Close (ReferenceRoot);
+  Root->Close (Root);
+  return Bypassed;
 }
 
 /**
@@ -2679,6 +2810,8 @@ InstallVerdictName (
       return "healthy";
     case InstallVerdictFilesDiffer:
       return "ESP files differ";
+    case InstallVerdictHypervisorBypassed:
+      return "HYPERVISOR BYPASSED";
     case InstallVerdictStage1Missing:
       return "stage 1 missing";
     case InstallVerdictFilesMissing:
@@ -2690,6 +2823,23 @@ InstallVerdictName (
   }
 }
 
+CONST CHAR8 *
+InstallVerdictShortName (
+  IN INSTALL_VERDICT  Verdict
+  )
+{
+  //
+  // Only the one name is too long for the table's last column; everything else
+  // is already short.  Keeping the long name in the log and the detail pane is
+  // the point - the table gets the same state in fewer characters.
+  //
+  if (Verdict == InstallVerdictHypervisorBypassed) {
+    return "BYPASSED";
+  }
+
+  return InstallVerdictName (Verdict);
+}
+
 VOID
 InstallVerdictSummary (
   IN  INSTALL_DISK  *Disk,
@@ -2697,6 +2847,16 @@ InstallVerdictSummary (
   IN  UINTN         Size
   )
 {
+  if (Disk->Verdict == InstallVerdictHypervisorBypassed) {
+    AsciiSPrint (
+      Buffer,
+      Size,
+      "HYPERVISOR BYPASSED: \\EFI\\BOOT\\BOOTX64.EFI was replaced (size/digest mismatch) - "
+      "this disk will boot without the hypervisor; [I] repairs it"
+      );
+    return;
+  }
+
   if (Disk->Verdict != InstallVerdictFilesDiffer) {
     AsciiSPrint (Buffer, Size, "%a", InstallVerdictName (Disk->Verdict));
     return;

@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
-r"""Measure what the boot menu's rescan sees after a USB disk's backing file is
-swapped while the guest is running.
+r"""Measure what the boot menu's DEEP rescan sees after a USB disk's backing file
+is swapped while the guest is running.
 
 This is the experiment behind the harness's ``usbswap`` debugger command
-(hw/bochs/patches/0006, documented in hw/bochs/README.md).  It is the one thing
-a scripted boot could not do before: the menu's ``R``/``Esc`` rescan
-(``OpenVolumes()``: ``LocateHandleBuffer(ByProtocol, SimpleFileSystem)`` and
-``OpenVolume``) does no ``ConnectController`` and no USB re-enumeration, so the
-documented guidance is "attach both media at power-on".  The open question is
-whether that guidance is too pessimistic for the one case a real install flow
-hits: the device stays enumerated, only its *contents* change.
+(hw/bochs/patches/0007, documented in hw/bochs/README.md).  It is the one thing
+a scripted boot could not do before: replace the contents of an
+already-enumerated USB disk and then ask the menu what it can see.
+
+The menu's R/Esc rescan used to re-run ``OpenVolumes()`` only: it re-read the
+block device (the label followed the new image) but the firmware's mounted FAT
+volume kept the root directory it read at mount time, so the entry list stayed
+stale.  The rescan is now DEEP, in two ordered halves:
+
+  1. ``ConnectAllDrivers()`` - ``ConnectController(handle, NULL, NULL, TRUE)``
+     on every handle, what BDS does as "connect all".  This is the half that can
+     bind a driver to a device the firmware had not enumerated (a hot-plugged
+     port, firmware permitting).
+  2. ``RemountVolumes()`` - ``DisconnectController()`` then
+     ``ConnectController()`` on every block-backed volume, so EnhancedFatDxe's
+     ``Stop()`` frees the cached ``FAT_VOLUME`` and ``Start()`` mounts it again
+     from the medium.  This is the half that fixes same-device-new-contents.
 
 The probe:
 
@@ -23,18 +33,34 @@ The probe:
      and requires the reply to say the medium was replaced, so a failed swap
      cannot be mistaken for a rescan result;
   4. resumes, presses ``r`` through ``BX_KEYINJECT`` and splits the COM1 marker
-     stream at ``rescan requested``;
-  5. compares the volume labels and entry lists before and after the rescan and
-     reports exactly one verdict:
+     stream at each ``rescan requested``.  By default it presses ``r`` twice:
+     one pass is the contract, and the second pass shows it is bounded and
+     repeatable;
+  5. optionally presses Enter and requires the swapped-in payload to start,
+     which proves the menu can still ``LoadImage()`` from the volume it just
+     tore down and re-mounted - i.e. that re-mounting the BOOT volume is safe;
+  6. compares the volume labels and entry lists before and after the rescan,
+     checks the menu's own ``rescan remount`` / ``rescan connect-all`` /
+     ``rescan done`` evidence, and reports exactly one verdict:
 
-        new-content   the rescan re-read the new image (its label appears, the
-                      entry list changes as the images differ)
-        old-content   the rescan still sees the old image (stale/cached view)
-        volume-gone   the volume disappeared from the handle database
-        other         neither, and the COM1 capture says why
+        deep-rescan     the label followed the new medium, the entry list
+                        followed it, and the COM1 stream shows a successful
+                        connect-all + remount with no refusal and no failure
+        new-content     label and entries followed, but no remount evidence:
+                        something re-read the file system without our mechanism
+                        (diagnosable regression of the mechanism, not the goal)
+        label-only      the old behaviour: the block device was re-read, the
+                        mounted FAT volume was not
+        remount-no-entries  the remount ran but the entry list did not follow
+        entries-only    the entry list changed without the label or a remount
+        old-content     neither followed
+        volume-gone     the volume disappeared from the handle database
+        no-rescan       the rescan marker never appeared
 
 Exit code 0 only when the measured verdict is ``--expect`` (and the swap itself
 succeeded); everything measured is written to ``RESULT_<tag>.json`` either way.
+A run with ``--expect label-only`` on the deep-rescan build FAILS, by design:
+that is how the harness proves the stale-entry behaviour is gone.
 
 Usage:
     python3 hw/bochs/probe_usbswap.py --bochs bochs/bochs \
@@ -42,7 +68,8 @@ Usage:
         --vgarom bochs/bios/VGABIOS-lgpl/VGABIOS-lgpl-latest.bin \
         --image-a stick-a.img --label-a SSE42HV \
         --image-b stick-b.img --label-b SWAP2 \
-        --out-dir out/usbswap --tag usbswap --expect new
+        --out-dir out/usbswap --tag usbswap --expect deep \
+        --new-entry '\shellx64.efi' --boot-entry
 
 SPDX-FileCopyrightText: 2026 Eduardo Jose Tagle <ejtagle@hotmail.com>
 SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -71,6 +98,22 @@ PROMPT = re.compile(r"<bochs:\d+> ")
 READY_RE = re.compile(r"SSE42HV-BOOTMENU: entries=(\d+)\r?\n")
 RESCAN_RE = re.compile(r"SSE42HV-BOOTMENU: rescan requested")
 ENTRIES_AFTER_RE = re.compile(r"SSE42HV-BOOTMENU: entries=(\d+) after rescan")
+
+#
+# The menu's own evidence for the deep rescan, one line per volume plus two
+# summary lines.  `%r` renders an EFI_STATUS as its symbolic name ("Success",
+# "Access Denied", "Already Started", ...), and a FAT label may contain spaces
+# ("SSE42HV hd0p1"), so the release field is anchored on " disconnect=".
+#
+CONNECT_ALL_RE = re.compile(
+    r"rescan connect-all handles=(\d+) bound=(\d+) already=(\d+) "
+    r"nodriver=(\d+) failed=(\d+)")
+REMOUNT_RE = re.compile(
+    r"rescan remount (\d+) label=(.+?) disconnect=(.+?) connect=([^\r\n]+?)\s*$",
+    re.M)
+REMOUNT_REFUSED_RE = re.compile(r"rescan remount (\d+) label=(.+?) refused")
+RESCAN_DONE_RE = re.compile(
+    r"rescan done volumes=(\d+) remounted=(\d+) refused=(\d+) failed=(\d+)")
 
 VOLUME_RE = re.compile(r"SSE42HV-BOOTMENU: volume (\d+) label=(.+?) bytes=(\d+)")
 ENTRY_RE = re.compile(
@@ -124,7 +167,7 @@ def build_bochsrc(args):
         "ata0-slave: type=none",
         "ata1-master: type=none",
         "ata1-slave: type=none",
-        # Patch 0006's command is transport-independent, but the experiment is
+        # Patch 0007's command is transport-independent, but the experiment is
         # the board's path: an OHCI mass-storage device on port N.
         "usb_ohci: enabled=1",
         'usb_ohci: port%d=disk, options%d="path:%s, proto:bbb"'
@@ -275,12 +318,24 @@ def main(argv=None):
                         help="path that exists ONLY on image A (the power-on medium)")
     parser.add_argument("--new-entry", default="",
                         help="path that exists ONLY on image B (the swapped-in medium)")
-    parser.add_argument("--expect", choices=("new", "label-only", "old", "gone", "any"),
-                        default="label-only",
-                        help="measured verdict this arm asserts.  The experiment measured "
-                             "'label-only': the rescan re-reads the block device (new volume "
-                             "label) but the FAT driver's mounted volume still serves the old "
-                             "file list.  'new' would mean the file list also followed.")
+    parser.add_argument("--expect", choices=("deep", "new", "label-only", "old", "gone", "any"),
+                        default="deep",
+                        help="measured verdict this arm asserts.  'deep' (the default and "
+                             "the shipped behaviour) requires the label AND the entry list to "
+                             "follow the new medium together with a successful connect-all + "
+                             "remount and no refusal/failure; 'label-only' is the OLD measured "
+                             "behaviour (block device re-read, mounted FAT volume stale) and "
+                             "must now FAIL - that is the regression proof in the other "
+                             "direction.")
+    parser.add_argument("--rescans", type=int, default=2,
+                        help="how many times to press r; two shows the pass is bounded and "
+                             "repeatable (one pass per key, never a loop)")
+    parser.add_argument("--boot-entry", action="store_true",
+                        help="after the rescan(s), press Enter and require --boot-marker: "
+                             "proves LoadImage() still works from the volume the rescan "
+                             "tore down and re-mounted (the boot-volume case)")
+    parser.add_argument("--boot-marker", default="SSE42HV-PROBE-PAYLOAD: started",
+                        help="marker the entry booted after the rescan must print")
     parser.add_argument("--port", type=int, default=1)
     parser.add_argument("--pci", default="pci: enabled=1, chipset=i440fx, slot1=pcivga",
                         help="verbatim PCI line (the bootmenu-gpt USB arm's topology)")
@@ -375,6 +430,7 @@ def main(argv=None):
     commands = []
     channel = None
     process = None
+    boot_seen = False
     failures = []
 
     with open(stdout, "w", encoding="utf-8") as out_handle, \
@@ -444,19 +500,57 @@ def main(argv=None):
             append_bytes(keyfile, b"r")
             stop_reason = "rescan-requested"
 
-            # 5. Wait for the rescan's own result marker.
-            deadline = time.time() + 120.0
-            while time.time() < deadline:
-                if process.poll() is not None:
-                    stop_reason = "process-exited-during-rescan"
+            # 5. Wait for each rescan's own result marker.  One r is the
+            #    contract (a bounded single pass); pressing it again proves the
+            #    pass is repeatable and that the menu survived tearing down and
+            #    re-mounting its own boot volume.  The marker count is the
+            #    synchronisation - never "wait until the list stops changing".
+            for rescan_index in range(1, args.rescans + 1):
+                deadline = time.time() + 120.0
+                done = False
+                while time.time() < deadline:
+                    if process.poll() is not None:
+                        stop_reason = "process-exited-during-rescan"
+                        break
+                    capture = read_text(args.com1)
+                    if len(ENTRIES_AFTER_RE.findall(capture)) >= rescan_index:
+                        done = True
+                        break
+                    time.sleep(0.1)
+                if not done:
+                    if stop_reason != "process-exited-during-rescan":
+                        stop_reason = "rescan-timeout"
                     break
-                capture = read_text(args.com1)
-                if ENTRIES_AFTER_RE.search(capture):
-                    stop_reason = "rescan-done"
-                    say("rescan completed")
-                    time.sleep(0.5)   # let the repaint's own lines land
-                    break
-                time.sleep(0.1)
+                stop_reason = "rescan-done"
+                say("rescan %d completed" % rescan_index)
+                time.sleep(0.4)   # let the repaint's own lines land
+                if rescan_index < args.rescans:
+                    append_bytes(keyfile, b"r")
+
+            # 6. Boot entry 1 from the volume the deep rescan just re-mounted:
+            #    LoadImage() has to go through the fresh mount, which is what
+            #    "re-mounting the boot volume is safe" means in practice.
+            if args.boot_entry:
+                if stop_reason != "rescan-done":
+                    stop_reason = "boot-not-attempted"
+                else:
+                    deadline = time.time() + 180.0
+                    append_bytes(keyfile, b"\r")
+                    while time.time() < deadline:
+                        if process.poll() is not None:
+                            stop_reason = "process-exited-after-boot"
+                            break
+                        capture = read_text(args.com1)
+                        if args.boot_marker in capture:
+                            boot_seen = True
+                            stop_reason = "booted-entry"
+                            say("booted entry 1 from the re-mounted volume "
+                                "(%r seen)" % args.boot_marker)
+                            time.sleep(0.3)
+                            break
+                        time.sleep(0.1)
+                    if not boot_seen and stop_reason != "process-exited-after-boot":
+                        stop_reason = "boot-timeout"
         except RuntimeError as exc:
             failures.append(str(exc))
         finally:
@@ -477,23 +571,62 @@ def main(argv=None):
     log_text = read_text(args.log)
     stderr_text = read_text(stderr)
 
-    # Split the marker stream at the rescan.  Everything before it is the
-    # initial enumeration; everything after it is what the rescan saw.
-    split = RESCAN_RE.search(com1)
-    if split:
-        before_text = com1[:split.start()]
-        after_text = com1[split.start():]
+    # Split the marker stream at each rescan.  Everything before the first is
+    # the initial enumeration; the text between the two markers is what the
+    # first deep rescan saw, and the text after the second is the second pass.
+    rescan_markers = list(RESCAN_RE.finditer(com1))
+    first = rescan_markers[0] if rescan_markers else None
+    second = rescan_markers[1] if len(rescan_markers) > 1 else None
+    if first is None:
+        before_text, after1, after2 = com1, "", ""
+    elif second is None:
+        before_text = com1[:first.start()]
+        after1 = com1[first.start():]
+        after2 = ""
     else:
-        before_text, after_text = com1, ""
+        before_text = com1[:first.start()]
+        after1 = com1[first.start():second.start()]
+        after2 = com1[second.start():]
+
     volumes_before = parse_volumes(before_text)
-    volumes_after = parse_volumes(after_text)
+    volumes_after = parse_volumes(after1)
+    volumes_after2 = parse_volumes(after2)
     entries_before = parse_entries(before_text)
-    entries_after = parse_entries(after_text)
+    entries_after = parse_entries(after1)
+    entries_after2 = parse_entries(after2)
     readys = READY_RE.findall(before_text)
-    after_entries_marker = ENTRIES_AFTER_RE.search(com1)
+    after_entries_marker = ENTRIES_AFTER_RE.search(after1) if first else None
+    second_entries_marker = ENTRIES_AFTER_RE.search(after2) if second else None
 
     def label_matches(label, volumes):
         return any(label.lower() in v[1].lower() for v in volumes)
+
+    def deep_evidence(text):
+        """The menu's own account of the two mechanisms for one rescan."""
+        connect_all = CONNECT_ALL_RE.search(text)
+        remounts = [(int(index), label.strip(), disconnect.strip(), connect.strip())
+                    for index, label, disconnect, connect in REMOUNT_RE.findall(text)]
+        refused = [(int(index), label.strip())
+                   for index, label in REMOUNT_REFUSED_RE.findall(text)]
+        done = RESCAN_DONE_RE.search(text)
+        return {
+            "connect_all": tuple(int(x) for x in connect_all.groups())
+            if connect_all else None,
+            "remounts": remounts,
+            "remount_ok": [r for r in remounts
+                           if r[2].lower() == "success" and r[3].lower() == "success"],
+            "refused": refused,
+            "done": tuple(int(x) for x in done.groups()) if done else None,
+        }
+
+    def summary_ok(evidence):
+        if evidence["done"] is None:
+            return False
+        _volumes, remounted, refused_count, failed_count = evidence["done"]
+        return refused_count == 0 and failed_count == 0 and remounted >= 1
+
+    evidence1 = deep_evidence(after1)
+    evidence2 = deep_evidence(after2)
 
     saw_new = label_matches(args.label_b, volumes_after)
     saw_old = label_matches(args.label_a, volumes_after)
@@ -501,11 +634,15 @@ def main(argv=None):
     after_paths = [e[2].lower() for e in entries_after]
 
     #
-    # The two things the rescan can independently get right:
-    #   * label_updated  - the volume's boot sector was re-read (VolumeInfo
-    #                      reads it straight off the block device);
+    # The three things the deep rescan must get right, independently:
+    #   * label_updated   - the volume's boot sector was re-read (VolumeInfo
+    #                       reads it straight off the block device);
     #   * entries_updated - the FAT driver's mounted volume followed the media,
-    #                      judged by a path that exists on only one image.
+    #                       judged by a path that exists on only one image;
+    #   * remount_ok      - the menu's own "connect all + disconnect/connect"
+    #                       evidence is present and clean, so the entries are
+    #                       known to have followed because of the mechanism and
+    #                       not by accident.
     #
     label_updated = saw_new
     entries_updated = True
@@ -516,16 +653,35 @@ def main(argv=None):
     if not args.new_entry and not args.old_entry:
         entries_updated = entry_changed
 
-    if split is None:
+    remount_ok = bool(evidence1["remount_ok"])
+    connect_all_seen = evidence1["connect_all"] is not None
+    remount_of_new = any(args.label_b.lower() in r[1].lower()
+                         for r in evidence1["remount_ok"])
+    rescan_summary_ok = summary_ok(evidence1)
+
+    deep_ok = (label_updated and entries_updated and remount_ok and
+               remount_of_new and connect_all_seen and rescan_summary_ok)
+
+    second_stable = True
+    if args.rescans >= 2:
+        second_stable = (entries_after2 == entries_after and
+                         bool(evidence2["remount_ok"]) and
+                         summary_ok(evidence2))
+
+    if first is None:
         verdict = "no-rescan"
+    elif not volumes_after:
+        verdict = "volume-gone"
+    elif deep_ok:
+        verdict = "deep-rescan"
     elif label_updated and entries_updated:
         verdict = "new-content"
+    elif remount_ok and not entries_updated:
+        verdict = "remount-no-entries"
     elif label_updated:
         verdict = "label-only"
     elif entries_updated:
-        verdict = "old-content" if not entry_changed else "entries-only"
-    elif not volumes_after:
-        verdict = "volume-gone"
+        verdict = "entries-only"
     else:
         verdict = "old-content"
 
@@ -538,19 +694,49 @@ def main(argv=None):
         failures.append("--new-entry %r is already listed before the swap, so this "
                         "pair of images cannot distinguish old from new" % args.new_entry)
 
-    expect_map = {"new": "new-content", "label-only": "label-only",
-                  "old": "old-content", "gone": "volume-gone", "any": verdict}
+    expect_map = {"deep": "deep-rescan", "new": "new-content",
+                  "label-only": "label-only", "old": "old-content",
+                  "gone": "volume-gone", "any": verdict}
     if not failures and verdict != expect_map[args.expect]:
         failures.append(
-            "measured %r but this arm asserts %r (label_updated=%s entries_updated=%s)"
-            % (verdict, expect_map[args.expect], label_updated, entries_updated))
+            "measured %r but this arm asserts %r (label_updated=%s entries_updated=%s "
+            "remount_ok=%s remount_of_new_medium=%s connect_all=%s rescan_done=%s "
+            "refused=%d)"
+            % (verdict, expect_map[args.expect], label_updated, entries_updated,
+               remount_ok, remount_of_new, connect_all_seen, evidence1["done"],
+               len(evidence1["refused"])))
+    if args.boot_entry and not boot_seen:
+        failures.append("--boot-entry was requested but the booted entry never printed "
+                        "%r (LoadImage from the re-mounted volume)" % args.boot_marker)
+    if args.boot_entry and not entries_after:
+        failures.append("--boot-entry was requested but the rescan found no entry to boot")
     if not readys:
         failures.append("the initial 'entries=N' marker is missing from COM1")
-    if split is None:
+    if first is None:
         failures.append("the rescan's 'rescan requested' marker is missing from COM1 "
                         "(the r key never reached the menu)")
     if after_entries_marker is None:
         failures.append("the rescan's 'entries=N after rescan' marker is missing from COM1")
+    if first is not None and evidence1["connect_all"] is None:
+        failures.append("the menu has no 'rescan connect-all' line: the re-enumeration "
+                        "half of the deep rescan did not run")
+    if first is not None and not remount_ok:
+        failures.append("the menu has no successful 'rescan remount' line: the FAT "
+                        "volume was not torn down and re-mounted")
+    if first is not None and not rescan_summary_ok:
+        failures.append("the menu's 'rescan done' summary is missing or not clean: %r"
+                        % (evidence1["done"],))
+    if args.rescans >= 2:
+        if second is None:
+            failures.append("the second 'rescan requested' marker is missing from COM1 "
+                            "(the second r key never reached the menu)")
+        elif second_entries_marker is None:
+            failures.append("the second rescan's 'entries=N after rescan' marker is "
+                            "missing from COM1")
+        elif not second_stable:
+            failures.append("the second deep rescan was not stable: entries_after=%r "
+                            "entries_after_second=%r evidence=%r"
+                            % (entries_after, entries_after2, evidence2["done"]))
     if not swap_reply:
         failures.append("the usbswap command produced no reply")
     elif "media replaced" not in swap_reply:
@@ -582,18 +768,43 @@ def main(argv=None):
         "com2_bytes": len(com2),
         "debugger_commands": commands,
         "swap_reply": swap_reply.strip(),
+        "rescans": args.rescans,
         "initial_entries_marker": int(readys[-1]) if readys else None,
         "rescan_entries_marker": int(after_entries_marker.group(1))
                                  if after_entries_marker else None,
+        "second_rescan_entries_marker": int(second_entries_marker.group(1))
+                                        if second_entries_marker else None,
         "volumes_before": volumes_before,
         "volumes_after": volumes_after,
+        "volumes_after_second_rescan": volumes_after2,
         "entries_before": entries_before,
         "entries_after": entries_after,
+        "entries_after_second_rescan": entries_after2,
         "entry_list_changed": entry_changed,
+        "second_rescan_stable": second_stable,
         "saw_new_label": saw_new,
         "saw_old_label": saw_old,
         "label_updated": label_updated,
         "entries_updated": entries_updated,
+        "connect_all": list(evidence1["connect_all"])
+                       if evidence1["connect_all"] else None,
+        "remounts": [list(r) for r in evidence1["remounts"]],
+        "refused_remounts": [list(r) for r in evidence1["refused"]],
+        "rescan_done": list(evidence1["done"]) if evidence1["done"] else None,
+        "remount_evidence": remount_ok,
+        "remount_of_new_medium": remount_of_new,
+        "connect_all_seen": connect_all_seen,
+        "rescan_summary_ok": rescan_summary_ok,
+        "second_rescan_evidence": {
+            "connect_all": list(evidence2["connect_all"])
+                           if evidence2["connect_all"] else None,
+            "remounts": [list(r) for r in evidence2["remounts"]],
+            "refused": [list(r) for r in evidence2["refused"]],
+            "done": list(evidence2["done"]) if evidence2["done"] else None,
+        },
+        "boot_entry": bool(args.boot_entry),
+        "boot_marker": args.boot_marker if args.boot_entry else None,
+        "boot_seen": boot_seen,
         "verdict": verdict,
         "expected": expect_map[args.expect],
         "failures": failures,
@@ -603,6 +814,30 @@ def main(argv=None):
         json.dump(result, handle, indent=2)
         handle.write("\n")
 
+    def print_rescan(label, volumes, entries, evidence):
+        print("--- %s ---" % label)
+        for volume in volumes:
+            print("  volume %d label=%s bytes=%d" % volume)
+        for entry in entries:
+            print("  entry %d volume=%s path=%s what=%s" % entry)
+        print("--- menu evidence (%s) ---" % label)
+        if evidence["connect_all"]:
+            print("  connect-all handles=%d bound=%d already=%d nodriver=%d failed=%d"
+                  % evidence["connect_all"])
+        else:
+            print("  connect-all: no evidence line")
+        for index, remount_label, disconnect, connect in evidence["remounts"]:
+            print("  remount %d label=%s disconnect=%s connect=%s"
+                  % (index, remount_label, disconnect, connect))
+        for index, remount_label in evidence["refused"]:
+            print("  remount %d label=%s REFUSED (a file handle was still open)"
+                  % (index, remount_label))
+        if evidence["done"]:
+            print("  rescan done volumes=%d remounted=%d refused=%d failed=%d"
+                  % evidence["done"])
+        else:
+            print("  rescan done: no evidence line")
+
     print("--- before the swap ---")
     for volume in volumes_before:
         print("  volume %d label=%s bytes=%d" % volume)
@@ -610,14 +845,17 @@ def main(argv=None):
         print("  entry %d volume=%s path=%s what=%s" % entry)
     print("--- swap ---")
     print("  " + (swap_reply.strip() or "(no reply)"))
-    print("--- after the rescan ---")
-    for volume in volumes_after:
-        print("  volume %d label=%s bytes=%d" % volume)
-    for entry in entries_after:
-        print("  entry %d volume=%s path=%s what=%s" % entry)
+    print_rescan("after rescan 1", volumes_after, entries_after, evidence1)
+    if args.rescans >= 2:
+        print_rescan("after rescan 2", volumes_after2, entries_after2, evidence2)
+    if args.boot_entry:
+        print("--- booted entry ---")
+        print("  marker %r seen=%s" % (args.boot_marker, boot_seen))
     print("wall=%ss stop=%s com1=%d bytes" % (wall, stop_reason, len(com1)))
-    print("VERDICT: %s (expected %s; label_updated=%s entries_updated=%s)"
-          % (verdict, expect_map[args.expect], label_updated, entries_updated))
+    print("VERDICT: %s (expected %s; label_updated=%s entries_updated=%s "
+          "remount_ok=%s connect_all=%s stable=%s)"
+          % (verdict, expect_map[args.expect], label_updated, entries_updated,
+             remount_ok, connect_all_seen, second_stable))
 
     if failures:
         print("PROBE %s: FAIL" % args.tag)
@@ -634,10 +872,12 @@ def main(argv=None):
             print("  bochs stderr: " + line)
         return 1
 
-    print("::notice title=USB SWAP %s::verdict=%s volumes_before=%d volumes_after=%d "
-          "entries_before=%d entries_after=%d changed=%s"
-          % (args.tag, verdict, len(volumes_before), len(volumes_after),
-             len(entries_before), len(entries_after), entry_changed))
+    print("::notice title=USB SWAP %s::verdict=%s mechanism=connect-all+remount "
+          "remounts=%d refused=%d volumes_before=%d volumes_after=%d "
+          "entries_before=%d entries_after=%d changed=%s booted=%s"
+          % (args.tag, verdict, len(evidence1["remount_ok"]), len(evidence1["refused"]),
+             len(volumes_before), len(volumes_after),
+             len(entries_before), len(entries_after), entry_changed, boot_seen))
     print("PROBE %s: PASS" % args.tag)
     return 0
 

@@ -34,12 +34,55 @@ The sequence, and what each step should look like:
 
 | # | you do | you should see |
 |---|---|---|
-| 1 | boot the hypervisor stick (BIOS boot menu: USB-HDD) | this project's boot menu: the `Sse42Hv` splash/table, `hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied`, the volume/entry table, and the key line `[Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [A] Install  [R/Esc] Rescan` |
+| 1 | boot the hypervisor stick (BIOS boot menu: USB-HDD) | this project's boot menu: the `Sse42Hv` splash/table, `hypervisor: ACTIVE - KAT passed, VMXON done, S3 policy applied`, the volume/entry table, and the key line `[Up/Down/+/-]: Select  [Enter] Boot  [S] Support  [A] Install  [C] Config  [R/Esc] Rescan`.  If an attached disk carries this project's `\EFILDR20`, `\EFIVAR.BIN` and `\Sse42HvDxe.efi` but its `\EFI\BOOT\BOOTX64.EFI` is not this menu, a red two-line `HYPERVISOR BYPASSED` banner says so (section 5) |
 | 2 | boot the OS installer from that menu (select its entry, `Enter`) | the installer's own first screen: Windows Setup, or a Linux distro's boot menu.  The manager loads `\Sse42HvDxe.efi` **before** starting the loader, so the installer runs inside the firmware the driver has prepared, and the deferred VMLAUNCH fires in that loader's own `ExitBootServices` |
 | 3 | install the OS normally, choosing the blank disk | the installer partitions as **GPT**: ESP + MSR + OS partition (Windows also adds its recovery partition).  It copies the OS, writes its own EFI boot files, then **reboots** |
 | 4 | let it reboot | **nothing boots.**  No OS, no menu, no error attributable to this project - the disk simply has no legacy boot path yet.  This is expected; see below |
 | 5 | boot the hypervisor stick again, press **`A`**, select the disk the installer just created, press **`I`**, type `INSTALL` | the install screen with the disk list and the selected disk's details; then the confirmation screen naming every byte range; then the result screen: `SUCCEEDED - every write was read back and compared` and `Verdict now: healthy` |
 | 6 | reboot, **remove the stick** | the disk boots on its own: stage 1 -> the ESP's boot sector -> `\EFILDR20` -> DUET -> the boot manager -> `\Sse42HvDxe.efi` -> the OS loader you select.  The OS finishes its own post-reboot installation/OOBE from here |
+
+**The screens, step by step.**  Step 1 is the graphics menu; the install and
+verify screens deliberately run on the 80x25 console, so those captures are the
+text-mode screen the operator sees.
+
+![Step 1: the boot menu at 1024x768 - the logo, the hypervisor status block, the volume/entry table, the key line and the centred countdown](screenshots/bootmenu-1024x768x32.png)
+
+*Step 1.*  The current menu at `23318bd` (graphics capture through Bochs patch
+`0008`; the red `HYPERVISOR BYPASSED` banner is below and in
+[`docs/screenshots/README.md`](screenshots/README.md)).  What to look at: the
+`hypervisor: ACTIVE` line, the table row you are about to boot, and the key
+line.
+
+![The menu when an attached disk's \EFI\BOOT\BOOTX64.EFI was replaced: a red HYPERVISOR BYPASSED band and a warning-red entry row](screenshots/bypass-banner-1024x768x32.png)
+
+*Step 1, the bypass warning.*  If an attached disk carries this project's
+chain but its `\EFI\BOOT\BOOTX64.EFI` is not this menu, the menu flags the
+entry (`!`), prints the two-line red band, and refuses to make it the silent
+timeout choice.
+
+![Step 5: the install screen with the disk list and the verdict column; rows 0 and 1 are the stick, row 2 is the GPT disk (healthy)](screenshots/install-disks-80x25.png)
+
+*Step 5, the list.*  The `[A]` screen as it appears on the stick with the GPT
+disk attached: rows 0 and 1 are the stick itself (`MBR`, `not installable`),
+row 2 is the disk the installer created (`GPT`, `stage1 present`,
+`files match`, **`healthy`**).  Move `Down` to row 2 before pressing `I`/`V` -
+the detail pane in this capture shows the stick, because that is where the
+selection starts.
+
+![Step 5: the same table when the target's \EFI\BOOT\BOOTX64.EFI has been replaced - row 2 reads differ BYPASSED](screenshots/install-bypassed-80x25.png)
+
+*Step 5, the replaced loader.*  The same screen after the target's
+`\EFI\BOOT\BOOTX64.EFI` was replaced in place (same size, one byte different -
+the Windows feature-update / `bcdboot` case).  Row 2 now reads
+`differ  BYPASSED`: that is the `HYPERVISOR BYPASSED` verdict the table is
+meant to surface, and pressing `I` is the repair.
+
+![Step 5 verify: VERIFY ONLY, Verdict now: healthy](screenshots/verify-healthy-80x25.png)
+
+*Step 5, verify.*  `V` on the installed disk's own menu: `VERIFY ONLY (no write
+was performed)`, `Verdict now: healthy`, and the reason line for the incomplete
+backup.  The independent check is the same operation run from the stick (see
+section 5).
 
 Step 3 is only the installer's **first** phase.  Windows Setup partitions and
 copies the image, reboots, and continues from the booted OS (specialisation,
@@ -50,9 +93,16 @@ the second phase therefore runs with the hypervisor already active - the point
 of the whole exercise.
 
 A note on step 2: the **menu** does not need the installer at first paint, but
-it can only list the volumes the firmware has enumerated, and `R`/`Esc` re-reads
-that list rather than the USB bus.  If the installer is not in it, a rescan will
-not add it - see [section 2](#2-the-stick-swap-what-resc-really-does).
+it can only list the volumes the firmware has enumerated.  `R`/`Esc` now does a
+**connect-all** and then **re-mounts every volume**: `DisconnectController()` +
+`ConnectController()` frees the FAT driver's cached volume and root directory
+and re-reads the medium, so a same-device **contents** change is picked up
+(label and entry list) and the stale-entry case is gone - measured `deep-rescan`
+at commit `914ea23` (hosted `rig` run `47987774896`).  It is still not a device
+hot-plug - a forced remount is not a USB disconnect/connect - and a **newly
+attached** device still depends on the firmware's USB stack, which is unmeasured
+on the board; that is why **attach both media at power-on** stays the reliable
+path.  See [section 2](#2-the-stick-swap-what-resc-really-does).
 
 ### Why step 4 boots nothing
 
@@ -113,29 +163,49 @@ all and reports `stage 1 unchanged, ESP boot sector unchanged, 0 written,
 
 ## 2. The stick swap: what `R`/`Esc` really does
 
-The menu is a **volume browser**, not a device manager.  Its rescan re-runs the
-same enumeration it ran at start-up:
+The menu is a **volume browser** with a rescan that now does two different
+things, in this order:
 
-* the menu's `OpenVolumes()` calls
-  `LocateHandleBuffer(ByProtocol, SimpleFileSystem)` and opens every volume the
-  **firmware already published**;
-* `R` and `Esc` on the menu (`R` on the install screen) repeat that enumeration
-  and rebuild the entry list - nothing else.  On the menu, `Esc` does **not**
-  exit; it is a rescan, because there is nothing to exit to;
-* the menu's code contains **no USB bus rescan and no `ConnectController()`**: a
-  device the firmware's drivers never bound cannot appear because a key was
-  pressed.
+1. **re-enumeration**: `ConnectAllDrivers()` calls
+   `gBS->ConnectController(handle, NULL, NULL, TRUE)` on every handle - the
+   same "connect all" pass BDS runs at boot.  This is the half that can bind a
+   driver to a device the firmware had not enumerated yet.
+2. **remount**: `RemountVolumes()` calls `DisconnectController()` and then
+   `ConnectController()` on every `SimpleFileSystem` volume.  `Stop()` frees the
+   `FAT_VOLUME` `EnhancedFatDxe` mounted - including the root directory it read
+   at mount time - and `Start()` mounts the medium again.
 
-So the accurate statement of the "swap" is:
+`R` and `Esc` on the menu (`R` on the install screen) run both and then rebuild
+the entry list.  On the menu, `Esc` does **not** exit; it is a rescan, because
+there is nothing to exit to.  The pass is bounded (one pass per key, at most
+512 handles, no loop) and every step is logged.
 
-* the **menu** does not need the installer to be present at first paint - it is
-  built from whatever is there, and a later rescan picks up a volume that has
-  appeared **in the firmware's handle database** since the last scan;
-* the installer **does** need to be attached and enumerated by the firmware at
-  some point before you press `Enter` on its entry.  If the menu lists only the
-  volume you booted from, pressing `R` will not invent a second stick: reboot
-  with both media attached, or put the installer's payload where the firmware
-  can already see it.
+**What each half fixes - and what it does not.**  These are different questions
+and the distinction matters:
+
+* **same device, new contents** (the emulated experiment): the stick stays in
+  the port and its contents change.  The **remount** fixes this.  Measured
+  2026-12-08 with the harness's `usbswap` debugger command
+  (`hw/bochs/README.md` section 3, patch 0007; `hw/bochs/probe_usbswap.py`):
+  the menu was booted as an OHCI USB disk, its backing file was replaced while
+  the guest was stopped, and `R` was pressed.  Forward (`SSE42HV`, no entry ->
+  `INSTALL` with `\shellx64.efi`): the volume line becomes `INSTALL hd0p1`
+  **and** entry 1 appears, the menu logs `rescan remount 0 label=INSTALL hd0p1
+  disconnect=Success connect=Success` and `rescan done volumes=1 remounted=1
+  refused=0 failed=0`, and `Enter` boots that entry through the volume the
+  rescan just re-mounted.  Reverse (`INSTALL` -> `SSE42HV`): the
+  `\shellx64.efi` entry **disappears** - the stale entry the old rescan kept is
+  gone.  The probe's old `--expect label-only` now fails, which is the
+  regression proof in the other direction.  Before the deep rescan the same
+  arms measured the opposite: the label followed the new image, the entry list
+  did not, and the reverse direction offered a file the new medium no longer
+  contained.
+* **a new device** (a stick plugged into a port that was empty at boot): this
+  needs the firmware's USB stack to bind the port after the connect.  The
+  re-enumeration asks every driver binding, so the menu is no longer the
+  obstacle - but whether the board's firmware notices a freshly plugged port at
+  all is **unmeasured on the board**, and no emulated arm can answer it
+  (`usbswap` changes a backing file, not the USB topology).
 
 This matters on the target board more than anywhere else.  `DuetPkg` patch 0003
 (`hw/duet/README.md`) exists because the assumption was that the board's AMI
@@ -151,54 +221,41 @@ media strategies below is available:
 * **media visible at power-on**: what every measured arm does (the stick as the
   boot disk, a second disk or a USB disk with the payload).  This is the
   supported case;
-* **second stick plugged in after the menu appears**: *not implemented*.  A
-  device the firmware's USB stack never bound cannot appear in the handle
-  database because a key was pressed, and nothing in this project
-  re-enumerates USB.  The one case that used to be unmeasured - the device
-  stays enumerated and only its **backing contents** change, which is what
-  "unplug the hypervisor stick, plug the installer into the same port" would
-  look like if the firmware kept the port alive - was measured on 2026-12-08
-  with the harness's new `usbswap` debugger command (`hw/bochs/README.md`
-  section 3, patch 0007; `hw/bochs/probe_usbswap.py`).  The menu was booted as
-  an OHCI USB disk, its backing file was replaced while the guest was stopped,
-  and `R` was pressed:
-
-  * the volume line **did** change to the new image's FAT label and size -
-    `VolumeInfo()` reads sector 0 straight off the block device, so the rescan
-    really does re-read the medium;
-  * the **entry list did not**.  In the forward direction `\shellx64.efi`,
-    present only on the swapped-in installer-shaped image, never appeared; in
-    the reverse direction the menu kept listing `\shellx64.efi` after it had
-    been swapped for an image that does not contain it, now labelled with the
-    new volume.
-
-  The firmware's mounted FAT volume (DuetPkg's `EnhancedFatDxe`) keeps the
-  root directory it read when the volume was mounted; `OpenVolume()` reuses
-  that volume.  So a backing-file swap is **not** equivalent to media attached
-  at power-on: the installer's files would not be offered, and a stale entry
-  could even be selected.  That is the measured reason the guidance below is
-  the reliable one, not a guess.
+* **second stick plugged in after the menu appears**: **unmeasured on the
+  board**.  The menu now asks every driver binding to re-bind
+  (`ConnectAllDrivers()`), so if the firmware's USB stack enumerates the new
+  port the volume can appear; if it does not, no key press can invent it.
+  Nothing in this project can answer that question without the board.
 
 **Practical rule: attach both media at power-on** - the hypervisor stick and
 the OS installer, on two ports or through a hub - then select the installer
-from the menu.  Do not rely on hot-plug, and do not rely on swapping the
-stick's contents and pressing `R`: a medium the firmware did not enumerate and
-mount before the menu started will not appear because a key was pressed.
+from the menu.  The deep rescan makes "swap the stick's contents and press `R`"
+work for the same device, but it does **not** make the product hot-plug capable:
+a device the firmware never enumerated and mounted will still not appear because
+a key was pressed, and the board's behaviour on a real disconnect/connect is
+still an open question.
 
 > A backing-file swap is not a **device** hot-plug.  The emulator command
 > changes the file behind an already-enumerated device; it does not disconnect
-> and reconnect a device, and it does not make the firmware re-run
-> `ConnectController`/`OpenVolume`.  The board-side enumeration question stays
-> separate and is still unanswered; this measurement only removes the "maybe
-> the rescan re-reads the file system" hypothesis.
+> and reconnect a device.  The board-side enumeration question stays separate:
+> the re-enumeration half (`ConnectAllDrivers()`) is what a new device would
+> need, but whether the firmware's USB stack supports it is unmeasured.  The
+> measured result is limited to same-device-new-contents (the remount).
 
 Two more facts about the menu that decide what happens when you are not looking:
 
-* the countdown is **10 s** (`MENU_TIMEOUT_SECS`), and the timeout boots
-  **entry 1** - which is a `\EFI\BOOT\BOOTX64.EFI` on one of the volumes, i.e.
-  plausibly the OS installer's own boot file.  Any key resets the countdown, so
-  to reach `A` on a machine with an installer attached, press a key (or `A`)
-  promptly;
+* the countdown is **10 s** by default and **configurable** (section 9): the
+  settings file on the boot media can set it to any value from 0 to 3600
+  seconds, and `0` means "wait for a key".  The timeout boots the **configured
+  default entry** - entry 1 when no settings file says otherwise - which is a
+  `\EFI\BOOT\BOOTX64.EFI` on one of the volumes, i.e. plausibly the OS
+  installer's own boot file.  Any key resets the countdown, so to reach `A` or
+  `C` on a machine with an installer attached, press a key promptly;
+* the menu **will not auto-boot a bypassed chain**.  If the default entry is the
+  disk whose `\EFI\BOOT\BOOTX64.EFI` was replaced, the menu says so
+  (`HYPERVISOR BYPASSED`) and either boots the next entry that is not bypassed
+  or, when every entry is, keeps the menu up and waits for `Enter` - an explicit
+  choice by the user, never a silent one;
 * if the entry list is empty the menu does not guess: it halts with
   `Halted: no bootable EFI media.  Reset the machine to try again.` on screen
   (`no bootable media - halting, nothing was started` in the log).
@@ -208,6 +265,8 @@ The **install screen** has its own keys, and they are not the menu's:
 uninstall, `[R]` rescan the disk list, `[Esc]` back to the menu.  `[I]` and
 `[U]` both land on a confirmation screen that proceeds only when the word
 `INSTALL` (or `UNINSTALL`) is typed and `Enter` pressed - not a `y/n`.
+`[C]` is the menu's settings screen (section 9); the install screen does not
+take it.
 The stick you booted from is listed too, with `MBR` in its `table` column and
 `not installable` as its verdict (`MBR partition table, not a GPT: ...` in the
 detail pane); the row you want is the **GPT** disk the installer created.
@@ -362,10 +421,12 @@ What to look for, field by field:
   files exist, and the three executable ones are **this build's**: their size
   and digest match the volume the menu booted from (the stick), and
   `\EFIVAR.BIN` is exactly 16 KiB.  A file that is present but different is
-  **not** healthy - see `ESP files differ` below;
+  **not** healthy - it is `HYPERVISOR BYPASSED` when the replaced file is the
+  loader (section 5's table) or `ESP files differ` for the other executable
+  files;
 * **`State: files match`** - the four per-file terms are `loader ok`, `NV ok`,
   `driver ok` and `menu ok`.  `files DIFFER` names the file(s) that are not this
-  build's (`menu diff` with the verdict `ESP files differ` is the Windows
+  build's (`menu diff` with the verdict `HYPERVISOR BYPASSED` is the Windows
   feature-update case); `stage1 ok` is the 446 bytes in `LBA 0`, the same row
   shows `other` if another boot manager's code is there instead;
 * **`UEFI: yes (ESP loader present)`** - an **independent** field: a UEFI
@@ -376,7 +437,7 @@ What to look for, field by field:
   independent of the legacy verdict: a disk can be legacy-bootable and not
   UEFI-bootable, or the reverse.  After a Windows update replaces the loader
   with `bootmgfw.efi` this field stays `yes` while the verdict becomes
-  `ESP files differ`;
+  `HYPERVISOR BYPASSED`;
 * **`loader ok` / `NV ok` / `driver ok` / `menu ok`** - the four files, in the
   order `\EFILDR20`, `\EFIVAR.BIN`, `\Sse42HvDxe.efi`, `\EFI\BOOT\BOOTX64.EFI`.
   The three executable files are compared by **size and digest**; `\EFIVAR.BIN`
@@ -392,7 +453,8 @@ The verdicts and what they mean:
 | verdict | meaning | what to do |
 |---|---|---|
 | `healthy` | stage 1 present, all four ESP files present, and the three executable files are byte-for-byte this build's (size + digest against the running stick); `\EFIVAR.BIN` is 16 KiB | nothing.  If the reason line adds `installed, but the backup ... is incomplete: run repair` or `... the ESP boot sector is not this build's: run repair`, press `I` - a healthy disk can still carry that warning |
-| `ESP files differ` | stage 1 present and all four files present, but **the contents are not this build's**: `\EFI\BOOT\BOOTX64.EFI` (most often; the reason says `(boot loader replaced?)`), `\Sse42HvDxe.efi` or `\EFILDR20` fails the size/digest comparison, or `\EFIVAR.BIN` is not 16 KiB.  The disk still boots - but **without the hypervisor** if the file is the boot loader | `I` from the **stick** rewrites the differing executable file(s) and re-verifies.  A wrong-size `\EFIVAR.BIN` is refused: the installer never rewrites the live NV store |
+| `HYPERVISOR BYPASSED` | stage 1 present and all four files present, but `\EFI\BOOT\BOOTX64.EFI` is **not this build's** (size/digest mismatch) while `\EFILDR20`, `\EFIVAR.BIN` and `\Sse42HvDxe.efi` are.  This is the Windows-feature-update/`bcdboot` case: the disk still boots, but it boots **that** file, so the hypervisor never runs.  The detail pane spells it out: `HYPERVISOR BYPASSED: \EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch) - this disk will boot without the hypervisor; [I] repairs it`, in white-on-red, and the menu itself shows the same warning when the disk is attached | `I` from the **stick** compares size+digest, rewrites the loader and re-verifies.  The menu never auto-boots this entry: it shows the banner and, if every entry is bypassed, waits for `Enter` |
+| `ESP files differ` | stage 1 present and all four files present, but `\Sse42HvDxe.efi` or `\EFILDR20` fails the size/digest comparison, or `\EFIVAR.BIN` is not 16 KiB (the reason names the file).  The disk would otherwise reach the menu but load a foreign hypervisor/loader | `I` from the **stick** rewrites the differing executable file(s) and re-verifies.  A wrong-size `\EFIVAR.BIN` is refused: the installer never rewrites the live NV store |
 | `stage 1 missing` | the ESP is ready but `LBA 0` bytes 0..445 do not hold stage 1 - zeroes after an OS install, or another boot manager's code (the reason line says which) | `I` installs stage 1 (this is the state right after an OS install, i.e. step 4); if the code area holds another boot manager, `I` refuses |
 | `ESP files missing` | stage 1 present, but one or more of the four files is absent (the reason names which) | `I` from the **stick** (see section 6) |
 | `both missing` | neither: a fresh ESP from this feature's point of view | `I` |
@@ -401,13 +463,29 @@ The verdicts and what they mean:
 `[V]` compares the three executable ESP files by **size and digest** against the
 volume the menu booted from - the running stick is the source, exactly as it is
 for `[I]` - and `\EFIVAR.BIN` by size (16 KiB).  A replaced boot loader is
-therefore a verdict, not a blind spot.  The comparison is read-only and streams
-about 1.2 MiB (483 KiB `\EFILDR20` + 592 KiB `\Sse42HvDxe.efi` + ~124 KiB
-menu); measured in the Bochs rig at 200 MIPS it was **about 26.1 M TSC ticks =
-130 ms** for a 1,216,768-byte stream, i.e. the same read cost as the install's
-own digest pass.  Booted from the installed disk's own menu the source is that
-same ESP, so the comparison is degenerate and the reason line says so; boot the
-stick for an independent check.
+therefore a verdict with its own name, `HYPERVISOR BYPASSED`, not a blind spot.
+The comparison is read-only and streams about 1.2 MiB (483 KiB `\EFILDR20` +
+592 KiB `\Sse42HvDxe.efi` + ~124 KiB menu); measured in the Bochs rig at 200 MIPS
+it was **about 26.1 M TSC ticks = 130 ms** for a 1,216,768-byte stream, i.e. the
+same read cost as the install's own digest pass.  Booted from the installed
+disk's own menu the source is that same ESP, so the comparison is degenerate and
+the reason line says so; boot the stick for an independent check.
+
+### The menu's own `HYPERVISOR BYPASSED` check
+
+`[V]` is not the only place the verdict appears.  Every time the menu starts (and
+after `R`/`Esc`), it compares the `\EFI\BOOT\BOOTX64.EFI` of each volume it
+enumerated against the file the running menu was loaded from, using the same
+size+digest comparison.  If that volume also carries `\EFILDR20`, `\EFIVAR.BIN`
+and `\Sse42HvDxe.efi` but the loader does not match, the menu paints a red
+white-text banner - `HYPERVISOR BYPASSED: \EFI\BOOT\BOOTX64.EFI was replaced
+(size/digest mismatch)` / `this disk will boot without the hypervisor - [A] then
+[I] repairs it` - marks that entry's row `!` in warning red in the table (and
+`BYPASSED` in the install screen's table), and **does not auto-boot it**.  The
+80x25 fallback puts the two lines on rows 2 and 6 in white-on-red and marks the
+entry row light red; the graphics page draws the same two lines on a red band
+above the keys line.  This is what keeps the boot menu itself from silently
+continuing as if the disk were fine.
 
 ---
 
@@ -435,7 +513,7 @@ What each breakage looks like and what the code does about it:
 
 | symptom | `V` says | what happens |
 |---|---|---|
-| `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (bcdboot/feature update) | **`ESP files differ`**, the reason naming `\EFI\BOOT\BOOTX64.EFI (boot loader replaced?)`, and `UEFI: yes (ESP loader present)` | the disk still boots - but `bootmgfw`, **without the hypervisor**, so Windows starts on a bare Core 2.  `I` from the stick compares size+digest, rewrites the file and restores the menu.  This is the break that used to report `healthy` |
+| `\EFI\BOOT\BOOTX64.EFI` replaced by a Windows loader (bcdboot/feature update) | **`HYPERVISOR BYPASSED`**, the white-on-red detail pane spelling out `\EFI\BOOT\BOOTX64.EFI was replaced (size/digest mismatch) - this disk will boot without the hypervisor; [I] repairs it`, and `UEFI: yes (ESP loader present)` | the disk still boots - but `bootmgfw`, **without the hypervisor**, so Windows starts on a bare Core 2.  The menu shows the same warning and will not auto-boot the entry.  `I` from the stick compares size+digest, rewrites the file and restores the menu.  This is the break that used to report `healthy` |
 | `\Sse42HvDxe.efi` or `\EFILDR20` replaced (same size or not) | **`ESP files differ`**, the reason naming the file | `I` from the stick rewrites the differing file(s); the disk would otherwise reach the menu but load a foreign hypervisor/loader |
 | `\EFIVAR.BIN` is not 16 KiB | **`ESP files differ`** with `\EFIVAR.BIN is <n> bytes, expected 16384` | `I` **refuses**: the live NV store is never rewritten.  Restore a 16 KiB store by hand, or let a fresh ESP install create one |
 | the ESP boot sector rewritten (partition tool) | `healthy` with `... the ESP boot sector is not this build's: run repair` | `I` rewrites the boot sector and reads it back |
@@ -445,7 +523,7 @@ What each breakage looks like and what the code does about it:
 
 The UEFI field is independent of the legacy verdict in the table: after a
 feature update replaces the loader, `UEFI: yes` means the machine still boots
-the disk, and `ESP files differ` means it boots **something else** - which is
+the disk, and `HYPERVISOR BYPASSED` means it boots **something else** - which is
 exactly the failure the user needs to see named, not a generic "missing".
 
 `U` (uninstall) restores, in this order: the **code bytes 0..445** of `LBA 0`
@@ -587,3 +665,149 @@ Where the truth lives: [`README.md` §8](../README.md#8-project-status)
 (verified / not verified), [`hw/install/README.md`](../hw/install/README.md)
 (the design record and the per-arm evidence), [`CI.md`](CI.md) (what a green
 check does and does not prove).
+
+---
+
+## 9. Persistent settings: `\SSE42HV\BOOTMENU.CFG`
+
+The menu's two user-visible parameters - how long the countdown waits, and which
+entry it boots - are stored in a **plain-text file on the boot medium**, not in
+UEFI variables.  `C` on the menu opens the settings screen; the file is written
+when the screen is left with `Enter` or `Esc`.
+
+### Where it lives, and why there
+
+```
+\SSE42HV\BOOTMENU.CFG      on the volume the boot manager was loaded from
+```
+
+That is **the medium that was booted**, not the target OS volume: boot the stick
+and you edit the stick's settings; boot the installed disk's own menu and you
+edit that ESP's.  A stick and an installed disk therefore each have their own
+file, and neither can change the other's.  The path is derived the same way the
+install feature derives its source volume (`InstallSetSelfVolume()` /
+`FindSourceVolume()`), so the file always sits on the medium whose files the
+menu would install from.
+
+The NVRAM store (`\EFIVAR.BIN`) is deliberately **not** used: on a shared ESP
+its contiguous-chain check disables the runtime flush (section 6), so a setting
+kept there could silently stop persisting.  A file has no such dependency.
+
+### Format
+
+Key/value lines, `#` comments, CRLF or LF both accepted, a UTF-8 BOM tolerated.
+The file the menu writes looks like this:
+
+```
+# Sse42Hv boot manager settings - stored on this boot medium.
+# Written by the boot manager (C on the menu); safe to edit by hand.
+# Timeout: seconds before the default entry boots; 0 = wait for a key.
+# DefaultEntry: 1-based menu entry, a volume label, or a boot target path.
+Timeout=10
+DefaultEntry=1
+```
+
+| key | value | default | notes |
+|---|---|---|---|
+| `Timeout` | seconds, `0`..`3600`; `0` = wait for a key | `10` | an invalid value is logged and the default is used |
+| `DefaultEntry` | a 1-based menu index (`2`), a volume label (`PAYLOAD hd2p1`) or a boot target path (`\EFI\ubuntu\grubx64.efi`) | `1` | an index outside the current list, or a label/path that matches nothing, is logged and entry 1 is used |
+
+Unknown keys are **ignored** (and logged once each).  A value that cannot be
+used **falls back to its default and is logged** - nothing in this file can
+refuse a boot, stop the menu, or change any other setting.  A file that cannot
+be read at all is the same as no file: the defaults are used and the log says
+so.  The parser is bounded (16 KiB, 64-character values, no fixed offsets), so a
+truncated or padded file cannot overrun anything.
+
+### Write strategy: two generations, verified before and after
+
+FAT has no atomic replace, so a save is:
+
+1. create `\SSE42HV` if absent;
+2. write the new text to `\SSE42HV\BOOTMENU.TMP`, flush it, read it back and
+   compare it byte for byte;
+3. move the current `\SSE42HV\BOOTMENU.CFG` to `\SSE42HV\BOOTMENU.OLD` (the
+   previous generation);
+4. move `BOOTMENU.TMP` to `BOOTMENU.CFG`;
+5. read `BOOTMENU.CFG` back and compare it with what was meant to be written;
+6. delete `BOOTMENU.OLD`.
+
+At every instant at least one **complete** generation exists under one of the
+two names, and the reader tries `BOOTMENU.CFG`, then `BOOTMENU.OLD`, then the
+defaults - so a power cut can lose the newest change but cannot leave the menu
+without a usable configuration.  Every rename is a directory-entry update; if a
+firmware cannot rename, the code falls back to writing the final name directly
+after the verified temp write, and the same read-back still proves the bytes.
+The step-5 read-back is what makes "saved" mean "the medium holds these bytes".
+
+Both renames and the final read-back were measured on the DUET firmware the
+release image ships (`EnhancedFatDxe`, edk2-stable201808): the
+`BOOTMENU.CFG` entry carries the data cluster and the full 308-byte size, and a
+second boot reads back `timeout=4 default=2` - see `docs/CI.md`, the
+configuration round-trip arm.
+
+### Read-only media
+
+If the write fails (a write-protected stick, a CD, a locked adapter), the menu
+keeps the new values **in memory for this session** and says so on the screen:
+
+```
+COULD NOT SAVE (Device Error) - read-only medium? These values apply to this session only
+```
+
+It never fails the boot, never reports "saved", and the log records the status.
+
+### The settings screen (`C`)
+
+![The settings screen in the 80x25 build: Timeout 10 before the default entry boots, Default entry (1) 1, status line and keys](screenshots/settings-80x25.png)
+
+*The `[C]` page, captured at `23318bd` from a test-only proof build that paints
+it without a keyboard (`-DSSE42HV_BOOTMENU_SETTINGS_PROOF=1`); the screen,
+strings and save path are the shipped code.  The values shown are the defaults
+(10 s / entry 1).  The full row model and what survives what are below.*
+
+```
+Sse42Hv SETTINGS - stored on the boot medium, not in NVRAM
+  File: \SSE42HV\BOOTMENU.CFG on volume SSE42HV hd0p1
+  #  setting                 value
+  >  Timeout (seconds)       10   before the default entry boots
+     Default entry (1)       1    entry 1: SSE42HV hd0p1
+  ...
+  [Up/Down/Tab] setting  [+/-] change  [0-9] type  [Enter]/[Esc] save and return
+```
+
+`Enter` and `Esc` both save and return; a successful save shows
+`SAVED to \SSE42HV\BOOTMENU.CFG - it survives a reboot` in the key colour, a
+failed one the read-only line above in the alert colour.  The values take effect
+immediately on return: the countdown restarts with the new timeout and the new
+default entry is selected.  The menu's own keys (`Up/Down`, `Enter`, `S`, `A`,
+`C`, `R`/`Esc`) are unchanged, and the install screen's keys (`V`, `I`, `U`,
+`R`, `Esc`) do not collide with this page).
+
+### What survives what
+
+* **reboots** - yes: the file is on the medium, so the next boot reads it;
+* **moving the stick to another machine** - yes: the settings travel with the
+  stick;
+* **the same stick written again with the release image** - no: a raw image
+  write replaces the filesystem, so the settings file is gone with it.  This is
+  the same behaviour as any other file on the medium;
+* **installing an OS** - the installed ESP can have its own file; the install
+  feature never writes `\SSE42HV\BOOTMENU.CFG` (it creates `\SSE42HV` for its
+  backups, and a settings file that is already there is left untouched).
+
+### Tested
+
+Two Bochs runs on the same image, driven by a test-only build that calls the
+same save/load code with no keyboard: run 1 plants a broken file, requires the
+logged fallbacks and the defaults, then writes `Timeout=4` / `DefaultEntry=2`
+and reads it back; run 2 (a power cycle of the emulator, same image) logs
+`config: loaded timeout=4 default=2 from \SSE42HV\BOOTMENU.CFG` and
+`DefaultEntry=2 -> entry 2`.  The text fallback's white-on-red banner rows and
+the warning-red entry row were captured from the 80x25 screen in the same rig;
+the settings screen itself is documented by its row model, which the
+`[SSE42HV_BOOTMENU_SETTINGS_PROOF]` test build paints (the DUET firmware in the
+rig does not accept the emulator's injected PS/2 scancodes after it switches the
+controller to scan-code set 2, so the interactive key loop is not driven
+headlessly; the state machine is the shipped code and the save/load paths are
+exercised).

@@ -61,20 +61,34 @@ permissions:
   contents: read
   actions: read
 
-# NO concurrency group on purpose.  A workflow_run workflow gets one event per
-# gate completion (three per push, plus any re-run), and a shared group made
-# those events cancel each other: measured on this repository, six runs of one
-# commit were cancelled while a run for an older commit held the group, and
-# nothing was ever published.  Serialisation is not needed here because the
-# pipeline is idempotent: `gate` turns a repeat run of an already-published
-# commit into a no-op, the tag is derived from the commit, and `publish` uses
-# `gh release upload --clobber` / `gh release edit` for an existing release.
+# NO workflow-level concurrency group on purpose.  A workflow_run workflow gets
+# one event per gate completion (three per push, plus any re-run), and a shared
+# workflow group made those events cancel each other: measured on this
+# repository, six runs of one commit were cancelled while a run for an older
+# commit held the group, and nothing was ever published.  The gate turns a
+# repeat run of an already-published commit into a no-op, the tag is derived
+# from the commit, and `publish` uses `gh release upload --clobber` /
+# `gh release edit` for an existing release.  The `publish` JOB does carry its
+# own group (see there): the three triggers reach it within ~15 s of each other
+# (measured on 6adead6: publish started at 04:28:49, 04:29:00 and 04:29:15),
+# and two overlapping `gh release create` / `--clobber` calls are not
+# idempotent - one of them fails on the tag or on the asset the other is
+# writing, even when both publish byte-identical images.
 
 env:
   EDK2_SHA: 556dcfb466e9f05affeaff881d738807f8156d3c
   EDK2_TAG: edk2-stable202611
   BOCHS_SHA: 8012eb41ac32fbab381307a0f2debe75a59902d9
   IMAGE_NAME: Sse42Hv_BootUSB.img
+  # Beyond the plain image the release carries two compressed copies of it,
+  # `Sse42Hv_BootUSB.img.zip` and `Sse42Hv_BootUSB.img.xz`, each with its own
+  # `.sha256`.  The plain .img stays canonical (it is what is written to the
+  # stick, and its `.sha256` describes those bytes); the archives exist only to
+  # make the download smaller - the image is almost entirely empty FAT32
+  # clusters, so 257 MiB compress to under 1 MiB.  Rufus decompresses both on
+  # the fly in DD mode (`.xz` since Rufus 2.0, `.zip` since 2.3); see
+  # hw/release/README.md, "Compressed downloads".  The names are literals in
+  # the steps below, next to the `unzip`/`xz` calls that use them.
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -160,13 +174,20 @@ jobs:
 
           #
           # The three workflow_run triggers of one push create three release
-          # runs.  The concurrency group serialises them, and this check makes
-          # the later ones a no-op: if the release for this commit already
-          # carries the image, there is nothing left to do (a re-run of a failed
-          # run finds no release and starts over, which is what we want).
+          # runs, and this check makes the later ones a no-op: if the release
+          # for this commit already carries the image, there is nothing left to
+          # do (a re-run of a failed run finds no release and starts over, which
+          # is what we want).  It cannot serialise the three runs on its own -
+          # all of them can pass this check before the first one publishes - so
+          # the publish job additionally carries a job-level concurrency group.
           #
           done_already=false
-          if gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' 2>/dev/null \
+          # A DRAFT does not count: `gh release create` uploads the assets to a
+          # draft and only then publishes it, so a create that died in between
+          # leaves a draft that carries the image but that nobody can download.
+          # Treating it as "done" would skip the job that could finish it.
+          if gh release view "$tag" --repo "$repo" --json isDraft,assets \
+               --jq 'select(.isDraft == false) | .assets[].name' 2>/dev/null \
                | grep -qx "Sse42Hv_BootUSB.img"; then
             done_already=true
           fi
@@ -429,7 +450,10 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 3) Probe: the released bytes, as a USB stick AND as an ATA disk, through
-  #    SeaBIOS.  This job is a hard dependency of `publish`.
+  #    SeaBIOS.  This job is a hard dependency of `publish`.  Every arm boots a
+  #    copy of the downloaded image: booting writes DUET's NV store back into
+  #    the FAT volume, and the released file must stay byte-identical to what
+  #    the probe confirmed (see the copy step below).
   # ---------------------------------------------------------------------------
   probe:
     name: probe the exact bytes in Bochs/SeaBIOS - USB mass storage and ATA
@@ -444,11 +468,14 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
 
-      - name: Install the Bochs, Bochs-BIOS and probe dependencies
+      - name: Install the Bochs, Bochs-BIOS, probe and archive dependencies
         run: |
           sudo apt-get update -qq
+          # zip/unzip/xz-utils are used by the compressed-artifact step below;
+          # they are installed explicitly instead of relying on what the runner
+          # image happens to ship that week.
           sudo apt-get install -y -qq --no-install-recommends \
-            build-essential flex bison pkg-config python3 seabios
+            build-essential flex bison pkg-config python3 seabios zip unzip xz-utils
           ls -l /usr/share/seabios/bios.bin
           stat -c 'seabios bytes=%s' /usr/share/seabios/bios.bin
 
@@ -490,7 +517,7 @@ jobs:
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 7
+          test "${#patches[@]}" -eq 8
           for patch in "${patches[@]}"; do
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
           done
@@ -604,6 +631,25 @@ jobs:
           echo "bytes=$bytes" >> "$GITHUB_OUTPUT"
           echo "image sha256=$sha256 bytes=$bytes"
 
+      # Bochs opens a flat disk image read-write, and DUET writes its NV
+      # variables (\EFIVAR.BIN) back into the FAT volume while it boots.  After
+      # the arms ran, the image in the uploaded artifact of run 47986416833
+      # hashed 6a3af264... while its own .sha256 said 91f4f35d...: 2,213 bytes
+      # inside the partition, all in 0x184052..0x1858C8, had been rewritten by
+      # the boot.  The bytes that are released must be the bytes the probe
+      # confirmed, not the bytes the probe left behind - and the publish step's
+      # `sha256sum -c` must be able to hold, so every arm boots a COPY and
+      # `art/` stays pristine.
+      - name: Boot copies, so probing cannot rewrite the released image
+        run: |
+          set -euo pipefail
+          mkdir -p boot
+          cp art/Sse42Hv_BootUSB.img boot/Sse42Hv_BootUSB.img
+          cp art/Sse42Hv_BootUSB_probe.img boot/Sse42Hv_BootUSB_probe.img
+          cmp art/Sse42Hv_BootUSB.img boot/Sse42Hv_BootUSB.img
+          cmp art/Sse42Hv_BootUSB_probe.img boot/Sse42Hv_BootUSB_probe.img
+          echo "the probe boots byte-identical copies; art/ stays the released image"
+
       # Arm 1: the released bytes as a USB mass-storage device on OHCI, which
       # is the transport the target board uses.  This is the release gate.
       - name: "PROBE (USB, gate): released bytes boot to the menu"
@@ -613,7 +659,7 @@ jobs:
             --bochs "$PWD/bochs-bin/bochs" \
             --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
-            --image art/Sse42Hv_BootUSB.img --mode usb --usb-hc ohci \
+            --image boot/Sse42Hv_BootUSB.img --mode usb --usb-hc ohci \
             --seconds 240 --out-dir probe --tag usb-release \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
@@ -633,7 +679,7 @@ jobs:
             --bochs "$PWD/bochs-bin/bochs" \
             --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
-            --image art/Sse42Hv_BootUSB_probe.img --mode usb --usb-hc ohci \
+            --image boot/Sse42Hv_BootUSB_probe.img --mode usb --usb-hc ohci \
             --seconds 240 --out-dir probe --tag usb-payload \
             --stop-marker 'SSE42HV-PROBE-PAYLOAD: (halting|HYPERVISOR GUEST NOT)' \
             --require 'SSE42HV-BOOTMENU: begin' \
@@ -657,7 +703,7 @@ jobs:
             --bochs "$PWD/bochs-bin/bochs" \
             --bios "$PROBE_BIOS" \
             --vgarom "$PWD/bochs-bin/VGABIOS-lgpl-latest.bin" \
-            --image art/Sse42Hv_BootUSB.img --mode ata \
+            --image boot/Sse42Hv_BootUSB.img --mode ata \
             --seconds 240 --out-dir probe --tag ata-release \
             --require 'SSE42HV-BOOTMENU: begin' \
             --require 'driver ACTIVE - KAT passed' \
@@ -682,17 +728,156 @@ jobs:
             echo "Image sha256: \`${{ steps.bytes.outputs.sha256 }}\` (${{ steps.bytes.outputs.bytes }} bytes)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # `publish` must receive a FLAT artifact.  A single upload path makes that
+      # directory the artifact root, so the image lands at the artifact root and
+      # `download-artifact` writes it to `rel/Sse42Hv_BootUSB.img`.  Listing
+      # `art/...` files next to `probe/` instead makes upload-artifact choose
+      # their least common ancestor - the workspace root - as the artifact root
+      # (run 47986416833: "The least common ancestor is .../Sse42Hv"), so the
+      # image arrived under `art/` and the publish step's `test -f` exited 1
+      # without publishing anything.  Stage explicitly, then upload one tree.
+      - name: Stage the probed payload and the probe evidence for publishing
+        run: |
+          set -euo pipefail
+          rm -rf release-artifact
+          mkdir -p release-artifact
+          cp art/Sse42Hv_BootUSB.img \
+             art/Sse42Hv_BootUSB.img.sha256 \
+             art/RELEASE_NOTES.md \
+             art/bootusb_verify.json \
+             art/bootusb_layout.json \
+             release-artifact/
+          cp -r probe release-artifact/probe
+          for f in Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 \
+                   RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json; do
+            test -s "release-artifact/$f" || {
+              echo "::error title=RELEASE STAGE::staging lost $f"
+              exit 1
+            }
+          done
+          # The probe booted copies; this check is what makes "the probed bytes
+          # are the published bytes" true and keeps it true: if an arm ever
+          # rewrote art/ again, this is the red line, before the upload.
+          ( cd release-artifact && sha256sum -c Sse42Hv_BootUSB.img.sha256 )
+          ls -l release-artifact
+
+      # The compressed distribution copies.  The plain .img stays canonical -
+      # it is what is written to the stick and what its .sha256 describes - and
+      # the archives exist only to shorten the download: measured on the
+      # published 257 MiB image (sha256 24ea4424..., release
+      # usb-2026.12.08-c8e7a77), `zip -9` gives 1,087,866 B and `xz -9` gives
+      # 804,804 B, a 248x / 335x reduction, because the volume is almost
+      # entirely empty FAT32 clusters.
+      #
+      # Both archives are produced from `art/`, the bytes the three probe arms
+      # booted, and each one is decompressed again and compared with the
+      # image's own sha256.  That comparison is a hard failure, not a warning:
+      # Rufus writes the decompressed stream straight to the stick, so an
+      # archive that does not round-trip would silently produce a wrong stick.
+      #
+      # Determinism: `touch -t 198001010000` pins the mtime the zip stores and
+      # `xz` stores none at all, so a re-run of the same commit reproduces the
+      # same archive bytes and `publish` can tell "already attached" from "new"
+      # instead of re-uploading a different file on every release run.
+      - name: Build the compressed artifacts and prove each one round-trips
+        run: |
+          set -euo pipefail
+          rm -rf compressed
+          mkdir -p compressed
+          cd compressed
+          cp ../art/Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img
+          touch -t 198001010000 Sse42Hv_BootUSB.img
+          # -X: no uid/gid/mtime extra fields (they differ per runner and would
+          # make the archive non-reproducible); -9: maximum deflate.
+          zip -9 -X Sse42Hv_BootUSB.img.zip Sse42Hv_BootUSB.img
+          # Rufus only understands a .zip that holds ONE bootable image: an
+          # archive with the .sha256, a folder or a second file in it is a
+          # failure the user cannot diagnose.  Make that rule mechanical.
+          entries=$(unzip -Z1 Sse42Hv_BootUSB.img.zip)
+          if [ "$entries" != "Sse42Hv_BootUSB.img" ]; then
+            echo "::error title=COMPRESSED ZIP::the .zip must hold exactly one file, Sse42Hv_BootUSB.img; it holds:"
+            echo "$entries"
+            exit 1
+          fi
+          # -T1: single-threaded, so the stream is reproducible; -k: keep the
+          # .img next to the archive.
+          xz -9 -T1 -k -f Sse42Hv_BootUSB.img
+
+          image_sha=$(cut -d' ' -f1 ../art/Sse42Hv_BootUSB.img.sha256)
+          round_trip() {
+            local archive="$1" got
+            case "$archive" in
+              *.zip) got=$(unzip -p "$archive" Sse42Hv_BootUSB.img | sha256sum | cut -d' ' -f1) ;;
+              *.xz)  got=$(xz -dc "$archive" | sha256sum | cut -d' ' -f1) ;;
+              *) echo "::error title=COMPRESSED ROUND TRIP::no decompressor for $archive"; return 1 ;;
+            esac
+            if [ "$got" != "$image_sha" ]; then
+              echo "::error title=COMPRESSED ROUND TRIP::$archive decompresses to $got, but the released image is $image_sha"
+              return 1
+            fi
+            echo "round trip OK: $archive -> $image_sha (byte-identical to the probed image)"
+          }
+          round_trip Sse42Hv_BootUSB.img.zip
+          round_trip Sse42Hv_BootUSB.img.xz
+
+          # One hash per compressed file, named after the file it describes, so
+          # `sha256sum -c` on either the archive or the image is unambiguous.
+          # The image's own .sha256 keeps describing the UNCOMPRESSED image.
+          sha256sum Sse42Hv_BootUSB.img.zip > Sse42Hv_BootUSB.img.zip.sha256
+          sha256sum Sse42Hv_BootUSB.img.xz  > Sse42Hv_BootUSB.img.xz.sha256
+          sha256sum -c Sse42Hv_BootUSB.img.zip.sha256
+          sha256sum -c Sse42Hv_BootUSB.img.xz.sha256
+
+          # The compression ran on a copy: the released image is still the one
+          # the probe booted.
+          ( cd ../art && sha256sum -c Sse42Hv_BootUSB.img.sha256 )
+
+          cp Sse42Hv_BootUSB.img.zip Sse42Hv_BootUSB.img.zip.sha256 \
+             Sse42Hv_BootUSB.img.xz  Sse42Hv_BootUSB.img.xz.sha256 \
+             ../release-artifact/
+          ( cd ../release-artifact \
+              && sha256sum -c Sse42Hv_BootUSB.img.sha256 \
+              && sha256sum -c Sse42Hv_BootUSB.img.zip.sha256 \
+              && sha256sum -c Sse42Hv_BootUSB.img.xz.sha256 )
+
+          # The notes carry the measured numbers, so a reader does not have to
+          # decompress anything to know what the download is worth.
+          {
+            echo ""
+            echo "## Compressed downloads (same image, smaller download)"
+            echo ""
+            echo "The image above is the canonical artifact; these are the same bytes,"
+            echo "compressed.  Use one or the other, never both:"
+            echo ""
+            echo "| asset | bytes | sha256 |"
+            echo "|---|---|---|"
+            printf '| `%s` | %s | `%s` |\n' Sse42Hv_BootUSB.img.zip \
+              "$(stat -c%s Sse42Hv_BootUSB.img.zip)" "$(sha256sum Sse42Hv_BootUSB.img.zip | cut -d' ' -f1)"
+            printf '| `%s` | %s | `%s` |\n' Sse42Hv_BootUSB.img.xz \
+              "$(stat -c%s Sse42Hv_BootUSB.img.xz)" "$(sha256sum Sse42Hv_BootUSB.img.xz | cut -d' ' -f1)"
+            echo ""
+            echo "Both decompress to exactly the bytes of \`Sse42Hv_BootUSB.img\`, so"
+            echo "\`Sse42Hv_BootUSB.img.sha256\` remains the hash to compare with once"
+            echo "the archive has been extracted.  The \`.zip.sha256\` / \`.xz.sha256\`"
+            echo "assets hash the archives themselves."
+            echo ""
+            echo "**Writing them:** Rufus (>= 2.3 for \`.zip\`, >= 2.0 for \`.xz\`) accepts"
+            echo "either archive directly in DD mode and decompresses on the fly;"
+            echo "extracting to a file and writing that file with Rufus or \`dd\` is"
+            echo "always safe.  **Do not extract the archive onto a formatted stick**"
+            echo "- the image carries its own MBR and partition table."
+            echo ""
+            echo "See \`hw/release/README.md\` (\"Compressed downloads\") for the exact"
+            echo "commands."
+          } >> ../release-artifact/RELEASE_NOTES.md
+
+          ls -l ../release-artifact
+
       - name: Upload the probed image and the probe evidence
         uses: actions/upload-artifact@v4
         with:
           name: bootusb-probed
-          path: |
-            art/Sse42Hv_BootUSB.img
-            art/Sse42Hv_BootUSB.img.sha256
-            art/RELEASE_NOTES.md
-            art/bootusb_verify.json
-            art/bootusb_layout.json
-            probe/
+          path: release-artifact/
           if-no-files-found: error
           retention-days: 14
 
@@ -717,6 +902,17 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+    # The three workflow_run triggers of one push each reach this job, within
+    # ~15 s of each other (measured on 6adead6: publish started at 04:28:49,
+    # 04:29:00 and 04:29:15).  Two overlapping `gh release create` or
+    # `gh release upload --clobber` calls are not idempotent even when both
+    # publish byte-identical images: one fails on the tag that now exists, or
+    # on an asset the other run is deleting/re-uploading.  Serialise this job
+    # only.  cancel-in-progress is false: a queued redundant release run must
+    # never kill the publisher that is already uploading the image.
+    concurrency:
+      group: release-publish-${{ github.repository }}
+      cancel-in-progress: false
 
     steps:
       - name: Download the probed image and its evidence
@@ -734,25 +930,218 @@ jobs:
         run: |
           set -euo pipefail
           cd rel
-          test -f Sse42Hv_BootUSB.img
-          test -f Sse42Hv_BootUSB.img.sha256
-          test -f RELEASE_NOTES.md
+
+          assets=(Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 \
+                  Sse42Hv_BootUSB.img.zip Sse42Hv_BootUSB.img.zip.sha256 \
+                  Sse42Hv_BootUSB.img.xz Sse42Hv_BootUSB.img.xz.sha256 \
+                  RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json)
+
+          #
+          # Locate the payload and prove it is complete BEFORE the release is
+          # touched.  The probe job stages a flat artifact root, but `art/` is
+          # still accepted so an artifact produced by an older upload layout
+          # cannot turn into "publish nothing": on 6adead6 (run 47986416833)
+          # upload-artifact chose the workspace root as the artifact root, the
+          # image arrived under `art/`, and this step's `test -f
+          # Sse42Hv_BootUSB.img` exited 1 six seconds into the job.
+          #
+          root=""
+          for candidate in . art; do
+            if [ -f "$candidate/Sse42Hv_BootUSB.img" ]; then
+              root="$candidate"
+              break
+            fi
+          done
+          if [ -z "$root" ]; then
+            echo "::error title=RELEASE PAYLOAD::no Sse42Hv_BootUSB.img in $(pwd) or $(pwd)/art"
+            find . -maxdepth 3 -type f -printf '  %p (%s bytes)\n' | sort
+            exit 1
+          fi
+          echo "release payload directory: $root"
+
+          stage="$PWD/publish-payload"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          for f in "${assets[@]}"; do
+            if [ ! -f "$root/$f" ]; then
+              echo "::error title=RELEASE PAYLOAD::missing $f under $root"
+              exit 1
+            fi
+            if [ ! -s "$root/$f" ]; then
+              echo "::error title=RELEASE PAYLOAD::$f under $root is empty"
+              exit 1
+            fi
+            cp "$root/$f" "$stage/$f"
+          done
+          cd "$stage"
+
+          # The same check the probe job ran on these exact bytes.
           sha256sum -c Sse42Hv_BootUSB.img.sha256
+          image_sha=$(cut -d' ' -f1 Sse42Hv_BootUSB.img.sha256)
+          image_bytes=$(stat -c%s Sse42Hv_BootUSB.img)
+          test "$image_bytes" -gt 0
+          echo "payload verified: $image_sha  $image_bytes bytes"
+
+          #
+          # The compressed assets are re-proved here, on the bytes this job is
+          # about to attach: each archive is decompressed and must reproduce the
+          # sha256 the `.img.sha256` asset names.  The probe job made the same
+          # check when it built them, and this one makes it impossible for the
+          # archive that reaches the release to differ from the image the probe
+          # booted - a compressed image that decompresses to something else is
+          # worse than no compressed image, because Rufus writes the
+          # decompressed stream straight to the stick.
+          #
+          for archive in Sse42Hv_BootUSB.img.zip Sse42Hv_BootUSB.img.xz; do
+            sha256sum -c "$archive.sha256"
+            case "$archive" in
+              *.zip) got=$(unzip -p "$archive" Sse42Hv_BootUSB.img | sha256sum | cut -d' ' -f1) ;;
+              *.xz)  got=$(xz -dc "$archive" | sha256sum | cut -d' ' -f1) ;;
+            esac
+            if [ "$got" != "$image_sha" ]; then
+              echo "::error title=COMPRESSED ROUND TRIP::$archive decompresses to $got, not the released image $image_sha"
+              exit 1
+            fi
+            printf 'compressed asset %s (%s bytes) -> %s\n' "$archive" \
+              "$(stat -c%s "$archive")" "$got"
+          done
 
           title="Sse42Hv legacy-BIOS USB boot image ${TAG}"
-          files="Sse42Hv_BootUSB.img Sse42Hv_BootUSB.img.sha256 RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json"
 
-          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
-            echo "release $TAG already exists - updating it in place (no duplicate, no tag move)"
-            gh release upload "$TAG" $files --clobber --repo "$REPO"
-            gh release edit "$TAG" --repo "$REPO" \
-              --title "$title" --notes-file RELEASE_NOTES.md --latest
-          else
-            echo "creating release $TAG for $SHA"
-            gh release create "$TAG" --repo "$REPO" \
-              --target "$SHA" --title "$title" --notes-file RELEASE_NOTES.md --latest \
-              $files
-          fi
+          #
+          # Does the release already carry these exact bytes?  Re-uploading the
+          # 257 MiB image on every re-run is pointless, and `--clobber` deleting
+          # it while a redundant release run reads it is exactly the
+          # duplicate-asset conflict this step has to avoid.  The attached
+          # `.sha256` assets are ~87-110 bytes each: downloading them is the
+          # cheap, exact check of what the release's assets claim to be.  The
+          # image hash covers the uncompressed bytes and the two archive hashes
+          # cover the compressed files, so "already there" means all three match
+          # - a release that carries an image but a stale archive is re-uploaded
+          # rather than reported as up to date.
+          #
+          has_exact_assets() {
+            gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1 || return 1
+            local tmp rc=0 f
+            tmp=$(mktemp -d)
+            for f in Sse42Hv_BootUSB.img.sha256 \
+                     Sse42Hv_BootUSB.img.zip.sha256 \
+                     Sse42Hv_BootUSB.img.xz.sha256; do
+              if ! gh release download "$TAG" --repo "$REPO" \
+                    --pattern "$f" --dir "$tmp" --clobber > /dev/null 2>&1; then
+                rc=1
+                break
+              fi
+              cmp -s "$tmp/$f" "$f" || { rc=1; break; }
+            done
+            rm -rf "$tmp"
+            return "$rc"
+          }
+
+          #
+          # Do not report success unless the release really carries every
+          # asset: name, non-zero size, and - when the API exposes it, which it
+          # does for release assets - GitHub's own SHA256 digest of the uploaded
+          # bytes.  A publish step that attaches nothing must be red, not green.
+          #
+          verify_release() {
+            local try=1 line got digest local_sha ok draft
+            while [ "$try" -le 3 ]; do
+              if gh release view "$TAG" --repo "$REPO" --json assets \
+                   --jq '.assets[] | "\(.name) \(.size) \(.digest // "")"' > assets.txt; then
+                ok=true
+                for f in "${assets[@]}"; do
+                  line=$(awk -v n="$f" '$1 == n { print; exit }' assets.txt)
+                  if [ -z "$line" ]; then
+                    echo "release has no asset named $f"
+                    ok=false
+                    break
+                  fi
+                  got=$(printf '%s\n' "$line" | awk '{ print $2 }')
+                  if [ "$got" != "$(stat -c%s "$f")" ]; then
+                    echo "asset $f is $got bytes on the release, expected $(stat -c%s "$f")"
+                    ok=false
+                    break
+                  fi
+                  digest=$(printf '%s\n' "$line" | awk '{ print $3 }')
+                  if [ -n "$digest" ]; then
+                    local_sha=$(sha256sum "$f" | awk '{ print $1 }')
+                    if [ "$digest" != "sha256:$local_sha" ]; then
+                      echo "asset $f digest is $digest on the release, expected sha256:$local_sha"
+                      ok=false
+                      break
+                    fi
+                  fi
+                done
+                # A draft is not downloadable, and a release that an earlier
+                # failed create left as a draft would otherwise verify green
+                # while nobody could fetch the image.
+                draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || echo "unknown")
+                if [ "$draft" != "false" ]; then
+                  echo "release $TAG is not published (isDraft=$draft) - it is not downloadable"
+                  ok=false
+                fi
+                if [ "$ok" = true ]; then
+                  echo "release $TAG verified: ${#assets[@]} assets, sizes and digests match the payload"
+                  cat assets.txt
+                  return 0
+                fi
+              fi
+              echo "release verification attempt $try/3 not satisfied yet; retrying in $((try * 5)) s"
+              sleep $((try * 5))
+              try=$((try + 1))
+            done
+            echo "::error title=RELEASE VERIFY::release $TAG does not carry the published payload"
+            return 1
+          }
+
+          publish_attempt() {
+            local files=("${assets[@]}")
+            if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+              if has_exact_assets; then
+                echo "release $TAG already carries this image ($image_sha) and both archives; refreshing notes and evidence only"
+                files=(Sse42Hv_BootUSB.img.sha256 Sse42Hv_BootUSB.img.zip.sha256 Sse42Hv_BootUSB.img.xz.sha256
+                       RELEASE_NOTES.md bootusb_verify.json bootusb_layout.json)
+              else
+                echo "release $TAG exists - replacing its assets in place (--clobber: no duplicate, no tag move)"
+              fi
+              gh release upload "$TAG" "${files[@]}" --clobber --repo "$REPO" || return 1
+              gh release edit "$TAG" --repo "$REPO" \
+                --title "$title" --notes-file RELEASE_NOTES.md || return 1
+              # `gh release create` creates a DRAFT release, uploads the assets
+              # and only then publishes it (separate API calls).  If an earlier
+              # attempt died between those calls, the tag is left pointing at a
+              # draft that is not downloadable: publish it here.  On an
+              # already-published release draft=false is a no-op.  `gh release
+              # edit --latest` is not in every gh release, so the REST field
+              # carries --latest too.  Update by release id: there is no
+              # `PATCH /releases/tags/<tag>` endpoint (it answers 404), which is
+              # why the id comes from the release itself.
+              release_id=$(gh release view "$TAG" --repo "$REPO" --json databaseId --jq .databaseId) || return 1
+              gh api -X PATCH "repos/$REPO/releases/$release_id" \
+                -F draft=false -f make_latest=true > /dev/null || return 1
+            else
+              echo "creating release $TAG for $SHA"
+              gh release create "$TAG" --repo "$REPO" \
+                --target "$SHA" --title "$title" --notes-file RELEASE_NOTES.md --latest \
+                "${assets[@]}" || return 1
+            fi
+            verify_release
+          }
+
+          # A `gh release create` that loses the create race fails on the tag
+          # that now exists; retry and take the update path instead of turning
+          # a successful publish into a red run.
+          attempt=1
+          until publish_attempt; do
+            if [ "$attempt" -ge 4 ]; then
+              echo "::error title=RELEASE PUBLISH::publishing $TAG failed after $attempt attempts"
+              exit 1
+            fi
+            echo "publish attempt $attempt failed; retrying in $((attempt * 10)) s"
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
 
           url=$(gh release view "$TAG" --repo "$REPO" --json url --jq .url)
           echo "release: $url"
@@ -765,7 +1154,10 @@ jobs:
             echo "|---|---|"
             echo "| tag | \`$TAG\` |"
             echo "| commit | \`$SHA\` |"
-            echo "| image sha256 | \`$(cut -d' ' -f1 Sse42Hv_BootUSB.img.sha256)\` |"
-            echo "| image bytes | $(stat -c%s Sse42Hv_BootUSB.img) |"
+            echo "| asset | \`Sse42Hv_BootUSB.img\` - $image_bytes bytes (canonical, what gets written) |"
+            echo "| compressed | \`Sse42Hv_BootUSB.img.zip\` - $(stat -c%s Sse42Hv_BootUSB.img.zip) bytes; \`Sse42Hv_BootUSB.img.xz\` - $(stat -c%s Sse42Hv_BootUSB.img.xz) bytes |"
+            echo "| image sha256 | \`$image_sha\` |"
+            echo "| archives | both decompressed here and compared with the image sha256 before upload |"
+            echo "| verification | asset name, size and GitHub digest checked after upload for all ${#assets[@]} assets |"
             echo "| gate | the USB/SeaBIOS probe ran on these exact bytes (job \`probe\`) |"
           } >> "$GITHUB_STEP_SUMMARY"

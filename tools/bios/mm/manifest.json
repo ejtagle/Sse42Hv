@@ -1,0 +1,80 @@
+{
+  "attempt": "extract-AMIBIOS8-modules-with-MMTool-3.26",
+  "date": "2026-12-08",
+  "tool": {
+    "path": "C:\\bios\\tt\\MMTOOL326.exe",
+    "size": 327792,
+    "sha256": "C5A64EA7CE2BEA8556FA81E0069ADBBA793181BFAA76F59F4F472F0A471BAC98",
+    "pe_subsystem": 2,
+    "pe_subsystem_meaning": "WINDOWS_GUI (no console allocated by the loader)",
+    "product_version": "3.0.0.0",
+    "internal_banner": "MMTOOL 2.32 BETA / Copyright (c)2003 American Megatrends, Inc."
+  },
+  "rom_original": {
+    "path": "tmp/bios/P5G41T-M-LX-ASUS-1101.ROM",
+    "size": 1048576,
+    "sha256_before": "371F4F4917EB40B3D761F2CABB306F8F7C570934596967A6EB4C93AE8DE97403",
+    "sha256_after": "371F4F4917EB40B3D761F2CABB306F8F7C570934596967A6EB4C93AE8DE97403",
+    "unchanged": true
+  },
+  "rom_working_copy": {
+    "path": "tmp/bios/mm/work.ROM",
+    "size": 1048576,
+    "sha256": "371F4F4917EB40B3D761F2CABB306F8F7C570934596967A6EB4C93AE8DE97403",
+    "note": "byte-identical copy of the original; every MMTool invocation used this file, never the original"
+  },
+  "interface": {
+    "cli_supported": true,
+    "cli_syntax_source": "usage text embedded in MMTool326.exe at file offset 0x38778-0x38F60",
+    "switches": {
+      "/e": "extract module and uncompress it",
+      "/ec": "extract module in compressed form",
+      "/i": "insert module using uncompressed module file",
+      "/ic": "module being inserted is already compressed",
+      "/r": "replace module using uncompressed module file",
+      "/rc": "module to replace with is already compressed",
+      "/d": "delete module from ROM file",
+      "/y": "compress module when inserting uncompressed module",
+      "/l": "insert linked PCI Option ROM module (NOT list)",
+      "/?": "print the usage menu"
+    },
+    "case_sensitive": true,
+    "argument_order": "MMTOOL <ROM file> <switch> <module id> <module file> [vid] [did]",
+    "module_id": "2 hex digits, 00-3F",
+    "listing_command": null,
+    "listing_note": "there is no CLI listing command; /L is not a switch and falls through to the usage menu"
+  },
+  "result": {
+    "modules_extracted": 0,
+    "reason": "MMTool 3.26 crashes with STATUS_ACCESS_VIOLATION (0xC0000005) at MMTOOL326+0x112B5 before it ever opens the ROM file",
+    "fault_instruction": "mov ax, word ptr [eax+0x462]  with eax = [0x44A890] = 0 (the ROM-image global is NULL)",
+    "file_io_observed": {
+      "CreateFileA": 0,
+      "CreateFileW": 0,
+      "CreateFile": 0,
+      "GetFileAttributesA": 0,
+      "NtCreateFile": "only \\Device\\DeviceApi\\CMApi and the console device \\Device\\ConDrv\\Server + \\Input + \\Output"
+    },
+    "gui_mode": "also crashes (0xC0000005 at MMTOOL326+0x11153, esi=0xF00DBAAD poison pointer) - no ROM opened either",
+    "compat_layers_tried": {
+      "WIN7RTM": "still crashes",
+      "VISTASP2": "still crashes",
+      "WINXPSP3": "could not start - CreateProcess fails with WinError 740 (the XP layer requires elevation)"
+    }
+  },
+  "modules": [],
+  "logs": [
+    "logs/20_noargs.stdout.txt",
+    "logs/21_slashq.stdout.txt",
+    "logs/23_usage_menu.stdout.txt",
+    "logs/32_rom_e00.meta.json",
+    "logs/50_cdb_e0C.txt",
+    "logs/51_cdb_fileio.txt",
+    "logs/52_cdb_ntcreate.txt",
+    "logs/53_cdb_gui_noargs.txt",
+    "logs/70_mmtool_resources.txt",
+    "logs/80_audit3a.txt",
+    "logs/81_indirect_sites.txt",
+    "logs/82_tables_and_sites.txt"
+  ]
+}

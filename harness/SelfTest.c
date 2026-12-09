@@ -401,10 +401,18 @@ BootKernel (
 #define BP_BOOT_FLAG        0x1FE
 #define BP_HEADER           0x202
 #define BP_SETUP_SECTS      0x1F1
+#define BP_TYPE_OF_LOADER   0x210
 #define BP_CODE32_START     0x214
 #define BP_RAMDISK_IMAGE    0x218
 #define BP_RAMDISK_SIZE     0x21C
 #define BP_CMD_LINE_PTR     0x228
+
+//
+// boot_params.hdr.type_of_loader: "0xFF = undefined boot loader" in the x86
+// boot protocol (Documentation/arch/x86/boot.rst).  It is not cosmetic - see
+// PublishTypeOfLoader().
+//
+#define SELFTEST_TYPE_OF_LOADER  0xFF
 
 //
 // Boot an ELF vmlinux directly.
@@ -670,6 +678,41 @@ PrepareEferForHandoff (
 }
 
 /**
+  Publish boot_params.hdr.type_of_loader - the field that decides whether the
+  kernel accepts the initrd this loader published at all.
+
+  MEASURED, and the reason the 2026-12-08 Linux arms booted the kernel and then
+  panicked instead of reaching /init: arch/x86/kernel/setup.c (6.10.14) gates
+  *both* initrd paths on it -
+
+    static void __init early_reserve_initrd(void)
+    {
+      ...
+      if (!boot_params.hdr.type_of_loader || !ramdisk_image || !ramdisk_size)
+        return;                 // "No initrd provided by bootloader"
+    }
+
+  and reserve_initrd() opens with the same test.  A raw vmlinux carries no
+  setup header for a boot loader to stamp, so this field was zero and the
+  kernel silently discarded a valid ramdisk_image/ramdisk_size: no
+  "RAMDISK: [mem ...]" line, no initramfs unpack, and 3 s later
+  "Kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(0,0)".
+  Every value the loader published was correct; the flag saying "a boot loader
+  provided them" was missing.
+
+  0xFF is the boot protocol's "undefined boot loader" value
+  (Documentation/arch/x86/boot.rst); the kernel only tests the field for zero.
+**/
+STATIC
+VOID
+PublishTypeOfLoader (
+  IN UINT8  *BootParams
+  )
+{
+  *(UINT8 *)(BootParams + BP_TYPE_OF_LOADER) = SELFTEST_TYPE_OF_LOADER;
+}
+
+/**
   Print the handoff description the kernel is about to receive.
 
   Every line here is the loader proving what it passed, because the kernel
@@ -692,6 +735,8 @@ LogBootParams (
   SerialHex ((UINT64)(UINTN)BootParams);
   Serial (" hdr.version=");
   SerialHex ((UINT64)*(UINT16 *)(BootParams + 0x206));
+  Serial (" hdr.type_of_loader=");
+  SerialHex ((UINT64)*(UINT8 *)(BootParams + BP_TYPE_OF_LOADER));
   Serial (" hdr.code32_start=");
   SerialHex ((UINT64)*(UINT32 *)(BootParams + 0x214));
   Serial (" cmd_line_ptr=");
@@ -1011,6 +1056,11 @@ BootVmlinux (
   *(UINT32 *)(BootParams + BP_HEADER)      = 0x53726448;   // "HdrS"
   *(UINT16 *)(BootParams + 0x206)          = 0x020F;
   *(UINT8  *)(BootParams + BP_SETUP_SECTS) = 0;
+  //
+  // "A boot loader provided this initrd."  Without it the kernel drops the
+  // ramdisk_image/ramdisk_size below on the floor - see PublishTypeOfLoader().
+  //
+  PublishTypeOfLoader (BootParams);
   ZeroMem ((VOID *)(UINTN)CmdLinePhys, 4096);
   CmdLen = AsciiStrLen (mCmdLine) + 1;
   if (CmdLen > 1024) {
@@ -1396,6 +1446,12 @@ BootBzImage (
   BootParams = (UINT8 *)(UINTN)BootParamsPhys;
   ZeroMem (BootParams, 4096);
   CopyMem (BootParams, Image, (SetupBytes < 4096) ? SetupBytes : 4096);
+  //
+  // The image's own setup header has type_of_loader == 0 (nothing has booted it
+  // yet), which makes the kernel ignore the initrd below.  The copy above
+  // brought that zero with it, so stamp the field afterwards.
+  //
+  PublishTypeOfLoader (BootParams);
 
   *(UINT32 *)(BootParams + BP_CMD_LINE_PTR)  = (UINT32)CmdLinePhys;
   *(UINT32 *)(BootParams + BP_RAMDISK_IMAGE) = (UINT32)(UINTN)mInitrd;

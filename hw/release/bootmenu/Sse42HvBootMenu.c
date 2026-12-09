@@ -97,6 +97,13 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 #define MENU_KEY_ATTR        0x1F   // white on blue: the bracketed key runs
 #define MENU_COPYRIGHT_ATTR  0x0E   // yellow
 #define MENU_SUPPORT_ATTR    0x06   // brown (orange substitute)
+//
+// The bypass verdict's fallback attribute: white on red.  It is the one state
+// that must not read like "healthy" (light grey table rows) or "missing"
+// (INSTALL_STYLE_WARN's light red text), so it owns a band, not a colour.
+//
+#define MENU_ALERT_ATTR      0x4F   // white on red
+#define MENU_WARN_ATTR       0x0C   // light red, for one table row
 #define MENU_TEXT_BASE       0x000B8000ULL
 
 #define MENU_COM1_BASE       0x3F8
@@ -107,6 +114,31 @@ extern EFI_GUID  gSse42HvProtocolGuid;
 #define MENU_TIMEOUT_SECS    10
 #define MENU_SPLASH_MS       2500
 #define MENU_DSDT_SCAN_MAX   (1024U * 1024U)
+
+//
+// Persistent configuration, on the volume this boot manager was loaded from
+// (not the target OS volume, and deliberately not UEFI variables: the NVRAM
+// store on a shared ESP has the contiguous-chain caveat documented in
+// docs/INSTALL_FLOW.md section 6, and a file has no such dependency).
+//
+//   \SSE42HV\BOOTMENU.CFG   the settings (plain text, human editable)
+//   \SSE42HV\BOOTMENU.TMP   the file being written
+//   \SSE42HV\BOOTMENU.OLD   the previous generation, kept while the new one
+//                           replaces the current name, and read as a fallback
+//
+// FAT has no atomic replace, so a save is: write + flush + read-back TMP, move
+// the current generation to OLD, move TMP to the current name, delete OLD.  At
+// every instant at least one complete generation exists under one of the two
+// names, and the reader tries the current name, then OLD, then defaults.  The
+// rationale is repeated in docs/INSTALL_FLOW.md.
+//
+#define MENU_CONFIG_DIR       L"\\SSE42HV"
+#define MENU_CONFIG_PATH      L"\\SSE42HV\\BOOTMENU.CFG"
+#define MENU_CONFIG_TMP       L"\\SSE42HV\\BOOTMENU.TMP"
+#define MENU_CONFIG_OLD       L"\\SSE42HV\\BOOTMENU.OLD"
+#define MENU_CONFIG_MAX       (16u * 1024u)
+#define MENU_CONFIG_VALUE_MAX 64
+#define MENU_TIMEOUT_MAX      3600
 
 #define MENU_DRIVER_PATH     L"\\Sse42HvDxe.efi"
 #define MENU_SELF_HEAD       512
@@ -234,6 +266,33 @@ STATIC UINT64       mSelfSize;
 STATIC BOOLEAN      mGfxTableLogged;
 STATIC UINT8        mSelfHead[512];
 
+//
+// Persistent configuration (C on the menu).  Loaded from the volume this
+// application was loaded from; Timeout is in seconds and 0 means "wait for a
+// key".  DefaultEntry is kept as the text the file had so the screen can show
+// a name as well as a number; mConfigDefaultIndex is the resolved 1-based
+// entry, 0 when nothing has been resolved yet.
+//
+STATIC UINTN        mConfigTimeout;
+STATIC CHAR16       mConfigDefaultText[MENU_CONFIG_VALUE_MAX];
+STATIC UINTN        mConfigDefaultIndex;
+STATIC BOOLEAN      mConfigLoaded;
+STATIC BOOLEAN      mConfigFromOld;
+STATIC BOOLEAN      mConfigWritable;
+STATIC CHAR8        mConfigNote[96];
+STATIC CHAR16       mSelfVolumeLabel[24];
+
+//
+// Bypassed boot chain: our other ESP files are present but
+// \EFI\BOOT\BOOTX64.EFI is not the file this menu is running from.  The
+// per-entry flag is what keeps the timeout from silently booting one.
+//
+STATIC BOOLEAN      mEntryBypassed[MENU_MAX_ENTRIES];
+STATIC UINTN        mBypassCount;
+STATIC BOOLEAN      mSelfBypassed;
+STATIC CHAR8        mBypassDetail[96];
+STATIC CHAR16       mBypassVolume[24];
+
 STATIC EFI_HANDLE                       mImageHandle;
 STATIC EFI_LOADED_IMAGE_PROTOCOL        *mSelfImage;
 STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *mConOut;
@@ -260,6 +319,12 @@ PaintStatusRow (
 
 STATIC
 VOID
+EnumerateEntries (
+  VOID
+  );
+
+STATIC
+VOID
 ShowSplash (
   VOID
   );
@@ -281,6 +346,48 @@ BOOLEAN
 WaitForKey (
   IN  UINTN          TimeoutMs,
   OUT EFI_INPUT_KEY  *Key
+  );
+
+STATIC
+VOID
+ConfigLoad (
+  VOID
+  );
+
+STATIC
+VOID
+ConfigResolveDefault (
+  VOID
+  );
+
+STATIC
+BOOLEAN
+ConfigSave (
+  OUT EFI_STATUS  *StatusOut
+  );
+
+STATIC
+VOID
+ScanForBypass (
+  VOID
+  );
+
+STATIC
+VOID
+ShowSettings (
+  VOID
+  );
+
+STATIC
+VOID
+SettingsBuildScreen (
+  VOID
+  );
+
+STATIC
+UINTN
+AutoBootEntry (
+  VOID
   );
 
 /**
@@ -488,11 +595,17 @@ ScreenRowAttr (
   if (mConOutUsable) {
     for (Index = 0; Index < MENU_COLS; Index++) {
       if (mLine[Index] != ' ') {
+        //
+        // The whole 16-colour attribute byte maps onto EFI_TEXT_ATTR: the EFI
+        // colour enumerators are the VGA palette indices, so foreground is the
+        // low nibble and background the high one.  Mapping it explicitly is
+        // what makes MENU_ALERT_ATTR (0x4F, white on red) reach a ConOut that
+        // renders colours at all, instead of collapsing every non-key row to
+        // light grey.
+        //
         mConOut->SetAttribute (
                    mConOut,
-                   (Attr == MENU_KEY_ATTR)
-                   ? EFI_TEXT_ATTR (EFI_WHITE, EFI_BLUE)
-                   : EFI_TEXT_ATTR (EFI_LIGHTGRAY, EFI_BLACK)
+                   EFI_TEXT_ATTR ((UINTN)(Attr & 0x0F), (UINTN)((Attr >> 4) & 0x0F))
                    );
         mConOut->SetCursorPosition (mConOut, 0, Row);
         mConOut->OutputString (mConOut, mWide);
@@ -882,6 +995,527 @@ CloseVolumes (
   mVolumeCount = 0;
 }
 
+//
+// A deep rescan is ONE bounded pass: at most this many handles are examined
+// and at most this many volumes are re-mounted.  The operator pressed a key;
+// a firmware whose driver keeps producing handles must not turn that into a
+// hang, and this menu is a volume browser, not a device manager - one pass is
+// the contract, not a loop until the handle database stops growing.
+//
+#define MENU_RESCAN_MAX_HANDLES  512
+
+/**
+  The first half of a deep rescan: let driver binding run again on every
+  handle, which is exactly what BDS does as "connect all".
+
+  This is the ONLY half that can discover a NEW device.  A device that was
+  attached after the firmware's last enumeration (a stick plugged into a port
+  the firmware never bound) only becomes visible if a driver binding binds it,
+  and that is what this call asks every driver to do.  It cannot help with a
+  device that is already bound and whose CONTENTS changed: for that the FAT
+  volume has to be torn down, which the second half does.
+
+  Status handling, because "nothing to do" and "failed" are different answers:
+
+    * EFI_SUCCESS          a driver bound (or re-bound) this handle;
+    * EFI_ALREADY_STARTED  a driver is already managing it - normal, the
+                           common answer for every handle that was already
+                           driven at boot;
+    * EFI_NOT_FOUND        no driver claims this handle - normal, e.g. the
+                           console or a protocol-only handle;
+    * anything else        reported (first one named) and counted, never
+                           swallowed.  The rescan continues: one bad handle
+                           must not stop the other volumes from being
+                           re-mounted.
+**/
+STATIC
+VOID
+ConnectAllDrivers (
+  VOID
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+  UINTN       Limit;
+  UINTN       Index;
+  UINTN       Bound;
+  UINTN       Already;
+  UINTN       NoDriver;
+  UINTN       Failed;
+  UINTN       FirstFailedHandle;
+  EFI_STATUS  FirstFailedStatus;
+
+  Handles           = NULL;
+  Count             = 0;
+  Bound             = 0;
+  Already           = 0;
+  NoDriver          = 0;
+  Failed            = 0;
+  FirstFailedHandle = 0;
+  FirstFailedStatus = EFI_SUCCESS;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (AllHandles, NULL, NULL, &Count, &Handles))) {
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan connect-all unavailable - the handle database could not be listed"
+      );
+    return;
+  }
+
+  Limit = (Count < MENU_RESCAN_MAX_HANDLES) ? Count : MENU_RESCAN_MAX_HANDLES;
+
+  for (Index = 0; Index < Limit; Index++) {
+    EFI_STATUS  Status;
+
+    Status = gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+    if (!EFI_ERROR (Status)) {
+      Bound++;
+    } else if (Status == EFI_ALREADY_STARTED) {
+      Already++;
+    } else if (Status == EFI_NOT_FOUND) {
+      NoDriver++;
+    } else {
+      if (Failed == 0) {
+        FirstFailedHandle = Index;
+        FirstFailedStatus = Status;
+      }
+
+      Failed++;
+    }
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: rescan connect-all handles=%d bound=%d already=%d nodriver=%d failed=%d",
+    (UINT32)Limit,
+    (UINT32)Bound,
+    (UINT32)Already,
+    (UINT32)NoDriver,
+    (UINT32)Failed
+    );
+
+  if (Failed != 0) {
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan connect-all first failure handle=%d status=%r",
+      (UINT32)FirstFailedHandle,
+      FirstFailedStatus
+      );
+  }
+
+  if (Count > Limit) {
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan connect-all stopped at the %d-handle bound (the firmware listed %d)",
+      (UINT32)Limit,
+      (UINT32)Count
+      );
+  }
+
+  FreePool (Handles);
+}
+
+/**
+  The second half of a deep rescan: tear down and re-create the file system on
+  every volume, so the FAT driver reads the medium again.
+
+  EnhancedFatDxe caches everything it read when it mounted a volume - the BPB,
+  the root directory entries and the cluster chains - and `OpenVolume()` hands
+  the same cached volume back for as long as the driver stays bound.  That is
+  why re-running `OpenVolumes()` alone re-read the BLOCK device (the label in
+  `VolumeInfo()` follows a backing-file swap) but kept serving the OLD root
+  directory.  `DisconnectController()` calls the driver's `Stop()`, which frees
+  the cached volume; `ConnectController()` then calls `Start()`, which allocates
+  a new one and reads the medium from scratch.
+
+  Failure cases are explicit:
+
+    * EFI_ACCESS_DENIED from DisconnectController: the driver refused to stop
+      because a file is still open on that volume.  The volume is left exactly
+      as it was, counted as `refused` and named in the log; the rescan still
+      finishes the other volumes.  This menu opens files only in FileExists(),
+      IsSelf(), LoadSelfIdentity() and the installer, and every one of them
+      closes before returning (`EnumerateEntries()` has already called
+      `CloseVolumes()` when the key is read), so the shipped path must never
+      take this branch - and the probe asserts `refused=0` on every run.
+    * DisconnectController returning EFI_NOT_FOUND: nothing was managing the
+      handle.  Not an error: ConnectController is still asked to bind a driver,
+      which is the point of the pass.
+    * any other DisconnectController error, or a ConnectController that does not
+      bring the volume back: counted as `failed` and logged with both statuses.
+      The volume drops out of the list rather than being reported as fresh.
+
+  The boot volume is NOT exempt.  The menu itself is already loaded in memory,
+  so tearing its volume down cannot remove it; what can break is a later
+  `LoadImage()` from that volume, which the swap arm proves by booting an entry
+  from the volume it just re-mounted.  If the boot volume's driver refuses to
+  stop, the refusal is logged and the menu keeps working from the old mount.
+**/
+STATIC
+VOID
+RemountVolumes (
+  VOID
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+  UINTN       Limit;
+  UINTN       Index;
+  UINTN       Remounted;
+  UINTN       Refused;
+  UINTN       Failed;
+
+  Handles   = NULL;
+  Count     = 0;
+  Remounted = 0;
+  Refused   = 0;
+  Failed    = 0;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiSimpleFileSystemProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    LogLine ("SSE42HV-BOOTMENU: rescan remount skipped - no file system handles");
+    return;
+  }
+
+  Limit = (Count < MENU_RESCAN_MAX_HANDLES) ? Count : MENU_RESCAN_MAX_HANDLES;
+
+  for (Index = 0; Index < Limit; Index++) {
+    EFI_STATUS  DisconnectStatus;
+    EFI_STATUS  ConnectStatus;
+    CHAR16      Label[24];
+    UINT64      Bytes;
+
+    //
+    // The label is read BEFORE the driver is stopped, from the block device
+    // directly, so the log names the volume and shows what the medium says now
+    // even when the file system about to be re-read is still the cached one.
+    //
+    VolumeInfo (Handles[Index], Index, Label, &Bytes);
+
+    DisconnectStatus = gBS->DisconnectController (Handles[Index], NULL, NULL);
+    if (DisconnectStatus == EFI_ACCESS_DENIED) {
+      Refused++;
+      LogLine (
+        "SSE42HV-BOOTMENU: rescan remount %d label=%s refused - a file handle is still open (disconnect=%r); volume left as it was",
+        (UINT32)Index,
+        Label,
+        DisconnectStatus
+        );
+      continue;
+    }
+
+    if (EFI_ERROR (DisconnectStatus) && (DisconnectStatus != EFI_NOT_FOUND)) {
+      Failed++;
+      LogLine (
+        "SSE42HV-BOOTMENU: rescan remount %d label=%s failed - disconnect=%r",
+        (UINT32)Index,
+        Label,
+        DisconnectStatus
+        );
+      continue;
+    }
+
+    ConnectStatus = gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+    if (EFI_ERROR (ConnectStatus)) {
+      Failed++;
+      LogLine (
+        "SSE42HV-BOOTMENU: rescan remount %d label=%s failed - disconnect=%r connect=%r; the volume did not come back",
+        (UINT32)Index,
+        Label,
+        DisconnectStatus,
+        ConnectStatus
+        );
+      continue;
+    }
+
+    Remounted++;
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan remount %d label=%s disconnect=%r connect=%r",
+      (UINT32)Index,
+      Label,
+      DisconnectStatus,
+      ConnectStatus
+      );
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: rescan done volumes=%d remounted=%d refused=%d failed=%d",
+    (UINT32)Limit,
+    (UINT32)Remounted,
+    (UINT32)Refused,
+    (UINT32)Failed
+    );
+
+  FreePool (Handles);
+}
+
+/**
+  The device/file-system half of a deep rescan, shared by the menu's R/Esc
+  handler and the installer screen's R.
+
+  Order matters and is deliberate: connect-all FIRST, because it is what can
+  create new block/partition/file-system handles; remount SECOND, so every
+  volume that exists after enumeration - the new ones included - is torn down
+  and re-read.  Doing it the other way round would re-mount the volumes that
+  were already known and then discover new devices with their file systems
+  still mounted from the driver's start, i.e. with a cache nobody invalidated.
+**/
+STATIC
+VOID
+RescanDevicesAndVolumes (
+  VOID
+  )
+{
+  ConnectAllDrivers ();
+  RemountVolumes ();
+}
+
+/**
+  R/Esc on the menu: re-enumerate devices, re-mount the volumes and rebuild the
+  entry list.  `EnumerateEntries()` opens each volume, walks the candidate
+  table, and closes every volume before it returns, so the next rescan starts
+  with no file handle of this application's own open.
+**/
+STATIC
+VOID
+DeepRescan (
+  VOID
+  )
+{
+  LogLine ("SSE42HV-BOOTMENU: deep rescan begin - connect all, then remount the volumes");
+  RescanDevicesAndVolumes ();
+  EnumerateEntries ();
+  //
+  // The bypass check reads the same files the entry list just discovered, so it
+  // must run on the fresh list: a medium swapped for one whose loader differs
+  // is exactly the state the verdict exists to report.
+  //
+  ScanForBypass ();
+}
+
+#if defined(SSE42HV_BOOTMENU_RESCAN_PROOF)
+/**
+  Test-only proof of the deep rescan's open-handle case.  Never part of a
+  shipped image: the macro is only set by a build that asks for it.
+
+  The rescan tears a volume down with `DisconnectController()`, so a file handle
+  this application forgot to close would be torn down under it.  The two
+  firmware behaviours are both real:
+
+    * a FAT driver whose `Stop()` refuses while a file is open answers
+      `EFI_ACCESS_DENIED`; the rescan must leave that volume alone and say so;
+    * the DUET build this menu ships on (edk2-stable201808 EnhancedFatDxe)
+      answers `EFI_SUCCESS` and abandons the volume: `FatAbandonVolume()` marks
+      every open file `EFI_MEDIA_CHANGED`, so the still-open handle's next
+      `Read()` fails instead of silently using the old cache.
+
+  Both are measured here on the volume this menu was booted from:
+
+    1. open the menu's own file and keep it open;
+    2. disconnect the volume and record the answer; if the driver agreed,
+       prove the leaked handle is dead by reading through it;
+    3. close every handle;
+    4. disconnect + connect again - must succeed - and re-open the file through
+       the fresh mount, which must read the bytes back.
+
+  The point is not the marker: it is that step 4 can only pass when the menu
+  holds no file handle of its own at rescan time, which is what the shipped
+  path guarantees (EnumerateEntries() closes every volume before the key loop;
+  the installer closes every file before returning to its screen).
+**/
+STATIC
+VOID
+RescanProof (
+  VOID
+  )
+{
+  EFI_HANDLE                       *Handles;
+  UINTN                            Count;
+  UINTN                            Index;
+  EFI_HANDLE                       Volume;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_FILE_PROTOCOL                *File;
+  EFI_STATUS                       Status;
+  EFI_STATUS                       DisconnectStatus;
+  EFI_STATUS                       ConnectStatus;
+  CHAR16                           *Text;
+  UINTN                            ReadSize;
+  UINT8                            Head[512];
+  BOOLEAN                          Passed;
+
+  Handles          = NULL;
+  Count            = 0;
+  Volume           = NULL;
+  SimpleFs         = NULL;
+  Root             = NULL;
+  File             = NULL;
+  Text             = NULL;
+  Passed           = FALSE;
+  DisconnectStatus = EFI_SUCCESS;
+  ConnectStatus    = EFI_SUCCESS;
+
+  LogLine ("SSE42HV-BOOTMENU: rescan-proof begin");
+
+  if ((mSelfImage == NULL) || (mSelfImage->DeviceHandle == NULL) || (mSelfImage->FilePath == NULL)) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - no loaded-image volume or path");
+    goto Done;
+  }
+
+  Text = ConvertDevicePathToText (mSelfImage->FilePath, FALSE, FALSE);
+  if (Text == NULL) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - the loaded-image path did not convert");
+    goto Done;
+  }
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiSimpleFileSystemProtocolGuid,
+                        NULL,
+                        &Count,
+                        &Handles
+                        )))
+  {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - no file system handles");
+    goto Done;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    if (Handles[Index] == mSelfImage->DeviceHandle) {
+      Volume = Handles[Index];
+      break;
+    }
+  }
+
+  FreePool (Handles);
+  Handles = NULL;
+
+  if (Volume == NULL) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - the boot volume is not in the handle database");
+    goto Done;
+  }
+
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - cannot open the boot volume");
+    goto Done;
+  }
+
+  Status = Root->Open (Root, &File, Text, EFI_FILE_MODE_READ, 0);
+  LogLine ("SSE42HV-BOOTMENU: rescan-proof open=%r file=%s", Status, Text);
+  if (EFI_ERROR (Status) || (File == NULL)) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - cannot open the menu's own file");
+    goto Done;
+  }
+
+  //
+  // 1. Ask the volume to stop with the file still open.  Record the answer.
+  //
+  DisconnectStatus = gBS->DisconnectController (Volume, NULL, NULL);
+  LogLine ("SSE42HV-BOOTMENU: rescan-proof with-open-handle disconnect=%r", DisconnectStatus);
+
+  if (DisconnectStatus == EFI_ACCESS_DENIED) {
+    //
+    // This firmware refuses to stop a volume in use - the clean answer.  The
+    // next disconnect, once every handle below is closed, must be accepted.
+    //
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof refused-with-open-handle - the driver saw the open file");
+  } else if (!EFI_ERROR (DisconnectStatus)) {
+    //
+    // This firmware tore the volume down anyway.  Prove the leaked handle is
+    // dead: a read through it must now fail (EnhancedFatDxe marks every open
+    // file EFI_MEDIA_CHANGED in FatAbandonVolume()).
+    //
+    ReadSize = sizeof (Head);
+    Status   = File->Read (File, &ReadSize, Head);
+    LogLine (
+      "SSE42HV-BOOTMENU: rescan-proof leaked-read=%r (the open handle was invalidated by the remount)",
+      Status
+      );
+    if (!EFI_ERROR (Status)) {
+      LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - an open handle survived the remount");
+      goto Done;
+    }
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - unexpected disconnect status");
+    goto Done;
+  }
+
+  //
+  // 2. Close every handle this proof holds, then ask again.  Now no handle of
+  //    ours can pin the volume: a still-mounted volume answers EFI_SUCCESS, the
+  //    already-abandoned case has nothing left to stop (EFI_NOT_FOUND) - both
+  //    mean the same thing here - and ConnectController must bring it back.
+  //
+  if (File != NULL) {
+    File->Close (File);
+    File = NULL;
+  }
+
+  if (Root != NULL) {
+    Root->Close (Root);
+    Root = NULL;
+  }
+
+  DisconnectStatus = gBS->DisconnectController (Volume, NULL, NULL);
+  ConnectStatus    = gBS->ConnectController (Volume, NULL, NULL, TRUE);
+  LogLine (
+    "SSE42HV-BOOTMENU: rescan-proof closed disconnect=%r connect=%r",
+    DisconnectStatus,
+    ConnectStatus
+    );
+
+  SimpleFs = NULL;
+  if (((DisconnectStatus != EFI_SUCCESS) && (DisconnectStatus != EFI_NOT_FOUND)) ||
+      EFI_ERROR (ConnectStatus) ||
+      EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED - the closed volume did not come back");
+    goto Done;
+  }
+
+  Status = Root->Open (Root, &File, Text, EFI_FILE_MODE_READ, 0);
+  if (!EFI_ERROR (Status) && (File != NULL)) {
+    ReadSize = sizeof (Head);
+    Status   = File->Read (File, &ReadSize, Head);
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof reopened read=%r bytes=%d", Status, (UINT32)ReadSize);
+    Passed = !EFI_ERROR (Status) && (ReadSize != 0);
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof reopened read=open %r", Status);
+  }
+
+Done:
+  if (File != NULL) {
+    File->Close (File);
+  }
+
+  if (Root != NULL) {
+    Root->Close (Root);
+  }
+
+  if (Text != NULL) {
+    FreePool (Text);
+  }
+
+  if (Passed) {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof PASS");
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: rescan-proof FAILED");
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: rescan-proof done");
+  CpuDeadLoop ();
+}
+#endif
+
 /**
   Is this candidate this very application?  Booting ourselves from the menu
   would nest a second copy of the menu, whose own timeout would boot the next
@@ -1110,6 +1744,176 @@ EnumerateEntries (
   }
 
   CloseVolumes ();
+}
+
+/**
+  Which entry should the timeout boot?  The configured default when it is
+  usable and not bypassed, otherwise the next entry that is not bypassed.
+  Returns MENU_MAX_ENTRIES when every entry is bypassed - the caller then keeps
+  the menu open instead of booting a chain it just told the user is broken.
+**/
+STATIC
+UINTN
+AutoBootEntry (
+  VOID
+  )
+{
+  UINTN  Start;
+  UINTN  Offset;
+  UINTN  Index;
+
+  if (mEntryCount == 0) {
+    return MENU_MAX_ENTRIES;
+  }
+
+  Start = ((mConfigDefaultIndex >= 1) && (mConfigDefaultIndex <= mEntryCount))
+          ? (mConfigDefaultIndex - 1)
+          : 0;
+
+  for (Offset = 0; Offset < mEntryCount; Offset++) {
+    Index = (Start + Offset) % mEntryCount;
+    if (!mEntryBypassed[Index]) {
+      return Index;
+    }
+  }
+
+  return MENU_MAX_ENTRIES;
+}
+
+/**
+  Look for the user's scenario: this project's other ESP files are present, but
+  `\EFI\BOOT\BOOTX64.EFI` is not the file this menu is running from.
+
+  Two places are checked, and they answer different questions:
+
+    * the volume this menu booted from - if that volume's generic loader path is
+      not the running image (the menu was loaded from another path on the same
+      disk), then booting that disk normally starts something else, so no
+      hypervisor;
+    * every enumerated `\EFI\BOOT\BOOTX64.EFI` entry on another volume - the
+      installed disk whose loader a Windows feature update replaced.  This is
+      the case the user described, and the menu must not auto-boot it.
+
+  Read-only: the install library's size+digest comparison does the work, using
+  the running application's own file as the reference (the same reference
+  install/repair copies from).  Logged once per boot, and once more for the
+  verdict itself, so a serial capture is the evidence.
+**/
+STATIC
+VOID
+ScanForBypass (
+  VOID
+  )
+{
+  EFI_HANDLE  Self;
+  CHAR16      *SelfPath;
+  CHAR8       Detail[96];
+  UINTN       Index;
+  UINTN       Auto;
+
+  Self           = (mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL;
+  SelfPath       = NULL;
+  mBypassCount   = 0;
+  mSelfBypassed  = FALSE;
+  mBypassDetail[0] = '\0';
+  mBypassVolume[0] = L'\0';
+
+  for (Index = 0; Index < MENU_MAX_ENTRIES; Index++) {
+    mEntryBypassed[Index] = FALSE;
+  }
+
+  if ((Self == NULL) || (mSelfImage == NULL) || (mSelfImage->FilePath == NULL)) {
+    LogLine ("SSE42HV-BOOTMENU: bypass check skipped - the running volume is unknown");
+    return;
+  }
+
+  SelfPath = ConvertDevicePathToText (mSelfImage->FilePath, FALSE, FALSE);
+  if (SelfPath == NULL) {
+    LogLine ("SSE42HV-BOOTMENU: bypass check skipped - the running path did not convert");
+    return;
+  }
+
+  if (InstallVolumeChainBypassed (Self, Self, SelfPath, Detail, sizeof (Detail))) {
+    mSelfBypassed = TRUE;
+    mBypassCount++;
+    AsciiSPrint (mBypassDetail, sizeof (mBypassDetail), "%a", Detail);
+    UnicodeSPrint (mBypassVolume, sizeof (mBypassVolume), L"%s", mSelfVolumeLabel);
+    LogLine (
+      "SSE42HV-BOOTMENU: HYPERVISOR BYPASSED on the volume this menu booted from: %a "
+      "(the menu was loaded from %s, not from \\EFI\\BOOT\\BOOTX64.EFI)",
+      Detail,
+      SelfPath
+      );
+  }
+
+  for (Index = 0; Index < mEntryCount; Index++) {
+    if (!PathEquals (mEntries[Index].Path, L"\\EFI\\BOOT\\BOOTX64.EFI")) {
+      continue;
+    }
+
+    if (mEntries[Index].Handle == Self) {
+      continue;                       // that volume was checked above
+    }
+
+    if (InstallVolumeChainBypassed (
+          mEntries[Index].Handle,
+          Self,
+          SelfPath,
+          Detail,
+          sizeof (Detail)
+          ))
+    {
+      mEntryBypassed[Index] = TRUE;
+      mBypassCount++;
+      if ((mBypassDetail[0] == '\0') || mSelfBypassed) {
+        AsciiSPrint (mBypassDetail, sizeof (mBypassDetail), "%a", Detail);
+        CopyMem (mBypassVolume, mEntries[Index].Volume, sizeof (mBypassVolume));
+      }
+
+      LogLine (
+        "SSE42HV-BOOTMENU: HYPERVISOR BYPASSED: entry %d volume=%s path=%s - %a",
+        (UINT32)(Index + 1),
+        mEntries[Index].Volume,
+        mEntries[Index].Path,
+        Detail
+        );
+    }
+  }
+
+  if (mBypassCount != 0) {
+    LogLine (
+      "SSE42HV-BOOTMENU: HYPERVISOR BYPASSED: \\EFI\\BOOT\\BOOTX64.EFI was replaced "
+      "(size/digest mismatch) - this disk will boot without the hypervisor; "
+      "[A] then [I] repairs it"
+      );
+    LogLine (
+      "SSE42HV-BOOTMENU: bypass check: %d bypassed chain(s), first volume %s; "
+      "the timeout will not boot one",
+      (UINT32)mBypassCount,
+      mBypassVolume
+      );
+
+    //
+    // The countdown must not start on a bypassed entry.  Keep the configured
+    // default selected when it is usable; otherwise move the selection to the
+    // first chain that is not bypassed, and say so.
+    //
+    Auto = AutoBootEntry ();
+    if (Auto == MENU_MAX_ENTRIES) {
+      LogLine ("SSE42HV-BOOTMENU: bypass check: every entry is bypassed - the timeout is disabled");
+    } else if (Auto != mSelected) {
+      LogLine (
+        "SSE42HV-BOOTMENU: bypass check: the timeout will boot entry %d instead of %d",
+        (UINT32)(Auto + 1),
+        (UINT32)(mSelected + 1)
+        );
+      mSelected = Auto;
+    }
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: bypass check: every \\EFI\\BOOT\\BOOTX64.EFI matches this menu");
+  }
+
+  FreePool (SelfPath);
 }
 
 /**
@@ -1498,6 +2302,16 @@ ShowSplash (
   VOID
   )
 {
+#ifdef SSE42HV_BOOTMENU_TEXT_ONLY
+  //
+  // TEST ONLY: force the 80x25 path so the text-fallback evidence (the alert
+  // rows' attributes on 0xB8000) can be captured on a machine whose firmware
+  // would otherwise provide a VBE mode.  Never defined in a shipped build.
+  //
+  LogLine ("SSE42HV-BOOTMENU: text-only test build - graphics menu not attempted");
+  return;
+#endif
+
   if (!Sse42HvBootGfxBegin ()) {
     LogLine ("SSE42HV-BOOTMENU: gfx menu skipped - no GOP/VBE graphics mode, text console kept");
     return;
@@ -1525,6 +2339,13 @@ STATIC CHAR8  mGfxMessage[96];
 STATIC CHAR8  mGfxLineHypervisor[96];
 STATIC CHAR8  mGfxLineCpus[80];
 STATIC CHAR8  mGfxLineS3[96];
+//
+// The bypass banner is two lines because the sentence the user asked for does
+// not fit one row: the file, how it was detected, the consequence, the repair.
+// They are only non-empty while a bypassed chain is enumerated.
+//
+STATIC CHAR8  mGfxBypass1[128];
+STATIC CHAR8  mGfxBypass2[128];
 
 //
 // Palette of the graphical page (0x00RRGGBB).  Black background, as the user's
@@ -1571,6 +2392,8 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
   { " Support  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[A]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Install  ",    GFX_MENU_HINT_FG, GFX_MENU_BG    },
+  { "[C]",           GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
+  { " Config  ",     GFX_MENU_HINT_FG, GFX_MENU_BG    },
   { "[R/Esc]",       GFX_MENU_KEY_FG, GFX_MENU_KEY_BG },
   { " Rescan",       GFX_MENU_HINT_FG, GFX_MENU_BG    }
 };
@@ -1578,17 +2401,21 @@ STATIC CONST SSE42HV_BOOT_TEXT_RUN  mGfxKeysRuns[] = {
 //
 // The same line as text-mode runs: the 80x25 path has one attribute byte per
 // cell, so it can express the exact same white-on-blue / grey-on-black split.
+// The separators are single spaces here because the added `[C] Config` would
+// otherwise push the row past 79 columns.
 //
 STATIC CONST MENU_TEXT_RUN  mTextKeysRuns[] = {
   { "  ",             MENU_TEXT_ATTR   },
   { "[Up/Down]",      MENU_KEY_ATTR    },
-  { " Select  ",      MENU_TEXT_ATTR   },
+  { " Select ",       MENU_TEXT_ATTR   },
   { "[Enter]",        MENU_KEY_ATTR    },
   { " Boot  ",        MENU_TEXT_ATTR   },
   { "[S]",            MENU_KEY_ATTR    },
-  { " Support  ",     MENU_TEXT_ATTR   },
+  { " Support ",      MENU_TEXT_ATTR   },
   { "[A]",            MENU_KEY_ATTR    },
-  { " Install  ",     MENU_TEXT_ATTR   },
+  { " Install ",      MENU_TEXT_ATTR   },
+  { "[C]",            MENU_KEY_ATTR    },
+  { " Config ",       MENU_TEXT_ATTR   },
   { "[R/Esc]",        MENU_KEY_ATTR    },
   { " Rescan",        MENU_TEXT_ATTR   }
 };
@@ -1643,8 +2470,14 @@ FormatGfxMenu (
       continue;
     }
 
+    //
+    // A bypassed entry is marked with `!` in the index column and drawn in the
+    // warning colour below, so the row that must not be booted is not mistaken
+    // for an ordinary one.  The two-line banner above the keys says why.
+    //
     AsciiSPrint (mGfxColumn[Row][0], sizeof (mGfxColumn[Row][0]), "%a %d",
-                 (Index == mSelected) ? ">" : " ", (UINT32)(Index + 1));
+                 mEntryBypassed[Index] ? "!" : ((Index == mSelected) ? ">" : " "),
+                 (UINT32)(Index + 1));
     AsciiSPrint (mGfxColumn[Row][1], sizeof (mGfxColumn[Row][1]), "%s",
                  mEntries[Index].Volume);
     AsciiSPrint (mGfxColumn[Row][2], sizeof (mGfxColumn[Row][2]), "%dM",
@@ -1653,9 +2486,32 @@ FormatGfxMenu (
                  mEntries[Index].Path, mEntries[Index].What);
   }
 
+  if (mBypassCount != 0) {
+    AsciiSPrint (
+      mGfxBypass1,
+      sizeof (mGfxBypass1),
+      "HYPERVISOR BYPASSED: \\EFI\\BOOT\\BOOTX64.EFI was replaced (size/digest mismatch)"
+      );
+    AsciiSPrint (
+      mGfxBypass2,
+      sizeof (mGfxBypass2),
+      "this disk will boot without the hypervisor - [A] then [I] repairs it"
+      );
+  } else {
+    mGfxBypass1[0] = '\0';
+    mGfxBypass2[0] = '\0';
+  }
+
   if (mEntryCount == 0) {
     AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
                  "No bootable EFI media found - put a bootable disk in and press R");
+  } else if ((mBypassCount != 0) && (AutoBootEntry () == MENU_MAX_ENTRIES)) {
+    AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                 "Every entry is bypassed - press Enter to boot one anyway");
+  } else if (mConfigTimeout == 0) {
+    AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
+                 "Select entry %d of %d and press Enter (timeout 0 = wait for a key)",
+                 (UINT32)(mSelected + 1), (UINT32)mEntryCount);
   } else if (mCountdown > 0) {
     AsciiSPrint (mGfxStatus, sizeof (mGfxStatus),
                  "Booting entry %d of %d in %d s (any key cancels)",
@@ -1683,7 +2539,15 @@ SetMessage (
   AsciiVSPrint (mGfxMessage, sizeof (mGfxMessage), Format, Marker);
   VA_END (Marker);
 
-  ScreenRowFormat (ROW_MESSAGE, "  %a", mGfxMessage);
+  //
+  // While a bypassed chain is enumerated, row 6 is one of the two alert rows
+  // and a transient message must not erase it: the warning stays on screen and
+  // the message is still in the COM1 stream through the caller's LogLine().
+  //
+  if (mBypassCount == 0) {
+    ScreenRowFormat (ROW_MESSAGE, "  %a", mGfxMessage);
+  }
+
   if (Sse42HvBootGfxActive ()) {
     PaintGfxMenu ();
   }
@@ -2001,9 +2865,36 @@ PaintGfxMenu (
       );
   }
 
+  if (mBypassCount != 0) {
+    UINT32  BandY;
+    UINT32  BandHeight;
+
+    //
+    // The bypass band: a red strip with the two white lines the text fallback
+    // puts on rows 2 and 6.  It sits above the keys line, and the table's row
+    // budget below is reduced by its height so it can never be painted over.
+    //
+    BandHeight = 2u * BodyLine + 8u;
+    BandY      = (KeysY > BandHeight + 8u) ? (KeysY - BandHeight - 8u) : 0u;
+    Sse42HvBootGfxFill (Margin, BandY, Width - 2u * Margin, BandHeight, 0x8B1A1A);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                  Margin + 6u, BandY + 3u,
+                                  mGfxBypass1, 0xFFFFFF);
+    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
+                                  Margin + 6u, BandY + 3u + BodyLine,
+                                  mGfxBypass2, 0xFFFFFF);
+    LogLine (
+      "SSE42HV-BOOTMENU: bypass banner drawn bandY=%d height=%d",
+      BandY, BandHeight
+      );
+  }
+
   if (mGfxMessage[0] != '\0') {
-    (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, Margin,
-                                  KeysY - BodyLine - 6u, mGfxMessage, GFX_MENU_ACCENT);
+    (VOID)Sse42HvBootGfxDrawText (
+             SSE42HV_BOOT_FACE_BODY, BodyScale, Margin,
+             (mBypassCount != 0) ? (KeysY - 3u * BodyLine - 20u) : (KeysY - BodyLine - 6u),
+             mGfxMessage, GFX_MENU_ACCENT
+             );
   }
 
   //
@@ -2048,8 +2939,17 @@ PaintGfxMenu (
     //
     // Everything the table must stay above: the keys line, the status line and
     // the two footer lines, with the same gaps the page leaves between them.
+    // A bypassed chain reserves the two-line alert band as well, so the table
+    // can never paint over the one message that must stay readable.
     //
     Available = (KeysY > 12u) ? (KeysY - 12u) : 0u;
+    if (mBypassCount != 0) {
+      UINT32  BandHeight;
+
+      BandHeight = 2u * BodyLine + 16u;
+      Available  = (Available > BandHeight) ? (Available - BandHeight) : 0u;
+    }
+
     if (Available > RowTop) {
       Available -= RowTop;
     } else {
@@ -2172,24 +3072,40 @@ PaintGfxMenu (
         Sse42HvBootGfxFill (TextX - 4u, Y - 1u, TextW + 8u, RowLine + 1u, GFX_MENU_SELECT);
       }
 
-      (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, X, Y,
-                                    mGfxColumn[Row][0],
-                                    (Index == mSelected) ? GFX_MENU_MARK : GFX_MENU_TEXT);
+      //
+      // A bypassed entry keeps the blue selection band when it is selected, but
+      // its text is the alert white; unselected, the whole row is the warning
+      // red.  `!` in the index column is the shape-only cue (no colour needed).
+      //
+      if (mEntryBypassed[Index] && (Index != mSelected)) {
+        Sse42HvBootGfxFill (TextX - 4u, Y - 1u, TextW + 8u, RowLine + 1u, 0x3A0E0Eu);
+      }
+
+      (VOID)Sse42HvBootGfxDrawText (
+               SSE42HV_BOOT_FACE_BODY, BodyScale, X, Y,
+               mGfxColumn[Row][0],
+               (Index == mSelected)
+               ? (mEntryBypassed[Index] ? 0xFFB0B0u : GFX_MENU_MARK)
+               : (mEntryBypassed[Index] ? 0xFF6060u : GFX_MENU_TEXT)
+               );
 
       (VOID)BootMenuFitText (SSE42HV_BOOT_FACE_BODY, BodyScale,
                              mGfxColumn[Row][1], LabelMax, Cell, sizeof (Cell));
       (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, VolX, Y,
-                                    Cell, GFX_MENU_TEXT);
+                                    Cell,
+                                    mEntryBypassed[Index] ? 0xFFB0B0u : GFX_MENU_TEXT);
 
       (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale, SizeX, Y,
-                                    mGfxColumn[Row][2], GFX_MENU_TEXT);
+                                    mGfxColumn[Row][2],
+                                    mEntryBypassed[Index] ? 0xFFB0B0u : GFX_MENU_TEXT);
 
       if (TargetMax != 0) {
         (VOID)BootMenuFitText (SSE42HV_BOOT_FACE_BODY, BodyScale,
                                mGfxColumn[Row][3], TargetMax, Cell, sizeof (Cell));
         if (Cell[0] != '\0') {
           (VOID)Sse42HvBootGfxDrawText (SSE42HV_BOOT_FACE_BODY, BodyScale,
-                                        TargetX, Y, Cell, GFX_MENU_TEXT);
+                                        TargetX, Y, Cell,
+                                        mEntryBypassed[Index] ? 0xFFB0B0u : GFX_MENU_TEXT);
         }
       }
 
@@ -2255,7 +3171,31 @@ PaintGfxMenu (
     }
   }
 
+#ifdef SSE42HV_BOOTMENU_SCREENSHOT
+  LogLine ("SSE42HV-BOOTMENU: screenshot present begin");
+#endif
   Sse42HvBootGfxPresent ();
+#ifdef SSE42HV_BOOTMENU_SCREENSHOT
+  {
+    UINTN  ShotBytes;
+    UINTN  ShotPages;
+    UINTN  ShotBuffer;
+    UINTN  ShotHeight;
+    UINTN   ShotStride;
+    UINTN   ShotBpp;
+    UINTN   ShotBase;
+
+    Sse42HvBootGfxScreenshotInfo (&ShotBytes, &ShotPages, &ShotBuffer,
+                                  &ShotHeight, &ShotStride, &ShotBpp,
+                                  &ShotBase);
+    LogLine (
+      "SSE42HV-BOOTMENU: screenshot present end bytes=%d pages=%d buffer=0x%lx h=%d stride=%d bpp=%d base=0x%lx",
+      (UINT32)ShotBytes, (UINT32)ShotPages, (UINT64)ShotBuffer,
+      (UINT32)ShotHeight, (UINT32)ShotStride, (UINT32)ShotBpp,
+      (UINT64)ShotBase
+      );
+  }
+#endif
 
 #ifdef SSE42HV_BOOTMENU_SCREENSHOT_HOLD
   //
@@ -2352,7 +3292,22 @@ PaintMenu (
 
   PaintRow (0, "");
   PaintRow (ROW_TITLE, "  Sse42Hv Boot Manager - generic legacy-BIOS USB boot image");
-  PaintRow (2, "");
+
+  //
+  // The bypass banner's two rows: row 2 above the status block and row 6 below
+  // it, both as white-on-red bands so the fallback cannot be mistaken for the
+  // ordinary light-grey page.  Row 6 is also the message row; SetMessage()
+  // leaves it alone while this banner is up.
+  //
+  if (mBypassCount != 0) {
+    ScreenRowAttr (
+      2,
+      "  HYPERVISOR BYPASSED: \\EFI\\BOOT\\BOOTX64.EFI was replaced",
+      MENU_ALERT_ATTR
+      );
+  } else {
+    PaintRow (2, "");
+  }
 
   if (HypervisorActive ()) {
     PaintRow (ROW_HYPERVISOR, "  hypervisor : ACTIVE - KAT passed, VMXON done, S3 policy applied");
@@ -2368,7 +3323,16 @@ PaintMenu (
     ScreenRowFormat (ROW_S3, "  S3         : refused or absent (ACPI rev %d, no \\_S3 in the DSDT)", (UINT32)mAcpiRevision);
   }
 
-  PaintRow (6, "");
+  if (mBypassCount != 0) {
+    ScreenRowAttr (
+      ROW_MESSAGE,
+      "  (size/digest) boots without the hypervisor; [A] [I] repairs",
+      MENU_ALERT_ATTR
+      );
+  } else {
+    PaintRow (ROW_MESSAGE, "");
+  }
+
   ScreenRowFormat (ROW_TABLE_HEADER, "  %-2a %-21a %5a  %a", "#", "volume", "size", "boot target");
 
   if (mSelected < mFirstVisible) {
@@ -2380,6 +3344,8 @@ PaintMenu (
   }
 
   for (Row = 0; Row < MENU_TABLE_ROWS; Row++) {
+    CHAR8  RowText[MENU_COLS + 1];
+
     Index = mFirstVisible + Row;
 
     if (Index >= mEntryCount) {
@@ -2387,16 +3353,23 @@ PaintMenu (
       continue;
     }
 
-    ScreenRowFormat (
-      ROW_TABLE_FIRST + Row,
+    AsciiSPrint (
+      RowText,
+      sizeof (RowText),
       "  %a %-2d %-21s %4dM  %s (%s)",
-      (Index == mSelected) ? ">" : " ",
+      mEntryBypassed[Index] ? "!" : ((Index == mSelected) ? ">" : " "),
       (UINT32)(Index + 1),
       mEntries[Index].Volume,
       (UINT32)(mEntries[Index].VolumeBytes >> 20),
       mEntries[Index].Path,
       mEntries[Index].What
       );
+
+    if (mEntryBypassed[Index]) {
+      ScreenRowAttr (ROW_TABLE_FIRST + Row, RowText, MENU_WARN_ATTR);
+    } else {
+      PaintRow (ROW_TABLE_FIRST + Row, RowText);
+    }
   }
 
   //
@@ -2407,7 +3380,9 @@ PaintMenu (
   //
   ScreenRowRuns (ROW_KEYS, mTextKeysRuns, ARRAY_SIZE (mTextKeysRuns));
   PaintStatusRow ();
-  PaintRow (ROW_MESSAGE, "");
+  if (mBypassCount == 0) {
+    PaintRow (ROW_MESSAGE, "");
+  }
 
   //
   // Two centred footer lines, the same words as the graphics page.  VGA has no
@@ -2444,6 +3419,22 @@ PaintStatusRow (
       "No bootable EFI media found - put a bootable disk in and press R",
       MENU_TEXT_ATTR
       );
+  } else if ((mBypassCount != 0) && (AutoBootEntry () == MENU_MAX_ENTRIES)) {
+    PaintCenteredRow (
+      ROW_STATUS,
+      "Every entry is bypassed - press Enter to boot one anyway",
+      MENU_ALERT_ATTR
+      );
+  } else if (mConfigTimeout == 0) {
+    CHAR8  Buffer[MENU_COLS + 1];
+
+    AsciiSPrint (
+      Buffer, sizeof (Buffer),
+      "Select entry %d of %d and press Enter (timeout 0 = wait for a key)",
+      (UINT32)(mSelected + 1),
+      (UINT32)mEntryCount
+      );
+    PaintCenteredRow (ROW_STATUS, Buffer, MENU_TEXT_ATTR);
   } else if (mCountdown > 0) {
     CHAR8  Buffer[MENU_COLS + 1];
 
@@ -2537,6 +3528,947 @@ WaitForKey (
 
   gBS->CloseEvent (Timer);
   return FALSE;
+}
+
+//
+// ---------------------------------------------------------------------------
+// Persistent configuration on the boot medium (\SSE42HV\BOOTMENU.CFG).
+//
+// The two parameters are the ones the menu actually acts on: the timeout
+// before an entry auto-boots, and which entry auto-boots.  The file is plain
+// text with `key=value` lines and `#` comments, is parsed forgivingly (an
+// unknown key is ignored, an invalid value falls back to its default and is
+// logged), and is never a reason to refuse a boot: every load path ends with a
+// usable set of values.
+// ---------------------------------------------------------------------------
+//
+
+/**
+  Is every character of this (already trimmed) value an ASCII digit?
+**/
+STATIC
+BOOLEAN
+ConfigAllDigits (
+  IN CONST CHAR8  *Text
+  )
+{
+  UINTN  Index;
+
+  if (Text[0] == '\0') {
+    return FALSE;
+  }
+
+  for (Index = 0; Text[Index] != '\0'; Index++) {
+    if ((Text[Index] < '0') || (Text[Index] > '9')) {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+/**
+  Parse a decimal string with a bound, saturating rather than wrapping: a
+  100-digit value becomes Max, not some other number.
+**/
+STATIC
+UINTN
+ConfigParseNumber (
+  IN CONST CHAR8  *Text,
+  IN UINTN        Max
+  )
+{
+  UINTN  Value;
+  UINTN  Index;
+
+  Value = 0;
+  for (Index = 0; Text[Index] >= '0' && Text[Index] <= '9'; Index++) {
+    if (Value > (Max / 10u)) {
+      return Max;
+    }
+
+    Value = Value * 10u + (UINTN)(Text[Index] - '0');
+    if (Value > Max) {
+      return Max;
+    }
+  }
+
+  return Value;
+}
+
+/**
+  Case-insensitive compare of an ASCII key or value (and of the ASCII text the
+  configuration screen types).
+**/
+STATIC
+BOOLEAN
+ConfigTextEquals (
+  IN CONST CHAR8  *Left,
+  IN CONST CHAR8  *Right
+  )
+{
+  UINTN  Index;
+  CHAR8  A;
+  CHAR8  B;
+
+  for (Index = 0; ; Index++) {
+    A = Left[Index];
+    B = Right[Index];
+
+    if ((A >= 'a') && (A <= 'z')) {
+      A = (CHAR8)(A - 'a' + 'A');
+    }
+
+    if ((B >= 'a') && (B <= 'z')) {
+      B = (CHAR8)(B - 'a' + 'A');
+    }
+
+    if (A != B) {
+      return FALSE;
+    }
+
+    if (A == '\0') {
+      return TRUE;
+    }
+  }
+}
+
+/**
+  Trim leading and trailing spaces/tabs of one line in place, returning its
+  length.  Text is not copied: the caller parses in place.
+**/
+STATIC
+UINTN
+ConfigTrim (
+  IN OUT CHAR8  *Text,
+  OUT    CHAR8  **Start
+  )
+{
+  CHAR8  *First;
+  CHAR8  *Last;
+
+  First = Text;
+  while ((*First == ' ') || (*First == '\t')) {
+    First++;
+  }
+
+  Last = First;
+  while (*Last != '\0') {
+    Last++;
+  }
+
+  while ((Last > First) && ((Last[-1] == ' ') || (Last[-1] == '\t'))) {
+    Last--;
+  }
+
+  *Last = '\0';
+  *Start = First;
+  return (UINTN)(Last - First);
+}
+
+/**
+  Parse one configuration buffer.  Text is modified (lines are terminated in
+  place).  Values that cannot be used leave their default in place and are
+  logged.  Returns nothing: the caller always ends up with valid settings.
+**/
+STATIC
+VOID
+ConfigParseText (
+  IN OUT CHAR8   *Text,
+  IN     UINTN   Length,
+  OUT    UINTN   *Timeout,
+  OUT    CHAR16  *DefaultText,
+  OUT    BOOLEAN *SawTimeout,
+  OUT    BOOLEAN *SawDefault
+  )
+{
+  CHAR8  *Line;
+  CHAR8  *Next;
+  CHAR8  *Equals;
+  CHAR8  *Key;
+  CHAR8  *Value;
+  UINTN  Index;
+
+  *SawTimeout = FALSE;
+  *SawDefault = FALSE;
+
+  //
+  // A UTF-8 BOM is what a Windows editor may prepend; ignore it rather than
+  // turning the first key into an unknown one.
+  //
+  if ((Length >= 3) &&
+      ((UINT8)Text[0] == 0xEF) && ((UINT8)Text[1] == 0xBB) && ((UINT8)Text[2] == 0xBF))
+  {
+    Text   += 3;
+    Length -= 3;
+  }
+
+  Line = Text;
+  while (*Line != '\0') {
+    CHAR8  *LineStart;
+
+    Next = Line;
+    while ((*Next != '\0') && (*Next != '\r') && (*Next != '\n')) {
+      Next++;
+    }
+
+    if (*Next == '\r') {
+      *Next++ = '\0';
+      if (*Next == '\n') {
+        *Next = '\0';
+        Next++;
+      }
+    } else if (*Next == '\n') {
+      *Next++ = '\0';
+    }
+
+    if (ConfigTrim (Line, &LineStart) == 0) {
+      Line = Next;
+      continue;
+    }
+
+    if ((LineStart[0] == '#') || (LineStart[0] == ';')) {
+      Line = Next;
+      continue;
+    }
+
+    Equals = LineStart;
+    while ((*Equals != '\0') && (*Equals != '=')) {
+      Equals++;
+    }
+
+    if (*Equals != '=') {
+      LogLine ("SSE42HV-BOOTMENU: config: ignoring line without '=' (%a)", LineStart);
+      Line = Next;
+      continue;
+    }
+
+    *Equals = '\0';
+    Key     = LineStart;
+    Value   = Equals + 1;
+    (VOID)ConfigTrim (Key, &Key);
+    (VOID)ConfigTrim (Value, &Value);
+
+    if (ConfigTextEquals (Key, "Timeout")) {
+      if (!ConfigAllDigits (Value)) {
+        LogLine (
+          "SSE42HV-BOOTMENU: config: Timeout='%a' is not a whole number of seconds - using %d",
+          Value,
+          (UINT32)MENU_TIMEOUT_SECS
+          );
+      } else {
+        *Timeout    = ConfigParseNumber (Value, MENU_TIMEOUT_MAX);
+        *SawTimeout = TRUE;
+        LogLine ("SSE42HV-BOOTMENU: config: Timeout=%d s%a", (UINT32)*Timeout,
+                 (*Timeout == 0) ? " (wait for a key)" : "");
+      }
+    } else if (ConfigTextEquals (Key, "DefaultEntry")) {
+      if (Value[0] == '\0') {
+        LogLine ("SSE42HV-BOOTMENU: config: DefaultEntry is empty - using entry 1");
+      } else {
+        for (Index = 0; (Index + 1 < MENU_CONFIG_VALUE_MAX) && (Value[Index] != '\0'); Index++) {
+          DefaultText[Index] = (CHAR16)(UINT8)Value[Index];
+        }
+
+        DefaultText[Index] = L'\0';
+        *SawDefault        = TRUE;
+        LogLine ("SSE42HV-BOOTMENU: config: DefaultEntry='%s'", DefaultText);
+      }
+    } else {
+      LogLine ("SSE42HV-BOOTMENU: config: ignoring unknown key '%a'", Key);
+    }
+
+    Line = Next;
+  }
+}
+
+/**
+  Read one candidate file into Buffer.  Returns the byte count, or 0 when the
+  file is absent, empty or cannot be read.  A file longer than the buffer is
+  read up to the buffer's limit and the truncation is logged (a settings file
+  that large is not one this code wrote).
+**/
+STATIC
+UINTN
+ConfigReadFile (
+  IN  EFI_FILE_PROTOCOL  *Root,
+  IN  CONST CHAR16       *Path,
+  OUT CHAR8              *Buffer,
+  IN  UINTN              BufferSize
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *File;
+  UINTN              Read;
+  UINTN              Total;
+  UINTN              Extra;
+  CHAR8              Probe[16];
+
+  File = NULL;
+  Status = Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
+  if (EFI_ERROR (Status) || (File == NULL)) {
+    return 0;
+  }
+
+  if (EFI_ERROR (File->SetPosition (File, 0))) {
+    File->Close (File);
+    return 0;
+  }
+
+  Total = 0;
+  while (Total + 1 < BufferSize) {
+    Read = BufferSize - 1 - Total;
+    Status = File->Read (File, &Read, Buffer + Total);
+    if (EFI_ERROR (Status) || (Read == 0)) {
+      break;
+    }
+
+    Total += Read;
+  }
+
+  Buffer[Total] = '\0';
+
+  //
+  // Is there more?  A file bigger than the buffer is truncated for parsing but
+  // reported, so a hand-edited mistake is visible instead of silent.
+  //
+  Extra = 0;
+  Read  = sizeof (Probe);
+  if (!EFI_ERROR (File->Read (File, &Read, Probe))) {
+    Extra = Read;
+  }
+
+  File->Close (File);
+
+  if (Extra != 0) {
+    LogLine (
+      "SSE42HV-BOOTMENU: config: %s is larger than %d bytes - reading the first %d",
+      Path,
+      (UINT32)BufferSize,
+      (UINT32)Total
+      );
+  }
+
+  return Total;
+}
+
+/**
+  Load the configuration from the volume this boot manager was loaded from.
+  Tries the current generation, then the previous one, then defaults; always
+  leaves a usable Timeout and DefaultEntry.
+**/
+STATIC
+VOID
+ConfigLoad (
+  VOID
+  )
+{
+  EFI_HANDLE                       Volume;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
+  EFI_FILE_PROTOCOL                *Root;
+  CHAR8                            *Text;
+  UINTN                            Length;
+  UINTN                            Timeout;
+  BOOLEAN                          SawTimeout;
+  BOOLEAN                          SawDefault;
+
+  mConfigTimeout      = MENU_TIMEOUT_SECS;
+  mConfigDefaultIndex = 0;
+  mConfigLoaded       = FALSE;
+  mConfigFromOld      = FALSE;
+  mConfigWritable     = TRUE;
+  mConfigNote[0]      = '\0';
+  UnicodeSPrint (mConfigDefaultText, sizeof (mConfigDefaultText), L"1");
+
+  Volume    = (mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL;
+  SimpleFs  = NULL;
+  Root      = NULL;
+  Text      = NULL;
+
+  if (Volume == NULL) {
+    LogLine ("SSE42HV-BOOTMENU: config: no boot volume - defaults in use");
+    return;
+  }
+
+  {
+    UINT64  VolumeBytes;
+
+    VolumeInfo (Volume, 0, mSelfVolumeLabel, &VolumeBytes);
+  }
+
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    LogLine ("SSE42HV-BOOTMENU: config: the boot volume has no file system - defaults in use");
+    return;
+  }
+
+  Text = AllocatePool (MENU_CONFIG_MAX);
+  if (Text == NULL) {
+    Root->Close (Root);
+    LogLine ("SSE42HV-BOOTMENU: config: no pool for the settings buffer - defaults in use");
+    return;
+  }
+
+  Timeout = MENU_TIMEOUT_SECS;
+  UnicodeSPrint (mConfigDefaultText, sizeof (mConfigDefaultText), L"1");
+
+  Length = ConfigReadFile (Root, MENU_CONFIG_PATH, Text, MENU_CONFIG_MAX);
+  if (Length == 0) {
+    Length = ConfigReadFile (Root, MENU_CONFIG_OLD, Text, MENU_CONFIG_MAX);
+    if (Length != 0) {
+      mConfigFromOld = TRUE;
+    }
+  }
+
+  if (Length == 0) {
+    LogLine (
+      "SSE42HV-BOOTMENU: config: %s absent - using defaults (timeout=%d default=1)",
+      MENU_CONFIG_PATH,
+      (UINT32)MENU_TIMEOUT_SECS
+      );
+  } else {
+    ConfigParseText (Text, Length, &Timeout, mConfigDefaultText, &SawTimeout, &SawDefault);
+    mConfigTimeout = Timeout;
+    mConfigLoaded  = TRUE;
+    if (!SawTimeout) {
+      LogLine (
+        "SSE42HV-BOOTMENU: config: no Timeout key - using %d s",
+        (UINT32)MENU_TIMEOUT_SECS
+        );
+    }
+
+    if (!SawDefault) {
+      UnicodeSPrint (mConfigDefaultText, sizeof (mConfigDefaultText), L"1");
+      LogLine ("SSE42HV-BOOTMENU: config: no DefaultEntry key - using entry 1");
+    }
+
+    AsciiSPrint (
+      mConfigNote,
+      sizeof (mConfigNote),
+      "timeout=%d default=%s",
+      (UINT32)mConfigTimeout,
+      mConfigDefaultText
+      );
+    LogLine (
+      "SSE42HV-BOOTMENU: config: loaded %a%a from %s (%d bytes)",
+      mConfigNote,
+      mConfigFromOld ? " (previous generation: the current file was unreadable)" : "",
+      mConfigFromOld ? MENU_CONFIG_OLD : MENU_CONFIG_PATH,
+      (UINT32)Length
+      );
+  }
+
+  FreePool (Text);
+  Root->Close (Root);
+}
+
+/**
+  Turn mConfigDefaultText into a 1-based entry index.  Called after the entry
+  list exists (and after every rescan).  Accepts a number, a volume label or a
+  boot target path; an unmatched value keeps entry 1 and is logged.
+**/
+STATIC
+VOID
+ConfigResolveDefault (
+  VOID
+  )
+{
+  CHAR8  Ascii[MENU_CONFIG_VALUE_MAX];
+  UINTN  Index;
+  UINTN  Number;
+  BOOLEAN Digits;
+
+  mConfigDefaultIndex = 0;
+
+  if (mEntryCount == 0) {
+    LogLine ("SSE42HV-BOOTMENU: config: no entries to apply DefaultEntry='%s' to", mConfigDefaultText);
+    return;
+  }
+
+  for (Index = 0; (Index + 1 < MENU_CONFIG_VALUE_MAX) && (mConfigDefaultText[Index] != L'\0'); Index++) {
+    Ascii[Index] = (CHAR8)mConfigDefaultText[Index];
+  }
+
+  Ascii[Index] = '\0';
+  Digits       = ConfigAllDigits (Ascii);
+
+  if (Digits) {
+    Number = ConfigParseNumber (Ascii, mEntryCount);
+    if ((Number >= 1) && (Number <= mEntryCount)) {
+      mConfigDefaultIndex = Number;
+      LogLine (
+        "SSE42HV-BOOTMENU: config: DefaultEntry=%d -> entry %d (%s)",
+        (UINT32)Number,
+        (UINT32)Number,
+        mEntries[Number - 1].Volume
+        );
+      return;
+    }
+
+    LogLine (
+      "SSE42HV-BOOTMENU: config: DefaultEntry=%d is outside 1..%d - using entry 1",
+      (UINT32)Number,
+      (UINT32)mEntryCount
+      );
+    mConfigDefaultIndex = 1;
+    return;
+  }
+
+  for (Index = 0; Index < mEntryCount; Index++) {
+    if (PathEquals (mEntries[Index].Volume, mConfigDefaultText) ||
+        PathEquals (mEntries[Index].Path, mConfigDefaultText))
+    {
+      mConfigDefaultIndex = Index + 1;
+      LogLine (
+        "SSE42HV-BOOTMENU: config: DefaultEntry='%s' -> entry %d (%s)",
+        mConfigDefaultText,
+        (UINT32)(Index + 1),
+        mEntries[Index].Path
+        );
+      return;
+    }
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: config: DefaultEntry='%s' matches no entry - using entry 1",
+    mConfigDefaultText
+    );
+  mConfigDefaultIndex = 1;
+}
+
+/**
+  Make sure \SSE42HV exists.  Idempotent; the install feature creates the same
+  directory for its backups.
+**/
+STATIC
+EFI_STATUS
+ConfigEnsureDir (
+  IN EFI_FILE_PROTOCOL  *Root
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *Directory;
+
+  Directory = NULL;
+  Status    = Root->Open (Root, &Directory, MENU_CONFIG_DIR, EFI_FILE_MODE_READ, 0);
+  if (!EFI_ERROR (Status) && (Directory != NULL)) {
+    Directory->Close (Directory);
+    return EFI_SUCCESS;
+  }
+
+  Directory = NULL;
+  Status    = Root->Open (
+                       Root,
+                       &Directory,
+                       MENU_CONFIG_DIR,
+                       EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
+                       EFI_FILE_DIRECTORY
+                       );
+  if (EFI_ERROR (Status)) {
+    LogLine ("SSE42HV-BOOTMENU: config: cannot create %s (%r)", MENU_CONFIG_DIR, Status);
+    return Status;
+  }
+
+  if (Directory != NULL) {
+    Directory->Close (Directory);
+  }
+
+  return EFI_SUCCESS;
+}
+
+/**
+  Delete a file if it is there; EFI_NOT_FOUND is success for this caller.
+**/
+STATIC
+EFI_STATUS
+ConfigDeleteFile (
+  IN EFI_FILE_PROTOCOL  *Root,
+  IN CONST CHAR16       *Path
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *File;
+
+  File   = NULL;
+  Status = Root->Open (Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+  if (EFI_ERROR (Status) || (File == NULL)) {
+    return (Status == EFI_NOT_FOUND) ? EFI_SUCCESS : Status;
+  }
+
+  Status = File->Delete (File);
+  return Status;
+}
+
+/**
+  Rename OldPath to NewPath.  FAT has no atomic replace: this is a
+  directory-entry update, which is why the caller keeps a second generation.
+**/
+STATIC
+EFI_STATUS
+ConfigRenameFile (
+  IN EFI_FILE_PROTOCOL  *Root,
+  IN CONST CHAR16       *OldPath,
+  IN CONST CHAR16       *NewPath
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *File;
+  EFI_FILE_INFO      *Info;
+  UINT8              Buffer[sizeof (EFI_FILE_INFO) + 160];
+  UINTN              Size;
+  UINTN              Length;
+
+  File   = NULL;
+  Status = Root->Open (Root, &File, (CHAR16 *)OldPath, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+  if (EFI_ERROR (Status) || (File == NULL)) {
+    return (Status == EFI_NOT_FOUND) ? EFI_NOT_FOUND : Status;
+  }
+
+  //
+  // Start from the file's CURRENT EFI_FILE_INFO and change only the name.
+  // EnhancedFatDxe applies FileSize/attributes/times from this buffer, so a
+  // hand-built structure with zeros renames the file AND truncates it to zero -
+  // measured on the DUET firmware as a 0-byte BOOTMENU.CFG after a "successful"
+  // rename.  GetInfo() gives the size, times and attributes to preserve.
+  //
+  Size   = sizeof (Buffer);
+  Status = File->GetInfo (File, &gEfiFileInfoGuid, &Size, Buffer);
+  if (EFI_ERROR (Status)) {
+    File->Close (File);
+    return Status;
+  }
+
+  Length = StrLen ((CHAR16 *)NewPath);
+  if ((SIZE_OF_EFI_FILE_INFO + (Length + 1) * sizeof (CHAR16)) > sizeof (Buffer)) {
+    File->Close (File);
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Info         = (EFI_FILE_INFO *)Buffer;
+  Info->Size   = SIZE_OF_EFI_FILE_INFO + (Length + 1) * sizeof (CHAR16);
+  CopyMem (Info->FileName, NewPath, (Length + 1) * sizeof (CHAR16));
+
+  Status = File->SetInfo (File, &gEfiFileInfoGuid, Info->Size, Buffer);
+  File->Close (File);
+  return Status;
+}
+
+/**
+  Write Text to Path, flush it, and read it back; no rename happens here, so a
+  failure leaves whatever was there untouched.
+**/
+STATIC
+EFI_STATUS
+ConfigWriteVerified (
+  IN EFI_FILE_PROTOCOL  *Root,
+  IN CONST CHAR16       *Path,
+  IN CONST CHAR8        *Text,
+  IN UINTN              Length
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *File;
+  UINTN              Written;
+  UINT8              ReadBack[MENU_CONFIG_VALUE_MAX * 8];
+
+  //
+  // Start from an empty file: a shorter save over an older, longer one would
+  // otherwise leave the old tail in place.  A failed delete of a file that is
+  // not there is not an error.
+  //
+  (VOID)ConfigDeleteFile (Root, Path);
+
+  File   = NULL;
+  Status = Root->Open (
+                   Root,
+                   &File,
+                   (CHAR16 *)Path,
+                   EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
+                   0
+                   );
+  if (EFI_ERROR (Status) || (File == NULL)) {
+    LogLine ("SSE42HV-BOOTMENU: config: open %s for write failed (%r)", Path, Status);
+    return EFI_DEVICE_ERROR;
+  }
+
+  Status = File->SetPosition (File, 0);
+  if (!EFI_ERROR (Status)) {
+    Written = Length;
+    Status  = File->Write (File, &Written, (VOID *)(UINTN)Text);
+    if (!EFI_ERROR (Status) && (Written != Length)) {
+      LogLine ("SSE42HV-BOOTMENU: config: short write %d of %d", (UINT32)Written, (UINT32)Length);
+      Status = EFI_DEVICE_ERROR;
+    }
+
+    if (EFI_ERROR (Status)) {
+      LogLine ("SSE42HV-BOOTMENU: config: write %s failed (%r)", Path, Status);
+    }
+  }
+
+  if (!EFI_ERROR (Status)) {
+    Status = File->Flush (File);
+    if (EFI_ERROR (Status)) {
+      LogLine ("SSE42HV-BOOTMENU: config: flush %s failed (%r)", Path, Status);
+    }
+  }
+
+  if (!EFI_ERROR (Status)) {
+    if (Length > sizeof (ReadBack)) {
+      Status = EFI_DEVICE_ERROR;
+    } else {
+      Status = File->SetPosition (File, 0);
+      if (!EFI_ERROR (Status)) {
+        Written = Length;
+        Status  = File->Read (File, &Written, ReadBack);
+        if (!EFI_ERROR (Status) && ((Written != Length) || (CompareMem (ReadBack, Text, Length) != 0))) {
+          LogLine (
+            "SSE42HV-BOOTMENU: config: read-back of %s differs (%d of %d bytes)",
+            Path, (UINT32)Written, (UINT32)Length
+            );
+          Status = EFI_DEVICE_ERROR;
+        } else if (EFI_ERROR (Status)) {
+          LogLine ("SSE42HV-BOOTMENU: config: read-back of %s failed (%r)", Path, Status);
+        }
+      }
+    }
+  }
+
+  File->Close (File);
+  return Status;
+}
+
+/**
+  Write a raw text buffer to the configuration path, through the same verified
+  temp-file + rename path a save uses.  Only the test-only autotest calls this,
+  to plant a deliberately broken file and then prove the reader ignores it.
+**/
+STATIC
+EFI_STATUS
+ConfigStoreRaw (
+  IN CONST CHAR8  *Text,
+  IN UINTN        Length
+  )
+{
+  EFI_HANDLE                       Volume;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_STATUS                       Status;
+
+  Volume   = (mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL;
+  SimpleFs = NULL;
+  Root     = NULL;
+
+  if (Volume == NULL) {
+    return EFI_NOT_FOUND;
+  }
+
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    return EFI_NOT_FOUND;
+  }
+
+  Status = ConfigEnsureDir (Root);
+  if (!EFI_ERROR (Status)) {
+    Status = ConfigWriteVerified (Root, MENU_CONFIG_PATH, Text, Length);
+  }
+
+  Root->Close (Root);
+  return Status;
+}
+
+/**
+  Serialize the settings into the on-disk form.  One place, so the file the
+  screen writes and the file the documentation shows cannot drift.
+**/STATIC
+UINTN
+ConfigSerialize (
+  OUT CHAR8  *Text,
+  IN  UINTN  Size
+  )
+{
+  UINTN  Length;
+  UINTN  Used;
+
+  Used = 0;
+  Length = AsciiSPrint (
+             Text + Used,
+             Size - Used,
+             "# Sse42Hv boot manager settings - stored on this boot medium.\r\n"
+             "# Written by the boot manager (C on the menu); safe to edit by hand.\r\n"
+             "# Timeout: seconds before the default entry boots; 0 = wait for a key.\r\n"
+             "# DefaultEntry: 1-based menu entry, a volume label, or a boot target path.\r\n"
+             );
+  if ((Length == 0) || (Length >= Size - Used)) {
+    return 0;
+  }
+
+  Used += Length;
+
+  Length = AsciiSPrint (Text + Used, Size - Used, "Timeout=%d\r\n", (UINT32)mConfigTimeout);
+  if ((Length == 0) || (Length >= Size - Used)) {
+    return 0;
+  }
+
+  Used += Length;
+
+  Length = AsciiSPrint (Text + Used, Size - Used, "DefaultEntry=%s\r\n", mConfigDefaultText);
+  if ((Length == 0) || (Length >= Size - Used)) {
+    return 0;
+  }
+
+  Used += Length;
+  return Used;
+}
+
+/**
+  Save the settings.  Write + flush + read-back BOOTMENU.TMP, move the current
+  generation to BOOTMENU.OLD, move TMP into place, drop OLD.  On a read-only
+  medium nothing is lost: the caller keeps the values in memory for the
+  session and the screen says they will not persist.
+**/
+STATIC
+BOOLEAN
+ConfigSave (
+  OUT EFI_STATUS  *StatusOut
+  )
+{
+  EFI_HANDLE                       Volume;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *SimpleFs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_STATUS                       Status;
+  CHAR8                            Text[512];
+  UINTN                            Length;
+  UINT8                            ReadBack[512];
+  UINTN                            Read;
+
+  *StatusOut = EFI_SUCCESS;
+  Volume     = (mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL;
+  SimpleFs   = NULL;
+  Root       = NULL;
+
+  if (Volume == NULL) {
+    *StatusOut = EFI_NOT_FOUND;
+    return FALSE;
+  }
+
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&SimpleFs)) ||
+      (SimpleFs == NULL) ||
+      EFI_ERROR (SimpleFs->OpenVolume (SimpleFs, &Root)) ||
+      (Root == NULL))
+  {
+    *StatusOut = EFI_NOT_FOUND;
+    return FALSE;
+  }
+
+  Length = ConfigSerialize (Text, sizeof (Text));
+  if (Length == 0) {
+    Root->Close (Root);
+    *StatusOut = EFI_BAD_BUFFER_SIZE;
+    return FALSE;
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: config: saving %d bytes to %s", (UINT32)Length, MENU_CONFIG_PATH);
+
+  Status = ConfigEnsureDir (Root);
+  if (EFI_ERROR (Status)) {
+    LogLine ("SSE42HV-BOOTMENU: config: cannot create %s (%r) - settings are session-only",
+             MENU_CONFIG_DIR, Status);
+    Root->Close (Root);
+    *StatusOut = Status;
+    return FALSE;
+  }
+
+  Status = ConfigWriteVerified (Root, MENU_CONFIG_TMP, Text, Length);
+  LogLine ("SSE42HV-BOOTMENU: config: tmp write status=%r", Status);
+  if (EFI_ERROR (Status)) {
+    LogLine ("SSE42HV-BOOTMENU: config: writing %s failed (%r) - settings are session-only",
+             MENU_CONFIG_TMP, Status);
+    (VOID)ConfigDeleteFile (Root, MENU_CONFIG_TMP);
+    Root->Close (Root);
+    *StatusOut = Status;
+    return FALSE;
+  }
+
+  //
+  // Keep the previous generation under BOOTMENU.OLD while the current name is
+  // replaced.  rename() is a metadata operation; when this firmware cannot
+  // rename, fall back to delete + rename, which leaves a short window where
+  // only TMP exists - still a complete file, and still read back below.
+  //
+  (VOID)ConfigDeleteFile (Root, MENU_CONFIG_OLD);
+  Status = ConfigRenameFile (Root, MENU_CONFIG_PATH, MENU_CONFIG_OLD);
+  LogLine ("SSE42HV-BOOTMENU: config: move current generation status=%r", Status);
+  if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) {
+    LogLine ("SSE42HV-BOOTMENU: config: cannot keep the previous generation (%r)", Status);
+    Status = ConfigDeleteFile (Root, MENU_CONFIG_PATH);
+  }
+
+  Status = ConfigRenameFile (Root, MENU_CONFIG_TMP, MENU_CONFIG_PATH);
+  LogLine ("SSE42HV-BOOTMENU: config: move temp into place status=%r", Status);
+  if (EFI_ERROR (Status)) {
+    //
+    // No rename at all: write the current name directly.  The temp file was
+    // written and verified first, so this is the fallback path, and the
+    // read-back below still proves the bytes that are now on the medium.
+    //
+    LogLine ("SSE42HV-BOOTMENU: config: rename into place failed (%r) - writing %s directly",
+             Status, MENU_CONFIG_PATH);
+    Status = ConfigWriteVerified (Root, MENU_CONFIG_PATH, Text, Length);
+    LogLine ("SSE42HV-BOOTMENU: config: direct write status=%r", Status);
+  }
+
+  if (!EFI_ERROR (Status)) {
+    //
+    // The last proof: read the file under its final name and compare.  This is
+    // what makes "saved" mean the medium holds these bytes.
+    //
+    Read   = sizeof (ReadBack);
+    Status = ConfigReadFile (Root, MENU_CONFIG_PATH, (CHAR8 *)ReadBack, sizeof (ReadBack)) == 0
+             ? EFI_DEVICE_ERROR
+             : EFI_SUCCESS;
+    if (EFI_ERROR (Status)) {
+      LogLine ("SSE42HV-BOOTMENU: config: the saved file could not be read back");
+    } else {
+      Read = AsciiStrLen ((CHAR8 *)ReadBack);
+      if ((Read != Length) || (CompareMem (ReadBack, Text, Length) != 0)) {
+        LogLine (
+          "SSE42HV-BOOTMENU: config: read-back mismatch (%d bytes on disk, %d written)",
+          (UINT32)Read, (UINT32)Length
+          );
+        Status = EFI_DEVICE_ERROR;
+      }
+    }
+  }
+
+  if (!EFI_ERROR (Status)) {
+    (VOID)ConfigDeleteFile (Root, MENU_CONFIG_OLD);
+    (VOID)ConfigDeleteFile (Root, MENU_CONFIG_TMP);
+    mConfigWritable = TRUE;
+    mConfigLoaded   = TRUE;
+    LogLine (
+      "SSE42HV-BOOTMENU: config: saved %s (%d bytes: timeout=%d default=%s)",
+      MENU_CONFIG_PATH,
+      (UINT32)Length,
+      (UINT32)mConfigTimeout,
+      mConfigDefaultText
+      );
+  } else {
+    mConfigWritable = FALSE;
+    LogLine (
+      "SSE42HV-BOOTMENU: config: save FAILED (%r) - settings apply to this session only",
+      Status
+      );
+  }
+
+  Root->Close (Root);
+  *StatusOut = Status;
+  return (BOOLEAN)!EFI_ERROR (Status);
 }
 
 /**
@@ -2690,6 +4622,13 @@ ShowSupport (
 #define INSTALL_STYLE_WARN      3
 #define INSTALL_STYLE_KEY       4
 #define INSTALL_STYLE_SELECT    5
+//
+// The loudest row the screen model has: white on red in the 80x25 fallback, a
+// full-width red band with white text in graphics mode.  It is reserved for
+// HYPERVISOR BYPASSED - a state that must not read like "healthy" (normal) or
+// like "missing" (warn, light red on black).
+//
+#define INSTALL_STYLE_ALERT     6
 
 #define INSTALL_ROW_TABLE       4
 #define INSTALL_ROW_TABLE_ROWS  8
@@ -2851,6 +4790,11 @@ InstallPaintText (
         Foreground = EFI_LIGHTRED;
         Background = EFI_BLACK;
         break;
+      case INSTALL_STYLE_ALERT:
+        Attr = 0x4F;                    // white on red: the bypass band
+        Foreground = EFI_WHITE;
+        Background = EFI_RED;
+        break;
       case INSTALL_STYLE_KEY:
         Attr = 0x1F;                    // white on blue
         Foreground = EFI_WHITE;
@@ -2946,6 +4890,15 @@ InstallPaintGfx (
       case INSTALL_STYLE_WARN:
         Rgb = 0xFF6060;
         break;
+      case INSTALL_STYLE_ALERT:
+        //
+        // The bypass band: the same red as the destructive header, with white
+        // text, drawn across the whole line so it cannot be read as an
+        // ordinary detail row.
+        //
+        Sse42HvBootGfxFill (0, (Y > 0) ? (Y - 1) : 0, Width, Line, 0x8B1A1A);
+        Rgb = 0xFFFFFF;
+        break;
       case INSTALL_STYLE_DIM:
         Rgb = 0x8A93A6;
         break;
@@ -3031,7 +4984,7 @@ InstallBuildScreen (
       Disk->FilesPresent
       ? (Disk->FilesDiffer ? "differ" : (Disk->ContentsCompared ? "match" : "yes"))
       : "no",
-      InstallVerdictName (Disk->Verdict)
+      InstallVerdictShortName (Disk->Verdict)
       );
   }
 
@@ -3105,10 +5058,24 @@ InstallBuildScreen (
                     : "no (no ESP)"));
 
     InstallVerdictSummary (Disk, Summary, sizeof (Summary));
-    InstallLine (INSTALL_ROW_FIRST_DETAIL + 6, INSTALL_STYLE_NORMAL,
-                 "  Verdict  : %a", Summary);
+    InstallLine (
+      INSTALL_ROW_FIRST_DETAIL + 6,
+      (Disk->Verdict == InstallVerdictHypervisorBypassed) ? INSTALL_STYLE_ALERT : INSTALL_STYLE_NORMAL,
+      "  Verdict  : %a",
+      (Disk->Verdict == InstallVerdictHypervisorBypassed)
+      ? "HYPERVISOR BYPASSED"
+      : Summary
+      );
 
-    if (Disk->Reason[0] != '\0') {
+    if (Disk->Verdict == InstallVerdictHypervisorBypassed) {
+      //
+      // The verdict name alone is not the sentence the user asked for, and the
+      // fixed row width would truncate it.  Wrap the full verdict - the file,
+      // the mismatch, the consequence, the repair - over the two detail rows
+      // below it, in the alert style.
+      //
+      InstallWrap (Summary, INSTALL_ROW_FIRST_DETAIL + 7, 2, INSTALL_STYLE_ALERT);
+    } else if (Disk->Reason[0] != '\0') {
       InstallWrap (Disk->Reason, INSTALL_ROW_FIRST_DETAIL + 7, 2, INSTALL_STYLE_WARN);
     } else {
       InstallLine (INSTALL_ROW_FIRST_DETAIL + 7, INSTALL_STYLE_DIM, "");
@@ -3324,9 +5291,17 @@ InstallBuildResult (
   InstallLine (4, INSTALL_STYLE_NORMAL,
                "  Result: %a", Result->Detail);
   InstallVerdictSummary (Disk, Summary, sizeof (Summary));
-  InstallLine (6, INSTALL_STYLE_NORMAL,
-               "  Verdict now: %a", Summary);
-  if (Disk->Reason[0] != '\0') {
+  InstallLine (
+    6,
+    (Disk->Verdict == InstallVerdictHypervisorBypassed) ? INSTALL_STYLE_ALERT : INSTALL_STYLE_NORMAL,
+    "  Verdict now: %a",
+    (Disk->Verdict == InstallVerdictHypervisorBypassed)
+    ? "HYPERVISOR BYPASSED"
+    : Summary
+    );
+  if (Disk->Verdict == InstallVerdictHypervisorBypassed) {
+    InstallWrap (Summary, 7, 2, INSTALL_STYLE_ALERT);
+  } else if (Disk->Reason[0] != '\0') {
     InstallWrap (Disk->Reason, 7, 2, INSTALL_STYLE_DIM);
   }
 
@@ -3528,6 +5503,14 @@ ShowInstall (
 
     if ((Key.UnicodeChar == L'r') || (Key.UnicodeChar == L'R')) {
       LogLine ("SSE42HV-INSTALL: rescan");
+      //
+      // The same deep rescan the menu's R does, because this screen's scan also
+      // reads file systems through EnhancedFatDxe: a backing-file swap made
+      // while this screen is up would otherwise be analysed against the cached
+      // root directory.  Every file the scan opens is closed before it returns,
+      // so the volumes are idle here.
+      //
+      RescanDevicesAndVolumes ();
       InstallScan (mInstallDisks, INSTALL_MAX_DISKS, &mInstallCount);
       if (mInstallSelected >= mInstallCount) {
         mInstallSelected = 0;
@@ -3647,6 +5630,358 @@ ShowInstall (
   }
 }
 
+//
+// ---------------------------------------------------------------------------
+// Settings screen (C on the menu).  It reuses the install screen's row model
+// and painters, because that is the one screen model this application has for
+// "a page of rows with a style per row" in both graphics and 80x25 modes.
+// ---------------------------------------------------------------------------
+//
+
+#define SETTINGS_ROW_TIMEOUT  4
+#define SETTINGS_ROW_DEFAULT  5
+#define SETTINGS_ROW_STATUS   9
+#define SETTINGS_ROW_KEYS     22
+
+STATIC UINTN   mSettingsSelected;
+STATIC BOOLEAN mSettingsTyping;
+STATIC CHAR8   mSettingsStatus[128];
+STATIC UINT8   mSettingsStatusStyle;
+
+/**
+  Keep the text and the resolved number of DefaultEntry in step.  The text is
+  what the file stores, so editing the value turns a hand-written label into
+  the number it resolves to - visible and predictable.
+**/
+STATIC
+VOID
+SettingsSyncDefaultText (
+  VOID
+  )
+{
+  if (mConfigDefaultIndex == 0) {
+    mConfigDefaultIndex = 1;
+  }
+
+  UnicodeSPrint (mConfigDefaultText, sizeof (mConfigDefaultText), L"%d",
+                 (UINT32)mConfigDefaultIndex);
+}
+
+/**
+  The row model of the settings page.
+**/
+STATIC
+VOID
+SettingsBuildScreen (
+  VOID
+  )
+{
+  CHAR8  DefaultLine[64];
+  UINTN  DefaultNumber;
+
+  InstallScreenReset ();
+
+  InstallLine (0, INSTALL_STYLE_HEADER,
+               "Sse42Hv SETTINGS - stored on the boot medium, not in NVRAM");
+  InstallLine (1, INSTALL_STYLE_DIM,
+               "  File: %a on volume %s", "\\SSE42HV\\BOOTMENU.CFG", mSelfVolumeLabel);
+  InstallLine (2, INSTALL_STYLE_DIM,
+               "  It survives reboots, and a stick and an installed disk each have their own copy.");
+  InstallLine (3, INSTALL_STYLE_NORMAL,
+               "  #  setting                 value");
+
+  InstallLine (
+    SETTINGS_ROW_TIMEOUT,
+    (mSettingsSelected == 0) ? INSTALL_STYLE_SELECT : INSTALL_STYLE_NORMAL,
+    "  %a  Timeout (seconds)       %-4d %a",
+    (mSettingsSelected == 0) ? ">" : " ",
+    (UINT32)mConfigTimeout,
+    (mConfigTimeout == 0) ? "wait for a key" : "before the default entry boots"
+    );
+
+  if (mConfigDefaultIndex == 0) {
+    ConfigResolveDefault ();
+  }
+
+  DefaultNumber = mConfigDefaultIndex;
+  if (DefaultNumber == 0) {
+    DefaultNumber = 1;
+  }
+
+  if ((DefaultNumber <= mEntryCount) && (mEntryCount != 0)) {
+    AsciiSPrint (DefaultLine, sizeof (DefaultLine), "entry %d: %s",
+                 (UINT32)DefaultNumber, mEntries[DefaultNumber - 1].Volume);
+  } else {
+    AsciiSPrint (DefaultLine, sizeof (DefaultLine), "%s", "no entries");
+  }
+
+  InstallLine (
+    SETTINGS_ROW_DEFAULT,
+    (mSettingsSelected == 1) ? INSTALL_STYLE_SELECT : INSTALL_STYLE_NORMAL,
+    "  %a  Default entry (%s)  %-4d %a",
+    (mSettingsSelected == 1) ? ">" : " ",
+    mConfigDefaultText,
+    (UINT32)DefaultNumber,
+    DefaultLine
+    );
+
+  InstallLine (7, INSTALL_STYLE_DIM, "");
+
+  InstallLine (SETTINGS_ROW_STATUS, mSettingsStatusStyle, "  %a", mSettingsStatus);
+
+  InstallLine (11, INSTALL_STYLE_DIM,
+               "  The menu's timeout boots the default entry.  A value that matches no entry falls");
+  InstallLine (12, INSTALL_STYLE_DIM,
+               "  back to entry 1 and is logged; a bad file falls back to the defaults.");
+
+  InstallLine (SETTINGS_ROW_KEYS, INSTALL_STYLE_KEY,
+               "  [Up/Down/Tab] setting  [+/-] change  [0-9] type  [Enter]/[Esc] save and return");
+  InstallLine (23, INSTALL_STYLE_DIM,
+               "  A read-only medium keeps these values for this session; the screen says so.");
+  InstallCentered (24, SSE42HV_COPYRIGHT_LINE, INSTALL_STYLE_DIM);
+
+  LogInstallScreen ();
+}
+
+/**
+  Apply the edited values: the timeout drives the menu countdown from the next
+  paint, and the default entry is resolved against the current entry list.
+**/
+STATIC
+VOID
+SettingsApply (
+  VOID
+  )
+{
+  if (mConfigDefaultIndex == 0) {
+    ConfigResolveDefault ();
+  }
+
+  if (mConfigDefaultIndex != 0) {
+    mSelected = mConfigDefaultIndex - 1;
+    if (mSelected >= mEntryCount) {
+      mSelected = 0;
+    }
+  }
+}
+
+/**
+  The settings screen.  C on the menu opens it; Enter or Esc saves and returns.
+  Every key the menu already uses keeps working there: this screen only takes
+  the ones the menu does not (digits, Tab, +/- and Left/Right while it is up).
+**/
+STATIC
+VOID
+ShowSettings (
+  VOID
+  )
+{
+  EFI_INPUT_KEY  Key;
+  BOOLEAN        Got;
+  BOOLEAN        Leave;
+  BOOLEAN        Saved;
+  EFI_STATUS     Status;
+  UINTN          Digit;
+  UINTN          Max;
+  BOOLEAN        WasGraphical;
+  CHAR8          Note[128];
+
+  WasGraphical = Sse42HvBootGfxActive ();
+  if (WasGraphical) {
+    Sse42HvBootGfxEnd ();
+    ClearScreenBoth ();
+  }
+
+  mSettingsSelected    = 0;
+  mSettingsTyping      = FALSE;
+  mSettingsStatus[0]   = '\0';
+  mSettingsStatusStyle = INSTALL_STYLE_DIM;
+
+  if (mConfigDefaultIndex == 0) {
+    ConfigResolveDefault ();
+  }
+
+  if ((mEntryCount != 0) && (mConfigDefaultIndex > mEntryCount)) {
+    mConfigDefaultIndex = 1;
+    SettingsSyncDefaultText ();
+  }
+
+  LogLine (
+    "SSE42HV-BOOTMENU: settings begin timeout=%d default=%s volume=%s",
+    (UINT32)mConfigTimeout,
+    mConfigDefaultText,
+    mSelfVolumeLabel
+    );
+  SettingsBuildScreen ();
+  InstallPaint ();
+
+  Leave = FALSE;
+  while (!Leave) {
+    do {
+      Got = WaitForKey (250, &Key);
+    } while (!Got);
+
+    if ((Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar == CHAR_CARRIAGE_RETURN)) {
+      Leave = TRUE;
+      continue;
+    }
+
+    if ((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_DOWN) ||
+        (Key.ScanCode == SCAN_PAGE_UP) || (Key.ScanCode == SCAN_PAGE_DOWN) ||
+        (Key.UnicodeChar == CHAR_TAB))
+    {
+      mSettingsSelected = (mSettingsSelected == 0) ? 1 : 0;
+      mSettingsTyping   = FALSE;
+      SettingsBuildScreen ();
+      InstallPaint ();
+      continue;
+    }
+
+    //
+    // Digits: the first one after entering a field starts a fresh value, so
+    // typing 4 on a field that showed 10 means 4, not 104.  A first digit on
+    // the default entry starts from 0 and is clamped to the entry count.
+    //
+    if ((Key.UnicodeChar >= L'0') && (Key.UnicodeChar <= L'9')) {
+      Digit = (UINTN)(Key.UnicodeChar - L'0');
+
+      if (mSettingsSelected == 0) {
+        if (!mSettingsTyping) {
+          mConfigTimeout  = 0;
+          mSettingsTyping = TRUE;
+        }
+
+        if (mConfigTimeout <= MENU_TIMEOUT_MAX / 10) {
+          mConfigTimeout = mConfigTimeout * 10 + Digit;
+          if (mConfigTimeout > MENU_TIMEOUT_MAX) {
+            mConfigTimeout = MENU_TIMEOUT_MAX;
+          }
+        }
+
+        LogLine ("SSE42HV-BOOTMENU: settings timeout=%d (not saved yet)", (UINT32)mConfigTimeout);
+      } else {
+        Max = (mEntryCount == 0) ? 1 : mEntryCount;
+        if (!mSettingsTyping) {
+          mConfigDefaultIndex = 0;
+          mSettingsTyping     = TRUE;
+        }
+
+        if (mConfigDefaultIndex <= Max / 10) {
+          mConfigDefaultIndex = mConfigDefaultIndex * 10 + Digit;
+          if (mConfigDefaultIndex > Max) {
+            mConfigDefaultIndex = Max;
+          }
+
+          if (mConfigDefaultIndex == 0) {
+            mConfigDefaultIndex = 1;
+          }
+
+          SettingsSyncDefaultText ();
+        }
+
+        LogLine ("SSE42HV-BOOTMENU: settings default=%s (not saved yet)", mConfigDefaultText);
+      }
+
+      SettingsBuildScreen ();
+      InstallPaint ();
+      continue;
+    }
+
+    if ((Key.ScanCode == SCAN_DELETE) || (Key.UnicodeChar == 8)) {
+      if (mSettingsTyping) {
+        if (mSettingsSelected == 0) {
+          mConfigTimeout /= 10;
+        } else {
+          mConfigDefaultIndex /= 10;
+          if (mConfigDefaultIndex == 0) {
+            mConfigDefaultIndex = 1;
+          }
+
+          SettingsSyncDefaultText ();
+        }
+
+        SettingsBuildScreen ();
+        InstallPaint ();
+      }
+
+      continue;
+    }
+
+    if ((Key.UnicodeChar == L'+') || (Key.UnicodeChar == L'=') ||
+        (Key.ScanCode == SCAN_RIGHT))
+    {
+      if (mSettingsSelected == 0) {
+        if (mConfigTimeout < MENU_TIMEOUT_MAX) {
+          mConfigTimeout++;
+        }
+      } else {
+        if (mConfigDefaultIndex < ((mEntryCount == 0) ? 1 : mEntryCount)) {
+          mConfigDefaultIndex++;
+        } else if (mConfigDefaultIndex == 0) {
+          mConfigDefaultIndex = 1;
+        }
+
+        SettingsSyncDefaultText ();
+      }
+
+      mSettingsTyping = FALSE;
+      SettingsBuildScreen ();
+      InstallPaint ();
+      continue;
+    }
+
+    if ((Key.UnicodeChar == L'-') || (Key.ScanCode == SCAN_LEFT)) {
+      if (mSettingsSelected == 0) {
+        mConfigTimeout = (mConfigTimeout > 0) ? (mConfigTimeout - 1) : 0;
+      } else {
+        if (mConfigDefaultIndex > 1) {
+          mConfigDefaultIndex--;
+        }
+
+        SettingsSyncDefaultText ();
+      }
+
+      mSettingsTyping = FALSE;
+      SettingsBuildScreen ();
+      InstallPaint ();
+      continue;
+    }
+
+    //
+    // Any other key is ignored: the screen never traps the operator, and the
+    // keys the menu itself uses are not stolen while this page is up.
+    //
+  }
+
+  SettingsApply ();
+
+  Saved = ConfigSave (&Status);
+  if (Saved) {
+    AsciiSPrint (Note, sizeof (Note), "SAVED to %a - it survives a reboot", "\\SSE42HV\\BOOTMENU.CFG");
+    mSettingsStatusStyle = INSTALL_STYLE_KEY;
+  } else {
+    AsciiSPrint (
+      Note,
+      sizeof (Note),
+      "COULD NOT SAVE (%r) - read-only medium? These values apply to this session only",
+      Status
+      );
+    mSettingsStatusStyle = INSTALL_STYLE_ALERT;
+  }
+
+  AsciiSPrint (mSettingsStatus, sizeof (mSettingsStatus), "%a", Note);
+  SettingsBuildScreen ();
+  InstallPaint ();
+  LogLine ("SSE42HV-BOOTMENU: settings %a", Note);
+  gBS->Stall (1800 * 1000);
+
+  if (WasGraphical) {
+    if (!Sse42HvBootGfxBegin ()) {
+      ClearScreenBoth ();
+    }
+  }
+}
+
 #if defined(SSE42HV_BOOTMENU_INSTALL_AUTOTEST)
 /**
   Test-only: run the install (or the uninstall) with no keyboard at all, so a
@@ -3755,6 +6090,104 @@ InstallAutotest (
 }
 #endif
 
+#if defined(SSE42HV_BOOTMENU_CONFIG_AUTOTEST)
+/**
+  Test-only: prove the configuration round trip with no keyboard, so a Bochs
+  run can write the file, and a second run on the same image can show it
+  restored.  The mode is chosen by what the medium holds:
+
+    * no file - write Timeout=4 / DefaultEntry=2 through the same ConfigSave()
+      the settings screen uses, then halt;
+    * a file  - log what was parsed and require exactly those values, then halt.
+
+  Never part of a shipped image: the macro is only set by a test build, and the
+  release probe asserts the shipped menu has no autotest (see
+  hw/install/README.md).
+**/
+STATIC
+VOID
+ConfigAutotest (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  BOOLEAN     Saved;
+  BOOLEAN     Passed;
+
+  LogLine (
+    "SSE42HV-BOOTMENU: config-autotest begin loaded=%d timeout=%d default=%s entries=%d "
+    "resolved=%d",
+    mConfigLoaded, (UINT32)mConfigTimeout, mConfigDefaultText,
+    (UINT32)mEntryCount, (UINT32)mConfigDefaultIndex
+    );
+
+  if (!mConfigLoaded) {
+    //
+    // First prove the fail-open contract on this very medium: plant a file with
+    // an unparsable value, an empty value and an unknown key, re-load it, and
+    // require the defaults to survive.  Nothing on this path may stop a boot.
+    //
+    static CONST CHAR8  Broken[] =
+      "# planted by the configuration autotest\n"
+      "Timeout=banana\n"
+      "DefaultEntry=\n"
+      "Bogus=1\n";
+
+    EFI_STATUS  BrokenStatus;
+
+    BrokenStatus = ConfigStoreRaw (Broken, sizeof (Broken) - 1);
+    LogLine ("SSE42HV-BOOTMENU: config-autotest broken-file write status=%r", BrokenStatus);
+    if (!EFI_ERROR (BrokenStatus)) {
+      ConfigLoad ();
+      if ((mConfigTimeout != MENU_TIMEOUT_SECS) || (StrCmp (mConfigDefaultText, L"1") != 0)) {
+        LogLine (
+          "SSE42HV-BOOTMENU: config-autotest FAILED - a broken file changed the effective "
+          "settings (timeout=%d default=%s)",
+          (UINT32)mConfigTimeout, mConfigDefaultText
+          );
+        LogLine ("SSE42HV-BOOTMENU: config-autotest done");
+        CpuDeadLoop ();
+      }
+
+      LogLine ("SSE42HV-BOOTMENU: config-autotest PASS (broken file ignored, defaults kept)");
+    }
+
+    mConfigTimeout      = 4;
+    mConfigDefaultIndex = 2;
+    mConfigLoaded       = FALSE;
+    UnicodeSPrint (mConfigDefaultText, sizeof (mConfigDefaultText), L"2");
+    SettingsSyncDefaultText ();
+    Saved = ConfigSave (&Status);
+    LogLine (
+      "SSE42HV-BOOTMENU: config-autotest first run: wrote timeout=%d default=%s saved=%d status=%r",
+      (UINT32)mConfigTimeout, mConfigDefaultText, Saved, Status
+      );
+    if (!Saved) {
+      LogLine ("SSE42HV-BOOTMENU: config-autotest FAILED - the write path did not succeed");
+      LogLine ("SSE42HV-BOOTMENU: config-autotest done");
+      CpuDeadLoop ();
+    }
+
+    LogLine ("SSE42HV-BOOTMENU: config-autotest PASS (file created)");
+  } else {
+    Passed = (BOOLEAN)((mConfigTimeout == 4) && (StrCmp (mConfigDefaultText, L"2") == 0));
+    LogLine (
+      "SSE42HV-BOOTMENU: config-autotest second run: restored timeout=%d default=%s -> %a",
+      (UINT32)mConfigTimeout, mConfigDefaultText, Passed ? "PASS" : "FAILED"
+      );
+    if (!Passed) {
+      LogLine (
+        "SSE42HV-BOOTMENU: config-autotest FAILED - expected timeout=4 default=2, got timeout=%d default=%s",
+        (UINT32)mConfigTimeout, mConfigDefaultText
+        );
+    }
+  }
+
+  LogLine ("SSE42HV-BOOTMENU: config-autotest done");
+  CpuDeadLoop ();
+}
+#endif
+
 /**
   Load and start one entry.  A loader that takes the machine over never
   returns here: it calls ExitBootServices, which fires the hypervisor's
@@ -3857,8 +6290,9 @@ RunMenu (
   BOOLEAN        GotKey;
   BOOLEAN        Repaint;
   UINTN          Slice;
+  UINTN          Auto;
 
-  mCountdown = MENU_TIMEOUT_SECS;
+  mCountdown = mConfigTimeout;
   Repaint    = TRUE;
 
   for ( ; ; ) {
@@ -3873,6 +6307,14 @@ RunMenu (
     }
 
     if (!GotKey) {
+      //
+      // Timeout 0 (the configuration file's value, or the settings screen's)
+      // means "wait for a key": the menu stays up and never boots on its own.
+      //
+      if (mConfigTimeout == 0) {
+        continue;
+      }
+
       if (mCountdown == 0) {
         continue;
       }
@@ -3889,15 +6331,45 @@ RunMenu (
         CpuDeadLoop ();
       }
 
-      LogLine ("SSE42HV-BOOTMENU: timeout - booting entry 1");
-      BootSelected (&mEntries[0]);
+      //
+      // The timeout boot is the configured default (entry 1 when there is
+      // none), skipping any chain that was found bypassed.  It never booted a
+      // bypassed entry silently - that is the whole point of the verdict.
+      //
+      Auto = AutoBootEntry ();
+      if (Auto == MENU_MAX_ENTRIES) {
+        LogLine (
+          "SSE42HV-BOOTMENU: timeout - every entry is bypassed; the menu stays up, "
+          "press Enter to boot one anyway"
+          );
+        mCountdown = 0;
+        Repaint    = TRUE;
+        continue;
+      }
+
+      if (Auto != mSelected) {
+        LogLine (
+          "SSE42HV-BOOTMENU: timeout - entry %d is bypassed, booting entry %d instead",
+          (UINT32)(mSelected + 1),
+          (UINT32)(Auto + 1)
+          );
+        mSelected = Auto;
+      }
+
+      LogLine (
+        "SSE42HV-BOOTMENU: timeout - booting entry %d%a",
+        (UINT32)(Auto + 1),
+        (mConfigDefaultIndex == (Auto + 1)) ? " (the configured default)" : ""
+        );
+      BootSelected (&mEntries[Auto]);
       EnumerateEntries ();
+      ScanForBypass ();
       mCountdown = 0;
       Repaint    = TRUE;
       continue;
     }
 
-    mCountdown = MENU_TIMEOUT_SECS;
+    mCountdown = mConfigTimeout;
 
     if ((Key.ScanCode == SCAN_UP) || (Key.ScanCode == SCAN_PAGE_UP) ||
         ((Key.UnicodeChar == L'+') && (Key.ScanCode == 0)))
@@ -3926,7 +6398,7 @@ RunMenu (
     if ((Key.UnicodeChar == L's') || (Key.UnicodeChar == L'S')) {
       LogLine ("SSE42HV-BOOTMENU: support requested");
       ShowSupport ();
-      mCountdown = MENU_TIMEOUT_SECS;
+      mCountdown = mConfigTimeout;
       Repaint    = TRUE;
       continue;
     }
@@ -3935,14 +6407,29 @@ RunMenu (
       LogLine ("SSE42HV-BOOTMENU: install screen requested");
       ShowInstall ();
       LogLine ("SSE42HV-BOOTMENU: install screen closed");
-      mCountdown = MENU_TIMEOUT_SECS;
+      mCountdown = mConfigTimeout;
+      Repaint    = TRUE;
+      continue;
+    }
+
+    if ((Key.UnicodeChar == L'c') || (Key.UnicodeChar == L'C')) {
+      LogLine ("SSE42HV-BOOTMENU: settings requested");
+      ShowSettings ();
+      LogLine (
+        "SSE42HV-BOOTMENU: settings closed timeout=%d default=%s",
+        (UINT32)mConfigTimeout,
+        mConfigDefaultText
+        );
+      ConfigResolveDefault ();
+      ScanForBypass ();
+      mCountdown = mConfigTimeout;
       Repaint    = TRUE;
       continue;
     }
 
     if ((Key.ScanCode == SCAN_ESC) || (Key.UnicodeChar == L'r') || (Key.UnicodeChar == L'R')) {
       LogLine ("SSE42HV-BOOTMENU: rescan requested");
-      EnumerateEntries ();
+      DeepRescan ();
       LogLine ("SSE42HV-BOOTMENU: entries=%d after rescan", (UINT32)mEntryCount);
       Repaint = TRUE;
       continue;
@@ -3954,9 +6441,17 @@ RunMenu (
         continue;
       }
 
+      if (mEntryBypassed[mSelected]) {
+        LogLine (
+          "SSE42HV-BOOTMENU: user chose entry %d despite HYPERVISOR BYPASSED - booting it",
+          (UINT32)(mSelected + 1)
+          );
+      }
+
       LogLine ("SSE42HV-BOOTMENU: user selected entry %d", (UINT32)(mSelected + 1));
       BootSelected (&mEntries[mSelected]);
       EnumerateEntries ();
+      ScanForBypass ();
       mCountdown = 0;
       Repaint    = TRUE;
     }
@@ -4001,6 +6496,18 @@ UefiMain (
   // was loaded from, so it is told that handle once, here.
   //
   InstallSetSelfVolume ((mSelfImage != NULL) ? mSelfImage->DeviceHandle : NULL);
+
+  //
+  // Persistent settings, from \SSE42HV\BOOTMENU.CFG on that same volume: the
+  // medium this application was loaded from, not the target OS volume.  A
+  // missing, unreadable or invalid file leaves the defaults in place; nothing
+  // on this path can stop the boot.
+  //
+  ConfigLoad ();
+  LogLine (
+    "SSE42HV-BOOTMENU: config effective: timeout=%d default=%s",
+    (UINT32)mConfigTimeout, mConfigDefaultText
+    );
 
   //
   // 0. Font self-test.  The committed GfxPack blobs are decoded and hashed by
@@ -4103,6 +6610,50 @@ UefiMain (
 
   EnumerateEntries ();
   LogLine ("SSE42HV-BOOTMENU: entries=%d", (UINT32)mEntryCount);
+
+  ConfigResolveDefault ();
+  ScanForBypass ();
+
+#if defined(SSE42HV_BOOTMENU_SETTINGS_PROOF)
+  //
+  // Test-only: paint the settings screen with the values that were loaded, so
+  // a Bochs capture can show it without a keyboard (this firmware's console
+  // does not accept the emulator's injected scancodes).  The screen and the
+  // save path are the shipped code; only the key loop is skipped.  Never part
+  // of a shipped image.
+  //
+  AsciiSPrint (
+    mSettingsStatus,
+    sizeof (mSettingsStatus),
+    "proof build: values shown are the ones loaded from the configuration file"
+    );
+  mSettingsStatusStyle = INSTALL_STYLE_DIM;
+  SettingsBuildScreen ();
+  InstallPaint ();
+  LogLine (
+    "SSE42HV-BOOTMENU: settings-proof painted timeout=%d default=%s resolved=%d entries=%d",
+    (UINT32)mConfigTimeout, mConfigDefaultText,
+    (UINT32)mConfigDefaultIndex, (UINT32)mEntryCount
+    );
+  CpuDeadLoop ();
+#endif
+
+#if defined(SSE42HV_BOOTMENU_CONFIG_AUTOTEST)
+  //
+  // Test-only build: prove the configuration round trip with no keyboard and
+  // halt.  Never part of a shipped image (the macro is only set by the probe).
+  //
+  ConfigAutotest ();
+#endif
+
+#if defined(SSE42HV_BOOTMENU_RESCAN_PROOF)
+  //
+  // Test-only build: measure the open-handle case of the deep rescan on this
+  // firmware and halt.  Never part of a shipped image (the macro is only set
+  // by the build that asks for it).
+  //
+  RescanProof ();
+#endif
 
   //
   // 3. Menu.  Never returns.

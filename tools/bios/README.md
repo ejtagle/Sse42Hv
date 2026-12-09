@@ -1,0 +1,87 @@
+# tools/bios — static analysis of the ASUS P5G41T-M LX BIOS 1101
+
+Scripts that produced [`docs/ASUS_AMI_MSR3A_VTX_TRACE.md`](../../docs/ASUS_AMI_MSR3A_VTX_TRACE.md)
+(the MSR 0x3A / VT-x trace over the ASUS P5G41T-M LX, BIOS 1101, ROM `P5G41T-M-LX-ASUS-1101.ROM`).
+
+## The ROM is not here
+
+`P5G41T-M-LX-ASUS-1101.ROM` is third-party firmware and is **not redistributed** in
+this repository.  Its origin is `P5G41T-M-LX-ASUS-1101.zip` (ASUS, P5G41T-M LX,
+BIOS 1101, 1 MiB, dated 06/08/2012).  Expected image:
+
+```
+size    1 048 576 B
+SHA-256 371F4F4917EB40B3D761F2CABB306F8F7C570934596967A6EB4C93AE8DE97403
+```
+
+Every script reads the ROM through `rompath.py`, which resolves `$BIOS_ROM`, then
+`./P5G41T-M-LX-ASUS-1101.ROM`, then `../../tmp/bios/P5G41T-M-LX-ASUS-1101.ROM`.
+So either
+
+```
+set BIOS_ROM=C:\path\to\P5G41T-M-LX-ASUS-1101.ROM
+python tools\bios\recon.py
+```
+
+or copy the ROM into `tools/bios/` (git-ignored) and run the scripts from there.
+
+Requirements: Python 3.9+; `capstone` for `cpu_module.py` / `pe_module*.py`;
+`ndisasm` (NASM 3.02) for `ndis.py`, via `$NDISASM` or `tools/nasm-3.02/`.
+Writes (`modules/*.bin`, `*.pkl`, `*.asm`, `*.txt`) are git-ignored; delete or
+regenerate them freely.
+
+## What each script does
+
+Structural map / first pass
+* `rompath.py` — resolves the ROM (`$BIOS_ROM`, then `./P5G41T-M-LX-ASUS-1101.ROM`, then the original `tmp/bios/`), verifies the SHA-256, and is imported by every other script.
+* `recon.py` — size + SHA-256, per-64 KiB entropy, 4 KiB page class map, opcode census, string hunt.
+* `dump2.py` — hexdumps of the region boundaries + 0x200-byte entropy around the transitions.
+* `scan_headers.py` — region hexdumps and 8-character AMI module-name candidates.
+* `codec_test.py` — exact entropy per region, byte-identity of the duplicated PE module, zlib/lzma/bz2 probes at the four high-entropy offsets (all negative; see doc §4).
+* `extract_modules.py` — carves the 11 recoverable regions into `modules/` and writes `modules/manifest.json`.
+
+Boot block and CPU module
+* `layout.py` — reset chain, `E9 C3 00` / `EA .. .. 00 F0` trampolines, region-similarity tests.
+* `jumptable.py` — decodes the 49-entry `E9 rel16` service table at `F000:0070`.
+* `bb_offsets.py` — `mov r32,imm32` immediates in the boot block that look like file offsets; blob boundaries.
+* `flataddr.py` — every dword in the `0xFFF00000`-based ROM window and every segment-base-like immediate.
+* `cpu_module.py` — **capstone recursive descent of the `0x0B0000` CPU module and the complete `rdmsr`/`wrmsr` inventory** (doc §5.2); caches `bmod_funcs.pkl`.
+
+MSR-0x3A audit and the warm-boot question
+* `find_msr3a.py` — all `0F 32`/`0F 30` with 40 bytes of context, plus every `ECX=0x3A` encoding.
+* `msr_numbers.py` — heuristic per-site MSR-number inference (which constant was loaded into ECX).
+* `find3a.py` — literal `0x3A` search in the uncompressed regions and the unresolved-ECX MSR sites.
+* `cmos_scan.py` — complete CMOS index census, BDA `0040:0072` instruction-form census, warm-reset port search.
+* `warmboot.py` — the `0x1234` / `0040:0072` / CMOS `0x0F` hunt of doc §7.
+* `mzscan.py` — `MZ` header scan and validation (the AMI `AMIEBBLK` module at `0x0E0000`).
+
+PE32 modules
+* `pe_module.py` — PE32 header parse of the module at `0x0C1000` / its twin at `0x0E002C`, recursive descent, decompressor-candidate scoring.
+* `pe_module2.py` — the same module, seeded from `.text` start plus every harvested `E8 rel32` target; emits `pe_text.asm` and `pe_funcs.pkl`.
+* `ndis.py` — `python ndis.py START LEN [bits] [origin]`: ndisasm listing of a ROM slice.
+
+MMTool 3.26 attempt (doc §13) — `mm/`
+* `mm/mmtool_cli.py` — runs `MMTOOL326.exe` (`$MMTOOL326`) with a timeout, scripted stdin, full capture and a `logs/<tag>.meta.json` per run.
+* `mm/mmtool_res.py` — parses the PE resource tree (menu bar, dialog captions, string table) to recover the click-path.
+* `mm/audit3a.py` — the independent three-method 0x3A audit over the whole image, with every hit attributed to a region from `modules/manifest.json`.
+
+Container decode (doc §14) — the part that actually cracked it
+* `lh5.py` — **pure-Python LH5 / `-lh5-` decoder** (LHA: 8 KiB LZSS + static Huffman). The codec AMIBIOS8 uses for compressed parts.
+* `ami_parts.py` — `AMIBIOSC` ABC header, the backwards `seg:off` part chain and the 20-byte part header.
+* `decode_parts.py` — walks the chain, LH5-decodes every part into `out/decoded/<id>_<name>.bin`, writes `manifest.json`, and checks every decoded length against the header's `ExpSize`.
+* `blockmap.py` — **the real structure map** (doc §14.1–§14.3): the 28 Intel microcode updates, the 22 parts, and what every 4 KiB window of the old "block" model is; writes `blockmap.csv` (committed).
+* `audit_decoded.py` — **the 0x3A / `CPUID.1:ECX[5]` audit over the decoded modules**: every site, its aligned disassembly, its SLAB block and load address, and the `0x1557` setup-question references.
+
+Quick start for the decode:
+
+```
+set BIOS_ROM=C:\path\to\P5G41T-M-LX-ASUS-1101.ROM
+python blockmap.py          # what the container really is
+python decode_parts.py      # 14 LH5 modules + 7 stored, byte-verified
+python audit_decoded.py     # 4 MSR 0x3A sites, 2 of them writes
+```
+
+Not committed: the ROM, `modules/*.bin`, `out/` (decoded modules, audit dumps), the 72 MMTool
+logs, `*.pkl`/`*.asm` listings and any `tmp/` scratch — all of it is either third-party or
+regenerable. `modules/manifest.json`, `mm/manifest.json` and `blockmap.csv` *are* committed:
+they are metadata, not payloads.
