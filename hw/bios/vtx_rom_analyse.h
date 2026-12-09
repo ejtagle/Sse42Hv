@@ -528,13 +528,15 @@ typedef struct {
   // the writer entirely); SvmCrValueHasOther says whether that branch exists.
   //
   // SvmNoGate is the distinct positive answer: the image has an SVM capability
-  // test (CPUID.80000001H:ECX[2]) and never writes VM_CR at all, so software
-  // can set EFER.SVME with no CMOS change.  It is a non-refused result with no
-  // CMOS bit; it is not the same thing as "the analyser found nothing".
+  // test (CPUID.80000001H:ECX[2]), carries AMD identity (the literal
+  // `AuthenticAMD` vendor string, or the image's own decoded AMD item title),
+  // and never writes VM_CR at all, so software can set EFER.SVME with no CMOS
+  // change.  It is a non-refused result with no CMOS bit; it is not the same
+  // thing as "the analyser found nothing".
   //
   UINT32       SvmWriterCount;
-  UINT32       SvmWriterSites[VTX_MAX_WRITERS];   ///< the mov ecx,0xC0010114 sites
-  UINT32       SvmWrmsrSites[VTX_MAX_WRITERS];    ///< the wrmsr each site reaches
+  UINT32       SvmWriterSites[VTX_MAX_WRITERS];   ///< decoded-SLAB (AMI) or decoded-member (Award) offsets
+  UINT32       SvmWrmsrSites[VTX_MAX_WRITERS];    ///< the wrmsr each site reaches, in the same offset space
   UINT32       SvmReadSites;       ///< VM_CR accesses that never write
   UINT32       SvmCrValueExpected;
   UINT32       SvmCrValueOther;

@@ -479,9 +479,17 @@ the documents say". The first board run is the experiment that turns that into
      shape, the Award direct call gate, `NO_GATE` on both cores, the no-CPUID,
      read-only and gate-shape refusals, the AMD map collision/free controls and
      the `AMD Virtualization` / `Secure Virtual Machine Mode` / `SVM Mode`
-     titles.  The fixture matrix is now **791 checks, 0 failures**, and the
-     LH5 differential is **111 parts** byte-identical (from 75) because every
-     new AMI fixture is decoded by both implementations;
+     titles.  The gap-fix controls: `NO_GATE` identity from the decoded `0x21`
+     title (`ami_amd_no_gate_title`) with its three negatives (title without the
+     CPUID test, CPUID test without the title, title inside a help sentence),
+     the Award writer inside the decoded `0x5000` member
+     (`award_amd_member_writer`) with its generic-title corroboration, and the
+     negatives that only the System BIOS member is scanned
+     (`award_amd_other_member`, writer in `_EN_CODE.BIN`) and that a generic
+     title with no writer refuses (`award_amd_generic_no_writer`).  The fixture
+     matrix is now **856 checks, 0 failures**, and the LH5 differential is
+     **123 parts** byte-identical (from 75) because every new AMI fixture is
+     decoded by both implementations;
    * every refusal: bad LH5 (Kraft), writer shape, disagreeing writers, missing
      cross-check, missing exclusion table, a bit inside the exclusion table,
      missing item string, unknown core;   * the Award container (banner from the `0x5000` member, the CMOS checksum
@@ -761,10 +769,28 @@ images and the vendor/forum corroboration are in
   writes `0x08` on the enabled path.
 * **`NO_GATE` is a positive answer**, not a refusal: a BIOS that tests
   `CPUID.80000001H:ECX[2]` and never writes `VM_CR` leaves software free to
-  enable SVM with no CMOS change.
+  enable SVM with no CMOS change.  AMD identity is either the literal
+  `AuthenticAMD` or the image's own decoded AMD item title - on AMI the `0x21`
+  Multilanguage part, the same evidence the AMD target path reads.  All three
+  facts are required (title/vendor string, CPUID test, no writer); a title
+  without the test and a test without the title both refuse.
+* **Which module is scanned.**  The AMI scanner reads the raw image and then
+  the decoded SLAB; the Award scanner reads the raw image and then the decoded
+  `0x5000` System BIOS member - exactly the one the banner and embedded item
+  table come from, not every member.  AMD evidence carries the offset space it
+  came from, so a member hit is `PartRomOffset + DecodedOffset`, never a raw
+  offset.
+* **The item title.**  `AmdApplyAward` prefers an AMD spelling and otherwise
+  accepts the unprefixed `Virtualization Technology` / `Virtualization Tech`,
+  but only because that function is reached after a `VM_CR` writer and its
+  setup gate are proved.  The writer is the evidence; the title corroborates
+  `Presence=visible`.  A generic title alone cannot answer, and the
+  `NO_GATE`/entry grammar is unchanged.
 * **The Intel side is untouched.**  The 1229 round-9 answers were re-run and
-  compared field by field: identical, including evidence offsets and wording;
-  only the result `version` moved 3 → 4.
+  compared field by field, before and after the gap fixes: identical, including
+  evidence offsets and wording; only the result `version` moved 3 → 4.  The
+  gap-fix re-run against the pre-fix version-4 result has **0** summary-field,
+  **0** common-value and **0** new-key differences on all 1288 cores.
 * **What it does not prove.**  No bit was flipped on hardware; the HP
   Phoenix/TrustedCore WPH is an unsupported core and its reported `SVMDIS` +
   `LOCK` is not visible in the clear image; the Award AMD item-table map is

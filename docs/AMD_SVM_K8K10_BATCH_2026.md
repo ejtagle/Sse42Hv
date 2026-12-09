@@ -1,21 +1,25 @@
-# AMD SVM on a K8/K10 batch: 33 packages, 34 ROMs, and two parser gaps
+# AMD SVM on a K8/K10 batch: 33 packages, 34 ROMs, and the two parser gaps closed
 
-**Status:** run on branch **`bios/amd-v-enable`** at `2988469` (feature commit
-`4f62ecc`), analyser result version 4, 2026-12-09.  Every input was copied to
-`tmp/amd_batch/inputs/` and read only; every extracted ROM was hashed before and
-after its analysis.  No ROM, archive or decoded image is committed: this file
-carries sizes and SHA-256 only.
+**Status:** first run on branch **`bios/amd-v-enable`** at `2988469` (feature
+commit `4f62ecc`); **re-run after the two gap fixes** on the same branch (the
+commit that carries this file, parent `2487d1c`), analyser result version 4,
+2026-12-09.  Every input was copied to `tmp/amd_batch/inputs/` and read only;
+every extracted ROM was hashed before and after its analysis, in both runs.  No
+ROM, archive or decoded image is committed: this file carries sizes and SHA-256
+only.
 
 **Labels:** **[proved]** — the committed analyser's output on the named, hashed
 image.  **[derived]** — a field the analyser prints.  **[inferred]** — the best
-reading of bytes not yet run through the analyser.  **[proposal]** — a gap and
-the change that would close it; not applied here.
+reading of bytes not yet run through the analyser.  **[applied]** — a gap that
+the current analyser closes, with the re-run and the fixtures that prove it
+(§0.1, §4.6).  Each applied section keeps the byte evidence that motivated the
+fix next to what the analyser now does with it.
 
 ---
 
 ## 0. Answers first
 
-| question | answer |
+| question | answer (first run, `2988469`) |
 |---|---|
 | How many inputs? | **33**, not 35: the brief lists 9 ALiveNF6G and 11 MA78GM revisions, but `C:\Users\ejtagle\Downloads` holds **8** and **10**.  No file matching the missing names exists (case-insensitive scan of the whole directory). |
 | How many ROMs? | **34**: the P965 package carries a Biostar `ORIG`/`771` pair, so one zip yields two ROMs.  All 34 extracted; 0 extraction failures. |
@@ -23,8 +27,41 @@ the change that would close it; not applied here.
 | Verdicts | **9 answers** (7 x ASRock 880GM-LE, 2 x Biostar P965) and **25 refusals** (8 x ALiveNF6G-DVI, 17 x Gigabyte). |
 | The one AMD answer | 880GM-LE, all 7 revisions: **standard CMOS `0x4D`, bit 1, mask `0x0002`**, `VM_CR = 0x18` on the disabled path and `0x08` on the enabled path, checksum **covered** by the AMI `0x3E/0x3F` loop.  Identical gate and writer bytes on all seven. |
 | Revision consistency | 880GM-LE: **complete agreement** (§4.1).  Gigabyte: **operand drift on every revision and a gate-shape change** (§4.2-4.3); ALive: the CPUID test and the item title appear at 1.60 (§4.4). |
-| Refusals that look like our gap | **Two**, both named with bytes and proposals: the ALive `NO_GATE` identity gate (§5.1) and the Award scanner's raw-only VM_CR search plus the Intel-spelled item title (§5.2). |
-| Intel control | **No regression.** 1287 images / 1288 cores / 1229 answers before and after; **0** summary-field and **0** common-value differences; the 13 new AMD fields are the only additions (§6). |
+| Refusals that look like our gap | **Two**, both named with bytes: the ALive `NO_GATE` identity gate (§5.1) and the Award scanner's raw-only VM_CR search plus the Intel-spelled item title (§5.2).  Both are **closed** in the re-run (§0.1, §4.6). |
+| Intel control | **No regression.** 1287 images / 1288 cores / 1229 answers before and after; **0** summary-field and **0** common-value differences; the 13 new AMD fields are the only additions vs the version-3 baseline (§6). |
+
+### 0.1 After the two fixes: 7 more answers, 17 refusals renamed
+
+The same 34 ROMs, the same instructions (`analyse`, no F-segment), the same
+SHA-256 before and after; **no ROM changed** (all 34 hashed in both runs).
+
+| | first run (`2988469`) | re-run (gap fixes) |
+|---|---:|---:|
+| rows | 34 | 34 |
+| **answers** | **9** | **16** |
+| `REFUSED_AMI_NO_WRITER` | 8 | 1 |
+| `REFUSED_AWARD_NEEDS_FSEG` | 17 | 0 |
+| `REFUSED_AMD_GATE_SHAPE` | 0 | 17 |
+| answer set | 880GM-LE x7, P965 x2 | 880GM-LE x7, P965 x2, **ALiveNF6G-DVI x7** |
+
+* **ALiveNF6G-DVI 1.60-2.20 (7 ROMs) now answer `NO_GATE`** — `Target =
+  AMD_SVM`, `Refused = FALSE`, `SvmNoGate = TRUE`, **no CMOS bit**
+  (`bank=none`, `mask=0x0000`), `VM_CR` never written.  Identity comes from the
+  decoded `0x21` title `Secure Virtual Machine` (2.20: part payload at ROM
+  `194340`, decoded `+0x301A`), not from `AuthenticAMD`, which these images do
+  not carry.  1.40 is unchanged: it has neither the title nor the CPUID test.
+* **Gigabyte (17 ROMs) moved from `REFUSED_AWARD_NEEDS_FSEG` to
+  `REFUSED_AMD_GATE_SHAPE`.**  The writer is now found where it lives (the
+  decoded `0x5000` member) and the refusal names the real remaining gap: the
+  gate operand is `mov si,0x1246` (F4; `BE imm16; call <setup reader>`), a shape
+  the gate reader does not decode, so **no CMOS bit is claimed**.  Two writers
+  on the UD4P and on F1/F2/F8/F10/F11/F12b (`0x08`/`0x18`), one on
+  F3/F4/F5/F7 (`0x18`) — the shapes in §4.2-4.3, now attributed to the member.
+* **880GM-LE x7 and P965 x2 are byte-identical** to their first-run rows:
+  same bit, mask, `VM_CR`, checksum, coverage and writer sites.
+
+The fixture matrix grew by the two rules' positives and negatives: **856
+checks, 0 failures**, LH5 differential **123 parts** (was 791 / 111).
 
 ---
 
@@ -195,6 +232,10 @@ M3A32's `mov ax` call gate.
 
 ## 4. Revision consistency, board by board
 
+§4.1-4.5 are the first-run measurements (`2988469`), kept as the byte evidence
+the two fixes were derived from.  §4.6 is the re-run after those fixes, and the
+only places where the verdicts below changed.
+
 ### 4.1 ASRock 880GM-LE: agreement, byte-identical gate
 
 | rev | gate site | writer site | bank/byte/bit | mask | `VM_CR` | checksum window | map |
@@ -328,26 +369,89 @@ warning does not fire in this batch, but the cross-vendor difference does: the
 same revision series that answers on ASRock AMI refuses on Gigabyte Award,
 because of the scanner gap in §5.2, not because the gate is absent.
 
+### 4.6 Re-run after the two fixes: what moved
+
+Same 34 ROMs, same `analyse` invocation, SHA-256 taken before and after every
+analysis.  **All 34 ROM hashes are unchanged** and equal to Appendix B in both
+runs.
+
+**ALiveNF6G-DVI** (Gap 1, §5.1): 1.60-2.20 answer, 1.40 does not.
+
+| rev | verdict | target | `SvmNoGate` | CPUID site | title evidence | CMOS |
+|---|---|---|---|---|---|---|
+| 1.40 | `REFUSED_AMI_NO_WRITER` | none | 0 | - | none | - |
+| 1.60 | **ANSWER** | `AMD_SVM` | 1 | 469050 (raw) | part `0x21` | none (`mask=0`) |
+| 1.70 | **ANSWER** | `AMD_SVM` | 1 | 469129 (raw) | part `0x21` | none |
+| 1.80 | **ANSWER** | `AMD_SVM` | 1 | 469117 (raw) | part `0x21` | none |
+| 1.90 | **ANSWER** | `AMD_SVM` | 1 | 469117 (raw) | part `0x21` | none |
+| 2.00 | **ANSWER** | `AMD_SVM` | 1 | 469117 (raw) | part `0x21` | none |
+| 2.10 | **ANSWER** | `AMD_SVM` | 1 | 469197 (raw) | part `0x21` | none |
+| 2.20 | **ANSWER** | `AMD_SVM` | 1 | 469197 (raw) | part `0x21` | none |
+
+2.20's title evidence is `amd.item_string`: part payload at ROM offset `194340`
+(decoded offset `+0x301A`, 22-byte string), the same string `AmdApplyAmi`
+already read; the answer carries `amd.no_vm_cr_writer` and `amd.cpuid.svm`
+besides.  `VM_CR` is never written (`svm_writer_count=0`), so there is no
+`VM_CR` value to predict and no CMOS bit to flip.
+
+**Gigabyte** (Gap 2, §5.2): the writer is now found in the decoded `0x5000`
+member; the refusal is now `REFUSED_AMD_GATE_SHAPE`, because the gate operand is
+`BE imm16` (`mov si,<setup operand>`), not one of the three decoded shapes.
+`SvmWriterSites` are decoded-member offsets at the `66 B9` prefix, i.e. one byte
+before the `B9` offsets used in §4.2/§4.3.
+
+| board | rev | writers | site 0 | site 1 | `VM_CR` written |
+|---|---|---:|---|---|---|
+| GA-MA790XT-UD4P | F4 | 2 | `0x44E9` | `0x451D` | `0x08` / `0x18` |
+| GA-MA790XT-UD4P | F4i | 2 | `0x45B9` | `0x45DE` | `0x08` / `0x18` |
+| GA-MA790XT-UD4P | F5 | 2 | `0x45E9` | `0x460E` | `0x08` / `0x18` |
+| GA-MA790XT-UD4P | F6 | 2 | `0x45E9` | `0x460E` | `0x08` / `0x18` |
+| GA-MA790XT-UD4P | F7 | 2 | `0x45E9` | `0x460E` | `0x08` / `0x18` |
+| GA-MA790XT-UD4P | F8 | 2 | `0x4570` | `0x4595` | `0x08` / `0x18` |
+| GA-MA790XT-UD4P | F9b | 2 | `0x4570` | `0x4595` | `0x08` / `0x18` |
+| GA-MA78GM-S2H | F1 | 2 | `0x4526` | `0x455A` | `0x08` / `0x18` |
+| GA-MA78GM-S2H | F2 | 2 | `0x4526` | `0x455A` | `0x08` / `0x18` |
+| GA-MA78GM-S2H | F3 | 1 | `0x4537` | - | `0x18` |
+| GA-MA78GM-S2H | F4 | 1 | `0x4537` | - | `0x18` |
+| GA-MA78GM-S2H | F5 | 1 | `0x44C7` | - | `0x18` |
+| GA-MA78GM-S2H | F7 | 1 | `0x42C8` | - | `0x18` |
+| GA-MA78GM-S2H | F8 | 2 | `0x438E` | `0x43B3` | `0x08` / `0x18` |
+| GA-MA78GM-S2H | F10 | 2 | `0x43EE` | `0x4413` | `0x08` / `0x18` |
+| GA-MA78GM-S2H | F11 | 2 | `0x43EE` | `0x4413` | `0x08` / `0x18` |
+| GA-MA78GM-S2H | F12b | 2 | `0x43EF` | `0x4414` | `0x08` / `0x18` |
+
+The evidence record for each writer is `amd.vm_cr.writer` with
+`PartRomOffset = <the 0x5000 member payload>` and `DecodedOffset = <the site>`:
+the fact is now attributable to one part, not to the whole file.  The two
+writers remain two conditional paths of one gate (`btr 4; bts 3` -> `0x08`,
+`bts 4; bts 3` -> `0x18` on the UD4P), which is why the report prints
+`SvmCrValueExpected = 0x08` (the first writer) and does not claim an answer.
+
+**880GM-LE and P965**: byte-identical rows, no movement.  Their answers still
+carry the same `derived` fields as §4.1 and §3.
+
 ---
 
-## 5. Refusals, and the two that look like our gap
+## 5. Refusals, and the two gaps they named — both applied
 
-| refusal | count | what the image really contains |
-|---|---:|---|
-| `REFUSED_AMI_NO_WRITER` (ALive) | 8 | 1.40: nothing; 1.60+: SVM CPUID test + title, no `VM_CR` writer anywhere |
-| `REFUSED_AWARD_NEEDS_FSEG` (Gigabyte) | 17 | `VM_CR` writer inside the decoded `0x5000` member; raw image has none |
-| — (880GM, P965) | 0 | answered |
+First-run counts; §4.6 is the same table after the fixes.
 
-Neither refusal is caused by a weakened or widened gate; the four Intel gates
-are untouched.  Both are **coverage** gaps: the image contains the evidence,
-the scan does not reach it.
+| refusal | count (first run) | what the image really contains | after the fixes |
+|---|---:|---|---|
+| `REFUSED_AMI_NO_WRITER` (ALive) | 8 | 1.40: nothing; 1.60+: SVM CPUID test + title, no `VM_CR` writer anywhere | 7 answer `NO_GATE`, 1.40 unchanged |
+| `REFUSED_AWARD_NEEDS_FSEG` (Gigabyte) | 17 | `VM_CR` writer inside the decoded `0x5000` member; raw image has none | `REFUSED_AMD_GATE_SHAPE` (writer proved, operand not decoded) |
+| — (880GM, P965) | 0 | answered | unchanged |
 
-### 5.1 ALive `NO_GATE` identity gate — [proposal]
+Neither refusal was caused by a weakened or widened gate; the four Intel gates
+were untouched.  Both were **coverage** gaps: the image contains the evidence,
+the scan did not reach it.
 
-The analyser's `NO_GATE` decision on AMI requires the literal string
+### 5.1 ALive `NO_GATE` identity gate — [applied]
+
+The analyser's `NO_GATE` decision on AMI required the literal string
 `AuthenticAMD` in the raw image or the decoded SLAB.  The ALive images do not
-carry it (their CPU vendor string is not in the clear), so the CPUID test is
-recorded (`svm_cpuid_check=1`) but the result falls through to the Intel
+carry it (their CPU vendor string is not in the clear), so the CPUID test was
+recorded (`svm_cpuid_check=1`) but the result fell through to the Intel
 "no MSR 0x3A writer" refusal.  Yet the same image carries, in the decoded
 `0x21` part, the exact AMD title the AMI answer path already accepts:
 
@@ -357,19 +461,36 @@ recorded (`svm_cpuid_check=1`) but the result falls through to the Intel
                                     mov eax,80000001h; cpuid; test cx,4
 ```
 
-**Proposal:** in the AMI `NO_GATE` branch, accept a decoded `0x21` AMD title as
-AMD identity in addition to `AuthenticAMD` (the same evidence `AmdApplyAmi`
-uses at line 5040).  Required: a fixture with title + CPUID + no writer
-(answers `NO_GATE`) and a negative control with the title in the help sentence
-only (refuses), plus the existing `AmiNoGate` positive.  Not applied here.
+**Applied.**  The AMI `NO_GATE` branch now takes AMD identity from **either**
+`AuthenticAMD` **or** the image's own decoded `0x21` AMD item title - the same
+evidence `AmdApplyAmi` derives `Presence` from (`AmiFindAmdItemTitle`).  The
+decision still requires all three facts, and each is a separate gate:
 
-### 5.2 Gigabyte Award writer in a decoded member — [proposal]
+* the title (or the vendor string) is identity;
+* `CPUID.80000001H:ECX[2]` is the capability proof - an image with the title but
+  no CPUID test never enters the identity branch;
+* **no `VM_CR` writer anywhere** is the no-lock condition - not the evidence.
 
-`AmdScanWriters` is called with `Rom, RomSize` in the Award path
-(`vtx_rom_analyse.c`, line 7656), after the Award checksum is located and
-before the Award item route.  The Gigabyte writer is not in the raw image; it
-is in the decoded `0x5000` System BIOS member that the same function already
-decodes for the banner and checksum:
+The title decode is deliberately done last, because it reuses the workspace
+buffer the SLAB was decoded into; the vendor-string answer is cached first and
+every fact the later refusals need is read out before the decode.  The title
+evidence is attributed to the part it came from (`amd.item_string` with
+`PartRomOffset`/`DecodedOffset`; 2.20: part payload `194340`), so the identity
+is auditable.
+
+Negatives that now have fixtures: title without the CPUID test
+(`ami_amd_no_cpuid_test.rom`, refuses `AMI_NO_WRITER`, `svm_cpuid_check=0`);
+CPUID test without the title (`ami_amd_no_gate_no_title.rom`, refuses
+`AMI_NO_WRITER` while still recording `svm_cpuid_check=1`); the title only
+inside a help sentence (`ami_amd_no_gate_help_title.rom`, refuses); and the
+existing `AuthenticAMD` positive (`ami_amd_no_gate.rom`), unchanged.
+
+### 5.2 Gigabyte Award writer in a decoded member — [applied]
+
+`AmdScanWriters` was called with `Rom, RomSize` in the Award path, after the
+Award checksum was located and before the Award item route.  The Gigabyte
+writer is not in the raw image; it is in the decoded `0x5000` System BIOS
+member that the same function already decodes for the banner and checksum:
 
 ```
 GA-MA790XT-UD4P F4, M79XTUD4.BIN +0x44EA:
@@ -385,29 +506,40 @@ GA-MA790XT-UD4P F4, M79XTUD4.BIN +0x451E:
   0f 30               wrmsr
 ```
 
-**Proposal (a):** scan the decoded System BIOS member for `VM_CR` writers, not
-only the raw ROM, and let the existing gate reader run on it.  There is already
-a decoded-buffer workspace in the Award path.  Required: a fixture whose writer
-is only in a compressed `0x5000` member (answers) and a negative where the
-member has a `VM_CR` read but no write (refuses `AMD_NO_VM_CR_WRITER`).
+**Applied (a).**  When the raw scan finds no writer, the Award path scans the
+**decoded System BIOS member** - exactly the member it resolved for the banner,
+checksum and embedded item table - and no other member.  The scan is therefore
+bounded to one part, and every hit names that part: `amd.vm_cr.writer` carries
+`PartRomOffset = <0x5000 payload>` and `DecodedOffset = <site>`.  A writer in
+another decoded member is not found (`award_amd_other_member.rom`: refuses,
+`svm_writer_count=0`).  On this batch the writer is proved for all 17 Gigabyte
+ROMs; the refusal moves to `REFUSED_AMD_GATE_SHAPE` because the gate operand is
+`BE imm16` (`mov si,<setup operand>`), which is not one of the three decoded
+gate shapes, so no CMOS bit is claimed (the remaining gap, §7.2).
 
-**Proposal (b), independent:** the Gigabyte `_EN_CODE.BIN` names the item
+**Applied (b), writer-gated.**  The Gigabyte `_EN_CODE.BIN` names the item
 **`Virtualization Technology`** (the Intel spelling), not an AMD spelling:
 
 ```
 _EN_CODE.BIN +0x5748 (F4): "... Virtualization Technology which help improve p..."
 ```
 
-`AmdApplyAward` requires an AMD title (line 5735-5768) and would refuse
-`AMD_NO_ITEM_STRING` even after (a).  On an image whose writer is provably
-`VM_CR` (MSR `0xC0010114`), the generic `Virtualization Technology` title is
-the AMD item too.  **Proposal:** accept the generic title as the AMD item
-**only when a `VM_CR` writer has already been proved**, and keep the current
-strict grammar for the entry decision.  Required: a fixture with a `VM_CR`
-writer + generic title (answers, `Presence=visible`) and a negative with the
-generic title but no `VM_CR` writer (does not become an AMD answer).
+`AmdApplyAward` required an AMD title and would refuse `AMD_NO_ITEM_STRING`
+even after (a).  On an image whose writer is provably `VM_CR` (MSR
+`0xC0010114`), the generic `Virtualization Technology` title is the AMD item
+too.  **Applied:** `AmdApplyAward` - which is only reachable after a `VM_CR`
+writer *and* a decoded setup gate are already proved - prefers the AMD
+spelling, and otherwise accepts the **unprefixed** `Virtualization
+Technology`/`Virtualization Tech` title as corroboration, recorded as
+`amd.item_string.generic`.  The title is never identity: a generic title with
+no writer (`award_amd_generic_no_writer.rom`) still refuses, and the entry
+decisions that do not already have a proved writer (`AwardHasOnlyAmdTitle`,
+the NO_GATE branch) keep the strict grammar, so a generic title alone cannot
+answer.  The fixture with a member-only writer and this title
+(`award_amd_member_writer.rom`) answers extended `0x18`/bit 0/`0x0001`,
+`VM_CR=0x18`, `Presence=visible`.
 
-Neither proposal is a gate weakening: both only add evidence to a decision that
+Neither change is a gate weakening: both only add evidence to a decision that
 is already conditional on a proved `VM_CR` writer or a proved CPUID test.
 
 ---
@@ -431,10 +563,32 @@ differences are those new keys (default `0`/`none` on every Intel image).  That
 is the "do not weaken Intel" proof for this batch: no Intel image selects the
 AMD path and no old answer moved.
 
-Method note: the host has no `gcc`/`cc`, so the corpus driver's build step was
-replaced by the MSVC build of the same branch commit (the driver copy is
-`tmp/amd_batch/corpus_run.py`; the CLI source and analyser are unchanged).  The
-comparison script is `tmp/amd_batch/compare_corpus3.py`.
+**Re-run after the two fixes** (same manifest, same driver, the rebuilt CLI;
+`tmp/amd_batch/fc_after.json`), compared against the pre-fix version-4 result
+(`tmp/amd_batch/fc_amd.json`) field by field:
+
+```
+1287 rows in, 1287 rows out; 1288 cores in, 1288 cores out
+1229 answers before, 1229 after
+0 summary-field differences; 0 common value differences; 0 new value keys
+0 core-count changes; 0 input files changed (SHA-256 before/after on all 1287)
+```
+
+Against the version-3 round-9 result the difference is still exactly the same
+13 `svm_*` keys on all 1288 cores, with **0** summary-field and **0** common
+value differences.  So neither the decoded-member scan nor the identity/title
+changes moved a single Intel answer, evidence offset or wording.  That matters
+for Gap 2 in particular: the Award decoded-member scan runs on every Award
+image that has no raw writer, and it found no `VM_CR` writer in the Intel
+corpus.
+
+Method note: the corpus driver's build step is replaced by an explicit
+`VTX_EXE`; the CLI source and analyser are the branch's own, built by the host
+`clang` with the same `-Wall -Wextra -Werror` command
+`tools/bios/test_vtx_analyser.py` uses.  The drivers are
+`tmp/amd_batch/corpus_run.py`, `tmp/amd_batch/compare_runs.py` (this re-run) and
+`tmp/amd_batch/compare_corpus3.py` (the first run); the first run used the MSVC
+build of the same commit.
 
 The Biostar P965 pair is part of that corpus and answers **standard `0x44`,
 bit 4, mask `0x0010`, Award CMOS loop covered** — the same as its corpus row,
@@ -447,26 +601,33 @@ sample.
 
 1. **No bit was flipped on hardware.**  Every AMD answer is a derived gate;
    the confirmation remains a CMOS flip, cold boot and
-   `rdmsr(0xC0010114)`/`EFER.SVME`.
-2. **The Gigabyte bit is not derived.**  The writer and its gate operand are
-   visible in the decoded member, but the operand encoding is not decoded, so
-   no CMOS byte/bit is claimed for those 17 images.
-3. **The ALive `NO_GATE`.**  The image has the CPUID test and the title and no
-   writer; the analyser refuses it.  The proposal in §5.1 is not applied and
-   not fixture-proven.
-4. **The Award decoded-member scan.**  Proposal §5.2(a) is not applied; the
-   current analyser's AMD answer for an Award image is still raw-only.
-5. **The generic title on AMD.**  Proposal §5.2(b) is a policy question as much
-   as a parser one; no fixture proves that accepting `Virtualization
-   Technology` on a `VM_CR` image is safe outside this batch.
-6. **The `VM_CR` reset value.**  `SvmCrValueExpected` reconstructs the value
+   `rdmsr(0xC0010114)`/`EFER.SVME`.  The ALive answer claims there is **no**
+   CMOS byte to flip; confirming that is the same measurement.
+2. **The Gigabyte bit is not derived.**  The writer is now found and attributed
+   (2 paths on the UD4P and six S2H revisions, 1 on F3/F4/F5/F7), but its gate
+   operand is `BE imm16` (`mov si,<setup operand>`) and its encoding is still
+   not decoded, so no CMOS byte/bit is claimed for those 17 images.  This is now
+   a named parser gap (`REFUSED_AMD_GATE_SHAPE`), not a scan gap: the first-run
+   `REFUSED_AWARD_NEEDS_FSEG` is gone.
+3. **The ALive `NO_GATE` is firmware-proved, not silicon-proved.**  The image
+   tests `CPUID.80000001H:ECX[2]`, titles the item and never writes `VM_CR`;
+   the answer now derives from those three facts.  What remains is the cold
+   boot and `EFER.SVME` measurement, not the parse.
+4. **The generic title on AMD is fixture-proven only.**  `_EN_CODE.BIN` string
+   pools are shared between Intel and AMD Award images, so `Virtualization
+   Technology` is accepted only inside `AmdApplyAward`, i.e. after a `VM_CR`
+   writer *and* its setup gate are proved; the fixtures prove that a title
+   without a writer still refuses and that a writer in another member is not
+   found.  No real board in this batch reaches `AmdApplyAward` (the Gigabyte
+   ones stop at `GATE_SHAPE`), so no real answer exercises the rule yet.
+5. **The `VM_CR` reset value.**  `SvmCrValueExpected` reconstructs the value
    from the bits the writer touches; the untouched bits are assumed to reset
    to 0 as the AMD APM says.  It is a prediction, not a measured MSR.
-7. **The CPU in the box.**  These are firmware facts.  A board shipped with a
+6. **The CPU in the box.**  These are firmware facts.  A board shipped with a
    Sempron/Athlon without SVM can hide the item even when the ROM has it; the
    analyser's `svm_cpuid_check` records the ROM's own test, not the installed
    CPU.
-8. **Why the 880GM checksum window moved at 1.20.**  The analyser derives the
+7. **Why the 880GM checksum window moved at 1.20.**  The analyser derives the
    window from the image's own checksum routine; the routine changed between
    1.10 and 1.20, so the end moved `0xDA -> 0xDF`.  The gate byte stays inside
    it in both cases.
@@ -480,15 +641,21 @@ All work is under `tmp/amd_batch/` (not committed):
 ```
 python tmp/amd_batch/extract_batch.py     # hashes, 33 inputs -> 34 ROMs
 python tmp/amd_batch/run_batch.py         # analyser over every ROM, hash before/after
-python tmp/amd_batch/compare_corpus3.py   # Intel control vs tmp/fc9/results_r9.json
+python tmp/amd_batch/gap_delta.py         # the §0.1/§4.6 delta, before vs after
+python tmp/amd_batch/compare_runs.py A B  # Intel control: two runs, field by field
+python tmp/amd_batch/compare_corpus3.py   # first-run control vs tmp/fc9/results_r9.json
 ```
 
-The analyser was built with MSVC from
-`work/Sse42HvDxe_amd/hw/bios/vtx_rom_analyse.c` at `2988469`:
+The analyser is built from `work/Sse42HvDxe_amd/hw/bios/vtx_rom_analyse.c` at
+the branch tip with the same command the fixture test uses (clang,
+`-std=c99 -Wall -Wextra -Werror -O2 -DVTX_HOST_BUILD`):
 
 ```
 build/vtx_rom_analyse_cli.exe analyse <rom>        # no --fseg
 ```
+
+The Intel control run is
+`VTX_EXE=<exe> python tmp/amd_batch/corpus_run.py --manifest tmp/fc/manifest_all.json --out tmp/amd_batch/fc_after.json`.
 
 `doc_data.json` holds the fields used to render this report; the full SHA-256
 of every input and ROM is in the appendices.

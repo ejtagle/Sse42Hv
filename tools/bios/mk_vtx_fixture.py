@@ -818,18 +818,43 @@ def award_amd_code(index, mask, with_writer=True, cpuid_svm=False):
 
 
 def make_award_amd_rom(index=0x98, mask=0x0001, with_writer=True,
-                       cpuid_svm=False, title=b"AMD Virtualization"):
+                       cpuid_svm=False, title=b"AMD Virtualization",
+                       writer_member=None):
     """An Award image whose SVM gate is code, not an item table.
 
-    The _EN_CODE member carries the AMD title, so the AMD title search is
+    The _EN_CODE member carries the item title, so the AMD title search is
     exercised; the gate's byte/mask are the call instruction's immediate, so
     no _ITEM.BIN is needed (and none is written).
+
+    writer_member selects where the AMD code lives:
+
+      None        the raw image at 0x1800 (the measured ASUS shape);
+      "system"    the decoded 0x5000 System BIOS member, at member offset
+                  0x180 - the Gigabyte K8/K10 shape, invisible to a raw scan;
+      "en_code"   inside the _EN_CODE.BIN member instead.  That is the
+                  negative control: only the System BIOS member is scanned, so
+                  a writer in another decoded member must not be found.
     """
-    image = bytearray(make_award_item_rom(with_item=False, with_en=True,
-                                          with_vt=False, title=title))
     code = award_amd_code(index, mask, with_writer=with_writer,
                           cpuid_svm=cpuid_svm)
-    image[0x1800:0x1800 + len(code)] = code
+    banner = b"Phoenix - AwardBIOS v6.00PG\x00"
+    system = bytearray(b"\x00" * 0x200)
+    system[0x100:0x100 + len(banner)] = banner
+    if writer_member == "system":
+        system[0x180:0x180 + len(code)] = code
+
+    members = bytearray(_lha_member(b"SYSTEM.BIN", 0x5000, len(system),
+                                    lh5_encode_literals(bytes(system))))
+    en, _tables = award_en_code_blob(title)
+    en_payload = en
+    if writer_member == "en_code":
+        en_payload = en + b"\x00" + code
+    members += _lha_member(b"_EN_CODE.BIN", 0x4029, len(en_payload),
+                           lh5_encode_literals(en_payload))
+
+    image = bytearray(_award_image(bytes(members)))
+    if writer_member is None:
+        image[0x1800:0x1800 + len(code)] = code
     return bytes(image)
 
 
@@ -1191,6 +1216,37 @@ def fixtures():
                                                          cpuid_svm=False)
     items["award_amd_title_secure.rom"] = make_award_amd_rom(
         title=b"Secure Virtual Machine Mode")
+    # Gap 1: the NO_GATE identity may be the decoded 0x21 AMD item title, the
+    # same evidence the AMD target path uses, when the image does not carry
+    # `AuthenticAMD` in the clear.  All three facts are required, and each
+    # missing fact has its own negative:
+    #   title + CPUID test  -> answers NO_GATE (the ALiveNF6G-DVI shape);
+    #   title only          -> refuses (no CPUID test, so no capability proof);
+    #   CPUID test only     -> refuses (no AMD identity);
+    #   title in a help sentence only -> refuses (the whole-string grammar).
+    items["ami_amd_no_gate_title.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Secure Virtual Machine",
+        raw_blob=amd_cpuid_code())
+    items["ami_amd_no_cpuid_test.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Secure Virtual Machine")
+    items["ami_amd_no_gate_no_title.rom"] = make_ami_rom(
+        amd={"kind": "inventory"}, ml_text=b"Nothing to see here",
+        raw_blob=amd_cpuid_code())
+    items["ami_amd_no_gate_help_title.rom"] = make_ami_rom(
+        amd={"kind": "inventory"},
+        ml_text=b"Enable/Disable\rSecure Virtual Machine\rMode (SVM)",
+        raw_blob=amd_cpuid_code())
+    # Gap 2: the VM_CR writer of a Gigabyte K8/K10 Award image lives in the
+    # decoded 0x5000 System BIOS member, not in the raw image.  The generic
+    # `Virtualization Technology` title is accepted only because the writer is
+    # already proved.  The writer in `_EN_CODE.BIN` and the generic title with
+    # no writer at all are the negative controls.
+    items["award_amd_member_writer.rom"] = make_award_amd_rom(
+        title=b"Virtualization Technology", writer_member="system")
+    items["award_amd_other_member.rom"] = make_award_amd_rom(
+        title=b"Virtualization Technology", writer_member="en_code")
+    items["award_amd_generic_no_writer.rom"] = make_award_amd_rom(
+        with_writer=False, cpuid_svm=True, title=b"Virtualization Technology")
     items["fseg_ok.bin"] = make_fseg("ok")
     items["fseg_outside.bin"] = make_fseg("outside")
     items["fseg_ambiguous.bin"] = make_fseg("ambiguous")
