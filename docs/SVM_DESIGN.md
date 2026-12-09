@@ -2028,7 +2028,11 @@ touching `hw/svm/**` (plus `Sse42HvDxe.inf`, `DxeMain.c`, `VmxHost.c` and the
 build script).  It builds **both** profiles and fails if either does not
 compile, if the shipped image contains one `vmrun`/`vmload`/`vmsave`/
 `vmmcall`/`stgi`/`clgi`, or if the launch image contains no `VMRUN`.  That is
-the check that would have caught `70e0b52` at its push; run ID: PENDING.
+the check that would have caught `70e0b52` at its push.  Its first run is
+`48377733051` (success, 1m25s): shipped **1,202,528 B / 0 SVM instructions**,
+launch **1,370,848 B / 8 (3 `vmrun`)**.  The CI sizes are larger than the local
+631,104/694,336 because the runner builds against the pinned modern edk2 tree;
+the instruction pair - the assertion - is identical.
 
 ---
 
