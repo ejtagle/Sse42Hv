@@ -247,6 +247,16 @@ STATIC VOID     VtxPrepare (VOID);
 STATIC BOOLEAN  VtxOfferAvailable (VOID);
 STATIC VOID     ShowVtxEnable (VOID);
 
+#if defined(SSE42HV_BOOTMENU_VTX_AUTOTEST)
+STATIC VOID     VtxAutotestLogCmos (IN CONST CHAR8 *When, IN CONST UINT8 *Cmos);
+//
+// Test-only fault injection for the restore-on-failure arm: the next write to
+// this logical byte claims success but does not happen, so the plan's read-back
+// sees the old value and VtxConfirmAndWrite() must restore what it changed.
+//
+STATIC UINT8    mVtxCmosDropWriteIndex = 0xFF;
+#endif
+
 
 //
 // ACPI FADT field offsets (ACPI 6.x, the same numbers the driver's AML pass
@@ -9134,6 +9144,19 @@ VtxCmosWriteByte (
   )
 {
   (VOID)Context;
+
+#if defined(SSE42HV_BOOTMENU_VTX_AUTOTEST)
+  if (mVtxCmosDropWriteIndex == Index) {
+    //
+    // Test-only: the write is silently dropped.  The read-back below then
+    // returns the old byte and VtxEnableApplyPlan() fails, which is what the
+    // restore-on-failure arm needs.  One shot: the restore must succeed.
+    //
+    mVtxCmosDropWriteIndex = 0xFF;
+    return TRUE;
+  }
+#endif
+
   if (Index < 0x80) {
     IoWrite8 (0x70, (UINT8)(Index | 0x80));
     IoWrite8 (0x71, Value);
@@ -9736,6 +9759,55 @@ VtxBootReport (
            VtxEnableDecisionName (mVtxResult.Decision), (UINT32)Length);
 }
 
+#if defined(SSE42HV_BOOTMENU_VTX_AUTOTEST)
+STATIC
+VOID
+VtxAutotestLogCmos (
+  IN CONST CHAR8  *When,
+  IN CONST UINT8  *Cmos
+  )
+{
+  STATIC CONST CHAR8  Hex[] = "0123456789abcdef";
+  UINTN               Row;
+  UINTN               Col;
+  CHAR8               Line[33];
+
+  if (Cmos == NULL) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest cmos %a <null>", When);
+    return;
+  }
+  for (Row = 0; Row < VTX_ENABLE_CMOS_BYTES / 16; Row++) {
+    for (Col = 0; Col < 16; Col++) {
+      UINT8  Byte;
+
+      Byte = Cmos[Row * 16 + Col];
+      Line[Col * 2]     = Hex[(Byte >> 4) & 0xFu];
+      Line[Col * 2 + 1] = Hex[Byte & 0xFu];
+    }
+    Line[32] = 0;
+    LogLine (
+      "SSE42HV-BOOTMENU: vtx-autotest cmos %a row=%02u %a",
+      When, (UINT32)Row, Line
+      );
+  }
+}
+
+STATIC
+VOID
+VtxAutotestLogCmosNow (
+  IN CONST CHAR8  *When
+  )
+{
+  UINT8  Image[VTX_ENABLE_CMOS_BYTES];
+
+  if (VtxCmosReadAll (NULL, Image, sizeof (Image))) {
+    VtxAutotestLogCmos (When, Image);
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest cmos %a read FAILED", When);
+  }
+}
+#endif
+
 /**
   Confirm and write.  This is the only path to a CMOS write besides the
   test-only autotest, and it re-reads and re-decides before touching anything:
@@ -9758,6 +9830,9 @@ VtxConfirmAndWrite (
     SetMessage ("CMOS read failed - nothing was written");
     return FALSE;
   }
+#if defined(SSE42HV_BOOTMENU_VTX_AUTOTEST)
+  VtxAutotestLogCmos ("confirm-before", Fresh);
+#endif
   (VOID)VtxEnableDecide (&mVtxCpu, &mVtxAnalysis, NULL, Fresh, TRUE, &Again);
   if (Again.Decision != VtxEnableOffer) {
     LogLine ("SSE42HV-BOOTMENU: vtx-enable: the fresh decision is %a - refusing",
@@ -9766,16 +9841,42 @@ VtxConfirmAndWrite (
                 VtxEnableDecisionName (Again.Decision));
     return FALSE;
   }
+
+  //
+  // TOCTOU: the re-decided plan must be the dry run's plan, byte for byte.
+  // Comparing Again.Plan.Old[] against Fresh[] (the older version of this
+  // check) compared the fresh image with the plan derived from that same fresh
+  // image, which is always true; it could never catch a byte that changed
+  // between the boot-time decision and the user's [Y].  Comparing the two
+  // plans is the real guard: it covers the data byte and both checksum bytes,
+  // so a changed target, a changed checksum, or a checksum that is still valid
+  // but not the one explained on the screen, is a refusal.
+  //
+  if (Again.Plan.Count != mVtxResult.Plan.Count) {
+    LogLine (
+      "SSE42HV-BOOTMENU: vtx-enable: the plan changed since the dry run "
+      "(writes %u -> %u) - refusing",
+      (UINT32)mVtxResult.Plan.Count, (UINT32)Again.Plan.Count
+      );
+    SetMessage ("NVRAM state changed since the dry run - nothing was written");
+    return FALSE;
+  }
   for (Index = 0; Index < Again.Plan.Count; Index++) {
-    if (Fresh[Again.Plan.Index[Index]] != Again.Plan.Old[Index]) {
+    if ((Again.Plan.Index[Index] != mVtxResult.Plan.Index[Index]) ||
+        (Again.Plan.Old[Index]   != mVtxResult.Plan.Old[Index]) ||
+        (Again.Plan.New[Index]   != mVtxResult.Plan.New[Index]))
+    {
       LogLine (
-        "SSE42HV-BOOTMENU: vtx-enable: byte 0x%02x changed 0x%02x->0x%02x since the dry run - refusing",
+        "SSE42HV-BOOTMENU: vtx-enable: plan byte %u changed since the dry run "
+        "(now 0x%02x 0x%02x->0x%02x, dry run 0x%02x 0x%02x->0x%02x) - refusing",
+        (UINT32)Index,
         (UINT32)Again.Plan.Index[Index],
-        (UINT32)Again.Plan.Old[Index],
-        (UINT32)Fresh[Again.Plan.Index[Index]]
+        (UINT32)Again.Plan.Old[Index], (UINT32)Again.Plan.New[Index],
+        (UINT32)mVtxResult.Plan.Index[Index],
+        (UINT32)mVtxResult.Plan.Old[Index], (UINT32)mVtxResult.Plan.New[Index]
         );
       SetMessage ("NVRAM byte 0x%02x changed since the dry run - nothing was written",
-                  (UINT32)Again.Plan.Index[Index]);
+                  (UINT32)mVtxResult.Plan.Index[Index]);
       return FALSE;
     }
   }
@@ -9806,10 +9907,16 @@ VtxConfirmAndWrite (
     for (Index = 0; Index < Again.Plan.Count; Index++) {
       (VOID)VtxCmosWriteByte (NULL, Again.Plan.Index[Index], Again.Plan.Old[Index]);
     }
+#if defined(SSE42HV_BOOTMENU_VTX_AUTOTEST)
+    VtxAutotestLogCmosNow ("after-restore");
+#endif
     SetMessage ("Write verification failed - the original bytes were restored");
     return FALSE;
   }
 
+#if defined(SSE42HV_BOOTMENU_VTX_AUTOTEST)
+  VtxAutotestLogCmos ("after-write", ReadBack);
+#endif
   LogLine ("SSE42HV-BOOTMENU: vtx-enable: read-back verified; writing the attempt marker and cold-resetting");
   VtxWriteAttempt (ReadBack);
   LogLine ("SSE42HV-BOOTMENU: vtx-enable: COLD RESET now (a warm reset can leave the MSR as it was)");
@@ -9957,6 +10064,14 @@ ShowVtxEnable (
     mode 1: if the decision is OFFER, dump -> verify -> write -> cold reset;
             otherwise log the refusal and halt without writing.
     mode 2: log the decision and text, then decline (no write) and halt.
+    mode 3: TOCTOU.  After the boot-time decision, change the target byte and
+            recompute the covering checksum so the live image is still valid;
+            the confirmation path must re-decide to a different plan and refuse.
+    mode 4: restore.  Drop the first checksum write, so the plan's read-back
+            fails; the confirmation path must restore the bytes it changed.
+
+  And every mode logs the whole 256-byte CMOS image before/after, so the arm
+  can byte-compare the image and prove exactly which bytes changed.
 
   Never part of a shipped image: the macro is only set by the test build, and
   the release probe asserts the shipped menu has no autotest.
@@ -9983,9 +10098,100 @@ VtxAutotest (
              mVtxResult.CoversTarget ? 1 : 0,
              (UINT32)mVtxResult.Plan.Count);
   }
+  if (mVtxResult.Decision == VtxEnableOffer) {
+    LogLine (
+      "SSE42HV-BOOTMENU: vtx-autotest plan byte 0x%02x 0x%02x->0x%02x "
+      "sum 0x%04x->0x%04x writes=%u covered=%d",
+      (UINT32)mVtxResult.Plan.Index[0],
+      (UINT32)mVtxResult.Plan.Old[0], (UINT32)mVtxResult.Plan.New[0],
+      (UINT32)mVtxResult.OldChecksum, (UINT32)mVtxResult.NewChecksum,
+      (UINT32)mVtxResult.Plan.Count, mVtxResult.CoversTarget ? 1 : 0
+      );
+  }
+  VtxAutotestLogCmosNow ("before");
 
 #if SSE42HV_BOOTMENU_VTX_AUTOTEST == 2
-  LogLine ("SSE42HV-BOOTMENU: vtx-autotest DECLINED (mode 2) - nothing written");
+  if (VtxOfferAvailable ()) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest DECLINED (mode 2) - nothing written");
+  } else {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest not offered (%a) - nothing written",
+             mVtxResult.ReasonCode);
+  }
+  VtxAutotestLogCmosNow ("after-decline");
+  if (mVtxReport[0] != 0) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest report=%a", mVtxReport);
+  }
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
+  CpuDeadLoop ();
+#elif SSE42HV_BOOTMENU_VTX_AUTOTEST == 3
+  //
+  // TOCTOU: after the dry run, change the target byte (keeping the bit clear)
+  // and recompute the covering checksum, so the live image is still valid but
+  // its plan is NOT the plan the user was shown.  The confirmation path's
+  // re-decide succeeds with a different plan; the dry-run-plan comparison is
+  // the only thing that can refuse it, and it must.
+  //
+  if (!VtxOfferAvailable ()) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest not offered (%a) - nothing written",
+             mVtxResult.ReasonCode);
+    VtxAutotestLogCmosNow ("after-refusal");
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
+    CpuDeadLoop ();
+  }
+  {
+    UINT8   Mutated[VTX_ENABLE_CMOS_BYTES];
+    UINT8   NewTarget;
+    UINT16  NewSum;
+    UINT32  C;
+
+    NewTarget = (UINT8)(mVtxResult.Plan.Old[0] ^ 0x01);
+    if (!VtxCmosReadAll (NULL, Mutated, sizeof (Mutated))) {
+      LogLine ("SSE42HV-BOOTMENU: vtx-autotest TOCTOU CMOS read FAILED");
+    } else {
+      Mutated[mVtxResult.CmosLogical] = NewTarget;
+      for (C = 0; C < mVtxResult.ChecksumCount; C++) {
+        if (mVtxResult.Checksums[C].CoversTarget) {
+          (VOID)VtxEnableCheckChecksum (
+                  Mutated, sizeof (Mutated), &mVtxResult.Checksums[C], &NewSum
+                  );
+          (VOID)VtxCmosWriteByte (
+                  NULL, mVtxResult.Checksums[C].StorageHi, (UINT8)(NewSum >> 8)
+                  );
+          (VOID)VtxCmosWriteByte (
+                  NULL, mVtxResult.Checksums[C].StorageLo, (UINT8)(NewSum & 0xFF)
+                  );
+          break;
+        }
+      }
+      (VOID)VtxCmosWriteByte (NULL, (UINT8)mVtxResult.CmosLogical, NewTarget);
+      LogLine (
+        "SSE42HV-BOOTMENU: vtx-autotest TOCTOU mutated byte 0x%02x 0x%02x->0x%02x "
+        "and its checksum 0x%04x after the dry run",
+        (UINT32)mVtxResult.CmosLogical,
+        (UINT32)mVtxResult.Plan.Old[0], (UINT32)NewTarget, (UINT32)NewSum
+        );
+    }
+  }
+  VtxAutotestLogCmosNow ("after-mutation");
+  (VOID)VtxConfirmAndWrite ();
+  VtxAutotestLogCmosNow ("after-toctou");
+  LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
+  CpuDeadLoop ();
+#elif SSE42HV_BOOTMENU_VTX_AUTOTEST == 4
+  if (!VtxOfferAvailable ()) {
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest not offered (%a) - nothing written",
+             mVtxResult.ReasonCode);
+    VtxAutotestLogCmosNow ("after-refusal");
+    LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
+    CpuDeadLoop ();
+  }
+  mVtxCmosDropWriteIndex = mVtxResult.Plan.Index[1];
+  LogLine (
+    "SSE42HV-BOOTMENU: vtx-autotest RESTORE-FAULT dropping the write of byte 0x%02x",
+    (UINT32)mVtxCmosDropWriteIndex
+    );
+  (VOID)VtxConfirmAndWrite ();
+  VtxAutotestLogCmosNow ("after-restore-arm");
   LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
   CpuDeadLoop ();
 #else
@@ -9995,6 +10201,7 @@ VtxAutotest (
     if (mVtxReport[0] != 0) {
       LogLine ("SSE42HV-BOOTMENU: vtx-autotest report=%a", mVtxReport);
     }
+    VtxAutotestLogCmosNow ("after-refusal");
     LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
     CpuDeadLoop ();
   }

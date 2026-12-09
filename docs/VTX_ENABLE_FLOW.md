@@ -1,7 +1,11 @@
 # The enable-virtualization flow: three branches, one verified NVRAM bit
 
-**Status:** implemented and host-tested; the Bochs end-to-end arm is described
-in section 7.  No board has run it yet, and nothing in this feature has written
+**Status:** implemented and host-tested.  The full twelve-patch Bochs build
+now carries the ICH7 SPI controller and the `IA32_FEATURE_CONTROL` POST model,
+and the ICH7 controller + the unmodified `VtxReadRom()` agree byte-for-byte in
+the raw and reader arms.  The end-to-end menu flow is still blocked before the
+menu when a PCI SPI controller is instantiated in the emulator; section 6 says
+exactly where.  No board has run it yet, and nothing in this feature has written
 a real CMOS byte.
 
 This page is the contract for the boot manager's `[V]` flow.  The pure code is
@@ -130,14 +134,14 @@ The flow is read-only until step 5: the decision, the ROM read, the analysis
 and the CMOS reads all happen at boot; only `[Y]` reaches the writer.  The
 `[V]` key is the only way in; no timeout and no boot path can trigger it.
 
-## 4. The Bochs model (what was missing, and what was added)
+## 4. The Bochs model (what was missing, what was added, how far it got)
 
 Bochs models the CMOS write: ports `0x70/0x71` and the extended bank
 `0x72/0x73`, plus `cmosimage:` for a persistent 256-byte NVRAM file.  It did
 **not** model the only state in which an offer exists: its
 `allowVmxForFirmware()` unconditionally sets `IA32_FEATURE_CONTROL=0x5`.  Bochs
 patch **0012** (`hw/bochs/patches/0012-feature-control-post-model.patch`) adds
-one env-gated hunk in `cpu/init.cc`:
+the env-gated POST model in `cpu/init.cc` and `cpu/msr.cc`:
 
 | `BX_FEATURE_CONTROL` | `IA32_FEATURE_CONTROL` | what it models |
 |---|---|---|
@@ -145,13 +149,49 @@ one env-gated hunk in `cpu/init.cc`:
 | `locked` | `0x1` (LOCK, no VMXON) | the locked-off state → the offer |
 | `unlocked` | `0x0` | the driver's self-enable (branch A) executes and is read back |
 
-The patch is opt-in and touches `cpu/init.cc`, which patch 0002 already
-modifies, so the series' file count is unchanged.
-
 The ICH7 SPI model (patch 0009) supplies the ROM: `BX_ICH7_SPI=1` and
-`BX_ICH7_SPI_FLASH=<1 MiB AMI-marked fixture>` make rung 0 refuse (SeaBIOS has
-no AMI marker at its top) and rung 1 read the synthetic image, exactly the arm
-`boot-spi` already runs.
+`BX_ICH7_SPI_FLASH=<1 MiB AMI/Award-marked fixture>` make rung 0 refuse
+(SeaBIOS has no AMI marker at its top) and rung 1 read the synthetic image.
+
+**Measured with the full twelve-patch build** (local MSVC x64:
+`baseline 8012eb41a + 0001-0012`, `BX_SUPPORT_VMX=2`, `BX_SUPPORT_SVM=0`; the
+series applied with `git apply`, 0010 after 0009, no conflict):
+
+* **controller arm** (`hw/bochs/spi_probe.py --mode raw`): the emulated ICH7
+  controller returns the 262144-byte SeaBIOS image byte-for-byte
+  (`sha256 1f85b9…7167`), with `rcba=0xfed1c000`, `spibar=0xfed1f020`, the
+  relocation check, the read-only PAGE PROGRAM refusal and the range refusal;
+* **reader arm** (`--mode reader`): the **unmodified** `VtxReadRom()` runs its
+  own ladder inside the guest, reaches **rung 1** (`size=0x100000`,
+  `cycles=0x4001`, `vendor=8086 device=27b8`) and its 1 MiB dump is
+  byte-identical to the synthetic AMI flash
+  (`sha256 41fc06…fdddf`).  The gap named in the previous log ("the local tree
+  has no ICH7 model") is closed at the controller level;
+* **what the full menu did not do:** with `BX_ICH7_SPI=1` (and equally with
+  `BX_AMD_SPI=1`) the release image boots SeaBIOS and DUET but stalls before
+  the first `SSE42HV-BOOTMENU: begin` line; the last device log is
+  `com1: FIFO enabled` / `ELCR2 = 0x00`.  Without a SPI device the same image
+  gets further.  Attempts with 64/128/256-byte `cmosimage`, a seeded-CMOS
+  variant, 2–4 G instructions/s and a stock `OVMF.fd` all stopped before the
+  menu.  This is an emulator/firmware-boot interaction, not a menu-code
+  failure: the old pre-0009 log in `docs/logs/vtx-enable-bochs.txt` reached the
+  menu on the same image format, and the host test still passes.  The exact
+  provenance and evidence are in `docs/logs/vtx-enable-bochs-12patch.txt`.
+
+### The confirm path's TOCTOU guard
+
+The pre-existing "target bytes unchanged since dry run" loop compared
+`Fresh[]` with `Again.Plan.Old[]`, but `Again` had just been rebuilt from
+`Fresh`, so it could never fire.  The shipped confirm path now compares the
+re-decided plan with the boot-time dry-run plan — data byte **and both
+checksum bytes** — and refuses if any index/old/new value differs.  The
+test-only autotest gained mode 3 (mutate the target and recompute its checksum
+after the dry run: the plan comparison must refuse) and mode 4 (drop the first
+checksum write: the read-back must fail and the restore must put the original
+bytes back), plus full 256-byte before/after CMOS logging in every mode.
+These modes are compiled only into the `-DSSE42HV_BOOTMENU_VTX_AUTOTEST`
+build; the Bochs arm that would drive them is the one section 6 says is not
+green.
 
 ## 5. The host test
 
@@ -174,6 +214,15 @@ and two Award images are a local acceptance run, like the analyser's.
 
 ## 6. What is not proven
 
+* **The end-to-end happy path in Bochs.**  The twelve-patch build now has the
+  ICH7 controller (section 4 proves the reader over it byte-for-byte), but the
+  DUET/SeaBIOS boot stalls before the boot menu once a PCI SPI controller is
+  instantiated, so the offer → `[V]`/`[Y]` → write → cold reset → next-boot
+  report sequence has **not** run end to end in emulation.  The host test
+  proves the pure decision/plan/write logic and the raw/reader arms prove the
+  controller and the reader; the adapter path (CMOS ports, dump, reset,
+  attempt marker) is still unproven in the emulator.  That is the honest
+  blocker to clear before the board run, not a reason to skip the tests.
 * **Real NVRAM.**  No board has been written.  P0 makes the first board run
   safe, not proven.
 * **Real flash.**  `VtxReadRom()` first executes on silicon in the board run;
@@ -183,10 +232,10 @@ and two Award images are a local acceptance run, like the analyser's.
   read-back logic) and awaits the SVM KAT gate.
 * **The post-reboot "enabled" case in one Bochs process.**  Bochs' CMOS
   persists across an in-guest cold reset, but the FEATURE_CONTROL model is
-  env-gated per process, so the arm runs boot 1 with `=locked` (write +
-  reset + "reverted" report) and a second boot with `=5`-equivalent state to
-  show the "took effect" branch.  Both are real boots of the shipped code; the
-  second is the state a successful first boot would have produced.
+  env-gated per process, so the intended arm is boot 1 with `=locked` (write +
+  reset + "reverted" report) and a second boot with the `0x5`-equivalent state
+  to show the "took effect" branch.  Neither has been observed yet because of
+  the boot blocker above.
 * **SHA-256 of the dump.**  The dump is written whole and named; the sidecar
   records the verified 16-bit sums, not a SHA-256 (the boot manager has no
   hash library).  The dump itself is the recovery image.
@@ -196,6 +245,10 @@ and two Award images are a local acceptance run, like the analyser's.
 | what | where |
 |---|---|
 | decision/plan/text host test | `tools/bios/test_vtx_enable.py` (CI job `vtx-enable-flow`) |
+| the ICH7 controller, byte-for-byte | `hw/bochs/spi_probe.py --mode raw` (`boot-spi`) |
+| the unmodified `VtxReadRom()` over ICH7, byte-for-byte | `hw/bochs/spi_probe.py --mode reader` (`boot-spi`) |
+| the twelve-patch build and the boot blocker | `docs/logs/vtx-enable-bochs-12patch.txt` |
+| the earlier menu log (pre-0009 tree) | `docs/logs/vtx-enable-bochs.txt` |
 | the driver's self-enable log lines | `docs/logs/` (Bochs `BX_FEATURE_CONTROL=unlocked`) |
-| the full flow in Bochs | see the `bootmenu-vtx` arm in `rig.yml` and the log committed with the change |
+| the full flow in Bochs | **not green**; the `bootmenu-vtx` arm is not committed until it is |
 | the design it implements | `docs/CMOS_TOGGLE_DESIGN.md`, `docs/ROM_SELF_ANALYSIS.md`, `docs/VTX_ROM_ANALYSER.md` |

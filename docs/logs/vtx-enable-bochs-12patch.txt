@@ -1,0 +1,89 @@
+# Enable-virtualization flow - Bochs 12-patch evidence, 2026-12-09
+#
+# Host: local MSVC x64 Bochs 3.1.devel built from tmp/integrate-bochs
+# (baseline 8012eb41ac32fbab381307a0f2debe75a59902d9 + patches 0001-0012,
+# no conflicts), BX_SUPPORT_VMX=2 and BX_SUPPORT_SVM=0.  This tree DOES carry
+# patch 0009 (ICH7 SPI) and patch 0012 (the FEATURE_CONTROL POST model).
+# The binary at bochs/obj-release/bochs.exe contains "BX_ICH7_SPI",
+# "BX_ICH7_SPI_FLASH" and "FEATURE_CONTROL POST model".
+#
+# This is a model.  Bochs never wrote a real NVRAM, no board has been touched,
+# and no ROM is committed.  The flash fixture is the committed synthetic
+# generator's output, not vendor firmware.
+#
+# ===========================================================================
+# 1. The ICH7 SPI controller (patch 0009) is present and reads the real image
+# ===========================================================================
+# Controller arm, `python hw/bochs/spi_probe.py --mode raw` (out/spi-12patch.log):
+#   rom bios.bin-1.16.0 262144 bytes sha256=1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167
+#   payload 1145 bytes, dump at 0x00050000, BX_MEMDUMP delay 1200 ticks
+#   rcba=0xfed1c000 spibar=0xfed1f020
+#   dump sha256=1f85b9b2d2dcaecffe7a6390387e4c3e948f022054fa9cfd767ba9ea2ede7167  (262144)
+#   PASS - the SPI dump is byte-identical to the romimage
+#
+# Reader arm, `--mode reader` (out/spi-reader-12patch.log):
+#   synthetic AMI flash 1048576 bytes sha256=41fc069c235ce57e0a0db6b6d20a81d828adb5e25baecaf65060015541defddf
+#   status=OK rung=1 size=0x100000 cycles=0x4001 rcba=0xfed1c000 spibar=0xfed1f020 vendor=8086 device=27b8
+#   dump  sha256=41fc069c235ce57e0a0db6b6d20a81d828adb5e25baecaf65060015541defddf  (1048576)
+#   PASS - the unmodified VtxReadRom read the flash through rung 1 and the dump is byte-identical
+#
+# That is the gap this round was asked to close at the controller level: the
+# unmodified firmware reader and the emulated ICH7 controller agree end to end.
+#
+# ===========================================================================
+# 2. What is still blocked: the DUET/SeaBIOS boot never reaches the menu with
+#    a PCI SPI controller instantiated
+# ===========================================================================
+# Once BX_ICH7_SPI=1 (or BX_AMD_SPI=1) is set, the release-candidate image
+# boots SeaBIOS and DUET but stalls before the boot menu's first COM1 line
+# (`SSE42HV-BOOTMENU: begin`) in every local run.  The last device log line is
+# typically:
+#   02646863280i[SER   ] com1: FIFO enabled
+#   03110700754i[P2ISA ] write: ELCR2 = 0x00
+# (or `com2: FIFO enabled` / `Switched to scancode set 2`), and no menu marker
+# follows in a 900 s run.  The same image without a SPI device gets further
+# (device log to > 41e9 ticks), so the stall is correlated with the SPI
+# controller's PCI function, not with the flash contents or the menu code.
+# Attempts with the ICH7 backend, the AMD SB backend, a 64/128/256-byte
+# cmosimage, a BX_CMOS_SEED variant, max-ips, and a stock OVMF.fd all stopped
+# before `SSE42HV-BOOTMENU: begin`.  The old pre-0009 log in
+# docs/logs/vtx-enable-bochs.txt reached the menu and logged NOT_LOCKED, which
+# is the control showing the menu itself still runs on that tree.
+#
+# The host test still passes unchanged on this tree:
+#   analysis: target=1 refused=0 cmos=42 bank=2 bit=7 mask=0x80 sums=2 covers=1
+#   PASS  vtx-enable: decision tree, checksum verify, plan, write and text
+#
+# Therefore this round did NOT produce a green happy path in Bochs, and the
+# `bootmenu-vtx` CI arm was NOT added: the instruction is explicit that an arm
+# is committed only after it is green locally.
+#
+# ===========================================================================
+# 3. Code changes made while chasing the gap (compile- and host-test-validated)
+# ===========================================================================
+# hw/release/bootmenu/Sse42HvBootMenu.c:
+#   * The confirm path's TOCTOU test compared the fresh image with the plan
+#     rebuilt from that same fresh image, so it could never fail.  It now
+#     compares the re-decided plan with the boot-time dry-run plan (data byte
+#     and both checksum bytes), which is the guard the design describes.
+#   * Test-only autotest modes 3 (mutate the target and its checksum after the
+#     dry run -> the plan comparison must refuse) and 4 (drop the first
+#     checksum write -> the read-back must fail and the restore must run), plus
+#     full 256-byte before/after CMOS logging in every mode.
+# These are test-build-only except the TOCTOU comparison, which is the shipped
+# guard.  They are compile-validated in the `-DSSE42HV_BOOTMENU_VTX_AUTOTEST=1`
+# build (Sse42HvBootMenu.efi 242560 B sha256=1C64E776767840621AE51BE05259447121E53B01EF44B625E8B78F8DBA863091)
+# and the host test above still passes; the Bochs arm that would exercise the
+# new modes is the one blocked by section 2.
+#
+# ===========================================================================
+# 4. Provenance
+# ===========================================================================
+# Built locally on 2026-12-09 from tmp/integrate-bochs (MSVC VS2019 solution,
+# Release x64).  The tree's working diff adds patches 0009, 0010 and 0011 on
+# top of the staged 0001-0008 and the working-tree 0012; `git apply --check`
+# accepted 0009/0010/0011 after 0009 (0010 depends on 0009) and all three
+# applied without a conflict.  A local experiment added BX_CMOS_SEED /
+# BX_CMOS_SAVE to iodev/cmos.cc and BX_ICH7_SPI_RCBA to pci2isa.cc; neither
+# env was set in the runs above, and neither is proposed for the series.
+# The CI Bochs job applies hw/bochs/patches/series unchanged.
