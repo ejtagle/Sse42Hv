@@ -409,7 +409,7 @@ M1 VMCB no longer sets the bit - see รยง11.
 ### 7.1 What the pinned Bochs actually implements
 
 The harness is a locally patched **Bochs 3.1.devel**, upstream commit
-`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the fourteen-patch series
+`8012eb41ac32fbab381307a0f2debe75a59902d9`, patched by the sixteen-patch series
 in `hw/bochs/patches/`. Its `config.h` (the authoritative build
 configuration) contains:
 
@@ -526,7 +526,7 @@ phase-1 plan so the decisions are legible:**
    dispatcher names an unexpected `EXITCODE` instead, which is the same
    diagnostic for the exits this milestone can produce.*
 
-The fourteen-patch precedent matters: every one of these is the same kind of
+The sixteen-patch precedent matters: every one of these is the same kind of
 change the project already makes to Bochs (remote debugger, S3, Merom model,
 `usbswap`, framebuffer, SPI). The series is the proven way to extend the
 harness; it is not a new risk category.
@@ -1715,7 +1715,179 @@ capture-and-launch and the shared EBS trigger in place, unexercised.
 The honest shape: the MSR half of the OS-facing surface is done and proven; the
 I/O half is written but the harness cannot observe it; the launch is written but
 has no payload to prove it.  The next round's first commit should be the Bochs
-`0014` I/O-intercept patch, because it unblocks items 2 and 4 at once.
+`0014` I/O-intercept patch, because it unblocks items 2 and 4 at once.  **Done as
+`0016-svm-iopm-all-cpl` (the number moved when the ACPI window patch took
+`0015`); section 15 has the measured I/O exit and the new blocker.**
+---
+
+## 15. Phase 5b: the harness fix, the I/O exit, and where the launch still stops
+
+Phase 5 named its blocker precisely: this Bochs consulted the SVM IOPM only from
+`allow_io()`, so the I/O half of M3c could not be observed, and that was the gate
+before the arming step.  This round fixes the model, proves the I/O exit, and
+reaches a new, smaller blocker one step later.  Nothing here is a behaviour
+change in a shipped image: every line is inside `#if SSE42HV_SVM_LAUNCH`, the
+backend is still `SSE42HV_SVM_BACKEND=0`, and the fail-closed refusal is
+unchanged.
+
+### 15.1 The harness patch: `0016-svm-iopm-all-cpl`
+
+The defect is one of **ordering**, and the measurement corrects ง14.3's wording.
+Bochs consults the map from inside `allow_io()`, i.e. **after** the legacy
+permission path has run: the TSS/IOPL check returns `denied` before the map is
+ever read.  Silicon checks the IOPM for every I/O instruction a guest executes,
+at every CPL, and before the protection checks: a mapped port is a `#VMEXIT`,
+never a `#GP`.  Two consequences:
+
+1. a VM86 or `CPL > IOPL` guest whose TSS map denies the port takes `#GP(0)` and
+   never reaches the IOPM;
+2. the CPL-0 case is intercepted only because the permission path is skipped
+   there.  ง14.3's "a CPL-0 guest's `OUT` runs natively" was **not reproduced**
+   (measured below): the `io=0` phase 5 saw was the *VM86* guest, whose VMCB has
+   `TR.Base = 0`, so `allow_io()` answered `denied` and the run stopped before
+   the map.
+
+The patch moves the check to the instruction path, behind `BX_SUPPORT_SVM`:
+
+* all 18 `IN`/`OUT`/`INS`/`OUTS` handlers call `SVM_IO_INTERCEPT()` before
+  `allow_io()`; `allow_io()` keeps only the legacy logic (plus its SVM block, so
+  the old order is still reachable);
+* **opt-in**: `BX_SVM_IOPM_ALL_CPL=1` selects the architectural order; the
+  default is bit-for-bit the pre-patch behaviour, and nothing outside
+  `cpu/io.cc` changes.  The reason is the same one that made 0009/0010/0012
+  opt-in: a change in *when* a guest's I/O exits must not perturb an arm that was
+  measured without it, and no existing arm needs it.
+
+Verified: the series is now **sixteen** patches and applies in order to a fresh
+`8012eb41a` checkout with `git -c core.autocrlf=false apply -p1`; the result is
+39 files changed (36 modified + 3 added), 4111 insertions, 15 deletions.
+`series`/`SHA256SUMS` carry the new entry, and `verify.yml`, `rig.yml`,
+`winpe.yml`, `docs/CI.md`, `docs/wiki/Tools.md`, `hw/bochs/README.md` and this
+document carry the new count.
+
+### 15.2 The I/O exit, proved
+
+M3c's I/O guest is now the CPL-0 guest the control always was: it reads the
+UART's line-status register, then writes its ten-byte marker one `out dx, al` at
+a time, counting what it sent.  The production run leaves the IOPM programmed
+(`0x3F8`-`0x3FF` = `0xFF`); control B clears it and runs the identical guest and
+the identical VMCB.
+
+Measured (`turion64_tyler`, 2 CPUs, the `out/p5b-rig` image, the patched Bochs
+with `BX_SVM_IOPM_ALL_CPL=1`):
+
+```
+[Sse42Hv] SVM M3c I/O: rip=0x3F953000 code=BA FD 03 EC A2 14 41 95 3F BA F8 03 B8 4D 00 00
+[Sse42Hv] SVM: CPU0 I/O #1 OUT port=0x3F8 size=1 value=0x33 len=1 rip=0x3F95301D exitinfo1=0x3F80110
+... #2..#8: the rest of "C-IO-OK" ...
+[Sse42Hv] SVM: CPU0 I/O #9 OUT port=0x3F8 size=1 value=0xA len=1 rip=0x3F95307D exitinfo1=0x3F80110
+[Sse42Hv] SVM M3c: CPU0 (PASS) vmcb=0x3F94C000 hsave=0x3F94D000 exits=8 (msr=7 io=9 hlt=1
+          other=0) msr(r=4 w=3 refused=2 unknown=0) io(r=0 w=9 bytes=9 exit=0x7B run=10
+          hlt=1 other=0/0x0 rip=0x3F95301D..0x3F95307D) efer(entry=0x0 back=0x801)
+          pat=0x70406 gp=2 continue=0xC0DE5678 lsr=0x0 sent=10
+[Sse42Hv] SVM M3c: CPU0 controls A(msrExits=1 eferEntry=0x1000 gp=0) B(ioExits=0 sent=10 lsr=0x0)
+```
+
+| observation | what it proves |
+|---|---|
+| `io(w=9) exit=0x7B` | the CPL-0 `OUT`s were intercepted and **every exit carried `EXITCODE 0x7B`** - the value is read from `VMCB.EXITCODE` and printed, not assumed |
+| `exitinfo1=0x3F80110` on every one | the handler decoded the qualification word: port `0x3F8` (bits 31:16), LEN8 (bit 4), ASIZE32 (bit 8), and advanced RIP by the decoded instruction length (`rip` steps by the 12-byte loop body) |
+| `bytes=9` and `3C-IO-OK` on COM1 | the handler performed the real `IoWrite8` from root mode: those nine bytes are the VMM's writes, not the guest's |
+| `sent=10` | the guest executed all ten `out`s and its own counter saw them |
+| control B `ioExits=0 sent=10`, same guest and VMCB | with the map cleared the identical instructions take **no** exit: the IOPM is load-bearing |
+| `lsr=0x0` in both runs | the UART's transmitter was still busy (THRE clear) when the guest read the LSR: that is device state, so the IN is not gated on it.  The same busy transmitter drops control B's back-to-back native bytes, which is why the control's marker is not on COM1; its evidence is the zero exit count with `sent=10` |
+
+**One open harness question, measured and not explained.**  The *first* I/O
+instruction a guest run executes is not attributed by this harness: no exit, no
+`#GP`, no state change, and the access reaches the device natively.  It was
+measured in two guest layouts (LSR first and OUT first: in both, the first access
+is missing from the exit count and the remaining nine are present), and it is why
+the guest's marker shows nine of its ten bytes.  The same effect is visible in
+control A (`msrExits=1 gp=0` where ง14.4 claimed `2/2`: the first intercepted MSR
+access of that run is the missing one).  It is recorded as an open item, not
+inferred away; the gate requires the attributable evidence above and the log
+names the counts it saw.
+
+### 15.3 The arming step: not reached, and why
+
+The patch did what it was meant to do: **M3c now PASSes** (log above; the DxeMain
+gate prints `SVM M3c: PASS on 1 CPU(s)`).  The next gate in the entry path is the
+MSR/I/O policy KAT, and it now runs for the first time - in phase 5 the M3c
+failure returned before it, so ง14.4's `SVM MSR/IO policy: PASS` was never
+measured on the harness:
+
+```
+[Sse42Hv] SVM MSR/IO policy: FAIL - 80/83 cases, first failure msr-row
+[Sse42Hv] REFUSAL: stage=SVM MSR/IO policy test ... the MSRPM/IOPM policy table
+          failed 3 of 83 cases (first: msr-row)
+```
+
+Three of the 83 KAT cases disagree with `mSvmMsrPolicy[]`/`SvmMsrPolicyLookup()`.
+The run refuses there, which is the fail-closed behaviour the gate is for, so the
+deferred launch is **not armed** and `SvmDeferredLaunch()` is never called.  The
+arming code itself is unchanged from phase 5 and carries this round's proof
+hooks, none of them exercised yet:
+
+* `SvmHostCheckRelocatedCall()` calls `SvmHostCopyProbe()` through
+  `SvmHostRelocated()` and checks that the returned RIP lies inside the copy (the
+  same call the ExitBootServices wrapper makes for `SvmDeferredLaunch`);
+* `SvmDeferredLaunch()` records its own entry RIP and whether it is in the copy,
+  and the first `#VMEXIT` of a launched guest reports the exit path's RIP and
+  copy membership;
+* the `gBS->ExitBootServices` trigger checks the copy-sync manifest (`drift=0`)
+  immediately before the relocated call and prints both addresses;
+* `SvmRunIdentityMapTest()` installs the identity PML4 as the host CR3, runs a
+  guest that loads its own CR3 and sets `CR0.PG`, and requires the CPUID and HLT
+  exits to be handled while `CR3` is still the PML4 (with the guest's marker
+  written after paging came on) - the SVM-specific piece that has no VT-x
+  counterpart.
+
+**The single next gap**: three rows of the MSR/I/O policy KAT.  It is a pure
+table test (no VMRUN, no hardware), so it is the cheapest possible next step; the
+arming step, the identity-map test and M3 all sit behind it.
+
+### 15.4 M3
+
+**Not reached.**  The marker is still not from the payload.  The CI launcher's
+Depex (`gSse42HvProtocolGuid`, installed by the test-only publish) is satisfied
+only after the arming step, and the arming step is behind the failing policy KAT,
+so the launcher is never dispatched on this image and no `CI-LAUNCHER:` line
+appears.  Phase 5's two "known non-starters" are therefore still open in the same
+order: (1) the policy KAT, (2) the I/O dependency, which is now *proved* rather
+than suspected - with the UART blocks intercepted at CPL 0, the launcher's own
+`CiPutC`/LSR polling would take `EXITCODE 0x7B` and be served by the handler.
+
+### 15.5 Bochs versus silicon after this round
+
+| # | divergence | state |
+|---|---|---|
+| 1 | the harness MSRPM layout is linear, not the APM's four blocks | **open**; the encoder programs both placements (ง14.3 item 1) |
+| 2 | the IOPM is consulted inside `allow_io()`, after the legacy permission path | **retired by 0016 when `BX_SVM_IOPM_ALL_CPL=1`**; the default keeps the old order, so the divergence is off, not removed |
+| 3 | the harness has an HSAVE-corruption detector; silicon does not | open, and load-bearing (ง14.3 item 3) |
+| 4 | `TLB_CONTROL` is ignored | open (ง13.5 item 1) |
+| 5 | the first I/O instruction of a guest run is not attributed | **open, new this round** (ง15.2) |
+
+ง14.3's item 2 is the one this round corrects: the harness does consult the map
+for a CPL-0 guest (measured: nine `OUT`s exited at CPL 0); what it gets wrong is
+the *order* relative to the legacy path, and that is what 0016 fixes.
+
+### 15.6 The trimmed parity list
+
+| # | item | state after phase 5b |
+|---|---|---|
+| 1 | `VMLOAD`/`VMSAVE` + `STGI`/`CLGI` sequencing | open - the next OS-facing gap |
+| 2 | MSRPM + IOPM policy and handlers | **done**; the I/O exit is proved and the harness ordering is fixed; the TSC offset and the PM1_CNT row remain |
+| 3 | CPUID overlay reuse | open (the intercept exists and forwards to hardware) |
+| 4 | Deferred launch at EBS | built and hooked; **blocked by the MSR/I/O policy KAT** (3/83), which is the single next gap |
+| 5 | AP park + SIPI | open (design risk) |
+| 6 | MADT for the vCPUs | open |
+| 7 | S3 re-arm | open; the PM1_CNT row belongs here |
+| 8 | Guest self-test | open |
+| 9 | KAT parity | the MSR/I/O policy KAT is 80/83 and is the gate that matters now; CR table (35) green; register canary and AP-park KAT open |
+| 10 | `boot-svm-k8` CI arm | open, and cheap once 4 is exercised |
+| 11 | Flip `SSE42HV_SVM_BACKEND=1` | open by design |
+| 12 | First silicon K8 rev F | open |
+
 ---
 
 ## Appendix A: evidence collected in this round
@@ -1777,7 +1949,7 @@ rows; every number is from a run of the image named beside it.
   cross-check: <https://raw.githubusercontent.com/qemu/qemu/master/target/i386/svm.h>.
 * KVM unit test for nested SVM `EFER.SVME` on VMRUN:
   <https://kernel.googlesource.com/pub/scm/virt/kvm/kvm-unit-tests/+/refs/heads/svm%5e%21>.
-* `hw/bochs/README.md` for the pinned Bochs baseline and the fourteen-patch
+* `hw/bochs/README.md` for the pinned Bochs baseline and the sixteen-patch
   series.
 * `docs/ISA_BASELINE.md` for the root-code ISA contract (AMD targets are
   covered in the new AMD section).

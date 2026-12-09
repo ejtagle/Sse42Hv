@@ -44,14 +44,14 @@ jobs:
       # ---------------------------------------------------------------------
       # The Bochs series is platform-neutral: patch 0001 selects the Win32
       # named pipe or the POSIX Unix-domain socket at compile time, and the
-      # other fourteen patches are guest I/O ports, firmware state, a CPU-model
+      # other fifteen patches are guest I/O ports, firmware state, a CPU-model
       # table, a debugger command, plain C++, the ICH7 SPI controller model,
       # the AMD SB/nVidia MCP SPI models, the SVM host-state/intercept fix,
-      # the FEATURE_CONTROL POST model, the CMOS/NVRAM persistence model,
-      # the usbswap idle-queue fix and the ACPI PCI-window fix.
-      # Applying the same fifteen patch files on Linux therefore proves the
-      # POSIX branch of the series as well as the Win32 one.
-      - name: Bochs patches (15 of 15) apply to the pinned baseline 8012eb41a
+      # the FEATURE_CONTROL POST model, the CMOS/NVRAM persistence model and
+      # the usbswap idle-queue fix.
+      # Applying the same sixteen patch files on Linux therefore proves the POSIX
+      # branch of the series as well as the Win32 one.
+      - name: Bochs patches (16 of 16) apply to the pinned baseline 8012eb41a
         run: |
           set -euo pipefail
           BOCHS_SHA=8012eb41ac32fbab381307a0f2debe75a59902d9
@@ -68,7 +68,7 @@ jobs:
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
 
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 15 || { echo "expected 15 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 16 || { echo "expected 16 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             # git -C changes the directory, so the patch path must be absolute.
@@ -99,11 +99,11 @@ jobs:
           # minutes later.
           changed="$(git -C "$work/bochs" diff --name-only | wc -l)"
           added="$(git -C "$work/bochs" ls-files --others --exclude-standard | wc -l)"
-          test "$changed" -eq 35 || { echo "patched tree changes $changed files, expected 35"; git -C "$work/bochs" diff --name-only; exit 1; }
+          test "$changed" -eq 36 || { echo "patched tree changes $changed files, expected 36"; git -C "$work/bochs" diff --name-only; exit 1; }
           test "$added" -eq 3 || { echo "patched tree adds $added files, expected 3"; git -C "$work/bochs" ls-files --others --exclude-standard; exit 1; }
-          echo "Bochs patch series: 15/15 applied, 35 source files changed, 3 added (38 files, README section 2)"
+          echo "Bochs patch series: 16/16 applied, 36 source files changed, 3 added (39 files, README section 2)"
 
-      - name: DUET patches (7 of 7) apply to edk2-stable201808 cb5f4f45
+      - name: DUET patches (8 of 8) apply to edk2-stable201808 cb5f4f45
         run: |
           set -euo pipefail
           EDK2_SHA=cb5f4f45ce1fca390b99dae5c42b9c4c8b53deea

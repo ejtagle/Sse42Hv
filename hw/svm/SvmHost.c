@@ -110,6 +110,12 @@ STATIC BOOLEAN               mSvmDeferredArmed = FALSE;
 // mSvmExitStats; these are the launch-specific facts that only this file knows.
 //
 STATIC BOOLEAN  mSvmLaunchEntered = FALSE;
+STATIC UINT64   mSvmLaunchEntryRip = 0;
+STATIC UINT32   mSvmLaunchEntryInCopy = 0;
+STATIC UINT64   mSvmLastExitRip = 0;
+STATIC UINT32   mSvmLastExitInCopy = 0;
+STATIC UINT64   mSvmExitPathCopyHits = 0;
+STATIC UINT64   mSvmExitPathOriginalHits = 0;
 STATIC UINT64   mSvmLaunchGuestRip = 0;
 STATIC UINT64   mSvmLaunchGuestRsp = 0;
 STATIC UINT64   mSvmLaunchGuestCr3 = 0;
@@ -154,6 +160,39 @@ SvmHostReady (
 }
 
 /**
+  The value of RIP at the call site.  This is how "the code that ran is the
+  copy" is decided: the copy has its own absolute addresses, so a function
+  invoked through SvmHostRelocated() reports an address inside
+  [copy, copy + size), and the same function invoked directly reports one inside
+  the DXE image.  (Non-PIC code cannot tell the two apart from a symbol's
+  address; only the running RIP can.)
+**/
+STATIC
+UINT64
+SvmCurrentRip (
+  VOID
+  )
+{
+  UINT64  Rip;
+
+  __asm__ __volatile__ ("lea 0(%%rip), %0" : "=r" (Rip));
+  return Rip;
+}
+
+/**
+  Return the RIP this function is executing at, as a value.  Called through
+  SvmHostRelocated() it answers from the relocated copy; called directly it
+  answers from the DXE image.  No data is touched, so the copy needs no sync.
+**/
+UINT64
+SvmHostCopyProbe (
+  VOID
+  )
+{
+  return SvmCurrentRip ();
+}
+
+/**
   Map an address in the ORIGINAL image into the relocated copy.
 **/
 UINTN
@@ -169,6 +208,58 @@ SvmHostRelocated (
     return Address;
   }
   return (UINTN)(mSvmRelocatedBase + (Address - (UINTN)mSvmOriginalBase));
+}
+
+/**
+  Call SvmHostCopyProbe() through the relocated address and report where it ran.
+  This is the arming step's proof that the same call the ExitBootServices
+  wrapper makes - SvmHostRelocated (SvmDeferredLaunch) - lands in the copy, and
+  it is done while a failure can still be reported instead of after boot
+  services are gone.
+
+  @param[out] RanAt     The RIP the probe executed at.
+  @param[out] Expected  SvmHostRelocated (SvmHostCopyProbe).
+  @param[out] Original  SvmHostCopyProbe in the DXE image.
+  @retval EFI_SUCCESS     RanAt is inside the relocated copy.
+  @retval EFI_NOT_READY   No copy, or the probe did not move.
+  @retval EFI_DEVICE_ERROR The call ran outside the copy.
+**/
+EFI_STATUS
+SvmHostCheckRelocatedCall (
+  OUT UINT64  *RanAt,
+  OUT UINT64  *Expected,
+  OUT UINT64  *Original
+  )
+{
+  typedef UINT64 (*SVM_COPY_PROBE_FN) (VOID);
+  SVM_COPY_PROBE_FN  Probe;
+  UINT64             Ran;
+  UINT64             Expect;
+  UINT64             Orig;
+
+  Orig   = (UINT64)(UINTN)SvmHostCopyProbe;
+  Expect = (UINT64)SvmHostRelocated ((UINTN)SvmHostCopyProbe);
+  Probe  = (SVM_COPY_PROBE_FN)(UINTN)Expect;
+  Ran    = Probe ();
+
+  if (RanAt != NULL) {
+    *RanAt = Ran;
+  }
+  if (Expected != NULL) {
+    *Expected = Expect;
+  }
+  if (Original != NULL) {
+    *Original = Orig;
+  }
+
+  if ((mSvmRelocatedBase == 0) || (Expect == Orig)) {
+    return EFI_NOT_READY;
+  }
+  if ((Ran < (UINT64)mSvmRelocatedBase) ||
+      (Ran >= (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize))) {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
 }
 
 /**
@@ -429,6 +520,31 @@ SvmArmDeferredLaunch (
     return Status;
   }
 
+  //
+  // Prove the relocated-address call before anything depends on it: the same
+  // mechanism the ExitBootServices wrapper uses to enter SvmDeferredLaunch.
+  //
+  {
+    UINT64  RanAt;
+    UINT64  Expected;
+    UINT64  Original;
+    UINT64  EntryRip;
+
+    Status = SvmHostCheckRelocatedCall (&RanAt, &Expected, &Original);
+    EntryRip = (UINT64)(UINTN)SvmDeferredLaunch;
+    DEBUG ((EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
+            "[Sse42Hv] SVM: relocated call %a - probe ran at 0x%Lx, copy "
+            "0x%Lx..0x%Lx, original 0x%Lx; SvmDeferredLaunch 0x%Lx relocates to "
+            "0x%Lx\n",
+            EFI_ERROR (Status) ? "FAILED" : "PASS", RanAt,
+            (UINT64)mSvmRelocatedBase,
+            (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize), Original,
+            EntryRip, (UINT64)SvmHostRelocated ((UINTN)EntryRip)));
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+
   CpuIndex = 0;
   Status   = SvmVcpuPrepareForLaunch (CpuIndex);
   if (EFI_ERROR (Status)) {
@@ -642,6 +758,12 @@ SvmDeferredLaunch (
     return EFI_NOT_READY;
   }
 
+  mSvmLaunchEntryRip = SvmCurrentRip ();
+  mSvmLaunchEntryInCopy = (UINT32)((mSvmRelocatedBase != 0) &&
+                                   (mSvmLaunchEntryRip >= (UINT64)mSvmRelocatedBase) &&
+                                   (mSvmLaunchEntryRip <
+                                    (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize)));
+
   CpuIndex = 0;
   Vcpu     = &gSvmVcpu[CpuIndex];
   Vmcb     = Vcpu->Vmcb;
@@ -676,8 +798,10 @@ SvmDeferredLaunch (
   mSvmLaunchExitCount = 0;
 
   DEBUG ((DEBUG_INFO,
-          "[Sse42Hv] SVM: deferred launch - guest rip=0x%Lx cr3=0x%Lx, host "
-          "identity CR3=0x%Lx, VMCB=0x%Lx, exit path copy=0x%Lx..0x%Lx\n",
+          "[Sse42Hv] SVM: deferred launch - entry rip=0x%Lx (in copy=%u), "
+          "guest rip=0x%Lx cr3=0x%Lx, host identity CR3=0x%Lx, VMCB=0x%Lx, "
+          "exit path copy=0x%Lx..0x%Lx\n",
+          mSvmLaunchEntryRip, mSvmLaunchEntryInCopy,
           mSvmLaunchGuestRip, (UINT64)mSvmGuestCr3,
           (UINT64)mSvmPml4Physical, (UINT64)Vcpu->Published.VmcbPhysical,
           (UINT64)mSvmRelocatedBase,
@@ -731,6 +855,22 @@ SvmLaunchNoteExit (
   IN UINT32  ExitCode
   )
 {
+  //
+  // Where did the exit path itself run?  This reads RIP, not a symbol, so it
+  // answers for the copy and the DXE image alike; it is evidence for every exit
+  // (the identity-map test uses it too), not only for a launched guest.
+  //
+  mSvmLastExitRip    = SvmCurrentRip ();
+  mSvmLastExitInCopy = (UINT32)((mSvmRelocatedBase != 0) &&
+                                (mSvmLastExitRip >= (UINT64)mSvmRelocatedBase) &&
+                                (mSvmLastExitRip <
+                                 (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize)));
+  if (mSvmLastExitInCopy) {
+    mSvmExitPathCopyHits++;
+  } else {
+    mSvmExitPathOriginalHits++;
+  }
+
   if (!mSvmLaunchEntered) {
     return;
   }
@@ -740,9 +880,31 @@ SvmLaunchNoteExit (
                                               SVM_VMCB_SAVE_RIP);
     DEBUG ((DEBUG_INFO,
             "[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x%x - exit path "
-            "at 0x%Lx (copy base 0x%Lx), host CR3=0x%Lx, guest CR3=0x%Lx\n",
-            ExitCode, mSvmLaunchHsavedRip, (UINT64)mSvmRelocatedBase,
-            (UINT64)AsmReadCr3 (), mSvmLaunchGuestCr3));
+            "rip=0x%Lx (in copy=%u, copy 0x%Lx..0x%Lx), HSAVE rip=0x%Lx, host "
+            "CR3=0x%Lx, guest CR3=0x%Lx\n",
+            ExitCode, mSvmLastExitRip, mSvmLastExitInCopy,
+            (UINT64)mSvmRelocatedBase,
+            (UINT64)(mSvmRelocatedBase + mSvmRelocatedSize),
+            mSvmLaunchHsavedRip, (UINT64)AsmReadCr3 (), mSvmLaunchGuestCr3));
+  }
+}
+
+/**
+  The exit path's own address evidence: the RIP of the most recent exit-path
+  entry and whether it was inside the relocated copy.  Before a launch the
+  dispatcher runs from the DXE image, so InCopy is 0; after one it must be 1.
+**/
+VOID
+SvmHostExitPathEvidence (
+  OUT UINT64  *Rip,
+  OUT UINT32  *InCopy
+  )
+{
+  if (Rip != NULL) {
+    *Rip = mSvmLastExitRip;
+  }
+  if (InCopy != NULL) {
+    *InCopy = mSvmLastExitInCopy;
   }
 }
 
@@ -795,6 +957,23 @@ SvmHostSyncScalar (IN VOID *Variable, IN UINTN Size) { (VOID)Variable; (VOID)Siz
 
 UINTN
 SvmHostCheckCopySync (VOID) { return 0; }
+
+EFI_STATUS
+SvmHostCheckRelocatedCall (OUT UINT64 *RanAt, OUT UINT64 *Expected,
+                           OUT UINT64 *Original)
+{
+  if (RanAt != NULL) { *RanAt = 0; }
+  if (Expected != NULL) { *Expected = 0; }
+  if (Original != NULL) { *Original = 0; }
+  return EFI_UNSUPPORTED;
+}
+
+VOID
+SvmHostExitPathEvidence (OUT UINT64 *Rip, OUT UINT32 *InCopy)
+{
+  if (Rip != NULL) { *Rip = 0; }
+  if (InCopy != NULL) { *InCopy = 0; }
+}
 
 EFI_STATUS
 SvmHostPrepare (IN EFI_HANDLE ImageHandle)

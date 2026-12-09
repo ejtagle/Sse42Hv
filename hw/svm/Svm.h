@@ -1300,6 +1300,13 @@ typedef struct {
   UINT32      IoReadExits;
   UINT32      IoWriteExits;
   UINT32      IoBytes;
+  UINT32      IoExitCode;        ///< the exit code the handler decoded (must be 0x7B)
+  UINT32      IoRunExits;        ///< every exit the I/O run took
+  UINT32      IoRunHlt;          ///< of which HLT
+  UINT32      IoRunOther;        ///< of which anything else (a stop)
+  UINT32      IoRunOtherCode;    ///< the first other EXITCODE, when there was one
+  UINT64      IoFirstRip;        ///< the first I/O exit's guest RIP
+  UINT64      IoLastRip;         ///< the last I/O exit's guest RIP
   BOOLEAN     EferShadowed;      ///< the guest read back what it wrote, not the host's
   BOOLEAN     MsrRefused;        ///< both SVM-control accesses became #GP(0)
   BOOLEAN     IoEmulated;        ///< every marker byte went through the handler
@@ -1318,6 +1325,7 @@ typedef struct {
   BOOLEAN     ControlBRan;
   UINT32      ControlBIoExits;
   UINT64      ControlBIoSent;
+  UINT64      ControlBLsr;       ///< its own native IN of the LSR
 } SVM_M3C_RESULT;
 
 extern SVM_VCPU  gSvmVcpu[SVM_MAX_VCPU];
@@ -1498,6 +1506,56 @@ SvmRunMsrIoGuestTestAllCpus (
   OUT SVM_M3C_RESULT  *Results,
   OUT UINTN           *CpuCount
   );
+
+//
+// The host identity map under a guest that owns its paging (phase 5).  This is
+// the piece VT-x does not have: the host CR3 is whatever the driver installed,
+// so the exit path has to stay mapped after the guest replaces CR3 with its own
+// tables.  The evidence is the run itself - the exit path handled a CPUID exit
+// (whose handler decoded the instruction through the GUEST's tables) and a HLT
+// exit while CR3 was the identity PML4, the guest wrote its marker after it had
+// paging on, and HSAVE reloaded the PML4 on every exit.
+//
+typedef struct {
+  BOOLEAN     Attempted;
+  EFI_STATUS  Status;
+  UINT32      CpuIndex;
+  UINT64      HostCr3Before;     ///< the firmware's CR3, restored afterwards
+  UINT64      HostCr3During;     ///< the identity PML4 the host ran on
+  UINT64      HostCr3After;      ///< HSAVE's reload, after both exits
+  UINT64      GuestCr3;          ///< the guest's own tables (VMCB.Save.Cr3)
+  UINT64      GuestMarker;       ///< written by the guest after paging came on
+  UINT32      Exits;
+  UINT32      CpuidExits;        ///< EXITCODE 0x72
+  UINT32      HltExits;          ///< EXITCODE 0x78
+  UINT32      OtherExits;        ///< anything else: a fault the test must not hide
+  UINT64      ExitPathRip;       ///< the exit path's own RIP (the dispatcher's)
+  UINT32      ExitPathInCopy;    ///< 1 = the exit path ran from the relocated copy
+} SVM_IDMAP_RESULT;
+
+/**
+  Prove the host identity map under a guest that changes CR3.
+
+  The guest starts unpaged, loads its own page tables, sets CR4.PAE and CR0.PG
+  (so from then on its own translation is live), executes CPUID - an intercept
+  whose handler has to fetch the instruction through the guest's tables and then
+  write the VMCB and read its own state, i.e. through the HOST's map - writes a
+  marker, and halts.  The driver installs the identity PML4 as CR3 for the run
+  and checks that it is still the live CR3 inside the exit path (HSAVE reload)
+  and after it.
+
+  With no identity map the first instruction fetch after #VMEXIT would fault:
+  the relocated copy's linear addresses are not in the firmware's tables.
+
+  @param[out] Result  The evidence record.
+  @retval EFI_SUCCESS        Every check passed.
+  @retval EFI_NOT_READY      The relocated copy or the PML4 does not exist.
+  @retval other              The guest did not complete its own sequence.
+**/
+EFI_STATUS
+SvmRunIdentityMapTest (
+  OUT SVM_IDMAP_RESULT  *Result
+  );
 #endif // SSE42HV_SVM_LAUNCH
 
 //
@@ -1564,6 +1622,31 @@ SvmHostImagePhysical (
 UINTN
 SvmHostRelocated (
   IN UINTN  Address
+  );
+
+/**
+  Call SvmHostCopyProbe() through the relocated address and report where the
+  code actually ran.  The probe returns its own RIP, so a call that landed in
+  the copy answers with an address inside [copy, copy + size); the original
+  would answer with one inside the DXE image.  This is the proof that the
+  ExitBootServices wrapper's SvmHostRelocated (SvmDeferredLaunch) call is the
+  same mechanism, exercised while a failure can still be reported.
+**/
+EFI_STATUS
+SvmHostCheckRelocatedCall (
+  OUT UINT64  *RanAt,
+  OUT UINT64  *Expected,
+  OUT UINT64  *Original
+  );
+
+/**
+  The RIP of the most recent exit-path entry (the C dispatcher, as it runs from
+  the relocated copy after a launch) and whether it was inside the copy.
+**/
+VOID
+SvmHostExitPathEvidence (
+  OUT UINT64  *Rip,
+  OUT UINT32  *InCopy
   );
 
 /**
