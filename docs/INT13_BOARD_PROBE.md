@@ -191,11 +191,11 @@ break this firmware's own uses:
 |---|---|---|
 | read `\Sse42HvDxe.efi`, the menu, the config, `\EFIVAR.BIN` | boot services | INT13 `BlockIo` |
 | the install **source** (this boot medium) | boot services | INT13 `BlockIo` |
-| the install **target** (internal GPT disk) | boot services | the target's own EFI driver - DUET's native ATA/AHCI stack, not INT13 |
+| the install **target** (internal GPT disk) | boot services | the **same** INT13 `BlockIo` - the BIOS exposes the internal disk too; the FV has no native ATA/AHCI driver |
 | the OS's disks after handoff | runtime | the OS's drivers, never ours |
 
 The single-INT13-path design therefore remains viable: no hotplug, no post-EBS
-use, and a native driver for the install target.  Adding our own USB stack
+use.  Adding our own USB stack
 would be the wrong fix - a native USB driver binding clears the EHCI legacy
 (port-routing) bit and can take the controller away from the BIOS, which is
 the path that booted us.
@@ -226,3 +226,52 @@ P5G41T-M LX, with the stick still plugged in.  The interesting lines are the
 `unchanged` or `RE-ENUMERATED`.  That single photo settles the drive number,
 the EDD support and the re-enumeration question, none of which need a serial
 port.
+
+## 8. Duplicate block producers: the rule and the shipped reality
+
+The concern is real in principle: if a native ATA/AHCI/SCSI driver and the
+INT13 driver both expose the *same* internal disk, the firmware has two
+`EFI_BLOCK_IO` handles, two caches and one disk.  In the installer that is a
+corruption risk, because a write through one path followed by a read through
+the other can return stale sectors.
+
+**The shipped firmware volume does not have that pair.**  Its only block
+producer is `Int13BlockIoDxe`: the native USB host controllers, USB
+mass-storage, ATA/AHCI/SCSI and floppy drivers were removed by patch 0008.
+The volume contains `INT13: disk 0x...` and none of the strings
+`AtaAtapiPassThru`, `AtaBus`, `Ahci`, `ScsiBus`, `UsbMassStorage`,
+`Uhci`, `Ehci` or `Xhci`.  `tools/fv_block_producers.py` asserts that
+in `verify.yml`, so re-adding a native block driver is a red check rather
+than a silent duplicate.
+
+**The rule if a native path ever returns** is one `BlockIo` per physical
+medium, produced by the best available path, and the match must be by
+**content**, not drive number or geometry:
+
+1. enumerate the INT13 drive numbers;
+2. read sector 0 of each and compare it byte-for-byte with sector 0 of every
+   natively-enumerated disk at the same absolute LBA (the same comparison
+   `NvAtaFindStore` already uses);
+3. on a match, do not publish the INT13 device - the native path owns that
+   medium;
+4. on no match (the USB stick against the ATA channels), publish it.
+
+The geometry test is not enough: a BIOS will report the same CHS for a USB
+stick and an ATA disk, and drive numbers differ per board.  The content
+comparison is self-configuring in both directions.
+
+**Which path owns the USB stick when a native USB stack exists:** the native
+one would bind the controller and clear the EHCI legacy (port-routing) bit,
+which is the BIOS emulation that booted us.  That is why the design forbids
+re-adding a native USB stack: it does not just duplicate the stick, it can
+kill the INT13 path.  If such a stack were ever added, INT13 must stand down
+for the stick by the same content match - but the honest answer is not to add
+it.
+
+**What the volume list looks like:**
+
+| producers | list |
+|---|---|
+| INT13 only (**what ships**) | one volume per BIOS drive number; the boot stick and the internal disk each appear once |
+| native only | one volume per native driver; the BIOS drive-number mapping is irrelevant |
+| both | **duplicates unless the content match above runs first**; that configuration is why the guard exists and is not shipped |

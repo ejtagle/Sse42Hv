@@ -37,21 +37,24 @@
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
+
+
 //
-// Enough for the real-mode thunk, the 3-byte INT stub, the 0x42-byte EDD
-// parameter block, a 512-byte bounce buffer and a stack, all in ONE below-1MB
-// allocation that is itself inside one 64 KB block.  Two pages cannot straddle
-// a 64 KB boundary below 1 MB (an allocation ending at 1 MB has at most
-// 0xE000 offset when its base is page-aligned), which is what the SS:SP
-// computation below relies on.
+// The real-mode thunk gets the same one-page layout Int13BlockIoDxe uses:
+// AsmPrepareThunk16's code at the base, the 3-byte INT stub at 0xF00 and the
+// stack at the page end, so code and stack are in the same 64 KB block.  The
+// EDD packet, parameter block and bounce buffer live in a separate below-1MB
+// allocation; keeping them out of the thunk page is what makes the SS:SP
+// arithmetic identical to the proven driver.
 //
-#define INT13_PROBE_PAGES       2
-#define INT13_PROBE_DRIVES      20
-#define INT13_PROBE_STUB_OFFSET 0x130
-#define INT13_PROBE_PACKET_OFFSET 0x140
-#define INT13_PROBE_PARAM_OFFSET 0x160
-#define INT13_PROBE_BOUNCE_OFFSET 0x1B0
-#define INT13_PROBE_STACK_OFFSET 0x1FF0
+#define INT13_PROBE_PAGES        1
+#define INT13_PROBE_DATA_PAGES   2
+#define INT13_PROBE_DRIVES       20
+#define INT13_PROBE_STUB_OFFSET  0xF00
+#define INT13_PROBE_PACKET_OFFSET 0x000
+#define INT13_PROBE_PARAM_OFFSET 0x020
+#define INT13_PROBE_BOUNCE_OFFSET 0x080
+#define INT13_PROBE_STACK_OFFSET 0xFFE
 
 #pragma pack(1)
 typedef struct {
@@ -84,6 +87,7 @@ STATIC CONST UINT8  mProbeDrives[INT13_PROBE_DRIVES] = {
 
 STATIC THUNK_CONTEXT            mThunk;
 STATIC UINT8                    *mLowBuffer;
+STATIC UINT8                    *mDataBuffer;
 STATIC UINT8                    *mStub;
 STATIC INT13_PROBE_EDD_PACKET   *mPacket;
 STATIC INT13_PROBE_EDD_PARAMS   *mParams;
@@ -93,6 +97,7 @@ STATIC BOOLEAN                  mThunkReady;
 STATIC BOOLEAN                  mAttempted;
 STATIC BOOLEAN                  mDone;
 STATIC BOOLEAN                  mReenumerated;
+
 STATIC CHAR8                    mStatus[64];
 STATIC INT13_PROBE_DRIVE        mDrives[INT13_PROBE_DRIVES];
 STATIC UINTN                    mDriveCount;
@@ -196,6 +201,7 @@ Int13ProbeInit (
   mAttempted = TRUE;
   Size       = EFI_PAGES_TO_SIZE (INT13_PROBE_PAGES);
 
+
   if (mLowBuffer == NULL) {
     Base = 0x100000;
     Status = gBS->AllocatePages (
@@ -205,12 +211,29 @@ Int13ProbeInit (
                     &Base
                     );
     if (EFI_ERROR (Status)) {
-      AsciiSPrint (mStatus, sizeof (mStatus), "no memory below 1 MB (%r)", Status);
+      AsciiSPrint (mStatus, sizeof (mStatus), "no thunk memory below 1 MB (%r)", Status);
       return FALSE;
     }
 
     mLowBuffer = (UINT8 *) (UINTN) Base;
     ZeroMem (mLowBuffer, Size);
+  }
+
+  if (mDataBuffer == NULL) {
+    Base = 0x100000;
+    Status = gBS->AllocatePages (
+                    AllocateMaxAddress,
+                    EfiBootServicesData,
+                    INT13_PROBE_DATA_PAGES,
+                    &Base
+                    );
+    if (EFI_ERROR (Status)) {
+      AsciiSPrint (mStatus, sizeof (mStatus), "no data memory below 1 MB (%r)", Status);
+      return FALSE;
+    }
+
+    mDataBuffer = (UINT8 *) (UINTN) Base;
+    ZeroMem (mDataBuffer, EFI_PAGES_TO_SIZE (INT13_PROBE_DATA_PAGES));
   }
 
   AsmGetThunk16Properties (&RealModeBufferSize, &ExtraStackSize);
@@ -224,11 +247,18 @@ Int13ProbeInit (
   mThunk.RealModeBufferSize = EFI_PAGES_TO_SIZE (INT13_PROBE_PAGES);
   mThunk.ThunkAttributes    = 0;
   AsmPrepareThunk16 (&mThunk);
+  //
+  // AsmThunk16() reads the register set from RealModeState; AsmPrepareThunk16()
+  // does not initialise the pointer, so leaving it NULL makes the first call
+  // read address 0 - the hang this probe originally caused on the first CI
+  // arm.  It is set once; Int13ProbeCall() overwrites the structure per call.
+  //
+  mThunk.RealModeState = &mRealModeState;
 
   mStub   = mLowBuffer + INT13_PROBE_STUB_OFFSET;
-  mPacket = (INT13_PROBE_EDD_PACKET *) (mLowBuffer + INT13_PROBE_PACKET_OFFSET);
-  mParams = (INT13_PROBE_EDD_PARAMS *) (mLowBuffer + INT13_PROBE_PARAM_OFFSET);
-  mBounce = mLowBuffer + INT13_PROBE_BOUNCE_OFFSET;
+  mPacket = (INT13_PROBE_EDD_PACKET *) (mDataBuffer + INT13_PROBE_PACKET_OFFSET);
+  mParams = (INT13_PROBE_EDD_PARAMS *) (mDataBuffer + INT13_PROBE_PARAM_OFFSET);
+  mBounce = mDataBuffer + INT13_PROBE_BOUNCE_OFFSET;
 
   //
   // Two useful constants for the reader: the stub is an INT instruction plus
@@ -407,8 +437,21 @@ Int13ProbeReadZero (
   ZeroMem (mBounce, 512);
 
   //
+  // Never read a floppy-type drive (AH=15h type 1/2): with no medium in the
+  // drive, SeaBIOS's floppy handler can spin for its motor timeout and the
+  // menu's start-up would wait for it.  A USB stick the BIOS calls a floppy is
+  // reported by its AH=15h/41h/48h facts; the block driver's own enumeration
+  // is the place that decides whether it is usable.
+  //
+  if (Result->TypeKnown &&
+      ((Result->Type == 0x01) || (Result->Type == 0x02)))
+  {
+    return;
+  }
+
+  //
   // Do not read a drive number the BIOS does not even claim.  AH=02h on an
-  // absent floppy can spin for its timeout, and four of those turn the menu's
+  // absent drive can spin for its timeout, and four of those turn the menu's
   // start-up into a multi-second wait.  A silent number is reported as
   // "r=--/--", which is the truthful answer.  A real fixed disk (type 3/4)
   // without EDD still gets the CHS read, exactly the population
@@ -553,7 +596,17 @@ Int13ProbeRun (
     if (mDrives[mDriveCount].EddSignature && mDrives[mDriveCount].Extended) {
       Int13ProbeParameters (Drive, &mDrives[mDriveCount]);
     }
-    Int13ProbeGeometry (Drive, &mDrives[mDriveCount]);
+    //
+    // AH=08h is asked only when EDD did not already describe the drive, and
+    // never for a floppy-type number: SeaBIOS's AH=08h on an absent floppy can
+    // spin waiting for the controller, which is exactly the hang the first
+    // CI arm hit.  The driver's own enumeration makes the same distinction.
+    //
+    if (!mDrives[mDriveCount].ParamsOk &&
+        !(mDrives[mDriveCount].TypeKnown && (mDrives[mDriveCount].Type <= 0x02)))
+    {
+      Int13ProbeGeometry (Drive, &mDrives[mDriveCount]);
+    }
     Int13ProbeReadZero (Drive, &mDrives[mDriveCount], FALSE);
 
     mDriveCount++;
