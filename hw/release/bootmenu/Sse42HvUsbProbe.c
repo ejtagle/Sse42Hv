@@ -29,6 +29,7 @@
 #include <IndustryStandard/Pci22.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/PciIo.h>
+#include <Protocol/UsbIo.h>
 #include <Pi/PiDxeCis.h>
 #include <Guid/DxeServices.h>
 
@@ -193,15 +194,217 @@ Sse42HvUsbProbeCollect (
 }
 
 /**
+  Number of handles that publish Protocol, or 0 when none does.
+**/
+STATIC
+UINTN
+UsbCountProtocolHandles (
+  IN EFI_GUID  *Protocol
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+
+  Handles = NULL;
+  Count   = 0;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, Protocol, NULL, &Count, &Handles))) {
+    return 0;
+  }
+
+  if (Handles != NULL) {
+    FreePool (Handles);
+  }
+
+  return Count;
+}
+
+/**
+  Number of handles in the whole handle database.
+**/
+STATIC
+UINTN
+UsbCountAllHandles (
+  VOID
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+
+  Handles = NULL;
+  Count   = 0;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (AllHandles, NULL, NULL, &Count, &Handles))) {
+    return 0;
+  }
+
+  if (Handles != NULL) {
+    FreePool (Handles);
+  }
+
+  return Count;
+}
+
+/**
+  Offer every handle that currently publishes Protocol to the driver bindings.
+
+  ConnectController() returns EFI_ALREADY_STARTED for an already-bound handle
+  and EFI_NOT_FOUND for one no driver claims; both are the normal answer for
+  most of the database and are not failures.  Anything else is counted and the
+  first one is returned, but the walk continues: one bad handle must not hide
+  the device the loop is looking for.
+**/
+STATIC
+EFI_STATUS
+UsbConnectProtocolHandles (
+  IN  EFI_GUID  *Protocol,   // NULL: every handle in the database
+  OUT UINTN     *Connected,
+  OUT UINTN     *Failed
+  )
+{
+  EFI_HANDLE  *Handles;
+  UINTN       Count;
+  UINTN       Index;
+  EFI_STATUS  Status;
+  EFI_STATUS  FirstFailure;
+
+  Handles      = NULL;
+  Count        = 0;
+  FirstFailure = EFI_SUCCESS;
+  *Connected   = 0;
+  *Failed      = 0;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (
+                       (Protocol == NULL) ? AllHandles : ByProtocol,
+                       Protocol,
+                       NULL,
+                       &Count,
+                       &Handles
+                       )))
+  {
+    return EFI_SUCCESS;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    Status = gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+    if (!EFI_ERROR (Status)) {
+      (*Connected)++;
+    } else if ((Status == EFI_ALREADY_STARTED) || (Status == EFI_NOT_FOUND)) {
+      //
+      // Already bound, or no driver claims it: the normal answer.
+      //
+    } else {
+      if (FirstFailure == EFI_SUCCESS) {
+        FirstFailure = Status;
+      }
+
+      (*Failed)++;
+    }
+  }
+
+  if (Handles != NULL) {
+    FreePool (Handles);
+  }
+
+  return FirstFailure;
+}
+
+/**
+  Connect until the handle database stops growing.
+
+  This is the missing half of the native claim.  ConnectController() on a USB
+  host controller creates the controller's UsbIo children *during* the call,
+  and the DXE boot-services ConnectController() only offers handles that exist
+  when it is called: the children are therefore never offered to
+  UsbMassStorageDxe by a single walk (this is exactly why
+  BdsLibConnectAllEfi()'s one-shot snapshot cannot bind native USB at boot).
+  The same is true one level up: the mass-storage bind publishes BlockIo on the
+  UsbIo handle, PartitionDxe publishes the partition children, and FatDxe binds
+  those - each layer exists only after the previous connect call.
+
+  So: walk the UsbIo handles, then the whole database, and repeat until a whole
+  pass adds no handle at all.  The loop is bounded and the bound is a named
+  failure (EFI_TIMEOUT) with the pass/handle counts in the report, so a driver
+  that keeps producing handles is reported instead of spinning the menu.
+
+  @param  Report  Receives the outcome and the measured handle counts.
+
+  @retval EFI_SUCCESS   the database stopped growing.
+  @retval EFI_TIMEOUT   SSE42HV_USB_CONNECT_MAX_PASSES was reached; the
+                        report carries the counts of the last pass.
+**/
+EFI_STATUS
+Sse42HvUsbConnectUntilStable (
+  OUT SSE42HV_USB_CONNECT_REPORT  *Report
+  )
+{
+  UINTN       Pass;
+  UINTN       PreviousTotal;
+  UINTN       PreviousUsbIo;
+  UINTN       CurrentTotal;
+  UINTN       CurrentUsbIo;
+  UINTN       Connected;
+  UINTN       Failed;
+
+  ZeroMem (Report, sizeof (*Report));
+  Report->Status = EFI_SUCCESS;
+
+  PreviousTotal = UsbCountAllHandles ();
+  PreviousUsbIo = UsbCountProtocolHandles (&gEfiUsbIoProtocolGuid);
+
+  for (Pass = 0; Pass < SSE42HV_USB_CONNECT_MAX_PASSES; Pass++) {
+    //
+    // 1. The interfaces the host-controller bind created: this is what offers
+    //    the mass-storage driver the UsbIo it never saw.
+    //
+    UsbConnectProtocolHandles (&gEfiUsbIoProtocolGuid, &Connected, &Failed);
+
+    //
+    // 2. Everything else: the BlockIo the mass-storage bind just published,
+    //    then the partition children, then the SimpleFileSystem on them.
+    //
+    UsbConnectProtocolHandles (NULL, &Connected, &Failed);
+
+    CurrentTotal = UsbCountAllHandles ();
+    CurrentUsbIo = UsbCountProtocolHandles (&gEfiUsbIoProtocolGuid);
+
+    Report->Passes         = Pass + 1;
+    Report->UsbIoHandles   = CurrentUsbIo;
+    Report->BlockIoHandles = UsbCountProtocolHandles (&gEfiBlockIoProtocolGuid);
+
+    if ((CurrentTotal == PreviousTotal) && (CurrentUsbIo == PreviousUsbIo)) {
+      Report->Stable = TRUE;
+      Report->Status = EFI_SUCCESS;
+      return EFI_SUCCESS;
+    }
+
+    PreviousTotal = CurrentTotal;
+    PreviousUsbIo = CurrentUsbIo;
+  }
+
+  Report->Stable = FALSE;
+  Report->Status = EFI_TIMEOUT;
+  DEBUG ((
+    DEBUG_ERROR,
+    "Sse42HvUsbConnectUntilStable: bound hit after %d passes (UsbIo=%d BlockIo=%d)\n",
+    (UINT32)Report->Passes,
+    (UINT32)Report->UsbIoHandles,
+    (UINT32)Report->BlockIoHandles
+    ));
+  return EFI_TIMEOUT;
+}
+
+/**
   Claim the USB controllers for the native stack.
 
   Installs the policy protocol, runs the DXE dispatcher (which is what lets the
-  depex-gated UHCI/EHCI/bus/keyboard/mass-storage drivers load), and connects
-  every USB host controller so driver binding runs.  Two passes are used: the
-  first starts the host controllers, the second lets the bus and mass-storage
-  drivers bind to what the first created.
+  depex-gated UHCI/EHCI/bus/keyboard/mass-storage drivers load), connects every
+  USB host controller so driver binding runs, and then runs the bounded
+  connect-until-stable loop.  Two host-controller passes are used: the first
+  starts the host controllers, the second lets the bus driver bind; the loop
+  afterwards is what lets the mass-storage, partition and file-system drivers
+  see the handles those calls created.
 
   @param  ControllerCount  Receives the number of controllers found.
+  @param  ConnectReport    Receives the connect-until-stable outcome.
 
   @retval EFI_NOT_FOUND          there is no USB host controller.
   @retval EFI_SUCCESS            the policy was installed and the controllers
@@ -211,7 +414,8 @@ Sse42HvUsbProbeCollect (
 **/
 EFI_STATUS
 Sse42HvUsbNativeClaim (
-  OUT UINTN  *ControllerCount
+  OUT UINTN                        *ControllerCount,
+  OUT SSE42HV_USB_CONNECT_REPORT    *ConnectReport
   )
 {
   EFI_STATUS           Status;
@@ -229,6 +433,10 @@ Sse42HvUsbNativeClaim (
 
   if (ControllerCount != NULL) {
     *ControllerCount = 0;
+  }
+  if (ConnectReport != NULL) {
+    ZeroMem (ConnectReport, sizeof (*ConnectReport));
+    ConnectReport->Status = EFI_NOT_FOUND;
   }
 
   Handles  = NULL;
@@ -299,6 +507,16 @@ Sse42HvUsbNativeClaim (
     for (Index = 0; Index < UsbCount; Index++) {
       gBS->ConnectController (UsbHandles[Index], NULL, NULL, TRUE);
     }
+  }
+
+  //
+  // The host-controller connects above created the UsbIo children after the
+  // handle database was walked, so a one-shot connect-all can never bind them.
+  // Connect until the database stops growing; a bound hit is reported, not
+  // hidden.
+  //
+  if (ConnectReport != NULL) {
+    Sse42HvUsbConnectUntilStable (ConnectReport);
   }
 
   return EFI_SUCCESS;

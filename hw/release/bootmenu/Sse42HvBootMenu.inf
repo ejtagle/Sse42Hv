@@ -139,6 +139,10 @@
   PcdLib
 
 [Protocols]
+  gEfiUsbIoProtocolGuid                           ## CONSUMES (connect-until-stable: the
+                                                  ##          UsbIo children the host-controller
+                                                  ##          bind creates after the one-shot
+                                                  ##          connect-all snapshot)
   gEfiSimpleFileSystemProtocolGuid                ## CONSUMES (media enumeration)
   gEfiBlockIoProtocolGuid                         ## CONSUMES (volume label and size)
   gEfiDiskIoProtocolGuid                          ## CONSUMES (VOLDIAG handle counts:

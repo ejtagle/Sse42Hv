@@ -8851,6 +8851,7 @@ UsbNativeClaimAndRescan (
   UINTN       NewBlocks;
   EFI_HANDLE  BeforeBlockIo[32];
   UINTN       BeforeBlockCount;
+  SSE42HV_USB_CONNECT_REPORT  ConnectReport;
 
   Controllers      = 0;
   BeforeBlocks     = 0;
@@ -8859,6 +8860,7 @@ UsbNativeClaimAndRescan (
   AfterVolumes     = 0;
   NewBlocks        = 0;
   BeforeBlockCount = 0;
+  ZeroMem (&ConnectReport, sizeof (ConnectReport));
 
   DiagGatherMedia ();
   BeforeBlocks  = (UINTN)mDiagMedia.BlockHandles;
@@ -8875,12 +8877,38 @@ UsbNativeClaimAndRescan (
     "SSE42HV-BOOTMENU: USB native begin - claiming the controllers; the BIOS USB emulation (and INT13 USB) stops now"
     );
 
-  Status = Sse42HvUsbNativeClaim (&Controllers);
+  Status = Sse42HvUsbNativeClaim (&Controllers, &ConnectReport);
   LogLine (
     "SSE42HV-BOOTMENU: USB native claim status=%r controllers=%d",
     Status,
     (UINT32)Controllers
     );
+
+  if (!EFI_ERROR (Status)) {
+    //
+    // The connect-until-stable loop is the part that offers the UsbIo
+    // children the host-controller bind created to UsbMassStorageDxe, and
+    // then the BlockIo/partition/file-system children to their drivers.  A
+    // bound hit is a named failure: it says the loop stopped making progress
+    // and how much it had found, instead of leaving the menu to spin.
+    //
+    if (ConnectReport.Stable) {
+      LogLine (
+        "SSE42HV-BOOTMENU: USB connect-until-stable ok passes=%d usbio=%d blockio=%d",
+        (UINT32)ConnectReport.Passes,
+        (UINT32)ConnectReport.UsbIoHandles,
+        (UINT32)ConnectReport.BlockIoHandles
+        );
+    } else {
+      LogLine (
+        "SSE42HV-BOOTMENU: USB connect-until-stable FAILED (EFI_TIMEOUT) after %d passes "
+        "usbio=%d blockio=%d - the handle set never stopped growing",
+        (UINT32)ConnectReport.Passes,
+        (UINT32)ConnectReport.UsbIoHandles,
+        (UINT32)ConnectReport.BlockIoHandles
+        );
+    }
+  }
 
   if (EFI_ERROR (Status)) {
     if (Status == EFI_NOT_FOUND) {

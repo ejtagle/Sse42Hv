@@ -24,6 +24,26 @@
 
 #define SSE42HV_USB_MAX_CONTROLLERS  8
 
+///
+/// The bounded "connect until stable" loop that follows the native claim.  A
+/// host-controller ConnectController() creates its UsbIo children during the
+/// call, so a single walk of the handle database can never offer those children
+/// to UsbMassStorageDxe.  The loop re-walks the UsbIo handles (and then every
+/// handle, for the partition/file-system children the mass-storage bind
+/// creates) until a whole pass adds no handle.  The bound exists so a driver
+/// that keeps creating handles is reported as a named failure instead of
+/// hanging the menu.
+///
+#define SSE42HV_USB_CONNECT_MAX_PASSES  8
+
+typedef struct {
+  BOOLEAN     Stable;           // TRUE: a pass added no handle
+  UINTN       Passes;           // passes actually run
+  UINTN       UsbIoHandles;     // UsbIo handles at the end
+  UINTN       BlockIoHandles;   // BlockIo handles at the end
+  EFI_STATUS  Status;           // EFI_SUCCESS or EFI_TIMEOUT (bound hit)
+} SSE42HV_USB_CONNECT_REPORT;
+
 typedef struct {
   BOOLEAN  Present;
   UINT16   VendorId;
@@ -50,7 +70,8 @@ Sse42HvUsbProbeCollect (
 
 EFI_STATUS
 Sse42HvUsbNativeClaim (
-  OUT UINTN  *ControllerCount
+  OUT UINTN                        *ControllerCount,
+  OUT SSE42HV_USB_CONNECT_REPORT    *ConnectReport
   );
 
 /**
