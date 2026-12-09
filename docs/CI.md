@@ -1664,6 +1664,19 @@ only (the rest of the battery must stay below it: the RDRAND/RDSEED path calls
 back immediately before the save so a remaining NMI/SMI-class clobber is
 reported as `precondition ... truncated`, never as a layout defect.
 
+A second, independent `XSAVE_LEGACY_FDP` failure appeared on the **first board
+run of the published image** (2026-12-09, ASUS P5G41T-M LX): 1 of 174 checks.
+That one was not a timer race.  The row's final sub-check fed `XRSTOR64` a
+non-canonical `FIP`/`FDP` (`0x1122334455667788` / `0x99AABBCCDDEEFF00`) and
+required `FXSAVE64` to return the same pattern; in 64-bit mode those fields are
+linear addresses, and Intel keeps `FIP` as a 48-bit sign-extended value which is
+truncated on restore.  Bochs round-trips any pattern, so the published image was
+green there.  The vector now uses canonical addresses above 4 GiB and runs the
+restore twice from two different dirty live images, so the result cannot depend
+on the preceding FPU state.  The native replay, the audit of the other
+residual-state checks and the two-model Bochs proof are in
+[`V60_KAT_XSAVE_LEGACY_FDP.md`](V60_KAT_XSAVE_LEGACY_FDP.md).
+
 The recurrence guard is the `kat-profiles` job in `rig.yml`: the `ovmf` job
 builds one firmware with the shipping PCDs and one with
 `-DSSE42HV_DEBUG_CHECKS=1`, `PcdDebugPropertyMask=0x7`, ERROR|INFO printing and

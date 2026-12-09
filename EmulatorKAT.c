@@ -6549,6 +6549,9 @@ KatXsaveLegacyFdp (
   UINT64          *Bv;
   UINT8           Rex;
   UINT8           Mode;
+  UINT64          DirtyFip;
+  UINT64          DirtyFdp;
+  UINTN           Pass;
   UINTN           i;
 
   KAT_BEGIN ();
@@ -6779,45 +6782,102 @@ KatXsaveLegacyFdp (
   VmxFxRestore64 (&Saved);
 
   //
-  // (5) XRSTOR64: the 64-bit form restores the full 64-bit FIP/FDP (the
-  //     pointer above 4 GiB must survive the round trip).
+  // (5) XRSTOR64: the 64-bit form restores a full 64-bit FIP/FDP.
+  //
+  //     In 64-bit mode both fields hold LINEAR ADDRESSES.  Intel implements
+  //     FIP as a 48-bit register that is sign-extended into the 64-bit save
+  //     image and truncated on restore (the Xen xstate probe and LLDB's
+  //     x86-64-fp-write test both document this), so a non-canonical pattern
+  //     is not an address the architecture can hold.  Measured on an Intel
+  //     i7-4790: FXRSTOR64 of FIP=0x1122334455667788 followed by FXSAVE64
+  //     reads back 0x0000334455667788.  The old vector therefore asserted an
+  //     artefact of the host's FXSAVE implementation, not the architecture.
+  //     Bochs round-trips any 64-bit pattern, which is why this check passed there
+  //     and failed on the first board.
+  //
+  //     Use canonical addresses above 4 GiB (bit 32 set, bits 63:47 clear):
+  //     0x00000001_12345678 for FIP and 0x00000001_55667788 for FDP.  Both
+  //     still exercise the upper 32 bits of their fields, but they are values
+  //     the architecture can represent.  Restore the area twice, each time
+  //     after installing a DIFFERENT known live image, and require the area's
+  //     values on both passes: a restore that did nothing reads the dirty
+  //     value back, and the result cannot depend on whatever the preceding
+  //     code left in the FPU.  That two-state property is the determinism the
+  //     old vector lacked.
   //
   VmxFxSave64 (&Saved);
-  SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), 0);
-  Bv = (UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF);
-  *Bv = 0x1;
-  *(UINT32 *)(mKatXsaveArea + 0x00) = 0x037F;
-  *(UINT64 *)(mKatXsaveArea + 0x08) = 0x1122334455667788ULL;
-  *(UINT64 *)(mKatXsaveArea + 0x10) = 0x99AABBCCDDEEFF00ULL;
-  *(UINT32 *)(mKatXsaveArea + 0x18) = 0x1F80;
-  ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
-  gGuestCurrent->Rax = 1;
-  gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
-  gGuestCurrent->OrigRip = 0x1000;
   EmulatorSetDecodeMode (X86_DECODE_MODE_64);
-  EmulatorSetTestControlState (0, CR4_OSXSAVE);
-  Status = EmulatorEmulateStream (mKatInsn_XRSTOR64_RBX,
-                                  sizeof (mKatInsn_XRSTOR64_RBX));
-  EmulatorClearTestControlState ();
-  if (EFI_ERROR (Status)) {
-    VmxFxRestore64 (&Saved);
-    KAT_FAIL (XSAVE_LEGACY_FDP, "XRSTOR64 status=%r", Status);
-    return;
-  }
-  VmxFxSave64 (&Fx);
-  if ((*(UINT64 *)(Fx.Buffer + 0x08) != 0x1122334455667788ULL) ||
-      (*(UINT64 *)(Fx.Buffer + 0x10) != 0x99AABBCCDDEEFF00ULL)) {
-    UINT8  Rex = 0;
-    UINT8  Mode = 0xFF;
+  for (Pass = 0; Pass < 2; Pass++) {
+    //
+    // Dirty, canonical, and different per pass.  The XRSTOR64 below must
+    // replace every one of these fields from the area.
+    //
+    DirtyFip = (Pass == 0) ? 0x000000002DEADBEEULL : 0x000000003EEDFACEULL;
+    DirtyFdp = (Pass == 0) ? 0x000000002CAFEBABULL : 0x00000000300DBAADULL;
+    ZeroMem (&Fx, sizeof (Fx));
+    *(UINT16 *)(Fx.Buffer + 0x00) = 0x037F;
+    *(UINT32 *)(Fx.Buffer + 0x18) = 0x1F80;
+    *(UINT64 *)(Fx.Buffer + 0x08) = DirtyFip;
+    *(UINT64 *)(Fx.Buffer + 0x10) = DirtyFdp;
+    VmxFxRestore64 (&Fx);
+    VmxFxSave64 (&Pre);
+    if ((*(UINT64 *)(Pre.Buffer + 0x08) != DirtyFip) ||
+        (*(UINT64 *)(Pre.Buffer + 0x10) != DirtyFdp)) {
+      VmxFxRestore64 (&Saved);
+      KAT_FAIL (XSAVE_LEGACY_FDP,
+                "precondition (XRSTOR64 pass %u): FXSAVE64 after FXRSTOR64 "
+                "reads fip=0x%lx fdp=0x%lx (expected 0x%lx/0x%lx) - the host "
+                "cannot install a canonical 64-bit pointer",
+                (UINT32)Pass,
+                *(UINT64 *)(Pre.Buffer + 0x08), *(UINT64 *)(Pre.Buffer + 0x10),
+                DirtyFip, DirtyFdp);
+      return;
+    }
 
-    EmulatorGetLastDecodeInfo (&Rex, &Mode);
-    VmxFxRestore64 (&Saved);
-    KAT_FAIL (XSAVE_LEGACY_FDP,
-              "XRSTOR64: live fip=0x%lx fdp=0x%lx (64-bit pointers above "
-              "4 GiB must round-trip; last decode rex=0x%02x mode=%u)",
-              *(UINT64 *)(Fx.Buffer + 0x08), *(UINT64 *)(Fx.Buffer + 0x10),
-              (UINT32)Rex, (UINT32)Mode);
-    return;
+    SetMem (mKatXsaveArea, sizeof (mKatXsaveArea), 0);
+    Bv = (UINT64 *)(mKatXsaveArea + KAT_XSAVE_BV_OFF);
+    *Bv = 0x1;
+    *(UINT32 *)(mKatXsaveArea + 0x00) = 0x037F;
+    *(UINT64 *)(mKatXsaveArea + 0x08) = 0x0000000112345678ULL;
+    *(UINT64 *)(mKatXsaveArea + 0x10) = 0x0000000155667788ULL;
+    *(UINT32 *)(mKatXsaveArea + 0x18) = 0x1F80;
+    ZeroMem (gGuestCurrent, sizeof (*gGuestCurrent));
+    gGuestCurrent->Rax = 1;
+    gGuestCurrent->Rbx = (UINT64)(UINTN)mKatXsaveArea;
+    gGuestCurrent->OrigRip = 0x1000;
+    EmulatorSetTestControlState (0, CR4_OSXSAVE);
+    Status = EmulatorEmulateStream (mKatInsn_XRSTOR64_RBX,
+                                    sizeof (mKatInsn_XRSTOR64_RBX));
+    EmulatorClearTestControlState ();
+    if (EFI_ERROR (Status)) {
+      VmxFxRestore64 (&Saved);
+      KAT_FAIL (XSAVE_LEGACY_FDP, "XRSTOR64 pass %u status=%r",
+                (UINT32)Pass, Status);
+      return;
+    }
+    VmxFxSave64 (&Fx);
+    if ((*(UINT64 *)(Fx.Buffer + 0x08) != 0x0000000112345678ULL) ||
+        (*(UINT64 *)(Fx.Buffer + 0x10) != 0x0000000155667788ULL)) {
+      UINT8  Rex = 0;
+      UINT8  Mode = 0xFF;
+
+      EmulatorGetLastDecodeInfo (&Rex, &Mode);
+      VmxFxRestore64 (&Saved);
+      KAT_FAIL (XSAVE_LEGACY_FDP,
+                "XRSTOR64 pass %u: live fip=0x%lx fdp=0x%lx (canonical "
+                "64-bit pointers above 4 GiB must round-trip; last decode "
+                "rex=0x%02x mode=%u)",
+                (UINT32)Pass,
+                *(UINT64 *)(Fx.Buffer + 0x08),
+                *(UINT64 *)(Fx.Buffer + 0x10),
+                (UINT32)Rex, (UINT32)Mode);
+      return;
+    }
+    DEBUG ((DEBUG_INFO,
+            "[KAT] XSAVE_LEGACY_FDP XRSTOR64 pass %u: fip=0x%lx fdp=0x%lx\n",
+            (UINT32)Pass,
+            *(UINT64 *)(Fx.Buffer + 0x08),
+            *(UINT64 *)(Fx.Buffer + 0x10)));
   }
   VmxFxRestore64 (&Saved);
   KAT_PASS (XSAVE_LEGACY_FDP);
@@ -8495,9 +8555,33 @@ EmulatorKAT (
   KatGuard_XSAVE_NO_OSXSAVE ();
   KatGuard_XGETBV_NO_OSXSAVE ();
   KatGuard_XGETBV_TS_OK ();
-  KatXsavePartialX87 ();
-  KatXsavePartialSse ();
-  KatXsavePartialBoth ();
+  //
+  // The three partial-XSAVE tests build their reference image by reading the
+  // LIVE FPU with FXSAVE64 and then require the emulated XSAVE to reproduce it
+  // byte for byte.  A firmware timer event delivered between the reference and
+  // the instruction runs firmware code that may save/restore the FPU in the
+  // legacy 32-bit form and change FIP/FDP/FTW/MXCSR under the test; the test
+  // would then fail for state it did not establish (the same race recorded for
+  // XSAVE_LEGACY_FDP in docs/CI.md).  Mask timer events for these three calls
+  // too.  They make no boot-service call, so TPL_HIGH is safe here; the
+  // RDRAND/RDSEED path that calls LocateProtocol already ran above.
+  //
+  {
+    EFI_TPL  KatOldTpl;
+    BOOLEAN  KatTplRaised;
+
+    KatTplRaised = (BOOLEAN)((gBS != NULL) && (gBS->RaiseTPL != NULL));
+    KatOldTpl    = TPL_APPLICATION;
+    if (KatTplRaised) {
+      KatOldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+    }
+    KatXsavePartialX87 ();
+    KatXsavePartialSse ();
+    KatXsavePartialBoth ();
+    if (KatTplRaised) {
+      gBS->RestoreTPL (KatOldTpl);
+    }
+  }
   KatXsaveXcr0Contract ();
   KatXsaveXcr0InitSurvival ();
   KatXsaveXgetbvXss ();
