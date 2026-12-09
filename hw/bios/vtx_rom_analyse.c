@@ -4160,6 +4160,208 @@ AwardFindItemInRom (
   return TRUE;
 }
 
+//
+// Gigabyte's 6.00PG builds do not carry a 0x40B5 `_ITEM.BIN` member.  They
+// embed the 25-byte records and their page table in the F-segment half of the
+// 0x5000 System BIOS member: the 131072-byte component is E000:0000..E000:FFFF
+// followed by F000:0000..F000:FFFF, the page-table pointer is the u16 at
+// member offset 0x1F85D (F000:F85D), and the 6-byte page entries address
+// records at F000:start.  The walker itself is the `add bx,0x19` loop at
+// F000:0CF6/0F6B (or the equivalent in awardext.rom) - the record shape is
+// unchanged.
+//
+#define VTX_AWARD_FSEG_BASE       0x10000u
+#define VTX_AWARD_FSEG_PAGE_PTR   0x1F85Du
+
+/**
+  The embedded-table ROM route: find the VT-x record in the 0x5000 F-segment
+  half, following the image's own page table.
+
+  This is not a heuristic on record shape.  The selector in `_EN_CODE.BIN`
+  (the same byte pair the `_ITEM.BIN` route uses) must match at +2 and the help
+  selector at +0x17, and the record must sit inside a page the table names.
+**/
+STATIC
+BOOLEAN
+AwardFindItemInEmbeddedTable (
+  IN  CONST UINT8            *Rom,
+  IN  CONST VTX_AWARD_MEMBER *Members,
+  IN  UINT32                 MemberCount,
+  IN  UINT32                 SystemBios,
+  IN  VTX_WORKSPACE          *Work,
+  OUT UINT32                 *RecordOffset,
+  OUT UINT32                 *LabelOffset,
+  OUT UINT16                 *Status,
+  OUT UINT8                  *CmosIndex,
+  OUT UINT16                 *CmosMask,
+  OUT UINT8                  *BiosDefault,
+  OUT UINT8                  *SetupDefault,
+  OUT UINT16                 *ItemMin,
+  OUT UINT16                 *ItemMax,
+  OUT BOOLEAN                *Ambiguous,
+  IN  OUT VTX_ROM_ANALYSIS   *Result
+  )
+{
+  UINT32         EnMember;
+  UINT32         EnSize;
+  UINT32         SysSize;
+  UINT32         Consumed;
+  UINT32         Ptr;
+  UINT32         At;
+  UINT32         Row;
+  UINT32         Hit;
+  UINT32         Hits;
+  UINT32         HitOffset;
+  UINT32         Start;
+  UINT32         End;
+  UINT8          Group;
+  UINT8          Index;
+  UINT8          HelpGroup;
+  UINT8          HelpIndex;
+  UINT32         StringOffset;
+  UINT32         HelpOffset;
+  BOOLEAN        HelpFound;
+  BOOLEAN        SelectorAmbiguous;
+  UINT16         WantLabel;
+  UINT16         WantHelp;
+  VTX_LH5_STATUS Lh5Status;
+  CONST UINT8    *Sys;
+
+  *Ambiguous = FALSE;
+
+  if (!AwardMemberByType (Members, MemberCount, 0x4029, &EnMember)) {
+    return FALSE;
+  }
+  if (!Members[EnMember].Lh5) {
+    return FALSE;
+  }
+  EnSize = Members[EnMember].OriginalSize;
+  if (EnSize > Work->DecodeSize) {
+    Refuse (Result, VTX_REFUSED_WORKSPACE_SMALL,
+            "the Award string member does not fit the decode buffer");
+    return FALSE;
+  }
+
+  Lh5Status = Lh5Decode (Rom + Members[EnMember].DataOffset,
+                         Members[EnMember].PackedSize,
+                         Work->DecodeBuffer, EnSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  if (!AwardFindVtSelector (Work->DecodeBuffer, EnSize, &Group, &Index,
+                            &StringOffset, &HelpGroup, &HelpIndex, &HelpOffset,
+                            &HelpFound, &SelectorAmbiguous))
+  {
+    *Ambiguous = SelectorAmbiguous;
+    return FALSE;
+  }
+  WantLabel = (UINT16)(((UINT16)Group << 8) | Index);
+  WantHelp  = (UINT16)(((UINT16)HelpGroup << 8) | HelpIndex);
+
+  SysSize = Members[SystemBios].OriginalSize;
+  if ((SysSize < (VTX_AWARD_FSEG_PAGE_PTR + 2)) ||
+      (SysSize > Work->DecodeSize)) {
+    return FALSE;
+  }
+  Lh5Status = Lh5Decode (Rom + Members[SystemBios].DataOffset,
+                         Members[SystemBios].PackedSize,
+                         Work->DecodeBuffer, SysSize, &Work->Lh5, &Consumed);
+  if (Lh5Status != VTX_LH5_OK) {
+    return FALSE;
+  }
+  Sys = Work->DecodeBuffer;
+
+  Ptr = VtxLe16 (Sys + VTX_AWARD_FSEG_PAGE_PTR);
+  if ((Ptr == 0) || (Ptr >= 0xFFF0u)) {
+    return FALSE;
+  }
+  At = VTX_AWARD_FSEG_BASE + Ptr;
+  if ((At + 6) > SysSize) {
+    return FALSE;
+  }
+
+  Hits      = 0;
+  HitOffset = 0;
+  for (Row = 0; Row < 64; Row++) {
+    if ((At + 6) > SysSize) {
+      return FALSE;
+    }
+    Start = VtxLe16 (Sys + At);
+    End   = VtxLe16 (Sys + At + 2);
+    if (Start == 0xFFFF) {
+      break;
+    }
+    //
+    // A page range is [start, end) in F-segment offsets, and the ROM's own
+    // walker steps it with `add bx,0x19`; anything else is not this table.
+    //
+    if ((End < Start) || (((End - Start) % 25u) != 0) || (End > 0x10000u)) {
+      return FALSE;
+    }
+    if ((End != Start) && ((VTX_AWARD_FSEG_BASE + End) > SysSize)) {
+      return FALSE;
+    }
+    if (End != Start) {
+      for (Hit = (VTX_AWARD_FSEG_BASE + Start);
+           (Hit + 25) <= (VTX_AWARD_FSEG_BASE + End);
+           Hit += 25) {
+        UINT16  Mask;
+        UINT16  Min;
+        UINT16  Max;
+        UINT16  BiosDef;
+        UINT16  SetupDef;
+
+        if (VtxLe16 (Sys + Hit + 2) != WantLabel) {
+          continue;
+        }
+        Mask = VtxLe16 (Sys + Hit + 9);
+        if (Mask == 0) {
+          continue;
+        }
+        Min      = VtxLe16 (Sys + Hit + 0x0D);
+        Max      = VtxLe16 (Sys + Hit + 0x0F);
+        BiosDef  = VtxLe16 (Sys + Hit + 0x13);
+        SetupDef = VtxLe16 (Sys + Hit + 0x15);
+        if ((Max != 0xFFFF) &&
+            ((Min > Max) || (BiosDef > Max) || (SetupDef > Max))) {
+          continue;
+        }
+        if (HelpFound && (VtxLe16 (Sys + Hit + 0x17) != WantHelp)) {
+          continue;
+        }
+        Hits++;
+        HitOffset = Hit;
+      }
+    }
+    At += 6;
+  }
+
+  if (Hits == 0) {
+    return FALSE;
+  }
+  if (Hits > 1) {
+    *Ambiguous = TRUE;
+    return FALSE;
+  }
+
+  *RecordOffset = HitOffset;
+  *LabelOffset  = StringOffset;
+  *Status       = VtxLe16 (Sys + HitOffset);
+  *CmosIndex    = Sys[HitOffset + 8];
+  *CmosMask     = VtxLe16 (Sys + HitOffset + 9);
+  *BiosDefault  = (UINT8)VtxLe16 (Sys + HitOffset + 0x13);
+  *SetupDefault = (UINT8)VtxLe16 (Sys + HitOffset + 0x15);
+  *ItemMin      = VtxLe16 (Sys + HitOffset + 0x0D);
+  *ItemMax      = VtxLe16 (Sys + HitOffset + 0x0F);
+  Result->AwardItemModuleOffset  = HitOffset;
+  Result->AwardLabelModuleOffset = StringOffset;
+  AddEvidence (Result, "award.item.embedded_record", Members[SystemBios].HeaderOffset,
+               Members[SystemBios].DataOffset, HitOffset, *Status, *CmosIndex);
+  AddEvidence (Result, "award.item.rom_selector", Members[EnMember].HeaderOffset,
+               VTX_OFFSET_NONE, StringOffset, WantLabel, WantHelp);
+  return TRUE;
+}
+
 /**
   Locate the core banner and its optional version suffix.
 
@@ -4412,20 +4614,39 @@ AwardAnalyse (
                              &Status, &CmosIndex, &CmosMask, &BiosDefault, &SetupDefault,
                              &ItemMin, &ItemMax, &Ambiguous, Result))
     {
-      if (Ambiguous) {
-        Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
-                "more than one 25-byte record carries the VT-x label selector");
-      } else if (HaveEn && HaveItem) {
-        Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
-                "no 25-byte record carries the VT-x label selector in _ITEM.BIN");
+      //
+      // Gigabyte's layout: no 0x40B5 member; the records live in the 0x5000
+      // F-segment half and are found through that image's page table.  Try it
+      // only when that member exists and the image carries the string pool.
+      //
+      if (!Ambiguous && HaveEn && !HaveItem &&
+          AwardFindItemInEmbeddedTable (Rom, Members, MemberCount, SystemBios, Work,
+                                        &RecOffset, &LabelOffset, &Status, &CmosIndex,
+                                        &CmosMask, &BiosDefault, &SetupDefault,
+                                        &ItemMin, &ItemMax, &Ambiguous, Result))
+      {
+        Result->AwardItemSource = VTX_AWARD_ITEM_ROM_EMBEDDED;
       } else {
-        Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
-                "the image has no _ITEM.BIN/_EN_CODE.BIN members; supply a live "
-                "F-segment dump (0xF0000..0xFFFFF)");
+        if (Ambiguous) {
+          Refuse (Result, VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
+                  "more than one 25-byte record carries the VT-x label selector");
+        } else if (HaveEn && HaveItem) {
+          Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM,
+                  "no 25-byte record carries the VT-x label selector in _ITEM.BIN");
+        } else if (!HaveEn) {
+          Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
+                  "the image has no _EN_CODE.BIN string member; supply a live "
+                  "F-segment dump (0xF0000..0xFFFFF)");
+        } else {
+          Refuse (Result, VTX_REFUSED_AWARD_NEEDS_FSEG,
+                  "no _ITEM.BIN member and no embedded page-table record carries "
+                  "the VT-x label selector; supply a live F-segment dump");
+        }
+        return FALSE;
       }
-      return FALSE;
+    } else {
+      Result->AwardItemSource = VTX_AWARD_ITEM_ROM;
     }
-    Result->AwardItemSource = VTX_AWARD_ITEM_ROM;
   }
   if (CmosMask == 0) {
     Refuse (Result, VTX_REFUSED_AWARD_NO_ITEM, "the item record has an empty cmosMask");

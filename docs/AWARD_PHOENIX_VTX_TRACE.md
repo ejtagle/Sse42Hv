@@ -917,6 +917,92 @@ Award build puts the item inside `0x10–0x2D`, the same code path names the sum
 
 ---
 
+## 6.3 Gigabyte: the records are in the System BIOS F-segment, not in `_ITEM.BIN`
+
+The six Gigabyte 6.00PG images in the secondary corpus have **no `0x40B5`
+`_ITEM.BIN` member at all**.  Their item table is still the same 25-byte
+structure; it is simply stored in the main System BIOS member:
+
+* the `0x5000` member decodes to **131,072 bytes = E000:0000..E000:FFFF followed
+  by F000:0000..F000:FFFF**;
+* `u16` at **`0x5000 + 0x1F85D`** is the page-table offset in the F-segment
+  (Dell: `0x0AB3`, Gigabyte: `0x1613`..`0x22E3`).  The table is made of 6-byte
+  `{start, end, 0}` entries terminated by `0xFFFF`; every non-empty range is a
+  multiple of 25, and the setup code walks it with `add bx,0x19`
+  (`awardext.rom` `0x772B`..`0x7735` for this family);
+* the records are at **F000:start + 25·k**, so the record's module offset is
+  `0x10000 + F-segment offset`;
+* the label/help references are the **same `(index, group)` selectors** into
+  `_EN_CODE.BIN` as in §6.2 — the VT title sits in group 4 in all six builds
+  (index 52/41/40/47/34/34, build-dependent), not group 10 as on Dell;
+* the table really is the one the engine uses: in every ROM `awardext.rom`
+  loads the same pointer with `mov si,<ptr>` immediately before the
+  `add bx,0x19` loop — `0x6D43`→`0x6D4D`, `0x6E47`→`0x6E51`, `0x666B`→`0x6675`,
+  `0x74FB`→`0x7505`, `0x6E4B`→`0x6E55`, `0x772B`→`0x7735` (in the order of the
+  table below).
+
+The locator is therefore one rule, not a vendor check: decode `_EN_CODE.BIN`,
+turn the VT title into a selector, decode the `0x5000` member, follow member
+offset `0x1F85D` (F000:F85D), and accept only a page-range record whose label
+and help selectors both match and whose `cmosMask` is nonzero.  Applied to Dell
+first, it reproduces the known answer exactly — `_ITEM.BIN+0x14BF` (P53) /
+`+0x14DF` (S50), `status=0x0000`, `cmosIndex=0x44`, `cmosMask=0x0010`,
+defaults `0/0` — which is the control that the rule is not fitted to Gigabyte.
+
+| ROM (SHA-256 prefix) | 0x5000 member | page table | VT record (module / F-seg) | `status` | `cmosIndex` | `cmosMask` / bit | defaults |
+|---|---|---|---|---|---|---|---|
+| `giga_8i945gmbx` `9A38D48F…` | `945gmbx.BIN` | `0x1653` | `0x10859` / `F000:0859` | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | `0/0` |
+| `giga_945ps3` `2E06E263…` | `test.BIN` | `0x1613` | `0x10707` / `F000:0707` | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | `0/0` |
+| `giga_ep41tusb3` `8B2133BF…` | `P41TUSB3.BIN` | `0x1D63` | `0x106CC` / `F000:06CC` | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | `0/0` |
+| `giga_ep45dq6` `7A3133D3…` | `ep45dq6.BIN` | `0x22E3` | `0x10844` / `F000:0844` | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | `0/0` |
+| `giga_g31mes2l` `9F2D91CE…` | `tt.BIN` | `0x17A3` | `0x106B1` / `F000:06B1` | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | `0/0` |
+| `giga_g31s3l` `909FC1C1…` | `test.BIN` | `0x1883` | `0x106C1` / `F000:06C1` | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | `0/0` |
+
+All six records carry `itemMin/itemMax = 0/1`, `chipRegMask = 0x0004`, and the
+help selector that follows the title in group 4.  There is exactly one
+selector-matching record per image; the earlier `AWARD_NO_ITEM` refusal was
+correct about `0x40B5` and wrong about the ROM.
+
+**Checksum.**  CMOS byte `0x1B` is **inside** the standard Award `0x10–0x2D`
+window, unlike Dell's `0x44`, so a flip does require the `0x2E/0x2F` sum to be
+recomputed.  The standard loop was located in the four builds that carry it
+(three 1 MiB, one 512 KiB): `start=0x10`, `stop=0x2E`, `last=0x2D`, storage
+`0x2E/0x2F`:
+
+| ROM | loop ROM offset(s) | coverage |
+|---|---|---|
+| `giga_ep41tusb3` | `0xF2EBF` | `0x10–0x2D` |
+| `giga_ep45dq6` | `0xF2E4D` | `0x10–0x2D` |
+| `giga_g31mes2l` | `0x6A07C`, `0x74D4F` | `0x10–0x2D` |
+| `giga_g31s3l` | `0xE9DA8`, `0xF40D5` | `0x10–0x2D` |
+
+The two 945-era boards (`8i945gmbx`, `945ps3`) have **no** standard loop in the
+raw image — the pre-existing `AWARD_NO_CHECKSUM` shape, not a new failure — so
+for those two "covered" is **[inferred]** from the Award convention, not read
+from their own code.  The four others are **[proved]** from the loop's
+immediates and `checksum_kind=Award 0x2E/0x2F`,
+`coverage_covers_target=1`.
+
+**Members.**  All six were walked and every `-lh5-` member was decoded with the
+repo's LH5 decoder and matched its LHA CRC-16; none contains a `0x40B5` member.
+The `-lh0-` stored blobs (`MEMINIT.BIN`, `DS3_DDR3.BIN`, `DQ6_DDR2.BIN`,
+`UTS64K.BIN`) were copied and inspected, but their header CRC-16 does not match
+a plain copy — an Award stored-member detail, not a decode failure — so they
+are not counted as CRC-validated; none contains the item table.  `ggroup.bin`
+and `ffgroup.bin` are present in four/five builds and contain `add bx,0x19`
+sites, but no record in them carries the VT selector; the only
+selector-resolving table is the 0x5000 one above.  No `ORIGINAL.TMP` member name
+occurs; the 0x5000 member is that role (`test.BIN`, `ep45dq6.BIN`, …).
+
+**Proved vs inferred.**  `0x5000` layout, page table pointer, page ranges,
+selector resolution and the record fields are **[proved]** for all six (one
+unique match each, help selector included).  The checksum coverage is
+**[proved]** for four and **[inferred]** for the two 945-era boards.  Whether
+the `0x3A` gate consumes this exact byte on each board is **[not proved]** —
+that needs a live `rdmsr(0x3A)`/CMOS flip, as with Dell.
+
+---
+
 ## 7. The generic decision procedure
 
 The two samples, plus the AMI sample, collapse to one procedure.  Inputs are a flash image

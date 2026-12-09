@@ -340,14 +340,14 @@ AWARD_CHECKSUM_OFFSET = 0x1000
 AWARD_MEMBER_OFFSET = 0x2000
 
 
-def _award_checksum_loop():
+def _award_checksum_loop(start=0x90, stop=0xAE):
     blob = bytearray()
-    blob += bytes.fromhex("33db32e4b1") + b"\x90"        # xor bx,bx ; xor ah,ah ; mov cl,0x90
-    blob += bytes.fromhex("8ac1e670e47103d8fec1")        # mov al,cl; out 0x70; in 0x71; add bx,ax; inc cl
-    blob += bytes.fromhex("80f9") + b"\xae"              # cmp cl,0xAE
-    blob += bytes.fromhex("75f1")                        # jne
-    blob += bytes.fromhex("b0") + b"\xae"                # mov al,0xAE
-    blob += bytes.fromhex("e670e4718ae0b0") + b"\xaf"    # out 0x70; in 0x71; mov ah,al; mov al,0xAF
+    blob += bytes.fromhex("33db32e4b1") + bytes([start])   # xor bx,bx ; xor ah,ah ; mov cl,start
+    blob += bytes.fromhex("8ac1e670e47103d8fec1")          # mov al,cl; out 0x70; in 0x71; add bx,ax; inc cl
+    blob += bytes.fromhex("80f9") + bytes([stop])          # cmp cl,stop
+    blob += bytes.fromhex("75f1")                          # jne
+    blob += bytes.fromhex("b0") + bytes([stop])            # mov al,stop
+    blob += bytes.fromhex("e670e4718ae0b0") + bytes([stop + 1])  # out 0x70; in 0x71; mov ah,al; mov al,stop+1
     return bytes(blob)
 
 
@@ -380,26 +380,26 @@ def make_award_rom(banner=b"Phoenix - AwardBIOS v6.00PG\x00", vector="ea"):
     return _award_image(member, vector)
 
 
-def _award_image(member, vector="ea"):
-    image = bytearray(b"\xff" * AWARD_IMAGE_SIZE)
-    image[AWARD_CHECKSUM_OFFSET:AWARD_CHECKSUM_OFFSET + len(_award_checksum_loop())] = \
-        _award_checksum_loop()
+def _award_image(member, vector="ea", size=AWARD_IMAGE_SIZE, checksum=None):
+    image = bytearray(b"\xff" * size)
+    checksum = _award_checksum_loop() if checksum is None else checksum
+    image[AWARD_CHECKSUM_OFFSET:AWARD_CHECKSUM_OFFSET + len(checksum)] = checksum
     image[AWARD_MEMBER_OFFSET:AWARD_MEMBER_OFFSET + len(member)] = member
     boot_block = b"Award BootBlock BIOS v1.0\x00"
-    image[0x1E000:0x1E000 + len(boot_block)] = boot_block
+    image[size - 0x2000:size - 0x2000 + len(boot_block)] = boot_block
 
     # The end marker: reset vector at EOF-16 and *MRB* at EOF-11.
     if vector == "ea":
-        image[AWARD_IMAGE_SIZE - 16:AWARD_IMAGE_SIZE - 11] = b"\xea\x5b\xe0\x00\xf0"
+        image[size - 16:size - 11] = b"\xea\x5b\xe0\x00\xf0"
     elif vector == "e9":
         # Near jump from F000:FFF0 to F000:FB00: target = 0xFFF3 + rel.
         rel = (0xFB00 - 0xFFF3) & 0xFFFF
-        image[AWARD_IMAGE_SIZE - 16:AWARD_IMAGE_SIZE - 13] = b"\xe9" + struct.pack("<H", rel)
-        image[AWARD_IMAGE_SIZE - 13:AWARD_IMAGE_SIZE - 11] = b"\x00\x00"
+        image[size - 16:size - 13] = b"\xe9" + struct.pack("<H", rel)
+        image[size - 13:size - 11] = b"\x00\x00"
     else:
-        image[AWARD_IMAGE_SIZE - 16:AWARD_IMAGE_SIZE - 13] = b"\xe9\x00\x00"
-        image[AWARD_IMAGE_SIZE - 13:AWARD_IMAGE_SIZE - 11] = b"\x00\x00"
-    image[AWARD_IMAGE_SIZE - 11:AWARD_IMAGE_SIZE - 6] = b"*MRB*"
+        image[size - 16:size - 13] = b"\xe9\x00\x00"
+        image[size - 13:size - 11] = b"\x00\x00"
+    image[size - 11:size - 6] = b"*MRB*"
     return bytes(image)
 
 
@@ -476,6 +476,57 @@ def award_item_blob():
     # A trailing record with an unrelated selector.
     blob += record(0x0008, 3, AWARD_ITEM_GROUP, 0x43, 0x0040, 0, 1, 0, 0, 0, 0)
     return bytes(blob)
+
+
+def make_award_embedded_item_rom():
+    """A synthetic Gigabyte-shaped image: no _ITEM.BIN, records in 0x5000.
+
+    The 0x5000 member is 0x20000 bytes - E000:0000..E000:FFFF followed by
+    F000:0000..F000:FFFF.  The page-table pointer lives at member offset
+    0x1F85D (F000:F85D), the table itself at F000:1883, and one page of 25-byte
+    records starts at F000:0335.  `_EN_CODE.BIN` is the same synthetic string
+    pool the _ITEM.BIN fixture uses, so the selector resolution is exercised
+    unchanged.
+    """
+    system = bytearray(0x20000)
+    banner = b"Phoenix - AwardBIOS v6.00PG\x00"
+    system[0x100:0x100 + len(banner)] = banner
+
+    page_table = 0x1883
+    page_start = 0x335
+    page_end = 0x493                     # 350 bytes = 14 records
+    struct.pack_into("<H", system, 0x1F85D, page_table)
+    struct.pack_into("<HHH", system, 0x10000 + page_table, page_start, page_end, 0)
+    struct.pack_into("<H", system, 0x10000 + page_table + 6, 0xFFFF)
+
+    def record(status, index, group, cmos, mask, imin, imax, bd, sd,
+               help_index, help_group):
+        return struct.pack("<HBBHHBHHHHBBHHH", status, index, group, 0xFFFF, 0x0010,
+                           cmos, mask, 0, imin, imax, 0, 0, bd, sd,
+                           (help_group << 8) | help_index)
+
+    first = 0x10000 + page_start
+    # Decoy: the right label, the wrong help selector.
+    system[first:first + 25] = record(0, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP,
+                                      0x2A, 0x0004, 0, 1, 0, 0,
+                                      3, AWARD_ITEM_GROUP)
+    # The VT-x item: 0x1B/0x0004, inside the 0x2E/0x2F coverage.
+    system[first + 25:first + 50] = record(0, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP,
+                                           0x1B, 0x0004, 0, 1, 0, 0,
+                                           AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
+    # An unrelated record.
+    system[first + 50:first + 75] = record(0x0008, 3, AWARD_ITEM_GROUP,
+                                           0x43, 0x0040, 0, 1, 0, 0, 0, 0)
+
+    system_member = _lha_member(b"SYSTEM.BIN", 0x5000, len(system),
+                                lh5_encode_literals(system))
+    en, _tables = award_en_code_blob()
+    members = system_member + _lha_member(b"_EN_CODE.BIN", 0x4029, len(en),
+                                          lh5_encode_literals(en))
+    # 512 KiB so the literal-only LH5 member (about 132 KiB) fits and the boot
+    # block stays at the top of the image.
+    return _award_image(members, vector="e9", size=0x80000,
+                        checksum=_award_checksum_loop(0x10, 0x2E))
 
 
 def make_award_item_rom(with_item=True, with_en=True):
@@ -708,6 +759,9 @@ def fixtures():
     items["award_item_table.rom"] = make_award_item_rom()
     items["award_item_no_en.rom"] = make_award_item_rom(with_en=False)
     items["award_item_no_item.rom"] = make_award_item_rom(with_item=False)
+    # 6. Gigabyte's layout: no _ITEM.BIN; the records and their page table are
+    #    embedded in the F-segment half of the 0x5000 System BIOS member.
+    items["award_embedded_item.rom"] = make_award_embedded_item_rom()
     items["fseg_ok.bin"] = make_fseg("ok")
     items["fseg_outside.bin"] = make_fseg("outside")
     items["fseg_ambiguous.bin"] = make_fseg("ambiguous")

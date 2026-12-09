@@ -192,14 +192,23 @@ typedef enum {
 
   The F-segment dump is the runtime truth and is preferred when the caller has
   one.  Since 6.00PG keeps the 25-byte records inside an LH5 member that POST
-  expands, the same records can also be recovered from the ROM alone by
-  decoding `_ITEM.BIN` and `_EN_CODE.BIN` - that is the ROM route, and it is
-  what makes the analyser answer without a dump.
+  expands, the same records can also be recovered from the ROM alone.  Two
+  layouts carry them:
+
+    * `_ITEM.BIN` (type 0x40B5) holds the records as its whole payload - the
+      Dell 713D1P53/713D1S50 layout;
+    * Gigabyte embeds the records in the **F-segment half of the 0x5000 System
+      BIOS member** and points at them with the page table at F000:0x1F85D;
+      there is no 0x40B5 member at all.
+
+  Both are ROM routes, but they are distinct evidence and the caller reports
+  which one answered.
 **/
 typedef enum {
   VTX_AWARD_ITEM_NONE = 0,
   VTX_AWARD_ITEM_FSEG,             ///< a caller-supplied expanded F-segment dump
-  VTX_AWARD_ITEM_ROM               ///< the decompressed _ITEM.BIN member itself
+  VTX_AWARD_ITEM_ROM,              ///< the decompressed _ITEM.BIN member itself
+  VTX_AWARD_ITEM_ROM_EMBEDDED      ///< 0x5000 F-segment half via its page table
 } VTX_AWARD_ITEM_SOURCE;
 
 /**
@@ -361,7 +370,7 @@ typedef struct {
   // --- Award item, ROM route (no F-segment dump needed) ---
   //
   VTX_AWARD_ITEM_SOURCE AwardItemSource; ///< which route answered (FSEG is preferred)
-  UINT32       AwardItemModuleOffset;  ///< ROM route: record offset inside decoded _ITEM.BIN
+  UINT32       AwardItemModuleOffset;  ///< ROM route: record offset in the answering module (F-segment offset for the embedded layout)
   UINT32       AwardLabelModuleOffset; ///< ROM route: label string offset inside decoded _EN_CODE.BIN
   UINT16       AwardItemMin;           ///< ROM route: itemMinIndex (first option index)
   UINT16       AwardItemMax;           ///< ROM route: itemMaxIndex (last option index)

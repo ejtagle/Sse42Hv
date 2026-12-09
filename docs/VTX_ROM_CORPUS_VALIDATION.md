@@ -926,7 +926,7 @@ the two Dell images; manifest and result under `tmp/bios/corpus/round4_*`):
 | group | images | before | after |
 |---|---|---|---|
 | ASUS/ASRock/Biostar/ECS (AMI95) | 14 | unchanged by this change | 8 ANSWER, 6 refuse as before — the Award route does not touch AMI |
-| Gigabyte Award 6.00PG | 6 | 2 `AWARD_NO_CHECKSUM`, 4 `AWARD_NEEDS_FSEG` | **unchanged**: these builds carry `_EN_CODE.BIN` but **no `_ITEM.BIN` member**, so the ROM route cannot run and the analyser still asks for an F-segment |
+| Gigabyte Award 6.00PG | 6 | 2 `AWARD_NO_CHECKSUM`, 4 `AWARD_NEEDS_FSEG` | **unchanged in this round**: these builds carry `_EN_CODE.BIN` but **no `_ITEM.BIN` member**, so the `_ITEM.BIN` route cannot run and the analyser still asks for an F-segment.  **Round 5 (§10) supersedes this row: the records are embedded in the 0x5000 System BIOS.** |
 | **Dell 713D1P53 / 713D1S50** | 2 | 2 `AWARD_NEEDS_FSEG` | **2 ANSWER** — standard bank, `cmosIndex 0x44`, bit 4, mask `0x0010`, status `0x0000`, defaults `0/0`, `coverage_covers_target=0` (no checksum covers `0x44`) |
 
 So the Award-answer count on the available images goes **0 → 2**, and the six
@@ -942,3 +942,110 @@ failures**; the LH5 differential is unchanged (231 real parts byte-identical in
 the eleven ASUS images, 57 fixture parts, 5 real parts rejected by both).
 Every input hash is identical before and after; no ROM or decoded module is
 committed.
+
+---
+
+## 10. Round 5: Gigabyte's table is in the System BIOS, not missing
+
+The round-4 conclusion for the six Gigabyte 6.00PG boards was "`_EN_CODE.BIN`
+exists but there is no 0x40B5 member, so the table lives somewhere this pass did
+not identify."  This round identifies it: the 25-byte records and their page
+table are embedded in the **F-segment half of the 0x5000 System BIOS member**.
+Gigabyte did not omit the table; it moved it.
+
+### 10.1 The locator, and the Dell control
+
+The 0x5000 member is 131,072 bytes - E000:0000..E000:FFFF followed by
+F000:0000..F000:FFFF.  `u16` at member offset **0x1F85D** is the page-table
+offset in the F-segment; the table is 6-byte `{start,end,0}` entries terminated
+by `0xFFFF`, every non-empty range a multiple of 25, and the records are at
+`F000:start + 25*k`.  A record is accepted only when its `(index, group)`
+selector at +2 and its help selector at +0x17 both resolve through the
+`_EN_CODE.BIN` directory to the VT title/help, and its `cmosMask` is nonzero.
+
+Applied to Dell first, this reproduces the known answer exactly:
+
+| ROM | record | status | cmosIndex | cmosMask | bit | defaults |
+|---|---|---|---|---|---|---|
+| 713D1P53 | `_ITEM.BIN+0x14BF` | `0x0000` | `0x44` | `0x0010` | 4 | 0/0 |
+| 713D1S50 | `_ITEM.BIN+0x14DF` | `0x0000` | `0x44` | `0x0010` | 4 | 0/0 |
+
+The Dell page table is at F000:0AB3 and its offsets are `_ITEM.BIN` offsets,
+which is why the same locator covers both layouts: the page table always lives
+in 0x5000, only the record module changes.
+
+### 10.2 The six Gigabyte boards
+
+All six ROMs were decoded member by member with `tools/bios/lh5.py`.  Every
+`-lh5-` member's header sum and LHA CRC-16 matched.  The `-lh0-` stored blobs
+(`MEMINIT.BIN`, `DS3_DDR3.BIN`, `DQ6_DDR2.BIN`, `UTS64K.BIN`) were copied and
+inspected, but their header CRC-16 does not match a plain copy — an Award
+stored-member detail, not a decode failure — so they are not counted as
+CRC-validated; none contains the item table.  None of the six has a 0x40B5
+member.  `ggroup.bin` / `ffgroup.bin` are present in four/five builds and
+contain `add bx,0x19` sites, but no record in them carries the VT selector; the
+item table's page pointer is the 0x5000 one above.  The VT record is unique in
+every image:
+
+| board | 0x5000 member | page table | record | status | cmosIndex | cmosMask / bit | defaults |
+|---|---|---|---|---|---|---|---|
+| GA-8I945GMBX | `945gmbx.BIN` | `0x1653` | `0x10859` (F000:0859) | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | 0/0 |
+| GA-945P-S3 | `test.BIN` | `0x1613` | `0x10707` (F000:0707) | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | 0/0 |
+| GA-EP41T-USB3 | `P41TUSB3.BIN` | `0x1D63` | `0x106CC` (F000:06CC) | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | 0/0 |
+| GA-EP45-DQ6 | `ep45dq6.BIN` | `0x22E3` | `0x10844` (F000:0844) | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | 0/0 |
+| GA-G31M-ES2L | `tt.BIN` | `0x17A3` | `0x106B1` (F000:06B1) | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | 0/0 |
+| GA-G31-S3L | `test.BIN` | `0x1883` | `0x106C1` (F000:06C1) | `0x0000` | **`0x1B`** | **`0x0004`** / 2 | 0/0 |
+
+`cmosIndex 0x1B` is **inside** the standard `0x2E/0x2F` window (unlike Dell's
+0x44), so a flip needs the sum rewritten.  The standard loop (`start=0x10`,
+`stop=0x2E`, storage `0x2E/0x2F`) is present in four images: GA-EP41T-USB3
+`0xF2EBF`, GA-EP45-DQ6 `0xF2E4D`, GA-G31M-ES2L `0x6A07C`/`0x74D4F`,
+GA-G31-S3L `0xE9DA8`/`0xF40D5`.  The two 945-era boards have the already-known
+different checksum shape and still refuse at `AWARD_NO_CHECKSUM`; their item
+record is proved, but their own coverage remains inferred from the convention.
+
+In every image, `awardext.rom` loads the same page-table pointer with
+`mov si,<ptr>` immediately before an `add bx,0x19` loop (GA-G31-S3L
+`0x772B`→`0x7735`; the other five are listed in
+[`AWARD_PHOENIX_VTX_TRACE.md`](AWARD_PHOENIX_VTX_TRACE.md) §6.3), so the table
+found is the one the setup engine itself walks.
+
+The complete member lists (LHA order; no `_ITEM.BIN` in any of the six) are:
+
+| board | members |
+|---|---|
+| GA-8I945GMBX | `945gmbx.BIN`, `awardext.rom`, `ACPITBL.BIN`, `AwardBmp.bmp`, `awardeyt.rom`, `_EN_CODE.BIN`, `lakeport.vga`, `ICH7RAID.BIN`, `573vpxrl.lom`, `PPMINIT.ROM`, `SBF.BIN` |
+| GA-945P-S3 | `test.BIN`, `awardext.rom`, `ACPITBL.BIN`, `AwardBmp.bmp`, `ggroup.bin`, `awardeyt.rom`, `_EN_CODE.BIN`, `rtegpxe.lom`, `PPMINIT.ROM`, `SBF.BIN` |
+| GA-EP41T-USB3 | `P41TUSB3.BIN`, `awardext.rom`, `ACPITBL.BIN`, `AwardBmp.bmp`, `ggroup.bin`, `ffgroup.bin`, `y2group.bin`, `awardeyt.rom`, `tgroup.bin`, `t1group.bin`, `t2group.bin`, `_EN_CODE.BIN`, `DS3_DDR3.BIN`, `dbios.bmp`, `usb3.bmp`, `PPMINIT.ROM`, `SBF.BIN`, `RTEGROM.LOM` |
+| GA-EP45-DQ6 | `ep45dq6.BIN`, `awardext.rom`, `ACPITBL.BIN`, `AwardBmp.bmp`, `ggroup.bin`, `ffgroup.bin`, `awardeyt.rom`, `tgroup.bin`, `t1group.bin`, `t2group.bin`, `_EN_CODE.BIN`, `ICHAAHCI.BIN`, `jmb10678.bin`, `DQ6_DDR2.BIN`, `ICHARAID.BIN`, `rtegrom.lom`, `dbios.bmp`, `des_dq6.bmp`, `TPMMPDRV.ROM`, `TCGSMI32.BIN`, `PPMINIT.ROM`, `SBF.BIN`, `UTS64K.BIN` |
+| GA-G31M-ES2L | `tt.BIN`, `awardext.rom`, `ACPITBL.BIN`, `AwardBmp.bmp`, `ggroup.bin`, `ffgroup.bin`, `awardeyt.rom`, `tgroup.bin`, `t1group.bin`, `t2group.bin`, `_EN_CODE.BIN`, `BLB_1471.DAT`, `MEMINIT.BIN`, `RTEGROM.LOM`, `dbios.bmp`, `PPMINIT.ROM`, `SBF.BIN` |
+| GA-G31-S3L | `test.BIN`, `awardext.rom`, `ACPITBL.BIN`, `AwardBmp.bmp`, `ggroup.bin`, `ffgroup.bin`, `awardeyt.rom`, `_EN_CODE.BIN`, `BLB_1471.DAT`, `rtegrom.lom`, `s3.bmp`, `PPMINIT.ROM`, `SBF.BIN`, `MEMINIT.BIN` |
+
+### 10.3 Corpus/CI delta
+
+| group | images | before | after |
+|---|---|---|---|
+| Gigabyte Award 6.00PG | 6 | 4 `AWARD_NEEDS_FSEG` + 2 `AWARD_NO_CHECKSUM` | **4 ANSWER** (`0x1B`/2/`0x0004`, coverage 1) + 2 `AWARD_NO_CHECKSUM` |
+| Dell 713D1P53 / 713D1S50 | 2 | 2 ANSWER (`0x44`/4/`0x0010`, coverage 0) | **unchanged** |
+| ASUS/ASRock/Biostar/ECS AMI95 | 14 | 14 ANSWER | unchanged (the Award route is not entered) |
+
+The fixture matrix goes **445 → 455 checks**, all passing.  The new fixture
+`award_embedded_item.rom` reproduces the Gigabyte shape from constants (no ROM
+byte) and asserts source 3, `cmosIndex 0x1B`, bit 2, and coverage 1.
+`tools/bios/award_embedded_item.py --self-test` reproduces both layouts from
+synthetic images; the same locator was validated against both **real** Dell
+images before it was applied to Gigabyte.
+
+All 16 images in this run (the 14-image local corpus plus the two Dell
+controls) kept the same SHA-256 before and after the analysis; no ROM or
+decoded module is committed.
+
+### 10.4 What remains unproven
+
+* the 945-era `0x2E/0x2F` shape (two boards), so their checksum coverage is
+  inferred, not read;
+* that the BIOS's MSR 0x3A gate consumes CMOS `0x1B` bit 2 on each Gigabyte
+  board - the record and the page table are proved, the runtime consumer needs
+  a live `rdmsr(0x3A)`/CMOS flip, as with Dell;
+* whether status `0x0000` is enough for the item to be drawn on every board -
+  no Gigabyte menu trace exists here.

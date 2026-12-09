@@ -476,7 +476,29 @@ def test_fixtures(exe, fixture_dir):
         check(values["reason"] == "REFUSED_AWARD_NEEDS_FSEG",
               "%s: reason %s" % (name, values["reason"]))
 
-    # 5d. The decompressed record table itself (never a ROM byte): parse the
+    # 5d. Gigabyte's layout: no _ITEM.BIN at all.  The 25-byte records and the
+    #     page table sit in the F-segment half of the 0x5000 System BIOS member
+    #     (member offset 0x1F85D -> table, F000:1883 -> page, F000:0335 ->
+    #     records).  The VT-x record is the second record in the page; a decoy
+    #     with the right label but the wrong help selector precedes it.
+    values = analyse(exe, fixture("award_embedded_item.rom"))
+    check(values["refused"] == "0",
+          "embedded: must answer (reason %s)" % values["reason"])
+    check(values["target"] == "2", "embedded: target must be Award CMOS")
+    check(values["award_item_source"] == "3",
+          "embedded: source %s" % values["award_item_source"])
+    check(num(values, "cmos_index") == 0x1B, "embedded: index %s" % values["cmos_index"])
+    check(num(values, "cmos_bit") == 2, "embedded: bit %s" % values["cmos_bit"])
+    check(num(values, "cmos_mask") == 0x0004, "embedded: mask %s" % values["cmos_mask"])
+    check(values["award_status"] == "0x0000", "embedded: status %s" % values["award_status"])
+    check(num(values, "award_item_module_offset") == 0x10000 + 0x335 + 25,
+          "embedded: record offset %s" % values["award_item_module_offset"])
+    check(values["coverage_covers_target"] == "1",
+          "embedded: 0x1B must be inside the 0x2E/0x2F coverage")
+    check(values["checksum_kind"] == "Award 0x2E/0x2F",
+          "embedded: checksum kind %r" % values["checksum_kind"])
+
+    # 5e. The decompressed record table itself (never a ROM byte): parse the
     #     synthetic _ITEM.BIN against the synthetic _EN_CODE.BIN with the
     #     Python implementation of the same route.
     en_blob, _en_tables = mk_vtx_fixture.award_en_code_blob()
