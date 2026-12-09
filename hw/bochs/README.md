@@ -78,7 +78,7 @@ directories (0 differences).
 Full recursive diff of the patched tree against the baseline:
 
 ```
-34 files changed, 3888 insertions(+), 11 deletions(-)
+35 files changed, 3924 insertions(+), 11 deletions(-)
 ```
 
 That is 28 existing files plus 3 new ones.  The first five patches account for
@@ -180,6 +180,7 @@ patches apply at the level of the `Bochs/` directory that contains `bochs/`.
 | 10 | `0010-amd-sb-nvidia-mcp-spi.patch` | `iodev/pci2isa.{cc,h}` | an AMD SB600/SB700-style LPC bridge at 0:14.3 + its 0:14.0 SMBus straps, and an nVidia MCP61-style ISA bridge at 0:0a.0 + SMBus/GPIO bit-bang at 0:0a.1, both **read-only** and both backed by their own flash file |
 | 11 | `0011-svm-harness-fidelity.patch` | `cpu/svm.{cc,h}` | the architectural `VM_HSAVE_PA` host-state page (written on entry, verified on exit) and the removal of the non-architectural VMRUN-intercept requirement |
 | 12 | `0012-feature-control-post-model.patch` | `cpu/init.cc`, `cpu/msr.cc` | `BX_FEATURE_CONTROL=locked` makes `IA32_FEATURE_CONTROL=0x1` at reset and coerces any firmware write back to it; `=unlocked` leaves `0x0` so the driver's self-enable executes; the default is unchanged |
+| 13 | `0013-cmos-nvram-persistence.patch` | `iodev/cmos.cc` | `BX_CMOS_SEED=<path>` overlays a 256-byte CMOS image and registers the extended bank (0x72/0x73); `BX_CMOS_SAVE=<path>` rewrites the array after every guest write.  Inert unless set; replaces the `cmosimage` option, which this boot image cannot use |
 
 Patch 3 uses `bx_s3_wake_vector`, which patch 2 defines, so the order
 matters; patches 1, 4 and 5 are independent of the others.  Patch 0006
@@ -933,6 +934,40 @@ bit**) still passes on `turion64_tyler`; the phase-2 M2 POPCNT/CRC32 run is the
 evidence in `docs/SVM_DESIGN.md` section 11.  `BX_SUPPORT_SVM` stays `0` in the
 committed `hw/bochs/config.h`, so the shipped binary and every other arm are
 unchanged.
+
+### 0013 - NVRAM persistence the enable-virtualization arm can actually use
+
+**Why it exists.**  The enable-virtualization flow (`docs/VTX_ENABLE_FLOW.md`)
+writes one CMOS bit, cold-resets, and reports the outcome on the next boot.
+Reproducing that in Bochs needs a CMOS image that (a) survives a guest write
+and (b) can be handed to the next process.  Bochs' own `cmosimage:` option
+looks like the answer and is not: **enabling it changes the memory map DUET's
+boot depends on.**  Measured on the same image and bochsrc that reaches the
+menu without it, adding `cmosimage:` yields 4 EFI memory descriptors instead
+of 6 and the boot stops at `Fail to load DUET images! System hang!` in
+`probe_bootusb.py` (300 s, no `SSE42HV-BOOTMENU: begin`).  It also only writes
+the file from the destructor, which a killed emulator never runs.
+
+**What it does.**  Two environment variables, both inert unless set:
+
+| variable | effect |
+|---|---|
+| `BX_CMOS_SEED=<path>` | after the normal CMOS initialisation, overlay the first 256 bytes of that file, adopt its status-register modes, refresh the clock, and register the extended bank at ports 0x72/0x73 |
+| `BX_CMOS_SAVE=<path>` | after every guest write to 0x70/0x71/0x72/0x73, write the 256-byte array to that file |
+
+The extended-bank registration matters on its own: stock Bochs registers
+0x72/0x73 only when a 256-byte `cmosimage` was loaded, so without patch 0013
+the logical bytes 0x80..0xFF that this flow derives (the synthetic AMI fixture
+puts the VT-x bit at logical 0xAA) read 0xFF and every extended-bank checksum
+mismatches.  The patch is a model of NVRAM persistence, not a board write:
+nothing is stored outside these two files and nothing runs unless one of the
+variables is set, so every existing arm runs the machine it ran before.
+
+**Measured.**  With the synthetic AMI flash the analyser derives
+`cmos=0x2A bank=extended bit=7 mask=0x80 sums=2 covers=1`; a seed built from
+that analysis (bit clear, both checksums recomputed) is accepted, the flow
+writes the data byte and the covering checksum, reads the image back, cold
+resets, and the next boot reports.  The `bootmenu-vtx` arm is the CI consumer.
 
 ### 3.7 - CPU models, and what each one provides
 

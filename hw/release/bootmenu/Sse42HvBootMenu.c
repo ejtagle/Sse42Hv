@@ -10144,6 +10144,7 @@ VtxAutotest (
     UINT16  NewSum;
     UINT32  C;
 
+    NewSum   = 0;
     NewTarget = (UINT8)(mVtxResult.Plan.Old[0] ^ 0x01);
     if (!VtxCmosReadAll (NULL, Mutated, sizeof (Mutated))) {
       LogLine ("SSE42HV-BOOTMENU: vtx-autotest TOCTOU CMOS read FAILED");
@@ -10185,7 +10186,25 @@ VtxAutotest (
     LogLine ("SSE42HV-BOOTMENU: vtx-autotest done");
     CpuDeadLoop ();
   }
-  mVtxCmosDropWriteIndex = mVtxResult.Plan.Index[1];
+  //
+  // Drop a write the plan actually changes.  Plan.Index[1] is the first
+  // checksum byte by construction, but the arithmetic can leave that byte
+  // unchanged (0x0053 + 0x80 = 0x00D3 keeps the high byte), and a dropped
+  // no-op would still read back correctly - the restore arm would silently
+  // become another happy-path run.  Pick the first changed checksum byte, and
+  // fall back to the data byte, so this arm always fails the read-back.
+  //
+  {
+    UINTN  Pick;
+
+    mVtxCmosDropWriteIndex = mVtxResult.Plan.Index[0];
+    for (Pick = 1; Pick < mVtxResult.Plan.Count; Pick++) {
+      if (mVtxResult.Plan.New[Pick] != mVtxResult.Plan.Old[Pick]) {
+        mVtxCmosDropWriteIndex = mVtxResult.Plan.Index[Pick];
+        break;
+      }
+    }
+  }
   LogLine (
     "SSE42HV-BOOTMENU: vtx-autotest RESTORE-FAULT dropping the write of byte 0x%02x",
     (UINT32)mVtxCmosDropWriteIndex

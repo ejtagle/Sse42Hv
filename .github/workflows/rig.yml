@@ -6,7 +6,7 @@
 # the 32-bit BaseTools GenFfs.exe built by VS2022 crashes with 0xC0000005
 # while generating the firmware.  On ubuntu-latest:
 #   * Bochs builds from the upstream baseline with `configure && make` and the
-#     ten harness patches;
+#     harness patches;
 #   * EDK II's native GCC toolchain builds OVMF, so GenFfs is a 64-bit host
 #     tool and the whole VS2022/32-bit failure class disappears;
 #   * the boot is headless `bochs -q`.
@@ -14,7 +14,7 @@
 # binaries.  verify.yml stays on Linux.
 #
 # What this workflow proves:
-#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the ten harness
+#   * Bochs 3.1 is rebuilt from the pinned upstream commit + the harness
 #     patches (verify.yml only proves the patches apply; this proves they
 #     compile and that the emulator runs).
 #   * The emulator has the UHCI, OHCI and EHCI USB controller models compiled
@@ -79,7 +79,7 @@ jobs:
   # cache is a download.
   # ---------------------------------------------------------------------------
   bochs:
-    name: build Bochs 3.1 + 10 patches (Linux, configure/make)
+    name: build Bochs 3.1 + 13 patches (Linux, configure/make)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -137,13 +137,13 @@ jobs:
           git -C bochs-src checkout -q FETCH_HEAD
           test "$(git -C bochs-src rev-parse HEAD)" = "$BOCHS_SHA"
 
-      - name: Verify and apply the ten harness patches
+      - name: Verify and apply the harness patches (13)
         if: steps.bochs-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           ( cd hw/bochs/patches && sha256sum -c SHA256SUMS )
           mapfile -t patches < <(grep -v '^\s*#' hw/bochs/patches/series | grep -v '^\s*$' | tr -d '\r')
-          test "${#patches[@]}" -eq 10 || { echo "expected 10 patches, series lists ${#patches[@]}"; exit 1; }
+          test "${#patches[@]}" -eq 13 || { echo "expected 13 patches, series lists ${#patches[@]}"; exit 1; }
           for patch in "${patches[@]}"; do
             echo "applying $patch"
             git -C bochs-src -c core.autocrlf=false apply -p1 "$PWD/hw/bochs/patches/$patch"
@@ -201,7 +201,7 @@ jobs:
           make -j"$(nproc)"
           elapsed=$(( $(date +%s) - started ))
           echo "BOCHS_CONFIGURE_MAKE_SECONDS=$elapsed"
-          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 10 patches + UHCI/OHCI/EHCI)"
+          echo "::notice title=Bochs cold build::$elapsed s for configure+make (baseline + 13 patches + UHCI/OHCI/EHCI)"
 
       - name: Install the binary and the BIOS images
         if: steps.bochs-cache.outputs.cache-hit != 'true'
@@ -1697,6 +1697,29 @@ jobs:
             -OutDir "out/bootmenu-diag-autotest" `
             -Defines "SSE42HV_BOOTMENU_DIAG_AUTOTEST=1"
 
+      # ------------------------------------------------------------------
+      # TEST-ONLY builds for the enable-virtualization arm below: the same
+      # boot manager with -DSSE42HV_BOOTMENU_VTX_AUTOTEST=1|2|3|4.  Mode 1 is
+      # the happy path (offer -> verify -> write -> cold reset -> next-boot
+      # report); mode 2 declines; mode 3 mutates the target after the dry run
+      # (the plan comparison must refuse); mode 4 drops a changed checksum
+      # write (the read-back must fail and the restore must run).  The
+      # release image is built WITHOUT any of them; see hw/bochs/README.md
+      # section 0013 and docs/VTX_ENABLE_FLOW.md.
+      # ------------------------------------------------------------------
+      - name: Build the virtualization-enable autotest boot managers (test-only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          foreach ($mode in @(1, 2, 3, 4)) {
+            ./.github/scripts/build-bootmenu.ps1 `
+              -EdkRoot (Resolve-Path edk2).Path `
+              -RepoRoot (Resolve-Path .).Path `
+              -OutDir "out/vtx-autotest$mode" `
+              -Defines "SSE42HV_BOOTMENU_VTX_AUTOTEST=$mode"
+          }
+
       # docs/ISA_BASELINE.md: the image assembled below must not carry an
       # instruction the target cannot execute (the driver's guest-mode probes
       # are allowed by exact encoding; the boot menu has no exceptions).
@@ -1755,6 +1778,19 @@ jobs:
             --json out/bootusb_gatefail_diag_layout.json
           python hw/release/verify_bootusb.py out/Sse42Hv_BootUSB_gatefail_diag.img `
             --layout out/bootusb_gatefail_diag_layout.json
+          #
+          # TEST-ONLY images for the enable-virtualization arm (bootmenu-vtx):
+          # the prod driver with each VTX autotest build of the boot manager.
+          #
+          foreach ($mode in @(1, 2, 3, 4)) {
+            python hw/release/mk_bootusb.py `
+              --driver out/release-efi/Sse42HvDxe_prod.efi `
+              --bootmenu "out/vtx-autotest$mode/Sse42HvBootMenu.efi" `
+              --out "out/Sse42Hv_BootUSB_vtx$mode.img" `
+              --json "out/bootusb_vtx${mode}_layout.json"
+            python hw/release/verify_bootusb.py "out/Sse42Hv_BootUSB_vtx$mode.img" `
+              --layout "out/bootusb_vtx${mode}_layout.json"
+          }
           $hash = (Get-FileHash out/Sse42Hv_BootUSB.img -Algorithm SHA256).Hash.ToLower()
           "$hash  Sse42Hv_BootUSB.img" | Set-Content out/Sse42Hv_BootUSB.img.sha256 -Encoding ASCII
           Write-Output "boot-menu image: $((Get-Item out/Sse42Hv_BootUSB.img).Length) bytes sha256=$hash"
@@ -1775,6 +1811,14 @@ jobs:
             out/Sse42Hv_BootUSB_diag.img
             out/Sse42Hv_BootUSB_gatefail.img
             out/Sse42Hv_BootUSB_gatefail_diag.img
+            out/Sse42Hv_BootUSB_vtx1.img
+            out/Sse42Hv_BootUSB_vtx2.img
+            out/Sse42Hv_BootUSB_vtx3.img
+            out/Sse42Hv_BootUSB_vtx4.img
+            out/bootusb_vtx1_layout.json
+            out/bootusb_vtx2_layout.json
+            out/bootusb_vtx3_layout.json
+            out/bootusb_vtx4_layout.json
             out/bootusb_gatefail_layout.json
             out/bootusb_gatefail_diag_layout.json
             out/bootusb_diag_layout.json
@@ -1787,6 +1831,10 @@ jobs:
             out/gpt-autotest2/
             out/gpt-autotest4/
             out/gpt-config-autotest/
+            out/vtx-autotest1/
+            out/vtx-autotest2/
+            out/vtx-autotest3/
+            out/vtx-autotest4/
             out/bootmenu-diag-autotest/
           if-no-files-found: error
           retention-days: 14
@@ -2081,6 +2129,356 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bootmenu-pcivga-output
+          path: rig/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # ENABLE-VIRTUALIZATION FLOW (added 2026-12-09).  The three harness pieces
+  # this arm exists for run together: the ICH7 SPI controller (patch 0009) is
+  # the only ROM the analyser can derive the NVRAM bit from (SeaBIOS has no
+  # AMI marker at its top, so rung 0 refuses), the FEATURE_CONTROL POST model
+  # (patch 0012) supplies the locked-off state that makes the offer exist, and
+  # the CMOS persistence model (patch 0013) carries the written state into a
+  # second process.  `cmosimage' cannot be used: enabling it changes the
+  # memory map DUET's boot depends on (measured: 4 EFI memory descriptors
+  # instead of 6, then "Fail to load DUET images").
+  #
+  # The NVRAM seeds are built from the live image a save-only boot captures.
+  # SeaBIOS maintains the standard 0x2E/0x2F sum but not the AMI 0x3E/0x3F
+  # one the synthetic flash carries, so tools/bios/vtx_cmos_seed.c rewrites
+  # exactly the bytes the board's own BIOS would have kept consistent, and
+  # re-verifies every sum it wrote.
+  # ---------------------------------------------------------------------------
+  bootmenu-vtx:
+    name: enable-virtualization flow - offer, write, cold reset, next-boot report
+    needs: [bochs, bootmenu-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      BOCHS: ${{ github.workspace }}/rig/bochs/bochs
+      BIOS: ${{ github.workspace }}/rig/bochs/bios.bin-1.16.0
+      VGAROM: ${{ github.workspace }}/rig/bochs/VGABIOS-lgpl-latest.bin
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+
+      - name: Download the patched Bochs (with the pinned SeaBIOS)
+        uses: actions/download-artifact@v4
+        with:
+          name: bochs-patched
+          path: rig/bochs
+
+      - name: Download the VTX autotest images
+        uses: actions/download-artifact@v4
+        with:
+          name: bootusb-image
+          path: rig/bootusb
+
+      - name: Build the SPI flash fixture and the CMOS seed tool
+        run: |
+          set -euo pipefail
+          chmod +x rig/bochs/bochs
+          rm -f rig/bootusb/*.img.lock
+          python3 tools/bios/mk_vtx_fixture.py rig/fixtures
+          python3 - <<'PY'
+          from pathlib import Path
+          fixture = Path("rig/fixtures/ami_0902.rom").read_bytes()
+          size = 0x100000
+          image = bytearray(b"\xff" * size)
+          image[0:len(fixture)] = fixture
+          image[size - 0x16:size - 0x0E] = b"AMIBIOSC"
+          image[size - 0x0E:size - 0x0A] = b"0800"
+          Path("rig/ami_flash_1m.bin").write_bytes(image)
+          print("flash: %d bytes, fixture %d bytes" % (size, len(fixture)))
+          PY
+          cc -std=c99 -O2 -DVTX_HOST_BUILD -D_CRT_SECURE_NO_WARNINGS -Ihw/bios \
+             tools/bios/vtx_cmos_seed.c hw/bios/vtx_rom_analyse.c -o rig/vtx_cmos_seed
+
+      # The live NVRAM, captured from a normal boot of the shipped image.  The
+      # save model writes the 256-byte array after every guest write, so the
+      # file is already complete when the menu prints its first line.
+      - name: Arm 0 - capture the live NVRAM and build the seeds
+        run: |
+          set -euo pipefail
+          cp rig/bootusb/Sse42Hv_BootUSB.img rig/capture.img
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$BOCHS" --bios "$BIOS" --vgarom "$VGAROM" \
+            --image rig/capture.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 300 --boot-deadline 240 \
+            --out-dir rig --tag capture \
+            --env BX_ICH7_SPI=1 \
+            --env "BX_ICH7_SPI_FLASH=$PWD/rig/ami_flash_1m.bin" \
+            --env "BX_CMOS_SAVE=$PWD/rig/cmos-live.bin" \
+            --stop-marker 'SSE42HV-BOOTMENU: begin' \
+            --require 'SSE42HV-BOOTMENU: begin'
+          ./rig/vtx_cmos_seed rig/ami_flash_1m.bin rig/cmos-live.bin rig/seed-valid.bin
+          ./rig/vtx_cmos_seed rig/ami_flash_1m.bin rig/cmos-live.bin rig/seed-attempted.bin --set-target
+          ./rig/vtx_cmos_seed rig/ami_flash_1m.bin rig/cmos-live.bin rig/seed-badsum.bin --corrupt 3f
+
+      # Boot 1: the offer states the derived byte/bit/mask, both checksums
+      # verify, the write logs the plan, the read-back verifies, the attempt
+      # marker is written and the cold reset runs.  Boot 2 in the same process
+      # reads the marker, still sees the locked FEATURE_CONTROL and reports
+      # "reverted"; its autotest then refuses with ALREADY_ATTEMPTED and writes
+      # nothing.
+      - name: Arm 1 - offer, write, cold reset, "reverted" report
+        run: |
+          set -euo pipefail
+          cp rig/bootusb/Sse42Hv_BootUSB_vtx1.img rig/vtx-happy.img
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$BOCHS" --bios "$BIOS" --vgarom "$VGAROM" \
+            --image rig/vtx-happy.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 500 --boot-deadline 300 \
+            --out-dir rig --tag happy \
+            --env BX_ICH7_SPI=1 \
+            --env "BX_ICH7_SPI_FLASH=$PWD/rig/ami_flash_1m.bin" \
+            --env BX_FEATURE_CONTROL=locked \
+            --env "BX_CMOS_SEED=$PWD/rig/seed-valid.bin" \
+            --env "BX_CMOS_SAVE=$PWD/rig/cmos-happy.bin" \
+            --stop-marker 'SSE42HV-BOOTMENU: vtx-autotest done' \
+            --require 'vtx-autotest begin mode=1 decision=OFFER' \
+            --require 'vtx-autotest explain=.*CMOS 0xAA bit 7 \(mask 0x80\)' \
+            --require 'vtx-autotest derived cmos=0xAA bit=7 mask=0x80 sums=2 verified=1 covered=1 plan=3' \
+            --require 'vtx-autotest plan byte 0xAA 0x00->0x80 sum 0x[0-9a-f]{4}->0x[0-9a-f]{4} writes=3 covered=1' \
+            --require 'vtx-enable: WRITE byte 0xAA 0x00->0x80' \
+            --require 'vtx-enable: read-back verified; writing the attempt marker and cold-resetting' \
+            --require 'vtx-enable attempt marker written to ' \
+            --require 'vtx-enable: COLD RESET now' \
+            --require 'vtx-enable report: virtualization: the firmware reverted the change' \
+            --require 'vtx-autotest begin mode=1 decision=ALREADY_ATTEMPTED' \
+            --require 'vtx-autotest not offered \(ALREADY_ATTEMPTED\) - nothing written'
+
+      # The next-boot report, "took effect" branch: a SECOND process, seeded
+      # with the CMOS the first run persisted and the same image (which carries
+      # the attempt record), boots with the default FEATURE_CONTROL=0x5.  The
+      # driver really activates, so the report is about the observed state.
+      - name: Arm 2 - next boot from the persisted NVRAM reports "took effect"
+        run: |
+          set -euo pipefail
+          ./rig/vtx_cmos_seed --check rig/ami_flash_1m.bin rig/cmos-happy.bin
+          cp rig/vtx-happy.img rig/vtx-report.img
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$BOCHS" --bios "$BIOS" --vgarom "$VGAROM" \
+            --image rig/vtx-report.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 400 --boot-deadline 300 \
+            --out-dir rig --tag report \
+            --env BX_ICH7_SPI=1 \
+            --env "BX_ICH7_SPI_FLASH=$PWD/rig/ami_flash_1m.bin" \
+            --env "BX_CMOS_SEED=$PWD/rig/cmos-happy.bin" \
+            --stop-marker 'SSE42HV-BOOTMENU: vtx-autotest done' \
+            --require 'SSE42HV-BOOTMENU: driver ACTIVE - KAT passed' \
+            --require 'vtx-enable decision=HYPERVISOR_ACTIVE' \
+            --require 'vtx-enable report: virtualization: the NVRAM change took effect - hypervisor ACTIVE' \
+            --require 'vtx-autotest begin mode=1 decision=HYPERVISOR_ACTIVE' \
+            --require 'vtx-autotest not offered \(HYPERVISOR_ACTIVE\) - nothing written'
+
+      # Refusal 1: the live checksum does not match the ROM's stored word.
+      - name: Arm 3 - checksum mismatch refuses and writes nothing
+        run: |
+          set -euo pipefail
+          cp rig/bootusb/Sse42Hv_BootUSB_vtx1.img rig/vtx-refuse.img
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$BOCHS" --bios "$BIOS" --vgarom "$VGAROM" \
+            --image rig/vtx-refuse.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 400 --boot-deadline 300 \
+            --out-dir rig --tag refuse \
+            --env BX_ICH7_SPI=1 \
+            --env "BX_ICH7_SPI_FLASH=$PWD/rig/ami_flash_1m.bin" \
+            --env BX_FEATURE_CONTROL=locked \
+            --env "BX_CMOS_SEED=$PWD/rig/seed-badsum.bin" \
+            --stop-marker 'SSE42HV-BOOTMENU: vtx-autotest done' \
+            --require 'vtx-autotest begin mode=1 decision=REFUSED code=REFUSED_CHECKSUM' \
+            --require 'vtx-autotest derived cmos=0xAA bit=7 mask=0x80 sums=2 verified=0 covered=0 plan=0' \
+            --require 'vtx-autotest not offered \(REFUSED_CHECKSUM\) - nothing written' \
+            --forbid 'vtx-enable: WRITE' \
+            --forbid 'COLD RESET'
+
+      # Refusal 2: the derived bit is already 1 and the feature is still
+      # locked - the signature of a firmware that reverted the change.
+      - name: Arm 4 - ALREADY_ATTEMPTED refuses and writes nothing
+        run: |
+          set -euo pipefail
+          cp rig/bootusb/Sse42Hv_BootUSB_vtx1.img rig/vtx-attempted.img
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$BOCHS" --bios "$BIOS" --vgarom "$VGAROM" \
+            --image rig/vtx-attempted.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 400 --boot-deadline 300 \
+            --out-dir rig --tag attempted \
+            --env BX_ICH7_SPI=1 \
+            --env "BX_ICH7_SPI_FLASH=$PWD/rig/ami_flash_1m.bin" \
+            --env BX_FEATURE_CONTROL=locked \
+            --env "BX_CMOS_SEED=$PWD/rig/seed-attempted.bin" \
+            --stop-marker 'SSE42HV-BOOTMENU: vtx-autotest done' \
+            --require 'vtx-autotest begin mode=1 decision=ALREADY_ATTEMPTED' \
+            --require 'vtx-autotest not offered \(ALREADY_ATTEMPTED\) - nothing written' \
+            --forbid 'vtx-enable: WRITE' \
+            --forbid 'COLD RESET'
+
+      # Refusal 3: the operator declines.  Mode 2 logs the decision and the
+      # text, then stops without reaching the writer.
+      - name: Arm 5 - the operator declining writes nothing
+        run: |
+          set -euo pipefail
+          cp rig/bootusb/Sse42Hv_BootUSB_vtx2.img rig/vtx-decline.img
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$BOCHS" --bios "$BIOS" --vgarom "$VGAROM" \
+            --image rig/vtx-decline.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 400 --boot-deadline 300 \
+            --out-dir rig --tag decline \
+            --env BX_ICH7_SPI=1 \
+            --env "BX_ICH7_SPI_FLASH=$PWD/rig/ami_flash_1m.bin" \
+            --env BX_FEATURE_CONTROL=locked \
+            --env "BX_CMOS_SEED=$PWD/rig/seed-valid.bin" \
+            --stop-marker 'SSE42HV-BOOTMENU: vtx-autotest done' \
+            --require 'vtx-autotest begin mode=2 decision=OFFER' \
+            --require 'vtx-autotest DECLINED \(mode 2\) - nothing written' \
+            --forbid 'vtx-enable: WRITE' \
+            --forbid 'COLD RESET'
+
+      # The fixed TOCTOU guard: the target byte (and its checksum) changes
+      # between the dry run and the confirmation, so the re-decided plan is not
+      # the plan the operator was shown.  Comparing the plans is the only check
+      # that can catch it.
+      - name: Arm 6 - the plan-versus-dry-run comparison refuses a changed target
+        run: |
+          set -euo pipefail
+          cp rig/bootusb/Sse42Hv_BootUSB_vtx3.img rig/vtx-toctou.img
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$BOCHS" --bios "$BIOS" --vgarom "$VGAROM" \
+            --image rig/vtx-toctou.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 400 --boot-deadline 300 \
+            --out-dir rig --tag toctou \
+            --env BX_ICH7_SPI=1 \
+            --env "BX_ICH7_SPI_FLASH=$PWD/rig/ami_flash_1m.bin" \
+            --env BX_FEATURE_CONTROL=locked \
+            --env "BX_CMOS_SEED=$PWD/rig/seed-valid.bin" \
+            --stop-marker 'SSE42HV-BOOTMENU: vtx-autotest done' \
+            --require 'vtx-autotest begin mode=3 decision=OFFER' \
+            --require 'vtx-autotest TOCTOU mutated byte 0xAA' \
+            --require 'vtx-enable: plan byte 0 changed since the dry run' \
+            --forbid 'vtx-enable: WRITE' \
+            --forbid 'COLD RESET'
+
+      # The restore-on-failure path: a changed checksum write is dropped, the
+      # read-back fails, and the bytes the flow did touch are put back.  No
+      # cold reset happens.
+      - name: Arm 7 - a failed read-back restores the original bytes
+        run: |
+          set -euo pipefail
+          cp rig/bootusb/Sse42Hv_BootUSB_vtx4.img rig/vtx-restore.img
+          python3 hw/release/probe_bootusb.py \
+            --bochs "$BOCHS" --bios "$BIOS" --vgarom "$VGAROM" \
+            --image rig/vtx-restore.img --mode ata \
+            --pci "pci: enabled=1, chipset=i440fx, slot1=pcivga" \
+            --ips 1000000000 --seconds 400 --boot-deadline 300 \
+            --out-dir rig --tag restore \
+            --env BX_ICH7_SPI=1 \
+            --env "BX_ICH7_SPI_FLASH=$PWD/rig/ami_flash_1m.bin" \
+            --env BX_FEATURE_CONTROL=locked \
+            --env "BX_CMOS_SEED=$PWD/rig/seed-valid.bin" \
+            --stop-marker 'SSE42HV-BOOTMENU: vtx-autotest done' \
+            --require 'vtx-autotest begin mode=4 decision=OFFER' \
+            --require 'vtx-autotest RESTORE-FAULT dropping the write of byte 0x3F' \
+            --require 'vtx-enable: READ-BACK VERIFY FAILED - restoring the dumped bytes' \
+            --forbid 'COLD RESET'
+
+      # The zero-write claims are byte claims, not "no WRITE line": the full
+      # 256-byte CMOS is logged before and after every arm, so compare them.
+      # The happy path is the mirror image: exactly the derived data bit and
+      # the covered checksum bytes may differ.
+      - name: Arm 8 - assert the zero-write arms byte-for-byte
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, sys
+
+          def block(tag, when):
+              try:
+                  t = open("rig/com1_%s.out" % tag, "r", errors="replace").read()
+              except OSError:
+                  return None
+              i = t.find("vtx-autotest cmos %s row=00" % when)
+              if i < 0:
+                  return None
+              rows = re.findall(r"row=\d\d ([0-9a-f]{32})", t[i:i + 6000])
+              return b"".join(bytes.fromhex(r) for r in rows)[:256] if len(rows) >= 16 else None
+
+          failures = []
+          # Bytes 0x00..0x0F are the RTC's time/status registers: Bochs keeps
+          # them current, so two snapshots a second apart differ there without
+          # any guest write.  Everything this flow can touch (the derived byte
+          # in either bank, and every checksum storage byte) is at 0x10..0xFF.
+          for tag, when in (("refuse", "after-refusal"),
+                            ("attempted", "after-refusal"),
+                            ("decline", "after-decline"),
+                            ("restore", "after-restore-arm")):
+              before = block(tag, "before")
+              after = block(tag, when)
+              if before is None or after is None:
+                  failures.append("%s: the before/after snapshot is missing" % tag)
+              elif before[0x10:] != after[0x10:]:
+                  diff = [(i, before[i], after[i]) for i in range(0x10, 256) if before[i] != after[i]]
+                  failures.append("%s: CMOS changed %r" % (tag, diff[:8]))
+              else:
+                  print("%s: bytes 0x10..0xFF identical before and %s (zero writes)" % (tag, when))
+
+          before = block("happy", "before")
+          after = block("happy", "after-write")
+          if before is None or after is None:
+              failures.append("happy: the before/after-write snapshot is missing")
+          else:
+              diff = [(i, before[i], after[i]) for i in range(0x10, 256) if before[i] != after[i]]
+              allowed = {0xAA, 0x3E, 0x3F}
+              if any(i not in allowed for i, _, _ in diff):
+                  failures.append("happy: bytes outside the plan changed: %r" % diff)
+              elif before[0xAA] != 0x00 or after[0xAA] != 0x80:
+                  failures.append("happy: target 0xAA is 0x%02x->0x%02x, expected 0x00->0x80"
+                                  % (before[0xAA], after[0xAA]))
+              else:
+                  old_sum = (before[0x3E] << 8) | before[0x3F]
+                  new_sum = (after[0x3E] << 8) | after[0x3F]
+                  if new_sum != ((old_sum + 0x80) & 0xFFFF):
+                      failures.append("happy: checksum 0x%04x->0x%04x is not the +0x80 the bit adds"
+                                      % (old_sum, new_sum))
+                  else:
+                      print("happy: exactly one bit plus its covered checksum changed "
+                            "(0xAA 0x00->0x80, sum 0x%04x->0x%04x)" % (old_sum, new_sum))
+
+          if failures:
+              for failure in failures:
+                  print("::error title=VTX ZERO-WRITE::" + failure)
+              sys.exit(1)
+          print("VTX zero-write assertions: PASS")
+          PY
+
+      - name: Publish the result as annotations
+        if: always()
+        shell: bash
+        run: |
+          for tag in capture happy report refuse attempted decline toctou restore; do
+            if [ -f "rig/RESULT_${tag}.json" ]; then
+              echo "::notice title=VTX ${tag}::$(tr -d '\n' < "rig/RESULT_${tag}.json" | cut -c1-1900)"
+            fi
+            if [ -f "rig/com1_${tag}.out" ]; then
+              echo "::notice title=VTX ${tag} COM1::$(grep -aE 'SSE42HV-BOOTMENU: (vtx|driver ACTIVE)' "rig/com1_${tag}.out" | tail -6 | tr '\n' ' ' | cut -c1-1900)"
+            fi
+          done
+
+      - name: Upload the VTX evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootmenu-vtx-output
           path: rig/
           if-no-files-found: warn
           retention-days: 14

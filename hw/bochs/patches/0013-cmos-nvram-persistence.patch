@@ -1,0 +1,89 @@
+diff --git a/bochs/iodev/cmos.cc b/bochs/iodev/cmos.cc
+index 77b5e3d..9e43e7a 100644
+--- a/bochs/iodev/cmos.cc
++++ b/bochs/iodev/cmos.cc
+@@ -29,6 +29,8 @@
+ #include "virt_timer.h"
+ #include "utctime.h"
+ 
++#include <stdlib.h>
++
+ #include "bx_debug/debug.h"
+ 
+ #define LOG_THIS theCmosDevice->
+@@ -258,6 +260,52 @@ void bx_cmos_c::init(void)
+     update_clock();
+   }
+ 
++  //
++  // Sse42Hv harness (test only, patch 0013): NVRAM persistence without the
++  // 'cmosimage' option.  BX_CMOS_SEED=<path> overlays a 256-byte CMOS image on
++  // the default initialisation; BX_CMOS_SAVE=<path> writes the 256-byte array
++  // back after every guest write so the next process reads the state the guest
++  // left behind.  'cmosimage' cannot be used for this project's boot image:
++  // enabling it changes the memory map DUET's boot depends on (measured: 4
++  // entries instead of 6, then "Fail to load DUET images").  The seed path also
++  // registers the extended bank at 0x72/0x73, which stock Bochs registers only
++  // for a 256-byte 'cmosimage' and which this project's NVRAM flow addresses
++  // (logical bytes 0x80..0xFF).  This is a model of persistence, not a board
++  // write, and it changes nothing unless one of the two variables is set.
++  //
++  {
++    const char *seed_path = getenv("BX_CMOS_SEED");
++    const char *save_path = getenv("BX_CMOS_SAVE");
++    bool harness = ((seed_path != NULL) && (seed_path[0] != '\0')) ||
++                   ((save_path != NULL) && (save_path[0] != '\0'));
++    if (harness && (BX_CMOS_THIS s.max_reg < 255)) {
++      BX_CMOS_THIS s.max_reg = 255;
++      DEV_register_ioread_handler(this, read_handler, 0x0072, "Ext CMOS RAM", 1);
++      DEV_register_ioread_handler(this, read_handler, 0x0073, "Ext CMOS RAM", 1);
++      DEV_register_iowrite_handler(this, write_handler, 0x0072, "Ext CMOS RAM", 1);
++      DEV_register_iowrite_handler(this, write_handler, 0x0073, "Ext CMOS RAM", 1);
++    }
++    if ((seed_path != NULL) && (seed_path[0] != '\0')) {
++      FILE *seed_file = fopen(seed_path, "rb");
++      if (seed_file == NULL) {
++        BX_ERROR(("CMOS harness: cannot open BX_CMOS_SEED='%s'", seed_path));
++      } else {
++        size_t seed_len = fread(BX_CMOS_THIS s.reg, 1, 256, seed_file);
++        fclose(seed_file);
++        BX_CMOS_THIS s.rtc_mode_12hour = ((BX_CMOS_THIS s.reg[REG_STAT_B] & 0x02) == 0);
++        BX_CMOS_THIS s.rtc_mode_binary = ((BX_CMOS_THIS s.reg[REG_STAT_B] & 0x04) != 0);
++        update_clock();
++        BX_INFO(("CMOS harness: loaded %u bytes from BX_CMOS_SEED='%s'",
++                 (unsigned)seed_len, seed_path));
++      }
++    }
++    if (harness) {
++      BX_INFO(("CMOS harness: NVRAM persistence model active (seed=%s save=%s)",
++               ((seed_path != NULL) && (seed_path[0] != '\0')) ? "yes" : "no",
++               ((save_path != NULL) && (save_path[0] != '\0')) ? "yes" : "no"));
++    }
++  }
++
+   char *tmptime;
+   while((tmptime = strdup(ascutc(utctime(&(BX_CMOS_THIS s.timeval))))) == NULL) {
+     BX_PANIC(("Out of memory."));
+@@ -691,6 +739,22 @@ void bx_cmos_c::write(Bit32u address, Bit32u value, unsigned io_len)
+       BX_CMOS_THIS s.reg[BX_CMOS_THIS s.cmos_ext_mem_addr] = value;
+       break;
+   }
++
++  //
++  // Sse42Hv harness (test only, patch 0013): persist the 256-byte array after
++  // every guest write, so the next process reads the state the guest left
++  // behind.  Inert unless BX_CMOS_SAVE is set.
++  //
++  {
++    const char *save_path = getenv("BX_CMOS_SAVE");
++    if ((save_path != NULL) && (save_path[0] != '\0')) {
++      FILE *save_file = fopen(save_path, "wb");
++      if (save_file != NULL) {
++        (void)fwrite(BX_CMOS_THIS s.reg, 1, 256, save_file);
++        fclose(save_file);
++      }
++    }
++  }
+ }
+ 
+ void bx_cmos_c::checksum_cmos(void)

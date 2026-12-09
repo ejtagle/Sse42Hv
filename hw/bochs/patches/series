@@ -15,3 +15,4 @@
 0010-amd-sb-nvidia-mcp-spi.patch
 0011-svm-harness-fidelity.patch
 0012-feature-control-post-model.patch
+0013-cmos-nvram-persistence.patch
