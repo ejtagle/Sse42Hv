@@ -4842,6 +4842,26 @@ Sse42HvDxeEntry (
     Sse42HvHwConsole (
       L"Sse42Hv: CPU gate NOT PASSED - driver NOT installed, booting native\r\n");
     Sse42HvHwConsoleHold ();
+#if SSE42HV_SVM_LAUNCH
+    //
+    // AMD-V bring-up build only.  ShouldRunHereAmd() has already built the
+    // relocated copy, allocated the VMCB and installed the gBS->ExitBootServices
+    // wrapper before it returned FALSE, so the image must stay resident:
+    // CoreStartImage() calls CoreUnloadAndCloseImage() when an entry point
+    // returns an error, which frees the code and static state the installed
+    // wrapper (and the relocated call it makes) still point at.  Returning
+    // SUCCESS keeps the image loaded; nothing is installed as a backend, the
+    // refusal record is already published, and the driver is still absent from
+    // the boot path.  A build that refused *before* arming has nothing to keep
+    // alive and unloads exactly as before.
+    //
+    if (SvmDeferredLaunchArmed ()) {
+      DEBUG ((DEBUG_INFO,
+              "[Sse42Hv] SVM: staying resident - the armed deferred launch and "
+              "its ExitBootServices wrapper live in this image\n"));
+      return EFI_SUCCESS;
+    }
+#endif
     return EFI_UNSUPPORTED;
   }
 

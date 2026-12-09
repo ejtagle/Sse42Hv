@@ -318,11 +318,19 @@ CHANNEL SMOKE: PASS - re-accept-per-command works and the framing is identical o
    (exception 14 at the handler stack, `DT_TEXTREL` in the link log).  The
    rig firmware is therefore **CLANGPDB**, the toolchain every historical rig
    used; lld-link emits the PE directly.
-5. **The launcher's ReadyToBoot callback was starving the driver's.**  EDK II
-   signals event notifications LIFO, so a later-registered callback runs
-   first; calling `ExitBootServices` there skipped the driver's ACPI/S3 pass
-   and the launch gate refused.  The launcher now arms a 10 ms timer and
-   hands off after the whole ReadyToBoot dispatch has drained.
+5. **The launcher's ReadyToBoot callback was starving the driver's, and then its
+   timer never fired.**  EDK II signals event notifications LIFO, so a
+   later-registered callback runs first; calling `ExitBootServices` there
+   skipped the driver's ACPI/S3 pass and the launch gate refused.  The launcher
+   moved the handoff to a 10 ms timer - and on the AMD rig that timer never
+   signaled: a 100 ms `TPL_CALLBACK` heartbeat timer armed in the launcher's
+   entry point logged **zero** notifications over the whole boot, and BDS ends
+   in `PlatformBootManagerUnableToBoot()`'s `gBS->WaitForEvent(ConIn)` loop,
+   which never unwinds the TPL.  The launcher now drains the notifications
+   still queued behind it (`RaiseTPL(TPL_HIGH_LEVEL)` then
+   `RestoreTPL(TPL_APPLICATION)`, which runs the driver's callback) and calls
+   `ExitBootServices` **directly from the ReadyToBoot notification** - no
+   timer, no dependence on a tick arriving after BDS stops unwinding.
 6. **The verbose guest self-test runs (and passes) in the rig firmware.**  It
    used to be disabled because its CPUID.0BH.1 check hard-coded `EAX == 4`,
    while the driver correctly returns the core shift (0 for the single-vCPU

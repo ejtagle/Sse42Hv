@@ -1,0 +1,25 @@
+# VT-x regression: the same launcher (direct ExitBootServices from its ReadyToBoot notification,
+# no timer) rebuilt WITHOUT -SvmLaunch and booted on cpu: model=core2_penryn_t9600.
+# 120 s and 240 s runs are identical.  Extract, not the full capture.
+
+## COM1: the handoff
+
+Loading driver at 0x0003EB41000 EntryPoint=0x0003EB42348 BdsDxe.efi
+CI-LAUNCHER: DXE driver entry reached (driver protocol is installed)
+CI-LAUNCHER: ReadyToBoot notification armed
+[BdsDxe] Locate Variable Policy protocol - Success
+CI-LAUNCHER: ReadyToBoot - draining the notification queue, then handing off
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+
+## COM2: the deferred VMLAUNCH and the guest workload
+
+[Sse42Hv] VMCS guest-state loaded; trampoline will issue vmlaunch
+[Sse42Hv] returning from DXE entry - VMXON/VMLAUNCH deferred to the OS loader's ExitBootServices call
+[Sse42Hv] launching BSP guest (VMLAUNCH, deferred)...
+[Sse42Hv] VMCS guest-state loaded; trampoline will issue vmlaunch
+[Sse42Hv] guest cpuid(1) raw: eax=0x1067A ebx=0x10800 ecx=0x84B8639D edx=0xBFE9FBFF
+[Sse42Hv] guest CPUID hypervisor leaf OK
+[Sse42Hv] ExitBootServices callback FIRED (launched=1)
+[Sse42Hv] exit-summary why=ebs total=146 r0=7 r10=82 r12=1 r28=23 r30=2 r31=19 r32=12 cpu-exits 0=119 1=27 fetchcache=on hit=5 miss=4 flush=14
+[Sse42Hv] VmxHost: ExitBootServices seen - exit path runs from relocated image at 0x3EB81000
+[Sse42Hv] ExitBootServices: host state is in reserved memory - VM-exits remain fully operational

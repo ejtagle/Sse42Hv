@@ -2037,6 +2037,114 @@ the instruction pair - the assertion - is identical.
 
 ---
 
+### 15.10 The handoff timer never ticked, and M3's next gate is the host stack
+
+Phase 5c recorded its blocker as "the 10 ms handoff timer never signals".  This
+round measured why, replaced the mechanism, got `ExitBootServices` and the
+`VMRUN` to happen, and moved M3 to a new, smaller gate.
+
+**The measurement.**  A diagnostic launcher armed a 100 ms
+`EVT_TIMER | EVT_NOTIFY_SIGNAL` heartbeat timer at TPL_CALLBACK in its entry
+point and printed every fifth notification.  It printed none: the ReadyToBoot
+callback printed `tpl=8 ticks=0`, and nothing followed for the rest of the run
+(`docs/logs/svm-k8-handoff-timer-diag-com1.txt`).  So the 10 ms handoff event
+was not "slow" and not merely "starved" - it was never signaled at all.  EDK
+II's `CoreSetTimer(TimerRelative, 100000)` stores
+`TriggerTime = CoreCurrentSystemTime() + 100000`, and `CoreCurrentSystemTime()`
+only advances in `CoreTimerTick()`, which only runs from the Timer
+architectural protocol's interrupt handler.  On this path no tick reaches the
+core, so the trigger time is never reached, `CoreCheckTimers` never calls
+`CoreSignalEvent` on the handoff event, and no TPL_CALLBACK notification is
+ever queued.  BDS does not supply the missing unwind either: after
+`PlatformBootManagerUnableToBoot()`'s two "no bootable option" lines it sits
+in `gBS->WaitForEvent(gST->ConIn->WaitForKey)`, a loop that only calls
+`CoreCheckEvent` and signals the idle event - it never raises or restores the
+TPL.  BDS's earlier `BdsWait` does not prove ticks either: the CI
+`PcdPlatformBootTimeOut` is 0, so its 1 s wait loop never executes.
+
+**The mechanism.**  The CI launcher no longer owns a timer.  Its ReadyToBoot
+notification drains the notifications still queued behind it, then calls
+`gBS->ExitBootServices` itself.  The drain is two boot-service calls:
+`RaiseTPL(TPL_HIGH_LEVEL)` followed by `RestoreTPL(TPL_APPLICATION)`.
+`CoreRestoreTpl` then dispatches every pending notification above
+TPL_APPLICATION - in particular the driver's own ReadyToBoot callback, which
+was registered before the launcher's and is therefore still queued (EDK II
+queues newest-first and dispatches FIFO) - and leaves the TPL at the level
+`GetMemoryMap`/`ExitBootServices` are called from.  The UEFI-required
+GetMemoryMap/ExitBootServices retry loop is unchanged.  There is no timer and
+no fallback path left to get wrong.  (`hw/ci/launcher/CiLauncher.c`.)
+
+**One more gate the handoff exposed.**  On the AMD bring-up path
+`ShouldRunHereAmd()` returns FALSE after it has armed the launch and installed
+the `gBS->ExitBootServices` wrapper, and the entry point returned
+`EFI_UNSUPPORTED`.  EDK II's `CoreStartImage()` calls
+`CoreUnloadAndCloseImage()` when an entry point returns an error, so the image
+that owns the wrapper was being freed before anything could call it.  The
+entry point now returns `EFI_SUCCESS` when `SvmDeferredLaunchArmed()` holds
+(launch profile only), so the image stays resident; a build that refused
+before arming still returns `EFI_UNSUPPORTED` and unloads exactly as before.
+The "an inactive hypervisor must not boot an OS" gate is untouched: no
+backend, no protocol, and the refusal record is still published
+(`SVM: staying resident` in COM2).
+
+**M3, measured.**  COM1/COM2 are `docs/logs/svm-k8-m3-handoff-com1.txt` and
+`-com2.txt`.  The launcher's drain runs, then:
+
+```
+CI-LAUNCHER: ReadyToBoot - calling ExitBootServices (this triggers VMLAUNCH)
+[Sse42Hv] SVM: ExitBootServices handoff - copy-sync drift=0, calling
+          SvmDeferredLaunch through the relocated address 0x3EB24456
+[Sse42Hv] SVM: deferred launch - entry rip=0x3EB24477 (in copy=1) ...
+          VMCB=0x3F94C000
+[Sse42Hv] SVM: launch guest's first #VMEXIT code=0x3EB12000 ...
+```
+
+`ExitBootServices` is now reached from the launcher itself, the copy-sync
+`drift=0` check passes, the relocated call lands in the copy, and `VMRUN` is
+entered (entry RIP inside the copy, HSAVE RIP inside the copy).  M3 is **not**
+reached: the payload never prints its marker.  The first #VMEXIT record is
+corrupt - `0x3EB12000` is the copy base, not an SVM exit code - and the guest
+then resumes into a return address on its own stack: the firmware's `#GP` dump
+shows `RIP=0x3FE7F619 RSP=0x3FE7F598 CR3=0x3FB60000` while the launch had
+installed guest `CR3=0x3FC01000`, and Bochs logs
+`access_write_linear(): canonical failure`.
+
+**The single next gate: the SVM launch trampoline has no host stack.**
+`AsmSvmLaunchGuest` builds its resume frame (VMCB pointer, `GuestState`,
+`CpuIndex`, captured RIP/RSP/RFLAGS and the saved callee registers) on the
+caller's stack, below the returned RSP.  The guest's RSP *is* the caller's RSP,
+so the guest's own first calls overwrite that frame; on the first #VMEXIT the
+trampoline reads it back as garbage and resumes from it.  The VT-x twin does
+not have this problem: `VmxSetupVmcsHost()` points `VMCS_HOST_RSP` at a
+dedicated per-CPU `HostStack` (`Vmx.c`), so a VM exit switches stacks.  The
+fix is the SVM equivalent: `VMRUN` with the host RSP on a dedicated,
+identity-mapped host stack (the VMCB guest RSP stays the caller's), and resume
+the guest from there.  That is a trampoline change plus one page per CPU; it
+is not attempted in this round, and M3 stays at this gate until it lands.
+
+**VT-x regression.**  The same launcher, rebuilt without `-SvmLaunch`, was run
+on `core2_penryn_t9600` (120 s and 240 s runs identical).  The driver's
+ReadyToBoot callback ran (the drain), `ExitBootServices` was reached, the
+deferred `VMLAUNCH` fired and the guest ran the payload's CPUID workload in
+VMX non-root: COM2 shows `launching BSP guest (VMLAUNCH, deferred)`,
+`guest cpuid(1) raw: eax=0x1067A ...`, `guest CPUID hypervisor leaf OK`,
+`ExitBootServices callback FIRED (launched=1)`, `exit-summary why=ebs
+total=146 ... cpu-exits 0=119 1=27`, and `ExitBootServices: host state is in
+reserved memory - VM-exits remain fully operational`.  The launcher's
+post-EBS COM1 text was not captured in this local run (the capture ends at the
+EBS call; the CPUID workload is proved driver-side), so the hosted `boot` arm
+is what must confirm the COM1 string.  The launch itself is not regressed.
+(`docs/logs/vtx-launcher-direct-ebs-com2.txt`.)
+
+**The shipped profile.**  The new code is inside `#if SSE42HV_SVM_LAUNCH`
+(`DxeMain.c`) or in the CI-only launcher, so the shipped image is unchanged.
+`build-profiles.ps1 -Profiles prod` built it warning-free at **631,104 B**
+(80,349 disassembled instructions) with **0** `vmrun`/`vmload`/`vmsave`/
+`vmmcall`/`stgi`/`clgi`; the same build with `-SvmLaunch` is **694,496 B** and
+contains exactly **8** SVM instructions (three `vmrun`, plus `vmmcall`,
+`vmload`, `vmsave`, `stgi`, `clgi`) - the positive/negative pair is intact.
+`svm-profiles.yml` re-measures both builds in CI.
+
 ## Appendix A: evidence collected in this round
 
 Phase 1 (the scaffold) rows first, then the phase-2 rows, then the phase-3
