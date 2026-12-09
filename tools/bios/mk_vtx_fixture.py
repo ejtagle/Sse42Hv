@@ -243,9 +243,15 @@ def _slab_container(run_cseg, post_cseg):
     return bytes(slab)
 
 
-def _part_header(next_offset, csize, part_id, flags, real_cs, rom_size, exp_size):
+def _part_header(next_offset, csize, part_id, flags, real_cs, rom_size, exp_size,
+                 flat_links=False):
     if next_offset is None:
         lo = hi = 0xFFFF
+    elif flat_links:
+        # Images larger than 1 MiB store the next-part link as a 32-bit linear
+        # offset (hi = bits 31:16, lo = bits 15:0), not as seg:off.  This is the
+        # shape the 4 MiB MSI image uses.
+        hi, lo = ((next_offset >> 16) & 0xFFFF, next_offset & 0xFFFF)
     else:
         hi, lo = (next_offset >> 4, next_offset & 0xF)
     return struct.pack("<HHHBBIII", lo, hi, csize, part_id, flags,
@@ -257,7 +263,8 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                  ml_text=b"Intel(R) Virtualization Tech",
                  font_record=b"$ASUSAMI$\x0cP5G41T-M-LX\x000902\x0001/01/2011-00:00:00\x00",
                  corrupt_lh5=False, slab_stored=False, bad_slab_first=False,
-                 decoder_gap=0, image_size=SLAB_IMAGE_SIZE, load_base=0):
+                 decoder_gap=0, image_size=SLAB_IMAGE_SIZE, load_base=0,
+                 abc_offset=ABC_OFFSET):
     """Build one synthetic AMIBIOS8 image.  Returns the image bytes.
 
     slab_stored    writes the SLAB part uncompressed (IsComprs 0x80, 12-byte
@@ -280,6 +287,7 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
                       and_f9=and_f9, cross_token=cross_token, cross_cmp=cross_cmp,
                       cross_sites=cross_sites)
     slab = _slab_container(run, post)
+    flat_links = image_size > 0x100000
 
     slab_stream = lh5_encode_literals(slab)
     if corrupt_lh5:
@@ -298,22 +306,22 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
     # Font Database: a stored part, so its payload is visible as-is.
     font_payload = font_record + b"\x00" * 8
     image[font_off:font_off + 12] = _part_header(None, len(font_payload),
-                                                 0x30, 0x80, 0, len(font_payload), 0)[:12]
+                                                 0x30, 0x80, 0, len(font_payload), 0, flat_links=flat_links)[:12]
     image[font_off + 12:font_off + 12 + len(font_payload)] = font_payload
 
     # Multilanguage: LH5, carries the item title.
     image[ml_off:ml_off + 20] = _part_header(load_base + font_off, len(ml_stream) + 2, 0x21,
-                                             0x00, 0, len(ml_stream), len(ml_text) + 65)
+                                             0x00, 0, len(ml_stream), len(ml_text) + 65, flat_links=flat_links)
     image[ml_off + 20:ml_off + 20 + len(ml_stream)] = ml_stream
 
     # SLAB: LH5 by default, or stored (12-byte header, raw payload at +0x0C).
     if slab_stored:
         image[slab_off:slab_off + 12] = _part_header(load_base + ml_off, len(slab), 0x1B,
-                                                     0x80, 0, len(slab), len(slab))[:12]
+                                                     0x80, 0, len(slab), len(slab), flat_links=flat_links)[:12]
         image[slab_off + 12:slab_off + 12 + len(slab)] = slab
     else:
         image[slab_off:slab_off + 20] = _part_header(load_base + ml_off, len(slab_stream) + 2,
-                                                     0x1B, 0x00, 0, len(slab_stream), len(slab))
+                                                     0x1B, 0x00, 0, len(slab_stream), len(slab), flat_links=flat_links)
         image[slab_off + 20:slab_off + 20 + len(slab_stream)] = slab_stream
 
     # An extra, undecodable 0x1B link walked before the real SLAB.
@@ -321,14 +329,17 @@ def make_ami_rom(token=0x1557, token2=None, and_f9=True, cross_token=0x8300,
     if bad_slab_first:
         bad_stream = _corrupt_c_len_code(lh5_encode_literals(slab))
         image[bad_off:bad_off + 20] = _part_header(load_base + slab_off, len(bad_stream) + 2,
-                                                   0x1B, 0x00, 0, len(bad_stream), len(slab))
+                                                   0x1B, 0x00, 0, len(bad_stream), len(slab), flat_links=flat_links)
         image[bad_off + 20:bad_off + 20 + len(bad_stream)] = bad_stream
         head_off = bad_off
 
     begin = load_base + head_off
-    hi, lo = (begin >> 4, begin & 0xF)
+    if flat_links:
+        hi, lo = ((begin >> 16) & 0xFFFF, begin & 0xFFFF)
+    else:
+        hi, lo = (begin >> 4, begin & 0xF)
     abc = struct.pack("<8s4sHIHH", b"AMIBIOSC", b"0800", 0xFFFF, 0, lo, hi)
-    image[ABC_OFFSET:ABC_OFFSET + len(abc)] = abc
+    image[abc_offset:abc_offset + len(abc)] = abc
     return bytes(image)
 
 
@@ -340,14 +351,50 @@ AWARD_CHECKSUM_OFFSET = 0x1000
 AWARD_MEMBER_OFFSET = 0x2000
 
 
-def _award_checksum_loop(start=0x90, stop=0xAE):
+def _award_thunk_checksum(helper_target=0x1800):
+    """The 945-era spelling: CMOS read through a mov-sp/jmp thunk.
+
+    The helper target is inside the same fixture image (offset 0x1800 from the
+    start of the checksum blob, i.e. image 0x1800).  The two rel16 fields are
+    computed from their own positions, so moving the loop does not silently
+    change what the test proves.
+    """
+    blob = bytearray(b"\x00" * 0x800)
+    loop = bytearray()
+    loop += bytes.fromhex("33db32e4b190")          # xor bx,bx; xor ah,ah; mov cl,0x90
+    body_off = 0x1000 + 0x06
+    loop += bytes.fromhex("8ac1")                  # mov al,cl
+    # mov sp,0x4E26 ; jmp helper
+    rel = (helper_target - (0x1000 + 0x0B + 3)) & 0xFFFF
+    loop += bytes.fromhex("bc264e") + b"\xe9" + struct.pack("<H", rel)
+    loop += bytes.fromhex("284e")                  # relocation filler
+    loop += bytes.fromhex("03d8fec1")              # add bx,ax; inc cl
+    loop += bytes.fromhex("80f9ae")                # cmp cl,0xAE
+    # jne back to Body (0x1006); branch at 0x1017, next 0x1019
+    loop += bytes([0x75, (body_off - (0x1000 + 0x17 + 2)) & 0xFF])
+    loop += bytes.fromhex("b0ae")                  # mov al,0xAE
+    rel = (helper_target - (0x1000 + 0x1E + 3)) & 0xFFFF
+    loop += bytes.fromhex("bc394e") + b"\xe9" + struct.pack("<H", rel)
+    loop += bytes.fromhex("3b4e")                  # relocation filler
+    loop += bytes.fromhex("8ae0b0af")              # mov ah,al; mov al,0xAF
+    blob[0:len(loop)] = loop
+    blob[0x800:0x800 + 9] = bytes.fromhex("e670e300e471e300c3")
+    return bytes(blob)
+
+
+def _award_checksum_loop(start=0x10, stop=0x2E, branch=0x75,
+                         store_hi=None, store_lo=None):
+    if store_hi is None:
+        store_hi = stop
+    if store_lo is None:
+        store_lo = stop + 1
     blob = bytearray()
     blob += bytes.fromhex("33db32e4b1") + bytes([start])   # xor bx,bx ; xor ah,ah ; mov cl,start
     blob += bytes.fromhex("8ac1e670e47103d8fec1")          # mov al,cl; out 0x70; in 0x71; add bx,ax; inc cl
     blob += bytes.fromhex("80f9") + bytes([stop])          # cmp cl,stop
-    blob += bytes.fromhex("75f1")                          # jne
-    blob += bytes.fromhex("b0") + bytes([stop])            # mov al,stop
-    blob += bytes.fromhex("e670e4718ae0b0") + bytes([stop + 1])  # out 0x70; in 0x71; mov ah,al; mov al,stop+1
+    blob += bytes([branch, 0xF1])                          # jcc back to the loop body
+    blob += bytes.fromhex("b0") + bytes([store_hi])        # mov al,store_hi
+    blob += bytes.fromhex("e670e4718ae0b0") + bytes([store_lo])  # out 0x70; in 0x71; mov ah,al; mov al,store_lo
     return bytes(blob)
 
 
@@ -364,7 +411,7 @@ def _lha_member(name, type_id, original, payload, method=b"-lh5-"):
     return header + payload
 
 
-def make_award_rom(banner=b"Phoenix - AwardBIOS v6.00PG\x00", vector="ea"):
+def make_award_rom(banner=b"Phoenix - AwardBIOS v6.00PG\x00", vector="ea", checksum=None):
     """A synthetic Award 6.00PG-shaped image (no F-segment records in it).
 
     banner  the 0x5000 banner, prefix plus optional version suffix.
@@ -372,12 +419,14 @@ def make_award_rom(banner=b"Phoenix - AwardBIOS v6.00PG\x00", vector="ea"):
             shape), "e9" (E9 disp16, the Gigabyte Award shape), or "bad"
             (E9 00 00, which jumps back into the vector cell and must not be
             accepted as a reset vector).
+    checksum  the loop bytes; None is the standard 0x10..0x2D sum, b"" omits
+              the loop entirely, and a caller may pass any other spelling.
     """
     blob = (b"\x00" * 0x100 + banner +
             b"\x00" * 0x100)
     member = _lha_member(b"SYSTEM.BIN", 0x5000, len(blob),
                          lh5_encode_literals(blob))
-    return _award_image(member, vector)
+    return _award_image(member, vector, checksum=checksum)
 
 
 def _award_image(member, vector="ea", size=AWARD_IMAGE_SIZE, checksum=None):
@@ -456,8 +505,15 @@ def award_en_code_blob():
     return bytes(blob[:cursor]), offsets
 
 
-def award_item_blob():
-    """The synthetic 25-byte record table, with two decoys before the answer."""
+def award_item_blob(cmos_index=AWARD_ITEM_CMOS, cmos_mask=AWARD_ITEM_MASK,
+                    bios_default=0, setup_default=0, with_vt=True):
+    """The synthetic 25-byte record table, with two decoys before the answer.
+
+    ``bios_default``/``setup_default`` can be written outside the option range
+    (the Zotac G31MAT/G43 shape writes 16/16 with a 0..1 range).  ``with_vt``
+    drops the real VT record, leaving only decoys; that is the negative control
+    for the selector route and the positive control for the embedded fallback.
+    """
     def record(status, index, group, cmos, mask, imin, imax, bd, sd, help_index, help_group):
         return struct.pack("<HBBHHBHHHHBBHHH", status, index, group, 0xFFFF, 0x0010,
                            cmos, mask, 0, imin, imax, 0, 0, bd, sd,
@@ -470,15 +526,20 @@ def award_item_blob():
     # Decoy 2: the right label selector, an empty cmosMask.
     blob += record(0x0000, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP, 0x2A, 0x0000, 0, 1, 1, 1,
                    AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
-    # The VT-x item.
-    blob += record(0x0000, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP, AWARD_ITEM_CMOS,
-                   AWARD_ITEM_MASK, 0, 1, 0, 0, AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
+    # The VT-x item.  Its two default fields are deliberately allowed to be
+    # outside the option range: they describe defaults, not the item's identity.
+    if with_vt:
+        blob += record(0x0000, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP, cmos_index,
+                       cmos_mask, 0, 1, bios_default, setup_default,
+                       AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
     # A trailing record with an unrelated selector.
     blob += record(0x0008, 3, AWARD_ITEM_GROUP, 0x43, 0x0040, 0, 1, 0, 0, 0, 0)
     return bytes(blob)
 
 
-def make_award_embedded_item_rom():
+def make_award_embedded_item_rom(with_item_decoy=False, embedded_vt=True,
+                                 cmos_index=0x1B, cmos_mask=0x0004,
+                                 defaults=(0, 0), checksum=None):
     """A synthetic Gigabyte-shaped image: no _ITEM.BIN, records in 0x5000.
 
     The 0x5000 member is 0x20000 bytes - E000:0000..E000:FFFF followed by
@@ -487,6 +548,11 @@ def make_award_embedded_item_rom():
     records starts at F000:0335.  `_EN_CODE.BIN` is the same synthetic string
     pool the _ITEM.BIN fixture uses, so the selector resolution is exercised
     unchanged.
+
+    ``with_item_decoy=True`` adds a real `_ITEM.BIN` member that contains no
+    VT record.  That is the round-7 both-routes shape: the first route must
+    fail and the embedded route must still answer.  ``embedded_vt=False`` is
+    the negative control: both routes are tried and neither has a VT record.
     """
     system = bytearray(0x20000)
     banner = b"Phoenix - AwardBIOS v6.00PG\x00"
@@ -510,10 +576,15 @@ def make_award_embedded_item_rom():
     system[first:first + 25] = record(0, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP,
                                       0x2A, 0x0004, 0, 1, 0, 0,
                                       3, AWARD_ITEM_GROUP)
-    # The VT-x item: 0x1B/0x0004, inside the 0x2E/0x2F coverage.
-    system[first + 25:first + 50] = record(0, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP,
-                                           0x1B, 0x0004, 0, 1, 0, 0,
-                                           AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
+    if embedded_vt:
+        # The VT-x item.
+        system[first + 25:first + 50] = record(0, AWARD_ITEM_INDEX, AWARD_ITEM_GROUP,
+                                               cmos_index, cmos_mask, 0, 1,
+                                               defaults[0], defaults[1],
+                                               AWARD_ITEM_HELP, AWARD_ITEM_GROUP)
+    else:
+        system[first + 25:first + 50] = record(0, 3, AWARD_ITEM_GROUP,
+                                               0x43, 0x0040, 0, 1, 0, 0, 0, 0)
     # An unrelated record.
     system[first + 50:first + 75] = record(0x0008, 3, AWARD_ITEM_GROUP,
                                            0x43, 0x0040, 0, 1, 0, 0, 0, 0)
@@ -521,19 +592,30 @@ def make_award_embedded_item_rom():
     system_member = _lha_member(b"SYSTEM.BIN", 0x5000, len(system),
                                 lh5_encode_literals(system))
     en, _tables = award_en_code_blob()
-    members = system_member + _lha_member(b"_EN_CODE.BIN", 0x4029, len(en),
-                                          lh5_encode_literals(en))
+    members = bytearray(system_member)
+    if with_item_decoy:
+        item = award_item_blob(with_vt=False)
+        members += _lha_member(b"_ITEM.BIN", 0x40B5, len(item),
+                               lh5_encode_literals(item))
+    members += _lha_member(b"_EN_CODE.BIN", 0x4029, len(en),
+                           lh5_encode_literals(en))
     # 512 KiB so the literal-only LH5 member (about 132 KiB) fits and the boot
     # block stays at the top of the image.
-    return _award_image(members, vector="e9", size=0x80000,
-                        checksum=_award_checksum_loop(0x10, 0x2E))
+    if checksum is None:
+        checksum = _award_checksum_loop(0x10, 0x2E)
+    return _award_image(bytes(members), vector="e9", size=0x80000,
+                        checksum=checksum)
 
 
-def make_award_item_rom(with_item=True, with_en=True):
+def make_award_item_rom(with_item=True, with_en=True, cmos_index=AWARD_ITEM_CMOS,
+                        cmos_mask=AWARD_ITEM_MASK, with_vt=True, checksum=None,
+                        defaults=(0, 0)):
     """A synthetic Award image carrying _ITEM.BIN/_EN_CODE.BIN as LH5 members.
 
     ``with_item=False`` / ``with_en=False`` drop one member, which is how the
-    "the image has no table at all" refusal is exercised.
+    "the image has no table at all" refusal is exercised.  ``with_vt=False``
+    leaves the member present but without the VT record; that is what makes the
+    embedded route the only one that can answer.
     """
     banner = b"Phoenix - AwardBIOS v6.00PG\x00"
     system = _lha_member(b"SYSTEM.BIN", 0x5000, 0x200, lh5_encode_literals(b"\x00" * 0x100 + banner + b"\x00" * 0x100))
@@ -542,9 +624,11 @@ def make_award_item_rom(with_item=True, with_en=True):
         en, _tables = award_en_code_blob()
         members += _lha_member(b"_EN_CODE.BIN", 0x4029, len(en), lh5_encode_literals(en))
     if with_item:
-        item = award_item_blob()
+        item = award_item_blob(cmos_index=cmos_index, cmos_mask=cmos_mask,
+                               bios_default=defaults[0], setup_default=defaults[1],
+                               with_vt=with_vt)
         members += _lha_member(b"_ITEM.BIN", 0x40B5, len(item), lh5_encode_literals(item))
-    return _award_image(bytes(members))
+    return _award_image(bytes(members), checksum=checksum)
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +843,51 @@ def fixtures():
     items["award_item_table.rom"] = make_award_item_rom()
     items["award_item_no_en.rom"] = make_award_item_rom(with_en=False)
     items["award_item_no_item.rom"] = make_award_item_rom(with_item=False)
+    # Round 7: the checksum is a shape, not a 21-byte constant.  The first
+    # fixture carries the Zotac nForce spelling (jbe, 0x90..0xAC and
+    # 0xC0..0xF8, storage 0xAE/0xAF and 0xFB/0xFC) and an item whose byte is
+    # inside the first window, so the derived window must be reported.  The
+    # second has a loop start but no complete store; the third has no loop at
+    # all.  The last two are different honest refusals, not one reason.
+    ext_checksum = (_award_checksum_loop(0x90, 0xAD, branch=0x76,
+                                        store_hi=0xAE, store_lo=0xAF) +
+                    b"\x00" * 16 +
+                    _award_checksum_loop(0xC0, 0xF9, branch=0x76,
+                                        store_hi=0xFB, store_lo=0xFC))
+    items["award_ext_checksum.rom"] = make_award_item_rom(
+        cmos_index=0x20, cmos_mask=0x0004, checksum=ext_checksum)
+    items["award_two_loop_select.rom"] = make_award_item_rom(
+        cmos_index=0x44, cmos_mask=0x0010, checksum=ext_checksum)
+    items["award_checksum_shape.rom"] = make_award_rom(
+        checksum=bytes.fromhex("33db32e4b1108ac1e670e47103d8fec180f92e"))
+    items["award_no_checksum.rom"] = make_award_rom(checksum=b"")
+    # The 945-era spelling: the CMOS pair is behind a mov-sp/jmp thunk.  The
+    # loop is otherwise the same shape, so the analyser must derive its window
+    # and storage.  The negative control points the thunk at zeros, which must
+    # remain a named shape refusal rather than an invented checksum.
+    items["award_thunk_checksum.rom"] = make_award_item_rom(
+        cmos_index=0x1B, cmos_mask=0x0004,
+        checksum=_award_thunk_checksum())
+    items["award_thunk_bad_target.rom"] = make_award_item_rom(
+        cmos_index=0x1B, cmos_mask=0x0004,
+        checksum=_award_thunk_checksum(helper_target=0x1F00))
+    # Round 7: a record whose defaults are outside its option range is still
+    # the image's item; the selector identity is not weakened, the defaults are
+    # reported instead of used as a second identity.
+    items["award_item_defaults16.rom"] = make_award_item_rom(defaults=(16, 16))
+    # Round 7: both item routes in one image.  The first has _ITEM.BIN but no
+    # VT record and a valid embedded table (must answer from the second route);
+    # the second has neither (must refuse with NO_ITEM, not invent one).
+    items["award_both_routes.rom"] = make_award_embedded_item_rom(with_item_decoy=True)
+    items["award_both_routes_empty.rom"] = make_award_embedded_item_rom(
+        with_item_decoy=True, embedded_vt=False)
+    # Round 7: a file is not a core.  Two synthetic cores under one name must
+    # yield two regions and two verdicts; a 4 MiB AMI image whose ABC header is
+    # at the end must remain one 4 MiB core, not 1 MiB plus three unknown MiB.
+    items["container_two_cores.rom"] = (make_award_item_rom() +
+                                        make_ami_rom(image_size=0x10000))
+    items["ami_4mib_container.rom"] = make_ami_rom(image_size=0x400000,
+                                                   abc_offset=0x3FF0EA)
     # 6. Gigabyte's layout: no _ITEM.BIN; the records and their page table are
     #    embedded in the F-segment half of the 0x5000 System BIOS member.
     items["award_embedded_item.rom"] = make_award_embedded_item_rom()

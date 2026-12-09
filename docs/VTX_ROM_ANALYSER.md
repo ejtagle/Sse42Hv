@@ -22,7 +22,7 @@ measured here.
 |---|---|
 | Does the analyser exist and answer? | **Yes.** Eleven ASUS/AMI images: all eleven answer *extended CMOS index `0x2A`, bit 7, mask `0x0080`, checksum `0x3E/0x3F` over `0x37–0xF5` (121 bytes summed, 76 exclusions)*. Ten are independently confirmed by `known-boards.json`; 1101 is not in the table and is labelled *derived, not confirmed* (§3). |
 | Is the C LH5 decoder a port or a re-implementation? | **A port, proved byte-identical**: 231 parts across the eleven images decode to identical bytes under `hw/bios/vtx_rom_analyse.c` and `tools/bios/lh5.py`, and both reject the same 5 chain entries (§4). |
-| Award/Phoenix: is the item derivable from the ROM alone? | **Yes, on two layouts.** The analyser decodes `_EN_CODE.BIN` (type `0x4029`) with its own LH5 decoder and turns the VT title into an `(index, group)` selector. It then finds the 25-byte records either in `_ITEM.BIN` (type `0x40B5`, the Dell layout) **or** in the F-segment half of the `0x5000` System BIOS member (the Gigabyte layout), following that image's own page table: the pointer is at member offset `0x1F85D` (F000:F85D). Both Dell images answer `cmosIndex 0x44`/mask `0x0010`/bit 4; the four Gigabyte builds with a locatable `0x2E/0x2F` loop answer `0x1B`/`0x0004`/bit 2. An F-segment dump is still preferred when supplied (§5). |
+| Award/Phoenix: is the item derivable from the ROM alone? | **Yes, on two layouts.** The analyser decodes `_EN_CODE.BIN` (type `0x4029`) with its own LH5 decoder and turns the VT title into an `(index, group)` selector. It then finds the 25-byte records either in `_ITEM.BIN` (type `0x40B5`, the Dell layout) **or** in the F-segment half of the `0x5000` System BIOS member (the Gigabyte layout), following that image's own page table: the pointer is at member offset `0x1F85D` (F000:F85D). Both Dell images answer `cmosIndex 0x44`/mask `0x0010`/bit 4; the Gigabyte builds answer `0x1B`/`0x0004`/bit 2 from an embedded record whose covering loop is the logical `0x10–0x2D` window. An F-segment dump is still preferred when supplied (§5). |
 | Why is Award cheap and AMI expensive? | **Verified.** The 25-byte records are not in the raw ROM *as plain bytes* — they are inside the LH5 `_ITEM.BIN` member, whose label references are `(index, group)` selectors into the LH5 `_EN_CODE.BIN` pool — so Award needs the same C decoder AMI does, applied twice. The old "Award needs no expander" reading was wrong about where the records live. §2 and §5. |
 | Can the reader be tested? | **The protocol can, the silicon cannot.** Rung 0/1 logic, the marker validation, every refusal and the read-only property are proven against a mock platform; the first execution on real hardware is on the board (Bochs has no ICH7 SPI controller) (§6). |
 | What does CI cover? | The analyser's whole path on **generated fixtures**, every refusal, the C-vs-Python LH5 differential, and the read ladder against the mock. It cannot cover the real ROMs (not redistributable) or silicon (§7). |
@@ -31,7 +31,8 @@ measured here.
 
 ## 1. The API
 
-`hw/bios/vtx_rom_analyse.h` — one entry point, one result, no allocation:
+`hw/bios/vtx_rom_analyse.h` — two entry points, one result per analysis, no
+allocation:
 
 ```c
 BOOLEAN
@@ -43,7 +44,20 @@ VtxRomAnalyse (
   IN  VTX_WORKSPACE     *Work,         /* caller scratch (decode buffer)  */
   OUT VTX_ROM_ANALYSIS  *Result
   );
+
+UINT32
+VtxRomScan (
+  IN  CONST UINT8       *File,         /* a file that may hold >1 core    */
+  IN  UINT32            FileSize,
+  OUT VTX_ROM_REGION    *Regions,      /* offset/size/core/route          */
+  IN  UINT32            Capacity       /* VTX_MAX_CORES = 8               */
+  );
 ```
+
+`VtxRomAnalyse` is the one-image call; `VtxRomScan` bounds the firmware cores
+inside a file and the caller analyses each slice.  Version 2 of the result
+(bumped when the checksum kind changed meaning) adds the route, the
+defaults-outside-options flag and the per-core scan.
 
 The result carries the requested fields and the provenance that makes each one
 checkable:
@@ -54,8 +68,8 @@ checkable:
 | the answer | `Bank`, `CmosIndex`, `CmosMask`, `CmosBit`, `FieldWidth`, `SetupToken` |
 | AMI container | `AmiAbcRomOffset`, `AmiPartCount`, `AmiSlabPartRomOffset`, `AmiSlabSize`, `AmiPostCsegDecoded`, `AmiRunCsegDecoded` |
 | writers | `WriterCount`, `WriterSites[]`, `TokenSites[]`, `SetupReaderAddress`, `CrossCheckToken`, `CrossCheckSite` |
-| checksums | up to two `VTX_CHECKSUM` records (kind, storage bytes, start/end, `LastSummed`, `BytesSummed`, `CoversTarget`, 0–128 exclusions, site), plus the selected `ChecksumKind`, `CoverageStart/End`, `ChecksumSites[2]` |
-| Award item | `AwardStatus`, `AwardBiosDefault`, `AwardSetupDefault`, `AwardRecordFsegOffset`, `AwardLabelFsegOffset` |
+| checksums | up to two `VTX_CHECKSUM` records (kind, logical storage bytes, start/end, `LastSummed`, `BytesSummed`, `CoversTarget`, 0–128 exclusions, site), plus the selected `ChecksumKind`, `CoverageStart/End`, `ChecksumSites[2]`; the Award loop's raw immediates are in evidence |
+| Award item | `AwardStatus`, `AwardBiosDefault`, `AwardSetupDefault`, `AwardRecordFsegOffset`, `AwardLabelFsegOffset`, `AwardItemSource` (1 F-segment, 2 `_ITEM.BIN`, 3 embedded), `AwardDefaultsOutsideOptions` |
 | verdict | `Refused`, `Refusal` (named enum), `Reason` (static string), `ReasonDetail` (dynamic detail) |
 | provenance | `Evidence[64]`, each a fact name plus three separate offsets: `RomOffset`, `PartRomOffset`, `DecodedOffset` |
 
@@ -67,7 +81,8 @@ a sentence: `REFUSED_AMI_NO_ABC`, `REFUSED_AMI_BAD_CHAIN`,
 `REFUSED_AMI_NO_DECODER`, `REFUSED_AMI_NO_BANK_ROUTE`,
 `REFUSED_AMI_NO_CHECKSUM`, `REFUSED_AMI_CHECKSUM_NOT_COVER`,
 `REFUSED_AMI_NO_ITEM_STRING`, `REFUSED_AWARD_NOT_AWARD`,
-`REFUSED_AWARD_NO_SYSTEM_BIOS`, `REFUSED_AWARD_NO_CHECKSUM`,
+`REFUSED_AWARD_NO_SYSTEM_BIOS`, `REFUSED_AWARD_NO_CHECKSUM` (no loop at all),
+`REFUSED_AWARD_CHECKSUM_SHAPE` (loop start, shape not recognised),
 `REFUSED_AWARD_NEEDS_FSEG`, `REFUSED_AWARD_NO_ITEM`,
 `REFUSED_AWARD_AMBIGUOUS_ITEM`, `REFUSED_AWARD_ITEM_OUTSIDE`,
 `REFUSED_UNKNOWN_CORE`, `REFUSED_ROM_TOO_SMALL`, `REFUSED_WORKSPACE_SMALL`.
@@ -249,9 +264,11 @@ file name:
   core        Phoenix-Award 6.00PG   (banner "Phoenix - AwardBIOS v6.00PG",
                                       decoded from the -lh5- member type 0x5000)
   members     18 / 16               (LHA table walk, header sums validated)
-  checksum    Award 0x2E/0x2F, plain 16-bit sum over logical 0x10–0x2D,
-              stored big-endian; derived from the E000:EF40 loop's own
-              immediates (start 0x90&0x7F, stop 0xAE&0x7F, storage 0x2E/0x2F)
+  checksum    Award CMOS loop, plain 16-bit sum over logical 0x10–0x2D,
+              stored big-endian at 0x2E/0x2F; derived from the E000:EF40
+              loop's own immediates (raw start 0x90, raw stop 0xAE, raw
+              storage 0xAE/0xAF; the raw index carries the NMI-disable bit,
+              so logical 0x90 & 0x7F = 0x10)
 ```
 
 **Three routes, and the dump is preferred when the caller has one.**
@@ -260,7 +277,7 @@ file name:
 |---|---|---|---|
 | F-segment dump | `--fseg` supplied | the 25-byte records in the caller's expanded image; label found by scanning the dump | `1` |
 | **ROM alone, `_ITEM.BIN`** | no dump, `0x40B5` present | decodes `_ITEM.BIN` (type `0x40B5`) and `_EN_CODE.BIN` (type `0x4029`) with the analyser's own LH5 decoder, then matches the record's `(index, group)` selector against the title in the string pool | `2` |
-| **ROM alone, embedded** | no dump, no `0x40B5` | decodes the `0x5000` System BIOS, follows `u16` at `+0x1F85D` to the F-segment page table, and matches the same selectors on the records at `F000:start+25·k` | `3` |
+| **ROM alone, embedded** | no dump; tried after `_ITEM.BIN` misses, whether or not a `0x40B5` member exists | decodes every eligible LH5 member (System BIOS first), follows each one's `u16` at `+0x1F85D` to its F-segment page table, and matches the same selectors on the records at `F000:start+25·k` | `3` |
 
 The ROM routes are not heuristics: the setup engine in the decoded `0x5000`
 component walks the records with `add bx,0x19` and reads `[bx+8]`/`[bx+9]`
@@ -284,32 +301,41 @@ The Gigabyte layout answers the same fields with a different source:
 giga_g31s3l.rom  award_item_source=3  record 0x5000+0x106C1 (F000:06C1)
                  status=0x0000  cmosIndex=0x1B  cmosMask=0x0004  bit 2  defaults 0/0
                  page table F000:1883 (pointer 0x1883)
-coverage         0x10–0x2D covers 0x1B -> Award 0x2E/0x2F must be rewritten
+coverage         0x10–0x2D covers 0x1B -> Award CMOS loop must be rewritten
 ```
 
-The four 1 MiB-class Gigabyte builds answer this way; the two 945-era boards
-(`giga_8i945gmbx`, `giga_945ps3`) stop earlier at `REFUSED_AWARD_NO_CHECKSUM`
-because their `0x2E/0x2F` loop has the pre-existing 945-era shape, not because
-the item table is missing.  §6.3 of the Award trace has all six rows and the
-coverage table.
+The four 1 MiB-class Gigabyte builds answer this way, with the item byte
+`0x1B` inside the `0x10–0x2D` loop.  The two 945-era boards
+(`giga_8i945gmbx`, `giga_945ps3`) were round-6 `REFUSED_AWARD_NO_CHECKSUM`;
+round 7 found that their loop reads CMOS through a `mov sp; jmp helper` thunk
+(helper at `0x6A144` contains `E6 70 … E4 71 … C3`), so the same derivation
+applies and both now answer from their embedded record.  §6.3 of the Award
+trace has the six original rows; the round-7 corpus report §12.2.1 has the
+corrected reading.
+
+There can be **two** Award loops, and the item picks the one that covers its
+byte.  Many boards carry a second 0x40–0x7C window (raw 0xC0…0xFB, stored at
+raw 0xFD/0xFE): when the item is at `0x44` or `0x62`, that loop is selected;
+when it is `0x1B`, the first 0x10–0x2D loop is selected.  The old code stopped
+at the first loop, which is why 14 existing answers used to say “no checksum”.
 
 The record's address is the same `0x14BF` the MSR `0x3A` gate loads into `SI`
 (`E000:4437`), which is the strongest cross-check available without hardware.
 
 **Uncovered bytes answer, they do not refuse.** The old Award code refused with
 `REFUSED_AWARD_ITEM_OUTSIDE` when the item's byte fell outside `0x10–0x2D`.
-That was over-conservative: a byte the sum does not cover needs no repair, so
-the answer is *better*, not unknown. The analyser now returns success with
-`coverage_covers_target=0` and `checksum_kind=none`; a byte inside the window
-still names `Award 0x2E/0x2F` and sets the flag. (The enum and its name remain
-for older evidence; nothing emits it.)
+That was over-conservative: a byte no located sum covers needs no repair, so
+the answer is *better*, not unknown. The analyser returns success with
+`coverage_covers_target=0` and `checksum_kind=none`; a covered byte names
+`Award CMOS loop` and sets the flag.  The enum/name are now logical coverage,
+not the old 0x2E/0x2F constant.
 
 **The F-segment parser is still tested and still the runtime truth.** The
 synthetic 64 KiB dumps exercise it: a valid item (status `0x8000`,
-`cmosIndex 0x1A`, bit 2, mask `0x0004`, covered by `0x2E/0x2F`), two records
-pointing at the same label (`REFUSED_AWARD_AMBIGUOUS_ITEM`), and the
-help-only/translated negatives.  A real Dell dump, if it existed, would report
-`award_item_source=1`.
+`cmosIndex 0x1A`, bit 2, mask `0x0004`, covered by the `0x10–0x2D` loop), two
+records pointing at the same label (`REFUSED_AWARD_AMBIGUOUS_ITEM`), and the
+help-only/translated negatives.  A real dump, if supplied, reports
+`award_item_source=1` and is preferred over both ROM routes.
 
 **Fixtures.** `award_item_table.rom` carries a synthetic `_ITEM.BIN` +
 `_EN_CODE.BIN` as ordinary LH5 members (never a vendor byte): two decoy records
@@ -324,6 +350,17 @@ selector precedes the answer, which must be `award_item_source=3`,
 `cmosIndex 0x1B`/mask `0x0004`, `coverage_covers_target=1`.  The decompressed
 table itself is also parsed by `award_item.py --item … --strings …` in the same
 test.
+
+Round-7 fixtures pin the new tolerances: `award_ext_checksum.rom` and
+`award_two_loop_select.rom` carry the `jbe`/two-window spelling and prove the
+selected window/storage; `award_thunk_checksum.rom` puts the CMOS pair behind a
+`mov sp; jmp` helper and `award_thunk_bad_target.rom` points that helper at
+zeros (must stay `REFUSED_AWARD_CHECKSUM_SHAPE`); `award_no_checksum.rom` is the
+distinct `REFUSED_AWARD_NO_CHECKSUM` true-negative; `award_item_defaults16.rom`
+accepts a record whose defaults are outside its option range and labels it;
+`award_both_routes.rom` / `award_both_routes_empty.rom` prove the
+always-try-both route and its negative; `container_two_cores.rom` yields two
+regions/verdicts and `ami_4mib_container.rom` one 4 MiB core.
 
 ---
 
@@ -421,16 +458,24 @@ the documents say". The first board run is the experiment that turns that into
      `ami_cross_after_branch`), two agreeing width-8 tokens plus a genuine
      width disagreement (`ami_cross_double_token`, `ami_cross_width_disagree`),
      and the P5K clamp trap (`ami_cross_p5k_trap`). The fixture matrix is
-     **455 checks**, up from 445 (the `award_embedded_item` image and the
-     embedded-route assertions: source 3, `cmosIndex 0x1B`/bit 2, and
-     `coverage_covers_target=1`);
+     **504 checks**, up from 455 in round 6 (the `award_embedded_item` image and
+     the embedded-route assertions: source 3, `cmosIndex 0x1B`/bit 2, and
+     `coverage_covers_target=1`); the round-7 additions are below;
+   * the round-7 shape and container tolerances: `award_ext_checksum` /
+     `award_two_loop_select` (jbe, two logical windows, second-loop selection),
+     `award_thunk_checksum` / `award_thunk_bad_target` (thunked CMOS helper and
+     its negative), `award_no_checksum` / `award_checksum_shape` (the two
+     distinct refusals), `award_item_defaults16` (defaults outside the option
+     range), `award_both_routes` / `award_both_routes_empty` (both item routes
+     always tried, and the negative), `container_two_cores` / `ami_4mib_container`
+     (two cores in one file; one 4 MiB core);
    * every refusal: bad LH5 (Kraft), writer shape, disagreeing writers, missing
      cross-check, missing exclusion table, a bit inside the exclusion table,
      missing item string, unknown core;
-   * the Award container (banner from the `0x5000` member, `0x2E/0x2F`
-     coverage), the `REFUSED_AWARD_NEEDS_FSEG` fallback when the table members
-     are absent, the **ROM route** (`award_item_table.rom`: two decoys rejected,
-     `cmosIndex 0x44`/mask `0x0010` at `_ITEM.BIN+0x42`,
+   * the Award container (banner from the `0x5000` member, the CMOS checksum
+     loop's derived coverage), the `REFUSED_AWARD_NEEDS_FSEG` fallback when the
+     table members are absent, the **ROM route** (`award_item_table.rom`: two
+     decoys rejected, `cmosIndex 0x44`/mask `0x0010` at `_ITEM.BIN+0x42`,
      `coverage_covers_target=0`), the **embedded ROM route**
      (`award_embedded_item.rom`: no `_ITEM.BIN`, `award_item_source=3`,
      `cmosIndex 0x1B`/bit 2, `coverage_covers_target=1`), and the F-segment
@@ -462,6 +507,7 @@ python tools/bios/test_vtx_analyser.py --rom-dir tmp/bios/versions \
 cc -std=c99 -O2 -DVTX_HOST_BUILD -Ihw/bios \
    tools/bios/vtx_rom_analyse_cli.c hw/bios/vtx_rom_analyse.c -o vtx
 ./vtx analyse <rom> [--fseg <fseg.bin>]
+./vtx scan <rom> [--fseg <fseg.bin>]  # one block per firmware core in the file
 ./vtx dump-parts <rom> <outdir>      # every decoded part, for the differential
 
 # the read path (mock; the only execution that is not hardware)
@@ -491,13 +537,15 @@ supplies exactly its inputs:
 6. **confirm by observation**: `rdmsr(0x3A)` → `0x5` expected, `0x1` means "the
    bit did not take", and the original dump is the restore path.
 
-Award answers from the ROM alone now (§5): the write path for those two boards is
+Award answers from the ROM alone now (§5): the write path for the Dell boards is
 **CMOS byte `0x44`, bit 4**, with **no checksum to rewrite** (`0x44` is outside
-`0x10–0x2D`).  That is the narrowest, gated edit in the whole project — one bit in
-one CMOS byte, restore the original value to undo — and the analyser provides it
-without a dump.  The one-line summary of milestone 2: *the analyser now knows
-which bit and which checksum (or that there is none); milestone 2 is the gated
-CMOS write and the observation that proves it.*
+the `0x10–0x2D` window).  That is not universal: boards that carry the second
+0x40–0x7C loop and put the item at `0x44` or `0x62` do have a sum to rewrite,
+and the analyser now names it.  The narrowest edit is still a single CMOS bit;
+the analyser says whether a sum must be recomputed.  The one-line summary of
+milestone 2: *the analyser now knows which bit and which checksum (or that
+there is none); milestone 2 is the gated CMOS write and the observation that
+proves it.*
 
 ---
 
@@ -508,7 +556,7 @@ CMOS write and the observation that proves it.*
 | `hw/bios/vtx_rom_analyse.h` / `.c` | the analyser and the LH5 decoder in C |
 | `hw/bios/vtx_rom_read.h` / `.c` | `VtxReadRom()`: rung 0/1, read-only, behind `VTX_ROM_READ_ENABLE` |
 | `hw/bios/vtx_types.h` | the EDK II / host type shim shared by both |
-| `tools/bios/vtx_rom_analyse_cli.c` | host harness (`analyse`, `dump-parts`) |
+| `tools/bios/vtx_rom_analyse_cli.c` | host harness (`analyse`, `scan`, `dump-parts`) |
 | `tools/bios/corpus_vtx_analyse.py` | generic corpus driver: one row per ROM, JSON + Markdown, hashes before/after |
 | `docs/VTX_ROM_CORPUS_VALIDATION.md` | the multi-vendor corpus run: 26 real ROMs from five vendors, the verdicts, the refusal analysis, what generalises |
 | `tools/bios/vtx_rom_read_mock_test.c` | the read ladder against a mock platform |
@@ -518,3 +566,55 @@ CMOS write and the observation that proves it.*
 | `hw/bios/known-boards.json` | **test-only** confirmation table (never read by the analyser) |
 
 Nothing in this feature commits a ROM, a decoded module or an F-segment dump.
+
+---
+
+## 11. The ceiling: what “all BIOS ROMs” can and cannot mean
+
+The user's question was whether the parser can work on **all** BIOS ROMs.  The
+honest answer has three cases, and only the first is this module's target.
+
+### 11.1 Legacy BIOS with a CMOS setup item — achievable, and the target
+
+Award/Phoenix 6.00PG, AMIBIOS8 (AMI95) and the Award-derived OEM builds keep
+the setup item in the image: an `ItemAward` record and a string pool, or an AMI
+setup token and the MSR-0x3A writer.  The item selects a CMOS byte/bit, and the
+image's own checksum loop covers it or it does not.  Every fact is in the bytes,
+so a refusal can be *proved* (no item record; no checksum loop) rather than
+guessed.  The 106-image corpus ends at **101 answers and 5 evidenced true
+negatives**; the target is **0 wrong answers**, not 100% answers.
+
+### 11.2 UEFI firmware (Aptio, InsydeH2O, Phoenix UEFI) — not a parser gap
+
+On UEFI machines the setup variables live in **UEFI variables** (NVRAM,
+`Setup`/`AmdSetup`/vendor GUIDs), not in CMOS.  There is no CMOS byte for this
+module to find and no `0x2E/0x2F`-style sum to recompute.  Such machines boot
+UEFI natively and do not need DUET, so the reason to flip a CMOS bit does not
+exist there.  Supporting them would mean a different mechanism (UEFI variable
+read/write through runtime services), not a wider ROM parser.  Out of scope by
+architecture, not by difficulty.
+
+### 11.3 32-bit-only CPUs (Yonah and contemporaries) — impossible here
+
+The hypervisor needs VMX and a 64-bit-capable environment; a 32-bit-only CPU
+cannot run it.  No ROM analysis changes that.  The correct outcome is the
+capability gate's refusal, not a CMOS answer.
+
+### 11.4 What is left after that
+
+Within the legacy-BIOS target, the remaining unknowns are:
+
+* an item title in a language/spelling the fixed English grammar does not
+  match (the MSI refusals are the opposite: the title is absent everywhere);
+* a checksum loop whose shape is not the one this module recognises
+  (`REFUSED_AWARD_CHECKSUM_SHAPE` is exactly that bucket, and it is kept
+  distinct from `REFUSED_AWARD_NO_CHECKSUM` so the two are not confused);
+* a vendor layout that stores the item outside the three routes implemented
+  here (`_ITEM.BIN`, an embedded F-segment page table, a live F-segment dump).
+
+Those are parser gaps and are named as such.  A refusal whose reason is true is
+a successful outcome; a guessed answer is not.
+
+**The ceiling, in one sentence:** *all* is achievable only for legacy BIOS with
+a CMOS setup item; UEFI firmware and 32-bit-only CPUs are outside the mechanism,
+not behind a harder parsing problem.

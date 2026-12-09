@@ -27,12 +27,19 @@
   in C; this file carries one (a from-scratch port of tools/bios/lh5.py,
   validated byte-for-byte against it, see tools/bios/test_vtx_analyser.py).
 
-  Award/Phoenix 6.00PG keeps the item table in _ITEM.BIN, which POST expands
-  into the F-segment (segment 0xF000, physical 0xF0000-0xFFFFF) *with
-  relocation*: the raw ROM does not contain the 25-byte records, and no
-  expander is implemented here.  What this module can do - and all it claims -
-  is parse a live F-segment dump supplied by the caller.  Without one it
-  refuses; it does not guess.
+  Award/Phoenix 6.00PG keeps the 25-byte ItemAward records in `_ITEM.BIN`
+  (member type 0x40B5) or embedded in the F-segment half of the 0x5000 System
+  BIOS member, following that image's page table.  Both layouts are decoded
+  from the ROM itself; the label reference is an `(index, group)` selector into
+  `_EN_CODE.BIN`, not a relocated pointer, which is why no expander is needed.
+  A live F-segment dump supplied by the caller is still preferred when present.
+
+  A FILE IS NOT A CORE
+  --------------------
+  A 4 MiB flash may hold one 4 MiB AMI image, or two 1 MiB images from
+  different vendors.  VtxRomScan() bounds the firmware cores inside a file
+  (AMIBIOSC headers, Award *MRB* markers, Award -lh5- tables), and the caller
+  analyses each slice with VtxRomAnalyse() and reports one verdict per core.
 
   WHERE IT RUNS
   -------------
@@ -63,7 +70,7 @@
 // Version of the answer this module produces.  Bumped when a field changes
 // meaning, so a caller that logs it can tell two runs apart.
 //
-#define VTX_ROM_ANALYSIS_VERSION  1u
+#define VTX_ROM_ANALYSIS_VERSION  2u
 
 //
 // The largest number of ROM parts the AMIBIOS8 chain walk will follow.  The
@@ -98,6 +105,14 @@
 #define VTX_MAX_CHECKSUMS         2u
 #define VTX_MAX_EVIDENCE          64u
 #define VTX_MAX_EXCLUSION_BYTES   256u
+
+//
+// The largest number of independent firmware cores a single file may carry.
+// A file is not a board image: a 4 MiB flash can hold one 4 MiB AMI image, or
+// two 1 MiB images from different vendors.  Each region is analysed on its own
+// and yields its own verdict.
+//
+#define VTX_MAX_CORES             8u
 
 //
 // LH5 (LZHUFF5) table sizes, from the codec ("-lh5-", LHA):
@@ -218,7 +233,7 @@ typedef enum {
   VTX_CHECKSUM_NONE = 0,
   VTX_CHECKSUM_AMI_3E3F,           ///< 0x3E/0x3F: sum of 0x37..bound minus a table
   VTX_CHECKSUM_AMI_2E2F,           ///< 0x2E/0x2F: sum of 0x10..0x2D
-  VTX_CHECKSUM_AWARD_2E2F          ///< 0x2E/0x2F: sum of 0x10..0x2D (Award loop)
+  VTX_CHECKSUM_AWARD_CMOS          ///< Award loop: window and storage read from its own immediates
 } VTX_CHECKSUM_KIND;
 
 /**
@@ -267,7 +282,8 @@ typedef enum {
   VTX_REFUSED_AMI_NO_ITEM_STRING,
   VTX_REFUSED_AWARD_NOT_AWARD,
   VTX_REFUSED_AWARD_NO_SYSTEM_BIOS,
-  VTX_REFUSED_AWARD_NO_CHECKSUM,
+  VTX_REFUSED_AWARD_NO_CHECKSUM,       ///< no CMOS-indexed sum loop exists at all
+  VTX_REFUSED_AWARD_CHECKSUM_SHAPE,    ///< a sum loop exists but this module cannot read its shape
   VTX_REFUSED_AWARD_NEEDS_FSEG,
   VTX_REFUSED_AWARD_NO_ITEM,
   VTX_REFUSED_AWARD_AMBIGUOUS_ITEM,
@@ -374,6 +390,7 @@ typedef struct {
   UINT32       AwardLabelModuleOffset; ///< ROM route: label string offset inside decoded _EN_CODE.BIN
   UINT16       AwardItemMin;           ///< ROM route: itemMinIndex (first option index)
   UINT16       AwardItemMax;           ///< ROM route: itemMaxIndex (last option index)
+  BOOLEAN      AwardDefaultsOutsideOptions; ///< the record's default indices are not option indices; selector identity stands
 
   //
   // --- provenance and verdict ---
@@ -385,6 +402,53 @@ typedef struct {
   CONST CHAR8  *Reason;            ///< static text; never NULL
   CHAR8        ReasonDetail[96];   ///< optional dynamic detail; always NUL-terminated
 } VTX_ROM_ANALYSIS;
+
+/**
+  One firmware core region inside a file.
+
+  Offset/Size are file-relative and name the slice the analyser must be given.
+  Core is predicted from the container signature; the analysis of the slice is
+  what proves it.  A file that carries an Award image followed by an AMI image
+  yields two regions and therefore two verdicts.
+**/
+typedef struct {
+  UINT32       Offset;         ///< file offset of the core image
+  UINT32       Size;           ///< its length in bytes
+  VTX_CORE     Core;           ///< predicted core (AMI95 or Phoenix-Award)
+  UINT32       Signature;      ///< file offset of the ABC header or *MRB* marker
+  CONST CHAR8  *Route;         ///< static text naming the signature that found it
+} VTX_ROM_REGION;
+
+/**
+  Scan a file for embedded firmware cores.
+
+  The signatures are structural, not names and not fixed offsets:
+
+    * `AMIBIOSC` headers, with the region bounded by the flash size class that
+      contains the header and whose part chain walks inside the slice;
+    * `*MRB*` end markers, with the region bounded by the size class that ends
+      at the marker;
+    * an Award `-lh5-` member table, used to confirm the region an occurrence
+      belongs to (the end marker is still required: a bare table is not a
+      complete Award image).
+
+  Every size class that contains a signature is tried; a 4 MiB AMI image whose
+  ABC header sits at 0x3CFFEA is one 4 MiB core, not a 1 MiB core plus three
+  unknown MiB, because the smaller window fails the part-chain walk.
+
+  @param[in]  File       The container.  Never written.
+  @param[in]  FileSize   Its size.
+  @param[out] Regions    Receives up to Capacity regions, in file order.
+  @param[in]  Capacity   Size of Regions (VTX_MAX_CORES is the bound).
+  @retval The number of regions found (0 when no core signature validates).
+**/
+UINT32
+VtxRomScan (
+  IN  CONST UINT8     *File,
+  IN  UINT32          FileSize,
+  OUT VTX_ROM_REGION  *Regions,
+  IN  UINT32          Capacity
+  );
 
 /**
   Analyse one ROM image.

@@ -154,6 +154,7 @@ PrintAnalysis (
   printf ("award_label_module_offset=%u\n", (unsigned)Result->AwardLabelModuleOffset);
   printf ("award_item_min=%u\n", (unsigned)Result->AwardItemMin);
   printf ("award_item_max=%u\n", (unsigned)Result->AwardItemMax);
+  printf ("award_defaults_outside_options=%d\n", (int)Result->AwardDefaultsOutsideOptions);
 
   printf ("evidence_count=%u\n", (unsigned)Result->EvidenceCount);
   for (Index = 0; Index < Result->EvidenceCount; Index++) {
@@ -298,6 +299,96 @@ CommandDumpParts (
   return 0;
 }
 
+static int
+CommandScan (
+  const char  *RomPath,
+  const char  *FSegPath
+  )
+{
+  unsigned char     *Rom;
+  size_t            RomSize;
+  unsigned char     *FSeg;
+  size_t            FSegSize;
+  VTX_WORKSPACE     Work;
+  VTX_ROM_ANALYSIS  Result;
+  VTX_ROM_REGION    Regions[VTX_MAX_CORES];
+  UINT32            CoreCount;
+  UINT32            Index;
+  int               Ok;
+  int               ExitCode;
+
+  Rom = ReadFile (RomPath, &RomSize);
+  if (Rom == NULL) {
+    fprintf (stderr, "cannot read %s\n", RomPath);
+    return 2;
+  }
+  FSeg     = NULL;
+  FSegSize = 0;
+  if (FSegPath != NULL) {
+    FSeg = ReadFile (FSegPath, &FSegSize);
+    if (FSeg == NULL) {
+      fprintf (stderr, "cannot read %s\n", FSegPath);
+      free (Rom);
+      return 2;
+    }
+  }
+  memset (&Work, 0, sizeof (Work));
+  Work.DecodeBuffer = (UINT8 *)malloc (CLI_DECODE_BYTES);
+  Work.DecodeSize   = CLI_DECODE_BYTES;
+  if (Work.DecodeBuffer == NULL) {
+    fprintf (stderr, "out of memory\n");
+    free (Rom);
+    free (FSeg);
+    return 2;
+  }
+
+  CoreCount = VtxRomScan ((const UINT8 *)Rom, (UINT32)RomSize, Regions, VTX_MAX_CORES);
+  printf ("file=%s\n", RomPath);
+  printf ("file_size=%u\n", (unsigned)RomSize);
+  printf ("cores=%u\n", (unsigned)CoreCount);
+  ExitCode = 0;
+
+  if (CoreCount == 0) {
+    //
+    // No core signature validated.  Keep the one-image behaviour: analyse the
+    // whole file, which refuses with the named reason.  This is a refusal, not
+    // a claim that the file contains no firmware.
+    //
+    Ok = (int)VtxRomAnalyse ((const UINT8 *)Rom, (UINTN)RomSize,
+                             (const UINT8 *)FSeg, (UINTN)FSegSize,
+                             &Work, &Result);
+    printf ("core_index=0\n");
+    printf ("core_offset=0\n");
+    printf ("core_size=%u\n", (unsigned)RomSize);
+    printf ("core_route=whole-file fallback (no validated core signature)\n");
+    PrintAnalysis (&Result);
+    printf ("core_verdict=%s\n", Ok ? "ANSWER" : "REFUSED");
+    ExitCode = Ok ? 0 : 1;
+  } else {
+    for (Index = 0; Index < CoreCount; Index++) {
+      Ok = (int)VtxRomAnalyse ((const UINT8 *)Rom + Regions[Index].Offset,
+                               (UINTN)Regions[Index].Size,
+                               (const UINT8 *)FSeg, (UINTN)FSegSize,
+                               &Work, &Result);
+      printf ("core_index=%u\n", (unsigned)Index);
+      printf ("core_offset=%u\n", (unsigned)Regions[Index].Offset);
+      printf ("core_size=%u\n", (unsigned)Regions[Index].Size);
+      printf ("core_signature=%u\n", (unsigned)Regions[Index].Signature);
+      printf ("core_route=%s\n", Regions[Index].Route);
+      PrintAnalysis (&Result);
+      printf ("core_verdict=%s\n", Ok ? "ANSWER" : "REFUSED");
+      if (!Ok) {
+        ExitCode = 1;
+      }
+    }
+  }
+
+  free (Work.DecodeBuffer);
+  free (Rom);
+  free (FSeg);
+  return ExitCode;
+}
+
 int
 main (
   int   argc,
@@ -307,8 +398,9 @@ main (
   if (argc < 3) {
     fprintf (stderr,
              "usage: %s analyse <rom> [--fseg <fseg.bin>]\n"
+             "       %s scan <rom> [--fseg <fseg.bin>]\n"
              "       %s dump-parts <rom> <outdir>\n",
-             argv[0], argv[0]);
+             argv[0], argv[0], argv[0]);
     return 2;
   }
   if (strcmp (argv[1], "analyse") == 0) {
@@ -319,6 +411,15 @@ main (
       FSegPath = argv[4];
     }
     return CommandAnalyse (argv[2], FSegPath);
+  }
+  if (strcmp (argv[1], "scan") == 0) {
+    const char  *FSegPath;
+
+    FSegPath = NULL;
+    if ((argc >= 5) && (strcmp (argv[3], "--fseg") == 0)) {
+      FSegPath = argv[4];
+    }
+    return CommandScan (argv[2], FSegPath);
   }
   if (strcmp (argv[1], "dump-parts") == 0) {
     if (argc < 4) {
