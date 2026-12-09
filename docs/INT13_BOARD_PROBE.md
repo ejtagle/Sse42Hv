@@ -1,0 +1,216 @@
+# The INT13 volume probe, and what the board's 99f0f05 screen actually said
+
+Round 2026-12-09.  This page answers the volume-enumeration report from the
+ASUS P5G41T-M LX, records what is proved and what is still inferred, and
+describes the `[D]` page that ends the guessing.
+
+## 1. The driver is in the released firmware volume - proved
+
+The release `usb-2026.12.09-99f0f05` publishes its DUET firmware hash:
+`B34861E1FA325C6601E70DFD3AA8517EE9A3F77B232A9F1E4ABB560B854F31C9`.
+That is exactly the committed `hw/blobs/duet/fv/Efildr20` at `99f0f05`.
+
+`Efildr20` is not a firmware volume in the clear: `DuetPkg/PostBuild.bat`
+builds it as `St32_64.com + Efi64.com2 + EfiLdrImage(EfiLoader + DxeIpl.z +
+DxeMain.z + DUETEFIMAINFV.z)`.  Decompressing the one LZMA stream inside the
+committed file (props `0x5D`, dictionary 16 MiB, uncompressed size `0xD0000`)
+produces a byte-exact `DUETEFIMAINFV.Fv`:
+
+| object | SHA256 |
+|---|---|
+| FV embedded in the released `Efildr20` | `585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892` |
+| committed `hw/blobs/duet/fv/DUETEFIMAINFV.Fv` | `585DFC370FFCFA50051EA65B1EF82060AFF158411E81F9981D8DF51C02FB0892` |
+
+That volume contains FFS file `8A4C3D92-6F1E-4B70-9C55-2D18E0A7B643` at
+`0x000B8368` (16,148 B) - the `FILE_GUID` of
+`DuetPkg/Int13BlockIoDxe/Int13BlockIoDxe.inf` - and the file's PE contains the
+driver's own trace strings (`INT13: disk 0x%02x EDD%d.%d`, `INT13: one storage
+path - the firmware's INT13, read/write`).  Its `[Depex]` is
+`gEfiLegacy8259ProtocolGuid`; `8259.inf` is in the same FV at `0x00095E88`, so
+the dependency is satisfiable by the image itself.
+
+**Item 1's answer: the released image contains the driver.**  A stale FV, a
+missing driver or a depex that cannot be met in this volume are all excluded.
+The board ran the code.
+
+## 2. What the board's screen meant - the enumeration did work
+
+The reported screen (`Version 0.59 build 99f0f05`, empty table, then `No media
+found - plug one in and press R (the menu stays up)`, and the sentence `Only
+this menu's own loader is present - plug in another medium`) is not a
+no-enumeration screen.  The second sentence is the `self-only` verdict from
+`DiagGatherMedia()` (`Sse42HvBootMenu.c`), and that verdict is only reached
+when **all** of the following are true:
+
+1. at least one `EFI_BLOCK_IO` handle exists;
+2. the fallback scanner read its MBR/GPT and its FAT32 volume through
+   `BlockIo->ReadBlocks()`;
+3. it found `\EFI\BOOT\BOOTX64.EFI` on that volume (`LoaderVolumes != 0`).
+
+In this firmware the **only** producer of `EFI_BLOCK_IO` is
+`Int13BlockIoDxe`.  Therefore the board's INT13 driver did publish a drive,
+the BIOS did answer its reads, and the FAT32 volume was found.  What the table
+does not show is a *volume row*: the table lists boot **entries**, not
+volumes, and the release image has no second loader.  The menu has already
+skipped its own `\EFI\BOOT\BOOTX64.EFI` as `self`, so the entry list is empty.
+
+Two presentation defects made that look like an enumeration failure:
+
+* the timeout overwrote the specific `self-only` sentence with the generic
+  `No media found - plug one in and press R`, which is false when a volume was
+  found;
+* the driver's `INT13: disk ...` trace is painted on VGA rows 20-24 at
+  dispatch time, and the menu repaints the whole screen afterwards, so the
+  trace is gone before anyone can photograph it.
+
+**Proved by the quoted screen** (assuming the quote is exact): the board
+enumerated the INT13 volume and read it.  **Inferred:** the driver's drive
+number was `0x00` with EDD 3.0 on that board, as the patch's enumeration
+comment already records; the new probe prints the number instead of assuming
+it.
+
+### 2.1 The count that tells the three failures apart
+
+"No media found" was a message that could not name its own cause.  Every empty
+list now prints the four handle counts on the status line, and the same line
+goes to COM1 unconditionally:
+
+```
+VOLDIAG handles: BlockIo=N DiskIo=N SimpleFs=N Partition=N
+VOLDIAG volumes opened=N rejected=N
+```
+
+| counts | meaning | where the fix is |
+|---|---|---|
+| `BlockIo=0` | the block producer never bound | `Int13BlockIoDxe`/dispatch/BIOS, not the menu |
+| `BlockIo>0 Partition=0` | `PartitionDxe` never bound | partition binding/layout, not the menu |
+| `BlockIo>0 SimpleFs=0` | `Fat` never bound | `Partition`/`Fat` binding |
+| `SimpleFs>0 opened=0` | a file system was published and **our `OpenVolume()` rejected it** | the menu - each handle's device path and `OpenVolume` status are now logged and shown on `[D]` |
+| `opened>0 entries=0` | enumeration is fine; there is simply no second bootable loader | message only (the self-only case) |
+
+The per-handle record is `VOLDIAG sfs%d rejected: OpenVolume=<status>
+path=<device path>` on COM1, and `sfs%d opened=... OpenVolume=... path: ...` on
+the `[D]` media page.  That is the measurement that distinguishes "the
+producer is at fault" from "our own filter is at fault", which the old message
+could not do.
+
+## 3. The `[D]` INT13 page - the artefact to photograph
+
+`hw/release/bootmenu/Sse42HvInt13Probe.c` is compiled into the boot manager.
+It is a diagnostic, not a second block path: it calls the BIOS's own INT 13h
+through the same `BaseLib` `AsmThunk16` transition the driver uses, and it
+writes only its own below-1 MB buffer and the BIOS stack.  No sector, CMOS,
+flash or NVRAM write.
+
+For every drive number `0x00-0x03` and `0x80-0x8F` it records:
+
+| column | meaning |
+|---|---|
+| `d%02x` | the BIOS drive number (`DL`) |
+| `t%02x` | `AH=15h` drive type (`03` fixed, `04` removable, `00` none, `FF` no answer) |
+| `e%x.%x[ x]` | `AH=41h`: EDD version and the extended-access (`AH=42h`) bit; `e--` = no EDD, `e?bx` = answered but no `AA55` signature |
+| `n=%lu b=%u` | `AH=48h`: physical sector count and bytes/sector.  A BIOS that rejects the EDD 3.0 `0x42` buffer is retried with the EDD 1.1 `0x1A` size; `n=- b=-` means neither worked |
+| `g%u/%u/%u` | `AH=08h` CHS geometry, or `g---` |
+| `r=<before>/<after>` | sector 0 read: `42` EDD `AH=42h`, `02` CHS `AH=02h`, `--` failed; a non-zero status is shown when both passes failed (`r=0C/0C`) |
+| `55AA55AA` | first four bytes of sector 0 when the read worked |
+
+Then two summary lines:
+
+```
+  readable before reset: d00 d80
+  readable after reset:  d00 d80 (unchanged)
+```
+
+### 3.1 Re-enumeration, measured rather than assumed
+
+On the drives that were **not** readable in the first pass, the probe issues
+the BIOS's own re-scan primitives: `AH=00h` (reset disk system), `AH=11h`
+(recalibrate), `AH=0Dh` (reset fixed disk, `0x80+` only) and `AH=15h` (get
+drive type).  It then reads sector 0 again on every drive and reports the two
+readable sets.  The boot volume is deliberately **never reset**: a diagnostic
+must not take away the medium that booted the machine.
+
+* Sets identical (`unchanged`): this BIOS does not re-enumerate on a reset.
+  A newly plugged medium is invisible until the machine is rebooted.  That is
+  the normal legacy-USB implementation - the INT13 handler, its drive count
+  and its mapping are built at POST.
+* The after set gains a number (`RE-ENUMERATED`): this firmware re-scans on
+  one of those calls, and `[R]` can find a newly inserted medium.
+
+The screen is reached with `D`, then `[Any key]` through the pages.  It is
+read-only and can be opened even when the hypervisor refused to start.
+
+## 4. The UI now tells the truth
+
+The rescan (`R`/`Esc`) tears down and re-mounts the file systems on the drives
+the firmware already exposes.  It can notice different **contents** on the same
+device (the deep-rescan arm proves that: a swapped backing file changes the
+label and the FAT entries), but it cannot create a drive the BIOS never
+exposed.  The user-facing text therefore says so:
+
+* empty list with a volume present: `Only this menu's own loader - reboot for
+  a new medium (R re-walks)`;
+* empty list with no storage: `No media found - reboot with the medium
+  inserted (R re-walks only)`;
+* the key legend and the key hint call it **Re-walk**, not Rescan;
+* the timeout keeps the headless marker `no bootable media - the timeout
+  expired` but no longer prints "No media found" when a volume was found.
+
+The probe is the measurement; the message is the honest instruction.
+
+## 5. Does the BIOS end the INT13 emulation when the bootloader starts?
+
+**No.**  The INT13 handler is resident in the F000/EBDA region and remains
+callable throughout boot services; that is why this design boots at all.  It
+is the same handler the BIOS used to load `Efildr20`, and it stays until the
+OS overwrites the IVT or takes the controller.
+
+**It must not be used after `ExitBootServices`.**  After EBS the firmware is
+not callable, the OS owns the USB controller, and the boot-services memory
+that held the driver and its thunk is no longer promised.  The rule is:
+
+> Our block I/O is **boot-services-only**.  Nothing of ours reads a disk
+> after `ExitBootServices`; the OS uses its own drivers from then on.
+
+Where that constrains us: no hotplug and no post-EBS access.  It does **not**
+break this firmware's own uses:
+
+| use | phase | path |
+|---|---|---|
+| read `\Sse42HvDxe.efi`, the menu, the config, `\EFIVAR.BIN` | boot services | INT13 `BlockIo` |
+| the install **source** (this boot medium) | boot services | INT13 `BlockIo` |
+| the install **target** (internal GPT disk) | boot services | the target's own EFI driver - DUET's native ATA/AHCI stack, not INT13 |
+| the OS's disks after handoff | runtime | the OS's drivers, never ours |
+
+The single-INT13-path design therefore remains viable: no hotplug, no post-EBS
+use, and a native driver for the install target.  Adding our own USB stack
+would be the wrong fix - a native USB driver binding clears the EHCI legacy
+(port-routing) bit and can take the controller away from the BIOS, which is
+the path that booted us.
+
+## 6. Bochs arms
+
+* `bootmenu-gpt` `two-drives` already boots the image from `0x80` and a second
+  copy from `0x81`, so a non-`0x80` drive number is exercised.
+* The `diagauto` test build (`-DSSE42HV_BOOTMENU_DIAG_AUTOTEST=1`) opens the
+  `[D]` screen with no keyboard and logs every line.  The new probe lines
+  (`int13 d80 ...` and `int13 readable before=...`) are asserted there, so a
+  probe that stops calling INT13 fails the arm.
+* A release image with no second loader is the reproduction of the board's
+  *screen*: before this change it printed `No media found`; with it, the
+  screen names the volume and says a reboot is needed for new media.
+
+## 7. What is proved, and what the board still has to answer
+
+**Proved:** the driver and its depex dependency are in the released FV; the FV
+in the released `Efildr20` is byte-identical to the committed one; the
+`self-only` sentence on the board can only be produced after a successful
+`EFI_BLOCK_IO` enumeration and a FAT32 read through it; the released image has
+no second bootable loader, so an empty entry table is expected.
+
+**To photograph next:** the `[D]` page 3 (the `BIOS INT13` table) on the
+P5G41T-M LX, with the stick still plugged in.  The interesting lines are the
+`d00`/`d80` row, `readable before reset`, and whether the after set says
+`unchanged` or `RE-ENUMERATED`.  That single photo settles the drive number,
+the EDD support and the re-enumeration question, none of which need a serial
+port.

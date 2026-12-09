@@ -28,6 +28,13 @@
   Sse42HvBootGfx.c
   Sse42HvBootText.c
   #
+  # Live BIOS INT 13h drive probe for the [D] screen: drive number, AH=41h
+  # EDD support, AH=48h sector count/size, AH=08h geometry and an LBA 0 read.
+  # Read-only, and independent of whether Int13BlockIoDxe was dispatched.
+  #
+  Sse42HvInt13Probe.c
+  Sse42HvInt13Probe.h
+  #
   # Install / verify / repair of a GPT disk with an ESP (A on the menu).  The
   # logic lives in hw/install and is staged here by build-bootmenu.ps1; the two
   # generated headers carry the exact stage-1 and ESP-VBR bytes this build
@@ -128,6 +135,9 @@
 [Protocols]
   gEfiSimpleFileSystemProtocolGuid                ## CONSUMES (media enumeration)
   gEfiBlockIoProtocolGuid                         ## CONSUMES (volume label and size)
+  gEfiDiskIoProtocolGuid                          ## CONSUMES (VOLDIAG handle counts:
+                                                  ##          BlockIo vs DiskIo vs SFS vs
+                                                  ##          partition children)
   gEfiLoadedImageProtocolGuid                     ## CONSUMES (own volume and path)
   gSse42HvProtocolGuid                            ## CONSUMES (hypervisor is live)
   gSse42HvRefusalProtocolGuid                     ## CONSUMES (WHY the hypervisor refused:

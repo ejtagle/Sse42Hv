@@ -932,6 +932,8 @@ jobs:
             --require 'diag cpuid1 ecx=' \
             --require 'diag feature-control' \
             --require 'diag media sfs_handles=' \
+            --require 'VOLDIAG handles: BlockIo=[1-9]' \
+            --require 'VOLDIAG volumes opened=[1-9]' \
             --require 'no bootable media - the timeout expired' \
             --forbid 'Halted' \
             --forbid 'diag line too long' \
@@ -2162,6 +2164,8 @@ jobs:
             --require 'diag cpuid1 ecx=' \
             --require 'diag feature-control' \
             --require 'diag media sfs_handles=' \
+            --require 'VOLDIAG handles: BlockIo=[1-9]' \
+            --require 'VOLDIAG volumes opened=[1-9]' \
             --require 'no bootable media - the timeout expired' \
             --forbid 'Halted' \
             --forbid 'diag line too long' \
@@ -2195,6 +2199,10 @@ jobs:
             --require 'diag-screen line=.*CPUID.1:ECX=0x' \
             --require 'diag-screen line=.*MSR 3Ah' \
             --require 'diag-screen line=.*EFI_BLOCK_IO' \
+            --require 'diag-screen line=.*BIOS INT13 - live per-drive probe' \
+            --require 'diag-screen line=.*VOLDIAG: BlockIo=' \
+            --require 'int13 readable before=' \
+            --forbid 'probe did not run' \
             --forbid 'diag line too long' \
             --forbid 'Halted' \
             --forbid 'GUEST TRIPLE FAULT'
